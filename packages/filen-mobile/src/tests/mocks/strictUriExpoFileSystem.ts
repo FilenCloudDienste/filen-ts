@@ -20,7 +20,9 @@
  * 3. The backing store is keyed by the FULLY-ENCODED uri (what the native layer sees). A
  *    lookup whose uri carries raw `[ ] ^ |` therefore NEVER matches a properly-stored file —
  *    reproducing the device failure mode byte-for-byte.
- * 4. `.uri` returns the encoded form (real getter contract); `.name` returns the DECODED last
+ * 4. The join collapses "." and ".." like the real one: a relative rest argument can climb out of the
+ *    first segment, one with a leading "/" is resolved on its own first and cannot.
+ * 5. `.uri` returns the encoded form (real getter contract); `.name` returns the DECODED last
  *    segment (real native behavior — Foundation reports raw filesystem names).
  *
  * Only the API surface the offline lib touches is implemented.
@@ -30,6 +32,7 @@
  *   import { strictFs } from "@/tests/mocks/strictUriExpoFileSystem"
  */
 
+import { posix } from "node:path"
 import { dirname, toUriString, withRootGetters } from "@/tests/mocks/expoFileSystemPaths"
 
 type Entry = Uint8Array | "dir"
@@ -105,16 +108,22 @@ function trimSlashes(part: string, isFirst: boolean): string {
 	return part.replace(/^\/+|\/+$/g, "")
 }
 
+function collapseDotSegments(uri: string): string {
+	const scheme = uri.startsWith("file://") ? "file://" : ""
+
+	return scheme + posix.normalize(uri.slice(scheme.length))
+}
+
 /** The real join: first segment WHATWG-parsed, rest segments through the patched encoder. */
 function joinStrict(parts: (string | File | Directory)[]): string {
 	const strings = parts.map(toUriString)
 	const first = whatwgPathEncode(trimSlashes(strings[0] ?? "", true))
 	const rest = strings
 		.slice(1)
-		.map(part => encodeRestSegment(trimSlashes(part, false)))
+		.map(part => encodeRestSegment(trimSlashes(part.startsWith("/") ? posix.normalize(part) : part, false)))
 		.filter(part => part.length > 0)
 
-	return rest.length === 0 ? first : `${first}/${rest.join("/")}`
+	return rest.length === 0 ? first : collapseDotSegments(`${first}/${rest.join("/")}`)
 }
 
 function decodeSegment(segment: string): string {

@@ -254,37 +254,39 @@ beforeEach(() => {
 // ------------------------------------------------------------------
 
 describe("downloadDriveItemToDevice — destination path selection", () => {
-	it("iOS + file: destination is FileSystem.File under document/Downloads/name", async () => {
+	it("iOS + file: destination is FileSystem.File under newTmpDir()/name", async () => {
 		setOS("ios")
 
 		const item = makeFileItem({ name: "photo.jpg" })
 
 		mockTransfersDownload.mockImplementation(({ destination }: { destination: unknown }) => {
 			expect(destination).toBeInstanceOf(FileSystem.File)
-			expect((destination as FileSystem.File).uri).toContain("Downloads/photo.jpg")
+			expect((destination as FileSystem.File).uri).toMatch(new RegExp(`^${TMP_BASE}/[^/]+/photo\\.jpg$`))
 
 			return Promise.resolve(null) // null = cancelled, no further processing
 		})
 
-		await downloadDriveItemToDevice({ item })
+		const result = await downloadDriveItemToDevice({ item })
 
+		expect(result.success).toBe(true)
 		expect(mockTransfersDownload).toHaveBeenCalledOnce()
 	})
 
-	it("iOS + directory: destination is FileSystem.Directory under document/Downloads/name", async () => {
+	it("iOS + directory: destination is FileSystem.Directory under newTmpDir()/name", async () => {
 		setOS("ios")
 
 		const item = makeDirItem({ name: "mydir" })
 
 		mockTransfersDownload.mockImplementation(({ destination }: { destination: unknown }) => {
 			expect(destination).toBeInstanceOf(FileSystem.Directory)
-			expect((destination as FileSystem.Directory).uri).toContain("Downloads/mydir")
+			expect((destination as FileSystem.Directory).uri).toMatch(new RegExp(`^${TMP_BASE}/[^/]+/mydir$`))
 
 			return Promise.resolve(null)
 		})
 
-		await downloadDriveItemToDevice({ item })
+		const result = await downloadDriveItemToDevice({ item })
 
+		expect(result.success).toBe(true)
 		expect(mockTransfersDownload).toHaveBeenCalledOnce()
 	})
 
@@ -767,8 +769,303 @@ describe("downloadDriveItemToDevice — Android defer cleanup", () => {
 
 		await downloadDriveItemToDevice({ item })
 
-		// iOS defer guard (Platform.OS === "android") prevents deletion
+		// Only the staging directory is deleted.
 		expect(fs.has(destBase)).toBe(true)
+	})
+})
+
+// ------------------------------------------------------------------
+// iOS: the previous copy is replaced only by a finished download
+// ------------------------------------------------------------------
+
+describe("downloadDriveItemToDevice — iOS replace", () => {
+	const downloads = "file:///document/Downloads"
+
+	function expectNoStaging(): void {
+		expect([...fs.keys()].filter(key => key.startsWith(`${TMP_BASE}/`))).toEqual([])
+	}
+
+	function setPreviousDirectory(): void {
+		fs.set(downloads, "dir")
+		fs.set(`${downloads}/other.txt`, new Uint8Array([9]))
+		fs.set(`${downloads}/mydir`, "dir")
+		fs.set(`${downloads}/mydir/old.txt`, new Uint8Array([1]))
+	}
+
+	// Leaves a partial tree behind, as a failed or stopped download can.
+	function stagePartialDirectory(destination: FileSystem.Directory): void {
+		fs.set(destination.uri, "dir")
+		fs.set(`${destination.uri}/new.txt`, new Uint8Array([2]))
+	}
+
+	it.each([
+		["cancelled", () => null],
+		[
+			"failed",
+			() => {
+				throw new Error("connection lost")
+			}
+		]
+	])("a %s download leaves the previous copy alone", async (_name, settle) => {
+		setPreviousDirectory()
+
+		mockTransfersDownload.mockImplementation(async ({ destination }: { destination: FileSystem.Directory }) => {
+			stagePartialDirectory(destination)
+
+			return settle()
+		})
+
+		await downloadDriveItemToDevice({ item: makeDirItem({ name: "mydir" }) })
+
+		expect([...fs.keys()].filter(key => key.startsWith(downloads))).toEqual([
+			downloads,
+			`${downloads}/other.txt`,
+			`${downloads}/mydir`,
+			`${downloads}/mydir/old.txt`
+		])
+		expectNoStaging()
+	})
+
+	it.each([
+		["failed files", { errors: [{ path: "/big.bin", error: new Error("entry failed") }], scanErrors: [] }],
+		["scan errors", { errors: [], scanErrors: [new Error("undecryptable")] }]
+	])("a directory with %s goes into the previous one: what arrived lands, the rest of the old copy stays", async (_name, outcome) => {
+		setPreviousDirectory()
+		fs.set(`${downloads}/mydir/changed.txt`, new Uint8Array([1]))
+		fs.set(`${downloads}/mydir/sub`, "dir")
+		fs.set(`${downloads}/mydir/sub/old.txt`, new Uint8Array([1]))
+		fs.set(`${downloads}/mydir/sub/changed.txt`, new Uint8Array([1]))
+		fs.set(`${downloads}/mydir/becomes-directory`, new Uint8Array([1]))
+
+		mockTransfersDownload.mockImplementation(async ({ destination }: { destination: FileSystem.Directory }) => {
+			stagePartialDirectory(destination)
+			fs.set(`${destination.uri}/changed.txt`, new Uint8Array([2]))
+			fs.set(`${destination.uri}/sub`, "dir")
+			fs.set(`${destination.uri}/sub/changed.txt`, new Uint8Array([2]))
+			fs.set(`${destination.uri}/added`, "dir")
+			fs.set(`${destination.uri}/added/inner.txt`, new Uint8Array([2]))
+			fs.set(`${destination.uri}/becomes-directory`, "dir")
+			fs.set(`${destination.uri}/becomes-directory/inner.txt`, new Uint8Array([2]))
+
+			return outcome
+		})
+
+		const result = await downloadDriveItemToDevice({ item: makeDirItem({ name: "mydir" }) })
+
+		expect((result as { success: false; error: Error }).error.message).toBe('download_missing_files:{"count":1}')
+		expect(Object.fromEntries([...fs].filter(([uri]) => uri.startsWith(`${downloads}/`)))).toEqual({
+			[`${downloads}/other.txt`]: new Uint8Array([9]),
+			[`${downloads}/mydir`]: "dir",
+			[`${downloads}/mydir/old.txt`]: new Uint8Array([1]),
+			[`${downloads}/mydir/new.txt`]: new Uint8Array([2]),
+			[`${downloads}/mydir/changed.txt`]: new Uint8Array([2]),
+			[`${downloads}/mydir/sub`]: "dir",
+			[`${downloads}/mydir/sub/old.txt`]: new Uint8Array([1]),
+			[`${downloads}/mydir/sub/changed.txt`]: new Uint8Array([2]),
+			[`${downloads}/mydir/added`]: "dir",
+			[`${downloads}/mydir/added/inner.txt`]: new Uint8Array([2]),
+			[`${downloads}/mydir/becomes-directory`]: "dir",
+			[`${downloads}/mydir/becomes-directory/inner.txt`]: new Uint8Array([2])
+		})
+		expectNoStaging()
+	})
+
+	it("a second download that is still incomplete adds to an earlier incomplete one", async () => {
+		for (const names of [["a.txt"], ["a.txt", "b.txt", "c.txt"]]) {
+			mockTransfersDownload.mockImplementationOnce(async ({ destination }: { destination: FileSystem.Directory }) => {
+				fs.set(destination.uri, "dir")
+				names.forEach(name => fs.set(`${destination.uri}/${name}`, new Uint8Array([names.length])))
+
+				return { errors: [{ path: "/big.bin", error: new Error("entry failed") }], scanErrors: [] }
+			})
+
+			await downloadDriveItemToDevice({ item: makeDirItem({ name: "mydir" }) })
+		}
+
+		expect([...fs].filter(([uri]) => uri.startsWith(`${downloads}/mydir/`))).toEqual(
+			["a.txt", "b.txt", "c.txt"].map(name => [`${downloads}/mydir/${name}`, new Uint8Array([3])])
+		)
+		expectNoStaging()
+	})
+
+	it("a finished directory takes the place of the previous one", async () => {
+		setPreviousDirectory()
+
+		mockTransfersDownload.mockImplementation(async ({ destination }: { destination: FileSystem.Directory }) => {
+			stagePartialDirectory(destination)
+
+			return { errors: [], scanErrors: [] }
+		})
+
+		const result = await downloadDriveItemToDevice({ item: makeDirItem({ name: "mydir", uuid: "rotated-uuid" }) })
+
+		expect(result.success).toBe(true)
+		expect([...fs.keys()].filter(key => key.startsWith(downloads))).toEqual([
+			downloads,
+			`${downloads}/other.txt`,
+			`${downloads}/mydir`,
+			`${downloads}/mydir/new.txt`
+		])
+		expectNoStaging()
+	})
+
+	it("a finished file takes the place of a previous file or directory of that name", async () => {
+		setPreviousDirectory()
+		fs.set(`${downloads}/report.pdf`, new Uint8Array([1]))
+
+		mockTransfersDownload.mockImplementation(async ({ destination }: { destination: FileSystem.File }) => {
+			destination.writeSync(new Uint8Array([2]))
+
+			return { files: [destination], directories: [] }
+		})
+
+		expect((await downloadDriveItemToDevice({ item: makeFileItem({ name: "report.pdf" }) })).success).toBe(true)
+		expect((await downloadDriveItemToDevice({ item: makeFileItem({ name: "mydir" }) })).success).toBe(true)
+
+		expect(fs.get(`${downloads}/report.pdf`)).toEqual(new Uint8Array([2]))
+		expect(fs.get(`${downloads}/mydir`)).toEqual(new Uint8Array([2]))
+		expect(fs.has(`${downloads}/mydir/old.txt`)).toBe(false)
+		expect(fs.has(`${downloads}/other.txt`)).toBe(true)
+		expectNoStaging()
+	})
+
+	it("the previous copy comes back when the finished download cannot be moved", async () => {
+		fs.set(downloads, "dir")
+		fs.set(`${downloads}/report.pdf`, new Uint8Array([1]))
+
+		const moveSync = FileSystem.File.prototype.moveSync
+		const moveSpy = vi.spyOn(FileSystem.File.prototype, "moveSync").mockImplementation(function (this: FileSystem.File, destination) {
+			if (this.uri.endsWith("/report.pdf") && this.uri.startsWith(TMP_BASE)) {
+				throw new Error("move failed")
+			}
+
+			moveSync.call(this, destination)
+		})
+
+		onTestFinished(() => {
+			moveSpy.mockRestore()
+		})
+
+		mockTransfersDownload.mockImplementation(async ({ destination }: { destination: FileSystem.File }) => {
+			destination.writeSync(new Uint8Array([2]))
+
+			return { files: [destination], directories: [] }
+		})
+
+		const result = await downloadDriveItemToDevice({ item: makeFileItem({ name: "report.pdf" }) })
+
+		expect((result as { success: false; error: Error }).error.message).toBe("move failed")
+		expect(fs.get(`${downloads}/report.pdf`)).toEqual(new Uint8Array([1]))
+		expectNoStaging()
+	})
+})
+
+// ------------------------------------------------------------------
+// Different items of one name downloading at the same time
+// ------------------------------------------------------------------
+
+describe("downloadDriveItemToDevice — same names in one bulk download", () => {
+	// The bytes tell the items apart: the first character of the uuid.
+	function bytesOf(item: DriveItem): Uint8Array {
+		return new Uint8Array([item.data.uuid.charCodeAt(0)])
+	}
+
+	const publicFiles = new Map<string, number>()
+
+	beforeEach(() => {
+		publicFiles.clear()
+
+		mockTransfersDownload.mockImplementation(
+			async ({ item, destination }: { item: DriveItem; destination: FileSystem.File | FileSystem.Directory }) => {
+				if (destination instanceof FileSystem.File) {
+					destination.writeSync(bytesOf(item))
+
+					return { files: [destination], directories: [] }
+				}
+
+				fs.set(destination.uri, "dir")
+				fs.set(`${destination.uri}/inner.txt`, bytesOf(item))
+
+				return { errors: [], scanErrors: [] }
+			}
+		)
+		mockPublicExists.mockImplementation(async (path: string) => publicFiles.has(path))
+		mockPublicUnlink.mockImplementation(async (path: string) => {
+			publicFiles.delete(path)
+		})
+		mockCopyToMediaStore
+			.mockReset()
+			.mockImplementation(async ({ name, parentFolder }: { name: string; parentFolder: string }, _type: string, source: string) => {
+				publicFiles.set(`/storage/emulated/0/Download/${parentFolder}/${name}`, (fs.get(`file://${source}`) as Uint8Array)[0] ?? 0)
+			})
+	})
+
+	function saved(os: "ios" | "android"): Record<string, string> {
+		const root = os === "ios" ? "file:///document/Downloads/" : "/storage/emulated/0/Download/Filen/"
+		const entries: [string, number][] =
+			os === "ios"
+				? [...fs].flatMap(([uri, bytes]) => (bytes instanceof Uint8Array ? [[uri, bytes[0] ?? 0] as [string, number]] : []))
+				: [...publicFiles]
+
+		return Object.fromEntries(entries.map(([path, byte]) => [path.slice(root.length), String.fromCharCode(byte)]))
+	}
+
+	it.each(["ios", "android"] as const)("%s: every item is kept, whatever the case or kind", async os => {
+		setOS(os)
+
+		const results = await Promise.all(
+			[
+				makeFileItem({ name: "IMG_1.JPG", uuid: "a" }),
+				makeFileItem({ name: "img_1.jpg", uuid: "b" }),
+				makeFileItem({ name: "IMG_1.JPG", uuid: "c" }),
+				makeFileItem({ name: "v1.0", uuid: "d" }),
+				makeDirItem({ name: "v1.0", uuid: "e" }),
+				makeDirItem({ name: "v1.0", uuid: "f" })
+			].map(async item => await downloadDriveItemToDevice({ item }))
+		)
+
+		expect(results.every(result => result.success)).toBe(true)
+		expect(saved(os)).toEqual({
+			"IMG_1.JPG": "a",
+			"img_1 (1).jpg": "b",
+			"IMG_1 (2).JPG": "c",
+			"v1.0": "d",
+			"v1.0 (1)/inner.txt": "e",
+			"v1.0 (2)/inner.txt": "f"
+		})
+	})
+
+	it.each(["ios", "android"] as const)("%s: a later download replaces the copy, also under a new uuid", async os => {
+		setOS(os)
+
+		await downloadDriveItemToDevice({ item: makeFileItem({ name: "report.pdf", uuid: "a" }) })
+		await downloadDriveItemToDevice({ item: makeFileItem({ name: "report.pdf", uuid: "b" }) })
+
+		expect(saved(os)).toEqual({ "report.pdf": "b" })
+	})
+
+	it.each(["ios", "android"] as const)("%s: a name stays taken until its last download ends", async os => {
+		setOS(os)
+
+		const { promise: held, resolve: release } = Promise.withResolvers<void>()
+		const download = mockTransfersDownload.getMockImplementation()
+
+		mockTransfersDownload.mockImplementationOnce(async (params: unknown) => {
+			await held
+
+			return await download?.(params)
+		})
+
+		const first = downloadDriveItemToDevice({ item: makeFileItem({ name: "report.pdf", uuid: "a" }) })
+
+		await downloadDriveItemToDevice({ item: makeFileItem({ name: "report.pdf", uuid: "a" }) })
+		await downloadDriveItemToDevice({ item: makeFileItem({ name: "report.pdf", uuid: "b" }) })
+
+		release()
+
+		await first
+
+		expect(saved(os)).toEqual({ "report.pdf": "a", "report (1).pdf": "b" })
 	})
 })
 
@@ -1284,6 +1581,64 @@ describe("downloadDriveItemToDevice — Android directory retry idempotency", ()
 		expect(mockCopyToMediaStore).toHaveBeenCalledTimes(1)
 	})
 
+	it("a failed copy never deletes a previous copy that could not be removed before it", async () => {
+		// MediaStore renamed the new row, so the original path still holds the old, intact file.
+		mockPublicExists.mockResolvedValue(true)
+		mockPublicUnlink.mockRejectedValueOnce(new Error("EPERM"))
+		mockCopyToMediaStore.mockRejectedValueOnce(new Error("Failed to get output stream."))
+
+		const result = await downloadDriveItemToDevice({ item: makeFileItem({ name: "locked.pdf" }) })
+
+		expect((result as { success: false; error: Error }).error.message).toBe("Failed to get output stream.")
+		expect(mockPublicUnlink).toHaveBeenCalledTimes(1)
+	})
+
+	it("each staged file is deleted once its own copy succeeded, the others stay", async () => {
+		const destUri = `${TMP_BASE}/staged-room-test/mydir`
+		const stagedDuringCopy: Record<string, string[]> = {}
+		const stagedNames = (): string[] =>
+			[...fs.keys()].filter(key => key.startsWith(`${destUri}/`)).map(key => key.slice(destUri.length + 1))
+
+		mockNewTmpDir.mockReturnValue(new FileSystem.Directory(`${TMP_BASE}/staged-room-test`))
+		mockTransfersDownload.mockImplementation(async () => {
+			fs.set(destUri, "dir")
+
+			for (const name of ["a.txt", "b.txt", "c.txt"]) {
+				fs.set(`${destUri}/${name}`, new Uint8Array([1]))
+			}
+
+			return { errors: [], scanErrors: [] }
+		})
+
+		// The native module runs the copies one after the other.
+		let queue: Promise<void> = Promise.resolve()
+
+		mockCopyToMediaStore.mockImplementation(({ name }: { name: string }) => {
+			const copy = queue.then(async () => {
+				stagedDuringCopy[name] = stagedNames()
+
+				if (name === "b.txt") {
+					throw new Error("copy failed")
+				}
+			})
+
+			queue = copy.catch(() => {}).then(() => new Promise(resolve => setTimeout(resolve, 0)))
+
+			return copy
+		})
+		onTestFinished(() => {
+			mockCopyToMediaStore.mockReset().mockResolvedValue(undefined)
+		})
+
+		await downloadDriveItemToDevice({ item: makeDirItem({ name: "mydir" }) })
+
+		expect(stagedDuringCopy).toEqual({
+			"a.txt": ["a.txt", "b.txt", "c.txt"],
+			"b.txt": ["b.txt", "c.txt"],
+			"c.txt": ["b.txt", "c.txt"]
+		})
+	})
+
 	it("different drive items never suppress each other's copies", async () => {
 		// Two different directory items with the same internal file name ("file.txt") —
 		// item-B's copy must run regardless of item-A having copied a same-named entry.
@@ -1491,12 +1846,16 @@ describe("downloadDriveItemToDevice — per-entry download failures (download_mi
 		})
 	})
 
-	it("iOS directory: a full device is named and the partial directory stays", async () => {
+	it("iOS directory: a full device is named and the partial directory stays, without the SDK's temp files", async () => {
 		const destUri = "file:///document/Downloads/mydir"
 
-		mockTransfersDownload.mockImplementation(async () => {
-			fs.set(destUri, "dir")
-			fs.set(`${destUri}/downloaded.txt`, new Uint8Array([1]))
+		mockTransfersDownload.mockImplementation(async ({ destination }: { destination: FileSystem.Directory }) => {
+			fs.set(destination.uri, "dir")
+			fs.set(`${destination.uri}/downloaded.txt`, new Uint8Array([1]))
+			fs.set(`${destination.uri}/notes.filendl`, new Uint8Array([1]))
+			fs.set(`${destination.uri}/3f2504e0-4f89-41d3-9a0c-0305e82c3301.filendl`, new Uint8Array([1]))
+			fs.set(`${destination.uri}/sub`, "dir")
+			fs.set(`${destination.uri}/sub/3f2504e0-4f89-41d3-9a0c-0305e82c3302.filendl`, new Uint8Array([1]))
 
 			return { errors: [{ path: "/big.bin", error: new Error("entry failed") }], scanErrors: [], diskFull: true }
 		})
@@ -1504,7 +1863,11 @@ describe("downloadDriveItemToDevice — per-entry download failures (download_mi
 		const result = await downloadDriveItemToDevice({ item: makeDirItem({ name: "mydir" }) })
 
 		expect((result as { success: false; error: Error }).error.message).toBe("download_device_storage_full")
-		expect(fs.has(`${destUri}/downloaded.txt`)).toBe(true)
+		expect([...fs.keys()].filter(key => key.startsWith(`${destUri}/`))).toEqual([
+			`${destUri}/downloaded.txt`,
+			`${destUri}/notes.filendl`,
+			`${destUri}/sub`
+		])
 	})
 
 	it("Android: download errors take precedence over a MediaStore copy failure (one alert, root cause first)", async () => {
@@ -1558,8 +1921,8 @@ describe("downloadDriveItemToDevice — per-entry download failures (download_mi
 
 		const item = makeDirItem({ name: "mydir" })
 
-		mockTransfersDownload.mockImplementation(async () => {
-			fs.set(`${destBase}/mydir`, "dir")
+		mockTransfersDownload.mockImplementation(async ({ destination }: { destination: FileSystem.Directory }) => {
+			fs.set(destination.uri, "dir")
 
 			return {
 				files: [],
@@ -1573,6 +1936,24 @@ describe("downloadDriveItemToDevice — per-entry download failures (download_mi
 		expect(result.success).toBe(false)
 		expect((result as { success: false; error: Error }).error.message).toContain("download_missing_files")
 		expect(mockCopyToMediaStore).not.toHaveBeenCalled()
+	})
+
+	it.each(["ios", "android"] as const)("%s directory: entries the scan dropped are surfaced as missing files", async os => {
+		setOS(os)
+
+		mockTransfersDownload.mockImplementation(async ({ destination }: { destination: FileSystem.Directory }) => {
+			fs.set(destination.uri, "dir")
+			fs.set(`${destination.uri}/downloaded.txt`, new Uint8Array([1]))
+
+			return { errors: [], scanErrors: [new Error("undecryptable"), new Error("duplicate name")] }
+		})
+		mockCopyToMediaStore.mockReset().mockResolvedValue(undefined)
+
+		const result = await downloadDriveItemToDevice({ item: makeDirItem({ name: "mydir" }) })
+
+		expect((result as { success: false; error: Error }).error.message).toBe('download_missing_files:{"count":2}')
+		expect(mockCopyToMediaStore).toHaveBeenCalledTimes(os === "android" ? 1 : 0)
+		expect(fs.has("file:///document/Downloads/mydir/downloaded.txt")).toBe(os === "ios")
 	})
 
 	it("empty errors array stays a clean success", async () => {

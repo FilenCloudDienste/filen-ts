@@ -25,8 +25,11 @@ const H = vi.hoisted(() => {
 		downloadPlan: { path: string; size: number }[]
 		// eslint-disable-next-line @typescript-eslint/no-explicit-any
 		listing: { files: any[]; dirs: any[] }
+		// What a single-file download writes to its destination; null leaves the destination alone.
+		fileBytes: Uint8Array | null
 	} = {
 		downloadPlan: [],
+		fileBytes: null,
 		listing: {
 			files: [],
 			dirs: []
@@ -42,7 +45,11 @@ vi.mock("@/features/transfers/transfers", () => ({
 		// names — on device those land at the correctly-encoded native paths.
 		// eslint-disable-next-line @typescript-eslint/no-explicit-any
 		download: async (args: any) => {
-			const { strictFsHelpers } = await import("@/tests/mocks/strictUriExpoFileSystem")
+			const { strictFs, strictFsHelpers } = await import("@/tests/mocks/strictUriExpoFileSystem")
+
+			if (H.fileBytes) {
+				strictFs.set(args.destination.uri, H.fileBytes)
+			}
 
 			for (const planned of H.downloadPlan) {
 				strictFsHelpers.writeFileAt(args.destination.uri, planned.path, new Uint8Array(planned.size))
@@ -87,7 +94,7 @@ vi.mock("@filen/sdk-rs", async () => ({
 	}
 }))
 
-import { strictFsHelpers } from "@/tests/mocks/strictUriExpoFileSystem"
+import { strictFs, strictFsHelpers } from "@/tests/mocks/strictUriExpoFileSystem"
 import { Offline, VERSION as OFFLINE_VERSION } from "@/features/offline/offline"
 import type { DriveItem } from "@/types"
 import { makeFileItem, makeDirItem, makeParent, makeListingFile } from "@/tests/fixtures/offline"
@@ -205,5 +212,85 @@ describe("offline disk addressing survives URI-illegal filename characters", () 
 		})
 
 		expect(errors).toEqual([])
+	})
+})
+
+// Whoever wrote the item chose its name: "../x" would put the data file, and the delete before the download, one level up.
+describe("a standalone file whose name is not a single path component", () => {
+	const FILE_UUID = "33333333-3333-4333-8333-333333333333"
+	const SIBLING_UUID = "44444444-4444-4444-8444-444444444444"
+	const FILES_DIR_URI = `${BASE_DIR_URI}/files`
+
+	function filesOf(uuid: string): string[] {
+		return [...strictFs].filter(([uri, entry]) => entry !== "dir" && uri.startsWith(`${FILES_DIR_URI}/${uuid}/`)).map(([uri]) => uri)
+	}
+
+	beforeEach(() => {
+		strictFsHelpers.reset()
+		strictFsHelpers.writeFileAt(FILES_DIR_URI, `${SIBLING_UUID}/keep.txt`, new Uint8Array(1))
+		H.downloadPlan = []
+	})
+
+	it.each([
+		["../x.jpg", ".._x.jpg"],
+		["../../../../files/x.jpg", ".._.._.._.._files_x.jpg"],
+		["..", "__"],
+		["", "_"],
+		["a/b.jpg", "a_b.jpg"]
+	])("%j is stored, healed and found as %j inside its own directory", async (name, safe) => {
+		const offline = new Offline()
+		const item = makeFileItem(FILE_UUID, name, 3n)
+		const parent = makeParent(PARENT_UUID)
+		const expected = [`${FILES_DIR_URI}/${FILE_UUID}/${safe}`, `${FILES_DIR_URI}/${FILE_UUID}/${FILE_UUID}.filenmeta`].sort()
+
+		H.fileBytes = new Uint8Array(3)
+
+		await offline.storeFile({ file: item, parent })
+
+		expect(filesOf(FILE_UUID).sort()).toEqual(expected)
+		expect((await offline.getLocalFile(item))?.uri).toBe(expected.find(uri => uri.endsWith(`/${safe}`)))
+
+		// The heal must not take its own data file for a stale one: this download delivers nothing.
+		H.fileBytes = null
+
+		await offline.redownloadStandaloneFile({ item, parent })
+
+		expect(filesOf(FILE_UUID).sort()).toEqual(expected)
+		expect(filesOf(SIBLING_UUID)).toHaveLength(1)
+	})
+
+	// Earlier versions joined the raw name, so "a/b.jpg" lies in a subdirectory of the item's own directory.
+	it.each([
+		["a/b.jpg", "a_b.jpg", true],
+		["../x.jpg", ".._x.jpg", false]
+	])("%j stored at its raw path is found only inside its own directory", async (name, safe, found) => {
+		const item = makeFileItem(FILE_UUID, name, 3n)
+
+		H.fileBytes = new Uint8Array(3)
+
+		await new Offline().storeFile({ file: item, parent: makeParent(PARENT_UUID) })
+
+		strictFs.delete(`${FILES_DIR_URI}/${FILE_UUID}/${safe}`)
+
+		const rawUri = strictFsHelpers.writeFileAt(`${FILES_DIR_URI}/${FILE_UUID}`, name, new Uint8Array(3))
+		const localFile = await new Offline().getLocalFile(item)
+
+		expect(localFile?.uri ?? null).toBe(found ? rawUri : null)
+	})
+
+	it("a remote rename to such a name stays inside the directory", async () => {
+		const offline = new Offline()
+		const parent = makeParent(PARENT_UUID)
+
+		H.fileBytes = new Uint8Array(3)
+
+		await offline.storeFile({ file: makeFileItem(FILE_UUID, "x.jpg", 3n), parent })
+		await offline.renameStandaloneFile({ item: makeFileItem(FILE_UUID, "../y.jpg", 3n), parent })
+
+		expect(filesOf(FILE_UUID).sort()).toEqual([
+			`${FILES_DIR_URI}/${FILE_UUID}/.._y.jpg`,
+			`${FILES_DIR_URI}/${FILE_UUID}/${FILE_UUID}.filenmeta`
+		])
+		expect(filesOf(SIBLING_UUID)).toHaveLength(1)
 	})
 })

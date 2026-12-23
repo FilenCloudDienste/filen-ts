@@ -2,6 +2,7 @@ import * as FileSystem from "expo-file-system"
 import { randomUUID } from "expo-crypto"
 import logger from "@/lib/logger"
 import { ensureDirectory } from "@/lib/fsUtils"
+import { diskName } from "@/lib/diskName"
 
 // Filen-owned temporary files live under FileSystem.Paths.cache/filen-tmp/ so the
 // sandbox-cache clear action (which wipes other-libs' detritus from Paths.cache) can
@@ -57,8 +58,8 @@ export function newTmpDir(name?: string): FileSystem.Directory {
 	return new FileSystem.Directory(FileSystem.Paths.join(ensure().uri, name ?? randomUUID()))
 }
 
-// Returns a File handle named `name` inside a fresh, created uuid directory under filen-tmp,
-// ready to be written/downloaded to. The caller owns deleting the parent directory.
+// Returns a File handle named `name` (made safe by diskName) inside a fresh, created uuid directory under
+// filen-tmp, ready to be written/downloaded to. The caller owns deleting the parent directory.
 export function newTmpStagedFile(name: string): FileSystem.File {
 	const dir = newTmpDir()
 
@@ -67,7 +68,7 @@ export function newTmpStagedFile(name: string): FileSystem.File {
 		idempotent: true
 	})
 
-	return new FileSystem.File(FileSystem.Paths.join(dir.uri, name))
+	return new FileSystem.File(FileSystem.Paths.join(dir.uri, diskName(name)))
 }
 
 // Document picks are staged here by pickDocuments (see documentPicker.ts) and deleted by whoever

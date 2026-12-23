@@ -21,6 +21,7 @@ import { ensureDirectory, sumLocalDirectoryFileBytes } from "@/lib/fsUtils"
 import { ClearBarrier } from "@/lib/clearBarrier"
 import { atomicWrite } from "@/lib/fsAtomic"
 import { META_FILE_SUFFIX, metaFileName } from "@/lib/metaFile"
+import { diskName } from "@/lib/diskName"
 import { createCompletionGate } from "@/lib/completionGate"
 import {
 	parentCacheKey,
@@ -1014,7 +1015,7 @@ export class Offline {
 					throw new Error("File missing decrypted meta")
 				}
 
-				const newName = item.data.decryptedMeta.name
+				const newName = diskName(item.data.decryptedMeta.name)
 
 				await this.enterStoreSection(defer, item.data.uuid)
 
@@ -2152,16 +2153,17 @@ export class Offline {
 				return true
 			}
 
-			const dataFile = new FileSystem.File(FileSystem.Paths.join(FILES_DIRECTORY.uri, file.data.uuid, file.data.decryptedMeta.name))
-			const metaFile = new FileSystem.File(FileSystem.Paths.join(FILES_DIRECTORY.uri, file.data.uuid, metaFileName(file.data.uuid)))
+			const standaloneDir = new FileSystem.Directory(FileSystem.Paths.join(FILES_DIRECTORY.uri, file.data.uuid))
+			const dataFile = new FileSystem.File(FileSystem.Paths.join(standaloneDir.uri, diskName(file.data.decryptedMeta.name)))
+			const metaFile = new FileSystem.File(FileSystem.Paths.join(standaloneDir.uri, metaFileName(file.data.uuid)))
 
-			if (dataFile.parentDirectory.exists) {
-				dataFile.parentDirectory.delete()
+			if (standaloneDir.exists) {
+				standaloneDir.delete()
 			}
 
 			this.invalidateStandaloneMeta(file.data.uuid)
 
-			dataFile.parentDirectory.create({
+			standaloneDir.create({
 				intermediates: true,
 				idempotent: true
 			})
@@ -2203,8 +2205,8 @@ export class Offline {
 			})
 
 			if (!innerResult.success) {
-				if (dataFile.parentDirectory.exists) {
-					dataFile.parentDirectory.delete()
+				if (standaloneDir.exists) {
+					standaloneDir.delete()
 				}
 
 				this.invalidateStandaloneMeta(file.data.uuid)
@@ -2215,8 +2217,8 @@ export class Offline {
 			if (!innerResult.data) {
 				// Aborted: clean up the partial download dir (same as the failure path) so no
 				// meta-less files/{uuid}/ residue is left behind, and report not-stored.
-				if (dataFile.parentDirectory.exists) {
-					dataFile.parentDirectory.delete()
+				if (standaloneDir.exists) {
+					standaloneDir.delete()
 				}
 
 				this.invalidateStandaloneMeta(file.data.uuid)
@@ -2268,7 +2270,7 @@ export class Offline {
 			ensureDirectory(standaloneDir)
 
 			const metaName = metaFileName(item.data.uuid)
-			const dataFileName = item.data.decryptedMeta.name
+			const dataFileName = diskName(item.data.decryptedMeta.name)
 			let deletedStaleData = false
 
 			// Drop stale data files from an older name (the heal may follow a remote rename) — never
@@ -3002,9 +3004,19 @@ export class Offline {
 				return null
 			}
 
-			const file = new FileSystem.File(
-				FileSystem.Paths.join(FILES_DIRECTORY_URI, fileEntry.item.data.uuid, fileEntry.item.data.decryptedMeta?.name ?? "")
-			)
+			const name = fileEntry.item.data.decryptedMeta?.name ?? ""
+			const safeName = diskName(name)
+			const standaloneDirUri = FileSystem.Paths.join(FILES_DIRECTORY_URI, fileEntry.item.data.uuid)
+			let file = new FileSystem.File(FileSystem.Paths.join(standaloneDirUri, safeName))
+
+			// Earlier versions joined the raw name: "a/b.jpg" was stored in a subdirectory. Never look outside the item's own.
+			if (safeName !== name && !file.exists) {
+				const rawUri = FileSystem.Paths.join(standaloneDirUri, name)
+
+				if (rawUri.startsWith(`${standaloneDirUri}/`)) {
+					file = new FileSystem.File(rawUri)
+				}
+			}
 
 			if (file.exists) {
 				if (epoch === this.mutationCounter) {

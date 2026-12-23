@@ -2,11 +2,14 @@ import { Platform } from "react-native"
 import * as FileSystem from "expo-file-system"
 import * as ReactNativeBlobUtil from "react-native-blob-util"
 import * as MediaLibrary from "expo-media-library/legacy"
+import { randomUUID } from "expo-crypto"
 import { type TFunction } from "i18next"
-import { run, runOrThrow, type Result, driveItemName, validateUuid } from "@filen/shared"
+import { run, runOrThrow, type Result, validateUuid } from "@filen/shared"
+import { keepBothName, localCollisionKey } from "@filen/shared/localName"
 import type { DriveItem } from "@/types"
 import { ensureDirectory, listLocalDirectoryRecursive, STRAY_DOWNLOAD_EXTENSION } from "@/lib/fsUtils"
 import { normalizeFilePathForSdk } from "@/lib/paths"
+import { diskName } from "@/lib/diskName"
 import { newTmpDir, newTmpStagedFile } from "@/lib/tmp"
 import { createCompletionGate } from "@/lib/completionGate"
 import { isFileItem } from "@/features/drive/driveSelectors"
@@ -17,8 +20,42 @@ import i18n from "@/lib/i18n"
 import logger from "@/lib/logger"
 import { loadMimeTypes } from "@/lib/utils"
 
+// The target names of the running downloads. A name is all that decides where an item lands, so two items of one name
+// (a selection can span directories) would replace each other. Files and directories share one namespace.
+const claimedNames = new Map<string, { uuid: string; holders: number }>()
+
+// The item's own name, or "name (1).ext" while a download of a different item holds it. A later download gets the plain
+// name again and replaces the copy: an edited file has a new uuid, so the uuid alone never means "keep both".
+function claimTargetName(item: DriveItem, name: string): { targetName: string; release: () => void } {
+	const { uuid } = item.data
+
+	for (let n = 0; ; n++) {
+		const targetName = keepBothName(name, n, isFileItem(item) ? "file" : "directory")
+		const key = localCollisionKey(targetName)
+		const claim = claimedNames.get(key) ?? { uuid, holders: 0 }
+
+		if (claim.uuid !== uuid) {
+			continue
+		}
+
+		claim.holders++
+		claimedNames.set(key, claim)
+
+		return {
+			targetName,
+			release: () => {
+				claim.holders--
+
+				if (claim.holders === 0) {
+					claimedNames.delete(key)
+				}
+			}
+		}
+	}
+}
+
 /**
- * Remove an existing public copy at the target path before re-inserting (#86).
+ * Remove a public copy at the target path, before re-inserting (#86) and after a failed insert.
  *
  * MediaStore inserts never overwrite — they auto-rename ("name (1)"), so every copy must be
  * preceded by removing the previous copy or re-downloads duplicate forever. Under scoped
@@ -26,27 +63,32 @@ import { loadMimeTypes } from "@/lib/utils"
  * case: we created these files); files owned by another app or a previous install are
  * invisible to the FUSE view, so the unlink no-ops and the subsequent insert auto-renames —
  * the Android-conventional outcome. Best-effort by design: a failed unlink must never block
- * the copy (fresh content beats duplicate-avoidance), it only logs.
+ * the copy (fresh content beats duplicate-avoidance), it only logs. Returns whether the path is
+ * free, as far as the app can see.
  *
- * Replace-then-copy (matching iOS' delete-then-write into its own sandbox) is deliberately
+ * Replace-then-copy (iOS replaces its copy too, see replaceIn) is deliberately
  * NOT skip-when-exists: Filen rotates file uuids on content change, so re-downloading an
  * edited file is a normal flow — skipping would silently keep serving the stale local copy.
  * This also subsumes retry idempotency persistently (the previous in-process session cache
  * lost its memory on app restart and, worse, skipped the copy entirely after the user
  * deleted the file from Downloads — the transfer reported success with no file recreated).
  */
-async function removeExistingPublicCopy(relativePath: string): Promise<void> {
+async function removeExistingPublicCopy(relativePath: string): Promise<boolean> {
 	const publicPath = `${ReactNativeBlobUtil.default.fs.dirs.LegacyDownloadDir}/${relativePath}`
 
 	try {
 		if (await ReactNativeBlobUtil.default.fs.exists(publicPath)) {
 			await ReactNativeBlobUtil.default.fs.unlink(publicPath)
 		}
+
+		return true
 	} catch (e) {
-		logger.warn("drive-download", "Could not remove existing public copy before re-copy; MediaStore may auto-rename", {
+		logger.warn("drive-download", "Could not remove public copy", {
 			relativePath,
 			error: e
 		})
+
+		return false
 	}
 }
 
@@ -61,7 +103,7 @@ async function copyToPublicDownloads({
 	mimeType: string
 	sourceUri: string
 }): Promise<void> {
-	await removeExistingPublicCopy(`${parentFolder}/${name}`)
+	const targetFree = await removeExistingPublicCopy(`${parentFolder}/${name}`)
 
 	// A plain path, never a file:// URL: blob-util percent-decodes a file:// source, so a real name
 	// such as "Report%202024.pdf" would resolve to a file that does not exist.
@@ -77,8 +119,11 @@ async function copyToPublicDownloads({
 			sourceUri
 		)
 	} catch (e) {
-		// blob-util leaves the bytes it wrote before the failure under the real name.
-		await removeExistingPublicCopy(`${parentFolder}/${name}`)
+		// blob-util leaves the bytes it wrote before the failure under the real name. When the old copy could not be
+		// removed, MediaStore renamed the new one and the path still holds the old.
+		if (targetFree) {
+			await removeExistingPublicCopy(`${parentFolder}/${name}`)
+		}
 
 		throw e
 	}
@@ -97,10 +142,57 @@ function deleteStagedFile(file: FileSystem.File): void {
 	}
 }
 
+// iOS: moves a download from its staging directory into `directory`. A previous entry of that name is set aside in the
+// staging directory (deleted at the end) and comes back if the move fails. A directory with missing files goes into the
+// previous one entry by entry instead, as on Android: what arrived lands, the rest of the old copy stays.
+function replaceIn({
+	directory,
+	name,
+	staged,
+	stagingDirectory,
+	complete
+}: {
+	directory: FileSystem.Directory
+	name: string
+	staged: FileSystem.File | FileSystem.Directory
+	stagingDirectory: FileSystem.Directory
+	complete: boolean
+}): void {
+	const path = FileSystem.Paths.join(directory.uri, name)
+	const previous = [new FileSystem.File(path), new FileSystem.Directory(path)].find(entry => entry.exists)
+
+	if (!complete && staged instanceof FileSystem.Directory && previous instanceof FileSystem.Directory) {
+		for (const entry of staged.list()) {
+			replaceIn({ directory: previous, name: entry.name, staged: entry, stagingDirectory, complete })
+		}
+
+		return
+	}
+
+	const move = (entry: FileSystem.File | FileSystem.Directory, to: string): void => {
+		entry.moveSync(entry instanceof FileSystem.File ? new FileSystem.File(to) : new FileSystem.Directory(to))
+	}
+
+	// Out of the way first: a directory moved onto an existing one lands inside it.
+	if (previous) {
+		move(previous, FileSystem.Paths.join(stagingDirectory.uri, randomUUID()))
+	}
+
+	try {
+		move(staged, path)
+	} catch (e) {
+		if (previous) {
+			move(previous, path)
+		}
+
+		throw e
+	}
+}
+
 /**
  * Download a single Drive item (file or directory) to the device's downloads
- * area. Encapsulates the platform-specific destination + post-download
- * MediaStore copy on Android. Used by both the single-item context-menu
+ * area. Stages the download, then moves it into Documents/Downloads on iOS or
+ * copies it to MediaStore on Android. Used by both the single-item context-menu
  * action and the bulk Download action.
  *
  * Returns a Result<void, Error> via `run()`. Throws nothing.
@@ -111,26 +203,26 @@ export async function downloadDriveItemToDevice({ item }: { item: DriveItem }): 
 			throw new Error("Missing decrypted metadata")
 		}
 
-		const { name } = item.data.decryptedMeta
+		// Before the first await: a bulk download starts all its items in one synchronous loop, so every name is claimed
+		// before the first of them can finish.
+		const { targetName, release } = claimTargetName(item, diskName(item.data.decryptedMeta.name))
+
+		defer(release)
+
 		// Only a file has a mime of its own; a directory's entries resolve theirs by name.
 		const fileMime = isFileItem(item) ? item.data.decryptedMeta.mime : null
-		const path = FileSystem.Paths.join(
-			Platform.OS === "ios" ? FileSystem.Paths.join(FileSystem.Paths.document, "Downloads") : newTmpDir().uri,
-			name
-		)
+		const stagingDirectory = newTmpDir()
+		const path = FileSystem.Paths.join(stagingDirectory.uri, targetName)
 		const destination = fileMime === null ? new FileSystem.Directory(path) : new FileSystem.File(path)
 
+		// Never destination.parentDirectory: the iOS move below rebinds the handle to Documents/Downloads.
 		defer(() => {
-			if (Platform.OS === "android" && destination.parentDirectory.exists) {
-				destination.parentDirectory.delete()
+			if (stagingDirectory.exists) {
+				stagingDirectory.delete()
 			}
 		})
 
-		ensureDirectory(destination.parentDirectory)
-
-		if (destination.exists) {
-			destination.delete()
-		}
+		ensureDirectory(stagingDirectory)
 
 		const gate = createCompletionGate()
 
@@ -154,9 +246,34 @@ export async function downloadDriveItemToDevice({ item }: { item: DriveItem }): 
 
 		// Per-entry download failures (directory downloads resolve Ok and report them only via
 		// the SDK's error callbacks). The throw is deferred to AFTER the Android MediaStore block
-		// so everything that DID download still gets copied to Downloads first.
-		const missingFileCount = "errors" in result ? result.errors.length : 0
+		// so everything that DID download still gets copied to Downloads first. The entries a scan
+		// error dropped from the download set never reach `errors`.
+		const failedFileCount = "errors" in result ? result.errors.length : 0
+		const scanErrorCount = "scanErrors" in result ? result.scanErrors.length : 0
+		const missingFileCount = failedFileCount + scanErrorCount
 		const diskFull = "errors" in result && result.diskFull === true
+
+		if (diskFull && destination instanceof FileSystem.Directory) {
+			// The stopped download may not have removed its temp files yet.
+			for (const entry of listLocalDirectoryRecursive(destination)) {
+				if (entry instanceof FileSystem.File && isSdkTempFile(entry.name)) {
+					deleteStagedFile(entry)
+				}
+			}
+		}
+
+		if (Platform.OS === "ios" && destination.exists) {
+			const downloads = new FileSystem.Directory(FileSystem.Paths.join(FileSystem.Paths.document, "Downloads"))
+
+			ensureDirectory(downloads)
+			replaceIn({
+				directory: downloads,
+				name: targetName,
+				staged: destination,
+				stagingDirectory,
+				complete: missingFileCount === 0
+			})
+		}
 
 		let mediaStoreCopyResult: Result<void> | null = null
 
@@ -166,7 +283,7 @@ export async function downloadDriveItemToDevice({ item }: { item: DriveItem }): 
 
 				if (fileMime !== null && destination instanceof FileSystem.File) {
 					await copyToPublicDownloads({
-						name,
+						name: targetName,
 						parentFolder: "Filen",
 						mimeType: fileMime,
 						sourceUri: normalizeFilePathForSdk(destination.uri)
@@ -194,7 +311,7 @@ export async function downloadDriveItemToDevice({ item }: { item: DriveItem }): 
 						// so they must be decoded back, otherwise files land in literally mis-named
 						// directories ("Sub%20Folder"). The per-segment decode is guarded so a malformed
 						// sequence falls back to the raw segment instead of throwing.
-						const parentFolder = FileSystem.Paths.join("Filen", driveItemName(item), FileSystem.Paths.dirname(relPath))
+						const parentFolder = FileSystem.Paths.join("Filen", targetName, FileSystem.Paths.dirname(relPath))
 							.split("/")
 							.map(segment => {
 								if (segment.length === 0) {
@@ -225,12 +342,9 @@ export async function downloadDriveItemToDevice({ item }: { item: DriveItem }): 
 					let results: PromiseSettledResult<void>[] = []
 
 					if (diskFull) {
-						// The stopped download may not have removed its temp files yet.
-						files.filter(entry => isSdkTempFile(entry.name)).forEach(deleteStagedFile)
-
 						// The staging directory shares the full volume with Downloads: one at a time, each copy
 						// followed by deleting its source, so the next one has room.
-						for (const entry of files.filter(entry => !isSdkTempFile(entry.name))) {
+						for (const entry of files) {
 							results.push(...(await Promise.allSettled([copyEntry(entry)])))
 							deleteStagedFile(entry)
 						}
@@ -238,7 +352,15 @@ export async function downloadDriveItemToDevice({ item }: { item: DriveItem }): 
 						// Use allSettled so a single failure does not abort sibling copies that are
 						// still in flight, and so the defer does not delete the staging dir while a
 						// copy is still reading from it.
-						results = await Promise.allSettled(files.map(copyEntry))
+						// Each staged file goes right after its own copy, so the device does not need room
+						// for the whole directory twice.
+						results = await Promise.allSettled(
+							files.map(async entry => {
+								await copyEntry(entry)
+
+								deleteStagedFile(entry)
+							})
+						)
 					}
 
 					const failures = results.filter(r => r.status === "rejected")
@@ -266,7 +388,11 @@ export async function downloadDriveItemToDevice({ item }: { item: DriveItem }): 
 		}
 
 		if (missingFileCount > 0) {
-			logger.error("drive-download", "directory download incomplete: some files missing", { uuid: item.data.uuid, missingFileCount })
+			logger.error("drive-download", "directory download incomplete: some files missing", {
+				uuid: item.data.uuid,
+				failedFileCount,
+				scanErrorCount
+			})
 			throw new Error(i18n.t("download_missing_files", { count: missingFileCount }))
 		}
 
