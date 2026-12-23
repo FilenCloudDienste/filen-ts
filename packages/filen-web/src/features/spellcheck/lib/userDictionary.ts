@@ -73,6 +73,11 @@ export class UserDictionaryStore {
 		})
 	}
 
+	// Hears every notice of the file, the first read of an empty one included: for following isLoaded.
+	subscribeLoaded(listener: () => void): () => void {
+		return this.file.subscribe(listener)
+	}
+
 	// Whether this session read the file (or found none).
 	get isLoaded(): boolean {
 		return this.file.isLoaded
@@ -81,6 +86,11 @@ export class UserDictionaryStore {
 	// Reads the file when this session has not, or another session changed it since.
 	load(): Promise<void> {
 		return this.file.load()
+	}
+
+	// Waits for the first read only; for callers that subscribed and called load() once.
+	ready(): Promise<void> {
+		return this.file.ready()
 	}
 
 	add(word: string): Promise<void> {

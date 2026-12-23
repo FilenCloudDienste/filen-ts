@@ -32,6 +32,9 @@ export function blockUnloadUnlessAllowed(event: Pick<BeforeUnloadEvent, "prevent
 
 let holds = 0
 
+// Code taking a hold also runs in DOM-less tests, where there is no page to leave.
+const page = typeof window === "undefined" ? undefined : window
+
 // The desktop shell keeps a hidden window's page alive and confirms quitting while anything holds.
 function setHolds(count: number): void {
 	holds = count
@@ -47,7 +50,7 @@ export function holdUnload(): () => void {
 	setHolds(holds + 1)
 
 	if (holds === 1) {
-		window.addEventListener("beforeunload", blockUnloadUnlessAllowed)
+		page?.addEventListener("beforeunload", blockUnloadUnlessAllowed)
 	}
 
 	return () => {
@@ -59,7 +62,7 @@ export function holdUnload(): () => void {
 		setHolds(holds - 1)
 
 		if (holds === 0) {
-			window.removeEventListener("beforeunload", blockUnloadUnlessAllowed)
+			page?.removeEventListener("beforeunload", blockUnloadUnlessAllowed)
 		}
 	}
 }

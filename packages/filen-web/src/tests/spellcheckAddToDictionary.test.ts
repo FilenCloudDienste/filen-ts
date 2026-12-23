@@ -16,7 +16,8 @@ vi.mock("@/features/spellcheck/lib/userDictionary", () => ({
 		add,
 		words: () => [],
 		subscribe: () => () => undefined,
-		load: () => Promise.resolve()
+		load: () => Promise.resolve(),
+		ready: () => Promise.resolve()
 	}
 }))
 

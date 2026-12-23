@@ -20,6 +20,7 @@ vi.mock("@/lib/dotFilen", () => ({
 }))
 
 const { UserDictionaryStore } = await import("@/features/spellcheck/lib/userDictionary")
+const { hasUnloadHold } = await import("@/lib/unloadGuard")
 
 const OFFICE = "00000000-0000-4000-8000-0000000000f1"
 
@@ -301,5 +302,178 @@ describe("UserDictionaryStore", () => {
 
 		await store.load()
 		expect(store.words()).toEqual(["zorp"])
+	})
+
+	it("reads once more on its own after a notice that arrived during a slow read", async () => {
+		vi.useFakeTimers()
+
+		try {
+			const drive = fakeDrive(serializeUserDictionary(addUserWord(emptyUserDictionary(), "zorp", 5)))
+			const store = new UserDictionaryStore(drive.sdk, now)
+			const off = store.subscribe(() => undefined)
+			const list = drive.sdk.listDirectory.getMockImplementation()
+
+			drive.sdk.listDirectory.mockImplementationOnce(async () => {
+				const files = (await list?.()) ?? []
+
+				await new Promise(resolve => setTimeout(resolve, 2_000))
+
+				return files
+			})
+
+			const reading = store.load()
+
+			await vi.advanceTimersByTimeAsync(100)
+			store.handleDriveEvent(
+				drive.saveElsewhere(serializeUserDictionary(addUserWord(addUserWord(emptyUserDictionary(), "zorp", 5), "Quux", 9)))
+			)
+			await vi.advanceTimersByTimeAsync(2_000)
+			await reading
+			expect(drive.sdk.listDirectory).toHaveBeenCalledTimes(1)
+
+			await vi.advanceTimersByTimeAsync(10 * 60_000)
+			expect(drive.sdk.listDirectory).toHaveBeenCalledTimes(2)
+			expect(store.words()).toEqual(["Quux", "zorp"])
+			off()
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+
+	it("plans no read after a sign-out when the abandoned one ends", async () => {
+		vi.useFakeTimers()
+
+		try {
+			const drive = fakeDrive(serializeUserDictionary(addUserWord(emptyUserDictionary(), "zorp", 5)))
+			const store = new UserDictionaryStore(drive.sdk, now)
+			const off = store.subscribe(() => undefined)
+			const reading = store.load()
+
+			store.reset()
+			await reading
+			await vi.advanceTimersByTimeAsync(10 * 60_000)
+			expect(drive.sdk.findDir).toHaveBeenCalledTimes(1)
+			off()
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+
+	it("ready() waits for the first read only", async () => {
+		const drive = fakeDrive(serializeUserDictionary(addUserWord(emptyUserDictionary(), "zorp", 5)))
+		const store = new UserDictionaryStore(drive.sdk, now)
+
+		await store.ready()
+		expect(store.words()).toEqual(["zorp"])
+		store.markStale()
+		await store.ready()
+		expect(drive.sdk.listDirectory).toHaveBeenCalledTimes(1)
+
+		// The next account's file is waited for again; once a read failed, nothing is.
+		store.reset()
+		drive.sdk.listDirectory.mockRejectedValueOnce(new Error("offline"))
+		await expect(store.ready()).rejects.toThrow("offline")
+		await store.ready()
+		expect(drive.sdk.listDirectory).toHaveBeenCalledTimes(2)
+	})
+
+	it("tells the first read even when it found no words", async () => {
+		const store = new UserDictionaryStore(fakeDrive().sdk, now)
+		const words = vi.fn()
+		const loaded: boolean[] = []
+
+		store.subscribe(words)
+		store.subscribeLoaded(() => loaded.push(store.isLoaded))
+		await store.load()
+		expect(loaded).toEqual([true])
+		expect(words).not.toHaveBeenCalled()
+	})
+})
+
+describe("leaving the page while a word is being saved", () => {
+	function deferred<T>() {
+		let resolve: (value: T) => void = () => undefined
+		let reject: (error: unknown) => void = () => undefined
+		const promise = new Promise<T>((resolvePromise, rejectPromise) => {
+			resolve = resolvePromise
+			reject = rejectPromise
+		})
+
+		return { promise, resolve, reject }
+	}
+
+	async function loadedStore() {
+		const drive = fakeDrive(serializeUserDictionary(addUserWord(emptyUserDictionary(), "zorp", 5)))
+		const store = new UserDictionaryStore(drive.sdk, now)
+
+		await store.load()
+
+		return { drive, store }
+	}
+
+	it("holds from the change until its upload ended", async () => {
+		const { drive, store } = await loadedStore()
+		const uploading = deferred<File>()
+
+		expect(hasUnloadHold()).toBe(false)
+		drive.sdk.upload.mockReturnValueOnce(uploading.promise)
+
+		const adding = store.add("Filen")
+
+		expect(hasUnloadHold()).toBe(true)
+		await vi.waitFor(() => {
+			expect(drive.sdk.upload).toHaveBeenCalledTimes(1)
+		})
+		expect(hasUnloadHold()).toBe(true)
+		uploading.resolve(driveFile(OFFICE, USER_DICTIONARY_FILE_NAME, { uuid: "00000000-0000-4000-8000-0000000000aa" }))
+		await adding
+		expect(hasUnloadHold()).toBe(false)
+	})
+
+	it("stops holding once an upload failed, and holds nothing for a word already stored", async () => {
+		const { drive, store } = await loadedStore()
+
+		drive.sdk.upload.mockRejectedValueOnce(new Error("offline"))
+		await expect(store.add("Filen")).rejects.toThrow("offline")
+		expect(hasUnloadHold()).toBe(false)
+
+		void store.add("zorp")
+		expect(hasUnloadHold()).toBe(false)
+	})
+
+	it("holds for the upload a later read makes of a change that could not be saved", async () => {
+		const drive = fakeDrive(serializeUserDictionary(addUserWord(emptyUserDictionary(), "zorp", 5)))
+		const store = new UserDictionaryStore(drive.sdk, now)
+		const uploading = deferred<File>()
+
+		drive.sdk.listDirectory.mockRejectedValueOnce(new Error("offline"))
+		await expect(store.add("Filen")).rejects.toThrow("offline")
+		expect(hasUnloadHold()).toBe(false)
+
+		drive.sdk.upload.mockReturnValueOnce(uploading.promise)
+		await store.load()
+		expect(hasUnloadHold()).toBe(true)
+		uploading.resolve(driveFile(OFFICE, USER_DICTIONARY_FILE_NAME, { uuid: "00000000-0000-4000-8000-0000000000ab" }))
+		await vi.waitFor(() => {
+			expect(hasUnloadHold()).toBe(false)
+		})
+	})
+
+	it("lets go of a save whose read never ends", async () => {
+		vi.useFakeTimers()
+
+		try {
+			const drive = fakeDrive()
+			const store = new UserDictionaryStore(drive.sdk, now)
+
+			drive.sdk.findDir.mockReturnValueOnce(new Promise(() => undefined))
+			void store.add("Filen")
+			await vi.advanceTimersByTimeAsync(60_000)
+			expect(hasUnloadHold()).toBe(true)
+			await vi.advanceTimersByTimeAsync(60_000)
+			expect(hasUnloadHold()).toBe(false)
+		} finally {
+			vi.useRealTimers()
+		}
 	})
 })

@@ -27,6 +27,14 @@ function currentWords(): readonly string[] {
 	return userDictionary.words()
 }
 
+function subscribeLoaded(listener: () => void): () => void {
+	return userDictionary.subscribeLoaded(listener)
+}
+
+function currentLoaded(): boolean {
+	return userDictionary.isLoaded
+}
+
 // The words the user added to the spelling dictionary (.filen/office/user-dictionary.v1.json), each removable. Read
 // when the dialog first opens; a removal shows at once and is uploaded on its own (the toast tells a failed one).
 export function DictionaryDialog({
@@ -40,8 +48,22 @@ export function DictionaryDialog({
 }) {
 	const { t } = useTranslation("settings")
 	const words = useSyncExternalStore(subscribeWords, currentWords, currentWords)
-	const [status, setStatus] = useState<"loading" | "ready" | "failed">(() => (userDictionary.isLoaded ? "ready" : "loading"))
+	const loaded = useSyncExternalStore(subscribeLoaded, currentLoaded, currentLoaded)
+	const [failed, setFailed] = useState(false)
 	const [query, setQuery] = useState("")
+	const [wasOpen, setWasOpen] = useState(open)
+
+	// Opening reads again: an earlier failure is not this read's.
+	if (open !== wasOpen) {
+		setWasOpen(open)
+
+		if (open) {
+			setFailed(false)
+		}
+	}
+
+	// A failed read is retried by the store on its own, so what it holds decides.
+	const status = loaded ? "ready" : failed ? "failed" : "loading"
 
 	useEffect(() => {
 		if (!open) {
@@ -50,16 +72,11 @@ export function DictionaryDialog({
 
 		let live = true
 
-		userDictionary.load().then(
-			() => {
-				if (live) setStatus("ready")
-			},
-			(error: unknown) => {
-				log.warn("spellcheck", "user dictionary not loaded", { error })
+		userDictionary.load().catch((error: unknown) => {
+			log.warn("spellcheck", "user dictionary not loaded", { error })
 
-				if (live) setStatus(userDictionary.isLoaded ? "ready" : "failed")
-			}
-		)
+			if (live) setFailed(true)
+		})
 
 		return () => {
 			live = false

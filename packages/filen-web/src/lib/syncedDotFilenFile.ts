@@ -1,5 +1,6 @@
 import type { File as SdkFile, SocketEvent } from "@filen/sdk-rs"
 import { log } from "@/lib/log"
+import { holdUnload } from "@/lib/unloadGuard"
 
 // One small JSON document of the user's, synced end-to-end encrypted as a file in a `.filen` directory (the
 // drive encrypts every file): the spelling dictionary, the document-editing settings. Read once per session
@@ -18,6 +19,20 @@ const RELOAD_DELAY_MS = 500
 // last attempt.
 const RETRY_BASE_MS = 5_000
 const RETRY_MAX_MS = 5 * 60_000
+// A change waiting for its upload keeps the tab this long at most. The uploads (its own and one before it) end by
+// their deadline, but the read before them has none, and on a stalled connection it hangs for minutes.
+const UNLOAD_HOLD_MAX_MS = 2 * 60_000
+
+// Asks before the page is left until the returned release is called, or UNLOAD_HOLD_MAX_MS passed.
+function holdUnloadBriefly(): () => void {
+	const release = holdUnload()
+	const timer = setTimeout(release, UNLOAD_HOLD_MAX_MS)
+
+	return () => {
+		clearTimeout(timer)
+		release()
+	}
+}
 
 export interface SyncedFileSdk {
 	// The directory, created when missing.
@@ -139,7 +154,12 @@ export class SyncedDotFilenFile<Doc> {
 			this.attemptedAt = Date.now()
 			this.reading = this.read().then(
 				() => {
+					if (generation !== this.generation) return
+
 					this.failures = 0
+
+					// Saved elsewhere during the read: the read that notice planned may only have joined this one.
+					if (this.stale) this.schedule(RELOAD_DELAY_MS)
 				},
 				(error: unknown) => {
 					if (generation === this.generation) {
@@ -156,6 +176,12 @@ export class SyncedDotFilenFile<Doc> {
 		}
 
 		return this.reading
+	}
+
+	// Waits for the first read only: once it was made, whether it succeeded or not, the file is read again on its own
+	// (after a notice, or with backoff). For work that asks often and subscribed before its first load().
+	ready(): Promise<void> {
+		return this.loaded || this.failures > 0 ? Promise.resolve() : this.load()
 	}
 
 	// One read `delay` ms from now (replacing one planned), only while someone listens then.
@@ -196,15 +222,20 @@ export class SyncedDotFilenFile<Doc> {
 	save(): Promise<void> {
 		if (this.loaded && this.readOnly) return Promise.reject(new SyncedFileReadOnlyError(this.codec.fileName))
 
+		const waiting = !this.codec.same(this.doc, this.synced)
+
 		return this.enqueue(async () => {
 			await this.flush()
 
 			if (this.readOnly) throw new SyncedFileReadOnlyError(this.codec.fileName)
-		})
+		}, waiting)
 	}
 
-	private enqueue(task: () => Promise<void>): Promise<void> {
-		const run = this.chain.then(task)
+	// Runs `task` after the ones before it. With `hold`, leaving the page asks until it ended: a change waiting for
+	// its upload is kept in memory only. One whose upload failed no longer asks.
+	private enqueue(task: () => Promise<void>, hold = true): Promise<void> {
+		const queued = this.chain.then(task)
+		const run = hold ? queued.finally(holdUnloadBriefly()) : queued
 
 		// The chain continues past a failure; the caller still hears it.
 		this.chain = run.catch(() => undefined)

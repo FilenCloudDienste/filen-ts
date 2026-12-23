@@ -40,9 +40,12 @@ export const spellcheck = new SpellcheckHost({
 
 let userWordsFollowed = false
 
-// The user's dictionary feeds the spellchecker from the first check on, before any verdict is shown.
+// The user's dictionary feeds the spellchecker from the first check on, before any verdict is shown. Later checks go
+// ahead on the words held: the subscription hears a change, and keeps the store reading on its own schedule.
 function followUserWords(): Promise<void> {
-	if (!userWordsFollowed) {
+	const first = !userWordsFollowed
+
+	if (first) {
 		userWordsFollowed = true
 		spellcheck.setUserWords(userDictionary.words())
 		userDictionary.subscribe(words => {
@@ -50,7 +53,7 @@ function followUserWords(): Promise<void> {
 		})
 	}
 
-	return userDictionary.load().catch((error: unknown) => {
+	return (first ? userDictionary.load() : userDictionary.ready()).catch((error: unknown) => {
 		log.warn("spellcheck", "user dictionary not loaded", { error })
 	})
 }
