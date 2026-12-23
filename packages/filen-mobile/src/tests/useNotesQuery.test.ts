@@ -32,7 +32,7 @@ vi.mock("@/lib/auth", () => ({ default: {} }))
 // Real bindings need the native module; nothing here touches NoteType.
 vi.mock("@filen/sdk-rs", () => ({}))
 
-import { notesQueryUpdate, notesQueryReplace, notesQueryPatch } from "@/features/notes/queries/useNotesQuery"
+import { notesQueryUpdate, notesQueryPatch } from "@/features/notes/queries/useNotesQuery"
 
 const makeNote = (uuid: string): Note => ({ uuid, title: `note-${uuid}` }) as unknown as Note
 
@@ -55,21 +55,9 @@ describe("notesQueryUpdate", () => {
 	})
 })
 
-describe("notesQueryReplace / notesQueryPatch", () => {
+describe("notesQueryPatch", () => {
 	beforeEach(() => {
 		mockQueryUpdaterSet.mockClear()
-	})
-
-	it("replaces only the note with the same uuid", () => {
-		const a = makeNote("a")
-		const b = makeNote("b")
-		const nextA = { ...a, title: "renamed" } as Note
-
-		cached.value = [a, b]
-
-		notesQueryReplace(nextA)
-
-		expect(mockQueryUpdaterSet.mock.results[0]?.value).toEqual([nextA, b])
 	})
 
 	it("patches onto the live cache entry", () => {

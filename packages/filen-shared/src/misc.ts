@@ -118,6 +118,14 @@ export function findClosestIndexString(sourceString: string, targetString: strin
 	return sourceString.slice(0, givenIndex + 1).lastIndexOf(targetString)
 }
 
+/** `value` with [start, end) replaced, and the caret position right after the replacement. */
+export function replaceTextRange(value: string, start: number, end: number, replacement: string): { value: string; caret: number } {
+	return {
+		value: value.slice(0, start) + replacement + value.slice(end),
+		caret: start + replacement.length
+	}
+}
+
 // Unicode classes, so a password in any script is rated by what it holds, not only its ASCII letters.
 // Every class the former ASCII rule counted is a subset of one of these, so the rating only ever rises.
 const HAS_UPPERCASE_RE = /[\p{Lu}\p{Lt}]/u

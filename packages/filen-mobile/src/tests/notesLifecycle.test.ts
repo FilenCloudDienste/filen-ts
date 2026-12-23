@@ -95,6 +95,7 @@ vi.mock("@filen/shared", async () => ({
 import { restoreFromHistory, deleteNote } from "@/features/notes/notesLifecycle"
 import { leave } from "@/features/notes/notesParticipants"
 import { type NoteHistory } from "@/types"
+import { type NoteType } from "@filen/sdk-rs"
 import useNotesStore from "@/features/notes/store/useNotes.store"
 import { makeNote, makeSdkNote } from "@/tests/fixtures/notes"
 import useAppStore from "@/stores/useApp.store"
@@ -169,46 +170,21 @@ describe("restoreFromHistory", () => {
 		expect(mockNotesWithContentQueryUpdate).toHaveBeenCalledTimes(1)
 	})
 
-	it("updater replaces the matching cache entry with the metadata note returned by the SDK", async () => {
-		const sdkClient = makeMockSdkClient()
-		mockGetSdkClients.mockResolvedValue({ authedSdkClient: sdkClient })
-
-		const note = makeNote({ uuid: "note-uuid-1" })
-		const history = makeHistory()
-		const cacheEntry = { ...note, content: "cached-content" }
-
-		await restoreFromHistory({ note, history })
-
-		const callArgs = mockNotesWithContentQueryUpdate.mock.calls[0]
-		if (!callArgs) throw new Error("expected a call")
-		const { updater } = callArgs[0]
-		const result = updater([cacheEntry])
-
-		expect(result).toHaveLength(1)
-		// The list query is metadata-only now: the mapper output is the restored
-		// metadata note, which carries no content (content lives in a separate query).
-		expect(result[0].uuid).toBe("note-uuid-1")
-		expect(result[0].title).toBe("Restored Title")
-	})
-
-	it("updater spreads the updated note (returned by SDK) onto the matching cache entry", async () => {
+	it("changes only the version's own fields of the cached note", async () => {
+		const restored = { preview: "old text", editedTimestamp: 3000n, lastEditorId: 7n, noteType: "md" as unknown as NoteType }
 		const sdkClient = makeMockSdkClient({
-			restoreNoteFromHistory: vi.fn().mockResolvedValue(makeSdkNote("note-uuid-1", { title: "Restored From History" }))
+			restoreNoteFromHistory: vi.fn().mockResolvedValue(makeSdkNote("note-uuid-1", { title: "Old", ...restored }))
 		})
 		mockGetSdkClients.mockResolvedValue({ authedSdkClient: sdkClient })
 
-		const note = makeNote({ uuid: "note-uuid-1", title: "Old Title" })
-		const history = makeHistory()
-		const cacheEntry = { ...note, content: "live-content" }
+		const live = makeNote({ uuid: "note-uuid-1", title: "New", pinned: true })
 
-		await restoreFromHistory({ note, history })
+		await restoreFromHistory({ note: makeNote({ uuid: "note-uuid-1", title: "Old" }), history: makeHistory() })
 
 		const callArgs = mockNotesWithContentQueryUpdate.mock.calls[0]
 		if (!callArgs) throw new Error("expected a call")
-		const { updater } = callArgs[0]
-		const result = updater([cacheEntry])
 
-		expect(result[0].title).toBe("Restored From History")
+		expect(callArgs[0].updater([live])).toEqual([{ ...live, ...restored }])
 	})
 
 	it("updater leaves entries with non-matching uuids unchanged", async () => {

@@ -105,12 +105,6 @@ export function useCachedNote(uuid: string | undefined): Note | null {
 	return uuid ? (query.data?.find(n => n.uuid === uuid) ?? null) : null
 }
 
-export function notesQueryReplace(note: Note) {
-	notesQueryUpdate({
-		updater: prev => prev.map(n => (n.uuid === note.uuid ? note : n))
-	})
-}
-
 // Patches onto the LIVE cache entry rather than a closure-captured copy: concurrent writers (bulk
 // Promise.all, socket events) would otherwise each rebuild from the same stale base and the last
 // write would revert the others until the next refetch.

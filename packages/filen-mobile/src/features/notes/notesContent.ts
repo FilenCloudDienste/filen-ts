@@ -5,7 +5,7 @@ import { wrapSdkNote } from "@/features/notes/utils"
 import { noteContentQueryUpdate } from "@/features/notes/queries/useNoteContent.query"
 import { createNotePreviewFromContentText, hashNoteContent } from "@filen/shared"
 import { rememberNotePush } from "@/features/notes/pushEchoes"
-import { notesQueryReplace } from "@/features/notes/queries/useNotesQuery"
+import { notesQueryPatch } from "@/features/notes/queries/useNotesQuery"
 import { toSignalOpts } from "@/lib/signals"
 
 export async function getContent({ note, signal }: { note: Note; signal?: AbortSignal }) {
@@ -49,7 +49,13 @@ export async function setContent({
 		)
 	)
 
-	notesQueryReplace(note)
+	const { preview, editedTimestamp, lastEditorId } = note
+
+	notesQueryPatch(note.uuid, () => ({
+		preview,
+		editedTimestamp,
+		lastEditorId
+	}))
 
 	if (updateQuery) {
 		noteContentQueryUpdate({
@@ -97,7 +103,13 @@ export async function setType({
 		)
 	)
 
-	notesQueryReplace(note)
+	const { noteType, editedTimestamp, lastEditorId } = note
+
+	notesQueryPatch(note.uuid, () => ({
+		noteType,
+		editedTimestamp,
+		lastEditorId
+	}))
 
 	return note
 }
@@ -117,7 +129,11 @@ export async function setTitle({ note, newTitle, signal }: { note: Note; newTitl
 		)
 	)
 
-	notesQueryReplace(note)
+	const { title } = note
+
+	notesQueryPatch(note.uuid, () => ({
+		title
+	}))
 
 	return note
 }

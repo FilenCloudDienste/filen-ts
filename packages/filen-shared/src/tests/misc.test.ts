@@ -4,6 +4,7 @@ import {
 	isValidHexColor,
 	sanitizeFileName,
 	findClosestIndexString,
+	replaceTextRange,
 	ratePasswordStrength,
 	sortParams,
 	createExecutableTimeout,
@@ -212,6 +213,16 @@ describe("findClosestIndexString", () => {
 
 	it("returns -1 for a negative index", () => {
 		expect(findClosestIndexString("abc", "a", -1)).toBe(-1)
+	})
+})
+
+describe("replaceTextRange", () => {
+	it("keeps the text on both sides and puts the caret after the replacement", () => {
+		expect(replaceTextRange("hi @jo there", 3, 6, "@john@x.io ")).toEqual({ value: "hi @john@x.io  there", caret: 14 })
+	})
+
+	it("puts the caret at the end when nothing follows the range", () => {
+		expect(replaceTextRange("hi :sm", 3, 6, ":smile: ")).toEqual({ value: "hi :smile: ", caret: 11 })
 	})
 })
 

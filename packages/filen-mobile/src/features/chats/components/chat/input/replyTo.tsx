@@ -7,7 +7,7 @@ import Ionicons from "@expo/vector-icons/Ionicons"
 import { PressableScale } from "@/components/ui/pressables"
 import { type ChatMessageWithInflightId } from "@/features/chats/store/useChats.store"
 import { useSecureStore } from "@/lib/secureStore"
-import { chatReplyToKey } from "@/features/chats/chatDrafts"
+import { chatReplyToKey, chatEditMessageKey } from "@/features/chats/chatDrafts"
 import { contactDisplayName } from "@filen/shared"
 import { useTranslation } from "react-i18next"
 import Avatar from "@/components/ui/avatar"
@@ -17,11 +17,13 @@ import useSuggestionSlot from "@/features/chats/hooks/useSuggestionSlot"
 
 export const ReplyTo = ({ chat }: { chat: Chat }) => {
 	const [chatReplyTo, setChatReplyTo] = useSecureStore<ChatMessageWithInflightId | null>(chatReplyToKey(chat.uuid), null)
+	// Both can be stored, by versions that kept the reply when an edit started. The edit is what sending does.
+	const [chatEditMessage] = useSecureStore<ChatMessageWithInflightId | null>(chatEditMessageKey(chat.uuid), null)
 	const textMutedForeground = useResolveClassNames("text-muted-foreground")
 	const { t } = useTranslation()
 
 	const info = useSuggestionSlot("reply", (othersVisible): { show: false } | { show: true; displayName: string } => {
-		if (!chatReplyTo || othersVisible) {
+		if (!chatReplyTo || chatEditMessage || othersVisible) {
 			return {
 				show: false
 			}

@@ -4,7 +4,7 @@ import { useSecureStore } from "@/lib/secureStore"
 import { chatInputValueKey } from "@/features/chats/chatDrafts"
 import useChatsStore, { type Suggestions } from "@/features/chats/store/useChats.store"
 import { useShallow } from "zustand/shallow"
-import { findClosestIndexString } from "@filen/shared"
+import { findClosestIndexString, replaceTextRange } from "@filen/shared"
 import PopupContainerView from "@/features/chats/components/chat/input/popupContainerView"
 import useSuggestionSlot from "@/features/chats/hooks/useSuggestionSlot"
 
@@ -36,8 +36,7 @@ export function AutocompleteSuggestions<T>({
 	// opens the popup — preserves the per-surface short-circuit from the original components.
 	singleTriggerTotalLength: number
 	getItems: (text: string) => T[]
-	// Returns the string appended after `value.slice(0, closestIndex)` to form the new input
-	// (e.g. `@user@host.com ` for mentions, `:emoji_name: ` for emojis).
+	// Returns the string that takes the place of the token before the cursor (e.g. `@user@host.com ` for mentions, `:emoji_name: ` for emojis).
 	buildReplacement: (item: T) => string
 	itemKey: (item: T) => string
 	renderItem: (item: T) => React.ReactNode
@@ -113,17 +112,14 @@ export function AutocompleteSuggestions<T>({
 								return
 							}
 
-							const replacedMessage = chatInputValue.slice(0, closestIndex) + buildReplacement(item)
+							// The native cursor follows on its own: it keeps its distance to the end of the text.
+							const replaced = replaceTextRange(chatInputValue, closestIndex, inputSelection.start, buildReplacement(item))
 
-							if (replacedMessage.length === 0) {
-								return
-							}
-
-							setChatInputValue(replacedMessage)
+							setChatInputValue(replaced.value)
 
 							useChatsStore.getState().setInputSelection({
-								start: replacedMessage.length,
-								end: replacedMessage.length
+								start: replaced.caret,
+								end: replaced.caret
 							})
 						}}
 					>

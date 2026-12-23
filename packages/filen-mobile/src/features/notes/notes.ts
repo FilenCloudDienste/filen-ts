@@ -48,7 +48,12 @@ const notes = {
 		const duplicated = wrapSdkNote(sdkResult.duplicated)
 
 		notesQueryUpdate({
-			updater: prev => [...prev.filter(n => n.uuid !== original.uuid && n.uuid !== duplicated.uuid), original, duplicated]
+			updater: prev => [
+				...prev.filter(n => n.uuid !== original.uuid && n.uuid !== duplicated.uuid),
+				// The SDK's copy is the snapshot it was given; the listed note may be newer.
+				prev.find(n => n.uuid === original.uuid) ?? original,
+				duplicated
+			]
 		})
 
 		return {

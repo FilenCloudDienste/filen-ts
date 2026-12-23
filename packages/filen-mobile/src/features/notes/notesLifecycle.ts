@@ -2,7 +2,7 @@ import auth from "@/lib/auth"
 import { type Note, type NoteHistory } from "@/types"
 import { wrapSdkNote } from "@/features/notes/utils"
 import { noteContentQueryUpdate } from "@/features/notes/queries/useNoteContent.query"
-import { notesQueryReplace } from "@/features/notes/queries/useNotesQuery"
+import { notesQueryPatch } from "@/features/notes/queries/useNotesQuery"
 import { dropNoteLocally } from "@/features/notes/notesRemoval"
 import { sync } from "@/features/notes/components/sync"
 import { toSignalOpts } from "@/lib/signals"
@@ -22,7 +22,9 @@ export async function setPinned({ note, pinned, signal }: { note: Note; pinned: 
 		)
 	)
 
-	notesQueryReplace(note)
+	notesQueryPatch(note.uuid, () => ({
+		pinned
+	}))
 
 	return note
 }
@@ -42,7 +44,9 @@ export async function setFavorited({ note, favorite, signal }: { note: Note; fav
 		)
 	)
 
-	notesQueryReplace(note)
+	notesQueryPatch(note.uuid, () => ({
+		favorite
+	}))
 
 	return note
 }
@@ -61,7 +65,10 @@ export async function archive({ note, signal }: { note: Note; signal?: AbortSign
 		)
 	)
 
-	notesQueryReplace(note)
+	notesQueryPatch(note.uuid, () => ({
+		archive: true,
+		trash: false
+	}))
 
 	return note
 }
@@ -80,7 +87,10 @@ export async function restore({ note, signal }: { note: Note; signal?: AbortSign
 		)
 	)
 
-	notesQueryReplace(note)
+	notesQueryPatch(note.uuid, () => ({
+		archive: false,
+		trash: false
+	}))
 
 	return note
 }
@@ -96,7 +106,14 @@ export async function restoreFromHistory({ note, history, signal }: { note: Note
 		)
 	)
 
-	notesQueryReplace(note)
+	const { preview, noteType, editedTimestamp, lastEditorId } = note
+
+	notesQueryPatch(note.uuid, () => ({
+		preview,
+		noteType,
+		editedTimestamp,
+		lastEditorId
+	}))
 
 	// A restore makes the note's content the restored version's content. The
 	// history entry's content is optional: when present, optimistically paint it
@@ -136,7 +153,10 @@ export async function trash({ note, signal }: { note: Note; signal?: AbortSignal
 		)
 	)
 
-	notesQueryReplace(note)
+	notesQueryPatch(note.uuid, () => ({
+		archive: false,
+		trash: true
+	}))
 
 	return note
 }

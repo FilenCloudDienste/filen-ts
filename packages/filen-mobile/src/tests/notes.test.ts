@@ -123,7 +123,7 @@ vi.mock("@filen/sdk-rs", () => ({
 
 import notes from "@/features/notes/notes"
 import { type Note, type NoteTag, type NoteParticipant } from "@/types"
-import { type NoteType } from "@filen/sdk-rs"
+import { type Contact, type NoteType } from "@filen/sdk-rs"
 import { fs } from "@/tests/mocks/expoFileSystem"
 import { makeNote, makeSdkNote } from "@/tests/fixtures/notes"
 import useAppStore from "@/stores/useApp.store"
@@ -669,6 +669,22 @@ describe("notes.setTitle", () => {
 		expect(result[1].uuid).toBe("note-uuid-2")
 		expect(result[1]).toBe(other)
 	})
+
+	it("changes only the title of the cached note", async () => {
+		const sdkClient = makeMockSdkClient({
+			setNoteTitle: vi.fn().mockResolvedValue(makeSdkNote("note-uuid-1", { title: "Updated", preview: "old" }))
+		})
+		mockGetSdkClients.mockResolvedValue({ authedSdkClient: sdkClient })
+
+		const live = makeNote({ uuid: "note-uuid-1", title: "Old", pinned: true, preview: "new" })
+
+		await notes.setTitle({ note: makeNote({ uuid: "note-uuid-1", title: "Old" }), newTitle: "Updated" })
+
+		const callArgs = mockNotesWithContentQueryUpdate.mock.calls[0]
+		if (!callArgs) throw new Error("expected a call")
+
+		expect(callArgs[0].updater([live])).toEqual([{ ...live, title: "Updated" }])
+	})
 })
 
 // ---------------------------------------------------------------------------
@@ -823,6 +839,23 @@ describe("notes.setType", () => {
 		expect(result[0].uuid).toBe("note-uuid-1")
 		expect(result[0].noteType).toBe("md")
 	})
+
+	it("changes only the type and the edit stamp of the cached note", async () => {
+		const changed = { noteType: "md" as unknown as NoteType, editedTimestamp: 9n, lastEditorId: 7n }
+		const sdkClient = makeMockSdkClient({
+			setNoteType: vi.fn().mockResolvedValue(makeSdkNote("note-uuid-1", { title: "Old", ...changed }))
+		})
+		mockGetSdkClients.mockResolvedValue({ authedSdkClient: sdkClient })
+
+		const live = makeNote({ uuid: "note-uuid-1", title: "New", pinned: true })
+
+		await notes.setType({ note: makeNote({ uuid: "note-uuid-1", title: "Old" }), type: "md" as unknown as NoteType })
+
+		const callArgs = mockNotesWithContentQueryUpdate.mock.calls[0]
+		if (!callArgs) throw new Error("expected a call")
+
+		expect(callArgs[0].updater([live])).toEqual([{ ...live, ...changed }])
+	})
 })
 
 // ---------------------------------------------------------------------------
@@ -917,6 +950,119 @@ describe("notes.setFavorited", () => {
 		await notes.setFavorited({ note, favorite: true })
 
 		expect(sdkClient.setNoteFavorited).toHaveBeenCalledTimes(1)
+	})
+})
+
+// ---------------------------------------------------------------------------
+// Tests: a note action leaves the rest of the live row alone
+// ---------------------------------------------------------------------------
+
+describe("note actions on a row that changed while they ran", () => {
+	beforeEach(() => {
+		mockGetSdkClients.mockReset()
+		mockNotesWithContentQueryUpdate.mockReset()
+	})
+
+	const kept = makeTag({ uuid: "tag-kept" })
+	const toggled = makeTag({ uuid: "tag-toggled" })
+	const other = makeTag({ uuid: "tag-other" })
+	const member = makeParticipant({ userId: 5n })
+	const added = makeParticipant({ userId: 55n })
+	const contact = { userId: 55n } as unknown as Contact
+
+	// The SDK answers with the note it was passed plus the one change.
+	const answer = (change: Partial<Note>) => vi.fn((note: Note) => Promise.resolve({ ...note, ...change }))
+
+	it.each<{
+		action: string
+		before?: Partial<Note>
+		client: Record<string, unknown>
+		run: (note: Note) => Promise<unknown>
+		live?: Partial<Note>
+		changed: Partial<Note>
+	}>([
+		{
+			action: "setPinned",
+			client: { setNotePinned: answer({ pinned: true }) },
+			run: note => notes.setPinned({ note, pinned: true }),
+			live: { favorite: true },
+			changed: { pinned: true }
+		},
+		{
+			action: "setFavorited",
+			client: { setNoteFavorited: answer({ favorite: true }) },
+			run: note => notes.setFavorited({ note, favorite: true }),
+			live: { pinned: true },
+			changed: { favorite: true }
+		},
+		{
+			action: "archive",
+			client: { archiveNote: answer({ archive: true, trash: false }) },
+			run: note => notes.archive({ note }),
+			live: { trash: true },
+			changed: { archive: true, trash: false }
+		},
+		{
+			action: "trash",
+			client: { trashNote: answer({ trash: true, archive: false }) },
+			run: note => notes.trash({ note }),
+			live: { archive: true },
+			changed: { trash: true, archive: false }
+		},
+		{
+			action: "restore",
+			before: { trash: true },
+			client: { restoreNote: answer({ trash: false, archive: false }) },
+			run: note => notes.restore({ note }),
+			live: { trash: true },
+			changed: { trash: false, archive: false }
+		},
+		{
+			action: "addTag",
+			client: {
+				addTagToNote: vi.fn((note: Note, tag: NoteTag) =>
+					Promise.resolve({ note: { ...note, tags: [...note.tags, tag] }, tag: { ...tag, editedTimestamp: 9n } })
+				)
+			},
+			run: note => notes.addTag({ note, tag: toggled }),
+			live: { tags: [other] },
+			changed: { tags: [other, { ...toggled, editedTimestamp: 9n }] }
+		},
+		{
+			action: "removeTag",
+			before: { tags: [kept, toggled] },
+			client: { removeTagFromNote: answer({ tags: [kept] }) },
+			run: note => notes.removeTag({ note, tag: toggled }),
+			live: { tags: [toggled, other] },
+			changed: { tags: [other] }
+		},
+		{
+			action: "addParticipants",
+			before: { participants: [member] },
+			client: { addNoteParticipant: answer({ participants: [member, added] }) },
+			run: note => notes.addParticipants({ note, contacts: [contact], permissionsWrite: false }),
+			live: { participants: [] },
+			changed: { participants: [added] }
+		},
+		{
+			action: "duplicate",
+			client: {
+				duplicateNote: vi.fn((note: Note) => Promise.resolve({ original: note, duplicated: makeSdkNote("note-uuid-2") }))
+			},
+			run: note => notes.duplicate({ note }),
+			changed: {}
+		}
+	])("$action changes only its own fields", async ({ before, client, run, live, changed }) => {
+		mockGetSdkClients.mockResolvedValue({ authedSdkClient: makeMockSdkClient(client) })
+
+		await run(makeNote(before))
+
+		// A content push landed while the action ran.
+		const row = makeNote({ ...before, title: "New", preview: "typed", editedTimestamp: 9000n, ...live })
+		const callArgs = mockNotesWithContentQueryUpdate.mock.calls[0]
+		if (!callArgs) throw new Error("expected a call")
+
+		expect(callArgs[0].updater([row])[0]).toEqual({ ...row, ...changed })
 	})
 })
 
@@ -1730,13 +1876,16 @@ describe("notes.setContent", () => {
 		expect(mockNoteContentQueryUpdate).not.toHaveBeenCalled()
 	})
 
-	it("notesWithContentQueryUpdate is always called with mapper that sets the metadata note fields", async () => {
+	it("changes only the preview and the edit stamp of the cached note", async () => {
+		const pushed = { preview: "fresh", editedTimestamp: 9n, lastEditorId: 7n }
 		const sdkClient = makeMockSdkClient({
-			setNoteContent: vi.fn().mockResolvedValue(makeSdkNote("note-uuid-1", { title: "Updated" }))
+			setNoteContent: vi.fn().mockResolvedValue(makeSdkNote("note-uuid-1", { title: "Old", ...pushed }))
 		})
 		mockGetSdkClients.mockResolvedValue({ authedSdkClient: sdkClient })
 
-		const note = makeNote({ uuid: "note-uuid-1" })
+		const note = makeNote({ uuid: "note-uuid-1", title: "Old" })
+		// Renamed and pinned while the push ran.
+		const live = makeNote({ uuid: "note-uuid-1", title: "New", pinned: true })
 
 		await notes.setContent({ note, content: "fresh content" })
 
@@ -1744,10 +1893,8 @@ describe("notes.setContent", () => {
 		const callArgs = mockNotesWithContentQueryUpdate.mock.calls[0]
 		if (!callArgs) throw new Error("expected a call")
 		const { updater } = callArgs[0]
-		const result = updater([note])
 
-		expect(result[0].uuid).toBe("note-uuid-1")
-		expect(result[0].title).toBe("Updated")
+		expect(updater([live])).toEqual([{ ...live, ...pushed }])
 	})
 })
 

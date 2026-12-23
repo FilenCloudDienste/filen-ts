@@ -12,6 +12,11 @@ export function chatEditMessageKey(chatUuid: string): string {
 	return `chatEditMessage:${chatUuid}`
 }
 
+// The draft and reply target an edit replaced, until it ends.
+export function chatPreEditDraftKey(chatUuid: string): string {
+	return `chatPreEditDraft:${chatUuid}`
+}
+
 export function chatDraftSecureStoreKeys(chatUuid: string): string[] {
-	return [chatInputValueKey(chatUuid), chatReplyToKey(chatUuid), chatEditMessageKey(chatUuid)]
+	return [chatInputValueKey(chatUuid), chatReplyToKey(chatUuid), chatEditMessageKey(chatUuid), chatPreEditDraftKey(chatUuid)]
 }

@@ -1,8 +1,7 @@
 import { type Chat as TChat } from "@/types"
 import type { ListRenderItemInfo } from "@/components/ui/virtualList"
 import MenuComponent, { type MenuButton } from "@/components/ui/menu"
-import { setSecureStoreValue } from "@/lib/secureStore"
-import { chatInputValueKey, chatReplyToKey, chatEditMessageKey } from "@/features/chats/chatDrafts"
+import { beginMessageEdit, beginReply } from "@/features/chats/messageEdit"
 import useChatsStore, { type ChatMessageWithInflightId } from "@/features/chats/store/useChats.store"
 import { useShallow } from "zustand/shallow"
 import { copyToClipboard } from "@/lib/clipboard"
@@ -130,7 +129,7 @@ export const Menu = ({
 						title: t("reply"),
 						icon: "reply" as const,
 						onPress: () => {
-							setSecureStoreValue<ChatMessageWithInflightId | null>(chatReplyToKey(chat.uuid), info.item)
+							beginReply(chat.uuid, info.item)
 
 							events.emit("focusChatInput", {
 								chatUuid: chat.uuid
@@ -150,13 +149,7 @@ export const Menu = ({
 											return
 										}
 
-										setSecureStoreValue<ChatMessageWithInflightId | null>(chatEditMessageKey(chat.uuid), info.item)
-										setSecureStoreValue<string>(chatInputValueKey(chat.uuid), info.item.inner.message)
-
-										useChatsStore.getState().setInputSelection({
-											start: 0,
-											end: 0
-										})
+										beginMessageEdit(chat.uuid, info.item)
 
 										events.emit("focusChatInput", {
 											chatUuid: chat.uuid

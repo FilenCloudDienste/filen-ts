@@ -5,7 +5,7 @@ import { chatsQueryGet, chatsQueryUpdate, replaceChatInCache } from "@/features/
 import { wrapChat, wrapQueryMessage, NO_INFLIGHT_ID } from "@/features/chats/chatsWrap"
 import events from "@/lib/events"
 import { purgeChatInflightState } from "@/features/chats/chatsInflight"
-import { dropChatFromCachesDeferred, patchChatMessage } from "@/features/chats/chats"
+import { dropChatFromCachesDeferred, newestCachedMessage, patchChatMessage } from "@/features/chats/chats"
 import logger from "@/lib/logger"
 import auth from "@/lib/auth"
 import { newestMessage } from "@filen/shared"
@@ -308,14 +308,10 @@ export async function handleChatEvent({ event }: { event: ChatSocketEvent }): Pr
 			// If the deleted message was the chat's lastMessage, the chats-list preview (a SEPARATE query)
 			// would keep showing the deleted text — recompute it to the newest remaining message (or null).
 			if (chat.lastMessage?.inner.uuid === inner.uuid) {
-				const remaining = chatMessagesQueryGet({ uuid: chat.uuid }) ?? []
-				const newLast = remaining.reduce<(typeof remaining)[number] | null>(
-					(latest, m) => (!latest || m.sentTimestamp > latest.sentTimestamp ? m : latest),
-					null
-				)
+				const lastMessage = newestCachedMessage(chat.uuid)
 
 				chatsQueryUpdate({
-					updater: prev => prev.map(c => (c.uuid === chat.uuid ? { ...c, lastMessage: newLast ?? undefined } : c))
+					updater: prev => prev.map(c => (c.uuid === chat.uuid ? { ...c, lastMessage } : c))
 				})
 			}
 

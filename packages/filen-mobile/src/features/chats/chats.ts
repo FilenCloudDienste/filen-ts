@@ -1,8 +1,8 @@
 import auth from "@/lib/auth"
 import { ensureDotFilenSubdirectory } from "@/lib/dotFilenDirectory"
 import { type ChatMessagePartial, type ChatTypingType, type Contact, type ChatParticipant, AnyNormalDir } from "@filen/sdk-rs"
-import { type Chat, type ChatMessage } from "@/types"
-import { chatsQueryUpdate, chatsQueryFetch, chatsQueryGet, replaceChatInCache } from "@/features/chats/queries/useChats.query"
+import { type Chat, type ChatMessage, type DriveItem } from "@/types"
+import { chatsQueryUpdate, chatsQueryFetch, chatsQueryGet, chatsQueryPatch } from "@/features/chats/queries/useChats.query"
 import {
 	chatMessagesQueryUpdate,
 	chatMessagesQueryFetch,
@@ -11,7 +11,8 @@ import {
 } from "@/features/chats/queries/useChatMessages.query"
 import { cachedMessagesMatchLastMessage } from "@/features/chats/chatSelectors"
 import { wrapChat, wrapMessage, withoutInflight } from "@/features/chats/chatsWrap"
-import { DOT_FILEN_SUBDIRS, Semaphore, run, runOrThrow } from "@filen/shared"
+import { CHAT_VIDEO_FRAME_WIDTH } from "@/features/chats/videoFrameWidth"
+import { DOT_FILEN_SUBDIRS, Semaphore, run, newestMessage, type Result } from "@filen/shared"
 import transfers from "@/features/transfers/transfers"
 import drive from "@/features/drive/drive"
 import { unwrapFileMeta, unwrappedFileIntoDriveItem, makeDriveItemPublicLink } from "@/lib/sdkUnwrap"
@@ -52,6 +53,27 @@ export function patchChatMessage({ chatUuid, messageUuid, patch }: { chatUuid: s
 	})
 
 	useChatsStore.getState().patchOlderMessage(messageUuid, patch)
+}
+
+// The chat's newest message still cached, e.g. for the list once its last one is deleted.
+export function newestCachedMessage(chatUuid: string): ChatMessage | undefined {
+	return chatMessagesQueryGet({ uuid: chatUuid })?.reduce<ChatMessage | undefined>(
+		(latest, m) => (!latest || m.sentTimestamp > latest.sentTimestamp ? m : latest),
+		undefined
+	)
+}
+
+// `errors` holds what failed beside the links that were created.
+type GeneratedLinks = {
+	links: string[]
+	errors: unknown[]
+}
+
+function collectLinks(results: Result<string[]>[]): GeneratedLinks {
+	return {
+		links: results.flatMap(result => (result.success ? result.data : [])),
+		errors: results.flatMap(result => (result.success ? [] : [result.error]))
+	}
 }
 
 class Chats {
@@ -105,9 +127,11 @@ class Chats {
 		// Reconcile the query cache immediately off the committed chat: drop the optimistic
 		// in-flight copy (matched by inflightId) and any prior copy of the same server uuid,
 		// then append the committed message.
-		replaceChatInCache(chat)
-
 		if (lastMessage) {
+			chatsQueryPatch(chat.uuid, live => ({
+				lastMessage: newestMessage(live.lastMessage, lastMessage)
+			}))
+
 			chatMessagesQueryUpdate({
 				params: {
 					uuid: chat.uuid
@@ -153,6 +177,9 @@ class Chats {
 
 	public async deleteMessage({ chat, message, signal }: { chat: Chat; message: ChatMessage; signal?: AbortSignal }) {
 		const { authedSdkClient } = await auth.getSdkClients()
+		const messageUuid = message.inner.uuid
+		// The SDK looks the new last message up only when the chat it was given ended at the deleted one.
+		const sdkHasLastMessage = chat.lastMessage?.inner.uuid === messageUuid
 
 		chat = wrapChat(
 			await authedSdkClient.deleteMessage(
@@ -162,13 +189,21 @@ class Chats {
 			)
 		)
 
-		replaceChatInCache(chat)
+		const { uuid, lastMessage } = chat
 
 		patchChatMessage({
-			chatUuid: chat.uuid,
-			messageUuid: message.inner.uuid,
+			chatUuid: uuid,
+			messageUuid,
 			patch: "delete"
 		})
+
+		chatsQueryPatch(uuid, live =>
+			live.lastMessage?.inner.uuid === messageUuid
+				? {
+						lastMessage: sdkHasLastMessage ? lastMessage : newestCachedMessage(uuid)
+					}
+				: {}
+		)
 
 		return chat
 	}
@@ -262,7 +297,11 @@ class Chats {
 			)
 		)
 
-		replaceChatInCache(chat)
+		const { name } = chat
+
+		chatsQueryPatch(chat.uuid, () => ({
+			name
+		}))
 
 		return chat
 	}
@@ -312,7 +351,11 @@ class Chats {
 			)
 		)
 
-		replaceChatInCache(chat)
+		const { muted } = chat
+
+		chatsQueryPatch(chat.uuid, () => ({
+			muted
+		}))
 
 		return chat
 	}
@@ -344,23 +387,30 @@ class Chats {
 
 		const { authedSdkClient } = await auth.getSdkClients()
 
-		// Sequential by design: each add threads the previous result so the single cache write below
-		// reflects EVERY new participant. Adding them in parallel (Promise.all) had each call compute
-		// "base chat + its own contact" from the same stale chat, so the last write to resolve
-		// clobbered the others — only one new participant survived in the cache until a refetch.
+		// Sequential by design: each add threads the previous result, so the returned chat and the single
+		// cache write below hold EVERY new participant.
 		let updated = chat
 
-		for (const contact of toAdd) {
-			updated = wrapChat(
-				await authedSdkClient.addChatParticipant(
-					updated,
-					contact,
-					toSignalOpts(signal)
+		try {
+			for (const contact of toAdd) {
+				updated = wrapChat(
+					await authedSdkClient.addChatParticipant(
+						updated,
+						contact,
+						toSignalOpts(signal)
+					)
 				)
-			)
-		}
+			}
+		} finally {
+			// Also on a partial failure: the participants already added are in the chat.
+			if (updated !== chat) {
+				const added = updated.participants.filter(p => toAdd.some(contact => contact.userId === p.userId))
 
-		replaceChatInCache(updated)
+				chatsQueryPatch(chat.uuid, live => ({
+					participants: [...live.participants, ...added.filter(p => !live.participants.some(l => l.userId === p.userId))]
+				}))
+			}
+		}
 
 		return updated
 	}
@@ -380,7 +430,10 @@ class Chats {
 			)
 		)
 
-		replaceChatInCache(chat)
+		// Never the returned list: in a bulk removal each answer lacks only its own participant.
+		chatsQueryPatch(chat.uuid, live => ({
+			participants: live.participants.filter(p => p.userId !== participant.userId)
+		}))
 
 		return chat
 	}
@@ -419,14 +472,23 @@ class Chats {
 		).map(wrapChat)
 
 		// Each returned chat is the one passed in with its focus time moved, so only that is taken: a message
-		// that landed during the call stays the row's lastMessage.
-		const cachedChats = chatsQueryGet()
+		// that landed during the call stays the row's lastMessage. Only forward: a list read during the call
+		// may hold another device's later one.
+		const focusTimes = new Map(chats.map(chat => [chat.uuid, chat.lastFocus]))
 
-		for (const chat of chats) {
-			const cached = cachedChats?.find(c => c.uuid === chat.uuid)
+		chatsQueryUpdate({
+			updater: prev =>
+				prev.map(c => {
+					const lastFocus = focusTimes.get(c.uuid)
 
-			replaceChatInCache(cached ? { ...cached, lastFocus: chat.lastFocus } : chat)
-		}
+					return lastFocus !== undefined && (c.lastFocus === undefined || lastFocus > c.lastFocus)
+						? {
+								...c,
+								lastFocus
+							}
+						: c
+				})
+		})
 
 		return chats
 	}
@@ -501,8 +563,9 @@ class Chats {
 	}
 
 	// Uploads the given local assets into the chat-uploads directory, enables a public
-	// link for each resulting file and returns the shareable link strings. Silent: throws
-	// on failure, never surfaces UI — callers own the loading/error UX.
+	// link for each resulting file and returns the shareable link strings, in the order of the assets.
+	// One asset's failure leaves the others alone and is returned beside their links; only what stops
+	// the whole batch before any upload throws. Never surfaces UI — callers own the loading/error UX.
 	public async uploadAssetsAndGenerateLinks(
 		assets: {
 			uri: string
@@ -510,7 +573,7 @@ class Chats {
 			lastModified?: number
 			mimeType?: string
 		}[]
-	): Promise<string[]> {
+	): Promise<GeneratedLinks> {
 		const assetFiles = assets.map(asset => new FileSystem.File(asset.uri))
 		let parent: AnyNormalDir
 
@@ -535,10 +598,10 @@ class Chats {
 			throw e
 		}
 
-		return (
+		return collectLinks(
 			await Promise.all(
-				assets.map(async asset => {
-					const uploadedLinks = await runOrThrow(async defer => {
+				assets.map(asset =>
+					run(async defer => {
 						const assetFile = new FileSystem.File(asset.uri)
 
 						defer(() => {
@@ -564,7 +627,8 @@ class Chats {
 							parent,
 							name: `${assetNameParsed.name}.${Date.now()}${assetNameParsed.ext}`,
 							modified: asset.lastModified,
-							mime: asset.mimeType
+							mime: asset.mimeType,
+							thumbnailWidth: CHAT_VIDEO_FRAME_WIDTH
 						})
 
 						if (!uploadResult) {
@@ -575,49 +639,53 @@ class Chats {
 
 						const items = uploadResult.files.map(f => unwrappedFileIntoDriveItem(unwrapFileMeta(f)))
 
-						const links = (
-							await Promise.all(
-								items.map(async item => {
-									// The uuid was minted by this upload, so no link can exist yet.
-									const link = await drive.enablePublicLink({
-										item,
-										knownAbsent: true
-									})
-
-									if (link.type !== "file") {
-										logger.warn("chats", "public link for uploaded asset is not file type", { linkType: link.type, assetName: asset.name })
-
-										return null
-									}
-
-									return {
-										link: link.link,
-										item
-									}
+						const links = await Promise.all(
+							items.map(async item => {
+								// The uuid was minted by this upload, so no link can exist yet.
+								const link = await drive.enablePublicLink({
+									item,
+									knownAbsent: true
 								})
-							)
-						).filter((l): l is NonNullable<typeof l> => l !== null)
 
-						return links
-					})
+								if (link.type !== "file") {
+									logger.warn("chats", "public link for uploaded asset is not file type", { linkType: link.type, assetName: asset.name })
 
-					const links = uploadedLinks
-						.map(link => {
-							return makeDriveItemPublicLink({
-								item: link.item,
-								linkUuid: link.link.linkUuid
+									return null
+								}
+
+								return makeDriveItemPublicLink({
+									item,
+									linkUuid: link.link.linkUuid
+								})
 							})
-						})
-						.filter((l): l is NonNullable<typeof l> => l !== null)
+						)
 
-					if (links.length === 0) {
-						return []
-					}
-
-					return links
-				})
+						return links.filter(link => link !== null)
+					})
+				)
 			)
-		).flat()
+		)
+	}
+
+	// The public links of the given drive items, in their order; an item's failure leaves the others alone.
+	public async generateDriveItemLinks(items: DriveItem[]): Promise<GeneratedLinks> {
+		return collectLinks(
+			await Promise.all(
+				items.map(item =>
+					run(async () => {
+						const { link } = await drive.enablePublicLink({
+							item
+						})
+						const url = makeDriveItemPublicLink({
+							item,
+							linkUuid: link.linkUuid
+						})
+
+						return url === null ? [] : [url]
+					})
+				)
+			)
+		)
 	}
 }
 

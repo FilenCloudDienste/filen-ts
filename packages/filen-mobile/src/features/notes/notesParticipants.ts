@@ -2,7 +2,7 @@ import auth from "@/lib/auth"
 import { type Contact } from "@filen/sdk-rs"
 import { type Note, type NoteParticipant } from "@/types"
 import { wrapSdkNote } from "@/features/notes/utils"
-import { notesQueryReplace, notesQueryPatch } from "@/features/notes/queries/useNotesQuery"
+import { notesQueryPatch } from "@/features/notes/queries/useNotesQuery"
 import { dropNoteLocally } from "@/features/notes/notesRemoval"
 import { sync } from "@/features/notes/components/sync"
 import { toSignalOpts } from "@/lib/signals"
@@ -98,7 +98,11 @@ export async function addParticipants({
 	} finally {
 		// Also on a partial failure: keep the participants already added; a retry then skips them.
 		if (updated !== note) {
-			notesQueryReplace(updated)
+			const added = updated.participants.filter(p => toAdd.some(contact => contact.userId === p.userId))
+
+			notesQueryPatch(note.uuid, live => ({
+				participants: [...live.participants, ...added.filter(p => !live.participants.some(l => l.userId === p.userId))]
+			}))
 		}
 	}
 

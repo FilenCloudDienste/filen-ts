@@ -694,6 +694,13 @@ export function setSecureStoreValue<T>(key: string, value: T): void {
 	})()
 }
 
+/**
+ * One-off read that waits for the writes already queued on the key by setSecureStoreValue and the hooks.
+ */
+export async function settledSecureStoreValue<T>(key: string): Promise<T | null> {
+	return await secureStoreFlushMutexes.for(key).withPermit(() => secureStore.get<T>(key))
+}
+
 export function useSecureStore<T>(key: string, initialValue: T): [T, (fn: T | ((prev: T) => T)) => void] {
 	const [state, setState] = useState<T>(() => (cache.secureStore.get(key) as T | undefined) ?? initialValue)
 	const lastValueRef = useRef<T>(state)

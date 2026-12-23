@@ -2,7 +2,7 @@ import auth from "@/lib/auth"
 import { type Note, type NoteTag } from "@/types"
 import { wrapSdkNote, wrapSdkNoteTag } from "@/features/notes/utils"
 import { notesTagsQueryUpdate } from "@/features/notes/queries/useNotesTags.query"
-import { notesQueryUpdate, notesQueryReplace } from "@/features/notes/queries/useNotesQuery"
+import { notesQueryUpdate, notesQueryPatch } from "@/features/notes/queries/useNotesQuery"
 import { toSignalOpts } from "@/lib/signals"
 
 export async function addTag({ note, tag, signal }: { note: Note; tag: NoteTag; signal?: AbortSignal }) {
@@ -11,7 +11,7 @@ export async function addTag({ note, tag, signal }: { note: Note; tag: NoteTag; 
 	}
 
 	const { authedSdkClient } = await auth.getSdkClients()
-	const { note: modifiedNoteSdk } = await authedSdkClient.addTagToNote(
+	const { note: modifiedNoteSdk, tag: addedTagSdk } = await authedSdkClient.addTagToNote(
 		note,
 		tag,
 		toSignalOpts(signal)
@@ -19,7 +19,11 @@ export async function addTag({ note, tag, signal }: { note: Note; tag: NoteTag; 
 
 	const modifiedNote = wrapSdkNote(modifiedNoteSdk)
 
-	notesQueryReplace(modifiedNote)
+	const addedTag = wrapSdkNoteTag(addedTagSdk)
+
+	notesQueryPatch(note.uuid, live => ({
+		tags: [...live.tags.filter(t => t.uuid !== addedTag.uuid), addedTag]
+	}))
 
 	return modifiedNote
 }
@@ -39,7 +43,9 @@ export async function removeTag({ note, tag, signal }: { note: Note; tag: NoteTa
 		)
 	)
 
-	notesQueryReplace(note)
+	notesQueryPatch(note.uuid, live => ({
+		tags: live.tags.filter(t => t.uuid !== tag.uuid)
+	}))
 
 	return note
 }

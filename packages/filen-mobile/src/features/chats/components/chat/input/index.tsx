@@ -14,9 +14,9 @@ import useChatsStore, { type ChatMessageWithInflightId } from "@/features/chats/
 import { useShallow } from "zustand/shallow"
 import { useSecureStore } from "@/lib/secureStore"
 import { chatInputValueKey, chatReplyToKey, chatEditMessageKey } from "@/features/chats/chatDrafts"
+import { endSavedMessageEdit, restorePreEditDraft, setInputCaret } from "@/features/chats/messageEdit"
 import { cn, run, runOrThrow, runEffect } from "@filen/shared"
 import { useStringifiedClient } from "@/lib/auth"
-import { makeDriveItemPublicLink } from "@/lib/sdkUnwrap"
 import useEffectOnce from "@/hooks/useEffectOnce"
 import { randomUUID } from "expo-crypto"
 import chats from "@/features/chats/chats"
@@ -33,7 +33,6 @@ import Menu from "@/components/ui/menu"
 import { pickDocuments } from "@/lib/documentPicker"
 import { pickMedia, pickedAssetName, type MediaSource } from "@/lib/mediaPicker"
 import { selectDriveItems } from "@/features/drive/driveSelectSession"
-import drive from "@/features/drive/drive"
 import useAccountQuery, { isAccountSubscribed } from "@/queries/useAccount.query"
 import MentionSuggestions from "@/features/chats/components/chat/input/mentionSuggestions"
 import EmojiSuggestions from "@/features/chats/components/chat/input/emojiSuggestions"
@@ -134,6 +133,43 @@ export async function flushInflightMessagesWithAlert(): Promise<void> {
 	}
 }
 
+async function generateAndInsertLinks(
+	generate: () => ReturnType<typeof chats.generateDriveItemLinks>,
+	insertLinks: (links: string[]) => void
+): Promise<void> {
+	const result = await runWithLoading(generate)
+
+	if (!result.success) {
+		logger.error("chats", "generateAndInsertLinks failed", { error: result.error })
+		alerts.error(result.error)
+
+		return
+	}
+
+	const { links, errors } = result.data
+
+	if (links.length > 0) {
+		insertLinks(links)
+	}
+
+	for (const error of errors) {
+		logger.error("chats", "generateAndInsertLinks item failed", { error })
+	}
+
+	// One for the batch: a banner replaces the one before it.
+	if (errors.length > 0) {
+		alerts.error(errors[0])
+	}
+}
+
+async function restoreDraft(chatUuid: string): Promise<void> {
+	const draft = await restorePreEditDraft(chatUuid)
+
+	if (draft !== null) {
+		setInputCaret(draft.length)
+	}
+}
+
 const Input = ({ chat }: { chat: Chat }) => {
 	const { t } = useTranslation()
 	const insets = useSafeAreaInsets()
@@ -150,7 +186,7 @@ const Input = ({ chat }: { chat: Chat }) => {
 
 	const accountQuery = useAccountQuery()
 
-	const userIsSubbed = isAccountSubscribed(accountQuery)
+	const attachDisabled = !isAccountSubscribed(accountQuery) || !isOnline
 
 	// Read through a ref so the attach menu's handlers, and the native menu config built from them, don't change on
 	// every keystroke. Links land only after an upload behind the full-screen loader, so the committed draft is current.
@@ -177,22 +213,7 @@ const Input = ({ chat }: { chat: Chat }) => {
 	}
 
 	const uploadAssetsAndInsert = async (assets: Parameters<typeof chats.uploadAssetsAndGenerateLinks>[0]) => {
-		const result = await runWithLoading(async () => {
-			return await chats.uploadAssetsAndGenerateLinks(assets)
-		})
-
-		if (!result.success) {
-			logger.error("chats", "uploadAssetsAndInsert failed", { error: result.error })
-			alerts.error(result.error)
-
-			return
-		}
-
-		if (result.data.length === 0) {
-			return
-		}
-
-		insertLinksIntoInput(result.data)
+		await generateAndInsertLinks(() => chats.uploadAssetsAndGenerateLinks(assets), insertLinksIntoInput)
 	}
 
 	const pickAndInsert = async (source: MediaSource) => {
@@ -252,16 +273,7 @@ const Input = ({ chat }: { chat: Chat }) => {
 
 			signalStopped(chat)
 
-			inputRef.current?.clear()
-
-			setChatInputValue("")
-			setChatReplyTo(null)
-
-			useChatsStore.getState().setInputSelection({
-				start: 0,
-				end: 0
-			})
-
+			// The text stays in the field until the edit is saved, so a failed one keeps it.
 			if (chatEditMessage) {
 				const result = await runWithLoading(async () => {
 					return await chats.editMessage({
@@ -275,20 +287,23 @@ const Input = ({ chat }: { chat: Chat }) => {
 					logger.error("chats", "editMessage failed", { error: result.error })
 					alerts.error(result.error)
 
-					setChatInputValue(normalizedMessage)
-
-					useChatsStore.getState().setInputSelection({
-						start: normalizedMessage.length,
-						end: normalizedMessage.length
-					})
-
 					return
 				}
 
-				setChatEditMessage(null)
+				await endSavedMessageEdit(chat.uuid, normalizedMessage)
 
 				return
 			}
+
+			inputRef.current?.clear()
+
+			setChatInputValue("")
+			setChatReplyTo(null)
+
+			useChatsStore.getState().setInputSelection({
+				start: 0,
+				end: 0
+			})
 
 			const sentTimestamp = Date.now()
 			const inflightId = randomUUID()
@@ -351,6 +366,8 @@ const Input = ({ chat }: { chat: Chat }) => {
 		useChatsStore.getState().setInputFocused(false)
 
 		signalStopped(chat)
+
+		restoreDraft(chat.uuid)
 	}
 
 	const onFocus = () => {
@@ -391,6 +408,16 @@ const Input = ({ chat }: { chat: Chat }) => {
 
 		return () => {
 			cleanup()
+		}
+	}, [chat.uuid])
+
+	// An edit cancelled by emptying the field gives the draft back when the chat is left, or when it opens again if
+	// the app ended before that.
+	useEffect(() => {
+		restoreDraft(chat.uuid)
+
+		return () => {
+			restorePreEditDraft(chat.uuid)
 		}
 	}, [chat.uuid])
 
@@ -435,7 +462,7 @@ const Input = ({ chat }: { chat: Chat }) => {
 			>
 				<Menu
 					type="dropdown"
-					disabled={!userIsSubbed || !isOnline}
+					disabled={attachDisabled}
 					buttons={[
 						{
 							id: "addMedia",
@@ -501,49 +528,18 @@ const Input = ({ chat }: { chat: Chat }) => {
 									return
 								}
 
-								const items = selectDriveItemsResult.data.selectedItems
+								const items = selectDriveItemsResult.data.selectedItems.flatMap(item => (item.type === "driveItem" ? [item.data] : []))
 
-								const result = await runWithLoading(async () => {
-									return await Promise.all(
-										items.map(async item => {
-											if (item.type !== "driveItem") {
-												return null
-											}
-
-											const link = await drive.enablePublicLink({
-												item: item.data
-											})
-
-											return makeDriveItemPublicLink({
-												item: item.data,
-												linkUuid: link.link.linkUuid
-											})
-										})
-									)
-								})
-
-								if (!result.success) {
-									logger.error("chats", "addDriveItems enable public link failed", { error: result.error })
-									alerts.error(result.error)
-
-									return
-								}
-
-								const validLinks = result.data.filter((l): l is NonNullable<typeof l> => l !== null)
-
-								if (validLinks.length === 0) {
-									return
-								}
-
-								insertLinksIntoInput(validLinks)
+								await generateAndInsertLinks(() => chats.generateDriveItemLinks(items), insertLinksIntoInput)
 							}
 						}
 					]}
 				>
-					<CrossGlassContainerView disableInteraction={!userIsSubbed}>
+					<CrossGlassContainerView disableInteraction={attachDisabled}>
 						<PressableScale
-							className={cn("items-center justify-center size-11", !userIsSubbed && "opacity-50 pointer-events-none")}
+							className={cn("items-center justify-center size-11", attachDisabled && "opacity-50 pointer-events-none")}
 							rippleColor="transparent"
+							enabled={!attachDisabled}
 						>
 							<Ionicons
 								name="add-outline"

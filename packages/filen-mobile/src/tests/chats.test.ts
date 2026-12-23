@@ -61,7 +61,12 @@ vi.mock("@/features/chats/queries/useChats.query", () => ({
 	chatsQueryUpdate: mockChatsQueryUpdate,
 	chatsQueryGet: mockChatsQueryGet,
 	chatsQueryFetch: mockChatsQueryFetch,
-	replaceChatInCache: mockReplaceChatInCache
+	replaceChatInCache: mockReplaceChatInCache,
+	chatsQueryPatch: (uuid: string, patch: (live: Chat) => Partial<Chat>) => {
+		mockChatsQueryUpdate({
+			updater: (prev: Chat[]) => prev.map(c => (c.uuid === uuid ? { ...c, ...patch(c) } : c))
+		})
+	}
 }))
 
 vi.mock("@/features/chats/queries/useChatMessages.query", () => ({
@@ -108,13 +113,13 @@ vi.mock("@/features/chats/chatsInflight", () => ({
 }))
 
 import chats from "@/features/chats/chats"
-import type { Chat } from "@/types"
+import type { Chat, DriveItem } from "@/types"
 import type { Contact } from "@filen/sdk-rs"
 import useChatsStore, { type ChatMessageWithInflightId } from "@/features/chats/store/useChats.store"
 import { makeChat, makeChatMessage, makeParticipant } from "@/tests/fixtures/chats"
 import transfers from "@/features/transfers/transfers"
 import drive from "@/features/drive/drive"
-import { makeDriveItemPublicLink, unwrappedFileIntoDriveItem } from "@/lib/sdkUnwrap"
+import { makeDriveItemPublicLink, unwrapFileMeta, unwrappedFileIntoDriveItem } from "@/lib/sdkUnwrap"
 import { fs } from "@/tests/mocks/expoFileSystem"
 
 // `inner` overrides REPLACE the inner object here (callers pass `{ inner: { uuid } }` and rely on it).
@@ -140,6 +145,11 @@ function getLastMessagesUpdater(): (prev: ChatMessageWithInflightId[]) => ChatMe
 	const lastCall = calls[calls.length - 1]
 
 	return lastCall![0].updater
+}
+
+// What the cached list holds once every chats-list write of the test ran on it, in order.
+function chatsAfterWrites(cached: Chat[]): Chat[] {
+	return mockChatsQueryUpdate.mock.calls.reduce<Chat[]>((prev, [{ updater }]) => updater(prev), cached)
 }
 
 describe("chats.editMessage", () => {
@@ -383,7 +393,7 @@ describe("chats.mute", () => {
 
 		expect(result).toBe(chat)
 		expect(mockGetSdkClients).not.toHaveBeenCalled()
-		expect(mockReplaceChatInCache).not.toHaveBeenCalled()
+		expect(mockChatsQueryUpdate).not.toHaveBeenCalled()
 	})
 
 	it("returns the original chat without SDK call when unmuting an already-unmuted chat", async () => {
@@ -420,16 +430,16 @@ describe("chats.mute", () => {
 		expect(result.muted).toBe(false)
 	})
 
-	it("writes the muted chat back to the cache", async () => {
-		const chat = makeChat({ muted: false, uuid: "chat-mute-3" })
+	it("changes only the cached chat's mute state", async () => {
+		const chat = makeChat({ muted: false, uuid: "chat-mute-3", name: "old" })
+		const live = { ...chat, name: "new", lastFocus: 9n }
 		const sdkResult = { ...chat, muted: true, key: "some-key" }
 
 		mockSdkClient.muteChat.mockResolvedValueOnce(sdkResult)
 
 		const result = await chats.mute({ chat, mute: true })
 
-		expect(mockReplaceChatInCache).toHaveBeenCalledOnce()
-		expect(mockReplaceChatInCache).toHaveBeenCalledWith(result)
+		expect(chatsAfterWrites([live])).toEqual([{ ...live, muted: true }])
 		expect(result.muted).toBe(true)
 	})
 
@@ -577,19 +587,34 @@ describe("chats.addParticipants (single contact)", () => {
 		expect(result.undecryptable).toBe(false)
 	})
 
-	it("writes the updated chat back to the cache", async () => {
-		const chat = makeChat({ participants: [], uuid: "chat-add-p" })
-		const contact = { userId: 55n, email: "p@test.com" } as unknown as Contact
+	it("adds only the new member to the cached chat", async () => {
+		const left = makeParticipant(1n, "left@test.com")
+		const joined = makeParticipant(2n, "joined@test.com")
 		const newParticipant = makeParticipant(55n, "p@test.com")
-		const sdkResult = { ...chat, key: "some-key", participants: [newParticipant] }
+		const chat = makeChat({ participants: [left], uuid: "chat-add-p", name: "old" })
+		const live = { ...chat, participants: [joined], name: "new" }
+		const contact = { userId: 55n, email: "p@test.com" } as unknown as Contact
+		const sdkResult = { ...chat, key: "some-key", participants: [left, newParticipant] }
 
 		mockSdkClient.addChatParticipant.mockResolvedValueOnce(sdkResult)
 
 		const result = await chats.addParticipants({ chat, contacts: [contact] })
 
-		expect(mockReplaceChatInCache).toHaveBeenCalledOnce()
-		expect(mockReplaceChatInCache).toHaveBeenCalledWith(result)
-		expect(result.participants).toHaveLength(1)
+		expect(chatsAfterWrites([live])).toEqual([{ ...live, participants: [joined, newParticipant] }])
+		expect(result.participants).toHaveLength(2)
+	})
+
+	it("adds no second entry for a member its socket event already added", async () => {
+		const newParticipant = makeParticipant(55n, "p@test.com")
+		const chat = makeChat({ participants: [], uuid: "chat-add-p2" })
+		const live = { ...chat, participants: [newParticipant] }
+		const contact = { userId: 55n, email: "p@test.com" } as unknown as Contact
+
+		mockSdkClient.addChatParticipant.mockResolvedValueOnce({ ...chat, participants: [newParticipant] })
+
+		await chats.addParticipants({ chat, contacts: [contact] })
+
+		expect(chatsAfterWrites([live])).toEqual([live])
 	})
 })
 
@@ -623,10 +648,24 @@ describe("chats.addParticipants (bulk)", () => {
 		expect(mockSdkClient.addChatParticipant.mock.calls[1]?.[0].participants).toHaveLength(1)
 
 		// A single cache write, carrying BOTH new participants.
-		expect(mockReplaceChatInCache).toHaveBeenCalledOnce()
-		expect(mockReplaceChatInCache).toHaveBeenCalledWith(result)
+		expect(mockChatsQueryUpdate).toHaveBeenCalledOnce()
+		expect(chatsAfterWrites([chat])[0]?.participants.map(p => p.userId)).toEqual([55n, 66n])
 		expect(result.uuid).toBe("chat-bulk")
 		expect(result.participants).toHaveLength(2)
+	})
+
+	it("keeps the members already added when a later one fails", async () => {
+		const chat = makeChat({ participants: [], uuid: "chat-bulk-partial" })
+		const contactA = { userId: 55n, email: "a@test.com" } as unknown as Contact
+		const contactB = { userId: 66n, email: "b@test.com" } as unknown as Contact
+
+		mockSdkClient.addChatParticipant
+			.mockResolvedValueOnce({ ...chat, participants: [makeParticipant(55n, "a@test.com")] })
+			.mockRejectedValueOnce(new Error("offline"))
+
+		await expect(chats.addParticipants({ chat, contacts: [contactA, contactB] })).rejects.toThrow("offline")
+
+		expect(chatsAfterWrites([chat])[0]?.participants.map(p => p.userId)).toEqual([55n])
 	})
 
 	it("returns the original chat without touching SDK or cache when all contacts already exist", async () => {
@@ -639,7 +678,7 @@ describe("chats.addParticipants (bulk)", () => {
 		expect(result).toBe(chat)
 		expect(mockGetSdkClients).not.toHaveBeenCalled()
 		expect(mockSdkClient.addChatParticipant).not.toHaveBeenCalled()
-		expect(mockReplaceChatInCache).not.toHaveBeenCalled()
+		expect(mockChatsQueryUpdate).not.toHaveBeenCalled()
 	})
 })
 
@@ -659,7 +698,7 @@ describe("chats.removeParticipant", () => {
 
 		expect(result).toBe(chat)
 		expect(mockGetSdkClients).not.toHaveBeenCalled()
-		expect(mockReplaceChatInCache).not.toHaveBeenCalled()
+		expect(mockChatsQueryUpdate).not.toHaveBeenCalled()
 	})
 
 	it("calls SDK removeChatParticipant and returns wrapped result when participant exists", async () => {
@@ -676,17 +715,18 @@ describe("chats.removeParticipant", () => {
 		expect(result.undecryptable).toBe(false)
 	})
 
-	it("writes the updated chat back to the cache", async () => {
-		const participant = makeParticipant(22n, "r@test.com")
-		const chat = makeChat({ participants: [participant], uuid: "chat-remove-p2" })
-		const sdkResult = { ...chat, key: "some-key", participants: [] }
+	it("removes every member of a bulk removal that shares one chat object", async () => {
+		const owner = makeParticipant(1n, "o@test.com")
+		const removed = [makeParticipant(22n, "r@test.com"), makeParticipant(33n, "s@test.com"), makeParticipant(44n, "t@test.com")]
+		const chat = makeChat({ participants: [owner, ...removed], uuid: "chat-remove-p2" })
 
-		mockSdkClient.removeChatParticipant.mockResolvedValueOnce(sdkResult)
+		mockSdkClient.removeChatParticipant.mockImplementation((c: Chat, userId: bigint) =>
+			Promise.resolve({ ...c, participants: c.participants.filter(p => p.userId !== userId) })
+		)
 
-		const result = await chats.removeParticipant({ chat, participant })
+		await Promise.all(removed.map(participant => chats.removeParticipant({ chat, participant })))
 
-		expect(mockReplaceChatInCache).toHaveBeenCalledOnce()
-		expect(mockReplaceChatInCache).toHaveBeenCalledWith(result)
+		expect(chatsAfterWrites([{ ...chat, name: "new" }])).toEqual([{ ...chat, name: "new", participants: [owner] }])
 	})
 })
 
@@ -713,18 +753,52 @@ describe("chats.deleteMessage", () => {
 		expect(result.undecryptable).toBe(false)
 	})
 
-	it("writes the chat back and updates the messages cache after deleting", async () => {
-		const chat = makeChat({ uuid: "chat-del-msg2" })
+	it("takes the SDK's recomputed last message when the deleted one was the last", async () => {
 		const message = makeMessage("bye", { inner: { uuid: "del-msg-2" } } as Partial<ChatMessageWithInflightId>)
-		const sdkResult = { ...chat, key: "some-key" }
+		const before = makeChatMessage({ inner: { uuid: "before" } })
+		const chat = makeChat({ uuid: "chat-del-msg2", lastMessage: message, name: "old" })
+		const live = { ...chat, name: "new" }
 
-		mockSdkClient.deleteMessage.mockResolvedValueOnce(sdkResult)
+		mockSdkClient.deleteMessage.mockResolvedValueOnce({ ...chat, key: "some-key", lastMessage: before })
 
-		const result = await chats.deleteMessage({ chat, message })
+		await chats.deleteMessage({ chat, message })
 
-		expect(mockReplaceChatInCache).toHaveBeenCalledOnce()
-		expect(mockReplaceChatInCache).toHaveBeenCalledWith(result)
+		expect(chatsAfterWrites([live])).toEqual([{ ...live, lastMessage: before }])
 		expect(mockChatMessagesQueryUpdate).toHaveBeenCalledTimes(1)
+	})
+
+	it("keeps a last message that is not the deleted one", async () => {
+		const message = makeMessage("bye", { inner: { uuid: "del-msg-5" } } as Partial<ChatMessageWithInflightId>)
+		const chat = makeChat({ uuid: "chat-del-msg5", lastMessage: message })
+		const live = { ...chat, lastMessage: makeChatMessage({ inner: { uuid: "newer" } }) }
+
+		mockSdkClient.deleteMessage.mockResolvedValueOnce({ ...chat, key: "some-key", lastMessage: undefined })
+
+		await chats.deleteMessage({ chat, message })
+
+		expect(chatsAfterWrites([live])).toEqual([live])
+	})
+
+	it("derives the last message from the cached ones when the caller's chat ended at another", async () => {
+		const message = makeMessage("bye", { inner: { uuid: "del-msg-6" } } as Partial<ChatMessageWithInflightId>)
+		const stale = makeChatMessage({ inner: { uuid: "stale" }, sentTimestamp: 1n })
+		const remaining = { ...makeChatMessage({ inner: { uuid: "remaining" }, sentTimestamp: 5n }), inflightId: "" }
+		const chat = makeChat({ uuid: "chat-del-msg6", lastMessage: stale })
+		const live = { ...chat, lastMessage: message }
+
+		mockSdkClient.deleteMessage.mockResolvedValue({ ...chat, key: "some-key" })
+		mockChatMessagesQueryGet.mockReturnValueOnce([{ ...stale, inflightId: "" }, remaining])
+
+		await chats.deleteMessage({ chat, message })
+
+		expect(chatsAfterWrites([live])[0]?.lastMessage?.inner.uuid).toBe("remaining")
+
+		mockChatsQueryUpdate.mockClear()
+		mockChatMessagesQueryGet.mockReturnValueOnce([])
+
+		await chats.deleteMessage({ chat, message })
+
+		expect(chatsAfterWrites([live])[0]?.lastMessage).toBeUndefined()
 	})
 
 	it("chatMessagesQueryUpdate updater filters out the deleted message by uuid", async () => {
@@ -798,16 +872,16 @@ describe("chats.rename", () => {
 		expect((result as any).name).toBe("New Name")
 	})
 
-	it("writes the renamed chat back to the cache", async () => {
+	it("changes only the cached chat's name", async () => {
 		const chat = makeChat({ uuid: "chat-rename2" })
+		const live = { ...chat, muted: true, lastMessage: makeChatMessage({ inner: { uuid: "newer" } }) }
 		const sdkResult = { ...chat, name: "Renamed", key: "some-key" }
 
 		mockSdkClient.renameChat.mockResolvedValueOnce(sdkResult)
 
-		const result = await chats.rename({ chat, newName: "Renamed" })
+		await chats.rename({ chat, newName: "Renamed" })
 
-		expect(mockReplaceChatInCache).toHaveBeenCalledOnce()
-		expect(mockReplaceChatInCache).toHaveBeenCalledWith(result)
+		expect(chatsAfterWrites([live])).toEqual([{ ...live, name: "Renamed" }])
 	})
 })
 
@@ -1101,6 +1175,32 @@ describe("chats.sendMessage", () => {
 		expect(updated.some((m: ChatMessageWithInflightId) => m.inner.uuid === "committed-uuid")).toBe(true)
 	})
 
+	it("changes only the cached chat's last message, and never to an older one", async () => {
+		const sent = makeChatMessage({ inner: { uuid: "sent" }, sentTimestamp: 5n })
+		const chat = makeChat({ uuid: "chat-send-stale", name: "old", participants: [makeParticipant(2n, "left@test.com")] })
+		const live = { ...chat, name: "new", participants: [], muted: true }
+		const older = { ...live, lastMessage: makeChatMessage({ inner: { uuid: "older" }, sentTimestamp: 4n }) }
+		const newer = { ...live, lastMessage: makeChatMessage({ inner: { uuid: "newer" }, sentTimestamp: 6n }) }
+
+		mockSdkClient.sendChatMessage.mockResolvedValueOnce({ ...chat, key: "some-key", lastMessage: sent })
+
+		await chats.sendMessage({ chat, message: "hi", inflightId: "inf-stale" })
+
+		expect(chatsAfterWrites([live])).toEqual([{ ...live, lastMessage: sent }])
+		expect(chatsAfterWrites([older])).toEqual([{ ...older, lastMessage: sent }])
+		expect(chatsAfterWrites([newer])).toEqual([newer])
+	})
+
+	it("leaves the cached chat alone when the answer carries no last message", async () => {
+		const chat = makeChat({ uuid: "chat-send-none" })
+
+		mockSdkClient.sendChatMessage.mockResolvedValueOnce({ ...chat, key: "some-key", lastMessage: undefined })
+
+		await chats.sendMessage({ chat, message: "hi", inflightId: "inf-none" })
+
+		expect(mockChatsQueryUpdate).not.toHaveBeenCalled()
+	})
+
 	it("chatMessagesQueryUpdate deduplicates by uuid and inflightId", async () => {
 		const chat = makeChat({ uuid: "chat-send5" })
 		const inflightId = "inflight-dedup"
@@ -1230,33 +1330,34 @@ describe("chats.updateLastFocusTimesNow", () => {
 		result.forEach(c => expect(c.undecryptable).toBe(false))
 	})
 
-	it("writes each returned chat back to the cache", async () => {
+	it("moves the focus time of every returned chat in one write", async () => {
 		const chat1 = makeChat({ uuid: "focus-3" })
-		const chat2 = makeChat({ uuid: "focus-4" })
-		const sdkResult = [
-			{ ...chat1, key: "some-key" },
-			{ ...chat2, key: "some-key" }
-		]
+		const chat2 = makeChat({ uuid: "focus-4", lastFocus: undefined })
+		const other = makeChat({ uuid: "focus-5" })
 
-		mockSdkClient.updateLastChatFocusTimesNow.mockResolvedValueOnce(sdkResult)
+		mockSdkClient.updateLastChatFocusTimesNow.mockResolvedValueOnce([
+			{ ...chat1, key: "some-key", lastFocus: 7n },
+			{ ...chat2, key: "some-key", lastFocus: 7n }
+		])
 
-		const result = await chats.updateLastFocusTimesNow({ chats: [chat1, chat2] })
+		await chats.updateLastFocusTimesNow({ chats: [chat1, chat2] })
 
-		expect(mockReplaceChatInCache).toHaveBeenCalledTimes(2)
-		expect(mockReplaceChatInCache).toHaveBeenNthCalledWith(1, result[0])
-		expect(mockReplaceChatInCache).toHaveBeenNthCalledWith(2, result[1])
+		expect(mockChatsQueryUpdate).toHaveBeenCalledOnce()
+		expect(chatsAfterWrites([chat1, other, chat2]).map(c => c.lastFocus)).toEqual([7n, 1n, 7n])
 	})
 
-	it("a late answer moves only the focus time: a newer lastMessage that landed meanwhile stays", async () => {
+	it("a late answer moves only the focus time, and only forward", async () => {
 		const sent = makeChat({ uuid: "focus-late", lastMessage: makeChatMessage({ inner: { uuid: "older" } }) })
-		const cached = { ...sent, lastMessage: makeChatMessage({ inner: { uuid: "newer" } }), muted: true }
+		const live = { ...sent, lastMessage: makeChatMessage({ inner: { uuid: "newer" } }), muted: true }
+		const readLater = { ...live, lastFocus: 9000n }
 
-		mockChatsQueryGet.mockReturnValueOnce([cached])
 		mockSdkClient.updateLastChatFocusTimesNow.mockResolvedValueOnce([{ ...sent, key: "some-key", lastFocus: 5000n }])
 
 		await chats.updateLastFocusTimesNow({ chats: [sent] })
 
-		expect(mockReplaceChatInCache).toHaveBeenCalledExactlyOnceWith({ ...cached, lastFocus: 5000n })
+		expect(chatsAfterWrites([live])).toEqual([{ ...live, lastFocus: 5000n }])
+		expect(chatsAfterWrites([readLater])).toEqual([readLater])
+		expect(chatsAfterWrites([])).toEqual([])
 	})
 })
 
@@ -1536,9 +1637,9 @@ describe("chats.uploadAssetsAndGenerateLinks", () => {
 		vi.mocked(drive.enablePublicLink).mockResolvedValueOnce({ type: "file", link: { linkUuid: "link-uuid" } } as never)
 		vi.mocked(makeDriveItemPublicLink).mockReturnValueOnce("https://link")
 
-		const links = await chats.uploadAssetsAndGenerateLinks([{ uri: assetUri, name: "photo.jpg" }])
+		const result = await chats.uploadAssetsAndGenerateLinks([{ uri: assetUri, name: "photo.jpg" }])
 
-		expect(links).toEqual(["https://link"])
+		expect(result).toEqual({ links: ["https://link"], errors: [] })
 		expect(drive.enablePublicLink).toHaveBeenCalledExactlyOnceWith({ item, knownAbsent: true })
 		expect(makeDriveItemPublicLink).toHaveBeenCalledWith({ item, linkUuid: "link-uuid" })
 		expect(fs.has(assetUri)).toBe(false)
@@ -1553,14 +1654,47 @@ describe("chats.uploadAssetsAndGenerateLinks", () => {
 		vi.spyOn(chats, "getChatUploadsDirectory").mockResolvedValueOnce({ uuid: "uploads-uuid" } as never)
 		vi.mocked(transfers.upload).mockResolvedValueOnce({ files: [] } as never)
 
-		const links = await chats.uploadAssetsAndGenerateLinks([
+		const result = await chats.uploadAssetsAndGenerateLinks([
 			{ uri: junkUri, name: "Icon\r" },
 			{ uri: assetUri, name: "a:b.txt" }
 		])
 
-		expect(links).toEqual([])
-		expect(transfers.upload).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ name: expect.stringMatching(/^a：b\.\d+\.txt$/) }))
+		expect(result).toEqual({ links: [], errors: [] })
+		expect(transfers.upload).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({ name: expect.stringMatching(/^a：b\.\d+\.txt$/), thumbnailWidth: 768 })
+		)
 		expect(fs.has(junkUri)).toBe(false)
+	})
+
+	it("returns the links of the assets that worked, in picked order, beside the errors", async () => {
+		const names = ["a", "b", "c"]
+		const failure = new Error("network down")
+
+		for (const name of names) {
+			fs.set(`file:///cache/${name}.jpg`, new Uint8Array([1]))
+		}
+
+		vi.spyOn(chats, "getChatUploadsDirectory").mockResolvedValueOnce({ uuid: "uploads-uuid" } as never)
+		vi.mocked(transfers.upload).mockImplementation((async ({ name }: { name: string }) => {
+			if (name.startsWith("b.")) {
+				throw failure
+			}
+
+			// The first pick finishes last.
+			await new Promise(resolve => setTimeout(resolve, name.startsWith("a.") ? 5 : 0))
+
+			return { files: [{ name: name.slice(0, 1) }] }
+		}) as never)
+		vi.mocked(unwrapFileMeta).mockImplementation(((file: unknown) => file) as never)
+		vi.mocked(unwrappedFileIntoDriveItem).mockImplementation(((file: unknown) => file) as never)
+		vi.mocked(drive.enablePublicLink).mockImplementation((({ item }: { item: { name: string } }) =>
+			Promise.resolve({ type: "file", link: { linkUuid: item.name } })) as never)
+		vi.mocked(makeDriveItemPublicLink).mockImplementation((({ linkUuid }: { linkUuid: string }) => `https://${linkUuid}`) as never)
+
+		const result = await chats.uploadAssetsAndGenerateLinks(names.map(name => ({ uri: `file:///cache/${name}.jpg`, name: `${name}.jpg` })))
+
+		expect(result).toEqual({ links: ["https://a", "https://c"], errors: [failure] })
+		expect(names.some(name => fs.has(`file:///cache/${name}.jpg`))).toBe(false)
 	})
 
 	it("deletes every staged pick when the chat-uploads directory lookup throws", async () => {
@@ -1579,5 +1713,18 @@ describe("chats.uploadAssetsAndGenerateLinks", () => {
 		for (const uri of assetUris) {
 			expect(fs.has(uri)).toBe(false)
 		}
+	})
+})
+
+describe("chats.generateDriveItemLinks", () => {
+	it("returns the links of the items that worked, in order, beside the errors", async () => {
+		const failure = new Error("network down")
+		const items = ["a", "b", "c"].map(uuid => ({ type: "file", data: { uuid } }) as unknown as DriveItem)
+
+		vi.mocked(drive.enablePublicLink).mockImplementation((({ item }: { item: DriveItem }) =>
+			item.data.uuid === "b" ? Promise.reject(failure) : Promise.resolve({ type: "file", link: { linkUuid: item.data.uuid } })) as never)
+		vi.mocked(makeDriveItemPublicLink).mockImplementation((({ linkUuid }: { linkUuid: string }) => `https://${linkUuid}`) as never)
+
+		await expect(chats.generateDriveItemLinks(items)).resolves.toEqual({ links: ["https://a", "https://c"], errors: [failure] })
 	})
 })

@@ -5,11 +5,18 @@ import chats from "@/features/chats/chats"
 import { AppState } from "react-native"
 import useChatsStore, { type InflightChatMessages } from "@/features/chats/store/useChats.store"
 import sqlite from "@/lib/sqlite"
-import { chatsQueryFetch } from "@/features/chats/queries/useChats.query"
+import { chatsQueryFetch, chatsQueryGet } from "@/features/chats/queries/useChats.query"
 import { unwrapSdkError, isPermanentSdkRejection } from "@/lib/sdkErrors"
 import logger from "@/lib/logger"
 import { OutboxSync } from "@/lib/outboxSync"
 import { type Chat } from "@/types"
+
+// The queue holds the chat as it was when the message was written, which can be days ago.
+function chatToSendWith(queued: Chat): Chat {
+	const listed = chatsQueryGet()?.find(chat => chat.uuid === queued.uuid)
+
+	return listed && !listed.undecryptable ? listed : queued
+}
 
 function isQueued(chatUuid: string, inflightId: string): boolean {
 	return useChatsStore.getState().inflightMessages[chatUuid]?.messages.some(m => m.inflightId === inflightId) ?? false
@@ -194,7 +201,7 @@ export class Sync extends OutboxSync<InflightChatMessages> {
 
 						try {
 							const committed = await chats.sendMessage({
-								chat,
+								chat: chatToSendWith(chat),
 								message: message.inner.message,
 								replyTo: message.replyTo,
 								inflightId: message.inflightId,

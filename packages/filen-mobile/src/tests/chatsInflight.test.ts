@@ -118,8 +118,13 @@ describe("chatsInflight", () => {
 	})
 
 	describe("chatDraftSecureStoreKeys", () => {
-		it("returns the three per-chat draft keys used by the chat input", () => {
-			expect(chatDraftSecureStoreKeys("chat-1")).toEqual(["chatInputValue:chat-1", "chatReplyTo:chat-1", "chatEditMessage:chat-1"])
+		it("returns the per-chat draft keys used by the chat input", () => {
+			expect(chatDraftSecureStoreKeys("chat-1")).toEqual([
+				"chatInputValue:chat-1",
+				"chatReplyTo:chat-1",
+				"chatEditMessage:chat-1",
+				"chatPreEditDraft:chat-1"
+			])
 		})
 	})
 
@@ -166,13 +171,14 @@ describe("chatsInflight", () => {
 			expect(flushed["chat-2"]).toBeDefined()
 		})
 
-		it("removes the three per-chat draft keys", async () => {
+		it("removes the per-chat draft keys", async () => {
 			await purgeChatInflightState("chat-1")
 
-			expect(mockSecureStoreRemove).toHaveBeenCalledTimes(3)
+			expect(mockSecureStoreRemove).toHaveBeenCalledTimes(4)
 			expect(mockSecureStoreRemove).toHaveBeenCalledWith("chatInputValue:chat-1")
 			expect(mockSecureStoreRemove).toHaveBeenCalledWith("chatReplyTo:chat-1")
 			expect(mockSecureStoreRemove).toHaveBeenCalledWith("chatEditMessage:chat-1")
+			expect(mockSecureStoreRemove).toHaveBeenCalledWith("chatPreEditDraft:chat-1")
 		})
 
 		it("never throws when secureStore.remove rejects — the store purge still completed", async () => {
@@ -204,7 +210,7 @@ describe("chatsInflight", () => {
 
 				await expect(purgeChatInflightState("chat-1")).resolves.toBeUndefined()
 
-				expect(mockSecureStoreRemove).toHaveBeenCalledTimes(3)
+				expect(mockSecureStoreRemove).toHaveBeenCalledTimes(4)
 			} finally {
 				consoleErrorSpy.mockRestore()
 			}

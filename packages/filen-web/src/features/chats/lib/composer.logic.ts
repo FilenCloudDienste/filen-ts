@@ -1,6 +1,6 @@
 import type { ChatMessage, ChatMessagePartial, ChatParticipant } from "@filen/sdk-rs"
 import { matchesCombo, type ChordEvent } from "@filen/shared/keymap"
-import { nameSearchKey } from "@filen/shared"
+import { nameSearchKey, replaceTextRange } from "@filen/shared"
 import { matchesContactSearch, sortContactsByDisplayName } from "@/features/contacts/components/contactsList.logic"
 import { isOwnMessage } from "@/features/chats/lib/sender"
 
@@ -236,30 +236,17 @@ export function filterMentionParticipants(
 	)
 }
 
-export interface Replacement {
-	value: string
-	caret: number
-}
-
-// Replace value[start, caret) with `replacement`, returning the new value + caret (placed at the end of
-// the inserted text). Shared by mention + emoji application.
-function applyReplacement(value: string, start: number, caret: number, replacement: string): Replacement {
-	const next = value.slice(0, start) + replacement + value.slice(caret)
-
-	return { value: next, caret: start + replacement.length }
-}
-
 // Mentions are stored as `@<email> ` (raw text; MENTION_REGEX re-parses on render) — mobile parity.
-export function applyMention(value: string, mention: TriggerQuery, participant: ChatParticipant): Replacement {
-	return applyReplacement(value, mention.start, mention.start + 1 + mention.query.length, `@${participant.email} `)
+export function applyMention(value: string, mention: TriggerQuery, participant: ChatParticipant): ReturnType<typeof replaceTextRange> {
+	return replaceTextRange(value, mention.start, mention.start + 1 + mention.query.length, `@${participant.email} `)
 }
 
 // Replaces the in-progress `:token` with the given completion text (+ a trailing space to keep typing
 // flowing). A standard emoji completes to its native unicode glyph; a custom (image-backed) one has no
 // glyph, so the caller passes the literal `:name:` shortcode instead — composer.tsx's selectEmoji picks
 // which.
-export function applyEmoji(value: string, emoji: TriggerQuery, replacement: string): Replacement {
-	return applyReplacement(value, emoji.start, emoji.start + 1 + emoji.query.length, `${replacement} `)
+export function applyEmoji(value: string, emoji: TriggerQuery, replacement: string): ReturnType<typeof replaceTextRange> {
+	return replaceTextRange(value, emoji.start, emoji.start + 1 + emoji.query.length, `${replacement} `)
 }
 
 // The last CONFIRMED own message eligible for an ArrowUp edit: newest-first own, decryptable, committed

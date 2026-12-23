@@ -21,7 +21,7 @@ vi.mock("@/lib/auth", () => ({ default: {} }))
 
 vi.mock("@/features/chats/chatsWrap", () => ({ wrapChat: (c: unknown) => c }))
 
-import { chatsQueryUpdate, replaceChatInCache } from "@/features/chats/queries/useChats.query"
+import { chatsQueryUpdate, chatsQueryPatch, replaceChatInCache } from "@/features/chats/queries/useChats.query"
 
 const makeChat = (uuid: string): Chat => ({ uuid, name: `chat-${uuid}` }) as unknown as Chat
 
@@ -75,6 +75,36 @@ describe("replaceChatInCache", () => {
 		mockQueryUpdaterSet.mockImplementationOnce((_key: unknown, updater: unknown) => (updater as (prev: Chat[]) => Chat[])([a]))
 
 		replaceChatInCache(makeChat("missing"))
+
+		expect(mockQueryUpdaterSet.mock.results[0]?.value).toEqual([a])
+	})
+})
+
+describe("chatsQueryPatch", () => {
+	beforeEach(() => {
+		mockQueryUpdaterSet.mockClear()
+	})
+
+	it("applies the fields computed from the live row and keeps the rest of it", () => {
+		const a = makeChat("a")
+		const b = makeChat("b")
+
+		mockQueryUpdaterSet.mockImplementationOnce((_key: unknown, updater: unknown) => (updater as (prev: Chat[]) => Chat[])([a, b]))
+
+		chatsQueryPatch("b", live => ({ name: `${live.name}!` }))
+
+		const result = mockQueryUpdaterSet.mock.results[0]?.value as Chat[]
+
+		expect(result).toEqual([a, { ...b, name: "chat-b!" }])
+		expect(result[0]).toBe(a)
+	})
+
+	it("adds no row for a chat the list does not hold", () => {
+		const a = makeChat("a")
+
+		mockQueryUpdaterSet.mockImplementationOnce((_key: unknown, updater: unknown) => (updater as (prev: Chat[]) => Chat[])([a]))
+
+		chatsQueryPatch("missing", () => ({ name: "x" }))
 
 		expect(mockQueryUpdaterSet.mock.results[0]?.value).toEqual([a])
 	})

@@ -4,7 +4,7 @@ import { vi, describe, it, expect, beforeEach, afterEach } from "vitest"
 import logger from "@/lib/logger"
 vi.mock("@/lib/logger", async () => await import("@/tests/mocks/logger"))
 
-const { kvStore, chatsState, mockSendMessage, mockMarkAsRead, mockFetchChats, mockSetInflightMessages, mockSetInflightErrors } = vi.hoisted(() => {
+const { kvStore, chatsState, mockSendMessage, mockMarkAsRead, mockFetchChats, mockChatsQueryGet, mockSetInflightMessages, mockSetInflightErrors } = vi.hoisted(() => {
 	const chatsState = {
 		// eslint-disable-next-line @typescript-eslint/no-explicit-any
 		inflightMessages: {} as Record<string, any>,
@@ -21,6 +21,7 @@ const { kvStore, chatsState, mockSendMessage, mockMarkAsRead, mockFetchChats, mo
 		}),
 		mockMarkAsRead: vi.fn().mockResolvedValue(undefined),
 		mockFetchChats: vi.fn().mockResolvedValue([]),
+		mockChatsQueryGet: vi.fn(),
 		mockSetInflightMessages: vi.fn((fn: unknown) => {
 			if (typeof fn === "function") {
 				chatsState.inflightMessages = fn(chatsState.inflightMessages)
@@ -70,7 +71,8 @@ vi.mock("@/features/chats/chats", () => ({
 }))
 
 vi.mock("@/features/chats/queries/useChats.query", () => ({
-	chatsQueryFetch: mockFetchChats
+	chatsQueryFetch: mockFetchChats,
+	chatsQueryGet: mockChatsQueryGet
 }))
 
 vi.mock("@/lib/alerts", async () => await import("@/tests/mocks/alerts"))
@@ -139,6 +141,7 @@ describe("Sync (Chats)", () => {
 		mockMarkAsRead.mockResolvedValue(undefined)
 		mockFetchChats.mockReset()
 		mockFetchChats.mockResolvedValue([])
+		mockChatsQueryGet.mockReset()
 		mockSetInflightMessages.mockClear()
 		mockSetInflightErrors.mockClear()
 		sdkErrorState.innerOf.clear()
@@ -602,6 +605,36 @@ describe("Sync (Chats)", () => {
 			await new Promise(resolve => setTimeout(resolve, 0))
 
 			expect(calls).toEqual(["first", "second", "third"])
+		})
+
+		it("sends each message with the chat as it is listed then, else with the queued copy", async () => {
+			const queued = { uuid: "chat-1", name: "queued" }
+			const listed = { uuid: "chat-1", name: "listed" }
+			const relisted = { uuid: "chat-1", name: "relisted" }
+
+			chatsState.inflightMessages = {
+				"chat-1": {
+					chat: queued as InflightChatMessages[string]["chat"],
+					messages: [
+						mockMessage("m1", "one", 1000),
+						mockMessage("m2", "two", 2000),
+						mockMessage("m3", "three", 3000),
+						mockMessage("m4", "four", 4000)
+					]
+				}
+			}
+
+			const sync = await createSync()
+
+			mockChatsQueryGet
+				.mockReturnValueOnce([{ uuid: "other" }, listed])
+				.mockReturnValueOnce([relisted])
+				.mockReturnValueOnce([{ ...listed, undecryptable: true }])
+				.mockReturnValueOnce(undefined)
+
+			await (sync as unknown as { sync: () => Promise<void> }).sync()
+
+			expect(mockSendMessage.mock.calls.map(([args]) => args.chat)).toEqual([listed, relisted, queued, queued])
 		})
 
 		it("does not send a message removed while the one before it was being sent", async () => {

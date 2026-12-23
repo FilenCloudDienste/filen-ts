@@ -43,6 +43,22 @@ export function replaceChatInCache(chat: Chat): void {
 	})
 }
 
+// Patches the row as it is now rather than the caller's copy, which may be older than what the socket or
+// another action wrote since.
+export function chatsQueryPatch(uuid: string, patch: (live: Chat) => Partial<Chat>): void {
+	chatsQueryUpdate({
+		updater: prev =>
+			prev.map(c =>
+				c.uuid === uuid
+					? {
+							...c,
+							...patch(c)
+						}
+					: c
+			)
+	})
+}
+
 // Through the query registry rather than the bare fetchData, so a mounted observer's in-flight read is shared.
 export function chatsQueryFetch(): Promise<Awaited<ReturnType<typeof fetchData>>> {
 	return queryClient.fetchQuery({
