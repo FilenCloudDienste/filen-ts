@@ -109,13 +109,14 @@ export function msiOutcome(code: number | null): FuseInstallResult {
 }
 
 // Starts msiexec elevated through UAC and exits with its code; a declined prompt exits with ERROR_CANCELLED (1223).
-// The MSI path arrives through the environment, never interpolated into the script.
+// Start-Process rethrows a launch error as text, without its code, so a declined prompt is recognised by Windows' own
+// (localised) message for 1223. The MSI path arrives through the environment, never interpolated into the script.
 const ELEVATED_MSIEXEC = [
 	"try {",
 	"$p = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\\msiexec.exe') -ArgumentList @('/i', ('\"' + $env:FILEN_WINFSP_MSI + '\"'), '/qn', '/norestart') -Verb RunAs -Wait -PassThru;",
 	"exit $p.ExitCode",
 	"} catch {",
-	"$e = $_.Exception; while ($null -ne $e) { if ($e.NativeErrorCode -eq 1223) { exit 1223 }; $e = $e.InnerException };",
+	"if ($_.Exception.Message.Contains((New-Object System.ComponentModel.Win32Exception 1223).Message)) { exit 1223 };",
 	"exit 1",
 	"}"
 ].join(" ")

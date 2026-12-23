@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process"
 import { describe, expect, it, vi } from "vitest"
 import { fuseStatus, installWinFsp, linuxFuseGap, msiOutcome, winFspInstallDir, type FuseContext } from "../main/mounts/fuse.ts"
 
@@ -113,4 +114,40 @@ describe("fuse", () => {
 		expect(await installWinFsp({ env: {}, run: busy }, msi, 2, 0)).toBe("failed")
 		expect(busy).toHaveBeenCalledTimes(2)
 	})
+
+	// The shell the script runs in on Windows; elsewhere PowerShell where it is installed.
+	const shell = process.platform === "win32" ? "powershell.exe" : "pwsh"
+	const shellEnv = { ...process.env, LC_ALL: "en_US.UTF-8", SystemRoot: process.env["SystemRoot"] ?? "/", FILEN_WINFSP_MSI: "winfsp.msi" }
+	const hasShell = spawnSync(shell, ["-NoProfile", "-NonInteractive", "-Command", "exit 0"], { env: shellEnv }).status === 0
+
+	// What Start-Process -Verb throws when Windows refuses the launch: the Win32Exception's text in an
+	// InvalidOperationException without an inner exception.
+	it.skipIf(!hasShell).each([
+		["a declined UAC prompt", 1223, 1223],
+		["any other launch error", 5, 1]
+	])(
+		"the elevated install tells apart %s",
+		async (_case, win32Error, expected) => {
+			let script = ""
+
+			await installWinFsp(
+				{
+					env: {},
+					run: (_file, args) => {
+						script = args.at(-1) ?? ""
+
+						return Promise.resolve({ code: 0, stdout: "" })
+					}
+				},
+				"winfsp.msi"
+			)
+
+			const refused = `function Start-Process { throw (New-Object System.InvalidOperationException ('This command cannot be run due to the error: ' + (New-Object System.ComponentModel.Win32Exception ${String(win32Error)}).Message)) }; `
+			const { status } = spawnSync(shell, ["-NoProfile", "-NonInteractive", "-Command", refused + script], { env: shellEnv })
+
+			// POSIX keeps an exit code's low byte only.
+			expect(status).toBe(process.platform === "win32" ? expected : expected & 0xff)
+		},
+		60_000
+	)
 })

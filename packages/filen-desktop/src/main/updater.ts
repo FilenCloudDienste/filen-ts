@@ -1,3 +1,4 @@
+import path from "node:path"
 import type { CancellationToken, Logger, ProgressInfo, UpdateCheckResult, UpdateDownloadedEvent, UpdateInfo } from "electron-updater"
 import { errorMessage } from "./atomicFile.ts"
 
@@ -14,6 +15,35 @@ export const SQUIRREL_WAIT_MS = 10 * 60 * 1000
 
 // builder-util-runtime's CancellationError message, which electron-updater's aborted requests and downloads fail with.
 const CANCELLED_MESSAGE = "cancelled"
+
+export interface UpdateInstallContext {
+	platform: NodeJS.Platform
+	// The AppImage the app runs from (appImage.ts).
+	appImage: string | null
+	resourcesPath: string
+	exists(file: string): boolean
+	read(file: string): string
+}
+
+// The package-type values electron-updater has an updater for; the deb and rpm carry theirs in resources.
+const LINUX_PACKAGE_TYPES: readonly string[] = ["deb", "rpm", "pacman"]
+
+// Whether this install can take an update. The Windows and Linux zips cannot: Windows installs through elevate.exe, which
+// only the NSIS installer brings, and Linux needs a package type or a running AppImage. On macOS the zip and the dmg hold
+// the same app.
+export function canSelfUpdate({ platform, appImage, resourcesPath, exists, read }: UpdateInstallContext): boolean {
+	if (platform === "darwin") {
+		return true
+	}
+
+	if (platform === "win32") {
+		return exists(path.join(resourcesPath, "elevate.exe"))
+	}
+
+	const packageType = path.join(resourcesPath, "package-type")
+
+	return (exists(packageType) && LINUX_PACKAGE_TYPES.includes(read(packageType).trim())) || appImage !== null
+}
 
 export function updateCheckInterval(testFeed: string | null): number {
 	return testFeed === null ? UPDATE_CHECK_INTERVAL_MS : TEST_UPDATE_CHECK_INTERVAL_MS
@@ -77,6 +107,8 @@ export interface UpdaterEngine {
 	on(event: "update-available", listener: (info: UpdateInfo) => void): unknown
 	on(event: "download-progress", listener: (info: ProgressInfo) => void): unknown
 	on(event: "update-downloaded", listener: (event: UpdateDownloadedEvent) => void): unknown
+	// Linux: an install, on quit too, gave the AppImage a new name and removed the old file.
+	on(event: "appimage-filename-updated", listener: (file: string) => void): unknown
 	checkForUpdates(): Promise<Pick<UpdateCheckResult, "isUpdateAvailable" | "updateInfo" | "downloadPromise" | "cancellationToken"> | null>
 	// The download a check without autoDownload found.
 	downloadUpdate(cancellationToken?: CancellationToken): Promise<string[]>
@@ -500,7 +532,7 @@ export function startUpdater(deps: UpdaterDeps): Updater {
 				}
 			}
 
-			// A null result: the updater is inactive (an unpackaged app) and asked no feed.
+			// A null result: the updater is inactive (no package it can update) and asked no feed.
 			settle(result?.downloadPromise ? "downloading" : state.ready === null ? "upToDate" : "ready", result !== null)
 
 			// Held until the download settles, so the next interval never starts a second one.

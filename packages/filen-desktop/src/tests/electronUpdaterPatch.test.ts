@@ -10,6 +10,7 @@ import { DownloadedUpdateHelper } from "electron-updater/out/DownloadedUpdateHel
 import { ElectronHttpExecutor } from "electron-updater/out/electronHttpExecutor.js"
 import { NsisUpdater } from "electron-updater/out/NsisUpdater.js"
 import { CancellationToken } from "electron-updater/out/types.js"
+import { autostartProgram, repairAutostart, setAutostart } from "../main/autostart.ts"
 
 // The patched electron-updater (patches/electron-updater@6.8.12.patch). The installers are shell scripts, so this runs
 // where they execute.
@@ -108,6 +109,21 @@ describe.runIf(POSIX)("AppImageUpdater", () => {
 		expect((await updater(appImage, download)).runInstall()).toBe(true)
 		expect(existsSync(appImage)).toBe(false)
 		expect(readFileSync(path.join(dir, "Filen-4.0.1.AppImage"), "utf8")).toContain("# new")
+	})
+
+	it("names the moved AppImage to its listener during the install, so the autostart entry follows it", async () => {
+		const appImage = script(path.join(dir, "Filen-4.0.0.AppImage"), "exit 0 # old")
+		const download = script(path.join(dir, "cache", "Filen.AppImage"), "exit 0 # new")
+		const entry = path.join(dir, "Filen.desktop")
+		const install = await updater(appImage, download)
+
+		await setAutostart(entry, "Filen", [appImage, "--hidden"])
+		install.on("appimage-filename-updated", file => {
+			repairAutostart(entry, file)
+		})
+
+		expect(install.runInstall()).toBe(true)
+		expect(autostartProgram(readFileSync(entry, "utf8"))).toBe(path.join(dir, "Filen.AppImage"))
 	})
 
 	it.each([

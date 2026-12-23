@@ -1,8 +1,10 @@
 import { EventEmitter } from "node:events"
+import path from "node:path"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { Logger, ProgressInfo, UpdateCheckResult, UpdateInfo } from "electron-updater"
 import { CancellationToken } from "electron-updater/out/types.js"
 import {
+	canSelfUpdate,
 	type NativeUpdaterEvents,
 	shouldCheckForUpdate,
 	SQUIRREL_WAIT_MS,
@@ -18,6 +20,42 @@ import {
 	type UpdaterDeps,
 	type UpdaterEngine
 } from "../main/updater.ts"
+
+describe("canSelfUpdate", () => {
+	const RESOURCES = path.join("opt", "Filen", "resources")
+
+	// `files`: the content of each file in the resources directory.
+	function install(platform: NodeJS.Platform, files: Record<string, string>, appImage: string | null = null): boolean {
+		const contents = new Map(Object.entries(files).map(([name, content]) => [path.join(RESOURCES, name), content]))
+
+		return canSelfUpdate({
+			platform,
+			appImage,
+			resourcesPath: RESOURCES,
+			exists: file => contents.has(file),
+			read: file => contents.get(file) ?? ""
+		})
+	}
+
+	it("on Windows only where the NSIS installer put the helper the update elevates through", () => {
+		expect(install("win32", { "elevate.exe": "", "app-update.yml": "" })).toBe(true)
+		expect(install("win32", { "app-update.yml": "" })).toBe(false)
+	})
+
+	it.each(["deb", "rpm", "pacman", "deb\n"])("on Linux from a package electron-updater installs: %j", packageType => {
+		expect(install("linux", { "package-type": packageType })).toBe(true)
+	})
+
+	it("on Linux from an AppImage, not from an unpacked zip or a package electron-updater does not know", () => {
+		expect(install("linux", { "app-update.yml": "" }, "/home/u/Filen.AppImage")).toBe(true)
+		expect(install("linux", { "app-update.yml": "" })).toBe(false)
+		expect(install("linux", { "package-type": "apk" })).toBe(false)
+	})
+
+	it("always on macOS, whose zip and dmg hold the same app", () => {
+		expect(install("darwin", {})).toBe(true)
+	})
+})
 
 describe("shouldCheckForUpdate", () => {
 	it("checks when idle with nothing downloaded", () => {
