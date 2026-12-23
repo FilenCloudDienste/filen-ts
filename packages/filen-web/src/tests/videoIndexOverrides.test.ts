@@ -2,8 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { DirsAndFiles } from "@filen/sdk-rs"
 
 // Corrections in the library index: a correction re-applies over the last classification instead of classifying the
-// library again (only a split changes what the classifier reads), one set while the first classification runs isn't
-// lost, and a change only a title's episodes see still refreshes that title.
+// library again (only a split, or one of a release directory, changes what the classifier reads), one set while the
+// first classification runs isn't lost, and a change only a title's episodes see still refreshes that title.
 
 const { classified } = vi.hoisted(() => ({ classified: { count: 0, slow: false } }))
 
@@ -31,7 +31,24 @@ vi.mock("@filen/shared/videos", async importOriginal => {
 	}
 })
 
-import { splitOverrideKey } from "@filen/shared/videos"
+import {
+	activeLibraryOverrides,
+	emptyLibraryConfig,
+	newSeriesId,
+	splitOverrideKey,
+	withLibraryOverride,
+	type LibraryOverride
+} from "@filen/shared/videos"
+import {
+	draftFor,
+	overrideFromDraft,
+	targetSubject,
+	titleSubject,
+	unhideEdit,
+	type ConfigEdit,
+	type CorrectionSubject
+} from "@/features/videos/lib/corrections.logic"
+import { setKindEdit } from "@/features/videos/lib/setAs.logic"
 import { VideoIndexEngine, type SnapshotStore } from "@/workers/videoIndex/engine"
 import { readSnapshotHeader } from "@/workers/videoIndex/snapshot.logic"
 import type { VideoIndexUpdate, VideoTitleView } from "@/workers/videoIndex/view.logic"
@@ -157,6 +174,65 @@ describe("corrections in the library index", () => {
 		expect(classified.count).toBe(before + 1)
 	})
 
+	it("keeps a release directory of one episode apart while it has a correction", async () => {
+		const root = drive.addDir(hexUuid(), "TV")
+		const dirs = ["S01E01", "S01E02", "S01E03"].map(code => {
+			const dir = drive.addDir(root, `Show.${code}.1080p-GRP`)
+
+			drive.addFile(dir, `Show.${code}.1080p-GRP.mkv`)
+
+			return dir
+		})
+		const [first = "", second = ""] = dirs
+		const engine = engineFor()
+
+		await engine.configure([{ uuid: root, type: "auto", enabled: true }])
+		await engine.check(50n)
+		await settle()
+
+		const before = classified.count
+
+		expect([...titles.values()].map(title => title.title)).toEqual(["Show"])
+
+		engine.setOverrides({ [`d:${first}`]: { title: "Mine" }, [`d:${second}`]: { mergeInto: `d:${first}` } })
+		await settle()
+
+		expect([...titles.values()].map(title => title.title).sort()).toEqual(["Mine", "Show"])
+		expect(classified.count).toBe(before + 1)
+
+		engine.setOverrides({ [`d:${first}`]: { title: "Other" }, [`d:${second}`]: { mergeInto: `d:${first}` } })
+		await settle()
+
+		expect([...titles.values()].map(title => title.title).sort()).toEqual(["Other", "Show"])
+		expect(classified.count).toBe(before + 1)
+
+		engine.setOverrides({})
+		await settle()
+
+		expect([...titles.values()].map(title => title.title)).toEqual(["Show"])
+	})
+
+	it("keeps a file named like an extra beside a show's episodes a title of its own while it has a correction", async () => {
+		const root = drive.addDir(hexUuid(), "TV")
+		const show = drive.addDir(root, "Fargo")
+		const short = drive.addFile(show, "Christmas-short.mkv").stableUUID ?? ""
+
+		drive.addFile(show, "Fargo.S01E01.mkv")
+		drive.addFile(show, "Fargo.S01E02.mkv")
+
+		const engine = engineFor()
+
+		await engine.configure([{ uuid: root, type: "auto", enabled: true }])
+		await engine.check(50n)
+		await settle()
+		expect([...titles.values()].map(title => title.title)).toEqual(["Fargo"])
+
+		engine.setOverrides({ [`s:${short}`]: { kind: "movie", title: "Christmas" } })
+		await settle()
+
+		expect([...titles.values()].map(title => title.title).sort()).toEqual(["Christmas", "Fargo"])
+	})
+
 	it("keeps a correction set while the first classification is still running", async () => {
 		const a = drive.addDir(hexUuid(), "Shows A")
 		const b = drive.addDir(hexUuid(), "Shows B")
@@ -217,6 +293,135 @@ describe("corrections in the library index", () => {
 		expect(upserted).toEqual([id])
 		expect(titles.get(id)?.detailHash).not.toBe(hash)
 		expect(titles.get(id)?.title).toBe("Show")
+	})
+})
+
+describe("corrections of titles with several files", () => {
+	const indexed = async (engine: VideoIndexEngine, roots: readonly string[], type: "movies" | "shows"): Promise<void> => {
+		await engine.configure(roots.map(uuid => ({ uuid, type, enabled: true })))
+		await engine.check(50n)
+		await settle()
+	}
+
+	it("keeps a hidden title hidden when a better version joins it, and names its stored key", async () => {
+		const root = drive.addDir(hexUuid(), "Movies")
+		const old = drive.addFile(root, "Arrival (2016) 1080p.mkv")
+		const engine = engineFor()
+		const overrides = { [`s:${old.uuid}`]: { title: "The Arrival", hidden: true } }
+
+		await indexed(engine, [root], "movies")
+		engine.setOverrides(overrides)
+		await settle()
+
+		const better = drive.addFile(root, "Arrival (2016) 2160p.mkv")
+
+		engine.onSocketEvent(driveEvent(51n, { type: "fileNew", file: better }))
+		await settle()
+
+		expect([...titles.values()].map(title => [title.id, title.title, title.hidden])).toEqual([[better.uuid, "The Arrival", true]])
+
+		const [target] = await engine.correctionTargets([better.uuid])
+		const doc = withLibraryOverride({
+			doc: emptyLibraryConfig(),
+			key: `s:${old.uuid}`,
+			override: overrides[`s:${old.uuid}`] ?? null,
+			stamp: { t: 1, d: "w" },
+			at: 1
+		})
+
+		expect(target?.overrideKey).toBe(`s:${old.uuid}`)
+
+		const subject = target === undefined ? undefined : targetSubject(target)
+
+		engine.setOverrides(activeLibraryOverrides(unhideEdit(better.uuid, subject)(doc, { t: 2, d: "w" })))
+		await settle()
+
+		expect([...titles.values()].map(title => [title.title, title.hidden === true])).toEqual([["The Arrival", false]])
+	})
+
+	it("shows a title again at once, and takes Set as back, when an older file of it holds a correction too", async () => {
+		const root = drive.addDir(hexUuid(), "Movies")
+		const old = drive.addFile(root, "Arrival (2016) 1080p.mkv")
+		const better = drive.addFile(root, "Arrival (2016) 2160p.mkv")
+		const engine = engineFor()
+		const stored = (override: LibraryOverride) => {
+			const doc = withLibraryOverride({
+				doc: emptyLibraryConfig(),
+				key: `s:${old.uuid}`,
+				override: { title: "Old", kind: "other", hidden: true },
+				stamp: { t: 1, d: "w" },
+				at: 1
+			})
+
+			return withLibraryOverride({ doc, key: `s:${better.uuid}`, override, stamp: { t: 2, d: "w" }, at: 1 })
+		}
+		const edited = async (override: LibraryOverride, edit: (subject: CorrectionSubject) => ConfigEdit) => {
+			const doc = stored(override)
+
+			engine.setOverrides(activeLibraryOverrides(doc))
+			await settle()
+
+			const [target] = await engine.correctionTargets([better.uuid])
+
+			if (target !== undefined) {
+				engine.setOverrides(activeLibraryOverrides(edit(targetSubject(target))(doc, { t: 3, d: "w" })))
+				await settle()
+			}
+
+			return [...titles.values()].map(title => [title.id, title.kind, title.title, title.hidden === true])
+		}
+
+		await indexed(engine, [root], "movies")
+
+		expect(await edited({ hidden: true }, subject => unhideEdit(better.uuid, subject))).toEqual([
+			[better.uuid, "movie", "Arrival", false]
+		])
+		expect(await edited({ kind: "other" }, subject => setKindEdit([subject], "movie"))).toEqual([
+			[better.uuid, "movie", "Arrival", false]
+		])
+	})
+
+	it("saves a corrected new series again unchanged without losing its name", async () => {
+		const root = drive.addDir(hexUuid(), "Movies")
+		const file = drive.addFile(root, "Arrival (2016).mkv")
+		const engine = engineFor()
+		const id = newSeriesId(file.uuid)
+		const stored = { title: "My Shorts" }
+
+		await indexed(engine, [root], "movies")
+		engine.setOverrides({ [`s:${file.uuid}`]: { kind: "episode", season: 1, episode: 1 }, [`d:${id}`]: stored })
+		await settle()
+
+		const detail = await engine.titleDetail(id)
+
+		expect(detail?.title.title).toBe("My Shorts")
+
+		const subject = detail === null ? null : titleSubject(detail)
+
+		expect(subject === null ? null : overrideFromDraft({ subject, draft: draftFor(subject, stored), raw: stored })).toEqual(stored)
+	})
+
+	it("labels the copies of an episode in two series merged by hand by their names", async () => {
+		const a = drive.addDir(hexUuid(), "Shows A")
+		const b = drive.addDir(hexUuid(), "Shows B")
+		const showA = drive.addDir(a, "Show")
+		const showB = drive.addDir(b, "Show")
+
+		drive.addFile(showA, "Show S01E01 1080p.mkv")
+		drive.addFile(showB, "Show S01E01 2160p.mkv")
+
+		const engine = engineFor()
+
+		await indexed(engine, [a, b], "shows")
+		engine.setOverrides({ [`d:${showB}`]: { mergeInto: `d:${showA}` } })
+		await settle()
+
+		const detail = await engine.titleDetail(showA)
+
+		expect(titles.get(showA)?.episodeCount).toBe(1)
+		expect(
+			detail?.kind === "series" ? detail.seasons[0]?.episodes.map(item => item.versions.map(version => version.label)) : null
+		).toEqual([["2160p", "1080p"]])
 	})
 })
 

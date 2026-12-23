@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { AnyFile } from "@filen/sdk-rs"
 import type { VideoProbe } from "@filen/shared/videos"
 import type { DriveItem } from "@/features/drive/lib/item"
+import { mergeProbe } from "@/features/videos/lib/probeService.logic"
 import type { VideoEditRecipe, VideoSaveOutcome, VideoSourceInfo } from "@/features/preview/videoEdit/types"
 
 // client.ts's own seam: when it spins the preview worker up, what it forwards, the port it opens and cancels, plans
@@ -41,7 +42,7 @@ const INFO = { duration: 10, width: 1920, height: 1080, keyframes: new Float64Ar
 const RECIPE = { keep: [{ start: 0, end: 10 }] } as unknown as VideoEditRecipe
 const FILE = { uuid: "file-uuid", size: 123_456n, decryptedMeta: { name: "clip.mp4" } } as unknown as AnyFile
 const ITEM = { type: "file", data: FILE } as unknown as DriveItem
-const PROBE = { v: 1, container: "mp4" } as unknown as VideoProbe
+const PROBE = { v: 1, container: "mp4", index: "none", durationSec: 5, video: null, audio: [] } as unknown as VideoProbe
 
 class FakeWorker extends EventTarget {
 	public terminate(): void {
@@ -134,7 +135,7 @@ beforeEach(() => {
 	}
 
 	h.openRangePort.mockResolvedValue(undefined)
-	h.probeRequest.mockResolvedValue({ probe: PROBE })
+	h.probeRequest.mockResolvedValue(mergeProbe(null, "full", PROBE, 1))
 	h.encodeCapabilities.mockResolvedValue({ videoEncoder: true })
 	h.planExport.mockReturnValue({ mode: "copy" })
 	h.ios.value = false
@@ -188,6 +189,18 @@ describe("createVideoEditClient", () => {
 		expect(h.probeRequest).not.toHaveBeenCalled()
 		expect(preview.open).toHaveBeenCalledWith(expect.objectContaining({ probe: null }))
 		expect(() => createVideoEditClient({ item: { type: "directory", data: {} } as unknown as DriveItem })).toThrow()
+		client.dispose()
+	})
+
+	it("leaves the facts to the demuxer when only an outdated probe can be had", async () => {
+		h.probeRequest.mockResolvedValue({ ...mergeProbe(null, "full", PROBE, 1), rev: 5 })
+
+		const { createVideoEditClient } = await load()
+		const client = createVideoEditClient({ item: ITEM })
+
+		await client.loadSource()
+
+		expect(preview.open).toHaveBeenCalledWith(expect.objectContaining({ probe: null }))
 		client.dispose()
 	})
 

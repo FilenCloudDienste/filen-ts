@@ -76,7 +76,7 @@ interface Walk extends PsiWalk {
 	firstPts: number | null
 }
 
-function video(codec: MediaCodec | null, fourcc: string, need: Need = null): StreamKind {
+function video(codec: MediaCodec, fourcc: string, need: Need = null): StreamKind {
 	return { kind: "video", codec, fourcc, codecString: null, need }
 }
 
@@ -153,9 +153,9 @@ function bluRayProgram(bytes: Uint8Array, start: number, end: number): boolean {
 function classify(type: number, found: Descriptors, bluRay: boolean): StreamKind | null {
 	switch (type) {
 		case 0x01:
-			return video(null, "mp1v")
+			return video("mpeg1", "mp1v")
 		case 0x02:
-			return video(null, "mp2v")
+			return video("mpeg2", "mp2v")
 		case 0x10:
 			return video("mpeg4", "mp4v")
 		case 0x1b:
@@ -163,7 +163,7 @@ function classify(type: number, found: Descriptors, bluRay: boolean): StreamKind
 		case 0x24:
 			return video("hevc", "hvc1", "hevc")
 		case 0xea:
-			return bluRay ? video(null, "vc-1") : null
+			return bluRay ? video("vc1", "vc-1") : null
 		// MPEG-1/2 audio: only layer III, read from the first frame, is MP3.
 		case 0x03:
 		case 0x04:

@@ -15,7 +15,7 @@ import type { RecordStore } from "@/features/videos/lib/recordStore.logic"
 import { artRecords } from "@/features/videos/lib/records"
 import { ART_STORE, artKey, type ArtSlotCode } from "@/features/videos/lib/artStore.logic"
 import { probeService, type ProbeService } from "@/features/videos/lib/probeService"
-import { PROBE_REVISION } from "@/features/videos/lib/probeService.logic"
+import { COVERS_REVISION, PROBE_REVISION, recordSatisfies } from "@/features/videos/lib/probeService.logic"
 import { frameGenerator, type FrameGenerator, type GeneratedFrame } from "@/features/videos/lib/frames"
 import {
 	ART_CONCURRENCY,
@@ -260,8 +260,8 @@ export class ArtLoader {
 			}
 
 			if (record.miss === true) {
-				// A no-cover verdict of an older probe revision: its probe reads the covers again.
-				if (record.rev !== undefined && record.rev < PROBE_REVISION) {
+				// A no-cover verdict from before the probe read covers as it does now: its probe reads them again.
+				if (record.rev !== undefined && record.rev < COVERS_REVISION) {
 					continue
 				}
 
@@ -325,10 +325,10 @@ export class ArtLoader {
 				return this.makeArt(source, file, cover, slot, box, context, epoch)
 			}
 
-			// Only a probe that read the file answers for good (no record: offline, a failed or dropped probe). Kept for
-			// this slot only (a poster's miss leaves the backdrop's landscape cover alone), stamped with the probe
-			// revision, so a newer one asks again.
-			if ((record?.probe ?? null) !== null && !dropped() && this.persisting(epoch)) {
+			// Only a current probe that read the file answers for good (no record: offline, a failed or dropped probe).
+			// Kept for this slot only (a poster's miss leaves the backdrop's landscape cover alone), stamped with the
+			// probe revision, so one that reads covers otherwise asks again.
+			if (record !== null && record.probe !== null && recordSatisfies(record, "cover") && !dropped() && this.persisting(epoch)) {
 				this.deps.records.put(artKey(file.uuid, slot), {
 					slot,
 					source,

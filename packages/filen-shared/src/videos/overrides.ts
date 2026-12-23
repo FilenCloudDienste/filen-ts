@@ -1,8 +1,8 @@
 // Manual corrections applied to a classified library: renamed titles, items shown as another kind (a movie as an
 // episode, an episode as a movie or other video, ...), series merged into another, hidden titles. Corrections always
 // win over what the names say. Keys follow the library configuration: `d:<id>` for a series or a title with its own
-// directory, `s:<stable uuid>` for a single-file title or an episode (by its first file), `m:<merge key>` for keeping
-// same-titled series of different roots apart.
+// directory, `s:<stable uuid>` for a title without one or an episode (by its first file when it was corrected),
+// `m:<merge key>` for keeping same-titled series of different roots apart.
 
 import {
 	NO_FILE,
@@ -18,7 +18,8 @@ import {
 	type VideoLibrary
 } from "./classify"
 import type { LibraryOverride } from "./libraryConfig"
-import { compareVideoIds } from "./versions"
+import { extensionDot, identityKey, parseResolution } from "./naming"
+import { commonStemPrefix, compareVersionCandidates, compareVideoIds, versionLabel } from "./versions"
 import { videoSortName } from "./sortName"
 
 // What the classifier made of a corrected item: the values a correction is compared with.
@@ -33,6 +34,10 @@ export interface CorrectionOriginal {
 	episodeEnd: number
 	// The series an episode was classified into (`d:` key); empty otherwise.
 	seriesKey: string
+	// The item's id as a movie or another video, when it isn't its key's (a correction stored under a later file).
+	id?: string
+	// Keys of its other files that hold a correction too: the first of them would apply once this one is gone.
+	otherKeys?: readonly string[]
 }
 
 export interface OverriddenLibrary {
@@ -40,10 +45,10 @@ export interface OverriddenLibrary {
 	// Ids of the titles a correction hides.
 	hidden: ReadonlySet<string>
 	// Titles whose correction is stored under another key than titleOverrideKey gives them (the later parts of a
-	// title shown as other videos), by title id.
+	// title shown as other videos, a title that got a new first file since), by title id.
 	titleKeys: ReadonlyMap<string, string>
-	// Episodes whose correction is stored under another key than their own (a directory's movie made an episode),
-	// by the stable uuid of their first file.
+	// Episodes whose correction is stored under another key than their own (a directory's movie made an episode, an
+	// episode that got a new first file since), by the stable uuid of their first file.
 	episodeKeys: ReadonlyMap<string, string>
 	// What the classifier made of every corrected item, by the correction's key.
 	originals: ReadonlyMap<string, CorrectionOriginal>
@@ -74,8 +79,13 @@ function stripPrefix(key: string, prefix: string): string | null {
 	return key.startsWith(prefix) ? key.slice(prefix.length) : null
 }
 
-// The id of the series a title made an episode of no existing series starts: its own, so the title's key (which
-// may be `d:` + the same id) and the new series' key never meet.
+// What a title's or episode's key names: its directory or file.
+function idOfKey(key: string): string {
+	return stripPrefix(key, STABLE_UUID_KEY_PREFIX) ?? stripPrefix(key, DIRECTORY_KEY_PREFIX) ?? key
+}
+
+// The id of the series a title made an episode of no existing series starts: from its key's id, so it stays when the
+// title gets a new first file, and the title's key (which may be `d:` + the same id) and the new series' key never meet.
 export function newSeriesId(sourceId: string): string {
 	return `series-${sourceId}`
 }
@@ -121,6 +131,7 @@ interface MovedEpisode {
 	target: string | null
 	// The series it came from (back there when the target is gone); null for a title made an episode.
 	fromSeries: string | null
+	// The title made an episode; its id is its correction's key's.
 	source: { id: string; title: string; year: number; roots: number[]; dateAdded: number }
 	// A movie's extras go with it, to the series.
 	extras: readonly LibraryExtra[]
@@ -130,16 +141,42 @@ interface Context {
 	library: VideoLibrary
 	overrides: Readonly<Record<string, LibraryOverride>>
 	stableUuidOf: (file: number) => string | undefined
+	nameOf: (file: number) => string | undefined
 	movies: LibraryMovie[]
 	others: LibraryOther[]
 	moved: MovedEpisode[]
 	titleKeys: Map<string, string>
 	episodeKeys: Map<string, string>
 	originals: Map<string, CorrectionOriginal>
+	// Episodes with a correction of their own, with its key.
+	corrected: Map<LibraryEpisode, string>
+	// Episodes a correction put in another series than the classifier.
+	movedIn: Set<LibraryEpisode>
 }
 
 function original(fields: Partial<CorrectionOriginal> & Pick<CorrectionOriginal, "kind" | "title">): CorrectionOriginal {
 	return { year: 0, season: 0, episode: 0, episodeEnd: 0, seriesKey: "", ...fields }
+}
+
+// Where the correction of the item with `id`, stored under `key`, is: CorrectionOriginal's id and otherKeys.
+function storedAt({
+	ctx,
+	key,
+	id,
+	versions
+}: {
+	ctx: Context
+	key: string
+	id: string
+	versions: readonly LibraryVersion[]
+}): Pick<CorrectionOriginal, "id" | "otherKeys"> {
+	const otherKeys = key.startsWith(STABLE_UUID_KEY_PREFIX)
+		? partStableUuids(ctx, versions)
+				.map(episodeOverrideKey)
+				.filter(other => other !== key && ctx.overrides[other] !== undefined)
+		: []
+
+	return { ...(idOfKey(key) === id ? {} : { id }), ...(otherKeys.length === 0 ? {} : { otherKeys }) }
 }
 
 function partStableUuids(ctx: Context, versions: readonly LibraryVersion[]): string[] {
@@ -171,6 +208,29 @@ function firstStableUuid(ctx: Context, versions: readonly LibraryVersion[]): str
 	const entry = video === undefined ? undefined : ctx.library.videos[video]
 
 	return entry === undefined ? undefined : ctx.stableUuidOf(entry.file)
+}
+
+// Where an item's correction is stored: its own key, else (keyed by its first file) that of the first of its other files
+// with one, since a better version added later takes the first place. A title with a directory of its own never takes a
+// file's: that is from before the file was in it.
+function storedKey(ctx: Context, own: string, versions: readonly LibraryVersion[]): string {
+	if (ctx.overrides[own] !== undefined || !own.startsWith(STABLE_UUID_KEY_PREFIX)) {
+		return own
+	}
+
+	for (const version of versions) {
+		for (const video of version.parts) {
+			const entry = ctx.library.videos[video]
+			const stableUuid = entry === undefined ? undefined : ctx.stableUuidOf(entry.file)
+			const key = stableUuid === undefined ? own : episodeOverrideKey(stableUuid)
+
+			if (ctx.overrides[key] !== undefined) {
+				return key
+			}
+		}
+	}
+
+	return own
 }
 
 function isEpisodeKind(override: LibraryOverride | undefined): override is LibraryOverride & { season: number; episode: number } {
@@ -272,11 +332,20 @@ function allParts(versions: readonly LibraryVersion[]): number[] {
 
 function applyToMovies(ctx: Context): void {
 	for (const movie of ctx.library.movies) {
-		const key = titleOverrideKey({ id: movie.id, stableUuids: partStableUuids(ctx, movie.versions) })
+		const own = titleOverrideKey({ id: movie.id, stableUuids: partStableUuids(ctx, movie.versions) })
+		const key = storedKey(ctx, own, movie.versions)
 		const override = ctx.overrides[key]
 
 		if (override !== undefined) {
-			ctx.originals.set(key, original({ kind: "movie", title: movie.title, year: movie.year }))
+			ctx.originals.set(
+				key,
+				original({
+					kind: "movie",
+					title: movie.title,
+					year: movie.year,
+					...storedAt({ ctx, key, id: movie.id, versions: movie.versions })
+				})
+			)
 		}
 
 		if (override?.kind === "other") {
@@ -313,11 +382,15 @@ function applyToMovies(ctx: Context): void {
 				},
 				target: override.mergeInto ?? null,
 				fromSeries: null,
-				source: movie,
+				source: key === own ? movie : { ...movie, id: idOfKey(key) },
 				extras: movie.extras
 			})
 
 			continue
+		}
+
+		if (key !== own) {
+			ctx.titleKeys.set(movie.id, key)
 		}
 
 		ctx.movies.push(
@@ -397,7 +470,8 @@ function applyToEpisodes(ctx: Context, series: LibrarySeries): LibrarySeries {
 
 		for (const episode of season.episodes) {
 			const first = firstStableUuid(ctx, episode.versions)
-			const key = first === undefined ? null : episodeOverrideKey(first)
+			const own = first === undefined ? null : episodeOverrideKey(first)
+			const key = own === null ? null : storedKey(ctx, own, episode.versions)
 			const override = key === null ? undefined : ctx.overrides[key]
 
 			if (first === undefined || key === null || override === undefined) {
@@ -416,13 +490,18 @@ function applyToEpisodes(ctx: Context, series: LibrarySeries): LibrarySeries {
 					season: episode.season,
 					episode: episode.episode,
 					episodeEnd: episode.episodeEnd,
-					seriesKey: seriesOverrideKey(series.id)
+					seriesKey: seriesOverrideKey(series.id),
+					...storedAt({ ctx, key, id: first, versions: episode.versions })
 				})
 			)
 
 			const title = override.title ?? (episode.title.length > 0 ? episode.title : series.title)
 
 			if (override.kind === "movie") {
+				if (key !== own) {
+					ctx.titleKeys.set(first, key)
+				}
+
 				ctx.movies.push(
 					movieFrom({
 						id: first,
@@ -451,6 +530,10 @@ function applyToEpisodes(ctx: Context, series: LibrarySeries): LibrarySeries {
 				continue
 			}
 
+			if (key !== own) {
+				ctx.episodeKeys.set(first, key)
+			}
+
 			const renamed = override.title === undefined ? episode : { ...episode, title: override.title }
 			// A renumbered file keeps its span (a multi-episode file) and its air date.
 			const placed = isEpisodeKind(override)
@@ -462,6 +545,8 @@ function applyToEpisodes(ctx: Context, series: LibrarySeries): LibrarySeries {
 					}
 				: renamed
 			const target = override.mergeInto ?? seriesOverrideKey(series.id)
+
+			ctx.corrected.set(placed, key)
 
 			if (target === seriesOverrideKey(series.id) && placed.season === season.number) {
 				episodes.push(placed)
@@ -496,17 +581,27 @@ function applyToEpisodes(ctx: Context, series: LibrarySeries): LibrarySeries {
 		: series
 }
 
+// A series as the classifier named it.
+interface SeriesIdentity {
+	title: string
+	// 0 when unknown.
+	year: number
+}
+
 interface SeriesBuild {
 	series: LibrarySeries
 	seasons: Map<number, LibrarySeason>
 	touched: boolean
+	// The series an episode folded in (or joined with one) came from; the others are the series' own.
+	origins: Map<LibraryEpisode, readonly SeriesIdentity[]>
 }
 
 function newSeriesBuild(series: LibrarySeries, touched: boolean): SeriesBuild {
 	return {
 		series,
 		seasons: new Map(series.seasons.map(season => [season.number, season])),
-		touched
+		touched,
+		origins: new Map()
 	}
 }
 
@@ -545,7 +640,160 @@ function addEpisode(build: SeriesBuild, moved: MovedEpisode): void {
 	build.touched = true
 }
 
-function foldInto(into: SeriesBuild, from: SeriesBuild): void {
+function identityOf(series: LibrarySeries): SeriesIdentity {
+	return { title: identityKey(series.title), year: series.year }
+}
+
+// What the copies of an episode share within a season, as the classifier groups them; null when it has no number or was
+// put in the series by a correction, which never joins it.
+function episodeNumberKey(ctx: Context, episode: LibraryEpisode): string | null {
+	if (ctx.movedIn.has(episode)) {
+		return null
+	}
+
+	if (episode.date > 0) {
+		return `d${String(episode.date)}`
+	}
+
+	return episode.episode > 0 ? `${String(episode.episode)}-${String(episode.episodeEnd)}` : null
+}
+
+// Whether two episodes with the same numbers are copies of one: their series share a title, and a year where both name
+// one. A sequel's or remake's first episode is another one, whatever its title: those read from file names are often
+// generic or release text. Two copies with a correction each stay apart when these name them differently.
+function isSameEpisode({
+	ctx,
+	a,
+	origins,
+	b,
+	identity
+}: {
+	ctx: Context
+	a: LibraryEpisode
+	origins: readonly SeriesIdentity[]
+	b: LibraryEpisode
+	identity: SeriesIdentity
+}): boolean {
+	if (ctx.corrected.has(a) && ctx.corrected.has(b) && a.title !== b.title && a.title.length > 0 && b.title.length > 0) {
+		return false
+	}
+
+	return (
+		identity.title.length > 0 &&
+		origins.every(
+			origin => origin.title === identity.title && (origin.year === identity.year || origin.year === 0 || identity.year === 0)
+		)
+	)
+}
+
+// Two copies of an episode as versions of one, ordered and labelled as the classifier does, except that a corrected
+// copy's file stays first: its correction is found by it. It stays that copy's alone, as it may be there because only
+// that copy is misnumbered.
+function joinEpisodes(ctx: Context, a: LibraryEpisode, b: LibraryEpisode): LibraryEpisode {
+	const entries = [...a.versions, ...b.versions]
+		.map(version => {
+			const entry = ctx.library.videos[version.parts[0] ?? NO_FILE]
+			const fileName = entry === undefined ? "" : (ctx.nameOf(entry.file) ?? "")
+			const dot = extensionDot(fileName)
+			const name = dot === -1 ? fileName : fileName.slice(0, dot)
+
+			return { version, name, height: parseResolution(name), id: firstStableUuid(ctx, [version]) ?? "" }
+		})
+		.sort((x, y) => compareVersionCandidates(x, y) || compareVideoIds(x.id, y.id))
+	const prefix = commonStemPrefix(entries.map(entry => entry.name))
+	const corrected = [a, b].filter(copy => ctx.corrected.has(copy))
+	const lead = entries.findIndex(entry => corrected.some(copy => copy.versions[0] === entry.version))
+
+	if (lead > 0) {
+		entries.unshift(...entries.splice(lead, 1))
+	}
+
+	const [main, other] = lead !== -1 && entries[0]?.version === b.versions[0] ? [b, a] : [a, b]
+	const joined: LibraryEpisode = {
+		...main,
+		title: main.title.length > 0 ? main.title : other.title,
+		versions: entries.map(({ version, name }) => ({ label: versionLabel(name.slice(prefix), name), parts: version.parts })),
+		dateAdded: Math.min(main.dateAdded, other.dateAdded)
+	}
+	const key = ctx.corrected.get(main)
+
+	if (key !== undefined) {
+		const made = ctx.originals.get(key)
+		const otherKey = ctx.corrected.get(other)
+
+		ctx.corrected.set(joined, key)
+
+		if (made !== undefined && otherKey !== undefined) {
+			ctx.originals.set(key, {
+				...made,
+				otherKeys: [...(made.otherKeys ?? []), otherKey, ...(ctx.originals.get(otherKey)?.otherKeys ?? [])]
+			})
+		}
+	}
+
+	return joined
+}
+
+// A season's episodes of both series, the same episode in each as versions of one.
+function foldEpisodes({
+	ctx,
+	into,
+	from,
+	season
+}: {
+	ctx: Context
+	into: SeriesBuild
+	from: SeriesBuild
+	season: LibrarySeason
+}): LibraryEpisode[] {
+	const out = [...seasonOf(into, season.number).episodes]
+	const identity = identityOf(from.series)
+	const own = [identityOf(into.series)]
+	// Positions in `out` by number, each joined at most once: only copies in the two series are joined.
+	const byNumber = new Map<string, number[]>()
+
+	out.forEach((episode, index) => {
+		const key = episodeNumberKey(ctx, episode)
+
+		if (key !== null) {
+			const positions = byNumber.get(key)
+
+			if (positions === undefined) {
+				byNumber.set(key, [index])
+			} else {
+				positions.push(index)
+			}
+		}
+	})
+
+	for (const episode of season.episodes) {
+		const key = episodeNumberKey(ctx, episode)
+		const positions = key === null ? undefined : byNumber.get(key)
+		const at = positions?.findIndex(index => {
+			const copy = out[index]
+
+			return copy !== undefined && isSameEpisode({ ctx, a: copy, origins: into.origins.get(copy) ?? own, b: episode, identity })
+		})
+		const index = at === undefined || at === -1 ? undefined : positions?.splice(at, 1)[0]
+		const copy = index === undefined ? undefined : out[index]
+
+		if (index === undefined || copy === undefined) {
+			out.push(episode)
+			into.origins.set(episode, [identity])
+
+			continue
+		}
+
+		const joined = joinEpisodes(ctx, copy, episode)
+
+		out[index] = joined
+		into.origins.set(joined, [...(into.origins.get(copy) ?? own), identity])
+	}
+
+	return out
+}
+
+function foldInto(ctx: Context, into: SeriesBuild, from: SeriesBuild): void {
 	for (const season of from.seasons.values()) {
 		const target = seasonOf(into, season.number)
 
@@ -554,7 +802,7 @@ function foldInto(into: SeriesBuild, from: SeriesBuild): void {
 			dirUuid: target.dirUuid.length > 0 ? target.dirUuid : season.dirUuid,
 			nfo: target.nfo === NO_FILE ? season.nfo : target.nfo,
 			art: target.art.poster === NO_FILE ? season.art : target.art,
-			episodes: [...target.episodes, ...season.episodes]
+			episodes: foldEpisodes({ ctx, into, from, season })
 		})
 	}
 
@@ -671,6 +919,12 @@ function applyToSeries(ctx: Context): LibrarySeries[] {
 		const source = starters.get(id)
 
 		if (source !== undefined) {
+			const key = seriesOverrideKey(id)
+
+			if (ctx.overrides[key] !== undefined) {
+				ctx.originals.set(key, original({ kind: "series", title: source.title, year: source.year }))
+			}
+
 			builds.set(
 				id,
 				newSeriesBuild(
@@ -694,23 +948,30 @@ function applyToSeries(ctx: Context): LibrarySeries[] {
 	}
 
 	ctx.moved.forEach((moved, index) => {
-		const build = builds.get(destinations[index] ?? "")
+		const destination = destinations[index] ?? ""
+		const build = builds.get(destination)
 
 		if (build !== undefined) {
 			addEpisode(build, moved)
+
+			if (destination !== moved.fromSeries) {
+				ctx.movedIn.add(moved.episode)
+			}
 		}
 	})
 
 	const ids = new Set(builds.keys())
 
-	for (const [id, build] of [...builds]) {
+	// By id: which copies of an episode join depends on what was folded in before them.
+	for (const id of [...ids].sort(compareVideoIds)) {
 		const into = mergeTarget(ctx, id, ids)
 
 		if (into !== id) {
+			const build = builds.get(id)
 			const target = builds.get(into)
 
-			if (target !== undefined) {
-				foldInto(target, build)
+			if (build !== undefined && target !== undefined) {
+				foldInto(ctx, target, build)
 				builds.delete(id)
 			}
 		}
@@ -734,12 +995,15 @@ function applyToSeries(ctx: Context): LibrarySeries[] {
 export function applyLibraryOverrides({
 	library,
 	overrides,
-	stableUuidOf
+	stableUuidOf,
+	nameOf
 }: {
 	library: VideoLibrary
 	overrides: Readonly<Record<string, LibraryOverride>>
 	// The stable uuid of a file index of the classified listing.
 	stableUuidOf: (file: number) => string | undefined
+	// Its name, for the order and labels of an episode's copies in two series merged by hand.
+	nameOf: (file: number) => string | undefined
 }): OverriddenLibrary {
 	const autoMerged = new Map<string, number>()
 
@@ -774,12 +1038,15 @@ export function applyLibraryOverrides({
 		library,
 		overrides,
 		stableUuidOf,
+		nameOf,
 		movies: [],
 		others: [],
 		moved: [],
 		titleKeys: new Map(),
 		episodeKeys: new Map(),
-		originals: new Map()
+		originals: new Map(),
+		corrected: new Map(),
+		movedIn: new Set()
 	}
 
 	applyToMovies(ctx)

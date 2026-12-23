@@ -124,6 +124,7 @@ describe("legacy hints and malformed UTF-16", () => {
 		["zh-Hant", "big5"],
 		["zh-TW", "big5"],
 		["zh-HK", "big5"],
+		["zh-Hans-HK", "gb18030"],
 		["Chinese Simplified", "gb18030"],
 		["sr-Latn", "windows-1250"],
 		["sr-Cyrl", "windows-1251"],

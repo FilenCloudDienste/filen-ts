@@ -1,6 +1,10 @@
 import {
+	languagesMatch,
+	languageTag,
 	normalizeLanguage,
 	selectSubtitleTrack,
+	subtitleLanguageTag,
+	variantAgreement,
 	type RememberedSubtitle,
 	type SidecarSubtitleFormat,
 	type SmiTrack,
@@ -23,7 +27,10 @@ export type SubtitleUnavailable = "image" | "embedded" | "playback"
 export interface PlayerSubtitleTrack {
 	// "s:<stable uuid>" for a sidecar, "e:<track id>" for a track in the file.
 	id: string
+	// The language with the script or region stated for it ("zh-hant").
 	lang: string | null
+	// Set when the item has another written variant of this language too, so its label names the variant.
+	namesVariant?: true
 	// Title from the name or the track ("Commentary"); may be empty.
 	title: string
 	forced: boolean
@@ -43,6 +50,32 @@ export type SmiClasses = readonly Pick<SmiTrack, "className" | "lang">[]
 // What the subtitle menu's choice is: Smart (resolved per item), off, or one track.
 export type SubtitleChoice = { kind: "auto" } | { kind: "off" } | { kind: "track"; id: string }
 
+// The languages `tracks` hold in several written variants (Simplified and Traditional Chinese): only their labels name
+// the variant, so a lone "en-US" stays "English".
+export function variantLanguages(tracks: readonly { lang: string | null }[]): ReadonlySet<string> {
+	const tags = new Map<string, string>()
+	const several = new Set<string>()
+
+	for (const track of tracks) {
+		const language = normalizeLanguage(track.lang)
+		const tag = languageTag(track.lang)
+
+		if (language === null || tag === null) {
+			continue
+		}
+
+		const known = tags.get(language)
+
+		if (known === undefined) {
+			tags.set(language, tag)
+		} else if (known !== tag) {
+			several.add(language)
+		}
+	}
+
+	return several
+}
+
 // `smiClasses` (by file uuid): a SAMI file with several classes is one track per class. The first keeps the file's
 // own id, so a choice made before its classes were read still holds. `embeddedTextBlocked`: the player found that no
 // remux plays this file whole here (PlayerSnapshot.embeddedTextBlocked).
@@ -57,7 +90,7 @@ export function subtitleTracksOf(
 	for (const subtitle of part.subtitles) {
 		const track: PlayerSubtitleTrack = {
 			id: `s:${subtitle.file.stableUuid}`,
-			lang: subtitle.language,
+			lang: subtitleLanguageTag(subtitle.file.name, subtitle.language),
 			title: subtitle.title,
 			forced: subtitle.forced,
 			hi: subtitle.sdh,
@@ -79,7 +112,8 @@ export function subtitleTracksOf(
 			tracks.push({
 				...track,
 				id: index === 0 ? track.id : `${track.id}:${smi.className}`,
-				lang: smi.lang ?? track.lang,
+				// The class in the file name's own language keeps the variant the name states.
+				lang: smi.lang === null || languagesMatch(smi.lang, track.lang) ? track.lang : smi.lang,
 				// Told apart by the class's name when its style names no language, by its place when it has no name either.
 				title:
 					smi.lang !== null || track.title.length > 0
@@ -108,6 +142,16 @@ export function subtitleTracksOf(
 			format: null,
 			unavailable: support === "text" ? (embeddedTextBlocked ? "playback" : null) : support === "image" ? "image" : "embedded"
 		})
+	}
+
+	const several = variantLanguages(tracks)
+
+	if (several.size > 0) {
+		for (const track of tracks) {
+			if (several.has(normalizeLanguage(track.lang) ?? "")) {
+				track.namesVariant = true
+			}
+		}
 	}
 
 	return tracks
@@ -155,16 +199,18 @@ export function resolveSubtitleChoice(params: {
 	return tracks[index] ?? null
 }
 
-// The series' remembered subtitle is stored as one register value: the language, plus "|f" for forced and "|h"
-// for hearing impaired; null = off.
+// The series' remembered subtitle is stored as one register value: the language tag, plus "|f" for forced and "|h"
+// for hearing impaired and "|b" for a track that states no variant, picked beside one that does; null = off. Older
+// versions read the tag as its language and skip a flag they don't know.
 export function encodeRememberedSubtitle(track: PlayerSubtitleTrack | null): string | null {
 	if (track === null) {
 		return null
 	}
 
-	const lang = normalizeLanguage(track.lang) ?? "und"
+	const lang = languageTag(track.lang) ?? "und"
+	const bare = track.namesVariant === true && lang === normalizeLanguage(track.lang)
 
-	return `${lang}${track.forced ? "|f" : ""}${track.hi ? "|h" : ""}`
+	return `${lang}${track.forced ? "|f" : ""}${track.hi ? "|h" : ""}${bare ? "|b" : ""}`
 }
 
 export function decodeRememberedSubtitle(value: string | null | undefined): RememberedSubtitle | "none" | null {
@@ -179,29 +225,35 @@ export function decodeRememberedSubtitle(value: string | null | undefined): Reme
 	const [lang = "", ...flags] = value.split("|")
 
 	return {
-		lang: lang === "und" || lang.length === 0 ? null : normalizeLanguage(lang),
+		lang: lang === "und" || lang.length === 0 ? null : languageTag(lang),
 		forced: flags.includes("f"),
-		hi: flags.includes("h")
+		hi: flags.includes("h"),
+		...(flags.includes("b") ? { bare: true } : {})
 	}
 }
 
 // The track C brings back after subtitles were turned off: the same track when the item still has it, else one
-// in the same language with the same forced and hearing-impaired flags (the next episode's sidecar). Null when
-// nothing matches.
+// in the same language with the same forced and hearing-impaired flags (the next episode's sidecar), the same variant
+// of it first. Null when nothing matches.
 export function restoreSubtitleTrack(tracks: readonly PlayerSubtitleTrack[], last: PlayerSubtitleTrack | null): PlayerSubtitleTrack | null {
 	if (last === null) {
 		return null
 	}
 
 	const usable = tracks.filter(track => track.unavailable === null)
-	const lang = normalizeLanguage(last.lang)
+	const same = usable.find(track => track.id === last.id)
 
-	return (
-		usable.find(track => track.id === last.id) ??
-		usable.find(track => normalizeLanguage(track.lang) === lang && track.forced === last.forced && track.hi === last.hi) ??
-		usable.find(track => normalizeLanguage(track.lang) === lang && !track.forced) ??
-		null
-	)
+	if (same !== undefined) {
+		return same
+	}
+
+	const lang = normalizeLanguage(last.lang)
+	// A stable sort: tracks that agree alike keep their order.
+	const inLanguage = usable
+		.filter(track => normalizeLanguage(track.lang) === lang)
+		.sort((a, b) => variantAgreement(b.lang, last.lang) - variantAgreement(a.lang, last.lang))
+
+	return inLanguage.find(track => track.forced === last.forced && track.hi === last.hi) ?? inLanguage.find(track => !track.forced) ?? null
 }
 
 // The embedded track number a choice shows, null for a sidecar or none.

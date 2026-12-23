@@ -71,6 +71,18 @@ function explicitRank(): number {
 	return 0
 }
 
+// What an outdated record still says of a file no new probe can be had of now: enough to play it. One without a probe says
+// only that an older probe knew no such container.
+function outdatedAnswer(known: ProbeRecord | null, tier: ProbeTier): ProbeRecord | null {
+	return known !== null && known.probe !== null && (known.tiers[tier] || known.tiers.full) ? known : null
+}
+
+// An outdated full read is replaced by a full one, whatever tier was asked for: a shallower one in its place would leave
+// a file kept offline with nothing to play it by.
+function tierToRead(known: ProbeRecord | null, wanted: ProbeTier): ProbeTier {
+	return known !== null && known.probe !== null && known.tiers.full ? "full" : wanted
+}
+
 export class ProbeService {
 	private readonly deps: ProbeServiceDeps
 	private readonly gate = new RankedGate(PROBE_CONCURRENCY, PROBE_HOLD_MS)
@@ -98,13 +110,16 @@ export class ProbeService {
 
 	// The record answering `tier` for the file: from memory or kv, else from a probe. Null when none can be
 	// had now: offline, past the file's failure limit, past the session cap for a non-explicit request,
-	// dropped because nobody wanted it, or a failed download. Never throws.
-	public async request(target: ProbeTarget, tier: ProbeTier, options: ProbeRequestOptions = {}): Promise<ProbeRecord | null> {
+	// dropped because nobody wanted it, or a failed download. Offline, past the failure limit or after a failed
+	// download, an outdated record that holds the tier answers instead. Never throws.
+	public async request(target: ProbeTarget, wanted: ProbeTier, options: ProbeRequestOptions = {}): Promise<ProbeRecord | null> {
 		const known = await this.deps.records.get(target.uuid)
 
-		if (known !== null && recordSatisfies(known, tier, () => anyFileTypeFacts(target.file)?.name ?? null)) {
+		if (known !== null && recordSatisfies(known, wanted, () => anyFileTypeFacts(target.file)?.name ?? null)) {
 			return known
 		}
+
+		const tier = tierToRead(known, wanted)
 
 		if (options.signal?.aborted === true) {
 			return null
@@ -119,7 +134,7 @@ export class ProbeService {
 		}
 
 		if ((this.failures.get(target.uuid) ?? 0) >= PROBE_FAILURE_LIMIT || !this.deps.isOnline()) {
-			return null
+			return outdatedAnswer(known, tier)
 		}
 
 		const claim: Claim = {
@@ -237,7 +252,7 @@ export class ProbeService {
 					return null
 				}
 
-				return await this.probe(target, tier, claim, epoch)
+				return await this.probe(target, tier, claim, epoch, outdatedAnswer(known, tier))
 			} finally {
 				this.deps.reads.release()
 			}
@@ -246,7 +261,13 @@ export class ProbeService {
 		}
 	}
 
-	private async probe(target: ProbeTarget, tier: ProbeTier, claim: Claim, epoch: number): Promise<ProbeRecord | null> {
+	private async probe(
+		target: ProbeTarget,
+		tier: ProbeTier,
+		claim: Claim,
+		epoch: number,
+		outdated: ProbeRecord | null
+	): Promise<ProbeRecord | null> {
 		const token = crypto.randomUUID()
 		const stop = (): void => {
 			this.deps.cancel(token, PROBE_FINISH_WITHIN_BLOCKS)
@@ -276,6 +297,8 @@ export class ProbeService {
 			if (epoch === this.epoch && !claim.controller.signal.aborted) {
 				log.warn("videos", "probe failed", target.uuid, tier, error)
 				this.failures.set(target.uuid, (this.failures.get(target.uuid) ?? 0) + 1)
+
+				return outdated
 			}
 
 			return null

@@ -1,21 +1,28 @@
 // @vitest-environment jsdom
 
-import { afterEach, describe, expect, it, vi } from "vitest"
+import { afterEach, describe, expect, it, vi, type Mock } from "vitest"
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
-import { emptyLibraryConfig, newSeriesId } from "@filen/shared/videos"
+import { emptyLibraryConfig, newSeriesId, withLibraryOverride, type LibraryConfigDoc } from "@filen/shared/videos"
 import "@/lib/i18n"
 
 // The corrections dialog's own logic: what blocks a save and how it says so, a save that changes nothing writing
 // nothing, a failed save keeping the dialog open, and the page following an item shown as another title now.
 
-const { editLibraryConfig, toastError } = vi.hoisted(() => ({
-	editLibraryConfig: vi.fn<(edit: unknown) => Promise<unknown>>(),
-	toastError: vi.fn()
-}))
+const { editLibraryConfig, toastError, config } = vi.hoisted(
+	(): {
+		editLibraryConfig: Mock<(edit: unknown) => Promise<unknown>>
+		toastError: Mock
+		config: { doc: LibraryConfigDoc | null }
+	} => ({
+		editLibraryConfig: vi.fn<(edit: unknown) => Promise<unknown>>(),
+		toastError: vi.fn(),
+		config: { doc: null }
+	})
+)
 
 vi.mock("@/features/videos/queries/library", () => ({
 	editLibraryConfig,
-	useLibraryConfigQuery: () => ({ data: { account: "root", doc: emptyLibraryConfig(), dirUuid: null } })
+	useLibraryConfigQuery: () => ({ data: { account: "root", doc: config.doc ?? emptyLibraryConfig(), dirUuid: null } })
 }))
 vi.mock("@/lib/useIsOnline", () => ({ useIsOnline: () => true }))
 vi.mock("sonner", () => ({ toast: { error: toastError } }))
@@ -79,6 +86,7 @@ function save(): void {
 
 afterEach(() => {
 	cleanup()
+	config.doc = null
 })
 
 describe("CorrectionsDialog", () => {
@@ -159,5 +167,33 @@ describe("CorrectionsDialog", () => {
 		})
 		expect(editLibraryConfig).toHaveBeenCalledOnce()
 		expect(onClose).toHaveBeenCalledOnce()
+	})
+
+	it("follows a reset title to the id it has now, and an episode to its series", async () => {
+		const stored = (key: string) =>
+			withLibraryOverride({ doc: emptyLibraryConfig(), key, override: { title: "Fixed" }, stamp: { t: 1, d: "w" }, at: 1 })
+
+		editLibraryConfig.mockResolvedValue({})
+		config.doc = stored("s:old")
+
+		const title = renderDialog({ ...MOVIE, key: "s:old", original: { ...MOVIE.original, id: "new" } })
+
+		fireEvent.click(screen.getByRole("button", { name: "Reset corrections" }))
+		await waitFor(() => {
+			expect(title.onMoved).toHaveBeenCalledExactlyOnceWith("new")
+		})
+		cleanup()
+		config.doc = stored("s:ep")
+
+		const episode = renderDialog({
+			...MOVIE,
+			key: "s:ep",
+			original: { ...MOVIE.original, kind: "episode", year: 0, season: 1, episode: 1, episodeEnd: 1, seriesKey: "d:show" }
+		})
+
+		fireEvent.click(screen.getByRole("button", { name: "Reset corrections" }))
+		await waitFor(() => {
+			expect(episode.onMoved).toHaveBeenCalledExactlyOnceWith("show")
+		})
 	})
 })

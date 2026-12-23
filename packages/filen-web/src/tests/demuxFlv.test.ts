@@ -215,6 +215,32 @@ describe("FLV demuxer", () => {
 		expect(reads.reduce((sum, [start, end]) => sum + end - start, 0)).toBeLessThan(bytes.length / 2)
 	})
 
+	it("estimates the duration of a file cut inside a tag, whose last bytes point at no tag", async () => {
+		const whole = flv(1500, 8 * 1024, false, false)
+		// The cut picture's bytes end the file: read as a PreviousTagSize, they lead into another picture's.
+		const bytes = Uint8Array.from([...whole.subarray(0, whole.length - 4), 9, 0, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0x27, 0, 0x10, 0, 0])
+		const reads: [number, number][] = []
+		const input = inputOf(bytes, reads)
+		const sink = await sinkOf(input.getPrimaryVideoTrack())
+
+		expect(Math.abs(defined(await input.getDurationFromMetadata()) - 60)).toBeLessThan(3)
+		expect((await sink.getKeyPacket(41.3))?.timestamp).toBeCloseTo(41, 6)
+		expect(reads.reduce((sum, [start, end]) => sum + end - start, 0)).toBeLessThan(bytes.length / 2)
+	})
+
+	it("lists the streams a header's flags leave out", async () => {
+		for (const flags of [0x00, 0x01, 0x04]) {
+			const bytes = flv(50, 16, true)
+
+			bytes[4] = flags
+
+			const input = new Input({ formats: [FLV], source: new BufferSource(bytes) })
+
+			expect(await (await input.getPrimaryVideoTrack())?.getCodec()).toBe("avc")
+			expect(await (await input.getPrimaryAudioTrack())?.getCodec()).toBe("aac")
+		}
+	})
+
 	it("uses onMetaData's keyframe list to seek", async () => {
 		const bytes = flv(1500, 8 * 1024, true)
 		const reads: [number, number][] = []

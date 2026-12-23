@@ -1,4 +1,5 @@
 import { BufferTarget, EncodedAudioPacketSource, EncodedPacket, EncodedVideoPacketSource, Mp4OutputFormat, Output } from "mediabunny"
+import { FTYP, box, concat, fullBox, hdlr, mdhd, mvhd, stsd, tkhd, u32, u64, videoEntry, zeros } from "@/tests/support/containerBytes"
 
 // Fragmented MP4 as the export path writes it (mediabunny, fastStart "fragmented"): H.264 with a keyframe
 // every GOP_FRAMES, optionally AAC, packets whose bytes name their frame.
@@ -91,4 +92,106 @@ export async function fragmentedMp4(params: {
 	}
 
 	return new Uint8Array(buffer)
+}
+
+// Fragmented MP4 whose moov already holds the first GOP's samples, as a recorder that fragments at every keyframe
+// writes it: mvhd states the first GOP's end only (or `movieSeconds`), and mfra lists only the later GOPs. `mehd` states a
+// duration there; `emptyMoov` leaves the sample tables empty (the first GOP is then in no index). `shownLate` shows every
+// frame that many frames after its decode time, as a picture with B-frames is.
+export function firstFragmentInMoovMp4(params: {
+	gops: number
+	mfra?: boolean
+	mehdSeconds?: number
+	movieSeconds?: number
+	emptyMoov?: boolean
+	shownLate?: number
+}): Uint8Array {
+	const timescale = 1000
+	const frameTicks = timescale / FPS
+	const gopTicks = GOP_FRAMES * frameTicks
+	const lateTicks = (params.shownLate ?? 0) * frameTicks
+	const packets = (gop: number): Uint8Array[] => Array.from({ length: GOP_FRAMES }, (_, frame) => videoPacket(gop * GOP_FRAMES + frame))
+	const first = packets(0)
+	const table = (type: string, ...values: number[]): Uint8Array => fullBox(type, 0, 0, ...values.map(value => u32(value)))
+	const moovFor = (chunkOffset: number): Uint8Array =>
+		box(
+			"moov",
+			mvhd({ timescale, duration: params.movieSeconds === undefined ? gopTicks : params.movieSeconds * timescale, nextTrackId: 2 }),
+			box(
+				"trak",
+				tkhd({ id: 1 }),
+				box(
+					"mdia",
+					mdhd({ timescale, duration: gopTicks }),
+					hdlr("vide"),
+					box(
+						"minf",
+						box(
+							"stbl",
+							stsd(videoEntry("avc1", {}, box("avcC", AVC_PRIVATE))),
+							...(params.emptyMoov === true
+								? [table("stts", 0), table("stsc", 0), table("stsz", 0, 0), table("stco", 0)]
+								: [
+										table("stts", 1, GOP_FRAMES, frameTicks),
+										table("stss", 1, 1),
+										table("ctts", 1, GOP_FRAMES, lateTicks),
+										table("stsc", 1, 1, GOP_FRAMES, 1),
+										table("stsz", 0, GOP_FRAMES, ...first.map(packet => packet.length)),
+										table("stco", 1, chunkOffset)
+									])
+						)
+					)
+				)
+			),
+			box(
+				"mvex",
+				...(params.mehdSeconds === undefined ? [] : [table("mehd", params.mehdSeconds * timescale)]),
+				table("trex", 1, 1, 0, 0, 0)
+			)
+		)
+	const moov = moovFor(FTYP.length + moovFor(0).length + 8)
+	const parts = [FTYP, moov, box("mdat", ...first)]
+	const access: number[][] = []
+	let at = parts.reduce((total, part) => total + part.length, 0)
+
+	for (let gop = 1; gop < params.gops; gop++) {
+		const samples = packets(gop)
+		const moofFor = (dataOffset: number): Uint8Array =>
+			box(
+				"moof",
+				table("mfhd", gop),
+				box(
+					"traf",
+					// default-base-is-moof
+					fullBox("tfhd", 0, 0x20000, u32(1)),
+					fullBox("tfdt", 1, 0, u64(gop * gopTicks)),
+					// data_offset, then each sample's duration, size, flags and composition offset
+					fullBox(
+						"trun",
+						0,
+						0xf01,
+						u32(GOP_FRAMES),
+						u32(dataOffset),
+						...samples.map((packet, index) =>
+							concat(u32(frameTicks), u32(packet.length), u32(index === 0 ? 0x2000000 : 0x1010000), u32(lateTicks))
+						)
+					)
+				)
+			)
+		const moof = moofFor(moofFor(0).length + 8)
+		const mdat = box("mdat", ...samples)
+
+		access.push([...u64(gop * gopTicks + lateTicks), ...u64(at), 1, 1, 1])
+		parts.push(moof, mdat)
+		at += moof.length + mdat.length
+	}
+
+	if (params.mfra !== false) {
+		// No tfra for a file without fragments.
+		const tfra = access.length === 0 ? [] : fullBox("tfra", 1, 0, u32(1), zeros(4), u32(access.length), ...access)
+
+		parts.push(box("mfra", tfra, fullBox("mfro", 0, 0, u32(8 + tfra.length + 16))))
+	}
+
+	return concat(...parts)
 }

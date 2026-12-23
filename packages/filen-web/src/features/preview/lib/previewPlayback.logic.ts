@@ -1,6 +1,7 @@
 import {
 	parseSubtitleTokens,
 	subtitleFormatFromExtension,
+	subtitleLanguageTag,
 	type LadderDecision,
 	type MediaCodec,
 	type ProbeContainer,
@@ -77,7 +78,8 @@ export function unplayableContainer(probe: VideoProbe | null, decision: LadderDe
 }
 
 // The codecs to name when the ladder found no rung: the picture's when that is what failed, else every
-// track's codec the file declares. Empty when the file names none this app recognises.
+// track's codec the file declares. Empty when the file names none this app recognises, or when the picture that failed
+// has a codec this app has no name for: the sound is not the problem.
 export function unplayableCodecs(probe: VideoProbe | null, decision: LadderDecision | null): MediaCodec[] {
 	if (probe === null) {
 		return []
@@ -93,7 +95,7 @@ export function unplayableCodecs(probe: VideoProbe | null, decision: LadderDecis
 	if (decision?.reasons.some(reason => NO_PICTURE_REASONS.has(reason)) === true) {
 		add(probe.video?.codec ?? null)
 
-		if (codecs.length > 0) {
+		if (probe.video !== null) {
 			return codecs
 		}
 	}
@@ -134,6 +136,7 @@ export interface PreviewSidecarSubtitle {
 	uuid: string
 	name: string
 	format: SubtitleFormat
+	// The language with the script or region the name states for it ("zh-hant").
 	lang: string | null
 	forced: boolean
 	sdh: boolean
@@ -193,7 +196,7 @@ export function sidecarSubtitles(videoName: string, siblings: readonly SidecarCa
 			uuid: sibling.uuid,
 			name: sibling.name,
 			format,
-			lang: info.language,
+			lang: subtitleLanguageTag(sibling.name, info.language),
 			forced: info.forced,
 			sdh: info.sdh,
 			title: info.title

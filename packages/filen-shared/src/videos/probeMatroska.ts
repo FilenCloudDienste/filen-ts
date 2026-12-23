@@ -16,9 +16,11 @@ import {
 	type ColourInfo
 } from "./codecString"
 import { BLOCK_BYTES, type BlockSource } from "./blockSource"
+import { videoFourccCodec } from "./probeAvi"
 import {
 	MalformedError,
 	UnsupportedContainerError,
+	ascii,
 	fourcc as fourccOf,
 	parseDolbyVision,
 	raiseBudget,
@@ -233,6 +235,8 @@ interface RawTrack {
 	samplingFrequency: number | null
 	outputSamplingFrequency: number | null
 	channels: number | null
+	// Bits per audio sample; the picture's depth is `bitsPerChannel`.
+	sampleBits: number | null
 	dolbyVision: DolbyVisionConfig | null
 	// Nanoseconds per frame.
 	defaultDuration: number | null
@@ -301,6 +305,8 @@ function parseAudio(bytes: Uint8Array, audio: EbmlElement, raw: RawTrack, contex
 			raw.outputSamplingFrequency = output === 0 ? null : output
 		} else if (field.id === 0x9f) {
 			raw.channels = ebmlUint(bytes, field, 1)
+		} else if (field.id === 0x6264) {
+			raw.sampleBits = ebmlUint(bytes, field)
 		}
 	}
 }
@@ -383,6 +389,7 @@ function parseTrackEntry(bytes: Uint8Array, entry: EbmlElement, context: EbmlCon
 		samplingFrequency: null,
 		outputSamplingFrequency: null,
 		channels: null,
+		sampleBits: null,
 		dolbyVision: null,
 		defaultDuration: null
 	}
@@ -460,7 +467,10 @@ function parseTrackEntry(bytes: Uint8Array, entry: EbmlElement, context: EbmlCon
 	return raw
 }
 
-// Codecs whose CodecPrivate the probe reads; nothing else is ever decompressed.
+// Video for Windows: CodecPrivate is a BITMAPINFOHEADER, whose compression FourCC says what the picture is.
+const VFW_CODEC_ID = "V_MS/VFW/FOURCC"
+
+// Codecs whose CodecPrivate the probe reads, besides a Video for Windows picture's; nothing else is ever decompressed.
 const PRIVATE_CODECS = new Set<MediaCodec>(["aac", "h264", "hevc", "av1", "vp9", "alac"])
 
 // Bytes inflated per walk across all tracks, so many small compressed privates cannot add up.
@@ -473,8 +483,9 @@ interface InflateBudget {
 async function codecPrivateOf(raw: RawTrack, budget: InflateBudget): Promise<Uint8Array | null> {
 	const { codecPrivate, compression } = raw
 	const codec = matroskaCodec(raw.codecId)
+	const read = raw.codecId === VFW_CODEC_ID || (codec !== null && PRIVATE_CODECS.has(codec))
 
-	if (codecPrivate === null || raw.privateUnreadable || codec === null || !PRIVATE_CODECS.has(codec)) {
+	if (codecPrivate === null || raw.privateUnreadable || !read) {
 		return null
 	}
 
@@ -519,7 +530,9 @@ const MATROSKA_CODECS: readonly (readonly [string, MediaCodec])[] = [
 	["V_THEORA", "theora"],
 	["V_MPEG4/ISO/ASP", "mpeg4"],
 	["V_MPEG4/ISO/SP", "mpeg4"],
-	["V_MPEG4/ISO/AP", "mpeg4"]
+	["V_MPEG4/ISO/AP", "mpeg4"],
+	["V_MPEG2", "mpeg2"],
+	["V_MPEG1", "mpeg1"]
 ]
 
 // A CodecID matches its exact name or a sub-variant of it (A_AAC/MPEG4/LC, A_DTS/EXPRESS).
@@ -533,8 +546,28 @@ function matroskaCodec(codecId: string): MediaCodec | null {
 	return null
 }
 
+// The sample sizes in bits the remux's demuxer (Mediabunny) reads each PCM CodecID at.
+const PCM_SAMPLE_BITS: ReadonlyMap<string, readonly number[]> = new Map([
+	["A_PCM/INT/LIT", [8, 16, 24, 32]],
+	["A_PCM/INT/BIG", [8, 16, 24, 32]],
+	["A_PCM/FLOAT/IEEE", [32, 64]]
+])
+
+// "pcm" only for a track the demuxer reads: any other depth, or none stated, stays unnamed.
+function pcmCodec({ codecId, sampleBits }: RawTrack): MediaCodec | null {
+	return sampleBits !== null && PCM_SAMPLE_BITS.get(codecId)?.includes(sampleBits) === true ? "pcm" : null
+}
+
 // What a remux to MP4 would write as the sample entry.
 const REMUX_FOURCCS: Partial<Record<MediaCodec, string>> = { h264: "avc1", hevc: "hvc1", av1: "av01", vp9: "vp09", vp8: "vp08" }
+
+// Names a Video for Windows picture whose codec no browser plays. One a remux could carry under its own CodecID stays
+// unnamed: only the mapping, which the remux's demuxer does not read, keeps it from playing.
+function vfwCodec({ codecId }: RawTrack, codecPrivate: Uint8Array | null): MediaCodec | null {
+	const codec = codecId === VFW_CODEC_ID && codecPrivate !== null ? videoFourccCodec(ascii(codecPrivate, 16, 20)) : null
+
+	return codec === null || REMUX_FOURCCS[codec] !== undefined ? null : codec
+}
 
 // LanguageBCP47 first, then the legacy Language, whose spec default is "eng" when the element is
 // absent (mkvmerge omits it for English). "und" is reported as no language.
@@ -610,8 +643,15 @@ function videoTrack(raw: RawTrack, codecPrivate: Uint8Array | null): ParsedTrack
 	}
 
 	const { pixelWidth, pixelHeight, displayWidth, displayHeight } = raw
+	// Pixels, centimetres, inches and an aspect ratio all give the display's shape; unit 4 is unknown.
 	const par =
-		raw.displayUnit === 0 && displayWidth !== null && displayHeight !== null && displayHeight > 0 && pixelWidth > 0 && pixelHeight > 0
+		raw.displayUnit !== 4 &&
+		displayWidth !== null &&
+		displayWidth > 0 &&
+		displayHeight !== null &&
+		displayHeight > 0 &&
+		pixelWidth > 0 &&
+		pixelHeight > 0
 			? Math.round(((displayWidth * pixelHeight) / (displayHeight * pixelWidth)) * 10_000) / 10_000
 			: 1
 	// ProjectionPoseRoll turns the picture counter-clockwise.
@@ -622,7 +662,7 @@ function videoTrack(raw: RawTrack, codecPrivate: Uint8Array | null): ParsedTrack
 		kind: "video",
 		enabled: raw.enabled,
 		video: {
-			codec,
+			codec: codec ?? vfwCodec(raw, codecPrivate),
 			fourcc,
 			codecString,
 			w: pixelWidth,
@@ -658,7 +698,7 @@ function audioCodecString(codec: MediaCodec | null, raw: RawTrack, codecPrivate:
 }
 
 function audioTrack(raw: RawTrack, codecPrivate: Uint8Array | null): ParsedTrack {
-	const codec = matroskaCodec(raw.codecId)
+	const codec = matroskaCodec(raw.codecId) ?? pcmCodec(raw)
 	const config = codec === "aac" && codecPrivate !== null ? parseAudioSpecificConfig(codecPrivate) : null
 	// Opus always decodes at 48 kHz, whatever its track states.
 	const rate = codec === "opus" ? 48000 : (raw.outputSamplingFrequency ?? raw.samplingFrequency ?? config?.sampleRate ?? 8000)

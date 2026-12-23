@@ -20,7 +20,14 @@ import {
 	type CatalogContent,
 	type GridQuery
 } from "@/workers/videoIndex/catalog.logic"
-import { CATALOG_HEADER_BYTES, catalogKey, catalogSlotOrder, decodeCatalog, encodeCatalog } from "@/workers/videoIndex/catalogFile.logic"
+import {
+	CATALOG_FORMAT_VERSION,
+	CATALOG_HEADER_BYTES,
+	catalogKey,
+	catalogSlotOrder,
+	decodeCatalog,
+	encodeCatalog
+} from "@/workers/videoIndex/catalogFile.logic"
 import type { VideoHomeItem, VideoTitleView } from "@/workers/videoIndex/view.logic"
 import {
 	HOME_ROOT_ROW_CARDS,
@@ -35,7 +42,7 @@ import {
 import { buildTitleWatch, buildVideoHomeIndex, homeEntries, titleWatchOf } from "@/features/videos/lib/titleWatch.logic"
 import { DEFAULT_GRID_PREFS, GRID_SORTS, gridView, inGridSource, type GridPrefs } from "@/features/videos/lib/videoGrid.logic"
 import { buildVideoSearchIndex, searchVideos } from "@/features/videos/lib/search.logic"
-import { episodeItem, movieItem, title } from "@/tests/support/videoHome"
+import { episodeItem, homeRows, movieItem, progress, title, watched } from "@/tests/support/videoHome"
 
 // The library catalog the SDK worker serves the screens from: what it shows must be exactly what one index over the
 // whole library would show (the previous main-thread derivation, rebuilt below as the reference), and its persisted
@@ -162,7 +169,7 @@ function referenceRows({ titles, items, records }: Library, roots: readonly stri
 	return buildHomeRows({
 		roots,
 		continueWatching: buildContinueWatchingRow({
-			resume: selectContinueWatching({ index, limit: HOME_ROW_MAX_CARDS }),
+			resume: selectContinueWatching({ index }),
 			nextUp: selectNextUp({ index, now: NOW, limit: HOME_ROW_MAX_CARDS }),
 			limit: HOME_ROW_MAX_CARDS
 		}),
@@ -193,6 +200,59 @@ describe("library catalog", () => {
 
 		expect(rows).toEqual(referenceRows(library, ["r1", "r2"]))
 		expect(rows.some(row => row.kind === "continue")).toBe(true)
+	})
+
+	it("keeps an older title in Continue Watching beside a series with more started episodes than the row has cards", () => {
+		const movie = movieItem("m")
+		const episodes = Array.from({ length: HOME_ROW_MAX_CARDS + 5 }, (_, i) => episodeItem("show", 1, i + 1))
+		const rows = homeRows({
+			titles: [title("m"), title("show", { kind: "series", primary: null })],
+			items: [movie, ...episodes],
+			records: [
+				progress(movie, { pos: 1000, dur: 3000, at: NOW - DAY }),
+				...episodes.map((item, i) => progress(item, { pos: 1000, dur: 3000, at: NOW + i }))
+			],
+			now: NOW + DAY
+		})
+
+		expect(rows.find(row => row.kind === "continue")?.cards.map(card => card.play)).toEqual([
+			episodes.at(-1)?.stableUuid,
+			movie.stableUuid
+		])
+	})
+
+	it("keeps dates through the persisted catalog, so a dated series' Next Up survives a cold open", () => {
+		const episodes = Array.from({ length: 12 }, (_, i) =>
+			episodeItem("daily", 2023, 0, {
+				stableUuid: `daily-${String(i)}`,
+				uuid: `daily-${String(i)}-u`,
+				group: `daily/0/${String(i)}`,
+				date: 20230501 + i
+			})
+		)
+		const titles = [title("daily", { kind: "series", primary: null })]
+		const key = catalogKey("roots")
+		const content = decodeCatalog(encodeCatalog({ content: catalogContent(titles, episodes), key, generation: 1n }), key)
+
+		if (content === null) {
+			throw new Error("the persisted catalog did not read back")
+		}
+
+		const catalog = new VideoCatalog()
+
+		catalog.setContent(content)
+		catalog.setWatch({
+			reset: true,
+			upserts: Object.fromEntries(episodes.slice(0, 3).map((item, i) => watched(item, NOW - DAY + i))),
+			removed: [],
+			lastPlayedCeilingMs: undefined
+		})
+
+		const rows = catalog.home({ roots: [], now: NOW, heroPreviousId: null, heroSeed: 0 }).rows
+
+		expect(allItems(content.items).map(item => item.date)).toEqual(episodes.map(item => item.date))
+		expect(rows.find(row => row.kind === "continue")?.cards.map(card => card.play)).toEqual(["daily-3"])
+		expect(rows.find(row => row.kind === "shows")?.cards.map(card => card.play)).toEqual(["daily-3"])
 	})
 
 	it.each([1, 2, 3])("pages every grid sort and filter as one whole-library view would (seed %i)", seed => {
@@ -489,6 +549,13 @@ describe("persisted library catalog", () => {
 		expect(decodeCatalog(bytes.slice(0, bytes.length - 8), key)).toBeNull()
 		expect(decodeCatalog(bytes, catalogKey("other roots"))).toBeNull()
 		expect(decodeCatalog(new Uint8Array(16), key)).toBeNull()
+
+		// A file of an older format: rebuilt from the index rather than read with another column layout.
+		const older = bytes.slice()
+
+		new DataView(older.buffer).setUint16(4, CATALOG_FORMAT_VERSION - 1, true)
+
+		expect(decodeCatalog(older, key)).toBeNull()
 	})
 
 	it("orders the slots to read newest first, leaving out a missing header", () => {

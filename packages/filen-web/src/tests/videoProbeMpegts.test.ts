@@ -172,7 +172,7 @@ describe("MPEG-TS probe", () => {
 		]
 		const { record } = await probe(stream({ streams: [{ type: 0x02, pid: VIDEO_PID }, ...types] }))
 
-		expect(record?.video).toMatchObject({ codec: null, fourcc: "mp2v", codecString: null })
+		expect(record?.video).toMatchObject({ codec: "mpeg2", fourcc: "mp2v", codecString: null })
 		expect(record?.audio.map(track => [track.id, track.codec, track.codecString])).toEqual([
 			[0x110, "ac3", "ac-3"],
 			[0x111, "eac3", "ec-3"],
@@ -183,6 +183,16 @@ describe("MPEG-TS probe", () => {
 			[0x116, "dts", "dtsc"]
 		])
 		expect(record?.audio.map(track => track.def)).toEqual([true, false, false, false, false, false, false])
+	})
+
+	it("names MPEG-1/2 and Blu-ray VC-1 pictures without a codec string", async () => {
+		const videoOf = async (type: number, programDescriptors?: number[]) =>
+			(await probe(stream({ streams: [{ type, pid: VIDEO_PID }], programDescriptors: programDescriptors ?? [] }))).record?.video
+
+		expect(await videoOf(0x01)).toMatchObject({ codec: "mpeg1", fourcc: "mp1v", codecString: null })
+		expect(await videoOf(0x02)).toMatchObject({ codec: "mpeg2", fourcc: "mp2v", codecString: null })
+		expect(await videoOf(0xea, registration("HDMV"))).toMatchObject({ codec: "vc1", fourcc: "vc-1", codecString: null })
+		expect(await videoOf(0xea)).toBeNull()
 	})
 
 	it("reads Blu-ray stream types only in a program registered as HDMV", async () => {

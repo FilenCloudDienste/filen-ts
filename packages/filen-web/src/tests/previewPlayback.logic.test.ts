@@ -92,6 +92,17 @@ describe("unplayableCodecs", () => {
 		])
 	})
 
+	it("names nothing when the picture failed and its codec is unknown: the sound is not the problem", () => {
+		const probe = probeOf("h264", ["ac3"], "mkv")
+
+		if (probe.video !== null) {
+			probe.video.codec = null
+		}
+
+		expect(unplayableCodecs(probe, unsupported("video-codec-unknown"))).toEqual([])
+		expect(unplayableCodecs(probe, null)).toEqual(["ac3"])
+	})
+
 	it("names nothing for a file no probe reads", () => {
 		expect(unplayableCodecs(null, null)).toEqual([])
 		expect(unplayableCodecs(probeOf(null, []), unsupported("no-video"))).toEqual([])
@@ -136,6 +147,12 @@ describe("sidecarSubtitles", () => {
 			["Movie.de.sdh.vtt", "vtt", "de", false, true],
 			["movie.ja.ass", "ass", "ja", false, false]
 		])
+	})
+
+	it("keeps the written variant a name states, so its decoding and its label can follow it", () => {
+		const found = sidecarSubtitles("Show.mkv", files(["Show.zh-Hans.srt", "Show.zh-Hant.srt", "Show.pt-BR.forced.srt"]), 8_000_000)
+
+		expect(found.map(file => file.lang)).toEqual(["zh-hans", "zh-hant", "pt-br"])
 	})
 
 	it("matches every text extension the shared table knows, .ssa and .sami included", () => {

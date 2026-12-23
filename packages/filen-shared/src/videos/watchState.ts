@@ -975,6 +975,9 @@ export interface WatchStateCompaction {
 	removed: number
 }
 
+// Appended to a writer id: sorts right after it and names no writer.
+const RESTAMP_SUFFIX = "+"
+
 interface Candidate {
 	key: string
 	at: number
@@ -982,9 +985,10 @@ interface Candidate {
 
 // Deterministic in `doc` alone. Always expires tombstone-only records past TOMBSTONE_TTL_MS; past `limitBytes`,
 // tombstones oldest first and only as far as needed: progress older than STALE_PROGRESS_MS on unplayed items, progress
-// superseded by a completion (each only where no other register would go with it), then whole items and series preferences (toward `limitBytes` when tombstoning can get
-// there, else only below `hardLimitBytes`). Past `hardLimitBytes` it finally drops the oldest tombstone-only records.
-// Unknown top-level fields are never touched. Returns `doc` itself when nothing changes.
+// of played items that is no resume point (each only where no other register would go with it), then whole items and
+// series preferences (toward `limitBytes` when tombstoning can get there, else only below `hardLimitBytes`). Past
+// `hardLimitBytes` it finally drops the oldest tombstone-only records. Unknown top-level fields are never touched.
+// Returns `doc` itself when nothing changes.
 export function compactWatchState({
 	doc,
 	limitBytes = WATCH_STATE_SOFT_LIMIT_BYTES,
@@ -1086,7 +1090,8 @@ export function compactWatchState({
 	// A tombstone at the progress stamp deletes every register stamped at or before it, so a progress-only deletion
 	// is offered only where nothing else of value goes with it: an older hide (it only ever applies over a newer
 	// progress) and an unplayed, uncounted watched register are inert; an older offset or an unknown register is not.
-	const progressOnlyCovered = (rec: WatchRecord, p: ProgressRegister): boolean => {
+	// `restamped` is a watched register the deletion moves past the tombstone.
+	const progressOnlyCovered = (rec: WatchRecord, p: ProgressRegister, restamped?: WatchedRegister): boolean => {
 		for (const key in rec) {
 			if (key === "x" || key === "p") {
 				continue
@@ -1094,7 +1099,7 @@ export function compactWatchState({
 
 			const value = rec[key]
 
-			if (isStamped(value) && compareStamps(value, p) > 0) {
+			if (value === restamped || (isStamped(value) && compareStamps(value, p) > 0)) {
 				continue
 			}
 
@@ -1114,6 +1119,52 @@ export function compactWatchState({
 		return p === undefined ? rec : tombstoneAt(rec, p, now)
 	}
 
+	// Progress of a played item that offers no resume point. Playback stamps a completion together with its progress
+	// and writes further positions after it, so the watched register is rarely the newer one. A newer position counts
+	// only where the end is known: not without a duration (the probed one may differ), nor in a stack, whose parts can
+	// be resumed past their own end.
+	const endedProgress = (rec: WatchRecord): ProgressRegister | null => {
+		const p = progressOf(rec)
+		const w = watchedOf(rec)
+
+		if (p === undefined || w === undefined || !w.pl || !isId(p.d + RESTAMP_SUFFIX)) {
+			return null
+		}
+
+		const ended =
+			compareStamps(w, p) >= 0 ||
+			(p.part === undefined &&
+				p.dur > 0 &&
+				!isResumablePosition({
+					pos: p.pos,
+					dur: p.dur
+				}))
+
+		return ended && progressOnlyCovered(rec, p, w) ? p : null
+	}
+
+	// The tombstone at the progress stamp would take a watched register stamped at or before it along, so that one
+	// moves right after it: derived from the document alone, like everything here. It keeps the time and only extends
+	// the writer id, so no clock can issue the same stamp, not even one running ahead, whose next one is p.t + 1. An
+	// unwatched mark another replica stamped between the two, not merged yet, then loses, as it would to the tombstone.
+	const tombstoneEnded = (rec: WatchRecord): WatchRecord => {
+		const p = progressOf(rec)
+		const w = watchedOf(rec)
+
+		return tombstoneProgress(
+			p === undefined || w === undefined || compareStamps(w, p) > 0
+				? rec
+				: {
+						...rec,
+						w: {
+							...w,
+							t: p.t,
+							d: p.d + RESTAMP_SUFFIX
+						}
+					}
+		)
+	}
+
 	const tombstoneAll = (rec: WatchRecord): WatchRecord => {
 		const newest = newestStamp(rec)
 
@@ -1130,17 +1181,7 @@ export function compactWatchState({
 		},
 		tombstoneProgress
 	)
-	pass(
-		items,
-		limitBytes,
-		rec => {
-			const p = progressOf(rec)
-			const w = watchedOf(rec)
-
-			return p !== undefined && w !== undefined && w.pl && compareStamps(w, p) > 0 && progressOnlyCovered(rec, p) ? p.lp : null
-		},
-		tombstoneProgress
-	)
+	pass(items, limitBytes, rec => endedProgress(rec)?.lp ?? null, tombstoneEnded)
 	// Tombstones outlive what they delete, so whole-record deletion only chases the soft target when it can reach it;
 	// otherwise it deletes just enough to respect the hard limit instead of wiping every record.
 	let reachable = bytes

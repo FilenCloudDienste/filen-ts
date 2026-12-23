@@ -17,7 +17,7 @@ import { useCatalogHiddenQuery } from "@/features/videos/queries/catalog"
 import { detectedRootKind, isRootBusy, type VideoKindCounts, type VideoLibraryRootView } from "@/features/videos/lib/libraryView.logic"
 import { closeVideosDialogs, openVideosChooser, setVideosLibrariesOpen } from "@/features/videos/store/useVideosDialogStore"
 import { videosFocusFallback } from "@/features/videos/lib/focusTargets"
-import { unhideEdit } from "@/features/videos/lib/corrections.logic"
+import { targetSubject, unhideEdit } from "@/features/videos/lib/corrections.logic"
 import type { VideoTitleView } from "@/workers/videoIndex/view.logic"
 import { SettingsGroup, SettingsRow } from "@/features/settings/components/settingsLayout"
 import { ConfirmDialog } from "@/components/dialogs/confirmDialog"
@@ -252,11 +252,11 @@ function RootCard({
 function HiddenTitles({
 	titles,
 	pending,
-	onEdit
+	onUnhide
 }: {
 	titles: readonly VideoTitleView[]
 	pending: ReadonlySet<string>
-	onEdit: (uuid: string, change: ConfigEdit) => Promise<boolean>
+	onUnhide: (id: string) => void
 }) {
 	const { t } = useTranslation("videos")
 
@@ -274,7 +274,7 @@ function HiddenTitles({
 							size="sm"
 							disabled={pending.has(title.id)}
 							onClick={() => {
-								void onEdit(title.id, unhideEdit(title.id))
+								onUnhide(title.id)
 							}}
 						>
 							{t("detailUnhide")}
@@ -303,9 +303,23 @@ export function LibrariesDialog() {
 	// What focus returns to once a removal took the menu that opened it away.
 	const addRef = useRef<HTMLButtonElement>(null)
 
+	function markPending(uuid: string, busy: boolean): void {
+		setPending(previous => {
+			const next = new Set(previous)
+
+			if (busy) {
+				next.add(uuid)
+			} else {
+				next.delete(uuid)
+			}
+
+			return next
+		})
+	}
+
 	// Promise handlers rather than try/finally, which the React Compiler can't compile yet.
 	async function edit(uuid: string, change: ConfigEdit): Promise<boolean> {
-		setPending(previous => new Set(previous).add(uuid))
+		markPending(uuid, true)
 
 		const saved = await editLibraryConfig(change).then(
 			({ scanned }) => {
@@ -322,15 +336,24 @@ export function LibrariesDialog() {
 			}
 		)
 
-		setPending(previous => {
-			const next = new Set(previous)
-
-			next.delete(uuid)
-
-			return next
-		})
+		markPending(uuid, false)
 
 		return saved
+	}
+
+	// The library's worker knows the key the title's correction is stored under, which its id alone doesn't tell.
+	function unhide(id: string): void {
+		markPending(id, true)
+		videoLibrary.correctionTargets([id]).then(
+			([target]) => {
+				void edit(id, unhideEdit(id, target === undefined ? undefined : targetSubject(target)))
+			},
+			(e: unknown) => {
+				log.warn("videos.libraries", "reading a hidden title's correction failed", e)
+				toast.error(errorLabel(e))
+				markPending(id, false)
+			}
+		)
 	}
 
 	return (
@@ -379,7 +402,7 @@ export function LibrariesDialog() {
 							<HiddenTitles
 								titles={hidden}
 								pending={pending}
-								onEdit={edit}
+								onUnhide={unhide}
 							/>
 						)}
 					</div>

@@ -1,4 +1,5 @@
-import type { WatchItemClass } from "@filen/shared/videos"
+import { playableVersions, type WatchItemClass } from "@filen/shared/videos"
+import { versionUnsupported } from "@/features/videos/lib/titleDetail.logic"
 import type { VideoEpisodeView, VideoPartView, VideoTitleDetail, VideoVersionView } from "@/workers/videoIndex/view.logic"
 
 // What the player plays, resolved from a title's detail (the local index; no request): the item a route
@@ -52,7 +53,8 @@ function hasFile(version: VideoVersionView, stableUuid: string): boolean {
 	return version.parts.some(part => part.file.stableUuid === stableUuid)
 }
 
-// The version of `versions` holding `stableUuid`, else the one labelled like `preferLabel`, else the first.
+// The version of `versions` holding `stableUuid`, else, of those that can be played (all of them when none can), the
+// one labelled like `preferLabel`, else the first.
 export function pickVersion(
 	versions: readonly VideoVersionView[],
 	stableUuid: string | null,
@@ -66,15 +68,17 @@ export function pickVersion(
 		}
 	}
 
+	const playable = playableVersions(versions, versionUnsupported)
+
 	if (preferLabel !== null) {
-		const labelled = versions.find(version => version.label === preferLabel)
+		const labelled = playable.find(version => version.label === preferLabel)
 
 		if (labelled !== undefined) {
 			return labelled
 		}
 	}
 
-	return versions[0] ?? null
+	return playable[0] ?? null
 }
 
 function episodeTarget(

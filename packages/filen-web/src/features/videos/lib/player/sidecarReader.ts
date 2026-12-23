@@ -1,5 +1,14 @@
 import { type } from "arktype"
-import { MAX_SUBTITLE_CHARS, parseEdl, parseSmi, parseSubtitle, type CueStore, type SkipSegment, type SmiTrack } from "@filen/shared/videos"
+import {
+	MAX_SUBTITLE_CHARS,
+	parseEdl,
+	parseSmi,
+	parseSubtitle,
+	subtitleLanguageTag,
+	type CueStore,
+	type SkipSegment,
+	type SmiTrack
+} from "@filen/shared/videos"
 import { decodeSubtitleBytes } from "@filen/shared/textEncoding"
 import { sdkApi } from "@/lib/sdk/client"
 import { runOp } from "@/lib/actions/outcome"
@@ -151,7 +160,7 @@ export class SidecarReader {
 			return []
 		}
 
-		const text = decodeSubtitleBytes(read.bytes, { languageHint: lang, encoding: null })
+		const text = decodeSubtitleBytes(read.bytes, { languageHint: subtitleLanguageTag(file.name, lang), encoding: null })
 		const tracks = text === null ? null : this.smiTracksOf(file, text.text, text.encoding)
 
 		return tracks === null ? [] : tracks.map(({ className, lang: classLang }) => ({ className, lang: classLang }))

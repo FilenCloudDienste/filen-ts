@@ -65,6 +65,7 @@ import {
 	decodePending,
 	deviceSchema,
 	earliestUploadAt,
+	elapsed,
 	emptyWatchMeta,
 	encodePending,
 	gcTargets,
@@ -73,6 +74,7 @@ import {
 	journalDue,
 	journalRowKey,
 	journalRowSchema,
+	lastUploadAt,
 	mergeFlushTime,
 	moreUrgent,
 	jitteredBackoffMs,
@@ -413,7 +415,7 @@ export class WatchStateEngine {
 			playing,
 			paused: wasPlaying && !playing,
 			synced: playback.synced,
-			lastUploadAt: this.meta?.up.at(-1) ?? -Infinity
+			lastUploadAt: lastUploadAt(this.meta?.up ?? [], now)
 		})
 
 		if (reason !== null) {
@@ -567,7 +569,7 @@ export class WatchStateEngine {
 		const written = this.journal([
 			{
 				key,
-				edit: doc => rebasedEditRecord({ ...params, rec: doc.items[key], stamp: this.stamp() })
+				edit: doc => rebasedEditRecord({ ...params, rec: doc.items[key], stamp: () => this.stamp() })
 			}
 		])
 
@@ -1302,7 +1304,7 @@ export class WatchStateEngine {
 	private onHidden(): void {
 		const now = Date.now()
 
-		if (!this.writable() || now - this.lastHiddenAt < HIDDEN_DEDUPE_MS) {
+		if (!this.writable() || !elapsed({ at: this.lastHiddenAt, now, ms: HIDDEN_DEDUPE_MS })) {
 			return
 		}
 
@@ -1487,7 +1489,7 @@ export class WatchStateEngine {
 	}
 
 	private expirePeerFlush(): void {
-		if (this.peerHeld !== null && Date.now() - this.peerHeldAt > PEER_FLUSH_EXPIRY_MS) {
+		if (this.peerHeld !== null && elapsed({ at: this.peerHeldAt, now: Date.now(), ms: PEER_FLUSH_EXPIRY_MS })) {
 			this.abandonPeerFlush()
 		}
 	}

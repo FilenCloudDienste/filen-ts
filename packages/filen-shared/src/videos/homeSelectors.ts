@@ -16,11 +16,15 @@ export interface HomeVideo {
 	season?: number | null
 	episode?: number | null
 	episodeEnd?: number | null
+	// yyyymmdd for a date-based episode
+	date?: number | null
 	// Episodes numbered across the whole series; season is ignored
 	absolute?: boolean
 	// Files that are versions of one title share a group
 	versionGroup?: string | null
 	versionLabel?: string | null
+	// In a container that is listed but never played
+	unsupported?: boolean
 	dateAdded: number
 	durationSec?: number | null
 }
@@ -39,9 +43,11 @@ export interface EpisodeUnit {
 	season: number | null
 	episode: number | null
 	episodeEnd: number | null
+	// Only without an episode number: a number places the episode, as in the player's order
+	date: number | null
 	versions: HomeEntry[]
 	played: boolean
-	// The most recently played version
+	// The most recently played version Play may start (playableVersions)
 	latest: HomeEntry | null
 	// `latest` when it has a resume point (hidden or not)
 	resume: HomeEntry | null
@@ -51,7 +57,7 @@ export interface EpisodeUnit {
 
 export interface HomeSeries {
 	id: string
-	// Ordered by season, then episode; unnumbered episodes last within their season
+	// In watch order (compareUnits)
 	units: EpisodeUnit[]
 	// Unit count per season
 	seasons: Map<number | null, number>
@@ -68,21 +74,56 @@ export interface HomeIndex {
 
 const DAY_MS = 86_400_000
 
+// The versions Play chooses from, in their own order: those that can be played, or all of them when none can. The
+// first version is a title's identity (compareVersionCandidates), whether it can be played or not.
+export function playableVersions<T>(versions: readonly T[], unsupported: (version: T) => boolean): readonly T[] {
+	if (!versions.some(unsupported)) {
+		return versions
+	}
+
+	const playable = versions.filter(version => !unsupported(version))
+
+	return playable.length > 0 ? playable : versions
+}
+
+function isUnsupported(entry: HomeEntry): boolean {
+	return entry.video.unsupported === true
+}
+
 function orderSeason(unit: EpisodeUnit): number {
 	return unit.season ?? 1
 }
 
+function isNumbered(unit: EpisodeUnit): boolean {
+	return unit.episode !== null || unit.date !== null
+}
+
+function firstEpisode(unit: EpisodeUnit): number {
+	return unit.episode ?? 0
+}
+
+function lastEpisode(unit: EpisodeUnit): number {
+	return unit.episodeEnd ?? firstEpisode(unit)
+}
+
+// Watch order: season, then the numbered episodes by number, then the dated ones by date.
+function comparePlace(a: EpisodeUnit, episodeA: number, b: EpisodeUnit, episodeB: number): number {
+	return orderSeason(a) - orderSeason(b) || (a.date ?? 0) - (b.date ?? 0) || episodeA - episodeB
+}
+
+// comparePlace, with the episodes that have neither a number nor a date last within their season.
 function compareUnits(a: EpisodeUnit, b: EpisodeUnit): number {
 	return (
 		orderSeason(a) - orderSeason(b) ||
-		(a.episode ?? Infinity) - (b.episode ?? Infinity) ||
+		Number(isNumbered(b)) - Number(isNumbered(a)) ||
+		comparePlace(a, firstEpisode(a), b, firstEpisode(b)) ||
 		(a.group < b.group ? -1 : a.group > b.group ? 1 : 0)
 	)
 }
 
-// Specials and unnumbered episodes have no place in the watch order.
-function isOrdered(unit: EpisodeUnit): unit is EpisodeUnit & { episode: number } {
-	return unit.season !== 0 && unit.episode !== null
+// Specials and episodes with neither a number nor a date have no place in the watch order.
+function isOrdered(unit: EpisodeUnit): boolean {
+	return unit.season !== 0 && isNumbered(unit)
 }
 
 function wasPlayed(entry: HomeEntry): boolean {
@@ -156,6 +197,7 @@ export function buildHomeIndex({
 				season: video.absolute === true ? null : (video.season ?? null),
 				episode,
 				episodeEnd: episode === null ? null : Math.max(episode, video.episodeEnd ?? episode),
+				date: episode === null ? (video.date ?? null) : null,
 				versions: [],
 				played: false,
 				latest: null,
@@ -174,10 +216,6 @@ export function buildHomeIndex({
 		unit.addedMs = Math.max(unit.addedMs, video.dateAdded)
 		unit.lastPlayedMs = Math.max(unit.lastPlayedMs, state.lastPlayedMs)
 
-		if (wasPlayed(entry) && (unit.latest === null || newestPlayedFirst(entry, unit.latest) < 0)) {
-			unit.latest = entry
-		}
-
 		if (state.lastPlayedMs > 0 && (build.lastPlayedEntry === null || state.lastPlayedMs > build.lastPlayedEntry.state.lastPlayedMs)) {
 			build.lastPlayedEntry = entry
 		}
@@ -189,6 +227,12 @@ export function buildHomeIndex({
 		const result = build.series
 
 		for (const unit of build.units.values()) {
+			for (const entry of playableVersions(unit.versions, isUnsupported)) {
+				if (wasPlayed(entry) && (unit.latest === null || newestPlayedFirst(entry, unit.latest) < 0)) {
+					unit.latest = entry
+				}
+			}
+
 			unit.resume = unit.latest?.state.inProgress === true ? unit.latest : null
 			result.units.push(unit)
 			result.seasons.set(unit.season, (result.seasons.get(unit.season) ?? 0) + 1)
@@ -256,25 +300,39 @@ function newestPlayedFirst(a: HomeEntry, b: HomeEntry): number {
 
 // ── Continue Watching ────────────────────────────────────────────────────────
 
-// Most recently played first, one per version group: its most recently played version, when that one is resumable.
-export function selectContinueWatching({ index, limit }: { index: HomeIndex; limit?: number }): HomeEntry[] {
-	const groups = new Map<string, HomeEntry>()
+// Per version group the version whose resume point counts: the most recently played one of those Play may start
+// (playableVersions). None when only versions that can't be played were played and another one can.
+export function latestPlayedVersions(index: HomeIndex): Map<string, HomeEntry> {
+	const playable = new Set<string>()
+	const latest = new Map<string, HomeEntry>()
 
 	for (const entry of index.entries) {
-		if (!wasPlayed(entry)) {
-			continue
-		}
-
-		const current = groups.get(entry.group)
-
-		if (current === undefined || newestPlayedFirst(entry, current) < 0) {
-			groups.set(entry.group, entry)
+		if (!isUnsupported(entry)) {
+			playable.add(entry.group)
 		}
 	}
 
+	for (const entry of index.entries) {
+		if (!wasPlayed(entry) || (isUnsupported(entry) && playable.has(entry.group))) {
+			continue
+		}
+
+		const current = latest.get(entry.group)
+
+		if (current === undefined || newestPlayedFirst(entry, current) < 0) {
+			latest.set(entry.group, entry)
+		}
+	}
+
+	return latest
+}
+
+// Most recently played first, one per version group: its latest played version (latestPlayedVersions), when that one is
+// resumable.
+export function selectContinueWatching({ index, limit }: { index: HomeIndex; limit?: number }): HomeEntry[] {
 	const resumable: HomeEntry[] = []
 
-	for (const entry of groups.values()) {
+	for (const entry of latestPlayedVersions(index).values()) {
 		if (entry.state.resumable) {
 			resumable.push(entry)
 		}
@@ -287,49 +345,70 @@ export function selectContinueWatching({ index, limit }: { index: HomeIndex; lim
 
 export const NEXT_UP_CUTOFF_DAYS = 365
 
-function compareKey(seasonA: number, episodeA: number, seasonB: number, episodeB: number): number {
-	return seasonA - seasonB || episodeA - episodeB
-}
-
 interface SeriesProgress {
 	anyPlayed: boolean
-	// Lowest unplayed ordered unit past the highest played one (from the start when nothing is played)
+	// Lowest unplayed ordered unit past the last watched place (from the start when nothing is played)
 	next: EpisodeUnit | null
 }
 
+function isPast(unit: EpisodeUnit, episode: number, last: EpisodeUnit | null): boolean {
+	return last === null || comparePlace(unit, episode, last, lastEpisode(last)) > 0
+}
+
+// The last watched place is the highest played unit. A dated one doesn't count while an unplayed numbered episode lies
+// between it and the highest played numbered one (without one, an unplayed episode of its own season): a special named
+// by date never skips the numbered episodes before it.
 function seriesProgress(series: HomeSeries): SeriesProgress {
-	let anyPlayed = false
-	let lastSeason = -Infinity
-	let lastEpisode = -Infinity
+	let last: EpisodeUnit | null = null
+	let lastNumbered: EpisodeUnit | null = null
 
 	for (const unit of series.units) {
-		if (unit.played && isOrdered(unit) && compareKey(orderSeason(unit), unit.episodeEnd ?? unit.episode, lastSeason, lastEpisode) > 0) {
-			anyPlayed = true
-			lastSeason = orderSeason(unit)
-			lastEpisode = unit.episodeEnd ?? unit.episode
+		if (!unit.played || !isOrdered(unit)) {
+			continue
+		}
+
+		if (isPast(unit, lastEpisode(unit), last)) {
+			last = unit
+		}
+
+		if (unit.episode !== null && isPast(unit, lastEpisode(unit), lastNumbered)) {
+			lastNumbered = unit
 		}
 	}
 
-	for (const unit of series.units) {
-		if (!unit.played && isOrdered(unit) && compareKey(orderSeason(unit), unit.episode, lastSeason, lastEpisode) > 0) {
-			return {
-				anyPlayed,
-				next: unit
-			}
+	if (last !== null && last !== lastNumbered) {
+		const next = lastNumbered === null ? unplayedInSeason(series, orderSeason(last)) : nextUnplayed(series, lastNumbered, true)
+
+		if (next !== null && !isPast(next, firstEpisode(next), last)) {
+			last = lastNumbered
 		}
 	}
 
 	return {
-		anyPlayed,
-		next: null
+		anyPlayed: last !== null,
+		next: nextUnplayed(series, last, false)
 	}
 }
 
-// The version matching the label played last, else the first.
-function pickVersion(unit: EpisodeUnit, label: string | null): HomeEntry {
-	const match = label === null ? undefined : unit.versions.find(entry => entry.video.versionLabel === label)
+// The first unplayed numbered episode of one season.
+function unplayedInSeason(series: HomeSeries, season: number): EpisodeUnit | null {
+	return series.units.find(unit => !unit.played && unit.episode !== null && orderSeason(unit) === season) ?? null
+}
 
-	return match ?? (unit.versions[0] as HomeEntry)
+function nextUnplayed(series: HomeSeries, last: EpisodeUnit | null, numberedOnly: boolean): EpisodeUnit | null {
+	return (
+		series.units.find(
+			unit => !unit.played && isOrdered(unit) && (!numberedOnly || unit.episode !== null) && isPast(unit, firstEpisode(unit), last)
+		) ?? null
+	)
+}
+
+// Of the versions Play may start, the one matching the label played last, else the first.
+function pickVersion(unit: EpisodeUnit, label: string | null): HomeEntry {
+	const versions = playableVersions(unit.versions, isUnsupported)
+	const match = label === null ? undefined : versions.find(entry => entry.video.versionLabel === label)
+
+	return match ?? (versions[0] as HomeEntry)
 }
 
 export interface NextUpEntry {
@@ -343,9 +422,9 @@ function newestSeriesFirst(a: NextUpEntry, b: NextUpEntry): number {
 	return b.lastPlayedMs - a.lastPlayedMs || compareVideoIds(a.seriesId, b.seriesId)
 }
 
-// For each series played within `cutoffDays` (null = no cutoff), newest first: the episode after the highest played
-// one. A series whose next episode has a resume point is left to Continue Watching, even while hidden there (until a
-// new play clears that); specials are skipped.
+// For each series played within `cutoffDays` (null = no cutoff), newest first: the episode after the last watched place
+// (seriesProgress). A series whose next episode has a resume point is left to Continue Watching, even while hidden
+// there (until a new play clears that); specials are skipped.
 export function selectNextUp({
 	index,
 	now,
@@ -510,9 +589,10 @@ function newestSeriesAddedFirst(a: HomeSeries, b: HomeSeries): number {
 }
 
 function newestVersion(unit: EpisodeUnit): HomeEntry {
-	let best = unit.versions[0] as HomeEntry
+	const versions = playableVersions(unit.versions, isUnsupported)
+	let best = versions[0] as HomeEntry
 
-	for (const entry of unit.versions) {
+	for (const entry of versions) {
 		if (newestAddedFirst(entry, best) < 0) {
 			best = entry
 		}
@@ -646,7 +726,7 @@ export function selectSeriesPrimaryAction({ index, seriesId }: { index: HomeInde
 		}
 	}
 
-	const first = series.units.find(isOrdered) ?? series.units[0]
+	const first = series.units.find(isOrdered) ?? series.units.find(unit => unit.season !== 0) ?? series.units[0]
 
 	return first === undefined
 		? null

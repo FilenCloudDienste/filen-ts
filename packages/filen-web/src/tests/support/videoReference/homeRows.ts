@@ -4,6 +4,7 @@
 import { compareIds, compareNames } from "@filen/shared"
 import {
 	buildContinueWatchingRow,
+	latestPlayedVersions,
 	selectContinueWatching,
 	selectLatestEpisodes,
 	selectLatestMovies,
@@ -111,7 +112,7 @@ export function titleCard({
 	shape,
 	key
 }: {
-	data: Pick<HomeData, "index" | "entries" | "watch">
+	data: Pick<HomeData, "index" | "watch">
 	title: VideoTitleView
 	shape: CardShape
 	key?: string
@@ -140,12 +141,9 @@ export function titleCard({
 	}
 }
 
-// What a title's Play starts: a series' next or in-progress episode, else its primary video, resumed when it has a
-// resume point.
-export function titlePlay(
-	{ index, entries }: Pick<HomeData, "index" | "entries">,
-	title: VideoTitleView
-): { stableUuid: string; resumeSec: number } | null {
+// What a title's Play starts: a series' next or in-progress episode, else its most recently played version when that
+// has a resume point, else its primary video.
+export function titlePlay({ index }: Pick<HomeData, "index">, title: VideoTitleView): { stableUuid: string; resumeSec: number } | null {
 	if (title.unsupported) {
 		return null
 	}
@@ -165,11 +163,12 @@ export function titlePlay(
 		return null
 	}
 
-	const entry = entries.get(title.primary.stableUuid)
+	const latest = latestPlayedVersions(index).get(title.id)
+	const resume = latest?.state.inProgress === true ? latest : undefined
 
 	return {
-		stableUuid: title.primary.stableUuid,
-		resumeSec: entry?.state.inProgress === true ? entry.state.positionSec : 0
+		stableUuid: resume?.video.id ?? title.primary.stableUuid,
+		resumeSec: resume?.state.positionSec ?? 0
 	}
 }
 
@@ -265,7 +264,7 @@ export function itemCard({
 
 function continueWatchingCards(data: HomeData, byStable: ReadonlyMap<string, VideoHomeItem>): VideoCardModel[] {
 	const row = buildContinueWatchingRow({
-		resume: selectContinueWatching({ index: data.index, limit: HOME_ROW_MAX_CARDS }),
+		resume: selectContinueWatching({ index: data.index }),
 		nextUp: selectNextUp({ index: data.index, now: data.now, limit: HOME_ROW_MAX_CARDS }),
 		limit: HOME_ROW_MAX_CARDS
 	})

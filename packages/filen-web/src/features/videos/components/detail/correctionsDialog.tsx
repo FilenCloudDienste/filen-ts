@@ -9,7 +9,6 @@ import { editLibraryConfig, useLibraryConfigQuery } from "@/features/videos/quer
 import {
 	NEW_SERIES,
 	canSplit,
-	correctionEdit,
 	destinationOf,
 	draftErrors,
 	draftFor,
@@ -19,6 +18,7 @@ import {
 	overrideFromDraft,
 	resetEdit,
 	sameOverride,
+	saveEdit,
 	showsYear,
 	splitEdit,
 	type ConfigEdit,
@@ -195,7 +195,7 @@ export function CorrectionsDialog({
 			return
 		}
 
-		void run(correctionEdit(subject.key, next), destinationOf(subject, draft))
+		void run(saveEdit(subject, next), destinationOf(subject, draft))
 	}
 
 	return (
@@ -396,7 +396,7 @@ export function CorrectionsDialog({
 							variant="ghost"
 							disabled={pending || !isOnline}
 							onClick={() => {
-								void run(resetEdit(subject), isSeries ? null : subject.key.slice(2))
+								void run(resetEdit(subject), destinationOf(subject, draftFor(subject, null)))
 							}}
 						>
 							{t("detailReset")}

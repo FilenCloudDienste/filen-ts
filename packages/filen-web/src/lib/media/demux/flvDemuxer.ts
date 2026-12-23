@@ -1,6 +1,9 @@
 import { InputFormat, type AudioCodec, type Input, type VideoCodec } from "mediabunny"
 import {
+	FLV_META_TAGS,
 	flvAudioTag,
+	flvLastTagTime,
+	flvStreamsKnown,
 	flvVideoTag,
 	mpegAudioHeader,
 	parseAvcSps,
@@ -75,13 +78,10 @@ interface Head {
 	videoTimes: number[]
 }
 
-// Tags looked at for onMetaData before the head read stops waiting for it.
-const META_TAGS = 16
-
-function readHead(bytes: Uint8Array, dataStart: number, wantVideo: boolean, wantAudio: boolean): Head {
+function readHead(bytes: Uint8Array, dataStart: number, flags: number): Head {
 	const head: Head = { meta: null, video: null, audio: null, videoTimes: [] }
 
-	for (let at = dataStart, tags = 0; at + TAG_HEADER_BYTES <= bytes.length; tags++) {
+	for (let at = dataStart, tags = 1; at + TAG_HEADER_BYTES <= bytes.length; tags++) {
 		const type = (bytes[at] ?? 0) & 0x1f
 		const end = at + TAG_HEADER_BYTES + uint24(bytes, at + 1)
 
@@ -108,10 +108,10 @@ function readHead(bytes: Uint8Array, dataStart: number, wantVideo: boolean, want
 
 		at = end + 4
 
-		const videoKnown = !wantVideo || (head.video !== null && isVideoSequenceHeader(head.video) && head.videoTimes.length >= 2)
-		const audioKnown = !wantAudio || (head.audio !== null && ((head.audio[0] ?? 0) >> 4 !== 10 || isAacSequenceHeader(head.audio)))
+		const video = head.video !== null && isVideoSequenceHeader(head.video) && head.videoTimes.length >= 2
+		const audio = head.audio !== null && ((head.audio[0] ?? 0) >> 4 !== 10 || isAacSequenceHeader(head.audio))
 
-		if (videoKnown && audioKnown && (head.meta !== null || tags >= META_TAGS)) {
+		if (flvStreamsKnown(flags, tags, { video, audio }) && (head.meta !== null || tags >= FLV_META_TAGS)) {
 			break
 		}
 	}
@@ -304,7 +304,7 @@ async function openFlv(input: Input): Promise<ContainerReader> {
 	const flags = header[4] ?? 0
 	const headBytes =
 		dataStart >= size ? new Uint8Array() : ((await readAt(input, 0, Math.min(size, dataStart + HEAD_BYTES))) ?? new Uint8Array())
-	const head = readHead(headBytes, dataStart, (flags & 0x01) !== 0, (flags & 0x04) !== 0)
+	const head = readHead(headBytes, dataStart, flags)
 	const tracks = new Map<number, DemuxTrack>()
 
 	if (head.video !== null) {
@@ -329,7 +329,7 @@ async function openFlv(input: Input): Promise<ContainerReader> {
 
 	const reader: ContainerReader = {
 		tracks: [...tracks.values()],
-		duration: head.meta?.duration ?? (await lastTagTime(input, size)),
+		duration: head.meta?.duration ?? (await flvLastTagTime((start, length) => readAt(input, start, length), size)),
 		dataStart,
 		readPackets: async pos => {
 			if (pos + TAG_HEADER_BYTES > size) {
@@ -397,15 +397,6 @@ async function resyncTag(input: Input, size: number, pos: number): Promise<numbe
 	}
 
 	return null
-}
-
-// The last tag's timestamp in seconds, from the PreviousTagSize that ends the file.
-async function lastTagTime(input: Input, size: number): Promise<number | null> {
-	const tail = await readAt(input, size - 4, 4)
-	const previous = tail === null ? 0 : uint32(tail, 0)
-	const header = previous < TAG_HEADER_BYTES ? null : await readAt(input, size - 4 - previous, TAG_HEADER_BYTES)
-
-	return header === null ? null : timestamp(header, 0) / 1000
 }
 
 class FlvInputFormat extends InputFormat {

@@ -5,7 +5,7 @@ import { DownloadIcon, EyeIcon, EyeOffIcon, FolderSearchIcon, LayersIcon, MoreHo
 import { log } from "@/lib/log"
 import { errorLabel } from "@/lib/i18n/errorLabel"
 import { downloadVideoFile, revealVideoFile } from "@/features/videos/lib/titleActions"
-import { hideEdit, type CorrectionKind } from "@/features/videos/lib/corrections.logic"
+import { hideEdit, unhideEdit, type CorrectionKind, type CorrectionSubject } from "@/features/videos/lib/corrections.logic"
 import { SetAsEntries } from "@/features/videos/components/setAsMenu"
 import { editLibraryConfig } from "@/features/videos/queries/library"
 import {
@@ -28,7 +28,7 @@ import type { VideoTitleView } from "@/workers/videoIndex/view.logic"
 // then the manual corrections: Edit details, Set as (a movie or another video; not a series) and Hide / Unhide.
 export function TitleMenu({
 	title,
-	overrideKey,
+	subject,
 	fileStableUuid,
 	versions,
 	version,
@@ -37,7 +37,7 @@ export function TitleMenu({
 	onSetAs
 }: {
 	title: VideoTitleView
-	overrideKey: string
+	subject: CorrectionSubject
 	fileStableUuid: string | null
 	versions: readonly { value: string; label: string }[] | null
 	version: string
@@ -158,7 +158,7 @@ export function TitleMenu({
 				)}
 				<DropdownMenuItem
 					onClick={() => {
-						editLibraryConfig(hideEdit(overrideKey, !hidden)).catch((e: unknown) => {
+						editLibraryConfig(hidden ? unhideEdit(title.id, subject) : hideEdit(subject.key, true)).catch((e: unknown) => {
 							log.warn("videos.detail", "hiding failed", e)
 							toast.error(errorLabel(e))
 						})

@@ -255,7 +255,7 @@ export function MovieDetail({
 	const menu = (
 		<TitleMenu
 			title={title}
-			overrideKey={titleSubject(detail).key}
+			subject={titleSubject(detail)}
 			fileStableUuid={key}
 			versions={showsVersionPicker(versions) ? versionOptions : null}
 			version={String(selected)}
@@ -382,7 +382,7 @@ export function MovieDetail({
 			/>
 			<div className="flex flex-col gap-6 px-4 pb-10 md:px-6">
 				<Separator />
-				{playable ? (
+				{playable || showsVersionPicker(versions) ? (
 					<div className="flex min-h-8 flex-wrap items-center gap-x-5 gap-y-2">
 						{showsVersionPicker(versions) ? (
 							<PickSelect
@@ -395,7 +395,7 @@ export function MovieDetail({
 								}}
 							/>
 						) : null}
-						{slots.tracks.state === "empty" ? null : (
+						{!playable || slots.tracks.state === "empty" ? null : (
 							<>
 								<PickSelect
 									label={t("playerAudio")}
@@ -422,7 +422,8 @@ export function MovieDetail({
 							</>
 						)}
 					</div>
-				) : (
+				) : null}
+				{playable ? null : (
 					<p className="text-sm text-muted-foreground">
 						{t("videosCardUnsupported", { container: (part?.container ?? title.container).toUpperCase() })}
 					</p>

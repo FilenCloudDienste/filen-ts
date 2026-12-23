@@ -1,7 +1,7 @@
 /**
  * The UI languages every Filen app ships, their native names and the resolver from locale tags to one of them.
- * Import-free and reachable only through "@filen/shared/languages", so it costs nothing on a boot path and loads in
- * any plain Node context. filen-mobile keeps its own literal copy for app.config.ts (a test holds the two equal):
+ * Import-free and not in the root barrel, so "@filen/shared/languages" costs nothing on a boot path and loads in any
+ * plain Node context; the videos subpath reads the Chinese script rule from here. filen-mobile keeps its own literal copy for app.config.ts (a test holds the two equal):
  * changing this list changes the mobile app's declared localizations, which needs a native release.
  */
 
@@ -79,6 +79,23 @@ export function isSupportedLanguage(value: string | null | undefined): value is 
 }
 
 const TRADITIONAL_CHINESE_REGIONS = new Set(["TW", "HK", "MO"])
+const SIMPLIFIED_CHINESE_REGIONS = new Set(["CN", "SG"])
+
+/**
+ * The script a Chinese tag is written in, from its subtags in any case: an explicit script wins over the region
+ * (zh-Hans-HK is Simplified). Null when neither says.
+ */
+export function chineseScript(script: string | null | undefined, region: string | null | undefined): "hans" | "hant" | null {
+	const written = script?.toLowerCase()
+
+	if (written === "hans" || written === "hant") {
+		return written
+	}
+
+	const place = region?.toUpperCase() ?? ""
+
+	return TRADITIONAL_CHINESE_REGIONS.has(place) ? "hant" : SIMPLIFIED_CHINESE_REGIONS.has(place) ? "hans" : null
+}
 
 // Norwegian arrives as Bokmål or Nynorsk; the catalog is one "no".
 const LANGUAGE_ALIASES: Readonly<Record<string, string>> = { nb: "no", nn: "no" }
@@ -115,10 +132,9 @@ function resolveTag<L extends string>(tag: string, supported: readonly L[]): L |
 	}
 
 	if (language === "zh") {
-		// An explicit script wins over the region (zh-Hans-HK is Simplified).
-		const traditional = script === "hant" || (script !== "hans" && region !== undefined && TRADITIONAL_CHINESE_REGIONS.has(region))
-
-		return traditional ? (findSupported("zh-TW", supported) ?? findSupported("zh", supported)) : findSupported("zh", supported)
+		return chineseScript(script, region) === "hant"
+			? (findSupported("zh-TW", supported) ?? findSupported("zh", supported))
+			: findSupported("zh", supported)
 	}
 
 	if (region !== undefined) {

@@ -1,6 +1,7 @@
 import { type } from "arktype"
 import {
 	NO_FILE,
+	playableVersions,
 	type LibraryEpisode,
 	type LibraryMovie,
 	type LibrarySeason,
@@ -67,17 +68,24 @@ export type ArtSubject =
 	| { kind: "season"; series: LibrarySeries; season: LibrarySeason }
 	| { kind: "episode"; episode: LibraryEpisode; nfo?: NfoArt }
 
-// The file index of a title's playable video: the first part of its first version.
-function primaryVideoFile(library: VideoLibrary, versions: readonly LibraryVersion[]): number {
-	const video = versions[0]?.parts[0]
-
-	return video === undefined ? NO_FILE : (library.videos[video]?.file ?? NO_FILE)
-}
-
+// The video a title's own images come from: the first part of the version Play starts with (playableVersions).
 function primaryVideo(library: VideoLibrary, versions: readonly LibraryVersion[]): VideoLibrary["videos"][number] | null {
-	const video = versions[0]?.parts[0]
+	const playable = playableVersions(versions, version => version.parts.some(video => library.videos[video]?.unsupported === true))
+	const video = playable[0]?.parts[0]
 
 	return video === undefined ? null : (library.videos[video] ?? null)
+}
+
+function primaryVideoFile(library: VideoLibrary, versions: readonly LibraryVersion[]): number {
+	return primaryVideo(library, versions)?.file ?? NO_FILE
+}
+
+// The -thumb image beside that video, else the one beside the first version, which may be one that can't be played.
+function primaryThumb(library: VideoLibrary, versions: readonly LibraryVersion[]): number {
+	const own = primaryVideo(library, versions)?.thumb ?? NO_FILE
+	const first = versions[0]?.parts[0]
+
+	return own !== NO_FILE || first === undefined ? own : (library.videos[first]?.thumb ?? NO_FILE)
 }
 
 // The first episode of the first regular season (specials only when there is nothing else).
@@ -147,7 +155,7 @@ function videoStill(
 	const video = primaryVideo(library, versions)
 
 	return list
-		.file("sidecar", video?.thumb)
+		.file("sidecar", primaryThumb(library, versions))
 		.file("sidecar", nfo?.thumb)
 		.file("embedded", video?.file)
 		.file("driveThumb", video?.file)
@@ -193,10 +201,8 @@ export function artCandidates(library: VideoLibrary, subject: ArtSubject, slot: 
 					.synthetic("gradient").items
 			}
 
-			const own = primaryVideo(library, movie.versions)
-
 			return list
-				.file("sidecar", own?.thumb)
+				.file("sidecar", primaryThumb(library, movie.versions))
 				.file("sidecar", nfo?.thumb)
 				.file("sidecar", movie.art.backdrop)
 				.file("driveThumb", video)

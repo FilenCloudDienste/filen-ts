@@ -268,11 +268,19 @@ function mp4Index(source: BlockSource, tables: SampleTables): ((timeSec: number)
 
 // ── Fragmented MP4 (mfra) ───────────────────────────────────────────────────
 
+// The tables of a fragmented file's moov when they hold samples, which come before the fragments' and are in no mfra.
+function moovTables(decode: VideoDecodeInfo): SampleTables | null {
+	const { tables } = decode
+
+	return tables !== null && tables.stts !== null && tables.stts.end - tables.stts.start >= 16 && tables.timescale > 0 ? tables : null
+}
+
 function fragmentedIndex(
 	source: BlockSource,
 	index: FragmentIndex,
-	track: number
+	decode: VideoDecodeInfo
 ): ((timeSec: number) => Promise<KeyframeRef | null>) | null {
+	const { track } = decode
 	const access = index.access.get(track)
 	const timescale = index.timescales.get(track) ?? 0
 
@@ -281,9 +289,22 @@ function fragmentedIndex(
 	}
 
 	const defaults = index.defaults.get(track)
+	const tables = moovTables(decode)
+	const moovKeyframeAt = tables === null ? null : mp4Index(source, tables)
 
 	return async timeSec => {
-		const entry = accessAtOrBefore(access, Math.max(0, timeSec) * timescale)
+		const ticks = Math.max(0, timeSec) * timescale
+		const entry = accessAtOrBefore(access, ticks)
+
+		// Every listed keyframe is later: the one shown is among the moov's own samples.
+		if (moovKeyframeAt !== null && (access.times[entry] ?? 0) > ticks) {
+			const ref = await moovKeyframeAt(timeSec)
+
+			if (ref !== null) {
+				return ref
+			}
+		}
+
 		const moofStart = access.moofs[entry]
 
 		if (moofStart === undefined) {
@@ -581,7 +602,7 @@ function decoderSetup(video: ProbeVideo, decode: VideoDecodeInfo): DecoderSetup 
 }
 
 // The lookup the container's index allows: Matroska Cues, a fragmented MP4's mfra, or the MP4 sample tables
-// (empty in a fragmented file, so one without an mfra has nothing to look up).
+// (in a fragmented file they hold the first samples at most, so one without an mfra has nothing to look up).
 function keyframeLookup(
 	source: BlockSource,
 	parsed: ParsedContainer,
@@ -592,7 +613,7 @@ function keyframeLookup(
 	}
 
 	if (parsed.fragments !== undefined) {
-		return fragmentedIndex(source, parsed.fragments, decode.track)
+		return fragmentedIndex(source, parsed.fragments, decode)
 	}
 
 	return parsed.index === "none" || decode.tables === null ? null : mp4Index(source, decode.tables)
@@ -629,8 +650,9 @@ export function readKeyframe(source: BlockSource, ref: KeyframeRef): Promise<Uin
 
 // The picture track's keyframe times in seconds, ascending, from an index that lists them without reading a frame: a
 // Matroska file's Cues (cue points, which muxers put on keyframes) or a fragmented MP4's mfra (the sync samples tfra
-// lists). Null for anything else, an MP4 with sample tables included (its demuxer already holds stss). Failed
-// downloads throw; a walk that runs out of read budget returns what it found, often null.
+// lists; samples its moov holds come before them and are in no mfra). Null for anything else, an MP4 with sample tables
+// included (its demuxer already holds stss). Failed downloads throw; a walk that runs out of read budget returns what it
+// found, often null.
 export async function indexedKeyframeTimes(source: BlockSource): Promise<Float64Array | null> {
 	const parsed = await walkContainer(source, "card", { keyframes: true })
 	const picture = parsed === null ? null : pictureTrack(parsed)

@@ -660,13 +660,38 @@ const LOOSE_DASH_NUMBER = /[ ._]-[ ._]*(\d{1,4})(?:v\d)?(?![\p{L}\p{N}])/u
 const LOOSE_LEADING_NUMBER = /^[ ._-]*(\d{1,3})(?:v\d)?(?:$|[ ._-])/u
 const LOOSE_TRAILING_NUMBER = /(?<![\p{L}\p{N}])(\d{1,3})(?:v\d)?[ ._-]*$/u
 
+// Release tags that can leave a trailing number: every quality token, codec names that end in a number of their own,
+// and a channel layout ("5.1", "7.1.4") next to one of them or to an audio codec. A layout on its own can be a season
+// and an episode ("Show 5.1"), and x.1 below 5.1 more likely is one.
+const CHANNEL_LAYOUT = "(?:[1-7][ ._]0|[567][ ._]1(?:\\.[246])?)(?![\\p{L}\\p{N}])"
+// Digits in front of a layout that make it the tail of a date ("24.5.1", "24 5 1") and not a layout.
+const DATE_HEAD = "\\p{N}[._]|\\p{N} (?=\\d )"
+const AUDIO_CODEC =
+	"(?:dd(?:pa?|\\+)?|dolby(?:[ ._-]?digital)?(?:[ ._-]?plus)?|e?-?ac-?3(?:[ ._-]?joc)?|aac(?:-?lc)?|dts(?:[ ._-]?(?:hd|x|es))?(?:[ ._-]?(?:ma|hra?))?|truehd|atmos|flac|opus|ogg|vorbis|mp3|l?pcm)"
+const NUMBERED_CODEC = "(?:[xh][ ._-]?26[45]|mpe?g[ ._-]?[124]|vc[ ._-]?1)(?![\\p{L}\\p{N}])"
+const LOOSE_TAG = new RegExp(
+	`(?:(?<![\\p{L}\\p{N}]|${DATE_HEAD})${CHANNEL_LAYOUT}[ ._-]*)?` +
+		`(?:(?<![\\p{L}\\p{N}])${AUDIO_CODEC}[ ._-]*${CHANNEL_LAYOUT}` +
+		`|(?:(?<![\\p{L}\\p{N}])${NUMBERED_CODEC}|${QUALITY_TOKEN.source})(?:[ ._-]*${CHANNEL_LAYOUT})?)`,
+	"giu"
+)
+// Behind a tag a layout counts whatever word it follows ("1080p English 5.1", "1080p XYZ5.1").
+const LATER_LAYOUT = new RegExp(`(?<!\\p{N}|${DATE_HEAD})${CHANNEL_LAYOUT}`, "giu")
+
+// Bare picture heights, and frame rates between two tags.
+const HEIGHTS: readonly number[] = [480, 576, 720]
+const FRAME_RATES: readonly number[] = [24, 25, 30, 50, 60]
+
 function plausibleSeason(season: number): boolean {
 	return season < 200 || (season >= 1928 && season <= 2500)
 }
 
-// A range end only counts when it cannot be the start of a resolution or a longer number, and it moves forward by
-// a plausible amount ("S01E02-2019" is an episode and a year, not 2018 episodes).
-function rangeEndAllowed(stem: string, at: number, end: number, previous: number): boolean {
+// Quality tags that start with a number short enough to pass for a range end ("S01E02-4K").
+const RANGE_END_TAG = /(?:[48]k|(?:8|10|12)-?bit|3d)(?![\p{L}\p{N}])/iuy
+
+// A range end only counts when it cannot be the start of a quality tag, a resolution or a longer number, and it moves
+// forward by a plausible amount ("S01E02-2019" is an episode and a year, not 2018 episodes). Its digits span `from`-`at`.
+function rangeEndAllowed(stem: string, from: number, at: number, end: number, previous: number): boolean {
 	const next = stem.charCodeAt(at)
 
 	// 0-9, I, P, i, p
@@ -674,7 +699,9 @@ function rangeEndAllowed(stem: string, at: number, end: number, previous: number
 		return false
 	}
 
-	return end >= previous && end - previous < 100
+	RANGE_END_TAG.lastIndex = from
+
+	return end >= previous && end - previous < 100 && !RANGE_END_TAG.test(stem)
 }
 
 function extendRange(stem: string, next: RegExp, from: number, start: number, season: number): { end: number; episodeEnd: number } {
@@ -690,9 +717,13 @@ function extendRange(stem: string, next: RegExp, from: number, start: number, se
 			break
 		}
 
-		const value = Number(match[2] ?? match[3])
+		const digits = match[2] ?? match[3] ?? ""
+		const value = Number(digits)
 
-		if ((match[1] !== undefined && Number(match[1]) !== season) || !rangeEndAllowed(stem, next.lastIndex, value, episodeEnd)) {
+		if (
+			(match[1] !== undefined && Number(match[1]) !== season) ||
+			!rangeEndAllowed(stem, next.lastIndex - digits.length, next.lastIndex, value, episodeEnd)
+		) {
 			break
 		}
 
@@ -823,6 +854,41 @@ function looseMatch(stem: string, pattern: RegExp): EpisodeMatch | null {
 	}
 }
 
+// The number a stem ends in. One that is part of a release tag gives way to the number in front of that tag, or between
+// it and an earlier one ("Show 03 1080p H.264", "Show HDTV 12 H.264"). A stem that ends in no number has no episode,
+// whatever stands in front of its tags: "Show Movie 2 1080p" keeps its own title.
+function trailingEpisode(stem: string): EpisodeMatch | null {
+	const written = looseMatch(stem, LOOSE_TRAILING_NUMBER)
+	const firstTag = written === null ? -1 : stem.search(LOOSE_TAG)
+
+	if (written === null || firstTag === -1) {
+		return written
+	}
+
+	const blank = (tag: string): string => " ".repeat(tag.length)
+	const head = stem.slice(0, firstTag)
+	const untagged = head + stem.slice(firstTag).replace(LOOSE_TAG, blank).replace(LATER_LAYOUT, blank)
+
+	if (untagged.charAt(written.start) !== " ") {
+		return written
+	}
+
+	const late = looseMatch(untagged, LOOSE_TRAILING_NUMBER)
+	const betweenTags = late !== null && late.start > firstTag && !FRAME_RATES.includes(late.episode)
+	const found = betweenTags ? late : looseMatch(head, LOOSE_TRAILING_NUMBER)
+
+	if (
+		found === null ||
+		NUMBER_OF_OTHER_KIND.test(untagged.slice(betweenTags ? firstTag : 0, found.start)) ||
+		(HEIGHTS.includes(found.episode) && parseResolution(stem) === 0)
+	) {
+		return null
+	}
+
+	// Nothing but tags behind it: no title.
+	return trimStart(untagged.slice(found.end)).length === 0 ? { ...found, end: stem.length } : found
+}
+
 function looseEpisode(stem: string): EpisodeMatch | null {
 	// Bracketed groups hold release tags, hashes and resolutions; blank them so offsets stay valid.
 	let masked = stem
@@ -851,7 +917,7 @@ function looseEpisode(stem: string): EpisodeMatch | null {
 		return dash
 	}
 
-	return looseMatch(masked, LOOSE_LEADING_NUMBER) ?? looseMatch(masked, LOOSE_TRAILING_NUMBER)
+	return looseMatch(masked, LOOSE_LEADING_NUMBER) ?? trailingEpisode(masked)
 }
 
 // Episode marker in a stem. `inSeries` also allows date-based names and loose numbering ("Show - 12", "Ep 3",
@@ -869,10 +935,18 @@ export function episodeSeriesKey(stem: string, match: EpisodeMatch): string {
 	return year > 0 && key.endsWith(` ${year}`) ? identityKey(title) : key
 }
 
-// One list for both patterns: a word that is a season inside a series is one outside it too.
+// One list for all patterns: a word that is a season inside a series is one outside it too.
 const SEASON_WORDS = "season|saison|staffel|temporada|stagione|seizoen|sezon|series|säsong|sæson|sesong|kausi"
 const SEASON_WORD = new RegExp(`(?<![\\p{L}\\p{N}])(?:${SEASON_WORDS})[ ._-]*(\\d{1,4})(?!\\p{N})`, "iu")
 const SEASON_WORD_WHOLE = new RegExp(`^(?:${SEASON_WORDS})[ ._-]*(\\d{1,4})$`, "iu")
+// Text that makes the number behind it something else than an episode: another number ("12.03.", "1 of ") but a year, or
+// a season, part or extra word.
+const PART_WORDS = "part|pt|teil|partie|parte|deel|del|część|část|vol(?:ume)?|cd|dis[ck]"
+const EXTRA_WORDS = "movie|film|ova|oad|special|recap"
+const NUMBER_OF_OTHER_KIND = new RegExp(
+	`(?<![\\p{L}\\p{N}])(?:(?!(?:19|20)\\d\\d[ ._-]+$)\\d+[^\\p{N}]+|(?:${SEASON_WORDS}|${PART_WORDS}|${EXTRA_WORDS})[ ._-]*)$`,
+	"iu"
+)
 const SEASON_SHORT = /(?<![\p{L}\p{N}])s(\d{1,4})(?![\p{L}\p{N}])/iu
 const SEASON_SHORT_WHOLE = /^s(\d{1,4})$/iu
 const SEASON_SPECIALS = /^(?:season[ ._-]*)?specials?$/iu

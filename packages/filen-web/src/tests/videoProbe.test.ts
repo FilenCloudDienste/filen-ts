@@ -336,6 +336,144 @@ describe("probeVideo — MP4", () => {
 		expect((await probe(file, "card")).record).toMatchObject({ container: "mov", audio: [{ codec: null, ch: 6, rate: 44100 }] })
 	})
 
+	// The codecs of audio tracks holding `entries`, one each.
+	async function audioCodecs(ftyp: Uint8Array, ...entries: Uint8Array[]): Promise<(string | null | undefined)[]> {
+		const traks = entries.map((entry, index) => trak(tkhd({ id: index + 1 }), [mdhd({}), hdlr("soun")], entry))
+		const record = (await probe(concat(ftyp, box("moov", mvhd({}), ...traks)), "card")).record
+
+		expect(record?.audio.every(audio => audio.codecString === null)).toBe(true)
+
+		return record?.audio.map(audio => audio.codec) ?? []
+	}
+
+	it("names the PCM sample entries the demuxer decodes, and no other", async () => {
+		const quickTime = box("ftyp", text("qt  "), u32(0x200), text("qt  "))
+		const version0 = (fourcc: string, bits: number): Uint8Array =>
+			box(fourcc, zeros(6), u16(1), zeros(8), u16(2), u16(bits), zeros(4), u32(48000 * 0x10000))
+		// Samples per packet, then bytes per packet, per frame and per sample.
+		const version1 = (fourcc: string, bytesPerPacket: number): Uint8Array =>
+			box(
+				fourcc,
+				zeros(6),
+				u16(1),
+				u16(1),
+				zeros(6),
+				u16(2),
+				u16(16),
+				zeros(4),
+				u32(48000 * 0x10000),
+				u32(1),
+				u32(bytesPerPacket),
+				u32(bytesPerPacket * 2),
+				u32(2)
+			)
+		// Bits per channel, then the format flags: 1 float, 2 big endian, 4 signed.
+		const version2 = (bits: number, flags: number): Uint8Array =>
+			box(
+				"lpcm",
+				zeros(6),
+				u16(1),
+				u16(2),
+				zeros(6),
+				u16(3),
+				u16(16),
+				u16(0xfffe),
+				u16(0),
+				u32(0x10000),
+				u32(72),
+				f64(48000),
+				u32(2),
+				u32(0x7f000000),
+				u32(bits),
+				u32(flags),
+				zeros(8)
+			)
+
+		expect(
+			await audioCodecs(
+				quickTime,
+				version0("sowt", 16),
+				version0("twos", 8),
+				version1("sowt", 2),
+				version1("twos", 1),
+				version0("raw ", 8),
+				version1("in24", 3),
+				version1("in32", 4),
+				version1("fl32", 4),
+				version1("fl64", 8),
+				version0("ulaw", 16),
+				version0("alaw", 16)
+			)
+		).toEqual(Array.from({ length: 11 }, () => "pcm"))
+		expect(
+			await audioCodecs(
+				quickTime,
+				version2(16, 4),
+				version2(24, 6),
+				version2(32, 4),
+				version2(8, 0),
+				version2(32, 1),
+				version2(64, 3)
+			)
+		).toEqual(Array.from({ length: 6 }, () => "pcm"))
+		// 24-bit sowt and twos, unsigned 16-bit, 64-bit integers, 16-bit floats, and lpcm without a version 2 description.
+		expect(
+			await audioCodecs(
+				quickTime,
+				version1("sowt", 3),
+				version0("twos", 24),
+				version2(16, 0),
+				version2(64, 4),
+				version2(16, 1),
+				version0("lpcm", 16)
+			)
+		).toEqual(Array.from({ length: 6 }, () => null))
+	})
+
+	it("names ipcm and fpcm by the depth their pcmC states", async () => {
+		const entry = (fourcc: string, bits: number): Uint8Array => audioEntry(fourcc, {}, fullBox("pcmC", 0, 0, [1, bits]))
+
+		expect(
+			await audioCodecs(FTYP, entry("ipcm", 16), entry("ipcm", 24), entry("ipcm", 32), entry("fpcm", 32), entry("fpcm", 64))
+		).toEqual(Array.from({ length: 5 }, () => "pcm"))
+		expect(await audioCodecs(FTYP, entry("ipcm", 20), entry("fpcm", 16), audioEntry("ipcm", {}))).toEqual([null, null, null])
+	})
+
+	it("names MPEG-1 and MPEG-2 pictures by their esds object type", async () => {
+		for (const [objectType, codec] of [
+			[0x20, "mpeg4"],
+			[0x60, "mpeg2"],
+			[0x61, "mpeg2"],
+			[0x65, "mpeg2"],
+			[0x6a, "mpeg1"]
+		] as const) {
+			const video = trak(tkhd({ id: 1 }), [mdhd({}), hdlr("vide")], videoEntry("mp4v", {}, esds(objectType)))
+
+			expect((await probe(concat(FTYP, box("moov", mvhd({}), video)), "card")).record?.video).toMatchObject({
+				codec,
+				fourcc: "mp4v",
+				codecString: null
+			})
+		}
+	})
+
+	it("counts an E-AC-3 dependent substream's channels from the lowest chan_loc bit up", async () => {
+		// acmod 7 with an LFE (5.1), one dependent substream, then its 9-bit channel locations.
+		const channels = async (locations: number): Promise<number | null | undefined> => {
+			const dec3 = box("dec3", [0, 0, 0x20, (7 << 1) | 1, (1 << 1) | (locations >> 8), locations & 0xff])
+			const audio = trak(tkhd({ id: 1 }), [mdhd({}), hdlr("soun")], audioEntry("ec-3", {}, dec3))
+
+			return (await probe(concat(FTYP, box("moov", mvhd({}), audio)), "card")).record?.audio[0]?.ch
+		}
+
+		// Lc/Rc, Lrs/Rrs, Cs, Lsd/Rsd, then the LFE2 in the top bit.
+		expect(await channels(0x001)).toBe(8)
+		expect(await channels(0x002)).toBe(8)
+		expect(await channels(0x004)).toBe(7)
+		expect(await channels(0x010)).toBe(8)
+		expect(await channels(0x100)).toBe(7)
+	})
+
 	it("returns null for anything that is no container it reads (a WAVE file, an MP3), after one block", async () => {
 		for (const file of [concat(text("RIFF"), u32(100), text("WAVE"), zeros(100)), concat(text("ID3"), zeros(200)), zeros(4)]) {
 			const { record, reads } = await probe(file, "full")
@@ -838,6 +976,49 @@ describe("probeVideo — MP4 frame rate", () => {
 			).record?.video?.fps
 		).toBeCloseTo(24000 / 1001, 6)
 		expect((await timedMp4(25_000, [[250, 1000]], true)).record?.video?.fps).toBe(25)
+	})
+
+	it("averages the deltas a rate takes in whole milliseconds", async () => {
+		const runs = (pattern: [number, number][]): [number, number][] => Array.from({ length: 60 }, () => pattern).flat()
+
+		// 23.976, 30 and 60 fps as Matroska timestamps rounded to 41/42, 33/34 and 16/17 ms.
+		expect(
+			(
+				await timedMp4(
+					16_000,
+					runs([
+						[1, 656],
+						[2, 672],
+						[1, 656],
+						[3, 672]
+					]).concat([[1, 656]])
+				)
+			).record?.video?.fps
+		).toBeCloseTo(24000 / 1001, 2)
+		expect(
+			(
+				await timedMp4(
+					16_000,
+					runs([
+						[2, 528],
+						[1, 544]
+					])
+				)
+			).record?.video?.fps
+		).toBeCloseTo(30, 6)
+		expect(
+			(
+				await timedMp4(
+					16_000,
+					runs([
+						[2, 272],
+						[1, 256]
+					])
+				)
+			).record?.video?.fps
+		).toBeCloseTo(60, 6)
+		// The delta most samples take together, though another has the longest run; outliers stay out of the mean.
+		expect((await timedMp4(1000, [...runs([[1, 40]]), [50, 100], [1, 4000]])).record?.video?.fps).toBe(25)
 	})
 
 	it("states none for an empty stts or a rate no picture has", async () => {

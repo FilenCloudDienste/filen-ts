@@ -17,6 +17,7 @@ import { CardObserver, visibleCardObserver } from "@/features/videos/lib/cardObs
 import {
 	defaultSeason,
 	countedSeasons,
+	defaultPart,
 	episodeWatch,
 	seasonKeys,
 	seasonLayout,
@@ -105,7 +106,7 @@ function EpisodeRow({
 	const [stillElement, setStillElement] = useState<HTMLDivElement | null>(null)
 	const [near, setNear] = useState(false)
 	const [seen, setSeen] = useState(false)
-	const part = episode.versions[0]?.parts[0] ?? null
+	const part = defaultPart(episode.versions)
 	const keys = versionKeys(episode.versions)
 
 	useEffect(() => {
@@ -137,7 +138,7 @@ function EpisodeRow({
 		near,
 		element: stillElement
 	})
-	const nfo = useNfoQuery(part?.nfo ?? null, seen).data ?? null
+	const nfo = useNfoQuery(part?.nfo ?? episode.versions[0]?.parts[0]?.nfo ?? null, seen).data ?? null
 	const storedRuntime = useStoredRuntime(part?.file.uuid ?? null, near)
 	const runtime = storedRuntime ?? (nfo?.runtimeMinutes === undefined ? null : nfo.runtimeMinutes * 60)
 	const code =
@@ -542,7 +543,7 @@ export function SeriesDetail({
 				menu={
 					<TitleMenu
 						title={title}
-						overrideKey={titleSubject(detail).key}
+						subject={titleSubject(detail)}
 						fileStableUuid={null}
 						versions={null}
 						version=""

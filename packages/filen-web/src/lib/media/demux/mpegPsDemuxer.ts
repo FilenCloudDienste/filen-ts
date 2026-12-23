@@ -223,7 +223,7 @@ interface PendingVideo {
 	timeline: AvcTimelineState
 }
 
-// The PTS a PES gave the first access unit starting in it: the latest anchor at or before `start`, taken.
+// The PTS a PES gave the first access unit or audio frame starting in it: the latest anchor at or before `start`, taken.
 function takeAnchor(anchors: { at: number; pts: number }[], start: number): number | null {
 	let found: number | null = null
 
@@ -283,7 +283,8 @@ function auStarts(bytes: Uint8Array, scan: { at: number; picture: boolean }): nu
 
 interface PendingAudio {
 	bytes: Uint8Array
-	anchor: { at: number; pts: number } | null
+	// PES PTS by where its data starts in `bytes`, kept until a frame starting there is whole (the next PES may end it).
+	anchors: { at: number; pts: number }[]
 	pts: number | null
 	unit: number
 }
@@ -654,12 +655,12 @@ class MpegPsReader implements ContainerReader {
 				return
 			}
 
-			pending = { bytes: new Uint8Array(), anchor: null, pts: null, unit }
+			pending = { bytes: new Uint8Array(), anchors: [], pts: null, unit }
 			audio.set(key, pending)
 		}
 
 		if (pts !== null) {
-			pending.anchor = { at: pending.bytes.length, pts }
+			pending.anchors.push({ at: pending.bytes.length, pts })
 		}
 
 		// Past the window only the frames that started before this PES are kept.
@@ -700,10 +701,7 @@ class MpegPsReader implements ContainerReader {
 				break
 			}
 
-			if (pending.anchor !== null && offset >= pending.anchor.at) {
-				pending.pts = pending.anchor.pts
-				pending.anchor = null
-			}
+			pending.pts = takeAnchor(pending.anchors, offset) ?? pending.pts
 
 			const part = pending.pts !== null && offset < before ? partOf(pending.unit) : null
 
@@ -728,9 +726,9 @@ class MpegPsReader implements ContainerReader {
 			offset += frame.bytes
 		}
 
-		if (pending.anchor !== null) {
-			pending.anchor = { at: pending.anchor.at - offset, pts: pending.anchor.pts }
-		}
+		const consumed = offset
+
+		pending.anchors = pending.anchors.map(anchor => ({ at: anchor.at - consumed, pts: anchor.pts }))
 
 		pending.bytes = pending.bytes.slice(offset)
 	}

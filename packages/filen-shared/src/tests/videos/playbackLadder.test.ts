@@ -511,7 +511,8 @@ describe("audio codec vocabulary", () => {
 		opus: true,
 		vorbis: true,
 		flac: true,
-		alac: false
+		alac: false,
+		pcm: true
 	}
 
 	it.each(Object.entries(PROBE_AUDIO_CODECS))("classifies probe codec %s (decodable: %s)", (codec, decodable) => {

@@ -40,6 +40,7 @@ import {
 	overrideFromDraft,
 	resetEdit,
 	sameOverride,
+	saveEdit,
 	splitEdit,
 	titleSubject,
 	unhideEdit,
@@ -434,6 +435,58 @@ describe("manual corrections", () => {
 		expect(destinationOf(episode, draftFor(episode, null))).toBe("show")
 	})
 
+	it("follows a title whose correction is stored under an older file to the id it has now", () => {
+		const moved: CorrectionSubject = {
+			...movie,
+			key: "s:old",
+			original: { ...movie.original, id: "new" }
+		}
+		const draft = draftFor(moved, { title: "Heat!" })
+
+		expect(destinationOf(moved, draft)).toBe("new")
+		expect(destinationOf(moved, { ...draft, kind: "other" })).toBe("new")
+		// The series it starts keeps the id its key gives it.
+		expect(destinationOf(moved, { ...draft, kind: "episode", series: NEW_SERIES })).toBe(newSeriesId("old"))
+	})
+
+	it("resets, and saves back to the names, the corrections of every file of a title", () => {
+		const stamp = (t: number) => ({ t, d: "w" })
+		const subject: CorrectionSubject = { ...movie, key: "s:m1", original: { ...movie.original, otherKeys: ["s:m1-cut"] } }
+		let doc = emptyLibraryConfig()
+
+		for (const [index, key] of ["s:m1", "s:m1-cut", "s:else"].entries()) {
+			doc = withLibraryOverride({ doc, key, override: { title: key }, stamp: stamp(index + 1), at: 1 })
+		}
+
+		expect(activeLibraryOverrides(resetEdit(subject)(doc, stamp(9)))).toEqual({ "s:else": { title: "s:else" } })
+		expect(activeLibraryOverrides(saveEdit(subject, null)(doc, stamp(9)))).toEqual({ "s:else": { title: "s:else" } })
+		expect(rawLibraryOverride(saveEdit(subject, { year: 2000 })(doc, stamp(9)), "s:m1-cut")).toEqual({ title: "s:m1-cut" })
+	})
+
+	it("shows a title hidden under two of its files with one edit", () => {
+		const subject: CorrectionSubject = { ...movie, key: "s:new", original: { ...movie.original, otherKeys: ["s:old"] } }
+		const stored = (override: Record<string, unknown>) =>
+			withLibraryOverride({
+				doc: withLibraryOverride({
+					doc: emptyLibraryConfig(),
+					key: "s:old",
+					override: { title: "Old", hidden: true },
+					stamp: { t: 1, d: "w" },
+					at: 1
+				}),
+				key: "s:new",
+				override,
+				stamp: { t: 2, d: "w" },
+				at: 1
+			})
+		const unhidden = (override: Record<string, unknown>) =>
+			activeLibraryOverrides(unhideEdit("new", subject)(stored(override), { t: 3, d: "w" }))
+
+		expect(unhidden({ hidden: true })).toEqual({})
+		// The rest of the correction stays in effect, ahead of the older one.
+		expect(unhidden({ title: "New", hidden: true })).toMatchObject({ "s:new": { title: "New" } })
+	})
+
 	it("builds a title's subject from its detail, under its own key unless the index names another", () => {
 		const twoVersions = { kind: "movie" as const, versions: [version("m1"), version("m1-cut")], extras: [], nfo: null }
 
@@ -562,6 +615,12 @@ describe("manual corrections", () => {
 		expect(rawLibraryOverride(doc, "s:m")).toEqual({ kind: "movie", title: "M", next: true, hidden: true })
 
 		doc = unhideEdit("m")(doc, { t: 7, d: "w" })
+
+		expect(rawLibraryOverride(doc, "s:m")).toEqual({ kind: "movie", title: "M", next: true })
+
+		// Stored under an older file of the title.
+		doc = hideEdit("s:m", true)(doc, { t: 8, d: "w" })
+		doc = unhideEdit("newer", { ...movie, key: "s:m" })(doc, { t: 9, d: "w" })
 
 		expect(rawLibraryOverride(doc, "s:m")).toEqual({ kind: "movie", title: "M", next: true })
 	})

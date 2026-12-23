@@ -1,3 +1,5 @@
+import { chineseScript } from "../languages"
+
 // "iso1 iso2B iso2T name"; "-" in the 639-1 column = none, in the 639-2/T column = same as /B.
 const LANGUAGE_TABLE = `aa aar - Afar
 ab abk - Abkhazian
@@ -354,6 +356,90 @@ export function normalizeLanguage(input: string | null | undefined): string | nu
 	const byName = idx.byName.get(name) ?? NAME_ALIASES.get(name)
 
 	return byName === undefined ? null : foldToCanonical(byName)
+}
+
+// Scripts and regions that tell two written forms of one language apart. Only these scripts count: any other four
+// letters after a code in a file name ("en-full") are a marker.
+const SCRIPT_SUBTAGS: ReadonlySet<string> = new Set(["hans", "hant", "latn", "cyrl", "arab"])
+const REGION_SUBTAG = /^(?:[a-z]{2}|\d{3})$/
+// Closed captions and hearing impaired in a file name ("en-cc"), not a region.
+const REGION_LOOKALIKES: ReadonlySet<string> = new Set(["cc", "hi"])
+// Variants named in words ("Brazilian", "Chinese (Traditional)"), and "es-LA", which means Latin America, not Laos.
+const NAMED_VARIANTS: readonly (readonly [language: string, name: RegExp, subtag: string])[] = [
+	["zh", /\btraditional\b/, "hant"],
+	["zh", /\bsimplified\b/, "hans"],
+	["pt", /\bbra[sz]il(?:ian)?\b/, "br"],
+	["pt", /\b(?:portugal|european)\b/, "pt"],
+	["es", /\blatin america(?:n)?\b|-la\b/, "419"],
+	["es", /\b(?:spain|castilian|european)\b/, "es"]
+]
+
+interface LanguageSubtags {
+	language: string
+	script: string | null
+	region: string | null
+}
+
+function subtagsOf(input: string | null | undefined): LanguageSubtags | null {
+	const language = normalizeLanguage(input)
+
+	if (language === null || input === null || input === undefined) {
+		return null
+	}
+
+	const value = input.trim().toLowerCase().replace(/_/g, "-")
+	// What follows the code or the name: "zh-hant-tw", "english (us)".
+	const qualifier = /[-(,]/.exec(value)
+	const parts = qualifier === null ? [] : value.slice(qualifier.index).split(/[^a-z\d]+/)
+	const named = NAMED_VARIANTS.find(([of, name]) => of === language && name.test(value))?.[2]
+
+	if (named !== undefined) {
+		parts.unshift(named)
+	}
+
+	const script = parts.find(part => SCRIPT_SUBTAGS.has(part)) ?? null
+	const region = parts.find(part => REGION_SUBTAG.test(part) && !REGION_LOOKALIKES.has(part)) ?? null
+
+	return { language, script, region }
+}
+
+// normalizeLanguage's code with the script and region the input states, lower case ("zh-hant", "pt-br"): what a label
+// or a remembered choice needs, where matching languages goes by the bare code.
+export function languageTag(input: string | null | undefined): string | null {
+	const tags = subtagsOf(input)
+
+	return tags === null ? null : [tags.language, tags.script, tags.region].filter(part => part !== null).join("-")
+}
+
+// Languages written in two regional forms: this region's own, and the one every other region reads ("es-MX" and "es-419").
+const REGIONAL_FORMS: ReadonlyMap<string, string> = new Map([
+	["es", "es"],
+	["pt", "br"]
+])
+
+// What a step of the script weighs in variantAgreement's answer: more than all a region adds.
+export const SCRIPT_WEIGHT = 4
+
+// How well a language's written variant meets the wanted one, 0 to 11. The script first: another one, one only one side
+// states, the same; then the region: another one, one only one side states, the same regional form, the same. So a track
+// that states no variant comes before one that states the wrong one, and a bare wanted tag is met best by a bare one.
+// The languages themselves are the caller's to match; 0 when either is unknown.
+export function variantAgreement(tag: string | null | undefined, wanted: string | null | undefined): number {
+	const a = subtagsOf(tag)
+	const b = subtagsOf(wanted)
+
+	if (a === null || b === null) {
+		return 0
+	}
+
+	const aScript = a.language === "zh" ? chineseScript(a.script, a.region) : a.script
+	const bScript = b.language === "zh" ? chineseScript(b.script, b.region) : b.script
+	const script = aScript === bScript ? 2 : aScript === null || bScript === null ? 1 : 0
+	const home = REGIONAL_FORMS.get(b.language)
+	const sameForm = home !== undefined && (a.region === home) === (b.region === home)
+	const region = a.region === b.region ? 3 : a.region === null || b.region === null ? 1 : sameForm ? 2 : 0
+
+	return script * SCRIPT_WEIGHT + region
 }
 
 // English name for a code, or null.

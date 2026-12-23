@@ -2,7 +2,7 @@ import { useEffect, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { CaptionsIcon, ListIcon } from "lucide-react"
 import { cn, formatSecondsToMediaClock } from "@filen/shared"
-import { languageName, type LadderDecision, type VideoProbe } from "@filen/shared/videos"
+import { languageName, normalizeLanguage, type LadderDecision, type VideoProbe } from "@filen/shared/videos"
 import { Button } from "@/components/ui/button"
 import { MediaTooltip } from "@/components/media/video/stageButton"
 import {
@@ -19,6 +19,7 @@ import { chapterAt, type StageChapter } from "@/components/media/video/stage.log
 import { useTranscodedTracks } from "@/lib/media/playback/useTranscodedTracks"
 import { seekMedia, useMediaCurrentTime } from "@/lib/media/useMediaState"
 import { audioTrackDetail, audioTrackName, trackLanguageName } from "@/features/videos/lib/player/trackLabels.logic"
+import { variantLanguages } from "@/features/videos/lib/player/subtitles.logic"
 import type { NativeAudioTrack } from "@/features/preview/lib/previewVideo"
 import { menuListsProbeAudio } from "@/features/preview/lib/audioTrackMenu.logic"
 import type { PreviewSubtitleOption, PreviewSubtitles } from "@/features/preview/hooks/usePreviewSubtitles"
@@ -33,9 +34,18 @@ type SubtitleLabelKey =
 	| "previewMediaSubtitleSdh"
 	| "previewMediaSubtitleEmbedded"
 
-// "English · Forced · Embedded": the language, the track's own title, then its flags.
-function subtitleLabel(option: PreviewSubtitleOption, uiLanguage: string, t: (key: SubtitleLabelKey) => string): string {
-	const parts = [trackLanguageName(option.lang, uiLanguage) ?? t("previewMediaSubtitleUnknownLanguage")]
+// "English · Forced · Embedded": the language (its variant too when `variants` has it), the track's own title, then its
+// flags.
+function subtitleLabel(
+	option: PreviewSubtitleOption,
+	variants: ReadonlySet<string>,
+	uiLanguage: string,
+	t: (key: SubtitleLabelKey) => string
+): string {
+	const parts = [
+		trackLanguageName(option.lang, uiLanguage, variants.has(normalizeLanguage(option.lang) ?? "")) ??
+			t("previewMediaSubtitleUnknownLanguage")
+	]
 
 	if (option.title.length > 0) {
 		parts.push(option.title)
@@ -125,6 +135,7 @@ export function TracksMenu({
 	const { t, i18n } = useTranslation(["preview", "videos"])
 	const [open, setOpen] = useState(false)
 	const audio = useAudioOptions({ probe, nativeAudio, decision, audioIndex, size, open })
+	const variants = variantLanguages(subtitles.options)
 	const hasSubtitles = subtitles.options.length > 0
 	const empty = audio.length === 0 && !hasSubtitles
 
@@ -230,12 +241,14 @@ export function TracksMenu({
 							>
 								<span className="truncate">
 									{option.unplayable
-										? t("previewMediaSubtitleUnplayable", { name: subtitleLabel(option, i18n.language, key => t(key)) })
+										? t("previewMediaSubtitleUnplayable", {
+												name: subtitleLabel(option, variants, i18n.language, key => t(key))
+											})
 										: subtitles.failed && option.id === subtitles.selected
 											? t("previewMediaSubtitleUnreadable", {
-													name: subtitleLabel(option, i18n.language, key => t(key))
+													name: subtitleLabel(option, variants, i18n.language, key => t(key))
 												})
-											: subtitleLabel(option, i18n.language, key => t(key))}
+											: subtitleLabel(option, variants, i18n.language, key => t(key))}
 								</span>
 							</DropdownMenuRadioItem>
 						))}

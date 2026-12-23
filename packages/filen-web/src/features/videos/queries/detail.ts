@@ -8,7 +8,7 @@ import { playbackCapabilities } from "@/lib/media/playback/capabilities"
 import { streamFacts, toLadderProbe } from "@/lib/media/playback/capabilities.logic"
 import { videoLibrary } from "@/features/videos/lib/index"
 import { probeService } from "@/features/videos/lib/probeService"
-import { PROBE_RANK } from "@/features/videos/lib/probeService.logic"
+import { PROBE_RANK, recordSatisfies } from "@/features/videos/lib/probeService.logic"
 import { probeRecords } from "@/features/videos/lib/records"
 import { readNfo, type NfoSummary } from "@/features/videos/lib/nfoReader"
 import { ladderBadge, type LadderBadge } from "@/features/videos/lib/titleDetail.logic"
@@ -18,30 +18,42 @@ import type { VideoFileRef, VideoPartView } from "@/workers/videoIndex/view.logi
 // What the detail pages read beyond the index: the chosen version's full probe (explicit, one per file), stored
 // probes of the other versions (local), the NFO (one read per file, kept in kv), and the season last viewed.
 
-// The full probe of the part about to be played; null when none can be had (offline, unreadable, gone). A null is
-// stale at once, so the next mount, focus or reconnect asks again (a stored verdict answers from memory or kv).
+interface DetailProbe {
+	probe: VideoProbe | null
+	// Whether it answers for good.
+	current: boolean
+}
+
+const NO_DETAIL_PROBE: DetailProbe = { probe: null, current: false }
+
+// The full probe of the part about to be played; null when none can be had (offline, unreadable, gone). A null, or the
+// probe of an outdated record, is stale at once, so the next mount, focus or reconnect asks again (a stored verdict
+// answers from memory or kv).
 export function useDetailProbeQuery(part: VideoPartView | null): UseQueryResult<VideoProbe | null> {
 	const ref = part?.file ?? null
 
 	return useQuery({
 		queryKey: ["videos", "detailProbe", ref?.uuid ?? ""] as const,
-		queryFn: async ({ signal }) => {
+		queryFn: async ({ signal }): Promise<DetailProbe> => {
 			if (ref === null) {
-				return null
+				return NO_DETAIL_PROBE
 			}
 
 			const [file] = await videoLibrary.playableFiles([ref.stableUuid])
 
 			if (file === undefined) {
-				return null
+				return NO_DETAIL_PROBE
 			}
 
 			const record = await probeService.request({ uuid: file.uuid, file }, "full", { rank: () => PROBE_RANK.explicit, signal })
 
-			return record?.probe ?? null
+			const probe = record?.probe ?? null
+
+			return { probe, current: record !== null && probe !== null && recordSatisfies(record, "full") }
 		},
+		select: detail => detail.probe,
 		enabled: part !== null && !part.unsupported,
-		staleTime: query => (query.state.data === null ? 0 : Infinity),
+		staleTime: query => (query.state.data?.current === false ? 0 : Infinity),
 		persister: noDiskPersister
 	})
 }

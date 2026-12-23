@@ -26,8 +26,9 @@ export {
 export * from "./probeEbml"
 export { annexBNal, mpegAudioHeader, type MpegAudioHeader } from "./probeElementary"
 export {
-	aviFirstChunk,
+	aviAvcParameters,
 	aviLists,
+	aviPictureTicks,
 	parseAviHeader,
 	uint16le,
 	uint32le,
@@ -39,7 +40,7 @@ export {
 	type AviStream,
 	type ReadAt
 } from "./probeAvi"
-export { flvAudioTag, flvVideoTag, readFlvMetaData, type FlvMetaData } from "./probeFlv"
+export { FLV_META_TAGS, flvAudioTag, flvLastTagTime, flvStreamsKnown, flvVideoTag, readFlvMetaData, type FlvMetaData } from "./probeFlv"
 export * from "./probeFragments"
 export * from "./probeIsobmff"
 export * from "./probeKeyframes"

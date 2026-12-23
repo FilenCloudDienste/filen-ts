@@ -6,6 +6,7 @@ import {
 	itemKey,
 	LATEST_GROUP_WINDOW_MS,
 	markWatched,
+	playableVersions,
 	selectContinueWatching,
 	selectLatestEpisodes,
 	selectLatestMovies,
@@ -758,6 +759,249 @@ describe("selectSeriesPrimaryAction", () => {
 				seriesId: "missing"
 			})
 		).toBeNull()
+	})
+})
+
+describe("series of dated episodes", () => {
+	// Listed as the library groups them: the group's index sorts "10" before "2" as text.
+	function dated(series: string, count: number): HomeVideo[] {
+		return Array.from({ length: count }, (_, i) =>
+			episode(series, 2023, null, {
+				id: `${series}-${i}`,
+				uuid: `${series}-${i}-file`,
+				versionGroup: `${series}/0/${i}`,
+				date: 20230501 + i
+			})
+		)
+	}
+
+	const daily = dated("daily", 12)
+	const special = episode("daily", 0, 1, { versionGroup: "daily/1/0" })
+	const watched = (count: number): [HomeVideo, ItemRec][] =>
+		daily.slice(0, count).map((video, i) => [video, played(video, NOW - DAY + i)])
+	const actionOf = (built: HomeIndex, seriesId = "daily"): string => {
+		const action = selectSeriesPrimaryAction({ index: built, seriesId })
+
+		return action === null ? "none" : `${action.type}:${action.entry.video.id}`
+	}
+
+	it("orders them by date, past ten of them", () => {
+		expect(
+			index(daily.toReversed())
+				.series.get("daily")
+				?.units.map(unit => unit.group)
+		).toEqual(daily.map(video => video.versionGroup))
+	})
+
+	it("offers the one after the last watched, or resumes it", () => {
+		for (const count of [1, 2, 5, 10]) {
+			const built = index([...daily, special], watched(count))
+
+			expect(selectNextUp({ index: built, now: NOW }).map(next => next.entry.video.id)).toEqual([`daily-${count}`])
+			expect(actionOf(built)).toBe(`play:daily-${count}`)
+		}
+
+		const started = daily[5] as HomeVideo
+
+		expect(actionOf(index([...daily, special], [...watched(5), [started, inProgress(started, NOW)]]))).toBe("resume:daily-5")
+	})
+
+	it("starts at the first of them, not at a special", () => {
+		expect(actionOf(index([special, ...daily]))).toBe("playFirst:daily-0")
+		expect(actionOf(index([special, ...daily], watched(12)))).toBe("playFirst:daily-0")
+	})
+
+	it("starts at an unnumbered episode rather than a special", () => {
+		const loose = episode("loose", 1, null, { id: "loose-a" })
+
+		expect(actionOf(index([episode("loose", 0, 1), loose]), "loose")).toBe("playFirst:loose-a")
+	})
+
+	it("keeps episodes with neither a number nor a date last and out of the order", () => {
+		const loose = episode("daily", 2023, null, { id: "loose" })
+		const built = index([loose, ...daily], watched(12))
+
+		expect(built.series.get("daily")?.units.at(-1)?.group).toBe("loose")
+		expect(selectNextUp({ index: built, now: NOW })).toEqual([])
+	})
+
+	it("places a numbered episode by its number when it also has a date", () => {
+		const season = [1, 2, 3, 4, 5].map(number => episode("show", 1, number, number === 3 ? { date: 20230512 } : {}))
+
+		for (let count = 1; count < season.length; count++) {
+			const built = index(
+				season,
+				season.slice(0, count).map((video, i) => [video, played(video, NOW - DAY + i)])
+			)
+
+			expect(actionOf(built, "show")).toBe(`play:${season[count]?.id ?? ""}`)
+		}
+	})
+
+	it.each([
+		["a season of its own", 2023],
+		["the numbered season", 1]
+	])("keeps the place in the numbered episodes after a dated one in %s was watched", (_, season) => {
+		const numbered = [1, 2, 3, 4, 5, 6].map(number => episode("show", 1, number))
+		const extra = episode("show", season, null, { id: "christmas", date: 20231225 })
+		const seen = (count: number): [HomeVideo, ItemRec][] =>
+			[...numbered.slice(0, count), extra].map((video, i) => [video, played(video, NOW - DAY + i)])
+		const built = index([...numbered, extra], seen(3))
+
+		expect(actionOf(built, "show")).toBe("play:show-s1e4")
+		expect(selectNextUp({ index: built, now: NOW }).map(next => next.entry.video.id)).toEqual(["show-s1e4"])
+
+		// Nothing numbered is left between the two.
+		expect(actionOf(index([...numbered, extra], seen(6)), "show")).toBe("playFirst:show-s1e1")
+	})
+
+	it("starts a numbered show from its first episode when only a dated special of that season was watched", () => {
+		const numbered = [1, 2, 3].map(number => episode("show", 1, number))
+		const later = [episode("show", 2, 1), episode("show", 2, 2)]
+		const extra = episode("show", 1, null, { id: "christmas", date: 20231225 })
+		const built = index([...numbered, extra, ...later], [[extra, played(extra, NOW)]])
+
+		expect(actionOf(built, "show")).toBe("playFirst:show-s1e1")
+		expect(selectNextUp({ index: built, now: NOW })).toEqual([])
+	})
+
+	it("starts from the first episode when that dated special's season is not the first one", () => {
+		const first = [episode("show", 1, 1), episode("show", 1, 2)]
+		const own = [1, 2, 3].map(number => episode("show", 2, number))
+		const extra = episode("show", 2, null, { id: "christmas", date: 20231225 })
+		const built = index([...first, ...own, extra, episode("show", 3, 1)], [[extra, played(extra, NOW)]])
+
+		expect(actionOf(built, "show")).toBe("playFirst:show-s1e1")
+		expect(selectNextUp({ index: built, now: NOW })).toEqual([])
+	})
+
+	it("continues a dated season the numbered episodes led to, before a later numbered one", () => {
+		const numbered = [episode("daily", 1, 1), episode("daily", 1, 2)]
+		const later = episode("daily", 2024, 1)
+		const seen = numbered.map((video): [HomeVideo, ItemRec] => [video, played(video, NOW - 2 * DAY)])
+
+		expect(actionOf(index([...numbered, ...daily, later], seen))).toBe("play:daily-0")
+		expect(actionOf(index([...numbered, ...daily, later], [...seen, ...watched(4)]))).toBe("play:daily-4")
+		expect(actionOf(index([...numbered, ...daily, later], [...seen, ...watched(12)]))).toBe("play:daily-s2024e1")
+	})
+
+	it("continues a dated season nothing numbered was watched before", () => {
+		const numbered = [episode("daily", 1, 1), episode("daily", 1, 2)]
+
+		expect(actionOf(index([...numbered, ...daily], watched(4)))).toBe("play:daily-4")
+	})
+
+	it("places numbered episodes of the same season before dated ones", () => {
+		const numbered = [episode("daily", 2023, 1), episode("daily", 2023, 2)]
+		const built = index([...daily, ...numbered], [[numbered[1] as HomeVideo, played(numbered[1] as HomeVideo, NOW)]])
+
+		expect(
+			built.series
+				.get("daily")
+				?.units.slice(0, 3)
+				.map(unit => unit.versions[0]?.video.id)
+		).toEqual(["daily-s2023e1", "daily-s2023e2", "daily-0"])
+		expect(actionOf(built)).toBe("play:daily-0")
+	})
+})
+
+describe("versions that can't be played", () => {
+	const versions = (number: number): [HomeVideo, HomeVideo] => [
+		episode("show", 1, number, {
+			id: `e${number}-wmv`,
+			uuid: `e${number}-wmv-file`,
+			versionGroup: `e${number}`,
+			versionLabel: "1080p",
+			unsupported: true,
+			dateAdded: NOW
+		}),
+		episode("show", 1, number, {
+			id: `e${number}-mp4`,
+			uuid: `e${number}-mp4-file`,
+			versionGroup: `e${number}`,
+			versionLabel: "720p"
+		})
+	]
+	const [e1wmv, e1mp4] = versions(1)
+	const [e2wmv, e2mp4] = versions(2)
+	const show = [e1wmv, e1mp4, e2wmv, e2mp4]
+	const actionOf = (built: HomeIndex): string => {
+		const action = selectSeriesPrimaryAction({ index: built, seriesId: "show" })
+
+		return action === null ? "none" : `${action.type}:${action.entry.video.id}`
+	}
+
+	it("leaves them out of a choice unless there is nothing else", () => {
+		const unsupported = (video: HomeVideo): boolean => video.unsupported === true
+
+		expect(playableVersions([e1wmv, e1mp4], unsupported)).toEqual([e1mp4])
+		expect(playableVersions([e1wmv, e2wmv], unsupported)).toEqual([e1wmv, e2wmv])
+		expect(playableVersions([], unsupported)).toEqual([])
+	})
+
+	it("plays the playable version of the first and the next episode, whatever label was played last", () => {
+		expect(actionOf(index(show))).toBe("playFirst:e1-mp4")
+
+		const built = index(show, [[e1wmv, played(e1wmv, NOW)]])
+
+		expect(built.series.get("show")?.lastPlayedLabel).toBe("1080p")
+		expect(actionOf(built)).toBe("play:e2-mp4")
+		expect(selectNextUp({ index: built, now: NOW }).map(next => next.entry.video.id)).toEqual(["e2-mp4"])
+	})
+
+	it("offers the playable version when only the other one has a resume point", () => {
+		const built = index(show, [
+			[e1mp4, played(e1mp4, NOW - DAY)],
+			[e2wmv, inProgress(e2wmv, NOW)]
+		])
+		const row = buildContinueWatchingRow({
+			resume: selectContinueWatching({ index: built }),
+			nextUp: selectNextUp({ index: built, now: NOW })
+		})
+
+		expect(actionOf(built)).toBe("play:e2-mp4")
+		expect(row.map(card => `${card.type}:${card.entry.video.id}`)).toEqual(["next:e2-mp4"])
+	})
+
+	it("resumes the playable version, even when the other one was played later", () => {
+		const built = index(show, [
+			[e1mp4, inProgress(e1mp4, NOW - DAY)],
+			[e1wmv, inProgress(e1wmv, NOW)]
+		])
+
+		expect(actionOf(built)).toBe("resume:e1-mp4")
+		expect(ids(selectContinueWatching({ index: built }))).toEqual(["e1-mp4"])
+	})
+
+	it("leaves a resume point out of Continue Watching when only a playable version nobody started remains", () => {
+		const mpg = movie("trip-mpg", { versionGroup: "trip", unsupported: true })
+		const mp4 = movie("trip-mp4", { versionGroup: "trip" })
+		const alone = movie("alone", { unsupported: true })
+		const built = index(
+			[mpg, mp4, alone, ...show],
+			[
+				[mpg, inProgress(mpg, NOW)],
+				[alone, inProgress(alone, NOW - DAY)],
+				[e1wmv, inProgress(e1wmv, NOW)]
+			]
+		)
+
+		expect(ids(selectContinueWatching({ index: built }))).toEqual(["alone"])
+	})
+
+	it("shows the playable version as the latest episode", () => {
+		const other = episode("show", 1, 3, { dateAdded: NOW - 20 * DAY })
+
+		expect(selectLatestEpisodes({ index: index([e1wmv, e1mp4, other]) })).toMatchObject([
+			{ type: "episode", entry: { video: { id: "e1-mp4" } } }
+		])
+	})
+
+	it("keeps an episode with nothing playable as it was", () => {
+		const built = index([e1wmv], [[e1wmv, inProgress(e1wmv, NOW)]])
+
+		expect(actionOf(built)).toBe("resume:e1-wmv")
+		expect(ids(selectContinueWatching({ index: built }))).toEqual(["e1-wmv"])
 	})
 })
 

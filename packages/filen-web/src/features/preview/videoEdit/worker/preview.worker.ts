@@ -1,6 +1,6 @@
 /// <reference lib="webworker" />
 import * as Comlink from "comlink"
-import { EncodedPacketSink, type EncodedPacket, type InputVideoTrack } from "mediabunny"
+import { EncodedPacketSink, IsobmffInputFormat, type EncodedPacket, type InputVideoTrack } from "mediabunny"
 import { BlockSource, indexedKeyframeTimes, type VideoProbe } from "@filen/shared/videos"
 import { openBlockInput, type BlockInput } from "@/lib/media/blockInput"
 import { createFramePipeline, type FramePipeline } from "@/features/preview/videoEdit/gl/pipeline"
@@ -46,6 +46,8 @@ type WaveformCallback = ((peaks: Float32Array) => void | Promise<void>) & Partia
 
 // Index reads the keyframe list may make (Cues or an mfra) beyond what the demuxer already read.
 const KEYFRAME_INDEX_READS = 16
+// An index and the demuxer time one keyframe at most this far apart.
+const SAME_KEYFRAME_SECONDS = 0.001
 
 // Keyframes one filmstrip call decodes at most: a call stays short enough to yield promptly and its bitmaps few
 // enough to hold.
@@ -85,6 +87,36 @@ function current(): Session {
 	return session
 }
 
+// An index's keyframe times with, for a fragmented MP4, those of the samples its moov holds: they are in no mfra, and the
+// demuxer lists them from its sample tables without reading packet data.
+async function withKeysBefore(listed: Float64Array | null, { input }: BlockInput, track: InputVideoTrack): Promise<Float64Array | null> {
+	const first = listed?.[0]
+
+	if (listed === null || first === undefined || !((await input.getFormat()) instanceof IsobmffInputFormat)) {
+		return listed
+	}
+
+	const sink = new EncodedPacketSink(track)
+	const last = await sink.getKeyPacket(first - SAME_KEYFRAME_SECONDS, { metadataOnly: true })
+
+	if (last === null) {
+		return listed
+	}
+
+	const times: number[] = []
+
+	// Stops at the last one: the key packet after it may be many fragments on.
+	for (
+		let packet = await sink.getFirstKeyPacket({ metadataOnly: true });
+		packet !== null && packet.timestamp < last.timestamp;
+		packet = await sink.getNextKeyPacket(packet, { metadataOnly: true })
+	) {
+		times.push(packet.timestamp)
+	}
+
+	return Float64Array.from([...times, last.timestamp, ...listed])
+}
+
 async function keyframeTimes(block: BlockInput, track: InputVideoTrack, probe: VideoProbe | null): Promise<Float64Array> {
 	// A fragmented MP4 (mfra) or Matroska (Cues) lists its keyframes in an index; reading them through the demuxer
 	// would walk every fragment or cluster of the file.
@@ -92,7 +124,9 @@ async function keyframeTimes(block: BlockInput, track: InputVideoTrack, probe: V
 		const source = new BlockSource(block.cache.size, (start, end) => Promise.resolve(block.cache.read(start, end)), {
 			maxBlockReads: KEYFRAME_INDEX_READS
 		})
-		const listed = await indexedKeyframeTimes(source).catch(() => null)
+		const listed = await indexedKeyframeTimes(source)
+			.then(times => withKeysBefore(times, block, track))
+			.catch(() => null)
 
 		if (listed !== null) {
 			return listed

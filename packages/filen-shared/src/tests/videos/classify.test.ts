@@ -294,6 +294,57 @@ describe("movies", () => {
 		expect(summary.others).toEqual([])
 	})
 
+	it("dates a disc by its own files, or by its extras when it holds none", () => {
+		const { library, input } = classifyPaths([
+			{
+				name: "Movies",
+				paths: [
+					"Old Disc (1999)/Old Disc (1999)-trailer.mkv",
+					"Old Disc (1999)/VIDEO_TS/VTS_01_2.VOB",
+					"Old Disc (1999)/VIDEO_TS/VTS_01_1.VOB",
+					"Blu (2010)/BDMV/STREAM/00001.m2ts",
+					"Bare (2011)/VIDEO_TS/VIDEO_TS.IFO",
+					"Bare (2011)/Extras/Making of.mkv"
+				]
+			}
+		])
+
+		expect(library.movies.map(movie => [movie.title, movie.disc, movie.dateAdded])).toEqual([
+			["Old Disc", true, 2],
+			["Blu", true, 4],
+			["Bare", true, 6]
+		])
+		// The disc's files give the date without becoming videos of the library.
+		expect(library.videos.map(video => input.files[video.file]?.name)).toEqual(["Old Disc (1999)-trailer.mkv", "Making of.mkv"])
+	})
+
+	it("merges a disc and a playable copy to the earliest known date", () => {
+		const paths = ["Both (2001)/Both (2001).mkv"]
+		const added = (disc: readonly string[]): number[] =>
+			classifyPaths([
+				{ name: "Disks", paths: ["Filler (1990).mkv", ...disc] },
+				{ name: "Files", paths }
+			]).library.movies.flatMap(movie => (movie.title === "Both" ? [movie.dateAdded] : []))
+
+		expect(added(["Both (2001)/VIDEO_TS/VTS_01_1.VOB"])).toEqual([2])
+	})
+
+	it("ignores a missing date when it merges copies of one movie", () => {
+		const input = fixtureInput([
+			{ name: "A", paths: ["Both (2001)/Both (2001).mkv"] },
+			{ name: "B", paths: ["Both (2001)/Both (2001).mkv"] },
+			{ name: "C", paths: ["Both (2001)/Both (2001).mkv"] }
+		])
+		const dated = (dates: readonly number[]): number[] =>
+			classifyVideoLibrary({
+				...input,
+				files: input.files.map((file, index) => ({ ...file, dateAdded: dates[index] }))
+			}).movies.map(movie => movie.dateAdded)
+
+		expect(dated([0, 7, 5])).toEqual([5])
+		expect(dated([7, 0, 9])).toEqual([7])
+	})
+
 	it("keeps acronyms, unicode and edge-case titles intact", () => {
 		const { summary } = classifyPaths([
 			{
@@ -616,6 +667,353 @@ describe("series", () => {
 		])
 
 		expect(summary.series.map(series => `${series.title} (${series.year})`)).toEqual(["Marvel's Agents of S.H.I.E.L.D. (2013)"])
+	})
+})
+
+describe("release directories holding one episode each", () => {
+	const episodes = (dir: string, count = 2): string[] =>
+		Array.from({ length: count }, (_, index) => {
+			const name = `Show.S01E0${String(index + 1)}.720p.WEB-GRP`
+
+			return `${dir}${name}/${name}.mkv`
+		})
+
+	it.each<[string, "auto" | "shows", string]>([
+		["in a release-named season directory", "auto", "Show.S01.720p.WEB-GRP/"],
+		["in the show's directory", "auto", "Show/"],
+		["directly in the root", "auto", ""],
+		["directly in a shows root", "shows", ""]
+	])("form one series %s", (_, type, dir) => {
+		const { library, summary } = classifyPaths([{ name: "TV", type, paths: episodes(dir) }])
+		const [first, second] = episodes(dir)
+
+		expect(summary).toEqual({
+			movies: [],
+			series: [
+				{
+					title: "Show",
+					year: 0,
+					seasons: { 1: [`E1  = TV/${first ?? ""}`, `E2  = TV/${second ?? ""}`] },
+					extras: []
+				}
+			],
+			others: []
+		})
+		expect(library.series[0]?.id).toBe(`series-TV/${dir}Show.S01E01.720p.WEB-GRP`)
+		// An episode's own directory is no season directory.
+		expect(library.series[0]?.seasons.map(season => season.dirUuid)).toEqual([""])
+	})
+
+	it("take their identity from the lowest episode, whatever the listing's order", () => {
+		const paths = [
+			"Show.S02E01.720p-GRP/Show.S02E01.720p-GRP.mkv",
+			"show.S01E02.720p-GRP/Show.S01E02.720p-GRP.mkv",
+			"Show.S01E02.1080p-GRP/Show.S01E02.1080p-GRP.mkv",
+			"Show.S01E03.720p-GRP/Show.S01E03.720p-GRP.mkv"
+		]
+
+		for (const listed of [paths, [...paths].reverse()]) {
+			const { library } = classifyPaths([{ name: "TV", paths: listed }])
+
+			expect(library.series.map(series => [series.id, series.title])).toEqual([["series-TV/Show.S01E02.1080p-GRP", "Show"]])
+		}
+	})
+
+	it("join the season packs of their show, which keep giving the series its id", () => {
+		const paths = [
+			"Show.S01E01.720p-GRP/Show.S01E01.720p-GRP.mkv",
+			"Show.S02.720p-GRP/Show.S02E01.mkv",
+			"Show.S02.720p-GRP/Show.S02E02.mkv"
+		]
+
+		for (const listed of [paths, [...paths].reverse()]) {
+			const { library, summary } = classifyPaths([{ name: "TV", paths: listed }])
+
+			expect(summary.series.map(series => [series.title, Object.keys(series.seasons)])).toEqual([["Show", ["1", "2"]]])
+			expect(library.series[0]?.id).toBe("TV/Show.S02.720p-GRP")
+		}
+	})
+
+	it("join the series their parent's own episode files form", () => {
+		const { library, summary } = classifyPaths([
+			{
+				name: "Media",
+				paths: [
+					"Downloads/Show.S01E03.mkv",
+					"Downloads/Show.S01E04.mkv",
+					"Downloads/Heat (1995).mkv",
+					...episodes("Downloads/"),
+					"Downloads/Other.S01E01-GRP/Other.S01E01-GRP.mkv"
+				]
+			}
+		])
+
+		expect(summary.series.map(series => [series.title, series.seasons[1]?.length])).toEqual([
+			["Show", 4],
+			["Other", 1]
+		])
+		expect(library.series[0]?.id).toBe("Media/Downloads")
+		expect(summary.movies.map(movie => movie.title)).toEqual(["Heat"])
+	})
+
+	it("keep shows of different years apart, by their own or their parent's name", () => {
+		const { summary } = classifyPaths([
+			{
+				name: "TV",
+				paths: [
+					"Show.1978.S01E01-GRP/Show.1978.S01E01-GRP.mkv",
+					"Show.1978.S01E02-GRP/Show.1978.S01E02-GRP.mkv",
+					"Show.2004.S01E01-GRP/Show.2004.S01E01-GRP.mkv",
+					...episodes("Show (2010)/"),
+					...episodes("Show (2020)/")
+				]
+			}
+		])
+
+		expect(summary.series.map(series => [series.title, series.year, series.seasons[1]?.length])).toEqual([
+			["Show", 1978, 2],
+			["Show", 2004, 1],
+			["Show", 2010, 2],
+			["Show", 2020, 2]
+		])
+	})
+
+	it("keep their subtitles, nfo, artwork, extras and versions", () => {
+		const { library, input, summary } = classifyPaths([
+			{
+				name: "TV",
+				paths: [
+					"Show.S01E02-GRP/Show.S01E02-GRP.mkv",
+					"Show.S01E02-GRP/poster.jpg",
+					"Show.S01E01-GRP/grp-show.s01e01.mkv",
+					"Show.S01E01-GRP/grp-show.s01e01.nfo",
+					"Show.S01E01-GRP/poster.jpg",
+					"Show.S01E01-GRP/Show.S01E01-trailer.mkv",
+					"Show.S01E01-GRP/Subs/2_English.srt",
+					"Show.S01E01-GRP/Sample/show-sample.mkv",
+					"Show.S01E01.1080p-GRP/Show.S01E01.1080p-GRP.mkv",
+					"Show.S01E01.1080p-GRP/Show.S01E01.1080p-GRP.mp4"
+				]
+			}
+		])
+		const path = (file: number): string => (file === NO_FILE ? "-" : (input.files[file]?.uuid ?? "?"))
+		const series = library.series[0]
+		const videos = series?.seasons[0]?.episodes[0]?.versions.map(version => library.videos[version.parts[0] ?? -1]) ?? []
+
+		expect(library.series).toHaveLength(1)
+		expect(summary.movies).toEqual([])
+		expect(series?.seasons[0]?.episodes.map(episode => [episode.episode, episode.versions.length])).toEqual([
+			[1, 3],
+			[2, 1]
+		])
+		expect(videos.map(video => [path(video?.file ?? NO_FILE), path(video?.nfo ?? NO_FILE), video?.subtitles.length])).toEqual([
+			["TV/Show.S01E01.1080p-GRP/Show.S01E01.1080p-GRP.mkv", "-", 0],
+			["TV/Show.S01E01.1080p-GRP/Show.S01E01.1080p-GRP.mp4", "-", 0],
+			["TV/Show.S01E01-GRP/grp-show.s01e01.mkv", "TV/Show.S01E01-GRP/grp-show.s01e01.nfo", 1]
+		])
+		expect(path(series?.art.poster ?? NO_FILE)).toBe("TV/Show.S01E01-GRP/poster.jpg")
+		expect(summary.series[0]?.extras).toEqual(["trailer: TV/Show.S01E01-GRP/Show.S01E01-trailer.mkv"])
+	})
+
+	it("give their season artwork, that of the directory naming the series first", () => {
+		const paths = [
+			"Show.S01E02-GRP/Show.S01E02-GRP.mkv",
+			"Show.S01E02-GRP/season01-poster.jpg",
+			"Show.S01E02-GRP/season02-poster.jpg",
+			"Show.S02E01-GRP/Show.S02E01-GRP.mkv",
+			"Show.S01E01-GRP/Show.S01E01-GRP.mkv",
+			"Show.S01E01-GRP/season01-poster.jpg"
+		]
+
+		for (const listed of [paths, [...paths].reverse()]) {
+			const { library, input } = classifyPaths([{ name: "TV", paths: listed }])
+
+			expect(library.series[0]?.seasons.map(season => input.files[season.art.poster]?.uuid)).toEqual([
+				"TV/Show.S01E01-GRP/season01-poster.jpg",
+				"TV/Show.S01E02-GRP/season02-poster.jpg"
+			])
+		}
+	})
+
+	it("count only without other titles below them, and never as a library's root", () => {
+		const read = (name: string, paths: readonly string[]) => {
+			const { movies, series } = classifyPaths([{ name, paths }]).summary
+
+			return { movies: movies.map(movie => movie.title), series: series.map(entry => [entry.title, entry.seasons[1]?.length]) }
+		}
+		const file = "Show.S01E01.1080p-GRP.mkv"
+		const heat = "Heat (1995)/Heat (1995).mkv"
+
+		expect(read("TV", [`Show.S01E01.1080p-GRP/${file}`, `Show.S01E01.1080p-GRP/${heat}`])).toEqual({
+			movies: ["Heat"],
+			series: [["Show S01E01", 1]]
+		})
+		expect(read("TV", [`Show.S01E01.1080p-GRP/${file}`, "Show.S01E01.1080p-GRP/Other.S01E01-GRP/Other.S01E01.mkv"]).series).toEqual([
+			["Show S01E01", 1],
+			["Other", 1]
+		])
+		expect(read("Show.S01E01.1080p-GRP", [file, heat])).toEqual({ movies: ["Heat"], series: [["Show S01E01", 1]] })
+	})
+
+	it("count only with a show name before the marker and that very episode inside", () => {
+		const { summary } = classifyPaths([
+			{
+				name: "Media",
+				paths: ["S01E01/Alpha (2010).mkv", "Show.S01E01-GRP/Beta (2011).mkv", "Show.S01E02-GRP/Show.S01E05.mkv"]
+			}
+		])
+
+		expect(summary.series).toEqual([])
+		expect(summary.movies.map(movie => movie.year)).toEqual([2010, 2011, 0])
+	})
+})
+
+describe("a flat show directory", () => {
+	const files = [
+		"Fargo/Fargo.S01E01.mkv",
+		"Fargo/Fargo.S01E02.mkv",
+		"Fargo/Fargo.S01E02-trailer.mkv",
+		"Fargo/Fargo.S01E03-trailer.mkv",
+		"Fargo/Fargo-trailer.mkv",
+		"Fargo/Fargo-clip.mkv",
+		"Fargo/trailer.mkv",
+		"Fargo/poster.jpg",
+		"Fargo/fanart.jpg",
+		"Fargo/season01-poster.jpg"
+	]
+
+	it("gives the same episodes, extras and artwork as one with a tvshow.nfo", () => {
+		const read = (paths: readonly string[]) => {
+			const { library, input, summary } = classifyPaths([{ name: "TV", paths }])
+			const name = (file: number | undefined): string => input.files[file ?? NO_FILE]?.name ?? "-"
+			const series = library.series[0]
+
+			return {
+				summary,
+				art: [name(series?.art.poster), name(series?.art.backdrop), name(series?.seasons[0]?.art.poster)]
+			}
+		}
+		const flat = read(files)
+
+		expect(flat).toEqual(read([...files, "Fargo/tvshow.nfo"]))
+		expect(flat.art).toEqual(["poster.jpg", "fanart.jpg", "season01-poster.jpg"])
+		expect(flat.summary.others).toEqual([])
+		expect(flat.summary.series).toEqual([
+			{
+				title: "Fargo",
+				year: 0,
+				seasons: { 1: ["E1  = TV/Fargo/Fargo.S01E01.mkv", "E2  = TV/Fargo/Fargo.S01E02.mkv"] },
+				extras: [
+					"trailer: TV/Fargo/Fargo.S01E02-trailer.mkv",
+					"trailer: TV/Fargo/Fargo.S01E03-trailer.mkv",
+					"trailer: TV/Fargo/Fargo-trailer.mkv",
+					"trailer: TV/Fargo/trailer.mkv",
+					"clip: TV/Fargo/Fargo-clip.mkv"
+				]
+			}
+		])
+	})
+
+	it("still recognises one episode by its trailer, and no series by trailers alone", () => {
+		const { summary } = classifyPaths([
+			{
+				name: "Media",
+				paths: [
+					"Downloads/Fargo.S01E01.mkv",
+					"Downloads/Fargo.S01E01-trailer.mkv",
+					"Trailers only/Lost.S01E01-trailer.mkv",
+					"Trailers only/Lost.S01E02-trailer.mkv"
+				]
+			}
+		])
+
+		expect(summary).toEqual({
+			movies: [],
+			series: [
+				{
+					title: "Fargo",
+					year: 0,
+					seasons: { 1: ["E1  = Media/Downloads/Fargo.S01E01.mkv"] },
+					extras: ["trailer: Media/Downloads/Fargo.S01E01-trailer.mkv"]
+				}
+			],
+			others: []
+		})
+	})
+
+	it.each([
+		["a movie beside the episodes", "Downloads/Heat (1995).mkv"],
+		["a movie directory", "Downloads/Heat (1995)/Heat (1995).mkv"],
+		["a disc", "Downloads/VIDEO_TS/VTS_01_1.VOB"]
+	])("lends no artwork to its series next to %s", (_, other) => {
+		const { library } = classifyPaths([
+			{ name: "Media", paths: ["Downloads/Fargo.S01E01.mkv", "Downloads/Fargo.S01E02.mkv", "Downloads/poster.jpg", other] }
+		])
+
+		expect(library.series.map(series => [series.title, series.art.poster])).toEqual([["Fargo", NO_FILE]])
+	})
+
+	it.each<[string, string, string[], string[]]>([
+		["a general directory", "Downloads/", ["Downloads/Heat (1995)/Heat (1995).mkv"], ["clip: Media/Downloads/Fargo (2014)-clip.mp4"]],
+		["the library root", "", [], ["clip: Media/Fargo (2014)-clip.mp4"]]
+	])("takes only extras of its own name in %s", (_, dir, others, extras) => {
+		const { library, summary } = classifyPaths([
+			{
+				name: "Media",
+				paths: [
+					...[
+						"Fargo.S01E01.mkv",
+						"Fargo.S01E02.mkv",
+						"Fargo (2014)-clip.mp4",
+						"Holiday 2023-clip.mp4",
+						"beach-short.mp4",
+						"Lost-trailer.mkv",
+						"Fargo Rock City-trailer.mkv",
+						"trailer.mkv",
+						"poster.jpg"
+					].map(name => `${dir}${name}`),
+					...others
+				]
+			}
+		])
+
+		expect(summary.series.map(series => [series.title, series.extras])).toEqual([["Fargo", extras]])
+		expect(library.series[0]?.art.poster).toBe(NO_FILE)
+		// Named after something else, these stay titles of their own.
+		expect(summary.movies.map(movie => movie.title)).toContain("Holiday")
+		expect(summary.others).toEqual([`Media/${dir}beach-short.mp4`])
+		expect(JSON.stringify(summary)).not.toMatch(/Lost-trailer|Rock City/u)
+	})
+
+	it("takes a bare trailer and the artwork of a general directory that holds nothing else", () => {
+		const { library, input, summary } = classifyPaths([
+			{
+				name: "Media",
+				paths: ["Fargo.S01E01.mkv", "Fargo.S01E02.mkv", "Fargo-trailer.mkv", "trailer.mkv", "poster.jpg"].map(
+					name => `Downloads/${name}`
+				)
+			}
+		])
+
+		expect(summary.series[0]?.extras).toEqual(["trailer: Media/Downloads/Fargo-trailer.mkv", "trailer: Media/Downloads/trailer.mkv"])
+		expect(input.files[library.series[0]?.art.poster ?? NO_FILE]?.name).toBe("poster.jpg")
+	})
+
+	it("keeps dropping unowned trailers where other titles live", () => {
+		const { summary } = classifyPaths([
+			{
+				name: "Media",
+				paths: [
+					"Downloads/Fargo.S01E01.mkv",
+					"Downloads/Fargo.S01E02.mkv",
+					"Downloads/Heat (1995).mkv",
+					"Downloads/Lost-trailer.mkv"
+				]
+			}
+		])
+
+		expect(summary.series[0]?.extras).toEqual([])
+		expect(summary.movies[0]?.extras).toEqual([])
 	})
 })
 
@@ -959,6 +1357,102 @@ describe("sidecars", () => {
 		])
 	})
 
+	it.each([
+		[".mkv", ".avi"],
+		[".avi", ".mkv"]
+	])("attach to every video of one name (%s listed first)", (first, second) => {
+		const sidecars = (stem: string): string[] => [
+			`${stem}${first}`,
+			`${stem}${second}`,
+			`${stem}.nfo`,
+			`${stem}.edl`,
+			`${stem}.en.srt`,
+			`${stem}-thumb.jpg`
+		]
+		const { library, input } = classifyPaths([
+			{
+				name: "Media",
+				paths: [
+					...sidecars("Alien (1979)/Alien (1979)"),
+					"Alien (1979)/Subs/Alien (1979).de.srt",
+					"Alien (1979)/Subs/Alien (1979)/2_French.srt",
+					...sidecars("Show/Season 1/Show S01E01"),
+					"Show/Season 1/Show S01E02.mkv",
+					"Show/Season 1/Show S01E02.mp4",
+					"Show/Season 1/Show S01E02.jpg",
+					"Show/Season 1/Show S01E03.mkv",
+					"Show/Season 1/Show S01E03.mp4",
+					"Show/Season 1/metadata/Show S01E03.jpg"
+				]
+			}
+		])
+		const name = (file: number | undefined): string => input.files[file ?? NO_FILE]?.name ?? "-"
+		const read = (versions: readonly { parts: number[] }[] | undefined) =>
+			versions?.map(version => {
+				const video = library.videos[version.parts[0] ?? -1]
+
+				return [
+					video?.subtitles.map(subtitle => subtitle.language).join(),
+					name(video?.nfo),
+					name(video?.edl),
+					name(video?.thumb)
+				].join(" | ")
+			})
+		const episodes = library.series[0]?.seasons[0]?.episodes
+		const movie = "en,de,fr | Alien (1979).nfo | Alien (1979).edl | Alien (1979)-thumb.jpg"
+		const episode = "en | Show S01E01.nfo | Show S01E01.edl | Show S01E01-thumb.jpg"
+
+		expect(name(library.movies[0]?.nfo)).toBe("Alien (1979).nfo")
+		expect(read(library.movies[0]?.versions)).toEqual([movie, movie])
+		expect(read(episodes?.[0]?.versions)).toEqual([episode, episode])
+		expect(read(episodes?.[1]?.versions)).toEqual([" | - | - | Show S01E02.jpg", " | - | - | Show S01E02.jpg"])
+		expect(read(episodes?.[2]?.versions)).toEqual([" | - | - | Show S01E03.jpg", " | - | - | Show S01E03.jpg"])
+	})
+
+	it.each<[string, string[], string]>([
+		["a second main video and a trailer", ["Aliens (1986).mkv", "Alien (1979)-trailer.mp4"], "-"],
+		["the movie alone", [], "German.srt,2_English.srt"],
+		["its trailer", ["Alien (1979)-trailer.mp4"], "German.srt,2_English.srt"],
+		["a bare trailer", ["trailer.mp4"], "German.srt,2_English.srt"],
+		["a video whose suffix may be a title", ["Alien (1979)-clip.mp4"], "-"]
+	])("gives subtitles that name no video to the only main one, beside %s", (_, others, expected) => {
+		for (const videos of [
+			["Alien (1979).mkv", ...others],
+			[...others, "Alien (1979).mkv"]
+		]) {
+			const { library, input } = classifyPaths([
+				{ name: "Movies", paths: [...videos, "German.srt", "Subs/2_English.srt"].map(path => `Alien (1979)/${path}`) }
+			])
+			const subtitles = Object.fromEntries(
+				library.videos.map(video => [
+					input.files[video.file]?.name,
+					video.subtitles.map(subtitle => input.files[subtitle.file]?.name).join() || "-"
+				])
+			)
+
+			expect(subtitles).toEqual(Object.fromEntries(videos.map(video => [video, video === "Alien (1979).mkv" ? expected : "-"])))
+		}
+	})
+
+	it("counts an episode titled like an extra as a main video", () => {
+		const { library } = classifyPaths([
+			{
+				name: "TV",
+				paths: ["Show/Season 1/Show - S01E04 - Interview.mkv", "Show/Season 1/Show - S01E05.mkv", "Show/Season 1/English.srt"]
+			},
+			{
+				name: "Glued",
+				paths: ["Show/Season 1/Show S01E04-trailer.mkv", "Show/Season 1/Show S01E05.mkv", "Show/Season 1/English.srt"]
+			}
+		])
+
+		expect(
+			library.series.map(series =>
+				series.seasons[0]?.episodes.map(episode => library.videos[episode.versions[0]?.parts[0] ?? -1]?.subtitles.length)
+			)
+		).toEqual([[0, 0], [1]])
+	})
+
 	it("treats a poster or nfo beside a loose file as a movie marker", () => {
 		const { summary } = classifyPaths([
 			{
@@ -1212,5 +1706,30 @@ describe("tie order", () => {
 			"featurette: TV/Show (2015)/Featurettes/Interview.mkv",
 			"featurette: TV/Show (2015)/Featurettes/interview.mp4"
 		])
+	})
+
+	it("picks the same first version of videos that differ only in their extension", () => {
+		const read = (paths: readonly string[]) => {
+			const { library, summary } = classifyPaths([{ name: "Media", paths }])
+
+			return {
+				ids: library.movies.map(movie => movie.id),
+				versions: summary.movies.map(movie => movie.versions),
+				episodes: summary.series[0]?.seasons[1]
+			}
+		}
+		const paths = [
+			"Mixed/Heat (1995).mkv",
+			"Mixed/Heat (1995).avi",
+			"Mixed/Ronin (1998).mkv",
+			"Show/Season 1/Show S01E01.mkv",
+			"Show/Season 1/Show S01E01.avi"
+		]
+		const forward = read(paths)
+
+		expect(forward.ids).toEqual(["Media/Mixed/Heat (1995).avi", "Media/Mixed/Ronin (1998).mkv"])
+		expect(forward.versions[0]).toEqual(["Media/Mixed/Heat (1995).avi", "Media/Mixed/Heat (1995).mkv"])
+		expect(forward.episodes).toEqual(["E1  = Media/Show/Season 1/Show S01E01.avi | Media/Show/Season 1/Show S01E01.mkv"])
+		expect(read([paths[1], paths[0], paths[2], paths[4], paths[3]].filter(path => path !== undefined))).toEqual(forward)
 	})
 })

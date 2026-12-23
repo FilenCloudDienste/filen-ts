@@ -206,6 +206,14 @@ describe("parseEpisode outside a series", () => {
 		["Show.S01E02-1080p", 1, 2, 2],
 		["Show.S01E02-720p", 1, 2, 2],
 		["Show.S01E02-480i", 1, 2, 2],
+		["Show.S01E02-4K", 1, 2, 2],
+		["Show S01E02-8k.WEB-DL", 1, 2, 2],
+		["Show.S01E05-10bit", 1, 5, 5],
+		["Show.S01E05-10-bit", 1, 5, 5],
+		["Show.S01E02-3D", 1, 2, 2],
+		["Show.S01E02-03-4K", 1, 2, 3],
+		["Show.S01E02-04END", 1, 2, 4],
+		["Show.S01E01-02b", 1, 1, 2],
 		["Show.S01E05-E03", 1, 5, 5],
 		["Show.S01E02-2019", 1, 2, 2],
 		["Show.S01E02.2019", 1, 2, 2],
@@ -231,13 +239,16 @@ describe("parseEpisode outside a series", () => {
 		["Show 1x02x03", 1, 2, 3],
 		["Show 1x02-03", 1, 2, 3],
 		["Show 1x02 720p", 1, 2, 2],
+		["Show 1x02-4K", 1, 2, 2],
+		["Show 1x05-10bit", 1, 5, 5],
 		["Show - 2x05 - Title", 2, 5, 5],
 		["Show 0x01", 0, 1, 1],
 		["Show Season 1 Episode 2", 1, 2, 2],
 		["Show Season 2 Ep 5", 2, 5, 5],
 		["Show season.3.episode.4", 3, 4, 4],
 		["Show Season 1, Episode 2", 1, 2, 2],
-		["Show Season 1 Episode 2-3", 1, 2, 3]
+		["Show Season 1 Episode 2-3", 1, 2, 3],
+		["Show Season 1 Episode 2-4K", 1, 2, 2]
 	])("%s → S%iE%i-%i", (stem, season, episode, episodeEnd) => {
 		expect(parseEpisode(stem, false)).toMatchObject({
 			season,
@@ -273,6 +284,10 @@ describe("parseEpisode outside a series", () => {
 		expect(match?.end).toBe(16)
 		expect(parseEpisode("Show 1x02", false)?.explicit).toBe(false)
 	})
+
+	it("leaves a quality tag after the marker out of its span", () => {
+		expect(parseEpisode("Show S01E02-4K", false)?.end).toBe("Show S01E02".length)
+	})
 })
 
 describe("parseEpisode inside a series", () => {
@@ -297,7 +312,36 @@ describe("parseEpisode inside a series", () => {
 		["One Piece - 1100", -1, 1100, 0],
 		["Show S01E05", 1, 5, 0],
 		["Show Season 2 Episode 5", 2, 5, 0],
-		["Show 3x04", 3, 4, 0]
+		["Show 3x04", 3, 4, 0],
+		["Show 03 1080p H.264", -1, 3, 0],
+		["Show 03 1080p H 264", -1, 3, 0],
+		["Show.03.1080p.WEB-DL.H.264", -1, 3, 0],
+		["Show.03.1080p.AMZN.WEB-DL.DDP5.1.H.264", -1, 3, 0],
+		["Show 03 1080p AAC2.0", -1, 3, 0],
+		["Show 03 1080p DTS 5.1", -1, 3, 0],
+		["Show 03 1080p DTS-HD MA 5.1", -1, 3, 0],
+		["Show 03 5.1 H.264", -1, 3, 0],
+		["Show 03 FLAC 2.0", -1, 3, 0],
+		["Show 03 [BD] 1080p H.264", -1, 3, 0],
+		["Show 1080p 05", -1, 5, 0],
+		["Show 2 1080p 05", -1, 5, 0],
+		["Show DVDRip 05", -1, 5, 0],
+		["Show HDTV 12 H.264", -1, 12, 0],
+		["Show 2.1", -1, 1, 0],
+		["Show HDTV 1.05", -1, 5, 0],
+		["Show HDTV 2.1", -1, 1, 0],
+		["Show 03 1080p DDPA5.1 H.264", -1, 3, 0],
+		["Show 03 DDPA5.1", -1, 3, 0],
+		["Show 03 1080p EAC3 JOC 5.1", -1, 3, 0],
+		["Show 03 1080p Dolby Digital Plus 5.1", -1, 3, 0],
+		["Show 03 2160p TrueHD Atmos 7.1.4", -1, 3, 0],
+		["Show 03 4K 60 H.264", -1, 3, 0],
+		["Show 60 H.264", -1, 60, 0],
+		["Show 720 1080p H.264", -1, 720, 0],
+		["Show (1998) 03 1080p H.264", -1, 3, 0],
+		["Show 2 HDTV 12 H.264", -1, 12, 0],
+		["Show 1998 03 1080p H.264", -1, 3, 0],
+		["Show.2005.01.1080p.WEB-DL.H.264", -1, 1, 0]
 	])("%s → season %i episode %i date %i", (stem, season, episode, date) => {
 		expect(parseEpisode(stem, true)).toMatchObject({
 			season,
@@ -306,8 +350,90 @@ describe("parseEpisode inside a series", () => {
 		})
 	})
 
-	it.each(["Show - 2019", "Show 1080p", "Pilot", "Show 2020-13-45 Extended"])("%s → no episode", stem => {
+	it.each([
+		"Show - 2019",
+		"Show 1080p",
+		"Pilot",
+		"Show 2020-13-45 Extended",
+		"Pilot H.264",
+		"Pilot 1080p H.265",
+		"Pilot DD5.1",
+		"Pilot DD 5.1",
+		"Pilot DD+ 5.1",
+		"Pilot FLAC 2.0",
+		"Pilot Opus 5.1",
+		"Pilot AAC5.1",
+		"Pilot DTS-HD MA 5.1",
+		"Pilot TrueHD Atmos 7.1",
+		"Pilot 5.1 x264",
+		"Pilot DVD Remux MPEG-2 DD 5.1",
+		"Pilot BluRay Remux VC-1 DTS-HD MA 5.1",
+		"Show 01 Pilot 1080p H.264",
+		"Pilot DDPA5.1",
+		"Pilot 1080p DDPA5.1",
+		"Pilot DTS-HD HR 5.1",
+		"Pilot 1080p EAC3 JOC 5.1",
+		"Pilot Dolby Digital 5.1",
+		"Pilot 1080p English 5.1",
+		"Pilot 1080p OGG 2.0",
+		"Pilot Atmos 7.1.4",
+		"Pilot 7.1.4 Atmos",
+		"News 12.03.24 1080p H.264",
+		"News 12. 03. 24 1080p H.264",
+		"News 24.03.12 720p HDTV H.264",
+		"News 24.5.1 1080p H.264",
+		"News 24 5 1 1080p H.264",
+		"News 12 March 24 1080p H.264",
+		"Pilot 720 H.264",
+		"Pilot 4K 60 H.264",
+		"Pilot 4K 23.976 H.264",
+		"Show Season 2 1080p H.264",
+		"Pilot Part 1 1080p H.264",
+		"Pilot Teil 1 1080p H.264",
+		"Pilot Vol 1 1080p H.264",
+		"Show Movie 2 1080p H.264",
+		"Show OVA 1 1080p DTS 5.1",
+		"Show 1 of 3 1080p H.264",
+		"Show Part 1 of 3 720p HDTV H.264",
+		"Show 2 1080p 1 of 3 H.264",
+		// Without a number at the end there is none in front of the tags either.
+		"Show 03 1080p",
+		"Show 03 1080p x264-GRP",
+		"Show.03.1080p.WEB-DL.H.264-GRP",
+		"Show 03 4K 60 HEVC",
+		"Show 720 1080p",
+		"Show 1 of 3 1080p",
+		"Show Part 1 of 3 720p HDTV x264",
+		"News 12 March 24 1080p"
+	])("%s → no episode", stem => {
 		expect(parseEpisode(stem, true)).toBeNull()
+	})
+
+	it("reports the span of a loose number in the unmasked stem", () => {
+		const late = parseEpisode("Show DTS 5.1 05", true)
+
+		expect([late?.start, late?.end]).toEqual([13, 15])
+		expect(parseEpisode("Show.03.1080p.WEB-DL.H.264", true)?.start).toBe(5)
+	})
+
+	it("stays linear on long separator runs and repeated tags", () => {
+		const names = [
+			`Show DTS${" ".repeat(50_000)}x`,
+			`Show ${"5.1 ".repeat(20_000)}x`,
+			`Show ${"DTS 5.1 ".repeat(20_000)}x`,
+			`Show 1080p ${"1 ".repeat(50_000)}x`,
+			`Show 1${" ".repeat(50_000)}x 1080p`,
+			`Show ${"1 ".repeat(50_000)}x 3 1080p H.264`,
+			`Show ${"part ".repeat(20_000)}x 3 1080p H.264`,
+			`Show 3 ${"1080p ".repeat(20_000)}H.264`
+		]
+		const startedAt = performance.now()
+
+		for (const name of names) {
+			parseEpisode(name, true)
+		}
+
+		expect(performance.now() - startedAt).toBeLessThan(1000)
 	})
 })
 

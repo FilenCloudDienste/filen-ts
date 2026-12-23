@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import { NO_FILE, type VideoLibrary, type VideoProbe } from "@filen/shared/videos"
 import type { TFunction } from "i18next"
 
@@ -34,6 +34,10 @@ function track(id: string, lang: string): PlayerSubtitleTrack {
 	return { id, lang, title: "", forced: false, hi: false, isDefault: false, external: true, file: null, format: "srt", unavailable: null }
 }
 
+afterEach(() => {
+	vi.unstubAllGlobals()
+})
+
 describe("title page", () => {
 	it("starts on the audio track the player would: a natively playable track over a default one needing conversion", () => {
 		const probe = { audio: [audio("ac3", "eng", true), audio("aac", "eng", false)] }
@@ -46,6 +50,57 @@ describe("title page", () => {
 				userLanguages: ["en"]
 			})
 		).toBe(1)
+	})
+
+	it.each([null, "en"])(
+		"starts on the film's audio, not on a commentary this browser plays without converting (remembered %s)",
+		rememberedLang => {
+			const base = { rememberedLang, userLanguages: ["en"] }
+			const commentary = { ...audio("aac", "eng", false), commentary: true }
+
+			vi.stubGlobal("AudioEncoder", vi.fn())
+
+			for (const codec of ["ac3", "eac3", "dts"]) {
+				expect(defaultAudioIndex({ ...base, probe: { audio: [audio(codec, "eng", true), commentary] } })).toBe(0)
+			}
+
+			// TrueHD has no decoder here: its AC-3 copy, else the commentary, rather than silence.
+			expect(
+				defaultAudioIndex({ ...base, probe: { audio: [audio("truehd", "eng", true), audio("ac3", "eng", false), commentary] } })
+			).toBe(1)
+			expect(defaultAudioIndex({ ...base, probe: { audio: [audio("truehd", "eng", true), commentary] } })).toBe(1)
+		}
+	)
+
+	it("starts on the commentary where the film's audio would be silent: a browser without audio encoders", () => {
+		const base = { rememberedLang: null, userLanguages: ["en"] }
+		const commentary = { ...audio("aac", "eng", false), commentary: true }
+		const ac3 = { ...audio("ac3", "eng", true), codecString: "ac-3" }
+
+		vi.stubGlobal("AudioEncoder", undefined)
+		expect(defaultAudioIndex({ ...base, probe: { audio: [audio("dts", "eng", true), commentary] } })).toBe(1)
+		expect(defaultAudioIndex({ ...base, probe: { audio: [ac3, commentary] } })).toBe(1)
+
+		// Safari takes AC-3 without converting it.
+		vi.stubGlobal("ManagedMediaSource", { isTypeSupported: (type: string) => type === 'audio/mp4; codecs="ac-3"' })
+		expect(defaultAudioIndex({ ...base, probe: { audio: [ac3, commentary] } })).toBe(0)
+		expect(defaultAudioIndex({ ...base, probe: { audio: [audio("dts", "eng", true), commentary] } })).toBe(1)
+	})
+
+	it("starts on a track the browser plays as it is though nothing here decodes it (ALAC in Safari)", () => {
+		const base = { rememberedLang: null, userLanguages: ["en"] }
+		const probe = {
+			audio: [
+				{ ...audio("alac", "eng", true), codecString: "alac" },
+				{ ...audio("aac", "eng", false), commentary: true }
+			]
+		}
+
+		vi.stubGlobal("AudioEncoder", vi.fn())
+		expect(defaultAudioIndex({ ...base, probe })).toBe(1)
+
+		vi.stubGlobal("MediaSource", { isTypeSupported: (type: string) => type === 'audio/mp4; codecs="alac"' })
+		expect(defaultAudioIndex({ ...base, probe })).toBe(0)
 	})
 
 	it("falls back to Smart for a subtitle id the item doesn't have", () => {

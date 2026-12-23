@@ -212,6 +212,11 @@ export function draftErrors(subject: CorrectionSubject, draft: CorrectionDraft):
 	return errors
 }
 
+// The id of the series an item made an episode of no existing one starts.
+export function newSeriesIdOf(subject: CorrectionSubject): string {
+	return newSeriesId(subject.key.slice(2))
+}
+
 // Where the page goes after a save: the title the subject is shown as now (null to stay).
 export function destinationOf(subject: CorrectionSubject, draft: CorrectionDraft): string | null {
 	if (subject.original.kind === "series") {
@@ -219,11 +224,11 @@ export function destinationOf(subject: CorrectionSubject, draft: CorrectionDraft
 	}
 
 	if (draft.kind === "episode") {
-		return draft.series === NEW_SERIES ? newSeriesId(subject.key.slice(2)) : draft.series.slice(2)
+		return draft.series === NEW_SERIES ? newSeriesIdOf(subject) : draft.series.slice(2)
 	}
 
-	// A movie's or other video's id is its key's.
-	return subject.key.slice(2)
+	// A movie's or other video's id is its key's, unless that is an older file's.
+	return subject.original.id ?? subject.key.slice(2)
 }
 
 type Fields = Record<string, unknown>
@@ -322,9 +327,34 @@ export function sameOverride(a: Readonly<Fields> | null, b: Readonly<Fields> | n
 
 export type ConfigEdit = (doc: LibraryConfigDoc, stamp: Stamp) => LibraryConfigDoc
 
-// Sets (or, with null, removes) the correction under `key`.
-export function correctionEdit(key: string, override: Readonly<Fields> | null): ConfigEdit {
-	return (doc, stamp) => withLibraryOverride({ doc, key, override, stamp, at: Date.now() })
+// Sets (or, with null, removes) an item's correction. A removal takes the ones stored under its other files too: the
+// next of them would apply instead.
+export function withCorrection({
+	doc,
+	subject,
+	override,
+	stamp
+}: {
+	doc: LibraryConfigDoc
+	subject: { key: string; original?: Pick<CorrectionOriginal, "otherKeys"> }
+	override: Readonly<Fields> | null
+	stamp: Stamp
+}): LibraryConfigDoc {
+	let next = withLibraryOverride({ doc, key: subject.key, override, stamp, at: Date.now() })
+
+	if (override === null) {
+		for (const key of subject.original?.otherKeys ?? []) {
+			if (rawLibraryOverride(next, key) !== null) {
+				next = withLibraryOverride({ doc: next, key, override: null, stamp, at: Date.now() })
+			}
+		}
+	}
+
+	return next
+}
+
+export function saveEdit(subject: CorrectionSubject, override: Readonly<Fields> | null): ConfigEdit {
+	return (doc, stamp) => withCorrection({ doc, subject, override, stamp })
 }
 
 function changeOverride(doc: LibraryConfigDoc, key: string, change: (current: Fields) => Fields): Fields | null {
@@ -372,19 +402,20 @@ export function hideManyEdit(keys: readonly string[], hidden: boolean): ConfigEd
 	}
 }
 
-// Shows a hidden title again, whichever of its keys (`s:` or `d:` + its id) holds the hiding.
-export function unhideEdit(titleId: string): ConfigEdit {
+// Shows a hidden title again, whichever of its keys holds the hiding: `s:` or `d:` + its id, or the one its correction
+// is stored under (its `subject`, when known).
+export function unhideEdit(titleId: string, subject?: Pick<CorrectionSubject, "key" | "original">): ConfigEdit {
 	return (doc, stamp) => {
+		const ownKeys = [episodeOverrideKey(titleId), seriesOverrideKey(titleId)]
 		let next = doc
 
-		for (const key of [episodeOverrideKey(titleId), seriesOverrideKey(titleId)]) {
+		for (const key of new Set(subject === undefined ? ownKeys : [subject.key, ...ownKeys])) {
 			if (activeLibraryOverrides(next)[key]?.hidden === true) {
-				next = withLibraryOverride({
+				next = withCorrection({
 					doc: next,
-					key,
+					subject: key === subject?.key ? subject : { key },
 					override: changeOverride(next, key, current => without(current, "hidden")),
-					stamp,
-					at: Date.now()
+					stamp
 				})
 			}
 		}
@@ -449,7 +480,7 @@ export function canSplit({ doc, subject }: { doc: LibraryConfigDoc | undefined; 
 // Reset: the item's correction goes, and for a series a split stored for its title too.
 export function resetEdit(subject: CorrectionSubject): ConfigEdit {
 	return (doc, stamp) => {
-		let next = withLibraryOverride({ doc, key: subject.key, override: null, stamp, at: Date.now() })
+		let next = withCorrection({ doc, subject, override: null, stamp })
 
 		if (subject.mergeKey.length > 0 && rawLibraryOverride(next, splitOverrideKey(subject.mergeKey)) !== null) {
 			next = withLibraryOverride({ doc: next, key: splitOverrideKey(subject.mergeKey), override: null, stamp, at: Date.now() })

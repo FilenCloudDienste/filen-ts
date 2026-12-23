@@ -225,6 +225,33 @@ describe("card state", () => {
 		})
 	})
 
+	it("plays the movie version its bar is of from that point, else the first one", () => {
+		const first = movieItem("heat", { label: "1080p" })
+		const second = movieItem("heat", { stableUuid: "heat-v2", uuid: "heat-u2", label: "720p" })
+		const card = (records: ReturnType<typeof progress>[]) =>
+			titleCard({ data: watchData({ items: [first, second], records }), title: title("heat"), shape: "poster" })
+
+		expect(card([])).toMatchObject({ play: first.stableUuid, resumeSec: 0, progress: null })
+		expect(card([progress(second, { pos: 2400, dur: 6000, at: NOW })])).toMatchObject({
+			play: second.stableUuid,
+			resumeSec: 2400,
+			progress: 0.4
+		})
+		expect(
+			card([progress(first, { pos: 600, dur: 6000, at: NOW - DAY }), progress(second, { pos: 2400, dur: 6000, at: NOW })])
+		).toMatchObject({ play: second.stableUuid, resumeSec: 2400, progress: 0.4 })
+		expect(card([progress(first, { pos: 600, dur: 6000, at: NOW - DAY }), watched(second, NOW)])).toMatchObject({
+			play: first.stableUuid,
+			resumeSec: 0,
+			progress: null
+		})
+
+		// Marking a title watched writes every version, one after the other.
+		for (const gap of [0, 1]) {
+			expect(card([watched(first, NOW), watched(second, NOW + gap)])).toMatchObject({ play: first.stableUuid, resumeSec: 0 })
+		}
+	})
+
 	it("names the card with its title, year, progress, badge and playability", () => {
 		const t = i18n.getFixedT<"videos">("en", "videos")
 		const data = watchData({ items: [] })

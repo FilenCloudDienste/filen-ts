@@ -1,6 +1,7 @@
 import {
 	NO_FILE,
 	episodeOverrideKey,
+	playableVersions,
 	seriesOverrideKey,
 	titleOverrideKey,
 	type ExtraType,
@@ -49,7 +50,7 @@ export interface VideoTitleView {
 	poster: VideoFileRef | null
 	backdrop: VideoFileRef | null
 	logo: VideoFileRef | null
-	// What the play button plays: a movie's primary version, a series' first episode, the other video itself.
+	// What the play button plays: a movie's first playable version, a series' first episode, the other video itself.
 	primary: VideoFileRef | null
 	container: string
 	// Picture height the name advertises, 0 when it says nothing.
@@ -65,7 +66,8 @@ export interface VideoTitleView {
 	hidden?: true
 	// Changes with everything its detail holds that this view doesn't: versions, extras, seasons (and their art and nfo),
 	// episodes, each part's sidecar subtitles, nfo, thumb and edl (files by stable uuid: a new version of a file isn't
-	// a change), and its card art's candidates, so a change only they see still refreshes it (set by buildTitlesSteps).
+	// a change; subtitles by name too, which tells their language), and its card art's candidates, so a change only they
+	// see still refreshes it (set by buildTitlesSteps).
 	detailHash?: number
 }
 
@@ -182,10 +184,12 @@ export interface VideoHomeItem {
 	uuid: string
 	size: number
 	itemClass: "movie" | "episode" | "other"
-	// Episodes: 0 is specials (season) or unnumbered (episode).
+	// Episodes: 0 is specials (season), or unnumbered or date-based (episode).
 	season: number
 	episode: number
 	episodeEnd: number
+	// yyyymmdd of a date-based episode, else 0.
+	date: number
 	// The episode's title from its name; empty for movies, other videos and names without one.
 	episodeTitle: string
 	// Versions of one movie or episode share it.
@@ -358,8 +362,12 @@ export class LibraryFiles {
 		})
 	}
 
+	// The first part of the version Play starts with.
 	public firstPart(versions: readonly LibraryVersion[]): { video: number; file: number } | null {
-		const video = versions[0]?.parts[0]
+		const playable = playableVersions(versions, version =>
+			version.parts.some(video => this.library.videos[video]?.unsupported === true)
+		)
+		const video = playable[0]?.parts[0]
 		const entry = video === undefined ? undefined : this.library.videos[video]
 
 		return video === undefined || entry === undefined ? null : { video, file: entry.file }
@@ -498,6 +506,7 @@ function partHash(files: LibraryFiles, video: number, seed: number): number {
 
 	for (const subtitle of entry.subtitles) {
 		hash = fold(hash, fileKey(files, subtitle.file))
+		hash = fold(hash, files.file(subtitle.file)?.name ?? "")
 		hash = fold(hash, subtitle.format)
 		hash = fold(hash, subtitle.language ?? "")
 		hash = fold(hash, flag(subtitle.forced))
@@ -812,6 +821,7 @@ export function* buildHomeItemsSteps(files: LibraryFiles, folder: (parent: strin
 				season: 0,
 				episode: 0,
 				episodeEnd: 0,
+				date: 0,
 				episodeTitle: "",
 				group: movie.id,
 				dateAdded: movie.dateAdded
@@ -847,6 +857,7 @@ export function* buildHomeItemsSteps(files: LibraryFiles, folder: (parent: strin
 						season: episode.season,
 						episode: episode.episode,
 						episodeEnd: episode.episodeEnd,
+						date: episode.date,
 						episodeTitle: episode.title,
 						group: `${series.id}/${String(seasonIndex)}/${String(episodeIndex)}`,
 						dateAdded: episode.dateAdded
@@ -876,6 +887,7 @@ export function* buildHomeItemsSteps(files: LibraryFiles, folder: (parent: strin
 				season: 0,
 				episode: 0,
 				episodeEnd: 0,
+				date: 0,
 				episodeTitle: "",
 				group: other.id,
 				dateAdded: other.dateAdded

@@ -7,7 +7,8 @@ import {
 	simpleAudioCodecString
 } from "./codecString"
 import { BLOCK_BYTES, type BlockSource } from "./blockSource"
-import { ascii, readBytes, seconds, uint16, uint32 } from "./probeBytes"
+import { ascii, readBytes, seconds, uint16, uint24be, uint32 } from "./probeBytes"
+import type { ReadAt } from "./probeAvi"
 import { boundedFps, type MediaCodec, type ParsedContainer, type ProbeAudio, type ProbeVideo } from "./probeTypes"
 
 // FLV (FLV\x01): the onMetaData script tag's duration, size and keyframe index, and the first audio and video tags'
@@ -19,6 +20,8 @@ const TAG_HEADER_BYTES = 11
 const AMF_MAX_DEPTH = 4
 // A two-hour file indexed every second lists 7200 keyframes.
 const AMF_MAX_ENTRIES = 131_072
+// Tags looked at for a stream the header's flags do not announce, or for a late onMetaData.
+export const FLV_META_TAGS = 16
 
 // AMF0 values. Objects are Maps, so no key a file names can reach a prototype.
 type AmfValue = number | boolean | string | null | AmfObject | AmfValue[]
@@ -239,6 +242,14 @@ export function readFlvMetaData(data: Uint8Array): FlvMetaData | null {
 	}
 }
 
+// Whether the first `tags` tags settle which streams a file has. The header's flags are a hint, which old tools cleared
+// or wrote wrong: a stream they announce is waited for, one they do not only for FLV_META_TAGS tags.
+export function flvStreamsKnown(flags: number, tags: number, found: { video: boolean; audio: boolean }): boolean {
+	const waited = tags >= FLV_META_TAGS
+
+	return (found.video || (waited && (flags & 0x01) === 0)) && (found.audio || (waited && (flags & 0x04) === 0))
+}
+
 // The duration is onMetaData's, else the last tag's timestamp. The index is "keyframes" when onMetaData lists
 // them (filepositions and times), else "none".
 export async function walkFlv(source: BlockSource, result: ParsedContainer): Promise<void> {
@@ -251,10 +262,12 @@ export async function walkFlv(source: BlockSource, result: ParsedContainer): Pro
 
 	result.index = "none"
 
-	const wantVideo = (flags & 0x01) !== 0
-	const wantAudio = (flags & 0x04) !== 0
-
-	while (at + TAG_HEADER_BYTES <= bytes.length && (meta === null || (wantVideo && video === null) || (wantAudio && audio === null))) {
+	for (
+		let tags = 0;
+		at + TAG_HEADER_BYTES <= bytes.length &&
+		(meta === null || !flvStreamsKnown(flags, tags, { video: video !== null, audio: audio !== null }));
+		tags++
+	) {
 		const type = (bytes[at] ?? 0) & 0x1f
 		const size = ((bytes[at + 1] ?? 0) << 16) | uint16(bytes, at + 2)
 		const start = at + TAG_HEADER_BYTES
@@ -291,31 +304,39 @@ export async function walkFlv(source: BlockSource, result: ParsedContainer): Pro
 		})
 	}
 
-	result.tracksFound = (!wantVideo || video !== null) && (!wantAudio || audio !== null)
+	// Every stream the flags announce, and at least one.
+	result.tracksFound =
+		(video !== null || audio !== null) && ((flags & 0x01) === 0 || video !== null) && ((flags & 0x04) === 0 || audio !== null)
 	result.partial = !result.tracksFound
 
 	result.index = meta === null || meta.keyframes === null ? "none" : "keyframes"
 
-	const duration = meta?.duration ?? (await lastTimestamp(source))
+	const duration = meta?.duration ?? (await flvLastTagTime((start, length) => readBytes(source, start, length), source.size))
 
 	result.durationSec = duration === null ? null : seconds(duration)
 }
 
-// The last tag's timestamp in seconds, from the PreviousTagSize that ends the file.
-async function lastTimestamp(source: BlockSource): Promise<number | null> {
-	if (source.size < 13 + TAG_HEADER_BYTES) {
+// The timestamp in seconds of the tag whose header is `header`, when the PreviousTagSize `previous` led there: a known
+// type, stream id 0 and a data size of `previous` less the header. Null where no such tag starts (a file cut inside its
+// last tag ends in payload bytes, which point anywhere), and for a time of zero, which times nothing.
+export function flvTagTime(header: Uint8Array, previous: number): number | null {
+	const type = (header[0] ?? 0) & 0x1f
+
+	if ((type !== 8 && type !== 9 && type !== 18) || uint24be(header, 1) + TAG_HEADER_BYTES !== previous || uint24be(header, 8) !== 0) {
 		return null
 	}
 
-	const previous = uint32(await readBytes(source, source.size - 4, 4), 0)
-	const tag = source.size - 4 - previous
-
-	if (previous < TAG_HEADER_BYTES || tag < 13) {
-		return null
-	}
-
-	const header = await readBytes(source, tag, TAG_HEADER_BYTES)
-	const millis = ((header[4] ?? 0) << 16) + uint16(header, 5) + (header[7] ?? 0) * 0x1000000
+	const millis = uint24be(header, 4) + (header[7] ?? 0) * 0x1000000
 
 	return millis > 0 ? millis / 1000 : null
+}
+
+// The last tag's timestamp in seconds, from the PreviousTagSize that ends the file.
+export async function flvLastTagTime(read: ReadAt, size: number): Promise<number | null> {
+	const tail = size < 13 + TAG_HEADER_BYTES ? null : await read(size - 4, 4)
+	const previous = tail === null ? 0 : uint32(tail, 0)
+	const tag = size - 4 - previous
+	const header = previous < TAG_HEADER_BYTES || tag < 13 ? null : await read(tag, TAG_HEADER_BYTES)
+
+	return header === null ? null : flvTagTime(header, previous)
 }

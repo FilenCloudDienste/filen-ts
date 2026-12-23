@@ -2,7 +2,10 @@ import { type } from "arktype"
 import type { File as SdkFile, FileVersion } from "@filen/sdk-rs"
 import { isUuidStr } from "@/lib/uuidStr"
 import {
+	compareStamps,
 	emptyWatchState,
+	hideFromContinueWatching,
+	isCompletePosition,
 	mergeRecordMaps,
 	parseWatchState,
 	progressMatchesFile,
@@ -166,6 +169,8 @@ export const MAX_UPLOADS_PER_HOUR = 30
 export const SEMANTIC_RESERVED_UPLOADS = 5
 export const BACKOFF_MIN_MS = 30_000
 export const BACKOFF_MAX_MS = 30 * 60_000
+// Up to a quarter more than the backoff, from `random` in [0, 1).
+export const BACKOFF_JITTER = 0.25
 // An upload still out after this is aborted; the state stays dirty.
 export const UPLOAD_DEADLINE_MS = 30_000
 // What a sign-out waits for its last flush.
@@ -193,6 +198,11 @@ export function moreUrgent(a: FlushReason, b: FlushReason): FlushReason {
 	return URGENCY[b] > URGENCY[a] ? b : a
 }
 
+// Whether `ms` passed since `at`. A time ahead of now was taken before the clock was set back: it counts as passed.
+export function elapsed({ at, now, ms }: { at: number; now: number; ms: number }): boolean {
+	return at > now || now - at >= ms
+}
+
 // Whether playback progress goes to the journal now: on every state change, else at most every 15 s and only once
 // the position moved 10 s.
 export function journalDue({
@@ -210,7 +220,7 @@ export function journalDue({
 		return true
 	}
 
-	return now - last.at >= JOURNAL_INTERVAL_MS && Math.abs(pos - last.pos) >= JOURNAL_MIN_DELTA_SEC
+	return elapsed({ at: last.at, now, ms: JOURNAL_INTERVAL_MS }) && Math.abs(pos - last.pos) >= JOURNAL_MIN_DELTA_SEC
 }
 
 // The upload a progress report asks for: a pause 30 s from the synced position, a minute after the last upload; or,
@@ -236,7 +246,7 @@ export function playbackFlushReason({
 		return moved >= PAUSE_FLUSH_DELTA_SEC && now - lastUploadAt >= UPLOAD_FLOOR_MS ? "pause" : null
 	}
 
-	return playing && now - synced.at >= PERIODIC_FLUSH_MS && moved >= PERIODIC_FLUSH_DELTA_SEC ? "periodic" : null
+	return playing && elapsed({ at: synced.at, now, ms: PERIODIC_FLUSH_MS }) && moved >= PERIODIC_FLUSH_DELTA_SEC ? "periodic" : null
 }
 
 // When the next flush timer fires: the earlier of the two, pushed out by the debounce for a semantic event.
@@ -256,28 +266,33 @@ export function mergeFlushTime({
 	return debounce ? Math.max(at, now + SEMANTIC_DEBOUNCE_MS) : at
 }
 
+// Stored upload times ahead of now come from a clock set back since: they count nowhere.
 export function recentUploads(times: readonly number[], now: number): number[] {
-	return times.filter(at => now - at < HOUR_MS)
+	return times.filter(at => at <= now && now - at < HOUR_MS)
+}
+
+export function lastUploadAt(times: readonly number[], now: number): number {
+	return times.findLast(at => at <= now) ?? -Infinity
 }
 
 // The earliest an upload for `reason` may start: 60 s after the last one (10 s for semantic and hidden), past a
 // failure's backoff, and never a 31st within an hour; progress alone leaves the last few of those to semantic changes.
+// A backoff ending later than any failure sets was stored by a clock ahead of this one and is over; capped instead, it
+// would move along with now and never end.
 export function earliestUploadAt({ reason, now, meta }: { reason: FlushReason; now: number; meta: WatchMeta }): number {
 	const floor = URGENCY[reason] === 2 ? URGENT_UPLOAD_FLOOR_MS : UPLOAD_FLOOR_MS
-	const last = meta.up.at(-1) ?? -Infinity
 	const recent = recentUploads(meta.up, now)
 	const cap = reason === "semantic" ? MAX_UPLOADS_PER_HOUR : MAX_UPLOADS_PER_HOUR - SEMANTIC_RESERVED_UPLOADS
 	const capped = recent.length >= cap ? (recent[recent.length - cap] ?? now) + HOUR_MS : now
 
-	return Math.max(now, last + floor, meta.bu, capped)
+	const backoffEnd = meta.bu > now + BACKOFF_MAX_MS * (1 + BACKOFF_JITTER) ? now : meta.bu
+
+	return Math.max(now, lastUploadAt(meta.up, now) + floor, backoffEnd, capped)
 }
 
 export function nextBackoffMs(previous: number): number {
 	return previous <= 0 ? BACKOFF_MIN_MS : Math.min(previous * 2, BACKOFF_MAX_MS)
 }
-
-// Up to a quarter more than the backoff, from `random` in [0, 1).
-export const BACKOFF_JITTER = 0.25
 
 export function jitteredBackoffMs(backoffMs: number, random: number): number {
 	const unit = Number.isFinite(random) ? Math.min(Math.max(random, 0), 1) : 0
@@ -496,7 +511,9 @@ export function encodePending({
 // An edited video saved as a new version of the same file (same stable uuid): the resume point moves to where that
 // moment lands in the edit (`map`; null when it was cut, so playback starts over) and is fingerprinted with the new
 // version; a subtitle offset, timed against the old cut, is cleared. A stack's later part keeps its record (its
-// position is another part's), as does a record about another version. Null when nothing changes.
+// position is another part's), as does a record about another version. A position that is no resume point any more
+// (watched since, or past the end) stays as it is, and a video removed from Continue Watching stays removed: an edit is
+// no play. `stamp` issues a later stamp on each call. Null when nothing changes.
 export function rebasedEditRecord({
 	rec,
 	stamp,
@@ -507,7 +524,7 @@ export function rebasedEditRecord({
 	map
 }: {
 	rec: ItemRec | undefined
-	stamp: Stamp
+	stamp: () => Stamp
 	previous: { uuid: string; size: number }
 	uuid: string
 	size: number
@@ -519,18 +536,25 @@ export function rebasedEditRecord({
 	}
 
 	const progress = rec.p
+	const written = stamp()
 	const rebase =
 		progress !== undefined &&
 		(progress.part ?? 0) === 0 &&
-		progressMatchesFile({ progress, file: { uuid: previous.uuid, size: previous.size } })
+		progressMatchesFile({ progress, file: { uuid: previous.uuid, size: previous.size } }) &&
+		(rec.w === undefined || compareStamps(progress, rec.w) > 0) &&
+		(progress.part !== undefined || !isCompletePosition({ pos: progress.pos, dur: progress.dur, itemClass: "other" }))
 	let next: ItemRec = rec
 
 	if (rebase) {
-		next = withProgress({ rec: next, stamp, pos: map(progress.pos) ?? 0, dur: duration, lp: progress.lp, uuid, size })
+		next = withProgress({ rec: next, stamp: written, pos: map(progress.pos) ?? 0, dur: duration, lp: progress.lp, uuid, size })
+
+		if (rec.h?.v === true && compareStamps(rec.h, progress) > 0) {
+			next = hideFromContinueWatching({ rec: next, stamp: stamp() })
+		}
 	}
 
 	if (rec.o !== undefined && rec.o.subMs !== 0) {
-		next = withSubtitleOffset({ rec: next, stamp, subMs: 0 })
+		next = withSubtitleOffset({ rec: next, stamp: written, subMs: 0 })
 	}
 
 	return next === rec ? null : next

@@ -1,5 +1,6 @@
 import {
 	EXTRA_TYPE_ORDER,
+	playableVersions,
 	type HomeEntry,
 	type HomeIndex,
 	type LadderPath,
@@ -130,22 +131,34 @@ export function versionKeys(versions: readonly VideoVersionView[]): string[] {
 	})
 }
 
-// The version the page starts on: the most recently played one, else the primary.
+// Whether a part of the version is in a container that can't be played here.
+export function versionUnsupported(version: VideoVersionView): boolean {
+	return version.parts.some(part => part.unsupported)
+}
+
+// The first part of the version Play starts with when nothing was played.
+export function defaultPart(versions: readonly VideoVersionView[]): VideoPartView | null {
+	return playableVersions(versions, versionUnsupported)[0]?.parts[0] ?? null
+}
+
+// The version the page starts on: of those that can be played (all of them when none can), the most recently played
+// one, else the first.
 export function defaultVersion(versions: readonly VideoVersionView[], entries: ReadonlyMap<string, HomeEntry>): number {
-	let best = 0
+	const playable = playableVersions(versions, versionUnsupported)
+	let best = playable[0]
 	let bestPlayed = 0
 
-	versions.forEach((version, index) => {
+	for (const version of playable) {
 		const key = version.parts[0]?.file.stableUuid
 		const played = key === undefined ? 0 : (entries.get(key)?.state.lastPlayedMs ?? 0)
 
 		if (played > bestPlayed) {
-			best = index
+			best = version
 			bestPlayed = played
 		}
-	})
+	}
 
-	return best
+	return best === undefined ? 0 : versions.indexOf(best)
 }
 
 // Play, or "Resume 42:10" with its bar when the chosen version has a resume point.
@@ -309,12 +322,13 @@ export interface EpisodeWatch {
 	// 0-1 with a resume point
 	progress: number | null
 	remainingSec: number | null
-	// The version Play opens: the one last played, else the first.
+	// The version Play opens: of those that can be played (all of them when none can), the one last played, else the
+	// first. The resume point is that version's.
 	stableUuid: string | null
 }
 
 export function episodeWatch(versions: readonly VideoVersionView[], entries: ReadonlyMap<string, HomeEntry>): EpisodeWatch {
-	const keys = versionKeys(versions)
+	const keys = versionKeys(playableVersions(versions, versionUnsupported))
 	let latest: HomeEntry | undefined
 
 	for (const key of keys) {
@@ -329,7 +343,7 @@ export function episodeWatch(versions: readonly VideoVersionView[], entries: Rea
 	const resumable = state !== undefined && state.inProgress && state.durationSec > 0
 
 	return {
-		played: keys.some(key => entries.get(key)?.state.played === true),
+		played: versionKeys(versions).some(key => entries.get(key)?.state.played === true),
 		progress: resumable ? Math.min(1, Math.max(0, state.positionSec / state.durationSec)) : null,
 		remainingSec: resumable ? Math.max(0, state.durationSec - state.positionSec) : null,
 		stableUuid: latest?.video.id ?? keys[0] ?? null
@@ -359,7 +373,7 @@ export function countedSeasons(layout: SeasonLayout): VideoSeasonView[] {
 function homeItem(
 	detail: VideoTitleDetail,
 	version: VideoVersionView,
-	fields: Pick<VideoHomeItem, "itemClass" | "season" | "episode" | "episodeEnd" | "episodeTitle" | "group" | "dateAdded">
+	fields: Pick<VideoHomeItem, "itemClass" | "season" | "episode" | "episodeEnd" | "date" | "episodeTitle" | "group" | "dateAdded">
 ): VideoHomeItem[] {
 	const first = version.parts[0]
 
@@ -383,7 +397,7 @@ function homeItem(
 // its buttons and progress from, without the whole library's list.
 export function titleHomeItems(detail: VideoTitleDetail): VideoHomeItem[] {
 	const { title } = detail
-	const plain = { season: 0, episode: 0, episodeEnd: 0, episodeTitle: "", group: title.id, dateAdded: title.dateAdded }
+	const plain = { season: 0, episode: 0, episodeEnd: 0, date: 0, episodeTitle: "", group: title.id, dateAdded: title.dateAdded }
 
 	switch (detail.kind) {
 		case "movie":
@@ -399,6 +413,7 @@ export function titleHomeItems(detail: VideoTitleDetail): VideoHomeItem[] {
 							season: episode.season,
 							episode: episode.episode,
 							episodeEnd: episode.episodeEnd,
+							date: episode.date,
 							episodeTitle: episode.title,
 							group: `${title.id}/${String(season.number)}/${String(index)}`,
 							dateAdded: episode.dateAdded

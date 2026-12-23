@@ -543,3 +543,161 @@ describe("unowned common-word extras beside a version-suffixed movie", () => {
 		expect(summary.others).toEqual([])
 	})
 })
+
+describe("release tags beside loose episode numbers", () => {
+	it("keeps files that share a codec or channel tag separate episodes", () => {
+		const { summary } = classifyPaths([
+			{
+				name: "Shows",
+				type: "shows",
+				paths: [
+					"Planet Earth/Planet Earth 01 Pole to Pole 1080p H.264.mkv",
+					"Planet Earth/Planet Earth 02 Mountains 1080p H.264.mkv",
+					"Planet Earth/Planet Earth 03 Fresh Water 1080p H.264.mkv"
+				]
+			},
+			{
+				name: "Media",
+				paths: [
+					"Blue Planet/Season 1/The Deep DD5.1.mkv",
+					"Blue Planet/Season 1/Open Ocean DD5.1.mkv",
+					"Friends/Season 1/Friends DVDRip 05.avi",
+					"Friends/Season 1/Friends DVDRip 06.avi"
+				]
+			}
+		])
+		const episodes = new Map(summary.series.map(series => [series.title, series.seasons[1] ?? []]))
+
+		expect(episodes.get("Planet Earth")).toHaveLength(3)
+		expect(episodes.get("Blue Planet")).toHaveLength(2)
+		expect(episodes.get("Friends")).toEqual([
+			"E5  = Media/Friends/Season 1/Friends DVDRip 05.avi",
+			"E6  = Media/Friends/Season 1/Friends DVDRip 06.avi"
+		])
+	})
+
+	it("keeps files with a date, a height or a part number in front of a tag separate episodes", () => {
+		const { summary } = classifyPaths([
+			{
+				name: "Media",
+				paths: [
+					"News/Season 1/News 12.03.24 1080p.mkv",
+					"News/Season 1/News 13.03.24 1080p.mkv",
+					"News/Season 1/News 14.03.24 1080p.mkv",
+					"Blue Planet/Season 1/The Deep 720 x264.mkv",
+					"Blue Planet/Season 1/Open Ocean 720 x264.mkv",
+					"Blue Planet/Season 1/Coral Seas 4K 60 HEVC.mkv",
+					"Blue Planet/Season 1/Frozen Seas 4K 60 HEVC.mkv",
+					"Blue Planet/Season 1/Coasts Part 1 1080p.mkv",
+					"Blue Planet/Season 1/Tidal Seas Part 1 1080p.mkv"
+				]
+			}
+		])
+		const episodes = new Map(summary.series.map(series => [series.title, series.seasons[1] ?? []]))
+
+		expect(episodes.get("News")).toHaveLength(3)
+		expect(episodes.get("Blue Planet")).toHaveLength(6)
+	})
+
+	it.each(["1080p", "1080p H.264"])("keeps numbered extras, parts and courses tagged %s separate entries", tag => {
+		const { summary } = classifyPaths([
+			{
+				name: "Shows",
+				type: "shows",
+				paths: [
+					`Naruto/Season 1/Naruto S01E01 ${tag}.mkv`,
+					`Naruto/Season 1/Naruto S01E02 ${tag}.mkv`,
+					`Naruto/Season 1/Naruto S01E03 ${tag}.mkv`,
+					`Naruto/Naruto Movie 2 ${tag}.mkv`,
+					`Naruto/Naruto Movie 3 ${tag}.mkv`,
+					`Bleach/Specials/Bleach OVA 1 ${tag}.mkv`,
+					`Bleach/Specials/Bleach Movie 1 ${tag}.mkv`,
+					`Bleach/Specials/Bleach Recap 1 ${tag}.mkv`,
+					`Tatort/Season 1/Exodus Teil 1 ${tag}.mkv`,
+					`Tatort/Season 1/Exodus Teil 2 ${tag}.mkv`,
+					`Tatort/Season 1/Ernte Teil 1 ${tag}.mkv`,
+					`Tatort/Season 1/Ernte Teil 2 ${tag}.mkv`,
+					`Civil War/Season 1/Civil War 1 of 3 ${tag}.mkv`,
+					`Civil War/Season 1/Civil War 2 of 3 ${tag}.mkv`,
+					`Civil War/Season 1/Civil War 3 of 3 ${tag}.mkv`
+				]
+			}
+		])
+		const rows = new Map(summary.series.map(series => [series.title, Object.values(series.seasons).flat()]))
+
+		expect(rows.get("Naruto")).toHaveLength(5)
+		expect(rows.get("Bleach")).toHaveLength(3)
+		expect(rows.get("Tatort")).toHaveLength(4)
+		expect(rows.get("Civil War")).toHaveLength(3)
+	})
+
+	it("keeps a loosely numbered season pack with a year a series", () => {
+		const { summary } = classifyPaths([
+			{
+				name: "Media",
+				paths: ["01", "02", "03"].map(number => `Doctor.Who.2005.S01.1080p/Doctor.Who.2005.${number}.1080p.WEB-DL.H.264.mkv`)
+			}
+		])
+
+		expect(summary.movies).toEqual([])
+		expect(summary.series.map(series => [series.title, series.seasons[1]?.length])).toEqual([["Doctor Who", 3]])
+	})
+
+	it.each(["FLAC 2.0", "H 264", "DD 5.1", "1080p 5.1 H.264"])("gives no episode the title %s", tag => {
+		const { library } = classifyPaths([
+			{ name: "Shows", type: "shows", paths: [`Show/Season 1/Show 01 ${tag}.mkv`, `Show/Season 1/Show 02 ${tag}.mkv`] }
+		])
+
+		expect(
+			library.series.flatMap(series =>
+				series.seasons.flatMap(season => season.episodes.map(({ episode, title }) => [episode, title]))
+			)
+		).toEqual([
+			[1, ""],
+			[2, ""]
+		])
+	})
+
+	it("does not number differently titled files by what stands in front of a plain tag", () => {
+		const { summary } = classifyPaths([
+			{
+				name: "Shows",
+				type: "shows",
+				paths: [
+					"Course/Algebra 1 720p.mp4",
+					"Course/Algebra 2 720p.mp4",
+					"Course/Geometry 1 720p.mp4",
+					"Course/Geometry 2 720p.mp4"
+				]
+			}
+		])
+
+		expect(summary.series.flatMap(series => Object.values(series.seasons).flat())).toHaveLength(4)
+	})
+
+	it.each(["Open Season 2 (2008) - ", "Open Season 2 (2008) "])("keeps two versions named %s<height> one movie", prefix => {
+		const { summary } = classifyPaths([
+			{
+				name: "Media",
+				paths: [`Movies/Open Season 2 (2008)/${prefix}1080p.mkv`, `Movies/Open Season 2 (2008)/${prefix}2160p.mkv`]
+			}
+		])
+
+		expect(summary.series).toEqual([])
+		expect(summary.movies.map(movie => `${movie.title} (${movie.year})`)).toEqual(["Open Season 2 (2008)"])
+	})
+
+	it("groups a glued 4K copy with the other copy of its episode", () => {
+		const { summary } = classifyPaths([
+			{
+				name: "TV",
+				paths: ["Show/Season 1/Show S01E02-1080p.mkv", "Show/Season 1/Show S01E02-4K.mkv", "Show/Season 1/Show S01E03-4K.mkv"]
+			}
+		])
+
+		expect(summary.series[0]?.seasons[1]).toEqual([
+			"E2  = 4K: TV/Show/Season 1/Show S01E02-4K.mkv | 1080p: TV/Show/Season 1/Show S01E02-1080p.mkv",
+			expect.stringMatching(/^E3 {2}= .*Show S01E03-4K\.mkv$/)
+		])
+	})
+})

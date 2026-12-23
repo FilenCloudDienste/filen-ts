@@ -37,17 +37,7 @@ function probe(overrides: Partial<VideoProbe> = {}): VideoProbe {
 		container: "mkv",
 		durationSec: 60,
 		index: "cues",
-		video: {
-			codec: "h264",
-			fourcc: "avc1",
-			codecString: "avc1.64001f",
-			w: 1280,
-			h: 720,
-			par: 1,
-			rotation: 0,
-			bitDepth: 8,
-			transfer: "sdr"
-		},
+		video: PICTURE,
 		audio: [],
 		subs: [],
 		chapters: [],
@@ -56,6 +46,18 @@ function probe(overrides: Partial<VideoProbe> = {}): VideoProbe {
 		partial: false,
 		...overrides
 	}
+}
+
+const PICTURE: NonNullable<VideoProbe["video"]> = {
+	codec: "h264",
+	fourcc: "avc1",
+	codecString: "avc1.64001f",
+	w: 1280,
+	h: 720,
+	par: 1,
+	rotation: 0,
+	bitDepth: 8,
+	transfer: "sdr"
 }
 
 // A probe as one stored before landscape covers were read.
@@ -188,10 +190,13 @@ describe("probe records", () => {
 
 		expect(recordSatisfies(withRev(amr, 2), "card", () => "call.3gp")).toBe(false)
 		expect(recordSatisfies(withRev(amr, 2), "card", () => "call.3G2")).toBe(false)
-		expect(recordSatisfies(withRev(amr, 3), "card", () => "call.3gp")).toBe(true)
-		// Only a 3GPP name: an MP4 or QuickTime file's unnamed PCM or ProRes stays unnamed at revision 3.
-		expect(recordSatisfies(withRev(amr, 2), "card", () => "film.mp4")).toBe(true)
-		expect(recordSatisfies(withRev({ ...amr, container: "mov" }, 2), "card", () => "film.mov")).toBe(true)
+		// An unnamed picture: only a 3GPP name, since an MP4 or QuickTime file's ProRes stays unnamed at revision 3.
+		const unnamedPicture = probe({ container: "mp4", video: { ...PICTURE, codec: null, codecString: null } })
+
+		expect(recordSatisfies(withRev(unnamedPicture, 2), "card", () => "call.3gp")).toBe(false)
+		expect(recordSatisfies(withRev(unnamedPicture, 3), "card", () => "call.3gp")).toBe(true)
+		expect(recordSatisfies(withRev(unnamedPicture, 2), "card", () => "film.mp4")).toBe(true)
+		expect(recordSatisfies(withRev({ ...unnamedPicture, container: "mov" }, 2), "card", () => "film.mov")).toBe(true)
 		expect(recordSatisfies(withRev(probe({ container: "mp4" }), 2), "card", () => "call.3gp")).toBe(true)
 	})
 
@@ -222,7 +227,6 @@ describe("probe records", () => {
 		expect(recordSatisfies(at(probe({ container: "avi", index: "idx", audio: [unnamed] }), 3), "card")).toBe(true)
 		expect(recordSatisfies(at(probe({ container: "mkv", index: "cues", audio: [unnamed] }), 2), "card")).toBe(false)
 		expect(recordSatisfies(at(probe({ container: "webm", index: "cues", audio: [unnamed] }), 3), "card")).toBe(false)
-		expect(recordSatisfies(at(probe({ container: "mkv", index: "cues", audio: [unnamed] }), 4), "card")).toBe(true)
 		expect(recordSatisfies(at(null, 3), "card", () => "film.avi")).toBe(true)
 	})
 
@@ -250,6 +254,102 @@ describe("probe records", () => {
 		expect(probeRecordSchema(at(withFps, 5))).toEqual(at(withFps, 5))
 	})
 
+	it("probes again at revision 6 what the walkers now read otherwise, once, and nothing else", () => {
+		const answers = (record: VideoProbe, tier: ProbeTier, rev = 5): boolean =>
+			recordSatisfies({ probe: record, tiers: { card: true, full: true, cover: true }, at: 1, rev }, tier)
+		// Outdated for `tier` at revision 5, and answered for good by the read that replaces it.
+		const readAgain = (record: VideoProbe, tier: ProbeTier): boolean => !answers(record, tier) && answers(record, tier, 6)
+		const sound = (codec: "aac" | "eac3" | null, ch = 2): VideoProbe["audio"][number] => ({
+			id: 2,
+			codec,
+			codecString: codec === "aac" ? "mp4a.40.2" : null,
+			ch,
+			rate: 48_000,
+			lang: null,
+			name: null,
+			def: true,
+			forced: false,
+			commentary: false
+		})
+		const picture = (overrides: Partial<NonNullable<VideoProbe["video"]>>): VideoProbe["video"] => ({ ...PICTURE, ...overrides })
+
+		// Unnamed sound that PCM names now.
+		for (const container of ["mp4", "mov", "mkv", "webm"] as const) {
+			expect(readAgain(probe({ container, audio: [sound("aac"), sound(null)] }), "card")).toBe(true)
+			expect(answers(probe({ container, audio: [sound("aac")] }), "full")).toBe(true)
+		}
+
+		for (const container of ["ts", "avi", "asf", "ogg"] as const) {
+			expect(answers(probe({ container, audio: [sound(null)] }), "full")).toBe(true)
+		}
+
+		// Unnamed MPEG-1, MPEG-2, VC-1 and Video for Windows pictures, by the type they were stored under.
+		for (const [container, fourcc] of [
+			["ts", "mp1v"],
+			["ts", "mp2v"],
+			["ts", "vc-1"],
+			["mkv", "V_MPEG1"],
+			["mkv", "V_MPEG2"],
+			["mkv", "V_MS/VFW/FOURCC"],
+			["webm", "V_MPEG2"]
+		] as const) {
+			expect(readAgain(probe({ container, video: picture({ codec: null, codecString: null, fourcc }) }), "card")).toBe(true)
+		}
+
+		expect(answers(probe({ container: "mkv", video: picture({ codec: null, codecString: null, fourcc: "V_PRORES" }) }), "full")).toBe(
+			true
+		)
+		expect(answers(probe({ container: "mov", video: picture({ codec: null, codecString: null, fourcc: "apch" }) }), "full")).toBe(true)
+
+		// A fragmented MP4 indexed by its mfra, whose duration a full request asks for.
+		expect(readAgain(probe({ container: "mp4", index: "mfra" }), "full")).toBe(true)
+		expect(readAgain(probe({ container: "mov", index: "mfra" }), "full")).toBe(true)
+		expect(answers(probe({ container: "mp4", index: "mfra" }), "card")).toBe(true)
+		expect(answers(probe({ container: "mp4", index: "moov" }), "full")).toBe(true)
+
+		// One without an mfra, whose duration only its header stated.
+		expect(readAgain(probe({ container: "mp4", index: "none" }), "full")).toBe(true)
+		expect(readAgain(probe({ container: "mov", index: "none" }), "full")).toBe(true)
+		expect(answers(probe({ container: "mp4", index: "none" }), "card")).toBe(true)
+		expect(answers(probe({ container: "mp4", index: "none", durationSec: null }), "full")).toBe(true)
+
+		// Rates read from one of a whole-millisecond source's rounded frame durations.
+		for (const fps of [16_000 / 672, 16_000 / 528, 16_000 / 272]) {
+			expect(readAgain(probe({ container: "mp4", index: "moov", video: picture({ fps }) }), "full")).toBe(true)
+			expect(answers(probe({ container: "mp4", index: "moov", video: picture({ fps }) }), "card")).toBe(true)
+			expect(answers(probe({ container: "mkv", video: picture({ fps }) }), "full")).toBe(true)
+		}
+
+		for (const fps of [24_000 / 1001, 24, 25, 30_000 / 1001, 30, 50, 60_000 / 1001, 60]) {
+			expect(answers(probe({ container: "mp4", index: "moov", video: picture({ fps }) }), "full")).toBe(true)
+		}
+
+		// H.264 in an AVI without its codec string.
+		expect(readAgain(probe({ container: "avi", index: "idx", video: picture({ codecString: null }) }), "card")).toBe(true)
+		expect(answers(probe({ container: "avi", index: "idx" }), "full")).toBe(true)
+		expect(answers(probe({ container: "avi", index: "idx", video: picture({ codec: "mpeg4", codecString: null }) }), "full")).toBe(true)
+
+		// An FLV timed by its last tag, or with a stream its header did not announce.
+		expect(readAgain(probe({ container: "flv", index: "none", audio: [sound("aac")] }), "card")).toBe(true)
+		expect(readAgain(probe({ container: "flv", index: "keyframes", video: null, audio: [sound("aac")] }), "card")).toBe(true)
+		expect(readAgain(probe({ container: "flv", index: "keyframes" }), "card")).toBe(true)
+		expect(answers(probe({ container: "flv", index: "keyframes", audio: [sound("aac")] }), "full")).toBe(true)
+		expect(answers(probe({ container: "flv", index: "none", durationSec: null, audio: [sound("aac")] }), "full")).toBe(true)
+
+		// A rate read from the time base of an AVI with empty chunks between its pictures.
+		expect(readAgain(probe({ container: "avi", index: "idx", video: picture({ fps: 600 }) }), "full")).toBe(true)
+		expect(answers(probe({ container: "avi", index: "idx", video: picture({ fps: 600 }) }), "card")).toBe(true)
+
+		// A program stream whose sound starts inside a frame.
+		expect(readAgain(probe({ container: "ps", index: "none", audio: [sound(null)] }), "card")).toBe(true)
+		expect(readAgain(probe({ container: "ps", index: "none", audio: [{ ...sound("aac"), ch: null }] }), "card")).toBe(true)
+		expect(answers(probe({ container: "ps", index: "none", audio: [sound("aac")] }), "full")).toBe(true)
+
+		// E-AC-3 channel counts are not worth a read of their own.
+		expect(answers(probe({ container: "mp4", index: "moov", audio: [sound("eac3", 7)] }), "full")).toBe(true)
+		expect(answers(probe({ container: "ps", index: "none" }), "full")).toBe(true)
+	})
+
 	it("folds a new read into an older record without keeping what it read differently", () => {
 		const oldMkv = {
 			probe: withoutLandscapeCover(probe({ container: "mkv", cover: COVER })),
@@ -265,6 +365,20 @@ describe("probe records", () => {
 		const fromNone = mergeProbe({ probe: null, tiers: { card: true, full: true, cover: true }, at: 1 }, "card", probe(), 2)
 
 		expect(fromNone.tiers).toEqual({ card: true, full: false, cover: false })
+	})
+
+	it("asks for the full tier again once a shallower read replaced an outdated full one", () => {
+		const read = probe({ chapters: [{ t: 0, title: "Intro" }] })
+		const full = { probe: read, tiers: { card: true, full: true, cover: true }, at: 1, rev: 5 }
+
+		// A card or cover read holds no chapters and no track names.
+		for (const tier of ["card", "cover"] as const) {
+			const merged = mergeProbe(full, tier, probe(), 2)
+
+			expect(merged.tiers).toEqual({ card: true, full: false, cover: true })
+			expect(recordSatisfies(merged, "full")).toBe(false)
+			expect(recordSatisfies(merged, "cover")).toBe(true)
+		}
 	})
 
 	it("persists a transport stream's record", () => {
@@ -531,6 +645,78 @@ describe("ProbeService", () => {
 
 		expect(await service.request(target("a"), "card")).toBeNull()
 		expect(calls).toHaveLength(0)
+	})
+
+	it("answers with an outdated record that holds the tier when no new probe can be had", async () => {
+		const read = probe({ container: "mp4", index: "moov", video: { ...PICTURE, fps: 1000 / 42 } })
+		const old = { probe: read, tiers: { card: true, full: true, cover: true }, at: 1, rev: 5 }
+		const offline = harness(false)
+
+		offline.rows.set("videos.v1.probe.a", old)
+		offline.rows.set("videos.v1.probe.b", { ...old, tiers: { card: true, full: false, cover: false } })
+		offline.rows.set("videos.v1.probe.c", { ...old, probe: null, rev: 1 })
+
+		expect(await offline.service.request(target("a"), "full")).toEqual(old)
+		expect(await offline.service.request(target("b"), "full")).toBeNull()
+		expect(await offline.service.request(named("c", "clip.ts"), "full")).toBeNull()
+		expect(offline.calls).toHaveLength(0)
+
+		const { service, calls, rows } = harness()
+
+		rows.set("videos.v1.probe.a", old)
+
+		const failed = service.request(target("a"), "full")
+
+		await flush()
+		calls[0]?.reject(new Error("download failed"))
+		expect(await failed).toEqual(old)
+
+		const again = service.request(target("a"), "full")
+
+		await flush()
+		calls[1]?.resolve(read)
+		expect((await again)?.rev).toBe(PROBE_REVISION)
+		expect(calls).toHaveLength(2)
+	})
+
+	it("replaces an outdated full read by a full one when a card or cover asks, so the file still plays offline", async () => {
+		const unnamed: VideoProbe["audio"][number] = {
+			id: 2,
+			codec: null,
+			codecString: null,
+			ch: 2,
+			rate: 48_000,
+			lang: null,
+			name: null,
+			def: true,
+			forced: false,
+			commentary: false
+		}
+		const old = { probe: probe({ audio: [unnamed] }), tiers: { card: true, full: true, cover: true }, at: 1, rev: 5 }
+
+		for (const tier of ["card", "cover"] as const) {
+			const { service, calls, rows } = harness()
+
+			rows.set("videos.v1.probe.a", old)
+			rows.set("videos.v1.probe.b", { ...old, tiers: { card: true, full: false, cover: true } })
+
+			const read = service.request(target("a"), tier)
+
+			void service.request(target("b"), tier)
+			await flush()
+			// The player joins the read in flight.
+			const full = service.request(target("a"), "full")
+
+			await flush()
+			expect(calls.map(call => [call.uuid, call.tier])).toEqual([
+				["a", "full"],
+				["b", tier]
+			])
+
+			calls[0]?.resolve(probe())
+			expect((await read)?.tiers.full).toBe(true)
+			expect(await full).toBe(await read)
+		}
 	})
 
 	it("past the soft cap, starts only explicit probes", async () => {

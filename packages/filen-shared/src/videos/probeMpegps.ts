@@ -4,10 +4,12 @@ import {
 	AUDIO_HEADERS,
 	elementaryAudioTrack,
 	elementaryVideoTrack,
+	mpegAudioHeader,
 	pesStart,
 	pesTimestamp,
 	ptsSpan,
 	ptsSpanSeconds,
+	type AudioFormat,
 	type ElementaryAudio,
 	type StreamPicture
 } from "./probeElementary"
@@ -22,6 +24,9 @@ const HEAD_BYTES = BLOCK_BYTES
 const TAIL_BYTES = BLOCK_BYTES
 const MAX_STREAMS = 32
 const VIDEO_PREFIX_BYTES = 65_536
+// Holds the longest audio frame (ADTS: 8191 bytes) and the next one's header.
+const AUDIO_WINDOW_BYTES = 16_384
+// A stream's first bytes, where a frame header no second one confirms may still name it.
 const AUDIO_PREFIX_BYTES = 256
 
 export const MPEG_PS_PACK = 0xba
@@ -44,9 +49,12 @@ export interface MpegPsStream {
 	picture: StreamPicture | null
 	buffer: Uint8Array | null
 	length: number
-	// Video: where the next start code search begins in `buffer`, a header waiting for its end there (-1 for none),
-	// and whether an MPEG-1/2-only start code came first.
+	// Where the next header search begins in `buffer`.
 	searched: number
+	// Audio: the first header in the stream's first bytes, unconfirmed, and whether `buffer` still starts there.
+	unconfirmed: AudioFormat | null
+	atStart: boolean
+	// Video: a header waiting for its end in `buffer` (-1 for none), and whether an MPEG-1/2-only start code came first.
 	pending: number
 	mpegOnly: boolean
 }
@@ -132,6 +140,8 @@ function newStream(key: number, kind: Stream["kind"], codec: MediaCodec | null, 
 		buffer: null,
 		length: 0,
 		searched: 0,
+		unconfirmed: null,
+		atStart: true,
 		pending: -1,
 		mpegOnly: false
 	}
@@ -384,6 +394,91 @@ function inspectVideo(stream: Stream, final: boolean): void {
 	}
 }
 
+// The frame at `at` of a kind whose header is too short to trust alone: its length, null where the header does not
+// state it, and the bits every frame of the stream repeats. Null for the kinds a sync word names well enough.
+function audioFrame(need: ElementaryAudio, data: Uint8Array, at: number): { bytes: number | null; shape: number } | null {
+	if (need === "mpeg-audio") {
+		const header = mpegAudioHeader(data, at)
+
+		return header === null ? null : { bytes: header.frameBytes, shape: header.shape }
+	}
+
+	if (need === "adts") {
+		const b3 = data[at + 3] ?? 0
+
+		return {
+			bytes: ((b3 & 0x03) << 11) | ((data[at + 4] ?? 0) << 3) | ((data[at + 5] ?? 0) >> 5),
+			// Version and protection, then profile, sample rate and channels.
+			shape: ((data[at + 1] ?? 0) << 16) | (((data[at + 2] ?? 0) & 0xfd) << 8) | (b3 & 0xc0)
+		}
+	}
+
+	return null
+}
+
+function nameAudio(stream: Stream, format: AudioFormat): void {
+	stream.ch = format.ch
+	stream.rate = format.rate
+	stream.codec = format.codec === undefined ? stream.codec : format.codec
+	stream.codecString = format.codecString === undefined ? stream.codecString : format.codecString
+	stream.need = null
+}
+
+// An audio stream by its first frame header. MPEG audio and ADTS sync words turn up inside frames too (a stream cut
+// anywhere starts in one), so theirs counts once the next frame's header follows it; without such a pair, `final` takes
+// the first one in the stream's first bytes. Resumes where the last call stopped, waiting at a header whose next one
+// is not buffered yet.
+function inspectAudio(stream: Stream, need: ElementaryAudio, data: Uint8Array, final: boolean): void {
+	const header = AUDIO_HEADERS[need]
+	let at = stream.searched
+
+	for (; at + header.bytes <= data.length; at++) {
+		const format = header.read(data, at)
+
+		if (format === null) {
+			continue
+		}
+
+		const frame = audioFrame(need, data, at)
+
+		if (frame === null) {
+			nameAudio(stream, format)
+
+			return
+		}
+
+		if (stream.atStart && at + header.bytes <= AUDIO_PREFIX_BYTES) {
+			stream.unconfirmed ??= format
+		}
+
+		if (frame.bytes === null || frame.bytes === 0) {
+			continue
+		}
+
+		const next = at + frame.bytes
+
+		if (next + header.bytes > data.length) {
+			if (final) {
+				continue
+			}
+
+			break
+		}
+
+		if (header.read(data, next) !== null && audioFrame(need, data, next)?.shape === frame.shape) {
+			nameAudio(stream, format)
+
+			return
+		}
+	}
+
+	stream.searched = at
+
+	if (final && stream.unconfirmed !== null) {
+		nameAudio(stream, stream.unconfirmed)
+	}
+}
+
 function inspect(stream: Stream, complete: boolean): void {
 	const { buffer, length, need } = stream
 
@@ -394,22 +489,7 @@ function inspect(stream: Stream, complete: boolean): void {
 	if (stream.kind === "video") {
 		inspectVideo(stream, complete)
 	} else if (need !== "avc" && need !== "hevc" && need !== "mpeg-video") {
-		const data = buffer.subarray(0, length)
-		const header = AUDIO_HEADERS[need]
-
-		for (let at = 0; at + header.bytes <= length; at++) {
-			const format = header.read(data, at)
-
-			if (format !== null) {
-				stream.ch = format.ch
-				stream.rate = format.rate
-				stream.codec = format.codec === undefined ? stream.codec : format.codec
-				stream.codecString = format.codecString === undefined ? stream.codecString : format.codecString
-				stream.need = null
-
-				break
-			}
-		}
+		inspectAudio(stream, need, buffer.subarray(0, length), complete)
 	}
 
 	if (stream.need === null || complete) {
@@ -451,6 +531,28 @@ function feedVideo(stream: Stream, buffer: Uint8Array, payload: Uint8Array): voi
 
 	if (stream.need === null) {
 		stream.buffer = null
+	}
+}
+
+// Appends an audio PES payload to the stream's window and inspects it. A full window drops what was scanned: what is
+// left is a header waiting for the next one or the start of a split one, always less than the window.
+function feedAudio(stream: Stream, buffer: Uint8Array, payload: Uint8Array): void {
+	let rest = payload
+
+	while (rest.length > 0 && stream.need !== null) {
+		if (stream.length === buffer.length) {
+			buffer.copyWithin(0, stream.searched, stream.length)
+			stream.length -= stream.searched
+			stream.searched = 0
+			stream.atStart = false
+		}
+
+		const take = Math.min(rest.length, buffer.length - stream.length)
+
+		buffer.set(rest.subarray(0, take), stream.length)
+		stream.length += take
+		rest = rest.subarray(take)
+		inspect(stream, false)
 	}
 }
 
@@ -504,24 +606,13 @@ function feed(walk: Walk, bytes: Uint8Array, at: number, end: number): void {
 	// Private stream 1 audio: the sub-stream id, frame count and first access unit come before the frames.
 	const data = bytes.subarray(pes.data + (id === PRIVATE_1 ? 4 : 0), end)
 
-	const buffer = (stream.buffer ??= new Uint8Array(stream.kind === "video" ? VIDEO_PREFIX_BYTES : AUDIO_PREFIX_BYTES))
+	const buffer = (stream.buffer ??= new Uint8Array(stream.kind === "video" ? VIDEO_PREFIX_BYTES : AUDIO_WINDOW_BYTES))
 
 	if (stream.kind === "video") {
 		feedVideo(stream, buffer, data)
-
-		return
+	} else {
+		feedAudio(stream, buffer, data)
 	}
-
-	// Audio reads its first frame header from the stream's first bytes; once those are full it waits for the end.
-	const take = Math.min(data.length, buffer.length - stream.length)
-
-	if (take === 0) {
-		return
-	}
-
-	buffer.set(data.subarray(0, take), stream.length)
-	stream.length += take
-	inspect(stream, false)
 }
 
 // Each pack and PES packet within `bytes` from `start`, in order, until `visit` returns false; resyncs on the next

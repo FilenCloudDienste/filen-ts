@@ -185,6 +185,33 @@ describe("MPEG program stream demuxer over E-AC-3 with dependent substreams", ()
 	})
 })
 
+describe("MPEG program stream demuxer over sound cut inside a frame", () => {
+	it("names the MP3 stream by its first whole frame, past the cut one", async () => {
+		// MPEG-1 layer III, 320 kbit/s at 48 kHz: 960-byte frames of 24 ms, the first one's first 100 bytes missing.
+		const frame = [0xff, 0xfb, 0xe4, 0x00, ...new Array<number>(956).fill(0x55)]
+		const sound = Array.from({ length: 20 }, () => frame)
+			.flat()
+			.slice(100)
+		const packs: number[] = []
+
+		for (let at = 0; at < sound.length; at += 960) {
+			const data = sound.slice(at, at + 960)
+			const header = [0x80, 0x80, 5, ...ptsField(90_000 + (at / 960) * 2160)]
+			const length = header.length + data.length
+
+			packs.push(0, 0, 1, 0xba, 0x44, 0, 4, 0, 4, 1, 0x01, 0x89, 0xc3, 0xf8, 0, 0, 1, 0xc0, length >> 8, length & 0xff)
+			packs.push(...header, ...data)
+		}
+
+		const file = new Input({ formats: [MPEG_PS], source: new BufferSource(Uint8Array.from(packs)) })
+		const track = defined(await file.getPrimaryAudioTrack())
+
+		expect(await track.getCodec()).toBe("mp3")
+		expect(await track.getSampleRate()).toBe(48000)
+		expect((await all(Promise.resolve(track))).length).toBeGreaterThanOrEqual(18)
+	})
+})
+
 // x264 High@L3.1's SPS and PPS, Annex B.
 const SPS_NAL = [
 	0x67, 0x64, 0x00, 0x1f, 0xac, 0xd9, 0x40, 0x50, 0x05, 0xbb, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00, 0x10, 0x00, 0x00, 0x03, 0x03, 0x00,

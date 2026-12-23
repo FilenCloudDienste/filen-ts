@@ -2,6 +2,8 @@ import {
 	CLASSIFIER_VERSION,
 	applyLibraryOverrides,
 	classifyVideoLibrarySteps,
+	correctedExtrasOf,
+	correctedReleasesOf,
 	splitMergeKeysOf,
 	type LibraryOverride,
 	type LibraryRootType,
@@ -254,11 +256,20 @@ interface Lookup {
 	awaitingSocket: boolean
 }
 
-// One classification and what it was made from: reused while neither the roots' contents nor the split corrections
-// change (`seq`, `split`).
+// The corrections the classifier itself reads.
+interface ClassifierCorrections {
+	splitMergeKeys: ReadonlySet<string>
+	correctedReleases: ReadonlySet<string>
+	correctedExtras: ReadonlySet<string>
+	// Equal for equal corrections.
+	signature: string
+}
+
+// One classification and what it was made from: reused while neither the roots' contents nor the corrections the
+// classifier reads change (`seq`, `corrections`).
 interface ClassifiedInput {
 	seq: number
-	split: string
+	corrections: string
 	library: VideoLibrary
 	files: IndexFile[]
 	loaded: RootRuntime[]
@@ -388,7 +399,7 @@ export class VideoIndexEngine {
 	// The library configuration's manual corrections, by key, and their serialized form (to skip an unchanged set).
 	private overrides: Readonly<Record<string, LibraryOverride>> = {}
 	private overridesSignature = "{}"
-	// Bumped whenever what the classifier reads changes (roots, their files, the split corrections); a rebuild for
+	// Bumped whenever what the classifier reads changes (roots, their files, some corrections); a rebuild for
 	// any other correction reuses the last classification.
 	private inputSeq = 0
 	private classified: ClassifiedInput | null = null
@@ -419,7 +430,7 @@ export class VideoIndexEngine {
 	}
 
 	// Sets the manual corrections; a changed set applies them again (no network), classifying again only when the
-	// split corrections changed.
+	// ones the classifier reads changed.
 	public setOverrides(overrides: Readonly<Record<string, LibraryOverride>>): void {
 		const signature = JSON.stringify(overrides)
 
@@ -427,14 +438,14 @@ export class VideoIndexEngine {
 			return
 		}
 
-		const splitChanged = splitSignature(overrides) !== splitSignature(this.overrides)
+		const inputChanged = this.classifierCorrections(overrides).signature !== this.classifierCorrections(this.overrides).signature
 
 		this.overrides = overrides
 		this.overridesSignature = signature
 
 		// A classification under way read the previous set: it runs again once done.
 		if (this.current !== null || this.rebuilding !== null) {
-			this.scheduleRebuild("now", splitChanged)
+			this.scheduleRebuild("now", inputChanged)
 		}
 	}
 
@@ -1664,12 +1675,12 @@ export class VideoIndexEngine {
 		const token = this.token
 		const overrides = this.overrides
 		const overridesSignature = this.overridesSignature
-		const split = splitSignature(overrides)
+		const corrections = this.classifierCorrections(overrides)
 		const cached = this.classified
 		const input =
-			cached !== null && cached.seq === this.inputSeq && cached.split === split
+			cached !== null && cached.seq === this.inputSeq && cached.corrections === corrections.signature
 				? cached
-				: await this.classify(this.inputSeq, overrides, split)
+				: await this.classify(this.inputSeq, corrections)
 
 		if (input === null || token !== this.token) {
 			return
@@ -1681,7 +1692,8 @@ export class VideoIndexEngine {
 		const corrected = applyLibraryOverrides({
 			library,
 			overrides,
-			stableUuidOf: file => files[file]?.stableUuid
+			stableUuidOf: file => files[file]?.stableUuid,
+			nameOf: file => files[file]?.name
 		})
 		const libraryFiles = new LibraryFiles({
 			library: corrected.library,
@@ -1697,12 +1709,41 @@ export class VideoIndexEngine {
 		await this.publish(libraryFiles, input, input === cached, overridesSignature)
 	}
 
+	private classifierCorrections(overrides: Readonly<Record<string, LibraryOverride>>): ClassifierCorrections {
+		const splitMergeKeys = splitMergeKeysOf(overrides)
+		const correctedReleases = correctedReleasesOf(overrides, uuid => {
+			for (const { state } of this.roots.values()) {
+				const dir = state?.dirs.get(uuid)
+
+				if (dir !== undefined) {
+					return dir.name
+				}
+			}
+
+			return undefined
+		})
+		const correctedExtras = correctedExtrasOf(overrides, stableUuid => {
+			for (const { state } of this.roots.values()) {
+				const file = state?.files.get(stableUuid)
+
+				if (file !== undefined) {
+					return file.name
+				}
+			}
+
+			return undefined
+		})
+
+		return {
+			splitMergeKeys,
+			correctedReleases,
+			correctedExtras,
+			signature: JSON.stringify([splitMergeKeys, correctedReleases, correctedExtras].map(ids => [...ids].sort()))
+		}
+	}
+
 	// The classifier's view of every loaded root, in slices; null when a reset came in meanwhile.
-	private async classify(
-		seq: number,
-		overrides: Readonly<Record<string, LibraryOverride>>,
-		split: string
-	): Promise<ClassifiedInput | null> {
+	private async classify(seq: number, corrections: ClassifierCorrections): Promise<ClassifiedInput | null> {
 		const token = this.token
 		const configured = [...this.roots.values()]
 		const loaded = configured.filter(rt => rt.state !== null)
@@ -1756,13 +1797,17 @@ export class VideoIndexEngine {
 				})),
 				dirs,
 				files,
-				splitMergeKeys: splitMergeKeysOf(overrides),
+				splitMergeKeys: corrections.splitMergeKeys,
+				correctedReleases: corrections.correctedReleases,
+				correctedExtras: corrections.correctedExtras,
 				notTransportStream: this.notTransportStream
 			}),
 			this.deps.yieldSlice
 		)
 
-		return token === this.token ? { seq, split, library, files, loaded, seqs, ends, roots, complete } : null
+		return token === this.token
+			? { seq, corrections: corrections.signature, library, files, loaded, seqs, ends, roots, complete }
+			: null
 	}
 
 	private countVideos({ library, loaded, seqs, ends }: ClassifiedInput): void {
@@ -2680,11 +2725,6 @@ function newestGeneration([a, b]: readonly [bigint | null, bigint | null]): bigi
 // What a catalog classified from these configured roots (uuid, type) under these corrections is persisted under.
 function catalogKeyFor(roots: readonly [string, LibraryRootType][], overridesSignature: string): string {
 	return JSON.stringify([CATALOG_FORMAT_VERSION, CLASSIFIER_VERSION, INDEX_KINDS_SIGNATURE, roots, overridesSignature])
-}
-
-// The split corrections alone: the only ones the classifier itself reads.
-function splitSignature(overrides: Readonly<Record<string, LibraryOverride>>): string {
-	return [...splitMergeKeysOf(overrides)].sort().join("\n")
 }
 
 function toSdkFile(file: IndexFile): File | null {

@@ -24,7 +24,7 @@ import {
 	type ArtCandidate,
 	type ArtRecord
 } from "@/features/videos/lib/artwork.logic"
-import { mergeProbe, PROBE_REVISION, type ProbeRecord } from "@/features/videos/lib/probeService.logic"
+import { COVERS_REVISION, mergeProbe, PROBE_REVISION, type ProbeRecord } from "@/features/videos/lib/probeService.logic"
 import type { SdkThumbnailResult } from "@/workers/sdkRuntime"
 import { RecordStore } from "@/features/videos/lib/recordStore.logic"
 import { memoryKv } from "@/tests/support/memoryKv"
@@ -166,6 +166,31 @@ describe("artCandidates", () => {
 		expect(titleColour("Up")).toEqual(titleColour("Up"))
 		expect(titleColour("Up")).not.toEqual(titleColour("Down"))
 		expect(Math.max(...titleColour("Up"))).toBeLessThan(160)
+	})
+
+	it("takes a title's images from the version Play starts with, and keeps the other one's -thumb", () => {
+		const files = ["Trip (1999).wmv", "Trip (1999) - 720p.mkv", "Trip (1999)-thumb.jpg"]
+		const { movies, ...rest } = classifyVideoLibrary({
+			roots: [{ uuid: "rm", name: "Movies", type: "movies" }],
+			dirs: [{ uuid: "d", parent: "rm", name: "Trip (1999)" }],
+			files: files.map((name, i) => ({ uuid: `f${String(i)}`, parent: "d", name, size: 2_000_000_000, timestamp: 1 }))
+		})
+		const [movie] = movies
+
+		if (movie === undefined || movies.length !== 1 || movie.versions.length !== 2) {
+			throw new Error("fixture")
+		}
+
+		const mkv = files.indexOf("Trip (1999) - 720p.mkv")
+		const of = (slot: "p" | "b" | "s"): ArtCandidate[] => artCandidates({ movies, ...rest }, { kind: "movie", movie }, slot)
+
+		expect(of("b")).toEqual<ArtCandidate[]>([{ source: "embedded", file: mkv }, { source: "frame", file: mkv }, { source: "gradient" }])
+		expect(of("p").filter(candidate => "file" in candidate && candidate.source !== "sidecar")).toEqual<ArtCandidate[]>([
+			{ source: "embedded", file: mkv },
+			{ source: "driveThumb", file: mkv },
+			{ source: "frame", file: mkv }
+		])
+		expect(of("s")[0]).toEqual({ source: "sidecar", file: files.indexOf("Trip (1999)-thumb.jpg") })
 	})
 })
 
@@ -406,7 +431,7 @@ describe("ArtLoader", () => {
 		expect(deps.probes.request).toHaveBeenCalledTimes(1)
 	})
 
-	it("asks the probe again once its revision is newer than the one that found no cover", async () => {
+	it("asks the probe again once a newer revision reads covers otherwise, and keeps a no-cover verdict when only other fields changed", async () => {
 		const { loader: art, records } = loader()
 		const local = {
 			candidates: [{ source: "embedded", file: 0 }, { source: "typographic" }] satisfies ArtCandidate[],
@@ -417,8 +442,12 @@ describe("ArtLoader", () => {
 		}
 		const miss: ArtRecord = { slot: "p", source: "embedded", fit: "contain", w: 0, h: 0, dom: [0, 0, 0], miss: true, at: 1 }
 
-		records.put("video.p", { ...miss, rev: PROBE_REVISION - 1 })
+		records.put("video.p", { ...miss, rev: COVERS_REVISION - 1 })
 		expect(await art.loadLocal(local)).toBe("network")
+
+		records.put("video.p", { ...miss, rev: COVERS_REVISION })
+		expect(COVERS_REVISION).toBeLessThan(PROBE_REVISION)
+		expect(await art.loadLocal(local)).toMatchObject({ type: "typographic" })
 
 		// A decoder's verdict (no revision) lasts.
 		records.put("video.p", miss)
@@ -445,6 +474,21 @@ describe("ArtLoader", () => {
 		await art.load(local("p"))
 		expect(await art.loadLocal(local("p"))).toMatchObject({ type: "typographic" })
 		expect(await art.loadLocal(local("b"))).toBe("network")
+	})
+
+	it("settles no cover verdict on an outdated probe that never looked for the slot's cover", async () => {
+		const read = probe({ offset: 10, size: 20, mime: "image/*" })
+
+		// As stored before landscape covers were read.
+		delete read.coverLand
+
+		const { loader: art, records } = loader({
+			probes: { request: () => Promise.resolve({ probe: read, tiers: { card: true, full: true, cover: true }, at: 1 }) }
+		})
+
+		await art.load({ candidates: [{ source: "embedded", file: 0 }], slot: "b", title: "Up", resolveFile: files(VIDEO) })
+
+		expect(records.peek("video.b") ?? null).toBeNull()
 	})
 
 	it("passes over a frame the generator settled it can never make, without waiting for a generation", async () => {

@@ -12,7 +12,7 @@ import {
 	type ReadRange
 } from "@filen/shared/videos"
 import { ALL_FORMATS, BufferSource, Input, Mp4OutputFormat } from "mediabunny"
-import { AVC_PRIVATE, FPS, GOP_FRAMES, fragmentedMp4, videoPacket } from "@/tests/support/fragmentedMp4"
+import { AVC_PRIVATE, FPS, GOP_FRAMES, firstFragmentInMoovMp4, fragmentedMp4, videoPacket } from "@/tests/support/fragmentedMp4"
 
 // Fragmented MP4 written by mediabunny (the export path's muxer), read back by the shared probe: duration
 // from the patched-in mehd, else from the mfra and the last moof; keyframes through the mfra.
@@ -178,5 +178,88 @@ describe("fragmented MP4 probe", () => {
 
 		expect(record?.index).toBe("none")
 		expect(record?.durationSec).toBeNull()
+	})
+})
+
+describe("fragmented MP4 whose moov holds the first fragment", () => {
+	it("ends where the last fragment ends, not where the moov's own samples do", async () => {
+		const bytes = firstFragmentInMoovMp4({ gops: 10 })
+
+		for (const tier of ["card", "full", "cover"] as const) {
+			expect((await probe(bytes, tier)).record).toMatchObject({ durationSec: 20, index: "mfra", partial: false })
+		}
+	})
+
+	it("takes the longer of mehd and mvhd, without the tail on a card", async () => {
+		const longer = firstFragmentInMoovMp4({ gops: 3, mehdSeconds: 90 })
+		const shorter = firstFragmentInMoovMp4({ gops: 3, mehdSeconds: 1 })
+
+		expect((await probe(longer, "card")).record).toMatchObject({ durationSec: 90, index: null })
+		expect((await probe(longer, "full")).record).toMatchObject({ durationSec: 90, index: "mfra" })
+		expect((await probe(shorter, "card")).record).toMatchObject({ durationSec: 2, index: null })
+	})
+
+	it("knows no duration when neither mehd nor an mfra states one", async () => {
+		const bytes = firstFragmentInMoovMp4({ gops: 10, mfra: false })
+
+		for (const tier of ["card", "full"] as const) {
+			expect((await probe(bytes, tier)).record).toMatchObject({ durationSec: null, index: "none", partial: false })
+		}
+	})
+
+	it("keeps mvhd for a file its empty mfra says has no fragment after the moov", async () => {
+		const bytes = firstFragmentInMoovMp4({ gops: 1 })
+
+		for (const tier of ["card", "full"] as const) {
+			expect((await probe(bytes, tier)).record).toMatchObject({ durationSec: 2, index: "none" })
+		}
+	})
+
+	it("knows no duration when the tail cannot be read", async () => {
+		const bytes = firstFragmentInMoovMp4({ gops: 10 })
+		const lastMoof = Buffer.from(bytes).lastIndexOf("moof")
+
+		// The last fragment the mfra names is no moof.
+		bytes.fill(0, lastMoof, lastMoof + 4)
+
+		expect((await probe(bytes, "full")).record?.durationSec).toBeNull()
+	})
+
+	it("trusts mvhd when the moov holds no samples, without the tail on a card", async () => {
+		const bytes = firstFragmentInMoovMp4({ gops: 10, emptyMoov: true, movieSeconds: 30 })
+
+		expect((await probe(bytes, "card")).record).toMatchObject({ durationSec: 30, index: null })
+		expect((await probe(bytes, "full")).record).toMatchObject({ durationSec: 30, index: "mfra" })
+	})
+
+	it("lists the fragments' keyframes only, not those of the moov's samples", async () => {
+		const bytes = firstFragmentInMoovMp4({ gops: 4 })
+		const times = await indexedKeyframeTimes(new BlockSource(bytes.length, bytesReadRange(bytes), { maxBlockReads: 8 }))
+
+		expect(Array.from(times ?? [])).toEqual([2, 4, 6])
+	})
+
+	it("finds a keyframe in the moov's samples and in the fragments", async () => {
+		const bytes = firstFragmentInMoovMp4({ gops: 4 })
+		const source = new BlockSource(bytes.length, bytesReadRange(bytes), { maxBlockReads: 8 })
+		const index = await openKeyframeIndex(source)
+
+		expect(index?.durationSec).toBe(8)
+
+		for (const [time, keyframe] of [
+			[0, 0],
+			[1.9, 0],
+			[2, 2],
+			[99, 6]
+		] as const) {
+			const ref = await index?.keyframeAt(time)
+
+			if (ref === null || ref === undefined) {
+				throw new Error("no keyframe")
+			}
+
+			expect(ref.timeSec).toBe(keyframe)
+			expect(await readKeyframe(source, ref)).toEqual(videoPacket(keyframe * FPS))
+		}
 	})
 })

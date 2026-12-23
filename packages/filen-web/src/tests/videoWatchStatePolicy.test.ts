@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest"
 import type { FileVersion } from "@filen/sdk-rs"
 import {
+	BACKOFF_JITTER,
 	BACKOFF_MAX_MS,
 	BACKOFF_MIN_MS,
 	MAX_UPLOADS_PER_HOUR,
@@ -15,10 +16,12 @@ import {
 	encodePending,
 	gcTargets,
 	journalDue,
+	lastUploadAt,
 	mergeFlushTime,
 	nextBackoffMs,
 	playbackFlushReason,
 	pruneTargets,
+	recentUploads,
 	isGoneError,
 	withOwnUpload,
 	type OwnUpload,
@@ -43,6 +46,13 @@ describe("journal policy", () => {
 		expect(journalDue({ now: NOW + 15_000, pos: 110, last, stateChanged: false })).toBe(true)
 		expect(journalDue({ now: NOW + 60_000, pos: 85, last, stateChanged: false })).toBe(true)
 	})
+
+	it("journals once the position moved when the clock was set back since", () => {
+		const last = { pos: 100, at: NOW + DAY }
+
+		expect(journalDue({ now: NOW, pos: 110, last, stateChanged: false })).toBe(true)
+		expect(journalDue({ now: NOW, pos: 109, last, stateChanged: false })).toBe(false)
+	})
 })
 
 describe("upload triggers", () => {
@@ -63,6 +73,13 @@ describe("upload triggers", () => {
 		expect(playbackFlushReason({ now: at, pos: 400, playing: false, paused: false, synced, lastUploadAt: NOW })).toBeNull()
 	})
 
+	it("uploads during playback once the position moved when the clock was set back since the last sync", () => {
+		const ahead = { pos: 100, at: NOW + DAY }
+
+		expect(playbackFlushReason({ now: NOW, pos: 130, playing: true, paused: false, synced: ahead, lastUploadAt: NOW })).toBe("periodic")
+		expect(playbackFlushReason({ now: NOW, pos: 129, playing: true, paused: false, synced: ahead, lastUploadAt: NOW })).toBeNull()
+	})
+
 	it("keeps 60 s between uploads, 10 s for semantic and hidden triggers", () => {
 		const meta = { ...emptyWatchMeta("a"), up: [NOW] }
 
@@ -77,6 +94,37 @@ describe("upload triggers", () => {
 		const meta = { ...emptyWatchMeta("a"), bu: NOW + 30_000 }
 
 		expect(earliestUploadAt({ reason: "semantic", now: NOW, meta })).toBe(NOW + 30_000)
+	})
+
+	it("ignores uploads stamped by a clock that was ahead", () => {
+		const ahead = NOW + 30 * DAY
+		const meta = { ...emptyWatchMeta("a"), up: Array.from({ length: MAX_UPLOADS_PER_HOUR }, () => ahead) }
+
+		expect(earliestUploadAt({ reason: "periodic", now: NOW, meta })).toBe(NOW)
+		// The times still known to be past keep the floor.
+		expect(earliestUploadAt({ reason: "periodic", now: NOW, meta: { ...meta, up: [NOW - 5_000, ahead] } })).toBe(
+			NOW - 5_000 + UPLOAD_FLOOR_MS
+		)
+		expect(lastUploadAt([NOW - 5_000, ahead], NOW)).toBe(NOW - 5_000)
+		expect(lastUploadAt([NOW], NOW)).toBe(NOW)
+		expect(lastUploadAt([ahead], NOW)).toBe(-Infinity)
+		expect(recentUploads([NOW - DAY, NOW - 5_000, NOW, ahead], NOW)).toEqual([NOW - 5_000, NOW])
+	})
+
+	it("waits out no backoff longer than any failure sets, whenever it is asked again", () => {
+		const longest = BACKOFF_MAX_MS * (1 + BACKOFF_JITTER)
+		const upload = (bu: number): number => {
+			const meta = { ...emptyWatchMeta("a"), bu }
+			const at = earliestUploadAt({ reason: "semantic", now: NOW, meta })
+
+			expect(earliestUploadAt({ reason: "semantic", now: at, meta })).toBe(at)
+
+			return at
+		}
+
+		expect(upload(NOW + longest)).toBe(NOW + longest)
+		expect(upload(NOW + longest + 1)).toBe(NOW)
+		expect(upload(NOW + 30 * DAY)).toBe(NOW)
 	})
 
 	it("leaves the last uploads of the hour to semantic changes", () => {

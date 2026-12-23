@@ -3,12 +3,16 @@ import { join } from "node:path"
 import { describe, expect, it } from "vitest"
 import { BufferSource, CustomSource, EncodedPacketSink, Input, type EncodedPacket, type InputTrack } from "mediabunny"
 import { AVI } from "@/lib/media/demux/aviDemuxer"
+import { avcNalUnits } from "@/lib/media/demux/avcTimeline"
+import { parseAvcSps } from "@filen/shared/videos"
 
 // h264-bframes-mp3.avi: ffmpeg's AVI writer (idx1), 2 s of 64x36 H.264 at 25 fps with B-frames (decode order I P B B
 // B ...) and a key picture every 12, and 16 kbit/s MP3 at 22.05 kHz. The writer leaves one empty picture chunk in the
 // first GOP, so frame 12's slot is empty and the last picture shows at frame 50, as ffmpeg itself times them.
 const FIXTURE = readFileSync(join(__dirname, "fixtures", "demux", "h264-bframes-mp3.avi"))
 const FRAME = 0.04
+
+const encoder = new TextEncoder()
 
 function defined<T>(value: T | null | undefined): T {
 	if (value === null || value === undefined) {
@@ -106,9 +110,290 @@ describe("AVI demuxer over a real file", () => {
 	})
 })
 
-// ── A synthetic OpenDML file ──
+// ── The real file's streams, laid out as other writers do ──
 
-const encoder = new TextEncoder()
+function u32(bytes: Uint8Array, at: number): number {
+	return new DataView(bytes.buffer, bytes.byteOffset).getUint32(at, true)
+}
+
+function indexOf(bytes: Uint8Array, id: string): number {
+	return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.length).indexOf(id)
+}
+
+// The fixture without its index, its sound and its one empty chunk, its picture stream counted in `pad` ticks a picture
+// with empty chunks for the ticks between (a stream copy at a finer time base), `extra` after its BITMAPINFOHEADER, each
+// picture's bytes as `picture` rewrites them, and picture `i` lasting `spacing(i)` ticks.
+function relaid(
+	pad: number,
+	extra: number[] = [],
+	picture: (data: number[]) => number[] = data => data,
+	spacing: (i: number) => number = () => pad
+): Uint8Array {
+	const strhAt = indexOf(FIXTURE, "strh") + 8
+	const strfAt = indexOf(FIXTURE, "strf") + 8
+	const strh = [...FIXTURE.subarray(strhAt, strhAt + 56)]
+	const movi = indexOf(FIXTURE, "movi") + 4
+	const moviEnd = movi - 4 + u32(FIXTURE, movi - 8)
+	const chunks: number[][] = []
+	let pictures = 0
+
+	strh.splice(24, 4, ...le(u32(FIXTURE, strhAt + 24) * pad, 4))
+	strh.splice(32, 4, ...le(u32(FIXTURE, strhAt + 32) * pad, 4))
+
+	for (let at = movi; at + 8 <= moviEnd;) {
+		const size = u32(FIXTURE, at + 4)
+
+		if (size > 0 && Buffer.from(FIXTURE.subarray(at, at + 4)).toString() === "00dc") {
+			const data = [...FIXTURE.subarray(at + 8, at + 8 + size)]
+
+			chunks.push(chunk("00dc", picture(data)), ...Array.from({ length: spacing(pictures++) - 1 }, () => chunk("00dc", [])))
+		}
+
+		at += 8 + size + (size & 1)
+	}
+
+	const strf = [...le(40 + extra.length, 4), ...FIXTURE.subarray(strfAt + 4, strfAt + 40), ...extra]
+	const riff = [
+		...encoder.encode("AVI "),
+		...list("hdrl", chunk("avih", le(0, 56)), list("strl", chunk("strh", strh), chunk("strf", strf))),
+		...list("movi", ...chunks)
+	]
+
+	return Uint8Array.from([...encoder.encode("RIFF"), ...le(riff.length, 4), ...riff])
+}
+
+// The NAL units of an Annex B picture.
+function nalsOf(data: number[]): number[][] {
+	return [...avcNalUnits(Uint8Array.from(data), null)].map(nal => [...nal])
+}
+
+const nalType = (nal: number[]): number => (nal[0] ?? 0) & 0x1f
+
+function parameterSets(): { sps: number[]; pps: number[] } {
+	const movi = indexOf(FIXTURE, "movi")
+	const first = movi + indexOf(FIXTURE.subarray(movi), "00dc")
+	const nals = nalsOf([...FIXTURE.subarray(first + 8, first + 8 + u32(FIXTURE, first + 4))])
+
+	return { sps: defined(nals.find(nal => nalType(nal) === 7)), pps: defined(nals.find(nal => nalType(nal) === 8)) }
+}
+
+// Fields as a slice header or parameter set codes them (null marks an Exp-Golomb value), the stop bit after them.
+function coded(header: number, ...fields: [value: number, bits: number | null][]): number[] {
+	const bits = fields.map(([value, width]) => {
+		const code = (width === null ? value + 1 : value).toString(2)
+
+		return width === null ? "0".repeat(code.length - 1) + code : code.padStart(width, "0")
+	})
+	const text = `${bits.join("")}1`
+
+	return [
+		header,
+		...Array.from({ length: Math.ceil(text.length / 8) }, (_, i) => parseInt(text.slice(i * 8, i * 8 + 8).padEnd(8, "0"), 2))
+	]
+}
+
+const annexB = (...nals: number[][]): number[] => nals.flatMap(nal => [0, 0, 0, 1, ...nal])
+
+async function picturesOf(bytes: Uint8Array): Promise<EncodedPacket[]> {
+	return all(await sinkOf(new Input({ formats: [AVI], source: new BufferSource(bytes) }).getPrimaryVideoTrack()))
+}
+
+describe("AVI demuxer over a stream copy", () => {
+	it("times pictures by their spacing where empty chunks pad a finer time base", async () => {
+		const plain = await picturesOf(relaid(1))
+		const padded = await picturesOf(relaid(24))
+
+		expect(padded).toHaveLength(50)
+
+		for (const [i, packet] of padded.entries()) {
+			expect(packet.timestamp).toBeCloseTo(defined(plain[i]).timestamp, 6)
+			expect(packet.duration).toBeCloseTo(FRAME, 6)
+		}
+	})
+
+	it("keeps the header's rate, and no group's pace, where only the first pictures are missing some between them", async () => {
+		const plain = (await picturesOf(relaid(1))).map(packet => packet.timestamp)
+		// Pictures dropped before each of the first thirty, more than half of them all; none after.
+		const spacing = (i: number): number => (i < 30 ? 3 : 1)
+		const thinned = await picturesOf(relaid(1, [], undefined, spacing))
+		const byOutput = [...thinned.keys()].sort((a, b) => defined(plain[a]) - defined(plain[b]))
+		let tick = 0
+		let latest = -1
+
+		expect(thinned).toHaveLength(50)
+
+		// The nth chunk's slot is that of the nth picture shown.
+		for (const [n, i] of byOutput.entries()) {
+			const packet = defined(thinned[i])
+
+			expect(packet.duration).toBeCloseTo(FRAME, 6)
+			expect(packet.timestamp, String(n)).toBeGreaterThan(latest)
+
+			if (packet.type === "key") {
+				expect(packet.timestamp, String(n)).toBeCloseTo(tick * FRAME, 6)
+			}
+
+			// A picture ahead of its B pictures comes before the chunks that say how far: no more than those late.
+			expect(Math.abs(packet.timestamp - tick * FRAME), String(n)).toBeLessThan(6.5 * FRAME)
+			latest = packet.timestamp
+			tick += spacing(n)
+		}
+	})
+
+	it("shows pictures in their order where later ones come faster than the first", async () => {
+		const plain = (await picturesOf(relaid(1))).map(packet => packet.timestamp)
+
+		for (const fast of [6, 12]) {
+			const sped = await picturesOf(relaid(24, [], undefined, i => (i < 30 ? 24 : fast)))
+			const byOutput = [...sped.keys()].sort((a, b) => defined(plain[a]) - defined(plain[b]))
+			let backwards = 0
+
+			for (const [n, i] of byOutput.entries()) {
+				if (n > 0 && defined(sped[i]).timestamp <= defined(sped[defined(byOutput[n - 1])]).timestamp) {
+					backwards++
+				}
+			}
+
+			// Once in each key picture's group, whose first pictures come before a decode time that shows the pace.
+			expect(backwards, String(fast)).toBeLessThanOrEqual(2)
+		}
+	})
+
+	it("times pictures by a header's rate of twice theirs, with an SPS that states none", async () => {
+		const { poc } = defined(parseAvcSps(Uint8Array.from(parameterSets().sps)))
+		// Main, 64x48, without a VUI.
+		const untimed = [
+			0x67,
+			77,
+			0,
+			10,
+			...coded(
+				0,
+				[0, null],
+				[poc.log2MaxFrameNum - 4, null],
+				[0, null],
+				[poc.log2MaxPocLsb - 4, null],
+				[4, null],
+				[0, 1],
+				[3, null],
+				[2, null],
+				[1, 1],
+				[1, 1],
+				[0, 1],
+				[0, 1]
+			).slice(1)
+		]
+		const picture = (data: number[]): number[] => annexB(...nalsOf(data).map(nal => (nalType(nal) === 7 ? untimed : nal)))
+		const plain = await picturesOf(relaid(1))
+		// Rounded times leave gaps of one tick and of three.
+		const doubled = await picturesOf(relaid(2, [], picture, i => [2, 2, 1, 3][i % 4] ?? 2))
+
+		expect(doubled).toHaveLength(50)
+
+		for (const [i, packet] of doubled.entries()) {
+			expect(packet.duration).toBeCloseTo(FRAME, 6)
+			expect(Math.abs(packet.timestamp - defined(plain[i]).timestamp), String(i)).toBeLessThan(0.75 * FRAME)
+		}
+	})
+
+	it("times pictures that come in output order by their own ticks, however uneven", async () => {
+		const SPACING = [20, 20, 300, 300, 24, 1]
+		const { sps } = parameterSets()
+		const { poc } = defined(parseAvcSps(Uint8Array.from(sps)))
+		// Baseline, 64x48, picture order count type 2: output order is decode order, whatever pictures are left out.
+		const inOrderSps = [
+			0x67,
+			66,
+			0,
+			10,
+			...coded(0, [0, null], [0, null], [2, null], [1, null], [0, 1], [3, null], [2, null], [1, 1], [1, 1], [0, 1], [0, 1]).slice(1)
+		]
+		let since = 0
+		const isKey = (data: number[]): boolean => nalsOf(data).some(nal => nalType(nal) === 5)
+		const files = [
+			// Order counts one frame apart, in either unit, under an SPS that allows reordering.
+			...[1, 2].map(unit => (data: number[]): number[] => {
+				since = isKey(data) ? 0 : since + 1
+
+				return since === 0
+					? data
+					: annexB(coded(0x41, [0, null], [0, null], [0, null], [since, poc.log2MaxFrameNum], [since * unit, poc.log2MaxPocLsb]))
+			}),
+			// Frame numbers two apart.
+			(data: number[]): number[] => {
+				since = isKey(data) ? 0 : since + 1
+
+				return since === 0
+					? annexB(inOrderSps, coded(0x65, [0, null], [7, null], [0, null], [0, 4], [0, null]))
+					: annexB(coded(0x41, [0, null], [0, null], [0, null], [(since * 2) % 16, 4]))
+			}
+		]
+
+		for (const [i, picture] of files.entries()) {
+			since = 0
+
+			const times = (await picturesOf(relaid(24, [], picture, n => SPACING[n % SPACING.length] ?? 1))).map(packet => packet.timestamp)
+			let tick = 0
+
+			expect(times, String(i)).toHaveLength(50)
+
+			for (const [n, time] of times.entries()) {
+				expect(time, `${String(i)} ${String(n)}`).toBeCloseTo(tick / 600, 6)
+				tick += SPACING[n % SPACING.length] ?? 1
+			}
+		}
+	})
+
+	it("counts order counts one a frame, once a picture shows they do, as Apple's encoders write them", async () => {
+		// Each group's order counts in decode order: a key picture, then P pictures with three B pictures before them.
+		const RANKS = [0, 4, 2, 1, 3, 8, 6, 5, 7, 11, 10, 9]
+		const { poc } = defined(parseAvcSps(Uint8Array.from(parameterSets().sps)))
+		let i = 0
+		const picture = (data: number[]): number[] => {
+			const rank = RANKS[i++ % RANKS.length] ?? 0
+
+			return rank === 0
+				? data
+				: annexB(coded(0x41, [0, null], [0, null], [0, null], [1, poc.log2MaxFrameNum], [rank, poc.log2MaxPocLsb]))
+		}
+		const pictures = await picturesOf(relaid(24, [], picture))
+
+		// The first group's opening pictures come before one that tells.
+		for (const [n, packet] of [...pictures.entries()].slice(12)) {
+			const group = Math.floor(n / 12) * 12
+
+			expect(Math.round(packet.timestamp / FRAME), String(n)).toBe(group + (RANKS[n - group] ?? 0))
+		}
+	})
+
+	it("reads H.264 whose parameter sets only the stream format holds, as an avcC or Annex B", async () => {
+		const { sps, pps } = parameterSets()
+		const annexB = [0, 0, 0, 1, ...sps, 0, 0, 0, 1, ...pps]
+		const avcC = [1, ...sps.slice(1, 4), 0xff, 0xe1, ...le(sps.length, 2).reverse(), ...sps, 1, ...le(pps.length, 2).reverse(), ...pps]
+		const bare = (data: number[]): number[][] => nalsOf(data).filter(nal => nalType(nal) !== 7 && nalType(nal) !== 8)
+		const plain = await picturesOf(relaid(1))
+		const files = [
+			relaid(24, avcC, data => bare(data).flatMap(nal => [...le(nal.length, 4).reverse(), ...nal])),
+			relaid(24, annexB, data => bare(data).flatMap(nal => [0, 0, 0, 1, ...nal])),
+			// Extra data that holds no parameter sets: the pictures carry them.
+			relaid(24, [0, 0, 0, 0])
+		]
+
+		for (const [i, file] of files.entries()) {
+			const video = defined(await new Input({ formats: [AVI], source: new BufferSource(file) }).getPrimaryVideoTrack())
+			const config = defined(await video.getDecoderConfig())
+
+			expect(await video.getCodec(), String(i)).toBe("avc")
+			expect(config.description === undefined, String(i)).toBe(i !== 0)
+			expect(
+				(await picturesOf(file)).map(packet => Math.round(packet.timestamp / FRAME)),
+				String(i)
+			).toEqual(plain.map(packet => Math.round(packet.timestamp / FRAME)))
+		}
+	})
+})
+
+// ── A synthetic OpenDML file ──
 
 function le(value: number, bytes: number): number[] {
 	return Array.from({ length: bytes }, (_, i) => Math.floor(value / 256 ** i) & 0xff)

@@ -70,6 +70,88 @@ describe("selectAudioTrack", () => {
 	})
 })
 
+describe("selectAudioTrack with commentary and undecodable tracks", () => {
+	type Codec = "aac" | "dts" | "truehd"
+
+	function pick(
+		list: readonly { lang: string | null; codec: Codec; commentary?: boolean; default?: boolean }[],
+		options: { userLanguages?: string[]; rememberedLang?: string; explicitIndex?: number } = {}
+	): number {
+		return selectAudioTrack(
+			list.map(track => ({ lang: track.lang, default: track.default === true, commentary: track.commentary })),
+			{
+				userLanguages: ["en-US"],
+				...options,
+				playable: (_track, i) => list[i]?.codec === "aac",
+				decodable: (_track, i) => list[i]?.codec !== "truehd"
+			}
+		)
+	}
+
+	const dts = { lang: "eng", codec: "dts", default: true } as const
+	const truehd = { lang: "eng", codec: "truehd", default: true } as const
+	const commentary = { lang: "eng", codec: "aac", commentary: true } as const
+
+	it.each([undefined, "en"])("never starts on commentary while the main audio can be converted (remembered %s)", rememberedLang => {
+		const options = rememberedLang === undefined ? {} : { rememberedLang }
+
+		expect(pick([dts, commentary], options)).toBe(0)
+		expect(pick([commentary, dts], options)).toBe(1)
+		expect(pick([dts, { lang: "eng", codec: "aac" }, commentary], options)).toBe(1)
+		expect(pick([dts, commentary, { lang: "eng", codec: "aac" }], options)).toBe(2)
+	})
+
+	it.each([undefined, "en"])("prefers a track that can be heard to one with no decoder (remembered %s)", rememberedLang => {
+		const options = rememberedLang === undefined ? {} : { rememberedLang }
+
+		expect(pick([truehd, { lang: "eng", codec: "dts" }, commentary], options)).toBe(1)
+		// Commentary rather than silence.
+		expect(pick([truehd, commentary], options)).toBe(1)
+		expect(pick([truehd, { ...commentary, codec: "dts" }], options)).toBe(1)
+		expect(pick([truehd, { ...commentary, codec: "dts" }, commentary], options)).toBe(2)
+		expect(pick([truehd], options)).toBe(0)
+	})
+
+	it("starts on the film's own audio, not on a commentary in a preferred language", () => {
+		const spoken = { ...commentary, lang: "eng" }
+
+		expect(pick([{ lang: "jpn", codec: "aac" }, spoken])).toBe(0)
+		expect(pick([spoken, { lang: null, codec: "dts" }])).toBe(1)
+		expect(pick([{ lang: "jpn", codec: "truehd" }, { lang: "jpn", codec: "dts" }, spoken])).toBe(1)
+		expect(pick([{ lang: "jpn", codec: "truehd" }, spoken])).toBe(1)
+		expect(pick([{ ...commentary, lang: "jpn" }, spoken])).toBe(1)
+	})
+
+	it("hears the default language through its other track when the default has no decoder", () => {
+		expect(
+			pick([
+				{ lang: "jpn", codec: "truehd", default: true },
+				{ lang: "jpn", codec: "dts" }
+			])
+		).toBe(1)
+		// A default track that can be converted is not given up for a copy.
+		expect(
+			pick([
+				{ lang: "jpn", codec: "dts", default: true },
+				{ lang: "jpn", codec: "aac" }
+			])
+		).toBe(0)
+	})
+
+	it("keeps explicit picks and a language only commentary has", () => {
+		expect(pick([dts, commentary], { explicitIndex: 1 })).toBe(1)
+		expect(
+			pick(
+				[
+					{ lang: "eng", codec: "aac", default: true },
+					{ ...commentary, lang: "ger" }
+				],
+				{ rememberedLang: "de" }
+			)
+		).toBe(1)
+	})
+})
+
 describe("selectSubtitleTrack", () => {
 	const select = (tracks: SubtitleTrackInfo[], mode: SubtitleMode, audioLang: string | null, extra: object = {}) =>
 		selectSubtitleTrack(tracks, { mode, audioLang, userLanguages: ["en-US"], ...extra })
@@ -154,6 +236,26 @@ describe("selectSubtitleTrack", () => {
 		expect(select(tracks, "smart", "jpn", { remembered: "none", explicitIndex: 0 })).toBe(0)
 		expect(select(tracks, "smart", "jpn", { explicitIndex: -1 })).toBe(-1)
 		expect(select(tracks, "smart", "jpn", { explicitIndex: 99 })).toBe(-1)
+	})
+
+	it("smart: under foreign audio a forced-only track never beats a full one, whatever its place or flags", () => {
+		const full = sub("eng", { external: true })
+		const forced = sub("eng", { external: true, forced: true })
+
+		expect(select([forced, full], "smart", "jpn")).toBe(1)
+		expect(select([full, forced], "smart", "jpn")).toBe(0)
+		expect(select([sub("eng", { default: true, forced: true }), sub("eng")], "smart", "jpn")).toBe(1)
+		expect(select([forced, sub("eng")], "smart", "jpn")).toBe(1)
+		expect(select([forced], "smart", "jpn")).toBe(0)
+	})
+
+	it("smart: a plain track beats a hearing-impaired one of the same tier and language", () => {
+		const plain = sub("eng", { external: true })
+		const sdh = sub("eng", { external: true, hi: true })
+
+		expect(select([sdh, plain], "smart", "jpn")).toBe(1)
+		expect(select([plain, sdh], "smart", "jpn")).toBe(0)
+		expect(select([sdh], "smart", "jpn")).toBe(0)
 	})
 
 	it("falls through when the remembered language is absent", () => {

@@ -48,6 +48,10 @@ const SPS = [
 const PPS = [0x68, 0xef, 0x89, 0xcb]
 const AVCC = [0x01, 0x64, 0x00, 0x1f, 0xff, 0xe1, ...be(SPS.length, 2), ...SPS, 0x01, ...be(PPS.length, 2), ...PPS]
 
+// Main profile, 64x48, no VUI: no timing.
+const UNTIMED_SPS = [0x67, 0x4d, 0x00, 0x0a, 0xf4, 0x23, 0xc8]
+const UNTIMED_AVCC = [0x01, 0x4d, 0x00, 0x0a, 0xff, 0xe1, ...be(UNTIMED_SPS.length, 2), ...UNTIMED_SPS, 0x01, ...be(PPS.length, 2), ...PPS]
+
 // ── AVI ──
 
 function riffChunk(id: string, data: Uint8Array | number[]): Uint8Array {
@@ -100,6 +104,19 @@ function avi(video: string, withSps: boolean, flags = 0x10, junk = 0, idx1: Uint
 	return concat(text("RIFF"), le(body.length, 4), body)
 }
 
+// A picture stream alone, its BITMAPINFOHEADER followed by `extra`, one chunk per entry of `chunks`.
+function pictureAvi(video: string, extra: number[], chunks: number[][], rate = 25): Uint8Array {
+	const strf = [...le(40 + extra.length, 4), ...bitmapInfo(video, 640, 360).slice(4), ...extra]
+	const hdrl = riffList(
+		"hdrl",
+		riffChunk("avih", new Uint8Array(56)),
+		riffList("strl", strh("vids", video, 1, rate, chunks.length), riffChunk("strf", strf))
+	)
+	const body = concat(text("AVI "), hdrl, riffList("movi", ...chunks.map(chunk => riffChunk("00dc", chunk))))
+
+	return concat(text("RIFF"), le(body.length, 4), body)
+}
+
 describe("probeVideo — AVI", () => {
 	it("reads the stream headers, an in-band SPS and the index flag", async () => {
 		expect(await probe(avi("H264", true))).toMatchObject({
@@ -138,6 +155,69 @@ describe("probeVideo — AVI", () => {
 		const lists = await aviLists((start, length) => readBytes(source, start, length), file.length)
 
 		expect(lists.idx1).toEqual({ start: file.length - 32, end: file.length })
+	})
+
+	it("names H.264 from the parameter sets its stream format holds, before those in band", async () => {
+		const lengthPrefixed = [0, 0, 0, 2, 0x65, 0x88]
+		const annexB = [0, 0, 0, 1, ...SPS, 0, 0, 0, 1, ...PPS]
+
+		expect((await probe(pictureAvi("avc1", AVCC, [lengthPrefixed])))?.video).toMatchObject({
+			codec: "h264",
+			codecString: "avc1.64001f"
+		})
+		expect((await probe(pictureAvi("H264", annexB, [[0, 0, 0, 1, 0x65, 0x88]])))?.video?.codecString).toBe("avc1.64001f")
+		// Extra data without an SPS leaves the pictures' own to name it.
+		expect((await probe(pictureAvi("H264", [0, 0, 0, 0], [[...annexB, 0, 0, 0, 1, 0x65, 0x88]])))?.video?.codecString).toBe(
+			"avc1.64001f"
+		)
+		expect((await probe(pictureAvi("H264", [0, 0, 0, 0], [[0, 0, 0, 1, 0x65, 0x88]])))?.video?.codecString).toBeNull()
+	})
+
+	it("reads the frame rate of a stream padded with empty chunks from its pictures' spacing", async () => {
+		// A stream copy at 600 ticks a second: a picture every 24, the ticks between them empty chunks.
+		const padded = (count: number, step: (picture: number) => number): number[][] =>
+			Array.from({ length: count }, (_, i) => [[1, 2, 3], ...Array.from({ length: step(i) - 1 }, () => [])]).flat()
+		const fps = async (chunks: number[][], extra: number[] = []): Promise<number | undefined> =>
+			(await probe(pictureAvi(extra.length === 0 ? "XVID" : "avc1", extra, chunks, 600)))?.video?.fps
+
+		expect(await fps(padded(10, () => 24))).toBe(25)
+		// One dropped picture, and one late one, are not the spacing.
+		expect(await fps(padded(10, i => (i === 0 ? 40 : 24)))).toBe(25)
+		// A rate that is no whole number of ticks: 24 pictures a second and the SPS saying so.
+		expect(await fps(padded(12, i => (i % 6 === 5 ? 26 : 25)))).toBeCloseTo(600 / (301 / 12), 1)
+		expect(
+			await fps(
+				padded(10, i => (i === 3 ? 26 : 25)),
+				AVCC
+			)
+		).toBe(24)
+		// Too few pictures to tell a spacing from a dropped one.
+		expect(await fps(padded(2, () => 24))).toBe(600)
+		expect((await probe(pictureAvi("XVID", [], [[1], [], [2], [3], [4], [5]], 25)))?.video?.fps).toBe(25)
+	})
+
+	it("keeps a header's rate that is one for pictures, where the first of them are missing some between them", async () => {
+		const spaced = (steps: number[]): number[][] =>
+			steps.flatMap(step => [[1, 2, 3], ...Array.from({ length: step - 1 }, (): number[] => [])])
+		const fps = async (rate: number, steps: number[], extra: number[] = []): Promise<number | undefined> =>
+			(await probe(pictureAvi(extra.length === 0 ? "XVID" : "avc1", extra, spaced(steps), rate)))?.video?.fps
+		const thirds = new Array<number>(10).fill(3)
+
+		expect(await fps(30, thirds)).toBe(30)
+		// The SPS states 24 frames a second.
+		expect(await fps(24, thirds, AVCC)).toBe(24)
+		expect(await fps(72, thirds, AVCC)).toBe(24)
+		// Every other tick a picture, but for rounding: as the SPS states, or throughout where it states nothing.
+		const seconds = new Array<number[]>(8).fill([2, 2, 1, 3]).flat()
+
+		expect(await fps(48, seconds, AVCC)).toBe(24)
+		expect(await fps(60, seconds, UNTIMED_AVCC)).toBe(30)
+		expect(await fps(60, seconds)).toBe(60)
+		expect(await fps(60, seconds.slice(0, 8), UNTIMED_AVCC)).toBe(60)
+		expect(await fps(60, [...seconds, 9, 9, 9, 9, 9], UNTIMED_AVCC)).toBe(60)
+		expect(await fps(60, thirds, UNTIMED_AVCC)).toBe(60)
+		// A picture on the very next tick: the header's rate is theirs, whatever the SPS states.
+		expect(await fps(72, [...thirds, 1, 3], AVCC)).toBe(72)
 	})
 
 	it("survives truncation", async () => {
@@ -222,6 +302,45 @@ describe("probeVideo — FLV", () => {
 
 	it("times a file without onMetaData by its last tag", async () => {
 		expect(await probe(flv(false))).toMatchObject({ durationSec: 9, index: "none", video: { codec: "h264" } })
+	})
+
+	it("leaves a file without a stated duration untimed where its end is no whole tag", async () => {
+		const file = flv(false)
+		const cut = (tail: number[]): Promise<VideoProbe | null> => probe(concat(file, tail))
+		// The first bytes of a tag, the last four of which point into the middle of another.
+		const inside = [9, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0x27, 1, 9, 9]
+		const whole = file.length + inside.length
+
+		expect(await cut([...inside, ...be(whole - 40, 4)])).toMatchObject({ durationSec: null, video: { codec: "h264" } })
+		// The last whole tag's start, but not its size.
+		expect(await cut([...inside, ...be(whole - (file.length - 4 - 19), 4)])).toMatchObject({ durationSec: null })
+		expect(await cut([...inside, 0, 0, 0, 0])).toMatchObject({ durationSec: null })
+	})
+
+	it("finds the streams a header's flags leave out, and calls an empty result incomplete", async () => {
+		const flagged = (flags: number, bytes: Uint8Array): Uint8Array => {
+			const out = bytes.slice()
+
+			out[4] = flags
+
+			return out
+		}
+		const only = (flags: number, type: number, data: number[]): Uint8Array =>
+			concat(text("FLV"), [1, flags, ...be(9, 4), 0, 0, 0, 0], ...Array.from({ length: 40 }, (_, i) => flvTag(type, i * 40, data)))
+
+		for (const flags of [0x00, 0x01, 0x04, 0x05]) {
+			expect(await probe(flagged(flags, flv(true)))).toMatchObject({
+				video: { codec: "h264", codecString: "avc1.64001f" },
+				audio: [{ codec: "aac" }],
+				partial: false
+			})
+		}
+
+		// A stream neither announced nor there leaves the record complete; an announced one that is missing does not.
+		expect(await probe(only(0x01, 9, [0x12, 1, 2]))).toMatchObject({ video: { codec: "h263" }, audio: [], partial: false })
+		expect(await probe(only(0x04, 8, [0x3f, 0, 0]))).toMatchObject({ video: null, audio: [{ codec: "pcm" }], partial: false })
+		expect(await probe(only(0x05, 9, [0x12, 1, 2]))).toMatchObject({ video: { codec: "h263" }, partial: true })
+		expect(await probe(only(0x00, 18, [0x02, ...amfString("other")]))).toMatchObject({ video: null, audio: [], partial: true })
 	})
 
 	it("names Sorenson H.263 and VP6, which no browser decodes", async () => {
@@ -382,6 +501,11 @@ function mpegPs(extension: boolean, length = 0): Uint8Array {
 	return out
 }
 
+// Audio alone: one PES of stream `id` per payload.
+function audioPs(id: number, payloads: number[][]): Uint8Array {
+	return Uint8Array.from(payloads.flatMap((payload, i) => [...pack(), ...pes(id, 90_000 + i * 2160, payload)]))
+}
+
 describe("probeVideo — MPEG-PS", () => {
 	it("names MPEG-2 video, MPEG audio by layer and AC-3 in private stream 1, and spans the PTS head to tail", async () => {
 		const record = await probe(mpegPs(true))
@@ -418,6 +542,52 @@ describe("probeVideo — MPEG-PS", () => {
 		const file = Uint8Array.from([...pack(), ...pes(0xe0, 90_000, [...slices, ...sequenceHeader(true), 0, 0, 1, 0])])
 
 		expect((await probe(file))?.video).toMatchObject({ codec: "mpeg2", fourcc: "mp2v", w: 720, h: 576 })
+	})
+
+	it("finds the first audio frame of a stream cut inside one, however long the frame", async () => {
+		// 224 kbit/s at 48 kHz: 672-byte MP2 frames. 448 kbit/s 5.1 at 48 kHz: 1792-byte AC-3 frames.
+		const mp2 = [0xff, 0xfd, 0xb4, 0x00, ...new Array<number>(668).fill(0x55)]
+		const ac3 = [0x0b, 0x77, 0, 0, 0x1e, 0x40, 0xe1, 0, ...new Array<number>(1784).fill(0x55)]
+		const cutAt = (frame: number[], offset: number): number[][] => {
+			const bytes = Array.from({ length: 6 }, () => frame)
+				.flat()
+				.slice(offset)
+
+			return Array.from({ length: Math.ceil(bytes.length / 500) }, (_, i) => bytes.slice(i * 500, (i + 1) * 500))
+		}
+
+		// 172 and 292 leave the first header split across two PES packets.
+		for (const offset of [0, 64, 172, 174, 400, 671]) {
+			expect((await probe(audioPs(0xc0, cutAt(mp2, offset))))?.audio[0], String(offset)).toMatchObject({
+				codec: "mp2",
+				ch: 2,
+				rate: 48000
+			})
+		}
+
+		for (const offset of [0, 64, 292, 1000, 1290, 1791]) {
+			const payloads = cutAt(ac3, offset).map(data => [0x80, 1, 0, 1, ...data])
+			const record = await probe(audioPs(0xbd, payloads))
+
+			expect(record?.audio[0], String(offset)).toMatchObject({ codec: "ac3", ch: 6, rate: 48000 })
+			expect(record?.partial).toBe(false)
+		}
+	})
+
+	it("takes an MPEG audio header no second one follows only where nothing else can be told", async () => {
+		const lone = [0xff, 0xfd, 0xb4, 0x00]
+		const noise = (length: number): number[] => new Array<number>(length).fill(0x55)
+		const first = async (bytes: number[]): Promise<string | null | undefined> => (await probe(audioPs(0xc0, [bytes])))?.audio[0]?.codec
+
+		// Data that is no MPEG audio, a sync word somewhere in it.
+		expect(await first([...noise(3000), ...lone, ...noise(3000)])).toBeNull()
+		// In the first bytes: the stream may end before its second frame, or its frames may state no length.
+		expect(await first([...noise(20), ...lone, ...noise(100)])).toBe("mp2")
+		expect(await first([0xff, 0xfd, 0x04, 0x00, ...noise(3000)])).toBe("mp2")
+		// A false header (layer I) before the stream's real frames.
+		const frame = [...lone, ...noise(668)]
+
+		expect(await first([0xff, 0xff, 0x14, 0x00, ...noise(40), ...frame, ...frame, ...frame])).toBe("mp2")
 	})
 
 	it("still names a map-less Annex B H.264 stream", async () => {

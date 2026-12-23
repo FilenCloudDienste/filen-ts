@@ -163,6 +163,19 @@ describe("Set as show", () => {
 		expect(showDestination({ plan, target })).toBe(newSeriesId("a"))
 	})
 
+	it("names the new series by the first title's key, which an older file or its directory may hold", () => {
+		const first = { ...source("newer", "S01E01.mkv"), subject: subject("s:older", "movie", "newer") }
+		const plan = planEpisodes({ sources: [first, source("b", "S01E02.mkv")], taken: [] })
+		const target = { kind: "new", name: "My Show" } as const
+		const seriesKey = `d:${newSeriesId("older")}`
+
+		expect(activeLibraryOverrides(apply(setShowEdit({ plan, target })))).toMatchObject({
+			"s:b": { mergeInto: seriesKey },
+			[seriesKey]: { title: "My Show" }
+		})
+		expect(showDestination({ plan, target })).toBe(newSeriesId("older"))
+	})
+
 	it("stores no series name when it is the first title's own", () => {
 		const plan = planEpisodes({ sources: [source("a", "S01E01.mkv")], taken: [] })
 		const doc = apply(setShowEdit({ plan, target: { kind: "new", name: " a " } }))

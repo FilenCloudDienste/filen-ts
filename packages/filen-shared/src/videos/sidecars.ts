@@ -1,6 +1,6 @@
 // Files that describe a video rather than being one: subtitles, artwork, .nfo and .edl, matched by name only.
 
-import { normalizeLanguage } from "./languages"
+import { languageTag, languagesMatch, normalizeLanguage } from "./languages"
 
 export type SidecarSubtitleFormat = "srt" | "vtt" | "ass" | "ssa" | "microdvd" | "smi" | "vobsub" | "pgs"
 
@@ -126,6 +126,27 @@ export function parseUnmatchedSubtitleName(stem: string): SubtitleNameInfo {
 	}
 
 	return parseSubtitleTokens(tokens.slice(from))
+}
+
+// The language read from a subtitle's file name, with the script or region the name states ("Movie.zh-Hant.srt", "zh" →
+// "zh-hant"); `language` itself when the name states none.
+export function subtitleLanguageTag(fileName: string, language: string | null): string | null {
+	if (language === null) {
+		return null
+	}
+
+	const tokens = fileName.split(".")
+
+	// The last token naming the language is the one parseSubtitleTokens took; the extension is none.
+	for (let i = tokens.length - 2; i >= 0; i--) {
+		const token = (tokens[i] ?? "").trim().replace(TRACK_NUMBER, "")
+
+		if (languagesMatch(token, language)) {
+			return languageTag(token)
+		}
+	}
+
+	return language
 }
 
 export type ArtSlot = "poster" | "backdrop" | "logo" | "thumb"

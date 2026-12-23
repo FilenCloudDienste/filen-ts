@@ -1,5 +1,6 @@
 import { compareIds, compareNames } from "@filen/shared"
 import {
+	latestPlayedVersions,
 	selectSeriesPrimaryAction,
 	type ContinueWatchingCard,
 	type HomeEntry,
@@ -129,10 +130,10 @@ export function titleCard({
 	}
 }
 
-// What a title's Play starts: a series' next or in-progress episode, else its primary video, resumed when it has a
-// resume point.
+// What a title's Play starts: a series' next or in-progress episode, else the version its bar is of
+// (latestPlayedVersions) from its resume point, else its primary video: marking a title watched plays all its versions.
 export function titlePlay(
-	{ index, entries }: Pick<TitleWatchData, "index" | "entries">,
+	{ index }: Pick<TitleWatchData, "index">,
 	title: VideoTitleView
 ): { stableUuid: string; resumeSec: number } | null {
 	if (title.unsupported) {
@@ -154,11 +155,12 @@ export function titlePlay(
 		return null
 	}
 
-	const entry = entries.get(title.primary.stableUuid)
+	const latest = latestPlayedVersions(index).get(title.id)
+	const resume = latest?.state.inProgress === true ? latest : undefined
 
 	return {
-		stableUuid: title.primary.stableUuid,
-		resumeSec: entry?.state.inProgress === true ? entry.state.positionSec : 0
+		stableUuid: resume?.video.id ?? title.primary.stableUuid,
+		resumeSec: resume?.state.positionSec ?? 0
 	}
 }
 

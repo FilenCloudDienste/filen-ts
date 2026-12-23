@@ -29,14 +29,14 @@ import {
 
 export const CATALOG_MAGIC = 0x54435646 // "FVCT" read as a little-endian u32
 // Bump when the views it stores change shape or meaning (view.logic, catalog.logic's derived selections).
-export const CATALOG_FORMAT_VERSION = 2
+export const CATALOG_FORMAT_VERSION = 3
 export const CATALOG_HEADER_BYTES = 88
 
 // Titles, videos, refs or strings written between yields of encodeCatalogSteps.
 const ENCODE_STEP = 512
 const TITLE_U32 = 12
 const TITLE_U16 = 5
-const ITEM_U32 = 10
+const ITEM_U32 = 11
 const LATEST_U32 = 4
 
 const KINDS = ["movie", "series", "other"] as const
@@ -363,7 +363,8 @@ export function* encodeCatalogSteps({
 				strings.add(item.folder),
 				item.season,
 				item.episode,
-				item.episodeEnd
+				item.episodeEnd,
+				item.date
 			],
 			index * ITEM_U32
 		)
@@ -838,6 +839,7 @@ class FileItems implements CatalogItems {
 				season: u32[t + 7] ?? 0,
 				episode: u32[t + 8] ?? 0,
 				episodeEnd: u32[t + 9] ?? 0,
+				date: u32[t + 10] ?? 0,
 				episodeTitle: text(u32[t + 3]),
 				group: text(u32[t + 4]),
 				label: text(u32[t + 5]),

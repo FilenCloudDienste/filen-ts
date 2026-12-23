@@ -7,6 +7,7 @@ import {
 	episodeCode,
 	locateInStack,
 	nextUnwatchedInSeason,
+	pickVersion,
 	resolveWatchTarget,
 	stackProgress
 } from "@/features/videos/lib/player/watchTarget.logic"
@@ -148,6 +149,21 @@ describe("watch targets", () => {
 		expect(resolveWatchTarget(movie, "cd2")?.parts.map(entry => entry.file.stableUuid)).toEqual(["cd1", "cd2"])
 		expect(resolveWatchTarget(movie, "uhd")?.versionLabel).toBe("4K")
 		expect(resolveWatchTarget(movie, "trailer")).toMatchObject({ key: "trailer", kind: "extra", itemClass: "extra" })
+	})
+
+	it("falls back to a version that can be played, not to the first when that one can't", () => {
+		const wmv = { ...part("wmv"), container: "wmv", unsupported: true }
+		const versions = [
+			{ label: "1080p", parts: [wmv] },
+			{ label: "720p", parts: [part("mp4")] }
+		]
+		const movie: VideoTitleDetail = { kind: "movie", title: title("m", "movie", null), versions, extras: [], nfo: null }
+
+		expect(resolveWatchTarget(movie, null)?.key).toBe("mp4")
+		// Asked for by its file, a version stays the one that opens.
+		expect(resolveWatchTarget(movie, "wmv")?.key).toBe("wmv")
+		expect(pickVersion(versions, null, "1080p")?.label).toBe("720p")
+		expect(pickVersion(versions.slice(0, 1), null, "720p")?.label).toBe("1080p")
 	})
 
 	it("codes episodes", () => {

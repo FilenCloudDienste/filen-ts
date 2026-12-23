@@ -24,8 +24,11 @@ import {
 	videoFileKind,
 	type EpisodeMatch,
 	type SeasonPackName,
+	type TitleYear,
 	type VideoFileKind
 } from "./naming"
+import type { LibraryOverride } from "./libraryConfig"
+import { episodeOverrideKey, newSeriesId, seriesOverrideKey } from "./overrides"
 import {
 	directoryArtName,
 	parseSubtitleTokens,
@@ -44,7 +47,7 @@ import { groupStacks } from "./stacks"
 import { commonStemPrefix, compareVersionCandidates, compareVideoIds, compareVideoNames, versionLabel, versionSuffix } from "./versions"
 
 // Bumped whenever a rule change can classify the same listing differently, so persisted results get rebuilt.
-export const CLASSIFIER_VERSION = 3
+export const CLASSIFIER_VERSION = 4
 
 // "No file" in any file-index slot.
 export const NO_FILE = -1
@@ -81,6 +84,10 @@ export interface LibraryScanInput {
 	files: readonly LibraryScanFile[]
 	// Merge keys a manual correction keeps apart: same-titled series in different roots stay separate series.
 	splitMergeKeys?: ReadonlySet<string> | undefined
+	// What correctedReleasesOf gives: directories of single episodes that stay titles of their own, and series to keep.
+	correctedReleases?: ReadonlySet<string> | undefined
+	// What correctedExtrasOf gives: files named like extras that stay the episodes or titles they were corrected as.
+	correctedExtras?: ReadonlySet<string> | undefined
 	// Uuids of `.ts`/`.mts` files a read of their content found to be no transport stream.
 	notTransportStream?: ReadonlySet<string> | undefined
 }
@@ -304,6 +311,21 @@ function fillArt(into: LibraryArt, from: { poster: number; backdrop: number; log
 	}
 }
 
+// Gives a series the show and season artwork of one of its directories: over what it has already, or under it.
+function addSeriesArt(series: SeriesBuild, sidecars: DirSidecars, over: boolean): void {
+	const art = emptyArt()
+
+	fillArt(art, over ? sidecars.art : series.art)
+	fillArt(art, over ? series.art : sidecars.art)
+	series.art = art
+
+	for (const [number, seasonArt] of sidecars.seasonArt ?? []) {
+		if (over || !series.seasonArt.has(number)) {
+			series.seasonArt.set(number, seasonArt)
+		}
+	}
+}
+
 interface DirListing {
 	videos: number[]
 	subtitles: number[]
@@ -311,6 +333,41 @@ interface DirListing {
 	nfos: number[]
 	edls: number[]
 	dirs: number[]
+}
+
+const NO_VIDEOS: readonly number[] = []
+
+// Videos of one directory by lowercase stem. Several share one when only their extensions differ.
+class StemIndex {
+	private readonly byStem = new Map<string, number>()
+	// Every video of a stem that has more than one.
+	private shared: Map<string, number[]> | null = null
+
+	public add(stem: string, video: number): void {
+		const first = this.byStem.get(stem)
+
+		if (first === undefined) {
+			this.byStem.set(stem, video)
+
+			return
+		}
+
+		this.shared ??= new Map()
+
+		const videos = this.shared.get(stem)
+
+		if (videos === undefined) {
+			this.shared.set(stem, [first, video])
+		} else {
+			videos.push(video)
+		}
+	}
+
+	public get(stem: string): readonly number[] {
+		const video = this.byStem.get(stem)
+
+		return video === undefined ? NO_VIDEOS : (this.shared?.get(stem) ?? [video])
+	}
 }
 
 interface DirSidecars {
@@ -387,6 +444,112 @@ interface SeriesBuild {
 	extras: LibraryExtra[]
 }
 
+interface ReleaseSeries {
+	series: SeriesBuild
+	code: number
+	// Of the directory that lends the series its id: PACK_ORDER, or its episode's place in the show.
+	order: number
+}
+
+// A season pack lends the series its id before any directory of a single episode does, unless a correction is stored
+// for the series under the latter's.
+const PACK_ORDER = -1
+const CORRECTED_ORDER = -2
+
+interface LooseSeries {
+	series: SeriesBuild
+	code: number
+	// identityKey of the show name.
+	title: string
+}
+
+// A directory released for a single episode ("Show.S01E02.720p-GRP").
+interface ReleasedEpisode {
+	// Raw show name.
+	show: string
+	order: number
+}
+
+interface ReleaseName extends TitleYear {
+	match: EpisodeMatch
+	// Raw show name.
+	show: string
+}
+
+// The show and episode a directory's name gives; null without a show name before an explicit marker.
+function parseReleaseName(name: string): ReleaseName | null {
+	const match = parseEpisode(name, false)
+
+	if (match === null || !match.explicit) {
+		return null
+	}
+
+	const show = trimTrailingSeparators(name.slice(0, match.start))
+	const { title, year } = splitTitleYear(stripNameTags(show))
+
+	return identityKey(title).length === 0 ? null : { match, show, title, year }
+}
+
+// Corrections of release directories of single episodes, for the classifier: the directories one is stored for or
+// merges into (each was a title of its own when it was saved, and stays one), and the ids of series named after one.
+export function correctedReleasesOf(
+	overrides: Readonly<Record<string, LibraryOverride>>,
+	// The name of a directory of the library, undefined for any other id.
+	directoryName: (uuid: string) => string | undefined
+): Set<string> {
+	const directoryKey = seriesOverrideKey("")
+	const seriesId = newSeriesId("")
+	const out = new Set<string>()
+
+	for (const stored in overrides) {
+		for (const key of [stored, overrides[stored]?.mergeInto]) {
+			if (key?.startsWith(directoryKey) !== true) {
+				continue
+			}
+
+			const id = key.slice(directoryKey.length)
+			const name = directoryName(id.startsWith(seriesId) ? id.slice(seriesId.length) : id)
+
+			if (name !== undefined && parseReleaseName(name) !== null) {
+				out.add(id)
+			}
+		}
+	}
+
+	return out
+}
+
+// Files named like extras that a correction is stored for, by stable uuid: beside a flat show's episodes they were
+// episodes or titles of their own when it was saved, and stay ones.
+export function correctedExtrasOf(
+	overrides: Readonly<Record<string, LibraryOverride>>,
+	// The name of a file of the library, undefined for any other id.
+	fileName: (stableUuid: string) => string | undefined
+): Set<string> {
+	const fileKey = episodeOverrideKey("")
+	const out = new Set<string>()
+
+	for (const key in overrides) {
+		if (!key.startsWith(fileKey)) {
+			continue
+		}
+
+		const id = key.slice(fileKey.length)
+		const name = fileName(id)
+
+		if (name !== undefined && parseExtraName(name.slice(0, extensionDot(name))) !== null) {
+			out.add(id)
+		}
+	}
+
+	return out
+}
+
+// The earlier of two dates; 0 is an unknown one.
+function earlierDate(a: number, b: number): number {
+	return a === 0 || b === 0 ? a + b : Math.min(a, b)
+}
+
 interface PendingExtrasDir {
 	node: number
 	type: ExtraType
@@ -455,7 +618,10 @@ class LibraryClassifier {
 	private readonly series: SeriesBuild[] = []
 	private readonly others: LibraryOther[] = []
 	private pendingExtras: PendingExtrasDir[] = []
-	private readonly seasonPacks = new Map<string, { series: SeriesBuild; code: number }>()
+	// Series put together from release-named directories, by root, show name and year.
+	private readonly releaseSeries = new Map<string, ReleaseSeries>()
+	// Series made of loose episode files in a directory, by that directory.
+	private readonly looseSeries = new Map<number, LooseSeries>()
 	// Work done since the last yield, in entries (directories, files, titles) handled.
 	private work = 0
 
@@ -804,6 +970,14 @@ class LibraryClassifier {
 		return entry === undefined ? "" : (entry.stableUuid ?? entry.uuid)
 	}
 
+	private isCorrectedExtra(file: number): boolean {
+		return this.input.correctedExtras?.has(this.fileId(file)) === true
+	}
+
+	private compareFiles(a: number | undefined, b: number | undefined): number {
+		return compareVideoIds(this.fileId(a ?? NO_FILE), this.fileId(b ?? NO_FILE))
+	}
+
 	private videoFor(file: number): number {
 		const existing = this.videoOfFile[file] ?? -1
 
@@ -873,10 +1047,10 @@ class LibraryClassifier {
 			unmatched: [],
 			unmatchedByKey: null
 		}
-		const byStem = new Map<string, number>()
+		const byStem = new StemIndex()
 
 		for (const file of listing.videos) {
-			byStem.set(this.lowerStem(file), this.videoFor(file))
+			byStem.add(this.lowerStem(file), this.videoFor(file))
 		}
 
 		for (const file of listing.nfos) {
@@ -889,22 +1063,26 @@ class LibraryClassifier {
 			} else if (lower === "season") {
 				result.seasonNfo = file
 			} else {
-				const video = byStem.get(lower)
+				const videos = byStem.get(lower)
 
-				if (video === undefined) {
+				if (videos.length === 0) {
 					result.unmatched.push(file)
-				} else {
+				}
+
+				for (const video of videos) {
 					this.videoAt(video).nfo = file
 				}
 			}
 		}
 
 		for (const file of listing.edls) {
-			const video = byStem.get(this.lowerStem(file))
+			const videos = byStem.get(this.lowerStem(file))
 
-			if (video === undefined) {
+			if (videos.length === 0) {
 				result.unmatched.push(file)
-			} else {
+			}
+
+			for (const video of videos) {
 				this.videoAt(video).edl = file
 			}
 		}
@@ -913,26 +1091,23 @@ class LibraryClassifier {
 			this.attachImage(file, byStem, result)
 		}
 
-		const soleVideo = listing.videos.length === 1 ? (byStem.values().next().value ?? -1) : -1
-
 		if (listing.subtitles.length > 0) {
-			this.attachSubtitles(listing.subtitles, byStem, soleVideo, false, result.unmatched)
+			this.attachSubtitles(listing.subtitles, byStem, this.soleVideo(listing), false, result.unmatched)
 		}
 
 		for (const child of listing.dirs) {
 			const kind = sidecarDirKind(this.nodeName[child] ?? "")
 
 			if (kind === "subtitles") {
-				this.attachSubtitleDir(child, byStem, soleVideo, result.unmatched)
+				this.attachSubtitleDir(child, byStem, this.soleVideo(listing), result.unmatched)
 			} else if (kind === "metadata") {
 				const metadata = this.listing(child)
 
 				for (const file of metadata.images) {
 					const lower = this.lowerStem(file)
 					const owned = stemArtName(lower)
-					const video = byStem.get(owned?.art.slot === "thumb" ? owned.owner : lower)
 
-					if (video !== undefined) {
+					for (const video of byStem.get(owned?.art.slot === "thumb" ? owned.owner : lower)) {
 						this.stemArt(video).offer(METADATA_THUMB_ART, file)
 					}
 				}
@@ -942,15 +1117,45 @@ class LibraryClassifier {
 		return result
 	}
 
-	private attachImage(file: number, byStem: Map<string, number>, result: DirSidecars): void {
+	// The directory's only video, or the only main one beside its extras, as a list; empty when there are several. A video
+	// with a common-word suffix ("-clip") may be a title of its own, so it counts as a main one.
+	private soleVideo(listing: DirListing): readonly number[] {
+		const only = listing.videos[0]
+
+		if (only !== undefined && listing.videos.length === 1) {
+			return [this.videoFor(only)]
+		}
+
+		let main = NO_FILE
+
+		for (const file of listing.videos) {
+			const extra = this.seriesExtra(this.stem(file))
+
+			if (extra !== null && !isAmbiguousExtraType(extra.type)) {
+				continue
+			}
+
+			if (main !== NO_FILE) {
+				return NO_VIDEOS
+			}
+
+			main = file
+		}
+
+		return main === NO_FILE ? NO_VIDEOS : [this.videoFor(main)]
+	}
+
+	private attachImage(file: number, byStem: StemIndex, result: DirSidecars): void {
 		const lower = this.lowerStem(file)
-		const ownVideo = byStem.get(lower)
+		const ownVideos = byStem.get(lower)
 
-		if (ownVideo !== undefined) {
-			const art = this.stemArt(ownVideo)
+		if (ownVideos.length > 0) {
+			for (const video of ownVideos) {
+				const art = this.stemArt(video)
 
-			art.offer(STEM_IMAGE_ART, file)
-			art.offer(STEM_IMAGE_THUMB_ART, file)
+				art.offer(STEM_IMAGE_ART, file)
+				art.offer(STEM_IMAGE_THUMB_ART, file)
+			}
 
 			return
 		}
@@ -981,21 +1186,24 @@ class LibraryClassifier {
 		}
 
 		const owned = stemArtName(lower)
-		const video = owned === null ? undefined : byStem.get(owned.owner)
+		const videos = owned === null ? NO_VIDEOS : byStem.get(owned.owner)
 
-		if (owned !== null && video !== undefined) {
-			this.stemArt(video).offer(owned.art, file)
-		} else {
+		if (owned === null || videos.length === 0) {
 			result.unmatched.push(file)
+
+			return
+		}
+
+		for (const video of videos) {
+			this.stemArt(video).offer(owned.art, file)
 		}
 	}
 
-	// `soleVideo` takes subtitles that name no video when the directory holds exactly one; otherwise they go to
-	// `unmatched`.
+	// `unnamed` are the videos that take subtitles naming none; without any, those go to `unmatched`.
 	private attachSubtitles(
 		files: readonly number[],
-		byStem: Map<string, number>,
-		soleVideo: number,
+		byStem: StemIndex,
+		unnamed: readonly number[],
 		wholeStemIsTokens: boolean,
 		unmatched: number[]
 	): void {
@@ -1017,16 +1225,15 @@ class LibraryClassifier {
 				continue
 			}
 
-			let video = -1
+			let videos = NO_VIDEOS
 			let key = ""
 
 			if (!wholeStemIsTokens) {
 				// Longest video stem the subtitle stem equals or continues with ".": "Movie.en.forced" → "Movie".
 				for (let candidate = lower; ;) {
-					const found = byStem.get(candidate)
+					videos = byStem.get(candidate)
 
-					if (found !== undefined) {
-						video = found
+					if (videos.length > 0) {
 						key = candidate
 
 						break
@@ -1045,10 +1252,10 @@ class LibraryClassifier {
 			const stem = this.stem(file)
 			let info: SubtitleNameInfo
 
-			if (video >= 0) {
+			if (videos.length > 0) {
 				info = parseSubtitleTokens(tokensAfterKey(stem, key))
-			} else if (soleVideo >= 0) {
-				video = soleVideo
+			} else if (unnamed.length > 0) {
+				videos = unnamed
 				info = parseUnmatchedSubtitleName(stem)
 			} else {
 				unmatched.push(file)
@@ -1056,21 +1263,23 @@ class LibraryClassifier {
 				continue
 			}
 
-			this.videoAt(video).subtitles.push(subtitleEntry(file, format, info))
+			for (const video of videos) {
+				this.videoAt(video).subtitles.push(subtitleEntry(file, format, info))
+			}
 		}
 	}
 
 	// Subs/<video stem>/*.srt and loose Subs/*.srt.
-	private attachSubtitleDir(node: number, byStem: Map<string, number>, soleVideo: number, unmatched: number[]): void {
+	private attachSubtitleDir(node: number, byStem: StemIndex, unnamed: readonly number[], unmatched: number[]): void {
 		const listing = this.listing(node)
 
-		this.attachSubtitles(listing.subtitles, byStem, soleVideo, false, unmatched)
+		this.attachSubtitles(listing.subtitles, byStem, unnamed, false, unmatched)
 
 		for (const child of listing.dirs) {
-			const video = byStem.get((this.nodeName[child] ?? "").toLowerCase())
+			const videos = byStem.get((this.nodeName[child] ?? "").toLowerCase())
 
-			if (video !== undefined) {
-				this.attachSubtitles(this.listing(child).subtitles, byStem, video, true, unmatched)
+			if (videos.length > 0) {
+				this.attachSubtitles(this.listing(child).subtitles, byStem, videos, true, unmatched)
 			}
 		}
 	}
@@ -1229,6 +1438,14 @@ class LibraryClassifier {
 				return
 			}
 
+			const released = depth === 0 ? null : this.releasedEpisode(node, listing)
+
+			if (released !== null) {
+				this.addReleasedEpisode(node, root, listing, released)
+
+				return
+			}
+
 			evidence = rootType === "shows" && depth === 1 ? LAYOUT_SERIES : yield* this.seriesEvidence(node, listing)
 
 			if (evidence.isSeries && evidence.episodeFiles === null) {
@@ -1247,18 +1464,31 @@ class LibraryClassifier {
 		}
 
 		let videos = listing.videos
+		let ownSeries: SeriesBuild | null = null
 		let seriesOwner = OWNER_NONE
 
-		if (evidence.episodeFiles !== null) {
+		// Trailers of episodes make no series by themselves.
+		if (evidence.episodeFiles?.some(file => this.isCorrectedExtra(file) || this.seriesExtra(this.stem(file)) === null) === true) {
 			const { series, code } = this.newSeries(node, root, evidence.nameFromFiles)
+			const show = evidence.nameFromFiles.length > 0 ? evidence.nameFromFiles : (this.nodeName[node] ?? "")
 			const joined = new Set(evidence.episodeFiles)
 
 			for (const file of evidence.episodeFiles) {
-				this.addEpisode(series, file, this.stem(file), -1)
+				if (this.isCorrectedExtra(file)) {
+					this.addEpisode(series, file, this.stem(file), -1)
+				} else {
+					this.addSeriesVideo(series, file, -1)
+				}
 			}
 
 			videos = listing.videos.filter(file => !joined.has(file))
+			ownSeries = series
 			seriesOwner = code
+			this.looseSeries.set(node, {
+				series,
+				code,
+				title: identityKey(splitTitleYear(stripNameTags(show)).title)
+			})
 		}
 
 		if (rootType === "other") {
@@ -1273,7 +1503,7 @@ class LibraryClassifier {
 		}
 
 		const mains: number[] = []
-		const extras: { file: number; type: ExtraType; owner: string }[] = []
+		let extras: { file: number; type: ExtraType; owner: string }[] = []
 
 		for (const file of videos) {
 			const extra = parseExtraName(this.stem(file))
@@ -1290,7 +1520,7 @@ class LibraryClassifier {
 		}
 
 		const isRoot = depth === 0
-		let disc = false
+		const discDirs: number[] = []
 		let contentDirs = 0
 
 		for (const child of listing.dirs) {
@@ -1301,7 +1531,7 @@ class LibraryClassifier {
 			}
 
 			if (DISC_DIRS.has(name.toLowerCase())) {
-				disc = !isRoot
+				discDirs.push(child)
 
 				continue
 			}
@@ -1325,6 +1555,41 @@ class LibraryClassifier {
 			yield
 		}
 
+		// Without titles beside the episodes, every extra in a directory named after the show is the show's. In any other
+		// directory an extra has to be named after the show too; a bare "trailer.mkv" and the artwork only have to be alone
+		// with the show.
+		if (ownSeries !== null && mains.length === 0) {
+			const named = this.isNameOf(this.nodeName[node] ?? "", ownSeries)
+			const corrected = extras.filter(extra => isAmbiguousExtraType(extra.type) && this.isCorrectedExtra(extra.file))
+			const others: typeof extras = []
+
+			for (const extra of extras) {
+				if (corrected.includes(extra)) {
+					continue
+				}
+
+				if (named || (extra.owner.length > 0 && this.isNameOf(extra.owner, ownSeries))) {
+					ownSeries.extras.push(this.extraEntry(extra.file, extra.type))
+				} else {
+					others.push(extra)
+				}
+			}
+
+			extras = others
+
+			if (contentDirs === 0 && discDirs.length === 0 && others.every(extra => extra.owner.length === 0)) {
+				for (const extra of others) {
+					ownSeries.extras.push(this.extraEntry(extra.file, extra.type))
+				}
+
+				extras = []
+				addSeriesArt(ownSeries, sidecars, true)
+			}
+
+			extras.push(...corrected)
+		}
+
+		const disc = !isRoot && discDirs.length > 0
 		const movieAllowed = rootType !== "shows"
 		let folderMovie: MovieBuild | null = null
 
@@ -1338,6 +1603,10 @@ class LibraryClassifier {
 
 			if (disc || (single !== undefined && !cameraClip) || (groups.length > 1 && this.groupsAreVersions(node, mains, groups))) {
 				folderMovie = this.buildFolderMovie(node, root, mains, groups, sidecars, disc)
+
+				if (folderMovie.versions.length === 0) {
+					folderMovie.dateAdded = this.earliestAdded(discDirs)
+				}
 			}
 		}
 
@@ -1547,7 +1816,7 @@ class LibraryClassifier {
 		const byDirectory = entries.every(entry => entry.suffix !== null)
 		const prefix = byDirectory ? 0 : commonStemPrefix(entries.map(entry => entry.stem))
 
-		entries.sort(compareVersionCandidates)
+		entries.sort((a, b) => compareVersionCandidates(a, b) || this.compareFiles(a.files[0], b.files[0]))
 
 		let primary = entries.findIndex(entry => entry.suffix === "")
 
@@ -1594,6 +1863,17 @@ class LibraryClassifier {
 		}
 
 		return Number.isFinite(earliest) ? earliest : 0
+	}
+
+	// When the first video below any of `nodes` was added, 0 without one.
+	private earliestAdded(nodes: readonly number[]): number {
+		const files: number[] = []
+
+		for (const node of nodes) {
+			this.subtreeVideoFiles(node, files)
+		}
+
+		return files.reduce((earliest, file) => earlierDate(earliest, this.dateAdded(file)), 0)
 	}
 
 	private extraEntry(file: number, type: ExtraType): LibraryExtra {
@@ -1884,16 +2164,111 @@ class LibraryClassifier {
 
 	// Season packs of one show in one root ("Show.S01.1080p", "Show.S02.720p") form one series.
 	private addSeasonPack(node: number, root: number, listing: DirListing, pack: SeasonPackName): void {
-		const { title, year } = splitTitleYear(stripNameTags(pack.series))
-		const key = `${root}\u0000${identityKey(title)}\u0000${year}`
-		let entry = this.seasonPacks.get(key)
+		const { series, code } = this.joinReleaseSeries(node, root, pack.series, PACK_ORDER)
 
-		if (entry === undefined) {
-			entry = this.createSeries(this.nodeUuid[node] ?? "", root, pack.series)
-			this.seasonPacks.set(key, entry)
+		this.walkSeasonDir(node, listing, series, code, pack.season)
+	}
+
+	// Whether a file or directory name has the series' title, and no other year.
+	private isNameOf(name: string, series: SeriesBuild): boolean {
+		const { title, year } = displayTitle(name)
+
+		return identityKey(title) === identityKey(series.title) && (year === 0 || series.year === 0 || year === series.year)
+	}
+
+	// The series of a release-named directory: one per show in a root. The directory of the lowest order names it. A
+	// season pack gives it its own id; a directory of one episode, whose id a correction of just that episode is stored
+	// under, the id of the series the episode would start.
+	private joinReleaseSeries(node: number, root: number, show: string, order: number): ReleaseSeries {
+		const { title, year } = splitTitleYear(stripNameTags(show))
+		const key = `${root}\u0000${identityKey(title)}\u0000${year}`
+		const dirUuid = this.nodeUuid[node] ?? ""
+		const id = order === PACK_ORDER ? dirUuid : newSeriesId(dirUuid)
+		const existing = this.releaseSeries.get(key)
+
+		if (existing === undefined) {
+			const created = { ...this.createSeries(id, root, show), order }
+
+			this.releaseSeries.set(key, created)
+
+			return created
 		}
 
-		this.walkSeasonDir(node, listing, entry.series, entry.code, pack.season)
+		if (order < existing.order || (order === existing.order && order !== PACK_ORDER && compareVideoIds(id, existing.series.id) < 0)) {
+			existing.order = order
+			existing.series.id = id
+			existing.series.title = displayTitle(show).title
+		}
+
+		return existing
+	}
+
+	// A directory named after one episode of a show and holding just that episode, in however many files.
+	private releasedEpisode(node: number, listing: DirListing): ReleasedEpisode | null {
+		const uuid = this.nodeUuid[node] ?? ""
+		const name = listing.videos.length === 0 ? null : parseReleaseName(this.nodeName[node] ?? "")
+
+		if (name === null || this.input.correctedReleases?.has(uuid) === true) {
+			return null
+		}
+
+		const { match, show, title, year } = name
+		let found = false
+
+		for (const file of listing.videos) {
+			const stem = this.stem(file)
+
+			if (this.seriesExtra(stem) !== null) {
+				continue
+			}
+
+			const own = parseEpisode(stem, false)
+
+			if (own?.season !== match.season || own.episode !== match.episode || own.episodeEnd !== match.episodeEnd) {
+				return null
+			}
+
+			found = true
+		}
+
+		if (!found || listing.dirs.some(child => this.holdsTitles(child))) {
+			return null
+		}
+
+		// "Show (2010)/Show.S01E01-GRP": the show's own directory knows its year.
+		const parentName = this.nodeName[this.nodeParent[node] ?? -1] ?? ""
+		const parent = splitTitleYear(stripNameTags(parentName))
+
+		return {
+			show: year === 0 && parent.year > 0 && identityKey(parent.title) === identityKey(title) ? parentName : show,
+			order: this.input.correctedReleases?.has(newSeriesId(uuid)) === true ? CORRECTED_ORDER : match.season * 10_000 + match.episode
+		}
+	}
+
+	// Whether a child directory is one of titles, not of extras or sidecars.
+	private holdsTitles(node: number): boolean {
+		const name = this.nodeName[node] ?? ""
+
+		return (this.subtreeMainVideos[node] ?? 0) > 0 && sidecarDirKind(name) === null && extraTypeForDirName(name) === null
+	}
+
+	// Joins the series the parent directory's loose episodes form, else the one of the show's other releases.
+	private addReleasedEpisode(node: number, root: number, listing: DirListing, released: ReleasedEpisode): void {
+		const { title, year } = splitTitleYear(stripNameTags(released.show))
+		const loose = this.looseSeries.get(this.nodeParent[node] ?? -1)
+		const joinsLoose =
+			loose !== undefined &&
+			loose.title === identityKey(title) &&
+			(year === 0 || loose.series.year === 0 || year === loose.series.year)
+		const { series, code } = joinsLoose ? loose : this.joinReleaseSeries(node, root, released.show, released.order)
+		const sidecars = this.walkSeries(node, listing, series, code, -1, false)
+		const namesSeries = series.id === newSeriesId(this.nodeUuid[node] ?? "")
+
+		addSeriesArt(series, sidecars, namesSeries)
+
+		if (sidecars.tvshowNfo !== NO_FILE && (namesSeries || series.nfo === NO_FILE)) {
+			series.nfo = sidecars.tvshowNfo
+		}
 	}
 
 	private buildSeries(node: number, root: number, listing: DirListing): void {
@@ -1984,26 +2359,11 @@ class LibraryClassifier {
 
 		if (isSeriesDir) {
 			series.nfo = sidecars.tvshowNfo
-			fillArt(series.art, sidecars.art)
-
-			if (sidecars.seasonArt !== null) {
-				for (const [number, art] of sidecars.seasonArt) {
-					series.seasonArt.set(number, art)
-				}
-			}
+			addSeriesArt(series, sidecars, true)
 		}
 
 		for (const file of listing.videos) {
-			const stem = this.stem(file)
-			const extra = this.seriesExtra(stem)
-
-			if (extra !== null) {
-				series.extras.push(this.extraEntry(file, extra.type))
-
-				continue
-			}
-
-			this.addEpisode(series, file, stem, folderSeason)
+			this.addSeriesVideo(series, file, folderSeason)
 		}
 
 		for (const child of listing.dirs) {
@@ -2059,6 +2419,17 @@ class LibraryClassifier {
 
 	private hasExplicitEpisodes(listing: DirListing): boolean {
 		return listing.videos.some(file => parseEpisode(this.stem(file), false)?.explicit === true)
+	}
+
+	private addSeriesVideo(series: SeriesBuild, file: number, folderSeason: number): void {
+		const stem = this.stem(file)
+		const extra = this.seriesExtra(stem)
+
+		if (extra === null) {
+			this.addEpisode(series, file, stem, folderSeason)
+		} else {
+			series.extras.push(this.extraEntry(file, extra.type))
+		}
 	}
 
 	private addEpisode(series: SeriesBuild, file: number, stem: string, folderSeason: number): void {
@@ -2217,7 +2588,9 @@ class LibraryClassifier {
 		let dateAdded = 0
 
 		for (const episode of series.episodes.values()) {
-			const candidates = [...episode.candidates].sort(compareVersionCandidates)
+			const candidates = [...episode.candidates].sort(
+				(a, b) => compareVersionCandidates(a, b) || this.compareFiles(this.videoAt(a.video).file, this.videoAt(b.video).file)
+			)
 			const prefix = commonStemPrefix(candidates.map(candidate => candidate.name))
 			const versions = useVersions(
 				candidates.map(candidate => ({
@@ -2297,6 +2670,13 @@ class LibraryClassifier {
 		const byKey = new Map<string, MovieBuild>()
 
 		for (const movie of this.movies) {
+			// A disc without a video of its own is as old as its extras.
+			if (movie.versions.length === 0 && movie.dateAdded === 0) {
+				for (const extra of movie.extras) {
+					movie.dateAdded = earlierDate(movie.dateAdded, this.dateAdded(this.videoAt(extra.video).file))
+				}
+			}
+
 			const into = movie.mergeKey.length > 0 ? byKey.get(movie.mergeKey) : undefined
 			const root = movie.roots[0] ?? -1
 
@@ -2315,7 +2695,7 @@ class LibraryClassifier {
 			into.extras.push(...movie.extras)
 			fillArt(into.art, movie.art)
 			into.nfo = into.nfo === NO_FILE ? movie.nfo : into.nfo
-			into.dateAdded = Math.min(into.dateAdded, movie.dateAdded)
+			into.dateAdded = earlierDate(into.dateAdded, movie.dateAdded)
 			into.disc = into.disc && movie.disc
 		}
 
@@ -2325,22 +2705,42 @@ class LibraryClassifier {
 	private mergeSeries(): SeriesBuild[] {
 		const out: SeriesBuild[] = []
 		const byKey = new Map<string, SeriesBuild>()
+		// Named after a directory of one episode: a series with a directory of its own takes them in, whichever root comes
+		// first, so it keeps the id its corrections are stored under.
+		const lent = new Set<SeriesBuild>()
 
-		for (const series of this.series) {
-			const into = series.mergeKey.length > 0 ? byKey.get(series.mergeKey) : undefined
-			const root = series.roots[0] ?? -1
+		for (const { series, order } of this.releaseSeries.values()) {
+			if (order >= 0) {
+				lent.add(series)
+			}
+		}
 
-			if (into === undefined || into.roots.includes(root) || this.input.splitMergeKeys?.has(series.mergeKey) === true) {
-				out.push(series)
+		for (const next of this.series) {
+			const first = next.mergeKey.length > 0 ? byKey.get(next.mergeKey) : undefined
+			const givesWay = first !== undefined && lent.has(first) && !lent.has(next)
 
-				if (series.mergeKey.length > 0 && into === undefined) {
-					byKey.set(series.mergeKey, series)
+			if (
+				first === undefined ||
+				first.roots.includes(next.roots[0] ?? -1) ||
+				this.input.splitMergeKeys?.has(next.mergeKey) === true
+			) {
+				out.push(next)
+
+				if (next.mergeKey.length > 0 && (first === undefined || givesWay)) {
+					byKey.set(next.mergeKey, next)
 				}
 
 				continue
 			}
 
-			into.roots.push(root)
+			const [into, series] = givesWay ? [next, first] : [first, next]
+
+			if (givesWay) {
+				out[out.indexOf(first)] = next
+				byKey.set(next.mergeKey, next)
+			}
+
+			into.roots = [...into.roots, ...series.roots].sort((a, b) => a - b)
 			into.extras.push(...series.extras)
 			fillArt(into.art, series.art)
 			into.nfo = into.nfo === NO_FILE ? series.nfo : into.nfo

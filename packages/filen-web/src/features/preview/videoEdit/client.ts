@@ -4,7 +4,7 @@ import { driveItemName } from "@filen/shared"
 import type { VideoProbe } from "@filen/shared/videos"
 import { asDirectoryOrFile, type DriveItem } from "@/features/drive/lib/item"
 import { probeService } from "@/features/videos/lib/probeService"
-import { PROBE_RANK } from "@/features/videos/lib/probeService.logic"
+import { PROBE_RANK, recordSatisfies } from "@/features/videos/lib/probeService.logic"
 import PreviewWorker from "@/features/preview/videoEdit/worker/preview.worker.ts?worker"
 import type { PreviewWorkerApi } from "@/features/preview/videoEdit/worker/preview.worker"
 import { planExport } from "@/features/preview/videoEdit/lib/plan"
@@ -215,7 +215,8 @@ async function openPort(file: AnyFile): Promise<{ port: MessagePort; close: () =
 	}
 }
 
-// The probe the preview's player reads too (stored per file); null when the file is no container it reads.
+// The probe the preview's player reads too (stored per file); null when the file is no container it reads, or when only an
+// outdated one can be had, whose duration may cut the edit short: the demuxer's facts stand in.
 async function probeOf(file: AnyFile, given: VideoProbe | null | undefined): Promise<VideoProbe | null> {
 	if (given !== undefined) {
 		return given
@@ -223,7 +224,7 @@ async function probeOf(file: AnyFile, given: VideoProbe | null | undefined): Pro
 
 	const record = await probeService.request({ uuid: file.uuid, file }, "full", { rank: () => PROBE_RANK.explicit }).catch(() => null)
 
-	return record?.probe ?? null
+	return record !== null && recordSatisfies(record, "full") ? record.probe : null
 }
 
 // One client's use of a preview worker, ended on dispose or when that worker is lost.

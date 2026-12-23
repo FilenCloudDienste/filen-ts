@@ -27,7 +27,8 @@ function corrected(
 	const result = applyLibraryOverrides({
 		library: classifyVideoLibrary(scan),
 		overrides,
-		stableUuidOf: file => input.files[file]?.uuid
+		stableUuidOf: file => input.files[file]?.uuid,
+		nameOf: file => input.files[file]?.name
 	})
 
 	return { ...result, summary: summarize(result.library, input) }
@@ -49,7 +50,12 @@ describe("applyLibraryOverrides", () => {
 	it("returns the classification untouched without corrections", () => {
 		const input = fixtureInput([MOVIES])
 		const library = classifyVideoLibrary(input)
-		const result = applyLibraryOverrides({ library, overrides: {}, stableUuidOf: file => input.files[file]?.uuid })
+		const result = applyLibraryOverrides({
+			library,
+			overrides: {},
+			stableUuidOf: file => input.files[file]?.uuid,
+			nameOf: file => input.files[file]?.name
+		})
 
 		expect(result.library).toBe(library)
 		expect(result.hidden.size).toBe(0)
@@ -247,6 +253,8 @@ describe("applyLibraryOverrides: corrections against the classification", () => 
 
 		expect(series?.title).toBe("Arrival Shorts")
 		expect(into.hidden.has(own)).toBe(true)
+		// What the series would be named without its correction: after the title that starts it.
+		expect(into.originals.get(`d:${own}`)).toMatchObject({ kind: "series", title: "Arrival", year: 2016 })
 		// Made episodes keep their own titles: a movie's and an other video's.
 		expect(into.summary.series.find(item => item.title === "Arrival Shorts")?.seasons[1]).toEqual([
 			"E1 Arrival = M/Arrival (2016).mkv",
@@ -314,6 +322,316 @@ describe("applyLibraryOverrides: corrections against the classification", () => 
 		}
 
 		expect(expected).toHaveLength(1)
+	})
+})
+
+describe("applyLibraryOverrides: a correction stored under an older version's file", () => {
+	const OLD = "s:M/Arrival (2016) 1080p.mkv"
+	const NEW = "M/Arrival (2016) 2160p.mkv"
+	const LOOSE: FixtureRoot[] = [{ name: "M", type: "movies", paths: ["Arrival (2016) 1080p.mkv", "Arrival (2016) 2160p.mkv"] }]
+	const OLD_EPISODE = "s:S/Show/Season 1/Show S01E02 1080p.mkv"
+	const NEW_EPISODE = "S/Show/Season 1/Show S01E02 2160p.mkv"
+	const EPISODES: FixtureRoot[] = [
+		{
+			name: "S",
+			type: "shows",
+			paths: ["Show/Season 1/Show S01E01.mkv", "Show/Season 1/Show S01E02 1080p.mkv", "Show/Season 1/Show S01E02 2160p.mkv"]
+		}
+	]
+
+	it("keeps a loose movie's title and hiding when a better version takes the first place", () => {
+		const { library, hidden, titleKeys, originals } = corrected(LOOSE, { [OLD]: { title: "The Arrival", hidden: true } })
+
+		expect(library.movies.map(movie => [movie.id, movie.title, movie.versions.length])).toEqual([[NEW, "The Arrival", 2]])
+		expect([...hidden]).toEqual([NEW])
+		expect(titleKeys.get(NEW)).toBe(OLD)
+		expect(originals.get(OLD)).toMatchObject({ kind: "movie", title: "Arrival", year: 2016, id: NEW })
+	})
+
+	it("prefers the title's own correction over an older version's", () => {
+		const { library, hidden, titleKeys, originals } = corrected(LOOSE, {
+			[OLD]: { title: "Old", hidden: true },
+			[`s:${NEW}`]: { title: "New" }
+		})
+
+		expect(library.movies[0]?.title).toBe("New")
+		expect(hidden.size).toBe(0)
+		expect(titleKeys.size).toBe(0)
+		expect(originals.get(`s:${NEW}`)).not.toHaveProperty("id")
+	})
+
+	it("names the other files' corrections, which would apply once the one in effect is gone", () => {
+		const keys = (overrides: Record<string, LibraryOverride>, key: string, roots = LOOSE) =>
+			corrected(roots, overrides).originals.get(key)?.otherKeys
+
+		expect(keys({ [OLD]: { hidden: true }, [`s:${NEW}`]: { hidden: true } }, `s:${NEW}`)).toEqual([OLD])
+		expect(keys({ [OLD]: { hidden: true }, [`s:${NEW}`]: { kind: "other" } }, `s:${NEW}`)).toEqual([OLD])
+		expect(keys({ [OLD_EPISODE]: { title: "Old" }, [`s:${NEW_EPISODE}`]: { title: "New" } }, `s:${NEW_EPISODE}`, EPISODES)).toEqual([
+			OLD_EPISODE
+		])
+		expect(corrected(LOOSE, { [OLD]: { hidden: true } }).originals.get(OLD)).not.toHaveProperty("otherKeys")
+
+		// A directory's title never reads its files' corrections.
+		const heat: FixtureRoot[] = [{ name: "M", type: "movies", paths: ["Heat (1995)/Heat (1995).mkv"] }]
+
+		expect(
+			corrected(heat, { "d:M/Heat (1995)": { title: "Heat!" }, "s:M/Heat (1995)/Heat (1995).mkv": { title: "Stale" } }).originals.get(
+				"d:M/Heat (1995)"
+			)
+		).not.toHaveProperty("otherKeys")
+	})
+
+	it("never gives a title with its own directory a file's correction", () => {
+		const roots: FixtureRoot[] = [
+			{ name: "M", type: "movies", paths: ["Heat (1995)/Heat (1995) 1080p.mkv", "Heat (1995)/Heat (1995) 2160p.mkv"] }
+		]
+		const { library, hidden, titleKeys } = corrected(roots, {
+			"s:M/Heat (1995)/Heat (1995) 1080p.mkv": { title: "Stale", hidden: true },
+			"s:M/Heat (1995)/Heat (1995) 2160p.mkv": { title: "Stale", hidden: true }
+		})
+
+		expect(library.movies.map(movie => [movie.id, movie.title])).toEqual([["M/Heat (1995)", "Heat"]])
+		expect(hidden.size).toBe(0)
+		expect(titleKeys.size).toBe(0)
+	})
+
+	it("keeps an episode renumbered, and points its corrections at the older file's key", () => {
+		const { summary, episodeKeys, originals } = corrected(EPISODES, {
+			[OLD_EPISODE]: { kind: "episode", season: 1, episode: 7, title: "Moved" }
+		})
+
+		expect(summary.series[0]?.seasons[1]).toEqual([
+			"E1  = S/Show/Season 1/Show S01E01.mkv",
+			"E7 Moved = 2160p: S/Show/Season 1/Show S01E02 2160p.mkv | 1080p: S/Show/Season 1/Show S01E02 1080p.mkv"
+		])
+		expect(episodeKeys.get(NEW_EPISODE)).toBe(OLD_EPISODE)
+		expect(originals.get(OLD_EPISODE)).toMatchObject({ kind: "episode", season: 1, episode: 2, id: NEW_EPISODE })
+	})
+
+	it("keeps an episode shown as a hidden movie, and one shown as other videos", () => {
+		const movie = corrected(EPISODES, { [OLD_EPISODE]: { kind: "movie", title: "Film", hidden: true } })
+
+		expect(movie.library.movies.map(item => [item.id, item.title])).toEqual([[NEW_EPISODE, "Film"]])
+		expect([...movie.hidden]).toEqual([NEW_EPISODE])
+		expect(movie.titleKeys.get(NEW_EPISODE)).toBe(OLD_EPISODE)
+
+		const other = corrected(EPISODES, { [OLD_EPISODE]: { kind: "other", hidden: true } })
+
+		expect([...other.hidden].sort()).toEqual([OLD_EPISODE.slice(2), NEW_EPISODE])
+		expect(other.titleKeys.get(NEW_EPISODE)).toBe(OLD_EPISODE)
+	})
+
+	it("keeps a show started by a loose movie whole when that movie gains a better version", () => {
+		const own = newSeriesId(OLD.slice(2))
+		const { library, summary, episodeKeys } = corrected(
+			[{ name: "M", type: "movies", paths: [...(LOOSE[0]?.paths ?? []), "Heat (1995).mkv", "Alien (1979).mkv"] }],
+			{
+				[OLD]: { kind: "episode", season: 1, episode: 1 },
+				"s:M/Heat (1995).mkv": { kind: "episode", season: 1, episode: 2, mergeInto: `d:${own}` },
+				"s:M/Alien (1979).mkv": { kind: "episode", season: 1, episode: 3, mergeInto: `d:${own}` },
+				[`d:${own}`]: { title: "My Show" }
+			}
+		)
+
+		expect(library.movies).toEqual([])
+		expect(library.series.map(series => [series.id, series.title])).toEqual([[own, "My Show"]])
+		expect(summary.series[0]?.seasons[1]).toHaveLength(3)
+		expect(episodeKeys.get(NEW)).toBe(OLD)
+	})
+})
+
+describe("applyLibraryOverrides: series merged by hand that share episodes", () => {
+	const paths = (name: string, quality: string, episodes: readonly string[] = ["S01E01", "S01E02"]): string[] =>
+		episodes.map(episode => `${name}/Season 1/${name} ${episode} ${quality}.mkv`)
+	const root = (name: string, files: readonly string[]): FixtureRoot => ({ name, type: "shows", paths: files })
+	const seasonOne = (result: ReturnType<typeof corrected>, title: string): string[] | undefined =>
+		result.summary.series.find(series => series.title === title)?.seasons[1]
+
+	it("joins a shared episode's copies as versions of it, as the automatic merge does", () => {
+		const roots = [root("A", paths("Show", "1080p")), root("B", paths("Show", "2160p", ["S01E01", "S01E02", "S01E03"]))]
+		const merged = corrected(roots, { "d:B/Show": { mergeInto: "d:A/Show" } })
+		const versions = (result: ReturnType<typeof corrected>): string[][] =>
+			(result.library.series[0]?.seasons[0]?.episodes ?? []).map(episode =>
+				episode.versions.map(version => `${version.label}:${String(result.library.videos[version.parts[0] ?? -1]?.height)}`)
+			)
+
+		expect(seasonOne(merged, "Show")).toEqual([
+			"E1  = 2160p: B/Show/Season 1/Show S01E01 2160p.mkv | 1080p: A/Show/Season 1/Show S01E01 1080p.mkv",
+			"E2  = 2160p: B/Show/Season 1/Show S01E02 2160p.mkv | 1080p: A/Show/Season 1/Show S01E02 1080p.mkv",
+			"E3  = B/Show/Season 1/Show S01E03 2160p.mkv"
+		])
+		// The earlier of the two copies' dates.
+		expect(merged.library.series[0]?.seasons[0]?.episodes[0]?.dateAdded).toBe(1)
+
+		const automatic = corrected(
+			[root("A", paths("Show (2020)", "1080p")), root("B", paths("Show (2020)", "2160p", ["S01E01", "S01E02", "S01E03"]))],
+			{}
+		)
+
+		expect(versions(merged)).toEqual(versions(automatic))
+
+		// The merge is derived: taking it back restores both.
+		expect(
+			corrected(roots, {}).library.series.map(series => series.seasons[0]?.episodes.map(episode => episode.versions.length))
+		).toEqual([
+			[1, 1],
+			[1, 1, 1]
+		])
+	})
+
+	it("joins copies in one root whose directories only differ in quality, and dated episodes", () => {
+		const quality = corrected([root("A", [...paths("Show 1080p", "1080p"), ...paths("Show 2160p", "2160p")])], {
+			"d:A/Show 2160p": { mergeInto: "d:A/Show 1080p" }
+		})
+
+		expect(quality.library.series.map(series => series.seasons[0]?.episodes.map(episode => episode.versions.length))).toEqual([[2, 2]])
+
+		const dated = corrected(
+			[
+				root("A", ["Daily/Daily 2024-03-01 1080p.mkv"]),
+				root("B", ["Daily/Daily 2024-03-01 2160p.mkv", "Daily/Daily 2024-03-02 2160p.mkv"])
+			],
+			{ "d:B/Daily": { mergeInto: "d:A/Daily" } }
+		)
+
+		expect(
+			dated.library.series.flatMap(series => series.seasons).flatMap(season => season.episodes.map(item => item.versions.length))
+		).toEqual([2, 1])
+	})
+
+	// Episode titles read from file names are often generic or release text, so equal ones say nothing.
+	it.each(["", " - Episode %", " German DL 1080p BluRay x264-GRP", " Pilot"])(
+		"keeps every episode of a differently titled series (named like S01E01%s)",
+		suffix => {
+			const files = (name: string): string[] =>
+				[1, 2, 3].map(n => `${name}/Season 1/${name} S01E0${String(n)}${suffix.replace("%", String(n))}.mkv`)
+			const { library } = corrected([root("A", files("Naruto")), root("B", files("Naruto Shippuden"))], {
+				"d:B/Naruto Shippuden": { mergeInto: "d:A/Naruto" }
+			})
+
+			expect(library.series[0]?.seasons[0]?.episodes.map(episode => [episode.episode, episode.versions.length])).toEqual([
+				[1, 1],
+				[1, 1],
+				[2, 1],
+				[2, 1],
+				[3, 1],
+				[3, 1]
+			])
+		}
+	)
+
+	it("joins the same copies whatever order the files were listed in, never two different years", () => {
+		const files = ["480p", "720p"].map(quality => `Show/Season 1/Show S01E0${quality === "480p" ? "1" : "2"} ${quality}.mkv`)
+		const roots = [root("A", [...files, ...paths("Show (2010)", "1080p"), ...paths("Show (2020)", "2160p")])]
+		const merge = { "d:A/Show": { mergeInto: "d:A/Show (2010)" }, "d:A/Show (2020)": { mergeInto: "d:A/Show (2010)" } }
+		const listed = seasonOne(corrected(roots, merge), "Show")
+
+		expect(listed).toEqual([
+			"E1  = S01E01 1080p: A/Show (2010)/Season 1/Show (2010) S01E01 1080p.mkv | S01E01 480p: A/Show/Season 1/Show S01E01 480p.mkv",
+			"E1  = A/Show (2020)/Season 1/Show (2020) S01E01 2160p.mkv",
+			"E2  = S01E02 1080p: A/Show (2010)/Season 1/Show (2010) S01E02 1080p.mkv | S01E02 720p: A/Show/Season 1/Show S01E02 720p.mkv",
+			"E2  = A/Show (2020)/Season 1/Show (2020) S01E02 2160p.mkv"
+		])
+		expect(
+			seasonOne(
+				corrected(roots, merge, input => ({ ...input, files: [...input.files].reverse(), dirs: [...input.dirs].reverse() })),
+				"Show"
+			)
+		).toEqual(listed)
+	})
+
+	it("keeps a remake's episodes apart from the original's", () => {
+		const roots = [root("A", paths("Show (1978)", "480p")), root("B", paths("Show (2004)", "1080p"))]
+		const { library } = corrected(roots, { "d:B/Show (2004)": { mergeInto: "d:A/Show (1978)" } })
+
+		expect(library.series[0]?.seasons[0]?.episodes).toHaveLength(4)
+	})
+
+	it("joins along a chain, each series with the ones it is a copy of", () => {
+		const roots = [root("A", paths("Show", "480p")), root("B", paths("Show US", "1080p")), root("C", paths("Show US", "2160p"))]
+		const { library, summary } = corrected(roots, {
+			"d:C/Show US": { mergeInto: "d:B/Show US" },
+			"d:B/Show US": { mergeInto: "d:A/Show" }
+		})
+
+		expect(library.series).toHaveLength(1)
+		expect(summary.series[0]?.seasons[1]?.filter(line => line.startsWith("E1 ")).map(line => line.split(" = ")[1])).toEqual([
+			"A/Show/Season 1/Show S01E01 480p.mkv",
+			"2160p: C/Show US/Season 1/Show US S01E01 2160p.mkv | 1080p: B/Show US/Season 1/Show US S01E01 1080p.mkv"
+		])
+
+		const same = corrected([root("A", paths("Show", "480p")), root("B", paths("Show", "1080p")), root("C", paths("Show", "2160p"))], {
+			"d:C/Show": { mergeInto: "d:B/Show" },
+			"d:B/Show": { mergeInto: "d:A/Show" }
+		})
+
+		expect(same.library.series[0]?.seasons[0]?.episodes.map(episode => episode.versions.map(version => version.label))).toEqual([
+			["2160p", "1080p", "480p"],
+			["2160p", "1080p", "480p"]
+		])
+	})
+
+	it("keeps the corrected copy's file first, and two corrected copies apart", () => {
+		const roots = [root("A", paths("Show", "1080p")), root("B", paths("Show", "2160p"))]
+		const merge = { "d:B/Show": { mergeInto: "d:A/Show" } }
+		const a = "s:A/Show/Season 1/Show S01E01 1080p.mkv"
+		const b = "s:B/Show/Season 1/Show S01E01 2160p.mkv"
+		const one = corrected(roots, { ...merge, [a]: { title: "Fixed" } })
+
+		expect(seasonOne(one, "Show")?.[0]).toBe(
+			"E1 Fixed = 1080p: A/Show/Season 1/Show S01E01 1080p.mkv | 2160p: B/Show/Season 1/Show S01E01 2160p.mkv"
+		)
+		expect(one.originals.get(a)).toMatchObject({ kind: "episode", title: "" })
+
+		const other = corrected(roots, { ...merge, [b]: { title: "Fixed" } })
+
+		expect(seasonOne(other, "Show")?.[0]).toBe(
+			"E1 Fixed = 2160p: B/Show/Season 1/Show S01E01 2160p.mkv | 1080p: A/Show/Season 1/Show S01E01 1080p.mkv"
+		)
+
+		const both = corrected(roots, { ...merge, [a]: { title: "One" }, [b]: { title: "Two" } })
+
+		expect(seasonOne(both, "Show")).toHaveLength(3)
+	})
+
+	it("moves only the corrected copy, and joins the other again once it is corrected alike", () => {
+		const roots = [root("A", paths("Show", "1080p")), root("B", paths("Show", "2160p"))]
+		const merge = { "d:B/Show": { mergeInto: "d:A/Show" } }
+		const a = "s:A/Show/Season 1/Show S01E01 1080p.mkv"
+		const b = "s:B/Show/Season 1/Show S01E01 2160p.mkv"
+		const moved: LibraryOverride = { kind: "episode", season: 1, episode: 5 }
+
+		// The other copy may be another episode, one of the two being misnumbered.
+		expect(seasonOne(corrected(roots, { ...merge, [b]: moved }), "Show")).toEqual([
+			"E1  = A/Show/Season 1/Show S01E01 1080p.mkv",
+			expect.stringMatching(/^E2 /),
+			"E5  = B/Show/Season 1/Show S01E01 2160p.mkv"
+		])
+
+		const both = corrected(roots, { ...merge, [b]: moved, [a]: { ...moved, title: "Finale" } })
+
+		expect(seasonOne(both, "Show")).toEqual([
+			expect.stringMatching(/^E2 /),
+			"E5 Finale = 2160p: B/Show/Season 1/Show S01E01 2160p.mkv | 1080p: A/Show/Season 1/Show S01E01 1080p.mkv"
+		])
+		// Resetting the joined episode takes both corrections.
+		expect(both.originals.get(b)?.otherKeys).toEqual([a])
+	})
+
+	it("joins only the two series' own numbered episodes, not ones moved into them", () => {
+		const roots = [
+			root("A", [...paths("Show", "1080p"), "Show/Season 1/Bonus.mkv"]),
+			root("B", [...paths("Show", "2160p"), "Show/Season 1/Bonus.mkv"]),
+			MOVIES
+		]
+		const { summary } = corrected(roots, {
+			"d:B/Show": { mergeInto: "d:A/Show" },
+			"s:M/Arrival (2016).mkv": { kind: "episode", season: 1, episode: 1, mergeInto: "d:B/Show" }
+		})
+		const season = summary.series[0]?.seasons[1] ?? []
+
+		expect(season.filter(line => line.startsWith("E1 "))).toHaveLength(2)
+		expect(season.filter(line => line.includes("Bonus.mkv"))).toHaveLength(2)
 	})
 })
 

@@ -1,13 +1,12 @@
 import { InputFormat, type AudioCodec, type Input, type VideoCodec } from "mediabunny"
 import {
-	annexBNal,
 	avcConfigCodecString,
-	aviFirstChunk,
 	avcPpsPocPresent,
+	aviAvcParameters,
 	aviLists,
+	aviPictureTicks,
 	BLOCK_BYTES,
 	mpegAudioHeader,
-	parseAvcSps,
 	parseAviHeader,
 	type AviStream,
 	type MediaCodec,
@@ -33,7 +32,8 @@ import { MAX_PARTS, PacketDemuxer, readAt, type ContainerReader, type DemuxPacke
 // AVI: a movi list of chunks, one stream's frame (or a stretch of its audio) each, in decode order with no
 // timestamps; a chunk's time is how many ticks of its stream came before it. Positions with known tick counts come
 // from the start of the data, the OpenDML index (one ix## read per seek) or idx1 (read once, past the block cache);
-// a file without either is read from the start. H.264 presentation times come from picture order counts.
+// a file without either is read from the start. H.264 pictures that come out of output order get their times from picture
+// order counts.
 
 const WINDOW_BYTES = 256 * 1024
 // The head of a picture chunk read when the chunk is past the window: its first slice header and parameter sets.
@@ -97,6 +97,8 @@ interface Track {
 	video: DemuxTrack | null
 	audio: DemuxTrack | null
 	avc: AvcStream | null
+	// Ticks from one picture to the next.
+	pictureTicks: number
 	// MPEG audio, re-framed one frame per packet.
 	mpegAudio: boolean
 }
@@ -446,7 +448,8 @@ class AviReader implements ContainerReader {
 		state: AviState,
 		out: DemuxPacket[] | null
 	): Promise<void> {
-		const frame = track.stream.rate === 0 ? 0 : track.stream.scale / track.stream.rate
+		const tick = track.stream.rate === 0 ? 0 : track.stream.scale / track.stream.rate
+		const frame = track.pictureTicks * tick
 		const avc = track.avc
 		let key = true
 		let pts = dts
@@ -455,7 +458,7 @@ class AviReader implements ContainerReader {
 
 		if (avc !== null) {
 			const head = window ?? (await readAt(this.input, at + 8, Math.min(size, PICTURE_HEAD_BYTES))) ?? new Uint8Array()
-			const picture = avcPicture(head, avc.lengthSize, avc, state.timeline, dts, false, frame)
+			const picture = avcPicture(head, avc.lengthSize, avc, state.timeline, dts, { tick }, frame)
 
 			key = picture.key
 			pts = picture.pts ?? dts
@@ -802,39 +805,29 @@ async function openAvi(input: Input): Promise<ContainerReader> {
 	let firstAudio = true
 
 	for (const [index, stream] of streams.entries()) {
-		const track: Track = { stream, index, video: null, audio: null, avc: null, mpegAudio: false }
+		const track: Track = { stream, index, video: null, audio: null, avc: null, pictureTicks: 1, mpegAudio: false }
 
 		if (stream.kind === "vids" && stream.video !== null) {
-			const strf = stream.strf ?? new Uint8Array()
-			// The BITMAPINFOHEADER's size counts the extra data after its 40 bytes.
-			const biSize = uint32le(strf, 0)
-			const extradata = strf.length > 40 ? strf.subarray(40, biSize > 40 ? Math.min(biSize, strf.length) : strf.length) : null
-			const avcC = extradata?.[0] === 1 ? extradata : null
+			const parameters = stream.video.codec === "h264" ? await aviAvcParameters(read, movi, stream, index) : null
 
-			if (stream.video.codec === "h264") {
-				// The parameter sets: in an avcC after the BITMAPINFOHEADER, Annex B there, or in the first picture.
-				const sample = avcC !== null ? null : (extradata ?? (await aviFirstChunk(read, movi, index, PICTURE_HEAD_BYTES)))
-				const spsNal =
-					avcC !== null
-						? avcC.subarray(8, 8 + ((avcC[6] ?? 0) << 8) + (avcC[7] ?? 0))
-						: sample === null
-							? null
-							: annexBNal(sample, byte => (byte & 0x1f) === 7)
-				const ppsNal = avcC !== null ? null : sample === null ? null : annexBNal(sample, byte => (byte & 0x1f) === 8)
-				const sps = spsNal === null ? null : parseAvcSps(spsNal)
+			if (parameters !== null) {
+				const { sps, ppsNal, avcC, parameterSets } = parameters
 
-				track.avc =
-					sps === null
-						? null
-						: {
-								sps,
-								pocPresent: ppsNal === null ? false : (avcPpsPocPresent(ppsNal) ?? false),
-								lengthSize: avcC === null ? null : ((avcC[4] ?? 3) & 0x03) + 1,
-								parameterSets: avcC === null && extradata !== null && spsNal !== null ? extradata : null
-							}
+				track.avc = {
+					sps,
+					pocPresent: ppsNal === null ? false : (avcPpsPocPresent(ppsNal) ?? false),
+					lengthSize: avcC === null ? null : ((avcC[4] ?? 3) & 0x03) + 1,
+					parameterSets
+				}
 			}
 
-			track.video = videoTrack(stream, index, track.avc, avcC)
+			track.video = videoTrack(stream, index, track.avc, parameters?.avcC ?? null)
+
+			if (track.video.codec !== null) {
+				const data = { start: movi.start, end: Math.min(movi.end, size) }
+
+				track.pictureTicks = await aviPictureTicks(read, data, stream, index, track.avc?.sps ?? null)
+			}
 		} else if (stream.kind === "auds" && stream.audio !== null) {
 			track.audio = audioTrack(stream, index, firstAudio)
 			track.mpegAudio = stream.audio.codec === "mp3" || stream.audio.codec === "mp2" || stream.audio.codec === "mp1"

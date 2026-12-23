@@ -1,6 +1,15 @@
 import { describe, expect, it } from "vitest"
 import type { File as SdkFile } from "@filen/sdk-rs"
-import { withProgress, withSubtitleOffset, type ItemRec } from "@filen/shared/videos"
+import {
+	compareStamps,
+	deriveWatchState,
+	hideFromContinueWatching,
+	markWatched,
+	withCompletion,
+	withProgress,
+	withSubtitleOffset,
+	type ItemRec
+} from "@filen/shared/videos"
 import { canEditVideo, isEditable, runPreviewSave, type PreviewSaveDeps } from "@/features/drive/lib/previewSave.logic"
 import { narrowItem, type DriveItem } from "@/features/drive/lib/item"
 import { rebasedEditRecord } from "@/features/videos/lib/watchState.logic"
@@ -37,7 +46,7 @@ describe("rebasedEditRecord", () => {
 	it("moves the resume point through the edit and onto the new version", () => {
 		const next = rebasedEditRecord({
 			rec: progress(25),
-			stamp: STAMP_2,
+			stamp: () => STAMP_2,
 			previous: { uuid: OLD, size: 1_000 },
 			uuid: NEW,
 			size: 500,
@@ -51,7 +60,7 @@ describe("rebasedEditRecord", () => {
 	it("starts over when the moment was cut", () => {
 		const next = rebasedEditRecord({
 			rec: progress(5),
-			stamp: STAMP_2,
+			stamp: () => STAMP_2,
 			previous: { uuid: OLD, size: 1_000 },
 			uuid: NEW,
 			size: 500,
@@ -66,7 +75,7 @@ describe("rebasedEditRecord", () => {
 		const rec = withSubtitleOffset({ rec: progress(25), stamp: STAMP_1, subMs: 1_500 })
 		const next = rebasedEditRecord({
 			rec,
-			stamp: STAMP_2,
+			stamp: () => STAMP_2,
 			previous: { uuid: OLD, size: 1_000 },
 			uuid: NEW,
 			size: 500,
@@ -88,11 +97,77 @@ describe("rebasedEditRecord", () => {
 			size: 9,
 			part: undefined
 		})
-		const base = { stamp: STAMP_2, previous: { uuid: OLD, size: 1_000 }, uuid: NEW, size: 500, duration: 30, map: (s: number) => s }
+		const base = {
+			stamp: () => STAMP_2,
+			previous: { uuid: OLD, size: 1_000 },
+			uuid: NEW,
+			size: 500,
+			duration: 30,
+			map: (s: number) => s
+		}
 
 		expect(rebasedEditRecord({ ...base, rec: other })).toBeNull()
 		expect(rebasedEditRecord({ ...base, rec: progress(25, 2) })).toBeNull()
 		expect(rebasedEditRecord({ ...base, rec: undefined })).toBeNull()
+	})
+
+	// A 50 min video whose first minute is cut, unless said otherwise.
+	const watched = (pos: number): ItemRec =>
+		withProgress({ rec: undefined, stamp: STAMP_1, pos, dur: 3_000, lp: 123, uuid: OLD, size: 1_000 })
+	const rebase = (rec: ItemRec, cut = 60): ItemRec | null => {
+		let t = STAMP_2.t
+
+		return rebasedEditRecord({
+			rec,
+			stamp: () => ({ t: t++, d: "dev.tab" }),
+			previous: { uuid: OLD, size: 1_000 },
+			uuid: NEW,
+			size: 500,
+			duration: 3_000 - cut,
+			map: seconds => seconds - cut
+		})
+	}
+	const derived = (rec: ItemRec | null, cut = 60) =>
+		deriveWatchState({ rec: rec ?? undefined, file: { uuid: NEW, size: 500, durationSec: 3_000 - cut } })
+
+	it("never brings back a resume point a watched mark or a completion ended", () => {
+		expect(derived(rebase(watched(1_500)))).toMatchObject({ resumable: true, positionSec: 1_440 })
+		expect(rebase(markWatched({ rec: watched(1_500), stamp: { t: 1_500, d: "dev.tab" } }))).toBeNull()
+		expect(rebase(withCompletion({ rec: watched(1_500), stamp: STAMP_1 }))).toBeNull()
+
+		// The subtitle offset is still cleared.
+		const rec = withSubtitleOffset({
+			rec: markWatched({ rec: watched(1_500), stamp: { t: 1_500, d: "dev.tab" } }),
+			stamp: STAMP_1,
+			subMs: 1_500
+		})
+		const next = rebase(rec)
+
+		expect(next?.o?.subMs).toBe(0)
+		expect(next?.p).toEqual(rec.p)
+		expect(derived(next)).toMatchObject({ played: true, inProgress: false })
+	})
+
+	it("moves the resume point of a video played again since it was watched", () => {
+		const rec = { ...markWatched({ rec: undefined, stamp: { t: 500, d: "dev.tab" } }), ...watched(1_500) }
+
+		expect(derived(rebase(rec))).toMatchObject({ played: true, resumable: true, positionSec: 1_440 })
+	})
+
+	it("keeps a video removed from Continue Watching removed, its resume point moved", () => {
+		const next = rebase(hideFromContinueWatching({ rec: watched(1_500), stamp: { t: 1_500, d: "dev.tab" } }))
+
+		expect(derived(next)).toMatchObject({ inProgress: true, hidden: true, resumable: false, positionSec: 1_440 })
+		expect(next?.h !== undefined && next.p !== undefined && compareStamps(next.h, next.p)).toBe(1)
+
+		// Played again since it was removed: shown, as before the edit.
+		const shown = { ...hideFromContinueWatching({ rec: undefined, stamp: { t: 500, d: "dev.tab" } }), ...watched(1_500) }
+
+		expect(derived(rebase(shown))).toMatchObject({ hidden: false, resumable: true })
+	})
+
+	it("doesn't turn a position past the end of the film into a resume point", () => {
+		expect(derived(rebase(watched(2_760), 1_200), 1_200)).toMatchObject({ inProgress: false })
 	})
 })
 

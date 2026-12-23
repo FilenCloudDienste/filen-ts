@@ -25,6 +25,7 @@ import {
 	TOMBSTONE_TTL_MS,
 	utf8Length,
 	WATCH_STATE_HARD_LIMIT_BYTES,
+	WATCH_STATE_SOFT_LIMIT_BYTES,
 	withAudioLanguage,
 	withCompletion,
 	withProgress,
@@ -1661,6 +1662,335 @@ describe("compactWatchState", () => {
 		expect(superseding.doc.items["s:plain"]?.p).toBeUndefined()
 		expect(superseding.doc.items["s:plain"]?.w).toEqual(items["s:plain"]?.w)
 		expect(superseding.doc.items["s:recent"]).toBe(items["s:recent"])
+	})
+
+	// A finished video as playback writes it: the completion shares its progress stamp, then the final position follows.
+	const finished = ({
+		t,
+		rec,
+		finalPos = 3590,
+		dur = 3600,
+		part,
+		uuid = "file-1",
+		d = "dev-a"
+	}: {
+		t: number
+		rec?: ItemRec
+		// null: nothing after the completion
+		finalPos?: number | null
+		dur?: number
+		part?: number
+		uuid?: string
+		d?: string
+	}): ItemRec => {
+		const base = {
+			dur,
+			uuid,
+			size: 1000,
+			part
+		}
+		const crossed = withCompletion({
+			rec: withProgress({
+				...base,
+				rec,
+				stamp: stamp(t, d),
+				pos: 3300,
+				lp: hlcPhysicalMs(t)
+			}),
+			stamp: stamp(t, d)
+		})
+
+		return finalPos === null
+			? crossed
+			: withProgress({
+					...base,
+					rec: crossed,
+					stamp: stamp(t + 300_000, d),
+					pos: finalPos,
+					lp: hlcPhysicalMs(t + 300_000)
+				})
+	}
+
+	it("reclaims the final positions of finished videos before any played mark", () => {
+		const uuid = (kind: string, i: number): string => `${kind}-0000-4000-8000-${String(i).padStart(36 - kind.length - 16, "0")}`
+		const items: Record<string, ItemRec> = {}
+
+		for (let i = 0; i < 1200; i++) {
+			items[itemKey(uuid("aaaaaaaa", i))] = finished({
+				t: at(NOW - (1200 - i) * 3_600_000),
+				uuid: uuid("bbbbbbbb", i),
+				finalPos: i % 2 === 0 ? 3590 : null,
+				d: "0123456789.abcd"
+			})
+		}
+
+		const doc = docWith(items)
+
+		expect(sizeOf(doc)).toBeGreaterThan(WATCH_STATE_SOFT_LIMIT_BYTES)
+
+		const result = compactWatchState({
+			doc
+		})
+
+		expect(result.bytes).toBeLessThanOrEqual(WATCH_STATE_SOFT_LIMIT_BYTES)
+		expect(result.bytes).toBe(sizeOf(result.doc))
+		expect(Object.values(result.doc.items).filter(rec => rec.w?.pl === true && rec.w.pc === 1)).toHaveLength(1200)
+
+		// Settled, and an older copy brings nothing back
+		expect(
+			compactWatchState({
+				doc: result.doc
+			}).doc
+		).toBe(result.doc)
+		expect(
+			reconcileWatchState({
+				local: doc,
+				remote: result.doc
+			})
+		).toMatchObject({
+			doc: result.doc,
+			upload: false
+		})
+		expect(parsed(JSON.parse(JSON.stringify(result.doc)))).toMatchObject({
+			doc: result.doc,
+			dropped: 0
+		})
+	})
+
+	it("keeps a finished video's progress where it may be a resume point, or something else would go with it", () => {
+		const t = at(NOW - 5 * DAY)
+		const offset = withSubtitleOffset({
+			rec: undefined,
+			stamp: stamp(t - 1),
+			subMs: 1500
+		})
+		const kept: Record<string, ItemRec> = {
+			"s:rewatched": finished({
+				t,
+				finalPos: 1000
+			}),
+			"s:unknownDuration": finished({
+				t,
+				dur: 0
+			}),
+			"s:stackPart": finished({
+				t,
+				part: 0
+			}),
+			"s:offset": finished({
+				t,
+				rec: offset
+			}),
+			"s:offsetEqual": finished({
+				t,
+				rec: offset,
+				finalPos: null
+			}),
+			"s:unknown": finished({
+				t,
+				rec: {
+					future: {
+						t: t - 1,
+						d: "dev-b",
+						v: 1
+					}
+				}
+			})
+		}
+		const items: Record<string, ItemRec> = {
+			...kept,
+			"s:equal": finished({
+				t,
+				finalPos: null
+			}),
+			"s:equalPart": finished({
+				t,
+				finalPos: null,
+				part: 1
+			}),
+			"s:end": finished({
+				t
+			}),
+			"s:hidden": hideFromContinueWatching({
+				rec: finished({
+					t
+				}),
+				stamp: stamp(t + 300_001)
+			})
+		}
+		const doc = docWith(items)
+		const result = compactWatchState({
+			doc,
+			limitBytes: 1
+		})
+
+		for (const key in kept) {
+			expect(result.doc.items[key]).toBe(items[key])
+		}
+
+		expect(result.doc.items["s:equal"]).toEqual({
+			w: {
+				t,
+				d: "dev-a+",
+				pl: true,
+				pc: 1
+			},
+			x: {
+				t,
+				d: "dev-a",
+				e: expect.any(Number)
+			}
+		})
+		expect(result.doc.items["s:equalPart"]?.p).toBeUndefined()
+		expect(result.doc.items["s:end"]?.p).toBeUndefined()
+		expect(result.doc.items["s:end"]?.w).toEqual({
+			t: t + 300_000,
+			d: "dev-a+",
+			pl: true,
+			pc: 1
+		})
+		expect(result.doc.items["s:hidden"]?.h).toEqual(items["s:hidden"]?.h)
+		expect(result.doc.items["s:hidden"]?.w?.pl).toBe(true)
+	})
+
+	it("never moves a played mark onto the next stamp of a clock running ahead", () => {
+		const t = at(NOW)
+		const last = t + 300_000
+		const doc = docWith({
+			"s:end": finished({
+				t
+			})
+		})
+		const compacted = compactWatchState({
+			doc,
+			limitBytes: 1
+		}).doc
+
+		expect(compacted.items["s:end"]?.w?.pl).toBe(true)
+		expect(compacted.items["s:end"]?.p).toBeUndefined()
+
+		const next = hlcTick({
+			clock: last,
+			now: NOW - DAY
+		})
+
+		expect(next).toBe(last + 1)
+
+		// Marked on the compacted copy, and on the one held while the flush was out
+		for (const base of [compacted, doc]) {
+			const merge = mergeWatchState({
+				local: docWith({
+					"s:end": markUnwatched({
+						rec: base.items["s:end"],
+						stamp: stamp(next)
+					})
+				}),
+				remote: compacted
+			})
+
+			expect(merge.localContributed).toBe(true)
+			expect(merge.doc.items["s:end"]?.w?.pl).toBe(false)
+		}
+	})
+
+	it("converges when replicas that finish, rewatch and unmark videos compact in any order", () => {
+		const random = prng(7)
+		const limits = {
+			limitBytes: 1500,
+			hardLimitBytes: 3000
+		}
+
+		for (let run = 0; run < 40; run++) {
+			let head = emptyWatchState()
+			const replicas = ["r1.t", "r2.t", "r3.t"].map(d => ({
+				d,
+				clock: 0,
+				now: NOW,
+				doc: emptyWatchState()
+			}))
+
+			const flush = (replica: (typeof replicas)[number]): boolean => {
+				replica.clock = hlcObserve({
+					clock: replica.clock,
+					seen: parsed(JSON.parse(JSON.stringify(head))).maxStamp,
+					now: replica.now
+				})
+
+				const result = reconcileWatchState({
+					local: replica.doc,
+					remote: head,
+					...limits
+				})
+
+				expect(
+					reconcileWatchState({
+						local: head,
+						remote: replica.doc,
+						...limits
+					}).doc
+				).toEqual(result.doc)
+
+				if (result.upload) {
+					head = result.doc
+				}
+
+				replica.doc = result.doc
+
+				return result.upload
+			}
+
+			for (let step = 0; step < 60; step++) {
+				const replica = replicas[Math.floor(random() * replicas.length)] as (typeof replicas)[number]
+
+				if (random() < 0.3) {
+					flush(replica)
+
+					continue
+				}
+
+				replica.now += Math.floor(random() * 3 * DAY)
+				replica.clock = hlcTick({
+					clock: replica.clock,
+					now: replica.now
+				})
+
+				const key = itemKey(`v${Math.floor(random() * 30)}`)
+				const rec = replica.doc.items[key]
+				const choice = random()
+				const next =
+					choice < 0.8
+						? finished({
+								t: replica.clock,
+								...(rec === undefined ? {} : { rec }),
+								finalPos: choice < 0.4 ? 3590 : choice < 0.6 ? null : 600,
+								d: replica.d
+							})
+						: markUnwatched({
+								rec,
+								stamp: stamp(replica.clock, replica.d)
+							})
+
+				replica.clock += 300_000
+				replica.doc = {
+					...replica.doc,
+					items: {
+						...replica.doc.items,
+						[key]: next
+					}
+				}
+			}
+
+			let rounds = 0
+
+			while (replicas.map(flush).some(Boolean)) {
+				rounds++
+				expect(rounds).toBeLessThan(8)
+			}
+
+			for (const replica of replicas) {
+				expect(replica.doc).toEqual(head)
+			}
+		}
 	})
 
 	it("expires tombstone-only records after the TTL measured on the document's own clock", () => {

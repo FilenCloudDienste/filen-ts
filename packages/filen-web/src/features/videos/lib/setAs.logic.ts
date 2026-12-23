@@ -3,7 +3,6 @@ import {
 	activeLibraryOverrides,
 	displayTitle,
 	extensionDot,
-	newSeriesId,
 	parseEpisode,
 	rawLibraryOverride,
 	seriesOverrideKey,
@@ -15,9 +14,11 @@ import {
 import {
 	NEW_SERIES,
 	draftFor,
+	newSeriesIdOf,
 	overrideFromDraft,
 	sameOverride,
 	targetSubject,
+	withCorrection,
 	type ConfigEdit,
 	type CorrectionDraft,
 	type CorrectionSubject
@@ -76,7 +77,7 @@ function withDraft({
 	const raw = rawLibraryOverride(doc, subject.key)
 	const next = overrideFromDraft({ subject, draft: change(draftFor(subject, current)), raw })
 
-	return sameOverride(next, raw) ? doc : withLibraryOverride({ doc, key: subject.key, override: next, stamp, at: Date.now() })
+	return sameOverride(next, raw) ? doc : withCorrection({ doc, subject, override: next, stamp })
 }
 
 function uniqueByKey<T>(items: readonly T[], subjectOf: (item: T) => CorrectionSubject): T[] {
@@ -234,7 +235,7 @@ export function guessSeriesName(sources: readonly SetAsSource[]): string {
 export type ShowTarget = { kind: "existing"; key: string } | { kind: "new"; name: string }
 
 function newSeriesKey(anchor: SetAsSource): string {
-	return seriesOverrideKey(newSeriesId(anchor.id))
+	return seriesOverrideKey(newSeriesIdOf(anchor.subject))
 }
 
 // Every planned title as an episode of one series. A new series is the one the first title starts (the classifier
@@ -299,5 +300,5 @@ export function showDestination({ plan, target }: { plan: readonly PlannedEpisod
 
 	const anchor = uniqueByKey(plan, entry => entry.source.subject)[0]
 
-	return anchor === undefined ? null : newSeriesId(anchor.source.id)
+	return anchor === undefined ? null : newSeriesIdOf(anchor.source.subject)
 }

@@ -1,9 +1,11 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest"
 import { BufferSource, Input, MP4 } from "mediabunny"
+import { bytesReadRange, probeSource, probeVideo } from "@filen/shared/videos"
 import type { VideoEditRecipe } from "@/features/preview/videoEdit/types"
 import type { PreviewWorkerApi } from "@/features/preview/videoEdit/worker/preview.worker"
-import { fragmentedMp4 } from "@/tests/support/fragmentedMp4"
-import { recipeFor } from "@/tests/support/videoEditRecipe"
+import { planExport, plannedRanges } from "@/features/preview/videoEdit/lib/plan"
+import { firstFragmentInMoovMp4, fragmentedMp4 } from "@/tests/support/fragmentedMp4"
+import { ALL_ENCODERS, recipeFor } from "@/tests/support/videoEditRecipe"
 
 // The preview worker's own surface over a real demuxer: filter thumbnails (one decode, a pass per filter, their own
 // supersede counter, behind stage frames), the stage's text textures, and the worker-wide decoder suspension. The
@@ -272,5 +274,58 @@ describe("preview worker", () => {
 
 		await answer(0)
 		expect(await frame).toBeDefined()
+	})
+})
+
+describe("preview worker over a fragmented source whose moov holds the first fragment", () => {
+	const whole = (): Uint8Array => {
+		const bytes = h.source.bytes
+
+		if (bytes === null) {
+			throw new Error("no fixture yet")
+		}
+
+		return bytes
+	}
+	let ordinary: Uint8Array
+
+	beforeAll(() => {
+		ordinary = whole()
+	})
+
+	afterEach(() => {
+		h.source.bytes = ordinary
+	})
+
+	async function openProbed(bytes: Uint8Array) {
+		h.source.bytes = bytes
+
+		return api.open({
+			port: {} as MessagePort,
+			size: bytes.length,
+			probe: await probeVideo(probeSource(bytes.length, bytesReadRange(bytes), "full"), "full")
+		})
+	}
+
+	it("keeps every frame in an edit that only turns the picture", async () => {
+		const info = await openProbed(firstFragmentInMoovMp4({ gops: 5 }))
+		const recipe = recipeFor(info.duration, { rotate: 90 })
+
+		expect(info.duration).toBe(10)
+		expect(Array.from(info.keyframes)).toEqual([0, 2, 4, 6, 8])
+		expect(planExport(recipe, info, ALL_ENCODERS).mode).toBe("copy")
+		expect(plannedRanges(recipe, info, "copy")).toEqual([{ start: 0, end: 10 }])
+	})
+
+	it("lists the moov's keyframes at the times their frames are shown", async () => {
+		const info = await openProbed(firstFragmentInMoovMp4({ gops: 4, shownLate: 2 }))
+
+		expect(Array.from(info.keyframes)).toEqual([0.08, 2.08, 4.08, 6.08])
+	})
+
+	it("takes the demuxer's duration of a file whose end the probe does not know", async () => {
+		const info = await openProbed(firstFragmentInMoovMp4({ gops: 5, mfra: false }))
+
+		expect(info.duration).toBeCloseTo(10, 3)
 	})
 })

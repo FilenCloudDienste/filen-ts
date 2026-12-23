@@ -1095,7 +1095,8 @@ export class VideoCatalog {
 		return titleWatchOf(this.titleData(index).watch, titleId)
 	}
 
-	// Continue Watching merged with Next Up: both read only played videos, and a played episode's whole series.
+	// Continue Watching merged with Next Up: both read only the titles with a played video, each with all its versions
+	// and episodes.
 	private continueWatching(now: number): ContinueWatchingCard[] {
 		if (this.continueCache?.now === now) {
 			return this.continueCache.cards
@@ -1106,18 +1107,14 @@ export class VideoCatalog {
 		for (const key of Object.keys(this.watchItems)) {
 			const item = key.startsWith("s:") ? this.itemIndex(key.slice(2)) : undefined
 
-			if (item === undefined) {
+			if (item === undefined || picked.has(item)) {
 				continue
 			}
 
-			if (this.content.items.at(item)?.itemClass === "episode") {
-				const title = this.itemTitle[item] ?? 0
+			const title = this.itemTitle[item] ?? 0
 
-				for (let at = this.itemStart[title] ?? 0; at < (this.itemEnd[title] ?? 0); at++) {
-					picked.add(at)
-				}
-			} else {
-				picked.add(item)
+			for (let at = this.itemStart[title] ?? 0; at < (this.itemEnd[title] ?? 0); at++) {
+				picked.add(at)
 			}
 		}
 
@@ -1127,8 +1124,9 @@ export class VideoCatalog {
 			lastPlayedCeilingMs: this.ceiling,
 			durationOf: this.durationOf
 		})
+		// Every resume point: the row keeps one per series, so a limit before it would leave places empty.
 		const cards = buildContinueWatchingRow({
-			resume: selectContinueWatching({ index: homeIndex, limit: HOME_ROW_MAX_CARDS }),
+			resume: selectContinueWatching({ index: homeIndex }),
 			nextUp: selectNextUp({ index: homeIndex, now, limit: HOME_ROW_MAX_CARDS }),
 			limit: HOME_ROW_MAX_CARDS
 		})

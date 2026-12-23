@@ -2,12 +2,14 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { cleanup, renderHook, waitFor } from "@testing-library/react"
+import type { VideoProbe } from "@filen/shared/videos"
+import { mergeProbe, type ProbeRecord } from "@/features/videos/lib/probeService.logic"
 import type { VideoPartView } from "@/workers/videoIndex/view.logic"
 
 // The detail page's probe: a null answer (offline, dropped, failed) is asked again on the next mount; a probe is kept.
 
 const { probeService, videoLibrary } = vi.hoisted(() => ({
-	probeService: { request: vi.fn<() => Promise<{ probe: unknown } | null>>() },
+	probeService: { request: vi.fn<() => Promise<ProbeRecord | null>>() },
 	videoLibrary: { playableFiles: vi.fn(() => Promise.resolve([{ uuid: "file" }])) }
 }))
 
@@ -25,7 +27,8 @@ import { queryClientWrapper } from "@/tests/testQueryClient"
 import { useDetailProbeQuery } from "@/features/videos/queries/detail"
 
 const part = { file: { uuid: "file", stableUuid: "stable" }, unsupported: false } as unknown as VideoPartView
-const probe = { durationSeconds: 60 }
+const probe = { container: "mp4", index: "none", durationSec: 60, video: null, audio: [] } as unknown as VideoProbe
+const record = mergeProbe(null, "full", probe, 1)
 
 afterEach(() => {
 	cleanup()
@@ -49,7 +52,7 @@ describe("detail probe query", () => {
 		expect(first.result.current.data).toBeNull()
 		first.unmount()
 
-		probeService.request.mockResolvedValueOnce({ probe })
+		probeService.request.mockResolvedValueOnce(record)
 
 		const second = mount()
 
@@ -59,8 +62,30 @@ describe("detail probe query", () => {
 		expect(probeService.request).toHaveBeenCalledTimes(2)
 	})
 
+	it("shows an outdated record's probe, and asks again on the next mount", async () => {
+		probeService.request.mockResolvedValueOnce({ ...record, rev: 5 })
+
+		const first = mount()
+
+		await waitFor(() => {
+			expect(first.result.current.data).toEqual(probe)
+		})
+		first.unmount()
+
+		const read = { ...probe, durationSec: 90 }
+
+		probeService.request.mockResolvedValueOnce(mergeProbe(null, "full", read, 2))
+
+		const second = mount()
+
+		await waitFor(() => {
+			expect(second.result.current.data).toEqual(read)
+		})
+		expect(probeService.request).toHaveBeenCalledTimes(2)
+	})
+
 	it("keeps a probe without asking again", async () => {
-		probeService.request.mockResolvedValue({ probe })
+		probeService.request.mockResolvedValue(record)
 
 		const first = mount()
 

@@ -1,14 +1,15 @@
 import i18n, { type TFunction } from "i18next"
-import { languageName, normalizeLanguage, type ProbeAudio } from "@filen/shared/videos"
+import { languageName, languageTag, normalizeLanguage, type ProbeAudio } from "@filen/shared/videos"
 import type { PlayerSubtitleTrack } from "@/features/videos/lib/player/subtitles.logic"
 import { languageDisplayNames } from "@/lib/i18n/languageNames"
 
 // Track names shared by the player's tracks menu, its track notices and the detail pages' selects.
 
 // A track's language code ("ger", "deu", "de") named in the UI language ("Deutsch" in German); the English name where
-// the platform names none, null when the code is unknown or undetermined.
-export function trackLanguageName(code: string | null | undefined, uiLanguage: string): string | null {
-	const tag = normalizeLanguage(code)
+// the platform names none, null when the code is unknown or undetermined. `withVariant` names its script or region too
+// ("Traditional Chinese").
+export function trackLanguageName(code: string | null | undefined, uiLanguage: string, withVariant = false): string | null {
+	const tag = withVariant ? languageTag(code) : normalizeLanguage(code)
 
 	if (tag === null) {
 		return null
@@ -73,9 +74,11 @@ export function audioTrackDetail(track: Pick<ProbeAudio, "commentary" | "name" |
 	return details.length === 0 ? null : [...new Set(details)].join(" · ")
 }
 
+type NamedSubtitleTrack = Pick<PlayerSubtitleTrack, "lang" | "forced" | "hi" | "namesVariant">
+
 // A subtitle track as the tracks menu names it: its language, forced and SDH marked ("German · Forced").
-export function subtitleTrackName(track: Pick<PlayerSubtitleTrack, "lang" | "forced" | "hi">, t: TFunction<"videos">): string {
-	const parts = [trackLanguageName(track.lang, i18n.language) ?? t("subtitleUnknownLanguage")]
+export function subtitleTrackName(track: NamedSubtitleTrack, t: TFunction<"videos">): string {
+	const parts = [trackLanguageName(track.lang, i18n.language, track.namesVariant) ?? t("subtitleUnknownLanguage")]
 
 	if (track.forced) {
 		parts.push(t("subtitleForced"))
@@ -89,7 +92,7 @@ export function subtitleTrackName(track: Pick<PlayerSubtitleTrack, "lang" | "for
 }
 
 // The player's notice after its keys switch the subtitles: the track now shown, or off (null).
-export function subtitleTrackNotice(track: Pick<PlayerSubtitleTrack, "lang" | "forced" | "hi"> | null, t: TFunction<"videos">): string {
+export function subtitleTrackNotice(track: NamedSubtitleTrack | null, t: TFunction<"videos">): string {
 	return track === null ? t("playerSubtitlesOffNotice") : t("playerSubtitleTrackNotice", { track: subtitleTrackName(track, t) })
 }
 

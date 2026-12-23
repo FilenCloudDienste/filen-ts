@@ -1,4 +1,12 @@
-import { buildHomeIndex, selectUnwatchedCounts, type HomeEntry, type HomeIndex, type HomeVideo, type ItemRec } from "@filen/shared/videos"
+import {
+	buildHomeIndex,
+	latestPlayedVersions,
+	selectUnwatchedCounts,
+	type HomeEntry,
+	type HomeIndex,
+	type HomeVideo,
+	type ItemRec
+} from "@filen/shared/videos"
 import type { VideoHomeItem } from "@/workers/videoIndex/view.logic"
 
 // What a title's card and the watch filters show of its watch state, derived from the library's videos and the
@@ -14,8 +22,10 @@ export function toHomeVideos(items: readonly VideoHomeItem[], durationOf: (uuid:
 		season: item.itemClass === "episode" ? item.season : null,
 		episode: item.itemClass === "episode" && item.episode > 0 ? item.episode : null,
 		episodeEnd: item.itemClass === "episode" && item.episode > 0 ? item.episodeEnd : null,
+		date: item.itemClass === "episode" && item.date > 0 ? item.date : null,
 		versionGroup: item.group,
 		versionLabel: item.label,
+		unsupported: item.unsupported,
 		dateAdded: item.dateAdded,
 		durationSec: durationOf(item.uuid)
 	}))
@@ -43,7 +53,7 @@ export type WatchCategory = "unwatched" | "inProgress" | "watched"
 
 export interface TitleWatch {
 	category: WatchCategory
-	// 0-1 when the title has a resume point (a movie's or other video's latest played version).
+	// 0-1 when the title has a resume point (a movie's or other video's, see latestPlayedVersions).
 	progress: number | null
 	// Seconds left of that resume point, when its duration is known.
 	remainingSec: number | null
@@ -77,7 +87,6 @@ export function entryProgress(entry: HomeEntry): { progress: number | null; rema
 // Every title's watch summary in one pass over the index.
 export function buildTitleWatch(index: HomeIndex): Map<string, TitleWatch> {
 	const out = new Map<string, TitleWatch>()
-	const latest = new Map<string, HomeEntry>()
 
 	for (const entry of index.entries) {
 		if (entry.video.itemClass === "episode") {
@@ -95,17 +104,11 @@ export function buildTitleWatch(index: HomeIndex): Map<string, TitleWatch> {
 			unwatched: null,
 			lastPlayedMs: Math.max(current?.lastPlayedMs ?? 0, entry.state.lastPlayedMs)
 		})
-
-		const previous = latest.get(id)
-
-		if (entry.state.lastPlayedMs > 0 && (previous === undefined || entry.state.lastPlayedMs > previous.state.lastPlayedMs)) {
-			latest.set(id, entry)
-		}
 	}
 
-	// The most recently played version decides the resume point, as Continue Watching does.
-	for (const [id, entry] of latest) {
-		const watch = out.get(id)
+	// The resume point is the one Continue Watching takes.
+	for (const entry of latestPlayedVersions(index).values()) {
+		const watch = entry.video.itemClass === "episode" ? undefined : out.get(entryTitleId(entry))
 
 		if (watch === undefined || !entry.state.inProgress) {
 			continue

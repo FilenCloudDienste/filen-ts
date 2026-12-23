@@ -75,6 +75,8 @@ interface Walk {
 	boxes: number
 	fragmented: boolean
 	fragmentDuration: number | null
+	// A picture track of the moov has samples of its own: in a fragmented file mvhd then covers only those.
+	moovSamples: boolean
 	timescale: number
 	// mdhd timescale per track ID, and mvex's trex defaults: what a fragmented file's moofs are read with.
 	timescales: Map<number, number>
@@ -232,20 +234,36 @@ const AUDIO_ENTRIES: Readonly<Record<string, MediaCodec>> = {
 	".mp3": "mp3",
 	// 3GPP AMR narrowband and wideband.
 	samr: "amr",
-	sawb: "amrwb"
+	sawb: "amrwb",
+	// Raw PCM at one fixed depth, or companded; the entries of several depths are pcmEntry's.
+	"raw ": "pcm",
+	in24: "pcm",
+	in32: "pcm",
+	fl32: "pcm",
+	fl64: "pcm",
+	ulaw: "pcm",
+	alaw: "pcm"
 }
 
 // ISO/IEC 14496-1 objectTypeIndication values an `esds` names.
 const OBJECT_TYPES: Readonly<Record<number, MediaCodec>> = {
 	0x20: "mpeg4",
 	0x40: "aac",
+	// MPEG-2 video's profiles, and MPEG-1 video.
+	0x60: "mpeg2",
+	0x61: "mpeg2",
+	0x62: "mpeg2",
+	0x63: "mpeg2",
+	0x64: "mpeg2",
+	0x65: "mpeg2",
 	0x66: "aac",
 	0x67: "aac",
 	0x68: "aac",
-	// MPEG-2 and MPEG-1 audio of any layer: the sample entry does not say which, so a layer II track is named MP3
+	// MPEG-2 (0x69) and MPEG-1 (0x6b) audio of any layer: the sample entry does not say which, so a layer II track is named MP3
 	// here. A direct start the browser fails on it moves playback to the ladder, whose remux worker reads the first
 	// frame's layer (mpegLayerCodec) and decodes it with FFmpeg's MP2; the probe is not asked again.
 	0x69: "mp3",
+	0x6a: "mpeg1",
 	0x6b: "mp3",
 	0xa5: "ac3",
 	0xa6: "eac3",
@@ -465,7 +483,8 @@ function ac3Format(dac3: Uint8Array): { ch: number; rate: number | null } | null
 	return { ch: (AC3_CHANNELS[acmod] ?? 2) + lfe, rate: AC3_RATES[(dac3[0] ?? 0) >> 6] ?? null }
 }
 
-// Channels each chan_loc bit of a dependent E-AC-3 substream adds (ETSI TS 102 366 Table E.1.4).
+// Channels each chan_loc bit of a dependent E-AC-3 substream adds, from the least significant one (Lc/Rc) to LFE2 (ETSI TS
+// 102 366 Table F.6.1).
 const EAC3_LOCATION_CHANNELS = [2, 2, 1, 1, 2, 2, 2, 1, 1]
 
 // dec3: data_rate(13) num_ind_sub(3), then the first independent substream's fscod, acmod, lfeon and
@@ -485,13 +504,52 @@ function eac3Format(dec3: Uint8Array): { ch: number; rate: number | null } | nul
 		const locations = (((dec3[4] ?? 0) & 1) << 8) | (dec3[5] ?? 0)
 
 		for (let bit = 0; bit < 9; bit++) {
-			if ((locations & (1 << (8 - bit))) !== 0) {
+			if ((locations & (1 << bit)) !== 0) {
 				ch += EAC3_LOCATION_CHANNELS[bit] ?? 0
 			}
 		}
 	}
 
 	return { ch, rate: AC3_RATES[fscod] ?? null }
+}
+
+// lpcm's format flags in a version 2 sound description.
+const LPCM_FLOAT = 0x1
+const LPCM_SIGNED = 0x4
+
+// Whether a PCM sample entry of several depths states one the remux demuxer decodes: it is asked for no other, so the
+// rest stay unnamed. `version` is the sound description's (audioTrack), `pcmC` the ISO/IEC 23003-5 configuration.
+function pcmEntry(fourcc: string, entry: Uint8Array, dataStart: number, version: number, pcmC: Uint8Array | null): boolean {
+	if (fourcc === "sowt" || fourcc === "twos") {
+		// A version 1 description states its depth as bytes per packet.
+		const bits =
+			version === 1
+				? uint32(entry, dataStart + 32) * 8
+				: version === 2
+					? uint32(entry, dataStart + 48)
+					: uint16(entry, dataStart + 18)
+
+		return bits === 8 || bits === 16
+	}
+
+	if (fourcc === "ipcm" || fourcc === "fpcm") {
+		const bits = pcmC?.[5]
+
+		return bits === 32 || (fourcc === "ipcm" ? bits === 16 || bits === 24 : bits === 64)
+	}
+
+	if (fourcc !== "lpcm" || version !== 2) {
+		return false
+	}
+
+	const bits = uint32(entry, dataStart + 48)
+	const flags = uint32(entry, dataStart + 52)
+
+	if ((flags & LPCM_FLOAT) !== 0) {
+		return bits === 32 || bits === 64
+	}
+
+	return (bits > 0 && bits <= 8) || ((flags & LPCM_SIGNED) !== 0 && bits > 8 && bits <= 32)
 }
 
 interface AudioContext {
@@ -523,7 +581,7 @@ function audioTrack(entry: Uint8Array, { header, lang, name, quickTimeLayout }: 
 				? Math.round(new DataView(entry.buffer, entry.byteOffset).getFloat64(box.dataStart + 32))
 				: null
 	}
-	let codec: MediaCodec | null = AUDIO_ENTRIES[fourcc] ?? null
+	let codec: MediaCodec | null = AUDIO_ENTRIES[fourcc] ?? (pcmEntry(fourcc, entry, box.dataStart, version, child("pcmC")) ? "pcm" : null)
 	let codecString: string | null = null
 
 	if (fourcc === "mp4a") {
@@ -693,7 +751,7 @@ async function walkTrak(walk: Walk, trak: Box): Promise<ParsedTrack | null> {
 						walk,
 						child,
 						walk.keyframes && (state.handler === "vide" || SUBTITLE_HANDLERS.has(state.handler)),
-						state.handler === "vide"
+						state.handler === "vide" ? state.timescale : null
 					)
 				}
 			})
@@ -754,21 +812,44 @@ interface SampleEntry {
 	frameDelta: number | null
 }
 
-// The sample delta most of the samples in the head of an stts payload take; null without one.
-function dominantDelta(stts: Uint8Array): number | null {
+// The usual sample delta in the head of an stts payload; null without one. A rate whose frames last no whole number of
+// ticks, or of the milliseconds a Matroska source counted in, alternates between neighbouring deltas: the mean of those
+// close to the most common one (within 1 ms or 5%) is its frame duration, which an odd first or last frame stays out of.
+function usualDelta(stts: Uint8Array, timescale: number): number | null {
 	const entries = Math.min(uint32(stts, 4), Math.floor((stts.length - 8) / 8))
-	let best: { count: number; delta: number } | null = null
+	const counts = new Map<number, number>()
+	let usual = 0
 
 	for (let index = 0; index < entries; index++) {
-		const count = uint32(stts, 8 + index * 8)
 		const delta = uint32(stts, 12 + index * 8)
 
-		if (delta > 0 && count > (best?.count ?? 0)) {
-			best = { count, delta }
+		if (delta > 0) {
+			counts.set(delta, (counts.get(delta) ?? 0) + uint32(stts, 8 + index * 8))
 		}
 	}
 
-	return best?.delta ?? null
+	for (const [delta, count] of counts) {
+		if (count > (counts.get(usual) ?? 0)) {
+			usual = delta
+		}
+	}
+
+	if (usual === 0) {
+		return null
+	}
+
+	const tolerance = Math.max(timescale / 1000, usual * 0.05)
+	let samples = 0
+	let offset = 0
+
+	for (const [delta, count] of counts) {
+		if (Math.abs(delta - usual) <= tolerance) {
+			samples += count
+			offset += count * (delta - usual)
+		}
+	}
+
+	return usual + offset / samples
 }
 
 function range(box: Box): { start: number; end: number } {
@@ -776,10 +857,14 @@ function range(box: Box): { start: number; end: number } {
 }
 
 // minf → stbl → stsd's first entry, read whole; the sample tables after it are skipped by size, or with
-// `locateTables` located by their headers (never read). `frameTiming` also reads the head of stts, which follows stsd.
-async function firstSampleEntry(walk: Walk, minf: Box, locateTables: boolean, frameTiming: boolean): Promise<SampleEntry | null> {
+// `locateTables` located by their headers (never read). For a picture track `frameTimescale` is mdhd's ticks per second, and
+// the head of stts, which follows stsd, is read too; null for any other.
+async function firstSampleEntry(walk: Walk, minf: Box, locateTables: boolean, frameTimescale: number | null): Promise<SampleEntry | null> {
 	// `delta` undefined: stts not reached yet.
-	const found: { entry: SampleEntry | null; delta: number | null | undefined } = { entry: null, delta: frameTiming ? undefined : null }
+	const found: { entry: SampleEntry | null; delta: number | null | undefined } = {
+		entry: null,
+		delta: frameTimescale === null ? null : undefined
+	}
 	const tables: Omit<SampleTables, "timescale"> = {
 		stts: null,
 		stss: null,
@@ -807,7 +892,10 @@ async function firstSampleEntry(walk: Walk, minf: Box, locateTables: boolean, fr
 			}
 
 			if (child.type === "stts" && found.delta === undefined) {
-				found.delta = child.dataStart + 16 <= child.end ? dominantDelta(await payload(walk, child, MAX_STTS_BYTES)) : null
+				const stts = child.dataStart + 16 <= child.end ? await payload(walk, child, MAX_STTS_BYTES) : null
+
+				walk.moovSamples ||= stts !== null && uint32(stts, 4) > 0
+				found.delta = stts === null ? null : usualDelta(stts, frameTimescale ?? 0)
 
 				return locateTables || found.entry === null
 			}
@@ -1013,11 +1101,11 @@ async function walkMoov(walk: Walk, moov: Box): Promise<void> {
 }
 
 // A fragmented file's tail: the `mfra` the closing `mfro` locates, which says whether keyframes can be found
-// without a scan, gives the duration when no `mehd` did (where its last fragment ends), and, for a walk asked
-// for keyframes, the index itself. Only a tier that may grow its budget raises it; a card (and a keyframe
-// walk, which runs under its caller's budget) spends what it has left. Out of budget, nothing is known;
-// broken boxes leave the index absent.
-async function walkFragmentTail(walk: Walk): Promise<void> {
+// without a scan, gives the duration when the moov did not (where its last fragment ends, or `moovEnd`, the moov's own
+// samples', when that is later), and, for a walk asked for keyframes, the index itself. Only a tier that may grow its
+// budget raises it; a card (and a keyframe walk, which runs under its caller's budget) spends what it has left. Out of
+// budget, nothing is known; broken boxes leave the index absent.
+async function walkFragmentTail(walk: Walk, moovEnd: number): Promise<void> {
 	const { source, result, tier } = walk
 	const needDuration = result.durationSec === null
 
@@ -1044,6 +1132,11 @@ async function walkFragmentTail(walk: Walk): Promise<void> {
 	result.index = access === null || access.size === 0 ? "none" : "mfra"
 
 	if (access === null || access.size === 0) {
+		// An mfra that names no track closes a file whose samples all fitted the moov.
+		if (access !== null && needDuration && moovEnd > 0) {
+			result.durationSec = moovEnd
+		}
+
 		return
 	}
 
@@ -1059,7 +1152,7 @@ async function walkFragmentTail(walk: Walk): Promise<void> {
 		const end = fragmentEnd(await readMoof(source, last), index)
 
 		if (end !== null && end > 0) {
-			result.durationSec = seconds(end)
+			result.durationSec = Math.max(seconds(end), moovEnd)
 		}
 	}
 }
@@ -1075,6 +1168,7 @@ export async function walkIsobmff(source: BlockSource, tier: ProbeTier, result: 
 		boxes: 0,
 		fragmented: false,
 		fragmentDuration: null,
+		moovSamples: false,
 		timescale: 0,
 		timescales: new Map(),
 		fragmentDefaults: new Map(),
@@ -1143,13 +1237,18 @@ export async function walkIsobmff(source: BlockSource, tier: ProbeTier, result: 
 
 			result.tracksFound = walk.cut === null || (walk.cut === "malformed" && result.tracks.length > 0)
 
-			if (result.durationSec === null && walk.fragmentDuration !== null && walk.timescale > 0) {
-				result.durationSec = seconds(walk.fragmentDuration / walk.timescale)
+			const movieDuration = result.durationSec
+
+			if (walk.fragmentDuration !== null && walk.timescale > 0) {
+				result.durationSec = Math.max(seconds(walk.fragmentDuration / walk.timescale), movieDuration ?? 0)
+			} else if (walk.fragmented && walk.moovSamples) {
+				// The fragments' samples come on top of the ones mvhd counts: unknown, unless the tail says.
+				result.durationSec = null
 			}
 
 			if (walk.fragmented) {
 				try {
-					await walkFragmentTail(walk)
+					await walkFragmentTail(walk, movieDuration ?? 0)
 				} catch (error) {
 					// Whatever the tail held stays unknown; the moov's tracks stand.
 					if (!(error instanceof ReadBudgetError || error instanceof MalformedError)) {

@@ -1,12 +1,19 @@
-import { avcConfigCodecString, mp4aCodecString, parseAudioSpecificConfig, parseAvcSps, simpleAudioCodecString } from "./codecString"
+import {
+	avcConfigCodecString,
+	mp4aCodecString,
+	parseAudioSpecificConfig,
+	parseAvcSps,
+	simpleAudioCodecString,
+	type AvcSps
+} from "./codecString"
 import { BLOCK_BYTES, type BlockSource } from "./blockSource"
 import { ascii, readBytes, seconds, uint16le, uint32le } from "./probeBytes"
 import { annexBNal } from "./probeElementary"
 import { boundedFps, type ByteRange, type MediaCodec, type ParsedContainer, type ProbeAudio, type ProbeVideo } from "./probeTypes"
 
-// AVI (RIFF "AVI "): the stream headers of the hdrl list, and the first H.264 picture's SPS where the stream carries
-// one in band. Windows codec identifiers (BITMAPINFOHEADER compression, WAVEFORMATEX format tags) are named here
-// once; ASF reuses them.
+// AVI (RIFF "AVI "): the stream headers of the hdrl list, H.264's SPS from the stream format or the first picture, and
+// the pictures' spacing where empty chunks pad them. Windows codec identifiers (BITMAPINFOHEADER compression,
+// WAVEFORMATEX format tags) are named here once; ASF reuses them.
 
 const HEAD_BYTES = BLOCK_BYTES
 const MAX_STREAMS = 32
@@ -15,6 +22,21 @@ const SPS_SEARCH_BYTES = 65_536
 const AVIF_HASINDEX = 0x10
 // Chunk headers walked to find a list or the first picture chunk.
 const MAX_SCANNED_CHUNKS = 64
+// The BITMAPINFOHEADER before a picture format's extra data.
+const BITMAP_INFO_BYTES = 40
+// Picture spacings read, and the fewest that tell the usual one from a dropped picture's.
+const MAX_PICTURE_GAPS = 256
+const MIN_PICTURE_GAPS = 3
+// Blocks of the movi list read for that many.
+const MAX_GAP_BLOCKS = 4
+// How far the SPS's frame duration may be from the measured spacing and still be the exact figure for it.
+const FRAME_SECONDS_TOLERANCE = 0.05
+// The highest header rate taken for a picture rate. A stream copy's time base is above it (600 or 1000) as newer
+// ffmpeg releases write it, and twice the picture rate as older ones do.
+const MAX_PICTURE_RATE = 240
+// Spacings read, and the share of them usual, for a stream to count two ticks a picture throughout.
+const MIN_DOUBLED_GAPS = 16
+const MIN_DOUBLED_SHARE = 0.9
 
 export { uint16le, uint32le }
 
@@ -235,7 +257,7 @@ export type ReadAt = (start: number, length: number) => Promise<Uint8Array | nul
 
 // The first `max` bytes of the first chunk of stream `index` whose id ends in `kinds` (dc/db for pictures): chunk
 // headers walked from the movi list's start (into "rec " lists), then the chunk's head.
-export async function aviFirstChunk(read: ReadAt, movi: ByteRange, index: number, max: number): Promise<Uint8Array | null> {
+async function aviFirstChunk(read: ReadAt, movi: ByteRange, index: number, max: number): Promise<Uint8Array | null> {
 	const tag = `${String(index).padStart(2, "0")}d`
 
 	for (let at = movi.start, count = 0; at + 8 <= movi.end && count < MAX_SCANNED_CHUNKS; count++) {
@@ -264,13 +286,160 @@ export async function aviFirstChunk(read: ReadAt, movi: ByteRange, index: number
 	return null
 }
 
-// The codec string of the first H.264 SPS in Annex B `data` (a stream's first chunk, a container's head); null without
-// one.
-export function spsCodecString(data: Uint8Array | null): string | null {
-	const nal = data === null ? null : annexBNal(data, header => (header & 0x1f) === 7)
-	const sps = nal === null ? null : parseAvcSps(nal)
+// The first H.264 SPS in Annex B `data`; null without one, or where it does not parse.
+function annexBSps(data: Uint8Array): AvcSps | null {
+	const nal = annexBNal(data, header => (header & 0x1f) === 7)
+
+	return nal === null ? null : parseAvcSps(nal)
+}
+
+// The codec string of the first H.264 SPS in Annex B `data` (a container's head); null without one.
+export function spsCodecString(data: Uint8Array): string | null {
+	const sps = annexBSps(data)
 
 	return sps === null ? null : avcConfigCodecString("avc1", sps)
+}
+
+// An H.264 stream's first SPS (and PPS, where Annex B carries it), and how its samples are packed.
+export interface AviAvcParameters {
+	sps: AvcSps
+	ppsNal: Uint8Array | null
+	// The avcC in the stream format: length-prefixed samples.
+	avcC: Uint8Array | null
+	// Annex B parameter sets the stream format holds, which the pictures may not repeat.
+	parameterSets: Uint8Array | null
+}
+
+function annexBParameters(data: Uint8Array | null): Pick<AviAvcParameters, "sps" | "ppsNal"> | null {
+	const sps = data === null ? null : annexBSps(data)
+
+	return sps === null || data === null ? null : { sps, ppsNal: annexBNal(data, header => (header & 0x1f) === 8) }
+}
+
+// The parameter sets of H.264 stream `index`: in an avcC after the BITMAPINFOHEADER, Annex B there, or in the first
+// picture; null without any.
+export async function aviAvcParameters(
+	read: ReadAt,
+	movi: ByteRange | null,
+	stream: AviStream,
+	index: number
+): Promise<AviAvcParameters | null> {
+	const strf = stream.strf ?? new Uint8Array()
+	// The BITMAPINFOHEADER's size counts the extra data after it.
+	const size = uint32le(strf, 0)
+	const extra = strf.subarray(BITMAP_INFO_BYTES, size > BITMAP_INFO_BYTES ? Math.min(size, strf.length) : strf.length)
+
+	if (extra[0] === 1) {
+		const sps = parseAvcSps(extra.subarray(8, 8 + ((extra[6] ?? 0) << 8) + (extra[7] ?? 0)))
+
+		if (sps !== null) {
+			return { sps, ppsNal: null, avcC: extra, parameterSets: null }
+		}
+	}
+
+	const format = annexBParameters(extra)
+
+	if (format !== null) {
+		return { ...format, avcC: null, parameterSets: extra }
+	}
+
+	const picture = movi === null ? null : annexBParameters(await aviFirstChunk(read, movi, index, SPS_SEARCH_BYTES))
+
+	return picture === null ? null : { ...picture, avcC: null, parameterSets: null }
+}
+
+// The ticks between the non-empty chunks of picture stream `index` from the movi list's start, read a block at a time
+// until enough are known or `read` has no more.
+async function pictureGaps(read: ReadAt, movi: ByteRange, index: number): Promise<number[]> {
+	const tag = `${String(index).padStart(2, "0")}d`
+	const gaps: number[] = []
+	let tick = 0
+	let last: number | null = null
+
+	for (let at = movi.start, blocks = 0; blocks < MAX_GAP_BLOCKS && gaps.length < MIN_PICTURE_GAPS && at + 8 <= movi.end; blocks++) {
+		const blockEnd = (Math.floor(at / BLOCK_BYTES) + 1) * BLOCK_BYTES
+		const start = at
+		const bytes = await read(start, Math.min(Math.max(8, blockEnd - start), movi.end - start))
+
+		if (bytes === null) {
+			break
+		}
+
+		while (at + 8 <= start + bytes.length && gaps.length < MAX_PICTURE_GAPS) {
+			const id = ascii(bytes, at - start, at - start + 4)
+			const size = uint32le(bytes, at - start + 4)
+
+			if (id === "LIST") {
+				at += 12
+
+				continue
+			}
+
+			if (id.startsWith(tag)) {
+				if (size > 0) {
+					if (last !== null) {
+						gaps.push(tick - last)
+					}
+
+					last = tick
+				}
+
+				tick++
+			}
+
+			at += 8 + size + (size & 1)
+		}
+	}
+
+	return gaps
+}
+
+// How many ticks one picture of stream `index` lasts. A stream copy may count time finer than its pictures come, with
+// empty chunks for the ticks between: the usual spacing then, or the frame duration `sps` states where that is the same
+// but for rounding to whole ticks. A header rate that is one for pictures stands unless `sps` states the spacing too, or
+// states none and pictures take two ticks throughout: empty chunks are dropped pictures otherwise, and the first ones
+// say nothing of the rest. 1 where every tick has a picture, or too few are read to tell.
+export async function aviPictureTicks(
+	read: ReadAt,
+	movi: ByteRange,
+	stream: AviStream,
+	index: number,
+	sps: AvcSps | null
+): Promise<number> {
+	const gaps = await pictureGaps(read, movi, index)
+
+	if (gaps.length < MIN_PICTURE_GAPS) {
+		return 1
+	}
+
+	const middle = [...gaps].sort((a, b) => a - b)[gaps.length >> 1] ?? 1
+
+	if (middle === 1) {
+		return 1
+	}
+
+	// A dropped picture's gap is left out; spacings that alternate around a fraction are averaged.
+	const usual = gaps.filter(gap => Math.abs(gap - middle) <= middle / 2)
+	const measured = usual.reduce((sum, gap) => sum + gap, 0) / usual.length
+	const near = (ticks: number): boolean => Math.abs(ticks - measured) <= measured * FRAME_SECONDS_TOLERANCE
+	const stated = sps === null || sps.frameSeconds === null || stream.scale === 0 ? 0 : (sps.frameSeconds * stream.rate) / stream.scale
+
+	if (stream.rate > stream.scale * MAX_PICTURE_RATE) {
+		return near(stated) ? stated : measured
+	}
+
+	// Pictures on consecutive ticks, where that is no rounding of the usual spacing, come at the header's rate.
+	if (gaps.includes(1) && !usual.includes(1)) {
+		return 1
+	}
+
+	if (near(stated)) {
+		return stated
+	}
+
+	const doubled = near(2) && gaps.length >= MIN_DOUBLED_GAPS && usual.length >= gaps.length * MIN_DOUBLED_SHARE
+
+	return doubled && sps !== null && sps.frameSeconds === null ? 2 : 1
 }
 
 export interface AviLists {
@@ -351,6 +520,13 @@ export function parseAviHeader(bytes: Uint8Array): AviHeader {
 // "idx" when the header says an idx1 follows the movi list or a stream has an OpenDML super index.
 export async function walkAvi(source: BlockSource, result: ParsedContainer): Promise<void> {
 	const read: ReadAt = (start, length) => readBytes(source, start, length)
+	// Bytes of a block already downloaded, never a new one.
+	const resident: ReadAt = async (start, length) => {
+		const block = await source.residentBlock(start)
+		const offset = start % BLOCK_BYTES
+
+		return block === null ? null : block.subarray(offset, offset + length)
+	}
 	const { hdrl, movi } = await aviLists(read, source.size, { idx1: false })
 
 	result.index = "none"
@@ -373,14 +549,19 @@ export async function walkAvi(source: BlockSource, result: ParsedContainer): Pro
 
 	for (const [index, stream] of streams.entries()) {
 		if (stream.video !== null) {
-			const fps = stream.scale > 0 ? boundedFps(stream.rate / stream.scale) : null
-			const video = fps === null ? { ...stream.video } : { ...stream.video, fps }
+			const avc = stream.video.codec === "h264" ? await aviAvcParameters(read, movi, stream, index) : null
+			const ticks = movi === null ? 1 : await aviPictureTicks(resident, movi, stream, index, avc?.sps ?? null)
+			const fps = stream.scale > 0 ? boundedFps(stream.rate / (stream.scale * ticks)) : null
 
-			if (video.codec === "h264" && movi !== null) {
-				video.codecString = spsCodecString(await aviFirstChunk(read, movi, index, SPS_SEARCH_BYTES))
-			}
-
-			result.tracks.push({ kind: "video", enabled: true, video })
+			result.tracks.push({
+				kind: "video",
+				enabled: true,
+				video: {
+					...stream.video,
+					...(avc === null ? {} : { codecString: avcConfigCodecString("avc1", avc.sps) }),
+					...(fps === null ? {} : { fps })
+				}
+			})
 			timing ??= stream
 		} else if (stream.audio !== null) {
 			result.tracks.push({

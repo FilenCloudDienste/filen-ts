@@ -186,7 +186,7 @@ export function* buildVideoSearchIndexSteps({
 		})
 	}
 
-	const seenGroups = new Set<string>()
+	const byGroup = new Map<string, SearchEntry>()
 
 	for (let at = 0; at < items.length; at++) {
 		const item = items[at]
@@ -201,19 +201,31 @@ export function* buildVideoSearchIndexSteps({
 
 		const title = item.itemClass === "episode" && item.episodeTitle.length > 0 ? byId.get(item.titleId) : undefined
 
-		// One result per episode, not per version.
-		if (title === undefined || seenGroups.has(item.group)) {
+		if (title === undefined) {
 			continue
 		}
 
-		seenGroups.add(item.group)
-		addTokens(postings, entries.length, [item.episodeTitle])
-		entries.push({
+		const seen = byGroup.get(item.group)
+
+		// One result per episode, not per version: its first version that can be played, else its first.
+		if (seen !== undefined) {
+			if (seen.item?.unsupported === true && !item.unsupported) {
+				seen.item = item
+			}
+
+			continue
+		}
+
+		const entry: SearchEntry = {
 			group: "episodes",
 			title,
 			item,
 			name: searchTokens(item.episodeTitle).join(" ")
-		})
+		}
+
+		byGroup.set(item.group, entry)
+		addTokens(postings, entries.length, [item.episodeTitle])
+		entries.push(entry)
 	}
 
 	yield
