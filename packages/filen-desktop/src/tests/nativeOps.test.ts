@@ -1152,16 +1152,51 @@ describe("native ops", () => {
 		await vi.advanceTimersByTimeAsync(300)
 		expect(conflicts()).toMatchObject({ pairs: [{ issues: { conflicts: 2 } }] })
 
-		// A pass that reported none recorded none: no read.
-		await host.passEnded(1n, report())
-		expect(engine.listConflicts).toHaveBeenCalledTimes(2)
+		// A paused pass reports none while the engine still holds both.
+		await host.passEnded(1n, report({ paused: true }))
+		await vi.advanceTimersByTimeAsync(300)
+		expect(engine.listConflicts).toHaveBeenCalledTimes(3)
+		expect(conflicts()).toMatchObject({ pairs: [{ issues: { conflicts: 2 } }] })
 
 		engine.listConflicts.mockResolvedValue({ conflicts: [], total: 0n })
 		await host.ops.resolveConflict({ pairId: "1", relPath: "docs/notes.txt", resolution: "keepLocal" })
-		expect(engine.listConflicts).toHaveBeenCalledTimes(3)
+		expect(engine.listConflicts).toHaveBeenCalledTimes(4)
 		await vi.advanceTimersByTimeAsync(300)
 		expect(conflicts()).toMatchObject({ pairs: [{ issues: { conflicts: 0 } }] })
 		expect(posted.findLast(message => message.t === "aggregate")).toEqual({ t: "aggregate", state: "idle", syncing: false })
+	})
+
+	it("drops a held conflict that a pass reporting none ended", async () => {
+		const { engine, host, feed, posted } = setup()
+		const aggregate = () => posted.findLast(message => message.t === "aggregate")
+
+		engine.listConflicts.mockResolvedValue({ conflicts: [], total: 1n })
+		await host.refreshPairs()
+		feed.subscribe(true)
+		await vi.advanceTimersByTimeAsync(300)
+		expect(aggregate()).toMatchObject({ state: "attention" })
+
+		// The conflict's path is ignored now: the pass untracked it and has nothing to report.
+		engine.listConflicts.mockResolvedValue({ conflicts: [], total: 0n })
+		feed.events([passEvent({ tag: "PassCompleted", inner: { report: report() } })])
+		await host.passEnded(1n, report())
+		await vi.advanceTimersByTimeAsync(300)
+		expect(engine.listConflicts).toHaveBeenCalledTimes(2)
+		expect(posted.findLast(message => message.t === "overview")).toMatchObject({ pairs: [{ issues: { conflicts: 0 } }] })
+		expect(aggregate()).toEqual({ t: "aggregate", state: "idle", syncing: false })
+
+		// Nothing held any more: no read.
+		await host.passEnded(1n, report())
+		expect(engine.listConflicts).toHaveBeenCalledTimes(2)
+	})
+
+	it("reads no conflicts after a pass that reported none while none is held", async () => {
+		const { engine, host } = setup()
+
+		engine.listConflicts.mockResolvedValue({ conflicts: [], total: 0n })
+		await host.refreshPairs()
+		await host.passEnded(1n, report())
+		expect(engine.listConflicts).toHaveBeenCalledOnce()
 	})
 
 	it("keeps the latest conflict count when an earlier read resolves after it", async () => {

@@ -70,8 +70,8 @@ export interface HostEngine {
 	watchAll(holdRemotes: readonly string[], onError: (error: unknown) => void): Promise<SyncPairInfo[]>
 	// A watch ended (stopped, or its pair removed).
 	watchEnded(pairId: bigint): void
-	// A pass ended, with its report (none for a pass that failed): counts the conflicts it may have recorded, and lifts
-	// the migrated guard once it is no longer needed.
+	// A pass ended, with its report (none for a pass that failed): counts the conflicts it may have recorded or ended,
+	// and lifts the migrated guard once it is no longer needed.
 	passEnded(pairId: bigint, report: SyncPassReport | null): Promise<void>
 }
 
@@ -133,6 +133,8 @@ export function createHostEngine(ctx: OpsContext): HostEngine {
 	// Per pair, the latest conflict count asked for: a count that resolves after a later one was asked for is stale.
 	const conflictReads = new Map<string, number>()
 	let conflictRead = 0
+	// Per pair, the conflicts last counted: a pass can end a held one, but only a count tells.
+	const conflictTotals = new Map<string, number>()
 	let defaults: string[] | null = null
 	const preparations = createPreparationRegistry()
 	// The checks under way, by the page's request id.
@@ -155,7 +157,7 @@ export function createHostEngine(ctx: OpsContext): HostEngine {
 	}
 
 	// The conflicts the engine holds for the pair, counted from the baseline (an index seek, no network). Asked for
-	// once per pair, then only after what can change it: a pass that may have recorded one, or a resolution.
+	// once per pair, then only after what can change it: a pass that may have recorded or ended one, or a resolution.
 	async function countConflicts(id: bigint): Promise<void> {
 		const key = id.toString()
 		const read = ++conflictRead
@@ -166,6 +168,7 @@ export function createHostEngine(ctx: OpsContext): HostEngine {
 			const { total } = await engine.listConflicts(id, 0n, 0n)
 
 			if (conflictReads.get(key) === read) {
+				conflictTotals.set(key, Number(total))
 				feed.conflicts(key, Number(total))
 			}
 		} catch (error) {
@@ -511,6 +514,7 @@ export function createHostEngine(ctx: OpsContext): HostEngine {
 			await engine.removePair(id)
 			watched.delete(pairId)
 			conflictReads.delete(pairId)
+			conflictTotals.delete(pairId)
 			dropPager(pairId)
 			ctx.convergence.forget(info.remoteRoot)
 
@@ -813,14 +817,17 @@ export function createHostEngine(ctx: OpsContext): HostEngine {
 		watchEnded: pairId => {
 			watched.delete(pairId.toString())
 		},
-		// A pass records every conflict it reports, held ones again included, so one that reported none recorded none. A
-		// failed pass has no report to tell, and leaves the last one's unsyncable paths.
+		// A pass that reported no conflict recorded none, but may have ended a held one (its path is ignored now) or read
+		// nothing (paused), so its zero is no count: with any held, the engine is asked. A failed pass has no report to
+		// tell, and leaves the last one's unsyncable paths.
 		passEnded: async (pairId, report) => {
 			if (report !== null) {
 				dropPager(pairId.toString())
 			}
 
-			await Promise.all([report === null || report.conflictsTotal > 0n ? countConflicts(pairId) : null, restoreGuard(pairId, report)])
+			const recount = report === null || report.conflictsTotal > 0n || (conflictTotals.get(pairId.toString()) ?? 0) > 0
+
+			await Promise.all([recount ? countConflicts(pairId) : null, restoreGuard(pairId, report)])
 		}
 	}
 }
