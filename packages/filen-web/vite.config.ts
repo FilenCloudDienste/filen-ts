@@ -240,7 +240,8 @@ const previewHeaderSet = (mode: string): Record<string, string> => ({
 	"Content-Security-Policy": contentSecurityPolicy(assistantModelSources(mode)),
 	"X-Content-Type-Options": "nosniff",
 	"Referrer-Policy": "no-referrer",
-	"Permissions-Policy": "camera=(), microphone=(), geolocation=()"
+	// The microphone records a slide show's narration; the desktop shell's permission allowlist must allow it too.
+	"Permissions-Policy": "camera=(), microphone=(self), geolocation=()"
 })
 
 const DEV_HEADERS: Record<string, string> = {

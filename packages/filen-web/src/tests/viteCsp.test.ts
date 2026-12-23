@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest"
 import type { Plugin } from "vite"
 
-// The deployment's Content-Security-Policy, read from the dist/_headers the build emits.
-async function deployedCsp(): Promise<Map<string, string[]>> {
+// A header of the deployment, read from the dist/_headers the build emits.
+async function deployedHeader(header: string): Promise<string> {
 	const factory = (await import("../../vite.config")).default
 	const config = factory({ mode: "production", command: "build", isPreview: false })
 	const plugin = (config.plugins ?? [])
@@ -20,8 +20,13 @@ async function deployedCsp(): Promise<Map<string, string[]>> {
 
 	await Reflect.apply(hook, { emitFile: (file: { source: string }) => (source = file.source) }, [])
 
-	const line = source.split("\n").find(entry => entry.trim().startsWith("Content-Security-Policy:")) ?? ""
-	const policy = line.slice(line.indexOf(":") + 1)
+	const line = source.split("\n").find(entry => entry.trim().startsWith(`${header}:`)) ?? ""
+
+	return line.slice(line.indexOf(":") + 1).trim()
+}
+
+async function deployedCsp(): Promise<Map<string, string[]>> {
+	const policy = await deployedHeader("Content-Security-Policy")
 
 	return new Map(
 		policy
@@ -40,5 +45,15 @@ describe("deployed CSP", () => {
 		// Its events go to https://analytics.filen.io/api/event.
 		expect(csp.get("connect-src")).toContain("https://*.filen.io")
 		expect(csp.get("script-src")).not.toContain("'unsafe-inline'")
+	})
+})
+
+describe("deployed Permissions-Policy", () => {
+	it("leaves the microphone to the app alone, and the camera and location to nothing", async () => {
+		const policy = (await deployedHeader("Permissions-Policy")).split(",").map(directive => directive.trim())
+
+		expect(policy).toContain("microphone=(self)")
+		expect(policy).toContain("camera=()")
+		expect(policy).toContain("geolocation=()")
 	})
 })

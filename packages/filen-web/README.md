@@ -36,15 +36,15 @@ Unit tests are Vitest in `src/**/*.test.{ts,tsx}`, node by default (DOM tests op
 
 Send these on **every** response, `304 Not Modified` included: Safari judges a revalidated worker script by the 304's own headers, so a bare 304 blocks the SDK worker on reload.
 
-| Header                         | Value                                       |
-| ------------------------------ | ------------------------------------------- |
-| `Cross-Origin-Opener-Policy`   | `same-origin`                               |
-| `Cross-Origin-Embedder-Policy` | `require-corp`                              |
-| `Cross-Origin-Resource-Policy` | `same-origin`                               |
-| `X-Content-Type-Options`       | `nosniff`                                   |
-| `Referrer-Policy`              | `no-referrer`                               |
-| `Permissions-Policy`           | `camera=(), microphone=(), geolocation=()`  |
-| `Content-Security-Policy`      | `contentSecurityPolicy` in `vite.config.ts` |
+| Header                         | Value                                          |
+| ------------------------------ | ---------------------------------------------- |
+| `Cross-Origin-Opener-Policy`   | `same-origin`                                  |
+| `Cross-Origin-Embedder-Policy` | `require-corp`                                 |
+| `Cross-Origin-Resource-Policy` | `same-origin`                                  |
+| `X-Content-Type-Options`       | `nosniff`                                      |
+| `Referrer-Policy`              | `no-referrer`                                  |
+| `Permissions-Policy`           | `camera=(), microphone=(self), geolocation=()` |
+| `Content-Security-Policy`      | `contentSecurityPolicy` in `vite.config.ts`    |
 
 The three cross-origin headers are what make `self.crossOriginIsolated` true; without it the SDK's threaded wasm worker cannot start and the app redirects to `/no-coi`. The CSP is deliberately referenced rather than copied: `vite.config.ts` is the edit-first source and carries the rationale for each directive, and a second literal copy would drift.
 
