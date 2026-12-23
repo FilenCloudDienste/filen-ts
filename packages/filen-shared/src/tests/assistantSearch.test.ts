@@ -36,6 +36,14 @@ describe("searchTokens", () => {
 		expect(words.some(word => word.includes("報告"))).toBe(true)
 	})
 
+	it("splits on the punctuation inside a segmented word, as in spaced text", () => {
+		expect(searchTokens("報告 v1.2")).toEqual(["報告", "v1", "2"])
+		expect(searchTokens("会议 2024.05")).not.toContain(".")
+		expect(searchTokens("東京 trip_photos")).toEqual(["東京", "trip", "photos"])
+		expect(searchTokens("レポート_2024")).toEqual(searchTokens("レポート 2024"))
+		expect(searchTokens("รายงาน_2024.pdf")).toEqual(searchTokens("รายงาน 2024 pdf"))
+	})
+
 	it("returns nothing for a query without words", () => {
 		expect(searchTokens(" - , ")).toEqual([])
 	})
@@ -44,6 +52,10 @@ describe("searchTokens", () => {
 describe("rawSearchTokens", () => {
 	it("keeps accents, folding case only", () => {
 		expect(rawSearchTokens("Café Noir")).toEqual(["café", "noir"])
+	})
+
+	it("holds no punctuation in a script written without spaces", () => {
+		expect(rawSearchTokens("レポート_v1.2")).toEqual(["レポート", "v1", "2"])
 	})
 })
 

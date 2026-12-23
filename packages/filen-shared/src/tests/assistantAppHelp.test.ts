@@ -75,6 +75,85 @@ describe("app_help registry", () => {
 		expect(rankAppHelp(rows, "表示言語を変えたい", row => row.texts).map(row => row.id)).toEqual(["language"])
 	})
 
+	it("matches words that fold to two letters where vowel signs are marks, but none that fold to one", () => {
+		const rows = [
+			{ id: "markup", texts: [appHelpWords("मार्कअप", "मार्कअप में बदलाव दिखाएं")] },
+			{ id: "theme", texts: [appHelpWords("थीम", "हल्का या गहरा"), appHelpWords("থিম", "হালকা বা গাঢ়")] },
+			{ id: "language", texts: [appHelpWords("भाषा", "ऐप की भाषा"), appHelpWords("ভাষা", "অ্যাপের ভাষা")] }
+		]
+		const ids = (query: string) => rankAppHelp(rows, query, row => row.texts).map(row => row.id)
+
+		expect(ids("भाषा")).toEqual(["language"])
+		expect(ids("ভাষা")).toEqual(["language"])
+		expect(ids("थीम")).toEqual(["theme"])
+		expect(ids("থিম")).toEqual(["theme"])
+		expect(ids("थीम में बदलाव")[0]).toBe("theme")
+		expect(ids("में")).toEqual([])
+	})
+
+	it("ignores the Hindi and Bengali function words that fold to two letters", () => {
+		const rows = [
+			{ id: "export", texts: [appHelpWords("डेटा एक्सपोर्ट करें", "फ़ाइल चुनें और सेव करें"), appHelpWords("ডেটা এক্সপোর্ট করা", "")] },
+			{ id: "replace", texts: [appHelpWords("टाइप करते समय बदलें", "चालू होने पर बदलाव करें"), appHelpWords("চালু হলে বদল করা", "")] },
+			{ id: "deleteAll", texts: [appHelpWords("सभी फ़ाइलें और डायरेक्टरी मिटाएं", ""), appHelpWords("ফাইল এবং ডিরেক্টরি মোছা", "")] },
+			{
+				id: "transfers",
+				texts: [
+					appHelpWords("सभी ट्रांसफ़र देखें", "ट्रांसफ़र के लिए किया गया कीबोर्ड शॉर्टकट"),
+					appHelpWords("সব ট্রান্সফার দেখা", "কোন স্ক্রিন থেকে শুরু হয়")
+				]
+			},
+			{ id: "password", texts: [appHelpWords("पासवर्ड", ""), appHelpWords("পাসওয়ার্ড", "")] },
+			{ id: "autosave", texts: [appHelpWords("स्वचालित सहेजना", ""), appHelpWords("স্বয়ংক্রিয় সংরক্ষণ", "")] }
+		]
+		const ids = (query: string) => rankAppHelp(rows, query, row => row.texts).map(row => row.id)
+
+		expect(ids("स्वचालित सहेजना बंद करें")).toEqual(["autosave"])
+		expect(ids("स्वचालित सहेजना कैसे चालू करें")).toEqual(["autosave"])
+		expect(ids("पासवर्ड और पिन")).toEqual(["password"])
+		expect(ids("স্বয়ংক্রিয় সংরক্ষণ চালু করা")).toEqual(["autosave"])
+		expect(ids("পাসওয়ার্ড এবং পিন")).toEqual(["password"])
+		expect(ids("पासवर्ड देखें")).toEqual(["password"])
+		expect(ids("सभी पासवर्ड के लिए")).toEqual(["password"])
+		expect(ids("সব পাসওয়ার্ড")).toEqual(["password"])
+		expect(ids("পাসওয়ার্ড থেকে")).toEqual(["password"])
+		expect(ids("সব পাসওয়ার্ড দেখা কেন হয়")).toEqual(["password"])
+		expect(ids("क्या सभी कब के लिए")).toEqual([])
+		expect(ids("और")).toEqual([])
+		expect(ids("কর")).toEqual([])
+	})
+
+	it("keeps ignoring words of one or two Cyrillic letters", () => {
+		const rows = [
+			{ id: "startScreen", texts: [appHelpWords("Начальный экран", "Что открывать на старте и в начале")] },
+			{ id: "theme", texts: [appHelpWords("Тема", "Светлая или тёмная")] }
+		]
+		const ids = (query: string) => rankAppHelp(rows, query, row => row.texts).map(row => row.id)
+
+		expect(ids("тема и вид")).toEqual(["theme"])
+		expect(ids("на")).toEqual([])
+	})
+
+	it("folds plurals without cutting a short word into another", () => {
+		const rows = [
+			{ id: "noteType", texts: [appHelpWords("Default note type", "The type a new one starts with")] },
+			{ id: "notices", texts: [appHelpWords("Third-party notices", "Words that are not marked")] },
+			{ id: "password", texts: [appHelpWords("Password", "")] },
+			{ id: "address", texts: [appHelpWords("Email address", "")] },
+			{ id: "version", texts: [appHelpWords("Versión", "")] },
+			{ id: "autosave", texts: [appHelpWords("Automatikus mentés", "Mikor ment a jegyzet")] },
+			{ id: "delay", texts: [appHelpWords("Automatikus mentés késleltetése", "")] }
+		]
+		const ids = (query: string) => rankAppHelp(rows, query, row => row.texts).map(row => row.id)
+
+		expect(ids("notes")).toEqual(["noteType"])
+		expect(ids("passwords")).toEqual(["password"])
+		expect(ids("addresses")).toEqual(["address"])
+		expect(ids("address")).toEqual(["address"])
+		expect(ids("versiones")).toEqual(["version"])
+		expect(ids("mentés")).toEqual(["autosave", "delay"])
+	})
+
 	it("marks the desktop section desktop-only", () => {
 		for (const entry of APP_HELP.filter(row => row.section === "desktop")) {
 			expect(entry.platform, entry.id).toBe("desktop")

@@ -14,6 +14,9 @@ export function normalizeText(value: string): string {
 const UNSPACED =
 	/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u
 
+// The segmenter keeps these inside a word ("v1.2", "trip_photos"), so its words are split on them too.
+const SEPARATORS = /[^\p{L}\p{M}\p{N}]+/u
+
 const KANA_PARTICLE = /^[\p{Script=Hiragana}]$/u
 
 // Created on first use, never at load: a segmenter loads the locale's word data, and a runtime without
@@ -27,17 +30,16 @@ function queryWords(value: string): string[] {
 	const text = value.normalize("NFC").toLowerCase()
 
 	if (!UNSPACED.test(text)) {
-		return text.split(/[^\p{L}\p{M}\p{N}]+/u).filter(word => word.length > 0)
+		return text.split(SEPARATORS).filter(word => word.length > 0)
 	}
 
 	segmenter ??= new Intl.Segmenter(undefined, { granularity: "word" })
 
 	return [...segmenter.segment(text)]
 		.filter(segment => segment.isWordLike === true)
-		.flatMap(segment =>
-			segment.segment.split(
-				/(?<=\p{Script=Latin}|\p{N})(?=[^\p{Script=Latin}\p{N}])|(?<=[^\p{Script=Latin}\p{N}])(?=\p{Script=Latin}|\p{N})/u
-			)
+		.flatMap(segment => segment.segment.split(SEPARATORS))
+		.flatMap(word =>
+			word.split(/(?<=\p{Script=Latin}|\p{N})(?=[^\p{Script=Latin}\p{N}])|(?<=[^\p{Script=Latin}\p{N}])(?=\p{Script=Latin}|\p{N})/u)
 		)
 		.filter(word => word.length > 0 && !KANA_PARTICLE.test(word))
 }

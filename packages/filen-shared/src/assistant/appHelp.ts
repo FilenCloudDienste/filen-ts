@@ -519,6 +519,36 @@ export function appHelpWords(title: string, description: string): AppHelpWords {
 
 const UNSPACED_WORD = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}]/u
 
+// Folding strips these scripts' vowel signs, so a word that names a setting may keep two letters ("भाषा" folds to "भष").
+const TWO_FOLDED_LETTERS = /^[\p{Script=Devanagari}\p{Script=Bengali}]{2}$/u
+
+// The function words and plain verbs among those, folded: they are in most questions and begin a word of many rows
+// ("कर" is "करें" of "turn X off"), so they would outscore the word that names the setting.
+const TWO_LETTER_FUNCTION_WORDS: ReadonlySet<string> = new Set([
+	// Hindi: do, off, on, how, and, on (at), this, it, that, one, not, stay
+	...["कर", "बद", "चल", "कस", "और", "पर", "इस", "यह", "वह", "एक", "नह", "रह"],
+	// for, see, all, my, when, went, what (did), again, the one, about, every, keep
+	...["लए", "दख", "सभ", "मर", "कब", "गई", "कय", "फर", "वल", "बर", "हर", "रख"],
+	// Bengali: do, on, and, this, can, all, from, why (which), is
+	...["কর", "চল", "এব", "এই", "পর", "সব", "থক", "কন", "হয"],
+	// goes (can be), is not, with, it, and (more), by, one, see, keep
+	...["যয", "নই", "সথ", "এট", "আর", "দয", "এক", "দখ", "রখ"]
+])
+
+function countsInHelp(token: string): boolean {
+	return UNSPACED_WORD.test(token) || token.length > 2 || (TWO_FOLDED_LETTERS.test(token) && !TWO_LETTER_FUNCTION_WORDS.has(token))
+}
+
+// "es" goes after a sibilant ("addresses") or from a longer word (Spanish "versiones"); a short one loses its "s"
+// only, so "notes" never finds "not" or "notices".
+function pluralStem(token: string): string {
+	if (token.length > 4 && (/(?:s|x|z|ch|sh)es$/u.test(token) || (token.length > 5 && token.endsWith("es")))) {
+		return token.slice(0, -2)
+	}
+
+	return token.length > 3 && token.endsWith("s") && !token.endsWith("ss") ? token.slice(0, -1) : token
+}
+
 // A query word finds a row word it begins ("notif" finds "notifications"), its plural folded ("passwords" finds
 // "password"); in a script written without spaces, where the two sides may be cut into words differently, anywhere
 // in one.
@@ -527,16 +557,16 @@ function wordMatches(words: readonly string[], token: string): boolean {
 		return words.some(word => word.includes(token) || (UNSPACED_WORD.test(word) && token.includes(word)))
 	}
 
-	const stem =
-		token.length > 4 && token.endsWith("es") ? token.slice(0, -2) : token.length > 3 && token.endsWith("s") ? token.slice(0, -1) : token
+	const stem = pluralStem(token)
 
 	return words.some(word => word.startsWith(stem))
 }
 
 // The rows that hold the most of the query's words, best first, at most `limit`; ties keep the registry's
 // order. A word in the title counts double, and a row scores its best language (the app's or English). A word of one
-// or two Latin letters or digits matches too much to count. Among rows that score alike, the `preferred` ones (a
-// shortcut of the screen the user is on, where several screens name one alike: Rename) come first.
+// or two letters or digits matches too much to count, except a Hindi or Bengali one of two that is no function word.
+// Among rows that score alike, the `preferred` ones (a shortcut of the screen the user is on, where several screens
+// name one alike: Rename) come first.
 export function rankAppHelp<T>(
 	rows: readonly T[],
 	query: string,
@@ -544,7 +574,7 @@ export function rankAppHelp<T>(
 	preferred: (row: T) => boolean = () => false,
 	limit: number = APP_HELP_RESULTS
 ): T[] {
-	const tokens = [...new Set(searchTokens(query))].filter(token => UNSPACED_WORD.test(token) || token.length > 2)
+	const tokens = [...new Set(searchTokens(query))].filter(countsInHelp)
 
 	if (tokens.length === 0) {
 		return []
