@@ -312,7 +312,10 @@ function applySettled(event: Extract<DesktopTransferEvent, { t: "settled" }>): v
 	const listingParent = row.batch?.parentUuid ?? null
 
 	if (group !== undefined) {
-		if (event.outcome === "done") {
+		// An offline mark without an error stored every file its listing gave: its row says some entries were left out.
+		const stored = group.origin === "offline" && event.outcome === "completedWithErrors" && event.error === undefined
+
+		if (event.outcome === "done" || stored) {
 			group.succeeded++
 		} else if (event.outcome !== "cancelled") {
 			group.failed++

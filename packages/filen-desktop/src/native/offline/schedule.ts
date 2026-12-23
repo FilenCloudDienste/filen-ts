@@ -4,6 +4,8 @@ export const OFFLINE_DEBOUNCE_MS = 2_000
 export const OFFLINE_DEBOUNCE_MAX_MS = 30_000
 export const OFFLINE_SAFETY_MS = 6 * 60 * 60_000
 export const OFFLINE_SHARED_MS = 60 * 60_000
+// An own pass already due at start waits this long for the connect, whose own pass (the counter moved) replaces it.
+export const OFFLINE_OVERDUE_DELAY_MS = 30_000
 export const OFFLINE_ID_FLUSH_MS = 30_000
 // A scheduled pass that threw runs again after this, not a whole interval later.
 export const OFFLINE_FAILED_PASS_RETRY_MS = 15 * 60_000

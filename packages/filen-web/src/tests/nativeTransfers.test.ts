@@ -304,6 +304,31 @@ describe("native transfers feed", () => {
 		expect(toastError).toHaveBeenCalledOnce()
 	})
 
+	it("an offline mark whose listing left entries out keeps its status without a failure toast", () => {
+		applyNativeEvent({ t: "added", transfers: [native({ kind: "directory", origin: "offline" })] })
+		applyNativeEvent({ t: "settled", id: testUuid("a"), outcome: "completedWithErrors" })
+
+		expect(rows()).toMatchObject([{ id: testUuid("a"), status: "completedWithErrors" }])
+		expect(toastError).not.toHaveBeenCalled()
+	})
+
+	it("an offline mark with a failed file, and a download with skipped entries, show the failure toast", () => {
+		applyNativeEvent({
+			t: "added",
+			transfers: [
+				native({ kind: "directory", origin: "offline", group: testUuid("g1") }),
+				native({ id: testUuid("b"), kind: "directory", group: testUuid("g2") })
+			]
+		})
+		applyNativeEvent({ t: "settled", id: testUuid("a"), outcome: "completedWithErrors", error: { code: "unknown", kind: "Server" } })
+
+		expect(toastError).toHaveBeenCalledOnce()
+
+		applyNativeEvent({ t: "settled", id: testUuid("b"), outcome: "completedWithErrors" })
+
+		expect(toastError).toHaveBeenCalledTimes(2)
+	})
+
 	it("open-origin rows get no group toasts, no reissue and no auto-restart", () => {
 		applyNativeEvent({
 			t: "added",

@@ -165,16 +165,13 @@ export function createOfflineFeed(post: (message: FromNative) => void, intervalM
 
 		for (const kind of KINDS) {
 			for (const uuid of uuids[kind] ?? []) {
-				// Added then removed (or the reverse) within one round cancels out.
-				if (!from[kind].delete(uuid)) {
-					into[kind].add(uuid)
-				}
-
+				// The last operation of a round stands. Never cancelled out: main may hold the uuid from an earlier round.
+				from[kind].delete(uuid)
+				into[kind].add(uuid)
 				changed = true
 			}
 		}
 
-		// Even one that cancels out: the row may differ from the one before (removed, then stored again).
 		if (changed) {
 			rowsDirty = true
 			arm()

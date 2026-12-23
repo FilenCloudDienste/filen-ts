@@ -13,7 +13,13 @@ import { listingRows, rootDirRow, standaloneRow } from "../native/offline/entrie
 import { parentUuidOf } from "../native/offline/events.ts"
 import type { OfflineFs } from "../native/offline/files.ts"
 import { type ReconcileDeps, verifyDisk } from "../native/offline/reconcile.ts"
-import { OFFLINE_FAILED_PASS_RETRY_MS, OFFLINE_ID_FLUSH_MS, OFFLINE_SAFETY_MS, OFFLINE_SHARED_MS } from "../native/offline/schedule.ts"
+import {
+	OFFLINE_FAILED_PASS_RETRY_MS,
+	OFFLINE_ID_FLUSH_MS,
+	OFFLINE_OVERDUE_DELAY_MS,
+	OFFLINE_SAFETY_MS,
+	OFFLINE_SHARED_MS
+} from "../native/offline/schedule.ts"
 import { FEED_INTERVAL_MS } from "../native/reducer.ts"
 import type { FromNative, NativeOfflineMessage, NativeOpArgs, NativeTransferEvent } from "../shared/nativeProtocol.ts"
 import { offlineDbPath, offlineFilePath, offlineFilesDir } from "../shared/offlineLayout.ts"
@@ -401,7 +407,7 @@ describe("change detection", () => {
 		const parent = newDir("P")
 		const root = newDir("R", parent.uuid)
 
-		seed([{ root, files: [newFile(root.uuid, "a.txt")] }])
+		seed([{ root, files: [newFile(root.uuid, "a.txt")] }], [], { driveMessageId: "0" })
 		await running()
 
 		const base = sync.calls.length
@@ -420,7 +426,7 @@ describe("change detection", () => {
 		const a = newFile(root.uuid, "a.txt")
 		const b = newFile(sub.uuid, "b.txt")
 
-		seed([{ root, files: [a, { file: b, path: "S/b.txt" }], dirs: [sub] }])
+		seed([{ root, files: [a, { file: b, path: "S/b.txt" }], dirs: [sub] }], [], { driveMessageId: "0" })
 
 		const offline = await running()
 		const base = sync.calls.length
@@ -1017,6 +1023,88 @@ describe("change detection", () => {
 		await until(() => count(sync, "listDirRecursiveWithPaths") === 1, "shared pass")
 	})
 
+	test("a shared pass stored in the future (a clock set back since) does not skip the next one", async () => {
+		const shared = newDir("Inside")
+
+		seed([{ root: shared, files: [], scope: "shared", context: sharedDirContext(shared) }], [], {
+			driveMessageId: "1",
+			lastOwnCheckAt: String(NOW),
+			lastSharedCheckAt: String(NOW + 8 * 60 * MINUTE)
+		})
+		sync.lastEventIds = { ...sync.lastEventIds, drive: 1n }
+		await running()
+
+		sync.emit(AUTH)
+		await until(() => count(sync, "listDirRecursiveWithPaths") === 1, "shared pass")
+		await settle()
+
+		expect(Number(metaOf("lastSharedCheckAt"))).toBe(Date.now())
+
+		// Stored at the current time: the next connect skips again.
+		sync.emit(AUTH)
+		await advance(1_000)
+
+		expect(count(sync, "listDirRecursiveWithPaths")).toBe(1)
+	})
+
+	test("an overdue own pass and a moved counter at start list each tree once, however long the pass takes", async () => {
+		const trees = [newDir("A"), newDir("B"), newDir("C")]
+
+		seed(
+			trees.map(root => ({ root, files: [newFile(root.uuid, "a.txt")] })),
+			[],
+			{ driveMessageId: "9", lastOwnCheckAt: String(NOW - 7 * 60 * MINUTE), lastSharedCheckAt: String(NOW) }
+		)
+		sync.lastEventIds = { ...sync.lastEventIds, drive: 12n }
+		sync.held.add("listDirRecursiveWithPaths")
+		await running()
+
+		sync.emit(AUTH)
+
+		for (let listed = 1; listed <= trees.length; listed++) {
+			await until(() => count(sync, "listDirRecursiveWithPaths") === listed, `listing ${String(listed)}`)
+			await advance(OFFLINE_OVERDUE_DELAY_MS)
+			sync.of("listDirRecursiveWithPaths").at(-1)?.resolve()
+		}
+
+		await settle()
+
+		const at = Number(metaOf("lastOwnCheckAt"))
+
+		expect(at).toBeGreaterThan(NOW)
+
+		await advance(OFFLINE_SAFETY_MS - 1_000)
+
+		expect(count(sync, "listDirRecursiveWithPaths")).toBe(trees.length)
+
+		// The next one comes 6 h after the pass ended.
+		await advance(1_000)
+		await until(() => count(sync, "listDirRecursiveWithPaths") === trees.length + 1, "next own pass")
+	})
+
+	test("an overdue own pass runs shortly after start when the counter did not move", async () => {
+		const root = newDir("R")
+
+		seed([{ root, files: [newFile(root.uuid, "a.txt")] }], [], {
+			driveMessageId: "9",
+			lastOwnCheckAt: String(NOW - 7 * 60 * MINUTE),
+			lastSharedCheckAt: String(NOW)
+		})
+		sync.lastEventIds = { ...sync.lastEventIds, drive: 9n }
+		await running()
+
+		sync.emit(AUTH)
+		await advance(OFFLINE_OVERDUE_DELAY_MS - 1)
+
+		expect(count(sync, "listDirRecursiveWithPaths")).toBe(0)
+
+		await advance(1)
+		await until(() => count(sync, "listDirRecursiveWithPaths") === 1, "own pass")
+		await advance(OFFLINE_SAFETY_MS - 1_000)
+
+		expect(count(sync, "listDirRecursiveWithPaths")).toBe(1)
+	})
+
 	test("a marked file inside a shared directory is kept current by listing its parent", async () => {
 		const parent = newDir("Inside")
 		const old = newFile(parent.uuid, "notes.txt")
@@ -1416,6 +1504,7 @@ describe("races and recovery", () => {
 					? Promise.reject(Object.assign(new Error("operation not permitted"), { code: "EPERM" }))
 					: fsp.rm(target, options)
 		})
+		await advance(OFFLINE_OVERDUE_DELAY_MS)
 		await until(() => count(sync, "listDirRecursiveWithPaths") === 1, "own pass")
 		await settle()
 
@@ -1492,6 +1581,50 @@ describe("races and recovery", () => {
 
 		expect(methods(sync, base)).toEqual(["getLastEventIds", "listDirRecursiveWithPaths"])
 		expect(metaOf("driveMessageId")).toBe("5")
+	})
+
+	test.each([
+		["while the id read is in flight", true, FAVORITE],
+		["after the id read failed", false, FAVORITE],
+		// Its own pass lists no shared tree.
+		["from a malformed event", true, null]
+	])("the first event id coming from an event lists again what was listed before it: %s", async (_when, held, inner) => {
+		const root = newDir("R")
+
+		seed(
+			[
+				{
+					root,
+					files: [newFile(root.uuid, "a.txt")],
+					...(inner === null ? { scope: "shared", context: sharedDirContext(root) } : {})
+				}
+			],
+			[],
+			{ lastOwnCheckAt: String(NOW), lastSharedCheckAt: String(NOW) }
+		)
+		sync.lastEventIds = { ...sync.lastEventIds, drive: 50n }
+
+		if (held) {
+			sync.held.add("getLastEventIds")
+		} else {
+			sync.fail("getLastEventIds", sdkError(fakeSdk.ErrorKind.Reqwest, "connection reset"))
+		}
+
+		await running()
+		sync.emit(AUTH)
+		await until(() => count(sync, "getLastEventIds") === 1, "id read")
+		await settle()
+		sync.emit(inner === null ? ({ tag: "DriveMalformed", inner: [{ driveMessageId: 50n }] } as SocketEvent) : drive(50n, inner))
+		await settle()
+
+		if (held) {
+			sync.of("getLastEventIds")[0]?.resolve()
+		}
+
+		await advance(OFFLINE_ID_FLUSH_MS)
+
+		expect(count(sync, "listDirRecursiveWithPaths")).toBe(1)
+		expect(metaOf("driveMessageId")).toBe("50")
 	})
 
 	test("a new version at the shared-with-me root replaces the marked file, downloaded as shared", async () => {

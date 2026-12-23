@@ -8,7 +8,7 @@ import type {
 	DesktopTransferError,
 	DesktopTransferOutcome
 } from "@filen/shared/desktop"
-import { isNetworkClassErrorKind, isTlsVerificationErrorKind, nameCollisionKey } from "@filen/shared/offlineRules"
+import { isListingDegraded, isNetworkClassErrorKind, isTlsVerificationErrorKind, nameCollisionKey } from "@filen/shared/offlineRules"
 import { SdkShapeError } from "@filen/shared/sdkShapes"
 import type { FromNative, NativeOpArgs } from "../../shared/nativeProtocol.ts"
 import { offlineDbPath, offlineFilePath, offlineFilesDir, offlinePartPath, offlineStagingDir } from "../../shared/offlineLayout.ts"
@@ -33,6 +33,7 @@ import {
 	jobKey,
 	OFFLINE_FAILED_PASS_RETRY_MS,
 	OFFLINE_ID_FLUSH_MS,
+	OFFLINE_OVERDUE_DELAY_MS,
 	OFFLINE_SAFETY_MS,
 	OFFLINE_SHARED_MIN_GAP_MS,
 	OFFLINE_SHARED_MS,
@@ -122,6 +123,8 @@ interface Run {
 	stop: DesktopTransferError | null
 	failed: number
 	firstFailure: DesktopTransferError | null
+	// The listing left entries out or some did not decode: the row says so, the item stays usable.
+	degraded: boolean
 	// Items found inside this tree, by uuid, with their path in it; their entries are re-rooted when the run finishes.
 	absorbed: Map<string, string>
 	// The listed rows of entries the absorbed items still root.
@@ -471,6 +474,7 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 			stop: null,
 			failed: 0,
 			firstFailure: null,
+			degraded: false,
 			absorbed: new Map(),
 			foreign: []
 		}
@@ -645,6 +649,9 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 		}
 
 		const { dirs, files: listed } = listingRows(run.root, listing)
+
+		run.degraded = isListingDegraded({ scanErrors, unreadableListedFiles: listed.filter(file => file.row === null).length })
+
 		const current = db()
 		const own = current.treeEntries(run.root)
 		const items = new Set(current.items().map(item => item.uuid))
@@ -1031,7 +1038,8 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 		if (run.stop !== null || (target.kind === "file" && error !== null)) {
 			settleMark(rowId, "error", error ?? undefined)
 		} else {
-			settleMark(rowId, run.failed > 0 ? "completedWithErrors" : "done")
+			// Files that failed report the first one's error; a degraded listing alone reports none.
+			settleMark(rowId, run.failed > 0 || run.degraded ? "completedWithErrors" : "done", error ?? undefined)
 		}
 
 		return "done"
@@ -1283,6 +1291,9 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 	}
 
 	async function runOwn(pass: ReconcileDeps): Promise<"done" | "offline"> {
+		// Replaces a timer due while the pass runs, which would list everything again right after it. Every end re-arms it.
+		scheduler.armOwn(deps.now())
+
 		const seen = seenOf(treesOf("own"))
 		const outcome = await stamped("lastOwnCheckAt", pass, () => listing(passJobs("own"), () => reconcileOwn(pass)))
 
@@ -1294,11 +1305,16 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 	async function runShared(pass: ReconcileDeps, manual: boolean): Promise<"done" | "offline"> {
 		const last = metaTime("lastSharedCheckAt")
 
-		// An automatic pass (a connect, the 60 min timer) within the gap of the last one is skipped.
-		if (!manual && last !== null && deps.now() - last < OFFLINE_SHARED_MIN_GAP_MS) {
-			scheduler.armShared(last)
+		// An automatic pass (a connect, the 60 min timer) within the gap of the last one is skipped, never for a time in
+		// the future (the clock was set back since).
+		if (!manual && last !== null) {
+			const since = deps.now() - last
 
-			return "done"
+			if (since >= 0 && since < OFFLINE_SHARED_MIN_GAP_MS) {
+				scheduler.armShared(last)
+
+				return "done"
+			}
 		}
 
 		const seen = seenOf(treesOf("shared"))
@@ -1522,7 +1538,8 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 				current.setMeta("lastSharedCheckAt", String(now))
 			}
 
-			scheduler.armOwn(ownAt)
+			// With an id stored, the connect about to come decides whether an own pass is owed: one overdue waits for it.
+			scheduler.armOwn(storedId === undefined ? ownAt : Math.max(ownAt, now - OFFLINE_SAFETY_MS + OFFLINE_OVERDUE_DELAY_MS))
 			scheduler.armShared(sharedAt)
 		}
 
@@ -1693,12 +1710,7 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 					idDirty = true
 					flushId()
 
-					// What listed before this read may have missed an event the id now counts as followed.
-					for (const job of unanchored.values()) {
-						queue(job)
-					}
-
-					unanchored.clear()
+					relistUnanchored(queue)
 				} else if (drive > lastId) {
 					queue({ t: "own" })
 					lastId = drive
@@ -1715,6 +1727,17 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 			}
 		} finally {
 			registration.connecting = false
+		}
+	}
+
+	// The first id is followed from now on: what listed before it may have missed an event it counts as followed.
+	function relistUnanchored(add: (job: OfflineJob) => void): void {
+		const jobs = [...unanchored.values()]
+
+		unanchored.clear()
+
+		for (const job of jobs) {
+			add(job)
 		}
 	}
 
@@ -1735,6 +1758,11 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 
 		lastId = id
 		markDirty()
+
+		// Debounced, so it merges with what this event itself touches.
+		if (verdict === "first") {
+			relistUnanchored(touch)
+		}
 
 		if (event === null) {
 			touch({ t: "own" })

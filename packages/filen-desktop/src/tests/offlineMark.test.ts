@@ -324,6 +324,59 @@ describe("marking", () => {
 		expect(stored(skipped.uuid)).toBe(transfers.contents.get(skipped.uuid))
 	})
 
+	test("a directory with entries the listing could not read settles completedWithErrors and stays ready", async () => {
+		const offline = await started()
+		const root = randomUUID()
+		const file = remoteFile(root, "one.txt")
+
+		sync.held.add("listDirRecursiveWithPaths")
+
+		const item = markDir(offline, [file], root)
+
+		await until(() => sync.of("listDirRecursiveWithPaths").length === 1)
+
+		const listing = sync.of("listDirRecursiveWithPaths")[0]
+		const errors = listing?.args[2] as { onErrors(errors: unknown[]): void }
+
+		errors.onErrors([sdkError(fakeSdk.ErrorKind.Server)])
+		listing?.resolve()
+
+		expect(await settled(item.id)).toEqual({ outcome: "completedWithErrors" })
+		expect(offline.items()).toMatchObject([{ uuid: root, state: "ready", error: null, files: 1, storedFiles: 1 }])
+		expect(stored(file.uuid)).toBe("content of one.txt")
+	})
+
+	test("a directory with a listed file whose metadata did not decode settles completedWithErrors", async () => {
+		const offline = await started()
+		const root = randomUUID()
+		const file = remoteFile(root, "one.txt")
+		const item = markDir(offline, [file, napiFile(randomUUID(), { parent: root, undecryptable: true })], root)
+
+		expect(await settled(item.id)).toEqual({ outcome: "completedWithErrors" })
+		expect(offline.items()).toMatchObject([{ uuid: root, state: "ready", error: null, files: 1, storedFiles: 1 }])
+	})
+
+	test("a directory with a file that failed settles completedWithErrors with the item's error", async () => {
+		const offline = await started()
+		const root = randomUUID()
+		const kept = remoteFile(root, "kept.txt")
+		const failing = remoteFile(root, "failing.txt")
+
+		transfers.staged.set(root, [{ path: "kept.txt", file: kept }])
+		transfers.held.add("downloadFileToPath")
+
+		const item = markDir(offline, [kept, failing], root)
+
+		await until(() => transfers.of("downloadFileToPath").length === 1)
+		transfers.of("downloadFileToPath")[0]?.reject(sdkError(fakeSdk.ErrorKind.Server))
+
+		const { outcome, error } = await settled(item.id)
+
+		expect(outcome).toBe("completedWithErrors")
+		expect(error).toBeDefined()
+		expect(offline.items()).toMatchObject([{ uuid: root, state: "error", error, storedFiles: 1 }])
+	})
+
 	test("a staged file whose size differs from the listing is downloaded by uuid", async () => {
 		const offline = await started()
 		const root = randomUUID()
@@ -734,6 +787,37 @@ describe("cancel and unmark", () => {
 
 		expect(removed?.removed.files.sort()).toEqual([top.uuid, deep.uuid].sort())
 		expect(removed?.removed.directories.sort()).toEqual([root, sub.uuid].sort())
+	})
+
+	test("an unmark right after a mark finished posts the removal of what the mark posted at its start", async () => {
+		const offline = await started()
+		const root = randomUUID()
+
+		transfers.held.add("downloadDirRecursively")
+
+		const item = markDir(offline, [remoteFile(root, "one.txt")], root)
+
+		await until(() => offlineMessages().some(message => message.added.roots.includes(root)))
+		await until(() => transfers.of("downloadDirRecursively").length === 1)
+		transfers.of("downloadDirRecursively")[0]?.resolve()
+		await until(() => offline.items()[0]?.state === "ready")
+		await offline.unmark([root])
+		await settled(item.id)
+		await until(() => offlineMessages().some(message => message.removed.roots.includes(root)))
+
+		const held = new Set<string>()
+
+		for (const message of offlineMessages()) {
+			for (const uuid of [...message.removed.roots, ...message.removed.directories]) {
+				held.delete(uuid)
+			}
+
+			for (const uuid of [...message.added.roots, ...message.added.directories]) {
+				held.add(uuid)
+			}
+		}
+
+		expect([...held]).toEqual([])
 	})
 
 	test("unmark removes each copy with one rm", async () => {
@@ -1270,7 +1354,7 @@ describe("feed", () => {
 
 			messages.length = 0
 
-			// A delta over the cap spans messages too; an add then remove of one uuid cancels out.
+			// A delta over the cap spans messages too; an add then remove of one uuid posts the removal alone.
 			feed.added({ files: uuids(30_000, "g") })
 			feed.removed({ files: uuids(15_000, "f") })
 			feed.added({ roots: ["gone"] })
@@ -1291,7 +1375,8 @@ describe("feed", () => {
 			])
 			expect(delta.reduce((sum, message) => sum + message.added.files.length, 0)).toBe(30_000)
 			expect(delta.reduce((sum, message) => sum + message.removed.files.length, 0)).toBe(15_000)
-			expect(delta.some(message => message.added.roots.includes("gone") || message.removed.roots.includes("gone"))).toBe(false)
+			expect(delta.flatMap(message => message.added.roots)).toEqual([])
+			expect(delta.flatMap(message => message.removed.roots)).toEqual(["gone"])
 
 			for (const message of delta) {
 				const count =
