@@ -152,6 +152,31 @@ describe("decodeTextBytes", () => {
 		expect(decodeUnicodeText(bytes)).not.toBeNull()
 	})
 
+	it("judges errors from the first non-ASCII byte, however late it comes", () => {
+		const ascii = new Uint8Array((1 << 20) + 100).fill(0x61)
+		const cyrillic = Uint8Array.of(0xcf, 0xf0, 0xe8, 0xe2, 0xe5, 0xf2)
+		const legacy = new Uint8Array(ascii.length + cyrillic.length)
+
+		legacy.set(ascii)
+		legacy.set(cyrillic, ascii.length)
+
+		expect(decodeUnicodeText(legacy)?.encoding).toBeUndefined()
+
+		const decoded = decodeTextBytes(legacy, { guess: "windows-1251" })
+
+		expect(decoded.text.slice(ascii.length)).toBe("Привет")
+		expect(decoded).toMatchObject({ encoding: "windows-1251", writable: "yes", lossy: false })
+
+		// UTF-8 whose only multi-byte text and one stray byte are as late.
+		const tail = Uint8Array.of(...enc.encode("Grüße aus Köln. "), 0xff, ...enc.encode("Schöne Grüße."))
+		const utf8 = new Uint8Array(ascii.length + tail.length)
+
+		utf8.set(ascii)
+		utf8.set(tail, ascii.length)
+
+		expect(decodeUnicodeText(utf8)).toMatchObject({ encoding: "utf-8", writable: "convert", lossy: true })
+	})
+
 	it("falls back to the guess, the language's codepage, then windows-1252", () => {
 		const cyrillic = Uint8Array.of(0xcf, 0xf0, 0xe8, 0xe2, 0xe5, 0xf2)
 

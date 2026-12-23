@@ -1,4 +1,4 @@
-import { decodedValue, displayText, eachContentLine, textComponents, types, type ContentLine } from "./pimLines"
+import { decodedValue, displayText, eachContentLine, param, textComponents, types, type ContentLine } from "./pimLines"
 
 // A vCard file (RFC 6350, and the 2.1 and 3.0 forms still exported) read for display: each card's name, organization
 // and the ways to reach them. Text only: a PHOTO, LOGO, SOUND or URL is never fetched (photos are not read at all).
@@ -20,7 +20,7 @@ export interface Contact {
 	// Each address on lines: street, locality with region and postal code, country.
 	readonly addresses: readonly ContactValue[]
 	readonly urls: readonly ContactValue[]
-	// As written (a date, or text).
+	// As written (a date, or text), but a placeholder year is left out: `--03-15`.
 	readonly birthday: string | null
 	readonly note: string | null
 }
@@ -101,6 +101,24 @@ function address(line: ContentLine): string | null {
 	return nonEmpty(lines.filter(part => part.trim() !== "").join("\n"))
 }
 
+// A URI is not TEXT, but exporters escape its characters like one (`https\://`). `\n` is no line break here.
+function unescapeUrl(value: string): string {
+	return value.replace(/\\([,;\\:])/g, "$1")
+}
+
+// Apple writes a birthday without a year with a placeholder one, 1604, named in X-APPLE-OMIT-YEAR (some versions leave
+// the parameter out). A date with it reads as vCard's year-less form.
+function birthday(line: ContentLine): string | null {
+	const value = nonEmpty(displayText(decodedValue(line), 64))
+	const year = value === null ? undefined : /^(\d{4})(-?)\d{2}\2\d{2}(?!\d)/.exec(value)?.[1]
+
+	if (value === null || year === undefined || (year !== "1604" && year !== param(line, "X-APPLE-OMIT-YEAR"))) {
+		return value
+	}
+
+	return value.replace(/^\d{4}-?/, "--")
+}
+
 function push(list: ContactValue[], value: string | null, line: ContentLine): void {
 	if (value !== null && list.length < MAX_VALUES) {
 		list.push({
@@ -144,10 +162,10 @@ function apply(card: Draft, line: ContentLine): void {
 			push(card.addresses, address(line), line)
 			break
 		case "URL":
-			push(card.urls, nonEmpty(decodedValue(line, false)), line)
+			push(card.urls, nonEmpty(unescapeUrl(decodedValue(line, false))), line)
 			break
 		case "BDAY":
-			card.birthday ??= nonEmpty(displayText(decodedValue(line), 64))
+			card.birthday ??= birthday(line)
 			break
 		case "NOTE":
 			card.note ??= nonEmpty(displayText(decodedValue(line), MAX_NOTE))

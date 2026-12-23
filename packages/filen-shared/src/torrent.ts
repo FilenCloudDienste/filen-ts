@@ -460,8 +460,11 @@ function keyPart(key: Uint8Array): string {
 
 // v2: the file tree's files in its order. Each directory's path is built (and cut) once, the first time a file under
 // it is listed; a file appends only its own name. Past the file limit or the path budget, files are only counted: no
-// name is decoded.
-function v2Files(tree: FileTree, name: string, files: Files): void {
+// name is decoded. A tree of one file and nothing else is a single-file torrent (BEP 52): its path is the file's own
+// name, unless a hybrid's v1 `files` list (`listed`) says that the file is in a directory.
+function v2Files(tree: FileTree, name: string, listed: boolean, files: Files): void {
+	// Node 0 is the tree's root.
+	const single = !listed && tree.names.length === 2 && tree.fileNodes.length === 1 && tree.fileNodes[0] === 1
 	const prefixes = new Map<number, PathPrefix>([[0, { path: name, cut: false }]])
 
 	const prefixOf = (node: number): PathPrefix => {
@@ -484,10 +487,16 @@ function v2Files(tree: FileTree, name: string, files: Files): void {
 
 		if (!admits(files, size)) continue
 
-		// A file's own node is no directory: its path is not kept.
-		const path = node === 0 ? name : withPart(prefixOf(tree.parents[node] ?? 0), keyPart(tree.names[node] ?? new Uint8Array(0))).path
+		if (node === 0) {
+			addFile(files, name, size)
 
-		addFile(files, path, size)
+			continue
+		}
+
+		const part = keyPart(tree.names[node] ?? new Uint8Array(0))
+
+		// A file's own node is no directory: its path is not kept.
+		addFile(files, single ? part : withPart(prefixOf(tree.parents[node] ?? 0), part).path, size)
 	}
 }
 
@@ -530,7 +539,7 @@ export function readTorrent(bytes: Uint8Array): TorrentInfo {
 	const files: Files = { list: [], omitted: 0, total: 0n, pathChars: 0, full: false }
 
 	if (v2) {
-		v2Files(tree, name, files)
+		v2Files(tree, name, Array.isArray(info.get("files")), files)
 	} else {
 		v1Files(info, name, files)
 	}

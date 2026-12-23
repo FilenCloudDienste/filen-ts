@@ -226,6 +226,39 @@ describe("readContacts", () => {
 		expect(file.contacts[1]?.name).toBe("Charles Babbage")
 	})
 
+	it("undoes a URL's character escapes and leaves an unescaped one as written", () => {
+		const url = (line: string): string | undefined =>
+			readContacts(CRLF(["BEGIN:VCARD", "VERSION:3.0", "FN:Ada", line, "END:VCARD"])).contacts[0]?.urls[0]?.value
+
+		expect(url("item1.URL;type=pref:https\\://www.example.com/a")).toBe("https://www.example.com/a")
+		expect(url("URL;type=pref:https://maps.example/@48.1\\,11.5?x=1\\;b")).toBe("https://maps.example/@48.1,11.5?x=1;b")
+		expect(url("URL:https://example.com/a,b;c")).toBe("https://example.com/a,b;c")
+		// Not TEXT: `\n` is no line break.
+		expect(url("URL:file://C:\\notes")).toBe("file://C:\\notes")
+	})
+
+	it("drops the placeholder year of a birthday without one", () => {
+		const birthday = (line: string): string | null | undefined =>
+			readContacts(CRLF(["BEGIN:VCARD", "VERSION:3.0", "FN:Ada", line, "END:VCARD"])).contacts[0]?.birthday
+
+		expect(birthday("BDAY;X-APPLE-OMIT-YEAR=1604:1604-03-15")).toBe("--03-15")
+		expect(birthday("BDAY;X-APPLE-OMIT-YEAR=1980:1980-03-15")).toBe("--03-15")
+		expect(birthday("BDAY;VALUE=date:1604-03-15")).toBe("--03-15")
+		expect(birthday("BDAY:16040315")).toBe("--0315")
+		expect(birthday("BDAY:1604-03-15T00:00:00Z")).toBe("--03-15T00:00:00Z")
+	})
+
+	it("keeps a birthday whose year is real, absent or part of a text", () => {
+		const birthday = (line: string): string | null | undefined =>
+			readContacts(CRLF(["BEGIN:VCARD", "VERSION:3.0", "FN:Ada", line, "END:VCARD"])).contacts[0]?.birthday
+
+		expect(birthday("BDAY:1980-03-22")).toBe("1980-03-22")
+		expect(birthday("BDAY;X-APPLE-OMIT-YEAR=1604:1980-03-22")).toBe("1980-03-22")
+		expect(birthday("BDAY:--0315")).toBe("--0315")
+		expect(birthday("BDAY;VALUE=text:1604 or so")).toBe("1604 or so")
+		expect(birthday("BDAY;VALUE=text:160403151234")).toBe("160403151234")
+	})
+
 	it("reads vCard 2.1: bare types and quoted-printable in its charset, soft breaks included", () => {
 		const file = readContacts(
 			CRLF([

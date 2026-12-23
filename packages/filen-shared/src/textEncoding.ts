@@ -165,6 +165,8 @@ const LEGACY_BY_LANGUAGE: ReadonlyMap<string, string> = new Map([
 ])
 
 const TRADITIONAL_HINT = /traditional|(?:^|[-_ (])(?:tw|hk|mo|hant)(?:$|[-_ )])/
+// A stated Simplified script wins over the region ("zh-Hans-HK").
+const SIMPLIFIED_HINT = /(?:^|[-_ (])hans(?:$|[-_ )])/
 
 // Legacy codepage most likely for a language hint (BCP 47 tag, 639 code or English name); windows-1252 when unknown.
 export function legacyEncodingForLanguage(hint: string | null | undefined): string {
@@ -180,7 +182,7 @@ export function legacyEncodingForLanguage(hint: string | null | undefined): stri
 
 	const lang = normalizeLanguage(lowered)
 
-	if (lang === "zh" && TRADITIONAL_HINT.test(lowered)) {
+	if (lang === "zh" && TRADITIONAL_HINT.test(lowered) && !SIMPLIFIED_HINT.test(lowered)) {
 		return "big5"
 	}
 
@@ -326,14 +328,19 @@ export function decodeUtf32(bytes: Uint8Array, littleEndian: boolean, prefix: bo
 
 const ERROR_SCAN_BYTES = 1 << 20
 
-// Over the first 1 MiB: valid multi-byte sequences and bytes that start no valid sequence. A prefix's cut tail is
-// neither.
+// Over 1 MiB from the first non-ASCII byte: valid multi-byte sequences and bytes that start no valid sequence. A
+// prefix's cut tail is neither.
 function scanUtf8(bytes: Uint8Array, prefix: boolean): { multibyte: number; invalid: number } {
-	const end = Math.min(bytes.length, ERROR_SCAN_BYTES)
+	let i = 0
+
+	while (i < bytes.length && (bytes[i] ?? 0) < 0x80) {
+		i++
+	}
+
+	const end = Math.min(bytes.length, i + ERROR_SCAN_BYTES)
 	const cut = prefix || end < bytes.length
 	let multibyte = 0
 	let invalid = 0
-	let i = 0
 
 	while (i < end) {
 		const lead = bytes[i] ?? 0

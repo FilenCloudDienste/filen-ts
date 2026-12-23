@@ -112,6 +112,36 @@ describe("readTorrent", () => {
 		expect(torrentMagnet(hybrid, hashes)).toContain(`xt=urn:btmh:1220${hashes.v2 ?? ""}`)
 	})
 
+	it("lists a single-file v2 or hybrid torrent's file by its own name", () => {
+		const facts = { "meta version": 2, "piece length": 16384, "file tree": { "a.mkv": { "": { length: 7 } } } }
+		const v1 = { pieces: new Uint8Array(20) }
+
+		for (const info of [
+			{ name: "a.mkv", ...facts },
+			{ name: "a.mkv", length: 7, ...v1, ...facts },
+			// The torrent's name is advisory: the tree names the file.
+			{ name: "Some title", ...facts }
+		]) {
+			expect(readTorrent(bencode({ info }))).toMatchObject({ files: [{ path: "a.mkv", size: 7n }], totalSize: 7n })
+		}
+	})
+
+	it("keeps the root directory of a v2 or hybrid torrent that has one", () => {
+		const facts = { name: "Set", "meta version": 2, "piece length": 16384 }
+		const file = { "": { length: 7 } }
+		const paths = (info: B): string[] => readTorrent(bencode({ info })).files.map(entry => entry.path)
+
+		expect(paths({ ...facts, "file tree": { docs: { "a.txt": file } } })).toEqual(["Set/docs/a.txt"])
+		expect(
+			paths({
+				...facts,
+				"file tree": { "a.txt": file },
+				files: [{ length: 7, path: ["a.txt"] }],
+				pieces: new Uint8Array(20)
+			})
+		).toEqual(["Set/a.txt"])
+	})
+
 	it("returns the first files of a huge torrent and counts the rest", () => {
 		const files = Array.from({ length: TORRENT_FILE_LIMIT + 3 }, () => ({ length: 1, path: ["f"] }))
 		const info = readTorrent(bencode({ info: { name: "Many", "piece length": 16384, pieces: new Uint8Array(20), files } }))
