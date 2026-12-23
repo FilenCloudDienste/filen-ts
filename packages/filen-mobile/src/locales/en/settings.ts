@@ -57,7 +57,7 @@ export const settings = {
 	thumbnails_no_mobile_data_description: "Don't use mobile data to generate thumbnails. Existing thumbnails are still shown.",
 	/** Offline settings — toggle title: never generate thumbnails. Shown on one line */
 	thumbnails_disabled: "Turn off thumbnails",
-	/** Offline settings — subtitle under the turn-off-thumbnails toggle; applies to Drive and Photos */
+	/** Offline settings — subtitle under the turn-off-thumbnails toggle; applies to Drive, Photos and videos in chats */
 	thumbnails_disabled_description: "Never generate thumbnails for files and photos. Existing thumbnails are still shown.",
 
 	// ── File / Documents Provider (platform-conditional) ──────────────────────
@@ -424,6 +424,8 @@ export const settings = {
 	// ── Empty-state subtitles (ListEmpty descriptions) ────────────────────────
 	/** Events — empty-state subtitle when there is no account activity yet */
 	no_events_description: "Your account activity will appear here.",
+	/** Events — error-state title shown when the account activity could not be loaded */
+	could_not_load_events: "Couldn't load your events",
 	/** Account / Security / 2FA — error-state title shown when the account could not be loaded */
 	could_not_load_account: "Couldn't load your account",
 

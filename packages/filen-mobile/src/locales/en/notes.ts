@@ -247,5 +247,9 @@ export const notes = {
 	/** Tags view — sort option: tags with the most notes first */
 	sort_note_count_most: "Most notes",
 	/** Tags view — sort option: tags with the fewest notes first */
-	sort_note_count_fewest: "Fewest notes"
+	sort_note_count_fewest: "Fewest notes",
+
+	// ── Load errors ───────────────────────────────────────────────────────────
+	/** Notes list — error-state title shown when the notes could not be loaded */
+	could_not_load_notes: "Couldn't load your notes"
 } as const

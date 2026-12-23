@@ -3,7 +3,7 @@ import { Fragment, useState, useCallback, useEffect } from "react"
 import { useTranslation } from "react-i18next"
 import { ScreenBody } from "@/components/ui/safeAreaView"
 import VirtualList, { type ListRenderItemInfo } from "@/components/ui/virtualList"
-import ListEmpty, { NoResultsEmpty } from "@/components/ui/listEmpty"
+import ListEmpty, { NoResultsEmpty, LoadErrorEmpty } from "@/components/ui/listEmpty"
 import Button from "@/components/ui/button"
 import alerts from "@/lib/alerts"
 import { addContactFlow } from "@/features/contacts/contactsActions"
@@ -23,7 +23,7 @@ const Contacts = () => {
 	const { t } = useTranslation()
 	const [searchQuery, setSearchQuery] = useState<string>("")
 	const selectOptions = useSelectOptions()
-	const { items, contactsQuery, contactRequestsQuery } = useContactSections({
+	const { items, loading, loadFailed, contactsQuery, contactRequestsQuery } = useContactSections({
 		searchQuery,
 		selectOptions
 	})
@@ -93,6 +93,18 @@ const Contacts = () => {
 	}
 
 	const emptyComponent = () => {
+		if (loadFailed) {
+			return (
+				<LoadErrorEmpty
+					title={t("could_not_load_contacts")}
+					onRetry={() => {
+						void contactsQuery.refetch()
+						void contactRequestsQuery.refetch()
+					}}
+				/>
+			)
+		}
+
 		if (searchQuery.length > 0) {
 			return (
 				<NoResultsEmpty />
@@ -159,7 +171,7 @@ const Contacts = () => {
 					keyExtractor={keyExtractor}
 					data={items}
 					renderItem={renderItem}
-					loading={contactRequestsQuery.status === "pending" || contactsQuery.status === "pending"}
+					loading={loading}
 					requiresOnline={true}
 					onRefresh={onRefresh}
 					emptyComponent={emptyComponent}

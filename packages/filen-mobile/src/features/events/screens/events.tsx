@@ -3,7 +3,7 @@ import useDismissStack from "@/hooks/useDismissStack"
 import { router } from "@/lib/router"
 import View from "@/components/ui/view"
 import { ScreenBody } from "@/components/ui/safeAreaView"
-import ListEmpty from "@/components/ui/listEmpty"
+import ListEmpty, { LoadErrorEmpty } from "@/components/ui/listEmpty"
 import SettingsHeader from "@/components/ui/settingsHeader"
 import { Fragment, useRef, useState } from "react"
 import { useResolveClassNames } from "@/hooks/useResolveClassNames"
@@ -189,15 +189,22 @@ const Events = () => {
 						}
 					}}
 					onEndReachedThreshold={ON_END_REACHED_THRESHOLD}
-					emptyComponent={() => (
-						<ListEmpty
-							icon="list-outline"
-							title={t("no_events")}
-							description={
-								firstPageErrCount > 0 ? t("events_undecryptable", { count: firstPageErrCount }) : t("no_events_description")
-							}
-						/>
-					)}
+					emptyComponent={() =>
+						eventsQuery.isLoadingError ? (
+							<LoadErrorEmpty
+								title={t("could_not_load_events")}
+								onRetry={() => void eventsQuery.refetch()}
+							/>
+						) : (
+							<ListEmpty
+								icon="list-outline"
+								title={t("no_events")}
+								description={
+									firstPageErrCount > 0 ? t("events_undecryptable", { count: firstPageErrCount }) : t("no_events_description")
+								}
+							/>
+						)
+					}
 					footerComponent={() => {
 						if (!loadingMore) {
 							return null

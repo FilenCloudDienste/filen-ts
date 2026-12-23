@@ -3,7 +3,7 @@ import SafeAreaView from "@/components/ui/safeAreaView"
 import useNotesQuery, { reuseRecentNotesRead, BASE_QUERY_KEY as NOTES_QUERY_KEY } from "@/features/notes/queries/useNotesQuery"
 import { notesSorter } from "@/lib/sort"
 import VirtualList, { type ListRenderItemInfo } from "@/components/ui/virtualList"
-import ListEmpty, { NoResultsEmpty } from "@/components/ui/listEmpty"
+import ListEmpty, { NoResultsEmpty, LoadErrorEmpty } from "@/components/ui/listEmpty"
 import Button from "@/components/ui/button"
 import { type Note as TNote, type NoteTag } from "@/types"
 import { run, pruneSelection, sortNoteTags } from "@filen/shared"
@@ -302,6 +302,26 @@ const Notes = () => {
 	// entry does: from a narrowed view the new note would not appear here, which reads as the action
 	// having failed.
 	const emptyComponent = () => {
+		const listQuery = viewMode === "tags" ? notesTagsQuery : notesQuery
+
+		if (listQuery.isLoadingError) {
+			return (
+				<LoadErrorEmpty
+					title={t(viewMode === "tags" ? "note_tags_error" : "could_not_load_notes")}
+					onRetry={() => {
+						// Tags show note counts and a tag screen needs its tag: reload whichever list is missing.
+						if (notesQuery.isLoadingError) {
+							void notesQuery.refetch()
+						}
+
+						if (notesTagsQuery.isLoadingError) {
+							void notesTagsQuery.refetch()
+						}
+					}}
+				/>
+			)
+		}
+
 		if (searchActive) {
 			return (
 				<NoResultsEmpty />

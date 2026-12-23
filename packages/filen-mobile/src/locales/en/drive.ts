@@ -285,6 +285,10 @@ export const drive = {
 	no_offline_items_description: "Files you make available offline will appear here.",
 	/** Error-state title shown when a directory listing fails to load */
 	could_not_load_directory: "Couldn't load this directory",
+	/** Error-state title shown when the photos tab fails to load */
+	could_not_load_photos: "Couldn't load your photos",
+	/** Error-state title shown when a file's earlier versions fail to load */
+	could_not_load_file_versions: "Couldn't load file versions",
 
 	// ── Per-item context menu actions (drive/item/menu.tsx) ───────────────────
 	/** Per-item context menu (search results): navigate to the directory that holds this item */

@@ -5,7 +5,7 @@ import useDriveItemsQuery from "@/features/drive/queries/useDriveItems.query"
 import useDriveListingGapRefetch from "@/features/drive/hooks/useDriveListingGapRefetch"
 import { itemSorter, captureTimestamp } from "@/lib/sort"
 import VirtualList from "@/components/ui/virtualList"
-import ListEmpty from "@/components/ui/listEmpty"
+import ListEmpty, { LoadErrorEmpty } from "@/components/ui/listEmpty"
 import { run } from "@filen/shared"
 import alerts from "@/lib/alerts"
 import useViewLayout from "@/hooks/useViewLayout"
@@ -146,13 +146,20 @@ const Photos = () => {
 										.catch(e => logger.warn("photos", "cameraUpload.sync failed on pull-to-refresh", { error: e }))
 								}}
 								loading={driveItemsQuery.status === "pending"}
-								emptyComponent={() => (
-									<ListEmpty
-										icon="images-outline"
-										title={t("no_photos")}
-										description={t("no_photos_description")}
-									/>
-								)}
+								emptyComponent={() =>
+									driveItemsQuery.isLoadingError ? (
+										<LoadErrorEmpty
+											title={t("could_not_load_photos")}
+											onRetry={() => void driveItemsQuery.refetch()}
+										/>
+									) : (
+										<ListEmpty
+											icon="images-outline"
+											title={t("no_photos")}
+											description={t("no_photos_description")}
+										/>
+									)
+								}
 							/>
 						) : (
 							<ListEmpty

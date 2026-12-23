@@ -113,6 +113,8 @@ export const contacts = {
 	// ── Empty-state subtitles (ListEmpty descriptions) ────────────────────────
 	/** Contacts — empty-state subtitle when no contacts exist yet */
 	no_contacts_description: "Add a contact to start sharing and chatting.",
+	/** Contacts — error-state title shown when the contacts could not be loaded */
+	could_not_load_contacts: "Couldn't load your contacts",
 	/** Incoming share — error-state subtitle when the shared files could not be resolved */
 	error_resolving_shares_description: "Please go back and try sharing again.",
 	/** Incoming share — terminal empty-state subtitle explaining only shared files are accepted */

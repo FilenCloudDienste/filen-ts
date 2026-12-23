@@ -3,7 +3,7 @@ import useDismissStack from "@/hooks/useDismissStack"
 import { deserializeRouteParam } from "@/lib/serializer"
 import type { DriveItem } from "@/types"
 import { ScreenBody } from "@/components/ui/safeAreaView"
-import ListEmpty from "@/components/ui/listEmpty"
+import ListEmpty, { LoadErrorEmpty } from "@/components/ui/listEmpty"
 import { type HeaderItem } from "@/components/ui/header"
 import SettingsHeader from "@/components/ui/settingsHeader"
 import { Fragment } from "react"
@@ -245,13 +245,20 @@ const FileVersions = () => {
 							alerts.error(result.error)
 						}
 					}}
-					emptyComponent={() => (
-						<ListEmpty
-							icon="time-outline"
-							title={t("no_file_versions")}
-							description={t("no_file_versions_description")}
-						/>
-					)}
+					emptyComponent={() =>
+						driveItemVersionsQuery.isLoadingError ? (
+							<LoadErrorEmpty
+								title={t("could_not_load_file_versions")}
+								onRetry={() => void driveItemVersionsQuery.refetch()}
+							/>
+						) : (
+							<ListEmpty
+								icon="time-outline"
+								title={t("no_file_versions")}
+								description={t("no_file_versions_description")}
+							/>
+						)
+					}
 					renderItem={({ item: version }) => {
 						return (
 							<Version

@@ -7,6 +7,9 @@ import { buildContactSections, filterContactSections } from "@/features/contacts
 
 export function useContactSections({ searchQuery, selectOptions }: { searchQuery: string; selectOptions: SelectOptions | null }): {
 	items: ContactListItemWithHeader[]
+	loading: boolean
+	// Nothing to show because a read failed, not because there is nothing.
+	loadFailed: boolean
 	contactsQuery: ReturnType<typeof useContactsQuery>
 	contactRequestsQuery: ReturnType<typeof useContactRequestsQuery>
 } {
@@ -14,16 +17,20 @@ export function useContactSections({ searchQuery, selectOptions }: { searchQuery
 	const contactsQuery = useContactsQuery()
 	const contactRequestsQuery = useContactRequestsQuery()
 
+	// The picker lists no requests.
+	const requestsPending = !selectOptions && contactRequestsQuery.status === "pending"
+
 	const itemsSorted =
-		// See useBlockedUsers (#103): read data, not the last fetch's verdict.
-		!contactsQuery.data || !contactRequestsQuery.data
+		// See useBlockedUsers (#103): read data, not the last fetch's verdict. Requests that failed to load
+		// don't hide the contacts, nor does reading them again: a refetch without data goes back to "pending".
+		!contactsQuery.data || (requestsPending && !contactRequestsQuery.isFetched)
 			? []
 			: buildContactSections({
 					data: {
 						contacts: contactsQuery.data.contacts,
 						blocked: contactsQuery.data.blocked,
-						incoming: contactRequestsQuery.data.incoming,
-						outgoing: contactRequestsQuery.data.outgoing
+						incoming: contactRequestsQuery.data?.incoming ?? [],
+						outgoing: contactRequestsQuery.data?.outgoing ?? []
 					},
 					headerTitles: {
 						requests: t("contacts_requests"),
@@ -41,6 +48,8 @@ export function useContactSections({ searchQuery, selectOptions }: { searchQuery
 
 	return {
 		items,
+		loading: contactsQuery.status === "pending" || (requestsPending && itemsSorted.length === 0),
+		loadFailed: contactsQuery.isLoadingError || (contactRequestsQuery.isLoadingError && !selectOptions && itemsSorted.length === 0),
 		contactsQuery,
 		contactRequestsQuery
 	}
