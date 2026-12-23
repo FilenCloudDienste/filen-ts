@@ -505,7 +505,7 @@ describe("contacts.acceptRequest — request count", () => {
 })
 
 describe("contacts.unblock", () => {
-	it("removes the unblocked entry from blocked by uuid and replaces contacts wholesale", async () => {
+	it("removes the unblocked entry from blocked by uuid, then replaces contacts wholesale", async () => {
 		const freshContacts = [makeContact({ email: "dave@example.com", uuid: "uuid-dave" })]
 		const unblockContact = vi.fn().mockResolvedValue(undefined)
 		const getContacts = vi.fn().mockResolvedValue(freshContacts)
@@ -516,22 +516,76 @@ describe("contacts.unblock", () => {
 
 		await contacts.unblock({ uuid: "uuid-blocked-1" })
 
-		expect(contactsQueryUpdate).toHaveBeenCalledOnce()
+		expect(contactsQueryUpdate).toHaveBeenCalledTimes(2)
 
-		const update = vi.mocked(contactsQueryUpdate).mock.calls[0]![0]
 		const blockedEntry1 = makeContact({ uuid: "uuid-blocked-1", email: "e1@example.com", nickName: "" })
 		const blockedEntry2 = makeContact({ uuid: "uuid-blocked-2", email: "e2@example.com", nickName: "" })
 		const staleContacts = [makeContact({ uuid: "uuid-stale", email: "stale@example.com" })]
 		const prev = { contacts: staleContacts, blocked: [blockedEntry1, blockedEntry2] }
-		const next = (update as unknown as { updater: (p: typeof prev) => typeof prev }).updater(prev)
+		const apply = (index: number, from: typeof prev) =>
+			(contactsQueryUpdates[index] as unknown as { updater: (p: typeof prev) => typeof prev }).updater(from)
+		const afterUnblock = apply(0, prev)
+		const afterReread = apply(1, afterUnblock)
 
-		// blocked is filtered by uuid — only the non-unblocked entry remains
-		expect(next.blocked).toHaveLength(1)
-		expect(next.blocked[0]!.uuid).toBe("uuid-blocked-2")
+		// Gone from blocked before the reread; contacts wait for it
+		expect(afterUnblock).toEqual({ contacts: staleContacts, blocked: [blockedEntry2] })
+		expect(afterReread).toEqual({ contacts: freshContacts, blocked: [blockedEntry2] })
+	})
 
-		// contacts is fully replaced with fresh SDK data
-		expect(next.contacts).toHaveLength(1)
-		expect(next.contacts[0]!.uuid).toBe("uuid-dave")
+	it("resolves with the entry removed and the contacts query invalidated when only the reread fails", async () => {
+		vi.mocked(auth.getSdkClients).mockResolvedValue({
+			authedSdkClient: {
+				unblockContact: vi.fn().mockResolvedValue(undefined),
+				getContacts: vi.fn().mockRejectedValue(new Error("offline"))
+			}
+		} as unknown as Awaited<ReturnType<typeof auth.getSdkClients>>)
+
+		await expect(contacts.unblock({ uuid: "uuid-blocked-1" })).resolves.toBeUndefined()
+
+		expect(contactsQueryUpdate).toHaveBeenCalledOnce()
+
+		const prev = { contacts: [], blocked: [makeContact({ uuid: "uuid-blocked-1" })] }
+
+		expect(contactsQueryUpdates[0]!.updater(prev)).toEqual({ contacts: [], blocked: [] })
+		expect(queryClient.invalidateQueries).toHaveBeenCalledWith({ queryKey: ["useContactsQuery"] })
+	})
+
+	it("rejects and keeps the entry when the unblock itself fails", async () => {
+		const getContacts = vi.fn()
+
+		vi.mocked(auth.getSdkClients).mockResolvedValue({
+			authedSdkClient: { unblockContact: vi.fn().mockRejectedValue(new Error("denied")), getContacts }
+		} as unknown as Awaited<ReturnType<typeof auth.getSdkClients>>)
+
+		await expect(contacts.unblock({ uuid: "uuid-blocked-1" })).rejects.toThrow("denied")
+
+		expect(contactsQueryUpdate).not.toHaveBeenCalled()
+		expect(getContacts).not.toHaveBeenCalled()
+	})
+
+	it("writes nothing while the contacts were never read", async () => {
+		contactsCache.current = undefined
+
+		vi.mocked(auth.getSdkClients).mockResolvedValue({
+			authedSdkClient: { unblockContact: vi.fn().mockResolvedValue(undefined), getContacts: vi.fn() }
+		} as unknown as Awaited<ReturnType<typeof auth.getSdkClients>>)
+
+		await contacts.unblock({ uuid: "uuid-blocked-1" })
+
+		expect(contactsQueryUpdate).not.toHaveBeenCalled()
+	})
+
+	it("leaves the reread to the caller with refreshContacts: false", async () => {
+		const getContacts = vi.fn().mockResolvedValue([])
+
+		vi.mocked(auth.getSdkClients).mockResolvedValue({
+			authedSdkClient: { unblockContact: vi.fn().mockResolvedValue(undefined), getContacts }
+		} as unknown as Awaited<ReturnType<typeof auth.getSdkClients>>)
+
+		await contacts.unblock({ uuid: "uuid-blocked-1", refreshContacts: false })
+
+		expect(contactsQueryUpdate).toHaveBeenCalledOnce()
+		expect(getContacts).not.toHaveBeenCalled()
 	})
 
 	it("calls unblockContact with the uuid and no options when no signal is given", async () => {
@@ -547,7 +601,7 @@ describe("contacts.unblock", () => {
 		expect(unblockContact).toHaveBeenCalledWith("uuid-no-sig", undefined)
 	})
 
-	it("passes the AbortSignal to unblockContact and getContacts when provided", async () => {
+	it("passes the AbortSignal to unblockContact when provided", async () => {
 		const unblockContact = vi.fn().mockResolvedValue(undefined)
 		const getContacts = vi.fn().mockResolvedValue([])
 
@@ -559,7 +613,6 @@ describe("contacts.unblock", () => {
 		await contacts.unblock({ uuid: "uuid-sig", signal: controller.signal })
 
 		expect(unblockContact).toHaveBeenCalledWith("uuid-sig", { signal: controller.signal })
-		expect(getContacts).toHaveBeenCalledWith({ signal: controller.signal })
 	})
 })
 
@@ -590,6 +643,33 @@ describe("contacts.sendRequest", () => {
 		expect(next.outgoing[1]!.uuid).toBe("out-new-2")
 		// incoming is preserved unchanged
 		expect(next.incoming).toEqual([])
+	})
+
+	it("resolves and invalidates the requests query when only the outgoing reread fails", async () => {
+		vi.mocked(auth.getSdkClients).mockResolvedValue({
+			authedSdkClient: {
+				sendContactRequest: vi.fn().mockResolvedValue(undefined),
+				listOutgoingContactRequests: vi.fn().mockRejectedValue(new Error("offline"))
+			}
+		} as unknown as Awaited<ReturnType<typeof auth.getSdkClients>>)
+
+		await expect(contacts.sendRequest({ email: "newcontact@example.com" })).resolves.toBeUndefined()
+
+		expect(contactRequestsQueryUpdate).not.toHaveBeenCalled()
+		expect(queryClient.invalidateQueries).toHaveBeenCalledWith({ queryKey: ["useContactRequestsQuery"] })
+	})
+
+	it("rejects when the send itself fails", async () => {
+		const listOutgoingContactRequests = vi.fn()
+
+		vi.mocked(auth.getSdkClients).mockResolvedValue({
+			authedSdkClient: { sendContactRequest: vi.fn().mockRejectedValue(new Error("no such user")), listOutgoingContactRequests }
+		} as unknown as Awaited<ReturnType<typeof auth.getSdkClients>>)
+
+		await expect(contacts.sendRequest({ email: "nobody@example.com" })).rejects.toThrow("no such user")
+
+		expect(listOutgoingContactRequests).not.toHaveBeenCalled()
+		expect(queryClient.invalidateQueries).not.toHaveBeenCalled()
 	})
 
 	it("passes the AbortSignal to sendContactRequest and listOutgoingContactRequests when provided", async () => {

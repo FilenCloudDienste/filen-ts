@@ -1,14 +1,23 @@
 import auth from "@/lib/auth"
-import { contactRequestsQueryUpdate } from "@/features/contacts/queries/useContactRequests.query"
+import {
+	contactRequestsQueryUpdate,
+	BASE_QUERY_KEY as CONTACT_REQUESTS_QUERY_KEY
+} from "@/features/contacts/queries/useContactRequests.query"
 import { contactsQueryUpdate, contactsQueryGet, BASE_QUERY_KEY as CONTACTS_QUERY_KEY } from "@/features/contacts/queries/useContacts.query"
 import queryClient from "@/queries/client"
+import { createReadPatches } from "@/queries/readPatches"
 import logger from "@/lib/logger"
 import { toSignalOpts } from "@/lib/signals"
 
 // Coalesces contact-list rereads: a request made while one is in flight gets one more pass after it,
-// so accepts that land during a read are never missed and a burst costs at most two reads.
+// so changes that land during a read are never missed and a burst costs at most two reads.
 let contactsRefresh: Promise<void> | null = null
 let contactsRefreshAgain = false
+
+type ContactList = NonNullable<ReturnType<typeof contactsQueryGet>>["contacts"]
+
+// Removals made during a reread, whose list can predate them. The query's own patches cover its full read only.
+const rereadPatches = createReadPatches<ContactList>()
 
 async function readContactsIntoCache(): Promise<void> {
 	// Nothing read yet: the first mount reads everything. Writing here would seed an empty
@@ -19,7 +28,7 @@ async function readContactsIntoCache(): Promise<void> {
 
 	try {
 		const { authedSdkClient } = await auth.getSdkClients()
-		const contacts = await authedSdkClient.getContacts()
+		const { patched: contacts } = await rereadPatches.read([CONTACTS_QUERY_KEY], () => authedSdkClient.getContacts())
 
 		contactsQueryUpdate({
 			updater: prev => ({
@@ -28,12 +37,12 @@ async function readContactsIntoCache(): Promise<void> {
 			})
 		})
 	} catch (e) {
-		// Leave recovery to the query (its mount/reconnect refetch) rather than a request that
+		// Leave recovery to the query (its mount/reconnect refetch) rather than an entry that
 		// vanished with no contact in its place.
-		logger.warn("contacts", "contacts reread after accept failed; invalidating instead", { error: e })
+		logger.warn("contacts", "contacts reread failed; invalidating instead", { error: e })
 
 		queryClient.invalidateQueries({ queryKey: [CONTACTS_QUERY_KEY] }).catch(err => {
-			logger.warn("contacts", "Failed to invalidate contacts query after accept", { error: err })
+			logger.warn("contacts", "Failed to invalidate contacts query", { error: err })
 		})
 	}
 }
@@ -144,10 +153,13 @@ const contacts = {
 			toSignalOpts(signal)
 		)
 
+		const withoutContact = (list: ContactList) => list.filter(c => c.email !== email)
+
+		rereadPatches.record([CONTACTS_QUERY_KEY], withoutContact)
 		contactsQueryUpdate({
 			updater: prev => ({
 				...prev,
-				contacts: prev.contacts.filter(c => c.email !== email),
+				contacts: withoutContact(prev.contacts),
 				blocked: [
 					...prev.blocked.filter(c => c.email !== email),
 					{
@@ -171,15 +183,23 @@ const contacts = {
 			toSignalOpts(signal)
 		)
 
+		const withoutContact = (list: ContactList) => list.filter(c => c.uuid !== uuid)
+
+		rereadPatches.record([CONTACTS_QUERY_KEY], withoutContact)
 		contactsQueryUpdate({
 			updater: prev => ({
 				...prev,
-				contacts: prev.contacts.filter(c => c.uuid !== uuid)
+				contacts: withoutContact(prev.contacts)
 			})
 		})
 	},
 
-	async unblock({ uuid, signal }: { uuid: string; signal?: AbortSignal }) {
+	/**
+	 * Unblocking restores the contact, but unblockContact returns nothing, so the contacts list is
+	 * reread. The unblock is done by then: the entry leaves `blocked` first and a failed reread is
+	 * not a failed unblock. Bulk callers pass refreshContacts: false, as with acceptRequest.
+	 */
+	async unblock({ uuid, signal, refreshContacts = true }: { uuid: string; signal?: AbortSignal; refreshContacts?: boolean }) {
 		const { authedSdkClient } = await auth.getSdkClients()
 
 		await authedSdkClient.unblockContact(
@@ -187,21 +207,19 @@ const contacts = {
 			toSignalOpts(signal)
 		)
 
-		const contacts = await authedSdkClient.getContacts(
-			toSignalOpts(signal)
-		).catch(e => {
-			logger.error("contacts", "getContacts refresh failed after successful unblock; unblock did complete server-side", { uuid, error: e })
-
-			throw e
-		})
-
-		contactsQueryUpdate({
-			updater: prev => ({
-				...prev,
-				contacts,
-				blocked: prev.blocked.filter(c => c.uuid !== uuid)
+		// Nothing read yet: writing would seed empty lists, see readContactsIntoCache.
+		if (contactsQueryGet()) {
+			contactsQueryUpdate({
+				updater: prev => ({
+					...prev,
+					blocked: prev.blocked.filter(c => c.uuid !== uuid)
+				})
 			})
-		})
+		}
+
+		if (refreshContacts) {
+			await contacts.refreshContacts()
+		}
 	},
 
 	async sendRequest({ email, signal }: { email: string; signal?: AbortSignal }) {
@@ -212,16 +230,25 @@ const contacts = {
 			toSignalOpts(signal)
 		)
 
-		const outgoing = await authedSdkClient.listOutgoingContactRequests(
-			toSignalOpts(signal)
-		)
+		try {
+			const outgoing = await authedSdkClient.listOutgoingContactRequests(
+				toSignalOpts(signal)
+			)
 
-		contactRequestsQueryUpdate({
-			updater: prev => ({
-				...prev,
-				outgoing
+			contactRequestsQueryUpdate({
+				updater: prev => ({
+					...prev,
+					outgoing
+				})
 			})
-		})
+		} catch (e) {
+			// The request was sent: a failed reread must not report the send as failed.
+			logger.warn("contacts", "outgoing requests reread failed; invalidating instead", { error: e })
+
+			queryClient.invalidateQueries({ queryKey: [CONTACT_REQUESTS_QUERY_KEY] }).catch(err => {
+				logger.warn("contacts", "Failed to invalidate contact requests query", { error: err })
+			})
+		}
 	}
 }
 

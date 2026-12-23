@@ -51,3 +51,34 @@ describe("useContactsStore — bulk mode auto-exit", () => {
 		expect(useContactsStore.getState().bulkMode).toBe(false)
 	})
 })
+
+describe("useContactsStore — pruning contacts that left the list", () => {
+	it("drops only the items that fail the predicate and stays in bulk mode", () => {
+		const a = makeContact("a")
+		const b = makeContact("b")
+
+		useContactsStore.setState({ selectedContacts: [a, b], bulkMode: true })
+		useContactsStore.getState().pruneSelectedContacts(item => item.data.uuid !== "a")
+
+		expect(useContactsStore.getState().selectedContacts).toEqual([b])
+		expect(useContactsStore.getState().bulkMode).toBe(true)
+	})
+
+	it("exits bulk mode when nothing is left", () => {
+		useContactsStore.setState({ selectedContacts: [makeContact("a")], bulkMode: true })
+		useContactsStore.getState().pruneSelectedContacts(() => false)
+
+		expect(useContactsStore.getState().selectedContacts).toEqual([])
+		expect(useContactsStore.getState().bulkMode).toBe(false)
+	})
+
+	it("writes nothing when every item stays", () => {
+		useContactsStore.setState({ selectedContacts: [makeContact("a")], bulkMode: true })
+
+		const before = useContactsStore.getState()
+
+		before.pruneSelectedContacts(() => true)
+
+		expect(useContactsStore.getState()).toBe(before)
+	})
+})

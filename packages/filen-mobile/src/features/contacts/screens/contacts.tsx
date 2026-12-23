@@ -140,6 +140,26 @@ const Contacts = () => {
 		}
 	}, [searchQuery])
 
+	// A contact can leave the list while selected: its own row menu, a bulk action that failed partway (runBulk keeps the
+	// selection for a retry), or another device. Matched against the unfiltered lists; a list without data prunes
+	// nothing. The selection is a dep because a menu opened before the contact left can still select it.
+	const selectedContacts = useContactsStore(state => state.selectedContacts)
+	const contactsData = contactsQuery.data
+	const contactRequestsData = contactRequestsQuery.data
+
+	useEffect(() => {
+		const live = {
+			contact: contactsData?.contacts,
+			blocked: contactsData?.blocked,
+			incomingRequest: contactRequestsData?.incoming,
+			outgoingRequest: contactRequestsData?.outgoing
+		}
+
+		useContactsStore
+			.getState()
+			.pruneSelectedContacts(item => live[item.type]?.some(entry => entry.uuid === item.data.uuid) ?? true)
+	}, [contactsData, contactRequestsData, selectedContacts])
+
 	// Key the focus effect on a stable primitive, not the selectOptions object —
 	// useSelectOptions deserializes a fresh object per render, and an object dep makes
 	// useFocusEffect re-run (clearing the selection) on early param-churn re-renders.

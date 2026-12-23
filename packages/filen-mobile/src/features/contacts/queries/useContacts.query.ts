@@ -28,7 +28,8 @@ const contactsQuery = createFixedKeyQuery({
 	empty: () => ({
 		contacts: [],
 		blocked: []
-	})
+	}),
+	keepWritesDuringRead: true
 })
 
 export const useContactsQuery = contactsQuery.useQuery

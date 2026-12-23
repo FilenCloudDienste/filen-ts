@@ -1,3 +1,4 @@
+import { useEffect } from "react"
 import { useLocalSearchParams } from "expo-router"
 import useClearSelectionOnFocusChange from "@/hooks/useClearSelectionOnFocusChange"
 import { contactDisplayName } from "@filen/shared"
@@ -38,6 +39,21 @@ const NoteParticipants = () => {
 
 	const participants = note ? note.participants.filter(p => p.userId !== stringifiedClient?.userId) : []
 	const isOwner = note?.ownerId === stringifiedClient?.userId
+
+	// A participant can leave while selected: its own Remove, a bulk removal that failed partway, or another device.
+	// Without data nothing is pruned. The selection is a dep because a menu opened before the participant left can
+	// still select it.
+	const liveParticipants = note?.participants
+
+	useEffect(() => {
+		if (!liveParticipants) {
+			return
+		}
+
+		useNoteParticipantsStore
+			.getState()
+			.pruneSelectedNoteParticipants(selected => liveParticipants.some(participant => participant.userId === selected.userId))
+	}, [liveParticipants, selectedNoteParticipants])
 
 	if (!note) {
 		return <DismissStack />

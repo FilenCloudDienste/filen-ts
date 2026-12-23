@@ -121,12 +121,9 @@ export const ParticipantRow = (props: ParticipantRowProps) => {
 			separator={true}
 			selectable={showCheckbox}
 			selected={isSelected}
-			onPress={() => {
-				// Also the checkbox's handler: a tap only selects while multi-selecting.
-				if (ownerActions && ownerActions.areOthersSelected) {
-					ownerActions.onToggleSelect()
-				}
-			}}
+			onPress={ownerActions?.onToggleSelect}
+			// A tap only selects while multi-selecting.
+			pressEnabled={showCheckbox}
 			leading={
 				<View className="flex-row items-center gap-3 bg-transparent">
 					{props.permission === "write" ? (

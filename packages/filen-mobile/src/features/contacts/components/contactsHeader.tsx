@@ -1,10 +1,11 @@
-import { Platform } from "react-native"
 import { useTranslation } from "react-i18next"
-import StackHeader, { type HeaderItem } from "@/components/ui/header"
+import { type HeaderItem } from "@/components/ui/header"
+import SettingsHeader from "@/components/ui/settingsHeader"
 import { type MenuButton } from "@/components/ui/menu"
 import { useResolveClassNames } from "@/hooks/useResolveClassNames"
 import contacts from "@/features/contacts/contacts"
 import { addContactFlow } from "@/features/contacts/contactsActions"
+import { runBulkThenRefreshContacts } from "@/features/contacts/contactsBulk"
 import useContactsStore, { type ContactListItem } from "@/features/contacts/store/useContacts.store"
 import { runBulk } from "@/lib/bulkOps"
 import useDismissStack from "@/hooks/useDismissStack"
@@ -16,9 +17,7 @@ import { useSelectOptions } from "@/features/contacts/contactsSelect"
 
 export const Header = ({ setSearchQuery }: { setSearchQuery: React.Dispatch<React.SetStateAction<string>> }) => {
 	const { t } = useTranslation()
-	const textForeground = useResolveClassNames("text-foreground")
 	const textBlue500 = useResolveClassNames("text-blue-500")
-	const bgBackgroundSecondary = useResolveClassNames("bg-background-secondary")
 	const selectOptions = useSelectOptions()
 	const dismiss = useDismissStack()
 	const selectedContacts = useContactsStore(
@@ -86,7 +85,7 @@ export const Header = ({ setSearchQuery }: { setSearchQuery: React.Dispatch<Reac
 					icon: "restore",
 					requiresOnline: true,
 					onPress: async () => {
-						await runBulk({
+						await runBulkThenRefreshContacts({
 							items: selectedByType.blocked,
 							clearSelection: () => useContactsStore.getState().clearSelectedContacts(),
 							confirm: {
@@ -95,7 +94,7 @@ export const Header = ({ setSearchQuery }: { setSearchQuery: React.Dispatch<Reac
 								okText: t("unblock"),
 								cancelText: t("cancel")
 							},
-							op: c => contacts.unblock({ uuid: c.data.uuid })
+							op: c => contacts.unblock({ uuid: c.data.uuid, refreshContacts: false })
 						})
 					}
 				})
@@ -108,30 +107,11 @@ export const Header = ({ setSearchQuery }: { setSearchQuery: React.Dispatch<Reac
 					icon: "checkmark",
 					requiresOnline: true,
 					onPress: async () => {
-						// One contacts reread for the whole batch. runBulk returns at the first
-						// failure while other accepts may still land; those reread for themselves.
-						let accepted = 0
-						let batchSettled = false
-
-						await runBulk({
+						await runBulkThenRefreshContacts({
 							items: selectedByType.incoming,
 							clearSelection: () => useContactsStore.getState().clearSelectedContacts(),
-							op: async c => {
-								await contacts.acceptRequest({ uuid: c.data.uuid, refreshContacts: false })
-
-								accepted++
-
-								if (batchSettled) {
-									await contacts.refreshContacts()
-								}
-							}
+							op: c => contacts.acceptRequest({ uuid: c.data.uuid, refreshContacts: false })
 						})
-
-						batchSettled = true
-
-						if (accepted > 0) {
-							await contacts.refreshContacts()
-						}
 					}
 				})
 			}
@@ -261,43 +241,23 @@ export const Header = ({ setSearchQuery }: { setSearchQuery: React.Dispatch<Reac
 		return items
 	})()
 
-	const headerLeftItems = (() => {
-		if (inBulkMode) {
-			return [
+	const headerLeftItems: HeaderItem[] | undefined = inBulkMode
+		? [
 				{
 					type: "clearSelection",
 					onPress: () => useContactsStore.getState().clearSelectedContacts()
 				}
-			] satisfies HeaderItem[]
-		}
-
-		return [
-			{
-				type: "button",
-				icon: {
-					name: "close",
-					color: textForeground.color,
-					size: 20
-				},
-				props: {
-					onPress: goBackIfPossible
-				}
-			}
-		] satisfies HeaderItem[]
-	})()
+			]
+		: undefined
 
 	const title = inBulkMode ? t("selected", { count: selectedAll.length }) : t("contacts")
 
 	return (
-		<StackHeader
-			transparent={Platform.OS === "ios"}
+		<SettingsHeader
 			title={title}
+			icon="close"
+			onDismiss={goBackIfPossible}
 			leftItems={headerLeftItems}
-			backgroundColor={Platform.select({
-				ios: undefined,
-				default: bgBackgroundSecondary.backgroundColor as string
-			})}
-			shadowVisible={false}
 			rightItems={headerRightItems}
 			search={{
 				placeholder: t("search_contacts"),

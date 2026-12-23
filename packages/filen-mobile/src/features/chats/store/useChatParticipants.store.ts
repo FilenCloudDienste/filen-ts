@@ -1,10 +1,12 @@
 import { create } from "zustand"
 import type { ChatParticipant } from "@filen/sdk-rs"
-import { toggleInArray } from "@filen/shared"
+import { pruneSelection, toggleInArray } from "@filen/shared"
 
 export type ChatParticipantsStore = {
 	selectedChatParticipants: ChatParticipant[]
 	toggleSelectedChatParticipant: (participant: ChatParticipant) => void
+	// Drops the selected participants that fail `keep` (participants that left).
+	pruneSelectedChatParticipants: (keep: (participant: ChatParticipant) => boolean) => void
 	clearSelectedChatParticipants: () => void
 	selectAllChatParticipants: (participants: ChatParticipant[]) => void
 }
@@ -17,6 +19,13 @@ export const useChatParticipantsStore = create<ChatParticipantsStore>(set => ({
 		set(state => ({
 			selectedChatParticipants: toggleInArray(state.selectedChatParticipants, participant, participantId)
 		}))
+	},
+	pruneSelectedChatParticipants(keep) {
+		set(state => {
+			const selectedChatParticipants = pruneSelection(state.selectedChatParticipants, keep)
+
+			return selectedChatParticipants === state.selectedChatParticipants ? state : { selectedChatParticipants }
+		})
 	},
 	clearSelectedChatParticipants() {
 		set({ selectedChatParticipants: [] })

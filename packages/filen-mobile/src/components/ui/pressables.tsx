@@ -1,3 +1,4 @@
+import { type ViewProps } from "react-native"
 import { withUniwind } from "uniwind"
 import { PressableOpacity as PresstoPressableOpacity, PressableScale as PresstoPressableScale } from "pressto"
 import { useLongPressGuard } from "@/components/ui/longPressMenuGuard"
@@ -20,6 +21,9 @@ const PressableScaleUniwind = withUniwind(PresstoPressableScale)
 type AndroidRippleProps = {
 	foreground?: boolean
 }
+
+// Also reaches native through the prop spread without being in pressto's prop type. Android-only.
+type AndroidAccessibilityProps = Pick<ViewProps, "importantForAccessibility">
 
 // PressableOpacity / PressableScale apply the long-press guard: inside a long-press context <Menu>, a
 // press that opened (or was held long enough to open) the native menu does NOT also fire onPress (so a
@@ -48,7 +52,7 @@ export const PressableScale = ({
 	onPressIn,
 	onPressOut,
 	...props
-}: React.ComponentProps<typeof PressableScaleUniwind> & AndroidRippleProps) => {
+}: React.ComponentProps<typeof PressableScaleUniwind> & AndroidRippleProps & AndroidAccessibilityProps) => {
 	const guarded = useLongPressGuard({ onPress, onPressIn, onPressOut })
 
 	return (

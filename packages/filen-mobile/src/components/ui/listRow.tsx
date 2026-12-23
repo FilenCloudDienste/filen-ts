@@ -48,7 +48,11 @@ export type ListRowProps = {
 	selectable?: boolean
 	selected?: boolean
 	// Press. The tap target wraps the leading + body (not the trailing); the checkbox shares the handler.
+	// Without a handler the row is plain content.
 	onPress?: () => void
+	// false: a tap does nothing for now, so the row gives no press or haptic feedback. For a row that is pressable only
+	// in selection mode; dropping `onPress` instead would remount its content and flash the avatar.
+	pressEnabled?: boolean
 	// Appearance. "comfortable" (py-2, the default) is the canonical participant/contact row;
 	// "relaxed" (py-3) matches incoming-share / sync-error rows.
 	separator?: boolean
@@ -78,6 +82,8 @@ function listRowBody(value: ReactNode, className: string, ellipsizeMode: Ellipsi
 }
 
 export const ListRow = (props: ListRowProps) => {
+	const pressEnabled = props.pressEnabled ?? true
+
 	const checkbox = (
 		<Checkbox
 			value={props.selected ?? false}
@@ -115,19 +121,38 @@ export const ListRow = (props: ListRowProps) => {
 					<View className="flex-row h-full items-center justify-center bg-transparent pr-1 shrink-0">{checkbox}</View>
 				)}
 				{props.onPress ? (
-					<PressableScale
+					// While the press target is off this wrapper is the accessibility element, so the row reads as
+					// plain content: Android reports a disabled button as a disabled control whatever its
+					// `accessible` says, and only leaves it out when it is not important for accessibility.
+					// Never collapsed, or the native views inside would be reattached on every switch.
+					<View
+						className="bg-transparent flex-1"
+						accessible={!pressEnabled}
+						collapsable={false}
+					>
+						<PressableScale
+							className="flex-row items-center gap-3 bg-transparent"
+							onPress={props.onPress}
+							enabled={pressEnabled}
+							accessible={pressEnabled}
+							importantForAccessibility={pressEnabled ? "auto" : "no"}
+							// No row here is pressable end to end — none opens a context menu, and most carry a
+							// trailing dropdown outside the press target — so Android's ripple, masked to that
+							// target, drew a chip floating inside the row rather than feedback for it. The scale
+							// is the feedback instead, as on the app's other controls.
+							rippleColor="transparent"
+						>
+							{content}
+						</PressableScale>
+					</View>
+				) : (
+					// One accessibility element, as the pressable is.
+					<View
 						className="flex-row items-center gap-3 bg-transparent flex-1"
-						onPress={props.onPress}
-						// No row here is pressable end to end — none opens a context menu, and most carry a
-						// trailing dropdown outside the press target — so Android's ripple, masked to that
-						// target, drew a chip floating inside the row rather than feedback for it. The scale
-						// is the feedback instead, as on the app's other controls.
-						rippleColor="transparent"
+						accessible={true}
 					>
 						{content}
-					</PressableScale>
-				) : (
-					<View className="flex-row items-center gap-3 bg-transparent flex-1">{content}</View>
+					</View>
 				)}
 				{props.trailing}
 			</View>

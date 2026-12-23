@@ -265,7 +265,7 @@ export const Contact = ({
 						{
 							id: "cancel",
 							requiresOnline: true,
-							title: t("cancel"),
+							title: t("cancel_request"),
 							destructive: true,
 							icon: "cancel",
 							onPress: onDeny
@@ -289,7 +289,7 @@ export const Contact = ({
 
 	const onPress = () => {
 		// Tapping a row only selects while in selection mode (picker or bulk) — mirrors the
-		// participant row, and avoids a stray selection-tint on an otherwise inert tap.
+		// participant row. The checkbox of an excluded picker row lands here too.
 		if (disabled || !showCheckbox) {
 			return
 		}
@@ -316,6 +316,7 @@ export const Contact = ({
 			selectable={showCheckbox}
 			selected={isSelected}
 			onPress={onPress}
+			pressEnabled={showCheckbox && !disabled}
 			leading={
 				<Avatar
 					className="shrink-0"

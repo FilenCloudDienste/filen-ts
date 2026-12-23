@@ -1,6 +1,6 @@
 import { create } from "zustand"
 import type { Contact, BlockedContact, ContactRequestIn, ContactRequestOut } from "@filen/sdk-rs"
-import { toggleInArray } from "@filen/shared"
+import { pruneSelection, toggleInArray } from "@filen/shared"
 
 export type ContactListItem =
 	| {
@@ -41,6 +41,8 @@ export type ContactsStore = {
 	bulkMode: boolean
 	setBulkMode: (next: boolean) => void
 	toggleSelectedContact: (item: ContactListItem) => void
+	// Drops the selected items that fail `keep` (contacts that left the list).
+	pruneSelectedContacts: (keep: (item: ContactListItem) => boolean) => void
 	clearSelectedContacts: () => void
 }
 
@@ -60,6 +62,20 @@ export const useContactsStore = create<ContactsStore>(set => ({
 				selectedContacts,
 				// Auto-exit bulk mode once the last item is deselected, so selection-mode UI
 				// (row checkboxes / the bulk header) never lingers with nothing selected.
+				bulkMode: selectedContacts.length === 0 ? false : state.bulkMode
+			}
+		})
+	},
+	pruneSelectedContacts(keep) {
+		set(state => {
+			const selectedContacts = pruneSelection(state.selectedContacts, keep)
+
+			if (selectedContacts === state.selectedContacts) {
+				return state
+			}
+
+			return {
+				selectedContacts,
 				bulkMode: selectedContacts.length === 0 ? false : state.bulkMode
 			}
 		})

@@ -1,3 +1,4 @@
+import { useEffect } from "react"
 import { useLocalSearchParams } from "expo-router"
 import useClearSelectionOnFocusChange from "@/hooks/useClearSelectionOnFocusChange"
 import { useTranslation } from "react-i18next"
@@ -40,6 +41,21 @@ const ChatParticipants = () => {
 
 	const participants = chat ? chat.participants.filter(p => p.userId !== stringifiedClient?.userId) : []
 	const isOwner = chat?.ownerId === stringifiedClient?.userId
+
+	// A participant can leave while selected: its own Remove, a bulk removal that failed partway, or another device.
+	// Without data nothing is pruned. The selection is a dep because a menu opened before the participant left can
+	// still select it.
+	const liveParticipants = chat?.participants
+
+	useEffect(() => {
+		if (!liveParticipants) {
+			return
+		}
+
+		useChatParticipantsStore
+			.getState()
+			.pruneSelectedChatParticipants(selected => liveParticipants.some(participant => participant.userId === selected.userId))
+	}, [liveParticipants, selectedChatParticipants])
 
 	if (!chat) {
 		return <DismissStack />
