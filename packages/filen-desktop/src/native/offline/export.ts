@@ -8,7 +8,7 @@ import { stagingName } from "../../shared/nativeProtocol.ts"
 import { classifyTransferItem, errorKindName, isCancelled, type TransferErrorSdk } from "../transferErrors.ts"
 import type { OfflineEntryRow, OfflineScope } from "./db.ts"
 import { listedDir } from "./entries.ts"
-import { decodedDirMeta, decodedFileMeta } from "./events.ts"
+import { decodedDirMeta, decodedFileMeta, napiSize } from "./events.ts"
 import type { OfflineDownloadClient, OfflineListClient } from "./sdk.ts"
 
 // A directory download served from the offline store: every file the store holds at its listed size is copied, the
@@ -146,7 +146,7 @@ function listOf(listed: Napi.DirsAndFilesWithPaths): ExportList {
 			uuid: entry.file.uuid,
 			segments: splitPath(entry.path),
 			name: decodedFileMeta(entry.file.meta)?.name ?? null,
-			size: Number(entry.file.size),
+			size: napiSize(entry.file.size),
 			file: entry.file
 		})
 	}
@@ -436,9 +436,11 @@ export function createOfflineExporter(deps: OfflineExporterDeps): OfflineExporte
 						}
 
 						// Another version now at its path: counted at its own size.
-						if (Number(value.size) !== size) {
-							totalBytes += Number(value.size) - size
-							size = Number(value.size)
+						const valueSize = napiSize(value.size)
+
+						if (valueSize !== size) {
+							totalBytes += valueSize - size
+							size = valueSize
 							request.sink.scanned(totalFiles, totalBytes)
 						}
 

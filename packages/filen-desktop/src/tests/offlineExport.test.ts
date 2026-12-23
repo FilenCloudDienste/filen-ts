@@ -649,6 +649,32 @@ test("a stored copy replaced by a new version mid-export downloads the version n
 	expect(progress).toMatchObject({ total: 2, bytes: 9, done: 2, failed: 0 })
 })
 
+test("a size past what the protocol counts is counted as 0, listed or found at a stored file's path", async () => {
+	const listed = fakeStore()
+	const crafted = { ...fileC, size: 2n ** 60n }
+
+	listed.ok = false
+	sync.listings.set(ROOT, listingOf([fileA, crafted]))
+	transfers.contents.set(C, "xx")
+
+	const first = request()
+
+	expect(await exporter(listed).exportTree(first.value)).toBe("done")
+	expect(first.progress).toMatchObject({ total: 2, bytes: 3, done: 2, failed: 0 })
+
+	const store = fakeStore()
+	const next = { ...napiFile("0a1b2c3d-0000-4000-8000-0000000000aa", { name: "a.txt", parent: ROOT }), size: 2n ** 60n }
+
+	fs.rmSync(path.join(storeDir, A))
+	sync.listings.set(ROOT, listingOf([next, { file: fileB, path: "sub/b.txt" }], [{ dir: subDir, path: "sub" }]))
+	transfers.contents.set(next.uuid, "yyyy")
+
+	const second = request()
+
+	expect(await exporter(store).exportTree(second.value)).toBe("done")
+	expect(second.progress).toMatchObject({ total: 2, bytes: 5, done: 2, failed: 0 })
+})
+
 test("an id read that fails without ending the export lists instead", async () => {
 	const store = fakeStore()
 

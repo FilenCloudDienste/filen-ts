@@ -5,6 +5,7 @@ import { parseEnvelope, stringifyEnvelope } from "@filen/shared/session"
 import { describe, expect, test, vi } from "vitest"
 import { freeCopyName, type OpenResolveClient, resolveOpenCopy } from "../native/openCopyResolve.ts"
 import { classifyTransfer } from "../native/transferErrors.ts"
+import { opResult } from "../shared/nativeProtocol.ts"
 import { fakeSdk, sdkError } from "./nativeFakes.ts"
 import { napiDir, napiFile, REMOTE_ROOT } from "./offlineFakes.ts"
 
@@ -57,6 +58,14 @@ describe("resolveOpenCopy", () => {
 
 			expect(await resolveOpenCopy(client(dated), ARGS)).toMatchObject({ verdict: "same", modified: expected })
 		}
+	})
+
+	test("a head whose size is past what the protocol counts is still an answer main takes", async () => {
+		const head: File = { ...napiFile(OPENED, { stableUuid: STABLE }), size: 2n ** 60n }
+		const result = await resolveOpenCopy(client(head), ARGS)
+
+		expect(result).toMatchObject({ verdict: "same", size: 0 })
+		expect(opResult("transfersOpenResolve").allows(result)).toBe(true)
 	})
 
 	test("a renamed or moved head is same under its new name and parent", async () => {

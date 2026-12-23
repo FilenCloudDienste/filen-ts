@@ -6,7 +6,7 @@ import { isGoneOrTrashed, nameCollisionKey } from "@filen/shared/offlineRules"
 import { SdkShapeError, ubrnOf, wasmOf } from "@filen/shared/sdkShapes"
 import { parseEnvelope, stringifyEnvelope } from "@filen/shared/session"
 import type { NativeOpArgs, NativeOpResult } from "../shared/nativeProtocol.ts"
-import { decodedDirMeta, decodedFileMeta, parentUuidOf } from "./offline/events.ts"
+import { decodedDirMeta, decodedFileMeta, napiSize, parentUuidOf } from "./offline/events.ts"
 
 // Where an opened copy's file is now in the cloud, followed by its lineage (stableUuid), and a free name beside it.
 // A resolve costs the head lookup plus one directory lookup (none at the account root); a name costs one listing.
@@ -57,7 +57,7 @@ export async function resolveOpenCopy(
 	}
 
 	const verdict = head.uuid === args.openedUuid ? "same" : "newer"
-	const size = Number(head.size)
+	const size = napiSize(head.size)
 	// The modification time the upload stamped (the local file's mtime), in ms.
 	const modified = meta === null ? 0 : signedTime(meta.modified)
 	const rootUuid = client.root().uuid

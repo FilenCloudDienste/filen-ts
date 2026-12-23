@@ -21,8 +21,10 @@ import {
 import { isTempSessionFile } from "../shared/tempLayout.ts"
 import { type CommitFs, commitDownload, makeFreeDirectory, stagingPathOf } from "./commitDownload.ts"
 import { type CopyRange, CopySourceUnusable } from "./copyRange.ts"
+import { napiTime } from "./offline/events.ts"
 import type { OfflineExporter } from "./offline/export.ts"
 import { freeCopyName, normalDirOf, type OpenResolveClient, resolveOpenCopy } from "./openCopyResolve.ts"
+import { boundedCount } from "./preparations.ts"
 import type { Quarantine } from "./quarantine.ts"
 import { FEED_INTERVAL_MS } from "./reducer.ts"
 import { classifyTransfer, classifyTransferItem, isCancelled, TransferCommitError, type TransferErrorSdk } from "./transferErrors.ts"
@@ -92,6 +94,8 @@ const LOGGED_ERRORS = 20
 interface DirectoryFiles {
 	done: number
 	failed: number
+	// The message of the first file that failed on a full disk, which ended the download.
+	full: string | null
 }
 
 interface Entry {
@@ -148,8 +152,9 @@ function innerOf(value: unknown): unknown {
 	return Array.isArray(inner) ? inner[0] : undefined
 }
 
+// Bounded: a file's size is what its uploader's metadata says, and main refuses a count past the protocol's limit.
 function count(value: unknown): number {
-	return typeof value === "bigint" && value > 0n ? Number(value) : 0
+	return typeof value === "bigint" && value > 0n ? boundedCount(value) : 0
 }
 
 // What the registry reads off a ubrn File (or SharedFile/LinkedFile): never its keys.
@@ -167,7 +172,7 @@ function fileFacts(file: unknown): { uuid: string; stableUuid: string | null; si
 		uuid: record["uuid"],
 		stableUuid: typeof record["stableUuid"] === "string" ? record["stableUuid"] : null,
 		size: count(record["size"]),
-		mtimeMs: typeof modified === "bigint" && modified >= 0n ? Number(modified) : null
+		mtimeMs: typeof modified === "bigint" ? napiTime(modified) : null
 	}
 }
 
@@ -302,7 +307,10 @@ export function createTransferRegistry(
 		}
 	}
 
-	function resize(entry: Entry, size: number): void {
+	// Bounded here too: an export's total is a sum of sizes.
+	function resize(entry: Entry, total: number): void {
+		const size = Math.min(total, Number.MAX_SAFE_INTEGER)
+
 		if (entry.size !== size) {
 			entry.size = size
 			touch(entry)
@@ -313,15 +321,23 @@ export function createTransferRegistry(
 		return classifyTransferItem(sdk, error, platform)
 	}
 
+	// A full disk ends the download: the SDK would fetch the start of every file left only to fail writing it. Not a
+	// cancel, so downloadDirectory settles it with the reason.
 	function failed(entry: Entry, files: DirectoryFiles, items: readonly { path?: string; error?: unknown }[]): void {
 		for (const item of items) {
 			files.failed++
 
-			if (entry.logged < LOGGED_ERRORS) {
+			const logs = entry.logged < LOGGED_ERRORS
+			const reason = item.error !== undefined && (logs || files.full === null) ? itemError(item.error) : null
+
+			if (reason?.code === "localFull" && files.full === null) {
+				files.full = reason.message ?? ""
+				entry.controller.abort()
+				entry.pause.resume()
+			}
+
+			if (logs) {
 				entry.logged++
-
-				const reason = item.error === undefined ? null : itemError(item.error)
-
 				log.warn(
 					`transfer ${entry.id}: ${item.path ?? "scanning an entry"} failed${reason === null ? "" : `: ${reason.code}`}${reason?.message === undefined ? "" : `: ${reason.message}`}`
 				)
@@ -642,7 +658,7 @@ export function createTransferRegistry(
 	}
 
 	function directoryFiles(entry: Entry): DirectoryFiles {
-		const files = { done: 0, failed: 0 }
+		const files = { done: 0, failed: 0, full: null }
 
 		entry.files = files
 
@@ -651,7 +667,7 @@ export function createTransferRegistry(
 
 	// The SDK's own directory download into `created`.
 	async function downloadDirectory(entry: Entry, target: Napi.AnyDirWithContext, created: string, files: DirectoryFiles): Promise<void> {
-		await client.downloadDirRecursively(
+		const call = client.downloadDirRecursively(
 			created,
 			{
 				onQueryDownloadProgress: () => undefined,
@@ -695,6 +711,19 @@ export function createTransferRegistry(
 			target,
 			entry.future
 		)
+
+		await call.catch((error: unknown) => {
+			if (files.full === null) {
+				throw error
+			}
+		})
+
+		// Its last failures can be reported just before it resolves, too late for the abort.
+		if (files.full !== null) {
+			ensureRunning(entry)
+
+			throw new TransferCommitError("localFull", files.full)
+		}
 	}
 
 	async function execute(entry: Entry): Promise<Settled> {

@@ -22,7 +22,14 @@ import type {
 import { cloningCopyFile, type CopyRange, type CopyRangeIo, CopySourceUnusable, createCopyRange } from "../native/copyRange.ts"
 import type { OfflineExporter } from "../native/offline/export.ts"
 import { createTransferRegistry } from "../native/transfers.ts"
-import { type FromNative, type NativeTransferEvent, type NativeTransferSpec, TRANSFER_EVENTS_MAX } from "../shared/nativeProtocol.ts"
+import {
+	type FromNative,
+	fromNativeSchema,
+	type NativeTransferEvent,
+	type NativeTransferSpec,
+	opResult,
+	TRANSFER_EVENTS_MAX
+} from "../shared/nativeProtocol.ts"
 import { memoryFs } from "./fileFakes.ts"
 import {
 	FakeManagedAbortSignal,
@@ -127,6 +134,15 @@ function setup(
 // Lets the registry's awaits run, then one round.
 const flush = () => vi.advanceTimersByTimeAsync(0)
 const round = () => vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+
+// What the SDK reports for a file of a directory download that failed on the disk.
+const diskError = (name: string, message: string) => ({
+	path: at("Projects", name),
+	error: sdkErrorValue(fakeSdk.ErrorKind.Io, message),
+	item: { tag: "File", inner: [ubrnFile()] } as unknown as NonRootItem
+})
+
+const DISK_FULL = "No space left on device (os error 28)"
 
 function futureOf(call: { args: unknown[] }): ManagedFuture {
 	return call.args[3] as ManagedFuture
@@ -622,6 +638,139 @@ describe("transfer registry", () => {
 		expect(lines[0]).toBe(`transfer ${ID}: scanning an entry failed: localInUse: Device busy (os error 16)`)
 		expect(lines[1]).toBe(`transfer ${ID}: ${at("Projects", "0.jpg")} failed: localDenied: Permission denied (os error 13)`)
 		expect(lines[20]).toBe(`transfer ${ID}: 5 more failed`)
+	})
+
+	it("a full disk stops a directory download, also past the logged failures and from a paused one, and settles localFull", async () => {
+		const { client, registry, settled, warn } = setup()
+
+		registry.start([{ id: ID, t: "downloadDirectory", dir: DIR_REF, path: at("Projects") }])
+		await flush()
+
+		const download = client.last("downloadDirRecursively")
+		const callback = download.args[1] as JsDirDownloadCallback
+		const abortSignal = futureOf(download).abortSignal as FakeManagedAbortSignal
+
+		callback.onScanComplete(0n, 100n, 1000n)
+		callback.onDownloadUpdate([], [fileAt(at("Projects", "a"))], 10n)
+		callback.onDownloadErrors(Array.from({ length: 20 }, (_, n) => diskError(String(n), "Permission denied (os error 13)")))
+		expect(abortSignal.aborted()).toBe(false)
+
+		registry.setPaused([ID], true)
+		callback.onDownloadErrors([diskError("b", DISK_FULL), diskError("c", DISK_FULL)])
+		expect(abortSignal.aborted()).toBe(true)
+		expect((futureOf(download).pauseSignal as FakePauseSignal).isPaused()).toBe(false)
+
+		download.reject(sdkError(fakeSdk.ErrorKind.Cancelled))
+		await round()
+
+		expect(settled()).toEqual({ k: "settled", id: ID, outcome: "error", error: { code: "localFull", message: DISK_FULL } })
+		expect(warn.mock.calls.at(-1)).toEqual([`transfer ${ID}: 2 more failed`])
+	})
+
+	it("a full disk reported just before a directory download resolves settles localFull, also behind the offline export", async () => {
+		const exportTree = vi.fn<OfflineExporter["exportTree"]>(() => Promise.resolve("notOffline"))
+		const { client, registry, settled } = setup({ offline: { exportTree } })
+
+		registry.start([
+			{ id: ID, t: "downloadDirectory", dir: DIR_REF, path: at("Projects") },
+			{ id: ID2, t: "downloadOfflineDirectory", dir: OFFLINE_DIR_REF, uuid: DIR_UUID, path: at("Other") }
+		])
+		await flush()
+
+		for (const download of client.of("downloadDirRecursively")) {
+			;(download.args[1] as JsDirDownloadCallback).onDownloadErrors([diskError("a", DISK_FULL)])
+			download.resolve()
+		}
+
+		await round()
+
+		expect(settled()).toMatchObject({ outcome: "error", error: { code: "localFull" } })
+		expect(settled(ID2)).toMatchObject({ outcome: "error", error: { code: "localFull" } })
+	})
+
+	it("a cancel after a full disk settles cancelled, whether the directory download rejects or resolves", async () => {
+		const { client, registry, settled } = setup()
+
+		registry.start([
+			{ id: ID, t: "downloadDirectory", dir: DIR_REF, path: at("Projects") },
+			{ id: ID2, t: "downloadDirectory", dir: DIR_REF, path: at("Other") }
+		])
+		await flush()
+
+		const [first, second] = client.of("downloadDirRecursively")
+
+		for (const download of [first, second]) {
+			;(download?.args[1] as JsDirDownloadCallback).onDownloadErrors([diskError("a", DISK_FULL)])
+		}
+
+		registry.cancel([ID, ID2])
+		first?.reject(sdkError(fakeSdk.ErrorKind.Cancelled))
+		second?.resolve()
+		await round()
+
+		expect(settled()).toEqual({ k: "settled", id: ID, outcome: "cancelled" })
+		expect(settled(ID2)).toEqual({ k: "settled", id: ID2, outcome: "cancelled" })
+	})
+
+	it("a directory download goes on past a file the disk refused", async () => {
+		const { client, registry, settled } = setup()
+
+		registry.start([{ id: ID, t: "downloadDirectory", dir: DIR_REF, path: at("Projects") }])
+		await flush()
+
+		const download = client.last("downloadDirRecursively")
+
+		;(download.args[1] as JsDirDownloadCallback).onDownloadErrors([diskError("a", "Permission denied (os error 13)")])
+		expect((futureOf(download).abortSignal as FakeManagedAbortSignal).aborted()).toBe(false)
+		download.resolve()
+		await round()
+
+		expect(settled()).toEqual({ k: "settled", id: ID, outcome: "completedWithErrors", savedPath: at("Projects") })
+	})
+
+	it("totals past what the protocol counts are cut to its limit", async () => {
+		const exportTree = vi.fn<OfflineExporter["exportTree"]>(request => {
+			request.sink.scanned(2, 2 * (Number.MAX_SAFE_INTEGER - 1))
+
+			return Promise.resolve("done")
+		})
+		const { client, registry, posts, events } = setup({ offline: { exportTree } })
+
+		registry.start([
+			{ id: ID, t: "downloadDirectory", dir: DIR_REF, path: at("Projects") },
+			{ id: ID2, t: "downloadOfflineDirectory", dir: OFFLINE_DIR_REF, uuid: DIR_UUID, path: at("Other") }
+		])
+		await flush()
+		;(client.last("downloadDirRecursively").args[1] as JsDirDownloadCallback).onScanComplete(0n, 1n, 2n ** 60n)
+		await round()
+
+		expect(posts).toHaveLength(1)
+		expect(fromNativeSchema(posts[0])).toEqual(posts[0])
+		expect(events().filter(event => event.k === "progress")).toEqual([
+			{ k: "progress", id: ID2, size: Number.MAX_SAFE_INTEGER, bytes: 0 },
+			{ k: "progress", id: ID, size: Number.MAX_SAFE_INTEGER, bytes: 0 }
+		])
+	})
+
+	it("a listed file's size past what the protocol counts is cut to its limit, such a time left out", async () => {
+		const { client, registry } = setup()
+		const listed = registry.listTree({ listingId: LISTING, items: [{ ref: DIR_REF, name: "Projects" }], maxEntries: 100 })
+		const file = ubrnFile(FILE_UUID, 2n ** 60n)
+
+		if (file.meta.tag !== "Decoded") {
+			throw new Error("expected decoded metadata")
+		}
+
+		await flush()
+		client.last("listDirRecursiveWithPaths").resolve({
+			dirs: [],
+			files: [{ path: "b", file: { ...file, meta: { tag: "Decoded", inner: [{ ...file.meta.inner[0], modified: 2n ** 62n }] } } }]
+		})
+
+		const reply = await listed
+
+		expect(opResult("transfersListTree").allows(reply)).toBe(true)
+		expect(reply).toMatchObject({ entries: [{ directory: true }, { size: Number.MAX_SAFE_INTEGER, mtimeMs: null }] })
 	})
 
 	it("an unauthenticated failure calls onAuthFailed once", async () => {
