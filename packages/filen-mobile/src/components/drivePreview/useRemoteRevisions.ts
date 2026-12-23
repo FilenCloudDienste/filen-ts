@@ -4,12 +4,13 @@ import {
 	conflictCopyName,
 	decideRevision,
 	isRevisionOf,
+	nameCollisionKey,
 	run,
 	settleHeldRevisions,
 	type RevisionDecision,
 	type RevisionIdentity
 } from "@filen/shared"
-import type { AnyDirWithContext } from "@filen/sdk-rs"
+import { AnyDirWithContext_Tags, type AnyDirWithContext } from "@filen/sdk-rs"
 import { galleryItemKey, type GalleryItemTagged } from "@/components/drivePreview/gallery"
 import useDrivePreviewStore from "@/stores/useDrivePreview.store"
 import { onSocketReconnected } from "@/stores/useSocket.store"
@@ -23,7 +24,7 @@ import {
 	previewNotice,
 	previewToast
 } from "@/components/drivePreview/remoteFileState"
-import { isTrashParent, unwrapFileMeta, unwrapParentUuid, unwrappedFileIntoDriveItem } from "@/lib/sdkUnwrap"
+import { isTrashParent, unwrapDirMeta, unwrapFileMeta, unwrapParentUuid, unwrappedFileIntoDriveItem } from "@/lib/sdkUnwrap"
 import events, { type DriveFileGoneReason } from "@/lib/events"
 import alerts from "@/lib/alerts"
 import prompts from "@/lib/prompts"
@@ -160,19 +161,27 @@ export default function useRemoteRevisions({
 			}
 		}
 
-		// "Is this name free beside the file?" A save onto a taken name would make a new version of that
-		// other file instead.
-		async function nameTaken(name: string): Promise<boolean> {
+		// The names taken beside the file, as nameCollisionKey keys them: a save onto one, whatever its case,
+		// would make a new version of that other file instead (the SDK's findItemInDir matches exact names only).
+		async function takenNames(): Promise<Set<string>> {
 			const parent = await latest.current.resolveParent()
 
-			// No name can be judged free without a directory to look in, and conflictCopyName would try forever.
-			if (parent === null || parent === "sharedInRoot") {
+			// No name can be judged free without a directory to look in.
+			if (parent === null || parent === "sharedInRoot" || parent.tag !== AnyDirWithContext_Tags.Normal) {
 				throw new Error("Missing parent directory")
 			}
 
 			const { authedSdkClient } = await auth.getSdkClients()
+			const { dirs, files } = await authedSdkClient.listDir(parent.inner[0])
+			const taken = new Set<string>()
 
-			return (await authedSdkClient.findItemInDir(parent, name)) !== undefined
+			for (const meta of [...dirs.map(dir => unwrapDirMeta(dir).meta), ...files.map(file => unwrapFileMeta(file).meta)]) {
+				if (meta !== null) {
+					taken.add(nameCollisionKey(meta.name))
+				}
+			}
+
+			return taken
 		}
 
 		// The copy is an upload from the same editor as a save, so it takes the save's slot: two uploads
@@ -186,10 +195,16 @@ export default function useRemoteRevisions({
 
 			try {
 				const { t } = latest.current
+				const taken = await takenNames()
 				const name =
-					keepName && !(await nameTaken(original))
+					keepName && !taken.has(nameCollisionKey(original))
 						? original
-						: await conflictCopyName(original, new Date(), args => t("remote_change_copy_name", args), nameTaken)
+						: await conflictCopyName(
+								original,
+								new Date(),
+								args => t("remote_change_copy_name", args),
+								candidate => Promise.resolve(taken.has(nameCollisionKey(candidate)))
+							)
 				const saved = await latest.current.saveAsNewFile(name)
 
 				if (saved !== null) {

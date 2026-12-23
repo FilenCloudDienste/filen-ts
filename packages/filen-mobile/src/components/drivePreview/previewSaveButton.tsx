@@ -1,7 +1,9 @@
 import Ionicons from "@expo/vector-icons/Ionicons"
+import { useTranslation } from "react-i18next"
 import { useResolveClassNames } from "@/hooks/useResolveClassNames"
 import View, { CrossGlassContainerView } from "@/components/ui/view"
 import { PressableScale } from "@/components/ui/pressables"
+import { cn } from "@filen/shared"
 
 // The floating save button of an editable preview, below the header.
 const PreviewSaveButton = ({
@@ -15,6 +17,7 @@ const PreviewSaveButton = ({
 	top: number | null
 	insetRight: number
 }) => {
+	const { t } = useTranslation()
 	const textPrimary = useResolveClassNames("text-primary")
 
 	return (
@@ -31,8 +34,11 @@ const PreviewSaveButton = ({
 				hitSlop={10}
 				enabled={enabled}
 				rippleColor="transparent"
+				accessibilityRole="button"
+				accessibilityLabel={t("save")}
+				accessibilityState={{ disabled: !enabled }}
 			>
-				<CrossGlassContainerView className="size-11 flex-row items-center justify-center">
+				<CrossGlassContainerView className={cn("size-11 flex-row items-center justify-center", !enabled && "opacity-50")}>
 					<Ionicons
 						name="save-outline"
 						size={20}

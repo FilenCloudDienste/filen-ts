@@ -1,6 +1,8 @@
 import { useEffect, useRef } from "react"
 import { useRecyclingState } from "@shopify/flash-list"
+import { useTranslation } from "react-i18next"
 import { AnyDirWithContext_Tags } from "@filen/sdk-rs"
+import { run } from "@filen/shared"
 import useDrivePreviewStore from "@/stores/useDrivePreview.store"
 import { galleryItemKey, type GalleryItemTagged } from "@/components/drivePreview/gallery"
 import useEditableTarget from "@/components/drivePreview/useEditableTarget"
@@ -10,10 +12,27 @@ import { runWithLoading } from "@/components/ui/fullScreenLoadingModal"
 import transfers from "@/features/transfers/transfers"
 import useIsOnline from "@/hooks/useIsOnline"
 import alerts from "@/lib/alerts"
+import fileCache from "@/lib/fileCache"
 import logger from "@/lib/logger"
 import type { File } from "expo-file-system"
 import type { DriveItemFileExtracted } from "@/types"
 import { recordContentVerdict, verdictFileOf } from "@/lib/previewType"
+
+// The preview reopens on the uploaded file: from these bytes, not a download of them. Best effort, as the save
+// itself is done.
+async function keepUploadedBytes(saved: DriveItemFileExtracted, file: File): Promise<void> {
+	if (!saved.data.decryptedMeta) {
+		return
+	}
+
+	const adopted = await run(async () => await fileCache.adopt({ item: saved, file }))
+
+	if (!adopted.success) {
+		logger.warn("drivePreview", "keeping the saved file's bytes failed", {
+			error: adopted.error
+		})
+	}
+}
 
 /**
  * The save flow of an editable preview (text/code, PDF): writes the editor's content back over its file, asks
@@ -31,6 +50,7 @@ export default function useEditableSave(
 	// The editor saves text: a `.ts` it writes is TypeScript, never re-read to ask whether it is a stream.
 	savesText = false
 ) {
+	const { t } = useTranslation()
 	const isOnline = useIsOnline()
 	const { itemToUse, resolveParent, readOnly, applySaved } = useEditableTarget(item)
 	const [hasEdits, setHasEdits] = useRecyclingState<boolean>(false, [galleryItemKey(item)])
@@ -53,7 +73,14 @@ export default function useEditableSave(
 		// can enter twice. Two concurrent saves share one write target, and a chunk still in flight
 		// from the first lands in the second's file: a PDF still begins with %PDF-, so it passes
 		// validation and a spliced document replaces the user's file.
-		if (savingRef.current || !hasEdits || readOnly || !isOnline) {
+		if (savingRef.current || !hasEdits || readOnly) {
+			return false
+		}
+
+		// Reached from the unsaved-changes prompt, which counts on save() to say why it did not.
+		if (!isOnline) {
+			alerts.error(new Error(t("youre_offline")))
+
 			return false
 		}
 
@@ -85,7 +112,8 @@ export default function useEditableSave(
 	}
 
 	// Uploads the editor's content under `name` beside the file: the file's own name makes a new version
-	// of it, any other a new file.
+	// of it, any other a new file. Null when nothing was uploaded; `saved` is null when what the upload made is
+	// no own file.
 	const uploadEdits = async (name: string, target: DriveItemFileExtracted | null = itemToUse) =>
 		await runWithLoading(async defer => {
 			if (!target?.data.decryptedMeta) {
@@ -112,7 +140,7 @@ export default function useEditableSave(
 				}
 			})
 
-			return await transfers.upload({
+			const uploaded = await transfers.upload({
 				localFileOrDir: savedFile,
 				parent: parent.inner[0],
 				name,
@@ -120,6 +148,21 @@ export default function useEditableSave(
 				created: target.data.decryptedMeta.created != null ? Number(target.data.decryptedMeta.created) : undefined,
 				mime: target.data.decryptedMeta.mime
 			})
+
+			if (!uploaded) {
+				return null
+			}
+
+			const newFile = uploaded.files[0]
+			const newDriveItem = newFile ? unwrappedFileIntoDriveItem(unwrapFileMeta(newFile)) : null
+
+			if (newDriveItem?.type !== "file") {
+				return { saved: null }
+			}
+
+			await keepUploadedBytes(newDriveItem, savedFile)
+
+			return { saved: newDriveItem }
 		})
 
 	// A save makes a new version (a new uuid) of what the editor showed.
@@ -155,17 +198,16 @@ export default function useEditableSave(
 
 		setHasEdits(false)
 
-		const newFile = result.data.files[0]
-		const newDriveItem = newFile ? unwrappedFileIntoDriveItem(unwrapFileMeta(newFile)) : null
+		const { saved } = result.data
 
-		if (newDriveItem?.type !== "file") {
+		if (saved === null) {
 			return { ok: true, saved: null }
 		}
 
-		markSavedText(newDriveItem)
-		applySaved(newDriveItem)
+		markSavedText(saved)
+		applySaved(saved)
 
-		return { ok: true, saved: newDriveItem }
+		return { ok: true, saved }
 	}
 
 	// The unsaved edits written to a new file beside this one, for the remote-change prompts.
@@ -182,17 +224,16 @@ export default function useEditableSave(
 			return null
 		}
 
-		const newFile = result.data?.files[0]
-		const newDriveItem = newFile ? unwrappedFileIntoDriveItem(unwrapFileMeta(newFile)) : null
+		const saved = result.data?.saved ?? null
 
-		if (newDriveItem?.type !== "file") {
+		if (saved === null) {
 			return null
 		}
 
-		markSavedText(newDriveItem)
+		markSavedText(saved)
 		setHasEdits(false)
 
-		return newDriveItem
+		return saved
 	}
 
 	const remote = useRemoteRevisions({ item, itemToUse, resolveParent, hasEdits, savingRef, saveAsNewFile })

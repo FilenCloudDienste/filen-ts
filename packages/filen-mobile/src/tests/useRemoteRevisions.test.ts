@@ -9,11 +9,12 @@ const {
 	alertError,
 	currentItem,
 	setHasUnsavedEdits,
-	findItemInDir,
+	listDir,
 	findFile,
 	unlocked,
 	getFileOptional,
-	info
+	info,
+	copyName
 } = vi.hoisted(() => ({
 	// One bus for the whole file: the preview's module-level state subscribes to it once, at import.
 	emitter: {
@@ -40,11 +41,12 @@ const {
 	alertError: vi.fn(),
 	currentItem: { current: null as unknown },
 	setHasUnsavedEdits: vi.fn(),
-	findItemInDir: vi.fn(),
+	listDir: vi.fn<(dir: unknown) => Promise<{ dirs: unknown[]; files: unknown[] }>>(),
 	findFile: vi.fn<(parentUuid: string, stableUuid: string) => Promise<unknown>>(),
 	unlocked: { current: Promise.resolve() as Promise<void> },
 	getFileOptional: vi.fn<(uuid: string) => Promise<unknown>>(),
-	info: vi.fn<(options: { title: string; message: string }) => Promise<void>>(() => Promise.resolve())
+	info: vi.fn<(options: { title: string; message: string }) => Promise<void>>(() => Promise.resolve()),
+	copyName: { current: null as ((args: { date: string }) => string) | null }
 }))
 
 vi.mock("@/lib/events", () => ({
@@ -60,8 +62,9 @@ vi.mock("@/lib/events", () => ({
 vi.mock("@/lib/prompts", () => ({ default: { confirm3, info } }))
 vi.mock("@/lib/alerts", () => ({ default: { normal: alertNormal, error: alertError } }))
 vi.mock("@/lib/auth", () => ({
-	default: { getSdkClients: () => Promise.resolve({ authedSdkClient: { findItemInDir, getFileOptional } }) }
+	default: { getSdkClients: () => Promise.resolve({ authedSdkClient: { listDir, getFileOptional } }) }
 }))
+vi.mock("@filen/sdk-rs", async () => await import("@/tests/mocks/sdkRs"))
 vi.mock("@/features/drive/queries/useDriveItems.query", () => ({ driveItemsQueryFindFileInNormalParent: findFile }))
 vi.mock("@/lib/unlockedForeground", async () => {
 	const real = await vi.importActual<typeof import("@/lib/unlockedForeground")>("@/lib/unlockedForeground")
@@ -92,10 +95,17 @@ vi.mock("@/lib/sdkUnwrap", () => ({
 	unwrapParentUuid: (parent: string) => (parent === "trash" ? null : parent),
 	isTrashParent: (parent: string) => parent === "trash",
 	unwrapFileMeta: (file: unknown) => file,
+	unwrapDirMeta: (dir: unknown) => dir,
 	unwrappedFileIntoDriveItem: (file: unknown) => ({ type: "file", data: file })
 }))
 vi.mock("@/lib/logger", async () => await import("@/tests/mocks/logger"))
-vi.mock("react-i18next", async () => await import("@/tests/mocks/reactI18next"))
+// Keys, except the copy's name where a test sets one.
+vi.mock("react-i18next", () => ({
+	useTranslation: () => ({
+		t: (key: string, args?: { date: string }) =>
+			key === "remote_change_copy_name" && copyName.current !== null && args !== undefined ? copyName.current(args) : key
+	})
+}))
 vi.mock("@/components/drivePreview/gallery", () => ({
 	galleryItemKey: (item: { data: { data: { uuid: string } } }) => item.data.data.uuid
 }))
@@ -103,6 +113,7 @@ vi.mock("@/stores/useDrivePreview.store", () => ({
 	default: { getState: () => ({ currentItem: currentItem.current, setHasUnsavedEdits }) }
 }))
 
+import { conflictCopyStamp } from "@filen/shared"
 import useRemoteRevisions from "@/components/drivePreview/useRemoteRevisions"
 import { endPreviewNotices, liveConnection, markCovered } from "@/components/drivePreview/remoteFileState"
 import useSocketStore from "@/stores/useSocket.store"
@@ -113,6 +124,14 @@ function file(
 	{ name = "notes.md", parent = "dir", stableUuid = "lineage" }: { name?: string; parent?: string; stableUuid?: string } = {}
 ): never {
 	return { type: "file", data: { uuid, stableUuid, parent, decryptedMeta: { name } } } as never
+}
+
+// A directory of the user's own, as resolveParent answers it.
+const OWN_DIRECTORY = { tag: "Normal", inner: [{ tag: "Dir" }] }
+
+// What a directory listing holds, undecryptable items (no meta) included.
+function listed(name: string | null): unknown {
+	return { meta: name === null ? null : { name } }
 }
 
 // A background (or a dropped connection) and the socket coming back.
@@ -350,11 +369,11 @@ describe("useRemoteRevisions", () => {
 
 	it("uploads a copy in the save's slot, and asks nothing more until it lands", async () => {
 		confirm3.mockResolvedValue("primary")
-		findItemInDir.mockResolvedValue(undefined)
+		listDir.mockResolvedValue({ dirs: [], files: [] })
 
 		const copy = deferred<unknown>()
 		const saveAsNewFile = vi.fn(() => copy.promise)
-		const { savingRef, updated } = mount({ hasEdits: true, parent: {}, saveAsNewFile })
+		const { savingRef, updated } = mount({ hasEdits: true, parent: OWN_DIRECTORY, saveAsNewFile })
 
 		emit("driveFileRevised", { item: file("v2") })
 		await flush()
@@ -384,7 +403,7 @@ describe("useRemoteRevisions", () => {
 		confirm3.mockReturnValue(answer.promise)
 
 		const saveAsNewFile = vi.fn(() => Promise.resolve(null))
-		const { savingRef, updated } = mount({ hasEdits: true, parent: {}, saveAsNewFile })
+		const { savingRef, updated } = mount({ hasEdits: true, parent: OWN_DIRECTORY, saveAsNewFile })
 
 		emit("driveFileRevised", { item: file("v2") })
 
@@ -1013,11 +1032,11 @@ describe("useRemoteRevisions", () => {
 		const answer = deferred<"primary">()
 
 		confirm3.mockReturnValueOnce(answer.promise).mockResolvedValue("cancel")
-		findItemInDir.mockResolvedValue(undefined)
+		listDir.mockResolvedValue({ dirs: [], files: [] })
 
 		const copy = deferred<unknown>()
 		const saveAsNewFile = vi.fn(() => copy.promise)
-		const { savingRef } = mount({ hasEdits: true, parent: {}, saveAsNewFile })
+		const { savingRef } = mount({ hasEdits: true, parent: OWN_DIRECTORY, saveAsNewFile })
 
 		emit("driveFileGone", { uuid: "v1", reason: "trashed" })
 		answer.resolve("primary")
@@ -1038,6 +1057,63 @@ describe("useRemoteRevisions", () => {
 		expect(savingRef.current).toBe(false)
 		// Not left waiting for the next save: checked now.
 		expect(findFile).toHaveBeenCalledTimes(1)
+	})
+
+	describe("the name of a copy", () => {
+		async function saveAsNew(listing: { dirs?: unknown[]; files?: unknown[] }, gone: string): Promise<string[]> {
+			confirm3.mockResolvedValue("primary")
+			listDir.mockResolvedValue({ dirs: listing.dirs ?? [], files: listing.files ?? [] })
+
+			const names: string[] = []
+
+			mount({
+				hasEdits: true,
+				parent: OWN_DIRECTORY,
+				saveAsNewFile: name => {
+					names.push(name)
+
+					return Promise.resolve(null)
+				}
+			})
+
+			emit("driveFileGone", { uuid: "v1", reason: gone })
+			await flush()
+
+			return names
+		}
+
+		it("keeps the file's own name while nothing else holds it", async () => {
+			expect(await saveAsNew({ files: [listed("other.md"), listed(null)], dirs: [listed(null)] }, "trashed")).toEqual(["notes.md"])
+			expect(listDir).toHaveBeenCalledExactlyOnceWith(OWN_DIRECTORY.inner[0])
+		})
+
+		// The server keeps names apart case-insensitively: "notes.md" would become a version of "Notes.md".
+		it.each([["trashed"], ["replaced"]])("never takes the name of a file differing only in case (%s)", async reason => {
+			expect(await saveAsNew({ files: [listed("Notes.md")] }, reason)).toEqual(["remote_change_copy_name"])
+		})
+
+		it("never takes a directory's name", async () => {
+			expect(await saveAsNew({ dirs: [listed("NOTES.md")] }, "trashed")).toEqual(["remote_change_copy_name"])
+		})
+
+		it("tries every candidate against one listing", async () => {
+			copyName.current = args => `notes (${args.date}).md`
+
+			const now = new Date()
+			const stamp = conflictCopyStamp(now)
+
+			vi.useFakeTimers({ now, toFake: ["Date"] })
+
+			try {
+				const names = await saveAsNew({ files: [listed("Notes.md"), listed(`NOTES (${stamp}).md`)] }, "trashed")
+
+				expect(names).toEqual([`notes (${stamp} 2).md`])
+				expect(listDir).toHaveBeenCalledTimes(1)
+			} finally {
+				vi.useRealTimers()
+				copyName.current = null
+			}
+		})
 	})
 
 	describe("what is known of a file outlives its editors", () => {

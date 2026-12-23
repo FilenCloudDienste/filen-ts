@@ -408,6 +408,59 @@ export class FileCache extends DiskCache {
 		})
 	}
 
+	// Takes over a local file holding exactly the bytes of `item` (one just uploaded) as its entry, so opening it
+	// downloads nothing. Moves `file` away; throws with the entry dropped, or untouched on a size mismatch.
+	public async adopt({ item, file: source }: { item: DriveItemFileExtracted; file: FileSystem.File }): Promise<void> {
+		const cacheItem: CacheItem = { type: "drive", data: item }
+
+		await runOrThrow(async defer => {
+			await this.clearBarrier.enter()
+
+			defer(() => {
+				this.clearBarrier.leave()
+			})
+
+			defer(await this.keyMutexes.acquire(cacheItemId(cacheItem)))
+
+			if (!source.exists || BigInt(source.size) !== item.data.size) {
+				throw new Error("File does not hold the bytes of the item")
+			}
+
+			this.noteWrite()
+
+			defer(() => {
+				this.noteWrite()
+			})
+
+			const { file, metadata: metadataFile, parentDirectory } = this.getFiles(cacheItem)
+
+			try {
+				// A file object of its own: move() points the moved one at its destination, and the caller may
+				// still delete `source`.
+				await new FileSystem.File(source.uri).move(file, {
+					overwrite: true
+				})
+
+				atomicWrite(
+					metadataFile,
+					serialize({
+						type: "drive",
+						data: item,
+						cachedAt: Date.now()
+					} satisfies Metadata)
+				)
+			} catch (e) {
+				if (parentDirectory.exists) {
+					parentDirectory.delete()
+				}
+
+				throw e
+			}
+
+			this.scheduleGc()
+		})
+	}
+
 	public async remove(item: CacheItem): Promise<void> {
 		if (item.type === "drive" && !isFileItem(item.data)) {
 			throw new Error("Item must be a file or shared file")

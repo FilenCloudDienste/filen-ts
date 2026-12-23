@@ -47,7 +47,7 @@ vi.mock("@/features/offline/offline", () => ({
 
 import { serialize, deserialize } from "@/lib/serializer"
 import { fs, File, Directory } from "@/tests/mocks/expoFileSystem"
-import { type DriveItem, type CacheItem } from "@/types"
+import { type DriveItem, type DriveItemFileExtracted, type CacheItem } from "@/types"
 import auth from "@/lib/auth"
 import logger from "@/lib/logger"
 import { wrapAbortSignalForSdk } from "@/lib/signals"
@@ -1017,6 +1017,123 @@ describe("FileCache", () => {
 
 			expect(meta.type).toBe("drive")
 			expect((meta as Extract<Metadata, { type: "drive" }>).data.type).toBe("sharedRootFile")
+		})
+	})
+
+	describe("adopt", () => {
+		const TMP = "file:///tmp/saved.txt"
+
+		function savedFile(bytes: Uint8Array): File {
+			fs.set(TMP, bytes)
+
+			return new File(TMP)
+		}
+
+		function uploadedItem(uuid: string, name: string, size: bigint): DriveItemFileExtracted {
+			return makeFileItem(uuid, name, size) as DriveItemFileExtracted
+		}
+
+		function noDownload() {
+			const downloadFileToPath = vi.fn().mockRejectedValue(new Error("must not download"))
+
+			vi.mocked(auth.getSdkClients).mockResolvedValue({ authedSdkClient: { downloadFileToPath } } as never)
+
+			return downloadFileToPath
+		}
+
+		it("serves the adopted bytes without a download", async () => {
+			const cache = await createFileCache()
+			const item = uploadedItem("adopt-uuid", "notes.txt", 3n)
+			const downloadFileToPath = noDownload()
+
+			await cache.adopt({ item, file: savedFile(new Uint8Array([1, 2, 3])) as never })
+
+			expect(await cache.has(wrapDrive(item))).toBe(true)
+
+			const { file, source } = await cache.getWithSource({ item: wrapDrive(item) })
+
+			expect(source).toBe("fileCache")
+			expect(file.uri).toBe(`${BASE_DIR}/adopt-uuid/adopt-uuid.txt`)
+			expect(fs.get(file.uri)).toEqual(new Uint8Array([1, 2, 3]))
+			expect(downloadFileToPath).not.toHaveBeenCalled()
+		})
+
+		// File.move() points the moved object at its destination: a caller deleting its own file must not hit the entry.
+		it("leaves the caller's file object on the path it was moved from", async () => {
+			const cache = await createFileCache()
+			const file = savedFile(new Uint8Array([1, 2, 3]))
+
+			await cache.adopt({ item: uploadedItem("ref-uuid", "notes.txt", 3n), file: file as never })
+
+			expect(file.uri).toBe(TMP)
+			expect(file.exists).toBe(false)
+		})
+
+		it("adopts an empty file", async () => {
+			const cache = await createFileCache()
+			const item = uploadedItem("empty-uuid", "notes.txt", 0n)
+
+			noDownload()
+
+			await cache.adopt({ item, file: savedFile(new Uint8Array([])) as never })
+
+			expect((await cache.getWithSource({ item: wrapDrive(item) })).source).toBe("fileCache")
+		})
+
+		it("replaces what the entry held", async () => {
+			const cache = await createFileCache()
+			const item = uploadedItem("again-uuid", "notes.txt", 2n)
+
+			writeFile("again-uuid", "notes.txt", new Uint8Array([9, 9, 9]))
+
+			await cache.adopt({ item, file: savedFile(new Uint8Array([1, 2])) as never })
+
+			expect(fs.get(`${BASE_DIR}/again-uuid/again-uuid.txt`)).toEqual(new Uint8Array([1, 2]))
+		})
+
+		it("refuses a file of another size and touches nothing", async () => {
+			const cache = await createFileCache()
+			const item = uploadedItem("size-uuid", "notes.txt", 4n)
+
+			await expect(cache.adopt({ item, file: savedFile(new Uint8Array([1, 2, 3])) as never })).rejects.toThrow()
+
+			expect(fs.has(`${BASE_DIR}/size-uuid`)).toBe(false)
+			expect(fs.has(TMP)).toBe(true)
+		})
+
+		it("leaves no entry behind when the move fails", async () => {
+			const cache = await createFileCache()
+			const item = uploadedItem("fail-uuid", "notes.txt", 3n)
+			const move = vi.spyOn(File.prototype, "move").mockRejectedValueOnce(new Error("no space"))
+
+			try {
+				await expect(cache.adopt({ item, file: savedFile(new Uint8Array([1, 2, 3])) as never })).rejects.toThrow("no space")
+			} finally {
+				move.mockRestore()
+			}
+
+			expect(fs.has(`${BASE_DIR}/fail-uuid`)).toBe(false)
+		})
+
+		it("waits for a clear and lands whole after it", async () => {
+			const cache = await createFileCache()
+			const item = uploadedItem("clear-uuid", "notes.txt", 3n)
+			const clearing = cache.clear()
+			const adopting = cache.adopt({ item, file: savedFile(new Uint8Array([1, 2, 3])) as never })
+
+			await Promise.all([clearing, adopting])
+
+			expect(await cache.has(wrapDrive(item))).toBe(true)
+		})
+
+		it("a gc keeps the adopted entry", async () => {
+			const cache = await createFileCache()
+			const item = uploadedItem("gc-uuid", "notes.txt", 3n)
+
+			await cache.adopt({ item, file: savedFile(new Uint8Array([1, 2, 3])) as never })
+			await cache.gc()
+
+			expect(await cache.has(wrapDrive(item))).toBe(true)
 		})
 	})
 
