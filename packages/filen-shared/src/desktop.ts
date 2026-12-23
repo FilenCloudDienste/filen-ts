@@ -35,8 +35,9 @@ export interface WindowState {
 }
 
 // The stored session. "unreadable": one is stored but cannot be read now (locked keychain, changed desktop
-// environment, a key that is gone); that is not a sign-out, so the caller must not clear anything.
-export type DesktopSessionRead = { status: "absent" } | { status: "present"; blob: string } | { status: "unreadable" }
+// environment, a key that is gone); that is not a sign-out, so the caller must not clear anything. `revoked`: the server
+// rejected the stored session and no page has heard of it yet.
+export type DesktopSessionRead = { status: "absent"; revoked?: true } | { status: "present"; blob: string } | { status: "unreadable" }
 
 // The SDK session kept by the shell in the OS keychain-backed vault instead of web storage. `blob` is the session as
 // the web's envelope JSON (bigint-safe); the shell checks its shape and never reads the keys.
@@ -152,8 +153,14 @@ export interface DesktopThirdPartyNotices {
 }
 
 // What a clicked notification opens.
-// `openInAppAttention`: an open-in-app problem, shown in the Needs attention group.
-export type DesktopNotificationTarget = { kind: "chat"; chat: string } | { kind: "contactRequests" } | { kind: "openInAppAttention" }
+// `openInAppAttention`: an open-in-app problem, shown in the Needs attention group. `mounts`: a role that failed, on its
+// own page. `sync`: the sync pairs.
+export type DesktopNotificationTarget =
+	| { kind: "chat"; chat: string }
+	| { kind: "contactRequests" }
+	| { kind: "openInAppAttention" }
+	| { kind: "mounts"; role: DesktopMountsRole }
+	| { kind: "sync" }
 
 // What the page shows of the updater (Settings > Desktop, the toast).
 export interface DesktopUpdateState {
@@ -333,7 +340,8 @@ export type DesktopAssistantEvent =
 	// Shards have to be hashed before the model can load.
 	| { kind: "verifying" }
 	| { kind: "update"; id: number; update: DesktopAssistantUpdate }
-	// The engine's process ended (a crash, or a stop): whatever it held is gone.
+	// The engine's process ended (a crash, or a stop): whatever it held is gone. Not sent for an end a load handles:
+	// that load's answer tells it.
 	| { kind: "exited" }
 
 export interface DesktopAssistant {
@@ -1113,6 +1121,17 @@ export interface DesktopVfsTuning {
 	dirCacheSeconds: number
 }
 
+// The cache every mount and server shares. `usedBytes` and `freeBytes` are null while unmeasured (refreshCacheUsage).
+// `parkedUploads`: files not uploaded yet when the last role that uploads them (a read-only one and restic do not) went or
+// failed; they upload once such a role runs again, and count as neither pending nor errored until then.
+export interface DesktopMountsCache {
+	usedBytes: number | null
+	freeBytes: number | null
+	pendingUploads: number
+	erroredFiles: number
+	parkedUploads?: number
+}
+
 export interface DesktopMountsOverview {
 	host: DesktopSyncHostState
 	// false: this build has no usable rclone, so nothing can be mounted or served (enabled roles report
@@ -1127,7 +1146,7 @@ export interface DesktopMountsOverview {
 	serves: DesktopServe[]
 	// The protocols this platform offers.
 	protocols: DesktopServeProtocol[]
-	cache: { usedBytes: number; freeBytes: number; pendingUploads: number; erroredFiles: number }
+	cache: DesktopMountsCache
 	tuning: DesktopVfsTuning
 	notices: DesktopMountsNotice[]
 }
@@ -1206,6 +1225,8 @@ export interface DesktopMounts {
 	chooseMountPoint(): Promise<DesktopMountPointChoice>
 	// The letters free now; empty off Windows.
 	driveLetters(): Promise<DesktopMountsResult<string[]>>
+	// Switching off the last role that uploads while uploads are not finished asks the user first (setServe too); "Wait"
+	// changes nothing and answers ok.
 	setDrive(patch: DesktopDrivePatch): Promise<DesktopMountsResult<null>>
 	listenAddresses(): Promise<DesktopListenAddress[]>
 	setServe(protocol: DesktopServeProtocol, patch: DesktopServePatch): Promise<DesktopMountsResult<null>>
@@ -1218,6 +1239,9 @@ export interface DesktopMounts {
 	regenerateCredentials(protocol: DesktopCredentialProtocol): Promise<DesktopMountsResult<null>>
 	// Applies to every mount and server; running ones restart.
 	setTuning(tuning: DesktopVfsTuning): Promise<DesktopMountsResult<null>>
+	// A page that shows the cache's size opened or its window gained focus: measures it again, at most once a minute. The
+	// size arrives with the overview.
+	refreshCacheUsage(): void
 	// Refused as `uploadsPending` while uploads are not finished; running roles stop for it and start again.
 	clearCache(): Promise<DesktopMountsResult<null>>
 	// Windows: installs the bundled WinFsp (asks for administrator rights); refused as `fuseMissing` where the app
@@ -1226,7 +1250,7 @@ export interface DesktopMounts {
 	// Opens the mounted drive.
 	revealDrive(): Promise<DesktopMountsResult<null>>
 	// Before signing out: true to go on. With uploads from the drive pending, the shell asks the user to wait or to
-	// sign out anyway (the uploads then finish when this user signs in again).
+	// sign out anyway (the uploads then finish when this user signs in again); the same for parked ones.
 	confirmSignOut(): Promise<boolean>
 	dismissNotice(notice: DesktopMountsNotice): Promise<void>
 	// Starts the native host again after it failed.
@@ -1269,7 +1293,7 @@ export interface DesktopFileProviderState {
 	rootHeld?: boolean
 	// Windows: why Filen in File Explorer does not run: `extensionMissing` while the helper is not in the install (always,
 	// and enabling is refused), else, while switched on, the code of the last try in this run to register or list the
-	// root that failed (an elevated run's but, which `elevated` tells). Absent once a register went or it is off.
+	// root that failed (an elevated run's but, which `elevated` tells). Absent once a register went, the helper serves the registered root again or it is off.
 	failure?: DesktopFileProviderErrorCode
 }
 

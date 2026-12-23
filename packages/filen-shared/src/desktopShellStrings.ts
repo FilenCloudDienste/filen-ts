@@ -167,7 +167,7 @@ export const DESKTOP_SHELL_STRINGS = {
 	shellExplorerGone: "Filen cannot find this item in your drive. It may have been moved or deleted.",
 	/** Dialog (Windows) after "Share / create public link" on the Filen directory itself. */
 	shellExplorerRoot: "The Filen directory itself has no public link or versions.",
-	/** Dialog title when signing out while the network drive still uploads. */
+	/** Dialog title when signing out, or turning off the network drive or a server, while the drive still uploads. */
 	shellSignOutUploadingTitle: "The network drive is still uploading",
 	/** Dialog body when signing out while one file still uploads from the network drive. */
 	shellSignOutUploadingDetail_one:
@@ -175,6 +175,25 @@ export const DESKTOP_SHELL_STRINGS = {
 	/** Dialog body when signing out while several files still upload from the network drive. */
 	shellSignOutUploadingDetail_other:
 		"{{count}} files are not uploaded yet. If you sign out now, they finish uploading when you sign in again.",
+	/** Dialog title when signing out while files from the network drive still wait to upload but nothing uploads them: the
+	 * drive and the servers are off or read-only. */
+	shellSignOutParkedTitle: "Files from the network drive are not uploaded yet",
+	/** Dialog body under shellSignOutParkedTitle for one file. */
+	shellSignOutParkedDetail_one:
+		"{{count}} file is not uploaded yet. If you sign out now, it stays on this device and uploads when you sign in again and turn on the network drive or a server that is not read-only.",
+	/** Dialog body under shellSignOutParkedTitle for several files. */
+	shellSignOutParkedDetail_other:
+		"{{count}} files are not uploaded yet. If you sign out now, they stay on this device and upload when you sign in again and turn on the network drive or a server that is not read-only.",
+	/** Dialog body under shellSignOutUploadingTitle when turning off the network drive, or the server that uploads, while one file
+	 * still uploads. */
+	shellTurnOffUploadingDetail_one:
+		"{{count}} file is not uploaded yet. If you turn this off now, it stays on this device and uploads when the network drive or a server that is not read-only is on again.",
+	/** Dialog body under shellSignOutUploadingTitle when turning off the network drive, or the server that uploads, while several
+	 * files still upload. */
+	shellTurnOffUploadingDetail_other:
+		"{{count}} files are not uploaded yet. If you turn this off now, they stay on this device and upload when the network drive or a server that is not read-only is on again.",
+	/** Dialog button that turns off the network drive or the server anyway; shellWait keeps it on. */
+	shellTurnOffAnyway: "Turn off anyway",
 	/** Dialog title (Windows) when signing out while Filen in File Explorer still has changes to upload. */
 	shellSignOutCloudFilesTitle: "Filen in File Explorer is still uploading",
 	/** Dialog body (Windows) when one change in the Filen directory is not uploaded yet. A sign-out keeps it beside the
@@ -306,6 +325,14 @@ export const DESKTOP_SHELL_STRINGS = {
 	shellOpenInAppUnsavedDirectory: "Filen unsaved edits",
 	/** Notification after a sign-out moved edits not saved to Filen to shellOpenInAppUnsavedDirectory in Downloads. */
 	shellOpenInAppMovedToDownloads: "Edited files that weren't saved to Filen were moved to Filen unsaved edits in your Downloads.",
+	/** Notification after a sign-out when one edited file not saved to Filen could not be moved to
+	 * shellOpenInAppUnsavedDirectory, usually because the app it was opened in still has it open. */
+	shellOpenInAppKept_one:
+		"{{count}} edited file that wasn't saved to Filen could not be moved and is still on this device. Close the app that has it open.",
+	/** Notification after a sign-out when several edited files not saved to Filen could not be moved to
+	 * shellOpenInAppUnsavedDirectory, usually because the apps they were opened in still have them open. */
+	shellOpenInAppKept_other:
+		"{{count}} edited files that weren't saved to Filen could not be moved and are still on this device. Close the apps that have them open.",
 	/** Dialog title before a file that can run programs (an app, a script, an installer) is opened from Filen. */
 	shellOpenInAppExecutableTitle: "Open {{name}}?",
 	/** Dialog body under shellOpenInAppExecutableTitle. */

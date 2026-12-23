@@ -291,6 +291,12 @@ export const mounts = {
 	cachePending_one: "{{count}} file still has to reach the cloud. Keep Filen open until it does.",
 	/** Cache — uploads waiting, many */
 	cachePending_other: "{{count}} files still have to reach the cloud. Keep Filen open until they do.",
+	/** Cache — files left waiting because the network drive and the servers are off or read-only, one */
+	cacheParked_one:
+		"{{count}} file uploads when the drive or a server that isn't read-only is on again. Until then it's only on this device.",
+	/** Cache — files left waiting because the network drive and the servers are off or read-only, many */
+	cacheParked_other:
+		"{{count}} files upload when the drive or a server that isn't read-only is on again. Until then they're only on this device.",
 	/** Cache — failed uploads row */
 	cacheErroredLabel: "Failed uploads",
 	/** Cache — failed uploads, one */
@@ -484,6 +490,8 @@ export const mounts = {
 		"Clients using the current keys must sign in with these. The access key ID is 16 to 128 letters and digits.",
 	/** Custom credentials dialog — hint under the secret */
 	credentialsCustomHint: 'At least 12 characters, not easy to guess, without ":" or ",".',
+	/** Custom credentials dialog — hint under the secret access key, S3 */
+	credentialsCustomHintS3: "16 to 128 characters: letters, digits and + / = _ -. Not easy to guess.",
 	/** Custom credentials dialog — save button */
 	credentialsCustomSave: "Save",
 	/** Toast — custom credentials saved */
@@ -521,7 +529,8 @@ export const mounts = {
 	/** Error — the chosen mount point is no longer valid */
 	errorMountPointExpired: "That choice has expired. Choose the mount point again.",
 	/** Error — credentials that can't be used */
-	errorCredentialsInvalid: 'These credentials can\'t be used. Avoid ":" and ","; an S3 access key ID is 16 to 128 letters and digits.',
+	errorCredentialsInvalid:
+		'These credentials can\'t be used. Avoid ":" and ",". An S3 access key ID is 16 to 128 letters and digits; its secret key is 16 to 128 letters, digits and + / = _ -.',
 	/** Error — credentials that are too weak */
 	errorCredentialsWeak: "That password is too easy to guess. Use at least 12 characters and avoid the user name.",
 	/** Error — a server without sign-in needs the user's word */

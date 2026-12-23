@@ -1,15 +1,22 @@
 import { existsSync } from "node:fs"
-import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises"
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import type { DesktopFuseStatus, DesktopMountsErrorCode, DesktopSyncHostState } from "@filen/shared/desktop"
+import type {
+	DesktopFuseStatus,
+	DesktopMountsErrorCode,
+	DesktopMountsRole,
+	DesktopServeProtocol,
+	DesktopSyncHostState
+} from "@filen/shared/desktop"
 import { CHANNELS, mountsChannel, type MountsCall } from "../shared/channels.ts"
-import type { MountsOp, NativeMountsStatus, NativeOpArgs } from "../shared/nativeProtocol.ts"
-import { createCredentialStore } from "../main/mounts/credentials.ts"
+import type { MountsOp, NativeMountsDesired, NativeMountsStatus, NativeOpArgs } from "../shared/nativeProtocol.ts"
+import { createCredentialStore, type CredentialStore } from "../main/mounts/credentials.ts"
 import { registerMountsIpc } from "../main/mounts/ipc.ts"
-import { createMountsService, type MountsServiceDeps } from "../main/mounts/service.ts"
-import { loadMountsStore, type MountsConfig, DEFAULT_MOUNTS } from "../main/mounts/store.ts"
+import { CACHE_MEASURE_INTERVAL_MS, createMountsService, type MountsServiceDeps } from "../main/mounts/service.ts"
+import { codedError } from "../main/atomicFile.ts"
+import { defaultServe, loadMountsStore, type MountsConfig, DEFAULT_MOUNTS } from "../main/mounts/store.ts"
 import type { IpcEvent } from "../main/pages.ts"
 import { fakeIpc } from "./ipcFakes.ts"
 import { createRootTokens, ROOT_TOKEN_TTL_MS } from "../main/sync/localRoot.ts"
@@ -55,6 +62,10 @@ async function setup(
 		binary?: boolean
 		confirm?: boolean
 		confirmOpenCopies?: boolean
+		// The answer to switching the last role off with uploads waiting.
+		confirmLastRoleOff?: boolean
+		// What a server's credentials are asked with, instead of the store's own.
+		ensure?: CredentialStore["ensure"]
 		confirmFileProvider?: () => Promise<boolean>
 		install?: MountsServiceDeps["fuse"]["install"]
 		legacy?: MountsServiceDeps["legacy"]
@@ -63,7 +74,7 @@ async function setup(
 	} = {}
 ) {
 	let clock = 1_000
-	const host: DesktopSyncHostState = { state: "running" }
+	const host: { state: DesktopSyncHostState } = { state: { state: "running" } }
 	const store = await loadMountsStore(
 		memoryFile(options.config === undefined ? null : Buffer.from(JSON.stringify(options.config))),
 		vi.fn()
@@ -94,13 +105,16 @@ async function setup(
 		ensure: vi.fn(),
 		retry: vi.fn(),
 		user: () => Promise.resolve({ userId: "1", rootUuid: "3f2b8c1e-6a4d-4e2f-9b7a-1c5d8e9f0a2b" }),
-		state: () => host
+		state: () => host.state
 	}
 	const tokens = createRootTokens(() => clock)
-	const credentials = createCredentialStore(memoryFile(), () => Promise.resolve(fakeCipher()), vi.fn())
+	const stored = createCredentialStore(memoryFile(), () => Promise.resolve(fakeCipher()), vi.fn())
+	const credentials: CredentialStore = { ...stored, ensure: options.ensure ?? stored.ensure }
 	const clipboard = { writeText: vi.fn() }
 	const confirmSignOut = vi.fn(() => Promise.resolve(options.confirm ?? true))
 	const confirmOpenCopies = vi.fn(() => Promise.resolve(options.confirmOpenCopies ?? true))
+	const confirmLastRoleOff = vi.fn(() => Promise.resolve(options.confirmLastRoleOff ?? true))
+	const confirmParkedSignOut = vi.fn(() => Promise.resolve(options.confirm ?? true))
 	const mountsDir = path.join(directory, "mounts", "1")
 	const fuse: { status: DesktopFuseStatus } = { status: { state: "missing", installable: options.install !== undefined } }
 	const log = { info: vi.fn(), warn: vi.fn() }
@@ -112,6 +126,7 @@ async function setup(
 			regenerated: options.regenerated ?? false
 		})
 	)
+	const statusChanged = vi.fn()
 	const service = createMountsService({
 		supervisor,
 		platform: options.platform ?? "linux",
@@ -144,12 +159,14 @@ async function setup(
 				}),
 			confirmSignOut,
 			confirmOpenCopies,
+			confirmLastRoleOff,
+			confirmParkedSignOut,
 			...(options.confirmFileProvider === undefined ? {} : { confirmFileProviderSignOut: options.confirmFileProvider })
 		},
 		shell: { openPath: vi.fn(() => Promise.resolve("")) },
 		clipboard,
 		legacy: options.legacy ?? { prepare: () => Promise.resolve(), drain: () => Promise.resolve() },
-		statusChanged: vi.fn(),
+		statusChanged,
 		now: () => clock,
 		log
 	})
@@ -173,6 +190,9 @@ async function setup(
 
 	return {
 		service,
+		answers,
+		host,
+		statusChanged,
 		store,
 		tokens,
 		callMounts,
@@ -180,6 +200,8 @@ async function setup(
 		clipboard,
 		confirmSignOut,
 		confirmOpenCopies,
+		confirmLastRoleOff,
+		confirmParkedSignOut,
 		credentials,
 		fuse,
 		sent,
@@ -321,9 +343,20 @@ describe("registerMountsIpc", () => {
 		expect(
 			await invoke("setCredentials", "webdav", { kind: "s3", accessKeyId: "AKIA0123456789ABCDEF", secretAccessKey: "a".repeat(40) })
 		).toEqual({ ok: false, error: { code: "credentialsInvalid" } })
-		await expect(invoke("setCredentials", "webdav", { kind: "basic", user: "bob", password: "with:colon-in-it" })).rejects.toThrow(
-			"invalid mounts payload"
-		)
+
+		const invalid = [
+			["webdav", { kind: "basic", user: "bob", password: "with:colon-in-it" }],
+			["webdav", { kind: "basic", user: "bob", password: "x".repeat(300) }],
+			["s3", { kind: "s3", accessKeyId: "filen", secretAccessKey: "0123456789abcdefghij" }],
+			["s3", { kind: "s3", accessKeyId: "AKIA0123456789ABCDEF", secretAccessKey: "short-strong1" }]
+		] as const
+
+		for (const [protocol, pair] of invalid) {
+			expect(await invoke("setCredentials", protocol, pair)).toEqual({ ok: false, error: { code: "credentialsInvalid" } })
+		}
+
+		expect(await credentials.get("webdav")).toBeNull()
+		await expect(invoke("setCredentials", "webdav", { kind: "basic", user: "bob" })).rejects.toThrow("invalid mounts payload")
 
 		const strong = { kind: "basic", user: "bob", password: "correct horse battery staple" } as const
 
@@ -418,7 +451,7 @@ describe("registerMountsIpc", () => {
 				host: LAN,
 				port: 1900,
 				auth: await credentials.get("webdav"),
-				tls: { cert: "/tls/webdav.crt", key: "/tls/webdav.key" },
+				tls: { cert: "/tls/webdav.crt", key: "/tls/webdav.key", fingerprint: "AA:BB" },
 				readOnly: false
 			}
 		])
@@ -509,6 +542,100 @@ describe("registerMountsIpc", () => {
 		})
 	})
 
+	it("a server left out of the apply is an error, until an apply takes it in", async () => {
+		const locked = { value: true }
+		const ftp = { kind: "basic", user: "filen", password: "correct horse battery staple" } as const
+		const context = await setup({
+			config: {
+				...DEFAULT_MOUNTS,
+				serves: { webdav: { ...defaultServe("webdav"), enabled: true }, ftp: { ...defaultServe("ftp"), enabled: true } }
+			},
+			ensure: protocol =>
+				protocol === "webdav" && locked.value ? Promise.reject(codedError("credentialsUnreadable")) : Promise.resolve(ftp),
+			answers: {
+				mountsApply: ({ desired }) => ({
+					roles: desired.serves.map(({ protocol }) => ({ role: protocol, state: "running", error: null })),
+					uploads: { pending: 0, errored: 0 }
+				})
+			}
+		})
+		const serve = async (protocol: string) => (await context.service.overview()).serves.find(entry => entry.protocol === protocol)
+
+		await vi.waitFor(async () => {
+			expect(await serve("ftp")).toMatchObject({ state: "running", error: null })
+		})
+		expect(await serve("webdav")).toMatchObject({
+			enabled: true,
+			state: "error",
+			error: { code: "unknown", message: "credentialsUnreadable" }
+		})
+
+		locked.value = false
+		expect(await context.invoke("setServe", "ftp", { readOnly: true })).toEqual({ ok: true, value: null })
+		await vi.waitFor(async () => {
+			expect(await serve("webdav")).toMatchObject({ state: "running", error: null })
+		})
+
+		locked.value = true
+		expect(await context.invoke("setServe", "ftp", { readOnly: false })).toEqual({ ok: true, value: null })
+		await vi.waitFor(async () => {
+			expect(await serve("webdav")).toMatchObject({ state: "error" })
+		})
+		expect(await context.invoke("setServe", "webdav", { enabled: false })).toEqual({ ok: true, value: null })
+		expect(await serve("webdav")).toMatchObject({ enabled: false, state: "off", error: null })
+	})
+
+	it("a switch flipped while the host has failed reaches the tray, which reads the config then", async () => {
+		const context = await setup()
+
+		await withDriveMounted(context)
+		context.host.state = { state: "failed", reason: "crashLoop" }
+		context.service.hostChanged(context.host.state)
+		context.statusChanged.mockClear()
+		await context.invoke("setDrive", { enabled: false })
+		expect(context.statusChanged).toHaveBeenCalledExactlyOnceWith([])
+	})
+
+	it("a role switched off after an error starts without it", async () => {
+		const locked = { value: true }
+		const context = await setup({
+			config: { ...DEFAULT_MOUNTS, serves: { webdav: { ...defaultServe("webdav"), enabled: true } } },
+			ensure: () =>
+				locked.value
+					? Promise.reject(codedError("credentialsUnreadable"))
+					: Promise.resolve({ kind: "basic", user: "filen", password: "correct horse battery staple" }),
+			answers: { mountsApply: () => ({ roles: [], uploads: null }) }
+		})
+		const webdav = async () => (await context.service.overview()).serves.find(entry => entry.protocol === "webdav")
+
+		await vi.waitFor(async () => {
+			expect(await webdav()).toMatchObject({ state: "error" })
+		})
+		await context.settled()
+		await context.invoke("setServe", "webdav", { enabled: false })
+		await idle()
+		locked.value = false
+		await context.invoke("setServe", "webdav", { enabled: true })
+		// Before the queued apply has made its directories.
+		expect(await webdav()).toMatchObject({ enabled: true, state: "starting", error: null })
+	})
+
+	it("an apply that fails before the host is told is an error of every role", async () => {
+		const context = await setup()
+
+		// The state directory cannot be made below a file.
+		await mkdir(path.dirname(context.mountsDir), { recursive: true })
+		await writeFile(context.mountsDir, "")
+		expect(await context.invoke("setDrive", { enabled: true, mountPointId: context.tokens.issue(await mountPoint()) })).toEqual({
+			ok: true,
+			value: null
+		})
+		await vi.waitFor(async () => {
+			expect((await context.service.overview()).drive).toMatchObject({ state: "error", error: { code: "unknown" } })
+		})
+		expect(context.ops()).toEqual([])
+	})
+
 	it("stats stream only while a page listens and a role runs", async () => {
 		const context = await setup()
 
@@ -559,6 +686,464 @@ describe("registerMountsIpc", () => {
 		await invoke("dismissNotice", "addressInvalid")
 		expect(store.get().notices).toEqual(["credentialsRegenerated"])
 		await expect(invoke("dismissNotice", "dlna")).rejects.toThrow("invalid mounts payload")
+	})
+})
+
+describe("the cache's size", () => {
+	it("is unknown until a page that shows it asks, then measured at most once a minute", async () => {
+		const used = { value: 0 }
+		const context = await setup({ answers: { cacheUsage: () => ({ usedBytes: used.value, freeBytes: 20 }) } })
+		const cache = async () => (await context.service.overview()).cache
+
+		context.subscribe({ overview: true, stats: false })
+		await idle()
+		expect(context.ops()).toEqual([])
+		expect(await cache()).toEqual({ usedBytes: null, freeBytes: null, pendingUploads: 0, erroredFiles: 0 })
+
+		await context.invoke("refreshCacheUsage")
+		await context.invoke("refreshCacheUsage")
+		await context.settled()
+		expect(context.ops()).toEqual(["cacheUsage"])
+		expect(await cache()).toMatchObject({ usedBytes: 0, freeBytes: 20 })
+
+		used.value = 40
+		await context.invoke("refreshCacheUsage")
+		await context.settled()
+		expect(context.ops()).toEqual(["cacheUsage"])
+
+		context.advance(CACHE_MEASURE_INTERVAL_MS)
+		await context.invoke("refreshCacheUsage")
+		await context.settled()
+		expect(await cache()).toMatchObject({ usedBytes: 40, freeBytes: 20 })
+	})
+
+	it("keeps the last value when a measurement fails", async () => {
+		const answer: { value: unknown } = { value: { usedBytes: 10, freeBytes: 20 } }
+		const context = await setup({ answers: { cacheUsage: () => answer.value } })
+
+		await context.invoke("refreshCacheUsage")
+		await context.settled()
+		answer.value = new Refusal("timeout")
+		context.advance(CACHE_MEASURE_INTERVAL_MS)
+		await context.invoke("refreshCacheUsage")
+		await context.settled()
+		expect(context.ops()).toEqual(["cacheUsage", "cacheUsage"])
+		expect((await context.service.overview()).cache).toMatchObject({ usedBytes: 10, freeBytes: 20 })
+	})
+
+	it("is measured again after a clear, whatever a walk from before it says", async () => {
+		const context = await setup()
+		const walks: ((usedBytes: number) => void)[] = []
+		const call = context.callMounts.getMockImplementation()
+
+		context.callMounts.mockImplementation((op, args) =>
+			op === "cacheUsage"
+				? new Promise(resolve => {
+						walks.push(usedBytes => {
+							resolve({ ok: true, value: { usedBytes, freeBytes: 20 } })
+						})
+					})
+				: (call?.(op, args) ?? Promise.reject(new Error("no answers")))
+		)
+
+		await context.invoke("refreshCacheUsage")
+		// One walk at a time, however long it takes.
+		context.advance(CACHE_MEASURE_INTERVAL_MS)
+		await context.invoke("refreshCacheUsage")
+		expect(walks).toHaveLength(1)
+
+		expect(await context.invoke("clearCache")).toEqual({ ok: true, value: null })
+		expect(walks).toHaveLength(2)
+		walks[1]?.(1)
+		await context.settled()
+		walks[0]?.(5000)
+		await context.settled()
+		expect((await context.service.overview()).cache.usedBytes).toBe(1)
+	})
+})
+
+describe("switching the last role off with uploads waiting", () => {
+	const uploading = (pending: number, errored = 0): Answers => {
+		const uploads = { pending, errored }
+
+		return {
+			mountsStatus: () => ({ ...DRIVE_RUNNING, uploads }),
+			mountsApply: ({ desired }) =>
+				desired.drive === null && desired.serves.length === 0 ? { roles: [], uploads: null } : { ...DRIVE_RUNNING, uploads }
+		}
+	}
+	const lastApply = (context: Awaited<ReturnType<typeof setup>>) =>
+		(context.argsOf("mountsApply") as NativeOpArgs<"mountsApply">[]).at(-1)?.desired
+
+	it("asks, and changes nothing when the user waits", async () => {
+		const context = await setup({ confirmLastRoleOff: false, answers: uploading(40, 2) })
+
+		await withDriveMounted(context)
+		expect(await context.invoke("setDrive", { enabled: false })).toEqual({ ok: true, value: null })
+		expect(context.confirmLastRoleOff).toHaveBeenCalledExactlyOnceWith(42)
+		expect(context.store.get().drive.enabled).toBe(true)
+		await context.settled()
+		expect(lastApply(context)?.drive).not.toBeNull()
+	})
+
+	it("tells of the files it left behind, until a role runs again", async () => {
+		const context = await setup({ confirm: false, answers: uploading(42) })
+
+		await withDriveMounted(context)
+		expect(await context.invoke("setDrive", { enabled: false })).toEqual({ ok: true, value: null })
+		await vi.waitFor(async () => {
+			// Nothing uploads now, so they are no pending uploads: the page and a quit would wait for them.
+			expect((await context.service.overview()).cache).toMatchObject({ pendingUploads: 0, erroredFiles: 0, parkedUploads: 42 })
+		})
+		expect(context.service.pendingUploads()).toBe(0)
+
+		// The host stops when idle; the files stay.
+		context.service.hostChanged({ state: "off" })
+		expect((await context.service.overview()).cache.parkedUploads).toBe(42)
+		expect(await context.invoke("confirmSignOut")).toBe(false)
+		expect(context.confirmParkedSignOut).toHaveBeenCalledExactlyOnceWith(42)
+		expect(context.confirmSignOut).not.toHaveBeenCalled()
+
+		expect(await context.invoke("setDrive", { enabled: true })).toEqual({ ok: true, value: null })
+		await vi.waitFor(async () => {
+			expect((await context.service.overview()).cache).not.toHaveProperty("parkedUploads")
+		})
+	})
+
+	it.each([
+		["rclone gave up", "daemonUnstable", "error"],
+		["rclone waits to start again", null, "starting"]
+	] as const)("asks with the last count although it is gone: %s", async (_name, code, state) => {
+		const context = await setup({ confirm: false, confirmLastRoleOff: false, answers: uploading(40, 2) })
+		const crashed: NativeMountsStatus = {
+			roles: [{ role: "drive", state, error: code === null ? null : { code } }],
+			uploads: null
+		}
+
+		await withDriveMounted(context)
+		await context.settled()
+		context.service.nativeEvent({ t: "mounts", status: { ...DRIVE_RUNNING, uploads: { pending: 40, errored: 2 } } }, "1")
+		context.service.nativeEvent({ t: "mounts", status: crashed }, "1")
+		context.answers.mountsStatus = () => crashed
+
+		// On its way, the drive uploads them soon: nothing to tell of yet.
+		expect((await context.service.overview()).cache.parkedUploads).toBe(code === null ? undefined : 42)
+		expect(await context.invoke("confirmSignOut")).toBe(false)
+		expect(context.confirmParkedSignOut).toHaveBeenCalledExactlyOnceWith(42)
+
+		await context.invoke("setDrive", { enabled: false })
+		expect(context.confirmLastRoleOff).toHaveBeenCalledExactlyOnceWith(42)
+		expect(context.store.get().drive.enabled).toBe(true)
+
+		context.confirmLastRoleOff.mockResolvedValue(true)
+		await context.invoke("setDrive", { enabled: false })
+		await context.settled()
+		context.service.nativeEvent({ t: "mounts", status: { roles: [], uploads: null } }, "1")
+		expect((await context.service.overview()).cache.parkedUploads).toBe(42)
+	})
+
+	it("asks with the last count while the host is down", async () => {
+		const context = await setup({ confirmLastRoleOff: false, answers: uploading(42) })
+
+		await withDriveMounted(context)
+		await context.settled()
+		context.service.nativeEvent({ t: "mounts", status: { ...DRIVE_RUNNING, uploads: { pending: 42, errored: 0 } } }, "1")
+		context.host.state = { state: "restarting", retryAt: 0 }
+		context.service.hostChanged(context.host.state)
+		expect((await context.service.overview()).cache).not.toHaveProperty("parkedUploads")
+
+		await context.invoke("setDrive", { enabled: false })
+		expect(context.confirmLastRoleOff).toHaveBeenCalledExactlyOnceWith(42)
+
+		// Running again, rclone counts them itself.
+		context.host.state = { state: "running" }
+		context.service.hostChanged(context.host.state)
+		context.service.nativeEvent({ t: "ready", pairs: [], reset: false }, "1")
+		await vi.waitFor(async () => {
+			expect((await context.service.overview()).cache.pendingUploads).toBe(42)
+		})
+		expect((await context.service.overview()).cache).not.toHaveProperty("parkedUploads")
+	})
+
+	it("a role that does not start leaves them told of", async () => {
+		const blocked = { value: false }
+		const answers = uploading(42)
+		const context = await setup({
+			confirm: false,
+			answers: {
+				...answers,
+				// Without a mount or server rclone has no cache open, so it counts none.
+				mountsApply: args =>
+					blocked.value && args.desired.drive !== null
+						? {
+								roles: [{ role: "drive", state: "error", error: { code: "driveLetterInUse" } }],
+								uploads: { pending: 0, errored: 0 }
+							}
+						: answers.mountsApply?.(args),
+				mountsStatus: () =>
+					blocked.value
+						? {
+								roles: [{ role: "drive", state: "error", error: { code: "driveLetterInUse" } }],
+								uploads: { pending: 0, errored: 0 }
+							}
+						: { ...DRIVE_RUNNING, uploads: { pending: 42, errored: 0 } }
+			}
+		})
+		const view = () => context.service.overview()
+
+		await withDriveMounted(context)
+		await context.invoke("setDrive", { enabled: false })
+		await vi.waitFor(async () => {
+			expect((await view()).cache.parkedUploads).toBe(42)
+		})
+
+		blocked.value = true
+		await context.invoke("setDrive", { enabled: true })
+		await vi.waitFor(async () => {
+			expect((await view()).drive.state).toBe("error")
+		})
+		expect((await view()).cache.parkedUploads).toBe(42)
+
+		await context.invoke("setDrive", { enabled: false })
+		await vi.waitFor(async () => {
+			expect((await view()).drive.state).toBe("off")
+		})
+		expect((await view()).cache.parkedUploads).toBe(42)
+		expect(await context.invoke("confirmSignOut")).toBe(false)
+		expect(context.confirmParkedSignOut).toHaveBeenCalledExactlyOnceWith(42)
+	})
+
+	it("a cleared cache and another user leave none behind", async () => {
+		const context = await setup({ answers: uploading(3) })
+
+		const switchOff = async () => {
+			expect(await context.invoke("setDrive", { enabled: false })).toEqual({ ok: true, value: null })
+			await vi.waitFor(async () => {
+				expect((await context.service.overview()).cache.parkedUploads).toBe(3)
+			})
+		}
+
+		await withDriveMounted(context)
+		await switchOff()
+		expect(await context.invoke("clearCache")).toEqual({ ok: true, value: null })
+		expect((await context.service.overview()).cache).not.toHaveProperty("parkedUploads")
+
+		await context.invoke("setDrive", { enabled: true })
+		await vi.waitFor(() => {
+			expect(lastApply(context)?.drive).not.toBeNull()
+		})
+		await switchOff()
+		context.service.signedOut()
+		context.service.nativeEvent({ t: "ready", pairs: [], reset: false }, "1")
+		expect((await context.service.overview()).cache).not.toHaveProperty("parkedUploads")
+	})
+
+	it("asks only when no role is left, and for no other change", async () => {
+		const context = await setup({ answers: uploading(42) })
+
+		await withDriveMounted(context)
+		expect(await context.invoke("setDrive", { readOnly: true })).toEqual({ ok: true, value: null })
+		expect(await context.invoke("setServe", "webdav", { enabled: true })).toEqual({ ok: true, value: null })
+		expect(await context.invoke("setDrive", { enabled: false })).toEqual({ ok: true, value: null })
+		expect(context.confirmLastRoleOff).not.toHaveBeenCalled()
+
+		await context.settled()
+		expect(await context.invoke("setServe", "webdav", { enabled: false })).toEqual({ ok: true, value: null })
+		expect(context.confirmLastRoleOff).toHaveBeenCalledExactlyOnceWith(42)
+	})
+
+	// rclone with files waiting in the cache only roles that write to it upload, whatever else runs.
+	const rclone = (files: number, failing: readonly DesktopMountsRole[] = []) => {
+		let told: NativeMountsDesired | null = null
+		let counted = 0
+		const roles = (): NativeMountsStatus["roles"] => {
+			const names: DesktopMountsRole[] = [
+				...(told === null || told.drive === null ? [] : (["drive"] as const)),
+				...(told?.serves ?? []).map(serve => serve.protocol)
+			]
+
+			return names.map(role =>
+				failing.includes(role) ? { role, state: "error", error: { code: "portInUse" } } : { role, state: "running", error: null }
+			)
+		}
+		const status = (): NativeMountsStatus => ({ roles: roles(), uploads: { pending: counted, errored: 0 } })
+		const answers: Answers = {
+			mountsApply: ({ desired }) => {
+				const before = roles().length
+
+				told = desired
+
+				if (roles().length === 0) {
+					return { roles: [], uploads: null }
+				}
+
+				// The host counts again only when a role starts; one that only stops leaves the last count in its answer.
+				return roles().length < before ? status() : answers.mountsStatus?.({})
+			},
+			mountsStatus: () => {
+				const open = [
+					...(told === null || told.drive === null ? [] : [{ role: "drive" as const, readOnly: told.drive.readOnly }]),
+					...(told?.serves ?? []).map(serve => ({ role: serve.protocol, readOnly: serve.readOnly }))
+				].some(({ role, readOnly }) => !readOnly && role !== "restic" && !failing.includes(role))
+
+				counted = open ? files : 0
+
+				return status()
+			}
+		}
+
+		return { answers, status }
+	}
+
+	it.each<{ name: string; protocol: DesktopServeProtocol; readOnly: boolean; failing: DesktopMountsRole[] }>([
+		{ name: "a read-only server", protocol: "webdav", readOnly: true, failing: [] },
+		{ name: "a server that writes past the cache", protocol: "restic", readOnly: false, failing: [] },
+		{ name: "a server in error", protocol: "webdav", readOnly: false, failing: ["webdav"] }
+	])("$name uploads none of them: the drive asks and tells of them", async ({ protocol, readOnly, failing }) => {
+		const { answers, status } = rclone(42, failing)
+		const context = await setup({ confirm: false, answers })
+		const cache = async () => (await context.service.overview()).cache
+
+		await withDriveMounted(context)
+		await context.invoke("setServe", protocol, { enabled: true, readOnly })
+		await vi.waitFor(() => {
+			expect(lastApply(context)?.serves).toHaveLength(1)
+		})
+		await context.settled()
+
+		expect(await context.invoke("setDrive", { enabled: false })).toEqual({ ok: true, value: null })
+		expect(context.confirmLastRoleOff).toHaveBeenCalledExactlyOnceWith(42)
+		await vi.waitFor(async () => {
+			expect(await cache()).toMatchObject({ pendingUploads: 0, parkedUploads: 42 })
+		})
+
+		// The host's own pushes, with that server listed, do not end it.
+		context.service.nativeEvent({ t: "mounts", status: status() }, "1")
+		expect((await cache()).parkedUploads).toBe(42)
+		expect(await context.invoke("confirmSignOut")).toBe(false)
+		expect(context.confirmParkedSignOut).toHaveBeenCalledExactlyOnceWith(42)
+
+		await context.invoke("setDrive", { enabled: true })
+		await vi.waitFor(async () => {
+			expect(await cache()).toMatchObject({ pendingUploads: 42 })
+		})
+		expect(await cache()).not.toHaveProperty("parkedUploads")
+	})
+
+	it("a server that uploads is the last one while the drive is in error", async () => {
+		const context = await setup({ confirmLastRoleOff: false, answers: rclone(42, ["drive"]).answers })
+
+		await withDriveMounted(context)
+		await context.invoke("setServe", "webdav", { enabled: true })
+		await vi.waitFor(async () => {
+			expect((await context.service.overview()).cache.pendingUploads).toBe(42)
+		})
+
+		expect(await context.invoke("setServe", "webdav", { enabled: false })).toEqual({ ok: true, value: null })
+		expect(context.confirmLastRoleOff).toHaveBeenCalledExactlyOnceWith(42)
+		expect(context.store.get().serves.webdav?.enabled).toBe(true)
+	})
+
+	it("a drive made read-only leaves them told of without a question, until it writes again", async () => {
+		const context = await setup({ answers: rclone(42).answers })
+		const cache = async () => (await context.service.overview()).cache
+
+		await withDriveMounted(context)
+		await vi.waitFor(async () => {
+			expect((await cache()).pendingUploads).toBe(42)
+		})
+
+		await context.invoke("setDrive", { readOnly: true })
+		await vi.waitFor(async () => {
+			expect(await cache()).toMatchObject({ pendingUploads: 0, parkedUploads: 42 })
+		})
+
+		await context.invoke("setDrive", { readOnly: false })
+		await vi.waitFor(async () => {
+			expect((await cache()).pendingUploads).toBe(42)
+		})
+		expect(await cache()).not.toHaveProperty("parkedUploads")
+		expect(context.confirmLastRoleOff).not.toHaveBeenCalled()
+	})
+
+	it("what rclone still uploads after the switch-off is not left behind", async () => {
+		const kept: Answers = {
+			...uploading(42),
+			mountsStatus: () => ({ roles: [{ role: "webdav", state: "running", error: null }], uploads: { pending: 40, errored: 0 } })
+		}
+		const context = await setup({ answers: kept })
+
+		await withDriveMounted(context)
+		await context.invoke("setServe", "webdav", { enabled: true, readOnly: true })
+		await context.invoke("setDrive", { enabled: false })
+		await vi.waitFor(async () => {
+			expect((await context.service.overview()).cache.pendingUploads).toBe(40)
+			expect(lastApply(context)?.drive).toBeNull()
+		})
+		await idle()
+		expect((await context.service.overview()).cache).not.toHaveProperty("parkedUploads")
+	})
+
+	it("a file that finished while the question was open is not told of as left behind", async () => {
+		const context = await setup({ answers: uploading(1) })
+
+		await withDriveMounted(context)
+		context.confirmLastRoleOff.mockImplementationOnce(() => {
+			// No push of the host's tells of it yet.
+			context.answers.mountsStatus = () => DRIVE_RUNNING
+
+			return Promise.resolve(true)
+		})
+		await context.invoke("setDrive", { enabled: false })
+		expect(context.confirmLastRoleOff).toHaveBeenCalledExactlyOnceWith(1)
+		await vi.waitFor(() => {
+			expect(lastApply(context)?.drive).toBeNull()
+		})
+		await idle()
+		expect((await context.service.overview()).cache).not.toHaveProperty("parkedUploads")
+	})
+
+	it("a clear refused for files left behind keeps telling of them", async () => {
+		const context = await setup({ answers: { ...uploading(42), clearCache: () => new Refusal("uploadsPending") } })
+
+		await withDriveMounted(context)
+		await context.invoke("setDrive", { enabled: false })
+		await vi.waitFor(async () => {
+			expect((await context.service.overview()).cache.parkedUploads).toBe(42)
+		})
+		expect(await context.invoke("clearCache")).toEqual({ ok: false, error: { code: "uploadsPending" } })
+		expect((await context.service.overview()).cache.parkedUploads).toBe(42)
+	})
+
+	it("an open question holds no other setting back, and roles switched off together are asked about once", async () => {
+		const context = await setup({ answers: uploading(42) })
+		let answer = (_: boolean) => undefined as void
+
+		await withDriveMounted(context)
+		expect(await context.invoke("setServe", "webdav", { enabled: true })).toEqual({ ok: true, value: null })
+		context.confirmLastRoleOff.mockImplementationOnce(
+			() =>
+				new Promise(resolve => {
+					answer = resolve
+				})
+		)
+
+		const off = Promise.all([context.invoke("setDrive", { enabled: false }), context.invoke("setServe", "webdav", { enabled: false })])
+
+		await vi.waitFor(() => {
+			expect(context.confirmLastRoleOff).toHaveBeenCalledTimes(1)
+		})
+		expect(context.store.get().drive.enabled).toBe(false)
+		expect(context.store.get().serves.webdav?.enabled).toBe(true)
+		expect(await context.invoke("setServe", "ftp", { port: 2200 })).toEqual({ ok: true, value: null })
+
+		answer(true)
+		expect(await off).toEqual([
+			{ ok: true, value: null },
+			{ ok: true, value: null }
+		])
+		expect(context.store.get().serves.webdav?.enabled).toBe(false)
+		expect(context.confirmLastRoleOff).toHaveBeenCalledTimes(1)
 	})
 })
 

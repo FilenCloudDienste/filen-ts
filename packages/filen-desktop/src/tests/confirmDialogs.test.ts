@@ -3,8 +3,12 @@ import {
 	BUSY_CONFIRM_CANCEL,
 	BUSY_CONFIRM_PROCEED,
 	busyConfirmOptions,
+	lastRoleOffOptions,
 	openCopiesSignOutOptions,
-	SIGN_OUT_ANYWAY
+	PARKED_SIGN_OUT,
+	parkedSignOutOptions,
+	SIGN_OUT_ANYWAY,
+	TURN_OFF_ANYWAY
 } from "../main/confirmDialogs.ts"
 
 // The desktop e2e presses these buttons on Windows by Electron's id (100 + index, or a common button's id): a reorder
@@ -30,5 +34,22 @@ describe("main's confirm dialogs keep their button order", () => {
 		expect(options.buttons[SIGN_OUT_ANYWAY]).toBe("Sign out anyway")
 		expect(options.defaultId).toBe(0)
 		expect(options.cancelId).toBe(0)
+	})
+
+	it("the drive's confirms are [Wait, go on], Wait the default", () => {
+		const off = lastRoleOffOptions(42)
+		const parked = parkedSignOutOptions(1)
+
+		expect(off.buttons).toEqual(["Wait", "Turn off anyway"])
+		expect(off.buttons[TURN_OFF_ANYWAY]).toBe("Turn off anyway")
+		expect(off.detail).toContain("42 files are not uploaded yet")
+		expect(parked.buttons).toEqual(["Wait", "Sign out"])
+		expect(parked.buttons[PARKED_SIGN_OUT]).toBe("Sign out")
+		expect(parked.detail).toContain("1 file is not uploaded yet")
+
+		for (const options of [off, parked]) {
+			expect(options.defaultId).toBe(0)
+			expect(options.cancelId).toBe(0)
+		}
 	})
 })

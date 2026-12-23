@@ -284,7 +284,9 @@ describe("Local data and caches", () => {
 	})
 
 	it("adds the desktop rows in the desktop app, the drive's size only while its host runs", async () => {
-		mocks.bridge = { app: { browserCacheSize: () => Promise.resolve(4_000_000) }, mounts: {} }
+		const refreshCacheUsage = vi.fn()
+
+		mocks.bridge = { app: { browserCacheSize: () => Promise.resolve(4_000_000) }, mounts: { refreshCacheUsage } }
 		act(() => {
 			useMountsStore.setState({
 				overview: {
@@ -306,5 +308,38 @@ describe("Local data and caches", () => {
 		})
 
 		expect(within(row("Network drive cache")).getByText("—")).toBeTruthy()
+
+		// Measured when the page opened; only a running host can.
+		expect(refreshCacheUsage).toHaveBeenCalledTimes(1)
+		fireEvent.focus(window)
+		expect(refreshCacheUsage).toHaveBeenCalledTimes(1)
+	})
+
+	it("asks for the drive's size again when the window gains focus, and shows none until it is measured", async () => {
+		const refreshCacheUsage = vi.fn()
+
+		mocks.bridge = { app: { browserCacheSize: () => Promise.resolve(4_000_000) }, mounts: { refreshCacheUsage } }
+		act(() => {
+			useMountsStore.setState({
+				overview: {
+					host: { state: "running" },
+					cache: { usedBytes: null, freeBytes: null, pendingUploads: 0, erroredFiles: 0 }
+				} as unknown as DesktopMountsOverview
+			})
+		})
+
+		const { unmount } = renderPage()
+
+		await waitFor(() => {
+			expect(within(row("Browser cache")).getByText(formatBytes(4_000_000))).toBeTruthy()
+		})
+		expect(within(row("Network drive cache")).getByText("—")).toBeTruthy()
+		expect(refreshCacheUsage).toHaveBeenCalledTimes(1)
+		fireEvent.focus(window)
+		expect(refreshCacheUsage).toHaveBeenCalledTimes(2)
+
+		unmount()
+		fireEvent.focus(window)
+		expect(refreshCacheUsage).toHaveBeenCalledTimes(2)
 	})
 })

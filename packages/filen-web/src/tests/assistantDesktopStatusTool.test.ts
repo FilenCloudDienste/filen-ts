@@ -5,17 +5,20 @@ import type { RegisteredRouter } from "@tanstack/react-router"
 import { assistantToolByName, parseToolInput, type AssistantToolFailure } from "@filen/shared/assistant"
 import type { DesktopMountsOverview, DesktopSyncOverview, DesktopSyncPair } from "@filen/shared/desktop"
 
-const desktop = vi.hoisted(() => ({ app: true }))
+const desktop = vi.hoisted(() => ({ app: true, refreshCacheUsage: vi.fn() }))
 const sdk = vi.hoisted(() => ({ resolveDirectoryName: vi.fn() }))
 
-vi.mock("@/lib/desktop", () => ({ isDesktopApp: () => desktop.app, desktopBridge: () => undefined }))
+vi.mock("@/lib/desktop", () => ({
+	isDesktopApp: () => desktop.app,
+	desktopBridge: () => ({ mounts: { refreshCacheUsage: desktop.refreshCacheUsage } })
+}))
 vi.mock("@/lib/sdk/client", () => ({ sdkApi: sdk }))
 vi.mock("@/queries/client", () => ({ queryClient: new QueryClient({ defaultOptions: { queries: { retry: false } } }) }))
 
 const { queryClient } = await import("@/queries/client")
 const { driveNamesQueryKey } = await import("@/features/drive/queries/drive")
 const { useSyncStore } = await import("@/features/sync/lib/syncStore")
-const { useMountsStore } = await import("@/features/mounts/lib/mountsStore")
+const { CACHE_USAGE_WAIT_MS, useMountsStore } = await import("@/features/mounts/lib/mountsStore")
 const { setAssistantRouter } = await import("@/features/assistant/tools/navigation")
 const { createAssistantToolExecutor } = await import("@/features/assistant/tools/executor")
 
@@ -122,6 +125,7 @@ function result(outcome: Outcome): Record<string, unknown> {
 
 beforeEach(() => {
 	desktop.app = true
+	desktop.refreshCacheUsage.mockReset()
 	sdk.resolveDirectoryName.mockReset()
 	router.state.location.pathname = "/drive"
 	router.navigate.mockClear()
@@ -173,6 +177,50 @@ describe("get_desktop_status", () => {
 			servers: [],
 			cache: { used: expect.any(String) as string, pendingUploads: 3 }
 		})
+	})
+
+	it("asks for the cache's size, and waits for it while none is known", async () => {
+		const unmeasured = { ...MOUNTS, cache: { ...MOUNTS.cache, usedBytes: null, freeBytes: null } }
+
+		useMountsStore.setState({ overview: unmeasured })
+		desktop.refreshCacheUsage.mockImplementation(() => {
+			setTimeout(() => {
+				// A push from before the measurement is no answer.
+				useMountsStore.setState({ overview: { ...unmeasured, cache: { ...unmeasured.cache, pendingUploads: 2 } } })
+				useMountsStore.setState({ overview: MOUNTS })
+			}, 0)
+		})
+		expect(result(await call("get_desktop_status", { section: "mounts" }))["cache"]).toMatchObject({
+			used: expect.any(String) as string,
+			free: expect.any(String) as string
+		})
+
+		// A known size is answered at once and measured for the next question.
+		desktop.refreshCacheUsage.mockReset()
+		expect(result(await call("get_desktop_status", { section: "mounts" }))["cache"]).toHaveProperty("used")
+		expect(desktop.refreshCacheUsage).toHaveBeenCalledTimes(1)
+	})
+
+	it("leaves the cache's size out when it is not measured in time, or cannot be", async () => {
+		const unmeasured = { ...MOUNTS, cache: { ...MOUNTS.cache, usedBytes: null, freeBytes: null } }
+
+		vi.useFakeTimers()
+
+		try {
+			useMountsStore.setState({ overview: unmeasured })
+
+			const status = call("get_desktop_status", { section: "mounts" })
+
+			await vi.advanceTimersByTimeAsync(CACHE_USAGE_WAIT_MS)
+			expect(result(await status)["cache"]).toEqual({ pendingUploads: 3 })
+		} finally {
+			vi.useRealTimers()
+		}
+
+		desktop.refreshCacheUsage.mockReset()
+		useMountsStore.setState({ overview: { ...unmeasured, host: { state: "off" } } })
+		expect(result(await call("get_desktop_status", { section: "mounts" }))["cache"]).toEqual({ pendingUploads: 3 })
+		expect(desktop.refreshCacheUsage).not.toHaveBeenCalled()
 	})
 
 	it("is not offered on the web", async () => {

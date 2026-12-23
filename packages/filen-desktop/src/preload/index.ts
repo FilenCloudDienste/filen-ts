@@ -49,6 +49,7 @@ import { createDragStates } from "./dragStates.ts"
 import { createExplorerCommandRelay } from "./explorerCommands.ts"
 import { createListenerSet } from "./listenerSet.ts"
 import { createOpenInAppListeners } from "./openInApp.ts"
+import { createRevokedListeners } from "./revoked.ts"
 import { createReminderListeners, createUpdateStateListeners } from "./updateState.ts"
 
 // The sandboxed preload's process object carries the platform and argv but no Node typings.
@@ -111,16 +112,10 @@ ipcRenderer.on(CHANNELS.lockChanged, (_event, status: DesktopLockStatus) => {
 	}
 })
 
-// A revocation can arrive before the page subscribes, so it is kept.
-let revoked = false
-const revokedListeners = new Set<() => void>()
+const revokedListeners = createRevokedListeners()
 
 ipcRenderer.on(CHANNELS.sessionRevoked, () => {
-	revoked = true
-
-	for (const listener of revokedListeners) {
-		listener()
-	}
+	revokedListeners.receive()
 })
 
 // Main streams the overview and activity only while the page listens to either; the latest overview is kept for
@@ -357,6 +352,7 @@ const bridge: DesktopBridge = {
 		get: () => ipcRenderer.invoke(CHANNELS.sessionGet) as Promise<SessionRead>,
 		set: async blob => {
 			await ipcRenderer.invoke(CHANNELS.sessionSet, blob)
+			revokedListeners.sessionStored()
 		},
 		clear: async () => {
 			await ipcRenderer.invoke(CHANNELS.sessionClear)
@@ -365,17 +361,7 @@ const bridge: DesktopBridge = {
 		markVerified: () => {
 			ipcRenderer.send(CHANNELS.sessionVerified)
 		},
-		onRevoked: callback => {
-			revokedListeners.add(callback)
-
-			if (revoked) {
-				callback()
-			}
-
-			return () => {
-				revokedListeners.delete(callback)
-			}
-		}
+		onRevoked: callback => revokedListeners.subscribe(callback)
 	},
 	prefs: {
 		get: () => ipcRenderer.invoke(CHANNELS.prefsGet),
@@ -604,6 +590,9 @@ const bridge: DesktopBridge = {
 		setCredentials: (protocol, credentials) => mountsInvoke("setCredentials", protocol, credentials),
 		regenerateCredentials: protocol => mountsInvoke("regenerateCredentials", protocol),
 		setTuning: tuning => mountsInvoke("setTuning", tuning),
+		refreshCacheUsage: () => {
+			mountsInvoke("refreshCacheUsage").catch(() => undefined)
+		},
 		clearCache: () => mountsInvoke("clearCache"),
 		installFuse: () => mountsInvoke("installFuse"),
 		revealDrive: () => mountsInvoke("revealDrive"),

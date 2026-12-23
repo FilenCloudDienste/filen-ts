@@ -6,7 +6,7 @@ import { Switch } from "@/components/ui/switch"
 import { desktopPlatform } from "@/lib/desktop"
 import { SettingsRow } from "@/features/settings/components/settingsLayout"
 import { ActionRow } from "@/features/desktop/components/actionRow"
-import { mountsApi, useMountsStore } from "@/features/mounts/lib/mountsStore"
+import { mountsApi, useMountsStore, useRefreshCacheUsage } from "@/features/mounts/lib/mountsStore"
 import { runMountsAction } from "@/features/mounts/lib/mountsActions"
 import { FUSE_PROVIDER_KEY, ROLE_STATE_TONE, roleStateKey } from "@/features/mounts/lib/mountsStatus.logic"
 import type { DriveControls } from "@/features/mounts/hooks/useDriveControls"
@@ -38,7 +38,10 @@ export function DriveSwitch({ controls }: { controls: DriveControls }) {
 export function DriveHero({ controls, overview }: { controls: DriveControls; overview: boolean }) {
 	const { t } = useTranslation("mounts")
 	const { drive, fuse, busy, cannotMount, setDrive } = controls
-	const cache = useMountsStore(state => state.overview?.cache ?? null)
+	const used = useMountsStore(state => state.overview?.cache.usedBytes ?? null)
+	const free = useMountsStore(state => state.overview?.cache.freeBytes ?? null)
+
+	useRefreshCacheUsage()
 
 	// Def in features/mounts/lib/keymap.ts: the switch, on the drive's own page, under the switch's own gate.
 	useAction(
@@ -101,10 +104,10 @@ export function DriveHero({ controls, overview }: { controls: DriveControls; ove
 				icon={<ExternalLinkIcon data-icon="inline-start" />}
 				run={() => runMountsAction(() => mountsApi().revealDrive())}
 			/>
-			{cache === null ? null : (
+			{used === null || free === null ? null : (
 				<SettingsRow
 					label={t("driveGroupCache")}
-					description={t("cacheUsageDescription", { used: formatBytes(cache.usedBytes), free: formatBytes(cache.freeBytes) })}
+					description={t("cacheUsageDescription", { used: formatBytes(used), free: formatBytes(free) })}
 				/>
 			)}
 		</RoleHero>

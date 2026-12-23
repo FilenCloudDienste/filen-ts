@@ -46,7 +46,7 @@ export const CHANNELS = {
 	// Payload: the waiting version, at most once a day while the window is in use.
 	updateReminder: "app:update-reminder",
 	checkForUpdates: "app:check-for-updates",
-	// Payload: DesktopNotificationTarget, what a clicked chat or contact notification opens.
+	// Payload: DesktopNotificationTarget, what a clicked notification opens.
 	notificationOpen: "app:notification-open",
 	installUpdate: "app:install-update",
 	browserCacheSize: "app:browser-cache-size",
@@ -150,6 +150,7 @@ export const MOUNTS_CALLS = [
 	"setCredentials",
 	"regenerateCredentials",
 	"setTuning",
+	"refreshCacheUsage",
 	"clearCache",
 	"installFuse",
 	"revealDrive",

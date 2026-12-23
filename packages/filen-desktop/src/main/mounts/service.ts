@@ -29,7 +29,8 @@ import {
 	isLoopbackHost,
 	type NativeAggregate,
 	type NativeMountsDesired,
-	type NativeMountsStatus
+	type NativeMountsStatus,
+	SERVE_PROTOCOLS
 } from "../../shared/nativeProtocol.ts"
 import type { NativeEvent, NativeSupervisor } from "../native/supervisor.ts"
 import { errorCode } from "../atomicFile.ts"
@@ -43,13 +44,17 @@ import { type CredentialStore, credentialsProblem } from "./credentials.ts"
 import { mountsDesired, wantsRoles } from "./desired.ts"
 import { chooseMountPoint, defaultMountPoint, inspectMountPoint, type MountPointContext, validDriveLetter } from "./mountPoint.ts"
 import { mountedDrive, mountsOverview, offeredProtocols } from "./overview.ts"
-import { DEFAULT_MOUNTS, defaultServe, type MountsServe, type MountsStore } from "./store.ts"
+import { DEFAULT_MOUNTS, defaultServe, type MountsConfig, type MountsServe, type MountsStore, uploadsCache } from "./store.ts"
 import type { EnsuredCertificate } from "./tls.ts"
 
 // Overview pushes to a page at most this often.
 export const MOUNTS_PUSH_INTERVAL_MS = 250
 // What signing out waits for the host to stop rclone and clear the cache, each.
 export const SIGN_OUT_STEP_TIMEOUT_MS = 30_000
+// The cache's size is measured at most this often: the walk reads every cached file's size.
+export const CACHE_MEASURE_INTERVAL_MS = 60_000
+// What switching off a role that uploads the cache waits for a fresh upload count; then the last one the host sent counts.
+const SWITCH_OFF_STATUS_TIMEOUT_MS = 5000
 
 const EMPTY_STATS: DesktopMountsStats = { transfers: [], uploadsInProgress: 0, uploadsQueued: 0 }
 
@@ -93,6 +98,10 @@ export interface MountsServiceDeps {
 		confirmOpenCopies(): Promise<boolean>
 		// Uploads from the drive are pending: true to sign out anyway.
 		confirmSignOut(pending: number): Promise<boolean>
+		// The same for files left on this device when the last role that uploads them went: nothing uploads them now.
+		confirmParkedSignOut(parked: number): Promise<boolean>
+		// The last role that uploads is being switched off with `waiting` files not uploaded yet: true to do it anyway.
+		confirmLastRoleOff(waiting: number): Promise<boolean>
 		// Windows: asks, when Filen in File Explorer holds edits not uploaded yet, whether to sign out anyway; true when
 		// none are pending.
 		confirmFileProviderSignOut?(): Promise<boolean>
@@ -140,6 +149,7 @@ export interface MountsService {
 	setCredentials(protocol: DesktopCredentialProtocol, credentials: DesktopServeCredentials): Promise<Result<null>>
 	regenerateCredentials(protocol: DesktopCredentialProtocol): Promise<Result<null>>
 	setTuning(tuning: DesktopVfsTuning): Promise<Result<null>>
+	refreshCacheUsage(): void
 	clearCache(): Promise<Result<null>>
 	installFuse(): Promise<Result<DesktopFuseInstall>>
 	revealDrive(): Promise<Result<null>>
@@ -160,17 +170,52 @@ interface HostRun {
 	applyError: DesktopMountsError | null
 	// The last desired state sent; roles run only while it names some.
 	desired: NativeMountsDesired | null
+	// Its roles that upload the cache. Set before the host is told: its pushes may come before its answer.
+	uploaders: ReadonlySet<DesktopMountsRole>
+	// The servers the last apply left out, and why (their credentials or certificate cannot be had now).
+	leftOut: ReadonlyMap<string, DesktopMountsError>
 	cache: { usedBytes: number; freeBytes: number } | null
-	// cacheUsage was asked this run.
-	cacheAsked: boolean
+	// When the last cacheUsage was asked, and the one still out.
+	cacheAskedAt: number
+	cacheWalk: object | null
 }
 
 function freshRun(): HostRun {
-	return { status: null, applyError: null, desired: null, cache: null, cacheAsked: false }
+	return {
+		status: null,
+		applyError: null,
+		desired: null,
+		uploaders: new Set(),
+		leftOut: new Map(),
+		cache: null,
+		cacheAskedAt: Number.NEGATIVE_INFINITY,
+		cacheWalk: null
+	}
 }
 
 function runsRoles(desired: NativeMountsDesired | null): boolean {
 	return desired !== null && (desired.drive !== null || desired.serves.length > 0)
+}
+
+function uploadersOf({ drive, serves }: NativeMountsDesired): ReadonlySet<DesktopMountsRole> {
+	const uploaders = new Set<DesktopMountsRole>()
+
+	if (drive !== null && uploadsCache("drive", drive.readOnly)) {
+		uploaders.add("drive")
+	}
+
+	for (const { protocol, readOnly } of serves) {
+		if (uploadsCache(protocol, readOnly)) {
+			uploaders.add(protocol)
+		}
+	}
+
+	return uploaders
+}
+
+// Files not uploaded yet, the failed ones among them.
+function waiting(uploads: NativeMountsStatus["uploads"]): number {
+	return (uploads?.pending ?? 0) + (uploads?.errored ?? 0)
 }
 
 function nothing(desired: NativeMountsDesired): NativeMountsDesired {
@@ -188,6 +233,9 @@ export function createMountsService(deps: MountsServiceDeps): MountsService {
 	// The user the host run and the fingerprints belong to.
 	let hostUser: string | null = null
 	let run = freshRun()
+	// Files not uploaded yet when the last role that uploads them, rclone or its host stopped. Outlives the host run: the
+	// files stay in the cache.
+	let parkedUploads = 0
 	const fingerprints = new Map<DesktopServeProtocol, string>()
 	let fuse: DesktopFuseStatus | null = null
 	let fuseGap: "fuse3" | "device" | null = null
@@ -213,6 +261,7 @@ export function createMountsService(deps: MountsServiceDeps): MountsService {
 	function resetUser(userId: string | null): void {
 		hostUser = userId
 		run = freshRun()
+		parkedUploads = 0
 		fingerprints.clear()
 	}
 
@@ -225,10 +274,33 @@ export function createMountsService(deps: MountsServiceDeps): MountsService {
 		supervisor.subscribe(statsPages.size > 0 && runsRoles(run.desired) && running(), "mounts")
 	}
 
+	function uploaderRuns(status: NativeMountsStatus): boolean {
+		return status.roles.some(({ role, state }) => state === "running" && run.uploaders.has(role))
+	}
+
+	// The count goes with rclone, the files do not.
+	function parkUploads(): void {
+		const left = waiting(run.status?.uploads ?? null)
+
+		if (left > 0) {
+			parkedUploads = left
+		}
+	}
+
 	function setStatus(next: NativeMountsStatus | null): void {
 		const failed = newlyFailedRoles(run.status, next)
 
+		if (next === null || next.uploads === null) {
+			parkUploads()
+		}
+
 		run.status = next
+
+		// rclone counts what the cache holds itself again; without a role that uploads it, it has not opened it and counts none.
+		if (next !== null && next.uploads !== null && (waiting(next.uploads) > 0 || uploaderRuns(next))) {
+			parkedUploads = 0
+		}
+
 		schedulePush()
 		deps.statusChanged(failed)
 	}
@@ -246,7 +318,9 @@ export function createMountsService(deps: MountsServiceDeps): MountsService {
 			config,
 			status: own ? run.status : null,
 			applyError: own ? run.applyError : null,
+			leftOut: own ? run.leftOut : new Map(),
 			cache: own ? run.cache : null,
+			parkedUploads: own ? parkedUploads : 0,
 			fingerprints: own ? fingerprints : new Map(),
 			platform
 		})
@@ -289,6 +363,13 @@ export function createMountsService(deps: MountsServiceDeps): MountsService {
 
 	// Sends `desired` and keeps what the host answered.
 	async function send(userId: string, desired: NativeMountsDesired, timeoutMs?: number): Promise<Result<null>> {
+		// Read before the call: rclone counts none once it closed the cache.
+		const uploading = waiting(run.status?.uploads ?? null)
+
+		if (hostUser === userId) {
+			run.uploaders = uploadersOf(desired)
+		}
+
 		const applied = await supervisor.callMounts("mountsApply", { desired }, userId, timeoutMs)
 
 		if (hostUser !== userId) {
@@ -300,6 +381,18 @@ export function createMountsService(deps: MountsServiceDeps): MountsService {
 
 		if (applied.ok) {
 			setStatus(applied.value)
+
+			// Counted anew: the host's answer may hold the count from before the role stopped. None before the call keeps what
+			// an earlier stop left.
+			if (
+				uploading > 0 &&
+				!uploaderRuns(applied.value) &&
+				waiting(await uploads(userId, SWITCH_OFF_STATUS_TIMEOUT_MS)) === 0 &&
+				hostUser === userId
+			) {
+				parkedUploads = uploading
+				schedulePush()
+			}
 		} else {
 			deps.log.warn(`mounts: not applied: ${applied.error.code}`)
 			schedulePush()
@@ -320,6 +413,12 @@ export function createMountsService(deps: MountsServiceDeps): MountsService {
 		const config = (await deps.storeFor(userId)).get()
 
 		if (!wantsRoles(config, platform) && !runsRoles(run.desired)) {
+			// What the last apply could not run is wanted no more.
+			if (hostUser === userId) {
+				run.leftOut = new Map()
+				run.applyError = null
+			}
+
 			return
 		}
 
@@ -334,30 +433,65 @@ export function createMountsService(deps: MountsServiceDeps): MountsService {
 		const { state, cache } = dirs(userId)
 
 		await Promise.all([mkdir(state, { recursive: true, mode: 0o700 }), mkdir(cache, { recursive: true, mode: 0o700 })])
-		await send(
-			userId,
-			await mountsDesired(config, {
-				platform,
-				binary,
-				stateDir: state,
-				cacheDir: cache,
-				logFile: deps.logFile,
-				credentials: deps.credentialsFor(userId),
-				certificate: (protocol, host) => certificateFor(userId, protocol, host),
-				warn: deps.log.warn
-			})
-		)
+
+		const credentials = deps.credentialsFor(userId)
+		const leftOut = new Map<string, DesktopMountsError>()
+
+		// mountsDesired leaves out a server one of these fails for.
+		async function noting<T>(protocol: DesktopServeProtocol, value: Promise<T>): Promise<T> {
+			try {
+				return await value
+			} catch (error) {
+				leftOut.set(protocol, { code: "unknown", message: errorCode(error) })
+
+				throw error
+			}
+		}
+
+		const desired = await mountsDesired(config, {
+			platform,
+			binary,
+			stateDir: state,
+			cacheDir: cache,
+			logFile: deps.logFile,
+			credentials: { ...credentials, ensure: protocol => noting(protocol, credentials.ensure(protocol)) },
+			certificate: (protocol, host) => noting(protocol, certificateFor(userId, protocol, host)),
+			warn: deps.log.warn
+		})
+
+		if (hostUser === userId) {
+			run.leftOut = leftOut
+		}
+
+		await send(userId, desired)
+	}
+
+	// apply; one that fails before the host is told is the error of every role it was for.
+	async function applyNow(userId: string): Promise<void> {
+		try {
+			await apply(userId)
+		} catch (error) {
+			deps.log.warn(`mounts: not applied: ${errorCode(error)}`)
+
+			if (hostUser === userId) {
+				run.applyError = { code: "unknown", message: errorCode(error) }
+				schedulePush()
+			}
+		}
 	}
 
 	function queueApply(userId: string): Promise<void> {
-		return queue(() => apply(userId)).catch((error: unknown) => {
-			deps.log.warn(`mounts: not applied: ${errorCode(error)}`)
-		})
+		return queue(() => applyNow(userId))
 	}
 
 	// After a config change: a running host gets the new state now, a stopped one starts if a role is wanted.
 	function changed(userId: string): void {
 		schedulePush()
+
+		// A failed host reports nothing: the tray reads which mounts are wanted from the config.
+		if (host.state === "failed") {
+			deps.statusChanged([])
+		}
 
 		if (running()) {
 			void queueApply(userId)
@@ -366,18 +500,31 @@ export function createMountsService(deps: MountsServiceDeps): MountsService {
 		supervisor.ensure("mounts changed")
 	}
 
-	// The cache's size, once per host run and only while a page shows it.
-	function askCacheUsage(userId: string): void {
-		if (run.cacheAsked || !running() || hostUser !== userId || deps.binary === null) {
+	// The cache's size, asked by the pages that show it: one walk at a time, at most one per interval, and the last value
+	// stays when one fails. After a clear it is measured at once; a walk from before it is no longer listened to.
+	function measureCache(cleared = false): void {
+		if (hostUser === null || !running() || deps.binary === null) {
 			return
 		}
 
-		run.cacheAsked = true
+		if (!cleared && (run.cacheWalk !== null || deps.now() - run.cacheAskedAt < CACHE_MEASURE_INTERVAL_MS)) {
+			return
+		}
 
 		const asked = run
+		const walk = {}
 
-		void supervisor.callMounts("cacheUsage", { dir: dirs(userId).cache }, userId).then(cache => {
-			if (asked === run) {
+		asked.cacheWalk = walk
+		asked.cacheAskedAt = deps.now()
+
+		void supervisor.callMounts("cacheUsage", { dir: dirs(hostUser).cache }, hostUser).then(cache => {
+			if (asked !== run || run.cacheWalk !== walk) {
+				return
+			}
+
+			run.cacheWalk = null
+
+			if (cache.ok || cleared) {
 				run.cache = cache.ok ? cache.value : null
 				schedulePush()
 			}
@@ -406,12 +553,12 @@ export function createMountsService(deps: MountsServiceDeps): MountsService {
 	}
 
 	// The uploads the drive's cache holds, fresh from rclone while it runs.
-	async function uploads(userId: string): Promise<NativeMountsStatus["uploads"]> {
+	async function uploads(userId: string, timeoutMs?: number): Promise<NativeMountsStatus["uploads"]> {
 		if (hostUser !== userId || !runsRoles(run.desired) || !running()) {
 			return null
 		}
 
-		const status = await supervisor.callMounts("mountsStatus", {}, userId)
+		const status = await supervisor.callMounts("mountsStatus", {}, userId, timeoutMs)
 
 		if (status.ok && hostUser === userId) {
 			setStatus(status.value)
@@ -433,6 +580,74 @@ export function createMountsService(deps: MountsServiceDeps): MountsService {
 		const userId = await signedInUser()
 
 		return userId === null ? fail("hostUnavailable") : change(userId)
+	}
+
+	// The files that would stay behind if `role` were switched off now: none while another role keeps them uploading, or
+	// when `role` does not and rclone keeps running for another. A role left out or in error counts as not running.
+	async function leftBehindBy(userId: string, role: DesktopMountsRole): Promise<number> {
+		const config = (await deps.storeFor(userId)).get()
+		const own = role === "drive" ? config.drive : config.serves[role]
+
+		if (own?.enabled !== true) {
+			return 0
+		}
+
+		const without = (gone: (other: DesktopMountsRole, readOnly: boolean) => boolean): MountsConfig => ({
+			...config,
+			drive: { ...config.drive, enabled: config.drive.enabled && !gone("drive", config.drive.readOnly) },
+			serves: Object.fromEntries(
+				SERVE_PROTOCOLS.flatMap(protocol => {
+					const serve = config.serves[protocol]
+
+					return serve === undefined || gone(protocol, serve.readOnly) ? [] : [[protocol, serve]]
+				})
+			)
+		})
+		const stopped = (other: DesktopMountsRole) =>
+			other === role ||
+			run.leftOut.has(other) ||
+			run.status?.roles.some(entry => entry.role === other && entry.state === "error") === true
+		const others = uploadsCache(role, own.readOnly)
+			? without((other, readOnly) => stopped(other) || !uploadsCache(other, readOnly))
+			: without(stopped)
+
+		if (wantsRoles(others, platform)) {
+			return 0
+		}
+
+		const left = await uploads(userId, SWITCH_OFF_STATUS_TIMEOUT_MS)
+
+		// Without rclone the last count is all there is.
+		return left === null && uploadsCache(role, own.readOnly) ? parkedUploads : waiting(left)
+	}
+
+	// Runs a settings change of `role`. One that would leave files not uploaded yet behind asks first,
+	// outside the settings queue, so an open dialog holds no other change back; `change` then reads the config anew.
+	async function changeRole(
+		userId: string,
+		role: DesktopMountsRole,
+		enabled: boolean | undefined,
+		change: () => Promise<Result<null>>
+	): Promise<Result<null>> {
+		const result = await settings(async () => {
+			const left = enabled === false ? await leftBehindBy(userId, role) : 0
+
+			return left > 0 ? left : change()
+		})
+
+		if (typeof result !== "number") {
+			return result
+		}
+
+		// Waiting leaves the role on, as does a user who went meanwhile.
+		if (!(await deps.dialogs.confirmLastRoleOff(result)) || (await signedInUser()) !== userId) {
+			return DONE
+		}
+
+		// Files may have finished while the dialog was open: what stays behind is counted anew.
+		await uploads(userId, SWITCH_OFF_STATUS_TIMEOUT_MS)
+
+		return settings(change)
 	}
 
 	async function setDrive(userId: string, patch: DesktopDrivePatch): Promise<Result<null>> {
@@ -594,10 +809,6 @@ export function createMountsService(deps: MountsServiceDeps): MountsService {
 						.then(() => deps.legacy.drain(userId))
 						.then(schedulePush)
 
-					if (overviewPages.size > 0) {
-						askCacheUsage(userId)
-					}
-
 					schedulePush()
 
 					return
@@ -621,6 +832,7 @@ export function createMountsService(deps: MountsServiceDeps): MountsService {
 			if (state.state !== "running") {
 				const had = run.status
 
+				parkUploads()
 				run = freshRun()
 
 				if (had !== null) {
@@ -658,7 +870,7 @@ export function createMountsService(deps: MountsServiceDeps): MountsService {
 					await send(userId, nothing(desired), SIGN_OUT_STEP_TIMEOUT_MS)
 				}
 
-				if ((pending?.pending ?? 0) + (pending?.errored ?? 0) > 0) {
+				if (waiting(pending) > 0) {
 					deps.log.info("mounts: signed out with uploads pending; the cache is kept")
 
 					return false
@@ -697,10 +909,6 @@ export function createMountsService(deps: MountsServiceDeps): MountsService {
 					page.send(CHANNELS.mountsOverview, current)
 				})
 				void lookUpFuse()
-
-				if (hostUser !== null) {
-					askCacheUsage(hostUser)
-				}
 			} else if (!subscription.overview) {
 				overviewPages.delete(page.id)
 			}
@@ -758,9 +966,10 @@ export function createMountsService(deps: MountsServiceDeps): MountsService {
 
 			return letters.ok ? { ok: true, value: letters.value } : letters
 		},
-		setDrive: patch => forUser(userId => settings(() => setDrive(userId, patch))),
+		setDrive: patch => forUser(userId => changeRole(userId, "drive", patch.enabled, () => setDrive(userId, patch))),
 		listenAddresses: () => listenAddresses(deps.interfaces()),
-		setServe: (protocol, patch) => forUser(userId => settings(() => setServe(userId, protocol, patch))),
+		setServe: (protocol, patch) =>
+			forUser(userId => changeRole(userId, protocol, patch.enabled, () => setServe(userId, protocol, patch))),
 		credentials: protocol =>
 			forUser(async userId => {
 				try {
@@ -829,12 +1038,15 @@ export function createMountsService(deps: MountsServiceDeps): MountsService {
 
 				return DONE
 			}),
+		refreshCacheUsage: () => {
+			measureCache()
+		},
 		clearCache: () =>
 			forUser(userId =>
 				queue(async () => {
 					const pending = (await uploads(userId)) ?? run.status?.uploads ?? null
 
-					if ((pending?.pending ?? 0) + (pending?.errored ?? 0) > 0) {
+					if (waiting(pending) > 0) {
 						return fail("uploadsPending")
 					}
 
@@ -851,11 +1063,15 @@ export function createMountsService(deps: MountsServiceDeps): MountsService {
 					const { state, cache } = dirs(userId)
 					const cleared = await supervisor.callMounts("clearCache", { stateDir: state, dir: cache }, userId)
 
-					await apply(userId)
+					if (cleared.ok && hostUser === userId) {
+						parkedUploads = 0
+						schedulePush()
+					}
+
+					await applyNow(userId)
 
 					if (hostUser === userId) {
-						run.cacheAsked = false
-						askCacheUsage(userId)
+						measureCache(true)
 					}
 
 					return cleared.ok ? DONE : cleared
@@ -896,9 +1112,14 @@ export function createMountsService(deps: MountsServiceDeps): MountsService {
 			}
 
 			const userId = await signedInUser()
-			const pending = userId === null ? null : await uploads(userId)
+			const pending = userId === null ? 0 : waiting(await uploads(userId))
+			const parked = userId === hostUser ? parkedUploads : 0
 
-			if ((pending?.pending ?? 0) !== 0 && !(await deps.dialogs.confirmSignOut(pending?.pending ?? 0))) {
+			if (pending > 0) {
+				if (!(await deps.dialogs.confirmSignOut(pending))) {
+					return false
+				}
+			} else if (parked > 0 && !(await deps.dialogs.confirmParkedSignOut(parked))) {
 				return false
 			}
 

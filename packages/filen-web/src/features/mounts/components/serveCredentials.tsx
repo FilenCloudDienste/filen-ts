@@ -113,7 +113,9 @@ function CustomCredentialsDialog({
 						}}
 					/>
 					{refusal === null ? (
-						<FieldDescription id={`${id}-secret-hint`}>{t("credentialsCustomHint")}</FieldDescription>
+						<FieldDescription id={`${id}-secret-hint`}>
+							{t(protocol === "s3" ? "credentialsCustomHintS3" : "credentialsCustomHint")}
+						</FieldDescription>
 					) : (
 						<FieldError id={`${id}-secret-hint`}>{refusal}</FieldError>
 					)}

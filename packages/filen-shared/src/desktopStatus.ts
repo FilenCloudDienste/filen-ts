@@ -129,8 +129,8 @@ export function mountsStatus(overview: DesktopMountsOverview): Record<string, un
 				...mountsError(serve.error)
 			})),
 		cache: {
-			used: formatBytes(cache.usedBytes),
-			free: formatBytes(cache.freeBytes),
+			...(cache.usedBytes === null ? {} : { used: formatBytes(cache.usedBytes) }),
+			...(cache.freeBytes === null ? {} : { free: formatBytes(cache.freeBytes) }),
 			...nonZero({ pendingUploads: cache.pendingUploads, erroredFiles: cache.erroredFiles })
 		}
 	}

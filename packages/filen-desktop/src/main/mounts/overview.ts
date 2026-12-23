@@ -11,7 +11,7 @@ import type {
 } from "@filen/shared/desktop"
 import { HTTPS_PROTOCOLS, type NativeMountsStatus, SERVE_PROTOCOLS } from "../../shared/nativeProtocol.ts"
 import { listenAddressKind } from "./addresses.ts"
-import { defaultServe, type MountsConfig } from "./store.ts"
+import { defaultServe, type MountsConfig, uploadsCache } from "./store.ts"
 
 // nfs has no server on Windows.
 export function offeredProtocols(platform: NodeJS.Platform): DesktopServeProtocol[] {
@@ -45,7 +45,13 @@ export interface MountsOverviewInput {
 	status: NativeMountsStatus | null
 	// The last mountsApply failed as a whole.
 	applyError: DesktopMountsError | null
+	// The servers the last apply left out, so the host reports nothing for them, and why.
+	leftOut: ReadonlyMap<string, DesktopMountsError>
+	// null while unmeasured.
 	cache: { usedBytes: number; freeBytes: number } | null
+	// Files the cache held when the last role that uploads them, rclone or its host stopped, not uploaded until one runs
+	// again. Not shown while one is on its way.
+	parkedUploads: number
 	fingerprints: ReadonlyMap<DesktopServeProtocol, string>
 	platform: NodeJS.Platform
 }
@@ -72,6 +78,12 @@ function roleView(input: MountsOverviewInput, role: DesktopMountsRole, enabled: 
 
 	if (input.applyError !== null) {
 		return { state: "error", error: input.applyError }
+	}
+
+	const leftOut = input.leftOut.get(role)
+
+	if (leftOut !== undefined) {
+		return { state: "error", error: leftOut }
 	}
 
 	const { state } = input.host
@@ -122,6 +134,11 @@ export function mountsOverview(input: MountsOverviewInput): DesktopMountsOvervie
 		}
 	})
 
+	const roles = [{ role: "drive" as const, ...drive }, ...serves.map(serve => ({ role: serve.protocol, ...serve }))]
+	const uploaderComes = roles.some(
+		({ role, enabled, state, readOnly }) => enabled && state === "starting" && uploadsCache(role, readOnly)
+	)
+
 	return {
 		host: input.host,
 		available: input.available,
@@ -131,10 +148,11 @@ export function mountsOverview(input: MountsOverviewInput): DesktopMountsOvervie
 		serves,
 		protocols,
 		cache: {
-			usedBytes: input.cache?.usedBytes ?? 0,
-			freeBytes: input.cache?.freeBytes ?? 0,
+			usedBytes: input.cache?.usedBytes ?? null,
+			freeBytes: input.cache?.freeBytes ?? null,
 			pendingUploads: input.status?.uploads?.pending ?? 0,
-			erroredFiles: input.status?.uploads?.errored ?? 0
+			erroredFiles: input.status?.uploads?.errored ?? 0,
+			...(input.parkedUploads > 0 && !uploaderComes ? { parkedUploads: input.parkedUploads } : {})
 		},
 		tuning: config.tuning,
 		notices: config.notices

@@ -130,6 +130,7 @@ function CacheGroup() {
 	}
 
 	const pending = cache.pendingUploads > 0
+	const parked = cache.parkedUploads ?? 0
 
 	async function clear(): Promise<void> {
 		setClearing("running")
@@ -151,6 +152,12 @@ function CacheGroup() {
 					description={t("cachePending", { count: cache.pendingUploads })}
 				/>
 			) : null}
+			{parked > 0 ? (
+				<SettingsRow
+					label={t("cachePendingLabel")}
+					description={t("cacheParked", { count: parked })}
+				/>
+			) : null}
 			{cache.erroredFiles > 0 ? (
 				<SettingsRow
 					label={t("cacheErroredLabel")}
@@ -165,6 +172,7 @@ function CacheGroup() {
 				<Button
 					variant="outline"
 					aria-label={t("cacheClear")}
+					// Not for files left behind: that count may be out of date, and the clear itself refuses while they wait.
 					disabled={pending || clearing !== null}
 					onClick={() => {
 						setClearing("confirm")

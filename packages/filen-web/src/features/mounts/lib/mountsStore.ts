@@ -98,6 +98,67 @@ export function useMountsAggregate(): MountsAggregate | null {
 	return useMountsStore(state => aggregateMountsState(state.overview))
 }
 
+function refreshCacheUsage(): void {
+	mountsApi().refreshCacheUsage()
+}
+
+// For what shows the cache's size: the shell measures it when this mounts, when the window gains focus and once its host
+// runs, and answers with the overview (it bounds how often).
+export function useRefreshCacheUsage(): void {
+	const running = useMountsStore(state => state.overview?.host.state === "running")
+
+	useEffect(() => {
+		if (!running) {
+			return
+		}
+
+		refreshCacheUsage()
+		window.addEventListener("focus", refreshCacheUsage)
+
+		return () => {
+			window.removeEventListener("focus", refreshCacheUsage)
+		}
+	}, [running])
+}
+
+// How long an answer that would name the cache's size waits for its first measurement.
+export const CACHE_USAGE_WAIT_MS = 2000
+
+// The overview for a one-off answer: asks for a measurement as the pages above do, and waits for it only while no size is
+// known. null until the shell's first overview.
+export async function overviewWithCacheUsage(): Promise<DesktopMountsOverview | null> {
+	const { overview } = useMountsStore.getState()
+
+	if (overview?.host.state !== "running") {
+		return overview
+	}
+
+	if (overview.cache.usedBytes !== null) {
+		refreshCacheUsage()
+
+		return overview
+	}
+
+	await new Promise<void>(resolve => {
+		const timer = setTimeout(done, CACHE_USAGE_WAIT_MS)
+		const unsubscribe = useMountsStore.subscribe(state => {
+			if (state.overview?.cache.usedBytes !== null) {
+				done()
+			}
+		})
+
+		function done(): void {
+			clearTimeout(timer)
+			unsubscribe()
+			resolve()
+		}
+
+		refreshCacheUsage()
+	})
+
+	return useMountsStore.getState().overview
+}
+
 // The drive's live transfers, followed only while `active` and the caller is mounted: the shell polls them only
 // while some page listens.
 export function useMountsStats(active: boolean): DesktopMountsStats | null {

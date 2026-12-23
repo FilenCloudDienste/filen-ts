@@ -5,12 +5,12 @@ import { queryClient } from "@/queries/client"
 import { accountQueryGet } from "@/queries/account"
 import { cachedDirectoryName, driveNamesQueryKey } from "@/features/drive/queries/drive"
 import { useSyncStore } from "@/features/sync/lib/syncStore"
-import { useMountsStore } from "@/features/mounts/lib/mountsStore"
+import { overviewWithCacheUsage } from "@/features/mounts/lib/mountsStore"
 import { AssistantToolError } from "@/features/assistant/tools/format"
 import { optionalString, type ToolAdapter } from "@/features/assistant/tools/entities"
 
 // get_desktop_status over the sync and mounts overviews the desktop app holds and keeps current (desktopHost.tsx loads
-// them app-wide): no IPC, no request.
+// them app-wide): no request, and no IPC but the one that has the drive cache's size measured.
 
 // A pair's remote directory by name as the app already holds it: the account root's label, the name entry the sync
 // screens read (useRemoteDirectoryName), or a cached listing row. null when none holds it; never fetched here.
@@ -32,13 +32,13 @@ export const getDesktopStatusTool: ToolAdapter = (input, scope) => {
 	}
 
 	if (input["section"] === "mounts") {
-		const overview = useMountsStore.getState().overview
+		return overviewWithCacheUsage().then(overview => {
+			if (overview === null) {
+				throw new AssistantToolError(MOUNTS_NOT_LOADED_ERROR)
+			}
 
-		if (overview === null) {
-			throw new AssistantToolError(MOUNTS_NOT_LOADED_ERROR)
-		}
-
-		return Promise.resolve({ value: mountsStatus(overview) })
+			return { value: mountsStatus(overview) }
+		})
 	}
 
 	const overview = useSyncStore.getState().overview

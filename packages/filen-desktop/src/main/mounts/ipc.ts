@@ -1,15 +1,7 @@
 import { type } from "arktype"
 import type { DesktopCredentialProtocol, DesktopDrivePatch, DesktopServeCredentials, DesktopServePatch } from "@filen/shared/desktop"
 import { CHANNELS, type MountsCall, mountsChannel, type MountsSubscription } from "../../shared/channels.ts"
-import {
-	basicAuthSchema,
-	driveLetterSchema,
-	listenHostSchema,
-	portSchema,
-	s3AuthSchema,
-	serveProtocolSchema,
-	vfsTuningSchema
-} from "../../shared/nativeProtocol.ts"
+import { driveLetterSchema, listenHostSchema, portSchema, serveProtocolSchema, vfsTuningSchema } from "../../shared/nativeProtocol.ts"
 import { pinned } from "../../shared/schema.ts"
 import { type CheckedCall, checkedCalls, type IpcMain, pageOf, registerCalls } from "../pages.ts"
 import { rootIdSchema } from "../sync/ipc.ts"
@@ -42,9 +34,17 @@ const servePatchSchema = pinned<DesktopServePatch>()(
 	})
 )
 
-// rclone's own limits (no ":" in a basic credential, an alphanumeric s3 key id); credentialsProblem then judges the
-// strength.
-const credentialsSchema = pinned<DesktopServeCredentials>()(basicAuthSchema.or(s3AuthSchema))
+// The shape only: what rclone cannot take is the user's typing, refused by credentialsProblem as `credentialsInvalid`.
+const credentialTextSchema = type("string <= 4096")
+
+const credentialsSchema = pinned<DesktopServeCredentials>()(
+	type({ kind: "'basic'", user: credentialTextSchema, password: credentialTextSchema, "+": "reject" }).or({
+		kind: "'s3'",
+		accessKeyId: credentialTextSchema,
+		secretAccessKey: credentialTextSchema,
+		"+": "reject"
+	})
+)
 
 const call = checkedCalls<MountsService>("mounts")
 
@@ -63,6 +63,7 @@ const CALLS: Record<MountsCall, CheckedCall<MountsService>> = {
 	setCredentials: call(type([credentialProtocolSchema, credentialsSchema]), (service, _page, args) => service.setCredentials(...args)),
 	regenerateCredentials: call(type([credentialProtocolSchema]), (service, _page, [protocol]) => service.regenerateCredentials(protocol)),
 	setTuning: call(type([vfsTuningSchema]), (service, _page, [tuning]) => service.setTuning(tuning)),
+	refreshCacheUsage: call(type([]), service => service.refreshCacheUsage()),
 	clearCache: call(type([]), service => service.clearCache()),
 	installFuse: call(type([]), service => service.installFuse()),
 	revealDrive: call(type([]), service => service.revealDrive()),

@@ -1,7 +1,7 @@
 import { useQueries, useQuery } from "@tanstack/react-query"
 import { measureRow, originUsage, type CacheRow, type MeasuredRow } from "@/features/settings/lib/localCaches"
 import { STORAGE_QUERY_ROOT } from "@/features/settings/lib/storageActions"
-import { useMountsStore } from "@/features/mounts/lib/mountsStore"
+import { useMountsStore, useRefreshCacheUsage } from "@/features/mounts/lib/mountsStore"
 import { noDiskPersister } from "@/queries/persist"
 
 // A size: undefined while it is measured, null when it could not be.
@@ -52,7 +52,9 @@ export function useOriginUsage(): RowSize {
 	return query.isPending ? undefined : query.isError ? null : query.data
 }
 
-// The drive cache as the shell last reported it; it only knows while its host runs.
+// The drive cache as the shell last measured it, asked again while this is mounted; it only knows while its host runs.
 export function useNetworkDriveCacheBytes(): number | null {
+	useRefreshCacheUsage()
+
 	return useMountsStore(state => (state.overview?.host.state === "running" ? state.overview.cache.usedBytes : null))
 }

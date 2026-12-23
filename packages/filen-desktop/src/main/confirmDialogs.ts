@@ -1,5 +1,5 @@
 import type { MessageBoxOptions } from "electron"
-import { shellText } from "./shellStrings.ts"
+import { shellPlural, shellText } from "./shellStrings.ts"
 
 // The button order of main's confirms is fixed: the desktop e2e presses them on Windows by Electron's button id (100 +
 // index, or the common button's id for a label Electron shows as one, such as Cancel), so a reorder must change these
@@ -32,5 +32,35 @@ export function openCopiesSignOutOptions(detail: string): MessageBoxOptions & { 
 		cancelId: 0,
 		message: shellText("shellOpenInAppSignOutTitle"),
 		detail
+	}
+}
+
+// The confirm before the last role that uploads is switched off with uploads waiting: Wait first and the default, Turn off
+// anyway second.
+export const TURN_OFF_ANYWAY = 1
+
+export function lastRoleOffOptions(waiting: number): MessageBoxOptions & { buttons: string[] } {
+	return {
+		type: "warning",
+		buttons: [shellText("shellWait"), shellText("shellTurnOffAnyway")],
+		defaultId: 0,
+		cancelId: 0,
+		message: shellText("shellSignOutUploadingTitle"),
+		detail: shellPlural("shellTurnOffUploadingDetail", waiting)
+	}
+}
+
+// The sign-out confirm for files the drive left on this device when the last role that uploads them went: Wait first and the
+// default, Sign out second.
+export const PARKED_SIGN_OUT = 1
+
+export function parkedSignOutOptions(parked: number): MessageBoxOptions & { buttons: string[] } {
+	return {
+		type: "warning",
+		buttons: [shellText("shellWait"), shellText("shellSignOut")],
+		defaultId: 0,
+		cancelId: 0,
+		message: shellText("shellSignOutParkedTitle"),
+		detail: shellPlural("shellSignOutParkedDetail", parked)
 	}
 }
