@@ -34,6 +34,19 @@ export interface ModelImporter {
 	abandon(pageId?: number): Promise<void>
 }
 
+// A disk filling up may take only a part of a write, without an error.
+async function writeAll(handle: FileHandle, bytes: Uint8Array, at: number): Promise<void> {
+	for (let offset = 0; offset < bytes.byteLength;) {
+		const { bytesWritten } = await handle.write(bytes, offset, bytes.byteLength - offset, at + offset)
+
+		if (bytesWritten === 0) {
+			throw Object.assign(new Error("nothing written"), { code: "ENOSPC" })
+		}
+
+		offset += bytesWritten
+	}
+}
+
 export function createModelImporter(modelsRoot: string): ModelImporter {
 	const sessions = new Map<number, Session>()
 
@@ -124,7 +137,7 @@ export function createModelImporter(modelsRoot: string): ModelImporter {
 			}
 
 			try {
-				await session.handle.write(bytes, 0, bytes.byteLength, offset)
+				await writeAll(session.handle, bytes, offset)
 			} catch (error) {
 				await drop(session)
 

@@ -57,7 +57,8 @@
 		"./executables": "./src/executables.ts",
 		"./fileExtensions": "./src/fileExtensions.ts",
 		"./driveKeepBoth": "./src/driveKeepBoth.ts",
-		"./transferRetry": "./src/transferRetry.ts"
+		"./transferRetry": "./src/transferRetry.ts",
+		"./throttle": "./src/throttle.ts"
 	},
 	"scripts": {
 		"typecheck": "pnpm run \"/^typecheck:/\"",

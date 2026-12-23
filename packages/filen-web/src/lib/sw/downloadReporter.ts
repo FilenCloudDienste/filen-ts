@@ -1,6 +1,6 @@
 import { DOWNLOAD_GONE, plainErrorDTO, type ErrorDTO } from "@/lib/sdk/errors"
 import { SW_DOWNLOAD_HEARTBEAT_MS, type SwDownloadStatus } from "@/lib/sw/protocol"
-import { PROGRESS_THROTTLE_MS, throttle } from "@/lib/throttle"
+import { PROGRESS_THROTTLE_MS, throttle } from "@filen/shared/throttle"
 import type { TransferRetryState } from "@filen/shared/transferRetry"
 
 // The service worker's side of a browser-streamed download's outcome. The browser's download manager

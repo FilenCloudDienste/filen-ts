@@ -2,7 +2,7 @@ import { createHash } from "node:crypto"
 import { mkdtemp, readFile, rm, stat, writeFile, mkdir } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import { afterEach, beforeEach, describe, expect, it } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { AssistantModelFiles } from "@filen/shared/dom/assistantModel/manifest"
 import { createModelImporter } from "../main/assistant/importer.ts"
 import { inspectModel } from "../assistant/modelDir.ts"
@@ -25,6 +25,35 @@ const MODEL: AssistantModelFiles = {
 }
 const [ONE, TWO] = MODEL.shards.map(shard => shard.file) as [string, string]
 
+// Bytes the next writes of a file handle may take, one entry each, as a filling disk cuts them short; every write past
+// the list goes through whole.
+const writes = vi.hoisted(() => ({ script: [] as number[] }))
+
+vi.mock("node:fs/promises", async importOriginal => {
+	const fs = await importOriginal<typeof import("node:fs/promises")>()
+	const open = async (...args: Parameters<typeof fs.open>) => {
+		const handle = await fs.open(...args)
+		const write = handle.write.bind(handle) as (
+			data: Uint8Array,
+			offset: number,
+			length: number,
+			position: number
+		) => Promise<{ bytesWritten: number; buffer: Uint8Array }>
+
+		return Object.assign(handle, {
+			write: (data: Uint8Array, offset: number, length: number, position: number) => {
+				const most = writes.script.shift() ?? length
+
+				return most === 0
+					? Promise.resolve({ bytesWritten: 0, buffer: data })
+					: write(data, offset, Math.min(most, length), position)
+			}
+		})
+	}
+
+	return { ...fs, open }
+})
+
 let root: string
 
 beforeEach(async () => {
@@ -32,6 +61,7 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
+	writes.script = []
 	await rm(root, { recursive: true, force: true })
 })
 
@@ -61,6 +91,18 @@ describe("assistant model import", () => {
 		expect((await send(importer, TWO, SECOND)).at(-1)).toEqual({ ok: true, value: "verified" })
 		expect(new Uint8Array(await readFile(path.join(root, MODEL.id, ONE)))).toEqual(FIRST)
 		expect(await inspectModel(root, MODEL)).toEqual({ presentBytes: 42_000, verifiedBytes: 42_000, complete: true })
+	})
+
+	it("writes the rest of a chunk the disk took only in part, and reports a disk that takes nothing as full", async () => {
+		const importer = createModelImporter(root)
+
+		writes.script = [40, 7]
+		expect((await send(importer, ONE, FIRST)).at(-1)).toEqual({ ok: true, value: "verified" })
+		expect(new Uint8Array(await readFile(path.join(root, MODEL.id, ONE)))).toEqual(FIRST)
+
+		writes.script = [40, 0]
+		expect((await send(importer, TWO, SECOND)).at(-1)).toMatchObject({ ok: false, error: "storage-full" })
+		await expect(stat(path.join(root, MODEL.id, TWO))).rejects.toThrow()
 	})
 
 	it("answers present for a shard the engine has verified already, and writes nothing", async () => {

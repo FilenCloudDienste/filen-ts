@@ -12,7 +12,7 @@ import type {
 	ResyncProgressMessage
 } from "@filen/sdk-rs"
 import { log } from "@/lib/log"
-import { throttle } from "@/lib/throttle"
+import { throttle } from "@filen/shared/throttle"
 import { WATCHDOG_MS } from "@/features/drive/lib/searchStatus.logic"
 
 // Worker-side lifecycle for the SDK's cache-backed search. `CacheSearch`/`CacheSearchWindow` are

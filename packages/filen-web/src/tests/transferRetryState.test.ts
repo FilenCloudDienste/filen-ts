@@ -4,7 +4,7 @@ import { activeStatusLabelKey, retryStatusLabelKey } from "@/features/transfers/
 import { rowOf } from "@/features/transfers/lib/nativeTransfers.logic"
 import { DownloadReporter } from "@/lib/sw/downloadReporter"
 import { plainErrorDTO } from "@/lib/sdk/errors"
-import { PROGRESS_THROTTLE_MS } from "@/lib/throttle"
+import { PROGRESS_THROTTLE_MS } from "@filen/shared/throttle"
 import type { SwDownloadStatus } from "@/lib/sw/protocol"
 import { makeTransfer } from "@/tests/fixtures/transfers"
 

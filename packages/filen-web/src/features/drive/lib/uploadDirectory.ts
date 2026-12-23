@@ -1,7 +1,7 @@
 import { toast } from "sonner"
 import { refuseOffline } from "@/lib/refuseOffline"
 import { dirnameOf, isOsJunkName, nameCollisionKey, pathSegmentDepth, sumBytes } from "@filen/shared"
-import { PROGRESS_THROTTLE_MS, throttle } from "@/lib/throttle"
+import { PROGRESS_THROTTLE_MS, throttle } from "@filen/shared/throttle"
 import { errorLabel } from "@/lib/i18n/errorLabel"
 import type { ErrorDTO } from "@/lib/sdk/errors"
 import { fileNamed, remoteNameMap } from "@/features/drive/lib/uploadNames"

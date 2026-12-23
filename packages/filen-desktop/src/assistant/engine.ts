@@ -3,6 +3,7 @@ import type { AssistantGenerateRequest } from "@filen/shared/assistant"
 import type { DesktopAssistantError, DesktopAssistantLoaded, DesktopAssistantUpdate } from "@filen/shared/desktop"
 import { downloadModelShards, ModelDownloadError, type Connectivity, type StreamingHasher } from "@filen/shared/dom/assistantModel/download"
 import type { AssistantModelFiles } from "@filen/shared/dom/assistantModel/manifest"
+import { PROGRESS_THROTTLE_MS, throttle } from "@filen/shared/throttle"
 import type { Llama, LlamaContext, LlamaGpuType, LlamaModel } from "node-llama-cpp"
 import { ENGINE_BACKENDS, failure, type EngineBackend, type FromEngine, type ToEngine } from "../shared/assistantProtocol.ts"
 import { LlamaSlotModel, type GenerateUpdate } from "@filen/assistant-node"
@@ -51,8 +52,9 @@ const WATCHDOG_BATCH_TOKENS = 512
 
 const PRIME_USER = "Hi"
 
+// llama.cpp's own reports of a failed allocation, and node-llama-cpp's refusals before one.
 function isOutOfMemory(text: string): boolean {
-	return /out of memory|cannot allocate|allocation failed|failed to allocate|unable to allocate|insufficient memory|bad_alloc|\boom\b/i.test(
+	return /out of memory|cannot allocate|allocation failed|failed to allocate|unable to allocate|insufficient memory|bad_alloc|\boom\b|too large for the available|not enough vram/i.test(
 		text
 	)
 }
@@ -75,6 +77,14 @@ function downloadError(error: unknown): DesktopAssistantError {
 	}
 
 	return error instanceof Error && error.name === "AbortError" ? "aborted" : "network"
+}
+
+// One backend's try at the model.
+interface Attempt {
+	// Its binary runs.
+	started: boolean
+	// llama.cpp logged that memory ran out. What a load or a context rejects with names no reason.
+	outOfMemory: boolean
 }
 
 type Reply = Extract<FromEngine, { t: "reply" }>["result"]
@@ -103,6 +113,10 @@ export function createEngine(deps: EngineDeps): Engine {
 	async function runDownload(model: AssistantModelFiles, baseUrl: string, dir: string): Promise<void> {
 		const previous = download
 		const controller = new AbortController()
+		// The download reports every chunk of the network's.
+		const progress = throttle((receivedBytes: number, waiting: boolean) => {
+			deps.send({ t: "progress", receivedBytes, waiting })
+		}, PROGRESS_THROTTLE_MS)
 		const run = (async () => {
 			await previous?.done.catch(() => undefined)
 			controller.signal.throwIfAborted()
@@ -115,7 +129,7 @@ export function createEngine(deps: EngineDeps): Engine {
 				connectivity: deps.connectivity,
 				signal: controller.signal,
 				onProgress: ({ receivedBytes, waiting }) => {
-					deps.send({ t: "progress", receivedBytes, waiting })
+					progress(receivedBytes, waiting)
 				}
 			})
 		})()
@@ -126,6 +140,8 @@ export function createEngine(deps: EngineDeps): Engine {
 		try {
 			await run
 		} finally {
+			progress.flush()
+
 			if (download?.controller === controller) {
 				download = null
 			}
@@ -175,7 +191,8 @@ export function createEngine(deps: EngineDeps): Engine {
 	async function loadOn(
 		module: LlamaModule,
 		backend: EngineBackend,
-		{ modelPath, sequenceTokens, primeSystem }: { modelPath: string; sequenceTokens: number; primeSystem: string }
+		{ modelPath, sequenceTokens, primeSystem }: { modelPath: string; sequenceTokens: number; primeSystem: string },
+		attempt: Attempt
 	): Promise<DesktopAssistantLoaded & Loaded> {
 		const llama = await module.getLlama({
 			gpu: toGpu(backend),
@@ -184,10 +201,16 @@ export function createEngine(deps: EngineDeps): Engine {
 			progressLogs: false,
 			logLevel: module.LlamaLogLevel.warn,
 			logger: (level, message) => {
+				// Warnings are of allocations it does without.
+				if ((level === module.LlamaLogLevel.error || level === module.LlamaLogLevel.fatal) && isOutOfMemory(message)) {
+					attempt.outOfMemory = true
+				}
+
 				log(level === module.LlamaLogLevel.info ? "info" : "warn", `llama.cpp: ${message}`)
 			}
 		})
 
+		attempt.started = true
 		deps.send({ t: "started", backend })
 
 		try {
@@ -238,6 +261,7 @@ export function createEngine(deps: EngineDeps): Engine {
 				...(msPerToken > 0 ? { promptBatchMs: msPerToken * WATCHDOG_BATCH_TOKENS } : {})
 			}
 		} catch (error) {
+			// Its log lines may arrive after the failure they explain; all have once this settles.
 			await llama.dispose().catch(() => undefined)
 
 			throw error
@@ -259,16 +283,24 @@ export function createEngine(deps: EngineDeps): Engine {
 		const module = await deps.llama()
 		const supported = (await module.getLlamaGpuTypes("supported")).flatMap(gpu => toBackend(gpu) ?? [])
 		const errors: string[] = []
+		let outOfMemory = false
 
 		for (const backend of backendOrder([...supported, "cpu"], call.exclude)) {
 			deps.send({ t: "trying", backend })
 
+			const attempt: Attempt = { started: false, outOfMemory: false }
+
 			try {
-				const result = await loadOn(module, backend, {
-					modelPath: path.join(call.dir, first.file),
-					sequenceTokens: call.sequenceTokens,
-					primeSystem: call.primeSystem
-				})
+				const result = await loadOn(
+					module,
+					backend,
+					{
+						modelPath: path.join(call.dir, first.file),
+						sequenceTokens: call.sequenceTokens,
+						primeSystem: call.primeSystem
+					},
+					attempt
+				)
 
 				loaded = { llama: result.llama, model: result.model, context: result.context, slots: result.slots }
 
@@ -283,14 +315,20 @@ export function createEngine(deps: EngineDeps): Engine {
 			} catch (error) {
 				const message = messageOf(error)
 
-				// Another backend would not have more memory than the one that ran out of it.
-				if (isOutOfMemory(message)) {
-					return failure("out-of-memory", message)
+				// The next one may have more memory (a GPU's is its own). The last to start decides: one without a binary here,
+				// as the CPU on an Apple silicon Mac, says nothing.
+				if (attempt.started) {
+					outOfMemory = attempt.outOfMemory || isOutOfMemory(message)
 				}
 
 				log("warn", `assistant engine: ${backend} did not load: ${message}`)
 				errors.push(`${backend}: ${message}`)
 			}
+		}
+
+		// Another load may find the memory: the engine and its files are fine.
+		if (outOfMemory) {
+			return failure("out-of-memory", errors.join("\n"))
 		}
 
 		if (await discardDamaged(call.model, call.dir, store)) {

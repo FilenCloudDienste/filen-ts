@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { throttle } from "@/lib/throttle"
+import { throttle } from "@filen/shared/throttle"
 
 describe("throttle", () => {
 	beforeEach(() => {

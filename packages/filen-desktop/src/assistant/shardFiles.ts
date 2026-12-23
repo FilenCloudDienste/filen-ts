@@ -9,19 +9,20 @@ import { checkpointName, readVerified, replaceVerified } from "./modelDir.ts"
 // The shared download's store over plain files in the engine's process (synchronous calls, as on OPFS sync access
 // handles; the process does nothing else meanwhile).
 
-// A full disk raises the name the shared download maps to "storage-full", from the write itself.
+// The name the shared download maps to "storage-full".
+function storageFull(): Error {
+	const error = new Error("Storage is full")
+
+	error.name = "QuotaExceededError"
+
+	return error
+}
+
+// A full disk is reported as such, from the write itself.
 function writeError(error: unknown): unknown {
 	const code = (error as NodeJS.ErrnoException | null)?.code
 
-	if (code === "ENOSPC" || code === "EDQUOT") {
-		const quota = new Error("Storage is full")
-
-		quota.name = "QuotaExceededError"
-
-		return quota
-	}
-
-	return error
+	return code === "ENOSPC" || code === "EDQUOT" ? storageFull() : error
 }
 
 class FdFile implements ShardFile {
@@ -43,9 +44,20 @@ class FdFile implements ShardFile {
 		return readSync(this.fd, buffer, 0, buffer.length, at)
 	}
 
+	// All of it: a disk filling up may take only a part of a write, without an error.
 	write(buffer: Uint8Array, { at }: { at: number }): number {
 		try {
-			return writeSync(this.fd, buffer, 0, buffer.length, at)
+			for (let offset = 0; offset < buffer.length;) {
+				const written = writeSync(this.fd, buffer, offset, buffer.length - offset, at + offset)
+
+				if (written === 0) {
+					throw storageFull()
+				}
+
+				offset += written
+			}
+
+			return buffer.length
 		} catch (error) {
 			throw writeError(error)
 		}

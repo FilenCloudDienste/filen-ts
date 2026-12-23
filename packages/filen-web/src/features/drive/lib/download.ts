@@ -5,7 +5,7 @@ import { runOp } from "@/lib/actions/outcome"
 import { asErrorDTO } from "@/lib/sdk/errors"
 import { refuseOffline } from "@/lib/refuseOffline"
 import { asDirectoryOrFile, isDirectoryItem, type DriveItem } from "@/features/drive/lib/item"
-import { throttle, PROGRESS_THROTTLE_MS } from "@/lib/throttle"
+import { throttle, PROGRESS_THROTTLE_MS } from "@filen/shared/throttle"
 import {
 	saveDownload,
 	triggerSwDownload,

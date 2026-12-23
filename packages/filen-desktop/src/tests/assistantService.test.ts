@@ -275,6 +275,124 @@ describe("assistant service", () => {
 		expect(owner.events).toContainEqual({ kind: "exited" })
 	})
 
+	it("does not tell the page of a crash its load recovers from, only of one after the load", async () => {
+		const { service, processes, page } = setup()
+		const owner = page(1)
+		const loading = service.load(owner, MODEL, OPTIONS)
+
+		await engineCalled(processes, 0)
+		processes[0]?.emit({ t: "trying", backend: "vulkan" })
+		processes[0]?.exit(-1)
+		await engineCalled(processes, 1)
+		processes[1]?.emit({ t: "reply", id: 1, result: { ok: true, value: { specialTokens: [], backend: "cpu" } } })
+		expect(await loading).toMatchObject({ ok: true })
+		expect(owner.events).toEqual([])
+
+		processes[1]?.exit(-1)
+		expect(owner.events).toEqual([{ kind: "exited" }])
+	})
+
+	it.each([
+		["no backend runs", { ok: false, error: "unavailable", message: "cpu: no binary" }, "unavailable"],
+		["the engine dies before trying any", null, "unavailable"],
+		["the load's answer is not in the protocol", { ok: true, value: {} }, "load-failed"]
+	])("leaves it to the load's answer when %s", async (_name, result, error) => {
+		const stateFile = memoryFile()
+		const { service, processes, page } = setup({ stateFile })
+
+		// The process may also end by itself while the load still deals with its answer.
+		stateFile.write = () => {
+			processes[0]?.exit(-1)
+
+			return Promise.resolve()
+		}
+
+		const owner = page(1)
+		const loading = service.load(owner, MODEL, OPTIONS)
+
+		await engineCalled(processes, 0)
+
+		if (result === null) {
+			processes[0]?.exit(-1)
+		} else {
+			processes[0]?.emit({ t: "reply", id: 1, result })
+		}
+
+		expect(await loading).toMatchObject({ ok: false, error })
+		expect(owner.events).toEqual([])
+	})
+
+	it("tells the page of an engine that ends after a load it refused", async () => {
+		const { service, processes, page } = setup()
+		const owner = page(1)
+		const loading = service.load(owner, MODEL, OPTIONS)
+
+		await engineCalled(processes, 0)
+		processes[0]?.emit({ t: "reply", id: 1, result: { ok: false, error: "missing", message: "gone" } })
+		await loading
+		processes[0]?.exit(-1)
+		expect(owner.events).toEqual([{ kind: "exited" }])
+	})
+
+	it.each([
+		["is released", (service: AssistantService, owner: Page) => service.release(owner)],
+		["goes", (service: AssistantService, owner: Page) => service.pageGone(owner.id)],
+		["is stopped", (service: AssistantService) => service.stop()],
+		["is wiped", (service: AssistantService) => service.wipe()]
+	])("starts no next engine for a page that %s between two", async (_name, end) => {
+		const stateFile = memoryFile()
+		let saved: () => void = () => undefined
+
+		stateFile.write = () =>
+			new Promise(resolve => {
+				saved = resolve
+			})
+
+		const { service, processes, page } = setup({ stateFile })
+		const owner = page(1)
+		const loading = service.load(owner, MODEL, OPTIONS)
+
+		await engineCalled(processes, 0)
+		processes[0]?.emit({ t: "trying", backend: "vulkan" })
+		processes[0]?.exit(-1)
+		await new Promise(resolve => setImmediate(resolve))
+		// Another page letting go is not this one.
+		service.release(page(2))
+		await end(service, owner)
+		saved()
+
+		expect(await loading).toMatchObject({ ok: false, error: "aborted" })
+		expect(processes).toHaveLength(1)
+	})
+
+	it("starts no engine for a page released before it got one, and does not count one released at its start as unusable", async () => {
+		const early = setup()
+		const first = early.page(1)
+		const starting = [early.service.load(first, MODEL, OPTIONS), early.service.download(first, MODEL, "https://cdn.example/gguf/")]
+
+		early.service.release(first)
+
+		for (const result of await Promise.all(starting)) {
+			expect(result).toMatchObject({ ok: false, error: "aborted" })
+		}
+
+		expect(early.processes).toHaveLength(0)
+
+		const stateFile = memoryFile()
+		const late = setup({ stateFile })
+		const second = late.page(1)
+
+		stateFile.read = () => {
+			late.service.release(second)
+
+			return Promise.resolve(null)
+		}
+
+		expect(await late.service.load(second, MODEL, OPTIONS)).toMatchObject({ ok: false, error: "aborted" })
+		expect(late.processes[0]?.killed).toBe(true)
+		expect(await late.service.available()).toBe(true)
+	})
+
 	it("runs one page's engine at a time and ends it when that page goes", async () => {
 		const { service, processes, page } = setup()
 		const first = page(1)

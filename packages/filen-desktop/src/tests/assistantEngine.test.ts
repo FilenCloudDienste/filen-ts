@@ -43,6 +43,7 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
+	writes.script = []
 	await rm(root, { recursive: true, force: true })
 })
 
@@ -113,12 +114,66 @@ async function placeModel(verified: boolean): Promise<void> {
 	}
 }
 
+// writeSync cut short as a filling disk does it: one entry per call, the bytes it may take (null: all of them) or the
+// error it raises. Every write past the list goes through whole.
+const writes = vi.hoisted(() => ({ script: [] as (number | null | Error)[] }))
+
+vi.mock("node:fs", async importOriginal => {
+	const fs = await importOriginal<typeof import("node:fs")>()
+	const writeSync = (fd: number, buffer: Uint8Array, offset: number, length: number, position: number) => {
+		const next = writes.script.shift() ?? null
+
+		if (next instanceof Error) {
+			throw next
+		}
+
+		return next === 0 ? 0 : fs.writeSync(fd, buffer, offset, Math.min(next ?? length, length), position)
+	}
+
+	return { ...fs, writeSync }
+})
+
 // A node-llama-cpp whose backends fail to start as `failures` says.
 function failingLlama(supported: (false | "metal" | "cuda" | "vulkan")[], failure: (gpu: unknown) => Error): LlamaModule {
 	return {
 		getLlamaGpuTypes: vi.fn(() => Promise.resolve(supported)),
 		getLlama: vi.fn((options?: { gpu?: unknown }) => Promise.reject(failure(options?.gpu))),
 		LlamaLogLevel: { info: "info", warn: "warn" }
+	} as unknown as LlamaModule
+}
+
+interface Attempt {
+	// What getLlama rejects with: the backend never started.
+	binary?: string
+	// What llama.cpp logged, and what loadModel then rejects with.
+	logs?: ["error" | "warn", string][]
+	message?: string
+}
+
+// A node-llama-cpp whose backends start, and fail as its real one does: llama.cpp's reason goes to the log only, its
+// last line once the load has rejected.
+function loadingLlama(attempts: { vulkan?: Attempt; metal?: Attempt; cpu: Attempt }): LlamaModule {
+	return {
+		getLlamaGpuTypes: () => Promise.resolve([...(attempts.vulkan ? ["vulkan"] : []), ...(attempts.metal ? ["metal"] : []), false]),
+		getLlama: ({ gpu, logger }: { gpu: "vulkan" | "metal" | false; logger(level: string, message: string): void }) => {
+			const attempt = attempts[gpu === false ? "cpu" : gpu] ?? {}
+
+			if (attempt.binary !== undefined) {
+				return Promise.reject(new Error(attempt.binary))
+			}
+
+			return Promise.resolve({
+				loadModel: () => Promise.reject(new Error(attempt.message ?? "Failed to load model")),
+				dispose: () => {
+					for (const [level, message] of attempt.logs ?? []) {
+						logger(level, message)
+					}
+
+					return Promise.resolve()
+				}
+			})
+		},
+		LlamaLogLevel: { fatal: "fatal", error: "error", warn: "warn", info: "info" }
 	} as unknown as LlamaModule
 }
 
@@ -146,6 +201,74 @@ describe("assistant engine: download", () => {
 		expect(progress.at(-1)).toEqual({ t: "progress", receivedBytes: 100_000, waiting: false })
 		// The hasher checkpoints go once their shard is verified.
 		await expect(stat(path.join(dir, `${MODEL.shards[0]?.file ?? ""}.sha256-state`))).rejects.toThrow()
+	})
+
+	it("reports a shard of many chunks a few times a second, and its last bytes before the reply", async () => {
+		const chunk = 100
+		const data = [FIRST, SECOND]
+		const { sent, call } = engineWith({
+			fetchShard: url => {
+				const body = data[MODEL.shards.findIndex(shard => url.endsWith(shard.file))] ?? new Uint8Array()
+				let at = 0
+
+				return Promise.resolve(
+					new Response(
+						new ReadableStream<Uint8Array>({
+							pull: controller => {
+								if (at >= body.length) {
+									controller.close()
+
+									return
+								}
+
+								controller.enqueue(body.slice(at, at + chunk))
+								at += chunk
+							}
+						}),
+						{ headers: { "Content-Length": String(body.length) } }
+					)
+				)
+			}
+		})
+		const started = performance.now()
+
+		expect(await call({ op: "download", model: MODEL, baseUrl: BASE, dir })).toEqual({ ok: true, value: null })
+
+		const progress = sent.filter(message => message.t === "progress")
+
+		// One a window, the first at once and the last with the reply.
+		expect(progress.length).toBeLessThanOrEqual(Math.ceil((performance.now() - started) / 100) + 2)
+		expect(sent.slice(-2)).toEqual([
+			{ t: "progress", receivedBytes: 100_000, waiting: false },
+			{ t: "reply", id: 1, result: { ok: true, value: null } }
+		])
+	})
+
+	it("writes the rest of a chunk the disk took only in part", async () => {
+		const [first, second] = MODEL.shards.map(shard => shard.file) as [string, string]
+		const { call } = engineWith({ fetchShard: host({ [first]: FIRST, [second]: SECOND }).fetchShard })
+
+		writes.script = [40, 7]
+		expect(await call({ op: "download", model: MODEL, baseUrl: BASE, dir })).toEqual({ ok: true, value: null })
+		expect(writes.script).toEqual([])
+		expect(new Uint8Array(await readFile(path.join(dir, first)))).toEqual(FIRST)
+	})
+
+	it.each([
+		["an error", Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC" })],
+		["nothing written", 0]
+	])("reports a disk that fills up within a chunk (%s) as full, and resumes it right", async (_name, full) => {
+		const [first, second] = MODEL.shards.map(shard => shard.file) as [string, string]
+		const { fetchShard, requests } = host({ [first]: FIRST, [second]: SECOND })
+		const { call } = engineWith({ fetchShard })
+
+		writes.script = [40, full]
+		expect(await call({ op: "download", model: MODEL, baseUrl: BASE, dir })).toMatchObject({ ok: false, error: "storage-full" })
+		// Not taken for a dropped connection, which would fetch the shard again at once.
+		expect(requests.map(request => request.file).sort()).toEqual([first, second])
+
+		expect(await call({ op: "download", model: MODEL, baseUrl: BASE, dir })).toEqual({ ok: true, value: null })
+		expect(new Uint8Array(await readFile(path.join(dir, first)))).toEqual(FIRST)
 	})
 
 	it("continues a partial shard with a Range request and skips a verified one", async () => {
@@ -242,15 +365,56 @@ describe("assistant engine: load", () => {
 		expect(sent.filter(message => message.t === "trying")).toEqual([{ t: "trying", backend: "cpu" }])
 	})
 
-	it("stops at a backend that ran out of memory: another has no more of it", async () => {
+	it("goes on to the CPU after a GPU ran out of memory, and is out of memory once the CPU did too", async () => {
 		await placeModel(true)
 
 		const { sent, call } = engineWith({
-			llama: () => Promise.resolve(failingLlama(["cuda", "vulkan", false], () => new Error("ggml: failed to allocate buffer")))
+			llama: () =>
+				Promise.resolve(
+					loadingLlama({
+						vulkan: { logs: [["error", "ggml_backend_vk_buffer: failed to allocate Vulkan0 buffer of size 2740937888"]] },
+						cpu: { logs: [["error", "llama_model_load: error loading model: unable to allocate CPU_REPACK buffer"]] }
+					})
+				)
 		})
 
 		expect(await call(loadCall())).toMatchObject({ ok: false, error: "out-of-memory" })
-		expect(sent.filter(message => message.t === "trying")).toHaveLength(1)
+		expect(sent.filter(message => message.t === "trying")).toHaveLength(2)
+		// Nothing points at the files: they are not read again.
+		expect(sent.some(message => message.t === "verifying")).toBe(false)
+	})
+
+	it("is out of memory when the only backend that started was: a CPU build that is not shipped has no say", async () => {
+		await placeModel(true)
+
+		const { call } = engineWith({
+			llama: () =>
+				Promise.resolve(
+					loadingLlama({
+						metal: { message: "A context size of 8192 with 3 sequences is too large for the available VRAM" },
+						cpu: { binary: "No binary found" }
+					})
+				)
+		})
+
+		expect(await call(loadCall())).toMatchObject({ ok: false, error: "out-of-memory" })
+	})
+
+	it("is unavailable when the last backend to start failed for another reason than memory", async () => {
+		await placeModel(true)
+
+		const { call } = engineWith({
+			llama: () =>
+				Promise.resolve(
+					loadingLlama({
+						vulkan: { logs: [["error", "failed to allocate Vulkan0 buffer"]] },
+						// llama.cpp warns about buffers it does without.
+						cpu: { logs: [["warn", "failed to allocate the layer input device buffer, using host copies"]] }
+					})
+				)
+		})
+
+		expect(await call(loadCall())).toMatchObject({ ok: false, error: "unavailable" })
 	})
 
 	it("refuses a generation with no model loaded", async () => {

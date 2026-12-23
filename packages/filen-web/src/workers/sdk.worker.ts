@@ -116,7 +116,7 @@ import {
 	type ListReportDTO
 } from "@/lib/sdk/jobErrors"
 import { log, type LogEntry } from "@/lib/log"
-import { PROGRESS_THROTTLE_MS, throttle } from "@/lib/throttle"
+import { PROGRESS_THROTTLE_MS, throttle } from "@filen/shared/throttle"
 import {
 	cacheDirs,
 	cacheSharedDirContext,

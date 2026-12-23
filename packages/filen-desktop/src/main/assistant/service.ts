@@ -113,6 +113,15 @@ interface Child {
 	// Ended on purpose: what it had pending was stopped, not crashed.
 	stopped: boolean
 	exited: boolean
+	// A load() waits for it: a crash is that load's to recover from, or to answer.
+	loading: boolean
+}
+
+// A page's call that needs a process, from before it has one until it answers.
+interface Start {
+	pageId: number
+	// The page let go meanwhile: no process is started for it.
+	stopped: boolean
 }
 
 const CRASHED = failure("crashed", "The assistant engine stopped")
@@ -123,6 +132,7 @@ export function createAssistantService(deps: AssistantServiceDeps): AssistantSer
 	const serial = serialQueue()
 	let child: Child | null = null
 	let state: EngineState | null = null
+	const starts = new Set<Start>()
 	const importer = createModelImporter(deps.modelsRoot)
 
 	async function readState(): Promise<EngineState> {
@@ -157,7 +167,8 @@ export function createAssistantService(deps: AssistantServiceDeps): AssistantSer
 		}
 	}
 
-	function exited(current: Child): void {
+	// `tell`: not for an end a load() handles. The page takes the event as its engine lost, and gives up that load.
+	function exited(current: Child, tell: boolean): void {
 		if (current.exited) {
 			return
 		}
@@ -173,7 +184,10 @@ export function createAssistantService(deps: AssistantServiceDeps): AssistantSer
 		}
 
 		current.pending.clear()
-		current.page.send(CHANNELS.assistantEvent, { kind: "exited" } satisfies DesktopAssistantEvent)
+
+		if (tell) {
+			current.page.send(CHANNELS.assistantEvent, { kind: "exited" } satisfies DesktopAssistantEvent)
+		}
 	}
 
 	function onMessage(current: Child, raw: unknown): void {
@@ -226,10 +240,35 @@ export function createAssistantService(deps: AssistantServiceDeps): AssistantSer
 		}
 	}
 
-	function kill(current: Child): void {
+	function kill(current: Child, tell = true): void {
 		current.stopped = true
+		exited(current, tell)
 		current.proc.kill()
-		exited(current)
+	}
+
+	// Ends what runs for `pageId` (for every page without one), and keeps its calls from starting another process.
+	function letGo(pageId?: number): void {
+		for (const start of starts) {
+			if (pageId === undefined || start.pageId === pageId) {
+				start.stopped = true
+			}
+		}
+
+		if (child !== null && (pageId === undefined || child.page.id === pageId)) {
+			kill(child)
+		}
+	}
+
+	async function starting<T>(page: Page, run: (start: Start) => Promise<T>): Promise<T> {
+		const start: Start = { pageId: page.id, stopped: false }
+
+		starts.add(start)
+
+		try {
+			return await run(start)
+		} finally {
+			starts.delete(start)
+		}
 	}
 
 	// The process for `page`, started when there is none; another page's goes first (only one page runs the model).
@@ -248,7 +287,17 @@ export function createAssistantService(deps: AssistantServiceDeps): AssistantSer
 
 		const proc = deps.fork()
 
-		const current: Child = { proc, page, nextId: 1, pending: new Map(), trying: null, started: null, stopped: false, exited: false }
+		const current: Child = {
+			proc,
+			page,
+			nextId: 1,
+			pending: new Map(),
+			trying: null,
+			started: null,
+			stopped: false,
+			exited: false,
+			loading: false
+		}
 
 		proc.on("message", raw => {
 			onMessage(current, raw)
@@ -258,7 +307,7 @@ export function createAssistantService(deps: AssistantServiceDeps): AssistantSer
 				deps.log.warn(`assistant: engine exited (${String(code)})`)
 			}
 
-			exited(current)
+			exited(current, !current.loading)
 		})
 
 		for (const stream of [proc.stdout, proc.stderr]) {
@@ -276,7 +325,7 @@ export function createAssistantService(deps: AssistantServiceDeps): AssistantSer
 
 	function call(current: Child, body: EngineCall): Promise<DesktopAssistantResult<unknown>> {
 		if (current.exited) {
-			return Promise.resolve(CRASHED)
+			return Promise.resolve(current.stopped ? STOPPED : CRASHED)
 		}
 
 		const id = current.nextId++
@@ -298,6 +347,7 @@ export function createAssistantService(deps: AssistantServiceDeps): AssistantSer
 	}
 
 	async function load(
+		start: Start,
 		page: Page,
 		model: AssistantModelFiles,
 		options: DesktopAssistantLoadOptions
@@ -306,11 +356,17 @@ export function createAssistantService(deps: AssistantServiceDeps): AssistantSer
 
 		// A backend that crashes the process is left out and the next one tried, in a new process.
 		for (;;) {
+			if (start.stopped) {
+				return STOPPED
+			}
+
 			const current = childFor(page)
 
 			if (current === null) {
 				return failure("unavailable", "The assistant engine is not in this build")
 			}
+
+			current.loading = true
 
 			const known = await readState()
 
@@ -330,11 +386,12 @@ export function createAssistantService(deps: AssistantServiceDeps): AssistantSer
 				const loaded = loadedSchema(result.value)
 
 				if (loaded instanceof type.errors) {
-					kill(current)
+					kill(current, false)
 
 					return failure("load-failed", "The assistant engine answered an invalid load")
 				}
 
+				current.loading = false
 				deps.log.info(`assistant: model loaded on ${loaded.backend}`)
 
 				return { ok: true, value: loaded }
@@ -357,13 +414,15 @@ export function createAssistantService(deps: AssistantServiceDeps): AssistantSer
 			if (result.error === "crashed" || result.error === "unavailable") {
 				deps.log.warn(`assistant: no backend runs here; the page's engine is used instead: ${redact(result.message)}`)
 				await saveState({ ...known, unusable: true })
-				kill(current)
+				kill(current, false)
 				await serial(() => deleteModels(deps.modelsRoot, null)).catch((error: unknown) => {
 					deps.log.warn(`assistant: unusable models not deleted: ${error instanceof Error ? error.message : String(error)}`)
 				})
 
 				return failure("unavailable", result.message)
 			}
+
+			current.loading = false
 
 			return result
 		}
@@ -378,21 +437,27 @@ export function createAssistantService(deps: AssistantServiceDeps): AssistantSer
 		inspect: model => inspectModel(deps.modelsRoot, model),
 		otherModels: id => otherModels(deps.modelsRoot, id),
 		deleteModels: keep => serial(() => deleteModels(deps.modelsRoot, keep)),
-		download: async (page, model, baseUrl) => {
-			const dir = await ensureModelDir(deps.modelsRoot, model.id)
-			const current = childFor(page)
+		download: (page, model, baseUrl) =>
+			starting(page, async start => {
+				const dir = await ensureModelDir(deps.modelsRoot, model.id)
 
-			if (current === null) {
-				return failure("unavailable", "The assistant engine is not in this build")
-			}
+				if (start.stopped) {
+					return STOPPED
+				}
 
-			return (await call(current, { op: "download", model, baseUrl, dir })) as DesktopAssistantResult<null>
-		},
+				const current = childFor(page)
+
+				if (current === null) {
+					return failure("unavailable", "The assistant engine is not in this build")
+				}
+
+				return (await call(current, { op: "download", model, baseUrl, dir })) as DesktopAssistantResult<null>
+			}),
 		cancelDownload: page => {
 			owned(page)?.proc.postMessage({ t: "cancelDownload" })
 		},
 		importChunk: (page, model, file, offset, bytes, last) => serial(() => importer.chunk(page.id, model, file, offset, bytes, last)),
-		load: (page, model, options) => load(page, model, options),
+		load: (page, model, options) => starting(page, start => load(start, page, model, options)),
 		generate: async (page, gen, request, updates) => {
 			const current = owned(page)
 
@@ -413,28 +478,18 @@ export function createAssistantService(deps: AssistantServiceDeps): AssistantSer
 			}
 		},
 		release: page => {
-			const current = owned(page)
-
-			if (current !== null) {
-				kill(current)
-			}
+			letGo(page.id)
 		},
 		pageGone: pageId => {
-			if (child !== null && child.page.id === pageId) {
-				kill(child)
-			}
+			letGo(pageId)
 
 			void serial(() => importer.abandon(pageId))
 		},
 		stop: () => {
-			if (child !== null) {
-				kill(child)
-			}
+			letGo()
 		},
 		wipe: async () => {
-			if (child !== null) {
-				kill(child)
-			}
+			letGo()
 
 			await serial(() => importer.abandon())
 

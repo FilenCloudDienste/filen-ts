@@ -27,7 +27,7 @@ import { downloadModelShards, globalConnectivity, type ModelDownloadProgress, ty
 import { blobGgufRead, readGgufSpecialTokens } from "@/features/assistant/runtime/gguf"
 import { modelDirectory, readVerified, VERIFIED_FILE } from "@/features/assistant/runtime/modelStore"
 import { log } from "@/lib/log"
-import { PROGRESS_THROTTLE_MS, throttle } from "@/lib/throttle"
+import { PROGRESS_THROTTLE_MS, throttle } from "@filen/shared/throttle"
 
 // Runs the on-device model: its own module worker (and its own bundle, so the engine's ~380 KB never
 // reaches the page) that downloads the model into OPFS and drives wllama. wllama starts its own nested

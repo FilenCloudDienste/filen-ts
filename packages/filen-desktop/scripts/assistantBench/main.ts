@@ -490,7 +490,8 @@ app.on("window-all-closed", () => undefined)
 main()
 	.catch((e: unknown) => {
 		console.error(e)
-		process.exitCode = 1
+		// app.quit() ignores process.exitCode, and the wrapper would go on to an earlier run's results.
+		app.exit(1)
 	})
 	.finally(() => {
 		clearInterval(sampler)
