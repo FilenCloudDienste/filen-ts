@@ -55,14 +55,28 @@ vi.mock("@/components/ui/pressables", () => ({
 		children,
 		onPress,
 		enabled,
-		accessibilityLabel
+		accessibilityLabel,
+		accessibilityRole,
+		accessibilityState
 	}: {
 		children?: ReactNode
 		onPress?: () => void
 		enabled?: boolean
 		accessibilityLabel?: string
+		accessibilityRole?: string
+		accessibilityState?: { selected?: boolean }
 	}) =>
-		createElement("button", { "data-enabled": String(enabled !== false), "aria-label": accessibilityLabel, onClick: onPress }, children)
+		createElement(
+			"button",
+			{
+				"data-enabled": String(enabled !== false),
+				"data-role": accessibilityRole,
+				"data-selected": accessibilityState?.selected === undefined ? undefined : String(accessibilityState.selected),
+				"aria-label": accessibilityLabel,
+				onClick: onPress
+			},
+			children
+		)
 }))
 vi.mock("@expo/vector-icons/Ionicons", () => ({ default: ({ name }: { name: string }) => createElement("i", { "data-icon": name }) }))
 vi.mock("@/components/drivePreview/previewAudio", () => ({
@@ -199,6 +213,40 @@ describe("PlaylistToolbar while playing", () => {
 		const labels = Array.from(container.querySelectorAll("button")).map(button => button.getAttribute("aria-label"))
 
 		expect(labels).toEqual(expect.arrayContaining(["audio_clear_queue", "audio_previous_track", "pause", "audio_next_track"]))
+	})
+
+	it("gives every control a role and a label", () => {
+		const { container } = render(<PlaylistToolbar />)
+		const buttons = Array.from(container.querySelectorAll("button"))
+
+		expect(buttons).toHaveLength(6)
+
+		for (const button of buttons) {
+			expect(button.dataset["role"]).toBe("button")
+			expect(button.getAttribute("aria-label")).toBeTruthy()
+		}
+	})
+
+	it.each([true, false])("exposes shuffle as a control with selected=%s", shuffleEnabled => {
+		mocks.state = { ...mocks.state, shuffleEnabled }
+
+		const { container } = render(<PlaylistToolbar />)
+		const button = buttonWithIcon(container, "shuffle-outline")
+
+		expect(button.getAttribute("aria-label")).toBe("audio_shuffle")
+		expect(button.dataset["selected"]).toBe(String(shuffleEnabled))
+	})
+
+	it.each([
+		["none", "audio_repeat_off"],
+		["queue", "audio_repeat_all"],
+		["track", "audio_repeat_track"]
+	])("names the repeat mode %s in the label", (loopMode, label) => {
+		mocks.state = { ...mocks.state, loopMode }
+
+		const { container } = render(<PlaylistToolbar />)
+
+		expect(buttonWithIcon(container, "repeat-outline").getAttribute("aria-label")).toBe(label)
 	})
 })
 

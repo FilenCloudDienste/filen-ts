@@ -4,7 +4,7 @@ import { type HeaderItem } from "@/components/ui/header"
 import SettingsHeader from "@/components/ui/settingsHeader"
 import { ScreenBody } from "@/components/ui/safeAreaView"
 import VirtualList from "@/components/ui/virtualList"
-import ListEmpty, { NoResultsEmpty } from "@/components/ui/listEmpty"
+import ListEmpty, { NoResultsEmpty, LoadErrorEmpty } from "@/components/ui/listEmpty"
 import Button from "@/components/ui/button"
 import useClearSelectionOnFocusChange from "@/hooks/useClearSelectionOnFocusChange"
 import { router } from "@/lib/router"
@@ -220,10 +220,22 @@ export function Playlists() {
 							alerts.error(result.error)
 						}
 					}}
-					emptyComponent={() =>
-						searchActive ? (
-							<NoResultsEmpty />
-						) : (
+					emptyComponent={() => {
+						// Without data neither "no playlists" nor "no results" is known to be true.
+						if (playlistsQuery.status === "error" && !playlistsQuery.data) {
+							return (
+								<LoadErrorEmpty
+									title={t("could_not_load_playlists")}
+									onRetry={() => void playlistsQuery.refetch()}
+								/>
+							)
+						}
+
+						if (searchActive) {
+							return <NoResultsEmpty />
+						}
+
+						return (
 							<ListEmpty
 								icon="musical-note-outline"
 								title={t("no_playlists")}
@@ -238,7 +250,7 @@ export function Playlists() {
 								}
 							/>
 						)
-					}
+					}}
 					renderItem={({ item: playlist }) => {
 						return (
 							<PlaylistRow

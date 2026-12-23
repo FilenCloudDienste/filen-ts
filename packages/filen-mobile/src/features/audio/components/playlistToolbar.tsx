@@ -158,6 +158,9 @@ const PlaylistToolbar = () => {
 								alerts.error(err)
 							})
 						}}
+						accessibilityRole="button"
+						accessibilityLabel={t("audio_shuffle")}
+						accessibilityState={{ selected: shuffleEnabled }}
 					>
 						<Ionicons
 							name="shuffle-outline"
@@ -246,6 +249,10 @@ const PlaylistToolbar = () => {
 								alerts.error(err)
 							})
 						}}
+						accessibilityRole="button"
+						accessibilityLabel={
+							loopMode === "none" ? t("audio_repeat_off") : loopMode === "queue" ? t("audio_repeat_all") : t("audio_repeat_track")
+						}
 					>
 						{loopMode === "track" && (
 							<View className="absolute -top-2 -right-2 bg-blue-500 rounded-full size-4 items-center justify-center">

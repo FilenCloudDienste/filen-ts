@@ -150,6 +150,14 @@ export const media = {
 	audio_loading_track: "Loading track",
 	/** Audio player — accessibility label of the button that stops playback and clears the queue */
 	audio_clear_queue: "Stop and clear queue",
+	/** Audio player — accessibility label of the shuffle toggle; the on/off state is announced separately */
+	audio_shuffle: "Shuffle",
+	/** Audio player — accessibility label of the repeat button while repeat is off */
+	audio_repeat_off: "Repeat off",
+	/** Audio player — accessibility label of the repeat button while the whole queue repeats */
+	audio_repeat_all: "Repeat all",
+	/** Audio player — accessibility label of the repeat button while the current track repeats */
+	audio_repeat_track: "Repeat one",
 	/** Playlists — action-sheet item: add all tracks of this playlist to the playback queue */
 	add_to_queue: "Add to queue",
 	/** Playlists — action-sheet / menu item: start this playlist in shuffle mode */
@@ -217,5 +225,7 @@ export const media = {
 	/** Playlist detail — subtitle shown when the playlist can't be found (e.g. a stale deep link) */
 	playlist_not_found_description: "It may have been deleted.",
 	/** Albums picker — error-state title shown when the device albums could not be loaded */
-	could_not_load_albums: "Couldn't load your albums"
+	could_not_load_albums: "Couldn't load your albums",
+	/** Playlists — error-state title shown when the playlists could not be loaded */
+	could_not_load_playlists: "Couldn't load your playlists"
 } as const
