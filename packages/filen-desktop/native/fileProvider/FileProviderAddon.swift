@@ -11,6 +11,10 @@ import NodeAPI
 private let authServiceName = NSFileProviderServiceName("io.filen.FileProviderAuth")
 // Covers the whole XPC round trip, the extension's launch included, so a hung extension cannot hold a call open.
 private let authTimeout = DispatchTimeInterval.seconds(30)
+// Someone waits for the answer before a dialog.
+private let pendingTimeout = DispatchTimeInterval.seconds(5)
+// The upload progress starts out finished and is updated from the system shortly after it was asked for.
+private let uploadProgressDelay = DispatchTimeInterval.milliseconds(500)
 private let maxIdentifierBytes = 255
 private let maxDisplayNameBytes = 255
 private let maxAuthBytes = 1 << 20
@@ -114,8 +118,9 @@ private func addDomain(env: napi_env?, info: napi_callback_info?) -> napi_value?
 	}
 }
 
-// removeDomain({ identifier }): removes the domain and its replicated files (.removeAll). Nothing is preserved because a
-// removal is a logout or a disable, after which no copy of the account's files may stay on disk.
+// removeDomain({ identifier }): removes the domain and its replicated files but those that were not uploaded yet, which
+// exist nowhere else (.preserveDirtyUserData). Resolves with the path the system names for those, or null. A path does
+// not prove that anything was kept: the caller looks there.
 private func removeDomain(env: napi_env?, info: napi_callback_info?) -> napi_value? {
 	guard let env else {
 		return nil
@@ -126,9 +131,95 @@ private func removeDomain(env: napi_env?, info: napi_callback_info?) -> napi_val
 	}
 
 	return start(env) { pending in
-		NSFileProviderManager.remove(domain(identifier), mode: .removeAll) { _, error in
-			completion(pending)(error)
+		NSFileProviderManager.remove(domain(identifier), mode: .preserveDirtyUserData) { preserved, error in
+			pending.settle(error.map(Outcome.init) ?? .path(preserved?.path))
 		}
+	}
+}
+
+// Counts the items of one page.
+private final class PendingItemsObserver: NSObject, NSFileProviderEnumerationObserver, @unchecked Sendable {
+	private let lock = NSLock()
+	private var count = 0
+	// The page's item count and whether more follow, or what failed.
+	private let finished: @Sendable (Result<(count: Int, more: Bool), Error>) -> Void
+
+	init(finished: @escaping @Sendable (Result<(count: Int, more: Bool), Error>) -> Void) {
+		self.finished = finished
+	}
+
+	func didEnumerate(_ updatedItems: [any NSFileProviderItemProtocol]) {
+		lock.withLock {
+			count += updatedItems.count
+		}
+	}
+
+	func finishEnumerating(upTo nextPage: NSFileProviderPage?) {
+		finished(.success((lock.withLock { count }, nextPage != nil)))
+	}
+
+	func finishEnumeratingWithError(_ error: Error) {
+		finished(.failure(error))
+	}
+}
+
+// pendingItems({ identifier }): how many items have not finished syncing, or null when that is not known: not answered in
+// time, more than the system lists, or none listed while something uploads (the system lists no first upload of a file).
+// The system refreshes its list at an interval, so 0 does not prove that everything is uploaded.
+private func pendingItems(env: napi_env?, info: napi_callback_info?) -> napi_value? {
+	guard let env else {
+		return nil
+	}
+
+	guard let identifier = identifierArgument(env, info) else {
+		return invalid(env, "identifier must be a string of 1 to 255 UTF-8 bytes")
+	}
+
+	return start(env) { pending in
+		DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + pendingTimeout) {
+			pending.settle(.count(nil))
+		}
+
+		guard let manager = NSFileProviderManager(for: domain(identifier)) else {
+			pending.settle(Outcome(.domainUnavailable, "No File Provider manager for the domain"))
+
+			return
+		}
+
+		let uploads = manager.globalProgress(for: .uploading)
+		nonisolated(unsafe) let enumerator = manager.enumeratorForPendingItems()
+		let observer = PendingItemsObserver { result in
+			switch result {
+			case .failure(let error):
+				pending.settle(Outcome(error))
+			case .success((let count, let more)):
+				if more || enumerator.isMaximumSizeReached {
+					pending.settle(.count(nil))
+				} else if count > 0 {
+					pending.settle(.count(count))
+				} else {
+					DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + uploadProgressDelay) {
+						pending.settle(.count(uploads.completedUnitCount < uploads.totalUnitCount ? nil : 0))
+					}
+				}
+			}
+		}
+
+		// Holds the enumerator and its observer until the call settles.
+		guard
+			pending.attach(cleanup: {
+				withExtendedLifetime(observer) {
+					enumerator.invalidate()
+				}
+			})
+		else {
+			enumerator.invalidate()
+
+			return
+		}
+
+		// The pending set starts at an empty page, not at one of the sorted initial pages.
+		enumerator.enumerateItems(for: observer, startingAt: NSFileProviderPage(Data()))
 	}
 }
 
@@ -229,6 +320,7 @@ public func registerModule(env: napi_env?, exports: napi_value?) -> napi_value? 
 	let methods: [(String, napi_callback)] = [
 		("addDomain", addDomain),
 		("removeDomain", removeDomain),
+		("pendingItems", pendingItems),
 		("listDomains", listDomains),
 		("signalWorkingSet", signalWorkingSet),
 		("pushAuth", pushAuth),

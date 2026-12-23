@@ -97,7 +97,7 @@ function fitSize(width: number, height: number, area: Rect): { width: number; he
 	return { width: fit(width, MIN_WINDOW_SIZE.width, area.width), height: fit(height, MIN_WINDOW_SIZE.height, area.height) }
 }
 
-function overlaps(rect: Rect, area: Rect): boolean {
+export function overlaps(rect: Rect, area: Rect): boolean {
 	return (
 		Math.min(rect.x + rect.width, area.x + area.width) > Math.max(rect.x, area.x) &&
 		Math.min(rect.y + rect.height, area.y + area.height) > Math.max(rect.y, area.y)

@@ -102,8 +102,8 @@ export interface MountsServiceDeps {
 		confirmParkedSignOut(parked: number): Promise<boolean>
 		// The last role that uploads is being switched off with `waiting` files not uploaded yet: true to do it anyway.
 		confirmLastRoleOff(waiting: number): Promise<boolean>
-		// Windows: asks, when Filen in File Explorer holds edits not uploaded yet, whether to sign out anyway; true when
-		// none are pending.
+		// Windows and macOS: asks, when Filen in File Explorer or Finder holds edits not uploaded yet, whether to sign out
+		// anyway; true when none are pending.
 		confirmFileProviderSignOut?(): Promise<boolean>
 	}
 	shell: { openPath(target: string): Promise<string> }

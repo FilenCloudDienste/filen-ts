@@ -14,6 +14,7 @@ import {
 	PIN_HASH_PARAMS,
 	retryAtOf,
 	serializeLockRecord,
+	setPin,
 	verifyPin
 } from "../main/appLock.ts"
 import type { VaultCipher } from "../main/sessionVault.ts"
@@ -492,5 +493,31 @@ describe("loadAppLock", () => {
 		await expect(lock.discardUndecryptable(cipher)).resolves.toBe(false)
 		expect(file.data).not.toBeNull()
 		expect(lock.status()).toMatchObject({ enabled: true, locked: true })
+	})
+})
+
+describe("setPin", () => {
+	it("sets no PIN when the first one is not confirmed, and asks for no later one", async () => {
+		const file = memoryFile()
+		const lock = await loadAppLock(file, () => Promise.resolve(fakeCipher()), vi.fn())
+		const confirm = vi.fn(() => Promise.resolve(false))
+
+		await expect(setPin(lock, "1234", null, confirm)).resolves.toEqual({ ok: false, retryAt: null, canceled: true })
+		expect(file.data).toBeNull()
+		expect(lock.status().enabled).toBe(false)
+
+		confirm.mockResolvedValue(true)
+		await expect(setPin(lock, "1234", null, confirm)).resolves.toEqual({ ok: true })
+		await expect(setPin(lock, "5678", "1234", confirm)).resolves.toEqual({ ok: true })
+		expect(confirm).toHaveBeenCalledTimes(2)
+	})
+
+	it("asks nothing before a refusal", async () => {
+		const confirm = vi.fn(() => Promise.resolve(false))
+		const set = vi.fn(() => Promise.resolve({ ok: false as const, retryAt: null }))
+		const status = () => ({ enabled: false, locked: false, unreadable: false, retryAt: null, waitingForSecureStorage: true })
+
+		await expect(setPin({ status, set }, "1234", null, confirm)).resolves.toEqual({ ok: false, retryAt: null })
+		expect(confirm).not.toHaveBeenCalled()
 	})
 })

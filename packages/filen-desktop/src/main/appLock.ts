@@ -251,6 +251,22 @@ export interface AppLock {
 	discardUndecryptable(cipher: VaultCipher | null): Promise<boolean>
 }
 
+// Sets or changes the PIN. A first one that would be set asks before (`confirmFirst`); refused, nothing is changed.
+export async function setPin(
+	lock: Pick<AppLock, "status" | "set">,
+	pin: string,
+	currentPin: string | null,
+	confirmFirst: () => Promise<boolean>
+): Promise<DesktopLockAttempt> {
+	const { enabled, waitingForSecureStorage } = lock.status()
+
+	if (!enabled && !waitingForSecureStorage && !(await confirmFirst())) {
+		return { ok: false, retryAt: null, canceled: true }
+	}
+
+	return lock.set(pin, currentPin)
+}
+
 // The record is encrypted with the session vault's cipher (safeStorage). Where the vault keeps the session in memory
 // only (no OS encryption, Linux basic_text), the record is stored as plain JSON: it holds only a salted scrypt hash,
 // and losing the lock on every launch would be worse. A keyring that comes or goes between runs keeps the file: a

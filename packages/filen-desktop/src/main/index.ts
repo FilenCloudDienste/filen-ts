@@ -60,7 +60,7 @@ import { desktopIdentity, desktopVariant } from "../shared/desktopVariant.ts"
 import type { FromNative, NativeAggregate } from "../shared/nativeProtocol.ts"
 import { offlineStatusPath } from "../shared/offlineLayout.ts"
 import { JOURNAL_FILE, openCopiesRoot } from "../shared/tempLayout.ts"
-import { type AppLock, inactivityLock, loadAppLock } from "./appLock.ts"
+import { type AppLock, inactivityLock, loadAppLock, setPin } from "./appLock.ts"
 import { registerAssistantIpc } from "./assistant/ipc.ts"
 import { createAssistantService } from "./assistant/service.ts"
 import { atomicFile, codedError, errorCode, errorMessage, readStoreFile, type StoreFileRead, writeAtomicSync } from "./atomicFile.ts"
@@ -69,6 +69,8 @@ import { autostartFile, repairAutostart, setAutostart } from "./autostart.ts"
 import {
 	BUSY_CONFIRM_PROCEED,
 	busyConfirmOptions,
+	FINDER_OFF_ANYWAY,
+	finderOffOptions,
 	lastRoleOffOptions,
 	openCopiesSignOutOptions,
 	PARKED_SIGN_OUT,
@@ -120,7 +122,8 @@ import {
 } from "./fileProvider/cloudFiles/paths.ts"
 import { registerFileProviderIpc } from "./fileProvider/ipc.ts"
 import { createFilesAtOnceFile, FILES_AT_ONCE_FILE_NAME, macAppGroupDir } from "./fileProvider/filesAtOnceFile.ts"
-import { createFileProviderService, runsTranslocated } from "./fileProvider/service.ts"
+import { holdsKeptFiles, shortenHome } from "./fileProvider/kept.ts"
+import { createFileProviderService, type FileProviderOffAction, runsTranslocated } from "./fileProvider/service.ts"
 import { createFileProviderStore } from "./fileProvider/store.ts"
 import {
 	acquireInstanceLock,
@@ -185,10 +188,11 @@ import { createOpenInAppService, moveIntoDirectory } from "./openInApp/service.t
 import { createNetworkNudge, createNetworkState } from "./networkNudge.ts"
 import { notificationOpens, notificationsConfig, notificationTag, showsNotification } from "./chatNotifications.ts"
 import { createForegroundRendering } from "./foregroundRendering.ts"
-import { classifyNavigation, isTrustedSender } from "./navigation.ts"
+import { classifyNavigation, isTrustedSender, opensPresenterWindow } from "./navigation.ts"
 import { type AlertTarget, createNotifier, mountsAlertOpens, syncAlertOpens } from "./notifications.ts"
 import { answerPermissionRequest, isPermissionAllowed } from "./permissions.ts"
 import { DEFAULT_PREFS, loadPrefs, nativeSpeedOf, prefsPatchSchema, type PrefsStore, transfersFilesAtOnce } from "./prefs.ts"
+import { createPresenterView, presenterPlacement, type PresenterView, presenterWindowOptions } from "./presenterWindow.ts"
 import { createProxyRecheck, type HostProxy, PROXY_RESOLVE_WAIT_MS, resolveHostProxy } from "./proxy.ts"
 import { createSwBypassLog, registerAppProtocol, registerDevProxy } from "./serve.ts"
 import {
@@ -1435,7 +1439,8 @@ const mountsService = createMountsService({
 		confirmParkedSignOut: confirmParkedMountsSignOut,
 		confirmLastRoleOff,
 		confirmOpenCopies: () => openInAppService.confirmSignOut(),
-		...(PLATFORM === "win32" ? { confirmFileProviderSignOut: confirmCloudFilesSignOut } : {})
+		...(PLATFORM === "win32" ? { confirmFileProviderSignOut: confirmCloudFilesSignOut } : {}),
+		...(PLATFORM === "darwin" ? { confirmFileProviderSignOut: () => fileProvider.confirmOff("signOut") } : {})
 	},
 	shell: { openPath: target => shell.openPath(target) },
 	clipboard: { writeText: text => clipboard.writeText(text) },
@@ -1482,6 +1487,32 @@ const fileProviderStore = createFileProviderStore(
 	warn,
 	{ rereadUnreadable: PLATFORM === "win32" }
 )
+
+// macOS: files of a removed domain that were not uploaded yet: always told, with where they are, as they are the user's
+// only copy. Where no notification can be shown, also as the user allows Filen none, the directory opens.
+async function notifyFinderKept(directory: string): Promise<void> {
+	if (!(await holdsKeptFiles(directory, readdir))) {
+		return
+	}
+
+	info("file provider: files that were not uploaded yet were kept")
+
+	const open = () => {
+		void shell.openPath(directory)
+	}
+	const body = shellText("shellFinderKept", { path: shortenHome(directory, os.homedir()) })
+
+	if (!notifier.notify({ title: "Filen", body, onClick: open, onFailed: open })) {
+		open()
+	}
+}
+
+// macOS: asked before the user's switch-off, sign-out or first PIN; a revoked session cannot wait and never asks.
+async function confirmFinderOff(action: FileProviderOffAction, pending: number | null): Promise<boolean> {
+	const { response } = await messageBoxOn(mainWindow, finderOffOptions(action, pending))
+
+	return response === FINDER_OFF_ANYWAY
+}
 
 let cloudFiles: CloudFilesAddon | null = null
 
@@ -1642,6 +1673,15 @@ const fileProvider = createFileProviderService({
 		}
 	},
 	openPath: target => shell.openPath(target),
+	...(PLATFORM === "darwin"
+		? {
+				onKept: (directory: string) => {
+					void notifyFinderKept(directory)
+				},
+				confirmOff: confirmFinderOff,
+				networkOnline: networkState.online
+			}
+		: {}),
 	...(PLATFORM === "win32"
 		? {
 				windows: {
@@ -2066,10 +2106,56 @@ function trackWindowState(window: BrowserWindow): void {
 	}
 }
 
-// The window's normal bounds and whether it is maximized; null while fullscreen or minimized, and once it is gone.
+// Presenter View's second window, by the app window whose page opens it.
+const presenterViews = new WeakMap<BrowserWindow, PresenterView<BrowserWindow>>()
+
+function presenterViewOf(window: BrowserWindow | null): PresenterView<BrowserWindow> | undefined {
+	return window === null ? undefined : presenterViews.get(window)
+}
+
+// A native Wayland client cannot place its windows: they stay where the compositor puts them.
+const PLACES_WINDOWS = PLATFORM !== "linux" || process.env["XDG_SESSION_TYPE"] !== "wayland"
+
+function trackPresenterView(window: BrowserWindow): PresenterView<BrowserWindow> {
+	const view = createPresenterView<BrowserWindow>({
+		window,
+		locked: isLocked,
+		placement: () =>
+			PLACES_WINDOWS
+				? presenterPlacement(
+						screen.getAllDisplays(),
+						screen.getPrimaryDisplay().id,
+						screen.getDisplayMatching(window.getBounds()).id
+					)
+				: null,
+		options: bounds => presenterWindowOptions(initialColors(nativeTheme.shouldUseDarkColors).color, !app.isPackaged, bounds),
+		workAreaNear: bounds => screen.getDisplayMatching(bounds).workArea,
+		primaryWorkArea: () => screen.getPrimaryDisplay().workArea,
+		changed: notes => {
+			info(notes === null ? "window: presenter view closed" : "window: presenter view opened")
+			// Its input counts too.
+			lockInactivity.rearm()
+			scheduleIdleDestroy()
+		}
+	})
+
+	presenterViews.set(window, view)
+	window.webContents.on("did-create-window", view.created)
+
+	return view
+}
+
+// The window's normal bounds and whether it is maximized; null while fullscreen or minimized, and once it is gone. While
+// the presenter view has it on another display, what it was before.
 function captureWindow(window: BrowserWindow): SavedWindowState | null {
 	if (window.isDestroyed()) {
 		return null
+	}
+
+	const saved = presenterViewOf(window)?.savedState()
+
+	if (saved !== undefined) {
+		return saved
 	}
 
 	return captureState({
@@ -2115,7 +2201,14 @@ function scheduleIdleDestroy(): void {
 		return
 	}
 
-	const idle = () => idleDestroyDue({ visible: window.isVisible(), current: mainWindow === window, unloadHolds, audioPlaying })
+	// The app's window may count as hidden while the presenter window covers it.
+	const idle = () =>
+		idleDestroyDue({
+			visible: window.isVisible() || (presenterViewOf(window)?.window() ?? null) !== null,
+			current: mainWindow === window,
+			unloadHolds,
+			audioPlaying
+		})
 
 	if (!idle()) {
 		return
@@ -2136,6 +2229,8 @@ function lockChanged(): void {
 	if (appLock !== null) {
 		mainWindow?.webContents.send(CHANNELS.lockChanged, appLock.status())
 	}
+
+	presenterViewOf(mainWindow)?.lockChanged()
 
 	lockInactivity.rearm()
 	applyMenu()
@@ -2160,26 +2255,31 @@ function onInputEvent(_event: unknown, input: { type: string }): void {
 	}
 }
 
-// The contents the input listener is on; only while the lock can come, so without a PIN, while locked or under
-// Never no input reaches JS at all.
-let inputContents: WebContents | null = null
+// The contents the input listener is on, the app window's and the presenter window's; only while the lock can come, so
+// without a PIN, while locked or under Never no input reaches JS at all.
+let inputContents: readonly WebContents[] = []
 
 function listenForInput(listen: boolean): void {
-	const contents = listen ? (mainWindow?.webContents ?? null) : null
+	const contents = listen
+		? [mainWindow?.webContents, presenterViewOf(mainWindow)?.window()?.webContents].filter(entry => entry !== undefined)
+		: []
 
-	if (contents === inputContents) {
-		return
+	for (const left of inputContents) {
+		if (!contents.includes(left) && !left.isDestroyed()) {
+			left.off("input-event", onInputEvent)
+		}
 	}
 
-	if (inputContents !== null && !inputContents.isDestroyed()) {
-		inputContents.off("input-event", onInputEvent)
+	for (const added of contents) {
+		if (!inputContents.includes(added)) {
+			added.on("input-event", onInputEvent)
+		}
 	}
 
 	inputContents = contents
-	contents?.on("input-event", onInputEvent)
 }
 
-// "Lock after": no input in Filen's window for the chosen time, hidden time included. Never (0) still locks at launch,
+// "Lock after": no input in Filen's windows for the chosen time, hidden time included. Never (0) still locks at launch,
 // on Lock now and on the OS screen lock.
 const lockInactivity = inactivityLock({
 	lockAfterSeconds: () => currentPrefs().lockAfterSeconds,
@@ -2189,6 +2289,8 @@ const lockInactivity = inactivityLock({
 })
 
 function hideWindow(window: BrowserWindow): void {
+	presenterViewOf(window)?.hiding()
+
 	// Hiding a fullscreen window leaves an empty fullscreen Space behind on macOS.
 	if (window.isFullScreen()) {
 		window.once("leave-full-screen", () => window.hide())
@@ -2264,6 +2366,8 @@ function createWindow(): void {
 	trackWindowState(window)
 	trackWindowBounds(window)
 
+	const presenterView = trackPresenterView(window)
+
 	// Development builds only: Windows and Linux have no View menu to hold the dev tools item. The page's own keys
 	// (zoom, full screen, close) are the web keymap's, so they stay rebindable and a viewer can take them first.
 	if (!app.isPackaged && PLATFORM !== "darwin") {
@@ -2327,7 +2431,11 @@ function createWindow(): void {
 		}
 	})
 
-	window.webContents.setWindowOpenHandler(({ url }) => {
+	window.webContents.setWindowOpenHandler(({ url, frameName }) => {
+		if (opensPresenterWindow(url, frameName)) {
+			return presenterView.open()
+		}
+
 		openExternally(url)
 
 		return { action: "deny" }
@@ -2382,6 +2490,7 @@ function createWindow(): void {
 
 	window.webContents.on("render-process-gone", (_event, details) => {
 		resetPageState()
+		presenterView.gone()
 		assistantService.pageGone(contentsId)
 		// Its uploads' file turns at once, whether the page is reloaded, the window recreated or left closed.
 		transfersService.pageGone(contentsId)
@@ -2493,6 +2602,8 @@ function createWindow(): void {
 			resetPageState()
 			lockInactivity.rearm()
 		}
+
+		presenterView.gone()
 	})
 
 	mainWindow = window
@@ -3143,8 +3254,9 @@ if (!instanceLock.held) {
 	})
 	app.on("activate", showWindow)
 	// Every web contents, including any created later: no <webview>, no new windows and no navigation off the app
-	// origin. A window's own handlers come on top (its window-open handler replaces this default); the legacy-origin
-	// window loads its page through loadURL, which no navigation guard sees.
+	// origin. A window's own handlers come on top (its window-open handler replaces this default: the app window's lets
+	// Presenter View's window through); the legacy-origin window loads its page through loadURL, which no navigation guard
+	// sees.
 	app.on("web-contents-created", (_event, contents) => {
 		contents.on("will-attach-webview", event => {
 			event.preventDefault()
@@ -3500,7 +3612,8 @@ if (!instanceLock.held) {
 			throw new Error("invalid pin")
 		}
 
-		const result = await (await appLockLoading).set(valid[0], valid[1])
+		// A first PIN switches Filen in Finder off.
+		const result = await setPin(await appLockLoading, valid[0], valid[1], () => fileProvider.confirmOff("setPin"))
 
 		if (result.ok) {
 			// Windows: the teardown waits for the helper's unregister, which may fetch changed files first (up to its

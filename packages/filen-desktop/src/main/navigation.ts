@@ -28,6 +28,14 @@ export function classifyNavigation(url: string, appOrigin: string): NavigationVe
 	return verdict.kind === "external" && EXTERNAL_SCHEMES.has(verdict.scheme) ? "external" : "deny"
 }
 
+// The name filen-office's presenter portal opens its window by (PRESENTER_WINDOW_NAME there).
+export const PRESENTER_WINDOW_NAME = "filen-presenter"
+
+// The one window the app's page may open: Presenter View's, an empty document the page fills by script.
+export function opensPresenterWindow(url: string, frameName: string): boolean {
+	return url === "about:blank" && frameName === PRESENTER_WINDOW_NAME
+}
+
 // IPC is answered only for the app's own top-level document, never for another origin a frame was navigated to.
 export function isTrustedSender(senderUrl: string | undefined, appOrigin: string): boolean {
 	return senderUrl !== undefined && classifyNavigation(senderUrl, appOrigin) === "inApp"

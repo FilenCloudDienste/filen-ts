@@ -86,6 +86,11 @@ export function PinDialog({ mode, onClose }: PinDialogProps) {
 				return
 			}
 
+			// The user chose to wait for Finder's uploads: what they typed stays for the next try.
+			if (result.canceled === true) {
+				return
+			}
+
 			setCurrent("")
 			// A first PIN checks no current one: main refused it over a PIN that waits for secure storage.
 			setError(

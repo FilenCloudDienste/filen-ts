@@ -13,6 +13,9 @@ import { domainIdentifier, type FileProviderAuth, fileProviderAuth, type FilePro
 import { CloudFilesError, cloudFilesErrorCode } from "./cloudFiles/errors.ts"
 import type { FileProviderStore } from "./store.ts"
 
+// What the user is about to do that switches the domain off.
+export type FileProviderOffAction = "turnOff" | "signOut" | "setPin"
+
 export interface FileProviderDeps {
 	// macOS 14 or later with the addon present; decided without loading it.
 	supported(): boolean
@@ -30,6 +33,13 @@ export interface FileProviderDeps {
 	translocated(): boolean
 	// `~/Library/CloudStorage`, where Finder keeps each domain's directory; `list` names its directories ([] when absent).
 	cloudStorage: { root: string; list(): Promise<string[]> }
+	// macOS: a removed domain left files that were not uploaded yet at `path`, by the system's word.
+	onKept?(path: string): void
+	// macOS: `pending` items (null: not known, there may be some) have not finished syncing; true to go on with what
+	// switches the domain off all the same.
+	confirmOff?(action: FileProviderOffAction, pending: number | null): Promise<boolean>
+	// macOS: false while the network is known to be gone, so new files may wait that the system never lists.
+	networkOnline?(): boolean
 	// "" on success, else the reason (Electron's shell.openPath).
 	openPath(target: string): Promise<string>
 	openSettings(): Promise<void>
@@ -59,6 +69,10 @@ export interface FileProviderDeps {
 	}
 	log: { info(message: string): void; warn(message: string): void }
 }
+
+// macOS: how long the system may take to list the domain and its pending items before the user is asked without a count.
+// Longer than the addon's own limit for the items, which the domain listing has none of.
+export const PENDING_ITEMS_TIMEOUT_MS = 6_000
 
 // Windows: how long a held switch-off, or another user's root the launch's sweep or a register could not unregister,
 // waits before it is first tried again, while the app runs; each try that fails doubles the wait, up to
@@ -91,6 +105,9 @@ export interface FileProviderService {
 	disable(): Promise<Result<DesktopFileProviderState>>
 	reveal(): Promise<Result<null>>
 	openSettings(): Promise<void>
+	// Asks before a sign-out or a first PIN switches it off while items have not finished syncing; true to go on, also
+	// when nothing is pending or it is off. `disable` asks by itself.
+	confirmOff(action: FileProviderOffAction): Promise<boolean>
 	// Once after startup: a user who has it on gets the domain and the session again.
 	launch(): Promise<void>
 	// The vault holds a new session (a sign-in, a changed password): pushed while switched on.
@@ -119,9 +136,12 @@ function isSystemError(error: unknown): boolean {
 	return error instanceof Error && "domain" in error && error.domain === FILE_PROVIDER_ERROR_DOMAIN
 }
 
-// NSFileProviderError.h: providerNotFound, providerTranslocated and applicationExtensionNotFound.
+// NSFileProviderError.h: providerNotFound, providerTranslocated, domainDisabled, providerDomainNotFound and
+// applicationExtensionNotFound.
 const PROVIDER_NOT_FOUND = -2001
 const PROVIDER_TRANSLOCATED = -2002
+const DOMAIN_DISABLED = -2011
+const DOMAIN_NOT_FOUND = -2013
 const EXTENSION_NOT_FOUND = -2014
 // The addon's XPC call unanswered in time.
 const ADDON_TIMEOUT = 4
@@ -136,6 +156,19 @@ function isGoneDomain(error: unknown): boolean {
 		error.domain === ADDON_ERROR_DOMAIN &&
 		error.code === ADDON_NO_MANAGER
 	)
+}
+
+const UNSERVED: ReadonlySet<unknown> = new Set([
+	PROVIDER_NOT_FOUND,
+	PROVIDER_TRANSLOCATED,
+	DOMAIN_DISABLED,
+	DOMAIN_NOT_FOUND,
+	EXTENSION_NOT_FOUND
+])
+
+// macOS serves no such domain: never registered, gone, or switched off in System Settings. Nothing in it can sync.
+function isUnservedDomain(error: unknown): boolean {
+	return isGoneDomain(error) || (isSystemError(error) && error instanceof Error && "code" in error && UNSERVED.has(error.code))
 }
 
 // The owed removals as written; anything unreadable as none, so the marker cannot stick.
@@ -463,6 +496,74 @@ export function createFileProviderService(deps: FileProviderDeps): FileProviderS
 		}
 	}
 
+	// Every removal of a domain goes through here, so what the system kept of it is always told.
+	async function removeDomain(fp: FileProviderAddon, options: Parameters<FileProviderAddon["removeDomain"]>[0]): Promise<void> {
+		const kept = await fp.removeDomain(options)
+
+		if (typeof kept === "string") {
+			deps.onKept?.(kept)
+		}
+	}
+
+	async function countPending(fp: FileProviderAddon, identifier: string): Promise<number | null> {
+		const domain = (await fp.listDomains()).find(entry => entry.identifier === identifier)
+
+		if (domain?.userEnabled !== true) {
+			return 0
+		}
+
+		const pending = (await fp.pendingItems?.({ identifier })) ?? null
+
+		// The system lists no new file before its first upload, which waits while offline.
+		return pending === 0 && deps.networkOnline?.() === false ? null : pending
+	}
+
+	// How many items of the signed-in user's domain have not finished syncing; null when that is not known, also as macOS
+	// did not answer in time. None where macOS serves no domain of theirs, as waiting would change nothing (a removal
+	// still tells what it kept). The addon loads only for a user who has it on.
+	async function pendingItems(): Promise<number | null> {
+		const userId = deps.supported() ? ((await presentAuth())?.userId ?? registered) : null
+
+		if (userId === null || (registered !== userId && !(await deps.store.enabled(userId)))) {
+			return 0
+		}
+
+		let timer: NodeJS.Timeout | undefined
+
+		try {
+			return await Promise.race([
+				countPending(addon(), domainIdentifier(userId)),
+				new Promise<null>(resolve => {
+					timer = setTimeout(() => {
+						warn("file provider: pending items not read in time")
+						resolve(null)
+					}, PENDING_ITEMS_TIMEOUT_MS)
+				})
+			])
+		} catch (error) {
+			if (isUnservedDomain(error)) {
+				return 0
+			}
+
+			warn(`file provider: pending items not read: ${describe(error)}`)
+
+			return null
+		} finally {
+			clearTimeout(timer)
+		}
+	}
+
+	// Never inside `serial`: an open dialog would hold up the page's state reads and a revoked session's sign-out.
+	async function confirmOff(action: FileProviderOffAction): Promise<boolean> {
+		if (deps.confirmOff === undefined) {
+			return true
+		}
+
+		const pending = await pendingItems()
+
+		return pending === 0 || deps.confirmOff(action, pending)
+	}
+
 	async function writeOwedRemovals(identifiers: readonly string[]): Promise<void> {
 		await (identifiers.length === 0 ? deps.removeOwed.remove() : deps.removeOwed.write(Buffer.from(JSON.stringify(identifiers))))
 	}
@@ -523,7 +624,7 @@ export function createFileProviderService(deps: FileProviderDeps): FileProviderS
 			}
 
 			try {
-				await fp.removeDomain({ identifier })
+				await removeDomain(fp, { identifier })
 
 				if (removeFirst) {
 					await fp.clearAuth({ identifier }).catch(() => undefined)
@@ -620,12 +721,13 @@ export function createFileProviderService(deps: FileProviderDeps): FileProviderS
 		}
 	}
 
-	// The extension forgets the session, then the domain goes with its replicated files. Where the addon asks for it
-	// (Windows), the domain goes first, while the session still serves it, and the session is cleared only once it went:
-	// a removal that failed (the helper refused it as changed files are not all on disk and no session could fetch them,
-	// offline; or a timeout, a crash, an io or os error) keeps the domain and the session, as a later try needs the
-	// session to fetch them, and a root left registered without one could not be finished. There `hold` (a removal the
-	// user did not ask for) leaves the root held when it fails; macOS never gets it.
+	// The extension forgets the session, then the domain goes with its replicated files; those not uploaded yet stay on
+	// disk and are told (removeDomain), as they exist nowhere else. Where the addon asks for it (Windows), the domain goes
+	// first, while the session still serves it, and the session is cleared only once it went: a removal that failed (the
+	// helper refused it as changed files are not all on disk and no session could fetch them, offline; or a timeout, a
+	// crash, an io or os error) keeps the domain and the session, as a later try needs the session to fetch them, and a
+	// root left registered without one could not be finished. There `hold` (a removal the user did not ask for) leaves
+	// the root held when it fails; macOS never gets it.
 	async function teardown(userId: string, hold = false): Promise<void> {
 		const fp = addon()
 		const identifier = domainIdentifier(userId)
@@ -639,7 +741,7 @@ export function createFileProviderService(deps: FileProviderDeps): FileProviderS
 			}
 
 			try {
-				await fp.removeDomain(hold ? { identifier, hold } : { identifier })
+				await removeDomain(fp, hold ? { identifier, hold } : { identifier })
 			} catch (error) {
 				if (ours) {
 					registered = userId
@@ -663,7 +765,7 @@ export function createFileProviderService(deps: FileProviderDeps): FileProviderS
 		}
 
 		try {
-			await fp.removeDomain({ identifier })
+			await removeDomain(fp, { identifier })
 		} catch (error) {
 			await oweRemoval(identifier)
 
@@ -906,8 +1008,12 @@ export function createFileProviderService(deps: FileProviderDeps): FileProviderS
 
 				return currentState()
 			}),
-		disable: () =>
-			result("disable", async () => {
+		disable: async () => {
+			if (!(await confirmOff("turnOff"))) {
+				return result("disable", currentState)
+			}
+
+			return result("disable", async () => {
 				const user = (await presentAuth())?.userId ?? registered
 
 				if (deps.supported() && user !== null) {
@@ -917,7 +1023,8 @@ export function createFileProviderService(deps: FileProviderDeps): FileProviderS
 				}
 
 				return currentState()
-			}),
+			})
+		},
 		reveal: () =>
 			result("reveal", async () => {
 				if (!deps.supported()) {
@@ -949,6 +1056,7 @@ export function createFileProviderService(deps: FileProviderDeps): FileProviderS
 				await deps.openSettings()
 			}
 		},
+		confirmOff,
 		launch: () =>
 			background("launch", async () => {
 				if (!deps.supported()) {

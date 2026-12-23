@@ -67,4 +67,24 @@ describe("app lock settings", () => {
 		expect(desktop.bridge.lock.set).toHaveBeenCalledWith("1234", null)
 		expect(screen.queryByText("Wrong PIN")).toBeNull()
 	})
+
+	it("keeps the typed PIN and says nothing when the user chose to wait for uploads", async () => {
+		useDesktopLock.setState({ status: NONE })
+		desktop.bridge.lock.set.mockResolvedValue({ ok: false, retryAt: null, canceled: true })
+		render(createElement(AppLockSettings))
+
+		fireEvent.click(screen.getByRole("button", { name: "Set PIN" }))
+		fireEvent.change(await screen.findByLabelText("New PIN"), { target: { value: "1234" } })
+		fireEvent.change(screen.getByLabelText("Confirm PIN"), { target: { value: "1234" } })
+		fireEvent.click(screen.getByRole("button", { name: "Save PIN" }))
+
+		await waitFor(() => {
+			expect(desktop.bridge.lock.set).toHaveBeenCalledOnce()
+			expect(screen.getByLabelText<HTMLInputElement>("New PIN").disabled).toBe(false)
+		})
+		expect(screen.getByLabelText<HTMLInputElement>("New PIN").value).toBe("1234")
+		expect(screen.getByLabelText<HTMLInputElement>("Confirm PIN").value).toBe("1234")
+		expect(screen.queryByText(new RegExp(WAITING))).toBeNull()
+		expect(screen.queryByText("Wrong PIN")).toBeNull()
+	})
 })

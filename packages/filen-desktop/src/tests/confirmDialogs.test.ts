@@ -3,6 +3,8 @@ import {
 	BUSY_CONFIRM_CANCEL,
 	BUSY_CONFIRM_PROCEED,
 	busyConfirmOptions,
+	FINDER_OFF_ANYWAY,
+	finderOffOptions,
 	lastRoleOffOptions,
 	openCopiesSignOutOptions,
 	PARKED_SIGN_OUT,
@@ -51,5 +53,26 @@ describe("main's confirm dialogs keep their button order", () => {
 			expect(options.defaultId).toBe(0)
 			expect(options.cancelId).toBe(0)
 		}
+	})
+
+	it("Finder's confirms are [Wait, go on], Wait the default", () => {
+		for (const [action, label] of [
+			["turnOff", "Turn off anyway"],
+			["signOut", "Sign out"],
+			["setPin", "Set PIN anyway"]
+		] as const) {
+			const options = finderOffOptions(action, 2)
+
+			expect(options.buttons).toEqual(["Wait", label])
+			expect(options.buttons[FINDER_OFF_ANYWAY]).toBe(label)
+			expect(options.defaultId).toBe(0)
+			expect(options.cancelId).toBe(0)
+			expect(options.detail).toContain("2 items in Finder haven't finished syncing")
+			expect(finderOffOptions(action, null).detail).toContain("may not be uploaded yet")
+			expect(finderOffOptions(action, null).message).toContain("may still have files to upload")
+		}
+
+		expect(finderOffOptions("setPin", 1).message).toContain("PIN")
+		expect(finderOffOptions("signOut", 1).message).not.toContain("PIN")
 	})
 })

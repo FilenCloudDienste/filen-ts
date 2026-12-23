@@ -125,6 +125,26 @@ describe("createNotifier", () => {
 		expect(notifier.held()).toBe(0)
 	})
 
+	// macOS reports support also where the user allows Filen no notifications: only the failure tells.
+	it("tells who asked that it was not shown, once, and never for one clicked or closed", () => {
+		const { notifier, created } = setup()
+		const onFailed = vi.fn()
+		const onClick = vi.fn()
+
+		for (const body of ["a", "b", "c"]) {
+			notifier.notify({ title: "Filen", body, onClick, onFailed })
+		}
+
+		at(created, 0).emit("click")
+		at(created, 1).emit("close", { reason: "userCanceled" })
+		expect(onFailed).not.toHaveBeenCalled()
+
+		at(created, 2).emit("failed", {}, "no")
+		expect(onFailed).toHaveBeenCalledExactlyOnceWith()
+		expect(onClick).toHaveBeenCalledOnce()
+		expect(notifier.held()).toBe(0)
+	})
+
 	it("holds a bounded number, dropping the oldest", () => {
 		const { notifier } = setup()
 

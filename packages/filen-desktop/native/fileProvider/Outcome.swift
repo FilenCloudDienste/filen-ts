@@ -18,9 +18,21 @@ struct DomainInfo: Sendable {
 	let userEnabled: Bool
 }
 
+private func null(_ env: napi_env) -> napi_value? {
+	var result: napi_value?
+
+	napi_get_null(env, &result)
+
+	return result
+}
+
 enum Outcome: Settlement {
 	case done
 	case domains([DomainInfo])
+	// A path, or null.
+	case path(String?)
+	// A count, or null when it is not known.
+	case count(Int?)
 	case failure(domain: String, code: Int, message: String)
 
 	init(_ error: Error) {
@@ -61,6 +73,16 @@ enum Outcome: Settlement {
 			}
 
 			napi_resolve_deferred(env, deferred, array)
+		case .path(let path):
+			napi_resolve_deferred(env, deferred, path.map { string(env, $0) } ?? null(env))
+		case .count(let count):
+			var number: napi_value?
+
+			if let count {
+				napi_create_int64(env, Int64(count), &number)
+			}
+
+			napi_resolve_deferred(env, deferred, count == nil ? null(env) : number)
 		case .failure(let domain, let code, let message):
 			var error: napi_value?
 			var number: napi_value?

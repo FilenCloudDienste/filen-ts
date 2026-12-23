@@ -22,10 +22,12 @@ export interface Notice {
 	// A later one with the same tag replaces it, instead of stacking a burst.
 	tag?: string
 	onClick?: () => void
+	// The system refused to show it, which only Windows and macOS tell: also where the user allows Filen none.
+	onFailed?: () => void
 }
 
 export interface Notifier {
-	// False: this system shows no notifications.
+	// False: this system shows no notifications. True does not mean it was shown (Notice.onFailed).
 	notify(notice: Notice): boolean
 	held(): number
 }
@@ -55,7 +57,7 @@ export function createNotifier(deps: NotifierDeps): Notifier {
 	const held = new Map<string | ShownNotification, ShownNotification>()
 
 	return {
-		notify: ({ title, body, tag, onClick }) => {
+		notify: ({ title, body, tag, onClick, onFailed }) => {
 			if (!deps.supported()) {
 				return false
 			}
@@ -84,7 +86,10 @@ export function createNotifier(deps: NotifierDeps): Notifier {
 				forget()
 				onClick?.()
 			})
-			shown.on("failed", forget)
+			shown.on("failed", () => {
+				forget()
+				onFailed?.()
+			})
 			shown.on("close", ({ reason }) => {
 				if (!STILL_CLICKABLE.has(reason)) {
 					forget()

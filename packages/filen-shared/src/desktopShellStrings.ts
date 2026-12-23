@@ -192,7 +192,7 @@ export const DESKTOP_SHELL_STRINGS = {
 	 * files still upload. */
 	shellTurnOffUploadingDetail_other:
 		"{{count}} files are not uploaded yet. If you turn this off now, they stay on this device and upload when the network drive or a server that is not read-only is on again.",
-	/** Dialog button that turns off the network drive or the server anyway; shellWait keeps it on. */
+	/** Dialog button that turns off the network drive, the server or Filen in Finder anyway; shellWait keeps it on. */
 	shellTurnOffAnyway: "Turn off anyway",
 	/** Dialog title (Windows) when signing out while Filen in File Explorer still has changes to upload. */
 	shellSignOutCloudFilesTitle: "Filen in File Explorer is still uploading",
@@ -209,7 +209,27 @@ export const DESKTOP_SHELL_STRINGS = {
 	 * held as for a known count. */
 	shellSignOutCloudFilesBusyDetail:
 		"Changes in your Filen directory may not be uploaded yet. If you sign out now, they are kept beside the directory, not uploaded, once the directory is removed from File Explorer. If it can't be removed now, for example because a changed file isn't fully on this PC and can't be downloaded, it stays in File Explorer with nothing kept yet, and Filen tries again while it runs. Until then, files not on this PC can't be opened from it; signing in again makes them available.",
-	/** Dialog button that keeps the user signed in until uploads finish. */
+	/** Notification (macOS): Filen in Finder was switched off, by the user, a sign-out or an app lock PIN, and files that were
+	 * not uploaded yet stay on this Mac. {{path}} is the directory they are in; a click opens it. */
+	shellFinderKept: "Files in Finder that weren't uploaded to Filen yet were kept on this Mac, in {{path}}.",
+	/** Dialog title (macOS) when turning Filen in Finder off or signing out while it has changes to upload, or may have. */
+	shellFinderUploadingTitle: "Filen in Finder may still have files to upload",
+	/** Dialog title (macOS) when setting an app lock PIN, which switches Filen in Finder off, while it has changes to upload,
+	 * or may have. */
+	shellFinderPinTitle: "Setting a PIN turns off Filen in Finder, which may still have files to upload",
+	/** Dialog body (macOS) under shellFinderUploadingTitle or shellFinderPinTitle for one item in Finder. */
+	shellFinderPendingDetail_one:
+		"{{count}} item in Finder hasn't finished syncing. If you don't wait, files that aren't uploaded yet stay on this Mac only, and Filen shows you where they are.",
+	/** Dialog body (macOS) under shellFinderUploadingTitle or shellFinderPinTitle for several items in Finder. */
+	shellFinderPendingDetail_other:
+		"{{count}} items in Finder haven't finished syncing. If you don't wait, files that aren't uploaded yet stay on this Mac only, and Filen shows you where they are.",
+	/** Dialog body (macOS) under shellFinderUploadingTitle or shellFinderPinTitle when macOS didn't say how many items haven't
+	 * finished syncing, or whether any haven't. */
+	shellFinderPendingBusyDetail:
+		"Some files in Finder may not be uploaded yet. If you don't wait, those stay on this Mac only, and Filen shows you where they are.",
+	/** Dialog button (macOS) under shellFinderPinTitle that sets the PIN anyway; shellWait sets none. */
+	shellFinderSetPin: "Set PIN anyway",
+	/** Dialog button that keeps everything as it is until uploads finish. */
 	shellWait: "Wait",
 	/** Dialog button that signs out anyway. */
 	shellSignOut: "Sign out",

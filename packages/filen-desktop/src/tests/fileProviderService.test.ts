@@ -13,6 +13,7 @@ import {
 } from "../main/fileProvider/authFile.ts"
 import { CloudFilesError, type CloudFilesErrorKind, OPEN_IN_ANOTHER_PROGRAM, replyError } from "../main/fileProvider/cloudFiles/errors.ts"
 import { registerFileProviderIpc } from "../main/fileProvider/ipc.ts"
+import { holdsKeptFiles, shortenHome } from "../main/fileProvider/kept.ts"
 import {
 	createFileProviderService,
 	fileProviderDirectory,
@@ -21,6 +22,8 @@ import {
 	heldRetryDelay,
 	fileProviderErrorCode,
 	type FileProviderDeps,
+	type FileProviderService,
+	PENDING_ITEMS_TIMEOUT_MS,
 	runsTranslocated
 } from "../main/fileProvider/service.ts"
 import { createFileProviderStore } from "../main/fileProvider/store.ts"
@@ -58,6 +61,8 @@ function fakeAddon(windows = false) {
 	// What macOS reports for a newly added domain's switch.
 	const added = { userEnabled: true }
 	const cloud: { code: string; kind: CloudFilesErrorKind } = { code: "unsyncedChanges", kind: "reply" }
+	// macOS: what a removal answers, undefined as an addon that names no path, and what pendingItems answers.
+	const mac = { kept: undefined as string | null | undefined, pending: 0 as number | null }
 	// A method named here waits for its promise before it answers.
 	const blocked = new Map<keyof FileProviderAddon, Promise<void>>()
 
@@ -86,7 +91,19 @@ function fakeAddon(windows = false) {
 
 			await maybeFail("removeDomain")
 			domains.delete(identifier)
+
+			return mac.kept
 		},
+		...(windows
+			? {}
+			: {
+					pendingItems: async ({ identifier }: { identifier: string }) => {
+						calls.push(`pending ${identifier}`)
+						await maybeFail("pendingItems")
+
+						return mac.pending
+					}
+				}),
 		listDomains: async () => {
 			await maybeFail("listDomains")
 
@@ -104,10 +121,19 @@ function fakeAddon(windows = false) {
 		...(windows ? { teardownOrder: "removeDomainFirst" as const } : {})
 	}
 
-	return { addon, calls, domains, fail, failure, added, pushed, cloud, blocked, holds }
+	return { addon, calls, domains, fail, failure, added, pushed, cloud, blocked, holds, mac }
 }
 
-function setup(options: { session?: SessionRead; supported?: boolean; pin?: boolean; translocated?: boolean; windows?: boolean } = {}) {
+function setup(
+	options: {
+		session?: SessionRead
+		supported?: boolean
+		pin?: boolean
+		translocated?: boolean
+		windows?: boolean
+		confirmOff?: NonNullable<FileProviderDeps["confirmOff"]>
+	} = {}
+) {
 	const fake = fakeAddon(options.windows)
 	const files = new Map<string, ReturnType<typeof memoryFile>>()
 	const fileFor = (userId: string) => {
@@ -129,6 +155,7 @@ function setup(options: { session?: SessionRead; supported?: boolean; pin?: bool
 		// Windows: the Filen directory, null while it is not there.
 		windowsRoot: "C:\\Users\\a\\Filen" as string | null,
 		openFailure: "",
+		online: true,
 		opened: [] as string[],
 		settingsOpened: 0,
 		addonMissing: false,
@@ -139,6 +166,7 @@ function setup(options: { session?: SessionRead; supported?: boolean; pin?: bool
 	const removeOwed = memoryFile()
 	const warnings: string[] = []
 	const infos: string[] = []
+	const kept: string[] = []
 	// Windows: how often the helper was told to start over, and how often a held switch-off was told.
 	const told = {
 		held: 0,
@@ -169,6 +197,9 @@ function setup(options: { session?: SessionRead; supported?: boolean; pin?: bool
 		pinSet: () => state.pin,
 		translocated: () => options.translocated ?? false,
 		cloudStorage: { root: "/Users/a/Library/CloudStorage", list: () => Promise.resolve(state.cloudStorage) },
+		onKept: target => kept.push(target),
+		networkOnline: () => state.online,
+		...(options.confirmOff === undefined ? {} : { confirmOff: options.confirmOff }),
 		openPath: target => {
 			state.opened.push(target)
 
@@ -204,7 +235,7 @@ function setup(options: { session?: SessionRead; supported?: boolean; pin?: bool
 		log: { info: message => infos.push(message), warn: message => warnings.push(message) }
 	}
 
-	return { ...fake, service: createFileProviderService(deps), state, files: fileFor, clearOwed, removeOwed, warnings, infos, told }
+	return { ...fake, service: createFileProviderService(deps), state, files: fileFor, clearOwed, removeOwed, warnings, infos, told, kept }
 }
 
 describe("fileProviderAuth", () => {
@@ -677,6 +708,263 @@ describe("file provider service", () => {
 
 		expect(supported.state.settingsOpened).toBe(1)
 		expect(unsupported.state.settingsOpened).toBe(0)
+	})
+})
+
+describe("files not uploaded yet when the domain goes (macOS)", () => {
+	const domain = domainIdentifier("7")
+	const KEPT = "/Users/a/Library/CloudStorage/Filen-user@example.com (12-23-26 10:00)"
+
+	it("tells where they are on a disable, a sign-out, a PIN and a launch with one", async () => {
+		const ways: ((service: FileProviderService) => Promise<unknown>)[] = [
+			service => service.disable(),
+			service => service.signedOut("7"),
+			service => service.pinChanged()
+		]
+
+		for (const switchOff of ways) {
+			const { service, mac, kept } = setup()
+
+			await service.enable()
+			mac.kept = KEPT
+			await switchOff(service)
+
+			expect(kept).toEqual([KEPT])
+		}
+
+		const locked = setup({ pin: true })
+
+		await locked.files("7").write(Buffer.from(JSON.stringify({ version: 1, enabled: true })))
+		locked.mac.kept = KEPT
+		await locked.service.launch()
+
+		expect(locked.kept).toEqual([KEPT])
+	})
+
+	it("tells where the previous account's are when another one's session arrives", async () => {
+		const { service, mac, kept, calls } = setup()
+
+		await service.enable()
+		mac.kept = KEPT
+		await service.sessionChanged(blob(8n, "other@example.com"))
+
+		expect(calls).toContain(`remove ${domain}`)
+		expect(kept).toEqual([KEPT])
+	})
+
+	it("tells where they are once a removal that failed goes at the next launch", async () => {
+		const { service, mac, kept, fail, removeOwed } = setup()
+
+		await service.enable()
+		mac.kept = KEPT
+		fail.add("removeDomain")
+		await service.signedOut("7")
+		expect(kept).toEqual([])
+
+		fail.delete("removeDomain")
+		await service.launch()
+
+		expect(removeOwed.data).toBeNull()
+		expect(kept).toEqual([KEPT])
+	})
+
+	it("tells nothing when the system names no path", async () => {
+		for (const answer of [undefined, null]) {
+			const { service, mac, kept } = setup()
+
+			await service.enable()
+			mac.kept = answer
+			await expect(service.disable()).resolves.toMatchObject({ ok: true })
+
+			expect(kept).toEqual([])
+		}
+	})
+
+	it("asks before a disable while items are pending, and leaves everything as it is on Wait", async () => {
+		const confirmOff = vi.fn(() => Promise.resolve(false))
+		const { service, mac, calls, files } = setup({ confirmOff })
+
+		await service.enable()
+		mac.pending = 3
+
+		await expect(service.disable()).resolves.toMatchObject({ ok: true, value: { enabled: true, userEnabled: true } })
+		expect(confirmOff).toHaveBeenCalledExactlyOnceWith("turnOff", 3)
+		expect(calls).toEqual([`add ${domain}`, `push ${domain}`, `pending ${domain}`])
+		expect(files("7").data?.toString()).toBe(JSON.stringify({ version: 1, enabled: true }))
+
+		confirmOff.mockResolvedValue(true)
+		await expect(service.disable()).resolves.toMatchObject({ ok: true, value: { enabled: false } })
+		expect(calls.slice(-2)).toEqual([`clear ${domain}`, `remove ${domain}`])
+	})
+
+	it("asks a sign-out and a PIN only while items are pending or may be", async () => {
+		const confirmOff = vi.fn(() => Promise.resolve(false))
+		const { service, mac, fail, failure } = setup({ confirmOff })
+
+		await service.enable()
+		await expect(service.confirmOff("signOut")).resolves.toBe(true)
+		expect(confirmOff).not.toHaveBeenCalled()
+
+		mac.pending = null
+		await expect(service.confirmOff("signOut")).resolves.toBe(false)
+		expect(confirmOff).toHaveBeenLastCalledWith("signOut", null)
+
+		fail.add("pendingItems")
+		await expect(service.confirmOff("setPin")).resolves.toBe(false)
+		expect(confirmOff).toHaveBeenLastCalledWith("setPin", null)
+
+		// The system asks to try again later: there may be some.
+		failure.domain = "NSFileProviderErrorDomain"
+		failure.code = -2012
+		await expect(service.confirmOff("setPin")).resolves.toBe(false)
+		expect(confirmOff).toHaveBeenCalledTimes(3)
+	})
+
+	it("asks as not known once macOS does not answer in time, for its domains or for what is pending", async () => {
+		for (const method of ["listDomains", "pendingItems"] as const) {
+			const confirmOff = vi.fn(() => Promise.resolve(true))
+			const { service, blocked, calls } = setup({ confirmOff })
+
+			await service.enable()
+			blocked.set(method, new Promise(() => undefined))
+			vi.useFakeTimers()
+
+			try {
+				const confirmed = service.confirmOff("signOut")
+
+				await vi.advanceTimersByTimeAsync(PENDING_ITEMS_TIMEOUT_MS - 1)
+				expect(confirmOff).not.toHaveBeenCalled()
+				await vi.advanceTimersByTimeAsync(1)
+
+				expect(confirmOff, method).toHaveBeenCalledExactlyOnceWith("signOut", null)
+				await expect(confirmed).resolves.toBe(true)
+				expect(vi.getTimerCount()).toBe(0)
+				expect(calls).not.toContain(`remove ${domain}`)
+			} finally {
+				vi.useRealTimers()
+			}
+		}
+	})
+
+	it("never asks where macOS serves no domain, so nothing can wait in it", async () => {
+		const actions = [
+			(service: FileProviderService) => service.confirmOff("signOut"),
+			(service: FileProviderService) => service.confirmOff("setPin"),
+			async (service: FileProviderService) => (await service.disable()).ok
+		]
+		const answers = [
+			["FilenFileProvider", 2],
+			["NSFileProviderErrorDomain", -2001],
+			["NSFileProviderErrorDomain", -2002],
+			["NSFileProviderErrorDomain", -2011],
+			["NSFileProviderErrorDomain", -2013],
+			["NSFileProviderErrorDomain", -2014]
+		] as const
+
+		for (const act of actions) {
+			for (const [errorDomain, code] of answers) {
+				for (const method of ["listDomains", "pendingItems"] as const) {
+					const confirmOff = vi.fn(() => Promise.resolve(false))
+					const { service, fail, failure } = setup({ confirmOff })
+
+					await service.enable()
+					failure.domain = errorDomain
+					failure.code = code
+					fail.add(method)
+
+					await expect(act(service)).resolves.toBe(true)
+					expect(confirmOff, `${method} ${errorDomain} ${String(code)}`).not.toHaveBeenCalled()
+				}
+			}
+		}
+	})
+
+	it("never asks for a domain that was not registered or is switched off in System Settings", async () => {
+		const confirmOff = vi.fn(() => Promise.resolve(false))
+		const refused = setup({ confirmOff })
+
+		refused.mac.pending = null
+		refused.fail.add("addDomain")
+		await expect(refused.service.enable()).resolves.toMatchObject({ ok: false })
+		await expect(refused.service.confirmOff("signOut")).resolves.toBe(true)
+		await refused.service.disable()
+
+		const disabled = setup({ confirmOff })
+
+		disabled.mac.pending = null
+		disabled.added.userEnabled = false
+		disabled.state.online = false
+		await disabled.service.enable()
+		await expect(disabled.service.confirmOff("setPin")).resolves.toBe(true)
+		await expect(disabled.service.disable()).resolves.toMatchObject({ ok: true, value: { enabled: false } })
+
+		expect(confirmOff).not.toHaveBeenCalled()
+	})
+
+	it("asks offline with nothing listed, as macOS lists no new file", async () => {
+		const confirmOff = vi.fn(() => Promise.resolve(false))
+		const { service, mac, state } = setup({ confirmOff })
+
+		await service.enable()
+		state.online = false
+		await expect(service.confirmOff("signOut")).resolves.toBe(false)
+		expect(confirmOff).toHaveBeenLastCalledWith("signOut", null)
+
+		mac.pending = 2
+		await expect(service.confirmOff("signOut")).resolves.toBe(false)
+		expect(confirmOff).toHaveBeenLastCalledWith("signOut", 2)
+	})
+
+	it("neither asks nor loads the addon for a user who has it off", async () => {
+		const confirmOff = vi.fn(() => Promise.resolve(false))
+		const { service, state } = setup({ confirmOff })
+
+		await expect(service.confirmOff("signOut")).resolves.toBe(true)
+		await expect(service.confirmOff("setPin")).resolves.toBe(true)
+		expect(state.loads).toBe(0)
+		expect(confirmOff).not.toHaveBeenCalled()
+	})
+
+	it("never asks a sign-out under way, which a revoked session starts, and lets it through while a disable asks", async () => {
+		const answer = Promise.withResolvers<boolean>()
+		const confirmOff = vi.fn(() => answer.promise)
+		const { service, mac, kept } = setup({ confirmOff })
+
+		await service.enable()
+		mac.pending = 1
+		mac.kept = KEPT
+
+		const disabled = service.disable()
+
+		await vi.waitFor(() => {
+			expect(confirmOff).toHaveBeenCalledOnce()
+		})
+		await expect(service.state()).resolves.toMatchObject({ enabled: true })
+		await service.signedOut("7")
+
+		expect(kept).toEqual([KEPT])
+		expect(confirmOff).toHaveBeenCalledOnce()
+
+		answer.resolve(false)
+		await expect(disabled).resolves.toMatchObject({ ok: true, value: { enabled: false } })
+	})
+})
+
+describe("where macOS keeps the files", () => {
+	it("holds some unless it is empty or was never made", async () => {
+		const missing = Object.assign(new Error("no"), { code: "ENOENT" })
+		const refused = Object.assign(new Error("no"), { code: "EPERM" })
+
+		await expect(holdsKeptFiles("/kept", () => Promise.resolve(["a.txt"]))).resolves.toBe(true)
+		await expect(holdsKeptFiles("/kept", () => Promise.resolve([]))).resolves.toBe(false)
+		await expect(holdsKeptFiles("/kept", () => Promise.resolve([".DS_Store"]))).resolves.toBe(false)
+		await expect(holdsKeptFiles("/kept", () => Promise.reject(missing))).resolves.toBe(false)
+		await expect(holdsKeptFiles("/kept", () => Promise.reject(refused))).resolves.toBe(true)
+	})
+
+	it("is told below the home directory's ~", () => {
+		expect(shortenHome("/Users/a/Library/CloudStorage/x", "/Users/a")).toBe("~/Library/CloudStorage/x")
+		expect(shortenHome("/Users/ab/x", "/Users/a")).toBe("/Users/ab/x")
 	})
 })
 
@@ -1673,6 +1961,13 @@ describe("fileProviderDirectory", () => {
 	it("never takes another account's directory or another provider's", () => {
 		expect(fileProviderDirectory(["Filen-other@b.c", "Dropbox-a@b.c"], "a@b.c")).toBeNull()
 		expect(fileProviderDirectory([], "a@b.c")).toBeNull()
+	})
+
+	it("never takes the dated directory a removed domain's files were kept in", () => {
+		const kept = "Filen-user@example.com (12-23-26 10:00)"
+
+		expect(fileProviderDirectory([kept], "user@example.com")).toBeNull()
+		expect(fileProviderDirectory([kept, "Filen-user@example.com"], "user@example.com")).toBe("Filen-user@example.com")
 	})
 
 	it("compares names in NFC", () => {
