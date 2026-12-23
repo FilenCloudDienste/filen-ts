@@ -1,10 +1,19 @@
 import type { DriveItem } from "@/types"
-import { type OfflineParent } from "@/features/offline/offlineHelpers"
+import { type OfflineParent, type OfflineUuidParent } from "@/features/offline/offlineHelpers"
+import { resolveOfflineParent } from "@/features/offline/resolveOfflineParent"
 import offline from "@/features/offline/offline"
 import { appendOfflineSyncErrors } from "@/features/offline/store/useOffline.store"
 import { isFileItem } from "@/features/drive/driveSelectors"
 
-export async function storeItemOffline({ item, parent }: { item: DriveItem; parent: OfflineParent }): Promise<void> {
+export async function storeItemOffline({
+	item,
+	parent: knownParent
+}: {
+	item: DriveItem
+	parent: OfflineParent | OfflineUuidParent
+}): Promise<void> {
+	const parent = await resolveOfflineParent(knownParent)
+
 	if (isFileItem(item)) {
 		await offline.storeFile({ file: item, parent })
 

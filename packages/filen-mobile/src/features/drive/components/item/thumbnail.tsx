@@ -1,4 +1,5 @@
-import { useEffect, useRef, useCallback, type RefObject } from "react"
+import { useEffect, useRef, useCallback, useSyncExternalStore, type RefObject } from "react"
+import { onlineManager } from "@tanstack/react-query"
 import type { DriveItem, DriveItemFileExtracted, DriveItemDirectoryExtracted } from "@/types"
 import thumbnails from "@/lib/thumbnails"
 import { getPath } from "@/lib/thumbnailsHelpers"
@@ -18,6 +19,11 @@ import type { ThumbnailMode } from "@/lib/thumbnailPolicy"
 
 const MAX_ERROR_RETRIES = 3
 const MAX_GENERATE_RETRIES = 3
+
+// lib/thumbnails subscribed when it was loaded, so its verdicts and failure counts are cleared by the time these run.
+function subscribeOnline(listener: () => void): () => void {
+	return onlineManager.subscribe(() => listener())
+}
 
 type ThumbnailSize = {
 	icon: number
@@ -160,6 +166,11 @@ const FileThumbnailWithGenerate = ({
 
 				lastError = result.error
 
+				// No wait after the last try: a request made meanwhile, as on the online flip, would be dropped.
+				if (attempt === MAX_GENERATE_RETRIES - 1) {
+					break
+				}
+
 				await new Promise<void>(resolve => setTimeout(resolve, 1000))
 			}
 
@@ -238,6 +249,17 @@ const FileThumbnailWithGenerate = ({
 
 			defer(() => {
 				appStateSubscription.remove()
+			})
+
+			// A row keeps its item when the reconnect's read of the listing returns it unchanged, so nothing else asks again.
+			const onlineUnsub = subscribeOnline(() => {
+				if (onlineManager.isOnline() && !localPathRef.current && !failedPermanentlyRef.current) {
+					generateRef.current?.()
+				}
+			})
+
+			defer(() => {
+				onlineUnsub()
 			})
 
 			const httpStoreUnsub = useHttpStore.subscribe(
@@ -332,6 +354,8 @@ const FileThumbnail = ({
 	const [localPath] = useRecyclingState<string | null>(() => (thumbnails.hasThumbnail(item.data.uuid) ? getPath(item) : null), [item.data.uuid])
 
 	const [didFail, setDidFail] = useRecyclingState<boolean>(false, [item.data.uuid])
+	// Read again on the online flip, which clears the verdict: the generator mounts then.
+	const unavailable = useSyncExternalStore(subscribeOnline, () => thumbnails.isUnavailable(item.data.uuid))
 
 	const source = !localPath
 		? null
@@ -364,7 +388,7 @@ const FileThumbnail = ({
 	// The hasThumbnail guard keeps a generator mounted for a thumbnail generated in-cell before a rename to
 	// a non-media name.
 	if (
-		thumbnails.isUnavailable(item.data.uuid) ||
+		unavailable ||
 		(!source && !thumbnails.hasThumbnail(item.data.uuid) && (mode === "none" || !thumbnails.canGenerate(item, verdict)))
 	) {
 		return (

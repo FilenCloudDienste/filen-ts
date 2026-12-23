@@ -368,6 +368,7 @@ import {
 	driveItemsQueryUpdateForNormalParent,
 	driveItemsQueryUpdateRoot,
 	driveItemsQueryFindFileInNormalParent,
+	driveItemsQueryReadNormalParent,
 	fetchData,
 	driveItemsQueryGet,
 	BASE_QUERY_KEY,
@@ -1618,6 +1619,59 @@ describe("fetchData — fetchSharedDir resolution ladder", () => {
 		cacheUuidToAnyDriveItem.set("roleless-uuid", { type: "sharedDirectory", data: { uuid: "roleless-uuid" } })
 
 		await expect(fetchData({ path: { type: "sharedIn", uuid: "roleless-uuid" } })).rejects.toBeInstanceOf(DriveDirectoryNotFoundError)
+	})
+})
+
+describe("driveItemsQueryReadNormalParent — what a directory holds now, from one read at most", () => {
+	const row = { type: "file", data: { uuid: "f1", decryptedMeta: { name: "a.txt" } } }
+
+	beforeEach(() => {
+		mockGetCachedQuery.mockReset()
+		mockGetCachedQuery.mockReturnValue(undefined)
+		mockFetchQuery.mockReset()
+		cacheDirectoryUuidToAnyNormalDir.clear()
+		mockCacheRootUuid.value = "root-uuid"
+	})
+
+	it("refreshes a held listing through its query, the socket's pending creates written first", async () => {
+		const flushNow = vi.spyOn(socketCreateBatcher, "flushNow")
+
+		mockGetCachedQuery.mockReturnValue({ state: { data: [], fetchStatus: "idle", status: "success" } })
+		mockFetchQuery.mockResolvedValue([row])
+
+		await expect(driveItemsQueryReadNormalParent("dir-1")).resolves.toEqual([row])
+		expect(mockFetchQuery).toHaveBeenCalledTimes(1)
+		expect(flushNow).toHaveBeenCalledTimes(1)
+		flushNow.mockRestore()
+	})
+
+	it("finds the root's listing under its other key", async () => {
+		mockGetCachedQuery
+			.mockReturnValueOnce(undefined)
+			.mockReturnValueOnce({ state: { data: [], fetchStatus: "idle", status: "success" } })
+		mockFetchQuery.mockResolvedValue([row])
+
+		await expect(driveItemsQueryReadNormalParent("root-uuid")).resolves.toEqual([row])
+		expect(mockFetchQuery.mock.calls[0]?.[0]).toMatchObject({
+			queryKey: ["useDriveItemsQuery", { path: { type: "drive", uuid: null } }]
+		})
+	})
+
+	it("without a held listing, lists the directory bare, directories included, and keeps no listing of it", async () => {
+		const listDir = vi.fn().mockResolvedValue({
+			dirs: [{ uuid: "d1" }],
+			files: [{ uuid: "f1", meta: { tag: "Decoded", inner: [{ name: "a.txt" }] } }]
+		})
+
+		mockGetSdkClients.mockResolvedValue({ authedSdkClient: { listDir } })
+		cacheDirectoryUuidToAnyNormalDir.set("dir-1", { tag: "Dir" })
+
+		const items = await driveItemsQueryReadNormalParent("dir-1")
+
+		expect(items).toHaveLength(2)
+		expect(listDir).toHaveBeenCalledTimes(1)
+		expect(mockFetchQuery).not.toHaveBeenCalled()
+		expect(mockQueryUpdaterSet).not.toHaveBeenCalled()
 	})
 })
 

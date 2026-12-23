@@ -46,6 +46,21 @@ export function noteSocketDataEvent(): void {
 	socketEventSeq++
 }
 
+export type OutsideRead = Readonly<Pick<PendingRead, "startedAt" | "socketEventSeq">>
+
+// A server read made outside any query, whose result is then written into one: begun before its request, recorded
+// after the write.
+export function beginOutsideRead(): OutsideRead {
+	return { startedAt: Date.now(), socketEventSeq }
+}
+
+export function recordOutsideRead(query: object, read: OutsideRead): void {
+	finishedReads.set(query, {
+		startedAt: read.startedAt,
+		overlapped: read.socketEventSeq !== socketEventSeq
+	})
+}
+
 /**
  * Records server reads from the cache's own events: a fetch start, then its non-manual success. The
  * persister answering a fetch from storage restores the stored dataUpdatedAt (a setState) on the way,

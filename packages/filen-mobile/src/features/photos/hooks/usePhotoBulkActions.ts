@@ -5,12 +5,12 @@ import { selectAllMenuButton } from "@/components/ui/selectAllMenuButton"
 import { type DriveItemFileExtracted } from "@/types"
 import { type DrivePath } from "@/hooks/useDrivePath"
 import useDriveStore, { clearDriveSelection } from "@/features/drive/store/useDrive.store"
-import { aggregateDriveSelectionFlags, isFileItem } from "@/features/drive/driveSelectors"
+import { aggregateDriveSelectionFlags } from "@/features/drive/driveSelectors"
 import { runBulk } from "@/lib/bulkOps"
 import { downloadDriveItemToDevice, ensureSaveToPhotosPermission, saveDriveItemToPhotos } from "@/features/drive/driveDownload"
 import drive from "@/features/drive/drive"
-import offline from "@/features/offline/offline"
-import { getRealDriveItemParent } from "@/lib/sdkUnwrap"
+import { offlineParentOf } from "@/features/offline/offlineParent"
+import { storeItemOffline } from "@/features/offline/storeItem"
 import { buildCopyMenuButton } from "@/features/drive/components/item/menuActionsCopy"
 
 /**
@@ -119,19 +119,15 @@ export function usePhotoBulkActions({ items, drivePath }: { items: DriveItemFile
 				background: true,
 				clearSelection: clearDriveSelection,
 				op: async item => {
-					const parent = getRealDriveItemParent({ item, drivePath })
+					const parent = offlineParentOf({ item, drivePath })
 
-					// A null parent means the photo's containing directory was never
-					// cached (e.g. album subdir not yet listed). Silently returning here
-					// reported success while making nothing available offline — surface a
-					// visible failure so runBulk shows an error instead.
+					// Returning here would report success while making nothing available
+					// offline — surface a visible failure so runBulk shows an error instead.
 					if (!parent) {
 						throw new Error(t("directory_not_found"))
 					}
 
-					if (isFileItem(item)) {
-						await offline.storeFile({ file: item, parent })
-					}
+					await storeItemOffline({ item, parent })
 				}
 			})
 		}

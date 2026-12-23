@@ -100,6 +100,7 @@ vi.mock("@tanstack/react-query", () => ({
 		getQueryState = () => undefined
 		getQueryCache = () => ({ get: mockQueryCacheGet })
 		getDefaultOptions = () => this.defaultOptions
+		setQueryDefaults = () => undefined
 		constructor(opts?: { queryCache?: unknown; defaultOptions?: { queries?: Record<string, unknown> } }) {
 			this.queryCache = opts?.queryCache
 			this.defaultOptions = opts?.defaultOptions ?? {}

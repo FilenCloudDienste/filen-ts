@@ -44,6 +44,7 @@ vi.mock("@tanstack/react-query", () => ({
 		})
 		public getQueryData = vi.fn()
 		public getQueryCache = () => ({ get: () => undefined })
+		public setQueryDefaults = () => undefined
 		public constructor(_opts?: unknown) {}
 	},
 	QueryCache: class {

@@ -1,8 +1,8 @@
 // @vitest-environment happy-dom
 
-import { vi, describe, it, expect, beforeEach } from "vitest"
+import { vi, describe, it, expect, beforeEach, afterEach } from "vitest"
 import { createElement } from "react"
-import { render, waitFor, act } from "@testing-library/react"
+import { render, cleanup, waitFor, act } from "@testing-library/react"
 
 const { mockGenerate, mockCanGenerate, mockHasThumbnail, mockIsUnavailable, mockInvalidateFile, appStateListeners, policy, focus } =
 	vi.hoisted(() => ({
@@ -128,6 +128,7 @@ vi.mock("@/components/itemIcons", async () => {
 	}
 })
 
+import { onlineManager } from "@tanstack/react-query"
 import Thumbnail from "@/features/drive/components/item/thumbnail"
 
 const item = {
@@ -169,6 +170,10 @@ describe("drive Thumbnail — settled contract", () => {
 		mockIsUnavailable.mockReturnValue(false)
 		policy.mode = "all"
 		focus.focused = true
+	})
+
+	afterEach(() => {
+		cleanup()
 	})
 
 	async function setMode(mode: string): Promise<void> {
@@ -325,6 +330,60 @@ describe("drive Thumbnail — settled contract", () => {
 		await waitFor(() => expect(container.querySelector("[data-testid='thumbnail-image']")).not.toBeNull())
 		expect(mockGenerate).toHaveBeenCalledTimes(2)
 	}, 5000)
+
+	async function setOnline(online: boolean): Promise<void> {
+		await act(async () => {
+			onlineManager.setOnline(online)
+
+			await Promise.resolve()
+		})
+	}
+
+	// The reconnect's read of the listing keeps an unchanged row's item, so no new prop starts it.
+	it("generates again when the network returns, for a row that failed offline and one settled before", async () => {
+		await setOnline(false)
+		mockGenerate.mockRejectedValue(new Error("offline"))
+
+		const failed = renderThumbnail()
+
+		await waitFor(() => expect(mockGenerate).toHaveBeenCalledTimes(3), { timeout: 4000 })
+		mockIsUnavailable.mockReturnValue(true)
+
+		const settled = renderThumbnail()
+
+		await fireAppStateActive()
+		expect(mockGenerate).toHaveBeenCalledTimes(3)
+
+		mockIsUnavailable.mockReturnValue(false)
+		mockGenerate.mockResolvedValue("file:///shared/group.io.filen.app/thumbnails/v4/raw-uuid.webp")
+		await setOnline(true)
+
+		await waitFor(() => {
+			expect(failed.container.querySelector("[data-testid='thumbnail-image']")).not.toBeNull()
+			expect(settled.container.querySelector("[data-testid='thumbnail-image']")).not.toBeNull()
+		})
+		expect(mockGenerate).toHaveBeenCalledTimes(5)
+	}, 6000)
+
+	it("asks for nothing when the network returns while a screen behind another shows the row, or it has its thumbnail", async () => {
+		await setOnline(false)
+		focus.focused = false
+		renderThumbnail()
+		await setOnline(true)
+
+		expect(mockGenerate).not.toHaveBeenCalled()
+
+		focus.focused = true
+		mockGenerate.mockResolvedValue("file:///shared/group.io.filen.app/thumbnails/v4/raw-uuid.webp")
+
+		const { container } = renderThumbnail()
+
+		await waitFor(() => expect(container.querySelector("[data-testid='thumbnail-image']")).not.toBeNull())
+		await setOnline(false)
+		await setOnline(true)
+
+		expect(mockGenerate).toHaveBeenCalledTimes(1)
+	})
 
 	it("generates a video frame at the width its caller asks for", async () => {
 		mockGenerate.mockResolvedValue(null)

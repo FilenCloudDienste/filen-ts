@@ -14,6 +14,7 @@ import auth from "@/lib/auth"
 import { isUnlockedForeground } from "@/lib/unlockedForeground"
 import logger from "@/lib/logger"
 import { trackServerReads } from "@/queries/socketSession"
+import { DRIVE_ITEMS_QUERY_KEY, shareDriveListing, sharePhotosListing } from "@/queries/driveRowSharing"
 
 // Critical: When changing anything related to query persistence, increment the VERSION constant to invalidate old caches and prevent potential issues from stale or incompatible data.
 // v2: the SDK's File gained `stableUuid`, and a drive mutation now REFUSES a file that lacks one
@@ -125,15 +126,15 @@ function isUncachedKeyPart(part: unknown): boolean {
  * A map/filter updater allocates a fresh array even when it matched nothing — the common case for the
  * drive updaters, which broadcast to EVERY listing including the recursive photos one (a whale account's
  * photos listing is a single row holding tens of thousands of items). Handing back the original array
- * lets TanStack's replaceEqualDeep take its `a === b` fast path instead of walking the whole listing.
+ * lets structural sharing take its `a === b` fast path instead of walking the whole listing.
  *
- * Scope, precisely: replaceEqualDeep would ALSO have returned the previous reference here (that is its
+ * Scope, precisely: structural sharing would ALSO have returned the previous reference here (that is its
  * job), so this changes neither what is stored nor whether subscribers re-render — `setQueryData` still
- * dispatches and still restamps `dataUpdatedAt`. What it saves is the deep walk itself, which is why it
+ * dispatches and still restamps `dataUpdatedAt`. What it saves is the walk itself, which is why it
  * is worth applying only where listings are large enough for that walk to matter.
  *
- * Deliberately narrower than replaceEqualDeep's own equality: element identity implies deep equality, so
- * this can only ever collapse arrays that replaceEqualDeep would have collapsed anyway. A fast path, not
+ * Deliberately narrower than structural sharing's own equality: element identity implies deep equality, so
+ * this can only ever collapse arrays that it would have collapsed anyway. A fast path, not
  * a behaviour change.
  */
 export function preserveArrayIdentity<T>(prev: T[], next: T[]): T[] {
@@ -211,8 +212,10 @@ export class QueryPersisterKv {
 	/**
 	 * Whether the stored row is already equivalent to `next`, so this update needs no write.
 	 *
-	 * TanStack's structural sharing returns the PREVIOUS `data` reference whenever a refetch produced
+	 * Structural sharing returns the PREVIOUS `data` reference whenever a refetch produced
 	 * deep-equal content, so an unchanged reference is an exact "nothing changed" — not a heuristic.
+	 * TanStack's own never matches rows holding SDK enums or buffers; drive listings bring theirs
+	 * (queries/driveRowSharing).
 	 * That is worth a lot here: a recursive photos listing is a single multi-MB row, and without this
 	 * gate it was re-serialized (plus two JS-thread copies across the JSI boundary, plus the SQLite
 	 * write) on every no-op refetch AND on every unrelated drive mutation, because
@@ -942,6 +945,13 @@ export const queryClient = new QueryClient({
 		}
 	}
 })
+
+// Registered before restoreQueries writes the persisted rows: a query keeps the options it was created with. The more
+// specific keys come last, they win. A linked listing's rows are replaced by every read: what a row's menu offers depends
+// on the link context that read caches, and nothing else rebuilds it.
+queryClient.setQueryDefaults([DRIVE_ITEMS_QUERY_KEY], { structuralSharing: shareDriveListing })
+queryClient.setQueryDefaults([DRIVE_ITEMS_QUERY_KEY, { path: { type: "photos" } }], { structuralSharing: sharePhotosListing })
+queryClient.setQueryDefaults([DRIVE_ITEMS_QUERY_KEY, { path: { type: "linked" } }], { structuralSharing: false })
 
 // O(1) cache lookup: every query uses the global serialize-based queryKeyHashFn above, so the hash is the
 // serialized key. getQueryCache().find() would linear-scan and re-hash every cached query.

@@ -37,7 +37,7 @@ vi.mock("@/queries/client", async () => {
 	return {
 		default: queryClient,
 		queryClient,
-		queryUpdater: { get: vi.fn(), set: vi.fn() },
+		queryUpdater: { get: vi.fn(), set: (queryKey: unknown[], data: unknown) => queryClient.setQueryData(queryKey, data) },
 		preserveArrayIdentity: <T>(_prev: T[], next: T[]): T[] => next
 	}
 })
@@ -145,6 +145,53 @@ describe("a delete-all", () => {
 
 		expect(fetches.get("drive:sub")).toBe(1)
 		expect(fetches.get("photos:camroot")).toBe(1)
+	})
+
+	it("empties every read Photos grid without a request, and leaves it stale", async () => {
+		const photosKeys = ["camroot", "earlier-camroot"].map(uuid => driveItemsQueryKey({ path: { type: "photos", uuid } }))
+
+		for (const queryKey of photosKeys) {
+			queryClient.setQueryData(queryKey, [{ type: "file", data: { uuid: "photo" } }])
+		}
+
+		await handleDriveEvent({ event: deleteAll() })
+		await settle()
+
+		for (const queryKey of photosKeys) {
+			expect(queryClient.getQueryState(queryKey)).toMatchObject({ data: [], isInvalidated: true, fetchStatus: "idle" })
+		}
+
+		expect(fetches.get("photos:camroot")).toBeUndefined()
+		expect(queryClient.getQueryState(driveItemsQueryKey({ path: { type: "photos", uuid: "never-read" } }))).toBeUndefined()
+	})
+
+	it.each([
+		["a refetch", [{ type: "file", data: { uuid: "photo" } }]],
+		["the first read", undefined]
+	])("doesn't let %s of a mounted Photos grid bring its photos back", async (_name, held) => {
+		const queryKey = driveItemsQueryKey({ path: PHOTOS })
+		let finish = (_rows: unknown[]) => {}
+
+		if (held) {
+			queryClient.setQueryData(queryKey, held)
+		}
+
+		const observer = new QueryObserver(queryClient, {
+			queryKey,
+			queryFn: () => new Promise<unknown[]>(resolve => (finish = resolve)),
+			refetchOnMount: "always"
+		})
+
+		mounted.push(observer.subscribe(() => {}))
+		await settle()
+
+		expect(observer.getCurrentResult().fetchStatus).toBe("fetching")
+
+		await handleDriveEvent({ event: deleteAll() })
+		finish([{ type: "file", data: { uuid: "photo" } }])
+		await settle()
+
+		expect(observer.getCurrentResult()).toMatchObject({ data: [], status: "success", fetchStatus: "idle" })
 	})
 })
 

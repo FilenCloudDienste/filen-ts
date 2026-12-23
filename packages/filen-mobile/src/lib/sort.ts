@@ -13,6 +13,7 @@ import { type DriveItem, type Note } from "@/types"
 import type { ListItem as NoteListItem, Item as NoteItem, DataItem as NoteDataItem } from "@/features/notes/components/note"
 import i18n from "@/lib/i18n"
 import { intlLanguage } from "@/lib/time"
+import { uploadDateSortKey } from "@/lib/uploadDate"
 import { isDirectoryItem, isFileItem } from "@/features/drive/driveSelectors"
 
 // Constructing an Intl.DateTimeFormat is ~98% of the cost of formatting one date with it (measured
@@ -63,18 +64,6 @@ function nameSortKey(item: DriveItem): string {
 
 function mimeSortKey(item: DriveItem): string {
 	return isFileItem(item) ? (item.data.decryptedMeta?.mime ?? driveItemName(item)) : driveItemName(item)
-}
-
-function uploadDateSortKey(item: DriveItem): number {
-	return Number(
-		item.type === "file"
-			? item.data.timestamp
-			: item.type === "directory"
-				? item.data.timestamp
-				: item.type === "sharedFile" || item.type === "sharedRootFile"
-					? (item.data.decryptedMeta?.created ?? item.data.decryptedMeta?.modified ?? 0)
-					: (item.data.decryptedMeta?.created ?? 0)
-	)
 }
 
 function lastModifiedSortKey(item: DriveItem): number {

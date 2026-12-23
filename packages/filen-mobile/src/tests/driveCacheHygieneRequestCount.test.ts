@@ -115,6 +115,7 @@ import {
 	driveItemsQueryRefetchAfterSocketGap,
 	driveItemsQueryRemoveDirectoryFromPhotos,
 	driveItemsQueryUpdateForNormalParent,
+	driveItemsQueryUpdateForRecents,
 	driveItemsQueryUpsertManyForNormalParent
 } from "@/features/drive/queries/useDriveItems.query"
 import socketCreateBatcher, { SOCKET_CREATE_FLUSH_MS } from "@/features/drive/socketCreateBatcher"
@@ -225,7 +226,8 @@ describe("socket create storm (a copy of 40 directories × 25 files plus 5k top-
 		expect(listing(photosKey)).toBeUndefined()
 		expect(allWrites()).toBe(2)
 		expect(listing(driveKey("dest"))).toHaveLength(1 + 40 + 5000)
-		expect(listing(recentsKey)).toHaveLength(40 * 25 + 5000)
+		// What the server lists there.
+		expect(listing(recentsKey)).toHaveLength(100)
 		expect(h.getConfig).toHaveBeenCalledTimes(1)
 		expect(h.markDirectorySizesStale).toHaveBeenCalledTimes(1)
 		expect(h.sdk.listDir).not.toHaveBeenCalled()
@@ -603,6 +605,50 @@ describe("a create inside a directory browsed from Favorites or Links", () => {
 		driveItemsQueryUpsertManyForNormalParent({ parentUuid: "fav-dir", items: [file("echoed", "fav-dir")] })
 
 		expect(listing(favoritesKey("fav-dir"))?.map(item => item.data.uuid)).toEqual(["echoed"])
+	})
+})
+
+describe("Recents, which lists the newest 100 files", () => {
+	const recent = (n: number): DriveItem => {
+		const item = file(`r${n}`, "docs")
+
+		return { ...item, data: { ...item.data, timestamp: BigInt(n) } } as DriveItem
+	}
+
+	it("keeps the newest uploads, whatever order they arrive in, and their rows", () => {
+		const held = Array.from({ length: 100 }, (_, n) => recent(1000 + n))
+
+		queryClient.setQueryData(recentsKey, held)
+		driveItemsQueryUpdateForRecents({ updater: prev => [...prev, recent(5000)] })
+		driveItemsQueryUpdateForRecents({ updater: prev => [...prev, recent(1)] })
+
+		const rows = listing(recentsKey) ?? []
+
+		expect(rows).toHaveLength(100)
+		expect(rows.some(row => row.data.uuid === "r5000")).toBe(true)
+		expect(rows.some(row => row.data.uuid === "r1000")).toBe(false)
+		expect(rows.some(row => row.data.uuid === "r1")).toBe(false)
+	})
+
+	it("trims a listing grown by an earlier version, given as a value or by an updater", () => {
+		const grown = Array.from({ length: 300 }, (_, n) => recent(n))
+
+		queryClient.setQueryData(recentsKey, grown)
+		driveItemsQueryUpdateForRecents({ updater: prev => prev })
+
+		expect(listing(recentsKey)).toHaveLength(100)
+
+		driveItemsQueryUpdateForRecents({ updater: grown })
+
+		expect(new Set(listing(recentsKey))).toEqual(new Set(grown.slice(200)))
+		expect(grown).toHaveLength(300)
+	})
+
+	it("leaves a shorter listing as the updater made it", () => {
+		queryClient.setQueryData(recentsKey, [recent(5)])
+		driveItemsQueryUpdateForRecents({ updater: prev => [...prev, recent(9), recent(7)] })
+
+		expect(listing(recentsKey)?.map(row => row.data.uuid)).toEqual(["r5", "r9", "r7"])
 	})
 })
 

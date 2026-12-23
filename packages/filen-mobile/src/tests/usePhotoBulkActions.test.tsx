@@ -26,6 +26,7 @@ vi.mock("@/features/drive/driveSelectors", () => ({
 	})
 }))
 vi.mock("@/features/drive/driveSelectSession", () => ({ selectCopyDestination: vi.fn() }))
+vi.mock("@/features/offline/storeItem", () => ({ storeItemOffline: vi.fn() }))
 vi.mock("@/features/copy/copyRunner", () => ({ default: { start: vi.fn(() => "job-1") } }))
 
 import usePhotoBulkActions from "@/features/photos/hooks/usePhotoBulkActions"

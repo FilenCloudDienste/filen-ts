@@ -43,6 +43,7 @@ vi.mock("@tanstack/react-query", () => ({
 		defaultOptions = {}
 		setQueryData = vi.fn()
 		getQueryData = vi.fn()
+		setQueryDefaults = vi.fn()
 		onlineManager = { isOnline: vi.fn().mockReturnValue(true) }
 		constructor(_opts?: unknown) {}
 	},

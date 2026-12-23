@@ -10,7 +10,8 @@ export function useSortedDriveItems({
 	drivePathType,
 	sort,
 	keepOrder,
-	leadsDirectories
+	leadsDirectories,
+	readAt
 }: {
 	items: DriveItem[] | undefined
 	drivePathType: DrivePathType | null
@@ -18,6 +19,8 @@ export function useSortedDriveItems({
 	keepOrder: boolean
 	// dotFilenGuard's rootDotFilenLeads: the root `.filen` leads the directories wherever it is shown.
 	leadsDirectories?: ((item: DriveItem) => boolean) | undefined
+	// When the listing was last read, for the directory sizes alone.
+	readAt?: number
 }): DriveItem[] {
 	// Size sort needs the REAL directory sizes (items carry size: 0n for dirs); the hook
 	// prefetches + reads them from the same query cache the rows display from, and returns
@@ -25,7 +28,8 @@ export function useSortedDriveItems({
 	const directorySizes = useDriveDirectorySizes({
 		items,
 		drivePathType,
-		enabled: sort === "sizeAsc" || sort === "sizeDesc"
+		enabled: sort === "sizeAsc" || sort === "sizeDesc",
+		readAt
 	})
 
 	const source = items ?? []

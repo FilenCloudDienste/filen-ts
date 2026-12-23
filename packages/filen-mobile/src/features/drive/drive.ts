@@ -1,7 +1,8 @@
 import auth from "@/lib/auth"
 import { ErrorKind, type LinkedRootDir, DirMeta_Tags } from "@filen/sdk-rs"
 import { linkedRootOf } from "@/features/drive/utils"
-import { unwrapDirMeta, unwrappedDirIntoDriveItem, linkedFileIntoDriveItem } from "@/lib/sdkUnwrap"
+import { cacheLinkedListing } from "@/features/drive/linkedListing"
+import { linkedFileIntoDriveItem } from "@/lib/sdkUnwrap"
 import { unwrapSdkError } from "@/lib/sdkErrors"
 import { inputPrompt } from "@/lib/promptFlow"
 import { runWithLoading } from "@/components/ui/fullScreenLoadingModal"
@@ -15,7 +16,8 @@ import { deletePermanently, trash, restore, emptyTrash, restoreFileVersion, dele
 import { createDirectory, move } from "@/features/drive/driveDirectory"
 import { favorite, rename, setDirColor } from "@/features/drive/driveMetadata"
 import { shareWithFilenUser, removeShare } from "@/features/drive/driveShare"
-import { driveItemsQueryRefetchFailedLinkedListing } from "@/features/drive/queries/useDriveItems.query"
+import { beginOutsideRead } from "@/queries/socketSession"
+import { driveItemsQuerySeedLinkedRoot } from "@/features/drive/queries/useDriveItems.query"
 import logger from "@/lib/logger"
 import cache from "@/lib/cache"
 
@@ -98,13 +100,15 @@ const drive = {
 		const { authedSdkClient } = await auth.getSdkClients()
 
 		const result = await runWithLoading(async () => {
+			const read = beginOutsideRead()
 			const info = await authedSdkClient.getDirPublicLinkInfo(linkUuid, linkKey)
 			const linkedRoot = linkedRootOf(info, password)
-			const { dirs } = await authedSdkClient.listLinkedDir(linkedRoot.dir, linkedRoot.meta, undefined)
+			const listing = await authedSdkClient.listLinkedDir(linkedRoot.dir, linkedRoot.meta, undefined)
 
 			return {
 				linkedRoot,
-				dirs
+				listing,
+				read
 			}
 		})
 
@@ -126,28 +130,25 @@ const drive = {
 			return
 		}
 
-		// The link screen decides Save to Cloud Drive from the root in its first render, which happens before
-		// its own listing fetch caches the root, and nothing re-renders it when that fetch does.
-		cache.linkedRootByLinkUuid.set(linkUuid, result.data.linkedRoot)
+		const { linkedRoot, listing, read } = result.data
+		const linked = {
+			uuid: linkUuid,
+			key: linkKey,
+			rootName: root.inner.meta.tag === DirMeta_Tags.Decoded ? root.inner.meta.inner[0].name : root.inner.uuid,
+			password
+		} satisfies Linked
 
-		// Its subdirectories too, as the screen's own read caches them: one tapped in a restored listing before that
-		// read lands has no other link context to be listed with.
-		for (const dir of result.data.dirs) {
-			const driveItem = unwrappedDirIntoDriveItem(unwrapDirMeta(dir.inner))
+		// The link screen decides Save to Cloud Drive from the root in its first render, and nothing re-renders it when a
+		// later read caches the root.
+		cache.linkedRootByLinkUuid.set(linkUuid, linkedRoot)
 
-			cache.cacheNewLinkedDir(dir, driveItem, result.data.linkedRoot.meta)
-			driveItemsQueryRefetchFailedLinkedListing(driveItem.data.uuid)
-		}
+		// The screen opens on this listing instead of reading it once more, its subdirectories' link contexts cached.
+		driveItemsQuerySeedLinkedRoot(linked, cacheLinkedListing({ ...listing, meta: linkedRoot.meta }), read)
 
 		router.push({
 			pathname: "/linkedDir/[uuid]",
 			params: {
-				linked: serialize({
-					uuid: linkUuid,
-					key: linkKey,
-					rootName: root.inner.meta.tag === DirMeta_Tags.Decoded ? root.inner.meta.inner[0].name : root.inner.uuid,
-					password
-				} satisfies Linked)
+				linked: serialize(linked)
 			}
 		})
 	},

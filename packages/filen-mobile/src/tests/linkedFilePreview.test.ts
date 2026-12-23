@@ -98,7 +98,10 @@ vi.mock("@/features/drive/driveMetadata", () => ({ favorite: vi.fn(), rename: vi
 vi.mock("@/features/drive/driveShare", () => ({ shareWithFilenUser: vi.fn(), removeShare: vi.fn() }))
 vi.mock("@/features/drive/driveSelectSession", () => ({ selectCopyDestination: vi.fn() }))
 vi.mock("@/features/copy/copyRunner", () => ({ default: { startCopyItems: vi.fn() } }))
-vi.mock("@/features/drive/queries/useDriveItems.query", () => ({ driveItemsQueryRefetchFailedLinkedListing: h.refetchFailedLinkedListing }))
+vi.mock("@/features/drive/queries/useDriveItems.query", () => ({
+	driveItemsQueryRefetchFailedLinkedListing: h.refetchFailedLinkedListing,
+	driveItemsQuerySeedLinkedRoot: vi.fn()
+}))
 
 import { openLinkedFilePreview } from "@/features/drive/linkedFilePreview"
 import { openAttachmentPreview, type InternalLinkData } from "@/features/chats/utils"

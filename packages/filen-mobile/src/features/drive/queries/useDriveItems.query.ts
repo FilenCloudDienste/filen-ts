@@ -1,4 +1,4 @@
-import { useQuery, type UseQueryOptions, type UseQueryResult } from "@tanstack/react-query"
+import { useQuery, type Query, type UseQueryOptions, type UseQueryResult } from "@tanstack/react-query"
 import { queryUpdater, preserveArrayIdentity, queryClient, getCachedQuery, type QueryUpdater } from "@/queries/client"
 import auth from "@/lib/auth"
 import cache from "@/lib/cache"
@@ -21,11 +21,12 @@ import {
 	ErrorKind,
 	FileMeta_Tags
 } from "@filen/sdk-rs"
-import { type DrivePath, type DrivePathType, type SharedNavContext, DRIVE_PATH_TYPES } from "@/hooks/useDrivePath"
+import { type DrivePath, type DrivePathType, type Linked, type SharedNavContext, DRIVE_PATH_TYPES } from "@/hooks/useDrivePath"
 import { linkPasswordState, linkedRootOf } from "@/features/drive/utils"
 import { cachedParentOf } from "@/features/drive/clipboard"
 import { createReadPatches } from "@/queries/readPatches"
-import { queryReadSinceSocketReconnect } from "@/queries/socketSession"
+import { DRIVE_ITEMS_QUERY_KEY, shareDriveRows } from "@/queries/driveRowSharing"
+import { queryReadSinceSocketReconnect, recordOutsideRead, type OutsideRead } from "@/queries/socketSession"
 import { unwrapFileMeta, unwrapDirMeta, unwrappedDirIntoDriveItem, unwrappedFileIntoDriveItem, unwrapParentUuid } from "@/lib/sdkUnwrap"
 import { unwrapSdkError } from "@/lib/sdkErrors"
 import type { DriveItem } from "@/types"
@@ -35,10 +36,13 @@ import { listCameraUploadRemote, remoteWalkDropsEntries, type WalkTakeOver } fro
 import logger from "@/lib/logger"
 import events from "@/lib/events"
 import copyActivity from "@/features/drive/copyActivity"
+import { cacheLinkedListing } from "@/features/drive/linkedListing"
+import { findOwnDirectory } from "@/features/drive/ownDirectory"
 import socketCreateBatcher from "@/features/drive/socketCreateBatcher"
 import { toSignalOpts } from "@/lib/signals"
+import { uploadDateSortKey } from "@/lib/uploadDate"
 
-export const BASE_QUERY_KEY = "useDriveItemsQuery"
+export const BASE_QUERY_KEY = DRIVE_ITEMS_QUERY_KEY
 
 /**
  * Thrown when a listing is requested for a provided (non-root) directory uuid
@@ -207,30 +211,15 @@ async function fetchSharedDir(
 	return result
 }
 
-// Cache, then the SDK by-uuid lookup; a miss throws rather than falling back to a root listing. A lookup hit is
-// mirrored into the uuid caches, since arriving here means no parent listing seeded them: without it the screen keeps
-// the generic header for the whole visit (resolveDriveHeaderTitle reads cache.uuidToAnyDriveItem) and every revisit
-// repeats the lookup.
-async function resolveNormalDirByUuid(
-	uuid: string,
-	authedSdkClient: AuthedSdkClient,
-	signal: { signal: AbortSignal } | undefined
-): Promise<AnyNormalDir> {
-	const cachedDir = cache.directoryUuidToAnyNormalDir.get(uuid)
-
-	if (cachedDir) {
-		return cachedDir
-	}
-
-	const dir = await authedSdkClient.getDirOptional(uuid, signal)
+// A miss throws rather than falling back to a root listing.
+async function resolveNormalDirByUuid(uuid: string, signal: { signal: AbortSignal } | undefined): Promise<AnyNormalDir> {
+	const dir = await findOwnDirectory(uuid, signal)
 
 	if (!dir) {
 		throw new DriveDirectoryNotFoundError(uuid)
 	}
 
-	cache.cacheNewNormalDir(dir, unwrappedDirIntoDriveItem(unwrapDirMeta(dir)))
-
-	return new AnyNormalDir.Dir(dir)
+	return dir
 }
 
 export async function fetchData(
@@ -257,7 +246,7 @@ export async function fetchData(
 				const parent =
 					!uuid || uuid.length === 0 || uuid === cache.rootUuid
 						? new AnyNormalDir.Root(authedSdkClient.root())
-						: await resolveNormalDirByUuid(uuid, authedSdkClient, signal)
+						: await resolveNormalDirByUuid(uuid, signal)
 
 				const result = await authedSdkClient.listDir(parent, signal)
 
@@ -322,7 +311,7 @@ export async function fetchData(
 				const result =
 					!uuid || uuid.length === 0
 						? await authedSdkClient.listFavorites(signal)
-						: await authedSdkClient.listDir(await resolveNormalDirByUuid(uuid, authedSdkClient, signal), signal)
+						: await authedSdkClient.listDir(await resolveNormalDirByUuid(uuid, signal), signal)
 
 				return {
 					...result,
@@ -364,7 +353,7 @@ export async function fetchData(
 				const result =
 					!uuid || uuid.length === 0
 						? await authedSdkClient.listLinkedItems(signal)
-						: await authedSdkClient.listDir(await resolveNormalDirByUuid(uuid, authedSdkClient, signal), signal)
+						: await authedSdkClient.listDir(await resolveNormalDirByUuid(uuid, signal), signal)
 
 				return {
 					...result,
@@ -585,22 +574,7 @@ export async function fetchData(
 		}
 
 		case "linked": {
-			for (const resultDir of result.dirs) {
-				const driveItem = unwrappedDirIntoDriveItem(unwrapDirMeta(resultDir.inner))
-
-				items.push(driveItem)
-
-				cache.cacheNewLinkedDir(resultDir, driveItem, result.meta)
-				driveItemsQueryRefetchFailedLinkedListing(driveItem.data.uuid)
-			}
-
-			for (const resultFile of result.files) {
-				const driveItem = unwrappedFileIntoDriveItem(unwrapFileMeta(resultFile))
-
-				items.push(driveItem)
-
-				cache.cacheDriveItemReference(driveItem)
-			}
+			return cacheLinkedListing(result)
 		}
 	}
 
@@ -612,7 +586,8 @@ const listingReadPatches = createReadPatches<Awaited<ReturnType<typeof fetchData
 // The read behind every listing query: what lands on the listing meanwhile (an upload, a trash, a socket event) stays
 // on top of the server's snapshot (see createReadPatches).
 async function readListing(params: Parameters<typeof fetchData>[0]): Promise<Awaited<ReturnType<typeof fetchData>>> {
-	const { snapshot, patched } = await listingReadPatches.read(driveItemsQueryKey({ path: params.path }), () => fetchData(params))
+	const queryKey = driveItemsQueryKey({ path: params.path })
+	const { snapshot, patched } = await listingReadPatches.read(queryKey, () => fetchData(params))
 	const items = preserveArrayIdentity(snapshot, patched)
 
 	// Reading the snapshot cached its older rows over the patched ones.
@@ -620,7 +595,30 @@ async function readListing(params: Parameters<typeof fetchData>[0]): Promise<Awa
 		cacheIntroducedRows(params, snapshot, items)
 	}
 
-	return items
+	const held = queryClient.getQueryState<Awaited<ReturnType<typeof fetchData>>>(queryKey)?.data
+
+	return held === undefined || params.path.type === "linked" ? items : keepHeldRows(params, held, items)
+}
+
+// The query keeps the held row of each unchanged item (see shareDriveRows). Done here already, so the caches the read
+// filled with its equal rows go back to the held ones: a listing's rows are not in memory twice.
+function keepHeldRows(params: UseDriveItemsQueryParams, held: DriveItem[], items: DriveItem[]): DriveItem[] {
+	const { type } = params.path
+
+	return shareDriveRows(held, items, {
+		ignoreOrder: type === "photos",
+		onKept: (row, dropped) => {
+			if (cache.uuidToAnyDriveItem.get(row.data.uuid) !== dropped) {
+				return
+			}
+
+			if (type === "offline") {
+				cache.cacheDriveItemReference(row)
+			} else {
+				cache.cacheDriveItem(row, { sharedOut: type === "sharedOut" })
+			}
+		}
+	})
 }
 
 // Strips every fetch-only param (selectOptions, the `shared` nav context) out of the persisted query
@@ -651,6 +649,7 @@ export function useDriveItemsQuery(
 	// "offlineFirst" gating. All other path types use the global default.
 	const query = useQuery({
 		...(params.path.type === "offline" ? { networkMode: "always" as const } : undefined),
+		...(params.path.type === "linked" && params.path.uuid === null ? { refetchOnMount: linkedRootRefetchOnMount } : undefined),
 		...options,
 		// The key must stay context-free + byte-compatible with the `{ type, uuid }` keys the updaters
 		// write, so it drops every fetch-only param; fetchData, by contrast, gets the FULL params
@@ -714,6 +713,29 @@ export async function driveItemsQueryReadAgain(params: UseDriveItemsQueryParams,
 			: undefined,
 		{ cancelRefetch: true }
 	)
+}
+
+// How long the screen of a link takes the root listing its opener just read for its own read.
+const LINKED_ROOT_FRESH_MS = 5000
+
+function linkedRootRefetchOnMount({ state }: Pick<Query, "state">): false | "always" {
+	const age = Date.now() - state.dataUpdatedAt
+
+	return state.status === "success" && !state.isInvalidated && age >= 0 && age < LINKED_ROOT_FRESH_MS ? false : "always"
+}
+
+// Opening a public directory link reads its root to check the password: the link's screen shows that read.
+export function driveItemsQuerySeedLinkedRoot(linked: Linked, items: DriveItem[], read: OutsideRead): void {
+	// Keyed as useDrivePath builds the screen's path: the query hash depends on the order of the properties.
+	const queryKey = driveItemsQueryKey({ path: { type: "linked", uuid: null, linked } })
+
+	queryUpdater.set<Awaited<ReturnType<typeof fetchData>>>(queryKey, items)
+
+	const query = getCachedQuery(queryKey)
+
+	if (query !== undefined) {
+		recordOutsideRead(query, read)
+	}
 }
 
 // Whether a listing has been read (holds data). Only read listings are patched.
@@ -786,10 +808,10 @@ function isCachedAsType(item: DriveItem, offlineListing: boolean): boolean {
 
 // Keeps the caches in sync with a patched listing: rows the patch introduced are cached exactly as fetchData
 // caches them (cacheDriveItem derives every cache the item's type allows).
-// An unchanged row is re-cached only when the cache lacks it or a view it derives (forgetItem, e.g.
-// removeShare on an item still listed here, or a uuid-only reference from another listing) or holds it
-// under another item type (e.g. a sharedOut write). Otherwise it can be older than the cache entry,
-// because moves patch only parent listings, and would roll it back.
+// An unchanged row is re-cached only when the cache lacks it or a view it derives (forgetItem, or a
+// uuid-only reference from another listing) or holds it under another item type (e.g. a sharedOut
+// write). Otherwise it can be older than the cache entry, because a listing no patch of a change
+// reached keeps the row it had, and would roll it back.
 // Offline listings stay reference-only: their items are index copies that must not overwrite fresher
 // fetch-derived dir views.
 function cacheIntroducedRows(params: UseDriveItemsQueryParams, currentData: DriveItem[], next: DriveItem[]): void {
@@ -887,7 +909,8 @@ function isDriveRootUuid(uuid: string | null): boolean {
 // A normal parent's listing keys. The root's listing is observed under either `uuid: rootUuid` or `uuid: null`
 // depending on entry path, so both are returned for it. Any other directory can also be browsed from the
 // Favorites or Links root, whose `{ uuid }` listings list that same directory (fetchData's listDir), so they
-// take the same patch. Its sharedOut listing holds share-stamped rows a normal row can't stand in for.
+// take the same patch. Its sharedOut listing holds share-stamped rows a normal row can't stand in for (see
+// updateSharedOutListing).
 function normalParentListings(parentUuid: string): UseDriveItemsQueryParams[] {
 	if (isDriveRootUuid(parentUuid)) {
 		return [{ path: { type: "drive", uuid: parentUuid } }, { path: { type: "drive", uuid: null } }]
@@ -900,6 +923,77 @@ function normalParentListings(parentUuid: string): UseDriveItemsQueryParams[] {
 	]
 }
 
+// The role a shared-out listing was read with, as its rows hold it. An empty one has it in the share context, which a
+// read caches before it asks the server.
+function sharedOutRole(rows: DriveItem[], parentUuid: string): SharingRole | undefined {
+	for (const row of rows) {
+		if ((row.type === "sharedFile" || row.type === "sharedDirectory") && row.data.sharingRole) {
+			return row.data.sharingRole
+		}
+	}
+
+	return cache.directoryUuidToAnySharedDirWithContext.get(parentUuid)?.shareInfo
+}
+
+// An own item as the shared-out listing of its parent returns it, which knows neither favorites nor stable ids. What
+// the row needs besides the caches of the own item is cached too.
+function sharedOutRow(item: Extract<DriveItem, { type: "file" | "directory" }>, sharingRole: SharingRole): DriveItem {
+	if (item.type === "file") {
+		// A copy's files are left uncached under a listing nobody read in the drive.
+		if (!cache.uuidToAnyDriveItem.has(item.data.uuid)) {
+			cache.cacheDriveItem(item)
+		}
+
+		return unwrappedFileIntoDriveItem(unwrapFileMeta({ ...item.data, favorited: false, stableUuid: undefined, sharingRole }))
+	}
+
+	const { uuid, parent, color, timestamp, meta } = item.data
+	const dir: SharedDir & { sharingRole: SharingRole } = {
+		inner: { uuid, parent, color, timestamp, meta, favorited: false },
+		sharedTag: true,
+		sharingRole
+	}
+
+	cache.directoryUuidToAnySharedDirWithContext.set(
+		uuid,
+		AnySharedDirWithContext.new({ dir: new AnySharedDir.Dir(dir), shareInfo: sharingRole })
+	)
+
+	return unwrappedDirIntoDriveItem(unwrapDirMeta(dir))
+}
+
+// The shared-out listing of an own directory takes the same patches: whatever is created in, uploaded, moved or restored
+// from the trash to a shared directory is shared by the client that does it, so a new item only needs the role this
+// listing was read with.
+function updateSharedOutListing(parentUuid: string, updater: QueryUpdater<Awaited<ReturnType<typeof fetchData>>>): void {
+	if (isDriveRootUuid(parentUuid)) {
+		return
+	}
+
+	updateListing(
+		{ path: { type: "sharedOut", uuid: parentUuid } },
+		prev => {
+			const next = typeof updater === "function" ? updater(prev) : updater
+
+			if (!next.some(row => row.type === "file" || row.type === "directory")) {
+				return next
+			}
+
+			const listed = new Set(prev)
+			const role = sharedOutRole(prev, parentUuid)
+
+			return next.flatMap(row => {
+				if ((row.type !== "file" && row.type !== "directory") || listed.has(row)) {
+					return row
+				}
+
+				return role ? sharedOutRow(row, role) : []
+			})
+		},
+		false
+	)
+}
+
 /**
  * Patch the drive listing for a parent that's known to be a normal directory
  * (own / non-shared). Handles the root special case: the drive-root view can be
@@ -909,19 +1003,28 @@ function normalParentListings(parentUuid: string): UseDriveItemsQueryParams[] {
  *
  * Use from upload completion, createDirectory, restore, move-destination, and
  * the socket FileNew / FolderSubCreated / FileMove / FolderMove handlers.
+ *
+ * `sharedOut: false` leaves the parent's shared-out listing alone: a restored file version is in no share, unlike
+ * anything else added to a shared directory.
  */
 export function driveItemsQueryUpdateForNormalParent({
 	parentUuid,
-	updater
+	updater,
+	sharedOut = true
 }: {
 	parentUuid: string
 	updater: QueryUpdater<Awaited<ReturnType<typeof fetchData>>>
+	sharedOut?: boolean
 }): void {
 	for (const params of normalParentListings(parentUuid)) {
 		driveItemsQueryUpdate({
 			params,
 			updater
 		})
+	}
+
+	if (sharedOut) {
+		updateSharedOutListing(parentUuid, updater)
 	}
 }
 
@@ -938,12 +1041,57 @@ export type FileInNormalParent = {
 	sameName: DriveItem | undefined
 }
 
-// The current version of a file lineage in an own directory, from at most one read of that directory: the
-// listing's own read when one began after the socket last reconnected, a refetch of the listing when it is
-// held (its screen gets the fresh rows too; a read under way is joined), else a bare listing of which only
-// the matches are unwrapped and cached. The SDK's JS surface has no by-lineage lookup (v3/file/stable), and
-// getFileOptional of a superseded uuid answers that archived version with nothing marking it archived, so
-// one directory read is the cheapest way to see a newer version or a replacement.
+// A normal parent's held listing as of now, under either root key: as it is when its read began after the socket last
+// reconnected, refetched otherwise (its screen gets the fresh rows too; a read under way is joined). Undefined when
+// nothing holds one.
+async function readHeldNormalParent(parentUuid: string): Promise<DriveItem[] | undefined> {
+	// A new version the socket announced lands in its listing up to a batch window later: written first, so a
+	// cached listing never shows the version before it.
+	socketCreateBatcher.flushNow()
+
+	for (const params of normalParentListings(parentUuid)) {
+		const queryKey = driveItemsQueryKey(params)
+		const query = getCachedQuery<Awaited<ReturnType<typeof fetchData>>>(queryKey)
+
+		if (query?.state.data === undefined) {
+			continue
+		}
+
+		if (queryReadSinceSocketReconnect(query)) {
+			if (query.state.fetchStatus !== "fetching") {
+				return query.state.data
+			}
+		} else if (query.state.fetchStatus === "fetching") {
+			// Begun before the reconnect: it may miss a version saved since, so a new read replaces it. The
+			// cancel is silent, so whoever awaited the old read gets the new one's result, not stale data.
+			return query.fetch(undefined, { cancelRefetch: true })
+		}
+
+		// Joins a read begun since the reconnect rather than starting another.
+		return queryClient.fetchQuery({
+			queryKey,
+			queryFn: ({ signal }) =>
+				readListing({
+					...params,
+					signal
+				}),
+			staleTime: 0
+		})
+	}
+
+	return undefined
+}
+
+// What an own directory holds as of now, from at most one read of it: its held listing (see readHeldNormalParent), else
+// a bare listing, which no query keeps.
+export async function driveItemsQueryReadNormalParent(parentUuid: string): Promise<DriveItem[]> {
+	return (await readHeldNormalParent(parentUuid)) ?? fetchData({ path: { type: "drive", uuid: parentUuid } })
+}
+
+// The current version of a file lineage in an own directory, from at most one read of that directory: its held
+// listing, else a bare listing of which only the matches are unwrapped and cached. The SDK's JS surface has no
+// by-lineage lookup (v3/file/stable), and getFileOptional of a superseded uuid answers that archived version with
+// nothing marking it archived, so one directory read is the cheapest way to see a newer version or a replacement.
 export async function driveItemsQueryFindFileInNormalParent(
 	parentUuid: string,
 	stableUuid: string,
@@ -961,42 +1109,10 @@ export async function driveItemsQueryFindFileInNormalParent(
 					: items.find(item => item.type === "file" && item.data.decryptedMeta?.name.toLowerCase() === lowerName)
 		}
 	}
-	const keyed = normalParentListings(parentUuid)
+	const held = await readHeldNormalParent(parentUuid)
 
-	// A new version the socket announced lands in its listing up to a batch window later: written first, so a
-	// cached listing never shows the version before it.
-	socketCreateBatcher.flushNow()
-
-	for (const params of keyed) {
-		const queryKey = driveItemsQueryKey(params)
-		const query = getCachedQuery<Awaited<ReturnType<typeof fetchData>>>(queryKey)
-
-		if (query?.state.data === undefined) {
-			continue
-		}
-
-		if (queryReadSinceSocketReconnect(query)) {
-			if (query.state.fetchStatus !== "fetching") {
-				return find(query.state.data)
-			}
-		} else if (query.state.fetchStatus === "fetching") {
-			// Begun before the reconnect: it may miss a version saved since, so a new read replaces it. The
-			// cancel is silent, so whoever awaited the old read gets the new one's result, not stale data.
-			return find(await query.fetch(undefined, { cancelRefetch: true }))
-		}
-
-		// Joins a read begun since the reconnect rather than starting another.
-		return find(
-			await queryClient.fetchQuery({
-				queryKey,
-				queryFn: ({ signal }) =>
-					readListing({
-						...params,
-						signal
-					}),
-				staleTime: 0
-			})
-		)
+	if (held !== undefined) {
+		return find(held)
 	}
 
 	const { authedSdkClient } = await auth.getSdkClients()
@@ -1043,6 +1159,8 @@ export function driveItemsQueryUpsertManyForNormalParent({ parentUuid, items }: 
 	for (const params of normalParentListings(parentUuid)) {
 		updateListing(params, updater, false)
 	}
+
+	updateSharedOutListing(parentUuid, updater)
 }
 
 export function driveItemsQueryUpdateGlobal({
@@ -1307,6 +1425,41 @@ export function driveItemsQueryRemoveDirectoryFromPhotos({
 	})
 }
 
+// A moved file leaves Photos when its new parent is known to lie outside the camera-upload tree and joins it when that
+// lies inside. A row already there takes `updater`. One walk up from its previous parent answers most moves without
+// reading the grid: a file from outside the tree has no row there.
+export function driveItemsQueryMoveFileInPhotos({
+	item,
+	previousParentUuid,
+	updater
+}: {
+	item: Extract<DriveItem, { type: "file" }>
+	// Null when not known.
+	previousParentUuid: string | null
+	updater: (prev: DriveItem[]) => DriveItem[]
+}): void {
+	withReadPhotosListing("driveItemsQueryMoveFileInPhotos", (params, rootUuid) => {
+		const parentUuid = unwrapParentUuid(item.data.parent)
+		const relation = parentUuid === null ? "unknown" : ancestryRelation(parentUuid, rootUuid)
+
+		if (relation !== "inside" && previousParentUuid && ancestryRelation(previousParentUuid, rootUuid) === "outside") {
+			return
+		}
+
+		updateListing(
+			params,
+			prev => {
+				if (relation === "outside") {
+					return prev.filter(row => row.data.uuid !== item.data.uuid)
+				}
+
+				return relation === "unknown" || prev.some(row => row.data.uuid === item.data.uuid) ? updater(prev) : [...prev, item]
+			},
+			relation !== "outside"
+		)
+	})
+}
+
 // The virtual roots that list items from anywhere in the own drive.
 const DESCENDANT_ROOT_TYPES = ["favorites", "links", "sharedOut"] as const
 
@@ -1400,6 +1553,13 @@ export function driveItemsQueryUpdateForPhotos({
 		})
 }
 
+// The server's Recents is its newest 100 files by upload date.
+const MAX_RECENTS = 100
+
+function newestRecents(rows: DriveItem[]): DriveItem[] {
+	return rows.length > MAX_RECENTS ? [...rows].sort((a, b) => uploadDateSortKey(b) - uploadDateSortKey(a)).slice(0, MAX_RECENTS) : rows
+}
+
 // Optimistically update the Recents virtual root (`{ type: "recents", uuid: null }`, backed by
 // listRecents()). A brand-new file is the most-recent item, so it belongs here alongside its parent's
 // `drive` listing — and unlike Photos, Recents is not scoped to a subtree, so ANY new file qualifies
@@ -1408,7 +1568,8 @@ export function driveItemsQueryUpdateForPhotos({
 // file does not belong.
 //
 // Deferred while a copy creates items (see copyActivity): one invalidation once none does, at its end or
-// once the SDK reports it paused; a refetch only if mounted.
+// once the SDK reports it paused; a refetch only if mounted. Held to what the server lists, so uploads don't
+// grow a listing nobody opens.
 export function driveItemsQueryUpdateForRecents({
 	updater
 }: {
@@ -1431,7 +1592,7 @@ export function driveItemsQueryUpdateForRecents({
 
 	driveItemsQueryUpdate({
 		params,
-		updater
+		updater: prev => newestRecents(typeof updater === "function" ? updater(prev) : updater)
 	})
 }
 
@@ -1600,13 +1761,32 @@ export function driveItemsQueryMarkAllStale(): void {
 	})
 }
 
+function emptyPhotosListings(): void {
+	const isPhotos = (query: Pick<Query, "queryKey">) => driveItemsQueryPath(query)?.type === "photos"
+
+	for (const { queryKey, state } of queryClient.getQueryCache().findAll({ queryKey: [BASE_QUERY_KEY], predicate: isPhotos })) {
+		const reading = state.fetchStatus !== "idle"
+
+		// A walk under way would bring the rows back. Cancelling puts its state back at once, so this comes first.
+		if (reading) {
+			void queryClient.cancelQueries({ queryKey, exact: true })
+		}
+
+		// A first read cancelled leaves its screen loading without this.
+		if (reading || state.data !== undefined) {
+			queryUpdater.set<Awaited<ReturnType<typeof fetchData>>>([...queryKey], [])
+		}
+	}
+}
+
 // The own-drive roots that exist after a delete-all.
 const DELETE_ALL_ROOT_TYPES = new Set<DrivePathType>(["drive", "recents", "favorites", "links", "sharedOut", "trash"])
 
 // Everything in the own drive was deleted (remotely or here): every listing reads again on its next mount,
 // and the mounted roots read now. A mounted subdirectory is not refetched: it no longer exists, so its read
-// would fail and alert.
+// would fail and alert. Nor is Photos, whose tab stays mounted and whose directory went too: its listing is emptied.
 export function driveItemsQueryInvalidateAfterDeleteAll(): void {
+	emptyPhotosListings()
 	driveItemsQueryMarkAllStale()
 
 	queryClient
