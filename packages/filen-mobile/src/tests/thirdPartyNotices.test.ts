@@ -3,6 +3,8 @@ import { existsSync, readdirSync, readFileSync } from "node:fs"
 import path from "node:path"
 import { listInstalledNpm } from "@filen/shared/tooling"
 import { LICENSE_TEXTS, THIRD_PARTY_NOTICES } from "@/features/settings/thirdPartyNotices.generated"
+import { noticeRepositoryLink } from "@/features/settings/thirdPartyNotices"
+import { classifyUntrustedLinkHref } from "@/lib/untrustedLinks"
 
 /**
  * The notices payload discharges a legal obligation, so the failure that matters is a SILENT one:
@@ -202,5 +204,31 @@ describe("third-party notices payload", () => {
 		// families — futures-*, windows-*, zerocopy and its derive macro. Not asserted here because
 		// every formulation I tried was either vacuous or needed a license-detector too crude to trust.
 		expect(LICENSE_TEXTS.length).toBeLessThan(THIRD_PARTY_NOTICES.length / 2)
+	})
+})
+
+describe("notice repository link", () => {
+	it("links an https repository", () => {
+		expect(noticeRepositoryLink("https://github.com/a/b")).toBe("https://github.com/a/b")
+	})
+
+	it.each([
+		"chalk/chalk",
+		"github:a/b",
+		"git://github.com/a/b",
+		"git@github.com:a/b",
+		"ssh://git@github.com/a/b",
+		"http://www.boost.org",
+		"",
+		null
+	])("does not link %j, which the opener refuses", repository => {
+		expect(noticeRepositoryLink(repository)).toBeNull()
+	})
+
+	it("only links shipped repositories the opener's scheme check accepts", () => {
+		const links = THIRD_PARTY_NOTICES.map(notice => noticeRepositoryLink(notice.repository)).filter(link => link !== null)
+
+		expect(links.length).toBeGreaterThan(1000)
+		expect(links.filter(link => classifyUntrustedLinkHref(link).action !== "external")).toEqual([])
 	})
 })

@@ -1,4 +1,5 @@
 import { LICENSE_TEXTS, THIRD_PARTY_NOTICES, type ThirdPartyNotice } from "@/features/settings/thirdPartyNotices.generated"
+import { safeParseUrl } from "@/lib/linkParser"
 
 export { THIRD_PARTY_NOTICES, type ThirdPartyNotice }
 
@@ -24,4 +25,14 @@ export function findThirdPartyNotice(name: string, version: string): ThirdPartyN
  */
 export function thirdPartyLicenseTexts(notice: ThirdPartyNotice): string[] {
 	return notice.texts.map(index => LICENSE_TEXTS[index]).filter((text): text is string => text !== undefined)
+}
+
+/**
+ * The repository as a link the external opener accepts, null when it has to render as plain text.
+ *
+ * The payload copies the value verbatim from each package's manifest, so it also carries npm's
+ * "owner/repo" shorthand and git:, ssh: and http: URLs, all of which the opener refuses.
+ */
+export function noticeRepositoryLink(repository: string | null): string | null {
+	return repository !== null && safeParseUrl(repository) !== null ? repository : null
 }

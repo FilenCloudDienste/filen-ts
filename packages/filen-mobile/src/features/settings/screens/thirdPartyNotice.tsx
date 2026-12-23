@@ -10,7 +10,7 @@ import Text from "@/components/ui/text"
 import ListEmpty from "@/components/ui/listEmpty"
 import { PressableScale } from "@/components/ui/pressables"
 import useOpenExternalLink from "@/hooks/useOpenExternalLink"
-import { findThirdPartyNotice, thirdPartyLicenseTexts } from "@/features/settings/thirdPartyNotices"
+import { findThirdPartyNotice, noticeRepositoryLink, thirdPartyLicenseTexts } from "@/features/settings/thirdPartyNotices"
 import logger from "@/lib/logger"
 
 /**
@@ -44,6 +44,7 @@ export const ThirdPartyNotice = () => {
 
 	const notice = name !== undefined ? findThirdPartyNotice(name, version ?? "") : null
 	const texts = notice ? thirdPartyLicenseTexts(notice) : []
+	const repositoryLink = notice ? noticeRepositoryLink(notice.repository) : null
 
 	if (!notice) {
 		return (
@@ -77,21 +78,23 @@ export const ThirdPartyNotice = () => {
 						<Text className="text-muted-foreground text-sm leading-5">
 							{notice.version ? `${notice.version} · ${notice.license}` : notice.license}
 						</Text>
-						{notice.repository ? (
+						{repositoryLink !== null ? (
 							<PressableScale
 								className="self-start"
 								hitSlop={10}
 								rippleColor="transparent"
 								onPress={() => {
-									openExternalLink(notice.repository ?? "").catch(err => {
+									openExternalLink(repositoryLink).catch(err => {
 										logger.error("settings", "failed to open a package repository", {
 											error: err
 										})
 									})
 								}}
 							>
-								<Text className="text-primary text-sm leading-5">{notice.repository}</Text>
+								<Text className="text-primary text-sm leading-5">{repositoryLink}</Text>
 							</PressableScale>
+						) : notice.repository ? (
+							<Text className="text-muted-foreground text-sm leading-5">{notice.repository}</Text>
 						) : null}
 					</View>
 					{notice.copyright.length > 0 ? (
