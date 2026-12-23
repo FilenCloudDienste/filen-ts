@@ -81,6 +81,7 @@ describe("fileIconKey", () => {
 	// and mobile's inline switch never did), but this classifier's own table includes it directly.
 	it("routes markdown as code", () => {
 		expect(fileIconKey("markdown", stubSets)).toBe("code")
+		expect(fileIconKey("mkd", stubSets)).toBe("code")
 	})
 
 	it.each([

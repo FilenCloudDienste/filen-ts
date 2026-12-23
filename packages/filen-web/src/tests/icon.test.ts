@@ -20,6 +20,7 @@ describe("fileIconKey", () => {
 		expect(fileIconKey("main.rs")).toBe("code")
 		// .markdown and .ahk are code on web as on mobile.
 		expect(fileIconKey("readme.markdown")).toBe("code")
+		expect(fileIconKey("readme.mkd")).toBe("code")
 		expect(fileIconKey("script.ahk")).toBe("code")
 	})
 

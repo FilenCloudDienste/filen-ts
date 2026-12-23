@@ -92,6 +92,30 @@ describe("parseFilenPublicLink — legacy hash format (letters swapped: f=dir, d
 		})
 	})
 
+	it.each(["%23", "#"])("accepts a raw legacy key containing - and _ after a %s separator", separator => {
+		const rawKey = "AbCdEfGhIjKlMn-pQrStUvWxYz01_345"
+
+		expect(parseFilenPublicLink(`https://app.filen.io/#/d/${UUID}${separator}${rawKey}`)).toEqual({
+			uuid: UUID,
+			key: rawKey,
+			type: "file"
+		})
+	})
+
+	it.each([
+		["raw alphanumeric", "AbCdEfGhIjKlMnOpQrStUvWxYz012345", "AbCdEfGhIjKlMnOpQrStUvWxYz012345"],
+		["raw with - and _", "AbCdEfGhIjKlMn-pQrStUvWxYz01_345", "AbCdEfGhIjKlMn-pQrStUvWxYz01_345"],
+		["hex", KEY_HEX, KEY_PLAINTEXT]
+	])("reads a %s legacy key directly followed by _ or -", (_kind, linkKey, key) => {
+		for (const trailing of ["_", "-"]) {
+			expect(parseFilenPublicLink(`https://app.filen.io/#/d/${UUID}%23${linkKey}${trailing}`)).toEqual({
+				uuid: UUID,
+				key,
+				type: "file"
+			})
+		}
+	})
+
 	it("lowercases an uppercase legacy path letter before applying the d/f swap", () => {
 		expect(parseFilenPublicLink(`https://app.filen.io/#/D/${UUID}%23${KEY_HEX}`)).toEqual({
 			uuid: UUID,
@@ -138,6 +162,11 @@ describe("parseFilenPublicLink — rejections", () => {
 		const rawKey = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456"
 
 		expect(parseFilenPublicLink(`https://app.filen.io/#/d/${UUID}%23${rawKey}`)).toBeNull()
+	})
+
+	it("rejects an overlong legacy key instead of reading its first part", () => {
+		expect(parseFilenPublicLink(`https://app.filen.io/#/d/${UUID}%23AbCdEfGhIjKlMn-pQrStUvWxYz01_3456`)).toBeNull()
+		expect(parseFilenPublicLink(`https://app.filen.io/#/d/${UUID}%23${KEY_HEX}${KEY_HEX}`)).toBeNull()
 	})
 })
 

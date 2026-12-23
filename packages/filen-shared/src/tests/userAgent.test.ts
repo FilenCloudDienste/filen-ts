@@ -108,6 +108,21 @@ const CASES: readonly (readonly [string, string, ParsedUserAgent])[] = [
 		{ app: "Filen Desktop", os: "Windows", osVersion: "10", device: "desktop" }
 	],
 	[
+		"the Filen desktop app under its product name",
+		"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Filen/4.0.3 Chrome/156.0.8078.109 Electron/45.5.0 Safari/537.36",
+		{ app: "Filen Desktop", os: "macOS", osVersion: "10.15.7", device: "desktop" }
+	],
+	[
+		"a Filen desktop test build",
+		"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) FilenTest/4.0.3-test.5 Chrome/156.0.8078.109 Electron/45.5.0 Safari/537.36",
+		{ app: "Filen Desktop", os: "Windows", osVersion: "10", device: "desktop" }
+	],
+	[
+		"an unpackaged Filen desktop build",
+		"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) FilenDev/4.0.3 Chrome/156.0.8078.109 Electron/45.5.0 Safari/537.36",
+		{ app: "Filen Desktop", os: "Linux", device: "desktop" }
+	],
+	[
 		"another Electron app",
 		"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) SomeApp/1.2.3 Chrome/126.0.0.0 Electron/31.0.0 Safari/537.36",
 		{ browser: "Electron", browserVersion: "31.0.0", os: "Linux", device: "desktop" }

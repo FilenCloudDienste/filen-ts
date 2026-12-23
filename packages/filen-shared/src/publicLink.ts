@@ -34,9 +34,13 @@ const NEW_LINK_RE = new RegExp(`${ORIGIN}([fd])/(${UUID_SUB})(?:#|%23)([0-9a-f]+
 // LEGACY hash-router format (old web built these; mobile still does): <origin>/#/d|f/<uuid>(%23|#)<key>,
 // where d = download (a file) and f = folder. Both eras stay recognised so old links keep working.
 // The key group is broader than NEW's:
-// a genuinely raw (non-hex) key of 32+ chars is still a legacy link that must keep being recognized,
-// not just a hex-encoded one.
-const LEGACY_LINK_RE = new RegExp(`${ORIGIN}#/([df])/(${UUID_SUB})(?:%23|#)([A-Za-z0-9]{32,})`, "i")
+// a genuinely raw (non-hex) key of 32 chars is still a legacy link that must keep being recognized,
+// not just a hex-encoded one. Raw keys may contain "-" and "_", so the length is fixed: either one
+// directly after the key is text around the link.
+const LEGACY_LINK_RE = new RegExp(
+	`${ORIGIN}#/([df])/(${UUID_SUB})(?:%23|#)([0-9a-f]{64}(?![0-9a-f])|[A-Za-z0-9_-]{32}(?![A-Za-z0-9]))`,
+	"i"
+)
 
 const HEX_64_RE = /^[0-9A-Fa-f]{64}$/
 

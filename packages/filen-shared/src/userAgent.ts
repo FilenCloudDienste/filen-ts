@@ -22,10 +22,11 @@ interface AppRule {
 	os?: string
 }
 
-// The desktop app is Electron, whose UA carries the app's package name; the legacy iOS app is a CFNetwork
-// client named by its bundle, the legacy Android app an OkHttp one.
+// The desktop app is Electron, whose UA carries the app's name without spaces: the product name ("Filen",
+// "FilenTest" or "FilenDev" by build) or, in older versions, the package name. The legacy iOS app is a
+// CFNetwork client named by its bundle, the legacy Android app an OkHttp one.
 const APPS: readonly AppRule[] = [
-	{ pattern: /(?:@filen\/desktop|filen-desktop)\/[\d.]+/i, name: "Filen Desktop", filen: true },
+	{ pattern: /(?:@filen\/desktop|filen-desktop)\/[\d.]+|\bFilen(?:Dev|Test)?\/[\w.-]+ Chrome\//i, name: "Filen Desktop", filen: true },
 	{ pattern: /\bfilen-cli\b/i, name: "Filen CLI", filen: true },
 	{ pattern: /^Filen\/[\w.]+ CFNetwork\//, name: "Filen", filen: true, os: "iOS" },
 	{ pattern: /^okhttp\/[\d.]+/i, name: "OkHttp", filen: false, os: "Android" },
