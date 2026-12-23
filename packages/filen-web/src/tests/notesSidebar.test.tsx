@@ -118,7 +118,7 @@ describe("the tags empty state's New tag button", () => {
 
 		const button = screen.getByRole("button", { name: "New tag" })
 
-		expect(button).toHaveProperty("disabled", true)
+		expect(button.getAttribute("aria-disabled")).toBe("true")
 		expect(button.getAttribute("title")).toBe("Unavailable while offline")
 
 		fireEvent.click(button)
@@ -132,7 +132,7 @@ describe("the tags empty state's New tag button", () => {
 
 		const button = screen.getByRole("button", { name: "New tag" })
 
-		expect(button).toHaveProperty("disabled", false)
+		expect(button.hasAttribute("aria-disabled")).toBe(false)
 		expect(button.getAttribute("title")).toBeNull()
 
 		fireEvent.click(button)

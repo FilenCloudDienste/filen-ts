@@ -363,7 +363,7 @@ export function ExportBar(props: {
 	const state = props.state
 	const focusRef = useRef<HTMLButtonElement | null>(null)
 	const retries = state.status === "failed" || (state.status === "refused" && refusalRetries(state.reason))
-	// Offline, Retry is disabled and cannot take focus, so Dismiss does instead of focus dropping to the page.
+	// Offline, Retry is disabled, so Dismiss takes focus instead of a button that does nothing.
 	const focusRetry = retries && props.online
 
 	useEffect(() => {

@@ -158,7 +158,7 @@ describe("EventDetailDialog offline", () => {
 		online.value = false
 		rerender(view())
 		expect(liveActionIds(null)).not.toContain("settings.showEventInDrive")
-		expect(screen.getByRole("button", { name: "Show in Cloud Drive" }).hasAttribute("disabled")).toBe(true)
+		expect(screen.getByRole("button", { name: "Show in Cloud Drive" }).getAttribute("aria-disabled")).toBe("true")
 
 		online.value = true
 		rerender(view())

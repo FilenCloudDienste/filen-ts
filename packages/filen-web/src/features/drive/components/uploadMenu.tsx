@@ -77,6 +77,7 @@ export function NewMenu({
 	const offline = offlineProp ?? false
 	const hiddenNotice = hiddenNoticeProp ?? false
 	const { t } = useTranslation(["drive", "common"])
+	const disabledReason = offline && disabled ? t("common:offlineActionDisabled") : undefined
 	const upload = useUploadMenuActions({ parentUuid, disabled, openPreview, hiddenNotice })
 	const [newDirectoryOpen, setNewDirectoryOpen] = useState(false)
 	const actions: DestinationActions = {
@@ -142,10 +143,12 @@ export function NewMenu({
 				hiddenNotice={hiddenNotice}
 			/>
 			<DropdownMenu>
-				<Tooltip>
+				{/* Disabled, the button's native title says why instead. */}
+				<Tooltip disabled={disabledReason !== undefined}>
 					<TooltipTrigger
 						render={
 							<DropdownMenuTrigger
+								disabled={disabled}
 								render={
 									<Button
 										size="sm"
@@ -154,7 +157,7 @@ export function NewMenu({
 										// every width.
 										aria-label={t("driveNewMenuTrigger")}
 										disabled={disabled}
-										title={offline && disabled ? t("common:offlineActionDisabled") : undefined}
+										title={disabledReason}
 									>
 										<PlusIcon />
 										<span className="hidden sm:inline">{t("driveNewMenuTrigger")}</span>

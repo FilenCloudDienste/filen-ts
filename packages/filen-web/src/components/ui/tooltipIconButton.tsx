@@ -1,13 +1,11 @@
 import { useId, type ComponentProps, type ReactNode } from "react"
-import { Button } from "@/components/ui/button"
+import { Button, EXPLAINED_DISABLED_CLASS } from "@/components/ui/button"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { cn } from "@filen/shared"
 
 type ButtonProps = ComponentProps<typeof Button>
 
-// A disabled button with a reason stays focusable and hoverable (aria-disabled, which still blocks activation) so
-// its tooltip and accessible description can say why; without one it stays natively disabled and out of the tab order.
-export const EXPLAINED_DISABLED_CLASS = "aria-disabled:cursor-default aria-disabled:opacity-50"
+export { EXPLAINED_DISABLED_CLASS }
 
 // The sr-only accessible description carrying a disabled button's reason, referenced by its aria-describedby.
 export function DisabledReason(props: { id: string; reason: string | undefined }) {

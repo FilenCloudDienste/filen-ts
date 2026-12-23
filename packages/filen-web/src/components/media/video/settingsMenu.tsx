@@ -74,7 +74,7 @@ export function StageSettingsMenu({
 				align="end"
 				sideOffset={10}
 				container={container}
-				className={cn(STAGE_POPUP_TONE_CLASS, "w-auto min-w-48 before:backdrop-blur-none before:backdrop-saturate-100")}
+				className={cn(STAGE_POPUP_TONE_CLASS, "w-auto min-w-48 backdrop-blur-none backdrop-saturate-100")}
 			>
 				<DropdownMenuGroup>
 					<DropdownMenuLabel>{t("playerSpeed")}</DropdownMenuLabel>

@@ -408,7 +408,9 @@ export function PresenterView({
 								className="ml-auto"
 								aria-label={t("previewPptxPresenterNotesSmaller")}
 								title={t("previewPptxPresenterNotesSmaller")}
+								// Its title is its label: disabled, it lets go of the focus, so Space and Enter go on with the show.
 								disabled={notesSize === 0}
+								focusableWhenDisabled={false}
 								onClick={() => {
 									setNotesSize(index => Math.max(0, index - 1))
 								}}
@@ -420,7 +422,9 @@ export function PresenterView({
 								size="icon-sm"
 								aria-label={t("previewPptxPresenterNotesLarger")}
 								title={t("previewPptxPresenterNotesLarger")}
+								// Its title is its label: disabled, it lets go of the focus, so Space and Enter go on with the show.
 								disabled={notesSize === NOTES_SIZES.length - 1}
+								focusableWhenDisabled={false}
 								onClick={() => {
 									setNotesSize(index => Math.min(NOTES_SIZES.length - 1, index + 1))
 								}}

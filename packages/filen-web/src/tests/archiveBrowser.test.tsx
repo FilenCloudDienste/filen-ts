@@ -489,8 +489,8 @@ describe("ArchiveSourceBrowser states", () => {
 		onlineManager.setOnline(false)
 		show(fakeSession(done(), storeOf(TREE)))
 
-		expect(screen.getByRole("button", { name: "Extract all" }).hasAttribute("disabled")).toBe(true)
-		expect(screen.getByRole("button", { name: "Extract selected" }).hasAttribute("disabled")).toBe(true)
+		expect(screen.getByRole("button", { name: "Extract all" }).getAttribute("aria-disabled")).toBe("true")
+		expect(screen.getByRole("button", { name: "Extract selected" }).getAttribute("aria-disabled")).toBe("true")
 	})
 
 	it("browses a link that allows no downloads but extracts nothing, saying why", () => {
@@ -510,7 +510,7 @@ describe("ArchiveSourceBrowser states", () => {
 		for (const name of ["Extract all", "Extract selected"]) {
 			const button = screen.getByRole("button", { name })
 
-			expect(button.hasAttribute("disabled")).toBe(true)
+			expect(button.getAttribute("aria-disabled")).toBe("true")
 			expect(button.getAttribute("title")).toBe(reason)
 		}
 	})
@@ -519,7 +519,7 @@ describe("ArchiveSourceBrowser states", () => {
 		mockListViewport()
 		show(fakeSession(done(), storeOf(TREE)), false, SOURCE, true)
 
-		expect(screen.getByRole("button", { name: "Extract all" }).hasAttribute("disabled")).toBe(false)
+		expect(screen.getByRole("button", { name: "Extract all" }).hasAttribute("aria-disabled")).toBe(false)
 		expect(screen.queryByText("The link's owner doesn't allow downloads, so nothing can be extracted from it.")).toBeNull()
 	})
 
@@ -559,7 +559,7 @@ describe("ArchiveSourceBrowser states", () => {
 
 		const browse = screen.getByRole("button", { name: "Browse contents" })
 
-		expect(browse.hasAttribute("disabled")).toBe(true)
+		expect(browse.getAttribute("aria-disabled")).toBe("true")
 		expect(browse.getAttribute("title")).toBe("Unavailable while offline")
 
 		fireEvent.click(browse)
@@ -570,8 +570,8 @@ describe("ArchiveSourceBrowser states", () => {
 	it("keeps the gate's Browse but not its extract when the link allows no downloads", () => {
 		show(fakeSession({ type: "gate", format: { type: "tar", codec: "gzip" } }), false)
 
-		expect(screen.getByRole("button", { name: "Browse contents" }).hasAttribute("disabled")).toBe(false)
-		expect(screen.getByRole("button", { name: "Extract all" }).hasAttribute("disabled")).toBe(true)
+		expect(screen.getByRole("button", { name: "Browse contents" }).hasAttribute("aria-disabled")).toBe(false)
+		expect(screen.getByRole("button", { name: "Extract all" }).getAttribute("aria-disabled")).toBe("true")
 	})
 })
 

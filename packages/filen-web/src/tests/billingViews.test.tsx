@@ -258,7 +258,7 @@ describe("PlansView", () => {
 		renderPlans()
 
 		expect(screen.getByText(EN.settingsBillingBuyDevDisabled)).toBeDefined()
-		expect(screen.getByRole<HTMLButtonElement>("button", { name: new RegExp(EN.settingsBillingBuy) }).disabled).toBe(true)
+		expect(screen.getByRole("button", { name: new RegExp(EN.settingsBillingBuy) }).getAttribute("aria-disabled")).toBe("true")
 	})
 
 	it("keeps Buy off while a stale config is being re-read", () => {
@@ -267,7 +267,7 @@ describe("PlansView", () => {
 		renderPlans()
 
 		expect(screen.getByText(EN.settingsBillingBuyLoadingPrices)).toBeDefined()
-		expect(screen.getByRole<HTMLButtonElement>("button", { name: new RegExp(EN.settingsBillingBuy) }).disabled).toBe(true)
+		expect(screen.getByRole("button", { name: new RegExp(EN.settingsBillingBuy) }).getAttribute("aria-disabled")).toBe("true")
 	})
 
 	it("shows an error with a retry when the config could not be read", () => {

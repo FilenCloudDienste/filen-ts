@@ -171,7 +171,7 @@ export function SlideshowBar({
 					side="top"
 					align="center"
 					// Over the picture, so it wears the controls' dark tone rather than the app's glass.
-					className={cn(MEDIA_GLASS_TONE_CLASS, "w-auto min-w-32 before:backdrop-saturate-100")}
+					className={cn(MEDIA_GLASS_TONE_CLASS, "w-auto min-w-32 backdrop-saturate-100")}
 				>
 					<DropdownMenuRadioGroup
 						value={String(prefs.intervalSeconds)}

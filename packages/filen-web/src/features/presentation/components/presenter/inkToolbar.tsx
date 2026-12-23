@@ -87,7 +87,9 @@ export function InkToolbar({
 				className={buttonClass}
 				aria-label={t("previewPptxInkEraseAll")}
 				title={t("previewPptxInkEraseAll")}
+				// Its title is its label: disabled, it lets go of the focus, so Space and Enter go on with the show.
 				disabled={slide === undefined || !state.inked}
+				focusableWhenDisabled={false}
 				onClick={() => {
 					if (slide !== undefined) ink.clear(slide)
 				}}

@@ -22,7 +22,8 @@ export function EmptyTrashButton({ onClick, disabled, offlineTitle }: EmptyTrash
 	const { labelKey, icon } = ACTION_DEFS.emptyTrash
 
 	return (
-		<Tooltip>
+		// Offline, the disabled button's native title says why instead.
+		<Tooltip disabled={offlineTitle !== undefined}>
 			<TooltipTrigger
 				render={
 					<Button

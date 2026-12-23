@@ -47,7 +47,7 @@ export function PlaybackRateMenu({
 				align="end"
 				container={container ?? undefined}
 				// The menu opens over the picture, so it wears the controls' dark tone rather than the app's glass.
-				className={cn(MEDIA_GLASS_TONE_CLASS, "w-auto min-w-36 before:backdrop-saturate-100")}
+				className={cn(MEDIA_GLASS_TONE_CLASS, "w-auto min-w-36 backdrop-saturate-100")}
 			>
 				<DropdownMenuRadioGroup
 					value={String(rate)}

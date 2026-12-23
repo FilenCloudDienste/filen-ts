@@ -40,18 +40,18 @@ describe("PreviewDownloadButton offline", () => {
 
 		const button = shown(undefined)
 
-		expect(button.hasAttribute("disabled")).toBe(true)
+		expect(button.getAttribute("aria-disabled")).toBe("true")
 		expect(button.getAttribute("title")).toBe("Unavailable while offline")
 	})
 
 	it("stays enabled where the host's download runs offline", () => {
 		harness.online = false
 
-		expect(shown(true).hasAttribute("disabled")).toBe(false)
+		expect(shown(true).hasAttribute("aria-disabled")).toBe(false)
 	})
 
 	it("is enabled online either way", () => {
-		expect(shown(undefined).hasAttribute("disabled")).toBe(false)
+		expect(shown(undefined).hasAttribute("aria-disabled")).toBe(false)
 	})
 })
 

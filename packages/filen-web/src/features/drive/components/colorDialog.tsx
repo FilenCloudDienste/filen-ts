@@ -42,7 +42,7 @@ function Swatch({ value, label, fill, disabled, title }: SwatchProps) {
 			disabled={disabled}
 			aria-label={label}
 			title={title}
-			className="flex size-10 items-center justify-center rounded-full focus-ring-row ring-1 ring-foreground/10 outline-none data-checked:ring-2 data-checked:ring-ring data-checked:ring-offset-2 data-checked:ring-offset-popover data-disabled:pointer-events-none data-disabled:opacity-50"
+			className="flex size-10 items-center justify-center rounded-full focus-ring-row ring-1 ring-foreground/10 outline-none data-checked:ring-2 data-checked:ring-ring data-checked:ring-offset-2 data-checked:ring-offset-popover data-disabled:opacity-50"
 			style={{ backgroundColor: fill }}
 		>
 			<RadioPrimitive.Indicator>

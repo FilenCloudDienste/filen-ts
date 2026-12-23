@@ -4,7 +4,7 @@ import { ContextMenu as ContextMenuPrimitive } from "@base-ui/react/context-menu
 import { cn } from "@filen/shared"
 import { stopRowPropagation } from "@/lib/domEvents"
 import { ChevronRightIcon, CheckIcon } from "lucide-react"
-import { MENU_POPUP_CLASS } from "@/components/ui/menuStyles"
+import { MENU_POPUP_CLASS, menuEntryDisabledClass } from "@/components/ui/menuStyles"
 import { PopupAnchorInBand, usePopupCollisionPadding, usePopupRootAnchor } from "@/lib/popupCollisionPadding"
 
 // Notes whether the point it opens at sits under the window buttons' band, for the positioner (and its submenus').
@@ -106,7 +106,8 @@ function ContextMenuItem({
 			data-slot="context-menu-item"
 			data-variant={variant}
 			className={cn(
-				"relative flex min-h-7 items-center gap-2 rounded-lg px-2 py-1.5 text-sm outline-hidden select-none focus:bg-accent focus:text-accent-foreground data-[variant=destructive]:text-destructive data-[variant=destructive]:focus:bg-destructive/10 data-[variant=destructive]:focus:text-destructive dark:data-[variant=destructive]:focus:bg-destructive/20 data-disabled:pointer-events-none data-disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4 focus:*:[svg]:text-accent-foreground data-[variant=destructive]:*:[svg]:text-destructive",
+				"relative flex min-h-7 items-center gap-2 rounded-lg px-2 py-1.5 text-sm outline-hidden select-none focus:bg-accent focus:text-accent-foreground data-[variant=destructive]:text-destructive data-[variant=destructive]:focus:bg-destructive/10 data-[variant=destructive]:focus:text-destructive dark:data-[variant=destructive]:focus:bg-destructive/20 data-disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4 focus:*:[svg]:text-accent-foreground data-[variant=destructive]:*:[svg]:text-destructive",
+				menuEntryDisabledClass(props.title),
 				className
 			)}
 			{...props}
@@ -121,7 +122,8 @@ function ContextMenuSubTrigger({ className, children, ...props }: ContextMenuPri
 		<ContextMenuPrimitive.SubmenuTrigger
 			data-slot="context-menu-sub-trigger"
 			className={cn(
-				"flex min-h-7 items-center gap-2 rounded-lg px-2 py-1.5 text-sm outline-hidden select-none focus:bg-accent focus:text-accent-foreground data-open:bg-accent data-open:text-accent-foreground data-disabled:pointer-events-none data-disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
+				"flex min-h-7 items-center gap-2 rounded-lg px-2 py-1.5 text-sm outline-hidden select-none focus:bg-accent focus:text-accent-foreground data-open:bg-accent data-open:text-accent-foreground data-disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
+				menuEntryDisabledClass(props.title),
 				className
 			)}
 			{...props}
@@ -146,7 +148,8 @@ function ContextMenuCheckboxItem({ className, children, checked, ...props }: Con
 		<ContextMenuPrimitive.CheckboxItem
 			data-slot="context-menu-checkbox-item"
 			className={cn(
-				"relative flex min-h-7 items-center gap-2 rounded-lg py-1.5 pr-8 pl-2 text-sm outline-hidden select-none focus:bg-accent focus:text-accent-foreground data-disabled:pointer-events-none data-disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
+				"relative flex min-h-7 items-center gap-2 rounded-lg py-1.5 pr-8 pl-2 text-sm outline-hidden select-none focus:bg-accent focus:text-accent-foreground data-disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
+				menuEntryDisabledClass(props.title),
 				className
 			)}
 			checked={checked}

@@ -123,7 +123,7 @@ describe("AddPlaylistTracksDialog", () => {
 			onlineManager.setOnline(false)
 		})
 		expect(liveActionIds(focus)).not.toContain("playlists.pickerConfirm")
-		expect(screen.getByRole("button", { name: "Add 1 track" }).hasAttribute("disabled")).toBe(true)
+		expect(screen.getByRole("button", { name: "Add 1 track" }).getAttribute("aria-disabled")).toBe("true")
 
 		act(() => {
 			onlineManager.setOnline(true)

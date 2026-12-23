@@ -89,7 +89,7 @@ export function CustomColorPopover({ initialHex, disabled, selected, offlineTitl
 				aria-label={t("driveColorCustomLabel")}
 				title={offlineTitle ?? t("driveColorCustomLabel")}
 				className={cn(
-					"flex size-10 items-center justify-center rounded-full border border-dashed border-muted-foreground text-muted-foreground focus-ring-row outline-none hover:text-foreground disabled:pointer-events-none disabled:opacity-50",
+					"flex size-10 items-center justify-center rounded-full border border-dashed border-muted-foreground text-muted-foreground focus-ring-row outline-none enabled:hover:text-foreground disabled:opacity-50",
 					selected && "ring-2 ring-ring ring-offset-2 ring-offset-popover"
 				)}
 			>

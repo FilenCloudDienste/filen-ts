@@ -180,7 +180,7 @@ describe("offline-disabled controls surface a title explaining why", () => {
 		fireEvent.click(screen.getByRole("option"))
 
 		const offline = screen.getByRole("button", { name: "Share" })
-		expect(offline.hasAttribute("disabled")).toBe(true)
+		expect(offline.getAttribute("aria-disabled")).toBe("true")
 		expect(offline.getAttribute("title")).toBe(OFFLINE_TITLE)
 	})
 
@@ -211,7 +211,7 @@ describe("offline-disabled controls surface a title explaining why", () => {
 			expect(document.getElementById(button?.getAttribute("aria-describedby") ?? "")?.textContent).toBe(OFFLINE_TITLE)
 		}
 
-		expect(deleteAll?.hasAttribute("disabled")).toBe(true)
+		expect(deleteAll?.getAttribute("aria-disabled")).toBe("true")
 		expect(deleteAll?.getAttribute("title")).toBe(OFFLINE_TITLE)
 	})
 })

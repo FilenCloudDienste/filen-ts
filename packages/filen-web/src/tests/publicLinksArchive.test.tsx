@@ -238,7 +238,7 @@ describe("FileHero — a linked archive", () => {
 		for (const name of ["Browse contents", "Extract to my Cloud Drive"]) {
 			const button = screen.getByRole("button", { name })
 
-			expect(button.hasAttribute("disabled")).toBe(true)
+			expect(button.getAttribute("aria-disabled")).toBe("true")
 			expect(button.getAttribute("title")).toBe("Unavailable while offline")
 		}
 

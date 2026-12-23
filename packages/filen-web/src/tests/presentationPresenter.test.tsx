@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react"
 import { useState, type ReactNode } from "react"
 import { slideRef, type DeckOp, type NotesParagraph, type SlideRender } from "@filen/office/core/presentation"
 import type { CommandResult, PresentationSessionApi } from "@filen/office/dom/presentation"
@@ -485,6 +485,45 @@ describe("presenter view", () => {
 		// On the view itself they are the show's.
 		fireEvent.keyDown(screen.getByRole("region", { name: "Presenter view" }), { key: "Enter", code: "Enter" })
 		expect(calls).toEqual(["next"])
+	})
+
+	// A button that still held the focus would keep Space and Enter from the show.
+	it("lets go of the focus when a press turns its own button off", () => {
+		vi.spyOn(window, "open").mockReturnValue(null)
+
+		const { controller, emit } = testController()
+		let session: PresenterSession | undefined
+
+		render(
+			<Host
+				deck={deckOf()}
+				onSession={value => {
+					session = value
+				}}
+			/>
+		)
+		act(() => {
+			session?.openPresenter()
+			session?.attach(controller)
+			emit({ type: "slide", index: 0, slide: slideRef(10), step: 0, steps: 0 })
+			session?.ink.setTool("pen")
+			session?.ink.begin(slideRef(10), 0, 0)
+			session?.ink.extend([1000, 1000])
+			session?.ink.end()
+		})
+
+		const view = within(screen.getByRole("region", { name: "Presenter view" }))
+
+		for (const name of ["Erase all ink on slide", "Smaller notes text", "Larger notes text"]) {
+			const button = view.getByRole<HTMLButtonElement>("button", { name })
+
+			expect(button.disabled, name).toBe(false)
+
+			// Up to the limit of the text sizes.
+			for (let k = 0; k < 20 && button.getAttribute("aria-disabled") !== "true" && !button.disabled; k++) fireEvent.click(button)
+
+			expect(button.disabled, name).toBe(true)
+		}
 	})
 
 	it("keeps a key pressed in the presenter view from the page under it", () => {

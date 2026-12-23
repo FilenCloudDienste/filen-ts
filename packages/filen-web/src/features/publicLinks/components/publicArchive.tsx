@@ -195,7 +195,8 @@ function LinkActionButton({
 	const isOnline = useIsOnline()
 
 	return (
-		<Tooltip disabled={!compact}>
+		// Offline, the disabled button's native title says why instead.
+		<Tooltip disabled={!compact || !isOnline}>
 			<TooltipTrigger
 				render={
 					<Button

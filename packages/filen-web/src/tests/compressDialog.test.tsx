@@ -358,7 +358,7 @@ describe("CompressDialog", () => {
 		online.current = false
 		await renderDialog([dir("Docs")])
 
-		expect(submitButton().disabled).toBe(true)
+		expect(submitButton().getAttribute("aria-disabled")).toBe("true")
 		expect(submitButton().title).toBe("Unavailable while offline")
 
 		const form = submitButton().closest("form")

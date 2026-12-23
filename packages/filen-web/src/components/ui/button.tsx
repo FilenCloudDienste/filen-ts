@@ -1,5 +1,6 @@
 import { Button as ButtonPrimitive } from "@base-ui/react/button"
 import { cva, type VariantProps } from "class-variance-authority"
+import type { KeyboardEvent } from "react"
 
 import { cn } from "@filen/shared"
 import { INVALID_RING_CLASS } from "@/components/ui/surface"
@@ -37,21 +38,57 @@ const buttonVariants = cva(
 	}
 )
 
+// A disabled button with a reason stays focusable and hoverable (aria-disabled, which still blocks activation) so
+// its tooltip and accessible description can say why; without one it stays natively disabled and out of the tab order.
+export const EXPLAINED_DISABLED_CLASS = "aria-disabled:cursor-default aria-disabled:opacity-50"
+
+// The hover and press styles, the caller's included: an aria-disabled button still takes the pointer, so they would apply.
+const INTERACTION_CLASS = /(?:^|:)(?:hover|active):/
+
+// Base UI prevents every key but Tab on a disabled button that has the focus, so Escape, the arrows and a reload would
+// count as taken. Only Enter and Space, which press it, stay blocked. On the render element because Base UI drops a
+// disabled button's own onKeyDown.
+const EXPLAINED_DISABLED_ELEMENT = (
+	<button
+		onKeyDown={(event: KeyboardEvent<HTMLButtonElement> & { preventBaseUIHandler?: () => void }) => {
+			if (event.key !== "Enter" && event.key !== " ") {
+				event.preventBaseUIHandler?.()
+			}
+		}}
+	/>
+)
+
+// A disabled button with a `title` takes it as its reason, unless the caller sets focusableWhenDisabled itself.
 function Button({
 	className,
 	variant: variantProp,
 	size: sizeProp,
+	focusableWhenDisabled,
 	...props
 }: ButtonPrimitive.Props & VariantProps<typeof buttonVariants>) {
 	// Not destructuring defaults, which the React Compiler cannot lower.
 	const variant = variantProp === undefined ? "default" : variantProp
 	const size = sizeProp === undefined ? "default" : sizeProp
 
+	const explainedByTitle = props.disabled === true && props.title !== undefined && focusableWhenDisabled === undefined
+	const focusable = focusableWhenDisabled ?? explainedByTitle
+	const focusableDisabled = props.disabled === true && focusable
+	const classes = cn(buttonVariants({ variant, size }), explainedByTitle && EXPLAINED_DISABLED_CLASS, className)
+
 	return (
 		<ButtonPrimitive
 			data-slot="button"
-			className={cn(buttonVariants({ variant, size, className }))}
+			focusableWhenDisabled={focusable}
+			className={
+				focusableDisabled
+					? classes
+							.split(" ")
+							.filter(name => !INTERACTION_CLASS.test(name))
+							.join(" ")
+					: classes
+			}
 			{...props}
+			render={props.render ?? (focusableDisabled ? EXPLAINED_DISABLED_ELEMENT : undefined)}
 		/>
 	)
 }

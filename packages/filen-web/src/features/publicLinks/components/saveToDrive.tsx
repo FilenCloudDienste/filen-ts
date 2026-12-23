@@ -47,7 +47,8 @@ export function SaveToDriveButton({ item, name, glyph, compact: compactProp, key
 
 	return (
 		<>
-			<Tooltip disabled={!compact}>
+			{/* Offline, the disabled button's native title says why instead. */}
+			<Tooltip disabled={!compact || !isOnline}>
 				<TooltipTrigger
 					render={
 						<Button

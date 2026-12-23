@@ -136,7 +136,7 @@ describe("MoveTargetDialog picking", () => {
 			})
 		)
 
-		expect(screen.getByRole("button", { name: "Save here" })).toHaveProperty("disabled", true)
+		expect(screen.getByRole("button", { name: "Save here" }).getAttribute("aria-disabled")).toBe("true")
 	})
 })
 

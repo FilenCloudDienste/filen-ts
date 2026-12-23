@@ -188,7 +188,7 @@ export function TracksMenu({
 				// The menu opens over the picture, so it wears the controls' dark tone rather than the app's glass.
 				className={cn(
 					MEDIA_GLASS_TONE_CLASS,
-					"max-h-[min(28rem,var(--available-height))] w-auto max-w-80 min-w-44 before:backdrop-saturate-100"
+					"max-h-[min(28rem,var(--available-height))] w-auto max-w-80 min-w-44 backdrop-saturate-100"
 				)}
 			>
 				{audio.length > 0 ? (
@@ -308,7 +308,7 @@ export function ChaptersMenu({
 				container={container ?? undefined}
 				className={cn(
 					MEDIA_GLASS_TONE_CLASS,
-					"max-h-[min(28rem,var(--available-height))] w-auto max-w-80 min-w-44 before:backdrop-saturate-100"
+					"max-h-[min(28rem,var(--available-height))] w-auto max-w-80 min-w-44 backdrop-saturate-100"
 				)}
 			>
 				<ChapterItems

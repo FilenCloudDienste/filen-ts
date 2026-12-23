@@ -9,6 +9,10 @@ import {
 	DropdownMenuGroup,
 	DropdownMenuItem,
 	DropdownMenuLabel,
+	DropdownMenuLinkItem,
+	DropdownMenuSub,
+	DropdownMenuSubContent,
+	DropdownMenuSubTrigger,
 	DropdownMenuTrigger
 } from "@/components/ui/dropdown-menu"
 import {
@@ -104,5 +108,83 @@ describe("menu popup click propagation", () => {
 		expect(onItem).toHaveBeenCalled()
 		expect(row.onClick).not.toHaveBeenCalled()
 		expect(row.onDoubleClick).not.toHaveBeenCalled()
+	})
+})
+
+describe("right-click inside a dropdown nested in a row's context menu", () => {
+	async function openInRow(menu: ReactNode) {
+		const onContextMenu = vi.fn()
+
+		await act(async () => {
+			render(
+				<ContextMenu>
+					<ContextMenuTrigger onContextMenu={onContextMenu}>
+						<span>Row</span>
+						<DropdownMenu defaultOpen={true}>
+							<DropdownMenuTrigger>Open</DropdownMenuTrigger>
+							<DropdownMenuContent>{menu}</DropdownMenuContent>
+						</DropdownMenu>
+					</ContextMenuTrigger>
+					<ContextMenuContent>
+						<ContextMenuItem>Context item</ContextMenuItem>
+					</ContextMenuContent>
+				</ContextMenu>
+			)
+			await Promise.resolve()
+		})
+
+		return onContextMenu
+	}
+
+	// False when the browser's own menu is prevented.
+	async function rightClick(target: Element): Promise<boolean> {
+		let nativeMenu = true
+
+		await act(async () => {
+			nativeMenu = fireEvent.contextMenu(target)
+			await Promise.resolve()
+		})
+
+		return nativeMenu
+	}
+
+	it("opens neither the row's menu nor the browser's", async () => {
+		const onContextMenu = await openInRow(<DropdownMenuItem>Item</DropdownMenuItem>)
+
+		expect(await rightClick(screen.getByRole("menuitem", { name: "Item" }))).toBe(false)
+		expect(onContextMenu).not.toHaveBeenCalled()
+		expect(screen.getAllByRole("menu")).toHaveLength(1)
+		expect(screen.queryByRole("menuitem", { name: "Context item" })).toBeNull()
+	})
+
+	it("holds in a submenu", async () => {
+		const onContextMenu = await openInRow(
+			<DropdownMenuSub defaultOpen={true}>
+				<DropdownMenuSubTrigger>Sub</DropdownMenuSubTrigger>
+				<DropdownMenuSubContent>
+					<DropdownMenuItem>Sub item</DropdownMenuItem>
+				</DropdownMenuSubContent>
+			</DropdownMenuSub>
+		)
+
+		expect(await rightClick(screen.getByText("Sub item"))).toBe(false)
+		expect(onContextMenu).not.toHaveBeenCalled()
+		expect(screen.queryByText("Context item")).toBeNull()
+	})
+
+	it("leaves a link and a text field their native menu", async () => {
+		const onContextMenu = await openInRow(
+			<>
+				<DropdownMenuLinkItem href="/drive">
+					<span>Link</span>
+				</DropdownMenuLinkItem>
+				<input aria-label="Field" />
+			</>
+		)
+
+		expect(await rightClick(screen.getByText("Link"))).toBe(true)
+		expect(await rightClick(screen.getByLabelText("Field"))).toBe(true)
+		expect(onContextMenu).not.toHaveBeenCalled()
+		expect(screen.queryByText("Context item")).toBeNull()
 	})
 })

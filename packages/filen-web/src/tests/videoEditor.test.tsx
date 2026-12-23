@@ -647,7 +647,7 @@ describe("VideoEditor", () => {
 		const retry = screen.getByRole("button", { name: "Retry" })
 
 		expect(screen.getByText("The export stopped unexpectedly.")).toBeTruthy()
-		expect(retry).toHaveProperty("disabled", true)
+		expect(retry.getAttribute("aria-disabled")).toBe("true")
 		fireEvent.click(retry)
 		expect(client.exportVideo).toHaveBeenCalledTimes(1)
 		// The failure stays on screen to retry later.

@@ -293,7 +293,7 @@ describe("chat info panel — contents", () => {
 			within(panel).getByRole("button", { name: "Add participants" }),
 			within(panel).getByRole("button", { name: "Delete" })
 		]) {
-			expect((control as HTMLButtonElement).disabled).toBe(true)
+			expect(control.getAttribute("aria-disabled")).toBe("true")
 			expect(control.getAttribute("title")).toBe("Unavailable while offline")
 		}
 
