@@ -8,7 +8,6 @@ import { createTransfersService, type DownloadWatch, type NativeDownloadItem } f
 import { CHANNELS, TRANSFER_ITEMS_MAX } from "../shared/channels.ts"
 import {
 	type FromNative,
-	LISTING_TTL_MS,
 	type NativeOpArgs,
 	type NativeTransferEvent,
 	type NativeTransferSpec,
@@ -989,8 +988,44 @@ describe("transfers service: listings", () => {
 
 		expect(await listed).toEqual({ ok: true, value: { entries } })
 		expect(service.active("1")).toBe(0)
+		expect(supervisor.callTransfersIfRunning).toHaveBeenCalledTimes(2)
 		service.releaseTree(LISTING)
-		expect(supervisor.callTransfersIfRunning).toHaveBeenCalledTimes(1)
+		expect(supervisor.callTransfersIfRunning).toHaveBeenCalledTimes(2)
+	})
+
+	it("a release while the host still starts is sent again once it listed", async () => {
+		const { service, answers, supervisor } = setup()
+		const reply = Promise.withResolvers<unknown>()
+
+		answers.transfersListTree = () => reply.promise
+		supervisor.callTransfersIfRunning.mockResolvedValueOnce({ ok: false, error: { code: "hostUnavailable" } } as never)
+
+		const listed = service.listTree({ listingId: LISTING, items: [dirItem()], maxEntries: 100 })
+
+		await vi.waitFor(() => {
+			expect(supervisor.callTransfers).toHaveBeenCalled()
+		})
+		service.releaseTree(LISTING)
+		reply.resolve({ ok: true, value: { entries } })
+		await listed
+
+		expect(supervisor.callTransfersIfRunning.mock.calls).toEqual([
+			["transfersReleaseTree", { listingId: LISTING }, "1"],
+			["transfersReleaseTree", { listingId: LISTING }, "1"]
+		])
+		expect(service.active()).toBe(0)
+	})
+
+	it("a release before listTree knows its user starts no listing", async () => {
+		const { service, supervisor } = setup()
+		const listed = service.listTree({ listingId: LISTING, items: [dirItem()], maxEntries: 100 })
+
+		service.releaseTree(LISTING)
+
+		expect(await listed).toEqual({ ok: false, error: { code: "invalidItem" } })
+		expect(supervisor.callTransfers).not.toHaveBeenCalled()
+		expect(supervisor.callTransfersIfRunning).not.toHaveBeenCalled()
+		expect(service.active()).toBe(0)
 	})
 
 	it("a timed-out listTree releases the listing on a running host", async () => {
@@ -1006,19 +1041,30 @@ describe("transfers service: listings", () => {
 		expect(service.active()).toBe(0)
 	})
 
-	it("a listing main holds expires with the host's TTL", async () => {
+	it("a held listing does not expire: its owner releases it, which frees the host's", async () => {
 		vi.useFakeTimers()
 
 		const { service, answers, supervisor } = setup({ now: Date.now })
 
 		answers.transfersListTree = () => Promise.resolve({ ok: true, value: { entries } })
 		await service.listTree({ listingId: LISTING, items: [dirItem()], maxEntries: 100 })
-		await vi.advanceTimersByTimeAsync(LISTING_TTL_MS - 1)
+		await vi.advanceTimersByTimeAsync(24 * 60 * 60_000)
 		expect(service.active()).toBe(1)
-		await vi.advanceTimersByTimeAsync(1)
+		expect(
+			started(
+				await service.startListedDownload({
+					listingId: LISTING,
+					entries: [{ index: 0, path: path.resolve("drag", "b.txt"), name: "b.txt", size: 5 }],
+					watch: { onSettled: vi.fn() }
+				})
+			)
+		).toHaveLength(1)
+		expect(supervisor.callTransfersIfRunning).not.toHaveBeenCalled()
 
-		expect(service.active()).toBe(0)
-		expect(supervisor.ensure).toHaveBeenCalledWith("listing expired")
+		service.releaseTree(LISTING)
+
+		expect(supervisor.callTransfersIfRunning).toHaveBeenCalledWith("transfersReleaseTree", { listingId: LISTING }, "1")
+		expect(service.active()).toBe(1)
 		expect(vi.getTimerCount()).toBe(0)
 		vi.useRealTimers()
 	})
@@ -1428,6 +1474,56 @@ describe("transfers service: retry", () => {
 		delete harness.answers.transfersStart
 
 		expect(started(await harness.service.retry([next]))).toHaveLength(1)
+	})
+
+	it("a sign-out during a retry over several directories frees the names of the starts not made", async () => {
+		const harness = setup()
+		const directories = ["A", "B", "C"].map(name => path.resolve(name))
+		const failed: string[] = []
+
+		for (const directory of directories) {
+			harness.dialogs.open.mockResolvedValueOnce([directory])
+
+			const [id = ""] = started(
+				await harness.service.startDownload({ items: [fileItem()], destination: { kind: "prefs", ask: true }, origin: "page" })
+			)
+
+			fail(harness.host, id)
+			failed.push(id)
+		}
+
+		const reply = Promise.withResolvers<unknown>()
+
+		harness.answers.transfersStart = () => reply.promise
+
+		const before = harness.startCalls().length
+		const retried = harness.service.retry(failed)
+
+		await vi.waitFor(() => {
+			expect(harness.startCalls()).toHaveLength(before + 1)
+		})
+		void harness.service.signedOut()()
+		delete harness.answers.transfersStart
+
+		// The name the start under way gave up belongs to the next session's download from here on.
+		harness.dialogs.open.mockResolvedValueOnce([directories[0] ?? ""])
+		await harness.service.startDownload({ items: [fileItem()], destination: { kind: "prefs", ask: true }, origin: "page" })
+		reply.resolve({ ok: true, value: null })
+
+		expect(await retried).toEqual({ ok: false, error: { code: "unauthenticated" } })
+		expect(harness.startCalls()).toHaveLength(before + 2)
+
+		for (const directory of directories) {
+			harness.dialogs.open.mockResolvedValueOnce([directory])
+			await harness.service.startDownload({ items: [fileItem()], destination: { kind: "prefs", ask: true }, origin: "page" })
+		}
+
+		expect(
+			harness
+				.specs()
+				.slice(-3)
+				.map(spec => spec.path)
+		).toEqual([at(directories[0] ?? "", "a (1).txt"), at(directories[1] ?? "", "a.txt"), at(directories[2] ?? "", "a.txt")])
 	})
 
 	it("an interrupted row can be retried", async () => {

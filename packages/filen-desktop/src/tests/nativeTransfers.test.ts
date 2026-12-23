@@ -19,16 +19,10 @@ import type {
 	NonRootItem,
 	TransferNetState
 } from "@filen/sdk-rs"
-import { type CopyRange, type CopyRangeIo, CopySourceUnusable, createCopyRange } from "../native/copyRange.ts"
+import { cloningCopyFile, type CopyRange, type CopyRangeIo, CopySourceUnusable, createCopyRange } from "../native/copyRange.ts"
 import type { OfflineExporter } from "../native/offline/export.ts"
 import { createTransferRegistry } from "../native/transfers.ts"
-import {
-	type FromNative,
-	LISTING_TTL_MS,
-	type NativeTransferEvent,
-	type NativeTransferSpec,
-	TRANSFER_EVENTS_MAX
-} from "../shared/nativeProtocol.ts"
+import { type FromNative, type NativeTransferEvent, type NativeTransferSpec, TRANSFER_EVENTS_MAX } from "../shared/nativeProtocol.ts"
 import { memoryFs } from "./fileFakes.ts"
 import {
 	FakeManagedAbortSignal,
@@ -898,7 +892,7 @@ describe("transfer registry", () => {
 		expect(vi.getTimerCount()).toBe(0)
 	})
 
-	it("a held listing is dropped after 30 minutes unused", async () => {
+	it("a held listing stays, with no timer, until main releases it", async () => {
 		const { client, registry } = setup()
 		const listed = registry.listTree({ listingId: LISTING, items: [{ ref: DIR_REF, name: "Projects" }], maxEntries: 100 })
 
@@ -914,10 +908,18 @@ describe("transfer registry", () => {
 				{ segments: ["Projects", "a", "b.txt"], directory: false, size: 100_000, mtimeMs: 2, listIndex: 0, source: 0 }
 			]
 		})
+		expect(vi.getTimerCount()).toBe(0)
+		await vi.advanceTimersByTimeAsync(24 * 60 * 60_000)
 		expect(registry.active()).toBe(1)
-		await vi.advanceTimersByTimeAsync(LISTING_TTL_MS - 1)
-		expect(registry.active()).toBe(1)
-		await vi.advanceTimersByTimeAsync(1)
+
+		registry.start([{ id: ID, t: "downloadListed", listingId: LISTING, index: 0, path: at("b.txt") }])
+		await flush()
+		expect(client.last("downloadFileToPath").args[1]).toBe(at(`${ID}.filendl`))
+
+		registry.releaseTree(LISTING)
+		registry.cancel([ID])
+		client.last("downloadFileToPath").reject(sdkError(fakeSdk.ErrorKind.Cancelled))
+		await round()
 
 		expect(registry.active()).toBe(0)
 		expect(vi.getTimerCount()).toBe(0)
@@ -1182,13 +1184,15 @@ describe("transfer registry", () => {
 const STORE = path.resolve("store", "files")
 const offlineFileOf = () => ({ path: vi.fn((uuid: string) => path.join(STORE, uuid)), missing: vi.fn() })
 const offlineDownload = (): Extract<NativeTransferSpec, { t: "downloadFile" }> => ({ ...downloadFile(), offline: true })
+const TIMES = { atime: new Date("2015-01-03T00:00:00Z"), mtime: new Date("2015-01-02T00:00:00Z") }
 const fsError = (code: string) => Object.assign(new Error(code), { code })
 
 // A copy's io over the memory fs: no clone (`cloneError`), the source as given, the target added to the files.
 function streamIo(state: { files: Set<string> }, source: () => Readable, cloneError = "ENOTSUP"): CopyRangeIo {
 	return {
 		copyFile: () => Promise.reject(fsError(cloneError)),
-		stat: () => Promise.resolve({ size: 0 }),
+		stat: () => Promise.resolve({ size: 0, ...TIMES }),
+		utimes: () => Promise.resolve(),
 		createReadStream: source,
 		createWriteStream: target => {
 			state.files.add(target)
@@ -1277,7 +1281,7 @@ describe("transfer registry: offline file downloads", () => {
 				throw new Error("no stream expected")
 			}),
 			copyFile: () => Promise.resolve(),
-			stat: () => Promise.resolve({ size: 7 })
+			stat: () => Promise.resolve({ size: 7, ...TIMES })
 		})("s", "t", new AbortController().signal, n => {
 			cloned.push(n)
 
@@ -1722,5 +1726,100 @@ describe("native host", () => {
 		expect(posts).toContainEqual({ t: "reply", id: 1, ok: true, value: null })
 		expect(posts).toContainEqual({ t: "reply", id: 2, ok: false, error: { code: "hostUnavailable" } })
 		expect(client.of("downloadFileToPath")).toHaveLength(1)
+	})
+})
+
+// Over real files: the store's copy carries the cloud file's modified date.
+describe("createCopyRange", () => {
+	let dir: string
+	let source: string
+	let target: string
+
+	beforeEach(() => {
+		vi.useRealTimers()
+		dir = fs.mkdtempSync(path.join(os.tmpdir(), "filen-copy-range-"))
+		source = path.join(dir, "source")
+		target = path.join(dir, "target")
+		fs.writeFileSync(source, "content")
+		fs.utimesSync(source, TIMES.atime, TIMES.mtime)
+	})
+
+	afterEach(() => {
+		fs.rmSync(dir, { recursive: true, force: true })
+	})
+
+	const realIo: CopyRangeIo = {
+		copyFile: () => Promise.reject(fsError("ENOSYS")),
+		stat: fs.promises.stat,
+		utimes: fs.promises.utimes,
+		createReadStream: fs.createReadStream,
+		createWriteStream: fs.createWriteStream
+	}
+	const copy = (io: Partial<CopyRangeIo>, bytes: number[] = []) =>
+		createCopyRange({ ...realIo, ...io })(source, target, new AbortController().signal, n => {
+			bytes.push(n)
+
+			return undefined
+		})
+
+	it.each([
+		["streamed", {}],
+		["cloned", { copyFile: (from: string, to: string) => fs.promises.writeFile(to, fs.readFileSync(from)) }]
+	])("a %s copy keeps the source's modified date", async (_kind, io) => {
+		await copy(io)
+
+		expect(fs.readFileSync(target, "utf8")).toBe("content")
+		expect(fs.statSync(target).mtimeMs).toBe(TIMES.mtime.getTime())
+	})
+
+	it("a target that takes no times is still copied, even when the failure reads like a missing source", async () => {
+		// The store dropped the source once it was copied.
+		await copy({
+			utimes: () => {
+				fs.rmSync(source)
+
+				return Promise.reject(fsError("ENOENT"))
+			}
+		})
+
+		expect(fs.readFileSync(target, "utf8")).toBe("content")
+	})
+
+	it("a source whose times cannot be read is still copied", async () => {
+		await copy({ stat: () => Promise.reject(fsError("EIO")) })
+
+		expect(fs.readFileSync(target, "utf8")).toBe("content")
+	})
+
+	it("clones through the macOS addon, counted at once, without reading the source", async () => {
+		const copyFile = vi.fn(() => Promise.reject(fsError("ENOSYS")))
+		const cloneFile = vi.fn((from: string, to: string) => fs.promises.copyFile(from, to))
+		const bytes: number[] = []
+
+		await copy(
+			{
+				copyFile: cloningCopyFile({ cloneFile }, copyFile),
+				createReadStream: () => {
+					throw new Error("no stream expected")
+				}
+			},
+			bytes
+		)
+
+		expect(cloneFile).toHaveBeenCalledWith(source, target)
+		expect(copyFile).not.toHaveBeenCalled()
+		expect(bytes).toEqual([7])
+	})
+
+	it("copies as without the addon what clonefile cannot clone, or without the export", async () => {
+		const refused = cloningCopyFile({ cloneFile: () => Promise.reject(fsError("cloneFailed")) }, realIo.copyFile)
+
+		// A leftover of an earlier copy: clonefile refuses an existing target.
+		fs.writeFileSync(target, "leftover, longer than the source")
+		await copy({ copyFile: refused })
+
+		expect(fs.readFileSync(target, "utf8")).toBe("content")
+		expect(cloningCopyFile(null, realIo.copyFile)).toBe(realIo.copyFile)
+		expect(cloningCopyFile({}, realIo.copyFile)).toBe(realIo.copyFile)
 	})
 })

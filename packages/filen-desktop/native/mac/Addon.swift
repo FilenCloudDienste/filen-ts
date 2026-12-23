@@ -1,13 +1,16 @@
 import Foundation
 import NodeAPI
 
-// The macOS addon filen-mac.node: quarantine for downloads (the work runs off the JS thread and settles a promise) and
-// drag-out to Finder (DragOut.swift). Arguments are read on the calling JS thread.
+// The macOS addon filen-mac.node: quarantine for downloads and file clones (the work runs off the JS thread and settles a
+// promise) and drag-out to Finder (DragOut.swift). Arguments are read on the calling JS thread.
 
 private let maxPathBytes = 4096
 
 // Marks one call at a time, in call order.
 private let queue = DispatchQueue(label: "io.filen.mac", qos: .utility)
+
+// Clones never wait behind a batch of marks, nor behind each other.
+private let cloneQueue = DispatchQueue(label: "io.filen.mac.clone", qos: .userInitiated, attributes: .concurrent)
 
 enum Outcome: Settlement {
 	case done
@@ -108,13 +111,40 @@ private func quarantinePaths(env: napi_env?, info: napi_callback_info?) -> napi_
 	}
 }
 
+// cloneFile(source: string, target: string): Promise<void>, clonefile(2): the copy shares the source's blocks and keeps
+// its dates. Rejects when both are not on one volume that clones, or `target` exists.
+private func cloneFile(env: napi_env?, info: napi_callback_info?) -> napi_value? {
+	guard let env else {
+		return nil
+	}
+
+	var argc = 2
+	var argv = [napi_value?](repeating: nil, count: 2)
+
+	guard
+		napi_get_cb_info(env, info, &argc, &argv, nil, nil) == napi_ok,
+		let source = stringArgument(env, argv[0], maxBytes: maxPathBytes),
+		let target = stringArgument(env, argv[1], maxBytes: maxPathBytes)
+	else {
+		return rejected(env, Outcome.invalidArgument("expected two paths of 1 to 4096 UTF-8 bytes"))
+	}
+
+	return start(env, name: "filen-mac-clone", queue: cloneQueue) { (pending: PendingPromise<Outcome>) in
+		if clonefile(source, target, 0) == 0 {
+			pending.settle(.done)
+		} else {
+			pending.settle(.failure(code: "cloneFailed", message: String(cString: strerror(errno)), failures: 0))
+		}
+	}
+}
+
 @_cdecl("napi_register_module_v1")
 public func registerModule(env: napi_env?, exports: napi_value?) -> napi_value? {
 	guard let env else {
 		return nil
 	}
 
-	let methods: [(String, napi_callback)] = [("quarantine", quarantinePaths)] + dragOutMethods
+	let methods: [(String, napi_callback)] = [("quarantine", quarantinePaths), ("cloneFile", cloneFile)] + dragOutMethods
 
 	return defineMethods(env, exports, methods) ? exports : nil
 }

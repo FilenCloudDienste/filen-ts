@@ -10,7 +10,6 @@ import type {
 	DesktopTransferStart
 } from "@filen/shared/desktop"
 import { localName, type LocalPlatform } from "@filen/shared/localName"
-import { LISTING_TTL_MS } from "../../shared/nativeProtocol.ts"
 import type { DownloadSettle, DownloadWatch, TransfersService } from "../transfers/service.ts"
 import { type DragEntry, planEntries, STAGED_LIMITS, WINDOWS_LIMITS } from "./plan.ts"
 import type { DragTemp } from "./temp.ts"
@@ -53,6 +52,10 @@ export const NATIVE_DRAG_MAX_MS = 10 * 60_000
 // Staged copies on Windows (Explorer copies them at the drop) are deleted this long after the drag; Linux file managers
 // may link them instead, so there they stay until quit.
 export const STAGED_KEEP_MS = 30 * 60_000
+
+// A dropped virtual session ends once no stream was open and no download ran for this long, should Explorer never say its
+// operation ended.
+export const EXTRACTION_IDLE_MS = 30 * 60_000
 
 const STAGING_EMIT_MS = 250
 
@@ -317,11 +320,7 @@ export class DragSessions {
 			return
 		}
 
-		// Explorer is still extracting: the dropped session lives on.
-		if (session.lingering) {
-			this.linger(session, LISTING_TTL_MS)
-		}
-
+		this.extracting(session)
 		session.streams.set(ticket, index)
 		session.readers.set(index, (session.readers.get(index) ?? 0) + 1)
 
@@ -403,6 +402,7 @@ export class DragSessions {
 		}
 
 		session.streams.delete(ticket)
+		this.extracting(session)
 		this.cancelTicket(id, ticket)
 
 		const readers = (session.readers.get(index) ?? 1) - 1
@@ -451,7 +451,7 @@ export class DragSessions {
 			return
 		}
 
-		this.linger(session, this.mode === "promise" ? UNBEGUN_TTL_MS : LISTING_TTL_MS)
+		this.linger(session, this.mode === "promise" ? UNBEGUN_TTL_MS : EXTRACTION_IDLE_MS)
 	}
 
 	// Windows: Explorer's async operation ended; every stream still waiting fails.
@@ -799,6 +799,7 @@ export class DragSessions {
 		download.done = true
 		download.id ??= settle.id
 		session.pending.delete(download)
+		this.extracting(session)
 	}
 
 	// One download's start: its id recorded, cancelled at once if the session or ticket ended or every waiter left
@@ -914,7 +915,15 @@ export class DragSessions {
 		this.close(session, temp, error)
 	}
 
-	// After the drag: closes once `ms` passed and no ticket is open (promise), or at operationEnded (virtual).
+	// Explorer took or gave back a stream, or a download ended: a dropped virtual session's idle time starts over.
+	private extracting(session: Session): void {
+		if (this.mode === "virtual" && session.lingering && !session.closed) {
+			this.linger(session, EXTRACTION_IDLE_MS)
+		}
+	}
+
+	// After the drag: closes once `ms` passed and no ticket is open (promise), or at operationEnded, else once `ms` passed
+	// with no stream open and no download running (virtual).
 	private linger(session: Session, ms: number): void {
 		if (ms === 0) {
 			session.lingering = false
@@ -925,6 +934,12 @@ export class DragSessions {
 
 		session.lingering = true
 		this.arm(session, ms, () => {
+			if (this.mode === "virtual" && (session.streams.size > 0 || session.pending.size > 0)) {
+				this.linger(session, ms)
+
+				return
+			}
+
 			session.lingering = false
 
 			if (this.mode === "virtual") {

@@ -1,13 +1,14 @@
 import path from "node:path"
 import { describe, expect, it } from "vitest"
 import type { DesktopDragState, DesktopTransferResult, DesktopTransferStart } from "@filen/shared/desktop"
-import { type DragSessionEffects, DragSessions } from "../main/dragOut/session.ts"
+import { type DragSessionEffects, DragSessions, EXTRACTION_IDLE_MS } from "../main/dragOut/session.ts"
 import type { DragTemp } from "../main/dragOut/temp.ts"
 import type { DownloadDestination, DownloadWatch, NativeDownloadItem } from "../main/transfers/service.ts"
 import type { NativeTreeEntry } from "../shared/nativeProtocol.ts"
 import { dragItem, flush, treeDir, treeFile } from "./dragOutFakes.ts"
 
 const MIB = 1024 ** 2
+const MINUTE = 60_000
 
 interface Started {
 	id: string
@@ -824,6 +825,134 @@ describe("drag sessions: virtual", () => {
 		expect(f.released).toHaveLength(1)
 		expect(f.deleted).toEqual([{ id, later: null }])
 		expect(sessions.live()).toBe(0)
+	})
+
+	it("a dropped file that downloads for longer than the idle time is neither cancelled nor failed", async () => {
+		const f = fakes({ tree: [treeFile(["big"], null)] })
+		const sessions = new DragSessions(f.effects, "win32", "virtual")
+		const id = idOf(await sessions.prepare(1, [dragItem("big")]))
+		const done: (string | null)[] = []
+
+		sessions.markBegun(id)
+		sessions.ended(id, "dropped")
+		sessions.contents(id, 0, 0, file => done.push(file))
+		await flush()
+
+		for (let elapsed = 0; elapsed < 3 * EXTRACTION_IDLE_MS; elapsed += MINUTE) {
+			f.advance(MINUTE)
+		}
+
+		expect(done).toEqual([])
+		expect(f.cancelled).toEqual([])
+		expect(f.deleted).toEqual([])
+
+		f.settle(f.started[0] as Started, "done")
+
+		expect(done).toEqual([path.join(`/temp/s-${id}`, "0")])
+	})
+
+	it("a slow top-level file beside a directory keeps the listing for the directory's files", async () => {
+		const f = fakes({ tree })
+		const sessions = new DragSessions(f.effects, "win32", "virtual")
+		const id = idOf(await sessions.prepare(1, [dragItem("d", "directory"), dragItem("top")]))
+		const done: (string | null)[] = []
+
+		sessions.markBegun(id)
+		sessions.ended(id, "dropped")
+		// "top" is downloaded by its ref; the prefetched "d\\b" is done at once.
+		sessions.contents(id, 0, 1, file => done.push(file))
+		await flush()
+		f.settle(f.started[1] as Started, "done")
+		f.advance(EXTRACTION_IDLE_MS)
+		f.advance(EXTRACTION_IDLE_MS)
+		f.settle(f.started[0] as Started, "done")
+		sessions.streamReleased(id, 0)
+
+		expect(f.released).toEqual([])
+
+		sessions.contents(id, 1, 2, file => done.push(file))
+		await flush()
+		sessions.streamReleased(id, 1)
+		sessions.contents(id, 2, 4, file => done.push(file))
+		f.settle(f.started[2] as Started, "done")
+
+		expect(f.started.map(s => s.index)).toEqual([null, 0, 1])
+		expect(done).toEqual([1, 2, 4].map(index => path.join(`/temp/s-${id}`, String(index))))
+
+		sessions.operationEnded(id)
+
+		expect(f.released).toEqual([f.listings[0]?.listingId])
+	})
+
+	it("a directory's session stays while Explorer slowly writes a finished file, and through the gap to the next one", async () => {
+		const f = fakes({ tree: [treeDir(["d"]), ...["a", "b", "c", "e"].map((name, index) => treeFile(["d", name], index))] })
+		const sessions = new DragSessions(f.effects, "win32", "virtual")
+		const id = idOf(await sessions.prepare(1, [dragItem("d", "directory")]))
+		const done: (string | null)[] = []
+
+		sessions.markBegun(id)
+		sessions.ended(id, "dropped")
+
+		for (let index = 1; index <= 4; index++) {
+			sessions.contents(id, index, index, file => done.push(file))
+			await flush()
+
+			for (const transfer of f.started) {
+				f.settle(transfer, "done")
+			}
+
+			// Every download is done; Explorer reads on, almost until the timer's next tick, then lets a moment pass.
+			f.advance(2 * EXTRACTION_IDLE_MS)
+			f.advance(EXTRACTION_IDLE_MS - 1)
+			sessions.streamReleased(id, index)
+			f.advance(MINUTE)
+		}
+
+		expect(done).toEqual([1, 2, 3, 4].map(index => path.join(`/temp/s-${id}`, String(index))))
+		expect(f.started.map(s => s.index)).toEqual([0, 1, 2, 3])
+		expect(f.released).toEqual([])
+	})
+
+	it("a dropped session nothing uses closes 30 minutes after its last stream or download ended", async () => {
+		const f = fakes({ tree })
+		const sessions = new DragSessions(f.effects, "win32", "virtual")
+		const id = idOf(await sessions.prepare(1, [dragItem("d", "directory"), dragItem("top")]))
+
+		sessions.markBegun(id)
+		sessions.ended(id, "dropped")
+		sessions.contents(id, 0, 1, () => undefined)
+		await flush()
+		f.settle(f.started[0] as Started, "done")
+		sessions.streamReleased(id, 0)
+		// The prefetch nobody asked for yet runs on.
+		f.advance(EXTRACTION_IDLE_MS)
+		f.advance(MINUTE)
+		f.settle(f.started[1] as Started, "done")
+		f.advance(EXTRACTION_IDLE_MS - 1)
+
+		expect(sessions.live()).toBe(1)
+
+		f.advance(1)
+
+		expect(sessions.live()).toBe(0)
+		expect(f.released).toEqual([f.listings[0]?.listingId])
+		expect(f.deleted).toEqual([{ id, later: null }])
+		expect(f.timers.size).toBe(0)
+	})
+
+	it("a download that settles after its session closed arms nothing", async () => {
+		const f = fakes({ tree })
+		const sessions = new DragSessions(f.effects, "win32", "virtual")
+		const id = idOf(await sessions.prepare(1, [dragItem("d", "directory"), dragItem("top")]))
+
+		sessions.markBegun(id)
+		sessions.ended(id, "dropped")
+		sessions.contents(id, 0, 1, () => undefined)
+		await flush()
+		sessions.operationEnded(id)
+		f.settle(f.started[0] as Started, "cancelled")
+
+		expect(f.timers.size).toBe(0)
 	})
 
 	it("a stream released while it waits gives up its download; a shared copy stays until its last reader goes", async () => {

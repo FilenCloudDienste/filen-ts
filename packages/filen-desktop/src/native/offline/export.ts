@@ -68,7 +68,8 @@ export interface OfflineExportStore {
 
 export interface OfflineExportFs {
 	copyFile(from: string, to: string, mode: number): Promise<void>
-	stat(path: string): Promise<{ size: number; isFile(): boolean }>
+	stat(path: string): Promise<{ size: number; atime: Date; mtime: Date; isFile(): boolean }>
+	utimes(path: string, atime: Date, mtime: Date): Promise<void>
 	mkdir(path: string, options: { recursive: true; mode: number }): Promise<unknown>
 	rm(path: string, options: { recursive: boolean; force: true }): Promise<void>
 }
@@ -488,8 +489,8 @@ export function createOfflineExporter(deps: OfflineExporterDeps): OfflineExporte
 		}
 	}
 
-	// The stored copy at the listed size, copied (cloned where the OS can) beside `target` and placed; false when the
-	// store does not hold it as listed.
+	// The stored copy at the listed size, copied (cloned where the OS can) beside `target` with its times (where the
+	// volume takes them) and placed; false when the store does not hold it as listed.
 	async function copied(
 		request: OfflineExportRequest,
 		file: ExportFile,
@@ -501,19 +502,17 @@ export function createOfflineExporter(deps: OfflineExporterDeps): OfflineExporte
 		}
 
 		const source = store.filePath(file.uuid)
-		let size: number | null = null
+		let stored: Awaited<ReturnType<OfflineExportFs["stat"]>> | null = null
 
 		try {
-			const stat = await fs.stat(source)
-
-			size = stat.isFile() ? stat.size : null
+			stored = await fs.stat(source)
 		} catch (error) {
 			if (codeOf(error) !== "ENOENT" && codeOf(error) !== "ENOTDIR") {
 				throw error
 			}
 		}
 
-		if (size !== file.size) {
+		if (stored?.isFile() !== true || stored.size !== file.size) {
 			store.missing(file.uuid)
 
 			return false
@@ -535,6 +534,8 @@ export function createOfflineExporter(deps: OfflineExporterDeps): OfflineExporte
 
 			throw error
 		}
+
+		await fs.utimes(staging, stored.atime, stored.mtime).catch(() => undefined)
 
 		try {
 			await request.place(staging, target)

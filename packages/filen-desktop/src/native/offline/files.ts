@@ -8,7 +8,8 @@ import { TransferCommitError } from "../transferErrors.ts"
 export interface OfflineFs {
 	mkdir(path: string, options: { recursive: true; mode: number }): Promise<unknown>
 	rename(from: string, to: string): Promise<void>
-	stat(path: string): Promise<{ size: number; isFile(): boolean }>
+	stat(path: string): Promise<{ size: number; atime: Date; mtime: Date; isFile(): boolean }>
+	utimes(path: string, atime: Date, mtime: Date): Promise<void>
 	readdir(path: string, options: { withFileTypes: true }): Promise<Dirent[]>
 	rm(path: string, options: { recursive: boolean; force: true }): Promise<void>
 	link(existing: string, target: string): Promise<void>

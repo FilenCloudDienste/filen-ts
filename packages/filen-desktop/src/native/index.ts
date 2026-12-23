@@ -1,6 +1,6 @@
 import { type } from "arktype"
 import { createReadStream, createWriteStream } from "node:fs"
-import { copyFile, link, mkdir, open, readdir, rename, rm, stat, unlink, writeFile } from "node:fs/promises"
+import { copyFile, link, mkdir, open, readdir, rename, rm, stat, unlink, utimes, writeFile } from "node:fs/promises"
 import { createRequire } from "node:module"
 import {
 	callIdSchema,
@@ -27,13 +27,14 @@ import type { JsClient } from "@filen/sdk-rs"
 import { loadAddon, type NativeSdk, type SyncEngine } from "./addon.ts"
 import { clientsFromSession } from "./client.ts"
 import { createConvergence } from "./convergence.ts"
-import { createCopyRange } from "./copyRange.ts"
+import { cloningCopyFile, createCopyRange } from "./copyRange.ts"
 import { openEngine } from "./engine.ts"
 import { classify } from "./errors.ts"
 import { createBinaryCheck, runProgram } from "./mounts/binaryCheck.ts"
 import { classifyMounts } from "./mounts/errors.ts"
 import { createNotifier } from "./notifications.ts"
 import { createMountsHost, type MountsHost, type MountsOpHandlers } from "./mounts/host.ts"
+import { mountedAt } from "./mounts/mountedAt.ts"
 import { createHostEngine, type HostEngine, type OpHandlers, toNativePair } from "./ops.ts"
 import { createOfflineEngine, type OfflineEngine } from "./offline/engine.ts"
 import { type OfflineOpHandlers, offlineOps } from "./offline/ops.ts"
@@ -102,27 +103,25 @@ function isOfflineCall(message: NativeCall): message is OfflineCall {
 	return isOfflineOp(message.op)
 }
 
-const copyRange = createCopyRange({ copyFile, stat, createReadStream, createWriteStream })
-
-const commitFs = { link, mkdir, open, rename, stat, unlink, copyRange }
-
-const offlineFs = { copyFile, link, mkdir, readdir, rename, rm, stat }
-
 // The id of a call that failed validation, so it still gets its one reply.
 const malformedCallSchema = type({ t: "'call'", id: callIdSchema })
 
-// Loaded once, with the transfers that use it; a load failure leaves downloads unmarked (logged).
-function quarantineFor(macAddonPath: string | null): Quarantine {
-	let macAddon: MacAddon | null = null
-
-	if (macAddonPath !== null) {
-		try {
-			macAddon = createRequire(import.meta.url)(macAddonPath) as MacAddon
-		} catch (error) {
-			console.error(`filen-mac.node not loaded: ${error instanceof Error ? error.message : String(error)}`)
-		}
+// Loaded once, at init; a load failure (logged) leaves downloads unmarked and copies of the offline store uncloned.
+function loadMacAddon(macAddonPath: string | null): MacAddon | null {
+	if (macAddonPath === null) {
+		return null
 	}
 
+	try {
+		return createRequire(import.meta.url)(macAddonPath) as MacAddon
+	} catch (error) {
+		console.error(`filen-mac.node not loaded: ${error instanceof Error ? error.message : String(error)}`)
+
+		return null
+	}
+}
+
+function quarantineWith(macAddon: MacAddon | null): Quarantine {
 	return createQuarantine({
 		platform: process.platform,
 		macAddon,
@@ -271,6 +270,8 @@ export function startHost(port: HostPort, exit: (code: number) => void): void {
 		notifier.attach(sessionClient)
 		speed = createSpeedApplier(clients, initialSpeed, log)
 
+		const macAddon = loadMacAddon(message.macAddonPath)
+		const copy = cloningCopyFile(macAddon, copyFile)
 		const offlineClients = offlineBindings(addon, clients.sync, clients.transfers)
 
 		if (offlineClients === null) {
@@ -281,7 +282,7 @@ export function startHost(port: HostPort, exit: (code: number) => void): void {
 				sync: offlineClients.sync,
 				transfers: offlineClients.transfers,
 				dir: message.offlineDir,
-				fs: offlineFs,
+				fs: { copyFile: copy, link, mkdir, readdir, rename, rm, stat, utimes },
 				post,
 				onAuthFailed: authRevoked,
 				now: Date.now,
@@ -301,8 +302,16 @@ export function startHost(port: HostPort, exit: (code: number) => void): void {
 			const registry = createTransferRegistry({
 				client: bindings.client,
 				sdk: bindings.sdk,
-				fs: commitFs,
-				quarantine: quarantineFor(message.macAddonPath),
+				fs: {
+					link,
+					mkdir,
+					open,
+					rename,
+					stat,
+					unlink,
+					copyRange: createCopyRange({ copyFile: copy, stat, utimes, createReadStream, createWriteStream })
+				},
+				quarantine: quarantineWith(macAddon),
 				offline: offline?.engine.exporter() ?? null,
 				openCopiesDir: message.openCopiesDir,
 				offlineFile:
@@ -336,6 +345,7 @@ export function startHost(port: HostPort, exit: (code: number) => void): void {
 					console.log(message)
 				}
 			}),
+			mountedAt,
 			post,
 			now: Date.now,
 			onAuthFailed: authRevoked,

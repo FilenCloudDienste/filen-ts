@@ -12,7 +12,6 @@ import {
 	type NativeTransferEvent,
 	type NativeTransferSpec,
 	type NativeTreeEntry,
-	LISTING_TTL_MS,
 	SDK_VALUE_MAX_LENGTH,
 	stableUuidSchema,
 	TRANSFER_EVENTS_MAX,
@@ -128,11 +127,6 @@ interface Entry {
 	unmarked: { files: string[]; directories: string[] } | null
 }
 
-interface Listing {
-	files: Napi.File[]
-	usedAt: number
-}
-
 type Settled = {
 	uploaded?: string | undefined
 	uploadedUuid?: string
@@ -228,7 +222,8 @@ export function createTransferRegistry(
 	const entries = new Map<string, Entry>()
 	const dirty = new Set<Entry>()
 	let settles: NativeTransferEvent[] = []
-	const listings = new Map<string, Listing>()
+	// The files of each listing main holds, until it releases it.
+	const listings = new Map<string, Napi.File[]>()
 	const turns = new Map<string, Turn>()
 	// A turn's last pause state or its release that came before its take: main forwards them as soon as it has them, and
 	// a take that waited for this host to start can arrive after them. Taken by the take (or ended by a release); the
@@ -241,37 +236,14 @@ export function createTransferRegistry(
 	// `<file uuid>.filendl` beside the target and is truncated on open, so these run one after the other.
 	const chains = new Map<string, Promise<unknown>>()
 	let timer: ReturnType<typeof setTimeout> | null = null
-	let timerAt = 0
 	let closed = false
 	let authReported = false
 
-	// One timer: the next round while something is waiting to be posted, else the first listing to expire.
+	// One timer: the next round while something is waiting to be posted.
 	function arm(): void {
-		if (closed) {
-			return
+		if (!closed && timer === null && (dirty.size > 0 || settles.length > 0)) {
+			timer = setTimeout(round, intervalMs)
 		}
-
-		const now = Date.now()
-		let at: number | null = null
-
-		if (dirty.size > 0 || settles.length > 0) {
-			at = now + intervalMs
-		} else {
-			for (const listing of listings.values()) {
-				at = Math.min(at ?? Infinity, listing.usedAt + LISTING_TTL_MS)
-			}
-		}
-
-		if (at === null || (timer !== null && timerAt <= at)) {
-			return
-		}
-
-		if (timer !== null) {
-			clearTimeout(timer)
-		}
-
-		timerAt = at
-		timer = setTimeout(round, Math.max(0, at - now))
 	}
 
 	function round(): void {
@@ -279,14 +251,6 @@ export function createTransferRegistry(
 
 		if (closed) {
 			return
-		}
-
-		const now = Date.now()
-
-		for (const [id, listing] of listings) {
-			if (listing.usedAt + LISTING_TTL_MS <= now) {
-				listings.delete(id)
-			}
 		}
 
 		const events: NativeTransferEvent[] = []
@@ -752,14 +716,11 @@ export function createTransferRegistry(
 				}
 			}
 			case "downloadListed": {
-				const listing = listings.get(spec.listingId)
-				const file = listing?.files[spec.index]
+				const file = listings.get(spec.listingId)?.[spec.index]
 
-				if (listing === undefined || file === undefined) {
+				if (file === undefined) {
 					throw new TransferCommitError("invalidItem", "no such listed file")
 				}
-
-				listing.usedAt = Date.now()
 
 				const facts = fileFacts(file)
 
@@ -1109,8 +1070,7 @@ export function createTransferRegistry(
 			}
 
 			if (files.length > 0) {
-				listings.set(listingId, { files, usedAt: Date.now() })
-				arm()
+				listings.set(listingId, files)
 			}
 
 			return { entries: tree }

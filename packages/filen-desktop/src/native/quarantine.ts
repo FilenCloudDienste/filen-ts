@@ -4,11 +4,15 @@ export interface Quarantine {
 	mark(files: readonly string[], directories: readonly string[]): Promise<void>
 }
 
-// filen-mac.node: sets com.apple.quarantine (agent "Filen", other download) on each path through LaunchServices,
-// which fills in the flags, timestamp and event id, off the JS thread and one call at a time. Marks every path, then
-// rejects naming the first that failed, with `failures` counting them.
+// filen-mac.node.
 export interface MacAddon {
+	// Sets com.apple.quarantine (agent "Filen", other download) on each path through LaunchServices, which fills in the
+	// flags, timestamp and event id, off the JS thread and one call at a time. Marks every path, then rejects naming the
+	// first that failed, with `failures` counting them.
 	quarantine(paths: string[]): Promise<void>
+	// clonefile(2), off the JS thread: rejects (cloneFailed) when the volume cannot clone or `target` exists. Absent from an
+	// addon built before it.
+	cloneFile?: (source: string, target: string) => Promise<void>
 }
 
 // Paths per addon call: the addon reads its argument on the JS thread, so a batch's share of it stays short.

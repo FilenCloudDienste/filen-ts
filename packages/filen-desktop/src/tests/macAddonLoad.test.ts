@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process"
 import { existsSync } from "node:fs"
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import path from "node:path"
@@ -62,6 +62,24 @@ describe.skipIf(!built)("filen-mac.node", () => {
 			expect.objectContaining({ code: "quarantineFailed", failures: 2, message: expect.stringContaining(missing) })
 		)
 		expect(quarantineOf(file)).toMatch(QUARANTINE)
+	})
+
+	it("cloneFile clones on the same volume with the source's dates, and refuses a taken target or a missing source", async () => {
+		const source = path.join(directory, "a.txt")
+		const clone = path.join(directory, "b.txt")
+		const modified = new Date("2015-01-02T03:04:05Z")
+		const failed = expect.objectContaining({ code: "cloneFailed" })
+		const cloneFile = (from: string, to: string) => addon().cloneFile?.(from, to) ?? Promise.reject(new Error("no cloneFile"))
+
+		await writeFile(source, "a")
+		await utimes(source, modified, modified)
+		await cloneFile(source, clone)
+
+		expect(await readFile(clone, "utf8")).toBe("a")
+		expect((await stat(clone)).mtimeMs).toBe(modified.getTime())
+		await expect(cloneFile(source, clone)).rejects.toThrow(failed)
+		await expect(cloneFile(path.join(directory, "missing"), path.join(directory, "c.txt"))).rejects.toThrow(failed)
+		await expect(cloneFile("", clone)).rejects.toThrow(expect.objectContaining({ code: "invalidArgument" }))
 	})
 
 	it("rejects anything but an array of non-empty strings", async () => {

@@ -77,7 +77,7 @@ A release publishes to two places: the GitHub release (every artifact plus `SHA2
 | `src/preload/`         | The preload exposing `window.desktop`; its contract is `@filen/shared/desktop`                                                   |
 | `src/shared/`          | IPC channel names and the main ↔ native-host protocol                                                                            |
 | `native/fileProvider/` | Swift Node-API addon for the File Provider                                                                                       |
-| `native/mac/`          | Swift Node-API addon for macOS: quarantine for downloads                                                                         |
+| `native/mac/`          | Swift Node-API addon for macOS: quarantine for downloads, file clones                                                            |
 | `native/shared/`       | Node-API module map and helpers the Swift addons share                                                                           |
 | `scripts/`             | Build, dev, staging, packaging and update-feed scripts; `scripts/ci/` holds the e2e tests                                        |
 | `electron-builder.ts`  | Packaging config                                                                                                                 |

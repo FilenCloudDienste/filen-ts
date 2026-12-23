@@ -24,7 +24,6 @@ import { localCollisionKey, localName, type LocalPlatform } from "@filen/shared/
 import { CHANNELS, TRANSFER_ITEMS_MAX } from "../../shared/channels.ts"
 import {
 	type FromNative,
-	LISTING_TTL_MS,
 	type NativeTransferEvent,
 	type NativeTransferSpec,
 	type NativeTreeEntry,
@@ -121,6 +120,7 @@ export interface TransfersService {
 		watch?: DownloadWatch
 		revealable?: boolean
 	}): Promise<DesktopTransferResult<DesktopTransferStart>>
+	// A listing answered with files is held, here and on the host, until releaseTree, a sign-out or the host's stop.
 	listTree(request: {
 		listingId: string
 		items: readonly NativeDownloadItem[]
@@ -236,7 +236,6 @@ interface Row {
 
 interface Listing {
 	userId: string
-	usedAt: number
 	generation: number
 }
 
@@ -363,8 +362,9 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 	// Failed rows retry can run again: id → their user and source, insertion order = age.
 	const failedRows = new Map<string, { userId: string; reissue: Reissue }>()
 	const listings = new Map<string, Listing>()
-	// listTree calls the host has not answered yet: listingId → their user, and whether main released them meanwhile.
-	const listingsPending = new Map<string, { userId: string; released: boolean }>()
+	// listTree calls the host has not answered yet: listingId → their user (null until known, when the host was not asked
+	// yet), and whether main released them meanwhile.
+	const listingsPending = new Map<string, { userId: string | null; released: boolean }>()
 	// dirname + "\0" + collision key of the names in-flight downloads were given.
 	const reserved = new Set<string>()
 	const pages = new Map<number, Page>()
@@ -379,7 +379,6 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 	// Bumped by each sign-out: a start begun before one must not reach the host.
 	let signOuts = 0
 	let lastDir: string | null = null
-	let listingTimer: NodeJS.Timeout | undefined
 	const settledDone = new Set<() => void>()
 
 	function push(events: readonly DesktopTransferEvent[]): void {
@@ -546,45 +545,6 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 		if (activeOf(userId) === 0) {
 			supervisor.ensure(reason)
 		}
-	}
-
-	// One timer while main holds listings: the first to pass the host's TTL.
-	function armListings(): void {
-		clearTimeout(listingTimer)
-		listingTimer = undefined
-
-		let at = Infinity
-
-		for (const listing of listings.values()) {
-			at = Math.min(at, listing.usedAt + LISTING_TTL_MS)
-		}
-
-		if (at === Infinity) {
-			return
-		}
-
-		listingTimer = setTimeout(
-			() => {
-				listingTimer = undefined
-
-				const now = deps.now()
-				let expired = false
-
-				for (const [id, listing] of listings) {
-					if (listing.usedAt + LISTING_TTL_MS <= now) {
-						listings.delete(id)
-						expired = true
-					}
-				}
-
-				armListings()
-
-				if (expired) {
-					supervisor.ensure("listing expired")
-				}
-			},
-			Math.max(0, at - deps.now())
-		)
 	}
 
 	function sendIfRunning(op: "transfersCancel" | "transfersPause", byUser: Map<string, string[]>, paused?: boolean): void {
@@ -1040,31 +1000,39 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 			return result.ok ? { ok: true, value: { status: "started", ids: result.value } } : result
 		},
 		listTree: async request => {
-			const user = await supervisor.user()
-
-			if (user === null) {
-				return UNAUTHENTICATED
-			}
-
 			const args = {
 				listingId: request.listingId,
 				items: request.items.map(item => ({ ref: item.ref, name: item.name })),
 				maxEntries: request.maxEntries
 			}
-			const pending = { userId: user.userId, released: false }
+			const pending: { userId: string | null; released: boolean } = { userId: null, released: false }
 
 			listingsPending.set(request.listingId, pending)
 
+			let user: Awaited<ReturnType<typeof supervisor.user>>
 			let result: NativeTransfersResult<"transfersListTree">
 
 			try {
+				user = await supervisor.user()
+
+				if (user === null) {
+					return UNAUTHENTICATED
+				}
+
+				if (pending.released) {
+					return INVALID
+				}
+
+				pending.userId = user.userId
 				result = await supervisor.callTransfers("transfersListTree", args, user.userId, LIST_TREE_TIMEOUT_MS)
 			} finally {
 				listingsPending.delete(request.listingId)
 			}
 
 			if (pending.released) {
-				// Released while listing: the host was told to stop or free it, so nothing is held here.
+				// Released while listing: nothing is held here. A release sent while the host still started never reached it.
+				sendRelease(request.listingId, user.userId)
+
 				return result
 			}
 
@@ -1078,8 +1046,7 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 			}
 
 			if ("entries" in result.value && result.value.entries.some(entry => entry.listIndex !== null)) {
-				listings.set(request.listingId, { userId: user.userId, usedAt: deps.now(), generation: supervisor.generation() })
-				armListings()
+				listings.set(request.listingId, { userId: user.userId, generation: supervisor.generation() })
 			}
 
 			return result
@@ -1090,9 +1057,6 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 			if (listing === undefined) {
 				return INVALID
 			}
-
-			listing.usedAt = deps.now()
-			armListings()
 
 			const group = randomUUID()
 			const planned = request.entries.map((entry): PlannedRow => {
@@ -1192,14 +1156,16 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 				// A listing still in flight: the release aborts its SDK walk now, not on the listing's timeout.
 				if (pending !== undefined && !pending.released) {
 					pending.released = true
-					sendRelease(listingId, pending.userId)
+
+					if (pending.userId !== null) {
+						sendRelease(listingId, pending.userId)
+					}
 				}
 
 				return
 			}
 
 			listings.delete(listingId)
-			armListings()
 			sendRelease(listingId, listing.userId)
 			idle("listing released", listing.userId)
 		},
@@ -1312,6 +1278,7 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 			}
 
 			const started: string[] = []
+			let signedOut = false
 
 			for (const { planned, into } of starts) {
 				if (planned.length === 0) {
@@ -1320,8 +1287,11 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 
 				const result = await begin(user.userId, planned, epoch, into)
 
+				// The later starts are still handed to begin, which frees the names they planned.
 				if (!result.ok && epoch !== signOuts) {
-					return UNAUTHENTICATED
+					signedOut = true
+
+					continue
 				}
 
 				// A start the host refused showed its rows and ended them as errors, each with a record of its own: they
@@ -1329,7 +1299,7 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 				started.push(...planned.map(item => item.row.transfer.id))
 			}
 
-			return { ok: true, value: { status: "started", ids: started, skipped } }
+			return signedOut ? UNAUTHENTICATED : { ok: true, value: { status: "started", ids: started, skipped } }
 		},
 		cancel: ids => {
 			const known = ids.flatMap(id => {
@@ -1511,7 +1481,6 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 				}
 			}
 
-			armListings()
 			settleLocally(
 				[...rows.values()].filter(row => row.generation === generation),
 				"error",
@@ -1524,7 +1493,6 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 			signOuts++
 			turns.signedOut()
 			listings.clear()
-			armListings()
 			finished.clear()
 			failedRows.clear()
 			lastDir = null

@@ -1,10 +1,11 @@
 import { constants } from "node:fs"
 import type { Readable, Writable } from "node:stream"
 import { pipeline } from "node:stream/promises"
+import type { MacAddon } from "./quarantine.ts"
 
 // Copies a local file to a path, reporting the bytes: a clone where the volume makes one (APFS, Btrfs, ReFS), counted
 // at once, else a stream counted per chunk that an abort stops between chunks. `onBytes` may return a promise the copy
-// waits for before the next chunk (a pause).
+// waits for before the next chunk (a pause). The copy gets the source's times where the target's volume takes them.
 export type CopyRange = (
 	source: string,
 	target: string,
@@ -14,7 +15,8 @@ export type CopyRange = (
 
 export interface CopyRangeIo {
 	copyFile(source: string, target: string, mode: number): Promise<void>
-	stat(path: string): Promise<{ size: number }>
+	stat(path: string): Promise<{ size: number; atime: Date; mtime: Date }>
+	utimes(path: string, atime: Date, mtime: Date): Promise<void>
 	createReadStream(path: string): Readable
 	createWriteStream(path: string): Writable
 }
@@ -27,6 +29,25 @@ const NO_CLONE: ReadonlySet<unknown> = new Set(["ENOTSUP", "EXDEV", "ENOSYS", "E
 
 function codeOf(error: unknown): unknown {
 	return typeof error === "object" && error !== null && "code" in error ? error.code : undefined
+}
+
+// libuv clones nothing on macOS (COPYFILE_FICLONE makes a full copy, COPYFILE_FICLONE_FORCE fails), so there the addon's
+// clonefile goes first. Whatever it refuses (another volume, one without clones, an existing target) is `copyFile`'s, as
+// is everything without the addon.
+export function cloningCopyFile(macAddon: Pick<MacAddon, "cloneFile"> | null, copyFile: CopyRangeIo["copyFile"]): CopyRangeIo["copyFile"] {
+	const cloneFile = macAddon?.cloneFile
+
+	if (cloneFile === undefined) {
+		return copyFile
+	}
+
+	return async (source, target, mode) => {
+		try {
+			await cloneFile(source, target)
+		} catch {
+			await copyFile(source, target, mode)
+		}
+	}
 }
 
 export function createCopyRange(io: CopyRangeIo): CopyRange {
@@ -86,6 +107,9 @@ export function createCopyRange(io: CopyRangeIo): CopyRange {
 	}
 
 	return async (source, target, signal, onBytes) => {
+		// Read first: the store may drop the source once it is copied.
+		const times = await io.stat(source).catch(() => null)
+
 		try {
 			await copy(source, target, signal, onBytes)
 		} catch (error) {
@@ -101,6 +125,10 @@ export function createCopyRange(io: CopyRangeIo): CopyRange {
 			}
 
 			throw error
+		}
+
+		if (times !== null) {
+			await io.utimes(target, times.atime, times.mtime).catch(() => undefined)
 		}
 	}
 }

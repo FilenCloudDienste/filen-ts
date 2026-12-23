@@ -8,7 +8,12 @@ import { type OfflineEntryRow, type OfflineScope, openOfflineDb } from "../nativ
 import { commitDownload } from "../native/commitDownload.ts"
 import { createOfflineEngine } from "../native/offline/engine.ts"
 import { listingRows, rootDirRow } from "../native/offline/entries.ts"
-import { createOfflineExporter, type OfflineExportRequest, type OfflineExportStore } from "../native/offline/export.ts"
+import {
+	createOfflineExporter,
+	type OfflineExportFs,
+	type OfflineExportRequest,
+	type OfflineExportStore
+} from "../native/offline/export.ts"
 import { isStagingName } from "../shared/nativeProtocol.ts"
 import { offlineDbPath, offlineFilePath, offlineFilesDir } from "../shared/offlineLayout.ts"
 import { fakeSdk, sdkError } from "./nativeFakes.ts"
@@ -107,8 +112,8 @@ function fakeStore(): FakeStore {
 	return store
 }
 
-function exporter(store: OfflineExportStore, platform: NodeJS.Platform = "darwin") {
-	return createOfflineExporter({ sdk: offlineSdk, sync, transfers, store, fs: fsp, platform, log: { warn: () => undefined } })
+function exporter(store: OfflineExportStore, platform: NodeJS.Platform = "darwin", files: OfflineExportFs = fsp) {
+	return createOfflineExporter({ sdk: offlineSdk, sync, transfers, store, fs: files, platform, log: { warn: () => undefined } })
 }
 
 function request() {
@@ -197,6 +202,35 @@ test("a current tree copies every file from the store with one getLastEventIds a
 	expect(progress).toEqual({ total: 2, bytes: 8, transferred: 8, done: 2, failed: 0 })
 	expect(store.touched).toEqual([])
 	expect(leftovers()).toEqual([])
+})
+
+test("a copied file keeps the stored copy's modified date, set before it is placed", async () => {
+	const store = fakeStore()
+	const modified = new Date("2015-01-02T03:04:05Z")
+	const atPlace: number[] = []
+	const { value } = request()
+	const { place } = value
+
+	fs.utimesSync(path.join(storeDir, A), modified, modified)
+	value.place = async (staging, final) => {
+		atPlace.push(fs.statSync(staging).mtimeMs)
+		await place(staging, final)
+	}
+
+	expect(await exporter(store).exportTree(value)).toBe("done")
+	expect(atPlace).toContain(modified.getTime())
+	expect(fs.statSync(path.join(target, "a.txt")).mtimeMs).toBe(modified.getTime())
+})
+
+test("a volume that takes no times still gets every copy", async () => {
+	const store = fakeStore()
+	const { value, progress } = request()
+	const files: OfflineExportFs = { ...fsp, utimes: () => Promise.reject(Object.assign(new Error("ENOENT"), { code: "ENOENT" })) }
+
+	expect(await exporter(store, "darwin", files).exportTree(value)).toBe("done")
+	expect(progress).toMatchObject({ done: 2, failed: 0 })
+	expect(store.missed).toEqual([])
+	expect(transfers.calls).toEqual([])
 })
 
 test("a pending re-list makes the export list the tree once first", async () => {
