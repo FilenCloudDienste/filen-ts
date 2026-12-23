@@ -244,6 +244,8 @@ export function AnimatedImagePlayer({ source, alt }: { source: AnimationSource; 
 				idleTimer.poke()
 			}}
 			onPointerDown={() => {
+				// The scrubber focuses its slider within its own pointerdown, which matches :focus-visible after a key press.
+				setKeyboardFocus(false)
 				idleTimer.poke()
 			}}
 			onPointerLeave={event => {
@@ -318,9 +320,14 @@ export function AnimatedImagePlayer({ source, alt }: { source: AnimationSource; 
 							seekTo(value)
 						}
 					}}
-					onSeek={seekTo}
+					// The slider takes its keys before the player sees them, and a drag's end may come after the idle period.
+					onSeek={index => {
+						seekTo(index)
+						idleTimer.poke()
+					}}
 					onSeekBy={delta => {
 						seekTo(snapshot.index + delta)
+						idleTimer.poke()
 					}}
 					className="mx-2 flex-1"
 				/>

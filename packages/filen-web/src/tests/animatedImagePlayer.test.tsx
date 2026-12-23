@@ -226,6 +226,38 @@ describe("AnimatableImage", () => {
 		expect(slider.getAttribute("aria-valuetext")).toBe(i18n.t("preview:previewAnimationFrameOf", { frame: 3, count: 3 }))
 	})
 
+	it("hides its controls after a drag of the frame slider, and shows them for the slider's own keys", async () => {
+		const { matches } = Object.getOwnPropertyDescriptors(Element.prototype)
+
+		vi.spyOn(Element.prototype, "matches").mockImplementation(function (this: Element, selector: string) {
+			return selector === ":focus-visible"
+				? true
+				: (matches.value as (this: Element, selector: string) => boolean).call(this, selector)
+		})
+		renderImage()
+		await flush()
+
+		const slider = screen.getByRole("slider", { name: i18n.t("preview:previewAnimationFrameSlider") })
+		const rail = slider.parentElement
+		const player = slider.closest("[data-preview-surface]")
+
+		if (rail === null || player === null) {
+			throw new Error("no player")
+		}
+
+		// A script's focus after a key press matches :focus-visible in Chromium and WebKit.
+		fireEvent.pointerDown(rail, { pointerType: "mouse", pointerId: 1 })
+		expect(document.activeElement).toBe(slider)
+		fireEvent.pointerUp(rail, { pointerType: "mouse", pointerId: 1 })
+		await flush(2600)
+		expect(player.className).toContain("cursor-none")
+
+		fireEvent.keyDown(slider, { key: "Home" })
+		await flush()
+		expect(player.className).not.toContain("cursor-none")
+		vi.restoreAllMocks()
+	})
+
 	it("stops after the file's own number of plays", async () => {
 		state.frameCount = 2
 		state.repetitionCount = 0

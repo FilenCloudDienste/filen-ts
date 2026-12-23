@@ -99,14 +99,62 @@ function radio(name: string): HTMLElement {
 	return screen.getByRole("radio", { name })
 }
 
+// Every focus counts as a keyboard one, as Chromium counts a script's focus after a key press.
+function mockFocusVisible(focusVisible: () => boolean): void {
+	const { matches } = Object.getOwnPropertyDescriptors(Element.prototype)
+
+	vi.spyOn(Element.prototype, "matches").mockImplementation(function (this: Element, selector: string) {
+		return selector === ":focus-visible"
+			? focusVisible()
+			: (matches.value as (this: Element, selector: string) => boolean).call(this, selector)
+	})
+}
+
+function present<T>(value: T | null | undefined): T {
+	if (value === null || value === undefined) {
+		throw new Error("not found")
+	}
+
+	return value
+}
+
+function advance(ms: number): void {
+	act(() => {
+		vi.advanceTimersByTime(ms)
+	})
+}
+
+// The enabled seek slider: jsdom reports a duration only as stubbed.
+function seekSlider(): HTMLInputElement {
+	fireEvent(present(video), new Event("durationchange"))
+
+	const slider = screen.getByRole<HTMLInputElement>("slider", { name: "Seek" })
+
+	expect(slider.disabled).toBe(false)
+
+	return slider
+}
+
+function rail(slider: HTMLElement): HTMLElement {
+	return present(slider.parentElement)
+}
+
+// The picture's own click target.
+function surface(): HTMLElement {
+	return present(stageRoot().querySelector<HTMLElement>('.absolute.inset-0[aria-hidden="true"]'))
+}
+
 beforeEach(() => {
 	vi.useFakeTimers()
+	HTMLElement.prototype.setPointerCapture = vi.fn()
+	HTMLElement.prototype.hasPointerCapture = vi.fn(() => true)
 	narrow.value = false
 	video = null
 })
 
 afterEach(() => {
 	cleanup()
+	vi.restoreAllMocks()
 	vi.mocked(useWindowLayer).mockClear()
 	vi.useRealTimers()
 })
@@ -441,5 +489,338 @@ describe("VideoStage", () => {
 		expect(document.activeElement).toBe(radio("French"))
 		expect(onAudio).not.toHaveBeenCalled()
 		expect(radio("English").getAttribute("aria-checked")).toBe("true")
+	})
+})
+
+describe("VideoStage: using a control", () => {
+	it("restarts the hide timer on a press of the bar", () => {
+		const onInteraction = vi.fn()
+
+		render(createElement(VideoStage, props({ onInteraction })))
+		startPlaying()
+
+		const forward = screen.getByRole("button", { name: "Forward 10 seconds" })
+
+		advance(2500)
+		fireEvent.pointerDown(forward, { pointerType: "touch" })
+		fireEvent.pointerUp(forward, { pointerType: "touch" })
+		expect(onInteraction).toHaveBeenCalled()
+
+		advance(1000)
+		expect(controlsHidden()).toBe(false)
+		advance(2100)
+		expect(controlsHidden()).toBe(true)
+	})
+
+	it("restarts the hide timer when a button is pressed by its own key", () => {
+		const onInteraction = vi.fn()
+
+		render(createElement(VideoStage, props({ onInteraction })))
+		startPlaying()
+		advance(3100)
+		expect(controlsHidden()).toBe(true)
+
+		// A click with no pointer: Space on a button a mouse click left focused.
+		fireEvent.click(screen.getByRole("button", { name: "Forward 10 seconds" }))
+		expect(controlsHidden()).toBe(false)
+		expect(onInteraction).toHaveBeenCalled()
+	})
+
+	it("phone: restarts the hide timer on a press of the centre buttons", () => {
+		narrow.value = true
+		render(createElement(VideoStage, props()))
+		startPlaying()
+		advance(2500)
+
+		const forward = screen.getByRole("button", { name: "Forward 10 seconds" })
+
+		fireEvent.pointerDown(forward, { pointerType: "touch" })
+		fireEvent.pointerUp(forward, { pointerType: "touch" })
+		advance(1000)
+		expect(controlsHidden()).toBe(false)
+	})
+
+	it.each(["pointerUp", "pointerCancel"] as const)("keeps the controls for an idle period after a long touch scrub ends (%s)", end => {
+		mockFocusVisible(() => false)
+		render(createElement(VideoStage, props()))
+		startPlaying()
+
+		const slider = seekSlider()
+
+		fireEvent.pointerDown(rail(slider), { pointerType: "touch", pointerId: 1 })
+		expect(document.activeElement).toBe(slider)
+		advance(4000)
+		expect(controlsHidden()).toBe(false)
+
+		fireEvent[end](rail(slider), { pointerType: "touch", pointerId: 1 })
+		advance(2900)
+		expect(controlsHidden()).toBe(false)
+		advance(200)
+		expect(controlsHidden()).toBe(true)
+	})
+
+	it("keeps the controls through a long touch drag of the volume slider", () => {
+		const onInteraction = vi.fn()
+
+		render(createElement(VideoStage, props({ onInteraction })))
+		startPlaying()
+
+		const slider = screen.getByRole("slider", { name: "Volume" })
+
+		fireEvent.pointerDown(slider, { pointerType: "touch", pointerId: 1 })
+		onInteraction.mockClear()
+
+		for (const value of ["0.8", "0.6", "0.4", "0.2"]) {
+			advance(1000)
+			fireEvent.change(slider, { target: { value } })
+			expect(controlsHidden()).toBe(false)
+		}
+
+		expect(onInteraction).toHaveBeenCalledTimes(4)
+		advance(3100)
+		expect(controlsHidden()).toBe(true)
+	})
+
+	it.each([
+		["Seek", "ArrowRight"],
+		["Seek", "Home"],
+		["Volume", "ArrowUp"]
+	])("shows the controls for the %s slider's own %s, and counts it as an interaction", (name, key) => {
+		const onInteraction = vi.fn()
+
+		mockFocusVisible(() => false)
+		render(createElement(VideoStage, props({ onInteraction })))
+		startPlaying()
+		seekSlider()
+
+		const slider = screen.getByRole("slider", { name })
+
+		slider.focus()
+		advance(3100)
+		expect(controlsHidden()).toBe(true)
+
+		fireEvent.keyDown(slider, { key })
+		expect(controlsHidden()).toBe(false)
+		expect(onInteraction).toHaveBeenCalledTimes(1)
+	})
+
+	it("doesn't take the focus a drag of the seek bar gives for a keyboard focus", () => {
+		mockFocusVisible(() => true)
+		render(createElement(VideoStage, props({ trailing: () => createElement("button", { type: "button" }, "Tracks") })))
+		startPlaying()
+
+		const slider = seekSlider()
+
+		fireEvent.pointerDown(rail(slider), { pointerType: "mouse", pointerId: 1 })
+		expect(document.activeElement).toBe(slider)
+		fireEvent.pointerUp(rail(slider), { pointerType: "mouse", pointerId: 1 })
+		advance(3100)
+		expect(controlsHidden()).toBe(true)
+
+		// Tab still brings them back.
+		act(() => {
+			screen.getByRole("button", { name: "Tracks" }).focus()
+		})
+		advance(3100)
+		expect(controlsHidden()).toBe(false)
+	})
+
+	it("lets go of a keyboard focus the seek bar already had once a pointer drags it", () => {
+		mockFocusVisible(() => true)
+		render(createElement(VideoStage, props()))
+		startPlaying()
+
+		const slider = seekSlider()
+
+		act(() => {
+			slider.focus()
+		})
+		advance(3100)
+		expect(controlsHidden()).toBe(false)
+
+		fireEvent.pointerDown(rail(slider), { pointerType: "mouse", pointerId: 1 })
+		fireEvent.pointerUp(rail(slider), { pointerType: "mouse", pointerId: 1 })
+		advance(3100)
+		expect(controlsHidden()).toBe(true)
+	})
+
+	it.each(["Back", "Skip intro"])("doesn't hide the controls under a press of %s that ends the keyboard focus", name => {
+		mockFocusVisible(() => true)
+		render(
+			createElement(
+				VideoStage,
+				props({
+					trailing: () => createElement("button", { type: "button" }, "Tracks"),
+					cornerCard: createElement("button", { type: "button" }, "Skip intro")
+				})
+			)
+		)
+		startPlaying()
+		act(() => {
+			screen.getByRole("button", { name: "Tracks" }).focus()
+		})
+		advance(3100)
+		expect(controlsHidden()).toBe(false)
+
+		// Hidden controls take no pointer and the corner card moves down with them: the click would miss.
+		fireEvent.pointerDown(screen.getByRole("button", { name }), { pointerType: "touch" })
+		expect(controlsHidden()).toBe(false)
+		advance(3100)
+		expect(controlsHidden()).toBe(true)
+	})
+
+	it("leaves hidden controls hidden when the corner card is pressed", () => {
+		render(createElement(VideoStage, props({ cornerCard: createElement("button", { type: "button" }, "Skip intro") })))
+		startPlaying()
+		advance(3100)
+		expect(controlsHidden()).toBe(true)
+
+		// Shown, they would move the card up from under the press.
+		fireEvent.pointerDown(screen.getByRole("button", { name: "Skip intro" }), { pointerType: "touch" })
+		expect(controlsHidden()).toBe(true)
+	})
+})
+
+describe("VideoStage: pressing the picture", () => {
+	function pressPicture(pointerType: "mouse" | "touch"): void {
+		fireEvent.pointerDown(surface(), { pointerType, button: 0 })
+		fireEvent.pointerUp(surface(), { pointerType, button: 0 })
+	}
+
+	it("only closes an open popup; without one it toggles playback", () => {
+		const pause = vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => undefined)
+		const onInteraction = vi.fn()
+		const view = render(createElement(VideoStage, props({ onInteraction, trailing: () => createElement(Popup, { open: true }) })))
+
+		startPlaying()
+		pressPicture("mouse")
+		expect(pause).not.toHaveBeenCalled()
+		expect(onInteraction).not.toHaveBeenCalled()
+
+		view.rerender(createElement(VideoStage, props({ onInteraction, trailing: () => createElement(Popup, { open: false }) })))
+		pressPicture("mouse")
+		expect(pause).toHaveBeenCalledTimes(1)
+		expect(onInteraction).toHaveBeenCalledTimes(1)
+	})
+
+	it.each([{ popup: true }, { popup: false }])("leaves playback as it was on a double click (popup open: $popup)", ({ popup }) => {
+		vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(function (this: HTMLMediaElement) {
+			Object.defineProperty(this, "paused", { configurable: true, get: () => true })
+		})
+		vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(function (this: HTMLMediaElement) {
+			Object.defineProperty(this, "paused", { configurable: true, get: () => false })
+
+			return Promise.resolve()
+		})
+
+		const view = render(createElement(VideoStage, props({ trailing: () => createElement(Popup, { open: popup }) })))
+
+		startPlaying()
+
+		// The first press closes the popup, so the second is the only one to reach playback.
+		for (const detail of [1, 2]) {
+			fireEvent.pointerDown(surface(), { pointerType: "mouse", button: 0 })
+			fireEvent.mouseDown(surface(), { button: 0, detail })
+			fireEvent.pointerUp(surface(), { pointerType: "mouse", button: 0 })
+			view.rerender(createElement(VideoStage, props({ trailing: () => createElement(Popup, { open: false }) })))
+		}
+
+		fireEvent.doubleClick(surface())
+		advance(1000)
+
+		expect(present(video).paused).toBe(false)
+	})
+
+	it("ignores a press that began on a control, or was cancelled", () => {
+		const pause = vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => undefined)
+
+		render(createElement(VideoStage, props()))
+		startPlaying()
+
+		// Begun on the picture and released over a control: nothing left over for the next press.
+		fireEvent.pointerDown(surface(), { pointerType: "mouse", button: 0 })
+		fireEvent.pointerDown(screen.getByRole("button", { name: "Forward 10 seconds" }), { pointerType: "mouse", button: 0 })
+		fireEvent.pointerUp(surface(), { pointerType: "mouse", button: 0 })
+		expect(pause).not.toHaveBeenCalled()
+
+		fireEvent.pointerDown(surface(), { pointerType: "mouse", button: 0 })
+		fireEvent.pointerCancel(surface(), { pointerType: "mouse" })
+		fireEvent.pointerUp(surface(), { pointerType: "mouse", button: 0 })
+		expect(pause).not.toHaveBeenCalled()
+	})
+
+	it("touch: a tap hides shown controls and shows hidden ones, but leaves them up when it only closed a popup", () => {
+		const view = render(createElement(VideoStage, props({ trailing: () => createElement(Popup, { open: true }) })))
+
+		startPlaying()
+		pressPicture("touch")
+		view.rerender(createElement(VideoStage, props({ trailing: () => createElement(Popup, { open: false }) })))
+		expect(controlsHidden()).toBe(false)
+
+		advance(500)
+		pressPicture("touch")
+		expect(controlsHidden()).toBe(true)
+
+		advance(500)
+		pressPicture("touch")
+		expect(controlsHidden()).toBe(false)
+	})
+
+	it("touch: a tap hides controls that only a keyboard focus held", () => {
+		mockFocusVisible(() => true)
+		render(createElement(VideoStage, props({ trailing: () => createElement("button", { type: "button" }, "Tracks") })))
+		startPlaying()
+		act(() => {
+			screen.getByRole("button", { name: "Tracks" }).focus()
+		})
+		advance(3100)
+		expect(controlsHidden()).toBe(false)
+
+		pressPicture("touch")
+		expect(controlsHidden()).toBe(true)
+	})
+})
+
+describe("VideoStage: loading on a phone", () => {
+	it("spins inside the centre button, which still plays and pauses", () => {
+		narrow.value = true
+		render(createElement(VideoStage, props({ loading: true })))
+
+		const spinners = stageRoot().querySelectorAll("[data-slot=spinner]")
+		const [centre] = screen.getAllByRole("button", { name: "Play" })
+
+		expect(spinners).toHaveLength(1)
+		expect(centre?.contains(spinners[0] ?? null)).toBe(true)
+		expect(centre?.querySelectorAll("svg")).toHaveLength(1)
+		// The button's name is its action, so the state is said beside it.
+		expect(screen.getAllByRole("status").map(status => status.textContent)).toContain("Loading")
+	})
+
+	it("puts the slow stall's text and Retry outside the centre button row", () => {
+		narrow.value = true
+
+		const onRetry = vi.fn()
+
+		render(createElement(VideoStage, props({ onRetry })))
+		startPlaying()
+		Object.defineProperty(video, "readyState", { configurable: true, get: () => 1 })
+		fireEvent(present(video), new Event("waiting"))
+		advance(15_100)
+
+		const retry = screen.getByRole("button", { name: "Try again" })
+		const [centre] = screen.getAllByRole("button", { name: "Pause" })
+
+		expect(centre?.parentElement?.contains(retry)).toBe(false)
+		fireEvent.click(retry)
+		expect(onRetry).toHaveBeenCalledTimes(1)
+	})
+
+	it("keeps the spinner over the picture on a wide stage", () => {
+		render(createElement(VideoStage, props({ loading: true })))
+
+		const spinners = stageRoot().querySelectorAll("[data-slot=spinner]")
+
+		expect(spinners).toHaveLength(1)
+		expect(spinners[0]?.closest("button")).toBeNull()
 	})
 })

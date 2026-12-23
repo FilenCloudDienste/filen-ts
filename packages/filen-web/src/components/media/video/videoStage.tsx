@@ -34,6 +34,7 @@ import { SeekCoalescer } from "@/lib/media/seekCoalescer.logic"
 import { cancelHeldPause, pauseMedia } from "@filen/shared/heldPause"
 import { chapterTarget, STAGE_MEDIA_ACTIONS, stepPlaybackRate, videoKeyAction, type VideoKeyAction } from "@/lib/media/videoKeys.logic"
 import { useHoldReadsWhilePlaying } from "@/lib/media/useHoldReadsWhilePlaying"
+import { useHoldPageWhilePlaying } from "@/lib/media/useHoldPageWhilePlaying"
 import type { WindowLayerSurface } from "@/lib/desktop"
 import { useWindowLayer } from "@/lib/useWindowLayer"
 import { seekMedia, setPlaybackRate, toggleMediaPlayback, useMediaPictureInPicture, useSyncedMediaVolume } from "@/lib/media/useMediaState"
@@ -125,7 +126,7 @@ function togglePictureInPicture(video: HTMLVideoElement): void {
 }
 
 export function VideoStage(props: VideoStageProps) {
-	const { t } = useTranslation("videos")
+	const { t } = useTranslation(["videos", "common"])
 
 	useWindowLayer(STAGE_SURFACE)
 
@@ -148,6 +149,11 @@ export function VideoStage(props: VideoStageProps) {
 	const [idleTimer] = useState(() => new IdleTimer(setPointerActive, STAGE_CONTROLS_IDLE_MS))
 	const lastTap = useRef<{ at: number; zone: -1 | 0 | 1 } | null>(null)
 	const lastPointerType = useRef("mouse")
+	// A press that began on the picture with no popup open, and whether the controls showed then. Any other press (one
+	// that closes a popup, one dragged off a control) does nothing to the picture it ends over.
+	const picturePress = useRef<{ controlsShown: boolean } | null>(null)
+	// How many of a double click's presses toggled playback: one that closed a popup did not.
+	const clickToggles = useRef(0)
 	const videoRef = useRef<HTMLVideoElement | null>(null)
 	const phone = useIsNarrowViewport()
 	const combos = useBindings()
@@ -155,9 +161,10 @@ export function VideoStage(props: VideoStageProps) {
 	const pictureInPicture = useMediaPictureInPicture(video)
 	const { onVideo, onControlsVisibleChange, onAction, onInteraction } = props
 	const popupOpen = popupCount > 0 || shortcutsOpen
+	const waiting = stall !== "none" || props.loading
 	const visible = stageControlsVisible({
 		paused,
-		waiting: stall !== "none" || props.loading,
+		waiting,
 		pointerActive,
 		keyboardFocus,
 		popupOpen,
@@ -168,6 +175,7 @@ export function VideoStage(props: VideoStageProps) {
 
 	useSyncedMediaVolume(video)
 	useHoldReadsWhilePlaying(video)
+	useHoldPageWhilePlaying(video)
 	useStageWakeLock(video)
 
 	useEffect(() => {
@@ -584,14 +592,25 @@ export function VideoStage(props: VideoStageProps) {
 		return matchesCombo(event, combos["app.openShortcuts"] ?? "", IS_MAC) ? { action: { type: "shortcuts" }, media: null } : null
 	}
 
+	// A control was used: the controls stay for another idle period.
+	function controlUsed(): void {
+		idleTimer.poke()
+		onInteraction?.()
+	}
+
 	function handleSurfacePointerUp(event: PointerEvent<HTMLDivElement>): void {
-		if (video === null) {
+		const press = picturePress.current
+
+		picturePress.current = null
+
+		if (video === null || press === null) {
 			return
 		}
 
 		if (event.pointerType === "mouse") {
 			if (event.button === 0) {
 				toggleMediaPlayback(video)
+				clickToggles.current++
 				onInteraction?.()
 			}
 
@@ -616,7 +635,7 @@ export function VideoStage(props: VideoStageProps) {
 
 		lastTap.current = { at: now, zone }
 
-		if (visible && !paused) {
+		if (press.controlsShown && !paused) {
 			idleTimer.idle()
 		} else {
 			idleTimer.poke()
@@ -637,6 +656,14 @@ export function VideoStage(props: VideoStageProps) {
 
 	const nativeFullscreen = video !== null && isVideoNativeFullscreen(video)
 	const playLabel = paused ? t("playerPlay") : t("playerPause")
+	// Presses on a group of controls. A press may outlast the idle period (a touch scrub), so its end counts too, and a
+	// button's own Space or Enter comes as a click alone.
+	const controlHandlers = {
+		onPointerDown: controlUsed,
+		onPointerUp: controlUsed,
+		onPointerCancel: controlUsed,
+		onClick: controlUsed
+	}
 	const controlsClass = cn(
 		"transition-opacity duration-200 motion-reduce:transition-none",
 		visible ? "opacity-100" : "pointer-events-none opacity-0"
@@ -659,6 +686,23 @@ export function VideoStage(props: VideoStageProps) {
 				!visible && "cursor-none"
 			)}
 			onKeyDown={handleKeyDown}
+			onPointerDownCapture={() => {
+				picturePress.current = null
+			}}
+			onMouseDownCapture={event => {
+				if (event.detail === 1) {
+					clickToggles.current = 0
+				}
+			}}
+			onPointerDown={() => {
+				// The seek bar focuses its slider within its own pointerdown, which matches :focus-visible after a key press.
+				setKeyboardFocus(false)
+
+				// Controls hiding now would go, or move, from under the press. A press on the picture may hide them.
+				if (visible && picturePress.current === null) {
+					idleTimer.poke()
+				}
+			}}
 			onPointerMove={event => {
 				if (event.pointerType === "mouse") {
 					idleTimer.poke()
@@ -702,11 +746,23 @@ export function VideoStage(props: VideoStageProps) {
 							onPointerUp={handleSurfacePointerUp}
 							onPointerDown={event => {
 								lastPointerType.current = event.pointerType
+								picturePress.current = popupOpen ? null : { controlsShown: visible }
+							}}
+							onPointerCancel={() => {
+								picturePress.current = null
 							}}
 							onDoubleClick={() => {
-								if (lastPointerType.current === "mouse") {
-									toggleFullscreenNow()
+								if (lastPointerType.current !== "mouse") {
+									return
 								}
+
+								// A double click leaves playback as it was.
+								if (video !== null && clickToggles.current % 2 === 1) {
+									toggleMediaPlayback(video)
+								}
+
+								clickToggles.current = 0
+								toggleFullscreenNow()
 							}}
 						/>
 						{ripple === null ? null : (
@@ -772,23 +828,10 @@ export function VideoStage(props: VideoStageProps) {
 							<div className="absolute inset-0 flex items-center justify-center p-6">{props.failure}</div>
 						) : (
 							<>
-								{stall !== "none" || props.loading ? (
+								{waiting && !phone ? (
 									<div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-3">
 										<StageSpinner />
-										{stall === "stillLoading" ? (
-											<div className="pointer-events-auto flex flex-col items-center gap-2 text-sm text-white">
-												<p>{t("playerStillLoading")}</p>
-												{props.onRetry === undefined ? null : (
-													<Button
-														variant="secondary"
-														size="sm"
-														onClick={props.onRetry}
-													>
-														{t("playerRetry")}
-													</Button>
-												)}
-											</div>
-										) : null}
+										{stall === "stillLoading" ? <StillLoading onRetry={props.onRetry} /> : null}
 									</div>
 								) : null}
 								{phone ? (
@@ -797,13 +840,13 @@ export function VideoStage(props: VideoStageProps) {
 											"pointer-events-none absolute inset-0 flex items-center justify-center gap-10",
 											controlsClass
 										)}
+										{...controlHandlers}
 									>
 										<CenterButton
 											shown={visible}
 											label={t("playerSeekBack")}
 											onClick={() => {
 												seekBy(-MEDIA_SEEK_STEP_SECONDS)
-												onInteraction?.()
 											}}
 										>
 											<RotateCcwIcon className="size-7" />
@@ -815,11 +858,15 @@ export function VideoStage(props: VideoStageProps) {
 											onClick={() => {
 												if (video !== null) {
 													toggleMediaPlayback(video)
-													onInteraction?.()
 												}
 											}}
 										>
-											{paused ? (
+											{waiting ? (
+												<Spinner
+													aria-hidden="true"
+													className="size-9"
+												/>
+											) : paused ? (
 												<PlayIcon className="size-9 translate-x-0.5 fill-current" />
 											) : (
 												<PauseIcon className="size-9 fill-current" />
@@ -830,11 +877,27 @@ export function VideoStage(props: VideoStageProps) {
 											label={t("playerSeekForward")}
 											onClick={() => {
 												seekBy(MEDIA_SEEK_STEP_SECONDS)
-												onInteraction?.()
 											}}
 										>
 											<RotateCwIcon className="size-7" />
 										</CenterButton>
+									</div>
+								) : null}
+								{phone ? (
+									<p
+										role="status"
+										className="sr-only"
+									>
+										{waiting ? t("common:loading") : ""}
+									</p>
+								) : null}
+								{phone && stall === "stillLoading" ? (
+									// Below the centre buttons; on one line where a short viewport leaves little room above the bar.
+									<div className="pointer-events-none absolute inset-x-0 top-1/2 mt-11 flex justify-center">
+										<StillLoading
+											onRetry={props.onRetry}
+											className="[@media(max-height:28rem)]:flex-row"
+										/>
 									</div>
 								) : null}
 								<div
@@ -844,9 +907,7 @@ export function VideoStage(props: VideoStageProps) {
 										"absolute inset-x-0 bottom-0 flex flex-col gap-1 px-3 pr-[max(0.75rem,env(safe-area-inset-right))] pb-[max(0.75rem,env(safe-area-inset-bottom))] pl-[max(0.75rem,env(safe-area-inset-left))] sm:px-5",
 										controlsClass
 									)}
-									onPointerDown={() => {
-										onInteraction?.()
-									}}
+									{...controlHandlers}
 								>
 									<VideoScrubber
 										video={video}
@@ -856,11 +917,19 @@ export function VideoStage(props: VideoStageProps) {
 										remainingMode={remainingMode}
 										label={t("playerSeek")}
 										partLabel={props.partLabel}
+										// The slider's own keys reach nothing above it.
 										onSeek={seconds => {
 											seekTo(seconds)
+											controlUsed()
 										}}
-										onSeekBy={seekBy}
-										onChapter={chapter}
+										onSeekBy={seconds => {
+											seekBy(seconds)
+											controlUsed()
+										}}
+										onChapter={direction => {
+											chapter(direction)
+											controlUsed()
+										}}
 										onScrub={setScrubbing}
 										onToggleRemaining={() => {
 											setRemainingMode(mode => !mode)
@@ -906,6 +975,7 @@ export function VideoStage(props: VideoStageProps) {
 													muteAction="media.mute"
 													className="ml-1"
 													sliderClassName="max-lg:hidden"
+													onAdjust={controlUsed}
 												/>
 											</>
 										)}
@@ -1003,6 +1073,25 @@ function StageSpinner() {
 	return (
 		<div className="flex size-14 items-center justify-center rounded-full bg-black/60 ring-1 ring-white/15">
 			<Spinner className="size-6 text-white" />
+		</div>
+	)
+}
+
+function StillLoading({ onRetry, className }: { onRetry: (() => void) | undefined; className?: string }) {
+	const { t } = useTranslation("videos")
+
+	return (
+		<div className={cn("pointer-events-auto flex flex-col items-center gap-2 text-sm text-white", className)}>
+			<p>{t("playerStillLoading")}</p>
+			{onRetry === undefined ? null : (
+				<Button
+					variant="secondary"
+					size="sm"
+					onClick={onRetry}
+				>
+					{t("playerRetry")}
+				</Button>
+			)}
 		</div>
 	)
 }

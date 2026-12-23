@@ -1,14 +1,28 @@
 // @vitest-environment jsdom
 
-import { describe, expect, it, vi } from "vitest"
+import { beforeEach, describe, expect, it, vi } from "vitest"
 
-const app = vi.hoisted(() => ({ setUnloadHolds: vi.fn(), setAudioPlaying: vi.fn() }))
+// The shell's bridge is read once, as lib/desktop.ts loads.
+const app = vi.hoisted(() => {
+	const app = { setUnloadHolds: vi.fn(), setAudioPlaying: vi.fn() }
 
-vi.mock("@/lib/desktop", () => ({ desktopBridge: () => ({ platform: "linux", app }) }))
+	Object.defineProperty(window, "desktop", {
+		configurable: true,
+		value: { platform: "linux", app, onWindowState: () => () => undefined }
+	})
+
+	return app
+})
+
 vi.mock("@/lib/storage/kvBestEffort", () => ({ kvLoadOnce: () => () => Promise.resolve(), kvSetJsonQuiet: vi.fn() }))
 
 const { holdUnload } = await import("@/lib/unloadGuard")
+const { holdPageForPlayback } = await import("@/lib/desktop")
 const { useAudioStore } = await import("@/features/audio/store/useAudioStore")
+
+beforeEach(() => {
+	vi.clearAllMocks()
+})
 
 describe("desktop shell reports", () => {
 	it("reports every unload hold count change", () => {
@@ -31,5 +45,24 @@ describe("desktop shell reports", () => {
 		setStatus("idle")
 
 		expect(app.setAudioPlaying.mock.calls).toEqual([[true], [false]])
+	})
+	it("keeps reporting playback while another player still holds it", () => {
+		const { setStatus } = useAudioStore.getState()
+
+		setStatus("playing")
+
+		const release = holdPageForPlayback()
+
+		// The audio player gives way to a video that started.
+		setStatus("paused")
+		expect(app.setAudioPlaying.mock.calls).toEqual([[true]])
+
+		release()
+		release()
+		expect(app.setAudioPlaying.mock.calls).toEqual([[true], [false]])
+
+		setStatus("playing")
+		setStatus("idle")
+		expect(app.setAudioPlaying.mock.calls).toEqual([[true], [false], [true], [false]])
 	})
 })

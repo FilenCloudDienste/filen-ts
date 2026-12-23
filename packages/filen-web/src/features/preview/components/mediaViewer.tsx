@@ -23,6 +23,7 @@ import { VideoPlayer } from "@/features/preview/components/videoPlayer"
 import { MediaCannotStream, MediaFormatFailure, MediaPlaybackFailure } from "@/features/preview/components/mediaFailureState"
 import { PreviewLoading } from "@/features/preview/components/previewErrorState"
 import { useReleaseOnUnmount } from "@/lib/media/useReleaseOnUnmount"
+import { useHoldPageWhilePlaying } from "@/lib/media/useHoldPageWhilePlaying"
 import { usePreviewMediaSession } from "@/features/preview/hooks/usePreviewMediaSession"
 import type { ByteOrigin } from "@/lib/sdk/byteOrigin"
 
@@ -53,6 +54,7 @@ export function PreviewAudioElement({
 	const [audio, setAudio] = useState<HTMLAudioElement | null>(null)
 
 	usePreviewMediaSession(audio, alt)
+	useHoldPageWhilePlaying(audio)
 
 	return (
 		<audio

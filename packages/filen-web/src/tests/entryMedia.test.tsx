@@ -32,6 +32,10 @@ vi.mock("@/features/preview/lib/previewStream", async importOriginal => ({
 	holdPreviewStreamAlive: () => () => undefined
 }))
 
+const holdPageWhilePlaying = vi.hoisted(() => vi.fn<(media: HTMLMediaElement | null) => void>())
+
+vi.mock("@/lib/media/useHoldPageWhilePlaying", () => ({ useHoldPageWhilePlaying: holdPageWhilePlaying }))
+
 const { MediaViewer } = await import("@/features/preview/components/mediaViewer")
 const { PreviewByteOriginProvider } = await import("@/features/preview/lib/accessMode")
 const { archiveEntryItem } = await import("@/features/archive/lib/entryItem")
@@ -79,6 +83,12 @@ describe("entry media", () => {
 
 		expect(screen.getByLabelText("clip.mp4").getAttribute("src")).toBe("/sw/entry")
 		expect(screen.queryByText(/seeking may pause/)).toBeNull()
+	})
+
+	it("keeps a hidden desktop window's page while the entry plays", () => {
+		show("mapped")
+
+		expect(holdPageWhilePlaying).toHaveBeenLastCalledWith(screen.getByLabelText("clip.mp4"))
 	})
 
 	it("says under a seekable entry's player that a seek may pause", () => {

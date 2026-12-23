@@ -77,6 +77,39 @@ export function holdForegroundRendering(): () => void {
 	}
 }
 
+let playbackHolds = 0
+
+// Tells the shell that media plays until the returned release is called, so a hidden window's page is not dropped
+// mid-playback. Holders overlap (a video starts while the audio player pauses): the shell hears only the first hold and
+// the last release. Nothing in a browser. Releasing twice counts once.
+export function holdPageForPlayback(): () => void {
+	if (bridge === undefined) {
+		return noRelease
+	}
+
+	const app = bridge.app
+	let released = false
+
+	playbackHolds += 1
+
+	if (playbackHolds === 1) {
+		app.setAudioPlaying(true)
+	}
+
+	return () => {
+		if (released) {
+			return
+		}
+
+		released = true
+		playbackHolds -= 1
+
+		if (playbackHolds === 0) {
+			app.setAudioPlaying(false)
+		}
+	}
+}
+
 // The window chrome's surface while a full-window layer (a preview, an editor) covers the shell: the layer's background
 // token, or plain black. `dark: true` resolves it in the dark tokens (a dark layer stays dark under a light app);
 // `dark: false` follows the app theme, it is not a light override. On Windows and Linux the controls overlay grows to

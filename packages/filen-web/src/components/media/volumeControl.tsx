@@ -18,12 +18,15 @@ export function VolumeControl({
 	className,
 	sliderClassName,
 	muteAction,
-	tooltipContainer
+	tooltipContainer,
+	onAdjust
 }: {
 	className?: string | undefined
 	sliderClassName?: string | undefined
 	muteAction?: string | undefined
 	tooltipContainer?: HTMLElement | null | undefined
+	// The slider was moved, by a drag or its own keys: a player that hides its controls keeps them up for it.
+	onAdjust?: (() => void) | undefined
 }) {
 	const { t } = useTranslation(["audio", "common"])
 	const volume = useMediaVolumeStore(state => state.volume)
@@ -67,6 +70,7 @@ export function VolumeControl({
 					className="peer absolute inset-0 z-10 size-full cursor-pointer appearance-none bg-transparent opacity-0 [&::-moz-range-thumb]:size-0 [&::-moz-range-thumb]:border-0 [&::-webkit-slider-thumb]:size-0 [&::-webkit-slider-thumb]:appearance-none"
 					onChange={event => {
 						setMediaVolume(Number(event.target.value))
+						onAdjust?.()
 					}}
 					onKeyDown={event => {
 						const direction = VOLUME_KEY_DIRECTION[event.key]
@@ -77,6 +81,7 @@ export function VolumeControl({
 
 						event.preventDefault()
 						stepMediaVolume(direction * MEDIA_VOLUME_STEP)
+						onAdjust?.()
 					}}
 				/>
 				<SliderVisual percent={level * 100} />

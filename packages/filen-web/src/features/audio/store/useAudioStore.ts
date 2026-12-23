@@ -6,7 +6,7 @@ import type { ErrorDTO } from "@/lib/sdk/errors"
 import { LOOP_MODES, type AudioPlaybackStatus, type LoopMode, type QueueTrack } from "@/features/audio/store/audioQueue"
 import { useTrackTagsStore } from "@/features/audio/store/useTrackTagsStore"
 import { trackDisplayTitle } from "@/features/audio/lib/trackTags.logic"
-import { desktopBridge } from "@/lib/desktop"
+import { desktopBridge, holdPageForPlayback } from "@/lib/desktop"
 
 // The reactive surface the audio module drives its UI through — the zustand mirror of the engine
 // singleton, following useTransfersStore's conventions exactly: an in-memory-only store (the queue is
@@ -161,14 +161,14 @@ function persistPrefs(): Promise<void> {
 }
 
 // The desktop shell keeps a hidden window's page alive while audio plays or is about to.
-const desktop = desktopBridge()
-
-if (desktop !== undefined) {
+if (desktopBridge() !== undefined) {
+	let release: (() => void) | null = null
 	const audible = (status: AudioPlaybackStatus) => status === "playing" || status === "loading"
 
 	useAudioStore.subscribe((state, previous) => {
 		if (audible(state.status) !== audible(previous.status)) {
-			desktop.app.setAudioPlaying(audible(state.status))
+			release?.()
+			release = audible(state.status) ? holdPageForPlayback() : null
 		}
 	})
 }

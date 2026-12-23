@@ -183,12 +183,12 @@ export interface DesktopApp {
 	readonly version: string
 	// Unread chat messages, shown on the dock / taskbar.
 	setBadge(count: number): void
-	// What must not be dropped (lib/unloadGuard.ts holds) and audio playback: either keeps a hidden window's page alive,
-	// and holds make quitting ask first.
+	// What must not be dropped (lib/unloadGuard.ts holds): keeps a hidden window's page alive and makes quitting ask first.
 	setUnloadHolds(count: number): void
 	// Running work that must not slow down while the window is hidden or occluded (a video export): while above 0 the
 	// window's timers and rendering are not background-throttled.
 	setForegroundRenderingHolds(count: number): void
+	// Whether any player's audio or video plays (or floats in picture-in-picture): keeps a hidden window's page alive.
 	setAudioPlaying(playing: boolean): void
 	// The audio player's transport, for the macOS Controls menu and the tray.
 	setMediaTransport(state: DesktopMediaTransport): void

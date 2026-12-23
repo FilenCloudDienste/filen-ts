@@ -5,6 +5,7 @@ import { probeSource, probeVideo, type MediaCodec, type VideoProbe } from "@file
 import { sdkApi } from "@/lib/sdk/client"
 import { originRanged, originSize, type ByteOrigin } from "@/lib/sdk/byteOrigin"
 import { useObjectUrl } from "@/lib/useObjectUrl"
+import { useHoldPageWhilePlaying } from "@/lib/media/useHoldPageWhilePlaying"
 import { useDeviceProfile } from "@/lib/useDeviceProfile"
 import type { DriveItem } from "@/features/drive/lib/item"
 import { allowedMediaContentType } from "@/features/preview/lib/mediaType"
@@ -232,6 +233,7 @@ function EntryMediaElement({
 	const [media, setMedia] = useState<HTMLMediaElement | null>(null)
 
 	usePreviewMediaSession(media, alt)
+	useHoldPageWhilePlaying(media)
 
 	// A probe still reading once the element is gone is cancelled.
 	useEffect(

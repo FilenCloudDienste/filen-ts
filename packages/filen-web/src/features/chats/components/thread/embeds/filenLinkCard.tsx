@@ -18,6 +18,7 @@ import { BlockSource } from "@filen/shared/videos"
 import { urlReadRange } from "@/lib/media/urlReadRange"
 import { mediaFailureDTO, reportMediaFailure, type MediaFailureKind } from "@/lib/media/mediaFailure"
 import { useReleaseOnUnmount } from "@/lib/media/useReleaseOnUnmount"
+import { useHoldPageWhilePlaying } from "@/lib/media/useHoldPageWhilePlaying"
 import { errorLabel } from "@/lib/i18n/errorLabel"
 import { noop } from "@/lib/utils"
 import { useDeviceProfile } from "@/lib/useDeviceProfile"
@@ -292,6 +293,7 @@ function FilenInlinePlayer({
 	const [media, setMedia] = useState<HTMLMediaElement | null>(null)
 
 	useReleaseOnUnmount(media)
+	useHoldPageWhilePlaying(media)
 
 	function handleError(event: SyntheticEvent<HTMLMediaElement>): void {
 		reportMediaFailure(event.currentTarget, source, setFailure)

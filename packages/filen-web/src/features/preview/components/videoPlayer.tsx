@@ -43,6 +43,7 @@ import { usePreviewVideo } from "@/features/preview/hooks/usePreviewVideo"
 import { usePreviewSubtitles } from "@/features/preview/hooks/usePreviewSubtitles"
 import { ChaptersMenu, TracksMenu } from "@/features/preview/components/videoTrackMenus"
 import { useHoldReadsWhilePlaying } from "@/lib/media/useHoldReadsWhilePlaying"
+import { useHoldPageWhilePlaying } from "@/lib/media/useHoldPageWhilePlaying"
 import { usePreviewMediaSession } from "@/features/preview/hooks/usePreviewMediaSession"
 import { SubtitleOverlay } from "@/components/media/video/subtitleOverlay"
 import {
@@ -226,6 +227,7 @@ export function VideoPlayer({
 
 	useSyncedMediaVolume(video)
 	useHoldReadsWhilePlaying(video)
+	useHoldPageWhilePlaying(video)
 	usePreviewMediaSession(video, alt)
 
 	// The controller loops in the element's place (previewVideo.ts), so the element never gets `loop`.
@@ -299,6 +301,8 @@ export function VideoPlayer({
 	function handlePointerDown(event: PointerEvent<HTMLDivElement>): void {
 		// Read before the poke below shows the controls.
 		tapRevealsControls.current = event.pointerType === "touch" && !visible
+		// The seek bar focuses its slider within its own pointerdown, which matches :focus-visible after a key press.
+		setKeyboardFocus(false)
 		idleTimer.poke()
 	}
 
@@ -505,11 +509,17 @@ export function VideoPlayer({
 							onScrub={seconds => {
 								setScrubbing(seconds !== null)
 							}}
-							onSeek={seekTo}
+							// The slider takes its keys before the player sees them, and a drag's end may come after the idle period.
+							onSeek={seconds => {
+								seekTo(seconds)
+								idleTimer.poke()
+							}}
 							onSeekBy={delta => {
 								if (video !== null) {
 									seeksFor(video).seekBy(delta)
 								}
+
+								idleTimer.poke()
 							}}
 							className="mx-2 flex-1"
 						/>
@@ -521,6 +531,9 @@ export function VideoPlayer({
 							muteAction="media.mute"
 							tooltipContainer={container}
 							sliderClassName="@max-md:hidden"
+							onAdjust={() => {
+								idleTimer.poke()
+							}}
 						/>
 						{chapters.length >= 2 ? (
 							<ChaptersMenu
