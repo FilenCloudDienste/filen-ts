@@ -52,6 +52,7 @@ export function BinaryInfoViewer({ item }: { item: DriveItem }) {
 	const access = usePreviewAccessMode()
 	const origin = usePreviewOrigin(item)
 	const [state, setState] = useState<State>({ status: "pending" })
+	const [attempt, setAttempt] = useState(0)
 	const uuid = item.data.uuid
 	const name = driveItemName(item)
 	// The origin as it stands: usePreviewOrigin builds a new one each render.
@@ -86,14 +87,22 @@ export function BinaryInfoViewer({ item }: { item: DriveItem }) {
 		return () => {
 			abort.abort()
 		}
-	}, [uuid, name, access])
+	}, [uuid, name, access, attempt])
 
 	if (state.status === "pending") {
 		return <PreviewLoading />
 	}
 
 	if (state.status === "failed") {
-		return <PreviewErrorState message={t("previewBinaryFailed")} />
+		return (
+			<PreviewErrorState
+				message={t("previewBinaryFailed")}
+				onRetry={() => {
+					setState({ status: "pending" })
+					setAttempt(previous => previous + 1)
+				}}
+			/>
+		)
 	}
 
 	return (

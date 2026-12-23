@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { cleanup, render, screen } from "@testing-library/react"
+import { cleanup, fireEvent, render, screen } from "@testing-library/react"
 import type { File, UuidStr } from "@filen/sdk-rs"
 import "@/lib/i18n"
 import { narrowItem } from "@/features/drive/lib/item"
@@ -23,7 +23,7 @@ function elf(): Uint8Array {
 	return bytes
 }
 
-const { reads } = vi.hoisted(() => ({ reads: { count: 0, closed: 0 } }))
+const { reads } = vi.hoisted(() => ({ reads: { count: 0, closed: 0, failures: 0 } }))
 
 vi.mock("@/lib/storage/adapter", () => ({
 	kvGetJson: () => Promise.resolve(null),
@@ -42,6 +42,12 @@ vi.mock("@/features/preview/lib/textFamilyClient", async () => {
 vi.mock("@/lib/sdk/client", () => ({ sdkApi: { cancelPreviewDownload: () => Promise.resolve() } }))
 vi.mock("@/features/preview/lib/origin/byteReader", () => ({
 	openByteReader: () => {
+		if (reads.failures > 0) {
+			reads.failures--
+
+			return Promise.reject(new Error("range read timed out"))
+		}
+
 		const bytes = elf()
 
 		return Promise.resolve({
@@ -67,6 +73,7 @@ afterEach(() => {
 	cleanup()
 	reads.count = 0
 	reads.closed = 0
+	reads.failures = 0
 })
 
 function itemNamed(name: string) {
@@ -92,6 +99,17 @@ describe("BinaryInfoViewer", () => {
 		expect(await screen.findByText("ELF executable (64-bit, ARM64)")).toBeTruthy()
 		expect(screen.getByText("Never run. Read from the file's headers only.")).toBeTruthy()
 		expect(reads.count).toBeGreaterThan(0)
+		expect(reads.closed).toBe(1)
+	})
+
+	it("reads the headers again after a failed read", async () => {
+		reads.failures = 1
+		render(<BinaryInfoViewer item={itemNamed("tool.so")} />, { wrapper: queryClientWrapper(createTestQueryClient()) })
+
+		fireEvent.click(await screen.findByRole("button", { name: "Try again" }))
+
+		expect(await screen.findByText("ELF executable (64-bit, ARM64)")).toBeTruthy()
+		expect(screen.queryByRole("button", { name: "Try again" })).toBeNull()
 		expect(reads.closed).toBe(1)
 	})
 })

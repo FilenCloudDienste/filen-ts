@@ -227,6 +227,30 @@ describe("DicomViewer", () => {
 		expect(within(tree).getByRole("button", { name: "Collapse Referenced Series Sequence" })).toBeTruthy()
 	})
 
+	it("counts an empty sequence or item as empty, not as binary or unread data", async () => {
+		const sequence = { vr: "SQ", item: null, value: null, truncated: false, children: 0, isPrivate: false } as const
+
+		remote.tags.mockResolvedValueOnce({
+			rows: [
+				{ ...sequence, tag: "(0008,1111)", name: "Empty, explicit", length: 0 },
+				{ ...sequence, tag: "(0008,1115)", name: "Empty, undefined length", length: -1 },
+				{ ...sequence, tag: "(0008,1120)", name: "Empty, implicit", length: 0, value: "" },
+				{ ...sequence, tag: "(0008,1140)", name: "Not itemised", length: 24 },
+				{ ...sequence, tag: "(FFFE,E000)", vr: "", name: null, item: 1, length: 0 },
+				{ ...sequence, tag: "(0028,3006)", vr: "OW", name: "Binary value", length: 24 },
+				{ ...sequence, tag: "(7FE0,0010)", vr: "OB", name: "Pixel Data", length: -1 }
+			],
+			more: 0
+		})
+		renderViewer({ info: INFO, failure: null })
+		fireEvent.click(await screen.findByRole("button", { name: "Tags" }))
+		await screen.findByText("Empty, explicit")
+
+		const values = screen.getAllByRole("treeitem").map(row => row.querySelector("button + span > span:last-child")?.textContent)
+
+		expect(values).toEqual(["0 items", "0 items", "0 items", "Binary, 24 B", "0 elements", "Binary, 24 B", "Not read"])
+	})
+
 	it("draws the image again after Reload only once the new worker opened the file", async () => {
 		const first = worker.owned
 		let opened: (result: DicomOpenResult) => void = () => undefined

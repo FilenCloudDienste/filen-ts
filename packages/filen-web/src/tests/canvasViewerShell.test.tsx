@@ -3,6 +3,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { act, fireEvent, render, screen } from "@testing-library/react"
 import { CanvasViewerShell } from "@/features/preview/components/canvasViewerShell"
+import { PREVIEW_OVERLAY_ACTIONS } from "@/features/preview/lib/keymap"
+import { isMacPlatform } from "@/lib/keymap/kbd.logic"
+import { registerAction, updateOverrides } from "@/lib/keymap/registry"
 import { linkedFileItem } from "@/tests/fixtures/sdk"
 import {
 	backingSize,
@@ -12,6 +15,15 @@ import {
 	type ShellToWorker
 } from "@/features/preview/components/canvasViewerShell.logic"
 import "@/lib/i18n"
+
+vi.mock("@/lib/storage/adapter", () => ({
+	kvGetJson: () => Promise.resolve(null),
+	kvSetJson: () => Promise.resolve(),
+	kvEntriesJson: () => Promise.resolve([]),
+	kvDelete: () => Promise.resolve()
+}))
+
+for (const action of PREVIEW_OVERLAY_ACTIONS) registerAction(action)
 
 // The worker's side is a fake port: the test reads what the shell posts and answers as a worker would.
 class FakePort {
@@ -80,6 +92,7 @@ beforeEach(() => {
 
 afterEach(() => {
 	vi.unstubAllGlobals()
+	vi.restoreAllMocks()
 	vi.useRealTimers()
 })
 
@@ -209,6 +222,109 @@ describe("CanvasViewerShell", () => {
 
 		expect(seen).toHaveBeenCalledTimes(1)
 		expect((seen.mock.calls[0]?.[0] as KeyboardEvent).key).toBe("Escape")
+	})
+
+	const MAC = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)"
+	const WINDOWS = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
+
+	// Presses a key on the canvas: whether its default was prevented, and the keys the worker got.
+	function press(init: KeyboardEventInit): { prevented: boolean; keys: string[] } {
+		const port = ports.at(-1)
+		const before = port?.ofType("input").length ?? 0
+		const prevented = !fireEvent.keyDown(screen.getByLabelText("Model"), init)
+
+		runFrames()
+
+		return {
+			prevented,
+			keys: (port?.ofType("input").slice(before) ?? []).flatMap(({ events }) =>
+				events.flatMap(event => (event.type === "key" ? [event.key] : []))
+			)
+		}
+	}
+
+	it.each([
+		["a Mac", MAC, { metaKey: true }, { ctrlKey: true }],
+		["Windows", WINDOWS, { ctrlKey: true }, { metaKey: true }]
+	])("takes the browser's zoom keys on %s and leaves every other chord to the browser", (_name, userAgent, mod, other) => {
+		vi.spyOn(navigator, "userAgent", "get").mockReturnValue(userAgent)
+		shell()
+
+		expect(press({ key: "0", code: "Digit0", ...mod })).toEqual({ prevented: true, keys: ["0"] })
+		expect(press({ key: "=", code: "Equal", ...mod })).toEqual({ prevented: true, keys: ["="] })
+		// A German keyboard's "-" key.
+		expect(press({ key: "-", code: "Slash", ...mod })).toEqual({ prevented: true, keys: ["-"] })
+
+		expect(press({ key: "0", code: "Digit0", ...other })).toEqual({ prevented: false, keys: [] })
+		expect(press({ key: "0", code: "Digit0", altKey: true })).toEqual({ prevented: false, keys: [] })
+		expect(press({ key: "r", code: "KeyR", ...mod })).toEqual({ prevented: false, keys: [] })
+		// Back, in a browser.
+		expect(press({ key: "ArrowLeft", code: "ArrowLeft", ...mod })).toEqual({ prevented: true, keys: [] })
+
+		expect(press({ key: "0", code: "Digit0" })).toEqual({ prevented: false, keys: ["0"] })
+		expect(press({ key: "+", code: "Equal", shiftKey: true })).toEqual({ prevented: false, keys: ["+"] })
+	})
+
+	it("reads a character typed with AltGr as that character", () => {
+		vi.spyOn(navigator, "userAgent", "get").mockReturnValue(WINDOWS)
+		shell()
+
+		expect(press({ key: "+", code: "KeyE", ctrlKey: true, altKey: true, modifierAltGraph: true })).toEqual({
+			prevented: false,
+			keys: ["+"]
+		})
+	})
+
+	it("leaves a zoom key the user bound to a preview action, or one already taken, to that action", async () => {
+		const mod = isMacPlatform() ? { metaKey: true } : { ctrlKey: true }
+		const taken = (event: Event): void => {
+			event.preventDefault()
+		}
+
+		shell()
+		document.addEventListener("keydown", taken, true)
+		expect(press({ key: "0", code: "Digit0", ...mod }).keys).toEqual([])
+		document.removeEventListener("keydown", taken, true)
+
+		await act(() => updateOverrides({ "preview.favorite": "mod+0" }))
+
+		expect(press({ key: "0", code: "Digit0", ...mod })).toEqual({ prevented: false, keys: [] })
+		expect(press({ key: "-", code: "Minus", ...mod })).toEqual({ prevented: true, keys: ["-"] })
+
+		await act(() => updateOverrides({ "preview.favorite": null }))
+	})
+
+	it("keeps the context menu off its canvas, a right drag's, and off a menu around the viewer", () => {
+		vi.useFakeTimers()
+
+		const onContextMenu = vi.fn()
+
+		render(
+			<div onContextMenu={onContextMenu}>
+				<CanvasViewerShell
+					item={ITEM}
+					session={1}
+					connect={vi.fn()}
+					label="Model"
+					onReload={vi.fn()}
+				/>
+			</div>
+		)
+
+		const first = screen.getByLabelText("Model")
+
+		expect(fireEvent.contextMenu(first)).toBe(false)
+
+		ports[0]?.answer({ type: "contextLost" })
+		act(() => {
+			vi.advanceTimersByTime(5000)
+		})
+
+		const second = screen.getByLabelText("Model")
+
+		expect(second).not.toBe(first)
+		expect(fireEvent.contextMenu(second)).toBe(false)
+		expect(onContextMenu).not.toHaveBeenCalled()
 	})
 
 	it("forwards the worker's status and notices", () => {

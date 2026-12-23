@@ -44,7 +44,8 @@ function visibleRows(levels: ReadonlyMap<string, DicomTagLevel>, expanded: Reado
 function TagValue({ row }: { row: DicomTagRow }) {
 	const { t } = useTranslation("preview")
 
-	if (row.children > 0) {
+	// Also with nothing in it. A sequence with a length but no items is one the parser did not itemise.
+	if (row.children > 0 || row.item !== null || (row.vr === "SQ" && row.length <= 0)) {
 		return (
 			<span className="text-muted-foreground">
 				{t(row.item === null ? "previewDicomTagChildren" : "previewDicomTagElements", { count: row.children })}

@@ -1,8 +1,13 @@
 import { useEffect, useEffectEvent, useRef, useState, type ReactNode } from "react"
 import { useTranslation } from "react-i18next"
+import { typedWithAltGraph } from "@filen/shared/keymap"
 import { Button } from "@/components/ui/button"
 import { PreviewLoading, PreviewUnsupportedState } from "@/features/preview/components/previewErrorState"
 import type { DriveItem } from "@/features/drive/lib/item"
+import { PREVIEW_OVERLAY_ACTIONS } from "@/features/preview/lib/keymap"
+import { browserZoomKey, matchesOverride, userBinding } from "@/lib/keymap/browserZoom"
+import { isMacPlatform } from "@/lib/keymap/kbd.logic"
+import { useBindings } from "@/lib/keymap/registry"
 import {
 	RESTORE_TIMEOUT_MS,
 	backingSize,
@@ -87,6 +92,15 @@ export function CanvasViewerShell<Status = never, Notice = never>({
 		onNotice?.(value)
 	})
 	const canvasLabel = useEffectEvent(() => label)
+	const bindings = useBindings()
+	// Whether a keydown zooms the content in the page's place: a browser zoom key that is not taken already, nor one the
+	// user bound to an action of the preview around the canvas.
+	const zoomsContent = useEffectEvent(
+		(event: KeyboardEvent, mac: boolean) =>
+			!event.defaultPrevented &&
+			browserZoomKey(event, mac) !== undefined &&
+			!PREVIEW_OVERLAY_ACTIONS.some(def => matchesOverride(event, userBinding(bindings, def), mac))
+	)
 
 	useEffect(() => {
 		const host = hostRef.current
@@ -258,6 +272,15 @@ export function CanvasViewerShell<Status = never, Notice = never>({
 				event.preventDefault()
 			}
 
+			const mac = isMacPlatform()
+
+			if (zoomsContent(event, mac)) {
+				event.preventDefault()
+			} else if ((event.ctrlKey || event.metaKey || event.altKey) && !typedWithAltGraph(event, mac)) {
+				// A shortcut: the workers read the character alone.
+				return
+			}
+
 			queueInput({
 				type: "key",
 				phase,
@@ -270,13 +293,21 @@ export function CanvasViewerShell<Status = never, Notice = never>({
 			})
 		}
 
+		// Right-button drags are the workers' (a pan): no menu of the browser's over them, nor one of a menu trigger the
+		// preview is rendered in (a chat message's), which opens on a prevented event too.
+		const contextMenu = (event: MouseEvent) => {
+			event.preventDefault()
+			event.stopPropagation()
+		}
+
 		const listeners = [
 			["pointerdown", pointer("down")],
 			["pointermove", pointer("move")],
 			["pointerup", pointer("up")],
 			["pointercancel", pointer("cancel")],
 			["keydown", key("down")],
-			["keyup", key("up")]
+			["keyup", key("up")],
+			["contextmenu", contextMenu]
 		] as const
 
 		function bind(element: HTMLCanvasElement): void {
