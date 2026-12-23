@@ -803,12 +803,15 @@ export function createCloudFilesHelper(deps: CloudFilesHelperDeps): CloudFilesHe
 		}
 
 		// A replay that failed is tried again before the next request, which goes ahead either way: an unregister or a
-		// clearAuth must not wait on a register that keeps failing.
+		// clearAuth must not wait on a register that keeps failing. Cleared before it runs: a helper that goes away during a
+		// replay that resolves all the same (a setAuth unanswered) sets it again.
 		if (lost) {
+			lost = false
+
 			try {
 				await deps.replay(exchange)
-				lost = false
 			} catch (error) {
+				lost = true
 				warn(
 					`cloud-files: replay failed: ${error instanceof CloudFilesError ? error.code : errorCode(error)}; tried again next request`
 				)

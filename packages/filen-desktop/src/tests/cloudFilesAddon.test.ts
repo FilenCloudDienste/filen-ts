@@ -14,6 +14,7 @@ import {
 } from "../main/fileProvider/cloudFiles/addon.ts"
 import { CloudFilesError, cloudFilesErrorCode } from "../main/fileProvider/cloudFiles/errors.ts"
 import { spawnHelperProcess } from "../main/fileProvider/cloudFiles/helper.ts"
+import { CALL_TIMEOUT_MS } from "../main/native/rpc.ts"
 import { createFileProviderStore, type FileProviderSwitch } from "../main/fileProvider/store.ts"
 import { defaultResponder, defaultValue, FakeHelperProcess, type FakeRequest, type Responder, settle } from "./cloudFilesFakes.ts"
 import { memoryFile } from "./fileFakes.ts"
@@ -557,7 +558,83 @@ describe("createCloudFilesAddon", () => {
 		expect(cloudFilesErrorCode(error as CloudFilesError)).toBe(meaning)
 		expect(addon.registered()).toBeNull()
 		await expect(addon.identify(`${ROOT}\\a.txt`)).rejects.toMatchObject({ code: "notRegistered", kind: "local" })
-		expect(requests(procs)).toEqual(["listRoots", "register 42"])
+		// Nothing is left for the helper to do.
+		expect(requests(procs)).toEqual(["listRoots", "register 42", "shutdown"])
+		expect(addon.active()).toBe(false)
+	})
+
+	it("counts a register the helper never answers as a crash each time, never stopping that helper as an idle one", async () => {
+		vi.useFakeTimers(FAKE_TIMERS)
+
+		const { addon, procs } = setup({
+			responder: (request, proc) => (request.t === "register" ? { stall: true } : defaultResponder(request, proc))
+		})
+
+		for (let tries = 0; tries < 5; tries++) {
+			const refused = expect(addon.addDomain({ identifier: "io.filen.drive.42", displayName: "" })).rejects.toMatchObject({
+				code: "timeout",
+				kind: "local"
+			})
+
+			await settle()
+			await vi.advanceTimersByTimeAsync(CALL_TIMEOUT_MS)
+			await refused
+			await settle()
+		}
+
+		expect(requests(procs)).toEqual(Array.from({ length: 5 }, () => ["listRoots", "register 42"]).flat())
+		// The crash loop: no helper is started again.
+		await expect(addon.listDomains()).rejects.toMatchObject({ code: "helperUnavailable" })
+		expect(procs).toHaveLength(5)
+	})
+
+	// supervisor.rs answers a request that panicked `internal`, then stops by itself with 1.
+	it("counts a helper that panics on each listing as a crash each time, never stopping it as an idle one", async () => {
+		const { addon, procs } = setup({
+			responder: (request, proc) => {
+				if (request.t !== "listRoots") {
+					return defaultResponder(request, proc)
+				}
+
+				setImmediate(() => {
+					proc.exit(1)
+				})
+
+				return { error: { code: "internal", message: "the request failed inside the helper, which stops" } }
+			}
+		})
+
+		for (let tries = 0; tries < 5; tries++) {
+			await expect(addon.listDomains()).rejects.toMatchObject({ code: "internal", kind: "reply" })
+			await settle()
+		}
+
+		expect(requests(procs)).toEqual(Array.from({ length: 5 }, () => "listRoots"))
+		// The crash loop: no helper is started again.
+		await expect(addon.listDomains()).rejects.toMatchObject({ code: "helperUnavailable" })
+		expect(procs).toHaveLength(5)
+	})
+
+	it("stops a helper started to list the roots when nothing is registered or held", async () => {
+		const { addon, procs } = setup({ responder: withRoots("42") })
+
+		await expect(addon.listDomains()).resolves.toHaveLength(1)
+		expect(requests(procs)).toEqual(["listRoots", "shutdown"])
+		expect(addon.active()).toBe(false)
+	})
+
+	it("keeps the helper a listing found holding a root", async () => {
+		const { addon, procs } = setup({
+			responder: (request, proc) =>
+				request.t === "listRoots"
+					? { value: { roots: [{ userId: "42", root: ROOT, registered: true, serving: true, held: true }] } }
+					: defaultResponder(request, proc)
+		})
+
+		// Served, but only for its uploads.
+		await expect(addon.listDomains()).resolves.toEqual([{ identifier: "io.filen.drive.42", displayName: ROOT, userEnabled: true }])
+		expect(requests(procs)).toEqual(["listRoots"])
+		expect(addon.active()).toBe(true)
 	})
 
 	// The codes supervisor.rs `set_auth` and the sign-in it waits for refuse with, and what each means to the user.
@@ -605,7 +682,7 @@ describe("createCloudFilesAddon", () => {
 		expect(procs).toHaveLength(2)
 	})
 
-	it("lists registered roots as switched on", async () => {
+	it("lists registered roots as switched on, and the one the helper serves as serving", async () => {
 		const { addon } = setup({
 			responder: (request, proc) =>
 				request.t === "listRoots"
@@ -613,6 +690,7 @@ describe("createCloudFilesAddon", () => {
 							value: {
 								roots: [
 									{ userId: "42", root: ROOT, registered: true, serving: true },
+									{ userId: "43", root: "E:\\Filen", registered: true, serving: false },
 									{ userId: "7", root: "D:\\Filen", registered: false, serving: false }
 								]
 							}
@@ -620,7 +698,16 @@ describe("createCloudFilesAddon", () => {
 					: defaultResponder(request, proc)
 		})
 
-		await expect(addon.listDomains()).resolves.toEqual([{ identifier: "io.filen.drive.42", displayName: ROOT, userEnabled: true }])
+		// Not before a register in this run succeeded for it.
+		await expect(addon.listDomains()).resolves.toMatchObject([
+			expect.not.objectContaining({ serving: true }),
+			expect.not.objectContaining({ serving: true })
+		])
+		await addon.addDomain({ identifier: "io.filen.drive.42", displayName: "" })
+		await expect(addon.listDomains()).resolves.toEqual([
+			{ identifier: "io.filen.drive.42", displayName: ROOT, userEnabled: true, serving: true },
+			{ identifier: "io.filen.drive.43", displayName: "E:\\Filen", userEnabled: true }
+		])
 	})
 
 	it("answers pending uploads from the helper's state, never below its last event, else 0", async () => {
@@ -852,6 +939,27 @@ describe("createCloudFilesAddon", () => {
 		expect(procs[1]?.requests[1]).toMatchObject({ json: '{"marker":1}' })
 	})
 
+	it("replays again on the helper after one that exited during the replay's setAuth", async () => {
+		const { addon, procs } = setup({
+			responder: (request, proc) => (request.t === "setAuth" && proc === procs[1] ? { exit: 1 } : defaultResponder(request, proc))
+		})
+
+		vi.useFakeTimers(FAKE_TIMERS)
+		await addon.addDomain({ identifier: "io.filen.drive.42", displayName: "" })
+		await addon.pushAuth({ identifier: "io.filen.drive.42", json: "{}" })
+		procs[0]?.exit(1)
+		await settle()
+
+		// The backoff's first two delays.
+		for (const delay of [1000, 2000]) {
+			await vi.advanceTimersByTimeAsync(delay)
+			await settle()
+		}
+
+		expect(procs).toHaveLength(3)
+		expect(requests(procs.slice(1))).toEqual(["register 42", "setAuth 42", "register 42", "setAuth 42"])
+	})
+
 	it("names File Explorer's commands again in a restarted helper's replay", async () => {
 		let crashed = false
 		const commands = { appPath: ICON.path, menu: "Filen", versions: "Versionen" }
@@ -1066,7 +1174,9 @@ describe("createCloudFilesAddon over real pipes", () => {
 
 		await addon.addDomain({ identifier: "io.filen.drive.42", displayName: "" })
 		await addon.pushAuth({ identifier: "io.filen.drive.42", json: "{}" })
-		await expect(addon.listDomains()).resolves.toEqual([{ identifier: "io.filen.drive.42", displayName: ROOT, userEnabled: true }])
+		await expect(addon.listDomains()).resolves.toEqual([
+			{ identifier: "io.filen.drive.42", displayName: ROOT, userEnabled: true, serving: true }
+		])
 		await expect(addon.pendingUploads()).resolves.toBe(2)
 		await addon.removeDomain({ identifier: "io.filen.drive.42" })
 		await addon.clearAuth({ identifier: "io.filen.drive.42" })
@@ -1138,7 +1248,7 @@ describe("createCloudFilesAddon over real pipes", () => {
 	it("stops a helper by the end of its input", async () => {
 		const { addon, warns } = setup({ real: true, command: () => ({ file: node, args: [FAKE_HELPER] }) })
 
-		await addon.listDomains()
+		await addon.addDomain({ identifier: "io.filen.drive.42", displayName: "" })
 		expect(addon.active()).toBe(true)
 		await addon.stop()
 		expect(addon.active()).toBe(false)

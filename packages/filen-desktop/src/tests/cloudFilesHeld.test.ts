@@ -51,6 +51,8 @@ function run(
 	}
 	const state = { session: options.session ?? ({ status: "present", blob: blob(7n) } as SessionRead), pin: options.pin ?? false }
 	const told = { held: 0 }
+	// The helper exits instead of answering the next request of each kind named here.
+	const exitOn = new Set<string>()
 	const warnings: string[] = []
 	const kept: { count: number; path: string }[] = []
 	const log = { info: () => undefined, warn: (message: string) => warnings.push(message) }
@@ -58,7 +60,9 @@ function run(
 		helper: {
 			command: () => ({ file: "filen-cloud-files.exe", args: [] }),
 			spawn: () => {
-				const proc = new FakeHelperProcess(model.responder)
+				const proc = new FakeHelperProcess((request, process) =>
+					exitOn.delete(request.t) ? { exit: 1 } : model.responder(request, process)
+				)
 
 				model.start(proc)
 				procs.push(proc)
@@ -120,7 +124,7 @@ function run(
 		await service.launch()
 	}
 
-	return { cloud, service, procs, files, fileFor, state, told, warnings, kept, launch }
+	return { cloud, service, procs, files, fileFor, state, told, exitOn, warnings, kept, launch }
 }
 
 // Every request each helper process got, as `<t> <userId>` and ` hold` when it asked to hold.
@@ -461,6 +465,96 @@ describe("a Cloud Files root held by the helper", () => {
 		expect(app.cloud.heldRoots()).toEqual([])
 		await expect(app.service.state()).resolves.toMatchObject({ held: true })
 		await expect(app.service.state()).resolves.not.toHaveProperty("rootHeld")
+	})
+})
+
+describe("a Cloud Files root served again after a failure", () => {
+	it("drops a listing's failure once the restarted helper serves the root", async () => {
+		vi.useFakeTimers(FAKE_TIMERS)
+
+		const model = new HeldHelperModel()
+		const app = run(model)
+
+		await app.service.enable()
+		app.exitOn.add("listRoots")
+		await expect(app.service.state()).resolves.toMatchObject({ userEnabled: null, failure: "helperUnavailable" })
+
+		await settle()
+		await vi.advanceTimersByTimeAsync(1000)
+		await settle()
+		expect(app.procs).toHaveLength(2)
+		expect(model.phase).toEqual({ userId: "7", serving: true })
+		await expect(app.service.state()).resolves.toEqual({
+			supported: true,
+			enabled: true,
+			lockBlocked: false,
+			userEnabled: true,
+			translocated: false
+		})
+	})
+
+	it("drops a launch's failed session push once the restarted helper's replay serves the root", async () => {
+		vi.useFakeTimers(FAKE_TIMERS)
+
+		const model = new HeldHelperModel()
+		const app = run(model)
+
+		app.exitOn.add("setAuth")
+		await app.fileFor("7").write(ON)
+		await app.launch()
+		await settle()
+		await vi.advanceTimersByTimeAsync(1000)
+		await settle()
+
+		expect(requests(app.procs)).toEqual(["listRoots", "register 7", "setAuth 7", "register 7", "setAuth 7"])
+		await expect(app.service.state()).resolves.toMatchObject({ enabled: true, userEnabled: true })
+		await expect(app.service.state()).resolves.not.toHaveProperty("failure")
+	})
+
+	it("keeps the failure while the root is registered but its session does not sign in", async () => {
+		const model = new HeldHelperModel()
+		const app = run(model)
+
+		model.signInFails = true
+		await expect(app.service.enable()).resolves.toEqual({ ok: false, error: { code: "signInFailed" } })
+		await expect(app.service.state()).resolves.toMatchObject({ enabled: true, userEnabled: true, failure: "signInFailed" })
+		await expect(app.service.state()).resolves.toMatchObject({ failure: "signInFailed" })
+	})
+
+	it("neither stops a helper serving a root only since a refused disable, nor drops the launch's failed register for it", async () => {
+		const model = new HeldHelperModel()
+
+		// An earlier run registered it, its session still sealed.
+		model.roots.set("7", { held: false, sealed: true })
+		model.unfetchable.add("7")
+
+		const app = run(model)
+
+		app.exitOn.add("register")
+		await app.fileFor("7").write(ON)
+		await app.launch()
+		await settle()
+		await expect(app.service.state()).resolves.toMatchObject({ enabled: true, failure: "helperUnavailable" })
+
+		// Served to fetch what the unregister needs, and still served once it is refused.
+		await expect(app.service.disable()).resolves.toEqual({ ok: false, error: { code: "unsyncedChanges" } })
+		expect(model.phase).toEqual({ userId: "7", serving: true })
+
+		const proc = app.procs.at(-1)
+
+		// Nothing registers it again on another helper, so the failure stands.
+		for (let reads = 0; reads < 2; reads++) {
+			await expect(app.service.state()).resolves.toMatchObject({ enabled: true, failure: "helperUnavailable" })
+		}
+
+		expect(proc?.requests.map(request => request.t)).toEqual(["unregister", "listRoots", "listRoots"])
+		expect(app.cloud.active()).toBe(true)
+
+		// Switched off for good once its changes could be fetched, the helper has nothing left to do.
+		model.unfetchable.delete("7")
+		await expect(app.service.disable()).resolves.toMatchObject({ ok: true })
+		await app.service.state()
+		expect(app.cloud.active()).toBe(false)
 	})
 })
 

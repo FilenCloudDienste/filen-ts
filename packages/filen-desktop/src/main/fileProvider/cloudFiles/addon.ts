@@ -229,6 +229,9 @@ export function createCloudFilesAddon(deps: CloudFilesAddonDeps): CloudFilesAddo
 	const unsettled = new Map<string, unknown>()
 	// The roots the helper holds, by user, as it last said.
 	const held = new Set<string>()
+	// The user whose root the helper serves, as its last listing said. It may be neither registered in this run nor held:
+	// an unregister serves a root to fetch what it needs, and serves on once it is refused.
+	let served: string | null = null
 	// What the next notice tells, and when the last one went.
 	let notice: CloudFilesNotice = { conflicts: 0, kept: 0 }
 	let noticeTimer: NodeJS.Timeout | undefined
@@ -319,6 +322,12 @@ export function createCloudFilesAddon(deps: CloudFilesAddonDeps): CloudFilesAddo
 			held.add(userId)
 		} else {
 			held.delete(userId)
+		}
+	}
+
+	function noLongerServed(userId: string): void {
+		if (served === userId) {
+			served = null
 		}
 	}
 
@@ -423,9 +432,10 @@ export function createCloudFilesAddon(deps: CloudFilesAddonDeps): CloudFilesAddo
 	}
 
 	// What the roots listed kept and the helper could not report otherwise (a register it refuses carries none), and
-	// which of them it holds: a listing names every root, so it replaces what was known.
+	// which of them it holds and serves: a listing names every root, so it replaces what was known.
 	function listed(roots: CloudFilesRootEntry[]): void {
 		held.clear()
+		served = roots.find(entry => entry.serving)?.userId ?? null
 
 		for (const entry of roots) {
 			keptEarlier(entry.keptEarlier)
@@ -485,6 +495,7 @@ export function createCloudFilesAddon(deps: CloudFilesAddonDeps): CloudFilesAddo
 
 		unsettled.delete(userId)
 		held.delete(userId)
+		noLongerServed(userId)
 
 		info(
 			`cloud-files: unregistered ${userId}: ${report.unregistered ? "done" : "nothing registered"}, ${report.deletedHydrated} downloaded files deleted${report.dataDeleted ? "" : ", data left"}${report.keyDeleted ? "" : ", key left"}`
@@ -514,17 +525,41 @@ export function createCloudFilesAddon(deps: CloudFilesAddonDeps): CloudFilesAddo
 		return removed
 	}
 
-	// Stops a helper nothing needs any more: none registered in this run, and none held, which uploads while it runs.
+	// Stops a helper nothing needs any more: no root registered in this run, and none held or served, which uploads while
+	// it runs.
 	async function idleWhenUnused(): Promise<void> {
-		if (registered === null && held.size === 0 && helper.running()) {
+		if (registered === null && held.size === 0 && served === null && helper.running()) {
 			await helper.idle()
 		}
+	}
+
+	// `operation` in the queue, then stops a helper it left with nothing to do. Not after one that went away, was killed
+	// for not answering in time or answered `internal` (a request that panicked, after which it stops by itself): its exit
+	// is to count as a crash.
+	function serialThenIdle<T>(operation: () => Promise<T>): Promise<T> {
+		return serial(async () => {
+			let value: T
+
+			try {
+				value = await operation()
+			} catch (error) {
+				if (error instanceof CloudFilesError && error.kind === "reply" && error.code !== "internal") {
+					await idleWhenUnused()
+				}
+
+				throw error
+			}
+
+			await idleWhenUnused()
+
+			return value
+		})
 	}
 
 	return {
 		teardownOrder: "removeDomainFirst",
 		addDomain: ({ identifier }) =>
-			serial(async () => {
+			serialThenIdle(async () => {
 				const userId = userOf(identifier)
 
 				if (await deps.rootConflict(userId)) {
@@ -581,7 +616,7 @@ export function createCloudFilesAddon(deps: CloudFilesAddonDeps): CloudFilesAddo
 				}
 			}),
 		listDomains: () =>
-			serial(async (): Promise<FileProviderDomain[]> => {
+			serialThenIdle(async (): Promise<FileProviderDomain[]> => {
 				const { roots } = await helper.call({ t: "listRoots" })
 
 				listed(roots)
@@ -589,7 +624,13 @@ export function createCloudFilesAddon(deps: CloudFilesAddonDeps): CloudFilesAddo
 				// Windows has no switch of its own for a root: a registered one is on.
 				return roots
 					.filter(entry => entry.registered)
-					.map(entry => ({ identifier: domainIdentifier(entry.userId), displayName: entry.root, userEnabled: true }))
+					.map(entry => ({
+						identifier: domainIdentifier(entry.userId),
+						displayName: entry.root,
+						userEnabled: true,
+						// Not one only a refused unregister serves: the next helper would not get it back.
+						...(entry.serving && entry.held !== true && entry.userId === registered ? { serving: true } : {})
+					}))
 			}),
 		pushAuth: ({ identifier, json }) =>
 			serial(async () => {
@@ -613,6 +654,7 @@ export function createCloudFilesAddon(deps: CloudFilesAddonDeps): CloudFilesAddo
 
 				const value = await helper.call({ t: "clearAuth", userId })
 
+				noLongerServed(userId)
 				info(`cloud-files: session ${value.cleared ? "cleared" : "was not there"}`)
 				await idleWhenUnused()
 			}),
@@ -741,6 +783,7 @@ export function createCloudFilesAddon(deps: CloudFilesAddonDeps): CloudFilesAddo
 
 				held.delete(userId)
 				unsettled.delete(userId)
+				noLongerServed(userId)
 
 				if (registered === userId) {
 					registered = null

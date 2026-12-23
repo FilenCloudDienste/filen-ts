@@ -8,6 +8,9 @@ export interface FileProviderDomain {
 	displayName: string
 	// false while the user has the domain switched off in System Settings.
 	userEnabled: boolean
+	// Windows: the helper serves the root, which a register in this run succeeded for, and does not hold it (removeDomain's
+	// `hold`). Present (true) only then.
+	serving?: true
 }
 
 export interface FileProviderAddon {

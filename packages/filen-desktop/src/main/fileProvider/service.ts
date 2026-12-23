@@ -251,7 +251,8 @@ export function createFileProviderService(deps: FileProviderDeps): FileProviderS
 	// another user is a sign-in.
 	let sessionUser: string | null = null
 	// Windows: why the switched-on user's root is not served, as the last register or listing in this run failed; null
-	// once a register went or it was switched off.
+	// once a register went, a listing finds the root served (the addon registers it again on a restarted helper by itself)
+	// or it was switched off.
 	let lastFailure: DesktopFileProviderErrorCode | null = null
 
 	function addon(): FileProviderAddon {
@@ -328,7 +329,7 @@ export function createFileProviderService(deps: FileProviderDeps): FileProviderS
 		return enabled && lastFailure !== null && lastFailure !== "elevated" ? { failure: lastFailure } : {}
 	}
 
-	// Windows: a register or a listing failed, which the state tells until a register goes.
+	// Windows: a register or a listing failed, which the state tells until the root is served.
 	function noteFailure(error: unknown): void {
 		if (deps.windows !== undefined) {
 			lastFailure = fileProviderErrorCode(error)
@@ -808,7 +809,14 @@ export function createFileProviderService(deps: FileProviderDeps): FileProviderS
 			}
 		}
 
-		const userEnabled = domains.find(entry => entry.identifier === identifier)?.userEnabled ?? null
+		const domain = domains.find(entry => entry.identifier === identifier)
+		const userEnabled = domain?.userEnabled ?? null
+
+		// Never for one only registered, which a refused register or session leaves unserved, nor for one no register in
+		// this run succeeded for.
+		if (domain?.serving === true) {
+			lastFailure = null
+		}
 
 		// Windows: `unbranded`, present while the registered root shows without File Explorer's entries.
 		return {
