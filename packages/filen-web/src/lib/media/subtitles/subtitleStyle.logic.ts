@@ -81,7 +81,7 @@ const EDGE_VALUES: Readonly<Record<SubtitleEdge, string>> = {
 }
 
 export interface SubtitleCss {
-	// Multiplier of the overlay's base size (a share of the picture height).
+	// Multiplier of the overlay's base size (subtitleFontSize).
 	scale: number
 	fontFamily: string
 	color: string
@@ -102,6 +102,12 @@ export function subtitleCss(style: SubtitleStyle): SubtitleCss {
 		textShadow: EDGE_VALUES[normalized.edge],
 		bottom: SUBTITLE_POSITIONS[normalized.position] ?? 6
 	}
+}
+
+// The font size inside the overlay's size container, which can be far taller than the picture in it (a wide picture
+// on an upright phone): a share of the height, capped by a share of the width once the box is narrower than 6:5.
+export function subtitleFontSize(scale: number): string {
+	return `max(14px, calc(${String(scale)} * min(3.6cqh, 3cqw)))`
 }
 
 export type SubtitleRegionKey = "bottom" | "middle" | "top"

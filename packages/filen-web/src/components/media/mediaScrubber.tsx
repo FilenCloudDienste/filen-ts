@@ -105,7 +105,16 @@ export function MediaScrubber({
 		}
 
 		if (commit) {
-			onSeek(timeAt(event))
+			const seconds = timeAt(event)
+
+			onSeek(seconds)
+
+			// No hover was tracked under the capture: a mouse still hovers where it let go.
+			if (event.pointerType === "mouse" && tooltip !== false) {
+				setHoverTime(seconds)
+			}
+		} else {
+			setHoverTime(null)
 		}
 
 		setDragTime(null)

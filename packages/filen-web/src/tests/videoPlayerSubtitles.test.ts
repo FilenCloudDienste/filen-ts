@@ -7,6 +7,7 @@ import {
 	formatSubtitleDelay,
 	normalizeSubtitleStyle,
 	subtitleCss,
+	subtitleFontSize,
 	subtitleRegionsAt,
 	subtitleRegionsKey
 } from "@/lib/media/subtitles/subtitleStyle.logic"
@@ -143,6 +144,10 @@ describe("subtitle style", () => {
 			color: "#fde047",
 			background: "rgb(0 0 0 / 0.9)"
 		})
+	})
+
+	it("sizes the text by the box's height, capped by its width", () => {
+		expect(subtitleFontSize(1.36)).toBe("max(14px, calc(1.36 * min(3.6cqh, 3cqw)))")
 	})
 
 	it("clamps and formats the delay in 0.1 s steps up to ±30 s", () => {

@@ -617,7 +617,7 @@ export const videos = {
 	/** Subtitle delay panel — show subtitles later */
 	subtitleDelayLater: "Later",
 	/** Subtitle delay panel — hint */
-	subtitleDelayHint: "Saved for this video. G and H adjust it while playing.",
+	subtitleDelayHint: "Saved for this video.",
 	/** Subtitle delay panel — back to no delay */
 	subtitleDelayReset: "Reset",
 	/** Player notice after G or H; {{delay}} like "+0.3 s" */

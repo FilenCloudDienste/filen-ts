@@ -22,7 +22,11 @@ function fakeVideo(currentTime: number): HTMLVideoElement {
 	return video
 }
 
-function renderScrubber(currentTime: number, onSeekBy: (seconds: number) => void = () => undefined): HTMLInputElement {
+function renderScrubber(
+	currentTime: number,
+	onSeekBy: (seconds: number) => void = () => undefined,
+	onSeek: (seconds: number) => void = () => undefined
+): HTMLInputElement {
 	render(
 		<VideoScrubber
 			video={fakeVideo(currentTime)}
@@ -31,7 +35,7 @@ function renderScrubber(currentTime: number, onSeekBy: (seconds: number) => void
 			pendingTarget={null}
 			remainingMode={false}
 			label="Seek"
-			onSeek={() => undefined}
+			onSeek={onSeek}
 			onSeekBy={onSeekBy}
 			onChapter={() => undefined}
 			onScrub={() => undefined}
@@ -89,5 +93,48 @@ describe("VideoScrubber", () => {
 		fireEvent.pointerMove(rail, { clientX: 300, pointerType: "mouse", pointerId: 1 })
 
 		expect(screen.getByText("· Chapter 2")).toBeTruthy()
+	})
+
+	describe("the bubble after a drag", () => {
+		function drag(pointerType: string, end: "pointerUp" | "pointerCancel"): { bubble: string | null; seeks: number[] } {
+			const onSeek = vi.fn<(seconds: number) => void>()
+			const rail = renderScrubber(0, () => undefined, onSeek).parentElement
+
+			if (rail === null) {
+				throw new Error("no rail")
+			}
+
+			let captured = false
+
+			rail.getBoundingClientRect = () => DOMRect.fromRect({ x: 0, y: 0, width: 600, height: 24 })
+			rail.setPointerCapture = () => {
+				captured = true
+			}
+			rail.hasPointerCapture = () => captured
+			fireEvent.pointerMove(rail, { clientX: 60, pointerType, pointerId: 1 })
+			fireEvent.pointerDown(rail, { clientX: 60, pointerType, pointerId: 1, button: 0 })
+			fireEvent.pointerMove(rail, { clientX: 480, pointerType, pointerId: 1 })
+			expect(rail.lastElementChild?.textContent).toContain("8:00")
+			fireEvent[end](rail, { clientX: 480, pointerType, pointerId: 1, button: 0 })
+
+			const last = rail.lastElementChild?.textContent ?? ""
+
+			return { bubble: last === "" ? null : last, seeks: onSeek.mock.calls.map(([seconds]) => seconds) }
+		}
+
+		it("stays where a mouse released", () => {
+			const { bubble, seeks } = drag("mouse", "pointerUp")
+
+			expect(bubble).toContain("8:00")
+			expect(seeks).toEqual([480])
+		})
+
+		it("goes away when the drag is cancelled", () => {
+			expect(drag("mouse", "pointerCancel")).toEqual({ bubble: null, seeks: [] })
+		})
+
+		it("goes away when a finger lifts", () => {
+			expect(drag("touch", "pointerUp")).toEqual({ bubble: null, seeks: [480] })
+		})
 	})
 })

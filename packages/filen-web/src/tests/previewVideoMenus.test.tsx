@@ -224,3 +224,46 @@ describe("the scrubber's chapter names", () => {
 		expect(screen.getByRole("slider").getAttribute("aria-valuetext")).toBe("11:40 of 20:00, Chapter 2")
 	})
 })
+
+describe("the scrubber's time tip after a drag", () => {
+	function drag(pointerType: string, end: "pointerUp" | "pointerCancel", tooltip?: boolean): string | null {
+		const { container } = render(
+			createElement(MediaScrubber, { value: 0, duration: 100, label: "Seek", onSeek: () => undefined, tooltip })
+		)
+		const rail = container.firstElementChild
+
+		if (!(rail instanceof HTMLElement)) {
+			throw new Error("no rail")
+		}
+
+		let captured = false
+
+		rail.getBoundingClientRect = () => DOMRect.fromRect({ x: 0, y: 0, width: 1000, height: 20 })
+		// jsdom has no pointer capture.
+		rail.setPointerCapture = () => {
+			captured = true
+		}
+		rail.hasPointerCapture = () => captured
+		fireEvent.pointerMove(rail, { clientX: 100, pointerType, pointerId: 1 })
+		fireEvent.pointerDown(rail, { clientX: 100, pointerType, pointerId: 1, button: 0 })
+		fireEvent.pointerMove(rail, { clientX: 800, pointerType, pointerId: 1 })
+		fireEvent[end](rail, { clientX: 800, pointerType, pointerId: 1, button: 0 })
+
+		const text = rail.textContent
+
+		return text === "" ? null : text
+	}
+
+	it("stays where a mouse released", () => {
+		expect(drag("mouse", "pointerUp")).toBe("1:20")
+	})
+
+	it("goes away when the drag is cancelled", () => {
+		expect(drag("mouse", "pointerCancel")).toBeNull()
+	})
+
+	it("goes away when a finger lifts, and never shows without a tip", () => {
+		expect(drag("touch", "pointerUp")).toBeNull()
+		expect(drag("mouse", "pointerUp", false)).toBeNull()
+	})
+})

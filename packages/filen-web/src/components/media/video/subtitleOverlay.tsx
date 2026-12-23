@@ -5,6 +5,7 @@ import { SubtitleTrackPool } from "@/lib/media/subtitles/subtitleTracks"
 import {
 	cueSegments,
 	subtitleCss,
+	subtitleFontSize,
 	subtitleRegionsAt,
 	subtitleRegionsKey,
 	type SubtitleRegion
@@ -199,7 +200,7 @@ export function SubtitleOverlay({
 					)}
 					style={{
 						fontFamily: css.fontFamily,
-						fontSize: `max(14px, calc(${String(css.scale)} * 3.6cqh))`,
+						fontSize: subtitleFontSize(css.scale),
 						lineHeight: 1.25
 					}}
 				>
