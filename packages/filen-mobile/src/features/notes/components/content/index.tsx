@@ -13,6 +13,7 @@ import { AnimatedView } from "@/components/ui/animated"
 import { ActivityIndicator, Platform } from "react-native"
 import { useResolveClassNames } from "@/hooks/useResolveClassNames"
 import TextEditor from "@/components/textEditor"
+import useRendererRemount from "@/components/textEditor/useRendererRemount"
 import { useStringifiedClient } from "@/lib/auth"
 import useNotesInflightStore, {
 	type InflightContent,
@@ -21,7 +22,7 @@ import useNotesInflightStore, {
 import useNotesOfflineStore from "@/features/notes/store/useNotesOffline.store"
 import useTextEditorStore from "@/stores/useTextEditor.store"
 import { useShallow } from "zustand/shallow"
-import { useEffect, useCallback, useRef } from "react"
+import { useEffect, useCallback, useRef, useState } from "react"
 import { run, conflictCopyStamp, hashNoteContent, buildInflightEntries, hasNoteWriteAccess, newestEntry } from "@filen/shared"
 import events from "@/lib/events"
 import alerts from "@/lib/alerts"
@@ -168,6 +169,12 @@ function latestLocalNoteContent(noteUuid: string): string | undefined {
 	return newestEntry(getInflightContentForNote(noteUuid))?.content ?? (typeof cached === "string" ? cached : undefined)
 }
 
+// The editor's seed. `_generation` is only an input, so a remounted editor is never given the seed memoized for
+// the one before it.
+function noteEditorSeed(noteUuid: string, _generation: number): string | null {
+	return latestLocalNoteContent(noteUuid) ?? null
+}
+
 // Whether `cloud` differs from what this device last knew the note to hold: its unsynced edits' base, else
 // the content cache (the last push or read).
 export function movedPastBase(noteUuid: string, cloud: string): boolean {
@@ -192,6 +199,8 @@ const Content = ({ note, history }: { note: Note; history?: NoteHistory | null }
 	const isOnline = useIsOnline()
 	const hasInflightContent = useNoteHasInflight(note.uuid)
 	const [hideCompleted] = useChecklistHideCompleted(note.uuid)
+	const { generation: editorGeneration, remount: remountEditor, retry: retryEditor } = useRendererRemount()
+	const [editorFailed, setEditorFailed] = useState<boolean>(false)
 
 	// Gate the query on three conditions to make editing race-free:
 	//
@@ -230,8 +239,9 @@ const Content = ({ note, history }: { note: Note; history?: NoteHistory | null }
 	// after mount — mirroring the inflight store's latest content back into this prop
 	// created an echo loop (keystroke → store write → prop change → Checklist re-hydration
 	// / DOM prop churn → focus + cursor loss on every keystroke). So the seed recomputes
-	// ONLY on a real reseed event: a different note or a completed fetch (dataUpdatedAt —
-	// the same signal that drives the TextEditor remount key). Sources are read
+	// ONLY on a real reseed event: a different note, a completed fetch (dataUpdatedAt —
+	// the same signal that drives the TextEditor remount key) or a dead WebView renderer
+	// (editorGeneration, the other half of that key). Sources are read
 	// NON-reactively inside, freshest first: unsynced inflight
 	// edit wins (cold open with a restored queue must never paint stale pre-edit content)
 	// → per-note content cache (kept truthful by sync's post-push write, so a reseed after
@@ -241,7 +251,7 @@ const Content = ({ note, history }: { note: Note; history?: NoteHistory | null }
 	// / contentUnavailable below) rather than an editable empty editor whose first keystroke or
 	// checklist tap could push empty over the real note. (The pre-refactor "persisted list copy"
 	// fallback is gone — the notes list query is metadata-only and carries no content.)
-	const editorSeed = history ? history.content : (latestLocalNoteContent(note.uuid) ?? null)
+	const editorSeed = history ? history.content : noteEditorSeed(note.uuid, editorGeneration)
 
 	const initialValue = editorSeed
 
@@ -634,6 +644,27 @@ const Content = ({ note, history }: { note: Note; history?: NoteHistory | null }
 		)
 	}
 
+	// The WebView renderer keeps dying on this note. Its queued edits stay in the inflight store and sync on;
+	// trying again mounts a new editor on the newest of them.
+	if (editorFailed && note.noteType !== NoteType.Checklist) {
+		return (
+			<ListEmpty
+				icon="alert-circle-outline"
+				title={t("error_generic")}
+				action={
+					<Button
+						onPress={() => {
+							setEditorFailed(false)
+							retryEditor()
+						}}
+					>
+						{t("try_again")}
+					</Button>
+				}
+			/>
+		)
+	}
+
 	// Fix B: offline with unavailable content — the per-note query is disabled offline so it can
 	// never resolve, and an editable empty editor here would let a keystroke (or a single ungated
 	// checklist tap) push empty over the real note on the next sync. Render a read-only surface
@@ -678,7 +709,15 @@ const Content = ({ note, history }: { note: Note; history?: NoteHistory | null }
 					// (no inflight in the way), which is the intended fresh-content reseed —
 					// and `initialValue` now seeds from inflight first, so even that reseed
 					// can never repaint stale pre-edit content over in-progress work.
-					key={history ? undefined : noteContentQuery.dataUpdatedAt}
+					// The generation remounts it once its WebView renderer died: reloading that
+					// page instead would bring back the seed of this mount, and the next key
+					// would push it over every edit made since.
+					key={`${history ? "history" : noteContentQuery.dataUpdatedAt}:${editorGeneration}`}
+					onRendererDied={() => {
+						if (!remountEditor()) {
+							setEditorFailed(true)
+						}
+					}}
 					initialValue={initialValue ?? ""}
 					onValueChange={onValueChange}
 					readOnly={!hasWriteAccess}

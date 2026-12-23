@@ -43,6 +43,10 @@ export const drivePreview = {
 	// ── Text / code preview (previewText.tsx) ──────────────────────────────────
 	/** Error state body shown when a text file is larger than the editor will open */
 	text_file_too_large: "This file is too large to preview",
+	/** Error toast shown when saving a text file whose encoding (e.g. Windows-1252) can't store a typed character. {{char}} is the character, {{line}} its line number; the file is not saved and the edits stay in the editor */
+	text_file_character_not_supported: "This file's text encoding can't store “{{char}}” (line {{line}}). Remove it and save again.",
+	/** Shown instead of the text editor when the system stopped it before the unsaved edits were saved */
+	text_file_edits_lost: "The editor stopped unexpectedly and your unsaved changes were lost. Open the file again to continue.",
 
 	// ── Word document preview (previewDocx.tsx) ────────────────────────────────
 	/** Error state body shown when a Word document is larger than the viewer will open */

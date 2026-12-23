@@ -1,5 +1,5 @@
 import { createRequire } from "node:module"
-import { fileURLToPath } from "node:url"
+import path from "node:path"
 
 // Compiles a source file the way Metro does, collecting the React Compiler's events. The compiler silently skips what
 // it can't compile (babel-preset-expo runs it with panicThreshold "none"), so a lost memoization shows only here.
@@ -28,7 +28,7 @@ export const requireFromBabelPreset = createRequire(babelPresetExpo)
 export function compileWithReactCompiler(file: string): { events: CompilerEvent[]; code: string } {
 	const events: CompilerEvent[] = []
 
-	const result = babel.transformFileSync(fileURLToPath(new URL(`../${file}`, import.meta.url)), {
+	const result = babel.transformFileSync(path.resolve(import.meta.dirname, "..", file), {
 		babelrc: false,
 		configFile: false,
 		presets: [

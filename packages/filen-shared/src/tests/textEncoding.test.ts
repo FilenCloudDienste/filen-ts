@@ -3,10 +3,12 @@ import {
 	decodeTextBytes,
 	decodeUnicodeText,
 	decodeUtf32,
+	detectLineEnding,
 	editableAsIs,
 	encodeTextBytes,
 	ENCODING_FAMILIES,
 	isMultiByteLegacy,
+	lineBreak,
 	looksLikeText,
 	readBom,
 	textEncodingLabel,
@@ -397,5 +399,19 @@ describe("byte-level helpers for ranged readers", () => {
 	it("names the multi-byte legacy encodings", () => {
 		expect(["shift_jis", "euc-jp", "euc-kr", "big5", "gb18030", "gbk"].every(isMultiByteLegacy)).toBe(true)
 		expect(["utf-8", "windows-1251", "iso-8859-2"].some(isMultiByteLegacy)).toBe(false)
+	})
+})
+
+describe("line endings", () => {
+	it("finds the ending most lines use, LF when there is none or a tie", () => {
+		expect(detectLineEnding("a\r\nb\r\nc\nd")).toBe("crlf")
+		expect(detectLineEnding("a\nb\nc\r\nd")).toBe("lf")
+		expect(detectLineEnding("a\rb\rc")).toBe("cr")
+		expect(detectLineEnding("a\r\nb\nc")).toBe("lf")
+		expect(detectLineEnding("one line")).toBe("lf")
+	})
+
+	it("names the characters of each ending", () => {
+		expect([lineBreak("lf"), lineBreak("crlf"), lineBreak("cr")]).toEqual(["\n", "\r\n", "\r"])
 	})
 })

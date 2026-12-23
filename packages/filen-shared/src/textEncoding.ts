@@ -669,6 +669,44 @@ export function encodeTextBytes(text: string, encoding: string): EncodedText {
 	return { bytes }
 }
 
+export type LineEnding = "lf" | "crlf" | "cr"
+
+// Enough of a file to tell its line ending; the rest is not scanned.
+const LINE_ENDING_PROBE = 1 << 20
+
+// The most used ending in the probe; a file with none (one line) is LF.
+export function detectLineEnding(text: string): LineEnding {
+	let lf = 0
+	let crlf = 0
+	let cr = 0
+	const end = Math.min(text.length, LINE_ENDING_PROBE)
+
+	for (let index = 0; index < end; index++) {
+		const code = text.charCodeAt(index)
+
+		if (code === 13) {
+			if (text.charCodeAt(index + 1) === 10) {
+				crlf++
+				index++
+			} else {
+				cr++
+			}
+		} else if (code === 10) {
+			lf++
+		}
+	}
+
+	if (crlf > lf && crlf >= cr) {
+		return "crlf"
+	}
+
+	return cr > lf && cr > crlf ? "cr" : "lf"
+}
+
+export function lineBreak(ending: LineEnding): string {
+	return ending === "crlf" ? "\r\n" : ending === "cr" ? "\r" : "\n"
+}
+
 export interface DecodeSubtitleOptions {
 	// Language of the track (sidecar name token), picks the legacy codepage fallback.
 	languageHint?: string | null

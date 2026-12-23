@@ -18,6 +18,8 @@ import useOpenExternalLink from "@/hooks/useOpenExternalLink"
 import useChunkedWriteTarget from "@/hooks/useChunkedWriteTarget"
 import { MAX_TEXT_BYTES } from "@/components/textEditor/constants"
 import type { RangeReader } from "@/lib/rangeTransfer"
+import type { Unencodable } from "@filen/shared/textEncoding"
+import i18n from "@/lib/i18n"
 import type { File } from "expo-file-system"
 
 export type TextEditorType = "richtext" | "text" | "markdown" | "code"
@@ -114,8 +116,12 @@ export type TextEditorEvents =
 			type: "contentEdited"
 	  }
 	| {
-			// DOM → native: the document arrived and is in the editor.
+			// DOM → native: the document arrived and is in the editor, read-only when a save could not write
+			// it back as it was read.
 			type: "documentLoaded"
+			data: {
+				editable: boolean
+			}
 	  }
 	| {
 			// DOM → native: the document will not be shown.
@@ -141,6 +147,8 @@ export type TextEditorEvents =
 			type: "documentWriteFailed"
 			data: {
 				requestId: string
+				// Set when the file's encoding has no byte for a character typed into it.
+				unencodable?: Unencodable
 			}
 	  }
 
@@ -194,7 +202,7 @@ export const TextEditor = ({
 	onValueChange,
 	placeholder,
 	type,
-	readOnly,
+	readOnly: hostReadOnly,
 	id,
 	fileName,
 	readRange,
@@ -202,6 +210,7 @@ export const TextEditor = ({
 	saveHandleRef,
 	onDocumentEditedChange,
 	onDocumentStatus,
+	onRendererDied,
 	onScrolledChange,
 	paddingTop,
 	paddingBottom
@@ -230,10 +239,20 @@ export const TextEditor = ({
 	 */
 	readRange?: RangeReader
 	fileSize?: number
-	/** Filled with a function that streams the document into a temp file, or null when read-only. */
+	/**
+	 * Filled with a function that streams the document into a temp file, or null when read-only. Rejects,
+	 * with a message for the user, when the file's encoding cannot hold a character of the document.
+	 */
 	saveHandleRef?: { current: (() => Promise<File | null>) | null }
 	onDocumentEditedChange?: (edited: boolean) => void
 	onDocumentStatus?: (status: TextEditorDocumentStatus) => void
+	/**
+	 * The WebView's renderer is gone, and with it every edit not yet reported. It is not revived in place:
+	 * a reload would restart from the document of this mount. The host remounts this component, whole, on
+	 * its newest content (the DOM ref stays bound to the dead instance). `written` tells that the document
+	 * was saved since the mount, so the file behind `readRange` may be older than what was on screen.
+	 */
+	onRendererDied?: (info: { written: boolean }) => void
 	/** Fires when the document crosses the scrolled threshold, once per change — see the `scrolled` event. */
 	onScrolledChange?: (scrolled: boolean) => void
 	paddingTop?: number
@@ -260,12 +279,17 @@ export const TextEditor = ({
 		maxBytes: MAX_TEXT_BYTES,
 		fileName: "textSave.txt"
 	})
-	const writeResolverRef = useRef<((file: File | null) => void) | null>(null)
+	const writeSettlersRef = useRef<{ resolve: (file: File | null) => void; reject: (error: Error) => void } | null>(null)
 	const writeTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 	// The request the in-flight save is waiting on. A stalled write that resumes after the watchdog
 	// gave up must not finalize the target a later save armed — text has no magic bytes, so
 	// `finish()` cannot reject the truncated result on its way to replacing the user's file.
 	const pendingWriteIdRef = useRef<string | null>(null)
+	const writtenRef = useRef<boolean>(false)
+	const rendererDeadRef = useRef<boolean>(false)
+	// The document turned out not to be writable back as it was read. Only known once it has loaded.
+	const [documentReadOnly, setDocumentReadOnly] = useState<boolean>(false)
+	const readOnly = hostReadOnly || documentReadOnly
 
 	const markdownPreviewActive = !id ? false : (textEditorMarkdownPreviewActive[id] ?? false)
 
@@ -312,6 +336,7 @@ export const TextEditor = ({
 				}
 
 				case "documentLoaded": {
+					setDocumentReadOnly(!message.data.editable)
 					onDocumentStatus?.("ready")
 
 					break
@@ -329,6 +354,8 @@ export const TextEditor = ({
 						break
 					}
 
+					writtenRef.current = true
+
 					settleWrite(writeTarget.finish())
 
 					break
@@ -339,9 +366,17 @@ export const TextEditor = ({
 						break
 					}
 
-					logger.error("textEditor", "the editor could not serialise the document")
-
 					writeTarget.discard()
+
+					if (message.data.unencodable) {
+						const { char, line } = message.data.unencodable
+
+						settleWrite(new Error(i18n.t("text_file_character_not_supported", { char, line })))
+
+						break
+					}
+
+					logger.error("textEditor", "the editor could not serialise the document")
 
 					settleWrite(null)
 
@@ -378,7 +413,7 @@ export const TextEditor = ({
 	// Settles the in-flight save exactly once, whoever gets there first. The promise is awaited behind
 	// a full-screen modal that blocks every touch and eats the Android back button, so a save that never
 	// settles — a renderer killed mid-serialisation answers nothing — is an app the user must force-quit.
-	const settleWrite = (file: File | null) => {
+	const settleWrite = (result: File | Error | null) => {
 		pendingWriteIdRef.current = null
 
 		if (writeTimeoutRef.current !== null) {
@@ -387,11 +422,15 @@ export const TextEditor = ({
 			writeTimeoutRef.current = null
 		}
 
-		const resolve = writeResolverRef.current
+		const settlers = writeSettlersRef.current
 
-		writeResolverRef.current = null
+		writeSettlersRef.current = null
 
-		resolve?.(file)
+		if (result instanceof Error) {
+			settlers?.reject(result)
+		} else {
+			settlers?.resolve(result)
+		}
 	}
 
 	// Serialising happens inside the WebView, so the host asks for it through a message and settles the
@@ -404,10 +443,10 @@ export const TextEditor = ({
 		saveHandleRef.current = readOnly
 			? null
 			: () =>
-					new Promise<File | null>(resolve => {
+					new Promise<File | null>((resolve, reject) => {
 						// A save already in flight owns the write target; a second would re-arm it underneath
-						// the first and strand this promise.
-						if (writeResolverRef.current) {
+						// the first and strand this promise. A dead renderer never answers one.
+						if (rendererDeadRef.current || writeSettlersRef.current) {
 							resolve(null)
 
 							return
@@ -417,7 +456,7 @@ export const TextEditor = ({
 
 						writeTarget.begin()
 
-						writeResolverRef.current = resolve
+						writeSettlersRef.current = { resolve, reject }
 						pendingWriteIdRef.current = requestId
 
 						writeTimeoutRef.current = setTimeout(() => {
@@ -502,22 +541,46 @@ export const TextEditor = ({
 		}
 	}, [type, readOnly])
 
-	// Hosts pass a fresh closure per render; forwarding it directly would change the DOM element and
+	// Replaces Expo's default, which reloads the page: it would come back with this mount's document, and
+	// the next keystroke or save would write that over everything newer. A save in flight is settled now,
+	// as nothing is left to answer it.
+	const rendererDied = () => {
+		logger.warn("textEditor", "the webview renderer terminated")
+
+		rendererDeadRef.current = true
+
+		writeTarget.discard()
+		settleWrite(null)
+
+		onRendererDied?.({
+			written: writtenRef.current
+		})
+	}
+
+	// Both are fresh closures per render; forwarding them directly would change the DOM element and
 	// re-send every prop, including the encoded seed, over the bridge.
 	const onValueChangeRef = useRef(onValueChange)
+	const rendererDiedRef = useRef<(() => void) | null>(null)
 
 	useLayoutEffect(() => {
 		onValueChangeRef.current = onValueChange
+		rendererDiedRef.current = rendererDied
 	})
 
 	const forwardValueChange = useState(() => (value: string) => {
 		onValueChangeRef.current?.(value)
 	})[0]
 
+	const forwardRendererDied = useState(() => () => {
+		rendererDiedRef.current?.()
+	})[0]
+
 	const sharedProps = {
 		ref,
 		dom: {
 			...DOM_HOST_WEBVIEW_PROPS,
+			onContentProcessDidTerminate: forwardRendererDied,
+			onRenderProcessGone: forwardRendererDied,
 			onMessage: onDomMessage
 		},
 		onValueChange: onValueChange ? forwardValueChange : undefined,

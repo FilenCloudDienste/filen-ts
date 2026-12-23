@@ -8,7 +8,7 @@ import {
 	checkRangeRequest,
 	hasMagic,
 	readAllBytes,
-	readAllText,
+	readUtf8Text,
 	writeAllBytes,
 	type RangeReader
 } from "@/lib/rangeTransfer"
@@ -242,49 +242,43 @@ describe("readAllBytes", () => {
 	})
 })
 
-describe("readAllText", () => {
+describe("readUtf8Text", () => {
 	test("decodes a multi-byte character straddling a chunk boundary", async () => {
-		// The whole reason the decode is streamed. Decoding each chunk independently would turn the
-		// split character into two replacement characters.
 		const text = "aé😀b"
 		const bytes = new TextEncoder().encode(text)
 
 		for (let chunkSize = 1; chunkSize <= bytes.byteLength; chunkSize++) {
-			expect(await readAllText(readerOver(bytes), bytes.byteLength, { chunkSize })).toBe(text)
+			expect(await readUtf8Text(readerOver(bytes), bytes.byteLength, { chunkSize })).toEqual({ text, bom: false })
 		}
 	})
 
+	test("reports a byte order mark and leaves it out of the text, a second one is text", async () => {
+		const bytes = new Uint8Array([0xef, 0xbb, 0xbf, 0xef, 0xbb, 0xbf, 0x61])
+
+		expect(await readUtf8Text(readerOver(bytes), bytes.byteLength, { chunkSize: 1 })).toEqual({ text: "\ufeffa", bom: true })
+	})
+
 	test("reads an empty file as an empty string", async () => {
-		expect(await readAllText(readerOver(new Uint8Array(0)), 0)).toBe("")
+		expect(await readUtf8Text(readerOver(new Uint8Array(0)), 0)).toEqual({ text: "", bom: false })
 	})
 
-	test("yields replacement characters for undecodable bytes rather than throwing", async () => {
-		// Binary behind a text extension must reach the caller as U+FFFD soup so the binary-content gate
-		// can refuse it — a throw here would surface as a load failure instead.
-		const bytes = new Uint8Array([0xff, 0xfe, 0xff, 0xfe])
-		const decoded = await readAllText(readerOver(bytes), bytes.byteLength, { chunkSize: 2 })
+	test("stops at the first malformed sequence without reading the rest", async () => {
+		const bytes = new Uint8Array([0x61, 0xff, 0x62, 0x63, 0x64, 0x65])
+		const read = vi.fn(readerOver(bytes))
 
-		expect(decoded).not.toBeNull()
-		expect(decoded).toContain("�")
+		expect(await readUtf8Text(read, bytes.byteLength, { chunkSize: 2 })).toBe("malformed")
+		expect(read).toHaveBeenCalledTimes(1)
 	})
 
-	test("flushes an incomplete trailing sequence", async () => {
-		// A truncated multi-byte character at EOF is held back by the streaming decoder until the final
-		// flush; without it the tail would silently vanish.
+	test("is malformed when the file ends inside a character", async () => {
 		const bytes = new Uint8Array([0x61, 0xc3])
 
-		expect(await readAllText(readerOver(bytes), bytes.byteLength, { chunkSize: 1 })).toBe("a�")
+		expect(await readUtf8Text(readerOver(bytes), bytes.byteLength)).toBe("malformed")
 	})
 
-	test("stops and returns null when cancelled part-way", async () => {
-		const bytes = new TextEncoder().encode("hello world")
-
-		expect(
-			await readAllText(readerOver(bytes), bytes.byteLength, {
-				chunkSize: 2,
-				isCancelled: () => true
-			})
-		).toBeNull()
+	test("passes a failed read on, and is null once cancelled", async () => {
+		await expect(readUtf8Text(readerOver(new Uint8Array(1)), 2)).rejects.toThrow("refused")
+		expect(await readUtf8Text(readerOver(new Uint8Array(2)), 2, { isCancelled: () => true })).toBeNull()
 	})
 })
 

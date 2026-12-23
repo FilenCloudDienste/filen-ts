@@ -20,7 +20,13 @@ const { emitter, state, confirm3, refetch, contentUpdate, hold, release, settled
 		},
 		getContent: vi.fn<() => Promise<string | undefined>>(),
 		attachEditor: vi.fn(() => () => undefined),
-		editor: { onValueChange: null as ((value: string) => Promise<void>) | null },
+		editor: {
+			onValueChange: null as ((value: string) => Promise<void>) | null,
+			onRendererDied: null as (() => void) | null,
+			// The seed of every editor mounted, in order: the page reads its props once.
+			seeds: [] as string[],
+			retry: null as (() => void) | null
+		},
 		confirm3: vi.fn<() => Promise<"primary" | "destructive" | "cancel">>(),
 		refetch: vi.fn(() => Promise.resolve({})),
 		contentUpdate: vi.fn(),
@@ -46,16 +52,28 @@ vi.mock("uniwind", () => ({ useResolveClassNames: () => ({ color: "#000" }) }))
 vi.mock("react-i18next", async () => await import("@/tests/mocks/reactI18next"))
 vi.mock("zustand/shallow", async () => await import("@/tests/mocks/zustandShallow"))
 vi.mock("@/components/ui/view", () => ({ default: ({ children }: { children?: unknown }) => children ?? null }))
-vi.mock("@/components/ui/listEmpty", () => ({ default: () => null }))
-vi.mock("@/components/ui/button", () => ({ default: () => null }))
-vi.mock("@/components/ui/animated", () => ({ AnimatedView: () => null }))
-vi.mock("@/components/textEditor", () => ({
-	default: (props: { onValueChange: (value: string) => Promise<void> }) => {
-		editor.onValueChange = props.onValueChange
+vi.mock("@/components/ui/listEmpty", () => ({ default: ({ action }: { action?: unknown }) => action ?? null }))
+vi.mock("@/components/ui/button", () => ({
+	default: ({ onPress }: { onPress: () => void }) => {
+		editor.retry = onPress
 
 		return null
 	}
 }))
+vi.mock("@/components/ui/animated", () => ({ AnimatedView: () => null }))
+vi.mock("@/components/textEditor", async () => {
+	const { useState } = await import("react")
+
+	return {
+		default: (props: { initialValue: string; onValueChange: (value: string) => Promise<void>; onRendererDied: () => void }) => {
+			useState(() => editor.seeds.push(props.initialValue))
+			editor.onValueChange = props.onValueChange
+			editor.onRendererDied = props.onRendererDied
+
+			return null
+		}
+	}
+})
 vi.mock("@/features/notes/components/content/checklist", () => ({ default: () => null }))
 vi.mock("@/features/notes/utils", () => ({ noteTypeToEditorType: () => "text", noteCodeTitleExtension: () => null }))
 vi.mock("@/features/notes/checklistView", () => ({ useChecklistHideCompleted: () => [false] }))
@@ -189,6 +207,8 @@ beforeEach(() => {
 	state.readSinceGap = false
 	state.peekedSinceReconnect = false
 	state.unlocked = Promise.resolve()
+	editor.seeds = []
+	editor.retry = null
 	settled.current = Promise.resolve()
 	vi.clearAllMocks()
 	useSocketStore.setState({ state: "connected", connectedAt: 1 })
@@ -492,5 +512,35 @@ describe("a note edited elsewhere while open", () => {
 		expect(confirm3).toHaveBeenCalledWith(
 			expect.objectContaining({ gate: expect.objectContaining({ isOpen: expect.any(Function), whenOpen: expect.any(Function) }) })
 		)
+	})
+})
+
+describe("a note whose editor WebView died", () => {
+	it("starts a new editor on the newest text typed, not on the one it was opened with", async () => {
+		await act(async () => {
+			await editor.onValueChange?.("typed since")
+		})
+
+		act(() => editor.onRendererDied?.())
+
+		expect(editor.seeds).toEqual(["old", "typed since"])
+	})
+
+	it("gives up when the renderer keeps dying, keeps the queued edit, and starts again on request", async () => {
+		await act(async () => {
+			await editor.onValueChange?.("typed since")
+		})
+
+		for (let death = 0; death < 4; death++) {
+			act(() => editor.onRendererDied?.())
+		}
+
+		expect(editor.seeds).toHaveLength(4)
+		expect(state.inflight["n1"]?.map(entry => entry.content)).toEqual(["typed since"])
+
+		act(() => editor.retry?.())
+
+		expect(editor.seeds).toHaveLength(5)
+		expect(editor.seeds[4]).toBe("typed since")
 	})
 })

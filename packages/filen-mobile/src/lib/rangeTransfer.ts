@@ -205,30 +205,63 @@ export async function readAllBytes(read: RangeReader, size: number, options: Tra
 }
 
 /**
- * Pulls a whole file across the bridge and decodes it as UTF-8. Returns null if cancelled part-way.
+ * Pulls a whole file across the bridge as strict UTF-8. Returns null if cancelled part-way, "malformed" at
+ * the first sequence that is not UTF-8 (one cut off at the end of the file included). A leading byte order
+ * mark is reported and is not part of the text.
  *
- * Decodes incrementally rather than assembling the bytes first, so the peak is the string plus one
- * chunk instead of the string plus the whole file. `stream: true` is what makes that safe: a
- * multi-byte character straddling a chunk boundary is held back until its remaining bytes arrive.
- *
- * Lossy by construction (the decoder is non-fatal), which matches the web app: valid text is
- * unchanged and undecodable input yields U+FFFD, for the binary-content gate to catch.
+ * Decodes incrementally rather than assembling the bytes first, so the peak is the string plus one chunk
+ * instead of the string plus the whole file. Strict because a U+FFFD in an editable text is written back
+ * over the bytes it stands for.
  */
-export async function readAllText(read: RangeReader, size: number, options: TransferOptions = {}): Promise<string | null> {
-	const decoder = new TextDecoder("utf-8")
-	let text = ""
-	const completed = await forEachChunk(read, size, options, chunk => {
-		text += decoder.decode(chunk, {
-			stream: true
-		})
+export async function readUtf8Text(
+	read: RangeReader,
+	size: number,
+	options: TransferOptions = {}
+): Promise<{ text: string; bom: boolean } | "malformed" | null> {
+	const decoder = new TextDecoder("utf-8", {
+		fatal: true,
+		ignoreBOM: true
 	})
+	let text = ""
+	let malformed = false
+
+	// The only thing a fatal decoder throws for.
+	const decode = (chunk?: Uint8Array) => {
+		try {
+			text += chunk === undefined ? decoder.decode() : decoder.decode(chunk, { stream: true })
+		} catch {
+			malformed = true
+		}
+	}
+
+	const completed = await forEachChunk(
+		read,
+		size,
+		{
+			...options,
+			isCancelled: () => malformed || options.isCancelled?.() === true
+		},
+		decode
+	)
+
+	if (completed && !malformed) {
+		decode()
+	}
+
+	if (malformed) {
+		return "malformed"
+	}
 
 	if (!completed) {
 		return null
 	}
 
-	// Flush any incomplete trailing sequence to a replacement character.
-	return text + decoder.decode()
+	const bom = text.startsWith("\ufeff")
+
+	return {
+		text: bom ? text.slice(1) : text,
+		bom
+	}
 }
 
 /**

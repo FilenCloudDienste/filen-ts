@@ -1,6 +1,8 @@
+import { useRef } from "react"
 import View from "@/components/ui/view"
 import TextEditor, { backgroundColors, type TextEditorDocumentStatus } from "@/components/textEditor"
 import { MAX_TEXT_BYTES } from "@/components/textEditor/constants"
+import useRendererRemount from "@/components/textEditor/useRendererRemount"
 import { useShallow } from "zustand/shallow"
 import useDrivePreviewStore from "@/stores/useDrivePreview.store"
 import { useSafeAreaInsets } from "react-native-safe-area-context"
@@ -21,18 +23,24 @@ const PreviewTextInner = ({
 	previewType,
 	source,
 	item,
-	containerStyle
+	containerStyle,
+	remount
 }: {
 	previewType: "text" | "code"
 	source: Extract<RangeSource, { status: "ready" }>
 	item: GalleryItemTagged
 	containerStyle: ViewStyle
+	// Opens the file again in a new editor; false once that keeps failing.
+	remount: () => boolean
 }) => {
 	const { t } = useTranslation()
 	const headerHeight = useDrivePreviewStore(useShallow(state => state.headerHeight))
 	const setContentScrolled = useDrivePreviewStore(useShallow(state => state.setContentScrolled))
 	const insets = useSafeAreaInsets()
-	const [status, setStatus] = useRecyclingState<TextEditorDocumentStatus | "loading">("loading", [galleryItemKey(item)])
+	const textForeground = useResolveClassNames("text-foreground")
+	const [status, setStatus] = useRecyclingState<TextEditorDocumentStatus | "loading" | "editsLost">("loading", [galleryItemKey(item)])
+	// The save started from the button, while it runs.
+	const savingRef = useRef<Promise<boolean> | null>(null)
 	const { hasEdits, setHasEdits, saveHandleRef, readOnly, save, isOnline } = useEditableSave(
 		item,
 		{
@@ -54,6 +62,53 @@ const PreviewTextInner = ({
 	// preference, not a per-file one.
 	const isMarkdownFile = typeExtension === "md" || typeExtension === "markdown"
 
+	const onSave = () => {
+		if (savingRef.current) {
+			return
+		}
+
+		const saving = save()
+
+		savingRef.current = saving
+
+		void saving.finally(() => {
+			savingRef.current = null
+		})
+	}
+
+	// The edits lived only in the dead WebView: they are reported gone rather than offered for a save that
+	// would write the file as it was opened. A save under way may already have them, so its result decides.
+	// Without any the file is opened again, unless it was saved from here, as the local copy then still
+	// holds the version before that save.
+	const onRendererDied = async ({ written }: { written: boolean }) => {
+		setContentScrolled(false)
+
+		if (savingRef.current) {
+			setStatus("loading")
+
+			// It only throws once the upload is through.
+			if (await savingRef.current.catch(() => true)) {
+				setStatus("failed")
+
+				return
+			}
+
+			setHasEdits(false)
+			setStatus("editsLost")
+
+			return
+		}
+
+		if (hasEdits) {
+			setHasEdits(false)
+			setStatus("editsLost")
+
+			return
+		}
+
+		setStatus(!written && remount() ? "loading" : "failed")
+	}
+
 	return (
 		<View
 			className="flex-1"
@@ -61,7 +116,7 @@ const PreviewTextInner = ({
 		>
 			{hasEdits && item.type === "drive" && (
 				<PreviewSaveButton
-					onPress={save}
+					onPress={onSave}
 					enabled={isOnline}
 					top={headerHeight}
 					insetRight={insets.right}
@@ -73,6 +128,7 @@ const PreviewTextInner = ({
 				key={galleryItemKey(item)}
 				onDocumentEditedChange={setHasEdits}
 				onDocumentStatus={setStatus}
+				onRendererDied={onRendererDied}
 				onScrolledChange={setContentScrolled}
 				readRange={source.readRange}
 				fileSize={source.size}
@@ -93,12 +149,18 @@ const PreviewTextInner = ({
 					{status === "loading" ? (
 						<ActivityIndicator
 							size="small"
-							color="white"
+							color={textForeground.color}
 						/>
 					) : (
 						<PreviewStatusMessage
 							icon={status === "notText" ? "document-outline" : "warning-outline"}
-							text={status === "notText" ? t("preview_not_text") : t("preview_load_failed")}
+							text={
+								status === "notText"
+									? t("preview_not_text")
+									: status === "editsLost"
+										? t("text_file_edits_lost")
+										: t("preview_load_failed")
+							}
 						/>
 					)}
 				</View>
@@ -112,6 +174,7 @@ const PreviewText = ({ item }: { item: GalleryItemTagged }) => {
 	const bgBackground = useResolveClassNames("bg-background")
 	const { theme } = useUniwind()
 	const previewType = galleryItemPreviewType(item)
+	const { generation, remount } = useRendererRemount()
 
 	const containerStyle = {
 		backgroundColor:
@@ -120,6 +183,9 @@ const PreviewText = ({ item }: { item: GalleryItemTagged }) => {
 
 	return (
 		<PreviewDocumentGate
+			// Remounting reopens the file, not only the editor: the range source has a cumulative read budget,
+			// which every load of the same document would keep spending.
+			key={generation}
 			item={item}
 			maxBytes={MAX_TEXT_BYTES}
 			// No magic: text has no signature. Content that turns out not to be text is caught after decoding,
@@ -136,6 +202,7 @@ const PreviewText = ({ item }: { item: GalleryItemTagged }) => {
 					source={source}
 					item={item}
 					containerStyle={containerStyle}
+					remount={remount}
 				/>
 			)}
 		</PreviewDocumentGate>

@@ -4,7 +4,7 @@ import "@uiw/react-md-editor/markdown-editor.css"
 import "@uiw/react-markdown-preview/markdown.css"
 
 import { type DOMProps, useDOMImperativeHandle } from "expo/dom"
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useRef, useState, type ComponentProps } from "react"
 import type { Platform } from "react-native"
 import CodeMirror, { EditorView, type ReactCodeMirrorRef } from "@uiw/react-codemirror"
 import { xcodeLight, xcodeDark } from "@uiw/codemirror-theme-xcode"
@@ -25,40 +25,27 @@ import {
 } from "@/components/textEditor/codeMirrorLayout"
 import { proseContentAttributes } from "@/components/textEditor/inputAttributes"
 import { decodeEditorInitialValue } from "@/components/textEditor/initialValueCodec"
+import {
+	DEFAULT_DOCUMENT_FORMAT,
+	encodeDocument,
+	loadDocument,
+	normalizeLineBreaks,
+	type DocumentFormat
+} from "@/components/textEditor/documentFile"
+import rehypeExternalLinks from "@/components/textEditor/rehypeExternalLinks"
 import { classifyUntrustedLinkHref } from "@/lib/untrustedLinks"
+import { EXTERNAL_URL_ATTRIBUTE } from "@/lib/domExternalLink"
 import { isScrolled } from "@/components/textEditor/scrollReporting"
-import { readAllText, writeAllBytes, type ChunkWriter, type RangeReader } from "@/lib/rangeTransfer"
-import { isProbablyBinaryText } from "@/lib/previewType"
+import { writeAllBytes, type ChunkWriter, type RangeReader } from "@/lib/rangeTransfer"
+import type { Unencodable } from "@filen/shared/textEncoding"
 import MDEditor from "@uiw/react-md-editor"
 import rehypeSanitize from "rehype-sanitize"
-import { visit } from "unist-util-visit"
-import type { Plugin } from "unified"
-import type { Root, Element } from "hast"
 
 // Forward this WebView's console.* to the RN diagnostic logger (see domConsoleProxy).
 installDomConsoleProxy()
 
 // Reset the DOM shell's unstyled body so a viewport-sized editor does not overflow it (#102).
 installDomViewportReset()
-
-const rehypeExternalLinks: Plugin<[], Root> = () => {
-	return tree => {
-		visit(tree, "element", (node: Element) => {
-			try {
-				if (node.tagName === "a" && node.properties?.["href"]) {
-					const classification = classifyUntrustedLinkHref(String(node.properties["href"]))
-
-					if (classification.action === "external") {
-						node.properties["data-external-url"] = classification.url
-						node.properties["href"] = "#"
-					}
-				}
-			} catch (e) {
-				console.error(e)
-			}
-		})
-	}
-}
 
 /**
  * Keeps the caret visible when the selection moves (#102).
@@ -112,6 +99,22 @@ function errorName(e: unknown): string {
 	return e instanceof Error ? e.name : "unknown"
 }
 
+/**
+ * CodeMirror with its document frozen at mount: from then on the editor owns the text. The wrapper writes
+ * any other `value` back over the document, deferred past a typing pause, so feeding it the live text drops
+ * keystrokes that land between a commit and its effects.
+ */
+const SeededCodeMirror = ({ seed, ...props }: Omit<ComponentProps<typeof CodeMirror>, "value"> & { seed: string }) => {
+	const value = useState(seed)[0]
+
+	return (
+		<CodeMirror
+			{...props}
+			value={value}
+		/>
+	)
+}
+
 const TextEditorDOM = ({
 	ref,
 	initialValue,
@@ -153,7 +156,8 @@ const TextEditorDOM = ({
 	paddingTop?: number
 	paddingBottom?: number
 }) => {
-	const [value, setValue] = useState<string>(() => decodeEditorInitialValue(initialValue ?? ""))
+	// The latest document. Rendered by the markdown preview, and the seed CodeMirror mounts with.
+	const [value, setValue] = useState<string>(() => normalizeLineBreaks(decodeEditorInitialValue(initialValue ?? "")))
 	const codeMirrorRef = useRef<ReactCodeMirrorRef>(null)
 	// The CodeMirror view, held in STATE rather than read off the ref, so the scroll effect below
 	// re-runs once the editor exists. Its scroller (.cm-scroller) is created with the view, not with
@@ -165,6 +169,13 @@ const TextEditorDOM = ({
 	const scrolledReportedRef = useRef<boolean>(false)
 	// Chunked mode reports only that the document changed, never the document itself — see onChange.
 	const chunked = readRange !== undefined && fileSize !== undefined
+	// CodeMirror mounts with the loaded document, so the load is never an edit undo could take back.
+	const [loaded, setLoaded] = useState<boolean>(!chunked)
+	// The file cannot be written back as it was read. Decided here, not by the host's readOnly, which a
+	// bridge round trip later would leave a window to type in.
+	const [locked, setLocked] = useState<boolean>(false)
+	const editorReadOnly = readOnly === true || locked
+	const documentFormatRef = useRef<DocumentFormat>(DEFAULT_DOCUMENT_FORMAT)
 	const editedReportedRef = useRef<boolean>(false)
 	// The write request whose serialisation may keep running. A stalled run that resumes after the
 	// host gave up on it must not stream into the target a LATER save has since armed.
@@ -174,19 +185,20 @@ const TextEditorDOM = ({
 	// per WebView mount ([] deps on useDOMImperativeHandle), so it must read everything through
 	// refs to stay current.
 	const onValueChangeRef = useRef(onValueChange)
-	const readOnlyRef = useRef(readOnly)
+	const readOnlyRef = useRef(editorReadOnly)
 	const writeChunkRef = useRef(writeChunk)
 
 	useEffect(() => {
 		onValueChangeRef.current = onValueChange
-		readOnlyRef.current = readOnly
+		readOnlyRef.current = editorReadOnly
 		writeChunkRef.current = writeChunk
 	})
 
 	// The last document value delivered to native — by a change event or a flush. The flush
 	// path only emits when the live document DIFFERS from this, so on devices where change
-	// events work (everywhere but the devices #67 is about) flushes are pure no-ops.
-	const lastReportedValueRef = useRef(decodeEditorInitialValue(initialValue ?? ""))
+	// events work (everywhere but the devices #67 is about) flushes are pure no-ops. Seeded with
+	// the line breaks CodeMirror reports, or an untouched CRLF document would count as changed.
+	const lastReportedValueRef = useRef(value)
 
 	// Chunked mode reports "contentEdited" once per mount, not per change.
 	const markEdited = (post: (message: TextEditorEvents) => void) => {
@@ -205,7 +217,7 @@ const TextEditorDOM = ({
 	// already filters out programmatic/initial `setValue` changes (it only fires
 	// onChange for real document mutations), so the old `didTypeRef` keydown gate was
 	// redundant and silently dropped paste / voice-dictation / autocomplete inserts
-	// (which emit no keydown). `setValue` keeps the controlled value in sync.
+	// (which emit no keydown). `setValue` feeds the markdown preview, never CodeMirror itself.
 	const onChange = (value: string) => {
 		setValue(value)
 
@@ -233,7 +245,7 @@ const TextEditorDOM = ({
 	// from what native has seen, and navigating away loses it. On request: optionally blur
 	// (forcing the keyboard to finalize the composing region into the document through the
 	// normal event path), then report the document iff it differs from the last reported
-	// value. setValue keeps the controlled prop aligned so the update can't be reverted.
+	// value. setValue carries it into the markdown preview.
 	// `post` is threaded in rather than read from postMessageRef because this runs from the native
 	// message handler, and that handler is an argument to useDomDomEvents — the ref is written after
 	// that call, which the compiler rejects. useDomDomEvents hands the handler its own postMessage for
@@ -288,11 +300,12 @@ const TextEditorDOM = ({
 	const writeDocument = async (requestId: string, post: (message: TextEditorEvents) => void) => {
 		const write = writeChunkRef.current
 
-		const fail = () => {
+		const fail = (unencodable?: Unencodable) => {
 			post({
 				type: "documentWriteFailed",
 				data: {
-					requestId
+					requestId,
+					unencodable
 				}
 			})
 		}
@@ -313,8 +326,15 @@ const TextEditorDOM = ({
 
 		try {
 			const doc = liveDocument(codeMirrorRef.current, lastReportedValueRef.current)
+			const encoded = encodeDocument(doc, documentFormatRef.current)
 
-			if (!(await writeAllBytes(new TextEncoder().encode(doc), write, { isCancelled: superseded }))) {
+			if ("unencodable" in encoded) {
+				fail(encoded.unencodable)
+
+				return
+			}
+
+			if (!(await writeAllBytes(encoded.bytes, write, { isCancelled: superseded }))) {
 				return
 			}
 
@@ -431,14 +451,16 @@ const TextEditorDOM = ({
 		}
 
 		let cancelled = false
+		const languageHint = navigator.languages[0] ?? null
 
 		const load = async () => {
 			try {
-				const text = await readAllText(readRange, fileSize, {
-					isCancelled: () => cancelled
+				const file = await loadDocument(readRange, fileSize, {
+					isCancelled: () => cancelled,
+					languageHint
 				})
 
-				if (text === null) {
+				if (file === null) {
 					return
 				}
 
@@ -450,7 +472,7 @@ const TextEditorDOM = ({
 				// NUL/replacement-character soup. Refused rather than shown: it renders as deceptively
 				// empty, and saving it would corrupt the file. Checked here rather than on the host
 				// because the text deliberately no longer crosses the bridge for the host to inspect.
-				if (isProbablyBinaryText(text)) {
+				if (file === "notText") {
 					postMessageRef.current({
 						type: "documentUnavailable",
 						data: {
@@ -461,12 +483,18 @@ const TextEditorDOM = ({
 					return
 				}
 
-				lastReportedValueRef.current = text
+				documentFormatRef.current = file.format
+				lastReportedValueRef.current = file.text
 
-				setValue(text)
+				setValue(file.text)
+				setLocked(!file.editable)
+				setLoaded(true)
 
 				postMessageRef.current({
-					type: "documentLoaded"
+					type: "documentLoaded",
+					data: {
+						editable: file.editable
+					}
 				})
 			} catch (e) {
 				console.warn(`[textEditor] failed to load the document: ${errorName(e)}`)
@@ -524,20 +552,28 @@ const TextEditorDOM = ({
 			})
 		}
 
+		// Only the rendered markdown preview has anchors. Every one but a pure "#fragment" is cancelled, so no
+		// tap can navigate this WebView away and take the document with it.
 		const onClickListener = (e: PointerEvent) => {
-			if (!(e.target instanceof HTMLElement)) {
+			if (!(e.target instanceof Element)) {
 				return
 			}
 
-			const link = e.target.closest("a[data-external-url]")
+			const link = e.target.closest("a")
 
 			if (!link) {
 				return
 			}
 
-			const url = link.getAttribute("data-external-url")?.trim()
+			const url = link.getAttribute(EXTERNAL_URL_ATTRIBUTE)
 
-			if (!url) {
+			if (url === null && classifyUntrustedLinkHref(link.getAttribute("href")).action === "internal") {
+				return
+			}
+
+			e.preventDefault()
+
+			if (url === null) {
 				return
 			}
 
@@ -646,16 +682,21 @@ const TextEditorDOM = ({
 		)
 	}
 
+	// The host covers this with its loading state.
+	if (!loaded) {
+		return null
+	}
+
 	return (
-		<CodeMirror
+		<SeededCodeMirror
 			ref={codeMirrorRef}
 			onCreateEditor={setEditorView}
-			value={value}
+			seed={value}
 			// A definite height, never a minimum — see CODE_MIRROR_DIMENSIONS.
 			{...CODE_MIRROR_DIMENSIONS}
 			onChange={onChange}
 			extensions={extensions}
-			readOnly={readOnly}
+			readOnly={editorReadOnly}
 			placeholder={placeholder}
 			indentWithTab={true}
 			theme={theme}
