@@ -18,7 +18,25 @@ import {
 	type PdfSaveRequest,
 	type PdfViewerEvent
 } from "@/components/pdfPreview/protocol"
-import { PDF_MAX_PAGE_CANVAS_BYTES, PDF_MAX_ZOOM } from "@/components/pdfPreview/constants"
+import { PDF_MAX_ZOOM } from "@/components/pdfPreview/constants"
+import {
+	coversPage,
+	indexFieldObjects,
+	keepStoredText,
+	needsFieldObjects,
+	prepareAnnotations,
+	type PdfAnnotation,
+	type PdfFieldObjects
+} from "@/components/pdfPreview/formFields"
+import {
+	cancelPendingRaster,
+	createPageCanvas,
+	createZoomRasteriser,
+	freeCanvas,
+	pageScale,
+	rasterRatio,
+	type RasterEntry
+} from "@/components/pdfPreview/pageRaster"
 import { MAX_RANGE_LENGTH, base64ToBytes, writeAllBytes } from "@/lib/rangeTransfer"
 import { createFormWidgetScope, hardenFormWidgets } from "@filen/shared/dom/formHardening"
 import { attachTextLayerSelection } from "@/components/pdfPreview/textSelection"
@@ -160,7 +178,13 @@ styles.textContent = `
 	[data-main-rotation="180"] { transform: rotate(180deg) translate(-100%, -100%); }
 	[data-main-rotation="270"] { transform: rotate(270deg) translateX(-100%); }
 	.textLayer ::selection { background: rgba(0, 100, 255, 0.28); }
-	.annotationLayer { position: absolute; inset: 0; transform-origin: 0 0; pointer-events: none; z-index: 2; }
+	/* The rounding steps are required: without them the size setLayerDimensions writes is invalid, and on a
+	   rotated page the layer falls back to the already rotated page box and is then rotated once more. */
+	.annotationLayer {
+		position: absolute; inset: 0; transform-origin: 0 0; pointer-events: none; z-index: 2;
+		--scale-round-x: 1px;
+		--scale-round-y: 1px;
+	}
 	.annotationLayer section { position: absolute; pointer-events: auto; box-sizing: border-box; }
 	.annotationLayer .linkAnnotation a { display: block; width: 100%; height: 100%; }
 	/* A text box's (FreeText) text, which pdf.js adds for screen readers: the canvas already draws it, so it
@@ -303,8 +327,7 @@ function createLinkService(goToPage: (pageNumber: number) => void, getPdfDocumen
 	}
 }
 
-type PageEntry = {
-	container: HTMLDivElement
+type PageEntry = RasterEntry & {
 	rendered: boolean
 	// Bumped on every release. Every await in renderPage re-checks it, so a continuation belonging to a
 	// render that was already torn down cannot repopulate a container that has since been cleared —
@@ -318,16 +341,6 @@ type PageEntry = {
 	detachSelection: (() => void) | null
 	// eslint-disable-next-line @typescript-eslint/no-explicit-any
 	page: any | null
-	canvas: HTMLCanvasElement | null
-}
-
-// A detached canvas keeps its full backing store until GC; zeroing it frees the bitmap now.
-const discardCanvas = (entry: PageEntry) => {
-	if (entry.canvas) {
-		entry.canvas.width = 0
-		entry.canvas.height = 0
-		entry.canvas = null
-	}
 }
 
 const Dom = ({
@@ -358,6 +371,8 @@ const Dom = ({
 	const documentRef = useRef<any>(null)
 	// eslint-disable-next-line @typescript-eslint/no-explicit-any
 	const linkServiceRef = useRef<any>(null)
+	// The scale that fits page 1. Pages can differ in size, so each one is drawn at its own; this sizes the
+	// placeholders of pages not rendered yet and detects a resize.
 	const scaleRef = useRef<number>(1)
 	// How far the user has pinched in. Pages re-rasterise at this multiple so zooming sharpens instead
 	// of magnifying the pixels already on screen.
@@ -443,6 +458,48 @@ const Dom = ({
 
 		linkServiceRef.current = createLinkService(goToPage, () => documentRef.current)
 
+		// Display-only when the file cannot be written back: offering an editable field for a change that can
+		// never be saved is worse than not offering it.
+		const annotationMode = readOnly ? AnnotationMode.ENABLE : AnnotationMode.ENABLE_FORMS
+
+		const rasteriseAtZoom = createZoomRasteriser({
+			entries: () => entriesRef.current.values(),
+			zoom: () => zoomRef.current,
+			draw: (entry, canvas, scale) =>
+				entry.page.render({
+					canvas,
+					viewport: entry.page.getViewport({
+						scale
+					}),
+					annotationMode
+				}),
+			onError: (_, error) => {
+				console.warn(`[pdfPreview] zoomed page failed to render: ${describeError(error)}`)
+			}
+		})
+
+		let fieldObjectsPromise: Promise<PdfFieldObjects | undefined> | null = null
+
+		// Copies the whole field list out of the worker and re-keys it, so it is done once per document and only
+		// when a page needs it. A failure costs the pages not rendered their update, never the page its links and fields.
+		// eslint-disable-next-line @typescript-eslint/no-explicit-any
+		const loadFieldObjects = async (pdfDocument: any): Promise<PdfFieldObjects | undefined> => {
+			fieldObjectsPromise ??= (async () => {
+				try {
+					return indexFieldObjects(await pdfDocument.getFieldObjects(), formWidgetScopeRef.current)
+				} catch (error) {
+					// Closing the preview rejects it too.
+					if (!destroyed) {
+						console.warn(`[pdfPreview] form fields could not be listed: ${describeError(error)}`)
+					}
+
+					return undefined
+				}
+			})()
+
+			return await fieldObjectsPromise
+		}
+
 		const renderPage = async (pageNumber: number) => {
 			const entry = entriesRef.current.get(pageNumber)
 			const pdfDocument = documentRef.current
@@ -466,39 +523,35 @@ const Dom = ({
 				entry.page = page
 
 				const viewport = page.getViewport({
-					scale: scaleRef.current
+					scale: pageScale(
+						scrollElement.clientWidth,
+						page.getViewport({
+							scale: 1
+						}).width,
+						scaleRef.current
+					)
 				})
-
-				// Backing-store resolution. Full device pixel ratio — an earlier cap of 2 threw away a third
-				// of the resolution on a 3x screen and made every page look soft — multiplied by how far the
-				// user has pinched in, so zooming re-rasterises instead of stretching the bitmap it already
-				// had. Bounded by total backing-store bytes, with no floor: on an extreme page the byte cap
-				// has to be allowed to pull the ratio below device scale, or the cap it exists to enforce is
-				// simply ignored.
-				const maxRatio = Math.sqrt(PDF_MAX_PAGE_CANVAS_BYTES / 4 / Math.max(viewport.width * viewport.height, 1))
-				const ratio = Math.min((globalThis.devicePixelRatio || 1) * zoomRef.current, maxRatio)
-				const canvas = document.createElement("canvas")
-
-				canvas.width = Math.floor(viewport.width * ratio)
-				canvas.height = Math.floor(viewport.height * ratio)
+				const ratio = rasterRatio(viewport, zoomRef.current)
+				const canvas = createPageCanvas(viewport, ratio)
 
 				entry.container.style.height = `${Math.floor(viewport.height)}px`
-				// The layers position themselves against this; it is the CSS scale of this page.
-				entry.container.style.setProperty("--total-scale-factor", `${scaleRef.current}`)
-				discardCanvas(entry)
+				// The layers position themselves against this; it is the CSS scale of this page. They multiply it
+				// by the raw page size, which leaves out the page's own user unit.
+				entry.container.style.setProperty("--total-scale-factor", `${viewport.scale * viewport.userUnit}`)
+				freeCanvas(entry.canvas)
 				entry.canvas = canvas
+				entry.viewport = viewport
+				entry.ratio = ratio
 				entry.container.replaceChildren(canvas)
 
 				const renderViewport = page.getViewport({
-					scale: scaleRef.current * ratio
+					scale: viewport.scale * ratio
 				})
 
 				const task = page.render({
 					canvas,
 					viewport: renderViewport,
-					// Display-only when the file cannot be written back: offering an editable field for a
-					// change that can never be saved is worse than not offering it.
-					annotationMode: readOnly ? AnnotationMode.ENABLE : AnnotationMode.ENABLE_FORMS
+					annotationMode
 				})
 
 				entry.task = task
@@ -558,9 +611,9 @@ const Dom = ({
 						entry.detachSelection = attachTextLayerSelection(textLayerDiv)
 					}
 				} catch (error) {
-					// Releasing a page cancels its text layer, and that rejects. Scrolling, a zoom settle, a
-					// rotation and closing the preview all do it by design, so logging it as a failure fills
-					// the persisted diagnostics with the normal operation of the viewer.
+					// Releasing a page cancels its text layer, and that rejects. Scrolling, a rotation
+					// and closing the preview all do it by design, so logging it as a failure fills the
+					// persisted diagnostics with the normal operation of the viewer.
 					if (classifyPdfError(error).type !== "aborted") {
 						console.warn(`[pdfPreview] text layer failed on page ${pageNumber}: ${describeError(error)}`)
 					}
@@ -575,9 +628,15 @@ const Dom = ({
 				annotationDiv.className = "annotationLayer"
 				entry.container.appendChild(annotationDiv)
 
-				const annotations = await page.getAnnotations({
+				const annotations: PdfAnnotation[] = await page.getAnnotations({
 					intent: "display"
 				})
+
+				if (!current()) {
+					return
+				}
+
+				const fieldObjects = !readOnly && needsFieldObjects(annotations) ? await loadFieldObjects(pdfDocument) : undefined
 
 				if (!current()) {
 					return
@@ -604,7 +663,7 @@ const Dom = ({
 				})
 
 				await annotationLayer.render({
-					annotations,
+					annotations: prepareAnnotations(annotations, pdfDocument.annotationStorage, formWidgetScopeRef.current),
 					div: annotationDiv,
 					page,
 					viewport: annotationViewport,
@@ -613,14 +672,26 @@ const Dom = ({
 					// the annotation layer's own opt-in default (false) applies, and `hasJSActions` is
 					// withheld so no JS-action path can be reached even if that changed. No downloadManager
 					// is passed either — it is the only window.open in the distribution.
-					renderForms: !readOnly
+					renderForms: !readOnly,
+					// Not a scripting input. It is how an edit reaches the field's widgets on pages that are not
+					// rendered: without it pdf.js only finds the ones in the DOM, and a save writes the old text
+					// for all others. It also makes the document's reset buttons work, which only write the
+					// annotation storage. Dropdowns and lists are not covered; pdf.js never syncs those.
+					fieldObjects:
+						fieldObjects && coversPage(fieldObjects, annotations, formWidgetScopeRef.current) ? fieldObjects : undefined
 				})
 
 				if (!current()) {
 					return
 				}
 
+				keepStoredText(annotationDiv, pdfDocument.annotationStorage)
 				hardenFormWidgets(annotationDiv, formWidgetScopeRef.current)
+
+				entry.settled = true
+
+				// A zoom that settled while this page was being drawn left it for now.
+				rasteriseAtZoom()
 			} catch (error) {
 				const classification = classifyPdfError(error)
 
@@ -664,10 +735,14 @@ const Dom = ({
 			entry.detachSelection?.()
 			entry.detachSelection = null
 			entry.rendered = false
+			entry.settled = false
+			cancelPendingRaster(entry)
 
 			// Frees the decoded images and the operator list this page was holding.
 			entry.page?.cleanup()
-			discardCanvas(entry)
+			freeCanvas(entry.canvas)
+			entry.canvas = null
+			entry.viewport = null
 			entry.container.replaceChildren()
 		}
 
@@ -775,11 +850,7 @@ const Dom = ({
 
 			// clientWidth can be 0 if layout has not settled; a zero scale renders a zero-size canvas and
 			// dismisses the spinner over a blank document, which looks like a corrupt file.
-			const computeScale = () => {
-				const width = scrollElement.clientWidth
-
-				return width > 0 ? width / baseViewport.width : 1
-			}
+			const computeScale = () => pageScale(scrollElement.clientWidth, baseViewport.width, 1)
 
 			scaleRef.current = computeScale()
 
@@ -811,9 +882,10 @@ const Dom = ({
 
 			resizeObserver.observe(scrollElement)
 
-			// Re-rasterise the visible pages once a pinch settles. Debounced because the event fires
-			// continuously through the gesture and each re-render is real work; the byte cap in renderPage
-			// keeps a deep zoom from allocating without bound.
+			// Re-rasterise the rendered pages once a pinch settles. Debounced because the event fires
+			// continuously through the gesture and each re-render is real work; the byte cap in rasterRatio
+			// keeps a deep zoom from allocating without bound. Only the canvas depends on the zoom: rebuilding
+			// the page would drop a focused field, and with it the keyboard, right after iOS zoomed in on it.
 			const visualViewport = globalThis.visualViewport
 
 			const onZoom = () => {
@@ -830,14 +902,7 @@ const Dom = ({
 
 					zoomRef.current = next
 
-					for (const [pageNumber, entry] of entriesRef.current) {
-						if (!entry.rendered) {
-							continue
-						}
-
-						releasePage(pageNumber)
-						renderPage(pageNumber)
-					}
+					rasteriseAtZoom()
 				}, 220)
 			}
 
@@ -895,7 +960,11 @@ const Dom = ({
 					textLayer: null,
 					detachSelection: null,
 					page: null,
-					canvas: null
+					canvas: null,
+					viewport: null,
+					settled: false,
+					ratio: 0,
+					pendingRaster: null
 				})
 
 				observer.observe(container)
@@ -1071,6 +1140,10 @@ const Dom = ({
 				background,
 				paddingTop: paddingTop ? `${paddingTop}px` : undefined,
 				paddingBottom: paddingBottom ? `${paddingBottom}px` : undefined,
+				// The padded edges lie under the host's overlays. scrollIntoView, which a link into the document
+				// and a focused field go through, ignores padding and honours only these.
+				scrollPaddingTop: paddingTop ? `${paddingTop}px` : undefined,
+				scrollPaddingBottom: paddingBottom ? `${paddingBottom}px` : undefined,
 				// Panning alone suppresses pinch-zoom at the element level, so it has to be re-allowed
 				// explicitly alongside it.
 				touchAction: "pan-x pan-y pinch-zoom",
