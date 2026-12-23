@@ -48,12 +48,21 @@ vi.mock("@/components/ui/pressables", () => ({
 	PressableScale: ({
 		children,
 		onPress,
-		accessibilityLabel
+		className,
+		accessibilityLabel,
+		accessibilityRole
 	}: {
 		children?: ReactNode
 		onPress?: () => void
+		className?: string
 		accessibilityLabel?: string
-	}) => createElement("button", { "aria-label": accessibilityLabel, onClick: onPress }, children)
+		accessibilityRole?: string
+	}) =>
+		createElement(
+			"button",
+			{ "aria-label": accessibilityLabel, role: accessibilityRole, "data-class": className, onClick: onPress },
+			children
+		)
 }))
 vi.mock("@expo/vector-icons/Ionicons", () => ({ default: ({ name }: { name: string }) => createElement("i", { "data-icon": name }) }))
 vi.mock("@/components/floatingBar/progressBar", () => ({
@@ -68,6 +77,7 @@ vi.mock("@/components/floatingBar/progressBar", () => ({
 
 import AudioSlot from "@/components/floatingBar/audioSlot"
 import events from "@/lib/events"
+import { router } from "@/lib/router"
 
 const TARGET = {
 	playlistUuid: "pl",
@@ -128,6 +138,32 @@ describe("AudioSlot", () => {
 		fireEvent.click(container.querySelector('button[aria-label="play"]') as Element)
 
 		expect(mocks.audio.resume).toHaveBeenCalled()
+	})
+
+	// iOS hides every descendant of an accessibility element, so a nested toggle is unreachable with VoiceOver.
+	it("keeps play/pause outside the pressable that opens the playlists", () => {
+		const { container } = render(<AudioSlot />)
+		const toggle = container.querySelector('button[aria-label="pause"]')
+		const body = [...container.querySelectorAll("button")].find(button => button.textContent?.includes("Target Track.mp3"))
+
+		expect(toggle).not.toBeNull()
+		expect(body).toBeDefined()
+		expect(body?.contains(toggle)).toBe(false)
+		expect(body?.getAttribute("role")).toBe("button")
+
+		fireEvent.click(body as Element)
+
+		expect(router.push).toHaveBeenCalledWith("/playlists")
+		expect(mocks.audio.pause).not.toHaveBeenCalled()
+	})
+
+	it("gives play/pause a 44pt wide target next to the body, with no dead gap or padding between them", () => {
+		const { container } = render(<AudioSlot />)
+		const toggle = container.querySelector('button[aria-label="pause"]')
+		const row = toggle?.parentElement
+
+		expect(toggle?.getAttribute("data-class")?.split(" ")).toContain("w-11")
+		expect(row?.getAttribute("data-class")).not.toMatch(/\b(?:p[xytrbl]?|gap)-|\bitems-/)
 	})
 })
 

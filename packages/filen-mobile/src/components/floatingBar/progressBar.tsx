@@ -31,7 +31,6 @@ export function useProgressValue(initial: number, subscribe: (onNext: (next: num
 // Drives a worklet scaleX so per-tick progress updates never re-render the host slot.
 const ProgressBar = ({ progress }: { progress: SharedValue<number> }) => {
 	const textBlue500 = useResolveClassNames("text-blue-500")
-	const bgBackgroundTertiary = useResolveClassNames("bg-background-tertiary")
 
 	const animatedStyle = useAnimatedStyle(() => ({
 		transform: [
@@ -43,11 +42,11 @@ const ProgressBar = ({ progress }: { progress: SharedValue<number> }) => {
 
 	return (
 		<View
+			className="bg-background-tertiary"
 			style={{
 				height: PROGRESS_BAR_HEIGHT,
 				width: "100%",
-				overflow: "hidden",
-				backgroundColor: bgBackgroundTertiary.color as string | undefined
+				overflow: "hidden"
 			}}
 		>
 			<Animated.View

@@ -45,13 +45,16 @@ const AudioSlot = () => {
 	}
 
 	return (
-		<PressableScale
-			className="flex-1 flex-col overflow-hidden min-h-11"
-			rippleColor="transparent"
-			onPress={onBodyPress}
-		>
-			<View className="flex-row items-center px-3 py-2 gap-2 bg-transparent flex-1">
-				<View className="flex-row items-center gap-2 bg-transparent flex-1">
+		<View className="flex-1 flex-col overflow-hidden min-h-11 bg-transparent">
+			{/* Siblings, not nested: on iOS an accessibility element hides its descendants from VoiceOver.
+			    The row's padding sits on the two pressables, so every point of it responds. */}
+			<View className="flex-row bg-transparent flex-1">
+				<PressableScale
+					className="flex-row items-center pl-3 py-2 gap-2 flex-1"
+					rippleColor="transparent"
+					onPress={onBodyPress}
+					accessibilityRole="button"
+				>
 					<AudioThumbnail
 						pictureUri={pictureUri}
 						size={32}
@@ -86,9 +89,9 @@ const AudioSlot = () => {
 							{artistLabel}
 						</Text>
 					</View>
-				</View>
+				</PressableScale>
 				<PressableScale
-					className="shrink-0 size-5 items-center justify-center"
+					className="shrink-0 w-11 items-center justify-center"
 					rippleColor="transparent"
 					onPress={onTogglePlay}
 					accessibilityRole="button"
@@ -102,7 +105,7 @@ const AudioSlot = () => {
 				</PressableScale>
 			</View>
 			<AudioProgressBar />
-		</PressableScale>
+		</View>
 	)
 }
 
