@@ -210,6 +210,8 @@ interface FakeOutput extends AudioOutput {
 	seconds: number
 	isUsable: boolean
 	unlocks: number
+	// unlock(), idle() and active() in order.
+	calls: string[]
 	resumes: number
 	keepOpen: boolean[]
 	closes: number
@@ -223,6 +225,7 @@ function makeOutput(): FakeOutput {
 		seconds: 10,
 		isUsable: true,
 		unlocks: 0,
+		calls: [],
 		resumes: 0,
 		keepOpen: [],
 		closes: 0,
@@ -230,6 +233,7 @@ function makeOutput(): FakeOutput {
 		stateListener: null,
 		unlock: () => {
 			output.unlocks++
+			output.calls.push("unlock")
 		},
 		get usable() {
 			return output.isUsable
@@ -246,8 +250,12 @@ function makeOutput(): FakeOutput {
 		setMaster: level => {
 			output.masters.push(level)
 		},
-		idle: () => undefined,
-		active: () => undefined,
+		idle: () => {
+			output.calls.push("idle")
+		},
+		active: () => {
+			output.calls.push("active")
+		},
 		resume: () => {
 			output.resumes++
 		},
@@ -275,6 +283,8 @@ interface Harness {
 	warms: FakeElement[]
 	released: string[]
 	resolves: string[]
+	// The tracks whose source does not resolve.
+	unresolvable: Set<string>
 	metadata: (string | null)[]
 	edges: Map<string, TrackEdges>
 	alive: () => FakeElement[]
@@ -299,6 +309,7 @@ function makeHarness(options: HarnessOptions = {}): Harness {
 	const warms: FakeElement[] = []
 	const released: string[] = []
 	const resolves: string[] = []
+	const unresolvable = new Set<string>()
 	const metadata: (string | null)[] = []
 	const edges = new Map<string, TrackEdges>()
 	const output = makeOutput()
@@ -341,6 +352,10 @@ function makeHarness(options: HarnessOptions = {}): Harness {
 		resolveSource: t => {
 			resolves.push(t.uuid)
 
+			if (unresolvable.has(t.uuid)) {
+				return Promise.reject(new Error("does not resolve"))
+			}
+
 			const source: TrackSource = {
 				media: { kind: "url", url: `src:${t.uuid}` },
 				route: options.route ?? "direct",
@@ -373,6 +388,7 @@ function makeHarness(options: HarnessOptions = {}): Harness {
 		warms,
 		released,
 		resolves,
+		unresolvable,
 		metadata,
 		edges,
 		alive: () => [...mains, ...warms].filter(fake => !fake.disposed),
@@ -916,6 +932,34 @@ describe("skips the user asks for", () => {
 		expect(h.alive()).toHaveLength(1)
 	})
 
+	it("fades a cold target in over an outgoing already fading out alone, without raising it again", async () => {
+		enable({ manualTransition: "fade" })
+
+		const h = makeHarness()
+		const { out } = await start(h, [track("a"), track("b"), track("c")])
+
+		h.nextMainPlay.hold = true
+		void h.engine.playIndex(2)
+		await flush()
+		vi.advanceTimersByTime(3_000 + 1_300)
+		h.heldPlays[0]?.resolve()
+		await flush()
+
+		const target = h.mains.at(-1)
+
+		expect(target).not.toBe(out)
+		expect(out.disposed).toBe(false)
+		expect(out.gain?.events.filter(event => event.kind === "curve")).toHaveLength(1)
+		expect(target?.gain?.events.filter(event => event.kind === "curve")).toHaveLength(1)
+
+		// Gone where its own fade ends, not after a second one.
+		vi.advanceTimersByTime(250)
+		await flush()
+
+		expect(out.disposed).toBe(true)
+		expect(playing(h.alive())).toEqual([target])
+	})
+
 	it("cuts when the setting says so", async () => {
 		enable({ manualTransition: "cut" })
 
@@ -1284,6 +1328,35 @@ describe("transition edge cases", () => {
 		expect(warm.disposed).toBe(true)
 	})
 
+	it.each([
+		{ edit: "Add to queue", run: (engine: AudioEngine) => engine.enqueue([track("d")], "end"), next: "c" },
+		{ edit: "Play next", run: (engine: AudioEngine) => engine.enqueue([track("d")], "next"), next: "d" },
+		{ edit: "removing the row after it", run: (engine: AudioEngine) => engine.removeAt(2), next: "e" },
+		{ edit: "removing the row before it", run: (engine: AudioEngine) => engine.removeAt(0), next: "c" }
+	])("finishes a short-fade skip still starting after $edit", async ({ run, next }) => {
+		enable({ manualTransition: "fade" })
+
+		const h = makeHarness()
+		const { out, warm } = await start(h, [track("a"), track("b"), track("c"), track("e")])
+		const control = warm.holdPlay()
+
+		void h.engine.skipNext()
+		await flush()
+		void run(h.engine)
+		await flush()
+		control.resolve()
+		await flush()
+		vi.advanceTimersByTime(1_600)
+		await flush()
+
+		const state = useAudioStore.getState()
+
+		expect(state.queue[state.currentIndex]?.uuid).toBe("b")
+		expect(playing(h.alive())).toEqual([warm])
+		expect(out.disposed).toBe(true)
+		expect(h.resolves).toEqual(["a", "b", next])
+	})
+
 	it("starts the output from Try again", async () => {
 		enable()
 
@@ -1356,6 +1429,111 @@ describe("transition edge cases", () => {
 	})
 })
 
+describe("an output unlocked for a transport that stays silent", () => {
+	it("idles again after Previous restarts a paused track, and not while it plays", async () => {
+		enable()
+
+		const h = makeHarness()
+		const { out } = await start(h)
+
+		await h.engine.skipPrevious()
+
+		expect(out.seeks.at(-1)).toBe(0)
+		expect(h.output.calls).not.toContain("idle")
+
+		h.engine.pause()
+		out.setSample({ currentTimeMs: 100_000 })
+		await h.engine.skipPrevious()
+
+		expect(h.output.calls.slice(-2)).toEqual(["unlock", "idle"])
+	})
+
+	it("idles after the feature is turned on while paused, and not while it plays", async () => {
+		const h = makeHarness()
+
+		await start(h)
+		h.engine.pause()
+		h.output.calls.length = 0
+		enable()
+
+		expect(h.output.calls).toEqual(["unlock", "idle"])
+
+		useSmoothTransitionsStore.setState({ prefs: DEFAULT_SMOOTH_TRANSITIONS_PREFS })
+		h.engine.resume()
+		await flush()
+		h.output.calls.length = 0
+		enable()
+
+		expect(h.output.calls).toEqual(["unlock"])
+	})
+
+	it("idles after the feature is turned on with the queue cleared", async () => {
+		const h = makeHarness()
+
+		await start(h)
+		h.engine.clearQueue()
+		h.output.calls.length = 0
+		enable()
+
+		expect(h.output.calls).toEqual(["unlock", "idle"])
+	})
+
+	it.each([true, false])("idles once a cleared queue is back, unless it plays (playing %s)", async wasPlaying => {
+		enable()
+
+		const h = makeHarness()
+
+		await start(h)
+
+		if (!wasPlaying) {
+			h.engine.pause()
+		}
+
+		const snapshot = h.engine.queueSnapshot()
+
+		if (snapshot === null) {
+			throw new Error("nothing to restore")
+		}
+
+		h.engine.clearQueue()
+		h.output.calls.length = 0
+		await h.engine.restoreQueue(snapshot)
+		await flush()
+
+		expect(h.output.calls).toEqual(["unlock", wasPlaying ? "active" : "idle"])
+		expect(h.mains.at(-1)?.gain).not.toBeNull()
+	})
+
+	it("on WebKit closes the output of a queue restored paused after the idle close", async () => {
+		enable()
+
+		const h = makeHarness({ webkit: true })
+
+		await start(h)
+		h.engine.pause()
+
+		const snapshot = h.engine.queueSnapshot()
+
+		if (snapshot === null) {
+			throw new Error("nothing to restore")
+		}
+
+		h.engine.clearQueue()
+		await h.engine.restoreQueue(snapshot)
+		await flush()
+
+		const restored = h.mains.at(-1)
+		const closes = h.output.closes
+
+		expect(restored?.disposed).toBe(false)
+
+		vi.advanceTimersByTime(5 * 60_000)
+
+		expect(restored?.disposed).toBe(true)
+		expect(h.output.closes).toBe(closes + 1)
+	})
+})
+
 describe("WebKit output lifetime", () => {
 	it("closes the output when the queue ends", async () => {
 		enable()
@@ -1401,6 +1579,299 @@ describe("WebKit output lifetime", () => {
 
 		expect(reloaded?.loads).toEqual(["src:a"])
 		expect(reloaded?.seeks.at(-1)).toBe(120)
+	})
+
+	it("starts a track picked again after that long pause at 0:00", async () => {
+		enable()
+
+		const h = makeHarness({ webkit: true })
+		const { out } = await start(h)
+
+		out.setSample({ currentTimeMs: 120_000 })
+		h.engine.pause()
+		vi.advanceTimersByTime(5 * 60_000)
+
+		await h.engine.enqueueAndPlay([track("a"), track("b")], 0)
+		await flush()
+
+		expect(h.mains.at(-1)?.loads).toEqual(["src:a"])
+		expect(h.mains.at(-1)?.seeks).toEqual([])
+	})
+
+	it("plays from where the user seeks once the ended queue's element is gone", async () => {
+		enable()
+
+		const h = makeHarness({ webkit: true })
+
+		await h.engine.enqueueAndPlay([track("a")], 0)
+		await flush()
+		h.mains[0]?.fire("onEnded")
+		await flush()
+
+		expect(h.mains[0]?.disposed).toBe(true)
+
+		h.engine.seek(60)
+		h.engine.resume()
+		await flush()
+
+		expect(h.mains.at(-1)?.loads).toEqual(["src:a"])
+		expect(h.mains.at(-1)?.seeks).toEqual([60])
+	})
+
+	it("closes the output Previous opens again after a long pause", async () => {
+		enable()
+
+		const h = makeHarness({ webkit: true })
+		const { out } = await start(h)
+
+		out.setSample({ currentTimeMs: 120_000 })
+		h.engine.pause()
+		vi.advanceTimersByTime(5 * 60_000)
+
+		const closes = h.output.closes
+
+		await h.engine.skipPrevious()
+
+		expect(h.output.calls.slice(-2)).toEqual(["unlock", "idle"])
+
+		vi.advanceTimersByTime(5 * 60_000)
+
+		expect(h.output.closes).toBe(closes + 1)
+	})
+
+	it("closes the output Previous and Next open again once the queue ended", async () => {
+		enable()
+
+		const h = makeHarness({ webkit: true })
+
+		await h.engine.enqueueAndPlay([track("a")], 0)
+		await flush()
+		h.mains[0]?.fire("onEnded")
+		await flush()
+
+		const closes = h.output.closes
+
+		await h.engine.skipPrevious()
+		vi.advanceTimersByTime(5 * 60_000)
+
+		expect(h.output.closes).toBe(closes + 1)
+
+		// Next stops at the start for good: the output goes with it.
+		await h.engine.skipNext()
+
+		expect(h.output.closes).toBe(closes + 2)
+	})
+
+	it("closes the output around a paused element that cannot be routed, and keeps the element", async () => {
+		enable()
+
+		const h = makeHarness({ webkit: true, route: "session" })
+		const { out } = await start(h)
+
+		h.engine.pause()
+
+		const closes = h.output.closes
+
+		vi.advanceTimersByTime(5 * 60_000)
+
+		expect(out.disposed).toBe(false)
+		expect(h.output.closes).toBe(closes + 1)
+
+		h.engine.resume()
+		await flush()
+
+		expect(h.mains).toHaveLength(1)
+		expect(useAudioStore.getState().status).toBe("playing")
+	})
+
+	it("closes the output after a refused play() held the track paused", async () => {
+		enable()
+
+		const h = makeHarness({ webkit: true })
+
+		h.nextMainPlay.reject = true
+		await h.engine.enqueueAndPlay([track("a"), track("b")], 0)
+		await flush()
+
+		expect(useAudioStore.getState().status).toBe("paused")
+
+		const closes = h.output.closes
+
+		vi.advanceTimersByTime(5 * 60_000)
+
+		expect(h.output.closes).toBe(closes + 1)
+	})
+
+	it("plays a refused track from where it stood on a return to the tab after the idle close", async () => {
+		const page = Object.assign(new EventTarget(), { visibilityState: "visible" })
+
+		vi.stubGlobal("document", page)
+
+		try {
+			enable()
+
+			const h = makeHarness({ webkit: true })
+
+			h.engine.bindLifecycle()
+			h.nextMainPlay.reject = true
+			await h.engine.enqueueAndPlay([track("a"), track("b")], 0)
+			await flush()
+			h.engine.seek(30)
+			vi.advanceTimersByTime(5 * 60_000)
+
+			expect(h.mains[0]?.disposed).toBe(true)
+			expect(useAudioStore.getState().status).toBe("paused")
+
+			page.dispatchEvent(new Event("visibilitychange"))
+			await flush()
+
+			expect(h.mains).toHaveLength(2)
+			expect(h.mains[1]?.loads).toEqual(["src:a"])
+			expect(h.mains[1]?.seeks).toEqual([30])
+			expect(useAudioStore.getState().status).toBe("playing")
+		} finally {
+			vi.unstubAllGlobals()
+		}
+	})
+
+	it.each([
+		["stopped at the queue end", (h: Harness) => h.engine.skipNext()],
+		[
+			"cleared and put back",
+			async (h: Harness) => {
+				const snapshot = h.engine.queueSnapshot()
+
+				h.engine.clearQueue()
+
+				if (snapshot !== null) {
+					await h.engine.restoreQueue(snapshot)
+				}
+			}
+		]
+	])("leaves a refused track %s paused on a return to the tab", async (_, settle) => {
+		const page = Object.assign(new EventTarget(), { visibilityState: "visible" })
+
+		vi.stubGlobal("document", page)
+
+		try {
+			enable()
+
+			const h = makeHarness({ webkit: true })
+
+			h.engine.bindLifecycle()
+			h.nextMainPlay.reject = true
+			await h.engine.enqueueAndPlay([track("a")], 0)
+			await flush()
+			await settle(h)
+			await flush()
+
+			expect(useAudioStore.getState().status).toBe("paused")
+
+			page.dispatchEvent(new Event("visibilitychange"))
+			await flush()
+
+			expect(useAudioStore.getState().status).toBe("paused")
+		} finally {
+			vi.unstubAllGlobals()
+		}
+	})
+
+	it.each([
+		[
+			"the queue ended and a seek",
+			60,
+			(h: Harness, out: FakeElement | undefined) => {
+				out?.fire("onEnded")
+				h.engine.seek(60)
+			}
+		],
+		[
+			"a long pause",
+			120,
+			(h: Harness, out: FakeElement | undefined) => {
+				out?.setSample({ currentTimeMs: 120_000 })
+				h.engine.pause()
+				vi.advanceTimersByTime(5 * 60_000)
+			}
+		]
+	])("plays a lone track warmed for its next lap from the kept position after %s", async (_, seconds, stop) => {
+		enable()
+
+		const h = makeHarness({ webkit: true })
+
+		await h.engine.enqueueAndPlay([track("a")], 0)
+		await flush()
+		stop(h, h.mains[0])
+		await flush()
+
+		expect(h.mains[0]?.disposed).toBe(true)
+
+		h.engine.setLoopMode("all")
+		await flush()
+
+		const warm = h.warms.at(-1)
+
+		expect(warm?.loads).toEqual(["src:a"])
+
+		h.engine.resume()
+		await flush()
+
+		expect(warm?.plays).toBe(1)
+		expect(warm?.seeks).toEqual([seconds])
+		expect(useAudioStore.getState().positionMs).toBe(seconds * 1000)
+	})
+
+	it("keeps a seek into a track that did not load past the idle close", async () => {
+		enable()
+
+		const h = makeHarness({ webkit: true })
+		const { out } = await start(h, [track("a"), track("b"), track("c")])
+
+		// Paused before the picked track loaded, and its load failed: the element still holds the track before it.
+		h.unresolvable.add("c")
+
+		const picked = h.engine.playIndex(2)
+
+		h.engine.pause()
+		await picked
+		await flush()
+		h.engine.seek(60)
+		vi.advanceTimersByTime(5 * 60_000)
+
+		expect(out.disposed).toBe(true)
+
+		h.unresolvable.clear()
+		h.engine.resume()
+		await flush()
+
+		expect(h.mains.at(-1)?.loads).toEqual(["src:c"])
+		expect(h.mains.at(-1)?.seeks).toEqual([60])
+	})
+
+	it("leaves the output to a track still loading when the idle close comes due", async () => {
+		enable()
+
+		const h = makeHarness({ webkit: true })
+
+		await start(h, [track("a"), track("b"), track("c")])
+		h.engine.pause()
+
+		const closes = h.output.closes
+
+		vi.advanceTimersByTime(5 * 60_000 - 1)
+
+		const picked = h.engine.playIndex(2)
+
+		expect(useAudioStore.getState().status).toBe("loading")
+
+		vi.advanceTimersByTime(1)
+
+		expect(h.output.closes).toBe(closes)
+
+		await picked
+		await flush()
+
+		expect(useAudioStore.getState().status).toBe("playing")
 	})
 
 	it("keeps the output through a short pause", async () => {

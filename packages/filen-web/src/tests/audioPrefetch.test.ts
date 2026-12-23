@@ -393,6 +393,77 @@ describe("prefetch — teardown on jump / rebuild", () => {
 		expect(h.prefetchFakes[0]?.calls.dispose).toBe(1)
 	})
 
+	it.each(["its source resolves", "its play() is pending"])(
+		"warms the track after a picked one paused while %s, once it resumes",
+		async when => {
+			const h = makeHarness()
+
+			await h.engine.enqueueAndPlay([track("a"), track("b"), track("c"), track("d")], 0)
+			await flush()
+
+			const gate = Promise.withResolvers<undefined>()
+
+			if (when === "its source resolves") {
+				h.resolveSource.mockImplementationOnce(async t => {
+					await gate.promise
+
+					return urlSource(`src:${t.uuid}`, released)
+				})
+			} else {
+				h.mainFakes[0]?.setPlayImpl(() => gate.promise)
+			}
+
+			void h.engine.playIndex(2)
+			await flush()
+			h.engine.pause()
+			gate.resolve(undefined)
+			await flush()
+			h.engine.resume()
+			await flush()
+
+			const live = h.prefetchFakes.filter(fake => fake.calls.dispose === 0)
+
+			expect(live.map(fake => fake.calls.load)).toEqual([["src:d"]])
+			expect(h.resolveSource.mock.calls.map(([t]) => t.uuid)).toEqual(["a", "b", "c", "d"])
+
+			// Nothing changed since: a pause and resume costs nothing.
+			h.engine.pause()
+			h.engine.resume()
+			await flush()
+
+			expect(h.resolveSource).toHaveBeenCalledTimes(4)
+		}
+	)
+
+	it("keeps the warmed first track of the next shuffle lap through pauses", async () => {
+		const h = makeHarness()
+
+		useAudioStore.setState({ loopMode: "all" })
+		await h.engine.enqueueAndPlay([track("a"), track("b"), track("c"), track("d")], 0, { shuffle: true })
+		await flush()
+
+		for (let i = 0; i < 3; i++) {
+			await h.engine.skipNext()
+			await flush()
+		}
+
+		const resolves = h.resolveSource.mock.calls.length
+		const live = h.prefetchFakes.at(-1)
+
+		const random = vi.spyOn(Math, "random")
+
+		// A reshuffle on any of these resumes would put another track first.
+		for (const draw of [0, 0.3, 0.6, 0.9]) {
+			random.mockReturnValue(draw)
+			h.engine.pause()
+			h.engine.resume()
+			await flush()
+		}
+
+		expect(h.resolveSource).toHaveBeenCalledTimes(resolves)
+		expect(live?.calls.dispose).toBe(0)
+	})
+
 	// With "a" pinned the shuffle swaps the other two once: a draw of 0.5 or above keeps "b" next, below puts "c" next.
 	it.each([
 		{ random: 0.75, next: "b", resolves: 2 },
@@ -710,6 +781,18 @@ describe("metadata extraction — current + one-ahead only", () => {
 		await flush()
 
 		expect(h.resolveCover).not.toHaveBeenCalled()
+	})
+
+	it("asks about a known track that holds a picture stream, so its verdict is made this session", async () => {
+		const h = makeHarness()
+
+		putTrackTags("a", { ...record("A", false), oggVideo: { codec: "vp8", codecString: "vp8", width: 320, height: 240 } })
+		putTrackTags("b", { ...record("B", false), oggVideo: null })
+
+		await h.engine.enqueueAndPlay([track("a"), track("b")], 0)
+		await flush()
+
+		expect(h.resolveCover.mock.calls.map(call => call[0].uuid)).toEqual(["a"])
 	})
 
 	it("reads again a cover the LRU evicted", async () => {

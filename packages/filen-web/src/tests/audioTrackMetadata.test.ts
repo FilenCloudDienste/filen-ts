@@ -484,6 +484,26 @@ describe("TrackMetadataService", () => {
 			])
 		})
 
+		it("hands a stored record's facts on when the player asks for its cover, without a read", async () => {
+			const onOggVideo = vi.fn<NonNullable<TrackMetadataDeps["onOggVideo"]>>()
+			const { service, deps } = makeService({ onOggVideo })
+			const thumb = new Blob(["thumb"])
+
+			fakeKv.set(trackTagsKey("a"), stringifyEnvelope(record({ oggVideo: facts })))
+			fakeKv.set(trackTagsKey("b"), stringifyEnvelope(record({ cover: true, oggVideo: facts })))
+			fakeKv.set(trackTagsKey("c"), stringifyEnvelope(record({ oggVideo: null })))
+			deps.readThumbnail.mockResolvedValue(thumb)
+
+			expect(await service.playbackCover(ogg("a"))).toEqual({ cover: null })
+			expect(await service.playbackCover(ogg("b"))).toEqual({ cover: thumb })
+			expect(await service.playbackCover(ogg("c"))).toEqual({ cover: null })
+			expect(onOggVideo.mock.calls.map(([track, found]) => [track.uuid, found])).toEqual([
+				["a", facts],
+				["b", facts]
+			])
+			expect(deps.readRemote).not.toHaveBeenCalled()
+		})
+
 		it("never re-reads a record of any other file for it", async () => {
 			const { service, deps } = makeService()
 

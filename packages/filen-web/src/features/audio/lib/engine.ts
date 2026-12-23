@@ -77,7 +77,7 @@ const START_LATENCY_WEIGHT = 0.3
 const START_LATENCY_MARGIN = 1.5
 const MAX_START_LATENCY_MS = 1_000
 
-// WebKit never suspends its context while paused (its resume can stay silent), so a long pause hands the routed element
+// WebKit never suspends its context while paused (its resume can stay silent), so a long pause hands a routed element
 // back and closes the context; the next play, a gesture, starts a new one.
 const WEBKIT_IDLE_CLOSE_MS = 5 * 60_000
 
@@ -274,7 +274,8 @@ interface Fading {
 	element: AudioElementAdapter
 	source: TrackSource | null
 	timer: ReturnType<typeof setTimeout> | null
-	// Wall time the fade is over, for a background tab whose timers were held back.
+	// Wall time the fade is over, for a background tab whose timers were held back. Infinite while a cold target loads
+	// and nothing fades yet.
 	endsAt: number
 }
 
@@ -375,7 +376,8 @@ export class AudioEngine {
 	// The retries a lost stream of the current track had: from where, and how many.
 	private streamRetry: { uuid: string; ms: number; attempts: number } | null = null
 	private streamRetryTimer: ReturnType<typeof setTimeout> | null = null
-	// Where a reload (a degrade, a stream retry, an offline hold) resumes the track.
+	// Where the next load of the current track starts it: a reload's position (a degrade, a stream retry, an offline
+	// hold), or a seek made while no element held it. Forgotten once another track, or the start of this one, is picked.
 	private pendingResume: { uuid: string; ms: number } | null = null
 	private watchdog: WatchdogState = INITIAL_WATCHDOG_STATE
 	// A stall of the current track under way (onMediaEvent).
@@ -539,7 +541,8 @@ export class AudioEngine {
 			onEnded: () => {
 				this.endStall()
 
-				if (this.holdsCurrent()) {
+				// Firefox and WebKit end a paused element sought to its end: that starts nothing.
+				if (this.holdsCurrent() && useAudioStore.getState().status !== "paused") {
 					void this.handleTrackEnd()
 				}
 			},
@@ -896,6 +899,10 @@ export class AudioEngine {
 				this.prepareLevel(element, source, index)
 			}
 		}
+
+		if (next.enabled && !previous.enabled) {
+			this.idleUnlessPlaying()
+		}
 	}
 
 	// ── Smooth transitions: edges and the plan ──
@@ -1204,6 +1211,7 @@ export class AudioEngine {
 		}
 
 		this.starting = null
+		this.pendingResume = null
 
 		const outgoingSource = this.currentSource
 
@@ -1540,6 +1548,7 @@ export class AudioEngine {
 		useAudioStore.getState().setStatus("paused")
 		this.deps.mediaSession?.setPlaybackState("paused")
 		this.deps.smoothTransitions?.output.idle()
+		this.armIdleClose()
 	}
 
 	private ensureElement(source: TrackSource | null): AudioElementAdapter {
@@ -1751,8 +1760,9 @@ export class AudioEngine {
 		this.publishMetadata(track)
 		useAudioStore.getState().setStatus("loading")
 
-		// A track the user picked starts at 0:00, not past its leading silence.
-		if (options.manual === true && this.prefetchStartMs > 0) {
+		// A lone track warmed for its next lap still has the position kept for it. A track the user picked starts at 0:00,
+		// not past its leading silence.
+		if (!this.applyPendingResume(promoted, track.uuid) && options.manual === true && this.prefetchStartMs > 0) {
 			promoted.seek(0)
 		}
 
@@ -1823,8 +1833,9 @@ export class AudioEngine {
 
 	// Kicks off the cover (and, with it, tag) read for `track`. Skipped when the track's tags are known and
 	// either it has no cover or its cover is still in the cache; a cover the LRU evicted is read again,
-	// from the thumbnail cache when it is there, so a revisit normally costs no download. A no-op when no
-	// resolveCover dep was supplied.
+	// from the thumbnail cache when it is there, so a revisit normally costs no download. A track known to hold a
+	// picture stream is always asked for: whether this browser plays it as a video is decided anew each session. A
+	// no-op when no resolveCover dep was supplied.
 	private scheduleMetadata(track: QueueTrack): void {
 		if (!this.deps.resolveCover) {
 			return
@@ -1832,7 +1843,7 @@ export class AudioEngine {
 
 		const known = getTrackTags(track.uuid)
 
-		if (known !== undefined && (!known.cover || this.coverCache.get(track.uuid) !== undefined)) {
+		if (known !== undefined && !known.oggVideo && (!known.cover || this.coverCache.get(track.uuid) !== undefined)) {
 			return
 		}
 
@@ -2004,7 +2015,8 @@ export class AudioEngine {
 		}, MANUAL_FADE_MS + 50)
 	}
 
-	// The cold target of a "short fade" skip started: both gains move over the short fade.
+	// The cold target of a "short fade" skip started: both gains move over the short fade. An outgoing already fading out
+	// alone keeps its curve and its end; only the target's gain moves.
 	private fadeInto(element: AudioElementAdapter): void {
 		const smooth = this.deps.smoothTransitions
 		const fading = this.fading
@@ -2018,7 +2030,9 @@ export class AudioEngine {
 			return
 		}
 
-		if (fading.timer !== null) {
+		const fadingAlone = Number.isFinite(fading.endsAt)
+
+		if (!fadingAlone && fading.timer !== null) {
 			clearTimeout(fading.timer)
 			fading.timer = null
 		}
@@ -2038,9 +2052,12 @@ export class AudioEngine {
 			const t0 = smooth.output.contextSeconds + CURVE_LEAD_SECONDS
 			const curves = fadeCurves(outRouted.peak, inRouted.peak)
 
-			outRouted.gain.scheduleFade(curves.out, t0, MANUAL_FADE_MS / 1000)
 			inRouted.gain.scheduleFade(curves.in, t0, MANUAL_FADE_MS / 1000)
-			this.rescheduleFadeEnd(fading, MANUAL_FADE_MS)
+
+			if (!fadingAlone) {
+				outRouted.gain.scheduleFade(curves.out, t0, MANUAL_FADE_MS / 1000)
+				this.rescheduleFadeEnd(fading, MANUAL_FADE_MS)
+			}
 		})
 	}
 
@@ -2090,6 +2107,10 @@ export class AudioEngine {
 		this.publishMetadata(track)
 		useAudioStore.getState().setStatus("loading")
 
+		// The element no longer counts as holding the track, even where this loads the same one again: a seek or a
+		// resume meanwhile is for the source on its way.
+		this.loadedTrackUuid = null
+
 		const abort = new AbortController()
 
 		this.loadAbort = abort
@@ -2125,12 +2146,7 @@ export class AudioEngine {
 		element.load(source)
 		this.loadedTrackUuid = track.uuid
 
-		if (this.pendingResume?.uuid === track.uuid) {
-			element.seek(this.pendingResume.ms / 1000)
-			useAudioStore.getState().setPosition(this.pendingResume.ms)
-		}
-
-		this.pendingResume = null
+		this.applyPendingResume(element, track.uuid)
 
 		// The fresh element could not be routed after all: a cut instead of a fade.
 		if (this.fading !== null && !this.routed.has(element)) {
@@ -2145,6 +2161,23 @@ export class AudioEngine {
 		}
 
 		await this.playAndSettle(element, generation, pauseGeneration, options)
+	}
+
+	// Seeks the element that now takes `uuid` to the position kept for it, if there is one: whether it did. Any other
+	// track's is forgotten.
+	private applyPendingResume(element: AudioElementAdapter, uuid: string): boolean {
+		const pending = this.pendingResume
+
+		this.pendingResume = null
+
+		if (pending?.uuid !== uuid) {
+			return false
+		}
+
+		element.seek(pending.ms / 1000)
+		useAudioStore.getState().setPosition(pending.ms)
+
+		return true
 	}
 
 	// Releases the outgoing source when another replaces it (or none, `null`).
@@ -2485,13 +2518,25 @@ export class AudioEngine {
 		}
 
 		this.bumpLoadGeneration()
+		this.pendingResume = null
+		this.playRefused = false
 		this.element?.pause()
 		this.teardownPrefetch()
 
 		const state = useAudioStore.getState()
 
+		// Really at the start: resuming in place, and the pause's own timeupdate, read the element.
+		if (this.holdsCurrent()) {
+			this.element?.seek(0)
+		}
+
 		state.setStatus(state.queue.length === 0 ? "idle" : "paused")
 		state.setPosition(0)
+
+		if (state.queue.length > 0) {
+			this.deps.mediaSession?.setPositionState({ currentTimeMs: 0, durationMs: state.durationMs, paused: true, ended: false })
+		}
+
 		this.deps.mediaSession?.setPlaybackState(state.queue.length === 0 ? "none" : "paused")
 		this.deps.smoothTransitions?.output.idle()
 
@@ -2501,9 +2546,12 @@ export class AudioEngine {
 		}
 	}
 
-	// Paused on WebKit with a routed element: the output goes after a long pause, the position kept.
+	// Paused on WebKit with an open output, whether or not an element plays through it: the output goes after a long
+	// pause, the position kept.
 	private armIdleClose(): void {
-		if (this.deps.smoothTransitions?.webkit !== true || this.element === null || !this.routed.has(this.element)) {
+		const smooth = this.deps.smoothTransitions
+
+		if (smooth?.webkit !== true || smooth.output.contextState === "closed") {
 			return
 		}
 
@@ -2514,6 +2562,18 @@ export class AudioEngine {
 		}, WEBKIT_IDLE_CLOSE_MS)
 	}
 
+	// The output was unlocked, but nothing plays or is about to: it idles again.
+	private idleUnlessPlaying(): void {
+		const status = useAudioStore.getState().status
+
+		if (status === "playing" || status === "loading") {
+			return
+		}
+
+		this.deps.smoothTransitions?.output.idle()
+		this.armIdleClose()
+	}
+
 	private clearIdleClose(): void {
 		if (this.idleCloseTimer !== null) {
 			clearTimeout(this.idleCloseTimer)
@@ -2521,26 +2581,33 @@ export class AudioEngine {
 		}
 	}
 
-	// Hands a paused routed element back and closes the output when nothing else holds it. The track reloads on the
-	// next play (a gesture, which starts a new context), from where it stood when `keepPosition`.
+	// Closes the output unless something plays or is about to. A routed element is handed back first: its track reloads
+	// on the next play (a gesture, which starts a new context), from where it stood when `keepPosition`. A plain one
+	// does not hold the output and stays.
 	private releaseIdleOutput(keepPosition: boolean): void {
 		const element = this.element
+		const status = useAudioStore.getState().status
 
 		this.clearIdleClose()
 
-		if (element === null || !this.routed.has(element) || useAudioStore.getState().status === "playing") {
+		if (status === "playing" || status === "loading") {
 			return
 		}
 
-		if (keepPosition && this.loadedTrackUuid !== null) {
-			this.pendingResume = { uuid: this.loadedTrackUuid, ms: element.sample().currentTimeMs }
+		this.teardownPrefetch()
+
+		if (element !== null && this.routed.has(element)) {
+			// The element of another track (the picked one failed or still loads) says nothing about the current one's.
+			if (keepPosition && this.loadedTrackUuid !== null && this.holdsCurrent()) {
+				this.pendingResume = { uuid: this.loadedTrackUuid, ms: element.sample().currentTimeMs }
+			}
+
+			this.retire(element)
+			this.element = null
+			this.loadedTrackUuid = null
+			this.swapSource(null)
 		}
 
-		this.teardownPrefetch()
-		this.retire(element)
-		this.element = null
-		this.loadedTrackUuid = null
-		this.swapSource(null)
 		this.deps.smoothTransitions?.output.closeIfUnused()
 	}
 
@@ -2621,6 +2688,7 @@ export class AudioEngine {
 
 		this.bumpLoadGeneration()
 		this.teardownPrefetch()
+		this.pendingResume = null
 		useAudioStore.getState().loadQueue(load.queue, load.currentIndex, load.shuffleOrder)
 
 		if (options.shuffle !== undefined) {
@@ -2663,8 +2731,13 @@ export class AudioEngine {
 		}
 
 		state.setQueueState(insert.queue, insert.currentIndex, insert.shuffleOrder)
-		// A transition starting into a track the insert moved, or that is no longer next, waits.
-		this.parkStarting()
+
+		// A transition starting into a track the insert moved, or that is no longer next, waits. A skip's own target is
+		// current already, wherever it moved: it goes on starting.
+		if (this.starting?.advance !== null) {
+			this.parkStarting()
+		}
+
 		this.planStale = true
 		void this.schedulePrefetch()
 
@@ -2723,6 +2796,8 @@ export class AudioEngine {
 		}
 
 		await load
+		// Only now is there an element to hand back after a long pause.
+		this.idleUnlessPlaying()
 	}
 
 	public async playCurrent(): Promise<void> {
@@ -2770,7 +2845,8 @@ export class AudioEngine {
 					this.deps.mediaSession?.setPositionState(element.sample())
 					this.armTransitionTimer()
 
-					if (this.prefetchElement === null) {
+					// A track picked and paused before it played left the warm-up of the track before it.
+					if (this.prefetchElement === null || !this.committedStill()) {
 						void this.schedulePrefetch()
 					}
 				}
@@ -2870,14 +2946,10 @@ export class AudioEngine {
 		const state = useAudioStore.getState()
 		const current = state.queue[state.currentIndex]
 
-		// The track reloads toward a kept position (a stream retry waiting or loading, a track held on a failure or
-		// offline): the seek moves that position instead of the element, which does not hold the track. A retry still
-		// waiting is replaced by a load from there now, with its retries anew.
-		if (
-			current !== undefined &&
-			!this.holdsCurrent() &&
-			(this.pendingResume?.uuid === current.uuid || this.streamRetryTimer !== null)
-		) {
+		// No element holds the track (still loading, a stream retry waiting, held on a failure or offline, its element
+		// handed back): the seek sets where its load starts it, and leaves whatever another track's element plays alone. A
+		// retry still waiting is replaced by a load from there now, with its retries anew.
+		if (current !== undefined && !this.holdsCurrent()) {
 			this.pendingResume = { uuid: current.uuid, ms: targetMs }
 			state.setPosition(targetMs)
 			// The lock screen shows the kept position too.
@@ -2962,6 +3034,9 @@ export class AudioEngine {
 
 		const advance = this.committedOrCompute()
 
+		// Whatever is next, or the start the queue's end stops at, plays from 0:00.
+		this.pendingResume = null
+
 		if (advance === null) {
 			this.settleStopped()
 
@@ -2975,15 +3050,19 @@ export class AudioEngine {
 	public async skipPrevious(): Promise<void> {
 		this.unlockOutput()
 
-		const positionMs = this.element ? this.element.sample().currentTimeMs : useAudioStore.getState().positionMs
+		// While the picked track loads, the element still plays the one before it.
+		const positionMs =
+			this.element !== null && this.holdsCurrent() ? this.element.sample().currentTimeMs : useAudioStore.getState().positionMs
 		const result = smartPrevious(this.nav(), positionMs)
 
 		if (result.kind === "restart") {
 			this.seek(0)
+			this.idleUnlessPlaying()
 
 			return
 		}
 
+		this.pendingResume = null
 		useAudioStore.getState().setCurrent(result.index, result.shuffleOrder)
 		await this.loadAndPlay(result.index, { manual: true })
 	}
@@ -3001,6 +3080,7 @@ export class AudioEngine {
 
 		const order = state.shuffleEnabled ? buildShuffleOrder(state.queue.length, index) : []
 
+		this.pendingResume = null
 		state.setCurrent(index, order)
 		await this.loadAndPlay(index, { manual: true })
 	}
@@ -3045,8 +3125,13 @@ export class AudioEngine {
 		}
 
 		useAudioStore.getState().setQueueState(mutation.queue, mutation.currentIndex, mutation.shuffleOrder)
-		// A transition starting into a track the removal moved or took waits, or goes (parkStarting checks the uuid).
-		this.parkStarting()
+
+		// A transition starting into a track the removal moved or took waits, or goes (parkStarting checks the uuid). A
+		// skip's own target is current already, wherever it moved: it goes on starting.
+		if (this.starting?.advance !== null) {
+			this.parkStarting()
+		}
+
 		void this.schedulePrefetch()
 	}
 
@@ -3076,6 +3161,7 @@ export class AudioEngine {
 		this.gaplessOnlyUuid = null
 		this.pendingResume = null
 		this.streamRetry = null
+		this.playRefused = false
 		useAudioStore.getState().reset()
 		this.deps.mediaSession?.setMetadata(null)
 		this.deps.mediaSession?.setPlaybackState("none")
@@ -3131,13 +3217,14 @@ export class AudioEngine {
 	private reconcileOnVisible(): void {
 		this.finishFadeIfDue()
 
-		if (!this.element) {
-			return
-		}
-
+		// Whether or not the idle close took the element meanwhile: the track loads again from its kept position then.
 		if (this.playRefused && useAudioStore.getState().status === "paused") {
 			this.resume()
 
+			return
+		}
+
+		if (!this.element) {
 			return
 		}
 

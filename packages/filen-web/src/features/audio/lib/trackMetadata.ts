@@ -398,6 +398,11 @@ export class TrackMetadataService {
 
 		const known = getTrackTags(track.uuid)
 
+		// The verdict on a picture stream is kept for the session only, so a stored record's facts are handed on again.
+		if (known?.oggVideo) {
+			this.deps.onOggVideo?.(track, known.oggVideo)
+		}
+
 		if (known !== undefined && !known.cover) {
 			return { cover: null }
 		}

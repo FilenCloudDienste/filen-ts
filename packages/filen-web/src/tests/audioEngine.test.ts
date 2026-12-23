@@ -1739,6 +1739,42 @@ describe("handleTrackEnd", () => {
 		expect(useAudioStore.getState().currentIndex).toBe(0)
 	})
 
+	// Firefox and WebKit fire `ended` for a paused element sought to its end.
+	it.each(["off", "one"] as const)("stays paused on the track when a paused seek reaches its end, loop %s", async loopMode => {
+		const h = makeHarness()
+
+		useAudioStore.setState({ loopMode })
+
+		await h.engine.enqueueAndPlay([track("a"), track("b")], 0)
+		await flush()
+		h.engine.pause()
+		h.engine.seek(200)
+		h.fake.setSample({ currentTimeMs: 200_000, durationMs: 200_000, paused: true, ended: true })
+		h.events().onEnded()
+		await flush()
+
+		expect(useAudioStore.getState().currentIndex).toBe(0)
+		expect(useAudioStore.getState().status).toBe("paused")
+		expect(h.fake.calls.load).toEqual(["src:a"])
+		expect(h.fake.calls.play).toBe(1)
+	})
+
+	it("advances when the track ends before its play() settled", async () => {
+		const h = makeHarness()
+
+		h.fake.setPlayImpl(() => new Promise<void>(() => undefined))
+
+		void h.engine.enqueueAndPlay([track("a"), track("b")], 0)
+		await flush()
+
+		expect(useAudioStore.getState().status).toBe("loading")
+
+		h.events().onEnded()
+		await flush()
+
+		expect(useAudioStore.getState().currentIndex).toBe(1)
+	})
+
 	it("replays the same track under loop one without re-resolving or reloading it", async () => {
 		const h = makeHarness()
 
@@ -2088,6 +2124,244 @@ describe("transport", () => {
 
 		expect(h.fake.calls.seek).toContain(12)
 		expect(useAudioStore.getState().positionMs).toBe(12_000)
+	})
+
+	it("seeks the picked track, not the one still on the element, while it loads", async () => {
+		const h = makeHarness()
+		let release: ((source: TrackSource) => void) | undefined
+
+		await h.engine.enqueueAndPlay([track("a"), track("b"), track("c")], 0)
+		await flush()
+		h.resolveSource.mockImplementationOnce(
+			() =>
+				new Promise<TrackSource>(resolve => {
+					release = resolve
+				})
+		)
+		void h.engine.playIndex(2)
+		await flush()
+		h.engine.seek(10)
+
+		expect(h.fake.calls.seek).toEqual([])
+		expect(useAudioStore.getState().positionMs).toBe(10_000)
+
+		release?.(urlSource("src:c", released))
+		await flush()
+
+		expect(h.fake.calls.load).toEqual(["src:a", "src:c"])
+		expect(h.fake.calls.seek).toEqual([10])
+		expect(useAudioStore.getState().status).toBe("playing")
+	})
+
+	describe("while the track the element already holds loads again", () => {
+		// Track "a" plays at 5 s; `reload` starts its next load, which `finish` or `fail` settles.
+		async function reloading(reload: (h: Harness) => void) {
+			const h = makeHarness()
+			const pending: { finish: () => void; fail: () => void } = { finish: () => undefined, fail: () => undefined }
+
+			h.resolveSource.mockImplementationOnce(t =>
+				Promise.resolve({ ...urlSource(`src:${t.uuid}`, released), demote: () => undefined })
+			)
+			await h.engine.enqueueAndPlay([track("a")], 0)
+			await flush()
+			h.fake.setSample({ currentTimeMs: 5_000, durationMs: 200_000, paused: false, ended: false })
+			h.setNow(2_000)
+			h.events().onTimeUpdate()
+			h.resolveSource.mockImplementationOnce(
+				() =>
+					new Promise<TrackSource>((resolve, reject) => {
+						pending.finish = () => {
+							resolve(urlSource("again:a", released))
+						}
+						pending.fail = () => {
+							reject(new ErrorWithDTO(plainErrorDTO("gone", "FileNotFound")))
+						}
+					})
+			)
+			reload(h)
+			await flush()
+
+			return { h, pending }
+		}
+
+		function pickAgain(h: Harness): void {
+			void h.engine.playIndex(0)
+		}
+
+		it.each([
+			{ name: "picked again", reload: pickAgain },
+			{
+				name: "failed on its format",
+				reload: (h: Harness) => {
+					h.events().onError(() => Promise.resolve(mediaFailureDTO("format")))
+				}
+			}
+		])("a seek sets where the new source starts it ($name)", async ({ reload }) => {
+			const { h, pending } = await reloading(reload)
+
+			h.engine.seek(60)
+			// The old source plays on meanwhile.
+			h.setNow(3_000)
+			h.events().onTimeUpdate()
+
+			expect(h.fake.calls.seek).toEqual([])
+			expect(useAudioStore.getState().positionMs).toBe(60_000)
+
+			pending.finish()
+			await flush()
+
+			expect(h.fake.calls.load).toEqual(["src:a", "again:a"])
+			expect(h.fake.calls.seek).toEqual([60])
+			expect(useAudioStore.getState().status).toBe("playing")
+		})
+
+		it("a pause and a resume load it once more instead of playing the old source", async () => {
+			const { h, pending } = await reloading(pickAgain)
+
+			h.engine.seek(60)
+			h.engine.pause()
+			h.engine.resume()
+			await flush()
+			pending.finish()
+			await flush()
+
+			expect(h.fake.calls.load).toEqual(["src:a", "src:a"])
+			expect(h.fake.calls.seek).toEqual([60])
+			expect(useAudioStore.getState().status).toBe("playing")
+		})
+
+		it("a load that fails stops at the start, which the next play starts from", async () => {
+			const { h, pending } = await reloading(pickAgain)
+
+			h.engine.seek(60)
+			pending.fail()
+			await flush()
+
+			expect(useAudioStore.getState().status).toBe("paused")
+			expect(useAudioStore.getState().positionMs).toBe(0)
+
+			h.engine.resume()
+			await flush()
+
+			expect(h.fake.calls.load).toEqual(["src:a", "src:a"])
+			expect(h.fake.calls.seek).toEqual([])
+			expect(useAudioStore.getState().status).toBe("playing")
+		})
+	})
+
+	it.each([
+		{ from: 0, picked: 3, expected: 2 },
+		// Nowhere to step back to: the picked track goes on loading from 0:00.
+		{ from: 3, picked: 0, expected: 0 }
+	])("skipPrevious while track $picked loads goes to $expected and leaves the old track alone", async ({ from, picked, expected }) => {
+		const h = makeHarness()
+
+		await h.engine.enqueueAndPlay([track("a"), track("b"), track("c"), track("d")], from)
+		await flush()
+		h.fake.setSample({ currentTimeMs: 120_000, durationMs: 200_000, paused: false, ended: false })
+		h.resolveSource.mockImplementation(() => new Promise<TrackSource>(() => undefined))
+		void h.engine.playIndex(picked)
+		await flush()
+		void h.engine.skipPrevious()
+		await flush()
+
+		expect(useAudioStore.getState().currentIndex).toBe(expected)
+		expect(useAudioStore.getState().positionMs).toBe(0)
+		expect(h.fake.calls.seek).toEqual([])
+	})
+
+	it("stops at the start of the last track on Next, and plays from there", async () => {
+		const setPositionState = vi.fn<(sample: ElementSample) => void>()
+		const h = makeHarness({ mediaSession: { setMetadata: () => undefined, setPlaybackState: () => undefined, setPositionState } })
+
+		await h.engine.enqueueAndPlay([track("a")], 0)
+		await flush()
+
+		const sought: number[] = []
+
+		h.fake.adapter.seek = seconds => {
+			sought.push(seconds)
+			h.fake.setSample({ currentTimeMs: seconds * 1000, durationMs: 200_000, paused: true, ended: false })
+		}
+		h.setNow(2_000)
+		h.fake.setSample({ currentTimeMs: 120_000, durationMs: 200_000, paused: false, ended: false })
+		h.events().onTimeUpdate()
+
+		await h.engine.skipNext()
+
+		expect(sought).toEqual([0])
+		expect(setPositionState).toHaveBeenLastCalledWith({ currentTimeMs: 0, durationMs: 200_000, paused: true, ended: false })
+
+		// The pause's own timeupdate lands after the stop.
+		h.setNow(3_000)
+		h.events().onTimeUpdate()
+
+		expect(useAudioStore.getState().status).toBe("paused")
+		expect(useAudioStore.getState().positionMs).toBe(0)
+
+		h.engine.resume()
+		await flush()
+
+		expect(sought).toEqual([0])
+		expect(useAudioStore.getState().status).toBe("playing")
+	})
+
+	it("forgets a held track's position on Next at the queue end, which shows 0:00", async () => {
+		let online = true
+		const h = makeHarness({ isOnline: () => online })
+
+		await h.engine.enqueueAndPlay([track("a")], 0)
+		await flush()
+		h.fake.setSample({ currentTimeMs: 90_000, durationMs: 200_000, paused: false, ended: false })
+		online = false
+		h.events().onError(() => Promise.resolve(mediaFailureDTO("other")))
+		await flush()
+		online = true
+		await h.engine.skipNext()
+
+		expect(useAudioStore.getState().positionMs).toBe(0)
+
+		h.engine.resume()
+		await flush()
+
+		expect(h.fake.calls.load).toEqual(["src:a", "src:a"])
+		expect(h.fake.calls.seek).toEqual([])
+	})
+
+	it("starts a track left while held on a failure at 0:00 when it is picked again", async () => {
+		let online = true
+		const warms: FakeElement[] = []
+		const h = makeHarness({
+			isOnline: () => online,
+			createPrefetchElement: () => {
+				const warm = makeFakeElement()
+
+				warms.push(warm)
+
+				return warm.adapter
+			}
+		})
+
+		await h.engine.enqueueAndPlay([track("a"), track("b"), track("c")], 0)
+		await flush()
+		h.fake.setSample({ currentTimeMs: 60_000, durationMs: 200_000, paused: false, ended: false })
+		online = false
+		h.events().onError(() => Promise.resolve(mediaFailureDTO("other")))
+		await flush()
+		online = true
+
+		// The next track is warm: no cold load consumes the kept position.
+		await h.engine.skipNext()
+		await flush()
+
+		expect(useAudioStore.getState().currentIndex).toBe(1)
+
+		await h.engine.skipPrevious()
+		await flush()
+
+		expect(useAudioStore.getState().currentIndex).toBe(0)
+		expect(warms[0]?.calls.load).toEqual(["src:b", "src:a"])
+		expect(warms[0]?.calls.seek).toEqual([])
 	})
 
 	it("skipPrevious restarts the current track when past the threshold", async () => {
