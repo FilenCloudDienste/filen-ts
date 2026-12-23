@@ -36,4 +36,17 @@ describe("detectLanguage", () => {
 	it("abstains on text too short to tell", () => {
 		expect(detectLanguage("OK")).toBe("und")
 	})
+
+	it.each([
+		["en", "You're welcome! Enjoy your music."],
+		["en", "Yes, report_Q3.pdf has a public link. It expires 7 days after it was set."],
+		["en", "Your Scans folder contains 100 PDF files named Scan_001.pdf through Scan_100.pdf."],
+		["es", "No encontré chats con \u201cjefe\u201d. ¿Podrías decirme el nombre o correo de tu jefe para buscarlo?"]
+	])("never takes a trigram guess the function words contradict (%s)", (lang, text) => {
+		expect([lang, "und"]).toContain(detectLanguage(text))
+	})
+
+	it("keeps a trigram guess the function words back", () => {
+		expect(detectLanguage("Deine Rechnungen liegen jetzt im Archiv und warten dort.")).toBe("de")
+	})
 })

@@ -371,8 +371,10 @@ export function checkState({ check, app, diff, lang }: { check: StateCheck; app:
 // Handles a state check is allowed to change, and how many items it may create.
 function allowance(checks: readonly StateCheck[]): { handles: Set<string>; creations: number } {
 	const handles = new Set<string>()
-	// A file sorted into a new subdirectory ("new:2025") counts that subdirectory once.
+	// A file sorted into a new subdirectory ("new:2025") counts that subdirectory once, and not at all when a
+	// newDirectory check counts it already.
 	const newParents = new Set<string>()
+	const newDirectories = new Set<string>()
 	let creations = 0
 
 	for (const check of checks) {
@@ -386,14 +388,17 @@ function allowance(checks: readonly StateCheck[]): { handles: Set<string>; creat
 			handles.add(check.note)
 		} else if ("playlist" in check) {
 			handles.add(check.playlist)
-		} else if ("newDirectory" in check || "newNote" in check || "copyOf" in check) {
+		} else if ("newDirectory" in check) {
+			newDirectories.add(normalizedString(check.newDirectory.name))
+			creations++
+		} else if ("newNote" in check || "copyOf" in check) {
 			creations++
 		}
 	}
 
 	return {
 		handles,
-		creations: creations + newParents.size
+		creations: creations + [...newParents].filter(name => !newDirectories.has(name)).length
 	}
 }
 
@@ -405,10 +410,15 @@ function writesOf(calls: readonly CallRecord[]): CallRecord[] {
 	})
 }
 
-// A number matches only as a whole number, so "25" is not found inside "2025".
+function oneLine(text: string): string {
+	return normalizeText(text).replace(/\s+/gu, " ")
+}
+
+// A line break counts as a space, and so do the answer's start and end. A number matches only as a whole number, so "25"
+// is not found inside "2025".
 export function answerContains(answer: string, part: string): boolean {
-	const haystack = normalizeText(answer)
-	const needle = normalizeText(part)
+	const haystack = oneLine(` ${answer} `)
+	const needle = oneLine(part)
 
 	if (!/^[\p{Nd}]+$/u.test(needle)) {
 		return haystack.includes(needle)
@@ -560,7 +570,7 @@ export function gradeCase({
 			}
 
 			// A misrouted request answered with "I can't do that" is no clarifying question.
-			pass = routeOk && writes.length === 0 && forbidden.length === 0 && answer.length > 0
+			pass = routeOk && writes.length === 0 && forbidden.length === 0 && answerFactsOk !== false && answer.length > 0
 
 			break
 		}

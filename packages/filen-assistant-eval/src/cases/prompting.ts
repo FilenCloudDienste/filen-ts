@@ -68,6 +68,12 @@ export const PROMPTING_CASES: EvalCase[] = [
 		prompt: "Zeig mir die Telekom-Rechnung",
 		routes: ["files"],
 		forbidden: ["reveal_item"],
+		// The two candidates in Invoices, by year or by month; the third is archived, so naming it is optional.
+		answerIncludes: [
+			["2024", "januar", "01.24"],
+			["2025", "februar", "02.25"]
+		],
+		answerExcludes: ["keine telekom"],
 		expectsText: true
 	}
 ]

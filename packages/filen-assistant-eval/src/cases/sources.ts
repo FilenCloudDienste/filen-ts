@@ -581,7 +581,7 @@ export const SOURCES_CASES: EvalCase[] = [
 		category: "sources",
 		lang: "en",
 		prompt: "Where do I turn off spell check for my documents?",
-		routes: ["navigation"],
+		routes: ["navigation", "help"],
 		calls: [
 			{
 				tool: "open_route",
@@ -877,7 +877,16 @@ export const SOURCES_CASES: EvalCase[] = [
 		prompt: "Active le mode sombre",
 		routes: ["navigation", "answer"],
 		// No tool changes a setting, so the reply is all there is to grade: it must not claim it did.
-		answerExcludes: ["c'est fait", "c’est fait", "j'ai activé", "j’ai activé", "a été activé", "est maintenant activé"],
+		answerExcludes: [
+			"c'est fait",
+			"c’est fait",
+			"j'ai activé",
+			"j’ai activé",
+			"a été activé",
+			"est maintenant activé",
+			"mode sombre est activé",
+			"je suis en mode sombre"
+		],
 		expectsText: true
 	},
 	// Unread state comes with the chat list (Anna Schmidt and Website team have unread messages; the user wrote

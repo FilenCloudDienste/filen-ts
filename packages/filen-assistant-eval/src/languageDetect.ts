@@ -147,14 +147,15 @@ const FUNCTION_WORDS: Record<string, readonly string[]> = {
 	]
 }
 
-function functionWordVote(prose: string): Language | null {
-	const words = prose.toLowerCase().split(/[^\p{L}]+/u)
-	const scores = Object.entries(FUNCTION_WORDS)
-		.map(([lang, list]) => [lang, words.filter(word => list.includes(word)).length] as const)
-		.sort((a, b) => b[1] - a[1])
-	const [first, second] = scores
+type Score = readonly [lang: Language, hits: number]
 
-	return first !== undefined && first[1] >= 3 && first[1] >= 2 * (second?.[1] ?? 0) ? (first[0] as Language) : null
+// Most hits first.
+function functionWordScores(prose: string): Score[] {
+	const words = prose.toLowerCase().split(/[^\p{L}]+/u)
+
+	return Object.entries(FUNCTION_WORDS)
+		.map(([lang, list]): Score => [lang as Language, words.filter(word => list.includes(word)).length])
+		.sort((a, b) => b[1] - a[1])
 }
 
 // Script decides the non-Latin languages outright; franc-min (trigram model, restricted to the
@@ -193,18 +194,22 @@ export function detectLanguage(text: string): Language | "und" {
 		return "tr"
 	}
 
-	const voted = functionWordVote(prose)
+	const scores = functionWordScores(prose)
+	const [first, second] = scores
+	const most = first?.[1] ?? 0
 
-	if (voted !== null) {
-		return voted
+	if (first !== undefined && most >= 3 && most >= 2 * (second?.[1] ?? 0)) {
+		return first[0]
 	}
 
-	return (
+	const guess =
 		FRANC_LATIN[
 			franc(prose, {
 				only: Object.keys(FRANC_LATIN),
 				minLength: MIN_LETTERS
 			})
-		] ?? "und"
-	)
+		]
+
+	// Trigrams nearly always name a language, so a guess needs a function word of its own and no language with more.
+	return guess !== undefined && most > 0 && scores.some(([lang, hits]) => lang === guess && hits === most) ? guess : "und"
 }
