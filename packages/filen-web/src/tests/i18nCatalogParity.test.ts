@@ -3,7 +3,7 @@ import { readdirSync, readFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { catalogIssues, missingKeys, type Catalog } from "@filen/shared/tooling/i18n"
-import { DESKTOP_SHELL_STRINGS } from "@filen/shared/desktopShellStrings"
+import { DESKTOP_SHELL_BORROWED_STRINGS, DESKTOP_SHELL_STRINGS, DESKTOP_SHELL_STRING_MAX_LENGTH } from "@filen/shared/desktopShellStrings"
 import { SUPPORTED_LANGUAGES } from "@filen/shared/languages"
 import { EN_CATALOGS, EN_NAMESPACES } from "@/lib/i18n/catalog"
 import { offeredLanguages } from "@/lib/i18n/language"
@@ -168,5 +168,33 @@ describe("translated catalogs", () => {
 		}
 
 		expect(problems).toEqual([])
+	})
+
+	// The desktop app's main process drops a longer text and shows English for it.
+	it.runIf(TARGET_FILES.length > 0).each(TARGET_FILES)("%s keeps the desktop shell's strings within main's limit", file => {
+		const catalog = readNested(file)
+		const shell = Object.entries(catalog["settings"] ?? {}).filter(([key]) => /^shell[A-Z]/.test(key))
+		const borrowed = Object.values(DESKTOP_SHELL_BORROWED_STRINGS).map(({ namespace, key }): [string, string] => [
+			key,
+			catalog[namespace]?.[key] ?? ""
+		])
+		const tooLong = [...shell, ...borrowed]
+			.filter(([, text]) => text.length > DESKTOP_SHELL_STRING_MAX_LENGTH)
+			.map(([key, text]) => `${key} (${String(text.length)})`)
+
+		expect(shell.length).toBeGreaterThan(0)
+		expect(tooLong).toEqual([])
+	})
+
+	// The app creates the directory the sign-out dialog sends the files to.
+	it.runIf(TARGET_FILES.length > 0).each(TARGET_FILES)("%s names the directory for unsaved edits as the app creates it", file => {
+		const settings = readNested(file)["settings"] ?? {}
+		const directory = settings["shellOpenInAppUnsavedDirectory"] ?? DESKTOP_SHELL_STRINGS.shellOpenInAppUnsavedDirectory
+		const details = Object.entries(settings).filter(([key]) => key.startsWith("shellOpenInAppSignOutDetail_"))
+
+		expect(details.length).toBeGreaterThan(0)
+		expect(
+			details.filter(([, text]) => !text.includes(directory) && !text.includes(DESKTOP_SHELL_STRINGS.shellOpenInAppUnsavedDirectory))
+		).toEqual([])
 	})
 })

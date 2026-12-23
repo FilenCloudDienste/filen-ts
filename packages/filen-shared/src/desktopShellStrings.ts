@@ -166,7 +166,7 @@ export const DESKTOP_SHELL_STRINGS = {
 	/** Dialog (Windows) after a File Explorer command on an item the drive no longer holds (moved away or deleted). */
 	shellExplorerGone: "Filen cannot find this item in your drive. It may have been moved or deleted.",
 	/** Dialog (Windows) after "Share / create public link" on the Filen directory itself. */
-	shellExplorerRoot: "The Filen folder itself has no public link or versions.",
+	shellExplorerRoot: "The Filen directory itself has no public link or versions.",
 	/** Dialog title when signing out while the network drive still uploads. */
 	shellSignOutUploadingTitle: "The network drive is still uploading",
 	/** Dialog body when signing out while one file still uploads from the network drive. */
@@ -346,8 +346,8 @@ export interface DesktopShellStringsPayload {
 	strings: Record<string, string>
 }
 
-// Longest text main accepts per string from the page.
-export const DESKTOP_SHELL_STRING_MAX_LENGTH = 512
+// Longest text main accepts per string from the page. Translations run well past the English length.
+export const DESKTOP_SHELL_STRING_MAX_LENGTH = 2048
 
 /** `{{name}}` placeholders filled from `values`; an unknown placeholder stays as written. */
 export function formatShellString(template: string, values: Readonly<Record<string, string | number>>): string {

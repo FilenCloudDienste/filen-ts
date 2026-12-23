@@ -15,7 +15,7 @@ const PLURAL_SUFFIX = /_(?:zero|one|two|few|many|other)$/
 
 const payloadSchema = type({
 	language: "0 < string <= 35",
-	strings: { "[string]": type.string.atMostLength(DESKTOP_SHELL_STRING_MAX_LENGTH) }
+	strings: { "[string]": "unknown" }
 })
 
 type Values = Readonly<Record<string, string | number>>
@@ -63,8 +63,27 @@ export function shellPlural(base: PluralBase, count: number, values: Values = {}
 	return formatShellString(template ?? base, { count, ...values })
 }
 
-// Only known keys with non-empty text; null when the payload is malformed.
-function parsePayload(payload: unknown): { language: string; strings: Map<string, string> } | null {
+// Some translations quote the directory of unsaved edits by its English name, but it is created under the translated one.
+function nameUnsavedDirectory(texts: Map<string, string>): void {
+	const directory = texts.get("shellOpenInAppUnsavedDirectory")
+
+	if (directory === undefined) {
+		return
+	}
+
+	for (const [key, text] of texts) {
+		if (key.startsWith("shellOpenInAppSignOutDetail_")) {
+			texts.set(
+				key,
+				text.replace(DESKTOP_SHELL_STRINGS.shellOpenInAppUnsavedDirectory, () => directory)
+			)
+		}
+	}
+}
+
+// Only known keys with non-empty text. An over-long or non-string entry is dropped on its own, so its key falls back to
+// English; null when the payload is malformed or dropping leaves no text.
+function parsePayload(payload: unknown, warn: (message: string) => void): { language: string; strings: Map<string, string> } | null {
 	const parsed = payloadSchema(payload)
 
 	if (parsed instanceof type.errors) {
@@ -79,10 +98,32 @@ function parsePayload(payload: unknown): { language: string; strings: Map<string
 		return null
 	}
 
-	return {
-		language: supported,
-		strings: new Map(Object.entries(parsed.strings).filter(([key, text]) => text.length > 0 && isKnownKey(key)))
+	const accepted = new Map<string, string>()
+	const dropped: string[] = []
+
+	for (const [key, text] of Object.entries(parsed.strings)) {
+		if (!isKnownKey(key)) {
+			continue
+		}
+
+		if (typeof text !== "string" || text.length > DESKTOP_SHELL_STRING_MAX_LENGTH) {
+			dropped.push(key)
+		} else if (text.length > 0) {
+			accepted.set(key, text)
+		}
 	}
+
+	if (dropped.length > 0) {
+		warn(`shell strings dropped: ${dropped.join(", ")}`)
+
+		if (accepted.size === 0) {
+			return null
+		}
+	}
+
+	nameUnsavedDirectory(accepted)
+
+	return { language: supported, strings: accepted }
 }
 
 function sameStrings(next: ReadonlyMap<string, string>): boolean {
@@ -94,7 +135,7 @@ function sameStrings(next: ReadonlyMap<string, string>): boolean {
  * A malformed payload is ignored.
  */
 export function applyShellStrings(payload: unknown, file: AtomicFile, warn: (message: string) => void): boolean {
-	const next = parsePayload(payload)
+	const next = parsePayload(payload, warn)
 
 	if (next === null || (next.language === language && sameStrings(next.strings))) {
 		return false
@@ -118,7 +159,7 @@ export function applyShellStrings(payload: unknown, file: AtomicFile, warn: (mes
 export async function loadShellStrings(file: AtomicFile, warn: (message: string) => void): Promise<void> {
 	try {
 		const raw = await file.read()
-		const stored = raw === null ? null : parsePayload(JSON.parse(raw.toString("utf8")))
+		const stored = raw === null ? null : parsePayload(JSON.parse(raw.toString("utf8")), warn)
 
 		if (stored !== null) {
 			language = stored.language
