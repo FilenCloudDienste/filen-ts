@@ -36,10 +36,13 @@ const CEILING = 1000
 // Dedupe key for the account-root search (rootUuid === null).
 const ROOT_KEY = "__account_root__"
 
+// Returns `false` for a window it does not show, because its query has moved on.
+type SnapshotHandler = (snapshot: CacheSearchSnapshot) => boolean
+
 type OpenArgs = {
 	rootUuid: string | null
 	name: string
-	onSnapshot: (snapshot: CacheSearchSnapshot) => void
+	onSnapshot: SnapshotHandler
 	signal: AbortSignal
 }
 
@@ -59,6 +62,17 @@ function searchConfig(name: string): CacheSearchConfig {
 // arrives while the open is mid-network is always observed by the open's guards.
 type OpenToken = { cancelled: boolean }
 
+// A registered window that delivers nothing until `start`, which hands over its newest snapshot.
+type PendingWindow = { handle: CacheSearchWindowHandle; start: () => void }
+
+type Session = {
+	search: CacheSearchInterface
+	windowHandle: CacheSearchWindowHandle
+	onSnapshot: SnapshotHandler
+	// The names of the refilters the SDK has not answered yet. It runs them in order.
+	unanswered: string[]
+}
+
 /**
  * Silent singleton owning the SDK cache lifecycle that backs the live, cache-backed
  * drive search. NO UI / toasts (UX lives in the hook + components).
@@ -74,12 +88,20 @@ export class DriveSearch {
 	private versionSwept = false
 	private appStateSubscribed = false
 
-	private active: { search: CacheSearchInterface; windowHandle: CacheSearchWindowHandle } | null = null
+	private active: Session | null = null
 	private currentOpenToken: OpenToken | null = null
 	private inflightOpen: Promise<void> | null = null
 	private inflightRoot: string | null = null
-	// The filter the engine holds, re-issued as-is to re-read after a resync.
+	private inflightSignal: AbortSignal | null = null
+	// The latest filter given to the installed search, re-issued as-is to re-read after a resync.
 	private activeName = ""
+	// Settles once the search holds `activeName`; `false` when it could not be applied.
+	private refilter: Promise<boolean> = Promise.resolve(true)
+	// The caller does not show the current window. The SDK never repeats an identical one, so the next
+	// refilter has to read it again.
+	private windowOwed = false
+	// The latest name wanted from the open under way.
+	private openingName = ""
 	// Drives the store's `resyncing`: true from a root-covering Started until the results are final.
 	private readonly resyncGate = new SearchResyncGate(converging => {
 		useDriveSearchStore.getState().setResyncing(converging)
@@ -192,7 +214,7 @@ export class DriveSearch {
 	/**
 	 * Open (or re-target) the single live search over `rootUuid`'s subtree (account
 	 * root when `null`). Concurrent calls for the same root return the in-flight
-	 * promise (absorbs StrictMode double-mount). The caller's `onSnapshot` receives the
+	 * promise unless it was aborted (absorbs StrictMode double-mount). The caller's `onSnapshot` receives the
 	 * initial window plus every live update; `signal` (a raw AbortSignal) cancels an
 	 * in-flight create on close/clear. Rejects if `createSearch` fails (the hook treats
 	 * a rejected open as terminal).
@@ -200,16 +222,18 @@ export class DriveSearch {
 	public open(args: OpenArgs): Promise<void> {
 		const key = args.rootUuid ?? ROOT_KEY
 
-		if (this.inflightOpen !== null && this.inflightRoot === key) {
+		if (this.inflightOpen !== null && this.inflightRoot === key && !this.inflightSignal?.aborted) {
 			return this.inflightOpen
 		}
 
 		this.inflightRoot = key
+		this.inflightSignal = args.signal
 
 		const promise = this.doOpen(args).finally(() => {
 			if (this.inflightOpen === promise) {
 				this.inflightOpen = null
 				this.inflightRoot = null
+				this.inflightSignal = null
 			}
 		})
 
@@ -228,6 +252,7 @@ export class DriveSearch {
 		const token: OpenToken = { cancelled: false }
 
 		this.currentOpenToken = token
+		this.openingName = name.trim()
 
 		// configureCache MUST have run before createSearch (the SDK throws otherwise). init()
 		// is fired (un-awaited) at app setup, so in practice it's done by the time a user
@@ -245,26 +270,12 @@ export class DriveSearch {
 		}
 
 		this.activeRootUuid = resolvedRoot
-		this.activeName = name
-
-		const listener: CacheSearchWindowListener = {
-			onSnapshot: snapshot => {
-				if (!token.cancelled) {
-					onSnapshot(snapshot)
-					// After the delivery, so a settle never lands ahead of the results it settles.
-					this.resyncGate.snapshot(snapshot.total)
-				}
-			}
-		}
 
 		let search: CacheSearchInterface
+		let engineName = this.openingName
 
 		try {
-			search = await authedSdkClient.createSearch(
-				resolvedRoot,
-				searchConfig(name),
-				{ signal }
-			)
+			search = await authedSdkClient.createSearch(resolvedRoot, searchConfig(engineName), { signal })
 		} catch (error) {
 			// Aborted (close/clear) or rejected — no Search handle to clean up. Clear the active
 			// root (if still ours) so the status listener doesn't flag a search that never opened.
@@ -275,19 +286,43 @@ export class DriveSearch {
 			throw error
 		}
 
-		// Superseded during createSearch → close the orphan, skip getRange.
-		if (token.cancelled) {
-			await this.safeClose(search, null)
+		let window: PendingWindow | null = null
 
-			return
+		try {
+			// The name may change during every await here. A window read for an outdated one is dropped and
+			// read again: a refilter alone delivers nothing when both names match the same items.
+			while (window === null && !token.cancelled) {
+				if (engineName !== this.openingName) {
+					engineName = this.openingName
+
+					await search.setConfig(searchConfig(engineName), { signal })
+
+					continue
+				}
+
+				const opened = await this.openWindow(search, onSnapshot, { signal })
+
+				if (token.cancelled || engineName === this.openingName) {
+					window = opened
+				} else {
+					this.destroyWindow(opened.handle)
+				}
+			}
+		} catch (error) {
+			// Not awaited: the close waits for a running scan, and a reopen of this root would join this
+			// open until it settles.
+			void this.safeClose(search, null)
+
+			if (this.currentOpenToken === token) {
+				this.activeRootUuid = null
+			}
+
+			throw error
 		}
 
-		const window = await search.getRange(0n, BigInt(CEILING), listener, { signal })
-		const windowHandle = window.handle as CacheSearchWindowHandle
-
-		// Superseded during getRange → close + destroy, don't install.
-		if (token.cancelled) {
-			await this.safeClose(search, windowHandle)
+		// Superseded → close the orphan, don't install.
+		if (token.cancelled || window === null) {
+			await this.safeClose(search, window?.handle ?? null)
 
 			return
 		}
@@ -303,7 +338,9 @@ export class DriveSearch {
 		// generation guard, so we don't block the reopen on its teardown.
 		const previous = this.active
 
-		this.active = { search, windowHandle }
+		this.active = { search, windowHandle: window.handle, onSnapshot, unanswered: [] }
+		this.activeName = engineName
+		this.refilter = Promise.resolve(true)
 
 		if (previous) {
 			void this.safeClose(previous.search, previous.windowHandle)
@@ -313,51 +350,161 @@ export class DriveSearch {
 			this.currentOpenToken = null
 		}
 
-		onSnapshot(window.snapshot)
-		this.resyncGate.snapshot(window.snapshot.total)
+		window.start()
+	}
+
+	// Snapshots landing before `start` wait: the newest one is newer than the initial one.
+	private async openWindow(
+		search: CacheSearchInterface,
+		onSnapshot: SnapshotHandler,
+		asyncOptions?: { signal: AbortSignal }
+	): Promise<PendingWindow> {
+		let started = false
+		let waiting: CacheSearchSnapshot | null = null
+
+		const deliver = (snapshot: CacheSearchSnapshot): void => {
+			// Until every refilter for another name is answered, this may belong to that name. Refilters for the
+			// same name (reads after a resync) all find its own rows.
+			const outdated = this.active !== null && this.active.unanswered.some(name => name !== this.activeName)
+
+			this.windowOwed = outdated || onSnapshot(snapshot) === false
+			// After the delivery, so a settle never lands ahead of the results it settles.
+			this.resyncGate.snapshot(snapshot.total)
+		}
+
+		const listener: CacheSearchWindowListener = {
+			onSnapshot: snapshot => {
+				if (started) {
+					deliver(snapshot)
+				} else {
+					waiting = snapshot
+				}
+			}
+		}
+
+		const { snapshot: initial, handle } = await search.getRange(0n, BigInt(CEILING), listener, asyncOptions)
+
+		return {
+			handle: handle as CacheSearchWindowHandle,
+			start: () => {
+				const first = waiting ?? initial
+
+				started = true
+				waiting = null
+
+				deliver(first)
+			}
+		}
 	}
 
 	// A same-config refilter re-reads at once instead of after the window's debounce.
 	private rereadActive(): (() => Promise<bigint>) | null {
-		const search = this.active?.search
+		const session = this.active
 
-		if (!search) {
+		if (!session) {
 			return null
 		}
 
-		const config = searchConfig(this.activeName)
+		const name = this.activeName
 
 		return async () => {
-			await search.setConfig(config)
+			await this.issueRefilter(session, name)
 
-			return search.total()
+			return session.search.total()
+		}
+	}
+
+	private async issueRefilter(session: Session, name: string): Promise<void> {
+		session.unanswered.push(name)
+
+		try {
+			await session.search.setConfig(searchConfig(name))
+		} finally {
+			session.unanswered.splice(session.unanswered.indexOf(name), 1)
 		}
 	}
 
 	/**
-	 * Re-filter the live search in place (engine-local; no network, no recreate). Returns
-	 * `false` when there is NO live search to refilter (e.g. it was closed on backgrounding
-	 * and not yet reopened) — the caller treats that as "reopen needed" so a keystroke can
-	 * never silently vanish into a closed search.
+	 * Re-filter the live search in place (engine-local; no network, no recreate). An open under
+	 * way takes the name over, and this waits for it. Returns `false` when there is NO search to
+	 * refilter (e.g. it was closed on backgrounding and not yet reopened, or the open failed) —
+	 * the caller treats that as "reopen needed" so a keystroke can never silently vanish into a
+	 * closed search.
 	 */
 	public async setName(name: string): Promise<boolean> {
-		const search = this.active?.search
+		const wanted = name.trim()
+		const waited = this.inflightOpen !== null
 
-		if (!search) {
+		if (this.inflightOpen !== null) {
+			this.openingName = wanted
+
+			try {
+				await this.inflightOpen
+			} catch {
+				return false
+			}
+
+			// A later name replaced this one while it waited.
+			if (this.openingName !== wanted) {
+				return true
+			}
+		}
+
+		const session = this.active
+
+		if (!session) {
 			return false
 		}
 
-		this.activeName = name
+		// The same name again shares its refilter, which may still be running. A window the open under way
+		// just read is owed to a later name.
+		if (wanted !== this.activeName || (this.windowOwed && !waited)) {
+			this.activeName = wanted
+			this.refilter = this.applyName(session, wanted)
+		}
+
+		return this.refilter
+	}
+
+	private async applyName(session: Session, name: string): Promise<boolean> {
+		// While the SDK applies a resync it acknowledges a refilter without running it.
+		if (this.resyncGate.converging) {
+			this.windowOwed = true
+		}
 
 		try {
-			await search.setConfig(searchConfig(name))
+			await this.issueRefilter(session, name)
+
+			if (this.windowOwed) {
+				await this.replaceWindow(session, name)
+			}
 
 			return true
 		} catch (error) {
-			logger.warn("drive-search", "setConfig failed, will reopen", { error: error })
+			logger.warn("drive-search", "refilter failed, will reopen", { error: error })
 
 			return false
 		}
+	}
+
+	// A new window always delivers its first snapshot, also one identical to the last.
+	private async replaceWindow(session: Session, name: string): Promise<void> {
+		if (this.active !== session || this.activeName !== name) {
+			return
+		}
+
+		const window = await this.openWindow(session.search, session.onSnapshot)
+
+		// Closed, or refiltered again: that refilter reads its own window.
+		if (this.active !== session || this.activeName !== name) {
+			this.destroyWindow(window.handle)
+
+			return
+		}
+
+		this.destroyWindow(session.windowHandle)
+		session.windowHandle = window.handle
+		window.start()
 	}
 
 	/**
@@ -377,6 +524,7 @@ export class DriveSearch {
 		this.activeRootUuid = null
 		this.inflightOpen = null
 		this.inflightRoot = null
+		this.inflightSignal = null
 		this.resyncGate.reset()
 
 		if (current) {
@@ -417,11 +565,15 @@ export class DriveSearch {
 		}
 
 		if (windowHandle) {
-			try {
-				windowHandle.uniffiDestroy()
-			} catch (error) {
-				logger.warn("drive-search", "error destroying window handle", { error: error })
-			}
+			this.destroyWindow(windowHandle)
+		}
+	}
+
+	private destroyWindow(windowHandle: CacheSearchWindowHandle): void {
+		try {
+			windowHandle.uniffiDestroy()
+		} catch (error) {
+			logger.warn("drive-search", "error destroying window handle", { error: error })
 		}
 	}
 

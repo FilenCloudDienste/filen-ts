@@ -415,6 +415,70 @@ describe("useDriveSearch — gating + lifecycle", () => {
 		// setName returned false (no live search) → the hook bumped the nonce → Effect A reopened.
 		expect(driveSearchMock.open).toHaveBeenCalledTimes(2)
 	})
+
+	it("ignores a refilter that settles after its open was replaced", async () => {
+		let settle: (applied: boolean) => void = () => {}
+
+		driveSearchMock.setName.mockReturnValue(
+			new Promise(resolve => {
+				settle = resolve
+			})
+		)
+
+		const { result, rerender } = render()
+
+		act(() => {
+			result.current.setSearchQuery("a")
+		})
+		await advance(SETCONFIG_DEBOUNCE_MS)
+
+		act(() => {
+			rerender({ path: drivePath({ uuid: "other-dir" }) })
+		})
+
+		expect(driveSearchMock.open).toHaveBeenCalledTimes(2)
+
+		await act(async () => {
+			settle(false)
+			await Promise.resolve()
+		})
+
+		expect(driveSearchMock.open).toHaveBeenCalledTimes(2)
+	})
+
+	it("restarts an open that still hangs after the watchdog fired once the user types again", async () => {
+		const hang = async (args: { onSnapshot: (snapshot: unknown) => void }) => {
+			snapshotHolder.onSnapshot = args.onSnapshot
+			await new Promise(() => {})
+		}
+
+		driveSearchMock.open.mockImplementation(hang)
+		// setName waits for the open under way.
+		driveSearchMock.setName.mockReturnValue(new Promise(() => {}))
+
+		const { result } = render()
+
+		act(() => {
+			result.current.setSearchQuery("a")
+		})
+		await advance(WATCHDOG_MS)
+
+		expect(result.current.status).toBe("terminal")
+		expect(driveSearchMock.open).toHaveBeenCalledTimes(1)
+
+		act(() => {
+			result.current.setSearchQuery("ab")
+		})
+		await advance(SETCONFIG_DEBOUNCE_MS)
+
+		expect(driveSearchMock.open).toHaveBeenCalledTimes(2)
+		expect(driveSearchMock.open.mock.calls[1]?.[0]).toMatchObject({ name: "ab" })
+		expect(result.current.status).toBe("warming")
+
+		await advance(WATCHDOG_MS)
+
+		expect(result.current.status).toBe("terminal")
+	})
 })
 
 describe("useDriveSearch — result mapping", () => {

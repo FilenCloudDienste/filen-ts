@@ -238,6 +238,258 @@ describe("driveSearch lifecycle", () => {
 		expect(onSnapshot).not.toHaveBeenCalled()
 		expect(fake.close).toHaveBeenCalledTimes(1)
 	})
+
+	it.each([true, false])("closes the search when its first window fails to load (aborted: %s)", async aborted => {
+		const fake = makeFakeSearch()
+		const controller = new AbortController()
+		const ds = new DriveSearch()
+
+		mocks.createSearch.mockResolvedValueOnce(fake.search)
+		fake.getRange.mockImplementation(
+			() =>
+				new Promise((_, reject) => {
+					if (aborted) {
+						controller.signal.addEventListener("abort", () => reject(new Error("AbortError")))
+					} else {
+						reject(new Error("window query failed"))
+					}
+				})
+		)
+		// The engine finishes a running scan before it closes: the open must not wait for that.
+		fake.close.mockReturnValue(new Promise(() => {}))
+
+		const open = ds.open({ rootUuid: "dir", name: "x", onSnapshot: vi.fn(), signal: controller.signal })
+
+		void open.catch(() => {})
+		await vi.waitFor(() => {
+			expect(fake.getRange).toHaveBeenCalledTimes(1)
+		})
+		controller.abort()
+
+		await expect(open).rejects.toThrow()
+		expect(fake.close).toHaveBeenCalledTimes(1)
+	})
+
+	it("starts over instead of joining an open of the same root that was aborted", async () => {
+		const fake = makeFakeSearch()
+		const ds = new DriveSearch()
+		const controller = new AbortController()
+		const onSnapshot = vi.fn()
+		let configure = () => {}
+
+		mocks.configureCache.mockReturnValueOnce(
+			new Promise<void>(resolve => {
+				configure = resolve
+			})
+		)
+		mocks.createSearch.mockImplementation(async (_root: string, _config: unknown, options: { signal: AbortSignal }) => {
+			options.signal.throwIfAborted()
+
+			return fake.search
+		})
+
+		const aborted = ds.open({ rootUuid: "dir", name: "a", onSnapshot: vi.fn(), signal: controller.signal })
+
+		controller.abort()
+
+		const reopened = ds.open({ rootUuid: "dir", name: "a", onSnapshot, signal: signal() })
+
+		configure()
+
+		await Promise.allSettled([aborted, reopened])
+		await expect(reopened).resolves.toBeUndefined()
+		expect(onSnapshot).toHaveBeenCalledTimes(1)
+	})
+})
+
+describe("driveSearch.setName while an open is under way", () => {
+	const nameOf = (config: unknown) => (config as { name?: string }).name
+
+	// Each window holds one hit named after the filter the engine had when it was read.
+	function namedSearch() {
+		const fake = makeFakeSearch()
+		const destroys: ReturnType<typeof vi.fn>[] = []
+		const listeners: { onSnapshot: (snapshot: unknown) => void }[] = []
+		const holder = { filter: undefined as string | undefined, gate: Promise.resolve() }
+		const read = () => ({ results: [holder.filter], total: 1n, totalIsLowerBound: false, live: true })
+
+		mocks.createSearch.mockImplementation(async (_root: string, config: unknown) => {
+			holder.filter = nameOf(config)
+			await holder.gate
+
+			return fake.search
+		})
+		fake.setConfig.mockImplementation((async (config: unknown) => {
+			holder.filter = nameOf(config)
+		}) as never)
+		fake.getRange.mockImplementation((async (_s: bigint, _e: bigint, listener: unknown) => {
+			const snapshot = read()
+			const uniffiDestroy = vi.fn()
+
+			listeners.push(listener as (typeof listeners)[number])
+			destroys.push(uniffiDestroy)
+			await holder.gate
+
+			return { snapshot, handle: { uniffiDestroy } }
+		}) as never)
+
+		return {
+			fake,
+			destroys,
+			listeners,
+			read,
+			block: () => {
+				let release = () => {}
+
+				holder.gate = new Promise(resolve => {
+					release = () => resolve()
+				})
+
+				return release
+			}
+		}
+	}
+
+	const delivered = (onSnapshot: ReturnType<typeof vi.fn>) =>
+		onSnapshot.mock.calls.map(call => (call[0] as { results: unknown[] }).results[0])
+
+	it("applies the latest name before the first window instead of asking for a reopen", async () => {
+		const s = namedSearch()
+		const release = s.block()
+		const onSnapshot = vi.fn()
+		const ds = new DriveSearch()
+		const open = ds.open({ rootUuid: "dir", name: "r", onSnapshot, signal: signal() })
+
+		await vi.waitFor(() => {
+			expect(mocks.createSearch).toHaveBeenCalledTimes(1)
+		})
+
+		const names = [ds.setName("re"), ds.setName("rep")]
+
+		release()
+		await open
+
+		expect(await Promise.all(names)).toEqual([true, true])
+		expect(mocks.createSearch).toHaveBeenCalledTimes(1)
+		expect(s.fake.setConfig.mock.calls.map(call => nameOf((call as unknown[])[0]))).toEqual(["rep"])
+		expect(s.fake.getRange).toHaveBeenCalledTimes(1)
+		expect(delivered(onSnapshot)).toEqual(["rep"])
+	})
+
+	it("delivers a window of the new name when it changes while the first window loads", async () => {
+		const s = namedSearch()
+		const onSnapshot = vi.fn()
+		const ds = new DriveSearch()
+		let release = () => {}
+
+		mocks.createSearch.mockImplementationOnce(async () => {
+			release = s.block()
+
+			return s.fake.search
+		})
+
+		const open = ds.open({ rootUuid: "dir", name: "r", onSnapshot, signal: signal() })
+
+		await vi.waitFor(() => {
+			expect(s.fake.getRange).toHaveBeenCalledTimes(1)
+		})
+
+		const name = ds.setName("rep")
+
+		// A live update of the old name's window must not reach the caller either.
+		s.listeners[0]?.onSnapshot({ results: ["r"], total: 1n, totalIsLowerBound: false, live: true })
+		release()
+		await open
+
+		expect(await name).toBe(true)
+		expect(delivered(onSnapshot)).toEqual(["rep"])
+		expect(s.destroys[0]).toHaveBeenCalledTimes(1)
+		expect(s.destroys[1]).not.toHaveBeenCalled()
+		expect(s.fake.close).not.toHaveBeenCalled()
+
+		s.listeners[1]?.onSnapshot({ results: ["later"], total: 1n, totalIsLowerBound: false, live: true })
+		expect(delivered(onSnapshot)).toEqual(["rep", "later"])
+	})
+
+	it("delivers the newest snapshot of the first window when an update lands before it is installed", async () => {
+		const s = namedSearch()
+		const release = s.block()
+		const onSnapshot = vi.fn()
+		const ds = new DriveSearch()
+
+		mocks.createSearch.mockResolvedValueOnce(s.fake.search)
+
+		const open = ds.open({ rootUuid: "dir", name: "r", onSnapshot, signal: signal() })
+
+		await vi.waitFor(() => {
+			expect(s.fake.getRange).toHaveBeenCalledTimes(1)
+		})
+		s.listeners[0]?.onSnapshot({ results: ["newer"], total: 1n, totalIsLowerBound: false, live: true })
+		release()
+		await open
+
+		expect(delivered(onSnapshot).at(-1)).toBe("newer")
+	})
+
+	it("does not refilter with the name the search already has", async () => {
+		const s = namedSearch()
+		const ds = new DriveSearch()
+
+		await ds.open({ rootUuid: "dir", name: "r", onSnapshot: vi.fn(), signal: signal() })
+
+		expect(await ds.setName("r ")).toBe(true)
+		expect(s.fake.setConfig).not.toHaveBeenCalled()
+	})
+
+	it("reads a window the caller did not show again, and drops it when the search closes meanwhile", async () => {
+		const s = namedSearch()
+		const onSnapshot = vi.fn(() => false)
+		const ds = new DriveSearch()
+
+		await ds.open({ rootUuid: "dir", name: "r", onSnapshot, signal: signal() })
+		expect(await ds.setName("re")).toBe(true)
+
+		expect(delivered(onSnapshot)).toEqual(["r", "re"])
+		expect(s.destroys[0]).toHaveBeenCalledTimes(1)
+		expect(s.destroys[1]).not.toHaveBeenCalled()
+
+		const release = s.block()
+		const refilter = ds.setName("rep")
+
+		await vi.waitFor(() => {
+			expect(s.fake.getRange).toHaveBeenCalledTimes(3)
+		})
+		await ds.closeActive()
+		release()
+		await refilter
+
+		expect(delivered(onSnapshot)).toEqual(["r", "re"])
+		expect(s.destroys[1]).toHaveBeenCalledTimes(1)
+		expect(s.destroys[2]).toHaveBeenCalledTimes(1)
+	})
+
+	it("reports false when the open under way fails or is closed", async () => {
+		const ds = new DriveSearch()
+
+		mocks.createSearch.mockRejectedValueOnce(new Error("no root"))
+
+		const failing = ds.open({ rootUuid: "dir", name: "r", onSnapshot: vi.fn(), signal: signal() })
+		const failed = ds.setName("re")
+
+		await expect(failing).rejects.toThrow()
+		expect(await failed).toBe(false)
+
+		const s = namedSearch()
+		const release = s.block()
+		const open = ds.open({ rootUuid: "dir", name: "r", onSnapshot: vi.fn(), signal: signal() })
+		const closed = ds.setName("re")
+
+		await ds.closeActive()
+		release()
+		await open
+
+		expect(await closed).toBe(false)
+	})
 })
 
 // The SDK commits a resync's last batch before `Finished`, then re-reads the window only after its

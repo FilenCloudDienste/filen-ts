@@ -259,6 +259,8 @@ export function useDriveSearch({ drivePath }: { drivePath: DrivePath }): UseDriv
 	// identical one (seq unchanged → setName must hydrate, else it wedges). Stops a results-changing
 	// refilter from briefly painting the prior term's rows if setName resolves before its snapshot.
 	const snapshotSeqRef = useRef<number>(0)
+	// Whether the current open is still under way, and whether the watchdog has given up on it.
+	const openStateRef = useRef<"opening" | "hung" | "settled">("settled")
 	const tombstonesRef = useRef<Set<string>>(new Set<string>())
 	const mapCacheRef = useRef<Map<string, { sig: string; item: DriveItem }>>(new Map<string, { sig: string; item: DriveItem }>())
 	const wasOnlineRef = useRef<boolean>(isOnline)
@@ -280,20 +282,46 @@ export function useDriveSearch({ drivePath }: { drivePath: DrivePath }): UseDriv
 	// everDeliveredSnapshotRef), which a render-created closure must not. If the engine has no live
 	// search (setName → false: closed on backgrounding and not reopened) we REOPEN via the nonce,
 	// so a keystroke after a background→foreground cycle can't silently no-op into a closed search.
+	// While an open is under way, setName hands it the name and waits.
 	const debouncedSetNameRef = useRef<((name: string) => void) | null>(null)
 
 	useEffect(() => {
+		let latestIssue = 0
+
 		const fn = debounce((name: string) => {
+			// Waiting for an open the watchdog gave up on could last forever: start over.
+			if (openStateRef.current === "hung") {
+				setReopenNonce(nonce => nonce + 1)
+
+				return
+			}
+
 			// The engine's filter is becoming this name. Recorded SYNCHRONOUSLY (before the await) so
 			// onSnapshot's stale-filter guard sees the right value for a live update in the gap.
 			lastIssuedNameRef.current = name.trim()
 
+			const issue = ++latestIssue
 			const seqAtIssue = snapshotSeqRef.current
+			const generation = generationRef.current
 
 			void driveSearch.setName(name).then(applied => {
+				// Another open replaced the one this name was meant for, and took the live query itself.
+				if (generation !== generationRef.current) {
+					return
+				}
+
 				if (!applied) {
 					setReopenNonce(nonce => nonce + 1)
 
+					return
+				}
+
+				// The engine answered, so it is alive.
+				setOpenError(false)
+				setWatchdogFired(false)
+
+				// A later name was issued: only its own refilter settles the display.
+				if (issue !== latestIssue) {
 					return
 				}
 
@@ -305,14 +333,15 @@ export function useDriveSearch({ drivePath }: { drivePath: DrivePath }): UseDriv
 				// emits nothing, so without this the watchdog would wedge an alive search at "Search
 				// unavailable"). If a fresh snapshot DID land (seq moved) onSnapshot already applied
 				// the correct window — don't pre-empt it with the prior term's rows. A never-delivered
-				// (wedged) open stays un-hydrated so the watchdog can still fire terminal. Clearing the
-				// terminal flags is safe regardless: the engine answered, so it is alive.
-				if (everDeliveredSnapshotRef.current && snapshotSeqRef.current === seqAtIssue) {
+				// (wedged) open stays un-hydrated so the watchdog can still fire terminal.
+				// Not while a newer query waits for its debounce: the rows on hand are not its own.
+				if (
+					everDeliveredSnapshotRef.current &&
+					snapshotSeqRef.current === seqAtIssue &&
+					lastIssuedNameRef.current === searchQueryRef.current.trim()
+				) {
 					setHasSnapshot(true)
 				}
-
-				setOpenError(false)
-				setWatchdogFired(false)
 			})
 		}, SETCONFIG_DEBOUNCE_MS)
 
@@ -338,6 +367,12 @@ export function useDriveSearch({ drivePath }: { drivePath: DrivePath }): UseDriv
 		// worker socket and runs a pointless subtree resync. Read via the ref (NOT a dep, so a
 		// clear/retype never re-runs this effect); a retype-after-clear recovers via setName → reopen.
 		if (searchQueryRef.current.trim().length === 0) {
+			// The last open was aborted before it delivered, so an installed search is an older one, whose
+			// windows no longer count: release it, or a retype would refilter it instead of reopening.
+			if (!everDeliveredSnapshotRef.current) {
+				void driveSearch.closeActive()
+			}
+
 			return
 		}
 
@@ -348,6 +383,7 @@ export function useDriveSearch({ drivePath }: { drivePath: DrivePath }): UseDriv
 		const generation = ++generationRef.current
 
 		everDeliveredSnapshotRef.current = false
+		openStateRef.current = "opening"
 		tombstonesRef.current = new Set<string>()
 		mapCacheRef.current = new Map<string, { sig: string; item: DriveItem }>()
 
@@ -360,17 +396,18 @@ export function useDriveSearch({ drivePath }: { drivePath: DrivePath }): UseDriv
 				signal: controller.signal,
 				onSnapshot: (snapshot: CacheSearchSnapshot) => {
 					if (generation !== generationRef.current) {
-						return
+						return false
 					}
 
 					// Reject a snapshot for a SUPERSEDED filter: while a query change waits for its
 					// debounced setName, the engine still holds the OLD filter and may emit live
 					// updates for it — painting those under the new query is the stale-row flash.
 					// lastIssuedNameRef is the engine's current filter; only paint once it matches
-					// the live query (the new setName has landed). The initial open sets the ref to
-					// the open name before this fires, so the first window is never rejected.
+					// the live query (the new setName has landed). The first window is rejected too when
+					// the query changed while the open was under way. The singleton reads a rejected
+					// window again with the next setName, also when the SDK would suppress it.
 					if (lastIssuedNameRef.current !== searchQueryRef.current.trim()) {
-						return
+						return false
 					}
 
 					const memo = mapCacheRef.current
@@ -417,12 +454,22 @@ export function useDriveSearch({ drivePath }: { drivePath: DrivePath }): UseDriv
 					// displayed query so the per-query reset can recognise a same-term retype.
 					setOpenError(false)
 					setAppliedQuery(lastIssuedNameRef.current)
+
+					return true
 				}
 			})
 			.catch((error: unknown) => {
-				if (generation === generationRef.current) {
+				// Not when this effect aborted it: the app left the foreground, and the return opens again.
+				if (generation === generationRef.current && !controller.signal.aborted) {
 					logger.error("drive-search", "search open failed", { error: error, rootUuid: drivePath.uuid })
 					setOpenError(true)
+					// An older search may still be installed: a query typed next would refilter it instead of reopening.
+					void driveSearch.closeActive()
+				}
+			})
+			.finally(() => {
+				if (generation === generationRef.current) {
+					openStateRef.current = "settled"
 				}
 			})
 
@@ -435,6 +482,9 @@ export function useDriveSearch({ drivePath }: { drivePath: DrivePath }): UseDriv
 			// A query-clear does NOT reach here: `searchEngaged` stays true across a blank query, so
 			// Effect A doesn't re-run and the engine stays warm.
 			if (AppState.currentState === "active") {
+				// Nothing this open still reports counts: not its abort, nor a refilter waiting for it.
+				generationRef.current += 1
+
 				void driveSearch.closeActive()
 			}
 		}
@@ -480,6 +530,10 @@ export function useDriveSearch({ drivePath }: { drivePath: DrivePath }): UseDriv
 
 		const watchdog = setTimeout(() => {
 			if (generation === generationRef.current) {
+				if (openStateRef.current === "opening") {
+					openStateRef.current = "hung"
+				}
+
 				setWatchdogFired(true)
 			}
 		}, WATCHDOG_MS)
@@ -488,6 +542,14 @@ export function useDriveSearch({ drivePath }: { drivePath: DrivePath }): UseDriv
 			clearTimeout(watchdog)
 		}
 	}, [isCacheSearch, searchLive, hasSnapshot, drivePath.uuid, reopenNonce, resyncProgress])
+
+	// A resync heartbeat is a sign of life: the open is worth waiting for again. Its own effect, as
+	// clearing and retyping the query re-arms the watchdog as well.
+	useEffect(() => {
+		if (openStateRef.current === "hung") {
+			openStateRef.current = "opening"
+		}
+	}, [resyncProgress])
 
 	// Effect B — debounced re-filter on query change. Reopens (bumps the nonce → Effect A)
 	// if the refilter finds no live search, so typing after a background→foreground cycle
