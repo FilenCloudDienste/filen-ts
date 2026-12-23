@@ -110,12 +110,14 @@ export const previewTextCalendar = {
 	previewCalendarEveryYear_one: "Every {{count}} year",
 	/** Calendar preview — a recurrence: every N years */
 	previewCalendarEveryYear_other: "Every {{count}} years",
-	/** Calendar preview — after a recurrence's frequency, for a rule with parts the preview does not describe (BYSETPOS, BYWEEKNO and the like) */
+	/** Calendar preview — after a recurrence's frequency, for a rule with parts the preview does not describe (BYSETPOS, BYWEEKNO, days counted from the end of the month and the like) */
 	previewCalendarCustomRule: "custom rule",
 	/** Calendar preview — a recurrence's days; {{days}} is a list of weekdays */
 	previewCalendarOnDays: "on {{days}}",
 	/** Calendar preview — a recurrence's days of the month; {{days}} is a list of numbers */
 	previewCalendarOnMonthDays: "on day {{days}}",
+	/** Calendar preview — a recurrence's day of the month: the last one; a list of months may follow ("Every year on the last day of the month in February") */
+	previewCalendarOnLastMonthDay: "on the last day of the month",
 	/** Calendar preview — a recurrence's months; {{months}} is a list of month names */
 	previewCalendarInMonths: "in {{months}}",
 	/** Calendar preview — how many times it repeats */

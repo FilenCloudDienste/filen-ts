@@ -16,6 +16,7 @@ import {
 	wallMs,
 	dayMs,
 	shownEnd,
+	untilWallMs,
 	zoneTable,
 	type ZoneTable,
 	type AgendaDay,
@@ -115,15 +116,22 @@ function every(t: TFunction<"preview">, rule: CalendarRecurrence): string {
 }
 
 // "Every 2 weeks on Monday and Wednesday, 10 times".
-function recurrenceWords(t: TFunction<"preview">, rule: CalendarRecurrence): string {
+function recurrenceWords(t: TFunction<"preview">, rule: CalendarRecurrence, start: CalendarTime | null, zones: ZoneTable): string {
 	const parts = [every(t, rule)]
 	const formats = recurrenceFormats()
+	// Negative month days count from the end of the month: only the last day alone has words.
+	const lastMonthDay = rule.byMonthDay.length === 1 && rule.byMonthDay[0] === -1
+	const custom = rule.custom || (!lastMonthDay && rule.byMonthDay.some(day => day < 0))
 
 	if (rule.byDay.length > 0) {
 		parts.push(t("previewCalendarOnDays", { days: formats.list.format(rule.byDay.map(day => nthWeekday(t, formats.weekday, day))) }))
 	}
 
-	if (rule.byMonthDay.length > 0) parts.push(t("previewCalendarOnMonthDays", { days: formats.list.format(rule.byMonthDay.map(String)) }))
+	if (lastMonthDay) {
+		parts.push(t("previewCalendarOnLastMonthDay"))
+	} else if (rule.byMonthDay.length > 0) {
+		parts.push(t("previewCalendarOnMonthDays", { days: formats.list.format(rule.byMonthDay.map(String)) }))
+	}
 
 	if (rule.byMonth.length > 0) {
 		parts.push(
@@ -134,11 +142,13 @@ function recurrenceWords(t: TFunction<"preview">, rule: CalendarRecurrence): str
 	}
 
 	// A rule with parts this does not describe is not described half-way: its frequency, then "custom rule".
-	const repeat = rule.custom ? `${every(t, rule)}, ${t("previewCalendarCustomRule")}` : parts.join(" ")
+	const repeat = custom ? `${every(t, rule)}, ${t("previewCalendarCustomRule")}` : parts.join(" ")
 
 	if (rule.count !== null) return `${repeat}, ${t("previewCalendarTimes", { count: rule.count })}`
 
-	if (rule.until !== null) return `${repeat}, ${t("previewCalendarUntil", { date: WALL_DATE.format(wallMs(rule.until)) })}`
+	if (rule.until !== null) {
+		return `${repeat}, ${t("previewCalendarUntil", { date: WALL_DATE.format(untilWallMs(rule.until, start, zones)) })}`
+	}
 
 	return repeat
 }
@@ -190,7 +200,7 @@ function detailFields(t: TFunction<"preview">, entry: CalendarEntry, zones: Zone
 			entry.extraDates > 0 ? t("previewCalendarExtraDates", { count: entry.extraDates }) : null
 		].filter(extra => extra !== null)
 
-		add(t("previewCalendarRepeats"), [recurrenceWords(t, entry.recurrence), ...extras].join(" · "))
+		add(t("previewCalendarRepeats"), [recurrenceWords(t, entry.recurrence, entry.start, zones), ...extras].join(" · "))
 	}
 
 	add(t("previewCalendarLocation"), entry.location)
@@ -261,7 +271,7 @@ function AgendaRow({ item, zones, open, onToggle }: { item: AgendaItem; zones: Z
 						</span>
 					)}
 					{entry.recurrence === null ? null : (
-						<span className="text-xs text-muted-foreground">{recurrenceWords(t, entry.recurrence)}</span>
+						<span className="text-xs text-muted-foreground">{recurrenceWords(t, entry.recurrence, entry.start, zones)}</span>
 					)}
 				</span>
 			</button>

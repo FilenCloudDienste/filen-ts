@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import { readCalendar, type CalendarEntry, type CalendarTime } from "@filen/shared/calendarFile"
 import { runPreviewDisposers } from "@/lib/workers/previewDisposers"
 import {
@@ -9,6 +9,7 @@ import {
 	instantOf,
 	previousDay,
 	shownEnd,
+	untilWallMs,
 	wallMs,
 	zoneKnown,
 	zoneTable
@@ -196,6 +197,134 @@ describe("days and ends", () => {
 			date: "2024-01-01",
 			time: "11:00:00"
 		})
+	})
+})
+
+describe("untilWallMs", () => {
+	const DEFINED = zoneTable(
+		readCalendar(
+			[
+				"BEGIN:VCALENDAR",
+				// Clocks go back at midnight, 00:00 to 23:00 of the day before, on 18 February; forward at 23:30 on 15 October.
+				"BEGIN:VTIMEZONE",
+				"TZID:Midnight",
+				"BEGIN:STANDARD",
+				"DTSTART:20000218T000000",
+				"TZOFFSETFROM:-0200",
+				"TZOFFSETTO:-0300",
+				"RRULE:FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=18",
+				"END:STANDARD",
+				"BEGIN:DAYLIGHT",
+				"DTSTART:20001015T233000",
+				"TZOFFSETFROM:-0300",
+				"TZOFFSETTO:-0200",
+				"RRULE:FREQ=YEARLY;BYMONTH=10;BYMONTHDAY=15",
+				"END:DAYLIGHT",
+				"END:VTIMEZONE",
+				// The platform's name for another zone: the file's definition wins.
+				"BEGIN:VTIMEZONE",
+				"TZID:Asia/Tokyo",
+				"BEGIN:STANDARD",
+				"DTSTART:20000101T000000",
+				"TZOFFSETFROM:-0500",
+				"TZOFFSETTO:-0500",
+				"END:STANDARD",
+				"END:VTIMEZONE",
+				// A rule this does not read: the platform's zone of that name is used.
+				"BEGIN:VTIMEZONE",
+				"TZID:America/New_York",
+				"BEGIN:STANDARD",
+				"DTSTART:20000101T000000",
+				"TZOFFSETFROM:+0900",
+				"TZOFFSETTO:+0900",
+				"RRULE:FREQ=MONTHLY;BYMONTHDAY=1",
+				"END:STANDARD",
+				"END:VTIMEZONE",
+				"END:VCALENDAR"
+			].join("\r\n")
+		).zones
+	)
+	const day = (until: CalendarTime, start: CalendarTime | null, zones = zoneTable([])): string =>
+		new Date(untilWallMs(until, start, zones)).toISOString().slice(0, 10)
+
+	afterEach(() => {
+		vi.unstubAllEnvs()
+	})
+
+	// The viewer's zone never matters for a zoned event.
+	it.each(["America/New_York", "Asia/Tokyo", "UTC"])("reads a UTC end in the event's own zone, viewed from %s", viewer => {
+		vi.stubEnv("TZ", viewer)
+
+		const newYork = time("2024-12-02", "09:00:00", { tzid: "America/New_York" })
+
+		expect(day(time("2025-01-01", "04:59:59", { utc: true }), newYork)).toBe("2024-12-31")
+		expect(day(time("2025-01-01", "05:00:00", { utc: true }), newYork)).toBe("2025-01-01")
+		expect(day(time("2024-12-29", "23:00:00", { utc: true }), time("2024-12-02", "08:00:00", { tzid: "Asia/Tokyo" }))).toBe(
+			"2024-12-30"
+		)
+		expect(day(time("2025-01-01", "04:59:59", { utc: true }), time("2024-12-02", "09:00:00", { tzid: "Eastern Standard Time" }))).toBe(
+			"2024-12-31"
+		)
+		expect(
+			day(
+				time("2025-01-01", "04:59:59", { utc: true }),
+				time("2024-12-02", "09:00:00", { tzid: "/mozilla.org/20050126_1/America/New_York" })
+			)
+		).toBe("2024-12-31")
+	})
+
+	it("uses the offset of the end itself, not of the start", () => {
+		// A winter start (UTC-5), a summer end (UTC-4).
+		expect(day(time("2024-07-01", "04:30:00", { utc: true }), time("2024-01-02", "09:00:00", { tzid: "America/New_York" }))).toBe(
+			"2024-07-01"
+		)
+	})
+
+	it("reads a zone the file defines, before the platform's, also at a change of offset", () => {
+		const midnight = time("2024-01-02", "09:00:00", { tzid: "Midnight" })
+
+		expect(day(time("2024-07-02", "02:59:59", { utc: true }), midnight, DEFINED)).toBe("2024-07-01")
+		expect(day(time("2024-12-02", "02:30:00", { utc: true }), midnight, DEFINED)).toBe("2024-12-02")
+		// 23:59:59 the first and the second time, then midnight.
+		expect(day(time("2024-02-18", "01:59:59", { utc: true }), midnight, DEFINED)).toBe("2024-02-17")
+		expect(day(time("2024-02-18", "02:59:59", { utc: true }), midnight, DEFINED)).toBe("2024-02-17")
+		expect(day(time("2024-02-18", "03:00:00", { utc: true }), midnight, DEFINED)).toBe("2024-02-18")
+		// 23:29:59, then 00:30 of the next day.
+		expect(day(time("2024-10-16", "02:29:59", { utc: true }), midnight, DEFINED)).toBe("2024-10-15")
+		expect(day(time("2024-10-16", "02:30:00", { utc: true }), midnight, DEFINED)).toBe("2024-10-16")
+		// Before every onset: the earliest observance's offset before it.
+		expect(day(time("1999-07-02", "01:30:00", { utc: true }), midnight, DEFINED)).toBe("1999-07-01")
+
+		const until = time("2025-01-01", "04:59:59", { utc: true })
+
+		expect(day(until, time("2024-12-02", "09:00:00", { tzid: "Asia/Tokyo" }), DEFINED)).toBe("2024-12-31")
+		expect(day(until, time("2024-12-02", "09:00:00", { tzid: "America/New_York" }), DEFINED)).toBe("2024-12-31")
+	})
+
+	it("gives the viewer's day for a start in UTC, floating, missing or in an unknown zone", () => {
+		const until = time("2025-01-01", "04:59:59", { utc: true })
+		const starts = [
+			time("2024-12-02", "14:00:00", { utc: true }),
+			time("2024-12-02", "09:00:00"),
+			null,
+			time("2024-12-02", "09:00:00", { tzid: "Nowhere/Unknown" })
+		]
+
+		vi.stubEnv("TZ", "America/New_York")
+		expect(starts.map(start => day(until, start))).toEqual(Array(4).fill("2024-12-31"))
+
+		vi.stubEnv("TZ", "Asia/Tokyo")
+		expect(starts.map(start => day(until, start))).toEqual(Array(4).fill("2025-01-01"))
+	})
+
+	it("keeps the written date of a date-only or floating end, and of a whole-day event's", () => {
+		vi.stubEnv("TZ", "America/New_York")
+
+		const newYork = time("2024-12-02", "09:00:00", { tzid: "America/New_York" })
+
+		expect(day(time("2024-12-31", null), newYork)).toBe("2024-12-31")
+		expect(day(time("2024-12-31", "00:00:00"), newYork)).toBe("2024-12-31")
+		expect(day(time("2024-12-31", "00:00:00", { utc: true }), time("2024-12-02", null))).toBe("2024-12-31")
 	})
 })
 

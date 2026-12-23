@@ -297,6 +297,18 @@ function latestAtOrBefore(sorted: readonly number[], value: number): number | nu
 	return low === 0 ? null : (sorted[low - 1] ?? null)
 }
 
+// An observance's latest onset at or before `wall` (a time in its offset before the onset), `year` being that time's; null
+// when it has none.
+function latestOnset(observance: CompiledObservance, wall: number, year: number): number | null {
+	let latest = latestAtOrBefore(observance.fixed, wall)
+
+	for (const at of [yearlyOnset(observance, year), yearlyOnset(observance, year - 1)]) {
+		if (at !== null && at <= wall && (latest === null || at > latest)) latest = at
+	}
+
+	return latest
+}
+
 // The offset (seconds) a file's own zone gives a wall time: the observance whose latest onset is at or before it; before
 // every onset, the earliest observance's offset before it. Onsets are local times in the offset before them, so a time
 // repeated when clocks go back reads as its first occurrence; a time skipped when they go forward reads in the offset
@@ -308,11 +320,11 @@ export function definedOffset(zone: CompiledZone, wall: number): number | null {
 	let earliest: CompiledObservance | null = null
 
 	for (const observance of zone.observances) {
-		for (const at of [latestAtOrBefore(observance.fixed, wall), yearlyOnset(observance, year), yearlyOnset(observance, year - 1)]) {
-			if (at !== null && at <= wall && at > latest) {
-				latest = at
-				current = observance
-			}
+		const at = latestOnset(observance, wall, year)
+
+		if (at !== null && at > latest) {
+			latest = at
+			current = observance
 		}
 
 		if (earliest === null || observance.onset < earliest.onset) earliest = observance
@@ -325,6 +337,29 @@ export function definedOffset(zone: CompiledZone, wall: number): number | null {
 	const gap = (current.offsetTo - current.offsetFrom) * 1000
 
 	return gap > 0 && wall < latest + gap ? current.offsetFrom : current.offsetTo
+}
+
+// The offset (seconds) a file's own zone has at an instant: the observance whose latest onset, as an instant, is at or
+// before it; before every onset, the earliest observance's offset before it.
+function definedOffsetAt(zone: CompiledZone, instant: number): number | null {
+	let latest = -Infinity
+	let current: CompiledObservance | null = null
+	let earliest: CompiledObservance | null = null
+
+	for (const observance of zone.observances) {
+		const before = observance.offsetFrom * 1000
+		const wall = instant + before
+		const at = latestOnset(observance, wall, new Date(wall).getUTCFullYear())
+
+		if (at !== null && at - before > latest) {
+			latest = at - before
+			current = observance
+		}
+
+		if (earliest === null || observance.onset < earliest.onset) earliest = observance
+	}
+
+	return current?.offsetTo ?? earliest?.offsetFrom ?? null
 }
 
 // Mozilla's globally unique TZIDs carry the IANA name after a prefix: /mozilla.org/20050126_1/Europe/Berlin.
@@ -397,6 +432,21 @@ export function instantOf(time: CalendarTime, zones: ZoneTable = NO_ZONES): numb
 	return format === null ? null : platformInstant(format, wall)
 }
 
+// The wall time a zone's clock shows at an instant, as epoch ms read as UTC; the zone is looked up as instantOf does. Null
+// for one neither the file nor the platform knows.
+function zoneWallMs(instant: number, tzid: string, zones: ZoneTable): number | null {
+	const defined = zones.get(tzid)
+	const definedSeconds = defined?.readable === true ? definedOffsetAt(defined, instant) : null
+
+	if (definedSeconds !== null) {
+		return instant + definedSeconds * 1000
+	}
+
+	const format = platformZone(tzid)
+
+	return format === null ? null : instant + zoneOffset(format, instant)
+}
+
 // The day before a YYYY-MM-DD day.
 export function previousDay(day: string): string {
 	const date = new Date(dayMs(day) - DAY_MS)
@@ -465,6 +515,21 @@ export function agendaTime(time: CalendarTime, zones: ZoneTable = NO_ZONES): Age
 		unconverted,
 		sortMs: instant ?? wall
 	}
+}
+
+// A recurrence's end (UNTIL) for showing its day, as epoch ms whose UTC fields are the wall time. Events in a zone give it
+// in UTC (RFC 5545 §3.3.10), often the zone's last moment of a day, so it is read in the event's own zone; in the viewer's
+// for a start in UTC, floating, missing or in an unknown zone. As written for a whole-day event, a date or a floating time.
+export function untilWallMs(until: CalendarTime, start: CalendarTime | null, zones: ZoneTable = NO_ZONES): number {
+	const written = wallMs(until)
+
+	if (!until.utc || start?.time === null) {
+		return written
+	}
+
+	const tzid = start?.tzid ?? null
+
+	return (tzid === null ? null : zoneWallMs(written, tzid, zones)) ?? localWallMs(written)
 }
 
 export interface AgendaItem {

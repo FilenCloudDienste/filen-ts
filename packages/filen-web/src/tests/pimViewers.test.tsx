@@ -199,6 +199,63 @@ describe("CalendarViewer", () => {
 		expect(await screen.findByText("Every month, custom rule, 12 times")).toBeTruthy()
 	})
 
+	it.each([
+		["FREQ=MONTHLY;BYMONTHDAY=-1", "Every month on the last day of the month"],
+		["FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=-1;COUNT=3", "Every year on the last day of the month in February, 3 times"],
+		["FREQ=MONTHLY;BYMONTHDAY=-3", "Every month, custom rule"],
+		["FREQ=MONTHLY;BYMONTHDAY=15,-1;COUNT=4", "Every month, custom rule, 4 times"],
+		["FREQ=MONTHLY;BYMONTHDAY=15", "Every month on day 15"]
+	])("words the month days of %s", async (rule, words) => {
+		text.current = [
+			"BEGIN:VCALENDAR",
+			"BEGIN:VEVENT",
+			"SUMMARY:Rent",
+			"DTSTART:20240131",
+			`RRULE:${rule}`,
+			"END:VEVENT",
+			"END:VCALENDAR"
+		].join("\r\n")
+
+		render(
+			<CalendarViewer
+				item={itemNamed("rent.ics")}
+				alt="rent.ics"
+			/>,
+			{ wrapper }
+		)
+
+		expect(await screen.findByText(words)).toBeTruthy()
+	})
+
+	it("gives a recurrence's UTC end as a day in the event's own zone, in the row and in the details", async () => {
+		text.current = [
+			"BEGIN:VCALENDAR",
+			"BEGIN:VEVENT",
+			"SUMMARY:Standup",
+			"DTSTART;TZID=America/New_York:20241202T090000",
+			"RRULE:FREQ=WEEKLY;UNTIL=20250101T045959Z",
+			"END:VEVENT",
+			"END:VCALENDAR"
+		].join("\r\n")
+
+		render(
+			<CalendarViewer
+				item={itemNamed("standup.ics")}
+				alt="standup.ics"
+			/>,
+			{ wrapper }
+		)
+
+		const last = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeZone: "UTC" }).format(Date.UTC(2024, 11, 31))
+		const words = `Every week, until ${last}`
+
+		expect(await screen.findByText(words)).toBeTruthy()
+
+		fireEvent.click(screen.getByRole("button", { expanded: false }))
+
+		expect(screen.getAllByText(words)).toHaveLength(2)
+	})
+
 	it("says when the calendar has no events", async () => {
 		text.current = "BEGIN:VCALENDAR\r\nEND:VCALENDAR"
 
@@ -247,6 +304,32 @@ describe("ContactViewer", () => {
 
 		expect(await screen.findByRole("listbox", { name: "2 contacts" })).toBeTruthy()
 		expect(screen.getByText("About Ada")).toBeTruthy()
+	})
+
+	it("starts another contact's card at its top", async () => {
+		text.current = ["Ada", "Charles"].map(name => `BEGIN:VCARD\r\nFN:${name}\r\nNOTE:About ${name}\r\nEND:VCARD`).join("\r\n")
+
+		render(
+			<ContactViewer
+				item={itemNamed("people.vcf")}
+				alt="people.vcf"
+			/>,
+			{ wrapper }
+		)
+
+		const pane = (note: string) => screen.getByText(note).closest(".overflow-y-auto")
+
+		await screen.findByRole("listbox", { name: "2 contacts" })
+
+		const first = pane("About Ada")
+
+		if (first === null) throw new Error("no scroll pane")
+
+		first.scrollTop = 120
+		fireEvent.click(screen.getByRole("option", { name: "Charles" }))
+
+		// Queried again: a replaced pane would leave the first one with its old offset.
+		expect(pane("About Charles")?.scrollTop).toBe(0)
 	})
 
 	it("moves the selection and the one tab stop with the arrow, Home and End keys", async () => {

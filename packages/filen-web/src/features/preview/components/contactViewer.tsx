@@ -219,7 +219,11 @@ function Contacts({ file }: { file: ContactFile }) {
 				selected={selected}
 				onSelect={setSelected}
 			/>
-			<div className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-6">
+			{/* Keyed by the selection: another card starts at its top. */}
+			<div
+				key={selected}
+				className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-6"
+			>
 				<div className="mx-auto max-w-2xl">
 					<ContactCard contact={contact} />
 				</div>
