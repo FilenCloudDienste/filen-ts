@@ -441,8 +441,9 @@ jobs:
         working-directory: packages/filen-desktop
         run: xvfb-run --auto-servernum pnpm test
   # Filen in File Explorer's suites on Windows, where the helper's supervisor, the addon over it and File Explorer's
-  # commands run, with the fake helper as a real child process. Only these files: the rest of the suite holds Linux and
-  # macOS host assumptions of its own (autostart.test.ts expects posix paths from path.join, for one).
+  # commands run, with the fake helper as a real child process, and the Mark of the Web on a real NTFS file. Only these
+  # files: the rest of the suite holds Linux and macOS host assumptions of its own (autostart.test.ts expects posix paths
+  # from path.join, for one).
   test-desktop-windows:
     needs: changes
     if: needs.changes.outputs.filen-desktop == 'true' || github.event_name == 'workflow_dispatch'
@@ -499,6 +500,7 @@ jobs:
           src/tests/explorerCommands.test.ts
           src/tests/fileProviderAddon.test.ts
           src/tests/fileProviderService.test.ts
+          src/tests/quarantine.test.ts
   # The suites that load the shipped macOS code: the Swift addon, built here, and the sync addon in Electron.
   test-desktop-macos:
     needs: changes

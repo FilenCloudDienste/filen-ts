@@ -51,7 +51,11 @@ function failuresOf(error: unknown): number {
 export function createQuarantine(deps: {
 	platform: NodeJS.Platform
 	macAddon: MacAddon | null
-	fs: { writeFile(path: string, data: string): Promise<void> }
+	fs: {
+		stat(path: string): Promise<{ atime: Date; mtime: Date }>
+		utimes(path: string, atime: Date, mtime: Date): Promise<void>
+		writeFile(path: string, data: string): Promise<void>
+	}
 	log: { warn(message: string): void }
 }): Quarantine {
 	const { macAddon, fs, log } = deps
@@ -85,17 +89,33 @@ export function createQuarantine(deps: {
 				}
 			}
 		}
-		// Mark of the Web applies to files; a directory's stream is never read.
+		// Mark of the Web applies to files; a directory's stream is never read. NTFS keeps one set of times per file, so
+		// writing the stream moves the modified date the download set: it is put back once the write closed. A date that
+		// cannot be kept is only logged.
 		case "win32": {
 			return {
 				mark: async files => {
 					let next = 0
 					let first: string | null = null
 					let failures = 0
+					let firstUndated: string | null = null
+					let undated = 0
+
+					const dateLost = (file: string, error: unknown) => {
+						undated++
+						firstUndated ??= `${file}: ${messageOf(error)}`
+					}
 
 					const worker = async () => {
 						while (next < files.length) {
 							const file = files[next++] ?? ""
+							let times: { atime: Date; mtime: Date } | null = null
+
+							try {
+								times = await fs.stat(file)
+							} catch (error) {
+								dateLost(file, error)
+							}
 
 							try {
 								await fs.writeFile(zoneIdentifierPath(file), ZONE_IDENTIFIER)
@@ -103,10 +123,23 @@ export function createQuarantine(deps: {
 								failures++
 								first ??= `${file}: ${messageOf(error)}`
 							}
+
+							// After a failed write too: opening the stream can already move the date.
+							if (times !== null) {
+								try {
+									await fs.utimes(file, times.atime, times.mtime)
+								} catch (error) {
+									dateLost(file, error)
+								}
+							}
 						}
 					}
 
 					await Promise.all(Array.from({ length: Math.min(ZONE_WRITES_IN_FLIGHT, files.length) }, worker))
+
+					if (firstUndated !== null) {
+						log.warn(`modified date not kept: ${failure(firstUndated, undated).message}`)
+					}
 
 					if (first !== null) {
 						throw failure(first, failures)

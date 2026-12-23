@@ -125,7 +125,7 @@ function quarantineWith(macAddon: MacAddon | null): Quarantine {
 	return createQuarantine({
 		platform: process.platform,
 		macAddon,
-		fs: { writeFile },
+		fs: { stat, utimes, writeFile },
 		log: {
 			warn: message => {
 				console.error(message)

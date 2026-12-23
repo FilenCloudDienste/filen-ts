@@ -97,7 +97,12 @@ describe.skipIf(!built)("filen-mac.node", () => {
 			await writeFile(file, "")
 		}
 
-		const quarantine = createQuarantine({ platform: "darwin", macAddon: addon(), fs: { writeFile }, log: { warn: () => undefined } })
+		const quarantine = createQuarantine({
+			platform: "darwin",
+			macAddon: addon(),
+			fs: { stat, utimes, writeFile },
+			log: { warn: () => undefined }
+		})
 		let settled = false
 		const marked = quarantine.mark(files, []).then(() => {
 			settled = true
