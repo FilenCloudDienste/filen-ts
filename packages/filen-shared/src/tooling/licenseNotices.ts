@@ -468,6 +468,54 @@ export function vendoredNotice<E extends string>(component: VendoredComponent, e
 }
 
 /**
+ * The standard emoji set the chats resolve shortcodes with and web's picker offers (src/emojis/emojiData.gen.ts), shipped
+ * as data: emojibase-data's English names, keywords and shortcodes (MIT), whose names and keywords are Unicode CLDR's
+ * annotations (Unicode License v3). emojibase-data is a devDependency of filen-web, whose scripts/emojiData.ts writes the
+ * file, so no npm tree lists it. `webRoot` is the filen-web package directory.
+ */
+export function emojiDataNotices(webRoot: string): CollectedNotice<"vendored">[] {
+	const pkg = join(webRoot, "node_modules", "emojibase-data")
+	const version = readJson(join(pkg, "package.json"))?.["version"]
+
+	if (typeof version !== "string") {
+		throw new Error(`no emojibase-data version in ${pkg} — run \`pnpm install\` at the repo root`)
+	}
+
+	const output = "packages/filen-shared/src/emojis/emojiData.gen.ts"
+
+	return [
+		vendoredNotice(
+			{
+				name: "emojibase-data",
+				version,
+				license: "MIT",
+				copyright: ["Copyright (c) 2017-2019 Miles Johnson"],
+				repository: "https://github.com/milesj/emojibase",
+				terms: [
+					`The English emoji names, keywords, groups and the iamcal and GitHub shortcodes from emojibase-data ${version}, as ${output}.`,
+					readFileSync(join(pkg, "LICENSE"), "utf8")
+				]
+			},
+			"vendored"
+		),
+		vendoredNotice(
+			{
+				name: "Unicode CLDR emoji annotations",
+				version: `emojibase-data ${version}`,
+				license: "Unicode-3.0",
+				copyright: ["Copyright © 1991-2026 Unicode, Inc."],
+				repository: "https://github.com/unicode-org/cldr",
+				terms: [
+					`The English emoji names and keywords emojibase-data ${version} takes from CLDR's annotations, as ${output}. CLDR's data files are under the Unicode License v3, its repository's license file follows.`,
+					readFileSync(join(webRoot, "scripts", "licenses", "cldr", "LICENSE"), "utf8")
+				]
+			},
+			"vendored"
+		)
+	]
+}
+
+/**
  * Pools every entry's terms, then emits the payload entries without them, ordered by name then version.
  * Entries `verbatim` selects keep their texts byte for byte (they share only identical copies).
  */

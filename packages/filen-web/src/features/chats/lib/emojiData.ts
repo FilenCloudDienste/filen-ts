@@ -1,7 +1,6 @@
-import { EMOJI_DATA, EMOJI_GROUPS } from "@/features/chats/lib/emojiData.gen"
-import { applySkinTone, type SkinTone } from "@/features/chats/lib/skinTone"
+import { applySkinTone, EMOJI_DATA, EMOJI_GROUPS, type SkinTone } from "@filen/shared/emojis/standard"
 
-// The full Unicode emoji set (emojiData.gen.ts, generated from emojibase-data) is one string until something first
+// The full Unicode emoji set ("@filen/shared/emojis/standard", generated from emojibase-data) is one string until something first
 // needs it: the picker opening, a `:` autocomplete query, or a message shortcode the custom pack does not own
 // (emoji.ts's emojiSet holds the result). Only then is it split into one object per emoji, once.
 
@@ -21,7 +20,7 @@ export interface StandardEmoji {
 	shortcodes: readonly string[]
 	// Lowercased name, keywords and every shortcode, space-separated, for search.
 	search: string
-	// The ZWJ parts a skin tone modifier goes on, as digits (skinTone.ts); empty when the emoji takes no skin tone.
+	// The ZWJ parts a skin tone modifier goes on, as digits (applySkinTone); empty when the emoji takes no skin tone.
 	toneParts: string
 }
 
@@ -87,7 +86,7 @@ export function parseEmojiSet(isReserved: (shortcode: string) => boolean): Emoji
 	return { categories, all, byShortcode, byChar }
 }
 
-// The emoji in skin tone `tone` (skinTone.ts), or as it is when it takes none.
+// The emoji in skin tone `tone`, or as it is when it takes none.
 export function withSkinTone(emoji: StandardEmoji, tone: SkinTone): string {
 	return applySkinTone(emoji.char, emoji.toneParts, tone)
 }

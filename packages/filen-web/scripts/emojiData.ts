@@ -1,7 +1,7 @@
 import { readFileSync, writeFileSync } from "node:fs"
 import { EMOJI_DATA_OUTPUT, emojiDataModule } from "./emojiDataSource"
 
-// Writes src/features/chats/lib/emojiData.gen.ts, the chat emoji picker's full emoji set, from the emojibase-data
+// Writes @filen/shared's src/emojis/emojiData.gen.ts, the chats' full emoji set, from the emojibase-data
 // devDependency (scripts/emojiDataSource.ts). Re-run after bumping emojibase-data. With --check it writes nothing and
 // fails when the committed file differs (src/tests/chatsEmojiData.test.ts runs it so).
 //

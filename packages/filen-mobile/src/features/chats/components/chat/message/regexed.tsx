@@ -2,6 +2,7 @@ import { Text } from "@/components/ui/text"
 import View from "@/components/ui/view"
 import { Platform } from "react-native"
 import { CUSTOM_EMOJI_PACK } from "@filen/shared/emojis"
+import { glyphForShortcode, parseShortcodeToken } from "@filen/shared/emojis/standard"
 import { type Chat } from "@/types"
 import useChatsStore, { type ChatMessageWithInflightId } from "@/features/chats/store/useChats.store"
 import Image from "@/components/ui/image"
@@ -190,7 +191,10 @@ const Regexed = ({ chat, message, fromSelf }: { chat: Chat; message: ChatMessage
 					}
 
 					case "emoji": {
-						const emojiSrc = customEmojiSrcById.get(segment.shortcode)
+						// The custom pack wins an id both sets have, as on web. Old web app messages hold standard
+						// emoji as shortcodes, in a skin tone as `:name::skin-tone-N:`.
+						const { shortcode, tone } = parseShortcodeToken(segment.raw)
+						const emojiSrc = customEmojiSrcById.get(shortcode)
 
 						if (emojiSrc) {
 							return (
@@ -206,17 +210,21 @@ const Regexed = ({ chat, message, fromSelf }: { chat: Chat; message: ChatMessage
 										uri: emojiSrc
 									}}
 									className="shrink-0 bg-transparent"
-									recyclingKey={`emoji-${segment.shortcode}-${emojiSize}`}
+									recyclingKey={`emoji-${shortcode}-${emojiSize}`}
 								/>
 							)
 						}
+
+						const glyph = glyphForShortcode(shortcode, tone)
 
 						return (
 							<Text
 								key={index}
 								className={plainTextClassName}
+								// An emoji glyph is taller than its font size, and Android clips it to the line height.
+								style={glyph !== undefined ? { fontSize: emojiSize, lineHeight: emojiSize * 1.25 } : undefined}
 							>
-								{segment.raw}
+								{glyph ?? segment.raw}
 							</Text>
 						)
 					}

@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, it } from "vitest"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
 	describeCargoCrate,
 	describedNotice,
 	describeLicensing,
+	emojiDataNotices,
 	crateSourceDir,
 	finalizeNotices,
 	gitBlobId,
@@ -303,6 +304,37 @@ describe("vendoredNotice", () => {
 		expect(() => vendoredNotice({ ...component, terms: [" "] }, "vendored")).toThrow("license text")
 		expect(() => vendoredNotice({ ...component, copyright: [] }, "vendored")).toThrow("copyright")
 		expect(() => vendoredNotice({ ...component, version: "" }, "vendored")).toThrow("version")
+	})
+})
+
+describe("emojiDataNotices", () => {
+	it("lists emojibase-data and the CLDR annotations it carries, with the installed version and both licenses", () => {
+		const root = packageDir({})
+		const pkg = join(root, "node_modules", "emojibase-data")
+		const cldr = join(root, "scripts", "licenses", "cldr")
+
+		mkdirSync(pkg, { recursive: true })
+		mkdirSync(cldr, { recursive: true })
+		writeFileSync(join(pkg, "package.json"), JSON.stringify({ version: "18.0.0" }))
+		writeFileSync(join(pkg, "LICENSE"), "MIT terms")
+		writeFileSync(join(cldr, "LICENSE"), "Unicode terms")
+
+		const notices = emojiDataNotices(root)
+
+		expect(notices.map(({ name, version, license, ecosystem }) => [name, version, license, ecosystem])).toEqual([
+			["emojibase-data", "18.0.0", "MIT", "vendored"],
+			["Unicode CLDR emoji annotations", "emojibase-data 18.0.0", "Unicode-3.0", "vendored"]
+		])
+		expect(notices.map(notice => notice.terms.at(-1))).toEqual(["MIT terms", "Unicode terms"])
+
+		// The file the notices name is the one shipped.
+		const shipped = /as packages\/filen-shared\/(\S+\.ts)\./.exec(notices[0]?.terms[0] ?? "")?.[1] ?? ""
+
+		expect(existsSync(new URL(`../../../${shipped}`, import.meta.url))).toBe(true)
+	})
+
+	it("refuses a filen-web without emojibase-data installed", () => {
+		expect(() => emojiDataNotices(packageDir({}))).toThrow("pnpm install")
 	})
 })
 

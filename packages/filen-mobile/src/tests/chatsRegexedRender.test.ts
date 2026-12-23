@@ -48,7 +48,8 @@ vi.mock("@/components/ui/text", async () => {
 	const { createElement: h } = await import("react")
 
 	return {
-		Text: (props: { children?: unknown; className?: string }) => h("span", { className: props.className }, props.children as never)
+		Text: (props: { children?: unknown; className?: string; style?: unknown }) =>
+			h("span", { className: props.className, style: props.style as never }, props.children as never)
 	}
 })
 
@@ -195,11 +196,47 @@ describe("Regexed — segment mapping", () => {
 
 	it("renders an unresolved skin-tone shortcode exactly as it was sent", () => {
 		const { container } = render(
-			createElement(Regexed, { chat: mockChat(), message: mockMessage("nice :thumbsup::skin-tone-2:"), fromSelf: false })
+			createElement(Regexed, { chat: mockChat(), message: mockMessage("nice :not_an_emoji::skin-tone-2:"), fromSelf: false })
 		)
 
-		expect(container.textContent).toBe("nice :thumbsup::skin-tone-2:")
+		expect(container.textContent).toBe("nice :not_an_emoji::skin-tone-2:")
 		expect(container.querySelector("img")).toBeNull()
+	})
+
+	it("renders a standard shortcode as its glyph, with a line height the glyph fits in", () => {
+		const { container } = render(
+			createElement(Regexed, { chat: mockChat(), message: mockMessage("so funny :joy:"), fromSelf: false })
+		)
+
+		const glyph = [...container.querySelectorAll("span")].find(span => span.textContent === "😂")
+
+		expect(container.textContent).toBe("so funny 😂")
+		expect(glyph?.style.fontSize).toBe("20px")
+		expect(parseFloat(glyph?.style.lineHeight ?? "0")).toBeGreaterThan(20)
+	})
+
+	it("renders a toned shortcode in its skin tone, at jumbo size on its own", () => {
+		const { container } = render(
+			createElement(Regexed, { chat: mockChat(), message: mockMessage(":thumbsup::skin-tone-2:"), fromSelf: false })
+		)
+
+		const glyph = container.querySelector("span")
+
+		expect(glyph?.textContent).toBe("👍🏻")
+		expect(glyph?.style.fontSize).toBe("32px")
+	})
+
+	it("renders an id both sets know as the custom image, with or without a skin tone", () => {
+		const { container } = render(
+			createElement(Regexed, { chat: mockChat(), message: mockMessage(":clap::clap::skin-tone-3:"), fromSelf: false })
+		)
+
+		const imgs = [...container.querySelectorAll("img")].map(img => img.getAttribute("src"))
+
+		expect(imgs).toHaveLength(2)
+		expect(imgs[0]).toContain("https://cdn.filen.io/emojis/")
+		expect(imgs[1]).toBe(imgs[0])
+		expect(container.textContent).toBe("")
 	})
 
 	// The shared URL source (https?:// only) does not swallow a zero-separator www.-prefixed run

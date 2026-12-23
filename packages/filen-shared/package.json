@@ -22,6 +22,8 @@
 		"./dom/assistantModel/download": "./src/dom/assistantModel/download.ts",
 		"./pdfSignatures": "./src/pdfSignatures.ts",
 		"./emojis": "./src/emojis/index.ts",
+		"./emojis/skinTone": "./src/emojis/skinTone.ts",
+		"./emojis/standard": "./src/emojis/standard.ts",
 		"./tooling": "./src/tooling/licenseNotices.ts",
 		"./tooling/i18n": "./src/tooling/i18nPipeline.ts",
 		"./tooling/testBudget": "./src/tooling/testBudget.ts",

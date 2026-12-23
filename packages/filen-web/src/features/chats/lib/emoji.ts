@@ -5,8 +5,8 @@
 // as the glyph; an unknown shortcode stays literal text.
 
 import { CUSTOM_EMOJI_PACK } from "@filen/shared/emojis"
+import type { SkinTone } from "@filen/shared/emojis/standard"
 import { parseEmojiSet, withSkinTone, type EmojiSet, type StandardEmoji } from "@/features/chats/lib/emojiData"
-import { SKIN_TONES, type SkinTone } from "@/features/chats/lib/skinTone"
 
 // ── Custom emoji pack (non-unicode, image-backed) ───────────────────────────────────────────────────
 // Filen's custom emoji pack is a large (thousand-plus-entry) set of image-backed shortcodes —
@@ -45,10 +45,9 @@ export function customEmojiImageForShortcode(shortcode: string): string | undefi
 	return CUSTOM_EMOJI_MAP.get(shortcode.toLowerCase())
 }
 
-// Filen's custom pack owns its ids against the standard set (e.g. "clap", "fire", "ok"). Mobile has no textual
-// standard-shortcode lookup at all: its regexed.tsx only ever resolves `:id:` against the custom pack, so for any id
-// the pack defines, the pack is mobile's only answer. Matching that on web, the custom pack wins every collision: a
-// colliding shortcode resolves to its CDN image, and the standard emoji is reached by its other shortcodes.
+// Filen's custom pack owns its ids against the standard set (e.g. "clap", "fire", "ok"), on mobile too (its
+// regexed.tsx asks the pack before the standard set): a colliding shortcode resolves to its CDN image, and the standard
+// emoji is reached by its other shortcodes.
 function isCustomShortcode(shortcode: string): boolean {
 	return CUSTOM_EMOJI_MAP.has(shortcode)
 }
@@ -79,16 +78,6 @@ export function emojiForShortcode(shortcode: string, tone: SkinTone = 0): string
 	const emoji = emojiSet().byShortcode.get(normalized)
 
 	return emoji !== undefined ? withSkinTone(emoji, tone) : undefined
-}
-
-// A message's `:name:` or `:name::skin-tone-N:` token (the old web app's emoji-mart form, N 2 to 6 for the five tones,
-// 1 for the default) as its shortcode and skin tone.
-export function parseShortcodeToken(raw: string): { shortcode: string; tone: SkinTone } {
-	const match = /^:([^:]+):(?::skin-tone-(\d+):)?$/.exec(raw)
-	const shortcode = match?.[1] ?? raw.replaceAll(":", "")
-	const tone = SKIN_TONES.find(entry => entry === Number(match?.[2] ?? "1") - 1) ?? 0
-
-	return { shortcode, tone }
 }
 
 // A suggestion is either a standard unicode emoji or a custom-pack image: the `:` autocomplete and the picker list both;

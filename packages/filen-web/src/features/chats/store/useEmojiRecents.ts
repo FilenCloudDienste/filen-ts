@@ -1,8 +1,8 @@
 import { type } from "arktype"
 import { create } from "zustand"
+import { SKIN_TONES, type SkinTone } from "@filen/shared/emojis/standard"
 import { kvLoadOnce, kvSetJsonQuiet } from "@/lib/storage/kvBestEffort"
 import { MAX_RECENT_EMOJIS, mergeRecentEmojis, pushRecentEmoji } from "@/features/chats/lib/emojiPicker.logic"
-import { SKIN_TONES, type SkinTone } from "@/features/chats/lib/skinTone"
 
 // The emoji picker's recently used list, newest first, as recent tokens (emojiPicker.logic.ts's emojiRecentToken), and
 // its skin tone. Kept in kv on this device (logout wipes it, so it is per account), read the first time the picker

@@ -1,6 +1,6 @@
+import type { SkinTone } from "@filen/shared/emojis/standard"
 import { CUSTOM_EMOJIS, emojiSet, searchEmoji, type EmojiSuggestion } from "@/features/chats/lib/emoji"
 import { STANDARD_EMOJI_CATEGORIES, withSkinTone, type StandardEmojiCategory } from "@/features/chats/lib/emojiData"
-import type { SkinTone } from "@/features/chats/lib/skinTone"
 
 // The composer's emoji picker offers the full Unicode emoji set (emojiData.ts, split the first time the picker asks for
 // it) in Unicode's groups, flags included, and Filen's custom pack, the same sets the `:` autocomplete and the message

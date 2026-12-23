@@ -1,5 +1,6 @@
-// Skin tones for the emoji picker: 0 is the default yellow (no modifier), 1 (light) to 5 (dark) the Fitzpatrick
-// modifiers U+1F3FB to U+1F3FF. Its own import-free file, as scripts/emojiDataSource.ts builds the emoji data with it.
+// Emoji skin tones: 0 is the default yellow (no modifier), 1 (light) to 5 (dark) the Fitzpatrick
+// modifiers U+1F3FB to U+1F3FF. Its own subpath without the emoji data, as filen-web's
+// scripts/emojiDataSource.ts builds that data with it.
 
 export const SKIN_TONES = [0, 1, 2, 3, 4, 5] as const
 
