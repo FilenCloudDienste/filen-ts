@@ -11,6 +11,7 @@ import cache from "@/lib/cache"
 import { notifyIfNameIsHidden } from "@/features/drive/components/hiddenNameNotice"
 import { buildPasteHereMenuButtons } from "@/features/drive/components/clipboardMenu"
 import { type DriveClipboardEntry } from "@/features/drive/store/useDriveClipboard.store"
+import { hiddenFilterAppliesTo } from "@/features/drive/driveSelectors"
 import logger from "@/lib/logger"
 
 // Resolves the AnyNormalDir to create/upload into for the current Drive path, or null when the
@@ -58,8 +59,17 @@ export function canShowDriveCreateMenu({
 }
 
 // Prompt for a name and create it under `parent`. Shared by the drive create menu and the drive-select
-// toolbar; both only reach here in the user's own filtered drive, so the hidden-name notice always applies.
-export async function promptAndCreateDirectory({ parent, t }: { parent: AnyNormalDir; t: TFunction }): Promise<void> {
+// toolbar. `appliesHere` decides the hidden-name notice. The picker keeps the default: it never filters
+// itself, but the drive the user returns to does, and the new destination would be missing there.
+export async function promptAndCreateDirectory({
+	parent,
+	t,
+	appliesHere = true
+}: {
+	parent: AnyNormalDir
+	t: TFunction
+	appliesHere?: boolean
+}): Promise<void> {
 	const name = await inputPrompt(
 		{
 			title: t("create_directory"),
@@ -89,7 +99,7 @@ export async function promptAndCreateDirectory({ parent, t }: { parent: AnyNorma
 		return
 	}
 
-	await notifyIfNameIsHidden({ name, action: "created", appliesHere: true, t })
+	await notifyIfNameIsHidden({ name, action: "created", appliesHere, t })
 }
 
 // The "Create directory" + "Upload" menu buttons, then Paste + "Clear clipboard" while the clipboard
@@ -119,7 +129,7 @@ export function buildDriveCreateMenuButtons({
 					return
 				}
 
-				await promptAndCreateDirectory({ parent, t })
+				await promptAndCreateDirectory({ parent, t, appliesHere: hiddenFilterAppliesTo(drivePath) })
 			}
 		},
 		{

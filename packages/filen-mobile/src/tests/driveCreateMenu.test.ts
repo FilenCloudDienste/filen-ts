@@ -7,10 +7,12 @@ import { vi, describe, it, expect, beforeEach } from "vitest"
 vi.mock("@/lib/logger", async () => await import("@/tests/mocks/logger"))
 
 // driveCreateMenu imports components/hiddenNameNotice, which reaches driveHiddenItems -> secureStore
-// -> expo-secure-store; the stub keeps the module graph loadable with the preference off.
+// -> expo-secure-store; the stub keeps the module graph loadable, with the preference off by default.
 // isHiddenName comes from @filen/shared (see filenShared mock).
+const m = vi.hoisted(() => ({ hideHiddenItems: false }))
+
 vi.mock("@/features/drive/driveHiddenItems", () => ({
-	readHideHiddenItems: async () => false
+	readHideHiddenItems: async () => m.hideHiddenItems
 }))
 vi.mock("@filen/shared", async () => await import("@/tests/mocks/filenShared"))
 
@@ -53,6 +55,12 @@ vi.mock("@/features/drive/drive", () => ({
 	}
 }))
 
+// clipboardMenu imports nameConflicts, which reaches the drive and account queries -> SQLite.
+vi.mock("@/features/drive/nameConflicts", () => ({
+	planMove: vi.fn(),
+	runPlannedMove: vi.fn()
+}))
+
 import {
 	getDriveParent,
 	canShowDriveCreateMenu,
@@ -80,6 +88,7 @@ const drivePathAt = (uuid: string | null): DrivePath => ({ type: "drive", uuid }
 
 beforeEach(() => {
 	vi.clearAllMocks()
+	m.hideHiddenItems = false
 	cache.rootUuid = null
 	cache.directoryUuidToAnyNormalDir.clear()
 })
@@ -248,5 +257,41 @@ describe("promptAndCreateDirectory", () => {
 		await promptAndCreateDirectory({ parent, t })
 
 		expect(alerts.error).toHaveBeenCalledWith(error)
+	})
+
+	it("says a hidden name won't be listed, unless the caller's listing does not filter", async () => {
+		m.hideHiddenItems = true
+		vi.mocked(prompts.input).mockResolvedValue({ cancelled: false, value: ".archive" } as never)
+
+		await promptAndCreateDirectory({ parent, t, appliesHere: false })
+
+		expect(alerts.normal).not.toHaveBeenCalled()
+
+		await promptAndCreateDirectory({ parent, t })
+
+		expect(alerts.normal).toHaveBeenCalledExactlyOnceWith("created_item_is_hidden")
+	})
+
+	it.each([
+		["drive", 1],
+		["favorites", 0],
+		["links", 0],
+		["sharedOut", 0]
+	] as const)("from the create menu of a %s directory gives %i hidden-name notices", async (type, notices) => {
+		m.hideHiddenItems = true
+		vi.mocked(prompts.input).mockResolvedValue({ cancelled: false, value: ".archive" } as never)
+
+		await buildDriveCreateMenuButtons({
+			t,
+			parent,
+			upload: {} as UseDriveUpload,
+			drivePath: { type, uuid: DIR_UUID },
+			clipboard: null
+		})
+			.find(button => button.id === "createFolder")
+			?.onPress?.()
+
+		expect(drive.createDirectory).toHaveBeenCalledTimes(1)
+		expect(alerts.normal).toHaveBeenCalledTimes(notices)
 	})
 })

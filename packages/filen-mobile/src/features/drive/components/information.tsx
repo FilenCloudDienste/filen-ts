@@ -2,31 +2,15 @@ import DetailRow from "@/components/ui/detailRow"
 import Text from "@/components/ui/text"
 import type { DriveItem } from "@/types"
 import View from "@/components/ui/view"
-import { useResolveClassNames } from "@/hooks/useResolveClassNames"
 import { formatBytes } from "@filen/shared"
 import useDirectorySizeQuery from "@/features/drive/queries/useDirectorySize.query"
 import useIsItemStoredOffline from "@/features/offline/hooks/useIsItemStoredOffline"
 import { simpleDate } from "@/lib/time"
-import Ionicons from "@expo/vector-icons/Ionicons"
 import { getDriveItemPreviewType } from "@/lib/previewType"
 import { useTranslation } from "react-i18next"
 import { isFileItem, isDirectoryItem } from "@/features/drive/driveSelectors"
 import { rawUploadTimestamp, pickDisplayTimestamp, directorySizeTypeForDrivePath } from "@/features/drive/utils"
 import { type DrivePathType } from "@/hooks/useDrivePath"
-
-function OfflineStatusRow({ item }: { item: DriveItem }) {
-	const textRed500 = useResolveClassNames("text-red-500")
-	const textGreen500 = useResolveClassNames("text-green-500")
-	const isStoredOffline = useIsItemStoredOffline(item)
-
-	return (
-		<Ionicons
-			name="cloud-download-outline"
-			size={16}
-			color={isStoredOffline ? textGreen500.color : textRed500.color}
-		/>
-	)
-}
 
 function useDriveItemInfoRows(
 	item: DriveItem,
@@ -34,6 +18,7 @@ function useDriveItemInfoRows(
 	drivePathType: DrivePathType | null | undefined
 ): { type: string; title: string; value: string | React.ReactNode }[] {
 	const { t } = useTranslation()
+	const isStoredOffline = useIsItemStoredOffline(linked ? null : item)
 
 	const directorySizeQuery = useDirectorySizeQuery(
 		isDirectoryItem(item)
@@ -188,7 +173,7 @@ function useDriveItemInfoRows(
 						{
 							type: "offline",
 							title: t("offline_status"),
-							value: <OfflineStatusRow item={item} />
+							value: isStoredOffline ? t("yes") : t("no")
 						}
 					]
 				: [])

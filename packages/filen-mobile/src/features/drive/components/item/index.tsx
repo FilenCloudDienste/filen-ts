@@ -43,7 +43,7 @@ const Item = ({
 	const { t } = useTranslation()
 	const textForeground = useResolveClassNames("text-foreground")
 	const [isMenuOpen, setIsMenuOpen] = useRecyclingState<boolean>(false, [info.item.data.uuid])
-	const { onPress, isSelected, disabled, navigateOnly, areDriveItemsSelected, hasCheckbox, checkbox, verdict } = useDriveItemInteraction({
+	const { onPress, isSelected, disabled, navigateOnly, hasCheckbox, checkbox, verdict } = useDriveItemInteraction({
 		info,
 		drivePath,
 		getListItems
@@ -90,7 +90,6 @@ const Item = ({
 						// edges — its ripple is masked to its own box, and long-press covers the whole row
 						// (see pressables.tsx). iOS has no ripple, so it keeps the gutter here.
 						Platform.OS !== "android" && "px-4",
-						areDriveItemsSelected || (drivePath.selectOptions && drivePath.selectOptions.intention === "select" && "pr-14"),
 						// Inside the menu, so the lifted context-menu preview shows the cut state too.
 						isCut && "opacity-50"
 					)}
@@ -105,7 +104,7 @@ const Item = ({
 					)}
 					<PressableScale
 						className={cn(
-							"w-full h-auto flex-row gap-4 bg-transparent",
+							"flex-1 min-w-0 h-auto flex-row gap-4 bg-transparent",
 							Platform.OS === "android" && (hasCheckbox ? "pr-4" : "px-4")
 						)}
 						onPress={onPress}
