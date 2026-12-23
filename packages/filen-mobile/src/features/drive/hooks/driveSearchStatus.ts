@@ -103,3 +103,13 @@ export function shouldRefetchListingAfterSearch(
 ): boolean {
 	return status !== "success" && fetchStatus === "idle"
 }
+
+// Whether the list covers its rows with the loading spinner, by the source on display: a cache search shows its own
+// results, whatever the directory listing behind it is doing.
+export function isDriveListLoading(input: {
+	isCacheSearch: boolean
+	searchStatus: DriveSearchStatus
+	listingStatus: "pending" | "error" | "success"
+}): boolean {
+	return input.isCacheSearch ? input.searchStatus === "warming" : input.listingStatus === "pending"
+}

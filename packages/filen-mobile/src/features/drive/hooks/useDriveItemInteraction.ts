@@ -1,9 +1,10 @@
 import type { ListRenderItemInfo } from "@/components/ui/virtualList"
-import type { DriveItem } from "@/types"
+import type { DriveItem, DriveItemFileExtracted } from "@/types"
 import type { DrivePath } from "@/hooks/useDrivePath"
 import useDriveStore, { isDriveItemInSelection } from "@/features/drive/store/useDrive.store"
 import useDriveSelectStore, { selectDriveSelectSelection } from "@/features/drive/store/useDriveSelect.store"
 import useDrivePreviewStore from "@/stores/useDrivePreview.store"
+import type { GalleryItemTagged } from "@/components/drivePreview/gallery"
 import { getDriveItemPreviewType } from "@/lib/previewType"
 import {
 	isDriveItemDisabled,
@@ -16,6 +17,27 @@ import {
 import { router } from "@/lib/router"
 import useFileKindVerdict from "@/hooks/useFileKindVerdict"
 import { type ContentVerdict } from "@filen/shared"
+
+// The files to page through, each once: the gallery keys its pages by uuid, and the shared roots list a file once per
+// counterpart. The pressed file's page is the pressed row.
+function previewItems(listItems: DriveItem[], pressed: DriveItemFileExtracted): GalleryItemTagged[] {
+	const seen = new Set<string>()
+	const items: GalleryItemTagged[] = []
+
+	for (const item of listItems) {
+		if (!isFileItem(item) || seen.has(item.data.uuid)) {
+			continue
+		}
+
+		seen.add(item.data.uuid)
+		items.push({
+			type: "drive",
+			data: item.data.uuid === pressed.data.uuid ? pressed : item
+		})
+	}
+
+	return items
+}
 
 export default function useDriveItemInteraction({
 	info,
@@ -30,7 +52,6 @@ export default function useDriveItemInteraction({
 	isSelected: boolean
 	disabled: boolean
 	navigateOnly: boolean
-	areDriveItemsSelected: boolean
 	hasCheckbox: boolean
 	// The file's content verdict, followed for the row's icon, thumbnail and menu; null for none or a directory.
 	verdict: ContentVerdict | null
@@ -83,9 +104,13 @@ export default function useDriveItemInteraction({
 
 	const onPress = () => {
 		// Undecryptable items have no meaningful preview or navigation target —
-		// suppress the open intent so the row stays inert. Selection still works
-		// because that path goes through the Checkbox / Menu Select button.
+		// suppress the open intent so the row stays inert. With a selection active
+		// the row and its checkbox still toggle it; never from a picker.
 		if (info.item.data.undecryptable) {
+			if (!drivePath.selectOptions && areDriveItemsSelected) {
+				useDriveStore.getState().toggleSelectedItem(info.item)
+			}
+
 			return
 		}
 
@@ -126,12 +151,7 @@ export default function useDriveItemInteraction({
 							drivePath
 						}
 					},
-					items: getListItems()
-						.filter(isFileItem)
-						.map(item => ({
-							type: "drive",
-							data: item
-						}))
+					items: previewItems(getListItems(), info.item)
 				})
 
 				return
@@ -168,7 +188,6 @@ export default function useDriveItemInteraction({
 		isSelected,
 		disabled,
 		navigateOnly,
-		areDriveItemsSelected,
 		hasCheckbox: driveItemHasLeadingCheckbox({ drivePath, areDriveItemsSelected }),
 		checkbox,
 		verdict

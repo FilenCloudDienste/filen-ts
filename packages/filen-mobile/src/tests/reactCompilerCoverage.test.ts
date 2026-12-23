@@ -22,6 +22,8 @@ vi.mock("@expo/vector-icons/Ionicons", () => ({ default: {} }))
 vi.mock("@filen/sdk-rs", () => ({ PasswordState: {}, AnyLinkedDir: {} }))
 
 import { resolveDriveHeaderTitle, resolveDriveSearchScopeName } from "@/features/drive/utils"
+import { isDriveItemInSelection } from "@/features/drive/store/useDrive.store"
+import { driveRowKey } from "@/features/drive/driveSharer"
 import { compileWithReactCompiler, compilerFailures, requireFromBabelPreset } from "@/tests/compileWithReactCompiler"
 
 function withDefault<T>(value: T): { __esModule: true; default: T } {
@@ -107,7 +109,7 @@ describe("the compiled drive Header", () => {
 
 	type StackHeaderProps = {
 		title: string
-		rightItems: { buttons?: { id: string }[] }[]
+		rightItems: { buttons?: { id: string; onPress?: () => unknown }[] }[]
 	}
 
 	const DIRECTORY_UUID = "0b7c4f1e-3a52-4d8e-9f61-2c5d8a7e4b90"
@@ -126,7 +128,10 @@ describe("the compiled drive Header", () => {
 
 	// Mounts the compiled Header with every import stubbed to return the same values each render, like the real
 	// hooks do while nothing changes; the drive path is the stable one the compiled useDrivePath returns.
-	function mountHeader(drivePath: DrivePath) {
+	function mountHeader(
+		drivePath: DrivePath,
+		{ selectedItems = NO_ITEMS, trashListing }: { selectedItems?: DriveItem[]; trashListing?: DriveItem[] } = {}
+	) {
 		const memoSentinel = Symbol.for("react.memo_cache_sentinel")
 		let memo: unknown[] | null = null
 		const resolveTitle = vi.fn(resolveDriveHeaderTitle)
@@ -134,7 +139,9 @@ describe("the compiled drive Header", () => {
 		const buildSaveButton = vi.fn(({ drivePath: path }: { drivePath: DrivePath }) =>
 			h.directoryUuidToAnyLinkedDirWithMeta.has(path.uuid ?? "") ? { id: "saveDirectoryToCloudDrive" } : null
 		)
-		const storeState = { selectedItems: NO_ITEMS, syncing: false, entry: null }
+		const confirmPrompt = vi.fn(async () => false)
+		const buildBulkActionMenu = vi.fn<(params: { liveItems: DriveItem[] }) => []>(() => [])
+		const storeState = { selectedItems, syncing: false, entry: null }
 		const modules: Record<string, unknown> = {
 			"react/compiler-runtime": {
 				c: (size: number) => (memo ??= new Array<unknown>(size).fill(memoSentinel))
@@ -154,10 +161,17 @@ describe("the compiled drive Header", () => {
 			"@/features/drive/driveSortPreference": { useDriveSortPreference: () => sortPreference },
 			"@/features/drive/driveViewModePreference": { useDriveViewMode: () => viewMode },
 			"@/lib/alerts": withDefault({}),
-			"@/lib/promptFlow": { confirmPrompt: () => {} },
+			"@/lib/promptFlow": { confirmPrompt },
 			"@/components/ui/fullScreenLoadingModal": { runWithLoading: () => {} },
 			"@/features/drive/drive": withDefault({}),
-			"@/features/drive/store/useDrive.store": withDefault((selector: (state: typeof storeState) => unknown) => selector(storeState)),
+			"@/features/drive/store/useDrive.store": {
+				...withDefault((selector: (state: typeof storeState) => unknown) => selector(storeState)),
+				isDriveItemInSelection
+			},
+			"@/features/drive/driveSharer": { driveRowKey },
+			"@/features/drive/queries/useDriveItems.query": {
+				driveItemsQueryGet: ({ path }: { path: DrivePath }) => (path.type === "trash" && path.uuid === null ? trashListing : undefined)
+			},
 			"@/lib/auth": { useStringifiedClient: () => client },
 			"@/features/offline/offlineSync": withDefault({}),
 			"@/features/offline/store/useOffline.store": withDefault((selector: (state: typeof storeState) => unknown) =>
@@ -171,7 +185,7 @@ describe("the compiled drive Header", () => {
 			"@/features/drive/hooks/useDriveUpload": { useDriveUpload: () => upload },
 			"@/features/drive/components/headerMenuBuilders": {
 				buildSortMenuButton: () => ({ id: "sort" }),
-				buildBulkActionMenu: () => [],
+				buildBulkActionMenu,
 				buildViewModeMenuButton: () => ({ id: "viewMode" })
 			},
 			"@/features/drive/components/driveCreateMenu": {
@@ -186,7 +200,7 @@ describe("the compiled drive Header", () => {
 			"@/features/drive/hooks/useLinkSaveable": withDefault(() => drivePath.type === "linked"),
 			"@/features/drive/linkedSave": { buildSaveLinkedDirectoryButton: buildSaveButton, linkSaveTarget: () => null },
 			"@/lib/logger": withDefault({}),
-			"@/features/drive/dotFilenGuard": { emptyTrashMessage: () => "" }
+			"@/features/drive/dotFilenGuard": { emptyTrashMessage: (items: DriveItem[]) => items.map(item => item.data.uuid).join() }
 		}
 		const Header = runCompiled<{ default?: (props: HeaderProps) => { props: StackHeaderProps } }>(code, modules, "Header").default
 
@@ -194,12 +208,14 @@ describe("the compiled drive Header", () => {
 			throw new Error("The compiled Header has no default export")
 		}
 
+		const menuButtons = (props: HeaderProps) => Header(props).props.rightItems.flatMap(item => item.buttons ?? [])
+
 		return {
 			title: (props: HeaderProps) => Header(props).props.title,
-			menuIds: (props: HeaderProps) =>
-				Header(props)
-					.props.rightItems.flatMap(item => item.buttons ?? [])
-					.map(button => button.id),
+			menuButtons,
+			menuIds: (props: HeaderProps) => menuButtons(props).map(button => button.id),
+			confirmPrompt,
+			buildBulkActionMenu,
 			resolveTitle,
 			buildSaveButton
 		}
@@ -276,6 +292,68 @@ describe("the compiled drive Header", () => {
 		header.menuIds(props)
 
 		expect(header.buildSaveButton).toHaveBeenCalledOnce()
+	})
+
+	describe("select all", () => {
+		const item = (uuid: string, undecryptable = false) => ({ type: "file", data: { uuid, undecryptable } }) as unknown as DriveItem
+		const a = item("a")
+		const b = item("b")
+		const broken = item("broken", true)
+		const toggleOf = (selectedItems: DriveItem[], listItems: DriveItem[]) =>
+			mountHeader({ type: "drive", uuid: DIRECTORY_UUID }, { selectedItems })
+				.menuIds({ setSearchQuery, listItems, searchStatus: "idle", listingFetchStatus: "idle" })
+				.find(id => id === "selectAll" || id === "deselectAll")
+
+		it("becomes deselect all once every item that can be decrypted is selected", () => {
+			expect(toggleOf([a], [a, b, broken])).toBe("selectAll")
+			expect(toggleOf([a, b], [a, b, broken])).toBe("deselectAll")
+			expect(toggleOf([a, b, broken], [a, b, broken])).toBe("deselectAll")
+		})
+
+		it("goes by which items are selected, not how many", () => {
+			expect(toggleOf([a, broken], [a, b])).toBe("selectAll")
+		})
+
+		it("is not offered when nothing can be selected", () => {
+			expect(toggleOf(NO_ITEMS, [broken])).toBeUndefined()
+			expect(toggleOf([broken], [broken])).toBeUndefined()
+		})
+	})
+
+	it("builds the bulk menu from each selected row's own live item", () => {
+		const row = (id: bigint, favorited: boolean) =>
+			({
+				type: "sharedRootFile",
+				data: { uuid: "shared", favorited, sharingRole: { tag: "Receiver", inner: [{ id, email: `${id}@x.com` }] } }
+			}) as unknown as DriveItem
+		const alice = row(1n, true)
+		const bob = row(2n, true)
+		const header = mountHeader({ type: "sharedOut", uuid: null }, { selectedItems: [row(2n, false)] })
+
+		header.menuIds({ setSearchQuery, listItems: [alice, bob], searchStatus: "idle", listingFetchStatus: "idle" })
+
+		expect(header.buildBulkActionMenu.mock.calls[0]?.[0].liveItems[0]).toBe(bob)
+	})
+
+	it("confirms emptying the trash by the whole trash, not the rows a search left", async () => {
+		const trashed = (uuid: string) => ({ type: "file", data: { uuid } }) as unknown as DriveItem
+		const props: HeaderProps = { setSearchQuery, listItems: [trashed("photo")], searchStatus: "idle", listingFetchStatus: "idle" }
+		const messageOf = async (trashListing?: DriveItem[]) => {
+			const header = mountHeader({ type: "trash", uuid: null }, { trashListing })
+
+			await header
+				.menuButtons(props)
+				.find(button => button.id === "empty")
+				?.onPress?.()
+
+			return header.confirmPrompt.mock.calls[0]
+		}
+
+		expect(await messageOf([trashed(".filen"), trashed("photo")])).toEqual([
+			expect.objectContaining({ message: ".filen,photo" }),
+			expect.anything()
+		])
+		expect(await messageOf()).toEqual([expect.objectContaining({ message: "photo" }), expect.anything()])
 	})
 })
 

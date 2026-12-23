@@ -9,7 +9,7 @@ vi.mock("@/lib/cache", () => ({
 	}
 }))
 
-import { getSharerIdentity, isSharerBlocked } from "@/features/drive/driveSharer"
+import { driveRowKey, getSharerIdentity, isSharerBlocked } from "@/features/drive/driveSharer"
 import { deriveBlockedUsers } from "@filen/shared"
 import { type DriveItem } from "@/types"
 
@@ -38,6 +38,23 @@ describe("getSharerIdentity", () => {
 		const item = { type: "file", data: { uuid: "n" } } as unknown as DriveItem
 
 		expect(getSharerIdentity(item)).toBeNull()
+	})
+})
+
+describe("driveRowKey", () => {
+	const row = (type: string, sharingRole?: unknown) => ({ type, data: { uuid: "u", sharingRole } }) as unknown as DriveItem
+
+	it.each(["sharedRootFile", "sharedRootDirectory"])("tells the rows of a %s shared with several people apart", type => {
+		expect(driveRowKey(row(type, role(10n, "a@x.com")))).toBe("u:10")
+		expect(driveRowKey(row(type, role(20n, "b@x.com")))).toBe("u:20")
+	})
+
+	it("is the uuid when the counterpart is unknown", () => {
+		expect(driveRowKey(row("sharedRootFile"))).toBe("u")
+	})
+
+	it.each(["file", "directory", "sharedFile", "sharedDirectory"])("is the uuid for a %s", type => {
+		expect(driveRowKey(row(type, role(10n, "a@x.com")))).toBe("u")
 	})
 })
 

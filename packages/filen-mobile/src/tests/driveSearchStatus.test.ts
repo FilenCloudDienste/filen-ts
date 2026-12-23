@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest"
 import {
 	deriveStatus,
+	isDriveListLoading,
 	isOnlineComplete,
 	shouldShowSearchTruncationNotice,
 	shouldRefetchListingAfterSearch,
@@ -165,5 +166,24 @@ describe("shouldRefetchListingAfterSearch", () => {
 		expect(shouldRefetchListingAfterSearch("pending", "fetching")).toBe(false)
 		expect(shouldRefetchListingAfterSearch("pending", "paused")).toBe(false)
 		expect(shouldRefetchListingAfterSearch("error", "fetching")).toBe(false)
+	})
+})
+
+describe("isDriveListLoading", () => {
+	it.each<DriveSearchStatus>(["searching-empty", "background", "settled", "terminal", "offline-incomplete"])(
+		"never waits for the listing while a %s search is on display",
+		searchStatus => {
+			expect(isDriveListLoading({ isCacheSearch: true, searchStatus, listingStatus: "pending" })).toBe(false)
+		}
+	)
+
+	it("waits for a warming search whatever the listing says", () => {
+		expect(isDriveListLoading({ isCacheSearch: true, searchStatus: "warming", listingStatus: "success" })).toBe(true)
+	})
+
+	it("follows the listing outside a cache search", () => {
+		expect(isDriveListLoading({ isCacheSearch: false, searchStatus: "idle", listingStatus: "pending" })).toBe(true)
+		expect(isDriveListLoading({ isCacheSearch: false, searchStatus: "idle", listingStatus: "error" })).toBe(false)
+		expect(isDriveListLoading({ isCacheSearch: false, searchStatus: "idle", listingStatus: "success" })).toBe(false)
 	})
 })

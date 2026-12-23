@@ -137,6 +137,36 @@ describe("selection lookups", () => {
 		}
 	})
 
+	it("tells the rows of an item shared with several people apart, while a purge by uuid drops them all", () => {
+		const sharedWith = (id: bigint) =>
+			({
+				type: "sharedRootFile",
+				data: { uuid: "s", sharingRole: { tag: "Receiver", inner: [{ id, email: `${id}@x.com` }] } }
+			}) as unknown as DriveItem
+		const alice = sharedWith(1n)
+		const bob = sharedWith(2n)
+		const selected = () => useDriveStore.getState().selectedItems
+
+		useDriveStore.getState().toggleSelectedItem(alice)
+
+		expect(isDriveItemInSelection(selected(), alice)).toBe(true)
+		expect(isDriveItemInSelection(selected(), bob)).toBe(false)
+		expect(isUuidSelected(selected(), "s")).toBe(true)
+
+		useDriveStore.getState().toggleSelectedItem(bob)
+
+		expect(selected()).toEqual([alice, bob])
+
+		useDriveStore.getState().toggleSelectedItem(alice)
+
+		expect(selected()).toEqual([bob])
+
+		useDriveStore.getState().toggleSelectedItem(alice)
+		useDriveStore.getState().removeFromSelection(["s"])
+
+		expect(selected()).toEqual([])
+	})
+
 	it("is false for an empty selection", () => {
 		expect(isDriveItemInSelection([], makeTyped("a", "file"))).toBe(false)
 		expect(isUuidSelected([], "a")).toBe(false)

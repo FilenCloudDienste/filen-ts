@@ -1,5 +1,6 @@
 import { create } from "zustand"
 import { removeSelectedIds, toggleInArray } from "@filen/shared"
+import { driveRowKey } from "@/features/drive/driveSharer"
 import type { DriveItem } from "@/types"
 
 export type DriveStore = {
@@ -22,7 +23,7 @@ export const useDriveStore = create<DriveStore>(set => ({
 	},
 	toggleSelectedItem(item) {
 		set(state => ({
-			selectedItems: toggleInArray(state.selectedItems, item, driveItemId)
+			selectedItems: toggleInArray(state.selectedItems, item, driveRowKey)
 		}))
 	},
 	removeFromSelection(uuids) {
@@ -48,7 +49,7 @@ export const useDriveStore = create<DriveStore>(set => ({
 export const clearDriveSelection = () => useDriveStore.getState().clearSelectedItems()
 
 type SelectionIndex = {
-	typed: Set<string>
+	rows: Set<string>
 	uuids: Set<string>
 }
 
@@ -62,12 +63,12 @@ function selectionIndex(selection: readonly DriveItem[]): SelectionIndex {
 
 	if (!index) {
 		index = {
-			typed: new Set(),
+			rows: new Set(),
 			uuids: new Set()
 		}
 
 		for (const item of selection) {
-			index.typed.add(`${item.type}\u0000${item.data.uuid}`)
+			index.rows.add(`${item.type}\u0000${driveRowKey(item)}`)
 			index.uuids.add(item.data.uuid)
 		}
 
@@ -77,9 +78,9 @@ function selectionIndex(selection: readonly DriveItem[]): SelectionIndex {
 	return index
 }
 
-// Matches on uuid and type.
+// Matches on row key and type.
 export function isDriveItemInSelection(selection: readonly DriveItem[], item: DriveItem): boolean {
-	return selection.length > 0 && selectionIndex(selection).typed.has(`${item.type}\u0000${item.data.uuid}`)
+	return selection.length > 0 && selectionIndex(selection).rows.has(`${item.type}\u0000${driveRowKey(item)}`)
 }
 
 // Matches on uuid alone.

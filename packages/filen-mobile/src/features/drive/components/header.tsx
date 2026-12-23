@@ -16,7 +16,9 @@ import alerts from "@/lib/alerts"
 import { confirmPrompt } from "@/lib/promptFlow"
 import { runWithLoading } from "@/components/ui/fullScreenLoadingModal"
 import drive from "@/features/drive/drive"
-import useDriveStore from "@/features/drive/store/useDrive.store"
+import useDriveStore, { isDriveItemInSelection } from "@/features/drive/store/useDrive.store"
+import { driveRowKey } from "@/features/drive/driveSharer"
+import { driveItemsQueryGet } from "@/features/drive/queries/useDriveItems.query"
 import { useStringifiedClient } from "@/lib/auth"
 import offlineSync from "@/features/offline/offlineSync"
 import useOfflineStore from "@/features/offline/store/useOffline.store"
@@ -121,8 +123,9 @@ const Header = ({
 		// set. Deselect-all stays available so an existing selection can always be cleared.
 		const canSelectAll = searchStatus === "idle" || searchStatus === "settled"
 
-		if (listItems.length > 0) {
-			if (selectedDriveItems.length === listItems.length) {
+		// Select-all leaves undecryptable items out, so the toggle doesn't wait for them either.
+		if (listItems.some(i => !i.data.undecryptable)) {
+			if (listItems.every(i => i.data.undecryptable || isDriveItemInSelection(selectedDriveItems, i))) {
 				menuButtons.push({
 					id: "deselectAll",
 					title: t("deselect_all"),
@@ -198,15 +201,17 @@ const Header = ({
 			// a large directory is quadratic (millions of comparisons per header render, and the header
 			// re-renders on every selection tap). First-wins insertion makes the lookup return exactly what
 			// `find` returned — the first match — and a miss still falls through to `sel`.
-			const liveByUuid = new Map<string, (typeof listItems)[number]>()
+			const liveByRowKey = new Map<string, (typeof listItems)[number]>()
 
 			for (const live of listItems) {
-				if (!liveByUuid.has(live.data.uuid)) {
-					liveByUuid.set(live.data.uuid, live)
+				const key = driveRowKey(live)
+
+				if (!liveByRowKey.has(key)) {
+					liveByRowKey.set(key, live)
 				}
 			}
 
-			const liveItems = selectedDriveItems.map(sel => liveByUuid.get(sel.data.uuid) ?? sel)
+			const liveItems = selectedDriveItems.map(sel => liveByRowKey.get(driveRowKey(sel)) ?? sel)
 			const driveFlags = aggregateDriveSelectionFlags(liveItems)
 
 			for (const button of buildBulkActionMenu({
@@ -232,8 +237,9 @@ const Header = ({
 					const confirmed = await confirmPrompt(
 						{
 							title: t("empty_trash"),
-							// The trash listing is what this screen renders, so the `.filen` check reads nothing new.
-							message: emptyTrashMessage(listItems),
+							// Emptying ignores the search, so the `.filen` check reads the whole cached trash
+							// listing, not the rows on display.
+							message: emptyTrashMessage(driveItemsQueryGet({ path: { type: "trash", uuid: null } }) ?? listItems),
 							cancelText: t("cancel"),
 							okText: t("empty"),
 							destructive: true

@@ -1,5 +1,6 @@
 import { Fragment, useEffect, useLayoutEffect, useRef } from "react"
 import { useTranslation } from "react-i18next"
+import { useIsFocused } from "expo-router"
 import SafeAreaView from "@/components/ui/safeAreaView"
 import useDrivePath, { type DrivePath } from "@/hooks/useDrivePath"
 import useDriveItemsQuery from "@/features/drive/queries/useDriveItems.query"
@@ -26,11 +27,11 @@ import GridItem from "@/features/drive/components/item/gridItem"
 import useClearSelectionOnFocusChange from "@/hooks/useClearSelectionOnFocusChange"
 import useDriveStore, { clearDriveSelection } from "@/features/drive/store/useDrive.store"
 import { useDriveSearch } from "@/features/drive/hooks/useDriveSearch"
-import { isSearchWindowTruncated, shouldRefetchListingAfterSearch } from "@/features/drive/hooks/driveSearchStatus"
+import { isDriveListLoading, isSearchWindowTruncated, shouldRefetchListingAfterSearch } from "@/features/drive/hooks/driveSearchStatus"
 import { useSortedDriveItems } from "@/features/drive/hooks/useSortedDriveItems"
 import { useDriveHighlight } from "@/features/drive/hooks/useDriveHighlight"
 import useBlockedUsers from "@/features/contacts/hooks/useBlockedUsers"
-import { isSharerBlocked } from "@/features/drive/driveSharer"
+import { driveRowKey, isSharerBlocked } from "@/features/drive/driveSharer"
 import { getDriveEmptyState, filterDriveItemsBySearchQuery, resolveDriveSearchScopeName } from "@/features/drive/utils"
 import offlineSync from "@/features/offline/offlineSync"
 import SyncErrorsHeaderRow from "@/features/offline/components/syncErrorsHeaderRow"
@@ -99,6 +100,7 @@ const Drive = () => {
 	const blocked = useBlockedUsers()
 	const textForegroundColor = useResolveClassNames("text-foreground").color as string
 	const stringifiedClient = useStringifiedClient()
+	const isFocused = useIsFocused()
 
 	const driveItemsQuery = useDriveItemsQuery(
 		{
@@ -135,7 +137,8 @@ const Drive = () => {
 		leadsDirectories: rootDotFilenLeads({
 			show: showDotFilen,
 			drivePath
-		})
+		}),
+		readAt: driveItemsQuery.dataUpdatedAt
 	})
 
 	// Cache search results are already the matches; only the local listings filter by the query.
@@ -280,6 +283,28 @@ const Drive = () => {
 		useDriveStore.getState().removeFromSelection(removed)
 	}, [items, visibleItems])
 
+	// Stale-selection purge (local search): drops exactly the rows the query hid from this listing. Unlike a dot-name, a
+	// miss here says nothing about the other mounted listings, so only the focused screen does it; a picker keeps its
+	// picks in its own store.
+	const inPicker = Boolean(drivePath.selectOptions)
+
+	useEffect(() => {
+		// A blank query returns the source itself.
+		if (!isFocused || inPicker || sortedItems.length === sortedSource.length) {
+			return
+		}
+
+		const { selectedItems, removeFromSelection } = useDriveStore.getState()
+
+		if (selectedItems.length === 0) {
+			return
+		}
+
+		const matching = new Set(sortedItems.map(item => item.data.uuid))
+
+		removeFromSelection(sortedSource.filter(item => !matching.has(item.data.uuid)).map(item => item.data.uuid))
+	}, [isFocused, inPicker, sortedSource, sortedItems])
+
 	// Stale-selection purge (sharedIn): if a sharer becomes blocked while their items are
 	// selected, drop those items from the selection so bulk actions / select-all stay honest.
 	useEffect(() => {
@@ -328,9 +353,7 @@ const Drive = () => {
 							key={isGridActive ? `grid-${columns}` : "list"}
 							className={cn("flex-1", isPlainDrivePath(drivePath) ? "bg-background" : "bg-background-secondary")}
 							contentContainerClassName={cn("pb-80", Platform.OS === "android" && "pb-96", isGridActive && "px-2")}
-							keyExtractor={(item: DriveItem) => {
-								return item.data.uuid
-							}}
+							keyExtractor={driveRowKey}
 							data={items}
 							// Offline VIRTUAL ROOT only (nested offline dirs have a uuid): surfaces
 							// the last sync pass's error count as a pressable row above the listing.
@@ -391,7 +414,7 @@ const Drive = () => {
 											}
 										}
 							}
-							loading={driveItemsQuery.status === "pending" || (isCacheSearch && status === "warming")}
+							loading={isDriveListLoading({ isCacheSearch, searchStatus: status, listingStatus: driveItemsQuery.status })}
 							footerComponent={
 								isCacheSearch || hiddenCount > 0
 									? () => (
