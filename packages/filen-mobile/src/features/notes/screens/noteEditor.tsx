@@ -127,6 +127,7 @@ const Header = ({ note, history }: { note: TNote; history?: NoteHistory | null }
 						{
 							type: "button",
 							props: {
+								accessibilityLabel: t("restore_note"),
 								onPress: confirmedAction({
 									promptTitle: t("restore_note"),
 									promptMessage: t("are_you_sure_restore_note"),

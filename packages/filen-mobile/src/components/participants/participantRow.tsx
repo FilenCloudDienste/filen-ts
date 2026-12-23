@@ -122,7 +122,7 @@ export const ParticipantRow = (props: ParticipantRowProps) => {
 			selectable={showCheckbox}
 			selected={isSelected}
 			onPress={() => {
-				// The checkbox is display-only; selection is driven by the row tap while multi-selecting.
+				// Also the checkbox's handler: a tap only selects while multi-selecting.
 				if (ownerActions && ownerActions.areOthersSelected) {
 					ownerActions.onToggleSelect()
 				}

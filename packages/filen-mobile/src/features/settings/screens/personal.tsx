@@ -98,6 +98,7 @@ function Personal() {
 								size: 20
 							},
 							props: {
+								accessibilityLabel: t("save"),
 								onPress: async () => {
 									const result = await runWithLoading(async () => {
 										const { authedSdkClient } = await auth.getSdkClients()

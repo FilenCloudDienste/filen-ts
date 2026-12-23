@@ -227,6 +227,7 @@ const NoteTags = () => {
 								size: 20
 							},
 							props: {
+								accessibilityLabel: t("create_tag"),
 								enabled: isOnline,
 								onPress: () => {
 									void createTagFlow({ t })

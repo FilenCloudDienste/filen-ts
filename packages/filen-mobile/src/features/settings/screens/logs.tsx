@@ -166,6 +166,9 @@ const Logs = () => {
 							color: textForeground.color,
 							size: 20
 						},
+						triggerProps: {
+							accessibilityLabel: t("filter_logs")
+						},
 						props: {
 							title: t("filter_logs"),
 							buttons: visibleLevelFilters(logger.minLevel).map(level => ({

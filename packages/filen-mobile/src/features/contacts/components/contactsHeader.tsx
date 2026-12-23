@@ -47,6 +47,7 @@ export const Header = ({ setSearchQuery }: { setSearchQuery: React.Dispatch<Reac
 						size: 20
 					},
 					props: {
+						accessibilityLabel: t("select"),
 						onPress: () => {
 							events.emit("contactsSelect", {
 								id: selectOptions.id,

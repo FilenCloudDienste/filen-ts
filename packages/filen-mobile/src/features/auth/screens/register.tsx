@@ -125,6 +125,7 @@ const Register = () => {
 								size: 20
 							},
 							props: {
+								accessibilityLabel: t("register"),
 								onPress: handleRegister
 							}
 						}

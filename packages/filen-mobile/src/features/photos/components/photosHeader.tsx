@@ -44,6 +44,7 @@ export const Header = ({ items, drivePath }: { items: DriveItemFileExtracted[]; 
 						size: 20
 					},
 					props: {
+						accessibilityLabel: t("camera_upload_issues"),
 						onPress: () => {
 							router.push("/cameraUploadErrors")
 						}

@@ -158,6 +158,7 @@ const FileVersionsHeader = ({ versions, item }: { versions: FileVersion[]; item:
 					size: 20
 				},
 				props: {
+					accessibilityLabel: t("delete_all_versions"),
 					enabled: isOnline,
 					style: !isOnline ? { opacity: 0.5 } : undefined,
 					onPress: confirmedAction({

@@ -191,7 +191,12 @@ const Item = ({
 										isSelected={isSelected}
 										verdict={verdict}
 									>
-										<View className="pl-4 h-full items-center justify-center flex-row bg-transparent">
+										<View
+											className="pl-4 h-full items-center justify-center flex-row bg-transparent"
+											accessible={true}
+											accessibilityRole="button"
+											accessibilityLabel={t("more_actions")}
+										>
 											<Ionicons
 												name="ellipsis-horizontal"
 												size={20}

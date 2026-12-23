@@ -113,6 +113,7 @@ function PublicLink() {
 											size: 20
 										},
 										props: {
+											accessibilityLabel: t("save"),
 											onPress: async () => {
 												const result = await runWithLoading(async () => {
 													const status = await linkStatusForWrite(publicLinkStatusQuery)
@@ -160,6 +161,7 @@ function PublicLink() {
 											size: 20
 										},
 										props: {
+											accessibilityLabel: t("share"),
 											onPress: async () => {
 												const result = await run(async () => {
 													if (!publicLinkStatusQuery.data) {

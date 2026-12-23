@@ -71,6 +71,7 @@ const ChangeDirectoryColor = () => {
 								size: 20
 							},
 							props: {
+								accessibilityLabel: t("save"),
 								onPress: async () => {
 									const result = await runWithLoading(async () => {
 										await drive.setDirColor({

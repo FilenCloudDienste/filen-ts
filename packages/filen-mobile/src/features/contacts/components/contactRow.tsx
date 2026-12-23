@@ -315,7 +315,6 @@ export const Contact = ({
 			disabled={disabled}
 			selectable={showCheckbox}
 			selected={isSelected}
-			onSelectedChange={onPress}
 			onPress={onPress}
 			leading={
 				<Avatar
@@ -334,6 +333,8 @@ export const Contact = ({
 							<PressableScale
 								className="bg-green-500 size-8 rounded-full flex-row items-center justify-center"
 								style={{ opacity: isOnline ? 1 : 0.4 }}
+								accessibilityRole="button"
+								accessibilityLabel={t("accept")}
 								rippleColor="transparent"
 								onPress={onAccept}
 								enabled={isOnline}
@@ -350,6 +351,8 @@ export const Contact = ({
 							<PressableScale
 								className="bg-red-500 size-8 rounded-full flex-row items-center justify-center"
 								style={{ opacity: isOnline ? 1 : 0.4 }}
+								accessibilityRole="button"
+								accessibilityLabel={info.item.type === "incomingRequest" ? t("deny_request") : t("cancel_request")}
 								rippleColor="transparent"
 								onPress={onDeny}
 								enabled={isOnline}

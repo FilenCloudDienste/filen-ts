@@ -80,6 +80,7 @@ export const ParticipantList = <T,>(props: ParticipantListProps<T>) => {
 					size: 20
 				},
 				props: {
+					accessibilityLabel: t("add_participant"),
 					enabled: isOnline,
 					onPress: owner.onAdd
 				}

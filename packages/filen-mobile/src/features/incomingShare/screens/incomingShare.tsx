@@ -371,6 +371,7 @@ function IncomingShare() {
 										size: 20
 									},
 									props: {
+										accessibilityLabel: t("upload"),
 										onPress: handleUpload
 									}
 								}

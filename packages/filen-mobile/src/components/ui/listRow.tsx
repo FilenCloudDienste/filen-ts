@@ -41,14 +41,13 @@ export type ListRowProps = {
 	// or nothing. Sits outside the press target so its own controls stay tappable.
 	trailing?: ReactNode
 	// Selection. `selectable` reveals the leading checkbox; `selected` drives the tint + checkbox
-	// value; `onSelectedChange` makes the checkbox interactive (omit it for an inert checkbox whose
-	// selection is driven by the row's `onPress`). The checkbox never mounts with a reanimated
-	// entering/exiting animation: inside recycled list rows those pin the view (and its hitbox)
-	// at stale coordinates on Android/Fabric — misplaced/overlapping selection circles.
+	// value. The checkbox sits outside the row's press target and takes its own touches, so it calls
+	// `onPress` too. It never mounts with a reanimated entering/exiting animation: inside recycled
+	// list rows those pin the view (and its hitbox) at stale coordinates on Android/Fabric —
+	// misplaced/overlapping selection circles.
 	selectable?: boolean
 	selected?: boolean
-	onSelectedChange?: () => void
-	// Press. The tap target wraps the leading + body (not the trailing).
+	// Press. The tap target wraps the leading + body (not the trailing); the checkbox shares the handler.
 	onPress?: () => void
 	// Appearance. "comfortable" (py-2, the default) is the canonical participant/contact row;
 	// "relaxed" (py-3) matches incoming-share / sync-error rows.
@@ -82,7 +81,7 @@ export const ListRow = (props: ListRowProps) => {
 	const checkbox = (
 		<Checkbox
 			value={props.selected ?? false}
-			onValueChange={props.onSelectedChange}
+			onValueChange={props.onPress}
 			hitSlop={16}
 		/>
 	)
