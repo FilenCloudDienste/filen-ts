@@ -98,10 +98,11 @@ vi.mock("@filen/sdk-rs", () => {
 import useDirectorySizeQuery, {
 	markDirectorySizesStale,
 	directorySizeQueryOptions,
+	DIRECTORY_SIZE_SERVER_CACHE_MS,
 	type UseDirectorySizeQueryParams
 } from "@/features/drive/queries/useDirectorySize.query"
 import useSocketStore from "@/stores/useSocket.store"
-import { trackServerReads } from "@/queries/socketSession"
+import { trackServerReads, noteSocketDataEvent } from "@/queries/socketSession"
 import type { DriveItem } from "@/types"
 
 const dirItem = { type: "directory", data: { uuid: "dir-1" } } as unknown as DriveItem
@@ -146,15 +147,79 @@ describe("useDirectorySizeQuery — request count", () => {
 		expect(mockGetDirSize).toHaveBeenCalledTimes(1)
 	})
 
-	it("refetches once after markDirectorySizesStale", async () => {
+	it("a remount after a drive change reuses a read the server would answer from its cache", async () => {
 		await mountAndSettle(normal)
 
 		markDirectorySizesStale()
 
 		await mountAndSettle(normal)
+
+		expect(mockGetDirSize).toHaveBeenCalledTimes(1)
+	})
+
+	it("a remount after a drive change refetches once the read is older than the server's cache", async () => {
 		await mountAndSettle(normal)
 
+		const later = Date.now() + DIRECTORY_SIZE_SERVER_CACHE_MS + 1
+		const now = vi.spyOn(Date, "now").mockImplementation(() => later)
+
+		try {
+			markDirectorySizesStale()
+
+			await mountAndSettle(normal)
+			await mountAndSettle(normal)
+		} finally {
+			now.mockRestore()
+		}
+
 		expect(mockGetDirSize).toHaveBeenCalledTimes(2)
+	})
+
+	it("a recycled row coming back to a directory after a drive change issues no second getDirSize", async () => {
+		const other: UseDirectorySizeQueryParams = {
+			uuid: "dir-2",
+			type: "normal",
+			item: { type: "directory", data: { uuid: "dir-2" } } as unknown as DriveItem
+		}
+		const { result, rerender } = renderHook(({ params }: { params: UseDirectorySizeQueryParams }) => useDirectorySizeQuery(params), {
+			wrapper,
+			initialProps: { params: normal }
+		})
+
+		for (const params of [normal, other, normal, other]) {
+			rerender({ params })
+
+			await waitFor(() => expect(result.current.fetchStatus).toBe("idle"))
+			await waitFor(() => expect(result.current.data).toBeDefined())
+
+			markDirectorySizesStale()
+		}
+
+		expect(mockGetDirSize).toHaveBeenCalledTimes(2)
+	})
+
+	it("a socket event during the read doesn't make later mounts refetch", async () => {
+		mockGetDirSize.mockImplementation(async () => {
+			noteSocketDataEvent()
+
+			return { size: 10n, files: 1n, dirs: 0n }
+		})
+
+		await mountAndSettle(normal)
+		await mountAndSettle(normal)
+
+		expect(mockGetDirSize).toHaveBeenCalledTimes(1)
+	})
+
+	it("a failed refetch is tried again on the next mount", async () => {
+		await mountAndSettle(normal)
+
+		mockGetDirSize.mockRejectedValueOnce(new Error("failed"))
+
+		await holder.client.refetchQueries({ queryKey: directorySizeQueryOptions(normal).queryKey })
+		await mountAndSettle(normal)
+
+		expect(mockGetDirSize).toHaveBeenCalledTimes(3)
 	})
 
 	it("markDirectorySizesStale never fetches for a mounted row", async () => {

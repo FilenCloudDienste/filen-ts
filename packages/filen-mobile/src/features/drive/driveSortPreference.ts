@@ -2,7 +2,7 @@ import { useCallback } from "react"
 import { useSecureStore } from "@/lib/secureStore"
 import type { SortByType } from "@/lib/sort"
 import type { DrivePath, DrivePathType } from "@/hooks/useDrivePath"
-import { type ScopedPreferences, getPerDirectoryKey, applyScopedPreference } from "@/features/drive/driveScopedPreference"
+import { type ScopedPreferences, getPerDirectoryKey, getScopedPreference, applyScopedPreference } from "@/features/drive/driveScopedPreference"
 
 export const SORT_PREFERENCES_SECURE_STORE_KEY = "drive.sortPreferences"
 
@@ -30,7 +30,7 @@ export function resolveEffectiveSort(prefs: SortPreferences, drivePath: DrivePat
 	}
 
 	if (prefs.mode === "perDirectory") {
-		return prefs.perDirectory[getPerDirectoryKey(drivePath)] ?? "nameAsc"
+		return getScopedPreference(prefs, drivePath) ?? "nameAsc"
 	}
 
 	return prefs.global

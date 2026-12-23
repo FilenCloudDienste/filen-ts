@@ -1,6 +1,7 @@
 // markDirectorySizesStale runs for every size-changing drive event and every local write, so a burst (a remote
-// mass delete, a bulk action and its echoes) must not scan the whole query cache once per call. The size and
-// account queries it marks must still read again on their next mount.
+// mass delete, a bulk action and its echoes) must not scan the whole query cache once per call. The offline
+// size and account queries it marks must still read again on their next mount; sizes read from the server,
+// which answers from its own cache, stay as they are.
 
 import { vi, describe, it, expect, beforeEach } from "vitest"
 import { QueryClient } from "@tanstack/react-query"
@@ -21,15 +22,15 @@ vi.mock("@/features/offline/offline", () => ({ default: {} }))
 vi.mock("@/features/drive/driveSelectors", () => ({ isDirectoryItem: () => true }))
 vi.mock("@filen/sdk-rs", () => ({}))
 
-import { markDirectorySizesStale, directorySizeQueryOptions } from "@/features/drive/queries/useDirectorySize.query"
+import { markDirectorySizesStale, directorySizeQueryOptions, type UseDirectorySizeQueryParams } from "@/features/drive/queries/useDirectorySize.query"
 import { markAccountStale, BASE_QUERY_KEY as ACCOUNT_KEY } from "@/queries/useAccount.query"
 
-function sizeKey(uuid: string): unknown[] {
-	return directorySizeQueryOptions({ uuid, type: "normal" }).queryKey
+function sizeKey(uuid: string, type: UseDirectorySizeQueryParams["type"] = "offline"): unknown[] {
+	return directorySizeQueryOptions({ uuid, type }).queryKey
 }
 
-function sizeIsInvalidated(uuid: string): boolean | undefined {
-	return holder.client.getQueryState(sizeKey(uuid))?.isInvalidated
+function sizeIsInvalidated(uuid: string, type?: UseDirectorySizeQueryParams["type"]): boolean | undefined {
+	return holder.client.getQueryState(sizeKey(uuid, type))?.isInvalidated
 }
 
 function accountIsInvalidated(): boolean | undefined {
@@ -55,7 +56,7 @@ beforeEach(() => {
 })
 
 describe("markDirectorySizesStale", () => {
-	it("scans the cache once for a burst, and leaves every size and the account to be read again", () => {
+	it("scans the cache once for a burst, and leaves every offline size and the account to be read again", () => {
 		const findAll = vi.spyOn(holder.client.getQueryCache(), "findAll")
 
 		for (let i = 0; i < 200; i++) {
@@ -63,8 +64,32 @@ describe("markDirectorySizesStale", () => {
 		}
 
 		expect(findAll).toHaveBeenCalledTimes(1)
-		expect(["d1", "d2", "d3"].map(sizeIsInvalidated)).toEqual([true, true, true])
+		expect(["d1", "d2", "d3"].map(uuid => sizeIsInvalidated(uuid))).toEqual([true, true, true])
 		expect(accountIsInvalidated()).toBe(true)
+	})
+
+	it("leaves sizes read from the server alone", () => {
+		const serverTypes = ["normal", "trash", "sharedIn", "sharedOut", "linked"] as const
+
+		for (const type of serverTypes) {
+			holder.client.setQueryData(sizeKey("d1", type), { size: 1, files: 1, dirs: 0 })
+		}
+
+		markDirectorySizesStale()
+
+		expect(serverTypes.map(type => sizeIsInvalidated("d1", type))).toEqual([false, false, false, false, false])
+		expect(sizeIsInvalidated("d1")).toBe(true)
+	})
+
+	it("a server size landing doesn't bring the scan back", () => {
+		markDirectorySizesStale()
+
+		const findAll = vi.spyOn(holder.client.getQueryCache(), "findAll")
+
+		holder.client.setQueryData(sizeKey("d1", "normal"), { size: 2, files: 1, dirs: 0 })
+		markDirectorySizesStale()
+
+		expect(findAll).not.toHaveBeenCalled()
 	})
 
 	it("marks a size read again after a mark, and one first cached after it", () => {

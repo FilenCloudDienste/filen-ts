@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import { queryClient } from "@/queries/client"
 import type { DriveItem } from "@/types"
 import { isDirectoryItem } from "@/features/drive/driveSelectors"
 import type { DrivePathType } from "@/hooks/useDrivePath"
 import {
 	BASE_QUERY_KEY,
+	DIRECTORY_SIZE_SERVER_CACHE_MS,
 	directorySizeQueryHash,
 	directorySizeQueryOptions,
 	type fetchData,
@@ -39,10 +40,11 @@ function directorySizeQueryHashOf(item: DriveItem, type: DirectorySizeType): str
 //
 //   - PREFETCH, don't observe: every directory in the listing gets a prefetchQuery with the exact
 //     key the rows use (shared directorySizeQueryOptions builder) — deduped against in-flight row
-//     fetches, skipped entirely while the cached value is fresh (15min staleTime), zero observers,
-//     so the cost stays flat for listings with many directories. Failures are swallowed by
-//     prefetchQuery; the affected directory just stays in the deterministic 0-size fallback until
-//     a later fetch lands (rows refetch on reconnect, which re-fires the cache events below).
+//     fetches, zero observers, so the cost stays flat for listings with many directories. A changed or
+//     re-read listing requests only directories without a size and sizes older than the server's cache;
+//     anything younger would come back unchanged. Failures are swallowed by prefetchQuery; the
+//     affected directory just stays in the deterministic 0-size fallback until a later fetch lands
+//     (rows refetch on reconnect, which re-fires the cache events below).
 //   - ONE cache subscription total (not one per directory): a single filtered QueryCache listener
 //     bumps a version counter as size results of this listing's type land, at most once per frame,
 //     and the returned map is rebuilt from synchronous cache reads. O(1) reactive footprint
@@ -52,13 +54,18 @@ function directorySizeQueryHashOf(item: DriveItem, type: DirectorySizeType): str
 export function useDriveDirectorySizes({
 	items,
 	drivePathType,
-	enabled
+	enabled,
+	readAt
 }: {
 	items: DriveItem[] | undefined
 	drivePathType: DrivePathType | null
 	enabled: boolean
+	// When the listing was last read: a read that changed nothing keeps the same items, and is the moment to renew old sizes.
+	readAt?: number
 }): ReadonlyMap<string, number> | undefined {
 	const [version, setVersion] = useState<number>(0)
+	// The type this mount has prefetched since it was enabled; null before its first run.
+	const prefetchedTypeRef = useRef<DirectorySizeType | null>(null)
 	const type = directorySizeTypeForDrivePath(drivePathType)
 
 	useEffect(() => {
@@ -96,25 +103,52 @@ export function useDriveDirectorySizes({
 	}, [enabled, type])
 
 	useEffect(() => {
-		if (!enabled || !items) {
+		if (!enabled) {
+			prefetchedTypeRef.current = null
+
 			return
 		}
 
-		for (const item of items) {
-			if (isDirectoryItem(item)) {
-				void queryClient.prefetchQuery(
-					directorySizeQueryOptions({
-						uuid: item.data.uuid,
-						type,
-						// Thread the listing item so a session-scoped cache miss still resolves by value.
-						// directorySizeQueryOptions strips it from the key, so the prefetch stays
-						// cache-compatible with the rows' observed query.
-						item
-					})
-				)
-			}
+		// Only a dependency: each read runs the prefetch again.
+		void readAt
+
+		if (!items) {
+			return
 		}
-	}, [enabled, items, type])
+
+		// Offline sizes are a free local read, so nothing is saved by keeping one that was marked stale.
+		const skipYoung = prefetchedTypeRef.current === type && type !== "offline"
+		const youngAfter = Date.now() - DIRECTORY_SIZE_SERVER_CACHE_MS
+		const queryCache = queryClient.getQueryCache()
+
+		prefetchedTypeRef.current = type
+
+		for (const item of items) {
+			if (!isDirectoryItem(item)) {
+				continue
+			}
+
+			if (skipYoung) {
+				const state = queryCache.get<DirectorySizeResult>(directorySizeQueryHashOf(item, type))?.state
+
+				// Whatever isInvalidated says: a failed refetch sets it too.
+				if (state?.data && state.dataUpdatedAt > youngAfter) {
+					continue
+				}
+			}
+
+			void queryClient.prefetchQuery(
+				directorySizeQueryOptions({
+					uuid: item.data.uuid,
+					type,
+					// Thread the listing item so a session-scoped cache miss still resolves by value.
+					// directorySizeQueryOptions strips it from the key, so the prefetch stays
+					// cache-compatible with the rows' observed query.
+					item
+				})
+			)
+		}
+	}, [enabled, items, type, readAt])
 
 	return useMemo(() => {
 		// `version` is the reactivity bridge to the query cache: the subscription above bumps it

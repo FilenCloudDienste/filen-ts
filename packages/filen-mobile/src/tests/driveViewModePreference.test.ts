@@ -7,6 +7,12 @@ vi.mock("@/lib/secureStore", () => ({
 	useSecureStore: vi.fn()
 }))
 
+vi.mock("@/lib/cache", () => ({
+	default: {
+		rootUuid: "root"
+	}
+}))
+
 import { resolveEffectiveViewMode, DEFAULT_VIEW_MODE_PREFERENCES, type ViewModePreferences } from "@/features/drive/driveViewModePreference"
 import { type DrivePath } from "@/hooks/useDrivePath"
 
@@ -30,5 +36,13 @@ describe("resolveEffectiveViewMode", () => {
 
 	it("default preferences resolve to list", () => {
 		expect(resolveEffectiveViewMode(DEFAULT_VIEW_MODE_PREFERENCES, path("drive", null))).toBe("list")
+	})
+
+	it("the drive root keeps one view however it was opened, including an entry stored without its uuid", () => {
+		const prefs: ViewModePreferences = { mode: "perDirectory", global: "list", perDirectory: { "drive:": "grid" } }
+
+		expect(resolveEffectiveViewMode(prefs, path("drive", null))).toBe("grid")
+		expect(resolveEffectiveViewMode(prefs, path("drive", "root"))).toBe("grid")
+		expect(resolveEffectiveViewMode(prefs, path("drive", "other"))).toBe("list")
 	})
 })

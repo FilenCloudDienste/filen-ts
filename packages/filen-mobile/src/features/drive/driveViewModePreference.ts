@@ -1,6 +1,6 @@
 import { useCallback } from "react"
 import { useSecureStore } from "@/lib/secureStore"
-import { type ScopedPreferences, getPerDirectoryKey, applyScopedPreference } from "@/features/drive/driveScopedPreference"
+import { type ScopedPreferences, getPerDirectoryKey, getScopedPreference, applyScopedPreference } from "@/features/drive/driveScopedPreference"
 import { type DrivePath } from "@/hooks/useDrivePath"
 
 export const VIEW_MODE_PREFERENCES_SECURE_STORE_KEY = "drive.viewModePreferences"
@@ -26,7 +26,7 @@ export function useDriveViewModePreferences(): [
 // directories the user hasn't customized follow the global preference even in perDirectory mode.
 export function resolveEffectiveViewMode(prefs: ViewModePreferences, drivePath: DrivePath): DriveViewMode {
 	if (prefs.mode === "perDirectory") {
-		return prefs.perDirectory[getPerDirectoryKey(drivePath)] ?? prefs.global
+		return getScopedPreference(prefs, drivePath) ?? prefs.global
 	}
 
 	return prefs.global

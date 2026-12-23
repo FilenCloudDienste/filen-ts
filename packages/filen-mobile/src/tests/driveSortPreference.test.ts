@@ -7,6 +7,12 @@ vi.mock("@/lib/secureStore", () => ({
 	useSecureStore: vi.fn()
 }))
 
+vi.mock("@/lib/cache", () => ({
+	default: {
+		rootUuid: "root"
+	}
+}))
+
 import { isSortable, resolveEffectiveSort, DEFAULT_SORT_PREFERENCES } from "@/features/drive/driveSortPreference"
 import { getPerDirectoryKey } from "@/features/drive/driveScopedPreference"
 import type { SortPreferences } from "@/features/drive/driveSortPreference"
@@ -235,5 +241,13 @@ describe("resolveEffectiveSort", () => {
 
 		expect(resolveEffectiveSort(initialPrefs, path)).toBe("nameAsc")
 		expect(resolveEffectiveSort(updatedPrefs, path)).toBe("creationDesc")
+	})
+
+	it("the drive root keeps one sort however it was opened, including an entry stored without its uuid", () => {
+		const prefs = makePrefs({ mode: "perDirectory", perDirectory: { "drive:": "lastModifiedDesc" } })
+
+		expect(resolveEffectiveSort(prefs, makePath("drive", null))).toBe("lastModifiedDesc")
+		expect(resolveEffectiveSort(prefs, makePath("drive", "root"))).toBe("lastModifiedDesc")
+		expect(resolveEffectiveSort(prefs, makePath("drive", "other"))).toBe("nameAsc")
 	})
 })

@@ -1,6 +1,7 @@
 import { useQuery, type QueryCache, type UseQueryOptions, type UseQueryResult } from "@tanstack/react-query"
 import { queryClient } from "@/queries/client"
-import { queryReadInCurrentSocketSession } from "@/queries/socketSession"
+import { queryReadCoversSocketGap } from "@/queries/socketSession"
+import useSocketStore from "@/stores/useSocket.store"
 import { markAccountStale } from "@/queries/useAccount.query"
 import { noteDriveContentChanged } from "@/lib/driveChanges"
 import auth from "@/lib/auth"
@@ -23,6 +24,10 @@ import { toSignalOpts } from "@/lib/signals"
 import { serialize } from "@/lib/serializer"
 
 export const BASE_QUERY_KEY = "useDirectorySizeQuery"
+
+// TODO: Change with API v4
+// The server caches directory sizes for 15-60 min, so reading one again sooner returns the same value.
+export const DIRECTORY_SIZE_SERVER_CACHE_MS = 15 * 60 * 1000 // 15 minutes
 
 /**
  * Thrown when the directory whose size is requested can't be resolved — neither the
@@ -200,9 +205,7 @@ export function directorySizeQueryOptions(params: UseDirectorySizeQueryParams): 
 	staleTime: number
 } {
 	return {
-		// TODO: Change with API v4
-		// The server caches directory sizes for 15-60 min, so reading one again sooner returns the same value.
-		staleTime: 15 * 60 * 1000, // 15 minutes
+		staleTime: DIRECTORY_SIZE_SERVER_CACHE_MS,
 		queryKey: [BASE_QUERY_KEY, sortParams(directorySizeQueryKey(params))],
 		queryFn: ({ signal }) =>
 			fetchData({
@@ -218,18 +221,17 @@ export function directorySizeQueryHash(uuid: string, type: UseDirectorySizeQuery
 	return serialize(directorySizeQueryOptions({ uuid, type }).queryKey)
 }
 
-// Types whose size only changes through the user's own drive, i.e. through socket events and local
-// writes that call markDirectorySizesStale. Changes inside a shared-in or public-link directory reach
-// no socket, and offline sizes are a free local read, so those keep refetching on every mount.
+// Types whose size only changes through the user's own drive. Changes inside a shared-in or public-link
+// directory reach no socket, and offline sizes are a free local read, so those keep refetching on every mount.
 const SOCKET_COVERED_TYPES = new Set<UseDirectorySizeQueryParams["type"]>(["normal", "trash", "sharedOut"])
 
-// Whether a size query may have left the invalidated state since the last mark scanned the cache. Until one
-// does, a mark has nothing to change, so a burst of drive events (a remote mass delete, a bulk action and its
-// echoes) scans the whole cache once, not once per event.
-let sizesMaybeFresh = true
+// Whether an offline size query may have left the invalidated state since the last mark scanned the cache.
+// Until one does, a mark has nothing to change, so a burst of drive events (a remote mass delete, a bulk
+// action and its echoes) scans the whole cache once, not once per event.
+let offlineSizesMaybeFresh = true
 let watchedQueryCache: QueryCache | null = null
 
-function watchSizeFreshness(): void {
+function watchOfflineSizeFreshness(): void {
 	const queryCache = queryClient.getQueryCache()
 
 	if (queryCache === watchedQueryCache) {
@@ -237,32 +239,33 @@ function watchSizeFreshness(): void {
 	}
 
 	watchedQueryCache = queryCache
-	sizesMaybeFresh = true
+	offlineSizesMaybeFresh = true
 
 	queryCache.subscribe(event => {
 		if (
-			!sizesMaybeFresh &&
+			!offlineSizesMaybeFresh &&
 			(event.type === "added" || event.type === "updated") &&
 			event.query.queryKey[0] === BASE_QUERY_KEY &&
+			(event.query.queryKey[1] as { type?: unknown } | undefined)?.type === "offline" &&
 			!event.query.state.isInvalidated
 		) {
-			sizesMaybeFresh = true
+			offlineSizesMaybeFresh = true
 		}
 	})
 }
 
-// Nothing observes a size change directly; every size-changing drive event and local write marks all
-// sizes stale instead (ancestors all the way up change, and the tree isn't known here). No refetch:
-// mounted rows keep today's behaviour, the next mount refetches. The account's storage figures (and
-// anything else read off drive content) move with the same writes.
+// For every size-changing drive event and local write. Only offline sizes, a free local read, are marked:
+// the server answers the others from its own cache, so their staleTime alone decides when they are read
+// again. No refetch: mounted rows keep what they show. The account's storage figures (and anything else read
+// off drive content) move with the same writes.
 export function markDirectorySizesStale(): void {
-	watchSizeFreshness()
+	watchOfflineSizeFreshness()
 
-	if (sizesMaybeFresh) {
-		sizesMaybeFresh = false
+	if (offlineSizesMaybeFresh) {
+		offlineSizesMaybeFresh = false
 
 		void queryClient.invalidateQueries({
-			queryKey: [BASE_QUERY_KEY],
+			queryKey: [BASE_QUERY_KEY, { type: "offline" }],
 			refetchType: "none"
 		})
 	}
@@ -289,9 +292,13 @@ export function useDirectorySizeQuery(
 		...options,
 		...directorySizeQueryOptions(queryParams),
 		...(params ? {} : { enabled: false }),
-		// Let the staleTime decide only for a value read in the current socket session: before that (a
-		// persisted row, or events missed while disconnected) nothing marked it stale.
-		refetchOnMount: q => (SOCKET_COVERED_TYPES.has(queryParams.type) && queryReadInCurrentSocketSession(q) ? true : "always")
+		// Let the staleTime decide only for a value read since the socket connected, or shortly before it did
+		// (queryReadCoversSocketGap): a persisted row, or a read from before a disconnect, is read again. A socket
+		// event during the read doesn't matter, as the server's cached answer would not carry it either.
+		refetchOnMount: q =>
+			SOCKET_COVERED_TYPES.has(queryParams.type) && useSocketStore.getState().state === "connected" && queryReadCoversSocketGap(q)
+				? true
+				: "always"
 	})
 
 	return query as UseQueryResult<Awaited<ReturnType<typeof fetchData>>, Error>
