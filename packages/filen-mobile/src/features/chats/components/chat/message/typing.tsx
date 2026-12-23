@@ -7,12 +7,14 @@ import { FadeIn } from "react-native-reanimated"
 import useChatsStore from "@/features/chats/store/useChats.store"
 import { useShallow } from "zustand/shallow"
 import { typingLabel, typingNames } from "@/features/chats/utils"
+import useBlockedUsers from "@/features/contacts/hooks/useBlockedUsers"
 
 export const Typing = ({ chat }: { chat: TChat }) => {
 	const { t } = useTranslation()
 	const typing = useChatsStore(useShallow(state => state.typing[chat.uuid] ?? []))
+	const blocked = useBlockedUsers()
 
-	const users = typingNames(typing, chat.participants)
+	const users = typingNames(typing, chat.participants, blocked)
 
 	if (users.length === 0) {
 		return null

@@ -6,8 +6,6 @@ import { MaybeEncryptedUniffi_Tags, type DirPublicInfo, type LinkedFile } from "
 import logger from "@/lib/logger"
 import { toSignalOpts } from "@/lib/signals"
 
-const MAX_FILE_SIZE_IMAGE = 32 * 1024 * 1024
-
 /**
  * What a rendered external link preview carries.
  *
@@ -131,13 +129,6 @@ export async function fetchData(
 					: ("unknown" satisfies ReturnType<typeof getPreviewType>)
 
 				if (!name) {
-					return {
-						type: "internal",
-						success: false
-					}
-				}
-
-				if (previewType === "image" && Number(result.data.size) > MAX_FILE_SIZE_IMAGE) {
 					return {
 						type: "internal",
 						success: false

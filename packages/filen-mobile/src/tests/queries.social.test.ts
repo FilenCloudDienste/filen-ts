@@ -183,7 +183,7 @@ describe("fetchData (useChatMessageLinks)", () => {
 		expect(result[0]).toMatchObject({ type: "internal", success: false })
 	})
 
-	it("returns {type:'internal', success:false} for filen image file with Decrypted name and size > 32 MiB", async () => {
+	it("returns {type:'internal', success:true} for filen image file with Decrypted name and size > 32 MiB", async () => {
 		mockParseFilenPublicLink.mockReturnValue({ type: "file", uuid: "file-uuid", key: "file-key" })
 
 		mockAuthedSdkClient.getLinkedFile.mockResolvedValue({
@@ -198,7 +198,7 @@ describe("fetchData (useChatMessageLinks)", () => {
 		})
 
 		expect(result).toHaveLength(1)
-		expect(result[0]).toMatchObject({ type: "internal", success: false })
+		expect(result[0]).toMatchObject({ type: "internal", success: true, data: { type: "file", previewType: "image", linkUuid: "file-uuid" } })
 	})
 
 	it("returns {type:'internal', success:true} for filen file with Decrypted name and size <= 32 MiB", async () => {

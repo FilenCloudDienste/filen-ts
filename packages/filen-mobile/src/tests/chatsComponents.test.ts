@@ -219,7 +219,7 @@ vi.mock("@/features/drive/driveSelectSession", () => ({ selectDriveItems: vi.fn(
 // module is imported only for its flushInflightMessagesWithAlert helper.
 vi.mock("@/features/chats/components/chat/input/mentionSuggestions", () => ({ default: () => null }))
 vi.mock("@/features/chats/components/chat/input/emojiSuggestions", () => ({ default: () => null }))
-vi.mock("@/features/chats/components/chat/input/replyTo", () => ({ default: () => null }))
+vi.mock("@/features/chats/components/chat/input/composerBanner", () => ({ default: () => null }))
 vi.mock("@/lib/systemPresentation", () => ({
 	withSystemPresentation: vi.fn(async (fn: () => Promise<unknown>) => await fn())
 }))

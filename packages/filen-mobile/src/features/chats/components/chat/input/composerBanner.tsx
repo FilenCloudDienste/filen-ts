@@ -8,40 +8,24 @@ import { PressableScale } from "@/components/ui/pressables"
 import { type ChatMessageWithInflightId } from "@/features/chats/store/useChats.store"
 import { useSecureStore } from "@/lib/secureStore"
 import { chatReplyToKey, chatEditMessageKey } from "@/features/chats/chatDrafts"
-import { contactDisplayName } from "@filen/shared"
+import { endMessageEdit } from "@/features/chats/messageEdit"
 import { useTranslation } from "react-i18next"
 import Avatar from "@/components/ui/avatar"
 import PopupContainerView from "@/features/chats/components/chat/input/popupContainerView"
-import { resolveReplySenderDisplayName } from "@/features/chats/utils"
+import { messageSenderName } from "@/features/chats/utils"
 import useSuggestionSlot from "@/features/chats/hooks/useSuggestionSlot"
 
-export const ReplyTo = ({ chat }: { chat: Chat }) => {
+// Shows the message the input replies to or edits.
+export const ComposerBanner = ({ chat }: { chat: Chat }) => {
 	const [chatReplyTo, setChatReplyTo] = useSecureStore<ChatMessageWithInflightId | null>(chatReplyToKey(chat.uuid), null)
-	// Both can be stored, by versions that kept the reply when an edit started. The edit is what sending does.
 	const [chatEditMessage] = useSecureStore<ChatMessageWithInflightId | null>(chatEditMessageKey(chat.uuid), null)
 	const textMutedForeground = useResolveClassNames("text-muted-foreground")
 	const { t } = useTranslation()
+	// Both can be stored, by versions that kept the reply when an edit started. The edit is what sending does.
+	const message = chatEditMessage ?? chatReplyTo
+	const { show } = useSuggestionSlot("reply", othersVisible => ({ show: message !== null && !othersVisible }))
 
-	const info = useSuggestionSlot("reply", (othersVisible): { show: false } | { show: true; displayName: string } => {
-		if (!chatReplyTo || chatEditMessage || othersVisible) {
-			return {
-				show: false
-			}
-		}
-
-		const participant = chat.participants.find(p => p.userId === chatReplyTo.inner.senderId)
-
-		const displayName = participant
-			? contactDisplayName(participant)
-			: resolveReplySenderDisplayName(chatReplyTo.inner.senderNickName, chatReplyTo.inner.senderEmail, t("unknown"))
-
-		return {
-			show: true,
-			displayName
-		}
-	})
-
-	if (!info.show || !chatReplyTo) {
+	if (!show || !message) {
 		return null
 	}
 
@@ -54,23 +38,33 @@ export const ReplyTo = ({ chat }: { chat: Chat }) => {
 		>
 			<View className="flex-row items-center gap-3 bg-transparent py-1.5">
 				<View className="flex-row items-center gap-3 bg-transparent">
-					<Ionicons
-						size={20}
-						name="arrow-undo-outline"
-						color={textMutedForeground.color}
-						style={{
-							transform: [
-								{
-									scaleX: -1
-								}
-							]
-						}}
-					/>
-					<Avatar
-						className="shrink-0"
-						size={32}
-						source={chatReplyTo?.inner.senderAvatar}
-					/>
+					{chatEditMessage ? (
+						<Ionicons
+							size={20}
+							name="create-outline"
+							color={textMutedForeground.color}
+						/>
+					) : (
+						<Ionicons
+							size={20}
+							name="arrow-undo-outline"
+							color={textMutedForeground.color}
+							style={{
+								transform: [
+									{
+										scaleX: -1
+									}
+								]
+							}}
+						/>
+					)}
+					{!chatEditMessage && (
+						<Avatar
+							className="shrink-0"
+							size={32}
+							source={message.inner.senderAvatar}
+						/>
+					)}
 				</View>
 				<View className="bg-transparent flex-1 flex-col">
 					<Text
@@ -78,19 +72,28 @@ export const ReplyTo = ({ chat }: { chat: Chat }) => {
 						numberOfLines={1}
 						ellipsizeMode="middle"
 					>
-						{info.displayName}
+						{chatEditMessage ? t("editing_message") : messageSenderName(chat, message.inner, t("unknown"))}
 					</Text>
 					<Text
 						className="flex-1 text-xs text-muted-foreground"
 						numberOfLines={1}
 						ellipsizeMode="tail"
 					>
-						{messageDisplayBody(chatReplyTo)}
+						{messageDisplayBody(message)}
 					</Text>
 				</View>
 				<PressableScale
 					className="flex-row items-center justify-center"
+					hitSlop={12}
+					accessibilityRole="button"
+					accessibilityLabel={t("cancel")}
 					onPress={() => {
+						if (chatEditMessage) {
+							endMessageEdit(chat.uuid)
+
+							return
+						}
+
 						setChatReplyTo(null)
 					}}
 				>
@@ -105,4 +108,4 @@ export const ReplyTo = ({ chat }: { chat: Chat }) => {
 	)
 }
 
-export default ReplyTo
+export default ComposerBanner

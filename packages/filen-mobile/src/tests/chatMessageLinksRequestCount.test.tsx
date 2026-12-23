@@ -149,6 +149,26 @@ describe("useChatMessageLinksQuery request counts", () => {
 		expect(sdkCalls()).toBe(0)
 	})
 
+	it("an image too large to show inline is resolved once, like any other file", async () => {
+		sdk.getLinkedFile.mockResolvedValue({
+			name: { tag: "Decrypted", inner: ["photo.jpg"] },
+			mime: { tag: "Decrypted", inner: ["image/jpeg"] },
+			size: 40n * 1024n * 1024n
+		})
+
+		for (let i = 0; i < 2; i++) {
+			const row = mountRow([FILE_LINK])
+
+			await waitFor(() => expect(row.result.current.data?.[0]?.success).toBe(true))
+
+			row.unmount()
+		}
+
+		await settle()
+
+		expect(sdk.getLinkedFile).toHaveBeenCalledTimes(1)
+	})
+
 	it("a failed resolve is retried on every mount, as before", async () => {
 		sdk.getLinkedFile.mockRejectedValue(new Error("network"))
 

@@ -57,8 +57,8 @@ export function beginMessageEdit(chatUuid: string, message: ChatMessageWithInfli
 	setInputCaret(0)
 }
 
-// Saved, or given up for a reply: the edited text goes, what was there before it comes back.
-function endMessageEdit(chatUuid: string): void {
+// Saved, cancelled or given up for a reply: the edited text goes, what was there before it comes back.
+export function endMessageEdit(chatUuid: string): void {
 	const stash = readCached<PreEditDraft>(chatPreEditDraftKey(chatUuid))
 
 	setSecureStoreValue<ChatMessageWithInflightId | null>(chatEditMessageKey(chatUuid), null)

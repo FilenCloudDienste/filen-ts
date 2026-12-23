@@ -36,7 +36,7 @@ import { selectDriveItems } from "@/features/drive/driveSelectSession"
 import useAccountQuery, { isAccountSubscribed } from "@/queries/useAccount.query"
 import MentionSuggestions from "@/features/chats/components/chat/input/mentionSuggestions"
 import EmojiSuggestions from "@/features/chats/components/chat/input/emojiSuggestions"
-import ReplyTo from "@/features/chats/components/chat/input/replyTo"
+import ComposerBanner from "@/features/chats/components/chat/input/composerBanner"
 import logger from "@/lib/logger"
 
 type ChatTextInputProps = {
@@ -455,7 +455,7 @@ const Input = ({ chat }: { chat: Chat }) => {
 					<EmojiSuggestions chat={chat} />
 				</Fragment>
 			)}
-			<ReplyTo chat={chat} />
+			<ComposerBanner chat={chat} />
 			<View
 				className="bg-transparent flex-row items-end gap-2 px-4"
 				onLayout={inputViewOnLayout}

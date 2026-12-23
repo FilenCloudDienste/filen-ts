@@ -13,7 +13,7 @@ import useSuggestionSlot from "@/features/chats/hooks/useSuggestionSlot"
 const EMPTY_ITEMS: never[] = []
 
 // Generic, trigger-driven autocomplete popup shared by mentions (`@`) and emojis (`:`).
-// Both surfaces derive a `{ show, text }` slice from the input value + cursor, mirror their
+// Both surfaces derive a `{ show, items }` slice from the input value + cursor, mirror their
 // visibility into the chat store under `kind`, and render a pressable list that rewrites the
 // trigger token in place. Callers supply the trigger char, the minimum token length, the item
 // resolver, the per-item replacement suffix, the row key and the row renderer.
@@ -45,7 +45,7 @@ export function AutocompleteSuggestions<T>({
 	const inputSelection = useChatsStore(useShallow(state => state.inputSelection))
 	const inputFocused = useChatsStore(useShallow(state => state.inputFocused))
 
-	const { show, text } = useSuggestionSlot(kind, othersVisible => {
+	const { show, items } = useSuggestionSlot(kind, (othersVisible): { show: boolean; items: T[] } => {
 		const valueNormalized = chatInputValue.toLowerCase()
 
 		if (
@@ -56,7 +56,7 @@ export function AutocompleteSuggestions<T>({
 		) {
 			return {
 				show: false,
-				text: ""
+				items: EMPTY_ITEMS
 			}
 		}
 
@@ -66,31 +66,31 @@ export function AutocompleteSuggestions<T>({
 			inputSelection.start
 		)
 
+		const triggered =
+			(sliced === trigger && valueNormalized.trim().length === singleTriggerTotalLength) ||
+			(sliced.startsWith(trigger) &&
+				sliced.length >= minLength &&
+				!sliced.includes(" ") &&
+				!sliced.endsWith(trigger) &&
+				!sliced.endsWith(" ") &&
+				!valueNormalized
+					.slice(0, closestIndex)
+					.split(/[\s\n]+/)
+					.at(-1)
+					?.startsWith(trigger))
+
+		// Only when triggered: with no trigger before the cursor `sliced` is whatever was last typed, so unguarded this
+		// would filter the full custom emoji list on every keystroke. Without a match the popup does not count as
+		// visible: a link or an unknown name would hide the reply/edit banner and turn autocorrect off for no list.
+		const matches = triggered ? getItems(sliced) : EMPTY_ITEMS
+
 		return {
-			show:
-				(sliced === trigger && valueNormalized.trim().length === singleTriggerTotalLength) ||
-				(sliced.startsWith(trigger) &&
-					sliced.length >= minLength &&
-					!sliced.includes(" ") &&
-					!sliced.endsWith(trigger) &&
-					!sliced.endsWith(" ") &&
-					!valueNormalized
-						.slice(0, closestIndex)
-						.split(/[\s\n]+/)
-						.at(-1)
-						?.startsWith(trigger)),
-			text: sliced
+			show: matches.length > 0,
+			items: matches
 		}
 	})
 
-	// Only when the popup is actually shown: the render below returns null on `!show` regardless of
-	// `items`, and `getItems` is pure. `show === false` does NOT imply an empty `text` — with no trigger
-	// before the cursor `sliced` is whatever was last typed — so unguarded this filtered the full custom
-	// emoji list on every keystroke, in every chat, twice (mentions and emojis are both mounted), and
-	// allocated an intermediate array that `.slice(0, 10)` immediately discarded.
-	const items = show ? getItems(text) : EMPTY_ITEMS
-
-	if (!show || items.length === 0) {
+	if (!show) {
 		return null
 	}
 

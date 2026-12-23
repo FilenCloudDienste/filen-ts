@@ -3,11 +3,12 @@ import { type Chat as TChat } from "@/types"
 import View from "@/components/ui/view"
 import type { ListRenderItemInfo } from "@/components/ui/virtualList"
 import Text from "@/components/ui/text"
-import { cn, isBlocked } from "@filen/shared"
+import { cn, isBlocked, type BlockedUsers } from "@filen/shared"
+import { type ChatMessagePartial } from "@filen/sdk-rs"
 import { useStringifiedClient } from "@/lib/auth"
 import useChatsStore, { type ChatMessageWithInflightId } from "@/features/chats/store/useChats.store"
 import { useShallow } from "zustand/shallow"
-import { messageSenderLabel, isTimestampSameMinute } from "@/features/chats/utils"
+import { messageSenderLabel, messageSenderName, isTimestampSameMinute } from "@/features/chats/utils"
 import { startsUnreadMessages } from "@/features/chats/chatSelectors"
 import { extractLinks, safeParseUrl } from "@/lib/linkParser"
 import { Fragment } from "react"
@@ -43,6 +44,26 @@ function computeIsMessageOnlyLink(message: string | undefined): boolean {
 	}
 
 	return link.href.trim().toLowerCase() === normalized
+}
+
+// The message this one answers, in one line. Carries only what the reply stored, so there is nothing to reveal for a
+// blocked sender.
+const Quote = ({ chat, replyTo, blocked, fromSelf }: { chat: TChat; replyTo: ChatMessagePartial; blocked: BlockedUsers; fromSelf: boolean }) => {
+	const { t } = useTranslation()
+	const senderBlocked = isBlocked({ userId: replyTo.senderId, email: replyTo.senderEmail }, blocked)
+	const sender = messageSenderName(chat, replyTo, t("unknown"))
+
+	return (
+		<View className={cn("bg-transparent border-l-2 pl-2 mb-1.5", fromSelf ? "border-white" : "border-muted-foreground")}>
+			<Text
+				className={cn("text-xs", fromSelf ? "text-white" : "text-muted-foreground", senderBlocked && "italic")}
+				numberOfLines={1}
+				ellipsizeMode="tail"
+			>
+				{senderBlocked ? t("message_hidden_blocked") : replyTo.message ? `${sender}: ${replyTo.message}` : sender}
+			</Text>
+		</View>
+	)
 }
 
 const Message = ({
@@ -169,43 +190,58 @@ const Message = ({
 									)}
 								</Fragment>
 							)}
-							{isMessageOnlyLink ? (
-								<Attachments
-									chat={chat}
-									message={info.item}
-									fromSelf={fromSelf}
-									single={true}
-									maxWidth={attachmentMaxWidth}
-								/>
-							) : (
-								<View className="flex-col bg-transparent w-auto h-auto">
-									<View className="bg-transparent w-auto h-auto flex-row">
-										{info.item.undecryptable ? (
-											<Text
-												className={cn(
-													"text-sm shrink-0 flex-wrap text-wrap items-center break-all",
-													fromSelf ? "text-white" : "text-foreground"
-												)}
-											>
-												{messageDisplayBody(info.item)}
-											</Text>
-										) : (
-											<Regexed
-												chat={chat}
-												message={info.item}
-												fromSelf={fromSelf}
-											/>
-										)}
-									</View>
+							<View className="flex-col bg-transparent w-auto h-auto">
+								{info.item.replyTo && (
+									<Quote
+										chat={chat}
+										replyTo={info.item.replyTo}
+										blocked={blocked}
+										fromSelf={fromSelf}
+									/>
+								)}
+								{isMessageOnlyLink ? (
 									<Attachments
 										chat={chat}
 										message={info.item}
 										fromSelf={fromSelf}
-										single={false}
+										single={true}
 										maxWidth={attachmentMaxWidth}
 									/>
-								</View>
-							)}
+								) : (
+									<Fragment>
+										<View className="bg-transparent w-auto h-auto flex-row">
+											{info.item.undecryptable ? (
+												<Text
+													className={cn(
+														"text-sm shrink-0 flex-wrap text-wrap items-center break-all",
+														fromSelf ? "text-white" : "text-foreground"
+													)}
+												>
+													{messageDisplayBody(info.item)}
+												</Text>
+											) : (
+												<Regexed
+													chat={chat}
+													message={info.item}
+													fromSelf={fromSelf}
+												/>
+											)}
+										</View>
+										<Attachments
+											chat={chat}
+											message={info.item}
+											fromSelf={fromSelf}
+											single={false}
+											maxWidth={attachmentMaxWidth}
+										/>
+									</Fragment>
+								)}
+								{info.item.edited && !info.item.undecryptable && (
+									<Text className={cn("text-xs self-end mt-1", fromSelf ? "text-white" : "text-muted-foreground")}>
+										{t("message_edited")}
+									</Text>
+								)}
+							</View>
 						</View>
 					</Menu>
 				</View>

@@ -1,5 +1,5 @@
-import { AnyFile, MaybeEncryptedUniffi_Tags, type LinkedFile } from "@filen/sdk-rs"
-import { contactDisplayName, type ContentVerdict } from "@filen/shared"
+import { AnyFile, MaybeEncryptedUniffi_Tags, type ChatMessagePartial, type LinkedFile } from "@filen/sdk-rs"
+import { contactDisplayName, isBlocked, type BlockedUsers, type ContentVerdict } from "@filen/shared"
 import fileKindVerdicts from "@/lib/fileKindVerdicts"
 import { getPreviewType, type PreviewType, type VerdictFile } from "@/lib/previewType"
 import { type TFunction } from "i18next"
@@ -8,6 +8,9 @@ import { type LinkResult } from "@/features/chats/queries/useChatMessageLinks.qu
 import { type ChatMessageWithInflightId, type Suggestions, type Typing } from "@/features/chats/store/useChats.store"
 import useDrivePreviewStore from "@/stores/useDrivePreview.store"
 import { openLinkedFilePreview } from "@/features/drive/linkedFilePreview"
+
+// A larger linked image is not loaded inline; it shows as the generic attachment and opens on tap.
+const MAX_INLINE_IMAGE_SIZE = 32 * 1024 * 1024
 
 // Pure composition of the rendered message list. The messages query is replaced wholesale
 // by every refetch, so a list rendered from query data alone loses optimistic pending bubbles on
@@ -116,6 +119,13 @@ export function resolveReplySenderDisplayName(senderNickName: string | undefined
 	return fallback
 }
 
+// The current name of a message's sender, or the one the message carries once they left the chat.
+export function messageSenderName(chat: Chat, sender: ChatMessagePartial, fallback: string): string {
+	const participant = chat.participants.find(p => p.userId === sender.senderId)
+
+	return participant ? contactDisplayName(participant) : resolveReplySenderDisplayName(sender.senderNickName, sender.senderEmail, fallback)
+}
+
 /**
  * Resolves the sender label rendered above a message bubble, or null when no label applies
  * (own messages, and 1:1 chats where the counterpart needs no attribution).
@@ -139,14 +149,14 @@ export function messageSenderLabel(chat: Chat, message: ChatMessage, currentUser
 	return resolveReplySenderDisplayName(message.inner.senderNickName, message.inner.senderEmail, fallback)
 }
 
-// Typists no longer in chat.participants are dropped.
-export function typingNames(typing: Typing, participants: Chat["participants"]): string[] {
+// Typists who are blocked or no longer in chat.participants are dropped.
+export function typingNames(typing: Typing, participants: Chat["participants"], blocked: BlockedUsers): string[] {
 	const names: string[] = []
 
 	for (const { senderId } of typing) {
 		const participant = participants.find(p => p.userId === senderId)
 
-		if (participant) {
+		if (participant && !isBlocked({ userId: participant.userId, email: participant.email }, blocked)) {
 			names.push(contactDisplayName(participant))
 		}
 	}
@@ -254,7 +264,11 @@ export function resolveLinkMedia(
 	const data = link.data
 	const previewType = data.type === "file" ? linkedFilePreviewType(data.file, data.previewType, verdictOf(data.file.uuid)) : null
 
-	if (data.type === "file" && getFileUrl && (previewType === "image" || previewType === "video")) {
+	if (
+		data.type === "file" &&
+		getFileUrl &&
+		(previewType === "video" || (previewType === "image" && Number(data.file.size) <= MAX_INLINE_IMAGE_SIZE))
+	) {
 		const url = getFileUrl(new AnyFile.Linked(data.file))
 		const name = data.file.name.tag === MaybeEncryptedUniffi_Tags.Decrypted ? data.file.name.inner[0] : data.file.uuid
 

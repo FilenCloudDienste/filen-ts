@@ -63,8 +63,19 @@ vi.mock("@/components/ui/text", () => ({ default: ({ children }: { children?: Re
 vi.mock("@/components/ui/image", () => ({ default: () => null }))
 vi.mock("@/components/ui/avatar", () => ({ default: () => null }))
 vi.mock("@/components/ui/pressables", () => ({
-	PressableScale: ({ children, onPress, enabled, className }: { children?: ReactNode; onPress?: () => void; enabled?: boolean; className?: string }) =>
-		createElement("button", { onClick: onPress, disabled: enabled === false, className }, children)
+	PressableScale: ({
+		children,
+		onPress,
+		enabled,
+		className,
+		accessibilityLabel
+	}: {
+		children?: ReactNode
+		onPress?: () => void
+		enabled?: boolean
+		className?: string
+		accessibilityLabel?: string
+	}) => createElement("button", { onClick: onPress, disabled: enabled === false, className, "aria-label": accessibilityLabel }, children)
 }))
 vi.mock("@/components/ui/menu", () => ({
 	default: ({ type, buttons, disabled, children }: { type: string; buttons: MenuButton[]; disabled?: boolean; children?: ReactNode }) => {
@@ -94,7 +105,7 @@ vi.mock("@/features/contacts/hooks/useBlockedUsers", () => ({ default: () => ({ 
 vi.mock("@/features/drive/driveSelectSession", () => ({ selectDriveItems: mockSelectDriveItems }))
 vi.mock("@/features/chats/utils", () => ({
 	shouldSuppressKeyboardSuggestions: () => false,
-	resolveReplySenderDisplayName: (nickName: string | undefined, email: string) => nickName ?? email
+	messageSenderName: (_chat: unknown, sender: { senderEmail: string }) => sender.senderEmail
 }))
 vi.mock("@/features/chats/typing", () => ({ signalTyping: vi.fn(), signalStopped: vi.fn() }))
 vi.mock("@/features/chats/queries/useChatMessages.query", () => ({ chatMessagesQueryUpdate: vi.fn() }))
@@ -160,6 +171,24 @@ async function press(target: ChatMessageWithInflightId, id: "edit" | "reply"): P
 
 async function send(): Promise<void> {
 	fireEvent.click(screen.getByTestId("arrow-up-outline"))
+	await settle()
+}
+
+// Deleting everything moves the caret in the same event batch, as the native field does.
+async function typeAtEnd(text: string): Promise<void> {
+	act(() => {
+		shown.input?.onFocus()
+		shown.input?.onChangeText(text)
+		shown.input?.onSelectionChange({ nativeEvent: { selection: { start: text.length, end: text.length } } })
+	})
+	await expectField(text)
+	await settle()
+}
+
+const mentionPicker = (): HTMLElement | null => screen.queryByText("john@x.io", { selector: "span:last-child" })
+
+async function cancelBar(): Promise<void> {
+	fireEvent.click(screen.getByLabelText("cancel"))
 	await settle()
 }
 
@@ -376,6 +405,70 @@ describe("editing a message", () => {
 	})
 })
 
+describe("the edit bar", () => {
+	it("shows the message being edited until the edit is saved", async () => {
+		open()
+		await press(first, "edit")
+		await type("first message, fixed")
+
+		expect(screen.getByText("editing_message")).toBeTruthy()
+		expect(screen.getByText("first message")).toBeTruthy()
+
+		await send()
+		expect(screen.queryByText("editing_message")).toBeNull()
+	})
+
+	it("closing it puts the draft and the reply back, and the next send is a new message", async () => {
+		open()
+		await type("a long draft")
+		await press(theirs, "reply")
+		await press(first, "edit")
+		await type("first message, fixed")
+		await cancelBar()
+
+		await expectField("a long draft")
+		expect(editTarget()).toBeUndefined()
+		expect(replyTarget()).toBe("theirs")
+		expect(screen.queryByText("editing_message")).toBeNull()
+		expect(screen.getByText("a question")).toBeTruthy()
+
+		await send()
+		expect(mockEditMessage).not.toHaveBeenCalled()
+		expect(useChatsStore.getState().inflightMessages["chat-1"]?.messages.map(m => m.inner.message)).toEqual(["a long draft"])
+	})
+
+	it("closing the edit of an older version, stored next to a reply, leaves that reply", async () => {
+		await secureStore.set("chatReplyTo:chat-1", theirs)
+		await secureStore.set("chatEditMessage:chat-1", first)
+		await secureStore.set("chatInputValue:chat-1", "first message")
+		open()
+		await settle()
+
+		expect(screen.getByText("editing_message")).toBeTruthy()
+		expect(useChatsStore.getState().suggestionsVisible).toEqual(["reply"])
+
+		await cancelBar()
+		await expectField("")
+		expect(screen.getByText("a question")).toBeTruthy()
+
+		await cancelBar()
+		expect(replyTarget()).toBeUndefined()
+		expect(screen.queryByTestId("popup")).toBeNull()
+	})
+
+	it("makes room for a picker and returns after it", async () => {
+		open()
+		await press(first, "edit")
+		await typeAtEnd("first message @jo")
+
+		expect(mentionPicker()).toBeTruthy()
+		expect(screen.queryByText("editing_message")).toBeNull()
+
+		await typeAtEnd("first message ")
+		expect(screen.getByText("editing_message")).toBeTruthy()
+	})
+})
+
 describe("replying to a message", () => {
 	it("ends an edit first, so sending is a reply and never the edit", async () => {
 		open()
@@ -442,6 +535,58 @@ describe("suggestions", () => {
 
 		await expectField("hi @john@x.io  there")
 		expect(useChatsStore.getState().inputSelection).toEqual({ start: 14, end: 14 })
+	})
+
+	it("open while a reply is written, in place of its bar", async () => {
+		open()
+		await press(theirs, "reply")
+		await typeAtEnd("@")
+
+		expect(mentionPicker()).toBeTruthy()
+		expect(screen.queryByText("a question")).toBeNull()
+
+		await typeAtEnd("@john@x.io ")
+		expect(mentionPicker()).toBeNull()
+		expect(screen.getByText("a question")).toBeTruthy()
+	})
+
+	it.each(["@nomatch", "https://a.b", "me@host.com"])("without a match keep the bar of a reply: %s", async text => {
+		open()
+		await press(theirs, "reply")
+		await typeAtEnd(text)
+
+		expect(screen.getByText("a question")).toBeTruthy()
+		expect(useChatsStore.getState().suggestionsVisible).toEqual(["reply"])
+	})
+
+	it("give the bar back when the field is emptied under them", async () => {
+		open()
+		await press(theirs, "reply")
+		await typeAtEnd("@")
+		await typeAtEnd("")
+
+		expect(screen.getByText("a question")).toBeTruthy()
+		expect(useChatsStore.getState().suggestionsVisible).toEqual(["reply"])
+	})
+
+	it("leave nothing behind when the chat is left with one open", async () => {
+		const leave = open()
+
+		await typeAtEnd("@")
+		expect(useChatsStore.getState().suggestionsVisible).toEqual(["mentions"])
+
+		leave()
+		expect(useChatsStore.getState().suggestionsVisible).toEqual([])
+	})
+
+	it("two that both match settle on one", async () => {
+		const named = makeChat({ participants: [makeParticipant(1n, "me@x.io"), { ...makeParticipant(2n, "john@x.io"), nickName: "a:gigachad" }] })
+
+		render(createElement(Input, { chat: named }))
+		await typeAtEnd("@a:gigachad")
+
+		expect(useChatsStore.getState().suggestionsVisible).toEqual(["mentions"])
+		expect(screen.getAllByTestId("popup")).toHaveLength(1)
 	})
 })
 

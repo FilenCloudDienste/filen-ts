@@ -40,7 +40,7 @@ const Chat = ({ info }: { info: ListRenderItemInfo<TChat> }) => {
 	)
 	const [isMenuOpen, setIsMenuOpen] = useState<boolean>(false)
 
-	const typingUsers = typingNames(typing, info.item.participants)
+	const typingUsers = typingNames(typing, info.item.participants, blocked)
 
 	const title = stringifiedClient ? chatDisplayName(info.item, stringifiedClient.userId, t("just_you")) : ""
 

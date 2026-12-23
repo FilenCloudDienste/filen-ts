@@ -35,10 +35,12 @@ vi.mock("@/lib/i18n", async () => await import("@/tests/mocks/i18n"))
 // ─── Actual imports ─────────────────────────────────────────────────────────────
 
 import { MaybeEncryptedUniffi_Tags } from "@filen/sdk-rs"
+import { EMPTY_BLOCKED_USERS } from "@filen/shared"
 import {
 	rendersLinkMedia,
 	resolveLinkMedia,
 	resolveReplySenderDisplayName,
+	messageSenderName,
 	messageSenderLabel,
 	composeMessageList,
 	shouldSuppressKeyboardSuggestions,
@@ -68,7 +70,7 @@ function externalLink(previewType: string, overrides: Record<string, unknown> = 
 	} as unknown as SuccessfulLink
 }
 
-function internalFileLink(previewType: string, name: string | null): SuccessfulLink {
+function internalFileLink(previewType: string, name: string | null, size = 10n): SuccessfulLink {
 	return {
 		type: "internal",
 		success: true,
@@ -79,7 +81,7 @@ function internalFileLink(previewType: string, name: string | null): SuccessfulL
 			fileKey: "file-key",
 			file: {
 				uuid: "file-uuid",
-				size: 10n,
+				size,
 				mime: { tag: MaybeEncryptedUniffi_Tags.Decrypted, inner: ["video/mp4"] },
 				name:
 					name === null
@@ -212,6 +214,21 @@ describe("resolveLinkMedia", () => {
 			expect(resolveLinkMedia(internalFileLink("image", null), getFileUrl, verdictOf).type).toBe("image")
 		})
 
+		it("shows an image over 32 MiB as the generic attachment and builds no url for it", () => {
+			const limit = 32n * 1024n * 1024n
+
+			expect(resolveLinkMedia(internalFileLink("image", "photo.jpg", limit), getFileUrl).type).toBe("image")
+			expect(resolveLinkMedia(internalFileLink("video", "clip.mp4", limit + 1n), getFileUrl).type).toBe("video")
+			getFileUrl.mockClear()
+
+			const link = internalFileLink("image", "photo.jpg", limit + 1n)
+			const media = resolveLinkMedia(link, getFileUrl)
+
+			expect(media.type).toBe("internal")
+			expect(media.linked).toBe((link as { data: unknown }).data)
+			expect(getFileUrl).not.toHaveBeenCalled()
+		})
+
 		it("classifies a non-previewable internal file (unknown) as internal", () => {
 			const link = internalFileLink("unknown", "archive.zip")
 			const media = resolveLinkMedia(link, getFileUrl)
@@ -259,6 +276,17 @@ describe("resolveReplySenderDisplayName", () => {
 
 	it("prefers nickName over email even when both are non-empty", () => {
 		expect(resolveReplySenderDisplayName("Bob", "bob@example.com", "Unknown")).toBe("Bob")
+	})
+})
+
+describe("messageSenderName", () => {
+	const chat = { participants: [{ userId: 2n, email: "now@example.com", nickName: "Ann" }] } as unknown as Chat
+	const sender = (senderId: bigint) => ({ uuid: "m", senderId, senderEmail: "then@example.com", senderNickName: "", senderAvatar: undefined, message: undefined })
+
+	it("prefers what the participant is called now, and falls back to the message for one who left", () => {
+		expect(messageSenderName(chat, sender(2n), "Unknown")).toBe("Ann")
+		expect(messageSenderName(chat, sender(9n), "Unknown")).toBe("then@example.com")
+		expect(messageSenderName(chat, { ...sender(9n), senderEmail: "" }, "Unknown")).toBe("Unknown")
 	})
 })
 
@@ -341,11 +369,18 @@ describe("typingNames", () => {
 	]).participants
 
 	it("maps typists to display names in typing order", () => {
-		expect(typingNames([{ senderId: THIRD_ID }, { senderId: OTHER_ID }] as never, participants)).toEqual(["third@example.com", "Ann"])
+		expect(typingNames([{ senderId: THIRD_ID }, { senderId: OTHER_ID }] as never, participants, EMPTY_BLOCKED_USERS)).toEqual(["third@example.com", "Ann"])
 	})
 
 	it("drops typists who are no longer participants", () => {
-		expect(typingNames([{ senderId: DEPARTED_ID }, { senderId: OTHER_ID }] as never, participants)).toEqual(["Ann"])
+		expect(typingNames([{ senderId: DEPARTED_ID }, { senderId: OTHER_ID }] as never, participants, EMPTY_BLOCKED_USERS)).toEqual(["Ann"])
+	})
+
+	it("skips blocked typists, matched by id or email", () => {
+		const typing = [{ senderId: THIRD_ID }, { senderId: OTHER_ID }] as never
+
+		expect(typingNames(typing, participants, { userIds: new Set([OTHER_ID]), emails: new Set() })).toEqual(["third@example.com"])
+		expect(typingNames(typing, participants, { userIds: new Set([OTHER_ID]), emails: new Set(["third@example.com"]) })).toEqual([])
 	})
 })
 

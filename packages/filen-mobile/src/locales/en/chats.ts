@@ -103,9 +103,15 @@ export const chats = {
 	/** Confirmation dialog message shown before deleting a single message */
 	delete_message_confirmation: "Are you sure you want to delete this message?",
 
+	// ── Message bubble ───────────────────────────────────────────────────────
+	/** Small label under the text of a message that its sender changed after sending it */
+	message_edited: "Edited",
+
 	// ── Chat input ────────────────────────────────────────────────────────────
 	/** TextInput placeholder shown in the chat message input when it is empty */
 	type_a_message: "Type a message",
+	/** Title of the bar above the chat message input while a sent message is being edited; its original text is below it */
+	editing_message: "Editing message",
 	/** Attachment-picker menu item: choose photos or videos from the device gallery */
 	add_photos_or_videos_from_gallery: "Add photos or videos",
 	// take_photo_or_video lives in common.ts.
@@ -137,7 +143,7 @@ export const chats = {
 	/** Chat participants — empty-state subtitle when the chat has no other participants */
 	no_chat_participants_description: "Add people to start chatting.",
 	// ── Blocked users ─────────────────────────────────────────────────────────
-	/** Tombstone shown in place of a message (or chat-list preview) from a blocked user */
+	/** Tombstone shown in place of a message (or chat-list preview, or the quote in a reply) from a blocked user */
 	message_hidden_blocked: "Message hidden",
 	/** Reveal affordance on a blocked-message tombstone */
 	message_hidden_blocked_show: "Show"
