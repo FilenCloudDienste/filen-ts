@@ -196,17 +196,19 @@ export function isStorablePdfSignature(data: SavedPdfSignatureData): boolean {
 }
 
 // The document with `item` added (unchanged when its id is known or it is not storable); beyond
-// PDF_SIGNATURES_MAX_PER_ROLE entries of its role, the oldest are deleted.
+// PDF_SIGNATURES_MAX_PER_ROLE entries of its role, the oldest are deleted. The stored stamp may be later than `item.at`.
 export function addPdfSignature(doc: PdfSignaturesDoc, item: SavedPdfSignature): PdfSignaturesDoc {
 	if (doc.deleted.has(item.id) || doc.items.some(other => other.id === item.id) || !isStorablePdfSignature(item.data)) return doc
 
-	const items = [item, ...doc.items].sort(newestFirst)
+	const sameRole = doc.items.filter(other => other.role === item.role)
+	// Past the newest entry of the role even when this device's clock is behind the one that saved it, so the new entry
+	// is never the one dropped.
+	const at = Math.max(item.at, (sameRole[0]?.at ?? Number.NEGATIVE_INFINITY) + 1)
 	const deleted = new Map(doc.deleted)
-	const sameRole = items.filter(other => other.role === item.role)
 
-	for (const old of sameRole.slice(PDF_SIGNATURES_MAX_PER_ROLE)) deleted.set(old.id, item.at)
+	for (const old of sameRole.slice(PDF_SIGNATURES_MAX_PER_ROLE - 1)) deleted.set(old.id, at)
 
-	return settle(items, deleted)
+	return settle([{ ...item, at }, ...doc.items], deleted)
 }
 
 export function deletePdfSignature(doc: PdfSignaturesDoc, id: string, stamp: number): PdfSignaturesDoc {

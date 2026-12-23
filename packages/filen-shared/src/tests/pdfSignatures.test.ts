@@ -87,6 +87,37 @@ describe("saved PDF signatures", () => {
 		expect(doc.deleted.has("s1")).toBe(true)
 	})
 
+	it.each([
+		["behind every saved entry", 500],
+		["equal to the oldest saved entry", 1000],
+		["equal to the newest saved entry", 1007]
+	])("keeps a new entry and drops the oldest when its stamp is %s", (_, at) => {
+		let doc = addPdfSignature(emptyPdfSignatures(), strokes("initials", 5000, "initials"))
+
+		for (let index = 0; index < PDF_SIGNATURES_MAX_PER_ROLE; index++)
+			doc = addPdfSignature(doc, strokes(`a${String(index)}`, 1000 + index))
+
+		doc = addPdfSignature(doc, strokes("new", at))
+
+		const signatures = doc.items.filter(item => item.role === "signature")
+
+		expect(signatures.map(item => item.id)).toEqual(["new", "a7", "a6", "a5", "a4", "a3", "a2", "a1"])
+		// Past the newest signature, not past the other role's entry.
+		expect(signatures[0]?.at).toBe(1008)
+		expect([...doc.deleted]).toEqual([["a0", 1008]])
+		expect(samePdfSignatures(doc, parsePdfSignatures(serializePdfSignatures(doc)))).toBe(true)
+	})
+
+	it("lists a new entry first below the limit even when its stamp is older", () => {
+		const doc = addPdfSignature(addPdfSignature(emptyPdfSignatures(), strokes("a", 1000)), strokes("new", 500))
+
+		expect(doc.items.map(item => [item.id, item.at])).toEqual([
+			["new", 1001],
+			["a", 1000]
+		])
+		expect(doc.deleted.size).toBe(0)
+	})
+
 	it("keeps a typed name's style, and reads names saved before styles existed without one", () => {
 		const typed: SavedPdfSignature = {
 			...image("t", 3),
@@ -101,7 +132,10 @@ describe("saved PDF signatures", () => {
 		expect(again.items.find(item => item.id === "old")?.data).toEqual(image("old", 1).data)
 		expect(again.items.find(item => item.id === "old")?.data).not.toHaveProperty("style")
 		// A style this app does not know is kept; one that is not an id drops the entry, as any malformed field does.
-		expect(parsePdfSignatures(text.replace('"ms-madi"', '"future-style"')).items[0]?.data).toHaveProperty("style", "future-style")
+		expect(parsePdfSignatures(text.replace('"ms-madi"', '"future-style"')).items.find(item => item.id === "t")?.data).toHaveProperty(
+			"style",
+			"future-style"
+		)
 		expect(parsePdfSignatures(text.replace('"ms-madi"', '"not an id"')).items.map(item => item.id)).toEqual(["old"])
 	})
 
