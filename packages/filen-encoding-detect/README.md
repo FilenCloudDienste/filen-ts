@@ -1,6 +1,6 @@
 # @filen/encoding-detect
 
-Legacy text encoding detection for the Filen apps: [chardetng](https://github.com/hsivonen/chardetng) (Rust, Apache-2.0 OR MIT, Firefox's detector) compiled to WebAssembly. Asked only for bytes that are not Unicode (no BOM, not UTF-16, not UTF-8), it names the legacy codepage they most likely are, from up to a MiB starting just before their first non-ASCII byte, or answers null when that holds no evidence (all ASCII). Nothing leaves the device.
+Legacy text encoding detection for the Filen apps: [chardetng](https://github.com/hsivonen/chardetng) (Rust, Apache-2.0 OR MIT, Firefox's detector) compiled to WebAssembly. Asked only for bytes that are not Unicode (no BOM, not UTF-16, not UTF-8), it names the legacy codepage they most likely are, from up to a MiB starting just before their first non-ASCII byte (less once enough non-ASCII bytes have settled the answer), or answers null when that holds no evidence (all ASCII). Nothing leaves the device.
 
 ## Layout
 

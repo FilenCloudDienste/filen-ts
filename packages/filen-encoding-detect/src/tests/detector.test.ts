@@ -73,4 +73,15 @@ describe("EncodingDetector", () => {
 		expect(SHIFT_JIS_RUN.length % 2).toBe(0)
 		expect(detector.guess(file, true)).toBe("shift_jis")
 	})
+
+	// Too few non-ASCII bytes to settle the answer before the window's end, which cuts a character here too.
+	it("feeds a sparse large file's window as a prefix", () => {
+		const file = large.subarray(0, GUESS_BYTES + 4096)
+
+		file.fill(0x20)
+		file.set(SHIFT_JIS_RUN, 0)
+		file.set(SHIFT_JIS_RUN, GUESS_BYTES - 5)
+
+		expect(detector.guess(file, true)).toBe("shift_jis")
+	})
 })

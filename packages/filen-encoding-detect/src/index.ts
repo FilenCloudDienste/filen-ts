@@ -12,8 +12,8 @@ interface Exports {
 
 const EXPORTS = ["memory", "ed_buffer", "ed_output", "ed_guess"] as const
 
-// What the detector reads of a file, from just before its first non-ASCII byte: chardetng settles well within it, and the
-// scratch region never grows past it.
+// The most the detector reads of a file, from just before its first non-ASCII byte: it stops earlier once enough
+// non-ASCII bytes have settled the answer (crate/src/lib.rs). The scratch region never grows past it.
 export const GUESS_BYTES = 1 << 20
 
 const decoder = new TextDecoder()
