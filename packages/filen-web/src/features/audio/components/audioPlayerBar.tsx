@@ -3,7 +3,7 @@ import { useTranslation } from "react-i18next"
 import { Play, Pause, SkipForward, SkipBack, ListMusic, Music } from "lucide-react"
 import { useShallow } from "zustand/shallow"
 import { audioEngine, audioMediaSession } from "@/features/audio/lib/audioEngine"
-import { transportKeyIgnored } from "@/features/audio/lib/transportKeys"
+import { queueKeyIgnored, transportKeyIgnored } from "@/features/audio/lib/transportKeys"
 import { AUDIO_BAR_MEDIA_ACTIONS, audioSeekTarget, runAudioMediaAction } from "@/features/audio/lib/barKeys"
 import { nextLoopMode } from "@/features/audio/components/audioTransport.logic"
 import { useAudioStore, useAudioNowPlaying, useAudioError } from "@/features/audio/store/useAudioStore"
@@ -38,6 +38,10 @@ const IS_MAC = isMacPlatform()
 // With no queue there is nothing to play, seek or turn up: the keys stay the page's.
 const TRANSPORT_KEYS: Options = {
 	ignoreEventWhen: event => transportKeyIgnored(event, audioMediaSession) || useAudioStore.getState().queue.length === 0
+}
+
+const QUEUE_KEYS: Options = {
+	ignoreEventWhen: event => queueKeyIgnored(event, audioMediaSession) || useAudioStore.getState().queue.length === 0
 }
 
 // The playhead and the track's length, in seconds, read when a key fires.
@@ -141,7 +145,7 @@ export function AudioPlayerBar() {
 		() => {
 			setQueueOpen(open => !open)
 		},
-		TRANSPORT_KEYS
+		QUEUE_KEYS
 	)
 
 	// The players' media keys, while focus is in the bar (its buttons; its sliders keep their arrows). A key pressed in
@@ -168,6 +172,11 @@ export function AudioPlayerBar() {
 		if (!event.repeat || mediaKeyRepeats(action)) {
 			runAudioMediaAction(action, audioEngine, audioPosition())
 		}
+	}
+
+	// The popover goes with the bar when the queue empties, without reporting it closed: the next queue must not open it.
+	if (!hasQueue && queueOpen) {
+		setQueueOpen(false)
 	}
 
 	// No queue → no bar. Placed AFTER the hooks so hook order stays stable across renders (the shell

@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next"
 import { useVirtualList } from "@/lib/virtualList"
 import { audioEngine } from "@/features/audio/lib/audioEngine"
 import { clearQueueWithUndo } from "@/features/audio/lib/queueActions"
+import { NOW_PLAYING_PANEL_ID } from "@/features/audio/lib/transportKeys"
 import { useAudioStore, useAudioQueue } from "@/features/audio/store/useAudioStore"
 import { useTrackTagsStore } from "@/features/audio/store/useTrackTagsStore"
 import { trackDisplayTitle } from "@/features/audio/lib/trackTags.logic"
@@ -40,7 +41,10 @@ export function NowPlayingPanel() {
 	const removeLabel = t("removeFromQueue")
 
 	return (
-		<div className="flex max-h-[min(60vh,28rem)] flex-col overflow-hidden">
+		<div
+			id={NOW_PLAYING_PANEL_ID}
+			className="flex max-h-[min(60vh,28rem)] flex-col overflow-hidden"
+		>
 			<div className="flex items-center justify-between gap-2 px-1 pb-2">
 				<div className="min-w-0">
 					<p className="text-xs text-muted-foreground">{t("queueCount", { count: queue.length })}</p>

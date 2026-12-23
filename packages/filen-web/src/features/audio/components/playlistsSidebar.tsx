@@ -11,6 +11,7 @@ import { PlaylistMenuContent } from "@/features/audio/components/playlistMenu"
 import { useKnownCoverUrl } from "@/features/audio/hooks/useTrackMetadata"
 import { formatRelativeTime } from "@/lib/relativeTime"
 import { useNowMinute } from "@/lib/useNowMinute"
+import { blockingQueryError } from "@/queries/blockingError"
 import { errorLabel } from "@/lib/i18n/errorLabel"
 import { useIsOnline } from "@/lib/useIsOnline"
 import { TooltipIconButton } from "@/components/ui/tooltipIconButton"
@@ -26,6 +27,7 @@ export function PlaylistsSidebar() {
 	const { t } = useTranslation(["audio", "common"])
 	const isOnline = useIsOnline()
 	const playlistsQuery = usePlaylistsQuery()
+	const loadError = blockingQueryError(playlistsQuery)
 	// Loose: the shell mounts this panel off the pathname, so it reads the param without asserting the
 	// match (the same render can still hold the previous route's).
 	const selectedParam = useParams({ from: "/_app/playlists/$uuid", shouldThrow: false, select: params => params.uuid })
@@ -59,8 +61,8 @@ export function PlaylistsSidebar() {
 						size="sm"
 						className="py-4"
 					/>
-				) : playlistsQuery.status === "error" ? (
-					<p className="px-2.5 text-xs text-destructive">{errorLabel(playlistsQuery.error)}</p>
+				) : loadError !== null ? (
+					<p className="px-2.5 text-xs text-destructive">{errorLabel(loadError)}</p>
 				) : (
 					<ul className="flex flex-col gap-0.5">
 						{entries.map(entry => (

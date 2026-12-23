@@ -229,6 +229,9 @@ function createDomAudioAdapterWithPreload(initialEvents: AudioElementEvents, pre
 	let source: TrackSource | null = null
 	// A MediaSource session still attaching: playing waits for it, there is nothing to play before.
 	let attaching: Promise<void> | null = null
+	// Bumped by whatever refuses a play() still waiting for that attach: the element is not playing yet, so pausing it
+	// leaves no trace.
+	let refusals = 0
 	let failure: { error: MediaError; dto: Promise<ErrorDTO> } | null = null
 	// The source handed over last has started loading (its loadstart), so an abort or emptied is its own.
 	let sourceStarted = false
@@ -316,6 +319,7 @@ function createDomAudioAdapterWithPreload(initialEvents: AudioElementEvents, pre
 
 	return {
 		load: next => {
+			refusals++
 			source = next
 			failure = null
 			sourceStarted = false
@@ -340,7 +344,15 @@ function createDomAudioAdapterWithPreload(initialEvents: AudioElementEvents, pre
 		// browser cannot play reports its format, whichever of this and the error event comes first. A play the browser
 		// refused (no user activation: a background tab, a locked phone) keeps its NotAllowedError: the track is fine.
 		play: async () => {
-			await attaching
+			const waited = attaching
+			const asked = refusals
+
+			await waited
+
+			// As a browser rejects a pending play() that a pause or a new source cuts off.
+			if (waited !== null && refusals !== asked) {
+				throw new DOMException("refused while the session attached", "AbortError")
+			}
 
 			// Playing is asked for after a pause still held for a seek (@filen/shared/heldPause): the pause is dropped.
 			cancelHeldPause(element)
@@ -356,12 +368,14 @@ function createDomAudioAdapterWithPreload(initialEvents: AudioElementEvents, pre
 			})
 		},
 		pause: () => {
+			refusals++
 			pauseMedia(element)
 		},
 		seek: seconds => {
 			element.currentTime = seconds
 		},
 		clear: () => {
+			refusals++
 			cancelHeldPause(element)
 			sourceStarted = false
 			element.removeAttribute("src")
@@ -390,6 +404,7 @@ function createDomAudioAdapterWithPreload(initialEvents: AudioElementEvents, pre
 			buffered: bufferedRanges(element.buffered)
 		}),
 		dispose: () => {
+			refusals++
 			cancelHeldPause(element)
 			element.pause()
 			element.removeAttribute("src")

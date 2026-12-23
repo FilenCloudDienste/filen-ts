@@ -217,6 +217,65 @@ describe("DOM audio adapter — MediaSource sources", () => {
 		report.fail?.("format")
 		expect((await failures[0]?.())?.kind).toBe(MEDIA_FORMAT_UNSUPPORTED)
 	})
+
+	function attachingAdapter() {
+		const made = makeAdapter()
+		const attached = Promise.withResolvers<undefined>()
+		const play = vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(() => Promise.resolve())
+
+		vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => undefined)
+		made.adapter.load({
+			media: { kind: "session", attach: () => attached.promise },
+			classify: () => Promise.resolve("other"),
+			release: () => undefined
+		})
+
+		return { ...made, attached, play }
+	}
+
+	function rejectionOf(playing: Promise<void>): Promise<unknown> {
+		return playing.then(
+			() => null,
+			(error: unknown) => error
+		)
+	}
+
+	it.each(["pause", "clear", "dispose"] as const)("does not start behind a %s made while the session attaches", async refusal => {
+		const { adapter, attached, play } = attachingAdapter()
+		const playing = rejectionOf(adapter.play())
+
+		adapter[refusal]()
+		attached.resolve(undefined)
+
+		expect(await playing).toMatchObject({ name: "AbortError" })
+		expect(play).not.toHaveBeenCalled()
+	})
+
+	it("starts once when it is paused and played again while the session attaches", async () => {
+		const { adapter, attached, play } = attachingAdapter()
+		const refused = rejectionOf(adapter.play())
+
+		adapter.pause()
+
+		const playing = adapter.play()
+
+		attached.resolve(undefined)
+		await playing
+
+		expect(await refused).toMatchObject({ name: "AbortError" })
+		expect(play).toHaveBeenCalledOnce()
+	})
+
+	it("does not start the next source for a play asked of the one it replaced", async () => {
+		const { adapter, attached, play } = attachingAdapter()
+		const playing = rejectionOf(adapter.play())
+
+		adapter.load(readableBytes().source)
+		attached.resolve(undefined)
+
+		expect(await playing).toMatchObject({ name: "AbortError" })
+		expect(play).not.toHaveBeenCalled()
+	})
 })
 
 describe("DOM audio adapter — a pause while a seek is in flight", () => {

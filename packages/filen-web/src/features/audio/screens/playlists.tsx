@@ -2,6 +2,7 @@ import { useEffect } from "react"
 import { useTranslation } from "react-i18next"
 import { ListMusicIcon, PlusIcon } from "lucide-react"
 import { usePlaylistsQuery } from "@/features/audio/queries/playlists"
+import { isSettledPlaylistEntry } from "@/features/audio/lib/playlists"
 import { resolveSelectedPlaylist } from "@/features/audio/lib/playlistSelection"
 import { usePlaylistSelection } from "@/features/audio/hooks/usePlaylistSelection"
 import { rememberLastOpened } from "@/features/shell/lib/lastOpened"
@@ -11,6 +12,7 @@ import { PlaylistDialogsHost } from "@/features/audio/components/playlistDialogs
 import { playlistForKeyTarget, trackUuidOf } from "@/features/audio/lib/playlistKeys.logic"
 import { startPlaylist, startShuffledPlaylist } from "@/features/audio/lib/playlistPlayback"
 import { ignoredUnderOverlays, OUTSIDE_OVERLAYS, useAction } from "@/lib/keymap/useAction"
+import { blockingQueryError } from "@/queries/blockingError"
 import { errorLabel } from "@/lib/i18n/errorLabel"
 import { useIsOnline } from "@/lib/useIsOnline"
 import { Button } from "@/components/ui/button"
@@ -37,6 +39,9 @@ export function PlaylistsScreen({ selectedUuid }: { selectedUuid: string | undef
 	const shownUuid = selection.deciding ? undefined : playlist?.uuid
 	const entries = playlistsQuery.data ?? []
 	const shown = selection.deciding ? null : playlist
+	const loadError = blockingQueryError(playlistsQuery)
+	// Every playlist there is may be degraded: that is a failure to load them, not an empty list.
+	const failure = loadError !== null ? errorLabel(loadError) : playlist === null && entries.length > 0 ? t("playlistDegraded") : null
 
 	// Defs in features/audio/lib/playlistKeymap.ts. The page's commands stand down under any dialog or menu, and take the
 	// buttons' and the ⋯ menu's gates: a write is off offline (the palette leaves it out too), playing needs a track.
@@ -116,18 +121,22 @@ export function PlaylistsScreen({ selectedUuid }: { selectedUuid: string | undef
 					fetchStatus={playlistsQuery.status === "pending" ? playlistsQuery.fetchStatus : "idle"}
 					size="lg"
 				/>
-			) : playlistsQuery.status === "error" ? (
+			) : failure !== null ? (
 				<div className="flex flex-col items-center gap-3 px-4 py-10">
-					<p className="text-center text-sm text-destructive">{errorLabel(playlistsQuery.error)}</p>
-					<Button
-						size="sm"
-						variant="outline"
-						onClick={() => {
-							void playlistsQuery.refetch()
-						}}
-					>
-						{t("common:tryAgain")}
-					</Button>
+					<p className="text-center text-sm text-destructive">{failure}</p>
+					{/* No retry mends files that do not parse. */}
+					{loadError !== null || !entries.every(isSettledPlaylistEntry) ? (
+						<Button
+							size="sm"
+							variant="outline"
+							disabled={playlistsQuery.isFetching}
+							onClick={() => {
+								void playlistsQuery.refetch()
+							}}
+						>
+							{t("common:tryAgain")}
+						</Button>
+					) : null}
 				</div>
 			) : playlist !== null ? (
 				<PlaylistPane
@@ -136,7 +145,6 @@ export function PlaylistsScreen({ selectedUuid }: { selectedUuid: string | undef
 					playlist={playlist}
 				/>
 			) : (
-				// None exist, or every one is degraded (those still list, muted, in the sidebar).
 				<Empty className="flex-1 border-none p-10 app-region-chrome">
 					<EmptyHeader>
 						<EmptyMedia>
