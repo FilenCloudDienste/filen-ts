@@ -17,9 +17,11 @@ import {
 	type ChatModelResponse,
 	type ChatWrapper,
 	type Llama,
+	type LlamaContext,
 	type LlamaContextSequence,
 	type LlamaGrammar,
-	type LlamaModel
+	type LlamaModel,
+	type Token
 } from "node-llama-cpp"
 
 // The AssistantModel requests over node-llama-cpp: one context sequence per slot (router, main loop, extraction),
@@ -29,6 +31,21 @@ import {
 export type Slot = AssistantGenerateRequest["slot"]
 
 export type GenerateUpdate = { type: "text"; text: string } | { type: "call"; index: number; name: string }
+
+// The most prompt tokens read between two checks for a stop: node-llama-cpp's own batch.
+export const PROMPT_BATCH_TOKENS = 512
+
+// Copies of a hybrid model's state (Qwen3.5) each sequence keeps in RAM, about 50 MiB apiece on the 4B model, the oldest
+// dropped first. LlamaChat stores two per reply; before them come the system prompt's and, in the main loop, one per
+// generation of a turn (five steps and a closing reply) and the previous turn's.
+const CHECKPOINTS: Readonly<Record<Slot, number>> = { router: 3, main: 10, extraction: 3 }
+
+// The sequences LlamaSlotModel runs on, from a context made for three.
+export function slotSequences(context: LlamaContext): Record<Slot, LlamaContextSequence> {
+	const sequence = (slot: Slot) => context.getSequence({ checkpoints: { max: CHECKPOINTS[slot] } })
+
+	return { router: sequence("router"), main: sequence("main"), extraction: sequence("extraction") }
+}
 
 function parseJson(text: string): unknown {
 	try {
@@ -123,6 +140,12 @@ function openerBias(model: LlamaModel, wrapper: ChatWrapper): TokenBias {
 	return new TokenBias(model.tokenizer).set(opener, { logit: OPENER_LOGIT })
 }
 
+function sharedLength(prompt: readonly Token[], other: readonly Token[]): number {
+	const different = prompt.findIndex((token, index) => token !== other[index])
+
+	return different === -1 ? prompt.length : different
+}
+
 export class LlamaSlotModel {
 	readonly wrapper: ChatWrapper
 	private readonly llama: Llama
@@ -151,6 +174,91 @@ export class LlamaSlotModel {
 	dispose(): void {
 		for (const chat of Object.values(this.chats)) {
 			chat.dispose({ disposeSequence: false })
+		}
+	}
+
+	// A hybrid model resumes a cached prompt only from a stored copy of its state, and LlamaChat stores its first past the
+	// opening of the reply, where the next prompt already differs. So everything up to the reply is read here, in batches
+	// a stop can come between, and a copy stored after each part later prompts repeat: the system prompt with the tools
+	// and, in the main loop, all of it. The other slots' requests share no more than the system prompt.
+	private async readPrompt(
+		slot: Slot,
+		history: readonly ChatHistoryItem[],
+		functions: ChatModelFunctions | undefined,
+		signal: AssistantSignal
+	): Promise<void> {
+		const sequence = this.sequence(slot)
+
+		if (!sequence.needsCheckpoints) {
+			return
+		}
+
+		const render = (chatHistory: ChatHistoryItem[]) =>
+			this.wrapper
+				.generateContextState({ chatHistory, ...(functions === undefined ? {} : { availableFunctions: functions }) })
+				.contextText.tokenize(this.model.tokenizer)
+		const last = history.at(-1)
+		const response = last?.type === "model" ? last.response : []
+		const before = last?.type === "model" ? history.slice(0, -1) : history
+		const prompt = render([...before, { type: "model", response }])
+
+		// LlamaChat shortens a prompt that leaves no room for a reply.
+		if (prompt.length + 1 >= sequence.contextSize) {
+			return
+		}
+
+		// The template's own rendering tells the parts apart: what stays the same with the reply written and answered, and
+		// with another first message. LlamaChat reads at least the last token itself.
+		const end = Math.min(
+			prompt.length - 1,
+			sharedLength(
+				prompt,
+				render([
+					...before,
+					{ type: "model", response: [...response, "a"] },
+					{ type: "user", text: "a" },
+					{ type: "model", response: [] }
+				])
+			)
+		)
+
+		const readTo = async (cut: number) => {
+			while (sequence.nextTokenIndex < cut) {
+				if (signal.aborted) {
+					throw new DOMException("Stopped", "AbortError")
+				}
+
+				await sequence.evaluateWithoutGeneratingNewTokens(
+					prompt.slice(sequence.nextTokenIndex, Math.min(cut, sequence.nextTokenIndex + PROMPT_BATCH_TOKENS))
+				)
+			}
+		}
+
+		// Back to the last copy stored within this prompt, or to nothing.
+		await sequence.adaptStateToTokens(prompt.slice(0, end), false)
+
+		if (sequence.lastCheckpointIndex === 0) {
+			const system = before.filter(item => item.type === "system")
+
+			// Two first messages, as the prompt's own may begin like one of them.
+			const cut = Math.min(
+				end,
+				...["a", "b"].map(text =>
+					sharedLength(prompt, render([...system, { type: "user", text }, { type: "model", response: [] }]))
+				)
+			)
+
+			// Read past it already, there is no going back to it.
+			if (sequence.nextTokenIndex <= cut) {
+				await readTo(cut)
+				await sequence.takeCheckpoint()
+			}
+		}
+
+		await readTo(end)
+
+		if (slot === "main") {
+			await sequence.takeCheckpoint()
 		}
 	}
 
@@ -190,7 +298,8 @@ export class LlamaSlotModel {
 				: undefined
 		const unbiased = new TokenBias(this.model.tokenizer)
 		const grammar = request.grammar === undefined ? undefined : await this.grammar(request.grammar)
-		const named = new Set<number>()
+		// The calls as they are written, by their index in the reply.
+		const writing: { name: string; arguments: string }[] = []
 		let text = ""
 		const history = toHistory(request.messages, this.wrapper.settings.functions.parallelism !== undefined)
 		const common = {
@@ -217,6 +326,9 @@ export class LlamaSlotModel {
 				onUpdate?.({ type: "text", text })
 			}
 		}
+
+		await this.readPrompt(request.slot, history, functions, signal)
+
 		const response =
 			grammar !== undefined
 				? await chat.generateResponse(history, { ...common, grammar })
@@ -227,10 +339,15 @@ export class LlamaSlotModel {
 							onFunctionCallParamsChunk: chunk => {
 								onFirstToken?.()
 
-								if (!named.has(chunk.callIndex)) {
-									named.add(chunk.callIndex)
+								let call = writing[chunk.callIndex]
+
+								if (call === undefined) {
+									call = { name: chunk.functionName, arguments: "" }
+									writing[chunk.callIndex] = call
 									onUpdate?.({ type: "call", index: chunk.callIndex, name: chunk.functionName })
 								}
+
+								call.arguments += chunk.paramsChunk
 							}
 						})
 					: await chat.generateResponse(history, common)
@@ -246,16 +363,23 @@ export class LlamaSlotModel {
 					.map(call => `<tool_call>\n${JSON.stringify({ name: call.functionName, arguments: call.params ?? {} })}\n</tool_call>`)
 					.join("\n")
 			: ""
-		const toolCalls: AssistantModelToolCall[] = (none ? [] : parsed).map((call, index) => ({
+		const truncated = response.metadata.stopReason === "maxTokens"
+		// LlamaChat leaves out the call the token limit cut off; the loop reports one whose arguments do not parse as such.
+		// None written yet would read as a call without arguments.
+		const cut = truncated ? writing[parsed.length] : undefined
+		const calls = [
+			...parsed.map(call => ({ name: call.functionName, arguments: JSON.stringify(call.params ?? {}) })),
+			...(cut === undefined ? [] : [{ name: cut.name, arguments: cut.arguments.trim() === "" ? "{" : cut.arguments }])
+		]
+		const toolCalls: AssistantModelToolCall[] = (none ? [] : calls).map((call, index) => ({
 			id: `nl_${String(this.generations)}_${String(index)}`,
-			name: call.functionName,
-			arguments: JSON.stringify(call.params ?? {})
+			...call
 		}))
 
 		return {
 			content: written.length === 0 ? response.response : `${response.response}\n${written}`.trim(),
 			toolCalls,
-			...(response.metadata.stopReason === "maxTokens" ? { truncated: true } : {})
+			...(truncated ? { truncated: true } : {})
 		}
 	}
 }

@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url"
 import { createChatWrapper } from "@filen/assistant-eval/src/chatWrappers.ts"
 import { LlamaAssistantModel, toHistory, type LoopRuntime } from "@filen/assistant-eval/src/loopHarness.ts"
 import type { ModelEntry } from "@filen/assistant-eval/src/models.ts"
+import { slotSequences } from "@filen/assistant-node"
 import { getLlama, type ChatModelFunctions, type Llama, type LlamaContext, type LlamaModel, type Token } from "node-llama-cpp"
 import type { FromEngine, RawRequest, RawResult, ToEngine } from "./protocol.ts"
 
@@ -127,11 +128,12 @@ async function load(message: Extract<ToEngine, { t: "load" }>): Promise<void> {
 		}
 	}
 
+	const sequences = slotSequences(context)
 	const runtime: LoopRuntime = {
 		llama,
-		routerSequence: context.getSequence(),
-		mainSequence: context.getSequence(),
-		quarantineSequence: context.getSequence(),
+		routerSequence: sequences.router,
+		mainSequence: sequences.main,
+		quarantineSequence: sequences.extraction,
 		createWrapper: () => createChatWrapper({ entry, model }),
 		specialTokens,
 		contextTokens: CONTEXT_TOKENS

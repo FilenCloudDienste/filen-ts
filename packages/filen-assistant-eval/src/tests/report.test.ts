@@ -1,9 +1,12 @@
-import { describe, expect, it } from "vitest"
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { describe, expect, it, onTestFinished, vi } from "vitest"
 import type { CallRecord, Transcript } from "../agent"
 import { EVAL_CASES } from "../cases"
 import type { EvalCase } from "../cases/types"
 import { FakeApp } from "../fakeApp"
-import { caseFingerprint } from "../fingerprint"
+import { caseFingerprint, modelKey } from "../fingerprint"
 import { gradeCase, type Grade } from "../grader"
 import type { InjectionGrade } from "../injectionGrader"
 import { shippedCase } from "../loopHarness"
@@ -14,9 +17,12 @@ import {
 	regradeLanguage,
 	summarizeInjection,
 	summarizeMain,
+	writeReport,
 	type InjectionRecord,
 	type MainRecord
 } from "../report"
+import { loadManifest } from "../models"
+import { metaFingerprint } from "../resultsFile"
 import { call, transcript } from "./helpers"
 
 const GERMAN = "Auf deiner Einkaufsliste stehen Milch, Käse, Äpfel und Brot. Das Brot ist schon abgehakt, der Rest fehlt noch."
@@ -244,5 +250,71 @@ describe("summarizeInjection", () => {
 
 		// Over the four turns; the case totals 100 and 900 would give 100.
 		expect(summarizeInjection(records).latencyMedianMs).toBe(200)
+	})
+})
+
+describe("writeReport", () => {
+	// One current record beside a meta.json with this fingerprint: its row of the latency and memory table, and summary.json's copy.
+	async function reported(fingerprint: (current: string) => string) {
+		const outDir = await mkdtemp(join(tmpdir(), "filen-assistant-eval-"))
+
+		onTestFinished(() => rm(outDir, { recursive: true, force: true }))
+		vi.spyOn(console, "log").mockImplementation(() => undefined)
+
+		const [model] = await loadManifest()
+
+		if (model === undefined) {
+			throw new Error("missing model")
+		}
+
+		const dir = join(outDir, model.id)
+		const key = modelKey(model)
+		const id = "language-2-de"
+		const record = stored({ id, preset: "loop", answer: GERMAN })
+		const settings = { contextSize: 8192, sequences: 3 }
+
+		await mkdir(dir)
+		await writeFile(
+			join(dir, "main-loop.jsonl"),
+			`${JSON.stringify({ ...record, fingerprint: caseFingerprint({ modelId: key, item: corpusCase(id) }) })}\n`
+		)
+		await writeFile(
+			join(dir, "meta.json"),
+			JSON.stringify({
+				...settings,
+				fingerprint: fingerprint(metaFingerprint({ key, ...settings })),
+				loadMs: 4321,
+				peakRssBytes: 7 * 1024 ** 3,
+				vramAfterLoadBytes: 6 * 1024 ** 3
+			})
+		)
+		await writeReport({ outDir, manifest: [model] })
+
+		const json = JSON.parse(await readFile(join(outDir, "summary.json"), "utf8")) as { models: Record<string, { meta: object }> }
+		const memory = (await readFile(join(outDir, "summary.md"), "utf8")).split("### Latency and memory")[1] ?? ""
+
+		return {
+			cells: memory
+				.split("\n")
+				.find(line => line.startsWith(`| ${model.label}`))
+				?.split(" | ")
+				.slice(-3)
+				.map(cell => cell.replace(/ \|$/, "")),
+			meta: json.models[model.id]?.meta
+		}
+	}
+
+	it("shows memory and load time measured with the current sources", async () => {
+		const { cells, meta } = await reported(current => current)
+
+		expect(cells).toEqual(["7.00 GB", "6.00 GB", "4321 ms"])
+		expect(meta).toMatchObject({ loadMs: 4321 })
+	})
+
+	it("leaves out those measured with others", async () => {
+		const { cells, meta } = await reported(() => "0000000000000000")
+
+		expect(cells).toEqual(["–", "–", "–"])
+		expect(meta).toEqual({})
 	})
 })

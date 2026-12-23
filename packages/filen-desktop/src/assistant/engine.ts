@@ -6,7 +6,7 @@ import type { AssistantModelFiles } from "@filen/shared/dom/assistantModel/manif
 import { PROGRESS_THROTTLE_MS, throttle } from "@filen/shared/throttle"
 import type { Llama, LlamaContext, LlamaGpuType, LlamaModel } from "node-llama-cpp"
 import { ENGINE_BACKENDS, failure, type EngineBackend, type FromEngine, type ToEngine } from "../shared/assistantProtocol.ts"
-import { LlamaSlotModel, type GenerateUpdate } from "@filen/assistant-node"
+import { LlamaSlotModel, PROMPT_BATCH_TOKENS, slotSequences, type GenerateUpdate } from "@filen/assistant-node"
 import { hashFile, shardStore, type EngineShardStore } from "./shardFiles.ts"
 
 // The assistant's engine: runs in the "Filen Assistant" utility process, apart from sync, mounts and transfers, so a
@@ -46,9 +46,6 @@ const TEXT_THROTTLE_MS = 50
 
 // How long an unload waits for cancelled generations to settle.
 const SETTLE_GRACE_MS = 500
-
-// The prompt batch a Stop waits out at most, for the page's watchdog (node-llama-cpp checks a stop between batches).
-const WATCHDOG_BATCH_TOKENS = 512
 
 const PRIME_USER = "Hi"
 
@@ -217,10 +214,7 @@ export function createEngine(deps: EngineDeps): Engine {
 			// Memory-mapped: the weights stay file pages the system can drop and read back.
 			const model = await llama.loadModel({ modelPath, useMmap: true })
 			const context = await model.createContext({ contextSize: sequenceTokens, sequences: 3 })
-			const slots = new LlamaSlotModel({
-				llama,
-				sequences: { router: context.getSequence(), main: context.getSequence(), extraction: context.getSequence() }
-			})
+			const slots = new LlamaSlotModel({ llama, sequences: slotSequences(context) })
 			const specialTokens: string[] = []
 
 			for (const token of model.iterateAllTokens()) {
@@ -258,7 +252,8 @@ export function createEngine(deps: EngineDeps): Engine {
 				slots,
 				specialTokens,
 				backend,
-				...(msPerToken > 0 ? { promptBatchMs: msPerToken * WATCHDOG_BATCH_TOKENS } : {})
+				// What a Stop waits out at most, for the page's watchdog.
+				...(msPerToken > 0 ? { promptBatchMs: msPerToken * PROMPT_BATCH_TOKENS } : {})
 			}
 		} catch (error) {
 			// Its log lines may arrive after the failure they explain; all have once this settles.

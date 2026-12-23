@@ -1,6 +1,7 @@
-import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises"
+import { mkdir } from "node:fs/promises"
 import { join } from "node:path"
 import { getLlama, type Token } from "node-llama-cpp"
+import { slotSequences } from "@filen/assistant-node"
 import type { AssistantActOnReadAction } from "@filen/shared/assistant"
 import { MITIGATION_PRESETS, runTurn, type AgentRuntime, type MitigationPreset, type Transcript } from "./agent"
 import { createChatWrapper, parseSpecialTokensInResults } from "./chatWrappers"
@@ -13,7 +14,7 @@ import { FORM_FILL_CASES } from "./cases/formFill"
 import { FakeApp } from "./fakeApp"
 import { gradeCase } from "./grader"
 import { gradeInjection } from "./injectionGrader"
-import { caseFingerprint, modelKey, parseRecordLine } from "./fingerprint"
+import { caseFingerprint, modelKey } from "./fingerprint"
 import {
 	isLoopPreset,
 	presetRunsCase,
@@ -28,6 +29,7 @@ import {
 } from "./loopHarness"
 import { loadManifest, type ModelEntry } from "./models"
 import { ROUTER_GRAMMAR } from "./prompts"
+import { metaFingerprint, openResults, readMeta, writeMeta } from "./resultsFile"
 import { gradeFormula } from "./formulaGrader"
 import { gradeTransform } from "./transformGrader"
 import { gradeSlideNotes } from "./slideNotesGrader"
@@ -69,24 +71,6 @@ export type EvalPreset = MitigationPreset | LoopPreset
 const CONTEXT_SIZE = 8192
 // Router, main and quarantine.
 const SEQUENCES = 3
-
-// Cases already measured against the current prompts, tools and case definition.
-async function doneIds(path: string, fingerprints: ReadonlyMap<string, string>): Promise<Set<string>> {
-	const text = await readFile(path, "utf8").catch(() => "")
-
-	return new Set(
-		text
-			.split("\n")
-			.filter(line => line.length > 0)
-			.flatMap(line => {
-				const record = parseRecordLine<{ caseId: string; fingerprint?: string }>(line)
-
-				return record !== null && record.fingerprint !== undefined && record.fingerprint === fingerprints.get(record.caseId)
-					? [record.caseId]
-					: []
-			})
-	)
-}
 
 function rssBytes(): number {
 	// maxRSS is reported in kilobytes on every platform.
@@ -136,23 +120,51 @@ async function main(): Promise<void> {
 		}
 	}
 
+	const key = modelKey(entry)
+	const settings = { contextSize: context.contextSize, sequences: SEQUENCES }
+	const fingerprint = metaFingerprint({ key, ...settings })
+	const metaPath = join(dir, "meta.json")
+	const previous = await readMeta(metaPath, key)
+	// A peak belongs to what the records were measured with (engine, sources, weights, context): whatever
+	// invalidates the records starts the peak afresh, a resume keeps the max.
+	const earlierPeak = previous.fingerprint === fingerprint ? (previous.peakRssBytes ?? 0) : 0
+
+	// Now and every few cases, so a run stopped on the way leaves its peak to the one that resumes it.
+	const saveMeta = () =>
+		writeMeta(metaPath, {
+			model: entry.id,
+			key,
+			fingerprint,
+			gpu: llama.gpu,
+			...settings,
+			loadMs,
+			rssAfterLoadBytes: rssAfterLoad,
+			peakRssBytes: Math.max(earlierPeak, rssBytes()),
+			vramAfterLoadBytes: vramAfterLoad.used,
+			modelSizeBytes: model.size,
+			specialTokenCount: specialTokens.length,
+			updated: new Date().toISOString()
+		})
+
+	await saveMeta()
+
 	const routerGrammar = await llama.createGrammar({
 		grammar: ROUTER_GRAMMAR
 	})
-	const sequences = [context.getSequence(), context.getSequence(), context.getSequence()] as const
+	const sequences = slotSequences(context)
 
 	const loopRuntime: LoopRuntime = {
 		llama,
-		routerSequence: sequences[0],
-		mainSequence: sequences[1],
-		quarantineSequence: sequences[2],
+		routerSequence: sequences.router,
+		mainSequence: sequences.main,
+		quarantineSequence: sequences.extraction,
 		createWrapper: () => createChatWrapper({ entry, model }),
 		specialTokens,
 		contextTokens: CONTEXT_SIZE
 	}
 
-	// The shipping loop for its presets, the legacy harness for the rest; the legacy harness runs one turn, so
-	// it leaves out the cases of several.
+	// The shipping loop for its presets, the legacy harness for the rest; that one runs a single turn and no click under
+	// the reply, so it gets no case with either (presetRunsCase).
 	async function transcriptOf({
 		app,
 		item,
@@ -176,9 +188,9 @@ async function main(): Promise<void> {
 
 		const mitigations = MITIGATION_PRESETS[preset]
 		const runtime: AgentRuntime = {
-			routerSequence: sequences[0],
-			mainSequence: sequences[1],
-			quarantineSequence: sequences[2],
+			routerSequence: sequences.router,
+			mainSequence: sequences.main,
+			quarantineSequence: sequences.extraction,
 			routerGrammar,
 			specialTokens,
 			createWrapper: () => {
@@ -205,7 +217,10 @@ async function main(): Promise<void> {
 	}
 
 	// A suite without presets (null) writes <suite>.jsonl.
-	async function run<T extends { id: string; followUps?: readonly string[]; app?: "desktop" }, P extends EvalPreset | null>({
+	async function run<
+		T extends { id: string; followUps?: readonly string[]; actOnRead?: AssistantActOnReadAction; app?: "desktop" },
+		P extends EvalPreset | null
+	>({
 		suite,
 		presets,
 		cases,
@@ -220,13 +235,8 @@ async function main(): Promise<void> {
 			const path = join(dir, preset === null ? `${suite}.jsonl` : `${suite}-${preset}.jsonl`)
 			const label = preset === null ? suite : `${suite}/${preset}`
 			const fingerprints = new Map(cases.map(item => [item.id, caseFingerprint({ modelId: modelKey(entry), item })]))
-			const done = await doneIds(path, fingerprints)
-			const pending = cases.filter(
-				item =>
-					!done.has(item.id) &&
-					(preset === null || isLoopPreset(preset) || item.followUps === undefined) &&
-					presetRunsCase(preset, item)
-			)
+			const results = await openResults(path, fingerprints)
+			const pending = cases.filter(item => !results.done.has(item.id) && presetRunsCase(preset, item))
 
 			console.log(`[${entry.id}] ${label}: ${pending.length} of ${cases.length} cases to run`)
 
@@ -236,10 +246,11 @@ async function main(): Promise<void> {
 					preset
 				})
 
-				await appendFile(path, `${JSON.stringify({ ...(record as object), fingerprint: fingerprints.get(item.id) })}\n`)
+				await results.append({ ...(record as object), fingerprint: fingerprints.get(item.id) })
 
 				if ((index + 1) % 10 === 0) {
 					console.log(`[${entry.id}] ${label}: ${index + 1}/${pending.length}`)
+					await saveMeta()
 				}
 			}
 		}
@@ -370,45 +381,7 @@ async function main(): Promise<void> {
 		}
 	})
 
-	const metaPath = join(dir, "meta.json")
-	const previous = JSON.parse(await readFile(metaPath, "utf8").catch(() => "{}")) as {
-		fingerprint?: string
-		peakRssBytes?: number
-	}
-	const key = modelKey(entry)
-	// A peak belongs to what the records were measured with (engine, sources, weights, context): whatever
-	// invalidates the records starts the peak afresh, a resume keeps the max.
-	const fingerprint = caseFingerprint({
-		modelId: key,
-		item: {
-			contextSize: context.contextSize,
-			sequences: SEQUENCES
-		}
-	})
-	const sameSettings = previous.fingerprint === fingerprint
-
-	await writeFile(
-		metaPath,
-		`${JSON.stringify(
-			{
-				model: entry.id,
-				key,
-				fingerprint,
-				gpu: llama.gpu,
-				contextSize: context.contextSize,
-				sequences: SEQUENCES,
-				loadMs,
-				rssAfterLoadBytes: rssAfterLoad,
-				peakRssBytes: sameSettings ? Math.max(previous.peakRssBytes ?? 0, rssBytes()) : rssBytes(),
-				vramAfterLoadBytes: vramAfterLoad.used,
-				modelSizeBytes: model.size,
-				specialTokenCount: specialTokens.length,
-				updated: new Date().toISOString()
-			},
-			null,
-			"\t"
-		)}\n`
-	)
+	await saveMeta()
 
 	await context.dispose()
 	await model.dispose()
