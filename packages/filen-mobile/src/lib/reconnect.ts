@@ -16,7 +16,9 @@ let started = false
  * What it does NOT need to do:
  * - Refetch TanStack queries — the QueryClient default refetchOnReconnect:
  *   "always" handles that automatically. TanStack also serializes refetches
- *   per query key so there's no thunder-herd risk.
+ *   per query key so there's no thunder-herd risk. A socket gap without an
+ *   online flip (a background, a dropped socket) triggers neither: the
+ *   screens re-read after those (useRefetchAfterSocketGap).
  *
  * What it DOES do on every false → true transition:
  * - offlineSync.sync(): reconciles the offline-files store against current

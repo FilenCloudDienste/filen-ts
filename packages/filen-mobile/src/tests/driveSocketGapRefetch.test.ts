@@ -66,6 +66,7 @@ import { QueryObserver } from "@tanstack/react-query"
 import { queryClient } from "@/queries/client"
 import {
 	type CopyWrites,
+	driveItemsQueryCopyWritesListing,
 	driveItemsQueryKey,
 	driveItemsQueryRefetchAfterSocketGap,
 	driveItemsQuerySocketGapReadsCopyWrites
@@ -178,6 +179,18 @@ describe("driveItemsQueryRefetchAfterSocketGap", () => {
 		expect(invalidated(favoritesKey)).toBe(false)
 	})
 
+	it("covers the same directories opened from Favorites or Links", async () => {
+		const nested = (type: "favorites" | "links") => driveItemsQueryKey({ path: { type, uuid: "g" } } as Params)
+
+		read(nested("favorites"))
+		read(nested("links"))
+
+		driveItemsQueryRefetchAfterSocketGap("dest")
+		await vi.waitFor(() => expect(invalidated(nested("links"))).toBe(true))
+
+		expect(invalidated(nested("favorites"))).toBe(true)
+	})
+
 	it("fetches only the mounted listings under the destination", async () => {
 		const nested = mount(driveKey("g"))
 		const beside = mount(driveKey("elsewhere"))
@@ -198,6 +211,40 @@ describe("driveItemsQueryRefetchAfterSocketGap", () => {
 
 		nested.unmount()
 		beside.unmount()
+	})
+})
+
+// A gap's re-read of one listing waits only for a copy creating items in that listing.
+describe("driveItemsQueryCopyWritesListing", () => {
+	const writes = (type: string, uuid: string | null, targets: (string | null)[], createdDirs: string[] = []) =>
+		driveItemsQueryCopyWritesListing({ type, uuid } as Params["path"], [
+			{ targets: new Set(targets), createdDirs: new Set(createdDirs) }
+		])
+
+	it("a copy's own target, however it was opened, and nothing beside, above or below it", () => {
+		expect(writes("drive", "dest", ["dest"])).toBe(true)
+		expect(writes("favorites", "dest", ["dest"])).toBe(true)
+		expect(writes("links", "dest", ["dest"])).toBe(true)
+		expect(writes("drive", "elsewhere", ["dest"])).toBe(false)
+		expect(writes("drive", "f", ["dest"])).toBe(false)
+		expect(writes("drive", null, ["dest"])).toBe(false)
+	})
+
+	it("the root by either of its keys", () => {
+		expect(writes("drive", null, ["root"])).toBe(true)
+		expect(writes("drive", "root", [null])).toBe(true)
+		expect(writes("favorites", null, [null])).toBe(false)
+	})
+
+	it("a directory the copy created, and those below it", () => {
+		expect(writes("drive", "g", ["dest"], ["f"])).toBe(true)
+		expect(writes("drive", "h", ["dest"], ["f"])).toBe(false)
+	})
+
+	it("a Photos grid whose tree holds the target", () => {
+		expect(writes("photos", "dest", ["g"])).toBe(true)
+		expect(writes("photos", "dest", ["elsewhere"])).toBe(false)
+		expect(writes("recents", null, [null])).toBe(false)
 	})
 })
 

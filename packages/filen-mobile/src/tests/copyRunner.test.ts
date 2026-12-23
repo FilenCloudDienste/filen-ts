@@ -64,6 +64,7 @@ const h = vi.hoisted(() => {
 		addAccountStorageUsed: vi.fn(),
 		refetchAfterSocketGap: vi.fn(),
 		socketGapReadsCopyWrites: vi.fn(),
+		copyWritesListing: vi.fn(),
 		// What each socket-gap check saw of the copies still creating items.
 		socketGapChecks: [] as { destination: string | null; copies: { targets: (string | null)[]; createdDirs: string[] }[] }[]
 	}
@@ -129,6 +130,7 @@ vi.mock("@/features/drive/queries/useDirectorySize.query", () => ({ markDirector
 vi.mock("@/features/drive/driveTrash", () => ({ trash: h.trash }))
 vi.mock("@/queries/useAccount.query", () => ({ accountQuotaDeps: h.account, addAccountStorageUsed: h.addAccountStorageUsed }))
 vi.mock("@/features/drive/queries/useDriveItems.query", () => ({
+	driveItemsQueryCopyWritesListing: h.copyWritesListing,
 	driveItemsQueryRefetchAfterSocketGap: h.refetchAfterSocketGap,
 	driveItemsQuerySocketGapReadsCopyWrites: h.socketGapReadsCopyWrites
 }))
@@ -1368,7 +1370,7 @@ describe("a socket gap during the copy", () => {
 		expect(h.refetchAfterSocketGap).toHaveBeenCalledOnce()
 	})
 
-	// A refetch while another copy still streams echoes loses the ones landing mid-fetch.
+	// A refetch while another copy still writes there would read a listing still filling up.
 	it("with copies running in parallel, the refetch waits for the last one to end", async () => {
 		let releaseHeld = () => {}
 
@@ -1426,6 +1428,27 @@ describe("a socket gap during the copy", () => {
 		await Promise.all(h.tracked)
 
 		expect(beforeHeldEnds).toEqual([["dest"]])
+	})
+
+	it("a listing it writes into, asked for after a gap before it, is refetched once at its end; any other is the caller's", async () => {
+		h.copyWritesListing.mockImplementation((path: { uuid: string | null }, copies: Iterable<CopyWrites>) =>
+			[...copies].some(copy => copy.targets.has(path.uuid))
+		)
+
+		const held = heldCopy()
+
+		launchJob([file("held")])
+		await held.started
+
+		expect(copyRunner.refetchOnceWritten({ type: "drive", uuid: "dest" })).toBe(true)
+		expect(copyRunner.refetchOnceWritten({ type: "drive", uuid: "elsewhere" })).toBe(false)
+		expect(h.refetchAfterSocketGap).not.toHaveBeenCalled()
+
+		held.finish()
+		await Promise.all(h.tracked)
+
+		expect(h.refetchAfterSocketGap).toHaveBeenCalledExactlyOnceWith("dest")
+		expect(copyRunner.refetchOnceWritten({ type: "drive", uuid: "dest" })).toBe(false)
 	})
 
 	it("pausing the last copy still creating items releases a held refetch once the SDK reports the pause done", async () => {

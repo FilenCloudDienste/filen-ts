@@ -13,9 +13,22 @@ export function readStartedInCurrentSocketSession(startedAt: number): boolean {
 	return socket.state === "connected" && startedAt >= socket.connectedAt
 }
 
-// When each query's last server read began. dataUpdatedAt can't answer this: every setQueryData
-// patch and restored row restamps it. Keyed by the Query object, so an entry goes with its query.
-const readStartedAt = new WeakMap<object, number>()
+type FinishedRead = {
+	startedAt: number
+	// A patch or a socket event landed during it.
+	overlapped: boolean
+}
+
+// Each query's last server read. dataUpdatedAt can't tell when it began: every setQueryData patch and
+// restored row restamps it. Keyed by the Query object, so an entry goes with its query.
+const finishedReads = new WeakMap<object, FinishedRead>()
+
+// When the read the cached data can be trusted by began.
+function trustedReadStartedAt(query: object): number | undefined {
+	const read = finishedReads.get(query)
+
+	return read?.overlapped === false ? read.startedAt : undefined
+}
 
 type PendingRead = {
 	startedAt: number
@@ -36,8 +49,9 @@ export function noteSocketDataEvent(): void {
 /**
  * Records server reads from the cache's own events: a fetch start, then its non-manual success. The
  * persister answering a fetch from storage restores the stored dataUpdatedAt (a setState) on the way,
- * which marks that fetch as no read. A read that a patch or a socket event overlapped is no read
- * either, and the one before it no longer describes the data. Returns the unsubscribe.
+ * which marks that fetch as no read. A read that a patch or a socket event overlapped is kept as such:
+ * its result may lack that change, and the one before it no longer describes the data. Returns the
+ * unsubscribe.
  */
 export function trackServerReads(queryCache: QueryCache): () => void {
 	return queryCache.subscribe(event => {
@@ -80,13 +94,10 @@ export function trackServerReads(queryCache: QueryCache): () => void {
 
 				pendingReads.delete(event.query)
 
-				if (pending.patched || pending.socketEventSeq !== socketEventSeq) {
-					readStartedAt.delete(event.query)
-
-					break
-				}
-
-				readStartedAt.set(event.query, pending.startedAt)
+				finishedReads.set(event.query, {
+					startedAt: pending.startedAt,
+					overlapped: pending.patched || pending.socketEventSeq !== socketEventSeq
+				})
 
 				break
 			}
@@ -101,7 +112,7 @@ export function queryReadInCurrentSocketSession<TQueryFnData, TError, TData, TQu
 	query: Query<TQueryFnData, TError, TData, TQueryKey>,
 	maxAgeMs?: number
 ): boolean {
-	const startedAt = readStartedAt.get(query)
+	const startedAt = trustedReadStartedAt(query)
 
 	return (
 		startedAt !== undefined &&
@@ -119,7 +130,7 @@ export function queryReadInCurrentSocketSession<TQueryFnData, TError, TData, TQu
 export function queryReadSinceSocketReconnect<TQueryFnData, TError, TData, TQueryKey extends QueryKey>(
 	query: Query<TQueryFnData, TError, TData, TQueryKey>
 ): boolean {
-	const startedAt = query.state.fetchStatus === "fetching" ? pendingReads.get(query)?.startedAt : readStartedAt.get(query)
+	const startedAt = query.state.fetchStatus === "fetching" ? pendingReads.get(query)?.startedAt : trustedReadStartedAt(query)
 
 	return (
 		startedAt !== undefined &&
@@ -127,6 +138,39 @@ export function queryReadSinceSocketReconnect<TQueryFnData, TError, TData, TQuer
 		query.state.status !== "error" &&
 		readStartedInCurrentSocketSession(startedAt)
 	)
+}
+
+// A launch or a returning network starts its reads and the socket's connection together: a read begun
+// while the socket was down, this long before it connected at most, is taken for one of those.
+const CONNECTING_READ_MS = 10_000
+
+// Whether the query's last read, finished or still under way, makes one for the last socket gap needless.
+// Unlike queryReadSinceSocketReconnect it accepts a read the connection was about to follow, and judges one
+// under way by its start alone: a failure or an invalidation it is already answering starts no second.
+// An overlapped read counts too: the queries read again after a gap keep what lands during a read
+// (createReadPatches).
+export function queryReadCoversSocketGap<TQueryFnData, TError, TData, TQueryKey extends QueryKey>(
+	query: Query<TQueryFnData, TError, TData, TQueryKey>
+): boolean {
+	const fetching = query.state.fetchStatus === "fetching"
+	const startedAt = (fetching ? pendingReads : finishedReads).get(query)?.startedAt
+
+	if (startedAt === undefined || (!fetching && (query.state.isInvalidated || query.state.status === "error"))) {
+		return false
+	}
+
+	const { connectedAt, disconnectedAt } = useSocketStore.getState()
+
+	return startedAt >= connectedAt || (startedAt > disconnectedAt && connectedAt - startedAt <= CONNECTING_READ_MS)
+}
+
+// How long ago the query's last finished read began, overlapped or not; undefined when there is none.
+export function queryReadAgeMs<TQueryFnData, TError, TData, TQueryKey extends QueryKey>(
+	query: Query<TQueryFnData, TError, TData, TQueryKey>
+): number | undefined {
+	const startedAt = finishedReads.get(query)?.startedAt
+
+	return startedAt === undefined ? undefined : Date.now() - startedAt
 }
 
 /**

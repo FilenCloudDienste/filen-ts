@@ -1,11 +1,5 @@
 import { NoteEvent_Tags, MaybeEncryptedUniffi_Tags, SocketEvent_Tags, type SocketEvent } from "@filen/sdk-rs"
-import {
-	notesQueryUpdate,
-	notesQueryPatch,
-	fetchData as notesQueryFetch,
-	notesQueryGet,
-	getNotesListGeneration
-} from "@/features/notes/queries/useNotesQuery"
+import { notesQueryPatch, notesQueryGet, notesQueryReadForNewNote } from "@/features/notes/queries/useNotesQuery"
 import events from "@/lib/events"
 import { dropNoteLocally } from "@/features/notes/notesRemoval"
 import notesOffline from "@/features/notes/notesOffline"
@@ -130,25 +124,7 @@ export async function handleNoteEvent({ event }: { event: NoteSocketEvent }): Pr
 			}
 
 			// TODO: Don't refetch the query, build from socket event once added
-			//
-			// Until then, guard the blind snapshot replace: an optimistic write (pin/favorite/
-			// title/create) committing during the fetch's network latency would be reverted by
-			// the pre-write snapshot. Retry once when a write landed mid-fetch; if the cache is
-			// STILL being written to, skip — the next focus refetch reconciles.
-			for (let attempt = 0; attempt < 2; attempt++) {
-				const generationBefore = getNotesListGeneration()
-				const notes = await notesQueryFetch()
-
-				if (getNotesListGeneration() !== generationBefore) {
-					continue
-				}
-
-				notesQueryUpdate({
-					updater: () => notes
-				})
-
-				break
-			}
+			await notesQueryReadForNewNote(inner.note)
 
 			break
 		}

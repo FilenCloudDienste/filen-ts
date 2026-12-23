@@ -7,16 +7,20 @@ export type SocketStore = {
 	// When the socket last became connected (0 = never). Data fetched before this may have missed
 	// events that arrived while it was down, so socket-invalidated caches must not trust it.
 	connectedAt: number
+	// When it last stopped being connected (0 = never).
+	disconnectedAt: number
 	setState: (next: State) => void
 }
 
 export const useSocketStore = create<SocketStore>(set => ({
 	state: "disconnected",
 	connectedAt: 0,
+	disconnectedAt: 0,
 	setState(next) {
 		set(state => ({
 			state: next,
-			connectedAt: next === "connected" && state.state !== "connected" ? Date.now() : state.connectedAt
+			connectedAt: next === "connected" && state.state !== "connected" ? Date.now() : state.connectedAt,
+			disconnectedAt: next !== "connected" && state.state === "connected" ? Date.now() : state.disconnectedAt
 		}))
 	}
 }))

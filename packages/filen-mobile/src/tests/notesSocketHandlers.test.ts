@@ -8,10 +8,9 @@ vi.mock("@/lib/logger", async () => await import("@/tests/mocks/logger"))
 const {
 	capturedUpdaters,
 	mockNotesWithContentQueryUpdate,
-	mockFetchData,
+	mockNotesQueryReadForNewNote,
 	mockNotesWithContentQueryGet,
 	mockEventsEmit,
-	mockGetNotesListGeneration,
 	mockCurrentUserId,
 	mockRemoveQueryEverywhere,
 	mockForget,
@@ -27,11 +26,9 @@ const {
 	return {
 		capturedUpdaters,
 		mockNotesWithContentQueryUpdate,
-		mockFetchData: vi.fn().mockResolvedValue([]),
+		mockNotesQueryReadForNewNote: vi.fn(async () => undefined),
 		mockNotesWithContentQueryGet: vi.fn().mockReturnValue([]),
 		mockEventsEmit: vi.fn(),
-		// Stable by default: the New handler's stale-snapshot guard sees no mid-fetch writes.
-		mockGetNotesListGeneration: vi.fn().mockReturnValue(0),
 		// null = "unknown", which the handler must read as "came from elsewhere" — the safe direction.
 		mockCurrentUserId: vi.fn((): bigint | null => null),
 		mockRemoveQueryEverywhere: vi.fn(),
@@ -78,9 +75,8 @@ vi.mock("@/features/notes/queries/useNoteContent.query", () => ({
 
 vi.mock("@/features/notes/queries/useNotesQuery", async () => ({
 	notesQueryUpdate: mockNotesWithContentQueryUpdate,
-	fetchData: mockFetchData,
+	notesQueryReadForNewNote: mockNotesQueryReadForNewNote,
 	notesQueryGet: mockNotesWithContentQueryGet,
-	getNotesListGeneration: mockGetNotesListGeneration,
 	...(await import("@/tests/mocks/notesQueryWriters")).notesQueryWriters(mockNotesWithContentQueryUpdate)
 }))
 
@@ -180,7 +176,7 @@ describe("handleNoteEvent — notes socket handler", () => {
 	beforeEach(() => {
 		capturedUpdaters.length = 0
 		mockNotesWithContentQueryUpdate.mockClear()
-		mockFetchData.mockClear()
+		mockNotesQueryReadForNewNote.mockClear()
 		mockNotesWithContentQueryGet.mockClear()
 		mockEventsEmit.mockClear()
 		mockRefreshAfterRemoteEdit.mockClear()
@@ -568,61 +564,15 @@ describe("handleNoteEvent — notes socket handler", () => {
 	})
 
 	// ---------------------------------------------------------------------------
-	// NoteEvent_Tags.New refetch-then-replace path
+	// NoteEvent_Tags.New re-list path
 	// ---------------------------------------------------------------------------
 
 	describe("NoteEvent_Tags.New", () => {
-		it("calls notesWithContentQueryFetch once", async () => {
-			const fetchedNotes = [{ uuid: "uuid-fetched", title: "Fetched" }]
-			mockFetchData.mockResolvedValueOnce(fetchedNotes)
+		// The read itself puts its result in the cache, with the writes made meanwhile on top (useNotesQuery).
+		it("reads the list for it", async () => {
+			await handleNoteEvent({ event: makeNewEvent("uuid-remote") })
 
-			await handleNoteEvent({ event: makeNewEvent() })
-
-			expect(mockFetchData).toHaveBeenCalledOnce()
-		})
-
-		it("replaces the entire cache with the fetched result", async () => {
-			const fetchedNotes = [{ uuid: "uuid-fetched", title: "Fetched" }]
-			mockFetchData.mockResolvedValueOnce(fetchedNotes)
-
-			await handleNoteEvent({ event: makeNewEvent() })
-
-			expect(mockNotesWithContentQueryUpdate).toHaveBeenCalledOnce()
-
-			const updater = capturedUpdaters[0]!
-			const prev = [{ uuid: "uuid-old", title: "Stale" }]
-			const result = updater(prev)
-
-			expect(result).toEqual(fetchedNotes)
-		})
-
-		it("retries the fetch once when an optimistic write lands mid-fetch (stale snapshot must not clobber it)", async () => {
-			const staleSnapshot = [{ uuid: "stale" }]
-			const freshSnapshot = [{ uuid: "fresh" }]
-
-			// Two generation reads per attempt (before + after the fetch): attempt 1 sees a write
-			// land mid-fetch (0 -> 1), attempt 2 is stable (1 -> 1).
-			mockGetNotesListGeneration.mockReturnValueOnce(0).mockReturnValueOnce(1).mockReturnValue(1)
-			mockFetchData.mockResolvedValueOnce(staleSnapshot).mockResolvedValueOnce(freshSnapshot)
-
-			await handleNoteEvent({ event: makeNewEvent() })
-
-			expect(mockFetchData).toHaveBeenCalledTimes(2)
-			expect(mockNotesWithContentQueryUpdate).toHaveBeenCalledOnce()
-
-			const updater = capturedUpdaters[0]!
-
-			expect(updater([])).toEqual(freshSnapshot)
-		})
-
-		it("gives up after two stale attempts without clobbering (the next focus refetch reconciles)", async () => {
-			// Every attempt sees a mid-fetch write: 0 -> 1, then 2 -> 3.
-			mockGetNotesListGeneration.mockReturnValueOnce(0).mockReturnValueOnce(1).mockReturnValueOnce(2).mockReturnValueOnce(3)
-			mockFetchData.mockResolvedValue([{ uuid: "snapshot" }])
-
-			await handleNoteEvent({ event: makeNewEvent() })
-
-			expect(mockFetchData).toHaveBeenCalledTimes(2)
+			expect(mockNotesQueryReadForNewNote.mock.calls).toEqual([["uuid-remote"]])
 			expect(mockNotesWithContentQueryUpdate).not.toHaveBeenCalled()
 		})
 
@@ -631,18 +581,16 @@ describe("handleNoteEvent — notes socket handler", () => {
 
 			await handleNoteEvent({ event: makeNewEvent("uuid-own") })
 
-			expect(mockFetchData).not.toHaveBeenCalled()
+			expect(mockNotesQueryReadForNewNote).not.toHaveBeenCalled()
 			expect(mockNotesWithContentQueryUpdate).not.toHaveBeenCalled()
 		})
 
 		it("re-lists for a note created elsewhere even when other notes are cached", async () => {
 			mockNotesWithContentQueryGet.mockReturnValueOnce([{ uuid: "uuid-own" }])
-			mockFetchData.mockResolvedValueOnce([{ uuid: "uuid-own" }, { uuid: "uuid-remote" }])
 
 			await handleNoteEvent({ event: makeNewEvent("uuid-remote") })
 
-			expect(mockFetchData).toHaveBeenCalledOnce()
-			expect(mockNotesWithContentQueryUpdate).toHaveBeenCalledOnce()
+			expect(mockNotesQueryReadForNewNote).toHaveBeenCalledOnce()
 		})
 
 		it("re-lists when nothing is cached yet", async () => {
@@ -650,7 +598,7 @@ describe("handleNoteEvent — notes socket handler", () => {
 
 			await handleNoteEvent({ event: makeNewEvent("uuid-remote") })
 
-			expect(mockFetchData).toHaveBeenCalledOnce()
+			expect(mockNotesQueryReadForNewNote).toHaveBeenCalledOnce()
 		})
 	})
 

@@ -1,6 +1,6 @@
 import { Fragment, useState, useCallback, useEffect } from "react"
 import SafeAreaView from "@/components/ui/safeAreaView"
-import useNotesQuery, { reuseRecentNotesRead } from "@/features/notes/queries/useNotesQuery"
+import useNotesQuery, { reuseRecentNotesRead, BASE_QUERY_KEY as NOTES_QUERY_KEY } from "@/features/notes/queries/useNotesQuery"
 import { notesSorter } from "@/lib/sort"
 import VirtualList, { type ListRenderItemInfo } from "@/components/ui/virtualList"
 import ListEmpty, { NoResultsEmpty } from "@/components/ui/listEmpty"
@@ -15,7 +15,7 @@ import { TAB_LIST_CONTENT_CLASS } from "@/constants"
 import { useLocalSearchParams, useFocusEffect } from "expo-router"
 import Note, { type ListItem as NoteListItem, type DataItem as NoteDataItem } from "@/features/notes/components/note"
 import useNotesStore from "@/features/notes/store/useNotes.store"
-import useNotesTagsQuery, { reuseRecentNotesTagsRead } from "@/features/notes/queries/useNotesTags.query"
+import useNotesTagsQuery, { reuseRecentNotesTagsRead, BASE_QUERY_KEY as NOTES_TAGS_QUERY_KEY } from "@/features/notes/queries/useNotesTags.query"
 import { useShallow } from "zustand/shallow"
 import {
 	NOTES_VIEW_MODES,
@@ -42,6 +42,7 @@ import useNotesOfflineStore from "@/features/notes/store/useNotesOffline.store"
 import notesOffline from "@/features/notes/notesOffline"
 import useBlockedUsers from "@/features/contacts/hooks/useBlockedUsers"
 import logger from "@/lib/logger"
+import useRefetchAfterSocketGap from "@/hooks/useRefetchAfterSocketGap"
 
 const Notes = () => {
 	const { t } = useTranslation()
@@ -56,6 +57,13 @@ const Notes = () => {
 	const notesQuery = useNotesQuery(tagUuid ? reuseRecentNotesRead : undefined)
 	const notesTagsQuery = useNotesTagsQuery(tagUuid ? reuseRecentNotesTagsRead : undefined)
 	const [searchQuery, setSearchQuery] = useState<string>("")
+
+	useRefetchAfterSocketGap({
+		reads: [
+			{ queryKey: [NOTES_QUERY_KEY], read: notesQuery.refetch },
+			{ queryKey: [NOTES_TAGS_QUERY_KEY], read: notesTagsQuery.refetch }
+		]
+	})
 
 	// Read the DATA, never the last fetch's verdict (#103).
 	//

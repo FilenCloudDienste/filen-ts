@@ -57,6 +57,8 @@ import { trash } from "@/features/drive/driveTrash"
 import { accountQuotaDeps, addAccountStorageUsed } from "@/queries/useAccount.query"
 import {
 	type CopyWrites,
+	type UseDriveItemsQueryParams,
+	driveItemsQueryCopyWritesListing,
 	driveItemsQueryRefetchAfterSocketGap,
 	driveItemsQuerySocketGapReadsCopyWrites
 } from "@/features/drive/queries/useDriveItems.query"
@@ -189,8 +191,9 @@ const choosingCancel = new Set<string>()
 // kept while one runs, or a failure it reports would find no job to keep it.
 const trashing = new Map<string, number>()
 
-// Destinations whose listings may have missed create echoes. Each is refetched once no copy creating items writes where
-// its refetch reads: a refetch while one does drops the echoes landing mid-fetch.
+// Directories whose listings may have missed socket events: copy destinations, and listings a gap's re-read found a
+// copy writing into. Each is refetched once no copy creating items writes where its refetch reads: one refetch of the
+// finished listing, not one per copy of a listing still filling up.
 const socketGapDestinations = new Set<string | null>()
 
 // Where each running copy the SDK doesn't report paused writes, by job.
@@ -761,6 +764,17 @@ class CopyRunner {
 
 			this.refetchSocketGaps(live)
 		}
+	}
+
+	// Whether a copy is creating items in the listing at `path`; if so it is refetched once none does.
+	public refetchOnceWritten(path: UseDriveItemsQueryParams["path"]): boolean {
+		if (creatingCopies.size === 0 || !driveItemsQueryCopyWritesListing(path, creatingCopies.values())) {
+			return false
+		}
+
+		socketGapDestinations.add(path.uuid)
+
+		return true
 	}
 
 	private refetchSocketGaps(live: () => boolean): void {

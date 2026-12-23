@@ -1,5 +1,5 @@
 import { type UseQueryOptions } from "@tanstack/react-query"
-import queryClient, { type QueryUpdater } from "@/queries/client"
+import queryClient, { getCachedQuery } from "@/queries/client"
 import { createFixedKeyQuery } from "@/queries/createFixedKeyQuery"
 import { socketCoveredRefetchOnMount } from "@/queries/socketSession"
 import auth from "@/lib/auth"
@@ -34,21 +34,65 @@ export async function fetchData(params?: { signal?: AbortSignal }) {
 const notesQuery = createFixedKeyQuery({
 	baseKey: BASE_QUERY_KEY,
 	fetchData,
-	empty: () => []
+	empty: () => [],
+	keepWritesDuringRead: true
 })
 
 export const useNotesQuery = notesQuery.useQuery
 export const notesQueryGet = notesQuery.get
+export const notesQueryUpdate = notesQuery.update
 
 // Through the query registry rather than the bare fetchData, so a mounted observer's in-flight read is shared.
 export function notesQueryFetch(): Promise<Note[]> {
 	return queryClient.fetchQuery({
 		queryKey: [BASE_QUERY_KEY],
 		queryFn: ({ signal }) =>
-			fetchData({
+			notesQuery.read({
 				signal
 			})
 	})
+}
+
+// Notes created elsewhere that the cached list may lack, and whether a run below is already reading for them.
+const newNotes = new Set<string>()
+let readingForNewNotes = false
+
+// Reads the list for a note created elsewhere, once for all that arrive during a read. A read under way may have begun
+// too early to hold the note, but is never replaced: a burst would restart it each time, and the list would show nothing
+// new until the burst ends. It finishes and shows, and one more follows only if a note is still missing.
+export async function notesQueryReadForNewNote(uuid: string): Promise<void> {
+	newNotes.add(uuid)
+
+	if (readingForNewNotes) {
+		return
+	}
+
+	readingForNewNotes = true
+
+	try {
+		while (newNotes.size > 0 && auth.isSessionActive()) {
+			const query = getCachedQuery([BASE_QUERY_KEY])
+
+			// The query cache's onError reports a failed read.
+			if (query?.state.fetchStatus === "fetching") {
+				await query.fetch().catch(() => {})
+			} else {
+				// One read each: a note it doesn't list is gone again.
+				newNotes.clear()
+				// fetchQuery answers from the cache when the clock was set back behind the list's own time.
+				query?.invalidate()
+
+				await notesQueryFetch().catch(() => {})
+			}
+
+			for (const note of notesQueryGet() ?? []) {
+				newNotes.delete(note.uuid)
+			}
+		}
+	} finally {
+		newNotes.clear()
+		readingForNewNotes = false
+	}
 }
 
 // A failed refetch keeps the data and only flips `status` (#103) — resolve from the cached list so an
@@ -59,21 +103,6 @@ export function useCachedNote(uuid: string | undefined): Note | null {
 	})
 
 	return uuid ? (query.data?.find(n => n.uuid === uuid) ?? null) : null
-}
-
-// Bumped on every list write. Snapshot-replacers (the socket New handler's fetched list) compare
-// it around their network round-trip: a write landing mid-fetch means the snapshot is stale and
-// blindly applying it would revert that optimistic write.
-let notesListGeneration = 0
-
-export function getNotesListGeneration(): number {
-	return notesListGeneration
-}
-
-export function notesQueryUpdate(params: { updater: QueryUpdater<Awaited<ReturnType<typeof fetchData>>> }) {
-	notesListGeneration++
-
-	notesQuery.update(params)
 }
 
 export function notesQueryReplace(note: Note) {

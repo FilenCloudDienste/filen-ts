@@ -28,7 +28,8 @@ const contactRequestsQuery = createFixedKeyQuery({
 	empty: () => ({
 		incoming: [],
 		outgoing: []
-	})
+	}),
+	keepWritesDuringRead: true
 })
 
 export const useContactRequestsQuery = contactRequestsQuery.useQuery

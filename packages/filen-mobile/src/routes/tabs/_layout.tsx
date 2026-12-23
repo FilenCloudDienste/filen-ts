@@ -5,10 +5,14 @@ import { Platform, type ColorValue } from "react-native"
 import { useResolveClassNames } from "@/hooks/useResolveClassNames"
 import { useIsAuthed } from "@/lib/auth"
 import useChatsUnreadCount from "@/features/chats/hooks/useChatsUnreadCount"
-import useContactRequestsQuery from "@/features/contacts/queries/useContactRequests.query"
+import useContactRequestsQuery, { BASE_QUERY_KEY as CONTACT_REQUESTS_QUERY_KEY } from "@/features/contacts/queries/useContactRequests.query"
 import useAccountQuery from "@/queries/useAccount.query"
 import { useTranslation } from "react-i18next"
 import { TABS } from "@/components/shell/tabs"
+import useRefetchAfterSocketGap from "@/hooks/useRefetchAfterSocketGap"
+
+// The badge's re-read after a socket gap is two requests, so quick trips out of the app share one.
+const CONTACT_REQUESTS_MIN_AGE_MS = 60 * 1000
 
 type MaterialIconName = Parameters<typeof MaterialIcons.getImageSource>[0]
 
@@ -48,6 +52,12 @@ const TabsLayout = () => {
 	const isAuthed = useIsAuthed()
 	const chatsUnreadCount = useChatsUnreadCount()
 	const contactRequestsQuery = useContactRequestsQuery()
+
+	useRefetchAfterSocketGap({
+		enabled: isAuthed,
+		reads: [{ queryKey: [CONTACT_REQUESTS_QUERY_KEY], read: contactRequestsQuery.refetch, minAgeMs: CONTACT_REQUESTS_MIN_AGE_MS }]
+	})
+
 	// Read-only consumer (enabled: false) — never fetches; reads the SHARED account cache and stays
 	// reactive to its updates. The cache is populated + refreshed by accountReminders (at launch) and
 	// the More/Security screens, so the badge appears and clears (once the export flips

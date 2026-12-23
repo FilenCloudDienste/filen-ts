@@ -29,7 +29,8 @@ export async function fetchData(params?: { signal?: AbortSignal }) {
 const notesTagsQuery = createFixedKeyQuery({
 	baseKey: BASE_QUERY_KEY,
 	fetchData,
-	empty: () => []
+	empty: () => [],
+	keepWritesDuringRead: true
 })
 
 export const useNotesTagsQuery = notesTagsQuery.useQuery

@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next"
 import SafeAreaView from "@/components/ui/safeAreaView"
 import useDrivePath, { type DrivePath } from "@/hooks/useDrivePath"
 import useDriveItemsQuery from "@/features/drive/queries/useDriveItems.query"
+import useDriveListingGapRefetch from "@/features/drive/hooks/useDriveListingGapRefetch"
 import { socketCoveredRefetchOnMount } from "@/queries/socketSession"
 import type { DriveItem } from "@/types"
 import { useDriveSortPreference } from "@/features/drive/driveSortPreference"
@@ -114,6 +115,8 @@ const Drive = () => {
 				: {})
 		}
 	)
+
+	useDriveListingGapRefetch(drivePath, drivePath.type !== null)
 
 	const searchActive = searchQuery.trim().length > 0
 
@@ -238,7 +241,7 @@ const Drive = () => {
 	// `driveItemsQuery.data` currently holds. Refetch on that transition only when the listing
 	// errored or never settled while the search was the view, instead of dropping to a false
 	// empty state. A settled listing stayed mounted throughout, so socket patches and
-	// reconnect refetches kept it as current as any unsearched listing.
+	// the re-reads after a reconnect or a socket gap kept it as current as any unsearched listing.
 	const refetchListing = driveItemsQuery.refetch
 	const listingStatus = driveItemsQuery.status
 	const listingFetchStatus = driveItemsQuery.fetchStatus

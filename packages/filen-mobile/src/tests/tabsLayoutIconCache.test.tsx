@@ -22,7 +22,11 @@ vi.mock("uniwind", () => ({
 }))
 vi.mock("@/lib/auth", () => ({ useIsAuthed: () => h.isAuthed.value }))
 vi.mock("@/features/chats/hooks/useChatsUnreadCount", () => ({ default: () => h.unread.value }))
-vi.mock("@/features/contacts/queries/useContactRequests.query", () => ({ default: () => ({ data: undefined }) }))
+vi.mock("@/features/contacts/queries/useContactRequests.query", () => ({
+	default: () => ({ data: undefined }),
+	BASE_QUERY_KEY: "useContactRequestsQuery"
+}))
+vi.mock("@/hooks/useRefetchAfterSocketGap", () => ({ default: () => {} }))
 vi.mock("@/queries/useAccount.query", () => ({ default: () => ({ data: undefined }) }))
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }) }))
 vi.mock("@expo/vector-icons/MaterialIcons", () => ({ default: { getImageSource: h.getImageSource } }))

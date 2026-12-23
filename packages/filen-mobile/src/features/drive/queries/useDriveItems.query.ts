@@ -24,13 +24,14 @@ import {
 import { type DrivePath, type DrivePathType, type SharedNavContext, DRIVE_PATH_TYPES } from "@/hooks/useDrivePath"
 import { linkPasswordState, linkedRootOf } from "@/features/drive/utils"
 import { cachedParentOf } from "@/features/drive/clipboard"
+import { createReadPatches } from "@/queries/readPatches"
 import { queryReadSinceSocketReconnect } from "@/queries/socketSession"
 import { unwrapFileMeta, unwrapDirMeta, unwrappedDirIntoDriveItem, unwrappedFileIntoDriveItem, unwrapParentUuid } from "@/lib/sdkUnwrap"
 import { unwrapSdkError } from "@/lib/sdkErrors"
 import type { DriveItem } from "@/types"
 import offline from "@/features/offline/offline"
 import cameraUpload from "@/features/cameraUpload/cameraUpload"
-import { listCameraUploadRemote, remoteWalkDropsEntries } from "@/features/cameraUpload/remoteListing"
+import { listCameraUploadRemote, remoteWalkDropsEntries, type WalkTakeOver } from "@/features/cameraUpload/remoteListing"
 import logger from "@/lib/logger"
 import events from "@/lib/events"
 import copyActivity from "@/features/drive/copyActivity"
@@ -235,6 +236,8 @@ async function resolveNormalDirByUuid(
 export async function fetchData(
 	params: UseDriveItemsQueryParams & {
 		signal?: AbortSignal
+		// Photos only: which walk may be taken over (see listCameraUploadRemote). Omitted, a fresh one starts.
+		walkTakeOver?: WalkTakeOver
 	}
 ) {
 	if (!params.path.type) {
@@ -284,7 +287,8 @@ export async function fetchData(
 					? null
 					: await listCameraUploadRemote({
 							remoteDir,
-							signal: params.signal
+							signal: params.signal,
+							...params.walkTakeOver
 						})
 				const { dirs: resultDirs, files } =
 					shared && shared.scanErrors.length === 0
@@ -603,6 +607,22 @@ export async function fetchData(
 	return items
 }
 
+const listingReadPatches = createReadPatches<Awaited<ReturnType<typeof fetchData>>>()
+
+// The read behind every listing query: what lands on the listing meanwhile (an upload, a trash, a socket event) stays
+// on top of the server's snapshot (see createReadPatches).
+async function readListing(params: Parameters<typeof fetchData>[0]): Promise<Awaited<ReturnType<typeof fetchData>>> {
+	const { snapshot, patched } = await listingReadPatches.read(driveItemsQueryKey({ path: params.path }), () => fetchData(params))
+	const items = preserveArrayIdentity(snapshot, patched)
+
+	// Reading the snapshot cached its older rows over the patched ones.
+	if (items !== snapshot) {
+		cacheIntroducedRows(params, snapshot, items)
+	}
+
+	return items
+}
+
 // Strips every fetch-only param (selectOptions, the `shared` nav context) out of the persisted query
 // key, so keys stay context-free `{ type, uuid }` and byte-compatible with the `{ type, uuid }` keys
 // the updaters write. The stripped context still reaches fetchData through the hook's full params —
@@ -638,7 +658,7 @@ export function useDriveItemsQuery(
 		// deliver them, so the two intentionally diverge.
 		queryKey: driveItemsQueryKey(params),
 		queryFn: ({ signal }) =>
-			fetchData({
+			readListing({
 				...params,
 				signal
 			})
@@ -654,6 +674,46 @@ export function driveItemsQueryKey(params: UseDriveItemsQueryParams): unknown[] 
 // The listing path a drive-items query was keyed by (the inverse of driveItemsQueryKey).
 export function driveItemsQueryPath(query: { queryKey: readonly unknown[] }): UseDriveItemsQueryParams["path"] | undefined {
 	return (query.queryKey[1] as UseDriveItemsQueryParams | undefined)?.path
+}
+
+// Reads a mounted listing again. A read under way over data is replaced: the caller knows it began too early. A first
+// one would be joined, so the caller lets it finish before (useRefetchAfterSocketGap). Photos may take
+// over a walk started after `remoteListingSince` and after the grid was last written (an upload or a trash may have
+// followed the walk); a later refetch may not, whoever starts it.
+export async function driveItemsQueryReadAgain(params: UseDriveItemsQueryParams, remoteListingSince: number): Promise<void> {
+	const query = getCachedQuery<Awaited<ReturnType<typeof fetchData>>>(driveItemsQueryKey(params))
+
+	if (query === undefined) {
+		return
+	}
+
+	let takeOver = true
+
+	await query.fetch(
+		params.path.type === "photos"
+			? {
+					...query.options,
+					queryFn: ({ signal }) => {
+						const walkTakeOver = takeOver
+							? {
+									since: remoteListingSince,
+									startedAfter: query.state.dataUpdatedAt
+								}
+							: undefined
+
+						// The query keeps these options until its observer fetches next.
+						takeOver = false
+
+						return readListing({
+							...params,
+							signal,
+							walkTakeOver
+						})
+					}
+				}
+			: undefined,
+		{ cancelRefetch: true }
+	)
 }
 
 // Whether a listing has been read (holds data). Only read listings are patched.
@@ -724,19 +784,70 @@ function isCachedAsType(item: DriveItem, offlineListing: boolean): boolean {
 	}
 }
 
+// Keeps the caches in sync with a patched listing: rows the patch introduced are cached exactly as fetchData
+// caches them (cacheDriveItem derives every cache the item's type allows).
+// An unchanged row is re-cached only when the cache lacks it or a view it derives (forgetItem, e.g.
+// removeShare on an item still listed here, or a uuid-only reference from another listing) or holds it
+// under another item type (e.g. a sharedOut write). Otherwise it can be older than the cache entry,
+// because moves patch only parent listings, and would roll it back.
+// Offline listings stay reference-only: their items are index copies that must not overwrite fresher
+// fetch-derived dir views.
+function cacheIntroducedRows(params: UseDriveItemsQueryParams, currentData: DriveItem[], next: DriveItem[]): void {
+	const offlineListing = params.path.type === "offline"
+	const min = Math.min(next.length, currentData.length)
+	let prefix = 0
+
+	// Rows before the first mismatch are the references the listing already held.
+	while (prefix < min && next[prefix] === currentData[prefix]) {
+		prefix++
+	}
+
+	// The rest of the old listing, built only when a filter or map broke the prefix.
+	let kept: Set<DriveItem> | undefined = undefined
+
+	if (prefix < currentData.length && prefix < next.length) {
+		kept = new Set<DriveItem>()
+
+		for (let i = prefix; i < currentData.length; i++) {
+			const item = currentData[i]
+
+			if (item !== undefined) {
+				kept.add(item)
+			}
+		}
+	}
+
+	for (let i = 0; i < next.length; i++) {
+		const item = next[i]
+
+		if (item === undefined || ((i < prefix || kept?.has(item)) && isCachedAsType(item, offlineListing))) {
+			continue
+		}
+
+		if (offlineListing) {
+			cache.cacheDriveItemReference(item)
+		} else {
+			cache.cacheDriveItem(item)
+		}
+	}
+}
+
 function updateListing(
 	params: UseDriveItemsQueryParams,
 	updater: QueryUpdater<Awaited<ReturnType<typeof fetchData>>>,
 	cacheNext: boolean
 ): void {
 	const queryKey = driveItemsQueryKey(params)
+
+	listingReadPatches.record(queryKey, updater)
+
 	const currentData = queryClient.getQueryState<Awaited<ReturnType<typeof fetchData>>>(queryKey)?.data
 
 	// Socket events and local writes alike patch only a listing that was read. One nobody has read stays
 	// unread: made from the rows a patch adds it would show as the directory's whole content until its
 	// read, and every copy, directory upload or remote create would leave such a row behind in memory
 	// and SQLite (driveItemsQueryUpdateGlobal alone fans out to twenty keys). A pending first read lands
-	// the server's state anyway.
+	// the server's state and this patch on top (readListing).
 	if (currentData === undefined) {
 		return
 	}
@@ -749,52 +860,9 @@ function updateListing(
 		return
 	}
 
-	// Keep the caches in sync with the optimistic listing update: rows the write introduced are cached
-	// exactly as fetchData caches them (cacheDriveItem derives every cache the item's type allows).
-	// An unchanged row is re-cached only when the cache lacks it or a view it derives (forgetItem, e.g.
-	// removeShare on an item still listed here, or a uuid-only reference from another listing) or holds it
-	// under another item type (e.g. a sharedOut write). Otherwise it can be older than the cache entry,
-	// because moves patch only parent listings, and would roll it back.
-	// Offline listings stay reference-only: their items are index copies that must not overwrite fresher
-	// fetch-derived dir views. A bulk upsert whose caller cached its own delta skips all of it.
+	// A bulk upsert whose caller cached its own delta skips the pass.
 	if (cacheNext) {
-		const offlineListing = params.path.type === "offline"
-		const min = Math.min(next.length, currentData.length)
-		let prefix = 0
-
-		// Rows before the first mismatch are the references the listing already held.
-		while (prefix < min && next[prefix] === currentData[prefix]) {
-			prefix++
-		}
-
-		// The rest of the old listing, built only when a filter or map broke the prefix.
-		let kept: Set<DriveItem> | undefined = undefined
-
-		if (prefix < currentData.length && prefix < next.length) {
-			kept = new Set<DriveItem>()
-
-			for (let i = prefix; i < currentData.length; i++) {
-				const item = currentData[i]
-
-				if (item !== undefined) {
-					kept.add(item)
-				}
-			}
-		}
-
-		for (let i = 0; i < next.length; i++) {
-			const item = next[i]
-
-			if (item === undefined || ((i < prefix || kept?.has(item)) && isCachedAsType(item, offlineListing))) {
-				continue
-			}
-
-			if (offlineListing) {
-				cache.cacheDriveItemReference(item)
-			} else {
-				cache.cacheDriveItem(item)
-			}
-		}
+		cacheIntroducedRows(params, currentData, next)
 	}
 
 	queryUpdater.set<Awaited<ReturnType<typeof fetchData>>>(queryKey, next)
@@ -922,7 +990,7 @@ export async function driveItemsQueryFindFileInNormalParent(
 			await queryClient.fetchQuery({
 				queryKey,
 				queryFn: ({ signal }) =>
-					fetchData({
+					readListing({
 						...params,
 						signal
 					}),
@@ -1125,7 +1193,8 @@ function photosParams(config: Awaited<ReturnType<typeof cameraUpload.getConfig>>
 	}
 }
 
-// Runs `run` with the Photos grid's listing when camera upload has a destination and that listing was read.
+// Runs `run` with the Photos grid's listing when camera upload has a destination and that listing was read, or is
+// being read for the first time: that read then takes the patch (readListing).
 // Fire-and-forget: a failed config read is logged under `label`.
 function withReadPhotosListing(label: string, run: (params: PhotosParams, rootUuid: string) => void): void {
 	cameraUpload
@@ -1133,7 +1202,7 @@ function withReadPhotosListing(label: string, run: (params: PhotosParams, rootUu
 		.then(config => {
 			const params = photosParams(config)
 
-			if (!params || !driveItemsQueryIsRead(params)) {
+			if (!params || (!driveItemsQueryIsRead(params) && !listingReadPatches.isReading(driveItemsQueryKey(params)))) {
 				return
 			}
 
@@ -1383,9 +1452,10 @@ export function driveItemsQueryUpdateRoot(
 }
 
 // A copy below `destinationUuid` (null for the root) whose socket session changed while it ran may
-// have missed the create echoes of what it made, nested ones included: every drive listing whose cached
-// ancestry reaches the destination (all of them for the root) and, when the destination lies in the
-// camera-upload tree, the Photos grid are marked stale and refetched only if mounted. The batcher cached
+// have missed the create echoes of what it made, nested ones included: every listing of an own directory
+// (opened from Drive, Favorites or Links) whose cached ancestry reaches the destination (all of them for the
+// root) and, when the destination lies in the camera-upload tree, the Photos grid are marked stale and
+// refetched only if mounted. The same goes for a listing whose gap re-read a copy held back. The batcher cached
 // every directory the copy made, and an opened directory was cached by its parent's read.
 export function driveItemsQueryRefetchAfterSocketGap(destinationUuid: string | null): void {
 	const parentUuid = destinationUuid ?? cache.rootUuid
@@ -1400,7 +1470,7 @@ export function driveItemsQueryRefetchAfterSocketGap(destinationUuid: string | n
 			predicate: query => {
 				const path = driveItemsQueryPath(query)
 
-				if (path?.type !== "drive") {
+				if (path?.type !== "drive" && ((path?.type !== "favorites" && path?.type !== "links") || path.uuid === null)) {
 					return false
 				}
 
@@ -1430,6 +1500,35 @@ export function driveItemsQueryRefetchAfterSocketGap(destinationUuid: string | n
 export type CopyWrites = {
 	targets: ReadonlySet<string | null>
 	createdDirs: ReadonlySet<string>
+}
+
+// Whether one of these copies creates items in the listing at `path`, still filling it up.
+export function driveItemsQueryCopyWritesListing(path: UseDriveItemsQueryParams["path"], copies: Iterable<CopyWrites>): boolean {
+	const { type, uuid } = path
+
+	if (type !== "drive" && ((type !== "photos" && type !== "favorites" && type !== "links") || uuid === null)) {
+		return false
+	}
+
+	for (const { targets, createdDirs } of copies) {
+		for (const target of targets) {
+			const targetUuid = target ?? cache.rootUuid
+
+			if (
+				type === "photos"
+					? uuid !== null && targetUuid !== null && isUnderCameraUploadRoot(targetUuid, uuid)
+					: target === uuid || (isDriveRootUuid(target) && isDriveRootUuid(uuid))
+			) {
+				return true
+			}
+		}
+
+		if (uuid !== null && createdDirs.size > 0 && ancestryHits(uuid, createdDirs, cachedParentOf) === true) {
+			return true
+		}
+	}
+
+	return false
 }
 
 // The roots of the read Photos grids whose camera-upload tree holds `uuid`.

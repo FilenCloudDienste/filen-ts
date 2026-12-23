@@ -12,9 +12,17 @@ export type CameraUploadRemoteListing = {
 	scanErrors: unknown[]
 }
 
+export type WalkTakeOver = {
+	// The remoteListingPosition() after which the walk must have started.
+	since: number
+	// A time the walk must have started after, on top of that.
+	startedAfter?: number
+}
+
 type Walk = {
 	rootUuid: string
 	sequence: number
+	startedAt: number
 	settledAt: number | null
 	consumers: number
 	controller: AbortController
@@ -65,6 +73,7 @@ function startWalk(remoteDir: AnyNormalDir): Walk {
 	const walk: Walk = {
 		rootUuid,
 		sequence: ++walksStarted,
+		startedAt: Date.now(),
 		settledAt: null,
 		consumers: 0,
 		controller,
@@ -133,24 +142,29 @@ function untilAborted<T>(promise: Promise<T>, signal: AbortSignal | undefined): 
  * keys need).
  *
  * `since` (a remoteListingPosition) opts into taking over the latest walk if it started after that
- * point, in flight or settled within SETTLED_REUSE_MS: a sync passes the position at its own start,
- * so the listing is never older than the one it would have fetched itself. Without it (the grid) a
- * fresh walk always starts, since a refetch must not return a listing older than the request.
+ * point, in flight or settled within SETTLED_REUSE_MS. A sync passes the position at its own start,
+ * so the listing is never older than the one it would have fetched itself. The grid's re-read after a
+ * socket gap passes the position when the app last left the background or the socket last dropped, to share
+ * the walk of the pass the same return starts. That walk can predate the reconnect, so the grid also
+ * passes when its own data was last written as `startedAfter`: a walk from before an upload or a trash
+ * would revert it. Without `since` (the grid's other reads) a fresh walk always starts, since a refetch
+ * must not return a listing older than the request.
  */
 export async function listCameraUploadRemote({
 	remoteDir,
 	signal,
-	since
+	since,
+	startedAfter
 }: {
 	remoteDir: AnyNormalDir
 	signal?: AbortSignal
-	since?: number
-}): Promise<CameraUploadRemoteListing> {
+} & Partial<WalkTakeOver>): Promise<CameraUploadRemoteListing> {
 	const reusable =
 		latest !== null &&
 		since !== undefined &&
 		latest.rootUuid === remoteDir.inner[0].uuid &&
 		latest.sequence > since &&
+		(startedAfter === undefined || latest.startedAt > startedAfter) &&
 		(latest.settledAt === null || Date.now() - latest.settledAt <= SETTLED_REUSE_MS)
 			? latest
 			: null

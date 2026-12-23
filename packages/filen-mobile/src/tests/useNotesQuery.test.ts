@@ -32,7 +32,7 @@ vi.mock("@/lib/auth", () => ({ default: {} }))
 // Real bindings need the native module; nothing here touches NoteType.
 vi.mock("@filen/sdk-rs", () => ({}))
 
-import { notesQueryUpdate, notesQueryReplace, notesQueryPatch, getNotesListGeneration } from "@/features/notes/queries/useNotesQuery"
+import { notesQueryUpdate, notesQueryReplace, notesQueryPatch } from "@/features/notes/queries/useNotesQuery"
 
 const makeNote = (uuid: string): Note => ({ uuid, title: `note-${uuid}` }) as unknown as Note
 
@@ -60,18 +60,15 @@ describe("notesQueryReplace / notesQueryPatch", () => {
 		mockQueryUpdaterSet.mockClear()
 	})
 
-	it("replaces only the note with the same uuid and bumps the generation", () => {
+	it("replaces only the note with the same uuid", () => {
 		const a = makeNote("a")
 		const b = makeNote("b")
 		const nextA = { ...a, title: "renamed" } as Note
 
 		cached.value = [a, b]
 
-		const before = getNotesListGeneration()
-
 		notesQueryReplace(nextA)
 
-		expect(getNotesListGeneration()).toBe(before + 1)
 		expect(mockQueryUpdaterSet.mock.results[0]?.value).toEqual([nextA, b])
 	})
 
@@ -82,12 +79,10 @@ describe("notesQueryReplace / notesQueryPatch", () => {
 
 		cached.value = [liveA, b]
 
-		const before = getNotesListGeneration()
 		const patch = vi.fn((live: Note) => ({ pinned: live.title === "live" }))
 
 		notesQueryPatch("a", patch)
 
-		expect(getNotesListGeneration()).toBe(before + 1)
 		expect(patch).toHaveBeenCalledTimes(1)
 		expect(mockQueryUpdaterSet.mock.results[0]?.value).toEqual([{ ...liveA, pinned: true }, b])
 	})

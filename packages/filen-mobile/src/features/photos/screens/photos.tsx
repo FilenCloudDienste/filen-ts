@@ -2,6 +2,7 @@ import { Fragment, useCallback } from "react"
 import SafeAreaView from "@/components/ui/safeAreaView"
 import View from "@/components/ui/view"
 import useDriveItemsQuery from "@/features/drive/queries/useDriveItems.query"
+import useDriveListingGapRefetch from "@/features/drive/hooks/useDriveListingGapRefetch"
 import { itemSorter, captureTimestamp } from "@/lib/sort"
 import VirtualList from "@/components/ui/virtualList"
 import ListEmpty from "@/components/ui/listEmpty"
@@ -47,14 +48,17 @@ const Photos = () => {
 		}, [])
 	)
 
+	const listingEnabled = drivePath.type !== null && config.enabled && config.remoteDir !== null && destination.usable
 	const driveItemsQuery = useDriveItemsQuery(
 		{
 			path: drivePath
 		},
 		{
-			enabled: drivePath.type !== null && config.enabled && config.remoteDir !== null && destination.usable
+			enabled: listingEnabled
 		}
 	)
+
+	useDriveListingGapRefetch(drivePath, listingEnabled)
 
 	const size = !layout ? 0 : layout.width / clampPhotosGridTiles(photosGridTiles)
 
