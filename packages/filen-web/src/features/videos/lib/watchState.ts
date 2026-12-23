@@ -579,20 +579,21 @@ export class WatchStateEngine {
 		return this.track(written)
 	}
 
-	// A series' audio and subtitle language (null subtitle = off); an omitted one is left as it is.
+	// A series' audio and subtitle language (null subtitle = off); an omitted one is left as it is. Kept under each of
+	// its season packs too: the one its id comes from can be deleted.
 	public setSeriesLanguages({
 		seriesDirUuid,
+		seriesPacks = [],
 		audio,
 		subtitle
 	}: {
 		seriesDirUuid: string
+		seriesPacks?: readonly string[] | undefined
 		audio?: string
 		subtitle?: string | null
 	}): Promise<void> {
-		const key = seriesKey(seriesDirUuid)
-
-		return this.edit([
-			{
+		return this.edit(
+			[...new Set([seriesDirUuid, ...seriesPacks])].map(seriesKey).map(key => ({
 				key,
 				edit: (doc, stamp) => {
 					let prefs: SeriesPrefs | undefined = doc.series[key]
@@ -615,8 +616,8 @@ export class WatchStateEngine {
 
 					return prefs ?? {}
 				}
-			}
-		])
+			}))
+		)
 	}
 
 	// The Videos screen or the player opened: reads the newest save made elsewhere since (one download), and on the

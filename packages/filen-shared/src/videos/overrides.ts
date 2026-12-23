@@ -34,6 +34,8 @@ export interface CorrectionOriginal {
 	episodeEnd: number
 	// The series an episode was classified into (`d:` key); empty otherwise.
 	seriesKey: string
+	// The series its correction puts it in, when that names it by another of its season packs.
+	intoKey?: string
 	// The item's id as a movie or another video, when it isn't its key's (a correction stored under a later file).
 	id?: string
 	// Keys of its other files that hold a correction too: the first of them would apply once this one is gone.
@@ -44,8 +46,9 @@ export interface OverriddenLibrary {
 	library: VideoLibrary
 	// Ids of the titles a correction hides.
 	hidden: ReadonlySet<string>
-	// Titles whose correction is stored under another key than titleOverrideKey gives them (the later parts of a
-	// title shown as other videos, a title that got a new first file since), by title id.
+	// Titles whose correction is stored under another key than titleOverrideKey (or seriesOverrideKey) gives them (the
+	// later parts of a title shown as other videos, a title that got a new first file since, a series corrected when
+	// another of its season packs gave it its id), by title id.
 	titleKeys: ReadonlyMap<string, string>
 	// Episodes whose correction is stored under another key than their own (a directory's movie made an episode, an
 	// episode that got a new first file since), by the stable uuid of their first file.
@@ -63,6 +66,12 @@ const MERGE_KEY_PREFIX = "m:"
 
 export function seriesOverrideKey(id: string): string {
 	return `${DIRECTORY_KEY_PREFIX}${id}`
+}
+
+// Every key a series' correction is written under: its id's, then its season packs'. Any pack can lend the series its id
+// (the first one listed does), and any can be deleted.
+export function seriesOverrideKeys({ id, packs = [] }: { id: string; packs?: readonly string[] | undefined }): string[] {
+	return [...new Set([id, ...packs])].map(seriesOverrideKey)
 }
 
 export function episodeOverrideKey(stableUuid: string): string {
@@ -148,6 +157,8 @@ interface Context {
 	titleKeys: Map<string, string>
 	episodeKeys: Map<string, string>
 	originals: Map<string, CorrectionOriginal>
+	// Season packs' uuids → the id of the series made of them.
+	packSeries: Map<string, string>
 	// Episodes with a correction of their own, with its key.
 	corrected: Map<LibraryEpisode, string>
 	// Episodes a correction put in another series than the classifier.
@@ -158,7 +169,16 @@ function original(fields: Partial<CorrectionOriginal> & Pick<CorrectionOriginal,
 	return { year: 0, season: 0, episode: 0, episodeEnd: 0, seriesKey: "", ...fields }
 }
 
-// Where the correction of the item with `id`, stored under `key`, is: CorrectionOriginal's id and otherKeys.
+// CorrectionOriginal's intoKey of a correction.
+function intoKeyOf(ctx: Context, override: LibraryOverride | undefined): Pick<CorrectionOriginal, "intoKey"> {
+	const id = idOfSeriesKey(ctx, override?.mergeInto ?? null)
+	const key = id === null ? undefined : seriesOverrideKey(id)
+
+	return key === undefined || key === override?.mergeInto ? {} : { intoKey: key }
+}
+
+// Where the correction of the item with `id`, stored under `key`, is and leads: CorrectionOriginal's id, otherKeys and
+// intoKey.
 function storedAt({
 	ctx,
 	key,
@@ -169,14 +189,18 @@ function storedAt({
 	key: string
 	id: string
 	versions: readonly LibraryVersion[]
-}): Pick<CorrectionOriginal, "id" | "otherKeys"> {
+}): Pick<CorrectionOriginal, "id" | "otherKeys" | "intoKey"> {
 	const otherKeys = key.startsWith(STABLE_UUID_KEY_PREFIX)
 		? partStableUuids(ctx, versions)
 				.map(episodeOverrideKey)
 				.filter(other => other !== key && ctx.overrides[other] !== undefined)
 		: []
 
-	return { ...(idOfKey(key) === id ? {} : { id }), ...(otherKeys.length === 0 ? {} : { otherKeys }) }
+	return {
+		...(idOfKey(key) === id ? {} : { id }),
+		...(otherKeys.length === 0 ? {} : { otherKeys }),
+		...intoKeyOf(ctx, ctx.overrides[key])
+	}
 }
 
 function partStableUuids(ctx: Context, versions: readonly LibraryVersion[]): string[] {
@@ -231,6 +255,26 @@ function storedKey(ctx: Context, own: string, versions: readonly LibraryVersion[
 	}
 
 	return own
+}
+
+// Where a series' correction is stored: under its id, else under the first of its season packs with one. What a pack's
+// directory was corrected as while it was a title of its own (its `kind`) isn't the series', nor is what another root's
+// series was corrected as while the two were kept apart.
+function storedSeriesKey(overrides: Context["overrides"], series: LibrarySeries): string {
+	const own = seriesOverrideKey(series.id)
+
+	if (series.packs === undefined || overrides[own] !== undefined) {
+		return own
+	}
+
+	const joined = new Set(series.joinedPacks)
+	const packs = series.packs.filter(pack => !joined.has(pack))
+
+	return packs.map(seriesOverrideKey).find(key => overrides[key] !== undefined && overrides[key].kind === undefined) ?? own
+}
+
+function seriesKeyOf(ctx: Context, id: string): string {
+	return ctx.titleKeys.get(id) ?? seriesOverrideKey(id)
 }
 
 function isEpisodeKind(override: LibraryOverride | undefined): override is LibraryOverride & { season: number; episode: number } {
@@ -411,7 +455,7 @@ function applyToOthers(ctx: Context): void {
 		const versions = [{ label: "", parts: [other.video] }]
 
 		if (override !== undefined) {
-			ctx.originals.set(key, original({ kind: "other", title: other.title }))
+			ctx.originals.set(key, original({ kind: "other", title: other.title, ...intoKeyOf(ctx, override) }))
 		}
 
 		if (override?.kind === "movie") {
@@ -548,7 +592,7 @@ function applyToEpisodes(ctx: Context, series: LibrarySeries): LibrarySeries {
 
 			ctx.corrected.set(placed, key)
 
-			if (target === seriesOverrideKey(series.id) && placed.season === season.number) {
+			if (idOfSeriesKey(ctx, target) === series.id && placed.season === season.number) {
 				episodes.push(placed)
 
 				continue
@@ -824,7 +868,7 @@ function foldInto(ctx: Context, into: SeriesBuild, from: SeriesBuild): void {
 }
 
 function finishSeries(ctx: Context, build: SeriesBuild): LibrarySeries | null {
-	const override = ctx.overrides[seriesOverrideKey(build.series.id)]
+	const override = ctx.overrides[seriesKeyOf(ctx, build.series.id)]
 	let series = build.series
 
 	if (build.touched) {
@@ -857,8 +901,11 @@ function finishSeries(ctx: Context, build: SeriesBuild): LibrarySeries | null {
 	return override?.year === undefined ? named(series, override) : { ...named(series, override), year: override.year }
 }
 
-function idOfSeriesKey(key: string | null): string | null {
-	return key === null ? null : stripPrefix(key, DIRECTORY_KEY_PREFIX)
+// The series a correction names, by its id or any of its season packs.
+function idOfSeriesKey(ctx: Context, key: string | null): string | null {
+	const id = key === null ? null : stripPrefix(key, DIRECTORY_KEY_PREFIX)
+
+	return id === null ? null : (ctx.packSeries.get(id) ?? id)
 }
 
 // The series a series' merge chain ends at: itself when it isn't merged, when the chain leaves the known series, or
@@ -868,9 +915,10 @@ function mergeTarget(ctx: Context, id: string, ids: ReadonlySet<string>): string
 	let current = id
 
 	for (;;) {
-		const next = idOfSeriesKey(ctx.overrides[seriesOverrideKey(current)]?.mergeInto ?? null)
+		const next = idOfSeriesKey(ctx, ctx.overrides[seriesKeyOf(ctx, current)]?.mergeInto ?? null)
 
-		if (next === null || !ids.has(next)) {
+		// One of its own packs: they were series apart when it was saved.
+		if (next === null || next === current || !ids.has(next)) {
 			return current
 		}
 
@@ -906,7 +954,7 @@ function applyToSeries(ctx: Context): LibrarySeries[] {
 
 	const known = (id: string | null): id is string => id !== null && (builds.has(id) || starters.has(id))
 	const destinations = ctx.moved.map(moved => {
-		const target = idOfSeriesKey(moved.target)
+		const target = idOfSeriesKey(ctx, moved.target)
 
 		if (known(target)) {
 			return target
@@ -1045,20 +1093,29 @@ export function applyLibraryOverrides({
 		titleKeys: new Map(),
 		episodeKeys: new Map(),
 		originals: new Map(),
+		packSeries: new Map(),
 		corrected: new Map(),
 		movedIn: new Set()
 	}
 
-	applyToMovies(ctx)
-	applyToOthers(ctx)
-
 	for (const series of library.series) {
-		const key = seriesOverrideKey(series.id)
+		const key = storedSeriesKey(overrides, series)
+
+		for (const pack of series.packs ?? []) {
+			ctx.packSeries.set(pack, series.id)
+		}
+
+		if (key !== seriesOverrideKey(series.id)) {
+			ctx.titleKeys.set(series.id, key)
+		}
 
 		if (overrides[key] !== undefined) {
 			ctx.originals.set(key, original({ kind: "series", title: series.title, year: series.year }))
 		}
 	}
+
+	applyToMovies(ctx)
+	applyToOthers(ctx)
 
 	const series = applyToSeries(ctx)
 	const hidden = new Set<string>()
@@ -1071,7 +1128,7 @@ export function applyLibraryOverrides({
 	}
 
 	for (const item of series) {
-		if (hides(seriesOverrideKey(item.id))) {
+		if (hides(seriesKeyOf(ctx, item.id))) {
 			hidden.add(item.id)
 		}
 	}

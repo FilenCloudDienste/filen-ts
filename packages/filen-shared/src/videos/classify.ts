@@ -47,7 +47,7 @@ import { groupStacks } from "./stacks"
 import { commonStemPrefix, compareVersionCandidates, compareVideoIds, compareVideoNames, versionLabel, versionSuffix } from "./versions"
 
 // Bumped whenever a rule change can classify the same listing differently, so persisted results get rebuilt.
-export const CLASSIFIER_VERSION = 4
+export const CLASSIFIER_VERSION = 5
 
 // "No file" in any file-index slot.
 export const NO_FILE = -1
@@ -179,8 +179,14 @@ export interface LibrarySeason {
 }
 
 export interface LibrarySeries {
-	// Series directory uuid (the root's uuid when the root itself is the series).
+	// Series directory uuid (the root's uuid when the root itself is the series, the first listed season pack's when it
+	// is made of those).
 	id: string
+	// Uuids of the season packs it is made of, and of the series directories of other roots merged with them, ascending;
+	// absent without a pack, or when its id is the only one.
+	packs?: string[]
+	// Those of `packs` that came with another root's series.
+	joinedPacks?: string[]
 	title: string
 	sortName: string
 	year: number
@@ -442,6 +448,10 @@ interface SeriesBuild {
 	seasons: Map<number, SeasonBuild>
 	episodes: Map<string, EpisodeBuild>
 	extras: LibraryExtra[]
+	// Uuids of its season packs.
+	packs: string[]
+	// The series of other roots merged into it.
+	joined: SeriesBuild[]
 }
 
 interface ReleaseSeries {
@@ -2166,6 +2176,7 @@ class LibraryClassifier {
 	private addSeasonPack(node: number, root: number, listing: DirListing, pack: SeasonPackName): void {
 		const { series, code } = this.joinReleaseSeries(node, root, pack.series, PACK_ORDER)
 
+		series.packs.push(this.nodeUuid[node] ?? "")
 		this.walkSeasonDir(node, listing, series, code, pack.season)
 	}
 
@@ -2305,7 +2316,9 @@ class LibraryClassifier {
 			seasonArt: new Map(),
 			seasons: new Map(),
 			episodes: new Map(),
-			extras: []
+			extras: [],
+			packs: [],
+			joined: []
 		}
 		const code = this.series.length * 2 + 1
 
@@ -2651,6 +2664,7 @@ class LibraryClassifier {
 
 		return {
 			id: series.id,
+			...packsOf(series),
 			title: series.title,
 			sortName: videoSortName(series.title),
 			year: series.year,
@@ -2742,6 +2756,7 @@ class LibraryClassifier {
 
 			into.roots = [...into.roots, ...series.roots].sort((a, b) => a - b)
 			into.extras.push(...series.extras)
+			into.joined.push(series, ...series.joined)
 			fillArt(into.art, series.art)
 			into.nfo = into.nfo === NO_FILE ? series.nfo : into.nfo
 
@@ -2777,6 +2792,20 @@ class LibraryClassifier {
 
 		return out
 	}
+}
+
+// LibrarySeries' packs and joinedPacks. A series named after a directory of one episode has no directory to add.
+function packsOf(series: SeriesBuild): Pick<LibrarySeries, "packs" | "joinedPacks"> {
+	if (series.packs.length === 0 && series.joined.every(joined => joined.packs.length === 0)) {
+		return {}
+	}
+
+	const joinedPacks = series.joined
+		.flatMap(({ id, packs }) => (packs.includes(id) || id.startsWith(newSeriesId("")) ? packs : [id, ...packs]))
+		.sort(compareVideoIds)
+	const packs = [...series.packs, ...joinedPacks].sort(compareVideoIds)
+
+	return packs.every(pack => pack === series.id) ? {} : { packs, ...(joinedPacks.length === 0 ? {} : { joinedPacks }) }
 }
 
 // The "."-separated tokens of `stem` after `key`, its lowercase prefix. Positions come from counting dots: lowercasing

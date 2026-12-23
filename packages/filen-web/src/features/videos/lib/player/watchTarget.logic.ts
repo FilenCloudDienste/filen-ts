@@ -1,4 +1,4 @@
-import { playableVersions, type WatchItemClass } from "@filen/shared/videos"
+import { compareStamps, playableVersions, seriesKey, type SeriesPrefs, type WatchItemClass, type WatchStateDoc } from "@filen/shared/videos"
 import { versionUnsupported } from "@/features/videos/lib/titleDetail.logic"
 import type { VideoEpisodeView, VideoPartView, VideoTitleDetail, VideoVersionView } from "@/workers/videoIndex/view.logic"
 
@@ -27,6 +27,32 @@ export interface WatchItemTarget {
 	episode: WatchEpisodeInfo | null
 	// The series directory, for the remembered languages.
 	seriesDirUuid: string | null
+	// The season packs that series is made of: any can be, or have been, the one its id comes from.
+	seriesPacks?: readonly string[]
+}
+
+function newest<T extends { t: number; d: string }>(a: T | undefined, b: T | undefined): T | undefined {
+	return a === undefined || (b !== undefined && compareStamps(b, a) > 0) ? b : a
+}
+
+// The languages remembered for the item's series: the last ones set under its id or any of its season packs.
+export function rememberedLanguages(
+	doc: Pick<WatchStateDoc, "series">,
+	target: Pick<WatchItemTarget, "seriesDirUuid" | "seriesPacks"> | null
+): { al: SeriesPrefs["al"]; sl: SeriesPrefs["sl"] } {
+	let al: SeriesPrefs["al"]
+	let sl: SeriesPrefs["sl"]
+
+	if (target !== null && target.seriesDirUuid !== null) {
+		for (const dirUuid of [target.seriesDirUuid, ...(target.seriesPacks ?? [])]) {
+			const prefs = doc.series[seriesKey(dirUuid)]
+
+			al = newest(al, prefs?.al)
+			sl = newest(sl, prefs?.sl)
+		}
+	}
+
+	return { al, sl }
 }
 
 // The series' episodes in play order: seasons ascending with specials (season 0) after the rest, episodes
@@ -109,7 +135,8 @@ function episodeTarget(
 			title: episode.title,
 			order: index
 		},
-		seriesDirUuid: detail.title.id
+		seriesDirUuid: detail.title.id,
+		...(detail.packs === undefined ? {} : { seriesPacks: detail.packs })
 	}
 }
 

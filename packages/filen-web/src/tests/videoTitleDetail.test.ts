@@ -36,6 +36,7 @@ import {
 	episodeSubject,
 	hasCorrection,
 	hideEdit,
+	hideManyEdit,
 	mergeEdit,
 	overrideFromDraft,
 	resetEdit,
@@ -623,6 +624,97 @@ describe("manual corrections", () => {
 		doc = unhideEdit("newer", { ...movie, key: "s:m" })(doc, { t: 9, d: "w" })
 
 		expect(rawLibraryOverride(doc, "s:m")).toEqual({ kind: "movie", title: "M", next: true })
+	})
+
+	describe("of a series made of season packs", () => {
+		const packs: CorrectionSubject = {
+			...series,
+			key: "d:p1",
+			keys: ["d:p1", "d:p2", "d:p3"],
+			seriesId: "p1",
+			autoMergedRoots: 1
+		}
+		const at = (t: number) => ({ t, d: "w" })
+		const everywhere = (override: Record<string, unknown>) => ({ "d:p1": override, "d:p2": override, "d:p3": override })
+
+		it("are written under every pack's key and cleared from all of them", () => {
+			let doc = saveEdit(packs, { title: "Mine" })(emptyLibraryConfig(), at(1))
+
+			expect(activeLibraryOverrides(doc)).toEqual(everywhere({ title: "Mine" }))
+
+			doc = hideEdit(packs, true)(doc, at(2))
+			expect(activeLibraryOverrides(doc)).toEqual(everywhere({ title: "Mine", hidden: true }))
+
+			doc = unhideEdit("p1", packs)(doc, at(3))
+			expect(activeLibraryOverrides(doc)).toEqual(everywhere({ title: "Mine" }))
+
+			expect(activeLibraryOverrides(resetEdit(packs)(doc, at(4)))).toEqual({})
+			expect(
+				activeLibraryOverrides(unhideEdit("p1", packs)(hideManyEdit([packs], true)(emptyLibraryConfig(), at(1)), at(2)))
+			).toEqual({})
+		})
+
+		it("carry one stored under a single pack's key to the others", () => {
+			const doc = withLibraryOverride({
+				doc: emptyLibraryConfig(),
+				key: "d:p2",
+				override: { title: "Mine", future: 1 },
+				stamp: at(1),
+				at: 1
+			})
+			const subject = { ...packs, key: "d:p2" }
+
+			expect(hasCorrection(doc, subject)).toBe(true)
+
+			const hidden = hideManyEdit([subject], true)(doc, at(2))
+
+			for (const key of packs.keys ?? []) {
+				expect(rawLibraryOverride(hidden, key)).toEqual({ title: "Mine", future: 1, hidden: true })
+			}
+
+			// A removal writes no tombstone for a key that never held one.
+			expect(Object.keys(resetEdit(subject)(doc, at(2)).overrides)).toEqual(["d:p2"])
+		})
+
+		it("merge it into another and take that apart again under every key", () => {
+			const doc = mergeEdit("p1", "show", packs)(saveEdit(packs, { title: "Mine" })(emptyLibraryConfig(), at(1)), at(2))
+
+			expect(activeLibraryOverrides(doc)).toEqual(everywhere({ title: "Mine", mergeInto: "d:show" }))
+			expect(activeLibraryOverrides(splitEdit({ ...series, autoMergedRoots: 1 })(doc, at(3)))).toEqual(everywhere({ title: "Mine" }))
+		})
+
+		it("take apart what was merged into it under any pack's key, and never itself", () => {
+			let doc = mergeEdit("b", "p2")(emptyLibraryConfig(), at(1))
+
+			expect(canSplit({ doc, subject: packs })).toBe(true)
+
+			doc = splitEdit(packs)(doc, at(2))
+			expect(activeLibraryOverrides(doc)).toEqual({})
+			expect(canSplit({ doc: mergeEdit("p2", "p1")(doc, at(3)), subject: packs })).toBe(false)
+		})
+
+		it("give another root's part its own name back when the two are taken apart", () => {
+			const merged: CorrectionSubject = { ...packs, autoMergedRoots: 2, joinedKeys: ["d:p2", "d:p3"] }
+			const split = { [splitOverrideKey(packs.mergeKey)]: { split: true } }
+			const saved = saveEdit(merged, { title: "Mine", hidden: true, future: 1 })(emptyLibraryConfig(), at(1))
+
+			expect(activeLibraryOverrides(splitEdit(merged)(saved, at(2)))).toEqual({ "d:p1": { title: "Mine", hidden: true }, ...split })
+
+			// One of its own stays, and a part without any gets no tombstone.
+			const own = saveEdit({ ...merged, key: "d:p2", keys: ["d:p2"] }, { title: "Copy" })(emptyLibraryConfig(), at(1))
+			const apart = splitEdit(merged)(own, at(2))
+
+			expect(activeLibraryOverrides(apart)).toEqual({ "d:p2": { title: "Copy" }, ...split })
+			expect(Object.keys(apart.overrides).sort()).toEqual(["d:p2", ...Object.keys(split)])
+		})
+
+		it("show an episode in the series its correction names by another pack", () => {
+			const moved: CorrectionSubject = { ...episode, original: { ...episode.original, intoKey: "d:p1" } }
+			const stored: LibraryOverride = { kind: "episode", season: 1, episode: 2, mergeInto: "d:p2" }
+
+			expect(draftFor(moved, stored).series).toBe("d:p1")
+			expect(draftFor(moved, null).series).toBe("d:show")
+		})
 	})
 
 	it("tells a re-save that changes nothing apart from a real change", () => {

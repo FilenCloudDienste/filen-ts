@@ -149,6 +149,9 @@ export type VideoTitleDetail =
 			nfo: VideoFileRef | null
 			// Roots the classifier itself merged this series from (same title and year); 1 when it didn't.
 			autoMergedRoots?: number
+			// The season packs it is made of, and those from other roots (LibrarySeries).
+			packs?: readonly string[]
+			joinedPacks?: readonly string[]
 	  } & DetailCorrection)
 	| ({ kind: "other"; title: VideoTitleView; part: VideoPartView | null } & DetailCorrection)
 
@@ -427,6 +430,17 @@ export function* buildTitlesSteps(files: LibraryFiles): Generator<void, VideoTit
 	for (const series of library.series) {
 		let hash = fold(versionsHash(files, [], series.extras, FNV1A_OFFSET_BASIS), fileKey(files, series.nfo))
 
+		// Where its correction is read from and written to.
+		hash = fold(hash, files.titleKeys.get(series.id) ?? "")
+
+		for (const pack of series.packs ?? []) {
+			hash = fold(hash, pack)
+		}
+
+		for (const pack of series.joinedPacks ?? []) {
+			hash = fold(hash, pack)
+		}
+
 		for (const season of series.seasons) {
 			hash = fold(hash, String(season.number))
 			hash = fold(hash, season.dirUuid)
@@ -650,11 +664,14 @@ function episodeView(files: LibraryFiles, episode: LibraryEpisode): VideoEpisode
 }
 
 // Where a title's correction is stored, and what the classifier made of it when one applies.
-function detailCorrection(files: LibraryFiles, title: VideoTitleView, stableUuids: readonly string[]): DetailCorrection {
+function detailCorrection(
+	files: LibraryFiles,
+	title: VideoTitleView,
+	stableUuids: readonly string[]
+): DetailCorrection & { overrideKey: string } {
 	const overrideKey =
-		title.kind === "series"
-			? seriesOverrideKey(title.id)
-			: (files.titleKeys.get(title.id) ?? titleOverrideKey({ id: title.id, stableUuids }))
+		files.titleKeys.get(title.id) ??
+		(title.kind === "series" ? seriesOverrideKey(title.id) : titleOverrideKey({ id: title.id, stableUuids }))
 	const original = files.originals.get(overrideKey)
 
 	return original === undefined ? { overrideKey } : { overrideKey, original }
@@ -704,6 +721,7 @@ export function buildTitleDetail(files: LibraryFiles, title: VideoTitleView): Vi
 						extras: files.extras(series.extras),
 						nfo: files.ref(series.nfo),
 						autoMergedRoots: files.autoMerged.get(series.id) ?? 1,
+						...packsOf(series),
 						...detailCorrection(files, title, [])
 					}
 		}
@@ -734,17 +752,22 @@ export interface VideoCorrectionTarget {
 	original?: CorrectionOriginal
 	// A series': roots the classifier itself merged it from; 1 otherwise.
 	autoMergedRoots: number
+	// A series': the season packs it is made of, and those from other roots (LibrarySeries).
+	packs?: readonly string[]
+	joinedPacks?: readonly string[]
+}
+
+function packsOf({ packs, joinedPacks }: Pick<LibrarySeries, "packs" | "joinedPacks">): Pick<LibrarySeries, "packs" | "joinedPacks"> {
+	return { ...(packs === undefined ? {} : { packs }), ...(joinedPacks === undefined ? {} : { joinedPacks }) }
 }
 
 export function buildCorrectionTarget(files: LibraryFiles, title: VideoTitleView): VideoCorrectionTarget | null {
 	if (title.kind === "series") {
-		const { original } = detailCorrection(files, title, [])
-
 		return {
 			title,
-			overrideKey: seriesOverrideKey(title.id),
-			...(original === undefined ? {} : { original }),
-			autoMergedRoots: files.autoMerged.get(title.id) ?? 1
+			...detailCorrection(files, title, []),
+			autoMergedRoots: files.autoMerged.get(title.id) ?? 1,
+			...packsOf(files.seriesById(title.id) ?? {})
 		}
 	}
 

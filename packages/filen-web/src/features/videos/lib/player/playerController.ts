@@ -1,5 +1,5 @@
 import type { File as SdkFile } from "@filen/sdk-rs"
-import { itemKey, seriesKey, type CueStore, type ItemRec, type LadderSubtitle, type VideoProbe } from "@filen/shared/videos"
+import { itemKey, type CueStore, type ItemRec, type LadderSubtitle, type VideoProbe } from "@filen/shared/videos"
 import type { RemuxTextCue } from "@/lib/media/remuxTypes"
 import type { PlaybackFailure, PlaybackTrigger } from "@/lib/media/playback/types"
 import { EmbeddedCues } from "@/lib/media/playback/embeddedCues"
@@ -13,7 +13,7 @@ import { watchState, type WatchItem } from "@/features/videos/lib/watchState"
 import { captureFrameFromVideo } from "@/features/videos/lib/frames"
 import { storeCapturedFrame } from "@/features/videos/lib/artwork"
 import { planStart, type StartRequest } from "@/features/videos/lib/player/resume.logic"
-import { stackProgress, type WatchItemTarget } from "@/features/videos/lib/player/watchTarget.logic"
+import { rememberedLanguages, stackProgress, type WatchItemTarget } from "@/features/videos/lib/player/watchTarget.logic"
 import { defaultAudioIndex } from "@/features/videos/lib/player/audioChoice.logic"
 
 // Plays watch targets on the stage's one <video> element: finds the files, probes them (cached), opens the
@@ -438,7 +438,7 @@ export class PlayerController {
 		await playback.selectAudio(index)
 
 		if (target.seriesDirUuid !== null && lang !== null) {
-			void watchState.setSeriesLanguages({ seriesDirUuid: target.seriesDirUuid, audio: lang })
+			void watchState.setSeriesLanguages({ seriesDirUuid: target.seriesDirUuid, seriesPacks: target.seriesPacks, audio: lang })
 		}
 	}
 
@@ -563,7 +563,7 @@ export class PlayerController {
 			return
 		}
 
-		const series = target.seriesDirUuid === null ? undefined : watchState.getSnapshot().doc.series[seriesKey(target.seriesDirUuid)]
+		const remembered = rememberedLanguages(watchState.getSnapshot().doc, target)
 		const picked = this.pickedAudio
 		const chosen = this.chosenAudio?.key === target.key ? this.chosenAudio : null
 
@@ -581,7 +581,7 @@ export class PlayerController {
 		} else {
 			audioIndex = defaultAudioIndex({
 				probe,
-				rememberedLang: chosen?.lang ?? series?.al?.v ?? null,
+				rememberedLang: chosen?.lang ?? remembered.al?.v ?? null,
 				userLanguages: userLanguages()
 			})
 		}

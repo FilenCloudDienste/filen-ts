@@ -8,6 +8,7 @@ import {
 	locateInStack,
 	nextUnwatchedInSeason,
 	pickVersion,
+	rememberedLanguages,
 	resolveWatchTarget,
 	stackProgress
 } from "@/features/videos/lib/player/watchTarget.logic"
@@ -93,6 +94,23 @@ const SERIES: VideoTitleDetail = {
 }
 
 describe("watch targets", () => {
+	it("remembers a season-pack show's languages under each of its packs, the last one set winning", () => {
+		const target = resolveWatchTarget({ ...SERIES, packs: ["pack-1", "pack-2"] }, null)
+		const al = (v: string, t: number) => ({ al: { t, d: "w", v } })
+
+		expect(target?.seriesPacks).toEqual(["pack-1", "pack-2"])
+		expect(rememberedLanguages({ series: { "d:pack-2": al("jpn", 1) } }, target).al?.v).toBe("jpn")
+		expect(rememberedLanguages({ series: { "d:series-dir": al("eng", 2), "d:pack-1": al("jpn", 1) } }, target).al?.v).toBe("eng")
+		expect(
+			rememberedLanguages(
+				{ series: { "d:series-dir": al("eng", 2), "d:pack-1": { ...al("deu", 3), sl: { t: 1, d: "w", v: null } } } },
+				target
+			)
+		).toEqual({ al: { t: 3, d: "w", v: "deu" }, sl: { t: 1, d: "w", v: null } })
+		expect(rememberedLanguages({ series: { "d:pack-1": al("jpn", 1) } }, resolveWatchTarget(SERIES, null))).toEqual({})
+		expect(rememberedLanguages({ series: {} }, null)).toEqual({})
+	})
+
 	it("plays the title's first episode without a file, and the named one with it", () => {
 		expect(resolveWatchTarget(SERIES, null)?.key).toBe("s1e1")
 		expect(resolveWatchTarget(SERIES, "s1e2-720")).toMatchObject({ key: "s1e2-720", versionLabel: "720p", seriesDirUuid: "series-dir" })

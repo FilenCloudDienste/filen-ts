@@ -61,11 +61,21 @@ function stored(overrides: Record<string, Record<string, unknown>>): LibraryConf
 	return doc
 }
 
-async function choose({ title, item, doc }: { title: VideoTitleView; item: string; doc: LibraryConfigDoc }): Promise<unknown> {
+async function choose({
+	title,
+	item,
+	doc,
+	subject = SUBJECT
+}: {
+	title: VideoTitleView
+	item: string
+	doc: LibraryConfigDoc
+	subject?: CorrectionSubject
+}): Promise<unknown> {
 	render(
 		<TitleMenu
 			title={title}
-			subject={SUBJECT}
+			subject={subject}
 			fileStableUuid={null}
 			versions={null}
 			version=""
@@ -100,5 +110,14 @@ describe("TitleMenu hiding", () => {
 
 	it("hides under the key in effect", async () => {
 		expect(await choose({ title: TITLE, item: "Hide from Videos", doc: stored({}) })).toEqual({ "s:new": { hidden: true } })
+	})
+
+	it("hides a show made of season packs under every pack's key", async () => {
+		const subject = { ...SUBJECT, key: "d:p1", keys: ["d:p1", "d:p2"] }
+
+		expect(await choose({ title: TITLE, item: "Hide from Videos", doc: stored({}), subject })).toEqual({
+			"d:p1": { hidden: true },
+			"d:p2": { hidden: true }
+		})
 	})
 })

@@ -11,7 +11,7 @@ import { useClickAwayDeselect } from "@/features/drive/hooks/useClickAwayDeselec
 import { useWindowBarSlot } from "@/features/shell/lib/windowBarSlot"
 import { videoLibrary } from "@/features/videos/lib/index"
 import { editLibraryConfig } from "@/features/videos/queries/library"
-import { hideManyEdit, type CorrectionKind } from "@/features/videos/lib/corrections.logic"
+import { hideManyEdit, targetSubject, type CorrectionKind } from "@/features/videos/lib/corrections.logic"
 import { setAsSources, setKindEdit, type SetAsSource } from "@/features/videos/lib/setAs.logic"
 import {
 	NO_SELECTION,
@@ -158,14 +158,7 @@ export function useVideoGridSelection({ gridQuery, total }: { gridQuery: GridQue
 
 	function hide(): void {
 		onSelected(targets =>
-			targets.length === 0
-				? undefined
-				: editLibraryConfig(
-						hideManyEdit(
-							targets.map(target => target.overrideKey),
-							true
-						)
-					).then(clear)
+			targets.length === 0 ? undefined : editLibraryConfig(hideManyEdit(targets.map(targetSubject), true)).then(clear)
 		)
 	}
 

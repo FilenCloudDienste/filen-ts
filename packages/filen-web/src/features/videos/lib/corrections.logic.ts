@@ -4,6 +4,7 @@ import {
 	newSeriesId,
 	rawLibraryOverride,
 	seriesOverrideKey,
+	seriesOverrideKeys,
 	splitOverrideKey,
 	titleOverrideKey,
 	withLibraryOverride,
@@ -28,6 +29,10 @@ export function isCorrectionKind(value: string): value is CorrectionKind {
 // An item to correct: its key, what the classifier made of it, and for a series what Split may take apart.
 export interface CorrectionSubject {
 	key: string
+	// A series made of season packs: every key its correction is written under, `key` (the one in effect) included.
+	keys?: readonly string[]
+	// Those of `keys` that came with another root's series.
+	joinedKeys?: readonly string[]
 	original: CorrectionOriginal
 	// Series: its id, merge key and how many roots the classifier itself merged it from.
 	seriesId: string
@@ -54,7 +59,9 @@ export function titleSubject(detail: VideoTitleDetail): CorrectionSubject {
 		title,
 		key,
 		original: detail.original,
-		autoMergedRoots: detail.kind === "series" ? (detail.autoMergedRoots ?? 1) : 1
+		autoMergedRoots: detail.kind === "series" ? (detail.autoMergedRoots ?? 1) : 1,
+		packs: detail.kind === "series" ? detail.packs : undefined,
+		joinedPacks: detail.kind === "series" ? detail.joinedPacks : undefined
 	})
 }
 
@@ -64,7 +71,9 @@ export function targetSubject(target: VideoCorrectionTarget): CorrectionSubject 
 		title: target.title,
 		key: target.overrideKey,
 		original: target.original,
-		autoMergedRoots: target.autoMergedRoots
+		autoMergedRoots: target.autoMergedRoots,
+		packs: target.packs,
+		joinedPacks: target.joinedPacks
 	})
 }
 
@@ -72,17 +81,23 @@ function subjectOf({
 	title,
 	key,
 	original,
-	autoMergedRoots
+	autoMergedRoots,
+	packs,
+	joinedPacks
 }: {
 	title: VideoTitleView
 	key: string
 	original: CorrectionOriginal | undefined
 	autoMergedRoots: number
+	packs: readonly string[] | undefined
+	joinedPacks: readonly string[] | undefined
 }): CorrectionSubject {
 	const series = title.kind === "series"
 
 	return {
 		key,
+		...(packs === undefined ? {} : { keys: seriesOverrideKeys({ id: title.id, packs }) }),
+		...(joinedPacks === undefined ? {} : { joinedKeys: joinedPacks.map(seriesOverrideKey) }),
 		original: original ?? plainOriginal({ kind: title.kind, title: title.title, year: title.year }),
 		seriesId: series ? title.id : "",
 		mergeKey: series ? title.mergeKey : "",
@@ -111,6 +126,13 @@ export function episodeSubject(seriesId: string, episode: VideoEpisodeView): Cor
 				mergeKey: "",
 				autoMergedRoots: 1
 			}
+}
+
+// Where a correction is stored: its key, or a subject's.
+export type CorrectionPlace = string | Pick<CorrectionSubject, "key" | "keys">
+
+function placeOf(at: CorrectionPlace): Pick<CorrectionSubject, "key" | "keys"> {
+	return typeof at === "string" ? { key: at } : at
 }
 
 // The dialog's fields as typed.
@@ -152,7 +174,7 @@ export function draftFor(subject: CorrectionSubject, current: LibraryOverride | 
 		title: current?.title ?? original.title,
 		year: countText(current?.year, original.year, 1800),
 		kind,
-		series: current?.mergeInto ?? (episodic ? original.seriesKey : NEW_SERIES),
+		series: current?.mergeInto === undefined ? (episodic ? original.seriesKey : NEW_SERIES) : (original.intoKey ?? current.mergeInto),
 		season: episodic || current?.season !== undefined ? String(current?.season ?? original.season) : "",
 		episode,
 		episodeEnd: end !== undefined && String(end) !== episode ? String(end) : "",
@@ -327,8 +349,8 @@ export function sameOverride(a: Readonly<Fields> | null, b: Readonly<Fields> | n
 
 export type ConfigEdit = (doc: LibraryConfigDoc, stamp: Stamp) => LibraryConfigDoc
 
-// Sets (or, with null, removes) an item's correction. A removal takes the ones stored under its other files too: the
-// next of them would apply instead.
+// Sets (or, with null, removes) an item's correction, a series' under every season pack's key: any of them can be
+// deleted. A removal takes the ones stored under its other files too: the next of them would apply instead.
 export function withCorrection({
 	doc,
 	subject,
@@ -336,17 +358,15 @@ export function withCorrection({
 	stamp
 }: {
 	doc: LibraryConfigDoc
-	subject: { key: string; original?: Pick<CorrectionOriginal, "otherKeys"> }
+	subject: Pick<CorrectionSubject, "key" | "keys"> & { original?: Pick<CorrectionOriginal, "otherKeys"> }
 	override: Readonly<Fields> | null
 	stamp: Stamp
 }): LibraryConfigDoc {
 	let next = withLibraryOverride({ doc, key: subject.key, override, stamp, at: Date.now() })
 
-	if (override === null) {
-		for (const key of subject.original?.otherKeys ?? []) {
-			if (rawLibraryOverride(next, key) !== null) {
-				next = withLibraryOverride({ doc: next, key, override: null, stamp, at: Date.now() })
-			}
+	for (const key of [...(subject.keys ?? []), ...(override === null ? (subject.original?.otherKeys ?? []) : [])]) {
+		if (key !== subject.key && (override !== null || rawLibraryOverride(next, key) !== null)) {
+			next = withLibraryOverride({ doc: next, key, override, stamp, at: Date.now() })
 		}
 	}
 
@@ -365,8 +385,10 @@ function changeOverride(doc: LibraryConfigDoc, key: string, change: (current: Fi
 
 // One correction field changed in place, the rest kept exactly as stored (read from the document the edit applies
 // to, fields this version doesn't know included).
-export function patchEdit(key: string, change: (current: Fields) => Fields): ConfigEdit {
-	return (doc, stamp) => withLibraryOverride({ doc, key, override: changeOverride(doc, key, change), stamp, at: Date.now() })
+export function patchEdit(at: CorrectionPlace, change: (current: Fields) => Fields): ConfigEdit {
+	const subject = placeOf(at)
+
+	return (doc, stamp) => withCorrection({ doc, subject, override: changeOverride(doc, subject.key, change), stamp })
 }
 
 function without(fields: Fields, field: string): Fields {
@@ -381,20 +403,20 @@ function hiddenAs(current: Fields, hidden: boolean): Fields {
 	return hidden ? { ...current, hidden: true } : without(current, "hidden")
 }
 
-export function hideEdit(key: string, hidden: boolean): ConfigEdit {
-	return patchEdit(key, current => hiddenAs(current, hidden))
+export function hideEdit(at: CorrectionPlace, hidden: boolean): ConfigEdit {
+	return patchEdit(at, current => hiddenAs(current, hidden))
 }
 
-// Hides (or shows) every title under `keys` in one write.
-export function hideManyEdit(keys: readonly string[], hidden: boolean): ConfigEdit {
+// Hides (or shows) every title in one write.
+export function hideManyEdit(titles: readonly CorrectionPlace[], hidden: boolean): ConfigEdit {
 	return (doc, stamp) => {
 		let next = doc
 
-		for (const key of new Set(keys)) {
-			const override = changeOverride(next, key, current => hiddenAs(current, hidden))
+		for (const subject of titles.map(placeOf)) {
+			const override = changeOverride(next, subject.key, current => hiddenAs(current, hidden))
 
-			if (!sameOverride(override, rawLibraryOverride(next, key))) {
-				next = withLibraryOverride({ doc: next, key, override, stamp, at: Date.now() })
+			if (!sameOverride(override, rawLibraryOverride(next, subject.key))) {
+				next = withCorrection({ doc: next, subject, override, stamp })
 			}
 		}
 
@@ -404,7 +426,7 @@ export function hideManyEdit(keys: readonly string[], hidden: boolean): ConfigEd
 
 // Shows a hidden title again, whichever of its keys holds the hiding: `s:` or `d:` + its id, or the one its correction
 // is stored under (its `subject`, when known).
-export function unhideEdit(titleId: string, subject?: Pick<CorrectionSubject, "key" | "original">): ConfigEdit {
+export function unhideEdit(titleId: string, subject?: Pick<CorrectionSubject, "key" | "keys" | "original">): ConfigEdit {
 	return (doc, stamp) => {
 		const ownKeys = [episodeOverrideKey(titleId), seriesOverrideKey(titleId)]
 		let next = doc
@@ -424,27 +446,46 @@ export function unhideEdit(titleId: string, subject?: Pick<CorrectionSubject, "k
 	}
 }
 
-// Shows `seriesId` as part of `intoId`.
-export function mergeEdit(seriesId: string, intoId: string): ConfigEdit {
-	return patchEdit(seriesOverrideKey(seriesId), current => ({ ...current, mergeInto: seriesOverrideKey(intoId) }))
+// Shows `seriesId`, its correction stored `at`, as part of `intoId`.
+export function mergeEdit(seriesId: string, intoId: string, at: CorrectionPlace = seriesOverrideKey(seriesId)): ConfigEdit {
+	return patchEdit(at, current => ({ ...current, mergeInto: seriesOverrideKey(intoId) }))
 }
 
-// Series merged into `seriesId` by hand, by key.
-export function mergedInto(doc: LibraryConfigDoc, seriesId: string): string[] {
-	const target = seriesOverrideKey(seriesId)
+// Series merged into `seriesId` by hand (named by any of its `keys`), by key. Another root's series can be too: its merge
+// does nothing while the classifier joins the two, but would hold them together after a split.
+export function mergedInto(
+	doc: LibraryConfigDoc,
+	{ seriesId, keys, joinedKeys = [] }: Pick<CorrectionSubject, "seriesId" | "keys" | "joinedKeys">
+): string[] {
+	const targets = new Set(keys ?? [seriesOverrideKey(seriesId)])
 	const overrides = activeLibraryOverrides(doc)
 
-	return Object.keys(overrides).filter(key => key.startsWith("d:") && overrides[key]?.mergeInto === target)
+	return Object.keys(overrides).filter(
+		key => key.startsWith("d:") && (!targets.has(key) || joinedKeys.includes(key)) && targets.has(overrides[key]?.mergeInto ?? "")
+	)
 }
 
 // Takes a series apart: what was merged into it by hand goes back to being its own series, and when the classifier
 // itself merged it from same-titled series of several roots, those are kept apart (stored by merge key, so it holds
-// whichever root comes first).
-export function splitEdit(subject: Pick<CorrectionSubject, "seriesId" | "mergeKey" | "autoMergedRoots">): ConfigEdit {
+// whichever root comes first). The other roots' parts lose the copy of its correction they were given as one series,
+// not one of their own. A merge of its own does nothing while it is shown, but could put it into one of those parts.
+export function splitEdit(
+	subject: Pick<CorrectionSubject, "seriesId" | "keys" | "joinedKeys" | "mergeKey" | "autoMergedRoots"> &
+		Partial<Pick<CorrectionSubject, "key">>
+): ConfigEdit {
 	return (doc, stamp) => {
+		const { key: ownKey = seriesOverrideKey(subject.seriesId), joinedKeys = [] } = subject
+		const roots = subject.autoMergedRoots > 1 && subject.mergeKey.length > 0
+		const shared = roots ? rawLibraryOverride(doc, ownKey) : null
 		let next = doc
 
-		for (const key of mergedInto(doc, subject.seriesId)) {
+		for (const joined of shared === null ? [] : joinedKeys) {
+			if (sameOverride(rawLibraryOverride(doc, joined), shared)) {
+				next = withLibraryOverride({ doc: next, key: joined, override: null, stamp, at: Date.now() })
+			}
+		}
+
+		for (const key of mergedInto(next, subject)) {
 			next = withLibraryOverride({
 				doc: next,
 				key,
@@ -454,7 +495,16 @@ export function splitEdit(subject: Pick<CorrectionSubject, "seriesId" | "mergeKe
 			})
 		}
 
-		if (subject.autoMergedRoots > 1 && subject.mergeKey.length > 0) {
+		if (roots) {
+			if (shared?.["mergeInto"] !== undefined) {
+				next = withCorrection({
+					doc: next,
+					subject: { key: ownKey, keys: (subject.keys ?? []).filter(key => !joinedKeys.includes(key)) },
+					override: changeOverride(next, ownKey, current => without(current, "mergeInto")),
+					stamp
+				})
+			}
+
 			const key = splitOverrideKey(subject.mergeKey)
 
 			next = withLibraryOverride({
@@ -472,9 +522,7 @@ export function splitEdit(subject: Pick<CorrectionSubject, "seriesId" | "mergeKe
 
 // Whether Split has anything to take apart: an automatic merge across roots, or series merged in by hand.
 export function canSplit({ doc, subject }: { doc: LibraryConfigDoc | undefined; subject: CorrectionSubject }): boolean {
-	return (
-		(subject.autoMergedRoots > 1 && subject.mergeKey.length > 0) || (doc !== undefined && mergedInto(doc, subject.seriesId).length > 0)
-	)
+	return (subject.autoMergedRoots > 1 && subject.mergeKey.length > 0) || (doc !== undefined && mergedInto(doc, subject).length > 0)
 }
 
 // Reset: the item's correction goes, and for a series a split stored for its title too.

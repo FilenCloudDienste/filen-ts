@@ -1,5 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { WATCH_STATE_FILE_NAME, emptyWatchState, itemKey, markWatched, parseWatchStateText, type WatchStateDoc } from "@filen/shared/videos"
+import {
+	WATCH_STATE_FILE_NAME,
+	emptyWatchState,
+	itemKey,
+	markWatched,
+	parseWatchStateText,
+	seriesKey,
+	type WatchStateDoc
+} from "@filen/shared/videos"
 import type { File as SdkFile, FileVersion, SocketEvent } from "@filen/sdk-rs"
 
 // The real accessor reads `window` at import, which the node environment has none of; the session store imports it.
@@ -549,6 +557,19 @@ describe("watch-state flush requests", () => {
 
 		expect(server.counts).toEqual({ getFile: 0, list: 1, download: 0, upload: 1, versions: 0, deletes: 0 })
 		expect(episodes.every(episode => server.headDoc().items[itemKey(episode.stableUuid)]?.w?.pl === true)).toBe(true)
+	})
+
+	it("remembers a show's language under each of its season packs as one edit", async () => {
+		const { engine } = openTab()
+		const [first, second] = [hexUuid(), hexUuid()]
+
+		await engine.setSeriesLanguages({ seriesDirUuid: first, seriesPacks: [first, second], audio: "jpn" })
+		await advance(10_000, engine)
+
+		const { doc } = engine.getSnapshot()
+
+		expect([first, second].map(uuid => doc.series[seriesKey(uuid)]?.al?.v)).toEqual(["jpn", "jpn"])
+		expect(server.counts.upload).toBe(1)
 	})
 
 	it("never uploads unchanged state", async () => {

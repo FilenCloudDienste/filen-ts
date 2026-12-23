@@ -2,7 +2,8 @@
 
 import { afterEach, describe, expect, it, vi, type Mock } from "vitest"
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
-import { emptyLibraryConfig, newSeriesId, withLibraryOverride, type LibraryConfigDoc } from "@filen/shared/videos"
+import { activeLibraryOverrides, emptyLibraryConfig, newSeriesId, withLibraryOverride, type LibraryConfigDoc } from "@filen/shared/videos"
+import type { ConfigEdit } from "@/features/videos/lib/corrections.logic"
 import "@/lib/i18n"
 
 // The corrections dialog's own logic: what blocks a save and how it says so, a save that changes nothing writing
@@ -167,6 +168,33 @@ describe("CorrectionsDialog", () => {
 		})
 		expect(editLibraryConfig).toHaveBeenCalledOnce()
 		expect(onClose).toHaveBeenCalledOnce()
+	})
+
+	it("merges a show made of season packs under every pack's key", async () => {
+		editLibraryConfig.mockReset()
+		editLibraryConfig.mockResolvedValueOnce({})
+		renderDialog({
+			...MOVIE,
+			key: "d:p1",
+			keys: ["d:p1", "d:p2"],
+			original: { ...MOVIE.original, kind: "series" },
+			seriesId: "p1"
+		})
+
+		fireEvent.click(screen.getByRole("combobox", { name: "Merge into another series" }))
+		choose(await screen.findByRole("option", { name: "Show" }))
+		fireEvent.click(await screen.findByRole("button", { name: "Merge" }))
+
+		await waitFor(() => {
+			expect(editLibraryConfig).toHaveBeenCalledOnce()
+		})
+
+		const edit = editLibraryConfig.mock.calls[0]?.[0] as ConfigEdit
+
+		expect(activeLibraryOverrides(edit(emptyLibraryConfig(), { t: 1, d: "w" }))).toEqual({
+			"d:p1": { mergeInto: "d:show" },
+			"d:p2": { mergeInto: "d:show" }
+		})
 	})
 
 	it("follows a reset title to the id it has now, and an episode to its series", async () => {

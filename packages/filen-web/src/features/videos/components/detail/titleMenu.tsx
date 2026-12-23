@@ -158,7 +158,7 @@ export function TitleMenu({
 				)}
 				<DropdownMenuItem
 					onClick={() => {
-						editLibraryConfig(hidden ? unhideEdit(title.id, subject) : hideEdit(subject.key, true)).catch((e: unknown) => {
+						editLibraryConfig(hidden ? unhideEdit(title.id, subject) : hideEdit(subject, true)).catch((e: unknown) => {
 							log.warn("videos.detail", "hiding failed", e)
 							toast.error(errorLabel(e))
 						})

@@ -363,7 +363,7 @@ export function CorrectionsDialog({
 											variant="outline"
 											disabled={mergeTarget === "" || pending || !isOnline}
 											onClick={() => {
-												void run(mergeEdit(subject.seriesId, mergeTarget), mergeTarget)
+												void run(mergeEdit(subject.seriesId, mergeTarget, subject), mergeTarget)
 											}}
 										>
 											{t("detailMerge")}

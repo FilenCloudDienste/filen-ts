@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import type { DirsAndFiles } from "@filen/sdk-rs"
+import type { DirsAndFiles, UuidStr } from "@filen/sdk-rs"
 
 // Corrections in the library index: a correction re-applies over the last classification instead of classifying the
 // library again (only a split, or one of a release directory, changes what the classifier reads), one set while the
@@ -35,13 +35,20 @@ import {
 	activeLibraryOverrides,
 	emptyLibraryConfig,
 	newSeriesId,
+	parseLibraryConfig,
 	splitOverrideKey,
 	withLibraryOverride,
 	type LibraryOverride
 } from "@filen/shared/videos"
 import {
 	draftFor,
+	hideEdit,
+	mergeEdit,
 	overrideFromDraft,
+	patchEdit,
+	resetEdit,
+	saveEdit,
+	splitEdit,
 	targetSubject,
 	titleSubject,
 	unhideEdit,
@@ -293,6 +300,200 @@ describe("corrections in the library index", () => {
 		expect(upserted).toEqual([id])
 		expect(titles.get(id)?.detailHash).not.toBe(hash)
 		expect(titles.get(id)?.title).toBe("Show")
+	})
+})
+
+describe("corrections of a show made of season packs", () => {
+	const seasonPacks = async (...seasons: number[]) => {
+		const root = drive.addDir(hexUuid(), "TV")
+		const packs = seasons.map(season => {
+			const dir = drive.addDir(root, `Show.S0${String(season)}.1080p`)
+
+			drive.addFile(dir, `Show.S0${String(season)}E01.mkv`)
+
+			return dir
+		})
+		const engine = engineFor()
+
+		await engine.configure([{ uuid: root, type: "auto", enabled: true }])
+		await engine.check(50n)
+		await settle()
+
+		return { engine, root, packs }
+	}
+	const shown = () => [...titles.values()].map(title => [title.id, title.title, title.hidden === true])
+	// As the grid, the menu and the dialog read a series: its subject from the worker.
+	const subjectOfShow = async (engine: VideoIndexEngine): Promise<CorrectionSubject> => {
+		const id = [...titles.keys()][0] ?? ""
+		const [target] = await engine.correctionTargets([id])
+		const detail = await engine.titleDetail(id)
+
+		if (target === undefined || detail === null) {
+			throw new Error("no show")
+		}
+
+		expect(titleSubject(detail)).toEqual(targetSubject(target))
+
+		return targetSubject(target)
+	}
+
+	it("survive the deletion of the first pack, and go from every key when reset", async () => {
+		const { engine, root, packs } = await seasonPacks(1, 2)
+		const [first = "", second = ""] = packs
+		let doc = saveEdit(await subjectOfShow(engine), { title: "Mine", hidden: true })(emptyLibraryConfig(), { t: 1, d: "w" })
+
+		engine.setOverrides(activeLibraryOverrides(doc))
+		await settle()
+		expect(shown()).toEqual([[first, "Mine", true]])
+
+		engine.onSocketEvent(driveEvent(51n, { type: "folderTrash", parent: root as UuidStr, uuid: first as UuidStr }))
+		await settle()
+		expect(shown()).toEqual([[second, "Mine", true]])
+
+		const subject = await subjectOfShow(engine)
+
+		expect(subject.original.title).toBe("Show")
+
+		doc = unhideEdit(second, subject)(doc, { t: 2, d: "w" })
+		engine.setOverrides(activeLibraryOverrides(doc))
+		await settle()
+		expect(shown()).toEqual([[second, "Mine", false]])
+
+		doc = resetEdit(await subjectOfShow(engine))(doc, { t: 3, d: "w" })
+		engine.setOverrides(activeLibraryOverrides(doc))
+		await settle()
+		expect(shown()).toEqual([[second, "Show", false]])
+	})
+
+	it("read one an older version stored under a single pack's key, edit it there and remove it for good", async () => {
+		const { engine, packs } = await seasonPacks(1, 2, 3)
+		const [first = "", second = "", third = ""] = packs
+		const parsed = parseLibraryConfig({
+			v: 1,
+			roots: {},
+			prefs: {},
+			overrides: { [`d:${second}`]: { o: { t: 1, d: "old", title: "Mine", hidden: true } } }
+		})
+
+		if (parsed === null) {
+			throw new Error("not a library file")
+		}
+
+		engine.setOverrides(activeLibraryOverrides(parsed))
+		await settle()
+		expect(shown()).toEqual([[first, "Mine", true]])
+
+		const subject = await subjectOfShow(engine)
+
+		expect(subject).toMatchObject({ key: `d:${second}`, original: { title: "Show" } })
+		expect([...(subject.keys ?? [])].sort()).toEqual([first, second, third].map(uuid => `d:${uuid}`).sort())
+
+		const renamed = saveEdit(subject, { title: "Ours", hidden: true })(parsed, { t: 2, d: "w" })
+
+		expect(Object.keys(activeLibraryOverrides(renamed)).sort()).toEqual([...(subject.keys ?? [])].sort())
+
+		engine.setOverrides(activeLibraryOverrides(resetEdit(subject)(renamed, { t: 3, d: "w" })))
+		await settle()
+		expect(shown()).toEqual([[first, "Show", false]])
+	})
+
+	// The show with the given season packs in the first and the second root; a show in one directory each without any.
+	const twoRoots = async (packs?: { first: number[]; second: number[] }) => {
+		const showIn = (root: string, seasons: number[] | undefined): string => {
+			const dirs = (seasons ?? [0]).map(season => {
+				const dir = drive.addDir(root, season === 0 ? "Show (2020)" : `Show.2020.S0${String(season)}.1080p`)
+
+				drive.addFile(dir, `Show.2020.S0${String(season || 1)}E01.mkv`)
+
+				return dir
+			})
+
+			return dirs[0] ?? ""
+		}
+		const roots = [drive.addDir(hexUuid(), "A"), drive.addDir(hexUuid(), "B")]
+		const [rootA = "", rootB = ""] = roots
+		const first = showIn(rootA, packs?.first)
+		const copy = showIn(rootB, packs?.second)
+		const engine = engineFor()
+		let doc = emptyLibraryConfig()
+		let t = 0
+
+		await engine.configure(roots.map(uuid => ({ uuid, type: "auto", enabled: true })))
+		await engine.check(50n)
+		await settle()
+		expect(shown()).toEqual([[first, "Show", false]])
+
+		return {
+			first,
+			copy,
+			subjectOf: async (id: string): Promise<CorrectionSubject> => {
+				const [target] = await engine.correctionTargets([id])
+
+				if (target === undefined) {
+					throw new Error("no show")
+				}
+
+				return targetSubject(target)
+			},
+			edited: async (edit: ConfigEdit): Promise<void> => {
+				doc = edit(doc, { t: ++t, d: "w" })
+				engine.setOverrides(activeLibraryOverrides(doc))
+				await settle()
+			}
+		}
+	}
+
+	it("joining the copies of two roots again doesn't take the other copy's, nor does taking them apart copy one", async () => {
+		const { first, copy, subjectOf, edited } = await twoRoots({ first: [1, 2], second: [1] })
+
+		await edited(splitEdit(await subjectOf(first)))
+		await edited(hideEdit(await subjectOf(copy), true))
+		expect(shown().toSorted()).toEqual(
+			[
+				[first, "Show", false],
+				[copy, "Show", true]
+			].toSorted()
+		)
+
+		await edited(resetEdit(await subjectOf(first)))
+		expect(shown()).toEqual([[first, "Show", false]])
+
+		// Saved for both while they are one, a correction stays with the first when they are taken apart.
+		await edited(saveEdit(await subjectOf(first), { title: "Mine" }))
+		await edited(splitEdit(await subjectOf(first)))
+		expect(shown().toSorted()).toEqual(
+			[
+				[first, "Mine", false],
+				[copy, "Show", false]
+			].toSorted()
+		)
+	})
+
+	it.each([
+		["made of season packs, the copy merged", { first: [1, 2], second: [1] }, false],
+		["made of season packs, merged into the copy", { first: [1, 2], second: [1] }, true],
+		["in one directory each, the copy merged", undefined, false],
+		["in one directory each, merged into the copy", undefined, true]
+	])("one split undoes a merge by hand and the joining by title: %s", async (_name, packs, intoCopy) => {
+		const { first, copy, subjectOf, edited } = await twoRoots(packs)
+		const [merged, into] = intoCopy ? [first, copy] : [copy, first]
+		const apart = (title: string) =>
+			[
+				[first, title, false],
+				[copy, "Show", false]
+			].toSorted()
+
+		await edited(splitEdit(await subjectOf(first)))
+		await edited(mergeEdit(merged, into, await subjectOf(merged)))
+		expect(shown()).toEqual([[into, "Show", false]])
+
+		await edited(resetEdit(await subjectOf(into)))
+		expect(shown()).toEqual([[first, "Show", false]])
+
+		// Saved while they are one, on top of the merge still stored.
+		await edited(patchEdit(await subjectOf(first), current => ({ ...current, title: "Mine" })))
+		await edited(splitEdit(await subjectOf(first)))
+		expect(shown().toSorted()).toEqual(apart("Mine"))
 	})
 })
 

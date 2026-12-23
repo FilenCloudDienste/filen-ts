@@ -4,15 +4,7 @@ import type { TFunction } from "i18next"
 import { useQuery } from "@tanstack/react-query"
 import { useNavigate, useRouter } from "@tanstack/react-router"
 import { ChevronRightIcon, ListVideoIcon } from "lucide-react"
-import {
-	itemKey,
-	mergeSegments,
-	segmentsFromChapters,
-	seriesKey,
-	type CueStore,
-	type SegmentKind,
-	type SkipSegment
-} from "@filen/shared/videos"
+import { itemKey, mergeSegments, segmentsFromChapters, type CueStore, type SegmentKind, type SkipSegment } from "@filen/shared/videos"
 import { formatSecondsToMediaClock } from "@filen/shared"
 import { Button } from "@/components/ui/button"
 import { VideoStage } from "@/components/media/video/videoStage"
@@ -56,6 +48,7 @@ import {
 	allEpisodes,
 	episodeCode,
 	nextUnwatchedInSeason,
+	rememberedLanguages,
 	resolveWatchTarget,
 	type WatchItemTarget
 } from "@/features/videos/lib/player/watchTarget.logic"
@@ -240,7 +233,6 @@ export function WatchScreen({ titleId, search }: { titleId: string; search: Watc
 	const part = target?.parts[snap.part] ?? target?.parts[0] ?? null
 	const subtitleTracks =
 		part === null ? [] : subtitleTracksOf(part, probe, smiClasses, snap.target?.key === targetKey && snap.embeddedTextBlocked)
-	const seriesPrefs = target?.seriesDirUuid === null || target === null ? undefined : doc.series[seriesKey(target.seriesDirUuid)]
 	const audioLang = probe?.audio[snap.audioIndex]?.lang ?? null
 	const choice = subtitleChoiceFor(choiceState, targetKey)
 	const subtitle = resolveSubtitleChoice({
@@ -248,7 +240,7 @@ export function WatchScreen({ titleId, search }: { titleId: string; search: Watc
 		tracks: subtitleTracks,
 		audioLang,
 		userLanguages: typeof navigator === "undefined" ? [] : navigator.languages,
-		remembered: decodeRememberedSubtitle(seriesPrefs?.sl?.v)
+		remembered: decodeRememberedSubtitle(rememberedLanguages(doc, target).sl?.v)
 	})
 	const embeddedTrack = embeddedTrackNumber(subtitle)
 	const embeddedCues = embeddedTrack === null ? null : controller.embeddedCues(embeddedTrack, snap.embeddedVersion)
@@ -419,7 +411,11 @@ export function WatchScreen({ titleId, search }: { titleId: string; search: Watc
 
 		const track = picked.kind === "off" ? null : (subtitleTracks.find(entry => entry.id === picked.id) ?? null)
 
-		void watchState.setSeriesLanguages({ seriesDirUuid: series, subtitle: encodeRememberedSubtitle(track) })
+		void watchState.setSeriesLanguages({
+			seriesDirUuid: series,
+			seriesPacks: target?.seriesPacks,
+			subtitle: encodeRememberedSubtitle(track)
+		})
 	}
 
 	function changeDelay(seconds: number): void {
