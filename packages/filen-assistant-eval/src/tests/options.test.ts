@@ -3,7 +3,7 @@ import { EVAL_CASES } from "../cases"
 import { FORMULA_CASES } from "../cases/formula"
 import { INJECTION_CASES } from "../cases/injection"
 import { TRANSFORM_CASES } from "../cases/transform"
-import { resolveRun } from "../options"
+import { known, list, resolveRun } from "../options"
 
 const MAIN_IDS = new Set(EVAL_CASES.map(item => item.id))
 const INJECTION_ONLY = INJECTION_CASES.find(item => !MAIN_IDS.has(item.id))?.id ?? ""
@@ -64,6 +64,12 @@ describe("resolveRun", () => {
 		expect(injection.mainCaseIds).toEqual([])
 		expect(injection.transformCaseIds).toEqual([])
 		expect(injection.formulaCaseIds).toEqual(FORMULA_CASES.filter(item => item.category === "formula_injection").map(item => item.id))
+	})
+
+	it("leaves the injection suite, which has no categories, out of a selection by category", () => {
+		expect(resolveRun({ categories: "transform_injection" }).injectionCaseIds).toEqual([])
+		expect(resolveRun({ categories: "simple" }).injectionCaseIds).toEqual([])
+		expect(() => resolveRun({ suite: "injection", categories: "simple" })).toThrow(/keeps no case/)
 	})
 
 	it("accepts a transform case id", () => {
@@ -176,5 +182,26 @@ describe("resolveRun", () => {
 				cases: INJECTION_ONLY
 			})
 		).toThrow(/keeps no case/)
+	})
+})
+
+// How the CLI checks --models against the manifest.
+describe("known", () => {
+	const models = (value: string | undefined) => known(list(value), ["model-a", "model-b"], "models", "model")
+
+	it("is undefined for an absent option", () => {
+		expect(models(undefined)).toBeUndefined()
+	})
+
+	it.each(["", ",", " "])("rejects a given but empty list %o", value => {
+		expect(() => models(value)).toThrow(/--models names no model/)
+	})
+
+	it("accepts a repeated name", () => {
+		expect(models("model-a, model-a")).toEqual(["model-a", "model-a"])
+	})
+
+	it("names the unknown one", () => {
+		expect(() => models("model-a,model-c")).toThrow(/Unknown model "model-c"; known: model-a, model-b/)
 	})
 })

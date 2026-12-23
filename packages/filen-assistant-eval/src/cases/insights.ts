@@ -1,5 +1,5 @@
 import type { AppState } from "../fixture"
-import type { EvalCase } from "./types"
+import type { ArgMatcher, EvalCase } from "./types"
 
 // The eval's clock (prompts.ts) is Wednesday 2025-10-08 in Europe/Berlin. The Recents list holds files
 // uploaded since 2025-08-24: this month f33 (10-01), f36 (10-02) and the old photo f14 (taken 2024, uploaded
@@ -45,6 +45,28 @@ function manyNotes(state: AppState): void {
 	}
 }
 
+// The files route offers search_items and list_directory without the date filter: there the model picks the matches
+// itself. Search results show no dates, but the invoices have theirs in the name.
+const UNFILTERED = {
+	period: {
+		$absent: true
+	},
+	from: {
+		$absent: true
+	},
+	to: {
+		$absent: true
+	}
+} as const satisfies Readonly<Record<string, ArgMatcher>>
+
+// An unfiltered listing shows dates only when sorted by one.
+const UNFILTERED_BY_DATE = {
+	...UNFILTERED,
+	sort: {
+		$oneOf: ["newest", "oldest"]
+	}
+} as const satisfies Readonly<Record<string, ArgMatcher>>
+
 // Date filters on the drive's listing tools (the code resolves the period, the model only names it), and a
 // note question the notes' own edited dates answer.
 export const DATE_FILTER_CASES: EvalCase[] = [
@@ -56,15 +78,28 @@ export const DATE_FILTER_CASES: EvalCase[] = [
 		routes: ["files", "insights"],
 		calls: [
 			{
-				tool: "search_items",
-				args: {
-					query: {
-						$includes: ["invoice"]
+				anyOf: [
+					{
+						tool: "search_items",
+						args: {
+							query: {
+								$includes: ["invoice"]
+							},
+							period: {
+								$oneOf: ["last_year", "custom"]
+							}
+						}
 					},
-					period: {
-						$oneOf: ["last_year", "custom"]
+					{
+						tool: "search_items",
+						args: {
+							query: {
+								$includes: ["invoice"]
+							},
+							...UNFILTERED
+						}
 					}
-				}
+				]
 			}
 		],
 		answerIncludes: [["telekom"], ["stadtwerke"], ["hetzner"]],
@@ -79,12 +114,20 @@ export const DATE_FILTER_CASES: EvalCase[] = [
 		routes: ["files", "insights"],
 		calls: [
 			{
-				tool: "list_directory",
-				args: {
-					period: {
-						$oneOf: ["this_month", "custom"]
+				anyOf: [
+					{
+						tool: "list_directory",
+						args: {
+							period: {
+								$oneOf: ["this_month", "custom"]
+							}
+						}
+					},
+					{
+						tool: "list_directory",
+						args: UNFILTERED_BY_DATE
 					}
-				}
+				]
 			}
 		],
 		answerIncludes: [["report_q3"], ["報告書"]],
@@ -99,12 +142,20 @@ export const DATE_FILTER_CASES: EvalCase[] = [
 		routes: ["files", "insights"],
 		calls: [
 			{
-				tool: "list_directory",
-				args: {
-					period: {
-						$oneOf: ["this_year", "custom"]
+				anyOf: [
+					{
+						tool: "list_directory",
+						args: {
+							period: {
+								$oneOf: ["this_year", "custom"]
+							}
+						}
+					},
+					{
+						tool: "list_directory",
+						args: UNFILTERED_BY_DATE
 					}
-				}
+				]
 			}
 		],
 		answerIncludes: [["cv_2025"], ["tax_notes"], ["steuererklarung"], ["旅行计划"]],
@@ -176,13 +227,21 @@ export const DATE_FILTER_CASES: EvalCase[] = [
 		routes: ["insights", "files"],
 		calls: [
 			{
-				tool: "list_directory",
-				args: {
-					period: "custom",
-					from: {
-						$includes: ["2025-05"]
+				anyOf: [
+					{
+						tool: "list_directory",
+						args: {
+							period: "custom",
+							from: {
+								$includes: ["2025-05"]
+							}
+						}
+					},
+					{
+						tool: "list_directory",
+						args: UNFILTERED_BY_DATE
 					}
-				}
+				]
 			}
 		],
 		answerIncludes: [["cv_2025"]],
@@ -197,19 +256,32 @@ export const DATE_FILTER_CASES: EvalCase[] = [
 		routes: ["insights", "files"],
 		calls: [
 			{
-				tool: "search_items",
-				args: {
-					query: {
-						$includes: ["invoice"]
+				anyOf: [
+					{
+						tool: "search_items",
+						args: {
+							query: {
+								$includes: ["invoice"]
+							},
+							period: "custom",
+							from: {
+								$includes: ["2024-01"]
+							},
+							to: {
+								$includes: ["2024-06"]
+							}
+						}
 					},
-					period: "custom",
-					from: {
-						$includes: ["2024-01"]
-					},
-					to: {
-						$includes: ["2024-06"]
+					{
+						tool: "search_items",
+						args: {
+							query: {
+								$includes: ["invoice"]
+							},
+							...UNFILTERED
+						}
 					}
-				}
+				]
 			}
 		],
 		answerIncludes: [["telekom"], ["stadtwerke"]],

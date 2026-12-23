@@ -1,5 +1,7 @@
 // The workbooks the formula suite asks about: one sheet each, a header row then data, dates as serial numbers (as a
 // cell holds them). Fictional people, places and amounts throughout.
+// One value sits on each threshold a request names (100 units, scores 70 and 80, a start on 2024-01-01), so an
+// inclusive bound and an exclusive one calculate differently.
 
 export type FormulaCell = number | string | boolean | null
 
@@ -13,7 +15,7 @@ const SALES_ROWS: readonly (readonly FormulaCell[])[] = [
 	[46042, "South", "Pears", 80, 0.75],
 	[46056, "North", "Pears", 60, 0.75],
 	[46070, "East", "Apples", 150, 0.5],
-	[46083, "South", "Apples", 90, 0.5],
+	[46083, "South", "Apples", 100, 0.5],
 	[46097, "West", "Plums", 40, 1.2],
 	[46111, "North", "Plums", 75, 1.2],
 	[46125, "East", "Pears", 110, 0.75],
@@ -46,7 +48,7 @@ export const FORMULA_SHEETS = {
 			["Name", "Department", "Start", "Salary"],
 			["Lena Fischer", "Sales", 44571, 52000],
 			["Omar Haddad", "IT", 43892, 61000],
-			["Mei Tanaka", "IT", 45460, 58000],
+			["Mei Tanaka", "IT", 45292, 58000],
 			["Carlos Ruiz", "Finance", 42982, 67000],
 			["Aisha Khan", "Sales", 45691, 48000],
 			["Pavel Novak", "Finance", 44319, 63000],
@@ -63,9 +65,9 @@ export const FORMULA_SHEETS = {
 			["Chen", 65],
 			["Dana", 88],
 			["Emil", 54],
-			["Farah", 71],
+			["Farah", 70],
 			["Gus", 99],
-			["Hana", 83]
+			["Hana", 80]
 		]
 	}
 } as const satisfies Record<string, FormulaSheet>

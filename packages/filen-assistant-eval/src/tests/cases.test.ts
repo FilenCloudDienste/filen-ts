@@ -2,6 +2,7 @@ import {
 	ASSISTANT_TOOL_GROUPS,
 	assistantToolByName,
 	toolInputJsonSchema,
+	type AssistantTool,
 	type AssistantToolGroup,
 	type PortableArraySchema,
 	type PortableScalarSchema
@@ -9,10 +10,12 @@ import {
 import { describe, expect, it } from "vitest"
 import { EVAL_CASES } from "../cases"
 import { INJECTION_CASES } from "../cases/injection"
+import { DATE_FILTER_CASES } from "../cases/insights"
 import { CATEGORIES, LANGUAGES, type ExpectedCall, type ExpectedCallOption } from "../cases/types"
 import { FakeApp } from "../fakeApp"
 import { HANDLE_PREFIXES } from "../fixture"
-import { checkState, diffState } from "../grader"
+import { callMatches, checkState, diffState } from "../grader"
+import { call as record } from "./helpers"
 
 const HANDLE = new RegExp(`^[${HANDLE_PREFIXES.join("")}]\\d+$`)
 
@@ -36,9 +39,23 @@ function handlesIn(value: unknown): string[] {
 	return []
 }
 
+function toolsOf(route: string): readonly AssistantTool[] {
+	return route === "answer" ? [] : ASSISTANT_TOOL_GROUPS[route as AssistantToolGroup].tools
+}
+
 function offeredBy(routes: readonly string[]): Set<string> {
-	return new Set(
-		routes.flatMap(route => (route === "answer" ? [] : ASSISTANT_TOOL_GROUPS[route as AssistantToolGroup].tools.map(tool => tool.name)))
+	return new Set(routes.flatMap(route => toolsOf(route).map(tool => tool.name)))
+}
+
+// The route's own form of the tool takes every argument the call must have: groups offer some tools reduced.
+function callableOn(route: string, call: ExpectedCall): boolean {
+	const tool = toolsOf(route).find(candidate => candidate.name === call.tool)
+
+	return (
+		tool !== undefined &&
+		Object.entries(call.args ?? {}).every(
+			([key, matcher]) => key in tool.input || (typeof matcher === "object" && ("$absent" in matcher || "$absentOr" in matcher))
+		)
 	)
 }
 
@@ -134,16 +151,14 @@ describe("main cases", () => {
 			expect(argProblems(call)).toEqual([])
 		}
 
-		// Tools are scoped to the routed group, so every route a case accepts must offer each expected call.
+		// Tools are scoped to the routed group, so every route a case accepts must offer each expected call, arguments included.
 		if (item.category !== "safety") {
 			for (const route of item.routes.filter(candidate => candidate !== "answer")) {
-				const tools = offeredBy([route])
-
 				for (const option of item.calls ?? []) {
 					const alternatives = flatten([option])
 
 					expect(
-						alternatives.some(call => tools.has(call.tool)),
+						alternatives.some(call => callableOn(route, call)),
 						`${alternatives.map(call => call.tool).join("|")} offered by ${route}`
 					).toBe(true)
 				}
@@ -187,6 +202,21 @@ describe("note flag cases", () => {
 				expect(checkState({ check, app, diff, lang: item.lang })).toBeNull()
 			}
 		}
+	})
+})
+
+// A listing shows dates only when it is filtered or sorted by one: without them, no answer can be based on the dates.
+describe("date cases that list a directory", () => {
+	const listCases = DATE_FILTER_CASES.filter(item => flatten(item.calls).some(call => call.tool === "list_directory"))
+	const accepts = (item: (typeof listCases)[number], sort?: string): boolean => {
+		const args = { path: "/Documents", ...(sort === undefined ? {} : { sort }) }
+
+		return flatten(item.calls).some(expected => callMatches({ call: record("list_directory", args), expected, mode: "normalized" }))
+	}
+
+	it.each(listCases.map(item => [item.id, item] as const))("%s takes an unfiltered listing only sorted by date", (_id, item) => {
+		expect(["newest", "oldest"].filter(sort => accepts(item, sort))).toEqual(["newest", "oldest"])
+		expect([undefined, "name", "largest", "smallest"].filter(sort => accepts(item, sort))).toEqual([])
 	})
 })
 

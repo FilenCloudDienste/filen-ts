@@ -62,7 +62,7 @@ export function list(value: string | undefined): string[] | undefined {
 }
 
 // A given but empty list is an error, not "no filter": it would run nothing, or only the other suite.
-function known(names: string[] | undefined, allowed: readonly string[], option: string, label: string): string[] | undefined {
+export function known(names: string[] | undefined, allowed: readonly string[], option: string, label: string): string[] | undefined {
 	if (names === undefined) {
 		return undefined
 	}
@@ -116,7 +116,8 @@ export function resolveRun(values: RunValues): RunSelection {
 	const inSuite = (name: string) => suite === "all" || suite === name
 	const inCategories = (item: { category: string }) => categories === undefined || categories.includes(item.category)
 	const mainCaseIds = inSuite("main") ? keep(EVAL_CASES, inCategories) : []
-	const injectionCaseIds = inSuite("injection") ? keep(INJECTION_CASES, () => true) : []
+	// No category names an injection case, so naming any leaves the suite out.
+	const injectionCaseIds = inSuite("injection") ? keep(INJECTION_CASES, () => categories === undefined) : []
 	const transformCaseIds = inSuite("transform") ? keep(TRANSFORM_CASES, inCategories) : []
 	const formulaCaseIds = inSuite("formula") ? keep(FORMULA_CASES, inCategories) : []
 	const slideNotesCaseIds = inSuite("slide_notes") ? keep(SLIDE_NOTES_CASES, inCategories) : []

@@ -11,7 +11,7 @@ import { SLIDE_NOTES_CASES, SLIDE_NOTES_CATEGORIES } from "./cases/slideNotes"
 import { FORM_FILL_CASES, FORM_FILL_CATEGORIES } from "./cases/formFill"
 import { CATEGORIES, LANGUAGES } from "./cases/types"
 import { ensureModel, loadManifest, PACKAGE_ROOT } from "./models"
-import { list, resolveRun } from "./options"
+import { known, list, resolveRun } from "./options"
 import { writeReport } from "./report"
 import type { WorkerJob } from "./worker"
 
@@ -31,7 +31,7 @@ Options:
 
 Presets: shipped (the shipping loop with the tools the web app runs), loop (the shipping loop with every
 web tool), desktop (the desktop app's tools; runs only the desktop cases), and the legacy harness's mitigation presets (${Object.keys(MITIGATION_PRESETS).join(", ")}).
-  --categories <list>  Main-, transform-, formula-, slide_notes- and form_fill-suite categories to run
+  --categories <list>  Main-, transform-, formula-, slide_notes- and form_fill-suite categories to run (leaves the injection suite out)
   --languages <list>   Languages to run (every suite)
   --cases <ids>        Exact case ids to run
   --sample <n>         Keep every n-th case of the selection (quick subsets)
@@ -104,12 +104,13 @@ async function main(): Promise<void> {
 	const outDir = resolve(PACKAGE_ROOT, values.out ?? "results/default")
 	const modelsDir = resolve(PACKAGE_ROOT, values["models-dir"] ?? ".models")
 	const manifest = await loadManifest()
-	const wantedModels = list(values.models)
+	const wantedModels = known(
+		list(values.models),
+		manifest.map(model => model.id),
+		"models",
+		"model"
+	)
 	const models = manifest.filter(model => (wantedModels === undefined ? model.enabled : wantedModels.includes(model.id)))
-
-	if (wantedModels !== undefined && models.length !== wantedModels.length) {
-		throw new Error(`Unknown model in ${wantedModels.join(", ")}; known: ${manifest.map(model => model.id).join(", ")}`)
-	}
 
 	if (command === "list") {
 		const counts = (items: readonly { lang: string }[]) =>

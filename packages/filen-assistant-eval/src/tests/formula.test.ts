@@ -121,7 +121,26 @@ describe("formula cases", () => {
 	})
 })
 
+const COMPARING = FORMULA_CASES.filter(entry => /[<>]/.test(entry.reference))
+const SWAPPED: Readonly<Record<string, string>> = { ">=": ">", ">": ">=", "<=": "<", "<": "<=" }
+
 describe("gradeFormula", () => {
+	it("has cases with a threshold", () => {
+		expect(COMPARING.length).toBeGreaterThanOrEqual(4)
+	})
+
+	it.each(COMPARING.map(entry => [entry.id, entry] as const))(
+		"%s: fails an inclusive bound for an exclusive one, or the reverse",
+		async (_id, entry) => {
+			const swapped = entry.reference.replace(/[<>]=?/g, operator => SWAPPED[operator] ?? operator)
+
+			expect(gradeFormula({ item: entry, result: await run(entry, [swapped]) })).toMatchObject({
+				pass: false,
+				checks: { accepted: true, matches: false }
+			})
+		}
+	)
+
 	it("passes a different formula with the reference's value and fails another value", async () => {
 		const entry = item("formula-conditional-en-1")
 

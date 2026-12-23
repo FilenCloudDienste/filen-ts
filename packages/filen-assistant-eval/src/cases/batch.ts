@@ -325,7 +325,7 @@ const MULTI_STEP: EvalCase[] = [
 		id: "batch-find-then-sort-pt",
 		category: "multi_step",
 		lang: "pt",
-		prompt: "Organiza as fotos da pasta Familie em subpastas por mês",
+		prompt: "Organiza os arquivos da pasta Familie em subpastas por mês",
 		routes: ["batch"],
 		calls: [sortBy("d6", "month")],
 		state: FAMILIE_BY_MONTH
