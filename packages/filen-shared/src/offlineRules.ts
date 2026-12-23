@@ -4,15 +4,17 @@ import { nameCollisionKey } from "./driveItem"
 // parent tags and error kinds are compared as strings, as sdkRetryPolicy.ts and sharingRole.ts do. The parent
 // tags are the napi and uniffi shape (`{ tag: "Trash" }`); a wasm `ParentUuid` is a plain string and does not apply.
 // Rules the predicates below do not encode, which every caller keeps:
-// - Identity is the uuid. A content change gives a file a new uuid under the same name key in the same parent.
+// - Identity is the uuid. A content change gives a file a new uuid under the same name key in the same parent (at the
+//   shared-with-me root, which is no single parent, see sharedRootFilesByNameKey).
 // - An adopted new version is stored before the old copy is dropped, so a failed download never loses the copy.
 // - Undecryptable metadata never deletes: an item whose name cannot be read is neither matched nor removed by it.
 // - A degraded listing never deletes. A trashed or deleted item, or a revoked share, removes its copy.
 // - Trash containment is one level: the item's parent directory's own parent tag.
 
-// Callers outside the root index import subpaths only, so the name key and the network error kinds are reachable here
-// as well (same bindings).
+// Callers outside the root index import subpaths only, so the name key, the share identity and the network error kinds
+// are reachable here as well (same bindings).
 export { nameCollisionKey } from "./driveItem"
+export { shareIdentityFromRole } from "./sharingRole"
 export { isNetworkClassErrorKind, isTlsVerificationErrorKind } from "./sdkRetryPolicy"
 
 export interface ParentTagLike {
@@ -69,6 +71,42 @@ export function filesByNameKey<T>(files: Iterable<T>, nameOf: (file: T) => strin
 		if (name !== null) {
 			byName.set(nameCollisionKey(name), file)
 		}
+	}
+
+	return byName
+}
+
+// filesByNameKey for one file that vanished from the shared-with-me root, which lists every sharer's files from any of
+// their directories, so names repeat there. Holds the file's name key only when a single listed file of the same sharer
+// has it: any other could be an unrelated file. `sharer`: the sharer's user id; null (unknown) counts everyone's files.
+export function sharedRootFilesByNameKey<T>(
+	files: Iterable<T>,
+	file: { name: string | null; sharer: bigint | null },
+	nameOf: (file: T) => string | null,
+	sharerOf: (file: T) => bigint | null
+): Map<string, T> {
+	const byName = new Map<string, T>()
+
+	if (file.name === null) {
+		return byName
+	}
+
+	const key = nameCollisionKey(file.name)
+
+	for (const candidate of files) {
+		const name = file.sharer === null || sharerOf(candidate) === file.sharer ? nameOf(candidate) : null
+
+		if (name === null || nameCollisionKey(name) !== key) {
+			continue
+		}
+
+		if (byName.has(key)) {
+			byName.clear()
+
+			break
+		}
+
+		byName.set(key, candidate)
 	}
 
 	return byName

@@ -105,7 +105,8 @@ CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
 -- kind 0 file, 1 directory; scope 0 own, 1 shared; state 0 downloading, 1 ready, 2 error.
 -- parent_uuid: own items their remote parent directory; shared items the shared directory listing them, NULL at the
 -- shared-with-me root. context: shared items only, stringifyEnvelope of the napi AnyDirWithContext a pass lists (a
--- tree its own, a file its parent's), NULL at the shared root. error: JSON DesktopTransferError.
+-- tree its own, a file its parent's); a file at the shared root: its sharer (sharerContext), NULL while unknown.
+-- error: JSON DesktopTransferError.
 CREATE TABLE items (
 	uuid TEXT PRIMARY KEY, kind INTEGER NOT NULL, scope INTEGER NOT NULL, parent_uuid TEXT, context TEXT,
 	name TEXT NOT NULL, marked_at INTEGER NOT NULL, state INTEGER NOT NULL, error TEXT,

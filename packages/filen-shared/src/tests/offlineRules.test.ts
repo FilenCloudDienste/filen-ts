@@ -7,6 +7,7 @@ import {
 	isListingDegraded,
 	isSyncableContextTag,
 	nameCollisionKey,
+	sharedRootFilesByNameKey,
 	vanishedFileVerdict
 } from "@filen/shared/offlineRules"
 import { nameCollisionKey as rootNameCollisionKey } from "@filen/shared"
@@ -94,4 +95,25 @@ test("a degraded listing still adopts a match", () => {
 		kind: "adopt",
 		match: { uuid: "new", name: "a" }
 	})
+})
+test("at the shared-with-me root only the sharer's single file of the name is held", () => {
+	const listed = (...files: [uuid: string, name: string | null, sharer: bigint | null][]) =>
+		files.map(([uuid, name, sharer]) => ({ uuid, name, sharer }))
+	const held = (files: ReturnType<typeof listed>, sharer: bigint | null, name: string | null = "a.txt"): string[] =>
+		[
+			...sharedRootFilesByNameKey(
+				files,
+				{ name, sharer },
+				f => f.name,
+				f => f.sharer
+			)
+		].map(([key, file]) => `${key}:${file.uuid}`)
+
+	expect(held(listed(["n", "A.TXT", 1n], ["o", "a.txt", 2n], ["p", "b.txt", 1n], ["q", null, 1n]), 1n)).toEqual(["a.txt:n"])
+	expect(held(listed(["o", "a.txt", 2n], ["p", "a.txt", null]), 1n)).toEqual([])
+	expect(held(listed(["m", "a.txt", 1n], ["n", "a.txt", 1n], ["l", "a.txt", 1n]), 1n)).toEqual([])
+	// An unknown sharer: anyone's, still only when single.
+	expect(held(listed(["n", "a.txt", 1n]), null)).toEqual(["a.txt:n"])
+	expect(held(listed(["n", "a.txt", 1n], ["o", "a.txt", 2n]), null)).toEqual([])
+	expect(held(listed(["q", null, 1n]), 1n, null)).toEqual([])
 })

@@ -9,7 +9,10 @@ import {
 	isSyncableContextTag,
 	classifyParentLookup,
 	filesByNameKey,
-	vanishedFileVerdict
+	sharedRootFilesByNameKey,
+	shareIdentityFromRole,
+	vanishedFileVerdict,
+	type SharingRoleLike
 } from "@filen/shared"
 import logger from "@/lib/logger"
 import { onlineManager } from "@tanstack/react-query"
@@ -829,12 +832,28 @@ export class OfflineSync {
 
 		// Vanished from the listing. (a) Same name key under a different uuid ⇒ new version of this
 		// file: adopt the new uuid FIRST, drop the old copy only once the new one is durably stored.
+		// The shared-in root lists every sharer's files, so there only the sharer's single file of that
+		// name counts.
+		const sharerOf = (file: object): bigint | null =>
+			"sharingRole" in file ? (shareIdentityFromRole(file.sharingRole as SharingRoleLike | undefined)?.userId ?? null) : null
+		const byName =
+			parent === "sharedInRoot"
+				? sharedRootFilesByNameKey(
+						listingState.files.byUuid.values(),
+						{
+							name: item.data.decryptedMeta?.name ?? null,
+							sharer: sharerOf(item.data)
+						},
+						match => match.meta?.name ?? null,
+						match => sharerOf(match.file)
+					)
+				: listingState.files.byName
 		const verdict = vanishedFileVerdict(
 			{
 				uuid: item.data.uuid,
 				name: item.data.decryptedMeta?.name ?? null
 			},
-			listingState.files.byName,
+			byName,
 			match => match.file.uuid,
 			{
 				followable: isOwnCloudParent(parent),

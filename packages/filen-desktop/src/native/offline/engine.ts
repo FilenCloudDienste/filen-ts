@@ -2126,16 +2126,16 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 					continue
 				}
 
+				// A mark is the user's attempt: it resumes a queue parked on a failure, like a retry, before it is queued
+				// (once it runs, a resume would run it twice when it fails offline).
+				if (!queued) {
+					queued = true
+					register()
+					scheduler.resume()
+				}
+
 				marks.set(item.id, { item, uuid, controller: null, inserted: false, staged: false })
 				scheduler.now({ t: "mark", rowId: item.id })
-				queued = true
-			}
-
-			// A mark is the user's attempt: it resumes a queue parked on a failure, like a retry. A pass that fails
-			// again parks it again at once.
-			if (queued) {
-				register()
-				scheduler.resume()
 			}
 		},
 		cancel: ids => {

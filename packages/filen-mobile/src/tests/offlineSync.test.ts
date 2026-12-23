@@ -1095,6 +1095,58 @@ describe("offlineSync — standalone files", () => {
 		expect(client.getFileOptional).not.toHaveBeenCalled()
 	})
 
+	describe("vanished from the shared-with-me root", () => {
+		const role = (id: bigint) => ({ tag: "Sharer", inner: [{ email: "sharer@example.com", id }] })
+
+		// A marked file as its meta holds it; `sharer` null: no sharing role in it.
+		const marked = (sharer: bigint | null): DriveItem => {
+			const item = makeFileItem("file-old", "Invoice.pdf")
+
+			return {
+				type: "sharedRootFile",
+				data: { ...item.data, ...(sharer === null ? {} : { sharingRole: role(sharer) }) }
+			} as unknown as DriveItem
+		}
+
+		const passWith = async (item: DriveItem, files: [uuid: string, sharer: bigint][]): Promise<void> => {
+			givenFiles([{ item, parent: "sharedInRoot" }])
+			client.listInSharedRoot.mockResolvedValue({
+				dirs: [],
+				files: files.map(([uuid, sharer]) => ({
+					...(makeRemoteFile(uuid, "invoice.pdf", undefined) as object),
+					sharingRole: role(sharer)
+				}))
+			})
+
+			await runManualPass()
+		}
+
+		it.each<[string, bigint | null, [string, bigint][]]>([
+			["its sharer's only file of that name", 1n, [["file-other", 2n], ["file-new", 1n], ["file-third", 3n]]],
+			["the only file of that name when its sharer is unknown", null, [["file-new", 1n]]]
+		])("adopts %s", async (_what, sharer, files) => {
+			const item = marked(sharer)
+
+			await passWith(item, files)
+
+			expect(vi.mocked(offline.storeFile).mock.calls.map(call => call[0].file.data.uuid)).toEqual(["file-new"])
+			expect(vi.mocked(offline.removeItem)).toHaveBeenCalledWith(item)
+		})
+
+		it.each<[string, bigint | null, [string, bigint][]]>([
+			["another sharer's file", 1n, [["file-other", 2n]]],
+			["one of two files of its sharer", 1n, [["file-a", 1n], ["file-b", 1n]]],
+			["one of two sharers' files when its sharer is unknown", null, [["file-a", 1n], ["file-b", 2n]]]
+		])("removes it and does not adopt %s", async (_what, sharer, files) => {
+			const item = marked(sharer)
+
+			await passWith(item, files)
+
+			expect(vi.mocked(offline.storeFile)).not.toHaveBeenCalled()
+			expect(vi.mocked(offline.removeItem)).toHaveBeenCalledWith(item)
+		})
+	})
+
 	it("14. parent listing fails (generic) → all that parent's standalones get listing errors, no removals", async () => {
 		givenFiles([
 			{

@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util"
 import type * as Napi from "@filen/sdk-rs"
 import type { DesktopOfflineUuids, DesktopTransferError } from "@filen/shared/desktop"
 import {
@@ -8,12 +9,14 @@ import {
 	isListingDegraded,
 	isNetworkClassErrorKind,
 	isTlsVerificationErrorKind,
+	sharedRootFilesByNameKey,
+	shareIdentityFromRole,
 	vanishedFileVerdict
 } from "@filen/shared/offlineRules"
 import { classifyTransfer, errorKindName, isCancelled } from "../transferErrors.ts"
 import type { OfflineDb, OfflineEntryRow, OfflineItemRow } from "./db.ts"
-import { contextDir, listingRows, rootDirRow, standaloneRow, storedOwnDir } from "./entries.ts"
-import { decodedFileMeta, parentUuidOf } from "./events.ts"
+import { contextDir, contextSharer, listingRows, rootDirRow, sharerContext, standaloneRow, storedOwnDir } from "./entries.ts"
+import { decodedFileMeta, napiTime, parentUuidOf } from "./events.ts"
 import type { OfflineFeed } from "./feed.ts"
 import type { OfflineFiles } from "./files.ts"
 import type { OfflineDownloadClient, OfflineListClient, OfflineSdk } from "./sdk.ts"
@@ -149,10 +152,21 @@ async function withPass(deps: ReconcileDeps, work: (pass: Pass) => Promise<Recon
 }
 
 function itemError(deps: ReconcileDeps, uuid: string, error: DesktopTransferError): void {
-	deps.log.warn(`offline: ${uuid} failed: ${describe(error)}`)
+	const { db, feed, log } = deps
 
-	if (deps.db.item(uuid) !== undefined) {
-		deps.db.setItemState(uuid, "error", error)
+	log.warn(`offline: ${uuid} failed: ${describe(error)}`)
+
+	const before = db.item(uuid)
+
+	if (before === undefined) {
+		return
+	}
+
+	db.setItemState(uuid, "error", error)
+
+	// Read back, so both errors went through the store: the same failure again changes nothing.
+	if (!isDeepStrictEqual(before, db.item(uuid))) {
+		feed.touched()
 	}
 }
 
@@ -609,9 +623,12 @@ async function settleTree(pass: Pass, listed: Listed): Promise<void> {
 	const { db, files, feed } = pass.deps
 	const removed = emptyUuids()
 	const copies: string[] = []
+	let changed = false
 
 	const settled = db.transaction(() => {
-		if (db.item(listed.root) === undefined) {
+		const before = db.item(listed.root)
+
+		if (before === undefined) {
 			return false
 		}
 
@@ -640,6 +657,7 @@ async function settleTree(pass: Pass, listed: Listed): Promise<void> {
 		db.deleteEntries(gone)
 		db.refreshItemTotals(listed.root)
 		db.setItemState(listed.root, listed.error === null ? "ready" : "error", listed.error)
+		changed = !isDeepStrictEqual(before, db.item(listed.root))
 
 		return true
 	})
@@ -649,6 +667,11 @@ async function settleTree(pass: Pass, listed: Listed): Promise<void> {
 	}
 
 	feed.removed(removed)
+
+	if (changed) {
+		feed.touched()
+	}
+
 	await files.remove(copies)
 }
 
@@ -745,18 +768,20 @@ async function storeFile(pass: Pass, item: OfflineItemRow, file: Napi.AnyFile, s
 	return "done"
 }
 
-// A standalone file still listed: its decoded metadata, then its copy when missing.
+// A standalone file still listed: its decoded metadata (and its sharer, which items of older versions lack), then its
+// copy when missing.
 async function keepFile(
 	pass: Pass,
 	item: OfflineItemRow,
 	entry: OfflineEntryRow,
-	file: Napi.AnyFile,
+	listed: ListedStandalone,
 	row: OfflineEntryRow | null
 ): Promise<ReconcileOutcome> {
-	const { db } = pass.deps
+	const { db, feed } = pass.deps
 
 	if (row !== null) {
 		const next: OfflineEntryRow = { ...row, present: entry.present }
+		const context = listed.sharer === null ? item.context : sharerContext(listed.sharer)
 		let changed = false
 
 		db.transaction(() => {
@@ -769,36 +794,40 @@ async function keepFile(
 				changed = true
 			}
 
-			if (item.name !== next.name) {
-				db.putItem({ ...item, name: next.name })
-				changed = true
+			if (item.name !== next.name || item.context !== context) {
+				db.putItem({ ...item, name: next.name, context })
+				changed ||= item.name !== next.name
 			}
 		})
 
 		if (changed) {
-			pass.deps.feed.touched()
+			feed.touched()
 		}
 	}
 
 	if (!entry.present) {
-		return storeFile(pass, item, file, row?.size ?? entry.size)
+		return storeFile(pass, item, listed.any, row?.size ?? entry.size)
 	}
 
 	if (item.state !== "ready") {
 		db.setItemState(item.uuid, "ready", null)
+		feed.touched()
 	}
 
 	return "done"
 }
 
-// A file a parent (or the shared-with-me root) listed: its value, how it downloads, and its stableUuid (own only).
+// A file a parent (or the shared-with-me root) listed: its value, how it downloads, its stableUuid (own only) and its
+// sharer's user id (at the shared root only).
 interface ListedStandalone {
 	file: Pick<Napi.File, "uuid" | "meta" | "size" | "timestamp">
 	any: Napi.AnyFile
 	stableUuid: string | null
+	sharer: bigint | null
 }
 
-// A new version of a standalone file (new uuid, same name key, same parent): stored first, then it replaces the old.
+// A new version of a standalone file (new uuid, same name key, same parent; sharedRootVersions at the shared root):
+// stored first, then it replaces the old.
 async function adoptFile(pass: Pass, item: OfflineItemRow, entry: OfflineEntryRow, listed: ListedStandalone): Promise<ReconcileOutcome> {
 	const { deps } = pass
 	const { db, files, feed, signal } = deps
@@ -903,7 +932,35 @@ async function follow(pass: Pass, item: OfflineItemRow, entry: OfflineEntryRow):
 
 // The files of a normal directory listing (own or inside a share), downloaded as normal files.
 function listedFiles(files: readonly Napi.File[], own: boolean): ListedStandalone[] {
-	return files.map(file => ({ file, any: { tag: "File", inner: [file] }, stableUuid: own ? (file.stableUuid ?? null) : null }))
+	return files.map(file => ({
+		file,
+		any: { tag: "File", inner: [file] },
+		stableUuid: own ? (file.stableUuid ?? null) : null,
+		sharer: null
+	}))
+}
+
+function listedName(listed: ListedStandalone): string | null {
+	return decodedFileMeta(listed.file.meta)?.name ?? null
+}
+
+// By name key, what can be the new version of a file gone from the shared-with-me root: its sharer's only file of that
+// name, uploaded no earlier than the stored one.
+function sharedRootVersions(
+	item: OfflineItemRow,
+	entry: OfflineEntryRow,
+	listed: readonly ListedStandalone[]
+): Map<string, ListedStandalone> {
+	const file = { name: nameOf(entry), sharer: contextSharer(item.context) }
+	const byName = sharedRootFilesByNameKey(listed, file, listedName, one => one.sharer)
+
+	for (const [key, one] of byName) {
+		if ((napiTime(one.file.timestamp) ?? 0) < entry.timestamp) {
+			byName.delete(key)
+		}
+	}
+
+	return byName
 }
 
 // Applies one parent's listing (null: it could not be listed, own files are followed by uuid) to its standalone files.
@@ -926,7 +983,7 @@ async function applyFiles(
 		}
 	}
 
-	const byName = filesByNameKey(listed ?? [], one => decodedFileMeta(one.file.meta)?.name ?? null)
+	const byName = filesByNameKey(listed ?? [], listedName)
 
 	for (const item of items) {
 		if (signal.aborted) {
@@ -945,11 +1002,12 @@ async function applyFiles(
 		if (one !== undefined) {
 			const row = standaloneRow(one.file, item.parentUuid, item.scope === "own" ? one.stableUuid : null)
 
-			outcome = await keepFile(pass, item, entry, one.any, row)
+			outcome = await keepFile(pass, item, entry, one, row)
 		} else if (listed === null) {
 			outcome = followable ? await follow(pass, item, entry) : "done"
 		} else {
-			const verdict = vanishedFileVerdict({ uuid: item.uuid, name: nameOf(entry) }, byName, match => match.file.uuid, {
+			const versions = item.scope === "shared" && item.parentUuid === null ? sharedRootVersions(item, entry, listed) : byName
+			const verdict = vanishedFileVerdict({ uuid: item.uuid, name: nameOf(entry) }, versions, match => match.file.uuid, {
 				followable,
 				degraded
 			})
@@ -1145,13 +1203,14 @@ export function reconcileShared(deps: ReconcileDeps): Promise<ReconcileOutcome> 
 			}
 		}
 
-		// Files at the shared-with-me root, as a parent's: a share follows new versions, so one listed under the same name
-		// is adopted, and a degraded listing removes nothing.
+		// Files at the shared-with-me root: a share follows new versions, so what sharedRootVersions finds is adopted, and a
+		// degraded listing removes nothing.
 		if (sharedRoot !== null && rootFiles.length > 0) {
 			const listed = sharedRoot.files.map((file): ListedStandalone => ({
 				file,
 				any: { tag: "Shared", inner: [file] },
-				stableUuid: null
+				stableUuid: null,
+				sharer: shareIdentityFromRole(file.sharingRole)?.userId ?? null
 			}))
 
 			if ((await applyFiles(pass, rootFiles, listed, false)) === "offline") {

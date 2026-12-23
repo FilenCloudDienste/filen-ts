@@ -312,6 +312,39 @@ describe("offline scheduler", () => {
 		expect(keys()).toEqual(["tree:A", "tree:A", "tree:B"])
 	})
 
+	test("a resume while a job runs that then goes offline runs it once more; without another one it parks", async () => {
+		scheduler.now({ t: "tree", root: "A", full: false })
+		scheduler.resume()
+		scheduler.resume()
+		await settle(0, "offline")
+
+		expect(keys()).toEqual(["tree:A", "tree:A"])
+
+		await settle(1, "offline")
+		await vi.advanceTimersByTimeAsync(60 * 60_000)
+
+		expect(runs).toHaveLength(2)
+		expect(scheduler.busy()).toBe(false)
+
+		// This one starts the parked job: it is no signal during that run.
+		scheduler.resume()
+		await settle(2, "offline")
+		await vi.advanceTimersByTimeAsync(60 * 60_000)
+
+		expect(runs).toHaveLength(3)
+	})
+
+	test("a resume during a run counts for that run alone", async () => {
+		scheduler.now({ t: "tree", root: "A", full: false })
+		scheduler.now({ t: "tree", root: "B", full: false })
+		scheduler.resume()
+		await settle(0)
+		await settle(1, "offline")
+		await vi.advanceTimersByTimeAsync(60 * 60_000)
+
+		expect(keys()).toEqual(["tree:A", "tree:B"])
+	})
+
 	test("park holds the queue; an unmark still runs while parked", async () => {
 		scheduler.park()
 		scheduler.now({ t: "tree", root: "A", full: false })

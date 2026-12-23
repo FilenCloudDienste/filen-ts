@@ -18,7 +18,8 @@ export interface OfflineFeed {
 	// Everything the store holds, replacing what main has; deltas recorded before it are part of it.
 	snapshot(local: DesktopOfflineUuids): void
 	status(status: DesktopOfflineStatus): void
-	// Rows changed without a uuid set changing (a rename, a move, a re-root): a delta round with `rows` set, empty or not.
+	// Rows changed without a uuid set changing (a rename, a move, a re-root, an item's state, error or totals): a delta
+	// round with `rows` set, empty or not.
 	touched(): void
 	// Drops what waits and posts nothing from then on.
 	stop(): void

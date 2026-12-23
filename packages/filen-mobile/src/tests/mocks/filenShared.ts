@@ -132,6 +132,7 @@ export const {
 	isSyncableContextTag,
 	classifyParentLookup,
 	filesByNameKey,
+	sharedRootFilesByNameKey,
 	vanishedFileVerdict,
 	canonicalUploadName,
 	isOsJunkName,

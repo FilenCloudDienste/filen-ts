@@ -445,6 +445,20 @@ describe("marking", () => {
 		expect(offline.items()).toMatchObject([{ uuid: root, state: "ready" }])
 	})
 
+	test("a mark that fails on the network is tried once", async () => {
+		const offline = await started()
+
+		transfers.fail("downloadFileToPath", sdkError(fakeSdk.ErrorKind.Reqwest, "offline"))
+
+		const { item } = markFile(offline)
+
+		await until(() => transfers.of("downloadFileToPath").length === 1)
+		await new Promise(resolve => setTimeout(resolve, 50))
+
+		expect(transfers.of("downloadFileToPath")).toHaveLength(1)
+		expect(settledOf(item.id)).toBeUndefined()
+	})
+
 	test("a mark resumes a parked queue: the parked pass runs again, then the mark", async () => {
 		const offline = await started()
 		const root = randomUUID()

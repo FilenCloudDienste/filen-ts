@@ -1,6 +1,6 @@
 import type * as Napi from "@filen/sdk-rs"
 import type { DesktopOfflineEntry, DesktopOfflineItem, DesktopOfflineMarkItem } from "@filen/shared/desktop"
-import { nameCollisionKey } from "@filen/shared/offlineRules"
+import { nameCollisionKey, shareIdentityFromRole } from "@filen/shared/offlineRules"
 import { SdkShapeError, ubrnOf } from "@filen/shared/sdkShapes"
 import { parseEnvelope, stringifyEnvelope } from "@filen/shared/session"
 import { TEXT_MAX } from "../../shared/nativeProtocol.ts"
@@ -15,7 +15,8 @@ export interface MarkTarget {
 	kind: OfflineKind
 	scope: OfflineScope
 	parentUuid: string | null
-	// stringifyEnvelope of the AnyDirWithContext a pass lists for it (shared items not at the shared root).
+	// Shared items only: stringifyEnvelope of the AnyDirWithContext a pass lists for it, or (a file at the shared root)
+	// its sharerContext.
 	context: string | null
 	// The root entry: the file itself, or the directory with path "".
 	entry: OfflineEntryRow
@@ -127,6 +128,7 @@ export function markTarget(item: Omit<DesktopOfflineMarkItem, "uuid">): MarkTarg
 		const file = value as Napi.AnyFile
 		const scope: OfflineScope = parent !== null || file.tag !== "File" ? "shared" : "own"
 		let entry: OfflineEntryRow | null
+		let context = parent === null ? null : stringifyEnvelope(parent)
 
 		if (file.tag === "File") {
 			const inner = file.inner[0]
@@ -145,6 +147,11 @@ export function markTarget(item: Omit<DesktopOfflineMarkItem, "uuid">): MarkTarg
 			)
 		} else if (file.tag === "Shared") {
 			const inner = file.inner[0]
+			const sharer = shareIdentityFromRole(inner.sharingRole)
+
+			if (parent === null && sharer !== null) {
+				context = sharerContext(sharer.userId)
+			}
 
 			entry = fileEntry(
 				inner.uuid,
@@ -170,7 +177,7 @@ export function markTarget(item: Omit<DesktopOfflineMarkItem, "uuid">): MarkTarg
 			kind: "file",
 			scope,
 			parentUuid: entry.parent,
-			context: parent === null ? null : stringifyEnvelope(parent),
+			context,
 			entry,
 			file,
 			dir: null
@@ -336,6 +343,21 @@ export function storedOwnDir(entry: OfflineEntryRow): Napi.AnyDirWithContext {
 
 export function contextDir(context: string): Napi.AnyDirWithContext {
 	return parseEnvelope(context) as Napi.AnyDirWithContext
+}
+
+// What the item of a file at the shared-with-me root keeps as its context: who shared it, never an envelope contextDir
+// reads.
+const SHARER_CONTEXT = "sharer:"
+
+export function sharerContext(userId: bigint): string {
+	return `${SHARER_CONTEXT}${userId.toString()}`
+}
+
+// The sharer's user id; null when the context names none.
+export function contextSharer(context: string | null): bigint | null {
+	const id = context?.startsWith(SHARER_CONTEXT) === true ? context.slice(SHARER_CONTEXT.length) : ""
+
+	return /^\d+$/.test(id) ? BigInt(id) : null
 }
 
 // The longest path an entry carries to main.

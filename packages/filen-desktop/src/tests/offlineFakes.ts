@@ -125,6 +125,24 @@ export function wasmDir(uuid: string, options: { parent?: string; name?: string 
 
 export const SHARE_INFO = { type: "receiver", email: "sharer@example.com", id: 7 }
 
+// AnyFile.Shared as the page holds it: a file at the shared-with-me root.
+export function wasmSharedFile(uuid: string, options: { name?: string; size?: number; sharer?: number } = {}) {
+	const { uuid: id, meta, size, region, bucket, timestamp, chunks, canMakeThumbnail } = wasmFile(uuid, options)
+
+	return {
+		uuid: id,
+		meta,
+		size,
+		region,
+		bucket,
+		timestamp,
+		chunks,
+		canMakeThumbnail,
+		sharingRole: { type: "sharer", email: "sharer@example.com", id: options.sharer ?? 7 },
+		sharedTag: true
+	}
+}
+
 // AnyDirWithContext.Shared.Dir as the page holds it.
 export function wasmSharedDir(uuid: string, options: { parent?: string; name?: string } = {}) {
 	return { dir: { inner: wasmDir(uuid, options), sharedTag: true }, shareInfo: SHARE_INFO }

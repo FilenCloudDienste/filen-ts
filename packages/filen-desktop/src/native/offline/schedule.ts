@@ -30,6 +30,7 @@ export interface OfflineScheduler {
 	// never queued) are returned too when they match, else queued on their own.
 	drop(predicate: (job: OfflineJob) => boolean): OfflineJob[]
 	park(): void
+	// Runs a parked queue again. During a run that then ends offline, that job runs once more before the queue parks.
 	resume(): void
 	armOwn(lastAt: number | null): void
 	armShared(lastAt: number | null): void
@@ -128,6 +129,8 @@ export function createOfflineScheduler(deps: OfflineSchedulerDeps): OfflineSched
 	let sharedTimer: ReturnType<typeof setTimeout> | null = null
 	let running: Running | null = null
 	let parked = false
+	// A resume came while the running job ran: ending offline, that job may have failed before the signal.
+	let resumed = false
 	let stopped = false
 	let lastBusy = false
 
@@ -358,6 +361,7 @@ export function createOfflineScheduler(deps: OfflineSchedulerDeps): OfflineSched
 		}
 
 		queue.splice(index, 1)
+		resumed = false
 
 		const controller = new AbortController()
 		const current: Running = { entry: next, controller, done: Promise.resolve() }
@@ -384,7 +388,11 @@ export function createOfflineScheduler(deps: OfflineSchedulerDeps): OfflineSched
 		// An aborted job was either requeued by first() or made redundant by it; its outcome says nothing.
 		if (!stopped && !current.controller.signal.aborted && outcome === "offline") {
 			place(current.entry.job, 0, false, held)
-			parked = true
+
+			// Resumed meanwhile, it runs once more: that signal may not come again.
+			if (!resumed) {
+				parked = true
+			}
 		}
 
 		pump()
@@ -544,6 +552,7 @@ export function createOfflineScheduler(deps: OfflineSchedulerDeps): OfflineSched
 		},
 		resume() {
 			parked = false
+			resumed = running !== null
 			pump()
 		},
 		armOwn(lastAt) {
