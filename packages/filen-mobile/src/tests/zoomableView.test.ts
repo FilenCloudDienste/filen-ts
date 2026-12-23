@@ -1,14 +1,22 @@
-import { vi, describe, it, expect } from "vitest"
+import { vi, describe, it, expect, beforeEach } from "vitest"
 
 // ─── Module boundary mocks ───────────────────────────────────────────────────
 // zoomableView.tsx imports gesture-handler/reanimated at module level; stub
 // them so the pure math exports can be loaded in a node vitest environment.
 
+const h = vi.hoisted(() => ({
+	activate: vi.fn(),
+	fail: vi.fn(),
+	withSpring: vi.fn((v: unknown) => v),
+	withDecay: vi.fn(() => 0),
+	cancelAnimation: vi.fn()
+}))
+
 vi.mock("react-native-gesture-handler", () => ({
 	GestureDetector: () => null,
 	GestureStateManager: {
-		activate: () => undefined,
-		fail: () => undefined,
+		activate: h.activate,
+		fail: h.fail,
 		deactivate: () => undefined
 	},
 	State: {
@@ -28,10 +36,10 @@ vi.mock("react-native-reanimated", () => ({
 	useSharedValue: (v: unknown) => ({ value: v }),
 	useAnimatedStyle: (fn: () => unknown) => fn,
 	useAnimatedReaction: () => undefined,
-	withSpring: (v: unknown) => v,
+	withSpring: h.withSpring,
 	withTiming: (v: unknown) => v,
-	withDecay: () => 0,
-	cancelAnimation: () => undefined
+	withDecay: h.withDecay,
+	cancelAnimation: h.cancelAnimation
 }))
 
 vi.mock("react-native-worklets", () => ({
@@ -48,8 +56,14 @@ import {
 	rubberBandScale,
 	computePinchTransform,
 	planAxisRelease,
-	computePinchSettleTarget
+	planStrandedAxis,
+	computePinchSettleTarget,
+	buildPinchConfig,
+	buildPanConfig,
+	buildDoubleTapConfig,
+	buildSingleTapConfig
 } from "@/components/ui/zoomableView"
+import { compileWithReactCompiler, compilerFailures } from "@/tests/compileWithReactCompiler"
 
 type Sv = Parameters<typeof computePinchTransform>[0]
 
@@ -445,5 +459,329 @@ describe("computePinchSettleTarget", () => {
 		expect(target.scale).toBe(2)
 		expect(target.translateX).toBe(150)
 		expect(target.translateY).toBe(300)
+	})
+})
+
+// ─── planStrandedAxis: settle of a touch that stopped the translation ────────
+
+describe("planStrandedAxis", () => {
+	it("settles nothing in bounds", () => {
+		expect(planStrandedAxis(40, 100)).toBeNull()
+		expect(planStrandedAxis(-100, 100)).toBeNull()
+		expect(planStrandedAxis(0, 0)).toBeNull()
+	})
+
+	it("settles onto the nearest bound", () => {
+		expect(planStrandedAxis(140, 100)).toBe(100)
+		expect(planStrandedAxis(-140, 100)).toBe(-100)
+		expect(planStrandedAxis(53, 0)).toBe(0)
+	})
+})
+
+// ─── Gesture configs ─────────────────────────────────────────────────────────
+// Drives the real callbacks in the order gesture-handler dispatches them. The
+// springs are mocked to land instantly, so a value left alone mid-flight is one
+// whose animation is still running (or was stopped, see cancelAnimation).
+
+type GestureSv = Parameters<typeof buildPanConfig>[0]
+
+const GESTURE_BASE = {
+	scale: 1,
+	targetScale: 1,
+	translateX: 0,
+	translateY: 0,
+	opacity: 1,
+	savedScale: 1,
+	savedTranslateX: 0,
+	savedTranslateY: 0,
+	pinchBaseScale: 1,
+	panTouchStartX: 0,
+	panTouchStartY: 0,
+	translateHeld: 0,
+	pinchActive: 0,
+	pinchAnchored: 0,
+	dismissCommitted: 0,
+	focalX: 195,
+	focalY: 422,
+	containerWidth: 390,
+	containerHeight: 844,
+	contentWidth: 390,
+	contentHeight: 844
+}
+
+function makeGestureSv(values: Partial<typeof GESTURE_BASE>): GestureSv {
+	return Object.fromEntries(
+		Object.entries({ ...GESTURE_BASE, ...values }).map(([key, value]) => [key, { value }])
+	) as unknown as GestureSv
+}
+
+// onUpdate may also be an Animated event object; these configs always pass a function.
+function runUpdate(config: { onUpdate?: unknown }, event: Record<string, number>): void {
+	;(config.onUpdate as (e: Record<string, number>) => void)(event)
+}
+
+function panHandlers(sv: GestureSv) {
+	const config = buildPanConfig(sv)
+	const touchAt = (x: number, y: number) =>
+		({ handlerTag: 1, numberOfTouches: 1, allTouches: [{ id: 0, x, y, absoluteX: x, absoluteY: y }] }) as never
+
+	return {
+		down: (x: number, y: number) => config.onTouchesDown?.(touchAt(x, y)),
+		move: (x: number, y: number) => config.onTouchesMove?.(touchAt(x, y)),
+		activate: (translationX = 0, translationY = 0) => config.onActivate?.({ translationX, translationY } as never),
+		update: (translationX: number, translationY: number) => runUpdate(config, { translationX, translationY }),
+		end: (event: { canceled: boolean; velocityX?: number; velocityY?: number }) => {
+			const full = { velocityX: 0, velocityY: 0, ...event } as never
+
+			config.onDeactivate?.(full)
+			config.onFinalize?.(full)
+		},
+		finalize: () => config.onFinalize?.({ canceled: true, velocityX: 0, velocityY: 0 } as never)
+	}
+}
+
+function doubleTap(sv: GestureSv, x: number, y: number): void {
+	buildDoubleTapConfig(sv, () => undefined).onDeactivate?.({ x, y } as never)
+}
+
+beforeEach(() => {
+	vi.clearAllMocks()
+})
+
+describe("a touch during a settle", () => {
+	it("lets a zoom-out finish instead of stopping the translation", () => {
+		// Mid zoom-out: the double tap set the target, both springs still run.
+		const sv = makeGestureSv({ scale: 1.27, targetScale: 1, translateX: 53 })
+		const pan = panHandlers(sv)
+
+		pan.down(100, 100)
+
+		expect(h.cancelAnimation).not.toHaveBeenCalled()
+
+		pan.finalize()
+
+		expect(h.withSpring).not.toHaveBeenCalled()
+	})
+
+	it("hands a swipe during a zoom-out to the pager instead of panning", () => {
+		const sv = makeGestureSv({ scale: 1.003, targetScale: 1 })
+		const pan = panHandlers(sv)
+
+		pan.down(100, 100)
+		pan.move(95, 100)
+
+		expect(h.activate).not.toHaveBeenCalled()
+		expect(h.fail).not.toHaveBeenCalled()
+
+		pan.move(91, 100)
+
+		expect(h.activate).not.toHaveBeenCalled()
+		expect(h.fail).toHaveBeenCalledOnce()
+	})
+
+	it("settles a stopped edge spring back into the bounds", () => {
+		const sv = makeGestureSv({ scale: 2, targetScale: 2, translateX: 235, translateY: -500 })
+		const pan = panHandlers(sv)
+
+		pan.down(100, 100)
+
+		expect(h.cancelAnimation).toHaveBeenCalledTimes(2)
+
+		pan.finalize()
+
+		expect(sv.translateX.value).toBe(195)
+		expect(sv.translateY.value).toBe(-422)
+	})
+
+	it("uses the bounds of the scale the content is heading to", () => {
+		const sv = makeGestureSv({ scale: 11.5, targetScale: 10, translateX: 2000 })
+		const pan = panHandlers(sv)
+
+		pan.down(100, 100)
+		pan.finalize()
+
+		expect(sv.translateX.value).toBe((390 * 10 - 390) / 2)
+	})
+
+	it("leaves an in-bounds translation where the touch stopped it", () => {
+		const sv = makeGestureSv({ scale: 2, targetScale: 2, translateX: 120 })
+		const pan = panHandlers(sv)
+
+		pan.down(100, 100)
+		pan.finalize()
+
+		expect(h.withSpring).not.toHaveBeenCalled()
+		expect(sv.translateX.value).toBe(120)
+	})
+
+	it("does not settle under a pinch or a committed dismiss", () => {
+		for (const owner of [{ pinchActive: 1 }, { dismissCommitted: 1 }]) {
+			const sv = makeGestureSv({ scale: 2, targetScale: 2, translateX: 235, ...owner })
+			const pan = panHandlers(sv)
+
+			pan.down(100, 100)
+			pan.finalize()
+
+			expect(sv.translateX.value).toBe(235)
+		}
+	})
+})
+
+describe("the pan finalizing around a double tap", () => {
+	it("keeps the zoom-in target when it finalizes last", () => {
+		const sv = makeGestureSv({})
+		const pan = panHandlers(sv)
+
+		pan.down(0, 0)
+		doubleTap(sv, 0, 0)
+
+		expect(sv.targetScale.value).toBe(2)
+
+		// The springs have barely moved: the live scale and translation are still at rest.
+		sv.scale.value = 1
+		h.withSpring.mockClear()
+		pan.finalize()
+
+		expect(h.withSpring).not.toHaveBeenCalled()
+	})
+
+	it("keeps the zoom-out springs when it finalizes last", () => {
+		const sv = makeGestureSv({ scale: 2, targetScale: 2, translateX: 195 })
+		const pan = panHandlers(sv)
+
+		pan.down(100, 100)
+		doubleTap(sv, 100, 100)
+
+		expect(sv.targetScale.value).toBe(1)
+		expect(sv.translateX.value).toBe(0)
+
+		sv.scale.value = 1.9
+		sv.translateX.value = 180
+		h.withSpring.mockClear()
+		pan.finalize()
+
+		expect(h.withSpring).not.toHaveBeenCalled()
+	})
+})
+
+describe("the zoomed pan", () => {
+	it("leaves finger jitter to the taps and activates past the slop", () => {
+		const pan = panHandlers(makeGestureSv({ scale: 2, targetScale: 2 }))
+
+		pan.down(100, 100)
+		pan.move(100.3, 100)
+		pan.move(103, 102)
+
+		expect(h.activate).not.toHaveBeenCalled()
+		expect(h.fail).not.toHaveBeenCalled()
+
+		pan.move(105, 100)
+
+		expect(h.activate).toHaveBeenCalledOnce()
+		expect(h.fail).not.toHaveBeenCalled()
+	})
+
+	it("does not jump by the slop the activation event already carries", () => {
+		const sv = makeGestureSv({ scale: 2, targetScale: 2, translateX: 40, translateY: -20 })
+		const pan = panHandlers(sv)
+
+		pan.down(100, 100)
+		pan.activate(5, -3)
+		pan.update(5, -3)
+
+		expect(sv.translateX.value).toBe(40)
+		expect(sv.translateY.value).toBe(-20)
+
+		pan.update(15, 7)
+
+		expect(sv.translateX.value).toBe(50)
+		expect(sv.translateY.value).toBe(-10)
+	})
+
+	it("keeps the release decay when it finalizes", () => {
+		const sv = makeGestureSv({ scale: 2, targetScale: 2, translateX: 40 })
+		const pan = panHandlers(sv)
+
+		pan.down(100, 100)
+		pan.activate()
+		pan.update(10, 0)
+		pan.end({ canceled: false, velocityX: 1200 })
+
+		expect(h.withDecay).toHaveBeenCalledWith({ velocity: 1200, clamp: [-195, 195] })
+		expect(h.withSpring).not.toHaveBeenCalled()
+	})
+
+	it("settles into bounds when it is canceled past an edge", () => {
+		const sv = makeGestureSv({ scale: 2, targetScale: 2, translateX: 190 })
+		const pan = panHandlers(sv)
+
+		pan.down(100, 100)
+		pan.activate()
+		pan.update(100, 0)
+
+		expect(sv.translateX.value).toBeGreaterThan(195)
+
+		pan.end({ canceled: true })
+
+		expect(sv.translateX.value).toBe(195)
+	})
+
+	it("ends at 0 when it is released while the content zooms out", () => {
+		const sv = makeGestureSv({ scale: 1.2, targetScale: 2, translateX: 30 })
+		const pan = panHandlers(sv)
+
+		pan.down(100, 100)
+		pan.activate()
+		sv.targetScale.value = 1
+		pan.update(20, 0)
+
+		expect(sv.translateX.value).toBe(30)
+
+		sv.scale.value = 1
+		pan.end({ canceled: false, velocityX: 500 })
+
+		expect(sv.translateX.value).toBe(0)
+	})
+})
+
+describe("the pinch", () => {
+	it("tracks the scale the content is heading to", () => {
+		const sv = makeGestureSv({ scale: 2, targetScale: 2 })
+		const pinch = buildPinchConfig(
+			sv,
+			() => undefined,
+			false,
+			() => undefined,
+			() => undefined
+		)
+		const update = (scale: number) => runUpdate(pinch, { scale, focalX: 195, focalY: 422, numberOfPointers: 2 })
+
+		pinch.onActivate?.({ scale: 1, focalX: 195, focalY: 422 } as never)
+		update(1)
+		update(1.5)
+
+		expect(sv.targetScale.value).toBe(3)
+
+		update(0.4)
+		pinch.onDeactivate?.({ velocity: 0 } as never)
+
+		expect(sv.targetScale.value).toBe(1)
+	})
+})
+
+// Unmemoized configs would be re-sent to the native handlers on every render.
+it("is compiled by the React Compiler", () => {
+	const { events } = compileWithReactCompiler("components/ui/zoomableView.tsx")
+
+	expect(compilerFailures(events)).toEqual([])
+	expect(events.some(event => event.kind === "CompileSuccess" && (event.memoSlots ?? 0) > 0)).toBe(true)
+})
+
+describe("the taps", () => {
+	it("reject a flick", () => {
+		const sv = makeGestureSv({})
+
+		expect(buildDoubleTapConfig(sv, () => undefined).maxDistance).toBe(100)
+		expect(buildSingleTapConfig(true, {} as never, () => undefined).maxDistance).toBe(16)
 	})
 })

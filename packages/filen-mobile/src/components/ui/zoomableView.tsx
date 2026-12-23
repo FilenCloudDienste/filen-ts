@@ -1,4 +1,4 @@
-import { useEffect } from "react"
+import { useEffect, useEffectEvent, useRef } from "react"
 import { type LayoutChangeEvent, type StyleProp, type ViewStyle } from "react-native"
 import {
 	GestureDetector,
@@ -37,6 +37,12 @@ const RUBBER_BAND_COEFFICIENT = 0.55
 const OVERSCALE_RESISTANCE = 0.3
 const UNDERSCALE_RESISTANCE = 0.45
 const PAN_FAIL_SLOP_SQUARED = 64
+// Zoomed in, finger jitter within 4 pt stays a tap; below the platform scroll slops (Android 8 dp, UIKit 10 pt).
+const PAN_ACTIVATE_SLOP_SQUARED = 16
+const SINGLE_TAP_MAX_DISTANCE = 16
+// Both platforms measure it from the FIRST tap's start, so it has to cover the gap between the two taps
+// (100 dp is Android's own double-tap slop).
+const DOUBLE_TAP_MAX_DISTANCE = 100
 
 // Settling into bounds after a gesture ends — critically damped (dampingRatio 1
 // + overshootClamping) so the content arrives once and stays put. The old 0.9
@@ -169,6 +175,17 @@ export function planAxisRelease(
 	return { type: "decay", clamp: [-bound, bound], velocity }
 }
 
+// Per-axis settle for a touch that stopped the translation without handing it over
+// to a decay / spring. null = already in bounds, nothing to animate. The bound is
+// the one for the scale the content is HEADING to, so a stopped zoom-out ends at 0.
+export function planStrandedAxis(value: number, bound: number): number | null {
+	"worklet"
+
+	const settled = clampNumber(value, -bound, bound)
+
+	return settled === value ? null : settled
+}
+
 // Damped scale outside [min, max] — pinching past the limits gives with
 // resistance instead of hitting a hard wall, then springs back on release.
 export function rubberBandScale(raw: number, min: number, max: number): number {
@@ -201,6 +218,8 @@ export type ZoomableViewProps = {
 
 type SharedValues = {
 	scale: SharedValue<number>
+	// The scale the content is heading to: ahead of `scale` while a zoom spring runs.
+	targetScale: SharedValue<number>
 	translateX: SharedValue<number>
 	translateY: SharedValue<number>
 	opacity: SharedValue<number>
@@ -215,6 +234,9 @@ type SharedValues = {
 	pinchBaseScale: SharedValue<number>
 	panTouchStartX: SharedValue<number>
 	panTouchStartY: SharedValue<number>
+	// 1 from a touch stopping the translation until a decay / spring / pinch takes it
+	// over; still 1 when the touch ends means the content has to be settled.
+	translateHeld: SharedValue<number>
 	// 1 while a pinch is active — drives the gallery pager-block + release re-align.
 	pinchActive: SharedValue<number>
 	// 0 until the pinch's first onUpdate re-captures the focal/scale baseline. The
@@ -320,6 +342,19 @@ export function computePinchSettleTarget(sv: SharedValues): {
 	}
 }
 
+// Module scope for the shared-value write (see buildScaleMirror). Decided on the view's
+// OWN scale: a view at rest leaves the shared one to its neighbours, a running pinch or
+// spring has moved it without a report. A committed dismiss keeps the backdrop faded.
+function releaseSharedScale(
+	scale: SharedValue<number>,
+	dismissCommitted: SharedValue<number>,
+	scaleValue: SharedValue<number> | undefined
+) {
+	if (scaleValue && scale.value !== MIN_ZOOM && dismissCommitted.value === 0) {
+		scaleValue.value = MIN_ZOOM
+	}
+}
+
 // Module scope so the React Compiler does not analyse the shared-value write
 // (mutating a hook argument inside a render-created closure is rejected).
 function buildScaleMirror(scaleValue: SharedValue<number> | undefined) {
@@ -369,7 +404,7 @@ function applyContentSize(
  * content follows the fingers freely and the release either commits the
  * dismiss (shrink + fade, then notify) or springs back to rest.
  */
-function buildPinchConfig(
+export function buildPinchConfig(
 	sv: SharedValues,
 	notifyZoomChange: (zoom: number) => void,
 	hasPinchDismiss: boolean,
@@ -409,6 +444,7 @@ function buildPinchConfig(
 			cancelAnimation(sv.translateX)
 			cancelAnimation(sv.translateY)
 
+			sv.translateHeld.value = 0
 			sv.savedScale.value = sv.scale.value
 			sv.savedTranslateX.value = sv.translateX.value
 			sv.savedTranslateY.value = sv.translateY.value
@@ -452,6 +488,7 @@ function buildPinchConfig(
 			sv.translateX.value = next.translateX
 			sv.translateY.value = next.translateY
 			sv.scale.value = next.scale
+			sv.targetScale.value = next.scale
 		},
 		onDeactivate: e => {
 			"worklet"
@@ -497,6 +534,8 @@ function buildPinchConfig(
 			// underdamped, three-independent-spring version was the snap-back.
 			const target = computePinchSettleTarget(sv)
 
+			sv.targetScale.value = target.scale
+
 			if (target.scale !== sv.scale.value) {
 				sv.scale.value = withSpring(target.scale, SPRING_SETTLE)
 			}
@@ -523,7 +562,7 @@ function buildPinchConfig(
 	}
 }
 
-function buildPanConfig(sv: SharedValues): PanGestureConfig {
+export function buildPanConfig(sv: SharedValues): PanGestureConfig {
 	return {
 		manualActivation: true,
 		maxPointers: 1,
@@ -538,27 +577,18 @@ function buildPanConfig(sv: SharedValues): PanGestureConfig {
 			}
 
 			// Catch a decaying/settling image under the finger (iOS behavior:
-			// touching a moving scroll view stops it immediately).
-			if (sv.scale.value > MIN_ZOOM) {
+			// touching a moving scroll view stops it immediately). A zoom-out runs on:
+			// its scale spring is not stopped, so the translation has to reach 0 with it.
+			if (sv.targetScale.value > MIN_ZOOM) {
 				cancelAnimation(sv.translateX)
 				cancelAnimation(sv.translateY)
+
+				sv.translateHeld.value = 1
 			}
 		},
 		onTouchesMove: e => {
 			"worklet"
 
-			// Zoomed in → this single finger pans the image: activate (also blocks
-			// the pager). maxPointers 1 makes a second finger FAIL this pan, handing
-			// the stream to the pinch — that is the pan→pinch transition.
-			if (sv.scale.value > MIN_ZOOM && sv.dismissCommitted.value === 0) {
-				GestureStateManager.activate(e.handlerTag)
-
-				return
-			}
-
-			// At rest a definite drag must FAIL so the FlashList pager and the
-			// gallery swipe-down dismiss (both wait on this via UIKit failure
-			// arbitration) can take over. Slop keeps it alive through landing jitter.
 			const touch = e.allTouches[0]
 
 			if (!touch) {
@@ -567,21 +597,40 @@ function buildPanConfig(sv: SharedValues): PanGestureConfig {
 
 			const dx = touch.x - sv.panTouchStartX.value
 			const dy = touch.y - sv.panTouchStartY.value
+			const distanceSquared = dx * dx + dy * dy
 
-			if (dx * dx + dy * dy > PAN_FAIL_SLOP_SQUARED) {
+			// Zoomed in → this single finger pans the image: activate (also blocks
+			// the pager). maxPointers 1 makes a second finger FAIL this pan, handing
+			// the stream to the pinch — that is the pan→pinch transition. Activating
+			// cancels the taps, so jitter inside the slop leaves the pan undecided.
+			if (sv.targetScale.value > MIN_ZOOM && sv.dismissCommitted.value === 0) {
+				if (distanceSquared > PAN_ACTIVATE_SLOP_SQUARED) {
+					GestureStateManager.activate(e.handlerTag)
+				}
+
+				return
+			}
+
+			// At rest (or zooming out to it) a definite drag must FAIL so the FlashList
+			// pager and the gallery swipe-down dismiss (both wait on this via UIKit
+			// failure arbitration) can take over. Slop keeps it alive through landing
+			// jitter.
+			if (distanceSquared > PAN_FAIL_SLOP_SQUARED) {
 				GestureStateManager.fail(e.handlerTag)
 			}
 		},
-		onActivate: () => {
+		onActivate: e => {
 			"worklet"
 
-			sv.savedTranslateX.value = sv.translateX.value
-			sv.savedTranslateY.value = sv.translateY.value
+			// Android restarts the translation on activation; iOS keeps counting from the
+			// touch-down, which would land the slop as a jump on the first update.
+			sv.savedTranslateX.value = sv.translateX.value - e.translationX
+			sv.savedTranslateY.value = sv.translateY.value - e.translationY
 		},
 		onUpdate: e => {
 			"worklet"
 
-			if (sv.scale.value <= MIN_ZOOM || sv.dismissCommitted.value === 1) {
+			if (sv.scale.value <= MIN_ZOOM || sv.targetScale.value <= MIN_ZOOM || sv.dismissCommitted.value === 1) {
 				return
 			}
 
@@ -593,11 +642,13 @@ function buildPanConfig(sv: SharedValues): PanGestureConfig {
 		onDeactivate: e => {
 			"worklet"
 
-			if (e.canceled || sv.scale.value <= MIN_ZOOM || sv.dismissCommitted.value === 1) {
+			if (e.canceled || sv.dismissCommitted.value === 1) {
 				return
 			}
 
-			const bounds = panBoundsFor(sv, sv.scale.value)
+			sv.translateHeld.value = 0
+
+			const bounds = panBoundsFor(sv, sv.targetScale.value)
 
 			// In-bounds → momentum decay that ARRESTS at the edge (no rubber-band
 			// bounce). Released past the edge → a gentle critically-damped spring
@@ -609,14 +660,42 @@ function buildPanConfig(sv: SharedValues): PanGestureConfig {
 				relX.type === "decay" ? withDecay({ velocity: relX.velocity, clamp: relX.clamp }) : withSpring(relX.to, SPRING_SETTLE)
 			sv.translateY.value =
 				relY.type === "decay" ? withDecay({ velocity: relY.velocity, clamp: relY.clamp }) : withSpring(relY.to, SPRING_SETTLE)
+		},
+		onFinalize: () => {
+			"worklet"
+
+			// Also runs for a touch that never became a pan (a tap, or a failed or
+			// canceled one), whose touch-down may have stopped a spring midway.
+			if (sv.translateHeld.value === 0) {
+				return
+			}
+
+			sv.translateHeld.value = 0
+
+			if (sv.pinchActive.value === 1 || sv.dismissCommitted.value === 1) {
+				return
+			}
+
+			const bounds = panBoundsFor(sv, sv.targetScale.value)
+			const settledX = planStrandedAxis(sv.translateX.value, bounds.x)
+			const settledY = planStrandedAxis(sv.translateY.value, bounds.y)
+
+			if (settledX !== null) {
+				sv.translateX.value = withSpring(settledX, SPRING_SETTLE)
+			}
+
+			if (settledY !== null) {
+				sv.translateY.value = withSpring(settledY, SPRING_SETTLE)
+			}
 		}
 	}
 }
 
-function buildDoubleTapConfig(sv: SharedValues, notifyZoomChange: (zoom: number) => void): TapGestureConfig {
+export function buildDoubleTapConfig(sv: SharedValues, notifyZoomChange: (zoom: number) => void): TapGestureConfig {
 	return {
 		numberOfTaps: 2,
 		maxDelay: 300,
+		maxDistance: DOUBLE_TAP_MAX_DISTANCE,
 		onDeactivate: e => {
 			"worklet"
 
@@ -624,7 +703,11 @@ function buildDoubleTapConfig(sv: SharedValues, notifyZoomChange: (zoom: number)
 				return
 			}
 
+			// The pan can finalize after this: the springs below own the translation now.
+			sv.translateHeld.value = 0
+
 			if (sv.scale.value > MIN_ZOOM) {
+				sv.targetScale.value = MIN_ZOOM
 				sv.scale.value = withSpring(MIN_ZOOM, SPRING_TOGGLE)
 				sv.translateX.value = withSpring(0, SPRING_TOGGLE)
 				sv.translateY.value = withSpring(0, SPRING_TOGGLE)
@@ -641,6 +724,7 @@ function buildDoubleTapConfig(sv: SharedValues, notifyZoomChange: (zoom: number)
 			const targetTx = clampNumber((e.x - centerX) * (1 - targetScale), -bounds.x, bounds.x)
 			const targetTy = clampNumber((e.y - centerY) * (1 - targetScale), -bounds.y, bounds.y)
 
+			sv.targetScale.value = targetScale
 			sv.scale.value = withSpring(targetScale, SPRING_TOGGLE)
 			sv.translateX.value = withSpring(targetTx, SPRING_TOGGLE)
 			sv.translateY.value = withSpring(targetTy, SPRING_TOGGLE)
@@ -650,10 +734,11 @@ function buildDoubleTapConfig(sv: SharedValues, notifyZoomChange: (zoom: number)
 	}
 }
 
-function buildSingleTapConfig(enabled: boolean, doubleTapGesture: TapGesture, notifySingleTap: () => void): TapGestureConfig {
+export function buildSingleTapConfig(enabled: boolean, doubleTapGesture: TapGesture, notifySingleTap: () => void): TapGestureConfig {
 	return {
 		enabled,
 		numberOfTaps: 1,
+		maxDistance: SINGLE_TAP_MAX_DISTANCE,
 		requireToFail: doubleTapGesture,
 		onDeactivate: () => {
 			"worklet"
@@ -695,6 +780,7 @@ const ZoomableView = ({
 	contentSize
 }: ZoomableViewProps) => {
 	const scale = useSharedValue<number>(1)
+	const targetScale = useSharedValue<number>(1)
 	const translateX = useSharedValue<number>(0)
 	const translateY = useSharedValue<number>(0)
 	const opacity = useSharedValue<number>(1)
@@ -704,6 +790,7 @@ const ZoomableView = ({
 	const pinchBaseScale = useSharedValue<number>(1)
 	const panTouchStartX = useSharedValue<number>(0)
 	const panTouchStartY = useSharedValue<number>(0)
+	const translateHeld = useSharedValue<number>(0)
 	const pinchActive = useSharedValue<number>(0)
 	const pinchAnchored = useSharedValue<number>(0)
 	const dismissCommitted = useSharedValue<number>(0)
@@ -718,7 +805,17 @@ const ZoomableView = ({
 		applyContainerLayout(containerWidth, containerHeight, e)
 	}
 
+	const reportedZoomRef = useRef<number>(MIN_ZOOM)
+	const unmountedRef = useRef<boolean>(false)
+
 	const notifyZoomChange = (zoom: number) => {
+		// The unmount cancels an active pinch, whose report arrives after releaseZoom.
+		if (unmountedRef.current) {
+			return
+		}
+
+		reportedZoomRef.current = zoom
+
 		onZoomChange?.(zoom)
 	}
 
@@ -731,6 +828,11 @@ const ZoomableView = ({
 	}
 
 	const notifyPinchActive = (active: boolean) => {
+		// Too late after the unmount: the owner re-aligns its pager with the layout of this view's last render.
+		if (unmountedRef.current) {
+			return
+		}
+
 		onPinchActiveChange?.(active)
 	}
 
@@ -742,8 +844,34 @@ const ZoomableView = ({
 	// every path (gesture frames, springs, decay) — single source of truth.
 	useAnimatedReaction(() => scale.value, buildScaleMirror(scaleValue), [scaleValue])
 
+	const releaseZoom = useEffectEvent(() => {
+		releaseSharedScale(scale, dismissCommitted, scaleValue)
+
+		if (reportedZoomRef.current <= MIN_ZOOM) {
+			return
+		}
+
+		reportedZoomRef.current = MIN_ZOOM
+
+		onZoomChange?.(MIN_ZOOM)
+	})
+
+	// The owner locks paging and rotation on a reported zoom and shares scaleValue between
+	// pages, so a view unmounted while zoomed takes its zoom back. Below the mirror, whose
+	// cleanup has to run first.
+	useEffect(() => {
+		unmountedRef.current = false
+
+		return () => {
+			unmountedRef.current = true
+
+			releaseZoom()
+		}
+	}, [])
+
 	const sv: SharedValues = {
 		scale,
+		targetScale,
 		translateX,
 		translateY,
 		opacity,
@@ -753,6 +881,7 @@ const ZoomableView = ({
 		pinchBaseScale,
 		panTouchStartX,
 		panTouchStartY,
+		translateHeld,
 		pinchActive,
 		pinchAnchored,
 		dismissCommitted,
