@@ -2,25 +2,43 @@ import { useState, useEffect, useRef, useId } from "react"
 import { Platform, AppState, type ViewStyle } from "react-native"
 import { VideoView } from "expo-video"
 import { useEvent } from "expo"
+import { setIsAudioActiveAsync } from "expo-audio"
 import { activateKeepAwakeAsync, deactivateKeepAwake } from "expo-keep-awake"
 import useDrivePreviewStore from "@/stores/useDrivePreview.store"
 import { useShallow } from "zustand/shallow"
 import { useSafeAreaInsets } from "react-native-safe-area-context"
 import View from "@/components/ui/view"
 import PreviewLoadingOverlay from "@/components/drivePreview/previewLoadingOverlay"
+import PreviewLoadFailedNotice from "@/components/drivePreview/previewLoadFailedNotice"
 import galleryVideoPlayers from "@/components/drivePreview/galleryVideoPlayers"
 import useGalleryDimensions from "@/components/drivePreview/useGalleryDimensions"
 import usePipStore from "@/stores/usePip.store"
+import useHttpStore from "@/stores/useHttp.store"
+import audio from "@/features/audio/audio"
 import { useSecureStore } from "@/lib/secureStore"
 import { PIP_ENABLED_SECURE_STORE_KEY, DEFAULT_PIP_ENABLED } from "@/constants"
 import { ensureHttpProviderHealthy } from "@/components/http"
 import logger from "@/lib/logger"
 import { type VerdictFile } from "@/lib/previewType"
 
+// Just past the 100 ms after which expo-audio's pause() deactivates the audio session (iOS).
+const SESSION_DEACTIVATION_DELAY_MS = 150
+
+// iOS: pauses the queue and resolves once the audio session both players share is active again. expo-audio
+// deactivates it after a pause without knowing of expo-video, which would stop a running video. Its
+// activation waits on the same serial queue, so it always lands after that deactivation.
+async function pauseQueueAndReclaimSession(): Promise<void> {
+	audio.pause()
+
+	await new Promise<void>(resolve => setTimeout(resolve, SESSION_DEACTIVATION_DELAY_MS))
+	await setIsAudioActiveAsync(true)
+}
+
 const PreviewVideo = ({ cacheKey, fileUrl, file }: { cacheKey: string; fileUrl: string; file?: VerdictFile }) => {
 	const dimensions = useGalleryDimensions()
 	const headerHeight = useDrivePreviewStore(useShallow(state => state.headerHeight))
 	const insets = useSafeAreaInsets()
+	const getFileUrl = useHttpStore(state => state.getFileUrl)
 	const [pipEnabled] = useSecureStore<boolean>(PIP_ENABLED_SECURE_STORE_KEY, DEFAULT_PIP_ENABLED)
 	// Set when the Android PiP-permission-denied guard paused the player, so a late PiP-start can
 	// undo exactly that pause (and only that pause — never a user-initiated one).
@@ -113,26 +131,50 @@ const PreviewVideo = ({ cacheKey, fileUrl, file }: { cacheKey: string; fileUrl: 
 		}
 	}, [cacheKey])
 
+	// A restarted provider issues new URLs and answers 404 for the old ones. Runs per URL and per provider
+	// (getFileUrl changes with every start), and on mount for a retained player paged back to.
+	useEffect(() => {
+		if (getFileUrl === null) {
+			return
+		}
+
+		galleryVideoPlayers
+			.refreshSource({
+				key: cacheKey,
+				fileUrl
+			})
+			.catch(e => logger.warn("drivePreview", "video source refresh failed", { cacheKey, error: e }))
+	}, [cacheKey, fileUrl, getFileUrl])
+
 	// Backgrounded-PiP resume recovery: iOS can suspend the
 	// process while the video is PAUSED in PiP, killing the localhost provider's socket. When the
-	// user taps play in the PiP window, probe the provider and restart it on the same port if dead;
-	// a range-request failure can leave the player item terminally failed, so heal that too — the
-	// URL is unchanged (pinned port), only the item state needs the reload.
+	// user taps play in the PiP window, probe the provider and restart it if dead: the restart
+	// re-resolves fileUrl, and the effect above moves the player to it.
 	useEffect(() => {
 		if (!isPlaying || AppState.currentState === "active" || usePipStore.getState().activeKey !== cacheKey) {
 			return
 		}
 
-		ensureHttpProviderHealthy()
-			.then(() => {
-				if (player.status === "error") {
-					return player.replaceAsync(fileUrl)
-				}
+		ensureHttpProviderHealthy().catch(e => logger.warn("drivePreview", "PiP provider recovery failed", { cacheKey, error: e }))
+	}, [isPlaying, cacheKey])
 
-				return
-			})
-			.catch(e => logger.warn("drivePreview", "PiP provider recovery failed", { cacheKey, error: e }))
-	}, [isPlaying, cacheKey, fileUrl, player])
+	// A playing video silences the music queue, as an audio preview does: iOS mixes two players of one app.
+	// Android pauses the queue through audio focus; pausing it here also stops a track still loading.
+	useEffect(() => {
+		if (!isPlaying || !audio.getIntendPlaying()) {
+			return
+		}
+
+		if (Platform.OS !== "ios") {
+			audio.pause()
+
+			return
+		}
+
+		galleryVideoPlayers
+			.holdWhile(cacheKey, pauseQueueAndReclaimSession())
+			.catch(e => logger.warn("drivePreview", "taking over the audio session failed", { cacheKey, error: e }))
+	}, [isPlaying, cacheKey])
 
 	// Android PiP-permission-denied guard: with auto-enter flagged, expo-video elects
 	// this player as the PiP candidate and never auto-pauses it — if the OS then refuses the PiP
@@ -190,6 +232,14 @@ const PreviewVideo = ({ cacheKey, fileUrl, file }: { cacheKey: string; fileUrl: 
 
 	if (status === "readyToPlay" && !hasLoadedOnce) {
 		setHasLoadedOnce(true)
+	}
+
+	const retry = () => {
+		setHasLoadedOnce(false)
+
+		galleryVideoPlayers
+			.reload(cacheKey, ensureHttpProviderHealthy())
+			.catch(e => logger.warn("drivePreview", "video retry failed", { cacheKey, error: e }))
 	}
 
 	// In-place immersive landscape: the gallery hides its header + the system bars when a
@@ -256,7 +306,14 @@ const PreviewVideo = ({ cacheKey, fileUrl, file }: { cacheKey: string; fileUrl: 
 					usePipStore.getState().setActiveKey(prev => (prev === cacheKey ? null : prev))
 				}}
 			/>
-			{status === "error" || !hasLoadedOnce ? <PreviewLoadingOverlay status={status === "error" ? "error" : "loading"} /> : null}
+			{status === "error" ? (
+				<PreviewLoadFailedNotice
+					className="absolute inset-0 bg-transparent"
+					onRetry={retry}
+				/>
+			) : !hasLoadedOnce ? (
+				<PreviewLoadingOverlay status="loading" />
+			) : null}
 		</View>
 	)
 }

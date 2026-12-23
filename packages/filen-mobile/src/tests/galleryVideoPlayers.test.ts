@@ -1,4 +1,4 @@
-import { vi, describe, it, expect, beforeEach } from "vitest"
+import { vi, describe, it, expect, beforeEach, afterEach } from "vitest"
 
 // ─── Module boundary mocks ───────────────────────────────────────────────────
 
@@ -10,7 +10,9 @@ vi.mock("expo-video", () => ({
 			loop: true,
 			staysActiveInBackground: true,
 			status: "readyToPlay",
+			currentTime: 0,
 			listeners,
+			replaceAsync: vi.fn(async () => {}),
 			play: vi.fn(),
 			pause: vi.fn(),
 			release: vi.fn(),
@@ -31,6 +33,8 @@ type MockPlayer = {
 	listeners: Map<string, (payload: unknown) => void>
 	addListener: ReturnType<typeof vi.fn>
 	status: string
+	currentTime: number
+	replaceAsync: ReturnType<typeof vi.fn>
 	loop: boolean
 	staysActiveInBackground: boolean
 	play: ReturnType<typeof vi.fn>
@@ -263,5 +267,225 @@ describe("galleryVideoPlayers", () => {
 		})
 
 		expect(() => manager.releaseAll()).not.toThrow()
+	})
+})
+
+const OLD_URL = "http://127.0.0.1:18199/file?token=old"
+const NEW_URL = "http://127.0.0.1:18199/file?token=new"
+
+describe("galleryVideoPlayers — source refresh", () => {
+	let manager: GalleryVideoPlayers
+	// The tokens the running provider knows; null = nothing listens.
+	let liveUrls: string[] | null
+	const fetchMock = vi.fn(async (url: string) => {
+		if (liveUrls === null) {
+			throw new TypeError("Network request failed")
+		}
+
+		return { ok: liveUrls.includes(url) }
+	})
+
+	function acquire(fileUrl: string): MockPlayer {
+		return manager.acquire({ key: "a", fileUrl }) as unknown as MockPlayer
+	}
+
+	beforeEach(() => {
+		vi.clearAllMocks()
+		vi.stubGlobal("fetch", fetchMock)
+
+		liveUrls = [NEW_URL]
+		manager = new GalleryVideoPlayers()
+	})
+
+	afterEach(() => {
+		vi.unstubAllGlobals()
+	})
+
+	it("moves a stalled player off a dead provider URL and restores its position", async () => {
+		const player = acquire(OLD_URL)
+
+		// A dead token stalls the player: no error, not playing.
+		player.status = "loading"
+		player.currentTime = 42
+		player.replaceAsync.mockImplementation(async () => {
+			player.currentTime = 0
+		})
+		player.play.mockClear()
+
+		await manager.refreshSource({ key: "a", fileUrl: NEW_URL })
+
+		expect(player.replaceAsync).toHaveBeenCalledTimes(1)
+		expect(player.replaceAsync).toHaveBeenCalledWith(NEW_URL)
+		expect(player.currentTime).toBe(42)
+		// Playing or paused carries over natively; a paused video must not start.
+		expect(player.play).not.toHaveBeenCalled()
+		expect(player.pause).not.toHaveBeenCalled()
+		expect(acquire(NEW_URL)).toBe(player)
+	})
+
+	it("does nothing for the URL the player holds, without a probe", async () => {
+		const player = acquire(OLD_URL)
+
+		await manager.refreshSource({ key: "a", fileUrl: OLD_URL })
+
+		expect(fetchMock).not.toHaveBeenCalled()
+		expect(player.replaceAsync).not.toHaveBeenCalled()
+
+		await manager.refreshSource({ key: "a", fileUrl: NEW_URL })
+		await manager.refreshSource({ key: "a", fileUrl: NEW_URL })
+
+		expect(player.replaceAsync).toHaveBeenCalledTimes(1)
+	})
+
+	it("keeps a provider URL that still works", async () => {
+		liveUrls = [OLD_URL, NEW_URL]
+
+		const player = acquire(OLD_URL)
+
+		await manager.refreshSource({ key: "a", fileUrl: "file:///offline/a.mp4" })
+
+		expect(fetchMock).toHaveBeenCalledWith(OLD_URL, expect.objectContaining({ method: "HEAD" }))
+		expect(player.replaceAsync).not.toHaveBeenCalled()
+	})
+
+	it("moves off a dead provider URL to a local copy", async () => {
+		liveUrls = null
+
+		const player = acquire(OLD_URL)
+
+		await manager.refreshSource({ key: "a", fileUrl: "file:///offline/a.mp4" })
+
+		expect(player.replaceAsync).toHaveBeenCalledWith("file:///offline/a.mp4")
+	})
+
+	it.each(["file:///cache/a.mp4", "https://example.com/a.mp4", "http://localhost/a.mp4"])("never replaces the source %s", async url => {
+		const player = acquire(url)
+
+		await manager.refreshSource({ key: "a", fileUrl: NEW_URL })
+
+		expect(fetchMock).not.toHaveBeenCalled()
+		expect(player.replaceAsync).not.toHaveBeenCalled()
+	})
+
+	it("leaves a player released while the URL was probed alone", async () => {
+		const player = acquire(OLD_URL)
+		const refresh = manager.refreshSource({ key: "a", fileUrl: NEW_URL })
+
+		manager.releaseAll()
+
+		await refresh
+
+		expect(player.replaceAsync).not.toHaveBeenCalled()
+	})
+
+	it("loads only the newest URL when a second one arrives during the probe", async () => {
+		const player = acquire(OLD_URL)
+
+		await Promise.all([
+			manager.refreshSource({ key: "a", fileUrl: "http://127.0.0.1:18199/file?token=between" }),
+			manager.refreshSource({ key: "a", fileUrl: NEW_URL })
+		])
+
+		expect(player.replaceAsync.mock.calls).toEqual([[NEW_URL]])
+	})
+
+	it("carries the position through a swap that is itself superseded before it loaded", async () => {
+		const between = "http://127.0.0.1:18199/file?token=between"
+		const player = acquire(OLD_URL)
+		let finishFirst: () => void = () => {}
+
+		player.currentTime = 42
+		player.replaceAsync.mockImplementation(url => {
+			player.currentTime = 0
+			player.status = "loading"
+
+			return url === between ? new Promise<void>(resolve => (finishFirst = resolve)) : Promise.resolve()
+		})
+
+		const first = manager.refreshSource({ key: "a", fileUrl: between })
+
+		await vi.waitFor(() => expect(player.replaceAsync).toHaveBeenCalledWith(between))
+		await manager.refreshSource({ key: "a", fileUrl: NEW_URL })
+
+		expect(player.currentTime).toBe(42)
+
+		player.currentTime = 50
+		finishFirst()
+
+		await first
+
+		expect(player.currentTime).toBe(50)
+	})
+
+	it("keeps a loaded player at the start when it was rewound after an earlier swap", async () => {
+		const player = acquire("http://127.0.0.1:18199/file?token=older")
+
+		player.currentTime = 42
+
+		await manager.refreshSource({ key: "a", fileUrl: OLD_URL })
+
+		player.currentTime = 0
+
+		await manager.refreshSource({ key: "a", fileUrl: NEW_URL })
+
+		expect(player.replaceAsync).toHaveBeenCalledTimes(2)
+		expect(player.currentTime).toBe(0)
+	})
+
+	it("reload plays the current source again from where it failed", async () => {
+		const player = acquire(NEW_URL)
+
+		player.status = "error"
+		player.currentTime = 7
+		player.replaceAsync.mockImplementation(async () => {
+			player.currentTime = 0
+		})
+		player.play.mockClear()
+
+		await manager.reload("a", Promise.resolve())
+
+		expect(player.play).toHaveBeenCalledTimes(1)
+		expect(player.replaceAsync).toHaveBeenCalledWith(NEW_URL)
+		expect(player.currentTime).toBe(7)
+	})
+})
+
+describe("galleryVideoPlayers — holdWhile", () => {
+	let manager: GalleryVideoPlayers
+	let player: MockPlayer
+	let finish: () => void
+	let hold: Promise<void>
+
+	beforeEach(() => {
+		vi.clearAllMocks()
+
+		manager = new GalleryVideoPlayers()
+		player = manager.acquire({ key: "a", fileUrl: NEW_URL }) as unknown as MockPlayer
+		player.play.mockClear()
+
+		hold = manager.holdWhile("a", new Promise<void>(resolve => (finish = resolve)))
+	})
+
+	it("pauses the player and plays it on once the work is done", async () => {
+		expect(player.pause).toHaveBeenCalledTimes(1)
+		expect(player.play).not.toHaveBeenCalled()
+
+		finish()
+
+		await hold
+
+		expect(player.play).toHaveBeenCalledTimes(1)
+	})
+
+	it.each([
+		["the pager settled on another page", () => manager.pauseAllExcept("b")],
+		["the gallery closed", () => manager.releaseAll()]
+	])("does not play when %s meanwhile", async (_, leave) => {
+		leave()
+		finish()
+
+		await hold
+
+		expect(player.play).not.toHaveBeenCalled()
 	})
 })

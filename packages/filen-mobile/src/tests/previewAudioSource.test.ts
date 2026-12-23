@@ -2,14 +2,32 @@
 
 import { vi, describe, it, expect, beforeEach } from "vitest"
 import { createElement } from "react"
-import { render, cleanup } from "@testing-library/react"
+import { render, cleanup, act } from "@testing-library/react"
 
-const { mockUseAudioMetadataQuery, mockUseFileUrlQuery, mockUseAudioPlayer, onlineHolder } = vi.hoisted(() => ({
-	mockUseAudioMetadataQuery: vi.fn(),
-	mockUseFileUrlQuery: vi.fn(),
-	mockUseAudioPlayer: vi.fn(() => ({})),
-	onlineHolder: { online: true }
-}))
+type PlayerStatus = { isLoaded: boolean; error: string | null }
+
+const { mockUseAudioMetadataQuery, mockUseFileUrlQuery, mockUseAudioPlayer, mockPlayer, statusListeners, statusHolder, onlineHolder } =
+	vi.hoisted(() => {
+		const listeners = new Set<(status: PlayerStatus) => void>()
+		const player = {
+			currentStatus: { playbackState: "ready" },
+			addListener: (_event: string, listener: (status: PlayerStatus) => void) => {
+				listeners.add(listener)
+
+				return { remove: () => listeners.delete(listener) }
+			}
+		}
+
+		return {
+			mockUseAudioMetadataQuery: vi.fn(),
+			mockUseFileUrlQuery: vi.fn(),
+			mockUseAudioPlayer: vi.fn(() => player),
+			mockPlayer: player,
+			statusListeners: listeners,
+			statusHolder: { status: {} as Record<string, unknown> },
+			onlineHolder: { online: true }
+		}
+	})
 
 // Any stub component renders its children; enough for the real PreviewAudio tree to mount.
 async function passthrough(testId?: string) {
@@ -27,11 +45,19 @@ vi.mock("react-native", async () => {
 		ActivityIndicator: await passthrough("spinner")
 	}
 })
+vi.mock("@/lib/logger", async () => await import("@/tests/mocks/logger"))
 vi.mock("react-i18next", async () => await import("@/tests/mocks/reactI18next"))
 vi.mock("@/components/ui/view", async () => ({ default: await passthrough() }))
 vi.mock("@/components/ui/animated", async () => ({ AnimatedView: await passthrough() }))
 vi.mock("@/components/ui/text", async () => ({ default: await passthrough() }))
-vi.mock("@/components/ui/pressables", async () => ({ PressableScale: await passthrough() }))
+vi.mock("@/components/ui/pressables", async () => {
+	const { createElement: h } = await import("react")
+
+	return {
+		PressableScale: (props: { children?: unknown; accessibilityRole?: string; accessibilityLabel?: string }) =>
+			h("div", { role: props.accessibilityRole, "aria-label": props.accessibilityLabel }, props.children as never)
+	}
+})
 vi.mock("@/components/ui/image", async () => ({ ImageBackground: await passthrough(), Image: await passthrough() }))
 vi.mock("@expo/vector-icons/Ionicons", async () => ({ default: await passthrough() }))
 vi.mock("uniwind", () => ({ useResolveClassNames: () => ({ color: "#fff" }) }))
@@ -51,7 +77,7 @@ vi.mock("react-native-reanimated", () => ({
 vi.mock("react-native-worklets", () => ({ scheduleOnRN: vi.fn() }))
 vi.mock("expo-audio", () => ({
 	useAudioPlayer: mockUseAudioPlayer,
-	useAudioPlayerStatus: () => ({ isLoaded: true, isBuffering: false, playing: false, currentTime: 0, duration: 10 })
+	useAudioPlayerStatus: () => statusHolder.status
 }))
 vi.mock("@/features/audio/audio", () => ({ default: { setAudioMode: vi.fn(), pause: vi.fn() } }))
 vi.mock("@/features/audio/queries/useAudioMetadata.query", () => ({ default: mockUseAudioMetadataQuery }))
@@ -83,6 +109,8 @@ function renderAudio() {
 beforeEach(() => {
 	cleanup()
 	onlineHolder.online = true
+	mockPlayer.currentStatus.playbackState = "ready"
+	statusHolder.status = { isLoaded: true, isBuffering: false, playing: false, currentTime: 0, duration: 10 }
 	mockUseAudioPlayer.mockClear()
 	mockUseAudioMetadataQuery.mockReset()
 	mockUseFileUrlQuery.mockReset()
@@ -135,5 +163,78 @@ describe("PreviewAudio — playback source", () => {
 
 		expect(getByTestId("offline-notice")).toBeTruthy()
 		expect(mockUseAudioPlayer).not.toHaveBeenCalled()
+	})
+})
+
+describe("PreviewAudio — labels", () => {
+	it.each([
+		[{ title: "Interview, part 2", artist: null }, "unknown_artist", "Interview, part 2"],
+		[{ title: null, artist: "Jane Doe" }, "Jane Doe", "song"],
+		[{ title: "Interview", artist: "Jane Doe" }, "Jane Doe", "Interview"],
+		// Records written by older versions hold empty strings.
+		[{ title: "", artist: "" }, "unknown_artist", "song"],
+		[null, "unknown_artist", "song"]
+	])("resolves the artist and the title of %o separately", (metadata, artist, title) => {
+		mockUseAudioMetadataQuery.mockReturnValue({ status: "success", fetchStatus: "idle", data: metadata })
+
+		const { container } = renderAudio()
+
+		expect(container.textContent).toContain(`${artist}${title}0:00`)
+	})
+
+	it("names the play button after what it does", () => {
+		mockUseAudioMetadataQuery.mockReturnValue({ status: "success", fetchStatus: "idle", data: null })
+
+		const { getByRole, rerender } = renderAudio()
+
+		expect(getByRole("button").getAttribute("aria-label")).toBe("play")
+
+		statusHolder.status = { ...statusHolder.status, playing: true }
+		rerender(createElement(PreviewAudio, { item: { ...(item as object) } as never }))
+
+		expect(getByRole("button").getAttribute("aria-label")).toBe("pause")
+	})
+})
+
+describe("PreviewAudio — playback failure", () => {
+	function emit(...statuses: PlayerStatus[]) {
+		act(() => {
+			for (const status of statuses) {
+				for (const listener of statusListeners) {
+					listener(status)
+				}
+			}
+		})
+	}
+
+	beforeEach(() => {
+		statusHolder.status = { isLoaded: false, isBuffering: false, playing: false, currentTime: 0, duration: 0 }
+		mockUseAudioMetadataQuery.mockReturnValue({ status: "success", fetchStatus: "idle", data: null })
+	})
+
+	it("replaces the spinner with the failure message although the next status clears the error", () => {
+		const { queryByTestId, container } = renderAudio()
+
+		expect(queryByTestId("spinner")).not.toBeNull()
+
+		emit({ isLoaded: false, error: "Source error" }, { isLoaded: false, error: null })
+
+		expect(queryByTestId("spinner")).toBeNull()
+		expect(container.textContent).toBe("preview_load_failed")
+	})
+
+	it("returns to the player once it reports a loaded source", () => {
+		const { container } = renderAudio()
+
+		emit({ isLoaded: false, error: "Source error" })
+		emit({ isLoaded: true, error: null })
+
+		expect(container.textContent).not.toContain("preview_load_failed")
+	})
+
+	it("shows the failure of a player that failed before the listener was attached", () => {
+		mockPlayer.currentStatus.playbackState = "idle"
+
+		expect(renderAudio().container.textContent).toBe("preview_load_failed")
 	})
 })

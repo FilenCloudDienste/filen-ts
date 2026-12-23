@@ -11,6 +11,7 @@ import { queryClient } from "@/queries/client"
 import { BASE_QUERY_KEY as FILE_URL_QUERY_KEY } from "@/queries/useFileUrl.query"
 import logger from "@/lib/logger"
 import { HTTP_PROVIDER_PRIMARY_PORT } from "@/constants"
+import { probeHttpProvider } from "@/lib/httpProviderUrl"
 
 const mutex = new Semaphore(1)
 
@@ -23,10 +24,10 @@ const mutex = new Semaphore(1)
 // consequence: on Android a non-PiP background tears the provider down at the next resume).
 export const PROVIDER_GRACE_DESTROY_MS = 2500
 
-// First-bind candidate ladder vs same-port priority: provider URLs are stateless
-// bearer capabilities that embed the port, and player sources are initial-only — so once a port is
-// bound for this session, restarts must retry the SAME port (never walk the ladder) or every live
-// player URL breaks. The ladder only handles an external squatter on the session's FIRST bind.
+// First-bind candidate ladder vs same-port priority: once a port is bound for this session, restarts
+// retry the SAME port and never walk the ladder, which only handles an external squatter on the
+// session's FIRST bind. The port alone keeps no URL alive: tokens live in the provider instance, so a
+// restart kills every URL issued before it, and the invalidated useFileUrlQuery hands out new ones.
 const FIRST_BIND_LADDER: (number | undefined)[] = [
 	HTTP_PROVIDER_PRIMARY_PORT,
 	HTTP_PROVIDER_PRIMARY_PORT + 1,
@@ -53,7 +54,8 @@ function sleep(ms: number): Promise<void> {
 
 // Mutex must be held. Publishes port + getFileUrl on success and re-resolves mounted
 // useFileUrlQuerys (defense-in-depth: previews that resolved during the boot window pick up the
-// live URL; pairs with the readiness-wait in useFileUrl.query.ts).
+// live URL; pairs with the readiness-wait in useFileUrl.query.ts). After a restart this is what
+// replaces the dead URLs: session video players swap to the new one (galleryVideoPlayers.refreshSource).
 async function startProviderLocked(sdkClient: JsClientInterface): Promise<void> {
 	if (httpHandle) {
 		return
@@ -62,8 +64,7 @@ async function startProviderLocked(sdkClient: JsClientInterface): Promise<void> 
 	let handle: HttpProviderHandle | null = null
 
 	if (sessionPort !== null) {
-		// Same-port priority: retry the session port until the deadline. Falling to another
-		// candidate mid-session would break every previously-issued player URL.
+		// Same-port priority: retry the session port until the deadline.
 		const deadline = Date.now() + SAME_PORT_RETRY_DEADLINE_MS
 		let lastError: unknown = null
 
@@ -178,8 +179,6 @@ function scheduleGraceDestroy(): void {
 	}, PROVIDER_GRACE_DESTROY_MS)
 }
 
-const PROBE_TIMEOUT_MS = 2000
-
 // Coalesces overlapping health checks: two concurrent callers must not both observe "dead" and
 // serially destroy+restart (the second would kill a freshly-healthy provider).
 let healthCheckInFlight: Promise<void> | null = null
@@ -187,10 +186,9 @@ let healthCheckInFlight: Promise<void> | null = null
 // Probe + recover the provider during a backgrounded PiP session. iOS may suspend the
 // process while the video is PAUSED in PiP, killing the listening socket; when the user resumes,
 // the player's range requests would fail against a dead port. Any HTTP response (even the 400 the
-// Rust handler returns for a bogus descriptor) proves liveness; connection refusal means dead —
-// restart on the SAME session port so previously-issued player URLs keep working. The probe is
-// timeout-bounded: a half-open socket right after an iOS resume could otherwise hang the fetch
-// forever and silently kill the heal chain for the session.
+// Rust handler returns for a request without a token) proves liveness; connection refusal means dead —
+// restart. The new instance knows none of the old tokens: the URL query re-resolves, and players take
+// the new URL from it.
 export async function ensureHttpProviderHealthy(): Promise<void> {
 	if (healthCheckInFlight) {
 		return healthCheckInFlight
@@ -203,19 +201,8 @@ export async function ensureHttpProviderHealthy(): Promise<void> {
 
 		const port = useHttpStore.getState().port
 
-		if (port !== null) {
-			const abortController = new AbortController()
-			const probeTimeout = setTimeout(() => abortController.abort(), PROBE_TIMEOUT_MS)
-
-			try {
-				await fetch(`http://127.0.0.1:${port}/file?file=x`, { signal: abortController.signal })
-
-				return
-			} catch {
-				// Connection refused/reset/timed out — the provider is gone; fall through to restart.
-			} finally {
-				clearTimeout(probeTimeout)
-			}
+		if (port !== null && (await probeHttpProvider(`http://127.0.0.1:${port}/file?file=x`, "GET")) !== null) {
+			return
 		}
 
 		const sdkClient = currentSdkClient

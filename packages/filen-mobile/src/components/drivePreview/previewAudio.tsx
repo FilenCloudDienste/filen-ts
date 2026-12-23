@@ -1,4 +1,4 @@
-import { Fragment, useState } from "react"
+import { useLayoutEffect, useState } from "react"
 import { useTranslation } from "react-i18next"
 import View from "@/components/ui/view"
 import { AnimatedView } from "@/components/ui/animated"
@@ -12,7 +12,7 @@ import { galleryItemFileSource } from "@/components/drivePreview/galleryRenderNa
 import useIsOnline from "@/hooks/useIsOnline"
 import UnavailableOfflineNotice from "@/components/drivePreview/unavailableOfflineNotice"
 import PreviewLoadFailedNotice from "@/components/drivePreview/previewLoadFailedNotice"
-import { PreviewSpinner } from "@/components/drivePreview/previewStatus"
+import { PreviewMessage, PreviewSpinner } from "@/components/drivePreview/previewStatus"
 import { isUnavailableOffline } from "@/components/drivePreview/previewAvailability"
 import { ImageBackground, Image } from "@/components/ui/image"
 import { useResolveClassNames } from "@/hooks/useResolveClassNames"
@@ -24,9 +24,10 @@ import { Paths } from "expo-file-system"
 import { type Metadata } from "@/features/audio/audioCache"
 import { type GalleryItemTagged, galleryItemKey } from "@/components/drivePreview/gallery"
 import { driveItemDisplayName } from "@/lib/decryption"
-import { useAudioPlayer, useAudioPlayerStatus } from "expo-audio"
+import { type AudioPlayer, useAudioPlayer, useAudioPlayerStatus } from "expo-audio"
 import audio from "@/features/audio/audio"
 import useEffectOnce from "@/hooks/useEffectOnce"
+import logger from "@/lib/logger"
 import { formatSecondsToMediaClock } from "@filen/shared"
 
 export const FONT_TABULAR_NUMS: TextStyle = {
@@ -300,6 +301,40 @@ export const AudioSlider = ({
 	)
 }
 
+// Whether the player could not load its source. Latched from the events: Android follows the error with a
+// status without one in the same batch, so a render may never see it. A layout effect subscribes in the task
+// that created the player, before its first event can be delivered; an Android player that failed even earlier
+// is idle.
+function usePlayerFailed(player: AudioPlayer): boolean {
+	const [failedPlayer, setFailedPlayer] = useState<AudioPlayer | null>(null)
+
+	useLayoutEffect(() => {
+		const onFailed = (error: string | null) => {
+			setFailedPlayer(player)
+
+			logger.warn("drivePreview", "audio preview failed to play", { error })
+		}
+
+		const subscription = player.addListener("playbackStatusUpdate", status => {
+			if (status.isLoaded) {
+				setFailedPlayer(null)
+			} else if (status.error) {
+				onFailed(status.error)
+			}
+		})
+
+		if (player.currentStatus.playbackState === "idle") {
+			onFailed(null)
+		}
+
+		return () => {
+			subscription.remove()
+		}
+	}, [player])
+
+	return failedPlayer === player
+}
+
 const PreviewAudioInner = ({ item, metadata, fileUrl }: { item: GalleryItemTagged; metadata: Metadata; fileUrl: string }) => {
 	const { t } = useTranslation()
 	const dimensions = useWindowDimensions()
@@ -309,6 +344,7 @@ const PreviewAudioInner = ({ item, metadata, fileUrl }: { item: GalleryItemTagge
 		crossOrigin: "anonymous"
 	})
 	const status = useAudioPlayerStatus(player)
+	const failed = usePlayerFailed(player)
 
 	const isLoadingOrBuffering = status.isBuffering || !status.isLoaded
 	const isLandscape = dimensions.width > dimensions.height
@@ -317,6 +353,17 @@ const PreviewAudioInner = ({ item, metadata, fileUrl }: { item: GalleryItemTagge
 		audio.setAudioMode()
 		audio.pause()
 	})
+
+	if (failed) {
+		return (
+			<PreviewMessage
+				icon="warning-outline"
+				text={t("preview_load_failed")}
+				onBlack={true}
+				className="bg-transparent"
+			/>
+		)
+	}
 
 	const cover = (
 		<Picture
@@ -328,41 +375,20 @@ const PreviewAudioInner = ({ item, metadata, fileUrl }: { item: GalleryItemTagge
 
 	const titleBlock = (
 		<View className={`flex-col bg-transparent w-full px-4 items-center gap-1 ${isLandscape ? "" : "mt-6"}`}>
-			{metadata?.title && metadata?.artist ? (
-				<Fragment>
-					<Text
-						className="font-bold text-white"
-						numberOfLines={1}
-						ellipsizeMode="middle"
-					>
-						{metadata.artist}
-					</Text>
-					<Text
-						className="text-white"
-						numberOfLines={1}
-						ellipsizeMode="middle"
-					>
-						{metadata.title}
-					</Text>
-				</Fragment>
-			) : (
-				<Fragment>
-					<Text
-						className="font-bold text-white"
-						numberOfLines={1}
-						ellipsizeMode="middle"
-					>
-						{t("unknown_artist")}
-					</Text>
-					<Text
-						className="text-white"
-						numberOfLines={1}
-						ellipsizeMode="middle"
-					>
-						{Paths.parse(item.type === "drive" ? driveItemDisplayName(item.data) : item.data.name).name}
-					</Text>
-				</Fragment>
-			)}
+			<Text
+				className="font-bold text-white"
+				numberOfLines={1}
+				ellipsizeMode="middle"
+			>
+				{metadata?.artist || t("unknown_artist")}
+			</Text>
+			<Text
+				className="text-white"
+				numberOfLines={1}
+				ellipsizeMode="middle"
+			>
+				{metadata?.title || Paths.parse(item.type === "drive" ? driveItemDisplayName(item.data) : item.data.name).name}
+			</Text>
 		</View>
 	)
 
@@ -383,6 +409,8 @@ const PreviewAudioInner = ({ item, metadata, fileUrl }: { item: GalleryItemTagge
 					player.play()
 				}
 			}}
+			accessibilityRole="button"
+			accessibilityLabel={status.playing ? t("pause") : t("play")}
 		>
 			{isLoadingOrBuffering ? (
 				<ActivityIndicator

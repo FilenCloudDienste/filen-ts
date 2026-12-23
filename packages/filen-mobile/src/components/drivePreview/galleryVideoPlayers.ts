@@ -2,6 +2,7 @@ import { createVideoPlayer, type VideoPlayer } from "expo-video"
 import { AppState, Platform } from "react-native"
 import usePipStore from "@/stores/usePip.store"
 import events from "@/lib/events"
+import { isHttpProviderUrl, isHttpProviderUrlLive } from "@/lib/httpProviderUrl"
 import { recordPlayerVerdict } from "@/lib/playerVerdict"
 import { type VerdictFile } from "@/lib/previewType"
 
@@ -33,6 +34,18 @@ function stopAndRelease(player: VideoPlayer): void {
 // many pages back lose their position and start over.
 export const MAX_GALLERY_VIDEO_PLAYERS = 3
 
+type SessionPlayer = {
+	player: VideoPlayer
+	// What the player was last told to play.
+	url: string
+	// The URL the newest refreshSource() asked for: an older one still probing gives way to it.
+	requestedUrl: string
+	// Position of the last source swap. A swapped or failed source reports 0 until it has loaded.
+	resumeAt: number
+	// The hold in charge of resuming the player, if any (see holdWhile).
+	hold: symbol | null
+}
+
 /**
  * Video players owned by the gallery SESSION instead of the video cells.
  *
@@ -42,14 +55,15 @@ export const MAX_GALLERY_VIDEO_PLAYERS = 3
  * VideoView continues playback seamlessly instead — and paging back to a
  * video resumes it from where it was left, scoped to the gallery session.
  *
- * Like useVideoPlayer, the source is initial-only: a later fileUrl for the
- * same item does not re-resolve into the existing player.
+ * acquire() runs during render and never touches the source of an existing
+ * player. A provider URL dies with its provider (every start issues new tokens),
+ * so refreshSource() moves the player to the URL that replaced it.
  *
  * `file` (a drive file) gets the verdict the player's load leaves (playerVerdict.ts): the next open of an
  * `.mp4` holding audio alone uses the audio player, while this session keeps the page it opened with.
  */
 export class GalleryVideoPlayers {
-	private players = new Map<string, VideoPlayer>()
+	private players = new Map<string, SessionPlayer>()
 
 	public acquire({ key, fileUrl, file }: { key: string; fileUrl: string; file?: VerdictFile }): VideoPlayer {
 		const existing = this.players.get(key)
@@ -60,7 +74,7 @@ export class GalleryVideoPlayers {
 			this.players.delete(key)
 			this.players.set(key, existing)
 
-			return existing
+			return existing.player
 		}
 
 		if (this.players.size >= MAX_GALLERY_VIDEO_PLAYERS) {
@@ -83,7 +97,7 @@ export class GalleryVideoPlayers {
 				this.players.delete(oldestKey)
 
 				if (oldest) {
-					stopAndRelease(oldest)
+					stopAndRelease(oldest.player)
 				}
 			}
 		}
@@ -106,9 +120,103 @@ export class GalleryVideoPlayers {
 
 		player.play()
 
-		this.players.set(key, player)
+		this.players.set(key, {
+			player,
+			url: fileUrl,
+			requestedUrl: fileUrl,
+			resumeAt: 0,
+			hold: null
+		})
 
 		return player
+	}
+
+	// Moves the player to `fileUrl` when the provider URL it holds is dead. A player on a dead URL stalls
+	// without an error (range requests get 404), so its status says nothing. Local files, external links and
+	// URLs that still work keep their source.
+	public async refreshSource({ key, fileUrl }: { key: string; fileUrl: string }): Promise<void> {
+		const entry = this.players.get(key)
+
+		if (!entry) {
+			return
+		}
+
+		entry.requestedUrl = fileUrl
+
+		if (entry.url === fileUrl || !isHttpProviderUrl(entry.url) || (await isHttpProviderUrlLive(entry.url))) {
+			return
+		}
+
+		// Released, asked for another URL or already swapped while the probe ran.
+		if (this.players.get(key) !== entry || entry.requestedUrl !== fileUrl || entry.url === fileUrl) {
+			return
+		}
+
+		await this.load(key, entry, fileUrl)
+	}
+
+	// Loads the current source again once `ready` settles and plays it from where it failed. play() comes
+	// first: the pause of a pager that leaves meanwhile then holds.
+	public async reload(key: string, ready: Promise<unknown>): Promise<void> {
+		const entry = this.players.get(key)
+
+		if (!entry) {
+			return
+		}
+
+		entry.player.play()
+
+		await ready
+
+		if (this.players.get(key) === entry) {
+			await this.load(key, entry, entry.url)
+		}
+	}
+
+	// Whether the player plays or is paused carries over to the new source natively (AVPlayer keeps its rate,
+	// ExoPlayer its playWhenReady), also for a stalled player, whose `playing` is false. The position does not.
+	private async load(key: string, entry: SessionPlayer, url: string): Promise<void> {
+		const { currentTime, status } = entry.player
+		// At 0 a loaded player was rewound, any other has not reached its position yet.
+		const resumeAt = currentTime > 0 || status === "readyToPlay" ? currentTime : entry.resumeAt
+
+		entry.url = url
+		entry.resumeAt = resumeAt
+
+		await entry.player.replaceAsync(url)
+
+		if (resumeAt > 0 && entry.url === url && this.players.get(key) === entry) {
+			entry.player.currentTime = resumeAt
+		}
+	}
+
+	// Pauses the player until `work` settles, then plays it on, unless the pager left it, it was released or
+	// the app went to the background meanwhile.
+	public async holdWhile(key: string, work: Promise<unknown>): Promise<void> {
+		const entry = this.players.get(key)
+
+		if (!entry) {
+			await work
+
+			return
+		}
+
+		const hold = Symbol()
+
+		entry.hold = hold
+		entry.player.pause()
+
+		try {
+			await work
+		} finally {
+			if (this.players.get(key) === entry && entry.hold === hold) {
+				entry.hold = null
+
+				if (AppState.currentState === "active" || usePipStore.getState().activeKey === key) {
+					entry.player.play()
+				}
+			}
+		}
 	}
 
 	// The pager settled on a different item — stop everything that is no longer
@@ -119,13 +227,15 @@ export class GalleryVideoPlayers {
 	public pauseAllExcept(key: string | null): void {
 		const pipActiveKey = usePipStore.getState().activeKey
 
-		for (const [playerKey, player] of this.players) {
+		for (const [playerKey, entry] of this.players) {
 			if (playerKey === key || playerKey === pipActiveKey) {
 				continue
 			}
 
+			entry.hold = null
+
 			try {
-				player.pause()
+				entry.player.pause()
 			} catch {
 				// released natively already — nothing to pause
 			}
@@ -133,7 +243,7 @@ export class GalleryVideoPlayers {
 	}
 
 	public releaseAll(): void {
-		for (const player of this.players.values()) {
+		for (const { player } of this.players.values()) {
 			stopAndRelease(player)
 		}
 
