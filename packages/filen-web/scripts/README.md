@@ -110,7 +110,9 @@ git), or the app offers the stub languages.
 `mode=delta` (the default) runs the shared single-job workflow and opens or updates the rolling PR
 `i18n: update web translations`. While that PR is open, every run starts from its catalogs, snapshot, manifest and
 resume records instead of main's (main's snapshot only advances when the PR merges), so each English change is
-translated once and the PR accumulates them. A failed run still updates the PR with the batches it got. A push run
+translated once and the PR accumulates them. `merge-i18n-state.ts` first carries over what main gained since the PR was
+built, key by key: a translation corrected on main replaces the PR's when both come from the same English, and a
+translation of newer English in the PR stays. A failed run still updates the PR with the batches it got. A push run
 passes `--max-keys` (repository variable `I18N_PUSH_MAX_KEYS`, default 2700; `0` stops every push run from spending);
 past it the job fails without a request, and a dispatch with `mode=delta` (no limit) translates the backlog. Either PR is opened by the workflow's `GITHUB_TOKEN`, so it does not trigger
 downstream CI; merging it by hand runs the full CI on `main`.

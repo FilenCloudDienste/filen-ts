@@ -7,6 +7,7 @@ import {
 	coveredKeyCount,
 	coversEveryLanguage,
 	englishSource,
+	keysToRemove,
 	keysToTranslate,
 	LANGUAGE_NAMES,
 	markupSet,
@@ -175,6 +176,75 @@ describe("keysToTranslate resuming a DELTA run", () => {
 
 	it("requests the whole delta without a record", () => {
 		expect(keysToTranslate({ source, full: false, delta, existing: translated, lang: "de", sources: null })).toEqual(EN)
+	})
+})
+
+describe("keysToTranslate after English went back to the snapshot", () => {
+	const source = englishSource(EN)
+	const delta = computeDelta(EN, EN)
+	const existing = {
+		cancel: "Отмена",
+		files_one: "{{count}} файл",
+		files_few: "{{count}} файла",
+		files_many: "{{count}} файлов",
+		files_other: "{{count}} файла",
+		link: "<link>{{name}}</link>"
+	}
+
+	function plan(sources: Record<string, string> | null): Record<string, string> {
+		return keysToTranslate({ source, full: false, delta, existing, lang: "ru", sources })
+	}
+
+	it("requests a key whose record holds other English", () => {
+		expect(plan({ cancel: sourceHash("Abort"), link: sourceHash(EN.link) })).toEqual({ cancel: EN.cancel })
+	})
+
+	it("requests nothing for a matching or missing record", () => {
+		expect(plan({ cancel: sourceHash(EN.cancel), files_few: sourceHash(EN.files_other) })).toEqual({})
+		expect(plan({})).toEqual({})
+		expect(plan(null)).toEqual({})
+	})
+
+	it("requests a plural group whole when the record of one form is stale", () => {
+		expect(plan({ files_few: sourceHash("{{count}} items"), files_one: sourceHash(EN.files_one) })).toEqual({
+			files_one: EN.files_one,
+			files_few: EN.files_other,
+			files_many: EN.files_other,
+			files_other: EN.files_other
+		})
+	})
+
+	it("requests nothing more once the new translation is recorded", () => {
+		const sources = { cancel: sourceHash("Abort"), files_other: sourceHash("{{count}} items") }
+		const planned = plan(sources)
+
+		recordSources(sources, planned, planned)
+		expect(plan(sources)).toEqual({})
+	})
+})
+
+describe("keysToRemove", () => {
+	const source = englishSource(EN)
+	const existing = { cancel: "a", files_few: "b", added: "c", unknown: "d" }
+
+	it("removes in delta mode what left English since the snapshot or since a stopped run translated it", () => {
+		expect(
+			keysToRemove({
+				source,
+				full: false,
+				delta: { upsert: {}, removed: ["gone"] },
+				existing,
+				sources: { cancel: "x", files_few: "x", added: "x" }
+			})
+		).toEqual(["gone", "added"])
+	})
+
+	it("removes in full mode whatever English does not have", () => {
+		expect(keysToRemove({ source, full: true, delta: { upsert: {}, removed: [] }, existing, sources: { old: "x" } })).toEqual([
+			"added",
+			"unknown",
+			"old"
+		])
 	})
 })
 

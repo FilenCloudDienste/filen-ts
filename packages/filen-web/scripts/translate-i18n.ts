@@ -34,6 +34,7 @@ import {
 	englishSource,
 	KEY_LIMIT_EXIT_CODE,
 	keyLimitIssue,
+	keysToRemove,
 	keysToTranslate,
 	LANGUAGE_NAMES,
 	parseCliArgs,
@@ -41,7 +42,6 @@ import {
 	recordSources,
 	sortRecord,
 	SOURCES_DIR_NAME,
-	staleKeys,
 	translateBatch,
 	translateDryRun,
 	translateSubset,
@@ -411,18 +411,20 @@ async function main(): Promise<number> {
 	// write serves all of them. A checkpoint after every unit; a failure also writes the batches it already got.
 	try {
 		translation: for (const ns of NAMESPACES) {
-			// DELTA removes what left English since the snapshot; FULL whatever English no longer has.
-			const namespaceSource = args.full ? englishSource(EN_CATALOG[ns]) : null
+			const namespaceSource = englishSource(EN_CATALOG[ns])
 
 			for (const [lang, catalog] of catalogs) {
-				const record = records.get(lang)?.[ns]
-				const removed = namespaceSource === null ? delta[ns].removed : staleKeys(namespaceSource, catalog[ns])
+				const record = records.get(lang)?.[ns] ?? {}
+				const removed = keysToRemove({
+					source: namespaceSource,
+					full: args.full,
+					delta: delta[ns],
+					existing: catalog[ns],
+					sources: record
+				})
 
 				applyRemovals(catalog[ns], removed)
-
-				if (record !== undefined) {
-					applyRemovals(record, namespaceSource === null ? removed : staleKeys(namespaceSource, record))
-				}
+				applyRemovals(record, removed)
 
 				if (removed.length > 0) {
 					dirty.add(lang)

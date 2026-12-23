@@ -43,6 +43,7 @@ import {
 	englishSource as toEnglishSource,
 	KEY_LIMIT_EXIT_CODE,
 	keyLimitIssue,
+	keysToRemove,
 	keysToTranslate,
 	LANGUAGE_NAMES,
 	parseCliArgs,
@@ -50,7 +51,6 @@ import {
 	recordSources,
 	sortRecord,
 	SOURCES_DIR_NAME,
-	staleKeys,
 	translateBatch,
 	translateDryRun,
 	translateSubset,
@@ -218,9 +218,10 @@ async function main(): Promise<number> {
 			...existing
 		}
 
-		// DELTA removes what left English since the snapshot; FULL whatever English no longer has.
-		applyRemovals(merged, args.full ? staleKeys(EN_SOURCE, merged) : delta.removed)
-		applyRemovals(record, args.full ? staleKeys(EN_SOURCE, record) : delta.removed)
+		const removed = keysToRemove({ source: EN_SOURCE, full: args.full, delta, existing, sources: record })
+
+		applyRemovals(merged, removed)
+		applyRemovals(record, removed)
 
 		const subsetKeyCount = Object.keys(subset).length
 		let finished = true

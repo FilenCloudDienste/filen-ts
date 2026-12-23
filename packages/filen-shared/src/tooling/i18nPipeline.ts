@@ -8,8 +8,8 @@
  */
 
 import { createHash } from "node:crypto"
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
-import { dirname } from "node:path"
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import { dirname, join } from "node:path"
 import { type } from "arktype"
 
 export type Catalog = Record<string, string>
@@ -842,12 +842,13 @@ export function pluralGroupSources(source: EnglishSource, base: string, lang: st
 
 /**
  * The English keys (key → source text) a language needs translated. FULL = the whole catalog with plural groups
- * expanded to the language's CLDR set. DELTA = changed English keys + non-plural keys missing from the target + the
- * plural categories missing from the target. A changed English plural retranslates its whole group (the wording
- * shifted); a merely incomplete group only fills the missing categories, so reviewed `_one` / `_other` forms are never
- * clobbered. Both modes leave out what `sources` shows was already translated from the current English (the key is in
- * the target and its recorded hash matches; a plural group is skipped only when every form is), so a run that stopped
- * before the snapshot advanced never pays for the same key twice.
+ * expanded to the language's CLDR set. DELTA = changed English keys + keys whose record in `sources` names other English
+ * than the current one (translated by a stopped run, then changed back to what the snapshot holds) + non-plural keys
+ * missing from the target + the plural categories missing from the target. A changed English plural or a stale record of
+ * one form retranslates the whole group (the wording shifted); a merely incomplete group only fills the missing
+ * categories, so reviewed `_one` / `_other` forms are never clobbered. Both modes leave out what `sources` shows was
+ * already translated from the current English (the key is in the target and its recorded hash matches; a plural group is
+ * skipped only when every form is), so a run that stopped before the snapshot advanced never pays for the same key twice.
  */
 export function keysToTranslate({
 	source,
@@ -868,6 +869,9 @@ export function keysToTranslate({
 	const { catalog } = source
 	const result: Catalog = {}
 	const done = (key: string, text: string): boolean => sources !== null && key in existing && sources[key] === sourceHash(text)
+	// Not the inverse of done: without a record the snapshot vouches for the key.
+	const stale = (key: string, text: string): boolean =>
+		key in existing && sources?.[key] !== undefined && sources[key] !== sourceHash(text)
 
 	if (full) {
 		const fullGroups = new Set<string>()
@@ -911,23 +915,23 @@ export function keysToTranslate({
 		}
 	}
 
-	// Non-plural English keys missing from the target (a new stub or a failed earlier run).
+	// Non-plural English keys missing from the target (a new stub or a failed earlier run) or translated from other English.
 	for (const [key, value] of Object.entries(catalog)) {
 		if (pluralBaseOf(source, key) !== null) {
 			continue
 		}
 
-		if (!(key in existing)) {
+		if (!(key in existing) || stale(key, value)) {
 			result[key] = value
 		}
 	}
 
-	// Plural groups: the whole group when its English wording changed, otherwise only the CLDR categories the target
-	// lacks (this is what supplies `_few` / `_many`).
+	// Plural groups: the whole group when its English wording changed or a form comes from other English, otherwise only
+	// the CLDR categories the target lacks (this is what supplies `_few` / `_many`).
 	for (const base of source.pluralBases.keys()) {
 		const group = pluralGroupSources(source, base, lang)
 
-		if (changedGroups.has(base)) {
+		if (changedGroups.has(base) || Object.entries(group).some(([key, value]) => stale(key, value))) {
 			if (Object.entries(group).some(([key, value]) => !done(key, value))) {
 				Object.assign(result, group)
 			}
@@ -947,11 +951,32 @@ export function keysToTranslate({
 
 /**
  * The keys of a target catalog (or resume record) that no English key produces: neither an English key nor a form of
- * an English plural group. FULL has no snapshot diff to find removals with, so a resumed run drops these itself;
- * otherwise a key deleted from English while the run was paused would ship in the catalog.
+ * an English plural group. The part of keysToRemove no snapshot diff finds: without it, a key deleted from English
+ * while a run was paused would ship in the catalog.
  */
 export function staleKeys(source: EnglishSource, target: Catalog): string[] {
 	return Object.keys(target).filter(key => !(key in source.catalog) && pluralBaseOf(source, key) === null)
+}
+
+/**
+ * The keys a run deletes from a target catalog and its resume record: what left English since the snapshot (DELTA) or
+ * whatever English does not have (FULL). In both modes also what only the record still names: a key added to English,
+ * translated by a stopped run and deleted again is in neither the snapshot nor English.
+ */
+export function keysToRemove({
+	source,
+	full,
+	delta,
+	existing,
+	sources
+}: {
+	source: EnglishSource
+	full: boolean
+	delta: Delta
+	existing: Catalog
+	sources: SourceRecord
+}): string[] {
+	return [...new Set([...(full ? staleKeys(source, existing) : delta.removed), ...staleKeys(source, sources)])]
 }
 
 /** The number of `english` keys a target catalog holds; the share of the English catalog it covers. */
@@ -965,6 +990,229 @@ export function coveredKeyCount(english: Catalog, target: Catalog): number {
 	}
 
 	return count
+}
+
+// --- Continuing from an open PR --------------------------------------------
+//
+// While a translation PR is open, the next run continues from the PR's files instead of main's. What main gained since
+// the PR was built (a corrected translation, a bulk run done elsewhere) is carried over key by key first; a textual merge
+// would conflict on adjacent JSON lines.
+
+/** The pipeline's files of one commit, for one flat catalog: the English snapshot, and catalog and record per language. */
+export type LocaleState = {
+	snapshot: Catalog
+	catalogs: Readonly<Record<string, Catalog>>
+	sources: Readonly<Record<string, SourceRecord>>
+}
+
+function pickKeys(record: Catalog, keys: readonly string[]): Catalog {
+	const out: Catalog = {}
+
+	for (const key of keys) {
+		const value = record[key]
+
+		if (value !== undefined) {
+			out[key] = value
+		}
+	}
+
+	return out
+}
+
+function sameRecord(a: Catalog, b: Catalog): boolean {
+	const keys = Object.keys(a)
+
+	return keys.length === Object.keys(b).length && keys.every(key => a[key] === b[key])
+}
+
+/**
+ * Merges what changed on main since `base` (the commit the PR was built on) into the PR's state. Decided per language
+ * and key, a plural group being one unit. Both sides know the English their value was translated from (the resume record,
+ * else the snapshot):
+ * - the same English on both sides: main's value when main changed or deleted it, else the PR's;
+ * - different English: main's value when it covers the current English, else the PR's. A correction of a translation of
+ *   older English never replaces the translation of newer English.
+ * The snapshot takes main's entry where that is the current English, else the PR's; a value from other English than its
+ * snapshot entry gets a resume record, so the next run sees it. A key the PR's stopped run is done with stays recorded
+ * when main's value from the same English replaces its own. Keys no longer in English are left out.
+ */
+export function mergeLocaleState({
+	source,
+	base,
+	main,
+	pr
+}: {
+	source: EnglishSource
+	base: LocaleState
+	main: LocaleState
+	pr: LocaleState
+}): LocaleState {
+	const snapshot: Catalog = {}
+	const catalogs: Record<string, Catalog> = {}
+	const sources: Record<string, SourceRecord> = {}
+	const units: { plural: string | null; keys: readonly string[] }[] = [...source.pluralBases.keys()].map(plural => ({
+		plural,
+		keys: PLURAL_SUFFIXES.map(suffix => `${plural}_${suffix}`)
+	}))
+
+	for (const key of Object.keys(source.catalog)) {
+		if (pluralBaseOf(source, key) === null) {
+			units.push({ plural: null, keys: [key] })
+		}
+	}
+
+	// A language main dropped since the base stays dropped.
+	for (const lang of Object.keys({ ...pr.catalogs, ...main.catalogs })) {
+		if (lang in main.catalogs || !(lang in base.catalogs)) {
+			catalogs[lang] = {}
+		}
+	}
+
+	for (const { plural, keys } of units) {
+		const mainCovers = sameRecord(pickKeys(main.snapshot, keys), pickKeys(source.catalog, keys))
+		const english = pickKeys(mainCovers ? main.snapshot : pr.snapshot, keys)
+
+		Object.assign(snapshot, english)
+
+		for (const [lang, catalog] of Object.entries(catalogs)) {
+			const record = (sources[lang] ??= {})
+			const hashes = (texts: Catalog): SourceRecord => {
+				const forms = plural === null ? pickKeys(texts, keys) : pluralGroupSources({ ...source, catalog: texts }, plural, lang)
+				const origin: SourceRecord = {}
+
+				recordSources(origin, forms, forms)
+
+				return origin
+			}
+			const originOf = (side: LocaleState): SourceRecord => ({
+				...hashes(side.snapshot),
+				...pickKeys(side.sources[lang] ?? {}, keys)
+			})
+			const mainOrigin = originOf(main)
+			const prOrigin = originOf(pr)
+			const mainValues = pickKeys(main.catalogs[lang] ?? {}, keys)
+			const takeMain = sameRecord(mainOrigin, prOrigin)
+				? !sameRecord(mainValues, pickKeys(base.catalogs[lang] ?? {}, keys))
+				: sameRecord(mainOrigin, hashes(source.catalog))
+			const values = takeMain ? mainValues : pickKeys(pr.catalogs[lang] ?? {}, keys)
+			const origin = takeMain ? mainOrigin : prOrigin
+			const recorded = (takeMain ? main : pr).sources[lang] ?? {}
+			const expected = hashes(english)
+
+			Object.assign(catalog, values)
+
+			for (const key of Object.keys(values)) {
+				const hash = origin[key]
+
+				// The PR's record also vouches for main's value from the same English: a resumed full run is done with that key.
+				if (hash !== undefined && (key in recorded || pr.sources[lang]?.[key] === hash || hash !== expected[key])) {
+					record[key] = hash
+				}
+			}
+		}
+	}
+
+	return { snapshot, catalogs, sources }
+}
+
+type NestedCatalog = Record<string, Catalog>
+
+// `namespace/key`: the plural suffix stays at the end, so a flattened catalog merges like a flat one.
+function flattenCatalog(nested: NestedCatalog): Catalog {
+	const flat: Catalog = {}
+
+	for (const [ns, catalog] of Object.entries(nested)) {
+		for (const [key, value] of Object.entries(catalog)) {
+			flat[`${ns}/${key}`] = value
+		}
+	}
+
+	return flat
+}
+
+function unflattenCatalog(flat: Catalog, namespaces: readonly string[]): NestedCatalog {
+	const nested: NestedCatalog = Object.fromEntries(namespaces.map(ns => [ns, {}]))
+
+	for (const [path, value] of Object.entries(flat)) {
+		const separator = path.indexOf("/")
+		const catalog = nested[path.slice(0, separator)]
+
+		if (catalog !== undefined) {
+			catalog[path.slice(separator + 1)] = value
+		}
+	}
+
+	return nested
+}
+
+const SNAPSHOT_FILE_NAME = ".en-snapshot.json"
+
+/**
+ * mergeLocaleState over three locales directories; the result replaces the PR's files in `prDir`. `english` is the
+ * current source: a flat catalog, or one per namespace for catalogs nested by namespace. False, with nothing written,
+ * when a side has no snapshot to compare by. The web manifest is left to the pipeline.
+ */
+export function mergeLocaleFiles({
+	english,
+	baseDir,
+	mainDir,
+	prDir
+}: {
+	english: Catalog | Readonly<NestedCatalog>
+	baseDir: string
+	mainDir: string
+	prDir: string
+}): boolean {
+	const nested = Object.values(english).some(value => typeof value === "object")
+	const flatten = (record: Record<string, unknown>): Catalog => (nested ? flattenCatalog(record as NestedCatalog) : (record as Catalog))
+	const readState = (dir: string): LocaleState | null => {
+		const snapshot = readJsonObject(join(dir, SNAPSHOT_FILE_NAME), "The English snapshot")
+
+		if (snapshot === null) {
+			return null
+		}
+
+		const files = readdirSync(dir).filter(name => name.endsWith(".json") && !name.startsWith("."))
+		const readAll = (from: string): Record<string, Catalog> =>
+			Object.fromEntries(
+				files.map(name => [name.slice(0, -".json".length), flatten(readJsonObject(join(from, name), join(from, name)) ?? {})])
+			)
+
+		return { snapshot: flatten(snapshot), catalogs: readAll(dir), sources: readAll(join(dir, SOURCES_DIR_NAME)) }
+	}
+	const base = readState(baseDir)
+	const main = readState(mainDir)
+	const pr = readState(prDir)
+
+	if (base === null || main === null || pr === null) {
+		return false
+	}
+
+	const merged = mergeLocaleState({ source: englishSource(flatten(english)), base, main, pr })
+	const write = (path: string, catalog: Catalog): void => {
+		const sorted = sortRecord(catalog)
+
+		writeJsonFile(path, nested ? unflattenCatalog(sorted, Object.keys(english)) : sorted)
+	}
+
+	for (const lang of Object.keys(pr.catalogs)) {
+		rmSync(join(prDir, `${lang}.json`))
+	}
+
+	rmSync(join(prDir, SOURCES_DIR_NAME), { recursive: true, force: true })
+	write(join(prDir, SNAPSHOT_FILE_NAME), merged.snapshot)
+
+	for (const [lang, catalog] of Object.entries(merged.catalogs)) {
+		const sources = merged.sources[lang] ?? {}
+
+		write(join(prDir, `${lang}.json`), catalog)
+
+		if (Object.keys(sources).length > 0) {
+			write(join(prDir, SOURCES_DIR_NAME, `${lang}.json`), sources)
+		}
+	}
+
+	return true
 }
 
 // --- Model call ------------------------------------------------------------

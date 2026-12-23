@@ -65,23 +65,29 @@ jobs:
       # this run continues from, not main's: main's snapshot only advances when that PR merges, so a delta
       # against it would pay again for every English change the PR already translated. The PR step below
       # rebuilds the branch from main plus this working tree, so the PR keeps every earlier translation.
-      # Without an open PR (merged, closed, or none yet) main's own files are the state.
+      # What main itself gained since the PR was built (a corrected translation) is then merged in key by
+      # key, or the PR would revert it. Without an open PR (merged, closed, or none yet) main's own files
+      # are the state.
       - name: Continue from the open translation PR
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           BRANCH: ${{ inputs.branch }}
           BASE: ${{ github.ref_name }}
+          PACKAGE_DIR: ${{ inputs.package-dir }}
           LOCALES_DIR: ${{ inputs.package-dir }}/src/locales
         run: |
-          pr=$(gh pr list --head "$BRANCH" --base "$BASE" --state open --json number --jq '.[0].number // empty')
+          open=$(gh pr list --head "$BRANCH" --base "$BASE" --state open --limit 1 --json number,commits \
+            --jq '.[0] // empty | "\(.number) \(.commits | length)"')
+          read -r pr commits <<< "$open"
 
           if [ -z "$pr" ]; then
             echo "No open PR from $BRANCH into $BASE: continuing from $BASE's files."
             exit 0
           fi
 
-          git fetch --no-tags --depth=1 origin "$BRANCH"
+          # One commit on top of main, plus any pushed to the PR by hand; the commit below them is the base.
+          git fetch --no-tags --depth="$((commits + 1))" origin "$BRANCH"
 
           # The pipeline's outputs only (the English source stays the pushed commit's). Removed first, so a
           # file the PR deleted (the resume records) is not kept from main. The pathspec's `*` also matches
@@ -91,6 +97,23 @@ jobs:
           git checkout FETCH_HEAD -- "$LOCALES_DIR/*.json"
           git reset -q
           echo "Continuing from PR #$pr ($BRANCH)."
+
+          if ! base=$(git rev-parse --quiet --verify "FETCH_HEAD~$commits^{commit}"); then
+            echo "::warning title=i18n::The commit PR #$pr was built on is unavailable: translations changed on $BASE since are not merged into it."
+            exit 0
+          fi
+
+          state="$RUNNER_TEMP/i18n-state"
+
+          for side in "base $base" "main HEAD"; do
+            read -r name commit <<< "$side"
+            mkdir -p "$state/$name"
+            git archive --output="$state/$name.tar" "$commit" "$LOCALES_DIR"
+            tar -xf "$state/$name.tar" -C "$state/$name"
+          done
+
+          cd "$PACKAGE_DIR"
+          pnpm exec tsx scripts/merge-i18n-state.ts "$state/base/$LOCALES_DIR" "$state/main/$LOCALES_DIR"
 
       - name: Run translation pipeline
         id: translate
