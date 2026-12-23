@@ -83,12 +83,15 @@ describe("React Compiler coverage of the drive hot path", () => {
 
 	// A component the compiler skips runs unmemoized: every row menu rebuilds its native config on each render, and the
 	// text editor reconfigures CodeMirror on every keystroke.
-	it.each(["components/ui/menu.tsx", "components/textEditor/dom.tsx"])("compiles every component in %s", file => {
-		const { events } = compileWithReactCompiler(file)
+	it.each(["components/ui/menu.tsx", "components/ui/pressables.tsx", "components/textEditor/dom.tsx"])(
+		"compiles every component in %s",
+		file => {
+			const { events } = compileWithReactCompiler(file)
 
-		expect(compilerFailures(events)).toEqual([])
-		expect(events.some(event => event.kind === "CompileSuccess")).toBe(true)
-	})
+			expect(compilerFailures(events)).toEqual([])
+			expect(events.some(event => event.kind === "CompileSuccess")).toBe(true)
+		}
+	)
 })
 
 // The compiled Header, rendered through one memo cache the way React keeps it across renders. Its title, create menu
@@ -296,6 +299,7 @@ describe("the compiled Menu", () => {
 		const caches: unknown[][] = []
 		let cursor = 0
 		const connectivity = { online: true }
+		const menuOpenedRef = { current: false }
 		const modules: Record<string, unknown> = {
 			"react/compiler-runtime": {
 				c: (size: number) => (caches[cursor++] ??= new Array<unknown>(size).fill(memoSentinel))
@@ -303,6 +307,7 @@ describe("the compiled Menu", () => {
 			"react/jsx-runtime": {
 				jsx: (type: unknown, props: Record<string, unknown>): Element => ({ type, props })
 			},
+			react: { useRef: () => menuOpenedRef },
 			uniwind: { withUniwind: (component: unknown) => component },
 			"@/hooks/useResolveClassNames": { useResolveClassNames: () => ({}) },
 			"react-native": { Platform: { OS: "ios" } },

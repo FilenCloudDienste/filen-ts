@@ -22,21 +22,23 @@ type AndroidRippleProps = {
 }
 
 // PressableOpacity / PressableScale apply the long-press guard: inside a long-press context <Menu>, a
-// press held long enough to engage the native context menu does NOT also fire onPress (so a long-press
-// can never also navigate/open the row — see longPressMenuGuard.ts). Outside a context menu the guard
-// is a transparent passthrough.
+// press that opened (or was held long enough to open) the native menu does NOT also fire onPress (so a
+// long-press does not also navigate/open the row — see longPressMenuGuard.ts). Outside a context menu
+// the guard is a transparent passthrough.
 export const PressableOpacity = ({
 	onPress,
 	onPressIn,
+	onPressOut,
 	...props
 }: React.ComponentProps<typeof PressableOpacityUniwind> & AndroidRippleProps) => {
-	const guarded = useLongPressGuard(onPress, onPressIn)
+	const guarded = useLongPressGuard({ onPress, onPressIn, onPressOut })
 
 	return (
 		<PressableOpacityUniwind
 			{...props}
 			onPress={guarded.onPress}
 			onPressIn={guarded.onPressIn}
+			onPressOut={guarded.onPressOut}
 		/>
 	)
 }
@@ -44,15 +46,17 @@ export const PressableOpacity = ({
 export const PressableScale = ({
 	onPress,
 	onPressIn,
+	onPressOut,
 	...props
 }: React.ComponentProps<typeof PressableScaleUniwind> & AndroidRippleProps) => {
-	const guarded = useLongPressGuard(onPress, onPressIn)
+	const guarded = useLongPressGuard({ onPress, onPressIn, onPressOut })
 
 	return (
 		<PressableScaleUniwind
 			{...props}
 			onPress={guarded.onPress}
 			onPressIn={guarded.onPressIn}
+			onPressOut={guarded.onPressOut}
 		/>
 	)
 }

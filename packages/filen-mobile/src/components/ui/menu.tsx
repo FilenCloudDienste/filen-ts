@@ -1,3 +1,4 @@
+import { useRef } from "react"
 import { withUniwind } from "uniwind"
 import { useResolveClassNames } from "@/hooks/useResolveClassNames"
 import { type StyleProp, type ViewStyle, Platform } from "react-native"
@@ -411,8 +412,9 @@ const MenuInnerAndroid = ({ children, buttons, ...props }: MenuInnerPlatformProp
 	)
 }
 
-const MenuInner = ({ children, buttons, ...props }: MenuProps) => {
+const MenuInner = ({ children, buttons, onOpenMenu, ...props }: MenuProps) => {
 	const isOnline = useIsOnline()
+	const menuOpenedRef = useRef(false)
 
 	if (props.disabled) {
 		return children
@@ -423,18 +425,29 @@ const MenuInner = ({ children, buttons, ...props }: MenuProps) => {
 	const gatedButtons = buttons?.map(button => applyOfflineGate(button, isOnline))
 	const effectiveButtons = gatedButtons && checkIfButtonIdsAreUnique(gatedButtons) ? gatedButtons : []
 
-	// A long-press (context) menu shares the press with the row's own tap handler. Flag the subtree so
-	// the shared pressables drop a press held long enough to engage the menu — a long-press can then
-	// never also fire the row's navigate/open onPress. Dropdown menus open on tap (no shared
+	// A long-press (context) menu shares the press with the row's own tap handler. Tell the shared
+	// pressables in the subtree when the menu opened so they drop the press that opened it, instead of
+	// also firing the row's navigate/open onPress. Dropdown menus open on tap (no shared
 	// long-press) and intentionally do not set it.
 	const content =
-		props.type === "dropdown" ? children : <InsideContextMenuContext.Provider value={true}>{children}</InsideContextMenuContext.Provider>
+		props.type === "dropdown" ? (
+			children
+		) : (
+			<InsideContextMenuContext.Provider value={menuOpenedRef}>{children}</InsideContextMenuContext.Provider>
+		)
+
+	const handleOpenMenu = () => {
+		menuOpenedRef.current = true
+
+		onOpenMenu?.()
+	}
 
 	if (Platform.OS === "ios") {
 		return (
 			<MenuInnerIos
 				{...props}
 				buttons={effectiveButtons}
+				onOpenMenu={handleOpenMenu}
 			>
 				{content}
 			</MenuInnerIos>
@@ -445,6 +458,7 @@ const MenuInner = ({ children, buttons, ...props }: MenuProps) => {
 		<MenuInnerAndroid
 			{...props}
 			buttons={effectiveButtons}
+			onOpenMenu={handleOpenMenu}
 		>
 			{content}
 		</MenuInnerAndroid>
