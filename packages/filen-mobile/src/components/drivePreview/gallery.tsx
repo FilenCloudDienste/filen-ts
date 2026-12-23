@@ -3,7 +3,7 @@ import { useTranslation } from "react-i18next"
 import usePipStore from "@/stores/usePip.store"
 import View from "@/components/ui/view"
 import { AnimatedView } from "@/components/ui/animated"
-import { useNavigation } from "expo-router"
+import { useIsFocused, useNavigation } from "expo-router"
 import { router } from "@/lib/router"
 import { type DriveItemFileExtracted } from "@/types"
 import { type ContentVerdict } from "@filen/shared"
@@ -15,8 +15,10 @@ import { useSharedValue, useAnimatedStyle, type SharedValue, withSpring, interpo
 import { type DrivePath } from "@/hooks/useDrivePath"
 import GalleryHeader from "@/components/drivePreview/header"
 import GalleryItem from "@/components/drivePreview/galleryItem"
-import { galleryItemFollowing, galleryItemPreviewType } from "@/components/drivePreview/galleryRenderName"
+import { drivePreviewSystemBarStyle } from "@/components/drivePreview/headerScrim"
+import { galleryItemFollowing, galleryItemNeedsSniff, galleryItemPreviewType } from "@/components/drivePreview/galleryRenderName"
 import useDrivePreviewStore from "@/stores/useDrivePreview.store"
+import useAppStore from "@/stores/useApp.store"
 import events from "@/lib/events"
 import { scheduleOnRN } from "react-native-worklets"
 import { useShallow } from "zustand/shallow"
@@ -282,6 +284,23 @@ function isPagerPinnedByPip(): boolean {
 	return Platform.OS === "android" && usePipStore.getState().activeKey !== null
 }
 
+export type HeaderVisibilityStyle = {
+	opacity: number
+	pointerEvents: "auto" | "none"
+}
+
+// An opacity-0 header still hit-tests on Android, where the native menu button would open under a tap on the
+// photo. The threshold is the one iOS and gesture-handler skip a view at; "auto" is explicit so the header takes
+// touches again once it shows.
+export function headerVisibilityStyle(opacity: number): HeaderVisibilityStyle {
+	"worklet"
+
+	return {
+		opacity: Math.max(0, opacity),
+		pointerEvents: opacity < 0.01 ? "none" : "auto"
+	}
+}
+
 function setHeaderOpacityValue(headerOpacity: SharedValue<number>, visible: boolean) {
 	headerOpacity.value = withSpring(visible ? 1 : 0, SPRING_HEADER)
 }
@@ -313,6 +332,8 @@ function navigateBack({ didNavigateBack, isDismissing }: { didNavigateBack: Shar
 const Gallery = () => {
 	const { t } = useTranslation()
 	const navigation = useNavigation()
+	const isFocused = useIsFocused()
+	const isLocked = useAppStore(state => state.biometricUnlocked === false)
 	const dimensions = useGalleryDimensions()
 	const [scrollEnabled, setScrollEnabled] = useState<boolean>(true)
 	const headerOpacity = useSharedValue<number>(1)
@@ -529,25 +550,15 @@ const Gallery = () => {
 		}
 	}
 
-	const { isImage, isVideo, isAudio } = useDrivePreviewStore(
-		useShallow(state => {
-			if (!state.currentItem) {
-				return {
-					isImage: false,
-					isVideo: false,
-					isAudio: false
-				}
-			}
-
-			const previewType = galleryItemPreviewType(state.currentItem)
-
-			return {
-				isImage: isImagePreviewType(previewType),
-				isVideo: previewType === "video",
-				isAudio: previewType === "audio"
-			}
-		})
+	const { previewType, needsSniff } = useDrivePreviewStore(
+		useShallow(state => ({
+			previewType: state.currentItem ? galleryItemPreviewType(state.currentItem) : "unknown",
+			needsSniff: state.currentItem !== null && galleryItemNeedsSniff(state.currentItem)
+		}))
 	)
+	const isImage = isImagePreviewType(previewType)
+	const isVideo = previewType === "video"
+	const isAudio = previewType === "audio"
 
 	const onSingleTap = () => {
 		if (!isImage) {
@@ -578,9 +589,7 @@ const Gallery = () => {
 		const dismissFade = 1 - Math.min(1, Math.max(panProgress, pinchProgress) * 1.5)
 		const base = immersive ? 0 : isImage ? headerOpacity.value : 1
 
-		return {
-			opacity: Math.max(0, base * zoomFade * dismissFade)
-		}
+		return headerVisibilityStyle(base * zoomFade * dismissFade)
 	})
 
 	const dismissAnimatedStyle = useAnimatedStyle(() => {
@@ -709,6 +718,21 @@ const Gallery = () => {
 				return
 			}
 
+			const currentItem = useDrivePreviewStore.getState().currentItem
+
+			// The zoomed page goes with its file: nothing on the neighbour would ever report zoom 1, which is
+			// what gives paging and rotation back.
+			if (zoomedInRef.current && currentItem?.type === "drive" && currentItem.data.data.uuid === uuid) {
+				zoomedInRef.current = false
+				zoomScale.value = 1
+
+				setScrollEnabled(true)
+
+				ScreenOrientation.unlockAsync().catch(e =>
+					logger.warn("gallery", "unlockAsync failed on zoomed item removal", { error: e })
+				)
+			}
+
 			// Keep the same item visible: an earlier removal shifts everything left
 			// by one; removing the current item lands on its neighbour (clamped to
 			// the new last when it WAS the last).
@@ -743,7 +767,7 @@ const Gallery = () => {
 			dismissBlockedSubscription.remove()
 			removeSubscription.remove()
 		}
-	}, [didNavigateBack, isDismissing])
+	}, [didNavigateBack, isDismissing, zoomScale])
 
 	return (
 		<View className="flex-1 bg-transparent">
@@ -753,7 +777,16 @@ const Gallery = () => {
 			 * explicit false re-shows the bars; the unmount-while-immersive path (dismissing the
 			 * gallery in landscape) is covered by the StyleProvider's explicit hidden:false base
 			 * entry, which the pop re-applies. */}
-			<SystemBars hidden={{ statusBar: immersive, navigationBar: immersive }} />
+			<SystemBars
+				style={drivePreviewSystemBarStyle({
+					previewType,
+					needsSniff,
+					platform: Platform.OS,
+					focused: isFocused,
+					locked: isLocked
+				})}
+				hidden={{ statusBar: immersive, navigationBar: immersive }}
+			/>
 			<AnimatedView
 				className="absolute inset-0 bg-black"
 				style={backgroundAnimatedStyle}
@@ -761,9 +794,6 @@ const Gallery = () => {
 			<GalleryHeader
 				animatedStyle={headerAnimatedStyle}
 				goBack={goBack}
-				// Faded out by the immersive style above — without this the invisible close/menu
-				// buttons would still swallow taps at the top edge of the video.
-				pointerEvents={immersive ? "none" : "auto"}
 			/>
 			<GestureDetector gesture={dismissGesture}>
 				<AnimatedView
@@ -834,6 +864,7 @@ const Gallery = () => {
 								}}
 							>
 								<ListEmpty
+									onBlack={true}
 									icon="eye-off-outline"
 									title={t("no_preview")}
 									description={t("no_preview_description")}

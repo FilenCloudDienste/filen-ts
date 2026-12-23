@@ -19,8 +19,9 @@ import { useResolveClassNames } from "@/hooks/useResolveClassNames"
 import Menu from "@/components/ui/menu"
 import useOpenExternalLink from "@/hooks/useOpenExternalLink"
 import SafeAreaView from "@/components/ui/safeAreaView"
-import HeaderScrim, { drivePreviewHeaderNeedsScrim, SCRIM_FADE_DURATION_MS } from "@/components/drivePreview/headerScrim"
-import { galleryItemPreviewType } from "@/components/drivePreview/galleryRenderName"
+import HeaderScrim, { drivePreviewHeaderAppearance, SCRIM_FADE_DURATION_MS } from "@/components/drivePreview/headerScrim"
+import { galleryItemNeedsSniff, galleryItemPreviewType } from "@/components/drivePreview/galleryRenderName"
+import { type HeaderVisibilityStyle } from "@/components/drivePreview/gallery"
 import logger from "@/lib/logger"
 
 // The plain face (audio previews) has no glass and always draws its icon at 24.
@@ -61,17 +62,36 @@ const HeaderIconButton = ({
 	)
 }
 
+// The menus take no accessibility props, and Android's makes only its direct child activatable for TalkBack: this
+// has to be that child, and names the icon-only button.
+const HeaderMenuTrigger = ({ plain, color }: { plain: boolean; color: ComponentProps<typeof Ionicons>["color"] }) => {
+	const { t } = useTranslation()
+
+	return (
+		<View
+			className="bg-transparent"
+			accessible={true}
+			accessibilityRole="button"
+			accessibilityLabel={t("more_actions")}
+		>
+			<HeaderIconButton
+				name="ellipsis-horizontal"
+				size={24}
+				plain={plain}
+				color={color}
+			/>
+		</View>
+	)
+}
+
 const GalleryHeader = ({
 	animatedStyle,
-	goBack,
-	pointerEvents = "auto"
+	goBack
 }: {
-	animatedStyle: ReturnType<typeof useAnimatedStyle<{ opacity: number }>>
+	// Carries pointerEvents beside the opacity (headerVisibilityStyle): a pointerEvents prop here would compete
+	// with the animated value on re-render.
+	animatedStyle: ReturnType<typeof useAnimatedStyle<HeaderVisibilityStyle>>
 	goBack: () => void
-	// "none" while the gallery hides the header for immersive landscape video — an
-	// opacity-0 overlay still hit-tests, so its close/menu buttons must be taken out of the
-	// touch tree explicitly.
-	pointerEvents?: "auto" | "none"
 }) => {
 	const { t } = useTranslation()
 	const insets = useSafeAreaInsets()
@@ -83,21 +103,15 @@ const GalleryHeader = ({
 
 	const currentItemPreviewType = currentItem ? galleryItemPreviewType(currentItem) : "unknown"
 
-	const solidHeader =
-		currentItemPreviewType === "docx" ||
-		currentItemPreviewType === "pdf" ||
-		currentItemPreviewType === "video" ||
-		(Platform.OS === "android" &&
-			(currentItemPreviewType === "code" || currentItemPreviewType === "text" || currentItemPreviewType === "unknown"))
-	const plainIcons = currentItemPreviewType === "audio"
-	const iconColor = Platform.OS === "android" || !solidHeader ? "white" : textForeground.color
-
 	// The previews that stay transparent AND scroll text under this header need a backdrop, or the
 	// title competes with whatever line is behind it — see headerScrim.
-	const needsScrim = drivePreviewHeaderNeedsScrim({
+	const { solidHeader, needsScrim, themedTitle, themedIcons } = drivePreviewHeaderAppearance({
 		previewType: currentItemPreviewType,
-		solidHeader
+		needsSniff: currentItem !== null && galleryItemNeedsSniff(currentItem),
+		platform: Platform.OS
 	})
+	const plainIcons = currentItemPreviewType === "audio"
+	const iconColor = themedIcons ? textForeground.color : "white"
 	const bgBackground = useResolveClassNames("bg-background")
 	const contentScrolled = useDrivePreviewStore(useShallow(state => state.contentScrolled))
 
@@ -127,7 +141,6 @@ const GalleryHeader = ({
 		<AnimatedView
 			className={cn("absolute top-0 left-0 right-0 z-1000", solidHeader ? "bg-background" : "bg-transparent")}
 			style={animatedStyle}
-			pointerEvents={pointerEvents}
 		>
 			{needsScrim && (
 				<AnimatedView
@@ -153,6 +166,8 @@ const GalleryHeader = ({
 						onPress={goBack}
 						hitSlop={10}
 						rippleColor="transparent"
+						accessibilityRole="button"
+						accessibilityLabel={t("close")}
 					>
 						<HeaderIconButton
 							name="close-outline"
@@ -162,7 +177,7 @@ const GalleryHeader = ({
 						/>
 					</PressableScale>
 					<Text
-						className={cn("flex-1 font-semibold text-base text-center", solidHeader ? "text-foreground" : "text-white")}
+						className={cn("flex-1 font-semibold text-base text-center", themedTitle ? "text-foreground" : "text-white")}
 						numberOfLines={1}
 						ellipsizeMode="middle"
 					>
@@ -183,9 +198,7 @@ const GalleryHeader = ({
 									isStoredOffline={isStoredOffline}
 									isPreview={true}
 								>
-									<HeaderIconButton
-										name="ellipsis-horizontal"
-										size={24}
+									<HeaderMenuTrigger
 										plain={plainIcons}
 										color={iconColor}
 									/>
@@ -209,9 +222,7 @@ const GalleryHeader = ({
 										}
 									]}
 								>
-									<HeaderIconButton
-										name="ellipsis-horizontal"
-										size={24}
+									<HeaderMenuTrigger
 										plain={false}
 										color={iconColor}
 									/>

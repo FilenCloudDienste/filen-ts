@@ -79,6 +79,10 @@ vi.mock("@/components/ui/button", () => ({
 	default: () => null
 }))
 
+vi.mock("@/components/drivePreview/headerScrim", () => ({
+	drivePreviewSystemBarStyle: vi.fn()
+}))
+
 vi.mock("@/components/drivePreview/header", () => ({
 	default: () => null
 }))
@@ -113,7 +117,7 @@ vi.mock("zustand/shallow", async () => await import("@/tests/mocks/zustandShallo
 
 // ─── Actual import ───────────────────────────────────────────────────────────
 
-import { galleryItemKey, type GalleryItemTagged } from "@/components/drivePreview/gallery"
+import { galleryItemKey, headerVisibilityStyle, type GalleryItemTagged } from "@/components/drivePreview/gallery"
 import { compileWithReactCompiler, compilerFailures, memoDependencies, memoSlotsOf } from "@/tests/compileWithReactCompiler"
 
 // ─── galleryItemKey type-discriminated key builder ──────────────────────
@@ -171,6 +175,22 @@ describe("galleryItemKey", () => {
 		}
 
 		expect(galleryItemKey(item)).toBe(url)
+	})
+})
+
+describe("headerVisibilityStyle", () => {
+	it("takes an invisible header out of the touch tree", () => {
+		expect(headerVisibilityStyle(0)).toEqual({ opacity: 0, pointerEvents: "none" })
+		expect(headerVisibilityStyle(0.009)).toEqual({ opacity: 0.009, pointerEvents: "none" })
+	})
+
+	it("sets auto explicitly once the header shows again", () => {
+		expect(headerVisibilityStyle(0.01)).toEqual({ opacity: 0.01, pointerEvents: "auto" })
+		expect(headerVisibilityStyle(1)).toEqual({ opacity: 1, pointerEvents: "auto" })
+	})
+
+	it("clamps a spring undershoot", () => {
+		expect(headerVisibilityStyle(-0.2)).toEqual({ opacity: 0, pointerEvents: "none" })
 	})
 })
 

@@ -1,5 +1,7 @@
-import { StyleSheet } from "react-native"
+import { StyleSheet, type Platform } from "react-native"
 import Svg, { Defs, LinearGradient, Rect, Stop } from "react-native-svg"
+import { type SystemBarStyle } from "react-native-edge-to-edge"
+import type { PreviewType } from "@/lib/previewType"
 
 /**
  * How long the scrim takes to fade in once the document starts scrolling, and out again at the top.
@@ -77,6 +79,70 @@ export function drivePreviewHeaderNeedsScrim({ previewType, solidHeader }: { pre
 	}
 
 	return previewType === "text" || previewType === "code"
+}
+
+type PreviewChromeInput = {
+	previewType: PreviewType
+	// The page is a `.ts` gate (galleryItemNeedsSniff): typed as code, still showing the black backdrop.
+	needsSniff: boolean
+	platform: typeof Platform.OS
+}
+
+/**
+ * How the header is drawn over the page on screen. A title over a themed background, the header's own or that of
+ * the text page under it, takes the foreground color; one over the gallery's black backdrop is white. Android's
+ * icons sit on a dark circle of their own and stay white throughout.
+ */
+export function drivePreviewHeaderAppearance({ previewType, needsSniff, platform }: PreviewChromeInput) {
+	const solidHeader =
+		previewType === "docx" ||
+		previewType === "pdf" ||
+		previewType === "video" ||
+		(platform === "android" && (previewType === "code" || previewType === "text" || previewType === "unknown"))
+	const needsScrim = drivePreviewHeaderNeedsScrim({
+		previewType,
+		solidHeader
+	})
+	const themedTitle = solidHeader || (needsScrim && !needsSniff)
+
+	return {
+		solidHeader,
+		needsScrim,
+		themedTitle,
+		themedIcons: themedTitle && platform !== "android"
+	}
+}
+
+/**
+ * The gallery's system bar style: light icons where the black backdrop is behind a bar, undefined (the theme's
+ * style) where the header or the page paints the theme's background. Android shows the screens pushed over the
+ * preview full screen, so there the bars go back to the theme while one covers it; iOS presents them as sheets
+ * with the preview still behind the status bar. The app lock covers the preview on both, in the theme's background
+ * and without a route change.
+ */
+export function drivePreviewSystemBarStyle({
+	previewType,
+	needsSniff,
+	platform,
+	focused,
+	locked
+}: PreviewChromeInput & { focused: boolean; locked: boolean }): {
+	statusBar: SystemBarStyle | undefined
+	navigationBar: SystemBarStyle | undefined
+} {
+	if (locked || (platform === "android" && !focused)) {
+		return {
+			statusBar: undefined,
+			navigationBar: undefined
+		}
+	}
+
+	const themedPage = !needsSniff && (previewType === "pdf" || previewType === "docx" || previewType === "text" || previewType === "code")
+
+	return {
+		statusBar: drivePreviewHeaderAppearance({ previewType, needsSniff, platform }).themedTitle ? undefined : "light",
+		navigationBar: themedPage ? undefined : "light"
+	}
 }
 
 export default HeaderScrim
