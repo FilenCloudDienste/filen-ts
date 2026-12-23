@@ -35,16 +35,16 @@ object WakeFilter {
 
 	// cameraUpload.sync() requires accessPrivileges "all" (hasAllNeededMediaPermissions). expo-media-library
 	// reports "all" when every media permission it requests is granted (MediaLibraryModule.getManifestPermissions):
-	// from Android 13 the granular READ_MEDIA_* set for photo, video and audio; before it READ_EXTERNAL_STORAGE;
-	// plus ACCESS_MEDIA_LOCATION on both when the manifest declares it. "Allow limited access" (Android 14+)
-	// grants only READ_MEDIA_VISUAL_USER_SELECTED, which camera upload treats as none. The pre-13 list leaves
-	// out WRITE_EXTERNAL_STORAGE, which expo also requests there: a looser check only costs a wake.
+	// from Android 13 the READ_MEDIA_* permissions the manifest declares, which are photo and video
+	// (granularPermissions in app.config.ts); before it READ_EXTERNAL_STORAGE; plus ACCESS_MEDIA_LOCATION on
+	// both when the manifest declares it. "Allow limited access" (Android 14+) grants only
+	// READ_MEDIA_VISUAL_USER_SELECTED, which camera upload treats as none. The pre-13 list leaves out
+	// WRITE_EXTERNAL_STORAGE, which expo also requests there: a looser check only costs a wake.
 	private val MEDIA_PERMISSIONS: List<String> =
 		if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
 			listOf(
 				Manifest.permission.READ_MEDIA_IMAGES,
 				Manifest.permission.READ_MEDIA_VIDEO,
-				Manifest.permission.READ_MEDIA_AUDIO,
 				Manifest.permission.ACCESS_MEDIA_LOCATION
 			)
 		} else {

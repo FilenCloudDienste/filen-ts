@@ -32,9 +32,10 @@ const NATIVE_CACHE_CRATE = {
 // what it may ask the OS about cannot drift apart. "http://" -> "http", "tel:" -> "tel".
 const EXTERNAL_LINK_SCHEMES: string[] = EXTERNAL_LINK_PROTOCOLS.map(protocol => protocol.replace(/:.*$/, ""))
 
-// Several plugins write the same Info.plist keys; the last one wins, so they must share one string.
+// Several plugins write the same Info.plist keys; the one listed first wins, so they must share one string.
 const CAMERA_USAGE: string = "Please allow access to your camera so that Filen can take photos."
 const MICROPHONE_USAGE: string = "Please allow access to your microphone so that Filen can capture audio when recording videos."
+const PHOTOS_USAGE: string = "Please allow access to your photos so that Filen can back them up and save photos to your library."
 
 function semverToNumber(version: string): number {
 	const parts = version.replace(/^v/, "").split(".").map(Number)
@@ -140,7 +141,6 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
 			"RECORD_AUDIO",
 			"READ_MEDIA_IMAGES",
 			"READ_MEDIA_VIDEO",
-			"READ_MEDIA_AUDIO",
 			"ACCESS_MEDIA_LOCATION",
 			"WAKE_LOCK",
 			"RECEIVE_BOOT_COMPLETED",
@@ -244,9 +244,12 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
 		[
 			"expo-media-library",
 			{
-				photosPermission: "Please allow access to your camera so that Filen can upload photos you take inside the app.",
+				photosPermission: PHOTOS_USAGE,
 				savePhotosPermission: "Please allow access to your photo library so that Filen can save photos on your device.",
-				isAccessMediaLocationEnabled: true
+				isAccessMediaLocationEnabled: true,
+				// The default adds audio. The native module requests every declared type and reports no access
+				// unless all are granted, so refusing the separate music prompt would block camera upload.
+				granularPermissions: ["photo", "video"]
 			}
 		],
 		[
@@ -258,7 +261,7 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
 		[
 			"expo-image-picker",
 			{
-				photosPermission: "Please allow access to your photos so that Filen can back them up automatically.",
+				photosPermission: PHOTOS_USAGE,
 				cameraPermission: CAMERA_USAGE,
 				microphonePermission: MICROPHONE_USAGE
 			}
