@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import type { SyncFailure, TransferNetState, UnsyncablePath } from "@filen/sdk-rs"
+import type { SyncFailure, SyncPassEvent, TransferNetState, UnsyncablePath } from "@filen/sdk-rs"
 import { type FromNative, SYNC_TRANSFERS_KEPT } from "../shared/nativeProtocol.ts"
 import {
 	createPairRuntime,
@@ -62,8 +62,7 @@ describe("reduceEvents", () => {
 
 		runtime.events([
 			passEvent({ tag: "PassStarted", inner: { mode: fakeSdk.SyncMode.TwoWay } }),
-			passEvent({ tag: "Planned", inner: { actions: 3n } }),
-			passEvent({ tag: "Uploading", inner: { relPath: "big.bin" } })
+			passEvent({ tag: "Planned", inner: { actions: 3n } })
 		])
 
 		for (let chunk = 0; chunk < 50; chunk++) {
@@ -91,10 +90,10 @@ describe("reduceEvents", () => {
 		expect(overviews).toHaveLength(2)
 		expect(overviews[1]).toMatchObject({
 			pairs: [
-				{ id: "1", syncing: true, progress: { done: 1, total: 3 }, transfers: [{ relPath: "big.bin", bytes: 500, total: 1000 }] }
+				{ id: "1", syncing: true, progress: { done: 0, total: 3 }, transfers: [{ relPath: "big.bin", bytes: 500, total: 1000 }] }
 			]
 		})
-		// The upload is reported once it is done, not per progress step.
+		// The upload is reported once it landed, not per progress step.
 		expect(of("activity")).toHaveLength(0)
 		expect(of("aggregate")).toEqual([{ t: "aggregate", state: "syncing", syncing: true }])
 	})
@@ -106,10 +105,8 @@ describe("reduceEvents", () => {
 
 		reduceEvents(fakeSdk, state, [
 			passEvent({ tag: "PassStarted", inner: { mode: fakeSdk.SyncMode.TwoWay } }),
-			...Array.from({ length: SYNC_TRANSFERS_KEPT }, (_, index) =>
-				passEvent({ tag: "Uploading", inner: { relPath: `f${String(index)}` } })
-			),
-			passEvent({ tag: "Downloading", inner: { relPath: "late.bin" } })
+			...Array.from({ length: SYNC_TRANSFERS_KEPT }, (_, index) => progress(`f${String(index)}`, 1n, 20n)),
+			progress("late.bin", 1n, 5n, fakeSdk.TransferDirection.Download)
 		])
 
 		const transfers = () => state.get("1")?.transfers.map(transfer => transfer.relPath)
@@ -124,23 +121,162 @@ describe("reduceEvents", () => {
 			progress("f14", 20n, 20n),
 			progress("late.bin", 5n, 5n, fakeSdk.TransferDirection.Download),
 			passEvent({ tag: "ActionFailed", inner: { failure: syncFailure(fakeSdk.ErrorKind.Io, "denied", "f13") } }),
-			// Begun again: one entry, in front.
-			passEvent({ tag: "Uploading", inner: { relPath: "f12" } })
+			// Landed short of the size it was planned with.
+			passEvent({ tag: "Uploading", inner: { relPath: "f12" } }),
+			// The other direction's: not this row's.
+			passEvent({ tag: "Downloading", inner: { relPath: "f11" } })
 		])
 
-		expect(transfers()?.slice(0, 2)).toEqual(["f12", "f15"])
-		expect(transfers()).not.toContain("f14")
-		expect(transfers()).not.toContain("f13")
-		expect(transfers()).not.toContain("late.bin")
-		expect(transfers()?.filter(relPath => relPath === "f12")).toHaveLength(1)
-		expect(state.get("1")?.transfers[1]).toEqual({ relPath: "f15", direction: "upload", bytes: 10, total: 20 })
+		expect(transfers()?.slice(0, 2)).toEqual(["f15", "f11"])
 
-		// Progress past its start that was never seen begins one; its last step ends it.
+		for (const ended of ["f14", "f13", "f12", "late.bin"]) {
+			expect(transfers()).not.toContain(ended)
+		}
+
+		expect(state.get("1")?.transfers[0]).toEqual({ relPath: "f15", direction: "upload", bytes: 10, total: 20 })
+
 		reduceEvents(fakeSdk, state, [progress("new.bin", 1n, 4n)])
 		expect(transfers()?.[0]).toBe("new.bin")
 
 		reduceEvents(fakeSdk, state, [passEvent({ tag: "Interrupted", inner: { actions: 3n } })])
 		expect(transfers()).toEqual([])
+	})
+
+	it("reports a transfer the moment it landed, and lists only what still moves", () => {
+		const state = new Map<string, PairRuntime>()
+		const progress = (relPath: string, bytes: bigint, total: bigint) =>
+			passEvent({ tag: "Progress", inner: { relPath, direction: fakeSdk.TransferDirection.Upload, bytes, total } })
+		const big = { relPath: "big.bin", direction: "upload", bytes: 5, total: 100 }
+
+		const landed = reduceEvents(fakeSdk, state, [
+			passEvent({ tag: "PassStarted", inner: { mode: fakeSdk.SyncMode.TwoWay } }),
+			passEvent({ tag: "Planned", inner: { actions: BigInt(SYNC_TRANSFERS_KEPT + 3) } }),
+			passEvent({ tag: "CreatingRemoteDir", inner: { relPath: "dir" } }),
+			progress("big.bin", 5n, 100n),
+			...Array.from({ length: SYNC_TRANSFERS_KEPT + 1 }, (_, index) => `dir/f${String(index)}`).flatMap(relPath => [
+				progress(relPath, 10n, 10n),
+				passEvent({ tag: "Uploading", inner: { relPath } })
+			])
+		])
+
+		expect(state.get("1")?.transfers).toEqual([big])
+		expect(state.get("1")?.done).toBe(SYNC_TRANSFERS_KEPT + 2)
+		// The directory made before them first.
+		expect(landed.activity.map(({ kind, relPath }) => ({ kind, relPath }))).toEqual([
+			{ kind: "createdRemoteDirectory", relPath: "dir" },
+			...Array.from({ length: SYNC_TRANSFERS_KEPT + 1 }, (_, index) => ({ kind: "uploaded", relPath: `dir/f${String(index)}` }))
+		])
+
+		// Cut short right after a landing: that file is told all the same, and nothing twice.
+		const cut = reduceEvents(fakeSdk, state, [
+			passEvent({ tag: "Downloading", inner: { relPath: "last.txt" } }),
+			passEvent({ tag: "Interrupted", inner: { actions: 1n } }),
+			passEvent({ tag: "PassCompleted", inner: { report: report({ uploaded: 17n, downloaded: 1n, interrupted: 1n }) } })
+		])
+
+		expect(cut.activity).toEqual([
+			{ pairId: "1", at: 1000, kind: "downloaded", relPath: "last.txt" },
+			{ pairId: "1", at: 1000, kind: "passCompleted" }
+		])
+	})
+
+	it("reports the action announced last however its pass goes on, unless it failed", () => {
+		const { Io } = fakeSdk.ErrorKind
+		const interrupted = passEvent({ tag: "Interrupted", inner: { actions: 1n } })
+		const completed = passEvent({ tag: "PassCompleted", inner: { report: report() } })
+		const landed = passEvent({ tag: "Uploading", inner: { relPath: "z.txt" } })
+		const moving = passEvent({
+			tag: "Progress",
+			inner: { relPath: "z.txt", direction: fakeSdk.TransferDirection.Upload, bytes: 1n, total: 9n }
+		})
+		const next = passEvent({ tag: "DeletingLocal", inner: { relPath: "z.txt" } })
+		const from = { from: "a.txt", to: "b.txt" }
+
+		// A failed move is named by where it was going.
+		for (const { event, failedPath, entry } of [
+			{
+				event: passEvent({ tag: "CreatingLocalDir", inner: { relPath: "dir" } }),
+				failedPath: "dir",
+				entry: { kind: "createdLocalDirectory", relPath: "dir" }
+			},
+			{
+				event: passEvent({ tag: "MovingRemote", inner: from }),
+				failedPath: "b.txt",
+				entry: { kind: "movedRemote", relPath: "a.txt", to: "b.txt" }
+			},
+			{
+				event: passEvent({ tag: "MovingLocal", inner: from }),
+				failedPath: "b.txt",
+				entry: { kind: "movedLocal", relPath: "a.txt", to: "b.txt" }
+			}
+		]) {
+			const failure = passEvent({ tag: "ActionFailed", inner: { failure: syncFailure(Io, "denied", failedPath) } })
+
+			for (const then of [interrupted, completed, landed, moving, next]) {
+				const activityOf = (events: SyncPassEvent[]) =>
+					reduceEvents(fakeSdk, new Map(), events).activity.filter(({ relPath }) => relPath !== "z.txt")
+
+				expect(activityOf([event, then])).toEqual([{ pairId: "1", at: 1000, ...entry }])
+				expect(activityOf([event, failure, then])).toEqual([
+					{ pairId: "1", at: 1000, kind: "failed", relPath: failedPath, detail: "denied" }
+				])
+			}
+		}
+	})
+
+	it("keeps a move whose destination then fails to transfer", () => {
+		const { Upload, Download } = fakeSdk.SyncFailureStep
+
+		// A file moved and edited: its new content follows at the new path.
+		for (const { tag, kind, step } of [
+			{ tag: "MovingLocal", kind: "movedLocal", step: Download },
+			{ tag: "MovingRemote", kind: "movedRemote", step: Upload }
+		] as const) {
+			const { activity } = reduceEvents(fakeSdk, new Map(), [
+				passEvent({ tag, inner: { from: "a.txt", to: "b.txt" } }),
+				passEvent({ tag: "ActionFailed", inner: { failure: syncFailure(fakeSdk.ErrorKind.Io, "denied", "b.txt", step) } }),
+				passEvent({ tag: "Interrupted", inner: { actions: 1n } })
+			])
+
+			expect(activity).toEqual([
+				{ pairId: "1", at: 1000, kind, relPath: "a.txt", to: "b.txt" },
+				{ pairId: "1", at: 1000, kind: "failed", relPath: "b.txt", detail: "denied" }
+			])
+		}
+	})
+
+	it("reports the remote directories made and items trashed with one request once its failures are in", () => {
+		const { Io } = fakeSdk.ErrorKind
+		const run = (tag: "CreatingRemoteDir" | "TrashingRemote", relPaths: string[], failed: string[]) =>
+			reduceEvents(fakeSdk, new Map(), [
+				...relPaths.map(relPath => passEvent({ tag, inner: { relPath } })),
+				...failed.map(relPath => passEvent({ tag: "ActionFailed", inner: { failure: syncFailure(Io, "denied", relPath) } })),
+				passEvent({ tag: "Interrupted", inner: { actions: 1n } })
+			]).activity.map(({ kind, relPath }) => `${kind} ${String(relPath)}`)
+
+		expect(run("TrashingRemote", ["x", "y", "z"], ["x", "z"])).toEqual(["failed x", "failed z", "trashedRemote y"])
+		// Children first: one trashed on its own is, whatever became of its directory.
+		expect(run("TrashingRemote", ["x/y", "x"], ["x"])).toEqual(["failed x", "trashedRemote x/y"])
+		// The engine says nothing of what it held under a directory it could not make.
+		expect(run("CreatingRemoteDir", ["a", "a/b", "a/b/c", "ab"], ["a"])).toEqual(["failed a", "createdRemoteDirectory ab"])
+	})
+
+	it("reports a long run of remote directories as it goes, all of it once transfers begin", () => {
+		const state = new Map<string, PairRuntime>()
+		const created = Array.from({ length: 120 }, (_, index) =>
+			passEvent({ tag: "CreatingRemoteDir", inner: { relPath: `d${String(index)}` } })
+		)
+		const first = reduceEvents(fakeSdk, state, created).activity
+		const rest = reduceEvents(fakeSdk, state, [
+			passEvent({
+				tag: "Progress",
+				inner: { relPath: "d0/big.bin", direction: fakeSdk.TransferDirection.Upload, bytes: 1n, total: 9n }
+			})
+		]).activity
+
+		// All but the last request's worth.
+		expect(first).toHaveLength(70)
+		expect([...first, ...rest].map(({ relPath }) => relPath)).toEqual(Array.from({ length: 120 }, (_, index) => `d${String(index)}`))
 	})
 
 	it("shows where the SDK holds a listed transfer on the network until it resumes, moving or not", () => {
@@ -158,7 +294,6 @@ describe("reduceEvents", () => {
 
 		reduceEvents(fakeSdk, state, [
 			passEvent({ tag: "PassStarted", inner: { mode: fakeSdk.SyncMode.TwoWay } }),
-			passEvent({ tag: "Uploading", inner: { relPath: "a.bin" } }),
 			progress(10n),
 			network("a.bin", retrying),
 			// Not listed: nothing to show it on.
@@ -256,7 +391,6 @@ describe("reduceEvents", () => {
 			passEvent({ tag: "PassStarted", inner: { mode: fakeSdk.SyncMode.TwoWay } }),
 			passEvent({ tag: "Planned", inner: { actions: 2n } }),
 			passEvent({ tag: "Uploading", inner: { relPath: "a.txt" } }),
-			passEvent({ tag: "Downloading", inner: { relPath: "b.txt" } }),
 			passEvent({ tag: "ActionFailed", inner: { failure: syncFailure(fakeSdk.ErrorKind.Io, "denied", "b.txt") } }),
 			passEvent(
 				{
@@ -742,13 +876,59 @@ describe("offline aggregate", () => {
 		expect(of("aggregate")).toEqual([{ t: "aggregate", state: "offline", syncing: false }])
 	})
 
-	it("leaves offline as soon as a retry pass plans work", async () => {
+	it("stays offline through a retry pass that plans from the cache and fails to reach the server", async () => {
 		const { runtime, of } = feed()
 
 		runtime.setPairs([pairInfo()])
 		runtime.events([offline()])
 		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
-		runtime.events([...retry(), passEvent({ tag: "Planned", inner: { actions: 3n } })])
+		runtime.events([
+			passEvent({ tag: "PassStarted", inner: { mode: fakeSdk.SyncMode.TwoWay } }),
+			passEvent({ tag: "Planned", inner: { actions: 1n } })
+		])
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+		runtime.events([offline()])
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+		expect(of("aggregate")).toEqual([{ t: "aggregate", state: "offline", syncing: false }])
+	})
+
+	it("stays offline through what a retry pass does without the server", async () => {
+		const { runtime, of } = feed()
+
+		runtime.setPairs([pairInfo()])
+		runtime.events([
+			offline(),
+			...retry(),
+			passEvent({ tag: "Planned", inner: { actions: 5n } }),
+			passEvent({ tag: "Conflict", inner: { relPath: "c.txt", reason: DIVERGED } }),
+			passEvent({ tag: "CreatingLocalDir", inner: { relPath: "dir" } }),
+			passEvent({ tag: "MovingLocal", inner: { from: "a", to: "dir/a" } }),
+			passEvent({ tag: "DeletingLocal", inner: { relPath: "b" } }),
+			passEvent({ tag: "AdoptedBaseline", inner: { relPath: "same.txt" } }),
+			passEvent({
+				tag: "NetworkState",
+				inner: { relPath: "d.bin", direction: fakeSdk.TransferDirection.Download, state: { tag: "WaitingForNetwork" } }
+			}),
+			passEvent({ tag: "ActionFailed", inner: { failure: syncFailure(fakeSdk.ErrorKind.Reqwest, "connect", "e.txt") } })
+		])
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+		expect(of("aggregate")).toEqual([{ t: "aggregate", state: "offline", syncing: false }])
+	})
+
+	it.each<SyncPassEvent["event"]>([
+		{ tag: "Progress", inner: { relPath: "a", direction: fakeSdk.TransferDirection.Upload, bytes: 1n, total: 2n } },
+		{ tag: "Uploading", inner: { relPath: "a" } },
+		{ tag: "Downloading", inner: { relPath: "a" } },
+		{ tag: "CreatingRemoteDir", inner: { relPath: "a" } },
+		{ tag: "MovingRemote", inner: { from: "a", to: "b" } },
+		{ tag: "TrashingRemote", inner: { relPath: "a" } }
+	])("leaves offline as soon as a retry pass shows the server answered: $tag", async evidence => {
+		const { runtime, of } = feed()
+
+		runtime.setPairs([pairInfo()])
+		runtime.events([offline()])
+		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
+		runtime.events([...retry(), passEvent({ tag: "Planned", inner: { actions: 3n } }), passEvent(evidence)])
 		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS)
 		expect(of("aggregate").at(-1)).toEqual({ t: "aggregate", state: "syncing", syncing: true })
 
@@ -1538,7 +1718,7 @@ describe("a pair's problems", () => {
 	})
 
 	it("count none while an outage's pass retries, and again once it reached the server", async () => {
-		const { runtime, of, counted } = counting()
+		const { runtime, of, counted, countProblems } = counting()
 
 		runtime.events([passEvent(passFailed(fakeSdk.ErrorKind.Reqwest, "connect"))])
 		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS * 2)
@@ -1555,7 +1735,20 @@ describe("a pair's problems", () => {
 			passEvent({ tag: "Planned", inner: { actions: 1n } })
 		])
 		await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS * 2)
-		expect(of("overview").at(-1)).toMatchObject({ pairs: [{ issues: { failed: 1 } }] })
+		expect(of("overview").at(-1)).toMatchObject({ pairs: [{ issues: { failed: 0 } }] })
+
+		countProblems.mockClear()
+
+		// Counted once as the server answers, not with every progress after it.
+		for (const bytes of [1n, 2n, 3n]) {
+			runtime.events([
+				passEvent({ tag: "Progress", inner: { relPath: "a", direction: fakeSdk.TransferDirection.Upload, bytes, total: 9n } })
+			])
+			await vi.advanceTimersByTimeAsync(FEED_INTERVAL_MS * 2)
+			expect(of("overview").at(-1)).toMatchObject({ pairs: [{ issues: { failed: 1 } }] })
+		}
+
+		expect(countProblems).toHaveBeenCalledOnce()
 	})
 })
 
@@ -1595,8 +1788,7 @@ describe("a connection that drops while a pair syncs", () => {
 		// The edit's pass plans from the cache, and its upload fails as the server is gone; the engine lists that.
 		runtime.events([
 			passEvent({ tag: "PassStarted", inner: { mode: fakeSdk.SyncMode.TwoWay } }, 1n, 1000n, 2n),
-			passEvent({ tag: "Planned", inner: { actions: 1n } }, 1n, 1000n, 2n),
-			passEvent({ tag: "Uploading", inner: { relPath: "edit.txt" } }, 1n, 1000n, 2n)
+			passEvent({ tag: "Planned", inner: { actions: 1n } }, 1n, 1000n, 2n)
 		])
 		counted.total = 1n
 		counted.revision = 2n

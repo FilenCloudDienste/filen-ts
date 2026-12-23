@@ -24,14 +24,18 @@ import { refusal, reportSplit, unlistedUnsyncable } from "./plans.ts"
 export const FEED_INTERVAL_MS = 250
 // Activity waiting for the next report; main keeps 200 per pair, so a burst past this drops its oldest entries.
 const ACTIVITY_BUFFER = 1000
+// The most remote directories the engine creates, or items it trashes, with one request (its SYNC_BULK_CHUNK). It
+// announces them all before it sends it.
+const ENGINE_BULK_CHUNK = 50
 
 // What the host knows live about one pair, beyond what the engine stores.
 export interface PairRuntime {
 	syncing: boolean
-	// The running pass's planned actions, and how many of them it has begun.
+	// The running pass's planned actions, and how many of them it has begun, or landed for file transfers.
 	planned: number | null
 	done: number
-	// In flight, newest first: a transfer leaves once its bytes reach its size, it fails, or the pass ends.
+	// In flight, newest first: a transfer enters with its first progress and leaves once its bytes reach its size, it
+	// landed or failed, or the pass ends.
 	transfers: DesktopSyncTransfer[]
 	lastSyncedAt: number | null
 	lastError: string | null
@@ -39,15 +43,17 @@ export interface PairRuntime {
 	// Why each watcher no longer hears every change, null while it does (WatchStatus.localEventsDegraded and
 	// remoteEventsDegraded). Replaced only when a reason changes, so a changed object is a changed reason.
 	degraded: PairDegraded
-	// The action in flight: reported once the next one begins or the pass completes, or as failed on its ActionFailed.
-	pending: NativeActivity | null
+	// The actions in flight of those announced before they run (all but file transfers), oldest first: one, or what one
+	// request creates or trashes. Reported once the next one begins, a transfer moves, lands or fails, or the
+	// pass is interrupted or completes. One that failed leaves on its ActionFailed.
+	pending: NativeActivity[]
 	// Before a pass starts: waiting for the cloud listing, or reading the local directory.
 	stage: DesktopSyncStage | null
 	halted: DesktopSyncHalt | null
-	// A pass retrying the server after it was offline, until the pass shows it reached it (it planned or ended, or a
-	// clean watch status): the aggregate stays offline through the outage's retries. No engine event says the server
-	// answered before Planned, so a retry waiting in AwaitingRemote for another device's drive-write lock reads as
-	// offline until it plans.
+	// A pass retrying the server after it was offline, until the pass shows it reached it (SERVER_ANSWERED, its
+	// end, or a clean watch status): the aggregate stays offline through the outage's retries. Planned is no sign of it,
+	// as the engine plans from its cache, so a retry waiting for another device's drive-write lock reads as offline until
+	// it has the lock.
 	retryingOffline: boolean
 	refused: DesktopSyncRefusal | null
 	// The pair's cloud directory was deleted or trashed. The engine keeps retrying it, so only a pass that succeeds
@@ -105,7 +111,7 @@ export function createPairRuntime(info?: SyncPairInfo, sdk?: NativeSdk): PairRun
 		// Conflicts are the engine's held ones (RuntimeFeed.conflicts), the rest the last pass's counts.
 		issues: { conflicts: 0, heldDeletions: 0, unsyncable: 0, unsyncableUnlisted: 0, skippedSymlinks: 0, failed: 0 },
 		degraded: degradedOf(status),
-		pending: null,
+		pending: [],
 		stage: null,
 		halted: sdk === undefined ? null : connectionHalt(sdk, info?.lastPassFailure?.error.kind()),
 		retryingOffline: false,
@@ -132,6 +138,8 @@ export interface Reduced {
 	ended: { pairId: bigint; report: SyncPassReport | null; reached: boolean | null; failedKind?: ErrorKind }[]
 	// The pairs whose retry's pass ended without failing: the problems it left say how it went.
 	settling: string[]
+	// The pairs whose pass showed the server answers again after an outage: their problems count again.
+	answered: string[]
 }
 
 // The server could not be reached, or not trusted, at the pair's last word on it.
@@ -182,13 +190,18 @@ function passHalt(sdk: NativeSdk, report: SyncPassReport): DesktopSyncHalt | nul
 	return connection === "certificateUnverified" ? connection : (halt(sdk, report.halted) ?? connection)
 }
 
+// The actions the engine announces before it runs them.
 const BEGIN_KINDS = {
-	Uploading: "uploaded",
-	Downloading: "downloaded",
 	CreatingRemoteDir: "createdRemoteDirectory",
 	CreatingLocalDir: "createdLocalDirectory",
 	TrashingRemote: "trashedRemote",
 	DeletingLocal: "deletedLocal"
+} as const
+
+// The file transfers, which the engine announces once they landed, after their progress; a failed one never is.
+const LANDED = {
+	Uploading: { kind: "uploaded", direction: "upload" },
+	Downloading: { kind: "downloaded", direction: "download" }
 } as const
 
 function applied(report: SyncPassReport): boolean {
@@ -206,18 +219,29 @@ function applied(report: SyncPassReport): boolean {
 	)
 }
 
-// The action in flight is done: the next one began or the pass completed.
-function finishPending(runtime: PairRuntime, activity: NativeActivity[]): void {
-	if (runtime.pending !== null) {
-		activity.push(runtime.pending)
-		runtime.pending = null
+// The actions in flight are done, all but the newest `keep`: the next one began, a transfer moved, landed or failed, or
+// the pass was interrupted or completed.
+function finishPending(runtime: PairRuntime, activity: NativeActivity[], keep = 0): void {
+	if (runtime.pending.length > keep) {
+		activity.push(...runtime.pending.splice(0, runtime.pending.length - keep))
 	}
 }
 
 function begin(runtime: PairRuntime, activity: NativeActivity[], entry: NativeActivity): void {
-	finishPending(runtime, activity)
-	runtime.pending = entry
+	// Another remote create or trash can be of the same request as those before it, which then still can fail.
+	const bulk = entry.kind === BEGIN_KINDS.CreatingRemoteDir || entry.kind === BEGIN_KINDS.TrashingRemote
+
+	finishPending(runtime, activity, bulk && runtime.pending[0]?.kind === entry.kind ? ENGINE_BULK_CHUNK - 1 : 0)
+	runtime.pending.push(entry)
 	runtime.done++
+}
+
+// Whether `entry` failed with the action the engine reports failed at `relPath`, which for a move is where it was going.
+// A directory that could not be made takes along the ones under it, which the engine does not always tell of.
+function failedWith(entry: NativeActivity, relPath: string): boolean {
+	const path = entry.to ?? entry.relPath
+
+	return path === relPath || (entry.kind === BEGIN_KINDS.CreatingRemoteDir && path?.startsWith(`${relPath}/`) === true)
 }
 
 // The pass that serves the retry ended: one that failed says so at once, otherwise the problems it left decide.
@@ -248,18 +272,8 @@ function endPass(runtime: PairRuntime): void {
 	runtime.planned = null
 	runtime.done = 0
 	runtime.transfers = []
-	runtime.pending = null
+	runtime.pending = []
 	runtime.stage = null
-}
-
-// Adds a transfer in front, replacing an older entry for the same file.
-function started(runtime: PairRuntime, transfer: DesktopSyncTransfer): void {
-	runtime.transfers = [
-		transfer,
-		...runtime.transfers
-			.filter(entry => entry.relPath !== transfer.relPath || entry.direction !== transfer.direction)
-			.slice(0, SYNC_TRANSFERS_KEPT - 1)
-	]
 }
 
 // A pass tries the server again: its own end says how it went. The problems of the offline pass were the outage's, no
@@ -276,6 +290,17 @@ function retrying(runtime: PairRuntime): void {
 	}
 }
 
+// The events that show the server answered the pass. The engine's remote actions are announced once the pass holds the
+// drive lock, and a transfer moves bytes only after a request went through.
+const SERVER_ANSWERED = new Set<SyncPassEvent["event"]["tag"]>([
+	"Progress",
+	"Uploading",
+	"Downloading",
+	"CreatingRemoteDir",
+	"MovingRemote",
+	"TrashingRemote"
+])
+
 // The events after which the engine's list of a pair's problems can differ.
 const PROBLEMS_CHANGE = new Set<SyncPassEvent["event"]["tag"]>(["Planned", "ActionFailed", "PassCompleted", "PassFailed"])
 
@@ -285,6 +310,7 @@ export function reduceEvents(sdk: NativeSdk, state: Map<string, PairRuntime>, ev
 	const activity: NativeActivity[] = []
 	const ended: Reduced["ended"] = []
 	const settling: string[] = []
+	const answered: string[] = []
 	let authFailed = false
 
 	for (const { pairId: id, passId, emittedAtMs, event } of events) {
@@ -295,6 +321,12 @@ export function reduceEvents(sdk: NativeSdk, state: Map<string, PairRuntime>, ev
 		if (runtime === undefined) {
 			runtime = createPairRuntime()
 			state.set(pairId, runtime)
+		}
+
+		// Once per outage, not with every progress.
+		if (runtime.retryingOffline && SERVER_ANSWERED.has(event.tag)) {
+			runtime.retryingOffline = false
+			answered.push(pairId)
 		}
 
 		switch (event.tag) {
@@ -323,16 +355,17 @@ export function reduceEvents(sdk: NativeSdk, state: Map<string, PairRuntime>, ev
 				retrying(runtime)
 				break
 			case "Planned":
-				// The pass has the cloud listing: the server answered.
-				runtime.retryingOffline = false
 				runtime.planned = Number(event.inner.actions)
 				break
 			case "Uploading":
 			case "Downloading": {
 				const relPath = clipPath(event.inner.relPath)
+				const { kind, direction } = LANDED[event.tag]
 
-				begin(runtime, activity, { pairId, at, kind: BEGIN_KINDS[event.tag], relPath })
-				started(runtime, { relPath, direction: event.tag === "Uploading" ? "upload" : "download", bytes: 0, total: 0 })
+				finishPending(runtime, activity)
+				runtime.done++
+				runtime.transfers = runtime.transfers.filter(entry => entry.relPath !== relPath || entry.direction !== direction)
+				activity.push({ pairId, at, kind, relPath })
 				break
 			}
 			case "Progress": {
@@ -342,7 +375,10 @@ export function reduceEvents(sdk: NativeSdk, state: Map<string, PairRuntime>, ev
 				const bytes = Number(event.inner.bytes)
 				const total = Number(event.inner.total)
 
-				// The engine reports no end of its own: the last progress, at the full size, is it.
+				// No transfer runs beside the actions announced before they run.
+				finishPending(runtime, activity)
+
+				// All bytes moved: its end follows once the file landed or failed.
 				if (total > 0 && bytes >= total) {
 					if (transfer !== undefined) {
 						runtime.transfers = runtime.transfers.filter(entry => entry !== transfer)
@@ -351,7 +387,7 @@ export function reduceEvents(sdk: NativeSdk, state: Map<string, PairRuntime>, ev
 					transfer.bytes = bytes
 					transfer.total = total
 				} else {
-					started(runtime, { relPath, direction, bytes, total })
+					runtime.transfers = [{ relPath, direction, bytes, total }, ...runtime.transfers.slice(0, SYNC_TRANSFERS_KEPT - 1)]
 				}
 
 				break
@@ -401,8 +437,11 @@ export function reduceEvents(sdk: NativeSdk, state: Map<string, PairRuntime>, ev
 				const { failure } = event.inner
 				const relPath = clipPath(failure.relPath)
 
-				if (runtime.pending?.relPath === relPath) {
-					runtime.pending = null
+				if (failure.step === sdk.SyncFailureStep.Upload || failure.step === sdk.SyncFailureStep.Download) {
+					// A transfer's: the actions announced before it are done, a move to its own path too.
+					finishPending(runtime, activity)
+				} else if (runtime.pending.length > 0) {
+					runtime.pending = runtime.pending.filter(entry => !failedWith(entry, relPath))
 				}
 
 				runtime.transfers = runtime.transfers.filter(entry => entry.relPath !== relPath)
@@ -417,8 +456,8 @@ export function reduceEvents(sdk: NativeSdk, state: Map<string, PairRuntime>, ev
 				activity.push({ pairId, at, kind: "deletionsHeld", detail: event.inner.count.toString() })
 				break
 			case "Interrupted":
-				// The actions in flight were given up with the rest.
-				runtime.pending = null
+				// Only the transfers in flight were given up: a pass stops between announced actions, never within one.
+				finishPending(runtime, activity)
 				runtime.transfers = []
 				break
 			case "PassCompleted": {
@@ -507,7 +546,7 @@ export function reduceEvents(sdk: NativeSdk, state: Map<string, PairRuntime>, ev
 		}
 	}
 
-	return { changed: events.length > 0, activity, authFailed, ended, settling }
+	return { changed: events.length > 0, activity, authFailed, ended, settling, answered }
 }
 
 // A watch's status, published after every pass and when it starts or ends. `reached`: whether the server was reached,
@@ -597,8 +636,9 @@ function needsAttention(runtime: PairRuntime): boolean {
 export type ProblemCount = Pick<SyncProblemPage, "total" | "revision" | "groups">
 
 // The problems that ask for attention: all but an unreachable server's. The engine keeps trying those on its own, and
-// lists them until a pass that reached the server ends: from that pass's Planned on the pair is no longer offline, and
-// an action that fails as the connection drops is counted before the pass halts offline. The outage shows as offline.
+// lists them until a pass that reached the server ends: from the server's first answer to that pass on the pair is no
+// longer offline, and an action that fails as the connection drops is counted before the pass halts offline. The outage
+// shows as offline.
 export function attentionProblems(sdk: NativeSdk, counted: ProblemCount): number {
 	const outage = counted.groups.find(group => group.cause === sdk.SyncProblemCause.ServerUnreachable)?.count ?? 0n
 
@@ -978,11 +1018,16 @@ export function createRuntimeFeed(
 		events: events => {
 			const reduced = reduceEvents(sdk, state, events)
 
-			// What a pass meets is listed by its Planned and ActionFailed, and what ended is gone by its end.
+			// What a pass meets is listed by its Planned and ActionFailed, and what ended is gone by its end. The ones an
+			// outage's retry left uncounted count once the server answered it.
 			for (const { pairId, event } of events) {
 				if (PROBLEMS_CHANGE.has(event.tag)) {
 					recount.add(pairId.toString())
 				}
+			}
+
+			for (const pairId of reduced.answered) {
+				recount.add(pairId)
 			}
 
 			for (const pairId of reduced.settling) {
