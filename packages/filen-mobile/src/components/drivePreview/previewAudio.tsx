@@ -1,22 +1,35 @@
-import { useLayoutEffect, useState } from "react"
+import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 import View from "@/components/ui/view"
 import { AnimatedView } from "@/components/ui/animated"
 import Text from "@/components/ui/text"
 import { PressableScale } from "@/components/ui/pressables"
 import Ionicons from "@expo/vector-icons/Ionicons"
-import { type TextStyle, useWindowDimensions, ActivityIndicator } from "react-native"
+import { AppState, type TextStyle, useWindowDimensions, ActivityIndicator } from "react-native"
 import useAudioMetadataQuery from "@/features/audio/queries/useAudioMetadata.query"
 import useFileUrlQuery from "@/queries/useFileUrl.query"
+import useFileUriQuery from "@/queries/useFileUri.query"
+import useHttpStore from "@/stores/useHttp.store"
+import { ensureHttpProviderHealthy } from "@/components/http"
+import { isHttpProviderUrl, isHttpProviderUrlLive } from "@/lib/httpProviderUrl"
+import { normalizeFilePathForExpo } from "@/lib/paths"
 import { galleryItemFileSource } from "@/components/drivePreview/galleryRenderName"
 import useIsOnline from "@/hooks/useIsOnline"
+import useIsAppActive from "@/hooks/useIsAppActive"
 import UnavailableOfflineNotice from "@/components/drivePreview/unavailableOfflineNotice"
 import PreviewLoadFailedNotice from "@/components/drivePreview/previewLoadFailedNotice"
 import { PreviewMessage, PreviewSpinner } from "@/components/drivePreview/previewStatus"
 import { isUnavailableOffline } from "@/components/drivePreview/previewAvailability"
 import { ImageBackground, Image } from "@/components/ui/image"
 import { useResolveClassNames } from "@/hooks/useResolveClassNames"
-import { GestureDetector, type PanGestureConfig, type TapGestureConfig, useExclusiveGestures, usePanGesture, useTapGesture } from "react-native-gesture-handler"
+import {
+	GestureDetector,
+	type PanGestureConfig,
+	type TapGestureConfig,
+	useExclusiveGestures,
+	usePanGesture,
+	useTapGesture
+} from "react-native-gesture-handler"
 import { useSafeAreaInsets } from "react-native-safe-area-context"
 import { type SharedValue, useSharedValue, useAnimatedStyle, withSpring, useDerivedValue } from "react-native-reanimated"
 import { scheduleOnRN } from "react-native-worklets"
@@ -335,16 +348,131 @@ function usePlayerFailed(player: AudioPlayer): boolean {
 	return failedPlayer === player
 }
 
+// Carries the position and play state over to the player that replaces this one when the source URL changes:
+// a restarted provider issues new URLs, and a refused stream gives way to the downloaded copy.
+function useResumeOnSourceChange(player: AudioPlayer): void {
+	const resumeRef = useRef<{ currentTime: number; playing: boolean }>({ currentTime: 0, playing: false })
+
+	useLayoutEffect(() => {
+		let resume: { currentTime: number; playing: boolean } | null = resumeRef.current
+
+		const subscription = player.addListener("playbackStatusUpdate", status => {
+			// Seeking needs a loaded source, and a failed one reports no position.
+			if (!status.isLoaded) {
+				return
+			}
+
+			if (resume) {
+				const { currentTime, playing } = resume
+
+				resume = null
+
+				if (currentTime > 0) {
+					player.seekTo(currentTime)
+				}
+
+				if (playing) {
+					player.play()
+				}
+
+				return
+			}
+
+			resumeRef.current = {
+				// A finished track starts over.
+				currentTime: status.currentTime < status.duration ? status.currentTime : 0,
+				playing: status.timeControlStatus !== "paused" && !status.didJustFinish
+			}
+		})
+
+		return () => {
+			subscription.remove()
+		}
+	}, [player])
+}
+
+// Keeps the HTTP provider up in the background while `streaming`. One the system resumes there after an
+// interruption may find it gone: restarting it issues the URL the preview moves to.
+function useProviderHold(streaming: boolean): void {
+	useEffect(() => {
+		if (!streaming) {
+			return
+		}
+
+		const release = useHttpStore.getState().holdAudioStream()
+
+		if (AppState.currentState !== "active") {
+			ensureHttpProviderHealthy().catch(e => logger.warn("drivePreview", "audio provider recovery failed", { error: e }))
+		}
+
+		return release
+	}, [streaming])
+}
+
+// Whether the player failed on what `url` serves, not on a provider that is gone. No answer is asked for again
+// once the provider is healthy: a restarted one answers 404 for `url` and issues the one that replaces it.
+async function isStreamRefused(url: string): Promise<boolean> {
+	if (await isHttpProviderUrlLive(url)) {
+		return true
+	}
+
+	await ensureHttpProviderHealthy()
+
+	// Without a provider the local copy is all there is.
+	return useHttpStore.getState().getFileUrl === null || (await isHttpProviderUrlLive(url))
+}
+
+// Reports a provider URL the player failed on once it turns out to be refused. In the background a failed one
+// waits: the provider may be torn down there and is restarted when the app returns.
+function useRefusedStream(failedUrl: string | null, onRefused: (url: string) => void): void {
+	const isAppActive = useIsAppActive()
+
+	useEffect(() => {
+		if (failedUrl === null || !isAppActive) {
+			return
+		}
+
+		let cancelled = false
+
+		isStreamRefused(failedUrl)
+			.then(refused => {
+				if (refused && !cancelled) {
+					onRefused(failedUrl)
+				}
+			})
+			.catch(e => logger.warn("drivePreview", "audio stream check failed", { error: e }))
+
+		return () => {
+			cancelled = true
+		}
+	}, [failedUrl, isAppActive, onRefused])
+}
+
 const PreviewAudioInner = ({ item, metadata, fileUrl }: { item: GalleryItemTagged; metadata: Metadata; fileUrl: string }) => {
 	const { t } = useTranslation()
+	const isOnline = useIsOnline()
+	const [refusedUrl, setRefusedUrl] = useState<string | null>(null)
+	// AVPlayer goes by the stored mime for a provider URL and refuses some (audio/m4b, application/octet-stream),
+	// but plays the same bytes from a local copy, which has an extension.
+	const localCopyQuery = useFileUriQuery(galleryItemFileSource(item), {
+		enabled: refusedUrl === fileUrl
+	})
+	const localCopy = refusedUrl === fileUrl && localCopyQuery.data ? normalizeFilePathForExpo(localCopyQuery.data.uri) : null
+	const sourceUrl = localCopy ?? fileUrl
+	const isStream = isHttpProviderUrl(sourceUrl)
 	const dimensions = useWindowDimensions()
 	const insets = useSafeAreaInsets()
-	const player = useAudioPlayer(fileUrl, {
+	const player = useAudioPlayer(sourceUrl, {
 		updateInterval: 1000,
 		crossOrigin: "anonymous"
 	})
 	const status = useAudioPlayerStatus(player)
 	const failed = usePlayerFailed(player)
+
+	useResumeOnSourceChange(player)
+	// A stalled or still loading stream needs the provider as well.
+	useProviderHold(isStream && !failed && !status.didJustFinish && (status.timeControlStatus !== "paused" || !status.isLoaded))
+	useRefusedStream(failed && isStream ? sourceUrl : null, setRefusedUrl)
 
 	const isLoadingOrBuffering = status.isBuffering || !status.isLoaded
 	const isLandscape = dimensions.width > dimensions.height
@@ -354,7 +482,21 @@ const PreviewAudioInner = ({ item, metadata, fileUrl }: { item: GalleryItemTagge
 		audio.pause()
 	})
 
-	if (failed) {
+	if (failed && isStream && isUnavailableOffline(localCopyQuery, isOnline)) {
+		return <UnavailableOfflineNotice />
+	}
+
+	if (failed && isStream && localCopyQuery.status === "error") {
+		return (
+			<PreviewLoadFailedNotice
+				className="bg-transparent"
+				onRetry={() => localCopyQuery.refetch()}
+			/>
+		)
+	}
+
+	// A refused stream shows the loading state until its local copy is there.
+	if (failed && !isStream) {
 		return (
 			<PreviewMessage
 				icon="warning-outline"
@@ -495,7 +637,7 @@ const PreviewAudio = ({ item }: { item: GalleryItemTagged }) => {
 	const audioMetadataQuery = useAudioMetadataQuery(source)
 	// Resolved only once the tags are read: reading them pulls an uncached file into the file cache,
 	// which this URL then prefers, so playback reuses those bytes instead of streaming them again.
-	// Resolved after, never swapped: the player's source is fixed for its lifetime.
+	// A file whose tags are not read (audioCache.getMetadata) is streamed.
 	const fileUrlQuery = useFileUrlQuery(source, {
 		enabled: audioMetadataQuery.status === "success"
 	})
@@ -509,6 +651,15 @@ const PreviewAudio = ({ item }: { item: GalleryItemTagged }) => {
 			<PreviewLoadFailedNotice
 				className="bg-transparent"
 				onRetry={() => audioMetadataQuery.refetch()}
+			/>
+		)
+	}
+
+	if (fileUrlQuery.status === "error") {
+		return (
+			<PreviewLoadFailedNotice
+				className="bg-transparent"
+				onRetry={() => fileUrlQuery.refetch()}
 			/>
 		)
 	}

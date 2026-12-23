@@ -147,6 +147,11 @@ function destroyProviderLocked(): void {
 	console.log("http", "HTTP provider destroyed")
 }
 
+// A PiP video or a playing audio preview streams from the provider while the app is in the background.
+function isStreamingInBackground(): boolean {
+	return usePipStore.getState().activeKey !== null || useHttpStore.getState().activeAudioStreams > 0
+}
+
 function cancelGraceDestroy(): void {
 	if (graceDestroyTimer !== null) {
 		clearTimeout(graceDestroyTimer)
@@ -164,8 +169,8 @@ function scheduleGraceDestroy(): void {
 		run(() =>
 			mutex.withPermit(() => {
 				// Re-check under the mutex: the timer may thaw-fire on Android resume (timers freeze
-				// while the activity is paused), or a PiP session may have started since scheduling.
-				if (AppState.currentState === "active" || usePipStore.getState().activeKey !== null) {
+				// while the activity is paused), or a stream may have started since scheduling.
+				if (AppState.currentState === "active" || isStreamingInBackground()) {
 					return
 				}
 
@@ -183,8 +188,9 @@ function scheduleGraceDestroy(): void {
 // serially destroy+restart (the second would kill a freshly-healthy provider).
 let healthCheckInFlight: Promise<void> | null = null
 
-// Probe + recover the provider during a backgrounded PiP session. iOS may suspend the
-// process while the video is PAUSED in PiP, killing the listening socket; when the user resumes,
+// Probe + recover the provider during a backgrounded PiP session, or for an audio preview iOS resumes in the
+// background after an interruption (a call), when the pause already tore the provider down. iOS may suspend
+// the process while the video is PAUSED in PiP, killing the listening socket; when the user resumes,
 // the player's range requests would fail against a dead port. Any HTTP response (even the 400 the
 // Rust handler returns for a request without a token) proves liveness; connection refusal means dead —
 // restart. The new instance knows none of the old tokens: the URL query re-resolves, and players take
@@ -200,6 +206,7 @@ export async function ensureHttpProviderHealthy(): Promise<void> {
 		})
 
 		const port = useHttpStore.getState().port
+		const checkedHandle = httpHandle
 
 		if (port !== null && (await probeHttpProvider(`http://127.0.0.1:${port}/file?file=x`, "GET")) !== null) {
 			return
@@ -216,6 +223,11 @@ export async function ensureHttpProviderHealthy(): Promise<void> {
 		defer(() => {
 			mutex.release()
 		})
+
+		// Restarted while this waited, by the return to the foreground.
+		if (httpHandle && httpHandle !== checkedHandle) {
+			return
+		}
 
 		destroyProviderLocked()
 
@@ -237,10 +249,10 @@ const InnerHttp = ({ sdkClient }: { sdkClient: JsClientInterface }) => {
 			}
 
 			if (nextAppState === "background") {
-				// PiP session active → the provider must keep streaming. Otherwise
+				// PiP session or audio preview playing → the provider must keep streaming. Otherwise
 				// schedule the grace teardown — cancellable by PiP-start (event ordering is
 				// platform-dependent) and by a quick bounce back to "active".
-				if (usePipStore.getState().activeKey === null) {
+				if (!isStreamingInBackground()) {
 					scheduleGraceDestroy()
 				}
 
@@ -300,9 +312,24 @@ const InnerHttp = ({ sdkClient }: { sdkClient: JsClientInterface }) => {
 				}
 			)
 
+			// An audio preview that stops while backgrounded (paused, finished, closed) frees the provider. Not
+			// while "inactive": Siri or a call pauses it there under a still visible app, and a real background
+			// that follows schedules the teardown itself.
+			const unsubscribeAudioStreams = useHttpStore.subscribe(
+				state => state.activeAudioStreams,
+				activeAudioStreams => {
+					if (activeAudioStreams > 0) {
+						cancelGraceDestroy()
+					} else if (AppState.currentState === "background") {
+						scheduleGraceDestroy()
+					}
+				}
+			)
+
 			defer(() => {
 				appStateSubscription.remove()
 				unsubscribePip()
+				unsubscribeAudioStreams()
 			})
 
 			defer(() => {

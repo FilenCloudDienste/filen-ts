@@ -1,33 +1,53 @@
 // @vitest-environment happy-dom
 
-import { vi, describe, it, expect, beforeEach } from "vitest"
+import { vi, describe, it, expect, beforeEach, afterEach } from "vitest"
 import { createElement } from "react"
 import { render, cleanup, act } from "@testing-library/react"
 
-type PlayerStatus = { isLoaded: boolean; error: string | null }
+type PlayerStatus = {
+	isLoaded: boolean
+	error: string | null
+	currentTime?: number
+	duration?: number
+	timeControlStatus?: string
+	didJustFinish?: boolean
+}
 
-const { mockUseAudioMetadataQuery, mockUseFileUrlQuery, mockUseAudioPlayer, mockPlayer, statusListeners, statusHolder, onlineHolder } =
-	vi.hoisted(() => {
-		const listeners = new Set<(status: PlayerStatus) => void>()
-		const player = {
-			currentStatus: { playbackState: "ready" },
-			addListener: (_event: string, listener: (status: PlayerStatus) => void) => {
-				listeners.add(listener)
+const {
+	mockUseAudioMetadataQuery,
+	mockUseFileUrlQuery,
+	mockUseFileUriQuery,
+	mockEnsureHttpProviderHealthy,
+	mockUseAudioPlayer,
+	mockPlayer,
+	statusListeners,
+	statusHolder,
+	onlineHolder
+} = vi.hoisted(() => {
+	const listeners = new Set<(status: PlayerStatus) => void>()
+	const player = {
+		currentStatus: { playbackState: "ready" },
+		play: vi.fn(),
+		seekTo: vi.fn(),
+		addListener: (_event: string, listener: (status: PlayerStatus) => void) => {
+			listeners.add(listener)
 
-				return { remove: () => listeners.delete(listener) }
-			}
+			return { remove: () => listeners.delete(listener) }
 		}
+	}
 
-		return {
-			mockUseAudioMetadataQuery: vi.fn(),
-			mockUseFileUrlQuery: vi.fn(),
-			mockUseAudioPlayer: vi.fn(() => player),
-			mockPlayer: player,
-			statusListeners: listeners,
-			statusHolder: { status: {} as Record<string, unknown> },
-			onlineHolder: { online: true }
-		}
-	})
+	return {
+		mockUseAudioMetadataQuery: vi.fn(),
+		mockUseFileUrlQuery: vi.fn(),
+		mockUseFileUriQuery: vi.fn(),
+		mockEnsureHttpProviderHealthy: vi.fn(async () => {}),
+		mockUseAudioPlayer: vi.fn((_source: string) => player),
+		mockPlayer: player,
+		statusListeners: listeners,
+		statusHolder: { status: {} as Record<string, unknown> },
+		onlineHolder: { online: true }
+	}
+})
 
 // Any stub component renders its children; enough for the real PreviewAudio tree to mount.
 async function passthrough(testId?: string) {
@@ -54,8 +74,8 @@ vi.mock("@/components/ui/pressables", async () => {
 	const { createElement: h } = await import("react")
 
 	return {
-		PressableScale: (props: { children?: unknown; accessibilityRole?: string; accessibilityLabel?: string }) =>
-			h("div", { role: props.accessibilityRole, "aria-label": props.accessibilityLabel }, props.children as never)
+		PressableScale: (props: { children?: unknown; accessibilityRole?: string; accessibilityLabel?: string; onPress?: () => void }) =>
+			h("div", { role: props.accessibilityRole, "aria-label": props.accessibilityLabel, onClick: props.onPress }, props.children as never)
 	}
 })
 vi.mock("@/components/ui/image", async () => ({ ImageBackground: await passthrough(), Image: await passthrough() }))
@@ -82,6 +102,8 @@ vi.mock("expo-audio", () => ({
 vi.mock("@/features/audio/audio", () => ({ default: { setAudioMode: vi.fn(), pause: vi.fn() } }))
 vi.mock("@/features/audio/queries/useAudioMetadata.query", () => ({ default: mockUseAudioMetadataQuery }))
 vi.mock("@/queries/useFileUrl.query", () => ({ default: mockUseFileUrlQuery }))
+vi.mock("@/queries/useFileUri.query", () => ({ default: mockUseFileUriQuery }))
+vi.mock("@/components/http", () => ({ ensureHttpProviderHealthy: mockEnsureHttpProviderHealthy }))
 vi.mock("@/hooks/useIsOnline", () => ({ default: () => onlineHolder.online }))
 vi.mock("@/lib/decryption", () => ({ driveItemDisplayName: () => "song.mp3" }))
 vi.mock("@/components/drivePreview/gallery", () => ({ galleryItemKey: () => "song-uuid" }))
@@ -92,7 +114,9 @@ vi.mock("@filen/shared", async () => ({
 	cn: (...parts: (string | undefined)[]) => parts.filter(Boolean).join(" ")
 }))
 
+import { AppState } from "react-native"
 import PreviewAudio from "@/components/drivePreview/previewAudio"
+import useHttpStore from "@/stores/useHttp.store"
 
 const item = {
 	type: "drive",
@@ -111,9 +135,17 @@ beforeEach(() => {
 	onlineHolder.online = true
 	mockPlayer.currentStatus.playbackState = "ready"
 	statusHolder.status = { isLoaded: true, isBuffering: false, playing: false, currentTime: 0, duration: 10 }
-	mockUseAudioPlayer.mockClear()
+	mockUseAudioPlayer.mockReset()
+	mockUseAudioPlayer.mockImplementation(() => mockPlayer)
 	mockUseAudioMetadataQuery.mockReset()
 	mockUseFileUrlQuery.mockReset()
+	mockUseFileUriQuery.mockReset()
+	mockUseFileUriQuery.mockReturnValue({ status: "pending", fetchStatus: "idle", data: undefined })
+	mockEnsureHttpProviderHealthy.mockClear()
+	mockPlayer.play.mockClear()
+	mockPlayer.seekTo.mockClear()
+	AppState.currentState = "active"
+	useHttpStore.setState({ getFileUrl: null })
 	mockUseFileUrlQuery.mockImplementation((_source: unknown, options: { enabled: boolean }) =>
 		options.enabled
 			? { status: "success", fetchStatus: "idle", data: "file:///cache/song.mp3" }
@@ -163,6 +195,22 @@ describe("PreviewAudio — playback source", () => {
 
 		expect(getByTestId("offline-notice")).toBeTruthy()
 		expect(mockUseAudioPlayer).not.toHaveBeenCalled()
+	})
+
+	it("reports a URL that could not be resolved, with a retry of that lookup", () => {
+		const refetch = vi.fn()
+
+		mockUseAudioMetadataQuery.mockReturnValue({ status: "success", fetchStatus: "idle", data: null })
+		mockUseFileUrlQuery.mockReturnValue({ status: "error", fetchStatus: "idle", data: undefined, refetch })
+
+		const { container, queryByTestId, getByText } = renderAudio()
+
+		expect(queryByTestId("spinner")).toBeNull()
+		expect(container.textContent).toContain("preview_load_failed")
+
+		act(() => getByText("retry").click())
+
+		expect(refetch).toHaveBeenCalledTimes(1)
 	})
 })
 
@@ -236,5 +284,285 @@ describe("PreviewAudio — playback failure", () => {
 		mockPlayer.currentStatus.playbackState = "idle"
 
 		expect(renderAudio().container.textContent).toBe("preview_load_failed")
+	})
+})
+
+describe("PreviewAudio — streamed source", () => {
+	const STREAM_URL = "http://127.0.0.1:18199/file?token=a"
+	const LOCAL_URI = "file:///cache/song.m4b"
+
+	// A player per source, as useAudioPlayer creates them.
+	function createPlayer() {
+		const listeners = new Set<(status: PlayerStatus) => void>()
+
+		return {
+			currentStatus: { playbackState: "ready" },
+			play: vi.fn(),
+			seekTo: vi.fn(),
+			addListener: (_event: string, listener: (status: PlayerStatus) => void) => {
+				listeners.add(listener)
+
+				return { remove: () => listeners.delete(listener) }
+			},
+			emit: (status: PlayerStatus) => {
+				act(() => {
+					for (const listener of listeners) {
+						listener(status)
+					}
+				})
+			},
+			// Lets the check of the failed URL settle.
+			fail: async (error: string) => {
+				await act(async () => {
+					for (const listener of listeners) {
+						listener({ isLoaded: false, error })
+					}
+				})
+			}
+		}
+	}
+
+	let players: Map<string, ReturnType<typeof createPlayer>>
+	let fileUrl: { status: string; fetchStatus: string; data: string }
+	// What the provider still serves: a restarted one answers 404 for older URLs, a dead one not at all.
+	let provider: { up: boolean; urls: string[] }
+
+	function player(url: string): ReturnType<typeof createPlayer> {
+		const existing = players.get(url) ?? createPlayer()
+
+		players.set(url, existing)
+
+		return existing
+	}
+
+	function freshElement() {
+		return createElement(PreviewAudio, { item: { ...(item as object) } as never })
+	}
+
+	function localCopyEnabled(): boolean {
+		return mockUseFileUriQuery.mock.lastCall?.[1].enabled
+	}
+
+	// A started download is not cancelled by disabling its query again, so one render is enough.
+	function localCopyRequested(): boolean {
+		return mockUseFileUriQuery.mock.calls.some(([, options]) => options.enabled)
+	}
+
+	beforeEach(() => {
+		players = new Map()
+		fileUrl = { status: "success", fetchStatus: "idle", data: STREAM_URL }
+		provider = { up: true, urls: [STREAM_URL] }
+
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (url: string) => {
+				if (!provider.up) {
+					throw new TypeError("Network request failed")
+				}
+
+				return { ok: provider.urls.includes(url) }
+			})
+		)
+
+		useHttpStore.setState({ getFileUrl: () => STREAM_URL })
+		mockUseAudioPlayer.mockImplementation((source: string) => player(source) as never)
+		mockUseAudioMetadataQuery.mockReturnValue({ status: "success", fetchStatus: "idle", data: null })
+		mockUseFileUrlQuery.mockImplementation(() => fileUrl)
+		mockUseFileUriQuery.mockImplementation((_source: unknown, options: { enabled: boolean }) =>
+			options.enabled
+				? { status: "success", fetchStatus: "idle", data: { uri: LOCAL_URI } }
+				: { status: "pending", fetchStatus: "idle", data: undefined }
+		)
+	})
+
+	afterEach(() => {
+		vi.unstubAllGlobals()
+		mockEnsureHttpProviderHealthy.mockImplementation(async () => {})
+	})
+
+	it("plays the downloaded copy when the player refuses the stream, and fails only when that is refused too", async () => {
+		const { container } = renderAudio()
+
+		expect(localCopyEnabled()).toBe(false)
+
+		await player(STREAM_URL).fail("Cannot Open")
+
+		expect(mockUseAudioPlayer.mock.lastCall?.[0]).toBe(LOCAL_URI)
+		expect(container.textContent).not.toContain("preview_load_failed")
+
+		player(LOCAL_URI).emit({ isLoaded: false, error: "Cannot Open" })
+
+		expect(container.textContent).toBe("preview_load_failed")
+	})
+
+	it("keeps loading while the copy downloads and reports a failed download", async () => {
+		mockUseFileUriQuery.mockReturnValue({ status: "pending", fetchStatus: "fetching", data: undefined })
+		statusHolder.status = { ...statusHolder.status, isLoaded: false }
+
+		const { container, rerender, queryByTestId } = renderAudio()
+
+		await player(STREAM_URL).fail("Cannot Open")
+
+		expect(queryByTestId("spinner")).not.toBeNull()
+		expect(container.textContent).not.toContain("preview_load_failed")
+
+		mockUseFileUriQuery.mockReturnValue({ status: "error", fetchStatus: "idle", data: undefined })
+		rerender(freshElement())
+
+		expect(container.textContent).toContain("preview_load_failed")
+
+		onlineHolder.online = false
+		rerender(freshElement())
+
+		expect(queryByTestId("offline-notice")).not.toBeNull()
+	})
+
+	it("downloads nothing when the stream failed with its provider, also before the new URL is requested", async () => {
+		const { rerender } = renderAudio()
+		const restart = () => {
+			provider = { up: true, urls: [`${STREAM_URL}2`] }
+			useHttpStore.setState({ getFileUrl: () => `${STREAM_URL}2` })
+		}
+
+		provider.up = false
+		act(() => useHttpStore.setState({ getFileUrl: null }))
+		mockEnsureHttpProviderHealthy.mockImplementation(async () => restart())
+
+		await player(STREAM_URL).fail("Could not connect")
+
+		// The URL query is invalidated only after the restart: it is still idle in this render.
+		act(restart)
+
+		fileUrl = { ...fileUrl, fetchStatus: "fetching" }
+		rerender(freshElement())
+
+		fileUrl = { status: "success", fetchStatus: "idle", data: `${STREAM_URL}2` }
+		rerender(freshElement())
+
+		expect(mockUseAudioPlayer.mock.lastCall?.[0]).toBe(`${STREAM_URL}2`)
+		expect(localCopyRequested()).toBe(false)
+	})
+
+	it("downloads nothing when the socket died under a provider that still counts as up", async () => {
+		renderAudio()
+
+		provider.up = false
+		mockEnsureHttpProviderHealthy.mockImplementation(async () => {
+			provider = { up: true, urls: [`${STREAM_URL}2`] }
+		})
+
+		await player(STREAM_URL).fail("Could not connect")
+
+		expect(localCopyRequested()).toBe(false)
+		expect(mockEnsureHttpProviderHealthy).toHaveBeenCalledTimes(1)
+	})
+
+	it("asks again when a provider that is up gave no answer", async () => {
+		renderAudio()
+
+		provider.up = false
+		mockEnsureHttpProviderHealthy.mockImplementation(async () => {
+			provider.up = true
+		})
+
+		await player(STREAM_URL).fail("Cannot Open")
+
+		expect(mockUseAudioPlayer.mock.lastCall?.[0]).toBe(LOCAL_URI)
+	})
+
+	it("downloads the copy when the provider cannot be restarted", async () => {
+		renderAudio()
+
+		provider.up = false
+		act(() => useHttpStore.setState({ getFileUrl: null }))
+
+		await player(STREAM_URL).fail("Could not connect")
+
+		expect(mockUseAudioPlayer.mock.lastCall?.[0]).toBe(LOCAL_URI)
+	})
+
+	it("leaves a stream that failed in the background alone until the app returns", async () => {
+		const { rerender } = renderAudio()
+
+		AppState.currentState = "background"
+		rerender(freshElement())
+
+		await player(STREAM_URL).fail("Cannot Open")
+
+		expect(fetch).not.toHaveBeenCalled()
+		expect(mockEnsureHttpProviderHealthy).not.toHaveBeenCalled()
+		expect(localCopyRequested()).toBe(false)
+
+		AppState.currentState = "active"
+		await act(async () => rerender(freshElement()))
+
+		expect(mockUseAudioPlayer.mock.lastCall?.[0]).toBe(LOCAL_URI)
+	})
+
+	it.each([
+		["paused", 0],
+		["playing", 1]
+	])("goes on where a %s stream was when the provider issues a new URL", (timeControlStatus, plays) => {
+		const { rerender } = renderAudio()
+
+		player(STREAM_URL).emit({ isLoaded: true, error: null, currentTime: 0, duration: 100, timeControlStatus: "paused" })
+		player(STREAM_URL).emit({ isLoaded: true, error: null, currentTime: 42, duration: 100, timeControlStatus })
+
+		fileUrl = { ...fileUrl, data: `${STREAM_URL}2` }
+		rerender(freshElement())
+
+		const next = player(`${STREAM_URL}2`)
+
+		next.emit({ isLoaded: false, error: null })
+
+		expect(next.seekTo).not.toHaveBeenCalled()
+
+		next.emit({ isLoaded: true, error: null, currentTime: 0, duration: 100, timeControlStatus: "paused" })
+		next.emit({ isLoaded: true, error: null, currentTime: 42, duration: 100, timeControlStatus })
+
+		expect(next.seekTo.mock.calls).toEqual([[42]])
+		expect(next.play).toHaveBeenCalledTimes(plays)
+	})
+
+	it("holds the provider only while a stream plays", () => {
+		statusHolder.status = { ...statusHolder.status, timeControlStatus: "playing" }
+
+		const { rerender, unmount } = renderAudio()
+		const held = () => useHttpStore.getState().activeAudioStreams
+
+		expect(held()).toBe(1)
+
+		statusHolder.status = { ...statusHolder.status, timeControlStatus: "paused" }
+		rerender(freshElement())
+
+		expect(held()).toBe(0)
+
+		statusHolder.status = { ...statusHolder.status, timeControlStatus: "waitingToPlayAtSpecifiedRate" }
+		rerender(freshElement())
+
+		expect(held()).toBe(1)
+
+		fileUrl = { ...fileUrl, data: LOCAL_URI }
+		rerender(freshElement())
+
+		expect(held()).toBe(0)
+
+		fileUrl = { ...fileUrl, data: STREAM_URL }
+		rerender(freshElement())
+		unmount()
+
+		expect(held()).toBe(0)
+	})
+
+	it("recovers the provider when a stream resumes in the background", () => {
+		statusHolder.status = { ...statusHolder.status, timeControlStatus: "paused" }
+
+		const { rerender } = renderAudio()
+
+		AppState.currentState = "background"
+		statusHolder.status = { ...statusHolder.status, timeControlStatus: "playing" }
+		rerender(freshElement())
+
+		expect(mockEnsureHttpProviderHealthy).toHaveBeenCalledTimes(1)
 	})
 })

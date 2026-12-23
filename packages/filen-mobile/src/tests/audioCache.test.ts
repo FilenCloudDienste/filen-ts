@@ -1,4 +1,4 @@
-import { vi, describe, it, expect, beforeEach } from "vitest"
+import { vi, describe, it, expect, beforeEach, afterEach } from "vitest"
 
 vi.mock("expo-crypto", async () => await import("@/tests/mocks/expoCrypto"))
 
@@ -40,6 +40,7 @@ vi.mock("expo-image", () => ({
 
 vi.mock("@/constants", async () => await import("@/tests/mocks/constants"))
 
+import { Platform } from "react-native"
 import { fs, File, Directory } from "@/tests/mocks/expoFileSystem"
 import { serialize } from "@/lib/serializer"
 import { type DriveItem, type CacheItem } from "@/types"
@@ -778,6 +779,63 @@ describe("AudioCache", () => {
 			expect(result).not.toBeNull()
 			expect(result!.title).toBe("Solo Song")
 			expect(fileCache.get).not.toHaveBeenCalled()
+		})
+
+		// The mocked parse cap is 1024 bytes.
+		describe("a drive file whose tags can't be read", () => {
+			function stubDownload(uuid: string, name: string, size: number): void {
+				const audioFile = new File(`${FILE_CACHE_BASE_DIR}/${uuid}/${uuid}${extname(name)}`)
+
+				fs.set(audioFile.uri, new Uint8Array(size))
+				vi.mocked(fileCache.get).mockResolvedValueOnce(audioFile as any)
+			}
+
+			afterEach(() => {
+				Platform.OS = "ios"
+			})
+
+			it.each([
+				["over the parse cap", "mix.mp3", "audio/mpeg", 1025n],
+				["of a type the tag reader does not take", "voice.amr", "audio/amr", 10n]
+			])("is not downloaded on iOS when it is %s", async (_label, name, mime, size) => {
+				const cache = await createAudioCache()
+				const item = wrapDrive(driveFileItem("file", "uuid-no-tags", name, mime, { size }))
+
+				await expect(cache.getMetadata({ item })).resolves.toBeNull()
+				expect(fileCache.get).not.toHaveBeenCalled()
+			})
+
+			it("still loads and parses at the cap", async () => {
+				const cache = await createAudioCache()
+				const item = wrapDrive(driveFileItem("file", "uuid-cap", "song.mp3", "audio/mpeg", { size: 1024n }))
+
+				stubDownload("uuid-cap", "song.mp3", 1024)
+
+				expect((await cache.getMetadata({ item }))?.title).toBe("Test Song")
+				expect(fileCache.get).toHaveBeenCalledTimes(1)
+			})
+
+			it("is downloaded on Android, where a stream stops once the app is off screen", async () => {
+				Platform.OS = "android"
+
+				const cache = await createAudioCache()
+				const item = wrapDrive(driveFileItem("file", "uuid-android", "mix.mp3", "audio/mpeg", { size: 1025n }))
+
+				stubDownload("uuid-android", "mix.mp3", 1025)
+
+				await expect(cache.getMetadata({ item })).resolves.toBeNull()
+				expect(fileCache.get).toHaveBeenCalledTimes(1)
+			})
+
+			it("is downloaded for playback", async () => {
+				const cache = await createAudioCache()
+				const item = wrapDrive(driveFileItem("file", "uuid-playback", "mix.mp3", "audio/mpeg", { size: 1025n }))
+
+				stubDownload("uuid-playback", "mix.mp3", 1025)
+
+				expect((await cache.get({ item })).audio.exists).toBe(true)
+				expect(fileCache.get).toHaveBeenCalledTimes(1)
+			})
 		})
 	})
 

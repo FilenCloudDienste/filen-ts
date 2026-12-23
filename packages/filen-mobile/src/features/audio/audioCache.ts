@@ -1,4 +1,5 @@
 import * as FileSystem from "expo-file-system"
+import { Platform } from "react-native"
 import { fileTypeExtension } from "@/lib/previewType"
 import { Semaphore, run, runOrThrow, normalizeTrackTags } from "@filen/shared"
 import { DiskCache, cacheItemId, gcIdleUntil, planGcCapEviction, type GcSurvivor } from "@/lib/diskCache"
@@ -72,6 +73,29 @@ function deletePictureAt(uri: string): void {
 // downloaded file) falls through and parses as before, so this never regresses that case.
 function audioFileTooLargeToParse(sizeBytes: number | null | undefined): boolean {
 	return typeof sizeBytes === "number" && sizeBytes > AUDIO_METADATA_MAX_PARSE_SIZE_BYTES
+}
+
+// The type extension the preview reads, so a track typed only by its stored mime still gets its tags.
+function trackTypeExtension(item: CacheItem, name: string): string {
+	return fileTypeExtension(name, item.type === "drive" && isFileItem(item.data) ? item.data.data.decryptedMeta?.mime : undefined)
+}
+
+function canParseTags(typeExtension: string, sizeBytes: number | null | undefined): boolean {
+	return MUSIC_METADATA_SUPPORTED_EXTENSIONS.has(`.${typeExtension}`) && !audioFileTooLargeToParse(sizeBytes)
+}
+
+// Whether a drive file's name, type and declared size already rule its tags out, so the preview can stream it
+// instead of waiting for a download that reads nothing. iOS only: Android 15+ cuts the network of an app
+// that left the screen without a foreground service, so a streamed preview would go silent on a locked phone.
+function canSkipTagLoad(item: CacheItem): boolean {
+	if (Platform.OS !== "ios" || item.type !== "drive" || !isFileItem(item.data)) {
+		return false
+	}
+
+	const { decryptedMeta, size } = item.data.data
+
+	// The declared size is a bigint.
+	return !!decryptedMeta?.name && !canParseTags(trackTypeExtension(item, decryptedMeta.name), Number(size))
 }
 
 export type AudioLoadStats = {
@@ -173,11 +197,16 @@ export class AudioCache extends DiskCache {
 	}
 
 	// Single-file surfaces (the drive preview) where a full load is expected: sidecar, else download + parse.
+	// null without a download when there is nothing to parse and the file can be streamed.
 	public async getMetadata({ item, signal }: { item: CacheItem; signal?: AbortSignal }): Promise<Metadata> {
 		const cached = await this.getCachedMetadata({ item })
 
 		if (cached !== null) {
 			return cached
+		}
+
+		if (canSkipTagLoad(item)) {
+			return null
 		}
 
 		return (
@@ -281,15 +310,11 @@ export class AudioCache extends DiskCache {
 
 			let metadata: Metadata = null
 
-			// The type extension the preview reads, so a track typed only by its stored mime still gets its tags.
-			const typeExtension = fileTypeExtension(
-				name,
-				item.type === "drive" && isFileItem(item.data) ? item.data.data.decryptedMeta?.mime : undefined
-			)
+			const typeExtension = trackTypeExtension(item, name)
 
 			if (MUSIC_METADATA_SUPPORTED_EXTENSIONS.has(`.${typeExtension}`)) {
 				try {
-					if ((!metadataFile.exists || metadataFile.size === 0) && !audioFileTooLargeToParse(audioFile.size)) {
+					if ((!metadataFile.exists || metadataFile.size === 0) && canParseTags(typeExtension, audioFile.size)) {
 						if (!audioFile.exists) {
 							throw new Error("Audio file does not exist after download")
 						}
