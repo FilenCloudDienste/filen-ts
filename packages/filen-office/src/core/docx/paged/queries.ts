@@ -546,7 +546,8 @@ export function outlineLevels(session: Pick<DocxEditorSession, "formats" | "stor
 	const part = session.story.part
 	const styleLevels = new Map<string | null, number | undefined>()
 	// The outline level Word gives a built-in heading style (heading N, or a style based on one) whose definition
-	// sets none, or one an edit added that the file does not define yet: N − 1, fixed for those styles in Word.
+	// sets none, or one an edit added that the file does not define yet: N − 1, fixed for those styles in Word. A
+	// style that sets a level itself has it, whatever heading it is based on: only body text (9) gets here.
 	const headingStyleLevel = (styleId: string | null): number | undefined => {
 		const { styles, newStyles } = session.context
 		let id = styleId
@@ -558,6 +559,7 @@ export function outlineLevels(session: Pick<DocxEditorSession, "formats" | "stor
 			const heading = name === undefined ? undefined : headingLevelOfName(name)
 
 			if (heading !== undefined) return heading - 1
+			if (style?.paragraph.outlineLevel !== undefined) return undefined
 
 			id = style?.basedOn ?? null
 		}

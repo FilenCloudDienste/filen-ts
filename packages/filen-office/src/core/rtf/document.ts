@@ -55,16 +55,34 @@ export interface StyleDef {
 }
 
 const STYLE_TOGGLES = ["bold", "italic", "caps", "smallCaps", "strike", "dstrike", "hidden"] as const
+const STYLE_PARA_TOGGLES = ["keepNext", "keepLines", "pageBreakBefore", "contextualSpacing"] as const
+
+// The colour index of automatic text (RTF's default), past every \\cfN: a colour table may hold no automatic entry.
+const AUTOMATIC_COLOR = Number.MAX_SAFE_INTEGER
+
+// w:outlineLvl of body text, RTF's default (no \\outlinelevelN).
+const BODY_TEXT = 9
 
 // The properties a paragraph style is completed with (DocumentParts.completed), unset ones as in ParaProps and CharProps.
 type StyleValues = Readonly<
-	Pick<ParaProps, "before" | "after" | "line" | "left" | "right" | "firstLine" | "jc"> &
-		Pick<CharProps, (typeof STYLE_TOGGLES)[number] | "underline" | "size">
+	Pick<ParaProps, "before" | "after" | "line" | "left" | "right" | "firstLine" | "jc" | (typeof STYLE_PARA_TOGGLES)[number]> &
+		Pick<CharProps, (typeof STYLE_TOGGLES)[number] | "underline" | "size" | "spacing" | "position" | "vertAlign"> & {
+			// 0 to 9, undefined when unset.
+			outline: number | undefined
+			// "RRGGBB" or "auto", undefined when unset (or missing from the colour table).
+			color: string | undefined
+		}
 >
 
-// What `style` sets, else what `base` holds.
-function nearestValues({ para, char }: StyleDef, base: StyleValues | undefined): StyleValues {
+// The outline level `para` writes.
+function outlineOf(para: ParaProps): number | undefined {
+	return para.outline >= 0 && para.outline <= BODY_TEXT ? para.outline : undefined
+}
+
+// What `style` sets, else what `base` holds; `color` is the text colour it sets.
+function nearestValues({ para, char }: StyleDef, color: string | undefined, base: StyleValues | undefined): StyleValues {
 	const toggle = (key: (typeof STYLE_TOGGLES)[number]): Toggle => (char[key] === -1 ? (base?.[key] ?? -1) : char[key])
+	const paraToggle = (key: (typeof STYLE_PARA_TOGGLES)[number]): Toggle => (para[key] === -1 ? (base?.[key] ?? -1) : para[key])
 
 	return {
 		before: para.before ?? base?.before,
@@ -74,6 +92,11 @@ function nearestValues({ para, char }: StyleDef, base: StyleValues | undefined):
 		right: para.right ?? base?.right,
 		firstLine: para.firstLine ?? base?.firstLine,
 		jc: para.jc ?? base?.jc,
+		keepNext: paraToggle("keepNext"),
+		keepLines: paraToggle("keepLines"),
+		pageBreakBefore: paraToggle("pageBreakBefore"),
+		contextualSpacing: paraToggle("contextualSpacing"),
+		outline: outlineOf(para) ?? base?.outline,
 		bold: toggle("bold"),
 		italic: toggle("italic"),
 		caps: toggle("caps"),
@@ -82,7 +105,11 @@ function nearestValues({ para, char }: StyleDef, base: StyleValues | undefined):
 		dstrike: toggle("dstrike"),
 		hidden: toggle("hidden"),
 		underline: char.underline ?? base?.underline,
-		size: char.size === -1 ? (base?.size ?? -1) : char.size
+		size: char.size === -1 ? (base?.size ?? -1) : char.size,
+		color: color ?? base?.color,
+		spacing: char.spacing ?? base?.spacing,
+		position: char.position ?? base?.position,
+		vertAlign: char.vertAlign ?? base?.vertAlign
 	}
 }
 
@@ -301,7 +328,7 @@ export class DocumentParts implements StoryContext {
 	}
 
 	color(index: number): string | undefined {
-		return this.colorTable[index]
+		return index === AUTOMATIC_COLOR ? "auto" : this.colorTable[index]
 	}
 
 	setTables(colors: readonly (string | undefined)[], fonts: ReadonlyMap<number, FontEntry>): void {
@@ -980,16 +1007,27 @@ export class DocumentParts implements StoryContext {
 		if (para.right === undefined && (inherited.right ?? 0) !== 0) para.right = 0
 		if (para.firstLine === undefined && (inherited.firstLine ?? 0) !== 0) para.firstLine = 0
 		if (para.jc === undefined && (inherited.jc ?? "left") !== "left") para.jc = "left"
+		if (outlineOf(para) === undefined && (inherited.outline ?? BODY_TEXT) !== BODY_TEXT) para.outline = BODY_TEXT
 
+		for (const key of STYLE_PARA_TOGGLES) if (para[key] === -1 && inherited[key] === 1) para[key] = 0
 		for (const key of STYLE_TOGGLES) if (char[key] === -1 && inherited[key] !== -1 && inherited[key] !== 0) char[key] = 0
 
 		if (char.underline === undefined && (inherited.underline ?? "none") !== "none") char.underline = "none"
 		if (char.size === -1 && inherited.size !== -1 && inherited.size !== 24) char.size = 24
+		if (this.textColor(style) === undefined && (inherited.color ?? "auto") !== "auto") char.color = AUTOMATIC_COLOR
+		if (char.spacing === undefined && (inherited.spacing ?? 0) !== 0) char.spacing = 0
+		if (char.position === undefined && (inherited.position ?? 0) !== 0) char.position = 0
+		if (char.vertAlign === undefined && (inherited.vertAlign ?? "baseline") !== "baseline") char.vertAlign = "baseline"
 
 		para.cached = undefined
 		char.cached = undefined
 
 		return { para, char }
+	}
+
+	// The text colour `style` sets.
+	private textColor({ char }: StyleDef): string | undefined {
+		return char.color >= 0 ? this.color(char.color) : undefined
 	}
 
 	// The style \\sbasedonN names, of the same type.
@@ -1000,6 +1038,7 @@ export class DocumentParts implements StoryContext {
 	// What `style` sets or, where it sets nothing, the nearest style down its base chain does, kept in `known`: every
 	// chain is walked once. A chain that returns to a style ends there.
 	private valuesOf(style: StyleDef, known: Map<StyleDef, StyleValues>): StyleValues {
+		const nearest = (at: StyleDef, base: StyleValues | undefined): StyleValues => nearestValues(at, this.textColor(at), base)
 		const chain: StyleDef[] = []
 		const seen = new Set<StyleDef>()
 		let end: StyleDef | undefined = style
@@ -1014,15 +1053,15 @@ export class DocumentParts implements StoryContext {
 
 		// A cycle's first style after one pass around it has the values of all of it: what its last style inherits.
 		if (end !== undefined && values === undefined) {
-			for (let k = chain.length - 1, first = chain.indexOf(end); k >= first; k--) values = nearestValues(chain[k] as StyleDef, values)
+			for (let k = chain.length - 1, first = chain.indexOf(end); k >= first; k--) values = nearest(chain[k] as StyleDef, values)
 		}
 
 		for (let k = chain.length - 1; k >= 0; k--) {
-			values = nearestValues(chain[k] as StyleDef, values)
+			values = nearest(chain[k] as StyleDef, values)
 			known.set(chain[k] as StyleDef, values)
 		}
 
-		return values ?? nearestValues(style, undefined)
+		return values ?? nearest(style, undefined)
 	}
 
 	// Whether following \\sbasedonN from `style` returns to it; every chain is walked once.

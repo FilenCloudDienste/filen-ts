@@ -17,7 +17,7 @@ import {
 	outlineSectionEnd
 } from "../core/docx/paged/queries"
 import type { PagedEditor } from "../core/docx/paged/editor"
-import { STYLES_PART } from "./docxEditFixtures"
+import { NUMBERING_PART, STYLES_PART } from "./docxEditFixtures"
 import { buildDocx, p, type SyntheticDocx } from "./docxSynthetic"
 import { pagedEditor, settleAll } from "./pagedFixtures"
 
@@ -290,6 +290,44 @@ describe("outline navigation", () => {
 		expect(docxOutline(editor).entries.map(entry => [entry.level, entry.text])).toEqual([
 			[2, "Three"],
 			[2, "Derived"]
+		])
+		editor.dispose()
+	})
+
+	it("takes a style that sets body text over a heading, and one based on it, for body text", async () => {
+		const styles = STYLES_PART(
+			'<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>' +
+				'<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/><w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:style>' +
+				'<w:style w:type="paragraph" w:styleId="TOCHeading"><w:name w:val="TOC Heading"/><w:basedOn w:val="Heading1"/><w:pPr><w:outlineLvl w:val="9"/></w:pPr></w:style>' +
+				'<w:style w:type="paragraph" w:styleId="Mine"><w:name w:val="Mine"/><w:basedOn w:val="TOCHeading"/></w:style>' +
+				'<w:style w:type="paragraph" w:styleId="Listed"><w:name w:val="Listed"/><w:basedOn w:val="TOCHeading"/><w:pPr><w:numPr><w:numId w:val="1"/></w:numPr></w:pPr></w:style>' +
+				'<w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/><w:basedOn w:val="TOCHeading"/></w:style>'
+		)
+		const numbering = NUMBERING_PART(
+			'<w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>'
+		)
+		const list = '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>'
+		const { editor } = await pagedEditor(
+			buildDocx({
+				body:
+					h1("One") +
+					p("Contents", '<w:pStyle w:val="TOCHeading"/>') +
+					p("Derived", '<w:pStyle w:val="Mine"/>') +
+					p("Item", `<w:pStyle w:val="TOCHeading"/>${list}`) +
+					p("Styled item", '<w:pStyle w:val="Listed"/>') +
+					h2("Two"),
+				parts: [styles, numbering],
+				relationships: [
+					{ id: "rIdS", type: "styles", target: "styles.xml" },
+					{ id: "rIdN", type: "numbering", target: "numbering.xml" }
+				]
+			})
+		)
+
+		// A built-in heading keeps its own level whatever it is based on.
+		expect(docxOutline(editor).entries.map(entry => [entry.level, entry.text])).toEqual([
+			[0, "One"],
+			[1, "Two"]
 		])
 		editor.dispose()
 	})

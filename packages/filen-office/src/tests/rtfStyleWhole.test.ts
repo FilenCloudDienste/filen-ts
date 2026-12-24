@@ -1,7 +1,10 @@
 import { strFromU8, unzipSync } from "fflate"
 import { describe, expect, it } from "vitest"
+import { docxOutline } from "../core/docx/paged/queries"
 import { readRtf } from "../core/rtf/index"
+import { pagedEditor, settleAll } from "./pagedFixtures"
 import { latin1 } from "./rtfLatin1"
+import { editRtf, saveRtf } from "./rtfWriteFixtures"
 import { cpuMs } from "./timing"
 
 // An RTF style definition is whole (RTF 1.9.1: a style lists its formatting; \sbasedonN names the style it came
@@ -77,6 +80,90 @@ describe("RTF reader: styles", () => {
 		expect(all.get("Style2")).toContain('<w:jc w:val="left"/>')
 		expect(all.get("Style2")).toContain('<w:u w:val="none"/>')
 		expect(all.get("Style3")).toContain('<w:u w:val="none"/>')
+	})
+
+	it("writes the defaults a style leaves over a heading's outline level, pagination, colour and text effects", async () => {
+		// Every entry of the colour table is a colour: none stands for the automatic one.
+		const table = "{\\colortbl\\red0\\green0\\blue255;\\red255\\green0\\blue0;}"
+		const words = [
+			"",
+			"\\sbasedon0\\keepn\\keep\\pagebb\\contextualspace\\outlinelevel0\\cf1\\expndtw20\\up4\\super",
+			"\\sbasedon1",
+			"\\sbasedon1\\keepn\\outlinelevel1\\cf0\\sub",
+			"\\sbasedon0"
+		]
+		const all = byName(await styles(sheet(words.length, k => words[k] ?? "").replace("{\\stylesheet", () => `${table}{\\stylesheet`)))
+		const off = [
+			'<w:keepNext w:val="0"/>',
+			'<w:keepLines w:val="0"/>',
+			'<w:pageBreakBefore w:val="0"/>',
+			'<w:contextualSpacing w:val="0"/>',
+			'<w:outlineLvl w:val="9"/>',
+			'<w:color w:val="auto"/>',
+			'<w:spacing w:val="0"/>',
+			'<w:position w:val="0"/>',
+			'<w:vertAlign w:val="baseline"/>'
+		]
+		const set = (name: string): string[] => off.filter(markup => all.get(name)?.includes(markup) === true)
+
+		expect(set("Style1")).toEqual([])
+		expect(set("Style2")).toEqual(off)
+		// Its own values stay, a colour of the table's first entry included.
+		expect(set("Style3")).toEqual([off[1], off[2], off[3], off[6], off[7]])
+		expect(all.get("Style3")).toContain('<w:color w:val="0000FF"/>')
+		expect(all.get("Style3")).toContain('<w:outlineLvl w:val="1"/>')
+		// The base leaves them all at the default.
+		expect(all.get("Style4")).toBe('<w:name w:val="Style4"/><w:basedOn w:val="Normal"/>')
+	})
+
+	it("keeps text in a style without an outline level, based on a heading, out of the outline", async () => {
+		const result = await readRtf(
+			latin1(
+				"{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Arial;}}{\\stylesheet{\\s0 Normal;}" +
+					"{\\s1\\keepn\\outlinelevel0\\b\\sbasedon0 heading 1;}{\\s2\\sbasedon1 Body lead;}}" +
+					"\\pard\\plain\\s1\\keepn\\outlinelevel0\\b Head\\par\\pard\\plain\\s2 body text\\par}"
+			)
+		)
+
+		if (!result.ok) throw new Error(result.reason)
+
+		const { editor } = await pagedEditor(result.docx)
+
+		await settleAll(editor)
+		expect(docxOutline(editor).entries.map(entry => [entry.level, entry.text])).toEqual([[0, "Head"]])
+		editor.dispose()
+	})
+
+	it("saves a new style based on one that leaves its base's paragraph formatting", async () => {
+		const toggles = ["keepn", "keep", "pagebb", "contextualspace"]
+		const words = toggles.map(word => `\\${word}`).join("")
+		const entryOf = async (basedOn: string): Promise<string> => {
+			const editing = await editRtf(
+				latin1(
+					"{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Arial;}}{\\colortbl\\red0\\green0\\blue255;\\red255\\green0\\blue0;}{\\stylesheet{\\s0 Normal;}" +
+						`{\\s1${words}\\outlinelevel0\\cf1\\expndtw20\\up4\\super\\b\\sbasedon0 heading 1;}` +
+						`{\\s2\\sbasedon1 Body lead;}{\\s3${words}\\sbasedon2 Sub lead;}}\\pard\\plain\\s2 body text\\par}`
+				)
+			)
+
+			expect(
+				await editing.editor.execute({ type: "style.create", kind: "paragraph", name: "New lead", definition: { basedOn } })
+			).toBe(true)
+
+			return /\{\\s4[^}]*New lead;\}/u.exec(strFromU8((await saveRtf(editing)).bytes, true))?.[0] ?? ""
+		}
+		const written = (entry: string): string[] => toggles.filter(word => new RegExp(`\\\\${word}(?![a-z0-9])`, "u").test(entry))
+
+		// Paragraph toggles have no off word: the entry leaves them out, those a later style turns on again apart.
+		const off = await entryOf("Bodylead")
+
+		expect(off).toContain("\\sbasedon2")
+		expect(written(off)).toEqual([])
+
+		const on = await entryOf("Sublead")
+
+		expect(on).toContain("\\sbasedon3")
+		expect(written(on)).toEqual(toggles)
 	})
 
 	it("completes the styles of a cycle, and those based on one, from every member", async () => {
