@@ -111,12 +111,13 @@ onSignOutWritesHeld(() => {
 })
 
 // uuid -> live objectURL for a rendered thumbnail. Module-level for the tab's whole lifetime, bounded
-// to a viewport-derived LRU capacity (see thumbnailUrlCache.ts) — every entry is dropped either by
-// invalidateThumbnail (uuid rotation, or a caller giving up on a torn render) or by the LRU itself once
-// capacity is exceeded, never by a timer. Eviction always revokes through defaultThumbnailDeps: the
-// real objectURL registry is a single browser-global resource regardless of which deps a particular
-// caller injected to CREATE the url (tests inject fakes for that; production only ever uses
-// defaultThumbnailDeps, so this is the one wiring that matters at runtime).
+// to a viewport-derived LRU capacity (see thumbnailUrlCache.ts) — every entry is dropped by
+// invalidateThumbnail (uuid rotation, or a caller giving up on a torn render), by clearThumbnailUrls
+// (the stored thumbnails were wiped) or by the LRU itself once capacity is exceeded, never by a timer.
+// Eviction always revokes through defaultThumbnailDeps: the real objectURL registry is a single
+// browser-global resource regardless of which deps a particular caller injected to CREATE the url (tests
+// inject fakes for that; production only ever uses defaultThumbnailDeps, so this is the one wiring that
+// matters at runtime).
 const urls = createThumbnailUrlCache(computeThumbnailCapacity(0, 0, "list"), (_uuid, url) => {
 	defaultThumbnailDeps.revokeObjectUrl(url)
 })
@@ -702,6 +703,12 @@ export function invalidateThumbnail(uuid: string, deps: ThumbnailServiceDeps = d
 			failures.set(uuid, count - 1)
 		}
 	}
+}
+
+// Drops every rendered thumbnail's url. For a wipe of the stored thumbnails: a url backed by a stored file no longer
+// loads once the file is gone. Verdicts and strikes are about the files, not the store, and stay.
+export function clearThumbnailUrls(): void {
+	urls.clear()
 }
 
 // Resizes the bounded objectURL cache to whatever the current listing viewport can actually show —

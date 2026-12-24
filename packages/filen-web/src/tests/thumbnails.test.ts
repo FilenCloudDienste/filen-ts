@@ -22,6 +22,7 @@ const { readThumbnailBlobMock, deleteThumbnailMock } = vi.hoisted(() => ({
 vi.mock("@/features/drive/lib/thumbCache", () => ({ readThumbnailBlob: readThumbnailBlobMock, deleteThumbnail: deleteThumbnailMock }))
 
 import {
+	clearThumbnailUrls,
 	getThumbnailUrl,
 	invalidateThumbnail,
 	peekThumbnailUrl,
@@ -229,6 +230,25 @@ describe("peekThumbnailUrl", () => {
 		invalidateThumbnail(item.data.uuid, deps)
 
 		expect(peekThumbnailUrl(item.data.uuid)).toBeNull()
+	})
+})
+
+describe("clearThumbnailUrls", () => {
+	it("revokes every url and lets the next request make the thumbnail again", async () => {
+		const item = imageItem()
+		const generator = vi.fn(() => Promise.resolve({ type: "bytes" as const, bytes: new Uint8Array([1, 2, 3]) }))
+		const deps = depsWithGenerator(generator)
+		const revoked = vi.spyOn(defaultThumbnailDeps, "revokeObjectUrl").mockImplementation(() => undefined)
+		const url = await getThumbnailUrl(item, deps)
+
+		clearThumbnailUrls()
+
+		expect(revoked).toHaveBeenCalledWith(url)
+		expect(peekThumbnailUrl(item.data.uuid)).toBeNull()
+		await expect(getThumbnailUrl(item, deps)).resolves.not.toBeNull()
+		expect(generator).toHaveBeenCalledTimes(2)
+
+		revoked.mockRestore()
 	})
 })
 

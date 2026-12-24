@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest"
+import { BLOCK_BYTES } from "@filen/shared/videos"
 import { epsPreview, type EpsRangeReader } from "@/features/preview/lib/epsPreview"
 import { decodeEpsi, epsiSize, packEpsi } from "@/features/preview/lib/rasterCodecs/epsi"
 import { RasterBudgetError } from "@/features/preview/lib/rasterCodecs/raster"
@@ -29,14 +30,37 @@ const live = new AbortController().signal
 describe("epsPreview", () => {
 	it("reads a DOS EPS's TIFF section by range, never its PostScript", async () => {
 		const tiff = encodeTiff([{ width: 4, height: 2, rgb: [1, 2, 3] }])
-		const reader = readerOf(dosEps(tiff))
+		const reader = readerOf(dosEps(tiff, 2 * BLOCK_BYTES))
 
 		await expect(epsPreview(reader, live)).resolves.toEqual({ kind: "tiff", bytes: tiff })
-		expect(reader.reads[1]).toEqual([30 + plainEps().length, tiff.length])
+		expect(reader.reads).toEqual([
+			[0, BLOCK_BYTES],
+			[30 + plainEps().length + 2 * BLOCK_BYTES, tiff.length]
+		])
 	})
 
-	it("hands the TIFF section on as read, without a copy", async () => {
-		const reader = readerOf(dosEps(encodeTiff([{ width: 4, height: 2, rgb: [1, 2, 3] }])))
+	it("takes a TIFF section within the first block from the head, reading nothing more", async () => {
+		const tiff = encodeTiff([{ width: 4, height: 2, rgb: [1, 2, 3] }])
+		const reader = readerOf(dosEps(tiff, 100_000))
+
+		await expect(epsPreview(reader, live)).resolves.toEqual({ kind: "tiff", bytes: tiff })
+		expect(reader.reads).toEqual([[0, BLOCK_BYTES]])
+	})
+
+	it("reads a TIFF section reaching past the first block on from the head's end", async () => {
+		const tiff = Uint8Array.from({ length: 5_000 }, (_, index) => index % 251)
+		const start = BLOCK_BYTES - 2_000
+		const reader = readerOf(dosEps(tiff, start - 30 - plainEps().length))
+
+		await expect(epsPreview(reader, live)).resolves.toEqual({ kind: "tiff", bytes: tiff })
+		expect(reader.reads).toEqual([
+			[0, BLOCK_BYTES],
+			[BLOCK_BYTES, 3_000]
+		])
+	})
+
+	it("hands a TIFF section past the head on as read, without a copy", async () => {
+		const reader = readerOf(dosEps(encodeTiff([{ width: 4, height: 2, rgb: [1, 2, 3] }]), 2 * BLOCK_BYTES))
 		const preview = await epsPreview(reader, live)
 
 		expect(preview.kind === "tiff" ? preview.bytes : null).toBe(reader.returned[1])
@@ -75,10 +99,27 @@ describe("epsPreview", () => {
 
 		const reader = readerOf(file)
 
-		await epsPreview(reader, live)
+		const preview = await epsPreview(reader, live)
 
-		// 24 rows of 4 hex digits, and 4 bytes a line for "%" and its line end.
-		expect(reader.reads[1]?.[1]).toBe(24 * 4 + 24 * 4)
+		// The head alone, and of it (past the 9 bytes of the size) 24 rows of 4 hex digits and 4 bytes a line for "%" and
+		// its line end.
+		expect(reader.reads).toEqual([[0, BLOCK_BYTES]])
+		expect(preview.kind === "epsi" ? preview.bytes.length : 0).toBe(9 + 24 * 4 + 24 * 4)
+	})
+
+	it("reads an EPSI preview reaching past the first block on from the head's end", async () => {
+		const rows = Array.from({ length: 5_000 }, () => "0F".repeat(125))
+		const eps = epsiEps(1_000, 1, rows)
+		const reader = readerOf(eps)
+		const preview = await epsPreview(reader, live)
+		const start = new TextDecoder().decode(eps.subarray(0, 200)).indexOf("%0F")
+		const length = 5_000 * (250 + 4)
+
+		expect(preview.kind === "epsi" ? preview.bytes.subarray(9) : null).toEqual(eps.slice(start, start + length))
+		expect(reader.reads).toEqual([
+			[0, BLOCK_BYTES],
+			[BLOCK_BYTES, Math.min(start + length, eps.length) - BLOCK_BYTES]
+		])
 	})
 
 	it("refuses a preview declaring more hex than one may hold", async () => {

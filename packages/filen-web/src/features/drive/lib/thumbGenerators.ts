@@ -79,6 +79,8 @@ import { itemTypeExtension, needsContentSniff } from "@/features/drive/lib/previ
 import { sniffJxlUpright } from "@/features/preview/lib/imageSniff/jxl"
 import { sniffPsd } from "@/features/preview/lib/imageSniff/psd"
 import { epsPreview } from "@/features/preview/lib/epsPreview"
+import { headedRange } from "@/features/preview/lib/origin/headedRange"
+import { PDF_HEADER_HEAD_BYTES, hasPdfHeader } from "@/features/preview/lib/contentSniff.logic"
 import { displayRaster } from "@/features/preview/lib/rasterDecode"
 import { isRasterBudgetError } from "@/features/preview/lib/rasterCodecs/raster"
 import { supportsNativeImage } from "@/lib/nativeImageSupport"
@@ -123,6 +125,17 @@ export const DRIVE_THUMB_READERS: ThumbByteReaders = {
 	makeSdkThumbnailFromFile: (file, maxWidth, maxHeight, lossyQuality) =>
 		thumbnailSdk.makeThumbnailFromFile(file, maxWidth, maxHeight, lossyQuality),
 	keyframeRecords: () => ({ probes: probeRecords, hints: frameHints })
+}
+
+// Reads of the file an upload still holds, for a generator that reads only through its readers' byte calls (raster, psd
+// and eps; the illustrator, pdf and video ones open an origin).
+function localThumbReaders(file: File): ThumbByteReaders {
+	return {
+		...DRIVE_THUMB_READERS,
+		heldScope: null,
+		downloadFileBytes: async () => new Uint8Array(await file.arrayBuffer()),
+		readFileBytesRange: async (_file, start, end) => new Uint8Array(await file.slice(start, end).arrayBuffer())
+	}
 }
 
 // svg and a small pdf are the generations that pull a whole file into JS memory, through the same buffered
@@ -203,8 +216,9 @@ export const generateSdkThumb: ThumbGenerator = item => sdkThumb(DRIVE_THUMB_REA
 // production instead of racing it with a server-side one.
 //
 // Gated on thumbnailCategory of the uploaded file, not on a local extension guess — that keeps the
-// SDK's own canMakeThumbnail as the single source of truth here too. An svg, a video and a pdf are
-// made here too, by the very code the drive-side arm runs, from the local file instead of a download.
+// SDK's own canMakeThumbnail as the single source of truth here too. Every other category but
+// a transport stream is made here too, by the very code the drive-side arm runs, from the local file
+// instead of a download.
 //
 // Sequenced AFTER the upload resolves, never overlapped with it: both legs read the same browser File,
 // and an overlap would be correct but would read the same local file twice at once for no gain.
@@ -230,9 +244,39 @@ export function warmUploadThumbnail(uploaded: SdkFile, file: File): void {
 	// which the drive-side arm would read identically; only a failure leaves the uuid to it.
 	if (category === "svg") {
 		seedThumbnail(item, async () => {
-			const result = await svgThumbOf(new Uint8Array(await file.arrayBuffer()), itemTypeExtension(item) === "svgz")
+			return asSeedResult(await svgThumbOf(new Uint8Array(await file.arrayBuffer()), itemTypeExtension(item) === "svgz"))
+		})
 
-			return result.type === "bytes" ? result : { type: result.type === "unavailable" ? "none" : "unanswered" }
+		return
+	}
+
+	// The drive-side generators themselves, over the local file; a failure (a local read, the SDK's worker) says nothing
+	// about the file.
+	if (category === "raster" || category === "psd" || category === "eps") {
+		const base = asDirectoryOrFile(item)
+
+		if (base.type !== "file") {
+			return
+		}
+
+		const generate = category === "raster" ? rasterThumb : category === "psd" ? psdThumb : epsThumb
+
+		seedThumbnail(item, () =>
+			withGenerationSlot(category, async () => asSeedResult(await generate(localThumbReaders(file), base, UNSTOPPED)))
+		)
+
+		return
+	}
+
+	// The local head settles whether a PDF is inside, as the drive-side arm's read of it would.
+	if (category === "illustrator") {
+		seedLocalThumb(item, "illustrator", async () => {
+			const head = new Uint8Array(await file.slice(0, PDF_HEADER_HEAD_BYTES).arrayBuffer())
+			const verdict = SNIFF_VERDICTS.pdfCompatible[hasPdfHeader(head) ? 0 : 1]
+
+			recordItemVerdict(item, verdict, "authed")
+
+			return verdict === "pdfCompatible" ? await localPdfThumb(file, uploaded.uuid) : { type: "unavailable", reason: "unsupported" }
 		})
 
 		return
@@ -268,16 +312,7 @@ export function warmUploadThumbnail(uploaded: SdkFile, file: File): void {
 	}
 
 	if (category === "pdf") {
-		seedLocalThumb(item, "pdf", async () => {
-			const read = { failed: false }
-			const source = await localPdfSource(file, () => {
-				read.failed = true
-			})
-			const result = source === null ? null : await renderPdfThumb(source, uploaded.uuid, UNSTOPPED)
-
-			// A local file that could not be read says nothing about the file.
-			return read.failed ? null : result
-		})
+		seedLocalThumb(item, "pdf", () => localPdfThumb(file, uploaded.uuid))
 
 		return
 	}
@@ -317,11 +352,20 @@ export function warmUploadThumbnail(uploaded: SdkFile, file: File): void {
 	)
 }
 
-// A local video or pdf production: a browser decode, so it takes a generation slot like the drive-side
-// one it replaces (see withGenerationSlot). Its failure is settled as "none": the drive-side arm would
-// run this same code over these same bytes, only after downloading them. Null says nothing about the
-// file: a local file that could not be read, or a video the drive-side arm reads another way.
-function seedLocalThumb(item: DriveItem, category: "video" | "pdf", produce: () => Promise<ThumbGenerationResult | null>): void {
+// What a generation over the local bytes answers its seat: only its verdict is about the file.
+function asSeedResult(result: ThumbGenerationResult): ThumbSeedResult {
+	return result.type === "bytes" ? result : { type: result.type === "unavailable" ? "none" : "unanswered" }
+}
+
+// A local video or pdf production (an Illustrator file's pdf too): a browser decode, so it takes a generation
+// slot like the drive-side one it replaces (see withGenerationSlot). Its failure is settled as "none": the
+// drive-side arm would run this same code over these same bytes, only after downloading them. Null says
+// nothing about the file: a local file that could not be read, or a video the drive-side arm reads another way.
+function seedLocalThumb(
+	item: DriveItem,
+	category: "video" | "pdf" | "illustrator",
+	produce: () => Promise<ThumbGenerationResult | null>
+): void {
 	seedThumbnail(item, () =>
 		withGenerationSlot(category, async (): Promise<ThumbSeedResult> => {
 			const result = await produce()
@@ -969,8 +1013,8 @@ async function svgThumb(readers: ThumbByteReaders, item: BaseFileItem, signal: A
 
 export const generateSvgThumb: ThumbGenerator = (item, signal) => svgThumb(DRIVE_THUMB_READERS, item, signal)
 
-// What a raster thumbnail reads of a larger file before deciding to read it whole: every header sits within it.
-const RASTER_THUMB_HEAD_BYTES = 64 * 1024
+// What a raster or Photoshop thumbnail reads of a file first: one SDK block, which any shorter read fetches whole too.
+const THUMB_HEAD_BYTES = BLOCK_BYTES
 
 // The file's bytes `start` to `end` (or those a preview already holds), stopped when `signal` aborts.
 async function readFileRange(
@@ -1026,8 +1070,9 @@ async function rasterThumb(readers: ThumbByteReaders, item: BaseFileItem, signal
 
 	try {
 		// Its header first, from a head read: one past the budget costs that, not the whole file. A small file's head is
-		// the file.
-		const head = size <= RASTER_THUMB_HEAD_BYTES ? null : await readFileRange(readers, item, 0, RASTER_THUMB_HEAD_BYTES, signal)
+		// the file. A larger one is then read whole, its first block again: only a whole read is checked against the
+		// file's hash.
+		const head = size <= THUMB_HEAD_BYTES ? null : await readFileRange(readers, item, 0, THUMB_HEAD_BYTES, signal)
 		const headed = head === null ? null : sniffJxlUpright(head, size)
 
 		if (headed !== null && headed.width * headed.height > thumbnail()) {
@@ -1066,8 +1111,7 @@ async function rasterThumb(readers: ThumbByteReaders, item: BaseFileItem, signal
 	}
 }
 
-// A Photoshop file's head, and how far its image resources may be read to find the embedded thumbnail.
-const PSD_THUMB_HEAD_BYTES = 64 * 1024
+// How far a Photoshop file's image resources may be read to find the embedded thumbnail.
 const PSD_THUMB_RESOURCES_MAX = 16 * 1024 * 1024
 
 // A Photoshop file (PSB too): the JPEG thumbnail Photoshop 5.0 and later embed (image resource 1036), found from range
@@ -1076,22 +1120,17 @@ const PSD_THUMB_RESOURCES_MAX = 16 * 1024 * 1024
 // not used.
 async function psdThumb(readers: ThumbByteReaders, item: BaseFileItem, signal: AbortSignal): Promise<ThumbGenerationResult> {
 	const size = Number(item.data.size)
+	const read = (start: number, end: number): Promise<Uint8Array> => readFileRange(readers, item, start, end, signal)
 
 	try {
-		let head = await readFileRange(readers, item, 0, Math.min(size, PSD_THUMB_HEAD_BYTES), signal)
+		let head = await read(0, Math.min(size, THUMB_HEAD_BYTES))
 		let psd = sniffPsd(head, size)
 
 		if (psd !== null && psd.thumbnail?.id !== 1036 && psd.resources === "needsMore") {
 			const reach = Math.min(size, PSD_THUMB_RESOURCES_MAX, psd.resourcesEnd ?? PSD_THUMB_RESOURCES_MAX)
 
 			if (reach > head.length) {
-				// On from the head's end: the head is not read again.
-				const rest = await readFileRange(readers, item, head.length, reach, signal)
-				const whole = new Uint8Array(head.length + rest.length)
-
-				whole.set(head)
-				whole.set(rest, head.length)
-				head = whole
+				head = await headedRange(head, 0, reach, read)
 				psd = sniffPsd(head, size)
 			}
 		}
@@ -1106,9 +1145,7 @@ async function psdThumb(readers: ThumbByteReaders, item: BaseFileItem, signal: A
 			return { type: "unavailable", reason: "unsupported" }
 		}
 
-		const end = thumbnail.offset + thumbnail.length
-		const jpeg =
-			end <= head.length ? head.slice(thumbnail.offset, end) : await readFileRange(readers, item, thumbnail.offset, end, signal)
+		const jpeg = await headedRange(head, thumbnail.offset, thumbnail.offset + thumbnail.length, read)
 		const result = await readers.makeSdkThumbnailFromFile(
 			new File([jpeg as Uint8Array<ArrayBuffer>], "thumbnail.jpg", { type: "image/jpeg" }),
 			THUMB_MAX_DIM,
@@ -1146,23 +1183,14 @@ async function illustratorThumb(readers: ThumbByteReaders, item: BaseFileItem, s
 		return { type: "failed" }
 	}
 
-	const meta = item.data.decryptedMeta
-
-	if (meta !== null) {
-		recordContentVerdict({ uuid: item.data.uuid, name: meta.name, mime: meta.mime, size: item.data.size }, verdict, {
-			memoryOnly: readers.access !== "authed"
-		})
-	}
+	recordItemVerdict(item, verdict, readers.access)
 
 	return verdict === "pdfCompatible" ? await pdfThumb(readers, item, signal) : { type: "unavailable", reason: "unsupported" }
 }
 
-// Keeps what a `.ts`'s first TS_SNIFF_BYTES say, decided as the open-time probe decides it (transportStreamOfHead);
-// true for a transport stream.
-function recordTransportStreamHead(item: DriveItem, head: Uint8Array, access: OriginAccess): boolean {
+// Keeps what a read said about the item's file; past the tab only for the session's own reads.
+function recordItemVerdict(item: DriveItem, verdict: FileVerdict, access: OriginAccess): void {
 	const base = asDirectoryOrFile(item)
-	const size = Number(base.data.size)
-	const verdict = SNIFF_VERDICTS.transportStream[transportStreamOfHead(head, size) === null ? 1 : 0]
 	const meta = base.type === "file" ? base.data.decryptedMeta : null
 
 	if (meta !== null) {
@@ -1170,6 +1198,15 @@ function recordTransportStreamHead(item: DriveItem, head: Uint8Array, access: Or
 			memoryOnly: access !== "authed"
 		})
 	}
+}
+
+// Keeps what a `.ts`'s first TS_SNIFF_BYTES say, decided as the open-time probe decides it (transportStreamOfHead);
+// true for a transport stream.
+function recordTransportStreamHead(item: DriveItem, head: Uint8Array, access: OriginAccess): boolean {
+	const size = Number(asDirectoryOrFile(item).data.size)
+	const verdict = SNIFF_VERDICTS.transportStream[transportStreamOfHead(head, size) === null ? 1 : 0]
+
+	recordItemVerdict(item, verdict, access)
 
 	return verdict === "transportStream"
 }
@@ -1410,6 +1447,17 @@ async function localPdfSource(file: File, onUnreadable: () => void): Promise<Pdf
 
 		return null
 	}
+}
+
+// Page 1 of a local pdf; null when the file could not be read, which says nothing about it.
+async function localPdfThumb(file: File, uuid: string): Promise<ThumbGenerationResult | null> {
+	const read = { failed: false }
+	const source = await localPdfSource(file, () => {
+		read.failed = true
+	})
+	const result = source === null ? null : await renderPdfThumb(source, uuid, UNSTOPPED)
+
+	return read.failed ? null : result
 }
 
 // The bytes a preview holds, read by range: only what pdf.js asks for is copied (it transfers what it is handed, and

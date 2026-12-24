@@ -390,6 +390,13 @@ export class TrackMetadataService {
 		})
 	}
 
+	// For a wipe of the stored thumbnails: a url backed by a stored file no longer loads once the file is gone. Each
+	// cover may be read from its track once more; tags and running reads stay.
+	public clearCoverUrls(): void {
+		this.coverUrls.clear()
+		this.refreshed.clear()
+	}
+
 	// The thumbnail the player hands to its own cover cache: from the thumbnail cache when the track has
 	// been read before (no network), otherwise from a priority read of the track itself. null when the track
 	// could not be read this time.
@@ -408,7 +415,12 @@ export class TrackMetadataService {
 		}
 
 		if (known !== undefined) {
-			const cached = await this.deps.readThumbnail(track.uuid).catch(() => null)
+			// Copied into memory: the player keeps its few covers for as long as it runs, and a blob of the stored file
+			// is dead once that file is deleted.
+			const cached = await this.deps
+				.readThumbnail(track.uuid)
+				.then(async stored => (stored !== null ? new Blob([await stored.arrayBuffer()], { type: stored.type }) : null))
+				.catch(() => null)
 
 			if (cached !== null) {
 				return { cover: cached }

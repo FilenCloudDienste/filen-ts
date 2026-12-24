@@ -11,6 +11,8 @@ const mocks = vi.hoisted(() => ({
 	opfsTreeBytes: vi.fn<(segments: readonly string[]) => Promise<number>>(),
 	wipeThumbnailStore: vi.fn<() => Promise<void>>(),
 	wipeLinkThumbnailStore: vi.fn<() => Promise<void>>(),
+	clearThumbnailUrls: vi.fn(),
+	clearCoverUrls: vi.fn(),
 	wipeArtStore: vi.fn<() => Promise<void>>(),
 	wipeVideoIndexStore: vi.fn<() => Promise<void>>(),
 	resetTrackTags: vi.fn(),
@@ -33,9 +35,11 @@ vi.mock("@/lib/storage/adapter", () => ({
 }))
 vi.mock("@/lib/storage/opfs", () => ({ opfsTreeBytes: mocks.opfsTreeBytes }))
 vi.mock("@/features/drive/lib/thumbCache", () => ({ wipeThumbnailStore: mocks.wipeThumbnailStore }))
+vi.mock("@/features/drive/lib/thumbnails", () => ({ clearThumbnailUrls: mocks.clearThumbnailUrls }))
 vi.mock("@/features/publicLinks/lib/thumbCache", () => ({ wipeLinkThumbnailStore: mocks.wipeLinkThumbnailStore }))
 vi.mock("@/features/videos/lib/artStore", () => ({ wipeArtStore: mocks.wipeArtStore }))
 vi.mock("@/features/videos/lib/indexStore", () => ({ wipeVideoIndexStore: mocks.wipeVideoIndexStore }))
+vi.mock("@/features/audio/lib/trackMetadata", () => ({ trackMetadata: { clearCoverUrls: mocks.clearCoverUrls } }))
 vi.mock("@/features/audio/store/useTrackTagsStore", () => ({ resetTrackTags: mocks.resetTrackTags }))
 vi.mock("@/features/audio/lib/trackEdges", () => ({ resetTrackEdges: mocks.resetTrackEdges }))
 vi.mock("@/features/assistant/store/assistantSession", () => ({ removeAssistantModel: mocks.removeAssistantModel }))
@@ -101,6 +105,8 @@ beforeEach(() => {
 	mocks.kvPrefixBytes.mockReset().mockImplementation(prefixes => Promise.resolve(prefixes.map(() => 10)))
 	mocks.vacuumDatabase.mockReset().mockResolvedValue(0)
 	mocks.opfsTreeBytes.mockReset().mockResolvedValue(100)
+	mocks.clearThumbnailUrls.mockReset()
+	mocks.clearCoverUrls.mockReset()
 	mocks.resetTrackTags.mockReset()
 	mocks.removeAssistantModel.mockReset().mockResolvedValue(undefined)
 	mocks.deleteModels.mockReset().mockResolvedValue(undefined)
@@ -169,6 +175,30 @@ describe("clearRow", () => {
 		expect(mocks.wipeLinkThumbnailStore).toHaveBeenCalledOnce()
 		expect(mocks.kvDeletePrefix).not.toHaveBeenCalled()
 		expect(mocks.vacuumDatabase).not.toHaveBeenCalled()
+	})
+
+	it("drops this tab's thumbnail and cover urls once both trees are wiped, a failed wipe included", async () => {
+		const events: string[] = []
+		const links = Promise.withResolvers<undefined>()
+
+		mocks.clearThumbnailUrls.mockImplementation(() => {
+			events.push("urls")
+		})
+		mocks.clearCoverUrls.mockImplementation(() => {
+			events.push("covers")
+		})
+		mocks.wipeThumbnailStore.mockRejectedValue(new Error("busy"))
+		mocks.wipeLinkThumbnailStore.mockImplementation(async () => {
+			await links.promise
+			events.push("links")
+		})
+
+		const cleared = clearRow("thumbnails")
+
+		links.resolve(undefined)
+
+		await expect(cleared).rejects.toBeInstanceOf(CacheClearError)
+		expect(events).toEqual(["links", "urls", "covers"])
 	})
 
 	it("clears Videos artwork, index and every derived kv family, then compacts", async () => {

@@ -1,5 +1,6 @@
 import { THUMB_DIR_ROOT } from "@/features/drive/lib/thumbnails.logic"
 import { wipeThumbnailStore } from "@/features/drive/lib/thumbCache"
+import { clearThumbnailUrls } from "@/features/drive/lib/thumbnails"
 import { LINK_THUMB_DIR_ROOT } from "@/features/publicLinks/lib/thumbCache.logic"
 import { wipeLinkThumbnailStore } from "@/features/publicLinks/lib/thumbCache"
 import { ART_DIR_ROOT } from "@/features/videos/lib/artStore.logic"
@@ -11,6 +12,7 @@ import { TRACK_TAGS_KV_PREFIX } from "@/features/audio/lib/trackTags.logic"
 import { resetTrackTags } from "@/features/audio/store/useTrackTagsStore"
 import { TRACK_EDGES_KV_PREFIX } from "@/features/audio/lib/smoothTransitions.types"
 import { resetTrackEdges } from "@/features/audio/lib/trackEdges"
+import { trackMetadata } from "@/features/audio/lib/trackMetadata"
 import { MODEL_LOCK, MODELS_DIRECTORY, deleteModels } from "@/features/assistant/runtime/modelStore"
 import { removeAssistantModel } from "@/features/assistant/store/assistantSession"
 import { useAssistantStore } from "@/features/assistant/store/useAssistantStore"
@@ -131,7 +133,14 @@ async function settleAll(work: readonly Promise<unknown>[]): Promise<void> {
 async function clearRowNow(row: ClearableRow): Promise<ClearOutcome> {
 	switch (row) {
 		case "thumbnails":
-			await settleAll([wipeThumbnailStore(), wipeLinkThumbnailStore()])
+			try {
+				await settleAll([wipeThumbnailStore(), wipeLinkThumbnailStore()])
+			} finally {
+				// This tab's urls point at the stored files; a wipe that failed may have deleted some.
+				clearThumbnailUrls()
+				trackMetadata.clearCoverUrls()
+			}
+
 			break
 		case "videos":
 			await settleAll([wipeArtStore(), wipeVideoIndexStore(), ...VIDEO_CACHE_KV_PREFIXES.map(prefix => kvDeletePrefix(prefix))])

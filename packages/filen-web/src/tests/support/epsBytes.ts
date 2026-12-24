@@ -8,9 +8,13 @@ export function plainEps(): Uint8Array {
 }
 
 // A DOS EPS: the 30-byte header (magic, then the PostScript, WMF and TIFF sections' offsets and lengths, little
-// endian, and a checksum of 0xFFFF), the PostScript, then the TIFF.
-export function dosEps(tiff: Uint8Array | null): Uint8Array {
-	const postScript = plainEps()
+// endian, and a checksum of 0xFFFF), the PostScript (followed by `padding` spaces), then the TIFF.
+export function dosEps(tiff: Uint8Array | null, padding = 0): Uint8Array {
+	const program = plainEps()
+	const postScript = new Uint8Array(program.length + padding).fill(0x20)
+
+	postScript.set(program)
+
 	const header = new Uint8Array(30)
 	const view = new DataView(header.buffer)
 

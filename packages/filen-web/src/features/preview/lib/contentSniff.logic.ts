@@ -39,7 +39,7 @@ export function isZipHead(head: Uint8Array): boolean {
 // §7.5.2 lets readers find it there, after bytes another program put first). The whole header lies within it: pdf.js
 // finds no header starting past byte 1019.
 const PDF_HEADER = Uint8Array.from("%PDF-", char => char.charCodeAt(0))
-const PDF_HEADER_HEAD_BYTES = 1024
+export const PDF_HEADER_HEAD_BYTES = 1024
 
 export function hasPdfHeader(head: Uint8Array): boolean {
 	const last = Math.min(PDF_HEADER_HEAD_BYTES, head.length) - PDF_HEADER.length

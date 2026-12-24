@@ -710,6 +710,98 @@ describe("warmUploadThumbnail", () => {
 		await expect(produce()).resolves.toEqual({ type: "none" })
 		expect(makeSdkThumbnailFromFileMock).not.toHaveBeenCalled()
 	})
+
+	describe("formats read for the preview they carry", () => {
+		const JXL = Uint8Array.from([0xff, 0x0a, 0x6a, 0x17, 0x03, 0x00])
+		const JPEG = Uint8Array.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4, 0xff, 0xd9])
+		const TIFF = encodeTiff([{ width: 4, height: 2, rgb: [1, 2, 3] }])
+
+		function upload(name: string, mime: string, bytes: Uint8Array): { uploaded: SdkFile; file: File } {
+			return {
+				uploaded: namedFile(name, mime, { size: BigInt(bytes.length) }),
+				file: new File([bytes as Uint8Array<ArrayBuffer>], name)
+			}
+		}
+
+		beforeEach(() => {
+			supportsNativeImageMock.mockResolvedValue(true)
+			thumbnailRasterMock.mockResolvedValue(new Uint8Array([9]))
+			makeSdkThumbnailFromFileMock.mockResolvedValue({
+				type: "thumbnail",
+				bytes: new Uint8Array([9]),
+				width: 1,
+				height: 1,
+				fromEmbeddedPreview: false
+			})
+		})
+
+		afterEach(() => {
+			expect(downloadFileBytesMock).not.toHaveBeenCalled()
+			expect(readFileBytesRangeMock).not.toHaveBeenCalled()
+			expect(runContentSniffMock).not.toHaveBeenCalled()
+			expect(openOriginRangeSourceMock).not.toHaveBeenCalled()
+		})
+
+		it.each([
+			["raster", "photo.jxl", "image/jxl", JXL],
+			["psd", "art.psd", "image/vnd.adobe.photoshop", encodePsd(40, 30, { thumbnail: { id: 1036, jpeg: JPEG } })],
+			["eps", "figure.eps", "application/postscript", dosEps(TIFF)]
+		])("seeds a %s from the local file in its generation slot, never downloading it", async (category, name, mime, bytes) => {
+			const { uploaded, file } = upload(name, mime, bytes)
+
+			warmUploadThumbnail(uploaded, file)
+
+			await expect(seededProduction()()).resolves.toEqual({ type: "bytes", bytes: new Uint8Array([9]) })
+			expect(withGenerationSlotMock.mock.calls.map(call => call[0])).toEqual([category])
+		})
+
+		it("settles one without a preview as 'none', and leaves a failed draw or local read unanswered", async () => {
+			const { uploaded, file } = upload("figure.eps", "application/postscript", plainEps())
+
+			warmUploadThumbnail(uploaded, file)
+			await expect(seededProduction()()).resolves.toEqual({ type: "none" })
+
+			seedThumbnailMock.mockClear()
+			makeSdkThumbnailFromFileMock.mockRejectedValue(new Error("worker died"))
+
+			const psd = upload("art.psd", "image/vnd.adobe.photoshop", encodePsd(40, 30, { thumbnail: { id: 1036, jpeg: JPEG } }))
+
+			warmUploadThumbnail(psd.uploaded, psd.file)
+			await expect(seededProduction()()).resolves.toEqual({ type: "unanswered" })
+
+			seedThumbnailMock.mockClear()
+
+			const jxl = upload("photo.jxl", "image/jxl", JXL)
+
+			vi.spyOn(jxl.file, "arrayBuffer").mockRejectedValue(new DOMException("gone", "NotReadableError"))
+			warmUploadThumbnail(jxl.uploaded, jxl.file)
+			await expect(seededProduction()()).resolves.toEqual({ type: "unanswered" })
+		})
+
+		it("draws an Illustrator file's PDF from the local file, keeping its verdict", async () => {
+			const bytes = new TextEncoder().encode("%PDF-1.6\n%AI")
+			const { uploaded, file } = upload("logo.ai", "application/illustrator", bytes)
+
+			getDocumentMock.mockImplementation(() => ({ promise: Promise.reject(new Error("broken pdf")), destroy: taskDestroyMock }))
+
+			warmUploadThumbnail(uploaded, file)
+
+			await expect(seededProduction()()).resolves.toEqual({ type: "none" })
+			expect((getDocumentMock.mock.calls[0]?.[0] as { data: Uint8Array }).data).toEqual(bytes)
+			expect(withGenerationSlotMock.mock.calls.map(call => call[0])).toEqual(["illustrator"])
+			expect(fileKindVerdict(uploaded.uuid)).toBe("pdfCompatible")
+		})
+
+		it("has none for a PostScript-only Illustrator file, opening no pdf", async () => {
+			const { uploaded, file } = upload("logo.ai", "application/illustrator", plainEps())
+
+			warmUploadThumbnail(uploaded, file)
+
+			await expect(seededProduction()()).resolves.toEqual({ type: "none" })
+			expect(getDocumentMock).not.toHaveBeenCalled()
+			expect(fileKindVerdict(uploaded.uuid)).toBe("notPdfCompatible")
+		})
+	})
 })
 
 // The branches reachable before an <img> is created; the rasterising itself is proven live (the e2e leg).
@@ -1001,17 +1093,38 @@ describe("generatePsdThumb", () => {
 	})
 
 	it("reads on to the resources' end when the thumbnail lies past the head", async () => {
-		const file = encodePsd(400, 300, { padding: 70_000, thumbnail: { id: 1036, jpeg: JPEG } })
+		const file = encodePsd(400, 300, { padding: MIB + 70_000, thumbnail: { id: 1036, jpeg: JPEG } })
 
 		serve(file)
 
 		await expect(generatePsdThumb(psdItem(file.length), live())).resolves.toEqual({ type: "bytes", bytes: new Uint8Array([7]) })
 		const reads = readFileBytesRangeMock.mock.calls.map(call => call.slice(1, 3))
 
-		expect(reads[0]).toEqual([0, 64 * 1024])
+		expect(reads[0]).toEqual([0, MIB])
 		// On from the head's end, never from 0 again.
-		expect(reads[1]?.[0]).toBe(64 * 1024)
+		expect(reads[1]?.[0]).toBe(MIB)
 		expect(new Uint8Array((await makeSdkThumbnailFromFileMock.mock.calls[0]?.[0].arrayBuffer()) ?? new ArrayBuffer(0))).toEqual(JPEG)
+	})
+
+	it("makes one read where the resources end within the file's first block", async () => {
+		const file = encodePsd(400, 300, { padding: 70_000, thumbnail: { id: 1036, jpeg: JPEG } })
+
+		serve(file)
+
+		await expect(generatePsdThumb(psdItem(file.length), live())).resolves.toEqual({ type: "bytes", bytes: new Uint8Array([7]) })
+		expect(readFileBytesRangeMock).toHaveBeenCalledOnce()
+		expect(new Uint8Array((await makeSdkThumbnailFromFileMock.mock.calls[0]?.[0].arrayBuffer()) ?? new ArrayBuffer(0))).toEqual(JPEG)
+	})
+
+	it("reads an embedded JPEG reaching past the head on from the head's end", async () => {
+		const jpeg = Uint8Array.from({ length: 5_000 }, (_, index) => index % 251)
+		const file = encodePsd(400, 300, { padding: MIB - 2_000, thumbnail: { id: 1036, jpeg } })
+
+		serve(file)
+
+		await expect(generatePsdThumb(psdItem(file.length), live())).resolves.toEqual({ type: "bytes", bytes: new Uint8Array([7]) })
+		expect(readFileBytesRangeMock.mock.calls.map(call => call[1])).toEqual([0, MIB])
+		expect(new Uint8Array((await makeSdkThumbnailFromFileMock.mock.calls[0]?.[0].arrayBuffer()) ?? new ArrayBuffer(0))).toEqual(jpeg)
 	})
 
 	it("has none without a Photoshop 5 thumbnail (none, or only the BGR one of Photoshop 4)", async () => {
@@ -1078,8 +1191,19 @@ describe("generateRasterThumb", () => {
 			type: "unavailable",
 			reason: "overBudget"
 		})
-		expect(readFileBytesRangeMock.mock.calls[0]?.slice(1, 3)).toEqual([0, 64 * 1024])
+		expect(readFileBytesRangeMock.mock.calls[0]?.slice(1, 3)).toEqual([0, MIB])
 		expect(downloadFileBytesMock).not.toHaveBeenCalled()
+	})
+
+	it("reads a file of one block or less once", async () => {
+		supportsNativeImageMock.mockResolvedValue(true)
+		readFileBytesRangeMock.mockResolvedValue(JXL_1000.slice())
+		downloadFileBytesMock.mockResolvedValue(JXL_1000.slice())
+		thumbnailRasterMock.mockResolvedValue(new Uint8Array([9]))
+
+		await expect(generateRasterThumb(jxlItem(BigInt(MIB)), live())).resolves.toEqual({ type: "bytes", bytes: new Uint8Array([9]) })
+		expect(downloadFileBytesMock).toHaveBeenCalledOnce()
+		expect(readFileBytesRangeMock).not.toHaveBeenCalled()
 	})
 
 	it("draws a JPEG XL turned by its orientation at its upright size", async () => {

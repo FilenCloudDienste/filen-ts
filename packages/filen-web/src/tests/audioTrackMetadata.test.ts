@@ -610,6 +610,30 @@ describe("TrackMetadataService", () => {
 		expect(deps.readRemote).not.toHaveBeenCalled()
 	})
 
+	it("clearCoverUrls drops every cover URL and allows one more read of the file, keeping the tags", async () => {
+		const { service, deps } = makeService()
+
+		putTrackTags("a", record({ cover: true }))
+		deps.readRemote.mockResolvedValue(parsed(new Uint8Array([1])))
+
+		await service.request(track("a"), { refresh: true }).promise
+		expect(service.peekCoverUrl("a")).toBe("blob:1")
+
+		service.clearCoverUrls()
+
+		expect(deps.revokeObjectUrl.mock.calls).toEqual([["blob:1"]])
+		expect(service.peekCoverUrl("a")).toBeNull()
+		expect(getTrackTags("a")).toMatchObject({ cover: true })
+
+		expect(await service.loadCoverUrl("a")).toBeNull()
+		expect(deps.readThumbnail).toHaveBeenCalledTimes(1)
+
+		await service.request(track("a"), { refresh: true }).promise
+
+		expect(service.peekCoverUrl("a")).toBe("blob:2")
+		expect(deps.readRemote).toHaveBeenCalledTimes(2)
+	})
+
 	describe("playbackCover", () => {
 		it("costs nothing for a track known to have no cover", async () => {
 			const { service, deps } = makeService()
@@ -630,6 +654,33 @@ describe("TrackMetadataService", () => {
 
 			expect(await service.playbackCover(track("a"))).toEqual({ cover: thumb })
 			expect(deps.readRemote).not.toHaveBeenCalled()
+		})
+
+		it("hands the player its own copy of a stored cover, which outlives the stored file", async () => {
+			const { service, deps } = makeService()
+			const stored = new Blob(["thumb"], { type: "image/webp" })
+
+			putTrackTags("a", record({ cover: true }))
+			deps.readThumbnail.mockResolvedValue(stored)
+
+			const cover = (await service.playbackCover(track("a")))?.cover
+
+			expect(cover).not.toBe(stored)
+			expect(cover?.type).toBe("image/webp")
+			expect(await cover?.text()).toBe("thumb")
+		})
+
+		it("reads the track again when the stored cover is deleted before it is copied", async () => {
+			const { service, deps } = makeService()
+			const stored = new Blob(["thumb"])
+
+			vi.spyOn(stored, "arrayBuffer").mockRejectedValue(new DOMException("gone", "NotFoundError"))
+			putTrackTags("a", record({ cover: true }))
+			deps.readThumbnail.mockResolvedValue(stored)
+			deps.readRemote.mockResolvedValue(parsed(new Uint8Array([1])))
+
+			expect((await service.playbackCover(track("a")))?.cover?.size).toBe(1)
+			expect(deps.readRemote).toHaveBeenCalledTimes(1)
 		})
 
 		it("resolves null when the track could not be read", async () => {

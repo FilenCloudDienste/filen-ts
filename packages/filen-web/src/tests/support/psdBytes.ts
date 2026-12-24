@@ -27,10 +27,10 @@ function resource(id: number, data: Uint8Array): number[] {
 }
 
 export function encodePsd(width: number, height: number, options: PsdOptions = {}): Uint8Array {
-	const resources: number[] = []
+	let resources: number[] = []
 
 	if (options.padding !== undefined) {
-		resources.push(...resource(1000, new Uint8Array(options.padding)))
+		resources = resource(1000, new Uint8Array(options.padding))
 	}
 
 	if (options.thumbnail !== undefined) {
@@ -48,7 +48,7 @@ export function encodePsd(width: number, height: number, options: PsdOptions = {
 			...u16(1)
 		]
 
-		resources.push(...resource(options.thumbnail.id, Uint8Array.from([...header, ...jpeg])))
+		resources = resources.concat(resource(options.thumbnail.id, Uint8Array.from([...header, ...jpeg])))
 	}
 
 	const header = [

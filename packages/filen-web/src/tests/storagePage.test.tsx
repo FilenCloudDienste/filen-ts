@@ -38,9 +38,11 @@ vi.mock("@/lib/storage/adapter", () => ({
 }))
 vi.mock("@/lib/storage/opfs", () => ({ opfsTreeBytes: mocks.opfsTreeBytes }))
 vi.mock("@/features/drive/lib/thumbCache", () => ({ wipeThumbnailStore: mocks.wipeThumbnailStore }))
+vi.mock("@/features/drive/lib/thumbnails", () => ({ clearThumbnailUrls: vi.fn() }))
 vi.mock("@/features/publicLinks/lib/thumbCache", () => ({ wipeLinkThumbnailStore: mocks.wipeLinkThumbnailStore }))
 vi.mock("@/features/videos/lib/artStore", () => ({ wipeArtStore: () => Promise.resolve() }))
 vi.mock("@/features/videos/lib/indexStore", () => ({ wipeVideoIndexStore: () => Promise.resolve() }))
+vi.mock("@/features/audio/lib/trackMetadata", () => ({ trackMetadata: { clearCoverUrls: vi.fn() } }))
 vi.mock("@/features/audio/store/useTrackTagsStore", () => ({ resetTrackTags: vi.fn() }))
 vi.mock("@/features/assistant/store/assistantSession", () => ({ removeAssistantModel: mocks.removeAssistantModel }))
 vi.mock("@/features/assistant/store/useAssistantStore", () => ({

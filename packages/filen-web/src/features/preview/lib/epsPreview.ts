@@ -1,3 +1,5 @@
+import { BLOCK_BYTES } from "@filen/shared/videos"
+import { headedRange } from "@/features/preview/lib/origin/headedRange"
 import { sniffEps } from "@/features/preview/lib/imageSniff/eps"
 import { EPSI_MAX_HEX_DIGITS, epsiHexDigits, packEpsi } from "@/features/preview/lib/rasterCodecs/epsi"
 
@@ -5,6 +7,7 @@ import { EPSI_MAX_HEX_DIGITS, epsiHexDigits, packEpsi } from "@/features/preview
 // EPSI preview (packed with the size its %%BeginPreview line declares). Its PostScript is never read.
 
 export type EpsPreview =
+	// Perhaps a view of a larger buffer.
 	| { readonly kind: "tiff"; readonly bytes: Uint8Array }
 	| { readonly kind: "epsi"; readonly bytes: Uint8Array }
 	// A WMF preview (nothing here draws one), or none.
@@ -27,8 +30,11 @@ export const EPS_TIFF_MAX_BYTES = 64 * 1024 * 1024
 const EPSI_LINE_OVERHEAD = 4
 
 export async function epsPreview(reader: EpsRangeReader, signal: AbortSignal, maxTiffBytes = EPS_TIFF_MAX_BYTES): Promise<EpsPreview> {
-	const head = await reader.read(0, EPS_HEAD_BYTES, signal)
-	const eps = sniffEps(head, reader.size)
+	// The whole first block, which any read of the head fetches: a preview starting in it is taken from there.
+	const head = await reader.read(0, BLOCK_BYTES, signal)
+	const eps = sniffEps(head.subarray(0, EPS_HEAD_BYTES), reader.size)
+	const section = (offset: number, length: number): Promise<Uint8Array> =>
+		headedRange(head, offset, offset + length, (start, end) => reader.read(start, end - start, signal))
 
 	if (eps === null) {
 		return { kind: "unreadable" }
@@ -42,7 +48,7 @@ export async function epsPreview(reader: EpsRangeReader, signal: AbortSignal, ma
 
 			return eps.tiff.length > maxTiffBytes
 				? { kind: "tooLarge" }
-				: { kind: "tiff", bytes: await reader.read(eps.tiff.offset, eps.tiff.length, signal) }
+				: { kind: "tiff", bytes: await section(eps.tiff.offset, eps.tiff.length) }
 		case "epsi": {
 			const { preview } = eps
 			const digits = epsiHexDigits(preview)
@@ -54,7 +60,7 @@ export async function epsPreview(reader: EpsRangeReader, signal: AbortSignal, ma
 			// What the rows' hex needs and no more: the PostScript after the preview is never read.
 			const length = Math.min(digits + preview.lines * EPSI_LINE_OVERHEAD, reader.size - preview.dataStart)
 
-			return { kind: "epsi", bytes: packEpsi(preview, await reader.read(preview.dataStart, length, signal)) }
+			return { kind: "epsi", bytes: packEpsi(preview, await section(preview.dataStart, length)) }
 		}
 		case "plain":
 			return { kind: "none" }
