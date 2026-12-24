@@ -88,6 +88,56 @@ describe("RTF shapes drawn from their properties", () => {
 		expect(xml.match(/<wps:wsp>/gu)?.length).toBe(1)
 	})
 
+	const place = "\\shpleft-1797\\shptop-720\\shpright1083\\shpbottom720\\shpbxcolumn\\shpbxignore\\shpbypara\\shpbyignore\\shpwr3"
+	const placed = (posh: number, relh: number | undefined, posv: number, relv: number | undefined): string =>
+		sp("posh", posh) +
+		(relh === undefined ? "" : sp("posrelh", relh)) +
+		sp("posv", posv) +
+		(relv === undefined ? "" : sp("posrelv", relv))
+	const png =
+		"89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d4944415478da63fccf00010f00048501808a98c8210000000049454e44ae426082"
+
+	it("aligns a shape and a picture by posh and posv", async () => {
+		const aligned =
+			'<wp:positionH relativeFrom="margin"><wp:align>center</wp:align></wp:positionH><wp:positionV relativeFrom="page"><wp:align>bottom</wp:align></wp:positionV>'
+
+		for (const content of [sp("shapeType", 1), `{\\sp{\\sn pib}{\\sv {\\pict\\pngblip ${png}}}}`]) {
+			const xml = documentXml(await read(`\\pard {\\shp{\\*\\shpinst${place}${placed(2, 0, 3, 1)}${content}}}\\par`))
+
+			expect(xml).toContain(aligned)
+		}
+
+		// posh 0: at its offset. Without posrelh and posrelv the shape's own words say what from.
+		const offset = documentXml(
+			await read(`\\pard {\\shp{\\*\\shpinst${place}${placed(0, undefined, 1, undefined)}${sp("shapeType", 1)}}}\\par`)
+		)
+
+		expect(offset).toContain(
+			`<wp:positionH relativeFrom="column"><wp:posOffset>${String(-1797 * 635)}</wp:posOffset></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:align>top</wp:align></wp:positionV>`
+		)
+	})
+
+	it("places a text box from posrelh and posrelv, aligned by posh and posv", async () => {
+		const frame = async (properties: string): Promise<string | undefined> =>
+			/<w:framePr [^>]*>/u.exec(
+				documentXml(await read(`\\pard {\\shp{\\*\\shpinst${place}${properties}{\\shptxt \\pard box\\par}}}text\\par`))
+			)?.[0]
+
+		expect(await frame(placed(2, 0, 2, 0))).toContain('w:hAnchor="margin" w:vAnchor="margin" w:xAlign="center" w:yAlign="center"')
+		expect(await frame(placed(0, 1, 0, 1))).toContain('w:hAnchor="page" w:vAnchor="page" w:x="-1797" w:y="-720"')
+		// A paragraph frame is not aligned vertically to its own paragraph; the left margin area is no frame's anchor.
+		expect(await frame(placed(3, 4, 2, 2))).toContain('w:hAnchor="text" w:vAnchor="text" w:x="-1797" w:y="-720"')
+		expect(await frame(placed(3, undefined, 2, undefined))).toContain('w:hAnchor="text" w:vAnchor="text" w:xAlign="right" w:y="-720"')
+	})
+
+	it("does not align the members of a group one by one", async () => {
+		const member = `{\\shp{\\*\\shpinst${sp("shapeType", 1)}${sp("posh", 2)}${sp("posv", 2)}${sp("relRight", 100)}${sp("relBottom", 100)}}}`
+		const xml = documentXml(await read(`\\pard {\\shpgrp{\\*\\shpinst${place}${sp("posh", 2)}${member}${member}}}\\par`))
+
+		expect(xml.match(/<wp:posOffset>/gu)?.length).toBe(4)
+		expect(xml).not.toContain("<wp:align>")
+	})
+
 	it("leaves a shape of an unknown type undrawn", async () => {
 		const result = await read(`\\pard {\\shp{\\*\\shpinst\\shpright1440\\shpbottom1440${sp("shapeType", 0)}}}\\par`)
 

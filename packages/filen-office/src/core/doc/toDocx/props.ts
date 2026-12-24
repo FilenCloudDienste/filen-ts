@@ -290,7 +290,7 @@ export function runProperties(props: DocChar, base: DocChar, context: PropsConte
 	if (props.webHidden !== base.webHidden) out.push(onOff("webHidden", props.webHidden))
 	if (!same(props.color, base.color)) out.push(val("color", hexColor(props.color)))
 	if (props.spacing !== base.spacing) out.push(val("spacing", clamp(props.spacing, -31680, 31680)))
-	if (props.scale !== base.scale) out.push(val("w", clamp(props.scale, 1, 600)))
+	if (props.scale !== base.scale) out.push(val("w", props.scale < 1 ? 100 : clamp(props.scale, 1, 600)))
 	if (props.kern !== base.kern) out.push(val("kern", clamp(props.kern, 0, 3276)))
 	if (props.position !== base.position) out.push(val("position", clamp(props.position, -3168, 3168)))
 	if (props.size !== base.size) out.push(val("sz", clamp(props.size, 2, 3276)))

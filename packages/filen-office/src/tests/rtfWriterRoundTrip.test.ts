@@ -85,7 +85,7 @@ describe("RTF writer: run and paragraph properties", () => {
 
 		const out = await saved(editing)
 
-		expect(out).toMatch(/\{\\plain[^{}]*\\lang1031\\langnp1031\\langfe1041\\langfenp1041\\alang1025 XEin Absatz\}/u)
+		expect(out).toMatch(/\{\\plain\\rtlch\\alang1025\\ltrch\\lang1031\\langnp1031\\langfe1041\\langfenp1041 XEin Absatz\}/u)
 		expect(out).not.toContain("{\\lang1031\\langfe1041\\alang1025 }")
 	})
 
@@ -135,6 +135,97 @@ describe("RTF writer: run and paragraph properties", () => {
 		const out = await saved(editing)
 
 		for (const word of ["\\nooverflow", "\\aspalpha", "\\aspnum", "\\adjustright", "\\faauto", "\\qk20"]) expect(out).toContain(word)
+	})
+
+	it("keeps the formatting of a last paragraph that ends without \\\\par", async () => {
+		const editing = await editRtf(latin1(`${H}\\pard\\li720\\qc\\f0\\fs24 First line\\\nSecond line}`))
+
+		expect(editing.locked).toBe(0)
+		type(editing, "Second", "X")
+
+		const { bytes } = await saveRtf(editing)
+		const last = (await bodyXml(bytes)).split("<w:p>").find(paragraph => paragraph.includes("XSecond line"))
+
+		expect(last).toContain('<w:ind w:left="720"/><w:jc w:val="center"/>')
+	})
+
+	it("keeps a paragraph with a field editable, one added in the editor too", async () => {
+		for (const field of [
+			"{\\field{\\*\\fldinst PAGE}{\\fldrslt 1}}",
+			"{\\field{\\*\\fldinst DATE}{\\fldrslt 1}}{\\field{\\*\\fldinst PAGE}{\\fldrslt 1}}",
+			"\\chpgn "
+		]) {
+			const editing = await editRtf(latin1(`${H}\\pard Second ${field} text\\par\\pard Two\\par}`))
+
+			expect(editing.session.state.doc.firstChild?.type.name, field).toBe("paragraph")
+			type(editing, "Second", "X")
+			expect((await editRtf((await saveRtf(editing)).bytes)).session.state.doc.firstChild?.type.name, field).toBe("paragraph")
+		}
+
+		const editing = await editRtf(latin1(`${H}\\pard One plain paragraph\\par Two\\par}`))
+
+		select(editing, "plain", 4, 5)
+		expect(editing.session.execute({ type: "link.set", target: "https://filen.io" })).toBe(true)
+
+		const again = await editRtf((await saveRtf(editing)).bytes)
+
+		expect(again.session.state.doc.firstChild?.type.name).toBe("paragraph")
+		type(again, "paragraph", "X")
+		expect(await saved(again)).toContain("XOne")
+	})
+
+	it("writes a character scale of 0 as 100", async () => {
+		const editing = await editRtf(latin1(`${H}\\pard {\\charscalex0 One} para\\par Two\\par}`))
+
+		type(editing, "One", "X")
+		expect(await saved(editing)).toMatch(/\\charscalex100 XOne/u)
+	})
+
+	it("keeps a border's shadow and line style", async () => {
+		const editing = await editRtf(latin1(`${H}\\pard\\brdrt\\brdrdb\\brdrsh\\brdrw10\\brsp20 One para\\par\\pard Two\\par}`))
+
+		expect(editing.locked).toBe(0)
+		type(editing, "One", "X")
+
+		const out = await saved(editing)
+
+		expect(out).toMatch(/\\brdrt[^{} ]*\\brdrsh/u)
+		expect(out).toMatch(/\\brdrt[^{} ]*\\brdrdb/u)
+	})
+
+	it("keeps a right-to-left run's direction with its two sets of properties", async () => {
+		const run = "\\ltrch\\fcs1 \\ab\\af0\\afs32 \\rtlch\\fcs0 \\f1\\fs20"
+		const editing = await editRtf(
+			latin1(`${H.replace("}}", "}{\\f1 David;}}")}\\pard {${run} \\u1513 ?\\u1500 ? 123!}\\par\\pard Two\\par}`)
+		)
+		const before = /<w:rPr>.*?<\/w:rPr>/u.exec(await bodyXml(editing.source.bytes))?.[0] ?? ""
+
+		expect(before).toContain('<w:b/><w:sz w:val="32"/><w:szCs w:val="20"/><w:rtl/>')
+		type(editing, "123", "X")
+
+		const { bytes } = await saveRtf(editing)
+		const xml = await bodyXml(bytes)
+
+		expect(xml).toContain(before)
+		expect(xml).toMatch(/<w:rtl\/><\/w:rPr><w:t[^>]*>X/u)
+		expect(strFromU8(bytes, true)).toMatch(/\\ltrch[^{} ]*\\af0[^{} ]*\\rtlch[^{} ]*\\f1/u)
+	})
+
+	it("keeps a run left-to-right in a paragraph of the right-to-left default style", async () => {
+		const editing = await editRtf(
+			latin1(
+				`${H.replace("}}", "}{\\f1 David;}}")}{\\stylesheet{\\ltrch\\af0\\afs20\\rtlch\\f1\\fs40 Normal;}}\\pard\\plain{\\rtlch\\af1\\afs40\\ltrch\\f0\\fs20 One para}\\par\\pard Two\\par}`
+			)
+		)
+		const before = /<w:r><w:rPr>.*?<\/w:rPr>/u.exec(await bodyXml(editing.source.bytes))?.[0] ?? ""
+
+		expect(before).toContain('<w:sz w:val="20"/><w:szCs w:val="40"/><w:rtl w:val="0"/>')
+		type(editing, "One", "X")
+
+		const xml = await bodyXml((await saveRtf(editing)).bytes)
+
+		expect(xml).toContain(before)
+		expect(xml).toMatch(/<w:rtl w:val="0"\/><\/w:rPr><w:t[^>]*>XOne para/u)
 	})
 
 	it("locks a paragraph shown under words the translation cannot hold", async () => {

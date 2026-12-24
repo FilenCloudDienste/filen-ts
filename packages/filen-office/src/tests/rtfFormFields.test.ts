@@ -45,6 +45,20 @@ describe("RTF form fields", () => {
 		expect(await body("\\pard {\\field{\\*\\fldinst { PAGE }}{\\fldrslt 1}}\\par")).toContain('<w:fldChar w:fldCharType="begin"/>')
 	})
 
+	it("keeps a field's begin and end characters in runs of its own beside text formatted alike", async () => {
+		for (const source of ["One {\\field{\\*\\fldinst PAGE}{\\fldrslt 1}} two", "One \\chpgn  two"]) {
+			const xml = await body(`\\pard ${source}\\par`)
+
+			expect(xml, source).toContain('<w:t xml:space="preserve">One </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/>')
+			expect(xml, source).toMatch(/<w:fldChar w:fldCharType="end"\/><\/w:r><w:r><w:t xml:space="preserve"> two</u)
+		}
+
+		// In one tracked insertion.
+		const inserted = await body("\\pard {\\revised One {\\field{\\*\\fldinst PAGE}{\\fldrslt 1}} two}\\par")
+
+		expect(inserted.match(/<w:ins /gu)?.length).toBe(1)
+	})
+
 	const field = (inner: string, kind = "FORMTEXT"): string =>
 		`\\pard {\\field{\\*\\fldinst { ${kind} }{{\\*\\formfield{${inner}}}}}{\\fldrslt Value}}\\par`
 

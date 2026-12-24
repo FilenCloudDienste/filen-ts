@@ -64,6 +64,19 @@ describe("Word binary to WordprocessingML", () => {
 		expect(langs).toEqual(["es-AR", "7C0A"])
 	})
 
+	it("writes a character scale below 1 percent as the text's own width", async () => {
+		const result = await convert({
+			pieces: [{ text: "one two\r" }],
+			runs: [
+				{ start: 0, end: 4, grpprl: prl.u16(0x4852, 0) },
+				{ start: 4, end: 7, grpprl: prl.u16(0x4852, 80) }
+			]
+		})
+		const scales = [...part(result, "word/document.xml").matchAll(/<w:w w:val="([^"]+)"\/>/gu)].map(match => match[1])
+
+		expect(scales).toEqual(["100", "80"])
+	})
+
 	it("maps the kashida and Thai sprmPJc values to their ST_Jc names", async () => {
 		const result = await convert({
 			pieces: [{ text: "a\rb\rc\rd\r" }],

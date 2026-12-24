@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest"
 import { RevisionView } from "@filen/office/core/docx"
 import { readRtf, type RtfReadResult } from "../core/rtf/index"
 import { RtfTokenizer, Token } from "../core/rtf/tokenizer"
+import { UNDERLINES } from "../core/rtf/props"
 import { layOut, pageLines } from "./layoutFixtures"
 import { budget } from "./timing"
 import { latin1 } from "./rtfLatin1"
@@ -351,6 +352,26 @@ describe("RTF reader", () => {
 		expect(files["docProps/core.xml"]).toContain(">2024-02-03T04:05:00Z<")
 	})
 
+	it("leaves out an information date that is none", async () => {
+		const core = async (created: string): Promise<string | undefined> =>
+			(await parts(`{\\rtf1{\\info{\\title T}{\\creatim${created}}}x\\par}`))["docProps/core.xml"]
+
+		for (const none of [
+			"\\yr0\\mo0\\dy0\\hr0\\min0",
+			"\\yr2020\\mo13\\dy1",
+			"\\yr2023\\mo2\\dy29",
+			"\\yr2020\\mo4\\dy31",
+			"\\yr2020\\hr25",
+			"\\yr12020",
+			"\\yr-5"
+		])
+			expect(await core(none), none).not.toContain("dcterms:created")
+
+		expect(await core("\\yr2020")).toContain(">2020-01-01T00:00:00Z<")
+		expect(await core("\\yr2024\\mo2\\dy29")).toContain(">2024-02-29T00:00:00Z<")
+		expect((await parts("{\\rtf1{\\info{\\revtim\\yr0\\mo0\\dy0}}x\\par}"))["docProps/core.xml"]).toBeUndefined()
+	})
+
 	it("positions framed paragraphs and a Word 95 text box", async () => {
 		const xml = await body(
 			"{\\rtf1 \\pard\\phpg\\pvpg\\posx720\\posy1440\\absw2880\\wraparound framed\\par" +
@@ -439,6 +460,267 @@ describe("RTF reader", () => {
 	})
 })
 
+describe("RTF reader: a last paragraph without its \\\\par", () => {
+	const LISTS =
+		"{\\*\\listtable{\\list{\\listlevel\\levelnfc0{\\leveltext\\'02\\'00.;}{\\levelnumbers\\'01;}\\fi-360\\li720}\\listid7}}" +
+		"{\\*\\listoverridetable{\\listoverride\\listid7\\listoverridecount0\\ls1}}{\\stylesheet{\\s0 Normal;}{\\s15 footnote text;}}"
+
+	// The properties of the paragraph showing `text`.
+	const pPrOf = (xml: string | undefined, text: string): string =>
+		(xml ?? "")
+			.split("<w:p>")
+			.find(paragraph => texts(paragraph).includes(text))
+			?.match(/<w:pPr>.*?<\/w:pPr>/u)?.[0] ?? ""
+
+	it("has the properties in force where the document ends", async () => {
+		const xml = await body("{\\rtf1\\pard\\li720\\qc\\fs28 Hello world}")
+
+		expect(pPrOf(xml, "Hello")).toBe('<w:pPr><w:ind w:left="720"/><w:jc w:val="center"/><w:rPr><w:sz w:val="28"/></w:rPr></w:pPr>')
+		expect(pPrOf(await body("{\\rtf1\\pard\\rtlpar One\\par Two}"), "Two")).toContain("<w:bidi/>")
+		// The document group ending inside a destination skipped to its end, after a group of other properties.
+		expect(pPrOf(await body("{\\rtf1\\pard\\qc Hello {\\ql\\li500 x} \\*\\foo bar}"), "Hello")).toBe(
+			'<w:pPr><w:jc w:val="center"/></w:pPr>'
+		)
+	})
+
+	it("stays in its list, without its \\\\listtext", async () => {
+		const xml = await body(`{\\rtf1${LISTS}\\pard\\ls1\\ilvl0\\li720{\\listtext 1.\\tab}One\\par{\\listtext 2.\\tab}Two}`)
+
+		expect(pPrOf(xml, "Two")).toBe(pPrOf(xml, "One"))
+		expect(pPrOf(xml, "Two")).toContain("<w:numPr>")
+		expect(texts(xml)).toBe("OneTwo")
+	})
+
+	it("has its own properties in a note, a comment and a header", async () => {
+		const files = await parts(
+			`{\\rtf1${LISTS}{\\header\\pard\\qr Head}\\pard\\qc x{\\footnote\\pard\\plain\\s15\\qj\\li400 Note}` +
+				"{\\*\\atnid A}{\\*\\atnauthor Ada}\\chatn{\\*\\annotation\\pard\\ri300 Why?}\\par}"
+		)
+
+		expect(pPrOf(files["word/header1.xml"], "Head")).toBe('<w:pPr><w:jc w:val="right"/></w:pPr>')
+		expect(pPrOf(files["word/footnotes.xml"], "Note")).toBe(
+			'<w:pPr><w:pStyle w:val="footnotetext"/><w:ind w:left="400"/><w:jc w:val="both"/></w:pPr>'
+		)
+		expect(pPrOf(files["word/comments.xml"], "Why?")).toBe('<w:pPr><w:ind w:right="300"/></w:pPr>')
+	})
+
+	it("is positioned as the text box it is in, with its own properties", async () => {
+		const shape = await body(
+			"{\\rtf1\\pard\\qr{\\shp{\\*\\shpinst\\shpleft100\\shptop200\\shpright1100\\shpbottom700{\\shptxt\\pard\\qc box}}}text\\par}"
+		)
+		const drawing = await body(
+			"{\\rtf1\\pard\\qr{\\*\\do\\dobxpage\\dobypage\\dptxbx{\\dptxbxtext\\pard\\qc box}\\dpx100\\dpy200\\dpxsize1000\\dpysize500}text\\par}"
+		)
+
+		for (const xml of [shape, drawing]) {
+			expect(pPrOf(xml, "box")).toMatch(/<w:framePr w:w="1000" w:h="500" [^>]*w:x="100" w:y="200"\/><w:jc w:val="center"\/>/u)
+			expect(pPrOf(xml, "text")).toBe('<w:pPr><w:jc w:val="right"/></w:pPr>')
+		}
+	})
+
+	it("has the innermost open group's properties in a file cut off, not those of a note cut off", async () => {
+		expect(pPrOf(await body("{\\rtf1\\pard\\qc One {\\b two"), "two")).toContain('<w:jc w:val="center"/>')
+		expect(pPrOf(await body("{\\rtf1\\pard\\qc One{\\footnote\\pard\\qr note"), "One")).toBe('<w:pPr><w:jc w:val="center"/></w:pPr>')
+	})
+})
+
+describe("RTF reader: words that turn off, borders and scale", () => {
+	const runOf = (xml: string, text: string): string =>
+		[...xml.matchAll(/<w:r>(.*?)<\/w:r>/gu)].map(match => match[1] ?? "").find(run => texts(run) === text) ?? ""
+
+	it("turns every underline and emphasis word off by its 0 form", async () => {
+		for (const [word, style] of UNDERLINES) {
+			const xml = await body(`{\\rtf1 \\${word} on\\${word}0 off\\par}`)
+
+			if (style !== "none") expect(runOf(xml, "on"), word).toContain(`<w:u w:val="${style}"/>`)
+			expect(xml, word).toMatch(/<w:u w:val="none"\/><\/w:rPr><w:t>(?:on)?off</u)
+		}
+
+		for (const word of ["accdot", "acccomma", "acccircle", "accunderdot"])
+			expect(runOf(await body(`{\\rtf1 \\${word} on\\${word}0 off\\par}`), "off"), word).toContain('<w:em w:val="none"/>')
+	})
+
+	it("reads the borders the document does not hold as none of its others", async () => {
+		const own = (xml: string | undefined, from: string): string =>
+			new RegExp(`${from}.*?<w:pBdr>(.*?)</w:pBdr>`, "su").exec(xml ?? "")?.[1] ?? ""
+		const files = await parts(
+			"{\\rtf1{\\colortbl;\\red255\\green0\\blue0;}{\\stylesheet{\\s15\\brdrb\\brdrs\\brdrw8\\brsp80 Title;}" +
+				"{\\*\\ts11\\tsrowd\\tsbrdrt\\brdrdb\\brdrw60\\tsbrdrdgl\\brdrdot Table;}}" +
+				"\\sectd\\pgbrdropt32\\pgbrdrt\\brdrdb\\brdrw60\\brsp480\\brdrcf1\\pgbrdrr\\brdrdot\\pard\\s15 x\\par}"
+		)
+
+		expect(own(files["word/styles.xml"], 'w:val="Title"')).toBe('<w:bottom w:val="single" w:sz="3" w:space="4" w:color="auto"/>')
+
+		const cell = await body(
+			"{\\rtf1{\\colortbl;\\red255\\green0\\blue0;}\\trowd\\clbrdrr\\brdrs\\brdrw10\\cldglu\\brdrdb\\brdrw30\\brdrcf1\\cldgll\\brdrdot\\cellx3000\\pard\\intbl x\\cell\\row\\pard y\\par}"
+		)
+
+		expect(cell).toContain('<w:tcBorders><w:right w:val="single" w:sz="4" w:space="0" w:color="auto"/></w:tcBorders>')
+	})
+
+	it("reads \\\\brdrsh as a border's shadow beside its line style", async () => {
+		const xml = await body(
+			"{\\rtf1\\pard\\brdrt\\brdrdb\\brdrsh\\brdrw10\\brdrb\\brdrsh\\brdrs\\brdrw10\\brdrl\\brdrnone\\brdrsh {\\chbrdr\\brdrsh\\brdrdot x}\\par}"
+		)
+
+		expect(xml).toContain('<w:top w:val="double" w:sz="4" w:space="0" w:color="auto" w:shadow="1"/>')
+		expect(xml).toContain('<w:bottom w:val="single" w:sz="4" w:space="0" w:color="auto" w:shadow="1"/>')
+		expect(xml).toContain('<w:left w:val="none"/>')
+		expect(xml).toContain('<w:bdr w:val="dotted" w:sz="2" w:space="0" w:color="auto" w:shadow="1"/>')
+	})
+
+	it("reads a character scale below 1 percent as the text's own width", async () => {
+		const files = await parts(
+			"{\\rtf1{\\*\\listtable{\\list{\\listlevel\\levelnfc23{\\leveltext\\'01-;}{\\levelnumbers;}\\charscalex0\\fi-360\\li720}\\listid7}}" +
+				"{\\*\\listoverridetable{\\listoverride\\listid7\\listoverridecount0\\ls1}}" +
+				"\\pard\\ls1 {\\charscalex0 a}{\\charscalex-5 b}{\\charscalex80 c}{\\charscalex700 d}\\par}"
+		)
+
+		expect([...(files["word/document.xml"] ?? "").matchAll(/<w:w w:val="(\d+)"\/>/gu)].map(match => match[1])).toEqual([
+			"100",
+			"80",
+			"600"
+		])
+		expect(files["word/numbering.xml"]).toContain('<w:w w:val="100"/>')
+	})
+
+	it("leaves a column without a width in an autofit row to its content", async () => {
+		const grid = async (row: string): Promise<(string | undefined)[]> =>
+			[...(await body(`{\\rtf1 ${row}\\pard\\intbl a\\cell b\\cell\\row\\pard x\\par}`)).matchAll(/<w:gridCol w:w="(\d+)"/gu)].map(
+				match => match[1]
+			)
+
+		expect(await grid("\\trowd\\trautofit1\\clftsWidth1\\cellx0\\clftsWidth1\\cellx0")).toEqual(["0", "0"])
+		expect(await grid("\\trowd\\trautofit1\\clftsWidth1\\cellx1\\clftsWidth1\\cellx3000")).toEqual(["0", "2999"])
+		expect(await grid("\\trowd\\trautofit1\\clmgf\\clftsWidth1\\cellx1\\clmrg\\cellx2")).toEqual(["0", "0"])
+		expect(await grid("\\trowd\\trautofit1\\clftsWidth3\\clwWidth900\\cellx0\\clftsWidth3\\clwWidth900\\cellx0")).toEqual(["0", "0"])
+		// A fixed table, a column with a width, and cells whose edges alone state one.
+		expect(await grid("\\trowd\\clftsWidth1\\cellx0\\clftsWidth1\\cellx0")).toEqual(["1", "1"])
+		expect(await grid("\\trowd\\trautofit1\\clftsWidth1\\cellx2\\clftsWidth3\\clwWidth900\\cellx900")).toEqual(["2", "898"])
+		expect(await grid("\\trowd\\trautofit1\\cellx0\\cellx0")).toEqual(["1", "1"])
+	})
+})
+
+describe("RTF reader: right-to-left runs", () => {
+	const FONTS = "{\\fonttbl{\\f0 Latin;}{\\f1 Hebrew;}{\\f2 Other;}}"
+	const rPrs = async (rtf: string): Promise<string[]> =>
+		[...(await body(`{\\rtf1${FONTS}\\pard ${rtf}\\par}`)).matchAll(/<w:r>(?:<w:rPr>(.*?)<\/w:rPr>)?<w:t/gu)].map(
+			match => match[1] ?? ""
+		)
+	const LATIN = '<w:rFonts w:ascii="Latin" w:hAnsi="Latin" w:cs="Hebrew"/>'
+
+	it("reads \\\\rtlch ... \\\\ltrch as left-to-right, the associated words the complex scripts'", async () => {
+		expect(await rPrs("{\\rtlch\\fcs1 \\ab\\af1\\afs32\\alang1037 \\ltrch\\fcs0 \\i\\f0\\fs20\\lang1033 a}")).toEqual([
+			`${LATIN}<w:bCs/><w:i/><w:sz w:val="20"/><w:szCs w:val="32"/><w:lang w:val="en-US" w:bidi="he-IL"/>`
+		])
+	})
+
+	it("reads \\\\ltrch ... \\\\rtlch as right-to-left, the plain words the complex scripts'", async () => {
+		expect(await rPrs("{\\ltrch\\fcs1 \\ab\\af0\\afs32\\alang1033 \\rtlch\\fcs0 \\i\\f1\\fs20\\lang1037 a}")).toEqual([
+			`${LATIN}<w:b/><w:iCs/><w:sz w:val="32"/><w:szCs w:val="20"/><w:rtl/><w:lang w:val="en-US" w:bidi="he-IL"/>`
+		])
+	})
+
+	it("keeps what a right-to-left run inherits in the script it was stated for", async () => {
+		const [inner, outer] = await rPrs("\\rtlch\\af1\\afs28\\ltrch\\f0\\fs20 {\\ltrch\\fcs1 \\ab \\rtlch\\fcs0 \\i a}b")
+
+		expect(inner).toBe(`${LATIN}<w:b/><w:iCs/><w:sz w:val="20"/><w:szCs w:val="28"/><w:rtl/>`)
+		expect(outer).toBe(`${LATIN}<w:sz w:val="20"/><w:szCs w:val="28"/>`)
+	})
+
+	it("reads \\\\rtlch alone as right-to-left, the plain words before and after it the run's", async () => {
+		const [rtl, ltr, again] = await rPrs("\\f1\\b\\rtlch\\fs22 a\\f0\\b0\\ltrch b\\f1\\rtlch c")
+
+		expect(rtl).toContain('w:cs="Hebrew"')
+		expect(rtl).toContain('<w:bCs/><w:szCs w:val="22"/><w:rtl/>')
+		expect(ltr).toContain('w:ascii="Latin"')
+		expect(ltr).toContain('<w:b w:val="0"/>')
+		expect(ltr).toContain('<w:sz w:val="22"/>')
+		expect(ltr).not.toContain("<w:rtl")
+		expect(again).toContain('w:cs="Hebrew"')
+		expect(again).toContain("<w:rtl/>")
+	})
+
+	it("reads the associated words after a lone \\\\ltrch as the complex scripts', as earlier versions wrote them", async () => {
+		expect(await rPrs("{\\plain\\f0\\ltrch\\af1\\ab\\fs20\\afs32\\lang1033\\alang1037 a}")).toEqual([
+			`${LATIN}<w:bCs/><w:sz w:val="20"/><w:szCs w:val="32"/><w:lang w:val="en-US" w:bidi="he-IL"/>`
+		])
+	})
+
+	it("decodes a right-to-left run in its own font's code page", async () => {
+		const xml = await body(
+			"{\\rtf1\\ansi\\ansicpg1252{\\fonttbl{\\f0\\fcharset0 Latin;}{\\f1\\fcharset177 Hebrew;}}\\pard {\\ltrch\\af0\\rtlch\\f1 \\'f9}{\\rtlch\\af1\\ltrch\\f0 \\'e9}\\par}"
+		)
+
+		expect(texts(xml)).toBe("\u05e9\u00e9")
+	})
+
+	it("says a run is left-to-right only under a style that is not", async () => {
+		const files = await parts(
+			`{\\rtf1${FONTS}{\\stylesheet{\\s0 Normal;}{\\s1\\ltrch\\af0\\rtlch\\f1 Rtl;}{\\s2\\sbasedon1 Child;}}` +
+				"\\pard\\s1 {\\rtlch\\f1 a}{\\ltrch b}\\par\\pard\\plain\\s2 c\\par\\pard\\plain\\s0{\\ltrch d}\\par}"
+		)
+		const xml = files["word/document.xml"] ?? ""
+		const directionOf = (text: string): string | undefined =>
+			new RegExp(`(<w:rtl[^>]*/>)?(?:</w:rPr>)?<w:t>${text}</w:t>`, "u").exec(xml)?.[1]
+
+		expect(files["word/styles.xml"]).toContain("<w:rtl/>")
+		expect(["a", "b", "c", "d"].map(directionOf)).toEqual(["<w:rtl/>", '<w:rtl w:val="0"/>', '<w:rtl w:val="0"/>', undefined])
+	})
+
+	it("says so too where the paragraph's style is the right-to-left default one, by no number or an undefined one", async () => {
+		const run = "{\\rtlch\\af1\\afs40\\ltrch\\f0\\fs20 a}\\par"
+		const ltr = `${LATIN}<w:sz w:val="20"/><w:szCs w:val="40"/><w:rtl w:val="0"/>`
+
+		expect(
+			await rPrs(
+				`{\\stylesheet{\\ltrch\\af0\\afs20\\rtlch\\f1\\fs40 Normal;}{\\s1 Plain;}}\\plain${run}\\s0${run}\\s9${run}\\s1${run}`
+			)
+		).toEqual([ltr, ltr, ltr, ltr.replace('<w:rtl w:val="0"/>', "")])
+	})
+
+	it("says so of the properties before a tracked change too, of a run and of a paragraph mark", async () => {
+		const LTR = "\\rtlch\\af1\\afs40\\ltrch\\f0\\fs20"
+		const RTL = "\\ltrch\\af0\\afs20\\rtlch\\f1\\fs40"
+		const old = (words: string): string => `{\\*\\oldcprops${words}\\crauth1\\crdate0}`
+		const xml = await body(
+			`{\\rtf1${FONTS}{\\stylesheet{${RTL} Normal;}{\\s1 Plain;}{\\*\\cs2${RTL} Hebrew;}}{\\*\\revtbl{Unknown;}{Ada;}}` +
+				`\\pard\\plain{${LTR}\\b${old(`${LTR}\\b0`)}a\\u8364 ?b}{${RTL}${old(LTR)}c}{${LTR}${old(RTL)}d}` +
+				`${LTR}\\b${old(`${LTR}\\b0`)}\\par` +
+				`\\pard\\plain\\s1{${LTR}\\b${old(`${LTR}\\b0`)}e}{${LTR}${old(`\\cs2${LTR}`)}f}\\par}`
+		)
+		// The w:rtl of the properties now and before, of the run or mark matched by `end`.
+		const directions = (end: string): (string | undefined)[] => {
+			const match = new RegExp(
+				`<w:rPr>((?:(?!</?w:rPr).)*)<w:rPrChange[^>]*><w:rPr>((?:(?!</?w:rPr).)*)</w:rPr></w:rPrChange></w:rPr>${end}`,
+				"u"
+			).exec(xml)
+
+			expect(match, end).not.toBeNull()
+
+			return [match?.[1], match?.[2]].map(properties => /<w:rtl[^>]*>/u.exec(properties ?? "")?.[0])
+		}
+		const off = '<w:rtl w:val="0"/>'
+
+		expect(directions("<w:t>a\u20acb</w:t>")).toEqual([off, off])
+		expect(directions("<w:t>c</w:t>")).toEqual(["<w:rtl/>", off])
+		expect(directions("<w:t>d</w:t>")).toEqual([off, "<w:rtl/>"])
+		expect(directions("</w:pPr>")).toEqual([off, off])
+		expect(directions("<w:t>e</w:t>")).toEqual([undefined, undefined])
+		expect(directions("<w:t>f</w:t>")).toEqual([undefined, off])
+	})
+
+	it("takes a style's direction from the first definition of its number", async () => {
+		const run = "{\\ltrch\\f0 a}\\par"
+
+		expect(
+			await rPrs(
+				`{\\stylesheet{\\s1\\ltrch\\rtlch\\f1 Rtl;}{\\s1\\f0 Dup;}{\\s2\\f0 Ltr;}{\\s2\\ltrch\\rtlch\\f1 Dup;}}\\s1${run}\\s2${run}`
+			)
+		).toEqual([expect.stringContaining('<w:rtl w:val="0"/>'), expect.not.stringContaining("<w:rtl")])
+	})
+})
+
 describe("RTF reader on hostile input", () => {
 	it("skips groups nested past the depth limit, reporting them, in linear time", async () => {
 		const deep = `{\\rtf1 a${"{".repeat(200_000)}x${"}".repeat(200_000)}b\\par}`
@@ -448,6 +730,33 @@ describe("RTF reader on hostile input", () => {
 		expect(performance.now() - started).toBeLessThan(budget(2_000))
 		expect(result.preserved.some(entry => entry.kind === "tooDeep")).toBe(true)
 		expect(texts(strFromU8(unzipSync(result.docx)["word/document.xml"] ?? new Uint8Array()))).toBe("ab")
+	})
+
+	it("reads runs under a long chain of styles, one of them right-to-left, in linear time", async () => {
+		const styles = Array.from({ length: 1_000 }, (_, k) => `{\\s${k + 1}\\sbasedon${k} S${k};}`).join("")
+		const started = performance.now()
+		const xml = await body(
+			`{\\rtf1{\\stylesheet{\\ltrch\\rtlch\\f1 Normal;}${styles}}\\pard\\s1000 ${"{\\b a}{\\i b}".repeat(5_000)}\\par}`
+		)
+
+		expect(performance.now() - started).toBeLessThan(budget(2_000))
+		expect(xml.match(/<w:rtl w:val="0"\/>/gu)?.length).toBeGreaterThanOrEqual(10_000)
+	})
+
+	it("reads many script words after a direction word in linear time", async () => {
+		const started = performance.now()
+		const xml = await body(`{\\rtf1\\pard\\rtlch${"\\ab".repeat(50_000)}${"{\\b}".repeat(50_000)}\\ab0\\ltrch a\\par}`)
+
+		expect(performance.now() - started).toBeLessThan(budget(2_000))
+		expect(texts(xml)).toBe("a")
+	})
+
+	it("reads many text groups of a drawing object without one copy of its text each", async () => {
+		const started = performance.now()
+		const xml = await body(`{\\rtf1\\pard x{\\*\\do\\dptxbx${"{\\dptxbxtext a}".repeat(60_000)}}\\par}`)
+
+		expect(performance.now() - started).toBeLessThan(budget(1_500))
+		expect(xml.match(/<w:t>a<\/w:t>/gu)).toHaveLength(60_000)
 	})
 
 	it("writes rows of many cell definitions without one cell per definition", async () => {

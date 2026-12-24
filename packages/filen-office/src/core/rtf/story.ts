@@ -377,6 +377,12 @@ export class Story {
 		this.runText = ""
 	}
 
+	// The next content starts a run of its own, in the same tracked change. Around a field's begin and end characters:
+	// the editor edits a field that is whole runs.
+	breakRun(): void {
+		this.closeRun()
+	}
+
 	// Markup between runs (bookmarks, comment ranges).
 	markup(xml: string): void {
 		this.closeRun()
@@ -618,12 +624,18 @@ export class Story {
 		return true
 	}
 
-	// Ends the story: an open paragraph with content becomes a paragraph, open tables are finished.
-	finish(pPr: string, end: number): void {
-		if (!this.empty) this.paragraph(pPr, 0, true, end)
+	// Ends the story: an open paragraph with content becomes a paragraph (`pPr`, `withLabel`: as in paragraph), open
+	// tables are finished.
+	finish(pPr: string, withLabel: boolean, end: number): void {
+		this.settle(pPr, withLabel, end)
+		this.store.trim()
+	}
+
+	// As finish, for a story that goes on.
+	settle(pPr: string, withLabel: boolean, end: number): void {
+		if (!this.empty) this.paragraph(pPr, 0, withLabel, end)
 
 		this.closeDeeper(0)
-		this.store.trim()
 	}
 
 	// The story's blocks as WordprocessingML into `out`; `map` receives where each element came from, in order.
@@ -657,7 +669,7 @@ interface LaidCell {
 
 // A row's cells with their right edges: content cells paired with the \cellx definitions in order, missing
 // definitions continuing the last width, horizontally merged cells (\clmrg) folded into the cell before.
-function layRow(row: Row): { left: number; cells: LaidCell[]; lastRight: number } {
+function layRow(row: Row): { left: number; cells: LaidCell[]; lastRight: number; autofit: boolean } {
 	const defs = row.def.cells
 	const left = row.def.left
 	const cells: LaidCell[] = []
@@ -701,7 +713,7 @@ function layRow(row: Row): { left: number; cells: LaidCell[]; lastRight: number 
 		if (right > lastRight) lastRight = right
 	}
 
-	return { left, cells, lastRight }
+	return { left, cells, lastRight, autofit: row.def.autofit }
 }
 
 function mergeBlocks(into: Block[], from: Block[]): Block[] {
@@ -754,19 +766,25 @@ function gridTable(
 		: []
 	const oldEdges = tracked ? [...new Set(oldLaid.flatMap(gridEdges))].sort((a, b) => a - b) : edges
 	const oldIndex = tracked ? indexOf(oldEdges) : index
-	let tblPr = tblPrXml(first, firstRow?.laid.left ?? 0, context)
+	const widths = gridWidths(
+		edges,
+		index,
+		rows.map(row => row.laid)
+	)
+	const oldWidths = tracked ? gridWidths(oldEdges, oldIndex, oldLaid) : widths
+	let tblPr = tblPrXml(first, leftOf(firstRow?.laid, index, widths), context)
 
 	if (first.old !== undefined) {
-		const old = tblPrXml(first.old.props, oldLaid[0]?.left ?? 0, context)
+		const old = tblPrXml(first.old.props, leftOf(oldLaid[0], oldIndex, oldWidths), context)
 
 		if (old !== tblPr)
 			tblPr += `${context.change("tblPrChange", first.old.author, first.old.date)}<w:tblPr>${old}</w:tblPr></w:tblPrChange>`
 	}
 
-	let out = `<w:tbl><w:tblPr>${tblPr}</w:tblPr><w:tblGrid>${gridXml(edges)}`
+	let out = `<w:tbl><w:tblPr>${tblPr}</w:tblPr><w:tblGrid>${gridXml(widths)}`
 
-	if (tracked && oldEdges.join() !== edges.join())
-		out += `<w:tblGridChange w:id="${context.nextId()}"><w:tblGrid>${gridXml(oldEdges)}</w:tblGrid></w:tblGridChange>`
+	if (tracked && oldWidths.join() !== widths.join())
+		out += `<w:tblGridChange w:id="${context.nextId()}"><w:tblGrid>${gridXml(oldWidths)}</w:tblGrid></w:tblGridChange>`
 
 	out += "</w:tblGrid>"
 
@@ -857,12 +875,45 @@ function gridEdges(laid: ReturnType<typeof layRow>): number[] {
 	return [laid.left, ...laid.cells.flatMap(cell => [...cell.inner, cell.right]), laid.lastRight]
 }
 
-function gridXml(edges: readonly number[]): string {
-	let out = ""
+// The widths of the grid's columns: 0, which a layout sizes by the content, for those an autofit row leaves no width:
+// its cell (or one merged into it) is as many twips wide as it has columns, which only keep the edges apart. Not where
+// the edges are all that states the cell's width, or its preferred width is what they give.
+function gridWidths(edges: readonly number[], index: ReadonlyMap<number, number>, laid: readonly ReturnType<typeof layRow>[]): number[] {
+	const widths = edges.slice(1).map((edge, k) => edge - (edges[k] ?? 0))
 
-	for (let k = 1; k < edges.length; k++) out += `<w:gridCol w:w="${(edges[k] ?? 0) - (edges[k - 1] ?? 0)}"/>`
+	for (const row of laid) {
+		if (!row.autofit) continue
 
-	return out
+		let previous = row.left
+
+		for (const { def, inner, right: end } of row.cells) {
+			const stated = def === undefined || def.widthType < 1 || (def.widthType === 3 && def.width === end - previous)
+
+			for (const right of stated ? [] : [...inner, end]) {
+				const from = index.get(previous) ?? 0
+				const to = index.get(right) ?? 0
+
+				if (right - previous === to - from) widths.fill(0, from, to)
+
+				previous = right
+			}
+
+			previous = end
+		}
+	}
+
+	return widths
+}
+
+function gridXml(widths: readonly number[]): string {
+	return widths.map(width => `<w:gridCol w:w="${width}"/>`).join("")
+}
+
+// A row's left edge without the twips that only keep apart the columns before it.
+function leftOf(row: ReturnType<typeof layRow> | undefined, index: ReadonlyMap<number, number>, widths: readonly number[]): number {
+	const left = row?.left ?? 0
+
+	return left - widths.slice(0, index.get(left) ?? 0).filter(width => width === 0).length
 }
 
 // A preferred width (CT_TblWidth) from a width and its RTF unit (RTF 1.9.1 \\trftsWidthN: 1 auto, 2 fiftieths of a

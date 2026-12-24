@@ -44,7 +44,7 @@ import {
 } from "./props"
 import { Story, type Block, type TextKind } from "./story"
 import { RtfTokenizer, Token } from "./tokenizer"
-import { dttm, isoDate } from "./values"
+import { dttm, infoDate } from "./values"
 
 // The RTF reader (Microsoft RTF Specification 1.9.1): one pass over the tokens with a stack of group states
 // (character and paragraph properties, \ucN, the destination), filling a WordprocessingML document the
@@ -156,6 +156,9 @@ interface ShapeState {
 	behind: boolean
 	relHProp: number
 	relVProp: number
+	// posh and posv (MS-ODRAW §2.3.4.19, §2.3.4.21): 0 at an offset, else aligned (ALIGN_H, ALIGN_V).
+	alignH: number
+	alignV: number
 	ignoreX: boolean
 	ignoreY: boolean
 	textbox: boolean
@@ -433,12 +436,8 @@ const TAB_LEADERS: ReadonlyMap<string, string> = new Map([
 	["tleq", "underscore"]
 ])
 
-// Toggled character properties: \b, \b0, \b1.
+// Toggled character properties (\b and \i are the scripts', CharProps.script): \caps, \caps0, \caps1.
 const CHAR_TOGGLES: ReadonlyMap<string, keyof CharProps> = new Map([
-	["b", "bold"],
-	["ab", "boldCs"],
-	["i", "italic"],
-	["ai", "italicCs"],
 	["caps", "caps"],
 	["scaps", "smallCaps"],
 	["strike", "strike"],
@@ -668,6 +667,7 @@ const UNPLAIN_WORDS: ReadonlySet<string> = new Set([
 	"brdrw",
 	"brsp",
 	"brdrcf",
+	"brdrsh",
 	"chftn",
 	"ftnalt",
 	"chatn",
@@ -741,6 +741,11 @@ class Reader {
 	private documentCodepage = 1252
 	private defaultFont = -1
 	private readonly fonts: Map<number, FontEntry>
+	// The first definition of each style by type and number (DocumentParts writes no other), whether any is
+	// right-to-left, and whether each asked for is by itself or a style it is based on.
+	private readonly styles = new Map<string, StyleDef>()
+	private anyRtlStyle = false
+	private readonly rtlStyles = new Map<string, boolean>()
 	private currentFont: FontEntry | undefined = undefined
 	private color: [number, number, number] = [-1, -1, -1]
 	private readonly colors: (string | undefined)[]
@@ -751,6 +756,8 @@ class Reader {
 	private border: Border | undefined = undefined
 	private borderOwner: "para" | "char" | "none" = "none"
 	private section = new SectProps()
+	// Takes the section words read outside the body.
+	private readonly strayed = new SectProps()
 	private readonly sectionDefaults = new SectProps()
 	private readonly fields: FieldState[] = []
 	private noteMark = false
@@ -827,7 +834,10 @@ class Reader {
 
 		// The state at the checkpoint: its tables, and its groups sharing the checkpoint's properties (copied on
 		// write, as every group's are).
-		for (const style of tables.styles) this.doc.styles.push(style)
+		for (const style of tables.styles) {
+			this.doc.styles.push(style)
+			this.noteStyle(style)
+		}
 		for (const list of tables.lists) this.doc.lists.push(list)
 		for (const override of tables.overrides) this.doc.overrides.push(override)
 		this.doc.revisionText = tables.revisionText
@@ -1315,14 +1325,18 @@ class Reader {
 	private async finish(end: number = this.bytes.length, job?: RtfJob): Promise<RtfReadResult> {
 		this.flush()
 
+		const body = this.doc.body
+		// The group the body's text ends in: the document's, or of a file cut off the innermost open one.
+		const last =
+			this.depth === 0
+				? this.frameAfterEnd
+				: [...this.stack, this.frame].findLast(({ dest, old }) => dest.kind === "story" && dest.story === body && old === undefined)
+
 		if (this.depth > 0) this.preserve("unclosedGroup", "", this.bytes.length, this.bytes.length)
 
 		while (this.stack.length > 0) this.pop()
 
-		const body = this.doc.body
-
-		this.noteParagraph(body, this.frame.para, this.frame.char)
-		body.finish(this.paraXml(this.frame.para, this.frame.char, undefined), end)
+		this.finishStory(body, last ?? this.frame, end)
 		this.doc.bodyEnd = end
 
 		const docx = await this.doc.write({
@@ -1387,7 +1401,10 @@ class Reader {
 	private oldProps(name: "oldcprops" | "oldpprops" | "oldsprops" | "oldtprops"): boolean {
 		const frame = this.frame
 
-		if (frame.dest.kind !== "story" || frame.old !== undefined) return false
+		// Between a field's parts (`{\\field ... {\\fldrslt`), where its begin and separate characters take their properties.
+		const inField = name === "oldcprops" && frame.dest.kind === "ignore" && this.fields.length > 0
+
+		if ((frame.dest.kind !== "story" && !inField) || frame.old !== undefined) return false
 
 		const old = { author: -1, date: 0 }
 
@@ -1516,6 +1533,8 @@ class Reader {
 			frame.onEnd = () => {
 				style.char = this.frameAfterEnd.char
 				style.para = this.frameAfterEnd.para
+				style.char.settle()
+				this.noteStyle(style)
 			}
 		}
 	}
@@ -1577,7 +1596,10 @@ class Reader {
 	private popSkipped(): void {
 		const parent = this.stack.pop()
 
-		if (parent !== undefined) this.frame = parent
+		if (parent !== undefined) {
+			this.frameAfterEnd = this.frame
+			this.frame = parent
+		}
 
 		this.depth--
 	}
@@ -1594,7 +1616,12 @@ class Reader {
 			return codepage === SYMBOL_CODEPAGE ? this.documentCodepage : codepage
 		}
 
-		const font = this.frame.char.font >= 0 ? this.frame.char.font : this.defaultFont
+		const char = this.frame.char
+
+		char.settle()
+
+		const own = char.rtl === 1 && char.csFont >= 0 ? char.csFont : char.font
+		const font = own >= 0 ? own : this.defaultFont
 		const entry = this.fonts.get(font)
 
 		return entry === undefined ? this.documentCodepage : this.fontCodepage(entry)
@@ -1713,7 +1740,7 @@ class Reader {
 		}
 
 		const props = this.frame.char
-		const rPr = props.xml(this.doc)
+		const rPr = this.runXml(props)
 		const revision = this.revision(props)
 
 		this.noteUnread(story, props)
@@ -1796,7 +1823,85 @@ class Reader {
 		const props = this.frame.char
 
 		this.noteUnread(dest.story, props)
-		dest.story.inline(xml, props.xml(this.doc), props.deleted ? "delText" : "t", this.revision(props))
+		dest.story.inline(xml, this.runXml(props), props.deleted ? "delText" : "t", this.revision(props))
+	}
+
+	private noteStyle(style: StyleDef): void {
+		const key = `${style.type}${style.number}`
+
+		if (this.styles.has(key)) return
+
+		this.styles.set(key, style)
+		this.rtlStyles.clear()
+		this.anyRtlStyle ||= style.char.rtl === 1
+	}
+
+	// A run's w:rPr (or, of a paragraph under `para`, its mark's). Properties not right-to-left, a tracked change's
+	// previous ones too, say so where their style is.
+	private runXml(props: CharProps, para = this.frame.para): string {
+		if (!this.anyRtlStyle) return props.xml(this.doc)
+
+		const paragraph = this.rtlStyle(this.paragraphStyle(para))
+		const rtl = this.statedRtl(props, paragraph)
+		const old = props.old
+		const oldRtl = old === undefined ? undefined : this.statedRtl(old.props, paragraph)
+
+		if (rtl !== props.rtl) {
+			props.rtl = rtl
+			props.cached = undefined
+		}
+
+		// Copies of the properties share the previous ones: replaced, not changed.
+		if (old !== undefined && oldRtl !== undefined && oldRtl !== old.props.rtl) {
+			const previous = old.props.clone()
+
+			previous.rtl = oldRtl
+			previous.cached = undefined
+			props.old = { ...old, props: previous }
+			props.cached = undefined
+		}
+
+		return props.xml(this.doc)
+	}
+
+	private statedRtl(props: CharProps, paragraph: boolean): CharProps["rtl"] {
+		props.settle()
+
+		if (props.rtl === 1) return 1
+
+		return paragraph || this.rtlStyle(`character${props.style}`) ? 0 : -1
+	}
+
+	// The style `para` is shown in: the default one (\\s0) with no \\sN or an undefined one.
+	private paragraphStyle(para: ParaProps): string {
+		const key = `paragraph${para.style}`
+
+		return this.styles.has(key) ? key : "paragraph0"
+	}
+
+	// Whether the style, or one it is based on, is right-to-left; every chain is walked once.
+	private rtlStyle(key: string): boolean {
+		const chain: string[] = []
+		let at = key
+		let rtl = this.rtlStyles.get(at)
+
+		while (rtl === undefined) {
+			const style = this.styles.get(at)
+
+			rtl = style?.char.rtl === 1
+			// Ends a chain that returns to it.
+			this.rtlStyles.set(at, rtl)
+			chain.push(at)
+
+			if (rtl || style === undefined || style.basedOn < 0) break
+
+			at = `${style.type}${style.basedOn}`
+			rtl = this.rtlStyles.get(at)
+		}
+
+		if (rtl) for (const passed of chain) this.rtlStyles.set(passed, true)
+
+		return rtl
 	}
 
 	private story(): Story | undefined {
@@ -2058,8 +2163,14 @@ class Reader {
 				frame.paraOwned = true
 				frame.dest = { kind: "ignore" }
 				frame.onEnd = () => {
-					if (name === "defchp") this.doc.defaultChar = this.frameAfterEnd.char
-					else this.doc.defaultPara = this.frameAfterEnd.para
+					if (name === "defchp") {
+						const char = this.frameAfterEnd.char
+
+						// Runs without a direction word are left-to-right.
+						char.settle()
+						char.rtl = -1
+						this.doc.defaultChar = char
+					} else this.doc.defaultPara = this.frameAfterEnd.para
 				}
 				return true
 			}
@@ -2143,7 +2254,7 @@ class Reader {
 			case "printim":
 			case "buptim":
 				if (frame.dest.kind === "info") {
-					frame.dest = { kind: "datetime", date: [0, 0, 0, 0, 0, 0], done: date => this.doc.info.set(name, isoDate(date)) }
+					frame.dest = { kind: "datetime", date: [0, 0, 0, 0, 0, 0], done: date => this.infoDate(name, date) }
 					this.onDateEnd()
 					return true
 				}
@@ -2212,6 +2323,8 @@ class Reader {
 					behind: false,
 					relHProp: -1,
 					relVProp: -1,
+					alignH: 0,
+					alignV: 0,
 					ignoreX: false,
 					ignoreY: false,
 					textbox: false,
@@ -2441,8 +2554,12 @@ class Reader {
 
 				if (box === undefined || frame.dest.kind !== "story") return this.ignoreGroup()
 
+				const content = frame.dest.story
+
 				frame.para = new ParaProps()
 				frame.paraOwned = true
+				// The paragraph properties are this group's, not the \\do group's around it (which finishes the story).
+				frame.onEnd ??= () => this.finishStory(content, this.frameAfterEnd, this.tokens.start, true)
 				return true
 			}
 			case "upr":
@@ -2459,6 +2576,13 @@ class Reader {
 
 	// The frame that just ended (set while an end action runs).
 	private frameAfterEnd!: Frame
+
+	// A date that is none (LibreOffice writes \yr0\mo0\dy0 for a document never saved) is not set.
+	private infoDate(name: string, date: readonly number[]): void {
+		const time = infoDate(date)
+
+		if (time !== undefined) this.doc.info.set(name, time)
+	}
 
 	private onCaptureEnd(): void {
 		const frame = this.frame
@@ -2529,6 +2653,7 @@ class Reader {
 			}
 
 			this.inlineIn(story, '<w:fldChar w:fldCharType="end"/>')
+			story.breakRun()
 		}
 
 		return true
@@ -2540,7 +2665,7 @@ class Reader {
 		if (story.start < 0) story.start = this.tokens.start
 
 		this.noteUnread(story, props)
-		story.inline(xml, props.xml(this.doc), props.deleted ? "delText" : "t", this.revision(props))
+		story.inline(xml, this.runXml(props), props.deleted ? "delText" : "t", this.revision(props))
 	}
 
 	// A form field's properties (\\*\\formfield, RTF 1.9.1): its field's w:ffData (ECMA-376 Part 1 §17.16.17), read
@@ -2638,6 +2763,7 @@ class Reader {
 			field.begin = this.doc.fieldBegin(
 				`<w:fldChar w:fldCharType="begin"${field.lock ? ' w:fldLock="1"' : ""}${field.dirty ? ' w:dirty="1"' : ""}`
 			)
+			field.story.breakRun()
 			this.inlineIn(field.story, `${MARK}F${String(field.begin)}${MARK}`)
 		}
 
@@ -2690,7 +2816,7 @@ class Reader {
 
 		this.frame.onEnd = () => {
 			this.flush()
-			note.story.finish(this.paraXml(new ParaProps(), new CharProps(), undefined), this.tokens.start)
+			this.finishStory(note.story, this.frameAfterEnd, this.tokens.start)
 			note.group = { start, end: this.tokens.position }
 		}
 
@@ -2713,7 +2839,7 @@ class Reader {
 
 		this.frame.onEnd = () => {
 			this.flush()
-			comment.story.finish(this.paraXml(new ParaProps(), new CharProps(), undefined), this.tokens.start)
+			this.finishStory(comment.story, this.frameAfterEnd, this.tokens.start)
 			comment.group = { start, end: this.tokens.position }
 			this.doc.currentComment = undefined
 		}
@@ -2734,7 +2860,7 @@ class Reader {
 
 		this.frame.onEnd = () => {
 			this.flush()
-			story.story.finish(this.paraXml(new ParaProps(), new CharProps(), undefined), this.tokens.start)
+			this.finishStory(story.story, this.frameAfterEnd, this.tokens.start)
 			story.group = { start, end: this.tokens.position }
 		}
 
@@ -2834,7 +2960,7 @@ class Reader {
 		frame.dest = { kind: "story", story: content, mode: "text" }
 		frame.onEnd = () => {
 			this.flush()
-			content.finish(this.paraXml(new ParaProps(), new CharProps(), undefined), this.tokens.start)
+			this.finishStory(content, this.frameAfterEnd, this.tokens.start)
 
 			for (const block of content.blocks) story.insert(block, depthInTable)
 
@@ -2869,7 +2995,7 @@ class Reader {
 		for (const block of content.blocks) shape.story.insert(block, this.frame.para.depth())
 	}
 
-	// The paragraph frame (w:framePr) a shape's text is positioned in: where the shape is, its size.
+	// The paragraph frame (w:framePr) a shape's text is positioned in: where the shape's own words place it, its size.
 	private shapeFrame(shape: ShapeState): Positioned {
 		const place = shapePlace(shape)
 		const box = newFrame()
@@ -2891,6 +3017,14 @@ class Reader {
 	private shapeText(shape: ShapeState): boolean {
 		const frame = this.frame
 		const box = this.shapeFrame(shape)
+		const { relH, relV, alignH, alignV } = shapeAnchor(shape)
+
+		// Of the places a shape is measured from, a frame has the page, the margins and the text's column or paragraph.
+		box.hAnchor = relH === "page" || relH === "margin" ? relH : "text"
+		box.vAnchor = relV === "page" || relV === "margin" ? relV : "text"
+		if (box.hAnchor !== "text" || relH === "column") box.xAlign = alignH
+		// Aligned to its own paragraph a frame stays at its offset.
+		if (box.vAnchor !== "text") box.yAlign = alignV
 
 		shape.textbox = true
 
@@ -2903,7 +3037,7 @@ class Reader {
 		frame.paraOwned = true
 		frame.onEnd = () => {
 			this.flush()
-			content.finish(this.paraXml(new ParaProps(), new CharProps(), undefined), this.tokens.start)
+			this.finishStory(content, this.frameAfterEnd, this.tokens.start)
 
 			for (const block of content.blocks) shape.story.insert(block, depthInTable)
 
@@ -3075,17 +3209,9 @@ class Reader {
 		const height = Math.max(1, place.bottom - place.top)
 		const cx = Math.round(width * 635)
 		const cy = Math.round(height * 635)
-		const relH =
-			shape.ignoreX && shape.relHProp >= 0
-				? (["margin", "page", "column", "character", "leftMargin", "rightMargin", "insideMargin", "outsideMargin"][
-						shape.relHProp
-					] ?? "column")
-				: place.relH
-		const relV =
-			shape.ignoreY && shape.relVProp >= 0
-				? (["margin", "page", "paragraph", "line", "topMargin", "bottomMargin", "insideMargin", "outsideMargin"][shape.relVProp] ??
-					"paragraph")
-				: place.relV
+		const { relH, relV, alignH, alignV } = shapeAnchor(shape)
+		const position = (align: string | undefined, offset: number): string =>
+			align === undefined ? `<wp:posOffset>${Math.round(offset * 635)}</wp:posOffset>` : `<wp:align>${align}</wp:align>`
 		const side = ["bothSides", "left", "right", "largest"][shape.wrapSide] ?? "bothSides"
 		const wrap =
 			shape.wrap === 1
@@ -3100,7 +3226,7 @@ class Reader {
 
 		this.inlineIn(
 			story,
-			`<w:drawing><wp:anchor${namespaces} distT="0" distB="0" distL="114300" distR="114300" simplePos="0" relativeHeight="${docPr}" behindDoc="${shape.behind ? 1 : 0}" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="${relH}"><wp:posOffset>${Math.round(place.left * 635)}</wp:posOffset></wp:positionH><wp:positionV relativeFrom="${relV}"><wp:posOffset>${Math.round(place.top * 635)}</wp:posOffset></wp:positionV><wp:extent cx="${cx}" cy="${cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/>${wrap}<wp:docPr id="${docPr}" name="${kind} ${docPr}"/>${content(cx, cy, docPr)}</wp:anchor></w:drawing>`
+			`<w:drawing><wp:anchor${namespaces} distT="0" distB="0" distL="114300" distR="114300" simplePos="0" relativeHeight="${docPr}" behindDoc="${shape.behind ? 1 : 0}" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="${relH}">${position(alignH, place.left)}</wp:positionH><wp:positionV relativeFrom="${relV}">${position(alignV, place.top)}</wp:positionV><wp:extent cx="${cx}" cy="${cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/>${wrap}<wp:docPr id="${docPr}" name="${kind} ${docPr}"/>${content(cx, cy, docPr)}</wp:anchor></w:drawing>`
 		)
 	}
 
@@ -3163,6 +3289,12 @@ class Reader {
 				break
 			case "posrelv":
 				shape.relVProp = Number(value)
+				break
+			case "posh":
+				shape.alignH = Number(value)
+				break
+			case "posv":
+				shape.alignV = Number(value)
 				break
 			case "fBehindDocument":
 				shape.behind = value === "1"
@@ -3519,14 +3651,14 @@ class Reader {
 		const emphasis = EMPHASIS.get(name)
 
 		if (emphasis !== undefined) {
-			this.char().emphasis = emphasis
+			this.char().emphasis = hasParam && param === 0 ? "none" : emphasis
 			return true
 		}
 
 		const underline = UNDERLINES.get(name)
 
 		if (underline !== undefined) {
-			this.char().underline = (name === "ul" || name === "uld" || name === "uldb") && hasParam && param === 0 ? "none" : underline
+			this.char().underline = hasParam && param === 0 ? "none" : underline
 			return true
 		}
 
@@ -3539,16 +3671,23 @@ class Reader {
 				frame.charOwned = true
 				return true
 			}
+			case "b":
+			case "ab":
+				this.char().script("bold", name === "b" ? "plain" : "associated", !hasParam || param !== 0 ? 1 : 0)
+				return true
+			case "i":
+			case "ai":
+				this.char().script("italic", name === "i" ? "plain" : "associated", !hasParam || param !== 0 ? 1 : 0)
+				return true
 			case "f":
-				this.char().font = param
+				this.char().script("font", "plain", param)
 				return true
 			case "af": {
 				const char = this.char()
 
-				if (char.slot === "ascii") char.font = param
-				else if (char.slot === "hAnsi") char.hAnsiFont = param
+				if (char.slot === "hAnsi") char.hAnsiFont = param
 				else if (char.slot === "eastAsia") char.eastAsiaFont = param
-				else char.csFont = param
+				else char.script("font", char.slot === "ascii" ? "latin" : "associated", param)
 				return true
 			}
 			case "loch":
@@ -3561,16 +3700,12 @@ class Reader {
 				this.char().slot = "eastAsia"
 				return true
 			case "rtlch":
-				this.char().slot = "cs"
-				return true
 			case "ltrch":
-				this.char().slot = "cs"
+				this.char().direction(name === "rtlch")
 				return true
 			case "fs":
-				this.char().size = hasParam ? param : 24
-				return true
 			case "afs":
-				this.char().csSize = hasParam ? param : 24
+				this.char().script("size", name === "fs" ? "plain" : "associated", hasParam ? param : 24)
 				return true
 			case "cf":
 				this.char().color = param
@@ -3593,9 +3728,8 @@ class Reader {
 				const char = this.char()
 
 				if (!hasParam || param < 0 || param > 0xffff) unread(char, name)
-				else if (name === "alang") char.langBidi = param
 				else if (name.startsWith("langfe")) char.langEastAsia = param
-				else char.lang = param
+				else char.script("lang", name === "alang" ? "associated" : "plain", param)
 				return true
 			}
 			case "animtext": {
@@ -3932,6 +4066,12 @@ class Reader {
 					this.border.space = param
 				}
 				return true
+			case "brdrsh":
+				if (this.border !== undefined) {
+					this.touchBorder()
+					this.border.shadow = true
+				}
+				return true
 			case "brdrcf":
 				if (this.border !== undefined) {
 					this.touchBorder()
@@ -4169,6 +4309,25 @@ class Reader {
 				this.borderOwner = "none"
 				return true
 			}
+			// Borders the document does not hold (a page's, a cell's diagonals, a table style's parts): the border words after
+			// one are its own, not those of the border named before it.
+			case "pgbrdrt":
+			case "pgbrdrb":
+			case "pgbrdrl":
+			case "pgbrdrr":
+			case "cldglu":
+			case "cldgll":
+			case "tsbrdrt":
+			case "tsbrdrb":
+			case "tsbrdrl":
+			case "tsbrdrr":
+			case "tsbrdrh":
+			case "tsbrdrv":
+			case "tsbrdrdgl":
+			case "tsbrdrdgr":
+				this.border = undefined
+				this.borderOwner = "none"
+				return true
 			case "clcbpat":
 				cell.shading = { ...(cell.shading ?? newShading()), fill: param }
 				return true
@@ -4336,7 +4495,11 @@ class Reader {
 	}
 
 	private sectionWord(name: string, param: number, hasParam: boolean): boolean {
-		const section = this.section
+		const dest = this.frame.dest
+		// No section starts inside a header, footer, note or text box: its words (Word writes a section's after a field
+		// there too) are not the body's.
+		const inBody = this.frame.old !== undefined || dest.kind !== "story" || dest.story === this.doc.body
+		const section = inBody ? this.section : this.strayed
 		const format = PAGE_FORMATS.get(name)
 
 		if (format !== undefined) {
@@ -4352,12 +4515,9 @@ class Reader {
 					return true
 				}
 
-				// Inside a header, footer or note no section starts: the body's keeps its properties. Its headers and
-				// footers are no section properties: a \\sectd within a section (Word writes one after a field, the
-				// section's words again after it) keeps them; \\sect ends them with the section (endSection).
-				const dest = this.frame.dest
-
-				if (dest.kind === "story" && dest.story === this.doc.body) this.section = this.sectionDefaults.clone()
+				// Its headers and footers are no section properties: a \\sectd within a section (Word writes one after a
+				// field, the section's words again after it) keeps them; \\sect ends them with the section (endSection).
+				if (dest.kind === "story" && inBody) this.section = this.sectionDefaults.clone()
 				return true
 			}
 			case "pgwsxn":
@@ -4564,20 +4724,22 @@ class Reader {
 	}
 
 	private simpleField(instruction: string, result: string): void {
-		if (this.frame.dest.kind !== "story") return
+		const story = this.story()
 
+		if (story === undefined) return
+
+		story.breakRun()
 		this.inline('<w:fldChar w:fldCharType="begin"/>')
 		this.inline(`<w:instrText xml:space="preserve"> ${instruction} </w:instrText>`)
 		this.inline('<w:fldChar w:fldCharType="separate"/>')
 		if (result !== "") this.inline(`<w:t>${escapeText(result)}</w:t>`)
 		this.inline('<w:fldChar w:fldCharType="end"/>')
+		story.breakRun()
 	}
 
 	// ---- paragraphs, cells, rows, sections
 
-	private paraXml(para: ParaProps, mark: CharProps, sectPr: string | undefined): string {
-		const box = this.frame.box
-
+	private paraXml(para: ParaProps, mark: CharProps, sectPr: string | undefined, box = this.frame.box): string {
 		if (box !== undefined && para.frame === undefined) {
 			para = para.clone()
 			para.cached = undefined
@@ -4585,7 +4747,7 @@ class Reader {
 		}
 
 		const props = para.xml(this.doc, list => this.doc.numId(list))
-		let rPr = mark.xml(this.doc)
+		let rPr = this.runXml(mark, para)
 		// The paragraph mark inserted or deleted: \\revised or \\deleted in force at \\par, the mark's own w:ins or
 		// w:del (ECMA-376 Part 1 §17.13.5.16, §17.13.5.14), first in its properties.
 		const revision = this.revision(mark)
@@ -4612,6 +4774,20 @@ class Reader {
 		if (names !== "" && !story.unread.includes(names)) story.unread = story.unread === "" ? names : `${story.unread} ${names}`
 
 		this.noteUnread(story, mark)
+	}
+
+	// Ends a story: a last paragraph without its \\par has the properties in force where its text ends (`ended`).
+	// `continues`: more of it may follow.
+	private finishStory(story: Story, ended: Pick<Frame, "para" | "char" | "box">, end: number, continues = false): void {
+		const { para, char, box } = ended
+
+		if (!story.empty) this.noteParagraph(story, para, char)
+
+		const pPr = story.empty ? "" : this.paraXml(para, char, undefined, box)
+		const withLabel = !story.empty && this.withLabel(para)
+
+		if (continues) story.settle(pPr, withLabel, end)
+		else story.finish(pPr, withLabel, end)
 	}
 
 	private withLabel(para: ParaProps): boolean {
@@ -4867,6 +5043,26 @@ function shapePlace(shape: ShapeState): { left: number; top: number; right: numb
 		bottom: outer.top + (rel[3] - y0) * scaleY,
 		relH: outer.relH,
 		relV: outer.relV
+	}
+}
+
+// posrelh, posrelv, posh and posv as wp:anchor names them (ECMA-376 Part 1 §20.4.3).
+const REL_H = ["margin", "page", "column", "character", "leftMargin", "rightMargin", "insideMargin", "outsideMargin"]
+const REL_V = ["margin", "page", "paragraph", "line", "topMargin", "bottomMargin", "insideMargin", "outsideMargin"]
+const ALIGN_H: readonly (string | undefined)[] = [undefined, "left", "center", "right", "inside", "outside"]
+const ALIGN_V: readonly (string | undefined)[] = [undefined, "top", "center", "bottom", "inside", "outside"]
+
+// What a shape is placed from (posrelh, posrelv where \\shpbxignore, \\shpbyignore leave it to them, else its own
+// words) and aligned to there. A group is placed whole: its members are not aligned one by one.
+function shapeAnchor(shape: ShapeState): { relH: string; relV: string; alignH: string | undefined; alignV: string | undefined } {
+	const place = shapePlace(shape)
+	const single = shape.parent === undefined
+
+	return {
+		relH: shape.ignoreX && shape.relHProp >= 0 ? (REL_H[shape.relHProp] ?? "column") : place.relH,
+		relV: shape.ignoreY && shape.relVProp >= 0 ? (REL_V[shape.relVProp] ?? "paragraph") : place.relV,
+		alignH: single ? ALIGN_H[shape.alignH] : undefined,
+		alignV: single ? ALIGN_V[shape.alignV] : undefined
 	}
 }
 

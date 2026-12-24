@@ -16,10 +16,12 @@ export interface Border {
 	// Twips (\brspN); written as points.
 	space: number
 	color: number
+	// \brdrsh: beside the line's style, not one of them.
+	shadow: boolean
 }
 
 export function newBorder(): Border {
-	return { style: "single", width: -1, space: 0, color: -1 }
+	return { style: "single", width: -1, space: 0, color: -1, shadow: false }
 }
 
 export interface Shading {
@@ -110,7 +112,6 @@ export interface OldProps<T> {
 export const BORDER_STYLES: ReadonlyMap<string, string> = new Map([
 	["brdrs", "single"],
 	["brdrth", "thick"],
-	["brdrsh", "single"],
 	["brdrdb", "double"],
 	["brdrdot", "dotted"],
 	["brdrdash", "dashed"],
@@ -166,6 +167,21 @@ export const UNDERLINES: ReadonlyMap<string, string> = new Map([
 
 export const MAX_NESTING = 64
 
+// The properties RTF states by two words, a plain one (\fN, \fsN, \b, \i, \langN) and an associated one (\afN,
+// \afsN, \ab, \ai, \alangN), and WordprocessingML for the Latin and for the complex scripts.
+const COMPLEX_SCRIPT = { font: "csFont", size: "csSize", bold: "boldCs", italic: "italicCs", lang: "langBidi" } as const
+
+export type ScriptProperty = keyof typeof COMPLEX_SCRIPT
+
+const SCRIPT_PROPERTIES = Object.keys(COMPLEX_SCRIPT) as ScriptProperty[]
+
+interface ScriptWord {
+	readonly property: ScriptProperty
+	// "latin": the Latin script's whatever the direction (\loch\afN).
+	readonly kind: "plain" | "associated" | "latin"
+	readonly value: number
+}
+
 export class CharProps {
 	font = -1
 	csFont = -1
@@ -219,6 +235,10 @@ export class CharProps {
 	deleteDate = 0
 	// The slot \afN sets: "cs" (after \rtlch/\ltrch or by default), "ascii" (\loch), "hAnsi" (\hich), "eastAsia" (\dbch).
 	slot: "cs" | "ascii" | "hAnsi" | "eastAsia" = "cs"
+	// A direction word (\rtlch, \ltrch) with no text since, and the script words since. A run states its direction by
+	// both words, its own last (RTF 1.9.1, "Associated Character Properties"): \rtlch <associated> \ltrch <plain> is
+	// left-to-right, and whether the first of two is alone shows only later.
+	pair: { readonly rtl: boolean; readonly words: ScriptWord[] } | undefined = undefined
 	old: OldProps<CharProps> | undefined = undefined
 	// The serialized w:rPr, cached until the next change.
 	cached: string | undefined = undefined
@@ -228,12 +248,74 @@ export class CharProps {
 
 		if (this.shading !== undefined) copy.shading = { ...this.shading }
 		if (this.border !== undefined) copy.border = { ...this.border }
+		// A pair is of one group's words.
+		copy.settle()
 
 		return copy
 	}
 
+	script(property: ScriptProperty, kind: ScriptWord["kind"], value: number): void {
+		if (this.pair === undefined) this.put(property, kind === "plain" ? this.rtl === 1 : kind === "associated" && this.rtl !== 1, value)
+		else {
+			// The last of each says it: the words held stay few whatever the source repeats.
+			const { words } = this.pair
+			const earlier = words.findIndex(word => word.property === property && word.kind === kind)
+
+			if (earlier >= 0) words.splice(earlier, 1)
+
+			words.push({ property, kind, value })
+		}
+	}
+
+	// \rtlch or \ltrch.
+	direction(rtl: boolean): void {
+		const pair = this.pair
+
+		this.slot = "cs"
+
+		if (pair === undefined || pair.rtl === rtl) {
+			this.pair ??= { rtl, words: [] }
+
+			return
+		}
+
+		this.pair = undefined
+		this.rtl = rtl ? 1 : -1
+
+		for (const { property, kind, value } of pair.words) this.script(property, kind, value)
+	}
+
+	// The direction word last read is alone: text comes (or its group ends) with no other. The plain words before it
+	// are the run's too, and the associated ones after it the complex scripts'.
+	settle(): void {
+		const pair = this.pair
+
+		if (pair === undefined) return
+
+		this.pair = undefined
+
+		if (pair.rtl !== (this.rtl === 1)) {
+			for (const property of SCRIPT_PROPERTIES) {
+				const value = this[pair.rtl ? property : COMPLEX_SCRIPT[property]]
+
+				if (value !== -1) this.put(property, pair.rtl, value)
+			}
+
+			this.rtl = pair.rtl ? 1 : -1
+		}
+
+		for (const { property, kind, value } of pair.words)
+			this.put(property, kind === "associated" || (kind === "plain" && pair.rtl), value)
+	}
+
+	private put(property: ScriptProperty, complex: boolean, value: number): void {
+		;(this as unknown as Record<string, number>)[complex ? COMPLEX_SCRIPT[property] : property] = value
+	}
+
 	xml(context: PropsContext): string {
 		if (this.cached !== undefined) return this.cached
+
+		this.settle()
 
 		let out = ""
 		const style = this.style >= 0 ? context.charStyleId(this.style) : undefined
@@ -276,7 +358,8 @@ export class CharProps {
 
 		if (color !== undefined) out += `<w:color w:val="${color}"/>`
 		if (this.spacing !== undefined) out += `<w:spacing w:val="${this.spacing}"/>`
-		if (this.scale !== undefined) out += `<w:w w:val="${clamp(this.scale, 1, 600)}"/>`
+		// Not a scale below 1 percent: the text's own width.
+		if (this.scale !== undefined) out += `<w:w w:val="${this.scale < 1 ? 100 : clamp(this.scale, 1, 600)}"/>`
 		if (this.kern !== undefined) out += `<w:kern w:val="${clamp(this.kern, 0, 3277)}"/>`
 		if (this.position !== undefined) out += `<w:position w:val="${this.position}"/>`
 		if (this.size >= 0) out += `<w:sz w:val="${clamp(this.size, 2, 3276)}"/>`
@@ -771,7 +854,7 @@ export function borderXml(name: string, border: Border, context: PropsContext): 
 
 	if (border.style === "none" || border.style === "nil") return `<w:${name} w:val="${border.style}"/>`
 
-	return `<w:${name} w:val="${border.style}" w:sz="${size}" w:space="${space}" w:color="${color ?? "auto"}"/>`
+	return `<w:${name} w:val="${border.style}" w:sz="${size}" w:space="${space}" w:color="${color ?? "auto"}"${border.shadow ? ' w:shadow="1"' : ""}/>`
 }
 
 export function shadingXml(shading: Shading, context: PropsContext): string {

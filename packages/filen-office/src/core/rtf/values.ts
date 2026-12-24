@@ -82,15 +82,29 @@ export function dttm(value: number): string | undefined {
 	const month = (value >>> 16) & 0xf
 	const year = ((value >>> 20) & 0x1ff) + 1900
 
-	if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59) return undefined
-
-	return isoDate([year, month, day, hour, minute, 0])
+	return isoTime(year, month, day, hour, minute, 0)
 }
 
-// [year, month, day, hour, minute, second] as an ISO 8601 UTC time.
-export function isoDate(date: readonly number[]): string {
+// An information date (\creatim...), [year, month, day, hour, minute, second]: a month or day the source leaves out
+// (or writes as 0) is the first.
+export function infoDate(date: readonly number[]): string | undefined {
 	const [year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0] = date
-	const pad = (value: number, width = 2): string => String(Math.max(0, value)).padStart(width, "0")
 
-	return `${pad(year, 4)}-${pad(Math.max(1, month))}-${pad(Math.max(1, day))}T${pad(hour)}:${pad(minute)}:${pad(second)}Z`
+	return isoTime(year, month || 1, day || 1, hour, minute, second)
+}
+
+// An ISO 8601 UTC time, undefined for fields that form no date between the years 1 and 9999.
+function isoTime(year: number, month: number, day: number, hour: number, minute: number, second: number): string | undefined {
+	if (year < 1 || year > 9999 || month < 1 || month > 12 || day < 1 || day > monthDays(year, month)) return undefined
+	if (hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59) return undefined
+
+	const pad = (value: number, width = 2): string => String(value).padStart(width, "0")
+
+	return `${pad(year, 4)}-${pad(month)}-${pad(day)}T${pad(hour)}:${pad(minute)}:${pad(second)}Z`
+}
+
+function monthDays(year: number, month: number): number {
+	if (month === 2) return year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0) ? 29 : 28
+
+	return month === 4 || month === 6 || month === 9 || month === 11 ? 30 : 31
 }
