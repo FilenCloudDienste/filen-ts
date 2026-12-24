@@ -75,6 +75,14 @@ export function createThreadPane(changed: () => void) {
 	}
 }
 
+// Whether focus is lost, for `element` to take: with a control just removed it falls back to the page or to a container
+// of the element (the overlay). Focus the user moved elsewhere meanwhile is not.
+export function focusLost(element: HTMLElement): boolean {
+	const active = element.ownerDocument.activeElement
+
+	return active === null || (active !== element && active.contains(element))
+}
+
 // Focuses `element`, and again in the next frame if focus fell back to a container of it: a frame after a focused
 // element (a field just closed, a row just opened) is removed, the overlay's focus manager puts focus back on the
 // dialog, which would undo a focus set in between.
@@ -83,9 +91,7 @@ export function focusSettled(element: HTMLElement | null): void {
 
 	element.focus({ preventScroll: true })
 	requestAnimationFrame(() => {
-		const now = element.ownerDocument.activeElement
-
-		if (element.isConnected && now !== element && (now === null || now.contains(element))) element.focus({ preventScroll: true })
+		if (element.isConnected && focusLost(element)) element.focus({ preventScroll: true })
 	})
 }
 

@@ -276,6 +276,96 @@ describe("the clipboard in the Slide Master view", () => {
 	})
 })
 
+describe("the slide list menu on a long press", () => {
+	function mountList(selected: readonly number[]): { readonly go: ReturnType<typeof vi.fn> } {
+		const go = vi.fn()
+		const refs = [slideRef(1), slideRef(2), slideRef(3)]
+		const editor = {
+			editable: true,
+			current: selected[0],
+			selection: refs.filter((_, index) => selected.includes(index)),
+			selectedIndices: new Set(selected),
+			document: { slides: refs.map(ref => ({ ref, hidden: false })), info: { format: "pptx" } },
+			layouts: [],
+			slides: {},
+			go
+		} as unknown as PresentationEditor
+
+		render(
+			<PresentationEditorContext value={{ editor, view: {} } as unknown as PresentationEditorScope}>
+				<SlideListContextMenu>
+					<div data-testid="rail">
+						{refs.map((ref, index) => (
+							<div
+								key={ref}
+								data-fo-index={index}
+								data-testid={`slide-${String(index)}`}
+							>
+								<span data-testid={`thumbnail-${String(index)}`} />
+							</div>
+						))}
+					</div>
+				</SlideListContextMenu>
+			</PresentationEditorContext>
+		)
+
+		return { go }
+	}
+
+	function press(testId: string, heldMs: number): void {
+		vi.useFakeTimers()
+
+		try {
+			const target = screen.getByTestId(testId)
+
+			fireEvent.touchStart(target, { touches: [{ clientX: 10, clientY: 10 }] })
+			act(() => {
+				vi.advanceTimersByTime(heldMs)
+			})
+			fireEvent.touchEnd(target)
+		} finally {
+			vi.useRealTimers()
+		}
+	}
+
+	it("selects the pressed slide as the menu opens, before any command acts", () => {
+		const { go } = mountList([0])
+
+		press("thumbnail-2", 600)
+
+		expect(screen.getByRole("menu")).toBeTruthy()
+		expect(go.mock.calls).toEqual([[2]])
+	})
+
+	it("keeps a selection the pressed slide is part of", () => {
+		const { go } = mountList([0, 2])
+
+		press("slide-2", 600)
+
+		expect(screen.getByRole("menu")).toBeTruthy()
+		expect(go).not.toHaveBeenCalled()
+	})
+
+	it("forgets a slide only touched: neither the touch nor a later menu beside the slides selects it", () => {
+		const { go } = mountList([0])
+
+		press("slide-1", 100)
+		expect(go).not.toHaveBeenCalled()
+
+		press("rail", 600)
+		expect(screen.getByRole("menu")).toBeTruthy()
+		expect(go).not.toHaveBeenCalled()
+		cleanup()
+
+		const next = mountList([0])
+
+		press("slide-1", 100)
+		fireEvent.contextMenu(screen.getByTestId("rail"))
+		expect(screen.getByRole("menu")).toBeTruthy()
+		expect(next.go).not.toHaveBeenCalled()
+	})
+})
+
 describe("the slide list menu's clipboard", () => {
 	it("offers Cut, Copy and Paste first, on the selected slides", () => {
 		const clipboard = { copy: vi.fn(), paste: vi.fn(), scope: vi.fn() }

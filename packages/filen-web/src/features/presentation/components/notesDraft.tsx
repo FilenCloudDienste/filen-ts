@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { SparklesIcon, TriangleAlertIcon } from "lucide-react"
 import { plainTextBody, type SlideRef } from "@filen/office/core/presentation"
@@ -11,6 +11,7 @@ import { useAssistantStore } from "@/features/assistant/store/useAssistantStore"
 import type { AssistantNotesOutcome } from "@/features/assistant/types"
 import { useTransformOffered } from "@/features/assistant/store/useAssistantOnDevice"
 import { ModelNotReady } from "@/features/assistant/transform/transformPopover"
+import { focusLost, focusSettled } from "@/features/office/components/commentThreads.logic"
 import type { PresentationRibbonEditor } from "@/features/presentation/components/ribbon/tabs"
 
 // Speaker notes drafted from the slide's text, for a slide without notes: the draft streams greyed in the notes pane,
@@ -74,6 +75,7 @@ export function NotesDraft({
 	const [settled, setSettled] = useState<Settled | null>(null)
 	const [refused, setRefused] = useState(false)
 	const [applying, setApplying] = useState(false)
+	const groupRef = useRef<HTMLDivElement | null>(null)
 	const acceptRef = useRef<HTMLButtonElement | null>(null)
 	const result = settled?.attempt === attempt ? settled : null
 	const live = streamed?.attempt === attempt ? streamed : null
@@ -144,8 +146,23 @@ export function NotesDraft({
 	// A model that cannot start is explained by its state instead.
 	const failure = startable && result?.ok === false ? result.error : null
 
+	// Focus lost with what started the draft, or on a control of it that is gone (the model's download) or disabled now
+	// (Try again, Accept): the draft takes it, so an Escape discards the draft and never closes the file.
+	useLayoutEffect(() => {
+		const group = groupRef.current
+
+		if (group === null) return
+
+		const active = group.ownerDocument.activeElement
+
+		if (focusLost(group) || (active !== null && group.contains(active) && active.matches(":disabled"))) focusSettled(group)
+	}, [modelState.kind, attempt, applying])
+
+	// Enter applies a draft that can be accepted, unless the user works elsewhere meanwhile.
 	useEffect(() => {
-		if (canAccept) {
+		const group = groupRef.current
+
+		if (canAccept && group !== null && (focusLost(group) || group.contains(group.ownerDocument.activeElement))) {
 			acceptRef.current?.focus({ preventScroll: true })
 		}
 	}, [canAccept])
@@ -170,10 +187,12 @@ export function NotesDraft({
 
 	return (
 		<div
+			ref={groupRef}
 			data-assistant-notes-draft
 			aria-label={t("assistantNotesDraftLabel")}
 			role="group"
-			className="flex size-full scrollbar-gutter-stable flex-col gap-2 overflow-auto p-2 text-sm"
+			tabIndex={-1}
+			className="flex size-full scrollbar-gutter-stable flex-col gap-2 overflow-auto p-2 text-sm outline-none"
 			onKeyDown={event => {
 				if (event.key === "Escape") {
 					event.preventDefault()

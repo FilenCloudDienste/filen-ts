@@ -41,7 +41,8 @@ export interface MediaRemux {
 
 export interface ShowMediaLabels {
 	readonly openLink: string
-	readonly preparing: string
+	// undefined: the page shows the preparation itself (onStatus).
+	readonly preparing: string | undefined
 	// "Preparing media (n %)".
 	readonly preparingProgress?: (percent: number) => string
 	readonly unplayable: string

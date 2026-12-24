@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react"
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react"
 import { createPortal } from "react-dom"
 import { useTranslation } from "react-i18next"
 import { PauseIcon, PlayIcon } from "lucide-react"
@@ -6,6 +6,7 @@ import type { SlideLayer, SlideMediaInfo, SlideRender } from "@filen/office/core
 import type { PresentationNotice, PresentationSessionApi } from "@filen/office/dom/presentation"
 import {
 	showMediaMount,
+	yieldFocus,
 	type PresentationActionActivator,
 	type ShowMediaHandle,
 	type ShowMediaStatus
@@ -23,6 +24,12 @@ function layerTransform(layer: SlideLayer): string {
 	const [a = 1, b = 0, c = 0, d = 1, e = 0, f = 0] = layer.matrix
 
 	return `matrix(${String(a)},${String(b)},${String(c)},${String(d)},${String(e)},${String(f)})`
+}
+
+// What a mounted player applies once, as it starts, by value: a change of it mounts a new one. Bookmarks and the show's
+// options (full screen, hiding) are not used here.
+function playerSettings({ playback, timing }: SlideMediaInfo): string {
+	return JSON.stringify([playback?.volume, playback?.mute, playback?.loop, timing?.trim, timing?.fade])
 }
 
 function MediaFrame({
@@ -50,7 +57,8 @@ function MediaFrame({
 	const [status, setStatus] = useState<ShowMediaStatus>(media.part === undefined ? "linked" : "idle")
 	const mountHere = (box: HTMLDivElement): ShowMediaHandle =>
 		showMediaMount(mediaStreams(actions, layer.shape), {
-			labels: showMediaLabels(t),
+			// The chip beside the play control tells the preparation.
+			labels: { ...showMediaLabels(t), preparing: undefined },
 			hoverControls: false,
 			onStatus: (_shape, next) => {
 				setStatus(next)
@@ -102,13 +110,14 @@ function MediaFrame({
 				className="absolute inset-0"
 				data-fo-media-box=""
 			/>
-			{status === "linked" ? null : (
+			{/* Nothing to play: a link, or a notice in the control's place. */}
+			{status === "linked" || status === "unplayable" || status === "unavailable" ? null : (
 				<Placed
 					host={controlsHost}
 					layer={layer}
 					scale={scale}
 				>
-					<div className="pointer-events-auto absolute bottom-1 left-1 flex items-center gap-1">
+					<PlayControl>
 						<Tooltip>
 							<TooltipTrigger
 								render={
@@ -140,9 +149,33 @@ function MediaFrame({
 								{chip}
 							</span>
 						)}
-					</div>
+					</PlayControl>
 				</Placed>
 			)}
+		</div>
+	)
+}
+
+// The control goes away once its medium proves unplayable or leaves the view: the slide takes the focus it held, so the
+// arrow keys go on paging slides instead of reaching the preview's own file paging.
+function PlayControl({ children }: { children: ReactNode }) {
+	const ref = useRef<HTMLDivElement | null>(null)
+
+	// A layout effect's cleanup runs with the control still in the page and focused.
+	useLayoutEffect(() => {
+		const control = ref.current
+
+		return () => {
+			if (control !== null) yieldFocus(control)
+		}
+	}, [])
+
+	return (
+		<div
+			ref={ref}
+			className="pointer-events-auto absolute bottom-1 left-1 flex items-center gap-1"
+		>
+			{children}
 		</div>
 	)
 }
@@ -208,7 +241,7 @@ export function PresentationMediaFrames({
 		>
 			{media.map(({ layer, media: medium }) => (
 				<MediaFrame
-					key={`${String(render.ref)}:${String(layer.shape.slide)}:${String(layer.shape.id)}:${medium.part ?? ""}`}
+					key={`${String(render.ref)}:${String(layer.shape.slide)}:${String(layer.shape.id)}:${medium.part ?? ""}:${playerSettings(medium)}`}
 					layer={layer}
 					media={medium}
 					session={session}

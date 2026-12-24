@@ -109,8 +109,8 @@ function keepFocus(event: MouseEvent): void {
 	event.preventDefault()
 }
 
-// Before `node` leaves the stage: focus inside it (a hotspot reached with Tab) moves to the stage that owns the keys,
-// else it would fall to the body, where no key reaches the show.
+// Before `node` leaves the stage, or the page's slide: focus inside it (a hotspot reached with Tab, a play control) moves
+// to the stage or slide that owns the keys, else it would fall to the body, where no key reaches the show or the deck.
 export function yieldFocus(node: Element): void {
 	const active = node.ownerDocument.activeElement
 

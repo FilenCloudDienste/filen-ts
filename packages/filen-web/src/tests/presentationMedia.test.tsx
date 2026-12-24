@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 
 import "@/tests/support/officeKeys"
+import { useState } from "react"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import i18n from "i18next"
@@ -128,6 +129,93 @@ describe("media frames over the slide", () => {
 		// The worker could not serve it: the frame says so.
 		expect(await screen.findByText("This media isn't available.")).toBeTruthy()
 		expect(media).toHaveBeenCalledTimes(1)
+		// Nothing left to play: no control over the notice.
+		expect(screen.queryByRole("button")).toBeNull()
+	})
+
+	it("takes the play control away from a medium no player can decode", async () => {
+		remux.attach = () => Promise.reject(new Error("no playable video track"))
+
+		const session = {
+			media: () => Promise.resolve({ size: 1000, contentType: "video/x-msvideo", seekable: true })
+		} as unknown as PresentationSessionApi
+
+		vi.spyOn(HTMLMediaElement.prototype, "canPlayType").mockReturnValue("")
+		render(
+			<PresentationMediaFrames
+				render={renderOf([layerOf(4, { ...VIDEO, contentType: "video/x-msvideo" }, "Intro clip")])}
+				session={session}
+				scale={1}
+				notices={[]}
+			/>
+		)
+		fireEvent.click(screen.getByRole("button", { name: "Play Intro clip" }))
+
+		expect(await screen.findByText("This media can't be played in this browser.")).toBeTruthy()
+		expect(screen.queryByRole("button")).toBeNull()
+	})
+
+	it("plays a clip already played with the settings it was given since, and keeps it for a change it does not use", async () => {
+		const session = {
+			media: () => Promise.resolve({ size: 1000, contentType: "video/mp4", seekable: true })
+		} as unknown as PresentationSessionApi
+		const frames = (media: SlideMediaInfo) => (
+			<PresentationMediaFrames
+				render={renderOf([layerOf(4, media, "Intro clip")])}
+				session={session}
+				scale={1}
+				notices={[]}
+			/>
+		)
+		const played = async (): Promise<HTMLVideoElement> => {
+			fireEvent.click(screen.getByRole("button", { name: "Play Intro clip" }))
+
+			return waitFor(() => {
+				const video = document.querySelector("video")
+
+				if (video === null) throw new Error("no player")
+
+				return video
+			})
+		}
+
+		vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined)
+
+		const view = render(frames(VIDEO))
+		const first = await played()
+
+		expect([first.volume, first.muted]).toEqual([0.5, false])
+
+		// Equal settings in a new render, and settings only the show and the triggers use.
+		view.rerender(
+			frames({
+				...VIDEO,
+				playback: { ...VIDEO.playback, fullScreen: true, hideWhenStopped: true },
+				timing: { bookmarks: [{ name: "Half", timeMs: 500 }] }
+			})
+		)
+		expect(document.querySelector("video")).toBe(first)
+
+		const trim = { startMs: 5000, endMs: 0 }
+
+		view.rerender(frames({ ...VIDEO, playback: { volume: 25_000, mute: true, loop: true }, timing: { trim } }))
+		expect(first.isConnected).toBe(false)
+
+		const second = await played()
+
+		expect([second.volume, second.muted]).toEqual([0.25, true])
+
+		view.rerender(frames({ ...VIDEO, playback: { volume: 25_000, mute: true, loop: true }, timing: { trim: { ...trim } } }))
+		expect(document.querySelector("video")).toBe(second)
+
+		view.rerender(
+			frames({
+				...VIDEO,
+				playback: { volume: 25_000, mute: true, loop: true },
+				timing: { trim, fade: { inMs: 200, outMs: 0 } }
+			})
+		)
+		expect(second.isConnected).toBe(false)
 	})
 
 	it("puts the play control in the layer above the editor's selection layer, where a press reaches it", async () => {
@@ -157,6 +245,61 @@ describe("media frames over the slide", () => {
 		above.remove()
 		selection.remove()
 	})
+
+	it.each(["in place", "above the selection layer"])(
+		"gives the slide the focus of a play control that goes away (%s), and no other focus",
+		async place => {
+			const session = {
+				media: () => Promise.resolve({ kind: "refused" as const, reason: "notFound" as const })
+			} as unknown as PresentationSessionApi
+
+			function Slide({ id }: { id: number }) {
+				const [above, setAbove] = useState<HTMLDivElement | null>(null)
+
+				return (
+					<>
+						<div
+							data-testid="slide"
+							tabIndex={0}
+						>
+							<PresentationMediaFrames
+								render={renderOf([layerOf(id, VIDEO, "Intro clip")])}
+								session={session}
+								scale={1}
+								notices={[]}
+								{...(place === "in place" ? {} : { controlsHost: above })}
+							/>
+							<div ref={setAbove} />
+						</div>
+						<input aria-label="Elsewhere" />
+					</>
+				)
+			}
+
+			const view = render(<Slide id={4} />)
+			const slide = screen.getByTestId("slide")
+			const play = (): HTMLElement => screen.getByRole("button", { name: "Play Intro clip" })
+
+			// Another medium in view.
+			play().focus()
+			view.rerender(<Slide id={5} />)
+			expect(document.activeElement).toBe(slide)
+
+			// Nothing left to play.
+			play().focus()
+			fireEvent.click(play())
+			await screen.findByText("This media isn't available.")
+			expect(screen.queryByRole("button")).toBeNull()
+			expect(document.activeElement).toBe(slide)
+
+			view.rerender(<Slide id={6} />)
+			fireEvent.click(play())
+			screen.getByLabelText("Elsewhere").focus()
+			await screen.findByText("This media isn't available.")
+			expect(screen.queryByRole("button")).toBeNull()
+			expect(document.activeElement).toBe(screen.getByLabelText("Elsewhere"))
+		}
+	)
 
 	it("offers a linked web video as a link through the deck's activator, never fetching it", () => {
 		const media = vi.fn()
@@ -201,6 +344,9 @@ describe("media frames over the slide", () => {
 		await waitFor(() => {
 			expect(screen.getByRole("status").textContent).toMatch(/Preparing media/u)
 		})
+		// Said once, beside the control that asks again.
+		expect(await screen.findByText("Preparing media… 40%")).toBe(screen.getByRole("status"))
+		expect(screen.getByRole("button", { name: "Play Intro clip" })).toBeTruthy()
 	})
 })
 

@@ -156,11 +156,21 @@ function ClipboardItems({ at, cuts, separated = true }: { at: ClipboardScope; cu
 	)
 }
 
+// The slide (its place in the deck) under an event; null beside the slides.
+function slideIndexAt(target: EventTarget): number | null {
+	const item = target instanceof Element ? target.closest<HTMLElement>("[data-fo-index]") : null
+	const at = Number(item?.dataset["foIndex"] ?? Number.NaN)
+
+	return Number.isInteger(at) ? at : null
+}
+
 export function SlideListContextMenu({ children }: { children: ReactNode }) {
 	const { t } = useTranslation("preview")
 	const scope = usePresentationEditor()
 	const overrides = useBindings()
 	const keyLayout = useKeyboardLayout()
+	// The slide the last touch started on: a long press opens the menu for it.
+	const pressedRef = useRef<number | null>(null)
 
 	if (scope?.editor.editable !== true) return children
 
@@ -173,17 +183,31 @@ export function SlideListContextMenu({ children }: { children: ReactNode }) {
 	const pptx = editor.document.info?.format === "pptx"
 	const firstSelected = editor.document.slides.findIndex(slide => editor.selection.includes(slide.ref))
 	const lastSelected = count - 1 - [...editor.document.slides].reverse().findIndex(slide => editor.selection.includes(slide.ref))
+	// A slide outside the selection takes its place, as a click would select it.
+	const select = (at: number | null): void => {
+		if (at !== null && !editor.selectedIndices.has(at)) editor.go(at)
+	}
 
 	return (
-		<ContextMenu>
+		<ContextMenu
+			onOpenChange={open => {
+				const pressed = pressedRef.current
+
+				pressedRef.current = null
+
+				if (open) select(pressed)
+			}}
+		>
 			<ContextMenuTrigger
 				render={<div className="contents" />}
 				onContextMenu={event => {
-					// The slide right-clicked joins the selection's place, as a click would select it.
-					const item = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-fo-index]") : null
-					const at = Number(item?.dataset["foIndex"] ?? Number.NaN)
-
-					if (Number.isInteger(at) && !editor.selectedIndices.has(at)) editor.go(at)
+					pressedRef.current = null
+					select(slideIndexAt(event.target))
+				}}
+				onTouchStart={event => {
+					// A long press opens the menu without a contextmenu event (iOS Safari sends none); a touch that scrolls
+					// selects nothing.
+					pressedRef.current = slideIndexAt(event.target)
 				}}
 			>
 				{children}
@@ -362,6 +386,8 @@ function AssistantSubmenu({
 	// Never on a public link's page: the assistant is the signed-in user's.
 	const signedIn = usePreviewAccessMode() === "authed"
 	const offered = useTransformOffered() && signedIn
+	// The draft takes focus: this closing submenu, which returns it on its own, gives none back.
+	const [drafting, setDrafting] = useState(false)
 
 	if (!offered) return null
 
@@ -373,7 +399,10 @@ function AssistantSubmenu({
 					<SparklesIcon aria-hidden="true" />
 					{t("assistantMenuAssistant")}
 				</ContextMenuSubTrigger>
-				<ContextMenuSubContent data-preview-surface>
+				<ContextMenuSubContent
+					data-preview-surface
+					finalFocus={drafting ? false : undefined}
+				>
 					<TransformMenuEntries
 						parts={CONTEXT_MENU_PARTS}
 						onPick={onTransform}
@@ -381,7 +410,14 @@ function AssistantSubmenu({
 					{onDraftNotes === undefined ? null : (
 						<>
 							<ContextMenuSeparator />
-							<ContextMenuItem onClick={onDraftNotes}>{t("assistantMenuDraftNotes")}</ContextMenuItem>
+							<ContextMenuItem
+								onClick={() => {
+									setDrafting(true)
+									onDraftNotes()
+								}}
+							>
+								{t("assistantMenuDraftNotes")}
+							</ContextMenuItem>
 						</>
 					)}
 				</ContextMenuSubContent>
@@ -625,6 +661,8 @@ export function SlideCanvasContextMenu({
 	const keyedRef = useRef<number | undefined>(undefined)
 	// Edit Text gives focus to the body: the closing menu gives none back.
 	const keepFocusRef = useRef(false)
+	// Draft speaker notes, chosen in the closing menu: the draft starts once the menu is gone, so it can take focus.
+	const draftNotesRef = useRef(false)
 	// The marked word the menu was opened on in the body being edited: its spelling items instead of the slide's.
 	const [spelling, setSpelling] = useState<TextSpellingMenu | null>(null)
 	const inside = (event: { readonly currentTarget: Element; readonly target: EventTarget }): boolean =>
@@ -634,7 +672,16 @@ export function SlideCanvasContextMenu({
 		<ContextMenu
 			disabled={disabled || !editable || ribbon === undefined}
 			onOpenChange={open => {
-				if (open) keepFocusRef.current = false
+				if (!open) return
+
+				keepFocusRef.current = false
+				draftNotesRef.current = false
+			}}
+			onOpenChangeComplete={open => {
+				if (open || !draftNotesRef.current) return
+
+				draftNotesRef.current = false
+				onDraftNotes?.()
 			}}
 		>
 			<ContextMenuTrigger
@@ -736,7 +783,14 @@ export function SlideCanvasContextMenu({
 							keepFocusRef.current = true
 							onEditText({ slide: state.slide, id })
 						}}
-						onDraftNotes={onDraftNotes}
+						onDraftNotes={
+							onDraftNotes === undefined
+								? undefined
+								: () => {
+										keepFocusRef.current = true
+										draftNotesRef.current = true
+									}
+						}
 						onTransform={pick => {
 							const render = ribbon.render
 

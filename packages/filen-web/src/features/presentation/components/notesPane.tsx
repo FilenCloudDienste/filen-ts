@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react"
+import { useEffect, useEffectEvent, useId, useRef, useState } from "react"
 import { TextSpellingContextMenu } from "@/features/presentation/components/textSpellingMenu"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
@@ -13,7 +13,7 @@ import {
 	useSlideNotesAnswer,
 	type NotesLayout
 } from "@/features/presentation/components/commentsPane.logic"
-import { focusSettled } from "@/features/office/components/commentThreads.logic"
+import { focusLost, focusSettled } from "@/features/office/components/commentThreads.logic"
 import type { PresentationRibbonEditor } from "@/features/presentation/components/ribbon/tabs"
 import { refusalKey } from "@/features/presentation/hooks/usePresentationSession"
 import { usePresentationTextBindings } from "@/features/presentation/lib/keymap/text"
@@ -78,6 +78,15 @@ function NotesEditor({
 		setOpened(null)
 	}
 
+	// A body on the slide open instead: the notes are closed for good, not shown again (with focus) once that one ends.
+	const [yielded, setYielded] = useState(otherEditing)
+
+	if (yielded !== otherEditing) {
+		setYielded(otherEditing)
+
+		if (otherEditing) setOpened(null)
+	}
+
 	const answer = useSlideNotesAnswer(editor.session, slide)
 	const review = answer.review
 	const notes = review?.notes
@@ -124,7 +133,8 @@ function NotesEditor({
 	}
 	const wasOpen = useRef(false)
 
-	// The editor closed (Escape, another body opened, another slide), or the slide changed before it opened.
+	// The editor closed (Escape, another body opened, another slide), or its opening was given up before that (another
+	// slide, another body).
 	useEffect(() => {
 		const closed = wasOpen.current && !open
 
@@ -133,7 +143,7 @@ function NotesEditor({
 		// The notes went away under the open editor (an undo took them back): focus goes back to the notes.
 		if (closed && notes === undefined && opened?.slide === slide) refocus.current = true
 
-		if (closed || (started.current !== null && started.current.slide !== slide)) leave()
+		if (closed || (started.current !== null && (started.current.slide !== slide || opened === null))) leave()
 	})
 
 	// After the effect above (it asks for focus when the notes went away under the editor), in the same commit.
@@ -157,9 +167,14 @@ function NotesEditor({
 		setOpened(null)
 	}, [slide, opened, open, notes, answer.key])
 
-	// Nothing asked for (or the pane gone): no editor will open, so no key is held for one.
+	// Nothing asked for (or the pane gone): no editor will open, so no key is held for one. What is held once another body
+	// took over is that body's.
+	const dropHeld = useEffectEvent(() => {
+		if (!otherEditing) editing?.drop()
+	})
+
 	useEffect(() => {
-		if (opened === null) editing?.drop()
+		if (opened === null) dropHeld()
 	}, [opened, editing])
 
 	useEffect(
@@ -226,10 +241,7 @@ function NotesEditor({
 
 					// Only where focus was lost with the button that opened it (the overlay or the page has it now): focus the
 					// user moved meanwhile (the find field, a ribbon tab, a dialog) stays there.
-					const active = element.ownerDocument.activeElement
-
-					if (active === null || active === element.ownerDocument.body || (active.contains(element) && active !== element))
-						element.focus({ preventScroll: true })
+					if (focusLost(element)) element.focus({ preventScroll: true })
 				}}
 				// The body opening here: keys typed while it opens are held for it while focus is on it (editing.expect).
 				data-fo-text-opening=""
@@ -288,6 +300,7 @@ function NotesEditor({
 	return (
 		<div
 			ref={setHost}
+			data-fo-notes-view=""
 			tabIndex={0}
 			{...(paragraphs.length === 0 ? {} : { "aria-describedby": hintId })}
 			className="size-full cursor-text scrollbar-gutter-stable overflow-auto p-2 text-sm outline-none focus-visible:ring-[3px] focus-visible:ring-ring/30"
@@ -376,6 +389,10 @@ export function PresentationNotesPane({
 	const { t } = useTranslation("preview")
 	// Hiding the assistant ends a draft, which stops its generation.
 	const draftOffered = useTransformOffered()
+	const drafting = draft?.active === true
+	const paneRef = useRef<HTMLDivElement | null>(null)
+	// A draft accepted or discarded: the notes shown in its place take the focus lost with it.
+	const refocusNotes = useRef(false)
 	// As read during boot.
 	const [layout, setLayout] = useState<NotesLayout>(() => presentationNotesLayout() ?? { height: 120 })
 	// A height not stored yet (its write waits for the resize to settle).
@@ -399,6 +416,16 @@ export function PresentationNotesPane({
 		}
 	}
 
+	useEffect(() => {
+		if (drafting || !refocusNotes.current) return
+
+		refocusNotes.current = false
+
+		const notes = paneRef.current?.querySelector<HTMLElement>("[data-fo-notes-view]") ?? null
+
+		if (notes !== null && focusLost(notes)) focusSettled(notes)
+	}, [drafting])
+
 	// A height still waiting when the pane goes is stored then.
 	useEffect(
 		() => () => {
@@ -415,6 +442,7 @@ export function PresentationNotesPane({
 
 	return (
 		<div
+			ref={paneRef}
 			data-preview-surface
 			data-office-pane
 			className="shrink-0 border-t border-border"
@@ -443,7 +471,10 @@ export function PresentationNotesPane({
 										slide={editor.render.ref}
 										index={editor.render.index}
 										notesEmpty={text === ""}
-										onClose={draft.onClose}
+										onClose={() => {
+											refocusNotes.current = true
+											draft.onClose()
+										}}
 									/>
 								) : (
 									<NotesEditor

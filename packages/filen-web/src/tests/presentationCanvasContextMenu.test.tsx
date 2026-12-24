@@ -1,12 +1,16 @@
 // @vitest-environment jsdom
 
 import "@/tests/support/officeKeys"
+import { useState } from "react"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { slideRef, type DeckOp } from "@filen/office/core/presentation"
 import type { CommandResult, SlideRender } from "@filen/office/dom/presentation"
 import { createShapeSelection, createTextEditing, type ShapeSelection, type TextEditing } from "@filen/office/react/presentation"
 import "@/lib/i18n"
+import { assistant } from "@/locales/en/assistant"
+import { useAssistantStore } from "@/features/assistant/store/useAssistantStore"
+import { NotesDraft } from "@/features/presentation/components/notesDraft"
 import { SlideCanvasContextMenu } from "@/features/presentation/components/contextMenu"
 import { contextMenuPoint, isContextMenuKey } from "@/features/presentation/components/contextMenu.logic"
 import type { PresentationRibbonEditor } from "@/features/presentation/components/ribbon/tabs"
@@ -264,6 +268,85 @@ describe("the slide canvas context menu", () => {
 		mount({ disabled: true })
 		expect(rightClick(screen.getByTestId("layer")).defaultPrevented).toBe(false)
 		expect(screen.queryByRole("menu")).toBeNull()
+	})
+})
+
+describe("the slide canvas menu's Draft speaker notes", () => {
+	it("starts the draft with focus in it once the menu has closed", async () => {
+		const never = new Promise<never>(() => undefined)
+		const ribbon = {
+			info: { size: { cx: 960 * EMU, cy: 540 * EMU }, editable: true },
+			render: slideRender(),
+			selection: createShapeSelection(),
+			command: () => never,
+			session: { text: () => never },
+			text: createTextEditing()
+		} as unknown as PresentationRibbonEditor
+		const editor = {
+			editable: true,
+			current: 0,
+			currentRef: SLIDE,
+			document: { slides: [{ ref: SLIDE }] },
+			selection: [SLIDE],
+			layouts: [],
+			slides: {}
+		} as unknown as PresentationEditor
+		const scope = {
+			editor,
+			view: { master: {} },
+			clipboard: { copy: vi.fn(), paste: vi.fn(), scope: () => undefined }
+		} as unknown as PresentationEditorScope
+
+		function Canvas() {
+			const [drafting, setDrafting] = useState(false)
+
+			return (
+				<PresentationEditorContext value={scope}>
+					<SlideCanvasContextMenu
+						editor={ribbon}
+						disabled={false}
+						onEditText={() => undefined}
+						onDraftNotes={() => {
+							setDrafting(true)
+						}}
+					>
+						<div
+							data-testid="canvas"
+							tabIndex={0}
+						/>
+					</SlideCanvasContextMenu>
+					{drafting ? (
+						<NotesDraft
+							editor={ribbon}
+							slide={SLIDE}
+							index={0}
+							notesEmpty
+							onClose={() => undefined}
+						/>
+					) : null}
+				</PresentationEditorContext>
+			)
+		}
+
+		useAssistantStore.setState({ modelState: { kind: "ready", model: { id: "m", name: "Model", sizeBytes: 1 } } })
+		render(<Canvas />)
+		screen.getByTestId("canvas").focus()
+		rightClick(screen.getByTestId("canvas"))
+		fireEvent.click(await screen.findByRole("menuitem", { name: assistant.assistantMenuAssistant }))
+		fireEvent.click(await screen.findByRole("menuitem", { name: assistant.assistantMenuDraftNotes }))
+
+		const group = await screen.findByRole("group", { name: assistant.assistantNotesDraftLabel })
+
+		await waitFor(() => {
+			expect(screen.queryByRole("menu")).toBeNull()
+		})
+		// The focus manager's own return comes in a microtask, a fallen focus is taken again in a frame.
+		await act(async () => {
+			await new Promise(resolve => {
+				setTimeout(resolve, 50)
+			})
+		})
+		expect(document.activeElement).toBe(group)
 	})
 })
 
