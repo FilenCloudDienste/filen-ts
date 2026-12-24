@@ -13,7 +13,7 @@ import {
 	TextLayout,
 	type DecorationKind
 } from "./displayList"
-import { nextCluster } from "./layout"
+import { clusterCount, countSpaces, nextCluster } from "./layout"
 import type { MeasureCache } from "./measure"
 
 // East Asian characters standing upright in text that runs sideways (vertical DrawingML text, a table cell's tbRlV
@@ -57,15 +57,16 @@ export function anyUpright(text: string, start: number, end: number): boolean {
 }
 
 // The East Asian clusters of every text fragment become fragments of their own flagged UPRIGHT, placed by their
-// measured advance within the fragment's laid-out span (so justification is kept). Returns `out` itself when the
-// text has none.
+// measured advance within the fragment's laid-out span, with the word and letter spacing justification gave the
+// characters of each. The spacing after an upright cluster is no part of its fragment, whose centre it is turned
+// about. Returns `out` itself when the text has none.
 export function splitUpright(out: TextLayout, texts: readonly string[], measure: UprightMeasure): TextLayout {
 	if (!texts.some(text => anyUpright(text, 0, text.length))) return out
 
 	const cache = measure.cache
 	const fontKeys = measure.fontKey
 	const split = new TextLayout()
-	// Runs of sideways clusters and single upright clusters of one fragment: start, end, upright, advance.
+	// Runs of sideways clusters and single upright clusters of one fragment: start, end, upright, advance, spacing.
 	const pieces: number[] = []
 
 	for (let line = 0; line < out.lineCount; line++) {
@@ -87,6 +88,20 @@ export function splitUpright(out: TextLayout, texts: readonly string[], measure:
 			out.lineInts[li + 4] ?? 0,
 			source
 		)
+
+		// Where the line's last text ends: no letter spacing follows its last character within the width.
+		let lineEnd = -1
+
+		for (let k = first; k < first + count; k++) {
+			const fi = k * FRAGMENT_INTS
+
+			// Hanging spaces after it have none.
+			if (
+				((out.fragmentInts[fi + 3] ?? 0) & FRAGMENT_KIND_MASK) === FragmentKind.TEXT &&
+				(out.fragmentFloats[k * FRAGMENT_FLOATS + 3] ?? 0) !== 0
+			)
+				lineEnd = Math.max(lineEnd, out.fragmentInts[fi + 1] ?? 0)
+		}
 
 		for (let k = first; k < first + count; k++) {
 			const ff = k * FRAGMENT_FLOATS
@@ -113,37 +128,46 @@ export function splitUpright(out: TextLayout, texts: readonly string[], measure:
 			for (let at = start; at < end;) {
 				const next = nextCluster(text, at, end)
 				const upright = isUpright(text, at)
-				const last = pieces.length - 4
+				const last = pieces.length - 5
 
 				if (!upright && last >= 0 && pieces[last + 2] === 0) pieces[last + 1] = next
-				else pieces.push(at, next, upright ? 1 : 0, 0)
+				else pieces.push(at, next, upright ? 1 : 0, 0, 0)
 
 				at = next
 			}
 
 			const fontKey = fontKeys[style] ?? 0
 			let total = 0
+			let spacing = 0
 
-			for (let p = 0; p < pieces.length; p += 4) {
-				const advance = cache.width(fontKey, text, pieces[p] ?? 0, pieces[p + 1] ?? 0)
+			for (let p = 0; p < pieces.length; p += 5) {
+				const from = pieces[p] ?? 0
+				const to = pieces[p + 1] ?? 0
+				const advance = cache.width(fontKey, text, from, to)
+				let spaced = wordSpacing === 0 ? 0 : wordSpacing * countSpaces(text, from, to)
+
+				if (letterSpacing !== 0) spaced += letterSpacing * (clusterCount(text, from, to) - (to === lineEnd ? 1 : 0))
 
 				pieces[p + 3] = advance
+				pieces[p + 4] = spaced
 				total += advance
+				spacing += spaced
 			}
 
-			const ratio = total > 0 ? width / total : 0
+			const ratio = total > 0 ? Math.max(0, width - spacing) / total : 0
 			let offset = x
 
-			for (let p = 0; p < pieces.length; p += 4) {
-				const piece = (pieces[p + 3] ?? 0) * ratio
+			for (let p = 0; p < pieces.length; p += 5) {
+				const advance = (pieces[p + 3] ?? 0) * ratio
+				const piece = advance + (pieces[p + 4] ?? 0)
 				const upright = pieces[p + 2] === 1
-				const flags = (upright ? info | FragmentFlag.UPRIGHT : info) & (p + 4 < pieces.length ? ~FragmentFlag.HYPHEN : ~0)
+				const flags = (upright ? info | FragmentFlag.UPRIGHT : info) & (p + 5 < pieces.length ? ~FragmentFlag.HYPHEN : ~0)
 
 				split.addFragment(
 					offset,
-					piece,
+					upright ? advance : piece,
 					upright ? 0 : wordSpacing,
-					letterSpacing,
+					upright ? 0 : letterSpacing,
 					pieces[p] ?? 0,
 					pieces[p + 1] ?? 0,
 					style,

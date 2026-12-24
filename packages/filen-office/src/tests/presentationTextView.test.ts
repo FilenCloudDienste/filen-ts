@@ -122,6 +122,47 @@ describe("presentation text editor layout map", () => {
 		expect(map.selection(4, 4)).toEqual([])
 	})
 
+	it("keeps the spaces before a line break in reach of carets, clicks, line moves and selections", () => {
+		const broken = (before: string, algn: "l" | "ctr" = "l"): LayoutMap =>
+			mapOf({
+				bodyPr: {},
+				paragraphs: [
+					{
+						pPr: { algn },
+						runs: [
+							{ kind: "r", text: before, rPr: { sz: 1200 } },
+							{ kind: "br", rPr: { sz: 1200 } },
+							{ kind: "r", text: "cd", rPr: { sz: 1200 } }
+						]
+					}
+				]
+			})
+		const x = (map: LayoutMap, pos: number): number => map.caret(pos)?.x ?? Number.NaN
+
+		for (const algn of ["l", "ctr"] as const) {
+			const map = broken("ab    ", algn)
+			const left = x(map, 1)
+
+			// The text stands as "cd" under it does.
+			expect(left).toBeCloseTo(x(map, 8), 3)
+			expect([3, 4, 5, 6, 7].map(pos => x(map, pos) - left)).toEqual([16, 20, 24, 28, 32].map(v => expect.closeTo(v, 3)))
+			expect([20, 28, 32, 200].map(along => map.posAt(left + along, 5))).toEqual([4, 6, 7, 7])
+			expect(map.lineMove(10, -1, left + 28)).toBe(6)
+			expect(map.lineMove(10, -1, left + 200)).toBe(7)
+			expect(map.lineEdge(1, "end")).toBe(7)
+			expect(map.selection(1, 7)).toMatchObject([{ x: expect.closeTo(left, 3), width: expect.closeTo(32, 3) }])
+			expect(map.selection(1, 8)[0]?.width).toBeCloseTo(32, 3)
+		}
+
+		// Spaces alone.
+		const spaces = broken("   ")
+
+		expect([1, 2, 3, 4].map(pos => x(spaces, pos))).toEqual([0, 4, 8, 12].map(v => expect.closeTo(v, 3)))
+		expect(spaces.posAt(8, 5)).toBe(3)
+		expect(spaces.selection(1, 4)[0]?.width).toBeCloseTo(12, 3)
+		expect(spaces.echo(4, "a")?.caret.x).toBeCloseTo(20, 3)
+	})
+
 	it("Home from after a trailing space goes to the line's start", () => {
 		const map = mapOf(plain("Agenda "))
 		const end = 1 + "Agenda ".length

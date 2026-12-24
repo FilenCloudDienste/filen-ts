@@ -9,6 +9,7 @@ import {
 	LineFlag,
 	LineFloat,
 	LineInt,
+	lineEndX,
 	nextCluster,
 	type HitTester,
 	type TextLayout
@@ -1399,8 +1400,7 @@ export class PagedGeometry {
 		const content = page.sourceTexts[source] ?? ""
 		const top = text.lineFloats[line * LINE_FLOATS + LineFloat.TOP] ?? 0
 		const height = text.lineFloats[line * LINE_FLOATS + LineFloat.HEIGHT] ?? 0
-		const lineX = text.lineFloats[line * LINE_FLOATS + LineFloat.X] ?? 0
-		const lineEnd = lineX + (text.lineFloats[line * LINE_FLOATS + LineFloat.WIDTH] ?? 0)
+		const lineEnd = lineEndX(text, line)
 		const flags = text.lineInts[line * LINE_INTS + LineInt.FLAGS] ?? 0
 		const rtl = (flags & LineFlag.RTL) !== 0
 		const first = text.lineInts[line * LINE_INTS + LineInt.FIRST_FRAGMENT] ?? 0
@@ -1435,7 +1435,7 @@ export class PagedGeometry {
 		}
 
 		// Past the end of a right-to-left line: its left edge.
-		if (past) push(rtl ? lineX - (last ? MARK_WIDTH : 0) : lineEnd, rtl ? lineX : lineEnd + (last ? MARK_WIDTH : 0))
+		if (past && last) push(lineEnd, rtl ? lineEnd - MARK_WIDTH : lineEnd + MARK_WIDTH)
 	}
 
 	// ---- words and paragraphs -----------------------------------------------------------------------------

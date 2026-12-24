@@ -47,6 +47,17 @@ describe("caps on a page in another language", () => {
 		expect(plain?.hasAttribute("lang")).toBe(false)
 		expect(small?.hasAttribute("lang")).toBe(false)
 	})
+
+	it("draws a combining mark with its small capital", () => {
+		const page = fixturePage({
+			sources: ["Cafe\u0301s"],
+			lines: [paragraph(100, 0, 6, [text(0, 6, 96, FragmentKind.TEXT | FragmentFlag.SMALL_CAPS)])]
+		})
+		const [cafe] = paintPage(page, { document, tables: FIXTURE_TABLES }).texts.map(shown => shown.element)
+
+		expect([...(cafe?.querySelectorAll("span") ?? [])].map(span => span.textContent)).toEqual(["afe\u0301s"])
+		expect(cafe?.textContent).toBe("Cafe\u0301s")
+	})
 })
 
 const STYLES =

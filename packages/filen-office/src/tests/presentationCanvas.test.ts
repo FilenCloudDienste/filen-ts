@@ -25,6 +25,7 @@ import {
 	type TextParagraph,
 	type TextRun
 } from "../core/drawingml/index"
+import { FragmentFlag, FragmentInt, FragmentKind } from "../core/text/index"
 import { fixtureTextPage } from "./fixtures/presentation/textPage"
 import { RecordedGradient, RecordedPattern, RecordingCanvas, recordingSurfaces, type RecordedImage } from "./presentationCanvasRecorder"
 
@@ -1164,6 +1165,19 @@ describe("canvas painter: text pages", () => {
 		expect(texts[0]?.font).toBe('400 20px "fo-carlito", sans-serif')
 		expect(texts[0]?.fill).toBe("#1F2937")
 		expect(texts[0]?.transform).toEqual([1, 0, 0, 1, 40, 20])
+	})
+
+	it("draws small capitals in the smaller face with the combining marks on them", () => {
+		const ctx = new RecordingCanvas()
+		const page = fixtureTextPage(["Cafe\u0301s"])
+
+		page.page.fragmentInts[FragmentInt.INFO] = FragmentKind.TEXT | FragmentFlag.SMALL_CAPS
+		paintTextPageCanvas(ctx, page, [1, 0, 0, 1, 0, 0])
+
+		expect(ctx.ops("fillText").map(call => [call.args[0], call.font])).toEqual([
+			["C", '400 20px "fo-carlito", sans-serif'],
+			["AFE\u0301S", '400 14px "fo-carlito", sans-serif']
+		])
 	})
 
 	it("draws the optional paint fields as the DOM painter does: a gradient across the span, outline and glow", () => {

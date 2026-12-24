@@ -234,8 +234,10 @@ export class DecorationTable {
 		return key
 	}
 
-	underline(style: string, color: string | undefined): number {
-		return this.intern(`u${style}|${color ?? ""}`, { kind: "underline", style, color })
+	// Without a colour the underline is drawn in the text's: `ink` names that one, so underlines of different inks get
+	// different keys (and are not merged into one span).
+	underline(style: string, color: string | undefined, ink = ""): number {
+		return this.intern(`u${style}|${color ?? `|${ink}`}`, { kind: "underline", style, color })
 	}
 
 	border(border: ResolvedBorder | undefined): number {
@@ -731,14 +733,17 @@ export class RunStyles {
 		const decorations = this.decorations
 		const emphasis = runEmphasis(run)
 		const color = light ? AUTO_TEXT_LIGHT_COLOR : run.color
-		let underline = run.underline === undefined ? 0 : decorations.underline(run.underline.style, run.underline.color ?? color)
-		let strike: Strike = run.doubleStrike ? Strike.DOUBLE : run.strike ? Strike.SINGLE : Strike.NONE
 		const author = revision >> 3
 
 		revision = (revision & 7) as TrackedLook
 
+		// What the renderer draws the text in: a tracked change's author's colour, else its own.
+		const ink = revision !== TrackedLook.NONE && author > 0 ? `author${author}` : (color ?? "")
+		let underline = run.underline === undefined ? 0 : decorations.underline(run.underline.style, run.underline.color ?? color, ink)
+		let strike: Strike = run.doubleStrike ? Strike.DOUBLE : run.strike ? Strike.SINGLE : Strike.NONE
+
 		if (revision === TrackedLook.INSERTED || revision === TrackedLook.MOVED_TO) {
-			underline = decorations.underline(revision === TrackedLook.MOVED_TO ? "double" : "single", undefined)
+			underline = decorations.underline(revision === TrackedLook.MOVED_TO ? "double" : "single", undefined, ink)
 		} else if (revision === TrackedLook.DELETED || revision === TrackedLook.MOVED_FROM) {
 			strike = revision === TrackedLook.MOVED_FROM ? Strike.DOUBLE : Strike.SINGLE
 		}
@@ -754,6 +759,7 @@ export class RunStyles {
 			underline,
 			underlineWords: run.underline?.style === "words",
 			strike,
+			ink,
 			highlight: decorations.color(run.highlight),
 			shading: decorations.shading(run.shading),
 			border: decorations.border(run.border),

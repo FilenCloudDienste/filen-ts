@@ -1,4 +1,5 @@
 import { BIDI_REMOVED, BidiResolver, hasRightToLeft, reorder } from "./bidi"
+import { isLower, isMark, isTrail } from "./caseRuns"
 import { EAST_ASIAN_FLAG, LINE_BREAK_CLASS_MASK, LineBreakClass, PICTOGRAPHIC_FLAG } from "./classes"
 import { DecorationKind, FRAGMENT_LEVEL_SHIFT, FragmentFlag, FragmentKind, LineFlag, type TextLayout } from "./displayList"
 import { ClearSide, type Exclusions } from "./exclusions"
@@ -508,7 +509,8 @@ export class ParagraphLayouter {
 
 				if (next === 0x09 || next === 0x0b || next === 0xfffc) break
 				if (levels !== null && levels[j] !== level) break
-				if (caps === Caps.SMALL_CAPS && isLower(text, j) !== small && !isTrail(next)) break
+				// A mark stays with its letter, whatever its own case.
+				if (caps === Caps.SMALL_CAPS && isLower(text, j) !== small && !isTrail(next) && !isMark(text, j)) break
 
 				j++
 			}
@@ -1030,7 +1032,7 @@ export class ParagraphLayouter {
 				// The rest of a word broken on an earlier line is fitted from its start instead of measured
 				// whole, so a long unbreakable run costs about its line length per line.
 				const split = partial && start < contentEnd ? this.fitPrefix(p, item, start, contentEnd, pen[PEN_X] ?? 0, segEnd) : -1
-				const width = !partial ? (p.width[item] ?? 0) : split === contentEnd ? this.fitWidth : 0
+				let width = !partial ? (p.width[item] ?? 0) : split === contentEnd ? this.fitWidth : 0
 				// Space-only items never overflow: line-end spaces hang.
 				const overflows =
 					split >= 0
@@ -1099,6 +1101,9 @@ export class ParagraphLayouter {
 
 						return Fill.WRAP
 					}
+
+					// The one character forced onto the line is the word's last.
+					if (partial && fit === contentEnd) width = fitWidth
 				}
 
 				const piece = this.addPiece(p, item, start, p.end[item] ?? 0, contentEnd)
@@ -1555,10 +1560,7 @@ export class ParagraphLayouter {
 
 		// Line-end whitespace hangs: the last piece with content loses its trailing spaces, later
 		// space-only pieces are dropped from width.
-		let lastContent = to - 1
-
-		while (lastContent >= from && this.isSpaceOnly(p, lastContent)) lastContent--
-
+		const lastContent = this.lastContent(p, from, to)
 		let lastTab = -1
 
 		for (let k = from; k < to; k++) {
@@ -1762,6 +1764,20 @@ export class ParagraphLayouter {
 		}
 	}
 
+	// The last of pieces [from, to) with content: before the break ending the line, and before the spaces hanging at its
+	// end (from - 1 without any).
+	private lastContent(p: PreparedParagraph, from: number, to: number): number {
+		let last = this.endsInBreak(p, from, to) ? to - 2 : to - 1
+
+		while (last >= from && this.isSpaceOnly(p, last)) last--
+
+		return last
+	}
+
+	private endsInBreak(p: PreparedParagraph, from: number, to: number): boolean {
+		return to > from && p.kind[this.pItem[to - 1] ?? 0] === ItemKind.BREAK
+	}
+
 	private isSpaceOnly(p: PreparedParagraph, k: number): boolean {
 		const item = this.pItem[k] ?? 0
 
@@ -1782,8 +1798,12 @@ export class ParagraphLayouter {
 		// Visual order: tabs stay in place (L1 puts them at the paragraph level); the pieces between them
 		// reorder by level.
 		let count = 0
+		// Where the last section starts in it.
+		let section = 0
 
 		for (let k = from; k < to;) {
+			section = count
+
 			if (p.kind[this.pItem[k] ?? 0] === ItemKind.TAB || !p.bidi) {
 				this.order[count++] = k++
 
@@ -1864,9 +1884,20 @@ export class ParagraphLayouter {
 		out.addLine(top, this.rowHeight, baseline, minX, maxX - minX, textStart, textEnd, flags, p.source)
 
 		// Fragments, merging neighbours that continue the same text in the same style.
-		let lastContent = to - 1
+		const lastContent = this.lastContent(p, from, to)
+		// The spaces hanging before a break are emitted past the line's end edge, in their own width, as carets stand
+		// between them: those of pieces [hangFrom, hangFrom + hangs), at `hangAt` in visual order (right to left, the last
+		// piece first).
+		const hangFrom = Math.max(from, lastContent)
+		const hangs = this.endsInBreak(p, from, to) ? to - 1 - hangFrom : 0
+		const hangAt = g.rtl ? section : count
+		let hangX = maxX
 
-		while (lastContent >= from && this.isSpaceOnly(p, lastContent)) lastContent--
+		if (g.rtl) {
+			hangX = minX
+
+			for (let k = hangFrom; k < hangFrom + hangs; k++) hangX -= this.pSpace[k] ?? 0
+		}
 
 		let open = false
 		let fx = 0
@@ -1879,10 +1910,15 @@ export class ParagraphLayouter {
 		let fWord = 0
 		let fLetter = 0
 
-		for (let v = 0; v < count; v++) {
-			const k = this.order[v] ?? 0
+		for (let v = 0; v < count + hangs; v++) {
+			const hung = v >= hangAt && v < hangAt + hangs
+			const k = hung
+				? g.rtl
+					? hangFrom + hangs - 1 - (v - hangAt)
+					: hangFrom + v - hangAt
+				: (this.order[v < hangAt ? v : v - hangs] ?? 0)
 
-			if (k > lastContent && this.isSpaceOnly(p, k)) continue
+			if (hung ? (this.pSpace[k] ?? 0) <= 0 : k > lastContent && this.isSpaceOnly(p, k)) continue
 
 			const item = this.pItem[k] ?? 0
 			const kind = p.kind[item] ?? 0
@@ -1892,7 +1928,7 @@ export class ParagraphLayouter {
 			const style = p.style[item] ?? 0
 			const caps = this.styles.caps[style] ?? Caps.NONE
 			const small = ((p.flags[item] ?? 0) & ITEM_SMALL) !== 0
-			const level = this.pLevel[k] ?? 0
+			const level = hung ? p.level : (this.pLevel[k] ?? 0)
 			const fragmentKind =
 				kind === ItemKind.TAB ? FragmentKind.TAB : kind === ItemKind.OBJECT ? FragmentKind.OBJECT : FragmentKind.TEXT
 			let info = fragmentKind | (level << FRAGMENT_LEVEL_SHIFT) | ((this.pFlags[k] ?? 0) & FragmentFlag.HYPHEN)
@@ -1900,20 +1936,26 @@ export class ParagraphLayouter {
 			if (caps === Caps.CAPS || (caps === Caps.SMALL_CAPS && !small)) info |= caps === Caps.CAPS ? FragmentFlag.CAPS : 0
 			if (small) info |= FragmentFlag.SMALL_CAPS
 
-			const start = this.pStart[k] ?? 0
-			const end = k === lastContent ? (this.pContentEnd[k] ?? 0) : (this.pEnd[k] ?? 0)
-			const x = this.pU[k] ?? 0
-			const w = this.pW[k] ?? 0
+			const start = (hung ? this.pContentEnd[k] : this.pStart[k]) ?? 0
+			const end = (k === lastContent && !hung ? this.pContentEnd[k] : this.pEnd[k]) ?? 0
+			const x = hung ? hangX : (this.pU[k] ?? 0)
+			const w = (hung ? this.pSpace[k] : this.pW[k]) ?? 0
+			// Justification widens none of the hanging spaces.
+			const word = hung ? 0 : (this.pWord[k] ?? 0)
+			const letter = hung ? 0 : (this.pLetter[k] ?? 0)
+			const rtl = (level & 1) === 1
+
+			if (hung) hangX += w
+
 			// Text: the tatweels at each kashida position.
 			const aux =
 				kind === ItemKind.OBJECT
 					? (p.objectId[p.aux[item] ?? 0] ?? 0)
 					: kind === ItemKind.TAB
 						? (this.pLeader[k] ?? 0)
-						: (this.pKashida[k] ?? 0)
-			const word = this.pWord[k] ?? 0
-			const letter = this.pLetter[k] ?? 0
-			const rtl = (level & 1) === 1
+						: hung
+							? 0
+							: (this.pKashida[k] ?? 0)
 			const continues =
 				open &&
 				fragmentKind === FragmentKind.TEXT &&
@@ -1962,7 +2004,8 @@ export class ParagraphLayouter {
 	}
 
 	// Backgrounds, borders, underlines and strikes merged over neighbouring pieces with the same key, and
-	// bar tab rules on the row's first segment.
+	// bar tab rules on the row's first segment. A merged background or border spans the tallest of its pieces; strikes
+	// merge only at the same height and in the same ink, both of which their key leaves out.
 	private emitDecorations(
 		p: PreparedParagraph,
 		g: ParagraphGeometry,
@@ -1985,6 +2028,7 @@ export class ParagraphLayouter {
 			let x1 = 0
 			let y = 0
 			let h = 0
+			let ink = 0
 			let kind: DecorationKind = DecorationKind.SHADING
 
 			for (let v = 0; v <= count; v++) {
@@ -1993,6 +2037,9 @@ export class ParagraphLayouter {
 				let words = false
 				let a = 0
 				let b = 0
+				let pieceY = 0
+				let pieceH = 0
+				let pieceInk = 0
 
 				if (k >= 0 && !(k > lastContent && this.isSpaceOnly(p, k)) && p.kind[this.pItem[k] ?? 0] !== ItemKind.BREAK) {
 					const style = p.style[this.pItem[k] ?? 0] ?? 0
@@ -2010,9 +2057,30 @@ export class ParagraphLayouter {
 						if (rtl) a = b - content
 						else b = a + content
 					}
+
+					if (pieceKey !== 0) {
+						const em = styles.em[style] ?? 0
+						const base = baseline - (styles.shift[style] ?? 0)
+
+						if (pass <= 2) {
+							const ascent = styles.ascent[style] ?? 0
+
+							pieceY = base - ascent
+							pieceH = ascent + (styles.descent[style] ?? 0)
+						} else {
+							pieceY = pass === 3 ? base + em * UNDERLINE_OFFSET : base - em * STRIKE_OFFSET
+							pieceH = Math.max(1, em * UNDERLINE_THICKNESS)
+							pieceInk = styles.ink[style] ?? 0
+						}
+					}
 				}
 
-				const adjacent = open && pieceKey === key && Math.abs(a - x1) < 0.5 && !(pass === 3 && words)
+				const adjacent =
+					open &&
+					pieceKey === key &&
+					Math.abs(a - x1) < 0.5 &&
+					!(pass === 3 && words) &&
+					(pass !== 4 || (pieceInk === ink && Math.abs(pieceY - y) < 0.5 && Math.abs(pieceH - h) < 0.5))
 
 				if (open && !adjacent) {
 					out.addDecoration(kind, key, x0, y, x1 - x0, h)
@@ -2024,33 +2092,35 @@ export class ParagraphLayouter {
 				if (adjacent) {
 					x1 = b
 
+					if (pass <= 2 && (pieceY < y || pieceY + pieceH > y + h)) {
+						const bottom = Math.max(y + h, pieceY + pieceH)
+
+						y = Math.min(y, pieceY)
+						h = bottom - y
+					}
+
 					continue
 				}
-
-				const style = p.style[this.pItem[k] ?? 0] ?? 0
-				const em = styles.em[style] ?? 0
-				const shift = styles.shift[style] ?? 0
-				const ascent = styles.ascent[style] ?? 0
-				const descent = styles.descent[style] ?? 0
 
 				open = true
 				key = pieceKey
 				x0 = a
 				x1 = b
-
-				if (pass <= 2) {
-					kind = pass === 0 ? DecorationKind.SHADING : pass === 1 ? DecorationKind.HIGHLIGHT : DecorationKind.BORDER
-					y = baseline - shift - ascent
-					h = ascent + descent
-				} else if (pass === 3) {
-					kind = DecorationKind.UNDERLINE
-					h = Math.max(1, em * UNDERLINE_THICKNESS)
-					y = baseline - shift + em * UNDERLINE_OFFSET
-				} else {
-					kind = pieceKey === Strike.DOUBLE ? DecorationKind.DOUBLE_STRIKE : DecorationKind.STRIKE
-					h = Math.max(1, em * UNDERLINE_THICKNESS)
-					y = baseline - shift - em * STRIKE_OFFSET
-				}
+				y = pieceY
+				h = pieceH
+				ink = pieceInk
+				kind =
+					pass === 0
+						? DecorationKind.SHADING
+						: pass === 1
+							? DecorationKind.HIGHLIGHT
+							: pass === 2
+								? DecorationKind.BORDER
+								: pass === 3
+									? DecorationKind.UNDERLINE
+									: pieceKey === Strike.DOUBLE
+										? DecorationKind.DOUBLE_STRIKE
+										: DecorationKind.STRIKE
 			}
 		}
 
@@ -2157,11 +2227,8 @@ function swap(a: Float64Array, i: number, j: number): void {
 	a[j] = t
 }
 
-function isTrail(unit: number): boolean {
-	return unit >= 0xdc00 && unit < 0xe000
-}
-
-function countSpaces(text: string, start: number, end: number): number {
+// The spaces in [start, end) that word spacing widens.
+export function countSpaces(text: string, start: number, end: number): number {
 	let n = 0
 
 	for (let k = start; k < end; k++) {
@@ -2384,17 +2451,6 @@ export function clusterStart(text: string, at: number, start: number): number {
 	}
 
 	return k
-}
-
-function isLower(text: string, at: number): boolean {
-	const c = text.charCodeAt(at)
-
-	if (c < 0x80) return c >= 0x61 && c <= 0x7a
-	if (isTrail(c)) return false
-
-	const char = text[at] ?? ""
-
-	return char !== char.toUpperCase()
 }
 
 function requestUpper(cache: StyleTable["cache"], font: number, text: string, start: number, end: number): number {

@@ -55,3 +55,42 @@ it("moves the caret through spaces typed at a paragraph's end, and on to a tab's
 	expect((tab - 96) % 48).toBeCloseTo(0, 3)
 	editor.dispose()
 })
+
+// Before a line break too: a caret in every space, clicks and the selection reach them, and one past them stays on
+// the line. They count for no alignment.
+it("keeps the spaces before a line break in reach of carets, clicks and selections", async () => {
+	const centred = '<w:pPr><w:jc w:val="center"/></w:pPr>'
+	const { editor } = await pagedEditor(
+		buildDocx({
+			body: `<w:p>${centred}<w:r><w:t xml:space="preserve">Hello    </w:t><w:br/><w:t>Next</w:t></w:r></w:p><w:p>${centred}<w:r><w:t>Hello</w:t></w:r></w:p>${PAGE}`
+		})
+	)
+
+	await settleAll(editor)
+
+	const { geometry } = editor
+	const page = editor.page(0)
+
+	if (page === undefined) throw new Error("no page")
+
+	const at = (offset: number) => geometry.locate(1 + offset, 1)
+	const text = "Hello".length
+	const carets = [0, 1, 2, 3, 4].map(k => at(text + k)?.x ?? Number.NaN)
+	const space = (carets[1] ?? 0) - (carets[0] ?? 0)
+
+	// Centred as the word alone.
+	expect(at(0)?.x).toBeCloseTo(geometry.locate(1 + "Hello    ".length + 1 + "Next".length + 2, 1)?.x ?? 0, 3)
+	expect(space).toBeGreaterThan(1)
+
+	for (let k = 0; k < 5; k++) {
+		expect(carets[k]).toBeCloseTo((carets[0] ?? 0) + k * space, 3)
+		expect(geometry.atLine(page, 0, carets[k] ?? 0)?.pos).toBe(1 + text + k)
+	}
+
+	expect(geometry.atLine(page, 0, 10_000)).toMatchObject({ pos: 1 + text + 4, affinity: 1, line: 0 })
+
+	const [first] = geometry.rects(1, 1 + text + 4, 0)
+
+	expect((first?.x ?? 0) + (first?.width ?? 0)).toBeCloseTo(carets[4] ?? 0, 3)
+	editor.dispose()
+})

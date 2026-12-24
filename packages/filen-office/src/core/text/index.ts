@@ -1,4 +1,5 @@
 export { BIDI_REMOVED, BidiResolver, applyL1, hasRightToLeft, reorder, type BidiDirection } from "./bidi"
+export { caseRuns, type CaseRun } from "./caseRuns"
 export { BidiClass, EAST_ASIAN_FLAG, LINE_BREAK_CLASS_MASK, LineBreakClass, PICTOGRAPHIC_UNASSIGNED_FLAG } from "./classes"
 export { LOWERCASE_FLAG, PICTOGRAPHIC_FLAG, UPPERCASE_FLAG, WORD_BREAK_CLASS_MASK, WordBreakClass } from "./classes"
 export {
@@ -18,7 +19,8 @@ export {
 	LineFlag,
 	LineFloat,
 	LineInt,
-	TextLayout
+	TextLayout,
+	lineEndX
 } from "./displayList"
 export { ClearSide, Exclusions, Wrap } from "./exclusions"
 export { HitTester } from "./hitTest"

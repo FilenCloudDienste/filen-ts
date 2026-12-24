@@ -1,4 +1,5 @@
 import {
+	BREAK_FLAGS,
 	FRAGMENT_FLOATS,
 	FRAGMENT_INTS,
 	FRAGMENT_KIND_MASK,
@@ -9,6 +10,7 @@ import {
 	LINE_INTS,
 	LineFlag,
 	LineInt,
+	lineEndX,
 	type TextLayout
 } from "./displayList"
 import { kashidaCount, kashidaTatweelsBefore } from "./kashida"
@@ -87,10 +89,10 @@ export class HitTester {
 		)
 			return this.xInFragment(layout, last, text, offset, true)
 
-		return rtl ? lineX : lineEnd
+		return lineEndX(layout, line)
 	}
 
-	// The caret offset nearest to x on `line`.
+	// The caret offset nearest to x on `line` (past its end, before the break ending it).
 	offsetAtX(layout: TextLayout, line: number, text: string, x: number): number {
 		const ints = line * LINE_INTS
 		const first = layout.lineInts[ints + LineInt.FIRST_FRAGMENT] ?? 0
@@ -128,7 +130,12 @@ export class HitTester {
 			const fw = layout.fragmentFloats[nearest * FRAGMENT_FLOATS + 1] ?? 0
 			const fragmentRtl = (((layout.fragmentInts[nearest * FRAGMENT_INTS + 3] ?? 0) >> FRAGMENT_LEVEL_SHIFT) & 1) === 1
 
-			if (fragmentRtl ? x < fx : x > fx + fw) return textEnd
+			if (fragmentRtl ? x < fx : x > fx + fw) {
+				const flags = layout.lineInts[ints + LineInt.FLAGS] ?? 0
+
+				// The offset after a break is on the next line, unless the paragraph ends with it.
+				return (flags & BREAK_FLAGS) !== 0 && (flags & LineFlag.LAST) === 0 ? textEnd - 1 : textEnd
+			}
 		}
 
 		return offset

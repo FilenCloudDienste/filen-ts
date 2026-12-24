@@ -46,6 +46,8 @@ export interface TextStyle {
 	// Underline words only, not the spaces between them.
 	readonly underlineWords?: boolean
 	readonly strike?: Strike
+	// What a strike is drawn in (any string naming the text's colour): strikes of different inks stay apart. Default "".
+	readonly ink?: string
 	readonly highlight?: number
 	readonly shading?: number
 	readonly border?: number
@@ -106,6 +108,9 @@ export class StyleTable {
 	// Decoration keys, DECORATION_SLOTS per style: shading, highlight, border, underline, strike.
 	decorations = new Int32Array(16 * DECORATION_SLOTS)
 	underlineWords = new Uint8Array(16)
+	// Interned TextStyle.ink.
+	ink = new Int32Array(16)
+	private readonly inks = new Map<string, number>()
 	// Any decoration key set.
 	decorated = new Uint8Array(16)
 	// Em size actually drawn (substitute scale applied).
@@ -175,6 +180,12 @@ export class StyleTable {
 
 		this.decorations.set(keys, id * DECORATION_SLOTS)
 		this.underlineWords[id] = style.underlineWords === true ? 1 : 0
+
+		const inkName = style.ink ?? ""
+		const ink = this.inks.get(inkName) ?? this.inks.size
+
+		this.inks.set(inkName, ink)
+		this.ink[id] = ink
 		this.decorated[id] = keys.some(key => key !== 0) ? 1 : 0
 		this.spaceWidth[id] = Math.max(0, this.cache.width(fontKey, " ", 0, 1) + letterSpacing) * scaleX
 		this.hyphen[id] = Number.NaN
@@ -250,6 +261,7 @@ export class StyleTable {
 		this.language = language
 		this.fontKey = int32(this.fontKey)
 		this.smallFontKey = int32(this.smallFontKey)
+		this.ink = int32(this.ink)
 		this.ascent = float64(this.ascent)
 		this.descent = float64(this.descent)
 		this.spaceWidth = float64(this.spaceWidth)

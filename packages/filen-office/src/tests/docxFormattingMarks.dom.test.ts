@@ -138,6 +138,33 @@ describe("formatting marks on the pages", () => {
 		editor.dispose()
 	})
 
+	it("draws a line break's mark after the spaces before it", async () => {
+		const { editor } = await pagedEditor(
+			buildDocx({
+				body: `<w:p><w:r><w:t xml:space="preserve">ab  </w:t><w:br/><w:t>next</w:t></w:r></w:p><w:sectPr>${MARGINS}</w:sectPr>`
+			})
+		)
+
+		await editor.whenSettled()
+
+		const layout = editor.layout
+		const page = layout.pages[0]
+
+		if (page === undefined) throw new Error("no page")
+
+		const tables = tablesOf(layout)
+		const layer = paintMarks(paintPage(pageData(page), { document, tables }), { document, tables, labels: DOCX_MARK_LABELS })
+		const mark = [...layer.querySelectorAll<HTMLElement>(".fo-docx-mark-end")].find(element => element.textContent === "↵")
+
+		// The line's one fragment reaches over the spaces.
+		expect(page.text.lineInts[1]).toBe(1)
+		expect(Number.parseFloat(mark?.style.left ?? "")).toBeCloseTo(
+			(page.text.fragmentFloats[0] ?? 0) + (page.text.fragmentFloats[1] ?? 0),
+			1
+		)
+		editor.dispose()
+	})
+
 	it("labels a column break on its line", async () => {
 		const { editor } = await pagedEditor(buildDocx({ body: BODY }))
 

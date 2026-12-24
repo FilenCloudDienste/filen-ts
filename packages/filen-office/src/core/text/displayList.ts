@@ -13,7 +13,7 @@ export const DECORATION_INTS = 3
 // decorationFloats: x, y, width, height.
 export const DecorationFloat = { X: 0, Y: 1, WIDTH: 2, HEIGHT: 3 } as const
 
-// lineFloats: top, height, baseline, x, width (the content after alignment).
+// lineFloats: top, height, baseline, x, width (the content after alignment, without the spaces hanging past its end).
 export const LineFloat = { TOP: 0, HEIGHT: 1, BASELINE: 2, X: 3, WIDTH: 4 } as const
 
 // lineInts: first fragment, fragment count, text start, text end, flags, source (the caller's paragraph
@@ -43,6 +43,9 @@ export const LineFlag = {
 	// The first line of the paragraph.
 	FIRST: 256
 } as const
+
+// The line ends in a break.
+export const BREAK_FLAGS = LineFlag.LINE_BREAK | LineFlag.PAGE_BREAK | LineFlag.COLUMN_BREAK
 
 // fragmentFloats: x, width, word spacing and letter spacing added by justification (px, for CSS
 // word-spacing / letter-spacing on top of the style's own).
@@ -287,6 +290,36 @@ export class TextLayout {
 			this.decorationInts.byteLength
 		)
 	}
+}
+
+// Where line `line`'s text ends along it (right to left, at its left): past the spaces hanging before a break ending it.
+export function lineEndX(
+	layout: {
+		readonly lineFloats: ArrayLike<number>
+		readonly lineInts: ArrayLike<number>
+		readonly fragmentFloats: ArrayLike<number>
+	},
+	line: number
+): number {
+	const floats = line * LINE_FLOATS
+	const ints = line * LINE_INTS
+	const flags = layout.lineInts[ints + LineInt.FLAGS] ?? 0
+	const rtl = (flags & LineFlag.RTL) !== 0
+	const x = layout.lineFloats[floats + LineFloat.X] ?? 0
+	let end = rtl ? x : x + (layout.lineFloats[floats + LineFloat.WIDTH] ?? 0)
+
+	if ((flags & BREAK_FLAGS) === 0) return end
+
+	const first = layout.lineInts[ints + LineInt.FIRST_FRAGMENT] ?? 0
+	const count = layout.lineInts[ints + LineInt.FRAGMENT_COUNT] ?? 0
+
+	for (let k = first * FRAGMENT_FLOATS; k < (first + count) * FRAGMENT_FLOATS; k += FRAGMENT_FLOATS) {
+		const left = layout.fragmentFloats[k] ?? 0
+
+		end = rtl ? Math.min(end, left) : Math.max(end, left + (layout.fragmentFloats[k + 1] ?? 0))
+	}
+
+	return end
 }
 
 function grow32(a: Float32Array): Float32Array<ArrayBuffer> {

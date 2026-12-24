@@ -10,6 +10,7 @@ import { DEFAULT_BODY_PR, resolveBodyPr } from "../core/presentation/inherit"
 import { resolveBody, type BodyContext, type TextFonts } from "../core/presentation/text/resolve"
 import { LINK_INTS } from "../core/docx/layout/index"
 import {
+	DECORATION_FLOATS,
 	DECORATION_INTS,
 	DecorationKind,
 	FRAGMENT_FLOATS,
@@ -428,6 +429,78 @@ describe("presentation text layout", () => {
 		expect(result.layout.fragmentCount).toBe(3)
 	})
 
+	// [text, x, width, word spacing, letter spacing] per fragment of the first of a body's 208 px lines.
+	const firstLine = (text: string, algn: "just" | "dist", vertical: "eaVert" | "horz" = "eaVert") => {
+		const { result } = laidOut(body([paragraph(text, SMALL, { algn })], { vertical }), { width: 208, height: 400 })
+		const page = result.page.page
+		const source = page.sourceTexts[0] ?? ""
+
+		return Array.from({ length: page.lineInts[1] ?? 0 }, (_, k) => {
+			const [x = 0, width = 0, word = 0, letter = 0] = page.fragmentFloats.subarray(k * FRAGMENT_FLOATS, k * FRAGMENT_FLOATS + 4)
+
+			return {
+				text: source.slice(page.fragmentInts[k * FRAGMENT_INTS] ?? 0, page.fragmentInts[k * FRAGMENT_INTS + 1] ?? 0),
+				x,
+				width,
+				word,
+				letter
+			}
+		})
+	}
+
+	it("leaves the room of justified eaVert text in its spaces", () => {
+		for (const text of [
+			"\u6f22\u5b57\u6f22\u5b57 2 \u6f22\u5b57\u6f22\u5b57 012-3456-7890-1234",
+			"\ud55c\uad6d\uc5b4 \ubb38\uc7a5 012-3456-7890-1234"
+		]) {
+			const pieces = firstLine(text, "just")
+			const [whole] = firstLine(text, "just", "horz")
+			let x = 0
+
+			expect(whole?.word).toBeGreaterThan(5)
+
+			for (const piece of pieces) {
+				const spaces = piece.text.split(" ").length - 1
+				const natural = FakeMeasurer.width(piece.text, 16, true)
+
+				expect(piece.x).toBeCloseTo(x, 3)
+				expect(piece.width).toBeCloseTo(natural + (whole?.word ?? 0) * spaces, 3)
+				x += piece.width
+			}
+
+			expect(x).toBeCloseTo(208, 3)
+		}
+	})
+
+	it("spreads the room of distributed eaVert text by the character, none after the line's last", () => {
+		const pieces = firstLine("\u6f22\u5b572024\u5e74", "dist")
+		const letter = pieces[2]?.letter ?? 0
+
+		// Three ideographs and four digits, six gaps.
+		expect(letter).toBeCloseTo((208 - 5 * 16) / 6, 3)
+		expect(pieces.map(piece => piece.text)).toEqual(["\u6f22", "\u5b57", "2024", "\u5e74"])
+		// An upright character's cell is its own, the gap after it left out.
+		expect(pieces.map(piece => piece.width)).toEqual([16, 16, 32 + 4 * letter, 16].map(v => expect.closeTo(v, 3)))
+		expect(pieces.map(piece => piece.letter)).toEqual([0, 0, letter, 0])
+		expect(pieces.map(piece => piece.x)).toEqual([0, 16 + letter, 32 + 2 * letter, 192].map(v => expect.closeTo(v, 3)))
+		expect((pieces[3]?.x ?? 0) + (pieces[3]?.width ?? 0)).toBeCloseTo(208, 3)
+	})
+
+	it("aligns lines by their text without the spaces before a line break, unwrapped or centred as a whole too", () => {
+		const xs = (before: string, algn: "ctr" | "r", bodyPr: TextBody["bodyPr"]): (number | undefined)[] => {
+			const run = (text: string) => ({ kind: "r" as const, text, rPr: SMALL })
+			const runs = [run(before), { kind: "br" as const, rPr: SMALL }, run("cd")]
+
+			return pageLines(laidOut(body([{ pPr: { algn }, runs }], bodyPr), { width: 208, height: 100 }).result).map(line => line.x)
+		}
+
+		expect(xs("abcdef    ", "ctr", {})).toEqual([80, 96])
+		expect(xs("abcdef    ", "ctr", { anchorCenter: true })).toEqual([80, 96])
+		expect(xs("abcdef    ", "ctr", { wrap: false })).toEqual([80, 96])
+		expect(xs("abcdef    ", "r", { wrap: false })).toEqual([160, 192])
+		expect(xs("    ", "ctr", { wrap: false })).toEqual([104, 96])
+	})
+
 	it("draws East Asian brackets and the long vowel mark of eaVert text sideways, as their vertical forms are", () => {
 		const { result } = laidOut(body([paragraph("「日ー」", SMALL)], { vertical: "eaVert" }), { width: 400, height: 50 })
 		const fragments = fragmentFlags(result).map(([text, info]) => [text, (info & FragmentFlag.UPRIGHT) !== 0])
@@ -598,6 +671,33 @@ describe("presentation text layout", () => {
 		const kinds = Array.from({ length: page.page.decorationCount }, (_, d) => page.page.decorationInts[d * DECORATION_INTS])
 
 		expect(kinds).toContain(DecorationKind.UNDERLINE)
+	})
+
+	it("underlines a hyperlink after underlined text in its own colour, and one colour as one line", () => {
+		const underlined: RunProps = { sz: 1200, u: "sng" }
+		const link: RunProps = { sz: 1200, hlinkClick: { kind: "url", href: "https://filen.io" } }
+		const spans = (...runs: readonly [string, RunProps][]): number[][] => {
+			const page = laidOut(body([{ pPr: {}, runs: runs.map(([text, rPr]) => ({ kind: "r" as const, text, rPr })) }])).result.page.page
+
+			return Array.from({ length: page.decorationCount }, (_, d) => [
+				page.decorationInts[d * DECORATION_INTS] ?? 0,
+				page.decorationFloats[d * DECORATION_FLOATS] ?? 0,
+				page.decorationFloats[d * DECORATION_FLOATS + 2] ?? 0
+			])
+		}
+
+		expect(spans(["ab", underlined], ["cd", link])).toEqual([
+			[DecorationKind.UNDERLINE, 0, 16],
+			[DecorationKind.UNDERLINE, 16, 16]
+		])
+		expect(spans(["ab", underlined], ["cd", { ...underlined, b: true }])).toEqual([[DecorationKind.UNDERLINE, 0, 32]])
+
+		const red: RunProps = { sz: 1200, strike: "sngStrike", fill: { kind: "solid", color: { kind: "srgb", rgb: "FF0000" } } }
+
+		expect(spans(["ab", red], ["cd", { sz: 1200, strike: "sngStrike" }])).toEqual([
+			[DecorationKind.STRIKE, 0, 16],
+			[DecorationKind.STRIKE, 16, 16]
+		])
 	})
 
 	it("draws a recoloured hyperlink (color tx) in its own colour, still underlined", () => {

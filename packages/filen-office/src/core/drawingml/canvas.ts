@@ -13,6 +13,7 @@ import {
 	LINE_FLOATS,
 	LINE_INTS
 } from "../text/displayList"
+import { caseRuns } from "../text/caseRuns"
 import { TabLeader } from "../text/paragraph"
 import { paintedEffectRuns, paintedItemCount, paintOuterEffects, type ItemRange } from "./canvasEffects"
 import { addedClip, clipSetOf, type ClipSet } from "./clipSet"
@@ -2280,10 +2281,6 @@ function decorationColor(value: DecorationValue | undefined): string | undefined
 	}
 }
 
-function lowerCase(char: string): boolean {
-	return char !== char.toUpperCase()
-}
-
 class CanvasTextPainter<I> {
 	private readonly ctx: Canvas2DLike<I>
 	private readonly text: CanvasTextPage
@@ -2510,16 +2507,10 @@ class CanvasTextPainter<I> {
 		const pieces: [string, string][] = []
 
 		if ((info & FragmentFlag.SMALL_CAPS) !== 0 && !rtl) {
-			for (let at = 0; at < content.length;) {
-				const lower = lowerCase(content.charAt(at))
-				let next = at + 1
-
-				while (next < content.length && lowerCase(content.charAt(next)) === lower) next++
-
-				const piece = content.slice(at, next)
+			for (const { from, to, lower } of caseRuns(content, 0, content.length)) {
+				const piece = content.slice(from, to)
 
 				pieces.push(lower ? [piece.toUpperCase(), smallFont] : [piece, font])
-				at = next
 			}
 		} else {
 			pieces.push([content, font])

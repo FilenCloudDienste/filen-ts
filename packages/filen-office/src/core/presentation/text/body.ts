@@ -391,6 +391,12 @@ class Session {
 					})()
 				: undefined
 		const highlight = props.highlight === undefined ? undefined : colorOf(props.highlight)
+		const outline =
+			props.ln === undefined || props.ln === "none" ? undefined : resolveTextLine(props.ln, colorOf, paint => this.paint(paint))
+		const alpha = hlink === undefined && fill.kind === "color" ? rgbaAlpha(fill.color) : 1
+		const textColor = fill.kind === "none" && outline === undefined ? "" : rgbaHex(color)
+		// What strikes, and underlines without a fill of their own, are drawn in.
+		const ink = `${textColor}|${alpha}`
 		const style: TextStyle = {
 			font,
 			size,
@@ -399,22 +405,20 @@ class Session {
 			...(props.cap === "all" ? { caps: Caps.CAPS } : props.cap === "small" ? { caps: Caps.SMALL_CAPS } : {}),
 			...(shift !== 0 ? { baselineShift: shift } : {}),
 			...(underline !== "none"
-				? { underline: this.decorations.underline(UNDERLINE_STYLE[underline] ?? "single", hexOf(underlineColor)) }
+				? { underline: this.decorations.underline(UNDERLINE_STYLE[underline] ?? "single", hexOf(underlineColor), ink) }
 				: {}),
 			...(underline === "words" ? { underlineWords: true } : {}),
 			...(props.strike === "sngStrike" ? { strike: Strike.SINGLE } : props.strike === "dblStrike" ? { strike: Strike.DOUBLE } : {}),
+			ink,
 			...(highlight !== undefined ? { highlight: this.decorations.color(rgbaHex(highlight)) } : {})
 		}
 		const css = cssFont(drawn, size)
 		const extents = this.env.cache.measurer.fontExtents(css)
-		const outline =
-			props.ln === undefined || props.ln === "none" ? undefined : resolveTextLine(props.ln, colorOf, paint => this.paint(paint))
 		const effects = props.effects === undefined ? [] : resolveTextEffects(props.effects, colorOf)
-		const alpha = hlink === undefined && fill.kind === "color" ? rgbaAlpha(fill.color) : 1
 		const text: DocxTextStyle = {
 			font: css,
 			smallCapsFont: cssFont(drawn, size * 0.7),
-			color: fill.kind === "none" && outline === undefined ? "" : rgbaHex(color),
+			color: textColor,
 			kerning,
 			// As the style table stores them.
 			letterSpacing: letterSpacing / glyphWidthScale(drawn),

@@ -37,6 +37,7 @@ import {
 	LineFlag,
 	TATWEEL,
 	TabLeader,
+	caseRuns,
 	kashidaPositions,
 	kashidaTatweels
 } from "../../../core/text/index"
@@ -700,10 +701,6 @@ function paintDecoration(
 	layer.appendChild(box(document, "fo-docx-box", x, y, width, height, extra))
 }
 
-function isLowerCase(char: string): boolean {
-	return char !== char.toUpperCase()
-}
-
 // text[from, to) with the tatweels a fragment with `aux` draws before each of `positions` (kashida justification) in
 // it: the tatweels in spans of their own, kept out of copying, find and screen readers, so the text nodes hold the
 // source's text.
@@ -740,15 +737,8 @@ function appendKashida(
 
 // Small caps: lower-case letters as capitals in the smaller face, the rest as is.
 function appendSmallCaps(document: Document, span: HTMLElement, text: string, smallFont: string): void {
-	let at = 0
-
-	while (at < text.length) {
-		const lower = isLowerCase(text.charAt(at))
-		let end = at + 1
-
-		while (end < text.length && isLowerCase(text.charAt(end)) === lower) end++
-
-		const piece = text.slice(at, end)
+	for (const { from, to, lower } of caseRuns(text, 0, text.length)) {
+		const piece = text.slice(from, to)
 
 		if (lower) {
 			const small = document.createElement("span")
@@ -762,8 +752,6 @@ function appendSmallCaps(document: Document, span: HTMLElement, text: string, sm
 		} else {
 			span.appendChild(document.createTextNode(piece))
 		}
-
-		at = end
 	}
 }
 

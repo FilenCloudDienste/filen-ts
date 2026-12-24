@@ -16,7 +16,8 @@ import {
 	FragmentKind,
 	LINE_FLOATS,
 	LINE_INTS,
-	LineFlag
+	LineFlag,
+	lineEndX
 } from "../../../core/text/index"
 import type { DocxPageData } from "../../../dom/docx/protocol"
 import type { DocxTables } from "../store"
@@ -209,8 +210,6 @@ function lineMarks(page: DocxPageData, line: number, shown: PaintedLine, context
 	const lineTop = page.lineFloats[lf] ?? 0
 	const height = page.lineFloats[lf + 1] ?? 0
 	const baseline = (page.lineFloats[lf + 2] ?? 0) - lineTop
-	const lineX = page.lineFloats[lf + 3] ?? 0
-	const lineWidth = page.lineFloats[lf + 4] ?? 0
 	const first = page.lineInts[li] ?? 0
 	const count = page.lineInts[li + 1] ?? 0
 	const flags = page.lineInts[li + 4] ?? 0
@@ -268,7 +267,7 @@ function lineMarks(page: DocxPageData, line: number, shown: PaintedLine, context
 	const css = cssOf(style)
 	const glyphTop = baseline - css.shift - css.ascent
 	// Where marks after the line's text start: at its end, on the left of right-to-left text.
-	const after = rtl ? lineX : lineX + lineWidth
+	const after = lineEndX(page, line)
 	const section = (sourceFlags & SourceFlag.SECTION_MASK) >> SECTION_SHIFT
 
 	if ((flags & (LineFlag.PAGE_BREAK | LineFlag.COLUMN_BREAK)) !== 0) {

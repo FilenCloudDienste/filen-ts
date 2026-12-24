@@ -18,16 +18,21 @@ import {
 	MeasureCache,
 	ParagraphBuilder,
 	ParagraphLayouter,
+	STRIKE_OFFSET,
+	Strike,
 	StyleTable,
 	TabAlignment,
 	TabLeader,
 	TabStops,
 	TextLayout,
 	Wrap,
+	caseRuns,
 	kinsokuOf,
 	lineExtents,
 	paragraphGap,
-	verticalAlignment
+	verticalAlignment,
+	type ParagraphGeometry,
+	type TextStyle
 } from "../core/text/index"
 import { lineSpacingUnits, verticalMetrics } from "../core/fonts/index"
 import { FakeMeasurer, GEOMETRY, harness, layOut, lines, testFont, texts } from "./textFixtures"
@@ -119,6 +124,28 @@ describe("greedy line breaking", () => {
 		const h = harness()
 
 		expect(texts(layOut(h, b => b.append("mm", h.base), { width: 4 }))).toEqual(["m", "m"])
+	})
+
+	it("keeps the width of a broken word's last character when the line is narrower than it", () => {
+		const h = harness()
+		const rows = (text: string, geometry: Partial<ParagraphGeometry>): unknown[] =>
+			layOut(h, b => b.append(text, h.base), geometry).map(view => [view.text, view.x, view.width])
+
+		for (const width of [4, 14]) {
+			for (const alignment of [Alignment.START, Alignment.CENTER, Alignment.END]) {
+				expect(rows("mm", { width, alignment })).toEqual([
+					["m", 0, 15],
+					["m", 0, 15]
+				])
+			}
+		}
+
+		// The word after it starts a line of its own.
+		expect(rows("mm i", { width: 14 })).toEqual([
+			["m", 0, 15],
+			["m ", 0, 15],
+			["i", 0, 5]
+		])
 	})
 
 	it("breaks across runs of different styles and merges fragments of one style", () => {
@@ -283,6 +310,155 @@ describe("indents and alignment", () => {
 
 		expect(layOut(h, build, { alignment: Alignment.BOTH })[0]?.width).toBe(100)
 		expect(layOut(h, build, { alignment: Alignment.BOTH, expandLineBreaks: false })[0]?.width).toBe(45)
+	})
+
+	it("lets spaces before a line break hang, as at a wrapped line's end", () => {
+		const h = harness()
+		const other = h.style({ letterSpacing: 0 })
+		const first = (text: string, geometry: Partial<ParagraphGeometry>, spaces = ""): unknown => {
+			const view = layOut(h, b => b.append(text, h.base).append(spaces, other).lineBreak(h.base).append("aa", h.base), geometry)[0]
+
+			return view?.fragments.map(f => [f.text, f.x, f.width, f.wordSpacing])
+		}
+
+		// The text stands where it does without them, the spaces past it in their own width.
+		expect(first("aa ", { alignment: Alignment.CENTER })).toEqual([["aa ", 40, 25, 0]])
+		expect(first("aa ", { alignment: Alignment.END })).toEqual([["aa ", 80, 25, 0]])
+		expect(first("aa ", { alignment: Alignment.CENTER }, "  ")).toEqual([
+			["aa ", 40, 25, 0],
+			["  ", 65, 10, 0]
+		])
+		// Justification widens none of them.
+		expect(first("aa aa  ", { alignment: Alignment.BOTH })).toEqual([
+			["aa aa", 0, 100, 55],
+			["  ", 100, 10, 0]
+		])
+		expect(first("aa aa ", { alignment: Alignment.DISTRIBUTE })).toEqual([
+			["aa aa", 0, 100, 0],
+			[" ", 100, 5, 0]
+		])
+		expect(first("aa aa ", { alignment: Alignment.BOTH }, "  ")).toEqual([
+			["aa aa", 0, 100, 55],
+			[" ", 100, 5, 0],
+			["  ", 105, 10, 0]
+		])
+		// Nothing to widen but the hanging space.
+		expect(first("aa ", { alignment: Alignment.BOTH })).toEqual([["aa ", 0, 25, 0]])
+		expect(first("aa                    ", { alignment: Alignment.END })).toEqual([["aa                    ", 80, 120, 0]])
+		// Spaces alone start where the alignment puts an empty line.
+		expect(first("   ", { alignment: Alignment.CENTER })).toEqual([["   ", 50, 15, 0]])
+	})
+
+	it("leaves spaces hanging before a line break out of the line's box, and of the end a caret after it takes", () => {
+		const h = harness()
+		const hit = new HitTester(h.styles)
+		const box = (text: string, geometry: Partial<ParagraphGeometry>, kind: BreakKind = BreakKind.LINE): unknown => {
+			const view = layOut(h, b => b.append(text, h.base).lineBreak(h.base, kind), geometry)[0]
+
+			return [view?.x, view?.width]
+		}
+
+		expect(box("aa  ", { alignment: Alignment.CENTER })).toEqual([40, 20])
+		expect(box("aa aa  ", { alignment: Alignment.BOTH })).toEqual([0, 100])
+		expect(box("\u05d0\u05d0  ", { rtl: true })).toEqual([80, 20])
+		expect(box("   ", { alignment: Alignment.CENTER })).toEqual([50, 0])
+		expect(box("   ", { rtl: true })).toEqual([100, 0])
+
+		// After a page break ending the paragraph, which stays on the line.
+		box("aa  ", {}, BreakKind.PAGE)
+		expect(hit.xAtOffset(h.out, 0, "aa  \v", 5)).toBe(30)
+		box("\u05d0\u05d0  ", { rtl: true }, BreakKind.PAGE)
+		expect(hit.xAtOffset(h.out, 0, "\u05d0\u05d0  \v", 5)).toBe(70)
+	})
+
+	it("emits right-to-left text's hanging spaces in their place, left of its text", () => {
+		const h = harness()
+		const other = h.style({ letterSpacing: 0 })
+		const first = (build: (b: ParagraphBuilder) => ParagraphBuilder, alignment: Alignment): unknown =>
+			layOut(h, b => build(b).lineBreak(h.base).append("\u05d0", h.base), { rtl: true, alignment })[0]?.fragments.map(f => [
+				f.text,
+				f.x,
+				f.width
+			])
+
+		// Painters look a fragment up by ascending x.
+		expect(first(b => b.append("\u05d0\u05d0 ", h.base).append("\u05d1\u05d1 ", other), Alignment.BOTH)).toEqual([
+			[" ", -5, 5],
+			["\u05d1\u05d1", 0, 20],
+			["\u05d0\u05d0 ", 20, 80]
+		])
+		expect(first(b => b.append("\u05d1\u05d1 ", h.base).append("  ", other), Alignment.CENTER)).toEqual([
+			["  ", 25, 10],
+			["\u05d1\u05d1 ", 35, 25]
+		])
+		// Past the line's end, also when its last word runs left to right.
+		expect(first(b => b.append("\u05d0\u05d0 aa ", h.base), Alignment.START)).toEqual([
+			[" ", 50, 5],
+			["aa", 55, 20],
+			["\u05d0\u05d0 ", 75, 25]
+		])
+	})
+
+	it("draws no highlight or underline over spaces hanging before a line break", () => {
+		const h = harness()
+		const marked = h.style({ highlight: 5, underline: 2 })
+		const spans = (text: string, geometry: Partial<ParagraphGeometry> = {}): number[][] => {
+			layOut(h, b => b.append(text, marked).lineBreak(marked), geometry)
+
+			return Array.from({ length: h.out.decorationCount }, (_, d) => [
+				h.out.decorationFloats[d * DECORATION_FLOATS] ?? 0,
+				h.out.decorationFloats[d * DECORATION_FLOATS + 2] ?? 0
+			])
+		}
+
+		expect(spans("aa  ")).toEqual([
+			[0, 20],
+			[0, 20]
+		])
+		expect(spans("\u05d0\u05d0  ", { rtl: true })).toEqual([
+			[80, 20],
+			[80, 20]
+		])
+		expect(spans("  ")).toEqual([])
+	})
+
+	it("keeps a caret position in every space before a line break, and clicks past them before the break", () => {
+		const h = harness()
+		const hit = new HitTester(h.styles)
+		const text = "aa  \vaa"
+		const build = (b: ParagraphBuilder): unknown => b.append("aa  ", h.base).lineBreak(h.base).append("aa", h.base)
+
+		layOut(h, build)
+		expect([0, 1, 2, 3, 4].map(offset => hit.xAtOffset(h.out, 0, text, offset))).toEqual([0, 10, 20, 25, 30])
+		expect([21, 24, 29, 31, 500].map(x => hit.offsetAtX(h.out, 0, text, x))).toEqual([2, 3, 4, 4, 4])
+		// The paragraph's end is still past its last text.
+		expect(hit.offsetAtX(h.out, 1, text, 500)).toBe(7)
+
+		layOut(h, b => b.append("  ", h.base).lineBreak(h.base).append("aa", h.base))
+		expect([0, 1, 2].map(offset => hit.xAtOffset(h.out, 0, "  \vaa", offset))).toEqual([0, 5, 10])
+		expect(hit.offsetAtX(h.out, 0, "  \vaa", 6)).toBe(1)
+
+		// A page break ending the paragraph keeps its mark on the line: a caret stands after the break there.
+		layOut(h, b => b.append("aa", h.base).lineBreak(h.base, BreakKind.PAGE))
+		expect(hit.offsetAtX(h.out, 0, "aa\v", 500)).toBe(3)
+	})
+
+	it("lets spaces before a line break hang at the left of right-to-left text, still part of the line", () => {
+		const h = harness()
+		const view = layOut(h, b => b.append("\u05d0\u05d0 ", h.base).lineBreak(h.base).append("\u05d0", h.base), {
+			rtl: true,
+			alignment: Alignment.CENTER
+		})[0]
+
+		expect(view?.fragments.map(f => [f.text, f.x, f.width])).toEqual([["\u05d0\u05d0 ", 35, 25]])
+		expect(view?.text).toBe("\u05d0\u05d0 \v")
+
+		const hit = new HitTester(h.styles)
+		const text = "\u05d0\u05d0 \v\u05d0"
+
+		expect(hit.xAtOffset(h.out, 0, text, 2)).toBe(40)
+		expect(hit.xAtOffset(h.out, 0, text, 3)).toBe(35)
+		expect(hit.offsetAtX(h.out, 0, text, 10)).toBe(3)
 	})
 
 	it("distributes every line including the last across characters", () => {
@@ -707,6 +883,66 @@ describe("decorations and transforms", () => {
 		])
 	})
 
+	// [kind, key, x, y, width, height] per decoration.
+	const decorations = (out: TextLayout): number[][] =>
+		Array.from({ length: out.decorationCount }, (_, d) => [
+			...out.decorationInts.subarray(d * DECORATION_INTS, d * DECORATION_INTS + 2),
+			...[...out.decorationFloats.subarray(d * DECORATION_FLOATS, d * DECORATION_FLOATS + 4)].map(v => Math.round(v * 100) / 100)
+		])
+
+	it("covers the tallest text of a highlight, shading or border over mixed sizes", () => {
+		const h = harness()
+		const marked = { highlight: 5, shading: 6, border: 7 }
+		const small = h.style({ ...marked, size: 10 })
+		const large = h.style({ ...marked, size: 40 })
+		const box = [0, 0, 50, 40]
+		const expected = [
+			[DecorationKind.SHADING, 6, ...box],
+			[DecorationKind.HIGHLIGHT, 5, ...box],
+			[DecorationKind.BORDER, 7, ...box]
+		]
+
+		layOut(h, b => b.append("aa", small).append("aa", large))
+		expect(decorations(h.out)).toEqual(expected)
+
+		layOut(h, b => b.append("aa", large).append("aa", small))
+		expect(decorations(h.out)).toEqual(expected)
+
+		// A raised first run: the box reaches from its top to the base text's bottom.
+		layOut(h, b => b.append("a", h.style({ highlight: 5, size: 10, baselineShift: 16 })).append("a", h.style({ highlight: 5 })))
+		expect(decorations(h.out)).toEqual([[DecorationKind.HIGHLIGHT, 5, 0, 0, 15, 28]])
+	})
+
+	it("strikes text of another height or ink on its own, and merges the rest", () => {
+		const h = harness()
+		const strike = (style: Partial<TextStyle>): number => h.style({ strike: Strike.SINGLE, ...style })
+		const strikes = (...styles: readonly number[]): number[][] => {
+			layOut(h, b => {
+				for (const style of styles) b.append("a", style)
+			})
+
+			return decorations(h.out).map(([kind, , x, y, width]) => [kind ?? 0, x ?? 0, y ?? 0, width ?? 0])
+		}
+		const base = strike({})
+		const raised = strike({ size: 10, baselineShift: 8 })
+		const baseline = 16
+
+		expect(strikes(base, base, strike({ letterSpacing: 0 }))).toEqual([
+			[DecorationKind.STRIKE, 0, expect.closeTo(baseline - 20 * STRIKE_OFFSET, 6), 30]
+		])
+
+		// The raised text's strike sits at its own height.
+		const [first, second] = strikes(base, raised)
+
+		expect(first?.[3]).toBe(10)
+		expect(second?.slice(1)).toEqual([10, expect.closeTo((first?.[2] ?? 0) - 8 + 10 * STRIKE_OFFSET, 1), 5])
+
+		expect(strikes(strike({ ink: "FF0000" }), strike({ ink: "FF0000", letterSpacing: 0 }), strike({ ink: "0000FF" }))).toEqual([
+			[DecorationKind.STRIKE, 0, expect.any(Number), 20],
+			[DecorationKind.STRIKE, 20, expect.any(Number), 10]
+		])
+	})
+
 	it("underlines words only", () => {
 		const h = harness()
 		const words = h.style({ underline: 2, underlineWords: true })
@@ -748,6 +984,64 @@ describe("decorations and transforms", () => {
 			["ii", true]
 		])
 		expect(view[0]?.width).toBeCloseTo(10 + 2 * 10 * 0.7, 6)
+	})
+
+	it("keeps combining marks with their letter in small caps", () => {
+		const h = harness()
+		const spaced = { letterSpacing: 2 }
+		const shown = (text: string, style: Partial<TextStyle>): unknown[] =>
+			layOut(h, b => b.append(text, h.style({ caps: Caps.SMALL_CAPS, ...style })))[0]?.fragments.map(f => [
+				f.text,
+				(f.info & FragmentFlag.SMALL_CAPS) !== 0
+			]) ?? []
+
+		expect(shown("Cafe\u0301s", {})).toEqual([
+			["C", false],
+			["afe\u0301s", true]
+		])
+		expect(shown("\u0437\u0430\u0301\u043c\u043e\u043a", {})).toEqual([["\u0437\u0430\u0301\u043c\u043e\u043a", true]])
+		// A mark on a capital stays full size.
+		expect(shown("E\u0301e\u200db", {})).toEqual([
+			["E\u0301", false],
+			["e\u200db", true]
+		])
+		// A double diacritic, whose line break class is that of a joining character.
+		expect(shown("t\u0361s", {})).toEqual([["t\u0361s", true]])
+
+		const width = (text: string): number | undefined =>
+			layOut(h, b => b.append(text, h.style({ caps: Caps.SMALL_CAPS, ...spaced })))[0]?.width
+
+		// The letter spacing counts once per letter.
+		expect(width("Cafe\u0301s")).toBeCloseTo(width("Caf\u00e9s") ?? 0, 6)
+	})
+
+	it("splits small capitals from the rest with marks on their letter", () => {
+		const split = (text: string, start = 0, end = text.length): unknown[] =>
+			caseRuns(text, start, end).map(piece => [text.slice(piece.from, piece.to), piece.lower])
+
+		expect(split("Small Caps")).toEqual([
+			["S", false],
+			["mall", true],
+			[" C", false],
+			["aps", true]
+		])
+		expect(split("Cafe\u0301s", 2, 6)).toEqual([["fe\u0301s", true]])
+		expect(split("E\u0301a\u200db")).toEqual([
+			["E\u0301", false],
+			["a\u200db", true]
+		])
+		expect(split("t\u0361s D\u035cz")).toEqual([
+			["t\u0361s", true],
+			[" D\u035c", false],
+			["z", true]
+		])
+		// A supplementary mark whole, and one with no letter before it.
+		expect(split("a\u{1e000}b")).toEqual([["a\u{1e000}b", true]])
+		expect(split("\u0301a")).toEqual([
+			["\u0301", false],
+			["a", true]
+		])
+		expect(split("")).toEqual([])
 	})
 
 	it("applies letter spacing and horizontal scale", () => {
