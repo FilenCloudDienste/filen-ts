@@ -19,7 +19,7 @@ import { preview } from "@/locales/en/preview"
 export const sheetBytes: { current: Uint8Array } = { current: new Uint8Array(0) }
 
 export function themeProviderMock(actual: object, theme: () => "light" | "dark" = () => "light"): object {
-	return { ...actual, useTheme: () => ({ theme: theme() }) }
+	return { ...actual, useTheme: () => ({ theme: theme(), resolvedTheme: theme() }) }
 }
 
 export function previewBytesMock(): object {

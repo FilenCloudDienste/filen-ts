@@ -9,6 +9,8 @@ type ResolvedTheme = "dark" | "light"
 
 interface ThemeProviderState {
 	theme: Theme
+	// The look shown: re-renders its readers when the system's scheme changes, which resolveTheme(theme) in a render cannot.
+	resolvedTheme: ResolvedTheme
 	setTheme: (theme: Theme) => void
 	toggleTheme: () => void
 }
@@ -100,6 +102,8 @@ export function storeTheme(theme: Theme): void {
 
 export function ThemeProvider({ children }: { children: React.ReactNode }) {
 	const [theme, setThemeState] = React.useState<Theme>(readStoredTheme)
+	const [systemTheme, setSystemTheme] = React.useState<ResolvedTheme>(getSystemTheme)
+	const resolvedTheme = theme === "system" ? systemTheme : theme
 
 	const setTheme = (nextTheme: Theme) => {
 		storeTheme(nextTheme)
@@ -113,13 +117,15 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
 	React.useEffect(() => {
 		applyTheme(theme)
 
-		if (theme !== "system") {
-			return undefined
-		}
-
 		const mediaQuery = window.matchMedia(COLOR_SCHEME_QUERY)
+		// Followed under an explicit theme too, for the way back to the system's.
 		const handleChange = () => {
-			applyTheme("system")
+			// Before the readers render, so that they find the new CSS variables.
+			if (theme === "system") {
+				applyTheme(theme)
+			}
+
+			setSystemTheme(getSystemTheme())
 		}
 
 		mediaQuery.addEventListener("change", handleChange)
@@ -191,7 +197,7 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
 		}
 	}, [])
 
-	return <ThemeProviderContext.Provider value={{ theme, setTheme, toggleTheme }}>{children}</ThemeProviderContext.Provider>
+	return <ThemeProviderContext.Provider value={{ theme, resolvedTheme, setTheme, toggleTheme }}>{children}</ThemeProviderContext.Provider>
 }
 
 export const useTheme = () => {

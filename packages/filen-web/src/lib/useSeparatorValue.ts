@@ -1,4 +1,5 @@
 import { useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from "react"
+import { isMacPlatform } from "@/lib/keymap/kbd.logic"
 
 export interface SeparatorValueOptions {
 	persisted: number
@@ -49,6 +50,11 @@ export function useSeparatorValue({ persisted, fromPointer, fromKey, commit, ref
 	}
 
 	function onPointerDown(event: ReactPointerEvent<HTMLElement>): void {
+		// The primary button only, and not a Mac's Ctrl+click, a primary press that opens the context menu.
+		if (event.button !== 0 || (event.ctrlKey && isMacPlatform())) {
+			return
+		}
+
 		event.preventDefault()
 		// Seeded from the EFFECTIVE value, not the persisted one: a drag started after a keyboard
 		// adjustment would otherwise rewind to the last persisted value on the first pointermove.

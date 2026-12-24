@@ -71,6 +71,36 @@ describe("SidebarResizeHandle", () => {
 		})
 	})
 
+	it.each([
+		["right", 2],
+		["middle", 1]
+	])("ignores a press of the %s button", async (_name, button) => {
+		const capture = vi.spyOn(Element.prototype, "setPointerCapture")
+
+		// Not prevented: the press keeps its own default, the context menu or autoscroll.
+		expect(fireEvent.pointerDown(separator(), { pointerId: 1, clientX: 100, button })).toBe(true)
+		fireEvent.pointerMove(separator(), { pointerId: 1, clientX: 140 })
+		fireEvent.pointerUp(separator(), { pointerId: 1, clientX: 140, button })
+		await Promise.resolve()
+
+		expect(separator().getAttribute("aria-valuenow")).toBe("300")
+		expect(capture).not.toHaveBeenCalled()
+		expect(kvStore.size).toBe(0)
+	})
+
+	// Ctrl+click opens the context menu on a Mac; elsewhere it is a press like any other.
+	it.each([
+		["Macintosh", "300"],
+		["Windows NT 10.0", "340"]
+	])("with Ctrl held on %s, a drag leaves the width at %s", (system, width) => {
+		vi.spyOn(navigator, "userAgent", "get").mockReturnValue(`Mozilla/5.0 (${system})`)
+
+		fireEvent.pointerDown(separator(), { pointerId: 1, clientX: 100, ctrlKey: true })
+		fireEvent.pointerMove(separator(), { pointerId: 1, clientX: 140, ctrlKey: true })
+
+		expect(separator().getAttribute("aria-valuenow")).toBe(width)
+	})
+
 	// A cancelled drag fires no pointerup: it must still commit the dragged width and end the drag, or
 	// every later keyboard commit is vetoed.
 	it("commits a cancelled drag and still persists later keyboard adjustments", async () => {

@@ -10,7 +10,7 @@ import { MermaidHost } from "@/features/preview/lib/mermaidFrame"
 import { MERMAID_AUTO_RENDER_LIMIT } from "@/features/preview/lib/mermaidScope"
 import { createTestQueryClient, queryClientWrapper } from "@/tests/testQueryClient"
 
-vi.mock("@/providers/themeProvider", () => ({ useTheme: () => ({ theme: "dark" }), resolveTheme: () => "dark" }))
+vi.mock("@/providers/themeProvider", () => ({ useTheme: () => ({ theme: "dark", resolvedTheme: "dark" }) }))
 
 // Mermaid in the file preview: fences drawn as they come near, the first 50 of a document on their own and the rest on
 // request; refused and oversized diagrams named; a .mmd's diagram drawn at once. Notes and assistant replies keep

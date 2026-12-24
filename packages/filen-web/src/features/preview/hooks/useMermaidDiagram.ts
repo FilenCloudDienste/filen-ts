@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react"
-import { resolveTheme, useTheme } from "@/providers/themeProvider"
+import { useTheme } from "@/providers/themeProvider"
 import type { MermaidOutcome } from "@/features/preview/lib/mermaidFrame"
 import { MermaidScope } from "@/features/preview/lib/mermaidScope"
 import { mermaidSourceVerdict } from "@/features/preview/lib/mermaidSource.logic"
@@ -29,8 +29,8 @@ export function useMermaidScope(): MermaidScope {
 // A diagram's source as the frame draws it in the app's theme, once `enabled` (until then "waiting", its source not even
 // looked at). Without a scope it waits for good.
 export function useMermaidDiagram(scope: MermaidScope | null, text: string, enabled: boolean): MermaidDiagramState {
-	const { theme } = useTheme()
-	const mermaidTheme = resolveTheme(theme) === "dark" ? "dark" : "default"
+	const { resolvedTheme } = useTheme()
+	const mermaidTheme = resolvedTheme === "dark" ? "dark" : "default"
 	// Judged only once wanted: a document's far and unasked fences cost nothing.
 	const verdict = enabled ? mermaidSourceVerdict(text) : null
 	const source = verdict?.kind === "render" ? verdict.source : null

@@ -6,7 +6,7 @@ import { driveItemName } from "@filen/shared"
 import type { DriveItem } from "@/features/drive/lib/item"
 import { itemTypeExtension } from "@/features/drive/lib/preview.logic"
 import { Button } from "@/components/ui/button"
-import { resolveTheme, useTheme } from "@/providers/themeProvider"
+import { useTheme } from "@/providers/themeProvider"
 import { useOwnedWorker } from "@/lib/workers/ownedWorker"
 import { geoFileFormat } from "@/features/preview/lib/geo/formats.logic"
 import { usePreviewBytes } from "@/features/preview/hooks/usePreviewBytes"
@@ -216,8 +216,8 @@ function Profile({ summary, onHover }: { summary: GeoSummary; onHover: (distance
 
 function GeoPlot({ item, bytes, onSource }: { item: DriveItem; bytes: Uint8Array; onSource: (() => void) | null }) {
 	const { t } = useTranslation("preview")
-	const { theme } = useTheme()
-	const dark = resolveTheme(theme) === "dark"
+	const { resolvedTheme } = useTheme()
+	const dark = resolvedTheme === "dark"
 	const format = geoFileFormat(itemTypeExtension(item))
 	const [attempt, setAttempt] = useState(0)
 	const worker = useOwnedWorker<GeoWorkerApi>(createGeoWorker, `${item.data.uuid}:${String(attempt)}`, "geo")

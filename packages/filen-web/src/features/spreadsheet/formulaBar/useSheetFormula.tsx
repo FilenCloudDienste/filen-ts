@@ -19,7 +19,7 @@ import {
 	type SheetGridState,
 	type SheetShortcut
 } from "@filen/office/react/sheet"
-import { resolveTheme, useTheme } from "@/providers/themeProvider"
+import { useTheme } from "@/providers/themeProvider"
 import type { SheetBodyExtension } from "@/features/spreadsheet/components/sheetExtension"
 import type { SheetHandle } from "@/features/spreadsheet/hooks/useSheetSession"
 import { FormulaAssist } from "@/features/spreadsheet/formulaBar/formulaAssist"
@@ -101,8 +101,8 @@ export function useSheetFormula({
 	canEdit: boolean
 	run: (command: SheetCommand) => void
 }): SheetFormulaExtension {
-	const { theme } = useTheme()
-	const colors = referenceColors(resolveTheme(theme) === "dark")
+	const { resolvedTheme } = useTheme()
+	const colors = referenceColors(resolvedTheme === "dark")
 	// One object per language (cached), so the session is configured again only when the regional format changes.
 	const locale = sheetLocaleOf(useRegionalLanguage())
 	const [caret, setCaret] = useState<FormulaCaret>({ editor: null, caret: 0 })
