@@ -48,8 +48,12 @@ const configFacet = Facet.define<LivePreviewConfig, LivePreviewConfig>({
 const setStretch = StateEffect.define<Stretch>()
 const revealEffect = StateEffect.define()
 
+function marginOf(from: number, to: number): number {
+	return Math.max(MIN_MARGIN, to - from)
+}
+
 function stretchAround(state: EditorState, from: number, to: number): Stretch {
-	const margin = Math.max(MIN_MARGIN, to - from)
+	const margin = marginOf(from, to)
 
 	return { from: Math.max(0, from - margin), to: Math.min(state.doc.length, to + margin) }
 }
@@ -102,46 +106,144 @@ export const livePreviewField = StateField.define<LivePreviewValue>({
 	provide: field => EditorView.decorations.from(field, value => value.decorations)
 })
 
-// Moves the stretch once the viewport leaves it. Dispatched after the update that saw it (a plugin may not dispatch
-// during one), before the frame paints.
-const stretchSync = ViewPlugin.fromClass(
+function stretchLength(state: EditorState): number {
+	const value = state.field(livePreviewField, false)
+
+	return value === undefined ? 0 : value.to - value.from
+}
+
+function leftStretch(view: EditorView, value: Stretch): boolean {
+	return view.viewport.from < value.from || view.viewport.to > value.to
+}
+
+// Whether edits, which are mapped into the stretch whole, made it much larger than stretchAround does. Its size alone does
+// not say so: the viewport it was made for may have held a drawn table, which counts with its whole source.
+function outgrown(view: EditorView, value: Stretch, grown: number): boolean {
+	const { from, to } = view.viewport
+	const margin = marginOf(from, to)
+
+	return grown > 2 * margin && value.to - value.from > to - from + 4 * margin
+}
+
+// Brings the field up to the view. Dispatched after the update that saw it (a plugin may not dispatch during one), before
+// the frame paints.
+const viewSync = ViewPlugin.fromClass(
 	class {
 		private destroyed = false
 		private queued = false
+		private measured = false
+		// By how much edits made the stretch longer since it was set.
+		private grown = 0
 
 		readonly view: EditorView
 
 		constructor(view: EditorView) {
 			this.view = view
-			this.check()
+			this.check(false)
 		}
 
 		update(update: ViewUpdate): void {
-			if (update.viewportChanged || update.docChanged) {
-				this.check()
+			// A new stretch changes the heights above the viewport, which CodeMirror corrects at its next measure only: a
+			// viewport read before that can name another place, whose stretch leads back here without end.
+			if (update.transactions.some(tr => tr.effects.some(effect => effect.is(setStretch)))) {
+				this.grown = 0
+				this.checkMeasured()
+
+				return
 			}
+
+			if (update.docChanged) {
+				this.grown = Math.max(0, this.grown + stretchLength(update.state) - stretchLength(update.startState))
+			}
+
+			this.check(update.transactions.length === 0)
 		}
 
-		check(): void {
-			const { from, to } = this.view.viewport
+		checkMeasured(): void {
+			this.view.requestMeasure({
+				key: this,
+				read: () => undefined,
+				write: () => {
+					this.check(true)
+				}
+			})
+		}
+
+		// `measured`: seen by a measure (a scroll), so no scroll of the editor's own is pending.
+		check(measured: boolean): void {
+			this.measured = measured
+
+			if (this.queued) {
+				return
+			}
+
 			const value = this.view.state.field(livePreviewField, false)
 
-			if (value === undefined || this.queued || (from >= value.from && to <= value.to)) {
+			if (value === undefined) {
 				return
+			}
+
+			if (!leftStretch(this.view, value) && (value.reveal || !this.view.hasFocus)) {
+				if (!outgrown(this.view, value, this.grown)) {
+					return
+				}
+
+				// The edit's own scroll to the cursor comes first: it is worked out from the heights as they are.
+				if (!measured) {
+					this.checkMeasured()
+
+					return
+				}
 			}
 
 			this.queued = true
 			queueMicrotask(() => {
 				this.queued = false
 
-				if (this.destroyed) {
-					return
+				if (!this.destroyed) {
+					this.sync()
 				}
-
-				const viewport = this.view.viewport
-
-				this.view.dispatch({ effects: setStretch.of(stretchAround(this.view.state, viewport.from, viewport.to)) })
 			})
+		}
+
+		// What the field lags behind the view in: a new stretch once the viewport leaves its own or edits outgrew it, and
+		// the reveal, once the editor has focus. Read from the view rather than from a focus change, which an editor
+		// focused before live preview came on never sees.
+		sync(): void {
+			const value = this.view.state.field(livePreviewField, false)
+
+			if (value === undefined) {
+				return
+			}
+
+			const { from, to } = this.view.viewport
+			const shrinks = this.measured && !leftStretch(this.view, value) && outgrown(this.view, value, this.grown)
+			const effects: StateEffect<unknown>[] = []
+
+			if (shrinks || leftStretch(this.view, value)) {
+				effects.push(setStretch.of(stretchAround(this.view.state, from, to)))
+			}
+
+			if (!value.reveal && this.view.hasFocus) {
+				effects.push(revealEffect.of(null))
+			}
+
+			if (effects.length === 0) {
+				return
+			}
+
+			const place = this.measured ? this.view.scrollSnapshot() : null
+
+			this.view.dispatch({ effects })
+
+			const synced = this.view.state.field(livePreviewField, false)
+
+			// Heights above the viewport changed under a reader who did not scroll, or so much (a long table drawn above,
+			// estimated at one line) that the viewport is elsewhere, maybe past the document's new end: back to what was on
+			// screen.
+			if (place !== null && synced !== undefined && (shrinks || leftStretch(this.view, synced))) {
+				this.view.dispatch({ effects: place })
+			}
 		}
 
 		destroy(): void {
@@ -150,8 +252,8 @@ const stretchSync = ViewPlugin.fromClass(
 	}
 )
 
-// The block on the line after (or before) the cursor's: the arrow keys step into it (it shows its source) rather than
-// past it.
+// The block on the line after (or before) the cursor's: from the line's last (or first) row the arrow keys step into it
+// (it shows its source) rather than past it.
 function blockBeside(state: EditorState, forward: boolean): LivePreviewBlock | null {
 	const selection = state.selection.main
 	const blocks = state.field(livePreviewField, false)?.blocks ?? []
@@ -170,6 +272,16 @@ function stepIntoBlock(forward: boolean): Command {
 		const block = blockBeside(view.state, forward)
 
 		if (block === null) {
+			return false
+		}
+
+		const selection = view.state.selection.main
+		const line = view.state.doc.lineAt(selection.head)
+		const { head } = view.moveVertically(selection, forward)
+
+		// A wrapped line has another row in that direction. Past the last one, CodeMirror can report the far end of a
+		// right-to-left line, which is no row to go to.
+		if (forward ? head > selection.head && head <= line.to : head < selection.head && head >= line.from) {
 			return false
 		}
 
@@ -206,11 +318,8 @@ const handlers = EditorView.domEventHandlers({
 
 const STATIC: Extension = [
 	livePreviewField,
-	stretchSync,
+	viewSync,
 	handlers,
-	EditorView.focusChangeEffect.of((state, focusing) =>
-		focusing && state.field(livePreviewField, false)?.reveal === false ? revealEffect.of(null) : null
-	),
 	Prec.high(
 		keymap.of([
 			{ key: "ArrowDown", run: stepIntoBlock(true) },

@@ -3,7 +3,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { undo, undoDepth } from "@codemirror/commands"
-import { EditorState } from "@codemirror/state"
+import { EditorSelection, EditorState } from "@codemirror/state"
+import { EditorView } from "@codemirror/view"
 import { ensureSyntaxTree } from "@codemirror/language"
 import { codeLanguageSupport } from "@filen/office/dom/code"
 import type { File, UuidStr } from "@filen/sdk-rs"
@@ -70,6 +71,7 @@ beforeEach(() => {
 
 afterEach(() => {
 	cleanup()
+	vi.restoreAllMocks()
 })
 
 function renderViewer(editable?: boolean) {
@@ -154,6 +156,43 @@ describe("the file preview's markdown", () => {
 		expect(view.state.doc.toString()).toBe(source.text)
 	})
 
+	it("shows the syntax the cursor touches when its key turns live preview on in a focused editor", async () => {
+		// jsdom's document never has focus itself.
+		vi.spyOn(document, "hasFocus").mockReturnValue(true)
+
+		const { container } = renderViewer(true)
+		const view = editorView(container)
+
+		// Opened without focus: everything drawn.
+		expect(container.querySelector(".cm-line")?.textContent).toBe("Title")
+
+		fireEvent.keyDown(view.contentDOM, { key: "v", code: "KeyV", ctrlKey: true, altKey: true })
+		act(() => {
+			view.focus()
+		})
+		fireEvent.keyDown(view.contentDOM, { key: "v", code: "KeyV", ctrlKey: true, altKey: true })
+
+		expect(liveOn(container)).toBe(true)
+		await waitFor(() => {
+			expect(container.querySelector(".cm-line")?.textContent).toBe("# Title")
+		})
+	})
+
+	it("shows the syntax the cursor touches in the editor the Read key goes back to", async () => {
+		vi.spyOn(document, "hasFocus").mockReturnValue(true)
+		setMarkdownView({ edit: "live", read: true })
+
+		const { container } = renderViewer(true)
+
+		expect(await screen.findByRole("heading", { name: "Title" })).toBeTruthy()
+		fireEvent.keyDown(document.body, { key: "v", code: "KeyV", ctrlKey: true, shiftKey: true })
+
+		await waitFor(() => {
+			expect(editorView(container).hasFocus).toBe(true)
+			expect(container.querySelector(".cm-line")?.textContent).toBe("# Title")
+		})
+	})
+
 	it("edits a document past live preview's size as source", () => {
 		fits.value = false
 
@@ -184,6 +223,139 @@ describe("the live preview field", () => {
 		// A node overlapping the stretch is decorated whole.
 		expect(last).toBeLessThanOrEqual(parsed.doc.lineAt(value.to).to)
 		expect(last).toBeGreaterThan(0)
+	})
+
+	it("shrinks back to the viewport after a large paste", async () => {
+		const view = new EditorView({
+			state: EditorState.create({ extensions: [codeLanguageSupport("markdown"), livePreview(CONFIG)] }),
+			parent: document.body
+		})
+		const dispatch = vi.spyOn(view, "dispatch")
+
+		try {
+			view.dispatch({ changes: { from: 0, insert: "**bold** text\n".repeat(15_000) }, userEvent: "input.paste" })
+			// At the editor's next measure, once its scroll to the cursor is done.
+			await waitFor(() => {
+				expect(view.state.field(livePreviewField).to).toBeLessThan(view.state.doc.length)
+			})
+
+			const { from, to } = view.state.field(livePreviewField)
+
+			expect(from).toBeLessThanOrEqual(view.viewport.from)
+			expect(to).toBeGreaterThanOrEqual(view.viewport.to)
+			expect(to - from).toBeLessThanOrEqual(3 * Math.max(2000, view.viewport.to - view.viewport.from))
+			expect(to).toBeLessThan(view.state.doc.length / 10)
+
+			// Settled: the paste, one new stretch and the place it was read at.
+			await new Promise(resolve => setTimeout(resolve, 50))
+			expect(dispatch).toHaveBeenCalledTimes(3)
+		} finally {
+			view.destroy()
+		}
+	})
+
+	it("keeps a long stretch the viewport was scrolled out of while the user types", async () => {
+		const view = new EditorView({
+			state: EditorState.create({
+				doc: "**bold** text\n".repeat(15_000),
+				extensions: [codeLanguageSupport("markdown"), livePreview(CONFIG)]
+			}),
+			parent: document.body
+		})
+		const viewport = vi.spyOn(view, "viewport", "get").mockReturnValue({ from: 0, to: 20_000 })
+
+		try {
+			view.dispatch({ selection: { anchor: 1 } })
+			await waitFor(() => {
+				expect(view.state.field(livePreviewField).to).toBe(40_000)
+			})
+			viewport.mockReturnValue({ from: 25_000, to: 26_000 })
+			view.dispatch({ changes: { from: 25_500, insert: "x" }, userEvent: "input.type" })
+			await new Promise(resolve => setTimeout(resolve, 50))
+
+			expect(view.state.field(livePreviewField)).toMatchObject({ from: 0, to: 40_001 })
+		} finally {
+			view.destroy()
+		}
+	})
+
+	it("waits for the editor to measure before it follows a viewport its own update moved", async () => {
+		const view = new EditorView({
+			state: EditorState.create({
+				doc: "**bold** text\n".repeat(15_000),
+				extensions: [codeLanguageSupport("markdown"), livePreview(CONFIG)]
+			}),
+			parent: document.body
+		})
+		const dispatch = vi.spyOn(view, "dispatch")
+
+		// Heights that change with what is drawn: each new stretch leaves the viewport outside itself (given up on after 50,
+		// or a loop would hang the test).
+		vi.spyOn(view, "viewport", "get").mockImplementation(() => {
+			const { from, to } = view.state.field(livePreviewField)
+
+			if (dispatch.mock.calls.length > 50) {
+				return { from, to }
+			}
+
+			return from === 0 ? { from: 100_000, to: 101_000 } : { from: 0, to: 1000 }
+		})
+
+		try {
+			view.dispatch({ selection: { anchor: 1 } })
+
+			for (let turn = 0; turn < 200; turn++) {
+				await Promise.resolve()
+			}
+
+			// The selection and one new stretch.
+			expect(dispatch).toHaveBeenCalledTimes(2)
+		} finally {
+			view.destroy()
+		}
+	})
+})
+
+describe("the arrow keys beside a block", () => {
+	const doc = "above\n| a |\n| --- |\n| 1 |\n\nbelow"
+	const under = "| a |\n| --- |\n# below"
+
+	// jsdom lays nothing out: `head` stands for where the next row up or down is.
+	function press(at: number, key: "ArrowDown" | "ArrowUp", head: number, text = doc): { view: EditorView; vertical: number } {
+		const view = new EditorView({
+			state: EditorState.create({
+				doc: text,
+				selection: { anchor: at },
+				extensions: [codeLanguageSupport("markdown"), livePreview(CONFIG)]
+			}),
+			parent: document.body
+		})
+		const vertical = vi.spyOn(view, "moveVertically").mockReturnValue(EditorSelection.cursor(head))
+
+		fireEvent.keyDown(view.contentDOM, { key, code: key })
+		view.destroy()
+
+		return { view, vertical: vertical.mock.calls.length }
+	}
+
+	it("enters the block from the line's last row only", () => {
+		expect(press(1, "ArrowDown", 5).view.state.selection.main.head).toBe(1)
+		expect(press(1, "ArrowDown", 6).view.state.selection.main.head).toBe(6)
+	})
+
+	it("enters the block when the position found is not further that way", () => {
+		// CodeMirror can report the far end of a wrapped right-to-left line.
+		expect(press(1, "ArrowDown", 0).view.state.selection.main.head).toBe(6)
+		expect(press(1, "ArrowDown", 1).view.state.selection.main.head).toBe(6)
+
+		const at = under.length - 1
+
+		expect(press(at, "ArrowUp", at - 1, under).view.state.selection.main.head).toBe(at)
+		expect(press(at, "ArrowUp", under.length, under).view.state.selection.main.head).toBe(under.indexOf("| ---"))
+	})
+
+	it("measures nothing away from a block", () => {
+		expect(press(doc.length, "ArrowUp", 0).vertical).toBe(0)
 	})
 })
 
