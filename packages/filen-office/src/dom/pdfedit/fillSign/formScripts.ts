@@ -8,8 +8,21 @@ import {
 	type PdfFieldScript,
 	type PdfScriptTrigger
 } from "../../../core/pdfedit/formScripts"
-import { collectFields, deref, fieldType, name, num, ref, type FieldRecord } from "../fields"
-import { fieldOf, findWidget, lazyAnnotPages, resolverOf, siblingWidgets, type PdfPageResolver } from "./fields"
+import { at, collectFields, deref, fieldType, name, num, ref, text, type FieldRecord } from "../fields"
+import {
+	fieldOf,
+	findWidget,
+	lazyAnnotPages,
+	optionsOf,
+	resolverOf,
+	selectedValues,
+	siblingWidgets,
+	type PdfFieldOption,
+	type PdfPageResolver
+} from "./fields"
+import { copyDirect } from "../pages/ownCopies"
+import { highlightOptions } from "./listBox"
+import { drawWidget, requestDrawing, withFieldEntries } from "./widgetFonts"
 
 // A form's field actions that are standard AF helper calls (core/pdfedit/formScripts.ts), done through MuPDF
 // without a script engine: a committed value checked by its keystroke and validate actions, a text field's appearance
@@ -228,26 +241,34 @@ export function fieldText(field: PDFObject): string {
 	return ""
 }
 
-// Draws every widget of a text field with its display text for `value`: each widget's appearance is made from the
-// display text, then /V is set to the value itself (an appearance is regenerated only when its widget is changed
-// through MuPDF, never by a later read). `own`, a widget of the field already found, is drawn whatever its /P says.
-// `store`: `value` is new (else it is the field's value, drawn again). Returns the pages drawn.
-function drawText(
-	document: PDFDocument,
-	field: PDFObject,
-	value: string,
-	pages: FormPages,
-	own: FormWidget | undefined,
-	store: boolean
-): number[] {
+// The widgets of a field that are kids of it, as references: drawing one may give its number another dictionary.
+function widgetKids(document: PDFDocument, field: PDFObject): PDFObject[] {
+	const own = num(field)
+
+	return siblingWidgets(field).flatMap(number => (number === own ? [] : [document.newIndirect(number)]))
+}
+
+// Takes the values a text or choice field's widgets hold themselves away (a reset gives them one where they repeat the
+// default value): each would hide the field's.
+export function dropWidgetValues(document: PDFDocument, field: PDFObject): void {
+	for (const kid of widgetKids(document, field)) if (!ref(kid, "V").isNull()) deref(kid).delete("V")
+}
+
+// Stores `value` as a text field's value, every widget of it drawn with its display text: each widget's appearance is
+// made from the display text, then /V is set to the value itself. `own`, a widget of the field already found, is drawn
+// whatever its /P says. Returns the pages drawn.
+export function showTextValue(document: PDFDocument, field: PDFObject, value: string, pages: FormPages, own?: FormWidget): number[] {
 	const display = displayText(field, value, pages.scripts)
-	const write = store || display !== value
 	const touched: number[] = []
 	const ownNumber = own?.widget.getObject().asIndirect()
-	const draw = (found: FormWidget): void => {
-		if (write) found.widget.setTextValue(display)
 
-		found.widget.update()
+	dropWidgetValues(document, field)
+
+	const draw = (found: FormWidget): void => {
+		withFieldEntries(document, [found.widget.getObject()], false, () => {
+			found.widget.setTextValue(display)
+			drawWidget(document, found.widget, display)
+		})
 
 		if (!touched.includes(found.index)) touched.push(found.index)
 	}
@@ -262,62 +283,232 @@ function drawText(
 		if (found !== null) draw(found)
 	}
 
-	if (display !== value || (store && touched.length === 0)) deref(field).put("V", document.newString(value))
+	if (display !== value || touched.length === 0) deref(field).put("V", document.newString(value))
 
 	return touched
 }
 
-// Stores `value` as a text field's value, every widget of it drawn with its display text. Returns the pages drawn.
-export function showTextValue(document: PDFDocument, field: PDFObject, value: string, pages: FormPages, own?: FormWidget): number[] {
-	return drawText(document, field, value, pages, own, true)
+// What the widgets of a text or choice field show for its value.
+export interface FieldDrawing {
+	readonly field: PDFObject
+	readonly value: string
+	// A text field's display text, the label of a combo box's option (MuPDF draws the value itself, the export value).
+	readonly text: string
+	// A list box: its chosen options are highlighted (MuPDF marks none).
+	readonly list: boolean
+}
+
+const FF_COMBO = 1 << 17
+
+function flagsOf(dict: PDFObject): number {
+	const flags = deref(dict.getInheritable("Ff"))
+
+	return flags.isNumber() ? flags.asNumber() : 0
+}
+
+// The label a choice field's /Opt gives for `value`, or null without one.
+function optionLabel(dict: PDFObject, value: string): string | null {
+	const options = deref(dict.getInheritable("Opt"))
+
+	if (!options.isArray()) return null
+
+	for (let index = 0; index < options.length; index++) {
+		const option = at(options, index)
+
+		if (option.isArray() && option.length === 2 && text(ref(option, 0)) === value) return text(ref(option, 1))
+		if (option.isString() && option.asString() === value) return value
+	}
+
+	return null
+}
+
+// Null for a button or a signature.
+export function fieldDrawing(field: PDFObject, scripts: FormScripts): FieldDrawing | null {
+	const dict = deref(field)
+	const type = fieldType(dict)
+	const value = fieldText(field)
+
+	if (type === "Tx") return { field, value, text: displayText(field, value, scripts), list: false }
+	if (type !== "Ch") return null
+
+	const list = (flagsOf(dict) & FF_COMBO) === 0
+
+	return { field, value, text: list || value === "" ? value : (optionLabel(dict, value) ?? value), list }
+}
+
+// The options a list box's value names; one for a field of a single choice.
+function chosenOptions(widget: PDFWidget, options: readonly PdfFieldOption[]): number[] {
+	const values = new Set(selectedValues(widget))
+
+	if (values.size === 1) {
+		const [only] = values
+		const index = options.findIndex(option => option.value === only)
+
+		return index < 0 ? [] : [index]
+	}
+
+	return options.flatMap((option, index) => (values.has(option.value) ? [index] : []))
+}
+
+// Highlights a list box's chosen options in its just generated appearance, and has its /I, which other viewers
+// highlight from, name them.
+function drawChosen(document: PDFDocument, widget: PDFWidget): void {
+	const dict = deref(fieldOf(widget.getObject()))
+	const options = optionsOf(widget)
+	const chosen = chosenOptions(widget, options)
+
+	highlightOptions(
+		widget.getObject(),
+		options.map(option => option.label),
+		chosen
+	)
+
+	if (ref(dict, "I").isNull()) return
+
+	if (chosen.length === 0) dict.delete("I")
+	else {
+		const indices = document.newArray()
+
+		for (const index of chosen) indices.push(index)
+
+		dict.put("I", indices)
+	}
+}
+
+// Whether a field's widgets show something else than its value, which is all MuPDF draws.
+export function showsOther({ value, text: shown, list }: FieldDrawing): boolean {
+	return list || shown !== value
+}
+
+// Draws a widget holding what `drawing` shows, when it changed.
+export function drawShown(document: PDFDocument, widget: PDFWidget, drawing: FieldDrawing | null): void {
+	if (drawing === null) {
+		widget.update()
+
+		return
+	}
+
+	withFieldEntries(document, [widget.getObject()], drawing.list, () => {
+		drawWidget(document, widget, drawing.text)
+
+		if (drawing.list) drawChosen(document, widget)
+	})
+}
+
+function restore(dict: PDFObject, key: string, value: PDFObject): void {
+	if (value.isNull()) dict.delete(key)
+	else dict.put(key, value)
+}
+
+// Runs `draw` while the widgets of `drawings` hold what MuPDF reads from them alone, and, of the fields `generated`
+// picks, while the field holds the text its widgets show and all of them are to be generated: a form reset to that
+// text. MuPDF generates a page's widgets together as it loads; asked for one by one, each costs a walk over all the edit
+// changed so far.
+export function whileShown(
+	document: PDFDocument,
+	drawings: readonly FieldDrawing[],
+	generated: (drawing: FieldDrawing) => boolean,
+	draw: () => void
+): void {
+	const listed = document.newArray()
+	const texts: PDFObject[] = []
+	const lists: PDFObject[] = []
+	const kept: { readonly holder: PDFObject; readonly value: PDFObject; readonly initial: PDFObject }[] = []
+	const hold = (holder: PDFObject, shown: PDFObject | null): void => {
+		const dict = deref(holder)
+
+		kept.push({ holder, value: ref(dict, "V"), initial: ref(dict, "DV") })
+
+		if (shown === null) dict.delete("DV")
+		else dict.put("DV", shown)
+	}
+
+	for (const drawing of drawings) {
+		const { field, value, text: shown, list } = drawing
+		const dict = deref(field)
+		const kids = widgetKids(document, field)
+		const widgets = list ? lists : texts
+
+		widgets.push(field)
+
+		for (const kid of kids) widgets.push(kid)
+
+		if (!generated(drawing)) continue
+
+		const held = dict.getInheritable("V")
+
+		hold(field, shown !== value || held.isNull() ? document.newString(shown) : copyDirect(document, held))
+		listed.push(field)
+
+		// The reset goes down to the widgets: one with entries of its own takes the field's text, or keeps its other value.
+		for (const kid of kids) {
+			const own = ref(kid, "V")
+
+			if (!own.isNull() || !ref(kid, "DV").isNull()) hold(kid, own.isNull() || fieldText(kid) === value ? null : own)
+		}
+	}
+
+	try {
+		if (listed.length > 0) document.resetForm(listed, false)
+
+		withFieldEntries(document, texts, false, () => {
+			withFieldEntries(document, lists, true, draw)
+		})
+	} finally {
+		for (const { holder, value, initial } of kept) {
+			const dict = deref(holder)
+
+			restore(dict, "V", value)
+			restore(dict, "DV", initial)
+		}
+	}
 }
 
 // Draws every widget of `own`'s field again from its value (a text field's in its format action's text): the pages
 // drawn, `own`'s first.
 export function redrawField(document: PDFDocument, own: FormWidget, pages: FormPages): number[] {
 	const field = fieldOf(own.widget.getObject())
-
-	if (fieldType(deref(field)) === "Tx") return drawText(document, field, fieldText(field), pages, own, false)
-
+	const drawing = fieldDrawing(field, pages.scripts)
+	// A choice field's options may have changed under the same value.
+	const stale = (shown: FieldDrawing): boolean => showsOther(shown) || fieldType(deref(field)) === "Ch"
 	const touched = [own.index]
 	const ownNumber = own.widget.getObject().asIndirect()
 
-	own.widget.update()
+	whileShown(document, drawing === null ? [] : [drawing], stale, () => {
+		drawShown(document, own.widget, drawing)
 
-	for (const number of siblingWidgets(field)) {
-		if (number === ownNumber) continue
+		for (const number of siblingWidgets(own.widget.getObject())) {
+			if (number === ownNumber) continue
 
-		const found = pages.widget(number)
+			const found = pages.widget(number)
 
-		if (found === null) continue
+			if (found === null) continue
 
-		found.widget.update()
+			drawShown(document, found.widget, drawing)
 
-		if (!touched.includes(found.index)) touched.push(found.index)
-	}
+			if (!touched.includes(found.index)) touched.push(found.index)
+		}
+	})
 
 	return touched
 }
 
-// Draws one widget again from its field's value (a text field's in its format action's text), its siblings left as
-// they are.
+// Draws one widget again from its field's value (a text field's in its format action's text), its siblings left as they
+// are: the text shown stands in for the value in the field's dictionary, since setting it through MuPDF would have the
+// siblings drawn from it when their pages load.
 export function redrawWidget(document: PDFDocument, widget: PDFWidget): void {
 	const field = fieldOf(widget.getObject())
+	const drawing = fieldDrawing(field, new FormScripts())
+	const dict = deref(field)
+	const stored = ref(dict, "V")
+	const replaced = drawing !== null && drawing.text !== drawing.value
 
-	if (fieldType(deref(field)) === "Tx") {
-		const value = fieldText(field)
-		const display = displayText(field, value, new FormScripts())
+	if (replaced) dict.put("V", document.newString(drawing.text))
+	if (drawing !== null && showsOther(drawing)) requestDrawing(widget)
 
-		if (display !== value) {
-			widget.setTextValue(display)
-			widget.update()
-			deref(field).put("V", document.newString(value))
+	drawShown(document, widget, drawing)
 
-			return
-		}
-	}
-
-	widget.update()
+	if (replaced) restore(deref(field), "V", stored)
 }
 
 // Bound on the source values one recalculation reads: past it, the rest of the calculation order is left as it is (the
@@ -514,30 +705,6 @@ export function recalculateForm(
 			for (const page of showTextValue(document, entry, result, pages)) touched.add(page)
 
 			inputs.clear()
-		}
-	} finally {
-		pages.close()
-	}
-
-	return [...touched].sort((a, b) => a - b)
-}
-
-// Draws every text field with a format action in its formatted text (after its appearances were made from the value
-// itself, as a form reset makes them). Returns the pages drawn, ascending.
-export function reformatForm(document: PDFDocument, pageOf?: PdfPageResolver): number[] {
-	const pages = new FormPages(document, pageOf)
-	const touched = new Set<number>()
-
-	try {
-		for (const record of collectFields(document).fields) {
-			if (fieldType(record.dict) !== "Tx") continue
-
-			const format = pages.scripts.get(record.ref, "F")
-			const value = fieldText(record.dict)
-
-			if (format === null || format === undefined || value === "" || formatFieldValue(format, value) === value) continue
-
-			for (const page of showTextValue(document, record.ref, value, pages)) touched.add(page)
 		}
 	} finally {
 		pages.close()

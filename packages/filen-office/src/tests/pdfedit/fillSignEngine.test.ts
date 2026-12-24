@@ -12,6 +12,7 @@ import { addPdfSignatureField } from "../../dom/pdfedit/sign"
 import { makeFormPdf, makePdf } from "./fixtures"
 import { startEngine, stopEngines, upload } from "./harness"
 import { pdfjsHints } from "./pdfjsFixtures"
+import { signedFixture, verifyBytes } from "../pdfSignFixtures"
 import { budget } from "../timing"
 
 // Forms and Fill & Sign as the editor runs them: the commands (one journal step each, undo and redo), the widgets'
@@ -63,6 +64,27 @@ async function pdfjsAnnotations(bytes: Uint8Array): Promise<Record<string, unkno
 	await task.destroy()
 
 	return pages
+}
+
+// The glyphs a widget's appearance draws, and how many of them have no outline in their face (the missing glyph).
+function glyphs(widget: mupdf.PDFWidget | undefined): { missing: number; drawn: number } {
+	let missing = 0
+	let drawn = 0
+	const list = widget?.toDisplayList()
+	const count = (text: mupdf.Text): void => {
+		text.walk({
+			showGlyph: (_font, _matrix, glyph, unicode) => {
+				if (glyph < 0 || unicode === 0x20) return
+				if (glyph === 0) missing++
+				else drawn++
+			}
+		})
+	}
+
+	list?.run(new mupdf.Device({ fillText: text => count(text) }), mupdf.Matrix.identity)
+	list?.destroy()
+
+	return { missing, drawn }
 }
 
 function pngSignature(width = 90, height = 30): Uint8Array {
@@ -161,6 +183,97 @@ describe("form commands", () => {
 			expect(reset.pages).toEqual([0, 1])
 			expect((await widget(engine.client, "required")).value).toBe("")
 			expect((await engine.client.call("requiredFields", {})).count).toBe(1)
+		},
+		TIMEOUT
+	)
+
+	it.each(["approval-rsa.pdf", "certified-p2.pdf", "two-signatures.pdf"])(
+		"clears a signed form's fields and keeps its signatures: %s",
+		async name => {
+			const source = signedFixture(name)
+			const engine = startEngine(source)
+
+			await engine.open()
+
+			const before = (await pdfjsHints(source)) ?? []
+
+			await engine.client.call("dispatch", {
+				command: "forms.setField",
+				args: { page: 0, widget: (await widget(engine.client, "Name")).id, value: { kind: "text", text: "Jane" } }
+			})
+
+			const reset = await engine.client.call("dispatch", { command: "forms.reset", args: {} })
+
+			expect(reset.pages).toEqual([0])
+			expect((await widget(engine.client, "Name")).value).toBe("")
+
+			const bytes = await saved(engine.client, source.length)
+			const { signatures } = await verifyBytes(bytes)
+
+			expect(await pdfjsHints(bytes)).toEqual(before)
+			expect(signatures).toHaveLength(before.length)
+			expect(signatures.at(-1)?.changes).toEqual({ allowed: true, kinds: ["form"] })
+		},
+		TIMEOUT
+	)
+
+	it(
+		"changes nothing when a signature locks every field",
+		async () => {
+			const source = signedFixture("fieldmdp-locked-filled.pdf")
+			const engine = startEngine(source)
+
+			await engine.open()
+
+			const reset = await engine.client.call("dispatch", { command: "forms.reset", args: {} })
+
+			expect(reset.pages).toEqual([])
+			expect(reset.state.dirty).toBe(false)
+			expect((await widget(engine.client, "Name")).value).toBe("Mallory")
+			expect((await engine.client.call("requiredFields", {})).count).toBe(0)
+		},
+		TIMEOUT
+	)
+
+	it(
+		"draws text in scripts MuPDF has no face for, after undo and in the saved file",
+		async () => {
+			const source = fixture("acroform.pdf")
+			const engine = startEngine(source)
+
+			await engine.open()
+
+			const set = async (field: string, text: string) =>
+				engine.client.call("dispatch", {
+					command: "forms.setField",
+					args: { page: 0, widget: (await widget(engine.client, field)).id, value: { kind: "text", text } }
+				})
+			const texts = {
+				name: "สมชาย ใจดี",
+				notes: "प्रिया\nবাংলা",
+				zip: "דוד",
+				required: "Nguyễn Văn Đức",
+				city: "مرحبا"
+			}
+
+			for (const [field, text] of Object.entries(texts)) await set(field, text)
+
+			// The faces the undone steps embedded are embedded again.
+			for (let step = 0; step < 5; step++) await engine.client.call("undo", {})
+			for (const [field, text] of Object.entries(texts)) await set(field, text)
+
+			const reopened = new mupdf.PDFDocument(await saved(engine.client, source.length))
+			const page = reopened.loadPage(0)
+
+			for (const [field, text] of Object.entries(texts)) {
+				const found = page.getWidgets().find(entry => entry.getName() === field)
+
+				expect(found?.getValue()).toBe(text)
+				expect(glyphs(found)).toEqual({ missing: 0, drawn: expect.toSatisfy((count: number) => count > 2) })
+			}
+
+			page.destroy()
+			reopened.destroy()
 		},
 		TIMEOUT
 	)

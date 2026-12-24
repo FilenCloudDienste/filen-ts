@@ -40,7 +40,7 @@ export interface PdfEngineHost {
 	readonly yieldTask?: () => Promise<void>
 	// Tiles' display lists kept.
 	readonly maxDisplayLists?: number
-	// Where the read role's fallback faces come from (readFonts.ts); without it, text no embedded face covers shows as
+	// Where the read and edit roles' fallback faces come from (readFonts.ts); without it, text no embedded face covers shows as
 	// missing glyphs.
 	readonly readFonts?: ReadFontSource
 }
@@ -64,6 +64,8 @@ export interface OpenDocument {
 	// The form of the password that authenticated the document (as typed or SASLprep'd), which every other open of its
 	// bytes authenticates with; absent or undefined: none did. The edit role's follows its saves (edit.password).
 	readonly password?: string | undefined
+	// Undoes what the open installed in the module (the edit role's font hook, once the document is unlocked).
+	readonly release?: (() => void) | undefined
 }
 
 // A document the read role opened (formats.ts). Its renderer and generation change with each layout.

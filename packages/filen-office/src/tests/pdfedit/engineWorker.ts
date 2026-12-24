@@ -1,6 +1,7 @@
 // A PDF engine worker for the tests: servePdfEngine on a worker thread with the real MuPDF, reading its file
 // through the sync range bridge from the test's thread. Started with tsx (`--import tsx`), like the web's worker
 // entry but with Node's port and a plain-object "bitmap" (ImageBitmap does not exist here).
+import { readFileSync } from "node:fs"
 import { parentPort, workerData } from "node:worker_threads"
 import * as mupdf from "mupdf"
 import { servePdfEngine, type PdfEngineScope } from "../../dom/pdfedit/server"
@@ -40,6 +41,7 @@ const scope: PdfEngineScope = {
 		if (wrapped !== undefined) port.off("message", wrapped)
 	}
 }
+const FACES = new URL("../../../assets/fonts/", import.meta.url)
 const requests: Partial<PdfRequestTable> = {
 	verifySignatures: verifySignaturesRequest(nodeSubtle),
 	signatureHints: signatureHintsRequest,
@@ -60,5 +62,6 @@ servePdfEngine(mupdf, scope, {
 	readDeadlineMs: options.deadlineMs ?? 60_000,
 	now: () => performance.now(),
 	requests,
+	readFonts: { fetchSync: file => new Uint8Array(readFileSync(new URL(file, FACES))) },
 	toBitmap: (rgba, width, height) => Promise.resolve({ width, height, rgba, close: undefined } as unknown as PdfBitmapLike)
 })

@@ -3,7 +3,16 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import * as mupdf from "mupdf"
 import { FALLBACK_FAMILIES } from "../../core/pdfwrite/fonts/faces.generated"
 import type { MupdfModule } from "../../dom/pdfedit/protocol"
-import { hanFamily, readFontFamily, SCRIPT_FAMILY, type ReadFontSource } from "../../dom/pdfedit/readFonts"
+import {
+	editFontFamily,
+	hanFamily,
+	installEditFontHook,
+	readFontFamily,
+	SCRIPT_FAMILY,
+	type ReadFontSource
+} from "../../dom/pdfedit/readFonts"
+import { addFormField } from "../../dom/pdfedit/formDesign"
+import { setFieldValue } from "../../dom/pdfedit/fillSign"
 import { localEngine, stopLocalEngines } from "./localEngine"
 import { makeEpub } from "./readFixtures"
 
@@ -71,7 +80,7 @@ describe("the read role's fallback faces", () => {
 		expect(new Set(fetched).size).toBe(fetched.length)
 	})
 
-	it("is installed by the read role's open alone and removed on close", async () => {
+	it("is installed by an open that succeeds and removed on close", async () => {
 		const install = vi.fn(mupdf.installLoadFontFunction)
 		const module: MupdfModule = { ...mupdf, installLoadFontFunction: install }
 		const client = localEngine({ readFonts: nodeFonts([]) }, module)
@@ -84,5 +93,64 @@ describe("the read role's fallback faces", () => {
 
 		await client.call("close", {})
 		expect(install).toHaveBeenCalledTimes(2)
+	})
+})
+
+describe("the edit role's fallback faces", () => {
+	it("add Latin letters MuPDF's faces lack, and leave CJK text to MuPDF's own face", () => {
+		expect(editFontFamily("Latin")?.id).toBe("arimo")
+		expect(editFontFamily("Thai")?.id).toBe("noto-sans-thai")
+		expect(editFontFamily("undefined")).toBeNull()
+		for (const script of ["JP", "KR", "SC", "TC"]) expect(editFontFamily(script)).toBeNull()
+	})
+
+	it("asks for a face that failed once per edit, and again later", () => {
+		const errors: string[] = []
+		const fetched: string[] = []
+		let now = 1000
+		let offline = true
+		const release = installEditFontHook(
+			mupdf,
+			{
+				fetchSync: file => {
+					if (offline) throw new Error("offline")
+
+					return nodeFonts(fetched).fetchSync(file)
+				},
+				onError: file => errors.push(file)
+			},
+			() => now
+		)
+		const document = new mupdf.PDFDocument()
+
+		document.insertPage(-1, document.addPage([0, 0, 400, 100], 0, document.newDictionary(), ""))
+
+		const page = document.loadPage(0)
+		const widget = addFormField(document, page, { kind: "text", rect: [20, 10, 300, 32], name: null, group: null, tooltip: "" })
+		// The embedded faces a Lao text is drawn in.
+		const faces = (text: string): string => {
+			setFieldValue(document, page, 0, widget, { kind: "text", text })
+
+			const [drawn] = page.getWidgets()
+
+			return drawn?.getObject().get("AP", "N", "Resources", "Font").toString(true) ?? ""
+		}
+
+		const failed = faces("ສະບາຍດີ")
+
+		expect(errors).toEqual(["noto/noto-sans-lao/NotoSansLao-Regular.ttf.gz"])
+
+		offline = false
+		expect(faces("ລາວ")).toBe(failed)
+		expect(fetched).toEqual([])
+
+		now += 60_000
+		expect(faces("ສະບາຍດີ")).not.toBe(failed)
+		expect(fetched).toEqual(["noto/noto-sans-lao/NotoSansLao-Regular.ttf.gz"])
+		expect(errors).toHaveLength(1)
+
+		release()
+		page.destroy()
+		document.destroy()
 	})
 })

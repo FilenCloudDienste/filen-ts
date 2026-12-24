@@ -15,8 +15,8 @@ import { E2E_TRACE } from "@/e2e-hooks/trace"
 // sync range bridge the SDK worker fills (lib/media/syncRange.ts), served over @filen/office's PDF engine protocol.
 // Terminated with its document; a poisoned engine (a wasm trap, out of memory) is terminated at once. Edited and added
 // text, text boxes in embedded fonts and page marks are laid out here in the office PDF writer's faces, fetched from
-// the app's origin on first use; a book read in the read role takes its fallback faces (scripts no embedded face
-// covers) from the same files, fetched synchronously.
+// the app's origin on first use; a book read in the read role and the form fields of an edited PDF take their fallback
+// faces (scripts no embedded face covers) from the same files, fetched synchronously.
 servePdfEngine(mupdf, engineScope, {
 	toBitmap: (rgba, width, height) => createImageBitmap(new ImageData(rgba, width, height)),
 	readDeadlineMs: RANGE_READ_TIMEOUT_MS,

@@ -108,8 +108,9 @@ export const FORM_COMMANDS: PdfCommandTable<PdfFormCommands> = {
 		parse: parseNoArgs,
 		run: context => {
 			const pageOf = (pageObject: number): number | undefined => context.pageOf(pageObject)
-			const pages = resetForm(context.document, pageOf)
-			const calculated = recalculateForm(context.document, pageOf, name => fieldEditable(context.signatures, name))
+			const writable = (name: string): boolean => fieldEditable(context.signatures, name)
+			const pages = resetForm(context.document, pageOf, writable)
+			const calculated = recalculateForm(context.document, pageOf, writable)
 
 			return [...new Set([...pages, ...calculated])].sort((a, b) => a - b)
 		}

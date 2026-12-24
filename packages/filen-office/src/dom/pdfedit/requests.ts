@@ -16,6 +16,7 @@ import { TileRenderer } from "./render"
 import { SyncRangeReader, syncRangeStreamHandle } from "./stream"
 import { fileRevisions } from "./verifyRequest"
 import { drawTile, pageInfos } from "./pageOps"
+import { installEditFontHook } from "./readFonts"
 import { openReadDocument, READ_ONLY_REQUESTS } from "./readRequests"
 
 // The engine's request table: one entry per request. A handler gets the engine context and the request's arguments
@@ -123,6 +124,11 @@ function passwordCandidates(password: string): string[] {
 	return prepared === null || prepared === password ? [password] : [password, prepared]
 }
 
+// The faces for the text of form fields MuPDF has none for, from the edit session's start on.
+function editFonts({ mupdf, host }: PdfEngineContext): (() => void) | undefined {
+	return host.readFonts === undefined ? undefined : installEditFontHook(mupdf, host.readFonts, host.now)
+}
+
 function heap(context: PdfEngineContext): PdfHandled<{ readonly heapBytes: number }> {
 	return { value: { heapBytes: context.heapBytes() } }
 }
@@ -179,7 +185,8 @@ export const PDF_ENGINE_REQUESTS: PdfRequestTable = {
 			heap: null,
 			base: null,
 			memory,
-			password: edit === null ? accepted : edit.password
+			password: edit === null ? accepted : edit.password,
+			release: edit === null ? undefined : editFonts(context)
 		})
 
 		return { value: result }
@@ -202,7 +209,12 @@ export const PDF_ENGINE_REQUESTS: PdfRequestTable = {
 					)
 				: null
 
-		context.setCurrent({ ...current, edit, password: edit === null ? accepted : edit.password })
+		context.setCurrent({
+			...current,
+			edit,
+			password: edit === null ? accepted : edit.password,
+			release: edit === null ? undefined : editFonts(context)
+		})
 
 		return { value: result }
 	},
@@ -223,6 +235,7 @@ export const PDF_ENGINE_REQUESTS: PdfRequestTable = {
 
 		if (current !== null) {
 			context.setCurrent(null)
+			current.release?.()
 			current.edit?.close()
 			current.renderer.destroy()
 			current.document.destroy()

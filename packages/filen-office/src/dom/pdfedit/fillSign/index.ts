@@ -12,7 +12,7 @@ export {
 	type PdfFieldValue,
 	type PdfFormField
 } from "./fields"
-export { recalculateForm, reformatForm } from "./formScripts"
+export { recalculateForm } from "./formScripts"
 export { hasFormScripts, pdfFormScripts, pdfXfaKind, removeXfa, type PdfFormScripts, type PdfXfaKind } from "./forms"
 export {
 	addFillMark,

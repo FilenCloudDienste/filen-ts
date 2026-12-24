@@ -326,6 +326,74 @@ describe("form fields", () => {
 	})
 })
 
+describe("required fields and resets around signatures", () => {
+	// The object of a field that is its own widget.
+	function object(document: mupdf.PDFDocument, name: string): mupdf.PDFObject {
+		const found = collectFields(document).fields.find(item => item.name === name)
+
+		if (found === undefined) throw new Error(`no field ${name}`)
+
+		return found.ref
+	}
+
+	const names = (missing: readonly PdfFormField[]): string[] => missing.map(item => item.name)
+	const FF_REQUIRED = 1 << 1
+
+	it("lists no field that is hidden, signed or locked as missing", () => {
+		const document = load("acroform.pdf")
+		const signature = object(document, "signature")
+		const zip = object(document, "zip")
+
+		signature.put("Ff", FF_REQUIRED)
+		zip.put("Ff", FF_REQUIRED)
+		expect(names(missingRequiredFields(document))).toEqual(["zip", "required", "signature"])
+		expect(names(missingRequiredFields(document, undefined, name => name !== "required"))).toEqual(["zip", "signature"])
+
+		for (const flag of [1 << 1, 1 << 5]) {
+			zip.put("F", flag)
+			expect(names(missingRequiredFields(document))).toEqual(["required", "signature"])
+		}
+
+		signature.put("V", document.addObject({ Type: "Sig" }))
+		expect(names(missingRequiredFields(document))).toEqual(["required"])
+	})
+
+	it("still lists a field with a hidden and a shown widget", () => {
+		const document = load("acroform.pdf")
+		const choice = collectFields(document).fields.find(item => item.name === "choice")
+
+		choice?.ref.put("Ff", (1 << 15) | FF_REQUIRED)
+		choice?.widgets[0]?.put("F", 1 << 1)
+		expect(missingRequiredFields(document).map(item => [item.name, item.page])).toEqual([
+			["required", 0],
+			["choice", 1]
+		])
+	})
+
+	it("clears only unlocked fields of a signed form, and draws only those", () => {
+		const document = load("acroform.pdf")
+
+		set(document, "name", { kind: "text", text: "Jane" })
+		set(document, "zip", { kind: "text", text: "12345" })
+		object(document, "signature").put("V", document.addObject({ Type: "Sig" }))
+
+		const drawing = (name: string): string => object(document, name).get("AP", "N").readStream().asString()
+		const locked = drawing("zip")
+
+		expect(resetForm(document, undefined, name => name !== "zip")).toEqual([0, 1])
+		expect(field(document, "name").value).toBe("")
+		expect(drawing("name")).not.toContain("Jane")
+		expect(field(document, "zip").value).toBe("12345")
+		expect(drawing("zip")).toBe(locked)
+		expect(object(document, "signature").get("V").isDictionary()).toBe(true)
+
+		// Nothing that may be cleared.
+		set(document, "name", { kind: "text", text: "Jane" })
+		expect(resetForm(document, undefined, () => false)).toEqual([])
+		expect(field(document, "name").value).toBe("Jane")
+	})
+})
+
 describe("XFA and scripts", () => {
 	it("tells hybrid from XFA-only forms", () => {
 		expect(pdfXfaKind(load("acroform.pdf"))).toBe("none")

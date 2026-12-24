@@ -1,3 +1,4 @@
+import { fieldEditable } from "../../core/pdfedit/signaturePolicy"
 import { PdfEngineRefusal } from "./context"
 import { missingRequiredFields } from "./fillSign"
 import type { PdfRequestHandler } from "./requests"
@@ -11,7 +12,11 @@ export const FORM_REQUESTS: { readonly requiredFields: PdfRequestHandler<"requir
 
 		if (edit === null) throw new PdfEngineRefusal("badRequest", "the document is not open for editing")
 
-		const missing = missingRequiredFields(document, pageObject => edit.pageOf(document, pageObject))
+		const missing = missingRequiredFields(
+			document,
+			pageObject => edit.pageOf(document, pageObject),
+			name => fieldEditable(edit.signatures, name)
+		)
 		const first = missing[0]
 
 		return { value: { count: missing.length, first: first === undefined ? null : { page: first.page, widget: first.widget } } }

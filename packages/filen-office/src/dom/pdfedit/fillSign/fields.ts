@@ -1,7 +1,19 @@
 import type { PDFDocument, PDFObject, PDFPage, PDFWidget } from "mupdf"
 import type { PdfPageRect } from "../../../core/pdfedit/visualSignature"
-import { deref, lazyPages, MAX_FIELD_DEPTH, MAX_FIELDS, ref } from "../fields"
-import { committedText, FormPages, redrawField, reformatForm, showTextValue } from "./formScripts"
+import { collectFields, deref, fieldType, lazyPages, MAX_FIELD_DEPTH, MAX_FIELDS, ref, type FieldRecord } from "../fields"
+import {
+	committedText,
+	drawShown,
+	dropWidgetValues,
+	fieldDrawing,
+	FormPages,
+	FormScripts,
+	redrawField,
+	showsOther,
+	showTextValue,
+	whileShown,
+	type FieldDrawing
+} from "./formScripts"
 
 // AcroForm fields of an open MuPDF document: what a field overlay shows (kind, value, flags, options, the /TU
 // label) and the value setters a form edit applies. Each setter changes one field and regenerates the appearance
@@ -209,7 +221,7 @@ export function siblingWidgets(widget: PDFObject): number[] {
 	return numbers
 }
 
-function selectedValues(widget: PDFWidget): string[] {
+export function selectedValues(widget: PDFWidget): string[] {
 	const value = deref(deref(fieldOf(widget.getObject())).getInheritable("V"))
 
 	if (value.isArray()) {
@@ -229,7 +241,7 @@ function selectedValues(widget: PDFWidget): string[] {
 	return single === null || single === "" ? [] : [single]
 }
 
-function optionsOf(widget: PDFWidget): PdfFieldOption[] {
+export function optionsOf(widget: PDFWidget): PdfFieldOption[] {
 	const values = widget.getOptions(true)
 	const labels = widget.getOptions(false)
 
@@ -457,6 +469,8 @@ export function setFieldValue(
 		}
 	}
 
+	if (value.kind === "choice" || value.kind === "text") dropWidgetValues(document, fieldOf(widget.getObject()))
+
 	return refreshField(document, page, pageIndex0, widget, resolverOf(document, pageOf))
 }
 
@@ -502,71 +516,128 @@ function widgetPages(document: PDFDocument, pageOf: PdfPageResolver): Map<number
 	return byPage
 }
 
-// Clear form: every field back to its default value (/DV, else empty), appearances regenerated (a default value in its
-// format action's text). Returns the pages touched.
-export function resetForm(document: PDFDocument, pageOf?: PdfPageResolver): number[] {
-	// No field list: every field (an empty list resets nothing).
-	document.resetForm(document.newNull(), true)
+// Whether a signature field is signed: its value, inheritable, is the signature dictionary.
+function isSigned(field: PDFObject): boolean {
+	const dict = deref(field)
 
-	const resolve = resolverOf(document, pageOf)
-	const byPage = widgetPages(document, resolve)
+	return fieldType(dict) === "Sig" && deref(dict.getInheritable("V")).isDictionary()
+}
+
+// Calls `visit` with every widget of the document's fields, by page. One page is open at a time: MuPDF looks at every
+// open page on each update.
+function eachWidget(document: PDFDocument, pageOf: PdfPageResolver, visit: (widget: PDFWidget, page: number) => void): void {
+	const visitPages = (byPage: ReadonlyMap<number, ReadonlySet<number>>): number[] => {
+		const missed: number[] = []
+
+		for (const [index, widgets] of byPage) {
+			const page = document.loadPage(index)
+			const left = new Set(widgets)
+
+			try {
+				for (const widget of page.getWidgets()) if (left.delete(widget.getObject().asIndirect())) visit(widget, index)
+			} finally {
+				page.destroy()
+			}
+
+			missed.push(...left)
+		}
+
+		return missed
+	}
+	const missed = visitPages(widgetPages(document, pageOf))
+
+	if (missed.length === 0) return
+
+	// Widgets their /P puts on a page that does not list them.
+	const annotPages = lazyAnnotPages(document)()
+	const listed = new Map<number, Set<number>>()
+
+	for (const number of missed) {
+		const page = annotPages.get(number)
+
+		if (page !== undefined) listed.set(page, (listed.get(page) ?? new Set<number>()).add(number))
+	}
+
+	visitPages(listed)
+}
+
+// Draws the widgets of `fields` from their values, where changed or where they show something else. Returns the pages
+// drawn.
+function drawFields(document: PDFDocument, pageOf: PdfPageResolver, fields: readonly FieldRecord[]): number[] {
+	const scripts = new FormScripts()
+	const byWidget = new Map<number, FieldDrawing | null>()
+	const drawings: FieldDrawing[] = []
 	const touched = new Set<number>()
-	const missed: number[] = []
 
-	for (const [index, widgets] of byPage) {
-		const page = document.loadPage(index)
-		const left = new Set(widgets)
+	for (const { ref: field } of fields) {
+		const drawing = fieldDrawing(field, scripts)
 
-		try {
-			for (const widget of page.getWidgets()) {
-				if (left.delete(widget.getObject().asIndirect())) widget.update()
-			}
-		} finally {
-			page.destroy()
-		}
+		for (const widget of siblingWidgets(field)) byWidget.set(widget, drawing)
 
-		if (left.size < widgets.size) touched.add(index)
-
-		missed.push(...left)
+		if (drawing !== null) drawings.push(drawing)
 	}
 
-	// A widget its /P puts on a page that does not list it.
-	if (missed.length > 0) {
-		const pages = new FormPages(document, resolve)
+	whileShown(document, drawings, showsOther, () => {
+		eachWidget(document, pageOf, (widget, index) => {
+			const drawing = byWidget.get(widget.getObject().asIndirect())
 
-		try {
-			for (const number of missed) {
-				const found = pages.widget(number)
+			if (drawing === undefined) return
 
-				if (found === null) continue
-
-				found.widget.update()
-				touched.add(found.index)
-			}
-		} finally {
-			pages.close()
-		}
-	}
-
-	for (const index of reformatForm(document, resolve)) touched.add(index)
+			drawShown(document, widget, drawing)
+			touched.add(index)
+		})
+	})
 
 	return [...touched].sort((a, b) => a - b)
 }
 
+// Clear form: every field back to its default value (/DV, else empty), appearances regenerated (a default value in its
+// format action's text). Signature fields and the fields `writable` refuses (a signature locks them) stay as they are,
+// in a document that has a signed or a locked one. Returns the pages touched.
+export function resetForm(
+	document: PDFDocument,
+	pageOf?: PdfPageResolver,
+	writable: (fieldName: string) => boolean = () => true
+): number[] {
+	const all = collectFields(document).fields
+	const guarded = all.some(field => isSigned(field.ref) || !writable(field.name))
+	const fields = all.filter(field => fieldType(field.dict) !== "Sig" && writable(field.name))
+
+	if (guarded) {
+		const listed = document.newArray()
+
+		for (const field of fields) listed.push(field.ref)
+
+		if (listed.length === 0) return []
+
+		document.resetForm(listed, false)
+	}
+	// No field list: every field (an empty list resets nothing).
+	else document.resetForm(document.newNull(), true)
+
+	return drawFields(document, resolverOf(document, pageOf), fields)
+}
+
 // Required fields without a value, for the warning on save (never a refusal). Fields that cannot be filled here
-// (read-only, password) are left out.
-export function missingRequiredFields(document: PDFDocument, pageOf?: PdfPageResolver): PdfFormField[] {
+// (read-only, password, not drawn, signed, or refused by `writable`: a signature locks them) are left out.
+export function missingRequiredFields(
+	document: PDFDocument,
+	pageOf?: PdfPageResolver,
+	writable: (fieldName: string) => boolean = () => true
+): PdfFormField[] {
 	const missing: PdfFormField[] = []
 
 	for (const [index] of [...widgetPages(document, resolverOf(document, pageOf))].sort((a, b) => a[0] - b[0])) {
 		const page = document.loadPage(index)
 
 		try {
-			for (const field of readPageFields(page, index)) {
+			for (const widget of page.getWidgets()) {
+				const field = describeWidget(widget, index)
 				const empty = field.kind === "checkbox" || field.kind === "radio" ? field.value === "Off" : field.value === ""
 
-				if (field.required && empty && !field.readOnly && !field.password && missing.every(other => other.name !== field.name))
-					missing.push(field)
+				if (!field.required || !empty || field.readOnly || field.password || field.hidden) continue
+				if (isSigned(fieldOf(widget.getObject())) || !writable(field.name)) continue
+				if (missing.every(other => other.name !== field.name)) missing.push(field)
 			}
 		} finally {
 			page.destroy()

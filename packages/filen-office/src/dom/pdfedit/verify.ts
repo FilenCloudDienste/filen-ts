@@ -61,7 +61,8 @@ export interface VerifyPdfSignaturesOptions extends PdfCryptoDeps {
 
 const MAX_CHANGED_OBJECTS = 100_000
 const TRAILING_CHECK_BYTES = 64 * 1024
-const FORM_KEYS = new Set(["V", "AS", "AP", "M"])
+// /I: the indices of a choice field's chosen options, written with its /V.
+const FORM_KEYS = new Set(["V", "I", "AS", "AP", "M"])
 const ACROFORM_FORM_KEYS = new Set(["NeedAppearances", "DR", "DA"])
 // How often a walk over every object of a revision looks at the abort signal.
 const ABORT_CHECK_OBJECTS = 4096
