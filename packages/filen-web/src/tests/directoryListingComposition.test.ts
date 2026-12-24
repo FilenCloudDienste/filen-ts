@@ -24,9 +24,11 @@ const {
 	useDriveDirectorySizes,
 	EmptyState,
 	useDirectoryRoute,
-	dialogHostParams
+	dialogHostParams,
+	uploadFileSet
 } = vi.hoisted(() => ({
 	navigate: vi.fn(),
+	uploadFileSet: vi.fn(),
 	// What the My Drive route names; null (nothing to report) unless a test sets it.
 	useDirectoryRoute: vi.fn<(...args: unknown[]) => unknown>(() => null),
 	useDriveDirectorySizes: vi.fn(),
@@ -151,6 +153,14 @@ vi.mock("@/features/drive/components/uploadMenu", () => ({
 			props.render,
 			createElement("button", { "data-testid": "background-menu-open", onClick: props.onOpen })
 		)
+}))
+vi.mock("@/features/drive/lib/uploadDrop", async importOriginal => ({
+	...(await importOriginal<typeof import("@/features/drive/lib/uploadDrop")>()),
+	uploadFileSet
+}))
+vi.mock("@/features/drive/components/listingDropSurface", () => ({
+	ListingDropSurface: (props: { disabled: boolean; children: ReactNode }) =>
+		createElement("div", { "data-testid": "drop-surface", "data-disabled": String(props.disabled) }, props.children)
 }))
 vi.mock("@/features/drive/components/uploadDropzone", () => ({
 	UploadDropzone: (props: { disabled?: boolean; children: ReactNode }) =>
@@ -418,6 +428,106 @@ describe("DirectoryListing — route check (My Drive)", () => {
 
 		expect(renderedNames()).toEqual([])
 		expect(writeSurfaceStates()).toMatchObject({ newMenu: "true", dropzone: "true" })
+	})
+
+	// Its rows may still be cached, from before it went to the trash.
+	it("takes no pasted file and no dragged item for a directory that is not known to be there", () => {
+		const pasteFile = () => {
+			const file = new globalThis.File(["x"], "pasted.txt")
+
+			fireEvent.paste(document.body, {
+				clipboardData: { files: [file], items: [{ kind: "file", getAsFile: () => file, webkitGetAsEntry: () => null }] }
+			})
+		}
+		const items = [narrowItem(mockDir("Documents"))]
+
+		for (const verdict of [
+			{ kind: "trashed", dir: mockDir("a") },
+			{ kind: "missing" },
+			{ kind: "moved", path: [testUuid("b")] },
+			undefined
+		]) {
+			useDirectoryRoute.mockReturnValue(verdict)
+			renderListing({ splat, items })
+			pasteFile()
+
+			expect(uploadFileSet).not.toHaveBeenCalled()
+			expect(screen.getByTestId("drop-surface").getAttribute("data-disabled")).toBe("true")
+
+			cleanup()
+		}
+
+		useDirectoryRoute.mockReturnValue(null)
+		renderListing({ splat, items })
+		pasteFile()
+
+		expect(uploadFileSet).toHaveBeenCalledExactlyOnceWith([expect.any(globalThis.File)], expect.anything(), testUuid("b"))
+		expect(screen.getByTestId("drop-surface").getAttribute("data-disabled")).toBe("false")
+	})
+
+	it("selects none of the cached rows it does not show, and drops what was selected before", () => {
+		const documents = narrowItem(mockDir("Documents"))
+		const press = (id: string) => {
+			const handler = useAction.mock.calls.findLast(call => call[0] === id)?.[1] as
+				| ((event: { preventDefault: () => void }) => void)
+				| undefined
+
+			act(() => {
+				handler?.({ preventDefault: vi.fn() })
+			})
+		}
+		const cases: [DriveVariant, unknown][] = [
+			["drive", { kind: "trashed", dir: mockDir("a") }],
+			["drive", undefined],
+			["sharedOut", { kind: "unshared" }]
+		]
+
+		for (const [variant, verdict] of cases) {
+			useDirectoryRoute.mockReturnValue(null)
+
+			const { select, refresh } = renderListing({ variant, splat, items: [documents] })
+
+			select([documents])
+			expect(screen.getByTestId("bulk-bar").textContent).toBe("Documents")
+
+			useDirectoryRoute.mockReturnValue(verdict)
+			refresh()
+
+			expect(useDriveStore.getState().selectedItems).toEqual([])
+
+			for (const id of ["drive.selectAll", "drive.invertSelection"]) {
+				press(id)
+
+				expect(useDriveStore.getState().selectedItems).toEqual([])
+				expect(screen.queryByTestId("bulk-bar")).toBeNull()
+			}
+
+			press("drive.trash")
+			expect(handleDialogAction).not.toHaveBeenCalled()
+
+			cleanup()
+		}
+	})
+
+	// Search results show in place of the page's own state.
+	it("keeps search hits selectable there, and drops them once the search ends", () => {
+		const hit = narrowItem(mockDir("Hit"))
+
+		useDirectoryRoute.mockReturnValue({ kind: "trashed", dir: mockDir("a") })
+		searchState.current = { ...searchState.current, active: true, results: [hit], total: 1n, status: "settled" }
+
+		const { select, refresh } = renderListing({ splat, items: [narrowItem(mockDir("Documents"))] })
+
+		select([hit])
+
+		expect(renderedNames()).toEqual(["Hit"])
+		expect(screen.getByTestId("bulk-bar").textContent).toBe("Hit")
+
+		searchState.current = { ...searchState.current, active: false, results: [], total: 0n, status: "idle" }
+		refresh()
+
+		expect(useDriveStore.getState().selectedItems).toEqual([])
+		expect(screen.queryByTestId("bulk-bar")).toBeNull()
 	})
 
 	it("asks the server again once it refused the listing as not found, even under rows still on screen", () => {

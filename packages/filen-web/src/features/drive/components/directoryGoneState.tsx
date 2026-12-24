@@ -1,3 +1,4 @@
+import { useState } from "react"
 import { useTranslation } from "react-i18next"
 import { FolderXIcon, Trash2Icon, UserXIcon } from "lucide-react"
 import { driveItemName } from "@filen/shared"
@@ -6,8 +7,9 @@ import { Button } from "@/components/ui/button"
 import { restoreItems } from "@/features/drive/lib/actions"
 import { DRIVE_RESTORE, driveActivity } from "@/features/drive/lib/activity"
 import { invalidateDirectoryRoutes, type DirectoryRouteVerdict } from "@/features/drive/hooks/useDirectoryRoute"
-import { narrowItem } from "@/features/drive/lib/item"
+import { narrowItem, type DriveItem } from "@/features/drive/lib/item"
 import { driveListingQueryKey } from "@/features/drive/queries/drive"
+import type { BulkOutcome, BulkProgress } from "@/lib/actions/bulk"
 import { runBulkActivity } from "@/lib/activity/activity"
 import { useIsOnline } from "@/lib/useIsOnline"
 import { queryClient } from "@/queries/client"
@@ -38,6 +40,9 @@ export function DirectoryGoneState({
 }) {
 	const { t } = useTranslation(["drive", "common"])
 	const isOnline = useIsOnline()
+	// The trashed directory a restore was started for, until it failed or the route check was read again after it. By uuid,
+	// as the next verdict may name another directory.
+	const [restoringUuid, setRestoringUuid] = useState<string | null>(null)
 	const section = t(
 		variant === "drive" ? "drive:driveMyDrive" : variant === "sharedIn" ? "common:driveSharedIn" : "common:driveSharedOut"
 	)
@@ -96,24 +101,38 @@ export function DirectoryGoneState({
 	}
 
 	const trashed = narrowItem(state.dir)
-	const itself = trashed.data.uuid === uuid
+	const trashedUuid = trashed.data.uuid
+	const itself = trashedUuid === uuid
+
+	function endRestoring(): void {
+		setRestoringUuid(current => (current === trashedUuid ? null : current))
+	}
+
+	// Set by the run, not the click, so the toast's Try again is covered too.
+	function runRestore(items: DriveItem[], onSettled: BulkProgress): Promise<BulkOutcome<DriveItem>> {
+		setRestoringUuid(trashedUuid)
+
+		return restoreItems(items, onSettled)
+	}
 
 	function restore(): void {
 		void runBulkActivity(
-			driveActivity([trashed], DRIVE_RESTORE, restoreItems, {
+			driveActivity([trashed], DRIVE_RESTORE, runRestore, {
 				onDone: outcome => {
 					if (outcome.succeeded.length === 0) {
+						endRestoring()
+
 						return
 					}
 
-					invalidateDirectoryRoutes()
+					void invalidateDirectoryRoutes().then(endRestoring)
 
 					// The restored directory's own record is current at once; the server takes its contents out of the trash a
 					// moment later. So a directory restored itself lists here again, and one restored above this opens there.
 					if (itself) {
 						void queryClient.invalidateQueries({ queryKey: driveListingQueryKey({ variant, uuid }) })
 					} else {
-						onOpenDirectory(trashed.data.uuid)
+						onOpenDirectory(trashedUuid)
 					}
 				}
 			})
@@ -130,7 +149,7 @@ export function DirectoryGoneState({
 		>
 			<div className="flex flex-wrap justify-center gap-2">
 				<Button
-					disabled={!isOnline}
+					disabled={!isOnline || restoringUuid === trashedUuid}
 					title={isOnline ? undefined : t("common:offlineActionDisabled")}
 					onClick={restore}
 				>

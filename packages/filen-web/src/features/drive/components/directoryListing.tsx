@@ -297,6 +297,10 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 				? { kind: "unavailable" }
 				: null
 	const routeHeld = route === undefined || route?.kind === "moved"
+	// The listing's rows, none while the page shows the route's own state instead: a cached listing may still hold some,
+	// which nothing (the selection, its keys, a paste or a drop) may act on unseen.
+	const unlisted = routeHeld || gone !== null
+	const listedData = unlisted ? undefined : listingQuery.data
 	const sortPrefsQuery = useSortPreferencesQuery()
 	const viewModePrefsQuery = useViewModePreferencesQuery()
 	const hiddenPrefQuery = useHideHiddenItemsPreferenceQuery()
@@ -304,14 +308,14 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 	// Rows on screen, whether from a successful fetch or kept through a failed background refetch (which
 	// leaves status "error" with its data, and the listing keeps rendering it). A still-loading or
 	// never-loaded listing has none.
-	const listingReady = listingQuery.data !== undefined
+	const listingReady = listedData !== undefined
 	// New directory / upload make sense in the navigable "drive" variant AND inside an owned nested
 	// sharedOut directory (canWriteVariant) — recents/favorites/trash/links/sharedIn/the sharedOut ROOT
 	// have no directory to write into, and a still-loading listing has no confirmed uuid to target yet.
 	// Shared by NewMenu and UploadDropzone below (both write into the same
 	// `uuid`). Offline folds in here too: both write to the SDK, which has nothing to reach while
 	// offline.
-	const writeDisabled = !canWriteVariant(variant, uuid) || !listingReady || !isOnline || routeHeld || gone !== null
+	const writeDisabled = !canWriteVariant(variant, uuid) || !listingReady || !isOnline
 	const windowBarSlot = useWindowBarSlot()
 	// Gates the underlying contacts/blocked fetch itself (see useBlockedUsers.ts) — only sharedIn
 	// filters by it, so the other 5 variants skip the getContacts/getBlockedContacts worker round trip
@@ -340,11 +344,8 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 	// marquee selection change, and the compiler cannot memoize them itself (each one's mutable range spans the hooks
 	// that follow it), so it would re-filter and re-sort the listing on every one of those renders.
 	const visibleItems = useMemo(
-		() =>
-			variant === "sharedIn"
-				? filterSharedInByBlocked(listingQuery.data ?? EMPTY_LISTING, blocked)
-				: (listingQuery.data ?? EMPTY_LISTING),
-		[variant, listingQuery.data, blocked]
+		() => (variant === "sharedIn" ? filterSharedInByBlocked(listedData ?? EMPTY_LISTING, blocked) : (listedData ?? EMPTY_LISTING)),
+		[variant, listedData, blocked]
 	)
 	// Subtree search rooted at the CURRENT directory (uuid), gated to the "drive" variant — recents/
 	// favorites/trash/shared have no navigable subtree of their own for it to search. While active,
@@ -499,23 +500,30 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 
 	// A pending row coming or going while the rows are scrolled away moves every item under the reader's
 	// eye; scrolling by the same amount keeps them where they were. At the top, the new row shows instead.
-	// Keyed by directory: moving to another one restores its own scroll position instead.
-	const anchoredPending = useRef({ parentUuid: pendingParentUuid, height: pendingHeight })
+	// Another directory opens at its top: a cached one renders into the same scroller, which keeps the last one's offset.
+	// Keyed by the listing, as `pendingParentUuid` stays undefined between read-only directories and changes with a search.
+	// A reveal scrolls to its row afterwards, in a passive effect (useDriveListboxNav).
+	const anchoredPending = useRef({ listingKey, parentUuid: pendingParentUuid, height: pendingHeight })
 
 	useLayoutEffect(() => {
 		const previous = anchoredPending.current
 
-		anchoredPending.current = { parentUuid: pendingParentUuid, height: pendingHeight }
+		anchoredPending.current = { listingKey, parentUuid: pendingParentUuid, height: pendingHeight }
 
-		if (
-			scrollElement !== null &&
-			previous.parentUuid === pendingParentUuid &&
-			scrollElement.scrollTop > 0 &&
-			scrollElement.scrollTop >= previous.height
-		) {
+		if (scrollElement === null) {
+			return
+		}
+
+		if (previous.listingKey !== listingKey) {
+			scrollElement.scrollTo({ top: 0, behavior: "instant" })
+
+			return
+		}
+
+		if (previous.parentUuid === pendingParentUuid && scrollElement.scrollTop > 0 && scrollElement.scrollTop >= previous.height) {
 			scrollElement.scrollBy({ top: pendingHeight - previous.height, behavior: "instant" })
 		}
-	}, [pendingHeight, pendingParentUuid, scrollElement])
+	}, [listingKey, pendingHeight, pendingParentUuid, scrollElement])
 
 	// Where a slideshow opened from here takes its subdirectories from (the listing's own hide rules).
 	const listingSearchActive = search.active || localSearchActive
@@ -657,17 +665,22 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 	// The same outside a search: a selected row that left the listing (restored, moved, archived or emptied elsewhere, or
 	// dropped by a refetch) leaves the selection, whose actions run by uuid wherever the item is by then. Against the
 	// loaded rows, not the displayed ones: the local filter deselects nothing.
-	const loadedItems = listingQuery.data
-
 	useEffect(() => {
-		if (search.active || loadedItems === undefined || useDriveStore.getState().selectedItems.length === 0) {
+		if (search.active || listedData === undefined || useDriveStore.getState().selectedItems.length === 0) {
 			return
 		}
 
-		const live = new Set(loadedItems.map(driveRowKey))
+		const live = new Set(listedData.map(driveRowKey))
 
 		useDriveStore.getState().pruneSelection(item => live.has(driveRowKey(item)))
-	}, [search.active, loadedItems])
+	}, [search.active, listedData])
+
+	// The page showing the route's own state in place of the rows takes their selection with it; search hits show over it.
+	useEffect(() => {
+		if (unlisted && !search.active) {
+			useDriveStore.getState().clearSelectedItems()
+		}
+	}, [unlisted, search.active])
 
 	// Hidden-selection purge: a row the display filter removed must not stay selected, or the floating
 	// bulk bar keeps offering Trash/Move/Delete over rows the user can neither see nor verify (its
@@ -1069,7 +1082,7 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 		variant,
 		uuid,
 		ancestry: pathUuids,
-		listing: listingQuery.data,
+		listing: listedData,
 		selectedItems: reconciledSelectedItems,
 		isOnline
 	})
@@ -1231,6 +1244,8 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 		)
 	}
 
+	// What the selection bar and the details panel need: search hits show whatever the listing's own state is.
+	const rowsShown = listingReady || search.active
 	const isSearchTruncated = search.active && search.total > BigInt(resolvedCount)
 	const searchFooterVisible = search.active && (search.status === "background" || isSearchTruncated)
 	// Every row that exists here was removed by the display filter: AllHiddenMessage takes the place of the
@@ -1677,7 +1692,7 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 					</div>
 					{/* Floating selection bar, centred on the whole window (the shell's bar slot), replacing nothing in
 					    the toolbar. The slot sits in the row's drag region, so the bar opts out of it. */}
-					{listingReady && selectedItems.length > 0 && windowBarSlot !== null
+					{rowsShown && selectedItems.length > 0 && windowBarSlot !== null
 						? createPortal(
 								<div className="max-w-full app-region-no-drag">
 									<BulkActionBar
@@ -1705,7 +1720,7 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 				</ListingDropSurface>
 			</UploadDropzone>
 			{destination.host}
-			{listingReady ? (
+			{rowsShown ? (
 				<DriveDetailsHost
 					items={reconciledSelectedItems}
 					variant={variant}
