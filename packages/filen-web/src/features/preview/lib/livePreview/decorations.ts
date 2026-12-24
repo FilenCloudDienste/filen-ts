@@ -13,6 +13,7 @@ import {
 	type TableAlign,
 	type TableModel
 } from "@/features/preview/lib/livePreview/widgets"
+import { linkDefinitions, linkTarget } from "@/features/preview/lib/livePreview/references"
 
 // The live preview's decorations for one stretch of the document (the viewport and a margin, livePreview.ts), read
 // from the markdown syntax tree: the text keeps its source, styled in place, its syntax marks hidden (or drawn as a
@@ -90,12 +91,24 @@ function linkMark(config: LivePreviewConfig): Decoration {
 const OPAQUE = new Set(["HTMLBlock", "HTMLTag", "Comment", "CommentBlock", "ProcessingInstructionBlock", "ProcessingInstruction"])
 
 // Marks a table cell's text drops (the Read view shows none of them).
-const CELL_MARKS = new Set(["EmphasisMark", "StrikethroughMark", "SubscriptMark", "CodeMark", "LinkMark", "URL", "LinkTitle", "LinkLabel"])
+const CELL_MARKS = new Set(["EmphasisMark", "StrikethroughMark", "SubscriptMark"])
 
-const PLAIN: InlineRun = { text: "", strong: false, em: false, strike: false, code: false, link: false }
+const PLAIN: InlineRun = { text: "", strong: false, em: false, strike: false, code: false, footnote: false, math: false, link: null }
 
 // Inline math as GitHub reads it (remarkGuardedMath): the formula hugs its dollar signs and no digit follows.
 const INLINE_MATH = /(?<![\\$])(\$\$?)(?![\s$])((?:[^$\\\n]|\\.)+?)(?<!\s)\1(?![\d$])/g
+
+interface Formula {
+	readonly from: number
+	readonly to: number
+	readonly source: string
+}
+
+// Code in a table cell shows its \| as a pipe, though a backslash otherwise stays in code. A formula keeps it: \| is
+// LaTeX's norm bar, and the Read view leaves it.
+function unescapePipes(text: string): string {
+	return text.replaceAll("\\|", "|")
+}
 
 class Builder {
 	readonly ranges: Range<Decoration>[] = []
@@ -168,6 +181,15 @@ class Builder {
 		this.blocks.push({ from, to })
 	}
 
+	// The quote marks within a node whose insides the preview leaves alone otherwise.
+	quoteMarks(node: SyntaxNode): void {
+		for (let child = node.childAfter(this.from); child !== null && child.from < this.to; child = child.nextSibling) {
+			if (child.name === "QuoteMark") {
+				this.quoteMark(child)
+			}
+		}
+	}
+
 	// The node's marks (by name), hidden.
 	hideMarks(node: SyntaxNode, name: string): void {
 		for (const mark of node.getChildren(name)) {
@@ -183,6 +205,8 @@ class Builder {
 		const name = node.name
 
 		if (OPAQUE.has(name)) {
+			this.quoteMarks(node)
+
 			return false
 		}
 
@@ -224,9 +248,7 @@ class Builder {
 
 				return true
 			case "Image":
-				this.image(node)
-
-				return false
+				return this.image(node)
 			case "Autolink":
 				this.autolink(node)
 
@@ -261,6 +283,10 @@ class Builder {
 				this.listMark(node)
 
 				return false
+			case "Task":
+				this.inlineMath(node.from, node.to)
+
+				return true
 			case "TaskMarker":
 				this.taskMarker(node)
 
@@ -271,6 +297,7 @@ class Builder {
 				return false
 			case "CodeBlock":
 				this.lines(node.from, node.to, "cm-lp-codeblock")
+				this.quoteMarks(node)
 
 				return false
 			case "Table":
@@ -290,6 +317,7 @@ class Builder {
 
 	heading(node: SyntaxNode, level: number): void {
 		this.line(node.from, `cm-lp-heading cm-lp-h${String(level)}`)
+		this.inlineMath(node.from, node.to)
 
 		if (this.touchesLine(node.from)) {
 			return
@@ -324,6 +352,7 @@ class Builder {
 		const textEnd = mark === null ? node.to : mark.from - 1
 
 		this.lines(node.from, Math.max(node.from, textEnd), `cm-lp-heading cm-lp-h${String(level)}`)
+		this.inlineMath(node.from, Math.max(node.from, textEnd))
 
 		if (mark !== null) {
 			this.line(mark.from, "cm-lp-setext-mark")
@@ -352,11 +381,16 @@ class Builder {
 		}
 
 		this.add(MARKS.code, open.to, close.from)
+		this.quoteMarks(node)
 
 		if (!this.touches(node.from, node.to)) {
 			this.hide(open.from, open.to)
 			this.hide(close.from, close.to)
 		}
+	}
+
+	isFootnote(node: SyntaxNode): boolean {
+		return this.state.sliceDoc(node.from, node.from + 2) === "[^"
 	}
 
 	link(node: SyntaxNode): void {
@@ -368,7 +402,12 @@ class Builder {
 			return
 		}
 
-		const footnote = this.state.sliceDoc(open.from, open.to + 1) === "[^"
+		const footnote = this.isFootnote(node)
+
+		// A label nothing defines is prose in brackets.
+		if (!footnote && linkTarget(this.state, node) === null) {
+			return
+		}
 
 		this.add(footnote ? MARKS.footnote : linkMark(this.config), open.to, close.from)
 
@@ -379,18 +418,24 @@ class Builder {
 		}
 	}
 
-	image(node: SyntaxNode): void {
-		if (this.touches(node.from, node.to)) {
-			return
+	// Whether to decorate its insides: only of one whose label nothing defines, which stays text.
+	image(node: SyntaxNode): boolean {
+		const url = linkTarget(this.state, node)
+
+		if (url === null) {
+			return true
 		}
 
-		const close = node.getChildren("LinkMark")[1]
-		const url = node.getChild("URL")
-		const alt = close === undefined ? "" : this.state.sliceDoc(node.from + 2, close.from)
-		const written = url === null ? "" : this.state.sliceDoc(url.from, url.to).replace(/^<(.*)>$/, "$1")
-		const src = written === "" ? null : this.config.image(written)
+		if (!this.touches(node.from, node.to)) {
+			const close = node.getChildren("LinkMark")[1]
+			const alt = close === undefined ? "" : this.state.sliceDoc(node.from + 2, close.from)
+			const src = url === "" ? null : this.config.image(url)
+			const widget = new ImageWidget(src, alt, this.config.labels.imageNotLoaded(alt))
 
-		this.add(Decoration.replace({ widget: new ImageWidget(src, alt, this.config.labels.imageNotLoaded(alt)) }), node.from, node.to)
+			this.add(Decoration.replace({ widget }), node.from, node.to)
+		}
+
+		return false
 	}
 
 	autolink(node: SyntaxNode): void {
@@ -459,14 +504,15 @@ class Builder {
 		const opening = first.text.slice(node.from - first.from)
 		const marker = /^(`{3,}|~{3,})\s*([^\s`]*)/.exec(opening)
 		const language = marker?.[2] ?? ""
-		const closed = last.number > first.number && last.text.trim().startsWith(marker?.[1] ?? "```")
+		// An unclosed fence has its opening mark only.
+		const closing = node.getChildren("CodeMark")[1]
 		const touched = this.touches(node.from, node.to)
 
 		// A ```mermaid fence is a diagram, a ```math one display math (as on GitHub).
 		const kind = language.toLowerCase()
 		const embed = kind === "mermaid" ? this.config.mermaid : kind === "math" ? this.config.math : null
 
-		if (!touched && embed !== null && closed && this.blockable(node)) {
+		if (!touched && embed !== null && closing !== undefined && this.blockable(node)) {
 			const source = doc.sliceString(first.to + 1, last.from - 1)
 
 			this.block(node.from, node.to, new EmbedWidget(source, true, embed, kind === "mermaid" ? 200 : 48))
@@ -477,7 +523,7 @@ class Builder {
 		this.lines(node.from, node.to, "cm-lp-fence")
 		this.line(first.from, "cm-lp-fence-start")
 
-		if (closed) {
+		if (closing !== undefined) {
 			this.line(last.from, "cm-lp-fence-end")
 		}
 
@@ -487,29 +533,41 @@ class Builder {
 
 		this.add(language === "" ? HIDE : Decoration.replace({ widget: new FenceLabelWidget(language) }), node.from, first.to)
 
-		if (closed) {
-			this.hide(last.from + (last.text.length - last.text.trimStart().length), last.to)
+		this.quoteMarks(node)
+
+		if (closing !== undefined) {
+			this.hide(closing.from, last.to)
 		}
 	}
 
 	table(node: SyntaxNode): void {
-		if (this.touches(node.from, node.to) || !this.blockable(node)) {
+		const touched = this.touches(node.from, node.to)
+
+		if (touched || !this.blockable(node)) {
 			this.lines(node.from, node.to, "cm-lp-table-source")
+
+			if (!touched) {
+				this.quoteMarks(node)
+			}
 
 			return
 		}
 
-		this.block(node.from, node.to, new TableWidget(this.state.sliceDoc(node.from, node.to), this.tableModel(node)))
+		const source = this.state.sliceDoc(node.from, node.to)
+		// Which of its brackets are links depends on what the document defines.
+		const labels = source.includes("[") ? linkDefinitions(this.state).labels : ""
+
+		this.block(node.from, node.to, new TableWidget(source, labels, this.config, () => this.tableModel(node)))
 	}
 
 	tableModel(node: SyntaxNode): TableModel {
 		const header = node.getChild("TableHeader")
-		const columns = header === null ? [] : this.rowCells(header)
+		const columns = header === null ? [] : this.rowCells(header, node.from)
 		const width = columns.length
 		const delimiter = node.getChildren("TableDelimiter").find(child => this.state.doc.lineAt(child.from).from === child.from)
 		const align = delimiter === undefined ? [] : this.alignments(this.state.doc.lineAt(delimiter.from).text)
 		const rows = node.getChildren("TableRow").map(row => {
-			const cells = this.rowCells(row).slice(0, width)
+			const cells = this.rowCells(row, node.from).slice(0, width)
 
 			while (cells.length < width) {
 				cells.push([])
@@ -537,7 +595,7 @@ class Builder {
 	}
 
 	// A row's cells, split at its pipes (an empty cell has no node of its own).
-	rowCells(row: SyntaxNode): InlineRun[][] {
+	rowCells(row: SyntaxNode, tableFrom: number): InlineRun[][] {
 		const pipes = row.getChildren("TableDelimiter")
 		const cells: InlineRun[][] = []
 		let start = row.from
@@ -545,7 +603,7 @@ class Builder {
 		const push = (from: number, to: number): void => {
 			const cell = row.getChildren("TableCell").find(child => child.from >= from && child.to <= to)
 
-			cells.push(cell === undefined ? [] : this.runs(cell, cell.from, cell.to, PLAIN))
+			cells.push(cell === undefined ? [] : this.runs(cell, cell.from, cell.to, PLAIN, this.formulas(cell.from, cell.to), tableFrom))
 		}
 
 		for (const pipe of pipes) {
@@ -564,73 +622,150 @@ class Builder {
 		return cells
 	}
 
-	runs(node: SyntaxNode, from: number, to: number, style: InlineRun): InlineRun[] {
+	runs(node: SyntaxNode, from: number, to: number, style: InlineRun, formulas: readonly Formula[], tableFrom: number): InlineRun[] {
 		const out: InlineRun[] = []
 		let pos = from
 
-		const text = (start: number, end: number): void => {
+		const push = (start: number, end: number, change?: Partial<InlineRun>): void => {
 			if (end > start) {
-				out.push({ ...style, text: this.state.sliceDoc(start, end) })
+				out.push({ ...style, text: this.state.sliceDoc(start, end), ...change })
 			}
 		}
-
-		for (let child = node.firstChild; child !== null; child = child.nextSibling) {
-			if (child.from >= to) {
-				break
+		// The text up to `end`, with the formulas in it.
+		const plain = (end: number): void => {
+			for (const formula of formulas) {
+				if (formula.from >= pos && formula.from < end && formula.to <= to) {
+					push(pos, formula.from)
+					push(formula.from, formula.to, { math: true, text: formula.source })
+					pos = formula.to
+				}
 			}
 
-			text(pos, child.from)
-			pos = child.to
+			push(pos, end)
+			pos = Math.max(pos, end)
+		}
+
+		for (let child = node.firstChild; child !== null && child.from < to; child = child.nextSibling) {
+			if (child.from >= pos) {
+				plain(child.from)
+			}
+
+			// Before the stretch, or within a formula.
+			if (child.from < pos) {
+				continue
+			}
+
+			const link = style.link ?? child.from - tableFrom
+			const nested = (start: number, end: number, change?: Partial<InlineRun>): void => {
+				out.push(...this.runs(child, start, end, { ...style, ...change }, formulas, tableFrom))
+			}
 
 			if (CELL_MARKS.has(child.name)) {
+				pos = child.to
 				continue
 			}
 
 			switch (child.name) {
 				case "Escape":
-					text(child.from + 1, child.to)
+					pos = child.from + 1
 					break
 				case "Emphasis":
-					out.push(...this.runs(child, child.from, child.to, { ...style, em: true }))
+					nested(child.from, child.to, { em: true })
+					pos = child.to
 					break
 				case "StrongEmphasis":
-					out.push(...this.runs(child, child.from, child.to, { ...style, strong: true }))
+					nested(child.from, child.to, { strong: true })
+					pos = child.to
 					break
 				case "Strikethrough":
 				case "Subscript":
-					out.push(...this.runs(child, child.from, child.to, { ...style, strike: true }))
+					nested(child.from, child.to, { strike: true })
+					pos = child.to
 					break
 				case "InlineCode": {
 					const marks = child.getChildren("CodeMark")
 					const start = marks[0]?.to ?? child.from
 					const end = marks[1]?.from ?? child.to
 
-					if (end > start) {
-						out.push({ ...style, code: true, text: this.state.sliceDoc(start, end) })
+					push(start, end, { code: true, text: unescapePipes(this.state.sliceDoc(start, end)) })
+					pos = child.to
+					break
+				}
+				case "URL":
+					push(child.from, child.to, { link })
+					pos = child.to
+					break
+				case "Autolink": {
+					const url = child.getChild("URL")
+
+					push(url?.from ?? child.from, url?.to ?? child.to, { link })
+					pos = child.to
+					break
+				}
+				case "Link":
+				case "Image": {
+					const image = child.name === "Image"
+					const footnote = !image && this.isFootnote(child)
+					const close = child.getChildren("LinkMark")[1]
+
+					if (close === undefined || (!footnote && linkTarget(this.state, child) === null)) {
+						nested(child.from, child.to)
+					} else if (image) {
+						push(child.from + 2, close.from)
+					} else if (footnote) {
+						nested(child.from + 2, close.from, { footnote })
+					} else {
+						nested(child.from + 1, close.from, { link })
 					}
 
+					pos = child.to
 					break
 				}
-				case "Link": {
-					const close = child.getChildren("LinkMark")[1]
-
-					out.push(...this.runs(child, child.from + 1, close?.from ?? child.to, { ...style, link: true }))
-					break
-				}
-				case "Image": {
-					const close = child.getChildren("LinkMark")[1]
-
-					text(child.from + 2, close?.from ?? child.to)
-					break
-				}
+				// Anything else as its source, with the text after it.
 				default:
-					text(child.from, child.to)
 			}
 		}
 
-		text(pos, to)
+		plain(to)
 
 		return out
+	}
+
+	// The inline formulas of [from, to], where the host draws them.
+	formulas(from: number, to: number): Formula[] {
+		if (this.config.math === null) {
+			return []
+		}
+
+		const found: Formula[] = []
+
+		for (const match of this.state.sliceDoc(from, to).matchAll(INLINE_MATH)) {
+			const start = from + match.index
+			const inner = syntaxTree(this.state).resolveInner(start, 1)
+
+			// Not inside code or a link's URL.
+			if (inner.name !== "CodeMark" && inner.name !== "InlineCode" && inner.name !== "CodeText" && inner.name !== "URL") {
+				found.push({ from: start, to: start + match[0].length, source: match[2] ?? "" })
+			}
+		}
+
+		return found
+	}
+
+	inlineMath(from: number, to: number): void {
+		const math = this.config.math
+
+		if (math === null) {
+			return
+		}
+
+		for (const formula of this.formulas(from, to)) {
+			this.covered.push(formula)
+
+			if (!this.touches(formula.from, formula.to)) {
+				this.add(Decoration.replace({ widget: new EmbedWidget(formula.source, false, math, -1) }), formula.from, formula.to)
+			}
+		}
 	}
 
 	paragraph(node: SyntaxNode): boolean {
@@ -655,24 +790,7 @@ class Builder {
 			return true
 		}
 
-		const text = this.state.sliceDoc(node.from, node.to)
-
-		for (const match of text.matchAll(INLINE_MATH)) {
-			const from = node.from + match.index
-			const to = from + match[0].length
-			const inner = syntaxTree(this.state).resolveInner(from, 1)
-
-			// Not inside code or a link's URL.
-			if (inner.name === "CodeMark" || inner.name === "InlineCode" || inner.name === "CodeText" || inner.name === "URL") {
-				continue
-			}
-
-			this.covered.push({ from, to })
-
-			if (!this.touches(from, to)) {
-				this.add(Decoration.replace({ widget: new EmbedWidget(match[2] ?? "", false, math, -1) }), from, to)
-			}
-		}
+		this.inlineMath(node.from, node.to)
 
 		return true
 	}

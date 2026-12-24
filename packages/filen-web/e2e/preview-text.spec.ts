@@ -386,6 +386,54 @@ test("markdown preview renders GFM content and its editing views round-trip, no 
 	})
 })
 
+// An image is measured before it has a height, and in a document shorter than the pane nothing else tells the editor that
+// it grew. Only layout shows it (Firefox above all), and only until the first click, which measures again: the line
+// numbers first, then where that click lands.
+test("live preview measures its lines again once an embedded image has loaded", async ({ page }) => {
+	await withScratchDirectory(page, "preview-md-image", async ({ listbox, runId }) => {
+		const nameMd = `e2e-preview-md-image-${runId}.md`
+		const image = await page.evaluate(() => {
+			const canvas = document.createElement("canvas")
+
+			canvas.width = 20
+			canvas.height = 200
+
+			return canvas.toDataURL("image/png")
+		})
+
+		await uploadFiles(
+			page,
+			[
+				{
+					name: nameMd,
+					mimeType: "text/markdown",
+					buffer: Buffer.from(`intro\n\n![tall](${image})\n\nrow 0\nrow 1\nrow 2\nrow 3\n`, "utf8")
+				}
+			],
+			listbox
+		)
+		await listbox.getByRole("option", { name: nameMd }).dblclick()
+
+		const live = page.getByRole("dialog").locator(".cm-editor.cm-lp")
+		const row = live.locator(".cm-line", { hasText: "row 1" })
+
+		await expect(row).toBeVisible({ timeout: 30_000 })
+		await expect.poll(async () => (await live.locator("img.cm-lp-image").boundingBox())?.height ?? 0).toBeGreaterThan(150)
+
+		const number = live.locator(".cm-lineNumbers .cm-gutterElement", { hasText: /^6$/ })
+
+		await expect
+			.poll(async () => Math.abs(((await number.boundingBox())?.y ?? Infinity) - ((await row.boundingBox())?.y ?? 0)))
+			.toBeLessThan(5)
+
+		await row.click()
+		await expect.poll(() => page.evaluate(() => getSelection()?.focusNode?.textContent)).toBe("row 1")
+
+		await page.keyboard.press("Escape")
+		await expect(live).toHaveCount(0)
+	})
+})
+
 // The blocked pop's DISCARD half — the main test above only proves Cancel/restore. Unlike that leg,
 // this one asserts the DESTINATION a proceed() lands on, which is exactly the entry
 // seedLeaveRouteForward puts ahead of the scratch directory.
