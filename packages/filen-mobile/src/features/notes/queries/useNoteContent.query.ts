@@ -1,6 +1,7 @@
 import { useQuery, type UseQueryOptions, type UseQueryResult } from "@tanstack/react-query"
 import queryClient, { queryUpdater, getCachedQuery, type QueryUpdater } from "@/queries/client"
 import auth from "@/lib/auth"
+import i18n from "@/lib/i18n"
 import logger from "@/lib/logger"
 import { notesQueryGet } from "@/features/notes/queries/useNotesQuery"
 import { readStartedInCurrentSocketSession, queryReadSinceSocketReconnect } from "@/queries/socketSession"
@@ -82,6 +83,17 @@ export async function fetchData(
 	return content
 }
 
+// Notes whose last completed read found a body that does not decrypt (or the note gone from the list). An older
+// cached body survives that like any failed read, but must not pass for the note's content. Kept beside the
+// query's error, which the next failed read replaces: only a body, read or written, ends it.
+const unreadableNotes = new Set<string>()
+
+// `error` is the query's. No read has failed since the last body without one, and it is what a component
+// renders again on.
+export function isNoteContentUnreadable(uuid: string, error: Error | null): boolean {
+	return error !== null && unreadableNotes.has(uuid)
+}
+
 // The cache key for one note's content. Single source of the key shape — the offline ledger
 // (features/notes/notesOffline) has to address the same entry to evict it from both the in-memory
 // cache and the persisted store, and a key built by hand there would silently miss on any change here.
@@ -99,22 +111,45 @@ export function useNoteContentQuery(
 		refetchOnMount: cached => (noteContentReadIsCurrent(params.uuid, cached.state) ? true : "always"),
 		...options,
 		queryKey: noteContentQueryKey(params),
-		queryFn: ({ signal }) =>
-			fetchData({
+		queryFn: async ({ signal }) => {
+			const content = await fetchData({
 				...params,
 				signal
 			})
+
+			if (content === undefined) {
+				// A dropped read says nothing about a body written since.
+				if (!signal.aborted) {
+					unreadableNotes.add(params.uuid)
+				}
+
+				// The query cache shows this message.
+				throw new Error(i18n.t("cannot_decrypt_toast"))
+			}
+
+			unreadableNotes.delete(params.uuid)
+
+			return content
+		}
 	})
 
 	return query as UseQueryResult<Awaited<ReturnType<typeof fetchData>>, Error>
 }
 
 // Current dataUpdatedAt of the cached per-note content query, or undefined when the note
-// was never fetched. The editor's remount key is this timestamp — callers that update the
-// cached content WITHOUT wanting an editor remount (sync's post-push truth write) pass it
-// back into noteContentQueryUpdate to keep the key stable.
+// was never fetched. An open editor compares its text with the cached content once this timestamp
+// moves — callers that update the cached content WITHOUT wanting that (sync's post-push truth
+// write) pass it back into noteContentQueryUpdate to keep it stable.
 export function noteContentQueryDataUpdatedAt(params: UseNoteContentQueryParams): number | undefined {
 	return queryClient.getQueryState(noteContentQueryKey(params))?.dataUpdatedAt
+}
+
+// Drops a read under way and keeps what is cached: disabling the query stops only the next one. A direct hash
+// lookup, as cancelQueries hashes the key against every cached query.
+export function noteContentQueryCancel(params: UseNoteContentQueryParams): void {
+	void getCachedQuery(noteContentQueryKey(params))?.cancel({
+		revert: true
+	})
 }
 
 // Whether the cached body was read (or is being read) since the socket last connected, so a re-check after
@@ -145,8 +180,13 @@ export function noteContentQueryUpdate({
 		noteContentQueryKey(params),
 		prev => {
 			const currentData = prev ?? (undefined satisfies Awaited<ReturnType<typeof fetchData>>)
+			const content = typeof updater === "function" ? updater(currentData) : updater
 
-			return typeof updater === "function" ? updater(currentData) : updater
+			if (content !== undefined) {
+				unreadableNotes.delete(params.uuid)
+			}
+
+			return content
 		},
 		dataUpdatedAt
 	)

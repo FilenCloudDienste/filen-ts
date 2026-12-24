@@ -28,13 +28,19 @@ const { emitter, state, confirm3, refetch, contentUpdate, hold, release, settled
 			retry: null as (() => void) | null
 		},
 		confirm3: vi.fn<() => Promise<"primary" | "destructive" | "cancel">>(),
-		refetch: vi.fn(() => Promise.resolve({})),
+		refetch: vi.fn<() => Promise<{ isError?: boolean; error?: unknown }>>(() => Promise.resolve({})),
 		contentUpdate: vi.fn(),
 		hold: vi.fn(),
 		release: vi.fn(),
 		settled: { current: Promise.resolve() },
 		syncDebounced: vi.fn()
 	}))
+
+const { createNote, surfaces } = vi.hoisted(() => ({
+	createNote: vi.fn(),
+	// Every error and offline surface drawn, by icon.
+	surfaces: [] as string[]
+}))
 
 vi.mock("@filen/sdk-rs", () => ({
 	NoteType: {
@@ -52,7 +58,13 @@ vi.mock("uniwind", () => ({ useResolveClassNames: () => ({ color: "#000" }) }))
 vi.mock("react-i18next", async () => await import("@/tests/mocks/reactI18next"))
 vi.mock("zustand/shallow", async () => await import("@/tests/mocks/zustandShallow"))
 vi.mock("@/components/ui/view", () => ({ default: ({ children }: { children?: unknown }) => children ?? null }))
-vi.mock("@/components/ui/listEmpty", () => ({ default: ({ action }: { action?: unknown }) => action ?? null }))
+vi.mock("@/components/ui/listEmpty", () => ({
+	default: ({ action, icon }: { action?: unknown; icon: string }) => {
+		surfaces.push(icon)
+
+		return action ?? null
+	}
+}))
 vi.mock("@/components/ui/button", () => ({
 	default: ({ onPress }: { onPress: () => void }) => {
 		editor.retry = onPress
@@ -81,6 +93,9 @@ vi.mock("@/features/notes/queries/useNoteContent.query", () => ({
 	default: () => ({ isFetching: false, isPending: false, isError: false, dataUpdatedAt: 1, refetch }),
 	noteContentQueryGet: () => state.cached,
 	noteContentQueryUpdate: contentUpdate,
+	noteContentQueryCancel: () => undefined,
+	noteContentQueryDataUpdatedAt: () => 1,
+	isNoteContentUnreadable: () => false,
 	noteContentQueryReadSinceSocketReconnect: () => state.readSinceGap
 }))
 vi.mock("@/lib/unlockedForeground", async () => {
@@ -153,8 +168,10 @@ vi.mock("@/lib/events", () => ({
 vi.mock("@/lib/alerts", async () => await import("@/tests/mocks/alerts"))
 vi.mock("@/lib/i18n", async () => await import("@/tests/mocks/i18n"))
 vi.mock("@/lib/prompts", () => ({ default: { confirm3 } }))
-vi.mock("@/features/notes/notes", () => ({ default: { create: vi.fn(), getContent } }))
-vi.mock("@/components/ui/fullScreenLoadingModal", () => ({ runWithLoading: vi.fn() }))
+vi.mock("@/features/notes/notes", () => ({ default: { create: createNote, getContent } }))
+vi.mock("@/components/ui/fullScreenLoadingModal", () => ({
+	runWithLoading: async (fn: () => Promise<unknown>) => ({ success: true, data: await fn() })
+}))
 vi.mock("@/lib/decryption", () => ({ noteDisplayTitle: () => "" }))
 vi.mock("@/hooks/useIsOnline", () => ({ default: () => true }))
 vi.mock("@filen/shared", async () => ({
@@ -209,6 +226,7 @@ beforeEach(() => {
 	state.unlocked = Promise.resolve()
 	editor.seeds = []
 	editor.retry = null
+	surfaces.length = 0
 	settled.current = Promise.resolve()
 	vi.clearAllMocks()
 	useSocketStore.setState({ state: "connected", connectedAt: 1 })
@@ -280,6 +298,45 @@ describe("a note edited elsewhere while open", () => {
 		expect(state.inflight["n1"]).toBeUndefined()
 		expect(refetch).toHaveBeenCalledTimes(1)
 		expect(release).toHaveBeenCalledTimes(1)
+	})
+
+	it("Load theirs whose read fails says so instead of leaving the discarded text on screen", async () => {
+		state.inflight = { n1: [{ timestamp: 1, content: "mine", note }] }
+		confirm3.mockResolvedValue("destructive")
+		refetch.mockResolvedValueOnce({ isError: true, error: new Error("offline") })
+
+		edited("theirs")
+		await flush()
+
+		expect(state.inflight["n1"]).toBeUndefined()
+		expect(surfaces).toContain("alert-circle-outline")
+		expect(editor.seeds).toEqual(["old"])
+
+		act(() => editor.retry?.())
+
+		expect(refetch).toHaveBeenCalledTimes(2)
+	})
+
+	it("a clean note whose re-read fails is not announced as updated", async () => {
+		refetch.mockResolvedValueOnce({ isError: true, error: new Error("offline") })
+
+		edited(undefined)
+		await flush()
+
+		expect(refetch).toHaveBeenCalledTimes(1)
+		expect(alerts.normal).not.toHaveBeenCalled()
+	})
+
+	it("Save mine as copy keeps the type the edits were written for, not the one the note was changed to", async () => {
+		state.inflight = { n1: [{ timestamp: 1, content: "mine", note }] }
+		confirm3.mockResolvedValue("primary")
+		cleanup()
+		render(createElement(Content, { note: { ...note, noteType: "checklist" } as unknown as Note }))
+
+		edited("<ul></ul>")
+		await flush()
+
+		expect(createNote).toHaveBeenCalledWith(expect.objectContaining({ content: "mine", type: "text" }))
 	})
 
 	it("Keep mine rebases unsynced edits onto theirs, so their push raises no overwrite warning", async () => {

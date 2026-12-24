@@ -5,6 +5,7 @@ vi.mock("@/lib/signals", () => ({
 }))
 
 vi.mock("@/lib/logger", async () => await import("@/tests/mocks/logger"))
+vi.mock("@/lib/i18n", async () => await import("@/tests/mocks/i18n"))
 
 // useNoteContent.query / useNoteHistory.query fetchData resolution:
 //   the notes list query is the sole substrate for note identity — the screens gate on it before

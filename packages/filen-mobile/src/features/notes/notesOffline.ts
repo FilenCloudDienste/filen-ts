@@ -128,13 +128,13 @@ export function planNoteOfflineSync({
 /**
  * Whether the note detail route for this uuid is the screen the user is currently on.
  *
- * Load-bearing for data safety, not just for polish. The editor seed is frozen at mount and its
- * remount key is the content query's `dataUpdatedAt`, so replacing an EXISTING body for the note on
- * screen would either yank the editor out from under the user (remount, cursor lost) or — worse, if
- * the timestamp were held stable — leave the editor showing OLD text while
- * `sessionBaseHashForNewSession` reads the NEW text as the session's base hash. The user's next
- * keystroke would then push old-derived content stamped as if it were based on the newer remote
- * edit, and components/sync's overwrite detection would stay silent about burying it.
+ * Load-bearing for data safety, not just for polish. The editor seed is frozen at mount, and a moved
+ * `dataUpdatedAt` on the content query makes the editor remount on a body it does not already hold, so
+ * replacing an EXISTING body for the note on screen would either yank the editor out from under the
+ * user (remount, cursor lost) or — worse, if the timestamp were held stable — leave the editor showing
+ * OLD text while `sessionBaseHashForNewSession` reads the NEW text as the session's base hash. The
+ * user's next keystroke would then push old-derived content stamped as if it were based on the newer
+ * remote edit, and components/sync's overwrite detection would stay silent about burying it.
  *
  * So: this module never REPLACES a differing cached body for the note being viewed — the
  * "note edited elsewhere — reload?" prompt owns that case, and it is the user's call. Writing a body
@@ -404,8 +404,8 @@ export class NotesOffline {
 	 *
 	 *   - note not on screen → write, advance the ledger.
 	 *   - on screen, cached body already identical → nothing to write; the cache IS current at this
-	 *     stamp, so advance the ledger. Writing anyway would bump `dataUpdatedAt` and remount the
-	 *     editor for a no-op change.
+	 *     stamp, so advance the ledger. Writing anyway would bump `dataUpdatedAt` and make the
+	 *     editor compare its text again for a no-op change.
 	 *   - on screen, cached body differs → write nothing and do NOT advance, so the next pass retries
 	 *     once the user has left. The reload prompt owns this note in the meantime.
 	 */
@@ -429,8 +429,8 @@ export class NotesOffline {
 		// missing their own last edit, and a later editing session would base itself on that.
 		//
 		// Compares the BODY, not the query's `dataUpdatedAt`. The timestamp cannot answer this: the
-		// push in components/sync deliberately passes the PREVIOUS dataUpdatedAt back so the editor's
-		// remount key stays stable, so that write changes the body and leaves the stamp untouched —
+		// push in components/sync deliberately passes the PREVIOUS dataUpdatedAt back so the open editor
+		// is left alone, so that write changes the body and leaves the stamp untouched —
 		// invisible to a timestamp check, and invisible for every marked note, since the fallback bump
 		// only happens for a note that was never fetched. Identity is the real invariant; the
 		// timestamp is an implementation detail a cooperating writer is allowed to freeze.
@@ -462,7 +462,7 @@ export class NotesOffline {
 		}
 
 		// An unchanged body still must not bump `dataUpdatedAt`: for a note the user has open in a
-		// background tab-stack the remount would be pointless, and for every other note the write is
+		// background tab-stack the editor would compare its text for nothing, and for every other note the write is
 		// simply redundant.
 		if (cached === content) {
 			return true
@@ -612,9 +612,9 @@ export class NotesOffline {
 	 * Evicts one note's cached body, or defers it when doing so now would disturb live state.
 	 *
 	 * Deferred when the note is on screen or carries unsynced edits. The inflight case is the sharp
-	 * one: components/sync's post-push write passes `noteContentQueryDataUpdatedAt` back to keep the
-	 * editor's remount key stable, and with the entry gone that read returns undefined and falls back
-	 * to a fresh timestamp — remounting the editor and resetting the cursor mid-edit.
+	 * one: components/sync's post-push write passes `noteContentQueryDataUpdatedAt` back to leave the
+	 * open editor alone, and with the entry gone that read returns undefined and falls back to a fresh
+	 * timestamp — which makes the editor compare its text with the cached body mid-edit.
 	 */
 	private async evictContent(uuid: string): Promise<boolean> {
 		if (this.locked) {
@@ -704,8 +704,8 @@ export class NotesOffline {
 				// Persisted-inclusive, not the in-memory store alone. A headless run never mounts the
 				// component that hydrates that store, so an eviction the foreground deferred BECAUSE the
 				// note had unsynced edits would otherwise execute in the background — and the next
-				// foreground push would then find no dataUpdatedAt to preserve and remount the editor
-				// mid-edit, which is the exact failure the deferral exists to avoid.
+				// foreground push would then find no dataUpdatedAt to preserve and put a fresh one under
+				// the open editor, which is what the deferral exists to avoid.
 				const persistedInflight = await this.inflightUuidsIncludingPersisted()
 
 				for (const uuid of pending) {
@@ -722,7 +722,7 @@ export class NotesOffline {
 					// The persisted view is snapshotted once (it is a kv read), but the in-memory one is
 					// re-read per iteration: this loop awaits between entries, so a note can gain a draft
 					// while the drain is working through earlier uuids — and evicting then is exactly the
-					// mid-edit editor remount the deferral exists to prevent.
+					// mid-edit eviction the deferral exists to prevent.
 					if (isNoteScreenOpen(uuid) || persistedInflight.has(uuid) || inflightUuidSet().has(uuid)) {
 						continue
 					}

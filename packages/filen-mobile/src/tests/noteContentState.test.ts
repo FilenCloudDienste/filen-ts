@@ -154,21 +154,30 @@ describe("computeNoteLoading", () => {
 
 describe("computeNoteFetchError", () => {
 	it("returns false for a history view even when query errored", () => {
-		expect(computeNoteFetchError({ history: true, isError: true })).toBe(false)
+		expect(computeNoteFetchError({ history: true, isError: true, unreadable: false, initialValue: null })).toBe(false)
 	})
 
 	it("returns true when not a history view and query errored", () => {
-		expect(computeNoteFetchError({ history: false, isError: true })).toBe(true)
+		expect(computeNoteFetchError({ history: false, isError: true, unreadable: false, initialValue: null })).toBe(true)
 	})
 
 	it("returns false when query has not errored", () => {
-		expect(computeNoteFetchError({ history: false, isError: false })).toBe(false)
+		expect(computeNoteFetchError({ history: false, isError: false, unreadable: false, initialValue: null })).toBe(false)
+	})
+
+	it("returns false while there is a body to draw, an empty note's included", () => {
+		expect(computeNoteFetchError({ history: false, isError: true, unreadable: false, initialValue: "cached" })).toBe(false)
+		expect(computeNoteFetchError({ history: false, isError: true, unreadable: false, initialValue: "" })).toBe(false)
+	})
+
+	it("returns true over a cached body when the server's one does not decrypt", () => {
+		expect(computeNoteFetchError({ history: false, isError: true, unreadable: true, initialValue: "cached" })).toBe(true)
 	})
 
 	it("on a query error the error surface shows and the spinner does not", () => {
 		// status==='error': isFetching=false, isPending=false, initialValue=null.
 		const loading = computeNoteLoading({ history: false, isFetching: false, isPending: false, initialValue: null })
-		const fetchError = computeNoteFetchError({ history: false, isError: true })
+		const fetchError = computeNoteFetchError({ history: false, isError: true, unreadable: false, initialValue: null })
 
 		expect(fetchError).toBe(true)
 		// No fetch in flight → loading is false; the error/retry surface renders via the

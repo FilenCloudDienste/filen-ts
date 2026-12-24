@@ -2,11 +2,15 @@ import { NoteType } from "@filen/sdk-rs"
 import { type Note, type NoteHistory } from "@/types"
 import View from "@/components/ui/view"
 import useNoteContentQuery, {
+	isNoteContentUnreadable,
+	noteContentQueryCancel,
+	noteContentQueryDataUpdatedAt,
 	noteContentQueryGet,
 	noteContentQueryUpdate,
 	noteContentQueryReadSinceSocketReconnect
 } from "@/features/notes/queries/useNoteContent.query"
 import Checklist from "@/features/notes/components/content/checklist"
+import { SeededEditor, useEditorReseed } from "@/features/notes/components/content/seededEditor"
 import { noteCodeTitleExtension, noteTypeToEditorType } from "@/features/notes/utils"
 import { FadeOut } from "react-native-reanimated"
 import { AnimatedView } from "@/components/ui/animated"
@@ -68,10 +72,22 @@ export function computeNoteLoading({
 	return typeof initialValue !== "string" && (isFetching || isPending)
 }
 
-// A genuine server error renders the error/retry surface, never a blocking spinner. The error
-// surface is suppressed for a (read-only) history view.
-export function computeNoteFetchError({ history, isError }: { history: boolean; isError: boolean }): boolean {
-	return !history && isError
+// A failed read renders the error/retry surface, never a blocking spinner, but only with nothing to draw: a
+// failed refetch keeps the cached body and only flips the query's status. `unreadable` is the exception, a server
+// body that does not decrypt: the older cached one would pass for the note's content, and be pushed over it. The
+// error surface is suppressed for a (read-only) history view.
+export function computeNoteFetchError({
+	history,
+	isError,
+	unreadable,
+	initialValue
+}: {
+	history: boolean
+	isError: boolean
+	unreadable: boolean
+	initialValue: string | null | undefined
+}): boolean {
+	return !history && isError && (unreadable || typeof initialValue !== "string")
 }
 
 // Fix B (data-safety): the note's content is UNAVAILABLE — never fetched, or aged out of the
@@ -169,9 +185,19 @@ function latestLocalNoteContent(noteUuid: string): string | undefined {
 	return newestEntry(getInflightContentForNote(noteUuid))?.content ?? (typeof cached === "string" ? cached : undefined)
 }
 
-// The editor's seed. `_generation` is only an input, so a remounted editor is never given the seed memoized for
+// The type the note's unsynced edits were written for: it can be changed elsewhere under them.
+function unsyncedNoteType(noteUuid: string): NoteType | undefined {
+	return newestEntry(getInflightContentForNote(noteUuid))?.note.noteType
+}
+
+// Unsynced edits are pushed as the type their entry's note has.
+function noteOfType(note: Note, noteType: NoteType): Note {
+	return note.noteType === noteType ? note : { ...note, noteType }
+}
+
+// The editor's seed. `_revision` is only an input, so a remounted editor is never given the seed memoized for
 // the one before it.
-function noteEditorSeed(noteUuid: string, _generation: number): string | null {
+function noteEditorSeed(noteUuid: string, _revision: string): string | null {
 	return latestLocalNoteContent(noteUuid) ?? null
 }
 
@@ -201,6 +227,11 @@ const Content = ({ note, history }: { note: Note; history?: NoteHistory | null }
 	const [hideCompleted] = useChecklistHideCompleted(note.uuid)
 	const { generation: editorGeneration, remount: remountEditor, retry: retryEditor } = useRendererRemount()
 	const [editorFailed, setEditorFailed] = useState<boolean>(false)
+	// "Load theirs" under way, or the dataUpdatedAt its failed read left: only a newer body ends that.
+	const [loadingTheirs, setLoadingTheirs] = useState<"loading" | { failedAt: number } | null>(null)
+	const reloadingRef = useRef<boolean>(false)
+	// A history version is shown as the type it was written in, and so are unsynced edits.
+	const noteType = history ? history.noteType : ((hasInflightContent ? unsyncedNoteType(note.uuid) : undefined) ?? note.noteType)
 
 	// Gate the query on three conditions to make editing race-free:
 	//
@@ -209,18 +240,16 @@ const Content = ({ note, history }: { note: Note; history?: NoteHistory | null }
 	//                        doomed network call per mount (offlineFirst pauses
 	//                        after the first failed attempt) and on reconnect
 	//                        would race against any local typing
-	// 3. !hasInflightContent — the editor's `key` prop is this query's
-	//                        dataUpdatedAt, so a successful refetch *remounts*
-	//                        the WebView (the underlying expo-dom component
-	//                        doesn't propagate initialValue changes any other
-	//                        way) and would wipe any unsynced local edits the
-	//                        user has in flight. Once sync.tsx drains inflight,
-	//                        this re-enables.
+	// 3. !hasInflightContent — a body read now is not the one the unsynced
+	//                        edits are based on: it would replace that base
+	//                        in the cache. A read already running is not
+	//                        stopped by this, so the first keystroke cancels
+	//                        it (onValueChange). Once sync.tsx drains
+	//                        inflight, this re-enables.
 	//
 	// staleTime: Infinity keeps the query from auto-refetching on the
-	// re-enable that follows a sync. Without it, every 3s typing pause would
-	// trigger a fetch → loader → editor remount cycle that resets the user's
-	// cursor. A mount still refetches unless the hook finds the cached body
+	// re-enable that follows a sync, which would cost a read per 3s typing
+	// pause. A mount still refetches unless the hook finds the cached body
 	// current (read this session, socket up since, no remote edit announced
 	// after); refetchOnReconnect:"always" bypasses the stale check too when no
 	// inflight is in the way. Catch-up for remote edits arrives via the socket
@@ -235,13 +264,12 @@ const Content = ({ note, history }: { note: Note; history?: NoteHistory | null }
 		}
 	)
 
-	// The editor seed is FROZEN per (note, fetch generation). The editors OWN their text
-	// after mount — mirroring the inflight store's latest content back into this prop
+	// The editors read their seed once, on mount, and OWN their text
+	// after it — mirroring the inflight store's latest content back into this prop
 	// created an echo loop (keystroke → store write → prop change → Checklist re-hydration
-	// / DOM prop churn → focus + cursor loss on every keystroke). So the seed recomputes
-	// ONLY on a real reseed event: a different note, a completed fetch (dataUpdatedAt —
-	// the same signal that drives the TextEditor remount key) or a dead WebView renderer
-	// (editorGeneration, the other half of that key). Sources are read
+	// / DOM prop churn → focus + cursor loss on every keystroke). So a new seed is painted
+	// ONLY by a new editor: for another note or type, for a body the mounted one does not
+	// hold (seedVersion) or for a dead WebView renderer (editorGeneration). Sources are read
 	// NON-reactively inside, freshest first: unsynced inflight
 	// edit wins (cold open with a restored queue must never paint stale pre-edit content)
 	// → per-note content cache (kept truthful by sync's post-push write, so a reseed after
@@ -251,9 +279,15 @@ const Content = ({ note, history }: { note: Note; history?: NoteHistory | null }
 	// / contentUnavailable below) rather than an editable empty editor whose first keystroke or
 	// checklist tap could push empty over the real note. (The pre-refactor "persisted list copy"
 	// fallback is gone — the notes list query is metadata-only and carries no content.)
-	const editorSeed = history ? history.content : noteEditorSeed(note.uuid, editorGeneration)
+	const initialValue = history
+		? history.content
+		: noteEditorSeed(note.uuid, `${noteContentQuery.dataUpdatedAt}:${hasInflightContent}:${editorGeneration}`)
 
-	const initialValue = editorSeed
+	const { version: seedVersion, editorRef } = useEditorReseed({
+		seed: initialValue ?? null,
+		revision: noteContentQuery.dataUpdatedAt,
+		paused: Boolean(history) || hasInflightContent
+	})
 
 	// Fix B: true when the note's content could not be resolved (never fetched / aged out of the
 	// cache, no inflight draft) — drives the read-only "unavailable offline" render branch below and
@@ -279,14 +313,24 @@ const Content = ({ note, history }: { note: Note; history?: NoteHistory | null }
 
 	const fetchError = computeNoteFetchError({
 		history: Boolean(history),
-		isError: noteContentQuery.isError
+		isError: noteContentQuery.isError,
+		unreadable: !hasInflightContent && isNoteContentUnreadable(note.uuid, noteContentQuery.error),
+		initialValue
 	})
+
+	// The edits were discarded for theirs, and the cached body is the older version both came from.
+	const theirsFailed =
+		loadingTheirs !== null && loadingTheirs !== "loading" && loadingTheirs.failedAt === noteContentQuery.dataUpdatedAt
 
 	const { refetch } = noteContentQuery
 
 	const hasWriteAccess = !history && hasNoteWriteAccess(note, stringifiedClient?.userId)
 
 	const onValueChange = async (value: string) => {
+		if (editorRef.current) {
+			editorRef.current.text = value
+		}
+
 		// Defense-in-depth: never write to the inflight store for a
 		// history view or a read-only note. Persisting a read-only edit would push
 		// it to sync, where notes.setContent is rejected server-side and never
@@ -297,6 +341,15 @@ const Content = ({ note, history }: { note: Note; history?: NoteHistory | null }
 		}
 
 		const now = Date.now()
+
+		// The first change of a session drops a read still running: landing later, even after the push, it would
+		// put the body from before the edit back into the cache and the editor. What it would have found changed
+		// elsewhere, the pass finds before it pushes. Never the re-read a remote edit asked for.
+		if ((getInflightContentForNote(note.uuid) ?? []).length === 0 && !reloadingRef.current) {
+			noteContentQueryCancel({
+				uuid: note.uuid
+			})
+		}
 
 		// Stamp a NEW session's base from the content cache at this exact instant (see
 		// sessionBaseHashForNewSession). Synchronous read-then-set is race-free on the JS thread.
@@ -312,7 +365,7 @@ const Content = ({ note, history }: { note: Note; history?: NoteHistory | null }
 			// Per-note monotonic timestamp + session base hash — see buildInflightEntries.
 			[note.uuid]: buildInflightEntries({
 				previous: prev[note.uuid],
-				note,
+				note: noteOfType(note, noteType),
 				content: value,
 				now,
 				sessionBaseHash
@@ -326,21 +379,43 @@ const Content = ({ note, history }: { note: Note; history?: NoteHistory | null }
 		sync.syncDebounced()
 	}
 
-	// Reload the note from the server, dropping any unsynced local content first — otherwise sync.tsx would
-	// later push it back over the version being loaded. Clearing inflight also re-enables the query
-	// (enabled gate above) so refetch() can remount the editor with the fresh server content.
-	const reloadFromServer = useCallback(async () => {
-		const result = await run(async () => {
-			await sync.discardInflight(note.uuid)
+	// Read the note again. A failed read resolves too: it is reported here as false, and to the user by the query
+	// cache.
+	const readFromServer = useCallback(async (): Promise<boolean> => {
+		reloadingRef.current = true
 
-			return await refetch()
-		})
+		const result = await run(async () => await refetch())
+
+		reloadingRef.current = false
 
 		if (!result.success) {
 			logger.error("notes", "reload remote edit failed", { error: result.error, noteUuid: note.uuid })
 			alerts.error(result.error)
+
+			return false
 		}
+
+		if (result.data.isError) {
+			logger.warn("notes", "re-reading a note edited elsewhere failed", { error: result.data.error, noteUuid: note.uuid })
+
+			return false
+		}
+
+		return true
 	}, [note.uuid, refetch])
+
+	// Take the server's version, dropping any unsynced local content first — otherwise sync.tsx would later push it
+	// back over the version being loaded. The editor goes at once: nothing can be typed into the dropped text, and
+	// a new one mounts on theirs, whatever the old one held. Should the read fail, the error page takes its place.
+	const loadTheirs = useCallback(async () => {
+		setLoadingTheirs("loading")
+
+		await sync.discardInflight(note.uuid)
+
+		const loaded = await readFromServer()
+
+		setLoadingTheirs(loaded ? null : { failedAt: noteContentQueryDataUpdatedAt({ uuid: note.uuid }) ?? 0 })
+	}, [note.uuid, readFromServer])
 
 	// Remote changes are answered one at a time, in arrival order. `latest` numbers the newest socket event:
 	// an older one still waiting behind a prompt is dropped, the newer one answers for both.
@@ -373,7 +448,9 @@ const Content = ({ note, history }: { note: Note; history?: NoteHistory | null }
 
 			if ((getInflightContentForNote(note.uuid) ?? []).length === 0) {
 				if (content === undefined) {
-					await reloadFromServer()
+					if (!(await readFromServer())) {
+						return
+					}
 				} else {
 					// Seeded from the content in this same tick: no request, and no await for a keystroke to land in
 					// before the editor reseeds (a fresh dataUpdatedAt remounts it on this content).
@@ -389,6 +466,8 @@ const Content = ({ note, history }: { note: Note; history?: NoteHistory | null }
 
 				return
 			}
+
+			const mineType = unsyncedNoteType(note.uuid) ?? note.noteType
 
 			// Until answered, no pass pushes this note: a push under the prompt would put mine over theirs
 			// before the user chose.
@@ -457,7 +536,7 @@ const Content = ({ note, history }: { note: Note; history?: NoteHistory | null }
 							...prev,
 							[note.uuid]: buildInflightEntries({
 								previous: prev[note.uuid],
-								note,
+								note: noteOfType(note, mineType),
 								content: mine,
 								now: Date.now(),
 								sessionBaseHash: theirsHash ?? null
@@ -477,7 +556,7 @@ const Content = ({ note, history }: { note: Note; history?: NoteHistory | null }
 						title: noteDisplayTitle(note),
 						date: conflictCopyStamp(new Date())
 					})
-					const copied = await runWithLoading(async () => notes.create({ title, content: mine, type: note.noteType }))
+					const copied = await runWithLoading(async () => notes.create({ title, content: mine, type: mineType }))
 
 					if (!copied.success) {
 						logger.error("notes", "saving remote-edit conflict copy failed", { error: copied.error, noteUuid: note.uuid })
@@ -489,12 +568,12 @@ const Content = ({ note, history }: { note: Note; history?: NoteHistory | null }
 					remoteQueue.current.toaster?.notify("savedAsCopy", t("note_saved_as_copy", { title }))
 				}
 
-				await reloadFromServer()
+				await loadTheirs()
 			} finally {
 				held.release()
 			}
 		},
-		[note, history, reloadFromServer, t]
+		[note, history, readFromServer, loadTheirs, t]
 	)
 
 	const answerRemoteContentRef = useRef(answerRemoteContent)
@@ -626,7 +705,34 @@ const Content = ({ note, history }: { note: Note; history?: NoteHistory | null }
 		}
 	}, [note.uuid])
 
-	if (fetchError) {
+	// Fix B: offline with unavailable content — the per-note query is disabled offline so it can
+	// never resolve, and an editable empty editor here would let a keystroke (or a single ungated
+	// checklist tap) push empty over the real note on the next sync. Render a read-only surface
+	// instead; the write gate above is the defense-in-depth backstop for any other unavailable path.
+	if (contentUnavailable && !isOnline) {
+		return (
+			<ListEmpty
+				icon="cloud-offline-outline"
+				title={t("note_content_unavailable_offline")}
+			/>
+		)
+	}
+
+	const readFailed = fetchError || theirsFailed
+
+	// Trying again keeps the query's status while an older body is cached, so the error page would not react.
+	if (loadingTheirs === "loading" || (readFailed && noteContentQuery.isFetching)) {
+		return (
+			<Loading
+				loading={true}
+				noteType={noteType}
+			>
+				{null}
+			</Loading>
+		)
+	}
+
+	if (readFailed) {
 		return (
 			<ListEmpty
 				icon="alert-circle-outline"
@@ -646,7 +752,7 @@ const Content = ({ note, history }: { note: Note; history?: NoteHistory | null }
 
 	// The WebView renderer keeps dying on this note. Its queued edits stay in the inflight store and sync on;
 	// trying again mounts a new editor on the newest of them.
-	if (editorFailed && note.noteType !== NoteType.Checklist) {
+	if (editorFailed && noteType !== NoteType.Checklist) {
 		return (
 			<ListEmpty
 				icon="alert-circle-outline"
@@ -665,81 +771,62 @@ const Content = ({ note, history }: { note: Note; history?: NoteHistory | null }
 		)
 	}
 
-	// Fix B: offline with unavailable content — the per-note query is disabled offline so it can
-	// never resolve, and an editable empty editor here would let a keystroke (or a single ungated
-	// checklist tap) push empty over the real note on the next sync. Render a read-only surface
-	// instead; the write gate above is the defense-in-depth backstop for any other unavailable path.
-	if (contentUnavailable && !isOnline) {
-		return (
-			<ListEmpty
-				icon="cloud-offline-outline"
-				title={t("note_content_unavailable_offline")}
-			/>
-		)
-	}
+	// Rich text is an editor of its own; the plain ones switch between their types in place.
+	const surface = noteType === NoteType.Checklist ? "checklist" : noteType === NoteType.Rich ? "rich" : "plain"
 
 	return (
 		<Loading
 			loading={loading}
-			noteType={note.noteType}
+			noteType={noteType}
 		>
-			{note.noteType === NoteType.Checklist ? (
-				<Checklist
-					// Needs a key to reset the editor when the note changes.
-					// This key stays STABLE across the inflight window — while
-					// inflight content exists the per-note query is disabled (enabled gate
-					// above) so `dataUpdatedAt` never advances, so the editor is not
-					// remounted mid-edit. It only changes when a fresh fetch completes
-					// (no inflight in the way), which is the intended fresh-content reseed —
-					// and `initialValue` now seeds from inflight first, so even that reseed
-					// can never repaint stale pre-edit content over in-progress work.
-					key={history ? undefined : noteContentQuery.dataUpdatedAt}
-					initialValue={initialValue ?? ""}
-					onChange={onValueChange}
-					readOnly={!hasWriteAccess}
-					hideCompleted={hideCompleted}
-				/>
-			) : (
-				<TextEditor
-					// Needs a key to reset the editor when the note changes, somehow expo-dom compontents does not update the state properly.
-					// This key stays STABLE across the inflight window — while
-					// inflight content exists the per-note query is disabled (enabled gate
-					// above) so `dataUpdatedAt` never advances, so the editor is not
-					// remounted mid-edit. It only changes when a fresh fetch completes
-					// (no inflight in the way), which is the intended fresh-content reseed —
-					// and `initialValue` now seeds from inflight first, so even that reseed
-					// can never repaint stale pre-edit content over in-progress work.
-					// The generation remounts it once its WebView renderer died: reloading that
-					// page instead would bring back the seed of this mount, and the next key
-					// would push it over every edit made since.
-					key={`${history ? "history" : noteContentQuery.dataUpdatedAt}:${editorGeneration}`}
-					onRendererDied={() => {
-						if (!remountEditor()) {
-							setEditorFailed(true)
-						}
-					}}
-					initialValue={initialValue ?? ""}
-					onValueChange={onValueChange}
-					readOnly={!hasWriteAccess}
-					placeholder={t("note_editor_placeholder")}
-					type={noteTypeToEditorType(note.noteType)}
-					// Code notes highlight by the TITLE's extension ("script.py" → python). Only a
-					// usable extension is passed — otherwise the editor keeps its default; the
-					// WebView side validates against the known language set (loadLanguage).
-					fileName={note.noteType === NoteType.Code && noteCodeTitleExtension(note.title) !== null ? note.title : undefined}
-					id={`note:${note.uuid}`}
-					// iOS lays this editor out UNDER its translucent header, and the WebView no longer
-					// insets its own content by the safe area (see DOM_HOST_WEBVIEW_PROPS) — so the offset
-					// has to be stated, exactly as the checklist editor states it. Android's header is
-					// opaque and the editor already starts below it, so the padding must not apply there.
-					//
-					// `+ 16` for the same reason the checklist adds it: this REPLACES the editor's own top
-					// padding rather than adding to it, so without it the first line sits flush against the
-					// header — which on a note opening with an H1 reads as touching it.
-					paddingTop={Platform.OS === "ios" ? headerHeight + 16 : undefined}
-					paddingBottom={insets.bottom}
-				/>
-			)}
+			<SeededEditor
+				// The only way new content reaches an editor (neither follows `initialValue` once mounted). Stable
+				// while there are unsynced edits, and across a read that brings what the editor already holds.
+				// The generation remounts it once its WebView renderer died: reloading that
+				// page instead would bring back the seed of this mount, and the next key
+				// would push it over every edit made since.
+				key={`${note.uuid}:${surface}:${history ? "history" : seedVersion}:${editorGeneration}`}
+				seed={initialValue ?? null}
+				editorRef={editorRef}
+			>
+				{noteType === NoteType.Checklist ? (
+					<Checklist
+						initialValue={initialValue ?? ""}
+						onChange={onValueChange}
+						readOnly={!hasWriteAccess}
+						// A version is judged by all of its items, and its view has no toggle to show them.
+						hideCompleted={!history && hideCompleted}
+					/>
+				) : (
+					<TextEditor
+						onRendererDied={() => {
+							if (!remountEditor()) {
+								setEditorFailed(true)
+							}
+						}}
+						initialValue={initialValue ?? ""}
+						onValueChange={onValueChange}
+						readOnly={!hasWriteAccess}
+						placeholder={t("note_editor_placeholder")}
+						type={noteTypeToEditorType(noteType)}
+						// Code notes highlight by the TITLE's extension ("script.py" → python). Only a
+						// usable extension is passed — otherwise the editor keeps its default; the
+						// WebView side validates against the known language set (loadLanguage).
+						fileName={noteType === NoteType.Code && noteCodeTitleExtension(note.title) !== null ? note.title : undefined}
+						id={`note:${note.uuid}`}
+						// iOS lays this editor out UNDER its translucent header, and the WebView no longer
+						// insets its own content by the safe area (see DOM_HOST_WEBVIEW_PROPS) — so the offset
+						// has to be stated, exactly as the checklist editor states it. Android's header is
+						// opaque and the editor already starts below it, so the padding must not apply there.
+						//
+						// `+ 16` for the same reason the checklist adds it: this REPLACES the editor's own top
+						// padding rather than adding to it, so without it the first line sits flush against the
+						// header — which on a note opening with an H1 reads as touching it.
+						paddingTop={Platform.OS === "ios" ? headerHeight + 16 : undefined}
+						paddingBottom={insets.bottom}
+					/>
+				)}
+			</SeededEditor>
 		</Loading>
 	)
 }

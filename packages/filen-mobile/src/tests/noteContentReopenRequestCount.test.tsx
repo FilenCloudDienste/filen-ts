@@ -7,6 +7,7 @@
 
 import { vi, describe, it, expect, beforeEach, afterEach } from "vitest"
 vi.mock("@/lib/logger", async () => await import("@/tests/mocks/logger"))
+vi.mock("@/lib/i18n", async () => await import("@/tests/mocks/i18n"))
 
 const sdk = vi.hoisted(() => ({
 	getNoteContent: vi.fn()
