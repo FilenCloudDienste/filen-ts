@@ -1,6 +1,7 @@
 import { Relationships } from "../opc/relationships"
 import { SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetProtectedAction, type SheetRange } from "../sheet/protocol"
 import type { AxisShift } from "../xlsx/refs/axis"
+import { shiftRowRuns } from "../xlsx/refs/views"
 import { columnName } from "../sheet/refs/cellRef"
 import { SourceAxis } from "./write/axis"
 import { DEFAULT_FORMAT, DEFAULT_VIEW, XlsxSheet } from "../xlsx/read/worksheet"
@@ -88,7 +89,7 @@ export class OdsSheet extends XlsxSheet {
 	movedFrom = SHEET_MAX_ROWS
 
 	shiftSource(shift: AxisShift): { readonly apply: () => void; readonly revert: () => void } | null {
-		const before = { rowAxis: this.rowAxis, colAxis: this.colAxis, movedFrom: this.movedFrom }
+		const before = { rowAxis: this.rowAxis, colAxis: this.colAxis, movedFrom: this.movedFrom, runs: this.ownRuns }
 		const band = shift.band
 		let moved = this.movedFrom
 
@@ -100,15 +101,25 @@ export class OdsSheet extends XlsxSheet {
 		const after = {
 			rowAxis: this.rowAxis.shifted(shift, "rows", SHEET_MAX_ROWS),
 			colAxis: this.colAxis.shifted(shift, "cols", SHEET_MAX_COLS),
-			movedFrom: moved
+			movedFrom: moved,
+			// Moved rows take the runs along without the rows the store holds: such a row holds its properties itself, and
+			// takes them with it when it is deleted.
+			runs: shift.axis === "rows" && band === undefined ? shiftRowRuns(this.rowRuns ?? [], shift) : this.ownRuns
 		}
 
-		if (after.rowAxis === before.rowAxis && after.colAxis === before.colAxis && after.movedFrom === before.movedFrom) return null
+		if (
+			after.rowAxis === before.rowAxis &&
+			after.colAxis === before.colAxis &&
+			after.movedFrom === before.movedFrom &&
+			after.runs === before.runs
+		)
+			return null
 
 		const set = (values: typeof before): void => {
 			this.rowAxis = values.rowAxis
 			this.colAxis = values.colAxis
 			this.movedFrom = values.movedFrom
+			this.rowRuns = values.runs
 		}
 
 		return { apply: () => set(after), revert: () => set(before) }
@@ -210,12 +221,15 @@ function view(table: OdsTableView | undefined, settings: OdsSettings, active: bo
 	// PositionRight and PositionBottom. Frozen panes on either axis win, as a view holds one kind.
 	const splitX = table.horizontalSplitMode === 1 ? Math.max(0, table.horizontalSplitPosition) : 0
 	const splitY = table.verticalSplitMode === 1 ? Math.max(0, table.verticalSplitPosition) : 0
+	// With no rows frozen or split LibreOffice shows the bottom pane, scrolled to PositionBottom. Files that hold the row
+	// in PositionTop alone (saves of ours did) are read from there.
+	const topRow = frozenRows === 0 && splitY === 0 && table.positionBottom > 0 ? table.positionBottom : table.positionTop
 	const split =
 		frozenCols === 0 && frozenRows === 0 && (splitX > 0 || splitY > 0)
 			? {
 					x: splitX,
 					y: splitY,
-					topLeftRow: splitY > 0 ? Math.max(0, table.positionBottom) : Math.max(0, table.positionTop),
+					topLeftRow: splitY > 0 ? Math.max(0, table.positionBottom) : Math.max(0, topRow),
 					topLeftCol: splitX > 0 ? Math.max(0, table.positionRight) : Math.max(0, table.positionLeft)
 				}
 			: null
@@ -227,11 +241,11 @@ function view(table: OdsTableView | undefined, settings: OdsSettings, active: bo
 				? {
 						rows: frozenRows,
 						cols: frozenCols,
-						topLeftRow: frozenRows > 0 ? table.positionBottom : table.positionTop,
+						topLeftRow: frozenRows > 0 ? table.positionBottom : topRow,
 						topLeftCol: frozenCols > 0 ? table.positionRight : table.positionLeft
 					}
 				: null,
-		topRow: table.positionTop,
+		topRow,
 		leftCol: table.positionLeft,
 		activeRow: row,
 		activeCol: col,

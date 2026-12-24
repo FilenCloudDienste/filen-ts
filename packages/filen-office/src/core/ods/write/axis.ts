@@ -8,16 +8,19 @@ export class SourceAxis {
 	private readonly targets: Int32Array
 	private readonly sources: Int32Array
 	private readonly lengths: Int32Array
+	// Whether source positions were deleted: a tail deleted leaves the one run an untouched axis has, only shorter.
+	private readonly cut: boolean
 
-	private constructor(targets: Int32Array, sources: Int32Array, lengths: Int32Array) {
+	private constructor(targets: Int32Array, sources: Int32Array, lengths: Int32Array, cut: boolean) {
 		this.targets = targets
 		this.sources = sources
 		this.lengths = lengths
+		this.cut = cut
 	}
 
 	// Every position its own, up to `limit`.
 	static identity(limit: number): SourceAxis {
-		return new SourceAxis(Int32Array.of(0), Int32Array.of(0), Int32Array.of(limit))
+		return new SourceAxis(Int32Array.of(0), Int32Array.of(0), Int32Array.of(limit), false)
 	}
 
 	get runs(): number {
@@ -25,7 +28,7 @@ export class SourceAxis {
 	}
 
 	get identity(): boolean {
-		return this.targets.length === 1 && this.targets[0] === 0 && this.sources[0] === 0
+		return !this.cut && this.targets.length === 1 && this.targets[0] === 0 && this.sources[0] === 0
 	}
 
 	// The run holding target position `index`, -1 for none.
@@ -48,6 +51,19 @@ export class SourceAxis {
 		const run = this.runAt(index)
 
 		return run < 0 ? -1 : (this.sources[run] ?? 0) + index - (this.targets[run] ?? 0)
+	}
+
+	// The first new target position at or after `index`, one past the last run where none is before it.
+	nextNew(index: number): number {
+		let run = this.runAt(index)
+		let next = index
+
+		while (run >= 0) {
+			next = (this.targets[run] ?? 0) + (this.lengths[run] ?? 0)
+			run = this.targets[run + 1] === next ? run + 1 : -1
+		}
+
+		return next
 	}
 
 	// The target position of source position `index`, -1 when it was deleted.
@@ -127,6 +143,7 @@ export class SourceAxis {
 		const targets: number[] = []
 		const sources: number[] = []
 		const lengths: number[] = []
+		let deleted = this.cut
 		const add = (target: number, source: number, length: number): void => {
 			const clipped = Math.min(length, limit - target)
 
@@ -169,11 +186,13 @@ export class SourceAxis {
 			if (end <= at) add(target, source, length)
 			else if (target >= cut) add(target - count, source, length)
 			else {
+				deleted = true
+
 				if (target < at) add(target, source, at - target)
 				if (end > cut) add(at, source + cut - target, end - cut)
 			}
 		})
 
-		return new SourceAxis(Int32Array.from(targets), Int32Array.from(sources), Int32Array.from(lengths))
+		return new SourceAxis(Int32Array.from(targets), Int32Array.from(sources), Int32Array.from(lengths), deleted)
 	}
 }

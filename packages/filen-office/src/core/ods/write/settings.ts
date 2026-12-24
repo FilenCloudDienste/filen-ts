@@ -23,7 +23,8 @@ interface Item {
 }
 
 // The items a sheet's view comes to (settings.ts view() read backwards): frozen panes (split mode 2), else a split
-// window (mode 1, positions in pixels), else none.
+// window (mode 1, positions in pixels), else none. With no rows frozen or split LibreOffice shows the bottom pane, so
+// PositionBottom holds the view's row then, as PositionTop does for readers that take it from there.
 function viewItems(view: XlsxSheetView): Item[] {
 	const items: Item[] = [
 		{ name: "CursorPositionX", type: "int", value: String(view.activeCol) },
@@ -48,7 +49,7 @@ function viewItems(view: XlsxSheetView): Item[] {
 			{ name: "VerticalSplitPosition", type: "int", value: String(y) },
 			{ name: "ActiveSplitRange", type: "short", value: y > 0 ? (x > 0 ? "3" : "2") : x > 0 ? "1" : "2" },
 			{ name: "PositionRight", type: "int", value: String(x > 0 ? split.topLeftCol : 0) },
-			{ name: "PositionBottom", type: "int", value: String(y > 0 ? split.topLeftRow : 0) }
+			{ name: "PositionBottom", type: "int", value: String(y > 0 ? split.topLeftRow : view.topRow) }
 		)
 
 		return items
@@ -65,7 +66,7 @@ function viewItems(view: XlsxSheetView): Item[] {
 		// The pane the cursor is in: 3 bottom right, 2 bottom left, 1 top right (LibreOffice's ScSplitPos).
 		{ name: "ActiveSplitRange", type: "short", value: rows > 0 ? (cols > 0 ? "3" : "2") : cols > 0 ? "1" : "2" },
 		{ name: "PositionRight", type: "int", value: String(cols > 0 ? (frozen?.topLeftCol ?? view.leftCol + cols) : 0) },
-		{ name: "PositionBottom", type: "int", value: String(rows > 0 ? (frozen?.topLeftRow ?? view.topRow + rows) : 0) }
+		{ name: "PositionBottom", type: "int", value: String(rows > 0 ? (frozen?.topLeftRow ?? view.topRow + rows) : view.topRow) }
 	)
 
 	return items
@@ -106,7 +107,8 @@ export function emptySettings(version: string | undefined): string {
 
 // settings.xml with the views given, AutoCalculate where `autoCalculate` is given and HasColumnRowHeaders where
 // `headings` is; null when nothing in it
-// changes. A settings.xml without a view (no office:settings, no ooo:view-settings, no Views or no entry in it) gets
+// changes. The entries of sheets no longer there are removed: a sheet may have taken such a name since.
+// A settings.xml without a view (no office:settings, no ooo:view-settings, no Views or no entry in it) gets
 // the levels it lacks, as emptySettings has them, and is kept only when the views given then change something.
 export function writeSettings(
 	bytes: Uint8Array,
@@ -214,9 +216,10 @@ export function writeSettings(
 	}
 
 	const tables = elements(document, view).find(node => config(node, "config-item-map-named") && nameOf(node) === "Tables")
+	const listed = tables === undefined ? [] : elements(document, tables)
 	const entries = new Map<string, number>()
 
-	for (const entry of tables === undefined ? [] : elements(document, tables)) {
+	for (const entry of listed) {
 		const name = nameOf(entry)
 
 		if (name !== undefined) entries.set(name, entry)
@@ -239,6 +242,18 @@ export function writeSettings(
 			)
 	}
 
+	// Of entries sharing a name the last is the one read.
+	const sources = new Set(sheets.map(sheet => sheet.sourceName))
+	const orphans = listed.filter(entry => {
+		const name = nameOf(entry)
+
+		return name !== undefined && (!sources.has(name) || entries.get(name) !== entry)
+	})
+
+	// The map holds at least one entry.
+	if (tables !== undefined && orphans.length > 0 && orphans.length === listed.length && fresh.length === 0) editor.remove(tables)
+	else for (const orphan of orphans) editor.remove(orphan)
+
 	if (fresh.length > 0) {
 		if (tables !== undefined) editor.append(tables, fresh.join(""))
 		else
@@ -248,15 +263,15 @@ export function writeSettings(
 	return editor.changed ? editor.serialize() : null
 }
 
-// A view as settings.ts reads it, for telling whether an edit changed it.
+// A view as settings.ts reads it, for telling whether an edit changed it. On an axis not frozen or split there is one
+// position, the view's own: a pane's first row or column there says nothing.
 export function sameView(a: XlsxSheetView, b: XlsxSheetView): boolean {
-	const frozen = (view: XlsxSheetView): string =>
-		view.frozen === null ? "" : `${view.frozen.rows},${view.frozen.cols},${view.frozen.topLeftRow},${view.frozen.topLeftCol}`
+	const panes = (rows: number, cols: number, first: { readonly topLeftRow: number; readonly topLeftCol: number }): string =>
+		`${rows},${cols},${rows > 0 ? first.topLeftRow : ""},${cols > 0 ? first.topLeftCol : ""}`
+	const frozen = (view: XlsxSheetView): string => (view.frozen === null ? "" : panes(view.frozen.rows, view.frozen.cols, view.frozen))
 	// Frozen panes win over a split window, as viewItems writes them.
 	const split = (view: XlsxSheetView): string =>
-		view.split === undefined || view.frozen !== null
-			? ""
-			: `${view.split.x},${view.split.y},${view.split.topLeftRow},${view.split.topLeftCol}`
+		view.split === undefined || view.frozen !== null ? "" : panes(view.split.y, view.split.x, view.split)
 
 	return (
 		frozen(a) === frozen(b) &&
