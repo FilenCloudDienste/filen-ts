@@ -27,13 +27,24 @@ export function fullscreenSupported(): boolean {
 	return typeof document !== "undefined" && (document.fullscreenEnabled || webkitDocument().webkitFullscreenEnabled === true)
 }
 
+async function leaveFullscreen(): Promise<void> {
+	if (typeof document.exitFullscreen === "function") {
+		await document.exitFullscreen()
+	} else {
+		webkitDocument().webkitExitFullscreen?.()
+	}
+}
+
+// Leaves fullscreen when `element` holds it; another element's fullscreen stays.
+export function exitFullscreenOf(element: Element): void {
+	if (fullscreenElement() === element) {
+		void leaveFullscreen().catch(() => undefined)
+	}
+}
+
 export async function toggleFullscreen(element: HTMLElement): Promise<void> {
 	if (fullscreenElement() === element) {
-		if (typeof document.exitFullscreen === "function") {
-			await document.exitFullscreen()
-		} else {
-			webkitDocument().webkitExitFullscreen?.()
-		}
+		await leaveFullscreen()
 
 		return
 	}

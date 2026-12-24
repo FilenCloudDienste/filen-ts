@@ -1,4 +1,14 @@
-import { use, useEffect, useRef, useState, type FocusEvent, type MouseEvent, type PointerEvent } from "react"
+import {
+	use,
+	useEffect,
+	useEffectEvent,
+	useLayoutEffect,
+	useRef,
+	useState,
+	type FocusEvent,
+	type MouseEvent,
+	type PointerEvent
+} from "react"
 import { useTranslation } from "react-i18next"
 import { MaximizeIcon, MinimizeIcon, PauseIcon, PictureInPicture2Icon, PlayIcon, XIcon } from "lucide-react"
 import { cn, formatSecondsToMediaClock } from "@filen/shared"
@@ -12,7 +22,7 @@ import { Spinner } from "@/components/ui/spinner"
 import { MEDIA_GLASS_SURFACE_CLASS } from "@/components/ui/surface"
 import { PlaybackRateMenu } from "@/features/preview/components/playbackRateMenu"
 import { CONTROLS_IDLE_MS, controlsVisible, IdleTimer } from "@/lib/media/autoHide.logic"
-import { fullscreenSupported, toggleFullscreen, useIsFullscreen } from "@/lib/media/fullscreen"
+import { exitFullscreenOf, fullscreenSupported, toggleFullscreen, useIsFullscreen } from "@/lib/media/fullscreen"
 import { handlePlayerKeyDown, measureFrameInterval, seekPlayerTo } from "@/lib/media/playerKeyboard"
 import { SeekCoalescer } from "@/lib/media/seekCoalescer.logic"
 import { useVideoRepeat } from "@/lib/media/videoRepeat"
@@ -250,6 +260,27 @@ export function VideoPlayer({
 		}
 	}, [failed, signals])
 
+	// The failure's buttons are outside the container and take no input while it is in fullscreen. A hidden <video> keeps
+	// the focus in Chromium, and with it the arrow keys that page: the player gives it up, the overlay's popup takes it.
+	// Only once fullscreen has ended, as nothing outside its element can take the focus before.
+	useEffect(() => {
+		if (!failed || container === null) {
+			return
+		}
+
+		if (fullscreen) {
+			exitFullscreenOf(container)
+
+			return
+		}
+
+		const focused = document.activeElement
+
+		if (focused instanceof HTMLElement && container.contains(focused)) {
+			focused.blur()
+		}
+	}, [failed, fullscreen, container])
+
 	// Shown on its first picture in motion, with its frame size.
 	useEffect(() => {
 		if (video === null || shown === null) {
@@ -316,8 +347,11 @@ export function VideoPlayer({
 		toggleMediaPlayback(event.currentTarget)
 	}
 
+	// The picture is no control: focused, it does not hold the controls on screen.
 	function handleFocus(event: FocusEvent<HTMLDivElement>): void {
-		setKeyboardFocus(event.target.matches(":focus-visible"))
+		const target: Element = event.target
+
+		setKeyboardFocus(target !== video && target.matches(":focus-visible"))
 	}
 
 	function handleBlur(event: FocusEvent<HTMLDivElement>): void {
@@ -420,6 +454,8 @@ export function VideoPlayer({
 							codec={silentCodec}
 							container={container}
 							onDismiss={() => {
+								// The focused button goes with the notice.
+								video?.focus({ preventScroll: true })
 								setGapDismissed(true)
 							}}
 						/>
@@ -434,27 +470,21 @@ export function VideoPlayer({
 							<Spinner className="size-6" />
 						</div>
 					) : paused ? (
-						<MediaTooltip
-							label={t("audio:play")}
-							action="media.playPause"
+						<CentrePlayButton
 							container={container}
-						>
-							<button
-								type="button"
-								aria-label={t("audio:play")}
-								className={cn(
-									"absolute flex size-16 items-center justify-center rounded-full transition-[background-color,scale] duration-150 outline-none hover:bg-black/80 focus-visible:ring-3 focus-visible:ring-ring/50 active:scale-97 motion-reduce:transition-none",
-									MEDIA_GLASS_SURFACE_CLASS
-								)}
-								onClick={() => {
-									if (video !== null) {
-										playMedia(video)
-									}
-								}}
-							>
-								<PlayIcon className="size-7 translate-x-0.5 fill-current" />
-							</button>
-						</MediaTooltip>
+							onPlay={() => {
+								if (video !== null) {
+									// Safari leaves a clicked button without focus.
+									video.focus({ preventScroll: true })
+									playMedia(video)
+								}
+							}}
+							onFocusLost={() => {
+								video?.focus({ preventScroll: true })
+								// React hears no focus event during its own commit.
+								setKeyboardFocus(false)
+							}}
+						/>
 					) : null}
 					<div
 						role="group"
@@ -588,6 +618,52 @@ export function VideoPlayer({
 				</div>
 			</div>
 		</div>
+	)
+}
+
+// The big Play over a paused picture. It goes when playback starts and while a seek loads; `onFocusLost` runs when it
+// goes with the focus, which would otherwise fall outside the player and its keys.
+function CentrePlayButton({
+	container,
+	onPlay,
+	onFocusLost
+}: {
+	container: HTMLElement | null
+	onPlay: () => void
+	onFocusLost: () => void
+}) {
+	const { t } = useTranslation("audio")
+	const [button, setButton] = useState<HTMLButtonElement | null>(null)
+	const focusLost = useEffectEvent(onFocusLost)
+
+	// A layout effect's cleanup runs before the button leaves the document, while it still has the focus.
+	useLayoutEffect(() => {
+		return () => {
+			if (button !== null && document.activeElement === button) {
+				focusLost()
+			}
+		}
+	}, [button])
+
+	return (
+		<MediaTooltip
+			label={t("play")}
+			action="media.playPause"
+			container={container}
+		>
+			<button
+				ref={setButton}
+				type="button"
+				aria-label={t("play")}
+				className={cn(
+					"absolute flex size-16 items-center justify-center rounded-full transition-[background-color,scale] duration-150 outline-none hover:bg-black/80 focus-visible:ring-3 focus-visible:ring-ring/50 active:scale-97 motion-reduce:transition-none",
+					MEDIA_GLASS_SURFACE_CLASS
+				)}
+				onClick={onPlay}
+			>
+				<PlayIcon className="size-7 translate-x-0.5 fill-current" />
+			</button>
+		</MediaTooltip>
 	)
 }
 

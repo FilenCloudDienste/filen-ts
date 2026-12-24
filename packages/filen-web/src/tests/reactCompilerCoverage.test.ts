@@ -450,6 +450,7 @@ describe("React Compiler coverage", () => {
 		["src/components/media/mediaTime.tsx", "MediaDuration"],
 		["src/components/media/volumeControl.tsx", "VolumeControl"],
 		["src/features/preview/components/videoPlayer.tsx", "VideoPlayer"],
+		["src/features/preview/components/videoPlayer.tsx", "CentrePlayButton"],
 		["src/features/preview/components/videoPlayer.tsx", "PlaybackSpeedMenu"],
 		["src/features/preview/components/videoPlayer.tsx", "PictureInPictureButton"],
 		["src/features/preview/components/videoPlayer.tsx", "FullscreenButton"],

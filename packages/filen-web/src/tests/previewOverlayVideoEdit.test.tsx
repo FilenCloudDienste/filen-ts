@@ -19,6 +19,9 @@ const mocks = vi.hoisted(() => ({
 const harness = vi.hoisted(() => ({
 	props: null as VideoEditorProps | null,
 	previewable: true,
+	// While `hold`, a source read settles only through `releaseSource`.
+	hold: false,
+	releaseSource: null as (() => void) | null,
 	disposed: 0,
 	exporting: false,
 	openSave: vi.fn(),
@@ -50,7 +53,19 @@ vi.mock("@/features/photos/queries/photos", () => ({
 vi.mock("@/features/preview/components/mediaViewer", () => ({ MediaViewer: () => createElement("div", { "data-testid": "player" }) }))
 vi.mock("@/features/preview/videoEdit/client", () => ({
 	createVideoEditClient: () => ({
-		loadSource: () => Promise.resolve({ ...FAKE_INFO, previewable: harness.previewable }),
+		loadSource: () => {
+			const info = { ...FAKE_INFO, previewable: harness.previewable }
+
+			if (!harness.hold) {
+				return Promise.resolve(info)
+			}
+
+			return new Promise(resolve => {
+				harness.releaseSource = () => {
+					resolve(info)
+				}
+			})
+		},
 		dispose: () => {
 			harness.disposed++
 		}
@@ -153,6 +168,8 @@ async function openEditor(): Promise<void> {
 beforeEach(() => {
 	harness.props = null
 	harness.previewable = true
+	harness.hold = false
+	harness.releaseSource = null
 	harness.disposed = 0
 	harness.exporting = false
 	harness.splices = []
@@ -199,6 +216,48 @@ describe("PreviewOverlay — video editing", () => {
 			expect(harness.toastError).toHaveBeenCalledWith("This video can't be edited in this browser.")
 		})
 		expect(screen.queryByTestId("video-editor")).toBeNull()
+		expect(harness.disposed).toBe(1)
+	})
+
+	it("stops opening the editor when another video comes on screen", async () => {
+		const items = [
+			video("66666666-6666-6666-6666-666666666666", "first.mp4"),
+			video("77777777-7777-7777-7777-777777777777", "second.mp4")
+		]
+		const overlay = (index: number) =>
+			createElement(PreviewOverlay, {
+				variant: "drive" as const,
+				items,
+				index,
+				onStep: vi.fn(),
+				onClose: vi.fn(),
+				onItemRemoved: vi.fn()
+			})
+
+		harness.previewable = false
+		harness.hold = true
+
+		const view = render(overlay(0))
+
+		fireEvent.click(await screen.findByRole("button", { name: "Edit video" }))
+		await waitFor(() => {
+			expect(screen.getByRole("button", { name: "Edit video" }).hasAttribute("disabled")).toBe(true)
+		})
+		expect(harness.disposed).toBe(0)
+
+		view.rerender(overlay(1))
+
+		await waitFor(() => {
+			expect(screen.getByRole("button", { name: "Edit video" }).hasAttribute("disabled")).toBe(false)
+		})
+		expect(harness.disposed).toBe(1)
+
+		await act(async () => {
+			harness.releaseSource?.()
+			await Promise.resolve()
+		})
+
+		expect(harness.toastError).not.toHaveBeenCalled()
 		expect(harness.disposed).toBe(1)
 	})
 

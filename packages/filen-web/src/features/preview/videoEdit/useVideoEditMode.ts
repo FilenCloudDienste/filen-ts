@@ -29,12 +29,16 @@ export function useVideoEditMode(createClient: (item: DriveItem) => VideoEditCli
 	state: VideoEditState | null
 	entering: boolean
 	enter: (item: DriveItem, frozenUuid: string) => Promise<EnterVideoEditOutcome>
+	// Stops an entry still reading its source; an open editor stays.
+	cancelEntry: () => void
 	exit: () => void
 } {
 	const [state, setState] = useState<VideoEditState | null>(null)
 	const [entering, setEntering] = useState(false)
-	// Bumped by every entry, exit and unmount: an entry that finds it moved on was overtaken and ends its client.
-	const attempt = useRef(0)
+	// The client of the entry still reading its source. Whatever overtakes the entry (another one, an exit, an unmount)
+	// takes it from here and ends it at once: every client shares one preview worker, where a late end would close the
+	// next one's source.
+	const pending = useRef<VideoEditClient | null>(null)
 
 	useEffect(() => {
 		if (state === null) {
@@ -49,31 +53,48 @@ export function useVideoEditMode(createClient: (item: DriveItem) => VideoEditCli
 	}, [state])
 
 	useEffect(() => {
-		const current = attempt
+		const current = pending
 
 		return () => {
-			current.current++
+			current.current?.dispose()
+			current.current = null
 		}
 	}, [])
 
+	const cancelEntry = (): void => {
+		const client = pending.current
+
+		if (client === null) {
+			return
+		}
+
+		pending.current = null
+		client.dispose()
+		setEntering(false)
+	}
+
 	const enter = async (item: DriveItem, frozenUuid: string): Promise<EnterVideoEditOutcome> => {
-		const id = ++attempt.current
+		cancelEntry()
+
 		const client = createClient(item)
 
+		pending.current = client
 		setEntering(true)
 
 		const info = await client.loadSource().catch((error: unknown) => {
-			log.error("video-edit", "reading the source failed", error)
+			// An overtaken entry's read is cut off by its client's end.
+			if (pending.current === client) {
+				log.error("video-edit", "reading the source failed", error)
+			}
 
 			return null
 		})
 
-		if (id !== attempt.current) {
-			client.dispose()
-
+		if (pending.current !== client) {
 			return "superseded"
 		}
 
+		pending.current = null
 		setEntering(false)
 
 		if (info === null) {
@@ -95,10 +116,9 @@ export function useVideoEditMode(createClient: (item: DriveItem) => VideoEditCli
 	}
 
 	const exit = (): void => {
-		attempt.current++
-		setEntering(false)
+		cancelEntry()
 		setState(null)
 	}
 
-	return { state, entering, enter, exit }
+	return { state, entering, enter, cancelEntry, exit }
 }

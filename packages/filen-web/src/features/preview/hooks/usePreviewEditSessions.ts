@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from "react"
+import { useEffect, useEffectEvent, useRef, useState, useSyncExternalStore } from "react"
 import type { DriveItem } from "@/features/drive/lib/item"
 import type { DriveVariant } from "@/features/drive/lib/preferences"
 import { canEditImage, canEditVideo } from "@/features/drive/lib/previewSave.logic"
@@ -57,6 +57,17 @@ export function usePreviewEditSessions({ variant, asText, driveItem, rawDriveIte
 			exitVideoMode()
 		}
 	}, [videoStale, exitVideoMode])
+
+	const slotUuid = rawDriveItem?.data.uuid
+	const versionUuid = driveItem?.data.uuid
+	const cancelVideoEntry = useEffectEvent(videoMode.cancelEntry)
+
+	// Another file or version on screen while the editor is still opening stops the opening.
+	useEffect(() => {
+		return () => {
+			cancelVideoEntry()
+		}
+	}, [slotUuid, versionUuid])
 
 	// The slot shows a video the editor may open: in the user's own drive, in a container the export reads, and not
 	// already found to have no picture this browser shows.
