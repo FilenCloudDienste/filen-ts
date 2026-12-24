@@ -239,6 +239,9 @@ function OfflineListbox({ rows, onOpenDirectory, scrollElement: sharedScroller, 
 		return selection.has(row.uuid) ? rows.filter(candidate => selection.has(candidate.uuid)) : [row]
 	}
 
+	// Decided once per selection: targetsOf reads every row.
+	const selectionOffersMenu = selection.size < 2 || hasActions(menuActionsOf(rows.filter(row => selection.has(row.uuid))))
+
 	function handleKeyDown(event: KeyboardEvent<HTMLDivElement>): void {
 		nav.handleKeyDown(event)
 	}
@@ -297,6 +300,7 @@ function OfflineListbox({ rows, onOpenDirectory, scrollElement: sharedScroller, 
 								nav.setCursor(index)
 								setSelection(new Set([row.uuid]))
 							}}
+							offersMenu={selectionOffersMenu || !selection.has(row.uuid)}
 							targetsOf={targetsOf}
 							onOpenDirectory={onOpenDirectory}
 							registerRef={registerRef}
@@ -403,6 +407,8 @@ interface OfflineRowProps {
 	onToggle: () => void
 	// A right-click outside the selection: the selection becomes this row.
 	onRetarget: () => void
+	// Whether the rows its menu acts on have anything to offer.
+	offersMenu: boolean
 	targetsOf: (row: OfflineListRow) => OfflineListRow[]
 	onOpenDirectory: (row: OfflineListRow) => void
 	registerRef: (index: number, el: HTMLDivElement | null) => void
@@ -420,6 +426,7 @@ function OfflineRow({
 	onOpen,
 	onToggle,
 	onRetarget,
+	offersMenu,
 	targetsOf,
 	onOpenDirectory,
 	registerRef
@@ -442,7 +449,14 @@ function OfflineRow({
 			: ""
 
 	return (
-		<ContextMenu>
+		<ContextMenu
+			onOpenChange={(open, details) => {
+				// Cancelled, not disabled: a disabled trigger lets the browser's own menu through.
+				if (open && !offersMenu) {
+					details.cancel()
+				}
+			}}
+		>
 			<ContextMenuTrigger
 				render={
 					<div
@@ -508,6 +522,7 @@ function OfflineRow({
 									label={t("driveItemMenuTrigger")}
 									reveal="row"
 									tabIndex={active ? 0 : -1}
+									disabled={!offersMenu}
 								/>
 								<DropdownMenuContent align="end">
 									<OfflineRowMenuItems
@@ -536,6 +551,28 @@ function OfflineRow({
 	)
 }
 
+interface OfflineMenuActions {
+	open: boolean
+	// The marked items to retry and to remove, by uuid.
+	retry: string[]
+	remove: string[]
+}
+
+// What a menu on `targets` offers: Open on one row alone, Retry and Remove on the marked items among them.
+function menuActionsOf(targets: readonly OfflineListRow[]): OfflineMenuActions {
+	const roots = targets.filter(target => target.root)
+
+	return {
+		open: targets.length === 1,
+		retry: roots.filter(root => root.state === "error").map(rowUuid),
+		remove: roots.map(rowUuid)
+	}
+}
+
+function hasActions(actions: OfflineMenuActions): boolean {
+	return actions.open || actions.retry.length > 0 || actions.remove.length > 0
+}
+
 // A row's menu, behind a right-click and its ⋯ trigger alike: Open on the row itself, Retry and Remove on the marked
 // items among the rows it acts on (the selection it is part of), each one store call. Mounted only while open, so the
 // selection is read then.
@@ -554,13 +591,11 @@ function OfflineRowMenuItems({
 }) {
 	const { t } = useTranslation("drive")
 	const { Item } = family
-	const targets = targetsOf(row)
-	const roots = targets.filter(target => target.root).map(rowUuid)
-	const failed = targets.filter(target => target.root && target.state === "error").map(rowUuid)
+	const actions = menuActionsOf(targetsOf(row))
 
 	return (
 		<>
-			{targets.length === 1 ? (
+			{actions.open ? (
 				<Item
 					disabled={!opens(row)}
 					onClick={() => {
@@ -571,21 +606,21 @@ function OfflineRowMenuItems({
 					{t("driveActionOpen")}
 				</Item>
 			) : null}
-			{failed.length > 0 ? (
+			{actions.retry.length > 0 ? (
 				<Item
 					disabled={!online}
 					onClick={() => {
-						void retryOffline(failed)
+						void retryOffline(actions.retry)
 					}}
 				>
 					<RotateCwIcon aria-hidden="true" />
 					{t("driveOfflineRetry")}
 				</Item>
 			) : null}
-			{roots.length > 0 ? (
+			{actions.remove.length > 0 ? (
 				<Item
 					onClick={() => {
-						void unmarkOffline(roots)
+						void unmarkOffline(actions.remove)
 					}}
 				>
 					<Trash2Icon aria-hidden="true" />

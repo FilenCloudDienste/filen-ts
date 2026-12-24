@@ -1,3 +1,4 @@
+import { compareNamesThenIds } from "@filen/shared"
 import type {
 	DesktopOfflineEntry,
 	DesktopOfflineItem,
@@ -29,11 +30,9 @@ export interface OfflineListRow {
 	storedFiles: number | null
 }
 
-const NAME_ORDER = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" })
-
-// Directories first, then by name as people read numbers.
+// Directories first, then in the name order every other list uses.
 function sortRows(rows: OfflineListRow[]): OfflineListRow[] {
-	return rows.sort((a, b) => (a.kind === b.kind ? NAME_ORDER.compare(a.name, b.name) : a.kind === "directory" ? -1 : 1))
+	return rows.sort((a, b) => (a.kind === b.kind ? compareNamesThenIds(a.name, a.uuid, b.name, b.uuid) : a.kind === "directory" ? -1 : 1))
 }
 
 export function offlineRowsOfItems(items: readonly DesktopOfflineItem[]): OfflineListRow[] {

@@ -408,6 +408,24 @@ describe("DirectoryListing offline", () => {
 		})
 	})
 
+	it("the fallback says everything is hidden, not empty, when it left out every entry", async () => {
+		hiddenPref.current = true
+		offline.listDirectory.mockResolvedValue({
+			ok: true,
+			value: [entry({ uuid: "env", name: ".env", kind: "file" }), entry({ uuid: "git", name: ".git", kind: "directory" })]
+		})
+		renderListing("drive", "marked")
+		expect(await screen.findByText("Everything here is hidden")).toBeTruthy()
+		expect(screen.queryByText("This directory is empty")).toBeNull()
+		expect(offlineRowUuids()).toEqual([])
+
+		cleanup()
+		offline.listDirectory.mockResolvedValue({ ok: true, value: [] })
+		renderListing("drive", "marked")
+		expect(await screen.findByText("This directory is empty")).toBeTruthy()
+		expect(screen.queryByText("Everything here is hidden")).toBeNull()
+	})
+
 	it("offline search inside a hidden directory hides only by the path below it", async () => {
 		hiddenPref.current = true
 		offline.listDirectory.mockResolvedValue({

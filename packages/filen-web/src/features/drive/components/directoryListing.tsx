@@ -3,7 +3,7 @@ import { createPortal } from "react-dom"
 import { useTranslation } from "react-i18next"
 import { useNavigate } from "@tanstack/react-router"
 import { useShallow } from "zustand/shallow"
-import { CircleAlertIcon, EyeOffIcon } from "lucide-react"
+import { CircleAlertIcon } from "lucide-react"
 import {
 	resolveEffectiveSort,
 	resolveEffectiveViewMode,
@@ -100,6 +100,7 @@ import { DriveDetailsHost } from "@/features/drive/components/detailsPanel"
 import { driveDetailsPanel } from "@/features/drive/store/useDriveDetailsPanel"
 import { useWindowBarSlot } from "@/features/shell/lib/windowBarSlot"
 import { EmptyState } from "@/features/drive/components/emptyState"
+import { AllHiddenMessage } from "@/features/drive/components/allHiddenMessage"
 import { LoadingState } from "@/components/loadingState"
 import { PendingState } from "@/components/pendingState"
 import { DriveRow } from "@/features/drive/components/driveRow"
@@ -1211,19 +1212,9 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 
 	const isSearchTruncated = search.active && search.total > BigInt(resolvedCount)
 	const searchFooterVisible = search.active && (search.status === "background" || isSearchTruncated)
-	// Every row that exists here was removed by the display filter — the "No matches"/"Nothing here
-	// yet" states below would both lie, so this one takes their place and names the way back.
+	// Every row that exists here was removed by the display filter: AllHiddenMessage takes the place of the
+	// "No matches"/"Nothing here yet" states below.
 	const allHidden = sortedItems.length === 0 && hiddenCount > 0
-
-	function renderAllHiddenEmpty(): ReactNode {
-		return (
-			<EmptyMessage
-				icon={EyeOffIcon}
-				title={t("driveHiddenItemsAllHiddenTitle")}
-				description={t("driveHiddenItemsAllHiddenBody", { setting: t("driveShowHiddenItems"), display: t("driveDisplay") })}
-			/>
-		)
-	}
 
 	// Right-clicking the listing's own empty space — between tiles, below the last row, an empty
 	// directory's placeholder — opens what the directory offers as a destination (destinationMenu.tsx) and
@@ -1242,7 +1233,7 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 
 	function renderEmptyListing(): ReactNode {
 		return allHidden ? (
-			renderAllHiddenEmpty()
+			<AllHiddenMessage />
 		) : localSearchActive ? (
 			// The local-filter empty state — a non-matching query on a non-empty listing reads as "no matches", never
 			// the generic "nothing here yet" onboarding copy (same distinction the contacts list makes for its own search).
@@ -1604,7 +1595,7 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 							) : sortedItems.length === 0 ? (
 								withOfflineSearchHits(
 									<div className="flex flex-1 overflow-y-auto">
-										{allHidden ? renderAllHiddenEmpty() : <NoResultsMessage />}
+										{allHidden ? <AllHiddenMessage /> : <NoResultsMessage />}
 									</div>
 								)
 							) : (

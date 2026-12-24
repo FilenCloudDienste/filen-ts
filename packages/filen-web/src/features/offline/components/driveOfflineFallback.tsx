@@ -7,6 +7,7 @@ import type { DesktopOfflineEntry, DesktopOfflineSearchWithin } from "@filen/sha
 import { useDebouncedValue } from "@/lib/useDebouncedValue"
 import { LoadingState } from "@/components/loadingState"
 import { PendingState } from "@/components/pendingState"
+import { AllHiddenMessage } from "@/features/drive/components/allHiddenMessage"
 import type { DriveItem } from "@/features/drive/lib/item"
 import { SETCONFIG_DEBOUNCE_MS } from "@/features/drive/lib/searchStatus.logic"
 import { offlineDirectoryQueryOptions, offlineItemsQueryOptions, offlineSearchQueryOptions } from "@/features/offline/queries/offline"
@@ -37,7 +38,7 @@ export function OfflineDirectoryFallback({
 		hideHidden && entries !== undefined && entries !== null ? entries.filter(entry => !isHiddenName(entry.name)) : entries
 	)
 
-	if (directoryQuery.isError || directoryQuery.data === null) {
+	if (directoryQuery.isError || entries === null) {
 		return (
 			<PendingState
 				fetchStatus="paused"
@@ -48,6 +49,15 @@ export function OfflineDirectoryFallback({
 
 	if (rows === null) {
 		return <LoadingState size="lg" />
+	}
+
+	// Entries, but no rows: all of them hidden.
+	if (rows.length === 0 && entries !== undefined && entries.length > 0) {
+		return (
+			<div className="flex flex-1 overflow-y-auto">
+				<AllHiddenMessage />
+			</div>
+		)
 	}
 
 	return (

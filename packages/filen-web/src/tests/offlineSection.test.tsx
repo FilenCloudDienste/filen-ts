@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import type { ReactNode } from "react"
+import { compareNames } from "@filen/shared"
 import type { DesktopOfflineEntry, DesktopOfflineItem, DesktopOfflineStatus } from "@filen/shared/desktop"
 import "@/lib/i18n"
 
@@ -444,6 +445,91 @@ describe("OfflineEntryList", () => {
 			new Map([["r", "own"]])
 		)
 	}
+
+	it("orders names as every other list does, directories first, whatever the store's order", () => {
+		const names = ["résumé.pdf", "_draft.docx", "10 end.docx", "(old) plan.docx", "resume.pdf", "2 body.docx", "1 intro.docx"]
+		const rowsOf = (ordered: readonly string[]) =>
+			offlineRowsOfEntries(
+				[...ordered, "zz"].map(name => ({
+					uuid: name,
+					root: "r",
+					parentUuid: "r",
+					kind: name === "zz" ? ("directory" as const) : ("file" as const),
+					name,
+					path: name,
+					size: 1,
+					mime: null,
+					lastModified: null,
+					created: null,
+					timestamp: 0,
+					color: null,
+					stableUuid: null,
+					stored: true
+				})),
+				new Set(),
+				new Map([["r", "own"]])
+			).map(row => row.name)
+		const expected = ["zz", ...[...names].sort(compareNames)]
+
+		expect(expected.slice(1, 6)).toEqual(["1 intro.docx", "2 body.docx", "10 end.docx", "(old) plan.docx", "_draft.docx"])
+		expect(rowsOf(names)).toEqual(expected)
+		expect(rowsOf(names.toReversed())).toEqual(expected)
+	})
+
+	it("several rows with nothing to offer open no menu; with a marked item among them, or one row alone, they do", async () => {
+		const rows = fileRows(3).map((row, index) => (index === 2 ? { ...row, root: true } : row))
+
+		render(
+			<OfflineEntryList
+				rows={rows}
+				emptyTitle=""
+				onOpenDirectory={vi.fn()}
+			/>
+		)
+
+		const trigger = (name: string) => within(rowOf(name)).getByRole("button", { name: "More actions" })
+
+		fireEvent.click(rowOf("file 000.txt"))
+		fireEvent.click(rowOf("file 001.txt"), { ctrlKey: true })
+
+		// The browser's own menu stays away too.
+		expect(fireEvent.contextMenu(rowOf("file 001.txt"))).toBe(false)
+		expect(screen.queryByRole("menu")).toBeNull()
+
+		// The dead trigger keeps its focus and leaves the selection alone.
+		act(() => {
+			trigger("file 001.txt").focus()
+		})
+		expect(document.activeElement).toBe(trigger("file 001.txt"))
+		expect(trigger("file 001.txt").getAttribute("aria-disabled")).toBe("true")
+		fireEvent.mouseDown(trigger("file 001.txt"))
+		fireEvent.click(trigger("file 001.txt"))
+		expect(screen.queryByRole("menu")).toBeNull()
+		expect(rowOf("file 000.txt").getAttribute("aria-selected")).toBe("true")
+
+		// A row outside the selection keeps its own.
+		expect(trigger("file 002.txt").getAttribute("aria-disabled")).not.toBe("true")
+
+		fireEvent.click(rowOf("file 002.txt"), { ctrlKey: true })
+		expect(trigger("file 001.txt").getAttribute("aria-disabled")).not.toBe("true")
+		fireEvent.contextMenu(rowOf("file 001.txt"))
+
+		const menu = await screen.findByRole("menu")
+
+		expect(
+			within(menu)
+				.getAllByRole("menuitem")
+				.map(one => one.textContent)
+		).toEqual(["Remove offline copy"])
+		fireEvent.keyDown(menu, { key: "Escape", code: "Escape" })
+		await waitFor(() => {
+			expect(screen.queryByRole("menu")).toBeNull()
+		})
+
+		fireEvent.click(rowOf("file 000.txt"))
+		fireEvent.contextMenu(rowOf("file 000.txt"))
+		expect(within(await screen.findByRole("menu")).getByRole("menuitem", { name: "Open" })).toBeTruthy()
+	})
 
 	it("merged, PageDown moves a screenful of the shared scroller, not of every row", () => {
 		const scroller = document.createElement("div")
