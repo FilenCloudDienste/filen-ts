@@ -76,6 +76,10 @@ const KEEP_TOLERANCE = 0.01
 
 const ALIGNS: readonly PdfTextAlign[] = ["left", "center", "right"]
 
+export function textAlignOf(annotation: PDFAnnotation): PdfTextAlign {
+	return ALIGNS[annotation.getQuadding()] ?? "left"
+}
+
 function numbers(value: PDFObject, length: number): number[] | null {
 	if (!value.isArray() || value.length !== length) return null
 
@@ -133,7 +137,7 @@ export function textSpecOf(annotation: PDFAnnotation, rotation: number): TurnedT
 		font,
 		size: appearance.size,
 		color: rgbOf(appearance.color) ?? [0, 0, 0],
-		align: ALIGNS[annotation.getQuadding()] ?? "left",
+		align: textAlignOf(annotation),
 		width,
 		height,
 		// MuPDF pads the text twice the border width.

@@ -5,9 +5,9 @@ import { canMove, hitAnnotation, moveDrag, selectPointer, type SelectCommit, typ
 import { clampPoint, clampRect, distance, TOOL_CLICK_SLOP, type ToolKey, type ToolPage, type ToolPointer, type ToolStep } from "./types"
 
 // The text box tool: place a box (drag, click or keyboard), then type into the overlay editor the host shows over it.
-// Done (or a press outside the box) commits the text; Escape, or no text, drops it. Editing an existing box is the
-// same editing state with its ref (the engine hides that annotation while the editor stands in for it). A press on an
-// existing box picks it up and moves it as the select tool does; a click on it edits it.
+// Done (or a press outside the box) commits the text; Escape, or no text, drops it. The box grows with the text typed.
+// Editing an existing box is the same editing state with its ref (the editor covers that annotation, still drawn under
+// it). A press on an existing box picks it up and moves it as the select tool does; a click on it edits it.
 // A callout is a text box with a leader line: the press is the spot it points at, and the box follows the pointer to
 // where the release puts it (a click puts it up and to the right). Placed from the keyboard, its leader points at the
 // first free corner diagonally out from the box, lower left first.
@@ -16,7 +16,10 @@ export const TEXT_BOX_SIZE: RectSize = { width: 200, height: 40 }
 
 export interface TextBoxEditing {
 	readonly page: number
+	// The box as it stands, grown with its text.
 	readonly rect: PdfRect
+	// The box as it was placed or opened, once it has grown.
+	readonly placed?: PdfRect
 	readonly text: string
 	// The box being edited; absent for a new one.
 	readonly id?: number
@@ -143,8 +146,16 @@ export function textBoxFinish(state: TextBoxState): ToolStep<TextBoxState, TextB
 	}
 }
 
-export function textBoxInput(state: TextBoxState, text: string): TextBoxState {
-	return state.editing === null ? state : { ...state, editing: { ...state.editing, text } }
+// Text typed. `grow` answers the rect the text needs, from the box as it was placed or opened (that rect itself where the
+// text fits): the box never gets smaller than that, and one whose text is as it opened stays as it was.
+export function textBoxInput(state: TextBoxState, text: string, grow: (rect: PdfRect) => PdfRect = rect => rect): TextBoxState {
+	if (state.editing === null) return state
+
+	const { placed: before, ...editing } = state.editing
+	const placed = before ?? editing.rect
+	const rect = editing.opened !== undefined && sameText(text, editing.opened) ? placed : grow(placed)
+
+	return { ...state, editing: { ...editing, text, rect, ...(rect === placed ? {} : { placed }) } }
 }
 
 // Whether the step ended a new box with nothing to commit (no text, or Escape): the host ends the tool as it does

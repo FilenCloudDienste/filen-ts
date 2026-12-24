@@ -409,6 +409,51 @@ describe("text boxes in embedded fonts", () => {
 	)
 
 	it(
+		"lays a box's changed text or face out for the rect that comes with the change",
+		async () => {
+			const source = makePdf({ pages: 1 })
+			const engine = startEngine(source)
+
+			await engine.open()
+
+			const id = await addBox(engine.client, { rect: [72, 100, 272, 140], text: "Short", font: "Arimo" })
+			const text = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen LAST"
+
+			for (const [command, args] of [
+				["annotations.text", { page: 0, id, text, rect: [72, 100, 272, 220] }],
+				["annotations.style", { page: 0, id, style: { font: "Cousine" }, rect: [72, 100, 272, 260] }]
+			] as const) {
+				const layout = await engine.client.call("annotationTextPrepare", { command, args })
+
+				if (layout === null) throw new Error("no layout")
+
+				const { bytes, entries } = layout
+
+				await engine.client.call("dispatch", { command, args: { ...args, layout: { bytes, entries } } })
+			}
+
+			const [info] = await annotations(engine.client)
+
+			expect(info).toMatchObject({ font: "Cousine", rect: [72, 100, 272, 260] })
+
+			const document = reopen(await saved(engine.client, source))
+			const [box] = freeTexts(document)
+
+			if (box === undefined) throw new Error("no text box")
+
+			const [, top, , bottom] = textBounds(box)
+
+			expect(shownText(box)).toContain("LAST")
+			expect(top).toBeGreaterThan(95)
+			expect(bottom).toBeLessThanOrEqual(260)
+			// More lines than the box had room for.
+			expect(bottom - top).toBeGreaterThan(60)
+			document.destroy()
+		},
+		TIMEOUT
+	)
+
+	it(
 		"keeps the laid-out text through a move and an opacity change, refuses a relayout without one, and undoes",
 		async () => {
 			const source = makePdf({ pages: 1 })

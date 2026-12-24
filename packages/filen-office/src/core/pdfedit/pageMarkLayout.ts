@@ -1,7 +1,7 @@
 import { PdfFontSet, type PdfFontAssets, type PdfFontFaceRequest } from "../pdfwrite/fonts"
 import { PdfWriter, type PdfAbortSignal } from "../pdfwrite/writer"
 import { markCharacters, markColor, markFont, pageMarkTexts, placeMarkLines, type PdfPageMarks } from "./pageMarks"
-import { breakLines, drawShapedLine, overlayBytes, PX_PER_PT, shapeLine } from "./textLayout"
+import { breakLines, drawnText, drawShapedLine, missingGlyphs, overlayBytes, PX_PER_PT, shapeLine } from "./textLayout"
 
 // Page marks laid out into one overlay PDF with a page per marked page, each the size of its page's display box (so it
 // grafts with the identity). One writer and one font set for every page: the faces are embedded once, and grafting the
@@ -17,7 +17,7 @@ export interface PageMarksLayoutRequest {
 
 export interface PageMarksLayout {
 	readonly bytes: Uint8Array
-	// Characters no bundled face can draw (shown as .notdef).
+	// Above zero: the marks have characters no bundled face can draw (shown as .notdef).
 	readonly missing: number
 }
 
@@ -30,7 +30,7 @@ export async function layoutPageMarks(request: PageMarksLayoutRequest): Promise<
 	try {
 		const font = markFont(style)
 		const face: PdfFontFaceRequest = { family: font.label, bold: font.bold, italic: font.italic, slot: "hAnsi" }
-		const characters = markCharacters(spec)
+		const characters = drawnText(markCharacters(spec))
 		const pending = fonts.prepare(characters, 0, characters.length, face)
 
 		if (pending !== undefined) await pending
@@ -45,7 +45,8 @@ export async function layoutPageMarks(request: PageMarksLayoutRequest): Promise<
 			const size = request.pages[ordinal] ?? { width: 0, height: 0 }
 			const page = writer.beginPage(size.width * PX_PER_PT, size.height * PX_PER_PT)
 
-			for (const { slot, text } of pageMarkTexts(spec, ordinal, count)) {
+			for (const { slot, text: written } of pageMarkTexts(spec, ordinal, count)) {
+				const text = drawnText(written)
 				const lines = breakLines(fonts, face, text, style.size, null)
 				const shaped = lines.map(line => shapeLine(fonts, face, text, line))
 				const placements = placeMarkLines(
@@ -69,12 +70,7 @@ export async function layoutPageMarks(request: PageMarksLayoutRequest): Promise<
 			await writer.endPage(page)
 		}
 
-		const bytes = overlayBytes(await writer.finish())
-		let missing = 0
-
-		for (const value of fonts.missing().values()) missing += value
-
-		return { bytes, missing }
+		return { bytes: overlayBytes(await writer.finish()), missing: missingGlyphs(fonts) }
 	} finally {
 		fonts.close()
 	}

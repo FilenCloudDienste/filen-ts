@@ -83,36 +83,39 @@ function parseQuery(value: unknown): RedactionQuery | null {
 	return isRedactionTerms(patterns) ? { terms: value["terms"], presets: value["presets"], patterns } : null
 }
 
-// The text lines of a page with their characters' edges (left to right), from its structured text.
+// The text lines of a page with their characters' edges (left to right, whichever way a line reads), from its structured
+// text.
 export function pageTextGeometry(page: Mupdf.PDFPage): PdfTextGeometryLine[] {
 	const stext = page.toStructuredText("")
 	const lines: PdfTextGeometryLine[] = []
-	let edges: number[] = []
+	let chars: (readonly [number, number])[] = []
 	let rect: [number, number, number, number] | null = null
+	// Right-to-left characters less the others.
+	let rtl = 0
 	const end = (): void => {
-		if (rect !== null && edges.length > 1) lines.push({ rect, edges })
+		if (rect !== null) lines.push({ rect, edges: edgesOf(chars), ...(rtl > 0 ? { rtl: true } : {}) })
 
-		edges = []
+		chars = []
 		rect = null
+		rtl = 0
 	}
 
 	stext.walk({
 		beginLine: () => {
 			end()
 		},
-		onChar: (_char, _origin, _font, _size, quad) => {
+		onChar: (_char, _origin, _font, _size, quad, _color, bidi) => {
 			const x0 = Math.min(quad[0], quad[2], quad[4], quad[6])
 			const x1 = Math.max(quad[0], quad[2], quad[4], quad[6])
 			const y0 = Math.min(quad[1], quad[3], quad[5], quad[7])
 			const y1 = Math.max(quad[1], quad[3], quad[5], quad[7])
 
-			if (rect === null) {
-				rect = [x0, y0, x1, y1]
-				edges.push(x0)
-			} else rect = [Math.min(rect[0], x0), Math.min(rect[1], y0), Math.max(rect[2], x1), Math.max(rect[3], y1)]
-
-			// Edges stay ascending: a character drawn left of the last (right-to-left runs) adds none.
-			edges.push(Math.max(x1, edges[edges.length - 1] ?? x1))
+			rect =
+				rect === null
+					? [x0, y0, x1, y1]
+					: [Math.min(rect[0], x0), Math.min(rect[1], y0), Math.max(rect[2], x1), Math.max(rect[3], y1)]
+			chars.push([x0, x1])
+			rtl += (bidi & 1) === 1 ? 1 : -1
 		},
 		endLine: () => {
 			end()
@@ -122,6 +125,22 @@ export function pageTextGeometry(page: Mupdf.PDFPage): PdfTextGeometryLine[] {
 	stext.destroy()
 
 	return lines
+}
+
+// The edges of a line's characters by where they stand: a right-to-left run comes in reading order, from the right.
+// Overlapping characters (marks drawn over a letter) keep them ascending.
+function edgesOf(chars: (readonly [number, number])[]): number[] {
+	chars.sort((a, b) => a[0] - b[0] || a[1] - b[1])
+
+	let right = chars[0]?.[0] ?? 0
+	const edges = [right]
+
+	for (const [, x1] of chars) {
+		right = Math.max(right, x1)
+		edges.push(right)
+	}
+
+	return edges
 }
 
 type Handlers = { readonly [K in ProtectOp]: PdfRequestHandler<K> }

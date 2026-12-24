@@ -2,6 +2,7 @@ import {
 	attachmentDisplayName,
 	measureUnitForLocale,
 	PDF_PRESET_STAMPS,
+	type PdfAnnotationInfo,
 	type PdfMarkupKind,
 	type PdfMeasureKind,
 	type PdfMeasureUnit,
@@ -37,13 +38,41 @@ import type { PreviewKey } from "@/lib/i18n"
 
 export type AnnotationMode = "select" | "hand" | "textBox" | "draw" | "markup" | "shape" | "measure" | "stamp" | "note" | "attach"
 
-// A new text box: Helvetica 12 pt, black, left-aligned (the popover changes its colour and opacity afterwards).
-export const ANNOTATION_TEXT_STYLE: {
+export interface AnnotationTextStyle {
 	readonly font: PdfTextFont
 	readonly size: number
 	readonly color: PdfRgb
 	readonly align: PdfTextAlign
-} = { font: "Helv", size: 12, color: [0, 0, 0], align: "left" }
+}
+
+// A new text box: Helvetica 12 pt, black, left-aligned (the popover changes its colour and opacity afterwards).
+export const ANNOTATION_TEXT_STYLE: AnnotationTextStyle = { font: "Helv", size: 12, color: [0, 0, 0], align: "left" }
+
+// An existing text box's style, a new one's where it names none.
+export function textBoxStyle(info: PdfAnnotationInfo): AnnotationTextStyle {
+	return {
+		font: info.font ?? ANNOTATION_TEXT_STYLE.font,
+		size: info.size ?? ANNOTATION_TEXT_STYLE.size,
+		color: info.color ?? ANNOTATION_TEXT_STYLE.color,
+		align: info.align ?? ANNOTATION_TEXT_STYLE.align
+	}
+}
+
+const PAPER: PdfRgb = [1, 1, 1]
+const DARK_PAPER: PdfRgb = [0.25, 0.25, 0.25]
+// Text lighter than this (relative luma) does not read on white.
+const LIGHT_TEXT = 0.8
+
+// What covers an existing text box while its text is typed over it: its own fill, else white, or dark under light text.
+// Null where that would cover the page around the box too.
+export function textBoxPaper(info: PdfAnnotationInfo): PdfRgb | null {
+	if (info.withLeader === true) return null
+	if (info.interiorColor !== null) return info.interiorColor
+
+	const [red, green, blue] = textBoxStyle(info).color
+
+	return 0.299 * red + 0.587 * green + 0.114 * blue > LIGHT_TEXT ? DARK_PAPER : PAPER
+}
 
 interface Variant<Id extends string> {
 	readonly id: Id

@@ -25,7 +25,6 @@ export {
 	setAnnotationStyle,
 	setAnnotationText,
 	setCalloutAnchor,
-	setHiddenForEditing,
 	type PdfAnnotationStyle
 } from "./edit"
 export { flattenAnnotations } from "./flatten"

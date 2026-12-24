@@ -84,14 +84,18 @@ const FONT_STACKS: Readonly<Record<PdfTextFont, string>> = {
 	Caladea: `"${fillFaceFamily("Caladea")}", Caladea, Cambria, Georgia, serif`
 }
 
+export function textFontStack(font: PdfTextFont): string {
+	return FONT_STACKS[font]
+}
+
 export function fillFontStack(font: PdfFillFont): string {
-	return FONT_STACKS[fillTextFont(font)]
+	return textFontStack(fillTextFont(font))
 }
 
 let measure: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null = null
 
-// Widths of `text`'s lines in `font` at `size` points.
-export function lineWidths(text: string, size: number, font: PdfFillFont): number[] {
+// Widths of `parts` in the font `stack` at `size` points.
+export function textWidths(parts: readonly string[], size: number, stack: string): number[] {
 	measure ??=
 		typeof OffscreenCanvas === "function"
 			? new OffscreenCanvas(1, 1).getContext("2d")
@@ -100,9 +104,14 @@ export function lineWidths(text: string, size: number, font: PdfFillFont): numbe
 	const context = measure
 
 	// Without a canvas: a monospace face's advance, wider than any proportional face's average.
-	if (context === null) return text.split("\n").map(line => line.length * size * 0.6)
+	if (context === null) return parts.map(part => part.length * size * 0.6)
 
-	context.font = `${String(size)}px ${fillFontStack(font)}`
+	context.font = `${String(size)}px ${stack}`
 
-	return text.split("\n").map(line => context.measureText(line).width)
+	return parts.map(part => context.measureText(part).width)
+}
+
+// Widths of `text`'s lines in `font` at `size` points.
+export function lineWidths(text: string, size: number, font: PdfFillFont): number[] {
+	return textWidths(text.split("\n"), size, fillFontStack(font))
 }

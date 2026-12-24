@@ -736,10 +736,12 @@ export class PdfPagesController {
 						return
 					}
 
-					const overlay = await session.engine.call("marksPrepare", { pages: marked, spec })
-					const result = await session.dispatch("pageMarks.add", { pages: marked, overlay, kind: spec.kind }, undefined, [
-						overlay.buffer
+					const { bytes, missing } = await session.engine.call("marksPrepare", { pages: marked, spec })
+					const result = await session.dispatch("pageMarks.add", { pages: marked, overlay: bytes, kind: spec.kind }, undefined, [
+						bytes.buffer
 					])
+
+					if (missing) session.onMissingGlyphs?.()
 
 					this.changed(
 						result,

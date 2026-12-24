@@ -86,6 +86,8 @@ export interface PdfFontSetOptions {
 	readonly resolve?: PdfFaceResolver
 	readonly signal?: { readonly aborted: boolean }
 	readonly maxEmbeddedFaceBytes?: number
+	// prepare() rejects when a fallback the text needs does not load, instead of leaving its characters .notdef.
+	readonly requireFallbacks?: boolean
 }
 
 export class PdfFontLoadError extends Error {
@@ -122,6 +124,7 @@ export class PdfFontSet {
 	private readonly resolver: PdfFaceResolver
 	private readonly signal: { readonly aborted: boolean } | undefined
 	private readonly maxEmbedded: number
+	private readonly requireFallbacks: boolean
 	private readonly faces = new Map<string, Face>()
 	private readonly resolved = new Map<string, Resolved>()
 	private readonly used: EmbeddedPdfFont[] = []
@@ -135,6 +138,7 @@ export class PdfFontSet {
 		this.resolver = options.resolve ?? defaultResolver
 		this.signal = options.signal
 		this.maxEmbedded = options.maxEmbeddedFaceBytes ?? DEFAULT_MAX_EMBEDDED
+		this.requireFallbacks = options.requireFallbacks === true
 	}
 
 	// Loads what shaping text[start, end) with `flags` (the SHAPE_* flags shape() is given) needs. Undefined when
@@ -150,7 +154,15 @@ export class PdfFontSet {
 		const needed = this.fallbacksNeeded(text, start, end, request, resolved, flags)
 		const loads = needed.filter(face => face.state === "pending").map(face => this.loadFace(face))
 
-		return loads.length === 0 ? undefined : Promise.all(loads).then(() => this.prepare(text, start, end, request, flags))
+		if (loads.length === 0) return undefined
+
+		return Promise.all(loads).then(() => {
+			const failed = this.requireFallbacks ? needed.find(face => face.state === "failed") : undefined
+
+			if (failed !== undefined) throw new PdfFontLoadError(failed.key, this.errors.get(failed))
+
+			return this.prepare(text, start, end, request, flags)
+		})
 	}
 
 	shape(text: string, start: number, end: number, request: PdfFontFaceRequest, options: PdfShapeOptions): PdfShapedText {
@@ -400,7 +412,7 @@ export class PdfFontSet {
 
 	private readonly errors = new WeakMap<Face, unknown>()
 
-	// The request's own face must load; fallbacks may fail (their characters then stay .notdef).
+	// The request's own face must load; fallbacks may fail (their characters then stay .notdef) unless requireFallbacks.
 	private async loadPrimary(face: Face): Promise<void> {
 		await this.loadFace(face)
 
@@ -426,7 +438,7 @@ export class PdfFontSet {
 		const code = scriptCode(script)
 		const cp = cps[0] ?? 0
 		const symbols = symbolFamilies(cp)
-		const symbolClass = symbols === MATH_FIRST ? 1 : symbols === SYMBOLS_FIRST ? 2 : code === "Zyyy" && isCjkSymbol(cp) ? 3 : 0
+		const symbolClass = symbols === MATH_FIRST ? 1 : symbols === SYMBOLS_FIRST ? 2 : isCjkSymbol(cp) ? 3 : 0
 		const key = `${code}\u0000${String(symbolClass)}\u0000${request.language ?? ""}`
 		let lists = this.candidateLists.get(resolved)
 
@@ -712,7 +724,8 @@ function sameRun(a: number, b: number): boolean {
 }
 
 // Spaces, punctuation and marks (Common and Inherited) inside text a fallback face draws stay in that face
-// when it has them, so a run is not cut into fonts at every space.
+// when it has them, so a run is not cut into fonts at every space. A CJK symbol beside another script does not
+// spread its face: the digits and punctuation around it belong to that script's text.
 function stickCommonFaces(cps: Uint32Array, scripts: Uint8Array, faceOf: (Face | null)[], primary: Face): void {
 	const count = cps.length
 	const common = (k: number): boolean => {
@@ -730,6 +743,7 @@ function stickCommonFaces(cps: Uint32Array, scripts: Uint8Array, faceOf: (Face |
 			const face = faceOf[neighbour]
 
 			if (face === undefined || face === null || face === primary || faceOf[k] !== primary || !common(k)) continue
+			if (isCjkSymbol(cps[neighbour] ?? 0) && !CJK.has(scriptCode(scripts[neighbour] ?? 0))) continue
 			if (scripts[k] !== scripts[neighbour] || !covers(face, [cps[k] ?? 0])) continue
 
 			faceOf[k] = face
@@ -822,15 +836,16 @@ function resolveScripts(cps: Uint32Array): Uint8Array {
 }
 
 // Noto families for a script, the CJK ones by language: Japanese kana and kanji in JP, Hangul in KR,
-// traditional Chinese in TC, everything else Han in SC. Then the symbol and math faces for code points in
-// their blocks, whatever script the neighbouring text resolved them to.
+// traditional Chinese in TC, everything else Han in SC. They also draw the CJK symbols, full-width letters and
+// ideographic space beside another script. Then the symbol and math faces for code points in their blocks, whatever
+// script the neighbouring text resolved them to.
 function fallbackFamilies(code: string, language: string | undefined, cp: number): readonly FallbackFamily[] {
 	const symbols = symbolFamilies(cp)
 	const lang = (language ?? "").toLowerCase()
 	let preferred: string | undefined
 	let families: FallbackFamily[]
 
-	if (CJK.has(code) || (code === "Zyyy" && isCjkSymbol(cp))) {
+	if (CJK.has(code) || isCjkSymbol(cp)) {
 		if (code === "Hang" || lang.startsWith("ko")) preferred = "noto-sans-kr"
 		else if (lang.startsWith("ja") || ((code === "Hira" || code === "Kana") && !lang.startsWith("zh"))) preferred = "noto-sans-jp"
 		else if (/^zh-(hant|tw|hk|mo)/.test(lang) || code === "Bopo") preferred = "noto-sans-tc"

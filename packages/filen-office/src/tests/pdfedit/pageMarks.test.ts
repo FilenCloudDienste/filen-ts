@@ -238,9 +238,10 @@ describe("page marks in the engine", () => {
 
 			await engine.open()
 
-			const overlay = await engine.client.call("marksPrepare", { pages: [0, 2], spec: BATES })
+			const { bytes: overlay, missing } = await engine.client.call("marksPrepare", { pages: [0, 2], spec: BATES })
 			let result = await engine.client.call("dispatch", { command: "pageMarks.add", args: { pages: [0, 2], overlay, kind: "bates" } })
 
+			expect(missing).toBe(false)
 			expect(result.pages).toEqual([0, 2])
 			expect(result.state).toMatchObject({ dirty: true, canUndo: true, undoLabel: "pageMarks.add" })
 
@@ -253,7 +254,10 @@ describe("page marks in the engine", () => {
 
 			const watermark = await engine.client.call("marksPrepare", { pages: [1], spec: WATERMARK })
 
-			await engine.client.call("dispatch", { command: "pageMarks.add", args: { pages: [1], overlay: watermark, kind: "watermark" } })
+			await engine.client.call("dispatch", {
+				command: "pageMarks.add",
+				args: { pages: [1], overlay: watermark.bytes, kind: "watermark" }
+			})
 			expect(await text(1)).toContain("CONFIDENTIAL")
 
 			await engine.client.call("undo", {})

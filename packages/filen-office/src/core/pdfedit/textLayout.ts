@@ -56,7 +56,7 @@ export interface TextOverlay {
 	readonly width: number
 	// Where each line starts and ends along the baseline from the frame's origin, points; an empty one ends where it starts.
 	readonly extents: readonly (readonly [number, number])[]
-	// Characters no bundled face can draw (shown as .notdef).
+	// Above zero: the text has characters no bundled face can draw (shown as .notdef).
 	readonly missing: number
 }
 
@@ -71,9 +71,12 @@ export interface TextLine {
 }
 
 export async function layoutTextOverlay(request: TextOverlayRequest): Promise<TextOverlay> {
-	const { frame, style, text } = request
+	const { frame, style } = request
+	const text = drawnText(request.text)
 	const fonts = new PdfFontSet({
 		assets: request.assets,
+		// Boxes in place of a script's letters would stay in the page, a signature's for good.
+		requireFallbacks: true,
 		...(request.signal === undefined ? {} : { signal: request.signal })
 	})
 
@@ -90,6 +93,7 @@ export async function layoutTextOverlay(request: TextOverlayRequest): Promise<Te
 		if (pending !== undefined) await pending
 
 		const lines = breakLines(fonts, face, text, style.size, frame.width, baseDirection(frame))
+		const measured = missingGlyphs(fonts)
 		const writer = await PdfWriter.create({ deterministic: true, ...(request.signal === undefined ? {} : { signal: request.signal }) })
 		const page = writer.beginPage(request.pageWidth * PX_PER_PT, request.pageHeight * PX_PER_PT)
 		const [dx, dy] = frame.direction
@@ -131,14 +135,27 @@ export async function layoutTextOverlay(request: TextOverlayRequest): Promise<Te
 		await writer.endPage(page)
 
 		const bytes = overlayBytes(await writer.finish())
-		let missing = 0
 
-		for (const count of fonts.missing().values()) missing += count
-
-		return { bytes, lines: lines.length, width: widest, extents, missing }
+		return { bytes, lines: lines.length, width: widest, extents, missing: missingGlyphs(fonts) - measured }
 	} finally {
 		fonts.close()
 	}
+}
+
+// Text as it is drawn, every character in its place: no face has a glyph for a tab (a space stands for it) or for the
+// other line breaks (UAX #14 BK, NL and a carriage return of its own; a line feed stands for them).
+export function drawnText(text: string): string {
+	return text.replaceAll("\t", " ").replace(/\r(?!\n)|[\v\f\u0085\u2028\u2029]/gu, "\n")
+}
+
+// How often `fonts` shaped a character no face has, so far: also when only to measure it (breakLines), with the spaces
+// that hang past a line's end and are never drawn.
+export function missingGlyphs(fonts: PdfFontSet): number {
+	let missing = 0
+
+	for (const count of fonts.missing().values()) missing += count
+
+	return missing
 }
 
 function baseDirection({ rightToLeft }: TextOverlayFrame): BidiDirection {

@@ -48,6 +48,8 @@ export interface PdfSwapDeps {
 	mobile: boolean
 	// A change the engine refused (shown to the user).
 	onChangeFailed(error: unknown): void
+	// Text went into the document with characters no font here can draw (shown to the user).
+	onMissingGlyphs?(): void
 	// `change` with its page numbers following their pages until it runs (PdfPagesController.follow).
 	follow?(change: PdfChange): PdfChange
 }
@@ -63,6 +65,9 @@ interface Queued {
 	readonly change: PdfChange
 	readonly dropped: (() => void) | undefined
 }
+
+// The viewer's facts a session starts with. No outline: it is the engine's to read (null: the viewer read none).
+type KeptFacts = Omit<PdfDocumentFacts, "permissions" | "outline"> & Partial<Pick<PdfDocumentFacts, "outline">>
 
 interface Opened {
 	readonly engine: PdfEngine
@@ -88,7 +93,7 @@ export class PdfEditSwap {
 	// The saves holding the document now (each releases its own).
 	private readonly holds = new Set<object>()
 	// What a retry after "reopenFailed" opens (the saved file), and the facts it keeps.
-	private reopen: { readonly open: PdfEngineOpener; readonly facts: Omit<PdfDocumentFacts, "permissions"> } | null = null
+	private reopen: { readonly open: PdfEngineOpener; readonly facts: KeptFacts } | null = null
 
 	constructor(deps: PdfSwapDeps) {
 		this.deps = deps
@@ -148,8 +153,8 @@ export class PdfEditSwap {
 		this.accepted = password
 	}
 
-	private facts(): Promise<Omit<PdfDocumentFacts, "permissions">> {
-		return this.viewer === null ? Promise.resolve({ info: null, signatures: null, outline: null }) : readPdfDocumentFacts(this.viewer)
+	private facts(): Promise<KeptFacts> {
+		return this.viewer === null ? Promise.resolve({ info: null, signatures: null }) : readPdfDocumentFacts(this.viewer)
 	}
 
 	// Fetches and compiles the engine ahead of its first use.
@@ -320,7 +325,7 @@ export class PdfEditSwap {
 		return this.ready(engine, facts)
 	}
 
-	private async openOn(generation: number, open: PdfEngineOpener, facts: Omit<PdfDocumentFacts, "permissions">): Promise<Opened> {
+	private async openOn(generation: number, open: PdfEngineOpener, facts: KeptFacts): Promise<Opened> {
 		return this.ready(await open(this.accepted, this.onPoisoned(generation)), facts)
 	}
 
@@ -332,7 +337,7 @@ export class PdfEditSwap {
 
 	// The session on an opened engine (closed when it cannot be had). The document's restrictions are the engine's
 	// reading of the file it opened, with the password it holds (a protection a save changed included).
-	private async ready(engine: PdfEngine, facts: Omit<PdfDocumentFacts, "permissions">): Promise<Opened> {
+	private async ready(engine: PdfEngine, { outline, ...facts }: KeptFacts): Promise<Opened> {
 		try {
 			if (engine.opened.status !== "open") throw new Error("the editor could not unlock the document")
 
@@ -341,10 +346,21 @@ export class PdfEditSwap {
 			const document = MupdfPdfDocument.open(engine.client, {
 				pageCount: state.pageCount,
 				tileSize: this.deps.mobile ? PDF_TILE_MOBILE : PDF_TILE_DESKTOP,
-				facts: { ...facts, permissions }
+				facts: { ...facts, outline: outline ?? null, permissions }
 			})
 
-			return { engine, session: new PdfEditSessionModel(engine.client, document, state) }
+			return {
+				engine,
+				session: new PdfEditSessionModel(
+					engine.client,
+					// A next revision reads its outline from the engine once a view wants it.
+					outline === undefined ? document.next([], state.pageCount, true) : document,
+					state,
+					() => {
+						this.deps.onMissingGlyphs?.()
+					}
+				)
+			}
 		} catch (error) {
 			void engine.close()
 
@@ -427,7 +443,8 @@ export class PdfEditSwap {
 
 		const generation = ++this.generation
 		const { facts } = phase.session.getSnapshot().document
-		const kept = { info: facts.info, signatures: facts.signatures, outline: facts.outline }
+		// The bookmarks may have changed since the viewer read them: the fresh engine reads the saved file's.
+		const kept = { info: facts.info, signatures: facts.signatures }
 
 		void phase.engine.close()
 

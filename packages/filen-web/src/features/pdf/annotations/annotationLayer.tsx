@@ -1,6 +1,12 @@
 import { useEffect, useEffectEvent, useId, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent } from "react"
 import { useTranslation } from "react-i18next"
-import type { PdfAnnotationInfo, PdfPoint, PdfPresetStamp, PdfRect } from "@filen/office/core/pdfedit/annotations"
+import {
+	CALLOUT_BORDER,
+	type PdfAnnotationInfo,
+	type PdfPoint,
+	type PdfPresetStamp,
+	type PdfRect
+} from "@filen/office/core/pdfedit/annotations"
 import type { PdfCommandResult } from "@filen/office/core/pdfedit"
 import { isImeKeydown } from "@filen/shared/keymap"
 import { isMupdfDocument, type PdfEditSessionModel } from "@filen/office/react/pdfedit"
@@ -77,6 +83,8 @@ import {
 	readingOrder,
 	shapeKindOf,
 	stampVariantOf,
+	textBoxPaper,
+	textBoxStyle,
 	type AnnotationMode
 } from "@/features/pdf/annotations/annotationTools.logic"
 import {
@@ -88,7 +96,9 @@ import {
 	type PageSpace
 } from "@/features/pdf/annotations/pageSpace.logic"
 import { editShown } from "@/features/pdf/annotations/shownEdit"
+import { changeText, fitTextBox, grownRect, loadTextBoxFace, textBoxLook } from "@/features/pdf/annotations/textBoxFit"
 import { usePageRotate } from "@/features/pdf/annotations/usePageRotate"
+import { textFontStack } from "@/features/pdf/fillSign/fillSign.logic"
 import { useAnnouncement } from "@/features/pdf/tools/liveRegion"
 import type { PdfToolContext, PdfToolOverlayProps } from "@/features/pdf/tools/registry"
 import "@filen/office/css/pdfedit.css"
@@ -248,6 +258,8 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 	} | null>(null)
 	const [select, setSelect] = useState<SelectState>(SELECT_IDLE)
 	const [textBox, setTextBox] = useState<TextBoxState>(TEXT_BOX_IDLE)
+	// The existing text box last opened for typing, as last read.
+	const [openedBox, setOpenedBox] = useState<PdfAnnotationInfo | null>(null)
 	const [ink, setInk] = useState<InkState>(INK_IDLE)
 	const [markup, setMarkup] = useState<MarkupState>(() => markupTool(markupKindOf(variant)))
 	const [shape, setShape] = useState<ShapeState>(() => shapeTool(shapeKindOf(variant)))
@@ -355,9 +367,7 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 			const ref = { page: commit.page, id: commit.id }
 
 			context.edit(session =>
-				commit.text.trim() === ""
-					? session.dispatch("annotations.delete", ref)
-					: session.dispatchText("annotations.text", { ...ref, text: commit.text })
+				commit.text.trim() === "" ? session.dispatch("annotations.delete", ref) : changeText(session, store, ref, commit.text)
 			)
 
 			return
@@ -390,12 +400,21 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 		)
 	}
 
+	const openBox = (info: PdfAnnotationInfo): void => {
+		setOpenedBox(info)
+		// The viewer does not know all of the box's look and place: the editor, about to be needed anyway, tells them.
+		context.swap.warm()
+		void loadTextBoxFace(textBoxStyle(info).font)
+	}
+
 	// One text box step: an edit that ends is done with (its editor's blur must not end it again); a new box dropped
 	// with nothing to commit ends the tool as a placed one does.
 	const stepTextBox = (step: ToolStep<TextBoxState, TextBoxCommit | TextBoxMove>): void => {
 		const before = textBox
 
 		setTextBox(step.state)
+
+		if (step.state.editing?.id !== undefined && before.move?.selected != null) openBox(before.move.selected)
 
 		if ((before.editing === null) !== (step.state.editing === null)) dropped.current = before.editing !== null
 
@@ -840,11 +859,18 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 	const restyle = (info: PdfAnnotationInfo, change: PdfAnnotationStyleChange): void => {
 		if (info.locked || !context.editable) return
 
-		// Opacity leaves a text box's text as laid out.
-		context.edit(session =>
-			info.type === "FreeText" && (change.font !== undefined || change.color !== undefined || change.width !== undefined)
-				? session.dispatchText("annotations.style", { page: info.page, id: info.id, style: change })
-				: session.dispatch("annotations.style", { page: info.page, id: info.id, style: change })
+		const ref = { page: info.page, id: info.id }
+		const { font } = change
+
+		// Opacity leaves a text box's text as laid out; another face may wrap it to more lines.
+		context.edit(async session =>
+			info.type === "FreeText" && (font !== undefined || change.color !== undefined || change.width !== undefined)
+				? session.dispatchText("annotations.style", {
+						...ref,
+						style: change,
+						...(font === undefined ? {} : await grownRect(session, ref, { font }))
+					})
+				: session.dispatch("annotations.style", { ...ref, style: change })
 		)
 	}
 
@@ -871,6 +897,7 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 
 		dropped.current = false
 		store.select(null)
+		openBox(info)
 		setTextBox(textBoxEdit(info.page, info.id, info.rect, info.text))
 	}
 
@@ -937,6 +964,24 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 							? textBox.placement
 							: null
 	const editing = textBox.editing?.page === page ? textBox.editing : null
+	const existing = editing?.id === undefined ? null : openedBox
+	const read = engine && existing !== null ? annotations.find(info => info.id === editing?.id) : undefined
+
+	// Opened from the viewer's annotations: the edit goes on, its text kept, on the box as the editor reads it.
+	if (editing?.id !== undefined && read !== undefined && read !== openedBox) {
+		const opened = textBoxEdit(page, editing.id, read.rect, editing.opened ?? editing.text)
+		const look = textBoxLook(read)
+
+		setOpenedBox(read)
+		setTextBox(textBoxInput(opened, editing.text, rect => fitTextBox(rect, space.box, editing.text, look)))
+	}
+
+	const boxStyle = existing === null ? ANNOTATION_TEXT_STYLE : textBoxStyle(existing)
+	const paper = existing === null ? null : textBoxPaper(existing)
+	const boxLook =
+		existing === null
+			? { ...boxStyle, border: editing?.anchor === undefined ? 0 : CALLOUT_BORDER, anchor: editing?.anchor }
+			: textBoxLook(existing)
 	const frameRect = selected === null ? null : select.drag?.moved === true ? select.drag.rect : selected.rect
 	const capturing = mode !== "select"
 	const popoverBox = selected === null || select.drag !== null || mode !== "select" ? null : viewBox(space, selected.rect)
@@ -1095,13 +1140,15 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 							rect={editing.rect}
 							box={space.box}
 							text={editing.text}
-							size={ANNOTATION_TEXT_STYLE.size}
+							size={boxStyle.size}
 							scale={space.scale}
-							color={ANNOTATION_TEXT_STYLE.color}
-							align={ANNOTATION_TEXT_STYLE.align}
+							color={boxStyle.color}
+							align={boxStyle.align}
+							fontFamily={textFontStack(boxStyle.font)}
+							{...(paper === null ? {} : { background: paper })}
 							label={t("previewPdfAnnotTextBoxEditor")}
 							onInput={text => {
-								setTextBox(textBoxInput(textBox, text))
+								setTextBox(textBoxInput(textBox, text, rect => fitTextBox(rect, space.box, text, boxLook)))
 							}}
 							onDone={() => {
 								if (dropped.current) return

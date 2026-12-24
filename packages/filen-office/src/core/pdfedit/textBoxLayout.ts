@@ -2,7 +2,7 @@ import type { BundledFamily } from "../fonts/substitutes"
 import { PdfFontSet, type PdfFontAssets, type PdfFontFaceRequest } from "../pdfwrite/fonts"
 import { PdfWriter, type PdfAbortSignal } from "../pdfwrite/writer"
 import { clamp01, type PdfRgb, type PdfTextAlign, type PdfTextFont } from "./annotations"
-import { breakLines, drawShapedLine, overlayBytes, PX_PER_PT, shapeLine } from "./textLayout"
+import { breakLines, drawnText, drawShapedLine, missingGlyphs, overlayBytes, PX_PER_PT, shapeLine } from "./textLayout"
 import { textFontFamily } from "./textFonts"
 
 // Text boxes' text laid out into one PDF with a page per box, each the size of the box's inner rectangle (points), for
@@ -27,8 +27,8 @@ export interface PdfTextBoxSpec {
 
 export interface PdfTextBoxLayout {
 	readonly bytes: Uint8Array
-	// Characters no bundled face can draw (shown as .notdef).
-	readonly missing: number
+	// Per box, whether its text has characters no bundled face can draw (shown as .notdef).
+	readonly missing: readonly boolean[]
 }
 
 const ASCENT = 0.8
@@ -45,10 +45,11 @@ function rgba(color: PdfRgb): number {
 }
 
 export async function layoutTextBoxes(
-	specs: readonly PdfTextBoxSpec[],
+	boxes: readonly PdfTextBoxSpec[],
 	assets: PdfFontAssets,
 	signal?: PdfAbortSignal
 ): Promise<PdfTextBoxLayout> {
+	const specs = boxes.map(box => ({ ...box, text: drawnText(box.text) }))
 	const fonts = new PdfFontSet({
 		assets,
 		// Families are the bundled ones by id.
@@ -64,12 +65,14 @@ export async function layoutTextBoxes(
 		}
 
 		const writer = await PdfWriter.create({ deterministic: true, ...(signal === undefined ? {} : { signal }) })
+		const missing: boolean[] = []
 
 		for (const spec of specs) {
 			const page = writer.beginPage(spec.width * PX_PER_PT, spec.height * PX_PER_PT)
 			const face = faceOf(spec)
 			const inner = spec.width - 2 * spec.padding
 			const lines = breakLines(fonts, face, spec.text, spec.size, inner > 0 ? inner : null)
+			const measured = missingGlyphs(fonts)
 			const color = rgba(spec.color)
 
 			lines.forEach((line, index) => {
@@ -92,15 +95,11 @@ export async function layoutTextBoxes(
 				})
 			})
 
+			missing.push(missingGlyphs(fonts) > measured)
 			await writer.endPage(page)
 		}
 
-		const bytes = overlayBytes(await writer.finish())
-		let missing = 0
-
-		for (const count of fonts.missing().values()) missing += count
-
-		return { bytes, missing }
+		return { bytes: overlayBytes(await writer.finish()), missing }
 	} finally {
 		fonts.close()
 	}

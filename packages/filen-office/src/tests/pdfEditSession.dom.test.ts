@@ -44,7 +44,7 @@ describe("PdfEditSessionModel.dispatchText", () => {
 	const ARGS = { page: 0, id: 4, text: "Привет" }
 
 	// An engine answering the layout request with `layouts` in turn, and each dispatch with the next of `dispatches`.
-	function textSession(layouts: (PdfTextLayout | null)[], dispatches: (PdfCommandResult | Error)[]) {
+	function textSession(layouts: (PdfTextLayout | null)[], dispatches: (PdfCommandResult | Error)[], onMissingGlyphs?: () => void) {
 		const call = vi.fn((op: string) => {
 			const next = op === "annotationTextPrepare" ? layouts.shift() : dispatches.shift()
 
@@ -57,7 +57,7 @@ describe("PdfEditSessionModel.dispatchText", () => {
 			facts: { info: null, permissions: null, signatures: null, outline: null }
 		})
 
-		return { model: new PdfEditSessionModel(engine, document, STATE), call }
+		return { model: new PdfEditSessionModel(engine, document, STATE, onMissingGlyphs), call }
 	}
 
 	const layout = (): PdfTextLayout => ({ bytes: new Uint8Array(4), entries: [{ self: true, key: "k" }] })
@@ -95,6 +95,58 @@ describe("PdfEditSessionModel.dispatchText", () => {
 		await model.dispatchText("annotations.importXfdf", { xfdf }, [xfdf.buffer])
 
 		expect(call).toHaveBeenLastCalledWith("dispatch", { command: "annotations.importXfdf", args: { xfdf }, pages: [] }, [xfdf.buffer])
+	})
+})
+
+describe("characters no font draws", () => {
+	const RESULT: PdfCommandResult = { pages: [0], state: STATE, widgets: [] }
+
+	function told(missing: boolean, dispatches: (PdfCommandResult | Error)[] = [RESULT]) {
+		const onMissingGlyphs = vi.fn()
+		const call = vi.fn((op: string) => {
+			if (op === "annotationTextPrepare")
+				return Promise.resolve({ bytes: new Uint8Array(4), entries: [{ self: true, key: "k" }], missing })
+
+			const next = dispatches.shift()
+
+			return next instanceof Error ? Promise.reject(next) : Promise.resolve(next)
+		})
+		const engine = { call, queued: vi.fn() } as unknown as PdfEditEngine
+		const document = MupdfPdfDocument.open(engine, {
+			pageCount: 1,
+			tileSize: 256,
+			facts: { info: null, permissions: null, signatures: null, outline: null }
+		})
+
+		return { model: new PdfEditSessionModel(engine, document, STATE, onMissingGlyphs), call, onMissingGlyphs }
+	}
+
+	it("are told once new text went in, and stay out of the command", async () => {
+		const { model, call, onMissingGlyphs } = told(true, [new PdfEngineError("badRequest", TEXT_LAYOUT_STALE), RESULT])
+
+		await model.dispatchText("annotations.text", { page: 0, id: 4, text: "👍" })
+
+		expect(onMissingGlyphs).toHaveBeenCalledTimes(1)
+		expect(call).toHaveBeenLastCalledWith(
+			"dispatch",
+			expect.objectContaining({
+				args: { page: 0, id: 4, text: "👍", layout: { bytes: expect.any(Uint8Array), entries: expect.any(Array) } }
+			}),
+			expect.any(Array)
+		)
+	})
+
+	it("are not told for text every font draws, a refused change, or one that leaves the text as it was", async () => {
+		const shown = told(false)
+		const refused = told(true, [new PdfEngineError("badRequest", "other")])
+		const kept = told(true, [RESULT, RESULT])
+
+		await shown.model.dispatchText("annotations.text", { page: 0, id: 4, text: "a" })
+		await expect(refused.model.dispatchText("annotations.text", { page: 0, id: 4, text: "👍" })).rejects.toThrow()
+		await kept.model.dispatchText("annotations.resize", { page: 0, id: 4, rect: [0, 0, 9, 9] })
+		await kept.model.dispatchText("annotations.style", { page: 0, id: 4, style: { size: 9 } })
+
+		for (const { onMissingGlyphs } of [shown, refused, kept]) expect(onMissingGlyphs).not.toHaveBeenCalled()
 	})
 })
 

@@ -95,6 +95,15 @@ export interface SigningStampText {
 	reason(reason: string): string
 }
 
+// The Unicode blocks of right-to-left scripts, and the marks RLM and ALM.
+const RIGHT_TO_LEFT = /[\u0590-\u08ff\u200f\ufb1d-\ufdff\ufe70-\ufefc\u{10800}-\u{10fff}\u{1e800}-\u{1efff}]/u
+
+// A value with right-to-left text in a first strong isolate (UAX #9 FSI, PDI): its digits keep their order beside a
+// left-to-right label. Any other value stays as it is, so Helvetica can still draw its line.
+function isolated(value: string): string {
+	return RIGHT_TO_LEFT.test(value) ? `\u2068${value}\u2069` : value
+}
+
 // The lines of text inside the placed signature, top to bottom.
 export function signatureStampLines(
 	summary: PdfSignerSummary,
@@ -102,9 +111,9 @@ export function signatureStampLines(
 	formattedDate: string,
 	text: SigningStampText
 ): string[] {
-	const lines = [text.signedBy(signerDisplayName(summary.signer)), text.date(formattedDate)]
+	const lines = [text.signedBy(isolated(signerDisplayName(summary.signer))), text.date(isolated(formattedDate))]
 
-	if (options.appearance === "details" && options.reason !== null) lines.push(text.reason(options.reason))
+	if (options.appearance === "details" && options.reason !== null) lines.push(text.reason(isolated(options.reason)))
 
 	return lines
 }

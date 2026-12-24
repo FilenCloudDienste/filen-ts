@@ -154,6 +154,42 @@ describe("tool overlays", () => {
 		expect(host.querySelector('[role="status"], [aria-live]')).toBeNull()
 	})
 
+	it("shows a text box's own face, and a background only where one is given", () => {
+		const show = (extra: { fontFamily?: string; background?: readonly [number, number, number] }): HTMLTextAreaElement => {
+			act(() => {
+				root.render(
+					<PdfTextBoxEditor
+						rect={[0, 0, 50, 20]}
+						box={[0, 0, 100, 100]}
+						text="Hi"
+						size={24}
+						scale={1}
+						color={[1, 0, 0]}
+						align="right"
+						label="Text box"
+						onInput={vi.fn()}
+						onDone={vi.fn()}
+						{...extra}
+					/>
+				)
+			})
+
+			const editor = host.querySelector("textarea")
+
+			if (editor === null) throw new Error("no editor")
+
+			return editor
+		}
+
+		expect(show({}).style.background).toBe("")
+		expect(show({}).style.fontFamily).toBe("")
+
+		const { style } = show({ fontFamily: "Tinos, serif", background: [1, 1, 1] })
+
+		expect(style.fontFamily).toBe("Tinos, serif")
+		expect(style.background).toContain("rgb(255 255 255)")
+	})
+
 	it("edits a text box and finishes on Mod+Enter or blur", () => {
 		const onInput = vi.fn()
 		const onDone = vi.fn()

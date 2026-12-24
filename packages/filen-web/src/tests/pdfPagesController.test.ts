@@ -258,7 +258,7 @@ describe("page changes", () => {
 		const fake = fakeSession(
 			3,
 			() => ({ pages: [0, 2], count: 3 }),
-			op => Promise.resolve(op === "marksPrepare" ? new Uint8Array(8) : null)
+			op => Promise.resolve(op === "marksPrepare" ? { bytes: new Uint8Array(8), missing: false } : null)
 		)
 		const controller = new PdfPagesController()
 
@@ -289,6 +289,26 @@ describe("page changes", () => {
 		)
 		expect(await other.addMarks([0], spec)).toBe(false)
 		expect(refused.dispatched).toEqual([])
+	})
+
+	it("tells of characters no font draws once the marks were added", async () => {
+		const spec = { kind: "watermark" } as never
+
+		for (const missing of [true, false]) {
+			const told = vi.fn()
+			const fake = fakeSession(
+				2,
+				() => ({ pages: [0], count: 2 }),
+				() => Promise.resolve({ bytes: new Uint8Array(8), missing })
+			)
+			const controller = new PdfPagesController()
+
+			Object.assign(fake.session, { onMissingGlyphs: told })
+			controller.bind(host(fake))
+			controller.sync(2)
+			expect(await controller.addMarks([0], spec)).toBe(true)
+			expect(told).toHaveBeenCalledTimes(missing ? 1 : 0)
+		}
 	})
 
 	it("keeps a page chosen in the rail current while it shows, then follows the view", () => {
@@ -655,7 +675,11 @@ describe("page changes waiting behind others", () => {
 
 	it("marks and draws the pages chosen, and leaves out those gone", async () => {
 		const doc = waitingDocument(5, op =>
-			Promise.resolve(op === "marksPrepare" ? new Uint8Array(8) : { bytes: new Uint8Array([1]), width: 1, height: 1, dpi: 72 })
+			Promise.resolve(
+				op === "marksPrepare"
+					? { bytes: new Uint8Array(8), missing: false }
+					: { bytes: new Uint8Array([1]), width: 1, height: 1, dpi: 72 }
+			)
 		)
 		const spec = { kind: "watermark" } as never
 

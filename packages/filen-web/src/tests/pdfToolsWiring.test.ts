@@ -223,6 +223,91 @@ describe("signing with a certificate", () => {
 		expect(dirty.calls).toEqual(["notice", "save", "sign.addField", "signedSave", "terminate"])
 	})
 
+	describe("text Helvetica cannot show", () => {
+		const LINES = ["山田 太郎 によるデジタル署名", "日付: 2026年12月24日"]
+
+		function laidOut(prepare: () => Promise<unknown>, options: Parameters<typeof harness>[0]) {
+			const built = harness(options)
+			const engine = {
+				call: vi.fn((op: string, _args: unknown) => {
+					built.calls.push(op)
+
+					return prepare()
+				})
+			}
+			const onMissingGlyphs = vi.fn()
+
+			Object.assign(built.session, { engine, onMissingGlyphs })
+
+			return {
+				...built,
+				engine,
+				onMissingGlyphs,
+				request: { ...built.request, language: "ja", field: { ...built.request.field, lines: LINES } }
+			}
+		}
+
+		it("lays it out right before placing, after the changes' own save", async () => {
+			const prepared = {
+				bytes: new Uint8Array([1]),
+				width: 140,
+				extents: [
+					[0, 140],
+					[0, 90]
+				],
+				missing: false
+			}
+			const { calls, deps, request, session, engine, onMissingGlyphs } = laidOut(() => Promise.resolve(prepared), {
+				dirty: true,
+				size: 200 * MIB,
+				saves: [true, true]
+			})
+
+			expect(await signWithCertificate(deps, request)).toBe(true)
+			expect(calls).toEqual(["notice", "save", "textPrepare", "sign.addField", "signedSave", "terminate"])
+			expect(engine.call.mock.calls[0]?.[1]).toMatchObject({
+				text: LINES.join("\n"),
+				style: { language: "ja" },
+				source: { frame: { width: null } }
+			})
+			expect(session.dispatch.mock.calls[0]?.[1]).toMatchObject({
+				lines: LINES,
+				layout: { bytes: prepared.bytes, extents: prepared.extents }
+			})
+			expect(onMissingGlyphs).not.toHaveBeenCalled()
+		})
+
+		it("places nothing when its font does not load", async () => {
+			const { calls, deps, request } = laidOut(() => Promise.reject(new Error("no font")), {
+				dirty: false,
+				size: 1000,
+				saves: [true]
+			})
+
+			expect(await signWithCertificate(deps, request)).toBe(false)
+			expect(calls).toEqual(["textPrepare", "failed no font", "terminate"])
+		})
+
+		it("says so when no font has one of its characters", async () => {
+			const { deps, request, onMissingGlyphs } = laidOut(
+				() =>
+					Promise.resolve({
+						bytes: new Uint8Array([1]),
+						width: 1,
+						extents: [
+							[0, 1],
+							[0, 1]
+						],
+						missing: true
+					}),
+				{ dirty: false, size: 1000, saves: [true] }
+			)
+
+			expect(await signWithCertificate(deps, request)).toBe(true)
+			expect(onMissingGlyphs).toHaveBeenCalledTimes(1)
+		})
+	})
+
 	it("places nothing when the editor does not open again on the saved file", async () => {
 		const { calls, deps, request } = harness({ dirty: false, behind: true, size: 120 * MIB, saves: [true], reopens: false })
 

@@ -2,6 +2,7 @@ import { estimateSavePeak, fitsBudget, type PdfMemoryProfile } from "@filen/offi
 import type { PdfDigestName } from "@filen/office/core/pdfsign"
 import type { PdfSignatureFieldHint } from "@filen/office/dom/pdf"
 import type { PdfSignFieldArgs } from "@filen/office/dom/pdfedit"
+import { prepareSignatureText } from "@filen/office/dom/pdfedit/signText"
 import type { PdfEditSessionModel } from "@filen/office/react/pdfedit"
 import type { PdfSigner } from "@/features/pdf/signing/signerClient"
 import type { PdfSignerSummary } from "@/features/pdf/workers/pdfSignerCore"
@@ -23,7 +24,9 @@ export interface PdfSigningRequest {
 	readonly signer: PdfSigner
 	readonly summary: PdfSignerSummary
 	// Where and how the signature shows; its /M time and /Contents room are added here.
-	readonly field: Omit<PdfSignFieldArgs, "capacity" | "time">
+	readonly field: Omit<PdfSignFieldArgs, "capacity" | "time" | "layout">
+	// BCP 47 language of its lines: picks the face of Chinese, Japanese and Korean text.
+	readonly language?: string
 }
 
 // What a signing save needs besides a plain save's dependencies (pdfSave.ts signPdfVersion).
@@ -79,7 +82,19 @@ export async function signWithCertificate(deps: PdfSigningDeps, request: PdfSign
 			if (!saved(await deps.save(null))) return false
 		} else if (!fits && !(await deps.reopen())) throw new Error("the editor is not on the saved file")
 
-		await deps.session(session => session.dispatch("sign.addField", { ...request.field, time: Date.now(), capacity: summary.capacity }))
+		await deps.session(async session => {
+			// Last before the placing, on the editor it is placed with. A font that does not load ends the signing here.
+			const text = await prepareSignatureText(request.field.lines, request.language, args => session.engine.call("textPrepare", args))
+
+			await session.dispatch("sign.addField", {
+				...request.field,
+				...(text === null ? {} : { layout: { bytes: text.bytes, extents: text.extents } }),
+				time: Date.now(),
+				capacity: summary.capacity
+			})
+
+			if (text?.missing === true) session.onMissingGlyphs?.()
+		})
 		placed = true
 
 		if (!saved(await deps.save(deps.job(signer, summary.digest)))) return false

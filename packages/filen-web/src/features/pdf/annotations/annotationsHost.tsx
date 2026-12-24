@@ -12,6 +12,7 @@ import { useCommentAuthor } from "@/features/office/components/commentAuthor"
 import { applied, placeDrivePicture, placePicture, postComment } from "@/features/pdf/annotations/annotationActions"
 import { annotationStoreOf, editingSession, type PdfStampPlacement } from "@/features/pdf/annotations/annotationStore"
 import { attachToDocument, downloadAttachmentTold, placeAttachment, removeAttachment } from "@/features/pdf/annotations/attachments"
+import { changeText } from "@/features/pdf/annotations/textBoxFit"
 import { pickFile } from "@/features/pdf/pages/pagesSurface.logic"
 import { PdfCommentsPanel } from "@/features/pdf/comments/pdfCommentsPanel"
 import type { PdfToolPanelProps } from "@/features/pdf/tools/registry"
@@ -159,13 +160,7 @@ export function PdfAnnotationsHost({ context, phone }: PdfToolPanelProps) {
 				onReply={(root, text, name) =>
 					applied(context, live => live.dispatch("annotations.reply", { ...root, text, author: name }))
 				}
-				onEdit={(ref, text) =>
-					applied(context, live =>
-						store.mayBeTextBox(ref)
-							? live.dispatchText("annotations.text", { ...ref, text })
-							: live.dispatch("annotations.text", { ...ref, text })
-					)
-				}
+				onEdit={(ref, text) => applied(context, live => changeText(live, store, ref, text))}
 				onDelete={ref => applied(context, live => live.dispatch("annotations.delete", ref))}
 				onSetState={(root, value, name) =>
 					applied(context, live => live.dispatch("annotations.state", { ...root, state: value, author: name }))

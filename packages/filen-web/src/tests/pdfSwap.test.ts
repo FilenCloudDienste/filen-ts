@@ -157,6 +157,72 @@ describe("the swap to the editor", () => {
 		expect(swap.getSnapshot()).toMatchObject({ kind: "editing", respawned: true })
 	})
 
+	it("reads the bookmarks of a saved file from the engine, and the viewer's until then", async () => {
+		const calls: string[] = []
+		let bookmarks = [{ title: "Old" }]
+		const engine = (): PdfEngine => {
+			const fake = fakeEngine(calls)
+			const call = (op: string): Promise<unknown> => {
+				if (op !== "editOutline") return fake.client.call(op as "state", {})
+
+				calls.push(op)
+
+				return Promise.resolve(bookmarks)
+			}
+
+			return { ...fake, client: { call } as unknown as PdfEngine["client"] }
+		}
+		const outline = async (): Promise<unknown> => {
+			const phase = swap.getSnapshot()
+
+			return phase.kind === "editing" ? phase.session.getSnapshot().document.getOutline() : undefined
+		}
+		const swap = new PdfEditSwap({ open: () => Promise.resolve(engine()), mobile: false, onChangeFailed: () => undefined })
+
+		swap.setFile(FILE)
+		swap.setViewer(viewerDocument(), null)
+		swap.warm()
+		await swap.started()
+		// None, as the viewer read them: the engine is not asked.
+		expect(await outline()).toBeNull()
+		expect(calls).toEqual(["state"])
+
+		bookmarks = [{ title: "Old" }, { title: "Added" }]
+		swap.edit(session => session.dispatch("outline.add", { title: "Added", page: 0 } as never))
+		await swap.settled()
+		await swap.respawn(() => Promise.resolve(engine()))
+		// Asked for once a view wants them.
+		expect(calls.filter(op => op === "editOutline")).toEqual([])
+		expect(await outline()).toEqual(bookmarks)
+
+		// The same when only a retry opens the saved file.
+		let offline = true
+
+		await swap.respawn(() => (offline ? Promise.reject(new Error("offline")) : Promise.resolve(engine())))
+		expect(swap.getSnapshot().kind).toBe("reopenFailed")
+		offline = false
+		bookmarks = [{ title: "Retried" }]
+		swap.retry()
+		await swap.started()
+		expect(await outline()).toEqual(bookmarks)
+	})
+
+	it("reads the bookmarks of a document no viewer showed from the engine", async () => {
+		const fake = fakeEngine([])
+		const call = (op: string): Promise<unknown> =>
+			op === "editOutline" ? Promise.resolve([{ title: "Copied" }]) : fake.client.call(op as "state", {})
+		const swap = new PdfEditSwap({
+			open: () => Promise.resolve({ ...fake, client: { call } as unknown as PdfEngine["client"] }),
+			mobile: false,
+			onChangeFailed: () => undefined
+		})
+
+		swap.setFile(FILE)
+		swap.warm()
+
+		expect(await (await swap.started())?.getSnapshot().document.getOutline()).toEqual([{ title: "Copied" }])
+	})
+
 	it("drops a change made once the viewer is gone, without starting the editor, until the viewer is back", async () => {
 		const open = vi.fn(() => Promise.resolve(fakeEngine([])))
 		const swap = new PdfEditSwap({ open, mobile: false, onChangeFailed: () => undefined })

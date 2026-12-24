@@ -5,10 +5,13 @@ import * as pdfjs from "pdfjs-dist/legacy/build/pdf.mjs"
 import { PDF_DESKTOP_MEMORY } from "../../core/pdfedit"
 import type { RedactionTerm } from "../../core/pdfedit/redactVerify"
 import { PDF_AES256_METHOD, PDF_ALLOW_NONE, permissionsValue } from "../../core/pdfedit/security"
+import type { PdfPoint } from "../../core/pdfedit/annotations"
+import { quadsFromLines } from "../../react/pdfedit/tools/markup"
 import type { PdfSaveBegun, PdfSaveExpectation } from "../../dom/pdfedit/protocol"
 import { makePdf } from "./fixtures"
 import { startEngine, stopEngines, upload, verifier } from "./harness"
 import { page as toPage, SECRET, SPEC } from "./redactFixtureSpec"
+import { arimoCodes, makeDocument, save } from "./textEditFixtures"
 import { signedFixture } from "../pdfSignFixtures"
 import { budget } from "../timing"
 
@@ -267,6 +270,58 @@ describe("redaction in the engine", () => {
 			expect(first?.edges.length).toBe(SPEC.text.line1.text.length + 1)
 			expect(first?.edges.every((edge, index, all) => index === 0 || edge >= (all[index - 1] ?? 0))).toBe(true)
 			expect(first?.rect[0]).toBeCloseTo(SPEC.text.line1.x, 0)
+		},
+		TIMEOUT
+	)
+
+	it(
+		"gives right-to-left lines their characters' edges, and marks them over several lines from the right",
+		async () => {
+			const words = ["שלום עולם", "מה שלומך היום", "תודה רבה"]
+			// Drawn left to right, as most producers do.
+			const drawn = (text: string): string => `${arimoCodes([...text].reverse().join(""))} Tj`
+			const content = `BT /F5 12 Tf 20 TL 72 722 Td ${words.map(drawn).join(" T* ")} T* /F1 12 Tf (Latin) Tj ET`
+			const engine = startEngine(save(makeDocument({ pages: [{ content }] })))
+
+			await engine.open()
+
+			const lines = await engine.client.call("textGeometry", { page: 0 })
+
+			expect(lines.map(line => line.rtl === true)).toEqual([true, true, true, false])
+
+			for (const [index, line] of lines.slice(0, 3).entries()) {
+				expect(line.edges).toHaveLength((words[index]?.length ?? 0) + 1)
+				expect(line.edges.every((edge, at, all) => at === 0 || edge > (all[at - 1] ?? 0))).toBe(true)
+				expect(line.edges[0]).toBeCloseTo(line.rect[0], 3)
+				expect(line.edges.at(-1)).toBeCloseTo(line.rect[2], 3)
+			}
+
+			const [first, second, third] = lines
+
+			if (first === undefined || second === undefined || third === undefined) throw new Error("no lines")
+
+			const y = (line: typeof first): number => (line.rect[1] + line.rect[3]) / 2
+			const spans = (from: PdfPoint, to: PdfPoint) => quadsFromLines(lines, from, to).map(quad => [quad[0], quad[2]])
+			const from: PdfPoint = [first.edges[4] ?? 0, y(first)]
+			const to: PdfPoint = [third.edges[2] ?? 0, y(third)]
+			const across = [
+				[first.edges[0], first.edges[4]],
+				[second.edges[0], second.edges.at(-1)],
+				[third.edges[2], third.edges.at(-1)]
+			]
+
+			expect(spans(from, to)).toEqual(across)
+			expect(spans(to, from)).toEqual(across)
+			// Whole lines: from the right end of the first to the left end of the last.
+			expect(spans([first.rect[2], y(first)], [third.rect[0], y(third)])).toEqual(
+				[first, second, third].map(line => [line.edges[0], line.edges.at(-1)])
+			)
+			// From the first line's left end nothing of it is marked.
+			expect(spans([first.rect[0], y(first)], [second.rect[0], y(second)])).toEqual([[second.edges[0], second.edges.at(-1)]])
+			// On one line, what lies between the points.
+			expect(spans([second.edges[7] ?? 0, y(second)], [second.edges[3] ?? 0, y(second)])).toEqual([
+				[second.edges[3], second.edges[7]]
+			])
 		},
 		TIMEOUT
 	)

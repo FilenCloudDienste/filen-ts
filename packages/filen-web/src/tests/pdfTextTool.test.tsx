@@ -36,7 +36,8 @@ function setup(
 	textHit: (args: { page: number; point: readonly number[] }) => Promise<unknown>,
 	textPrepare: (args: { text: string }) => Promise<unknown> = () => Promise.resolve(null),
 	textPreview: () => Promise<unknown> = () => Promise.resolve({ status: "busy" }),
-	tagged = false
+	tagged = false,
+	onMissingGlyphs?: () => void
 ) {
 	const calls: unknown[] = []
 	const notices: ReactNode[] = []
@@ -56,7 +57,8 @@ function setup(
 
 			return Promise.resolve({})
 		},
-		getSnapshot: () => ({ state: { tagged } })
+		getSnapshot: () => ({ state: { tagged } }),
+		onMissingGlyphs
 	} as unknown as PdfEditSessionModel
 	const context = fakeToolContext({
 		edit: (change, dropped) => {
@@ -220,6 +222,24 @@ describe("applying a text edit", () => {
 			expect(screen.queryByRole("textbox", { name: "previewPdfTextEditField" })).toBeNull()
 		})
 		expect(calls.some(call => (call as unknown[])[0] === "textEdit.add")).toBe(true)
+	})
+
+	it.each([true, false])("tells of characters no font draws once the text was added (%s)", async missing => {
+		const told = vi.fn()
+
+		setup(
+			"add",
+			() => Promise.resolve({ kind: "none" }),
+			() => Promise.resolve({ bytes: new Uint8Array(1), missing }),
+			undefined,
+			false,
+			told
+		)
+		await typeAndApply("Done 👍")
+		await waitFor(() => {
+			expect(screen.queryByRole("textbox", { name: "previewPdfTextEditField" })).toBeNull()
+		})
+		expect(told).toHaveBeenCalledTimes(missing ? 1 : 0)
 	})
 
 	it("leaves no refusal notice once a retry after an unsafe refusal was made", async () => {

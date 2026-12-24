@@ -6,6 +6,7 @@ import { driveItemName } from "@filen/shared"
 import type { DriveItem } from "@/features/drive/lib/item"
 import type { PdfAnnotationStore, PdfComposing, PdfStampPlacement } from "@/features/pdf/annotations/annotationStore"
 import { prepareStampImage } from "@/features/pdf/annotations/stampImage"
+import { changeText } from "@/features/pdf/annotations/textBoxFit"
 import type { PdfToolContext } from "@/features/pdf/tools/registry"
 import { readDriveFileBytes } from "@/features/preview/lib/docxImages"
 
@@ -61,9 +62,7 @@ export async function postComment(
 		const done =
 			composing.kind === "note"
 				? await session.dispatch("annotations.note", { page: composing.page, at: composing.at, text, author })
-				: store.mayBeTextBox(composing.ref)
-					? await session.dispatchText("annotations.text", { ...composing.ref, text })
-					: await session.dispatch("annotations.text", { ...composing.ref, text })
+				: await changeText(session, store, composing.ref, text)
 
 		target.ref = done.created ?? target.ref
 

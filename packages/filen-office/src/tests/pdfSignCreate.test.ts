@@ -1,5 +1,5 @@
 import * as mupdf from "mupdf"
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import {
 	BYTE_RANGE_SENTINEL,
 	PdfPkcs12Error,
@@ -15,7 +15,10 @@ import { parseCms, verifyCms } from "../core/pdfsign/cms"
 import { cmsCapacity } from "../core/pdfsign/cmsBuild"
 import { createPdfDigest } from "../dom/pdfedit/digest"
 import { addPdfSignatureField, PdfSignRefusal, signPdfDocument } from "../dom/pdfedit/sign"
+import { prepareSignatureText, signatureTextLines, type PdfSignatureTextLayout } from "../dom/pdfedit/signText"
+import { prepareTextEdit } from "../dom/pdfedit/textEdit/prepare"
 import { signedFixture } from "./pdfSignFixtures"
+import { nodeFontAssets } from "./sheetPdfFixtures"
 import {
 	P12_UNICODE_PASSWORD,
 	loadIdentity,
@@ -417,6 +420,207 @@ describe("signing a PDF", () => {
 		expect(() =>
 			addPdfSignatureField(mupdf, document, signRequest({ placement: { kind: "rect", page: 9, rect: [0, 0, 1, 1] } }))
 		).toThrow(expect.objectContaining({ reason: "pageOutOfRange" }))
+	})
+})
+
+describe("signature text Helvetica cannot show", () => {
+	const TEXTS: Readonly<Record<string, readonly string[]>> = {
+		ja: ["山田 太郎 によるデジタル署名", "日付: 2026年12月24日", "理由: この文書を承認します"],
+		hi: ["John Smith द्वारा डिजिटल रूप से हस्ताक्षरित", "तारीख: 24 दिस॰ 2026"],
+		th: ["ลงนามแบบดิจิทัลโดย John Smith", "วันที่: 24 ธ.ค. 2569"],
+		vi: ["Được ký số bởi Nguyễn Văn Đức", "Ngày: 24 thg 12, 2026"],
+		en: ["Digitally signed by יוסי כהן", "Reason: الموافقة"]
+	}
+
+	async function laidOut(lines: readonly string[], language?: string): Promise<PdfSignatureTextLayout> {
+		let missing = true
+		const layout = await prepareSignatureText(lines, language, async ({ source, text, style }) => {
+			const prepared = await prepareTextEdit(source, text, nodeFontAssets, style)
+
+			missing = prepared?.missing ?? true
+
+			return prepared
+		})
+
+		if (layout === null) throw new Error("no layout")
+
+		expect(missing).toBe(false)
+
+		return layout
+	}
+
+	// The signature's own drawing: its lines as text, and where each is on the page as shown.
+	function shown(signed: Uint8Array, field: string): { text: string; boxes: mupdf.Rect[]; rect: mupdf.Rect } {
+		const widget = new mupdf.PDFDocument(signed.slice())
+			.loadPage(0)
+			.getWidgets()
+			.find(item => item.getName() === field)
+
+		if (widget === undefined) throw new Error("no widget")
+
+		const structured = widget.toDisplayList().toStructuredText("preserve-whitespace")
+		const boxes: mupdf.Rect[] = []
+
+		structured.walk({ beginLine: bbox => boxes.push(bbox) })
+
+		return { text: structured.asText().normalize("NFC"), boxes, rect: widget.getRect() }
+	}
+
+	function inside([x0, y0, x1, y1]: mupdf.Rect, rect: mupdf.Rect): boolean {
+		return x0 >= rect[0] - 1 && y0 >= rect[1] - 1 && x1 <= rect[2] + 1 && y1 <= rect[3] + 1
+	}
+
+	it.each(Object.entries(TEXTS))(
+		"shows %s lines beside a drawing and signs them",
+		async (language, lines) => {
+			const layout = await laidOut(lines, language)
+			const signed = await signBytes(signedFixture("unsigned.pdf"), await loadIdentity("p256"), { lines, layout })
+			const { text, boxes, rect } = shown(signed, "Signature2")
+
+			expect(text).not.toContain("?")
+			expect(text).not.toContain("\ufffd")
+			expect(boxes.every(box => inside(box, rect))).toBe(true)
+			// Right of the drawing.
+			expect(Math.min(...boxes.map(box => box[0]))).toBeGreaterThan((rect[0] + rect[2]) / 2 - 12)
+			expect((await verifySigned(signed)).signatures[0]?.state).toBe("unchanged")
+
+			if (language !== "en") for (const line of lines) expect(text).toContain(line)
+		},
+		budget(60_000)
+	)
+
+	it(
+		"keeps an image signature beside the text and an earlier signature valid, and leaves the form's fonts alone",
+		async () => {
+			const lines = TEXTS["ja"] ?? []
+			const png = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, 40, 20], false)
+
+			png.clear(80)
+
+			const source = signedFixture("approval-rsa.pdf")
+			const fonts = (bytes: Uint8Array): string =>
+				String(new mupdf.PDFDocument(bytes.slice()).getTrailer().get("Root", "AcroForm", "DR"))
+			const signed = await signBytes(source, await loadIdentity("p256"), {
+				placement: { kind: "rect", page: 0, rect: [320, 300, 520, 360] },
+				visual: { kind: "image", png: png.asPNG().slice() },
+				lines,
+				layout: await laidOut(lines, "ja")
+			})
+			const [first, second] = (await verifySigned(signed)).signatures
+
+			expect(first).toMatchObject({ state: "changed", changes: { allowed: true, kinds: ["signature"] } })
+			expect(second).toMatchObject({ field: "Signature2", state: "unchanged" })
+			expect(shown(signed, "Signature2").text).toContain(lines[0])
+			expect(fonts(signed)).toBe(fonts(source))
+
+			const images: string[] = []
+
+			new mupdf.PDFDocument(signed.slice())
+				.loadPage(0)
+				.getWidgets()
+				.find(item => item.getName() === "Signature2")
+				?.getObject()
+				.get("AP", "N", "Resources", "XObject")
+				.forEach((value, key) => images.push(`${String(key)} ${String(value.get("Subtype"))}`))
+
+			expect(images.sort()).toEqual(["Im1 /Image", "Tx1 /Form"])
+		},
+		budget(60_000)
+	)
+
+	it(
+		"stands upright on a turned page",
+		async () => {
+			const turned = new mupdf.PDFDocument(signedFixture("unsigned.pdf"))
+
+			turned.findPage(0).put("Rotate", 90)
+
+			const lines = TEXTS["ja"] ?? []
+			const signed = await signBytes(turned.saveToBuffer("").asUint8Array().slice(), await loadIdentity("p256"), {
+				lines,
+				layout: await laidOut(lines, "ja")
+			})
+			const { text, boxes, rect } = shown(signed, "Signature2")
+
+			expect(text).toContain(lines[0])
+			expect(boxes.every(box => inside(box, rect) && box[2] - box[0] > box[3] - box[1])).toBe(true)
+			expect((await verifySigned(signed)).signatures[0]?.state).toBe("unchanged")
+		},
+		budget(60_000)
+	)
+
+	it(
+		"sizes the text as Helvetica's: 24 pt at most, down to the box's width",
+		async () => {
+			const heights: number[] = []
+
+			for (const width of [60, 200, 500]) {
+				const rect: mupdf.Rect = [50, 300, 50 + width, 400]
+				const signed = await signBytes(signedFixture("unsigned.pdf"), await loadIdentity("p256"), {
+					placement: { kind: "rect", page: 0, rect },
+					visual: null,
+					lines: ["署名者"],
+					layout: await laidOut(["署名者"], "ja")
+				})
+				const [box = [0, 0, 0, 0]] = shown(signed, "Signature2").boxes
+
+				expect(inside(box, rect)).toBe(true)
+				heights.push(box[2] - box[0])
+			}
+
+			// Three em wide: the box's width at 60 pt (6% padding on each side), 72 pt from there on.
+			expect(heights[0]).toBeCloseTo(60 - 2 * 3.6, 0)
+			expect(heights[1]).toBeCloseTo(72, 0)
+			expect(heights[2]).toBeCloseTo(72, 0)
+		},
+		budget(60_000)
+	)
+
+	it("never asks for a layout Helvetica makes unnecessary, and writes the same bytes with or without one", async () => {
+		const prepare = vi.fn(() => Promise.resolve(null))
+		const lines = ["Подписано: Ωμέγα", "İmzalayan: Çağrı Şahin", "Date: 24 déc. 2026 – “x”"]
+
+		expect(await prepareSignatureText(lines, "ru", prepare)).toBeNull()
+		expect(prepare).not.toHaveBeenCalled()
+
+		const saved = (layout?: PdfSignatureTextLayout): string => {
+			const document = new mupdf.PDFDocument(signedFixture("unsigned.pdf"))
+
+			addPdfSignatureField(mupdf, document, signRequest({ lines, capacity: 64, ...(layout === undefined ? {} : { layout }) }))
+
+			// But for the file identifier, new with every save.
+			return new TextDecoder("latin1")
+				.decode(document.saveToBuffer("incremental").asUint8Array())
+				.replaceAll(/\/ID\s*\[[^\]]*\]/gu, "")
+		}
+
+		expect(saved({ bytes: new Uint8Array([1]), extents: lines.map(() => [0, 10] as const) })).toEqual(saved())
+	})
+
+	it("passes only characters Helvetica has for ones that need no layout", async () => {
+		const font = new mupdf.Font("Helvetica")
+		const prepare = vi.fn(() => Promise.resolve(null))
+		const lacking: string[] = []
+
+		for (let code = 0x20; code < 0x3000; code++) {
+			const char = String.fromCodePoint(code)
+
+			prepare.mockClear()
+			await prepareSignatureText([`a${char}`], undefined, prepare).catch(() => null)
+
+			if (prepare.mock.calls.length === 0 && signatureTextLines([char]).join("") === char && font.encodeCharacter(code) <= 0)
+				lacking.push(code.toString(16))
+		}
+
+		expect(lacking).toEqual([])
+	})
+
+	it("refuses text it has no layout for", () => {
+		const document = new mupdf.PDFDocument(signedFixture("unsigned.pdf"))
+
+		expect(() => addPdfSignatureField(mupdf, document, signRequest({ lines: ["署名"] }))).toThrow(
+			expect.objectContaining({ reason: "textLayout" })
+		)
 	})
 })
 

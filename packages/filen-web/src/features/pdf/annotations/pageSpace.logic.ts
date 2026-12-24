@@ -1,4 +1,12 @@
-import { normalizeRect, rgbOf, type PdfAnnotationInfo, type PdfPoint, type PdfRect } from "@filen/office/core/pdfedit/annotations"
+import {
+	normalizeRect,
+	rgbOf,
+	type PdfAnnotationInfo,
+	type PdfPoint,
+	type PdfRect,
+	type PdfRgb
+} from "@filen/office/core/pdfedit/annotations"
+import { needsTextLayout, textFontOfResource } from "@filen/office/core/pdfedit/textFonts"
 import type { PdfViewport } from "@filen/office/dom/pdf"
 import { PageViewport } from "@filen/office/react/pdfedit"
 import type { PdfTextLine } from "@filen/office/react/pdfedit/tools"
@@ -111,6 +119,33 @@ function numberAt(value: unknown, index: number): number | null {
 	return typeof entry === "number" && Number.isFinite(entry) ? entry : null
 }
 
+function rgbAt(value: unknown): PdfRgb | null {
+	const red = numberAt(value, 0)
+	const green = numberAt(value, 1)
+	const blue = numberAt(value, 2)
+
+	return red !== null && green !== null && blue !== null ? rgbOf([red / 255, green / 255, blue / 255]) : null
+}
+
+// A text box's text colour, size and face from pdf.js's defaultAppearanceData; it reports no alignment. `drawn`: the
+// colour and size are read from the box's appearance, not from /DA. pdf.js does not look into the form that draws text
+// laid out in embedded fonts and answers with defaults: neither is known then.
+function textLook(appearance: unknown, drawn: boolean, content: string): Pick<PdfAnnotationInfo, "color" | "size" | "font"> {
+	if (typeof appearance !== "object" || appearance === null) return { color: null }
+
+	const size: unknown = Reflect.get(appearance, "fontSize")
+	const name: unknown = Reflect.get(appearance, "fontName")
+	const font = typeof name === "string" ? textFontOfResource(name) : null
+
+	if (drawn && font !== null && needsTextLayout(font, content)) return { color: null, font }
+
+	return {
+		color: rgbAt(Reflect.get(appearance, "fontColor")),
+		...(typeof size === "number" && size > 0 ? { size } : {}),
+		...(font === null ? {} : { font })
+	}
+}
+
 // pdf.js's annotation data (getAnnotations) as the select tool's annotation infos, in page space. Its ids are the
 // annotations' object numbers ("12R"), the same the editor uses, so a change made on one reaches the same annotation
 // once the editor has the document.
@@ -136,29 +171,30 @@ export function viewerAnnotationInfos(annotations: readonly unknown[], page: num
 		const [px0, py0] = space.fromUser(a, b)
 		const [px1, py1] = space.fromUser(c, d)
 		const flags = get("annotationFlags")
-		const color = get("color")
-		const red = numberAt(color, 0)
-		const green = numberAt(color, 1)
-		const blue = numberAt(color, 2)
+		const color = rgbAt(get("color"))
 		const border = get("borderStyle")
 		const width: unknown = typeof border === "object" && border !== null ? Reflect.get(border, "width") : undefined
 		const opacity = get("opacity")
+		// As the editor reads it: the rich text's when /Contents is empty.
+		const content = text(get("contentsObj")) || text(get("richText"))
 
 		out.push({
 			page,
 			id: Number(number),
 			type,
 			rect: normalizeRect([px0, py0, px1, py1]),
-			color: red !== null && green !== null && blue !== null ? rgbOf([red / 255, green / 255, blue / 255]) : null,
-			interiorColor: null,
+			// A text box's /C is its background.
+			...(type === "FreeText"
+				? { ...textLook(get("defaultAppearanceData"), get("hasAppearance") === true, content), interiorColor: color }
+				: { color, interiorColor: null }),
+			...(type === "FreeText" && get("it") === "FreeTextCallout" ? { withLeader: true } : {}),
 			opacity: typeof opacity === "number" ? opacity : 1,
 			width: typeof width === "number" ? width : 0,
 			author: text(get("titleObj")),
 			// Dates and replies are read once the editor has the document (the Comments panel).
 			created: null,
 			modified: null,
-			// As the editor reads it: the rich text's when /Contents is empty.
-			text: text(get("contentsObj")) || text(get("richText")),
+			text: content,
 			replyTo: null,
 			geometry: RECT_TYPES.has(type) ? "rect" : POINT_TYPES.has(type) ? "points" : null,
 			locked: typeof flags === "number" && (flags & (READ_ONLY | LOCKED)) !== 0

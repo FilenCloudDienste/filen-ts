@@ -4,6 +4,7 @@ import { PdfEngineRefusal } from "../context"
 import { MAX_FIELD_DEPTH, MAX_FIELDS } from "../fields"
 import { insertedImageBytes } from "../pages/organise"
 import { addPdfSignatureField, PdfSignRefusal, type PdfSignaturePlacement, type PdfVisualSignatureInput } from "../sign"
+import { signatureTextLines, type PdfSignatureTextLayout } from "../signText"
 import { isFiniteNumber, isFiniteTuple, isIndex, isRecord, isText, parseRect, type PdfCommandTable } from "./types"
 
 // Signing with a certificate, its first half: the signature field placed (a drawn rectangle, or an empty signature
@@ -18,11 +19,14 @@ const MAX_LINES = 8
 const MAX_STROKES = 2_000
 const MAX_POINTS = 200_000
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024
+const MAX_LAYOUT_BYTES = 32 * 1024 * 1024
 
 export interface PdfSignFieldArgs {
 	readonly placement: PdfSignaturePlacement
 	readonly visual: PdfVisualSignatureInput | null
 	readonly lines: readonly string[]
+	// The lines laid out in embedded fonts, when Helvetica may lack one of their characters (prepareSignatureText).
+	readonly layout?: PdfSignatureTextLayout
 	readonly name: string | null
 	readonly reason: string | null
 	readonly location: string | null
@@ -111,6 +115,30 @@ function parseVisual(value: unknown): PdfVisualSignatureInput | null | undefined
 	return { kind: "strokes", width, height, lineWidth, color: [r, g, b], strokes: parsed }
 }
 
+// Undefined when malformed: not one extent per line shown.
+function parseLayout(value: unknown, lines: readonly string[]): PdfSignatureTextLayout | undefined {
+	if (!isRecord(value)) return undefined
+
+	const { bytes, extents } = value
+
+	if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0 || bytes.byteLength > MAX_LAYOUT_BYTES) return undefined
+	if (!Array.isArray(extents) || extents.length !== signatureTextLines(lines).length) return undefined
+
+	const parsed: (readonly [number, number])[] = []
+
+	for (const extent of extents as unknown[]) {
+		if (!isFiniteTuple(extent, 2)) return undefined
+
+		const [start = 0, end = 0] = extent
+
+		if (start < 0 || end < start) return undefined
+
+		parsed.push([start, end])
+	}
+
+	return { bytes, extents: parsed }
+}
+
 export function parseSignFieldArgs(args: unknown): PdfSignFieldArgs | null {
 	if (!isRecord(args)) return null
 
@@ -127,7 +155,13 @@ export function parseSignFieldArgs(args: unknown): PdfSignFieldArgs | null {
 	if (!isFiniteNumber(time) || !(certify === null || certify === 1 || certify === 2 || certify === 3)) return null
 	if (!isFiniteNumber(capacity) || !Number.isSafeInteger(capacity) || capacity <= 0 || capacity > MAX_CAPACITY) return null
 
-	return { placement, visual, lines: lines as string[], name, reason, location, time, certify, capacity }
+	const parsed: PdfSignFieldArgs = { placement, visual, lines: lines as string[], name, reason, location, time, certify, capacity }
+
+	if (args["layout"] === undefined) return parsed
+
+	const layout = parseLayout(args["layout"], parsed.lines)
+
+	return layout === undefined ? null : { ...parsed, layout }
 }
 
 export const SIGN_COMMANDS: PdfCommandTable<PdfSignCommands> = {
@@ -136,7 +170,8 @@ export const SIGN_COMMANDS: PdfCommandTable<PdfSignCommands> = {
 		parse: parseSignFieldArgs,
 		// An image signature's picture, decoded pixels included, so a flat picture of huge dimensions is refused as over
 		// budget before it is decoded.
-		bytes: ({ visual }, mupdf) => (visual?.kind === "image" ? insertedImageBytes(mupdf, visual.png) : 0),
+		bytes: ({ visual, layout }, mupdf) =>
+			(visual?.kind === "image" ? insertedImageBytes(mupdf, visual.png) : 0) + (layout?.bytes.byteLength ?? 0),
 		run: (context, args) => {
 			try {
 				return addPdfSignatureField(context.mupdf, context.document, { ...args, time: new Date(args.time) }).pages

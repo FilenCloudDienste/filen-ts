@@ -61,12 +61,15 @@ interface Options {
 	readonly edit?: (change: Change, dropped: (() => void) | undefined, session: PdfEditSessionModel) => void
 	readonly dispatch?: () => Promise<unknown>
 	readonly context?: Partial<PdfToolContext>
+	// The editor's engine, for what a change reads of the document; by default its reads fail.
+	readonly engine?: { readonly call: (op: string) => Promise<unknown> }
 }
 
 async function mount(name: OverlayName, options: Options = {}) {
 	const commands: [string, unknown][] = []
 	const phase: { current: PdfEditPhase } = { current: { kind: "view" } }
-	const swap = { warm: vi.fn(), getSnapshot: () => phase.current } as unknown as PdfEditSwap
+	const warm = vi.fn()
+	const swap = { warm, getSnapshot: () => phase.current } as unknown as PdfEditSwap
 	const dispatch = (command: string, args: unknown) => {
 		commands.push([command, args])
 
@@ -75,6 +78,7 @@ async function mount(name: OverlayName, options: Options = {}) {
 	const session = {
 		dispatch,
 		dispatchText: dispatch,
+		engine: options.engine ?? { call: () => Promise.reject(new Error("no engine")) },
 		getSnapshot: () => ({ state: { revision: 1 } })
 	} as unknown as PdfEditSessionModel
 	const finish = vi.fn()
@@ -98,13 +102,14 @@ async function mount(name: OverlayName, options: Options = {}) {
 		document: options.document ?? viewerDocument(options.annotations ?? []),
 		variant: options.variant ?? null
 	}
-	const element = (shown: OverlayName, editable: boolean) => {
+	const element = (shown: OverlayName, editable: boolean, document = props.document) => {
 		const Overlay = overlays[shown]
 
 		return (
 			<Overlay
 				{...props}
 				context={{ ...props.context, editable }}
+				document={document}
 			/>
 		)
 	}
@@ -127,11 +132,18 @@ async function mount(name: OverlayName, options: Options = {}) {
 		store,
 		selectRef,
 		phase,
+		warm,
 		view,
 		layer,
 		editor: () => view.container.querySelector<HTMLTextAreaElement>("textarea"),
 		show: (shown: OverlayName, editable = true) => {
 			view.rerender(element(shown, editable))
+		},
+		// The editor takes over, with `annotations` on the page.
+		takeOver: (shown: OverlayName, annotations: readonly PdfAnnotationInfo[]) => {
+			phase.current = { kind: "editing" } as PdfEditPhase
+			vi.spyOn(store, "annotations").mockReturnValue(annotations)
+			view.rerender(element(shown, true, Object.create(MupdfPdfDocument.prototype) as PdfDomDocument))
 		}
 	}
 }
@@ -251,6 +263,203 @@ describe("a file attachment", () => {
 
 		expect(follow).toHaveBeenCalledOnce()
 		expect(edits).toEqual([[followed, undefined, "read"]])
+	})
+})
+
+const LINES = "one\ntwo\nthree\nfour\nfive"
+
+describe("an existing text box's editor", () => {
+	const RED = {
+		...TEXT_BOX,
+		defaultAppearanceData: { fontSize: 24, fontName: "TiRo", fontColor: new Uint8ClampedArray([255, 0, 0]) }
+	}
+
+	it("looks like the box and covers it, opened by either tool; a new box's shows the page", async () => {
+		for (const tool of ["SelectOverlay", "TextBoxOverlay"] as const) {
+			const mounted = await mount(tool, { annotations: [RED] })
+
+			if (tool === "SelectOverlay") fireEvent.doubleClick(mounted.view.getByRole("button"))
+			else click(mounted.layer(), 200, 180)
+
+			const style = mounted.editor()?.style
+
+			expect(style?.fontSize).toBe("24px")
+			expect(style?.color).toBe("rgb(255, 0, 0)")
+			expect(style?.fontFamily).toContain("Times")
+			expect(style?.backgroundColor).toBe("rgb(255, 255, 255)")
+			mounted.view.unmount()
+		}
+
+		const placed = await mount("TextBoxOverlay")
+
+		click(placed.layer(), 300, 300)
+		expect(placed.editor()?.style.fontSize).toBe("12px")
+		expect(placed.editor()?.style.backgroundColor).toBe("")
+	})
+
+	it("is covered by its own fill, or a dark backing under light text", async () => {
+		const white = { ...RED.defaultAppearanceData, fontColor: new Uint8ClampedArray([255, 255, 255]) }
+
+		for (const [box, paper] of [
+			[{ ...RED, color: new Uint8ClampedArray([0, 0, 128]) }, "rgb(0, 0, 128)"],
+			[{ ...RED, defaultAppearanceData: white }, "rgb(64, 64, 64)"]
+		] as const) {
+			const mounted = await mount("SelectOverlay", { annotations: [box] })
+
+			fireEvent.doubleClick(mounted.view.getByRole("button"))
+			expect(mounted.editor()?.style.backgroundColor).toBe(paper)
+			mounted.view.unmount()
+		}
+	})
+
+	// A callout as pdf.js reports it: its rect takes in the leader and the anchor.
+	const CALLOUT = { ...RED, it: "FreeTextCallout", rect: [30, 400, 300, 640], hasAppearance: true }
+	const READ: PdfAnnotationInfo = {
+		page: 0,
+		id: 9,
+		type: "FreeText",
+		rect: [100, 160, 300, 200],
+		color: [0, 0, 1],
+		interiorColor: null,
+		opacity: 1,
+		width: 1,
+		author: "",
+		created: null,
+		modified: null,
+		text: "Hi",
+		replyTo: null,
+		geometry: "rect",
+		locked: false,
+		anchor: [30, 400],
+		size: 18,
+		font: "TiRo",
+		align: "right"
+	}
+
+	it("shows the page around a callout until the editor tells its box", async () => {
+		const mounted = await mount("SelectOverlay", { annotations: [CALLOUT] })
+
+		fireEvent.doubleClick(mounted.view.getByRole("button"))
+		expect(mounted.editor()?.style.backgroundColor).toBe("")
+	})
+
+	it("starts the editor, and takes the box's place and look from it, the text typed and its focus kept", async () => {
+		for (const [tool, text] of [
+			["SelectOverlay", "Hi"],
+			["TextBoxOverlay", LINES]
+		] as const) {
+			const mounted = await mount(tool, { annotations: [CALLOUT] })
+
+			if (tool === "SelectOverlay") fireEvent.doubleClick(mounted.view.getByRole("button"))
+			else click(mounted.layer(), 200, 180)
+
+			expect(mounted.warm).toHaveBeenCalled()
+
+			const editor = mounted.editor()
+
+			if (text !== "Hi") type(mounted, text)
+
+			mounted.takeOver(tool, [READ])
+			expect(mounted.editor()).toBe(editor)
+			expect(document.activeElement).toBe(editor)
+			expect(editor?.value).toBe(text)
+
+			const style = editor?.style
+
+			expect(style?.fontSize).toBe("18px")
+			expect(style?.color).toBe("rgb(0, 0, 255)")
+			expect(style?.textAlign).toBe("right")
+			expect(style?.backgroundColor).toBe("rgb(255, 255, 255)")
+			expect(Number.parseFloat(style?.left ?? "")).toBeCloseTo((100 / 600) * 100)
+			expect(Number.parseFloat(style?.top ?? "")).toBeCloseTo((160 / 800) * 100)
+			expect(Number.parseFloat(style?.width ?? "")).toBeCloseTo((200 / 600) * 100)
+
+			const height = (Number.parseFloat(style?.height ?? "") / 100) * 800
+
+			if (text === "Hi") expect(height).toBeCloseTo(40)
+			else expect(height).toBeGreaterThanOrEqual(5 * 18 * 1.2)
+
+			mounted.view.unmount()
+			await act(flush)
+			expect(mounted.commands.map(([command]) => command)).toEqual(text === "Hi" ? [] : ["annotations.text"])
+		}
+	})
+})
+
+describe("a text box that outgrows its size", () => {
+	const height = (element: HTMLElement | null): number => (Number.parseFloat(element?.style.height ?? "") / 100) * 800
+
+	it("grows while a new box is typed into, and is placed as tall as shown", async () => {
+		for (const [variant, command] of [
+			[undefined, "annotations.textBox"],
+			["callout", "annotations.callout"]
+		] as const) {
+			const mounted = await mount("TextBoxOverlay", variant === undefined ? {} : { variant })
+
+			click(mounted.layer(), 300, 300)
+			expect(height(mounted.editor())).toBeCloseTo(40)
+			type(mounted, LINES)
+
+			const shown = height(mounted.editor())
+
+			expect(shown).toBeGreaterThanOrEqual(5 * 14.4)
+			mounted.view.unmount()
+			await act(flush)
+
+			const [[name, args] = ["", {}]] = mounted.commands
+			const { rect } = args as { rect: readonly number[] }
+
+			expect(name).toBe(command)
+			expect((rect[3] ?? 0) - (rect[1] ?? 0)).toBeCloseTo(shown)
+		}
+	})
+
+	it("takes its new rect along with an existing box's new text, from the box as the editor has it", async () => {
+		const box: PdfAnnotationInfo = {
+			page: 0,
+			id: 9,
+			type: "FreeText",
+			rect: [100, 160, 300, 200],
+			color: [0, 0, 0],
+			interiorColor: null,
+			opacity: 1,
+			width: 0,
+			author: "",
+			created: null,
+			modified: null,
+			text: "Hi",
+			replyTo: null,
+			geometry: "rect",
+			locked: false,
+			size: 12,
+			font: "Helv"
+		}
+		const call = vi.fn((op: string) =>
+			Promise.resolve(op === "annotations" ? [{ page: 0, annotations: [box] }] : [{ width: 600, height: 800, label: "1" }])
+		)
+		const mounted = await mount("SelectOverlay", { annotations: [TEXT_BOX], engine: { call } })
+
+		fireEvent.doubleClick(mounted.view.getByRole("button"))
+		type(mounted, LINES)
+		mounted.show("DrawOverlay")
+		await act(flush)
+
+		const [[command, args] = ["", {}]] = mounted.commands
+		const { rect } = args as { rect: readonly number[] }
+
+		expect(command).toBe("annotations.text")
+		expect(rect.slice(0, 3)).toEqual([100, 160, 300])
+		expect(rect[3]).toBeGreaterThanOrEqual(160 + 5 * 14.4)
+		expect(mounted.commands).toHaveLength(1)
+
+		// Text that fits leaves the box as it is.
+		mounted.show("SelectOverlay")
+		await act(flush)
+		fireEvent.doubleClick(mounted.view.getByRole("button"))
+		type(mounted, "Hello")
+		mounted.show("DrawOverlay")
+		await act(flush)
+		expect(mounted.commands[1]).toEqual(["annotations.text", { page: 0, id: 9, text: "Hello" }])
 	})
 })
 

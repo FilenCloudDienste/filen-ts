@@ -224,8 +224,8 @@ export function PdfPlacementIndicator({ rect, box }: { rect: PdfRect; box: PdfRe
 
 const ALIGN: Readonly<Record<PdfTextAlign, CSSProperties["textAlign"]>> = { left: "left", center: "center", right: "right" }
 
-// The text box editor standing in for a box being typed into (the engine hides that annotation meanwhile). `scale`:
-// CSS pixels per point at the current zoom, for the font size.
+// The text box editor over a box being typed into. `scale`: CSS pixels per point at the current zoom, for the font size.
+// `background`: what covers an existing box, whose annotation stays drawn under the editor (absent: none).
 export function PdfTextBoxEditor({
 	rect,
 	box,
@@ -234,6 +234,8 @@ export function PdfTextBoxEditor({
 	scale,
 	color,
 	align,
+	fontFamily,
+	background,
 	label,
 	onInput,
 	onDone
@@ -245,6 +247,8 @@ export function PdfTextBoxEditor({
 	scale: number
 	color: PdfRgb
 	align: PdfTextAlign
+	fontFamily?: string
+	background?: PdfRgb
 	label: string
 	onInput: (text: string) => void
 	onDone: () => void
@@ -257,7 +261,14 @@ export function PdfTextBoxEditor({
 			autoFocus
 			spellCheck
 			value={text}
-			style={{ ...rectStyle(rect, box), fontSize: `${String(size * scale)}px`, color: rgbCss(color), textAlign: ALIGN[align] }}
+			style={{
+				...rectStyle(rect, box),
+				fontSize: `${String(size * scale)}px`,
+				color: rgbCss(color),
+				textAlign: ALIGN[align],
+				...(fontFamily === undefined ? {} : { fontFamily }),
+				...(background === undefined ? {} : { background: rgbCss(background) })
+			}}
 			onChange={event => {
 				onInput(event.currentTarget.value)
 			}}

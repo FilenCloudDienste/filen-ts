@@ -8,7 +8,14 @@ import { PdfName, PdfRaw, PdfRef, type PdfDict, type PdfValue } from "../core/pd
 import type { PdfObjectSink, PdfStreamData } from "../core/pdfwrite/writer"
 import { decodeFace, readFace, type PdfByteStream, type PdfFontAssets } from "../core/pdfwrite/fonts/assets"
 import { PDF_FACES } from "../core/pdfwrite/fonts/faces.generated"
-import { PdfFontSet, SHAPE_CAPS, SHAPE_HYPHEN, type PdfFontFaceRequest, type PdfGlyphRun } from "../core/pdfwrite/fonts/fontSet"
+import {
+	PdfFontLoadError,
+	PdfFontSet,
+	SHAPE_CAPS,
+	SHAPE_HYPHEN,
+	type PdfFontFaceRequest,
+	type PdfGlyphRun
+} from "../core/pdfwrite/fonts/fontSet"
 import { readSfnt } from "../core/fonts/sfnt"
 import { buildSfnt } from "../scripts/woff2Tables"
 
@@ -243,6 +250,27 @@ describe("PDF font set", () => {
 		fonts.close()
 	})
 
+	it("leaves a script whose fallback does not load undrawn, or refuses the text when fallbacks are required", async () => {
+		const noNoto: PdfFontAssets = {
+			open: file => (file.startsWith("noto/") ? Promise.reject(new Error("offline")) : assets.open(file))
+		}
+		const lenient = new PdfFontSet({ assets: noNoto })
+		const strict = new PdfFontSet({ assets: noNoto, requireFallbacks: true })
+
+		await shape(lenient, "नमस्ते")
+		expect(lenient.missing().size).toBe(1)
+		await expect(shape(strict, "नमस्ते")).rejects.toThrow(PdfFontLoadError)
+		expect((await shape(strict, "Hello")).runs).toHaveLength(1)
+
+		// No font has the character: nothing failed to load.
+		const complete = new PdfFontSet({ assets, requireFallbacks: true })
+
+		await shape(complete, "\u1000")
+		expect(complete.missing().size).toBe(1)
+
+		for (const fonts of [lenient, strict, complete]) fonts.close()
+	})
+
 	it("falls back to the script's Noto family when the face lacks it, and to the CJK family the language names", async () => {
 		const fonts = new PdfFontSet({ assets })
 		const names = async (text: string, language?: string) =>
@@ -256,6 +284,39 @@ describe("PDF font set", () => {
 		expect(await names("漢字")).toEqual(["NotoSansSC-Regular"])
 		expect(await names("한글")).toEqual(["NotoSansKR-Regular"])
 		expect(await names("Hi مرحبا")).toEqual(["Carlito-Regular", "NotoNaskhArabic-Regular"])
+		// The ideographic space, CJK punctuation and full-width letters beside Latin text.
+		expect(new Set(await names("Tokyo\u3000東京（Ａ）"))).toEqual(new Set(["Carlito-Regular", "NotoSansSC-Regular"]))
+		expect(await names("Tokyo、", "ja")).toEqual(["Carlito-Regular", "NotoSansJP-Regular"])
+		expect(fonts.missing().size).toBe(0)
+
+		fonts.close()
+	})
+
+	it("keeps digits, spaces and punctuation beside a CJK symbol in the text's font unless the text is CJK", async () => {
+		const fonts = new PdfFontSet({ assets })
+		const spans = async (text: string) => {
+			const { runs } = await shape(fonts, text)
+
+			return runs.map((run, i) => [run.font.postScriptName, text.slice(run.clusters[0], runs[i + 1]?.clusters[0])])
+		}
+
+		expect(await spans("Total 2024\u3000(100) EUR")).toEqual([
+			["Carlito-Regular", "Total 2024"],
+			["NotoSansSC-Regular", "\u3000"],
+			["Carlito-Regular", "(100) EUR"]
+		])
+		expect(await spans("A4（210, 297）")).toEqual([
+			["Carlito-Regular", "A4"],
+			["NotoSansSC-Regular", "（"],
+			["Carlito-Regular", "210, 297"],
+			["NotoSansSC-Regular", "）"]
+		])
+		expect(await spans("2024\u3000100")).toEqual([
+			["Carlito-Regular", "2024"],
+			["NotoSansSC-Regular", "\u3000"],
+			["Carlito-Regular", "100"]
+		])
+		expect(await spans("漢字（100）")).toEqual([["NotoSansSC-Regular", "漢字（100）"]])
 		expect(fonts.missing().size).toBe(0)
 
 		fonts.close()

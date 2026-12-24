@@ -314,6 +314,59 @@ describe("annotation commands in the engine", () => {
 	)
 
 	it(
+		"changes a text box's text or style and its rect as one step, and no other annotation's rect",
+		async () => {
+			const engine = startEngine(makePdf({ pages: 1 }))
+
+			await engine.open()
+
+			const style = { font: "Helv", size: 12, color: [0, 0, 0], align: "center" }
+			const rect = [100, 100, 300, 140]
+			const box = await engine.client.call("dispatch", {
+				command: "annotations.textBox",
+				args: { page: 0, author: AUTHOR, rect, text: "Short", ...style }
+			})
+			const ref = { page: 0, id: box.created?.id ?? -1 }
+			const read = async () => (await annotations(engine.client)).find(info => info.id === ref.id)
+
+			expect(await read()).toMatchObject({ rect, size: 12, align: "center" })
+
+			await engine.client.call("dispatch", {
+				command: "annotations.text",
+				args: { ...ref, text: "A longer text", rect: [100, 100, 300, 200] }
+			})
+			expect(await read()).toMatchObject({ text: "A longer text", rect: [100, 100, 300, 200] })
+			await engine.client.call("undo", {})
+			expect(await read()).toMatchObject({ text: "Short", rect })
+
+			await engine.client.call("dispatch", {
+				command: "annotations.style",
+				args: { ...ref, style: { font: "Cour", size: 20 }, rect: [100, 80, 300, 200] }
+			})
+			expect(await read()).toMatchObject({ font: "Cour", size: 20, rect: [100, 80, 300, 200] })
+			await engine.client.call("undo", {})
+			expect(await read()).toMatchObject({ font: "Helv", size: 12, rect })
+
+			const square = await engine.client.call("dispatch", {
+				command: "annotations.shape",
+				args: { page: 0, author: AUTHOR, kind: "Square", rect: [10, 10, 50, 50] }
+			})
+
+			for (const args of [
+				{ ...ref, text: "x", rect: [1, 2, 3] },
+				{ ...ref, text: "x", rect: [5, 5, 5, 5] },
+				{ page: 0, id: square.created?.id ?? -1, text: "x", rect: [1, 1, 40, 40] }
+			])
+				await expect(engine.client.call("dispatch", { command: "annotations.text", args })).rejects.toMatchObject({
+					failure: "badRequest"
+				})
+
+			expect(await read()).toMatchObject({ text: "Short", rect })
+		},
+		TIMEOUT
+	)
+
+	it(
 		"flattens every annotation into its page as one step",
 		async () => {
 			const engine = startEngine(makePdf({ pages: 1 }))

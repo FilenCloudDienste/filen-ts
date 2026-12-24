@@ -10,6 +10,8 @@ import {
 import { digestRanges, type PdfDigestFactory } from "../../core/pdfsign/source"
 import { collectFields, deref, type FieldRecord, name as nameOf } from "./fields"
 import type { PdfDigestName } from "../../core/pdfsign/types"
+import { graftPageForm } from "./overlay"
+import { SIGNATURE_TEXT_LINE_HEIGHT, SIGNATURE_TEXT_SIZE, signatureTextLines, type PdfSignatureTextLayout } from "./signText"
 
 // Signing an open MuPDF document with a certificate, in two steps around the CMS signature that is made elsewhere (the
 // signer worker holds the key):
@@ -50,6 +52,8 @@ export interface PdfSignatureFieldRequest {
 	// What the widget shows: the visual signature (left) and lines of text (right), either may be absent.
 	readonly visual: PdfVisualSignatureInput | null
 	readonly lines: readonly string[]
+	// The lines laid out in embedded fonts (prepareSignatureText), used only when Helvetica lacks one of their characters.
+	readonly layout?: PdfSignatureTextLayout
 	// /Name, /Reason, /Location of the signature dictionary.
 	readonly name: string | null
 	readonly reason: string | null
@@ -81,6 +85,8 @@ export type PdfSignRefusalReason =
 	| "notIncremental"
 	// The saved placeholder is not what was written (for instance encrypted): nothing is patched.
 	| "placeholder"
+	// Helvetica lacks a character of the text, and no layout of it came.
+	| "textLayout"
 
 export class PdfSignRefusal extends Error {
 	override readonly name = "PdfSignRefusal"
@@ -97,7 +103,7 @@ const WIDGET_FLAGS = 132 // Print | Locked
 const SIG_FLAGS = 3 // SignaturesExist | AppendOnly
 const MAX_FONT_SIZE = 24
 const MIN_FONT_SIZE = 2
-const LINE_GAP = 1.2
+const LINE_GAP = SIGNATURE_TEXT_LINE_HEIGHT
 // Extra room on a second pass, so a CMS a few bytes over the estimate never needs a third.
 const RESIZE_MARGIN = 512
 
@@ -190,7 +196,7 @@ interface TextRun {
 }
 
 // Text set in Helvetica: base-14 WinAnsi (no font embedded) when every character is Latin-1, else MuPDF's Nimbus Sans
-// as an embedded CID font (Latin, Greek, Cyrillic); a character neither has is shown as "?".
+// as an embedded CID font (Latin, Greek, Cyrillic). Text with a character neither has is drawn from its layout.
 interface AppearanceFont {
 	readonly ref: PDFObject
 	run(text: string): TextRun
@@ -206,8 +212,11 @@ function isLatin1(text: string): boolean {
 	return true
 }
 
-function appearanceFont(mupdf: MupdfModule, document: PDFDocument, lines: readonly string[]): AppearanceFont {
-	const font = new mupdf.Font("Helvetica")
+function drawsAll(font: Mupdf.Font, lines: readonly string[]): boolean {
+	return lines.every(line => Array.from(line).every(char => font.encodeCharacter(char.codePointAt(0) ?? 0) > 0))
+}
+
+function appearanceFont(font: Mupdf.Font, document: PDFDocument, lines: readonly string[]): AppearanceFont {
 	const advance = (code: number): number => font.advanceGlyph(font.encodeCharacter(code))
 
 	if (lines.every(isLatin1)) {
@@ -234,8 +243,6 @@ function appearanceFont(mupdf: MupdfModule, document: PDFDocument, lines: readon
 		}
 	}
 
-	const fallback = font.encodeCharacter(0x3f)
-
 	return {
 		ref: document.addFont(font),
 		run(text) {
@@ -243,9 +250,7 @@ function appearanceFont(mupdf: MupdfModule, document: PDFDocument, lines: readon
 			let width = 0
 
 			for (const char of text) {
-				let gid = font.encodeCharacter(char.codePointAt(0) ?? 0x3f)
-
-				if (gid <= 0) gid = fallback
+				const gid = font.encodeCharacter(char.codePointAt(0) ?? 0x3f)
 
 				width += font.advanceGlyph(gid)
 				operand += gid.toString(16).padStart(4, "0")
@@ -295,6 +300,31 @@ function imageContent(image: Mupdf.Image, x: number, y: number, w: number, h: nu
 	return `q ${fmt(dw)} 0 0 ${fmt(dh)} ${fmt(x + (w - dw) / 2)} ${fmt(y + (h - dh) / 2)} cm /Im1 Do Q\n`
 }
 
+// The laid-out lines as a form XObject whose origin is the lines' bottom left corner. Its box is the lines' own with an
+// em around it: the page they were laid out on knows nothing of their length.
+function textForm(mupdf: MupdfModule, document: PDFDocument, layout: PdfSignatureTextLayout, widest: number): PDFObject {
+	const source = new mupdf.PDFDocument(layout.bytes)
+
+	try {
+		const page = source.loadPage(0)
+		const map = document.newGraftMap()
+
+		try {
+			const form = graftPageForm(document, map, page)
+			const em = SIGNATURE_TEXT_SIZE
+
+			form.put("BBox", [-em, -em, (widest + 1) * em, (layout.extents.length * LINE_GAP + 1) * em])
+
+			return form
+		} finally {
+			map.destroy()
+			page.destroy()
+		}
+	} finally {
+		source.destroy()
+	}
+}
+
 interface Appearance {
 	readonly resources: PDFObject
 	readonly contents: string
@@ -312,10 +342,11 @@ function buildAppearance(
 	const pad = Math.min(width, height) * 0.06
 	const innerW = Math.max(width - pad * 2, 0)
 	const innerH = Math.max(height - pad * 2, 0)
-	const lines = request.lines.filter(line => line.length > 0)
+	const lines = signatureTextLines(request.lines)
 	const { visual } = request
 	const split = visual !== null && lines.length > 0
 	const visualW = split ? innerW * 0.45 : innerW
+	const xobjects = document.newDictionary()
 	let contents = ""
 
 	if (visual?.kind === "strokes") contents += strokesContent(visual, pad, pad, visualW, innerH)
@@ -324,8 +355,6 @@ function buildAppearance(
 		const image = new mupdf.Image(visual.png)
 
 		try {
-			const xobjects = document.newDictionary()
-
 			xobjects.put("Im1", document.addImage(image))
 			resources.put("XObject", xobjects)
 			contents += imageContent(image, pad, pad, visualW, innerH)
@@ -335,26 +364,39 @@ function buildAppearance(
 	}
 
 	if (lines.length > 0) {
-		const font = appearanceFont(mupdf, document, lines)
-		const fonts = document.newDictionary()
+		const helvetica = new mupdf.Font("Helvetica")
+		const layout = drawsAll(helvetica, lines) ? null : (request.layout ?? refuse("textLayout"))
+		const font = layout === null ? appearanceFont(helvetica, document, lines) : null
+		const runs = font === null ? [] : lines.map(line => font.run(line))
 		const textX = split ? pad + visualW + pad : pad
 		const textW = Math.max(innerW - (split ? visualW + pad : 0), 0)
-		const runs = lines.map(line => font.run(line))
-		const widest = Math.max(...runs.map(run => run.width), 0.001)
+		// Em.
+		const widths = layout === null ? runs.map(run => run.width) : layout.extents.map(([, end]) => end / SIGNATURE_TEXT_SIZE)
+		const widest = Math.max(...widths, 0.001)
 		const size = Math.max(MIN_FONT_SIZE, Math.min(MAX_FONT_SIZE, innerH / (lines.length * LINE_GAP), textW / widest))
 		const block = size * LINE_GAP * lines.length
-		let baseline = pad + (innerH + block) / 2 - size
 
-		fonts.put("F1", font.ref)
-		resources.put("Font", fonts)
-		contents += `q 0 g BT /F1 ${fmt(size)} Tf\n`
+		if (layout !== null) {
+			const scale = fmt(size / SIGNATURE_TEXT_SIZE)
 
-		for (const run of runs) {
-			contents += `1 0 0 1 ${fmt(textX)} ${fmt(baseline)} Tm ${run.operand} Tj\n`
-			baseline -= size * LINE_GAP
+			xobjects.put("Tx1", textForm(mupdf, document, layout, widest))
+			resources.put("XObject", xobjects)
+			contents += `q ${scale} 0 0 ${scale} ${fmt(textX)} ${fmt(pad + (innerH - block) / 2)} cm /Tx1 Do Q\n`
+		} else if (font !== null) {
+			const fonts = document.newDictionary()
+			let baseline = pad + (innerH + block) / 2 - size
+
+			fonts.put("F1", font.ref)
+			resources.put("Font", fonts)
+			contents += `q 0 g BT /F1 ${fmt(size)} Tf\n`
+
+			for (const run of runs) {
+				contents += `1 0 0 1 ${fmt(textX)} ${fmt(baseline)} Tm ${run.operand} Tj\n`
+				baseline -= size * LINE_GAP
+			}
+
+			contents += "ET Q\n"
 		}
-
-		contents += "ET Q\n"
 	}
 
 	return { resources, contents }

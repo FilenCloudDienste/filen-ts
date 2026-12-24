@@ -149,6 +149,7 @@ export interface PdfAnnotationInfo extends PdfAnnotationRef {
 	readonly type: string
 	readonly rect: PdfRect
 	readonly color: PdfRgb | null
+	// The fill, a text box's background too.
 	readonly interiorColor: PdfRgb | null
 	readonly opacity: number
 	// Border or stroke width in points (0 where the type has none).
@@ -169,6 +170,14 @@ export interface PdfAnnotationInfo extends PdfAnnotationRef {
 	readonly anchor?: PdfPoint
 	// A text box's face, when its default appearance names one the editor offers. Absent on every other annotation.
 	readonly font?: PdfTextFont
+	// A text box's text size (points) and alignment, where they are known. Absent on every other annotation.
+	readonly size?: number
+	readonly align?: PdfTextAlign
+	// How far a text box's text is drawn turned on the page as shown (clockwise degrees: 90, 180, 270); absent where it
+	// reads upright, or is not known.
+	readonly turn?: number
+	// A callout whose rect takes in its leader and anchor too, its box unknown (the viewer's reading). Absent otherwise.
+	readonly withLeader?: true
 }
 
 // One comment of a thread: the annotation's own note or a reply.
@@ -279,6 +288,9 @@ export function mapPoint(point: PdfPoint, from: PdfRect, to: PdfRect): PdfPoint 
 
 	return [x, y]
 }
+
+// The width of the frame a new callout gets (points).
+export const CALLOUT_BORDER = 1
 
 // Where a callout's leader meets its box: the middle of the side facing `anchor`.
 export function calloutEnd(rect: PdfRect, anchor: PdfPoint): PdfPoint {

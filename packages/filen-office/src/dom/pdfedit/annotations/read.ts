@@ -9,6 +9,7 @@ import {
 	type PdfReviewState
 } from "../../../core/pdfedit/annotations"
 import { textFontOfResource } from "../../../core/pdfedit/textFonts"
+import { pageRotation } from "../sign"
 import {
 	annotationId,
 	appearanceFontName,
@@ -24,6 +25,7 @@ import {
 	redactionQuads,
 	textOf
 } from "./shared"
+import { textAlignOf } from "./textAppearance"
 
 // Reading annotations for the select tool, the popover and the Comments panel. Nothing here changes the document.
 
@@ -51,9 +53,11 @@ function opacityOf(object: PDFObject): number {
 	return value.isNumber() ? Math.min(1, Math.max(0, value.asNumber())) : 1
 }
 
-// A callout's anchor (the first point of its /CL), in page space; null for any other annotation.
+// A callout's anchor (the first point of its /CL), in page space; null for any other annotation. MuPDF gives every text
+// box it makes a /CL, which only a callout draws.
 function anchorOf(annotation: PDFAnnotation, freeText: boolean): PdfPoint | null {
-	const line = freeText ? annotation.getObject().get("CL") : null
+	const object = annotation.getObject()
+	const line = freeText && textOf(object.get("IT")) === "FreeTextCallout" ? object.get("CL") : null
 
 	if (line === null || !line.isArray() || (line.length !== 4 && line.length !== 6)) return null
 
@@ -62,7 +66,16 @@ function anchorOf(annotation: PDFAnnotation, freeText: boolean): PdfPoint | null
 	return point !== undefined && Number.isFinite(point[0]) && Number.isFinite(point[1]) ? [point[0], point[1]] : null
 }
 
-function infoOf(annotation: PDFAnnotation, page: number): PdfAnnotationInfo {
+// How far a text box's text is turned on its page as shown: /Rotate turns it back (anticlockwise) by quarter turns.
+function turnOf(object: PDFObject, pageTurn: number): number {
+	const rotate = object.get("Rotate")
+	const own = rotate.isNumber() && rotate.asNumber() % 90 === 0 ? rotate.asNumber() : 0
+
+	return (((pageTurn - own) % 360) + 360) % 360
+}
+
+// `pageTurn`: the page's /Rotate.
+function infoOf(annotation: PDFAnnotation, page: number, pageTurn: number): PdfAnnotationInfo {
 	const type = annotation.getType()
 	const object = annotation.getObject()
 	const markup = annotation.hasAuthor()
@@ -70,15 +83,20 @@ function infoOf(annotation: PDFAnnotation, page: number): PdfAnnotationInfo {
 	const anchor = anchorOf(annotation, freeText)
 	const appearance = freeText ? annotation.getDefaultAppearance() : null
 	const font = appearance === null ? null : textFontOfResource(appearanceFontName(annotation))
+	const turn = freeText ? turnOf(object, pageTurn) : 0
 
 	return {
 		page,
 		id: annotationId(annotation),
 		type,
 		rect: rectOf(annotation.hasRect() ? annotation.getRect() : annotation.getBounds()),
-		// A text box's colour is its text's (its default appearance); /C would be its background.
+		// A text box's colour is its text's (its default appearance); /C is its background.
 		color: appearance === null ? colorOf(annotation.getColor()) : colorOf(appearance.color),
-		interiorColor: annotation.hasInteriorColor() ? colorOf(annotation.getInteriorColor()) : null,
+		interiorColor: freeText
+			? colorOf(annotation.getColor())
+			: annotation.hasInteriorColor()
+				? colorOf(annotation.getInteriorColor())
+				: null,
 		opacity: opacityOf(object),
 		width: annotation.hasBorder() ? annotation.getBorderWidth() : 0,
 		author: markup ? annotation.getAuthor() : "",
@@ -89,7 +107,10 @@ function infoOf(annotation: PDFAnnotation, page: number): PdfAnnotationInfo {
 		geometry: redactionQuads(annotation).length > 0 ? null : RECT_TYPES.has(type) ? "rect" : POINT_TYPES.has(type) ? "points" : null,
 		locked: isLocked(annotation),
 		...(anchor === null ? {} : { anchor }),
-		...(font === null ? {} : { font })
+		...(font === null ? {} : { font }),
+		...(appearance === null || !(appearance.size > 0) ? {} : { size: appearance.size }),
+		...(freeText ? { align: textAlignOf(annotation) } : {}),
+		...(turn === 0 ? {} : { turn })
 	}
 }
 
@@ -98,6 +119,7 @@ function infoOf(annotation: PDFAnnotation, page: number): PdfAnnotationInfo {
 // annotations here (forms own them).
 export function listAnnotations(document: PDFDocument, index: number): PdfAnnotationInfo[] {
 	const page = loadPage(document, index)
+	const pageTurn = pageRotation(page)
 	const out: PdfAnnotationInfo[] = []
 
 	for (const annotation of page.getAnnotations()) {
@@ -106,7 +128,7 @@ export function listAnnotations(document: PDFDocument, index: number): PdfAnnota
 		if (type === "Popup" || type === "Link" || annotationId(annotation) === 0 || annotation.getObject().get("IRT").isIndirect())
 			continue
 
-		out.push(infoOf(annotation, index))
+		out.push(infoOf(annotation, index, pageTurn))
 	}
 
 	return out
@@ -114,9 +136,10 @@ export function listAnnotations(document: PDFDocument, index: number): PdfAnnota
 
 // One annotation's info, or null when it is gone.
 export function readAnnotation(document: PDFDocument, page: number, id: number): PdfAnnotationInfo | null {
-	const annotation = findAnnotation(loadPage(document, page), id)
+	const loaded = loadPage(document, page)
+	const annotation = findAnnotation(loaded, id)
 
-	return annotation === null ? null : infoOf(annotation, page)
+	return annotation === null ? null : infoOf(annotation, page, pageRotation(loaded))
 }
 
 interface Entry {

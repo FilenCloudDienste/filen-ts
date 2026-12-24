@@ -12,6 +12,7 @@ import {
 	type PdfLinkInfo
 } from "../../core/pdfedit/annotations"
 import {
+	addCallout,
 	addImageStamp,
 	addInk,
 	addInkStroke,
@@ -36,7 +37,6 @@ import {
 	resizeAnnotation,
 	setAnnotationStyle,
 	setAnnotationText,
-	setHiddenForEditing,
 	setReviewState
 } from "../../dom/pdfedit/annotations"
 import { makePdf } from "./fixtures"
@@ -524,16 +524,24 @@ describe("changing annotations", () => {
 		expect(document.loadPage(0).getObject().get("Annots").length).toBe(4)
 	})
 
-	it("hides an annotation for an overlay editor without journaling", () => {
+	it("reads a text box's size, alignment and background, and an anchor only of a callout", () => {
 		const document = open()
-		const { ref } = run(document, "Add", () =>
-			addShape(document, { page: 0, author: AUTHOR, now: NOW, kind: "Square", rect: [1, 1, 20, 20] })
-		)
-		const steps = document.getJournal().steps.length
+		const style = { page: 0, author: AUTHOR, now: NOW, text: "x", font: "Helv", color: [1, 0, 0] } as const
+		const box = addTextBox(document, { ...style, rect: [100, 100, 300, 140], size: 24, align: "right" })
+		const callout = addCallout(document, { ...style, rect: [100, 200, 300, 240], size: 12, align: "center", anchor: [50, 300] })
 
-		setHiddenForEditing(document, ref, true)
-		expect(document.loadPage(0).getAnnotations()[0]?.getHiddenForEditing()).toBe(true)
-		expect(document.getJournal().steps.length).toBe(steps)
+		// MuPDF writes every text box a /CL.
+		expect(readAnnotation(document, 0, box.ref.id)).toMatchObject({ color: [1, 0, 0], interiorColor: null, size: 24, align: "right" })
+		expect(readAnnotation(document, 0, box.ref.id)?.anchor).toBeUndefined()
+		expect(readAnnotation(document, 0, callout.ref.id)).toMatchObject({ size: 12, align: "center", anchor: [50, 300] })
+
+		run(document, "Background", () => document.findPage(0).get("Annots").get(0).put("C", [0, 0, 0.5]))
+		expect(readAnnotation(document, 0, box.ref.id)).toMatchObject({ color: [1, 0, 0], interiorColor: [0, 0, 0.5] })
+
+		const shape = addShape(document, { page: 0, author: AUTHOR, now: NOW, kind: "Square", rect: [1, 1, 20, 20] })
+
+		expect(readAnnotation(document, 0, shape.ref.id)).not.toHaveProperty("size")
+		expect(readAnnotation(document, 0, shape.ref.id)).not.toHaveProperty("align")
 	})
 })
 

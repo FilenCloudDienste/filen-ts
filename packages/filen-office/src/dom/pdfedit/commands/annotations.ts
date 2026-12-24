@@ -188,8 +188,10 @@ export interface PdfAnnotationCommands {
 	"annotations.resize": Target & Laid & { readonly rect: PdfRect }
 	// Points a callout's leader at `anchor`.
 	"annotations.anchor": Target & { readonly anchor: PdfPoint }
-	"annotations.style": Target & Laid & { readonly style: PdfAnnotationStyle }
-	"annotations.text": Target & Laid & { readonly text: string }
+	// `rect`: the rect a text box takes along, for its text in the new style.
+	"annotations.style": Target & Laid & { readonly style: PdfAnnotationStyle; readonly rect?: PdfRect }
+	// `rect`: the rect a text box takes along, for its new text.
+	"annotations.text": Target & Laid & { readonly text: string; readonly rect?: PdfRect }
 	"annotations.delete": Target
 	"annotations.reply": Target & { readonly text: string; readonly author: string }
 	"annotations.state": Target & { readonly state: PdfReviewState; readonly author: string }
@@ -429,6 +431,15 @@ function withLayout<A extends object>(args: Readonly<Record<string, unknown>>, p
 	if (parsed === null || !layout.ok) return null
 
 	return layout.value === undefined ? parsed : { ...parsed, layout: layout.value }
+}
+
+// Arguments with their optional rect parsed in; null when it is malformed.
+function withRect<A extends object>(args: Readonly<Record<string, unknown>>, parsed: A): (A & { readonly rect?: PdfRect }) | null {
+	const rect = optional(args["rect"], parseRect)
+
+	if (!rect.ok) return null
+
+	return rect.value === undefined ? parsed : { ...parsed, rect: rect.value }
 }
 
 // The bytes a layout adds to the document.
@@ -747,11 +758,13 @@ export const ANNOTATION_COMMANDS: PdfCommandTable<PdfAnnotationCommands> = {
 			const ref = target(args)
 			const style = isRecord(args) ? parseStyle(args["style"]) : null
 
-			return ref === null || style === null || !isRecord(args) ? null : withLayout(args, { ...ref, style })
+			if (ref === null || style === null || !isRecord(args)) return null
+
+			return withLayout(args, withRect(args, { ...ref, style }))
 		},
 		run: (context, args) =>
 			guarded(context, () =>
-				laidOut(context, args, args.layout, () => setAnnotationStyle(context.document, args, args.style, context.now()))
+				laidOut(context, args, args.layout, () => setAnnotationStyle(context.document, args, args.style, context.now(), args.rect))
 			)
 	},
 	"annotations.text": {
@@ -763,11 +776,11 @@ export const ANNOTATION_COMMANDS: PdfCommandTable<PdfAnnotationCommands> = {
 
 			return ref === null || !isRecord(args) || !isText(args["text"], MAX_TEXT)
 				? null
-				: withLayout(args, { ...ref, text: args["text"] })
+				: withLayout(args, withRect(args, { ...ref, text: args["text"] }))
 		},
 		run: (context, args) =>
 			guarded(context, () =>
-				laidOut(context, args, args.layout, () => setAnnotationText(context.document, args, args.text, context.now()))
+				laidOut(context, args, args.layout, () => setAnnotationText(context.document, args, args.text, context.now(), args.rect))
 			)
 	},
 	"annotations.delete": {

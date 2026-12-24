@@ -25,6 +25,8 @@ export interface PreparedTextEdit {
 	readonly width: number
 	// Each line's start and end along the baseline from the frame's origin, points.
 	readonly extents: readonly (readonly [number, number])[]
+	// The text has characters no font here can draw (they show as empty boxes).
+	readonly missing: boolean
 }
 
 // Of the size, added to a wrap width measured from the page's glyphs: the lines it was measured from fit it again.
@@ -62,5 +64,5 @@ export async function prepareTextEdit(
 		...(signal === undefined ? {} : { signal })
 	})
 
-	return { bytes: overlay.bytes, width: overlay.width, extents: overlay.extents }
+	return { bytes: overlay.bytes, width: overlay.width, extents: overlay.extents, missing: overlay.missing > 0 }
 }

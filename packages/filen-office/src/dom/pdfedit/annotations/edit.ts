@@ -280,9 +280,26 @@ export interface PdfAnnotationStyle {
 	readonly lineEndings?: { readonly start: PdfLineEnding; readonly end: PdfLineEnding }
 }
 
-export function setAnnotationStyle(document: PDFDocument, ref: PdfAnnotationRef, style: PdfAnnotationStyle, now: Date): readonly number[] {
+// Gives a text box the rect its changed text or style needs; only a text box takes one.
+function fitRect(annotation: PDFAnnotation, rect: PdfRect | undefined): void {
+	if (rect === undefined) return
+	if (annotation.getType() !== "FreeText") throw new PdfAnnotationError("unsupported", "only a text box is fitted to its text")
+
+	annotation.setRect(mutableRect(checkRect(rect)))
+}
+
+// `rect`: a text box's rect for its text in the new style.
+export function setAnnotationStyle(
+	document: PDFDocument,
+	ref: PdfAnnotationRef,
+	style: PdfAnnotationStyle,
+	now: Date,
+	rect?: PdfRect
+): readonly number[] {
 	const { annotation } = editable(document, ref)
 	const type = annotation.getType()
+
+	fitRect(annotation, rect)
 
 	if (type === "FreeText") {
 		const current = annotation.getDefaultAppearance()
@@ -312,10 +329,17 @@ export function setAnnotationStyle(document: PDFDocument, ref: PdfAnnotationRef,
 }
 
 // Replaces an annotation's text: a text box's shown text, or any annotation's note. Rich text is dropped (it would
-// otherwise disagree with the new plain text).
-export function setAnnotationText(document: PDFDocument, ref: PdfAnnotationRef, text: string, now: Date): readonly number[] {
+// otherwise disagree with the new plain text). `rect`: a text box's rect for the new text.
+export function setAnnotationText(
+	document: PDFDocument,
+	ref: PdfAnnotationRef,
+	text: string,
+	now: Date,
+	rect?: PdfRect
+): readonly number[] {
 	const { annotation } = editable(document, ref)
 
+	fitRect(annotation, rect)
 	annotation.setContents(text)
 	annotation.getObject().delete("RC")
 	stampModified(annotation, now)
@@ -357,14 +381,6 @@ export function deleteAnnotation(document: PDFDocument, ref: PdfAnnotationRef): 
 
 	page.deleteAnnotation(annotation)
 	removeFromAnnots(page, popups)
-
-	return [ref.page]
-}
-
-// Hides an annotation from rendering while an overlay editor stands in for it (a text box being typed into). An
-// in-memory flag of the engine, never saved and never journaled: not a command.
-export function setHiddenForEditing(document: PDFDocument, ref: PdfAnnotationRef, hidden: boolean): readonly number[] {
-	requireAnnotation(document, ref).annotation.setHiddenForEditing(hidden)
 
 	return [ref.page]
 }

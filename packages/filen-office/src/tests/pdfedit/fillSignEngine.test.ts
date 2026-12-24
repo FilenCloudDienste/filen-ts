@@ -9,6 +9,7 @@ import type { PdfEngineClient } from "../../dom/pdfedit/client"
 import { missingRequiredFields, placeVisualSignature, resetForm, setFieldValue } from "../../dom/pdfedit/fillSign"
 import { cropPages, outsideCropRects } from "../../dom/pdfedit/pages/crop"
 import { addPdfSignatureField } from "../../dom/pdfedit/sign"
+import { prepareSignatureText } from "../../dom/pdfedit/signText"
 import { makeFormPdf, makePdf } from "./fixtures"
 import { startEngine, stopEngines, upload } from "./harness"
 import { pdfjsHints } from "./pdfjsFixtures"
@@ -573,6 +574,62 @@ describe("signature pictures and the memory budget", () => {
 			const field = await engine.client.call("dispatch", { command: "sign.addField", args: signFieldArgs(pngSignature()) })
 
 			expect(field.pages).toEqual([0])
+		},
+		TIMEOUT
+	)
+
+	it(
+		"places a signature's text laid out by the engine, takes it back and refuses it without its layout or with another's",
+		async () => {
+			const engine = startEngine(makePdf({ pages: 1 }))
+
+			await engine.open()
+
+			const lines = ["John Smith によるデジタル署名", "日付: 2026年12月24日"]
+			const base = { ...signFieldArgs(pngSignature()), lines }
+			const place = (args: object) =>
+				engine.client.call("dispatch", { command: "sign.addField", args: { ...base, ...args }, pages: [0] })
+			const widgets = async () => (await engine.client.call("widgets", { pages: [0] }))[0]?.widgets.length ?? 0
+
+			await expect(place({})).rejects.toMatchObject({ failure: "notAllowed", message: "sign.textLayout" })
+			expect(await widgets()).toBe(0)
+
+			const layout = await prepareSignatureText(lines, "ja", args => engine.client.call("textPrepare", args))
+
+			if (layout === null) throw new Error("no layout")
+
+			expect(layout.missing).toBe(false)
+
+			for (const malformed of [
+				{ ...layout, extents: layout.extents.slice(1) },
+				{
+					...layout,
+					extents: [
+						[0, Number.NaN],
+						[0, 1]
+					]
+				},
+				{
+					...layout,
+					extents: [
+						[5, 1],
+						[0, 1]
+					]
+				},
+				{ ...layout, bytes: new Uint8Array() },
+				null
+			])
+				await expect(place({ layout: malformed })).rejects.toMatchObject({ failure: "badRequest" })
+
+			// Bytes that are no PDF: abandoned whole.
+			await expect(place({ layout: { ...layout, bytes: new Uint8Array(64) } })).rejects.toBeDefined()
+			expect(await widgets()).toBe(0)
+
+			expect((await place({ layout })).state).toMatchObject({ undoLabel: "sign.addField" })
+			expect(await widgets()).toBe(1)
+
+			await engine.client.call("signDiscard", { pages: [0] })
+			expect(await widgets()).toBe(0)
 		},
 		TIMEOUT
 	)

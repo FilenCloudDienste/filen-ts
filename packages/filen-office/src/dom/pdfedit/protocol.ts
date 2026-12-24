@@ -350,17 +350,18 @@ export interface PdfEngineOps {
 	}
 	// The text of the text boxes a command would make or change (`args` as it takes them, without a layout) laid out with
 	// every other laid-out text box in a bundled face they use, for the command's `layout`; null when none needs one (a
-	// standard face shows their text). Served by a worker that registers annotationTextPrepareRequest with its font files.
+	// standard face shows their text). `missing`: their text has characters no font here can draw (they show as empty
+	// boxes). Served by a worker that registers annotationTextPrepareRequest with its font files.
 	annotationTextPrepare: {
 		readonly args: { readonly command: PdfTextLayoutCommand; readonly args: unknown }
-		readonly value: PdfTextLayout | null
+		readonly value: (PdfTextLayout & { readonly missing: boolean }) | null
 	}
 	// Page marks laid out into an overlay PDF with a page per page of `pages` (distinct, 0-based), each the size of its
-	// page as it shows, before the command that grafts it (pageMarks.add). Served by a worker that registers
-	// marksPrepareRequest with its font files.
+	// page as it shows, before the command that grafts it (pageMarks.add). `missing` as in annotationTextPrepare. Served
+	// by a worker that registers marksPrepareRequest with its font files.
 	marksPrepare: {
 		readonly args: { readonly pages: readonly number[]; readonly spec: PdfPageMarks }
-		readonly value: Uint8Array
+		readonly value: { readonly bytes: Uint8Array; readonly missing: boolean }
 	}
 	// The pages text recognition would read (isOcrCandidate): scanned, with (near) no text. Pages `from` (0 by default,
 	// at most the page count) on, `count` of them (every page by default), so a large document is scanned in runs that
@@ -386,10 +387,12 @@ export type PdfTextPreview =
 	| { readonly status: "unsafe" }
 	| { readonly status: "busy" }
 
-// A line of text: its box and its characters' edges (n characters, n + 1 ascending x positions), MuPDF page space.
+// A line of text: its box and its characters' edges from the left (n characters, n + 1 ascending x positions), MuPDF
+// page space. `rtl`: it reads from the right.
 export interface PdfTextGeometryLine {
 	readonly rect: readonly [number, number, number, number]
 	readonly edges: readonly number[]
+	readonly rtl?: true
 }
 
 export interface PdfRequiredFields {

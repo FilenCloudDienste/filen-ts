@@ -29,8 +29,14 @@ function changesOutline(command: PdfCommandName): boolean {
 	return command.startsWith("outline.") || command === "pages.delete" || command === "pages.insertFrom"
 }
 
+// Commands with a text layout that leave the text as it was.
+const KEEPS_TEXT: ReadonlySet<PdfTextLayoutCommand> = new Set(["annotations.style", "annotations.resize"])
+
 export class PdfEditSessionModel {
 	readonly engine: PdfEditEngine
+	// Told once new or changed text went into the document with characters no font here can draw. dispatchText tells it;
+	// so does who lays text out for a command of its own.
+	readonly onMissingGlyphs: (() => void) | undefined
 	private snapshot: PdfEditSnapshot
 	// A command that can change the outline ran: an undo or redo may change it too.
 	private outlineChanged = false
@@ -45,8 +51,9 @@ export class PdfEditSessionModel {
 	private wanted: number[] = []
 	private flushing = false
 
-	constructor(engine: PdfEditEngine, document: MupdfPdfDocument, state: PdfEditState) {
+	constructor(engine: PdfEditEngine, document: MupdfPdfDocument, state: PdfEditState, onMissingGlyphs?: () => void) {
 		this.engine = engine
+		this.onMissingGlyphs = onMissingGlyphs
 		this.snapshot = { document, state, widgets: new Map(), pending: 0, touched: [] }
 	}
 
@@ -226,12 +233,18 @@ export class PdfEditSessionModel {
 		transfer: Transferable[] | undefined,
 		retry: boolean
 	): Promise<PdfCommandResult> {
-		const layout = await this.engine.call("annotationTextPrepare", { command, args })
+		const prepared = await this.engine.call("annotationTextPrepare", { command, args })
 
-		if (layout === null) return this.dispatch(command, args, undefined, transfer)
+		if (prepared === null) return this.dispatch(command, args, undefined, transfer)
+
+		const { missing, ...layout } = prepared
 
 		try {
-			return await this.dispatch(command, { ...args, layout }, undefined, [layout.bytes.buffer])
+			const result = await this.dispatch(command, { ...args, layout }, undefined, [layout.bytes.buffer])
+
+			if (missing && !KEEPS_TEXT.has(command)) this.onMissingGlyphs?.()
+
+			return result
 		} catch (error) {
 			if (retry && error instanceof PdfEngineError && error.message === TEXT_LAYOUT_STALE)
 				return this.laidOutDispatch(command, args, transfer, false)

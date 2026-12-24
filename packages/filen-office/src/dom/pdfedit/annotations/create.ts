@@ -1,6 +1,7 @@
 import type { Image, PDFAnnotation, PDFDocument, PDFObject } from "mupdf"
 import type { MupdfModule } from "../protocol"
 import {
+	CALLOUT_BORDER,
 	calloutEnd,
 	clamp01,
 	measureLabel,
@@ -203,9 +204,6 @@ export function addTextMarkup(
 
 	return created(annotation, input.page)
 }
-
-// A callout's frame width (points).
-const CALLOUT_BORDER = 1
 
 // A callout: a text box (as addTextBox, framed) with a leader line from `anchor`, the spot it points at, to the middle
 // of the box's side nearest that spot (FreeText intent FreeTextCallout with /CL, ISO 32000-2 §12.5.6.6). Moving or

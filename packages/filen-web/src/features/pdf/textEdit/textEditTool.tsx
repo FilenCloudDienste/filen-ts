@@ -225,7 +225,11 @@ async function apply(context: PdfToolContext, editor: OpenEditor, text: string, 
 					style: {}
 				})
 
-				if (overlay !== null) await session.dispatch("textEdit.add", { page: editor.page, overlay: overlay.bytes })
+				if (overlay !== null) {
+					await session.dispatch("textEdit.add", { page: editor.page, overlay: overlay.bytes })
+
+					if (overlay.missing) session.onMissingGlyphs?.()
+				}
 			} else {
 				const change = changedSpan(target.text, text)
 
@@ -238,6 +242,8 @@ async function apply(context: PdfToolContext, editor: OpenEditor, text: string, 
 					async ({ chars }, overlay) => {
 						try {
 							await session.dispatch("textEdit.replace", { page: editor.page, chars, overlay: overlay?.bytes ?? null })
+
+							if (overlay?.missing === true) session.onMissingGlyphs?.()
 
 							return true
 						} catch (error) {

@@ -123,4 +123,28 @@ describe("signing choices", () => {
 		])
 		expect(signatureStampLines(summary, { ...options, reason: null }, "today", stamp)).toEqual(["Signed by Ada", "Date today"])
 	})
+
+	it("isolates right-to-left values in the stamp lines, and only those", () => {
+		const lines = (commonName: string, date: string, reason: string): string[] => {
+			const signer = { ...certificate, commonName }
+
+			return signatureStampLines(
+				{ signer, chain: [signer], digest: "SHA-256", algorithm: "RSA 2048", capacity: 1 },
+				{ reason, location: null, appearance: "details", certify: null },
+				date,
+				stamp
+			)
+		}
+
+		expect(lines("\u05d9\u05d5\u05e1\u05d9 2", "24 \u05d1\u05d3\u05e6\u05de\u05f3 2026", "\u0645\u0648\u0627\u0641\u0642 3")).toEqual([
+			"Signed by \u2068\u05d9\u05d5\u05e1\u05d9 2\u2069",
+			"Date \u206824 \u05d1\u05d3\u05e6\u05de\u05f3 2026\u2069",
+			"Reason \u2068\u0645\u0648\u0627\u0641\u0642 3\u2069"
+		])
+		expect(lines("Ada \u0416\u03a9 \u7f72\u540d", "24 d\u00e9c. 2026", "\u0924\u093e\u0930\u0940\u0916")).toEqual([
+			"Signed by Ada \u0416\u03a9 \u7f72\u540d",
+			"Date 24 d\u00e9c. 2026",
+			"Reason \u0924\u093e\u0930\u0940\u0916"
+		])
+	})
 })

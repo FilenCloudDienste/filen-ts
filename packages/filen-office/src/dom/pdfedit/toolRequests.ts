@@ -1,10 +1,11 @@
+import type { PDFDocument } from "mupdf"
 import { isOcrCandidate } from "../../core/pdfedit/ocrGeometry"
 import type { PdfAnnotationRef } from "../../core/pdfedit/annotations"
 import type { PdfFontAssets } from "../../core/pdfwrite/fonts"
 import { layoutPageMarks } from "../../core/pdfedit/pageMarkLayout"
 import { layoutTextBoxes } from "../../core/pdfedit/textBoxLayout"
 import { PdfAnnotationError, withPageScope } from "./annotations/shared"
-import { collectTextLayout } from "./annotations/textAppearance"
+import { collectTextLayout, type PdfTextLayoutEntry } from "./annotations/textAppearance"
 import { PDF_TEXT_LAYOUT_COMMANDS } from "./commands/annotations"
 import { pdfCommand } from "./commands/index"
 import { parsePageMarks } from "../../core/pdfedit/pageMarks"
@@ -66,9 +67,9 @@ export function marksPrepareRequest(assets: PdfFontAssets): PdfRequestHandler<"m
 
 			return { width: x1 - x0, height: y1 - y0 }
 		})
-		const { bytes } = await layoutPageMarks({ pages: sizes, spec: parsed, assets })
+		const { bytes, missing } = await layoutPageMarks({ pages: sizes, spec: parsed, assets })
 
-		return { value: bytes, transfer: [bytes.buffer] }
+		return { value: { bytes, missing: missing > 0 }, transfer: [bytes.buffer] }
 	}
 }
 
@@ -81,6 +82,17 @@ function laidOutFor(...args: Parameters<typeof collectTextLayout>): ReturnType<t
 
 		throw error
 	}
+}
+
+// How many of a layout's `entries` are the command's own boxes (`refs`) and not other boxes sharing their face.
+function ownEntries(document: PDFDocument, entries: readonly PdfTextLayoutEntry[], refs: readonly PdfAnnotationRef[]): number {
+	const own = new Set(refs.map(({ page, id }) => `${String(page)}:${String(id)}`))
+
+	return entries.filter(
+		entry =>
+			entry.self === true ||
+			own.has(`${String(entry.page)}:${String(document.findPage(entry.page).get("Annots").get(entry.at).asIndirect())}`)
+	).length
 }
 
 // annotationTextPrepare with the font files the worker serves: the command runs in an operation abandoned after it, so
@@ -104,7 +116,8 @@ export function annotationTextPrepareRequest(assets: PdfFontAssets): PdfRequestH
 		if (command.mayLayOutText?.(parsed) === false) return { value: null }
 
 		// Read from the boxes the dry run's probe hands over, as the command leaves them.
-		const found: { layout: ReturnType<typeof collectTextLayout> } = { layout: null }
+		// `own`: how many of the boxes laid out are the command's, first of all.
+		const found: { layout: ReturnType<typeof collectTextLayout>; own: number } = { layout: null, own: 0 }
 		const ran = edit.preview(document, () => {
 			const probed: { refs: readonly PdfAnnotationRef[]; self: boolean } = { refs: [], self: false }
 			const { command: dryRun, release } = commandContext(context, document, edit, (refs, self) => {
@@ -115,10 +128,11 @@ export function annotationTextPrepareRequest(assets: PdfFontAssets): PdfRequestH
 			try {
 				withPageScope(document, () => {
 					command.run(dryRun, parsed)
-					found.layout =
-						probed.refs.length === 0
-							? null
-							: laidOutFor(document, probed.refs, probed.self, edit.signatures.fields.length === 0)
+
+					if (probed.refs.length === 0) return
+
+					found.layout = laidOutFor(document, probed.refs, probed.self, edit.signatures.fields.length === 0)
+					found.own = ownEntries(document, found.layout?.entries ?? [], probed.refs)
 				})
 			} finally {
 				release()
@@ -133,9 +147,12 @@ export function annotationTextPrepareRequest(assets: PdfFontAssets): PdfRequestH
 
 		if (layout === null) return { value: null }
 
-		const { bytes } = await layoutTextBoxes(layout.specs, assets)
+		const { bytes, missing } = await layoutTextBoxes(layout.specs, assets)
 
-		return { value: { bytes, entries: layout.entries }, transfer: [bytes.buffer] }
+		return {
+			value: { bytes, entries: layout.entries, missing: missing.slice(0, found.own).includes(true) },
+			transfer: [bytes.buffer]
+		}
 	}
 }
 

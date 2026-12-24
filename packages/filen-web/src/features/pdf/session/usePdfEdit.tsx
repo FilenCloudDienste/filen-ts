@@ -159,6 +159,9 @@ export function usePdfEdit(
 				onChangeFailed: error => {
 					toast.error(t(changeFailedKey(error)))
 				},
+				onMissingGlyphs: () => {
+					toast.warning(t("previewDocxPdfMissingGlyphs"), { id: "pdf-missing-glyphs" })
+				},
 				follow: change => pages.follow(change)
 			})
 	)

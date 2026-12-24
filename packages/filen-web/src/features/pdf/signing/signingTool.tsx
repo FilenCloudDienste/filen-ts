@@ -15,6 +15,7 @@ import { focusPdfPages } from "@/features/pdf/lib/toolKeys"
 import { withPdfSession, type PdfToolContext, type PdfToolOverlayProps, type PdfToolPanelProps } from "@/features/pdf/tools/registry"
 import { usePdfToolState } from "@/features/pdf/tools/toolState"
 import { formatShortDate } from "@/lib/formatDate"
+import { i18n } from "@/lib/i18n"
 import { useAnnouncement } from "@/features/pdf/tools/liveRegion"
 import { log } from "@/lib/log"
 import { Button } from "@/components/ui/button"
@@ -89,6 +90,7 @@ function sign(
 		.sign({
 			signer: signing.signer,
 			summary,
+			language: i18n.language,
 			field: {
 				placement,
 				visual: options.appearance === "visual" && visual !== null ? visualInput(visual) : null,

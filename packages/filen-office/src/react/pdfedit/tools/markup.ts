@@ -12,10 +12,12 @@ export interface PdfTextGeometry {
 	quads(page: number, from: PdfPoint, to: PdfPoint): readonly PdfQuad[]
 }
 
-// One line of text: its box and the x positions of its characters' edges (n characters, n + 1 edges, ascending).
+// One line of text: its box and the x positions of its characters' edges (n characters, n + 1 edges, ascending). `rtl`:
+// it reads from the right (absent: from the left).
 export interface PdfTextLine {
 	readonly rect: PdfRect
 	readonly edges: readonly number[]
+	readonly rtl?: boolean
 }
 
 export interface MarkupDrag {
@@ -109,7 +111,8 @@ function quadOf(rect: PdfRect, x0: number, x1: number): PdfQuad {
 }
 
 // The quads between two points over `lines` (in reading order): from the anchor's character edge to the end of its
-// line, every line between whole, and the focus's line up to its edge; empty when they meet at one edge.
+// line (its left end where it reads from the right), every line between whole, and the focus's line up to its edge;
+// between the two edges on one line; empty when they meet at one edge.
 export function quadsFromLines(lines: readonly PdfTextLine[], from: PdfPoint, to: PdfPoint): PdfQuad[] {
 	const a = locate(lines, from)
 	const b = locate(lines, to)
@@ -124,10 +127,13 @@ export function quadsFromLines(lines: readonly PdfTextLine[], from: PdfPoint, to
 
 		if (line === undefined || line.edges.length < 2) continue
 
-		const first = index === start.line ? start.edge : 0
-		const last = index === end.line ? end.edge : line.edges.length - 1
+		const leftward = line.rtl === true && start.line !== end.line
+		const left = leftward ? end : start
+		const right = leftward ? start : end
+		const x0 = line.edges[index === left.line ? left.edge : 0] ?? line.rect[0]
+		const x1 = line.edges[index === right.line ? right.edge : line.edges.length - 1] ?? line.rect[2]
 
-		if (last > first) out.push(quadOf(line.rect, line.edges[first] ?? line.rect[0], line.edges[last] ?? line.rect[2]))
+		if (x1 > x0) out.push(quadOf(line.rect, x0, x1))
 	}
 
 	return out
