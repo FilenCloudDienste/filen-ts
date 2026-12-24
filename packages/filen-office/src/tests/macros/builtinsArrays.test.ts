@@ -37,7 +37,40 @@ describe("macro built-ins: arrays and flow", () => {
 		])
 		expect(printed('Debug.Print Switch(False, 1, True, 2); Switch(False, 1); Switch(Null, 1, 1, "x")')).toEqual([" 2 Nullx"])
 		expect(errorOf("x = Switch(True)")).toBe(5)
+		expect(errorOf("x = Choose()")).toBe(449)
 		expect(errorOf("x = IIf(Array(1), 1, 2)")).toBe(13)
 		expect(errorOf("x = IIf(True, 1)")).toBe(449)
+	})
+
+	it("passes an omitted Optional Variant through as a value", () => {
+		const rate = {
+			name: "Module2",
+			source: [
+				"Sub Rate(Optional v)",
+				"Debug.Print IIf(IsMissing(v), 0.2, v); IIf(falsepart:=v, truepart:=0.3, expression:=IsMissing(v))",
+				"Debug.Print IsMissing(IIf(False, 1, v)); IsMissing(Choose(1, v)); IsMissing(Switch(True, v)); IsMissing(Array(1, v)(1))",
+				"On Error Resume Next",
+				"x = IIf(v, 1, 2)",
+				"Debug.Print Err.Number",
+				"Err.Clear",
+				"x = Choose(v, 1)",
+				"Debug.Print Err.Number",
+				"Err.Clear",
+				"x = Switch(v, 1)",
+				"Debug.Print Err.Number",
+				"End Sub"
+			].join("\n")
+		}
+
+		expect(printed("Rate", {}, [rate])).toEqual([" 0.2  0.3 ", "TrueTrueTrueTrue", " 13 ", " 13 ", " 13 "])
+		expect(printed("Rate 1", {}, [rate])).toEqual([" 1  1 ", "FalseFalseFalseFalse", " 0 ", " 0 ", " 0 "])
+	})
+
+	it("refuses IIf calls that do not match its parameters", () => {
+		expect(errorOf("x = IIf()")).toBe(449)
+		expect(errorOf("x = IIf(True, falsepart:=1)")).toBe(449)
+		expect(errorOf("x = IIf(True, 1, 2, 3)")).toBe(450)
+		expect(errorOf("x = IIf(True, 1, other:=2)")).toBe(448)
+		expect(errorOf("x = IIf(True, 1, truepart:=2)")).toBe(448)
 	})
 })

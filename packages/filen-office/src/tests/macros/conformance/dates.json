@@ -169,6 +169,8 @@
 		["DatePart(\"ww\", #12/31/2020#)", "Integer|53"],
 		["DatePart(\"ww\", #1/1/2021#, vbMonday, vbFirstFourDays)", "Integer|53"],
 		["DatePart(\"ww\", #1/4/2021#, vbMonday, vbFirstFourDays)", "Integer|1"],
+		["DatePart(\"ww\", #12/30/2024#, vbMonday, vbFirstFourDays)", "Integer|1"],
+		["DatePart(\"ww\", #12/29/2003#, vbMonday, vbFirstFourDays)", "Integer|53"],
 		["DatePart(\"ww\", #1/1/2020#, vbSunday, vbFirstFullWeek)", "Integer|52"],
 		["DatePart(\"h\", #1:45:30 PM#)", "Integer|13"],
 		["DatePart(\"n\", #1:45:30 PM#)", "Integer|45"],

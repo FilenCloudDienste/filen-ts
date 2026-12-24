@@ -499,6 +499,16 @@ describe("object models per dialect", () => {
 
 		expect(() => macroDialectSetup({ language: "basic", natives })).toThrow("disagree on assignment")
 	})
+
+	it("keeps which arguments an Office native reads as values", () => {
+		const valueArgs = (index: number): boolean => index === 0
+		const office = new Map<string, MacroNative>([["which", { call: () => stringValue("office"), objects: true, valueArgs }]])
+		const setup = (fallback: MacroNative): ReturnType<typeof macroDialectSetup> =>
+			macroDialectSetup({ language: "basic", natives: { common: new Map([...COMMON, ["which", fallback]]), office } })
+
+		expect(setup({ call: () => stringValue("common"), objects: true, valueArgs }).natives.get("which")?.valueArgs).toBe(valueArgs)
+		expect(() => setup({ call: () => stringValue("common"), objects: true })).toThrow("disagree on value arguments")
+	})
 })
 
 describe("constants and options", () => {

@@ -112,4 +112,29 @@ describe("macro built-ins: inspection", () => {
 		expect(errorOf("x = TypeName(Foo:=1)")).toBe(448)
 		expect(first("TypeName(VarName:=1)")).toBe("Integer")
 	})
+
+	it("takes an omitted Optional Variant as a value where the parameter is a Variant", () => {
+		const lines = printed("Show", {}, [
+			{
+				name: "Module2",
+				source: [
+					"Sub Show(Optional v)",
+					"Debug.Print IsEmpty(v); IsNull(v); IsNumeric(v); IsDate(v)",
+					"Debug.Print IsEmpty(Expression:=v); IsMissing(CVar(v)); TypeName(CVar(Expression:=v))",
+					"On Error Resume Next",
+					"x = CLng(v)",
+					"Debug.Print Err.Number",
+					"End Sub"
+				].join("\n")
+			}
+		])
+
+		expect(lines).toEqual(["FalseFalseFalseFalse", "FalseTrueError", " 449 "])
+
+		for (const name of ["IsEmpty", "IsNull", "IsNumeric", "IsDate", "CVar"]) {
+			expect(errorOf(`x = ${name}()`), name).toBe(449)
+			expect(errorOf(`x = ${name}(1, 2)`), name).toBe(450)
+			expect(errorOf(`x = ${name}(Foo:=1)`), name).toBe(448)
+		}
+	})
 })

@@ -2,16 +2,21 @@ import { convertTo } from "../coerce"
 import { raise } from "../errors"
 import { type MacroArgNames, type MacroNativeContext, type MacroNativeResult, type MacroValue, NULL, numberValue } from "../variant"
 import type { MacroNative } from "../vm"
-import { native, numberArg, optionalLong, required, scalarOf } from "./convert"
+import { native, numberArg, optionalLong, required, scalarOf, variantNative } from "./convert"
 
 // Array and flow built-ins: Array, LBound, UBound, IIf, Choose and Switch. Their
-// arguments arrive as values (objects included, so `Set x = IIf(c, a, b)` works); the VM copies an array or a Type
-// when a result is stored, so returning an argument never aliases a variable.
+// arguments arrive as values (objects included, so `Set x = IIf(c, a, b)` works; only a condition or an index is an
+// object's default value); the VM copies an array or a Type when a result is stored, so returning an argument never
+// aliases a variable. Missing (an omitted Optional Variant) is a value like any other among the arguments to return.
 
-// A ParamArray built-in: every argument positional and given.
-function paramArray(impl: (ctx: MacroNativeContext, args: readonly MacroValue[]) => MacroNativeResult): MacroNative {
+// A ParamArray built-in: every argument positional. valueArgs: see MacroNative.
+function paramArray(
+	impl: (ctx: MacroNativeContext, args: readonly MacroValue[]) => MacroNativeResult,
+	valueArgs?: MacroNative["valueArgs"]
+): MacroNative {
 	return {
 		objects: true,
+		...(valueArgs === undefined ? {} : { valueArgs }),
 		call: (ctx: MacroNativeContext, args: readonly MacroValue[], names: MacroArgNames) => {
 			if (names !== undefined) {
 				return raise(446)
@@ -22,7 +27,7 @@ function paramArray(impl: (ctx: MacroNativeContext, args: readonly MacroValue[])
 	}
 }
 
-// A condition (IIf, Switch): Null is False, an object or array a type mismatch.
+// A condition (IIf, Switch): Null is False, an array, Nothing or Missing a type mismatch.
 function condition(ctx: MacroNativeContext, value: MacroValue): boolean {
 	const scalar = scalarOf(value)
 
@@ -69,9 +74,7 @@ export const MACRO_ARRAY_BUILTINS: ReadonlyMap<string, MacroNative> = new Map<st
 			const array = ctx.newArray([[base, base + args.length - 1]])
 
 			for (let i = 0; i < args.length; i++) {
-				const value = args[i]!
-
-				array.data[i] = value.type === "missing" ? raise(449) : value
+				array.data[i] = args[i]!
 			}
 
 			return array
@@ -81,7 +84,7 @@ export const MACRO_ARRAY_BUILTINS: ReadonlyMap<string, MacroNative> = new Map<st
 	["ubound", bound(true)],
 	[
 		"iif",
-		native(
+		variantNative(
 			["expression", "truepart", "falsepart"],
 			(ctx, args) => {
 				const test = condition(ctx, required(args, 0))
@@ -90,55 +93,49 @@ export const MACRO_ARRAY_BUILTINS: ReadonlyMap<string, MacroNative> = new Map<st
 
 				return test ? truePart : falsePart
 			},
-			true
+			{ objects: true, valueArgs: (index, names) => (names?.[index] === undefined ? index === 0 : names[index] === "expression") }
 		)
 	],
 	[
 		"choose",
-		paramArray((ctx, args) => {
-			const index = args[0]
+		paramArray(
+			(ctx, args) => {
+				const index = required(args, 0)
 
-			if (index === undefined || index.type === "missing") {
-				return raise(449)
-			}
+				if (index.type === "null") {
+					return NULL
+				}
 
-			if (index.type === "null") {
-				return NULL
-			}
+				const n = Math.trunc(numberArg(ctx, index))
 
-			const n = Math.trunc(numberArg(ctx, index))
+				if (!(n >= 1 && n < args.length)) {
+					return NULL
+				}
 
-			if (!(n >= 1 && n < args.length)) {
-				return NULL
-			}
-
-			const choice = args[n]!
-
-			return choice.type === "missing" ? raise(449) : choice
-		})
+				return args[n]!
+			},
+			index => index === 0
+		)
 	],
 	[
 		"switch",
-		paramArray((ctx, args) => {
-			if (args.length % 2 !== 0) {
-				return raise(5)
-			}
-
-			for (let i = 0; i < args.length; i += 2) {
-				const test = args[i]!
-
-				if (test.type === "missing") {
-					return raise(449)
+		// The VM reads the objects among all conditions before the first is tested: one without a default member is an
+		// error even after a condition that is True.
+		paramArray(
+			(ctx, args) => {
+				if (args.length % 2 !== 0) {
+					return raise(5)
 				}
 
-				if (condition(ctx, test)) {
-					const value = args[i + 1]!
-
-					return value.type === "missing" ? raise(449) : value
+				for (let i = 0; i < args.length; i += 2) {
+					if (condition(ctx, args[i]!)) {
+						return args[i + 1]!
+					}
 				}
-			}
 
-			return NULL
-		})
+				return NULL
+			},
+			index => index % 2 === 0
+		)
 	]
 ])

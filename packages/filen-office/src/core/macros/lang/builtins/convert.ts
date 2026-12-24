@@ -72,16 +72,41 @@ export function bindArgs(args: readonly MacroValue[], names: MacroArgNames, para
 	return bindNativeArgs(args, names, params)
 }
 
-// A built-in with named parameters. objects: object arguments arrive as objects (otherwise as their default values).
-export function native(
+// A built-in with named parameters. Object arguments arrive as their default values.
+export function native(params: readonly string[], impl: (ctx: MacroNativeContext, args: MacroArgs) => MacroNativeResult): MacroNative {
+	return { call: (ctx, args, names) => impl(ctx, bindArgs(args, names, params)) }
+}
+
+// bindArgs for Variant parameters: Missing passed as an argument (an omitted Optional Variant) stays a value, and only
+// a parameter without an argument is undefined.
+function bindVariants(args: readonly MacroValue[], names: MacroArgNames, params: readonly string[]): MacroArgs {
+	if (names === undefined && args.length <= params.length) {
+		return args
+	}
+
+	const bound = bindNativeArgs(args, names, params)
+
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i]!
+
+		if (arg.type === "missing") {
+			const name = names?.[i]
+			const at = name === undefined ? i : params.indexOf(name)
+
+			bound[at] = bound[at] === undefined ? arg : raise(448)
+		}
+	}
+
+	return bound
+}
+
+// A built-in whose parameters are Variants (IIf, IsEmpty, CVar). By default objects arrive as their default values.
+export function variantNative(
 	params: readonly string[],
 	impl: (ctx: MacroNativeContext, args: MacroArgs) => MacroNativeResult,
-	objects = false
+	objectArgs: Pick<MacroNative, "objects" | "valueArgs"> = {}
 ): MacroNative {
-	const call = (ctx: MacroNativeContext, args: readonly MacroValue[], names: MacroArgNames): MacroNativeResult =>
-		impl(ctx, bindArgs(args, names, params))
-
-	return objects ? { call, objects: true } : { call }
+	return { ...objectArgs, call: (ctx, args, names) => impl(ctx, bindVariants(args, names, params)) }
 }
 
 // A built-in of one argument that sees it raw, Missing included (IsMissing, TypeName, VarType).
@@ -361,7 +386,7 @@ export const MACRO_CONVERT_BUILTINS: ReadonlyMap<string, MacroNative> = new Map<
 	...CONVERSIONS.map(([name, base]) => [name, conversion(base)] as const),
 	["cstr", native(["expression"], (ctx, args) => cstr(ctx, required(args, 0)))],
 	// CVar keeps the value as it is (an array stays an array).
-	["cvar", native(["expression"], (_ctx, args) => required(args, 0))],
+	["cvar", variantNative(["expression"], (_ctx, args) => required(args, 0))],
 	[
 		"cverr",
 		native(["expression"], (ctx, args) => {
@@ -370,11 +395,11 @@ export const MACRO_CONVERT_BUILTINS: ReadonlyMap<string, MacroNative> = new Map<
 			return code >= 0 && code <= MAX_ERROR_CODE ? errorValue(code) : raise(5)
 		})
 	],
-	["isnumeric", native(["expression"], (ctx, args) => booleanValue(isNumeric(ctx, required(args, 0))))],
-	["isdate", native(["expression"], (ctx, args) => booleanValue(isDate(ctx, required(args, 0))))],
+	["isnumeric", variantNative(["expression"], (ctx, args) => booleanValue(isNumeric(ctx, required(args, 0))))],
+	["isdate", variantNative(["expression"], (ctx, args) => booleanValue(isDate(ctx, required(args, 0))))],
 	// IsEmpty, IsNull and IsError see an object's default value (`IsEmpty(Range("A1"))`).
-	["isempty", native(["expression"], (_ctx, args) => booleanValue(required(args, 0).type === "empty"))],
-	["isnull", native(["expression"], (_ctx, args) => booleanValue(required(args, 0).type === "null"))],
+	["isempty", variantNative(["expression"], (_ctx, args) => booleanValue(required(args, 0).type === "empty"))],
+	["isnull", variantNative(["expression"], (_ctx, args) => booleanValue(required(args, 0).type === "null"))],
 	["iserror", inspect("expression", (_ctx, value) => booleanValue(value.type === "error" || value.type === "missing"))],
 	["isarray", inspect("varname", (_ctx, value) => booleanValue(value.type === "array"))],
 	["isobject", inspect("expression", (_ctx, value) => booleanValue(value.type === "object" || value.type === "nothing"))],

@@ -188,12 +188,16 @@ export interface MacroDialectSetup {
 }
 
 // A native of the Office model, in a StarBasic project: in a module of the StarBasic dialect the name is not
-// defined (error 35), or is the fallback when a common or UNO native has the same name. Both must agree on object
-// arguments and on assignment, so a store through the global without assign stays the VM's (into the default member
-// of what the call returns) and is never re-implemented here.
+// defined (error 35), or is the fallback when a common or UNO native has the same name. Both must agree on object and
+// value arguments and on assignment, so a store through the global without assign stays the VM's (into the default
+// member of what the call returns) and is never re-implemented here.
 function officeOnly(native: MacroNative, fallback: MacroNative | undefined, name: string): MacroNative {
 	if (fallback !== undefined && (fallback.objects === true) !== (native.objects === true)) {
 		throw new Error(`Office and StarBasic natives of ${name} disagree on object arguments`)
+	}
+
+	if (fallback !== undefined && fallback.valueArgs !== native.valueArgs) {
+		throw new Error(`Office and StarBasic natives of ${name} disagree on value arguments`)
 	}
 
 	if (fallback !== undefined && (fallback.assign === undefined) !== (native.assign === undefined)) {
@@ -228,7 +232,8 @@ function officeOnly(native: MacroNative, fallback: MacroNative | undefined, name
 	return {
 		call,
 		...(native.assign !== undefined ? { assign } : {}),
-		...(native.objects === true ? { objects: true } : {})
+		...(native.objects === true ? { objects: true } : {}),
+		...(native.valueArgs === undefined ? {} : { valueArgs: native.valueArgs })
 	}
 }
 

@@ -171,9 +171,14 @@ function weekOneStart(year: number, firstDay: number, firstWeek: number): number
 	return offset === 0 ? start : start + 7
 }
 
-// DatePart("ww"): days before week 1 belong to the previous year's last week; late December stays in its own year
-// (53), as VBA counts it.
+// DatePart("ww"): days before week 1 belong to the previous year's last week. Late December belongs to week 1 of the
+// next year with vbFirstFourDays only (also on the few Mondays Office counts as 53 by a known bug); with vbFirstJan1 it
+// stays in its own year (53), as VBA counts it, and with vbFirstFullWeek no week 1 starts before January.
 export function weekOfYear(parts: MacroDateParts, firstDay: number, firstWeek: number): number {
+	if (firstWeek === 2 && parts.dayNumber >= weekOneStart(parts.year + 1, firstDay, firstWeek)) {
+		return 1
+	}
+
 	let start = weekOneStart(parts.year, firstDay, firstWeek)
 
 	if (parts.dayNumber < start) {

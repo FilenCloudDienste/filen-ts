@@ -89,6 +89,23 @@ describe("macro built-ins: dates", () => {
 		expect(errorOf('x = DateAdd(String(1000000, "d"), 1, Now)')).toBe(5)
 	})
 
+	it("counts late December in week 1 of the next year with vbFirstFourDays", () => {
+		for (const [date, week] of [
+			["12/28/2003", "52"],
+			["12/29/2003", "1"],
+			["12/30/2003", "1"],
+			["12/31/2003", "1"],
+			["12/29/2024", "52"],
+			["12/30/2024", "1"],
+			["12/31/2020", "53"]
+		] as const) {
+			check([
+				[`DatePart("ww", #${date}#, 2, 2)`, week],
+				[`Format(#${date}#, "ww", 2, 2)`, week]
+			])
+		}
+	})
+
 	it("takes dates apart", () => {
 		check([
 			['DatePart("q", #8/1/2020#)', "3"],
@@ -99,6 +116,8 @@ describe("macro built-ins: dates", () => {
 			['DatePart("ww", #1/1/2021#, 2, 2)', "53"],
 			['DatePart("ww", #1/4/2021#, 2, 2)', "1"],
 			['DatePart("ww", #1/1/2021#, 1, 3)', "52"],
+			['DatePart("ww", #12/31/2020#)', "53"],
+			['DatePart("ww", #12/31/2020#, 2, 1)', "53"],
 			['DatePart("h", #3/15/2020 1:05:09 PM#)', "13"],
 			['TypeName(DatePart("d", Now))', "Integer"],
 			["Year(#3/15/2020 1:05:09 PM#)", "2020"],
