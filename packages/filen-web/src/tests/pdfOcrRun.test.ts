@@ -28,6 +28,7 @@ vi.mock("@/lib/log", () => ({ log: { warn: vi.fn() } }))
 
 const { startOcrRun } = await import("@/features/pdf/ocr/ocrRun")
 const { OcrModelsError } = await import("@/features/pdf/ocr/ocrSession")
+const { log } = await import("@/lib/log")
 
 const engine = {
 	render: () => Promise.reject(new Error("unused")),
@@ -136,6 +137,45 @@ describe("startOcrRun", () => {
 				{ page: 5, status: "waiting", words: 0 }
 			]
 		})
+	})
+
+	it("reports a run its workers did not survive as failed, with its report", async () => {
+		const { handle, states, options, settle } = start()
+		const broken: OcrRunReport = {
+			cancelled: false,
+			broken: true,
+			outcomes: [
+				{ page: 0, status: "done", words: 3, confidence: 90 },
+				{ page: 2, status: "failed", reason: "out of memory" }
+			]
+		}
+
+		for (const outcome of broken.outcomes) options.onPage?.(outcome.page, outcome)
+
+		options.onPage?.(5, null)
+		settle.resolve(broken)
+
+		expect(await handle.done).toEqual(broken)
+		expect(marked).toHaveBeenCalledWith(["eng", "deu"])
+		expect(log.warn).toHaveBeenCalledWith("pdf", "ocr page failed", broken.outcomes[1])
+		expect(states.at(-1)).toEqual({
+			phase: "failed",
+			pages: [
+				{ page: 0, status: "done", words: 3 },
+				{ page: 2, status: "failed", words: 0 },
+				{ page: 5, status: "waiting", words: 0 }
+			]
+		})
+	})
+
+	it("reports a run that broke off as cancelled when it was cancelled meanwhile", async () => {
+		const { handle, states, settle } = start()
+
+		handle.cancel()
+		settle.resolve({ cancelled: false, broken: true, outcomes: [] })
+		await handle.done
+
+		expect(states.at(-1)).toMatchObject({ phase: "finished", cancelled: true })
 	})
 
 	it("reports a run that broke off as failed, keeping the pages laid over", async () => {

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest"
 import { IDENTITY_MATRIX } from "../../core/pdfedit/matrix"
+import { OcrError } from "../../dom/pdfedit/ocr/client"
 import { runOcrPages, type OcrPipeline, type OcrRenderedPage } from "../../dom/pdfedit/ocr/pipeline"
 import type { OcrPageResult, OcrRecogniseArgs } from "../../dom/pdfedit/ocr/protocol"
 
@@ -163,5 +164,183 @@ describe("OCR pipeline", () => {
 
 		expect(report.outcomes).toHaveLength(6)
 		expect(seen.size).toBe(2)
+	})
+})
+
+describe("OCR pipeline when a recogniser dies", () => {
+	const tick = () => new Promise(resolve => setTimeout(resolve, 0))
+
+	// A recogniser that dies on one page and rejects every later call, as an OcrClient does.
+	const dying = (page: number, reads: number[]) => {
+		let dead = false
+
+		return async (args: OcrRecogniseArgs): Promise<OcrPageResult> => {
+			const read = args.pixels[0] ?? -1
+
+			reads.push(read)
+
+			if (!dead) await tick()
+
+			if (dead || read === page) {
+				dead = true
+
+				throw new OcrError("poisoned", "out of memory")
+			}
+
+			return result(args)
+		}
+	}
+
+	it("stops rendering once the only one is gone, leaving the unread pages untried", async () => {
+		const reads: number[] = []
+		const started: number[] = []
+		const { log, pipeline } = harness({
+			pages: Array.from({ length: 40 }, (_, page) => page),
+			recognisers: [dying(2, reads)],
+			onPage: (page, outcome) => {
+				if (outcome === null) started.push(page)
+			}
+		})
+		const report = await runOcrPages(pipeline)
+
+		expect(report).toEqual({
+			cancelled: false,
+			broken: true,
+			outcomes: [
+				{ page: 0, status: "done", words: 3, confidence: 90 },
+				{ page: 1, status: "done", words: 3, confidence: 90 },
+				{ page: 2, status: "failed", reason: "out of memory" }
+			]
+		})
+		expect(reads).toEqual([0, 1, 2])
+		// The page after the crash was already rendered, and the one after that waited for room.
+		expect(started).toEqual([0, 1, 2, 3])
+		expect(log.filter(line => line.startsWith("render"))).toHaveLength(4)
+	})
+
+	it("ends an exclusive run whose batch waits for the only one", async () => {
+		const reads: number[] = []
+		const { log, pipeline } = harness({ exclusive: true, recognisers: [dying(1, reads)] })
+		const report = await runOcrPages(pipeline)
+
+		expect(report).toMatchObject({ cancelled: false, broken: true })
+		expect(report.outcomes.map(({ page, status }) => [page, status])).toEqual([
+			[0, "done"],
+			[1, "failed"]
+		])
+		expect(reads).toEqual([0, 1])
+		expect(log).not.toContain("render 4")
+	})
+
+	it("goes on with the other one, a single page ahead of it", async () => {
+		const reads: number[] = []
+		let unread = 0
+		let mostAhead = 0
+		const { pipeline } = harness({
+			pages: Array.from({ length: 20 }, (_, page) => page),
+			render: page => {
+				unread++
+
+				// By then the pages rendered ahead for the dead one have been read.
+				if (page >= 8) mostAhead = Math.max(mostAhead, unread)
+
+				return Promise.resolve(rendered(page))
+			},
+			recognisers: [dying(3, reads), dying(3, reads)].map(recognise => (args: OcrRecogniseArgs) => {
+				unread--
+
+				return recognise(args)
+			})
+		})
+		const report = await runOcrPages(pipeline)
+
+		expect(report).toMatchObject({ cancelled: false, broken: false })
+		expect(report.outcomes).toHaveLength(20)
+		expect(report.outcomes.filter(outcome => outcome.status === "failed")).toEqual([
+			{ page: 3, status: "failed", reason: "out of memory" }
+		])
+		// Each page was handed out once: none went to the dead one.
+		expect([...reads].sort((a, b) => a - b)).toEqual(Array.from({ length: 20 }, (_, page) => page))
+		expect(mostAhead).toBe(1)
+	})
+
+	it("ends only after a page being laid over has settled", async () => {
+		let finish: () => void = () => undefined
+		let ended = false
+		const { pipeline } = harness({
+			recognisers: [dying(1, [])],
+			apply: () =>
+				new Promise(resolve => {
+					finish = resolve
+				})
+		})
+		const run = runOcrPages(pipeline).then(report => {
+			ended = true
+
+			return report
+		})
+
+		for (let at = 0; at < 10; at++) await tick()
+
+		expect(ended).toBe(false)
+
+		finish()
+
+		const report = await run
+
+		expect(report.broken).toBe(true)
+		expect(report.outcomes.map(({ page, status }) => [page, status])).toEqual([
+			[1, "failed"],
+			[0, "done"]
+		])
+	})
+
+	it("ends normally when the last page kills the last one", async () => {
+		const { pipeline } = harness({ recognisers: [dying(5, [])] })
+		const report = await runOcrPages(pipeline)
+
+		expect(report).toMatchObject({ cancelled: false, broken: false })
+		expect(report.outcomes).toHaveLength(6)
+		expect(report.outcomes.at(-1)).toEqual({ page: 5, status: "failed", reason: "out of memory" })
+	})
+
+	it("keeps one that only refused a page", async () => {
+		const { pipeline } = harness({
+			recognisers: [
+				args =>
+					args.pixels[0] === 1
+						? Promise.reject(new OcrError("failed", "recognition failed"))
+						: args.pixels[0] === 2
+							? Promise.reject(new OcrError("badRequest", "bad page"))
+							: Promise.resolve(result(args))
+			]
+		})
+		const report = await runOcrPages(pipeline)
+
+		expect(report).toMatchObject({ cancelled: false, broken: false })
+		expect(report.outcomes.map(outcome => outcome.status)).toEqual(["done", "failed", "failed", "done", "done", "done"])
+	})
+
+	it("stays cancelled when the cancel terminates them", async () => {
+		const signal = { aborted: false }
+		const { log, pipeline } = harness({
+			signal,
+			recognisers: [
+				async args => {
+					await tick()
+
+					if (args.pixels[0] !== 1 && !signal.aborted) return result(args)
+
+					signal.aborted = true
+
+					throw new OcrError("closed", "terminated")
+				}
+			]
+		})
+		const report = await runOcrPages(pipeline)
+
+		expect(report).toMatchObject({ cancelled: true, broken: false })
+		expect(report.outcomes.map(({ page, status }) => [page, status])).toEqual([[0, "done"]])
+		expect(log).not.toContain("render 4")
 	})
 })

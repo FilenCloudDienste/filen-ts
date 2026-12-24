@@ -48,7 +48,14 @@ export function startOcrRun(options: OcrRunOptions): OcrRunHandle {
 	}).then(
 		report => {
 			markOcrLanguagesDownloaded(options.languages)
-			options.onState({ phase: "finished", pages: settled(), cancelled: controller.signal.aborted || report.cancelled })
+
+			const cancelled = controller.signal.aborted || report.cancelled
+
+			options.onState(
+				report.broken === true && !cancelled
+					? { phase: "failed", pages: settled() }
+					: { phase: "finished", pages: settled(), cancelled }
+			)
 
 			for (const outcome of report.outcomes) if (outcome.status === "failed") log.warn("pdf", "ocr page failed", outcome)
 
