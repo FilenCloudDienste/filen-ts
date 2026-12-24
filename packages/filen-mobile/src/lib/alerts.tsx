@@ -1,3 +1,4 @@
+import { AccessibilityInfo } from "react-native"
 import * as Burnt from "burnt"
 import { Notifier, NotifierComponents } from "react-native-notifier"
 import View from "@/components/ui/view"
@@ -38,10 +39,21 @@ export const alerts = {
 			connectionTrust.markUnverified()
 		}
 
+		const title = i18n.t("error")
+		const description = errorToMessage(message)
+
 		Notifier.showNotification({
-			title: i18n.t("error"),
-			description: errorToMessage(message),
+			title,
+			description,
 			duration: 3000,
+			// Screen readers do not read the banner on their own. Announced from onShown because the notifier
+			// drops all but the latest pending banner; queued so a focus change (closing prompt or loader)
+			// does not cut it off on iOS.
+			onShown: () => {
+				AccessibilityInfo.announceForAccessibilityWithOptions(`${title}. ${description}`, {
+					queue: true
+				})
+			},
 			Component: NotifierComponents.Alert,
 			componentProps: {
 				alertType: "error",

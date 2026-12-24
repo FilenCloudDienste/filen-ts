@@ -30,3 +30,7 @@ export const Platform = {
 export const Share = {
 	share: vi.fn(async () => ({ action: "sharedAction" as const }))
 }
+
+export const AccessibilityInfo = {
+	announceForAccessibilityWithOptions: vi.fn()
+}

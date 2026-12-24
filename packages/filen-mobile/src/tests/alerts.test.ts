@@ -47,11 +47,13 @@ vi.mock("@/lib/sdkErrors", () => ({
 	isTlsVerificationError: mockIsTlsVerificationError
 }))
 
+import { AccessibilityInfo } from "react-native"
 import { alerts } from "@/lib/alerts"
 import connectionTrust from "@/lib/connectionTrust"
 
 beforeEach(() => {
 	mockShowNotification.mockClear()
+	vi.mocked(AccessibilityInfo.announceForAccessibilityWithOptions).mockClear()
 	mockErrorToMessage.mockReset()
 	mockErrorToMessage.mockImplementation((message: unknown) => String(message))
 	mockIsTlsVerificationError.mockReset().mockReturnValue(false)
@@ -98,5 +100,22 @@ describe("Alerts.error", () => {
 
 		const callArgs = mockShowNotification.mock.calls[0]?.[0] as { title: string }
 		expect(callArgs.title).toBe("error")
+	})
+
+	it("announces the title and the shown description once the banner is displayed", () => {
+		alerts.error("human readable message")
+
+		const callArgs = mockShowNotification.mock.calls[0]?.[0] as { onShown?: () => void }
+
+		// The notifier drops all but the latest pending banner; one it never displays must stay silent.
+		expect(AccessibilityInfo.announceForAccessibilityWithOptions).not.toHaveBeenCalled()
+
+		callArgs.onShown?.()
+
+		expect(AccessibilityInfo.announceForAccessibilityWithOptions).toHaveBeenCalledTimes(1)
+		expect(AccessibilityInfo.announceForAccessibilityWithOptions).toHaveBeenCalledWith("error. human readable message", {
+			queue: true
+		})
+		expect(mockErrorToMessage).toHaveBeenCalledTimes(1)
 	})
 })
