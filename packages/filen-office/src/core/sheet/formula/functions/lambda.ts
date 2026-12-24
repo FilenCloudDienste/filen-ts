@@ -1,6 +1,8 @@
 import { CellError, EmptyValue, FunctionArgumentType, SimpleRangeValue, type ImplementedFunctions } from "hyperformula"
 import { CALL_FUNCTION } from "../../functions/engineNames"
 import { MAX_ARRAY_CELLS } from "../../refs/formulaRefs"
+import { noteNamedArray, noteNamedPart, type Plugin } from "./blankTails"
+import { areaReference } from "./indirect"
 import {
 	calcError,
 	EvaluationSuspended,
@@ -360,6 +362,8 @@ function isCall(ast: PluginAst, name: string): ast is PluginAst & PluginCall {
 	return ast.type === ("FUNCTION_CALL" as PluginAst["type"]) && "procedureName" in ast && ast.procedureName.toUpperCase() === name
 }
 
+const CELLS: ReadonlySet<string> = new Set(["CELL_REFERENCE", "CELL_RANGE"])
+
 const installed = new WeakSet<object>()
 
 // Whether a syntax tree reaches a volatile function, and whether a LAMBDA's calls are pure (LambdaFunctions.pure).
@@ -716,6 +720,19 @@ export class LambdaFunctions extends SheetFunctionPlugin {
 		return value instanceof CellError ? value : calcError()
 	}
 
+	// A cell written as a value (B2, B2:B2) as the reference it is, which its value alone would lose (SUBTOTAL(9,r) leaves
+	// out a filtered row's); null for anything else. Evaluated, it is the cell's value.
+	private cell(ast: PluginAst, state: PluginState): SimpleRangeValue | null {
+		const node = unwrap(ast)
+
+		return CELLS.has(node.type) ? areaReference(this.referenceArea(node, state), 1, 1, this.dependencyGraph) : null
+	}
+
+	// Notes the whole columns an array about to be bound to a name was computed from, in the names of `outer`.
+	private note(value: Bound, ast: PluginAst, state: PluginState, outer = scope): void {
+		noteNamedArray(this as unknown as Plugin, value, ast, state, work => within(outer, work))
+	}
+
 	// LET(name1, value1, [name2, value2, ...], calculation): each name in scope from the next argument on.
 	let(ast: PluginCall, state: PluginState): unknown {
 		const args = ast.args
@@ -729,7 +746,11 @@ export class LambdaFunctions extends SheetFunctionPlugin {
 
 			if (name === null || !name.startsWith(PARAMETER)) return valueError()
 
-			const value = within(inner, () => this.bound(args[index + 1] as PluginAst, state))
+			const given = args[index + 1] as PluginAst
+			const outer = inner
+			const value = this.cell(given, state) ?? within(outer, () => this.bound(given, state))
+
+			this.note(value, given, state, outer)
 
 			inner = { name, value, parent: inner }
 		}
@@ -754,7 +775,15 @@ export class LambdaFunctions extends SheetFunctionPlugin {
 
 		if (!(lambda instanceof Lambda)) return lambda instanceof CellError ? lambda : valueError()
 
-		const values = rest.map(arg => (arg.type === ("EMPTY" as PluginAst["type"]) ? OMITTED : this.bound(arg, state)))
+		const values = rest.map(arg => {
+			if (arg.type === ("EMPTY" as PluginAst["type"])) return OMITTED
+
+			const value = this.bound(arg, state)
+
+			this.note(value, arg, state)
+
+			return value
+		})
 
 		return this.apply(lambda, values, state)
 	}
@@ -906,14 +935,19 @@ export class LambdaFunctions extends SheetFunctionPlugin {
 		if (arrayValue instanceof CellError) return arrayValue
 
 		const array = arrayValue[0] as PluginValue
+
+		this.note(array, args[0] as PluginAst, state)
+
 		const [height, width] = sizeOf(array)
 		const data: PluginScalar[][] = array instanceof SimpleRangeValue ? array.data : [[array]]
 		const out: PluginScalar[] = []
 
 		for (let index = 0; index < (rows ? height : width); index++) {
 			const slice: PluginScalar[][] = rows ? [[...(data[index] ?? [])]] : data.map(line => [line[index] ?? EmptyValue])
+			const value = result(slice)
 
-			out.push(this.single(this.apply(lambda, [result(slice)], state)))
+			noteNamedPart(value, array)
+			out.push(this.single(this.apply(lambda, [value], state)))
 		}
 
 		return result(rows ? out.map(value => [value]) : [out])

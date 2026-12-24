@@ -1,3 +1,7 @@
+import { foldText } from "../../text/unitFold"
+
+export { foldText }
+
 // Excel's Find and Replace text matching ("Find or replace text and numbers on a worksheet",
 // support.microsoft.com): "?" stands for any one character, "*" for any run of characters, and "~" before either
 // (or before "~") makes it literal. Without "Match entire cell contents" the text may be found anywhere in the cell.
@@ -19,26 +23,6 @@ export interface FindMatcher {
 	test(text: string): boolean
 	// The text with every match replaced (leftmost first, each as long as it goes), or null when nothing matched.
 	replace(text: string, replacement: string): string | null
-}
-
-// One UTF-16 unit folded for a case-blind compare: its lower case when that is one unit, else itself.
-function foldUnit(unit: string): string {
-	const lower = unit.toLowerCase()
-
-	return lower.length === 1 ? lower : unit
-}
-
-// The text folded unit by unit, so offsets in it are offsets in the text.
-export function foldText(text: string): string {
-	const lower = text.toLowerCase()
-
-	if (lower.length === text.length) return lower
-
-	let folded = ""
-
-	for (let i = 0; i < text.length; i++) folded += foldUnit(text.charAt(i))
-
-	return folded
 }
 
 interface Pattern {

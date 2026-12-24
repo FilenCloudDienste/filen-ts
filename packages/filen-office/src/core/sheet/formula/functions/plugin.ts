@@ -19,6 +19,7 @@ import {
 import { wildcardMatcher } from "../../find/match"
 import { CALL_FUNCTION, INDEX_REFERENCE_FUNCTION } from "../../functions/engineNames"
 import { MAX_COLUMNS, MAX_ROWS } from "../../model/model"
+import { foldSigma } from "../../../text/unitFold"
 import type { IndirectRead } from "./indirect"
 import { ARRAY_RESULTS, MAX_ARRAY_CELLS, MAX_RANGE_CELLS } from "../../refs/formulaRefs"
 
@@ -48,15 +49,30 @@ export type RowState = (sheet: number, row: number) => number
 
 let rowState: RowState | null = null
 
+// Tells one calculation from the next: what a function keeps of the cells it read holds for one alone, whose cells are
+// each calculated before what reads them, once. Another begins with every run of an engine's work and every
+// recalculation in it (iteration.ts), and where cells take other values within one (a circle's, a data table's).
+let calculation = 0
+
+export function newCalculation(): void {
+	calculation++
+}
+
+export function currentCalculation(): number {
+	return calculation
+}
+
 export function withRowState<T>(state: RowState | null, work: () => T): T {
 	const previous = rowState
 
 	rowState = state
+	newCalculation()
 
 	try {
 		return work()
 	} finally {
 		rowState = previous
+		newCalculation()
 	}
 }
 
@@ -174,6 +190,8 @@ type ExcelInterpreter = { concatOp: (left: PluginScalar, right: PluginScalar) =>
 // - text compares as text: never equal to a number, after every number and before every logical value, even text
 //   that reads as a date ("1/1/2020"=DATE(2020,1,1) is FALSE; the engine compared the date). =, <, SORT, UNIQUE and
 //   the others compare through compare;
+// - text is matched without regard to case with final sigma as sigma ("ΠΑΣ*" matches ΠΑΣΧΑ), which lower-casing alone
+//   writes by the letters around it;
 // - a wildcard ? is exactly one character (the engine's matched none too) and every other character of a pattern is
 //   itself ("a|c" was an alternation): COUNTIF and the other criteria, SEARCH, XLOOKUP's match_mode 2. Matched by a
 //   linear walk (find/match.ts wildcardMatcher), not the engine's regular expression, whose backtracking a pattern of
@@ -208,12 +226,17 @@ function adjustToExcel(interpreter: Interpreter, helper: Helper): void {
 		return compare(left, right)
 	}
 
+	const normalize = excel.normalizeString.bind(excel)
+
+	excel.normalizeString = text => foldSigma(normalize(text))
+
 	const buildRegex = excel.buildRegex.bind(excel)
 
 	excel.buildRegex = (pattern, matchWholeCell = true) => {
 		if (config.useRegularExpressions || !config.useWildcards) return buildRegex(pattern, matchWholeCell)
 
-		// The text the engine tests is normalized as the pattern is (or lower-cased alone, SEARCH's): compared as it stands.
+		// The text the engine tests is normalized as the pattern is (or lower-cased and folded alone, SEARCH's): compared as
+		// it stands.
 		const matcher = wildcardMatcher(excel.normalizeString(pattern), true)
 		const whole = config.matchWholeCell && matchWholeCell
 
@@ -243,7 +266,8 @@ function adjustToExcel(interpreter: Interpreter, helper: Helper): void {
 let textInstalled = false
 
 // The engine's own text functions as Excel's, once: a number argument read as its General text (numberText, in the
-// engine's locale; the engine's gave all 17 digits), REPT past MAX_TEXT characters #VALUE! before it builds the text.
+// engine's locale; the engine's gave all 17 digits), REPT past MAX_TEXT characters #VALUE! before it builds the text,
+// SEARCH with final sigma as sigma (adjustToExcel).
 function installExcelText(): void {
 	if (textInstalled) return
 
@@ -266,6 +290,7 @@ function installExcelText(): void {
 		| {
 				flattenArgToStrings?: (this: FunctionPlugin, arg: PluginValue) => string[] | CellError
 				rept?: (this: FunctionPlugin, ast: PluginCall, state: PluginState) => unknown
+				search?: (this: FunctionPlugin, ast: PluginCall, state: PluginState) => unknown
 		  }
 		| undefined
 
@@ -296,6 +321,19 @@ function installExcelText(): void {
 
 			// NaN (0 × an infinite count) is out of range too.
 			return repeated.length * times <= MAX_TEXT ? repeated.repeat(times) : valueError()
+		})
+	}
+
+	text.search = function (ast, state) {
+		return this.runFunction(ast.args, state, this.metadata("SEARCH"), (pattern: string, searched: string, from: number) => {
+			if (from < 1 || from > searched.length) return valueError()
+
+			const helper = this.arithmeticHelper
+			const needle = foldSigma(pattern.toLowerCase())
+			const folded = foldSigma(searched.substring(from - 1).toLowerCase())
+			const index = helper.requiresRegex(needle) ? helper.searchString(needle, folded) : folded.indexOf(needle)
+
+			return index < 0 ? valueError() : index + from
 		})
 	}
 
@@ -374,9 +412,59 @@ interface ReferencePlugin {
 	readonly arithmeticHelper: Helper
 }
 
+// A name defined in terms of another, followed this far at most (a circle of names ends here).
+const MAX_NAME_DEPTH = 16
+
+// The parts of the engine's plugin instance a defined name is looked up with (protected on the class).
+export interface NameHost {
+	readonly interpreter: {
+		readonly namedExpressions: {
+			nearestNamedExpression(name: string, sheet: number): { readonly address: SimpleCellAddress } | undefined
+		}
+	}
+	readonly dependencyGraph: {
+		readonly addressMapping: { getCell(address: SimpleCellAddress): object | undefined }
+		readonly lazilyTransformingAstService: unknown
+		readonly graph: {
+			hasNode(node: object): boolean
+			addEdge(from: object, to: object): void
+		}
+	}
+}
+
+// The expression of the defined name `ast` is (in parentheses or not), as the engine holds it now (moved with the rows
+// and columns inserted and removed), names it is defined by followed, and the vertex of the name it is the expression
+// of; null for anything else. A name holds absolute references alone (the engine refuses others), which read the same
+// from any cell.
+export function nameExpression(host: NameHost, ast: PluginAst, sheet: number): { expression: PluginAst; vertex: object } | null {
+	let node = unwrap(ast) as PluginAst & { readonly expressionName?: string }
+	let vertex: object | undefined
+
+	for (let depth = 0; depth < MAX_NAME_DEPTH && node.type === ("NAMED_EXPRESSION" as PluginAst["type"]); depth++) {
+		const found =
+			node.expressionName === undefined
+				? undefined
+				: host.interpreter.namedExpressions.nearestNamedExpression(node.expressionName, sheet)
+		const formula =
+			found === undefined
+				? undefined
+				: (host.dependencyGraph.addressMapping.getCell(found.address) as { getFormula?: unknown } | undefined)
+
+		if (formula === undefined || typeof formula.getFormula !== "function") return null
+
+		vertex = formula
+		node = unwrap(
+			(formula.getFormula as (service: unknown) => PluginAst).call(formula, host.dependencyGraph.lazilyTransformingAstService)
+		)
+	}
+
+	return vertex === undefined || node.type === ("NAMED_EXPRESSION" as PluginAst["type"]) ? null : { expression: node, vertex }
+}
+
 // The area an argument refers to: a cell's read from its syntax (its value is not what is wanted), a function that
 // gives a reference (support.microsoft.com "Using references in formulas": IF, IFS, SWITCH, CHOOSE, XLOOKUP and INDEX
-// give one of their reference arguments, or a part of one) followed to it, anything else evaluated; an error it
+// give one of their reference arguments, or a part of one) followed to it, a defined name to its expression where its
+// value is one cell's (the engine keeps no more of it), anything else evaluated; an error it
 // gives as it is, null for no reference. A whole column (row) ends at the grid's last row (column). The value calculated
 // where it is no reference is left in `seen`. Any plugin's instance reads it (its members are the engine's own).
 export function referenceArea(
@@ -419,6 +507,20 @@ export function referenceArea(
 
 	// Unwrapped: evaluateAst gives a one-cell reference's value, no longer the reference.
 	const value = (host.interpreter as RawEvaluation).evaluateAstWithoutPostprocessing(evaluated, state)
+
+	if (!(value instanceof SimpleRangeValue) && depth < MAX_REFERENCE_DEPTH) {
+		const named = nameExpression(plugin as NameHost, node, state.formulaAddress.sheet)
+
+		if (named !== null) {
+			const area = referenceArea(host, named.expression, state, seen, depth + 1)
+
+			// An expression calculating an array fails outside the name (FILTER, SEQUENCE): the name's value stands.
+			if (value instanceof CellError || (area !== null && !(area instanceof CellError))) return area
+			if (seen !== undefined) seen.value = value
+
+			return null
+		}
+	}
 
 	if (value instanceof CellError) return value
 
@@ -797,6 +899,16 @@ function wholeFormula(ast: PluginCall, state: PluginState): boolean {
 	return valueCalls(vertex.formula).get(ast as unknown as PluginAst) ?? true
 }
 
+// Whether a call is the whole of an ordinary (one-cell) formula, in parentheses or not. A defined name's is not: a name
+// keeps every value of an array.
+export function givesCell(ast: PluginCall, state: PluginState): boolean {
+	const vertex = state.formulaVertex as { readonly formula?: PluginAst; readonly array?: unknown } | undefined
+
+	if (vertex?.formula === undefined || vertex.array !== undefined || state.formulaAddress.sheet < 0) return false
+
+	return unwrap(vertex.formula) === (ast as unknown as PluginAst)
+}
+
 // The engine's plugin members a selecting function's call reads (protected on the class).
 interface SelectingPlugin {
 	evaluateAst(ast: PluginAst, state: PluginState): PluginValue
@@ -894,6 +1006,8 @@ export function guardFunctionPlugins(): void {
 					try {
 						result = run.apply(this, args)
 						result = typeof result === "string" && result.length > MAX_TEXT ? valueError() : result
+
+						if (value && result === UNTOLD) result = unmodeledError()
 					} catch (error) {
 						result = failed(error)
 					}
@@ -1066,6 +1180,28 @@ export function unmodeledError(): CellError {
 	unmodeledMade++
 
 	return new CellError(ErrorType.ERROR, UNMODELED)
+}
+
+// That error for one position of an array: a function that gives it, reading the position, makes one (guardFunctionPlugins);
+// one that does not, a lookup finding its row elsewhere, is calculated. Functions given an array holding it that read an
+// error as a value of its own give it on (functions/arguments.ts), and a dynamic array of it is not spilled (spill.ts).
+export const UNTOLD = new CellError(ErrorType.ERROR, UNMODELED)
+
+let untoldGiven = false
+
+export function untold(): CellError {
+	untoldGiven = true
+
+	return UNTOLD
+}
+
+// Whether any array may hold UNTOLD: few workbooks ever make one, and only then are values looked through for it.
+export function mayHoldUntold(): boolean {
+	return untoldGiven
+}
+
+export function holdsUntold(value: unknown): boolean {
+	return untoldGiven && value instanceof SimpleRangeValue && value.range === undefined && value.data.some(row => row.includes(UNTOLD))
 }
 
 function isUnmodeled(value: unknown): boolean {

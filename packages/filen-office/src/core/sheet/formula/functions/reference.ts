@@ -16,12 +16,14 @@ import { columnName } from "../../refs/cellRef"
 import { sheetNameNeedsQuotes } from "../../refs/formulaRefs"
 import {
 	naError,
+	nameExpression,
 	referenceArea,
 	refError,
 	SheetFunctionPlugin,
 	unwrap,
 	valueError,
 	wholeSize,
+	type NameHost,
 	type PluginAst,
 	type PluginCall,
 	type PluginRange,
@@ -219,9 +221,12 @@ export class ReferenceFunctions extends SheetFunctionPlugin {
 		)
 	}
 
-	// A reference argument as a reference, a one-cell one's too; #VALUE! for none.
+	// A reference argument as a reference, a one-cell one's too (written, or a defined name's); #VALUE! for none.
 	private referenceOf(ast: PluginAst, state: PluginState): SimpleRangeValue | CellError {
-		const node = ast as PluginAst & { reference?: { toSimpleCellAddress(base: SimpleCellAddress): SimpleCellAddress } }
+		const named = nameExpression(this as unknown as NameHost, ast, state.formulaAddress.sheet)
+		const node = (named?.expression ?? unwrap(ast)) as PluginAst & {
+			reference?: { toSimpleCellAddress(base: SimpleCellAddress): SimpleCellAddress }
+		}
 
 		if (node.type === ("CELL_REFERENCE" as PluginAst["type"]) && node.reference !== undefined) {
 			const at = node.reference.toSimpleCellAddress(state.formulaAddress)
@@ -230,7 +235,11 @@ export class ReferenceFunctions extends SheetFunctionPlugin {
 			return at.row < 0 || at.col < 0 || cell === null ? refError() : SimpleRangeValue.onlyRange(cell, this.dependencyGraph)
 		}
 
-		const value = (this.interpreter as unknown as RawEvaluation).evaluateAstWithoutPostprocessing(ast, state)
+		const interpreter = this.interpreter as unknown as RawEvaluation
+		const given = interpreter.evaluateAstWithoutPostprocessing(unwrap(ast), state)
+		// A name's value is one cell's alone, no longer the reference.
+		const value =
+			named === null || given instanceof SimpleRangeValue ? given : interpreter.evaluateAstWithoutPostprocessing(node, state)
 
 		if (value instanceof CellError) return value
 
@@ -333,62 +342,13 @@ export class ReferenceFunctions extends SheetFunctionPlugin {
 // what the reference holds is no dependency of theirs).
 const REFERENCE_READERS = ["ROW", "COLUMN", "ROWS", "COLUMNS", "ISFORMULA", "ISREF", "FORMULATEXT", "SHEET", "SHEETS", "CELL"] as const
 
-// A name defined in terms of another, followed this far at most (a circle of names ends here).
-const MAX_NAME_DEPTH = 16
-
-// The parts of the engine's plugin instance a defined name is looked up with (protected on the class).
-export interface NameHost {
-	readonly interpreter: {
-		readonly namedExpressions: {
-			nearestNamedExpression(name: string, sheet: number): { readonly address: SimpleCellAddress } | undefined
-		}
-	}
-	readonly dependencyGraph: {
-		readonly addressMapping: { getCell(address: SimpleCellAddress): object | undefined }
-		readonly lazilyTransformingAstService: unknown
-		readonly graph: {
-			hasNode(node: object): boolean
-			addEdge(from: object, to: object): void
-		}
-	}
-}
-
 type ReaderMethod = (this: NameHost, ast: PluginCall, state: PluginState) => unknown
 
 const REFERENCES: ReadonlySet<string> = new Set(["CELL_REFERENCE", "CELL_RANGE", "COLUMN_RANGE", "ROW_RANGE"])
 
-// The expression of the defined name `ast` is (in parentheses or not), as the engine holds it now (moved with the rows
-// and columns inserted and removed), names it is defined by followed, and the vertex of the name it is the expression
-// of; null for anything else. A name holds absolute references alone (the engine refuses others), which read the same
-// from any cell.
-export function nameExpression(host: NameHost, ast: PluginAst, sheet: number): { expression: PluginAst; vertex: object } | null {
-	let node = unwrap(ast) as PluginAst & { readonly expressionName?: string }
-	let vertex: object | undefined
-
-	for (let depth = 0; depth < MAX_NAME_DEPTH && node.type === ("NAMED_EXPRESSION" as PluginAst["type"]); depth++) {
-		const found =
-			node.expressionName === undefined
-				? undefined
-				: host.interpreter.namedExpressions.nearestNamedExpression(node.expressionName, sheet)
-		const formula =
-			found === undefined
-				? undefined
-				: (host.dependencyGraph.addressMapping.getCell(found.address) as { getFormula?: unknown } | undefined)
-
-		if (formula === undefined || typeof formula.getFormula !== "function") return null
-
-		vertex = formula
-		node = unwrap(
-			(formula.getFormula as (service: unknown) => PluginAst).call(formula, host.dependencyGraph.lazilyTransformingAstService)
-		)
-	}
-
-	return vertex === undefined || node.type === ("NAMED_EXPRESSION" as PluginAst["type"]) ? null : { expression: node, vertex }
-}
-
 // The functions giving one of their arguments, a reference followed to its syntax: their value is read only as far as
 // the sheet's cells reach (formula/wholeRanges.ts), down to a single cell's value.
-const CHOOSING: ReadonlySet<string> = new Set(["IF", "IFS", "CHOOSE", "SWITCH", "XLOOKUP"])
+export const CHOOSING: ReadonlySet<string> = new Set(["IF", "IFS", "CHOOSE", "SWITCH", "XLOOKUP"])
 
 // ROWS or COLUMNS of a function's result: a reference's as Excel counts them (IF(TRUE,A:A) has the grid's every row, as
 // A:A written alone), an array's own, an error as it is, 1 for one value.

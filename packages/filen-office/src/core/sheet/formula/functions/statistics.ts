@@ -162,17 +162,13 @@ export function modes(numbers: readonly number[]): number[] | CellError {
 	return out
 }
 
-// LARGE (largest true) and SMALL: the k-th value, k from 1.
-export function kth(numbers: readonly number[], k: number | CellError, largest: boolean): number | CellError {
+// LARGE (largest true) and SMALL over numbers sorted ascending: the k-th value, k from 1.
+export function kth(sorted: readonly number[], k: number | CellError, largest: boolean): number | CellError {
 	if (typeof k !== "number") return k
 
 	const index = Math.ceil(k)
 
-	if (numbers.length === 0 || index < 1 || index > numbers.length) return numError()
-
-	const sorted = [...numbers].sort((a, z) => (largest ? z - a : a - z))
-
-	return sorted[index - 1] ?? numError()
+	return sorted[largest ? sorted.length - index : index - 1] ?? numError()
 }
 
 // PERCENTILE.INC over sorted numbers, k in [0, 1].

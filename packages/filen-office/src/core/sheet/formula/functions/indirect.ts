@@ -6,6 +6,7 @@ import {
 	SimpleRangeValue,
 	type FunctionArgument,
 	type FunctionMetadata,
+	type FunctionPlugin,
 	type ImplementedFunctions,
 	type SimpleCellAddress
 } from "hyperformula"
@@ -166,6 +167,22 @@ export function recalcManual(): boolean {
 // The engine's range of a block, or null before installIndirect.
 export function cellRange(read: IndirectRead): PluginRange | null {
 	return classes === null ? null : classes.cells(read.sheet, read.startRow, read.startCol, read.endRow, read.endCol)
+}
+
+// The cells of an area (plugin.ts referenceArea) as a reference, a single one's too; null for an area of another size, an
+// error and none.
+export function areaReference(
+	area: IndirectRead | CellError | null,
+	height: number,
+	width: number,
+	graph: FunctionPlugin["dependencyGraph"]
+): SimpleRangeValue | null {
+	if (area === null || area instanceof CellError) return null
+	if (area.endRow - area.startRow + 1 !== height || area.endCol - area.startCol + 1 !== width) return null
+
+	const range = cellRange(area)
+
+	return range === null ? null : SimpleRangeValue.onlyRange(range, graph)
 }
 
 // The engine's range classes, which it does not export: found from a throwaway engine's ranges once.

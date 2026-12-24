@@ -1,7 +1,7 @@
 import { CellError, ErrorType, HyperFormula, type SimpleCellAddress } from "hyperformula"
 import { forgetCriteria } from "./criteriaCache"
 import { forgetExactSearches } from "./exactSearch"
-import { rawValue } from "./functions/plugin"
+import { newCalculation, rawValue } from "./functions/plugin"
 
 // Circles in the engine's dependency graph as Excel calculates them, in place of the engine's #CYCLE!. Iterating
 // (calcPr iterate, ECMA-376 Part 1 §18.2.2), a circle's formulas are calculated again and again, each from the
@@ -166,9 +166,10 @@ function flush(): void {
 	}
 
 	// The circle's values change here and in its rounds below unreported: no search reads an index of them, no
-	// criteria function a result kept.
+	// criteria function a result kept, no running total what it added up.
 	forgetExactSearches(evaluator.dependencyGraph)
 	forgetCriteria(evaluator.dependencyGraph)
+	newCalculation()
 
 	if (iteration !== null && (!seededAll || circle.recalculateSeeded)) {
 		const rounds = Math.min(iteration.count, Math.floor(MAX_EVALUATIONS / Math.max(1, formulas.length)))
@@ -185,6 +186,7 @@ function flush(): void {
 				if (next !== previous) {
 					forgetExactSearches(evaluator.dependencyGraph)
 					forgetCriteria(evaluator.dependencyGraph)
+					newCalculation()
 				}
 
 				if (still && !settled(previous, next, iteration.delta)) still = false
@@ -271,6 +273,8 @@ export function installCircles(licenseKey: string): void {
 		}
 
 		prototype.partialRun = function (vertices) {
+			newCalculation()
+
 			if (host === null) return partialRun.call(this, vertices)
 
 			try {

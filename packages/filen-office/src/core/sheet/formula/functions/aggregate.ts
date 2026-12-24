@@ -7,8 +7,11 @@ import {
 	type ImplementedFunctions,
 	type SimpleCellAddress
 } from "hyperformula"
+import { INDEX_REFERENCE_FUNCTION, INTERSECT_FUNCTION } from "../../functions/engineNames"
 import {
+	currentCalculation,
 	divError,
+	givesCell,
 	naError,
 	numError,
 	rawNumber,
@@ -17,15 +20,21 @@ import {
 	ROW_SHOWN,
 	rowStateOf,
 	SheetFunctionPlugin,
+	unmodeledError,
+	UNTOLD,
 	unwrap,
 	valueError,
 	wholeTail,
 	type PluginAst,
 	type PluginCall,
 	type PluginScalar,
-	type PluginState
+	type PluginState,
+	type PluginValue,
+	type RawEvaluation
 } from "./plugin"
-import { kth, mean, mode, percentileExclusive, percentileInclusive, sampleVariance, populationVariance } from "./statistics"
+import { areaReference } from "./indirect"
+import { CHOOSING } from "./reference"
+import { kth, mode, percentileExclusive, percentileInclusive, sampleVariance, populationVariance } from "./statistics"
 
 // SUBTOTAL, AGGREGATE and COUNTBLANK as Excel calculates them. SUBTOTAL and AGGREGATE leave out the cells of their
 // references that hold a SUBTOTAL or AGGREGATE themselves, so totals of totals are not counted twice
@@ -40,103 +49,135 @@ const NESTED = /\b(?:SUBTOTAL|AGGREGATE)\s*\(/i
 // Whether a formula cell's formula holds one, by the engine's vertex of it.
 const NESTED_VERTICES = new WeakMap<object, boolean>()
 
+// The most running totals kept for one engine: a table of them has a column for each.
+const MAX_RUNNING = 256
+
 interface Cell {
 	readonly value: PluginScalar
 	// Where it is, for a value read from a reference.
 	readonly address?: SimpleCellAddress
 }
 
-// What one aggregate counts.
+// What one aggregate counts, added up as its cells are read, in order.
 interface Totals {
-	readonly numbers: number[]
+	count: number
+	sum: number
+	product: number
+	// 0 for no number.
+	largest: number
+	smallest: number
 	// Non-empty values, errors included (COUNTA).
 	filled: number
 	error: CellError | null
+	// Every number, for the functions that need them all (LISTED, RANKED); null for the others.
+	readonly numbers: number[] | null
 }
 
-type Aggregate = (totals: Totals, k: PluginScalar | undefined) => number | CellError
-
-function sum(numbers: readonly number[]): number {
-	let total = 0
-
-	for (const number of numbers) total += number
-
-	return total
+// What a call leaves out of its references.
+interface Skips {
+	readonly nested: boolean
+	readonly errors: boolean
+	// The row state from which a row is left out (ROW_FILTERED: only filtered rows; ROW_HIDDEN: hidden ones too;
+	// ROW_SHOWN: none).
+	readonly rows: number
 }
 
-// The largest (sign 1) or smallest (sign -1) number, 0 for none. A loop: spread into Math.max, a range's numbers
-// overflow the call stack.
-function extreme(numbers: readonly number[], sign: 1 | -1): number {
-	if (numbers.length === 0) return 0
-
-	let best = numbers[0] ?? 0
-
-	for (const number of numbers) if ((number - best) * sign > 0) best = number
-
-	return best
+// The totals of one range from its first row to before `next`, which a range starting at the same cell and ending lower
+// is read on from: a column of n SUBTOTAL(3,B$2:Bn) numbering the visible rows reads each row once, not n times.
+interface Running {
+	readonly totals: Totals
+	next: number
 }
 
-function product(numbers: readonly number[]): number {
-	if (numbers.length === 0) return 0
+// By engine (its dependency graph), those of one calculation, by range and what is left out, least recently read first.
+const runnings = new WeakMap<object, { readonly calculation: number; readonly ranges: Map<string, Running> }>()
 
-	let total = 1
+function runningOf(graph: object): Map<string, Running> {
+	const calculation = currentCalculation()
+	const known = runnings.get(graph)
 
-	for (const number of numbers) total *= number
+	if (known?.calculation === calculation) return known.ranges
 
-	return total
+	const ranges = new Map<string, Running>()
+
+	runnings.set(graph, { calculation, ranges })
+
+	return ranges
+}
+
+function noTotals(keep: boolean): Totals {
+	return { count: 0, sum: 0, product: 1, largest: 0, smallest: 0, filled: 0, error: null, numbers: keep ? [] : null }
+}
+
+function addNumber(totals: Totals, number: number): void {
+	if (totals.count === 0 || number > totals.largest) totals.largest = number
+	if (totals.count === 0 || number < totals.smallest) totals.smallest = number
+
+	totals.count++
+	totals.sum += number
+	totals.product *= number
+	totals.numbers?.push(number)
 }
 
 function deviation(variance: number | CellError): number | CellError {
 	return variance instanceof CellError ? variance : Math.sqrt(variance)
 }
 
-function kArgument(k: PluginScalar | undefined): number | CellError {
-	if (k instanceof CellError) return k
-
-	const number = k === undefined || k === EmptyValue ? undefined : rawNumber(k)
-
-	return number ?? valueError()
+function kArgument(k: PluginScalar): number | CellError {
+	return k instanceof CellError ? k : (rawNumber(k) ?? valueError())
 }
 
-// The functions SUBTOTAL (1-11) and AGGREGATE (1-19) name, errors raised by the values first where the function
-// is not one that counts them.
-const FUNCTIONS: readonly (Aggregate | undefined)[] = [
-	undefined,
-	totals => (totals.numbers.length === 0 ? divError() : mean(totals.numbers)),
-	totals => totals.numbers.length,
-	totals => totals.filled,
-	totals => extreme(totals.numbers, 1),
-	totals => extreme(totals.numbers, -1),
-	totals => product(totals.numbers),
-	totals => deviation(sampleVariance(totals.numbers)),
-	totals => deviation(populationVariance(totals.numbers)),
-	totals => sum(totals.numbers),
-	totals => sampleVariance(totals.numbers),
-	totals => populationVariance(totals.numbers),
-	totals =>
-		totals.numbers.length === 0
-			? numError()
-			: percentileInclusive(
-					[...totals.numbers].sort((a, z) => a - z),
-					0.5
-				),
-	totals => mode(totals.numbers),
-	(totals, k) => kth(totals.numbers, kArgument(k), true),
-	(totals, k) => kth(totals.numbers, kArgument(k), false),
-	(totals, k) => percentile(totals.numbers, kArgument(k), 1, true),
-	(totals, k) => percentile(totals.numbers, kArgument(k), 4, true),
-	(totals, k) => percentile(totals.numbers, kArgument(k), 1, false),
-	(totals, k) => percentile(totals.numbers, kArgument(k), 4, false)
-]
+// The functions SUBTOTAL (1-11) and AGGREGATE (1-19) name, in three tables: of what is added up cell by cell,
+const RUNNING: ReadonlyMap<number, (totals: Totals) => number | CellError> = new Map([
+	[1, totals => (totals.count === 0 ? divError() : totals.sum / totals.count)],
+	[2, totals => totals.count],
+	[3, totals => totals.filled],
+	[4, totals => totals.largest],
+	[5, totals => totals.smallest],
+	[6, totals => (totals.count === 0 ? 0 : totals.product)],
+	[9, totals => totals.sum]
+])
+
+// of every number in order,
+const LISTED: ReadonlyMap<number, (numbers: readonly number[]) => number | CellError> = new Map([
+	[7, numbers => deviation(sampleVariance(numbers))],
+	[8, numbers => deviation(populationVariance(numbers))],
+	[10, sampleVariance],
+	[11, populationVariance],
+	[12, numbers => percentile(ascending(numbers), 0.5, 1, true)],
+	[13, mode]
+])
+
+// and of the numbers sorted ascending and k.
+const RANKED: ReadonlyMap<number, (sorted: readonly number[], k: number | CellError) => number | CellError> = new Map([
+	[14, (sorted, k) => kth(sorted, k, true)],
+	[15, (sorted, k) => kth(sorted, k, false)],
+	[16, (sorted, k) => percentile(sorted, k, 1, true)],
+	[17, (sorted, k) => percentile(sorted, k, 4, true)],
+	[18, (sorted, k) => percentile(sorted, k, 1, false)],
+	[19, (sorted, k) => percentile(sorted, k, 4, false)]
+])
 
 // The functions that count every value, errors among them, rather than raise the first error.
 const COUNTING = new Set([2, 3])
 
-function percentile(numbers: readonly number[], k: number | CellError, per: 1 | 4, inclusive: boolean): number | CellError {
-	if (k instanceof CellError) return k
-	if (numbers.length === 0) return numError()
+// What an argument giving a reference is written as; anything else calculates values (INDEX over it a value too).
+const REFERENCES: ReadonlySet<string> = new Set([
+	"CELL_REFERENCE",
+	"CELL_RANGE",
+	"COLUMN_RANGE",
+	"ROW_RANGE",
+	"NAMED_EXPRESSION",
+	"FUNCTION_CALL"
+])
 
-	const sorted = [...numbers].sort((a, z) => a - z)
+function ascending(numbers: readonly number[]): number[] {
+	return [...numbers].sort((a, z) => a - z)
+}
+
+function percentile(sorted: readonly number[], k: number | CellError, per: 1 | 4, inclusive: boolean): number | CellError {
+	if (k instanceof CellError) return k
+	if (sorted.length === 0) return numError()
 
 	if (per === 4) {
 		const quart = Math.trunc(k)
@@ -195,9 +236,54 @@ export class AggregateFunctions extends SheetFunctionPlugin {
 		return known
 	}
 
+	// What a reference argument gives, a one-cell reference kept as one (evaluateAst gives its value alone).
+	private referred(node: PluginAst, state: PluginState): PluginValue {
+		const interpreter = this.interpreter as unknown as RawEvaluation
+
+		if (node.type === ("FUNCTION_CALL" as PluginAst["type"]) && "procedureName" in node && node.procedureName === "INDEX") {
+			const [array] = node.args
+
+			// INDEX's value form reads out a single cell's value: its reference form gives the cell, and an error for a
+			// cell of an array.
+			if (array !== undefined && REFERENCES.has(unwrap(array).type)) {
+				const reference = interpreter.evaluateAstWithoutPostprocessing({ ...node, procedureName: INDEX_REFERENCE_FUNCTION }, state)
+
+				if (reference instanceof SimpleRangeValue && reference.range !== undefined) return reference
+			}
+		}
+
+		const value = interpreter.evaluateAstWithoutPostprocessing(node, state)
+
+		if (value instanceof SimpleRangeValue && value.range !== undefined) return value
+
+		const reference = this.followed(node, value, state)
+
+		if (reference !== null) return reference
+		if (value instanceof SimpleRangeValue) return value
+
+		const number = rawNumber(value)
+
+		return number === undefined || Number.isFinite(number) ? value : numError()
+	}
+
+	// The cells a defined name or a choosing function gave `value` from, as a reference, where the engine keeps the value
+	// alone (one cell's, and all of XLOOKUP's); null for a value calculated and anything else.
+	private followed(node: PluginAst, value: PluginValue, state: PluginState): SimpleRangeValue | null {
+		const name = "procedureName" in node ? node.procedureName : undefined
+
+		if (name === undefined ? node.type !== ("NAMED_EXPRESSION" as PluginAst["type"]) : !CHOOSING.has(name)) return null
+
+		const [height, width] = value instanceof SimpleRangeValue ? [value.height(), value.width()] : [1, 1]
+
+		// An array calculated, which following would calculate again.
+		if (name !== "XLOOKUP" && (height > 1 || width > 1)) return null
+
+		return areaReference(this.referenceArea(node, state), height, width, this.dependencyGraph)
+	}
+
 	private *cells(ast: PluginAst, state: PluginState): Generator<Cell> {
 		const node = unwrap(ast)
-		const value = this.evaluateAst(node, state)
+		const value = this.referred(node, state)
 
 		if (value instanceof SimpleRangeValue) {
 			if (value.range === undefined) {
@@ -220,50 +306,114 @@ export class AggregateFunctions extends SheetFunctionPlugin {
 		yield { value }
 	}
 
-	// What `refs` give `name`'s aggregate, leaving out nested totals, and errors when `skipErrors`.
-	// `skipRows`: the row state from which a row is left out (ROW_FILTERED: only filtered rows; ROW_HIDDEN: hidden ones
-	// too; ROW_SHOWN: none).
-	private totals(refs: readonly PluginAst[], state: PluginState, skipNested: boolean, skipErrors: boolean, skipRows = ROW_SHOWN): Totals {
-		const totals: Totals = { numbers: [], filled: 0, error: null }
+	// Adds a cell to `totals`, unless `skips` leaves it out.
+	private add(totals: Totals, value: PluginScalar, address: SimpleCellAddress | undefined, skips: Skips): void {
+		if (value === EmptyValue) return
+		if (skips.rows !== ROW_SHOWN && address !== undefined && rowStateOf(address.sheet, address.row) >= skips.rows) return
+		if (skips.nested && this.nested(address)) return
 
-		for (const ref of refs) {
-			for (const cell of this.cells(ref, state)) {
-				const value = cell.value
-				const address = cell.address
+		if (value instanceof CellError) {
+			// Neither left out nor counted: the whole result cannot be told.
+			if (value === UNTOLD) unmodeledError()
+			if (skips.errors) return
 
-				if (value === EmptyValue) continue
-				if (skipRows !== ROW_SHOWN && address !== undefined && rowStateOf(address.sheet, address.row) >= skipRows) continue
-				if (skipNested && this.nested(address)) continue
+			totals.error ??= value
+			totals.filled++
 
-				if (value instanceof CellError) {
-					if (skipErrors) continue
-
-					totals.error ??= value
-					totals.filled++
-
-					continue
-				}
-
-				totals.filled++
-
-				const number = rawNumber(value)
-
-				// A number typed as an argument counts; text and logical values in references do not.
-				if (number !== undefined) totals.numbers.push(number)
-				else if (cell.address === undefined && typeof value === "boolean") totals.numbers.push(value ? 1 : 0)
-			}
+			return
 		}
+
+		totals.filled++
+
+		const number = rawNumber(value)
+
+		// A number typed as an argument counts; text and logical values in references do not.
+		if (number !== undefined) addNumber(totals, number)
+		else if (address === undefined && typeof value === "boolean") addNumber(totals, value ? 1 : 0)
+	}
+
+	// What `refs` give the function `type`.
+	private totals(type: number, refs: readonly PluginAst[], state: PluginState, skips: Skips): Totals {
+		const added = RUNNING.has(type)
+		const [ref] = refs
+		const running = added && refs.length === 1 && ref !== undefined ? this.running(unwrap(ref), state, skips) : null
+
+		if (running !== null) return running
+
+		const totals = noTotals(!added)
+
+		for (const each of refs) for (const cell of this.cells(each, state)) this.add(totals, cell.value, cell.address, skips)
 
 		return totals
 	}
 
-	private calculate(type: number, totals: Totals, k: PluginScalar | undefined): number | CellError {
-		const aggregate = FUNCTIONS[type]
+	// The totals of one block, read on from where this calculation last read a block starting at the same cell; null where
+	// that was past this one's end, for any other argument and for a formula in no cell. Only an argument written as a
+	// block: the engine calculates its every cell before the formula.
+	private running(node: PluginAst, state: PluginState, skips: Skips): Totals | null {
+		if (node.type !== ("CELL_RANGE" as PluginAst["type"]) || state.formulaVertex === undefined) return null
 
-		if (aggregate === undefined) return valueError()
+		// Its values are not gathered until read: only its place and size are.
+		const block = this.referred(node, state)
+
+		if (!(block instanceof SimpleRangeValue) || block.range === undefined) return null
+
+		const { sheet, row: top, col: left } = block.range.start
+		const right = left + block.width()
+		const bottom = top + block.height()
+		const ranges = runningOf(this.dependencyGraph)
+		const key = `${String(sheet)}:${String(top)}:${String(left)}:${String(right)}:${String(skips.nested)}:${String(skips.errors)}:${String(skips.rows)}`
+		const known = ranges.get(key)
+
+		if (known !== undefined && known.next > bottom) return null
+
+		const running = known ?? { totals: noTotals(false), next: top }
+
+		// Not kept should a read fail part-way.
+		ranges.delete(key)
+
+		for (let row = running.next; row < bottom; row++) {
+			for (let col = left; col < right; col++) {
+				const address = { sheet, row, col }
+
+				this.add(running.totals, this.dependencyGraph.getScalarValue(address), address, skips)
+			}
+		}
+
+		running.next = bottom
+
+		if (ranges.size >= MAX_RUNNING) {
+			const oldest = ranges.keys().next()
+
+			if (oldest.done !== true) ranges.delete(oldest.value)
+		}
+
+		ranges.set(key, running)
+
+		return running.totals
+	}
+
+	private calculate(type: number, refs: readonly PluginAst[], state: PluginState, skips: Skips): number | CellError {
+		const totals = this.totals(type, refs, state, skips)
+
 		if (totals.error !== null && !COUNTING.has(type)) return totals.error
 
-		return aggregate(totals, k)
+		return RUNNING.get(type)?.(totals) ?? LISTED.get(type)?.(totals.numbers ?? []) ?? valueError()
+	}
+
+	// The functions of an array and k: a value for each k of an array of them, in its shape. A cell holding the call
+	// alone takes one k: the first of an array, the one in its row or column of a range.
+	private ranked(call: PluginCall, type: number, array: PluginAst, k: PluginAst, state: PluginState, skips: Skips): PluginValue {
+		const totals = this.totals(type, [array], state, skips)
+		const sorted = totals.error === null ? ascending(totals.numbers ?? []) : []
+		const at = (value: PluginScalar): number | CellError => totals.error ?? RANKED.get(type)?.(sorted, kArgument(value)) ?? valueError()
+		const one = givesCell(call, state)
+		const ks = this.evaluateAst(
+			one ? ({ type: "FUNCTION_CALL", procedureName: INTERSECT_FUNCTION, args: [k] } as unknown as PluginAst) : k,
+			state
+		)
+
+		return ks instanceof SimpleRangeValue ? SimpleRangeValue.onlyValues(ks.data.map(row => row.map(at))) : at(ks)
 	}
 
 	subtotal(ast: PluginCall, state: PluginState): unknown {
@@ -280,7 +430,7 @@ export class AggregateFunctions extends SheetFunctionPlugin {
 
 		if (base < 1 || base > 11) return valueError()
 
-		return this.calculate(base, this.totals(refs, state, true, false, index > 100 ? ROW_HIDDEN : ROW_FILTERED), undefined)
+		return this.calculate(base, refs, state, { nested: true, errors: false, rows: index > 100 ? ROW_HIDDEN : ROW_FILTERED })
 	}
 
 	// AGGREGATE(function_num, options, ref1, [ref2], ...) or, for 14-19, (function_num, options, array, k)
@@ -301,19 +451,21 @@ export class AggregateFunctions extends SheetFunctionPlugin {
 
 		if (index < 1 || index > 19 || option < 0 || option > 7) return valueError()
 
-		const skipNested = option <= 3
-		const skipErrors = option === 2 || option === 3 || option === 6 || option === 7
-		const skipRows = option % 2 === 1 ? ROW_HIDDEN : ROW_SHOWN
+		const skips: Skips = {
+			nested: option <= 3,
+			errors: option === 2 || option === 3 || option === 6 || option === 7,
+			rows: option % 2 === 1 ? ROW_HIDDEN : ROW_SHOWN
+		}
 
 		if (index >= 14) {
 			const [array, k, ...rest] = refs
 
 			if (array === undefined || k === undefined || rest.length > 0) return valueError()
 
-			return this.calculate(index, this.totals([array], state, skipNested, skipErrors, skipRows), this.scalar(k, state))
+			return this.ranked(ast, index, array, k, state, skips)
 		}
 
-		return this.calculate(index, this.totals(refs, state, skipNested, skipErrors, skipRows), undefined)
+		return this.calculate(index, refs, state, skips)
 	}
 
 	// COUNTBLANK(range): empty cells, and cells whose formula gives "" (support.microsoft.com "COUNTBLANK function").

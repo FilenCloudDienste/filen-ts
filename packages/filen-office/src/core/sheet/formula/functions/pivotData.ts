@@ -18,16 +18,17 @@ import {
 import {
 	SheetFunctionPlugin,
 	errorOfText,
+	nameExpression,
 	refError,
 	unmodeledError,
 	unwrap,
 	valueError,
+	type NameHost,
 	type PluginAst,
 	type PluginCall,
 	type PluginScalar,
 	type PluginState
 } from "./plugin"
-import { nameExpression, type NameHost } from "./reference"
 
 // GETPIVOTDATA(data_field, pivot_table, [field1, item1], ...) (support.microsoft.com "GETPIVOTDATA function"): what a
 // pivot table shows for a data field where the items named meet. The table is the one covering the cell pivot_table

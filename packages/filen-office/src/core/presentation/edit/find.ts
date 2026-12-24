@@ -1,4 +1,5 @@
 import { isWordAfter, isWordBefore } from "../../text/caseFold"
+import { foldText } from "../../text/unitFold"
 import type { Paragraph, Run, TextBody } from "../model"
 
 // Find and replace over DrawingML text bodies. A paragraph's find text is its runs' text in order (a:br as "\n", a
@@ -28,31 +29,12 @@ export function matcherOf(query: FindQuery): Matcher | undefined {
 
 	const caseSensitive = query.caseSensitive === true
 
-	return { needle: caseSensitive ? query.query : fold(query.query), caseSensitive, wholeWord: query.wholeWord === true }
-}
-
-// Lower case unit by unit, offsets kept: the whole string at once when that keeps its length (no unit expands, the
-// common case), else each unit that folds to one unit. Final sigma folds as sigma, so a query matches either form.
-export function fold(text: string): string {
-	const lower = text.toLowerCase()
-
-	if (lower.length === text.length) return lower.includes("ς") ? lower.replaceAll("ς", "σ") : lower
-
-	let out = ""
-
-	for (let i = 0; i < text.length; i++) {
-		const unit = text[i] ?? ""
-		const folded = unit.toLowerCase()
-
-		out += folded.length === 1 ? (folded === "ς" ? "σ" : folded) : unit
-	}
-
-	return out
+	return { needle: caseSensitive ? query.query : foldText(query.query), caseSensitive, wholeWord: query.wholeWord === true }
 }
 
 // Matches of `matcher` in `text` (non-overlapping, left to right), as [start, end) offsets in `text`.
 export function matchesIn(text: string, matcher: Matcher, visit: (start: number, end: number) => boolean): void {
-	matchesInRange(text, matcher.caseSensitive ? text : fold(text), matcher, 0, text.length, visit)
+	matchesInRange(text, matcher.caseSensitive ? text : foldText(text), matcher, 0, text.length, visit)
 }
 
 // Matches inside [from, to) of `text` (`haystack` is it folded when the matcher is case-insensitive); the range's
@@ -136,7 +118,7 @@ export function paragraphMatches(paragraph: Paragraph, matcher: Matcher, visit: 
 	if (length < matcher.needle.length) return
 
 	const text = runs.length === 1 && runs[0]?.kind === "r" ? runs[0].text : findText(paragraph)
-	const haystack = matcher.caseSensitive ? text : fold(text)
+	const haystack = matcher.caseSensitive ? text : foldText(text)
 
 	if (plain) {
 		matchesInRange(text, haystack, matcher, 0, text.length, visit)

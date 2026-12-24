@@ -1,6 +1,6 @@
 import { HyperFormula, SimpleRangeValue } from "hyperformula"
 import { criteriaValuesSet, forgetCriteria } from "./criteriaCache"
-import { rawValue } from "./functions/plugin"
+import { newCalculation, rawValue } from "./functions/plugin"
 import { storedValues, type SearchGraph, type SearchRange } from "./wholeRanges"
 
 // The engine's exact search (VLOOKUP, HLOOKUP, MATCH and XLOOKUP without wildcards) folds accents whatever its
@@ -175,8 +175,9 @@ function changed(graph: Graph, address: Address, value: unknown, replaced?: unkn
 }
 
 // A value set at `address` where the engine reports none (a cell calculated at a what-if value, table.ts, and set back):
-// the indexes and criteria results over it are dropped.
+// the indexes and criteria results over it are dropped, and running totals.
 export function valueSet(graph: object, address: Address, value: unknown, replaced: unknown): void {
+	newCalculation()
 	changed(graph as Graph, address, value, replaced)
 }
 

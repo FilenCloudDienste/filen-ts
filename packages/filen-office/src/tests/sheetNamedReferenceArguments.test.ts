@@ -14,7 +14,9 @@ const NAMES: EngineName[] = [
 	{ name: "Cols", expression: "S!$C:$D" },
 	{ name: "Alias", expression: "Data" },
 	{ name: "Far", expression: "T!$B$5:$C$9" },
-	{ name: "Dynamic", expression: (engineCellFormula("OFFSET(S!$A$1,0,0,COUNTA(S!$A:$A),1)") ?? "").slice(1) }
+	{ name: "Dynamic", expression: (engineCellFormula("OFFSET(S!$A$1,0,0,COUNTA(S!$A:$A),1)") ?? "").slice(1) },
+	{ name: "Seq", expression: (engineCellFormula("SEQUENCE(3)") ?? "").slice(1) },
+	{ name: "Flt", expression: (engineCellFormula("FILTER(S!$B$1:$B$3,S!$B$1:$B$3>25)") ?? "").slice(1) }
 ]
 
 const DATA: Typed[][] = [
@@ -92,7 +94,12 @@ describe("functions reading a defined name as a reference", () => {
 				stored: false
 			}
 		)
-		const engine = new FormulaEngine([{ name: "S", rows, formulas: [] }], NAMES.slice(-1), false, () => undefined)
+		const engine = new FormulaEngine(
+			[{ name: "S", rows, formulas: [] }],
+			NAMES.filter(({ name }) => name === "Dynamic"),
+			false,
+			() => undefined
+		)
 
 		try {
 			engine.set(0, [{ row: 4, col: 0, content: 5 }])
@@ -100,6 +107,31 @@ describe("functions reading a defined name as a reference", () => {
 		} finally {
 			engine.destroy()
 		}
+	})
+
+	it("follow a name for one cell where a function moves or passes on its reference", () => {
+		expect(
+			results([
+				"=OFFSET(One,1,0)",
+				"=SUM(OFFSET(One,-1,0,3,1))",
+				"=OFFSET(IF(TRUE,One),1,-1)",
+				"=SUM(INDEX(One,1):B3)",
+				"=ISREF(IF(TRUE,One))"
+			])
+		).toEqual([30, 44, 3, 34, true])
+	})
+
+	it("keep the value of a name that calculates an array, which is no reference", () => {
+		expect(
+			results([
+				"=COLUMNS(CHOOSE(1,Seq))",
+				"=COLUMNS(IF(TRUE,Flt))",
+				"=ROWS(IF(TRUE,Flt))",
+				"=FORMULATEXT(IF(TRUE,Seq))",
+				"=ISREF(IF(TRUE,Seq))",
+				"=SUM(IF(TRUE,Flt))"
+			])
+		).toEqual([1, 1, 1, "!#N/A", false, 30])
 	})
 
 	it("keep giving the size after the sheet is edited", () => {
