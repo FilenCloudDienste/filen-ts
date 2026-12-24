@@ -313,7 +313,7 @@ interface InformationSpans {
 	readonly docString: DirSpan
 	readonly docStringUnicode: DirSpan | undefined
 	readonly helpFile: DirSpan
-	readonly helpFileUnicode: DirSpan | undefined
+	readonly helpFile2: DirSpan | undefined
 	readonly helpContext: DirSpan
 	readonly libFlags: DirSpan
 	readonly version: DirSpan
@@ -333,7 +333,7 @@ function informationSpans(cursor: DirCursor): InformationSpans {
 	const docString = cursor.next(DIR_RECORD.docString, "project doc string")
 	const docStringUnicode = cursor.optional(DIR_RECORD.docStringUnicode)
 	const helpFile = cursor.next(DIR_RECORD.helpFile, "project help file")
-	const helpFileUnicode = cursor.optional(DIR_RECORD.helpFileUnicode)
+	const helpFile2 = cursor.optional(DIR_RECORD.helpFile2)
 	const helpContext = cursor.next(DIR_RECORD.helpContext, "project help context")
 	const libFlags = cursor.next(DIR_RECORD.libFlags, "project library flags")
 	const version = cursor.next(DIR_RECORD.version, "project version")
@@ -349,7 +349,7 @@ function informationSpans(cursor: DirCursor): InformationSpans {
 		docString,
 		docStringUnicode,
 		helpFile,
-		helpFileUnicode,
+		helpFile2,
 		helpContext,
 		libFlags,
 		version,
@@ -611,8 +611,8 @@ export function v3ContentNormalizedData(input: OvbaNormalizationInput): OvbaNorm
 
 		header(sink, cursor, info.helpFile)
 
-		if (info.helpFileUnicode !== undefined) {
-			header(sink, cursor, info.helpFileUnicode)
+		if (info.helpFile2 !== undefined) {
+			header(sink, cursor, info.helpFile2)
 		}
 
 		header(sink, cursor, info.helpContext)

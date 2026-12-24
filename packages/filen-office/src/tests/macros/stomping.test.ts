@@ -308,6 +308,32 @@ describe("stomping", () => {
 		expect(check("x = 1: Rem note", code(16))).toBe(true)
 	})
 
+	it("reads a bracketed name as an identifier, not as a comment or literals", () => {
+		const check = (line: string, pcode: Uint8Array): boolean =>
+			isModuleStomped(pcodeCache([8, pcode, 4]), `Sub A()\r\n${line}\r\nEnd Sub\r\n`, VBA7)
+
+		expect(check("['My Sheet'!A1].Value = 1", code(16))).toBe(false)
+		expect(check('x = [SUM(IF(A1:A3="a",1))]', code(16))).toBe(false)
+		expect(check("[Then: Rem x] = 1", code(16))).toBe(false)
+		// A literal or comment outside the brackets is still required.
+		expect(check("['My Sheet'!A1].Value = 1 ' note", code(16, text(" note")))).toBe(false)
+		expect(check("['My Sheet'!A1].Value = 1 ' note", code(16))).toBe(true)
+		expect(check("[A1].Value = 1 ' [note]", code(16))).toBe(true)
+		expect(check("['My Sheet'!A1] = \"b\"", code(16, text("b")))).toBe(false)
+		expect(check("['My Sheet'!A1] = \"b\"", code(16))).toBe(true)
+		expect(check('["a"].x = "b"', code(16, text("a")))).toBe(true)
+		// A bracket inside a literal opens no name.
+		expect(check('x = "[" \' ]c', code(16, text("["), text(" ]c")))).toBe(false)
+		expect(check('x = "[" \' ]c', code(16, text("[")))).toBe(true)
+		// A bracket not closed on its line, or before the next one, is no name.
+		expect(check("x = [a ' note", code(16))).toBe(true)
+		expect(check("x = [a ' b _\r\n]", code(24))).toBe(true)
+		expect(check("x = ['a[b]", code(16))).toBe(true)
+		// The length bound counts the brackets' text like any identifier's.
+		expect(check("['a b'] = 1", code(60))).toBe(false)
+		expect(check("['a b'] = 1", code(61))).toBe(true)
+	})
+
 	it("flags a code line with more p-code than its text can compile to", () => {
 		const source = "Sub A()\r\nx = 1\r\nEnd Sub\r\n"
 

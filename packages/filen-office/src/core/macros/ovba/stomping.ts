@@ -23,6 +23,7 @@ import type { OvbaProject } from "./modules"
 //    the line's p-code is at most 4 bytes per source character plus 16 (the corpus maximum is 3 bytes per
 //    character). Blank runs between tokens count as one character; blanks inside a literal or comment, which
 //    p-code keeps byte for byte, count each (a run there counts its blanks only, not one more for the run). A
+//    bracketed name (`['My Sheet'!A1]`) compiles to an identifier, so a quote inside it opens no text. A
 //    replacement that changes a literal or comment, or shrinks a long line, fails.
 // 4. A table with no line has at most EMPTY_TABLE_TRAILER_MAX bytes after it (corpus maximum 400).
 //
@@ -74,6 +75,8 @@ const BUDGET_BASE = 65_536
 const QUOTE = 0x22
 const APOSTROPHE = 0x27
 const COLON = 0x3a
+const LEFT_BRACKET = 0x5b
+const RIGHT_BRACKET = 0x5d
 const UNDERSCORE = 0x5f
 
 interface LineTable {
@@ -409,6 +412,24 @@ function commentLineMatches(
 	return recordAt(source, first + 3, false, scan, table, pcode, size, record + REM_LENGTH, true)
 }
 
+// The closing "]" of the bracketed name at `open`, or -1 when a line break, another "[" or `end` comes first (as
+// lexer.ts reads it), so scans never overlap and a run of "[" stays linear.
+function bracketEnd(source: string, open: number, end: number): number {
+	for (let at = open + 1; at < end; at++) {
+		const code = source.charCodeAt(at)
+
+		if (code === RIGHT_BRACKET) {
+			return at
+		}
+
+		if (code === LEFT_BRACKET || isBreak(code)) {
+			return -1
+		}
+	}
+
+	return -1
+}
+
 // Whether the line p-code of `size` bytes is within the bound of a code line of `length` characters.
 function withinBound(size: number, length: number): boolean {
 	return size <= PCODE_PER_CHARACTER * length + PCODE_SLACK
@@ -445,6 +466,17 @@ function codeLineMatches(
 
 	for (; at < end; at++) {
 		const code = source.charCodeAt(at)
+
+		if (code === LEFT_BRACKET) {
+			const close = bracketEnd(source, at, end)
+
+			if (close !== -1) {
+				at = close
+				statement = false
+
+				continue
+			}
+		}
 
 		if (code === QUOTE) {
 			// A literal ends at its closing quote; one left open ends at the line break.

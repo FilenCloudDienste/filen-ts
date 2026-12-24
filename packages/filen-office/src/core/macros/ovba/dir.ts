@@ -102,7 +102,7 @@ export const DIR_RECORD = Object.freeze({
 	moduleStreamNameUnicode: 0x32,
 	referenceOriginal: 0x33,
 	constantsUnicode: 0x3c,
-	helpFileUnicode: 0x3d,
+	helpFile2: 0x3d,
 	referenceNameUnicode: 0x3e,
 	docStringUnicode: 0x40,
 	moduleNameUnicode: 0x47,
@@ -252,7 +252,7 @@ function unicode(payload: Uint8Array, what: string): string {
 	return decodeUtf16le(payload, 0, payload.length)
 }
 
-// A string record followed by its Unicode twin (DOCSTRING/0x40, HELPFILEPATH/0x3D, CONSTANTS/0x3C, the reference
+// A string record followed by its Unicode twin (DOCSTRING/0x40, CONSTANTS/0x3C, the reference
 // name and the module stream name and doc string). The Unicode text wins. The spec requires the twin, but
 // projects saved by older VBA versions leave it out (a reference name without 0x3E, for example), so it is read
 // only when it comes next; any other record there still has to be the next one in order.
@@ -501,7 +501,13 @@ export function parseDir(data: Uint8Array): OvbaDir {
 	checkName(name, "project name")
 
 	const docString = pairedText(reader, DIR_RECORD.docString, DIR_RECORD.docStringUnicode, "project doc string")
-	const helpFile = pairedText(reader, DIR_RECORD.helpFile, DIR_RECORD.helpFileUnicode, "project help file")
+	const helpFile = reader.text(reader.record(DIR_RECORD.helpFile, "project help file").payload)
+
+	// HelpFile2 repeats the MBCS bytes of HelpFile1 ([MS-OVBA] §2.3.4.2.1.8): it is no Unicode twin and adds nothing.
+	if (reader.peek() === DIR_RECORD.helpFile2) {
+		reader.record(DIR_RECORD.helpFile2, "project help file (repeated)")
+	}
+
 	const helpContext = u32Of(reader.fixed(DIR_RECORD.helpContext, 4, "the project help context").payload)
 	const libFlags = u32Of(reader.fixed(DIR_RECORD.libFlags, 4, "the project library flags").payload)
 	const version = reader.version()

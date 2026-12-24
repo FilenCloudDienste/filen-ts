@@ -230,7 +230,7 @@ describe("V3 Content Normalized Data ([MS-OVBA] §2.4.2.5)", () => {
 		concat(u16(0x04), u32(10), ascii("VBAProject")),
 		// PROJECTDOCSTRING and PROJECTHELPFILEPATH: ids and sizes, never the strings.
 		concat(u16(0x05), u32(3), u16(0x40), u32(6)),
-		concat(u16(0x06), u32(5), u16(0x3d), u32(10)),
+		concat(u16(0x06), u32(5), u16(0x3d), u32(5)),
 		// PROJECTHELPCONTEXT: Id and Size only.
 		concat(u16(0x07), u32(4)),
 		concat(u16(0x08), u32(4), u32(0)),

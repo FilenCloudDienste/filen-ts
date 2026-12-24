@@ -1,4 +1,5 @@
 import { isBlank } from "../blank"
+import { isAsciiLetter, isDigit, isIdentPart, isIdentStart } from "../identifier"
 import { MACRO_PARSE_LIMITS } from "../limits"
 import type { NumberType, TypeSuffix } from "./ast"
 
@@ -80,35 +81,8 @@ const CH_CARET = 0x5e
 const CH_UNDERSCORE = 0x5f
 const CH_BANG = 0x21
 
-const UNICODE_LETTER = /\p{L}/u
-const UNICODE_IDENT_PART = /[\p{L}\p{N}\p{Mn}\p{Mc}\p{Pc}]/u
-
 function isNewline(c: number): boolean {
 	return c === CH_LF || c === CH_CR
-}
-
-function isDigit(c: number): boolean {
-	return c >= 0x30 && c <= 0x39
-}
-
-function isAsciiLetter(c: number): boolean {
-	return (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a)
-}
-
-function isIdentStart(c: number): boolean {
-	if (isAsciiLetter(c)) {
-		return true
-	}
-
-	return c >= 0x80 && c <= 0xffff && !(c >= 0xd800 && c <= 0xdfff) && UNICODE_LETTER.test(String.fromCharCode(c))
-}
-
-function isIdentPart(c: number): boolean {
-	if (isAsciiLetter(c) || isDigit(c) || c === CH_UNDERSCORE) {
-		return true
-	}
-
-	return c >= 0x80 && c <= 0xffff && !(c >= 0xd800 && c <= 0xdfff) && UNICODE_IDENT_PART.test(String.fromCharCode(c))
 }
 
 // Whether `name` is whole one plain identifier as this lexer reads it (a procedure or module name), within its length

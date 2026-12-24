@@ -85,6 +85,29 @@ function indexOf(records: readonly DirRecord[], id: number, nth = 0): number {
 }
 
 describe("OVBA dir stream", () => {
+	it("reads the help file path from its MBCS record, whatever the repeated one holds", async () => {
+		// The sample path of the spec's Project Information Example, 27 bytes.
+		const helpFile = "c:\\example path\\example.hlp"
+		const project: FixtureProject = { ...SIMPLE, helpFile }
+		const records = dirRecords(project)
+		const at = records.findIndex(entry => entry.id === 0x3d)
+		const parsed = (dir: readonly DirRecord[]): string => parseDir(encodeDir(dir)).helpFile
+
+		expect(records[at]?.payload).toHaveLength(27)
+		expect(parsed(records)).toBe(helpFile)
+		// The second record may be missing or differ.
+		expect(parsed(records.toSpliced(at, 1))).toBe(helpFile)
+		expect(parsed(records.toSpliced(at, 1, record(0x3d, utf16le("other"))))).toBe(helpFile)
+		expect(parsed(records.toSpliced(at, 1, record(0x3d)))).toBe(helpFile)
+		// The path is decoded with the project's code page.
+		expect(parsed(dirRecords({ ...SIMPLE, codepage: 1251, helpFile: "\xd1.hlp" }))).toBe("С.hlp")
+
+		const result = await readOvbaProject(memorySource(projectStreams(project)))
+
+		expect(readable(ovbaMacroProject("ooxml", result)).modules).toHaveLength(2)
+		expect(result.ok && result.project.dir.helpFile).toBe(helpFile)
+	})
+
 	it("reads every record id of the spec", () => {
 		const project: FixtureProject = {
 			name: "Hostile",
@@ -752,6 +775,46 @@ describe("OVBA module streams", () => {
 })
 
 describe("Attribute split", () => {
+	it("splits off the attributes of a member with a non-ASCII name", () => {
+		const text = [
+			"Public Property Get Größe() As Long",
+			"Attribute Größe.VB_UserMemId = 0",
+			"End Property",
+			"Attribute Schaltfläche.VB_VarHelpID = -1",
+			"Attribute Размер.VB_UserMemId = 0"
+		].join("\r\n")
+
+		expect(splitAttributes(text)).toEqual({
+			source: "Public Property Get Größe() As Long\r\nEnd Property\r\n",
+			attributes: [
+				{ name: "VB_UserMemId", value: "0", member: "Größe" },
+				{ name: "VB_VarHelpID", value: "-1", member: "Schaltfläche" },
+				{ name: "VB_UserMemId", value: "0", member: "Размер" }
+			]
+		})
+
+		// The attribute's own name and a literal value stay ASCII, and a member is one whole identifier.
+		for (const line of [
+			"Attribute VB_Größe = 1",
+			"Attribute Größe.VB_Größe = 1",
+			"Attribute VB_Foo = Größe",
+			"Attribute Grö ße.VB_UserMemId = 0",
+			"Attribute Größe.VB_UserMemId = 0: Größe"
+		]) {
+			expect(splitAttributes(line)).toEqual({ source: line, attributes: [] })
+		}
+	})
+
+	it("splits off the attributes of a member whose name starts with an underscore", () => {
+		expect(splitAttributes("Attribute _Default.VB_UserMemId = 0\r\nAttribute _Größe.VB_UserMemId = 0\r\n")).toEqual({
+			source: "",
+			attributes: [
+				{ name: "VB_UserMemId", value: "0", member: "_Default" },
+				{ name: "VB_UserMemId", value: "0", member: "_Größe" }
+			]
+		})
+	})
+
 	it("splits header and member attributes off and keeps everything else verbatim", () => {
 		const text = [
 			'Attribute VB_Name = "Module1"',

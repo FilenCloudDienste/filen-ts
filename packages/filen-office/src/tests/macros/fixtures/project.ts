@@ -205,7 +205,8 @@ export function informationRecords(project: Omit<FixtureProject, "modules">): Di
 		record(0x05, latin1(project.docString ?? "")),
 		record(0x40, utf16le(project.docString ?? "")),
 		record(0x06, latin1(project.helpFile ?? "")),
-		record(0x3d, utf16le(project.helpFile ?? "")),
+		// HelpFile2: the same MBCS bytes again, not UTF-16.
+		record(0x3d, latin1(project.helpFile ?? "")),
 		record(0x07, u32(project.helpContext ?? 0)),
 		record(0x08, u32(0)),
 		// PROJECTVERSION: Reserved (the size field) 4, VersionMajor u32, VersionMinor u16.

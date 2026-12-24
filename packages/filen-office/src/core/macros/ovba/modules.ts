@@ -1,5 +1,6 @@
 import { decodeCodepage } from "../../text/codepage"
 import { isBlank } from "../blank"
+import { isIdentPart, isIdentStart } from "../identifier"
 import { MACRO_PROJECT_LIMITS } from "../limits"
 import type { MacroAttribute, MacroContainer, MacroModule, MacroModuleKind, MacroProject, MacroSource, MacroXlm } from "../types"
 import { OvbaDecompressBudget, OvbaError, decompressContainer } from "./decompress"
@@ -60,8 +61,9 @@ function isIdentifierChar(char: string | undefined, first: boolean): boolean {
 }
 
 // `Attribute [Member.]VB_Name = Value [' comment]` with optional indentation, where Value is one quoted string or
-// one literal token; undefined for any other line. Parsed by hand,
-// in one pass, so a long line costs its length once.
+// one literal token; undefined for any other line. Member is any identifier the lexer reads (Unicode letters too)
+// and may also start with an underscore; the attribute's name and a literal are ASCII. Parsed by hand; only the first
+// identifier is read twice, so the cost is linear in the line.
 function parseAttributeLine(line: string): MacroAttribute | undefined {
 	let pos = 0
 
@@ -93,14 +95,23 @@ function parseAttributeLine(line: string): MacroAttribute | undefined {
 		return line.slice(start, pos)
 	}
 
+	const first = pos
 	let member: string | undefined
-	let name = readIdentifier()
 
-	if (name !== undefined && line[pos] === ".") {
-		pos++
-		member = name
-		name = readIdentifier()
+	if (line[pos] === "_" || isIdentStart(line.charCodeAt(pos))) {
+		while (isIdentPart(line.charCodeAt(pos))) {
+			pos++
+		}
 	}
+
+	if (pos > first && line[pos] === ".") {
+		member = line.slice(first, pos)
+		pos++
+	} else {
+		pos = first
+	}
+
+	const name = readIdentifier()
 
 	if (name === undefined || name.slice(0, 3).toLowerCase() !== "vb_") {
 		return undefined

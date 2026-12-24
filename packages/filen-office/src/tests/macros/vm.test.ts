@@ -6,6 +6,7 @@ import { arrayCost, ropeCost } from "../../core/macros/lang/ledger"
 import { detachText, numberValue, sliceText, stringValue } from "../../core/macros/lang/variant"
 import { type MacroNative, type MacroRunResult, type MacroStep, MacroVm, type MacroVmOptions } from "../../core/macros/lang/vm"
 import { MACRO_HEAP_LIMITS, MACRO_LEDGER_COSTS, MACRO_RUN_LIMITS, MACRO_UTF16_UNIT_BYTES } from "../../core/macros/limits"
+import { splitAttributes } from "../../core/macros/ovba/modules"
 import { budget } from "../timing"
 import { allBuiltins, run } from "./builtinsHarness"
 import { compileModules, finish, makeVm, output, procedureIndex, runProc, type VmModule } from "./vmHarness"
@@ -262,6 +263,20 @@ Public Function Add(n As Long) As Long
 End Function`
 		}
 	]
+
+	it("uses a default member with a non-ASCII name", () => {
+		const source = `Public Property Get Größe() As Long
+Attribute Größe.VB_UserMemId = 0
+    Größe = 7
+End Property`
+
+		expect(
+			output([
+				{ name: "Module1", source: "Sub Main()\n    Dim o As New Klasse\n    Debug.Print o + 1\nEnd Sub" },
+				{ name: "Klasse", kind: "class", ...splitAttributes(source) }
+			])
+		).toBe(" 8 \n")
+	})
 
 	it("creates instances, calls members, uses default members and runs Class_Terminate when the last reference goes", () => {
 		const source = `Sub Main()
