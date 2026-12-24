@@ -944,3 +944,402 @@ describe("text layouts replayed and refused", () => {
 		).toBe(false)
 	})
 })
+
+type TextCommand = "annotations.textBox" | "annotations.callout" | "annotations.text" | "fillSign.text"
+
+// Runs a text command with the layout its request answers.
+async function dispatchText(client: PdfEngineClient, command: TextCommand, args: Record<string, unknown>): Promise<number> {
+	const layout = await client.call("annotationTextPrepare", { command, args })
+	const result = await client.call("dispatch", { command, args: layout === null ? args : { ...args, layout } })
+
+	return result.created?.id ?? -1
+}
+
+interface ShownLine {
+	readonly direction: readonly [number, number]
+	readonly box: readonly [number, number, number, number]
+}
+
+// The lines (page space) an annotation's appearance draws: their direction and bounds.
+function shownLines(annotation: mupdf.PDFAnnotation): ShownLine[] {
+	const list = annotation.toDisplayList()
+	const text = list.toStructuredText("preserve-whitespace")
+	const out: ShownLine[] = []
+
+	text.walk({
+		beginLine: (bbox, _wmode, direction) => {
+			out.push({
+				direction: [Math.round(direction[0]), Math.round(direction[1])],
+				box: [bbox[0], bbox[1], bbox[2], bbox[3]]
+			})
+		}
+	})
+	text.destroy()
+	list.destroy()
+
+	return out
+}
+
+function expectLines(actual: readonly ShownLine[], expected: readonly ShownLine[], shift: readonly [number, number] = [0, 0]): void {
+	expect(actual.map(line => line.direction)).toEqual(expected.map(line => line.direction))
+
+	for (const [index, line] of actual.entries())
+		for (const [side, value] of line.box.entries())
+			expect(value).toBeCloseTo((expected[index]?.box[side] ?? Number.NaN) + (shift[side % 2] ?? 0), 1)
+}
+
+function byContents(document: mupdf.PDFDocument, text: string): mupdf.PDFAnnotation {
+	const box = freeTexts(document).find(entry => entry.getContents() === text)
+
+	if (box === undefined) throw new Error(`no box "${text}"`)
+
+	return box
+}
+
+function formMatrix(annotation: mupdf.PDFAnnotation): string {
+	return annotation.getObject().get("AP", "N", "Resources", "XObject", TEXT_FORM, "Matrix").toString(true, true)
+}
+
+describe("text boxes on turned pages", () => {
+	const style = { size: 14, color: [0, 0, 0], align: "left" }
+	const boxes: readonly { readonly command: TextCommand; readonly args: Record<string, unknown> }[] = [
+		{ command: "annotations.textBox", args: { ...style, rect: [60, 60, 260, 100], text: "Laid out Carlito text", font: "Carlito" } },
+		{ command: "annotations.textBox", args: { ...style, rect: [60, 120, 260, 160], text: "Привет мир как дела", font: "Helv" } },
+		{
+			command: "annotations.callout",
+			args: { ...style, rect: [60, 200, 260, 240], text: "Zażółć gęślą jaźń", font: "Helv", anchor: [320, 300] }
+		},
+		{ command: "fillSign.text", args: { ...style, box: [60, 320, 260, 350], text: "Иван Петров", font: "sans", size: 12 } }
+	]
+
+	it(
+		"draws text boxes, callouts and Fill & Sign text upright at every page rotation",
+		async () => {
+			const source = makePdf({ pages: 1 })
+			let upright: readonly ShownLine[][] = []
+
+			for (const degrees of [0, 90, 180, -90] as const) {
+				const engine = startEngine(source)
+
+				await engine.open()
+
+				if (degrees !== 0) await engine.client.call("dispatch", { command: "pages.rotate", args: { pages: [0], degrees } })
+
+				for (const { command, args } of boxes) await dispatchText(engine.client, command, { page: 0, author: AUTHOR, ...args })
+
+				const document = reopen(await saved(engine.client, source))
+				const drawn = freeTexts(document)
+				const lines = drawn.map(shownLines)
+
+				expect(drawn).toHaveLength(boxes.length)
+
+				if (degrees === 0) {
+					upright = lines
+					expect(lines.map(entry => entry.length)).toEqual([1, 1, 1, 1])
+					expect(drawn.map(formMatrix)).toEqual(["null", "null", "null", "null"])
+				}
+
+				for (const [index, entry] of lines.entries()) {
+					const box = (boxes[index]?.args["rect"] ?? boxes[index]?.args["box"]) as readonly number[]
+
+					expectLines(entry, upright[index] ?? [])
+
+					for (const line of entry) {
+						expect(line.box[0]).toBeGreaterThanOrEqual((box[0] ?? 0) - 1)
+						expect(line.box[2]).toBeLessThanOrEqual((box[2] ?? 0) + 1)
+						expect(line.box[1]).toBeGreaterThanOrEqual((box[1] ?? 0) - 4)
+						expect(line.box[3]).toBeLessThanOrEqual((box[3] ?? 0) + 1)
+					}
+				}
+
+				document.destroy()
+			}
+		},
+		TIMEOUT
+	)
+
+	it(
+		"keeps a box's look when its page was turned before it moves or shares its font, until its own text changes",
+		async () => {
+			const source = makePdf({ pages: 1 })
+			const engine = startEngine(source)
+			const box = { page: 0, author: AUTHOR, ...style, font: "Carlito" }
+			const turn = (degrees: 90 | -90) => engine.client.call("dispatch", { command: "pages.rotate", args: { pages: [0], degrees } })
+			const read = async <T>(run: (document: mupdf.PDFDocument) => T): Promise<T> => {
+				const document = reopen(await written(engine.client, source))
+
+				try {
+					return run(document)
+				} finally {
+					document.destroy()
+				}
+			}
+
+			await engine.open()
+
+			const first = await dispatchText(engine.client, "annotations.textBox", {
+				...box,
+				rect: [60, 60, 260, 100],
+				text: "first box here"
+			})
+			const before = await read(document => shownLines(byContents(document, "first box here")))
+
+			await turn(90)
+			// Up the page as turned is towards the left of the page as it was.
+			await engine.client.call("dispatch", { command: "annotations.move", args: { page: 0, id: first, dx: 0, dy: 40 } })
+			await turn(-90)
+
+			const moved = await read(document => {
+				const found = byContents(document, "first box here")
+
+				expect(formMatrix(found)).toBe("null")
+
+				return shownLines(found)
+			})
+
+			expectLines(moved, before, [40, 0])
+
+			await turn(90)
+			await dispatchText(engine.client, "annotations.textBox", { ...box, rect: [300, 60, 500, 100], text: "second box here" })
+
+			await read(document => {
+				const second = byContents(document, "second box here")
+				const kept = byContents(document, "first box here")
+
+				expect(shownLines(second).map(line => line.direction)).toEqual([[1, 0]])
+				expect(formMatrix(kept)).toBe("null")
+				// One subset for both, whichever way each is turned.
+				expect(textFonts(kept)).toEqual(textFonts(second))
+			})
+
+			await turn(-90)
+			await read(document => expectLines(shownLines(byContents(document, "first box here")), moved))
+			await turn(90)
+			await dispatchText(engine.client, "annotations.text", { page: 0, id: first, text: "edited" })
+
+			await read(document => {
+				expect(shownLines(byContents(document, "edited")).map(line => line.direction)).toEqual([[1, 0]])
+				// Laid out again for the shared font, turned as before.
+				expect(shownLines(byContents(document, "second box here")).map(line => line.direction)).toEqual([[1, 0]])
+			})
+		},
+		TIMEOUT
+	)
+
+	it(
+		"refuses a layout made before its page was turned upside down",
+		async () => {
+			const source = makePdf({ pages: 1 })
+			const engine = startEngine(source)
+			const args = { page: 0, author: AUTHOR, ...style, rect: [60, 60, 260, 100], text: "stale", font: "Arimo" }
+
+			await engine.open()
+
+			const layout = await engine.client.call("annotationTextPrepare", { command: "annotations.textBox", args })
+
+			await engine.client.call("dispatch", { command: "pages.rotate", args: { pages: [0], degrees: 180 } })
+			await expect(engine.client.call("dispatch", { command: "annotations.textBox", args: { ...args, layout } })).rejects.toThrow(
+				TEXT_LAYOUT_STALE
+			)
+		},
+		TIMEOUT
+	)
+})
+
+describe("text boxes of fractional sizes", () => {
+	it(
+		"keeps the laid-out text through moves by any distance",
+		async () => {
+			const source = makePdf({ pages: 1 })
+			const engine = startEngine(source)
+			let state = 7
+			const random = (): number => {
+				state = (state * 48271) % 2147483647
+
+				return state / 2147483647
+			}
+
+			await engine.open()
+
+			// Sizes about where the third decimal turns over, which float32 rounding crosses.
+			for (const [index, font] of (["Carlito", "Helv", "Carlito"] as const).entries()) {
+				const left = 60 + random() * 50
+				const top = 60 + index * 120 + random() * 20
+				const id = await addBox(engine.client, {
+					rect: [left, top, left + 150.0005, top + 40.0005],
+					text: font === "Helv" ? "Привет" : "Moved",
+					font,
+					...(index === 2 ? { callout: [400.123, 500.456] as const } : {})
+				})
+
+				for (let move = 0; move < 60; move++) {
+					const back = move % 2 === 0 ? 1 : -1
+
+					await engine.client.call("dispatch", {
+						command: "annotations.move",
+						args: { page: 0, id, dx: back * random() * 100, dy: back * random() * 100 }
+					})
+				}
+
+				if (index === 2)
+					await engine.client.call("dispatch", { command: "annotations.anchor", args: { page: 0, id, anchor: [410.7, 480.3] } })
+
+				// More than rounding: a new layout.
+				const rect = (await annotations(engine.client)).find(entry => entry.id === id)?.rect ?? [0, 0, 0, 0]
+
+				await expect(
+					engine.client.call("dispatch", {
+						command: "annotations.resize",
+						args: { page: 0, id, rect: [rect[0], rect[1], rect[2] + 0.1, rect[3]] }
+					})
+				).rejects.toThrow(TEXT_LAYOUT_NEEDED)
+			}
+
+			const document = reopen(await saved(engine.client, source))
+
+			expect(freeTexts(document).map(shownText)).toEqual(["Moved", "Привет", "Moved"])
+			expect(freeTexts(document).every(box => textFonts(box).length > 0)).toBe(true)
+			document.destroy()
+		},
+		TIMEOUT
+	)
+})
+
+describe("the other boxes a layout takes", () => {
+	const BLOCK = 16 * 1024
+	const PAGES = 60
+	const box = { page: 0, author: AUTHOR, size: 14, color: [0, 0, 0], align: "left" }
+
+	it(
+		"reads only the pages this session laid boxes out on, and still shares one subset font",
+		async () => {
+			// A scan: every page's object lies between images larger than a block.
+			const source = makePdf({ pages: PAGES, imageBytes: 3 * BLOCK })
+			const engine = startEngine(source, { blockBytes: BLOCK, readAhead: 0, slots: 64 })
+
+			await engine.open()
+
+			const opened = engine.stats.bytesRead
+			const first = await dispatchText(engine.client, "annotations.textBox", {
+				...box,
+				rect: [72, 100, 300, 140],
+				text: "abc",
+				font: "Carlito"
+			})
+
+			await dispatchText(engine.client, "annotations.textBox", {
+				...box,
+				page: 1,
+				rect: [72, 200, 300, 240],
+				text: "xyz",
+				font: "Carlito"
+			})
+			await dispatchText(engine.client, "annotations.text", { page: 0, id: first, text: "def" })
+			// A box taken back is gone from its page, not from its place.
+			await dispatchText(engine.client, "annotations.textBox", { ...box, rect: [72, 300, 300, 340], text: "gone", font: "Carlito" })
+			await engine.client.call("undo", {})
+
+			const layout = await engine.client.call("annotationTextPrepare", {
+				command: "annotations.text",
+				args: { page: 0, id: first, text: "ghi" }
+			})
+
+			expect(layout?.entries).toHaveLength(2)
+			expect(engine.stats.bytesRead - opened).toBeLessThan((PAGES / 4) * BLOCK)
+
+			const document = reopen(await saved(engine.client, source))
+			const shared = document.getTrailer().get("Root", "AcroForm", "DR", "Font", "FoCarlito")
+			const second = document
+				.loadPage(1)
+				.getAnnotations()
+				.find(annotation => annotation.getType() === "FreeText")
+
+			expect([...unicodeOf(shared)].sort().join("")).toContain("defxyz")
+
+			for (const entry of [byContents(document, "def"), second])
+				expect(entry === undefined ? [] : textFonts(entry).map(font => font.id)).toEqual([shared.asIndirect()])
+
+			document.destroy()
+		},
+		TIMEOUT
+	)
+
+	it(
+		"finds them in every page of a document that came with the face, or whose pages changed",
+		async () => {
+			const source = makePdf({ pages: 3 })
+			const engine = startEngine(source)
+			const entries = async (client: PdfEngineClient) => {
+				const args = { ...box, rect: [72, 300, 300, 340], text: "new", font: "Carlito" }
+				const layout = await client.call("annotationTextPrepare", { command: "annotations.textBox", args })
+
+				return layout?.entries.map(entry => (entry.self === true ? "self" : entry.page))
+			}
+
+			await engine.open()
+			await dispatchText(engine.client, "annotations.textBox", {
+				...box,
+				page: 1,
+				rect: [72, 100, 300, 140],
+				text: "abc",
+				font: "Carlito"
+			})
+			expect(await entries(engine.client)).toEqual(["self", 1])
+
+			const reopened = startEngine(await written(engine.client, source))
+
+			await reopened.open()
+			expect(await entries(reopened.client)).toEqual(["self", 1])
+
+			await engine.client.call("dispatch", { command: "pages.move", args: { order: [1, 2, 0] } })
+			expect(await entries(engine.client)).toEqual(["self", 0])
+			await engine.client.call("dispatch", { command: "pages.duplicate", args: { pages: [0] } })
+			expect(await entries(engine.client)).toEqual(["self", 0, 1])
+		},
+		TIMEOUT
+	)
+
+	// The document is as long as at its first layout, in another face, with a page of a box in this one past its end.
+	it.each<{ readonly name: string; readonly shorten: (client: PdfEngineClient) => Promise<unknown>; readonly at: readonly number[] }>([
+		{
+			name: "undone",
+			shorten: async client => {
+				await client.call("undo", {})
+				await client.call("undo", {})
+			},
+			at: []
+		},
+		{
+			name: "moved by a deleted page",
+			shorten: client => client.call("dispatch", { command: "pages.delete", args: { pages: [0] } }),
+			at: [2]
+		}
+	])(
+		"finds them after a page added with one of them is $name",
+		async ({ shorten, at }) => {
+			const engine = startEngine(makePdf({ pages: 3 }))
+
+			await engine.open()
+			await dispatchText(engine.client, "annotations.textBox", { ...box, rect: [72, 100, 300, 140], text: "Привет", font: "Helv" })
+			await engine.client.call("dispatch", { command: "pages.insertBlank", args: { at: 3, count: 1 } })
+			await dispatchText(engine.client, "annotations.textBox", {
+				...box,
+				page: 3,
+				rect: [72, 100, 300, 140],
+				text: "abc",
+				font: "Carlito"
+			})
+			await shorten(engine.client)
+
+			const args = { ...box, rect: [72, 200, 300, 240], text: "xyz", font: "Carlito" }
+			const layout = await engine.client.call("annotationTextPrepare", { command: "annotations.textBox", args })
+
+			expect(layout?.entries.map(entry => (entry.self === true ? "self" : entry.page))).toEqual(["self", ...at])
+
+			const added = await engine.client.call("dispatch", { command: "annotations.textBox", args: { ...args, layout } })
+
+			expect(added.created?.page).toBe(0)
+		},
+		TIMEOUT
+	)
+})
