@@ -30,6 +30,7 @@ export type PlanPurchase = { status: "idle" } | { status: "pending" } | { status
 
 interface PlanCardProps {
 	card: PlanCardModel
+	// The account holds this plan. Plans stack, so it stays on sale.
 	current: boolean
 	highlighted: boolean
 	purchase: PlanPurchase
@@ -70,8 +71,9 @@ function PlanCard({ card, current, highlighted, purchase, buyDisabledReason, loc
 			<CardHeader className="gap-4">
 				<div className="flex flex-wrap items-center justify-between gap-2">
 					<h2 className="min-w-0 font-heading text-base font-medium break-words">{plan.name}</h2>
-					{popular || limited ? (
+					{current || popular || limited ? (
 						<div className="flex flex-wrap gap-1.5">
+							{current ? <Badge variant="secondary">{t("settingsBillingCurrentPlanBadge")}</Badge> : null}
 							{popular ? <Badge>{t("settingsBillingPopular")}</Badge> : null}
 							{limited ? <Badge variant="outline">{t("settingsBillingLimited")}</Badge> : null}
 						</div>
@@ -134,20 +136,7 @@ function PlanCard({ card, current, highlighted, purchase, buyDisabledReason, loc
 				</ul>
 			</CardContent>
 			<CardFooter className="mt-auto">
-				{current ? (
-					<Button
-						type="button"
-						variant="secondary"
-						className="w-full"
-						disabled
-					>
-						<CheckIcon
-							aria-hidden="true"
-							data-icon="inline-start"
-						/>
-						{t("settingsBillingCurrentPlanBadge")}
-					</Button>
-				) : purchase.status === "ready" ? (
+				{purchase.status === "ready" ? (
 					<div className="flex w-full flex-col gap-2">
 						<a
 							href={purchase.url}

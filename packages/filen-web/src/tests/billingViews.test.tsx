@@ -16,6 +16,7 @@ const {
 	downloadInvoice,
 	cancelSubscription,
 	markAccountStale,
+	accountQueryGet,
 	desktopBridge,
 	toast
 } = vi.hoisted(() => ({
@@ -26,6 +27,7 @@ const {
 	downloadInvoice: vi.fn(),
 	cancelSubscription: vi.fn(),
 	markAccountStale: vi.fn(),
+	accountQueryGet: vi.fn<() => UserInfo | undefined>(),
 	desktopBridge: vi.fn<() => object | undefined>(() => undefined),
 	toast: { success: vi.fn(), error: vi.fn(), warning: vi.fn() }
 }))
@@ -40,7 +42,7 @@ vi.mock("@/features/settings/lib/billingActions", async () => ({
 }))
 // Only the checkout the real createCheckout asks for, in the test that runs it.
 vi.mock("@/lib/sdk/client", () => ({ sdkApi: { createSubscription } }))
-vi.mock("@/queries/account", () => ({ markAccountStale, accountQueryUpdate: vi.fn() }))
+vi.mock("@/queries/account", () => ({ markAccountStale, accountQueryGet, accountQueryUpdate: vi.fn() }))
 vi.mock("@/lib/desktop", () => ({ desktopBridge, desktopPlatform: () => undefined }))
 vi.mock("sonner", () => ({ toast }))
 vi.mock("@tanstack/react-router", () => ({
@@ -129,11 +131,21 @@ async function settle(): Promise<void> {
 	})
 }
 
+async function pickMethod(method: string): Promise<void> {
+	await openMenu(screen.getByRole("button", { name: new RegExp(EN.settingsBillingBuy) }))
+	await act(async () => {
+		fireEvent.click(screen.getByRole("menuitem", { name: method }))
+		await Promise.resolve()
+	})
+	await settle()
+}
+
 // jsdom lays nothing out; the deep-linked card scrolls itself into view.
 Element.prototype.scrollIntoView = vi.fn()
 
 beforeEach(() => {
 	onlineManager.setOnline(true)
+	accountQueryGet.mockReturnValue(undefined)
 	desktopBridge.mockReturnValue(undefined)
 	setPricing(PRICING)
 })
@@ -254,6 +266,83 @@ describe("PlansView", () => {
 		expect(screen.getByText(EN.settingsBillingCurrentPlanBadge)).toBeDefined()
 	})
 
+	it("sells a plan the account already holds again", async () => {
+		vi.stubEnv("DEV", false)
+		createCheckout.mockResolvedValue({ status: "success", item: "https://checkout.example/s" })
+
+		const held = info({ subs: [sub({ planId: 27n })] })
+
+		accountQueryGet.mockReturnValue(held)
+		renderPlans(held)
+
+		expect(screen.getByText(EN.settingsBillingCurrentPlanBadge).closest("[data-slot='card-header']")).not.toBeNull()
+		expect(screen.getByRole("button", { name: new RegExp(EN.settingsBillingBuy) }).getAttribute("aria-disabled")).not.toBe("true")
+
+		await pickMethod(EN.settingsBillingMethodCard)
+
+		expect(createCheckout).toHaveBeenCalledWith(27, "stripe")
+		expect(screen.getByRole("link", { name: new RegExp(EN.settingsBillingPayInvoice) })).toBeDefined()
+	})
+
+	it("drops the payment link once another subscription of the same plan is activated", async () => {
+		vi.stubEnv("DEV", false)
+		createCheckout.mockResolvedValue({ status: "success", item: "https://checkout.example/s" })
+
+		const before = info({ subs: [sub({ id: "first" })] })
+		const payLink = { name: new RegExp(EN.settingsBillingPayInvoice) }
+
+		accountQueryGet.mockReturnValue(before)
+
+		const view = render(createElement(PlansView, { accountQuery: query(before), planId: undefined }))
+
+		await pickMethod(EN.settingsBillingMethodCard)
+
+		// Created by the gateway, not paid yet.
+		view.rerender(
+			createElement(PlansView, {
+				accountQuery: query(info({ subs: [sub({ id: "second", activated: false }), sub({ id: "first" })] })),
+				planId: undefined
+			})
+		)
+		expect(screen.getByRole("link", payLink)).toBeDefined()
+
+		view.rerender(
+			createElement(PlansView, {
+				accountQuery: query(info({ subs: [sub({ id: "second" }), sub({ id: "first" })] })),
+				planId: undefined
+			})
+		)
+		expect(screen.queryByRole("link", payLink)).toBeNull()
+		expect(screen.getByRole("button", { name: new RegExp(EN.settingsBillingBuy) })).toBeDefined()
+	})
+
+	it("keeps a checkout created while an earlier purchase was activated", async () => {
+		vi.stubEnv("DEV", false)
+
+		let finish: (value: { status: "success"; item: string }) => void = () => undefined
+
+		createCheckout.mockReturnValue(
+			new Promise(resolve => {
+				finish = resolve
+			})
+		)
+
+		const after = info({ subs: [sub({ id: "earlier" })] })
+		const view = render(createElement(PlansView, { accountQuery: query(info()), planId: undefined }))
+
+		await pickMethod(EN.settingsBillingMethodCard)
+
+		accountQueryGet.mockReturnValue(after)
+		view.rerender(createElement(PlansView, { accountQuery: query(after), planId: undefined }))
+
+		await act(async () => {
+			finish({ status: "success", item: "https://checkout.example/s" })
+			await Promise.resolve()
+		})
+
+		expect(screen.getByRole("link", { name: new RegExp(EN.settingsBillingPayInvoice) })).toBeDefined()
+	})
+
 	it("keeps Buy off in development builds", () => {
 		renderPlans()
 
@@ -341,6 +430,35 @@ describe("PlansView", () => {
 			"https://checkout.example/s"
 		)
 		expect(createSubscription).toHaveBeenCalledExactlyOnceWith(27, "paypal")
+		actual.forgetCheckouts()
+	})
+
+	it("creates a fresh checkout for a purchase activated while the view was closed", async () => {
+		vi.stubEnv("DEV", false)
+
+		const actual = await vi.importActual<typeof import("@/features/settings/lib/billingActions")>(
+			"@/features/settings/lib/billingActions"
+		)
+
+		actual.forgetCheckouts()
+		createCheckout.mockImplementation(actual.createCheckout)
+		createSubscription.mockResolvedValueOnce("https://checkout.example/paid").mockResolvedValueOnce("https://checkout.example/new")
+
+		const before = info({ subs: [sub({ id: "first" })] })
+		const after = info({ subs: [sub({ id: "second" }), sub({ id: "first" })] })
+
+		accountQueryGet.mockReturnValue(before)
+		renderPlans(before)
+		await pickMethod(EN.settingsBillingMethodCard)
+		cleanup()
+
+		accountQueryGet.mockReturnValue(after)
+		renderPlans(after)
+		await pickMethod(EN.settingsBillingMethodCard)
+
+		expect(screen.getByRole("link", { name: new RegExp(EN.settingsBillingPayInvoice) }).getAttribute("href")).toBe(
+			"https://checkout.example/new"
+		)
 		actual.forgetCheckouts()
 	})
 

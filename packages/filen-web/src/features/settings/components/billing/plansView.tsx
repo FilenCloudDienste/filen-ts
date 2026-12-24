@@ -6,11 +6,13 @@ import { CreditCardIcon } from "lucide-react"
 import type { SettingsKey } from "@/lib/i18n"
 import { FILEN_PRIVACY_URL, FILEN_TERMS_URL } from "@/lib/externalUrls"
 import { useIsOnline } from "@/lib/useIsOnline"
-import type { AccountQuerySuccess } from "@/queries/account"
+import { accountQueryGet, type AccountQuerySuccess } from "@/queries/account"
 import { useRemotePricingQuery } from "@/features/settings/lib/remoteConfig"
 import {
+	activatedSubIds,
 	currentPlanIds,
 	groupPlans,
+	hasNewActivatedSub,
 	initialPlanTab,
 	purchasesEnabled,
 	tabSavings,
@@ -42,6 +44,8 @@ interface Purchase {
 	planId: number
 	method: PaymentMethod
 	state: PlanPurchase
+	// The subscriptions active when the link was ready, undefined before: one activated later may have used it.
+	knownSubs: ReadonlySet<string> | undefined
 }
 
 const IDLE: PlanPurchase = { status: "idle" }
@@ -73,7 +77,7 @@ function PlansView({ accountQuery, planId }: PlansViewProps) {
 	const savingsId = useId()
 
 	async function startPurchase(target: { planId: number; method: PaymentMethod }): Promise<void> {
-		setPurchase({ ...target, state: { status: "pending" } })
+		setPurchase({ ...target, state: { status: "pending" }, knownSubs: undefined })
 
 		const outcome = await createCheckout(target.planId, target.method)
 
@@ -84,7 +88,12 @@ function PlansView({ accountQuery, planId }: PlansViewProps) {
 			return
 		}
 
-		setPurchase({ ...target, state: { status: "ready", url: outcome.item } })
+		// The account as it is now, not as it was at the click.
+		setPurchase({
+			...target,
+			state: { status: "ready", url: outcome.item },
+			knownSubs: activatedSubIds(accountQueryGet()?.subs ?? [])
+		})
 	}
 
 	function buy(target: { planId: number; method: PaymentMethod }): void {
@@ -144,6 +153,7 @@ function PlansView({ accountQuery, planId }: PlansViewProps) {
 				? t("settingsBillingBuyLoadingPrices")
 				: undefined
 	const busy = purchase?.state.status === "pending"
+	const landed = purchase?.knownSubs !== undefined && hasNewActivatedSub(accountQuery.data.subs, purchase.knownSubs)
 
 	return (
 		<div className="@container/plans flex flex-col gap-8">
@@ -216,7 +226,7 @@ function PlansView({ accountQuery, planId }: PlansViewProps) {
 									card={card}
 									current={owned.has(card.plan.id)}
 									highlighted={card.plan.id === planId}
-									purchase={purchase !== null && purchase.planId === card.plan.id ? purchase.state : IDLE}
+									purchase={purchase !== null && !landed && purchase.planId === card.plan.id ? purchase.state : IDLE}
 									buyDisabledReason={buyDisabledReason}
 									locked={busy}
 									onBuy={method => {

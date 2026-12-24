@@ -3,7 +3,7 @@ import { onlineManager } from "@tanstack/react-query"
 import type { UserAccountSubs, UserInfo } from "@filen/sdk-rs"
 import type { ErrorDTO } from "@/lib/sdk/errors"
 
-const { sdk, accountQueryUpdate, fetchAccountFresh, downloadBlob } = vi.hoisted(() => ({
+const { sdk, accountQueryGet, accountQueryUpdate, fetchAccountFresh, downloadBlob } = vi.hoisted(() => ({
 	sdk: {
 		setAppearOffline: vi.fn<(enabled: boolean) => Promise<void>>(),
 		createSubscription: vi.fn<(planId: number, method: string) => Promise<string>>(),
@@ -11,13 +11,14 @@ const { sdk, accountQueryUpdate, fetchAccountFresh, downloadBlob } = vi.hoisted(
 		generateInvoice: vi.fn<(uuid: string) => Promise<Uint8Array>>(),
 		withdrawSubscription: vi.fn<(uuid: string, name: string, email: string, lang: string) => Promise<bigint>>()
 	},
+	accountQueryGet: vi.fn<() => UserInfo | undefined>(),
 	accountQueryUpdate: vi.fn<(updater: (prev: UserInfo) => UserInfo, options?: { readNow?: boolean }) => void>(),
 	fetchAccountFresh: vi.fn<() => Promise<UserInfo>>(),
 	downloadBlob: vi.fn<(filename: string, blob: Blob) => void>()
 }))
 
 vi.mock("@/lib/sdk/client", () => ({ sdkApi: sdk }))
-vi.mock("@/queries/account", () => ({ accountQueryUpdate, fetchAccountFresh }))
+vi.mock("@/queries/account", () => ({ accountQueryGet, accountQueryUpdate, fetchAccountFresh }))
 vi.mock("@/lib/downloadBlob", () => ({ downloadBlob }))
 
 import {
@@ -52,6 +53,7 @@ function appliedPatch(prev: UserInfo): UserInfo {
 
 beforeEach(() => {
 	onlineManager.setOnline(true)
+	accountQueryGet.mockReturnValue(undefined)
 	forgetCheckouts()
 })
 
@@ -128,6 +130,34 @@ describe("createCheckout", () => {
 		await createCheckout(27, "stripe")
 		await change()
 
+		expect(await createCheckout(27, "stripe")).toEqual({ status: "success", item: "https://checkout.example/new" })
+		expect(sdk.createSubscription).toHaveBeenCalledTimes(2)
+	})
+
+	it("creates a fresh checkout once another subscription of the same plan is activated", async () => {
+		sdk.createSubscription.mockResolvedValueOnce("https://checkout.example/old").mockResolvedValueOnce("https://checkout.example/new")
+		accountQueryGet.mockReturnValue(account([{ id: "a", planId: 27n, activated: true }]))
+
+		await createCheckout(27, "stripe")
+
+		// Created by the gateway, not paid yet.
+		accountQueryGet.mockReturnValue(
+			account([
+				{ id: "b", planId: 27n, activated: false },
+				{ id: "a", planId: 27n, activated: true }
+			])
+		)
+
+		expect(await createCheckout(27, "stripe")).toEqual({ status: "success", item: "https://checkout.example/old" })
+
+		accountQueryGet.mockReturnValue(
+			account([
+				{ id: "b", planId: 27n, activated: true },
+				{ id: "a", planId: 27n, activated: true }
+			])
+		)
+
+		expect(await createCheckout(27, "stripe")).toEqual({ status: "success", item: "https://checkout.example/new" })
 		expect(await createCheckout(27, "stripe")).toEqual({ status: "success", item: "https://checkout.example/new" })
 		expect(sdk.createSubscription).toHaveBeenCalledTimes(2)
 	})

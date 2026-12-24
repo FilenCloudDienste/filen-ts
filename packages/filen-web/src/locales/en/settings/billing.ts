@@ -36,7 +36,7 @@ export const settingsBilling = {
 	settingsBillingLimited: "Limited availability",
 	/** Plan card — badge on the plan most people choose, which is shown raised */
 	settingsBillingPopular: "Most popular",
-	/** Plan card — disabled button, in place of Buy, on a plan the account already holds a live subscription for */
+	/** Plan card — badge on a plan the account already holds a live subscription for; the plan can still be bought again */
 	settingsBillingCurrentPlanBadge: "Current plan",
 	/** Plan card — storage included in the plan; {{storage}} is a formatted size like "2 TB", shown large; keep the <size> tags around it */
 	settingsBillingPlanStorage: "<size>{{storage}}</size> storage",

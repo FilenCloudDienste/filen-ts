@@ -6,9 +6,9 @@ import { i18n, type SettingsKey } from "@/lib/i18n"
 import { errorLabel } from "@/lib/i18n/errorLabel"
 import { downloadBlob } from "@/lib/downloadBlob"
 import type { ActionOutcome, VoidActionOutcome } from "@/lib/actions/outcome"
-import { accountQueryUpdate, fetchAccountFresh } from "@/queries/account"
+import { accountQueryGet, accountQueryUpdate, fetchAccountFresh } from "@/queries/account"
 import { withCancelled, withWithdrawal } from "@/features/settings/lib/billing"
-import type { PaymentMethod } from "@/features/settings/lib/plans"
+import { activatedSubIds, hasNewActivatedSub, type PaymentMethod } from "@/features/settings/lib/plans"
 
 // Every billing write needs the server right now (nothing queues), so each one refuses offline here as well as in
 // the component that offers it.
@@ -46,19 +46,29 @@ export async function setAppearOffline(enabled: boolean): Promise<void> {
 
 // Each checkout creates a gateway session (and, for one-off purchases, an unpaid invoice) and the server caps
 // creates per hour, so a (plan, method) pair is created at most once per CHECKOUT_TTL_MS and concurrent asks share
-// one call. Past that a held session may have expired or been used, so the next ask creates a fresh one.
+// one call. Past that, or once a new subscription is activated, a held session may have expired or been used, so the
+// next ask creates a fresh one.
 export const CHECKOUT_TTL_MS = 60 * 60 * 1000
 
 interface HeldCheckout {
 	promise: Promise<ActionOutcome<string>>
 	createdAt: number
-	settled: boolean
+	// The subscriptions active when the create settled, undefined while it is pending.
+	knownSubs: ReadonlySet<string> | undefined
 }
 
 const checkouts = new Map<string, HeldCheckout>()
 
 function checkoutKey(planId: number, method: PaymentMethod): string {
 	return `${String(planId)}:${method}`
+}
+
+// A pending create is always shared; a settled one only while it is fresh and no purchase landed since.
+function isReusable(held: HeldCheckout): boolean {
+	return (
+		held.knownSubs === undefined ||
+		(Date.now() - held.createdAt < CHECKOUT_TTL_MS && !hasNewActivatedSub(accountQueryGet()?.subs ?? [], held.knownSubs))
+	)
 }
 
 // The URL becomes a link's href, so only a web page passes.
@@ -88,8 +98,7 @@ export async function createCheckout(planId: number, method: PaymentMethod): Pro
 	const key = checkoutKey(planId, method)
 	const held = checkouts.get(key)
 
-	// A pending create is always shared; a settled one only while it is fresh.
-	if (held !== undefined && (!held.settled || Date.now() - held.createdAt < CHECKOUT_TTL_MS)) {
+	if (held !== undefined && isReusable(held)) {
 		return held.promise
 	}
 
@@ -97,13 +106,13 @@ export async function createCheckout(planId: number, method: PaymentMethod): Pro
 		return offlineOutcome()
 	}
 
-	const entry: HeldCheckout = { promise: requestCheckout(planId, method), createdAt: Date.now(), settled: false }
+	const entry: HeldCheckout = { promise: requestCheckout(planId, method), createdAt: Date.now(), knownSubs: undefined }
 
 	checkouts.set(key, entry)
 
 	const outcome = await entry.promise
 
-	entry.settled = true
+	entry.knownSubs = activatedSubIds(accountQueryGet()?.subs ?? [])
 
 	// A refused create is not kept, so a retry asks again (unless the map moved on meanwhile).
 	if (outcome.status === "error" && checkouts.get(key) === entry) {

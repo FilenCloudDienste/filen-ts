@@ -162,6 +162,16 @@ export function currentPlanIds(subs: readonly Pick<UserAccountSubs, "planId" | "
 	return new Set(subs.filter(sub => sub.activated && !sub.cancelled).map(sub => Number(sub.planId)))
 }
 
+export function activatedSubIds(subs: readonly Pick<UserAccountSubs, "id" | "activated">[]): Set<string> {
+	return new Set(subs.filter(sub => sub.activated).map(sub => sub.id))
+}
+
+// Whether a purchase landed since `known` was taken. By subscription id: a second subscription of the same plan
+// leaves the plan ids unchanged.
+export function hasNewActivatedSub(subs: readonly Pick<UserAccountSubs, "id" | "activated">[], known: ReadonlySet<string>): boolean {
+	return subs.some(sub => sub.activated && !known.has(sub.id))
+}
+
 // The dev build reads the test config, whose plan ids mean other plans (or none) on the production backend.
 export function purchasesEnabled(): boolean {
 	return !import.meta.env.DEV
