@@ -1,6 +1,9 @@
+import { NodeSelection } from "prosemirror-state"
 import { describe, expect, it } from "vitest"
+import { placedObjects } from "../core/docx/objects/hits"
 import { docxMacroDrawing, type DocxMacroDrawing } from "../core/docx/objects/macroDrawings"
 import type { PagedEditor } from "../core/docx/paged/editor"
+import type { ObjectHit } from "../core/docx/paged/objects"
 import { buildDocx, type SyntheticDocx } from "./docxSynthetic"
 import { pagedEditor, settleAll } from "./pagedFixtures"
 import { png } from "./presentationObjectsFixtures"
@@ -41,6 +44,11 @@ function shape(properties: string, style = "", text = ""): string {
 	)
 }
 
+// The run holding the drawing of `body` (anchor's).
+function anchorRun(body: string): string {
+	return body.slice(body.lastIndexOf("<w:r>"), body.lastIndexOf("</w:p>"))
+}
+
 function picture(blipEffects: string): string {
 	return anchor(
 		`<pic:pic><pic:nvPicPr><pic:cNvPr id="3" name="Bound"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="rIdImg">${blipEffects}</a:blip><a:stretch><a:fillRect/></a:stretch></pic:blipFill>` +
@@ -63,6 +71,10 @@ function spec(body: string): SyntheticDocx {
 	}
 }
 
+function never(): never {
+	throw new Error("not laid out")
+}
+
 // The bound drawing as its trigger checks read it, pressed in its middle.
 function pressed(editor: PagedEditor): DocxMacroDrawing | undefined {
 	for (let y = 0; y < 1100; y += 4)
@@ -82,6 +94,72 @@ async function bound(body: string): Promise<DocxMacroDrawing | undefined> {
 
 	return pressed(editor)
 }
+
+describe("a press on a bound drawing", () => {
+	it("is taken where a turned one is drawn", async () => {
+		const body = shape('<a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill>')
+		const { editor } = await pagedEditor(buildDocx(spec(`<w:p/><w:p/><w:p/><w:p/>${body}`)))
+		const press = (x: number, y: number): ObjectHit | undefined => editor.hitObject(0, x, y, 1, kind => kind === "macroDrawing")
+		const hit = (x: number, y: number): string | undefined => press(x, y)?.kind
+		const placed = placedObjects(editor.page(0) ?? never(), editor.layout.objects)[0]?.box ?? never()
+		const x = placed.x + placed.width / 2
+		const y = placed.y + placed.height / 2
+		const end = placed.width / 2 - 4
+
+		expect([hit(x - end, y), hit(x, y - end), hit(x, y + end)]).toEqual(["macroDrawing", undefined, undefined])
+
+		let pos = -1
+
+		editor.session.state.doc.descendants((node, at) => {
+			if (node.type.name === "drawing") pos = at
+		})
+		editor.dispatch(editor.session.state.tr.setSelection(NodeSelection.create(editor.session.state.doc, pos)))
+		expect(await editor.execute({ type: "drawing.rotate", by: 90 })).toBe(true)
+		await settleAll(editor)
+		expect([hit(x - end, y), hit(x, y - end), hit(x, y + end)]).toEqual([undefined, "macroDrawing", "macroDrawing"])
+		expect(press(x, y)?.box?.width).toBeCloseTo(placed.height, 3)
+		expect(press(x, y)?.box?.height).toBeCloseTo(placed.width, 3)
+	})
+
+	it("is not taken in the empty corners of a turned one's bounds, nor held back by another's", async () => {
+		// 151 x 76 px, turned by 45 degrees.
+		const fill = '<a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill>'
+		const turned = (body: string): string => body.replace("<a:xfrm>", '<a:xfrm rot="2700000">')
+		const at = async (body: string): Promise<(along: number, across: number) => string | undefined> => {
+			const { editor } = await pagedEditor(buildDocx(spec(`<w:p/><w:p/><w:p/><w:p/>${body}`)))
+
+			await settleAll(editor)
+
+			const placed = placedObjects(editor.page(0) ?? never(), editor.layout.objects)[0]?.box ?? never()
+
+			return (along, across) =>
+				editor.hitObject(
+					0,
+					placed.x + placed.width / 2 + (along - across) * Math.SQRT1_2,
+					placed.y + placed.height / 2 + (along + across) * Math.SQRT1_2,
+					1,
+					kind => kind === "macroDrawing"
+				)?.kind
+		}
+		const alone = await at(turned(shape(fill)))
+
+		expect([alone(-70, 0), alone(70, 0), alone(0, 30)]).toEqual(["macroDrawing", "macroDrawing", "macroDrawing"])
+		expect([alone(0, 50), alone(0, -50)]).toEqual([undefined, undefined])
+
+		// The same shape without a binding, turned, in front of the bound one, which is not turned.
+		const front = turned(anchorRun(shape(fill)))
+			.replace(/<a:hlinkClick [^>]*\/>/, "")
+			.replace('relativeHeight="2"', 'relativeHeight="3"')
+		const covered = await at(
+			shape(fill)
+				.replace(/<\/w:p>$/, `${front}</w:p>`)
+				.replaceAll("<wp:wrapTopAndBottom/>", "<wp:wrapNone/>")
+		)
+
+		expect(covered(0, 0)).toBeUndefined()
+		expect(covered(30, -48)).toBe("macroDrawing")
+	})
+})
 
 describe("a bound drawing's fill, outline and picture as drawn", () => {
 	it("takes alpha modulations, gradient stops and pattern colours as the painter does", async () => {

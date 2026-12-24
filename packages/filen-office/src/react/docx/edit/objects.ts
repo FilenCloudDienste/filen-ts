@@ -2,7 +2,7 @@ import { CROP_MAX_PAD, CROP_WHOLE, type DocxCrop } from "../../../core/docx/edit
 import type { DocxDrawingContext } from "../../../core/docx/edit/snapshot/drawing"
 import type { DocxEditorCommand } from "../../../core/docx/edit/index"
 import { EMU_PER_PX as EMU_PER_PAGE_PX } from "../../../core/docx/objects/edit"
-import { DRAWING_HANDLES, HANDLE_PLACES, type DrawingHandle, type PageBox } from "../../../core/docx/objects/hits"
+import { DRAWING_HANDLES, HANDLE_PLACES, flatBox, type DrawingHandle, type PageBox } from "../../../core/docx/objects/hits"
 
 // Moving and resizing a drawing with a pointer, headless: the selection frame's handles, the box a drag gives
 // (shown meanwhile as a CSS transform of the painted object, so nothing is laid out until the pointer is
@@ -18,8 +18,10 @@ export { EMU_PER_PAGE_PX }
 // The smallest a drag makes a drawing (page px).
 export const MIN_DRAWING_PX = 4
 
-// Where each handle of a box is (page px), for drawing the frame.
+// Where each handle of a box is (page px), for drawing the frame; none on a flat one.
 export function handlePoints(box: PageBox): { readonly handle: DrawingHandle; readonly x: number; readonly y: number }[] {
+	if (flatBox(box)) return []
+
 	return DRAWING_HANDLES.map(handle => {
 		const [fx, fy] = HANDLE_PLACES[handle]
 
@@ -96,7 +98,22 @@ export function resizeCommand(drawing: DocxDrawingContext, from: PageBox, to: Pa
 	const cx = Math.max(1, Math.round(width))
 	const cy = Math.max(1, Math.round(height))
 
-	return cx === drawing.cx && cy === drawing.cy ? undefined : { type: "drawing.resize", cx, cy }
+	if (cx === drawing.cx && cy === drawing.cy) return undefined
+
+	return {
+		type: "drawing.resize",
+		cx,
+		cy,
+		...keptEdges(drawing, from, to)
+	}
+}
+
+// A floating drawing whose box moved its left or top edge keeps the one opposite.
+function keptEdges(drawing: DocxDrawingContext, from: PageBox, to: PageBox): { readonly keepRight?: true; readonly keepBottom?: true } {
+	return {
+		...(drawing.anchored && to.x !== from.x ? { keepRight: true } : {}),
+		...(drawing.anchored && to.y !== from.y ? { keepBottom: true } : {})
+	}
 }
 
 // The move a drag of a floating drawing by (dx, dy) page px ends with: its offsets from what it is placed
@@ -354,6 +371,6 @@ export class CropDrag {
 			return undefined
 		if (crop.left + crop.right >= CROP_WHOLE || crop.top + crop.bottom >= CROP_WHOLE) return undefined
 
-		return { type: "drawing.crop", ...crop }
+		return { type: "drawing.crop", ...crop, ...keptEdges(this.drawing, this.from, this.frame) }
 	}
 }

@@ -1,5 +1,6 @@
 import type { Node } from "prosemirror-model"
 import { XLSX_CONTENT_TYPE } from "../../../xlsx/charts/rows"
+import { TurnInt, turnsOf } from "../../layout/turns"
 import { CHART_CONTENT_TYPE, newChartParts } from "../../objects/chart"
 import { canGroup, canUngroup, groupDrawings, selectedDrawingPositions, ungroupDrawing } from "../../objects/group"
 import { DIAGRAM_CONTENT_TYPES, namedDrawing, newDiagramParts } from "../../objects/smartart"
@@ -29,6 +30,7 @@ import {
 	type DrawingEdit,
 	type DrawingState
 } from "../../objects/edit"
+import { turnedBounds } from "../../objects/hits"
 import type { DocxEditContext } from "../context"
 import type { DocumentCommandContext, DocumentHandlers, FeatureHandlers } from "../registry"
 
@@ -112,6 +114,38 @@ function relaidDiagram(context: DocxEditContext, found: Selected, changes: Drawi
 	return parts === undefined ? undefined : { ...changes, ...parts }
 }
 
+// The offsets that leave the edges a resize or crop to `extent` keeps where they are drawn: a floating drawing is placed by its
+// extent before its turn (turnedBounds). None for one aligned along an axis, which stays aligned, or anchored in
+// sideways text, where offsets may not run along the page.
+function keptOffsets(
+	context: DocumentCommandContext,
+	{ pos, state }: Selected,
+	extent: { readonly cx: number; readonly cy: number },
+	right: boolean,
+	bottom: boolean
+): DrawingChanges {
+	const { posX, posY, rot } = state
+
+	if (!state.placeable || posX === undefined || posY === undefined) return {}
+
+	const line = context.editor.geometry.locate(context.session.state.doc.resolve(pos).start(), 1)
+	const page = line === undefined ? undefined : context.editor.page(line.page)
+
+	if (
+		line !== undefined &&
+		page !== undefined &&
+		(turnsOf(page.turnCount, page.turnInts, page.text.lineCount, TurnInt.LINE_FROM)?.[line.line] ?? -1) >= 0
+	)
+		return {}
+
+	const was = turnedBounds({ x: posX, y: posY, width: state.cx, height: state.cy }, rot)
+	const now = turnedBounds({ x: posX, y: posY, width: extent.cx, height: extent.cy }, rot)
+	const x = Math.round(posX + was.x - now.x + (right ? was.width - now.width : 0))
+	const y = Math.round(posY + was.y - now.y + (bottom ? was.height - now.height : 0))
+
+	return x === posX && y === posY ? {} : { posX: x, posY: y }
+}
+
 function apply(context: DocumentCommandContext, found: Selected, changes: DrawingChanges): boolean {
 	const session = context.session
 	const tr = changeDrawing(session.state, context.context, found.pos, found.node, changes)
@@ -142,11 +176,16 @@ const document: DocumentHandlers = {
 
 			const extent = resizedExtent(found.state, command.cx, command.cy, command.keepRatio === true)
 
-			if (!isNewDiagram(found.node)) return apply(context, found, extent)
+			const changes = {
+				...extent,
+				...keptOffsets(context, found, extent, command.keepRight === true, command.keepBottom === true)
+			}
+
+			if (!isNewDiagram(found.node)) return apply(context, found, changes)
 			if (extent.cx === found.state.cx && extent.cy === found.state.cy) return false
 
 			// A diagram's drawing is laid out for its size.
-			const relaid = relaidDiagram(context.context, found, extent)
+			const relaid = relaidDiagram(context.context, found, changes)
 
 			return relaid !== undefined && apply(context, found, relaid)
 		}
@@ -218,6 +257,7 @@ const document: DocumentHandlers = {
 				extent !== undefined &&
 				apply(context, found, {
 					...extent,
+					...keptOffsets(context, found, extent, command.keepRight === true, command.keepBottom === true),
 					cropLeft: crop.left,
 					cropTop: crop.top,
 					cropRight: crop.right,

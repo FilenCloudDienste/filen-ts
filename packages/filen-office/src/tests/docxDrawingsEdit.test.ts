@@ -4,7 +4,7 @@ import { NodeSelection, TextSelection, type EditorState } from "prosemirror-stat
 import { describe, expect, it } from "vitest"
 import { Item, type DrawingInfo } from "@filen/office/core/docx"
 import { docxSchema, type DocxEditorCommand } from "@filen/office/core/docx/edit"
-import type { PagedEditor } from "@filen/office/core/docx/paged"
+import { drawingPageBoxes, type PagedEditor } from "@filen/office/core/docx/paged"
 import { saveDocx } from "@filen/office/core/docx/write"
 import { parseXml } from "@filen/office/core/xml"
 import { changeDrawing, drawingState, mediaInUse, releaseUnusedMedia, settleMedia } from "../core/docx/objects/edit"
@@ -103,6 +103,11 @@ function inlinePicture(cx: number, cy: number, id = 1, rel = "rIdImg", descr?: s
 		"</pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"
 	)
 }
+
+const FLOATING =
+	'<wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="5" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1">' +
+	'<wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="column"><wp:posOffset>1905000</wp:posOffset></wp:positionH>' +
+	'<wp:positionV relativeFrom="paragraph"><wp:posOffset>1905000</wp:posOffset></wp:positionV>'
 
 function anchoredShape(cx: number, cy: number): string {
 	const choice =
@@ -1117,6 +1122,306 @@ describe("docx drawings on the pages", () => {
 		expect(editor.hitObject(caret.page, box.x + box.width / 2, box.y - 3, 2)?.part).toBe("handle:n")
 	})
 
+	it("hits, frames and resizes a turned floating shape by the bounds it is drawn in", async () => {
+		// 288 x 48 px.
+		const { editor } = await pagedEditor(docx(`<w:p>${anchoredShape(2743200, 457200)}</w:p>${p("After")}`))
+		const pos = drawingPos(editor.session.state.doc)
+		const flat = drawingPageBoxes(editor, [pos]).get(pos)
+
+		if (flat === undefined) throw new Error("not laid out")
+
+		const { page } = flat
+		const x = flat.box.x + 144
+		const y = flat.box.y + 24
+
+		expect(flat.box).toMatchObject({ width: 288, height: 48 })
+		select(editor)
+		expect(await run(editor, { type: "drawing.rotate", by: 180 })).toBe(true)
+		expect(drawingPageBoxes(editor, [pos]).get(pos)?.box).toEqual(flat.box)
+		expect(await run(editor, { type: "drawing.rotate", by: 90 })).toBe(true)
+
+		const box = drawingPageBoxes(editor, [pos]).get(pos)?.box
+
+		if (box === undefined) throw new Error("not laid out")
+
+		expect(box.x).toBeCloseTo(x - 24, 3)
+		expect(box.y).toBeCloseTo(y - 144, 3)
+		expect(box.width).toBeCloseTo(48, 3)
+		expect(box.height).toBeCloseTo(288, 3)
+
+		const drawing = editor.snapshot().context.drawing
+
+		if (drawing === null) throw new Error("not selected")
+
+		editor.dispatch(editor.session.state.tr.setSelection(TextSelection.atEnd(editor.session.state.doc)))
+		expect(editor.hitObject(page, x, y - 100)).toMatchObject({ kind: "drawing", pos, box })
+		expect(editor.hitObject(page, x, y + 100)).toMatchObject({ kind: "drawing", pos, box })
+		expect(editor.hitObject(page, x - 120, y)).toBeUndefined()
+
+		select(editor)
+		expect(editor.hitObject(page, box.x + box.width, y)?.part).toBe("handle:e")
+		expect(editor.hitObject(page, x + 144, y)).toBeUndefined()
+
+		const drag = new DrawingDrag(drawing, box, "e")
+
+		drag.move(48, 0)
+
+		const command = drag.end()
+
+		expect(command).toEqual({ type: "drawing.resize", cx: 2743200, cy: 914400 })
+		expect(await run(editor, command as DocxEditorCommand)).toBe(true)
+		expect(drawingPageBoxes(editor, [pos]).get(pos)?.box.width).toBeCloseTo(96, 3)
+	})
+
+	it("leaves a floating shape where a handle's drag shows it, however it is turned", async () => {
+		for (const degrees of [0, 30, 90, 180, 270])
+			for (const [handle, dx, dy] of [
+				["e", 48, 0],
+				["w", -48, 0],
+				["n", 0, -24],
+				["nw", -24, -12],
+				["se", 24, 12]
+			] as const) {
+				const shape = anchoredShape(2743200, 457200).replace("<a:xfrm>", `<a:xfrm rot="${String(degrees * 60000)}">`)
+				const { editor } = await pagedEditor(docx(`${p("Before")}<w:p>${shape}</w:p>${p("After")}`))
+				const pos = drawingPos(editor.session.state.doc)
+				const from = drawingPageBoxes(editor, [pos]).get(pos)?.box
+
+				select(editor)
+
+				const drawing = editor.snapshot().context.drawing
+
+				if (from === undefined || drawing === null) throw new Error("not laid out")
+
+				const drag = new DrawingDrag(drawing, from, handle)
+				const shown = drag.move(dx, dy)
+
+				expect(await run(editor, drag.end() as DocxEditorCommand)).toBe(true)
+
+				const box = drawingPageBoxes(editor, [pos]).get(pos)?.box
+
+				if (box === undefined) throw new Error("not laid out")
+
+				const [left, top] = [handle.includes("w") ? 1 : 0, handle.includes("n") ? 1 : 0]
+				const at = `${handle} at ${String(degrees)}`
+
+				// The edges opposite the handle stay. Off the quarter turns a side alone cannot always follow the pointer.
+				expect(box.x + left * box.width, at).toBeCloseTo(from.x + left * from.width, 2)
+				expect(box.y + top * box.height, at).toBeCloseTo(from.y + top * from.height, 2)
+
+				if (degrees % 90 === 0)
+					for (const key of ["x", "y", "width", "height"] as const) expect(box[key], `${at}: ${key}`).toBeCloseTo(shown[key], 2)
+
+				// One undo step for both.
+				expect(await run(editor, { type: "history.undo" })).toBe(true)
+				expect(drawingPageBoxes(editor, [pos]).get(pos)?.box).toEqual(from)
+			}
+	})
+
+	it("resizes and moves a shape placed by wp:simplePos from there, not from the offsets that do not count", async () => {
+		const shape = anchoredShape(2743200, 457200)
+			.replace('simplePos="0"', 'simplePos="1"')
+			.replace('<wp:simplePos x="0" y="0"/>', '<wp:simplePos x="2743200" y="3657600"/>')
+		const { editor, pkg, context } = await pagedEditor(docx(`${p("Before")}<w:p>${shape}</w:p>${p("After")}`))
+		const pos = drawingPos(editor.session.state.doc)
+		const boxOf = () => drawingPageBoxes(editor, [pos]).get(pos)?.box
+		const from = boxOf()
+
+		select(editor)
+
+		const drawing = editor.snapshot().context.drawing
+
+		if (from === undefined || drawing === null) throw new Error("not laid out")
+
+		expect(from).toMatchObject({ x: 288, y: 384 })
+		expect(drawing).toMatchObject({ x: 2743200, y: 3657600, relH: "page", relV: "page" })
+
+		for (const handle of ["nw", "se", undefined] as const) {
+			const drag = new DrawingDrag(drawing, from, handle)
+			const shown = drag.move(-24, -12)
+
+			expect(await run(editor, drag.end() as DocxEditorCommand)).toBe(true)
+			expect(boxOf()).toEqual(shown)
+			await sameLayout(editor, (await saved(editor, pkg, context)).bytes)
+			expect(await run(editor, { type: "history.undo" })).toBe(true)
+		}
+	})
+
+	it("keeps an aligned floating shape aligned when it is resized", async () => {
+		const shape = anchoredShape(2743200, 457200).replace("<wp:posOffset>12700</wp:posOffset>", "<wp:align>center</wp:align>")
+		const { editor } = await pagedEditor(docx(`<w:p>${shape}</w:p>${p("After")}`))
+
+		select(editor)
+		expect(await run(editor, { type: "drawing.resize", cx: 1905000, cy: 914400, keepRight: true, keepBottom: true })).toBe(true)
+		expect(editor.snapshot().context.drawing).toMatchObject({ cx: 1905000, cy: 914400, x: null, y: 25400 })
+	})
+
+	it("keeps the offsets of a floating shape anchored in sideways text when it is resized", async () => {
+		const { editor } = await pagedEditor(
+			docx(
+				`<w:p>${anchoredShape(2743200, 457200)}</w:p><w:p><w:pPr><w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:textDirection w:val="tbRl"/></w:sectPr></w:pPr></w:p>${p("After")}`
+			)
+		)
+
+		select(editor)
+		expect(await run(editor, { type: "drawing.resize", cx: 1905000, cy: 914400, keepRight: true, keepBottom: true })).toBe(true)
+		expect(editor.snapshot().context.drawing).toMatchObject({ cx: 1905000, cy: 914400, x: 12700, y: 25400 })
+	})
+
+	it("hits a floating drawing turned by any angle where it is drawn, not in the empty corners of its bounds", async () => {
+		const turned = async (shape: string, degrees: number, height: number) => {
+			const xfrm = `<a:xfrm rot="${String(degrees * 60000)}">`
+			const { editor } = await pagedEditor(docx(`<w:p>${shape.replace("<a:xfrm>", xfrm)}</w:p>${p("After")}`))
+			const pos = drawingPos(editor.session.state.doc)
+			const found = drawingPageBoxes(editor, [pos]).get(pos)
+
+			if (found === undefined) throw new Error("not laid out")
+
+			const { page, box } = found
+			const angle = (degrees * Math.PI) / 180
+			const [cos, sin] = [Math.cos(angle), Math.sin(angle)]
+
+			expect(box.width).toBeCloseTo(288 * cos + height * sin, 3)
+			expect(box.height).toBeCloseTo(288 * sin + height * cos, 3)
+
+			return {
+				pos,
+				box,
+				corner: () => editor.hitObject(page, box.x + 12, box.y + box.height - 12),
+				// The object `along` the drawing's own length and `across` it from its middle.
+				at: (along: number, across: number) =>
+					editor.hitObject(
+						page,
+						box.x + box.width / 2 + along * cos - across * sin,
+						box.y + box.height / 2 + along * sin + across * cos
+					)
+			}
+		}
+		const bar = await turned(anchoredShape(2743200, 457200), 45, 48)
+
+		for (const [along, across] of [
+			[-140, 0],
+			[140, 0],
+			[100, 20],
+			[0, -20]
+		] as const)
+			expect(bar.at(along, across)).toMatchObject({ kind: "drawing", pos: bar.pos, box: bar.box })
+
+		expect(bar.corner()).toBeUndefined()
+		expect(bar.at(100, 40)).toBeUndefined()
+		expect(bar.at(0, -40)).toBeUndefined()
+
+		const line = await turned(anchoredShape(2743200, 0), 30, 0)
+
+		expect(line.at(100, 3)).toMatchObject({ kind: "drawing", pos: line.pos, box: line.box })
+		expect(line.at(-100, -3)?.pos).toBe(line.pos)
+		expect(line.at(100, 20)).toBeUndefined()
+		expect(line.corner()).toBeUndefined()
+
+		// A text box is grabbed along the edges it is drawn with, and entered inside them.
+		const boxed = await turned(
+			anchoredShape(2743200, 1371600).replace(
+				"<wps:bodyPr/>",
+				`<wps:txbx><w:txbxContent>${p("Inside")}</w:txbxContent></wps:txbx><wps:bodyPr/>`
+			),
+			10,
+			144
+		)
+
+		for (const [along, across] of [
+			[-100, -68],
+			[0, -68],
+			[100, -68],
+			[0, 68],
+			[-140, 0],
+			[140, 0]
+		] as const)
+			expect(boxed.at(along, across)).toMatchObject({ kind: "drawing", pos: boxed.pos, box: boxed.box })
+
+		expect(boxed.at(0, 0)).toBeUndefined()
+		expect(boxed.at(100, -50)).toBeUndefined()
+		expect(boxed.at(0, -76)).toBeUndefined()
+	})
+
+	it("hits a flat line within a few px on screen, and drags it as a whole", async () => {
+		for (const across of [true, false]) {
+			const shape = across ? anchoredShape(2743200, 0) : anchoredShape(0, 2743200)
+			const { editor } = await pagedEditor(docx(`<w:p>${shape}</w:p>${p("After")}`))
+			const pos = drawingPos(editor.session.state.doc)
+			const found = drawingPageBoxes(editor, [pos]).get(pos)
+
+			if (found === undefined) throw new Error("not laid out")
+
+			const { page, box } = found
+			// The object `along` the line's length from its start, `off` it.
+			const at = (along: number, off: number, zoom = 1): ReturnType<PagedEditor["hitObject"]> =>
+				editor.hitObject(page, box.x + (across ? along : off), box.y + (across ? off : along), zoom)
+
+			expect(box).toMatchObject(across ? { width: 288, height: 0 } : { width: 0, height: 288 })
+
+			for (const off of [-3, 3]) expect(at(80, off)).toMatchObject({ kind: "drawing", pos, box })
+
+			for (const off of [-20, 20]) expect(at(80, off)).toBeUndefined()
+
+			expect(at(80, 3, 4)).toBeUndefined()
+			expect(at(-3, 0)).toBeUndefined()
+
+			// Selected, it has no handles: its middle and ends move it.
+			select(editor)
+
+			const drawing = editor.snapshot().context.drawing
+
+			if (drawing === null) throw new Error("not selected")
+
+			for (const along of [1, 144, 287]) {
+				const hit = at(along, 2)
+
+				expect(hit).toMatchObject({ kind: "drawing", pos })
+				expect(hit?.part).toBeUndefined()
+			}
+
+			expect(handlePoints(box)).toEqual([])
+
+			const drag = new DrawingDrag(drawing, box, undefined)
+
+			drag.move(0, 48)
+			expect(drag.end()).toEqual({ type: "drawing.position", x: 12700, y: 25400 + 457200 })
+		}
+	})
+
+	it("does not hit a floating drawing without an extent", async () => {
+		const { editor } = await pagedEditor(docx(`<w:p>${anchoredShape(0, 0)}</w:p>${p("After")}`))
+		const pos = drawingPos(editor.session.state.doc)
+		const found = drawingPageBoxes(editor, [pos]).get(pos)
+
+		if (found === undefined) throw new Error("not laid out")
+
+		const { page, box } = found
+
+		expect(box).toMatchObject({ width: 0, height: 0 })
+
+		for (const off of [0, 3]) expect(editor.hitObject(page, box.x + off, box.y + off)).toBeUndefined()
+	})
+
+	it("hits the drawing a point is in before a thin one beside it in the same layer", async () => {
+		// A line 3 px below a shape 48 px high, in front of it.
+		const line = anchoredShape(2743200, 0)
+			.replace('relativeHeight="251659264"', 'relativeHeight="251659265"')
+			.replace("<wp:posOffset>25400<", `<wp:posOffset>${String(25400 + 51 * 9525)}<`)
+			.replace('id="7"', 'id="8"')
+		const { editor } = await pagedEditor(docx(`<w:p>${anchoredShape(2743200, 457200)}${line}</w:p>${p("After")}`))
+		const doc = editor.session.state.doc
+		const [first, second] = [drawingPos(doc, 0), drawingPos(doc, 1)]
+		const found = drawingPageBoxes(editor, [first]).get(first)
+
+		if (found === undefined) throw new Error("not laid out")
+
+		const { page, box } = found
+
+		expect(editor.hitObject(page, box.x + 80, box.y + 47)?.pos).toBe(first)
+		expect(editor.hitObject(page, box.x + 80, box.y + 49)?.pos).toBe(second)
+	})
+
 	it("works out a drag's box and the one command it ends with", () => {
 		const box = { x: 10, y: 20, width: 100, height: 50 }
 
@@ -1233,6 +1538,41 @@ describe("docx drawing state", () => {
 })
 
 describe("docx picture crop", () => {
+	it("leaves a floating picture where a crop handle's drag shows it, turned or not", async () => {
+		for (const degrees of [0, 90, 180])
+			for (const [handle, dx, dy] of [
+				["w", 24, 0],
+				["e", -24, 0],
+				["n", 0, 24],
+				["se", -24, -12]
+			] as const) {
+				const picture = inlinePicture(2743200, 1371600)
+					.replace(/<wp:inline[^>]*>/, FLOATING)
+					.replace("</wp:inline>", "</wp:anchor>")
+					.replace(/(<wp:docPr )/, "<wp:wrapNone/>$1")
+					.replace("<a:xfrm>", `<a:xfrm rot="${String(degrees * 60000)}">`)
+				const { editor } = await pagedEditor(docx(`${p("Before")}<w:p>${picture}</w:p>${p("After")}`))
+				const pos = drawingPos(editor.session.state.doc)
+				const from = drawingPageBoxes(editor, [pos]).get(pos)?.box
+
+				select(editor)
+
+				const drawing = editor.snapshot().context.drawing
+
+				if (from === undefined || drawing === null) throw new Error("not laid out")
+
+				const drag = new CropDrag(drawing, from, handle)
+				const shown = drag.move(dx, dy)
+
+				expect(await run(editor, drag.end() as DocxEditorCommand)).toBe(true)
+
+				const box = drawingPageBoxes(editor, [pos]).get(pos)?.box
+
+				for (const key of ["x", "y", "width", "height"] as const)
+					expect(box?.[key], `${handle} at ${String(degrees)}: ${key}`).toBeCloseTo(shown[key], 1)
+			}
+	})
+
 	it("crops as Word does: a:srcRect after the blip, the extent the part shown at the same scale, back to the source exactly", async () => {
 		const { editor, pkg, context } = await pagedEditor(INLINE)
 

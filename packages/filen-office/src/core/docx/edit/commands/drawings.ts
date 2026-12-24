@@ -75,8 +75,15 @@ export type DrawingCommand =
 	// `fallback`: the PNG Word shows where it cannot draw an SVG picture (required with one); `altText`: its
 	// description.
 	| { readonly type: "image.insert"; readonly media: number; readonly fallback?: number; readonly altText?: string }
-	// EMUs.
-	| { readonly type: "drawing.resize"; readonly cx: number; readonly cy: number; readonly keepRatio?: boolean }
+	// EMUs. A floating drawing's left and top edges stay where they are, or its right and bottom ones when asked.
+	| {
+			readonly type: "drawing.resize"
+			readonly cx: number
+			readonly cy: number
+			readonly keepRatio?: boolean
+			readonly keepRight?: boolean
+			readonly keepBottom?: boolean
+	  }
 	| {
 			readonly type: "drawing.position"
 			readonly x: number
@@ -88,8 +95,9 @@ export type DrawingCommand =
 	| { readonly type: "drawing.altText"; readonly text: string }
 	// Clockwise, in quarter turns.
 	| { readonly type: "drawing.rotate"; readonly by: 90 | 180 | 270 }
-	// A picture cropped to `crop` (all zero: uncropped), its scale kept: the visible part grows or shrinks.
-	| ({ readonly type: "drawing.crop" } & DocxCrop)
+	// A picture cropped to `crop` (all zero: uncropped), its scale kept: the visible part grows or shrinks, a floating
+	// one's towards or from the edges drawing.resize keeps.
+	| ({ readonly type: "drawing.crop"; readonly keepRight?: boolean; readonly keepBottom?: boolean } & DocxCrop)
 	| { readonly type: "drawing.delete" }
 	// A shape from the gallery, floating in front of the text where the caret is.
 	| { readonly type: "shape.insert"; readonly preset: DocxShapePreset }
@@ -285,10 +293,19 @@ export const parseDrawingCommand: DocxCommandParser<DrawingCommand> = (type, val
 			const cx = intArg(value, "cx", 1, MAX_EMU)
 			const cy = intArg(value, "cy", 1, MAX_EMU)
 			const keepRatio = optional(value, "keepRatio", boolArg)
+			const keepRight = optional(value, "keepRight", boolArg)
+			const keepBottom = optional(value, "keepBottom", boolArg)
 
-			if (cx === undefined || cy === undefined || !keepRatio.ok) return undefined
+			if (cx === undefined || cy === undefined || !keepRatio.ok || !keepRight.ok || !keepBottom.ok) return undefined
 
-			return { type, cx, cy, ...(keepRatio.value === undefined ? {} : { keepRatio: keepRatio.value }) }
+			return {
+				type,
+				cx,
+				cy,
+				...(keepRatio.value === undefined ? {} : { keepRatio: keepRatio.value }),
+				...(keepRight.value === undefined ? {} : { keepRight: keepRight.value }),
+				...(keepBottom.value === undefined ? {} : { keepBottom: keepBottom.value })
+			}
 		}
 		case "drawing.position": {
 			const x = intArg(value, "x", -MAX_EMU, MAX_EMU)
@@ -324,12 +341,21 @@ export const parseDrawingCommand: DocxCommandParser<DrawingCommand> = (type, val
 		case "drawing.crop": {
 			const sides = ["left", "top", "right", "bottom"].map(key => intArg(value, key, -CROP_MAX_PAD, CROP_WHOLE - 1))
 			const [left, top, right, bottom] = sides
+			const keepRight = optional(value, "keepRight", boolArg)
+			const keepBottom = optional(value, "keepBottom", boolArg)
 
 			if (left === undefined || top === undefined || right === undefined || bottom === undefined) return undefined
 
 			const crop = { left, top, right, bottom }
 
-			return sensibleCrop(crop) ? { type, ...crop } : undefined
+			if (!sensibleCrop(crop) || !keepRight.ok || !keepBottom.ok) return undefined
+
+			return {
+				type,
+				...crop,
+				...(keepRight.value === undefined ? {} : { keepRight: keepRight.value }),
+				...(keepBottom.value === undefined ? {} : { keepBottom: keepBottom.value })
+			}
 		}
 		case "drawing.delete":
 		case "drawing.group":

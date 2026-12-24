@@ -20,7 +20,6 @@ import type { DrawingInfo } from "../model/drawings"
 import type { PagedEditor } from "../paged/editor"
 import type { CaretBox } from "../paged/geometry"
 import { hiddenTypes } from "../paged/queries"
-import type { StoryEdits } from "../paged/edits"
 import type { ObjectHit, ObjectHitProvider } from "../paged/objects"
 import { drawingTheme, type DrawingTheme } from "../../drawingml/color"
 import { DrawingList, rgbaAlpha, rgbaHex } from "../../drawingml/displayList"
@@ -31,7 +30,19 @@ import { D, EMU_PER_PX, drawingReader } from "../../drawingml/reader"
 import { propertiesOf } from "../../drawingml/shape"
 import { DEFAULT_COLOR_SCHEME_MAPPING, OFFICE_THEME } from "../theme/index"
 import { drawingState, graphicTop, graphicTransform, memberDrawing, pictureFill, shapeProperties, sourceDrawing } from "./edit"
-import { onText, placedObjects, positionIn, type PageBox, type Placed } from "./hits"
+import {
+	floatTurn,
+	mayReach,
+	onText,
+	placedDrawing,
+	placedObjects,
+	positionIn,
+	turnedBack,
+	turnedBounds,
+	type PageBox,
+	type Placed,
+	type PlacedDrawing
+} from "./hits"
 
 // Drawings that carry a click binding to a LibreOffice Basic procedure of the document (an OpenDocument text's shape or
 // push button: the translation writes the binding as wp:docPr's a:hlinkClick action), for a view that offers them as
@@ -557,50 +568,46 @@ export function docxMacroDrawing(editor: PagedEditor, hit: ObjectHit, minAlpha: 
 	}
 }
 
-// The front drawing under a page point when it carries a binding: inside its box (its text box's text too), a drawing
-// behind the text only where no line of text is.
+// The front drawing under a page point when it carries a binding: where it is drawn (its text box's text too), a
+// drawing behind the text only where no line of text is.
 function macroDrawingHit(editor: PagedEditor, pageIndex: number, x: number, y: number): ObjectHit | undefined {
 	const page = editor.page(pageIndex)
 
 	if (page === undefined) return undefined
 
 	const objects = editor.layout.objects
-	const parts = editor.edits.model.parts
-	const stories: readonly StoryEdits[] = editor.story === editor.body.edits ? [editor.story] : [editor.story, editor.body.edits]
 	const placed = placedObjects(page, objects)
-	let front: { placed: Placed; order: number } | undefined
+	let front: { placed: Placed; order: number; turn: number; found: PlacedDrawing | undefined } | undefined
 
 	for (let o = 0; o < placed.length; o++) {
 		const entry = placed[o] as Placed
 		const { id, layer, box } = entry
 
 		if (objects.kinds[id] !== ObjectKind.DRAWING && objects.kinds[id] !== ObjectKind.VML) continue
-		if (x < box.x || x > box.x + box.width || y < box.y || y > box.y + box.height) continue
+		if (!mayReach(objects, id, box, x, y, 0)) continue
+
+		const found = placedDrawing(editor, id)
+		const turn = found === undefined ? 0 : floatTurn(objects, id, drawingState(editor.session.context, found.node))
+		const [ownX, ownY] = turnedBack(box, turn, x, y)
+
+		if (ownX < box.x || ownX > box.x + box.width || ownY < box.y || ownY > box.y + box.height) continue
 		if (layer === Layer.BEHIND && onText(page, x, y)) continue
 		if (front === undefined || layer > front.placed.layer || (layer === front.placed.layer && o > front.order))
-			front = { placed: entry, order: o }
+			front = { placed: entry, order: o, turn, found }
 	}
 
 	if (front === undefined || objects.kinds[front.placed.id] !== ObjectKind.DRAWING) return undefined
 
-	const part = parts[objects.parts[front.placed.id] ?? -1]
-	const item = objects.items[front.placed.id] ?? -1
+	const found = front.found
 
-	if (part === undefined || item < 0) return undefined
+	if (found === undefined) return undefined
 
-	for (const story of stories) {
-		const pos = positionIn(story, part, item)
+	// A group's members are found by its box as placed (memberAt).
+	const box = front.placed.box
+	const hit: ObjectHit = { kind: "macroDrawing", story: found.story.story.story.index, pos: found.pos, box }
+	const pressed: ObjectHit = { ...(groupPress(editor, hit, x, y) ?? hit), box: turnedBounds(box, front.turn) }
 
-		if (pos === undefined) continue
-
-		const box = front.placed.box
-		const hit: ObjectHit = { kind: "macroDrawing", story: story.story.story.index, pos, box }
-		const pressed = groupPress(editor, hit, x, y) ?? hit
-
-		return boundDrawing(editor, pressed) === undefined ? undefined : pressed
-	}
-
-	return undefined
+	return boundDrawing(editor, pressed) === undefined ? undefined : pressed
 }
 
 // Asked only when a view takes macro presses (macros enabled for the document).
