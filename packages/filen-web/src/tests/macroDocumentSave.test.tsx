@@ -118,6 +118,9 @@ const adapter = {
 		autosavePaused = false
 	},
 	setChromeInert: () => undefined,
+	focusDocument: () => {
+		screen.getByTestId("document").focus()
+	},
 	beginGroup: () => undefined,
 	endGroup: () => Promise.resolve(end),
 	save: () => Promise.resolve(),
@@ -134,6 +137,11 @@ function Harness({ fileUuid }: { fileUuid: string }) {
 			{macros.banner}
 			{macros.dialogs}
 			{macros.layer()}
+			<div
+				data-testid="document"
+				tabIndex={-1}
+			/>
+			<input aria-label="Cell entry" />
 		</div>
 	)
 }
@@ -616,5 +624,94 @@ describe("a run that changed nothing", () => {
 		await opened(false)
 		await runMacro()
 		expect(shown()).toEqual({ text: preview.previewOfficeMacroOutcomeFinished, description: undefined, duration: undefined })
+	})
+})
+
+describe("what a run printed", () => {
+	const PRINTED: MacroRunResult = { ...DONE, output: "A1: 42\n" }
+
+	beforeEach(() => {
+		mocks.run.mockResolvedValue({ result: PRINTED, bridge: { calls: 0 }, hostMs: 0 })
+	})
+
+	const panel = () => screen.queryByRole("region", { name: preview.previewOfficeMacroOutputLabel })
+
+	it("is offered after a run that changed nothing until it is closed, with nothing held up", async () => {
+		end = "unchanged"
+		await opened(false)
+		await runMacro()
+
+		expect(mocks.toast).toHaveBeenCalledTimes(1)
+		expect(autosavePaused).toBe(false)
+		expect(panel()).toBeTruthy()
+		expect(screen.queryByText("A1: 42")).toBeNull()
+		fireEvent.click(button(preview.previewOfficeMacroShowOutput))
+		expect(screen.getByText("A1: 42")).toBeTruthy()
+
+		// The next run starts, and leaves its own.
+		await runMacro()
+		expect(mocks.run).toHaveBeenCalledTimes(2)
+		expect(screen.queryByText("A1: 42")).toBeNull()
+		fireEvent.click(button("Close"))
+		expect(panel()).toBeNull()
+	})
+
+	it("leaves focus where it is when a press closes it, and gives the document the focus it held", async () => {
+		end = "unchanged"
+		await opened(false)
+		await runMacro()
+
+		const entry = screen.getByRole("textbox", { name: "Cell entry" })
+
+		// The user types on while the panel stays up.
+		entry.focus()
+		fireEvent.click(button(preview.previewOfficeMacroShowOutput))
+		fireEvent.click(button("Close"))
+		expect(panel()).toBeNull()
+		expect(document.activeElement).toBe(entry)
+
+		await runMacro()
+		button("Close").focus()
+		fireEvent.click(button("Close"))
+		expect(panel()).toBeNull()
+		expect(document.activeElement).toBe(screen.getByTestId("document"))
+
+		// A press on the panel's text left focus on the page itself.
+		await runMacro()
+		act(() => {
+			;(document.activeElement as HTMLElement).blur()
+		})
+		fireEvent.click(button("Close"))
+		expect(document.activeElement).toBe(screen.getByTestId("document"))
+	})
+
+	it("goes when macros are disabled", async () => {
+		end = "unchanged"
+		await opened(false)
+		await runMacro()
+		expect(panel()).toBeTruthy()
+		fireEvent.click(button(preview.previewOfficeMacroDisable))
+		await settle()
+		expect(panel()).toBeNull()
+	})
+
+	it("is offered in the prompt of a run that changed the document", async () => {
+		await opened(false)
+		await runMacro()
+
+		const prompt = screen.getByRole("region", { name: preview.previewOfficeMacroFinishedLabel })
+
+		expect(panel()).toBeNull()
+		fireEvent.click(button(preview.previewOfficeMacroShowOutput))
+		expect(prompt.contains(screen.getByText("A1: 42"))).toBe(true)
+	})
+
+	it("leaves no panel when nothing was printed", async () => {
+		mocks.run.mockResolvedValue({ result: DONE, bridge: { calls: 0 }, hostMs: 0 })
+		end = "unchanged"
+		await opened(false)
+		await runMacro()
+		expect(mocks.toast).toHaveBeenCalledTimes(1)
+		expect(panel()).toBeNull()
 	})
 })

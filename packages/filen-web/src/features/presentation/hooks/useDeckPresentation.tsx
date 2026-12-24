@@ -21,6 +21,7 @@ import { isSafeAbsoluteHref } from "@/lib/safeUrl"
 import { fullscreenSupported } from "@/lib/media/fullscreen"
 import { MENU_ESCAPE_MS } from "@/lib/media/menuEscape"
 import { log } from "@/lib/log"
+import { useLatestRef } from "@/lib/useLatestRef"
 import { SetUpShowHost } from "@/features/presentation/components/slideshow/setUpHost"
 import { CustomShowsHost } from "@/features/presentation/components/slideshow/customShowsHost"
 import { openNarration, useRehearsal } from "@/features/presentation/components/slideshow/rehearsal"
@@ -125,7 +126,9 @@ export interface DeckPresentation {
 // The deck's links, jumps and slide show around the slide at `index`; `go` shows another slide (a negative index
 // goes nowhere), `focusSlide` puts focus back on the slide when the show ends; `editable`: ink drawn in the show may
 // be kept. `macro`: a click action that names a macro, where the host runs macros (in the editor and its show); false:
-// the host did not take it (macros are not enabled), and it is a refused action; `macroLayer`: what a macro run shows over the show while one runs (its overlay and prompt).
+// the host did not take it (macros are not enabled), and it is a refused action; `macroLayer`: what a macro
+// run shows over the show while one runs (its overlay and prompt); `macroEscape`: an Escape that left full screen, true
+// when a macro run or its confirm took it.
 export function useDeckPresentation({
 	store,
 	deck,
@@ -134,7 +137,8 @@ export function useDeckPresentation({
 	focusSlide,
 	editable = false,
 	macro,
-	macroLayer
+	macroLayer,
+	macroEscape
 }: {
 	store: PresentationStore
 	deck: PresentationDocument
@@ -144,6 +148,7 @@ export function useDeckPresentation({
 	editable?: boolean
 	macro?: (request: PresentationMacroRequest) => Promise<boolean>
 	macroLayer?: ReactNode
+	macroEscape?: () => boolean
 }): DeckPresentation {
 	const { t } = useTranslation("preview")
 	const linkGate = useTrustedLinkGate()
@@ -153,6 +158,8 @@ export function useDeckPresentation({
 	useEffect(() => {
 		gate.current = linkGate
 	})
+
+	const takeMacroEscape = useLatestRef(macroEscape)
 	// Where the running show started (`from` undefined: its first slide; undefined: none runs); `browse`: browsed by an
 	// individual, in this window with its status bar (full screen only when asked from its menu).
 	const [showing, setShowing] = useState<{ readonly from: ShowFrom | undefined; readonly browse: boolean } | undefined>(undefined)
@@ -457,8 +464,9 @@ export function useDeckPresentation({
 	}, [running, focusSlide])
 
 	// Escape in full screen is the browser's (Firefox and Safari never pass it on): leaving the full screen the show
-	// entered ends the show too, unless a link confirmation or the show menu was open over it: that Escape closes the
-	// confirmation or the menu and the show goes on (the next Escape is the stage's).
+	// entered ends the show too, unless a link confirmation, a macro run or its confirm, or the show menu was open over it:
+	// that Escape closes the confirmation, the macro's message or the menu and the show goes on (the next Escape is the
+	// stage's).
 	useEffect(() => {
 		const onChange = (): void => {
 			setFullscreenActive(document.fullscreenElement !== null)
@@ -473,6 +481,7 @@ export function useDeckPresentation({
 
 			// A browsed show goes back to its window.
 			if (gate.current.pending) gate.current.cancel()
+			else if (takeMacroEscape.current?.() === true) return
 			else if (!browsing.current && !menu.open && performance.now() - menu.escapedAt >= MENU_ESCAPE_MS) {
 				setShowing(undefined)
 				finishRehearsal.current()
@@ -484,7 +493,7 @@ export function useDeckPresentation({
 		return () => {
 			document.removeEventListener("fullscreenchange", onChange)
 		}
-	}, [])
+	}, [takeMacroEscape])
 
 	const onKey = (event: DeckKeyEvent): boolean => {
 		if (showing !== undefined) {
@@ -535,6 +544,7 @@ export function useDeckPresentation({
 						ref={coverUnderShow}
 						data-preview-surface
 						data-macro-run-host
+						inert={presenter.covering}
 						className="fixed inset-0 z-50 bg-black"
 						onClickCapture={presenter.stageProps.onClickCapture}
 					>

@@ -1174,3 +1174,154 @@ describe("MacroRunController: the log line", () => {
 		}
 	})
 })
+
+describe("MacroRunController: what a run printed", () => {
+	const PRINTED = { output: "row 1\n", outputTruncated: true }
+
+	async function runThatPrinted(groupEnd: MacroGroupEnd) {
+		const made = setup()
+
+		made.fake.groupEnd = groupEnd
+		made.controller.runFromList(FILL)
+		made.sandbox.end(PRINTED)
+		await flush()
+
+		return made
+	}
+
+	it.each(["unchanged", "tooLarge"] as const)("is held for a run that ended %s, with nothing else held up", async groupEnd => {
+		const { events, controller } = await runThatPrinted(groupEnd)
+
+		expect(controller.getPrinted()).toEqual(PRINTED)
+		expect(controller.getSnapshot().phase).toBe("idle")
+		expect(controller.awaitingAnswer).toBe(false)
+		expect(controller.blockedReason()).toBeUndefined()
+		expect(events.at(-1)).toBe("autosave.resume")
+	})
+
+	it("is not held where nothing was printed, nor for a run whose prompt shows it", async () => {
+		const { fake, sandbox, controller } = setup()
+
+		fake.groupEnd = "unchanged"
+		controller.runFromList(FILL)
+		sandbox.end()
+		await flush()
+		expect(controller.getPrinted()).toBeNull()
+
+		const prompted = await runThatPrinted("changed")
+
+		expect(prompted.controller.getPrinted()).toBeNull()
+		expect(prompted.controller.getSnapshot()).toMatchObject({ phase: "prompt", result: PRINTED })
+	})
+
+	it("goes when it is dismissed, moving no focus itself", async () => {
+		const { fake, controller } = await runThatPrinted("unchanged")
+		const heard = vi.fn()
+
+		controller.subscribe(heard)
+		controller.dismissPrinted()
+		expect(controller.getPrinted()).toBeNull()
+		expect(heard).toHaveBeenCalledTimes(1)
+		expect(fake.focused).toBe(0)
+	})
+
+	it("goes with the next run, with disabling macros and with the document", async () => {
+		const next = await runThatPrinted("unchanged")
+
+		next.controller.runFromList(FILL)
+		expect(next.controller.getPrinted()).toBeNull()
+
+		const disabled = await runThatPrinted("unchanged")
+
+		disabled.controller.setEnabled(false)
+		expect(disabled.controller.getPrinted()).toBeNull()
+
+		const closed = await runThatPrinted("unchanged")
+
+		closed.controller.dispose()
+		expect(closed.controller.getPrinted()).toBeNull()
+	})
+
+	it("is not held for a run that disabling macros ended", async () => {
+		const { fake, sandbox, controller } = setup()
+
+		fake.groupEnd = "unchanged"
+		controller.runFromList(FILL)
+		controller.setEnabled(false)
+		sandbox.end(PRINTED)
+		await flush()
+		expect(controller.getPrinted()).toBeNull()
+	})
+})
+
+describe("MacroRunController: an Escape the browser took", () => {
+	const msgbox = (buttons: number) => ({ op: "dialog.msgbox", prompt: "Go on?", buttons })
+
+	async function running(call?: unknown) {
+		const made = setup()
+
+		made.controller.runFromList(FILL)
+
+		const reply = call === undefined ? undefined : made.sandbox.serve(call)
+
+		await flush()
+
+		return { ...made, reply }
+	}
+
+	it("is nobody's while no macro runs, nor over the post-run prompt", async () => {
+		const { sandbox, controller } = await running()
+
+		sandbox.end()
+		await flush()
+		expect(controller.getSnapshot().phase).toBe("prompt")
+		expect(controller.escape()).toBe(false)
+		await controller.keep()
+		expect(controller.escape()).toBe(false)
+	})
+
+	it("cancels the first trigger's confirm", async () => {
+		const { controller } = setup()
+
+		await controller.trigger({ procedure: "Fill" }, VISIBLE)
+		expect(controller.getSnapshot().phase).toBe("confirm")
+		expect(controller.escape()).toBe(true)
+		expect(controller.getSnapshot().phase).toBe("idle")
+	})
+
+	it("cancels an InputBox and answers a MsgBox as the key does", async () => {
+		const input = await running({ op: "dialog.inputbox", prompt: "Name?" })
+
+		expect(input.controller.escape()).toBe(true)
+		expect(await input.reply).toEqual({ outcome: "ok", result: { value: undefined } })
+
+		const ok = await running(msgbox(0))
+
+		expect(ok.controller.escape()).toBe(true)
+		expect(await ok.reply).toEqual({ outcome: "ok", result: { button: 1 } })
+	})
+
+	it("leaves a Yes/No message open, and a run without a message going", async () => {
+		const yesNo = await running(msgbox(4))
+
+		expect(yesNo.controller.escape()).toBe(true)
+		expect(yesNo.controller.getSnapshot()).toMatchObject({ phase: "running", stopping: false, dialog: { request: { buttons: 4 } } })
+
+		const quiet = await running()
+
+		expect(quiet.controller.escape()).toBe(true)
+		expect(quiet.sandbox.stops).toEqual([])
+	})
+
+	it("is answered once where the page got the key too", async () => {
+		const { sandbox, controller } = await running(msgbox(0))
+
+		controller.noteEscape()
+		controller.answerDialog({ button: 1 })
+		await flush()
+		void sandbox.serve(msgbox(0))
+		await flush()
+		expect(controller.escape()).toBe(true)
+		expect(controller.getSnapshot()).toMatchObject({ phase: "running", dialog: { id: 2 } })
+	})
+})

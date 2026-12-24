@@ -15,7 +15,7 @@ import { MacroBanner } from "@/features/office/macros/macroBanner"
 import { MacroCodeViewer } from "@/features/office/macros/macroCodeViewer"
 import { MacroConsentDialog } from "@/features/office/macros/macroConsentDialog"
 import { MacroRunningOverlay } from "@/features/office/macros/macroRunOverlay"
-import { MacroRunOutcome, MacroRunPrompt } from "@/features/office/macros/macroRunPrompt"
+import { MacroOutputPanel, MacroRunOutcome, MacroRunPrompt } from "@/features/office/macros/macroRunPrompt"
 import { macroBannerModel, macroRefusalSummary, type MacroBannerConsent } from "@/features/office/macros/macroUi.logic"
 import {
 	followMacroConsent,
@@ -81,11 +81,15 @@ export interface MacroDocument {
 	trigger(reference: MacroTriggerReference, shape: MacroTriggerShape, caller?: string): Promise<MacroStartOutcome>
 	// A trigger that names no procedure of this file (a macro of another file or project).
 	notInFile(): void
+	// An Escape that left full screen instead of reaching the page: true when it was a run's or its confirm's, and closed
+	// what the key would have.
+	readonly escape: () => boolean
 	readonly banner: ReactNode
 	// The dialogs (they portal to the page).
 	readonly dialogs: ReactNode
-	// The run overlay while a macro runs (it covers its siblings) and the post-run prompt.
-	layer(classes?: { readonly overlay?: string; readonly prompt?: string }): ReactNode
+	// The run overlay while a macro runs (it covers its siblings), the post-run prompt, and what a run without a prompt
+	// printed. `keepFocus`: reading that never takes focus from the document (a slide show).
+	layer(options?: { readonly overlay?: string; readonly prompt?: string; readonly keepFocus?: boolean }): ReactNode
 }
 
 interface Opened {
@@ -104,6 +108,7 @@ const NO_MODULES: readonly MacroModule[] = Object.freeze([])
 const NO_EVENTS: readonly MacroEventBinding[] = Object.freeze([])
 
 const noSubscribe = (): (() => void) => () => undefined
+const nothingPrinted = (): null => null
 
 export const MACRO_REREAD_FAILED_MESSAGE: PreviewKey = "previewOfficeMacroRereadFailed"
 
@@ -457,7 +462,21 @@ export function useMacroDocument(options: MacroDocumentOptions): MacroDocument {
 	)
 	const controller = opened?.controller
 	const state = useSyncExternalStore(controller?.subscribe ?? noSubscribe, controller?.getSnapshot ?? (() => IDLE))
+	const printed = useSyncExternalStore(controller?.subscribe ?? noSubscribe, controller?.getPrinted ?? nothingPrinted)
 	const enabled = consentState !== "off" && controller !== undefined
+	const confirming = state.phase === "confirm"
+
+	// A cancelled confirm gives focus back to the document: its own Cancel had the focus before the dialog could note what
+	// did. After the dialog's own return, and nothing once a run started (its overlay keeps focus).
+	useEffect(() => {
+		if (!confirming || controller === undefined) {
+			return undefined
+		}
+
+		return () => {
+			queueMicrotask(controller.focusDocument)
+		}
+	}, [confirming, controller])
 	const fileName = options.fileName
 
 	// The consent dialog, after the project is read again when a save moved the file; the refused code it names is
@@ -654,7 +673,11 @@ export function useMacroDocument(options: MacroDocumentOptions): MacroDocument {
 						onRun={() => {
 							controller.confirmRun()
 						}}
-						onCancel={() => {
+						onCancel={escaped => {
+							if (escaped) {
+								controller.noteEscape()
+							}
+
 							controller.cancelConfirm()
 						}}
 					/>
@@ -674,9 +697,10 @@ export function useMacroDocument(options: MacroDocumentOptions): MacroDocument {
 		notInFile: () => {
 			toast.error(t(MACRO_TRIGGER_MESSAGES.notInFile))
 		},
+		escape: () => controller?.escape() === true,
 		banner,
 		dialogs,
-		layer: classes => {
+		layer: layerOptions => {
 			if (controller === undefined) {
 				return null
 			}
@@ -688,7 +712,6 @@ export function useMacroDocument(options: MacroDocumentOptions): MacroDocument {
 						module={state.target.procedure.module}
 						procedure={state.target.procedure.name}
 						fileName={fileName}
-						output=""
 						dialog={state.dialog}
 						onDialogAnswer={answer => {
 							controller.answerDialog(answer)
@@ -697,7 +720,7 @@ export function useMacroDocument(options: MacroDocumentOptions): MacroDocument {
 							controller.stop()
 						}}
 						stopping={state.stopping}
-						{...(classes?.overlay === undefined ? {} : { className: classes.overlay })}
+						{...(layerOptions?.overlay === undefined ? {} : { className: layerOptions.overlay })}
 					/>
 				)
 			}
@@ -723,12 +746,30 @@ export function useMacroDocument(options: MacroDocumentOptions): MacroDocument {
 								}
 							})
 						}}
-						{...(classes?.prompt === undefined ? {} : { className: classes.prompt })}
+						{...(layerOptions?.prompt === undefined ? {} : { className: layerOptions.prompt })}
 					/>
 				)
 			}
 
-			return null
+			return printed === null ? null : (
+				<MacroOutputPanel
+					printed={printed}
+					keepsFocus={layerOptions?.keepFocus === true}
+					onClose={({ escaped, losesFocus }) => {
+						if (escaped) {
+							controller.noteEscape()
+						}
+
+						controller.dismissPrinted()
+
+						// Only then: the user may be typing elsewhere, and a cell's entry ends when it loses focus.
+						if (losesFocus) {
+							controller.focusDocument()
+						}
+					}}
+					{...(layerOptions?.prompt === undefined ? {} : { className: layerOptions.prompt })}
+				/>
+			)
 		}
 	}
 }

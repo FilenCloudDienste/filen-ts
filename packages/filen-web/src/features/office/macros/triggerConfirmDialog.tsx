@@ -20,7 +20,8 @@ export interface TriggerConfirmDialogProps {
 	module: string
 	procedure: string
 	onRun: () => void
-	onCancel: () => void
+	// `escaped`: Escape closed it.
+	onCancel: (escaped: boolean) => void
 }
 
 export function TriggerConfirmDialog({ open, module, procedure, onRun, onCancel }: TriggerConfirmDialogProps) {
@@ -29,9 +30,9 @@ export function TriggerConfirmDialog({ open, module, procedure, onRun, onCancel 
 	return (
 		<AlertDialog
 			open={open}
-			onOpenChange={next => {
+			onOpenChange={(next, details) => {
 				if (!next) {
-					onCancel()
+					onCancel(details.reason === "escape-key")
 				}
 			}}
 		>

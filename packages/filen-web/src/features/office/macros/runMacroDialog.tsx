@@ -26,6 +26,8 @@ interface Row {
 	readonly label: string
 	// The names shown: the Sub alone, or Module and Sub, each sanitized and capped on its own.
 	readonly parts: readonly string[]
+	// The names with the module always, for the confirm.
+	readonly qualified: readonly string[]
 	readonly event: boolean
 }
 
@@ -45,15 +47,33 @@ function rowsOf(
 		kinds.set(keyOf(module.library, module.name), module.kind)
 	}
 
+	// How many procedures have each name, and each Module.Sub (LibreOffice Basic libraries may repeat it). A name never
+	// holds the separator.
+	const counts = new Map<string, number>()
+	const moduleSub = (procedure: MacroProcedureInfo): string => `${procedure.module}\u0000${procedure.name}`.toLowerCase()
+
+	for (const procedure of procedures) {
+		for (const key of [procedure.name.toLowerCase(), moduleSub(procedure)]) {
+			counts.set(key, (counts.get(key) ?? 0) + 1)
+		}
+	}
+
+	const repeated = (key: string): boolean => (counts.get(key) ?? 0) > 1
+
 	return procedures.map(procedure => {
 		const kind = kinds.get(keyOf(procedure.library, procedure.module))
-		// Standard modules' Subs by name, as Excel lists them; document and other modules' as Module.Sub.
-		const parts = kind === "standard" ? [procedure.name] : [procedure.module, procedure.name]
+		const qualified =
+			procedure.library !== undefined && repeated(moduleSub(procedure))
+				? [procedure.library, procedure.module, procedure.name]
+				: [procedure.module, procedure.name]
+		// Standard modules' Subs by name while it is the only one, as Excel lists them; all others as Module.Sub.
+		const parts = kind === "standard" && !repeated(procedure.name.toLowerCase()) ? [procedure.name] : qualified
 
 		return {
 			procedure,
 			label: parts.join("."),
 			parts,
+			qualified,
 			event: isMacroEventProcedure(procedure, kind, eventKeys)
 		}
 	})
@@ -250,7 +270,7 @@ export function RunMacroDialog({ open, onOpenChange, procedures, modules, events
 									t={t}
 									i18nKey="previewOfficeMacroRunConfirmTitle"
 									components={{
-										name: <MacroQualifiedName parts={[confirming.procedure.module, confirming.procedure.name]} />
+										name: <MacroQualifiedName parts={confirming.qualified} />
 									}}
 								/>
 							</DialogTitle>

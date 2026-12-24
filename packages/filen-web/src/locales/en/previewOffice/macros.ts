@@ -20,7 +20,7 @@ export const previewOfficeMacros = {
 	previewOfficeMacroBannerXlmOnly: "This file contains Excel 4.0 macros, which can't be run.",
 	/** Macro banner — sentence added after another banner sentence when the file also has Excel 4.0 macros */
 	previewOfficeMacroBannerXlmAlso: "It also has Excel 4.0 macros, which can't be run.",
-	/** Macro note — shown while a workbook's macros are read, or when they can't be listed */
+	/** Macro note — shown while a workbook's or presentation's macros are read, or when they can't be listed */
 	previewOfficeMacroNote: "This file contains macros.",
 	/** Macro banner — the file's macros could not be read */
 	previewOfficeMacroBannerUnreadable: "This file contains macros (unreadable).",
@@ -267,12 +267,16 @@ export const previewOfficeMacros = {
 	previewOfficeMacroStopping: "Stopping…",
 	/** Run overlay — the macro's own status line; keep the <status/> tag (the macro's text) */
 	previewOfficeMacroFromMacro: "From the macro: <status/>",
-	/** Run overlay — button showing the macro's printed output */
+	/** After a run — heading of the text the macro printed (Debug.Print) */
+	previewOfficeMacroOutputLabel: "Macro output",
+	/** After a run — button showing the macro's printed output */
 	previewOfficeMacroShowOutput: "Show output",
-	/** Run overlay — button hiding the macro's printed output */
+	/** After a run — button hiding the macro's printed output */
 	previewOfficeMacroHideOutput: "Hide output",
-	/** Run overlay — the output's first lines are cut */
+	/** After a run — the output's first lines are cut */
 	previewOfficeMacroEarlierLines: "Earlier lines not shown",
+	/** After a run — the output's end is missing, as the macro printed too much */
+	previewOfficeMacroOutputCut: "The macro printed too much; the rest was not kept",
 	/** Macro message — heading naming the file; keep the <name/> tag (the file name) */
 	previewOfficeMacroMessageTitle: "Macro in <name/>",
 	/** Macro message — fixed caption under every message a macro shows */

@@ -13,8 +13,8 @@ import { macroDescriptor, macroBannerDisabled, macroRunConfirm } from "./helpers
 // and a shown shape's first click asks once, runs its macro in the sandbox with the ribbon inert (Alt opens no KeyTips),
 // keeps autosave paused until the post-run prompt is answered, and [Undo run] takes the whole run back as one step; the
 // Run list runs a macro too, and [Keep changes] saves. A module with many attribute badges leaves View code its room for
-// the code, and the banner and View code fit a phone. Write lane: the workbook is uploaded into the test's own scratch
-// directory.
+// the code, and the banner and View code fit a phone. A macro's long message is answered on a phone held sideways, and what
+// a macro printed is offered after its run. Write lane: the workbook is uploaded into the test's own scratch directory.
 test.describe.configure({ mode: "default" })
 
 const XLSM_MIME = "application/vnd.ms-excel.sheet.macroEnabled.12"
@@ -34,6 +34,20 @@ const MODULE = [
 	"Sub Fill()",
 	'    MsgBox "Filling the sheet"',
 	`    Range("A2").Value = "${FILLED}"`,
+	"End Sub",
+	""
+].join("\r\n")
+
+const ASKED = "Summary opened"
+const PRINTED = "rows added: 12"
+// A titled message of several lines without a Cancel: only its buttons answer it.
+const ASKING = [
+	'Attribute VB_Name = "Module1"',
+	"Sub Ask()",
+	`    Debug.Print "${PRINTED}"`,
+	'    If MsgBox("The import has finished." & vbCrLf & "12 rows were added, 3 were changed." & vbCrLf & "Open the summary now?", vbYesNo, "Import") = vbYes Then',
+	`        Range("A2").Value = "${ASKED}"`,
+	"    End If",
 	"End Sub",
 	""
 ].join("\r\n")
@@ -219,5 +233,54 @@ test("View code keeps room for the code beside many badges, and it and the banne
 			await page.keyboard.press("Escape")
 			await expect(code).toHaveCount(0)
 		}
+	})
+})
+
+test("a macro's long message can be answered in a short window, and what the macro printed is offered after it", async ({ page }) => {
+	await withScratchDirectory(page, "macro-short", async ({ listbox, runId }) => {
+		const dialog = await openWorkbook(page, listbox, `e2e-macro-short-${runId}.xlsm`, ASKING)
+		const message = page.locator("[data-slot='macro-dialog']")
+		const list = page.getByRole("dialog").filter({ hasText: preview.previewOfficeMacroRunListTitle })
+		const size = page.viewportSize()
+		const ask = async (): Promise<void> => {
+			await banner(dialog).getByRole("button", { name: preview.previewOfficeMacroRunMacro }).click()
+			await list.getByRole("option", { name: /^Ask/ }).click()
+			await list.getByRole("button", { name: preview.previewOfficeMacroRun, exact: true }).click()
+			await expect(message).toContainText("Open the summary now?")
+		}
+
+		await enableMacros(page, dialog)
+
+		// No: nothing changed, so there is no prompt, only what was printed.
+		await ask()
+		await message.getByRole("button", { name: preview.previewOfficeMacroButtonNo, exact: true }).click()
+
+		const printed = page.getByRole("region", { name: preview.previewOfficeMacroOutputLabel })
+
+		await printed.getByRole("button", { name: preview.previewOfficeMacroShowOutput }).click()
+		await expect(printed).toContainText(PRINTED)
+		await printed.getByRole("button", { name: "Close" }).click()
+		await expect(printed).toHaveCount(0)
+
+		// Taller than the sheet's area on a phone held sideways: the message scrolls to its buttons.
+		await ask()
+		await page.setViewportSize({ width: 844, height: 340 })
+
+		const yes = message.getByRole("button", { name: preview.previewOfficeMacroButtonYes, exact: true })
+
+		await yes.scrollIntoViewIfNeeded()
+		await expect(yes).toBeInViewport({ ratio: 0.99 })
+		await yes.click()
+
+		if (size !== null) {
+			await page.setViewportSize(size)
+		}
+
+		const prompt = page.getByRole("region", { name: preview.previewOfficeMacroFinishedLabel })
+
+		await expectCell(dialog, "A2", ASKED)
+		await prompt.getByRole("button", { name: preview.previewOfficeMacroUndoRun }).click()
+		await expect(prompt).toHaveCount(0)
+		await expectCell(dialog, "A2", "")
 	})
 })

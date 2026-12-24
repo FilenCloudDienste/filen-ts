@@ -4,17 +4,17 @@ import { reclaimFocus } from "@/features/presentation/components/presenter/recla
 
 // Keeps the running show's keys: after each change that may take a focused control away or disable it (Start slideshow,
 // Show slideshow, the pen's colours, Erase all), focus it dropped goes to the presenter view where it covers the stage,
-// else to the stage.
+// else to the stage (which is inert while it is covered, until that change is on the page).
 export function ShowFocus({
 	live,
 	ink,
 	awaitingStart,
-	audienceShown
+	covering
 }: {
 	live: { readonly running: boolean }
 	ink: InkStore
 	awaitingStart: boolean
-	audienceShown: boolean
+	covering: boolean
 }) {
 	const { tool, inked } = useSyncExternalStore(ink.subscribe, ink.getSnapshot)
 
@@ -25,7 +25,7 @@ export function ShowFocus({
 			document.querySelector<HTMLElement>('[data-slot="presenter-view"]') ??
 				document.querySelector<HTMLElement>("[data-fo-show-stage]")
 		)
-	}, [live, awaitingStart, audienceShown, tool, inked])
+	}, [live, awaitingStart, covering, tool, inked])
 
 	return null
 }

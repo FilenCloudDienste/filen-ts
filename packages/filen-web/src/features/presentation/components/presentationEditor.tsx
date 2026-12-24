@@ -852,7 +852,8 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 		focusSlide: canvasRef,
 		editable: editor.editable,
 		macro: onMacroAction,
-		macroLayer: macros.layer({ overlay: "z-[2147483647]", prompt: "fixed right-4 bottom-4 z-[2147483647] max-w-md" })
+		macroEscape: macros.escape,
+		macroLayer: macros.layer({ overlay: "z-[2147483647]", prompt: "fixed right-4 bottom-4 z-[2147483647] max-w-md", keepFocus: true })
 	})
 	// View > Ruler, over the slide in view (not the Slide Sorter's or the Outline view's thumbnails).
 	const rulers = viewAids.ruler && !show.showing && (count > 0 || inMaster) && !sorter && !(outline && phone)

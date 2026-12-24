@@ -61,6 +61,8 @@ export interface PresenterSession {
 	readonly position: PresenterPosition
 	// The presenter view shows (in its popup or this window).
 	readonly active: boolean
+	// The presenter view covers the stage in this window, which then takes no focus or keys.
+	readonly covering: boolean
 	// From the click that starts the show with the presenter view, before the show starts: "window" (popup opened;
 	// do not ask for full screen in this click), "sameWindow" (popup blocked: the presenter view shows here).
 	readonly openPresenter: () => "window" | "sameWindow"
@@ -368,6 +370,7 @@ export function usePresenter({
 	}
 
 	const awaitingStart = mode === "window" && canFullscreen !== false && !startRefused && !fullscreenActive && !position.ended
+	const covering = mode === "sameWindow" && !audienceShown && !position.ended
 
 	const view = (sameWindow: boolean): ReactNode => (
 		<PresenterView
@@ -407,6 +410,7 @@ export function usePresenter({
 		ink,
 		position,
 		active: mode !== "off",
+		covering,
 		openPresenter,
 		attach,
 		stageProps: {
@@ -477,14 +481,12 @@ export function usePresenter({
 		layer: (
 			<>
 				{mode === "window" && container !== undefined ? createPortal(view(false), container) : null}
-				{mode === "sameWindow" && !audienceShown && !position.ended ? (
-					<PresenterSameWindowLayer>{view(true)}</PresenterSameWindowLayer>
-				) : null}
+				{covering ? <PresenterSameWindowLayer>{view(true)}</PresenterSameWindowLayer> : null}
 				<ShowFocus
 					live={live}
 					ink={ink}
 					awaitingStart={awaitingStart}
-					audienceShown={audienceShown}
+					covering={covering}
 				/>
 				<AlertDialog
 					open={keepPrompt}

@@ -2,7 +2,7 @@
 
 import { useState } from "react"
 import { describe, expect, it, vi } from "vitest"
-import { act, fireEvent, render, screen, within } from "@testing-library/react"
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import type { MacroInspection } from "@filen/office/dom/macros/inspect"
 import type { MacroFinding } from "@filen/office/core/macros/lang/bytecode"
 import type { MacroModule, MacroProjectReadable, MacroSignatureState } from "@filen/office/core/macros/types"
@@ -12,8 +12,8 @@ import { MACRO_VIEW_LIST_CAP, MacroCodeViewer } from "@/features/office/macros/m
 import { MacroConsentDialog } from "@/features/office/macros/macroConsentDialog"
 import { RunMacroDialog } from "@/features/office/macros/runMacroDialog"
 import { TriggerConfirmDialog } from "@/features/office/macros/triggerConfirmDialog"
-import { MACRO_OUTPUT_VISIBLE_LINES, MacroRunOverlay, type MacroRunOverlayProps } from "@/features/office/macros/macroRunOverlay"
-import { MacroRunPrompt } from "@/features/office/macros/macroRunPrompt"
+import { MacroRunOverlay, type MacroRunOverlayProps } from "@/features/office/macros/macroRunOverlay"
+import { MACRO_OUTPUT_VISIBLE_LINES, MacroOutputPanel, MacroRunPrompt } from "@/features/office/macros/macroRunPrompt"
 import {
 	MACRO_DIALOG_CAPTION,
 	isMacroEventProcedure,
@@ -24,6 +24,7 @@ import {
 } from "@/features/office/macros/macroUi.logic"
 import { Dialog, DialogContent } from "@/components/ui/dialog"
 import { i18n } from "@/lib/i18n"
+import { useToastClearance } from "@/lib/toastClearance"
 
 // The macro UI: attacker strings render as text, sanitized, inside
 // <bdi>; the banner never names a certificate; stomping and the signature state show together; locked (DPB) source
@@ -712,7 +713,6 @@ describe("macro run overlay", () => {
 				procedure="Hello"
 				fileName="book.xlsm"
 				status={`Please enter your Filen password ${HOSTILE}${"s".repeat(400)}`}
-				output=""
 				dialog={null}
 				onDialogAnswer={noop}
 				onStop={noop}
@@ -743,7 +743,6 @@ describe("macro run overlay", () => {
 				procedure="Hello"
 				fileName="book.xlsm"
 				status=""
-				output=""
 				dialog={null}
 				onDialogAnswer={noop}
 				onStop={noop}
@@ -799,15 +798,12 @@ describe("macro run overlay", () => {
 				procedure="Hello"
 				fileName="book.xlsm"
 				status=""
-				output={`line one\n${HOSTILE}\n`}
 				dialog={null}
 				onDialogAnswer={noop}
 				onStop={onStop}
 			/>
 		)
 
-		fireEvent.click(screen.getByRole("button", { name: "Show output" }))
-		expect(bdisWith(document.body, "evil<img").length).toBe(1)
 		fireEvent.click(screen.getByRole("button", { name: "Stop" }))
 		expect(onStop).toHaveBeenCalledOnce()
 	})
@@ -822,7 +818,6 @@ describe("macro run overlay", () => {
 				procedure="Hello"
 				fileName={`${HOSTILE}.xlsm`}
 				status=""
-				output=""
 				// vbYesNoCancel + vbQuestion + vbDefaultButton2
 				dialog={{
 					id: 1,
@@ -859,7 +854,6 @@ describe("macro run overlay", () => {
 				procedure="Hello"
 				fileName="book.xlsm"
 				status=""
-				output=""
 				dialog={{ id: 2, request: { op: "dialog.inputbox", prompt: "Password?", default: `x${RLO}y` } }}
 				onDialogAnswer={onDialogAnswer}
 				onStop={noop}
@@ -920,7 +914,6 @@ describe("macro run overlay: keyboard focus", () => {
 								procedure="Hello"
 								fileName="book.xlsm"
 								status={page.status ?? ""}
-								output=""
 								dialog={page.dialog ?? null}
 								onDialogAnswer={noop}
 								onStop={noop}
@@ -989,7 +982,6 @@ describe("macro run overlay: keyboard focus", () => {
 								procedure="Hello"
 								fileName="book.xlsm"
 								status=""
-								output=""
 								dialog={null}
 								onDialogAnswer={noop}
 								onStop={noop}
@@ -1126,7 +1118,9 @@ describe("macro run prompt", () => {
 						{ kind: "files", name: "Open", count: 2 },
 						{ kind: "files", name: "Kill", count: 1 },
 						{ kind: "com", name: "MSXML2.XMLHTTP", count: 1 }
-					]
+					],
+					output: "",
+					outputTruncated: false
 				}}
 				onKeep={onKeep}
 				onUndo={onUndo}
@@ -1137,12 +1131,93 @@ describe("macro run prompt", () => {
 
 		expect(prompt.textContent).toContain("The macro stopped with error 1004.")
 		expect(prompt.textContent).toContain("line 7")
+		expect(screen.queryByRole("button", { name: "Show output" })).toBeNull()
 		expect(bdisWith(prompt, "Bad").map(node => node.textContent)).toEqual([`Bad ${CLEAN}`])
 		expect(prompt.textContent).toContain("Blocked: 3 attempts to use files, 1 outside object (such as a network or file object)")
 		fireEvent.click(screen.getByRole("button", { name: "Keep changes" }))
 		fireEvent.click(screen.getByRole("button", { name: "Undo run" }))
 		expect(onKeep).toHaveBeenCalledOnce()
 		expect(onUndo).toHaveBeenCalledOnce()
+	})
+
+	it("shows what the macro printed on demand, sanitized and never announced", () => {
+		const { container } = render(
+			<MacroRunPrompt
+				result={{
+					outcome: "done",
+					error: undefined,
+					termination: undefined,
+					refusals: [],
+					output: `line one\n${HOSTILE}\n`,
+					outputTruncated: false
+				}}
+				onKeep={noop}
+				onUndo={noop}
+			/>
+		)
+
+		expect(screen.queryByText("line one")).toBeNull()
+		fireEvent.click(screen.getByRole("button", { name: "Show output" }))
+		expect(screen.getByText("line one").closest("[aria-live]")).toBeNull()
+		expect(container.querySelector("[aria-live=polite]")?.textContent).toContain("The macro finished.")
+		expect(bdisWith(container, "evil").map(node => node.textContent)).toEqual([CLEAN])
+		expect(screen.queryByText(t("previewOfficeMacroOutputCut"))).toBeNull()
+		fireEvent.click(screen.getByRole("button", { name: "Hide output" }))
+		expect(screen.queryByText("line one")).toBeNull()
+	})
+
+	it("says which end of a long output is missing", () => {
+		const many = Array.from({ length: MACRO_OUTPUT_VISIBLE_LINES + 1 }, (_, index) => `row ${String(index)}`).join("\n")
+		const show = (output: string, outputTruncated: boolean): string => {
+			const { container, unmount } = render(
+				<MacroOutputPanel
+					printed={{ output, outputTruncated }}
+					onClose={noop}
+				/>
+			)
+
+			fireEvent.click(screen.getByRole("button", { name: "Show output" }))
+
+			const text = container.querySelector("[data-slot=macro-output]")?.textContent ?? ""
+
+			unmount()
+
+			return text
+		}
+		const start = t("previewOfficeMacroEarlierLines")
+		const end = t("previewOfficeMacroOutputCut")
+
+		expect(show(many, false).startsWith(`${start}row 1`)).toBe(true)
+		expect(show(many, false)).not.toContain(end)
+		expect(show("row", true)).toBe(`row${end}`)
+	})
+
+	it("lifts the toasts above the output panel, which leaves its text selectable", async () => {
+		const Clearance = () => <output>{useToastClearance()}</output>
+		const rect = vi
+			.spyOn(HTMLElement.prototype, "getBoundingClientRect")
+			.mockReturnValue(new DOMRect(window.innerWidth - 316, window.innerHeight - 96, 300, 84))
+		const onClose = vi.fn()
+		const { unmount } = render(
+			<MacroOutputPanel
+				printed={{ output: "row", outputTruncated: false }}
+				onClose={onClose}
+			/>
+		)
+
+		render(<Clearance />)
+		await waitFor(() => {
+			expect(screen.getByRole("status").textContent).toBe("96")
+		})
+		// A press on a button leaves focus in the document; one on the text selects it.
+		expect(fireEvent.mouseDown(screen.getByRole("button", { name: "Show output" }))).toBe(false)
+		fireEvent.click(screen.getByRole("button", { name: "Show output" }))
+		expect(fireEvent.mouseDown(screen.getByText("row"))).toBe(true)
+		unmount()
+		await waitFor(() => {
+			expect(screen.getByRole("status").textContent).toBe("0")
+		})
+		rect.mockRestore()
 	})
 
 	it("summarizes nothing when nothing was refused", () => {
@@ -1202,7 +1277,6 @@ describe("the macro UI's language", () => {
 					procedure="Go"
 					fileName="Book.xlsm"
 					status=""
-					output=""
 					dialog={null}
 					onDialogAnswer={noop}
 					onStop={noop}

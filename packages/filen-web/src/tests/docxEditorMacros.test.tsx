@@ -95,6 +95,7 @@ vi.mock("@/features/office/macros/useMacroDocument", () => ({
 			state: { phase: "idle" },
 			trigger: () => Promise.resolve("disabled"),
 			notInFile: () => undefined,
+			escape: () => false,
 			banner: <div data-testid="macro-banner" />,
 			dialogs: null,
 			layer: () => null

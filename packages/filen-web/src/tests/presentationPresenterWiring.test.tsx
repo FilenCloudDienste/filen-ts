@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { act, cleanup, render } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { useImperativeHandle, useRef, useState, type Ref } from "react"
 import { slideRef } from "@filen/office/core/presentation"
 import {
@@ -15,7 +15,8 @@ import {
 import "@/lib/i18n"
 
 // The presenter side wired to the stage through DeckSlideShow, as the deck's show layer does it: the player's ref
-// handle (a new one on every render), and the stage going away without an "ended" event (full screen left).
+// handle (a new one on every render), the stage going away without an "ended" event (full screen left), and the stage
+// out of reach while the presenter view covers it.
 
 vi.mock("@/lib/storage/adapter", () => ({
 	kvGetJson: () => Promise.resolve(null),
@@ -63,7 +64,13 @@ vi.mock("@filen/office/react/presentation", async importOriginal => {
 		SlideShow: ({ ref }: { ref?: Ref<ShowController> }) => {
 			useImperativeHandle(ref, () => ({ ...controller }))
 
-			return null
+			return (
+				<div
+					data-fo-show-stage=""
+					data-testid="stage"
+					tabIndex={-1}
+				/>
+			)
 		}
 	}
 })
@@ -328,5 +335,78 @@ describe("the presenter's next slide in the store", () => {
 		})
 		emit(slideEvent(0, 39))
 		expect(setPinned).not.toHaveBeenCalled()
+	})
+})
+
+describe("the stage under the presenter view", () => {
+	function Page({ onShow }: { onShow: (show: DeckPresentation) => void }) {
+		const focusSlide = useRef<HTMLElement | null>(null)
+		const show = useDeckPresentation({
+			store: { setWindow: () => undefined, setPinned: () => undefined } as unknown as PresentationStore,
+			deck,
+			index: 0,
+			go: () => undefined,
+			focusSlide
+		})
+
+		onShow(show)
+
+		return <>{show.layer}</>
+	}
+
+	function present(): void {
+		let show: DeckPresentation | undefined
+
+		render(
+			<Page
+				onShow={value => {
+					show = value
+				}}
+			/>
+		)
+		act(() => {
+			show?.startPresenter({ index: 0 })
+		})
+		act(() => {
+			emitSlide()
+		})
+	}
+
+	const stage = () => screen.getByTestId("stage")
+
+	it("is inert while the view covers it in this window, and takes the keys once it is shown", () => {
+		vi.spyOn(window, "open").mockReturnValue(null)
+		present()
+
+		expect(stage().closest("[inert]")).not.toBeNull()
+		expect(screen.getByRole("region", { name: "Presenter view" }).closest("[inert]")).toBeNull()
+
+		// The stage is focused only once it can take focus.
+		const reachable: boolean[] = []
+
+		stage().addEventListener("focus", () => {
+			reachable.push(stage().closest("[inert]") === null)
+		})
+
+		const audience = screen.getByRole("button", { name: "Show slide show" })
+
+		audience.focus()
+		fireEvent.click(audience)
+		expect(stage().closest("[inert]")).toBeNull()
+		expect(document.activeElement).toBe(stage())
+		expect(reachable).toEqual([true])
+	})
+
+	it("stays live beside a presenter window of its own", () => {
+		vi.spyOn(window, "open").mockReturnValue({
+			document: document.implementation.createHTMLDocument(""),
+			closed: false,
+			focus: vi.fn(),
+			close: vi.fn(),
+			addEventListener: vi.fn(),
+			removeEventListener: vi.fn()
+		} as unknown as Window)
+		present()
+		expect(stage().closest("[inert]")).toBeNull()
 	})
 })

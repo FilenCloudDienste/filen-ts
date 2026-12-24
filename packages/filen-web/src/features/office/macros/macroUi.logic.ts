@@ -5,6 +5,7 @@ import type { MacroRefusalKind } from "@filen/office/core/macros/lang/bytecode"
 import type { MacroTerminationReason } from "@filen/office/core/macros/lang/errors"
 import type { MacroRefusalCount, MacroRunResult } from "@filen/office/core/macros/lang/vm"
 import type { MacroEventBinding, MacroLanguage, MacroModuleKind, MacroSignatureState } from "@filen/office/core/macros/types"
+import type { MacroDialogAnswer, MacroDialogRequest } from "@/features/office/macros/macroRunOverlay"
 import type { PreviewKey } from "@/lib/i18n"
 
 // The macro UI's pure parts: the banner model, the fixed labels, the run outcome
@@ -302,6 +303,17 @@ export function msgBoxEscapeResult(buttons: number): number | undefined {
 	}
 
 	return set.length === 1 ? VB_OK : undefined
+}
+
+// What Escape answers a macro's dialog: an InputBox is cancelled; undefined for a MsgBox that Escape does not close.
+export function macroEscapeAnswer(request: MacroDialogRequest): MacroDialogAnswer | undefined {
+	if (request.op === "dialog.inputbox") {
+		return { value: undefined }
+	}
+
+	const button = msgBoxEscapeResult(request.buttons)
+
+	return button === undefined ? undefined : { button }
 }
 
 // ---------------------------------------------------------------------------------------------------------------

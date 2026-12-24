@@ -4,6 +4,7 @@ import type { MacroRunResult } from "@filen/office/core/macros/lang/vm"
 import type { MacroSignatureState } from "@filen/office/core/macros/types"
 import type { PreviewKey } from "@/lib/i18n"
 import { log } from "@/lib/log"
+import { MENU_ESCAPE_MS } from "@/lib/media/menuEscape"
 import {
 	MacroBridge,
 	type MacroDeckBridgeHost,
@@ -12,7 +13,8 @@ import {
 	type MacroUiBridgeHost
 } from "@/features/office/macros/bridge"
 import type { MacroDialogAnswer, MacroDialogRequest } from "@/features/office/macros/macroRunOverlay"
-import { msgBoxButtons, msgBoxEscapeResult } from "@/features/office/macros/macroUi.logic"
+import type { MacroPrinted } from "@/features/office/macros/macroRunPrompt"
+import { macroEscapeAnswer, msgBoxButtons, msgBoxEscapeResult } from "@/features/office/macros/macroUi.logic"
 import type { MacroSandboxRunRequest, MacroSandboxRunResult } from "@/features/office/macros/sandboxHost"
 
 // Run orchestration: one controller per open
@@ -346,7 +348,7 @@ const IDLE: MacroRunState = Object.freeze({ phase: "idle" })
 const VB_CANCEL = 2
 
 function cancelAnswer(request: MacroDialogRequest): MacroDialogAnswer {
-	return request.op === "dialog.msgbox" ? { button: msgBoxEscapeResult(request.buttons) ?? VB_CANCEL } : { value: undefined }
+	return macroEscapeAnswer(request) ?? { button: VB_CANCEL }
 }
 
 // A run the sandbox never reported (it threw before it started).
@@ -408,6 +410,10 @@ export class MacroRunController {
 	private generation = 0
 	private dialog: OpenDialog | null = null
 	private lastDialog = 0
+	// When Escape was last pressed over a run or its confirm.
+	private escapedAt = -Infinity
+	// What the last run printed, when it left no prompt to show it.
+	private printed: MacroPrinted | null = null
 	// Application.StatusBar (sanitized by the bridge; "" for none), its own store: only the run overlay reads it, and a
 	// status call never renders the editor (nor anything at all before it returns, as the call's time counts against
 	// the run). `pendingStatus` waits for the next frame.
@@ -449,6 +455,23 @@ export class MacroRunController {
 
 	public readonly getStatus = (): string => this.status
 
+	// The output of the last run that left no prompt, until it is dismissed, another run starts, or macros are disabled;
+	// null for none. For useSyncExternalStore, with `subscribe`.
+	public readonly getPrinted = (): MacroPrinted | null => this.printed
+
+	private setPrinted(printed: MacroPrinted | null): void {
+		if (this.printed === printed) {
+			return
+		}
+
+		this.printed = printed
+		this.emit()
+	}
+
+	public dismissPrinted(): void {
+		this.setPrinted(null)
+	}
+
 	// Why nothing can start now (for the Run list), or undefined.
 	public blockedReason(): PreviewKey | undefined {
 		if (this.disposed || !this.enabled) {
@@ -489,6 +512,10 @@ export class MacroRunController {
 			this.publishStatus("")
 		}
 
+		this.emit()
+	}
+
+	private emit(): void {
 		for (const listener of this.listeners) {
 			listener()
 		}
@@ -575,6 +602,7 @@ export class MacroRunController {
 
 		this.generation++
 		this.confirmed = false
+		this.setPrinted(null)
 
 		if (this.state.phase === "confirm") {
 			this.set(IDLE)
@@ -593,6 +621,7 @@ export class MacroRunController {
 		this.generation++
 		this.confirmed = false
 		this.sandbox.dispose()
+		this.printed = null
 		this.publishStatus("")
 		this.listeners.clear()
 		this.statusListeners.clear()
@@ -730,6 +759,7 @@ export class MacroRunController {
 		let bridge: MacroBridge | null = null
 		let opened = false
 
+		this.setPrinted(null)
 		this.set(Object.freeze({ phase: "running", target, dialog: null, stopping: false }))
 
 		// Autosave first: nothing of the run may be saved before the prompt is answered. Without the pause, no run.
@@ -805,6 +835,10 @@ export class MacroRunController {
 			this.set(Object.freeze({ phase: "prompt", target, result, pending: false, failed: false }))
 
 			return
+		}
+
+		if (result.output !== "" && this.enabled) {
+			this.setPrinted(Object.freeze({ output: result.output, outputTruncated: result.outputTruncated }))
 		}
 
 		this.resumeAutosave()
@@ -934,6 +968,40 @@ export class MacroRunController {
 		}
 
 		this.settleDialog(dialog, { value: answer.value })
+	}
+
+	// Escape was pressed as a key over a run or closed its confirm.
+	public readonly noteEscape = (): void => {
+		this.escapedAt = performance.now()
+	}
+
+	// An Escape the browser took for itself (it left full screen) while the document is shown: whether it was the
+	// macro's. It cancels the confirm or answers the open dialog as the key would; a run, or a message without a way to
+	// cancel, goes on. Nothing more is answered where the page got the key too and it was taken there.
+	public readonly escape = (): boolean => {
+		if (performance.now() - this.escapedAt < MENU_ESCAPE_MS) {
+			return true
+		}
+
+		const state = this.state
+
+		if (state.phase === "confirm") {
+			this.cancelConfirm()
+
+			return true
+		}
+
+		if (state.phase !== "running") {
+			return false
+		}
+
+		const answer = state.dialog === null ? undefined : macroEscapeAnswer(state.dialog.request)
+
+		if (answer !== undefined) {
+			this.answerDialog(answer)
+		}
+
+		return true
 	}
 
 	private settleDialog(dialog: OpenDialog, answer: MacroDialogAnswer): void {

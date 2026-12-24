@@ -9,13 +9,7 @@ import { Input } from "@/components/ui/input"
 import { Spinner } from "@/components/ui/spinner"
 import { MacroQualifiedName, MacroText } from "@/features/office/macros/macroBanner"
 import type { MacroRunController } from "@/features/office/macros/runController"
-import {
-	MACRO_DIALOG_CAPTION,
-	MSGBOX_BUTTON_LABELS,
-	macroOutputTail,
-	msgBoxButtons,
-	msgBoxEscapeResult
-} from "@/features/office/macros/macroUi.logic"
+import { MACRO_DIALOG_CAPTION, MSGBOX_BUTTON_LABELS, macroEscapeAnswer, msgBoxButtons } from "@/features/office/macros/macroUi.logic"
 
 // The "Macro running" overlay. It covers the document while a
 // macro runs, so no edit of the user's interleaves with the run's: pointer input stops at the overlay, its siblings
@@ -27,7 +21,6 @@ import {
 //
 // - "Running Module.Proc…" with [Stop], visible for the whole run;
 // - the macro's Application.StatusBar text, labelled "From the macro:", never in app chrome;
-// - the Debug.Print output drawer;
 // - the macro's MsgBox and InputBox dialogs. They are document-modal (inside the overlay, not over the app), visibly
 //   distinct ("Macro in <file>", a fixed anti-phishing caption), plain text only, and each has [Stop macro]. InputBox
 //   has no password mode.
@@ -102,24 +95,13 @@ function MacroDialog({ request, fileName, onAnswer, onStop }: MacroDialogProps) 
 			aria-labelledby={titleId}
 			aria-describedby={promptId}
 			data-slot="macro-dialog"
-			className="flex w-full max-w-md flex-col gap-4 rounded-xl border-2 border-dashed border-amber-500/70 bg-popover p-5 text-sm text-popover-foreground shadow-xl"
+			className="flex w-full max-w-md shrink-0 flex-col gap-4 rounded-xl border-2 border-dashed border-amber-500/70 bg-popover p-5 text-sm text-popover-foreground shadow-xl"
 			onKeyDown={event => {
-				if (event.key !== "Escape") {
-					return
-				}
+				// The overlay around it keeps the key from the page.
+				const answer = event.key === "Escape" ? macroEscapeAnswer(request) : undefined
 
-				event.stopPropagation()
-
-				if (request.op === "dialog.inputbox") {
-					onAnswer({ value: undefined })
-
-					return
-				}
-
-				const result = msgBoxEscapeResult(request.buttons)
-
-				if (result !== undefined) {
-					onAnswer({ button: result })
+				if (answer !== undefined) {
+					onAnswer(answer)
 				}
 			}}
 		>
@@ -239,35 +221,6 @@ function MacroDialog({ request, fileName, onAnswer, onStop }: MacroDialogProps) 
 	)
 }
 
-// Debug.Print output lines shown at once: the last ones (the output itself is capped at MACRO_RUN_LIMITS.debugPrintBytes).
-export const MACRO_OUTPUT_VISIBLE_LINES = 500
-
-function OutputDrawer({ output }: { output: string }) {
-	const { t } = useTranslation("preview")
-	const { lines: shown, more } = macroOutputTail(output, MACRO_OUTPUT_VISIBLE_LINES)
-
-	return (
-		<div
-			data-slot="macro-output"
-			className="max-h-48 overflow-y-auto rounded-md bg-muted p-2 font-mono text-xs"
-		>
-			{more && <p className="text-muted-foreground">{t("previewOfficeMacroEarlierLines")}</p>}
-			{shown.map((line, index) => (
-				<p
-					// Lines are positional; the drawer only appends.
-					key={index}
-					className="break-words whitespace-pre-wrap"
-				>
-					<MacroText
-						text={line}
-						field="dialogBody"
-					/>
-				</p>
-			))}
-		</div>
-	)
-}
-
 function takeFocus(root: HTMLElement, stop: HTMLButtonElement | null): void {
 	const active = document.activeElement
 
@@ -297,13 +250,13 @@ export interface MacroRunOverlayProps {
 	fileName: string
 	// Application.StatusBar; "" when the macro set none or cleared it.
 	status: string
-	// Debug.Print output so far.
-	output: string
 	// The dialog the macro is waiting on, or null. `id` is new for every dialog call, so each starts fresh (its own
 	// default text and focus) even when two in a row read the same.
 	dialog: { readonly id: number; readonly request: MacroDialogRequest } | null
 	onDialogAnswer: (answer: MacroDialogAnswer) => void
 	onStop: () => void
+	// Escape was pressed in the overlay, whether or not it answered a dialog.
+	onEscape?: () => void
 	// Stop was pressed; the run is ending.
 	stopping?: boolean
 	// Moves focus to the document: called as the overlay goes, when focus went with it. One function for the overlay's life.
@@ -316,16 +269,15 @@ export function MacroRunOverlay({
 	procedure,
 	fileName,
 	status,
-	output,
 	dialog,
 	onDialogAnswer,
 	onStop,
+	onEscape,
 	stopping,
 	focusDocument,
 	className
 }: MacroRunOverlayProps) {
 	const { t } = useTranslation("preview")
-	const [outputOpen, setOutputOpen] = useState(false)
 	const isStopping = stopping === true
 	const rootRef = useRef<HTMLDivElement>(null)
 	const stopRef = useRef<HTMLButtonElement>(null)
@@ -409,6 +361,10 @@ export function MacroRunOverlay({
 		// Capture-phase layers (the ribbon's KeyTips) fire first; the host disables them for the run.
 		event.stopPropagation()
 
+		if (event.key === "Escape") {
+			onEscape?.()
+		}
+
 		if (event.key !== "Tab") {
 			return
 		}
@@ -448,7 +404,8 @@ export function MacroRunOverlay({
 			data-slot="macro-run-overlay"
 			tabIndex={-1}
 			className={cn(
-				"absolute inset-0 z-40 flex flex-col items-center justify-center gap-4 bg-background/70 p-4 outline-none",
+				// A document area shorter than the cards (a phone in landscape) scrolls them from their top.
+				"absolute inset-0 z-40 flex flex-col items-center justify-center-safe gap-4 overflow-y-auto bg-background/70 p-4 outline-none",
 				className
 			)}
 			// The document under the overlay takes no input while the macro runs.
@@ -462,7 +419,7 @@ export function MacroRunOverlay({
 			<section
 				role="region"
 				aria-label={t("previewOfficeMacroRunningLabel")}
-				className="flex w-full max-w-md flex-col gap-3 rounded-lg border bg-popover p-4 text-sm text-popover-foreground shadow-lg"
+				className="flex w-full max-w-md shrink-0 flex-col gap-3 rounded-lg border bg-popover p-4 text-sm text-popover-foreground shadow-lg"
 			>
 				<div className="flex items-center gap-3">
 					<Spinner />
@@ -518,22 +475,6 @@ export function MacroRunOverlay({
 						</span>
 					</p>
 				)}
-				{output !== "" && (
-					<div className="flex flex-col gap-2">
-						<Button
-							variant="ghost"
-							size="sm"
-							className="self-start"
-							aria-expanded={outputOpen}
-							onClick={() => {
-								setOutputOpen(!outputOpen)
-							}}
-						>
-							{t(outputOpen ? "previewOfficeMacroHideOutput" : "previewOfficeMacroShowOutput")}
-						</Button>
-						{outputOpen && <OutputDrawer output={output} />}
-					</div>
-				)}
 			</section>
 			{dialog !== null && (
 				<MacroDialog
@@ -553,8 +494,8 @@ export function MacroRunOverlay({
 export function MacroRunningOverlay({
 	controller,
 	...props
-}: Omit<MacroRunOverlayProps, "status" | "focusDocument"> & {
-	readonly controller: Pick<MacroRunController, "subscribeStatus" | "getStatus" | "focusDocument">
+}: Omit<MacroRunOverlayProps, "status" | "focusDocument" | "onEscape"> & {
+	readonly controller: Pick<MacroRunController, "subscribeStatus" | "getStatus" | "focusDocument" | "noteEscape">
 }) {
 	const status = useSyncExternalStore(controller.subscribeStatus, controller.getStatus)
 
@@ -563,6 +504,7 @@ export function MacroRunningOverlay({
 			{...props}
 			status={status}
 			focusDocument={controller.focusDocument}
+			onEscape={controller.noteEscape}
 		/>
 	)
 }
