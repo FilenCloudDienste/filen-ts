@@ -124,7 +124,7 @@ class SecureStore {
 				// failure propagates through this runOrThrow() wrapper and init() rejects (retry next launch
 				// against the intact file). An UNDECRYPTABLE store no longer rejects — loadFromDisk's
 				// recovery ladder restores a valid backup or resets to empty (logged-out boot).
-				const [, current] = await Promise.all([this.getEncryptionKey(), (await this.readExisting()) ?? {}])
+				const current = (await this.readExisting()) ?? {}
 
 				for (const key in current) {
 					const value = current[key]
@@ -167,36 +167,34 @@ class SecureStore {
 				}
 
 				const available = await this.isAvailable()
+				const storedKey = available
+					? await ExpoSecureStore.getItemAsync(this.secureStoreKeyEncryptionKey)
+					: this.mmkv.getString(this.secureStoreKeyEncryptionKey)
 
-				if (!available) {
-					this.encryptionKey = this.mmkv.getString(this.secureStoreKeyEncryptionKey) ?? null
+				if (storedKey) {
+					this.encryptionKey = storedKey
 
-					if (!this.encryptionKey) {
-						this.encryptionKey = crypto.randomBytes(32).toString("hex")
-
-						this.mmkv.set(this.secureStoreKeyEncryptionKey, this.encryptionKey)
-					}
-
-					return this.encryptionKey
+					return storedKey
 				}
 
-				this.encryptionKey = await ExpoSecureStore.getItemAsync(this.secureStoreKeyEncryptionKey)
+				const newKey = crypto.randomBytes(32).toString("hex")
 
-				if (!this.encryptionKey) {
+				if (available) {
 					logger.warn(
 						"secure-store",
 						"Encryption key not found in keychain — generating new key (first-install or keychain loss)"
 					)
-					this.encryptionKey = crypto.randomBytes(32).toString("hex")
 
-					await ExpoSecureStore.setItemAsync(
-						this.secureStoreKeyEncryptionKey,
-						this.encryptionKey,
-						ENCRYPTION_KEY_KEYCHAIN_OPTIONS
-					)
+					await ExpoSecureStore.setItemAsync(this.secureStoreKeyEncryptionKey, newKey, ENCRYPTION_KEY_KEYCHAIN_OPTIONS)
+				} else {
+					this.mmkv.set(this.secureStoreKeyEncryptionKey, newKey)
 				}
 
-				return this.encryptionKey
+				// Only once it is stored: a key kept after a failed write would encrypt a store that no
+				// later start can open.
+				this.encryptionKey = newKey
+
+				return newKey
 			})
 		)
 	}
@@ -291,9 +289,10 @@ class SecureStore {
 
 			try {
 				// Promote the validated backup into the canonical destination. The destination is
-				// missing/zero here, so a plain move is safe. Use fresh handles so the shared
+				// missing or a zero-byte file here; a move onto an existing file throws without
+				// overwrite, and there is no content to lose. Use fresh handles so the shared
 				// this.secureStoreFile identity is never mutated.
-				new FileSystem.File(file.uri).moveSync(new FileSystem.File(destinationUri))
+				new FileSystem.File(file.uri).moveSync(new FileSystem.File(destinationUri), { overwrite: true })
 			} catch (e) {
 				// Restore failed — leave the backup in place for the next attempt and continue.
 				logger.warn("secure-store", "Backup recovery: failed to promote backup to destination", { backupUri: file.uri, error: e })
@@ -677,8 +676,23 @@ class SecureStore {
 
 const secureStore = new SecureStore()
 
-// Non-pruning: every hook on a key holds the same instance in a ref.
 const secureStoreFlushMutexes = new KeyedSemaphores()
+
+type DirectWrite = { superseded: boolean }
+
+// The direct write queued last on a key; no entry when anything else was queued after it.
+const secureStoreLastDirectWrites = new Map<string, DirectWrite>()
+
+// Every read and write queued on a key goes through here, so the entry above always names the end of the queue.
+async function withFlushPermit<T>(key: string, fn: () => Promise<T>, directWrite?: DirectWrite): Promise<T> {
+	if (directWrite) {
+		secureStoreLastDirectWrites.set(key, directWrite)
+	} else {
+		secureStoreLastDirectWrites.delete(key)
+	}
+
+	return await secureStoreFlushMutexes.for(key).withPermit(fn)
+}
 
 /**
  * Fire-and-forget write for callers that never read the key: subscribers still see the change, but
@@ -686,7 +700,7 @@ const secureStoreFlushMutexes = new KeyedSemaphores()
  */
 export function setSecureStoreValue<T>(key: string, value: T): void {
 	;(async () => {
-		const result = await run(() => secureStoreFlushMutexes.for(key).withPermit(() => secureStore.set(key, value)))
+		const result = await run(() => withFlushPermit(key, () => secureStore.set(key, value)))
 
 		if (!result.success) {
 			logger.error("secure-store", "useSecureStore: set failed", { key, error: result.error })
@@ -698,14 +712,16 @@ export function setSecureStoreValue<T>(key: string, value: T): void {
  * One-off read that waits for the writes already queued on the key by setSecureStoreValue and the hooks.
  */
 export async function settledSecureStoreValue<T>(key: string): Promise<T | null> {
-	return await secureStoreFlushMutexes.for(key).withPermit(() => secureStore.get<T>(key))
+	return await withFlushPermit(key, () => secureStore.get<T>(key))
 }
 
 export function useSecureStore<T>(key: string, initialValue: T): [T, (fn: T | ((prev: T) => T)) => void] {
 	const [state, setState] = useState<T>(() => (cache.secureStore.get(key) as T | undefined) ?? initialValue)
 	const lastValueRef = useRef<T>(state)
-	const flushMutexRef = useRef<Semaphore>(secureStoreFlushMutexes.for(key))
-	const isLocalUpdateRef = useRef<boolean>(false)
+	// Local sets not yet settled, the number of the latest one, and the direct write queued last.
+	const pendingSetsRef = useRef<number>(0)
+	const setSequenceRef = useRef<number>(0)
+	const lastDirectWriteRef = useRef<DirectWrite | null>(null)
 	const initialValueRef = useRef<T>(initialValue)
 
 	const setStateChecked = useCallback(
@@ -722,11 +738,12 @@ export function useSecureStore<T>(key: string, initialValue: T): [T, (fn: T | ((
 	)
 
 	const retrieve = async () => {
+		const sequence = setSequenceRef.current
 		const result = await run(() =>
-			flushMutexRef.current.withPermit(async () => {
+			withFlushPermit(key, async () => {
 				const value = await secureStore.get<T>(key)
 
-				if (value !== null) {
+				if (value !== null && sequence === setSequenceRef.current) {
 					setStateChecked(value)
 				}
 			})
@@ -739,27 +756,66 @@ export function useSecureStore<T>(key: string, initialValue: T): [T, (fn: T | ((
 
 	const set = useCallback(
 		(fn: T | ((prev: T) => T)): void => {
-			isLocalUpdateRef.current = true
+			pendingSetsRef.current += 1
+			setSequenceRef.current += 1
+
+			const sequence = setSequenceRef.current
+			const directWrite: DirectWrite | undefined = typeof fn === "function" ? undefined : { superseded: false }
+
+			if (directWrite && typeof fn !== "function") {
+				// Shown at once, never from inside the queue: a controlled input would be reset to its
+				// older text while an earlier write is still running.
+				setStateChecked(fn)
+
+				const previousWrite = lastDirectWriteRef.current
+
+				// Each write reseals the whole store, so a direct value still waiting is dropped when this
+				// one follows it directly. Anything queued in between must still see it.
+				if (previousWrite && secureStoreLastDirectWrites.get(key) === previousWrite) {
+					previousWrite.superseded = true
+				}
+
+				lastDirectWriteRef.current = directWrite
+			}
+
 			;(async () => {
-				const result = await run(() =>
-					flushMutexRef.current.withPermit(async () => {
-						// For the functional form re-read the freshest persisted value as the merge base
-						// (inside the flush mutex, so a concurrent instance's prior write is already
-						// committed) instead of this instance's optimistic lastValueRef. Otherwise two
-						// overlapping cross-instance sets on the same key compute from a stale base and
-						// the loser silently clobbers the winner — the self-echo flag (isLocalUpdateRef)
-						// drops the winner's secureStoreChange echo while this set() is in flight, so
-						// lastValueRef never catches up. The direct-value form needs no re-read.
-						const now =
-							typeof fn === "function" ? (fn as (prev: T) => T)((await secureStore.get<T>(key)) ?? lastValueRef.current) : fn
+				const result = await withFlushPermit(
+					key,
+					async () => {
+						const written = await run(async () => {
+							if (directWrite?.superseded) {
+								return
+							}
 
-						setStateChecked(now)
+							if (typeof fn !== "function") {
+								await secureStore.set(key, fn)
 
-						await secureStore.set(key, now)
-					})
+								return
+							}
+
+							// For the functional form re-read the freshest persisted value as the merge base
+							// (inside the flush mutex, so a concurrent instance's prior write is already
+							// committed) instead of this instance's optimistic lastValueRef. Otherwise two
+							// overlapping cross-instance sets on the same key compute from a stale base and
+							// the loser silently clobbers the winner — the winner's secureStoreChange echo is
+							// ignored while this set() is pending, so lastValueRef never catches up.
+							const now = (fn as (prev: T) => T)((await secureStore.get<T>(key)) ?? lastValueRef.current)
+
+							// A later set() already shows, or will show, a newer value.
+							if (sequence === setSequenceRef.current) {
+								setStateChecked(now)
+							}
+
+							await secureStore.set(key, now)
+						})
+
+						// Before the permit is released, so the change event of whatever is queued next is not ignored.
+						pendingSetsRef.current -= 1
+
+						return written
+					},
+					directWrite
 				)
-
-				isLocalUpdateRef.current = false
 
 				if (!result.success) {
 					logger.error("secure-store", "useSecureStore: set failed", { key, error: result.error })
@@ -779,7 +835,8 @@ export function useSecureStore<T>(key: string, initialValue: T): [T, (fn: T | ((
 
 	useEffect(() => {
 		return secureStore.subscribeKey(key, change => {
-			if (isLocalUpdateRef.current) {
+			// Own echoes, and changes that a set() still waiting in the queue overwrites.
+			if (pendingSetsRef.current > 0) {
 				return
 			}
 

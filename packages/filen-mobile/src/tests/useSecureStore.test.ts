@@ -83,8 +83,8 @@ vi.mock("@/lib/paths", () => ({
 }))
 
 import { renderHook, act, waitFor } from "@testing-library/react"
-import secureStore, { useSecureStore, setSecureStoreValue } from "@/lib/secureStore"
-import { fs } from "@/tests/mocks/expoFileSystem"
+import secureStore, { useSecureStore, setSecureStoreValue, settledSecureStoreValue } from "@/lib/secureStore"
+import { fs, File } from "@/tests/mocks/expoFileSystem"
 import * as expoSecureStoreMock from "@/tests/mocks/expoSecureStore"
 
 /** Re-initialise the singleton's private fields between tests */
@@ -98,6 +98,47 @@ async function resetSecureStore() {
 	s.directoriesEnsured = false
 
 	await secureStore.init()
+}
+
+/** Holds the next store file write open until release() and counts every one of them. */
+function holdFirstFileWrite() {
+	const originalWrite = File.prototype.write
+
+	let release!: () => void
+	const held = new Promise<void>(resolve => {
+		release = resolve
+	})
+
+	let writes = 0
+
+	const spy = vi.spyOn(File.prototype, "write").mockImplementation(async function (
+		this: File,
+		...args: Parameters<typeof originalWrite>
+	) {
+		writes++
+
+		if (writes === 1) {
+			await held
+		}
+
+		return originalWrite.apply(this, args)
+	})
+
+	return {
+		release,
+		writes: () => writes,
+		restore: () => {
+			release()
+			spy.mockRestore()
+		}
+	}
+}
+
+/** Drops the in-memory copy, so the value comes from the file. */
+async function readFromDisk<T>(key: string): Promise<T | null> {
+	;(secureStore as any).readCache = null
+
+	return await secureStore.get<T>(key)
 }
 
 beforeEach(async () => {
@@ -748,6 +789,213 @@ describe("useSecureStore", () => {
 			// Both hooks must converge on the fully-merged value.
 			expect(hook1.current[0]).toEqual({ a: true, b: true })
 			expect(hook2.current[0]).toEqual({ a: true, b: true })
+		})
+	})
+
+	describe("overlapping local sets", () => {
+		it("shows a direct value at once while an earlier write is held open, and never goes back", async () => {
+			const rendered: string[] = []
+			const { result } = renderHook(() => {
+				const [value, setValue] = useSecureStore("draft", "")
+
+				rendered.push(value)
+
+				return [value, setValue] as const
+			})
+
+			await act(async () => {
+				await settledSecureStoreValue("draft")
+			})
+
+			const disk = holdFirstFileWrite()
+
+			try {
+				await act(async () => {
+					result.current[1]("a")
+				})
+
+				await vi.waitFor(() => expect(disk.writes()).toBe(1))
+
+				act(() => {
+					result.current[1]("ab")
+				})
+
+				expect(result.current[0]).toBe("ab")
+
+				// Two more turns of the queue: the echo of a middle write must not come back either.
+				act(() => {
+					setSecureStoreValue("draft", "external")
+					result.current[1]("abc")
+				})
+
+				expect(result.current[0]).toBe("abc")
+
+				await act(async () => {
+					disk.release()
+
+					await settledSecureStoreValue("draft")
+				})
+			} finally {
+				disk.restore()
+			}
+
+			expect(rendered.filter((value, index) => value !== rendered[index - 1])).toEqual(["", "a", "ab", "abc"])
+			expect(await readFromDisk("draft")).toBe("abc")
+		})
+
+		it("a mount-time read that finishes late does not replace a value set meanwhile", async () => {
+			await secureStore.set("draft", "persisted")
+
+			mockSecureStoreMap.delete("draft")
+
+			const { result } = renderHook(() => useSecureStore("draft", ""))
+
+			act(() => {
+				result.current[1]("typed")
+			})
+
+			const rendered = [result.current[0]]
+
+			await act(async () => {
+				await settledSecureStoreValue("draft")
+			})
+
+			rendered.push(result.current[0])
+
+			expect(rendered).toEqual(["typed", "typed"])
+			expect(await readFromDisk("draft")).toBe("typed")
+		})
+
+		it("a functional update that runs after a later direct set does not replace it", async () => {
+			const rendered: number[] = []
+			const { result } = renderHook(() => {
+				const [value, setValue] = useSecureStore("counter", 0)
+
+				rendered.push(value)
+
+				return [value, setValue] as const
+			})
+
+			await act(async () => {
+				result.current[1](prev => prev + 1)
+				result.current[1](10)
+
+				await settledSecureStoreValue("counter")
+			})
+
+			expect(result.current[0]).toBe(10)
+			expect(rendered).not.toContain(1)
+			expect(await readFromDisk("counter")).toBe(10)
+		})
+
+		it("a functional update after a direct set builds on the direct value", async () => {
+			const { result } = renderHook(() => useSecureStore("counter", 0))
+
+			await act(async () => {
+				result.current[1](10)
+				result.current[1](prev => prev + 1)
+				result.current[1](prev => prev + 1)
+
+				await settledSecureStoreValue("counter")
+			})
+
+			expect(result.current[0]).toBe(12)
+			expect(await readFromDisk("counter")).toBe(12)
+		})
+
+		it("a failed write keeps the shown value and lets later external changes through", async () => {
+			const { result } = renderHook(() => useSecureStore("draft", ""))
+			const setMock = vi.spyOn(secureStore, "set").mockRejectedValueOnce(new Error("disk full"))
+
+			await act(async () => {
+				result.current[1]("typed")
+
+				await settledSecureStoreValue("draft")
+			})
+
+			setMock.mockRestore()
+
+			expect(result.current[0]).toBe("typed")
+
+			await act(async () => {
+				await secureStore.set("draft", "external")
+			})
+
+			expect(result.current[0]).toBe("external")
+		})
+
+		it("writes only the newest of the direct values queued behind a running write", async () => {
+			const { result } = renderHook(() => useSecureStore("draft", ""))
+
+			await act(async () => {
+				await settledSecureStoreValue("draft")
+			})
+
+			const disk = holdFirstFileWrite()
+
+			try {
+				await act(async () => {
+					result.current[1]("1")
+				})
+
+				await vi.waitFor(() => expect(disk.writes()).toBe(1))
+
+				act(() => {
+					for (let i = 2; i <= 20; i++) {
+						result.current[1](String(i))
+					}
+				})
+
+				expect(result.current[0]).toBe("20")
+
+				await act(async () => {
+					disk.release()
+
+					await settledSecureStoreValue("draft")
+				})
+
+				expect(disk.writes()).toBe(2)
+			} finally {
+				disk.restore()
+			}
+
+			expect(result.current[0]).toBe("20")
+			expect(await readFromDisk("draft")).toBe("20")
+		})
+
+		it("keeps a direct write that something else on the key is queued behind", async () => {
+			const { result: hook1 } = renderHook(() => useSecureStore("draft", ""))
+			const { result: hook2 } = renderHook(() => useSecureStore("draft", ""))
+			const written: unknown[] = []
+
+			mockEventEmitter.subscribe("secureStoreChange", (payload: { value: unknown }) => {
+				written.push(payload.value)
+			})
+
+			let settled: string | null = null
+
+			await act(async () => {
+				hook1.current[1]("a")
+				hook2.current[1]("b")
+				hook1.current[1]("c")
+				setSecureStoreValue("draft", "d")
+				hook1.current[1]("e")
+				hook1.current[1](prev => `${prev}f`)
+				hook1.current[1]("g")
+
+				const read = settledSecureStoreValue<string>("draft")
+
+				hook1.current[1]("h")
+
+				settled = await read
+
+				await settledSecureStoreValue("draft")
+			})
+
+			expect(written).toEqual(["a", "b", "c", "d", "e", "ef", "g", "h"])
+			expect(settled).toBe("g")
+			expect(hook1.current[0]).toBe("h")
+			expect(hook2.current[0]).toBe("h")
 		})
 	})
 

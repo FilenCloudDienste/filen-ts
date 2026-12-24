@@ -248,6 +248,43 @@ describe("SecureStore", () => {
 			expect(getItemAsync.mock.calls.length).toBe(firstCallCount)
 		})
 
+		it("retries the keychain write after a failed one instead of using a key that was never saved", async () => {
+			const keychain = new Map<string, string>()
+
+			getItemAsync.mockImplementation(async (k: string) => keychain.get(k) ?? null)
+			setItemAsync.mockImplementation(async (k: string, v: string) => {
+				keychain.set(k, v)
+			})
+			setItemAsync.mockRejectedValueOnce(new Error("keystore"))
+
+			const store1 = createSecureStore()
+
+			await expect(store1.init()).rejects.toThrow("keystore")
+
+			expect(keychain.size).toBe(0)
+
+			await store1.init()
+			await store1.set("client", "session")
+
+			expect(setItemAsync).toHaveBeenCalledTimes(2)
+			expect(await createSecureStore().get("client")).toBe("session")
+		})
+
+		it("retries the MMKV fallback write after a failed one", async () => {
+			isAvailableAsync.mockResolvedValue(false)
+
+			mockMmkv.set.mockImplementationOnce(() => {
+				throw new Error("mmkv")
+			})
+
+			const store = createSecureStore()
+
+			await expect(store.init()).rejects.toThrow("mmkv")
+			await store.init()
+
+			expect(mockMmkv.set).toHaveBeenCalledTimes(2)
+		})
+
 		it("falls back to MMKV when ExpoSecureStore is not available", async () => {
 			isAvailableAsync.mockResolvedValue(false)
 			mockMmkv.getString.mockReturnValue(undefined)
@@ -1346,6 +1383,25 @@ describe("SecureStore", () => {
 
 			// The recovered payload is promoted back into the canonical destination.
 			expect(fs.has(fileUri)).toBe(true)
+		})
+
+		it("recovers from an orphaned backup when the destination is zero bytes", async () => {
+			const store1 = createSecureStore()
+			const keyCapture = captureEncryptionKey()
+
+			await store1.init()
+			await store1.set("client", "stringified-client")
+
+			const encryptionKey = await keyCapture
+			const backupUri = simulateCrashedWriteBackup()
+			const backupBytes = fs.get(backupUri)
+
+			fs.set(fileUri, new Uint8Array())
+
+			getItemAsync.mockResolvedValue(encryptionKey)
+
+			expect(await createSecureStore().get("client")).toBe("stringified-client")
+			expect(fs.get(fileUri)).toEqual(backupBytes)
 		})
 
 		it("init() recovers and re-emits every key from an orphaned backup", async () => {
