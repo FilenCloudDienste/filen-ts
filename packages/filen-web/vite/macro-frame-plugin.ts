@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 import { fileURLToPath } from "node:url"
 import { build, type Connect, type Plugin, type Rolldown } from "vite"
-import { COI_HEADERS } from "./sdk-artifacts-plugin.ts"
+import { COI_HEADERS, buildOnce } from "./shared.ts"
 
 // The macro sandbox's scripts, each a classic script of its own, so neither the
 // interpreter nor the frame's code enters the page's bundle:
@@ -114,14 +114,7 @@ export function macroFrameAsset(): Plugin {
 	let isBuild = false
 	let frameUrl = DEV_FRAME_URL
 	let engineUrl = DEV_ENGINE_URL
-	let scripts: Promise<MacroFrameScripts> | undefined
-	// A failed build is not kept: the dev server's next request builds again (after the source is fixed).
-	const ensureScripts = (): Promise<MacroFrameScripts> =>
-		(scripts ??= buildMacroFrameScripts().catch((error: unknown) => {
-			scripts = undefined
-
-			throw error
-		}))
+	const ensureScripts = buildOnce(buildMacroFrameScripts)
 
 	return {
 		name: "filen:macro-frame",

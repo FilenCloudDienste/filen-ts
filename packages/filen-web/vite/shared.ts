@@ -3,8 +3,8 @@ import { createReadStream, stat } from "node:fs"
 import { join } from "node:path"
 import type { ViteDevServer } from "vite"
 
-// What the Vite asset plugins share: the isolation headers, manifest reading and pin checks, and the dev server's
-// handler for a fixed list of files.
+// What the Vite asset plugins share: the isolation headers, manifest reading and pin checks, the checks and the memo of
+// what they build, and the dev server's handler for a fixed list of files.
 
 export const COI_HEADERS = {
 	"Cross-Origin-Opener-Policy": "same-origin",
@@ -36,6 +36,32 @@ export function verifyPinned(context: { error: (message: string) => never }, sou
 			`${pin.file} is ${String(source.byteLength)} bytes with SHA-256 ${digest}; manifest.json says ${String(pin.bytes)} bytes, ${pin.sha256}`
 		)
 	}
+}
+
+// Runs `build` on the first call and shares its result with every later one. A failed build rejects for the callers that
+// waited for it and is not kept: the next call builds again (the dev server's next request, after the cause is fixed).
+export function buildOnce<T>(build: () => Promise<T>): () => Promise<T> {
+	let result: Promise<T> | undefined
+
+	return () =>
+		(result ??= build().catch((error: unknown) => {
+			result = undefined
+
+			throw error
+		}))
+}
+
+// V8 keeps a script's source for lazy compilation, one byte a character only while every character is Latin-1: a single
+// one above U+00FF doubles it in memory. `charset: "ascii"` escapes what it can; String.raw templates it cannot. The
+// build error for the first such character in `code`, or null when there is none.
+export function latin1Problem(name: string, code: string): string | null {
+	for (let i = 0; i < code.length; i++) {
+		if (code.charCodeAt(i) > 0xff) {
+			return `${name} holds a character above U+00FF near ${JSON.stringify(code.slice(Math.max(0, i - 40), i + 10))}; write it as a \\u escape`
+		}
+	}
+
+	return null
 }
 
 // Serves exactly the `served` paths under `base` from `dir`, so it needs no path containment of its own. A listed

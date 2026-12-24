@@ -22,6 +22,7 @@ import { macroFrameAsset, MACRO_FRAME_ASSET_GLOB, MACRO_FRAME_HEADER_LINES } fro
 import { SINGLETONS } from "./vite/singletons.ts"
 import { assistantModelDev } from "./vite/assistant-model.ts"
 import { MUPDF_WASM_ALIAS } from "./vite/mupdf-wasm.ts"
+import { latin1Problem } from "./vite/shared.ts"
 import { filenHostFamily } from "./vite/filenHosts.ts"
 import { isAllowedModelOrigin } from "./src/features/assistant/runtime/manifest.ts"
 
@@ -126,10 +127,9 @@ function arkTypeJitless(): Plugin {
 	}
 }
 
-// V8 keeps a script's source for lazy compilation, one byte a character only while every character is Latin-1: a
-// single one above U+00FF doubles the bundle's ~16 MB source in memory. Output is written with `charset: "ascii"`,
-// which escapes what it can; String.raw templates it cannot, so the build fails on any left. Unminified builds (the
-// bundle tests) keep comments, which may hold anything, and are not checked.
+// Keeps the bundle's ~16 MB source at one byte a character in memory (latin1Problem): output is written with
+// `charset: "ascii"`, and the build fails on any character above U+00FF left. Unminified builds (the bundle tests) keep
+// comments, which may hold anything, and are not checked.
 function latin1Output(): Plugin {
 	let minified = true
 
@@ -149,12 +149,10 @@ function latin1Output(): Plugin {
 					continue
 				}
 
-				for (let i = 0; i < chunk.code.length; i++) {
-					if (chunk.code.charCodeAt(i) > 0xff) {
-						this.error(
-							`${chunk.fileName} holds a character above U+00FF near ${JSON.stringify(chunk.code.slice(Math.max(0, i - 40), i + 10))}; write it as a \\u escape`
-						)
-					}
+				const problem = latin1Problem(chunk.fileName, chunk.code)
+
+				if (problem !== null) {
+					this.error(problem)
 				}
 			}
 		}

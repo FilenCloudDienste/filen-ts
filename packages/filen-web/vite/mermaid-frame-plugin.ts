@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 import { fileURLToPath } from "node:url"
 import { build, type Plugin, type Rolldown } from "vite"
-import { COI_HEADERS } from "./sdk-artifacts-plugin.ts"
+import { COI_HEADERS, buildOnce, latin1Problem } from "./shared.ts"
 
 // The diagram frame's script (src/mermaidFrame/entry.ts): mermaid and the frame's host, built as ONE classic script of
 // its own, so mermaid never enters the page's bundle. A build emits it at /assets/mermaid-frame-<hash>.js (the first 8
@@ -23,7 +23,8 @@ const SOURCE_ROOT = fileURLToPath(new URL("../src", import.meta.url))
 // The frame fixes the dagre layout, so mermaid's ELK loader is never called: elkjs is replaced, not shipped.
 const ELK_STUB = fileURLToPath(new URL("../src/mermaidFrame/elkStub.ts", import.meta.url))
 
-async function buildFrameScript(): Promise<string> {
+// Exported for the tests.
+export async function buildMermaidFrameScript(): Promise<string> {
 	const result = await build({
 		configFile: false,
 		logLevel: "warn",
@@ -41,7 +42,7 @@ async function buildFrameScript(): Promise<string> {
 			reportCompressedSize: false,
 			lib: { entry: ENTRY, name: "filenMermaidFrame", formats: ["iife"], fileName: () => "mermaid-frame.js" },
 			// One file: a classic script cannot load chunks, and the frame's policy admits this script alone.
-			rolldownOptions: { output: { codeSplitting: false, comments: { annotation: false } } }
+			rolldownOptions: { output: { codeSplitting: false, charset: "ascii", comments: { annotation: false } } }
 		}
 	})
 	const outputs = (Array.isArray(result) ? result : [result]) as Rolldown.RolldownOutput[]
@@ -51,14 +52,20 @@ async function buildFrameScript(): Promise<string> {
 		throw new Error(`mermaid-frame: expected one script, got ${String(chunks.length)}`)
 	}
 
-	return chunks[0].code
+	const { code } = chunks[0]
+	const problem = latin1Problem("mermaid-frame", code)
+
+	if (problem !== null) {
+		throw new Error(problem)
+	}
+
+	return code
 }
 
 export function mermaidFrameAsset(): Plugin {
 	let isBuild = false
 	let scriptUrl = DEV_URL
-	let script: Promise<string> | undefined
-	const ensureScript = (): Promise<string> => (script ??= buildFrameScript())
+	const ensureScript = buildOnce(buildMermaidFrameScript)
 
 	return {
 		name: "filen:mermaid-frame",

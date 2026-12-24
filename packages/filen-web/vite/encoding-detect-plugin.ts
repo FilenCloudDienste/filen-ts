@@ -2,7 +2,7 @@ import { createHash } from "node:crypto"
 import { readFileSync } from "node:fs"
 import type { Plugin } from "vite"
 import { WASM_PATH, buildWasm } from "@filen/encoding-detect/build-wasm"
-import { COI_HEADERS } from "./sdk-artifacts-plugin.ts"
+import { COI_HEADERS, buildOnce } from "./shared.ts"
 
 // @filen/encoding-detect's wasm module (chardetng), served from 'self'. Built from source (cargo, incremental) at build
 // start, and on the dev server's first request for it; a build emits it under /assets/encoding-detect/ with the first 8
@@ -14,9 +14,8 @@ const RESOLVED_ID = `\0${VIRTUAL_ID}`
 export function encodingDetectAsset(): Plugin {
 	let build = false
 	let wasmUrl = DEV_URL
-	let wasm: Promise<unknown> | undefined
 	// A dev server and the test runner only build the module when a page first asks for it.
-	const ensureWasm = (): Promise<unknown> => (wasm ??= buildWasm())
+	const ensureWasm = buildOnce(buildWasm)
 
 	return {
 		name: "filen:encoding-detect",

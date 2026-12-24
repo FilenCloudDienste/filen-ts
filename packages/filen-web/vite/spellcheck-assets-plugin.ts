@@ -6,7 +6,7 @@ import { promisify } from "node:util"
 import { gzip as gzipCallback } from "node:zlib"
 import type { Plugin } from "vite"
 import { WASM_PATH, buildWasm } from "@filen/spellcheck/build-wasm"
-import { COI_HEADERS, type PinnedFile, record, sha256, verifyPinned } from "./shared.ts"
+import { COI_HEADERS, type PinnedFile, buildOnce, record, sha256, verifyPinned } from "./shared.ts"
 
 // @filen/spellcheck's wasm engine, its dictionaries and their licence files, served from 'self'. The engine
 // is built from source (cargo, incremental) and the dictionaries from their pinned upstream sources into
@@ -105,13 +105,11 @@ export function spellcheckAssets(): Plugin {
 	const notices = new Map(dictionaries.flatMap(dictionary => dictionary.notices).map(file => [file.file, file]))
 	let build = false
 	let wasmUrl = `${SPELLCHECK_BASE}${WASM_NAME}`
-	let wasm: Promise<unknown> | undefined
 
 	// A dev server and the test runner only build the engine when a page first asks for it.
-	let built: Promise<void> | undefined
-	const ensureWasm = (): Promise<unknown> => (wasm ??= buildWasm())
+	const ensureWasm = buildOnce(buildWasm)
 	// Downloads, verifies and builds the dictionaries the first time; afterwards a stamp check.
-	const ensureDictionaries = (): Promise<void> => (built ??= buildDictionaries())
+	const ensureDictionaries = buildOnce(buildDictionaries)
 
 	return {
 		name: "filen:spellcheck-assets",

@@ -4,6 +4,7 @@ import { basename, dirname, join } from "node:path"
 import { pipeline } from "node:stream/promises"
 import type { Plugin } from "vite"
 import type { AssistantModelFile, AssistantModelManifest } from "../src/features/assistant/runtime/manifest.ts"
+import { buildOnce } from "./shared.ts"
 
 const SPLIT_NAME = /^(.*)-(\d{5})-of-(\d{5})\.gguf$/
 
@@ -50,7 +51,6 @@ const DEV_PREFIX = "/__assistant-model/"
 // against any local GGUF. The client asks here only in dev builds without VITE_ASSISTANT_MODEL_BASE_URL.
 export function assistantModelDev(): Plugin {
 	const path = process.env["FILEN_ASSISTANT_DEV_GGUF"]
-	let manifest: Promise<AssistantModelManifest> | null = null
 
 	return {
 		name: "filen:assistant-model-dev",
@@ -61,6 +61,17 @@ export function assistantModelDev(): Plugin {
 			}
 
 			const files = new Map(modelFiles(path).map(file => [basename(file), file]))
+			const ensureManifest = buildOnce(async (): Promise<AssistantModelManifest> => {
+				const shards = await describeModelShards(path)
+
+				return {
+					id: `dev-${shards[0]?.sha256.slice(0, 12) ?? "model"}`,
+					label: basename(path),
+					license: { name: "local", url: "" },
+					source: { repo: "local", revision: "" },
+					shards
+				}
+			})
 
 			server.middlewares.use((request, response, next) => {
 				const url = (request.url ?? "").split("?")[0] ?? ""
@@ -74,15 +85,7 @@ export function assistantModelDev(): Plugin {
 				const name = decodeURIComponent(url.slice(DEV_PREFIX.length))
 
 				if (name === "manifest.json") {
-					manifest ??= describeModelShards(path).then(shards => ({
-						id: `dev-${shards[0]?.sha256.slice(0, 12) ?? "model"}`,
-						label: basename(path),
-						license: { name: "local", url: "" },
-						source: { repo: "local", revision: "" },
-						shards
-					}))
-
-					void manifest.then(
+					ensureManifest().then(
 						current => {
 							response.setHeader("Content-Type", "application/json")
 							response.end(JSON.stringify(current))
