@@ -302,6 +302,163 @@ describe("page rail", () => {
 		expect(handlers.onMarquee).toHaveBeenCalledWith([1, 2, 4, 5], true)
 	})
 
+	it("keeps the selection when its scrollbar is pressed", () => {
+		const handlers = renderRail({ layout: "grid", cellChrome: 12 })
+		const list = listbox()
+
+		list.setPointerCapture = () => undefined
+		// A 16 px scrollbar beside the 400 px of content.
+		vi.spyOn(list, "getBoundingClientRect").mockReturnValue({ top: 0, left: 0, width: 416, height: 600 } as DOMRect)
+
+		const pointer = (type: string): void => {
+			act(() =>
+				list.dispatchEvent(
+					new PointerEvent(type, { bubbles: true, button: 0, pointerId: 2, pointerType: "mouse", clientX: 408, clientY: 100 })
+				)
+			)
+		}
+
+		pointer("pointerdown")
+		list.scrollTop = 340
+		pointer("pointerup")
+		expect(handlers.onMarquee).not.toHaveBeenCalled()
+	})
+
+	describe("scrolled under a pointer held still", () => {
+		let frames: Map<number, FrameRequestCallback>
+		let scrolledTo: number
+
+		beforeEach(() => {
+			let nextFrame = 0
+
+			frames = new Map()
+			scrolledTo = 0
+			vi.spyOn(globalThis, "requestAnimationFrame").mockImplementation(callback => {
+				frames.set(++nextFrame, callback)
+
+				return nextFrame
+			})
+			vi.spyOn(globalThis, "cancelAnimationFrame").mockImplementation(id => {
+				frames.delete(id)
+			})
+		})
+
+		// One rendering update: the scroll event of a moved list, then the frame callbacks.
+		const frame = (): void => {
+			act(() => {
+				const list = listbox()
+
+				if (list.scrollTop !== scrolledTo) {
+					scrolledTo = list.scrollTop
+					list.dispatchEvent(new Event("scroll"))
+				}
+
+				const due = [...frames.values()]
+
+				frames.clear()
+
+				for (const callback of due) callback(0)
+			})
+		}
+
+		const pointer = (type: string, target: HTMLElement, x: number, y: number): void => {
+			act(() =>
+				target.dispatchEvent(
+					new PointerEvent(type, {
+						bubbles: true,
+						button: 0,
+						buttons: 1,
+						pointerId: 3,
+						pointerType: "mouse",
+						clientX: x,
+						clientY: y
+					})
+				)
+			)
+		}
+
+		const setup = (props: Partial<PageRailProps> = {}) => {
+			const handlers = renderRail(props)
+			const list = listbox()
+
+			list.setPointerCapture = () => undefined
+			vi.spyOn(list, "getBoundingClientRect").mockReturnValue({ top: 0, left: 0, width: 400, height: 600 } as DOMRect)
+
+			return { handlers, list }
+		}
+
+		const markerTop = (): number => parseFloat(host.querySelector<HTMLElement>(".fo-page-rail-drop")?.style.top ?? "NaN")
+		const marqueeBottom = (): number => {
+			const style = host.querySelector<HTMLElement>(".fo-page-rail-marquee")?.style
+
+			return parseFloat(style?.top ?? "NaN") + parseFloat(style?.height ?? "NaN")
+		}
+
+		it("moves the drop marker with the edge scroll and drops where it stands", () => {
+			const { handlers, list } = setup()
+			const first = host.querySelector<HTMLElement>("[data-fo-index='0']")
+
+			if (first === null) throw new Error("no page")
+
+			pointer("pointerdown", first, 20, 20)
+			pointer("pointermove", list, 60, 580)
+			// The loop runs already: its later frames follow this position, not the first.
+			pointer("pointermove", list, 60, 590)
+			expect(markerTop()).toBe(527)
+
+			for (let step = 0; step < 40; step++) frame()
+
+			expect(list.scrollTop).toBe(640)
+			// 640 + 590 is in the first half of the tenth of the 132 px rows.
+			expect(markerTop()).toBe(9 * 132 - 1)
+			pointer("pointerup", list, 60, 590)
+			expect(handlers.onMove).toHaveBeenCalledWith(9)
+
+			// Released: a scroll brings no marker back.
+			list.scrollTop = 0
+			frame()
+			frame()
+			expect(host.querySelector(".fo-page-rail-drop")).toBeNull()
+		})
+
+		it("grows the marquee with the edge scroll", () => {
+			const { handlers, list } = setup({ layout: "grid", cellChrome: 12 })
+
+			pointer("pointerdown", list, 390, 5)
+			pointer("pointermove", list, 250, 590)
+			expect(marqueeBottom()).toBe(590)
+
+			for (let step = 0; step < 20; step++) frame()
+
+			expect(list.scrollTop).toBe(320)
+			expect(marqueeBottom()).toBe(910)
+			pointer("pointerup", list, 250, 590)
+			// The last column of rows 0 to 6.
+			expect(handlers.onMarquee).toHaveBeenCalledWith([2, 5, 8, 11, 14, 17, 20], false)
+		})
+
+		it("follows a wheel scroll away from the edges", () => {
+			const { list } = setup({ layout: "grid", cellChrome: 12 })
+
+			pointer("pointerdown", list, 390, 5)
+			pointer("pointermove", list, 250, 300)
+			list.scrollTop = 200
+			frame()
+			expect(marqueeBottom()).toBe(500)
+		})
+
+		it("ends the marquee at the content's end, so the box never makes the list longer", () => {
+			// Five rows of 132 px in the 600 px view.
+			const { list } = setup({ count: 5 })
+
+			pointer("pointerdown", list, 390, 5)
+			pointer("pointermove", list, 250, 700)
+			list.scrollTop = 60
+			frame()
+			expect(marqueeBottom()).toBe(660)
+		})
+	})
+
 	it("reads the host's announcement in a polite live region", () => {
 		renderRail({ announcement: "Page 3 moved to position 2" })
 

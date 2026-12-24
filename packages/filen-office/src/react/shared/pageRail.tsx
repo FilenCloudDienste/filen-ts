@@ -1,5 +1,6 @@
 import {
 	useEffect,
+	useEffectEvent,
 	useId,
 	useLayoutEffect,
 	useRef,
@@ -273,6 +274,8 @@ export function PageRail({
 	// A drag just ended: the click its release fires selects nothing.
 	const dragged = useRef(false)
 	const edgeScroll = useRef<{ frame: number; speed: number }>({ frame: 0, speed: 0 })
+	// Where a drag or a marquee last had the pointer: held still, it fires no move while the content scrolls under it.
+	const pointer = useRef({ clientX: 0, clientY: 0 })
 	// Roving focus: whether the focus is in the rail (it stays so when its focused item is removed, which moves the
 	// focus to the body without saying where), and the count it was last laid out with.
 	const focusWithin = useRef(false)
@@ -287,6 +290,43 @@ export function PageRail({
 	const visible = rowRange(rows, viewport.offset, viewport.size, 0)
 	const selectedIndex = Math.max(0, Math.min(count - 1, current))
 	const currentRow = rows.rowOf[selectedIndex] ?? -1
+
+	// A pointer's position along and across the rail's content, kept inside its length: a marquee drawn past it would
+	// make the rail longer, and the edge scroll endless.
+	const contentPoint = (event: { readonly clientX: number; readonly clientY: number }): { along: number; across: number } => {
+		const container = containerRef.current
+
+		if (container === null) return { along: 0, across: 0 }
+
+		const box = container.getBoundingClientRect()
+		const x = event.clientX - box.left + container.scrollLeft
+		const y = event.clientY - box.top + container.scrollTop
+		const length = Math.max(total, vertical ? container.clientHeight : container.clientWidth)
+		const along = Math.max(0, Math.min(length, vertical ? y : x))
+
+		return { along, across: vertical ? x : y }
+	}
+
+	const dropAt = (event: { readonly clientX: number; readonly clientY: number }): number => {
+		const point = contentPoint(event)
+
+		return dropBefore(rows, count, point.along, grid ? { position: point.across, cell } : undefined)
+	}
+
+	// Keeps the drop marker and the marquee under the pointer when the rail scrolls (at its edge, by the wheel).
+	const followScroll = useEffectEvent((): void => {
+		if (press.current?.dragging === true) setDrop(dropAt(pointer.current))
+
+		if (marquee === undefined) return
+
+		const { along, across } = contentPoint(pointer.current)
+
+		setMarquee(previous =>
+			previous === undefined || (previous.toAlong === along && previous.toAcross === across)
+				? previous
+				: { ...previous, toAlong: along, toAcross: across }
+		)
+	})
 
 	useEffect(() => {
 		const container = containerRef.current
@@ -304,6 +344,7 @@ export function PageRail({
 			setViewport(previous =>
 				previous.offset === offset && previous.size === size && previous.cross === cross ? previous : { offset, size, cross }
 			)
+			followScroll()
 		}
 		const schedule = (): void => {
 			if (frame === 0) frame = requestAnimationFrame(read)
@@ -381,25 +422,6 @@ export function PageRail({
 	const optionId = (index: number): string => `${ids}-item-${String(index)}`
 	const isSelected = (index: number): boolean => index === selectedIndex || selected?.has(index) === true
 
-	// A pointer's position along and across the rail's content.
-	const contentPoint = (event: { readonly clientX: number; readonly clientY: number }): { along: number; across: number } => {
-		const container = containerRef.current
-
-		if (container === null) return { along: 0, across: 0 }
-
-		const box = container.getBoundingClientRect()
-		const x = event.clientX - box.left + container.scrollLeft
-		const y = event.clientY - box.top + container.scrollTop
-
-		return vertical ? { along: y, across: x } : { along: x, across: y }
-	}
-
-	const dropAt = (event: { readonly clientX: number; readonly clientY: number }): number => {
-		const point = contentPoint(event)
-
-		return dropBefore(rows, count, point.along, grid ? { position: point.across, cell } : undefined)
-	}
-
 	const stopEdgeScroll = (): void => {
 		if (edgeScroll.current.frame !== 0) cancelAnimationFrame(edgeScroll.current.frame)
 
@@ -451,8 +473,16 @@ export function PageRail({
 		// Only from the background: a press on an item selects or drags it.
 		if (event.target instanceof Element && event.target.closest("[role=option]") !== null) return
 
+		const bounds = container.getBoundingClientRect()
+		const x = event.clientX - bounds.left - container.clientLeft
+		const y = event.clientY - bounds.top - container.clientTop
+
+		// Nor from the scrollbar, whose press scrolls.
+		if (x < 0 || y < 0 || x >= container.clientWidth || y >= container.clientHeight) return
+
 		const point = contentPoint(event)
 
+		pointer.current = { clientX: event.clientX, clientY: event.clientY }
 		container.setPointerCapture(event.pointerId)
 		setMarquee({
 			pointerId: event.pointerId,
@@ -468,6 +498,7 @@ export function PageRail({
 		if (marquee !== undefined && marquee.pointerId === event.pointerId) {
 			const point = contentPoint(event)
 
+			pointer.current = { clientX: event.clientX, clientY: event.clientY }
 			setMarquee({ ...marquee, toAlong: point.along, toAcross: point.across })
 			updateEdgeScroll(event)
 
@@ -497,6 +528,7 @@ export function PageRail({
 
 		const before = dropAt(event)
 
+		pointer.current = { clientX: event.clientX, clientY: event.clientY }
 		setDrop(previous => (previous === before ? previous : before))
 		updateEdgeScroll(event)
 	}
