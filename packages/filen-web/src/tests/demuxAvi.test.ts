@@ -691,3 +691,390 @@ describe("AVI demuxer over a long all-intra idx1", () => {
 		expect(outsideIndex).toBeLessThan(1024 * 1024)
 	})
 })
+
+// ── Files written by hand: sound cut anywhere, and several segments ──
+
+interface FileChunk {
+	id: string
+	data: Uint8Array
+}
+
+const audioStrl = (tag: number, scale: number, rate: number, sampleSize: number, ...index: number[][]): number[] =>
+	list(
+		"strl",
+		chunk("strh", [
+			...encoder.encode("auds"),
+			...le(0, 16),
+			...le(scale, 4),
+			...le(rate, 4),
+			...le(0, 4),
+			...le(0xffff, 4),
+			...le(0, 8),
+			...le(sampleSize, 4),
+			...le(0, 8)
+		]),
+		chunk("strf", [...le(tag, 2), ...le(6, 2), ...le(48000, 4), ...le(rate, 4), ...le(1, 2), ...le(0, 2)]),
+		...index
+	)
+
+const videoStrl = (length: number, ...index: number[][]): number[] =>
+	list(
+		"strl",
+		chunk("strh", [
+			...encoder.encode("vids"),
+			...le(0, 16),
+			...le(1, 4),
+			...le(25, 4),
+			...le(0, 4),
+			...le(length, 4),
+			...le(0, 8),
+			...le(0, 4),
+			...le(0, 8)
+		]),
+		chunk("strf", [...le(40, 4), ...le(64, 4), ...le(36, 4), ...le(1, 2), ...le(24, 2), ...encoder.encode("XVID"), ...le(0, 20)]),
+		...index
+	)
+
+function join8(...parts: (Uint8Array | number[])[]): Uint8Array {
+	const out = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0))
+	let at = 0
+
+	for (const part of parts) {
+		out.set(part, at)
+		at += part.length
+	}
+
+	return out
+}
+
+// One RIFF segment, and where its chunks' headers are in it; `after` follows its movi list.
+function segment(type: "AVI " | "AVIX", head: number[], chunks: FileChunk[], after: number[] = []): { bytes: Uint8Array; at: number[] } {
+	const parts: Uint8Array[] = []
+	const at: number[] = []
+	const moviStart = 12 + head.length + 12
+	let length = 0
+
+	for (const { id, data } of chunks) {
+		at.push(moviStart + length)
+		parts.push(join8(encoder.encode(id), le(data.length, 4), data, data.length % 2 === 1 ? [0] : []))
+		length += parts.at(-1)?.length ?? 0
+	}
+
+	const body = 4 + head.length + 12 + length + after.length
+
+	return {
+		bytes: join8(
+			encoder.encode("RIFF"),
+			le(body, 4),
+			encoder.encode(type),
+			head,
+			encoder.encode("LIST"),
+			le(4 + length, 4),
+			encoder.encode("movi"),
+			...parts,
+			after
+		),
+		at
+	}
+}
+
+const headerList = (...strls: number[][]): number[] => list("hdrl", chunk("avih", le(0, 56)), ...strls)
+
+function cut(stream: Uint8Array, size: number, id: string): FileChunk[] {
+	return Array.from({ length: Math.ceil(stream.length / size) }, (_, i) => ({ id, data: stream.subarray(i * size, (i + 1) * size) }))
+}
+
+// 448 kbit/s AC-3 at 48 kHz: 1792-byte frames of 32 ms, each with a sync word and a plausible header inside.
+function ac3Frames(count: number): Uint8Array[] {
+	return Array.from({ length: count }, (_, i) => {
+		const frame = new Uint8Array(1792).fill(1 + (i % 250))
+
+		frame.set([0x0b, 0x77, 0, 0, 0x1e, 0x40])
+		frame.set([0x0b, 0x77, 0, 0, 0x10, 0x40], 700)
+
+		return frame
+	})
+}
+
+// DTS cores at 48 kHz: 1006-byte frames of 512 samples, each with an extension substream of `extension` bytes.
+function dtsUnits(count: number, extension: number): Uint8Array[] {
+	return Array.from({ length: count }, (_, i) => {
+		const unit = new Uint8Array(1006 + extension).fill(1 + (i % 100))
+		// Sync; normal frame, no CRC, 16 blocks; the frame's size; two channels, 48 kHz.
+		const header = ["1", "11111", "0", "0001111", "00001111101101", "000010", "1101"].join("").padEnd(96, "0")
+
+		unit.set([0x7f, 0xfe, 0x80, 0x01])
+		unit.set(
+			Array.from({ length: 12 }, (_, byte) => parseInt(header.slice(byte * 8, byte * 8 + 8), 2)),
+			4
+		)
+
+		return unit
+	})
+}
+
+async function soundOf(bytes: Uint8Array): Promise<EncodedPacket[]> {
+	return all(await sinkOf(new Input({ formats: [AVI], source: new BufferSource(bytes) }).getPrimaryAudioTrack()))
+}
+
+// Every unit once, in order, back to back in time.
+function expectUnits(packets: EncodedPacket[], units: Uint8Array[], seconds: number, label: string): void {
+	expect(packets, label).toHaveLength(units.length)
+
+	for (const [i, packet] of packets.entries()) {
+		expect(Buffer.compare(packet.data, defined(units[i])), `${label}, unit ${String(i)}`).toBe(0)
+		expect(packet.timestamp, `${label}, unit ${String(i)}`).toBeCloseTo(i * seconds, 3)
+	}
+}
+
+describe("AVI demuxer over AC-3 and DTS", () => {
+	const ac3File = (units: Uint8Array[], size: number): Uint8Array =>
+		segment("AVI ", headerList(audioStrl(0x2000, 1, 56000, 1)), cut(join8(...units), size, "00wb")).bytes
+
+	it("gives AC-3 a frame a packet, to the last one, wherever the chunks are cut", async () => {
+		const frames = ac3Frames(400)
+
+		// A picture's worth, half a second, less than a frame, one frame, several.
+		for (const size of [2240, 28000, 1000, 1792, 1792 * 3]) {
+			expectUnits(await soundOf(ac3File(frames, size)), frames, 0.032, String(size))
+		}
+	})
+
+	it("keeps a DTS core and its extension substream in one packet, to the last one, wherever the chunks are cut", async () => {
+		for (const extension of [0, 700]) {
+			const units = dtsUnits(500, extension)
+			const rate = ((1006 + extension) * 48000) / 512
+
+			for (const size of [2240, 1006 + extension, 28000]) {
+				const strl = audioStrl(0x2001, 1000, Math.round(rate * 1000), 1)
+				const { bytes } = segment("AVI ", headerList(strl), cut(join8(...units), size, "00wb"))
+
+				expectUnits(await soundOf(bytes), units, 512 / 48000, `${String(extension)} ${String(size)}`)
+			}
+		}
+	})
+
+	it("starts at a real frame after a seek into the middle of one", async () => {
+		const frames = ac3Frames(4000)
+		const chunks = cut(join8(...frames), 2240, "00wb")
+		const idx1 = chunk(
+			"idx1",
+			chunks.flatMap((entry, i) => [...encoder.encode("00wb"), ...le(0x10, 4), ...le(4 + i * 2248, 4), ...le(entry.data.length, 4)])
+		)
+		const { bytes } = segment("AVI ", headerList(audioStrl(0x2000, 1, 56000, 1)), chunks)
+		const input = new Input({ formats: [AVI], source: new BufferSource(join8(bytes, idx1)) })
+		const sink = await sinkOf(input.getPrimaryAudioTrack())
+		let packet = await sink.getPacket(100)
+
+		for (let i = 0; i < 40; i++) {
+			const { data, timestamp } = defined(packet)
+			const index = Math.round(timestamp / 0.032)
+
+			// The first is timed by its chunk, less than a frame early.
+			expect([data.length, data[0], data[1], data[4]], String(i)).toEqual([1792, 0x0b, 0x77, 0x1e])
+			expect([index % 250, (index + 1) % 250], String(i)).toContain(defined(data[10]) - 1)
+			packet = await sink.getNextPacket(defined(packet))
+		}
+	})
+
+	it("passes chunks whole where they hold no header known here", async () => {
+		// Byte-swapped AC-3.
+		const chunks = ac3Frames(100).map(frame => frame.map((_, i) => frame[i ^ 1] ?? 0))
+		const { bytes } = segment(
+			"AVI ",
+			headerList(audioStrl(0x2000, 1536, 48000, 0)),
+			chunks.map(data => ({ id: "00wb", data }))
+		)
+
+		expectUnits(await soundOf(bytes), chunks, 0.032, "swapped")
+	})
+
+	it("gives a packet a chunk where each holds one frame and a few bytes more", async () => {
+		// E-AC-3 at 48 kHz: a 1024-byte independent frame and its 512-byte dependent one.
+		const eac3 = Array.from({ length: 300 }, (_, i) => {
+			const unit = new Uint8Array(1536).fill(1 + (i % 100))
+
+			unit.set([0x0b, 0x77, 0x01, 0xff, 0x3f, 0x80])
+			unit.set([0x0b, 0x77, 0x40, 0xff, 0x3f, 0x80], 1024)
+
+			return unit
+		})
+
+		for (const frames of [ac3Frames(300), eac3]) {
+			for (const padding of [1, 2, 8, 14, 15, 16, 40]) {
+				const chunks = frames.map(frame => join8(frame, new Uint8Array(padding)))
+				const { bytes } = segment(
+					"AVI ",
+					headerList(audioStrl(0x2000, 1536, 48000, 0)),
+					chunks.map(data => ({ id: "00wb", data }))
+				)
+
+				// More than a header's length after the first frame says nothing about it: the chunks pass whole.
+				expectUnits(await soundOf(bytes), padding < 16 ? frames : chunks, 0.032, `padding ${String(padding)}`)
+			}
+		}
+	})
+
+	it("holds no chunk back past the one that shows it starts no frame, however many come", async () => {
+		// Every chunk opens with a header stating 1792 bytes that other data follows, one chunk or three later.
+		for (const size of [1000, 590]) {
+			const chunks = Array.from({ length: 5000 }, (_, i) => {
+				const data = new Uint8Array(size).fill(1 + (i % 250))
+
+				data.set([0x0b, 0x77, 0, 0, 0x1e, 0x40])
+
+				return data
+			})
+			const { bytes } = segment(
+				"AVI ",
+				headerList(audioStrl(0x2000, 1536, 48000, 0)),
+				chunks.map(data => ({ id: "00wb", data }))
+			)
+
+			expectUnits(await soundOf(bytes), chunks, 0.032, String(size))
+		}
+	})
+})
+
+describe("AVI demuxer over several segments", () => {
+	const PER_SEGMENT = 40
+	const SEGMENTS = 3
+	const FRAME_COUNT = PER_SEGMENT * SEGMENTS
+	// 40 ms of sound a picture: never a whole number of its 32 ms frames, so segments end inside one.
+	const sound = ac3Frames((FRAME_COUNT * 40) / 32)
+	const SOUND_CHUNK = 2240
+
+	// A picture (keys every 10) of 9000 bytes and its sound, a segment at a time, an index list after each movi list.
+	function file(superIndexes: boolean): { bytes: Uint8Array; ends: number[] } {
+		const stream = join8(...sound)
+		const chunks = Array.from({ length: FRAME_COUNT }, (_, i): FileChunk[] => [
+			{ id: "00dc", data: new Uint8Array(9000).fill(i) },
+			{ id: "01wb", data: stream.subarray(i * SOUND_CHUNK, (i + 1) * SOUND_CHUNK) }
+		])
+		let index: [number[], number[]] = [[], []]
+		let bytes: Uint8Array = new Uint8Array()
+		let ends: number[] = []
+
+		// The second pass has the positions the first one found.
+		for (let pass = 0; pass < 2; pass++) {
+			const head = headerList(
+				videoStrl(FRAME_COUNT, ...(superIndexes ? [superIndexOf(index[0], 1)] : [])),
+				audioStrl(0x2000, 1, 56000, 1, ...(superIndexes ? [superIndexOf(index[1], SOUND_CHUNK)] : []))
+			)
+
+			bytes = new Uint8Array()
+			ends = []
+			index = [[], []]
+
+			for (let i = 0; i < SEGMENTS; i++) {
+				const own = chunks.slice(i * PER_SEGMENT, (i + 1) * PER_SEGMENT).flat()
+				const start = bytes.length
+				const { at } = segment(i === 0 ? "AVI " : "AVIX", i === 0 ? head : [], own)
+				const entries = (stream: number): [number, number, boolean][] =>
+					at.flatMap((position, n) =>
+						n % 2 === stream
+							? [[start + position + 8, own[n]?.data.length ?? 0, stream === 1 || ((n >> 1) + i * PER_SEGMENT) % 10 === 0]]
+							: []
+					)
+				const ix = [standardIndex("ix00", "00dc", 0, entries(0)), standardIndex("ix01", "01wb", 0, entries(1))]
+				const { bytes: part } = segment(i === 0 ? "AVI " : "AVIX", i === 0 ? head : [], own, ix.flat())
+
+				bytes = join8(bytes, part)
+				ends.push(bytes.length)
+				index[0].push(bytes.length - (ix[0]?.length ?? 0) - (ix[1]?.length ?? 0))
+				index[1].push(bytes.length - (ix[1]?.length ?? 0))
+			}
+		}
+
+		return { bytes, ends }
+	}
+
+	const superIndexOf = (positions: number[], ticks: number): number[] =>
+		superIndex(
+			"00dc",
+			Array.from({ length: SEGMENTS }, (_, i) => [positions[i] ?? 0, 32 + 8 * PER_SEGMENT, PER_SEGMENT * ticks])
+		)
+
+	it("reads on through every segment, sound cut by a segment's end included", async () => {
+		const { bytes } = file(true)
+		const pictures = await picturesOf(bytes)
+
+		expect(pictures.map(packet => packet.data[0])).toEqual(Array.from({ length: FRAME_COUNT }, (_, i) => i))
+		expect(pictures.map(packet => Math.round(packet.timestamp * 25))).toEqual(Array.from({ length: FRAME_COUNT }, (_, i) => i))
+		expectUnits(await soundOf(bytes), sound, 0.032, "segments")
+	})
+
+	it("seeks into a later segment, by its index or by reading on, and plays to the end from there", async () => {
+		for (const indexed of [true, false]) {
+			const input = inputOf(file(indexed).bytes)
+			const sink = await sinkOf(input.getPrimaryVideoTrack())
+			let packet = await sink.getKeyPacket(4.2)
+
+			expect(packet?.data[0], String(indexed)).toBe(105)
+			expect(packet?.timestamp).toBeCloseTo(4.2, 6)
+
+			for (let i = 106; i < FRAME_COUNT; i++) {
+				packet = await sink.getNextPacket(defined(packet))
+				expect(packet?.data[0]).toBe(i)
+			}
+
+			expect(await sink.getNextPacket(defined(packet))).toBeNull()
+
+			const heard = defined(await (await sinkOf(input.getPrimaryAudioTrack())).getPacket(4.5))
+
+			expect(Buffer.compare(heard.data, defined(sound[Math.round(heard.timestamp / 0.032)]))).toBe(0)
+		}
+	})
+
+	it("looks for a segment only once the ones before it are used up", async () => {
+		const { bytes, ends } = file(true)
+		const reads: [number, number][] = []
+		const video = await sinkOf(inputOf(bytes, reads).getPrimaryVideoTrack())
+
+		await video.getFirstPacket()
+		expect(reads.every(([, end]) => end <= defined(ends[0]))).toBe(true)
+	})
+
+	// A seek aborts the reads under way and goes on with the same reader.
+	it("looks for a segment again after a read of its headers failed", async () => {
+		const { bytes, ends } = file(false)
+
+		// The segment's own header, and that of its movi list.
+		for (const read of [12, 24]) {
+			let failing = true
+			const input = new Input({
+				formats: [AVI],
+				source: new CustomSource({
+					getSize: () => bytes.length,
+					read: (start, end) => {
+						if (failing && end === defined(ends[0]) + read) {
+							failing = false
+
+							throw new Error("aborted")
+						}
+
+						return bytes.slice(start, end)
+					},
+					maxCacheSize: 0,
+					prefetchProfile: "none"
+				})
+			})
+			const sink = await sinkOf(input.getPrimaryVideoTrack())
+
+			await sink.getFirstPacket()
+			await expect(sink.getKeyPacket(4.2)).rejects.toThrow("aborted")
+			expect(failing).toBe(false)
+
+			expect((await sink.getKeyPacket(4.2))?.data[0]).toBe(105)
+			expect((await all(sink)).map(packet => packet.data[0])).toEqual(Array.from({ length: FRAME_COUNT }, (_, i) => i))
+		}
+	})
+
+	it("plays the part there is of a last segment cut short", async () => {
+		const { bytes, ends } = file(true)
+		const pictures = await picturesOf(bytes.slice(0, defined(ends[1]) + 100_000))
+
+		expect(pictures.length).toBeGreaterThan(PER_SEGMENT * 2 + 5)
+		expect(pictures.length).toBeLessThan(FRAME_COUNT)
+	})
+})

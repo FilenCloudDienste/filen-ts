@@ -6,7 +6,6 @@ import {
 	aviLists,
 	aviPictureTicks,
 	BLOCK_BYTES,
-	mpegAudioHeader,
 	parseAviHeader,
 	type AviStream,
 	type MediaCodec,
@@ -25,12 +24,15 @@ import {
 	type AvcParameters,
 	type AvcTimelineState
 } from "@/lib/media/demux/avcTimeline"
+import { audioFrame, FRAME_KINDS, RAW_HEADER_BYTES, type AudioFrame, type FrameKind } from "@/lib/media/demux/audioFrames"
 import { blockCacheOf } from "@/lib/media/demux/inputCache"
 import { pcmCodec } from "@/lib/media/demux/waveFormat"
 import { MAX_PARTS, PacketDemuxer, readAt, type ContainerReader, type DemuxPacket, type DemuxTrack } from "@/lib/media/demux/packetDemuxer"
+import { MAX_UNIT_BYTES, parseRawFrame, rawUnitLength } from "@/workers/remux/rawAudio.logic"
 
 // AVI: a movi list of chunks, one stream's frame (or a stretch of its audio) each, in decode order with no
-// timestamps; a chunk's time is how many ticks of its stream came before it. Positions with known tick counts come
+// timestamps; a chunk's time is how many ticks of its stream came before it. Past about 1 GiB the chunks go on in the
+// movi lists of further `RIFF AVIX` segments. Positions with known tick counts come
 // from the start of the data, the OpenDML index (one ix## read per seek) or idx1 (read once, past the block cache);
 // a file without either is read from the start. H.264 pictures that come out of output order get their times from picture
 // order counts.
@@ -54,6 +56,9 @@ const CHECKPOINT_SPACING_BYTES = 1024 * 1024
 const MAX_CHECKPOINTS = 512
 // A chunk larger than this is no frame this plays: skipped.
 const MAX_CHUNK_BYTES = 32 * 1024 * 1024
+// The segments of a file looked for, and the chunks looked through in one for its movi list.
+const MAX_SEGMENTS = 256
+const MAX_SEGMENT_CHUNKS = 16
 // The most of one OpenDML standard index read.
 const MAX_STANDARD_INDEX_BYTES = 1024 * 1024
 
@@ -72,12 +77,26 @@ function chunkStream(id: string): number | null {
 	return Number(id.slice(0, 2))
 }
 
-// The decoding state at a chunk: ticks of each stream before it, the H.264 picture order count, and an MP3 frame cut
-// by the chunk before.
+// Sound the chunks before left unfinished, its first byte's time, and whether a unit is known to start there.
+interface Carry {
+	bytes: Uint8Array
+	pts: number
+	synced: boolean
+	// While no unit was found yet: the chunks these bytes are, by where each starts and its time.
+	chunks: ChunkStart[]
+}
+
+interface ChunkStart {
+	at: number
+	pts: number
+}
+
+// The decoding state at a chunk: ticks of each stream before it, the H.264 picture order count, and each stream's sound
+// cut by the chunk before.
 interface AviState {
 	ticks: number[]
 	timeline: AvcTimelineState
-	carry: Map<number, { bytes: Uint8Array; pts: number }>
+	carry: Map<number, Carry>
 }
 
 function cloneState(state: AviState): AviState {
@@ -99,8 +118,11 @@ interface Track {
 	avc: AvcStream | null
 	// Ticks from one picture to the next.
 	pictureTicks: number
-	// MPEG audio, re-framed one frame per packet.
-	mpegAudio: boolean
+	// Sound re-framed one unit per packet: MPEG audio, AC-3, E-AC-3 or DTS.
+	frames: FrameKind | null
+	// Whether a unit was found: until then, chunks pass whole where they hold no header known here (byte-swapped AC-3,
+	// 14-bit or little-endian DTS).
+	framed: boolean
 }
 
 function videoTrack(stream: AviStream, index: number, avc: AvcStream | null, extradata: Uint8Array | null): DemuxTrack {
@@ -183,7 +205,9 @@ class AviReader implements ContainerReader {
 	public readonly dataStart: number
 	private readonly input: Input
 	private readonly size: number
-	private readonly movi: ByteRange
+	// The movi lists found so far, and where the next segment would start; null once the last is known.
+	private readonly segments: ByteRange[]
+	private nextSegment: number | null
 	private readonly idx1: ByteRange | null
 	private readonly streams: Track[]
 	private readonly video: Track | null
@@ -194,10 +218,11 @@ class AviReader implements ContainerReader {
 	private readonly initial: AviState
 	private keyIndex: KeyIndex | null | undefined
 
-	public constructor(input: Input, size: number, movi: ByteRange, idx1: ByteRange | null, streams: Track[]) {
+	public constructor(input: Input, size: number, movi: ByteRange, riffEnd: number, idx1: ByteRange | null, streams: Track[]) {
 		this.input = input
 		this.size = size
-		this.movi = movi
+		this.segments = [{ start: movi.start, end: Math.min(movi.end, size) }]
+		this.nextSegment = riffEnd >= movi.end ? riffEnd : null
 		this.idx1 = idx1
 		this.streams = streams
 		this.dataStart = movi.start
@@ -209,7 +234,7 @@ class AviReader implements ContainerReader {
 
 		this.duration = span === null || !Number.isFinite(span) || span <= 0 ? null : span
 		this.initial = { ticks: streams.map(() => 0), timeline: freshTimeline(), carry: new Map() }
-		this.remember(movi.start, this.initial)
+		this.remember(this.dataStart, this.initial)
 	}
 
 	private remember(pos: number, state: AviState): void {
@@ -221,7 +246,7 @@ class AviReader implements ContainerReader {
 
 		if (this.checkpointOrder.length > MAX_CHECKPOINTS) {
 			// Every other one goes; the data's start and the one just kept stay.
-			const kept = this.checkpointOrder.filter((at, i) => i % 2 === 0 || at === pos || at === this.movi.start)
+			const kept = this.checkpointOrder.filter((at, i) => i % 2 === 0 || at === pos || at === this.dataStart)
 
 			for (const at of this.checkpointOrder) {
 				if (!kept.includes(at)) {
@@ -253,7 +278,7 @@ class AviReader implements ContainerReader {
 
 	// The latest checkpoint at or before `pos`.
 	private checkpointAt(pos: number): { pos: number; state: AviState } {
-		const found = this.checkpointOrder[this.atOrBefore(pos)] ?? this.movi.start
+		const found = this.checkpointOrder[this.atOrBefore(pos)] ?? this.dataStart
 
 		return { pos: found, state: cloneState(this.checkpoints.get(found) ?? this.initial) }
 	}
@@ -262,10 +287,75 @@ class AviReader implements ContainerReader {
 		return track.stream.rate === 0 ? 0 : ((track.stream.start + ticks) * track.stream.scale) / track.stream.rate
 	}
 
-	public async readPackets(pos: number): Promise<{ packets: DemuxPacket[]; next: number } | null> {
-		const end = Math.min(this.movi.end, this.size)
+	// Looks for the next `RIFF AVIX` segment, where the last one ended. False when there is none. One whose reads fail
+	// (a seek aborts them) is looked for again.
+	private async findSegment(): Promise<boolean> {
+		if (this.nextSegment === null) {
+			return false
+		}
 
-		if (pos + 8 > end) {
+		const found = await this.segmentFrom(this.nextSegment)
+
+		this.nextSegment = found?.next ?? null
+
+		if (found === null) {
+			return false
+		}
+
+		this.segments.push(found.movi)
+
+		return true
+	}
+
+	// The movi list of the segment at `start`, and where the one after it would start; null without one.
+	private async segmentFrom(start: number): Promise<{ movi: ByteRange; next: number } | null> {
+		if (start + 12 > this.size || this.segments.length >= MAX_SEGMENTS) {
+			return null
+		}
+
+		const header = await readAt(this.input, start, 12)
+
+		if (header === null || fourcc(header, 0) !== "RIFF" || fourcc(header, 8) !== "AVIX") {
+			return null
+		}
+
+		const size = uint32le(header, 4)
+		const end = Math.min(this.size, start + 8 + size)
+
+		for (let at = start + 12, count = 0; at + 12 <= end && count < MAX_SEGMENT_CHUNKS; count++) {
+			const chunk = await readAt(this.input, at, 12)
+
+			if (chunk === null) {
+				return null
+			}
+
+			const length = uint32le(chunk, 4)
+
+			if (fourcc(chunk, 0) === "LIST" && fourcc(chunk, 8) === "movi") {
+				return { movi: { start: at + 12, end: Math.min(this.size, at + 8 + length) }, next: start + 8 + size + (size & 1) }
+			}
+
+			at += 8 + length + (length & 1)
+		}
+
+		return null
+	}
+
+	// The movi list holding the chunk at `pos`, or the next one where `pos` lies past a list's chunks; null past the last.
+	private async segmentAt(pos: number): Promise<ByteRange | null> {
+		for (let i = 0; i < this.segments.length || (await this.findSegment()); i++) {
+			const segment = this.segments[i]
+
+			if (segment !== undefined && pos + 8 <= segment.end) {
+				return segment
+			}
+		}
+
+		return null
+	}
+
+	public async readPackets(pos: number): Promise<{ packets: DemuxPacket[]; next: number } | null> {
+		if ((await this.segmentAt(pos)) === null) {
 			return null
 		}
 
@@ -273,19 +363,34 @@ class AviReader implements ContainerReader {
 		const state = checkpoint.state
 		const packets: DemuxPacket[] = []
 		let at = checkpoint.pos
+		let segment = await this.segmentAt(at)
+		// The last chunk packets were made of.
+		let last = pos
 		let windowStart = at
 		let window: Uint8Array = new Uint8Array()
 
 		// Chunks before `pos` (from the checkpoint) only advance the state; chunks from `pos` on make packets until the
 		// window past `pos` is used up.
 		for (;;) {
-			if (at + 8 > end || (at >= pos && at - pos >= WINDOW_BYTES)) {
+			if (segment !== null && at + 8 > segment.end) {
+				segment = await this.segmentAt(at)
+			}
+
+			if (segment === null) {
+				this.flush(last, state, packets)
+
+				break
+			}
+
+			at = Math.max(at, segment.start)
+
+			if (at >= pos && at - pos >= WINDOW_BYTES) {
 				break
 			}
 
 			if (at + 8 > windowStart + window.length) {
 				windowStart = at
-				window = (await readAt(this.input, at, Math.min(WINDOW_BYTES, end - at))) ?? new Uint8Array()
+				window = (await readAt(this.input, at, Math.min(WINDOW_BYTES, segment.end - at))) ?? new Uint8Array()
 
 				if (window.length < 8) {
 					break
@@ -310,9 +415,10 @@ class AviReader implements ContainerReader {
 				const data = dataEnd <= window.length ? window.subarray(offset + 8, dataEnd) : null
 
 				await this.chunk(track, at, size, data, state, at >= pos ? packets : null)
+				last = Math.max(last, at)
 			}
 
-			at += 8 + size + (size & 1)
+			at = Math.min(segment.end, at + 8 + size + (size & 1))
 		}
 
 		if (at <= pos) {
@@ -355,7 +461,7 @@ class AviReader implements ContainerReader {
 			return
 		}
 
-		if (!track.mpegAudio) {
+		if (track.frames === null) {
 			out?.push({
 				track: track.index + 1,
 				pts,
@@ -372,7 +478,7 @@ class AviReader implements ContainerReader {
 
 		const data = window ?? (await readAt(this.input, at + 8, size)) ?? new Uint8Array()
 
-		this.mpegFrames(track, at, data, pts, state, out)
+		this.frames(track, track.frames, at, data, pts, state, out, 0, false)
 	}
 
 	private audioDuration(track: Track, size: number): number {
@@ -381,40 +487,76 @@ class AviReader implements ContainerReader {
 		return track.stream.rate === 0 ? 0 : (ticks * track.stream.scale) / track.stream.rate
 	}
 
-	// MPEG audio cut into its frames, one packet each; a frame the chunk ends inside is finished by the next chunk.
-	private mpegFrames(track: Track, at: number, data: Uint8Array, chunkPts: number, state: AviState, out: DemuxPacket[] | null): void {
+	// The sound the last chunks left unfinished, whose end only the end of the data confirms: packets of the last chunk,
+	// after its own.
+	private flush(at: number, state: AviState, out: DemuxPacket[]): void {
+		for (const track of this.streams) {
+			if (track.frames !== null && state.carry.has(track.index)) {
+				const pts = this.seconds(track, state.ticks[track.index] ?? 0)
+				const parts = out.filter(packet => packet.unit === at).length
+
+				this.frames(track, track.frames, at, new Uint8Array(), pts, state, out, parts, true)
+			}
+		}
+	}
+
+	// Sound cut into its frames or access units, one packet each; one the chunk ends inside is finished by the next chunk.
+	private frames(
+		track: Track,
+		kind: FrameKind,
+		at: number,
+		data: Uint8Array,
+		chunkPts: number,
+		state: AviState,
+		out: DemuxPacket[] | null,
+		firstPart: number,
+		atEnd: boolean
+	): void {
 		const carried = state.carry.get(track.index) ?? null
 		const bytes = carried === null ? data : concat(carried.bytes, data)
 		const base = carried === null ? 0 : carried.bytes.length
 		let pts = carried?.pts ?? chunkPts
-		let part = 0
+		let synced = carried?.synced ?? true
+		// Whether units have followed one another from the chunk's first byte on.
+		let whole = base === 0
+		let part = firstPart
 		let offset = 0
+		let found = false
 
 		state.carry.delete(track.index)
 
 		while (offset + 4 <= bytes.length) {
-			const header = mpegAudioHeader(bytes, offset)
-			// A free-format frame states no length to step by: resync past it.
-			const frameBytes = header === null ? null : header.frameBytes
+			if (offset === base) {
+				pts = chunkPts
+				synced = true
+			}
 
-			if (header === null || frameBytes === null) {
+			const unit = this.unit(track, kind, bytes, offset, kind === "dts" ? whole : synced, atEnd)
+
+			if (unit === "more") {
+				break
+			}
+
+			if (unit === null) {
 				offset++
+				synced = false
+				whole = false
 
 				continue
 			}
 
-			const frameEnd = offset + frameBytes
+			const unitEnd = offset + unit.bytes
 
-			if (frameEnd > bytes.length) {
+			if (unitEnd > bytes.length) {
 				break
 			}
 
-			const duration = header.samples / header.rate
+			const duration = unit.samples / unit.rate
 			const previous = out?.at(-1)
 
 			// Past the parts a unit has, the chunk's remaining frames go whole into its last packet.
 			if (part >= MAX_PARTS && previous !== undefined && previous.payload === undefined) {
-				previous.size += frameBytes
+				previous.size += unit.bytes
 				previous.duration += duration
 			} else if (part < MAX_PARTS) {
 				out?.push({
@@ -425,18 +567,95 @@ class AviReader implements ContainerReader {
 					unit: at,
 					part: part++,
 					pos: at + 8 + offset - base,
-					size: frameBytes,
-					...(offset < base ? { payload: bytes.slice(offset, frameEnd) } : {})
+					size: unit.bytes,
+					...(offset < base ? { payload: bytes.slice(offset, unitEnd) } : {})
 				})
 			}
 
 			pts += duration
-			offset = frameEnd
+			offset = unitEnd
+			synced = true
+			found = true
 		}
 
-		if (offset < bytes.length) {
-			state.carry.set(track.index, { bytes: bytes.slice(offset), pts })
+		// Not at the end: read again later, the chunks before it must come out as they did.
+		track.framed ||= found && !atEnd
+
+		if (found || track.framed || kind === "mpeg-audio") {
+			if (offset < bytes.length) {
+				state.carry.set(track.index, { bytes: bytes.slice(offset), pts, synced, chunks: [] })
+			}
+
+			return
 		}
+
+		const chunks = [...(carried?.chunks ?? []), ...(data.length > 0 ? [{ at: base, pts: chunkPts }] : [])]
+		// Chunks with no unit pass whole. A header whose unit the next chunk ends or refutes holds its own back.
+		const waiting = offset + RAW_HEADER_BYTES <= bytes.length ? chunks.findLastIndex(entry => entry.at <= offset) : -1
+		const heldAt = chunks[waiting]?.at ?? bytes.length
+		const passed = bytes.length - heldAt <= MAX_UNIT_BYTES ? heldAt : bytes.length
+
+		for (const [i, entry] of chunks.entries()) {
+			const end = chunks[i + 1]?.at ?? bytes.length
+
+			if (end > passed || part >= MAX_PARTS) {
+				break
+			}
+
+			out?.push({
+				track: track.index + 1,
+				pts: entry.pts,
+				duration: this.audioDuration(track, end - entry.at),
+				key: true,
+				unit: at,
+				part: part++,
+				pos: at + 8,
+				size: end - entry.at,
+				...(entry.at < base ? { payload: bytes.slice(entry.at, end) } : {})
+			})
+		}
+
+		if (passed < bytes.length) {
+			state.carry.set(track.index, {
+				bytes: bytes.slice(passed),
+				pts: chunks[waiting]?.pts ?? chunkPts,
+				synced: true,
+				chunks: chunks.slice(waiting).map(entry => ({ at: entry.at - passed, pts: entry.pts }))
+			})
+		}
+	}
+
+	// The unit at `offset`: confirmed by the next one's start. Where one is `due` (for DTS, whose extension substream the
+	// next chunk may hold, only in a chunk of whole units), a frame the bytes end with needs no other, and a Dolby frame
+	// is as long as it states with fewer bytes after it than a header has, or once the stream is known to be framed. An
+	// E-AC-3 one ends there only if no sync word follows: a dependent frame's may.
+	private unit(
+		track: Track,
+		kind: FrameKind,
+		bytes: Uint8Array,
+		offset: number,
+		due: boolean,
+		atEnd: boolean
+	): AudioFrame | "more" | null {
+		const unit = audioFrame(kind, bytes, offset, atEnd)
+		const first = due && (unit === null || unit === "more") ? parseRawFrame(bytes, offset) : null
+
+		if (first === null || (kind === "dts") !== (first.codec === "dts")) {
+			return unit
+		}
+
+		// With the dependent frames that are already there.
+		const length = first.codec === "dts" ? first.bytes : (rawUnitLength(bytes, offset, first.codec, true) ?? first.bytes)
+		const next = offset + length
+		const left = bytes.length - next
+		const ends =
+			first.codec === "eac3"
+				? left > 0 && !(bytes[next] === 0x0b && (left === 1 || bytes[next + 1] === 0x77))
+				: left === 0 || first.codec === "ac3"
+
+		return ends && left >= 0 && (left < RAW_HEADER_BYTES || (track.framed && kind === "dolby"))
+			? { bytes: length, samples: first.samples, rate: first.sampleRate }
+			: unit
 	}
 
 	private async picture(
@@ -534,7 +753,7 @@ class AviReader implements ContainerReader {
 		const position = index.positions[high]
 
 		if (position === undefined) {
-			return this.movi.start
+			return this.dataStart
 		}
 
 		this.remember(position, {
@@ -602,7 +821,7 @@ class AviReader implements ContainerReader {
 	// idx1 offsets count from the movi list's type field, or (some writers) from the file's start: whichever names a
 	// chunk header with a stream id.
 	private async idx1Base(first: number): Promise<number> {
-		const relative = this.movi.start - 4
+		const relative = this.dataStart - 4
 		const header = await readAt(this.input, relative + first, 4)
 
 		return header !== null && chunkStream(fourcc(header, 0)) !== null ? relative : 0
@@ -805,7 +1024,7 @@ async function openAvi(input: Input): Promise<ContainerReader> {
 	let firstAudio = true
 
 	for (const [index, stream] of streams.entries()) {
-		const track: Track = { stream, index, video: null, audio: null, avc: null, pictureTicks: 1, mpegAudio: false }
+		const track: Track = { stream, index, video: null, audio: null, avc: null, pictureTicks: 1, frames: null, framed: false }
 
 		if (stream.kind === "vids" && stream.video !== null) {
 			const parameters = stream.video.codec === "h264" ? await aviAvcParameters(read, movi, stream, index) : null
@@ -830,14 +1049,21 @@ async function openAvi(input: Input): Promise<ContainerReader> {
 			}
 		} else if (stream.kind === "auds" && stream.audio !== null) {
 			track.audio = audioTrack(stream, index, firstAudio)
-			track.mpegAudio = stream.audio.codec === "mp3" || stream.audio.codec === "mp2" || stream.audio.codec === "mp1"
+
+			const kind = stream.audio.codec === null ? null : (FRAME_KINDS[stream.audio.codec] ?? null)
+
+			// AAC comes a frame a chunk.
+			track.frames = kind === "adts" ? null : kind
 			firstAudio = false
 		}
 
 		tracks.push(track)
 	}
 
-	return new AviReader(input, size, movi, lists.idx1, tracks)
+	const riff = await read(4, 4)
+	const riffSize = riff === null ? 0 : uint32le(riff, 0)
+
+	return new AviReader(input, size, movi, 8 + riffSize + (riffSize & 1), lists.idx1, tracks)
 }
 
 class AviInputFormat extends InputFormat {

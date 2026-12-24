@@ -12,10 +12,16 @@ import {
 	walkContainer,
 	type MpegPsStream
 } from "@filen/shared/videos"
-import { avcParameters, avcPicture, freshTimeline, type AvcParameters, type AvcTimelineState } from "@/lib/media/demux/avcTimeline"
+import {
+	avcParameters,
+	avcPicture,
+	cloneTimeline,
+	freshTimeline,
+	type AvcParameters,
+	type AvcTimelineState
+} from "@/lib/media/demux/avcTimeline"
+import { audioFrame, confirmedShape, FRAME_KINDS, type FrameKind } from "@/lib/media/demux/audioFrames"
 import { MAX_PARTS, PacketDemuxer, readAt, type ContainerReader, type DemuxPacket, type DemuxTrack } from "@/lib/media/demux/packetDemuxer"
-import { frameAt } from "@/workers/remux/audioDuration.logic"
-import { MAX_UNIT_BYTES, parseRawFrame, rawUnitLength } from "@/workers/remux/rawAudio.logic"
 
 // MPEG program streams (.mpg, .mpeg, .vob): packs of PES packets, the same elementary streams as a transport stream
 // carries, with PTS but no index. A picture runs from one PTS-bearing PES of its stream to the next; audio PES carry
@@ -36,60 +42,24 @@ const MAX_FRAME_BYTES = 16 * 1024 * 1024
 // Private stream 1 headers: sub-stream id, frame count and first access unit; LPCM adds three bytes more.
 const PRIVATE_HEADER_BYTES = 4
 const LPCM_HEADER_BYTES = 7
-
-type FrameKind = "mpeg-audio" | "dolby" | "dts" | "adts"
-
-// What parseRawFrame reads of a header.
-const RAW_HEADER_BYTES = 16
-
-// The audio unit at `at`: an MPEG audio or ADTS frame, or an AC-3/E-AC-3 or DTS access unit with its dependent frames
-// and extension substreams, by the parsers the bare streams and their durations already use. Null where none starts;
-// "more" where one may, but `bytes` ends before it can tell.
-function audioFrame(kind: FrameKind, bytes: Uint8Array, at: number): { bytes: number; samples: number; rate: number } | "more" | null {
-	if (kind === "mpeg-audio" || kind === "adts") {
-		const frame = frameAt(kind === "adts" ? "adts" : "mp3", bytes, at)
-
-		return frame === null ? null : { bytes: frame.bytes, samples: frame.samples, rate: frame.rate }
-	}
-
-	if (at + RAW_HEADER_BYTES > bytes.length) {
-		return "more"
-	}
-
-	const first = parseRawFrame(bytes, at)
-
-	if (first === null || !first.unitStart || (kind === "dts") !== (first.codec === "dts")) {
-		return null
-	}
-
-	// A unit's end is confirmed by the next unit's start.
-	const length = rawUnitLength(bytes, at, first.codec, false)
-
-	if (length === null) {
-		return bytes.length - at < MAX_UNIT_BYTES ? "more" : null
-	}
-
-	return { bytes: length, samples: first.samples, rate: first.sampleRate }
-}
+// Every NAL unit type, a bit each.
+const ANY_OPENER = ~0
+// A delimiter and an SPS, which nothing precedes in a picture: only a stream that opens pictures with one is known well
+// enough to take its other openers from what was seen.
+const LEADING_OPENERS = (1 << 9) | (1 << 7)
 
 interface Track {
 	number: number
 	stream: MpegPsStream
 	demux: DemuxTrack
 	frames: FrameKind | null
+	// The shape of the MPEG audio or ADTS frames read so far; null before the first.
+	shape: number | null
 	lpcm: boolean
 	// H.264: cut into access units and timed by picture order count.
 	avc: AvcParameters | null
-}
-
-const FRAME_KINDS: Partial<Record<string, FrameKind>> = {
-	mp1: "mpeg-audio",
-	mp2: "mpeg-audio",
-	mp3: "mpeg-audio",
-	ac3: "dolby",
-	eac3: "dolby",
-	dts: "dts",
-	aac: "adts"
+	// The NAL unit types that opened the H.264 pictures found behind another one so far, a bit each.
+	openers: number
 }
 
 function videoCodec(stream: MpegPsStream): VideoCodec | null {
@@ -107,8 +77,10 @@ function track(stream: MpegPsStream, number: number, isDefault: boolean): Track 
 			number,
 			stream,
 			frames: null,
+			shape: null,
 			lpcm: false,
 			avc: null,
+			openers: 0,
 			demux: {
 				type: "video",
 				number,
@@ -144,8 +116,10 @@ function track(stream: MpegPsStream, number: number, isDefault: boolean): Track 
 		number,
 		stream,
 		frames: frames ?? (stream.need === "mpeg-audio" ? "mpeg-audio" : null),
+		shape: null,
 		lpcm,
 		avc: null,
+		openers: 0,
 		demux: {
 			type: "audio",
 			number,
@@ -217,10 +191,27 @@ interface PendingVideo {
 	units: { at: number; unit: number }[]
 	// Access unit starts found so far, and how far `bytes` has been searched for them.
 	starts: number[]
-	scan: { at: number; picture: boolean }
+	scan: AuScan
 	// Where the data read past the window starts; null while inside it.
 	closingAt: number | null
+	carried: CarriedVideo
+}
+
+// What a read leaves the one going on where it ended, for an H.264 stream.
+interface CarriedVideo {
+	// A picture opening that read may have no PTS of its own.
 	timeline: AvcTimelineState
+	// The stream's bytes past the read that its last picture holds: no access unit starts in them.
+	taken: number
+}
+
+interface AuScan {
+	at: number
+	// Whether an access unit has started: what comes before the first is the rest of one that started before this read.
+	open: boolean
+	// The NAL unit types that open the first one, a bit each: that rest may hold parameter sets, an SEI or a first slice.
+	openers: number
+	picture: boolean
 }
 
 // The PTS a PES gave the first access unit or audio frame starting in it: the latest anchor at or before `start`, taken.
@@ -248,10 +239,19 @@ function unitAt(units: { at: number; unit: number }[], start: number): number {
 	return found
 }
 
+// The units left once the first `cut` of the pending bytes go: the one holding the cut, and those after it.
+function unitsFrom(units: { at: number; unit: number }[], cut: number): { at: number; unit: number }[] {
+	return [
+		{ at: 0, unit: unitAt(units, cut) },
+		...units.filter(entry => entry.at > cut).map(entry => ({ at: entry.at - cut, unit: entry.unit }))
+	]
+}
+
 // Access unit starts in Annex B `bytes` from `scan.at` on: an access unit delimiter, an SEI or parameter set after a
-// picture, or a picture whose first slice starts at macroblock 0 after a picture. `scan` keeps where the search
-// stopped and whether a picture is open, across calls as `bytes` grows.
-function auStarts(bytes: Uint8Array, scan: { at: number; picture: boolean }): number[] {
+// picture, or a picture whose first slice starts at macroblock 0 after a picture; before the first start, any of these
+// `scan.openers` has. `scan` keeps where the search stopped and what is open, across calls as `bytes` grows; what opens a
+// picture behind another is noted in `entry`.
+function auStarts(bytes: Uint8Array, scan: AuScan, entry: Track): number[] {
 	const starts: number[] = []
 	let at = scan.at
 
@@ -267,12 +267,19 @@ function auStarts(bytes: Uint8Array, scan: { at: number; picture: boolean }): nu
 		// The start code's leading zero byte (00 00 00 01) belongs to this unit.
 		const start = at > 0 && bytes[at - 1] === 0 ? at - 1 : at
 
-		if (type === 9 || (scan.picture && (type === 6 || type === 7 || type === 8 || firstSlice))) {
+		const opens = scan.picture || (!scan.open && ((scan.openers >> type) & 1) === 1)
+
+		if (type === 9 || (opens && (type === 6 || type === 7 || type === 8 || firstSlice))) {
+			if (scan.picture) {
+				entry.openers |= 1 << type
+			}
+
 			starts.push(start)
+			scan.open = true
 			scan.picture = false
 		}
 
-		scan.picture ||= slice
+		scan.picture ||= scan.open && slice
 		at += 3
 	}
 
@@ -285,8 +292,32 @@ interface PendingAudio {
 	bytes: Uint8Array
 	// PES PTS by where its data starts in `bytes`, kept until a frame starting there is whole (the next PES may end it).
 	anchors: { at: number; pts: number }[]
+	// The pack holding the PES whose data starts at each offset.
+	units: { at: number; unit: number }[]
+	// The last frame's end; null before the first frame.
 	pts: number | null
-	unit: number
+	// The stream's next bytes that belong to a frame the last read gave.
+	skip: number
+	// Where the data read past the window starts; null while inside it.
+	closingAt: number | null
+}
+
+// What a read leaves the one going on where it ended, for a sound stream: when its last frame ends, as the next one may
+// have no PTS of its own, and how many of the stream's bytes past the read it holds.
+interface CarriedAudio {
+	pts: number
+	taken: number
+}
+
+// Nothing where a frame is unfinished: the next read then looks for one again.
+function leave(key: number, pending: PendingAudio, carried: Map<number, CarriedAudio>): void {
+	const left = pending.closingAt ?? pending.bytes.length
+
+	if (pending.pts === null || left > 0) {
+		carried.delete(key)
+	} else {
+		carried.set(key, { pts: pending.pts, taken: pending.skip - left })
+	}
 }
 
 interface Open {
@@ -307,6 +338,8 @@ class MpegPsReader implements ContainerReader {
 	// The bytes the last window read: a window reads FINISH_BYTES past itself to finish its pictures, which the next
 	// windows (and a read again with more finishing bytes) then take from here rather than reading them once more.
 	private lastRead: { start: number; bytes: Uint8Array } | null = null
+	// Where the last read ended, and what it leaves the one that goes on there.
+	private ended: { at: number; carried: Map<number, CarriedVideo>; carriedAudio: Map<number, CarriedAudio> } | null = null
 
 	public constructor(input: Input, size: number, duration: number | null, streams: Map<number, Track>) {
 		this.input = input
@@ -327,6 +360,8 @@ class MpegPsReader implements ContainerReader {
 			const read = await this.readWindow(pos, finish)
 
 			if (!read.cut || finish >= MAX_FRAME_BYTES) {
+				this.ended = read.result === null ? null : { at: read.result.next, carried: read.carried, carriedAudio: read.carriedAudio }
+
 				return read.result
 			}
 		}
@@ -335,7 +370,12 @@ class MpegPsReader implements ContainerReader {
 	private async readWindow(
 		pos: number,
 		finish: number
-	): Promise<{ result: { packets: DemuxPacket[]; next: number } | null; cut: boolean }> {
+	): Promise<{
+		result: { packets: DemuxPacket[]; next: number } | null
+		cut: boolean
+		carried: Map<number, CarriedVideo>
+		carriedAudio: Map<number, CarriedAudio>
+	}> {
 		const windowEnd = Math.min(this.size, pos + WINDOW_BYTES)
 		const bytes = (await this.readSpan(pos, Math.min(this.size - pos, WINDOW_BYTES + finish))) ?? new Uint8Array()
 		const readEnd = pos + bytes.length
@@ -343,6 +383,12 @@ class MpegPsReader implements ContainerReader {
 		const open = new Map<number, Open>()
 		const audio = new Map<number, PendingAudio>()
 		const video = new Map<number, PendingVideo>()
+		const carried = new Map(
+			this.ended?.at === pos
+				? [...this.ended.carried].map(([key, state]) => [key, { ...state, timeline: cloneTimeline(state.timeline) }] as const)
+				: []
+		)
+		const carriedAudio = new Map(this.ended?.at === pos ? this.ended.carriedAudio : [])
 		const parts = new Map<number, number>()
 		let unit = pos
 		// The first pack past the window: where the next read starts.
@@ -386,7 +432,8 @@ class MpegPsReader implements ContainerReader {
 				return true
 			}
 
-			const inWindow = absolute < windowEnd
+			// By its pack: the next read starts at the first one past the window.
+			const inWindow = unit < windowEnd
 
 			if (!inWindow) {
 				continued.add(key)
@@ -402,6 +449,7 @@ class MpegPsReader implements ContainerReader {
 					inWindow,
 					unit,
 					video,
+					carried,
 					packets,
 					partOf,
 					false
@@ -409,7 +457,19 @@ class MpegPsReader implements ContainerReader {
 			} else if (entry.demux.type === "video") {
 				this.picture(entry, key, pes.pts, bytes.subarray(pes.data, end), inWindow, unit, open, packets, partOf)
 			} else {
-				this.sound(entry, key, pes.pts, bytes.subarray(pes.data, end), inWindow, unit, absolute, audio, packets, partOf)
+				this.sound(
+					entry,
+					key,
+					pes.pts,
+					bytes.subarray(pes.data, end),
+					inWindow,
+					unit,
+					absolute,
+					audio,
+					carriedAudio,
+					packets,
+					partOf
+				)
 			}
 
 			return true
@@ -423,10 +483,20 @@ class MpegPsReader implements ContainerReader {
 			const entry = this.streams.get(key)
 
 			if (entry?.avc != null) {
-				this.accessUnits(entry, entry.avc, key, null, new Uint8Array(), false, unit, video, packets, partOf, true)
+				this.accessUnits(entry, entry.avc, key, null, new Uint8Array(), false, unit, video, carried, packets, partOf, true)
 			}
 
 			video.delete(key)
+		}
+
+		// Sound still pending has no more coming: its last frame needs no successor.
+		for (const [key, pending] of audio) {
+			const entry = this.streams.get(key)
+
+			if (entry !== undefined) {
+				this.frames(entry, pending, packets, partOf, true)
+				leave(key, pending, carriedAudio)
+			}
 		}
 
 		for (const [key, frame] of open) {
@@ -442,7 +512,7 @@ class MpegPsReader implements ContainerReader {
 
 		const end = reach.next ?? readEnd
 
-		return { result: end <= pos ? null : { packets, next: end }, cut }
+		return { result: end <= pos ? null : { packets, next: end }, cut, carried, carriedAudio }
 	}
 
 	private closed(entry: Track, frame: Open): DemuxPacket {
@@ -475,6 +545,7 @@ class MpegPsReader implements ContainerReader {
 		inWindow: boolean,
 		unit: number,
 		video: Map<number, PendingVideo>,
+		carried: Map<number, CarriedVideo>,
 		out: DemuxPacket[],
 		partOf: (unit: number) => number | null,
 		flush: boolean
@@ -482,21 +553,31 @@ class MpegPsReader implements ContainerReader {
 		let pending = video.get(key)
 
 		if (pending === undefined) {
-			if (!inWindow || pts === null) {
+			const before = carried.get(key)
+
+			if (!inWindow || (pts === null && before === undefined)) {
 				return
 			}
 
-			// A PES with a PTS starts an access unit.
+			const state = before ?? { timeline: freshTimeline(), taken: 0 }
+
+			// Its bytes usually open with the rest of the picture before: of known length where the last read ended here.
 			pending = {
 				bytes: new Uint8Array(),
 				store: new Uint8Array(),
 				anchors: [],
 				units: [],
-				scan: { at: 0, picture: false },
-				starts: [0],
+				scan: {
+					at: state.taken,
+					open: false,
+					openers: before === undefined && unit > 0 && (entry.openers & LEADING_OPENERS) !== 0 ? entry.openers : ANY_OPENER,
+					picture: false
+				},
+				starts: [],
 				closingAt: null,
-				timeline: freshTimeline()
+				carried: state
 			}
+			carried.set(key, state)
 			video.set(key, pending)
 		}
 
@@ -513,7 +594,7 @@ class MpegPsReader implements ContainerReader {
 
 			pending.units.push({ at, unit })
 			append(pending, data)
-			for (const start of auStarts(pending.bytes, pending.scan)) {
+			for (const start of auStarts(pending.bytes, pending.scan, entry)) {
 				if (start > (pending.starts.at(-1) ?? -1)) {
 					pending.starts.push(start)
 				}
@@ -534,7 +615,7 @@ class MpegPsReader implements ContainerReader {
 			}
 
 			const data = pending.bytes.slice(start, bounds[i + 1])
-			const picture = avcPicture(data, null, parameters, pending.timeline, takeAnchor(pending.anchors, start), true, frame)
+			const picture = avcPicture(data, null, parameters, pending.carried.timeline, takeAnchor(pending.anchors, start), true, frame)
 			const holder = unitAt(pending.units, start)
 			const part = picture.pts === null ? null : partOf(holder)
 
@@ -555,9 +636,13 @@ class MpegPsReader implements ContainerReader {
 			emitted = i + 1
 		}
 
-		const keep = bounds[emitted] ?? pending.bytes.length
+		// Before the first start nothing is cut: its start code may lie across two PES.
+		const keep = pending.starts[emitted] ?? 0
+		// Up to where no further access unit starts.
+		const searched = pending.starts.length === 0 ? pending.scan.at : (pending.starts[emitted] ?? pending.bytes.length)
 
-		if (flush || (closingAt !== null && keep >= closingAt)) {
+		if (flush || (closingAt !== null && searched >= closingAt)) {
+			pending.carried.taken = Math.max(0, searched - (closingAt ?? pending.bytes.length))
 			video.delete(key)
 
 			return
@@ -568,7 +653,7 @@ class MpegPsReader implements ContainerReader {
 		pending.scan.at = Math.max(0, pending.scan.at - keep)
 		pending.starts = pending.starts.slice(emitted).map(start => start - keep)
 		pending.anchors = pending.anchors.map(anchor => ({ at: anchor.at - keep, pts: anchor.pts }))
-		pending.units = pending.units.map(holder => ({ at: holder.at - keep, unit: holder.unit }))
+		pending.units = unitsFrom(pending.units, keep)
 		pending.closingAt = closingAt === null ? null : closingAt - keep
 	}
 
@@ -618,6 +703,7 @@ class MpegPsReader implements ContainerReader {
 		unit: number,
 		pos: number,
 		audio: Map<number, PendingAudio>,
+		carried: Map<number, CarriedAudio>,
 		out: DemuxPacket[],
 		partOf: (unit: number) => number | null
 	): void {
@@ -651,41 +737,82 @@ class MpegPsReader implements ContainerReader {
 		let pending = audio.get(key)
 
 		if (pending === undefined) {
-			if (!inWindow || pts === null) {
+			const before = carried.get(key)
+
+			if (!inWindow || (pts === null && before === undefined)) {
 				return
 			}
 
-			pending = { bytes: new Uint8Array(), anchors: [], pts: null, unit }
+			pending = {
+				bytes: new Uint8Array(),
+				anchors: [],
+				units: [],
+				pts: before?.pts ?? null,
+				skip: before?.taken ?? 0,
+				closingAt: null
+			}
 			audio.set(key, pending)
 		}
 
-		if (pts !== null) {
-			pending.anchors.push({ at: pending.bytes.length, pts })
+		const at = pending.bytes.length
+		const skipped = inWindow ? Math.min(pending.skip, data.length) : 0
+
+		pending.skip -= skipped
+
+		// No frame starts in it.
+		if (skipped === data.length) {
+			return
 		}
 
-		// Past the window only the frames that started before this PES are kept.
-		const before = inWindow ? Infinity : pending.bytes.length
-
-		pending.bytes = concat([pending.bytes, data], pending.bytes.length + data.length)
-		pending.unit = unit
-		this.frames(entry, pending, out, partOf, before)
-
 		if (!inWindow) {
+			pending.closingAt ??= at
+		}
+
+		if (pts !== null) {
+			pending.anchors.push({ at, pts })
+		}
+
+		pending.units.push({ at, unit })
+		pending.bytes = concat([pending.bytes, data.subarray(skipped)], at + data.length - skipped)
+		this.frames(entry, pending, out, partOf, false)
+
+		// Done once every frame that started inside the window is out, however many PES that takes.
+		if (pending.closingAt !== null && pending.closingAt <= 0) {
+			leave(key, pending, carried)
 			audio.delete(key)
 		}
 	}
 
-	private frames(entry: Track, pending: PendingAudio, out: DemuxPacket[], partOf: (unit: number) => number | null, before: number): void {
+	// The whole frames in the pending bytes that start inside the window; the rest is kept. `atEnd` says no more come.
+	private frames(entry: Track, pending: PendingAudio, out: DemuxPacket[], partOf: (unit: number) => number | null, atEnd: boolean): void {
 		const kind = entry.frames
 
 		if (kind === null) {
 			return
 		}
 
+		const before = pending.closingAt ?? Infinity
 		let offset = 0
 
-		while (offset + 12 <= pending.bytes.length) {
-			const frame = audioFrame(kind, pending.bytes, offset)
+		while (offset < before && offset + 12 <= pending.bytes.length) {
+			// The bytes before the first frame are the rest of another, where a header may be none.
+			if (pending.pts === null && (kind === "mpeg-audio" || kind === "adts")) {
+				const shape = confirmedShape(kind, pending.bytes, offset, entry.shape, atEnd)
+
+				if (shape === "more") {
+					break
+				}
+
+				if (shape === null) {
+					offset++
+
+					continue
+				}
+
+				entry.shape = shape
+			}
+
+			const frame = audioFrame(kind, pending.bytes, offset, atEnd)
 
 			if (frame === "more") {
 				break
@@ -703,7 +830,8 @@ class MpegPsReader implements ContainerReader {
 
 			pending.pts = takeAnchor(pending.anchors, offset) ?? pending.pts
 
-			const part = pending.pts !== null && offset < before ? partOf(pending.unit) : null
+			const unit = unitAt(pending.units, offset)
+			const part = pending.pts === null ? null : partOf(unit)
 
 			if (part !== null && pending.pts !== null) {
 				out.push({
@@ -711,9 +839,9 @@ class MpegPsReader implements ContainerReader {
 					pts: pending.pts / PTS_HZ,
 					duration: frame.samples / frame.rate,
 					key: true,
-					unit: pending.unit,
+					unit,
 					part,
-					pos: pending.unit,
+					pos: unit,
 					size: frame.bytes,
 					payload: pending.bytes.slice(offset, offset + frame.bytes)
 				})
@@ -729,8 +857,9 @@ class MpegPsReader implements ContainerReader {
 		const consumed = offset
 
 		pending.anchors = pending.anchors.map(anchor => ({ at: anchor.at - consumed, pts: anchor.pts }))
-
-		pending.bytes = pending.bytes.slice(offset)
+		pending.units = unitsFrom(pending.units, consumed)
+		pending.closingAt = pending.closingAt === null ? null : pending.closingAt - consumed
+		pending.bytes = pending.bytes.slice(consumed)
 	}
 
 	// A picture lasts until the next one shows: each one's duration from the presentation times of its stream.

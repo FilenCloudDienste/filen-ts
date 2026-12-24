@@ -3,6 +3,7 @@ import { join } from "node:path"
 import { describe, expect, it } from "vitest"
 import { BufferSource, CustomSource, EncodedPacketSink, Input, InputFormat, type InputTrack } from "mediabunny"
 import { ASF_SIMPLE_INDEX, parseAsfHeader } from "@filen/shared/videos"
+import { budget } from "@filen/shared/tooling/testBudget"
 import { ASF } from "@/lib/media/demux/asfDemuxer"
 import { AVI, KeyIndexBuilder } from "@/lib/media/demux/aviDemuxer"
 import { FLV } from "@/lib/media/demux/flvDemuxer"
@@ -76,6 +77,22 @@ describe("demuxers over hostile header sizes", () => {
 		expect(await bytesRead(AVI, bytes)).toBeLessThan(READ_BUDGET)
 	})
 
+	it("AVI: thousands of empty segments after the first", async () => {
+		const file = readFileSync(join(FIXTURES, "h264-bframes-mp3.avi"))
+		// RIFF AVIX with an empty movi list, 24 bytes each.
+		const empty = [...Buffer.from("RIFF"), 16, 0, 0, 0, ...Buffer.from("AVIXLIST"), 4, 0, 0, 0, ...Buffer.from("movi")]
+		const bytes = Uint8Array.from(Buffer.concat([file, ...Array.from({ length: 20_000 }, () => Buffer.from(empty))]))
+		let packets = 0
+		const read = await bytesRead(AVI, bytes, async track => {
+			for await (const packet of new EncodedPacketSink(track).packets()) {
+				packets += packet.data.length > 0 ? 1 : 0
+			}
+		})
+
+		expect(packets).toBeGreaterThan(80)
+		expect(read).toBeLessThan(400_000)
+	})
+
 	it("ASF: a header object claiming gigabytes", async () => {
 		const bytes = patched("h264-mp3.asf", () => 16, 0x7ffffff0, 8)
 
@@ -93,6 +110,59 @@ describe("demuxers over hostile header sizes", () => {
 		const bytes = patched("h264-mp3.asf", found => indexOfBytes(found, [...ASF_SIMPLE_INDEX]) + 52, 0xffffffff, 4)
 
 		expect(await bytesRead(ASF, bytes, track => new EncodedPacketSink(track).getKeyPacket(1))).toBeLessThan(READ_BUDGET)
+	})
+
+	it("ASF: a read of hundreds of thousands of pictures without data", async () => {
+		const file = Uint8Array.from(readFileSync(join(FIXTURES, "h264-mp3.asf")))
+		const { headerSize, preroll, streams } = parseAsfHeader(file)
+		const video = streams.find(stream => "video" in stream)?.number ?? 0
+		const properties = indexOfBytes(file, ASF_FILE_PROPERTIES) + 24
+		const packetSize = 4300
+		const packets = 64
+		const dataStart = headerSize + 50
+
+		// All stamped at once, or those of each payload 2 s after the ones before.
+		for (const step of [0, 2000]) {
+			const bytes = new Uint8Array(dataStart + packets * packetSize)
+			const view = new DataView(bytes.buffer)
+
+			bytes.set(file.subarray(0, dataStart))
+			view.setUint32(properties + 32, packets, true)
+			view.setUint32(properties + 68, packetSize, true)
+			view.setUint32(properties + 72, packetSize, true)
+			view.setUint32(headerSize + 40, packets, true)
+
+			for (let i = 0, time = preroll * 1000; i < packets; i++) {
+				// 16 compressed payloads of 256 parts, each a length of 0.
+				let at = dataStart + i * packetSize
+
+				bytes.set([0x01, 0x5d], at)
+				bytes[at + 8] = 0x80 | 16
+				at += 9
+
+				for (let payload = 0; payload < 16; payload++) {
+					bytes[at] = video
+					bytes[at + 1] = payload
+					view.setUint32(at + 2, time, true)
+					bytes[at + 6] = 1
+					bytes[at + 7] = 0
+					view.setUint16(at + 8, 256, true)
+					at += 10 + 256
+					time += step
+				}
+			}
+
+			const input = new Input({ formats: [ASF], source: new BufferSource(bytes) })
+			const track = await input.getPrimaryVideoTrack()
+			const start = performance.now()
+
+			if (track === null) {
+				throw new Error("no track")
+			}
+
+			await new EncodedPacketSink(track).getFirstPacket()
+			expect(performance.now() - start, String(step)).toBeLessThan(budget(3000))
+		}
 	})
 
 	it("FLV: a DataOffset past the head", async () => {
