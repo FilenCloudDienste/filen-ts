@@ -9,8 +9,10 @@ import { EMPTY_RUN } from "../props/parse"
 import type { PropsStore } from "../props/store"
 import type { FitTextProps, ResolvedRunProps, RunProps } from "../props/types"
 import type { CellFormat, ParagraphFormat, PropertyResolver } from "../styles/resolve"
+import type { FieldCode } from "../fields/code"
 import {
 	FieldKind,
+	codedNumber,
 	dateTimeText,
 	fieldInfo,
 	formFieldLook,
@@ -388,6 +390,8 @@ function sizedRun(direct: RunProps, size: number): RunProps {
 // and the run it is drawn in.
 interface FieldValue {
 	readonly format: string | undefined
+	// A page field's code (FieldInfo.code).
+	readonly code?: FieldCode | undefined
 	readonly text: string | undefined
 	readonly run: ResolvedRunProps | undefined
 	// A legacy check box: whether it is checked.
@@ -469,6 +473,14 @@ export class ContentBuilder {
 
 	setShowHidden(on: boolean): void {
 		this.showHidden = on
+	}
+
+	// Whether a run is left out as hidden text (w:vanish, w:specVanish); one met is noted, shown or not.
+	runHidden(run: ResolvedRunProps): boolean {
+		if (!run.vanish && !run.specVanish) return false
+		if (this.services.hidden !== undefined) this.services.hidden.seen = true
+
+		return !this.showHidden
 	}
 
 	// The paragraphs built from now on lie in a section's sideways frame, where inline objects stand upright: their
@@ -767,11 +779,7 @@ export class ContentBuilder {
 
 					runEnd = next
 					revision = view === RevisionView.Markup ? this.revisionOf(part, item, paragraph) : TrackedLook.NONE
-					runHidden = run.vanish || run.specVanish
-
-					if (runHidden && services.hidden !== undefined) services.hidden.seen = true
-
-					runHidden &&= !this.showHidden
+					runHidden = this.runHidden(run)
 					next = item + 1
 
 					break
@@ -1282,7 +1290,7 @@ export class ContentBuilder {
 		return false
 	}
 
-	// A computed field's value: a page field's \* format, a DATE or TIME field's text as of the layout's clock in
+	// A computed field's value: a page field's \* format and code, a DATE or TIME field's text as of the layout's clock in
 	// the language of `run` (its first run's), or a STYLEREF's text (pageInfo), computed once per field as it is
 	// laid out.
 	private computedValue(info: FieldInfo, instruction: string, run: ResolvedRunProps): FieldValue {
@@ -1291,12 +1299,15 @@ export class ContentBuilder {
 
 		if (info.kind === FieldKind.STYLEREF) return { format: undefined, text: info.shown ?? "", run: undefined }
 
-		return info.format === undefined ? NO_VALUE : { format: info.format, text: undefined, run: undefined }
+		return info.format === undefined && info.code === undefined
+			? NO_VALUE
+			: { format: info.format, code: info.code, text: undefined, run: undefined }
 	}
 
 	private computedField(kind: FieldKind, value: FieldValue, run: ResolvedRunProps, revision: TrackedLook): void {
 		const page = this.page
 		const format = value.format
+		const code = value.code
 
 		if (kind === FieldKind.CHECKBOX) {
 			if (value.checked !== undefined) this.checkbox(value.checked, value.run ?? run, revision)
@@ -1314,10 +1325,11 @@ export class ContentBuilder {
 			const start = this.builder.length
 
 			this.out.fieldFlags |= 1
-			// The field's own format in its run's language, as an update writes it (fields/evaluate.ts numberResult).
+			// The field's own format in its run's language, as an update writes it (fields/evaluate.ts).
 			const language = format === undefined ? undefined : run.lang.latin
+			const text = pageNumberText(page.page, format ?? page.pageFormat, page.chapter, language)
 
-			this.text(pageNumberText(page.page, format ?? page.pageFormat, page.chapter, language), run, revision)
+			this.text(code === undefined ? text : codedNumber(page.page, code, text), run, revision)
 			this.out.pageFields.push(start, this.builder.length)
 			this.out.pageLanguages.push(language)
 
@@ -1325,7 +1337,11 @@ export class ContentBuilder {
 		}
 
 		this.out.fieldFlags |= 2
-		this.text(numberText(kind === FieldKind.NUMPAGES ? page.numPages : page.sectionPages, format, run.lang.latin), run, revision)
+
+		const total = kind === FieldKind.NUMPAGES ? page.numPages : page.sectionPages
+		const text = numberText(total, format, run.lang.latin)
+
+		this.text(code === undefined ? text : codedNumber(total, code, text), run, revision)
 	}
 
 	private noteReference(part: StoryPart, item: number, endnote: boolean, run: ResolvedRunProps, revision: TrackedLook): void {

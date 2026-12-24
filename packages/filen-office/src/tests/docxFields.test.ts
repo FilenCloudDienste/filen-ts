@@ -8,14 +8,14 @@ import { prepareDocxSave, saveDocx, serializeDocx } from "@filen/office/core/doc
 import { parseXml } from "@filen/office/core/xml"
 import type { CheckInput } from "../core/docx/write/checks/index"
 import { fieldChecks } from "../core/docx/write/checks/fields"
-import type { DocxPackage } from "@filen/office/core/docx"
+import { Region, type DocxPackage } from "@filen/office/core/docx"
 import { hitObject, type PagedEditor } from "@filen/office/core/docx/paged"
 import { markInternal } from "../core/docx/edit/invariants/index"
 import { sessionBookmarks } from "../core/docx/fields/bookmarks"
 import * as fieldFormat from "../core/docx/fields/format"
 import { datePicture, numericPicture, parseFieldCode } from "../core/docx/fields/evaluate"
 import { numberSwitchFormat, numberText } from "../core/docx/layout/fields"
-import { NUMBERING_PART } from "./docxEditFixtures"
+import { NUMBERING_PART, STYLES_PART } from "./docxEditFixtures"
 import { NAMESPACES, buildDocx, p, type SyntheticDocx } from "./docxSynthetic"
 import { pageLines } from "./layoutFixtures"
 import { pageDigest, pagedEditor, savedDigest, settleAll } from "./pagedFixtures"
@@ -159,6 +159,69 @@ describe("field codes and pictures", () => {
 		// Hex digits upper case whichever the switch's case.
 		expect(numberText(458, numberSwitchFormat("hex"))).toBe("1CA")
 		expect(numberText(14.55, numberSwitchFormat("DollarText"))).toBe("fourteen and 55/100")
+	})
+
+	it("shows page fields with their \\# pictures and \\* case switches, as an update writes them", async () => {
+		const codes: [string, string][] = [
+			['PAGE \\# "000"', "001"],
+			["PAGE \\# \"'Page '0\"", "Page 1"],
+			["NUMPAGES \\# 00", "02"],
+			["SECTIONPAGES \\# 00", "02"],
+			["PAGE \\* CardText \\* FirstCap", "One"],
+			["NUMPAGES \\* CardText \\* Upper", "TWO"],
+			['PAGE \\* "Roman"', "I"],
+			["PAGE \\* Roman \\* Lower", "i"],
+			["PAGE \\* Roman \\* MERGEFORMAT", "I"],
+			["PAGE \\* CHARFORMAT", "1"],
+			["PAGE", "1"]
+		]
+		const simple = '<w:p><w:fldSimple w:instr="PAGE \\# &quot;000&quot;"><w:r><w:t>?</w:t></w:r></w:fldSimple></w:p>'
+		const opened = await open({
+			body: `${codes.map(([code]) => `<w:p>${complex(` ${code} `, "?")}</w:p>`).join("")}${simple}${pageBreak}${simple}`
+		})
+		const drawn = (page: number): string[] => pageLines(opened.editor.layout, page).map(line => line.text.trim())
+
+		expect(drawn(0).slice(0, codes.length + 1)).toEqual([...codes.map(code => code[1]), "001"])
+		expect(drawn(1)).toContain("002")
+
+		expect(await opened.editor.execute({ type: "field.updateAll" })).toBe(true)
+		expect(fieldsOf(opened.editor.session.state.doc).map(({ node }) => node.attrs["result"])).toEqual([
+			...codes.map(code => code[1]),
+			"001",
+			"002"
+		])
+	})
+
+	it("puts the chapter number before a page field's \\* format, its case switches applied to both", async () => {
+		const opened = await open({
+			body:
+				p("One", '<w:pStyle w:val="Heading1"/>') +
+				'<w:sectPr><w:footerReference w:type="default" r:id="rId20"/><w:pgNumType w:fmt="lowerRoman" w:chapStyle="1"/></w:sectPr>',
+			footers: {
+				rId20: ["\\* CardText", "\\* CardText \\* FirstCap", "\\* Upper"]
+					.map(code => `<w:p>${complex(` PAGE ${code} `, "?")}</w:p>`)
+					.join("")
+			},
+			parts: [
+				STYLES_PART(
+					'<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:pPr><w:numPr><w:numId w:val="1"/></w:numPr><w:outlineLvl w:val="0"/></w:pPr></w:style>'
+				),
+				NUMBERING_PART(
+					'<w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="4"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1"/></w:lvl></w:abstractNum>' +
+						'<w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>'
+				)
+			],
+			relationships: [
+				{ id: "rIdS", type: "styles", target: "styles.xml" },
+				{ id: "rIdN", type: "numbering", target: "numbering.xml" }
+			]
+		})
+
+		expect(
+			pageLines(opened.editor.layout, 0)
+				.filter(line => line.region === Region.FOOTER)
+				.map(line => line.text)
+		).toEqual(["4-one", "4-One", "4-I"])
 	})
 
 	it("formats dates with \\@ pictures (§17.16.4.1)", () => {

@@ -29,8 +29,8 @@ function table(rows: string, columns: number, tblPr = "", grid = 0): string {
 	)
 }
 
-async function linesOf(body: string): Promise<LineInfo[]> {
-	const layout: DocumentLayout = await layOut(buildDocx({ body: body + SECTION }))
+async function linesOf(body: string, options: Parameters<typeof layOut>[1] = {}): Promise<LineInfo[]> {
+	const layout: DocumentLayout = await layOut(buildDocx({ body: body + SECTION }), options)
 
 	return pageLines(layout, 0).filter(line => line.region === Region.BODY)
 }
@@ -80,6 +80,137 @@ describe("autofit columns sized by content", () => {
 		expect(firstColumn(wrapped)).toBeGreaterThan(1)
 		expect(firstColumn(kept)).toBe(1)
 		expect(kept.some(entry => entry.text.trim() === LONG)).toBe(true)
+	})
+
+	it("measures text that breaks without spaces by where its lines break", async () => {
+		const chinese = "本项目旨在为用户提供安全可靠的端到端加密云存储服务，并持续改进性能与易用性。".repeat(8)
+		const url = `https://example.com/${"documents/reports/2024/".repeat(8)}?id=1`
+		const starts = (lines: readonly LineInfo[]): number[] =>
+			[...new Set(lines.filter(entry => entry.text !== "after").map(entry => Math.round(entry.x)))].sort((a, b) => a - b)
+		const row = async (...cells: string[]): Promise<LineInfo[]> =>
+			linesOf(table(`<w:tr>${cells.map(text => cell(p(text))).join("")}</w:tr>`, cells.length) + p("after"))
+
+		expect((await row("项目名称", chinese)).map(entry => entry.text)).toContain("项目名称")
+		expect((await row("Reference", url)).map(entry => entry.text)).toContain("Reference")
+
+		const three = await row("编号", "userName", chinese)
+
+		expect(three.map(entry => entry.text)).toEqual(expect.arrayContaining(["编号", "userName"]))
+		expect(starts(three).length).toBe(3)
+	})
+
+	it("keeps short text that could break without spaces on one line beside spaced text", async () => {
+		const long = `${LONG} `.repeat(8).trim()
+
+		for (const label of ["项目名称", "full-time", "2024年01月15日", "紧急联系人电话", "AB-1234-XY", "Non-Disclosure"]) {
+			const lines = await linesOf(table(`<w:tr>${cell(p(label))}${cell(p(long))}</w:tr>`, 2) + p("after"))
+
+			expect(lines.map(entry => entry.text)).toContain(label)
+		}
+	})
+
+	it("keeps short columns whole beside many of long text that breaks without spaces", async () => {
+		const margins = '<w:tblCellMar><w:left w:w="108" w:type="dxa"/><w:right w:w="108" w:type="dxa"/></w:tblCellMar>'
+		const text = "本项目旨在为用户提供安全可靠的端到端加密云存储服务，并持续改进性能与易用性。"
+
+		for (const [labels, long, count] of [
+			[["序号", "类型"], text + text.slice(0, 16), 7],
+			[["序号", "类型", "负责人"], text + text.slice(0, 16), 7],
+			[["序号", "类型"], text.slice(0, 20), 7]
+		] as const) {
+			const cells = [...labels, ...Array.from({ length: count }, () => long)].map(entry => cell(p(entry, '<w:sz w:val="21"/>')))
+			const lines = await linesOf(table(`<w:tr>${cells.join("")}</w:tr>`, cells.length).replace(NO_MARGINS, margins) + p("after"))
+
+			expect(lines.map(entry => entry.text)).toEqual(expect.arrayContaining([...labels]))
+		}
+	})
+
+	it("breaks labels that need too much of the room rather than long text beside them to a character a line", async () => {
+		const margins = '<w:tblCellMar><w:left w:w="108" w:type="dxa"/><w:right w:w="108" w:type="dxa"/></w:tblCellMar>'
+		const remark = "完成了平台的需求分析与总体设计，目前正在进行接口联调，预计下月底提交验收材料并组织用户培训。"
+		const project = ["1", "城市综合管理平台", "张三", "信息技术中心", "13800138000", "2024年01月15日", "2024年06月30日"]
+		const names = ["项目名称", "合同编号", "负责部门", "联系电话", "开始日期", "结束日期", "合同金额", "付款方式", "审批状态"]
+
+		// The most lines a cell of the row may take, no more than when the remark counted as one word.
+		for (const [labels, long, most] of [
+			[project, remark, 5],
+			[project, remark.repeat(3), 12],
+			[Array.from({ length: 6 }, () => "紧急联系人电话"), remark.repeat(2), 7],
+			[names, remark, 4]
+		] as const) {
+			const cells = [...labels, long].map(entry => cell(p(entry, '<w:sz w:val="21"/>')))
+			const lines = await linesOf(table(`<w:tr>${cells.join("")}</w:tr>`, cells.length).replace(NO_MARGINS, margins) + p("after"))
+			const columns = Map.groupBy(
+				lines.filter(entry => entry.text !== "after"),
+				entry => Math.round(entry.x)
+			)
+			const last = columns.get(Math.max(...columns.keys())) ?? []
+
+			expect(columns.size).toBe(cells.length)
+			expect(last.map(entry => entry.text).join("")).toBe(long)
+			expect(Math.max(...[...columns.values()].map(column => column.length))).toBeLessThanOrEqual(most)
+
+			for (const column of columns.values()) {
+				const text = column.map(entry => entry.text).join("")
+
+				if (text.length > 1) expect(column.length, text).toBeLessThanOrEqual(text.length / 2)
+			}
+		}
+	})
+
+	it("sizes columns by their content in what those with a grid width leave, whatever these hold", async () => {
+		const row = `<w:tr>${cell(p(`${LONG} ${LONG}`), "<w:noWrap/>")}${cell(p("项目名称"))}${cell(p("安全可靠的加密云存储服务，".repeat(8)))}</w:tr>`
+		const lines = await linesOf(table(row, 3).replace('<w:gridCol w:w="0"/>', '<w:gridCol w:w="1440"/>') + p("after"))
+
+		// The first column's 1 in, then the label whole.
+		expect(line(lines, "项目名称").x).toBeCloseTo(96 + 96, 0)
+		expect(Math.max(...lines.map(entry => entry.x))).toBeLessThan(96 + 624 - 300)
+	})
+
+	it("narrows a label more the longer it is, not at once to a character a line", async () => {
+		const long = `${LONG} `.repeat(40).trim()
+		const width = async (length: number): Promise<number> => {
+			const label = "项目名称与负责部门联系方式及其他说明事项".slice(0, length)
+			const lines = await linesOf(table(`<w:tr>${cell(p(label))}${cell(p(long))}</w:tr>`, 2) + p("after"))
+
+			// Where the second column starts, in characters (10 pt).
+			return ((lines.find(entry => entry.text.includes("sentence"))?.x ?? 0) - 96) / (40 / 3)
+		}
+
+		expect(await width(9)).toBeGreaterThan(6)
+		expect(await width(18)).toBeGreaterThan(3)
+	})
+
+	it("keeps Korean words whole unless w:wordWrap is off, as lines break them", async () => {
+		const word = "가나다라마바사아자차카타파하".repeat(3)
+		const width = async (pPr: string): Promise<number> => {
+			const korean = `<w:p><w:pPr>${pPr}</w:pPr><w:r><w:t>${word}</w:t></w:r></w:p>`
+			const lines = await linesOf(table(`<w:tr>${cell(korean)}${cell(p(`${LONG} `.repeat(12).trim()))}</w:tr>`, 2) + p("after"))
+
+			// Where the second column starts.
+			return Math.max(...lines.map(entry => entry.x)) - 96
+		}
+
+		expect(await width("")).toBeGreaterThan((await width('<w:wordWrap w:val="0"/>')) + 100)
+	})
+
+	it("leaves hidden text and pictures out of the columns' widths unless they are shown", async () => {
+		const hide = "<w:vanish/>"
+		const r = (text: string, rPr: string): string => `<w:r><w:rPr>${rPr}</w:rPr><w:t>${text}</w:t></w:r>`
+		const second = async (first: string, options: Parameters<typeof layOut>[1] = {}): Promise<number> => {
+			const lines = await linesOf(table(`<w:tr>${cell(first)}${cell(p("second"))}</w:tr>`, 2) + p("after"), options)
+
+			return line(lines, "second").x
+		}
+		const plain = await second(p("x"))
+		const hidden = `<w:p>${r(LONG, hide)}${r("x", "")}</w:p>`
+
+		expect(await second(hidden)).toBeCloseTo(plain, 1)
+		expect(await second(`<w:p>${r("x", "")}${r(LONG, "<w:specVanish/>")}</w:p>`)).toBeCloseTo(plain, 1)
+		// The width is the shown run's in its own size, whatever the hidden one's before it.
+		expect(await second(`<w:p>${r("y", `${hide}<w:sz w:val="96"/>`)}${r("x", "")}</w:p>`)).toBeCloseTo(plain, 1)
+		expect(await second(PICTURE.replace("<w:r>", `<w:r><w:rPr>${hide}</w:rPr>`) + p("x"))).toBeCloseTo(plain, 1)
+		expect(await second(hidden, { showHidden: true })).toBeGreaterThan(plain + 200)
 	})
 
 	it("keeps the grid's widths where it gives them", async () => {
@@ -175,6 +306,30 @@ describe("cell marks and fitted text", () => {
 		expect(fitted[0]?.width).toBeCloseTo(96, 0)
 		expect(fitted[1]?.width).toBeLessThan(40)
 		expect(line(lines, "A much longer label").width).toBeCloseTo(48, 0)
+	})
+
+	it("squeezes a run's own character spacing with its text", async () => {
+		for (const spacing of [60, -10]) {
+			const rPr = `<w:spacing w:val="${spacing}"/>`
+			const lines = await linesOf(p("Amuchlongerlabel", `${rPr}<w:fitText w:val="720" w:id="1"/>`))
+
+			expect(lines[0]?.width).toBeCloseTo(48, 1)
+
+			const cells = await linesOf(fixed(`<w:tr>${tc(p(LONG, rPr), "<w:tcFitText/>")}${tc(p("x"))}</w:tr>`))
+
+			expect(line(cells, LONG).width).toBeCloseTo(192, 1)
+		}
+	})
+
+	it("adds the same character spacing to a run's text at any character scale", async () => {
+		const width = async (rPr: string): Promise<number> => (await linesOf(p("HHHHHHHHHH", rPr)))[0]?.width ?? 0
+
+		for (const scale of [50, 100, 200]) {
+			const w = `<w:w w:val="${scale}"/>`
+
+			// 5 pt after each of ten letters.
+			expect((await width(`<w:spacing w:val="100"/>${w}`)) - (await width(w))).toBeCloseTo((10 * 100) / 15, 1)
+		}
 	})
 
 	it("fits a w:tcFitText cell's text into the cell's width", async () => {

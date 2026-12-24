@@ -520,11 +520,12 @@ export class RunStyles {
 
 		const base = this.table.get(style)
 		const scaleX = (base.scaleX ?? 1) * scale
-		// The table scales letter spacing with the glyphs (TextStyle.scaleX): spacing is given as drawn.
+		// The table scales letter spacing with the glyphs (TextStyle.scaleX): the text's own is squeezed with them, and
+		// `spacing` is given as drawn.
 		const id = this.table.add({
 			...base,
 			scaleX,
-			letterSpacing: ((base.letterSpacing ?? 0) * (base.scaleX ?? 1) + spacing) / scaleX
+			letterSpacing: (base.letterSpacing ?? 0) + spacing / scaleX
 		})
 		const info = this.info[style]
 
@@ -748,12 +749,14 @@ export class RunStyles {
 			strike = revision === TrackedLook.MOVED_FROM ? Strike.DOUBLE : Strike.SINGLE
 		}
 
+		const scaleX = run.scale > 0 ? Math.min(run.scale, MAX_TEXT_SCALE) / 100 : 1
 		const style: TextStyle = {
 			font,
 			size,
 			kerning: run.kern > 0 && halfPointSize >= run.kern,
-			letterSpacing: twips(run.spacing),
-			scaleX: run.scale > 0 ? Math.min(run.scale, MAX_TEXT_SCALE) / 100 : 1,
+			// The table scales letter spacing with the glyphs: w:spacing is given as drawn, whatever w:w says.
+			letterSpacing: twips(run.spacing) / scaleX,
+			scaleX,
 			caps: run.caps ? Caps.CAPS : run.smallCaps ? Caps.SMALL_CAPS : Caps.NONE,
 			baselineShift: shift,
 			underline,

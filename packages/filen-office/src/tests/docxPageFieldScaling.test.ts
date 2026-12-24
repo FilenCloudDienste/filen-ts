@@ -129,6 +129,22 @@ describe("PAGE fields in a paragraph over many pages", () => {
 		}
 	})
 
+	it("show their \\# picture on every page, also where it no longer reads as the plain number", async () => {
+		const section = `<w:sectPr>${PAGE}<w:pgNumType w:start="998"/></w:sectPr>`
+		const layout = await layOut(buildDocx({ body: paragraph(WORDS, 30, " PAGE \\# #,##0 ", " PAGE \\# #,##0 ", section) }))
+		const shown = layout.pages.map(page => [
+			...new Set(
+				page.sourceTexts
+					.slice(0, page.sourceCount)
+					.join("")
+					.match(/[\d,]*\d/g)
+			)
+		])
+
+		expect(layout.pages.length).toBeGreaterThan(3)
+		expect(shown.slice(0, 4).map(numbers => numbers.at(-1))).toEqual(["998", "999", "1,000", "1,001"])
+	})
+
 	it("break lines as building the paragraph again does when lines break inside page numbers", { timeout: 600_000 }, async () => {
 		const section =
 			'<w:sectPr><w:pgSz w:w="600" w:h="2400"/><w:pgMar w:top="200" w:bottom="200" w:left="200" w:right="200" w:header="0" w:footer="0" w:gutter="0"/></w:sectPr>'

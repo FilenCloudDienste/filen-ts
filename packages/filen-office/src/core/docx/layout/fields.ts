@@ -1,4 +1,13 @@
-import { caseFormat, dateTimeResult, hasSwitch, parseFieldCode, type FieldCode } from "../fields/code"
+import {
+	caseFormat,
+	dateTimeResult,
+	generalSwitches,
+	hasSwitch,
+	numericPicture,
+	parseFieldCode,
+	switchOf,
+	type FieldCode
+} from "../fields/code"
 import { Item } from "../model/kinds"
 import { canonicalStyleName } from "../styles/styles"
 import { Ns } from "../model/namespaces"
@@ -30,6 +39,8 @@ export interface FieldInfo {
 	readonly kind: FieldKind
 	// The ST_NumberFormat a \* switch asks for, or undefined to use the section's (PAGE) or decimal.
 	readonly format: string | undefined
+	// The code of a page field with a \# picture or a \* case switch, which its number is shown under (codedNumber).
+	readonly code?: FieldCode
 	// What a STYLEREF looks for, and the text it shows on the page being laid out.
 	readonly styleRef?: StyleRefCode
 	readonly shown?: string
@@ -79,8 +90,18 @@ export function numberSwitchFormat(name: string): string | undefined {
 	return CASED_SWITCHES[name] ?? (/^(roman|alphabetic)$/i.test(name) ? undefined : NUMBER_SWITCHES[name.toLowerCase()])
 }
 
+// The ST_NumberFormat of the last \* switch that formats numbers, if any.
+export function numberFormatOf(code: FieldCode): string | undefined {
+	let format: string | undefined
+
+	for (const name of generalSwitches(code)) format = numberSwitchFormat(name) ?? format
+
+	return format
+}
+
 const FIELD = /^\s*([A-Za-z]+)/
-const SWITCH = /\\\*\s*([A-Za-z]+)/g
+const SWITCH = /\\\*\s*"?([A-Za-z]+)/g
+const CASE_SWITCH = /^(upper|lower|firstcap|caps)$/i
 
 // What layout computes for a field with instruction `instruction`, whose begin w:fldChar (or w:fldSimple) is
 // `item` of `part`: a locked one (w:fldLock) keeps its stored date or time, as Word updates no locked field.
@@ -128,10 +149,16 @@ export function fieldInfo(instruction: string, part?: StoryPart, item = -1): Fie
 	if (kind === FieldKind.CHECKBOX || kind === FieldKind.DROPDOWN) return kind === FieldKind.CHECKBOX ? CHECKBOX : DROPDOWN
 
 	let format: string | undefined
+	let coded = instruction.includes("\\#")
 
-	for (const match of instruction.matchAll(SWITCH)) format = numberSwitchFormat(match[1] ?? "") ?? format
+	for (const match of instruction.matchAll(SWITCH)) {
+		const name = match[1] ?? ""
 
-	return { kind, format }
+		format = numberSwitchFormat(name) ?? format
+		coded ||= CASE_SWITCH.test(name)
+	}
+
+	return coded ? { kind, format, code: parseFieldCode(instruction) } : { kind, format }
 }
 
 export { macroButtonHidden, macroButtonName, macroButtonText, macroButtonTextShown }
@@ -229,6 +256,14 @@ export function numberText(value: number, format: string | undefined, language?:
 		default:
 			return formatNumber(value, format ?? "decimal", undefined, language)
 	}
+}
+
+// A number `value` as a field with code `code` shows it: under its \# picture, else as `text` (in the format of its
+// \* switch, else its default one); then in the case its \* switches ask for.
+export function codedNumber(value: number, code: FieldCode, text: string): string {
+	const picture = switchOf(code, "#")?.arg
+
+	return caseFormat(picture === undefined ? text : numericPicture(value, picture), code)
 }
 
 export interface FormFieldLook {

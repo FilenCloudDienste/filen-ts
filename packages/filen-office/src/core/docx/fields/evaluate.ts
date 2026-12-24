@@ -4,7 +4,7 @@ import { NO_SOURCE, docxSchema } from "../edit/schema"
 import type { DocxEditorSession } from "../edit/session"
 import type { PagedEditor } from "../paged/editor"
 import type { PagedGeometry } from "../paged/geometry"
-import { delimiters, numberSwitchFormat, numberText, styleRefKey } from "../layout/fields"
+import { codedNumber, delimiters, numberFormatOf, numberText, styleRefKey } from "../layout/fields"
 import { FieldCharType, Item, RevisionView, type Story, type StoryPart } from "../model/index"
 import { sourceText } from "./sourceText"
 import { Ns } from "../model/namespaces"
@@ -59,6 +59,7 @@ export {
 	datePicture,
 	hasSwitch,
 	mergeFormat,
+	numericPicture,
 	parseFieldCode,
 	switchOf,
 	type FieldCode,
@@ -67,189 +68,12 @@ export {
 
 // ---- formatting -------------------------------------------------------------------------------------------
 
-// The ST_NumberFormat of the last \* switch that formats numbers, if any.
-function numberFormatOf(code: FieldCode): string | undefined {
-	let format: string | undefined
-
-	for (const name of generalSwitches(code)) format = numberSwitchFormat(name) ?? format
-
-	return format
-}
-
-// The most decimal places Number.prototype.toFixed accepts.
-const MAX_FIXED_DIGITS = 100
-
-// Digits with a comma before every group of three from the right.
-function groupThousands(digits: string): string {
-	let out = digits.slice(0, digits.length % 3 || 3)
-
-	for (let at = out.length; at < digits.length; at += 3) out += `,${digits.slice(at, at + 3)}`
-
-	return out
-}
-
-// A number under a \# numeric picture (§17.16.4.2, as Microsoft's "Format field results" describes it): 0 a
-// digit (zero when none), # a digit (a space when none), x a digit that drops the digits to its left (rounding
-// to its right), "." the decimal point, "," digit grouping, "-" a minus for a negative number (else a space),
-// "+" a plus or minus (a space for zero), text in single quotes and any other character as written; up to three
-// sections (positive;negative;zero).
-export function numericPicture(value: number, picture: string): string {
-	const sections = splitUnquoted(picture, ";")
-	const section =
-		value < 0 && sections.length > 1
-			? (sections[1] ?? "")
-			: value === 0 && sections.length > 2
-				? (sections[2] ?? "")
-				: (sections[0] ?? "")
-	const negativeSection = value < 0 && sections.length > 1
-	const magnitude = Math.abs(value)
-	// The section's characters outside quotes (quoted text is no placeholder), and its decimal point there.
-	const quoted: boolean[] = []
-
-	for (let at = 0, inside = false; at < section.length; at++) {
-		if (section[at] === "'") inside = !inside
-
-		quoted.push(inside || section[at] === "'")
-	}
-
-	const isCode = (at: number, chars: string): boolean => quoted[at] !== true && chars.includes(section[at] ?? "")
-	let point = -1
-
-	for (let at = 0; at < section.length && point < 0; at++) if (isCode(at, ".")) point = at
-
-	let places = 0
-	let zeros = 0
-	let decimals = 0
-	let optional = 0
-	let truncate = -1
-	let grouping = false
-
-	for (let at = 0; at < section.length; at++) {
-		if (point >= 0 && at > point) {
-			if (isCode(at, "0#x")) decimals++
-			if (isCode(at, "#")) optional++
-
-			continue
-		}
-
-		if (isCode(at, "0#x")) places++
-		if (isCode(at, "0")) zeros++
-		if (isCode(at, "x")) truncate = places
-		if (isCode(at, ",")) grouping = true
-	}
-
-	const [whole = "0", fixed = ""] = magnitude.toFixed(Math.min(decimals, MAX_FIXED_DIGITS)).split(".")
-	// Places past what toFixed gives are zeros at any double's precision.
-	const fraction = decimals > MAX_FIXED_DIGITS && fixed !== "" ? fixed.padEnd(decimals, "0") : fixed
-	let digits = whole.replace(/^0+(?=\d)/, "")
-
-	if (digits === "0" && zeros === 0 && decimals > 0) digits = ""
-
-	digits = digits.padStart(zeros, "0")
-
-	// An x keeps itself and the places after it.
-	if (truncate > 0) digits = digits.slice(Math.max(0, digits.length - (places - truncate + 1)))
-	if (grouping) digits = digits.replace(/\d+/g, groupThousands)
-
-	// Places no digit fills show as spaces.
-	const integer = " ".repeat(Math.max(0, places - digits.replace(/,/g, "").length)) + digits
-	let fractionDigits = fraction
-
-	// Optional trailing fraction digits (#) are dropped when zero.
-	for (let k = 0; k < optional && fractionDigits.endsWith("0"); k++) fractionDigits = fractionDigits.slice(0, -1)
-
-	let out = ""
-	let integerDone = false
-	let fractionDone = false
-	let signDone = false
-
-	for (let at = 0; at < section.length; at++) {
-		const char = section[at] ?? ""
-
-		if (char === "'") {
-			const close = section.indexOf("'", at + 1)
-
-			out += section.slice(at + 1, close < 0 ? section.length : close)
-			at = close < 0 ? section.length : close
-
-			continue
-		}
-
-		if ("0#x,".includes(char) && (point < 0 || at < point)) {
-			if (!integerDone) {
-				out += integer
-				integerDone = true
-			}
-
-			continue
-		}
-
-		if (at === point) {
-			if (fractionDigits !== "") out += "."
-
-			continue
-		}
-
-		if ("0#x".includes(char)) {
-			if (!fractionDone) {
-				out += fractionDigits
-				fractionDone = true
-			}
-
-			continue
-		}
-
-		if (char === "-" || char === "+") {
-			// A sign written in the negative section is the minus the section asks for, so it shows as written.
-			if (!signDone) out += value < 0 ? "-" : char === "+" && value > 0 ? "+" : " "
-
-			signDone = true
-
-			continue
-		}
-
-		out += char
-	}
-
-	if (value < 0 && !signDone && !negativeSection) out = `-${out}`
-
-	return out
-}
-
-function splitUnquoted(text: string, separator: string): string[] {
-	const out: string[] = []
-	let quoted = false
-	let current = ""
-
-	for (const char of text) {
-		if (char === "'") quoted = !quoted
-
-		if (char === separator && !quoted) {
-			out.push(current)
-			current = ""
-		} else {
-			current += char
-		}
-	}
-
-	out.push(current)
-
-	return out
-}
-
-// A number result: \# picture, else a \* number format (in the field's `language`, read only for one), else
-// `fallback` (the page's own format for pages).
+// A number result: a \# picture, else a \* number format (in the field's `language`, read only for one), else
+// `fallback` (the page's own format for pages); then its \* case switches, as layout shows page fields.
 function numberResult(value: number, code: FieldCode, fallback?: string, language?: () => string | undefined): string {
-	const picture = switchOf(code, "#")?.arg
-	const format = numberFormatOf(code)
-	const text =
-		picture !== undefined
-			? numericPicture(value, picture)
-			: format !== undefined
-				? numberText(value, format, language?.())
-				: (fallback ?? String(value))
+	const format = switchOf(code, "#")?.arg === undefined ? numberFormatOf(code) : undefined
 
-	return caseFormat(text, code)
+	return codedNumber(value, code, format === undefined ? (fallback ?? String(value)) : numberText(value, format, language?.()))
 }
 
 // ---- the document as laid out -----------------------------------------------------------------------------
@@ -391,6 +215,7 @@ export function rangeText(doc: Node, from: number, to: number, source?: RangeSou
 
 			if (char > 0 && char <= 0x10ffff) out += String.fromCodePoint(char)
 		} else if (node.type === nodes.hyphen && node.attrs["soft"] !== true) out += "‑"
+		else if (node.type === nodes.run_object || node.type === nodes.opaque_inline) out += node.attrs["text"] as string
 
 		return false
 	})
