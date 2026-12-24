@@ -75,6 +75,13 @@ function isStoryRoot(kind: number): boolean {
 	return kind >= Item.Body && kind <= Item.Textbox
 }
 
+// Whether `item` belongs to a text box inside `block`.
+function inTextbox(part: StoryPart, item: number, block: number): boolean {
+	for (let at = part.parent(item); at > block; at = part.parent(at)) if (isStoryRoot(part.kinds[at] ?? 0)) return true
+
+	return false
+}
+
 // paragraphText (StoryPart) with the offset reached at every item kept.
 function walkParagraph(part: StoryPart, paragraph: number, view: RevisionView): Walked {
 	const offsets = new Int32Array(part.end(paragraph) - paragraph + 1)
@@ -536,18 +543,37 @@ class Annotator {
 		return { part: partIndex, head: head.head, offset: this.toLayout(partIndex, head.head, head.base + offset) }
 	}
 
+	// Where a block of paragraphs starts or ends: at the first or last one in it that is laid out (a deleted row's or
+	// a merged cell's may not be), those of its text boxes aside.
+	private blockEdge(partIndex: number, part: StoryPart, block: number, side: "start" | "end"): Position | undefined {
+		const list = this.partParagraphs.get(partIndex) ?? []
+		const end = part.end(block)
+		const step = side === "start" ? 1 : -1
+
+		for (let k = side === "start" ? upperBound(list, block) : upperBound(list, end - 1) - 1; ; k += step) {
+			const at = list[k] ?? -1
+
+			if (at <= block || at >= end) return undefined
+			if (inTextbox(part, at, block)) continue
+
+			// The last one ends with the paragraphs joined to it.
+			return side === "start"
+				? this.position(partIndex, at, side)
+				: this.paragraphEnd(partIndex, this.group(partIndex, at).members.at(-1) ?? at)
+		}
+	}
+
 	// Where an item's content starts and ends: within its paragraph, or from the first paragraph of a block
 	// (table, row, cell, paragraph) to the end of its last.
 	itemRange(partIndex: number, item: number): readonly [Position | undefined, Position | undefined] {
 		const part = this.model.parts[partIndex]
-		const paragraph = part === undefined ? -1 : paragraphOf(part, item)
 
-		if (part === undefined || paragraph < 0 || paragraph === item) {
-			return [
-				this.position(partIndex, item, "start"),
-				part === undefined ? undefined : this.position(partIndex, part.end(item), "end")
-			]
-		}
+		if (part === undefined) return [undefined, undefined]
+
+		const paragraph = paragraphOf(part, item)
+
+		if (paragraph < 0) return [this.blockEdge(partIndex, part, item, "start"), this.blockEdge(partIndex, part, item, "end")]
+		if (paragraph === item) return [this.position(partIndex, item, "start"), this.paragraphEnd(partIndex, item)]
 
 		const walked = this.walk(partIndex, paragraph)
 		const head = this.head(partIndex, paragraph)
@@ -564,8 +590,54 @@ class Annotator {
 		return [at(walked.offsets[item - paragraph] ?? 0), at(walked.offsets[end - paragraph] ?? walked.text.length)]
 	}
 
-	// The laid-out place nearest to an item that is not laid out itself.
-	nearest(partIndex: number, item: number): Position | undefined {
+	// Where a change to an item that is not laid out is shown: in a table beside its row (all of it for a cell that
+	// continues a merged one, the first line for one the view leaves out or a change inside a cell), beside the last line
+	// of the text above it in the table where the whole row continues merged cells. Else at the nearest place laid out.
+	beside(partIndex: number, item: number): readonly [Position | undefined, Position | undefined] {
+		const part = this.model.parts[partIndex]
+		const list = this.partParagraphs.get(partIndex) ?? []
+		let left = false
+		let row = -1
+
+		for (let at = item; part !== undefined && at >= 0 && !isStoryRoot(part.kinds[at] ?? 0); at = part.parent(at)) {
+			const kind = part.kinds[at]
+
+			if (kind !== Item.Table && kind !== Item.Row && kind !== Item.Cell) continue
+
+			if ((list[upperBound(list, at)] ?? Infinity) >= part.end(at)) {
+				left ||= part.hidden(at, this.view)
+
+				if (kind === Item.Row) row = at
+
+				continue
+			}
+
+			if (kind === Item.Row) {
+				const [from, to] = this.itemRange(partIndex, at)
+
+				if (from !== undefined) return [from, row < 0 && part.kinds[item] === Item.Cell && !left ? to : from]
+
+				row = at
+
+				continue
+			}
+
+			if (kind === Item.Table && !left) {
+				for (let k = upperBound(list, row) - 1; (list[k] ?? -1) > at; k--) {
+					const above = list[k] ?? -1
+
+					if (!inTextbox(part, above, at)) return [this.layoutEnd(partIndex, above), undefined]
+				}
+			}
+
+			break
+		}
+
+		return [this.nearest(partIndex, item), undefined]
+	}
+
+	// The laid-out place nearest to an item: the next one's start, else the previous one's end.
+	private nearest(partIndex: number, item: number): Position | undefined {
 		const list = this.partParagraphs.get(partIndex) ?? []
 		const next = list[upperBound(list, item)]
 
@@ -573,7 +645,11 @@ class Annotator {
 
 		const previous = list[upperBound(list, item - 1) - 1]
 
-		return previous === undefined ? undefined : { part: partIndex, head: previous, offset: this.layoutText(partIndex, previous).length }
+		return previous === undefined ? undefined : this.layoutEnd(partIndex, previous)
+	}
+
+	private layoutEnd(partIndex: number, head: number): Position {
+		return { part: partIndex, head, offset: this.layoutText(partIndex, head).length }
 	}
 
 	// The end of a paragraph's laid-out text.
@@ -644,6 +720,36 @@ class Annotator {
 				if (collapsed) return
 			}
 		}
+	}
+
+	// Where the text after a position starts: at a wrap, the end of one line and the start of the next, on the next one.
+	startOf(at: Position | undefined): NotePlace | undefined {
+		if (at === undefined) return undefined
+
+		let before: NotePlace | undefined
+
+		for (const { page, source } of this.sources.get(`${at.part}:${at.head}`) ?? []) {
+			const text = page.text
+
+			for (let line = 0; line < text.lineCount; line++) {
+				const li = line * LINE_INTS
+
+				if (text.lineInts[li + LineInt.SOURCE] !== source) continue
+
+				const lineStart = text.lineInts[li + LineInt.TEXT_START] ?? 0
+				const lineEnd = text.lineInts[li + LineInt.TEXT_END] ?? 0
+
+				if (at.offset < lineStart || at.offset > lineEnd) continue
+
+				const place = { page: page.index, x: this.xAt(page, source, line, at.offset), y: text.lineFloats[line * LINE_FLOATS] ?? 0 }
+
+				if (at.offset === lineStart || at.offset < lineEnd) return place
+
+				before ??= place
+			}
+		}
+
+		return before
 	}
 
 	// Measured with the layout's own styles where it has them, else interpolated within the fragment.
@@ -832,12 +938,7 @@ export function collectPdfMarkup(
 function pdfCommentsAt(model: DocxModel, annotator: Annotator, filter: RevisionMarks | undefined): DocxPdfComment[] {
 	const byId = new Map(model.comments.map((comment, index) => [comment.id, index]))
 	const parents = model.comments.map(comment => (comment.parentId === undefined ? -1 : (byId.get(comment.parentId) ?? -1)))
-	const places = model.comments.map(comment => {
-		const at = commentPosition(model, annotator, comment.anchor, "start")
-		const rects = annotator.rects(at, at)
-
-		return firstBox(annotator.rectPages, annotator.rectFloats, rects.first, rects.count)
-	})
+	const places = model.comments.map(comment => annotator.startOf(commentPosition(model, annotator, comment.anchor, "start")))
 
 	return pdfComments(
 		model.comments.length,
@@ -895,12 +996,11 @@ function forEachRevision(
 				rects = annotator.rects(from, to)
 			}
 
-			// Content the view leaves out (a deleted row or paragraph when changes show accepted): where it would
-			// be, at the next laid-out paragraph's start, else the previous one's end.
+			// Nothing of it laid out: content the view leaves out, or that of a cell continuing a merged one.
 			if (rects.count === 0) {
-				const at = annotator.nearest(partIndex, item)
+				const [from, to] = annotator.beside(partIndex, item)
 
-				rects = annotator.rects(at, at)
+				rects = annotator.rects(from, to)
 			}
 
 			visit(part, row, described, rects)

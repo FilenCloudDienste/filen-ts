@@ -1,6 +1,8 @@
-import { describe, expect, it } from "vitest"
+import { readFileSync } from "node:fs"
+import { gunzipSync } from "node:zlib"
+import { describe, expect, it, vi } from "vitest"
 import { DocxEngine, type DocxEngineServices, type DocxWorkerLike } from "../dom/docx/index"
-import { serveDocxPdfWorker } from "../dom/docx/pdf"
+import { exportDocxPdf, serveDocxPdfWorker } from "../dom/docx/pdf"
 import { docxPdfSnapshot, exportDocxPdfInWorker } from "../dom/docx/pdfClient"
 import { writeDocxPdf } from "../core/docx/pdf/write"
 import { bytesSource } from "../core/opc/index"
@@ -313,5 +315,76 @@ describe("PDF export pictures", () => {
 		engine.close()
 
 		expect(result.report.refused.get("effects")).toBe(1)
+	})
+
+	it("closes the engine of a document given as bytes before the first page is painted, its picture and font still drawn", async () => {
+		const officeDocument = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+		const bytes = buildDocx({
+			body:
+				'<w:p><w:r><w:rPr><w:rFonts w:ascii="Doc Font" w:hAnsi="Doc Font"/></w:rPr><w:t>Text</w:t></w:r></w:p>' +
+				picture(1, "rIdA"),
+			relationships: [
+				{ id: "rIdA", type: "image", target: "media/image1.png" },
+				{ id: "rIdF", type: "fontTable", target: "fontTable.xml" }
+			],
+			parts: [
+				{ name: FIRST, data: image(200) },
+				{
+					name: "word/fontTable.xml",
+					contentType: "application/vnd.openxmlformats-officedocument.wordprocessingml.fontTable+xml",
+					data:
+						'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:fonts xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" ' +
+						`xmlns:r="${officeDocument}"><w:font w:name="Doc Font"><w:embedRegular r:id="rIdE"/></w:font></w:fonts>`
+				},
+				{
+					name: "word/_rels/fontTable.xml.rels",
+					data:
+						'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+						`<Relationship Id="rIdE" Type="${officeDocument}/font" Target="fonts/font1.ttf"/></Relationships>`
+				},
+				{
+					name: "word/fonts/font1.ttf",
+					data: new Uint8Array(
+						gunzipSync(readFileSync(new URL("../../assets/fonts/arimo/Arimo-Regular.ttf.gz", import.meta.url)))
+					)
+				}
+			]
+		})
+		const options = { title: "Closed", deterministic: true }
+
+		// What the pages paint to while the engine is still open.
+		const engine = new DocxEngine(bytesSource(bytes), services(), () => undefined, { retain: true, view: "final" })
+
+		await engine.run()
+
+		const live = engine.pdfSource()
+
+		if (live === undefined) throw new Error("not laid out")
+
+		const document = await docxPdfSnapshot(live, options)
+		const open = await writeDocxPdf(document, { assets: pdfAssets, deterministic: true })
+
+		engine.close()
+		expect(document.faces.some(face => face.kind === "embedded")).toBe(true)
+		expect(open.report.refused.get("image")).toBeUndefined()
+
+		const close = vi.spyOn(DocxEngine.prototype, "close")
+
+		try {
+			const closed: number[] = []
+			const result = await exportDocxPdf(bytes, services(), pdfAssets, {
+				options,
+				signal: { aborted: false },
+				onProgress: phase => {
+					if (phase === "pages") closed.push(close.mock.calls.length)
+				}
+			})
+			const buffer = await (result.blob as unknown as Blob).arrayBuffer()
+
+			expect(closed[0]).toBe(1)
+			expect(Buffer.from(buffer).equals(Buffer.from(pdfBytes(open.parts)))).toBe(true)
+		} finally {
+			close.mockRestore()
+		}
 	})
 })

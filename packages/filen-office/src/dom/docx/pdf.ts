@@ -41,12 +41,9 @@ function aborted(): Error {
 }
 
 // Opens the document in an engine of its own (retained) and lays it out: in the Final view, else as the review mode
-// asked for shows it, with its comments where the mode shows them.
-async function laidOut(
-	source: ByteSource,
-	services: DocxEngineServices,
-	run: DocxPdfRun
-): Promise<{ engine: DocxEngine; document: DocxPdfDocument }> {
+// asked for shows it, with its comments where the mode shows them. The snapshot needs nothing of the engine, which is
+// closed before the pages are painted: the model and layout are not held for as long as that takes.
+async function laidOut(source: ByteSource, services: DocxEngineServices, run: DocxPdfRun): Promise<DocxPdfDocument> {
 	let failure: { reason: DocxErrorReason; message: string } | undefined
 	let pages = 0
 	// Untrusted (a message): an unknown mode is none.
@@ -83,17 +80,13 @@ async function laidOut(
 
 		if (live === undefined) throw new DocxPdfExportError("openFailed", "The document could not be laid out")
 
-		const document = await docxPdfSnapshot(live, {
+		return await docxPdfSnapshot(live, {
 			signal: run.signal,
 			slicing: { pause: services.yield, sliceMs: services.sliceMs ?? 16, now: services.now ?? Date.now },
 			title: run.options.title
 		})
-
-		return { engine, document }
-	} catch (error) {
+	} finally {
 		engine.close()
-
-		throw error
 	}
 }
 
@@ -156,13 +149,9 @@ export async function exportDocxPdf(
 
 	if (refusal !== undefined) throw refusalError(refusal)
 
-	const { engine, document } = await laidOut(source instanceof Uint8Array ? bytesSource(source) : source, services, run)
+	const document = await laidOut(source instanceof Uint8Array ? bytesSource(source) : source, services, run)
 
-	try {
-		return await paintDocxPdf(document, assets, run, services)
-	} finally {
-		engine.close()
-	}
+	return paintDocxPdf(document, assets, run, services)
 }
 
 // The export's protection: chosen for it, else the source's own password.

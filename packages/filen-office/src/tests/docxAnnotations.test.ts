@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import { bytesSource } from "@filen/office/core/opc"
 import {
 	DOCX_MARKUP_FILTER_ALL,
@@ -16,6 +16,7 @@ import {
 } from "@filen/office/dom/docx"
 // The pure layout helpers by their own module: the React index needs the DOM typings.
 import { indexAnnotations, placeBalloons } from "../react/docx/annotations/layout"
+import { StoryPart } from "../core/docx/model/part"
 import { CORPUS_DIR } from "./corpusDir"
 import { buildDocx } from "./docxSynthetic"
 import { engineServices } from "./engineFixtures"
@@ -228,6 +229,310 @@ describe("docx annotations", () => {
 		const { annotations } = await open(REVIEWED, { retain: true })
 
 		expect(annotations?.comments).toHaveLength(2)
+	})
+})
+
+const CHANGED = 'w:author="Bob" w:date="2024-01-01T00:00:00Z"'
+
+function para(text: string, pPr = ""): string {
+	return `<w:p>${pPr}${text === "" ? "" : `<w:r><w:t xml:space="preserve">${text}</w:t></w:r>`}</w:p>`
+}
+
+function centred(text: string): string {
+	return para(text, `<w:pPr><w:jc w:val="center"/><w:pPrChange w:id="1" ${CHANGED}><w:pPr/></w:pPrChange></w:pPr>`)
+}
+
+function cell(inner: string, tcPr = ""): string {
+	return `<w:tc><w:tcPr><w:tcW w:w="3000" w:type="dxa"/>${tcPr}</w:tcPr>${inner}</w:tc>`
+}
+
+function row(cells: string, change?: "ins" | "del"): string {
+	return `<w:tr>${change === undefined ? "" : `<w:trPr><w:${change} w:id="2" ${CHANGED}/></w:trPr>`}${cells}</w:tr>`
+}
+
+function table(rows: string, columns = 1, changed = false): string {
+	return (
+		`<w:tbl><w:tblPr><w:tblW w:w="${String(3000 * columns)}" w:type="dxa"/>` +
+		`${changed ? `<w:tblPrChange w:id="3" ${CHANGED}><w:tblPr/></w:tblPrChange>` : ""}</w:tblPr>` +
+		`<w:tblGrid>${'<w:gridCol w:w="3000"/>'.repeat(columns)}</w:tblGrid>${rows}</w:tbl>`
+	)
+}
+
+// The text of every line, in reading order, that a change bar stands beside (`formatting`: formatting changes' only).
+async function barred(body: string, options: DocxOpenOptions = {}, formatting = false): Promise<string[]> {
+	const { annotations, pages } = await open(buildDocx({ body }), options)
+
+	if (annotations === null) throw new Error("closed")
+
+	const index = indexAnnotations(annotations, { ...DOCX_MARKUP_FILTER_ALL, insertionsDeletions: !formatting })
+
+	return pages.flatMap(page => {
+		const bars = index.pages.get(page.index)?.bars ?? new Float32Array(0)
+		const out: string[] = []
+
+		for (let line = 0; line < page.lineCount; line++) {
+			const middle = (page.lineFloats[line * 5] ?? 0) + (page.lineFloats[line * 5 + 1] ?? 0) / 2
+
+			for (let bar = 0; bar < bars.length; bar += 2) {
+				if (middle < (bars[bar] ?? 0) || middle > (bars[bar] ?? 0) + (bars[bar + 1] ?? 0)) continue
+
+				const text = page.sourceTexts[page.lineInts[line * 7 + 5] ?? -1] ?? ""
+
+				out.push(text.slice(page.lineInts[line * 7 + 2], page.lineInts[line * 7 + 3]))
+			}
+		}
+
+		return out
+	})
+}
+
+describe("change bars of changed blocks", () => {
+	const both = async (body: string): Promise<string[][]> => [await barred(body), await barred(body, { view: "markup" })]
+
+	it("stand beside a changed paragraph alone", async () => {
+		expect(await both(para("Before") + centred("Changed") + para("After"))).toEqual([["Changed"], ["Changed"]])
+		expect(await both(centred("Changed") + para("After", "<w:pPr><w:pageBreakBefore/></w:pPr>"))).toEqual([["Changed"], ["Changed"]])
+		// An empty one too: its own line, not the next one.
+		expect(await both(para("Before") + centred("") + para("After"))).toEqual([[""], [""]])
+	})
+
+	it("stand beside the rows of a changed row or table alone", async () => {
+		const rows = row(cell(para("one"))) + row(cell(para("two")))
+
+		expect(await both(table(rows + row(cell(para("three")), "ins")) + para("After"))).toEqual([["three"], ["three"]])
+		expect(await both(table(rows, 1, true) + para("After"))).toEqual([
+			["one", "two"],
+			["one", "two"]
+		])
+		expect(await both(table(row(cell(table(rows, 1, true) + para("inner"))) + row(cell(para("last")))) + para("After"))).toEqual([
+			["one", "two"],
+			["one", "two"]
+		])
+	})
+
+	it("reach every row laid out when the first or last paragraphs of the block are not", async () => {
+		const kept = row(cell(para("one"))) + row(cell(para("two")))
+		const gone = row(cell(para("gone")), "del")
+
+		// The deleted row's own mark is where the row was: beside what follows it.
+		expect(await barred(table(kept + gone, 1, true) + para("After"), {}, true)).toEqual(["one", "two"])
+		expect(await barred(table(gone + kept, 1, true) + para("After"), {}, true)).toEqual(["one", "two"])
+		expect(await barred(table(kept + gone, 1, true) + para("After"), { view: "markup" }, true)).toEqual(["one", "two", "gone"])
+
+		// The last cell continues the merged one above it, which is where its text is.
+		const merged =
+			row(cell(para("one")) + cell(para("tall"), '<w:vMerge w:val="restart"/>')) +
+			row(cell(para("two")) + cell(para(""), "<w:vMerge/>"))
+
+		expect(await both(table(merged, 2, true) + para("After"))).toEqual([
+			["one", "tall", "two"],
+			["one", "tall", "two"]
+		])
+
+		// As does the first cell of an inserted row.
+		const inserted =
+			row(cell(para("tall"), '<w:vMerge w:val="restart"/>') + cell(para("one"))) +
+			row(cell(para(""), "<w:vMerge/>") + cell(para("two") + para("three")), "ins")
+
+		expect(await both(table(inserted, 2) + para("After"))).toEqual([
+			["two", "three"],
+			["two", "three"]
+		])
+	})
+
+	it("stand beside the row of a changed cell that is not laid out", async () => {
+		const change = `<w:tcPrChange w:id="4" ${CHANGED}><w:tcPr/></w:tcPrChange>`
+		const rows = (first: string, last: string): string =>
+			row(cell(para("one")) + cell(para("tall"), `<w:vMerge w:val="restart"/>${first}`)) + row(cell(para("two")) + last)
+		const merged = cell(para(""), `<w:vMerge/>${change}`)
+
+		expect(await both(table(rows("", merged), 2) + para("After"))).toEqual([["two"], ["two"]])
+		expect(await both(table(rows("", `<w:sdt><w:sdtContent>${merged}</w:sdtContent></w:sdt>`), 2) + para("After"))).toEqual([
+			["two"],
+			["two"]
+		])
+		expect(await both(table(rows(change, merged), 2) + para("After"))).toEqual([
+			["one", "tall", "two"],
+			["one", "tall", "two"]
+		])
+	})
+
+	it("stand beside the text of the merged cell where a whole row continues it", async () => {
+		const change = `<w:tcPrChange w:id="4" ${CHANGED}><w:tcPr/></w:tcPrChange>`
+		const start = cell(para("first") + para("tall"), '<w:vMerge w:val="restart"/>')
+		const merged = cell(para(""), "<w:vMerge/>")
+
+		for (const rows of [row(start) + row(cell(para(""), `<w:vMerge/>${change}`)), row(start) + row(merged, "ins")]) {
+			expect(await both(table(rows) + para("After"))).toEqual([["tall"], ["tall"]])
+		}
+
+		// Under rows of their own, and with the merged cells in every column.
+		expect(await both(table(row(cell(para("one"))) + row(start) + row(merged) + row(merged, "ins")) + para("After"))).toEqual([
+			["tall"],
+			["tall"]
+		])
+		expect(await both(table(row(start + start) + row(merged + merged, "ins"), 2) + para("After"))).toEqual([
+			["tall", "tall"],
+			["tall", "tall"]
+		])
+
+		// In a table inside a cell: its own text above, not the outer one's.
+		expect(
+			await both(table(row(cell(para("outer") + table(row(start) + row(merged, "ins")) + para("inner")))) + para("After"))
+		).toEqual([["tall"], ["tall"]])
+
+		// A deleted row is where it was, beside what follows it.
+		expect(await barred(table(row(start) + row(merged, "del")) + para("After"))).toEqual(["After"])
+	})
+
+	it("stand beside the row for a change inside a cell that is not laid out", async () => {
+		const mark = `<w:pPr><w:rPr><w:ins w:id="5" ${CHANGED}/></w:rPr></w:pPr>`
+		const start = cell(para("tall"), '<w:vMerge w:val="restart"/>')
+		const merged = cell(para("", mark), "<w:vMerge/>")
+
+		expect(await both(table(row(cell(para("one")) + start) + row(cell(para("two")) + merged), 2) + para("After"))).toEqual([
+			["two"],
+			["two"]
+		])
+		expect(await both(table(row(start) + row(merged)) + para("After"))).toEqual([["tall"], ["tall"]])
+	})
+
+	it("stand beside the first line of the row for a cell the view leaves out", async () => {
+		const deleted = `<w:cellDel w:id="4" ${CHANGED}/>`
+		const gone = cell(`<w:p><w:del w:id="5" ${CHANGED}><w:r><w:delText>gone</w:delText></w:r></w:del></w:p>`, deleted)
+		const kept = cell(["one", "two", "three", "four"].map(text => para(text)).join(""))
+
+		expect(await barred(table(row(gone + kept), 2) + para("After"))).toEqual(["one"])
+		expect(await barred(table(row(kept + gone), 2) + para("After"))).toEqual(["one"])
+		expect(await barred(table(row(gone + kept), 2) + para("After"), { view: "markup" })).toEqual(["gone", "one"])
+	})
+
+	it("take as long as a deleted cell has paragraphs", async () => {
+		const deleted = (paragraphs: number): string =>
+			cell(
+				`<w:p><w:pPr><w:rPr><w:del w:id="6" ${CHANGED}/></w:rPr></w:pPr><w:del w:id="5" ${CHANGED}><w:r><w:delText>gone</w:delText></w:r></w:del></w:p>`.repeat(
+					paragraphs
+				),
+				`<w:cellDel w:id="4" ${CHANGED}/>`
+			)
+		const marks = vi.spyOn(StoryPart.prototype, "paragraphMarkHidden")
+		const asked = async (paragraphs: number): Promise<number> => {
+			marks.mockClear()
+			expect((await barred(table(row(cell(para("kept")) + deleted(paragraphs)), 2) + para("After"))).length).toBeGreaterThan(0)
+
+			return marks.mock.calls.length
+		}
+		// Past the most marks one paragraph is followed back over.
+		const few = await asked(300)
+
+		expect(await asked(600)).toBeLessThan(few * 3)
+	})
+
+	it("reach the end of a cell with a text box, whose paragraphs are not the cell's", async () => {
+		const box =
+			'<w:p><w:r><w:t xml:space="preserve">two </w:t></w:r><w:r><w:pict><v:shape id="s1" type="#_x0000_t202" ' +
+			'style="position:absolute;margin-left:200pt;margin-top:300pt;width:100pt;height:40pt"><v:textbox><w:txbxContent>' +
+			`${para("boxed")}</w:txbxContent></v:textbox></v:shape></w:pict></w:r></w:p>`
+
+		expect(await barred(table(row(cell(para("one"))) + row(cell(box)), 1, true) + para("After"))).toEqual(["one", "two "])
+	})
+})
+
+describe("places at a wrap", () => {
+	const WORDS = Array.from({ length: 900 }, (_, k) => `w${String(k).padStart(4, "0")}`)
+	const HEBREW = WORDS.map(word => word.replace("w", "\u05d5").replace(/\d/g, digit => String.fromCharCode(0x5d0 + Number(digit))))
+
+	const run = (text: string, rtl: boolean): string =>
+		`<w:r>${rtl ? "<w:rPr><w:rtl/></w:rPr>" : ""}<w:t xml:space="preserve">${text}</w:t></w:r>`
+
+	// One paragraph over two pages, `mark` around its words from `at` to `end` (left out).
+	const wrapped = (rtl: boolean, at: number, end = at + 1, mark = (marked: string): string => marked): string => {
+		const words = rtl ? HEBREW : WORDS
+		const text = (from: number, to?: number): string => run(words.slice(from, to).join(" "), rtl)
+		const space = run(" ", rtl)
+
+		return `<w:p>${rtl ? "<w:pPr><w:bidi/></w:pPr>" : ""}${text(0, at)}${space}${mark(text(at, end))}${space}${text(end)}</w:p>`
+	}
+
+	// The word each line of the paragraph starts with (every line starts one), and the page it is on.
+	const lineStarts = async (rtl: boolean): Promise<{ word: number; page: number }[]> => {
+		const { pages } = await open(buildDocx({ body: wrapped(rtl, 1) }))
+
+		return pages.flatMap(page =>
+			Array.from({ length: page.lineCount }, (_, line) => ({ word: (page.lineInts[line * 7 + 2] ?? 0) / 6, page: page.index }))
+		)
+	}
+
+	const commented = (marked: string): string =>
+		`<w:commentRangeStart w:id="1"/>${marked}<w:commentRangeEnd w:id="1"/><w:r><w:commentReference w:id="1"/></w:r>`
+
+	// The page, left, top and width of the comment's first box in the viewer, and the page, x and y of its PDF note.
+	const placesOf = async (body: string): Promise<{ viewer: number[]; note: number[] }> => {
+		const bytes = buildDocx({
+			body,
+			comments: `<w:comment w:id="1" w:author="A">${para("Note")}</w:comment>`
+		})
+		const engine = new DocxEngine(bytesSource(bytes), engineServices(), () => undefined, { retain: true })
+
+		await engine.run()
+
+		const annotations = await engine.annotations()
+		const live = engine.pdfSource(markupInfo("simple"))
+		const markup = live?.markup
+
+		if (annotations === null || live === undefined || markup?.kind !== "pages") throw new Error("not laid out")
+
+		const notes = markup.read(live.layout.pages).comments
+		const first = annotations.comments[0]?.firstRect ?? -1
+
+		engine.close()
+
+		expect(notes).toHaveLength(1)
+
+		return {
+			viewer: [annotations.rectPages[first] ?? -1, ...annotations.rectFloats.slice(first * RECT_FLOATS, first * RECT_FLOATS + 3)],
+			note: [notes[0]?.page ?? -1, notes[0]?.x ?? -1, notes[0]?.y ?? -1]
+		}
+	}
+
+	it.each([false, true])(
+		"puts a comment's PDF note where its text starts, on the line and page it starts on (right to left: %s)",
+		async rtl => {
+			const starts = await lineStarts(rtl)
+			const second = starts[1]?.word ?? 0
+			const next = starts.find(line => line.page === 1)?.word ?? 0
+
+			expect(second).toBeGreaterThan(0)
+			expect(next).toBeGreaterThan(second)
+
+			for (const [at, end, page] of [
+				[second, second + 1, 0],
+				[second - 1, second, 0],
+				[second + 1, second + 2, 0],
+				// Over several lines.
+				[second, WORDS.length - 1, 0],
+				[second + 1, WORDS.length - 1, 0],
+				[next, next + 1, 1],
+				[next - 1, next, 0]
+			] as const) {
+				const { viewer, note } = await placesOf(wrapped(rtl, at, end, commented))
+				const [on = -1, left = -1, top = -1, width = 0] = viewer
+
+				expect(on).toBe(page)
+				expect(width).toBeGreaterThan(0)
+				// Right to left, text starts at the right of its box.
+				expect(note).toEqual([page, expect.closeTo(rtl ? left + width : left, 2), expect.closeTo(top, 2)])
+			}
+		}
+	)
+
+	it("keeps the note of a comment that starts at the end of a paragraph there", async () => {
+		const [start = "", end = ""] = commented("|").split("|")
+		const { viewer, note } = await placesOf(`<w:p>${run("one", false)}${start}</w:p><w:p>${run("two", false)}${end}</w:p>`)
+		const { pages } = await open(buildDocx({ body: para("one") + para("two") }))
+
+		expect(viewer[2]).toBeCloseTo(pages[0]?.lineFloats[5] ?? 0, 2)
+		expect(note[2]).toBeCloseTo(pages[0]?.lineFloats[0] ?? 0, 2)
 	})
 })
 
