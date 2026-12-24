@@ -14,6 +14,7 @@ import { useIsOnline } from "@/lib/useIsOnline"
 import { accountQueryGet } from "@/queries/account"
 import { ReportChallenge } from "@/features/publicLinks/components/reportChallenge"
 import { EMPTY_REPORT_SUBJECT, useReportSubjectRef } from "@/features/publicLinks/lib/reportSubject"
+import { reportableLinkUrl } from "@/features/publicLinks/lib/format.logic"
 import { submitAbuseReport } from "@/features/publicLinks/lib/report"
 import {
 	buildAbuseReport,
@@ -102,7 +103,7 @@ export function ReportAbuseDialog({ subject, signedIn, onClose }: { subject: Rep
 	function handleSubmit(e: SubmitEvent): void {
 		e.preventDefault()
 
-		const report = buildAbuseReport(form, subject, window.location.href)
+		const report = buildAbuseReport(form, subject, reportableLinkUrl(window.location))
 
 		if (report === null || token === null || pending) {
 			return

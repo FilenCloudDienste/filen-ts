@@ -52,6 +52,7 @@ vi.mock("@/features/drive/lib/saveDownload", async importOriginal => ({
 const { startAnonDirZipDownload, startAnonFileDownload } = await import("@/features/publicLinks/lib/download")
 const { narrowToAnyFile } = await import("@/features/drive/lib/download")
 const { clearPreviewCache } = await import("@/features/preview/lib/previewCache")
+const { hasUnloadHold } = await import("@/lib/unloadGuard")
 
 const dir = {} as AnyLinkedDirWithContext
 
@@ -193,6 +194,7 @@ describe("public link downloads where the worker is not this app's current one",
 		})
 
 		expect(outcome).toEqual({ status: "too-large" })
+		expect(hasUnloadHold()).toBe(false)
 		expect(downloadLinkedFileBytesAnon).not.toHaveBeenCalled()
 		expect(triggerSwStreamDownload).not.toHaveBeenCalled()
 	})

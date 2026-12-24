@@ -1,7 +1,13 @@
 import { Buffer } from "buffer"
 import { describe, expect, it } from "vitest"
 import { parseFilenPublicLink } from "@filen/shared"
-import { buildPublicLinkUrl, inspectRouteLink, resolveRouteLink } from "@/features/publicLinks/lib/format.logic"
+import {
+	buildPublicLinkUrl,
+	inspectRouteLink,
+	reportableLinkUrl,
+	resolveRouteLink,
+	routeLinkFragment
+} from "@/features/publicLinks/lib/format.logic"
 
 // Version 4 (third group starts "4"), variant 8 (fourth "8") — @filen/shared's parseFilenPublicLink
 // validates both nibbles via the 'uuid' package.
@@ -140,5 +146,53 @@ describe("inspectRouteLink — every key format", () => {
 		["a raw key cut short, then punctuation", `${KEY_RAW.slice(0, 20)}.`]
 	])("reports a hex or raw key %s as incomplete", (_name, fragment) => {
 		expect(inspectRouteLink(UUID, `#${fragment}`)).toEqual({ status: "incomplete" })
+	})
+})
+
+describe("routeLinkFragment — the fragment of the mounted link's address", () => {
+	it.each([
+		["a file link", "file", UUID, `/f/${UUID}`],
+		["a directory link", "directory", UUID, `/d/${UUID}`],
+		["an upper-case file route", "file", UUID, `/F/${UUID}`],
+		["an upper-case directory route", "directory", UUID, `/D/${UUID}`],
+		["an upper-case uuid", "file", UUID.toUpperCase(), `/f/${UUID.toUpperCase()}`],
+		["a trailing slash", "file", UUID, `/f/${UUID}/`]
+	] as const)("reads it for %s", (_name, kind, param, pathname) => {
+		expect(routeLinkFragment(kind, param, { pathname, hash: KEY_HEX })).toBe(KEY_HEX)
+	})
+
+	it.each([
+		["another link", `/f/${UUID.replace("1", "2")}`],
+		["the other kind", `/d/${UUID}`],
+		["any other page", "/drive"]
+	])("ignores the location of %s", (_name, pathname) => {
+		expect(routeLinkFragment("file", UUID, { pathname, hash: KEY_HEX })).toBeNull()
+	})
+})
+
+describe("reportableLinkUrl — the link an abuse report names", () => {
+	it.each([
+		["a file link", `/f/${UUID}%23${KEY_HEX}`, `/f/${UUID}#${KEY_HEX}`],
+		["a directory link", `/d/${UUID}%23${KEY_HEX}`, `/d/${UUID}#${KEY_HEX}`],
+		["a raw key", `/f/${UUID}%23${KEY_RAW}`, `/f/${UUID}#${Buffer.from(KEY_RAW, "utf-8").toString("hex")}`],
+		["a trailing slash", `/f/${UUID}%23${KEY_HEX}/`, `/f/${UUID}#${KEY_HEX}`],
+		["an upper-case file route", `/F/${UUID}%23${KEY_HEX}`, `/f/${UUID}#${KEY_HEX}`],
+		["an upper-case directory route", `/D/${UUID}%23${KEY_HEX}`, `/d/${UUID}#${KEY_HEX}`],
+		["trailing punctuation", `/f/${UUID}%23${KEY_HEX}.`, `/f/${UUID}#${KEY_HEX}`]
+	])("moves a key in the path into the fragment: %s", (_name, path, expected) => {
+		expect(reportableLinkUrl(new URL(path, "https://staging.example.com"))).toBe(`https://staging.example.com${expected}`)
+	})
+
+	it.each([
+		["an ordinary link", `/f/${UUID}#${KEY_HEX.toUpperCase()}`],
+		["a raw key in the fragment", `/d/${UUID}#${KEY_RAW}`],
+		["a link without a key", `/f/${UUID}`],
+		["a key cut short", `/f/${UUID}%23${KEY_HEX.slice(0, 20)}`],
+		["a malformed uuid", `/f/nope%23${KEY_HEX}`],
+		["any other page", "/drive"]
+	])("leaves the address as it is: %s", (_name, path) => {
+		const url = new URL(path, "https://app.filen.io")
+
+		expect(reportableLinkUrl(url)).toBe(url.href)
 	})
 })

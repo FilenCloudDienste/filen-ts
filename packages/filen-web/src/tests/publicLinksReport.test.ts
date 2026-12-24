@@ -5,6 +5,7 @@ import {
 	hasReportPassword,
 	parseReportResponse,
 	REPORT_COMMENT_MAX_LENGTH,
+	REPORT_VIEWING_MAX_LENGTH,
 	type ReportForm,
 	type ReportSubject
 } from "@/features/publicLinks/lib/report.logic"
@@ -47,6 +48,28 @@ describe("buildAbuseReport", () => {
 		expect(buildAbuseReport(FORM, { password: undefined, viewing: ["Shared", "tools", "kit.exe"] }, LINK)?.viewing).toBe(
 			"Shared/tools/kit.exe"
 		)
+	})
+
+	it("keeps the end of a browse path over the server's limit, behind an ellipsis", () => {
+		const viewing = [...Array.from({ length: 5 }, () => "d".repeat(210)), "kit.exe"]
+		const sent = buildAbuseReport(FORM, { password: undefined, viewing }, LINK)?.viewing
+
+		expect(sent).toHaveLength(REPORT_VIEWING_MAX_LENGTH)
+		expect(sent?.startsWith("…d")).toBe(true)
+		expect(sent?.endsWith("/kit.exe")).toBe(true)
+	})
+
+	it("sends a browse path of exactly the limit unchanged", () => {
+		const name = "d".repeat(REPORT_VIEWING_MAX_LENGTH)
+
+		expect(buildAbuseReport(FORM, { password: undefined, viewing: [name] }, LINK)?.viewing).toBe(name)
+	})
+
+	it("never cuts a browse path inside a surrogate pair", () => {
+		// 1025 units: the 1023 kept behind the ellipsis would start on a low surrogate.
+		const viewing = [`a${"\u{1F600}".repeat(512)}`]
+
+		expect(buildAbuseReport(FORM, { password: undefined, viewing }, LINK)?.viewing).toBe(`…${"\u{1F600}".repeat(511)}`)
 	})
 
 	it("is null without a reason or with an invalid email", () => {

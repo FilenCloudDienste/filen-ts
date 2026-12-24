@@ -4,6 +4,7 @@ import type { AnyFile, AnyLinkedDirWithContext, DirPublicLink, NonRootLinkedItem
 import { sdkApi } from "@/lib/sdk/client"
 import { asErrorDTO, errorLogText, type ErrorDTO } from "@/lib/sdk/errors"
 import { log } from "@/lib/log"
+import { holdUnload } from "@/lib/unloadGuard"
 import { pipeWorkerToSink } from "@/lib/pipeWorkerToSink"
 import {
 	canStreamToSw,
@@ -27,7 +28,8 @@ import { getPreviewBytes, joinPreviewBytes, loadPreviewBytes } from "@/features/
 // picked file on Chromium; elsewhere the page's own SDK streams through the service worker, which only pipes the
 // bytes into the browser's download (its progress and Cancel included). Only where neither exists is the whole
 // file/zip buffered in memory and saved via an anchor. Progress is reported to a caller-owned callback so the
-// page renders its own inline indicator.
+// page renders its own inline indicator. Each download holds the tab open until it ends: this page's SDK produces the
+// bytes on every path, and nothing else asks before the page is closed or reloads itself.
 
 // loaded/total in bytes; `total` is null while there is no share to show: a zip whose size the SDK
 // hasn't reported yet. A buffered file download reports nothing until it is done, since the bytes call
@@ -138,6 +140,8 @@ export async function startAnonFileDownload(args: {
 		onProgress(Number(bytes), Number(size))
 	})
 
+	const release = holdUnload()
+
 	try {
 		const previewed = await joinPreviewBytes(scope, file.uuid)
 
@@ -186,6 +190,8 @@ export async function startAnonFileDownload(args: {
 		}
 
 		return failureOutcome(`file size=${String(size)}`, startedAt, e)
+	} finally {
+		release()
 	}
 
 	return { status: "success" }
@@ -262,6 +268,8 @@ async function startAnonZipDownload(
 		onProgress(Number(bytesWritten), totalBytes > 0n ? Number(totalBytes) : null)
 	})
 
+	const release = holdUnload()
+
 	try {
 		if (target !== null) {
 			// A retried write zips again from 0.
@@ -293,6 +301,8 @@ async function startAnonZipDownload(
 		}
 
 		return failureOutcome("zip", startedAt, e)
+	} finally {
+		release()
 	}
 
 	return { status: "success" }

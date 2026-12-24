@@ -27,12 +27,17 @@ vi.mock("@/features/drive/lib/saveDownload", async importOriginal => ({
 const { startAnonDirZipDownload, startAnonFileDownload, startAnonItemsZipDownload } = await import("@/features/publicLinks/lib/download")
 const { narrowToAnyFile } = await import("@/features/drive/lib/download")
 const { clearPreviewCache } = await import("@/features/preview/lib/previewCache")
+const { hasUnloadHold } = await import("@/lib/unloadGuard")
 
 const dir = {} as AnyLinkedDirWithContext
 const failure = { species: "sdk", kind: "Network", message: "offline", label: "offline" }
 
-function pick(): { remove: ReturnType<typeof vi.fn> } {
-	const remove = vi.fn(() => Promise.resolve())
+function pick(onRemove: () => void = () => undefined): { remove: ReturnType<typeof vi.fn> } {
+	const remove = vi.fn(() => {
+		onRemove()
+
+		return Promise.resolve()
+	})
 	const writable = Object.assign(new WritableStream<Uint8Array>(), {
 		write: () => Promise.resolve(),
 		seek: () => Promise.resolve(),
@@ -198,5 +203,56 @@ describe("public link downloads into a picked file", () => {
 		expect(outcome.status === "error" ? outcome.dto.kind : outcome.status).toBe("DownloadSaveFailed")
 		expect(downloadLinkedDirToZipAnon).toHaveBeenCalledTimes(2)
 		expect(remove).toHaveBeenCalledOnce()
+	})
+
+	// Closing or reloading the page ends the download, whose bytes this page's SDK produces.
+	describe.each([
+		[
+			"a file",
+			downloadLinkedFileToWriterAnon,
+			() =>
+				startAnonFileDownload({
+					file: narrowToAnyFile(linkedFileItem("a.txt")),
+					name: "a.txt",
+					size: 4n,
+					linkScope: "link",
+					onProgress: vi.fn()
+				})
+		],
+		["a zip", downloadLinkedDirToZipAnon, () => startAnonDirZipDownload({ dir, name: "Photos", onProgress: vi.fn() })]
+	] as const)("%s", (_name, sdkCall, start) => {
+		it("holds the tab open while it downloads", async () => {
+			const held: boolean[] = []
+
+			pick()
+			sdkCall.mockImplementation(async (_source, _id, writable) => {
+				held.push(hasUnloadHold())
+				await writable.getWriter().close()
+			})
+
+			expect(await start()).toEqual({ status: "success" })
+			expect(held).toEqual([true])
+			expect(hasUnloadHold()).toBe(false)
+		})
+
+		it("holds the tab open until a failed download's file is deleted", async () => {
+			const held: boolean[] = []
+
+			pick(() => {
+				held.push(hasUnloadHold())
+			})
+			sdkCall.mockRejectedValue(failure)
+
+			expect((await start()).status).toBe("error")
+			expect(held).toEqual([true])
+			expect(hasUnloadHold()).toBe(false)
+		})
+
+		it("holds nothing once the picker is dismissed", async () => {
+			pickFsaTarget.mockRejectedValue(new DOMException("dismissed", "AbortError"))
+
+			expect(await start()).toEqual({ status: "cancelled" })
+			expect(hasUnloadHold()).toBe(false)
+		})
 	})
 })

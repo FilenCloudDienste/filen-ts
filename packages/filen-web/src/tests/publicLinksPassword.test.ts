@@ -8,6 +8,11 @@ const deadLinkError = { kind: "notFound", label: "not found", message: "" }
 // already exhausted its own retries on) — the only class that earns the retryable surface.
 const transientError = { species: "sdk", kind: "Reqwest", label: "network error", message: "" }
 
+// What the SDK makes of a server answer it has no kind of its own for.
+function serverError(serverCode: string) {
+	return { species: "sdk", kind: "Server", label: "server error", message: "", serverCode }
+}
+
 describe("fileAccessState", () => {
 	it("is loading on the first pending resolve, before any submit", () => {
 		expect(fileAccessState({ status: "pending", error: undefined, submitted: false })).toBe("loading")
@@ -32,6 +37,15 @@ describe("fileAccessState", () => {
 
 	it("reserves the retryable surface for a genuinely transient wire failure", () => {
 		expect(fileAccessState({ status: "error", error: transientError, submitted: false })).toBe("error")
+	})
+
+	it.each(["rate_limited", "internal_error"])("keeps a link the server could not answer for (%s) retryable", code => {
+		expect(fileAccessState({ status: "error", error: serverError(code), submitted: false })).toBe("error")
+		expect(fileAccessState({ status: "error", error: serverError(code), submitted: true })).toBe("error")
+	})
+
+	it("reports a link the server no longer has as invalid", () => {
+		expect(fileAccessState({ status: "error", error: serverError("public_link_not_found"), submitted: true })).toBe("invalid")
 	})
 
 	it("is ready on success", () => {
@@ -71,6 +85,19 @@ describe("dirAccessState", () => {
 			dirAccessState({
 				infoStatus: "error",
 				infoError: transientError,
+				hasPassword: false,
+				accepted: false,
+				verifying: false,
+				verifyError: undefined
+			})
+		).toBe("error")
+	})
+
+	it.each(["rate_limited", "internal_error"])("keeps a passing server failure of the info call (%s) retryable", code => {
+		expect(
+			dirAccessState({
+				infoStatus: "error",
+				infoError: serverError(code),
 				hasPassword: false,
 				accepted: false,
 				verifying: false,
@@ -133,10 +160,16 @@ describe("dirAccessState", () => {
 		expect(verifiedWith(passwordError)).toBe("wrong")
 	})
 
-	// Until the listing endpoint's kind for a refused directory-link password is confirmed, a
-	// non-network rejection must still read as wrong, never as a dead link.
-	it("keeps any other non-network verification failure as wrong", () => {
-		expect(verifiedWith(deadLinkError)).toBe("wrong")
+	it("reports a link that expired or was removed meanwhile as invalid, never a wrong password", () => {
+		expect(verifiedWith(serverError("public_link_not_found"))).toBe("invalid")
+	})
+
+	it.each([
+		["the attempt limit", serverError("rate_limited")],
+		["a server failure", serverError("internal_error")],
+		["an unknown failure", { species: "plain", label: "Error", message: "boom" }]
+	])("offers the retryable surface, not wrong, after %s", (_name, error) => {
+		expect(verifiedWith(error)).toBe("error")
 	})
 
 	it("offers the retryable surface, not wrong, when verification fails on the wire", () => {

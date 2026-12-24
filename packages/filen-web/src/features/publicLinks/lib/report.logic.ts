@@ -12,8 +12,9 @@ export const REPORT_REASONS = ["copyright", "stolen", "malware", "csam", "spam",
 
 export type ReportReason = (typeof REPORT_REASONS)[number]
 
-// The server's limit.
+// The server's limits.
 export const REPORT_COMMENT_MAX_LENGTH = 10_000
+export const REPORT_VIEWING_MAX_LENGTH = 1024
 
 // What the visitor is on, read from the link views when the dialog opens.
 export interface ReportSubject {
@@ -52,6 +53,19 @@ export function canSendReport(form: ReportForm, token: string | null): boolean {
 	return form.reason !== null && isValidEmail(form.email) && token !== null
 }
 
+// The end of the path names the reported file, so an over-long path loses its start.
+function clampViewing(path: string): string {
+	if (path.length <= REPORT_VIEWING_MAX_LENGTH) {
+		return path
+	}
+
+	const kept = path.slice(1 - REPORT_VIEWING_MAX_LENGTH)
+	const first = kept.charCodeAt(0)
+
+	// Never starts on the second half of a surrogate pair.
+	return `…${first >= 0xdc00 && first <= 0xdfff ? kept.slice(1) : kept}`
+}
+
 // Null when the form is not sendable.
 export function buildAbuseReport(form: ReportForm, subject: ReportSubject, link: string): AbuseReport | null {
 	if (form.reason === null || !isValidEmail(form.email)) {
@@ -66,7 +80,7 @@ export function buildAbuseReport(form: ReportForm, subject: ReportSubject, link:
 	}
 
 	if (subject.viewing.length > 0) {
-		report.viewing = subject.viewing.join("/")
+		report.viewing = clampViewing(subject.viewing.join("/"))
 	}
 
 	if (comment !== "") {

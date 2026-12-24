@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest"
 import { createElement, type RefObject } from "react"
 import { cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react"
 import { QueryClient } from "@tanstack/react-query"
@@ -179,6 +179,31 @@ describe("ReportAbuseDialog", () => {
 		expect(submitAbuseReport.mock.calls[0]?.[1]).toBe("token-1")
 		expect(toastSuccess).toHaveBeenCalledWith("Report sent. Thank you.")
 		expect(turnstile.remove).toHaveBeenCalledWith("widget-1")
+	})
+
+	it("reports a link opened with its key in the path in the form the server takes", async () => {
+		const uuid = "0e8f0a7c-1111-4222-8333-444444444444"
+		const key = "61".repeat(32)
+		const address = window.location.href
+
+		window.history.replaceState(null, "", `/f/${uuid}%23${key}`)
+		onTestFinished(() => {
+			window.history.replaceState(null, "", address)
+		})
+		submitAbuseReport.mockResolvedValue({ status: "sent" })
+		renderButton()
+		openDialog()
+		fill("visitor@example.com")
+
+		await waitFor(() => {
+			expect(send().disabled).toBe(false)
+		})
+		fireEvent.click(send())
+
+		await waitFor(() => {
+			expect(submitAbuseReport).toHaveBeenCalledTimes(1)
+		})
+		expect(submitAbuseReport.mock.calls[0]?.[0].link).toBe(`${window.location.origin}/f/${uuid}#${key}`)
 	})
 
 	it("disables the inputs while sending", async () => {

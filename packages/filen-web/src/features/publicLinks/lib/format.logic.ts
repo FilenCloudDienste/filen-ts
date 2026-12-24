@@ -122,3 +122,30 @@ export function resolveRouteLink(uuidParam: string, hash: string): ResolvedRoute
 
 	return result.status === "ok" ? { uuid: result.uuid, key: result.key } : null
 }
+
+const UUID_LENGTH = 36
+
+// The fragment of a router location while it is still the mounted link's own address; null once the location has moved
+// elsewhere, which it does before the link's view unmounts.
+export function routeLinkFragment(kind: PublicLinkKind, uuidParam: string, location: { pathname: string; hash: string }): string | null {
+	const path = kind === "file" ? FILE_PUBLIC_LINK_PATH : DIRECTORY_PUBLIC_LINK_PATH
+
+	// Only the uuid: a key in the path is decoded in the param but not in the pathname. The router matches a route's
+	// letter in either case.
+	const address = `${path}${uuidParam.slice(0, UUID_LENGTH)}`.toLowerCase()
+
+	return location.pathname.toLowerCase().startsWith(address) ? location.hash : null
+}
+
+const LINK_PATHNAME_RE = /^\/([fd])\/([^/]+)\/?$/i
+
+// The link an abuse report names. The report endpoint takes a key only in the fragment, so a link opened with it in the
+// path is rebuilt; every other address is reported as it is.
+export function reportableLinkUrl(location: { href: string; origin: string; pathname: string; hash: string }): string {
+	const [, letter, segment] = LINK_PATHNAME_RE.exec(location.pathname) ?? []
+	const link = location.hash === "" && segment !== undefined ? resolveRouteLink(segment, "") : null
+
+	return link === null
+		? location.href
+		: buildPublicLinkUrl(letter?.toLowerCase() === "f" ? "file" : "directory", link.uuid, link.key, location.origin)
+}

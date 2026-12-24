@@ -4,6 +4,7 @@ import { removeByUuid } from "@filen/shared"
 import { sdkApi } from "@/lib/sdk/client"
 import { i18n } from "@/lib/i18n"
 import { settleGuard } from "@/lib/workers/settleGuard"
+import { holdUnload } from "@/lib/unloadGuard"
 import { directoryProgress, type DirectoryProgress } from "@/features/drive/lib/directoryProgress"
 import { queryClient } from "@/queries/client"
 import { accountQueryGet, markAccountStale } from "@/queries/account"
@@ -567,11 +568,13 @@ export type LinkActionOutcome = { status: "success"; link: DriveItemLinkStatus }
 
 // A directory link reports its two phases (directoryProgress.ts) through two Comlink.proxy callbacks, so
 // the worker can invoke them directly instead of the call attempting (and failing) to structured-clone
-// a function. A file link reports nothing.
+// a function. A file link reports nothing. A directory link holds the tab open: it is active from its first request on,
+// and closing the page part way would leave it without the items not yet added.
 export async function createLink(item: DriveItem, onProgress: (progress: DirectoryProgress) => void): Promise<LinkActionOutcome> {
 	const base = asDirectoryOrFile(item)
 	// A report that arrives after the link was made (or failed) would show it being made again.
 	const progress = settleGuard(onProgress)
+	const release = base.type === "directory" ? holdUnload() : undefined
 	let link: DriveItemLinkStatus
 
 	try {
@@ -589,6 +592,7 @@ export async function createLink(item: DriveItem, onProgress: (progress: Directo
 		return { status: "error", dto: asErrorDTO(e) }
 	} finally {
 		progress.settle()
+		release?.()
 	}
 
 	driveItemLinkStatusQueryUpdate(item.data.uuid, link)

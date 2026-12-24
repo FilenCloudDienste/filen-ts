@@ -13,10 +13,10 @@ import { useReportPassword } from "@/features/publicLinks/lib/reportSubject"
 
 // The /d/ route body. Resolves the directory info (root + link handle + hasPassword) up front; a
 // protected link is validated by LISTING the root with the typed password set — success accepts it,
-// a rejection is classified by dirAccessState (wrong password vs retryable network failure). The
-// accepted password lives ONLY in this component's state and is threaded into every browse call via
-// linkForBrowsing, so navigating into subfolders never re-prompts; a reload drops it and re-prompts
-// by construction. An abuse report reads it from memory too.
+// a rejection is classified by dirAccessState (wrong password, a link that is gone, or a retryable
+// failure). The accepted password lives ONLY in this component's state and is threaded into every
+// browse call via linkForBrowsing, so navigating into subfolders never re-prompts; a reload drops it
+// and re-prompts by construction. An abuse report reads it from memory too.
 export function DirectoryLinkView({ uuid, linkKey }: { uuid: string; linkKey: string }) {
 	const info = usePublicDirInfo(uuid, linkKey)
 	const [accepted, setAccepted] = useState<string | undefined>(undefined)

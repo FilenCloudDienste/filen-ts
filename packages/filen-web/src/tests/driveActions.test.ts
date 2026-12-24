@@ -141,6 +141,7 @@ import {
 import { testUuid } from "@/tests/support/uuid"
 import { receiverRole } from "@/tests/fixtures/sdk"
 import type { DirectoryProgress } from "@/features/drive/lib/directoryProgress"
+import { hasUnloadHold } from "@/lib/unloadGuard"
 
 beforeEach(() => {
 	vi.clearAllMocks()
@@ -1571,6 +1572,25 @@ describe("createLink", () => {
 		lateItems(3, 4)
 
 		expect(onProgress).not.toHaveBeenCalled()
+	})
+
+	// A tab closed part way leaves an active link without the items not yet added.
+	it.each([
+		["made", () => Promise.resolve(mockDirLink())],
+		["refused", () => Promise.reject(new Error("refused"))]
+	])("directory: holds the tab open until the link was %s", async (_label, answer) => {
+		const held: boolean[] = []
+
+		createDirectoryLink.mockImplementationOnce(() => {
+			held.push(hasUnloadHold())
+
+			return answer()
+		})
+
+		await createLink(dirItem({ uuid: testUuid("a") }), vi.fn())
+
+		expect(held).toEqual([true])
+		expect(hasUnloadHold()).toBe(false)
 	})
 
 	it("file: calls createFileLink (no progress callback), not createDirectoryLink", async () => {

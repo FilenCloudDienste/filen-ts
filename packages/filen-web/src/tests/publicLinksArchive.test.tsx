@@ -109,7 +109,9 @@ vi.mock("@tanstack/react-router", async () => {
 	return {
 		Link: forwardRef<HTMLAnchorElement, { to: string; children?: ReactNode }>(({ to, children }, ref) =>
 			element("a", { ref, href: to }, children)
-		)
+		),
+		useLocation: ({ select }: { select: (location: { pathname: string; hash: string }) => unknown }) =>
+			select({ pathname: "/", hash: "" })
 	}
 })
 

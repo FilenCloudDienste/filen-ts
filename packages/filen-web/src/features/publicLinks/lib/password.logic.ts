@@ -1,5 +1,6 @@
 import type { DirPublicInfo, DirPublicLink } from "@filen/sdk-rs"
 import { isPasswordError } from "@/features/publicLinks/lib/state.logic"
+import { asErrorDTO } from "@/lib/sdk/errors"
 import { isNetworkClassError } from "@/lib/sdk/retry"
 
 // Pure state machines for the two password flows — file and directory — so the gate, the invalid
@@ -15,12 +16,15 @@ export type LinkAccessState = "loading" | "prompt" | "checking" | "wrong" | "rea
 
 // A resolution failure that is NOT a password prompt splits two ways. A wire/transport failure the SDK
 // already exhausted its own retries on (isNetworkClassError) is genuinely transient — the visitor gets
-// the retryable surface. Anything else (a not-found/expired/deleted link, a bad key, a server
-// rejection) is terminal: the link is gone, so it collapses into the shared invalid surface with the
-// way-home link, never a retry loop that can never succeed. Matches old-web: a dead link does not
-// distinguish "doesn't exist" from "expired" and offers no retry.
+// the retryable surface, as does a server that is failing or limiting this visitor's attempts. Anything
+// else (a not-found/expired/deleted link, a bad key, any other server rejection) is terminal: the link is
+// gone, so it collapses into the shared invalid surface with the way-home link, never a retry loop that
+// can never succeed. Matches old-web: a dead link does not distinguish "doesn't exist" from "expired" and
+// offers no retry.
 function deadLinkState(error: unknown): "error" | "invalid" {
-	return isNetworkClassError(error) ? "error" : "invalid"
+	const { serverCode } = asErrorDTO(error)
+
+	return isNetworkClassError(error) || serverCode === "rate_limited" || serverCode === "internal_error" ? "error" : "invalid"
 }
 
 // FILE links carry no up-front password flag: a protected file simply throws on getLinkedFile without
@@ -78,10 +82,13 @@ export function dirAccessState(input: {
 		return "prompt"
 	}
 
-	// A wire/transport failure says nothing about the password, so it gets the retryable surface
-	// instead of "wrong". Every other rejection stays "wrong": the listing endpoint's kind for a refused
-	// directory-link password is unconfirmed, so it cannot yet be told apart from a dead link.
-	return isNetworkClassError(input.verifyError) ? "error" : "wrong"
+	if (isPasswordError(input.verifyError)) {
+		return "wrong"
+	}
+
+	// The info call answered for this link, so only the server saying it is gone since is terminal. Any
+	// other failure says nothing about the password or the link and gets the retryable surface.
+	return asErrorDTO(input.verifyError).serverCode === "public_link_not_found" ? "invalid" : "error"
 }
 
 // The link handle every browse call (list/size/zip) uses, with the session's accepted password folded
