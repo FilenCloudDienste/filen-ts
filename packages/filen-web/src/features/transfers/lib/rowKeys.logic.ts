@@ -20,8 +20,8 @@ export function focusedTransferId(target: EventTarget | null): string | null {
 }
 
 // Where focus goes once a prompt closes (its finalFocus). A prompt the focused row's own key opened gives it back to the
-// list's row in the Tab order: that row, or the one in its place once it is gone. The prompt's own default does not, as
-// the button it focuses first is all it remembers.
+// list's row in the Tab order: that row, or the one in its place once it is gone. The prompt's own default would
+// lose it where the row is gone.
 export function rowPromptFocus(fromRow: boolean): HTMLElement | true {
 	return (fromRow ? document.querySelector<HTMLElement>(`[${TRANSFER_ROW_ATTRIBUTE}][tabindex="0"]`) : null) ?? true
 }

@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next"
 
 import { cn } from "@filen/shared"
 import { Button } from "@/components/ui/button"
+import { DialogOpenerNote, useFocusReturn } from "@/components/ui/focusReturn"
 import { SCRIM_CLASS } from "@/components/ui/surface"
 import { XIcon } from "lucide-react"
 
@@ -36,6 +37,7 @@ function DialogContent({
 	className,
 	children,
 	closeButtonDisabled: closeButtonDisabledProp,
+	finalFocus,
 	...props
 }: DialogPrimitive.Popup.Props & {
 	// Local addition (not registry stock — keep across a shadcn regen): pending-gated dialogs
@@ -47,6 +49,9 @@ function DialogContent({
 	// Localized: src/locales/en/common.ts `close` key — a shadcn regen of this registry file must
 	// keep this call, not revert it to the literal "Close" string.
 	const { t } = useTranslation("common")
+	// Local addition (keep across a shadcn regen): the focus goes back to what opened the dialog.
+	const focusReturn = useFocusReturn(finalFocus)
+
 	return (
 		<DialogPortal>
 			<DialogOverlay />
@@ -58,8 +63,14 @@ function DialogContent({
 					"fixed top-1/2 left-1/2 z-50 grid max-h-[calc(100dvh-2rem)] w-full max-w-[calc(100%-2rem)] -translate-x-1/2 -translate-y-1/2 gap-6 overflow-y-auto rounded-[min(var(--radius-4xl),24px)] bg-popover p-6 text-sm text-popover-foreground shadow-xl ring-1 ring-foreground/5 duration-100 outline-none sm:max-w-md dark:ring-foreground/10 data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95",
 					className
 				)}
+				data-focus-return={focusReturn.id}
+				finalFocus={focusReturn.finalFocus}
 				{...props}
 			>
+				<DialogOpenerNote
+					id={focusReturn.id}
+					openerRef={focusReturn.openerRef}
+				/>
 				{children}
 				<DialogPrimitive.Close
 					data-slot="dialog-close"
