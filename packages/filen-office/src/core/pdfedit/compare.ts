@@ -25,6 +25,9 @@ const MYERS_FIRST_WORDS = 1_024
 // trimmed of their common ends: anchors found at a stretch's edge again and again would otherwise rescan it each time
 // (quadratic), and many stretches each just past Myers' bound would each cost about its bound squared.
 const ANCHOR_SCANS_PER_WORD = 32
+// The least work budget, however short the text: a Myers attempt that fails at its bound takes over MYERS_MAX_D² / 2
+// steps, more than a short text's words are worth, and the anchor pass after it must still run.
+const MIN_SCANS = 1 << 20
 
 export type PdfCompareKind = "added" | "removed" | "changed"
 
@@ -192,7 +195,7 @@ function matchWords(a: Int32Array, b: Int32Array, vocabulary: number): Int32Arra
 	const countB = new Int32Array(vocabulary)
 	const seen = new Int32Array(vocabulary)
 	const regions: number[] = [0, a.length, 0, b.length]
-	let scans = ANCHOR_SCANS_PER_WORD * (a.length + b.length)
+	let scans = Math.max(MIN_SCANS, ANCHOR_SCANS_PER_WORD * (a.length + b.length))
 
 	while (regions.length > 0) {
 		let bHi = regions.pop() ?? 0

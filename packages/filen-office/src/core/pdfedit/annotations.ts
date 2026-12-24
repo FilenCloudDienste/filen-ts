@@ -396,7 +396,7 @@ const ENTITIES: Readonly<Record<string, string>> = { amp: "&", lt: "<", gt: ">",
 // Elements whose end (or, for <br>, whose start) breaks a line in rich text (the XHTML subset of rich text strings).
 const BREAKS = new Set(["p", "div", "br", "li"])
 // Rich text longer than this is cut before it is read: a comment is never megabytes of markup.
-const MAX_RICH_CHARS = 1 << 20
+export const MAX_RICH_CHARS = 1 << 20
 // The farthest an entity's ";" may be from its "&" ("&#x10FFFF;" and every named entity fit).
 const MAX_ENTITY_CHARS = 12
 
@@ -424,6 +424,18 @@ function entityEnd(source: string, start: number): number {
 	return -1
 }
 
+// The lowercased local name of a tag ("" for a comment, declaration or CDATA section), given from just after its "<".
+export function richTagName(tag: string): string {
+	return /^\/?\s*([a-zA-Z][\w:-]*)/.exec(tag)?.[1]?.toLowerCase().replace(/^.*:/, "") ?? ""
+}
+
+// Whether a tag, given the same way, ends the line before it.
+export function richTagBreaks(tag: string): boolean {
+	const name = richTagName(tag)
+
+	return BREAKS.has(name) && (tag.startsWith("/") || name === "br")
+}
+
 // Rich text (/RC, XHTML) as plain text: tags dropped, block ends and <br> as line breaks, entities decoded. The result
 // is shown as text only; nothing of the markup ever reaches a DOM as HTML.
 export function richTextToPlain(rich: string): string {
@@ -439,13 +451,7 @@ export function richTextToPlain(rich: string): string {
 
 			if (end < 0) break
 
-			const name = /^\/?\s*([a-zA-Z][\w:-]*)/
-				.exec(source.slice(index + 1, end))?.[1]
-				?.toLowerCase()
-				.replace(/^.*:/, "")
-			const closing = source.charAt(index + 1) === "/"
-
-			if (name !== undefined && BREAKS.has(name) && (closing || name === "br") && out.length > 0 && !out.endsWith("\n")) out += "\n"
+			if (richTagBreaks(source.slice(index + 1, end)) && out.length > 0 && !out.endsWith("\n")) out += "\n"
 
 			index = end + 1
 		} else if (char === "&") {
@@ -465,5 +471,10 @@ export function richTextToPlain(rich: string): string {
 		}
 	}
 
-	return out.replace(/\r\n?/g, "\n").replace(/\n+$/, "")
+	const text = out.replace(/\r\n?/g, "\n")
+	let length = text.length
+
+	while (length > 0 && text.charCodeAt(length - 1) === 0x0a) length--
+
+	return text.slice(0, length)
 }

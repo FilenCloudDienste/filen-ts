@@ -103,8 +103,14 @@ export const OCR_NEAR_NO_CHARS = 20
 export const OCR_IMAGE_SHARE = 0.5
 export const OCR_DEFAULT_DPI = 300
 export const OCR_MAX_DPI = 400
-// Below this the glyphs are too small to recognise; a smaller scan is rendered larger (interpolated).
+// Below this the glyphs are too small to recognise; a smaller scan of a real sheet is rendered larger (interpolated).
 export const OCR_MIN_DPI = 150
+// The shorter side (points) of the largest common sheet, B0; ANSI E and ARCH E are smaller. A larger page is mostly a
+// picture placed at about a pixel per point: it has the pixels already, and enlarging it only costs time and memory.
+const OCR_LARGEST_SHEET = 2835
+// The least resolution of such a page. Tesseract replaces a source resolution under 70 with its own, which would
+// misplace the overlay.
+const OCR_OVERSIZED_MIN_DPI = 72
 // Pages rendered between store flushes.
 export const OCR_BATCH_PAGES = 4
 // A page whose recognised words average below this confidence is tried on its side and upside down.
@@ -128,14 +134,16 @@ export function isOcrCandidate(summary: OcrPageSummary): boolean {
 	return summary.chars <= OCR_NEAR_NO_CHARS && area > 0 && image !== undefined && image.area >= OCR_IMAGE_SHARE * area
 }
 
-// The render resolution: the largest image's own (no detail exists above it), within [OCR_MIN_DPI, OCR_MAX_DPI];
-// OCR_DEFAULT_DPI without an image.
+// The render resolution: the largest image's own (no detail exists above it), at most OCR_MAX_DPI and at least
+// OCR_MIN_DPI, or OCR_OVERSIZED_MIN_DPI on a page larger than the common sheets; OCR_DEFAULT_DPI without an image.
 export function ocrRenderDpi(summary: OcrPageSummary): number {
 	const image = largestImage(summary)
 
 	if (image === undefined || !(image.dpi > 0)) return OCR_DEFAULT_DPI
 
-	return Math.round(Math.min(OCR_MAX_DPI, Math.max(OCR_MIN_DPI, image.dpi)))
+	const least = Math.min(summary.width, summary.height) > OCR_LARGEST_SHEET ? OCR_OVERSIZED_MIN_DPI : OCR_MIN_DPI
+
+	return Math.round(Math.min(OCR_MAX_DPI, Math.max(least, image.dpi)))
 }
 
 // Quarter turns that render the page with its largest image upright (a scan placed on its side).

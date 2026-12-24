@@ -52,6 +52,31 @@ describe("matching a bundled font", () => {
 		expect(matchPdfFont(traits(name, flags))).toMatchObject(expected)
 	})
 
+	it.each([
+		"ABCDEF+Arial-Black",
+		"Arial Black",
+		"Helvetica-Condensed",
+		"Helvetica-Condensed-Bold",
+		"Helvetica-LightCond",
+		"Helvetica-Compressed",
+		"Helvetica-Narrow",
+		"Helvetica-Extended",
+		"Helvetica-Light",
+		"Helvetica-UltraLight",
+		"Helvetica-Thin",
+		"Helvetica-Heavy",
+		"Arimo-Medium",
+		"Arimo-SemiBold",
+		"Arimo-DemiBold",
+		"Arimo-ExtraBold"
+	])("%s, a weight or width the bundled family lacks, is a substitute", name => {
+		expect(matchPdfFont(traits(name))).toMatchObject({ family: "arimo", substitute: true })
+	})
+
+	it.each(["LIGHTX+Arial-BoldMT", "Arial-ItalicMT", "Helvetica-Regular", "Times-Normal", "Times-BoldItalic"])("%s is exact", name => {
+		expect(matchPdfFont(traits(name)).substitute).toBe(false)
+	})
+
 	it("names the family for the substitute notice", () => {
 		expect(matchPdfFont(traits("Calibri"))).toMatchObject({ label: "Carlito", original: "Calibri" })
 	})

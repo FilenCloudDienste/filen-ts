@@ -150,6 +150,96 @@ describe("XFDF files", () => {
 		expect(stamp?.icon).toBe("Approved")
 	})
 
+	it("reads number lists that begin or end with a separator", () => {
+		const lists = (coords: string, gesture: string): XfdfAnnotation[] =>
+			parseXfdf(`<xfdf xmlns="http://ns.adobe.com/xfdf/"><annots>
+<highlight page="0" rect="0,0,9,9," coords="${coords}"/>
+<ink page="0" rect="0,0,9,9"><inklist><gesture>${gesture}</gesture></inklist></ink>
+</annots></xfdf>`)
+
+		for (const [coords, gesture] of [
+			["0,9,9,9,0,0,9,0,", "1,2;3,4;"],
+			[" ,0,9,9,9,0,0,9,0, ", ";1,2;3,4 ; "]
+		] as const) {
+			const [highlight, ink] = lists(coords, gesture)
+
+			expect(highlight?.quads).toEqual([0, 9, 9, 9, 0, 0, 9, 0])
+			expect(ink?.ink).toEqual([[1, 2, 3, 4]])
+		}
+
+		expect(lists("0,9,9,9,0,0,9,x", "1,2;3,4").map(entry => entry.subtype)).toEqual(["Ink"])
+		expect(lists("0,9,9,9,0,0,9,", "1,2;3,4").map(entry => entry.subtype)).toEqual(["Ink"])
+		expect(lists(",", "1,2;3,4").map(entry => entry.subtype)).toEqual(["Ink"])
+	})
+
+	describe("rich text", () => {
+		const read = (markup: string): string | undefined =>
+			parseXfdf(
+				`<xfdf xmlns="http://ns.adobe.com/xfdf/"><annots><text page="0" rect="0,0,9,9"><contents-richtext>${markup}</contents-richtext></text></annots></xfdf>`
+			)[0]?.contents
+
+		it("leaves out the markup's own indentation", () => {
+			const indented = `
+  <body xmlns="http://www.w3.org/1999/xhtml">
+    <p>First</p>
+
+    <p>
+      Second <b>part</b>
+    </p>
+    <ul>
+      <li>Third<br/>
+        Fourth</li>
+    </ul>
+  </body>
+`
+
+			expect(read(indented)).toBe("First\nSecond part\nThird\nFourth")
+			expect(read(indented.replace(/\n/g, "\r\n"))).toBe("First\nSecond part\nThird\nFourth")
+		})
+
+		it("keeps words apart when a line break splits inline markup", () => {
+			expect(read("<p><b>Hello</b>\n  <i>world</i></p>")).toBe("Hello world")
+			expect(read("<p><span>Hello</span>\r\n<span>world</span>\n</p>")).toBe("Hello world")
+		})
+
+		it("keeps a line break that is an inline element's only content", () => {
+			expect(read("<p><span>a</span><span>\n</span><span>b</span></p>")).toBe("a\nb")
+			expect(read("<p>a<b>\n</b>b</p>")).toBe("a\nb")
+			expect(read("<p><span>\n  <b>a</b>\n</span></p>")).toBe("a ")
+		})
+
+		it("keeps headings and table cells on lines of their own", () => {
+			expect(read("<h1>T</h1>\n<h2>U</h2>\n<table><tr><td>a</td>\n<td>b</td></tr></table>")).toBe("T\nU\na\nb")
+			expect(read("\n<h1>\n  T\n</h1>\n<p>a</p>\n<table>\n  <tr>\n    <td>b</td>\n  </tr>\n</table>\n")).toBe("T\na\nb")
+		})
+
+		it("keeps text apart from a block that begins after it", () => {
+			expect(read("<ul>\n  <li>Item\n    <ul>\n      <li>Sub</li>\n    </ul>\n  </li>\n  <li>Next</li>\n</ul>")).toBe(
+				"Item\nSub\nNext"
+			)
+			expect(read("<body><b>Title</b>\n<p>Text</p></body>")).toBe("Title\nText")
+			expect(read("<body>Title<p>\n  Text</p></body>")).toBe("Title\nText")
+		})
+
+		it("keeps no-break spaces next to the indentation", () => {
+			expect(read("<p>\n  \u00a0a\u00a0\n</p>")).toBe("\u00a0a\u00a0")
+		})
+
+		it("keeps spaces and line breaks that are text", () => {
+			expect(read("<body><p>  a  <b> b</b> <i>c</i></p><p>d\ne&#10;</p><p>f</p></body>")).toBe("  a   b c\nd\ne\nf")
+		})
+
+		it("reads long runs of line breaks, '<' and '>' in linear time", () => {
+			const started = performance.now()
+			const run = "\n".repeat(400_000)
+
+			expect(read(`<p>a${run}b</p>`)?.startsWith("a\n")).toBe(true)
+			expect(read(`<p>a</p>${run}<p>b</p>`)).toBe("a\nb")
+			expect(read(`<p>a</p>${"> ".repeat(200_000)}`)?.startsWith("a\n> > ")).toBe(true)
+			expect(performance.now() - started).toBeLessThan(budget(2_000))
+		})
+	})
+
 	it("writes a file that reads back the same", () => {
 		const entries = parseXfdf(SAMPLE)
 		const written = writeXfdf(entries, "report <1>.pdf")

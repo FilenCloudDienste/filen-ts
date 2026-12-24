@@ -9,7 +9,17 @@ import {
 	parseXml,
 	type XmlDocument
 } from "../xml"
-import { PDF_MAX_VERTICES, richTextToPlain, type PdfLineEnding, type PdfRect, type PdfRgb, type PdfTextAlign } from "./annotations"
+import {
+	MAX_RICH_CHARS,
+	PDF_MAX_VERTICES,
+	richTagBreaks,
+	richTagName,
+	richTextToPlain,
+	type PdfLineEnding,
+	type PdfRect,
+	type PdfRgb,
+	type PdfTextAlign
+} from "./annotations"
 
 // Comments exchanged as XFDF (ISO 19444-1), the XML form of FDF other PDF editors import and export: one element per
 // annotation under <annots>, its geometry in the page's own user space (points, origin bottom-left, before /Rotate),
@@ -475,19 +485,19 @@ export class XfdfError extends Error {
 	}
 }
 
+// A list of numbers (none for an empty value); null when one is not a number.
 function numbers(value: string | undefined): number[] | null {
 	if (value === undefined) return null
 
-	const parts = value.trim().split(/[\s,;]+/)
-
-	if (parts.length === 1 && parts[0] === "") return []
-
 	const out: number[] = []
 
-	for (const part of parts) {
+	for (const part of value.split(/[\s,;]+/)) {
+		// Only the first and the last part can be empty: some writers end a list with a separator.
+		if (part === "") continue
+
 		const parsed = Number(part)
 
-		if (part === "" || !Number.isFinite(parsed)) return null
+		if (!Number.isFinite(parsed)) return null
 
 		out.push(parsed)
 	}
@@ -829,6 +839,95 @@ function appearanceOf(document: XmlDocument, node: number): XfdfObject | null {
 	return object?.type === "stream" ? object : null
 }
 
+// Elements inside a line of rich text, and "" for a comment. Every other one is a block: text around it is on a line of
+// its own.
+const RICH_INLINE = new Set([
+	"",
+	"a",
+	"b",
+	"big",
+	"code",
+	"del",
+	"em",
+	"font",
+	"i",
+	"ins",
+	"s",
+	"small",
+	"span",
+	"strike",
+	"strong",
+	"sub",
+	"sup",
+	"tt",
+	"u"
+])
+const LINE_BREAK = /[\r\n]/
+
+// Whitespace of the markup; a no-break space is text.
+function isLayoutSpace(code: number): boolean {
+	return code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d
+}
+
+// Rich text without the line breaks and indentation its writer laid the markup out with. Whitespace holding a line
+// break is dropped next to a block's tag, or is one line break when nothing else ends the line before it; between two
+// inline tags it is one space, unless it is all an inline element holds.
+function withoutLayout(rich: string): string {
+	// Text at even indices, the tags around it at odd ones (a last one may be cut off).
+	const parts = rich.split(/(<[^>]*(?:>|$))/)
+	const tagAt = (index: number): string => parts[index]?.slice(1) ?? ""
+	const isBlock = (index: number): boolean => !RICH_INLINE.has(richTagName(tagAt(index)))
+	// Whether the line read so far holds text.
+	let open = false
+
+	const cleaned = (part: string, index: number): string => {
+		if (!LINE_BREAK.test(part)) return part
+
+		let from = 0
+		let to = part.length
+
+		while (from < to && isLayoutSpace(part.charCodeAt(from))) from++
+		while (to > from && isLayoutSpace(part.charCodeAt(to - 1))) to--
+
+		const before = tagAt(index - 1)
+		const after = tagAt(index + 1)
+		const lineEnd = richTagBreaks(after) ? "" : "\n"
+
+		if (from === part.length) {
+			if (isBlock(index - 1) || isBlock(index + 1)) return open ? lineEnd : ""
+
+			const isOnlyContent = richTagName(before) !== "" && !before.startsWith("/") && !before.endsWith("/>") && after.startsWith("/")
+
+			return isOnlyContent ? part : open ? " " : ""
+		}
+
+		const lead = part.slice(0, from)
+		const tail = part.slice(to)
+
+		return (
+			(LINE_BREAK.test(lead) && isBlock(index - 1) ? (open ? "\n" : "") : lead) +
+			part.slice(from, to) +
+			(LINE_BREAK.test(tail) && isBlock(index + 1) ? lineEnd : tail)
+		)
+	}
+
+	return parts
+		.map((part, index) => {
+			if (index % 2 === 1) {
+				if (richTagBreaks(tagAt(index))) open = false
+
+				return part
+			}
+
+			const text = cleaned(part, index)
+
+			if (text !== "") open = !LINE_BREAK.test(text.charAt(text.length - 1))
+
+			return text
+		})
+		.join("")
+}
+
 function contentsOf(document: XmlDocument, node: number): string {
 	const plain = child(document, node, "contents")
 
@@ -840,7 +939,7 @@ function contentsOf(document: XmlDocument, node: number): string {
 
 	const raw = document.raw(rich)
 
-	return richTextToPlain(decodeUtf8(raw, 0, raw.length)).slice(0, MAX_TEXT)
+	return richTextToPlain(withoutLayout(decodeUtf8(raw, 0, raw.length).slice(0, MAX_RICH_CHARS))).slice(0, MAX_TEXT)
 }
 
 function annotationOf(document: XmlDocument, node: number): XfdfAnnotation | null {

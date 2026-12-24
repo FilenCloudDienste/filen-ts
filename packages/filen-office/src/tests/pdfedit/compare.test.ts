@@ -129,6 +129,30 @@ describe("comparePdfText", () => {
 		expect(result.changes.every(change => change.kind === "changed")).toBe(true)
 	})
 
+	it("keeps the unchanged text between two long insertions in a short document", () => {
+		const run = (name: string, count: number): string =>
+			Array.from({ length: count }, (_, index) => `${name}${String(index)}`).join(" ")
+		const parts = [run("a", 80), run("b", 80), run("c", 80)] as const
+		const before = parts.join(" ")
+		const after = [parts[0], run("x", 270), parts[1], run("y", 270), parts[2]].join(" ")
+		// Also behind unchanged text, which leaves the stretch to diff as short.
+		const head = run("head", 1_000)
+
+		for (const [old, current] of [
+			[before, after],
+			[`${head} ${before}`, `${head} ${after}`]
+		] as const) {
+			const { changes } = comparePdfText([old], [current])
+
+			expect(changes.map(({ kind, removed }) => ({ kind, removed }))).toEqual([
+				{ kind: "added", removed: "" },
+				{ kind: "added", removed: "" }
+			])
+			expect(changes[0]?.added.startsWith("x0 x1 ")).toBe(true)
+			expect(changes[1]?.added.startsWith("y0 y1 ")).toBe(true)
+		}
+	})
+
 	it("compares a long document in near-linear time", () => {
 		const page = (index: number): string =>
 			Array.from({ length: 400 }, (_, word) => `p${String(index)}w${String(word % 50)} the and of`).join(" ")

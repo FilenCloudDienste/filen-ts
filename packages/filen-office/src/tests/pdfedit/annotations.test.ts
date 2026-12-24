@@ -155,6 +155,16 @@ describe("core annotation helpers", () => {
 		expect(performance.now() - started).toBeLessThan(1000)
 	})
 
+	it("drops the line breaks at the end only, in linear time", () => {
+		const run = "\n".repeat(200_000)
+		const started = performance.now()
+
+		expect(richTextToPlain("<p>\r\n a\r\nb </p>\r\n\n")).toBe("\n a\nb ")
+		expect(richTextToPlain("\n\n")).toBe("")
+		expect(richTextToPlain(`a${run}b\n`)).toBe(`a${run}b`)
+		expect(performance.now() - started).toBeLessThan(1000)
+	})
+
 	it("converts colours", () => {
 		expect(rgbToHex([1, 0.5, 0])).toBe("FF8000")
 		expect(hexToRgb("#ff8000")).toEqual([1, 128 / 255, 0])

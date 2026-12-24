@@ -221,6 +221,26 @@ describe("OCR page rules", () => {
 		expect(ocrRenderDpi(one(96))).toBe(OCR_MIN_DPI)
 	})
 
+	it("enlarges a low resolution scan on any common sheet, and not on larger pages", () => {
+		const sized = (width: number, height: number, dpi: number): number =>
+			ocrRenderDpi({ width, height, chars: 0, images: [{ area: width * height, dpi, upright: 0 }] })
+
+		// A4, A0 (either way up), ANSI E, ARCH E, B0, and a tall stitched screenshot.
+		expect(sized(595, 842, 72)).toBe(OCR_MIN_DPI)
+		expect(sized(2384, 3370, 72)).toBe(OCR_MIN_DPI)
+		expect(sized(3370, 2384, 72)).toBe(OCR_MIN_DPI)
+		expect(sized(2448, 3168, 72)).toBe(OCR_MIN_DPI)
+		expect(sized(2592, 3456, 72)).toBe(OCR_MIN_DPI)
+		expect(sized(2835, 4008, 72)).toBe(OCR_MIN_DPI)
+		expect(sized(1000, 8000, 72)).toBe(OCR_MIN_DPI)
+		// A photo placed at one pixel per point.
+		expect(sized(3024, 4032, 72)).toBe(72)
+		expect(sized(4032, 3024, 72)).toBe(72)
+		expect(sized(3024, 4032, 100)).toBe(100)
+		// The recogniser replaces resolutions under 70.
+		expect(sized(6048, 8064, 36)).toBe(72)
+	})
+
 	it("tells how an image is turned", () => {
 		const turns = (m: readonly [number, number, number, number, number, number]): QuarterTurns => imageUprightTurns(m)
 

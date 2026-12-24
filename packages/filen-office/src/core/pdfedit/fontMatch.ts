@@ -79,6 +79,8 @@ const SANS_WORD = /sans|gothic|grotesk|helvetica|arial|verdana|tahoma|calibri|se
 // Style words a PostScript or family name ends with.
 const STYLE_SUFFIX =
 	/(?:[\s,_-]*(?:regular|normal|medium|bold|black|heavy|demi(?:bold)?|semibold|extrabold|ultrabold|light|thin|italic|oblique|kursiv|inclined))+$/iu
+// Weights and widths the bundled faces (regular and bold) do not have, joined or not ("LightCond", "Semi Bold").
+const VARIANT_WORD = /black|heavy|light|thin|medium|demi|(?:semi|extra)[\s_-]?bold|ultra|cond|compressed|narrow|extended/iu
 const VENDOR_SUFFIX = /(?:PSMT|PS|MT|Std|Pro|LT)$/u
 
 function compact(name: string): string {
@@ -136,7 +138,7 @@ export function matchPdfFont(traits: PdfFontTraits): PdfFontMatch {
 		label: BUNDLED_FAMILY_LABELS[family],
 		bold,
 		italic,
-		substitute: !SAME_METRICS.has(alias === undefined ? key : compact(alias)),
+		substitute: VARIANT_WORD.test(unprefixed) || !SAME_METRICS.has(alias === undefined ? key : compact(alias)),
 		original
 	}
 }
