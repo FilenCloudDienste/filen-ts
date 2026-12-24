@@ -284,6 +284,7 @@ function flv(withMetaData: boolean): Uint8Array {
 		withMetaData ? flvTag(18, 0, meta) : [],
 		flvTag(9, 0, [0x17, 0, 0, 0, 0, ...AVCC]),
 		flvTag(8, 0, [0xaf, 0, 0x11, 0x90]),
+		flvTag(9, 0, [0x17, 1, 0, 0, 0, 1, 2, 3]),
 		flvTag(9, 9_000, [0x27, 1, 0, 0, 0, 1, 2, 3])
 	)
 }
@@ -302,6 +303,42 @@ describe("probeVideo — FLV", () => {
 
 	it("times a file without onMetaData by its last tag", async () => {
 		expect(await probe(flv(false))).toMatchObject({ durationSec: 9, index: "none", video: { codec: "h264" } })
+	})
+
+	it("counts the last tag's time from the first coded one, past the tags that hold no picture or sound", async () => {
+		const start = 3_600_000
+		const joined = (...coded: number[][]): Promise<VideoProbe | null> =>
+			probe(
+				concat(
+					text("FLV"),
+					[1, 0x05, ...be(9, 4), 0, 0, 0, 0],
+					flvTag(9, 0, [0x17, 0, 0, 0, 0, ...AVCC]),
+					flvTag(8, 0, [0xaf, 0, 0x11, 0x90]),
+					// Enhanced RTMP's sequence start and metadata, an end of sequence, a command frame and an empty tag.
+					flvTag(9, 0, [0x90, ...text("avc1"), ...AVCC]),
+					flvTag(9, 0, [0x94, ...text("avc1"), 1, 2]),
+					flvTag(9, 0, [0x17, 2, 0, 0, 0]),
+					flvTag(9, 0, [0x57, 0]),
+					flvTag(9, 0, []),
+					// Enhanced RTMP's sound: its sequence start.
+					flvTag(8, 0, [0x90, ...text("Opus"), 1, 2]),
+					flvTag(8, 0, []),
+					...coded
+				)
+			)
+		const legacy = [0x27, 1, 0, 0, 0, 1, 2, 3]
+		const enhanced = [0xa1, ...text("avc1"), 0, 0, 0, 1, 2, 3]
+
+		for (const picture of [legacy, enhanced]) {
+			expect(await joined(flvTag(9, start, picture), flvTag(9, start + 20_000, picture))).toMatchObject({ durationSec: 20 })
+		}
+
+		expect(await joined(flvTag(8, start, [0xaf, 1, 9]), flvTag(9, start + 20_000, legacy))).toMatchObject({ durationSec: 20 })
+		expect(await joined(flvTag(8, start, [0x91, ...text("Opus"), 9]), flvTag(9, start + 20_000, legacy))).toMatchObject({
+			durationSec: 20
+		})
+		// One picture lasts no known time.
+		expect(await joined(flvTag(9, start, legacy))).toMatchObject({ durationSec: null, video: { codec: "h264" } })
 	})
 
 	it("leaves a file without a stated duration untimed where its end is no whole tag", async () => {

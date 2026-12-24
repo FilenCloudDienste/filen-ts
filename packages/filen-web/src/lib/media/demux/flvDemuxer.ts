@@ -2,6 +2,7 @@ import { InputFormat, type AudioCodec, type Input, type VideoCodec } from "media
 import {
 	FLV_META_TAGS,
 	flvAudioTag,
+	flvCodedTag,
 	flvLastTagTime,
 	flvStreamsKnown,
 	flvVideoTag,
@@ -74,7 +75,7 @@ interface Head {
 	meta: FlvMetaData | null
 	video: Uint8Array | null
 	audio: Uint8Array | null
-	// The first two video timestamps, for a frame duration onMetaData does not state.
+	// The first two pictures' timestamps, for a frame duration onMetaData does not state.
 	videoTimes: number[]
 }
 
@@ -99,7 +100,7 @@ function readHead(bytes: Uint8Array, dataStart: number, flags: number): Head {
 				head.video = data
 			}
 
-			if (head.videoTimes.length < 2) {
+			if (head.videoTimes.length < 2 && flvCodedTag(type, data)) {
 				head.videoTimes.push(timestamp(bytes, at))
 			}
 		} else if (type === 8 && data.length > 0 && (head.audio === null || isAacSequenceHeader(data))) {
@@ -326,10 +327,12 @@ async function openFlv(input: Input): Promise<ContainerReader> {
 				? (second - first) / 1000
 				: 1 / 30
 	const keyframes = head.meta?.keyframes ?? null
+	const duration = head.meta?.duration ?? null
 
 	const reader: ContainerReader = {
 		tracks: [...tracks.values()],
-		duration: head.meta?.duration ?? (await flvLastTagTime((start, length) => readAt(input, start, length), size)),
+		duration,
+		lastTime: duration === null ? await flvLastTagTime((start, length) => readAt(input, start, length), size) : null,
 		dataStart,
 		readPackets: async pos => {
 			if (pos + TAG_HEADER_BYTES > size) {

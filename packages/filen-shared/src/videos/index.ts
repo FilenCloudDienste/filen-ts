@@ -40,7 +40,16 @@ export {
 	type AviStream,
 	type ReadAt
 } from "./probeAvi"
-export { FLV_META_TAGS, flvAudioTag, flvLastTagTime, flvStreamsKnown, flvVideoTag, readFlvMetaData, type FlvMetaData } from "./probeFlv"
+export {
+	FLV_META_TAGS,
+	flvAudioTag,
+	flvCodedTag,
+	flvLastTagTime,
+	flvStreamsKnown,
+	flvVideoTag,
+	readFlvMetaData,
+	type FlvMetaData
+} from "./probeFlv"
 export * from "./probeFragments"
 export * from "./probeIsobmff"
 export * from "./probeKeyframes"

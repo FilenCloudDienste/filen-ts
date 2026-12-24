@@ -5,6 +5,7 @@ import {
 	ASF_SIMPLE_INDEX,
 	avcConfigCodecString,
 	BLOCK_BYTES,
+	freshPocState,
 	isGuid,
 	mpegAudioHeader,
 	parseAsfHeader,
@@ -15,16 +16,25 @@ import {
 	waveFormatTag,
 	type AsfHeader,
 	type AsfStream,
+	type AvcPocState,
 	type MediaCodec
 } from "@filen/shared/videos"
 import {
-	avcParameters,
-	avcPicture,
-	freshTimeline,
-	withParameterSets,
-	type AvcParameters,
-	type AvcTimelineState
-} from "@/lib/media/demux/avcTimeline"
+	awaitsEarlier,
+	clockPicture,
+	cloneClock,
+	decodeTimes,
+	freshClock,
+	joinedClock,
+	pictureOrder,
+	pictureSpacing,
+	presentationVotes,
+	showsInOrder,
+	type PictureClock,
+	type PictureStream
+} from "@/lib/media/demux/asfPictureClock"
+import { latestPictures, presentationTimes, type PictureOrder } from "@/lib/media/demux/asfPresentationTimes"
+import { avcParameters, withParameterSets, type AvcParameters } from "@/lib/media/demux/avcTimeline"
 import { pcmCodec } from "@/lib/media/demux/waveFormat"
 import { MAX_PARTS, PacketDemuxer, readAt, type ContainerReader, type DemuxPacket, type DemuxTrack } from "@/lib/media/demux/packetDemuxer"
 
@@ -49,6 +59,16 @@ const MAX_SIMPLE_INDEX_BYTES = BLOCK_BYTES
 const MPEG_OBJECT_PARTS = 64
 // The head of the data read for a stream's first key object, for H.264's parameter sets.
 const PARAMETER_SEARCH_PACKETS = 512
+// The first H.264 pictures whose object times say how long one lasts.
+const TIMING_PICTURES = 32
+// A read runs on past its window while its H.264 pictures cannot be timed yet, by one window at least, then to this many
+// pictures or bytes.
+const MAX_JOIN_PICTURES = 48
+const MAX_JOIN_BYTES = 4 * 1024 * 1024
+// Pictures that have to agree on what their object times are.
+const DECIDED_VOTES = 3
+// The states of the H.264 clocks where the latest reads stopped, kept for reads from there.
+const MAX_CHECKPOINTS = 256
 
 const VIDEO_CODECS: Partial<Record<MediaCodec, VideoCodec>> = { h264: "avc", hevc: "hevc", vp8: "vp8", vp9: "vp9", av1: "av1" }
 
@@ -210,6 +230,27 @@ interface Track {
 	// header (put in front of key pictures that carry none).
 	avc: AvcParameters | null
 	parameterSets: Uint8Array | null
+	// H.264: whether its objects carry presentation times (above 0) or decode times, and by how many pictures' account.
+	votes: number
+	// H.264: the times of the first objects, while the pictures' spacing is not known.
+	seen: number[] | null
+}
+
+// The H.264 clocks before a data packet, by track.
+type Clocks = Map<number, PictureClock>
+
+// The H.264 objects of one track in a read, in decode order.
+interface PictureRun {
+	track: Track
+	clock: PictureClock | null
+	objects: Pending[]
+	// Their pictures, unless the object times are known to be decode times and so is the clock, and the order count's state
+	// before the first and after the last.
+	orders: PictureOrder[] | null
+	start: AvcPocState
+	poc: AvcPocState
+	// Nothing shows yet that the stream's pictures are not shown as decoded.
+	inOrder: boolean
 }
 
 class AsfReader implements ContainerReader {
@@ -221,6 +262,7 @@ class AsfReader implements ContainerReader {
 	private readonly preroll: number
 	private readonly dataEnd: number
 	private readonly streams: Map<number, Track>
+	private readonly checkpoints = new Map<number, Clocks>()
 	private simpleIndex: { interval: number; packets: Uint32Array } | null | undefined
 
 	public constructor(input: Input, size: number, header: AsfHeader, packetSize: number, streams: Map<number, Track>) {
@@ -238,28 +280,239 @@ class AsfReader implements ContainerReader {
 		return [...this.streams.values()].map(track => track.demux)
 	}
 
-	public async readPackets(pos: number): Promise<{ packets: DemuxPacket[]; next: number } | null> {
+	public readPackets(pos: number): Promise<{ packets: DemuxPacket[]; next: number } | null> {
+		return this.read(pos, [...this.streams.keys()])
+	}
+
+	private async read(pos: number, tracks: readonly number[]): Promise<{ packets: DemuxPacket[]; next: number } | null> {
 		if (pos + this.packetSize > this.dataEnd) {
 			return null
 		}
 
-		const windowEnd = Math.min(this.dataEnd, pos + WINDOW_PACKETS * this.packetSize)
-		const finishEnd = Math.min(this.dataEnd, windowEnd + FINISH_PACKETS * this.packetSize)
-		const pending = new Map<string, Pending>()
 		const packets: DemuxPacket[] = []
-		// Picture order counts, per H.264 stream, from where this read starts.
-		const timelines = new Map<number, AvcTimelineState>()
+		const runs = this.pictureRuns(pos)
+		const next = await this.readObjects(pos, tracks, packets, runs)
+		const clocks: Clocks = new Map()
+
+		for (const run of runs.values()) {
+			const { clock, times } = this.timePictures(run, pos, next)
+
+			if (next >= this.dataEnd) {
+				times.push(Infinity)
+			}
+
+			for (const [index, object] of run.objects.entries()) {
+				this.emit(run, packets, clock, object, times, index)
+			}
+
+			if (clock !== null) {
+				clocks.set(run.track.number, clock)
+			}
+		}
+
+		packets.sort((a, b) => a.unit - b.unit || a.part - b.part)
+
+		if (clocks.size > 0 && !this.checkpoints.has(next)) {
+			this.checkpoints.set(next, clocks)
+
+			for (const oldest of this.checkpoints.keys()) {
+				if (this.checkpoints.size <= MAX_CHECKPOINTS) {
+					break
+				}
+
+				this.checkpoints.delete(oldest)
+			}
+		}
+
+		return { packets, next }
+	}
+
+	private pictureRuns(pos: number): Map<number, PictureRun> {
+		const runs = new Map<number, PictureRun>()
+		const kept = this.checkpoints.get(pos)
+
+		for (const track of this.streams.values()) {
+			if (track.avc !== null) {
+				const clock = kept?.get(track.number)
+				const known = clock === undefined ? this.clockAt(track, pos) : cloneClock(clock)
+				const open = !showsInOrder(track.avc) && (known === null || track.votes > -DECIDED_VOTES)
+				const start = known === null ? freshPocState() : { ...known.timeline.poc }
+
+				runs.set(track.number, {
+					track,
+					clock: known,
+					objects: [],
+					orders: open ? [] : null,
+					start,
+					poc: { ...start },
+					inOrder: false
+				})
+			}
+		}
+
+		return runs
+	}
+
+	// The clock of a track where no read stopped, when it needs no picture before or after to start; else null.
+	private clockAt(track: Track, pos: number): PictureClock | null {
+		return pos === this.dataStart || track.votes > 0 || (track.avc !== null && showsInOrder(track.avc)) ? freshClock() : null
+	}
+
+	// Whether the pictures of `run` say too little yet of their times: whether one far off is of the stream, which of
+	// their group came before them, or, for one shown after others still to come, whether its time is already its own.
+	private timesOpen({ track, clock, objects, orders, start }: PictureRun): boolean {
+		if (track.avc === null || objects.length === 0) {
+			return false
+		}
+
+		const votes = track.votes + (presentationVotes(orders ?? []) ?? 0)
+
+		const read = this.timesOf(objects)
+		const { open } =
+			votes > 0
+				? presentationTimes(read, orders ?? [], clock?.latest ?? [], track.avc, track.frame)
+				: decodeTimes(read, clock?.last ?? null, track.frame)
+
+		if (open) {
+			return true
+		}
+
+		if (orders === null) {
+			return false
+		}
+
+		return clock === null
+			? !joinedClock(orders, track.avc, start, false).settled
+			: votes === 0 && awaitsEarlier(clock, orders, track.avc)
+	}
+
+	// The times of the objects of `run`, and the clock before its first picture, null when it holds none and no clock is
+	// known.
+	private timePictures(run: PictureRun, pos: number, next: number): { clock: PictureClock | null; times: number[] } {
+		const { track, orders, start, objects } = run
+		const read = this.timesOf(objects)
+		const ended = next >= this.dataEnd
+		const end = ended ? this.duration : undefined
+		const known = track.votes > 0
+		const votes = presentationVotes(orders ?? [])
+		let { clock } = run
+
+		if (track.avc !== null && orders !== null) {
+			run.inOrder = track.votes === 0 && votes === null
+			track.votes += votes ?? 0
+		}
+
+		if (track.votes > 0 !== known) {
+			this.checkpoints.clear()
+			clock = this.clockAt(track, pos)
+		}
+
+		if (track.votes > 0 && track.avc !== null && orders !== null && clock !== null) {
+			const { times } = presentationTimes(read, orders, clock.latest, track.avc, track.frame, end)
+
+			clock.latest = latestPictures(clock.latest, orders, times)
+
+			return { clock, times }
+		}
+
+		const { times } = decodeTimes(read, clock?.last ?? null, track.frame, end)
+		const [first, ...others] = orders ?? []
+
+		if (track.avc !== null && clock === null && first !== undefined) {
+			const time = times[first.object] ?? first.time
+
+			clock = joinedClock([{ ...first, time }, ...others], track.avc, start, ended).clock
+		}
+
+		return { clock, times }
+	}
+
+	// Tells how long a picture of each H.264 stream lasts from its first ones. No clock run without knowing that is kept.
+	public async settleSpacing(): Promise<void> {
+		const open = [...this.streams.values()].filter(track => track.avc !== null && !showsInOrder(track.avc))
+
+		for (const track of open) {
+			track.seen = []
+		}
+
+		const end = Math.min(this.dataEnd, this.dataStart + PARAMETER_SEARCH_PACKETS * this.packetSize)
+
+		for (let pos = this.dataStart; pos < end && open.some(track => (track.seen?.length ?? 0) < TIMING_PICTURES);) {
+			const read = await this.read(
+				pos,
+				open.map(track => track.number)
+			)
+
+			if (read === null) {
+				break
+			}
+
+			pos = read.next
+		}
+
+		for (const track of open) {
+			track.frame = pictureSpacing(track.seen ?? [], track.frame)
+			track.seen = null
+		}
+
+		this.checkpoints.clear()
+	}
+
+	// The objects of `tracks` starting in the window at `pos`: those of `runs` go to theirs, the others' packets to
+	// `packets`. Returns where the next read starts: the window's end, which moves on while the times of a run are open.
+	private async readObjects(
+		pos: number,
+		tracks: readonly number[],
+		packets: DemuxPacket[],
+		runs: Map<number, PictureRun>
+	): Promise<number> {
+		const window = WINDOW_PACKETS * this.packetSize
+		const pending = new Map<string, Pending>()
+		let windowEnd = Math.min(this.dataEnd, pos + window)
+		let finishEnd = Math.min(this.dataEnd, windowEnd + FINISH_PACKETS * this.packetSize)
 		let bytes: Uint8Array = new Uint8Array()
 		let bytesStart = pos
 		let pendingBytes = 0
 
-		for (let at = pos; at + this.packetSize <= finishEnd; at += this.packetSize) {
-			// Past the window only objects already started are finished; once none is, the read ends.
-			if (at >= windowEnd && pending.size === 0) {
-				break
+		const finish = (track: Track, object: Pending): void => {
+			const run = runs.get(track.number)
+
+			if (run === undefined || track.avc === null) {
+				this.emit({ track, inOrder: false }, packets, null, object, [], 0)
+
+				return
 			}
 
-			if (at + this.packetSize > bytesStart + bytes.length) {
+			const data = object.bytes ?? object.whole?.data ?? null
+			const order =
+				run.orders === null || data === null
+					? null
+					: pictureOrder(data, track.avc, run.poc, { object: run.objects.length, time: this.timeOf(object) })
+
+			run.objects.push(object)
+
+			if (order !== null) {
+				run.orders?.push(order)
+			}
+		}
+
+		for (let at = pos; at + this.packetSize <= finishEnd; at += this.packetSize) {
+			// Past the window only objects already started are finished; once none is, the read ends, or takes up those of
+			// another window.
+			if (at >= windowEnd && pending.size === 0) {
+				const most = windowEnd - pos > window ? MAX_JOIN_PICTURES : Infinity
+				const last = windowEnd >= this.dataEnd || windowEnd - pos >= MAX_JOIN_BYTES
+
+				if (last || ![...runs.values()].some(run => run.objects.length < most && this.timesOpen(run))) {
+					break
+				}
+
+				at = windowEnd
+				windowEnd = Math.min(this.dataEnd, windowEnd + window)
+				finishEnd = Math.min(this.dataEnd, windowEnd + FINISH_PACKETS * this.packetSize)
+			}
+
+			if (at < bytesStart || at + this.packetSize > bytesStart + bytes.length) {
 				bytesStart = at
 				bytes = (await readAt(this.input, at, Math.min(WINDOW_PACKETS * this.packetSize, finishEnd - at))) ?? new Uint8Array()
 
@@ -274,7 +527,7 @@ class AsfReader implements ContainerReader {
 			for (const payload of asfPayloads(packet)) {
 				const track = this.streams.get(payload.stream)
 
-				if (track === undefined) {
+				if (track === undefined || !tracks.includes(track.number)) {
 					continue
 				}
 
@@ -285,7 +538,7 @@ class AsfReader implements ContainerReader {
 				if (payload.parts !== undefined) {
 					for (const sub of payload.parts) {
 						if (at < windowEnd && part + reserve <= MAX_PARTS) {
-							this.emit(track, packets, timelines, {
+							finish(track, {
 								unit: at,
 								part,
 								key: payload.key,
@@ -317,7 +570,16 @@ class AsfReader implements ContainerReader {
 						continue
 					}
 
-					object = { unit: at, part, key: payload.key, time: payload.time, size, received: 0, whole: null, bytes: null }
+					object = {
+						unit: at,
+						part,
+						key: payload.key,
+						time: payload.time,
+						size,
+						received: 0,
+						whole: null,
+						bytes: null
+					}
 					part += reserve
 					pending.set(id, object)
 					pendingBytes += size
@@ -346,36 +608,50 @@ class AsfReader implements ContainerReader {
 				if (object.received >= object.size) {
 					pending.delete(id)
 					pendingBytes -= object.size
-					this.emit(track, packets, timelines, object)
+					finish(track, object)
 				}
 			}
 		}
 
-		packets.sort((a, b) => a.unit - b.unit || a.part - b.part)
-
-		return { packets, next: windowEnd }
+		return windowEnd
 	}
 
-	private emit(track: Track, out: DemuxPacket[], timelines: Map<number, AvcTimelineState>, object: Pending): void {
-		const time = object.time / 1000 - this.preroll
+	private timeOf(object: Pending): number {
+		return object.time / 1000 - this.preroll
+	}
+
+	private timesOf(objects: readonly Pending[]): number[] {
+		return objects.map(object => this.timeOf(object))
+	}
+
+	// One whole object, at `index` of those timed `times`, if any are: its packets go to `out`.
+	private emit(
+		{ track, inOrder }: Pick<PictureRun, "track" | "inOrder">,
+		out: DemuxPacket[],
+		clock: PictureClock | null,
+		object: Pending,
+		times: readonly number[],
+		index: number
+	): void {
+		const time = times[index] ?? this.timeOf(object)
 		let pts = time
 		let key = object.key || track.demux.type === "audio"
 
-		// The object's time is its decode time where the writer had no other (ffmpeg's): H.264 pictures take their
-		// presentation from picture order counts, counted from the last key picture.
-		if (track.avc !== null) {
+		if (track.avc !== null && clock !== null) {
 			const data = object.bytes ?? object.whole?.data ?? null
-			let timeline = timelines.get(track.number)
-
-			if (timeline === undefined) {
-				timeline = freshTimeline()
-				timelines.set(track.number, timeline)
+			const stream: PictureStream = {
+				parameters: track.avc,
+				frame: track.frame,
+				presentation: track.votes > 0,
+				inOrder: inOrder || showsInOrder(track.avc),
+				times,
+				index
 			}
-
-			const picture = data === null ? null : avcPicture(data, null, track.avc, timeline, time, false, track.frame)
+			const picture = data === null ? null : clockPicture(stream, clock, data, time, object.key)
 
 			pts = picture?.pts ?? time
 			key ||= picture?.key === true
+			track.seen?.push(time)
 
 			if (key && data !== null && picture?.parameterSets === false && track.parameterSets !== null) {
 				object.bytes = withParameterSets(track.parameterSets, data)
@@ -557,6 +833,8 @@ async function openAsf(input: Input): Promise<ContainerReader> {
 				mpegAudio: false,
 				avc: null,
 				parameterSets: null,
+				votes: 0,
+				seen: null,
 				demux: {
 					type: "video",
 					number: stream.number,
@@ -580,6 +858,8 @@ async function openAsf(input: Input): Promise<ContainerReader> {
 				mpegAudio: stream.audio.codec === "mp3" || stream.audio.codec === "mp2" || stream.audio.codec === "mp1",
 				avc: null,
 				parameterSets: null,
+				votes: 0,
+				seen: null,
 				demux: audioTrack(stream, firstAudio)
 			})
 			firstAudio = false
@@ -658,6 +938,8 @@ async function nameAvc(input: Input, reader: AsfReader, header: AsfHeader, strea
 
 		pos = result.next
 	}
+
+	await reader.settleSpacing()
 
 	for (const track of streams.values()) {
 		// A picture stream whose parameters were never found plays nothing.

@@ -228,6 +228,43 @@ describe("FLV demuxer", () => {
 		expect(reads.reduce((sum, [start, end]) => sum + end - start, 0)).toBeLessThan(bytes.length / 2)
 	})
 
+	it("counts a length told by the last tag from the first picture or sound, not from the sequence headers", async () => {
+		// A stream joined an hour in, 20 s of it: its sequence headers stamped 0, as ffmpeg writes them, or with the rest.
+		const start = 3_600_000
+		const frames = 20 * FPS
+		const sound = Array.from({ length: frames }, (_, i) => tag(8, start + i * 40, [0xaf, 1, 0x21, 0x10, 0x04]))
+		const pictures = Array.from({ length: frames }, (_, i) =>
+			tag(9, start + i * 40, [i % KEY_EVERY === 0 ? 0x17 : 0x27, 1, 0, 0, 0, 0, 0, 0, 2, i % KEY_EVERY === 0 ? 0x65 : 0x41, 0x88])
+		)
+
+		for (const headers of [0, start]) {
+			for (const stated of [null, 0, 25]) {
+				const bytes = Uint8Array.from([
+					...text("FLV"),
+					1,
+					0x05,
+					...be(9, 4),
+					0,
+					0,
+					0,
+					0,
+					...(stated === null ? [] : tag(18, 0, metaData(stated, null))),
+					...tag(9, headers, [0x17, 0, 0, 0, 0, ...AVCC]),
+					...tag(8, headers, [0xaf, 0, 0x11, 0x90]),
+					...pictures.flatMap((picture, i) => [...picture, ...(sound[i] ?? [])])
+				])
+				const input = inputOf(bytes)
+				const video = await all(await sinkOf(input.getPrimaryVideoTrack()))
+				const name = `${String(headers)} ${String(stated)}`
+
+				expect(await input.getDurationFromMetadata(), name).toBeCloseTo(stated === 25 ? 25 : 19.96, 6)
+				expect([video[0]?.timestamp, video.at(-1)?.timestamp], name).toEqual([0, expect.closeTo(19.96, 6)])
+				// Without a stated rate, the step between the first two pictures.
+				expect(video[0]?.duration, name).toBeCloseTo(0.04, 6)
+			}
+		}
+	})
+
 	it("lists the streams a header's flags leave out", async () => {
 		for (const flags of [0x00, 0x01, 0x04]) {
 			const bytes = flv(50, 16, true)

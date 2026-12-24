@@ -76,6 +76,8 @@ export interface ContainerReader {
 	readonly tracks: readonly DemuxTrack[]
 	// Seconds, or null where the header does not say.
 	readonly duration: number | null
+	// Where it does not, the file clock's time of the last packet, when that is known.
+	readonly lastTime?: number | null
 	// Where the first packet's data starts.
 	readonly dataStart: number
 	// The packets whose units start at or after `pos` (a clean unit boundary), in file order, and where the next read
@@ -115,6 +117,8 @@ const ESTIMATE_SECONDS = 4
 // How far the search for a track's first packet reads: a track listed but never carried ends there, not at the end
 // of the file.
 const FIRST_PACKET_BYTES = 16 * 1024 * 1024
+// How far before a dropped packet's unit it is read again from where the unit alone does not give it.
+const REREAD_BACKOFF_BYTES = 1024 * 1024
 // How far before a target the key search first looks, doubled while no key is found.
 const KEY_BACKOFF_SECONDS = 2
 
@@ -239,8 +243,9 @@ export class PacketDemuxer implements Demuxer {
 		return this.backings
 	}
 
-	// The header's duration, else one estimated from the data's start at the file's average rate (never a read of the
-	// whole file); null when neither is known, and a far seek can then only read forward to its target.
+	// The header's duration, else the last packet's time counted from the first's, else one estimated from the data's start
+	// at the file's average rate (never a read of the whole file); null when none is known, and a far seek can then only
+	// read forward to its target.
 	public async duration(): Promise<number | null> {
 		const reader = await this.open
 
@@ -259,6 +264,13 @@ export class PacketDemuxer implements Demuxer {
 		}
 
 		const offset = await this.timeOffset(reader)
+
+		if (reader.lastTime != null && reader.lastTime > offset) {
+			this.knownDuration = reader.lastTime - offset
+
+			return this.knownDuration
+		}
+
 		const run = this.runAt(reader.dataStart)
 		let span = PacketDemuxer.ptsSpan(run)
 
@@ -719,24 +731,51 @@ export class PacketDemuxer implements Demuxer {
 		return found === null ? null : this.packet(reader, found, options)
 	}
 
+	// The run holding the packet `sequence`. One dropped since is read again from the packet's unit, or from before it where
+	// the packets before tell its time (a program stream's picture without a PTS). Null when no such packet is found.
+	private async holding(reader: ContainerReader, sequence: number): Promise<Run | null> {
+		const unit = Math.floor(sequence / MAX_PARTS)
+		const run = this.runOf(sequence) ?? this.runAt(unit)
+
+		while (run.packets.length === 0 && !run.done) {
+			await this.advance(reader, run)
+		}
+
+		if (PacketDemuxer.indexOf(run, sequence) !== -1) {
+			return run
+		}
+
+		const from = unit > reader.dataStart ? await reader.resync(Math.max(reader.dataStart, unit - REREAD_BACKOFF_BYTES)) : null
+
+		if (from === null || from >= run.start) {
+			return null
+		}
+
+		// None that starts in between may be taken over: it lacks the packet as well.
+		for (const other of this.runs.filter(({ start }) => start > from && start <= unit)) {
+			this.runs.splice(this.runs.indexOf(other), 1)
+		}
+
+		const longer = this.runAt(from)
+
+		while (!longer.done && lastSequence(longer) < sequence) {
+			await this.advance(reader, longer)
+		}
+
+		return PacketDemuxer.indexOf(longer, sequence) === -1 ? null : longer
+	}
+
 	// The packet of `track` after `sequence` in decode order, a key one when `key`.
 	public async next(track: number, sequence: number, key: boolean, options: PacketRetrievalOptions): Promise<EncodedPacket | null> {
 		const reader = await this.open
 		const found = await this.mutex.run(async () => {
 			await this.timeOffset(reader)
 
-			// A run dropped since is read again from the packet's unit.
-			const run = this.runOf(sequence) ?? this.runAt(Math.floor(sequence / MAX_PARTS))
+			const run = await this.holding(reader, sequence)
 
-			while (run.packets.length === 0 && !run.done) {
-				await this.advance(reader, run)
-			}
-
-			if (PacketDemuxer.indexOf(run, sequence) === -1) {
-				return null
-			}
-
-			return this.following(reader, run, sequence, packet => packet.track === track && (!key || packet.key), Infinity)
+			return run === null
+				? null
+				: this.following(reader, run, sequence, packet => packet.track === track && (!key || packet.key), Infinity)
 		})
 
 		return found === null ? null : this.packet(reader, found, options)

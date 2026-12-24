@@ -97,6 +97,13 @@ export function avcSliceHeader(nal: Uint8Array, sps: AvcSps, pocPresent: boolean
 	return { idr, refIdc: ((nal[0] ?? 0) >> 5) & 0x03, frameNum, field, bottomField, pocLsb, deltaPocBottom, deltaPoc }
 }
 
+// Whether a coded slice NAL unit is a B slice, which may refer to pictures shown after its own.
+export function avcBidirectional(nal: Uint8Array): boolean {
+	const bits = new BitReader(unescapeRbsp(nal.subarray(1, 16)))
+
+	return bits.ue() !== null && (bits.ue() ?? 0) % 5 === 1
+}
+
 export interface AvcPocState {
 	prevPocMsb: number
 	prevPocLsb: number

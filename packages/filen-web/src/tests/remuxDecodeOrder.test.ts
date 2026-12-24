@@ -1,15 +1,12 @@
 import { readFileSync } from "node:fs"
 import { describe, expect, it } from "vitest"
 import { BufferSource, EncodedPacketSink, Input } from "mediabunny"
-import { exposeRangePort } from "@/lib/media/rangePort"
 import { AVI } from "@/lib/media/demux/aviDemuxer"
 import { ASF } from "@/lib/media/demux/asfDemuxer"
 import { MPEG_PS } from "@/lib/media/demux/mpegPsDemuxer"
-import type { RemuxEvent } from "@/lib/media/remuxTypes"
 import { videoReorderFrames } from "@filen/shared/videos"
 import { fmp4Samples } from "@/tests/support/fmp4"
-
-const { RemuxEngine } = await import("@/workers/remux/engine")
+import { remux } from "@/tests/support/remux"
 
 // The legacy containers' B-frame streams remuxed to fragmented MP4: decode times lag presentation by the reorder
 // delay (the SPS's max_num_reorder_frames, in frames), so every sample is decoded no later than it is presented
@@ -40,50 +37,6 @@ async function sourceTimes(bytes: Buffer, format: (typeof FILES)[number][1]): Pr
 	}
 
 	return times
-}
-
-// The track of `kind` a start at `time` is remuxed to, every fragment of it (audio: the first track, copied).
-async function remux(bytes: Buffer, time: number, kind: "video" | "audio" = "video"): Promise<{ keyTime: number; bytes: Uint8Array }> {
-	const { port1, port2 } = new MessageChannel()
-	const params = {
-		port: port2,
-		size: bytes.length,
-		transcodeTargets: ["aac" as const],
-		maxFragmentBytes: { video: 8_000_000, audio: 8_000_000 }
-	}
-	const segments: Uint8Array[] = []
-	const ended = Promise.withResolvers<undefined>()
-
-	exposeRangePort(port1, (start, end) => Promise.resolve(new Uint8Array(bytes.subarray(start, end))), new AbortController())
-
-	const engine = new RemuxEngine(params, (event: RemuxEvent) => {
-		if (event.type === "segment" && event.kind === kind) {
-			segments.push(event.bytes)
-		} else if (event.type === "ended" && event.kind === kind) {
-			ended.resolve(undefined)
-		} else if (event.type === "error") {
-			ended.reject(new Error(event.message))
-		}
-	})
-
-	try {
-		await engine.open(params)
-
-		const { video } = await engine.seek({
-			generation: 1,
-			time,
-			horizon: Number.POSITIVE_INFINITY,
-			video: true,
-			audio: kind === "audio" ? { trackId: 1, mode: "copy", copyCodec: null } : null
-		})
-
-		await ended.promise
-
-		return { keyTime: video?.keyTime ?? Number.NaN, bytes: Buffer.concat(segments) }
-	} finally {
-		await engine.close()
-		port1.close()
-	}
 }
 
 describe("legacy B-frame streams remuxed to fragmented MP4", () => {

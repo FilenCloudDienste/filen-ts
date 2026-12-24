@@ -12,8 +12,8 @@ import type { ReadAt } from "./probeAvi"
 import { boundedFps, type MediaCodec, type ParsedContainer, type ProbeAudio, type ProbeVideo } from "./probeTypes"
 
 // FLV (FLV\x01): the onMetaData script tag's duration, size and keyframe index, and the first audio and video tags'
-// codec configuration (legacy and Enhanced RTMP), all from the head; the last tag's timestamp when onMetaData has no
-// duration.
+// codec configuration (legacy and Enhanced RTMP), all from the head; the last tag's timestamp, counted from the first
+// coded tag's, when onMetaData has no duration.
 
 const HEAD_BYTES = BLOCK_BYTES
 const TAG_HEADER_BYTES = 11
@@ -205,6 +205,30 @@ export function flvVideoTag(data: Uint8Array, width: number, height: number): Pr
 	}
 }
 
+// Whether a tag of type `type` holds coded pictures or sound: no script tag, sequence header, end of sequence, command
+// frame or empty tag, whose timestamp may be 0 wherever the stream starts.
+export function flvCodedTag(type: number, data: Uint8Array): boolean {
+	const flags = data[0] ?? 0
+
+	if (type === 8) {
+		// Enhanced RTMP (sound format 9): coded frames.
+		return data.length > 1 && (flags >> 4 === 9 ? (flags & 0x0f) === 1 : flags >> 4 !== 10 || data[1] === 1)
+	}
+
+	if (type !== 9 || data.length < 2) {
+		return false
+	}
+
+	// Enhanced RTMP: coded frames with a composition time, or without.
+	if ((flags & 0x80) !== 0) {
+		return (flags & 0x0f) === 1 || (flags & 0x0f) === 3
+	}
+
+	const avc = (flags & 0x0f) === 7 || (flags & 0x0f) === 12
+
+	return flags >> 4 !== 5 && (!avc || data[1] === 1)
+}
+
 export interface FlvMetaData {
 	duration: number | null
 	width: number | null
@@ -250,15 +274,31 @@ export function flvStreamsKnown(flags: number, tags: number, found: { video: boo
 	return (found.video || (waited && (flags & 0x01) === 0)) && (found.audio || (waited && (flags & 0x04) === 0))
 }
 
-// The duration is onMetaData's, else the last tag's timestamp. The index is "keyframes" when onMetaData lists
-// them (filepositions and times), else "none".
+// The timestamp in seconds of the first coded tag from `at` in `bytes`; null when they hold none.
+function firstCodedTime(bytes: Uint8Array, at: number): number | null {
+	while (at + TAG_HEADER_BYTES <= bytes.length) {
+		const end = at + TAG_HEADER_BYTES + uint24be(bytes, at + 1)
+
+		if (flvCodedTag((bytes[at] ?? 0) & 0x1f, bytes.subarray(at + TAG_HEADER_BYTES, end))) {
+			return tagMillis(bytes, at) / 1000
+		}
+
+		at = end + 4
+	}
+
+	return null
+}
+
+// The duration is onMetaData's, else the last tag's timestamp counted from the first coded tag's. The index is
+// "keyframes" when onMetaData lists them (filepositions and times), else "none".
 export async function walkFlv(source: BlockSource, result: ParsedContainer): Promise<void> {
 	const bytes = await readBytes(source, 0, Math.min(source.size, HEAD_BYTES))
 	const flags = bytes[4] ?? 0
 	let meta: FlvMetaData | null = null
 	let video: ProbeVideo | null = null
 	let audio: AudioFields | null = null
-	let at = uint32(bytes, 5) + 4
+	const dataStart = uint32(bytes, 5) + 4
+	let at = dataStart
 
 	result.index = "none"
 
@@ -311,9 +351,20 @@ export async function walkFlv(source: BlockSource, result: ParsedContainer): Pro
 
 	result.index = meta === null || meta.keyframes === null ? "none" : "keyframes"
 
-	const duration = meta?.duration ?? (await flvLastTagTime((start, length) => readBytes(source, start, length), source.size))
+	let duration = meta?.duration ?? null
 
-	result.durationSec = duration === null ? null : seconds(duration)
+	if (duration === null) {
+		const last = await flvLastTagTime((start, length) => readBytes(source, start, length), source.size)
+
+		duration = last === null ? null : last - (firstCodedTime(bytes, dataStart) ?? 0)
+	}
+
+	result.durationSec = duration === null || duration <= 0 ? null : seconds(duration)
+}
+
+// The timestamp of the tag at `at` in milliseconds: 24 bits and an extension byte above them.
+function tagMillis(bytes: Uint8Array, at: number): number {
+	return uint24be(bytes, at + 4) + (bytes[at + 7] ?? 0) * 0x1000000
 }
 
 // The timestamp in seconds of the tag whose header is `header`, when the PreviousTagSize `previous` led there: a known
@@ -326,7 +377,7 @@ export function flvTagTime(header: Uint8Array, previous: number): number | null 
 		return null
 	}
 
-	const millis = uint24be(header, 4) + (header[7] ?? 0) * 0x1000000
+	const millis = tagMillis(header, 0)
 
 	return millis > 0 ? millis / 1000 : null
 }
