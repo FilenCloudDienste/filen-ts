@@ -94,6 +94,9 @@ export class SyncedDotFilenFile<Doc> {
 	// The file was written by a newer app: it is read, never overwritten.
 	private readOnly = false
 	private readonly ownUuids = new Set<string>()
+	// Drive events heard while an upload is out, null otherwise: its own echo usually comes before its answer, which
+	// tells it from a save elsewhere.
+	private held: DriveSocketEvent[] | null = null
 	private reading: Promise<void> | null = null
 	private chain: Promise<void> = Promise.resolve()
 	private reloadTimer: ReturnType<typeof setTimeout> | undefined
@@ -206,9 +209,9 @@ export class SyncedDotFilenFile<Doc> {
 
 		const next = edit(this.doc)
 
-		if (next === this.doc) return Promise.resolve()
-
-		this.setDoc(next)
+		if (next !== this.doc) this.setDoc(next)
+		// Made before: nothing to do once the file holds it too, else (its upload failed, or is still out) it is tried again.
+		else if (edit(this.synced) === this.synced) return Promise.resolve()
 
 		return this.enqueue(async () => {
 			await this.flush()
@@ -321,8 +324,23 @@ export class SyncedDotFilenFile<Doc> {
 
 		const doc = this.doc
 		const parent = this.head?.parent ?? (await this.sdk.dir())
+
+		// Signed out while the directory was looked up.
+		if (generation !== this.generation) return
+
 		const bytes = new TextEncoder().encode(this.codec.serialize(doc))
-		const file = await this.sdk.upload(parent, bytes)
+		let file: SdkFile
+
+		this.held = []
+
+		try {
+			file = await this.sdk.upload(parent, bytes)
+		} catch (error) {
+			// The server may have stored it all the same: its echo then counts as a save elsewhere.
+			if (generation === this.generation) this.replayHeld()
+
+			throw error
+		}
 
 		if (generation !== this.generation) return
 
@@ -330,12 +348,29 @@ export class SyncedDotFilenFile<Doc> {
 		this.sdk.noteSystemFile(file.uuid)
 		this.head = { uuid: file.uuid, parent: file.parent }
 		this.synced = doc
+		this.replayHeld()
+	}
+
+	// Judges the events held during an upload against the head as it is now: the upload's own echo and the trash of the
+	// version it replaced say nothing new, any other still marks the file stale.
+	private replayHeld(): void {
+		const held = this.held ?? []
+
+		this.held = null
+
+		for (const event of held) this.handleDriveEvent(event)
 	}
 
 	// Another session saved the file (or it went away): read it again, now when someone listens.
 	handleDriveEvent(event: DriveSocketEvent): void {
 		// Before anyone asked for the file there is nothing to keep fresh.
 		if (!this.wanted) return
+
+		if (this.held !== null) {
+			this.held.push(event)
+
+			return
+		}
 
 		const inner = event.inner
 
@@ -345,7 +380,9 @@ export class SyncedDotFilenFile<Doc> {
 			case "fileMove":
 			case "fileArchiveRestored": {
 				const ours = inner.file.uuid === this.head?.uuid
-				const inDir = inner.file.parent === (this.head?.parent ?? this.sdk.knownDir())
+				const dir = this.head?.parent ?? this.sdk.knownDir()
+				// No directory known (none existed at the last look): a file of this name may be the first save elsewhere.
+				const inDir = dir === null || inner.file.parent === dir
 
 				if ((inDir && this.isFile(inner.file) && !this.ownUuids.has(inner.file.uuid)) || (ours && !inDir)) this.markStale()
 
@@ -362,12 +399,18 @@ export class SyncedDotFilenFile<Doc> {
 		}
 	}
 
-	// Events may have been missed (a socket gap, the directory forgotten), or a read failed while offline: read
-	// again soon, when someone listens.
-	markStale(): void {
+	// The socket dropped: a save elsewhere goes unheard until it is back, so the next use reads. Plans no read itself (one
+	// made now would miss a save later in the gap), and leaves one already planned.
+	expire(): void {
 		this.staleEpoch++
 		this.staleSince = performance.now()
 		this.stale = true
+	}
+
+	// Events may have been missed (a socket gap that ended, the directory forgotten): read again soon, when someone
+	// listens.
+	markStale(): void {
+		this.expire()
 
 		if (!this.wanted || this.listeners.size === 0) return
 
@@ -386,6 +429,7 @@ export class SyncedDotFilenFile<Doc> {
 		this.head = null
 		this.synced = this.codec.empty()
 		this.ownUuids.clear()
+		this.held = null
 		this.reading = null
 		this.chain = Promise.resolve()
 		this.setDoc(this.codec.empty())

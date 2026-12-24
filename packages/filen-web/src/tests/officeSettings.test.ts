@@ -20,15 +20,25 @@ const OFFICE = "00000000-0000-4000-8000-0000000000f2"
 // A drive whose `.filen/office` holds the settings file once uploaded (or `initial` from the start).
 const drive = vi.hoisted(() => ({
 	text: undefined as string | undefined,
+	// The directory as this session found or created it.
+	known: null as string | null,
 	uploads: [] as string[],
 	counter: 0,
 	lists: 0
 }))
 
 vi.mock("@/lib/dotFilen", () => ({
-	dotFilenSubdirUuid: () => (drive.text === undefined ? null : OFFICE),
-	findDotFilenSubdir: () => Promise.resolve(drive.text === undefined ? null : OFFICE),
-	getDotFilenSubdir: () => Promise.resolve(OFFICE),
+	dotFilenSubdirUuid: () => drive.known,
+	findDotFilenSubdir: () => {
+		drive.known = drive.text === undefined ? null : OFFICE
+
+		return Promise.resolve(drive.known)
+	},
+	getDotFilenSubdir: () => {
+		drive.known = OFFICE
+
+		return Promise.resolve(OFFICE)
+	},
 	noteDotFilenFile: () => undefined,
 	onDotFilenSubdirForgotten: () => () => undefined
 }))
@@ -79,6 +89,7 @@ describe("office settings", () => {
 	beforeEach(() => {
 		resetOfficeSettings()
 		drive.text = undefined
+		drive.known = null
 		drive.uploads = []
 		drive.counter = 0
 	})

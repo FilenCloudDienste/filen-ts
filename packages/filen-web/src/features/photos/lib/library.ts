@@ -24,9 +24,7 @@ import {
 import { sdkApi } from "@/lib/sdk/client"
 import { runOp } from "@/lib/actions/outcome"
 import { log } from "@/lib/log"
-import { registerSocketHandler } from "@/lib/sdk/socket"
-import { onDotFilenSubdirForgotten } from "@/lib/dotFilen"
-import { dotFilenDirectory } from "@/lib/dotFilenDirectory"
+import { dotFilenDirectory, registerSyncedFileSocketHandlers } from "@/lib/dotFilenDirectory"
 import { createListenerSet } from "@/lib/listenerSet"
 import { kvDelete, kvGetJson, kvSetJson } from "@/lib/storage/adapter"
 import { SYNCED_FILE_UPLOAD_DEADLINE_MS, SyncedDotFilenFile, type SyncedFileCodec } from "@/lib/syncedDotFilenFile"
@@ -363,24 +361,7 @@ export function removePhotosRoot(uuid: string): Promise<void> {
 
 // Called once by the authed shell's socket host.
 export function registerPhotosLibrarySocketHandlers(): () => void {
-	const unregister = [
-		registerSocketHandler("drive", event => {
-			photosLibrary.handleDriveEvent(event)
-		}),
-		registerSocketHandler("driveMalformed", () => {
-			photosLibrary.markStale()
-		}),
-		registerSocketHandler("reconnecting", () => {
-			photosLibrary.markStale()
-		}),
-		onDotFilenSubdirForgotten(PHOTOS_DIR_NAME, () => {
-			photosLibrary.markStale()
-		})
-	]
-
-	return () => {
-		for (const off of unregister) off()
-	}
+	return registerSyncedFileSocketHandlers(PHOTOS_DIR_NAME, photosLibrary)
 }
 
 // Sign-out: nothing of this account survives (kv itself is wiped by the logout).

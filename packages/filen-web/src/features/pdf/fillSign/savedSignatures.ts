@@ -19,8 +19,7 @@ import {
 import type { PdfSignatureRole, PdfVisualSignature } from "@filen/office/core/pdfedit/visualSignature"
 import { sdkApi } from "@/lib/sdk/client"
 import { runOp } from "@/lib/actions/outcome"
-import { registerSocketHandler } from "@/lib/sdk/socket"
-import { onDotFilenSubdirForgotten } from "@/lib/dotFilen"
+import { registerSyncedFileSocketHandlers } from "@/lib/dotFilenDirectory"
 import { OFFICE_DIR_NAME, officeDirectory } from "@/features/office/lib/officeDirectory"
 import { SYNCED_FILE_UPLOAD_DEADLINE_MS, SyncedDotFilenFile, type SyncedFileCodec, type SyncedFileSdk } from "@/lib/syncedDotFilenFile"
 import { base64ToBytes, bytesToBase64 } from "@/features/videos/lib/frames.logic"
@@ -154,6 +153,10 @@ export class SavedSignaturesStore {
 		this.file.markStale()
 	}
 
+	expire(): void {
+		this.file.expire()
+	}
+
 	reset(): void {
 		this.file.reset()
 	}
@@ -194,22 +197,5 @@ export function resetSavedSignatures(): void {
 
 // Called once by the authed shell's socket host.
 export function registerSavedSignaturesSocketHandlers(): () => void {
-	const unregister = [
-		registerSocketHandler("drive", event => {
-			savedSignatures.handleDriveEvent(event)
-		}),
-		registerSocketHandler("driveMalformed", () => {
-			savedSignatures.markStale()
-		}),
-		registerSocketHandler("reconnecting", () => {
-			savedSignatures.markStale()
-		}),
-		onDotFilenSubdirForgotten(OFFICE_DIR_NAME, () => {
-			savedSignatures.markStale()
-		})
-	]
-
-	return () => {
-		for (const off of unregister) off()
-	}
+	return registerSyncedFileSocketHandlers(OFFICE_DIR_NAME, savedSignatures)
 }

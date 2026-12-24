@@ -29,6 +29,8 @@ type DriveEvent = Extract<SocketEvent, { type: "drive" }>
 // A drive with `.filen/office` (once created) holding the dictionary file's versions.
 function fakeDrive(initial?: string) {
 	let dir: string | null = initial === undefined ? null : OFFICE
+	// What this session found or created, as dotFilen remembers it.
+	let known: string | null = null
 	let head: { file: File; text: string } | undefined
 	let counter = 0
 	const uploads: string[] = []
@@ -52,15 +54,17 @@ function fakeDrive(initial?: string) {
 		dir: vi.fn(() => {
 			requests.push("dir")
 			dir = OFFICE
+			known = OFFICE
 
 			return Promise.resolve(OFFICE)
 		}),
 		findDir: vi.fn(() => {
 			requests.push("find")
+			known = dir
 
 			return Promise.resolve(dir)
 		}),
-		knownDir: () => dir,
+		knownDir: () => known,
 		noteSystemFile: vi.fn(),
 		listDirectory: vi.fn(() => {
 			requests.push("list")

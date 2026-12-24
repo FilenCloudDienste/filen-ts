@@ -27,6 +27,8 @@ const OFFICE = "00000000-0000-4000-8000-0000000000f3"
 // `.filen/office` holding the saved-signatures file's versions.
 function fakeDrive(initial?: string) {
 	let dir: string | null = initial === undefined ? null : OFFICE
+	// What this session found or created, as dotFilen remembers it.
+	let known: string | null = null
 	let head: { file: File; text: string } | undefined
 	let counter = 0
 	const uploads: string[] = []
@@ -52,11 +54,16 @@ function fakeDrive(initial?: string) {
 		sdk: {
 			dir: () => {
 				dir = OFFICE
+				known = OFFICE
 
 				return Promise.resolve(OFFICE)
 			},
-			findDir: () => Promise.resolve(dir),
-			knownDir: () => dir,
+			findDir: () => {
+				known = dir
+
+				return Promise.resolve(dir)
+			},
+			knownDir: () => known,
 			noteSystemFile: () => undefined,
 			listDirectory: () => Promise.resolve(head === undefined ? [] : [head.file]),
 			download: (file: File) => Promise.resolve(new TextEncoder().encode(head?.file.uuid === file.uuid ? head.text : "{}")),

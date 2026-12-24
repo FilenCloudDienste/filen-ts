@@ -16,6 +16,8 @@ const PHOTOS_DIR = "00000000-0000-4000-8000-0000000000f3"
 // A drive whose `.filen/photos` holds the library file once uploaded (or `text` from the start), and kv.
 const drive = vi.hoisted(() => ({
 	text: undefined as string | undefined,
+	// The directory as this session found or created it.
+	known: null as string | null,
 	uploads: [] as string[],
 	counter: 0,
 	offline: false,
@@ -35,10 +37,21 @@ vi.mock("@/queries/persist", async importOriginal => ({
 }))
 
 vi.mock("@/lib/dotFilen", () => ({
-	dotFilenSubdirUuid: () => (drive.text === undefined ? null : PHOTOS_DIR),
-	findDotFilenSubdir: () =>
-		drive.offline ? Promise.reject(new Error("offline")) : Promise.resolve(drive.text === undefined ? null : PHOTOS_DIR),
-	getDotFilenSubdir: () => Promise.resolve(PHOTOS_DIR),
+	dotFilenSubdirUuid: () => drive.known,
+	findDotFilenSubdir: () => {
+		if (drive.offline) {
+			return Promise.reject(new Error("offline"))
+		}
+
+		drive.known = drive.text === undefined ? null : PHOTOS_DIR
+
+		return Promise.resolve(drive.known)
+	},
+	getDotFilenSubdir: () => {
+		drive.known = PHOTOS_DIR
+
+		return Promise.resolve(PHOTOS_DIR)
+	},
 	noteDotFilenFile: () => undefined,
 	onDotFilenSubdirForgotten: () => () => undefined
 }))
@@ -113,6 +126,7 @@ describe("photos library", () => {
 	beforeEach(() => {
 		resetPhotosLibrary()
 		drive.text = undefined
+		drive.known = null
 		drive.uploads = []
 		drive.counter = 0
 		drive.offline = false
@@ -231,6 +245,22 @@ describe("photos library", () => {
 		await removePhotosRoot("other")
 
 		expect(uploadedRoots()).toEqual(["outer"])
+	})
+
+	it("removing a directory again after its upload failed stores the removal", async () => {
+		drive.text = remoteDoc(["a", "b"])
+		drive.counter = 1
+		drive.failUpload = true
+		await expect(removePhotosRoot("a")).rejects.toThrow("upload failed")
+		await expect(removePhotosRoot("a")).rejects.toThrow("upload failed")
+
+		drive.failUpload = false
+		await removePhotosRoot("a")
+		expect(uploadedRoots()).toEqual(["b"])
+
+		// Stored: a further one uploads nothing.
+		await removePhotosRoot("a")
+		expect(drive.uploads).toHaveLength(1)
 	})
 
 	it("a removal here and an add on another device both land, and the removed root stays removed", async () => {
