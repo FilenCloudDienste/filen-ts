@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs"
+import { join } from "node:path"
 import { unzipSync, zipSync } from "fflate"
 import { describe, expect, it } from "vitest"
 import { blankDocx } from "../core/templates/docx"
@@ -7,6 +9,7 @@ import { blankPptx } from "../core/templates/pptx"
 import { blankXlsx } from "../core/templates/xlsx"
 import { retypePackage } from "../core/templates/retype"
 import { openDocxPackage } from "../core/docx/package"
+import { unlockOdfPackage } from "../core/odf/crypto"
 import { bytesSource } from "../core/opc/index"
 import { decodeUtf8, encodeUtf8 } from "../core/xml/index"
 
@@ -41,6 +44,12 @@ function firstEntry(bytes: Uint8Array): { name: string; method: number; extra: n
 
 function withPart(bytes: Uint8Array, name: string, content: string): Uint8Array {
 	return zipSync({ ...parts(bytes), [name]: encodeUtf8(content) })
+}
+
+// LibreOffice 25.8 files under the password "filen": "aes-gcm" is the whole package as one stream, "aes-cbc" each
+// stream encrypted on its own.
+function encryptedOdt(name: "aes-gcm" | "aes-cbc"): Uint8Array {
+	return new Uint8Array(readFileSync(join(import.meta.dirname, "fixtures", "odt", `encrypted-${name}.odt`)))
 }
 
 describe("retypePackage, Office Open XML", () => {
@@ -276,6 +285,43 @@ describe("retypePackage, OpenDocument", () => {
 		expect(text(bytes, "META-INF/manifest.xml")).not.toContain("macrosignatures")
 		expect(text(bytes, "META-INF/manifest.xml")).toContain('manifest:media-type="application/vnd.oasis.opendocument.text"')
 		expect(text(bytes, "content.xml")).toBe(text(source, "content.xml"))
+	})
+
+	it("refuses a package encrypted as a whole: the type inside it cannot change without the password", async () => {
+		const sealed = encryptedOdt("aes-gcm")
+
+		expect(await retypePackage(sealed, "template")).toBeUndefined()
+		expect(await retypePackage(sealed, "document")).toEqual({ bytes: sealed, extension: "odt", unchanged: true })
+	})
+
+	it("retypes a package whose streams are encrypted one by one, and the password still opens it", async () => {
+		const template = await retypePackage(encryptedOdt("aes-cbc"), "template")
+
+		expect(template?.extension).toBe("ott")
+
+		const unlocked = await unlockOdfPackage(bytesSource(template?.bytes ?? new Uint8Array()), "filen")
+
+		if (!unlocked.ok) throw new Error(unlocked.message)
+
+		expect(text(unlocked.bytes, "mimetype")).toBe("application/vnd.oasis.opendocument.text-template")
+		expect(text(unlocked.bytes, "META-INF/manifest.xml")).toContain(
+			'manifest:media-type="application/vnd.oasis.opendocument.text-template"'
+		)
+	})
+
+	it("retypes a plain package that has a file named like the encrypted stream", async () => {
+		const document = await blankOdt({ locale: "en-US" })
+		const manifest = text(document, "META-INF/manifest.xml").replace(
+			"</manifest:manifest>",
+			'<manifest:file-entry manifest:full-path="encrypted-package" manifest:media-type=""/></manifest:manifest>'
+		)
+		const named = zipSync({
+			...parts(document),
+			"META-INF/manifest.xml": encodeUtf8(manifest),
+			"encrypted-package": encodeUtf8("a")
+		})
+
+		expect((await retypePackage(named, "template"))?.extension).toBe("ott")
 	})
 
 	it("retypes spreadsheets too", async () => {

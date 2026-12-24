@@ -44,6 +44,8 @@ export interface OdfManifest {
 }
 
 export const MANIFEST_PATH = "META-INF/manifest.xml"
+// The one stream of a package encrypted as a whole (LibreOffice's ODF 1.4 Extended).
+export const ENCRYPTED_PACKAGE = "encrypted-package"
 
 function intAttribute(value: string | undefined): number | undefined {
 	if (value === undefined || !/^\d+$/.test(value)) return undefined

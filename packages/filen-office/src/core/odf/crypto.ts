@@ -16,7 +16,7 @@ import { METHOD_DEFLATE, readEntryLayout } from "../opc/zipReader"
 import type { DeflatedChunks, DeflatedPiece } from "../opc/zipWriter"
 import { decodeBase64, encodeBase64, encodeUtf8, escapeAttribute } from "../xml/index"
 import { blowfishCfbDecrypt } from "./blowfish"
-import { MANIFEST_PATH, parseManifest, type OdfArgon2Costs, type OdfManifest, type OdfManifestEntry } from "./manifest"
+import { ENCRYPTED_PACKAGE, MANIFEST_PATH, parseManifest, type OdfArgon2Costs, type OdfManifest, type OdfManifestEntry } from "./manifest"
 import { AES_CBC, AES_GCM, ARGON2ID, BLOWFISH, PBKDF2 } from "./encryption"
 import { OdfNs } from "./namespaces"
 
@@ -77,7 +77,6 @@ export interface OdfSealing {
 	seal(plain: Uint8Array, options?: OdfSealOptions): Promise<Uint8Array>
 }
 
-const ENCRYPTED_PACKAGE = "encrypted-package"
 const SHA256_START = "http://www.w3.org/2000/09/xmldsig#sha256"
 const SHA256_CHECKSUM = "urn:oasis:names:tc:opendocument:xmlns:manifest:1.0#sha256-1k"
 const AES256_CBC = "http://www.w3.org/2001/04/xmlenc#aes256-cbc"

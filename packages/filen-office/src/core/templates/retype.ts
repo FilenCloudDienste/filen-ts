@@ -16,9 +16,9 @@ import {
 	type ZipEntry,
 	type ZipPlanItem
 } from "../opc/index"
-import { MANIFEST_PATH } from "../odf/manifest"
+import { ENCRYPTED_PACKAGE, MANIFEST_PATH } from "../odf/manifest"
 import { canonicalAttributes, elementName } from "../odf/tree"
-import { Namespaces, XmlEditor, decodeUtf8, encodeUtf8, parseXml } from "../xml/index"
+import { Namespaces, XmlEditor, decodeUtf8, encodeUtf8, parseXml, type XmlDocument } from "../xml/index"
 
 // A document made from a template, or a template saved from a document: the same package with only the type that
 // says which it is changed. Office Open XML: the main part's content type (ECMA-376 Part 1 §11.3.10, §12.3, §13.3;
@@ -121,7 +121,8 @@ export interface RetypedPackage {
 }
 
 // `bytes` as a document or as a template; undefined when it is not an Office Open XML or OpenDocument package whose
-// type has a document and a template form (an encrypted Office file, a .doc, a damaged zip).
+// type has a document and a template form (an encrypted Office file, a .doc, a damaged zip), or an OpenDocument package
+// encrypted as a whole that has the other role.
 export async function retypePackage(bytes: Uint8Array, role: PackageRole): Promise<RetypedPackage | undefined> {
 	let archive: ZipArchive
 
@@ -285,6 +286,13 @@ function withoutSignatureOrigin(relsBytes: Uint8Array): Uint8Array {
 	return editor.serialize()
 }
 
+function hasEncryptionData(document: XmlDocument, namespaces: Namespaces, fileEntry: number): boolean {
+	for (let node = document.firstChildElement(fileEntry); node >= 0; node = document.nextSiblingElement(node))
+		if (elementName(document, namespaces, node) === "manifest:encryption-data") return true
+
+	return false
+}
+
 async function retypeOdf(bytes: Uint8Array, archive: ZipArchive, role: PackageRole): Promise<RetypedPackage | undefined> {
 	const manifestEntry = archive.get(MANIFEST_PATH)
 
@@ -306,6 +314,8 @@ async function retypeOdf(bytes: Uint8Array, archive: ZipArchive, role: PackageRo
 	let rootEntry = -1
 	let mediaTypeName: string | undefined
 	let rootType: string | undefined
+	// The whole package is one encrypted stream (ENCRYPTED_PACKAGE).
+	let sealed = false
 	const signatureEntries: number[] = []
 
 	for (let node = document.firstChildElement(root); node >= 0; node = document.nextSiblingElement(node)) {
@@ -315,6 +325,7 @@ async function retypeOdf(bytes: Uint8Array, archive: ZipArchive, role: PackageRo
 		const fullPath = attributes.get("manifest:full-path")
 
 		if (fullPath !== undefined && ODF_SIGNATURES.has(fullPath)) signatureEntries.push(node)
+		if (fullPath === ENCRYPTED_PACKAGE) sealed ||= hasEncryptionData(document, namespaces, node)
 		if (fullPath !== "/" || rootEntry >= 0) continue
 
 		rootEntry = node
@@ -338,6 +349,10 @@ async function retypeOdf(bytes: Uint8Array, archive: ZipArchive, role: PackageRo
 	if (found.role === role && (rootType === undefined || lookup(ODF_TYPES, rootType)?.role === role)) {
 		return { bytes, extension: target.extension, unchanged: true }
 	}
+
+	// The document's own mimetype and manifest are inside the encrypted stream. LibreOffice opens no package whose
+	// outer type differs from the inner one.
+	if (sealed) return undefined
 
 	const editor = new XmlEditor(document)
 
