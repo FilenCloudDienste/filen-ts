@@ -189,9 +189,10 @@ export function installTextureShim(
 			return Promise.reject(new TextureSkippedError("ktx2"))
 		}
 
-		// A transcode that fails gives its pixels back.
+		// A transcode that fails gives its pixels back and is a skipped texture.
 		return transcode.call(this, buffer, config).catch((error: unknown) => {
 			options.budget.pixels += pixels
+			options.onSkipped("ktx2")
 
 			throw error
 		})

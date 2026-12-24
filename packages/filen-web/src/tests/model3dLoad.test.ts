@@ -15,7 +15,8 @@ import { ModelRefusedError, REFERENCE_BASE, loadModel, modelInfo, mtlLibraries, 
 import { MODEL_MAX_TRIANGLES } from "@/features/preview/lib/model3d/preflight.logic"
 
 // The worker's loading path without a GPU: each format parsed as the 3D worker parses it (its globals, the ImageLoader
-// shim answering texture reads), and its figures counted. Draco and KTX2 need decoder workers and are left to the e2e.
+// shim answering texture reads), and its figures counted. Draco needs its decoder worker and is left to the
+// e2e; KTX2's transcoder runs in threeAssets.test.ts.
 
 vi.mock("virtual:three-assets", () => ({
 	THREE_ASSETS: { base: "/assets/three/", draco: "/assets/three/draco/gltf/", basis: "/assets/three/basis/" }
@@ -524,7 +525,7 @@ describe("bounded loaders", () => {
 		expect(modelInfo(loaded.root)).toMatchObject({ triangles: 1 })
 	})
 
-	it("gives a KTX2's pixels back when its transcode fails", async () => {
+	it("gives a KTX2's pixels back and counts it as skipped when its transcode fails", async () => {
 		const header = new Uint8Array(80)
 
 		header.set([0xab, 0x4b, 0x54, 0x58, 0x20, 0x32, 0x30, 0xbb, 0x0d, 0x0a, 0x1a, 0x0a])
@@ -539,7 +540,7 @@ describe("bounded loaders", () => {
 		// No transcoder in a test: the transcode fails after the reserve. A skip (unreadable header, no room) would
 		// leave the budget unchanged without ever reserving.
 		await expect(loader._createTexture(header.buffer)).rejects.not.toMatchObject({ name: "TextureSkipped" })
-		expect(skipped).not.toContain("ktx2")
+		expect(skipped).toEqual(["ktx2"])
 		expect(budget.pixels).toBe(1_000_000)
 	})
 

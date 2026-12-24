@@ -456,7 +456,7 @@ function threeDecoderNotices(installedNpm: InstalledNpmPackage[]): Collected[] {
 				copyright: ["Copyright (C) 2019-2021 Binomial LLC"],
 				repository: "https://github.com/BinomialLLC/basis_universal",
 				terms: [
-					`The Basis Universal transcoder (basis_transcoder.wasm and basis_transcoder.js, examples/jsm/libs/basis of ${THREE_PACKAGE} ${pkg.version}), served unmodified to the 3D viewer.`,
+					`The Basis Universal transcoder (basis_transcoder.wasm and basis_transcoder.js, examples/jsm/libs/basis of ${THREE_PACKAGE} ${pkg.version}), served to the 3D viewer; the script is modified to run without code built from strings (vite/three-assets-plugin.ts).`,
 					apache
 				]
 			},
