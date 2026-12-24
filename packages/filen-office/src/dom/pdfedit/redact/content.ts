@@ -59,11 +59,11 @@ export function setPageContent(document: Mupdf.PDFDocument, page: Mupdf.PDFObjec
 	page.put("Contents", document.addStream(bytes, {}))
 }
 
-function numbers(operands: readonly PdfOperand[]): number[] {
+export function numbers(operands: readonly PdfOperand[]): number[] {
 	return operands.map(operand => (operand.kind === "number" ? operand.value : Number.NaN))
 }
 
-function matrixOf(object: Mupdf.PDFObject): PdfMatrix {
+export function matrixOf(object: Mupdf.PDFObject): PdfMatrix {
 	if (!object.isArray() || object.length !== 6) return IDENTITY
 
 	const values = [0, 1, 2, 3, 4, 5].map(index => object.get(index).asNumber())
@@ -71,7 +71,7 @@ function matrixOf(object: Mupdf.PDFObject): PdfMatrix {
 	return [values[0] ?? 1, values[1] ?? 0, values[2] ?? 0, values[3] ?? 1, values[4] ?? 0, values[5] ?? 0]
 }
 
-function rectOf(object: Mupdf.PDFObject): RedactRect | null {
+export function rectOf(object: Mupdf.PDFObject): RedactRect | null {
 	if (!object.isArray() || object.length !== 4) return null
 
 	const [a = 0, b = 0, c = 0, d = 0] = [0, 1, 2, 3].map(index => object.get(index).asNumber())
@@ -91,7 +91,7 @@ export function copyDict(document: Mupdf.PDFDocument, source: Mupdf.PDFObject, w
 }
 
 // A form XObject with new content: a fresh object, so other users of the original keep it unchanged.
-function cloneForm(
+export function cloneForm(
 	document: Mupdf.PDFDocument,
 	form: Mupdf.PDFObject,
 	bytes: Uint8Array,
@@ -104,23 +104,39 @@ function cloneForm(
 	return document.addStream(bytes, dict)
 }
 
-// Resources with some XObject names pointing elsewhere; a copy, since resources are often shared.
-function withXObjects(
+// Resources with some names of a map pointing elsewhere; a copy, since resources are often shared.
+export function withEntries(
 	document: Mupdf.PDFDocument,
 	resources: Mupdf.PDFObject,
-	replaced: ReadonlyMap<string, Mupdf.PDFObject>
+	map: string,
+	entries: ReadonlyMap<string, Mupdf.PDFObject>
 ): Mupdf.PDFObject {
 	const copy = copyDict(document, resources)
-	const xobjects = copyDict(document, resources.get("XObject"))
+	const listed = copyDict(document, resources.get(map))
 
-	for (const [name, form] of replaced) xobjects.put(name, form)
+	for (const [name, entry] of entries) listed.put(name, entry)
 
-	copy.put("XObject", xobjects)
+	copy.put(map, listed)
 
 	return copy
 }
 
-interface ShadingResult {
+// Lines of a content stream, joined.
+export function joinLines(parts: readonly Uint8Array[]): Uint8Array {
+	const out = new Uint8Array(parts.reduce((sum, part) => sum + part.length + 1, 0))
+	let offset = 0
+
+	for (const part of parts) {
+		out.set(part, offset)
+		out[offset + part.length] = 10
+		offset += part.length + 1
+	}
+
+	return out
+}
+
+// A stream rewritten for a redaction.
+export interface RewrittenContent {
 	// New content, or null when nothing changed.
 	readonly bytes: Uint8Array | null
 	// New resources (forms replaced), or null when unchanged.
@@ -138,7 +154,7 @@ function removeShadingsIn(
 	startClip: RedactRect | null,
 	areas: readonly RedactRect[],
 	depth: number
-): ShadingResult {
+): RewrittenContent {
 	const operations = parseContent(bytes)
 	const edits: ContentEdit[] = []
 	const replaced = new Map<string, Mupdf.PDFObject>()
@@ -213,7 +229,30 @@ function removeShadingsIn(
 
 	return {
 		bytes: edits.length === 0 ? null : spliceContent(bytes, edits),
-		resources: replaced.size === 0 ? null : withXObjects(document, resources, replaced)
+		resources: replaced.size === 0 ? null : withEntries(document, resources, "XObject", replaced)
+	}
+}
+
+// `scratch`: given the page's content where that is to last no longer than until MuPDF redacts it.
+export function setPage(
+	document: Mupdf.PDFDocument,
+	page: Mupdf.PDFObject,
+	{ bytes, resources }: RewrittenContent,
+	scratch?: Mupdf.PDFObject[]
+): void {
+	if (bytes !== null) {
+		setPageContent(document, page, bytes)
+		scratch?.push(page.get("Contents"))
+	}
+	if (resources !== null) page.put("Resources", resources)
+}
+
+// Empties and deletes the content and forms made for MuPDF to redact, once it has: it redacts copies, and these hold what
+// it took out of them.
+export function discardScratch(document: Mupdf.PDFDocument, scratch: readonly Mupdf.PDFObject[]): void {
+	for (const stream of scratch) {
+		stream.writeStream(new Uint8Array(0))
+		document.deleteObject(stream)
 	}
 }
 
@@ -228,8 +267,7 @@ export function removeShadings(document: Mupdf.PDFDocument, page: Mupdf.PDFPage,
 
 	const result = removeShadingsIn(document, pageContent(object), resources, page.getTransform(), null, areas, 0)
 
-	if (result.bytes !== null) setPageContent(document, object, result.bytes)
-	if (result.resources !== null) object.put("Resources", result.resources)
+	setPage(document, object, result)
 
 	return result.bytes !== null || result.resources !== null
 }
@@ -282,7 +320,8 @@ function drawSignature(resources: Mupdf.PDFObject, operation: PdfOperation, dept
 	const { operator, operands } = operation
 
 	if (TEXT_SHOW.has(operator)) {
-		let out = "T"
+		// The codes alone: how they are split into strings draws nothing.
+		let out = ""
 
 		for (const operand of operands) {
 			if (operand.kind === "string") out += hexOf(operand.bytes)
@@ -300,7 +339,7 @@ function drawSignature(resources: Mupdf.PDFObject, operation: PdfOperation, dept
 	const xobject = resources.get("XObject", name)
 
 	if (!xobject.isStream()) return "X"
-	if (xobject.get("Subtype").asName() !== "Form") return `I${String(xobject.asIndirect())}`
+	if (xobject.get("Subtype").asName() !== "Form") return `I${String(xobject.asIndirect())};`
 
 	const number = xobject.asIndirect()
 

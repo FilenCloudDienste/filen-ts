@@ -25,6 +25,7 @@ import { forgetBorrowed } from "../borrowed"
 import type { MupdfModule } from "../protocol"
 import { removeAlternates } from "./content"
 import { pageText } from "./find"
+import { showSoftMasks } from "./softMasks"
 import { childDictRole, indirectDictRoles, type PdfDictRole } from "./sanitize"
 import { isUserNameValue, TEXT_ALTERNATIVES, userNames } from "./structure"
 import {
@@ -50,7 +51,8 @@ import {
 //   names, keys and strings, and the operators, numbers and glyph codes of drawing streams are not searched:
 //   termText.ts);
 // - no word the marks covered in a text alternative of the structure tree, which would still spell it out;
-// - no glyph (filled, stroked, clipping or invisible; in forms, patterns and annotation appearances) inside a mark;
+// - no glyph (filled, stroked, clipping or invisible; in forms, patterns, annotation appearances and the soft masks
+//   graphics states set, whether anything is painted with them or not) inside a mark;
 // - every pixel of every image drawn over a mark is the redaction fill (white, opaque; unpainted for stencils);
 // - under area and page marks, no drawing or shading that touches the mark.
 
@@ -540,7 +542,8 @@ function runChecks(mupdf: MupdfModule, page: Mupdf.PDFPage, check: PageCheck, wi
 	const tiles: Tile[] = []
 	const clips: (RedactRect | null)[] = []
 	let maskArea: RedactRect | null = null
-	const zeroStroke = new mupdf.StrokeState({ lineCap: "Butt", lineJoin: "Miter", lineWidth: 0, miterLimit: 10 })
+	// For the bounds of what is filled or clipped to: MuPDF takes a width of 0 for one of 1.
+	const zeroStroke = new mupdf.StrokeState({ lineCap: "Butt", lineJoin: "Miter", lineWidth: 0.000001, miterLimit: 10 })
 	const pushClip = (box: RedactRect | null): void => {
 		const top = clips.at(-1) ?? null
 
@@ -722,6 +725,8 @@ export function verifyRedactedPdf(mupdf: MupdfModule, document: Mupdf.PDFDocumen
 
 	showAllLayers(document)
 
+	const shown = new Set<number>()
+
 	for (let index = 0; index < pageCount && !failed(); index++) {
 		const regions = manifest.regions.filter(region => region.page === index)
 
@@ -730,6 +735,8 @@ export function verifyRedactedPdf(mupdf: MupdfModule, document: Mupdf.PDFDocumen
 		let page: Mupdf.PDFPage
 
 		try {
+			if (regions.length > 0) showSoftMasks(document, document.findPage(index), shown)
+
 			page = document.loadPage(index)
 
 			for (const annotation of [...page.getAnnotations(), ...page.getWidgets()]) {

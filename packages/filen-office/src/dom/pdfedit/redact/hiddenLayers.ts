@@ -11,7 +11,17 @@ import {
 	type PdfOperand,
 	type PdfOperation
 } from "../../../core/pdfedit/contentStream"
-import { appearanceStreams, MAX_FORM_DEPTH, pageContent, PATH_BUILD, PATH_PAINT, setPageContent, streamBytes, TEXT_SHOW } from "./content"
+import {
+	appearanceStreams,
+	joinLines,
+	MAX_FORM_DEPTH,
+	pageContent,
+	PATH_BUILD,
+	PATH_PAINT,
+	setPageContent,
+	streamBytes,
+	TEXT_SHOW
+} from "./content"
 import { paintedPatterns } from "./redactedForms"
 import { emptyRemoved } from "./removed"
 import { stripObjectStructText, stripPageStructText, TEXT_ALTERNATIVES } from "./structure"
@@ -229,19 +239,6 @@ interface HiddenShow {
 }
 
 const NOTHING = new Uint8Array(0)
-
-function joinLines(parts: readonly Uint8Array[]): Uint8Array {
-	const out = new Uint8Array(parts.reduce((sum, part) => sum + part.length + 1, 0))
-	let offset = 0
-
-	for (const part of parts) {
-		out.set(part, offset)
-		out[offset + part.length] = 10
-		offset += part.length + 1
-	}
-
-	return out
-}
 
 // Whether a state or path operand is of a kind those operators take; a string never is.
 function isPlain(operand: PdfOperand): boolean {

@@ -1,6 +1,10 @@
 import type * as Mupdf from "mupdf"
+import { quadBounds } from "../../../core/pdfedit/redactVerify"
 import { graftOverlay } from "../overlay"
 import type { MupdfModule } from "../protocol"
+import { discardScratch } from "../redact/content"
+import { startFormsInitial } from "../redact/inheritedState"
+import { splitGlyphs } from "../redact/singleGlyphs"
 import { allChars, charKey, readStext, type PdfQuad, type StextChar } from "./stext"
 import type { TextEditChar, TextEditTarget } from "./target"
 
@@ -46,7 +50,7 @@ export function applyTextEdit(
 	const page = document.loadPage(pageIndex)
 
 	try {
-		if (!removeGlyphs(mupdf, page, target.chars)) return { status: "unsafe" }
+		if (!removeGlyphs(mupdf, document, page, target.chars)) return { status: "unsafe" }
 
 		if (overlay !== null) graftOverlay(mupdf, document, pageIndex, overlay)
 
@@ -69,14 +73,14 @@ export function previewTextEdit<T>(
 	const page = document.loadPage(pageIndex)
 
 	try {
-		return removeGlyphs(mupdf, page, target.chars) ? draw(page) : null
+		return removeGlyphs(mupdf, document, page, target.chars) ? draw(page) : null
 	} finally {
 		page.destroy()
 	}
 }
 
 // Steps 1-3; false when unsafe (the caller abandons the operation).
-function removeGlyphs(mupdf: MupdfModule, page: Mupdf.PDFPage, chars: readonly TextEditChar[]): boolean {
+function removeGlyphs(mupdf: MupdfModule, document: Mupdf.PDFDocument, page: Mupdf.PDFPage, chars: readonly TextEditChar[]): boolean {
 	const before = allChars(readStext(page))
 	const selected = locate(before, chars)
 
@@ -85,8 +89,14 @@ function removeGlyphs(mupdf: MupdfModule, page: Mupdf.PDFPage, chars: readonly T
 	const detached = detachRedactions(page)
 	const redact = page.createAnnotation("Redact")
 
-	redact.setQuadPoints(shrunkQuads(before, selected).map(quad => [...quad]))
+	const quads = shrunkQuads(before, selected)
+	const scratch: Mupdf.PDFObject[] = []
+
+	redact.setQuadPoints(quads.map(quad => [...quad]))
+	splitGlyphs(document, page, quads.map(quadBounds), scratch)
 	page.applyRedactions(false, mupdf.PDFPage.REDACT_IMAGE_NONE, mupdf.PDFPage.REDACT_LINE_ART_NONE, mupdf.PDFPage.REDACT_TEXT_REMOVE)
+	discardScratch(document, scratch)
+	startFormsInitial(page.getObject())
 
 	if (!removedExactly(before, selected, allChars(readStext(page)))) return false
 

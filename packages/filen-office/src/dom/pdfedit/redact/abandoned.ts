@@ -6,12 +6,15 @@ import { annotationStreams, drawnBy, emptyStream } from "./hiddenLayers"
 // page's, those of a form, an annotation or the document's form), it stays in the file with all it shows, though no page
 // may draw it any more. One nothing lists any more is not written.
 
-const LISTED: readonly string[] = ["XObject", "Pattern"]
+const LISTED: readonly string[] = ["XObject", "Pattern", "ExtGState"]
+
+// The number of what an entry of those brings in: of a graphics state, the group of its soft mask.
+const listedBy = (map: string, entry: Mupdf.PDFObject): number => (map === "ExtGState" ? entry.get("SMask", "G") : entry).asIndirect()
 
 // What brings objects into the file, by object number.
 interface Listing {
-	// The dictionaries that list each form, picture and pattern: a dictionary's own number, or for one written inline that of
-	// the object holding it, negated.
+	// The dictionaries that list each form, picture, pattern and soft mask group: a dictionary's own number, or for one
+	// written inline that of the object holding it, negated.
 	readonly lists: ReadonlyMap<number, ReadonlySet<number>>
 	// The objects that have each of those dictionaries.
 	readonly holders: ReadonlyMap<number, ReadonlySet<number>>
@@ -38,7 +41,7 @@ function readListing(document: Mupdf.PDFDocument): Listing {
 
 		for (const map of LISTED) {
 			resources.get(map).forEach(object => {
-				add(lists, object.asIndirect(), dict)
+				add(lists, listedBy(map, object), dict)
 			})
 		}
 	}

@@ -701,6 +701,198 @@ describe("replacing text", () => {
 		document.destroy()
 	})
 
+	// MuPDF moves what follows a removed glyph of a string it keeps a part of.
+	describe("leaves the rest of the line where it was", () => {
+		const ROOM = "Room 5 is a 55 free room"
+		const KERNED = "[(Ro) 12 (om 5 is) -20 ( a 5) 30.5 (5 fr) 8 (ee r) 15 (oom)] TJ"
+		const removed = (document: mupdf.PDFDocument, text: string): void => {
+			const before = pageChars(document, 0)
+			const at = before
+				.map(char => char.c)
+				.join("")
+				.indexOf(text)
+			const base = target(document, [before[0]?.x ?? 0, (before[0]?.y ?? 0) - 3])
+
+			expect(applyTextEdit(mupdf, document, 0, word(base, text), null)).toEqual({ status: "applied", pages: [0] })
+
+			const kept = before.filter((_, index) => index < at || index >= at + text.length)
+			const after = pageChars(document, 0)
+
+			expect(after.map(char => char.c)).toEqual(kept.map(char => char.c))
+			for (const [index, char] of after.entries()) {
+				expect(char.x).toBeCloseTo(kept[index]?.x ?? NaN, 2)
+				expect(char.y).toBeCloseTo(kept[index]?.y ?? NaN, 2)
+			}
+		}
+
+		it.each([
+			["a string", `(${ROOM}) Tj`],
+			["an array", `[(${ROOM})] TJ`],
+			["a kerned array", KERNED],
+			["scaled text", `80 Tz 0.5 Tc 3 Tw 2 Ts ${KERNED}`],
+			["a string on the next line", `14 TL (Above) Tj (${ROOM}) '`],
+			["a string that sets its spacing", `14 TL (Above) Tj 3 0.5 (${ROOM}) "`]
+		])("in %s", (_name, show) => {
+			for (const text of ["55", "free", "5", "s a", "Room", "room"]) {
+				const document = makeDocument({ pages: [{ content: `BT /F1 12 Tf 14 TL 72 722 Td ${show} ( end) Tj T* (Next) Tj ET` }] })
+				const above = show.includes("Above")
+				const chars = pageChars(document, 0)
+
+				if (above) {
+					const page = document.loadPage(0)
+					const hit = hitTestText(page, [80, LINE_Y + 11], { unit: "line" })
+
+					page.destroy()
+
+					if (hit.kind !== "target") throw new Error(hit.kind)
+
+					expect(applyTextEdit(mupdf, document, 0, word(hit.target, text), null).status).toBe("applied")
+
+					const at = `Above${ROOM}`.indexOf(text)
+
+					expect(pageChars(document, 0).map(char => [char.c, char.x.toFixed(1)])).toEqual(
+						chars.filter((_, index) => index < at || index >= at + text.length).map(char => [char.c, char.x.toFixed(1)])
+					)
+				} else removed(document, text)
+
+				document.destroy()
+			}
+		})
+
+		it("in a composite font, a form and a rotated page", () => {
+			const codes = arimoCodes(ROOM)
+
+			for (const text of ["55", "free", "5"]) {
+				for (const show of [`${codes} Tj`, `[${codes}] TJ`]) {
+					const document = makeDocument({ pages: [{ content: `BT /F5 12 Tf 72 722 Td ${show} ET`, rotate: 90 }] })
+					const [first] = pageChars(document, 0)
+					const page = document.loadPage(0)
+					const hit = hitTestText(page, [(first?.x ?? 0) + 3, (first?.y ?? 0) + 3], { unit: "line" })
+
+					page.destroy()
+
+					if (hit.kind !== "target") throw new Error(hit.kind)
+
+					expect(applyTextEdit(mupdf, document, 0, word(hit.target, text), null).status).toBe("applied")
+					document.destroy()
+				}
+
+				const document = makeDocument({ pages: [{ content: "/X Do 1 0 0 1 0 -100 cm /X Do" }] })
+				const resources = document.findPage(0).get("Resources")
+
+				resources.put("XObject", {
+					X: document.addStream(`BT /F1 12 Tf 2 22 Td [(${ROOM})] TJ ET`, {
+						Type: "XObject",
+						Subtype: "Form",
+						BBox: [0, 0, 300, 300],
+						Matrix: [1, 0, 0, 1, 70, 700],
+						Resources: { Font: resources.get("Font") }
+					})
+				})
+				removed(document, text)
+				document.destroy()
+			}
+		})
+
+		it.each([
+			["a scaled line far below", "ET BT 80 Tz /F1 12 Tf 72 300 Td [(Kerned) -250 (line) -250 (far)] TJ ET"],
+			["a form drawn after its spacing was reset", "1 Tc 0 -50 Td (HEADING) Tj 0 Tc ET /X Do"],
+			["a form drawn after its scale was reset", "60 Tz 0 -50 Td (Narrow) Tj 100 Tz ET /X Do"],
+			["a form drawn with its spacing", "2 Tc 0 -50 Td (Heading) Tj ET /X Do"]
+		])("and %s", (_name, rest) => {
+			const document = makeDocument({ pages: [{ content: `BT /F1 12 Tf 72 722 Td (${ROOM}) Tj ${rest}` }] })
+			const resources = document.findPage(0).get("Resources")
+
+			resources.put("XObject", {
+				X: document.addStream("BT /F1 12 Tf 72 300 Td (Figure) Tj [-300 (one)] TJ ET", {
+					Type: "XObject",
+					Subtype: "Form",
+					BBox: [0, 0, 612, 792],
+					Resources: { Font: resources.get("Font") }
+				})
+			})
+			removed(document, "free")
+			document.destroy()
+		})
+
+		it.each([
+			["a graphics state that is not there", "/Nope gs"],
+			["outlined text with the lines of a graphics state", "/G gs BT /F1 60 Tf 1 Tr 72 400 Td (Outline) Tj ET"],
+			["outlined text with the lines set", "4 w [6 4] 0 d BT /F1 60 Tf 1 Tr 72 400 Td (Outline) Tj ET"]
+		])("and %s", (_name, rest) => {
+			const document = makeDocument({ pages: [{ content: `BT /F1 12 Tf 72 722 Td (${ROOM}) Tj ET ${rest}` }] })
+			// The page below the line edited.
+			const below = (): Uint8Array => {
+				const page = document.loadPage(0)
+				const pixmap = page.toPixmap(mupdf.Matrix.identity, mupdf.ColorSpace.DeviceGray)
+				const pixels = pixmap.getPixels().slice(200 * pixmap.getStride())
+
+				pixmap.destroy()
+				page.destroy()
+
+				return new Uint8Array(pixels)
+			}
+
+			document
+				.findPage(0)
+				.get("Resources")
+				.put("ExtGState", { G: { LW: 4, D: [[6, 4], 0] } })
+
+			const before = below()
+
+			removed(document, "free")
+			expect(below()).toEqual(before)
+			document.destroy()
+		})
+
+		it("and as large as it was, edit after edit", () => {
+			const lines = [0.24, 0.48, 0.72].map(width => `${String(width)} w 72 100 m 500 200 l S`).join(" ")
+			const document = makeDocument({
+				pages: [{ content: `BT /F1 12 Tf 72 722 Td (${ROOM}) Tj ET /G gs BT /F1 60 Tf 2 Tr 0.3 w 72 400 Td (Bold) Tj ET ${lines}` }]
+			})
+			const resources = document.findPage(0).get("Resources")
+			const sets: number[] = []
+
+			resources.put("ExtGState", { G: { LW: 1 } })
+
+			for (const text of ["free", "55", "Room"]) {
+				removed(document, text)
+				sets.push(document.findPage(0).get("Contents").readStream().asString().split(" gs").length - 1)
+			}
+
+			expect(sets[0]).toBeGreaterThan(0)
+			expect(sets).toEqual(sets.map(() => sets[0]))
+			document.destroy()
+		})
+
+		it("comes back with an undo", () => {
+			const document = makeDocument({ pages: [{ content: `BT /F1 12 Tf 72 722 Td ${KERNED} ET` }] })
+
+			document.enableJournal()
+
+			const original = save(document)
+			const edit = word(target(document, [80, LINE_Y - 4]), "free")
+
+			inOperation(document, () => applyTextEdit(mupdf, document, 0, edit, null))
+			expect(pageString(document, 0)).toBe(ROOM.replace("free", ""))
+			document.undo()
+			expect(save(document)).toEqual(original)
+			document.redo()
+			expect(pageString(document, 0)).toBe(ROOM.replace("free", ""))
+			document.destroy()
+		})
+
+		it("rewrites only the lines it edits", () => {
+			const document = makeDocument({
+				pages: [{ content: `BT /F1 12 Tf 72 722 Td [(${ROOM})] TJ 0 -60 Td [(Below) 20 (this)] TJ ET` }]
+			})
+
+			applyTextEdit(mupdf, document, 0, word(target(document, [80, LINE_Y - 4]), "free"), null)
+			expect(document.findPage(0).get("Contents").readStream().asString()).toMatch(/\[\(Below\)[\d.]+\(this\)\]TJ/)
+			document.destroy()
+		})
+	})
+
 	it("removes a word though the glyphs after it come back a rounding step away", () => {
 		const lines = [
 			"The over Quarterly for team jumps while prepared finance fox dog being",

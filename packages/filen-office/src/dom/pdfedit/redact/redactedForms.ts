@@ -247,6 +247,19 @@ function rewriteForm(
 	form.put("Resources", own)
 }
 
+// Strips all text alternatives of a redacted form and the forms it draws. `outer`: the resources of what draws it.
+export function stripFormTexts(document: Mupdf.PDFDocument, object: Mupdf.PDFObject, outer: Mupdf.PDFObject, depth = 0): void {
+	if (depth >= MAX_FORM_DEPTH) return
+
+	const resources = resourcesOf({ object, form: true, resources: outer })
+	const content = parseContent(streamBytes(object))
+	const children = drawsOf(resources, content)
+
+	rewriteForm(document, object, resources, content, sectionsOf(resources, content))
+
+	for (const child of children) if (child.form) stripFormTexts(document, child.object, child.resources, depth + 1)
+}
+
 // Strips what the page's forms still spell out after a redaction, given the XObjects it drew before and the operations
 // of its content now. Returns what became of each of those, by object number.
 function stripRedactedForms(
@@ -274,18 +287,6 @@ function stripRedactedForms(
 	const lost = (drawn: DrawnObject): void => {
 		note(drawn, null, true, "all")
 		drawn.form?.draws.forEach(lost)
-	}
-	// A form with no counterpart before the redaction keeps no alternatives.
-	const stripAll = (draw: Draw, depth: number): void => {
-		if (depth >= MAX_FORM_DEPTH) return
-
-		const resources = resourcesOf(draw)
-		const content = parseContent(streamBytes(draw.object))
-		const children = drawsOf(resources, content)
-
-		rewriteForm(document, draw.object, resources, content, sectionsOf(resources, content))
-
-		for (const child of children) if (child.form) stripAll(child, depth + 1)
 	}
 	const compareForm = (from: DrawnObject, to: Draw, depth: number): void => {
 		// Nothing in it to strip or to follow.
@@ -331,7 +332,8 @@ function stripRedactedForms(
 		} else {
 			oldForms.forEach(lost)
 
-			for (const draw of forms) stripAll(draw, depth)
+			// Without a counterpart before the redaction.
+			for (const draw of forms) stripFormTexts(document, draw.object, draw.resources, depth)
 		}
 
 		// MuPDF drops the draw of an image a mark covers whole, and copies one it blanks a part of.

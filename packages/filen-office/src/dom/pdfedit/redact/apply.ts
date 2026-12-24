@@ -13,12 +13,15 @@ import { fieldOf } from "../fillSign/fields"
 import { removeXfa } from "../fillSign/forms"
 import { removeReference } from "../formDesign"
 import type { MupdfModule } from "../protocol"
-import { appearanceStreams, removeAlternates, removeShadings } from "./content"
+import { appearanceStreams, discardScratch, removeAlternates, removeShadings } from "./content"
 import { RedactionIndex } from "./documentIndex"
-import { pageText } from "./find"
+import { pageText, structuredText, type PageText } from "./find"
 import { isRedaction, markOf } from "./marks"
 import { dropUnusedPatterns, pageDrawing, stripRedrawn } from "./redactedForms"
 import { GONE, retagRedacted, retagUndrawn, termsNotSpelled } from "./redactedTags"
+import { startFormsInitial } from "./inheritedState"
+import { splitGlyphs } from "./singleGlyphs"
+import { drawSoftMasks, redactSoftMasks } from "./softMasks"
 import { stripObjectStructText, stripPageStructText } from "./structure"
 
 // Applying a page's redaction marks (one journal operation). Text marks remove the text under their quads, image
@@ -318,6 +321,27 @@ function appearancesOf(annotations: Iterable<Mupdf.PDFObject>): Map<number, Mupd
 	return streams
 }
 
+// The regions with text under them, or so close that a glyph may reach out of its quad into them. `text`: the page's, read
+// again with what a clip hides and tags spell otherwise where that has none for a region.
+function overText(page: Mupdf.PDFPage, regions: readonly RedactRect[], text: PageText): RedactRect[] {
+	const found = overQuads(regions, text)
+
+	return found.length === regions.length ? found : overQuads(regions, structuredText(page.toStructuredText("clip=no,ignore-actualtext")))
+}
+
+function overQuads(regions: readonly RedactRect[], { quads }: PageText): RedactRect[] {
+	const boxes = quads.flatMap(quad => {
+		if (quad === null) return []
+
+		const [x0, y0, x1, y1] = quadBounds(quad)
+		const margin = Math.max(x1 - x0, y1 - y0) / 2
+
+		return [[x0 - margin, y0 - margin, x1 + margin, y1 + margin] as const]
+	})
+
+	return regions.filter(region => boxes.some(box => rectsOverlap(region, box)))
+}
+
 // Applies the marks on `pageIndex`. Returns the redacted regions and the pages that changed (none when the page has
 // no marks). `shared`: the index of a redaction of many pages, which its owner has empty what was removed at the end.
 export function applyPageRedactions(
@@ -378,6 +402,14 @@ export function applyPageRedactions(
 	for (const other of others) index.originals.changed(document.findPage(other))
 
 	const { PDFPage } = mupdf
+	const scratch: Mupdf.PDFObject[] = []
+	const rects = regions.map(region => region.rect)
+	const areas = regions.filter(region => region.kind !== "text").map(region => region.rect)
+	const masks = drawSoftMasks(document, page, areas, scratch)
+	// The text of a mask and of a hidden layer is not in the page's.
+	const unread = masks.size > 0 || !document.getTrailer().get("Root", "OCProperties").isNull()
+
+	splitGlyphs(document, page, unread ? rects : overText(page, rects, text), scratch)
 
 	if (areaMarks.length > 0) {
 		// MuPDF applies every Redact annotation of a page with one method, so the text marks sit this pass out
@@ -393,11 +425,10 @@ export function applyPageRedactions(
 		page.applyRedactions(true, PDFPage.REDACT_IMAGE_PIXELS, PDFPage.REDACT_LINE_ART_REMOVE_IF_COVERED, PDFPage.REDACT_TEXT_REMOVE)
 	}
 
-	removeShadings(
-		document,
-		page,
-		regions.filter(region => region.kind !== "text").map(region => region.rect)
-	)
+	discardScratch(document, scratch)
+	removeShadings(document, page, areas)
+	redactSoftMasks(document, pageObject, masks)
+	startFormsInitial(pageObject)
 
 	const { mcids, redrawn } = stripRedrawn(document, pageObject, before)
 

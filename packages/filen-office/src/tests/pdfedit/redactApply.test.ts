@@ -17,6 +17,7 @@ import {
 	scrubTermsForRedaction,
 	verifyRedactedPdf
 } from "../../dom/pdfedit/redact"
+import { splitGlyphs } from "../../dom/pdfedit/redact/singleGlyphs"
 import { stripPageStructText } from "../../dom/pdfedit/redact/structure"
 import { applyAddText } from "../../dom/pdfedit/textEdit"
 import { nodeFontAssets } from "../sheetPdfFixtures"
@@ -73,6 +74,18 @@ function contents(bytes: Uint8Array): string {
 			// Not a deflated stream: its bytes are in `text`.
 		}
 	}
+
+	return out
+}
+
+// The first page, in gray, as wide as its box.
+function pixels(document: mupdf.PDFDocument): Uint8Array {
+	const loaded = document.loadPage(0)
+	const pixmap = loaded.toPixmap(mupdf.Matrix.identity, mupdf.ColorSpace.DeviceGray)
+	const out = new Uint8Array(pixmap.getPixels())
+
+	pixmap.destroy()
+	loaded.destroy()
 
 	return out
 }
@@ -1088,5 +1101,707 @@ describe("marks applied page after page", () => {
 		expect([value(), drawn(5)]).toEqual(["(SECRET)", true])
 		apply(document, 2)
 		expect([value(), drawn(5)]).toEqual(["null", false])
+	})
+})
+
+describe("the text beside a mark", () => {
+	const page = (content: string, resources = FONTS, objects: Readonly<Record<number, string>> = {}): mupdf.PDFDocument =>
+		open(
+			pdf({
+				1: "<< /Type /Catalog /Pages 2 0 R >>",
+				2: "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+				3: `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Resources << ${resources} >> /Contents 5 0 R >>`,
+				5: stream("", content),
+				...objects
+			})
+		)
+	const chars = (document: mupdf.PDFDocument): { readonly c: string; readonly x: number; readonly quad: readonly number[] }[] => {
+		const loaded = document.loadPage(0)
+		const text = loaded.toStructuredText("preserve-whitespace,inhibit-spaces")
+		const found: { c: string; x: number; quad: readonly number[] }[] = []
+
+		text.walk({ onChar: (c, origin, _font, _size, quad) => found.push({ c, x: origin[0], quad: [...quad] }) })
+		text.destroy()
+		loaded.destroy()
+
+		return found
+	}
+	// The box of a word, a little inside its glyphs.
+	const boxOf = (document: mupdf.PDFDocument, word: string): [number, number, number, number] => {
+		const all = chars(document)
+		const at = all
+			.map(char => char.c)
+			.join("")
+			.indexOf(word)
+		const [first, last] = [all[at]?.quad ?? [], all[at + word.length - 1]?.quad ?? []]
+
+		return [(first[0] ?? 0) + 0.6, (first[1] ?? 0) + 1, (last[2] ?? 0) - 0.6, (last[5] ?? 0) - 1]
+	}
+	const ROOM = "Room 5 is a 55 free room"
+	const KERNED = "[(Ro) 12 (om 5 is) -20 ( a 5) 30.5 (5 fr) 8 (ee r) 15 (oom)] TJ"
+	const hex = (text: string): string => [...text].map(char => char.charCodeAt(0).toString(16).padStart(4, "0")).join("")
+	const composite = (encoding: string): string =>
+		`/Font << /F << /Type /Font /Subtype /Type0 /BaseFont /Test /Encoding ${encoding} /ToUnicode 8 0 R /DescendantFonts [<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Test /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /DW 600 /FontDescriptor << /Type /FontDescriptor /FontName /Test /Flags 4 /FontBBox [0 -200 600 800] /ItalicAngle 0 /Ascent 800 /Descent -200 /CapHeight 700 /StemV 80 >> >>] >> >>`
+	const cmap = (body: string): string =>
+		stream(
+			"/Type /CMap /CMapName /Test /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >>",
+			`/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /Test def ${body} endcmap end end`
+		)
+	const UNICODE = {
+		8: cmap("1 begincodespacerange <0000> <ffff> endcodespacerange 1 beginbfrange <0000> <00ff> <0000> endbfrange")
+	}
+	// One byte for ASCII up to "@", two for the letters.
+	const MIXED = {
+		7: cmap("2 begincodespacerange <00> <40> <8100> <81ff> endcodespacerange 2 begincidrange <00> <40> 0 <8100> <81ff> 0 endcidrange"),
+		8: cmap(
+			"2 begincodespacerange <00> <40> <8100> <81ff> endcodespacerange 2 beginbfrange <00> <40> <0000> <8100> <81ff> <0000> endbfrange"
+		)
+	}
+	const mixed = [...ROOM].map(char => (char > "@" ? "81" : "") + char.charCodeAt(0).toString(16).padStart(2, "0")).join("")
+
+	it.each([
+		["a string", `(${ROOM}) Tj`, FONTS, {}],
+		["an array", `[(${ROOM})] TJ`, FONTS, {}],
+		["a kerned array", KERNED, FONTS, {}],
+		["scaled text", `80 Tz ${KERNED}`, FONTS, {}],
+		["a string on the next line", `(${ROOM}) '`, FONTS, {}],
+		["a string that sets its spacing", `3 0.5 (${ROOM}) "`, FONTS, {}],
+		["two-byte codes", `[<${hex(ROOM)}>] TJ`, composite("/Identity-H"), UNICODE],
+		["codes of one and two bytes", `[<${mixed}>] TJ`, composite("7 0 R"), MIXED]
+	])("stays where it was, in %s", (_name, show, fonts, objects) => {
+		const content = `BT /F 12 Tf 14 TL 40 214 Td 0 0 Td ${show} ET`
+
+		for (const word of ["55", "free", "5"]) {
+			for (const kind of ["texts", "areas", "both"] as const) {
+				const document = page(content, fonts, objects)
+				const before = chars(document)
+				const at = before
+					.map(char => char.c)
+					.join("")
+					.indexOf(word)
+				const mark = boxOf(document, word)
+				const { bytes, verdict } = redact(
+					document,
+					kind === "both" ? { texts: [mark], areas: [box(250, 10, 260, 20)] } : { [kind]: [mark] }
+				)
+				const after = chars(open(bytes))
+				const kept = before.filter((_, index) => index < at || index >= at + word.length)
+
+				expect(verdict, `${word} ${kind}`).toEqual({ ok: true })
+				expect(after.map(char => char.c)).toEqual(kept.map(char => char.c))
+				for (const [index, char] of after.entries()) expect(char.x).toBeCloseTo(kept[index]?.x ?? NaN, 1)
+			}
+		}
+	})
+
+	it("goes out of the file, shown on the next line after a move", () => {
+		const document = page("BT /F 12 Tf 40 250 Td 20 TL (First line) Tj 0 -60 Td (Secret here) ' ET")
+		const { text, bytes, verdict } = redact(document, { texts: [boxOf(document, "Secret")] })
+
+		expect(verdict).toEqual({ ok: true })
+		expect(text).not.toMatch(/Secret|<536563726574/)
+		expect(
+			chars(open(bytes))
+				.map(char => char.c)
+				.join("")
+		).toBe("First line here")
+	})
+
+	it("keeps an inline image and the other operators beside it as they are", () => {
+		const image = "BI /W 4 /H 1 /BPC 8 /CS /G ID (Tj) EI"
+		const document = page(`q 20 0 0 5 10 10 cm ${image} Q BT /F 12 Tf 40 200 Td [(${ROOM})] TJ ET`)
+		const { bytes, verdict } = redact(document, { texts: [boxOf(document, "free")] })
+
+		expect(verdict).toEqual({ ok: true })
+		expect(open(bytes).findPage(0).get("Contents").readStream().asString()).toContain("28546a29>")
+	})
+
+	it.each([
+		["the page", "", {}],
+		[
+			"a form",
+			"/X Do ",
+			{ 10: form("BT /F 12 Tf 40 250 Td 0 -14 TD (one) Tj T* (two) Tj (three) ' 3 0.5 (four) \" ET", "/Matrix [1 0 0 1 0 0]") }
+		],
+		[
+			"a form in a form",
+			"/Y Do q 1 0 0 1 90 0 cm /Y Do Q ",
+			{
+				10: form("BT /F 12 Tf 40 250 Td 0 -14 TD (one) Tj T* (two) Tj (three) ' 3 0.5 (four) \" ET"),
+				11: form("/X Do", "", "/XObject << /X 10 0 R >>")
+			}
+		]
+	])("stays on its line far from a mark, shown on the next line of %s", (_name, draw, objects) => {
+		const lines = draw === "" ? "BT /F 12 Tf 40 250 Td 0 -14 TD (one) Tj T* (two) Tj (three) ' 3 0.5 (four) \" ET " : draw
+		// So that the forms end above the mark.
+		const boxed = Object.fromEntries(
+			Object.entries(objects).map(([number, object]) => [number, object.replace("/BBox [0 0 300 300]", "/BBox [0 150 300 300]")])
+		)
+		const document = page(`${lines} BT /F 12 Tf 1 0 0 1 200 20 Tm (Secret) Tj ET`, `${FONTS} /XObject << /X 10 0 R /Y 11 0 R >>`, boxed)
+		const before = chars(document)
+		const { bytes, verdict } = redact(document, { texts: [boxOf(document, "Secret")] })
+		// Those above the mark.
+		const placed = (all: readonly { c: string; quad: readonly number[] }[]): string[] =>
+			all
+				.filter(({ quad }) => (quad[5] ?? 0) < 200)
+				.map(({ c, quad }) => `${(quad[5] ?? 0).toFixed(1)} ${(quad[4] ?? 0).toFixed(1)} ${c}`)
+				.sort()
+
+		expect(verdict).toEqual({ ok: true })
+		expect(placed(chars(open(bytes)))).toEqual(placed(before))
+	})
+
+	it("stays where it was in a form drawn with the spacing text before it set", () => {
+		const document = page("BT /F 12 Tf 80 Tz 1 Tc 2 Tw 40 100 Td (Before) Tj ET /X Do", `${FONTS} /XObject << /X 10 0 R >>`, {
+			10: form(`BT /F 12 Tf 40 200 Td ${KERNED} ET`)
+		})
+		const before = chars(document)
+		const at = before
+			.map(char => char.c)
+			.join("")
+			.indexOf("55")
+		const { bytes, verdict } = redact(document, { texts: [boxOf(document, "55")] })
+		const after = chars(open(bytes))
+		const kept = before.filter((_, index) => index < at || index >= at + 2)
+
+		expect(verdict).toEqual({ ok: true })
+		expect(after.map(char => char.c)).toEqual(kept.map(char => char.c))
+		for (const [index, char] of after.entries()) expect(char.x).toBeCloseTo(kept[index]?.x ?? NaN, 1)
+	})
+
+	const FIGURE = form("BT /F 12 Tf 40 100 Td (Text of a figure) Tj [-300 (kerned)] TJ ET 40 60 m 200 60 l S")
+	const SECRET = "BT /F 12 Tf 40 200 Td (Secret line) Tj"
+
+	it.each([
+		["invisible text", `${SECRET} 3 Tr 0 50 Td (ocr) Tj 0 Tr ET /X Do`, {}],
+		["invisible text, in a state of its own", `${SECRET} 3 Tr 0 50 Td (ocr) Tj 0 Tr ET q 1 0 0 1 5 5 cm /X Do Q`, {}],
+		["spaced characters", `${SECRET} 1 Tc 0 50 Td (HEADING) Tj 0 Tc ET /X Do`, {}],
+		["spaced words", `${SECRET} 3 Tw 0 50 Td (A justified line) Tj 0 Tw ET /X Do`, {}],
+		["scaled text", `${SECRET} 60 Tz 0 50 Td (Narrow) Tj 100 Tz ET /X Do`, {}],
+		["raised text", `${SECRET} 6 Ts 0 50 Td (Raised) Tj 0 Ts ET /X Do`, {}],
+		[
+			"spaced words, reset before the string removed",
+			"BT /F 12 Tf 2 Tw 40 250 Td (A line) Tj 0 Tw 0 -50 Td (Secret) Tj ET q /X Do Q",
+			{}
+		],
+		["text spaced as it is", `${SECRET} 2 Tc 0 50 Td (Heading) Tj ET /X Do`, {}],
+		[
+			"spacing it resets itself",
+			`${SECRET} 2 Tc 3 Tr 0 50 Td (Heading) Tj ET /X Do`,
+			{ 10: form("0 Tc 0 Tr BT /F 12 Tf 40 100 Td (Figure) Tj [-300 (one)] TJ ET") }
+		],
+		[
+			"spacing, in a form",
+			`${SECRET} 2 Tc 0 50 Td (Heading) Tj ET /Y Do 0 Tc /Y Do`,
+			{
+				11: form(
+					"/X Do BT /F 12 Tf 40 70 Td 3 Tr (abc) Tj 0 Tr ET q 1 0 0 1 0 -60 cm /X Do Q",
+					"",
+					`${FONTS} /XObject << /X 10 0 R >>`
+				)
+			}
+		],
+		[
+			"the leading its lines take",
+			`${SECRET} 14 TL ET /X Do`,
+			{ 10: form("BT /F 12 Tf 40 100 Td (Figure) Tj (one) ' T* (two) Tj ET") }
+		],
+		["a scale its kerned lines take", `${SECRET} 80 Tz ET /X Do`, {}],
+		["the font it takes", `${SECRET} ET /X Do`, { 10: form("BT 40 100 Td (Figure) Tj ET") }],
+		["dashed lines", `${SECRET} ET 5 w 1 J [4 3] 0 d 40 20 m 200 20 l S 1 w 0 J [] 0 d /X Do`, {}],
+		["the lines it takes", `${SECRET} ET 5 w 1 J [4 3] 0 d /X Do`, {}],
+		["a graphics state that sets its lines", `${SECRET} ET /G gs /X Do`, { 12: "<< /LW 5 /LC 1 /LJ 1 /ML 2 /D [[4 3] 1] >>" }],
+		[
+			"a graphics state that sets its lines back",
+			`${SECRET} ET 8 w 1 J [6 6] 0 d 40 20 m 200 20 l S /G gs /X Do`,
+			{ 12: "<< /LW 1 /LC 0 /D [[] 0] >>" }
+		],
+		["its lines set back after a graphics state", `${SECRET} ET /G gs 1 w /X Do 40 20 m 200 20 l S`, { 12: "<< /LW 8 >>" }],
+		[
+			"its lines set back in it",
+			`${SECRET} ET /X Do`,
+			{ 10: form("/G gs 1 w 40 100 m 200 100 l S", "", "/ExtGState << /G 12 0 R >>"), 12: "<< /LW 8 >>" }
+		],
+		[
+			"lines a graphics state with a mask sets",
+			`${SECRET} ET q /G gs 1 w 40 50 m 200 50 l S Q 40 20 m 200 20 l S`,
+			{
+				12: "<< /LW 8 /SMask << /Type /Mask /S /Luminosity /G 13 0 R >> >>",
+				13: form("1 g 0 0 300 300 re f", "/Group << /S /Transparency /CS /DeviceGray >>")
+			}
+		]
+	])("leaves a form drawn as it was after %s", (_name, content, objects) => {
+		expectOnlyMarkChanged(content, { 10: FIGURE, ...objects })
+	})
+
+	const OUTLINED = "BT /F 40 Tf 1 Tr 40 100 Td (Outline) Tj ET"
+	const LINES = { 12: "<< /LW 3 /LC 1 /LJ 1 /ML 2 /D [[5 3] 1] >>" }
+
+	it.each([
+		["set by a graphics state", `${SECRET} ET /G gs ${OUTLINED}`, LINES],
+		["set by one before the string removed", `/G gs ${SECRET} ET ${OUTLINED}`, LINES],
+		["set by one in the text object", `${SECRET} /F 40 Tf 2 Tr /G gs 0 -100 Td (Outline) Tj ET`, LINES],
+		["thinner than a point", `${SECRET} ET q /G gs BT /F 40 Tf 2 Tr 40 100 Td (Bold) Tj ET Q`, { 12: "<< /LW 0.3 >>" }],
+		[
+			"set by one in a form",
+			`${SECRET} ET /X Do`,
+			{ ...LINES, 10: form(`/G gs ${OUTLINED}`, "", `${FONTS} /ExtGState << /G 12 0 R >>`) }
+		],
+		["set by one before a form", `${SECRET} ET /G gs /X Do`, { ...LINES, 10: form(OUTLINED) }],
+		["set by operators", `${SECRET} ET 3 w 1 J 1 j [5 3] 1 d ${OUTLINED}`, {}],
+		["set by operators before a form", `${SECRET} ET 3 w [5 3] 1 d /X Do`, { 10: form(OUTLINED) }],
+		["set back by operators", `${SECRET} ET /G gs ${OUTLINED} 1 w [] 0 d 1 0 0 1 0 -80 cm ${OUTLINED} 40 90 m 200 90 l S`, LINES],
+		["set back after a line", `${SECRET} ET 6 w 40 40 m 200 40 l S 1 w ${OUTLINED}`, {}],
+		["set back after it", `${SECRET} ET 3 w ${OUTLINED} 1 w 40 40 m 200 40 l S`, {}],
+		["set in a state left again", `${SECRET} ET q /G gs ${OUTLINED} Q 1 0 0 1 0 -80 cm ${OUTLINED}`, LINES],
+		["left by a Q without a q", `${SECRET} ET 6 w Q ${OUTLINED} 3 w Q 40 40 m 200 40 l S`, {}],
+		["set before a Q without a q in a form", `${SECRET} ET /X Do`, { 10: form(`3 w Q ${OUTLINED} 40 40 m 200 40 l S`) }]
+	])("leaves outlined text as it was, its lines %s", (_name, content, objects) => {
+		expectOnlyMarkChanged(content, objects)
+	})
+
+	it("leaves the glyphs of a Type 3 font drawn with the lines set", () => {
+		const type3 =
+			"/T << /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [.001 0 0 .001 0 0] /CharProcs << /a 13 0 R >> /Encoding << /Differences [97 /a] >> /FirstChar 97 /LastChar 97 /Widths [1000] >>"
+
+		expectOnlyMarkChanged(
+			`${SECRET} ET 90 w BT /T 60 Tf 40 100 Td (aa) Tj ET`,
+			{ 13: stream("", "1000 0 0 0 1000 1000 d1 0 0 m 1000 1000 l S") },
+			FONTS.replace(">> >>", `>> ${type3} >>`)
+		)
+	})
+
+	it.each([
+		["on the page", `${SECRET} ET /Nope gs 40 50 m 200 50 l S`, undefined, {}],
+		["on a page without any", `${SECRET} ET /Nope gs 40 50 m 200 50 l S`, FONTS, {}],
+		["in a form", `${SECRET} ET /X Do`, undefined, { 10: form("/Nope gs 40 50 m 200 50 l S") }],
+		["that is null", `${SECRET} ET /G gs 40 50 m 200 50 l S`, undefined, { 12: "null" }]
+	])("goes beside a graphics state that is not there, %s", (_name, content, resources, objects) => {
+		expectOnlyMarkChanged(content, objects, resources)
+	})
+
+	it("reads a graphics state set again and again once", () => {
+		const document = page(`${"q /G gs 40 50 m 200 50 l S Q ".repeat(500)}${SECRET} ET`, `${FONTS} /ExtGState << /G 12 0 R >>`, LINES)
+		const loaded = document.loadPage(0)
+		const get = vi.spyOn(mupdf.PDFObject.prototype, "get")
+
+		try {
+			splitGlyphs(document, loaded, [box(40, 195, 80, 215)], [])
+			expect(get.mock.calls.filter(([entry]) => entry === "LW")).toHaveLength(1)
+			expect(document.findPage(0).get("Resources", "ExtGState").toString()).not.toContain("Split")
+		} finally {
+			get.mockRestore()
+			loaded.destroy()
+		}
+	})
+
+	it.each([
+		["a graphics state", "/G gs"],
+		["outlined text", "BT 0.3 w /F 40 Tf 2 Tr 40 100 Td (Bold) Tj 0 Tr ET"],
+		["both", "/G gs BT 0.3 w /F 40 Tf 2 Tr 40 100 Td (Bold) Tj 0 Tr ET"]
+	])("sets no more graphics states for lines after %s with every redaction", (_name, first) => {
+		const lines = [0.24, 0.48, 1.44, 0.24]
+			.map((width, index) => `${String(width)} w [${String(width * 5)} 1.7] 0.3 d 40 ${String(20 + index * 10)} m 200 60 l S`)
+			.join(" ")
+		let document = page(`${first} ${lines} ${show("uvwxyz", 40, 200)}`, `${FONTS} /ExtGState << /G 12 0 R >>`, {
+			12: "<< /LW 0.7 /ML 2.83 /D [[1.3 0.7] 0.4] >>"
+		})
+		const before = pixels(document).slice(150 * 300)
+		const sets: { readonly operators: number; readonly states: number }[] = []
+
+		for (const letter of ["u", "v", "w", "x"]) {
+			const { bytes, verdict } = redact(document, { texts: [boxOf(document, letter)] })
+			let states = 0
+
+			expect(verdict).toEqual({ ok: true })
+
+			document = open(bytes)
+			document
+				.findPage(0)
+				.get("Resources", "ExtGState")
+				.forEach(() => {
+					states++
+				})
+			sets.push({ operators: contents(bytes).match(/ gs\b/g)?.length ?? 0, states })
+		}
+
+		expect(sets[0]?.operators).toBeGreaterThan(0)
+		expect(sets).toEqual(sets.map(() => sets[0]))
+		expect(pixels(document).slice(150 * 300)).toEqual(before)
+	})
+
+	// Redacts "Secret" and looks for changes beside it.
+	function expectOnlyMarkChanged(
+		content: string,
+		objects: Readonly<Record<number, string>>,
+		resources = `${FONTS} /XObject << /X 10 0 R /Y 11 0 R >> /ExtGState << /G 12 0 R >>`
+	): void {
+		for (const kind of ["texts", "areas"] as const) {
+			const document = page(content, resources, objects)
+			const before = pixels(document)
+			const mark = boxOf(document, "Secret")
+			const { bytes, verdict } = redact(document, { [kind]: [mark] })
+			const after = pixels(open(bytes))
+			const changed = [...before.keys()].filter(at => Math.abs((before[at] ?? 0) - (after[at] ?? 0)) > 8)
+
+			expect(verdict, kind).toEqual({ ok: true })
+			expect(changed.length, kind).toBeGreaterThan(0)
+			expect(
+				changed.filter(at => at % 300 < mark[0] - 3 || at % 300 > mark[2] + 3 || at / 300 < mark[1] - 4 || at / 300 > mark[3] + 5),
+				kind
+			).toEqual([])
+		}
+	}
+
+	it("stays where it was far from a mark, kerned and scaled", () => {
+		const document = page(
+			"BT /F 12 Tf 40 50 Td (Secret) Tj ET BT 80 Tz /F 12 Tf 40 200 Td [(Kerned) -250 (line) -250 (far) -250 (away)] TJ ET"
+		)
+		const before = chars(document)
+		const { bytes, verdict } = redact(document, { texts: [boxOf(document, "Secret")] })
+
+		expect(verdict).toEqual({ ok: true })
+		expect(chars(open(bytes)).map(({ c, x }) => `${c}${x.toFixed(1)}`)).toEqual(
+			before.slice(6).map(({ c, x }) => `${c}${x.toFixed(1)}`)
+		)
+	})
+
+	it("stays where a form's box or a clip hides it, and where a tag spells it otherwise", () => {
+		const show = `BT /F 12 Tf 40 200 Td [(${ROOM})] TJ ET`
+		const boxed = form("BT /F 12 Tf 10 200 Td [(A line that runs on hidden past the box of it)] TJ ET").replace(
+			"/BBox [0 0 300 300]",
+			"/BBox [0 0 100 300]"
+		)
+		const below = "BT /F 12 Tf 40 50 Td (Below) Tj ET"
+		const mark = box(110, 190, 122, 215)
+
+		for (const [content, marks] of [
+			["/X Do BT /F 12 Tf 110 200 Td (Jane Doe 55 Main Street) Tj ET", { texts: [mark] }],
+			[`q 0 0 10 10 re W n ${show} Q ${below}`, { areas: [mark] }],
+			[`/Span << /ActualText (Room) >> BDC ${show} EMC ${below}`, { areas: [mark] }]
+		] as const)
+			expect(redact(page(content, `${FONTS} /XObject << /X 10 0 R >>`, { 10: boxed }), marks).verdict, content).toEqual({ ok: true })
+	})
+
+	it("stays where it was in a form that reads the page's resources", () => {
+		const bare = (content: string): string => stream("/Type /XObject /Subtype /Form /BBox [0 0 300 300]", content)
+		const text = "BT /F 12 Tf 40 200 Td (Secret line and the rest of it) Tj ET"
+
+		for (const [content, objects] of [
+			["/X Do", { 10: bare(text) }],
+			["q 1 0 0 1 0 -100 cm /X Do Q /X Do", { 10: bare(text) }],
+			["/Y Do", { 10: bare(text), 11: bare("q /X Do Q") }]
+		] as const) {
+			const document = page(content, `${FONTS} /XObject << /X 10 0 R /Y 11 0 R >>`, objects)
+			const before = chars(document)
+			const at = before.length - "Secret line and the rest of it".length
+			const { bytes, verdict } = redact(document, { texts: [box(41, 199, 75, 209)] })
+			const after = chars(open(bytes))
+			const kept = before.filter((_, index) => index < at || index >= at + "Secret".length)
+
+			expect(verdict, content).toEqual({ ok: true })
+			expect(after.map(char => char.c).join(""), content).toBe(kept.map(char => char.c).join(""))
+			for (const [index, char] of after.entries()) expect(char.x).toBeCloseTo(kept[index]?.x ?? NaN, 1)
+		}
+	})
+
+	it("is not taken apart for marks no text is under", () => {
+		const document = page(`BT /F 12 Tf 40 200 Td [(${ROOM})] TJ 0 -100 Td [(${ROOM})] TJ ET`)
+		const { bytes, verdict } = redact(document, { areas: [box(0, 0, 20, 300), box(280, 0, 300, 300), box(30, 90, 60, 110)] })
+		const content = open(bytes).findPage(0).get("Contents").readStream().asString()
+
+		expect(verdict).toEqual({ ok: true })
+		expect(content).toContain(`(${ROOM})`)
+	})
+
+	it("changes a form only in the draw a mark covers, and not on another page", () => {
+		const document = open(
+			pdf({
+				1: "<< /Type /Catalog /Pages 2 0 R >>",
+				2: "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+				3: "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Resources 7 0 R /Contents 5 0 R >>",
+				4: "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Resources 7 0 R /Contents 6 0 R >>",
+				5: stream("", "/X Do 1 0 0 1 0 -100 cm /X Do"),
+				6: stream("", "/X Do"),
+				7: "<< /XObject << /X 10 0 R >> >>",
+				10: form(`BT /F 12 Tf 40 200 Td [(${ROOM})] TJ ET`)
+			})
+		)
+		const { bytes, verdict } = redact(document, { texts: [boxOf(document, "55")] })
+		const out = open(bytes)
+
+		expect(verdict).toEqual({ ok: true })
+		expect(
+			chars(out)
+				.map(char => char.c)
+				.join("")
+		).toBe(ROOM.replace("55", "") + ROOM)
+		expect(out.findPage(1).get("Resources", "XObject", "X").readStream().asString()).toContain(`[(${ROOM})] TJ`)
+	})
+
+	it("stays with the text alternatives of the marked content a mark does not touch", () => {
+		const document = page(
+			"BT /F 12 Tf 40 200 Td /Span << /ActualText (first) >> BDC (Room 5) Tj EMC /Span << /ActualText (second) >> BDC ( is a 55 free room) Tj EMC ET"
+		)
+		const { text, verdict } = redact(document, { texts: [box(110, 199, 122, 209)] })
+
+		expect(verdict).toEqual({ ok: true })
+		expect(text).toContain("(first)")
+		expect(text).not.toContain("(second)")
+	})
+})
+
+describe("text in the soft mask of a graphics state", () => {
+	const MARK = box(40, 195, 110, 215)
+	const MASKED = "1 g 0 0 300 300 re f 0 g"
+	const group = (content: string, entries = "", resources = FONTS): string =>
+		form(content, `/Group << /S /Transparency /CS /DeviceGray >> ${entries}`, resources)
+	const state = (number: number, subtype = "Luminosity"): string =>
+		`<< /Type /ExtGState /SMask << /Type /Mask /S /${subtype} /G ${String(number)} 0 R >> >>`
+	const RESOURCES = `/Resources << ${FONTS} /ExtGState << /G 8 0 R >> /XObject << /X 10 0 R >> >>`
+	const page = (contents: number, entries = ""): string =>
+		`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents ${String(contents)} 0 R ${entries} >>`
+	const masked = (content: string, objects: Readonly<Record<number, string>> = {}): mupdf.PDFDocument =>
+		open(
+			pdf({
+				1: "<< /Type /Catalog /Pages 2 0 R >>",
+				2: "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+				3: page(5, RESOURCES),
+				5: stream("", content),
+				8: state(9),
+				9: group(`${MASKED} ${show("SECRET", 50, 200)} ${show("KEPT", 50, 100)}`),
+				...objects
+			})
+		)
+	const unmarked = { 2: "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>", 4: page(6, RESOURCES), 6: stream("", show("Other", 50, 50)) }
+
+	it.each([
+		["the content it masks goes", "q /G gs 0 0 1 rg 45 198 50 12 re f Q", {}],
+		["the text it masks goes", `q /G gs ${show("Shown", 50, 200)} Q`, {}],
+		["the state is set in a text object", "BT /F 12 Tf 50 200 Td /G gs (Shown) Tj ET", {}],
+		["nothing drew with it", "q /G gs Q", {}],
+		["content it masks stays", "q /G gs 0 0 1 rg 10 10 280 280 re f Q", {}],
+		["the state is set moved", "q 1 0 0 1 30 -60 cm /G gs 0 0 280 280 re f Q", { 9: group(`${MASKED} ${show("SECRET", 20, 260)}`) }],
+		["a form sets the state", "/X Do", { 10: form("q /G gs 10 10 280 280 re f Q", "", `${FONTS} /ExtGState << /G 8 0 R >>`) }],
+		[
+			"a form draws the text",
+			"/G gs 10 10 280 280 re f",
+			{ 9: group("/Y Do", "", "/XObject << /Y 11 0 R >>"), 11: form(show("SECRET", 50, 200)) }
+		],
+		[
+			"the mask has a mask",
+			"/G gs 10 10 280 280 re f",
+			{ 9: group(`/N gs ${MASKED}`, "", "/ExtGState << /N 12 0 R >>"), 12: state(13, "Alpha"), 13: group(show("SECRET", 50, 200)) }
+		],
+		[
+			"the mask has text alternatives",
+			"/G gs 10 10 280 280 re f",
+			{ 9: group(`/Span << /ActualText (SECRET) >> BDC ${show("SECRET", 50, 200)} EMC`) }
+		]
+	])("goes with a mark: %s", (_name, content, objects) => {
+		for (const kind of ["texts", "areas"] as const) {
+			const { text, verdict } = redact(masked(content, objects), { [kind]: [MARK] })
+
+			expect(text, kind).not.toContain("SECRET")
+			expect(verdict, kind).toEqual({ ok: true })
+		}
+	})
+
+	it.each([
+		["a picture", "q /G gs 150 0 0 30 45 190 cm /Im Do Q"],
+		["a shading", "q /G gs 45 190 150 30 re W n /S sh Q"],
+		["a form", "q /G gs /X Do Q"]
+	])("lets a fade go with %s it no longer fades", (_name, content) => {
+		const shading =
+			"<< /ShadingType 2 /ColorSpace /DeviceGray /Coords [40 0 200 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >> >>"
+		const document = masked(`${content} ${show("Beside", 50, 100)}`, {
+			3: page(
+				5,
+				`/Resources << ${FONTS} /ExtGState << /G 8 0 R >> /XObject << /X 10 0 R /Im 12 0 R >> /Shading << /S ${shading} >> >>`
+			),
+			9: group("/S sh", "", `/Shading << /S ${shading} >>`),
+			10: form("0 0 1 rg 50 195 100 20 re f"),
+			12: stream("/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray", "P")
+		})
+
+		expect(redact(document, { areas: [box(40, 185, 200, 225)] }).verdict).toEqual({ ok: true })
+	})
+
+	it("leaves the rest of the mask, and what it does to the page", () => {
+		const document = masked("q /G gs 0 0 1 rg 10 10 280 280 re f Q")
+		const before = pixels(document)
+		const { bytes, text } = redact(document, { texts: [MARK] })
+		const after = pixels(open(bytes))
+		const changed = [...before.keys()].filter(at => Math.abs((before[at] ?? 0) - (after[at] ?? 0)) > 8)
+
+		expect(text).toContain("KEPT")
+		expect(changed.every(at => at % 300 >= 39 && at % 300 <= 111 && at / 300 >= 84 && at / 300 <= 106)).toBe(true)
+	})
+
+	it.each([
+		["a rectangle", "1 g 0 0 300 300 re f"],
+		["a rectangle turned and scaled", "q 0 3 -3 0 300 0 cm 1 g 0 100 100 -100 re f* Q"],
+		["a shading", "/S sh"],
+		["a shading in a form", "q 5 5 290 290 re W n /X Do Q"],
+		["a rectangle painted half", "/A gs 1 g 0 0 300 300 re f"],
+		["a rectangle painted half, in a form", "/A gs q 0 3 -3 0 300 0 cm /Y Do Q"],
+		["a shading painted half", "/A gs /S sh"],
+		["a rectangle blended with one below", "1 g 0 0 300 300 re f /B gs 0.6 g 0 0 300 300 re f"],
+		["a rectangle with a mask", "/M gs 1 g 0 0 300 300 re f"],
+		["a rectangle filled with a shading, painted half", "/A gs q 2 0 0 2 -9 -9 cm /Pattern cs /P scn 0 0 300 300 re f Q"]
+	])("leaves what a mask does beside the area marks on it, where it is %s", (_name, content) => {
+		const shading =
+			"/Shading << /S << /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 300 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [0.4] /C1 [1] /N 1 >> >> >>"
+		const document = masked("q /G gs 0 0 1 rg 20 20 60 60 re f 120 120 150 150 re f Q", {
+			9: group(
+				content,
+				"",
+				`${shading} /XObject << /X 11 0 R /Y 12 0 R >> /Pattern << /P << /PatternType 2 ${shading.slice(0, -3).replace("/Shading << /S", "/Shading")} >> >> /ExtGState << /A << /ca 0.5 >> /B << /BM /Multiply >> /M 13 0 R >>`
+			),
+			11: form("/S sh", "", shading),
+			12: form("1 g 0 0 100 100 re f"),
+			13: state(14),
+			14: group("0.5 g 0 0 300 300 re f")
+		})
+		const before = pixels(document)
+		const areas = [box(85, 30, 110, 50), box(20, 200, 60, 280)]
+		const { bytes, verdict } = redact(document, { areas })
+		const after = pixels(open(bytes))
+		const beside = [...before.keys()].filter(
+			at => !areas.some(([x0, y0, x1, y1]) => at % 300 >= x0 - 1 && at % 300 <= x1 && at / 300 >= y0 - 1 && at / 300 <= y1 + 1)
+		)
+
+		expect(verdict).toEqual({ ok: true })
+		expect(before[100 * 300 + 200]).toBeLessThan(200)
+		expect(beside.filter(at => Math.abs((before[at] ?? 0) - (after[at] ?? 0)) > 2)).toEqual([])
+	})
+
+	it("goes whole with an area mark on it where it is filled with a tiling", () => {
+		const document = masked("q /G gs 0 0 1 rg 20 20 60 60 re f Q", {
+			9: group("/Pattern cs /P scn 0 0 300 300 re f", "", "/Pattern << /P 11 0 R >>"),
+			11: stream(
+				"/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 40 40] /XStep 40 /YStep 40 /Resources << >>",
+				"1 g 0 0 30 40 re f"
+			)
+		})
+
+		expect(redact(document, { areas: [box(100, 120, 160, 250)] }).verdict).toEqual({ ok: true })
+	})
+
+	it("leaves what a mask in a mask does to the page", () => {
+		const document = masked(`q /G gs 0 0 1 rg 50 50 200 100 re f Q ${show("SECRET", 50, 200)}`, {
+			9: group("/N gs 1 g 50 50 200 100 re f", "", "/ExtGState << /N 12 0 R >>"),
+			12: "<< /Type /ExtGState /ca 0.5 /SMask << /Type /Mask /S /Alpha /G 13 0 R >> >>",
+			13: group(`${show("SECRET", 50, 200)} 100 50 100 100 re f`)
+		})
+		const before = pixels(document)
+		const { bytes, text, verdict } = redact(document, { texts: [MARK] })
+		const after = pixels(open(bytes))
+
+		expect(verdict).toEqual({ ok: true })
+		expect(text).not.toContain("SECRET")
+		expect(before[200 * 300 + 150]).toBeLessThan(250)
+		expect([...before.keys()].filter(at => at / 300 >= 107 && Math.abs((before[at] ?? 0) - (after[at] ?? 0)) > 2)).toEqual([])
+	})
+
+	it("makes one copy of a mask set again and again, and one more where it is set moved", () => {
+		const drawn = "q /G gs 0 0 1 rg 10 10 280 280 re f Q "
+		const document = masked(`${drawn.repeat(50)} q 1 0 0 1 0 -20 cm ${drawn} Q ${drawn}`)
+		const before = pixels(document)
+		const { bytes, text, verdict } = redact(document, { texts: [MARK] })
+		const out = open(bytes)
+		const after = pixels(out)
+		const states = out.findPage(0).get("Resources", "ExtGState")
+		const groups = new Set<number>()
+
+		states.forEach(state => groups.add(state.get("SMask", "G").asIndirect()))
+
+		expect(verdict).toEqual({ ok: true })
+		expect(text).not.toContain("SECRET")
+		expect(groups.size).toBe(2)
+		expect([...before.keys()].filter(at => at / 300 >= 107 && Math.abs((before[at] ?? 0) - (after[at] ?? 0)) > 2)).toEqual([])
+	})
+
+	it("goes with a mark where the mask's own box hides it", () => {
+		const document = masked("q /G gs 0 0 1 rg 10 10 280 280 re f Q", {
+			9: group(`${MASKED} ${show("SECRET", 50, 200)}`).replace("/BBox [0 0 300 300]", "/BBox [0 0 300 100]")
+		})
+		const { text, verdict } = redact(document, { texts: [MARK] })
+
+		expect(verdict).toEqual({ ok: true })
+		expect(text).not.toContain("SECRET")
+	})
+
+	it.each([
+		["goes from the original other resources list", unmarked, false],
+		["stays where another page draws with it", { ...unmarked, 6: stream("", "/G gs 45 198 50 12 re f") }, true]
+	])("%s", (_name, objects, stays) => {
+		const document = masked("q /G gs 0 0 1 rg 10 10 280 280 re f Q", objects)
+		const { text, verdict } = redact(document, { texts: [MARK] })
+
+		expect(verdict).toEqual({ ok: true })
+		expect(text.includes("SECRET")).toBe(stays)
+		expect(document.findPage(1).get("Resources", "ExtGState", "G", "SMask", "G").asIndirect()).toBe(9)
+	})
+
+	it("draws with the spacing it sets, whatever that of the text it masks", () => {
+		const document = masked("q BT /F 12 Tf 3 Tc 40 250 Td (Head) Tj ET /G gs 0 0 1 rg 10 10 280 280 re f Q", {
+			9: group(`${MASKED} BT /F 12 Tf 0 Tc 50 200 Td (SECRET) Tj 0 -100 Td (KEPT here) Tj ET`)
+		})
+		const before = pixels(document)
+		const { bytes, verdict } = redact(document, { texts: [MARK] })
+		const after = pixels(open(bytes))
+
+		expect(verdict).toEqual({ ok: true })
+		expect([...before.keys()].filter(at => at / 300 >= 107 && Math.abs((before[at] ?? 0) - (after[at] ?? 0)) > 2)).toEqual([])
+	})
+
+	it.each([
+		["no mask", "<< /Type /ExtGState /ca 1 >>"],
+		["a mask", state(9)]
+	])("does not keep the check from passing in content scaled down a lot, set with %s", (_name, set) => {
+		// In EMU.
+		const document = masked("q 0.0000787402 0 0 0.0000787402 cm /G gs 0 0 1 rg 100000 100000 1500000 1500000 re f Q", {
+			8: set,
+			9: group("1 g 0 0 3000000 3000000 re f").replace("/BBox [0 0 300 300]", "/BBox [0 0 3000000 3000000]")
+		})
+
+		expect(redact(document, { areas: [box(70, 70, 90, 90)] }).verdict).toEqual({ ok: true })
+	})
+
+	it("is found by the check where nothing is painted with the state", () => {
+		for (const content of ["q /G gs Q", "BT /F 12 Tf 10 10 Td /G gs (a) Tj ET", "/X Do"]) {
+			const document = masked(content, { 10: form("/G gs", "", "/ExtGState << /G 8 0 R >>") })
+			const verdict = verifyRedactedPdf(mupdf, open(save(document)), {
+				regions: [{ page: 0, kind: "text", rect: MARK }],
+				terms: [],
+				sanitized: false,
+				annotationsRemoved: true
+			})
+
+			expect(verdict, content).toEqual({ ok: false, failure: { code: "text", page: 1 } })
+		}
+	})
+
+	it("comes back with an undo", () => {
+		const document = masked("q /G gs 0 0 1 rg 10 10 280 280 re f Q")
+
+		document.enableJournal()
+
+		const loaded = document.loadPage(0)
+
+		markArea(loaded, MARK)
+		loaded.destroy()
+
+		const state = (): string => Array.from({ length: 12 }, (_, index) => document.newIndirect(index).resolve().toString()).join("\n")
+		const before = state()
+
+		document.beginOperation("Apply")
+		applyAllRedactions(mupdf, document, { removeAnnotations: true })
+		document.endOperation()
+		expect(contents(save(document))).not.toContain("SECRET")
+		document.undo()
+		expect(state()).toBe(before)
+		expect(document.newIndirect(9).readStream().asString()).toContain("SECRET")
 	})
 })
