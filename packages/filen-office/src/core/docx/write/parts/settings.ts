@@ -249,12 +249,9 @@ export const settingsParts: PartContributor = {
 		if (mirror !== undefined && mirror !== model.settings.mirrorMargins)
 			changes.set("mirrorMargins", names => (mirror ? names.empty("mirrorMargins") : ""))
 
-		// Word writes w:displayBackgroundShape with a page colour it sets (§17.15.1.25).
-		if (
-			typeof edits?.pageColor === "string" &&
-			!model.settings.displayBackgroundShape &&
-			pageBackground(context, edits.pageColor) !== undefined
-		)
+		// Word writes w:displayBackgroundShape with a page colour it sets (§17.15.1.25), the source's own hidden one
+		// included.
+		if (typeof edits?.pageColor === "string" && !model.settings.displayBackgroundShape)
 			changes.set("displayBackgroundShape", names => names.empty("displayBackgroundShape"))
 
 		for (const [local, position, endnote] of [

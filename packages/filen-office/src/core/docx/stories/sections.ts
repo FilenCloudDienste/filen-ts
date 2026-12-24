@@ -24,7 +24,7 @@ import {
 import { resolveSection } from "../styles/index"
 import { wantReviewIndex } from "../review/index"
 import { documentNotePosition } from "../layout/notes"
-import { sourcePageColor } from "../layout/pageColor"
+import { shownSourcePageColor } from "../layout/pageColor"
 import { Names, Out, freshContainer, spliceChildren } from "../write/markup"
 import { R_NAMESPACE, W_NAMESPACE, sectionWritten } from "../write/source"
 import { keptFaults, sectionFaults } from "../write/checks/sections"
@@ -1612,13 +1612,13 @@ export function pageDesignSupported(context: DocxEditContext): boolean {
 	return context.format !== "odt"
 }
 
-// The page colour as edited: six hex digits, "" for none (the source's resolved through the theme).
+// The page colour as edited: six hex digits, "" for none (the source's as shown).
 export function pageColorOf(context: DocxEditContext, doc: Node | undefined): string {
 	const edited = doc === undefined ? undefined : docSectionChanges(doc).pageColor
 
 	if (edited !== undefined) return edited ?? ""
 
-	return context.resolver.color(sourcePageColor(context.model)) ?? ""
+	return shownSourcePageColor(context.model, context.resolver)
 }
 
 // The page colour of every page (Word's Design > Page Color): w:background as the save writes it.

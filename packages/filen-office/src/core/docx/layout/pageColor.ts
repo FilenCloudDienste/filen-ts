@@ -10,7 +10,7 @@ import type { LayoutEdits } from "./edits"
 
 const SOURCE = new WeakMap<DocxModel, ColorProps | null>()
 
-// The source's w:background colour, read once per model.
+// The source's w:background colour as marked up, shown or not (shownSourcePageColor), read once per model.
 export function sourcePageColor(model: DocxModel): ColorProps | undefined {
 	let color = SOURCE.get(model)
 
@@ -27,12 +27,18 @@ export function sourcePageColor(model: DocxModel): ColorProps | undefined {
 	return color ?? undefined
 }
 
+// The source's page colour as its pages show it, resolved through the theme, "" for none: without
+// w:displayBackgroundShape print layout shows no background (§17.15.1.25).
+export function shownSourcePageColor(model: DocxModel, resolver: PropertyResolver): string {
+	return model.settings.displayBackgroundShape ? (resolver.color(sourcePageColor(model)) ?? "") : ""
+}
+
 // The page colour as six hex digits, "" for none: the edited one where an edit set it (null: removed), else the
-// source's resolved through the theme.
+// source's as shown.
 export function documentPageColor(model: DocxModel, resolver: PropertyResolver, edits?: LayoutEdits): string {
 	const edited = edits?.pageColor
 
 	if (edited !== undefined) return edited ?? ""
 
-	return resolver.color(sourcePageColor(model)) ?? ""
+	return shownSourcePageColor(model, resolver)
 }

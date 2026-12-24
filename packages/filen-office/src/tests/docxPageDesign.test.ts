@@ -30,6 +30,8 @@ import { pageDigest, pagedEditor, savedDigest, settleAll } from "./pagedFixtures
 const SECTION =
 	'<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr>'
 const PX_PER_TWIP = 1 / 15
+// The switch Word shows a page colour by (§17.15.1.25).
+const SHOWN = "<w:displayBackgroundShape/>"
 
 const documentXml = (background: string, body: string): string =>
 	`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document ${NAMESPACES}>${background}<w:body>${body}</w:body></w:document>`
@@ -98,21 +100,41 @@ const firstBodyTop = (layout: DocumentLayout): number =>
 
 describe("page colour", () => {
 	it("reads w:background as every page's colour, and none for auto or a document without one", async () => {
-		const coloured = await layOut(buildDocx({ document: documentXml('<w:background w:color="FFF2CC"/>', p("Flyer") + SECTION) }))
+		const coloured = await layOut(
+			buildDocx({ document: documentXml('<w:background w:color="FFF2CC"/>', p("Flyer") + SECTION), settings: SHOWN })
+		)
 
 		expect(coloured.pageColor()).toBe("FFF2CC")
 		expect(
-			(await layOut(buildDocx({ document: documentXml('<w:background w:color="auto"/>', p("Plain") + SECTION) }))).pageColor()
+			(
+				await layOut(buildDocx({ document: documentXml('<w:background w:color="auto"/>', p("Plain") + SECTION), settings: SHOWN }))
+			).pageColor()
 		).toBe("")
 		expect((await layOut(buildDocx({ body: p("Plain") + SECTION }))).pageColor()).toBe("")
 		expect(pageColorStyle("FFF2CC")).toEqual({ "--fo-page-bg": "#FFF2CC" })
 		expect(pageColorStyle("")).toEqual({})
 	})
 
+	it.each([
+		["no settings", undefined],
+		["no display switch", "<w:mirrorMargins/>"],
+		["the display switch off", '<w:displayBackgroundShape w:val="0"/>']
+	])("shows none with %s, and leaves automatic text black", async (_name, settings) => {
+		const bytes = buildDocx({
+			document: documentXml('<w:background w:color="1F3864"/>', p("Automatic") + SECTION),
+			...(settings === undefined ? {} : { settings })
+		})
+		const layout = await layOut(bytes)
+
+		expect(layout.pageColor()).toBe("")
+		expect(textColors(layout, 0, Region.BODY)).toEqual([undefined])
+		expect((await snapshotOf(bytes)).pageColor).toBeUndefined()
+	})
+
 	it("is shipped with the pages a renderer draws", async () => {
 		const events: DocxEvent[] = []
 		const engine = new DocxEngine(
-			bytesSource(buildDocx({ document: documentXml('<w:background w:color="E2EFD9"/>', p("Shipped") + SECTION) })),
+			bytesSource(buildDocx({ document: documentXml('<w:background w:color="E2EFD9"/>', p("Shipped") + SECTION), settings: SHOWN })),
 			engineServices(),
 			event => {
 				events.push(event)
@@ -128,7 +150,9 @@ describe("page colour", () => {
 	})
 
 	it("fills every page of the PDF with it before anything else", async () => {
-		const snapshot = await snapshotOf(buildDocx({ document: documentXml('<w:background w:color="1F3864"/>', p("Dark") + SECTION) }))
+		const snapshot = await snapshotOf(
+			buildDocx({ document: documentXml('<w:background w:color="1F3864"/>', p("Dark") + SECTION), settings: SHOWN })
+		)
 
 		expect(snapshot.pageColor).toBe("1F3864")
 
@@ -148,14 +172,14 @@ describe("page colour", () => {
 			'<w:p><w:r><w:rPr><w:color w:val="FF0000"/></w:rPr><w:t>Red</w:t></w:r></w:p>' +
 			'<w:sectPr><w:headerReference w:type="default" r:id="rIdH"/><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr>'
 		const dark = await layOut(
-			buildDocx({ document: documentXml('<w:background w:color="1F3864"/>', body), headers: { rIdH: p("Head") } })
+			buildDocx({ document: documentXml('<w:background w:color="1F3864"/>', body), headers: { rIdH: p("Head") }, settings: SHOWN })
 		)
 
 		expect(textColors(dark, 0, Region.BODY).sort()).toEqual(["FF0000", "FFFFFF"])
 		expect(textColors(dark, 0, Region.HEADER)).toEqual(["FFFFFF"])
 
 		const light = await layOut(
-			buildDocx({ document: documentXml('<w:background w:color="FFF2CC"/>', body), headers: { rIdH: p("Head") } })
+			buildDocx({ document: documentXml('<w:background w:color="FFF2CC"/>', body), headers: { rIdH: p("Head") }, settings: SHOWN })
 		)
 
 		expect(textColors(light, 0, Region.BODY)).toContain(undefined)
@@ -187,7 +211,7 @@ describe("page colour", () => {
 		const hollow = "<w:p><w:r><w:rPr><w:outline/></w:rPr><w:t>Hollow</w:t></w:r></w:p>"
 		// The fill colour each piece of text is shown in.
 		const textFills = async (background: string): Promise<string[]> => {
-			const snapshot = await snapshotOf(buildDocx({ document: documentXml(background, hollow + SECTION) }))
+			const snapshot = await snapshotOf(buildDocx({ document: documentXml(background, hollow + SECTION), settings: SHOWN }))
 			const operators = await (await (await openPdf((await pdfOf(snapshot)).bytes)).getPage(1)).getOperatorList()
 			const out: string[] = []
 			let fill = "#000000"
@@ -233,7 +257,7 @@ describe("page colour", () => {
 		const opened = await pagedEditor(
 			buildDocx({
 				document: documentXml('<w:background w:color="FFFF00" w:themeColor="accent1"/>', p("Body") + SECTION),
-				settings: "<w:displayBackgroundShape/>"
+				settings: SHOWN
 			})
 		)
 		const { editor } = opened
@@ -253,6 +277,33 @@ describe("page colour", () => {
 
 		expect(part(plain, "word/document.xml")).not.toContain("w:background")
 		expect((await layOut(plain)).pageColor()).toBe("")
+		editor.dispose()
+	})
+
+	it.each([
+		["no settings", undefined],
+		["no display switch", "<w:mirrorMargins/>"],
+		["the display switch off", '<w:displayBackgroundShape w:val="0"/><w:mirrorMargins/>']
+	])("shows a document's own colour chosen with %s, and saves the switch once", async (_name, settings) => {
+		const opened = await pagedEditor(
+			buildDocx({
+				document: documentXml('<w:background w:color="1F3864"/>', p("Body") + SECTION),
+				...(settings === undefined ? {} : { settings })
+			})
+		)
+		const { editor } = opened
+
+		// The page already shows none.
+		expect(await editor.execute({ type: "page.color", color: null })).toBe(false)
+		expect(await editor.execute({ type: "page.color", color: "1F3864" })).toBe(true)
+		await settleAll(editor)
+		expect(editor.layout.pageColor()).toBe("1F3864")
+
+		const bytes = await saved(editor, opened)
+
+		expect(part(bytes, "word/document.xml")).toContain('<w:background w:color="1F3864"/><w:body>')
+		expect(part(bytes, "word/settings.xml").match(/<w:displayBackgroundShape[^>]*>/g)).toEqual([SHOWN])
+		expect((await layOut(bytes)).pageColor()).toBe("1F3864")
 		editor.dispose()
 	})
 
