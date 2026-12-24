@@ -11,6 +11,7 @@ import SettingsHeader from "@/components/ui/settingsHeader"
 import VirtualList from "@/components/ui/virtualList"
 import ListEmpty from "@/components/ui/listEmpty"
 import { PressableOpacity } from "@/components/ui/pressables"
+import { simpleDateNoTime } from "@/lib/time"
 import logger, { LOG_LEVEL_RANK, type LogLevel, type ReadLogEntry } from "@/lib/logger"
 
 // Console look: a real monospace font so the view mirrors the exported NDJSON.
@@ -50,10 +51,11 @@ function pad(value: number, length: number = 2): string {
 	return String(value).padStart(length, "0")
 }
 
-function formatTimestamp(t: number): string {
+// Always with the date: the log spans weeks.
+export function formatTimestamp(t: number): string {
 	const date = new Date(t)
 
-	return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}.${pad(date.getMilliseconds(), 3)}`
+	return `${simpleDateNoTime(date)} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}.${pad(date.getMilliseconds(), 3)}`
 }
 
 // readEntries() deserializes log lines back into real types (bigint, Map, Set, …) via the shared
@@ -98,11 +100,10 @@ const LogRow = ({ entry, expanded, onToggle }: { entry: ReadLogEntry; expanded: 
 			<Text
 				style={{ fontFamily: MONO }}
 				className="text-xs"
-				numberOfLines={1}
 			>
-				<Text className="text-muted-foreground">{`${formatTimestamp(entry.t)}  `}</Text>
+				<Text className="text-muted-foreground">{`${formatTimestamp(entry.t)} `}</Text>
 				<Text className={cn("font-semibold", levelClass)}>{entry.l.toUpperCase()}</Text>
-				<Text className="text-muted-foreground">{`  ${entry.tag}`}</Text>
+				<Text className="text-muted-foreground">{` ${entry.tag}`}</Text>
 			</Text>
 			{entry.msg.length > 0 && (
 				<Text

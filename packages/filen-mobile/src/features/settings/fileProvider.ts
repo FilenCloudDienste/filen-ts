@@ -92,11 +92,21 @@ export type AuthFileSchema = {
 	thumbnailMemBudget?: number | null
 }
 
+// auth.json is missing, so the provider is off. An auth.json that exists but cannot be read or
+// decrypted is a different failure: the provider may still be running on it.
+export class FileProviderNotEnabledError extends Error {
+	public constructor() {
+		super("setCacheBudget called before enable()")
+
+		this.name = "FileProviderNotEnabledError"
+	}
+}
+
 class FileProvider {
-	// Serializes auth.json writes. enable(), disable(), and setCacheBudget()
-	// all touch the same file via this.write() — without the mutex, a slow
-	// enable() racing setCacheBudget() can leave the JSON half-written or
-	// drop fields.
+	// Serializes auth.json changes. enable(), disable(), and setCacheBudget()
+	// all touch the same file, and each holds the mutex from its read to its
+	// write — otherwise a snapshot read before a concurrent disable() or
+	// enable() would bring back deleted or outdated credentials.
 	private writeMutex = new Semaphore(1)
 
 	private async read(): Promise<AuthFileSchema | null> {
@@ -143,23 +153,31 @@ class FileProvider {
 			throw new Error(`Invalid cache budget: ${totalBytes}`)
 		}
 
-		const current = await this.read()
-
-		if (!current) {
-			throw new Error("setCacheBudget called before enable()")
-		}
-
 		// 25% thumbnails, 75% file cache — preserves the Rust default ratio
 		// (256 MiB : 768 MiB). floor + subtraction guarantees thumb + cache === total
 		// exactly, no rounding overshoot.
 		const thumbnailBudget = Math.floor(totalBytes / 4)
 		const cacheFileBudget = totalBytes - thumbnailBudget
 
-		await this.write({
-			...current,
-			maxThumbnailFilesBudget: thumbnailBudget,
-			maxCacheFilesBudget: cacheFileBudget
-		} satisfies AuthFileSchema)
+		await this.writeMutex.withPermit(async () => {
+			if (!AUTH_FILE.exists) {
+				throw new FileProviderNotEnabledError()
+			}
+
+			const current = await this.read()
+
+			if (!current) {
+				throw new Error("auth.json could not be read")
+			}
+
+			const dek = await getOrCreateAuthDek()
+
+			this.writeUnlocked({
+				...current,
+				maxThumbnailFilesBudget: thumbnailBudget,
+				maxCacheFilesBudget: cacheFileBudget
+			} satisfies AuthFileSchema, dek)
+		})
 	}
 
 	public async disable(): Promise<void> {
@@ -459,18 +477,6 @@ class FileProvider {
 			logger.warn("file-provider", "auth.json encryption migration failed — will retry next launch", { error: e })
 
 			return { freshlyRegistered: false }
-		}
-	}
-
-	private async write(data: AuthFileSchema): Promise<void> {
-		await this.writeMutex.acquire()
-
-		try {
-			const dek = await getOrCreateAuthDek()
-
-			this.writeUnlocked(data, dek)
-		} finally {
-			this.writeMutex.release()
 		}
 	}
 

@@ -89,10 +89,12 @@ import fileProvider, {
 	AUTH_FILE,
 	FILE_PROVIDER_ENABLED_SECURE_STORE_KEY,
 	FILE_PROVIDER_DOMAIN_IDENTIFIER,
-	FILE_PROVIDER_DOMAIN_DISPLAY_NAME
+	FILE_PROVIDER_DOMAIN_DISPLAY_NAME,
+	FileProviderNotEnabledError
 } from "@/features/settings/fileProvider"
 import { fs } from "@/tests/mocks/expoFileSystem"
 import auth from "@/lib/auth"
+import { getOrCreateAuthDek } from "@/features/settings/authFileKey"
 import { Platform } from "@/tests/mocks/reactNative"
 import { registerDomain, unregisterDomain, isDomainRegistered } from "@/modules/file-provider-domain"
 
@@ -405,6 +407,87 @@ describe("fileProvider", () => {
 
 			// auth.json must NOT be recreated by the failed call
 			expect(AUTH_FILE.exists).toBe(false)
+		})
+
+		it("does not re-create auth.json when it overlaps a disable() waiting for the domain removal", async () => {
+			await fileProvider.enable()
+
+			const { promise: removal, resolve: finishRemoval } = Promise.withResolvers<void>()
+
+			vi.mocked(unregisterDomain).mockImplementationOnce(() => removal)
+
+			const disabling = fileProvider.disable()
+
+			await vi.waitFor(() => expect(unregisterDomain).toHaveBeenCalled())
+
+			const settingBudget = fileProvider.setCacheBudget(128 * 1024 * 1024)
+			const rejection = expect(settingBudget).rejects.toThrow("setCacheBudget called before enable()")
+
+			// Lets an unserialized read of the still-present file finish before the delete.
+			await new Promise(resolve => setTimeout(resolve, 0))
+
+			finishRemoval()
+
+			await disabling
+			await rejection
+
+			expect(AUTH_FILE.exists).toBe(false)
+		})
+
+		it("keeps the credentials written by an overlapping enable()", async () => {
+			await fileProvider.enable()
+
+			const { promise: sdkGate, resolve: openSdkGate } = Promise.withResolvers<void>()
+			const clients = await auth.getSdkClients()
+			const freshConfig = { ...clients.authedSdkClient.toSdkConfig(), apiKey: "fresh-api-key" }
+
+			vi.mocked(auth.getSdkClients).mockImplementationOnce(async () => {
+				await sdkGate
+
+				return { authedSdkClient: { toSdkConfig: () => freshConfig } } as unknown as typeof clients
+			})
+
+			const enabling = fileProvider.enable()
+			const settingBudget = fileProvider.setCacheBudget(128 * 1024 * 1024)
+
+			await new Promise(resolve => setTimeout(resolve, 0))
+
+			openSdkGate()
+
+			await Promise.all([enabling, settingBudget])
+
+			const data = JSON.parse(AUTH_FILE.textSync())
+
+			expect(data.sdkConfig.apiKey).toBe("fresh-api-key")
+			expect(data.maxThumbnailFilesBudget + data.maxCacheFilesBudget).toBe(128 * 1024 * 1024)
+		})
+
+		it("rejects with FileProviderNotEnabledError when auth.json is missing", async () => {
+			await expect(fileProvider.setCacheBudget(128 * 1024 * 1024)).rejects.toBeInstanceOf(FileProviderNotEnabledError)
+		})
+
+		it("does not report an unreadable auth.json as a provider that is off", async () => {
+			await fileProvider.enable()
+
+			const before = AUTH_FILE.textSync()
+
+			vi.mocked(getOrCreateAuthDek).mockRejectedValueOnce(new Error("key store unavailable"))
+
+			const error: unknown = await fileProvider.setCacheBudget(128 * 1024 * 1024).catch((e: unknown) => e)
+
+			expect(error).toBeInstanceOf(Error)
+			expect(error).not.toBeInstanceOf(FileProviderNotEnabledError)
+			expect(AUTH_FILE.textSync()).toBe(before)
+			expect(mockSecureStoreData.get(FILE_PROVIDER_ENABLED_SECURE_STORE_KEY)).toBe(true)
+		})
+
+		it("still accepts a budget after a rejected call", async () => {
+			await expect(fileProvider.setCacheBudget(128 * 1024 * 1024)).rejects.toThrow("setCacheBudget called before enable()")
+
+			await fileProvider.enable()
+			await fileProvider.setCacheBudget(128 * 1024 * 1024)
+
+			expect(await fileProvider.cacheBudget()).toBe(128 * 1024 * 1024)
 		})
 	})
 

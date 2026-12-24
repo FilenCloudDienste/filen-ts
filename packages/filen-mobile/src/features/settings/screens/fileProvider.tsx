@@ -10,7 +10,7 @@ import prompts from "@/lib/prompts"
 import { confirmPrompt } from "@/lib/promptFlow"
 import alerts from "@/lib/alerts"
 import secureStore, { useSecureStore } from "@/lib/secureStore"
-import fileProvider, { FILE_PROVIDER_ENABLED_SECURE_STORE_KEY } from "@/features/settings/fileProvider"
+import fileProvider, { FILE_PROVIDER_ENABLED_SECURE_STORE_KEY, FileProviderNotEnabledError } from "@/features/settings/fileProvider"
 import { type Biometric, BIOMETRIC_SECURE_STORE_KEY, useBiometric } from "@/features/settings/biometric"
 import Text from "@/components/ui/text"
 import useDeviceDiskSpace from "@/hooks/useDeviceDiskSpace"
@@ -208,6 +208,14 @@ function FileProviderSettings() {
 								})
 
 								if (!result.success) {
+									// The provider can be turned off while the sheet is open or the write waits
+									// for disable(). There is no cache size to set any more then.
+									if (result.error instanceof FileProviderNotEnabledError) {
+										setEnabled(false)
+
+										return
+									}
+
 									logger.error("file-provider", "setCacheBudget() failed", { bytes, error: result.error })
 									alerts.error(result.error)
 								}

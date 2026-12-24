@@ -2,15 +2,20 @@ import { vi, describe, it, expect, beforeEach } from "vitest"
 
 vi.mock("expo-image-manipulator", () => ({
 	ImageManipulator: { manipulate: vi.fn() },
-	SaveFormat: { JPEG: "jpeg" }
+	SaveFormat: { JPEG: "jpeg", PNG: "png" }
 }))
 vi.mock("@/lib/i18n", async () => await import("@/tests/mocks/i18n"))
 vi.mock("@/constants", () => ({ EXPO_IMAGE_MANIPULATOR_SUPPORTED_EXTENSIONS: new Set([".heic", ".webp"]) }))
 
+import { ImageManipulator } from "expo-image-manipulator"
 import { fs } from "@/tests/mocks/expoFileSystem"
 import { prepareAvatarFileForUpload } from "@/features/settings/avatarUpload"
 
+const RENDERED_URI = "file:///tmp/rendered"
+
 const noopDefer = () => {}
+const resize = vi.fn()
+const saveAsync = vi.fn(async (_options: unknown) => ({ uri: RENDERED_URI }))
 
 // Minimal ImagePickerAsset shape used by the function under test.
 function makeAsset(over: Record<string, unknown> = {}) {
@@ -19,6 +24,8 @@ function makeAsset(over: Record<string, unknown> = {}) {
 		mimeType: "image/jpeg",
 		fileSize: 100,
 		fileName: "img.jpg",
+		width: 4032,
+		height: 3024,
 		...over
 	} as unknown as Parameters<typeof prepareAvatarFileForUpload>[0]["asset"]
 }
@@ -27,21 +34,30 @@ describe("prepareAvatarFileForUpload", () => {
 	beforeEach(() => {
 		fs.clear()
 		vi.clearAllMocks()
+		fs.set(RENDERED_URI, new Uint8Array([2]))
+
+		const context = {
+			resize,
+			renderAsync: vi.fn(async () => ({ saveAsync, release: vi.fn() })),
+			release: vi.fn()
+		}
+
+		resize.mockReturnValue(context)
+		vi.mocked(ImageManipulator.manipulate).mockReturnValue(context as unknown as ReturnType<typeof ImageManipulator.manipulate>)
 	})
 
-	it("returns the original file unchanged for a JPEG (no transcode)", async () => {
+	it("downsizes a JPEG and returns the rendered file", async () => {
 		fs.set("file:///pick/img.jpg", new Uint8Array([1]))
 
 		const file = await prepareAvatarFileForUpload({ asset: makeAsset(), defer: noopDefer })
 
-		expect(file.uri).toBe("file:///pick/img.jpg")
-
-		const { ImageManipulator } = await import("expo-image-manipulator")
-
-		expect(vi.mocked(ImageManipulator.manipulate)).not.toHaveBeenCalled()
+		expect(file.uri).toBe(RENDERED_URI)
+		expect(ImageManipulator.manipulate).toHaveBeenCalledWith("file:///pick/img.jpg", { maxWidth: 512 })
+		expect(resize).toHaveBeenCalledWith({ width: 512 })
+		expect(saveAsync).toHaveBeenCalledWith({ format: "jpeg", compress: 0.9, base64: false })
 	})
 
-	it("returns the original file unchanged for a PNG", async () => {
+	it("downsizes a PNG and keeps it a PNG (transparency)", async () => {
 		fs.set("file:///pick/img.png", new Uint8Array([1]))
 
 		const file = await prepareAvatarFileForUpload({
@@ -49,7 +65,51 @@ describe("prepareAvatarFileForUpload", () => {
 			defer: noopDefer
 		})
 
-		expect(file.uri).toBe("file:///pick/img.png")
+		expect(file.uri).toBe(RENDERED_URI)
+		expect(resize).toHaveBeenCalledWith({ width: 512 })
+		expect(saveAsync).toHaveBeenCalledWith({ format: "png", base64: false })
+	})
+
+	it.each([
+		["a portrait photo is bounded by its height", 3024, 4032, 384],
+		["a wide crop keeps its short side at 128 px", 4000, 500, 1024],
+		["a very tall crop stays small", 400, 8000, 128],
+		["a small image is not enlarged", 300, 200, 300],
+		["a crop with a short side under 128 px is not enlarged", 4000, 100, 4000],
+		["unknown dimensions fall back to the default width", 0, 0, 512]
+	])("resize width: %s", async (_name, width, height, expected) => {
+		fs.set("file:///pick/img.jpg", new Uint8Array([1]))
+
+		await prepareAvatarFileForUpload({ asset: makeAsset({ width, height }), defer: noopDefer })
+
+		expect(resize).toHaveBeenCalledWith({ width: expected })
+	})
+
+	it.each([[""], [null], [undefined]])("accepts a JPEG whose file name is %j", async fileName => {
+		fs.set("file:///pick/img.jpg", new Uint8Array([1]))
+
+		const file = await prepareAvatarFileForUpload({ asset: makeAsset({ fileName }), defer: noopDefer })
+
+		expect(file.uri).toBe(RENDERED_URI)
+	})
+
+	it.each([[""], [null], [undefined]])("checks the extension of the uri when the file name is %j", async fileName => {
+		fs.set("file:///pick/img.heic", new Uint8Array([1]))
+		fs.set("file:///pick/img.gif", new Uint8Array([1]))
+
+		const heic = makeAsset({ uri: "file:///pick/img.heic", mimeType: "image/heic", fileName })
+		const gif = makeAsset({ uri: "file:///pick/img.gif", mimeType: "image/gif", fileName })
+
+		expect((await prepareAvatarFileForUpload({ asset: heic, defer: noopDefer })).uri).toBe(RENDERED_URI)
+		await expect(prepareAvatarFileForUpload({ asset: gif, defer: noopDefer })).rejects.toThrow("avatar_unsupported_format")
+	})
+
+	it("does not check the extension of a JPEG", async () => {
+		fs.set("file:///pick/img.jpg", new Uint8Array([1]))
+
+		const file = await prepareAvatarFileForUpload({ asset: makeAsset({ fileName: "1000012345" }), defer: noopDefer })
+
+		expect(file.uri).toBe(RENDERED_URI)
 	})
 
 	it("throws avatar_upload_failed when the picked file does not exist", async () => {
@@ -72,30 +132,11 @@ describe("prepareAvatarFileForUpload", () => {
 		).rejects.toThrow("avatar_not_an_image")
 	})
 
-	// Falsy-value guard on fileSize and fileName
-	// Line 25: !asset.fileSize fires for 0 (falsy number); !asset.fileName fires for '' and undefined
-
 	it("throws avatar_not_an_image when fileSize is 0 (zero-byte file — falsy guard)", async () => {
 		fs.set("file:///pick/x", new Uint8Array([1]))
 
 		await expect(
 			prepareAvatarFileForUpload({ asset: makeAsset({ uri: "file:///pick/x", fileSize: 0 }), defer: noopDefer })
-		).rejects.toThrow("avatar_not_an_image")
-	})
-
-	it("throws avatar_not_an_image when fileName is empty string (falsy guard)", async () => {
-		fs.set("file:///pick/x", new Uint8Array([1]))
-
-		await expect(
-			prepareAvatarFileForUpload({ asset: makeAsset({ uri: "file:///pick/x", fileName: "" }), defer: noopDefer })
-		).rejects.toThrow("avatar_not_an_image")
-	})
-
-	it("throws avatar_not_an_image when fileName is undefined", async () => {
-		fs.set("file:///pick/x", new Uint8Array([1]))
-
-		await expect(
-			prepareAvatarFileForUpload({ asset: makeAsset({ uri: "file:///pick/x", fileName: undefined }), defer: noopDefer })
 		).rejects.toThrow("avatar_not_an_image")
 	})
 
@@ -110,47 +151,26 @@ describe("prepareAvatarFileForUpload", () => {
 		).rejects.toThrow("avatar_unsupported_format")
 	})
 
-	it("transcodes a supported non-jpeg/png (heic) to JPEG and returns the converted file", async () => {
+	it("transcodes a supported non-jpeg/png (heic) to a downsized JPEG and returns the converted file", async () => {
 		const originalUri = "file:///pick/img.heic"
-		const convertedUri = "file:///tmp/converted.jpg"
 
 		fs.set(originalUri, new Uint8Array([1]))
-		fs.set(convertedUri, new Uint8Array([2]))
-
-		const { ImageManipulator } = await import("expo-image-manipulator")
-		const saveAsync = vi.fn(async () => ({ uri: convertedUri }))
-
-		vi.mocked(ImageManipulator.manipulate).mockReturnValueOnce({
-			renderAsync: vi.fn(async () => ({ saveAsync, release: vi.fn() })), release: vi.fn()
-		} as unknown as ReturnType<typeof ImageManipulator.manipulate>)
 
 		const file = await prepareAvatarFileForUpload({
 			asset: makeAsset({ uri: originalUri, mimeType: "image/heic", fileName: "img.heic" }),
 			defer: noopDefer
 		})
 
-		expect(file.uri).toBe(convertedUri)
-		expect(saveAsync).toHaveBeenCalledWith({ format: "jpeg", base64: false })
+		expect(file.uri).toBe(RENDERED_URI)
+		expect(resize).toHaveBeenCalledWith({ width: 512 })
+		expect(saveAsync).toHaveBeenCalledWith({ format: "jpeg", compress: 0.9, base64: false })
 	})
 
-	it("throws avatar_upload_failed when the transcoded file does not exist", async () => {
-		const originalUri = "file:///pick/img.heic"
+	it("throws avatar_upload_failed when the rendered file does not exist", async () => {
+		fs.set("file:///pick/img.jpg", new Uint8Array([1]))
+		saveAsync.mockResolvedValueOnce({ uri: "file:///tmp/missing.jpg" })
 
-		fs.set(originalUri, new Uint8Array([1]))
-		// convertedUri intentionally NOT set in fs -> convertedFile.exists === false
-
-		const { ImageManipulator } = await import("expo-image-manipulator")
-
-		vi.mocked(ImageManipulator.manipulate).mockReturnValueOnce({
-			renderAsync: vi.fn(async () => ({ saveAsync: vi.fn(async () => ({ uri: "file:///tmp/missing.jpg" })), release: vi.fn() })), release: vi.fn()
-		} as unknown as ReturnType<typeof ImageManipulator.manipulate>)
-
-		await expect(
-			prepareAvatarFileForUpload({
-				asset: makeAsset({ uri: originalUri, mimeType: "image/heic", fileName: "img.heic" }),
-				defer: noopDefer
-			})
-		).rejects.toThrow("avatar_upload_failed")
+		await expect(prepareAvatarFileForUpload({ asset: makeAsset(), defer: noopDefer })).rejects.toThrow("avatar_upload_failed")
 	})
 
 	it("registers temp-file cleanup via defer and the callback deletes the original file", async () => {
@@ -177,17 +197,8 @@ describe("prepareAvatarFileForUpload", () => {
 
 	it("registers converted-file cleanup via defer and the callback deletes the converted file", async () => {
 		const originalUri = "file:///pick/img.heic"
-		const convertedUri = "file:///tmp/converted.jpg"
 
 		fs.set(originalUri, new Uint8Array([1]))
-		fs.set(convertedUri, new Uint8Array([2]))
-
-		const { ImageManipulator } = await import("expo-image-manipulator")
-		const saveAsync = vi.fn(async () => ({ uri: convertedUri }))
-
-		vi.mocked(ImageManipulator.manipulate).mockReturnValueOnce({
-			renderAsync: vi.fn(async () => ({ saveAsync, release: vi.fn() })), release: vi.fn()
-		} as unknown as ReturnType<typeof ImageManipulator.manipulate>)
 
 		const deferred: Array<() => void> = []
 
@@ -201,7 +212,7 @@ describe("prepareAvatarFileForUpload", () => {
 
 		// Both files exist before cleanup
 		expect(fs.has(originalUri)).toBe(true)
-		expect(fs.has(convertedUri)).toBe(true)
+		expect(fs.has(RENDERED_URI)).toBe(true)
 
 		// Invoke all deferred cleanups
 		for (const fn of deferred) {
@@ -210,6 +221,6 @@ describe("prepareAvatarFileForUpload", () => {
 
 		// Both files must have been removed by their respective cleanup callbacks
 		expect(fs.has(originalUri)).toBe(false)
-		expect(fs.has(convertedUri)).toBe(false)
+		expect(fs.has(RENDERED_URI)).toBe(false)
 	})
 })
