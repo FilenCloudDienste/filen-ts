@@ -15,7 +15,8 @@ const {
 	unblockContact,
 	getContacts,
 	deleteContact,
-	createChatOp
+	createChatOp,
+	listChats
 } = vi.hoisted(() => ({
 	sendContactRequest: vi.fn(),
 	listOutgoingContactRequests: vi.fn(),
@@ -27,7 +28,9 @@ const {
 	getContacts: vi.fn(),
 	deleteContact: vi.fn(),
 	// messageContact delegates to chats/lib/actions.ts's own createChat, which calls this same op.
-	createChatOp: vi.fn()
+	createChatOp: vi.fn(),
+	// messageContact looks for an existing 1:1 in the chat list first.
+	listChats: vi.fn()
 }))
 
 vi.mock("@/lib/sdk/client", () => ({
@@ -41,7 +44,8 @@ vi.mock("@/lib/sdk/client", () => ({
 		unblockContact,
 		getContacts,
 		deleteContact,
-		createChat: createChatOp
+		createChat: createChatOp,
+		listChats
 	}
 }))
 
@@ -68,7 +72,9 @@ import {
 import { runBulkOutcomes } from "@/lib/actions/bulk"
 import { mockBlockedContact, mockContact, mockIncoming, mockOutgoing } from "@/tests/support/contactFixtures"
 import { testUuid } from "@/tests/support/uuid"
-import { mockChat } from "@/tests/fixtures/sdk"
+import { mockChat, mockChatParticipant } from "@/tests/fixtures/sdk"
+import { CHATS_QUERY_KEY, markChatsListUnsynced } from "@/features/chats/queries/chats"
+import { socketAuthenticated } from "@/lib/sdk/socketSession"
 
 beforeEach(() => {
 	vi.clearAllMocks()
@@ -453,6 +459,71 @@ describe("removeContact", () => {
 })
 
 describe("messageContact", () => {
+	const self = mockChatParticipant({ userId: 1n, email: "me@filen.io" })
+
+	beforeEach(() => {
+		markChatsListUnsynced()
+		listChats.mockReset().mockResolvedValue([])
+	})
+
+	it("opens the existing 1:1 with the contact and creates nothing", async () => {
+		const contact = mockContact({ userId: 7n })
+		const existing = mockChat({ uuid: testUuid("existing"), participants: [self, mockChatParticipant({ userId: 7n })] })
+		listChats.mockResolvedValueOnce([existing])
+		const onChatReady = vi.fn()
+
+		const outcome = await messageContact(contact, { onChatReady })
+
+		expect(outcome).toEqual({ status: "success" })
+		expect(createChatOp).not.toHaveBeenCalled()
+		expect(onChatReady).toHaveBeenCalledExactlyOnceWith(existing)
+	})
+
+	it("opens the chat it created on the next call, from the synced cache without another read", async () => {
+		socketAuthenticated()
+		const contact = mockContact({ userId: 7n })
+		const created = mockChat({ uuid: testUuid("created"), participants: [self, mockChatParticipant({ userId: 7n })] })
+		createChatOp.mockResolvedValue(created)
+		const onChatReady = vi.fn()
+
+		await messageContact(contact, { onChatReady })
+		await messageContact(contact, { onChatReady })
+
+		expect(createChatOp).toHaveBeenCalledTimes(1)
+		expect(listChats).toHaveBeenCalledTimes(1)
+		expect(onChatReady.mock.calls).toEqual([[created], [created]])
+	})
+
+	it("creates a chat when the contact is only in a group chat", async () => {
+		const contact = mockContact({ userId: 7n })
+		const group = mockChat({
+			uuid: testUuid("group"),
+			participants: [self, mockChatParticipant({ userId: 7n }), mockChatParticipant({ userId: 8n })]
+		})
+		listChats.mockResolvedValueOnce([group])
+		const created = mockChat({ uuid: testUuid("created") })
+		createChatOp.mockResolvedValueOnce(created)
+		const onChatReady = vi.fn()
+
+		await messageContact(contact, { onChatReady })
+
+		expect(createChatOp).toHaveBeenCalledExactlyOnceWith([contact])
+		expect(onChatReady).toHaveBeenCalledExactlyOnceWith(created)
+	})
+
+	it("returns the error outcome and creates nothing when the chat list cannot be read", async () => {
+		const dto = sdkDto("Timeout")
+		listChats.mockRejectedValue(dto)
+		const onChatReady = vi.fn()
+
+		const outcome = await messageContact(mockContact(), { onChatReady })
+
+		expect(outcome).toEqual({ status: "error", dto })
+		expect(createChatOp).not.toHaveBeenCalled()
+		expect(onChatReady).not.toHaveBeenCalled()
+		expect(testQueryClient.getQueryData(CHATS_QUERY_KEY)).toBeUndefined()
+	})
+
 	it("creates a chat with just the target contact and reports it ready via onChatReady", async () => {
 		const contact = mockContact()
 		const chat = mockChat()

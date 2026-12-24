@@ -132,4 +132,55 @@ describe("ContactsList with many contacts", () => {
 
 		expect(second.getAttribute("aria-selected")).toBe("false")
 	})
+
+	function scrollList(top: number): HTMLElement {
+		const scroller = contactsListbox().closest("section")?.parentElement?.parentElement
+
+		if (scroller === null || scroller === undefined) {
+			throw new Error("no scroller")
+		}
+
+		act(() => {
+			scroller.scrollTop = top
+			scroller.dispatchEvent(new Event("scroll"))
+		})
+
+		return scroller
+	}
+
+	it("starts a new search and another section at the top", () => {
+		const { rerender } = render(createElement(ContactsList, { section: "all" }))
+		const scroller = scrollList(16_500)
+
+		fireEvent.change(screen.getByRole("searchbox"), { target: { value: "user1" } })
+
+		expect(scroller.isConnected).toBe(true)
+		expect(scroller.scrollTop).toBe(0)
+
+		scrollList(3_000)
+		rerender(createElement(ContactsList, { section: "contacts" }))
+
+		expect(scroller.isConnected).toBe(true)
+		expect(scroller.scrollTop).toBe(0)
+	})
+
+	it("keeps the position when the contacts change or the search gains only a space", () => {
+		const { rerender } = render(createElement(ContactsList, { section: "contacts" }))
+		const scroller = scrollList(16_500)
+		const all = data.contacts
+
+		try {
+			data.contacts = all.slice(1)
+			rerender(createElement(ContactsList, { section: "contacts" }))
+
+			expect(within(contactsListbox()).getAllByRole("option")[0]?.getAttribute("aria-setsize")).toBe("499")
+			expect(scroller.scrollTop).toBe(16_500)
+		} finally {
+			data.contacts = all
+		}
+
+		fireEvent.change(screen.getByRole("searchbox"), { target: { value: " " } })
+
+		expect(scroller.scrollTop).toBe(16_500)
+	})
 })

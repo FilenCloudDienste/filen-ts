@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react"
+import { useLayoutEffect, useMemo, useRef, type KeyboardEvent, type ReactNode, type RefObject } from "react"
 import { defaultRangeExtractor } from "@tanstack/virtual-core"
 import { useVirtualList } from "@/lib/virtualList"
 import { cn } from "@filen/shared"
@@ -20,6 +20,8 @@ export interface ContactSectionView {
 
 export interface ContactSectionsListProps {
 	sections: readonly ContactSectionView[]
+	// The section and search the rows come from: a change starts the list at its top.
+	viewKey: string
 	// Room below the last section (the floating bulk bar's, while it shows).
 	bottomPadding: number
 	activeIndexFor: (section: ContactSectionKey, uuids: readonly string[]) => number
@@ -89,13 +91,14 @@ function flatSections(sections: readonly ContactSectionView[]): { items: FlatIte
 // known without measuring. Each section's cursor row stays mounted, so Tab always reaches its listbox.
 export function ContactSectionsList({
 	sections,
+	viewKey,
 	bottomPadding,
 	activeIndexFor,
 	onKeyDown,
 	renderRow,
 	revealRef
 }: ContactSectionsListProps) {
-	const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null)
+	const scrollRef = useRef<HTMLDivElement>(null)
 	// Memoized by hand: the key and size functions capture it, which holds it mutable across the hook call, so the
 	// compiler would rebuild it, and those functions with it (laying out every row again), on every render.
 	const { items, layouts } = useMemo(() => flatSections(sections), [sections])
@@ -111,7 +114,7 @@ export function ContactSectionsList({
 
 	const list = useVirtualList({
 		count: items.length,
-		getScrollElement: () => scrollElement,
+		getScrollElement: () => scrollRef.current,
 		estimateSize: index => {
 			const item = items[index]
 
@@ -171,6 +174,13 @@ export function ContactSectionsList({
 			}
 		}
 	})
+
+	// Another section or search reads from its top. Rows that change under the same one keep the position.
+	useLayoutEffect(() => {
+		if (scrollRef.current !== null) {
+			scrollRef.current.scrollTop = 0
+		}
+	}, [viewKey])
 
 	const virtualItems = list.virtualItems
 
@@ -255,7 +265,7 @@ export function ContactSectionsList({
 
 	return (
 		<div
-			ref={setScrollElement}
+			ref={scrollRef}
 			className="flex-1 scrollbar-gutter-stable overflow-y-auto px-4"
 		>
 			<div

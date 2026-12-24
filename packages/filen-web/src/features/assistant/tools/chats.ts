@@ -16,7 +16,7 @@ import { chatsQueryRead } from "@/features/chats/queries/chats"
 import { chatMessagesQueryGet, chatMessagesQueryRead } from "@/features/chats/queries/chatMessages"
 import { chatHasUnread } from "@/features/chats/lib/unread.logic"
 import { chatsWithoutBlockedOneOnOne, filterChats } from "@/features/chats/components/chatsSidebar.logic"
-import { isChatUndecryptable, messageSenderName, otherParticipants } from "@/features/chats/lib/sort"
+import { findDirectChat, isChatUndecryptable, messageSenderName, otherParticipants } from "@/features/chats/lib/sort"
 import { isOwnMessage, isSenderBlocked } from "@/features/chats/lib/sender"
 import { isOverLimit } from "@/features/chats/lib/composer.logic"
 import { loadDraft } from "@/features/chats/lib/drafts"
@@ -133,9 +133,8 @@ export const findContactsTool: ToolAdapter = async (input, scope) => {
 	}
 
 	const [{ contacts }, chats] = await Promise.all([contactsQueryRead(), chatsQueryRead()])
-	const userId = currentUserId()
 	const blocked = blockedUsers()
-	const visibleChats = chatsWithoutBlockedOneOnOne(chats, userId, blocked)
+	const visibleChats = chatsWithoutBlockedOneOnOne(chats, currentUserId(), blocked)
 	const matches = contacts.filter(
 		contact =>
 			!isBlocked(contact, blocked) &&
@@ -144,11 +143,7 @@ export const findContactsTool: ToolAdapter = async (input, scope) => {
 				: contact.email.toLowerCase() === address)
 	)
 	const rows = matches.slice(0, CONTACT_LIMIT).map(contact => {
-		const chat = visibleChats.find(candidate => {
-			const others = otherParticipants(candidate, userId)
-
-			return others.length === 1 && others[0]?.userId === contact.userId && !isChatUndecryptable(candidate)
-		})
+		const chat = findDirectChat(visibleChats, contact.userId)
 
 		return {
 			name: participantName(contact),

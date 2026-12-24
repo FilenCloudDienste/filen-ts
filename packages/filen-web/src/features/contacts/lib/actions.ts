@@ -9,6 +9,8 @@ import {
 import { asErrorDTO } from "@/lib/sdk/errors"
 import { attemptOp, runOp, type VoidActionOutcome } from "@/lib/actions/outcome"
 import { createChat } from "@/features/chats/lib/actions"
+import { findDirectChat } from "@/features/chats/lib/sort"
+import { chatsQueryRead } from "@/features/chats/queries/chats"
 
 export type { VoidActionOutcome }
 
@@ -77,24 +79,39 @@ export async function cancelRequest(uuid: string): Promise<VoidActionOutcome> {
 	return { status: "success" }
 }
 
-// ── Message (starts or opens a 1:1 chat with the contact) ────────────────
+// ── Message (opens or starts a 1:1 chat with the contact) ────────────────
 
 export interface MessageContactOptions {
-	// Fired once the chat exists (freshly created, or an existing 1:1 the SDK's own create op reused)
+	// Fired once the chat exists (the 1:1 already in the chat list, or a freshly created one)
 	// — the caller's chance to navigate straight into it. Mirrors chats/lib/actions.ts's own
 	// beforeCacheRemoval callback shape (leaveChat/deleteChat): the mutation layer never navigates
 	// itself, it just reports readiness.
 	onChatReady?: (chat: Chat) => void
 }
 
-// Reuses the exact same chats/lib/actions.ts create path CreateChatDialog already calls (a single-
-// contact array), rather than a parallel "start a chat" implementation living in contacts — there is
-// only ever one way this app creates a chat.
+// The SDK's create op always makes a new conversation, so an existing 1:1 is looked up first, in the chat list's
+// cache while it is synced. A list that cannot be read is an error, never a reason to create: the chat could be a
+// duplicate. Creating goes through the same chats/lib/actions.ts path as CreateChatDialog, which always starts a
+// new conversation.
 export async function messageContact(contact: Contact, opts?: MessageContactOptions): Promise<VoidActionOutcome> {
+	const chats = await attemptOp(chatsQueryRead())
+
+	if (chats.status === "error") {
+		return chats
+	}
+
+	const existing = findDirectChat(chats.item, contact.userId)
+
+	if (existing !== undefined) {
+		opts?.onChatReady?.(existing)
+
+		return { status: "success" }
+	}
+
 	const outcome = await createChat([contact])
 
 	if (outcome.status === "error") {
-		return { status: "error", dto: outcome.dto }
+		return outcome
 	}
 
 	opts?.onChatReady?.(outcome.item)

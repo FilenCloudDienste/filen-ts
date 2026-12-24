@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react"
+import { useLayoutEffect, useRef, type ReactNode } from "react"
 import { AddContactDialog } from "@/features/contacts/components/addContactDialog"
 import { useTranslation } from "react-i18next"
 import { CheckIcon, UsersIcon } from "lucide-react"
@@ -104,6 +104,7 @@ export function ContactPickerList({
 				selected={selected}
 				onToggle={onToggle}
 				ariaLabel={ariaLabel}
+				filter={filter}
 			/>
 		)
 	}
@@ -135,17 +136,21 @@ export function ContactPickerRows({
 	contacts,
 	selected,
 	onToggle,
-	ariaLabel
+	ariaLabel,
+	filter
 }: {
 	contacts: readonly Contact[]
 	selected: ReadonlySet<string>
 	onToggle: (uuid: string) => void
 	ariaLabel: string
+	// The filter text the contacts match: a change starts the list at its top.
+	filter?: string
 }) {
-	const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null)
+	const filterKey = filter?.trim()
+	const scrollRef = useRef<HTMLDivElement>(null)
 	const list = useVirtualList({
 		count: contacts.length,
-		getScrollElement: () => scrollElement,
+		getScrollElement: () => scrollRef.current,
 		estimateSize: () => ROW_HEIGHT,
 		paddingStart: LIST_PADDING,
 		paddingEnd: LIST_PADDING - 2,
@@ -153,9 +158,16 @@ export function ContactPickerRows({
 		getItemKey: index => contacts[index]?.uuid ?? index
 	})
 
+	// Another filter's matches read from their top. Contacts that change under the same one keep the position.
+	useLayoutEffect(() => {
+		if (scrollRef.current !== null) {
+			scrollRef.current.scrollTop = 0
+		}
+	}, [filterKey])
+
 	return (
 		<div
-			ref={setScrollElement}
+			ref={scrollRef}
 			role="listbox"
 			aria-multiselectable="true"
 			aria-label={ariaLabel}

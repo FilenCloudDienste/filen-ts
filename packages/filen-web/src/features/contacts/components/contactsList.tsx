@@ -106,6 +106,8 @@ export function ContactsList({ section }: { section: ContactsSectionFilter }) {
 	// Accept has no confirm dialog to carry a pending state, and its row stays until the op resolves: a
 	// second click meanwhile would send a duplicate accept for a request the first is consuming.
 	const accepting = useInFlightKeys()
+	// Message has no pending state either: a second click before the first created its chat would create another.
+	const messaging = useInFlightKeys()
 
 	const contactsQuery = useContactsQuery()
 	const requestsQuery = useContactRequestsQuery()
@@ -325,15 +327,23 @@ export function ContactsList({ section }: { section: ContactsSectionFilter }) {
 		})
 	}
 
-	// Row menu "Message": creates-or-opens a 1:1 chat with the contact, then navigates straight into
-	// it — no confirm (mirrors mobile's own one-click row handler), LABEL-FIRST toast on failure,
+	// Row "Message" (button, menu and shortcut): opens the 1:1 chat with the contact, or creates it, then
+	// navigates straight into it — no confirm (mirrors mobile's own one-click row handler), LABEL-FIRST toast on failure,
 	// matching every other singular contact action's convention.
 	async function handleMessage(contact: Contact): Promise<void> {
+		const claimed = messaging.claim([contact.uuid])
+
+		if (claimed.length === 0) {
+			return
+		}
+
 		const outcome = await messageContact(contact, {
 			onChatReady: chat => {
 				void navigate({ to: "/chats/$uuid", params: { uuid: chat.uuid } })
 			}
 		})
+
+		messaging.release(claimed)
 
 		if (outcome.status === "error") {
 			toast.error(errorLabel(outcome.dto))
@@ -769,6 +779,7 @@ export function ContactsList({ section }: { section: ContactsSectionFilter }) {
 				) : (
 					<ContactSectionsList
 						sections={sectionViews}
+						viewKey={`${section}:${search.trim()}`}
 						bottomPadding={selected.total >= BULK_BAR_MIN_SELECTION ? BULK_BAR_PADDING : LIST_PADDING_BOTTOM}
 						activeIndexFor={selection.activeIndexFor}
 						onKeyDown={selection.handleKeyDown}

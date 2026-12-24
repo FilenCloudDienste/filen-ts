@@ -93,4 +93,23 @@ describe("ContactPickerRows", () => {
 
 		expect(onToggle).toHaveBeenCalledWith(contacts[1]?.uuid)
 	})
+
+	it("starts a changed filter's matches at their top, and keeps the position when only the rows change", () => {
+		const props = { selected: new Set<string>(), onToggle: vi.fn(), ariaLabel: "Contacts" }
+		const { rerender } = render(createElement(ContactPickerRows, { ...props, contacts, filter: "" }))
+		const listbox = screen.getByRole("listbox", { name: "Contacts" })
+
+		act(() => {
+			listbox.scrollTop = 5000
+			listbox.dispatchEvent(new Event("scroll"))
+		})
+
+		rerender(createElement(ContactPickerRows, { ...props, contacts: contacts.slice(1), filter: " " }))
+
+		expect(listbox.scrollTop).toBe(5000)
+
+		rerender(createElement(ContactPickerRows, { ...props, contacts: contacts.slice(100), filter: "user" }))
+
+		expect(listbox.scrollTop).toBe(0)
+	})
 })

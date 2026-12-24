@@ -7,6 +7,7 @@ import {
 	chatTitle,
 	compareBySentTimestamp,
 	compareMessagesForDisplay,
+	findDirectChat,
 	isChatOwner,
 	isChatUndecryptable,
 	isLastMessageFromBlocked,
@@ -91,6 +92,52 @@ describe("otherParticipants", () => {
 		const participants = [mockParticipant({ userId: 1n }), mockParticipant({ userId: 2n })]
 
 		expect(otherParticipants(mockChat({ participants }), undefined)).toEqual(participants)
+	})
+})
+
+describe("findDirectChat", () => {
+	const self = mockParticipant({ userId: 1n })
+	const other = mockParticipant({ userId: 2n, email: "b@example.com" })
+	const third = mockParticipant({ userId: 3n, email: "c@example.com" })
+	const pair = [self, other]
+
+	it("finds the 1:1 with the user, one without messages included", () => {
+		const direct = mockChat({ uuid: testUuid("direct"), participants: pair })
+
+		expect(findDirectChat([mockChat({ uuid: testUuid("other"), participants: [self, third] }), direct], 2n)).toBe(direct)
+	})
+
+	it("skips groups, chats the user left and undecryptable chats", () => {
+		const chats = [
+			mockChat({ participants: [self, other, third] }),
+			mockChat({ participants: [self] }),
+			mockUndecryptableChat({ participants: pair })
+		]
+
+		expect(findDirectChat(chats, 2n)).toBeUndefined()
+	})
+
+	it("takes the most recently active of several", () => {
+		const empty = mockChat({ uuid: testUuid("empty"), participants: pair })
+		const older = mockChat({ uuid: testUuid("older"), participants: pair, lastMessage: mockMessage({ sentTimestamp: 1_000n }) })
+		const newer = mockChat({ uuid: testUuid("newer"), participants: pair, lastMessage: mockMessage({ sentTimestamp: 2_000n }) })
+
+		expect(findDirectChat([empty, older, newer], 2n)).toBe(newer)
+		expect(findDirectChat([newer, older, empty], 2n)).toBe(newer)
+	})
+
+	it("takes an unnamed chat over a named one, and a named one when it is the only match", () => {
+		const named = mockChat({
+			uuid: testUuid("named"),
+			name: "Team",
+			participants: pair,
+			lastMessage: mockMessage({ sentTimestamp: 2_000n })
+		})
+		const unnamed = mockChat({ uuid: testUuid("unnamed"), name: "", participants: pair })
+
+		expect(findDirectChat([named, unnamed], 2n)).toBe(unnamed)
+		expect(findDirectChat([unnamed, named], 2n)).toBe(unnamed)
+		expect(findDirectChat([named], 2n)).toBe(named)
 	})
 })
 

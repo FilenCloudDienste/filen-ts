@@ -1,4 +1,4 @@
-import { chatDisplayNameCore, compareIds, EMPTY_BLOCKED_USERS, contactDisplayName, type BlockedUsers } from "@filen/shared"
+import { chatDisplayNameCore, compareChats, compareIds, EMPTY_BLOCKED_USERS, contactDisplayName, type BlockedUsers } from "@filen/shared"
 import type { Chat, ChatMessagePartial, ChatParticipant } from "@filen/sdk-rs"
 import { safeAvatarUrl } from "@/lib/avatarUrl"
 import { isSenderBlocked } from "@/features/chats/lib/sender"
@@ -31,6 +31,29 @@ export function isChatOwner(chat: Chat, userId: bigint | undefined): boolean {
 // The participants other than the viewer. Returns a new array.
 export function otherParticipants(chat: Chat, userId: bigint | undefined): ChatParticipant[] {
 	return chat.participants.filter(p => p.userId !== userId)
+}
+
+function isUnnamed(chat: Chat): boolean {
+	return (chat.name ?? "") === ""
+}
+
+// The viewer's 1:1 with a user, or undefined. Of several, an unnamed one first (a named one may be a group the others
+// left), then the most recently active; one without messages counts too. Reads no viewer id: every listed chat has the
+// viewer as a participant, so two participants are the viewer and the user.
+export function findDirectChat(chats: readonly Chat[], userId: bigint): Chat | undefined {
+	let best: Chat | undefined
+
+	for (const chat of chats) {
+		if (chat.participants.length !== 2 || !chat.participants.some(p => p.userId === userId) || isChatUndecryptable(chat)) {
+			continue
+		}
+
+		if (best === undefined || (isUnnamed(chat) === isUnnamed(best) ? compareChats(chat, best) < 0 : isUnnamed(chat))) {
+			best = chat
+		}
+	}
+
+	return best
 }
 
 // Display-name derivation for unnamed chats: an explicit chat.name wins, else the other
