@@ -1,9 +1,12 @@
 import { describe, expect, it } from "vitest"
 import { Region, type DocumentLayout } from "@filen/office/core/docx"
+import type { PagedEditor } from "@filen/office/core/docx/paged"
+import { saveDocx } from "@filen/office/core/docx/write"
+import { editHeader } from "../core/docx/stories/headers"
 import { NUMBERING_PART, STYLES_PART } from "./docxEditFixtures"
 import { buildDocx, type SyntheticDocx } from "./docxSynthetic"
 import { layOut, pageLines } from "./layoutFixtures"
-import { pagedEditor, settleAll } from "./pagedFixtures"
+import { pageDigest, pagedEditor, savedDigest, settleAll } from "./pagedFixtures"
 
 // STYLEREF in headers and footers (ECMA-376 Part 1 §17.16.5.59): each page shows the first paragraph in the style
 // on it (\l: the last), else the last one before it, else the first in the document, as Word computes it per page.
@@ -170,6 +173,144 @@ describe("STYLEREF in headers and footers", () => {
 		session.dispatch(session.state.tr.setNodeAttribute(at, "styleId", "Normal").setNodeAttribute(0, "styleId", null))
 		await settleAll(editor)
 		expect(region(editor.layout, Region.HEADER)[0]).toBe("Stored")
+		editor.dispose()
+	})
+
+	it("leaves out text boxes and tracked deletions when it looks for text in a character style", async () => {
+		const entry = (word: string): string => `<w:r><w:rPr><w:rStyle w:val="Entry"/></w:rPr><w:t>${word}</w:t></w:r>`
+		const plain = '<w:r><w:t xml:space="preserve"> x </w:t></w:r>'
+		const box = (word: string, rPr = ""): string =>
+			`<w:r>${rPr}<w:pict><v:shape id="b" type="#_x0000_t202" style="position:absolute;margin-left:300pt;margin-top:0;width:80pt;height:30pt"><v:textbox><w:txbxContent><w:p>${entry(word)}</w:p></w:txbxContent></v:textbox></v:shape></w:pict></w:r>`
+		const deleted =
+			'<w:del w:id="1" w:author="A" w:date="2026-01-01T00:00:00Z"><w:r><w:rPr><w:rStyle w:val="Entry"/></w:rPr><w:delText>gone</w:delText></w:r></w:del>'
+		const cases: readonly (readonly [string, string])[] = [
+			// A box before the text, and in the middle of it.
+			[`<w:p>${box("box")}${entry("apple")}</w:p><w:p>${entry("later")}</w:p>`, "apple | later"],
+			[`<w:p>${entry("app")}${box("box", '<w:rPr><w:rStyle w:val="Entry"/></w:rPr>')}${entry("le")}</w:p>`, "apple | apple"],
+			[`<w:p>${deleted}${plain}${entry("apple")}</w:p>`, "apple | apple"],
+			[`<w:p>${entry("apple")}</w:p><w:p>${deleted}</w:p>`, "apple | apple"],
+			// A run holding a break alone.
+			[`<w:p><w:r><w:rPr><w:rStyle w:val="Entry"/></w:rPr><w:br/></w:r>${plain}${entry("apple")}</w:p>`, "apple | apple"]
+		]
+
+		for (const [body, shown] of cases) {
+			const result = await layOut(buildDocx(spec(body, fields("STYLEREF Entry", "STYLEREF Entry \\l"))))
+
+			expect(region(result, Region.HEADER)).toEqual([shown])
+		}
+	})
+
+	it("leaves out a heading deleted whole with tracked changes, not one left empty", async () => {
+		const mark = '<w:del w:id="2" w:author="A" w:date="2026-01-01T00:00:00Z"/>'
+		const deleted = (paragraph: string): string =>
+			`<w:p><w:pPr><w:pStyle w:val="Heading1"/>${paragraph}</w:pPr><w:del w:id="1" w:author="A" w:date="2026-01-01T00:00:00Z"><w:r><w:delText>gone</w:delText></w:r></w:del></w:p>`
+		const shown = async (body: string): Promise<string[]> =>
+			region(await layOut(buildDocx(spec(body, fields('STYLEREF "Heading 1"', 'STYLEREF "Heading 1" \\l')))), Region.HEADER)
+
+		expect(await shown(deleted(`<w:rPr>${mark}</w:rPr>`) + p("text") + heading("Alpha"))).toEqual(["Alpha | Alpha"])
+		expect(await shown(deleted("") + p("text") + heading("Alpha"))).toEqual([" | Alpha"])
+	})
+
+	it("comes up to date on every page before the first heading when that changes, goes or another comes first", async () => {
+		const front = ["one", "two", "three"].map(text => p(text) + PAGE_BREAK).join("")
+		const bytes = buildDocx(
+			spec(
+				front + p("four") + heading("Alpha") + p("text") + PAGE_BREAK + heading("Beta") + p("end"),
+				fields('STYLEREF "Heading 1"', "STYLEREF Entry")
+			)
+		)
+		const { editor, pkg, context } = await pagedEditor(bytes)
+		const session = editor.session
+		const positionOf = (text: string): number => {
+			let found = -1
+
+			session.state.doc.descendants((node, pos) => {
+				if (node.isTextblock && node.textContent === text) found = pos
+			})
+
+			expect(found).toBeGreaterThanOrEqual(0)
+
+			return found
+		}
+		const settled = async (headings: readonly string[]): Promise<void> => {
+			await settleAll(editor)
+			expect(region(editor.layout, Region.HEADER)).toEqual(headings.map(text => `${text} | Stored`))
+
+			const saved = await saveDocx({ pkg, context, sessions: [session] })
+
+			expect(pageDigest(editor.layout)).toEqual(await savedDigest(saved.bytes ?? new Uint8Array()))
+		}
+
+		await settled(["Alpha", "Alpha", "Alpha", "Alpha", "Beta"])
+
+		const at = positionOf("Alpha")
+
+		// Twice, the pages before not shown in between.
+		editor.setVisible(3, 3)
+		session.dispatch(session.state.tr.insertText("Omeg", at + 1, at + 6))
+		session.dispatch(session.state.tr.insertText("a", at + 5))
+		await settled(["Omega", "Omega", "Omega", "Omega", "Beta"])
+
+		session.dispatch(session.state.tr.setNodeAttribute(at, "styleId", "Normal"))
+		await settled(["Beta", "Beta", "Beta", "Beta", "Beta"])
+
+		// None left: the stored result.
+		session.dispatch(session.state.tr.setNodeAttribute(positionOf("Beta"), "styleId", "Normal"))
+		await settled(["Stored", "Stored", "Stored", "Stored", "Stored"])
+
+		session.dispatch(session.state.tr.setNodeAttribute(positionOf("three"), "styleId", "Heading1"))
+		await settled(["three", "three", "three", "three", "three"])
+		editor.dispose()
+	})
+
+	it("shows on every page when it is inserted into a header or footer", async () => {
+		const books: readonly (readonly [string, readonly string[]])[] = [
+			[["Alpha", "Beta", "Gamma"].map((text, k) => heading(text, 1, k > 0) + p("x")).join(""), ["Alpha", "Beta", "Gamma"]],
+			// The first heading on a later page, and one without any after it.
+			[
+				p("front") + PAGE_BREAK + p("matter") + heading("Alpha", 1, true) + PAGE_BREAK + p("x") + heading("Beta", 1, true) + p("y"),
+				["Alpha", "Alpha", "Alpha", "Alpha", "Beta"]
+			]
+		]
+		const insert = async (editor: PagedEditor, kind: "header" | "footer", page: number): Promise<void> => {
+			expect(editHeader(editor, kind, page)).toBe(true)
+			expect(await editor.execute({ type: "insert.field", instruction: ' STYLEREF "Heading 1" ' })).toBe(true)
+		}
+
+		for (const [body, headings] of books) {
+			for (const kind of ["header", "footer"] as const) {
+				// The header looks for another style already.
+				const { editor } = await pagedEditor(buildDocx(spec(body, fields("STYLEREF Entry"), p("Foot "))))
+				const at = kind === "header" ? Region.HEADER : Region.FOOTER
+				const rest = kind === "header" ? "Stored" : "Foot "
+
+				await settleAll(editor)
+				editor.setVisible(headings.length - 1, headings.length - 1)
+				await insert(editor, kind, headings.length - 1)
+				await settleAll(editor)
+				expect(region(editor.layout, at)).toEqual(headings.map(text => text + rest))
+
+				await editor.execute({ type: "history.undo" })
+				await settleAll(editor)
+				expect(region(editor.layout, at)).toEqual(headings.map(() => rest))
+
+				await editor.execute({ type: "history.redo" })
+				await settleAll(editor)
+				expect(region(editor.layout, at)).toEqual(headings.map(text => text + rest))
+				editor.dispose()
+			}
+		}
+	})
+
+	it("lays out the headers alone when an edit of one brings no other style", async () => {
+		const { editor } = await pagedEditor(buildDocx(spec(BOOK, fields('STYLEREF "Heading 1"'))))
+
+		await settleAll(editor)
+		expect(editHeader(editor, "header", 0)).toBe(true)
+		editor.session.dispatch(editor.session.state.tr.insertText("H ", 1))
+		expect(editor.layout.final).toBe(true)
+		await settleAll(editor)
+		expect(region(editor.layout, Region.HEADER)).toEqual(["H Alpha", "H Alpha", "H Alpha", "H Beta"])
 		editor.dispose()
 	})
 

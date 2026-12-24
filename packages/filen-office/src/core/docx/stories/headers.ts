@@ -86,7 +86,8 @@ function titlePageOf(editor: PagedEditor, section: Section): boolean {
 	return section.sectPr >= 0 && body.context.store.section(document, section.sectPr).titlePage === true
 }
 
-// The type of header and footer page `page` shows, and its section (as layout laid it out).
+// The type of header and footer page `page` shows, and its section (as layout laid it out); undefined for a page
+// left blank before a section, which shows none.
 export function shownType(editor: PagedEditor, page: number): { readonly section: number; readonly type: DocxHeaderType } | undefined {
 	const list = editor.pageInfo(page)
 	const sections = editor.edits.model.sections
@@ -94,9 +95,13 @@ export function shownType(editor: PagedEditor, page: number): { readonly section
 
 	if (list === undefined || section === undefined) return undefined
 
-	const first = page === 0 || editor.pageInfo(page - 1)?.section !== list.section
+	// A page a layout under way has not reached again: its section's first when the page before is another's.
+	const opens =
+		editor.layout.anchors[page]?.opens ?? (page === 0 || editor.pageInfo(page - 1)?.section !== list.section ? "first" : "next")
 
-	if (first && titlePageOf(editor, section)) return { section: list.section, type: "first" }
+	if (opens === "blank") return undefined
+
+	if (opens === "first" && titlePageOf(editor, section)) return { section: list.section, type: "first" }
 	if (evenAndOddHeaders(editor.body.session.context, editor.body.session.state.doc) && list.number % 2 === 0)
 		return { section: list.section, type: "even" }
 

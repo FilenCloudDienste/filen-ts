@@ -19,7 +19,7 @@ import { PropsStore } from "../props/store"
 import type { ResolvedSectionProps } from "../props/types"
 import type { Numbering } from "../numbering/numbering"
 import { headingLevel, type DocxStyles } from "../styles/styles"
-import { resolveSection, type PropertyResolver } from "../styles/resolve"
+import { resolveSection, type PropertyResolver, type TableFormat } from "../styles/resolve"
 import { chapterSeparator, pageNumberText, type PageValues, type StoryContext, type StyleRefPage, type StyleRefTexts } from "./content"
 import { REF_SPAN, ref, refItem, refPart, type BodyBlocks, type LayoutEdits } from "./edits"
 import { fieldInfo, styleRefKey, type FieldCodes, type StyleRefHit } from "./fields"
@@ -66,7 +66,17 @@ import {
 } from "./styles"
 import { LaidTables } from "./laidTables"
 import { documentPageColor } from "./pageColor"
-import { laidRows, sameNumbers, tableGrid, type TableSnapshot } from "./table"
+import {
+	cellFormat,
+	cellItems,
+	laidRows,
+	leadingHeaderRows,
+	rowFormat,
+	sameNumbers,
+	tableGrid,
+	type LaidRows,
+	type TableSnapshot
+} from "./table"
 import {
 	TurnFlag,
 	sectionUpright,
@@ -166,6 +176,9 @@ export interface PageAnchor {
 	readonly row: number
 	// Inside a paragraph: the offset into its laid-out text where the page's first line starts; 0 otherwise.
 	readonly offset: number
+	// "first": its section starts the page; "blank": left empty before a section starting on an odd or even page;
+	// "next": any other, also one whose section started below or beside another's text on the page before.
+	readonly opens: "first" | "blank" | "next"
 }
 
 // A Word page break (w:lastRenderedPageBreak) located in this layout: the page its line landed on and the
@@ -701,6 +714,8 @@ interface PageRecord {
 	readonly frame: PageFrame
 	// Something on it was placed by whether the page is odd or even.
 	readonly parity: boolean
+	// The STYLEREF styles neither the page nor those before it hold: it shows the document's first in each, if any.
+	readonly documentFirsts: readonly string[]
 	// Pages back to the page a keep-with-next chain moved off while the block it ran out of room at there is
 	// still to come here or later (0: none).
 	readonly keep: number
@@ -892,9 +907,13 @@ class Paginator {
 	// The styles those fields look for (undefined until read), and by key the first in each in the whole body,
 	// what a page before the first shows: kept across restarts until an edit may change it (styleRefsEdited).
 	private styleRefTargets: StyleRefTargets | undefined = undefined
+	// The styles pages are laid out with (styleRefTargets' keys when last read), kept when that is forgotten.
+	private styleRefKeys: readonly string[] = NO_KEYS
 	private readonly styleRefFirsts = new Map<string, StyleRefFirst>()
 	// The body's blocks as the edit styleRefsEdited last saw left them.
 	private styleRefBlocks: BodyBlocks | undefined = undefined
+	// The open page's PageRecord.documentFirsts.
+	private pageDocumentFirsts: readonly string[] = NO_KEYS
 	private frame: PageFrame = { width: 816, height: 1056, marginLeft: 96, marginRight: 96, marginTop: 96, marginBottom: 96, odd: true }
 	// The page the body lays out on: `frame`, or the turned frame of a page whose text runs sideways.
 	private bodyFrame: PageFrame = this.frame
@@ -903,15 +922,19 @@ class Paginator {
 	private headerBottom = 0
 	private footerTop = 0
 	private pageSection = 0
+	// The open page is left blank, without a header, footer or borders: its section starts on the next (nextSection).
+	private blankPage = false
 	// The properties of the section the open page belongs to.
 	private pageProps: ResolvedSectionProps = resolveSection({})
 	// The sections on the open page in order, the one it opened in first: line numbering is per section.
 	private readonly pageSections: PageSectionRun[] = []
-	private anchor: PageAnchor = { section: 0, story: -1, block: -1, part: -1, index: -1, row: -1, offset: 0 }
+	private anchor: PageAnchor = { section: 0, story: -1, block: -1, part: -1, index: -1, row: -1, offset: 0, opens: "first" }
 	// The section line numbers were last counted in.
 	private lineSection = -1
 	// The section whose endnotes were placed last.
 	private endnotesDone = -1
+	// The notes the open page began with, when it holds nothing else (its section's text is done: no flows).
+	private notesLeft: readonly PlacedNote[] = []
 	private bodyLines = 0
 	// Why the next page opens.
 	private nextStart: AreaStart = AreaStart.DOCUMENT
@@ -1164,7 +1187,7 @@ class Paginator {
 			case FlowStatus.SUSPEND:
 				return Step.SUSPEND
 			case FlowStatus.PAGE_BREAK:
-				this.closePage()
+				this.endPage()
 				this.nextStart = AreaStart.BREAK
 
 				return Step.PAGE
@@ -1343,7 +1366,7 @@ class Paginator {
 		this.openPage()
 		flow.restore(snapshot.flow, this.area)
 		this.pageKeep = flow.keepBack
-		this.anchor = this.anchorHere()
+		this.anchor = { ...this.anchorHere(), opens: this.anchor.opens }
 	}
 
 	private restartFromStart(): void {
@@ -1504,7 +1527,33 @@ class Paginator {
 		}
 
 		if (section === undefined) {
-			this.closePage()
+			// Notes that do not fit go on after the text: in the page's next columns, then on pages of their own.
+			const opened = this.flows.length === 0 ? this.notesLeft : NO_NOTES
+
+			this.endPage()
+
+			let left = this.footnotes.carriedNotes
+
+			// A page of notes alone takes at least the first one's next line: when it took nothing, that note has
+			// only space left.
+			if (
+				left.length > 0 &&
+				left.length === opened.length &&
+				left[0]?.story === opened[0]?.story &&
+				left[0]?.from === opened[0]?.from
+			) {
+				left = left.slice(1)
+				this.footnotes.carriedNotes = left
+			}
+
+			if (left.length > 0 && !this.finished) {
+				this.notesLeft = left
+				this.flows = []
+				this.flowIndex = 0
+
+				return Step.PAGE
+			}
+
 			this.finished = true
 
 			return Step.FINISHED
@@ -1560,7 +1609,7 @@ class Paginator {
 		}
 
 		// The page closes with the section it belongs to before the next one starts.
-		if (this.pageOpen) this.closePage()
+		this.endPage()
 
 		this.startSection(index)
 
@@ -1571,13 +1620,43 @@ class Paginator {
 		const wrongParity = (next.type === "evenPage" && upcoming % 2 === 1) || (next.type === "oddPage" && upcoming % 2 === 0)
 
 		if (wrongParity && this.progress > 0) {
-			// Word leaves a blank page to start the section on the right side.
-			this.openPage()
-			this.closePage()
+			// Word leaves a blank page to start the section on the right side; layout does not restart at it. Notes that
+			// go on from the page before are shown on it: it then has a header and footer as any other, but is not the
+			// section's first page.
+			const carried = this.footnotes.carried
+
+			this.put(this.snapshots, this.inPlace?.snapshots, this.progress, undefined)
+
+			if (carried) this.sectionFirstPage = false
+
+			this.openPage(!carried)
+			this.endPage()
 			this.sectionFirstPage = true
 		}
 
 		return Step.PAGE
+	}
+
+	// Closes the page where its text ends before its columns do: notes that do not fit below the last one go on in the
+	// page's next columns, then on the next page.
+	private endPage(): void {
+		while (this.columnNotesGoOn()) this.nextColumn(AreaStart.OVERFLOW)
+
+		this.closePage()
+	}
+
+	// The notes of the column being filled do not fit it, and the page has another as wide: in one of another width a note's
+	// lines break otherwise, and it would begin again within a line.
+	private columnNotesGoOn(): boolean {
+		const widths = this.geometry?.columnWidths
+
+		return (
+			this.pageOpen &&
+			this.notesPerColumn &&
+			widths !== undefined &&
+			Math.abs((widths[this.column + 1] ?? Infinity) - (widths[this.column] ?? 0)) <= EPSILON &&
+			(this.footnotes.split || this.footnotes.reserved > this.bodyBottom - this.columnBottom + EPSILON)
+		)
 	}
 
 	// Endnotes referenced so far, after the section (w:pos sectEnd) or the document's last one.
@@ -1884,13 +1963,14 @@ class Paginator {
 		)
 	}
 
-	// Lays out the page's header and footer; the body's obstacles from their wrapping floats are left in
-	// headerFooterWraps. Returns the header's bottom; the footer's top is left in laidFooterTop.
+	// Lays out the page's header and footer on the grid of `geometry`; the body's obstacles from their wrapping floats
+	// are left in headerFooterWraps. Returns the header's bottom; the footer's top is left in laidFooterTop.
 	private layoutHeaderFooter(header: number, footer: number, geometry: PageGeometry): number {
 		const wraps = this.headerFooterWraps
 		let headerBottom = 0
 		let footerTop = geometry.height
 
+		this.engine.setGrid(geometry)
 		wraps.clear()
 
 		if (header >= 0) {
@@ -1920,7 +2000,7 @@ class Paginator {
 		return headerBottom
 	}
 
-	private anchorHere(): PageAnchor {
+	private anchorHere(blank = false): PageAnchor {
 		const flow = this.flows[this.flowIndex]
 		const position = flow?.position()
 
@@ -1931,7 +2011,8 @@ class Paginator {
 			part: position?.part ?? -1,
 			index: position?.index ?? -1,
 			row: position?.row ?? -1,
-			offset: position?.offset ?? 0
+			offset: position?.offset ?? 0,
+			opens: blank ? "blank" : this.sectionFirstPage ? "first" : "next"
 		}
 	}
 
@@ -1942,7 +2023,8 @@ class Paginator {
 		return set.default
 	}
 
-	private openPage(): void {
+	// `blank`: see blankPage.
+	private openPage(blank = false): void {
 		const section = this.section
 		const sectionInfo = this.model.sections[this.sectionIndex]
 		const number = this.restart ?? this.pageNumber + 1
@@ -1961,7 +2043,6 @@ class Paginator {
 		this.geometry = geometry
 		this.openGeometry = geometry
 		this.pageTurn = textDirectionTurn(section.textDirection)
-		this.engine.setGrid(geometry)
 		this.page.reset()
 		this.header.reset()
 		this.footer.reset()
@@ -1987,13 +2068,14 @@ class Paginator {
 			odd
 		}
 		this.pageSection = this.sectionIndex
+		this.blankPage = blank
 		this.pageProps = section
 		this.pageSections.length = 0
 
-		this.anchor = this.anchorHere()
+		this.anchor = this.anchorHere(blank)
 
-		this.headerStory = sectionInfo === undefined ? -1 : this.headerFooter(sectionInfo.effectiveHeaders, odd)
-		this.footerStory = sectionInfo === undefined ? -1 : this.headerFooter(sectionInfo.effectiveFooters, odd)
+		this.headerStory = blank || sectionInfo === undefined ? -1 : this.headerFooter(sectionInfo.effectiveHeaders, odd)
+		this.footerStory = blank || sectionInfo === undefined ? -1 : this.headerFooter(sectionInfo.effectiveFooters, odd)
 		// Its section starts on a page of one parity, its margins swap with it, or it shows the other header or
 		// footer on a page of the other parity.
 		this.pageParity =
@@ -2099,11 +2181,12 @@ class Paginator {
 		this.verticalAlign(page)
 		this.footnotes.close(page, this.bodyBottom, this.notesPerColumn ? this.columnBottom : this.contentBottom)
 
-		this.columnSeparators(geometry)
+		if (!this.blankPage) this.columnSeparators(geometry)
 
 		this.lineNumbers(page)
 		this.turnBody(page)
-		this.pageBorders(page, this.pageTurn === 0 ? geometry : (this.openGeometry ?? geometry))
+
+		if (!this.blankPage) this.pageBorders(page, this.openGeometry ?? geometry)
 
 		// Both counted (each keeps what it found for the pages after); the header and footer laid out again once.
 		const chapters = this.countChapters(page)
@@ -2137,9 +2220,6 @@ class Paginator {
 		this.put(this.bodyTotals, inPlace?.bodyTotals, index, this.usesTotals(page) ? this.values : undefined)
 		this.put(this.bodyNumbers, inPlace?.bodyNumbers, index, usesFlag(page, SourceFlag.PAGE_FIELDS))
 
-		const totals = this.usesTotals(this.header) || this.usesTotals(this.footer)
-		const numbers = usesFlag(this.header, SourceFlag.PAGE_FIELDS) || usesFlag(this.footer, SourceFlag.PAGE_FIELDS)
-
 		const body = page.mark()
 
 		page.append(this.header, 0, 0)
@@ -2149,8 +2229,7 @@ class Paginator {
 
 		this.put(this.records, inPlace?.records, index, {
 			index,
-			totals,
-			numbers,
+			...this.headerFooterFields(),
 			headerBottom: this.headerBottom,
 			footerTop: this.footerTop,
 			wraps: this.pageWraps,
@@ -2162,6 +2241,7 @@ class Paginator {
 			values: this.values,
 			frame: this.frame,
 			parity: this.engine.parityReads !== this.parityAtOpen || this.pageParity,
+			documentFirsts: this.pageDocumentFirsts,
 			keep: this.pageKeep,
 			info
 		})
@@ -2289,6 +2369,14 @@ class Paginator {
 		return usesFlag(output, SourceFlag.TOTAL_FIELDS)
 	}
 
+	// What the header and footer just laid out show of the page's values.
+	private headerFooterFields(): Pick<PageRecord, "totals" | "numbers"> {
+		return {
+			totals: this.usesTotals(this.header) || this.usesTotals(this.footer),
+			numbers: usesFlag(this.header, SourceFlag.PAGE_FIELDS) || usesFlag(this.footer, SourceFlag.PAGE_FIELDS)
+		}
+	}
+
 	// The body flow's list markers of blocks already behind it are no longer needed.
 	private trimMemos(): void {
 		const markers = this.engine.markers
@@ -2380,6 +2468,8 @@ class Paginator {
 		this.footer.reset()
 		this.layoutHeaderFooter(this.headerStory, this.footerStory, opened)
 		this.geometry = geometry
+
+		if (geometry !== undefined) this.engine.setGrid(geometry)
 	}
 
 	// STYLEREF in headers and footers (§17.16.5.59): a page shows the first paragraph in the style laid out on it
@@ -2445,6 +2535,9 @@ class Paginator {
 	): StyleRefTexts | undefined {
 		const targets = this.readStyleRefTargets()
 
+		this.pageDocumentFirsts =
+			targets.keys.length === 0 ? NO_KEYS : targets.keys.filter(key => !this.styleRefs.has(key) && first?.has(key) !== true)
+
 		if (targets.keys.length === 0) return undefined
 
 		const out = new Map<string, StyleRefPage>()
@@ -2458,6 +2551,46 @@ class Paginator {
 		}
 
 		return out.size === 0 ? undefined : out
+	}
+
+	// What page `entry`'s STYLEREF fields show now: the document's first in a style may be another since.
+	private styleRefsNow(entry: PageRecord): StyleRefTexts | undefined {
+		const shown = entry.values.styleRefs
+
+		if (entry.documentFirsts.length === 0) return shown
+
+		const targets = this.readStyleRefTargets()
+		const out = new Map(shown)
+
+		for (const key of entry.documentFirsts) {
+			const hit = targets.keys.includes(key) ? this.firstStyleRef(targets, key) : undefined
+
+			if (hit === undefined) out.delete(key)
+			else out.set(key, { first: hit, last: hit })
+		}
+
+		return out.size === 0 ? undefined : out
+	}
+
+	// Pages before `page` showing the document's first in one of `keys` (undefined: in any style) in their header or
+	// footer show another now: they become stale.
+	private staleDocumentFirsts(page: number, keys?: ReadonlySet<string>): void {
+		for (let index = Math.min(page, this.records.length) - 1; index >= 0; index--) {
+			const entry = this.records[index]
+
+			if (entry?.numbers !== true || entry.documentFirsts.length === 0) continue
+			if (keys === undefined || entry.documentFirsts.some(key => keys.has(key))) this.layout.stale.add(index)
+		}
+	}
+
+	// Whether the headers' and footers' STYLEREF fields look for a style the pages were laid out without (one of
+	// these stories changed): what the pages hold in it was not read.
+	styleRefsAdded(): boolean {
+		const before = this.styleRefKeys
+
+		this.forgetStyleRefTargets()
+
+		return this.readStyleRefTargets().keys.some(key => !before.includes(key))
 	}
 
 	// The first paragraph in the style of `key` in the whole body as laid out (its list number is not counted yet).
@@ -2493,8 +2626,9 @@ class Paginator {
 
 	// An edit of the body (`dirty`: its changed top-level blocks as laid out now; undefined: anything may have
 	// changed). The first paragraphs found in each STYLEREF style stay unless the edit may have changed one: a
-	// changed block now holds a paragraph in the style, or the block holding the one found changed or went.
-	styleRefsEdited(dirty: readonly DirtyBlock[] | undefined): void {
+	// changed block now holds a paragraph in the style, or the block holding the one found changed or went. Pages
+	// before `page`, where layout restarts, that show one become stale.
+	styleRefsEdited(dirty: readonly DirtyBlock[] | undefined, page: number): void {
 		const firsts = this.styleRefFirsts
 		const edits = this.engine.edits
 		const blocks = edits?.body
@@ -2506,6 +2640,7 @@ class Paginator {
 
 		if (dirty === undefined || (moved && blocks === undefined)) {
 			firsts.clear()
+			this.staleDocumentFirsts(page)
 
 			return
 		}
@@ -2532,14 +2667,22 @@ class Paginator {
 			else for (const cell of block.cells) this.someParagraph(cell, visit)
 		}
 
+		const dropped = new Set<string>()
+
 		for (const [key, first] of firsts) {
 			const gone =
 				first.hit !== null &&
 				(changed.has(edits?.substitutes.get(first.block) ?? first.block) ||
 					(moved && blocks !== undefined && blocks.refs.indexOf(first.block) < 0))
 
-			if (gone || matched.has(key)) firsts.delete(key)
+			if (gone || matched.has(key)) dropped.add(key)
 		}
+
+		if (dropped.size === 0) return
+
+		for (const key of dropped) firsts.delete(key)
+
+		this.staleDocumentFirsts(page, dropped)
 	}
 
 	// Calls `visit` with each top-level block of the body as laid out (a ref, as the body's blocks list it) until
@@ -2642,7 +2785,12 @@ class Paginator {
 		)?.id
 
 		for (const key of (styleId === undefined ? undefined : targets.paragraphs.get(styleId)) ?? NO_KEYS) {
-			if (targets.keys.includes(key)) found(key, hitOf(sourceText(part, item, part.end(item))))
+			if (!targets.keys.includes(key)) continue
+
+			const text = sourceText(part, item, part.end(item))
+
+			// A paragraph deleted whole (tracked) is none.
+			if (text !== "" || !part.paragraphMarkHidden(item, RevisionView.Final)) found(key, hitOf(text))
 		}
 
 		if (targets.characters.size === 0) return
@@ -2651,14 +2799,20 @@ class Paginator {
 		let open: readonly string[] | undefined
 		let text = ""
 		const close = (): void => {
-			if (open !== undefined) for (const key of open) if (targets.keys.includes(key)) found(key, hitOf(text))
+			// Runs without text (deleted, or holding a break or an object alone) are none.
+			if (open !== undefined && text.trim() !== "") for (const key of open) if (targets.keys.includes(key)) found(key, hitOf(text))
 
 			open = undefined
 			text = ""
 		}
 
 		for (let at = item + 1, end = part.end(item); at < end; at++) {
-			if (part.kinds[at] === Item.Paragraph) break
+			if (part.kinds[at] === Item.Paragraph) {
+				at = part.end(at) - 1
+
+				continue
+			}
+
 			if (part.kinds[at] !== Item.Run) continue
 
 			const run = part.aux[at] ?? -1
@@ -2740,7 +2894,8 @@ class Paginator {
 			else into?.set(style.id, [key])
 		}
 
-		this.styleRefTargets = { keys: [...keys], paragraphs, characters }
+		this.styleRefKeys = [...keys]
+		this.styleRefTargets = { keys: this.styleRefKeys, paragraphs, characters }
 
 		return this.styleRefTargets
 	}
@@ -3246,6 +3401,7 @@ class Paginator {
 
 		const values: PageValues = {
 			...entry.values,
+			styleRefs: this.styleRefsNow(entry),
 			page: list.number,
 			numPages: totals?.numPages ?? layout.pages.length,
 			sectionPages: totals?.sectionPages ?? this.sectionPageCounts.at(entry.info.section) ?? 1
@@ -3282,11 +3438,13 @@ class Paginator {
 		)
 			return "moved"
 
+		const record: PageRecord = { ...entry, ...this.headerFooterFields(), values, info, headerBottom, footerTop }
+
 		// An evicted page takes a new token (what it shows when laid out again differs); it is announced as any other.
 		if (!list.resident) {
 			layout.pages[entry.index] = list.relaid()
 			layout.dirty.add(entry.index)
-			this.records[entry.index] = { ...entry, values, info, headerBottom, footerTop }
+			this.records[entry.index] = record
 
 			return "done"
 		}
@@ -3307,7 +3465,7 @@ class Paginator {
 
 		layout.pages[entry.index] = new PageDisplayList(page, info, false, true, undefined, bodyObjects)
 		layout.dirty.add(entry.index)
-		this.records[entry.index] = { ...entry, values, info, headerBottom, footerTop }
+		this.records[entry.index] = record
 
 		return "done"
 	}
@@ -3443,22 +3601,84 @@ class Paginator {
 
 			if (at < 0 || headers < 0 || first < headers) return undefined
 
+			let start = at
+
 			// The grid a restart in the table continues with (every page in it carries the one it started with).
 			if (laid !== undefined) {
-				const props = engine.resolver.table(
-					engine.store.tableLook(part.document, part.tables.tblPr[part.aux[item] ?? -1] ?? -1)
-				).props
-				const grid = tableGrid(engine, part, item, rows, props, laid.gridArea, (from, cell) =>
+				const table = engine.resolver.table(engine.store.tableLook(part.document, part.tables.tblPr[part.aux[item] ?? -1] ?? -1))
+				const grid = tableGrid(engine, part, item, rows, table.props, laid.gridArea, (from, cell) =>
 					engine.store.cellLook(from.document, from.cells.tcPr[from.aux[cell] ?? -1] ?? -1)
 				)
 
 				if (!sameNumbers(grid, laid.grid)) return undefined
+
+				const anchor = anchors[at]
+
+				// Rows kept with the next up to the row changed may have left the page before with it.
+				if (
+					anchor !== undefined &&
+					anchor.part === part.index &&
+					anchor.block === item &&
+					anchor.row >= 0 &&
+					this.rowsKept(part, item, rows, table, grid.length, anchor.row, first)
+				)
+					start--
 			}
 
-			best = Math.min(best, at, this.keepFrom(at))
+			best = Math.min(best, start, this.keepFrom(at), this.keepFrom(start))
 		}
 
 		return best === Infinity ? undefined : Math.max(page, best)
+	}
+
+	// Whether each of rows [from, to) of table `item` of `part` (its rows `rows`, format `direct` and `columns` grid
+	// columns) may be kept with the next (TableLayout.keptWithNext): it holds a paragraph kept with the next, or is
+	// hidden (chains pass it).
+	private rowsKept(
+		part: StoryPart,
+		item: number,
+		rows: LaidRows,
+		direct: TableFormat,
+		columns: number,
+		from: number,
+		to: number
+	): boolean {
+		const { resolver, store, content, edits, view } = this.engine
+		const items = rows.items
+		const headerRows = leadingHeaderRows(resolver, store, part, item, direct, items, row => rows.partAt(row))
+
+		for (let index = to - 1; index >= from; index--) {
+			const row = items[index]
+			const rowPart = rows.partAt(index)
+
+			if (row === undefined) return false
+
+			const position = { rowIndex: index, rowCount: items.length, headerRows }
+			const { table, props } = rowFormat(resolver, store, part, item, row, direct, position, rowPart)
+			let column = props.gridBefore
+			let kept = props.hidden
+
+			for (const cell of kept ? [] : cellItems(rowPart, row, view)) {
+				const own = store.cellLook(rowPart.document, rowPart.cells.tcPr[rowPart.aux[cell] ?? -1] ?? -1)
+				const { format, span } = cellFormat(resolver, table, own, position, column, columns)
+
+				column += span
+
+				for (let at = cell + 1, end = rowPart.end(cell); at < end && !kept; at++) {
+					if (rowPart.kinds[at] !== Item.Paragraph) continue
+
+					// An edited paragraph is laid out from its overlay.
+					const laid = edits?.substitutes.get(ref(rowPart.index, at)) ?? ref(rowPart.index, at)
+					const source = this.model.parts[refPart(laid)]
+
+					kept = source !== undefined && content.formatOf(source, refItem(laid), format).props.keepNext
+				}
+			}
+
+			if (!kept) return false
+		}
+
+		return true
 	}
 
 	// The first page closed while fonts it may have used were loading (-1: none).
@@ -4467,7 +4687,7 @@ export class LayoutDriver {
 		this.edited = true
 		this.fresh = false
 		this.from = from
-		paginator.styleRefsEdited(dirty)
+		paginator.styleRefsEdited(dirty, from)
 		paginator.restartAt(from, resync ? dirty : undefined, true, target, through)
 		layout.notify(from, from, false)
 
@@ -4842,8 +5062,10 @@ export class LayoutDriver {
 		const paginator = this.paginator
 		const first = paginator.restory(story)
 
+		// A STYLEREF style new to the headers and footers: every page's paragraphs are read for it.
+		if (paginator.styleRefsAdded()) this.begin(0, undefined)
 		// The page being laid out started with the story as it was: laid out again.
-		if (!this.layout.final && paginator.shows(story)) this.begin(paginator.progress, [])
+		else if (!this.layout.final && paginator.shows(story)) this.begin(paginator.progress, [])
 
 		return first
 	}
