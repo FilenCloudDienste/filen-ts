@@ -27,7 +27,7 @@ import { documentNotePosition } from "../layout/notes"
 import { sourcePageColor } from "../layout/pageColor"
 import { Names, Out, freshContainer, spliceChildren } from "../write/markup"
 import { R_NAMESPACE, W_NAMESPACE, sectionWritten } from "../write/source"
-import { sectionFault } from "../write/checks/sections"
+import { keptFaults, sectionFaults } from "../write/checks/sections"
 
 // Section properties as edited. A section is ended by a paragraph carrying a section break (its `sectPr`
 // attribute: the source paragraph item whose w:sectPr it writes, or a key below NO_SOURCE for a break the
@@ -962,11 +962,19 @@ function editedSection(context: DocxEditContext, part: StoryPart, edit: SectionE
 	return parseXml(encodeUtf8(`${root.open}${markup}${root.close}`))
 }
 
-// Whether the properties an edit gives a section are ones gate 2 lets a save write.
+// Whether the properties an edit gives a section are ones gate 2 lets a save write: no fault but those the source
+// section it starts from has.
 function savableSection(context: DocxEditContext, part: StoryPart, edit: SectionEdit): boolean {
 	const document = editedSection(context, part, edit)
 
-	return sectionFault(partReader(document), document.firstChildElement(document.documentElement())) === undefined
+	const faults = sectionFaults(partReader(document), document.firstChildElement(document.documentElement()))
+
+	if (faults.length === 0) return true
+
+	const base = sectionNode(part, edit.base)
+	const kept = base < 0 ? [] : keptFaults(part.reader, base)
+
+	return faults.every(fault => kept.includes(fault))
 }
 
 // The edit a section has, or the one standing for its source as it is.
@@ -1169,7 +1177,8 @@ export function canBreak(editor: PagedEditor): boolean {
 	return session.formats.paragraph($from.parent).props.frame === undefined
 }
 
-// A section break of `kind` at the caret: the paragraph splits there and its first half ends a new section
+// A section break of `kind` at the caret, or right before the text selected, which stays ("inserted immediately
+// preceding the selection": Word's Selection.InsertBreak): the paragraph splits there and its first half ends a new section
 // with the properties (and header and footer references) of the one it was in, as Word makes it; the section
 // after it starts with `kind`, shows the same headers and footers (linked to the new one) and continues the
 // page numbers. While tracking, Word's record: the first half's paragraph mark (holding the new w:sectPr) is
@@ -1185,11 +1194,11 @@ export function insertSectionBreak(editor: PagedEditor, kind: string): boolean {
 
 	const recorded = stamp === undefined ? undefined : { ...stamp, id: context.ids.next("revision") }
 	const state = session.state
-	const tr = state.tr.deleteSelection()
-	const $pos = tr.selection.$from
+	const tr = state.tr
+	const $pos = state.selection.$from
 	const paragraph = $pos.parent
 	const start = $pos.before()
-	const index = sectionIndexAt(state.doc, part, state.selection.head)
+	const index = sectionIndexAt(state.doc, part, $pos.pos)
 	const section = states[index]
 
 	if (section === undefined || paragraph.type !== nodes.paragraph || !editableSection(section)) return false

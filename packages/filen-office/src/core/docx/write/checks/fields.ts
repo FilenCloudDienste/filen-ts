@@ -10,8 +10,8 @@ import { DocxVerifyError } from "../failure"
 import type { CheckedPart, CheckInput, DocxCheck } from "./index"
 
 // Fields and bookmarks of a save hold together. In the markup a save rewrote: field characters pair up and
-// field codes stay in their paragraph (no more of either fault than the source part had: a code over a
-// paragraph mark hides the text after it), a new bookmark start has its end and a name of at most 40 characters
+// field codes stay in their paragraph (no more of either fault than the source part had, or what a part the save
+// creates was copied from: a code over a paragraph mark hides the text after it), a new bookmark start has its end and a name of at most 40 characters
 // that no other bookmark written has (a document's names are unique: ECMA-376 Part 1 §17.13.6.2), and a
 // bookmark end the save added has its start written. A field character Word was asked to update (w:dirty)
 // keeps the flag wherever the field it begins is still there: as many are
@@ -25,8 +25,8 @@ const DIRTY = new Set(["true", "1", "on"])
 
 interface Markup {
 	readonly unmatched: number
-	// Bookmark starts (lower-case name, w:id, name as written) and end ids.
-	readonly starts: readonly (readonly [string, string, string])[]
+	// Bookmark starts (lower-case name, w:id, name as written, whether in an mc:Fallback) and end ids.
+	readonly starts: readonly (readonly [string, string, string, boolean])[]
 	readonly ends: readonly string[]
 	// fldChar begins with w:dirty.
 	readonly dirty: number
@@ -85,7 +85,7 @@ function* readMarkupSteps(document: XmlDocument, copies?: Copies): Generator<voi
 	const reader = partReader(document)
 	// Per field open, its begin's paragraph while its code is still being read (no separate yet), else -1.
 	const open: number[] = []
-	const starts: [string, string, string][] = []
+	const starts: [string, string, string, boolean][] = []
 	const ends: string[] = []
 	let unmatched = 0
 	let dirty = 0
@@ -118,11 +118,13 @@ function* readMarkupSteps(document: XmlDocument, copies?: Copies): Generator<voi
 	}
 	const chars = copies === undefined ? undefined : yield* sourceChars(copies.part)
 	let copy = 0
+	let fallbackEnd = -1
 
 	for (let node = 0; node < document.count; node++) {
 		if (node % MARKUP_STEP === MARKUP_STEP - 1) yield
 
 		if (document.kinds[node] !== NodeKind.Element) continue
+		if (document.start(node) >= fallbackEnd) fallbackEnd = -1
 
 		if (copies !== undefined && chars !== undefined && document.name(node) === "_") {
 			const part = copies.part
@@ -162,7 +164,10 @@ function* readMarkupSteps(document: XmlDocument, copies?: Copies): Generator<voi
 			continue
 		}
 
-		if (reader.group(node) !== Ns.W) continue
+		const group = reader.group(node)
+
+		if (fallbackEnd < 0 && group === Ns.MC && document.localName(node) === "Fallback") fallbackEnd = document.end(node)
+		if (group !== Ns.W) continue
 
 		switch (document.localName(node)) {
 			case "fldChar": {
@@ -177,7 +182,7 @@ function* readMarkupSteps(document: XmlDocument, copies?: Copies): Generator<voi
 			case "bookmarkStart": {
 				const name = reader.attr(node, Ns.W, "name") ?? ""
 
-				starts.push([name.toLowerCase(), reader.attr(node, Ns.W, "id") ?? "", name])
+				starts.push([name.toLowerCase(), reader.attr(node, Ns.W, "id") ?? "", name, fallbackEnd >= 0])
 
 				break
 			}
@@ -418,11 +423,11 @@ const FIELD_CHECK: DocxCheck = {
 			input.clock
 		)
 
-		if (markup.unmatched > 0 && markup.unmatched > (input.original.has(part.name) ? sourceUnmatched(part.part) : 0))
+		if (markup.unmatched > 0 && markup.unmatched > sourceUnmatched(part.part))
 			fail("content", `${part.name}: field characters without their partners`)
 
 		// A field code over a paragraph mark hides the text after it (Word reads it all as the code).
-		if (markup.spanning > 0 && markup.spanning > (input.original.has(part.name) ? sourceSpanning(part.part) : 0))
+		if (markup.spanning > 0 && markup.spanning > sourceSpanning(part.part))
 			fail("content", `${part.name}: a field code runs past its paragraph`)
 
 		written.push({ part: part.part, markup, skeleton: part.skeleton })
@@ -445,6 +450,11 @@ const FIELD_CHECK: DocxCheck = {
 			)
 				await sourceMarkupSliced(part.document, input.clock)
 
+		// Names standing outside every mc:Fallback, whatever the order the parts and branches come in.
+		const outside = new Set<string>()
+
+		for (const { markup } of written) for (const [name, , , fallback] of markup.starts) if (!fallback) outside.add(name)
+
 		for (const { part, markup } of written) {
 			const sourcePart = part !== undefined && input.original.has(part.name) ? part : undefined
 			const sourcePair = (name: string, id: string): boolean =>
@@ -452,9 +462,16 @@ const FIELD_CHECK: DocxCheck = {
 				(sourcePart !== undefined &&
 					sourceMarkup(sourcePart.document).starts.some(([other, otherId]) => other === name && otherId === id))
 
-			for (const [name, id, raw] of markup.starts) {
+			for (const [name, id, raw, fallback] of markup.starts) {
 				if (sourcePair(name, id)) continue
 				if (raw === "" || raw.length > MAX_BOOKMARK_NAME) fail("content", `A bookmark named "${raw}"`)
+
+				const inSource = (source.names.get(name) ?? []).filter(
+					sourceId => sourceId !== id && input.ids(`bookmarkStart:${sourceId}`) > 0
+				)
+
+				// A text box's mc:Fallback repeats the mc:Choice's bookmarks under ids of their own, as Word writes them.
+				if (fallback && (outside.has(name) || inSource.length > 0)) continue
 
 				const other = seen.get(name)
 
@@ -463,9 +480,7 @@ const FIELD_CHECK: DocxCheck = {
 				seen.set(name, id)
 
 				// A source bookmark of the name (another id) still in the document.
-				for (const sourceId of source.names.get(name) ?? []) {
-					if (sourceId !== id && input.ids(`bookmarkStart:${sourceId}`) > 0) fail("duplicateId", `Two bookmarks named "${raw}"`)
-				}
+				if (inSource.length > 0) fail("duplicateId", `Two bookmarks named "${raw}"`)
 			}
 
 			// A new start has its end (written, or the source's that it keeps).

@@ -1527,6 +1527,76 @@ describe("gate 2", () => {
 		}
 	})
 
+	// A text box as Word writes one: its content in the shape of mc:Choice and again in the VML of mc:Fallback.
+	const box = (choice: string, fallback: string): string =>
+		`<w:p><w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing><wp:inline><wp:extent cx="2743200" cy="914400"/><wp:docPr id="3" name="Text Box 3"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvSpPr txBox="1"/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="2743200" cy="914400"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></wps:spPr><wps:txbx><w:txbxContent>${choice}</w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></mc:Choice><mc:Fallback><w:pict><v:shape id="Text Box 3" style="width:216pt;height:72pt"><v:textbox><w:txbxContent>${fallback}</w:txbxContent></v:textbox></v:shape></w:pict></mc:Fallback></mc:AlternateContent></w:r></w:p>`
+	const inBox = async (body: string, text: string): Promise<Opened> => {
+		const opened = await open({ body })
+		const story = opened.editor.edits.model.stories.find(candidate => candidate.kind === "textbox")
+
+		expect(opened.editor.enterStory(story?.index ?? -1, 0)).toBe(true)
+
+		const at = find(opened.editor.session.state.doc, text)
+
+		select(opened.editor, at, at + 2)
+
+		return opened
+	}
+	const starts = (xml: string, name: string): string[] =>
+		[...xml.matchAll(new RegExp(`<w:bookmarkStart w:id="(\\d+)" w:name="${name}"/>`, "g"))].map(match => match[1] ?? "")
+
+	it("saves a bookmark added in a text box, its mc:Fallback naming it under an id of its own", async () => {
+		for (const body of [box(p("one"), p("one")), box(p("one"), p("one")) + p("after")]) {
+			const opened = await inBox(body, "one")
+
+			expect(await opened.editor.execute({ type: "bookmark.add", name: "Fresh" })).toBe(true)
+
+			const ids = starts(await read(await save(opened)), "Fresh")
+
+			expect(ids).toHaveLength(2)
+			expect(new Set(ids).size).toBe(2)
+			opened.editor.dispose()
+		}
+	})
+
+	it("saves a text box's bookmark renamed, or kept beside an edit", async () => {
+		const marked = (id: number, text: string): string =>
+			`<w:p><w:bookmarkStart w:id="${String(id)}" w:name="Mark"/><w:r><w:t>${text}</w:t></w:r><w:bookmarkEnd w:id="${String(id)}"/></w:p>`
+		const body = box(marked(41, "one") + p("two"), marked(40, "one") + p("two"))
+		const renamed = await inBox(body, "one")
+
+		expect(await renamed.editor.execute({ type: "bookmark.rename", name: "Mark", to: "Other" })).toBe(true)
+
+		const xml = await read(await save(renamed))
+
+		expect(new Set(starts(xml, "Other")).size).toBe(2)
+		expect(starts(xml, "Mark")).toEqual([])
+		renamed.editor.dispose()
+
+		const edited = await inBox(body, "two")
+
+		edited.editor.session.dispatch(edited.editor.session.state.tr.insertText("2"))
+		expect(new Set(starts(await read(await save(edited)), "Mark")).size).toBe(2)
+		edited.editor.dispose()
+	})
+
+	it("refuses two bookmarks of one name in a text box, its mc:Fallback aside", async () => {
+		const opened = await inBox(box(p("one"), p("one")) + p("after"), "one")
+		const session = opened.editor.session
+		const at = find(session.state.doc, "one")
+		const tr = session.state.tr
+
+		for (const id of ["77", "78"])
+			tr.insert(at, [
+				nodes.marker.create({ kind: "bookmarkStart", id, name: "Twice" }),
+				nodes.marker.create({ kind: "bookmarkEnd", id })
+			])
+
+		session.dispatch(markInternal(tr))
+		expect(await refusal(opened)).toBe("duplicateId")
+		opened.editor.dispose()
+	})
+
 	it("refuses a save whose writer dropped a kept field's w:dirty", async () => {
 		const opened = await open({
 			body: `<w:p>${complex(" PAGE ", "1", "", { dirty: true })}<w:r><w:t xml:space="preserve"> x</w:t></w:r></w:p>`

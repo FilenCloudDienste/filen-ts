@@ -8,7 +8,7 @@ import { describe, expect, it } from "vitest"
 import { Revision, RevisionFlag, type StoryPart } from "@filen/office/core/docx"
 import { DocxEditorSession, docxSchema, type DocxEditContext } from "@filen/office/core/docx/edit"
 import { DocxSaveError, prepareDocxSave, saveDocx } from "@filen/office/core/docx/write"
-import { parseXml } from "@filen/office/core/xml"
+import { parseXml, type XmlDocument } from "@filen/office/core/xml"
 import { inTableContext, isRemarking, markCommand, markInternal } from "../core/docx/edit/invariants/core"
 import { DocxVerifyError } from "../core/docx/write/failure"
 import type { CheckInput } from "../core/docx/write/checks/index"
@@ -860,12 +860,19 @@ describe("docx tracked changes: commands and settings", () => {
 
 describe("docx tracked changes: gate 2", () => {
 	const W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
-	const check = (body: string, sourceIds: readonly string[] = []): unknown => {
-		const input = { source: (key: string) => (sourceIds.includes(key) ? 1 : 0) } as unknown as CheckInput
+	const parse = (body: string): XmlDocument =>
+		parseXml(new TextEncoder().encode(`<w:document ${W}><w:body>${body}</w:body></w:document>`))
+	// `template`: what a part the save creates was copied from.
+	const check = (body: string, sourceIds: readonly string[] = [], template?: string): unknown => {
+		const input = {
+			original: { has: () => template === undefined },
+			source: (key: string) => (sourceIds.includes(key) ? 1 : 0),
+			context: { model: { parts: [] } }
+		} as unknown as CheckInput
 		const part = {
 			name: "word/document.xml",
-			part: {} as StoryPart,
-			document: parseXml(new TextEncoder().encode(`<w:document ${W}><w:body>${body}</w:body></w:document>`)),
+			part: { document: parse(template ?? "") } as unknown as StoryPart,
+			document: parse(body),
 			skeleton: true
 		}
 
@@ -890,6 +897,72 @@ describe("docx tracked changes: gate 2", () => {
 		// The source's own changes are as the source has them; a paragraph mark's change holds nothing by design.
 		expect(check(ins('w:id="9"'), ["revision:9"])).toBeUndefined()
 		expect(check('<w:p><w:pPr><w:rPr><w:ins w:id="9" w:author="A"/></w:rPr></w:pPr></w:p>')).toBeUndefined()
+	})
+
+	it.each(['w:author="" w:date="2020-01-01T00:00:00Z"', 'w:date="2020-01-01"', 'w:author="A" w:date="2020-01-01T00:00:00+0000"'])(
+		"writes both halves of a source change of %s as it has them",
+		async stamp => {
+			const inserted = `<w:ins w:id="1" ${stamp}>${run("inserted")}</w:ins>`
+			const formatted = run("formatted", `<w:b/><w:rPrChange w:id="2" ${stamp}><w:rPr/></w:rPrChange>`)
+
+			for (const tracking of [false, true])
+				for (const [content, text, element] of [
+					[inserted, "inserted", "ins"],
+					[formatted, "formatted", "rPrChange"]
+				] as const) {
+					const doc = await tracked({ body: pr(run("Some ") + content + run(" tail")) })
+					const session = doc.session
+
+					doc.context.review.tracking = tracking
+					session.dispatch(session.state.tr.split(6 + 3))
+					expect(texts(session).join("")).toContain(text.slice(3))
+
+					const { xml } = await save(doc, [session])
+
+					expect(
+						xml.split(`<w:${element} w:id="`).filter(piece => piece.includes(`" ${stamp}>`)),
+						xml
+					).toHaveLength(2)
+				}
+		}
+	)
+
+	it("refuses a new change with only one of a source change's author and date", async () => {
+		const doc = await tracked({
+			body: pr(`<w:ins w:id="1" w:author="" w:date="2020-01-01T00:00:00Z">${run("one")}</w:ins>`) + p("two")
+		})
+		const session = doc.session
+		const made = marks.insertion.create({ src: -1, id: null, author: "", date: DATE })
+
+		expect(session.dispatch(markCommand(session.state.tr.addMark(7, 8, made)))).toBe(true)
+		await expect(save(doc, [session])).rejects.toBeInstanceOf(DocxSaveError)
+	})
+
+	it("refuses a new change without an author or date beside a source grid change, which never has them", async () => {
+		const grid = '<w:tblGrid><w:gridCol w:w="2000"/><w:tblGridChange w:id="1"><w:tblGrid/></w:tblGridChange></w:tblGrid>'
+		const doc = await tracked({ body: `${p("one")}<w:tbl><w:tblPr/>${grid}<w:tr><w:tc>${p("a")}</w:tc></w:tr></w:tbl>${p("two")}` })
+		const input = {
+			original: { has: () => true },
+			source: () => 0,
+			context: doc.context
+		} as unknown as CheckInput
+		const part = { name: "word/document.xml", part: {} as StoryPart, document: parse(ins('w:id="9"')), skeleton: true }
+
+		expect(() => {
+			for (const entry of revisionChecks) void entry.part?.(input, part)
+		}).toThrow(/new w:ins has no author/)
+	})
+
+	it("counts the faults of a part made from another against the other's", () => {
+		const empty = (id: number): string => `<w:p><w:ins w:id="${id}" w:author="A"/></w:p>`
+		const stray = "<w:p><w:r><w:delText>x</w:delText></w:r></w:p>"
+
+		expect(check(empty(9), [], empty(1))).toBeUndefined()
+		expect(check(empty(9) + empty(10), [], empty(1))).toMatch(/new w:ins holds nothing/)
+		expect(check(stray, [], stray)).toBeUndefined()
+		expect(check(stray + stray, [], stray)).toMatch(/w:delText outside a deletion/)
+		expect(check(empty(9), [], stray)).toMatch(/new w:ins holds nothing/)
+		expect(check(stray, [], empty(1))).toMatch(/w:delText outside a deletion/)
 	})
 
 	it("refuses to write a recorded change without its author", async () => {

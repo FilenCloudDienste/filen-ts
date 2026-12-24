@@ -352,7 +352,7 @@ function nodeEnd(doc: XmlDocument, node: number): number {
 }
 
 // Faults of the source tables in the stories the save rewrote on this part (the source part when the save
-// replaced it whole).
+// replaced it whole; what a part the save creates was made from, a copied header's original markup).
 async function sourceFaults(input: CheckInput, part: CheckedPart): Promise<Counts> {
 	const counts = noCounts()
 	const story = part.part
@@ -371,7 +371,7 @@ async function sourceFaults(input: CheckInput, part: CheckedPart): Promise<Count
 		return counts
 	}
 
-	if (!input.original.has(part.name)) return counts
+	if (story === undefined && !input.original.has(part.name)) return counts
 
 	const original = story?.document ?? (await input.original.xml(part.name))
 

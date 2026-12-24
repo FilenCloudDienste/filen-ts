@@ -108,6 +108,75 @@ describe("docx sections and page setup", () => {
 		}
 	)
 
+	it("breaks right before a selection, as Word does: nothing of it goes, tracked or not", async () => {
+		const text = (value: string): string => `<w:r><w:t xml:space="preserve">${value}</w:t></w:r>`
+		const control = `<w:sdt><w:sdtPr><w:id w:val="5"/><w:lock w:val="sdtContentLocked"/><w:text/></w:sdtPr><w:sdtContent>${text("locked")}</w:sdtContent></w:sdt>`
+		const cases = [
+			{ body: `<w:p>${text("one two tail")}</w:p>`, keeps: ["two tail"] },
+			{ body: `<w:p>${text("one two ")}${control}${text(" tail")}</w:p>`, keeps: ["two ", "sdtContentLocked", "locked"] },
+			{
+				body: `<w:p>${text("one two ")}<w:bookmarkStart w:id="1" w:name="bm"/>${text("mid tail")}<w:bookmarkEnd w:id="1"/></w:p>`,
+				keeps: ['<w:bookmarkStart w:id="1" w:name="bm"/>', '<w:bookmarkEnd w:id="1"/>']
+			},
+			{
+				body: `<w:p>${text("one two ")}<w:commentRangeStart w:id="0"/>${text("mid tail")}<w:commentRangeEnd w:id="0"/><w:r><w:commentReference w:id="0"/></w:r></w:p>`,
+				keeps: ['<w:commentRangeStart w:id="0"/>', '<w:commentRangeEnd w:id="0"/>', '<w:commentReference w:id="0"/>']
+			}
+		]
+
+		for (const { body, keeps } of cases)
+			for (const tracking of [false, true]) {
+				const opened = await pagedEditor(
+					buildDocx({
+						body: body + p("After") + SECTION(),
+						headers: { rIdH: p("Head") },
+						...(body.includes("comment") ? { comments: `<w:comment w:id="0" w:author="A">${p("Remark")}</w:comment>` } : {})
+					})
+				)
+				const { editor, context } = opened
+				const session = editor.session
+				const find = (value: string): number => {
+					let at = -1
+
+					session.state.doc.descendants((node, pos) => {
+						if (at < 0 && node.isText && node.text?.includes(value) === true) at = pos + node.text.indexOf(value)
+					})
+
+					return at
+				}
+				const all = (): string => session.state.doc.textBetween(0, session.state.doc.content.size)
+
+				context.identity.author = "Ann"
+				context.review.tracking = tracking
+				session.dispatch(session.state.tr.setSelection(TextSelection.create(session.state.doc, find("two"), find("tail"))))
+
+				const before = session.state.doc
+				const content = all()
+
+				expect(await run(editor, { type: "insert.sectionBreak", kind: "nextPage" })).toBe(true)
+				expect(all()).toBe(content)
+				expect(session.state.doc.child(0).textContent).toBe("one ")
+				expect(session.state.selection.empty).toBe(true)
+
+				const xml = await read(await saved(opened), "word/document.xml")
+
+				expect(xml).not.toContain("<w:del ")
+				for (const kept of keeps) expect(xml).toContain(kept)
+
+				expect(await run(editor, { type: "history.undo" })).toBe(true)
+				expect(session.state.doc.eq(before)).toBe(true)
+				expect(await run(editor, { type: "history.redo" })).toBe(true)
+
+				if (tracking) {
+					expect(await run(editor, { type: "review.rejectAll" })).toBe(true)
+					expect(session.state.doc.childCount).toBe(before.childCount)
+					expect(session.state.doc.child(0).textContent).toBe(before.child(0).textContent)
+				}
+
+				editor.dispose()
+			}
+	})
+
 	it("never breaks a section inside a table", async () => {
 		const opened = await pagedEditor(
 			buildDocx({
@@ -567,6 +636,162 @@ describe("docx sections: page setup Word's way", () => {
 			expect(xml).toContain(`${sect}</w:pPr><w:r><w:t>GXamma`)
 			editor.dispose()
 		}
+	})
+
+	const GOOGLE =
+		'<w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440.0000000000002" w:right="1440" w:bottom="1133.8582677165355" w:left="1700.7874015748032" w:header="720" w:footer="720" w:gutter="0"/>'
+	const FAULTY = {
+		"decimal margins": GOOGLE,
+		"an A2 page": `<w:pgSz w:w="23811" w:h="33676"/>${MARGINS}`,
+		"a page in centimetres": `<w:pgSz w:w="21cm" w:h="29.7cm"/>${MARGINS}`,
+		"columns a twip too wide": `<w:pgSz w:w="12240" w:h="15840"/>${MARGINS}<w:cols w:num="2" w:space="720" w:equalWidth="0"><w:col w:w="4321" w:space="720"/><w:col w:w="4320"/></w:cols>`
+	}
+	const COMMANDS: readonly DocxEditorCommand[] = [
+		{ type: "header.edit" },
+		{ type: "footer.edit" },
+		{ type: "header.differentFirst" },
+		{ type: "insert.sectionBreak", kind: "nextPage" },
+		{ type: "page.setup", margins: { top: 2000 } }
+	]
+
+	it.each(Object.entries(FAULTY))(
+		"saves headers, breaks and page setup of a section with %s, its values as they were",
+		async (_name, properties) => {
+			for (const command of COMMANDS)
+				for (const tracking of [false, true]) {
+					const opened = await pagedEditor(buildDocx({ body: p("Alpha beta") + `<w:sectPr>${properties}</w:sectPr>` }))
+					const { editor, context } = opened
+
+					context.identity.author = "Ann"
+					context.review.tracking = tracking
+					caret(editor, 6)
+					expect(await run(editor, command), JSON.stringify(command)).toBe(true)
+
+					const xml = await read(await saved(opened), "word/document.xml")
+
+					// Page setup writes the margins anew: the change it records has them as they were.
+					expect(xml).toContain(command.type === "page.setup" && !tracking ? '<w:pgMar w:top="2000"' : properties)
+					editor.dispose()
+				}
+		}
+	)
+
+	it("saves page setup and another footer of a section whose header reference names nothing", async () => {
+		for (const command of [{ type: "footer.edit" }, { type: "header.differentFirst" }, COMMANDS[4]] as const) {
+			if (command === undefined) throw new Error("No command")
+
+			const reference = '<w:headerReference w:type="default" r:id="rIdMissing"/>'
+			const opened = await pagedEditor(
+				buildDocx({ body: p("Alpha") + `<w:sectPr>${reference}<w:pgSz w:w="12240" w:h="15840"/>${MARGINS}</w:sectPr>` })
+			)
+
+			caret(opened.editor, 2)
+			expect(await run(opened.editor, command)).toBe(true)
+			expect((await sections(await saved(opened)))[0]).toContain(reference)
+			opened.editor.dispose()
+		}
+	})
+
+	it("saves a section with two references of one type, or references in its recorded change, as the source has them", async () => {
+		const reference = (id: string): string => `<w:headerReference w:type="default" r:id="${id}"/>`
+		const page = `<w:pgSz w:w="12240" w:h="15840"/>${MARGINS}`
+		const change = (references: string): string =>
+			`<w:sectPrChange w:id="1" w:author="A" w:date="2020-01-01T00:00:00Z"><w:sectPr>${references}${page}</w:sectPr></w:sectPrChange>`
+		// A new break writes the reference in use alone.
+		const cases = [
+			{
+				properties: reference("rIdH") + reference("rIdH2") + page,
+				keeps: [reference("rIdH"), reference("rIdH2")],
+				edits: COMMANDS.filter(command => command.type !== "header.edit" && command.type !== "insert.sectionBreak")
+			},
+			{ properties: page + change(reference("rIdH")), keeps: [change(reference("rIdH"))], edits: COMMANDS },
+			{ properties: page + change(reference("rIdMissing")), keeps: [change(reference("rIdMissing"))], edits: COMMANDS }
+		]
+
+		for (const { properties, keeps, edits } of cases)
+			for (const command of edits)
+				for (const tracking of [false, true]) {
+					const opened = await pagedEditor(
+						buildDocx({
+							body: p("Alpha beta") + `<w:sectPr>${properties}</w:sectPr>`,
+							headers: { rIdH: p("Head"), rIdH2: p("Other") }
+						})
+					)
+					const { editor, context } = opened
+
+					context.identity.author = "Ann"
+					context.review.tracking = tracking
+					caret(editor, 6)
+					expect(await run(editor, command), JSON.stringify(command)).toBe(true)
+
+					const xml = await read(await saved(opened), "word/document.xml")
+
+					for (const kept of keeps) expect(xml, JSON.stringify(command)).toContain(kept)
+					editor.dispose()
+				}
+	})
+
+	it("turns a page of decimal margins", async () => {
+		const opened = await pagedEditor(buildDocx({ body: p("Alpha") + `<w:sectPr>${GOOGLE}</w:sectPr>` }))
+
+		expect(await run(opened.editor, { type: "page.setup", orientation: "landscape" })).toBe(true)
+		expect((await sections(await saved(opened)))[0]).toContain('<w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/>')
+		opened.editor.dispose()
+	})
+
+	it("refuses a new fault of a section that has another, and one only another section has", async () => {
+		const a2 = `<w:pgSz w:w="23811" w:h="33676"/>${MARGINS}`
+		const plain = `<w:pgSz w:w="12240" w:h="15840"/>${MARGINS}`
+		const opened = await pagedEditor(
+			buildDocx({
+				body: p("One") + `<w:p><w:pPr><w:sectPr>${a2}</w:sectPr></w:pPr></w:p>` + p("Two") + `<w:sectPr>${plain}</w:sectPr>`
+			})
+		)
+		const { editor, pkg, context } = opened
+		const body = editor.body.session
+
+		caret(editor, 2)
+		expect(await run(editor, { type: "page.setup", margins: { left: 12000, right: 12000 } })).toBe(false)
+		expect(await run(editor, { type: "page.setup", columns: { count: 40 } })).toBe(false)
+		caret(editor, body.state.doc.content.size - 2)
+		expect(await run(editor, { type: "page.setup", size: { width: 23811, height: 33676 } })).toBe(false)
+
+		// Gate 2 itself: a margin fault made on the section of the large page.
+		const key = body.state.doc.child(1).attrs["sectPr"] as number
+
+		body.dispatch(
+			markInternal(
+				body.state.tr.addNodeMark(
+					body.state.doc.child(0).nodeSize,
+					marks.section_change.create({
+						value: {
+							section: key,
+							base: key,
+							pageMargins: { top: 1440, right: 12000, bottom: 1440, left: 12000, header: 720, footer: 720, gutter: 0 }
+						}
+					})
+				)
+			)
+		)
+
+		const error = await saveDocx({ pkg, context, sessions: editor.sessions }).catch((caught: unknown) => caught)
+
+		expect(error).toBeInstanceOf(DocxSaveError)
+		expect((error as DocxSaveError).message).toMatch(/margins leave no room/)
+		editor.dispose()
+	})
+
+	it("saves page setup of a section whose recorded change has no author, as the source has it", async () => {
+		const change = `<w:sectPrChange w:id="1" w:author="" w:date="2020-01-01T00:00:00Z"><w:sectPr><w:pgSz w:w="12240" w:h="15840"/>${MARGINS}</w:sectPr></w:sectPrChange>`
+		const opened = await pagedEditor(
+			buildDocx({
+				body: p("Alpha") + `<w:sectPr><w:pgSz w:w="15840" w:h="12240" w:orient="landscape"/>${MARGINS}${change}</w:sectPr>`
+			})
+		)
+
+		expect(await run(opened.editor, { type: "page.setup", margins: { top: 2000 } })).toBe(true)
+		expect((await sections(await saved(opened)))[0]).toContain(change)
+		opened.editor.dispose()
 	})
 
 	it("turns the margins with the page and keeps the paper code, as Word does", async () => {

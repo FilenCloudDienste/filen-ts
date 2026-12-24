@@ -1,6 +1,6 @@
 import { joinBytes } from "../../../opc/index"
 import { NodeKind, decodeUtf8, type XmlDocument } from "../../../xml/index"
-import { partReader } from "../../model/reader"
+import { partReader, type PartReader } from "../../model/reader"
 import { Ns } from "../../model/namespaces"
 import { sniffImage } from "../../objects/images"
 import { DocxVerifyError } from "../failure"
@@ -10,7 +10,8 @@ import type { CheckInput, DocxCheck } from "./index"
 // in range. Every crop (a:srcRect) the save wrote leaves something of its picture on each axis. Every
 // picture relationship the save added points at a part typed as a picture, and every picture part it added
 // holds the picture its content type says. Drawings copied from the source are left as they were, whatever
-// their values (a crop too, written again as the source has it).
+// their values (a crop too, written again as the source has it); so are those a part the save creates was made
+// with (a copied header: stories/clone.ts).
 
 // ST_PositiveCoordinate, ST_DrawingElementId.
 const MAX_COORDINATE = 27273042316900
@@ -21,7 +22,7 @@ const SIGNED = /^-?\d+$/
 const WHOLE = 100000
 
 // Whether a:srcRect `node` leaves part of its picture on both axes, its sides whole numbers.
-function sensibleSrcRect(reader: ReturnType<typeof partReader>, node: number): boolean {
+function sensibleSrcRect(reader: PartReader, node: number): boolean {
 	const sides = ["l", "t", "r", "b"].map(name => reader.attr(node, Ns.None, name) ?? "0")
 
 	if (!sides.every(side => SIGNED.test(side))) return false
@@ -60,6 +61,31 @@ function blipEmbeds(document: XmlDocument): Set<string> {
 	return ids
 }
 
+// The size of drawing (wp:inline, wp:anchor) `node` as written.
+function extentOf(reader: PartReader, node: number): string {
+	const extent = reader.child(node, Ns.WP, "extent")
+
+	return extent < 0 ? "" : `${reader.attr(extent, Ns.None, "cx") ?? ""}x${reader.attr(extent, Ns.None, "cy") ?? ""}`
+}
+
+function docPrId(reader: PartReader, node: number): string | undefined {
+	const docPr = reader.child(node, Ns.WP, "docPr")
+
+	return docPr < 0 ? undefined : reader.attr(docPr, Ns.None, "id")
+}
+
+// The drawings of `document` as "docPr id:size".
+function drawingSizes(document: XmlDocument): Set<string> {
+	const reader = partReader(document)
+	const sizes = new Set<string>()
+
+	for (let node = 0; node < document.count; node++)
+		if (reader.is(node, Ns.WP, "inline") || reader.is(node, Ns.WP, "anchor"))
+			sizes.add(`${docPrId(reader, node) ?? ""}:${extentOf(reader, node)}`)
+
+	return sizes
+}
+
 // Drawing ids (as written) whose drawing has values out of range, per save, for done() to match with the ids
 // the save added.
 const outOfRange = new WeakMap<CheckInput, Set<string>>()
@@ -76,7 +102,11 @@ export const drawingChecks: readonly DocxCheck[] = [
 			const added = new Set<string>()
 			// The source part's markup, read only when a crop that leaves nothing is to be told from a copy.
 			let sourceText: string | undefined
-			const source = input.original.has(checked.name) ? await input.original.relationships(checked.name) : undefined
+			// A part the save creates keeps the relationships it was made with as they were (checks/sections.ts).
+			const inPackage = input.original.has(checked.name)
+			const source = inPackage ? await input.original.relationships(checked.name) : checked.part.relationships
+			// The drawings a part the save creates was made with, read only when one is out of range.
+			let madeWith: Set<string> | undefined
 			const written = await input.relationshipsOf(checked.name)
 
 			for (let node = 0; node < document.count; node++) {
@@ -87,8 +117,7 @@ export const drawingChecks: readonly DocxCheck[] = [
 
 				if (group === Ns.WP && (local === "inline" || local === "anchor")) {
 					const extent = reader.child(node, Ns.WP, "extent")
-					const docPr = reader.child(node, Ns.WP, "docPr")
-					const id = docPr < 0 ? undefined : reader.attr(docPr, Ns.None, "id")
+					const id = docPrId(reader, node)
 					const valid =
 						extent >= 0 &&
 						inRange(reader.attr(extent, Ns.None, "cx"), MAX_COORDINATE) &&
@@ -96,6 +125,12 @@ export const drawingChecks: readonly DocxCheck[] = [
 						inRange(id, MAX_DRAWING_ID)
 
 					if (!valid) {
+						if (!inPackage) {
+							madeWith ??= drawingSizes(checked.part.document)
+
+							if (madeWith.has(`${id ?? ""}:${extentOf(reader, node)}`)) continue
+						}
+
 						let found = outOfRange.get(input)
 
 						if (found === undefined) {
@@ -108,16 +143,14 @@ export const drawingChecks: readonly DocxCheck[] = [
 				} else if (group === Ns.A && local === "srcRect") {
 					if (sensibleSrcRect(reader, node)) continue
 
-					const source = checked.part !== undefined && input.original.has(checked.name) ? checked.part.document : undefined
-
-					sourceText ??= source === undefined ? "" : decodeUtf8(source.bytes, 0, source.bytes.length)
+					sourceText ??= decodeUtf8(checked.part.document.bytes, 0, checked.part.document.bytes.length)
 
 					if (!sourceText.includes(markupOf(document, node)))
 						throw new DocxVerifyError("content", `${checked.name}: a picture crop leaves nothing of it`)
 				} else if ((group === Ns.A && local === "blip") || local === "svgBlip") {
 					const id = reader.attr(node, Ns.R, "embed")
 
-					if (id !== undefined && source?.byId(id) === undefined) added.add(id)
+					if (id !== undefined && source.byId(id) === undefined) added.add(id)
 				}
 			}
 
@@ -127,7 +160,7 @@ export const drawingChecks: readonly DocxCheck[] = [
 			for (const id of added) {
 				const relationship = written.byId(id)
 
-				if (relationship === undefined && checked.part !== undefined && source !== undefined) {
+				if (relationship === undefined) {
 					danglingInSource ??= blipEmbeds(checked.part.document)
 
 					// A copy of a picture the source already left without its part (as gate 2 allows a dangling id).
