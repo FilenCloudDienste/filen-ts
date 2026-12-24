@@ -64,6 +64,7 @@ function slowSession() {
 	const ops: DeckOp[] = []
 	const layouts: { body: TextBody; answer: ReturnType<typeof deferred<ReturnType<typeof laid> & { revision: number }>> }[] = []
 	const undos: ReturnType<typeof deferred<CommandResult>>[] = []
+	const tops: (number | undefined)[] = []
 	const opens: (ShapeRef | undefined)[] = []
 	const groups: (string | undefined)[] = []
 	const api = {
@@ -86,9 +87,10 @@ function slowSession() {
 				...(op.kind === "replace" ? { seed: seedOf(plain("Replaced")) } : {})
 			})
 		},
-		undo: (): Promise<CommandResult> => {
+		undo: (_open?: ShapeRef, top?: number): Promise<CommandResult> => {
 			const answer = deferred<CommandResult>()
 
+			tops.push(top)
 			undos.push(answer)
 			ops.push({ family: "text", kind: "setAutofitResult", target: SHAPE })
 
@@ -97,7 +99,7 @@ function slowSession() {
 		textSeed: () => Promise.resolve(seedOf(plain("x")))
 	} as unknown as PresentationSessionApi
 
-	return { api, ops, layouts, undos, opens, groups }
+	return { api, ops, layouts, undos, tops, opens, groups }
 }
 
 function textOf(op: DeckOp | undefined): string | undefined {
@@ -130,6 +132,29 @@ describe("presentation text controller with steps in flight", () => {
 
 		// The painted page must be the reseeded document's.
 		expect(controller.page.page.sourceTexts).toEqual(["Title"])
+	})
+
+	it("an undo of a named step refused as stale is its caller's to tell, any other refusal is told", async () => {
+		const s = slowSession()
+		const told: string[] = []
+		const controller = new TextEditController(s.api, seedOf(plain("Title")), new MeasureCache(new FakeMeasurer()), reason => {
+			told.push(reason)
+		})
+		const undo = async (top: number | undefined, refusal: "stale" | "failed"): Promise<CommandResult> => {
+			const answer = controller.undo(top)
+
+			await tick()
+			s.undos.at(-1)?.resolve({ ok: false, refusal })
+
+			return answer
+		}
+
+		expect(await undo(7, "stale")).toEqual({ ok: false, refusal: "stale" })
+		expect(told).toEqual([])
+		await undo(7, "failed")
+		await undo(undefined, "stale")
+		expect(told).toEqual(["failed", "stale"])
+		expect(s.tops).toEqual([7, 7, undefined])
 	})
 
 	it("text typed while an undo is on its way is kept", async () => {

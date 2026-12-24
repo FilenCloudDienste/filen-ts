@@ -321,6 +321,83 @@ describe("docx macro bridge: one transaction per run", () => {
 		expect(storyOf(session)).toBe("xMacro\r")
 	})
 
+	// A run on a document the user edited before it, committed.
+	async function committed(): Promise<{ session: DocxEditorSession; bridge: MacroDocxBridge }> {
+		const { session, bridge } = await opened({ body: p("Text") })
+
+		session.dispatch(session.state.tr.insertText("My ", 1))
+		bridge.begin()
+		ok(bridge.replace({ from: 3, to: 7, text: "Macro" }))
+		expect(bridge.end()).toBe("committed")
+		expect(storyOf(session)).toBe("My Macro\r")
+
+		return { session, bridge }
+	}
+
+	it("answers undoRun without a second undo once an ordinary undo took the run back", async () => {
+		const { session, bridge } = await committed()
+
+		expect(session.execute({ type: "history.undo" })).toBe(true)
+
+		const undone = session.state.doc
+
+		expect(bridge.undoRun()).toBe(true)
+		expect(session.state.doc).toBe(undone)
+		expect(storyOf(session)).toBe("My Text\r")
+		// Only once.
+		expect(bridge.undoRun()).toBe(false)
+	})
+
+	it("refuses undoRun after an edit made since the run was undone, also one making the run's document again", async () => {
+		const { session, bridge } = await committed()
+
+		session.execute({ type: "history.undo" })
+		session.dispatch(session.state.tr.insertText("x", 1))
+		expect(bridge.undoRun()).toBe(false)
+		expect(storyOf(session)).toBe("xMy Text\r")
+
+		const typed = await committed()
+		const after = typed.session.state.doc
+
+		typed.session.execute({ type: "history.undo" })
+		typed.session.dispatch(typed.session.state.tr.insertText("Macro", 4, 8))
+		expect(typed.session.state.doc.eq(after)).toBe(true)
+		expect(typed.bridge.undoRun()).toBe(false)
+		expect(storyOf(typed.session)).toBe("My Macro\r")
+	})
+
+	it("takes back a run an undo and a redo put on top again, a refused attempt in between", async () => {
+		const { session, bridge } = await committed()
+
+		session.execute({ type: "history.undo" })
+		session.execute({ type: "history.undo" })
+		expect(storyOf(session)).toBe("Text\r")
+		expect(bridge.undoRun()).toBe(false)
+
+		session.execute({ type: "history.redo" })
+		session.execute({ type: "history.redo" })
+		expect(storyOf(session)).toBe("My Macro\r")
+		expect(bridge.undoRun()).toBe(true)
+		expect(storyOf(session)).toBe("My Text\r")
+		expect(bridge.undoRun()).toBe(false)
+	})
+
+	it("counts what the user typed during the run as there before it", async () => {
+		const { session, bridge } = await opened({ body: p("Text") })
+
+		bridge.begin()
+		ok(bridge.replace({ from: 0, to: 4, text: "Macro" }))
+		session.dispatch(session.state.tr.insertText("My ", 1))
+		expect(bridge.end()).toBe("committed")
+		session.execute({ type: "history.undo" })
+
+		const undone = storyOf(session)
+
+		expect(undone).toContain("My ")
+		expect(bridge.undoRun()).toBe(true)
+		expect(storyOf(session)).toBe(undone)
+	})
+
 	it("rolls back a run too large to undo as one step", async () => {
 		const { session, bridge } = await opened({ body: Array.from({ length: 2000 }, (_, k) => p(`Paragraph ${String(k)}`)).join("") })
 		const before = session.state.doc

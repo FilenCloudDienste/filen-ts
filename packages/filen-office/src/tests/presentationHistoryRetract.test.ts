@@ -135,6 +135,41 @@ describe("retracting the last step", () => {
 		expect(toy.values.size).toBe(0)
 	})
 
+	it("names the bottom of a trimmed history by the last step trimmed, and as before once a push is taken back", () => {
+		const toy = new Toy({ maxSteps: 2, maxBytes: 1_000_000 })
+
+		toy.set(1, "a")
+
+		const first = toy.history.current
+
+		toy.set(2, "b")
+
+		const second = toy.history.current
+
+		// The third push trims the first step, the fourth the second.
+		const revision = toy.set(3, "c")
+
+		expect(toy.retract(revision)).toBe(true)
+		toy.undo()
+		toy.undo()
+		expect(toy.history.current).toBe(0)
+		toy.redo()
+		expect(toy.history.current).toBe(first)
+		toy.redo()
+		toy.set(3, "c")
+		toy.undo()
+		toy.undo()
+		expect(toy.history.canUndo).toBe(false)
+		expect(toy.history.current).toBe(first)
+		toy.redo()
+		expect(toy.history.current).toBe(second)
+		toy.set(4, "d")
+		toy.set(5, "e")
+		toy.undo()
+		toy.undo()
+		expect(toy.history.current).toBe(second)
+	})
+
 	it("after a save landed on the step, the deck is dirty against it and the redo stack is still back", () => {
 		const toy = new Toy()
 

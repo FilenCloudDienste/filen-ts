@@ -50,11 +50,18 @@ interface Fake {
 	}
 	readonly session: { macroDeck: ReturnType<typeof vi.fn>; command: ReturnType<typeof vi.fn>; undo: ReturnType<typeof vi.fn> }
 	readonly editor: DeckMacroEditor
+	// The editor's own redo of the last undone step.
+	readonly redo: () => void
 	revision: number
 }
 
 function fake(results: CommandResult[]): Fake {
-	const state = { revision: 10 }
+	// The history's applied and undone steps, each named by an id of its own; the deck was edited before the run.
+	const state = { revision: 10, steps: [1], undone: [] as number[], nextStep: 2 }
+	const push = (): void => {
+		state.steps.push(state.nextStep++)
+		state.undone = []
+	}
 	const session = {
 		macroDeck: vi.fn((known?: ReadonlyMap<SlideRef, number>) =>
 			Promise.resolve([
@@ -66,12 +73,23 @@ function fake(results: CommandResult[]): Fake {
 		command: vi.fn((_op: DeckOp, _open: undefined, _group: string | undefined) => {
 			const result = results.shift() ?? { ok: true, revision: state.revision + 1, dirty: true, group: "joined" as const }
 
-			if (result.ok) state.revision = result.revision
+			if (result.ok) {
+				if (result.group === "started" && result.revision !== state.revision) push()
+
+				state.revision = result.revision
+			}
 
 			return Promise.resolve(result)
 		}),
 		macroText: vi.fn(() => Promise.resolve(null)),
-		undo: vi.fn(() => {
+		// `top`: only while that step is on top, as the session's.
+		undo: vi.fn((_open?: undefined, top?: number): Promise<CommandResult> => {
+			if (top !== undefined && state.steps.at(-1) !== top) return Promise.resolve({ ok: false, refusal: "stale" })
+
+			const step = state.steps.pop()
+
+			if (step !== undefined) state.undone.push(step)
+
 			state.revision++
 
 			return Promise.resolve({ ok: true, revision: state.revision, dirty: false } satisfies CommandResult)
@@ -91,9 +109,10 @@ function fake(results: CommandResult[]): Fake {
 		layouts: () => [{ ref: 300 as SlideRef, master: 299 as SlideRef, type: "title", name: "Title Slide" }],
 		editable: () => true,
 		revision: () => state.revision,
+		step: () => state.steps.at(-1) ?? 0,
 		flushText: mocks.flushText,
 		command: (op, group) => session.command(op, undefined, group),
-		undo: () => session.undo(),
+		undo: top => session.undo(undefined, top),
 		fileName: () => "Quiz.pptm",
 		pauseAutosave: mocks.pauseAutosave,
 		resumeAutosave: mocks.resumeAutosave,
@@ -107,10 +126,19 @@ function fake(results: CommandResult[]): Fake {
 		mocks,
 		session,
 		editor,
+		redo: () => {
+			const step = state.undone.pop()
+
+			if (step !== undefined) state.steps.push(step)
+
+			state.revision++
+		},
 		get revision() {
 			return state.revision
 		},
+		// An edit of the user's: a step of its own.
 		set revision(value: number) {
+			push()
 			state.revision = value
 		}
 	}
@@ -286,6 +314,86 @@ describe("a macro run's history group", () => {
 		expect(deck.session.undo).not.toHaveBeenCalled()
 	})
 
+	// A run of two ops on a deck, committed as one step.
+	async function committed(): Promise<Fake> {
+		const deck = fake([
+			{ ok: true, revision: 11, dirty: true, group: "started" },
+			{ ok: true, revision: 12, dirty: true, group: "joined" }
+		])
+
+		deck.host.adapter.beginGroup(() => undefined)
+		await deck.host.bridge.apply(OP, signal)
+		await deck.host.bridge.apply(OP, signal)
+		expect(await deck.host.adapter.endGroup("commit")).toBe("changed")
+
+		return deck
+	}
+
+	it("answers [Undo run] without a second undo once the editor's own undo took the run back", async () => {
+		const deck = await committed()
+
+		await deck.editor.undo()
+
+		const revision = deck.revision
+
+		await deck.host.adapter.undoRun()
+		expect(deck.revision).toBe(revision)
+		await expect(deck.host.adapter.undoRun()).rejects.toThrow()
+		expect(deck.revision).toBe(revision)
+	})
+
+	it("refuses [Undo run] once something else was done after the run was undone", async () => {
+		const deck = await committed()
+
+		await deck.editor.undo()
+		deck.revision++
+
+		const revision = deck.revision
+
+		await expect(deck.host.adapter.undoRun()).rejects.toThrow()
+		expect(deck.revision).toBe(revision)
+	})
+
+	it("leaves the decision to the session while an undo or an edit is still on its way", async () => {
+		const undone = await committed()
+		const run = undone.editor.step()
+
+		await undone.editor.undo()
+		// The page has not heard of the undo yet.
+		vi.spyOn(undone.editor, "step").mockReturnValueOnce(run)
+
+		const { revision } = undone
+
+		await undone.host.adapter.undoRun()
+		expect(undone.revision).toBe(revision)
+
+		const edited = await committed()
+
+		vi.spyOn(edited.editor, "step").mockReturnValueOnce(edited.editor.step())
+		edited.revision++
+		await expect(edited.host.adapter.undoRun()).rejects.toThrow()
+		expect(edited.revision).toBe(13)
+	})
+
+	it("takes back a run an undo and a redo put on top again", async () => {
+		const deck = await committed()
+
+		await deck.editor.undo()
+		deck.redo()
+		await deck.host.adapter.undoRun()
+		expect(deck.session.undo).toHaveBeenCalledTimes(2)
+		await expect(deck.host.adapter.undoRun()).rejects.toThrow()
+	})
+
+	it("keeps [Undo run] answerable after a refused undo", async () => {
+		const deck = await committed()
+
+		deck.session.undo.mockResolvedValueOnce({ ok: false, refusal: "failed" })
+		await expect(deck.host.adapter.undoRun()).rejects.toThrow()
+		await deck.host.adapter.undoRun()
+		expect(deck.session.undo).toHaveBeenCalledTimes(2)
+	})
+
 	it("refuses [Undo run] when a save split the run into two steps", async () => {
 		const deck = fake([
 			{ ok: true, revision: 11, dirty: true, group: "started" },
@@ -296,6 +404,10 @@ describe("a macro run's history group", () => {
 		await deck.host.bridge.apply(OP, signal)
 		await deck.host.bridge.apply(OP, signal)
 		expect(await deck.host.adapter.endGroup("commit")).toBe("changed")
+		await expect(deck.host.adapter.undoRun()).rejects.toThrow()
+
+		// One of its two steps undone: the other is still there.
+		await deck.editor.undo()
 		await expect(deck.host.adapter.undoRun()).rejects.toThrow()
 	})
 

@@ -13,6 +13,7 @@ import { MacroBridge, MacroBridgeRefusal } from "@/features/office/macros/bridge
 import { SheetMacroHost, SheetMacroUndoError, sheetMacroAdapter } from "@/features/spreadsheet/macros/sheetMacroHost"
 import { SheetMacroRun } from "@/features/spreadsheet/macros/sheetMacroRun"
 import { i18n } from "@/lib/i18n"
+import { openGrid, sessionOf, workbook } from "@/tests/sheetMenusFixtures"
 
 // The workbook's side of a macro run against a fake grid: every write goes through the grid's command path inside one
 // history group, a refusal is the app's own words, the group past the history budget stops the run, and [Undo run]
@@ -93,6 +94,8 @@ function fake(): Fake {
 		clip: 7
 	}
 	let shown = 1
+	// The version the run's step left; an edit made since moves the version on.
+	let committed: number | null = null
 	let selection = {
 		active: { row: 0, col: 0 },
 		anchor: { row: 0, col: 0 },
@@ -109,6 +112,8 @@ function fake(): Fake {
 			readOnly: state.readOnly
 		}),
 		setGroup: state.setGroup,
+		groupStep: () => (committed === state.version ? { id: 1, applied: true } : null),
+		answered: () => Promise.resolve(),
 		intent: vi.fn(() => Promise.resolve({ state: "editable" })),
 		layout: (sheet: number) => (sheet === 1 ? layout(10, 3, [{ name: "Fill button", macro: "[0]!Fill" }, { name: "Plain" }]) : null),
 		setSheet: (sheet: number) => {
@@ -119,6 +124,7 @@ function fake(): Fake {
 		},
 		group: (action: SheetGroupAction): Promise<SheetGroupResult> => {
 			state.groups.push(action)
+			committed = action === "commit" && state.groupOk && state.steps > 0 ? state.version : null
 
 			return Promise.resolve(
 				state.groupOk
@@ -522,5 +528,191 @@ describe("the workbook's run adapter", () => {
 		state.version++
 		await expect(second.undoRun()).rejects.toBeInstanceOf(SheetMacroUndoError)
 		expect(state.undo).toHaveBeenCalledTimes(1)
+	})
+})
+
+describe("[Undo run] after the grid's own undo", () => {
+	// A workbook the user edited (B1), then a run on it (A1).
+	async function afterRun(file: "csv" | "xlsx" = "csv") {
+		const model = await openGrid(
+			file === "csv" ? new TextEncoder().encode("a,b\n") : await workbook([{ name: "One", rows: [["a", "b"]] }]),
+			file
+		)
+		const sheet = model.getSnapshot().sheet
+		const set = async (col: number, input: string): Promise<void> => {
+			const cells = { rows: Uint32Array.of(0), cols: Uint16Array.of(col), inputs: [input] }
+
+			expect((await model.command({ type: "cells.set", sheet, cells })).ok).toBe(true)
+		}
+		const text = async (): Promise<string> => {
+			const result = await sessionOf(model).query("copy", {
+				sheet,
+				range: { startRow: 0, startCol: 0, endRow: 0, endCol: 1 },
+				cut: false
+			})
+
+			return "text" in result ? result.text.trim() : ""
+		}
+		const run = sheetMacroAdapter({
+			host: new SheetMacroHost({ model, refusalText: refusal => refusal.reason }),
+			model,
+			fileName: () => "Budget.xlsm",
+			workbookCodeName: undefined,
+			pauseAutosave: () => undefined,
+			resumeAutosave: () => undefined,
+			setChromeInert: () => undefined,
+			focusDocument: () => undefined,
+			save: () => Promise.resolve()
+		})
+
+		await set(1, "user")
+		run.beginGroup(() => undefined)
+
+		if (run.kind !== "sheet") throw new Error("not the sheet adapter")
+
+		await run.sheet.ready?.(SIGNAL)
+		await set(0, "macro")
+		await set(0, "macro 2")
+		expect(await run.endGroup("commit")).toBe("changed")
+		expect(await text()).toBe("macro 2\tuser")
+
+		return { model, set, text, run }
+	}
+
+	it("resolves without a second undo once the run was undone", async () => {
+		const { model, text, run } = await afterRun()
+
+		await model.undo()
+		expect(await text()).toBe("a\tuser")
+
+		const undo = vi.spyOn(model, "undo")
+
+		await run.undoRun()
+		expect(undo).not.toHaveBeenCalled()
+		expect(await text()).toBe("a\tuser")
+		await expect(run.undoRun()).rejects.toBeInstanceOf(SheetMacroUndoError)
+	})
+
+	it("resolves without a second undo once the grid fitted rows after the run's undo", async () => {
+		const { model, text, run } = await afterRun("xlsx")
+		const { sheet, state } = model.getSnapshot()
+		const fit = {
+			type: "axis.fit",
+			sheet,
+			rows: Uint32Array.of(0),
+			heights: Float32Array.of(57),
+			firstCol: 0,
+			lastCol: 1
+		} as const
+
+		await model.undo()
+		expect((await model.command(fit)).ok).toBe(true)
+		// A step of its own, so the run cannot be redone.
+		expect(model.getSnapshot().state.version).toBe(state.version + 2)
+		expect(model.getSnapshot().state.canRedo).toBe(false)
+
+		const undo = vi.spyOn(model, "undo")
+
+		await run.undoRun()
+		expect(undo).not.toHaveBeenCalled()
+		expect(await text()).toBe("a\tuser")
+
+		const edited = await afterRun("xlsx")
+
+		await edited.model.undo()
+		await edited.model.command(fit)
+		await edited.set(1, "later")
+		await expect(edited.run.undoRun()).rejects.toBeInstanceOf(SheetMacroUndoError)
+		expect(await edited.text()).toBe("a\tlater")
+	})
+
+	it("takes back a run an undo and a redo put on top again", async () => {
+		const { model, text, run } = await afterRun()
+
+		await model.undo()
+		await model.redo()
+		expect(await text()).toBe("macro 2\tuser")
+		await run.undoRun()
+		expect(await text()).toBe("a\tuser")
+		await expect(run.undoRun()).rejects.toBeInstanceOf(SheetMacroUndoError)
+		expect(await text()).toBe("a\tuser")
+	})
+
+	it("refuses, leaving the edit, after an edit made since the run or since its undo", async () => {
+		const edited = await afterRun()
+
+		await edited.set(1, "later")
+		await expect(edited.run.undoRun()).rejects.toBeInstanceOf(SheetMacroUndoError)
+		expect(await edited.text()).toBe("macro 2\tlater")
+
+		const undone = await afterRun()
+
+		await undone.model.undo()
+		await undone.set(1, "later")
+		await expect(undone.run.undoRun()).rejects.toBeInstanceOf(SheetMacroUndoError)
+		expect(await undone.text()).toBe("a\tlater")
+	})
+
+	// A group of the user's own (Goal Seek, a filter by the cell).
+	async function ownGroup({ model, set }: Awaited<ReturnType<typeof afterRun>>): Promise<void> {
+		expect((await model.group("begin")).ok).toBe(true)
+		await set(1, "own")
+		expect((await model.group("commit")).ok).toBe(true)
+	}
+
+	it("refuses after a history group of the user's, also once that group was undone", async () => {
+		const grouped = await afterRun()
+
+		await ownGroup(grouped)
+		await expect(grouped.run.undoRun()).rejects.toBeInstanceOf(SheetMacroUndoError)
+		expect(await grouped.text()).toBe("macro 2\town")
+
+		const undone = await afterRun()
+
+		await ownGroup(undone)
+		await undone.model.undo()
+		await expect(undone.run.undoRun()).rejects.toBeInstanceOf(SheetMacroUndoError)
+		expect(await undone.text()).toBe("macro 2\tuser")
+	})
+
+	it("waits for an undo or an edit on its way before it decides", async () => {
+		const undoing = await afterRun()
+		const undo = undoing.model.undo()
+
+		await undoing.run.undoRun()
+		await undo
+		expect(await undoing.text()).toBe("a\tuser")
+
+		const editing = await afterRun()
+		const edit = editing.set(1, "later")
+
+		await expect(editing.run.undoRun()).rejects.toBeInstanceOf(SheetMacroUndoError)
+		await edit
+		expect(await editing.text()).toBe("macro 2\tlater")
+
+		// An edit made while it waits counts too.
+		const waiting = await afterRun()
+		const again = waiting.model.undo().then(() => waiting.model.redo())
+		const answer = waiting.run.undoRun()
+		const late = waiting.set(1, "late")
+
+		await expect(answer).rejects.toBeInstanceOf(SheetMacroUndoError)
+		await Promise.all([again, late])
+		expect(await waiting.text()).toContain("late")
+	})
+
+	it("refuses while a step before the run is undone too", async () => {
+		const { model, text, run } = await afterRun()
+
+		await model.undo()
+		await model.undo()
+		// Nothing left to undo: no step.
+		await model.undo()
+		await expect(run.undoRun()).rejects.toBeInstanceOf(SheetMacroUndoError)
+		expect(await text()).toBe("a\tb")
+
+		await model.redo()
+		await run.undoRun()
+		expect(await text()).toBe("a\tuser")
 	})
 })

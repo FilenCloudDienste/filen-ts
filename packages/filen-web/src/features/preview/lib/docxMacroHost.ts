@@ -24,8 +24,8 @@ import { log } from "@/lib/log"
 //   judged by the session's gates as a user's edit; a run whose editor was replaced meanwhile applies nothing.
 // - The run's step growing past what one undo step holds stops the run (the controller's overflow), and nothing of it
 //   is applied.
-// - [Undo run] takes the run's step back only while nothing changed the document since; otherwise it fails and the
-//   prompt stays.
+// - [Undo run] takes the run's step back while it is the last one, and has nothing to do where the user's own undo did;
+//   once the document was edited since, it fails and the prompt stays.
 // - [Keep changes] holds once the document is stored: nothing unsaved is already stored; otherwise the overlay saves it
 //   after any save in flight, and the prompt holds until that save stored the file.
 
@@ -207,11 +207,13 @@ export class DocxMacroHost {
 	}
 
 	private undoRun(): boolean {
-		const last = this.last
+		if (this.last?.undoRun() !== true) {
+			return false
+		}
 
 		this.last = undefined
 
-		return last?.undoRun() === true
+		return true
 	}
 
 	// The bridge of the run going on, or why there is none.

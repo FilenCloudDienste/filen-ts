@@ -1,5 +1,5 @@
 import type { Mark, MarkType, Node, NodeType } from "prosemirror-model"
-import { closeHistory } from "prosemirror-history"
+import { closeHistory, isHistoryTransaction, undoDepth } from "prosemirror-history"
 import type { Transaction } from "prosemirror-state"
 import { Mapping } from "prosemirror-transform"
 import { AttrChanges } from "../../core/docx/edit/attrs"
@@ -318,8 +318,9 @@ export class MacroDocxBridge {
 	private foreign = new Mapping()
 	private unsubscribe: (() => void) | undefined = undefined
 	private stylesAtStart = 0
-	// The document as the last committed run left it (undoRun takes back only that run).
-	private committed: Node | undefined = undefined
+	// The last committed run, for undoRun: the document just before its step, the steps to undo with it on top, and
+	// whether anything but an undo or a redo changed the document since.
+	private committed: { readonly before: Node; readonly depth: number; edited: boolean } | undefined = undefined
 
 	constructor(session: DocxEditorSession) {
 		if (session.story.story.kind !== "body") throw new Error("A macro bridge needs the main story")
@@ -387,6 +388,7 @@ export class MacroDocxBridge {
 		}
 
 		const session = this.session
+		const before = session.state.doc
 		// Built on the current state, so the user's selection and stored marks at the end are kept.
 		const out = rebase(tr, foreign, session.state.tr)
 
@@ -398,8 +400,8 @@ export class MacroDocxBridge {
 
 		// Editing after the run starts an undo step of its own.
 		session.dispatch(closeHistory(session.state.tr))
-		this.committed = session.state.doc
 		this.restyled()
+		this.committed = this.watched(before)
 
 		return "committed"
 	}
@@ -412,13 +414,35 @@ export class MacroDocxBridge {
 		this.restyled()
 	}
 
-	// Takes back the last committed run when nothing changed the document since; false otherwise.
+	// The run just committed, on a document that was `before`. Its listener goes with the first edit after it.
+	private watched(before: Node): NonNullable<MacroDocxBridge["committed"]> {
+		const run = { before, depth: undoDepth(this.session.state), edited: false }
+		const unsubscribe = this.session.onApplied(transactions => {
+			if (!transactions.some(tr => tr.docChanged) || transactions.some(tr => isHistoryTransaction(tr))) return
+
+			run.edited = true
+			unsubscribe()
+		})
+
+		return run
+	}
+
+	// Takes back the last committed run while its step is the next to undo; true too, with nothing undone, where the
+	// document is already back to what it was before the run. False otherwise: the run can still be taken back later.
 	undoRun(): boolean {
-		const committed = this.committed
+		const { committed, session } = this
 
-		this.committed = undefined
+		if (committed === undefined) return false
 
-		return committed !== undefined && this.session.state.doc === committed && this.session.execute({ type: "history.undo" })
+		// The depth names the run's step only while nothing but undos and redos moved it.
+		const done =
+			!committed.edited && undoDepth(session.state) === committed.depth
+				? session.execute({ type: "history.undo" })
+				: session.state.doc.eq(committed.before)
+
+		if (done) this.committed = undefined
+
+		return done
 	}
 
 	// -----------------------------------------------------------------------------------------------------------

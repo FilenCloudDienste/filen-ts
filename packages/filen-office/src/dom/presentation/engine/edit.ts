@@ -1897,6 +1897,7 @@ function changed(session: EngineSession, state: EditState, touches: readonly Tou
 		dirtyBytes: state.history.dirtyBytes,
 		canUndo: state.history.canUndo,
 		canRedo: state.history.canRedo,
+		step: state.history.current,
 		slides: changedSlides(deck, touches, list),
 		...(listChanged || showChanged || customShowsChanged || designChanged || viewAidsChanged
 			? {
@@ -2277,17 +2278,21 @@ async function takenBack(
 	return !isRefused(applyAll(session.deck, inverse, contextFor(session, state)))
 }
 
+// `top`: an undo of that step only (refused stale, nothing changed, while another is on top).
 async function step(
 	context: CallContext,
 	direction: "undo" | "redo",
 	open: ShapeRef | undefined,
-	options: EditOptions
+	options: EditOptions,
+	top?: number
 ): Promise<CommandResult> {
 	const session = context.session
 	const state = stateOf(session)
 
 	return serial(session, async () => {
 		const history = state.history
+
+		if (top !== undefined && history.peekUndo()?.id !== top) return { ok: false, refusal: "stale" }
 
 		// Notes started and left untyped are nothing the user sees: an undo takes them back and undoes what the user did
 		// before them (the step they see), in the same call.
@@ -2565,7 +2570,7 @@ export function withClipReading<T>(
 export function createEditCapability(options: EditOptions = {}): EditCapability {
 	return {
 		command: (context, op, open, group) => command(context, op, options, open, group),
-		undo: (context, open) => step(context, "undo", open, options),
+		undo: (context, open, top) => step(context, "undo", open, options, top),
 		redo: (context, open) => step(context, "redo", open, options),
 		retract: (context, revision) => retract(context, revision, options)
 	}

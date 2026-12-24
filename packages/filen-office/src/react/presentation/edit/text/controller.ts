@@ -527,8 +527,8 @@ export class TextEditController {
 	}
 
 	// Runs `send` (an undo, a redo, a command on this body) after this body's pending setText, holding changes typed
-	// until its answer; a seed in the answer reseeds the view.
-	private stepWith(send: () => Promise<CommandResult>): Promise<CommandResult> {
+	// until its answer; a seed in the answer reseeds the view. A refusal is told, but for `expected`.
+	private stepWith(send: () => Promise<CommandResult>, expected?: PresentationRefusal): Promise<CommandResult> {
 		const run = async (): Promise<CommandResult> => {
 			if (this.closed) return { ok: false, refusal: "closed" }
 
@@ -544,7 +544,7 @@ export class TextEditController {
 				}))
 
 				if (result.ok && result.seed !== undefined) this.reseed(result.seed)
-				else if (!result.ok) this.onRefused(result.refusal)
+				else if (!result.ok && result.refusal !== expected) this.onRefused(result.refusal)
 
 				return result
 			} finally {
@@ -563,8 +563,9 @@ export class TextEditController {
 		return this.stepWith(() => (direction === "undo" ? this.session.undo(this.shape) : this.session.redo(this.shape)))
 	}
 
-	undo(): Promise<CommandResult> {
-		return this.step("undo")
+	// `top`: the session's: only that step, a "stale" refusal being the caller's to handle.
+	undo(top?: number): Promise<CommandResult> {
+		return top === undefined ? this.step("undo") : this.stepWith(() => this.session.undo(this.shape, top), "stale")
 	}
 
 	redo(): Promise<CommandResult> {

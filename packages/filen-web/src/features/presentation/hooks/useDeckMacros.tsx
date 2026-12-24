@@ -150,6 +150,7 @@ export function useDeckMacros(input: DeckMacrosInput): DeckMacros {
 				// The store's snapshot, not the rendered deck's: a command's "changed" event reaches the store before its
 				// answer, while a render may not have committed yet.
 				revision: () => latest.current.editor.store.getSnapshot().revision,
+				step: () => latest.current.editor.store.getSnapshot().step,
 				flushText: () => latest.current.text.flush(),
 				command: async (op, group) => {
 					const { text, editor } = latest.current
@@ -157,13 +158,13 @@ export function useDeckMacros(input: DeckMacrosInput): DeckMacros {
 
 					return session === undefined ? { ok: false, refusal: "closed" } : text.command(op, session, group)
 				},
-				undo: async () => {
+				undo: async top => {
 					const { text, deck } = latest.current
 					const session = deck.session
 
-					if (text.active !== undefined) return text.active.undo()
+					if (text.active !== undefined) return text.active.undo(top)
 
-					return session === undefined ? { ok: false, refusal: "closed" } : session.undo()
+					return session === undefined ? { ok: false, refusal: "closed" } : session.undo(undefined, top)
 				},
 				fileName: () => latest.current.fileName,
 				pauseAutosave: () => {

@@ -348,6 +348,12 @@ export class SheetGridModel {
 	private readonly shifts: { undo: (SheetShiftStep | null)[]; redo: (SheetShiftStep | null)[] } = { undo: [], redo: [] }
 	// The open history group: where its steps start in shifts.undo, and the redo shifts its first step set aside.
 	private historyGroup: { readonly from: number; readonly redo: (SheetShiftStep | null)[] } | null = null
+	// The last committed group's step, while nothing was done since but undos, redos and, with it undone, the grid's own
+	// row fits: its id, and the steps undone and not redone since (0: it is on top).
+	private lastGroup: { readonly id: number; undone: number } | null = null
+	private groups = 0
+	// The last edit, undo, redo or group call sent; the session answers them in order.
+	private sent: Promise<unknown> = Promise.resolve()
 	private intention: Promise<SheetWritability> | null = null
 	private disposed = false
 	// The cell query of the open entry whose start was not known (identity: a later entry asks again).
@@ -1496,11 +1502,16 @@ export class SheetGridModel {
 
 	// Opens, commits or rolls back the session's history group (SheetEditApi.group), and applies its change. The steps
 	// made through the grid meanwhile become the group's one step; a rollback brings back what could be redone before.
-	async group(action: SheetGroupAction): Promise<SheetGroupResult> {
+	group(action: SheetGroupAction): Promise<SheetGroupResult> {
+		return this.track(this.runGroup(action))
+	}
+
+	private async runGroup(action: SheetGroupAction): Promise<SheetGroupResult> {
 		const moves = this.moves
 		const result: SheetGroupResult = await (this.edit?.group(action) ?? this.refused())
 
 		this.settle(result, null, moves)
+		this.lastGroup = result.ok && action === "commit" && result.steps > 0 ? { id: ++this.groups, undone: 0 } : null
 
 		if (!result.ok) return result
 
@@ -1533,8 +1544,45 @@ export class SheetGridModel {
 		return result
 	}
 
+	// The last committed group's step while nothing was done since but undos and redos, and it is on top (applied) or was
+	// the last step undone; null otherwise. Another group's step has another id.
+	groupStep(): { readonly id: number; readonly applied: boolean } | null {
+		const last = this.lastGroup
+
+		return last === null || last.undone < 0 || last.undone > 1 ? null : { id: last.id, applied: last.undone === 0 }
+	}
+
+	// An undo (1) or redo (-1) answered, before its change is applied; `possible`: there was a step to take.
+	private stepped(result: SheetCommandResult, by: 1 | -1, possible: boolean): void {
+		if (!result.ok || this.lastGroup === null) return
+
+		// A later change came before the answer: whether there was a step to take is no longer known.
+		if (result.change.state.version < this.snapshot.state.version) this.lastGroup = null
+		else if (possible) this.lastGroup.undone += by
+	}
+
+	private track<T>(call: Promise<T>): Promise<T> {
+		this.sent = call
+
+		return call
+	}
+
+	// Resolves once every edit, undo, redo and group call sent, those sent meanwhile included, is answered and applied.
+	async answered(): Promise<void> {
+		let last: Promise<unknown>
+
+		do {
+			last = this.sent
+			await last.catch(() => undefined)
+		} while (last !== this.sent)
+	}
+
 	// Runs a command and applies its change. `report`: a refusal goes to onRefusal.
-	async command(command: SheetCommand, report = true): Promise<SheetCommandResult> {
+	command(command: SheetCommand, report = true): Promise<SheetCommandResult> {
+		return this.track(this.runCommand(command, report))
+	}
+
+	private async runCommand(command: SheetCommand, report: boolean): Promise<SheetCommandResult> {
 		const moves = this.moves
 		const { group, sheet } = this.snapshot
 		// A cell edit of the sheet shown goes to every sheet grouped with it, as one step.
@@ -1545,6 +1593,11 @@ export class SheetGridModel {
 		const result = await (this.edit?.command(sent) ?? this.refused())
 		// Changes before this answer arrived before it: a newer version is this command's step.
 		const before = this.snapshot.state.version
+
+		// An older one: a later change came first, and the command may have made a step. The row fit an undo calls for is
+		// the grid's own, and leaves the group's step undone.
+		if (result.ok && result.change.state.version !== before && !(command.type === "axis.fit" && this.lastGroup?.undone === 1))
+			this.lastGroup = null
 
 		this.settle(result, report ? command : null, moves)
 
@@ -1585,10 +1638,15 @@ export class SheetGridModel {
 		return this.command(next)
 	}
 
-	async undo(): Promise<SheetCommandResult> {
+	undo(): Promise<SheetCommandResult> {
+		return this.track(this.runUndo())
+	}
+
+	private async runUndo(): Promise<SheetCommandResult> {
 		const moves = this.moves
 		const result = await (this.edit?.undo() ?? this.refused())
 
+		this.stepped(result, 1, this.snapshot.state.canUndo)
 		this.settle(result, "undo", moves)
 
 		if (result.ok) this.cancelClip()
@@ -1603,10 +1661,15 @@ export class SheetGridModel {
 		return result
 	}
 
-	async redo(): Promise<SheetCommandResult> {
+	redo(): Promise<SheetCommandResult> {
+		return this.track(this.runRedo())
+	}
+
+	private async runRedo(): Promise<SheetCommandResult> {
 		const moves = this.moves
 		const result = await (this.edit?.redo() ?? this.refused())
 
+		this.stepped(result, -1, this.snapshot.state.canRedo)
 		this.settle(result, "redo", moves)
 
 		if (result.ok) this.cancelClip()

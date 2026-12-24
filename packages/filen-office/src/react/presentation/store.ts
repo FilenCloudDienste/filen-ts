@@ -75,6 +75,8 @@ export interface PresentationDocument {
 	// The history has a step to undo / redo (false until a change says so).
 	readonly canUndo: boolean
 	readonly canRedo: boolean
+	// The id of the step that made the deck's state (0: none), the same again after an undo and a redo of it.
+	readonly step: number
 	// Net bytes dirty as the session last reported them; undefined when it has not.
 	readonly dirtyBytes: number | undefined
 	readonly notices: readonly PresentationNotice[]
@@ -117,6 +119,7 @@ export const IDLE_PRESENTATION: PresentationDocument = {
 	dirty: false,
 	canUndo: false,
 	canRedo: false,
+	step: 0,
 	dirtyBytes: undefined,
 	notices: [],
 	password: undefined,
@@ -580,6 +583,7 @@ class Store implements PresentationStore {
 			dirty: event.dirty,
 			canUndo: event.canUndo ?? this.snapshot.canUndo,
 			canRedo: event.canRedo ?? this.snapshot.canRedo,
+			step: event.step ?? this.snapshot.step,
 			dirtyBytes: event.dirtyBytes,
 			window: center,
 			renders: new Map(this.renders),

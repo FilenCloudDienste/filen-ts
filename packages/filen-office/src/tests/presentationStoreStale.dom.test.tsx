@@ -72,9 +72,10 @@ describe("the store's renders across a change", () => {
 		expect(old?.revision).toBe(0)
 
 		revision = 1
-		listener?.({ type: "changed", revision: 1, dirty: true, slides: [ref] })
+		listener?.({ type: "changed", revision: 1, dirty: true, step: 7, slides: [ref] })
 		await flush()
 
+		expect(store.getSnapshot().step).toBe(7)
 		expect(store.getSnapshot().renders.get(ref)).toBe(old)
 		expect(render).toHaveBeenCalledTimes(2)
 

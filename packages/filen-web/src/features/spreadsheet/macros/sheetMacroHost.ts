@@ -617,8 +617,8 @@ export class SheetMacroUndoError extends Error {
 
 export function sheetMacroAdapter(options: SheetMacroAdapterOptions): MacroHostAdapter {
 	const { host, model } = options
-	// The version the run's step left, to tell that [Undo run] would undo that step and no later edit.
-	let runVersion: number | null = null
+	// The run's step (SheetGridModel.groupStep), until [Undo run] took it back.
+	let runStep: number | null = null
 
 	return {
 		kind: "sheet",
@@ -640,30 +640,38 @@ export function sheetMacroAdapter(options: SheetMacroAdapterOptions): MacroHostA
 		setChromeInert: options.setChromeInert,
 		focusDocument: options.focusDocument,
 		beginGroup: overflow => {
-			runVersion = null
+			runStep = null
 			host.beginGroup(overflow)
 		},
 		endGroup: async action => {
 			const end = await host.endGroup(action)
 
-			runVersion = end === "changed" ? model.getSnapshot().state.version : null
+			runStep = end === "changed" ? (model.groupStep()?.id ?? null) : null
 
 			return end
 		},
 		save: options.save,
 		undoRun: async () => {
+			// An edit or an undo still on its way decides what is on top.
+			await model.answered()
+
+			const step = model.groupStep()
+
 			// Only the run's own step: an edit made after it would be undone instead.
-			if (runVersion === null || model.getSnapshot().state.version !== runVersion) {
+			if (step === null || step.id !== runStep) {
 				throw new SheetMacroUndoError()
 			}
 
-			const result = await model.undo()
+			// The user's own undo may have taken the step back already: nothing is left to undo then.
+			if (step.applied) {
+				const result = await model.undo()
 
-			if (!result.ok) {
-				throw new Error(`the macro run could not be undone (${result.refusal.reason})`)
+				if (!result.ok) {
+					throw new Error(`the macro run could not be undone (${result.refusal.reason})`)
+				}
 			}
 
-			runVersion = null
+			runStep = null
 		}
 	}
 }

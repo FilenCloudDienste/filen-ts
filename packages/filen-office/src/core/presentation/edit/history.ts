@@ -182,6 +182,7 @@ interface PushRecord {
 	readonly anchors: Map<Anchor, AnchorCopy>
 	readonly saved: Anchor
 	readonly savedReachable: boolean
+	readonly floor: number
 	step?: HistoryStep
 	revision?: number
 	// The step makes nothing the user sees yet (notes started, nothing typed): not dirty on its own, left out of a save.
@@ -214,6 +215,8 @@ export class DeckHistory {
 	revision = 0
 	private readonly entries: HistoryStep[] = []
 	private cursor = 0
+	// The id of the last step that left the timeline at the bottom (0: none): the state with nothing left to undo.
+	private floor = 0
 	private bytes = 0
 	private saved: Anchor = { pos: 0, baseline: new Map(), lost: noneLost() }
 	// Whether the saved anchor is a step of the timeline (false once its branch was discarded or trimmed away).
@@ -273,9 +276,9 @@ export class DeckHistory {
 		return { steps: this.entries.length, bytes: this.bytes }
 	}
 
-	// The id of the current state's step (0 before any), and whether it is the saved state.
+	// The id of the step that made the current state, held or trimmed since (0 before any).
 	get current(): number {
-		return this.entries[this.cursor - 1]?.id ?? 0
+		return this.entries[this.cursor - 1]?.id ?? this.floor
 	}
 
 	// Steps applied since the saved state, which this timeline still holds; undefined when it does not (its branch
@@ -322,6 +325,7 @@ export class DeckHistory {
 			anchors: new Map(),
 			saved: this.saved,
 			savedReachable: this.savedReachable,
+			floor: this.floor,
 			provisional: options.provisional === true
 		}
 
@@ -472,6 +476,7 @@ export class DeckHistory {
 
 		if (trimmed > 0) {
 			this.entries.unshift(...record.trimmed)
+			this.floor = record.floor
 			this.cursor += trimmed
 
 			for (const entry of record.trimmed) this.bytes += entry.bytes
@@ -626,6 +631,7 @@ export class DeckHistory {
 		this.letGo(this.lastPush)
 		this.lastPush = undefined
 		this.releasing.push(...this.entries)
+		this.floor = this.current
 		this.entries.length = 0
 		this.cursor = 0
 		this.bytes = 0
@@ -917,6 +923,7 @@ export class DeckHistory {
 
 			this.bytes -= oldest.bytes
 			this.cursor--
+			this.floor = oldest.id
 			if (this.recording === undefined) this.releasing.push(oldest)
 			else this.recording.trimmed.push(oldest)
 

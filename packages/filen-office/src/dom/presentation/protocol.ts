@@ -180,6 +180,9 @@ export type PresentationEvent =
 			// Whether the history has a step to undo / redo now (absent: unknown).
 			readonly canUndo?: boolean
 			readonly canRedo?: boolean
+			// The id of the step that made the deck's state (0: none since it opened; absent: unknown). An undo and a redo
+			// bring the same id back; any other change of the history makes a new one.
+			readonly step?: number
 			readonly slides: readonly SlideRef[]
 			readonly info?: Partial<OpenInfo>
 	  }
@@ -431,7 +434,9 @@ export interface PresentationSessionApi {
 	// Slides of this deck as a save writes a copy of each, for a paste into another (pptx). `designs`: their masters too
 	// (true), or the masters listed (a cut's, with no slides), for a paste that keeps the source formatting.
 	clipSlides(slides: readonly SlideRef[], designs?: boolean | readonly SlideRef[]): Promise<ClipSlidesResult>
-	undo(open?: ShapeRef): Promise<CommandResult>
+	// `top`: only while the step on top in the undo's turn is that one (the "changed" event's `step`); refused "stale"
+	// otherwise, with nothing undone.
+	undo(open?: ShapeRef, top?: number): Promise<CommandResult>
 	redo(open?: ShapeRef): Promise<CommandResult>
 	// Takes back the step whose command answered `revision`, while it is still the last thing done (saves aside): the
 	// deck and the history as they were before it, its discarded redo branch back, no redo step left. Refused "stale"

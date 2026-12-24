@@ -38,6 +38,66 @@ describe("presentation editor seams", () => {
 		harness.close()
 	})
 
+	it("the changed event names the step on top: the same again after an undo and a redo, a new one after an edit", async () => {
+		const harness = await editHarness(editDeck())
+		const target = { slide: (await harness.slide(0)).ref, id: 4 }
+		const edit = async (descr: string): Promise<number | undefined> => {
+			expect(await harness.command({ family: "shape", kind: "setAlt", target, alt: { descr } })).toMatchObject({ ok: true })
+
+			return changes(harness.events).at(-1)?.step
+		}
+		const first = await edit("x")
+		const second = await edit("y")
+
+		expect(second).not.toBe(first)
+		await harness.undo()
+		expect(changes(harness.events).at(-1)?.step).toBe(first)
+		await harness.redo()
+		expect(changes(harness.events).at(-1)?.step).toBe(second)
+		await harness.undo()
+		await harness.undo()
+		expect(changes(harness.events).at(-1)?.step).toBe(0)
+
+		const third = await edit("z")
+
+		expect([0, first, second]).not.toContain(third)
+		harness.close()
+	})
+
+	it("an undo of a named step takes back that step only, as its turn finds the history", async () => {
+		const harness = await editHarness(editDeck())
+		const target = { slide: (await harness.slide(0)).ref, id: 4 }
+		const edit = (descr: string) => harness.command({ family: "shape", kind: "setAlt", target, alt: { descr } })
+		const top = (): number | undefined => changes(harness.events).at(-1)?.step
+		const undo = (step: number | undefined) => harness.edit.undo(harness.context, undefined, step)
+
+		await edit("x")
+
+		const first = top()
+
+		await edit("y")
+
+		const second = top()
+
+		// Asked with the first undo still on its way: the step under it stays.
+		const [undone, again] = await Promise.all([undo(second), undo(second)])
+
+		expect(undone).toMatchObject({ ok: true })
+		expect(again).toEqual({ ok: false, refusal: "stale" })
+		expect(top()).toBe(first)
+
+		// Asked with an edit on its way: the edit stays.
+		const [, late] = await Promise.all([edit("z"), undo(first)])
+
+		expect(late).toEqual({ ok: false, refusal: "stale" })
+		expect(top()).not.toBe(first)
+		await harness.undo()
+		await undo(first)
+		expect(top()).toBe(0)
+		expect(await undo(first)).toEqual({ ok: false, refusal: "stale" })
+		harness.close()
+	})
+
 	it("re-sends the slide list when a slide is hidden and the sections when they change", async () => {
 		const harness = await editHarness(editDeck())
 		const slide = await harness.slide(1)

@@ -57,13 +57,16 @@ export interface DeckMacroEditor {
 	editable(): boolean
 	// The history's revision now: the store's, which a command's "changed" event moves before its answer arrives.
 	revision(): number
+	// The id of the step that made the deck's state now (0: none), from the same store.
+	step(): number
 	// Sends text typed in the open body before a command of the run.
 	flushText(): Promise<void>
 	// A command of the run in its history group, naming the body open in the text editor when one is (an answer that
 	// changed it reseeds the view, so the next keystroke does not write the old text back).
 	command(op: DeckOp, group: string | undefined): Promise<CommandResult>
-	// One undo, through the body open in the text editor when one is (it reseeds from the answer).
-	undo(): Promise<CommandResult>
+	// One undo, through the body open in the text editor when one is (it reseeds from the answer). `top`: only of that
+	// step (step()), refused "stale" while another is on top.
+	undo(top?: number): Promise<CommandResult>
 	fileName(): string
 	pauseAutosave(): void
 	resumeAutosave(): void
@@ -152,8 +155,10 @@ export class DeckMacroHost {
 	private started = 0
 	// The revision the group's last command answered (or a grouped refusal left).
 	private lastRevision: number | undefined = undefined
-	// The run's step as the prompt undoes it: the revision it left, when it is exactly one step.
-	private runStep: number | undefined = undefined
+	// The step on top of the history before the run's first one.
+	private stepBefore = 0
+	// The run's step as the prompt undoes it, when it is exactly one step: its id, and the step under it.
+	private runStep: { readonly id: number; readonly before: number } | undefined = undefined
 	private flushed = false
 	// The op being applied: a Stop or the host-time limit answers the sandbox while it still awaits the session, and the
 	// run's end waits for it before it reads the group's counters.
@@ -327,6 +332,10 @@ export class DeckMacroHost {
 			await this.editor.flushText()
 		}
 
+		if (this.started === 0) {
+			this.stepBefore = this.editor.step()
+		}
+
 		const group = this.group
 		const result = await this.editor.command(op, group).catch((): CommandResult => ({ ok: false, refusal: "failed" }))
 
@@ -392,10 +401,7 @@ export class DeckMacroHost {
 		},
 		endGroup: async action => this.endGroup(action),
 		save: () => this.editor.save(),
-		undoRun: async () => {
-			await this.undoStep(this.runStep)
-			this.runStep = undefined
-		}
+		undoRun: () => this.undoRun()
 	}
 
 	// Whether the run's changes are exactly one undo step, still the last thing done.
@@ -413,6 +419,25 @@ export class DeckMacroHost {
 		if (!result.ok) {
 			throw new Error(`undoing the macro's changes was refused: ${result.refusal}`)
 		}
+	}
+
+	// [Undo run]: the run's step taken back while it is on top, as the session finds it after everything sent before;
+	// nothing left to do where the user's own undo took it back already and the step before it is on top again.
+	private async undoRun(): Promise<void> {
+		const run = this.runStep
+		const step = this.editor.step()
+
+		if (this.editor.session() === undefined || run === undefined || (step !== run.id && step !== run.before)) {
+			throw new Error("the macro's changes are no longer the last step to undo")
+		}
+
+		const result = await this.editor.undo(run.id)
+
+		if (!result.ok && (result.refusal !== "stale" || this.editor.step() !== run.before)) {
+			throw new Error(`undoing the macro's changes was refused: ${result.refusal}`)
+		}
+
+		this.runStep = undefined
 	}
 
 	private async endGroup(action: "commit" | "rollback"): Promise<MacroGroupEnd> {
@@ -443,7 +468,7 @@ export class DeckMacroHost {
 			}
 		}
 
-		this.runStep = started === 1 ? revision : undefined
+		this.runStep = this.oneStepOnTop(revision) ? { id: this.editor.step(), before: this.stepBefore } : undefined
 
 		return "changed"
 	}

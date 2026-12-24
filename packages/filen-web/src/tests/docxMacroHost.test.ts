@@ -115,6 +115,36 @@ describe("the Word macro host", () => {
 		await expect(adapter.undoRun()).rejects.toThrow()
 	})
 
+	it("answers [Undo run] after the editor's own undo, and once more after a refusal", async () => {
+		const session = await openSession()
+		const host = new DocxMacroHost()
+		const before = textOf(session)
+
+		host.attach(fakeEditor(session))
+
+		const { adapter } = host
+
+		if (adapter.kind !== "docx") throw new Error("not the docx adapter")
+
+		adapter.beginGroup(() => undefined)
+		await settle(adapter.docx.replace({ from: 0, to: 0, text: "Macro " }, signal))
+		expect(await adapter.endGroup("commit")).toBe("changed")
+
+		// Refused: the prompt stays, and the run can still be taken back.
+		vi.spyOn(session, "execute").mockReturnValueOnce(false)
+		await expect(adapter.undoRun()).rejects.toThrow()
+		expect(textOf(session)).toBe(`Macro ${before}`)
+
+		session.execute({ type: "history.undo" })
+
+		const undone = session.state.doc
+
+		await adapter.undoRun()
+		expect(session.state.doc).toBe(undone)
+		expect(textOf(session)).toBe(before)
+		await expect(adapter.undoRun()).rejects.toThrow()
+	})
+
 	it("drops a rolled-back run and reports a run with no change as unchanged", async () => {
 		const session = await openSession()
 		const host = new DocxMacroHost()
