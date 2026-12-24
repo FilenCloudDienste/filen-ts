@@ -31,6 +31,13 @@ export async function pickEncoderTarget(
 	return null
 }
 
+// Below this a jump is timestamp rounding: TrueHD blocks last under a millisecond, and Matroska rounds to one.
+const MIN_JUMP_US = 20_000
+
+// Above these a jump is a corrupt timestamp, not a gap, or a timeline restarted mid-file, not an overlap.
+const MAX_GAP_US = 30 * 60 * 1_000_000
+const MAX_OVERLAP_US = 10 * 1_000_000
+
 // Where the next encoded block starts, in microseconds: continuous with the previous block (resampled
 // blocks do not land on the source's own timestamps), unless the source jumped by more than a block (a
 // gap or an overlap in the file), then on the source's timestamp again.
@@ -40,11 +47,15 @@ export function nextBlockTimestamp(params: { expectedUs: number | null; sourceUs
 } {
 	const { expectedUs, sourceUs, blockUs } = params
 
-	if (expectedUs === null || Math.abs(sourceUs - expectedUs) > Math.max(blockUs, 1)) {
+	if (expectedUs === null) {
 		return { timestampUs: sourceUs, reanchored: true }
 	}
 
-	return { timestampUs: expectedUs, reanchored: false }
+	const jumpUs = sourceUs - expectedUs
+
+	return Math.abs(jumpUs) > Math.max(blockUs, MIN_JUMP_US) && jumpUs <= MAX_GAP_US && jumpUs >= -MAX_OVERLAP_US
+		? { timestampUs: sourceUs, reanchored: true }
+		: { timestampUs: expectedUs, reanchored: false }
 }
 
 // Holds the decoder config an encoder reported with a chunk that was dropped (priming before the

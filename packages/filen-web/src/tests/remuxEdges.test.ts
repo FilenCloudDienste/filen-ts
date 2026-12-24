@@ -16,7 +16,18 @@ import {
 	powerDb
 } from "@/workers/remux/edges.logic"
 import { TAIL_PADDING, TRAILER_PROBE_BYTES } from "@/workers/remux/tailWindow.logic"
-import { adtsFile, apeTag, flacFile, id3v1Tag, LevelDecoder, mp3File, SHAPE, wavFile, type LevelShape } from "@/tests/support/edgeAudio"
+import {
+	adtsFile,
+	apeTag,
+	flacFile,
+	id3Tag,
+	id3v1Tag,
+	LevelDecoder,
+	mp3File,
+	SHAPE,
+	wavFile,
+	type LevelShape
+} from "@/tests/support/edgeAudio"
 
 // A Chromium engine: FLAC goes to the stand-in decoder, not to the FFmpeg worker WebKit's FLAC uses.
 vi.hoisted(() => {
@@ -202,14 +213,15 @@ interface Served {
 	served: () => number
 }
 
-function serve(bytes: Uint8Array, fail = false): Served {
+// `fail` loses every read past the first; `failFrom` those starting there or later.
+function serve(bytes: Uint8Array, fail = false, failFrom = fail ? 1 : Number.POSITIVE_INFINITY): Served {
 	const { port1, port2 } = new MessageChannel()
 	let served = 0
 
 	exposeRangePort(
 		port1,
 		(start, end) => {
-			if (fail && start > 0) {
+			if (start >= failFrom) {
 				return Promise.reject(new Error("network down"))
 			}
 
@@ -460,5 +472,31 @@ describe("analyzeEdges", () => {
 		)
 
 		expect(isSourceReadError(outcome)).toBe(true)
+	})
+
+	it("rejects when the bytes behind a tag longer than the first block do not arrive", async () => {
+		const tag = id3Tag(BLOCK_BYTES + 500_000)
+		const audio = mp3File()
+		const bytes = new Uint8Array(tag.length + audio.length)
+
+		bytes.set(tag)
+		bytes.set(audio, tag.length)
+
+		const lost = async (open: (port: MessagePort, size: number) => Promise<unknown>): Promise<unknown> => {
+			const source = serve(bytes, true, BLOCK_BYTES)
+
+			return await open(source.port, source.size).then(
+				() => null,
+				(error: unknown) => error
+			)
+		}
+
+		expect(isSourceReadError(await lost((port, size) => openAudioInput(port, size, "analysis")))).toBe(true)
+		expect(isSourceReadError(await lost(analyzeEdges))).toBe(true)
+
+		// Nothing is wrong with the file itself.
+		const source = serve(bytes)
+
+		expectShape(await analyzeEdges(source.port, source.size), 80)
 	})
 })

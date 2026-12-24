@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest"
 import { findRawSync, measureRawStream, nextRawUnit, parseRawFrame, rawUnitAt } from "@/workers/remux/rawAudio.logic"
 import { alacExtradata, ffmpegSampleReader, rawPackets, rawStreamOf } from "@/workers/remux/audioInput"
-import { ffmpegDecoders } from "@/workers/remux/ffmpegDecoder"
+import { ffmpegDecoders, type DecodedFrame, type FfmpegCodec } from "@/workers/remux/ffmpegDecoder"
 import type { RemuxStats } from "@/lib/media/remuxTypes"
 import { BlockCache } from "@/lib/media/blockCache"
 
@@ -315,6 +315,105 @@ describe("ffmpegSampleReader", () => {
 		answer.reject(new Error("the audio decoder worker was stopped"))
 
 		expect(await pulled).toBeNull()
+	})
+
+	// Where every sample starts that is decoded from packets of one frame each, timestamped as `stated` says (null: the
+	// decoder gives no timestamp, "empty": it gives no frame).
+	async function decodedFrom(params: {
+		codec: FfmpegCodec
+		stated: readonly (number | null | "empty")[]
+		frameSeconds: number
+		from?: number
+	}) {
+		const { codec, stated, frameSeconds, from = 0 } = params
+		const frames = Math.round(frameSeconds * 48_000)
+		let decoded = 0
+
+		vi.spyOn(ffmpegDecoders, "open").mockResolvedValue({ handle: 1, worker: {} as Worker })
+		vi.spyOn(ffmpegDecoders, "release").mockImplementation(() => undefined)
+		vi.spyOn(ffmpegDecoders, "request").mockImplementation((_, request) => {
+			if (request.type !== "decode") {
+				return Promise.resolve({ id: 0, frames: [] })
+			}
+
+			const timestamp = stated[decoded++] ?? null
+
+			if (timestamp === "empty") {
+				return Promise.resolve({ id: 0, frames: [] })
+			}
+
+			const frame: DecodedFrame = {
+				data: new Float32Array(frames).buffer,
+				format: "f32-planar",
+				channels: 1,
+				channelMask: -1,
+				sampleRate: 48_000,
+				frames,
+				timestampUs: timestamp === null ? Number.NaN : timestamp * 1_000_000
+			}
+
+			return Promise.resolve({ id: 0, frames: [frame] })
+		})
+
+		const reader = ffmpegSampleReader<number>({
+			codec,
+			packets: {
+				first: () => Promise.resolve(0),
+				next: previous => Promise.resolve(previous + 1 < stated.length ? previous + 1 : null),
+				data: () => new Uint8Array(8),
+				timestamp: packet => from + packet * frameSeconds
+			},
+			stats: noStats()
+		})
+		const starts: number[] = []
+
+		for (let item = await reader.first(from); item !== null; item = await reader.next(item)) {
+			starts.push(item.timestamp)
+			item.sample.close()
+		}
+
+		await reader.close()
+
+		return starts
+	}
+
+	it("starts a first frame without a timestamp at its packet's time", async () => {
+		const starts = await decodedFrom({ codec: "wmapro", stated: [null, null, 1200.08], frameSeconds: 0.04, from: 1200 })
+
+		expect(starts[0]).toBeCloseTo(1200, 6)
+		expect(starts[1]).toBeCloseTo(1200.04, 6)
+		expect(starts[2]).toBeCloseTo(1200.08, 6)
+	})
+
+	it("starts it at the packet it came from, not at one before that decoded to nothing", async () => {
+		const starts = await decodedFrom({ codec: "wmapro", stated: ["empty", null, 1200.4], frameSeconds: 0.3, from: 1200 })
+
+		expect(starts[0]).toBeCloseTo(1200.3, 6)
+		expect(starts[1]).toBeCloseTo(1200.6, 6)
+	})
+
+	it.each(["wmapro", "wmalossless"] as const)("counts %s frames on through timestamps that jitter by several of them", async codec => {
+		// Up to 15 frames of 40 ms off, without drifting.
+		const stated = Array.from({ length: 200 }, (_, i) => 5 + i * 0.04 + ((i * 7) % 16) * 0.04)
+		const starts = await decodedFrom({ codec, stated, frameSeconds: 0.04 })
+
+		expect(starts).toHaveLength(200)
+
+		for (const [i, start] of starts.entries()) {
+			expect(start).toBeCloseTo(5 + i * 0.04, 6)
+		}
+	})
+
+	it("follows a WMA track across a gap longer than its jitter", async () => {
+		const starts = await decodedFrom({ codec: "wmapro", stated: [5, 5.04, 9, 9.1], frameSeconds: 0.04 })
+
+		expect(starts.map(start => Math.round(start * 1000))).toEqual([5000, 5040, 9000, 9040])
+	})
+
+	it("keeps other codecs on the timestamps the decoder states", async () => {
+		const starts = await decodedFrom({ codec: "mp2", stated: [5, 5.024, 5.2], frameSeconds: 0.024 })
+
+		expect(starts.map(start => Math.round(start * 1000))).toEqual([5000, 5024, 5200])
 	})
 })
 

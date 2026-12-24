@@ -183,13 +183,18 @@ export function decodedChannelMask(sample: AudioSample): number | null {
 }
 
 // Decoded frames as samples, each placed where FFmpeg says, or right after the previous one when it gives no
-// timestamp; `next` is where the sample after them starts.
-export function decodedSamples(frames: readonly DecodedFrame[], nextTimestamp: number): { samples: AudioSample[]; next: number } {
+// timestamp or one within `jitter` seconds of there; `next` is where the sample after them starts.
+export function decodedSamples(
+	frames: readonly DecodedFrame[],
+	nextTimestamp: number,
+	jitter = 0
+): { samples: AudioSample[]; next: number } {
 	const samples: AudioSample[] = []
 	let next = nextTimestamp
 
 	for (const frame of frames) {
-		const timestamp = Number.isNaN(frame.timestampUs) ? next : frame.timestampUs / 1_000_000
+		const stated = frame.timestampUs / 1_000_000
+		const timestamp = Number.isNaN(stated) || Math.abs(stated - next) <= jitter ? next : stated
 		const sample = new AudioSample({
 			data: frame.data,
 			format: frame.format,

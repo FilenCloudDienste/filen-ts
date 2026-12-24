@@ -1,8 +1,8 @@
 import { ADTS, CustomSource, FLAC, Input, MP3, type AudioSample, type InputFormat } from "mediabunny"
-import { BlockAbortError, type BlockCache } from "@/lib/media/blockCache"
-import { emptyRemuxStats, isSourceReadError, type EdgeAnalysis, type WindowPermits } from "@/lib/media/remuxTypes"
+import type { BlockCache } from "@/lib/media/blockCache"
+import { emptyRemuxStats, type EdgeAnalysis, type WindowPermits } from "@/lib/media/remuxTypes"
 import { log } from "@/lib/log"
-import { streamStart, type AudioInput } from "@/workers/remux/audioInput"
+import { rethrowReadFailure, streamStart, type AudioInput } from "@/workers/remux/audioInput"
 import { playbackAudioInput, type SynthHint } from "@/workers/remux/synthAudioInput"
 import { sampleReader, type SampleReader } from "@/workers/remux/audioTranscode"
 import {
@@ -363,9 +363,7 @@ export async function analyzeInput(
 
 // A read that failed or was aborted says nothing about the file: it rejects. Anything else is the file's answer.
 function undecodable(error: unknown): EdgeAnalysis {
-	if (isSourceReadError(error) || error instanceof BlockAbortError) {
-		throw error
-	}
+	rethrowReadFailure(error)
 
 	log.info("audio-edges", "edge analysis could not decode the file", error)
 

@@ -11,10 +11,10 @@ import {
 	type InputFormat
 } from "mediabunny"
 import { BlockSource, mpegAudioHeader, waveFormatExtra, waveFormatTag, walkContainer } from "@filen/shared/videos"
-import type { BlockCache } from "@/lib/media/blockCache"
+import { BlockAbortError, type BlockCache } from "@/lib/media/blockCache"
 import { openBlockInput, PLAYBACK_INPUT_FORMATS, type BlockInput, type BlockInputProfile } from "@/lib/media/blockInput"
 import { packetDemuxerOf } from "@/lib/media/demux/packetDemuxer"
-import { AUDIO_UNSUPPORTED_ERROR, type RemuxStats } from "@/lib/media/remuxTypes"
+import { AUDIO_UNSUPPORTED_ERROR, isSourceReadError, type RemuxStats } from "@/lib/media/remuxTypes"
 import { sampleReader, type SampleItem, type SampleReader } from "@/workers/remux/audioTranscode"
 import { estimateFrameStreamDuration, ID3V2_HEADER_BYTES, id3v2Bytes } from "@/workers/remux/audioDuration.logic"
 import { ac3Layout, dtsLayout, type Speaker } from "@/workers/remux/channelLayout.logic"
@@ -49,11 +49,22 @@ const MAX_ID3_TAGS = 4
 // at once, each with its own timestamp, so the round trips overlap instead of running one by one.
 const TRUEHD_BATCH_BYTES = 16_384
 
+// A WMA packet holds a varying number of frames (a bit reservoir), so its timestamp lies up to some 700 ms off the
+// frames counted before it, without drifting. Within this, WMA frames follow one another.
+const WMA_JITTER_SECONDS = 1
+
 // Nothing in the file can be decoded: no audio track, a codec without a decoder, or no known duration.
 export class AudioUnsupportedError extends Error {
 	public constructor(reason: string) {
 		super(reason)
 		this.name = AUDIO_UNSUPPORTED_ERROR
+	}
+}
+
+// Rethrows a read that failed or was aborted, which says nothing about the file; any other error is the file's own.
+export function rethrowReadFailure(error: unknown): void {
+	if (isSourceReadError(error) || error instanceof BlockAbortError) {
+		throw error
 	}
 }
 
@@ -123,6 +134,7 @@ export function ffmpegSampleReader<P>(params: {
 	stats: RemuxStats
 }): SampleReader {
 	const { codec, packets, stats } = params
+	const jitter = codec.startsWith("wma") ? WMA_JITTER_SECONDS : 0
 	let lease: DecoderLease | null = null
 	let opening: Promise<DecoderLease> | null = null
 	// Aborts an open still under way on close.
@@ -132,7 +144,9 @@ export function ffmpegSampleReader<P>(params: {
 	// Set by close(), which a pull still waiting on a read or a decode outlives: nothing is opened or queued
 	// after it, or the decoder opened then would never be released.
 	let closed = false
+	// Where the next frame starts; before the first, where the packet decoded last does.
 	let nextTimestamp = 0
+	let started = false
 	const ready: SampleItem[] = []
 	// A method rather than a variable read: it changes across awaits.
 	const isClosed = (): boolean => closed
@@ -171,7 +185,11 @@ export function ffmpegSampleReader<P>(params: {
 			})
 		)
 
-		for (const response of responses) {
+		for (const [i, response] of responses.entries()) {
+			if (!started) {
+				nextTimestamp = batch[i]?.timestamp ?? nextTimestamp
+			}
+
 			queue(response.frames ?? [])
 		}
 	}
@@ -181,12 +199,15 @@ export function ffmpegSampleReader<P>(params: {
 			return
 		}
 
-		const decoded = decodedSamples(frames, nextTimestamp)
+		for (const frame of frames) {
+			const decoded = decodedSamples([frame], nextTimestamp, started ? jitter : 0)
 
-		nextTimestamp = decoded.next
+			nextTimestamp = decoded.next
+			started = true
 
-		for (const sample of decoded.samples) {
-			ready.push({ timestamp: sample.timestamp, duration: sample.duration, type: "key", sample })
+			for (const sample of decoded.samples) {
+				ready.push({ timestamp: sample.timestamp, duration: sample.duration, type: "key", sample })
+			}
 		}
 	}
 
@@ -448,7 +469,11 @@ export async function rawStreamOf(cache: BlockCache, input: Input): Promise<{ in
 		!startsWithRawSync(head) &&
 		(await input.getFormat().then(
 			() => true,
-			() => false
+			(error: unknown) => {
+				rethrowReadFailure(error)
+
+				return false
+			}
 		))
 	) {
 		return null
@@ -647,7 +672,11 @@ export function probedCodecFor(probed: Map<number, ProbedCodec>, number: number,
 // MPEG audio, which mediabunny calls MP3 whatever its layer: the layer the track's own first frame states picks the
 // decoder, MP1 or MP2 through FFmpeg. Null for layer III, or where the first packet starts no frame.
 export async function mpegLayerCodec(track: InputAudioTrack): Promise<ProbedCodec | null> {
-	const packet = await new EncodedPacketSink(track).getFirstPacket().catch(() => null)
+	const packet = await new EncodedPacketSink(track).getFirstPacket().catch((error: unknown) => {
+		rethrowReadFailure(error)
+
+		return null
+	})
 	const header = packet === null ? null : mpegAudioHeader(packet.data, 0)
 
 	if (header === null || header.layer === 3) {
@@ -669,7 +698,9 @@ export async function estimatedStreamDuration(cache: BlockCache, format: InputFo
 
 	try {
 		return await estimate(cache, stream)
-	} catch {
+	} catch (error) {
+		rethrowReadFailure(error)
+
 		return null
 	}
 }
@@ -706,7 +737,11 @@ async function estimate(cache: BlockCache, stream: "mp3" | "adts"): Promise<numb
 async function openContainer(source: BlockInput): Promise<AudioInput | null> {
 	const { cache, input } = source
 
-	const format = await input.getFormat().catch(() => null)
+	const format = await input.getFormat().catch((error: unknown) => {
+		rethrowReadFailure(error)
+
+		return null
+	})
 
 	if (format === null) {
 		return null

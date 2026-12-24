@@ -32,6 +32,45 @@ describe("nextBlockTimestamp", () => {
 			reanchored: true
 		})
 	})
+
+	it("takes a rounded timestamp of a very short block for drift, not for a jump", () => {
+		// TrueHD: 40 samples a block, on timestamps rounded to the millisecond.
+		expect(nextBlockTimestamp({ expectedUs: 10_000, sourceUs: 11_000, blockUs: 833 })).toEqual({
+			timestampUs: 10_000,
+			reanchored: false
+		})
+	})
+
+	it("stays continuous where a timestamp jumps too far, either way, to be a gap or an overlap", () => {
+		const hours = 5 * 3_600_000_000
+
+		expect(nextBlockTimestamp({ expectedUs: 1_000_000, sourceUs: hours, blockUs: 21_333 })).toEqual({
+			timestampUs: 1_000_000,
+			reanchored: false
+		})
+		expect(nextBlockTimestamp({ expectedUs: hours, sourceUs: 0, blockUs: 21_333 })).toEqual({ timestampUs: hours, reanchored: false })
+	})
+
+	it("plays on where the timeline restarts, though a gap of that length would be filled", () => {
+		const minutes = 20 * 60_000_000
+
+		// Two recordings joined into one file.
+		expect(nextBlockTimestamp({ expectedUs: minutes, sourceUs: 0, blockUs: 24_000 })).toEqual({
+			timestampUs: minutes,
+			reanchored: false
+		})
+		expect(nextBlockTimestamp({ expectedUs: 0, sourceUs: minutes, blockUs: 24_000 })).toEqual({
+			timestampUs: minutes,
+			reanchored: true
+		})
+	})
+
+	it("goes back by an overlap of a few seconds", () => {
+		expect(nextBlockTimestamp({ expectedUs: 60_000_000, sourceUs: 55_000_000, blockUs: 24_000 })).toEqual({
+			timestampUs: 55_000_000,
+			reanchored: true
+		})
+	})
 })
 
 describe("FirstChunkConfig", () => {

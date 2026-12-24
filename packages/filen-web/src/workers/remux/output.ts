@@ -162,6 +162,11 @@ export class FragmentedTrackOutput {
 		}
 	}
 
+	// Resolves true once the player wants more than has been emitted, false when the pump was cancelled.
+	public waitForRoom(): Promise<boolean> {
+		return this.gate.waitForRoom()
+	}
+
 	public async end(): Promise<void> {
 		if (this.started) {
 			await this.output.finalize()
