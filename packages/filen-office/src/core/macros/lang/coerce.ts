@@ -343,13 +343,15 @@ function inRange(value: number, type: MacroNumberType): boolean {
 	}
 }
 
-// value as a number of type, or Overflow.
+// value as a number of type (Single and Currency rounded to their precision), or Overflow.
 export function checkedNumber(value: number, type: MacroNumberType): MacroConstValue {
 	if (!inRange(value, type)) {
 		return overflow()
 	}
 
-	return { type: "number", value: type === "single" ? Math.fround(value) : value, numberType: type }
+	const rounded = type === "single" ? Math.fround(value) : type === "currency" ? roundHalfEven(value * 10_000) / 10_000 : value
+
+	return { type: "number", value: rounded, numberType: type }
 }
 
 export function checkedDate(value: number): MacroConstValue {
@@ -707,7 +709,7 @@ function compare(op: string, left: MacroConstValue, right: MacroConstValue, cont
 		return NULL_VALUE
 	}
 
-	const order = compareValues(left, right, context.compareText)
+	const order = compareValues(left, right, context)
 
 	switch (op) {
 		case "=":
@@ -728,8 +730,8 @@ function compare(op: string, left: MacroConstValue, right: MacroConstValue, cont
 // The order of two non-Null scalars (-1, 0, 1), with the Variant comparison rules:
 // - two strings compare as text (Option Compare Text: case-insensitively, without building lower-case copies);
 // - Empty against a string compares as "" (`If v = ""` with v never assigned is True);
-// - a number (or Boolean or Date) against a string compares as numbers when the string is numeric text, and
-//   otherwise the number is less;
+// - a number, Boolean or Date against a string compares as numbers when the string is numeric text; otherwise a
+//   Boolean or Date compares by its text form (`If cell.Value = "True"`), and a number is less;
 // - everything else compares as numbers (Empty as 0).
 //
 // Documented deviation: VBA picks the number-against-string rule by the operands'
@@ -737,8 +739,12 @@ function compare(op: string, left: MacroConstValue, right: MacroConstValue, cont
 // value). A typed number against non-numeric text is error 13 in VBA (`Dim n As Long: If n = "" Then`) and "number
 // less" here; a numeric Variant against a String Variant holding numeric text is "number less" in VBA and a numeric
 // comparison here. The rule used is the one VBA applies to a typed number against numeric text, and the Variant rule
-// otherwise, so no comparison raises where VBA would not.
-export function compareValues(left: MacroConstValue, right: MacroConstValue, compareText: boolean): number {
+// otherwise. For a Boolean or Date it is the rule of a Variant against a String: VBA calls a Boolean or Date Variant
+// less than any String Variant, and converts the text for a declared Boolean or Date (`b = "TRUE"`,
+// `d > "9/1/2020"`). No comparison raises where VBA would not.
+export function compareValues(left: MacroConstValue, right: MacroConstValue, context: MacroScalarContext): number {
+	const compareText = context.compareText
+
 	if (left.type === "string" && right.type === "string") {
 		return compareStrings(left.value, right.value, compareText)
 	}
@@ -756,7 +762,7 @@ export function compareValues(left: MacroConstValue, right: MacroConstValue, com
 			const number = parseNumericText(text)
 
 			if (number === undefined) {
-				return sign * -1
+				return sign * (other.type === "number" ? -1 : compareStrings(textOf(other, context), text, compareText))
 			}
 
 			const value = numericOf(other).value
@@ -838,9 +844,40 @@ export function compareStrings(a: string, b: string, compareText: boolean): numb
 	return a.length < b.length ? -1 : a.length > b.length ? 1 : 0
 }
 
-function logical(op: string, left: MacroConstValue, right: MacroConstValue): MacroConstValue {
-	if (left.type === "null" || right.type === "null") {
+// A logical operator with one Null operand: the other operand where it decides the result (0 And Null, n Or Null and
+// Null Imp n for n other than 0), Not n for n Imp Null unless n is -1, Null otherwise. Non-numeric text gives Null
+// instead of error 13.
+function logicalWithNull(op: string, operand: MacroConstValue, nullLeft: boolean): MacroConstValue {
+	if (operand.type === "string" && parseNumericText(operand.value) === undefined) {
 		return NULL_VALUE
+	}
+
+	const n = integralOf(operand)
+	const value = operand.type === "boolean" ? operand : checkedNumber(n.value, n.type)
+
+	switch (op) {
+		case "and":
+			return n.value === 0 ? value : NULL_VALUE
+		case "or":
+			return n.value !== 0 ? value : NULL_VALUE
+		case "imp":
+			if (nullLeft) {
+				return n.value !== 0 ? value : NULL_VALUE
+			}
+
+			return n.value === -1 ? NULL_VALUE : unaryOp("not", value)
+		default:
+			return NULL_VALUE
+	}
+}
+
+function logical(op: string, left: MacroConstValue, right: MacroConstValue): MacroConstValue {
+	if (left.type === "null") {
+		return right.type === "null" ? NULL_VALUE : logicalWithNull(op, right, true)
+	}
+
+	if (right.type === "null") {
+		return logicalWithNull(op, left, false)
 	}
 
 	if (left.type === "boolean" && right.type === "boolean") {
@@ -895,9 +932,8 @@ export function convertTo(value: MacroConstValue, base: MacroScalarType, context
 			return checkedDate(value.type === "string" ? context.textDate(value.value) : numericOf(value).value)
 		case "single":
 		case "double":
-			return checkedNumber(numericOf(value).value, base)
 		case "currency":
-			return checkedNumber(roundHalfEven(numericOf(value).value * 10_000) / 10_000, "currency")
+			return checkedNumber(numericOf(value).value, base)
 		case "byte":
 		case "integer":
 		case "long":

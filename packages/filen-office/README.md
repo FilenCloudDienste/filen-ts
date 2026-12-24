@@ -55,7 +55,7 @@ Document engines and editors shared by the Filen apps. `pnpm run lint`, `pnpm ru
 - Nothing runs on open, change, selection, hover, focus, timers or recalculation. A run starts only from the Run Macro list or a click on a visible shape or button, after consent for that file's project; one run is one undo step, and autosave waits for the user to keep or undo it.
 - Main known differences from Office (`src/tests/macros/conformance/deviations.json` lists every language and built-in difference):
     - refused by design: file, registry, shell, network and environment access (error 70), `CreateObject` outside `Scripting.Dictionary` and `VBScript.RegExp` (error 429), `Declare`, auto-run and event procedures;
-    - `Decimal` is a Double; `Currency` (rounded to 1/10000, except that a product keeps its Double value) holds values within about ±9.007e11 (2^53/10000), and `LongLong` within ±2^53;
+    - `Decimal` is a Double; `Currency` (rounded to 1/10000) holds values within about ±9.007e11 (2^53/10000), and `LongLong` within ±2^53;
     - `VBScript.RegExp` has no backreferences or lookaround (error 5017), and `Like` and `RegExp` match without backtracking;
     - not implemented: `GoSub`/`Return`, `Erl`, the `Error` statement and function, `Spc`/`Tab` in `Debug.Print`, month-name date text, UserForms and ActiveX controls;
     - a `For` or `For Each` whose header fails under `On Error Resume Next` is skipped instead of resuming in its body;

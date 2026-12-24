@@ -91,6 +91,35 @@ Debug.Print TypeName(c), TypeOf c Is Collection, TypeOf c Is VBA.Collection`
 		).toEqual([457, 9, 9, 5, 9, 5, 13, 5, 5, 5, 424, 449, 450, 438])
 	})
 
+	it("removes from the end without charging for the whole collection", () => {
+		const body = `Dim c As New Collection, i As Long
+For i = 1 To 20000
+    c.Add i
+Next
+Do While c.Count > 0
+    c.Remove c.Count
+Loop
+Debug.Print c.Count`
+		const result = runProc(makeVm(main(body), options()))
+
+		expect(result.outcome).toBe("done")
+		expect(result.output).toBe(" 0 \n")
+	})
+
+	it("removes by a rounded position and frees the key of the item removed", () => {
+		const body = `Dim c As New Collection
+c.Add "a", "ka": c.Add "b", "kb": c.Add "c", "kc": c.Add "d", "kd"
+c.Remove 2.5
+c.Remove "kc"
+c.Add "e", "kb"
+Debug.Print c.Count; c(1); c(2); c(3); c("kb")`
+
+		expect(lines(body)).toEqual([" 3 adee"])
+		expect(
+			errors('Dim c As New Collection\nc.Add 1, "k"', ["c.Remove 0", "c.Remove -1", "c.Remove 2", 'c.Remove "x"', "c.Remove 1"])
+		).toEqual([9, 9, 9, 5, 0])
+	})
+
 	it("stores a copy of an array, so the variable and the item never alias", () => {
 		const body = `Dim c As New Collection, a(1) As Long
 a(0) = 1
@@ -193,6 +222,32 @@ d.Items()(0)(0) = 77
 Debug.Print d("k")(0)`
 
 		expect(lines(body)).toEqual([" 1 ", " 1 "])
+	})
+
+	it("applies one argument of Keys and Items as an index", () => {
+		const body = `Dim d As New Dictionary, a(1), i As Long
+a(0) = 1
+d("x") = 10: d("y") = a
+For i = 0 To d.Count - 1
+    Debug.Print d.Keys(i);
+Next
+Debug.Print d.Items(0); d.Items(1)(0); d.Keys(0.5)
+d.Items(1)(0) = 5
+Debug.Print d("y")(0)`
+
+		expect(lines(body)).toEqual(["xy 10  1 x", " 1 "])
+		expect(
+			errors('Dim d As New Dictionary, e As New Dictionary\nd.Add "k", 1', [
+				"x = d.Keys(1)",
+				"x = d.Items(1)",
+				"x = d.Keys(-1)",
+				"x = e.Items(0)",
+				'x = d.Keys("k")',
+				"x = d.Keys(0, 0)",
+				"x = d.Items(Index:=0)",
+				"x = d.Keys(0)"
+			])
+		).toEqual([9, 9, 9, 9, 13, 450, 450, 0])
 	})
 
 	it("keeps keys of different types apart and matches numbers by value", () => {

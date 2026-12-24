@@ -129,6 +129,10 @@
 		["CCur(1) * 0.1", "Double|0.1"],
 		["CCur(0.1) * 3", "Currency|0.3"],
 		["CCur(1.0001) * CCur(1.0001)", "Currency|1.0002"],
+		["CCur(0.1) + CCur(0.2)", "Currency|0.3"],
+		["CCur(0.1) + CCur(0.2) = CCur(0.3)", "Boolean|True"],
+		["CCur(100.1) - 100", "Currency|0.1"],
+		["-(CCur(0.3) - CCur(0.1))", "Currency|-0.2"],
 		["CCur(100) - 0.01", "Double|99.99"],
 		["CCur(100) - 0.01@", "Currency|99.99"],
 		["CSng(0.1) + CSng(0.2)", "Single|0.3"],
@@ -197,6 +201,18 @@
 			"id": "Single printing",
 			"source": ["Debug.Print CSng(1) / 3; CSng(2.5); CSng(0.1)"],
 			"output": [" 0.3333333  2.5  0.1 "]
+		},
+		{
+			"id": "Currency variables add up exactly",
+			"source": [
+				"Dim t As Currency, i As Integer, v",
+				"For i = 1 To 1000",
+				"t = t + 0.1@",
+				"v = v + 0.1@",
+				"Next",
+				"Debug.Print t; t = 100; v; t - 99.9@; t - 99.9@ = 0.1"
+			],
+			"output": [" 100 True 100  0.1 True"]
 		},
 		{
 			"id": "Currency printing",

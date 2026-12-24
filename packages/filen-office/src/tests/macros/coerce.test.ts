@@ -57,6 +57,20 @@ const num = (value: number, numberType: "integer" | "long" | "double" | "single"
 })
 const str = (value: string): MacroConstValue => ({ type: "string", value })
 
+describe("Null in the logical operators", () => {
+	const NULL: MacroConstValue = { type: "null" }
+
+	it("leaves non-numeric text beside Null Null and converts every other operand", () => {
+		for (const op of ["and", "or", "xor", "eqv", "imp"]) {
+			expect(binaryOp(op, str("abc"), NULL, MACRO_SCALAR_BINARY), op).toEqual(NULL)
+			expect(binaryOp(op, NULL, str("abc"), MACRO_SCALAR_BINARY), op).toEqual(NULL)
+		}
+
+		expect(binaryOp("and", str("0"), NULL, MACRO_SCALAR_BINARY)).toEqual(num(0, "long"))
+		expect(binaryOp("or", NULL, num(2.6), MACRO_SCALAR_BINARY)).toEqual(num(3, "long"))
+	})
+})
+
 describe("banker's rounding", () => {
 	it("rounds to the nearest integer and halves to the even neighbour", () => {
 		const random = generator(1)
@@ -188,15 +202,30 @@ describe("coercion", () => {
 			const a = pick()
 			const b = pick()
 
-			for (const text of [false, true]) {
-				expect(Math.sign(compareValues(a, b, text)) + 0).toBe(-Math.sign(compareValues(b, a, text)) + 0)
+			for (const context of [MACRO_SCALAR_BINARY, MACRO_SCALAR_TEXT]) {
+				expect(Math.sign(compareValues(a, b, context)) + 0).toBe(-Math.sign(compareValues(b, a, context)) + 0)
 			}
 		}
 
-		expect(compareValues({ type: "empty" }, str(""), false)).toBe(0)
-		expect(compareValues(num(5), str("abc"), false)).toBe(-1)
-		expect(compareValues(num(5), str(" 5 "), false)).toBe(0)
+		expect(compareValues({ type: "empty" }, str(""), MACRO_SCALAR_BINARY)).toBe(0)
+		expect(compareValues(num(5), str("abc"), MACRO_SCALAR_BINARY)).toBe(-1)
+		expect(compareValues(num(5), str(" 5 "), MACRO_SCALAR_BINARY)).toBe(0)
 		expect(binaryOp("=", { type: "empty" }, str(""), MACRO_SCALAR_BINARY)).toEqual({ type: "boolean", value: true })
+	})
+
+	it("compares a Boolean or a Date with non-numeric text by its text form", () => {
+		const yes: MacroConstValue = { type: "boolean", value: true }
+		const day: MacroConstValue = { type: "date", value: 43_832 }
+
+		expect(compareValues(yes, str("True"), MACRO_SCALAR_BINARY)).toBe(0)
+		expect(compareValues(yes, str("TRUE"), MACRO_SCALAR_BINARY)).toBe(1)
+		expect(compareValues(yes, str("TRUE"), MACRO_SCALAR_TEXT)).toBe(0)
+		expect(compareValues(str("False"), yes, MACRO_SCALAR_BINARY)).toBe(-1)
+		expect(compareValues(yes, str("-1"), MACRO_SCALAR_BINARY)).toBe(0)
+		expect(compareValues(day, str("1/2/2020"), MACRO_SCALAR_BINARY)).toBe(0)
+		expect(compareValues(day, str("1/1/2020"), MACRO_SCALAR_BINARY)).toBe(1)
+		expect(compareValues(str("1/3/2020"), day, MACRO_SCALAR_BINARY)).toBe(1)
+		expect(compareValues(day, str("43832"), MACRO_SCALAR_BINARY)).toBe(0)
 	})
 
 	it("compares text case-insensitively under Option Compare Text without changing binary order", () => {

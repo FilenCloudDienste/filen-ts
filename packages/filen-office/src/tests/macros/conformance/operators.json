@@ -1,7 +1,23 @@
 {
 	"description": "Arithmetic, concatenation, logical and comparison operators: result types, values, precedence and errors. Expected values are authored from documented VBA behaviour, not yet recorded in Office; record.ts records them.",
 	"verifyFirst": [
-		{ "snippet": "0 / 0", "why": "Division of zero by zero raising 6 (Overflow) rather than 11 is inferred, not documented." }
+		{ "snippet": "0 / 0", "why": "Division of zero by zero raising 6 (Overflow) rather than 11 is inferred, not documented." },
+		{
+			"snippet": "False Or Null",
+			"why": "The language reference gives Null; the language specification's table gives the other operand (False)."
+		},
+		{
+			"snippet": "Null Or 0",
+			"why": "Null as for False Or Null; the language specification's table gives the other operand (0)."
+		},
+		{
+			"snippet": "declared Boolean against text of another case",
+			"why": "Converting the text to Boolean follows the language specification; the language reference calls the comparison numeric."
+		},
+		{
+			"snippet": "declared Date against date text",
+			"why": "Converting the text to Date follows the language specification; the language reference calls the comparison numeric."
+		}
 	],
 	"expressions": [
 		["1 + 2", "Integer|3"],
@@ -146,7 +162,34 @@
 		["False And Null", "Boolean|False"],
 		["True Or Null", "Boolean|True"],
 		["False Or Null", "Null|Null"],
+		["Null And False", "Boolean|False"],
+		["Null And True", "Null|Null"],
+		["Null Or True", "Boolean|True"],
+		["Null Or False", "Null|Null"],
+		["0 And Null", "Integer|0"],
+		["Null And 0&", "Long|0"],
+		["5 And Null", "Null|Null"],
+		["Empty And Null", "Integer|0"],
+		["5 Or Null", "Integer|5"],
+		["Null Or -1", "Integer|-1"],
+		["Null Or 0", "Null|Null"],
+		["Null Or Empty", "Null|Null"],
+		["InStr(\"ab\", \"b\") Or Null", "Long|2"],
+		["True Imp Null", "Null|Null"],
+		["False Imp Null", "Boolean|True"],
+		["Null Imp True", "Boolean|True"],
+		["Null Imp False", "Null|Null"],
+		["-1 Imp Null", "Null|Null"],
+		["5 Imp Null", "Integer|-6"],
+		["0 Imp Null", "Integer|-1"],
+		["Null Imp 5", "Integer|5"],
+		["Null Imp 0", "Null|Null"],
+		["Null Imp Null", "Null|Null"],
+		["Null Or Null", "Null|Null"],
 		["Null Xor True", "Null|Null"],
+		["0 Xor Null", "Null|Null"],
+		["Null Eqv True", "Null|Null"],
+		["False Eqv Null", "Null|Null"],
 		["Null And Null", "Null|Null"],
 		["True And 2", "Integer|2"],
 		["-1 And 255", "Integer|255"],
@@ -174,6 +217,15 @@
 		["Null = Null", "Null|Null"],
 		["Null <> 1", "Null|Null"],
 		["1 < Null", "Null|Null"],
+		["True = \"True\"", "Boolean|True"],
+		["#1/2/2020# = \"1/2/2020\"", "Boolean|True"],
+		["CVar(True) = \"True\"", "Boolean|True"],
+		["CVar(True) <> \"True\"", "Boolean|False"],
+		["\"False\" = CVar(False)", "Boolean|True"],
+		["CVar(False) = \"True\"", "Boolean|False"],
+		["CVar(#1/2/2020#) = \"1/2/2020\"", "Boolean|True"],
+		["CVar(#1/2/2020#) > \"1/1/2020\"", "Boolean|True"],
+		["CVar(#1/2/2020#) = \"\"", "Boolean|False"],
 		["Empty = 0", "Boolean|True"],
 		["Empty = \"\"", "Boolean|True"],
 		["Empty < 1", "Boolean|True"],
@@ -280,6 +332,51 @@
 			"id": "numeric Variant below any String Variant",
 			"source": ["Dim a, b", "a = 50", "b = \"10\"", "Debug.Print a < b"],
 			"output": ["True"]
+		},
+		{
+			"id": "Boolean and Date Variants match their text",
+			"source": [
+				"Dim v",
+				"v = True",
+				"Select Case v",
+				"Case \"False\": Debug.Print \"no\"",
+				"Case \"True\": Debug.Print \"yes\"",
+				"Case Else: Debug.Print \"else\"",
+				"End Select",
+				"v = #1/2/2020#",
+				"Select Case v",
+				"Case \"1/2/2020\": Debug.Print \"day\"",
+				"Case Else: Debug.Print \"else\"",
+				"End Select"
+			],
+			"output": ["yes", "day"]
+		},
+		{
+			"id": "Boolean Variant below any String Variant",
+			"source": ["Dim a, b", "a = True", "b = \"True\"", "Debug.Print a = b; a < b"],
+			"output": ["FalseTrue"]
+		},
+		{
+			"id": "declared Boolean against text of another case",
+			"source": ["Dim b As Boolean", "b = True", "Debug.Print b = \"TRUE\""],
+			"output": ["True"]
+		},
+		{
+			"id": "declared Date against date text",
+			"source": ["Dim d As Date", "d = #10/1/2020#", "Debug.Print d > \"9/1/2020\""],
+			"output": ["True"]
+		},
+		{
+			"id": "conditions with a Null operand",
+			"source": [
+				"Dim v",
+				"v = Null",
+				"If v Or True Then Debug.Print \"or\" Else Debug.Print \"else\"",
+				"If Not (False And v) Then Debug.Print \"and\" Else Debug.Print \"else\"",
+				"If 5 Or v Then Debug.Print \"number\" Else Debug.Print \"else\"",
+				"If v And True Then Debug.Print \"then\" Else Debug.Print \"null\""
+			],
+			"output": ["or", "and", "number", "null"]
 		},
 		{
 			"id": "String Variants compare as text",

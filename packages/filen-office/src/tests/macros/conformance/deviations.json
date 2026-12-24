@@ -13,7 +13,7 @@
 			"area": "conversion",
 			"snippet": "CCur(922337203685477#)",
 			"filen": "#6",
-			"reason": "Currency range: Currency is a Double rounded to 1/10000 (products are not rounded) and kept within about ±9.007e11 (2^53/10000), so values above about 900 billion overflow where Office's 64-bit Currency does not."
+			"reason": "Currency range: Currency is a Double rounded to 1/10000 and kept within about ±9.007e11 (2^53/10000), so values above about 900 billion overflow where Office's 64-bit Currency does not."
 		},
 		{
 			"area": "conversion",
@@ -76,6 +76,12 @@
 			"reason": "Gap: Office swaps day and month when the month is out of range; the parser refuses the text."
 		},
 		{
+			"area": "dates",
+			"snippet": "DatePart(\"ww\", #12/29/2003#, vbMonday, vbFirstFourDays)",
+			"filen": "Integer|1",
+			"reason": "Office's documented bug: with vbMonday and vbFirstFourDays the last Monday of some years counts as week 53 although it starts week 1 of the next year; Filen returns 1."
+		},
+		{
 			"area": "errors",
 			"snippet": "Error function gives a message",
 			"filen": {
@@ -136,18 +142,6 @@
 			"reason": "Format codes are capped at 1024 characters (error 5 beyond), a documented limit on attacker-sized format text."
 		},
 		{
-			"area": "math",
-			"snippet": "CCur(0.1) * 3",
-			"filen": "Currency|0.30000000000000004",
-			"reason": "Gap: Currency multiplication keeps the Double product instead of rounding it to Currency's four decimal places."
-		},
-		{
-			"area": "math",
-			"snippet": "CCur(1.0001) * CCur(1.0001)",
-			"filen": "Currency|1.00020001",
-			"reason": "Gap: Currency multiplication keeps the Double product instead of rounding it to Currency's four decimal places."
-		},
-		{
 			"area": "objects",
 			"snippet": "TypeOf New Collection Is Object",
 			"filen": "!compile",
@@ -178,18 +172,6 @@
 		},
 		{
 			"area": "operators",
-			"snippet": "False And Null",
-			"filen": "Null|Null",
-			"reason": "Gap: And with Null gives Null even when the other operand is False (Office: False)."
-		},
-		{
-			"area": "operators",
-			"snippet": "True Or Null",
-			"filen": "Null|Null",
-			"reason": "Gap: Or with Null gives Null even when the other operand is True (Office: True)."
-		},
-		{
-			"area": "operators",
 			"snippet": "\"ab\" Like \"a[]b\"",
 			"filen": "Boolean|False",
 			"reason": "Gap: Like treats [] as a set that must match one character; Office treats it as a zero-length string, so \"a[]b\" matches \"ab\"."
@@ -209,6 +191,30 @@
 				"output": ["False"]
 			},
 			"reason": "Comparison: a number against numeric text always compares as numbers; Office calls a numeric Variant less than any String Variant."
+		},
+		{
+			"area": "operators",
+			"snippet": "Boolean Variant below any String Variant",
+			"filen": {
+				"output": ["TrueFalse"]
+			},
+			"reason": "Comparison: values do not carry their declared type, so a Boolean or Date against non-numeric text always compares as text; Office calls a Boolean or Date Variant less than any String Variant."
+		},
+		{
+			"area": "operators",
+			"snippet": "declared Boolean against text of another case",
+			"filen": {
+				"output": ["False"]
+			},
+			"reason": "Comparison: values do not carry their declared type, so a Boolean compares with text by its text form; Office converts the text for a declared Boolean."
+		},
+		{
+			"area": "operators",
+			"snippet": "declared Date against date text",
+			"filen": {
+				"output": ["False"]
+			},
+			"reason": "Comparison: values do not carry their declared type, so a Date compares with date text by its text form; Office converts the text for a declared Date."
 		},
 		{
 			"area": "refusals",
@@ -345,14 +351,6 @@
 				"output": []
 			},
 			"reason": "Gap: a ByRef argument of another declared type is passed as a temporary instead of failing to compile."
-		},
-		{
-			"area": "statements",
-			"snippet": "Enum member defined from other members",
-			"filen": {
-				"output": ["!compile"]
-			},
-			"reason": "Gap: an Enum member defined from earlier members of the same Enum is reported as a circular constant."
 		},
 		{
 			"area": "statements",

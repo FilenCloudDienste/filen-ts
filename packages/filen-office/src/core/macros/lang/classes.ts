@@ -353,15 +353,23 @@ export class MacroCollection implements MacroNativeObject {
 	}
 
 	private remove(ctx: MacroNativeContext, index: MacroValue): void {
-		const entry = this.entry(ctx, index)
+		const scalar = scalarOf(index)
 		const items = this.items
+		let entry: CollectionEntry
+		let at: number
 
-		ctx.chargeSteps(items.length)
+		if (scalar.type === "string") {
+			entry = this.entry(ctx, scalar)
+			ctx.chargeSteps(items.length)
+			at = items.indexOf(entry)
 
-		const at = items.indexOf(entry)
-
-		if (at < 0) {
-			terminate("internal", "Collection entry lost")
+			if (at < 0) {
+				terminate("internal", "Collection entry lost")
+			}
+		} else {
+			at = longArg(ctx, scalar) - 1
+			entry = items[at] ?? raise(9)
+			ctx.chargeSteps(items.length - at)
 		}
 
 		items.splice(at, 1)
@@ -461,13 +469,11 @@ export class MacroDictionary implements MacroNativeObject {
 
 				return EMPTY
 			case "keys":
-				noArgs(args)
-
-				return this.list(ctx, true)
+				return args.length === 1 && names === undefined ? this.entryAt(ctx, args[0]!).key : this.list(ctx, args, true)
 			case "items":
-				noArgs(args)
-
-				return this.list(ctx, false)
+				return args.length === 1 && names === undefined
+					? handedOut(ctx, this.entryAt(ctx, args[0]!).value)
+					: this.list(ctx, args, false)
 			case "count":
 				noArgs(args)
 
@@ -772,9 +778,33 @@ export class MacroDictionary implements MacroNativeObject {
 		ctx.release(oldValue)
 	}
 
+	// The entry an argument of Keys or Items names: the members take none, so VBA applies it to the 0-based array they
+	// return (error 9 out of range).
+	private entryAt(ctx: MacroNativeContext, index: MacroValue): DictionaryEntry {
+		const position = longArg(ctx, scalarOf(index))
+
+		if (position < 0 || position >= this.entries.size) {
+			return raise(9)
+		}
+
+		ctx.chargeSteps(position + 1)
+
+		let i = 0
+
+		for (const entry of this.entries.values()) {
+			if (i++ === position) {
+				return entry
+			}
+		}
+
+		return terminate("internal", "Dictionary entry lost")
+	}
+
 	// Keys or Items as a 0-based Variant array (whatever Option Base says), charged before it is built; Items holds
 	// copies of arrays and Types.
-	private list(ctx: MacroNativeContext, keys: boolean): MacroArray {
+	private list(ctx: MacroNativeContext, args: readonly MacroValue[], keys: boolean): MacroArray {
+		noArgs(args)
+
 		const size = this.entries.size
 		const array = ctx.newArray([[0, size - 1]])
 
