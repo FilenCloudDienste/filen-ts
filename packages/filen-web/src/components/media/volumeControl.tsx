@@ -6,7 +6,14 @@ import { Button } from "@/components/ui/button"
 import { SliderVisual } from "@/components/media/sliderVisual"
 import { MediaTooltip } from "@/components/media/video/stageButton"
 import { MEDIA_VOLUME_STEP } from "@/lib/media/mediaKeys.logic"
-import { setMediaVolume, stepMediaVolume, toggleMediaMuted, useMediaVolumeStore, warmMediaVolume } from "@/lib/media/mediaVolume"
+import {
+	mediaVolumeLevel,
+	setMediaVolume,
+	stepMediaVolume,
+	toggleMediaMuted,
+	useMediaVolumeStore,
+	warmMediaVolume
+} from "@/lib/media/mediaVolume"
 
 // The arrow keys on the slider move by the players' volume step, as the media keys do.
 const VOLUME_KEY_DIRECTION: Partial<Record<string, 1 | -1>> = { ArrowUp: 1, ArrowRight: 1, ArrowDown: -1, ArrowLeft: -1 }
@@ -29,10 +36,8 @@ export function VolumeControl({
 	onAdjust?: (() => void) | undefined
 }) {
 	const { t } = useTranslation(["audio", "common"])
-	const volume = useMediaVolumeStore(state => state.volume)
-	const muted = useMediaVolumeStore(state => state.muted)
-	const level = muted ? 0 : volume
-	const muteLabel = muted ? t("unmute") : t("mute")
+	const level = useMediaVolumeStore(mediaVolumeLevel)
+	const muteLabel = level === 0 ? t("unmute") : t("mute")
 
 	useEffect(() => {
 		void warmMediaVolume()

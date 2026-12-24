@@ -1,5 +1,5 @@
 import { asErrorDTO, errorLogText, redactLogText, type ErrorDTO } from "@/lib/sdk/errors"
-import { useMediaVolumeStore, type MediaVolume } from "@/lib/media/mediaVolume"
+import { mediaVolumeLevel, useMediaVolumeStore, type MediaVolume } from "@/lib/media/mediaVolume"
 import { MEDIA_FORMAT_UNSUPPORTED, MEDIA_PLAYBACK_FAILED, type MediaFailureKind } from "@/lib/media/mediaFailure"
 import { log } from "@/lib/log"
 import { replayGainFor } from "@filen/shared"
@@ -257,10 +257,6 @@ function defaultRevoke(url: string): void {
 	}
 }
 
-function masterLevel(output: MediaVolume): number {
-	return output.muted ? 0 : output.volume
-}
-
 // A routed element's gains, with the loudness trim it plays at and its peak after that trim (for the overlap's
 // headroom).
 interface Routed {
@@ -401,7 +397,7 @@ export class AudioEngine {
 				}
 			}
 
-			this.deps.smoothTransitions?.output.setMaster(masterLevel(output))
+			this.deps.smoothTransitions?.output.setMaster(mediaVolumeLevel(output))
 		})
 
 		deps.subscribeOnline?.(online => {
@@ -417,7 +413,7 @@ export class AudioEngine {
 			this.startLatencyMs = deps.smoothTransitions.webkit ? WEBKIT_START_LATENCY_MS : INITIAL_START_LATENCY_MS
 			this.minStartLatencyMs = deps.smoothTransitions.webkit ? WEBKIT_START_LATENCY_MS : 0
 
-			output.setMaster(masterLevel(useMediaVolumeStore.getState()))
+			output.setMaster(mediaVolumeLevel(useMediaVolumeStore.getState()))
 			output.onStateChange(() => {
 				this.checkOutput()
 			})

@@ -17,17 +17,17 @@ import type { PlaybackTrigger } from "@/lib/media/playback/types"
 // The decisions behind playback capability probing and runtime demotion, as pure functions.
 
 export function ladderBrowser(userAgent: string): LadderBrowser {
-	if (/Edg(e|A|iOS)?\//.test(userAgent)) {
+	// Every iOS browser is WebKit. The tokens also name an iPad asking for desktop sites, which says Macintosh.
+	if (/CriOS|FxiOS|EdgiOS|iPhone|iPad/.test(userAgent)) {
+		return "safari"
+	}
+
+	if (/Edg(e|A)?\//.test(userAgent)) {
 		return "edge"
 	}
 
-	if (userAgent.includes("Firefox/") && !userAgent.includes("FxiOS")) {
+	if (userAgent.includes("Firefox/")) {
 		return "firefox"
-	}
-
-	// Every iOS browser is WebKit.
-	if (/CriOS|FxiOS|iPhone|iPad/.test(userAgent)) {
-		return "safari"
 	}
 
 	if (/Chrome\/|Chromium\//.test(userAgent)) {

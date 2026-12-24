@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import type { AnyFile } from "@filen/sdk-rs"
-import type { Playlist } from "@filen/shared"
+import type { Playlist, PlaylistFile } from "@filen/shared"
 import "@/lib/i18n"
 import type { QueueSnapshot, QueueTrack } from "@/features/audio/store/audioQueue"
 
@@ -23,6 +23,21 @@ import { testUuid } from "@/tests/support/uuid"
 
 function track(uuid: string): QueueTrack {
 	return { uuid, name: uuid, mime: "audio/mpeg", contentType: "audio/mpeg", file: {} as unknown as AnyFile }
+}
+
+function playlistFile(seed: string): PlaylistFile {
+	return {
+		uuid: testUuid(seed),
+		name: `${seed}.mp3`,
+		mime: "audio/mpeg",
+		size: 1_000,
+		bucket: "bucket",
+		key: "k".repeat(32),
+		version: 2,
+		chunks: 1,
+		region: "region",
+		playlist: testUuid("p")
+	}
 }
 
 beforeEach(() => {
@@ -79,11 +94,25 @@ describe("queueDriveSongs", () => {
 
 describe("queuePlaylist", () => {
 	it("queues every track of the playlist", () => {
-		audioEngine.enqueue.mockReturnValueOnce(0)
+		const playlist: Playlist = {
+			uuid: testUuid("p"),
+			name: "Mix",
+			created: 1,
+			updated: 1,
+			files: [playlistFile("b"), playlistFile("a")]
+		}
 
-		queuePlaylist({ uuid: testUuid("p"), name: "Mix", files: [] } as unknown as Playlist, "next")
+		audioEngine.enqueue.mockReturnValueOnce(2)
 
-		expect(audioEngine.enqueue).not.toHaveBeenCalled()
+		queuePlaylist(playlist, "next")
+
+		expect(audioEngine.enqueue).toHaveBeenCalledOnce()
+
+		const [tracks, placement] = audioEngine.enqueue.mock.calls[0] ?? []
+
+		expect(tracks?.map(entry => entry.uuid)).toEqual([testUuid("b"), testUuid("a")])
+		expect(placement).toBe("next")
+		expect(toast.success).toHaveBeenCalledExactlyOnceWith("2 tracks play next")
 	})
 })
 

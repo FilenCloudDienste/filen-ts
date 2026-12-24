@@ -16,7 +16,7 @@ import { useStageMediaSession } from "@/components/media/video/useStageMediaSess
 import type { StageChapter } from "@/components/media/video/stage.logic"
 import { clampSubtitleDelay, formatSubtitleDelay } from "@/lib/media/subtitles/subtitleStyle.logic"
 import type { VideoKeyAction } from "@/lib/media/videoKeys.logic"
-import { toggleMediaMuted, useMediaVolumeStore } from "@/lib/media/mediaVolume"
+import { mediaVolumeLevel, toggleMediaMuted, useMediaVolumeStore } from "@/lib/media/mediaVolume"
 import { toggleVideoRepeat, useVideoRepeat } from "@/lib/media/videoRepeat"
 import { seekMedia } from "@/lib/media/useMediaState"
 import { isVideoNativeFullscreen } from "@/lib/media/fullscreen"
@@ -209,7 +209,7 @@ export function WatchScreen({ titleId, search }: { titleId: string; search: Watc
 	const [pillHiddenEpoch, setPillHiddenEpoch] = useState(-1)
 	const [edlSegments, setEdlSegments] = useState<{ uuid: string; segments: SkipSegment[] } | null>(null)
 	const online = useIsOnline()
-	const muted = useMediaVolumeStore(state => state.muted)
+	const silent = useMediaVolumeStore(state => mediaVolumeLevel(state) === 0)
 	// The item plays again when it ends, in place of Up Next, the next episode or post-play.
 	const repeat = useVideoRepeat("videos")
 	const advanceRef = useRef<Advance | null>(null)
@@ -1215,7 +1215,7 @@ export function WatchScreen({ titleId, search }: { titleId: string; search: Watc
 						})
 					}
 
-					items.push({ id: "mute", label: muted ? t("playerUnmute") : t("playerMute"), onSelect: toggleMediaMuted })
+					items.push({ id: "mute", label: silent ? t("playerUnmute") : t("playerMute"), onSelect: toggleMediaMuted })
 					items.push({
 						id: "repeat",
 						label: repeat ? t("playerRepeatTurnOff") : t("playerRepeatTurnOn"),

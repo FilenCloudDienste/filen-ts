@@ -39,6 +39,22 @@ describe("VolumeControl mute button", () => {
 	})
 })
 
+describe("VolumeControl at level 0", () => {
+	it("is named for bringing sound back, muted or not, and does so", () => {
+		render(<VolumeControl />)
+
+		for (const muted of [false, true]) {
+			act(() => {
+				useMediaVolumeStore.setState({ volume: 0, muted })
+			})
+			fireEvent.click(screen.getByRole("button", { name: "Unmute" }))
+
+			expect(useMediaVolumeStore.getState()).toEqual({ volume: 1, muted: false })
+			expect(screen.queryByRole("button", { name: "Mute" })).not.toBeNull()
+		}
+	})
+})
+
 // Dragging sets any level; the arrow keys keep the players' 5% step.
 describe("VolumeControl slider", () => {
 	it("takes a level between the keyboard's steps", () => {

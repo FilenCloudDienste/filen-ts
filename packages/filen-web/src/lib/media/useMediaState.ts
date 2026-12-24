@@ -203,7 +203,10 @@ export function toggleMediaPlayback(media: PlayableMedia): void {
 	}
 }
 
-export function setPlaybackRate(media: HTMLMediaElement, rate: number): void {
+// Loading a source puts an element back to its default rate, and one element plays many sources (episodes, a
+// restarted stream), so the default moves along.
+export function setPlaybackRate(media: Pick<HTMLMediaElement, "defaultPlaybackRate" | "playbackRate">, rate: number): void {
+	media.defaultPlaybackRate = rate
 	media.playbackRate = rate
 }
 

@@ -98,6 +98,13 @@ describe("ladderBrowser", () => {
 		["Mozilla/5.0 (Macintosh) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.0 Safari/605.1.15", "safari"],
 		["Mozilla/5.0 (iPhone) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/156.0 Mobile/15E148 Safari/604.1", "safari"],
 		["Mozilla/5.0 (iPhone) AppleWebKit/605.1.15 (KHTML, like Gecko) FxiOS/157.0 Mobile/15E148 Safari/605.1.15", "safari"],
+		[
+			"Mozilla/5.0 (iPhone; CPU iPhone OS 27_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.0 EdgiOS/155.0 Mobile/15E148 Safari/605.1.15",
+			"safari"
+		],
+		// An iPad asking for desktop sites.
+		["Mozilla/5.0 (Macintosh) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.0 EdgiOS/155.0 Safari/605.1.15", "safari"],
+		["Mozilla/5.0 (Linux; Android 16) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0 Mobile Safari/537.36 EdgA/155.0", "edge"],
 		["curl/8", "other"]
 	])("%s -> %s", (userAgent, browser) => {
 		expect(ladderBrowser(userAgent)).toBe(browser)

@@ -200,6 +200,126 @@ describe("stepMediaVolume / toggleMediaMuted", () => {
 		expect(useMediaVolumeStore.getState()).toEqual({ volume: 0.3, muted: false })
 	})
 
+	it("brings sound back from a slider at 0 at the level it settled on before the drag", async () => {
+		const { setMediaVolume, toggleMediaMuted, useMediaVolumeStore } = await load()
+
+		setMediaVolume(0.6)
+		await vi.advanceTimersByTimeAsync(WRITE_SETTLED_MS)
+		setMediaVolume(0.4)
+		setMediaVolume(0.1)
+		setMediaVolume(0.01)
+		setMediaVolume(0)
+		toggleMediaMuted()
+
+		expect(useMediaVolumeStore.getState()).toEqual({ volume: 0.6, muted: false })
+	})
+
+	it("brings sound back from a level of 0 that is muted as well", async () => {
+		const { setMediaVolume, toggleMediaMuted, useMediaVolumeStore } = await load()
+
+		setMediaVolume(0.6)
+		await vi.advanceTimersByTimeAsync(WRITE_SETTLED_MS)
+		toggleMediaMuted()
+		setMediaVolume(0)
+		await vi.advanceTimersByTimeAsync(WRITE_SETTLED_MS)
+
+		expect(useMediaVolumeStore.getState()).toEqual({ volume: 0, muted: true })
+
+		toggleMediaMuted()
+
+		expect(useMediaVolumeStore.getState()).toEqual({ volume: 0.6, muted: false })
+	})
+
+	it("remembers the stored level", async () => {
+		kvStore.set("media.volume.v1", { volume: 0.4, muted: false })
+
+		const { warmMediaVolume, setMediaVolume, toggleMediaMuted, useMediaVolumeStore } = await load()
+
+		await warmMediaVolume()
+		setMediaVolume(0)
+		await vi.advanceTimersByTimeAsync(WRITE_SETTLED_MS)
+		toggleMediaMuted()
+
+		expect(useMediaVolumeStore.getState()).toEqual({ volume: 0.4, muted: false })
+	})
+
+	it("keeps a level settled in this tab over the stored one", async () => {
+		kvStore.set("media.volume.v1", { volume: 0.2, muted: false })
+
+		const { warmMediaVolume, setMediaVolume, toggleMediaMuted, useMediaVolumeStore } = await load()
+
+		setMediaVolume(0.7)
+		await vi.advanceTimersByTimeAsync(WRITE_SETTLED_MS)
+		await warmMediaVolume()
+		setMediaVolume(0)
+		toggleMediaMuted()
+
+		expect(useMediaVolumeStore.getState()).toEqual({ volume: 0.7, muted: false })
+	})
+
+	it("never brings sound back at a level too low to hear", async () => {
+		const { setMediaVolume, toggleMediaMuted, useMediaVolumeStore } = await load()
+
+		setMediaVolume(0.02)
+		await vi.advanceTimersByTimeAsync(WRITE_SETTLED_MS)
+		setMediaVolume(0)
+		toggleMediaMuted()
+
+		expect(useMediaVolumeStore.getState()).toEqual({ volume: 0.1, muted: false })
+	})
+
+	it("falls back to the default level when only 0 is known", async () => {
+		kvStore.set("media.volume.v1", { volume: 0, muted: true })
+
+		const { warmMediaVolume, toggleMediaMuted, useMediaVolumeStore } = await load()
+
+		await warmMediaVolume()
+		toggleMediaMuted()
+
+		expect(useMediaVolumeStore.getState()).toEqual({ volume: 1, muted: false })
+	})
+
+	it("reaches exactly 0 by steps, and brings sound back from there", async () => {
+		const { setMediaVolume, stepMediaVolume, toggleMediaMuted, useMediaVolumeStore } = await load()
+
+		for (let percent = 5; percent <= 100; percent += 5) {
+			setMediaVolume(percent / 100)
+			await vi.advanceTimersByTimeAsync(WRITE_SETTLED_MS)
+
+			for (let step = 0; step < percent / 5; step++) {
+				stepMediaVolume(-0.05)
+			}
+
+			expect(useMediaVolumeStore.getState(), `from ${String(percent)}%`).toEqual({ volume: 0, muted: false })
+
+			toggleMediaMuted()
+
+			expect(useMediaVolumeStore.getState()).toEqual({ volume: Math.max(0.1, percent / 100), muted: false })
+		}
+	})
+
+	it("reads a stored remainder of steps down to 0 as 0", async () => {
+		kvStore.set("media.volume.v1", { volume: 6.9e-17, muted: true })
+
+		const { warmMediaVolume, toggleMediaMuted, useMediaVolumeStore } = await load()
+
+		await warmMediaVolume()
+
+		expect(useMediaVolumeStore.getState()).toEqual({ volume: 0, muted: true })
+
+		toggleMediaMuted()
+
+		expect(useMediaVolumeStore.getState()).toEqual({ volume: 1, muted: false })
+	})
+
+	it("holds a level that reads as 0% at 0", async () => {
+		const { setMediaVolume, useMediaVolumeStore } = await load()
+
+		setMediaVolume(0.004)
+
+		expect(useMediaVolumeStore.getState().volume).toBe(0)
+	})
+
 	it("adopts a level set on an element itself, clamped", async () => {
 		const { adoptMediaVolume, useMediaVolumeStore } = await load()
 

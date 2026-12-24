@@ -18,12 +18,17 @@ const DEFAULT_MEDIA_VOLUME: MediaVolume = { volume: 1, muted: false }
 // A slider drag or a held arrow key fires many changes; only where it settles is written.
 const MEDIA_VOLUME_WRITE_DELAY_MS = 300
 
+// Sound brought back from 0 never starts below this: stepping down to 0 can settle on a level too low to hear.
+const MIN_RESTORED_VOLUME = 0.1
+
+// Whole percents, as the slider reads them out: repeated steps leave a remainder that is not quite 0, which would
+// be silent without counting as 0.
 function clampVolume(volume: number): number {
 	if (!Number.isFinite(volume)) {
 		return DEFAULT_MEDIA_VOLUME.volume
 	}
 
-	return Math.max(0, Math.min(1, volume))
+	return Math.round(Math.max(0, Math.min(1, volume)) * 100) / 100
 }
 
 function normalizeMediaVolume(value: MediaVolume): MediaVolume {
@@ -36,6 +41,11 @@ function withVolume(current: MediaVolume, volume: number): MediaVolume {
 	const clamped = clampVolume(volume)
 
 	return { volume: clamped, muted: current.muted && clamped === 0 }
+}
+
+// The level that is heard: 0 while muted.
+export function mediaVolumeLevel({ volume, muted }: MediaVolume): number {
+	return muted ? 0 : volume
 }
 
 function sameVolume(a: MediaVolume, b: MediaVolume): boolean {
@@ -57,6 +67,9 @@ let userChanged = false
 // What kv holds as far as this tab knows; null until read or written.
 let persisted: MediaVolume | null = null
 let writeTimer: ReturnType<typeof setTimeout> | null = null
+// The last level above 0 that changes settled on (a drag to 0 passes through tiny ones), for unmuting at 0;
+// null while none is known.
+let lastAudibleVolume: number | null = null
 
 // Loads the stored volume once per tab; every later call returns the same promise. Never rejects.
 export function warmMediaVolume(): Promise<void> {
@@ -64,6 +77,10 @@ export function warmMediaVolume(): Promise<void> {
 		stored => {
 			// A write that landed first is newer than what this read returned.
 			persisted ??= stored
+
+			if (stored.volume > 0) {
+				lastAudibleVolume ??= stored.volume
+			}
 
 			if (!userChanged) {
 				useMediaVolumeStore.setState(stored)
@@ -79,6 +96,10 @@ export function warmMediaVolume(): Promise<void> {
 
 async function persistMediaVolume(): Promise<void> {
 	const current = normalizeMediaVolume(useMediaVolumeStore.getState())
+
+	if (current.volume > 0) {
+		lastAudibleVolume = current.volume
+	}
 
 	if (persisted !== null && sameVolume(persisted, current)) {
 		return
@@ -116,8 +137,15 @@ export function setMediaVolume(volume: number): void {
 	applyMediaVolume(withVolume(useMediaVolumeStore.getState(), volume))
 }
 
+// At level 0 flipping the mute alone would stay silent, so sound comes back at the last audible level.
 export function toggleMediaMuted(): void {
 	const { volume, muted } = useMediaVolumeStore.getState()
+
+	if (volume === 0) {
+		applyMediaVolume({ volume: Math.max(MIN_RESTORED_VOLUME, lastAudibleVolume ?? DEFAULT_MEDIA_VOLUME.volume), muted: false })
+
+		return
+	}
 
 	applyMediaVolume({ volume, muted: !muted })
 }
