@@ -61,6 +61,7 @@ function runResult(result: Partial<MacroRunResult> = {}): MacroRunResult {
 class FakeSandbox implements MacroRunSandbox {
 	readonly events: string[]
 	readonly runs: MacroSandboxRunRequest[] = []
+	readonly stops: ("keep" | "discard")[] = []
 	procedureList: readonly MacroProcedureInfo[] | null = PROCEDURES
 	listed = 0
 	throwOnRun = false
@@ -120,8 +121,9 @@ class FakeSandbox implements MacroRunSandbox {
 		})
 	}
 
-	stop(): void {
+	stop(changes: "keep" | "discard" = "keep"): void {
 		this.events.push("sandbox.stop")
+		this.stops.push(changes)
 		this.controller?.abort()
 	}
 
@@ -446,6 +448,7 @@ describe("MacroRunController: autosave and the post-run prompt", () => {
 		controller.stop()
 
 		expect(events).toContain("sandbox.stop")
+		expect(sandbox.stops).toEqual(["keep"])
 
 		const state = controller.getSnapshot()
 
@@ -465,6 +468,7 @@ describe("MacroRunController: autosave and the post-run prompt", () => {
 		fake.overflow?.()
 
 		expect(events).toContain("sandbox.stop")
+		expect(sandbox.stops).toEqual(["discard"])
 
 		sandbox.end({ outcome: "terminated", termination: "stop" })
 		await flush()

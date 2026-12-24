@@ -10,11 +10,16 @@ import {
 	MACRO_RUN_INIT_LIMITS,
 	macroMessageBytes,
 	macroReplyBytes,
+	type MacroCall,
 	type MacroReply,
-	type MacroRunInit
+	type MacroRunInit,
+	type MacroSandboxMessage
 } from "@filen/office/core/macros/bridge/protocol"
 import type { MacroRunResult } from "@filen/office/core/macros/lang/vm"
+import { MacroSandboxDriver } from "@filen/office/core/macros/sandbox/driver"
+import { FakeSheetHost } from "@filen/office/testing/macroSheetHost"
 import { MACRO_BRIDGE_LIMITS, MACRO_LEDGER_COSTS, MACRO_RUN_LIMITS, MACRO_UTF16_UNIT_BYTES } from "@filen/office/core/macros/limits"
+import { MacroBridge } from "@/features/office/macros/bridge"
 import {
 	MACRO_FRAME_READY_TIMEOUT_MS,
 	MACRO_LOAD_TIMEOUT_MS,
@@ -125,7 +130,9 @@ interface Harness {
 	readonly sandboxes: Sandbox[]
 }
 
-function harness(): Harness {
+const EMPTY_MAIN = "Sub Main()\nEnd Sub"
+
+function harness(source = EMPTY_MAIN): Harness {
 	const removed: MacroFrameRemoval[] = []
 	const sandboxes: Sandbox[] = []
 	const host = new MacroSandboxHost({
@@ -133,7 +140,7 @@ function harness(): Harness {
 		project: {
 			host: "excel",
 			language: "vba",
-			modules: [{ name: "Module1", kind: "standard", source: "Sub Main()\nEnd Sub", attributes: [] }]
+			modules: [{ name: "Module1", kind: "standard", source, attributes: [] }]
 		},
 		onRemoved: reason => {
 			removed.push(reason)
@@ -988,6 +995,477 @@ describe("Stop", () => {
 
 		expect(frames()).toHaveLength(0)
 		expect(outcome.value?.removed).toBe("stop")
+	})
+})
+
+// A run of real VBA: the sandbox's own driver behind the port, the page's own bridge in front of a fake workbook.
+interface Drive {
+	readonly h: Harness
+	readonly page: FakeSheetHost
+	readonly outcome: { value: MacroSandboxRunResult | undefined }
+	// The run to its end (or `ms` at the most).
+	finish(ms?: number): Promise<void>
+}
+
+interface DriveOptions {
+	// Before each message of the sandbox goes out.
+	readonly onPost?: (message: MacroSandboxMessage, h: Harness, page: FakeSheetHost) => void
+	// After each slice of the VM; the slices so far.
+	readonly onSlice?: (slices: number, h: Harness, driver: MacroSandboxDriver) => void
+	// Before the workbook answers a call.
+	readonly onServe?: (call: MacroCall, signal: AbortSignal, h: Harness) => Promise<void> | void
+}
+
+const SLICE = 5000
+
+async function drive(body: string, options: DriveOptions = {}): Promise<Drive> {
+	const h = harness(`Sub Main()\n${body}\nEnd Sub`)
+	const page = new FakeSheetHost()
+
+	const ask = async (call: MacroCall, signal: AbortSignal): Promise<never> => {
+		await options.onServe?.(call, signal, h)
+
+		const reply = page.answer({ type: "call", seq: 0, call }).reply
+
+		if (reply.outcome !== "ok") {
+			throw new Error("the workbook refused a call")
+		}
+
+		return reply.result as never
+	}
+
+	const bridge = new MacroBridge({
+		kind: "sheet",
+		ui: {
+			msgbox: (request, signal) => ask({ op: "dialog.msgbox", ...request }, signal),
+			inputbox: (request, signal) => ask({ op: "dialog.inputbox", ...request }, signal),
+			status: (text, signal) => ask({ op: "status", text }, signal)
+		},
+		sheet: {
+			sheets: () => page.sheets.map(sheet => ({ id: sheet.id, name: sheet.name })),
+			extent: () => undefined,
+			definedNames: () => [],
+			list: signal => ask({ op: "sheet.list" }, signal),
+			read: (request, signal) => ask({ op: "sheet.read", ...request }, signal),
+			write: (request, signal) => ask({ op: "sheet.write", ...request }, signal),
+			command: (command, signal) => ask({ op: "sheet.command", command }, signal),
+			query: (query, signal) => ask({ op: "sheet.query", query }, signal),
+			select: (request, signal) => ask({ op: "ui.select", ...request }, signal)
+		}
+	})
+	const init: MacroRunInit = {
+		host: "sheet",
+		sheet: { active: 0, selection: [{ startRow: 0, startCol: 0, endRow: 0, endCol: 0 }], activeCell: { row: 0, col: 0 } }
+	}
+	const outcome = capture(h.host.run({ procedure: 0, init, serve: bridge.serve }))
+
+	await settle()
+	spyPost(onlyFrame())
+	fromFrame(onlyFrame(), { ready: true })
+
+	const sandbox = h.sandboxes[0]
+
+	if (sandbox === undefined) {
+		throw new Error("no channel")
+	}
+
+	let slices = 0
+	const driver = new MacroSandboxDriver(
+		{
+			post: message => {
+				options.onPost?.(message, h, page)
+				sandbox.send(message)
+			},
+			schedule: fn => {
+				options.onSlice?.(++slices, h, driver)
+				setTimeout(fn, 0)
+			},
+			now: () => Date.now()
+		},
+		{ limits: { sliceInstructions: SLICE } }
+	)
+
+	sandbox.port.addEventListener("message", event => {
+		driver.receive((event as MessageEvent).data)
+	})
+
+	return {
+		h,
+		page,
+		outcome,
+		finish: async (ms = 5000) => {
+			for (let i = 0; i < ms && outcome.value === undefined; i++) {
+				await settle(1)
+			}
+		}
+	}
+}
+
+// The rows of column `col` that hold a value, from the first on without a gap.
+function filledRows(page: FakeSheetHost, col: number): number {
+	let row = 0
+
+	while (page.get(row, col) !== undefined) {
+		row++
+	}
+
+	expect([...page.sheet().cells.keys()].filter(key => key.endsWith(`:${String(col)}`))).toHaveLength(row)
+
+	return row
+}
+
+function writes(page: FakeSheetHost): number {
+	return page.log.filter(call => call.op === "sheet.write").length
+}
+
+describe("Stop keeps the changes so far", () => {
+	const WRITES = "For i = 1 To 20000: Cells(i, 2).Value = i: Next"
+
+	// Stops the run after its fifth slice, with writes waiting in the sandbox.
+	const stopWhileComputing = async (body: string): Promise<{ run: Drive; waiting: number }> => {
+		let waiting = 0
+		const run = await drive(body, {
+			onSlice: (slices, h) => {
+				if (slices === 5) {
+					h.host.stop()
+				}
+			},
+			onPost: message => {
+				if (message.type === "call" && message.call.op === "sheet.write") {
+					waiting += message.call.cells.rows.length
+				}
+			}
+		})
+
+		await run.finish()
+
+		return { run, waiting }
+	}
+
+	const expectStopped = (run: Drive): void => {
+		expect(run.outcome.value?.result.outcome).toBe("terminated")
+		expect(run.outcome.value?.result.termination).toBe("stop")
+		expect(run.outcome.value?.removed).toBe("stop")
+		expect(run.h.removed).toEqual(["stop"])
+		expect(frames()).toHaveLength(0)
+	}
+
+	it("writes the cells a write-only loop had filled when it was stopped while computing", async () => {
+		const { run, waiting } = await stopWhileComputing(WRITES)
+
+		expectStopped(run)
+		expect(waiting).toBeGreaterThan(100)
+		expect(filledRows(run.page, 1)).toBe(waiting)
+		expect(waiting).toBeLessThan(20_000)
+	})
+
+	it("writes the few results of a loop that mostly computes", async () => {
+		const { run, waiting } = await stopWhileComputing(
+			"For i = 1 To 1000\nx = 0\nFor j = 1 To 500: x = x + j: Next\nCells(i, 2).Value = x\nNext"
+		)
+
+		expectStopped(run)
+		expect(waiting).toBeGreaterThan(0)
+		expect(filledRows(run.page, 1)).toBe(waiting)
+	})
+
+	it("writes every sheet's cells, each a write of its own", async () => {
+		const { run } = await stopWhileComputing("For i = 1 To 20000: Cells(i, 2).Value = i: Worksheets(2).Cells(i, 1).Value = i: Next")
+
+		expectStopped(run)
+		expect(writes(run.page)).toBe(2)
+		expect(run.page.get(0, 1, 0)?.number).toBe(1)
+		expect(run.page.get(0, 0, 1)?.number).toBe(1)
+	})
+
+	it("sends no status line after the stop, and the writes behind one still arrive", async () => {
+		const { run, waiting } = await stopWhileComputing(
+			'For i = 1 To 20000: Cells(i, 2).Value = i: Application.StatusBar = "Row " & i: Next'
+		)
+
+		expectStopped(run)
+		expect(waiting).toBeGreaterThan(100)
+		expect(filledRows(run.page, 1)).toBe(waiting)
+	})
+
+	const READ_WRITE = "Cells(i, 2).Value = Cells(i, 1).Value + 1"
+	const loops: [string, string][] = [
+		["without a status line", `For i = 1 To 3000\n${READ_WRITE}\nNext`],
+		["with a status line set once", `Application.StatusBar = "Working"\nFor i = 1 To 3000\n${READ_WRITE}\nNext`],
+		["with a status line set in every iteration", `For i = 1 To 3000\n${READ_WRITE}\nApplication.StatusBar = "Row " & i\nNext`]
+	]
+
+	for (const [name, body] of loops) {
+		// A write and a read alternate: either is out at one of the two.
+		it.each([200, 201])(`ends a read and write loop ${name} as stopped while call %i is served`, async at => {
+			let served = 0
+			let aborted = false
+			const run = await drive(body, {
+				onServe: (call, signal, h) => {
+					if (++served === at) {
+						h.host.stop()
+						aborted = signal.aborted
+						// A write being served is finished, anything else is given up.
+						expect(aborted).toBe(call.op !== "sheet.write")
+					}
+				}
+			})
+
+			await run.finish()
+			expect(served).toBeGreaterThanOrEqual(at)
+			expectStopped(run)
+			expect(filledRows(run.page, 1)).toBeGreaterThan(90)
+		})
+
+		it.each([200, 201])(`ends a read and write loop ${name} as stopped when the page has not read call %i yet`, async at => {
+			let posted = 0
+			let lastRead = -1
+			const run = await drive(body, {
+				onPost: (message, h) => {
+					if (message.type !== "call") {
+						return
+					}
+
+					if (message.call.op === "sheet.read" && posted < at) {
+						lastRead = Math.max(lastRead, message.call.range.startRow)
+					}
+
+					if (++posted === at) {
+						h.host.stop()
+					}
+				}
+			})
+
+			await run.finish()
+			expectStopped(run)
+			// Every row computed is kept: a row is written before the next one is read.
+			expect(filledRows(run.page, 1)).toBeGreaterThanOrEqual(lastRead)
+		})
+	}
+
+	it("serves the last writes only once the call Stop cut short is over", async () => {
+		let active = 0
+		let cut = 0
+		// A formats read leaves writes it cannot see waiting.
+		const run = await drive('For i = 1 To 50: Cells(i, 2).Value = i: Next\nx = Range("D90").Font.Size', {
+			onServe: async (call, _signal, h) => {
+				expect(active).toBe(0)
+				active++
+
+				if (call.op === "sheet.read") {
+					cut++
+					h.host.stop()
+					await new Promise(resolve => setTimeout(resolve, 200))
+				}
+
+				active--
+			}
+		})
+
+		await run.finish()
+		expect(cut).toBe(1)
+		expectStopped(run)
+		expect(filledRows(run.page, 1)).toBe(50)
+	})
+
+	it("keeps the writes of a macro that had just finished when the stop reached its last status line", async () => {
+		const run = await drive('For i = 1 To 50: Cells(i, 2).Value = i: Next\nApplication.StatusBar = "Done"', {
+			onPost: (message, h) => {
+				if (message.type === "call" && message.call.op === "status") {
+					h.host.stop()
+				}
+			}
+		})
+
+		await run.finish()
+		expectStopped(run)
+		expect(run.page.statuses).toEqual([])
+		expect(filledRows(run.page, 1)).toBe(50)
+	})
+
+	it("serves nothing of a run whose changes are rolled back", async () => {
+		const run = await drive(WRITES, {
+			onSlice: (slices, h) => {
+				if (slices === 5) {
+					h.host.stop("discard")
+				}
+			}
+		})
+
+		await run.finish()
+		expectStopped(run)
+		expect(run.page.log).toEqual([])
+	})
+})
+
+describe("calls after Stop", () => {
+	const WRITE = { op: "sheet.write" }
+
+	it("answers calls other than a cell write with the stop, unserved, and still serves writes after them", async () => {
+		const h = harness()
+		const served: unknown[] = []
+		const outcome = capture(
+			h.host.run({
+				procedure: 0,
+				init: { host: "sheet" },
+				serve: call => {
+					served.push(call)
+
+					return OK
+				}
+			})
+		)
+		const sandbox = await bringUp(h)
+
+		h.host.stop()
+		sandbox.send({ type: "call", seq: 1, call: { op: "status", text: "x" } })
+		await settle()
+		sandbox.send({ type: "call", seq: 2, call: { op: "sheet.command", command: { type: "sheet.add" } } })
+		await settle()
+		sandbox.send({ type: "call", seq: 3, call: WRITE })
+		await settle()
+		sandbox.send({ type: "call", seq: 4, call: WRITE })
+		await settle()
+		sandbox.send({ type: "call", seq: 5, call: { op: "dialog.msgbox", prompt: "Hi", buttons: 0 } })
+		await settle()
+
+		expect(served).toEqual([WRITE, WRITE])
+		expect(sandbox.of("reply").map(message => (message["reply"] as MacroReply).outcome)).toEqual([
+			"terminated",
+			"terminated",
+			"ok",
+			"ok",
+			"terminated"
+		])
+
+		sandbox.done({ outcome: "terminated", termination: "stop" })
+		await settle()
+		expect(outcome.value?.result.termination).toBe("stop")
+		expect(h.removed).toEqual(["stop"])
+	})
+
+	it("removes the frame after the grace while a write is still being served", async () => {
+		const h = harness()
+		const signals: AbortSignal[] = []
+		const outcome = capture(
+			h.host.run({
+				procedure: 0,
+				init: { host: "sheet" },
+				serve: (_call, signal) => {
+					signals.push(signal)
+
+					return new Promise<MacroReply>(() => undefined)
+				}
+			})
+		)
+		const sandbox = await bringUp(h)
+
+		sandbox.send({ type: "call", seq: 1, call: WRITE })
+		await settle()
+		h.host.stop()
+		await settle(MACRO_STOP_GRACE_MS - 1)
+		expect(signals[0]?.aborted).toBe(false)
+		expect(outcome.value).toBeUndefined()
+		await settle(1)
+		expect(signals[0]?.aborted).toBe(true)
+		expect(outcome.value?.result.termination).toBe("stop")
+		expect(h.removed).toEqual(["stop"])
+	})
+
+	it("gives up a write being served when the run's changes are rolled back, also after a Stop", async () => {
+		const h = harness()
+		let signal: AbortSignal | undefined
+		const outcome = capture(
+			h.host.run({
+				procedure: 0,
+				init: { host: "sheet" },
+				serve: (_call, given) => {
+					signal = given
+
+					return new Promise<MacroReply>(() => undefined)
+				}
+			})
+		)
+		const sandbox = await bringUp(h)
+
+		sandbox.send({ type: "call", seq: 1, call: WRITE })
+		await settle()
+		h.host.stop()
+		await settle(500)
+		expect(signal?.aborted).toBe(false)
+		h.host.stop("discard")
+		await settle()
+		expect(signal?.aborted).toBe(true)
+		expect(sandbox.of("stop")).toHaveLength(1)
+		expect(sandbox.of("reply")[0]?.["reply"]).toMatchObject({ outcome: "terminated", reason: "stop" })
+
+		// The grace runs from the first stop.
+		await settle(MACRO_STOP_GRACE_MS - 500)
+		expect(outcome.value?.removed).toBe("stop")
+	})
+
+	it.each(["hostTime", "hostBudget"] as const)(
+		"reports the stop when the last writes run into %s, and takes no call after",
+		async reason => {
+			for (const ignores of [false, true]) {
+				const h = harness()
+				let served = 0
+				const outcome = capture(
+					h.host.run({
+						procedure: 0,
+						init: { host: "sheet" },
+						serve: () => {
+							served++
+
+							if (reason === "hostBudget") {
+								return { outcome: "terminated", reason, message: "too much" }
+							}
+
+							vi.setSystemTime(Date.now() + MACRO_RUN_LIMITS.hostMs + 1)
+
+							return OK
+						}
+					})
+				)
+				const sandbox = await bringUp(h)
+
+				h.host.stop()
+				sandbox.send({ type: "call", seq: 1, call: WRITE })
+				await settle()
+				expect(sandbox.of("reply")[0]?.["reply"]).toMatchObject({ outcome: "terminated", reason })
+
+				if (ignores) {
+					sandbox.send({ type: "call", seq: 2, call: WRITE })
+				} else {
+					sandbox.done({ outcome: "terminated", termination: "stop" })
+				}
+
+				await settle()
+				expect(served).toBe(1)
+				expect(outcome.value?.result.termination).toBe(ignores ? "protocol" : "stop")
+				expect(h.removed).toEqual([ignores ? "protocol" : "stop"])
+			}
+		}
+	)
+
+	it("ends as stopped when the page cannot serve a last write", async () => {
+		const h = harness()
+		const outcome = capture(
+			h.host.run({
+				procedure: 0,
+				init: { host: "sheet" },
+				serve: () => {
+					throw new Error("the document is gone")
+				}
+			})
+		)
+		const sandbox = await bringUp(h)
+
+		h.host.stop()
+		sandbox.send({ type: "call", seq: 1, call: WRITE })
+		await settle()
+		expect(outcome.value?.result.termination).toBe("stop")
+		expect(h.removed).toEqual(["stop"])
 	})
 })
 

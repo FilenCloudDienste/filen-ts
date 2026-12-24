@@ -61,8 +61,9 @@ import {
 //   sent; the page counts and enforces the same budgets, this only stops a run sooner.
 // - The status line. Application.StatusBar keeps only its latest text here and never suspends the VM: the text rides
 //   at the front of the next document call or dialog, goes alone when the driver yields and a heartbeat interval has
-//   passed since the last one it sent, and with the run-end flush. A loop that sets it every iteration then costs a
-//   few calls a second, not a round trip and a call of the budget per iteration. Only the status calls sent count.
+//   passed since the last one it sent, and with the run-end flush of a run that was not terminated. A loop that sets
+//   it every iteration then costs a few calls a second, not a round trip and a call of the budget per iteration. Only
+//   the status calls sent count.
 //
 // Which reads flush pending writes: every "values", "formulas" and "text" read while any write is pending (the same
 // reasons), and a "formats" read of an area a pending write touches. A read that flushes fetches only its own range,
@@ -645,7 +646,9 @@ export class MacroBridgeClient {
 
 		this.calls += calls
 
-		const status = this.takeStatus()
+		// A terminated run shows no status line, and one in front would hold up the writes: the page answers any other call
+		// of a stopped run with the stop.
+		const status = result.outcome === "terminated" ? undefined : this.takeStatus()
 
 		if (calls === 0 && status === undefined) {
 			return { kind: "ended", end: {} }
@@ -751,7 +754,7 @@ export class MacroBridgeClient {
 			const following = ticket.steps[ticket.next]
 
 			if (
-				reply.outcome !== "terminated" &&
+				(reply.outcome !== "terminated" || stoppedAtStatus(ticket, reply)) &&
 				following !== undefined &&
 				(!ticket.refused || following.batch !== undefined) &&
 				this.holdReply(ticket, message.bytes)
@@ -1595,6 +1598,11 @@ function pageEnded(ticket: Ticket): boolean {
 	}
 
 	return ticket.received.some(({ reply }) => reply.outcome === "terminated" && reply.reason !== "stop")
+}
+
+// Whether the user's Stop answered the status line in front of the run-end flush: the writes behind it are still sent.
+function stoppedAtStatus(ticket: Ticket, reply: Extract<MacroReply, { readonly outcome: "terminated" }>): boolean {
+	return reply.reason === "stop" && ticket.finish === undefined && ticket.next <= ticket.leading
 }
 
 // The message bytes of one packed cell (macroMessageBytes of its share of a sheet.write).

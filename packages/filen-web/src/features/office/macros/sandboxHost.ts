@@ -6,6 +6,7 @@ import {
 	type MacroProcedureInfo,
 	type MacroProjectHost,
 	type MacroReply,
+	type MacroReplyTermination,
 	type MacroRunInit,
 	macroFitRunInit,
 	macroHostRunFits,
@@ -40,14 +41,18 @@ import { MACRO_FRAME_CONNECT, createMacroFrame } from "@/macroFrame/frame"
 //   its time counts as busy time; a missing heartbeat for 3 s, or busy time over 30 s, removes the frame. While the
 //   page serves a call, the time counts as host time (dialogs excepted): over 10 s per run, the call is answered with
 //   an untrappable `hostTime` termination instead. One call may be outstanding; a second one is a protocol violation.
-//   Once the page has answered a call with a termination, the run is over for the sandbox: any further call is a
-//   protocol violation, so a sandbox that ignores the termination cannot go on moving its work onto the page.
-// - Stop. The page tells the sandbox to stop, answers a pending call with a `stop` termination, and removes the frame
-//   once the sandbox reports the run's end, or after a short grace if it does not.
+//   Once the page has answered a call with a termination other than Stop's, the run is over for the sandbox: any
+//   further call is a protocol violation, so a sandbox that ignores the termination cannot go on moving its work onto
+//   the page.
+// - Stop. The page tells the sandbox to stop, answers a pending call with a `stop` termination (a `sheet.write` being
+//   served is finished instead), and removes the frame once the sandbox reports the run's end, or after a short grace
+//   if it does not. The changes so far stay, so until then the page still serves the cell writes the sandbox held back,
+//   within the run's host time and the bridge's budgets, and answers every other call with the `stop` termination. A
+//   run whose changes are rolled back gets none of its writes served.
 //
 // The bridge calls themselves are served by the caller's `serve` (the run controller binds it to the page-side bridge,
 // which validates and budgets each call); this host passes the raw call through untouched and never reads it beyond
-// telling a dialog from other calls.
+// telling dialogs and cell writes from other calls.
 
 // The frame's script must say READY within this, and the project must load within the busy limit.
 export const MACRO_FRAME_READY_TIMEOUT_MS = 10_000
@@ -299,7 +304,7 @@ function libraryModules(modules: readonly MacroModuleInput[]): ReadonlySet<strin
 	return keys
 }
 
-function terminated(reason: "hostBudget" | "hostTime" | "protocol" | "stop", message: string): MacroReply {
+function terminated(reason: MacroReplyTermination, message: string): Extract<MacroReply, { readonly outcome: "terminated" }> {
 	return Object.freeze({ outcome: "terminated", reason, message })
 }
 
@@ -307,16 +312,21 @@ const HOST_TIME_REPLY = terminated("hostTime", RAN_TOO_LONG)
 const STOP_REPLY = terminated("stop", "This macro was stopped")
 const TOO_LARGE_REPLY = terminated("hostBudget", "This macro was stopped: it asked the document for too much")
 
-// Dialog calls: the user's time in them counts toward no budget. Read off the raw call only to classify it;
-// the bridge validates the call.
-function isDialog(call: unknown): boolean {
-	if (typeof call !== "object" || call === null) {
-		return false
-	}
+// A raw call's op, read only to classify the call; the bridge validates it.
+function callOp(call: object): unknown {
+	return (call as { readonly op?: unknown }).op
+}
 
-	const op: unknown = (call as { readonly op?: unknown }).op
+// Dialog calls: the user's time in them counts toward no budget.
+function isDialog(call: object): boolean {
+	const op = callOp(call)
 
 	return op === "dialog.msgbox" || op === "dialog.inputbox"
+}
+
+// Cell writes: the only calls still served after Stop.
+function isWrite(call: object): boolean {
+	return callOp(call) === "sheet.write"
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -338,6 +348,7 @@ interface Frame {
 interface PendingCall {
 	readonly seq: number
 	readonly dialog: boolean
+	readonly write: boolean
 	readonly started: number
 	readonly controller: AbortController
 }
@@ -354,11 +365,16 @@ interface ActiveRun {
 	busy: number
 	hostMs: number
 	pending: PendingCall | null
+	// Settles once the latest call is served, also one answered before that (Stop, host time).
+	served: Promise<void> | null
 	stopping: boolean
 	stopTimer: ReturnType<typeof setTimeout> | null
-	// The page answered a call with a termination: the sandbox may call no more in this run, and its result is
-	// overridden by this termination when it says otherwise.
+	// The run's changes are rolled back: no write is served after Stop.
+	discard: boolean
+	// The page answered a call with a termination: the sandbox's result is overridden by it when it says otherwise.
 	terminatedByPage: { readonly reason: MacroTerminationReason; readonly message: string } | null
+	// The page answered with a termination other than Stop's: the sandbox may call no more in this run.
+	over: boolean
 	// The page ended the run with a termination that loses the frame.
 	removeAfter: MacroFrameRemoval | undefined
 }
@@ -446,8 +462,9 @@ export class MacroSandboxHost {
 		}
 	}
 
-	// The user's Stop. Before the run has started, the frame is removed at once.
-	public stop(): void {
+	// The user's Stop, which keeps the changes so far, or the stop of a run whose changes are rolled back ("discard";
+	// also after a Stop). Before the run has started, the frame is removed at once.
+	public stop(changes: "keep" | "discard" = "keep"): void {
 		const run = this.active
 
 		if (run === null) {
@@ -458,22 +475,22 @@ export class MacroSandboxHost {
 			return
 		}
 
-		if (run.stopping) {
-			return
-		}
+		run.discard ||= changes === "discard"
 
-		run.stopping = true
-		this.post(run.frame, { type: "stop" })
+		if (!run.stopping) {
+			run.stopping = true
+			this.post(run.frame, { type: "stop" })
+		}
 
 		const pending = run.pending
 
-		if (pending !== null) {
+		if (pending !== null && (run.discard || !pending.write)) {
 			this.chargeHostTime(run, pending)
 			pending.controller.abort()
 			this.reply(run, pending.seq, STOP_REPLY)
 		}
 
-		if (this.active === run) {
+		if (this.active === run && run.stopTimer === null) {
 			run.stopTimer = setTimeout(() => {
 				if (this.active === run) {
 					this.kill("stop", "the sandbox did not stop in time")
@@ -726,9 +743,12 @@ export class MacroSandboxHost {
 				busy: 0,
 				hostMs: 0,
 				pending: null,
+				served: null,
 				stopping: false,
 				stopTimer: null,
+				discard: false,
 				terminatedByPage: null,
+				over: false,
 				removeAfter: undefined
 			}
 
@@ -870,10 +890,10 @@ export class MacroSandboxHost {
 					this.violation(frame, "a call outside a run")
 				} else if (run.pending !== null) {
 					this.violation(frame, "a second outstanding call")
-				} else if (run.terminatedByPage !== null) {
+				} else if (run.over) {
 					this.violation(frame, "a call after the run was ended")
-				} else if (run.stopping) {
-					// The sandbox has been told to stop: the call is answered with that.
+				} else if (run.stopping && (run.discard || !isWrite(message.call) || run.hostMs >= MACRO_RUN_LIMITS.hostMs)) {
+					// The sandbox has been told to stop: only the writes it held back are still served.
 					this.takeBall(run)
 					this.reply(run, message.seq, STOP_REPLY)
 				} else if (run.hostMs >= MACRO_RUN_LIMITS.hostMs) {
@@ -881,7 +901,7 @@ export class MacroSandboxHost {
 					this.takeBall(run)
 					this.reply(run, message.seq, HOST_TIME_REPLY)
 				} else {
-					void this.serveCall(run, message.seq, message.call)
+					run.served = this.serveCall(run, message.seq, message.call)
 				}
 
 				return
@@ -915,17 +935,32 @@ export class MacroSandboxHost {
 
 	private async serveCall(run: ActiveRun, seq: number, call: object): Promise<void> {
 		const now = this.takeBall(run)
-		const pending: PendingCall = { seq, dialog: isDialog(call), started: now, controller: new AbortController() }
+		const pending: PendingCall = {
+			seq,
+			dialog: isDialog(call),
+			write: isWrite(call),
+			started: now,
+			controller: new AbortController()
+		}
 		let reply: MacroReply
 
 		run.pending = pending
+
+		if (run.stopping) {
+			// The bridge serves one call at a time: the one Stop cut short may not be over yet.
+			await run.served
+
+			if (run.pending !== pending || this.active !== run) {
+				return
+			}
+		}
 
 		try {
 			reply = await run.serve(call, pending.controller.signal)
 		} catch (e) {
 			if (run.pending === pending && this.active === run) {
 				log.error("macroSandbox", "a macro's call could not be served", e)
-				this.kill("protocol", "a call could not be served")
+				this.kill(run.stopping ? "stop" : "protocol", "a call could not be served")
 			}
 
 			return
@@ -960,7 +995,11 @@ export class MacroSandboxHost {
 		const bytes = macroReplyBytes(answer)
 
 		if (answer.outcome === "terminated") {
-			run.terminatedByPage = { reason: answer.reason, message: answer.message }
+			// A stopped run ends as stopped, also when its last writes use up a budget.
+			const ended = run.stopping && answer.reason !== "protocol" ? STOP_REPLY : answer
+
+			run.terminatedByPage = { reason: ended.reason, message: ended.message }
+			run.over = !run.stopping || answer.reason !== "stop"
 
 			if (answer.reason === "stop" || answer.reason === "protocol") {
 				run.removeAfter = answer.reason

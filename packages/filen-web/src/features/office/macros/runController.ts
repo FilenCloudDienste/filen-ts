@@ -107,7 +107,8 @@ export function macroTriggerHidden(shape: MacroTriggerShape): boolean {
 export interface MacroRunSandbox {
 	procedures(): Promise<readonly MacroProcedureInfo[] | null>
 	run(request: MacroSandboxRunRequest): Promise<MacroSandboxRunResult>
-	stop(): void
+	// "discard": the run's changes are rolled back, so the writes the sandbox still holds are not served.
+	stop(changes?: "keep" | "discard"): void
 	remove(reason: "close" | "disable" | "signOut"): void
 	dispose(): void
 }
@@ -750,7 +751,7 @@ export class MacroRunController {
 				if (!group.overflowed && !group.closed) {
 					group.overflowed = true
 					log.warn("macroRun", "a macro's changes outgrew the undo history; the run is stopped and rolled back")
-					this.sandbox.stop()
+					this.sandbox.stop("discard")
 				}
 			})
 			opened = true

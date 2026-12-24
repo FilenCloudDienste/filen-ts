@@ -236,6 +236,16 @@ function harness(source: string, ledgerBytes?: number): Harness {
 					client.call(ctx, { op: "dialog.msgbox", prompt: str(args[0]), buttons: 0 }, r => numberValue(r.button, "integer"))
 			}
 		],
+		[
+			"statusline",
+			{
+				call: (_ctx, args) => {
+					client.setStatus(str(args[0]))
+
+					return EMPTY
+				}
+			}
+		],
 		["stat", { call: (ctx, args) => client.call(ctx, { op: "status", text: str(args[0]) }, () => EMPTY) }],
 		[
 			"rename",
@@ -679,6 +689,35 @@ describe("macro bridge client: reply-size charging", () => {
 		stopped.page.declare = (call, bytes) => (call.op === "status" ? 2_000_000 : bytes)
 		expect(stopped.run().result.termination).toBe("memory")
 		expect(ops(stopped.page)).toEqual(["status", "sheet.write"])
+	})
+
+	it("sends the writes but no status line at the end of a stopped run", () => {
+		const h = harness(main('cellset 0, 0, 1\nstatusline "x"\nfindit 5'))
+
+		// The line rides in front of the write and the search, and its answer is the stop: the write is sent again, the line is not.
+		h.page.terminate = call => (call.op === "status" ? { outcome: "terminated", reason: "stop", message: "stopped" } : undefined)
+
+		const { result, end } = h.run()
+
+		expect(result.termination).toBe("stop")
+		expect(end).toEqual({})
+		expect(ops(h.page)).toEqual(["status", "sheet.write"])
+		expect(h.vm.ledger.held).toBe(0)
+	})
+
+	it("sends the run-end writes behind a status line that the user's Stop answered, not one any other end did", () => {
+		for (const reason of ["stop", "hostTime"] as const) {
+			const h = harness(main('cellset 0, 0, 1\nstatusline "x"'))
+
+			h.page.terminate = call => (call.op === "status" ? { outcome: "terminated", reason, message: "over" } : undefined)
+
+			const { result, end } = h.run()
+
+			expect(result.outcome).toBe("done")
+			expect(end.terminated?.reason).toBe(reason)
+			expect(ops(h.page)).toEqual(reason === "stop" ? ["status", "sheet.write"] : ["status"])
+			expect(h.vm.ledger.held).toBe(0)
+		}
 	})
 
 	it("sizes messages in UTF-16 units apart from the ledger's costs", () => {
