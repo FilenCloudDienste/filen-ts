@@ -167,6 +167,11 @@ class PageStore {
 		}
 	}
 
+	// The page order changed: every page's links name their targets by position, so no text read before holds.
+	reorder(): void {
+		this.texts.clear()
+	}
+
 	// The page left the view: its text and the engine's display list go; its size stays.
 	evict(index: number): void {
 		this.shown.delete(index)
@@ -360,12 +365,14 @@ class OutlineSource {
 export class MupdfPdfDocument implements PdfDomDocument {
 	readonly numPages: number
 	readonly facts: PdfDocumentFacts
+	readonly pageOrder: number
 	private readonly store: PageStore
 	private readonly outline: OutlineSource
 
-	private constructor(store: PageStore, pageCount: number, facts: PdfDocumentFacts, outline: OutlineSource) {
+	private constructor(store: PageStore, pageCount: number, pageOrder: number, facts: PdfDocumentFacts, outline: OutlineSource) {
 		this.store = store
 		this.numPages = pageCount
+		this.pageOrder = pageOrder
 		this.facts = facts
 		this.outline = outline
 	}
@@ -377,19 +384,25 @@ export class MupdfPdfDocument implements PdfDomDocument {
 			generation === undefined ? Promise.resolve(facts.outline) : engine.call("outline", { generation })
 		)
 
-		return new MupdfPdfDocument(new PageStore(engine, options.tileSize, generation), options.pageCount, facts, outline)
+		return new MupdfPdfDocument(new PageStore(engine, options.tileSize, generation), options.pageCount, 0, facts, outline)
 	}
 
 	// The revision after a change that touched `pages` (or every page, after an undo or redo). `outline`: the change may
 	// have altered the outline, which this revision reads again from the engine.
 	next(pages: readonly number[], pageCount: number, outline = false): MupdfPdfDocument {
+		// A move touches every position it shifts, two at least; any other change of the order changes the count.
+		const reordered = pageCount !== this.numPages || pages.length > 1
+
 		this.store.touch(pages)
+
+		if (reordered) this.store.reorder()
 
 		const engine = this.store.engine
 
 		return new MupdfPdfDocument(
 			this.store,
 			pageCount,
+			reordered ? this.pageOrder + 1 : this.pageOrder,
 			this.facts,
 			outline ? new OutlineSource(() => engine.call("editOutline", {})) : this.outline
 		)
@@ -400,7 +413,7 @@ export class MupdfPdfDocument implements PdfDomDocument {
 	unrestricted(): MupdfPdfDocument {
 		return this.facts.permissions === null
 			? this
-			: new MupdfPdfDocument(this.store, this.numPages, { ...this.facts, permissions: null }, this.outline)
+			: new MupdfPdfDocument(this.store, this.numPages, this.pageOrder, { ...this.facts, permissions: null }, this.outline)
 	}
 
 	getPage(pageNumber: number): Promise<PdfPage<ReadableStream>> {

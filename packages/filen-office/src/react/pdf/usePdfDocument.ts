@@ -11,6 +11,7 @@ import {
 	type PdfSource,
 	type PdfWorker
 } from "../../dom/pdf/index"
+import { markSameFile } from "./sameFile"
 import type { PdfDomDocument } from "./types"
 
 export type PdfDocumentState =
@@ -38,7 +39,8 @@ export interface PdfDocumentHandle {
 	// reads settled (what the view needed, which another reopen would read again).
 	readonly resident: boolean
 	// Opens the same source again in the background, answering a password with the one accepted before, and swaps
-	// the new document in once it is ready: the old one keeps showing meanwhile, and its memory goes with it.
+	// the new document in once it is ready: the old one keeps showing meanwhile, and its memory goes with it. One that
+	// cannot be opened again changes nothing: the old document stays.
 	readonly reopen: () => void
 	// The password pdf.js accepted for the document shown, null when none was asked (memory only: an editor taking over
 	// opens the file with it). The same function for the hook's life: an effect handing it on does not run again on
@@ -49,6 +51,28 @@ export interface PdfDocumentHandle {
 }
 
 const LOADING = { status: "loading" } as const
+
+// One opening of the source and what it says so far. A reopen keeps the shown one behind the new opening, and puts it
+// back when that one fails: its callbacks act on it wherever it is, and it shows only while it is the current one.
+interface Held {
+	readonly opening: PdfOpening<ReadableStream>
+	readonly source: PdfSource
+	readonly attempt: number
+	// Hands `state`, `fullyRead` and `resident` to the view, if this is the current opening.
+	readonly publish: () => void
+	document: PdfDomDocument | null
+	state: PdfDocumentState
+	fullyRead: boolean
+	resident: boolean
+	idle: ReturnType<typeof setTimeout> | undefined
+}
+
+function close(held: Held | null): void {
+	if (held === null) return
+
+	clearTimeout(held.idle)
+	void held.opening.destroy()
+}
 
 // How long pdf.js must have had no read pending before a document over its resident limit says so: the reads of a
 // scroll or a render have settled.
@@ -115,7 +139,7 @@ export function usePdfDocument(pdfjs: PdfJs<ReadableStream>, source: PdfSource, 
 		readonly fullyRead: boolean
 		readonly resident: boolean
 	} | null>(null)
-	const openingRef = useRef<PdfOpening<ReadableStream> | null>(null)
+	const currentRef = useRef<Held | null>(null)
 	// The password last answered, and the one pdf.js accepted: a reopen answers with it (memory only, never kept
 	// beyond this hook).
 	const triedRef = useRef<string | null>(null)
@@ -123,7 +147,7 @@ export function usePdfDocument(pdfjs: PdfJs<ReadableStream>, source: PdfSource, 
 	const [acceptedPassword] = useState(() => () => acceptedRef.current)
 	// Set by reopen() for the open effect's cleanup, which then keeps the shown document until the new one shows.
 	const reopeningRef = useRef(false)
-	const retiringRef = useRef<{ readonly opening: PdfOpening<ReadableStream>; readonly document: PdfDomDocument } | null>(null)
+	const retiringRef = useRef<Held | null>(null)
 	const current = opened.source
 	const currentOptions = opened.options
 
@@ -134,22 +158,30 @@ export function usePdfDocument(pdfjs: PdfJs<ReadableStream>, source: PdfSource, 
 	const shown = state.status === "ready" ? state.document : null
 
 	useEffect(() => {
-		let live = true
-		let ready: PdfDomDocument | null = null
-		let fullyRead = false
-		let resident = false
-		let idle: ReturnType<typeof setTimeout> | undefined
 		// A reopened document's bytes at its first settle: the view's working set, which a reopen reads again.
 		let settled: number | null = null
-		const reopening = retiringRef.current !== null
+		// The shown document's own source again (a new one may have come with the reopen). Only this flag, never the
+		// document itself: the callbacks below live as long as this opening, and would hold every one before it.
+		const reopening = retiringRef.current?.source === current && retiringRef.current.attempt === attempt
 		const { residentLimit, ...openOptions } = currentOptions
-		const set = (next: PdfDocumentState): void => {
-			if (live) setEntry({ source: current, attempt, state: next, fullyRead, resident })
-		}
 
 		if (!reopening) {
 			acceptedRef.current = null
 			triedRef.current = null
+		}
+
+		// What a failed read or opening shows; a reopen that fails puts the document it was to replace back instead.
+		const fail = (state: PdfDocumentState): void => {
+			const retiring = retiringRef.current
+
+			held.state = state
+
+			if (reopening && currentRef.current === held && retiring !== null) {
+				retiringRef.current = null
+				currentRef.current = retiring
+				close(held)
+				retiring.publish()
+			} else held.publish()
 		}
 
 		const opening = openPdf(pdfjs, current, {
@@ -159,45 +191,68 @@ export function usePdfDocument(pdfjs: PdfJs<ReadableStream>, source: PdfSource, 
 
 				if (reopening && reason === "required" && accepted !== null && opening.password(accepted)) return
 
-				set({ status: "password", reason })
+				fail({ status: "password", reason })
 			},
 			onReadError: () => {
-				set({ status: "error", kind: "transportFailed" })
+				fail({ status: "error", kind: "transportFailed" })
 			},
 			onFullyRead: () => {
-				fullyRead = true
+				held.fullyRead = true
 
-				if (ready !== null) set({ status: "ready", document: ready })
+				if (held.state.status === "ready") held.publish()
 			},
 			onRangeReads: (loaded, pending) => {
-				clearTimeout(idle)
+				clearTimeout(held.idle)
 
-				if (residentLimit === undefined || resident || pending > 0) return
+				if (residentLimit === undefined || held.resident || pending > 0) return
 
-				idle = setTimeout(() => {
+				held.idle = setTimeout(() => {
 					if (reopening && settled === null) settled = loaded
 
 					if (loaded - (settled ?? 0) <= residentLimit) return
 
-					resident = true
+					held.resident = true
 
-					if (ready !== null) set({ status: "ready", document: ready })
+					if (held.state.status === "ready") held.publish()
 				}, RESIDENT_IDLE_MS)
 			}
 		})
+		const held: Held = {
+			opening,
+			source: current,
+			attempt,
+			publish: () => {
+				if (currentRef.current !== held) return
 
-		openingRef.current = opening
+				setEntry({ source: current, attempt, state: held.state, fullyRead: held.fullyRead, resident: held.resident })
+			},
+			document: null,
+			state: LOADING,
+			fullyRead: false,
+			resident: false,
+			idle: undefined
+		}
+
+		currentRef.current = held
 		opening.promise.then(
 			document => {
-				ready = document
+				if (currentRef.current !== held) return
+
+				const replaced = retiringRef.current?.document ?? null
+
+				held.document = document
+				held.state = { status: "ready", document }
 				acceptedRef.current = triedRef.current ?? acceptedRef.current
-				set({ status: "ready", document })
+
+				if (reopening && replaced !== null) markSameFile(replaced, document)
+
+				held.publish()
 			},
 			(error: unknown) => {
 				const failure = classifyPdfError(error)
 
 				if (failure.type !== "aborted") {
-					set(
+					fail(
 						failure.type === "password"
 							? { status: "password", reason: failure.reason }
 							: { status: "error", kind: failure.kind }
@@ -207,12 +262,13 @@ export function usePdfDocument(pdfjs: PdfJs<ReadableStream>, source: PdfSource, 
 		)
 
 		return () => {
-			live = false
-			clearTimeout(idle)
-			openingRef.current = null
+			// This run's opening, or the one put back in its place.
+			const last = currentRef.current
 
-			if (reopeningRef.current && ready !== null) retiringRef.current = { opening, document: ready }
-			else void opening.destroy()
+			currentRef.current = null
+
+			if (reopeningRef.current && last !== null && last.document !== null) retiringRef.current = last
+			else close(last)
 
 			reopeningRef.current = false
 		}
@@ -224,7 +280,7 @@ export function usePdfDocument(pdfjs: PdfJs<ReadableStream>, source: PdfSource, 
 
 		if (retiring !== null && retiring.document !== shown) {
 			retiringRef.current = null
-			void retiring.opening.destroy()
+			close(retiring)
 		}
 	}, [shown])
 
@@ -233,7 +289,7 @@ export function usePdfDocument(pdfjs: PdfJs<ReadableStream>, source: PdfSource, 
 			const retiring = retiringRef.current
 
 			retiringRef.current = null
-			void retiring?.opening.destroy()
+			close(retiring)
 		},
 		[]
 	)
@@ -245,8 +301,11 @@ export function usePdfDocument(pdfjs: PdfJs<ReadableStream>, source: PdfSource, 
 		password: password => {
 			triedRef.current = password
 
-			if (openingRef.current?.password(password) === true) {
-				setEntry({ source: current, attempt, state: LOADING, fullyRead: false, resident: false })
+			const held = currentRef.current
+
+			if (held?.opening.password(password) === true) {
+				held.state = LOADING
+				held.publish()
 			}
 		},
 		retry: () => {
@@ -260,10 +319,13 @@ export function usePdfDocument(pdfjs: PdfJs<ReadableStream>, source: PdfSource, 
 		},
 		acceptedPassword,
 		release: () => {
-			const opening = openingRef.current
+			const held = currentRef.current
+			const retiring = retiringRef.current
 
-			openingRef.current = null
-			void opening?.destroy()
+			currentRef.current = null
+			retiringRef.current = null
+			close(held)
+			close(retiring)
 		}
 	}
 }

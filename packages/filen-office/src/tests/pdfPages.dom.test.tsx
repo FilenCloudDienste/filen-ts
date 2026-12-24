@@ -1072,6 +1072,137 @@ describe("PdfPages loading and zooming", () => {
 		await settle()
 		expect(layer?.querySelector(".endOfContent")).toBeNull()
 	})
+
+	it("keeps each link's element, and the focus on it, across a zoom and a turn", async () => {
+		const page = fakePage(
+			[],
+			[
+				{ subtype: "Link", rect: [10, 10, 20, 20], url: "https://example.com/" },
+				{ subtype: "Link", rect: [10, 30, 20, 40], dest: [{ page: 1 }, { name: "Fit" }] }
+			]
+		)
+
+		page.getViewport.mockImplementation(({ scale, rotation = 0 }) => ({
+			...viewport(scale, rotation),
+			convertToViewportPoint: (x: number, y: number) => (rotation === 90 ? [y * scale, x * scale] : [x * scale, (100 - y) * scale])
+		}))
+
+		const { pdfjs, opened } = fakePdfJs([page])
+
+		await mount(pdfjs, opened)
+		await show(1)
+
+		const links = Array.from(pageElement(1).querySelectorAll<HTMLElement>("a"))
+		const lefts = (): string[] => links.map(link => link.style.left)
+
+		expect(lefts()).toEqual(["15px", "15px"])
+
+		for (const [index, link] of links.entries()) {
+			link.focus()
+			act(() => {
+				latest.viewer?.dispatch({ type: "zoom.set", scale: index === 0 ? 2 : 3 })
+			})
+			await settle()
+
+			expect(Array.from(pageElement(1).querySelectorAll("a"))).toEqual(links)
+			expect(document.activeElement).toBe(link)
+			expect(lefts()).toEqual(index === 0 ? ["20px", "20px"] : ["30px", "30px"])
+		}
+
+		act(() => {
+			latest.viewer?.dispatch({ type: "rotate.clockwise" })
+		})
+		await settle()
+
+		expect(document.activeElement).toBe(links[1])
+		expect(lefts()).toEqual(["30px", "90px"])
+	})
+
+	describe("at another device pixel ratio", () => {
+		const listeners = new Set<() => void>()
+
+		beforeEach(() => {
+			listeners.clear()
+			vi.stubGlobal("devicePixelRatio", 1)
+			vi.stubGlobal("matchMedia", () => ({
+				matches: false,
+				addEventListener: (_type: string, listener: () => void) => listeners.add(listener),
+				removeEventListener: (_type: string, listener: () => void) => listeners.delete(listener)
+			}))
+		})
+
+		afterEach(() => {
+			vi.unstubAllGlobals()
+		})
+
+		function changeRatio(ratio: number): void {
+			vi.stubGlobal("devicePixelRatio", ratio)
+			act(() => {
+				for (const listener of [...listeners]) listener()
+			})
+		}
+
+		it("renders a page again once the changes pause, its bitmap on screen until then", async () => {
+			const pages = [fakePage(["a"]), fakePage(["b"])]
+			const { pdfjs, opened } = fakePdfJs(pages)
+
+			await mount(pdfjs, opened)
+			await show(1)
+			await show(2)
+
+			const canvas = pageElement(1).querySelector("canvas")
+
+			expect(canvas?.width).toBe(150)
+			// One listener for every page.
+			expect(listeners.size).toBe(1)
+
+			changeRatio(1.5)
+			changeRatio(2)
+			await settle()
+			expect(pages[0]?.render).toHaveBeenCalledTimes(1)
+			expect(canvas?.className).toBe("painted")
+			expect(canvas?.width).toBe(150)
+
+			await pastZoomDelay()
+			expect(pages[0]?.render).toHaveBeenCalledTimes(2)
+			expect(pages[0]?.render.mock.calls[1]?.[0].transform).toEqual([2, 0, 0, 2, 0, 0])
+			expect(canvas?.width).toBe(300)
+			expect(canvas?.style.width).toBe("150px")
+			expect(pageElement(1).dataset["rendered"]).toBe("true")
+		})
+
+		it("follows a resize where no resolution query can be asked", async () => {
+			vi.stubGlobal("matchMedia", undefined)
+
+			const pages = [fakePage(["a"])]
+			const { pdfjs, opened } = fakePdfJs(pages)
+
+			await mount(pdfjs, opened)
+			await show(1)
+			vi.stubGlobal("devicePixelRatio", 2)
+			act(() => {
+				window.dispatchEvent(new Event("resize"))
+			})
+			await pastZoomDelay()
+
+			expect(pageElement(1).querySelector("canvas")?.width).toBe(300)
+		})
+
+		it("leaves a page alone whose canvas the byte cap keeps at the ratio it has", async () => {
+			const pages = [fakePage([], [], 200_000)]
+			const { pdfjs, opened } = fakePdfJs(pages)
+
+			await mount(pdfjs, opened)
+			await show(1)
+			expect(pages[0]?.render).toHaveBeenCalledTimes(1)
+
+			changeRatio(2)
+			await pastZoomDelay()
+
+			expect(pages[0]?.render).toHaveBeenCalledTimes(1)
+			expect(pageElement(1).dataset["rendered"]).toBe("true")
+		})
+	})
 })
 
 // A document the host swaps itself (the editor's revision after each change), with a page registry it may swap too.
@@ -1329,6 +1460,67 @@ describe("PdfPages revisions", () => {
 		expect(host.querySelector('[data-page="3"]')).toBeNull()
 	})
 
+	it("reads the links of a page it keeps again once the page order changed, and only then", async () => {
+		const target = (page: number): unknown[] => [{ subtype: "Link", rect: [0, 0, 10, 10], dest: [{ page }, { name: "Fit" }] }]
+		const contents = fakePage(["contents"], target(4))
+		const { pdfjs, document: pdf } = fakePdfJs([contents, fakePage([]), fakePage([]), fakePage([])])
+		const root = createRoot(host)
+		const label = (): string | null | undefined => pageElement(1).querySelector("a")?.getAttribute("aria-label")
+		const render = async (document: PdfDomDocument): Promise<void> => {
+			act(() => {
+				root.render(
+					<Revision
+						pdfjs={pdfjs}
+						document={document}
+					/>
+				)
+			})
+			await settle()
+		}
+
+		roots.push(root)
+		await render({ ...pdf, pageOrder: 0 })
+		await show(1)
+		expect(label()).toBe("Page 4 of 4")
+
+		// An edit elsewhere asks for nothing.
+		await render({ ...pdf, pageOrder: 0 })
+		expect(contents.getAnnotations).toHaveBeenCalledTimes(1)
+
+		// A page before the target is removed: the old links stay until the new ones are there.
+		const removed = Promise.withResolvers<unknown[]>()
+
+		contents.getAnnotations.mockReturnValueOnce(removed.promise)
+		await render({ ...pdf, numPages: 3, pageOrder: 1 })
+		expect(contents.getAnnotations).toHaveBeenCalledTimes(2)
+		expect(pageElement(1).querySelectorAll("a")).toHaveLength(1)
+
+		// Two are inserted before that answer: it is too late.
+		contents.getAnnotations.mockResolvedValue(target(5))
+		await render({ ...pdf, numPages: 5, getPage: n => pdf.getPage(Math.min(n, 4)), pageOrder: 2 })
+		expect(label()).toBe("Page 5 of 5")
+		removed.resolve(target(3))
+		await settle()
+		expect(label()).toBe("Page 5 of 5")
+
+		// The page's view gone and back: what it read is kept, until the order changes meanwhile.
+		fire("evict", 1, false)
+		await settle()
+		await show(1)
+		expect(contents.getAnnotations).toHaveBeenCalledTimes(3)
+		fire("evict", 1, false)
+		await settle()
+		contents.getAnnotations.mockResolvedValue(target(2))
+		await render({ ...pdf, pageOrder: 3 })
+		await show(1)
+		expect(label()).toBe("Page 2 of 4")
+
+		// The target is removed, and its link with it.
+		contents.getAnnotations.mockResolvedValue([])
+		await render({ ...pdf, numPages: 3, pageOrder: 4 })
+		expect(pageElement(1).querySelector("a")).toBeNull()
+	})
+
 	it("renders an edited page at once, while a zoom still waits for its steps to pause", async () => {
 		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
 
@@ -1522,6 +1714,220 @@ describe("usePdfDocument reopen", () => {
 		expect(latest.document?.state).not.toBe(first)
 		expect(opened[0]?.destroy).toHaveBeenCalledTimes(1)
 		expect(opened[1]?.destroy).not.toHaveBeenCalled()
+	})
+
+	interface Reopenable {
+		readonly pdfjs: PdfJsDom
+		readonly opened: Opened[]
+		// The pages asked of each task's document.
+		readonly asked: number[][]
+		readonly fail: ((error: Error) => void)[]
+	}
+
+	// A distinct document per task, as pdf.js gives, whose page reads are listed; `fail` rejects a task.
+	function reopenable(pages: readonly FakePage[]): Reopenable {
+		const { pdfjs: base, opened } = fakePdfJs(pages)
+		const asked: number[][] = []
+		const fail: ((error: Error) => void)[] = []
+
+		return {
+			opened,
+			asked,
+			fail,
+			pdfjs: {
+				...base,
+				getDocument(params) {
+					const task = base.getDocument(params)
+					const reads: number[] = []
+					const failed = Promise.withResolvers<never>()
+
+					asked.push(reads)
+					fail.push(failed.reject)
+					Reflect.set(
+						task,
+						"promise",
+						Promise.race([
+							task.promise.then(document => ({
+								...document,
+								getPage: (page: number) => {
+									reads.push(page)
+
+									return document.getPage(page)
+								}
+							})),
+							failed.promise
+						])
+					)
+
+					return task
+				}
+			}
+		}
+	}
+
+	async function reopen(): Promise<void> {
+		act(() => {
+			latest.document?.reopen()
+		})
+		await settle()
+	}
+
+	it("reads only the pages shown again: the same file's other pages keep the size they had", async () => {
+		const { pdfjs, opened, asked } = reopenable([fakePage([]), fakePage([]), fakePage([], [], 200), fakePage([])])
+
+		await mount(pdfjs, opened)
+		await show(1)
+		await show(2)
+		await show(3)
+		fire("evict", 2, false)
+		fire("evict", 3, false)
+		await settle()
+
+		for (const generation of [1, 2]) {
+			await reopen()
+			opened[generation]?.resolve()
+			await settle()
+
+			expect(opened[generation - 1]?.destroy).toHaveBeenCalledTimes(1)
+			expect(new Set(asked[generation])).toEqual(new Set([1]))
+			expect(pageElement(2).style.height).toBe("150px")
+			expect(pageElement(3).style.height).toBe("300px")
+		}
+	})
+
+	it("keeps the shown document when the new one cannot be opened, and can reopen it later", async () => {
+		const { pdfjs, opened, fail } = reopenable([fakePage([])])
+
+		await mount(pdfjs, opened)
+
+		const first = latest.document?.state
+
+		await reopen()
+		fail[1]?.(new Error("unreachable"))
+		await settle()
+		expect(latest.document?.state).toBe(first)
+		expect(opened[0]?.destroy).not.toHaveBeenCalled()
+		expect(opened[1]?.destroy).toHaveBeenCalledTimes(1)
+
+		await reopen()
+		expect(opened).toHaveLength(3)
+		expect(latest.document?.state).toBe(first)
+		expect(opened[0]?.destroy).not.toHaveBeenCalled()
+		opened[2]?.resolve()
+		await settle()
+		expect(latest.document?.state.status).toBe("ready")
+		expect(latest.document?.state).not.toBe(first)
+		expect(opened[0]?.destroy).toHaveBeenCalledTimes(1)
+		expect(opened[2]?.destroy).not.toHaveBeenCalled()
+	})
+
+	it("keeps the shown document when the new one asks for a password the accepted one does not answer", async () => {
+		const { pdfjs, opened } = reopenable([fakePage([])])
+
+		await mount(pdfjs, opened)
+
+		const first = latest.document?.state
+
+		await reopen()
+		act(() => {
+			;(opened[1]?.onPassword as (update: (password: string) => void, reason: number) => void)(vi.fn(), 2)
+		})
+		await settle()
+		expect(latest.document?.state).toBe(first)
+		expect(opened[0]?.destroy).not.toHaveBeenCalled()
+		expect(opened[1]?.destroy).toHaveBeenCalledTimes(1)
+	})
+
+	it("closes the document put back after a failed reopen on unmount and on release", async () => {
+		for (const close of [() => roots.pop()?.unmount(), () => latest.document?.release()]) {
+			const { pdfjs, opened, fail } = reopenable([fakePage([])])
+
+			await mount(pdfjs, opened)
+			await reopen()
+			fail[1]?.(new Error("unreachable"))
+			await settle()
+			expect(opened[0]?.destroy).not.toHaveBeenCalled()
+			act(() => {
+				close()
+			})
+			expect(opened[0]?.destroy).toHaveBeenCalledTimes(1)
+			host.remove()
+			host = document.createElement("div")
+			document.body.append(host)
+		}
+	})
+
+	it("closes both documents when released while the new one opens", async () => {
+		const { pdfjs, opened, fail } = reopenable([fakePage([])])
+
+		await mount(pdfjs, opened)
+
+		const first = latest.document?.state
+
+		await reopen()
+		act(() => {
+			latest.document?.release()
+		})
+		fail[1]?.(new Error("closed"))
+		await settle()
+		expect(opened.map(task => task.destroy.mock.calls.length)).toEqual([1, 1])
+		expect(latest.document?.state).toBe(first)
+	})
+
+	it("reports the reads the put back document failed, during the reopen and after it", async () => {
+		const failing = {
+			kind: "ranges",
+			length: 100,
+			read: () => Promise.reject(new Error("offline"))
+		} as const
+
+		function Ranged({ pdfjs }: { pdfjs: PdfJsDom }) {
+			latest.document = usePdfDocument(pdfjs, failing, OPTIONS)
+
+			return null
+		}
+
+		const readOf = async (task: Opened | undefined): Promise<void> => {
+			;(Reflect.get(task?.params as object, "range") as { requestDataRange(begin: number, end: number): void }).requestDataRange(
+				0,
+				10
+			)
+			await settle()
+		}
+
+		for (const during of [true, false]) {
+			const { pdfjs, opened, fail } = reopenable([fakePage([])])
+			const root = createRoot(host)
+
+			act(() => {
+				root.render(<Ranged pdfjs={pdfjs} />)
+			})
+			opened[0]?.resolve()
+			await settle()
+
+			const first = latest.document?.state
+
+			expect(first?.status).toBe("ready")
+			await reopen()
+
+			// The document shown is about to be replaced: nothing to say yet.
+			if (during) await readOf(opened[0])
+
+			expect(latest.document?.state).toBe(first)
+			fail[1]?.(new Error("unreachable"))
+			await settle()
+
+			if (!during) {
+				expect(latest.document?.state).toBe(first)
+				await readOf(opened[0])
+			}
+
+			expect(latest.document?.state).toEqual({ status: "error", kind: "transportFailed" })
+			act(() => {
+				root.unmount()
+			})
+			expect(opened[0]?.destroy).toHaveBeenCalledTimes(1)
+		}
 	})
 })
 

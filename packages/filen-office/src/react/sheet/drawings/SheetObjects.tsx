@@ -18,6 +18,7 @@ import type { DrawingRender } from "../../../core/xlsx/drawings/render"
 import type { DocxMedia } from "../../../dom/docx/protocol"
 import { rasterOpaque, rasterSize } from "../../../core/docx/objects/images"
 import { DocxMediaCache } from "../../docx/media"
+import { pixelRatio, usePixelRatio } from "../../shared/pixelRatio"
 import { installedRunFonts } from "../../../core/drawingml/paintShared"
 import { drawingImages, imageMime, inlineImageUrls, paintDrawing } from "../../docx/paint/drawing"
 import { paintDrawingEffects } from "../../docx/paint/effects"
@@ -231,34 +232,7 @@ export function SheetObjects(props: SheetObjectsProps) {
 	})
 	const [fitted] = useState(() => new FittedPictures())
 	// Device pixels per CSS pixel, followed as it changes (zoom, another screen): canvases are drawn again at it.
-	const [ratio, setRatio] = useState(deviceRatio)
-
-	useEffect(() => {
-		if (typeof matchMedia !== "function") return undefined
-
-		let query: MediaQueryList | null = null
-		// A query for the ratio there is now, asked again at each change; a resize (the browser's zoom resizes the view
-		// in CSS pixels) is looked at too, where a platform tells only that.
-		const follow = (): void => {
-			const current = deviceRatio()
-
-			query?.removeEventListener("change", follow)
-			query = matchMedia(`(resolution: ${String(current)}dppx)`)
-			query.addEventListener("change", follow)
-			setRatio(current)
-		}
-		const resized = (): void => {
-			setRatio(deviceRatio())
-		}
-
-		follow()
-		window.addEventListener("resize", resized)
-
-		return () => {
-			query?.removeEventListener("change", follow)
-			window.removeEventListener("resize", resized)
-		}
-	}, [])
+	const ratio = usePixelRatio()
 	const objects = drawings?.objects.filter(object => !object.hidden) ?? []
 	// What place() last drew and last found close (read there without a render).
 	const shownRef = useRef<ReadonlySet<number>>(near)
@@ -1181,10 +1155,6 @@ function ObjectPlaceholder() {
 	)
 }
 
-function deviceRatio(): number {
-	return typeof window === "undefined" ? 1 : window.devicePixelRatio || 1
-}
-
 function fitStep(size: { readonly width: number; readonly height: number } | undefined, ratio: number): string {
 	if (size === undefined || size.width < 1 || size.height < 1) return ""
 
@@ -1389,7 +1359,7 @@ function ObjectDrawing(props: {
 					)
 						return
 
-					const size = fittedSize(box.width, box.height, deviceRatio(), image.crop)
+					const size = fittedSize(box.width, box.height, pixelRatio(), image.crop)
 
 					if (!wantsFit(media.pixels(partName, type), size)) return
 

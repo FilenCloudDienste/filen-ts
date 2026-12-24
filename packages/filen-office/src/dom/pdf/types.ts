@@ -91,6 +91,9 @@ export interface PdfDocument<S = unknown> {
 	// Whether this document is a later revision of `other` (an edit's next state), handing out the same page object for
 	// every page the edits between left alone and a new one for each page they touched.
 	revises?(other: PdfDocument<S>): boolean
+	// Another value once pages were added, removed or moved between revisions: a page object handed out again then has
+	// links to other page numbers. Absent when the pages never move.
+	readonly pageOrder?: number
 }
 
 export interface PdfLoadingTask<S = unknown> {

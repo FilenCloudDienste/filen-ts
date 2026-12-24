@@ -226,6 +226,44 @@ describe("the editor's document", () => {
 		expect(calls.filter(op => op === "pages")).toHaveLength(3)
 	})
 
+	it("reads a kept page's links again once pages were removed, inserted or moved, not after an edit", async () => {
+		const { engine, calls } = fakeEngine()
+		const texts = () => calls.filter(op => op === "text").length
+		const first = MupdfPdfDocument.open(engine, { pageCount: 5, tileSize: 512, facts: FACTS })
+		const page = await first.getPage(1)
+		const links = () => page.getAnnotations({ intent: "display" })
+
+		await links()
+		await links()
+		expect(texts()).toBe(1)
+
+		const edited = first.next([2], 5)
+
+		expect(edited.pageOrder).toBe(first.pageOrder)
+		await links()
+		expect(texts()).toBe(1)
+
+		// The last page removed (no page moves), one inserted before the last, two swapped.
+		let document = edited
+		const orders = new Set([edited.pageOrder])
+
+		for (const [index, change] of [
+			{ pages: [], count: 4 },
+			{ pages: [3, 4], count: 5 },
+			{ pages: [2, 3], count: 5 }
+		].entries()) {
+			document = document.next(change.pages, change.count)
+			orders.add(document.pageOrder)
+			expect(await document.getPage(1)).toBe(page)
+			await links()
+			// Held again while the page is shown.
+			await links()
+			expect(texts()).toBe(index + 2)
+		}
+
+		expect(orders.size).toBe(4)
+	})
+
 	it("reads the pages asked for together in runs of consecutive pages, a few requests for many", async () => {
 		const { engine, asked } = fakeEngine()
 		const document = MupdfPdfDocument.open(engine, { pageCount: 2_000, tileSize: 512, facts: FACTS })
