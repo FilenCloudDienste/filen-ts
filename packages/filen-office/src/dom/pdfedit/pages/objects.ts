@@ -95,9 +95,10 @@ export function namedDests(doc: PDFDocument): NamedDests {
 				if (!found.isNull()) return found
 			}
 
-			tree ??= doc.loadNameTree("Dests")
+			// loadNameTree throws on a document without /Names.
+			tree ??= at(catalog(doc), "Names", "Dests").isDictionary() ? doc.loadNameTree("Dests") : {}
 
-			return tree[key] ?? null
+			return Object.hasOwn(tree, key) ? (tree[key] ?? null) : null
 		}
 	}
 }
