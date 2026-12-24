@@ -6,6 +6,7 @@ import {
 	type SheetId,
 	type SheetLocale,
 	type SheetRange,
+	type SheetRefusal,
 	type SheetScenario,
 	type SheetScenarioInput,
 	type SheetScenarios,
@@ -17,7 +18,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Check } from "@/features/spreadsheet/data/dataToolsDialogs"
-import { cellsText, shownNumber, typedCell, typedCells, typedNumber } from "@/features/spreadsheet/data/whatIf.logic"
+import { cellsText, scenarioNameTaken, shownNumber, typedCell, typedCells, typedNumber } from "@/features/spreadsheet/data/whatIf.logic"
 
 // Excel's What-If Analysis dialogs (Data tab): Goal Seek and its status, Data Table, and the Scenario Manager with its
 // Add / Edit Scenario and Scenario Values steps.
@@ -392,12 +393,14 @@ export function ScenarioManagerDialog({
 }
 
 // Add / Edit Scenario, then its values: the first step names the changing cells, `values` reads what they hold now
-// (a new scenario starts from them, as Excel's does), the second takes a value for each.
+// (a new scenario starts from them, as Excel's does), the second takes a value for each. A refused save keeps the form,
+// on the step that corrects it.
 export function ScenarioEditDialog({
 	sheets,
 	sheet,
 	initial,
 	initialCells,
+	otherNames,
 	values,
 	onClose,
 	onApply
@@ -408,9 +411,12 @@ export function ScenarioEditDialog({
 	initial: SheetScenario | null
 	// A new scenario's changing cells: the selection.
 	initialCells: readonly SheetCellAt[]
+	// The sheet's other scenarios' names.
+	otherNames: readonly string[]
 	values: (cells: readonly SheetCellAt[]) => Promise<string[]>
 	onClose: () => void
-	onApply: (scenario: SheetScenarioInput) => void
+	// Resolves with the refusal, already shown; null once saved.
+	onApply: (scenario: SheetScenarioInput) => Promise<SheetRefusal | null>
 }) {
 	const { t } = useTranslation(["preview", "common"])
 	const id = useId()
@@ -420,13 +426,39 @@ export function ScenarioEditDialog({
 	const [locked, setLocked] = useState(initial?.locked ?? true)
 	const [hidden, setHidden] = useState(initial?.hidden ?? false)
 	const [step, setStep] = useState<{ readonly cells: readonly SheetCellAt[]; readonly values: readonly string[] } | null>(null)
+	// Each value typed, by its cell's name: kept when the first step seeds the values again.
+	const [typed, setTyped] = useState<Readonly<Record<string, string>>>({})
+	const [pending, setPending] = useState(false)
 	const cells = typedCells(cellsInput, sheets, sheet)
+	const nameTaken = scenarioNameTaken(name, otherNames)
+
+	async function save(scenario: SheetScenarioInput): Promise<void> {
+		setPending(true)
+
+		const refusal = await onApply(scenario).catch(() => null)
+
+		setPending(false)
+
+		switch (refusal?.detail) {
+			case "scenarioName":
+			case "scenarioCells":
+			case "scenarioFormula":
+				setStep(null)
+				break
+		}
+	}
 
 	if (step !== null) {
+		const entries = step.cells.map((cell, index) => {
+			const key = cellName(cell.row, cell.col)
+
+			return { key, value: typed[key] ?? step.values[index] ?? "" }
+		})
+
 		return (
 			<FormDialog
 				open
-				pending={false}
+				pending={pending}
 				title={t("previewSheetScenarioValuesTitle")}
 				description={t("previewSheetScenarioValuesBody")}
 				submitLabel={t("previewSheetScenarioSave")}
@@ -439,25 +471,32 @@ export function ScenarioEditDialog({
 				}}
 				onSubmit={event => {
 					event.preventDefault()
-					onApply({ name: name.trim(), comment, locked, hidden, cells: step.cells, values: step.values })
+
+					if (!pending) {
+						void save({
+							name: name.trim(),
+							comment,
+							locked,
+							hidden,
+							cells: step.cells,
+							values: entries.map(entry => entry.value)
+						})
+					}
 				}}
 			>
 				<div className="flex max-h-[50dvh] flex-col gap-2 overflow-y-auto">
-					{step.cells.map((cell, index) => (
+					{entries.map(({ key, value }, index) => (
 						<div
-							key={cellName(cell.row, cell.col)}
+							key={key}
 							className="grid grid-cols-[4rem_1fr] items-center gap-2"
 						>
-							<Label htmlFor={`${id}-value-${String(index)}`}>{cellName(cell.row, cell.col)}</Label>
+							<Label htmlFor={`${id}-value-${String(index)}`}>{key}</Label>
 							<Input
 								id={`${id}-value-${String(index)}`}
 								className="leading-5"
-								value={step.values[index] ?? ""}
+								value={value}
 								onChange={event => {
-									const next = [...step.values]
-
-									next[index] = event.target.value
-									setStep({ cells: step.cells, values: next })
+									setTyped({ ...typed, [key]: event.target.value })
 								}}
 							/>
 						</div>
@@ -474,7 +513,7 @@ export function ScenarioEditDialog({
 			title={initial === null ? t("previewSheetScenarioAddTitle") : t("previewSheetScenarioEditTitle")}
 			submitLabel={t("previewSheetScenarioNext")}
 			cancelLabel={t("common:cancel")}
-			canSubmit={name.trim() !== "" && cells !== null}
+			canSubmit={name.trim() !== "" && !nameTaken && cells !== null}
 			onOpenChange={next => {
 				if (!next) {
 					onClose()
@@ -483,7 +522,7 @@ export function ScenarioEditDialog({
 			onSubmit={event => {
 				event.preventDefault()
 
-				if (cells === null) {
+				if (cells === null || nameTaken) {
 					return
 				}
 
@@ -506,9 +545,10 @@ export function ScenarioEditDialog({
 					id={`${id}-name`}
 					label={t("previewSheetScenarioName")}
 					value={name}
-					invalid={false}
+					invalid={nameTaken}
 					onChange={setName}
 				/>
+				{nameTaken ? <p className="text-sm text-destructive">{t("previewSheetScenarioNameInvalid")}</p> : null}
 				<CellField
 					id={`${id}-cells`}
 					label={t("previewSheetScenarioChangingCells")}

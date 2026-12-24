@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useEffect, useRef, useState, type RefObject } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
 import {
@@ -10,7 +10,7 @@ import {
 	type SheetRefusal,
 	type SheetScenarios
 } from "@filen/office/core/sheet"
-import type { SheetGridState } from "@filen/office/react/sheet"
+import type { SheetGridModel, SheetGridState } from "@filen/office/react/sheet"
 import type { SheetBodyExtension } from "@/features/spreadsheet/components/sheetExtension"
 import type { WhatIfAction } from "@/features/spreadsheet/data/whatIf.logic"
 import {
@@ -26,8 +26,9 @@ import { refusalKey } from "@/features/spreadsheet/lib/sheetMessages.logic"
 import { useRegionalLanguage } from "@/features/office/lib/regionalFormat"
 
 // Data ▸ What-If Analysis in the sheet view (a workbook's): Goal Seek, whose answer is written into the changing cell
-// behind its status (Cancel takes it back), Data Table over the selection, and the Scenario Manager (neither for an
-// OpenDocument spreadsheet, whose scenarios are sheets of their own and which has no data-table formula).
+// behind its status (one history group: Cancel takes it back, OK makes it one undo step), Data Table over the
+// selection, and the Scenario Manager (neither for an OpenDocument spreadsheet, whose scenarios are sheets of their
+// own and which has no data-table formula).
 
 export interface SheetWhatIfOptions {
 	grid: SheetGridState
@@ -44,18 +45,45 @@ type Open =
 			readonly choice: GoalSeekChoice
 			readonly found: boolean
 			readonly result: number
-			readonly written: boolean
 	  }
 	| { readonly type: "dataTable"; readonly range: SheetRange }
 	| { readonly type: "scenarios"; readonly state: SheetScenarios }
 	| { readonly type: "scenario"; readonly state: SheetScenarios; readonly index: number | null; readonly cells: readonly SheetCellAt[] }
+
+// Closes the group a goal seek opened, if one is open: once, whichever way its status ends. `group` resolves to
+// whether "begin" opened it; another's group is left alone.
+async function endGroup(model: SheetGridModel, group: RefObject<Promise<boolean> | null>, action: "commit" | "rollback"): Promise<void> {
+	const begun = group.current
+
+	group.current = null
+
+	try {
+		if (begun !== null && (await begun)) {
+			await model.group(action)
+		}
+	} catch {
+		// The session failed or closed, its history with it.
+	}
+}
 
 export function useSheetWhatIf({ grid, kind, canEdit, text }: SheetWhatIfOptions): SheetBodyExtension {
 	const { t } = useTranslation("preview")
 	const model = grid.model
 	const locale = sheetLocaleOf(useRegionalLanguage())
 	const [open, setOpen] = useState<Open | null>(null)
+	const group = useRef<Promise<boolean> | null>(null)
+	const live = useRef(false)
 	const ods = kind === "ods" || kind === "ots"
+
+	// A group left open would hold undo and redo.
+	useEffect(() => {
+		live.current = true
+
+		return () => {
+			live.current = false
+			void endGroup(model, group, "rollback")
+		}
+	}, [model])
 
 	function refused(refusal: SheetRefusal): void {
 		toast.error(t(refusalKey(refusal, kind)), { id: refusal.reason })
@@ -65,16 +93,48 @@ export function useSheetWhatIf({ grid, kind, canEdit, text }: SheetWhatIfOptions
 		setOpen(null)
 	}
 
-	async function run(command: SheetCommand): Promise<boolean> {
+	// The refusal, already shown; null once the command ran.
+	async function run(command: SheetCommand): Promise<SheetRefusal | null> {
 		void model.intent()
 
 		const result = await model.command(command, false)
 
-		if (!result.ok) {
-			refused(result.refusal)
+		if (result.ok) {
+			return null
 		}
 
-		return result.ok
+		refused(result.refusal)
+
+		return result.refusal
+	}
+
+	// Writes a goal seek's answer in a history group of its own, open until the status closes: whatever joins it
+	// meanwhile (a row fitted to the new value) is kept or taken back with it. Nothing is written outside the group.
+	async function writeSought(command: SheetCommand): Promise<void> {
+		if (model.getSnapshot().readOnly) {
+			refused({ reason: "readOnly" })
+
+			return
+		}
+
+		const begun = model.group("begin").then(result => {
+			if (!result.ok) {
+				refused(result.refusal)
+			}
+
+			return result.ok
+		})
+
+		group.current = begun
+
+		// The view may have gone, and closed the group, while it opened.
+		if (!(await begun) || group.current !== begun) {
+			return
+		}
+
+		if ((await run(command)) !== null) {
+			await endGroup(model, group, "rollback")
+		}
 	}
 
 	async function openScenarios(): Promise<void> {
@@ -90,7 +150,7 @@ export function useSheetWhatIf({ grid, kind, canEdit, text }: SheetWhatIfOptions
 		setOpen({ type: "scenarios", state })
 	}
 
-	// One search at a time: a second submit would write a second value the status' Cancel does not take back.
+	// One search at a time: a second submit would write a second value.
 	async function seek(active: SheetCellAt, choice: GoalSeekChoice): Promise<void> {
 		const sheet = model.getSnapshot().sheet
 
@@ -98,6 +158,10 @@ export function useSheetWhatIf({ grid, kind, canEdit, text }: SheetWhatIfOptions
 		void model.intent()
 
 		const answer = await model.session.query("whatIf.goalSeek", { sheet, ...choice })
+
+		if (!live.current) {
+			return
+		}
 
 		if ("refused" in answer) {
 			refused(answer.refused)
@@ -107,9 +171,9 @@ export function useSheetWhatIf({ grid, kind, canEdit, text }: SheetWhatIfOptions
 		}
 
 		// As Excel's: the value is in the sheet while the status shows.
-		const written = await run({ type: "whatIf.setValue", sheet, at: choice.input, value: answer.input })
+		await writeSought({ type: "whatIf.setValue", sheet, at: choice.input, value: answer.input })
 
-		setOpen({ type: "goalSeekStatus", choice, found: answer.found, result: answer.result, written })
+		setOpen({ type: "goalSeekStatus", choice, found: answer.found, result: answer.result })
 	}
 
 	function start(action: WhatIfAction): void {
@@ -159,8 +223,11 @@ export function useSheetWhatIf({ grid, kind, canEdit, text }: SheetWhatIfOptions
 					onClose={close}
 					onApply={choice => {
 						if (!open.seeking) {
-							// A session that fails mid-search leaves no form held pending.
-							seek(open.active, choice).catch(close)
+							// A session that fails mid-search leaves no form held pending, and no group open.
+							seek(open.active, choice).catch(() => {
+								close()
+								void endGroup(model, group, "rollback")
+							})
 						}
 					}}
 				/>
@@ -174,13 +241,13 @@ export function useSheetWhatIf({ grid, kind, canEdit, text }: SheetWhatIfOptions
 					target={open.choice.target}
 					result={open.result}
 					locale={locale}
-					onKeep={close}
+					onKeep={() => {
+						close()
+						void endGroup(model, group, "commit")
+					}}
 					onRevert={() => {
 						close()
-
-						if (open.written) {
-							void model.undo()
-						}
+						void endGroup(model, group, "rollback")
 					}}
 				/>
 			)
@@ -240,12 +307,20 @@ export function useSheetWhatIf({ grid, kind, canEdit, text }: SheetWhatIfOptions
 					sheet={sheet}
 					initial={open.index === null ? null : (open.state.scenarios[open.index] ?? null)}
 					initialCells={open.cells}
+					otherNames={open.state.scenarios.filter((_, index) => index !== open.index).map(scenario => scenario.name)}
 					values={currentValues}
 					onClose={() => {
 						setOpen({ type: "scenarios", state: open.state })
 					}}
-					onApply={scenario => {
-						void run({ type: "scenario.set", sheet, index: open.index, scenario }).then(() => openScenarios())
+					onApply={async scenario => {
+						const refusal = await run({ type: "scenario.set", sheet, index: open.index, scenario })
+
+						// Refused, the form stays to be corrected, unless its scenario is gone.
+						if (refusal === null || refusal.detail === "scenarioMissing") {
+							await openScenarios()
+						}
+
+						return refusal
 					}}
 				/>
 			)

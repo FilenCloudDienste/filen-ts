@@ -70,6 +70,13 @@ export function cellsText(cells: readonly SheetCellAt[]): string {
 	return cells.map(cell => cellName(cell.row, cell.col)).join(",")
 }
 
+// Whether another scenario has the name typed, as the session compares them.
+export function scenarioNameTaken(name: string, others: readonly string[]): boolean {
+	const typed = name.trim().toLowerCase()
+
+	return others.some(other => other.toLowerCase() === typed)
+}
+
 // A number typed in the user's locale (en-US's form too); null for anything else.
 export function typedNumber(text: string, locale: SheetLocale): number | null {
 	const trimmed = text.trim()
