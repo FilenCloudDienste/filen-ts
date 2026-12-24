@@ -120,7 +120,10 @@ function IncomingShare() {
 	// Bumped whenever a NEW share batch replaces the current one — handleUpload snapshots it to
 	// detect a mid-flight supersede (its closure batch is then no longer the current one).
 	const shareGenerationRef = useRef(0)
-	const isUploadingRef = useRef(false)
+	// The generation of the batch being uploaded: a batch that replaced it can be uploaded meanwhile.
+	const uploadingGenerationRef = useRef<number | null>(null)
+	// Changes as soon as a new share arrives, before its files are resolved and the generation moves on.
+	const latestSharedPayloadsRef = useRef(sharedPayloads)
 	const isOnline = useIsOnline()
 
 	const payloads = resolvedSharedPayloads.filter(
@@ -157,6 +160,18 @@ function IncomingShare() {
 		hasResolvedOnce
 	})
 
+	useEffect(() => {
+		latestSharedPayloadsRef.current = sharedPayloads
+	}, [sharedPayloads])
+
+	useEffect(() => {
+		useIncomingShareStore.getState().setScreenMounted(true)
+
+		return () => {
+			useIncomingShareStore.getState().setScreenMounted(false)
+		}
+	}, [])
+
 	const clear = useCallback(async (paylodsToClear: ResolvedSharePayload[]) => {
 		await run(() => {
 			for (const payload of paylodsToClear) {
@@ -180,7 +195,7 @@ function IncomingShare() {
 			// batch's source files must survive — deleting them here made the later file.copy()
 			// throw and failed the whole upload. handleUpload owns that batch's cleanup (its
 			// per-file defers plus the generation check in its finally).
-			if (!isUploadingRef.current) {
+			if (uploadingGenerationRef.current !== shareGenerationRef.current) {
 				clear(currentPayloadsRef.current)
 			}
 
@@ -202,14 +217,15 @@ function IncomingShare() {
 	}, [navigation, clear])
 
 	const handleUpload = useCallback(async () => {
-		if (isUploadingRef.current) {
+		const batch = payloads
+		const generation = shareGenerationRef.current
+
+		if (uploadingGenerationRef.current === generation) {
 			return
 		}
 
-		isUploadingRef.current = true
+		uploadingGenerationRef.current = generation
 
-		const batch = payloads
-		const generation = shareGenerationRef.current
 		let names: PlannedUploadNames | null = null
 
 		try {
@@ -256,7 +272,8 @@ function IncomingShare() {
 					sourceCounts.set(payload.contentUri, (sourceCounts.get(payload.contentUri) ?? 0) + 1)
 				}
 
-				return await Promise.all(
+				// Settled one by one: a file that can't be read fails alone, and no source goes while a copy still reads it.
+				return await Promise.allSettled(
 					sending.map(async ({ payload, name }) => {
 						const file = new FileSystem.File(payload.contentUri)
 
@@ -275,10 +292,18 @@ function IncomingShare() {
 							tmpFile.delete()
 						}
 
-						if ((sourceCounts.get(payload.contentUri) ?? 0) > 1) {
-							await file.copy(tmpFile)
-						} else {
-							await file.move(tmpFile)
+						try {
+							if ((sourceCounts.get(payload.contentUri) ?? 0) > 1) {
+								await file.copy(tmpFile)
+							} else {
+								await file.move(tmpFile)
+							}
+						} catch (e) {
+							if (tmpFile.exists) {
+								tmpFile.delete()
+							}
+
+							throw e
 						}
 
 						return {
@@ -299,11 +324,29 @@ function IncomingShare() {
 				return
 			}
 
-			const assets = assetsResult.data
+			const assets = assetsResult.data.flatMap(staged => (staged.status === "fulfilled" ? [staged.value] : []))
 
 			clear(batch)
 
-			navigation.getParent()?.goBack()
+			// Closed even when nothing was staged: the sources are gone, so there is nothing left to retry. A share that
+			// arrived meanwhile keeps the screen open for its own batch.
+			if (latestSharedPayloadsRef.current === sharedPayloads) {
+				navigation.getParent()?.goBack()
+			}
+
+			for (const staged of assetsResult.data) {
+				if (staged.status === "rejected") {
+					logger.error("incomingShare", "failed to stage a shared file in tmp dir", {
+						error: staged.reason,
+						payloadCount: sending.length
+					})
+					alerts.error(staged.reason)
+				}
+			}
+
+			if (assets.length === 0) {
+				return
+			}
 
 			// Refused before any transfer row exists, shown like a failed upload; the tmp copies go.
 			const refusal = await uploadQuotaRefusal(assets.map(asset => asset.file.size))
@@ -347,7 +390,10 @@ function IncomingShare() {
 				}
 			}
 		} finally {
-			isUploadingRef.current = false
+			if (uploadingGenerationRef.current === generation) {
+				uploadingGenerationRef.current = null
+			}
+
 			names?.release()
 
 			// A new batch replaced this one mid-flight: nothing references this batch's source
@@ -357,7 +403,7 @@ function IncomingShare() {
 				clear(batch)
 			}
 		}
-	}, [payloads, navigation, clear])
+	}, [payloads, sharedPayloads, navigation, clear])
 
 	useFocusEffect(
 		useCallback(() => {

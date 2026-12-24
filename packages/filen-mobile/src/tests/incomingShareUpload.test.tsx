@@ -9,7 +9,9 @@ const h = vi.hoisted(() => ({
 	upload: null as (() => Promise<void>) | null,
 	goBack: vi.fn(),
 	transfersUpload: vi.fn(async (_params: { name: string; localFileOrDir: { uri: string } }) => ({})),
-	choose: vi.fn(async (): Promise<string | null> => null)
+	choose: vi.fn(async (): Promise<string | null> => null),
+	selectDirectory: vi.fn(async (): Promise<unknown> => ({ tag: "Dir", inner: [{ uuid: "target" }] })),
+	quotaRefusal: vi.fn(async (_sizes: number[]): Promise<string | null> => null)
 }))
 
 vi.mock("@/lib/logger", async () => await import("@/tests/mocks/logger"))
@@ -46,10 +48,8 @@ vi.mock("@/components/ui/settingsHeader", () => ({
 vi.mock("@/components/ui/fullScreenLoadingModal", async () => await import("@/tests/mocks/fullScreenLoadingModal"))
 vi.mock("@/lib/previewType", () => ({ getPreviewType: () => "unknown" }))
 vi.mock("@/features/transfers/transfers", () => ({ default: { upload: h.transfersUpload } }))
-vi.mock("@/features/transfers/quota", () => ({ uploadQuotaRefusal: async () => null }))
-vi.mock("@/features/drive/driveSelectSession", () => ({
-	selectDriveDirectory: async () => ({ tag: "Dir", inner: [{ uuid: "target" }] })
-}))
+vi.mock("@/features/transfers/quota", () => ({ uploadQuotaRefusal: h.quotaRefusal }))
+vi.mock("@/features/drive/driveSelectSession", () => ({ selectDriveDirectory: h.selectDirectory }))
 vi.mock("@/features/drive/queries/useDriveItems.query", () => ({
 	driveItemsQueryReadNormalParent: h.read,
 	driveItemsQueryGet: () => undefined
@@ -61,10 +61,11 @@ vi.mock("@/lib/unlockedForeground", () => ({ unlockedForegroundGate: { isOpen: (
 vi.mock("@/lib/cache", () => ({ default: { rootUuid: "root", uuidToAnyDriveItem: new Map() } }))
 vi.mock("@/lib/sdkUnwrap", () => ({ normalParentUuidOf: () => null }))
 
-import { fs } from "@/tests/mocks/expoFileSystem"
+import { fs, File } from "@/tests/mocks/expoFileSystem"
 import alerts from "@/lib/alerts"
 import { runWithLoading } from "@/components/ui/fullScreenLoadingModal"
 import IncomingShare from "@/features/incomingShare/screens/incomingShare"
+import useIncomingShareStore from "@/features/incomingShare/store/useIncomingShare.store"
 
 function share(names: string[]): string[] {
 	h.payloads = names.map((originalName, index) => ({ contentUri: `file:///shared/${index}/${originalName}`, originalName }))
@@ -84,11 +85,14 @@ async function upload(): Promise<void> {
 	})
 }
 
+const tmpFiles = () => [...fs.keys()].filter(uri => uri.includes("/filen-tmp/"))
+
 const uploadedNames = () => h.transfersUpload.mock.calls.map(([{ name }]) => name)
 
 beforeEach(() => {
 	cleanup()
 	fs.clear()
+	vi.restoreAllMocks()
 	vi.clearAllMocks()
 	h.read.mockReset().mockImplementation(async () => h.held)
 	h.held = [{ type: "file", data: { uuid: "x", decryptedMeta: { name: "A.txt" } } }]
@@ -205,5 +209,141 @@ describe("IncomingShare upload names", () => {
 		expect(h.transfersUpload).not.toHaveBeenCalled()
 		expect(uris.every(uri => fs.has(uri))).toBe(true)
 		expect(h.goBack).not.toHaveBeenCalled()
+	})
+})
+
+describe("IncomingShare staging", () => {
+	it("uploads the files that could be staged and reports the one that could not", async () => {
+		const uris = share(["b.txt", "gone.txt", "c.txt"])
+
+		fs.delete(uris[1] ?? "")
+
+		await upload()
+
+		expect(uploadedNames()).toEqual(["b.txt", "c.txt"])
+		expect(alerts.error).toHaveBeenCalledTimes(1)
+		expect(h.goBack).toHaveBeenCalledTimes(1)
+		expect(uris.some(uri => fs.has(uri))).toBe(false)
+		expect(tmpFiles()).toEqual([])
+	})
+
+	it("closes the screen without an upload when nothing could be staged, and frees the names", async () => {
+		const uris = share(["b.txt", "c.txt"])
+
+		uris.forEach(uri => fs.delete(uri))
+
+		await upload()
+
+		expect(h.quotaRefusal).not.toHaveBeenCalled()
+		expect(h.transfersUpload).not.toHaveBeenCalled()
+		expect(alerts.error).toHaveBeenCalledTimes(2)
+		expect(h.goBack).toHaveBeenCalledTimes(1)
+		expect(tmpFiles()).toEqual([])
+
+		cleanup()
+		share(["b.txt"])
+		await upload()
+
+		expect(h.choose).not.toHaveBeenCalled()
+		expect(uploadedNames()).toEqual(["b.txt"])
+	})
+
+	it("deletes what a move that failed partway left in tmp", async () => {
+		const [bad] = share(["bad.txt", "b.txt"])
+		const move = File.prototype.move
+
+		vi.spyOn(File.prototype, "move").mockImplementation(async function (this: File, destination, options) {
+			if (this.uri !== bad) {
+				return await move.call(this, destination, options)
+			}
+
+			fs.set(destination.uri, new Uint8Array([1]))
+
+			throw new Error("No space left on device")
+		})
+
+		await upload()
+
+		expect(uploadedNames()).toEqual(["b.txt"])
+		expect(tmpFiles()).toEqual([])
+	})
+
+	it("keeps a source that several payloads share until every copy has settled", async () => {
+		const uri = "file:///shared/same.txt"
+
+		h.payloads = ["b.txt", "c.txt", "d.txt"].map(originalName => ({ contentUri: uri, originalName }))
+		fs.set(uri, new Uint8Array([1]))
+
+		const copy = File.prototype.copy
+		let copies = 0
+
+		vi.spyOn(File.prototype, "copy").mockImplementation(async function (this: File, destination, options) {
+			copies += 1
+
+			if (copies === 1) {
+				throw new Error("No space left on device")
+			}
+
+			await new Promise(resolve => setTimeout(resolve, 5))
+			await copy.call(this, destination, options)
+		})
+
+		await upload()
+
+		expect(uploadedNames()).toEqual(["c.txt", "d.txt"])
+		expect(fs.has(uri)).toBe(false)
+		expect(tmpFiles()).toEqual([])
+	})
+})
+
+describe("IncomingShare second share", () => {
+	it("stays open for a share that arrived while the picker was open, which can be saved while the first uploads", async () => {
+		let pick = (): void => {}
+		let settle = (): void => {}
+
+		h.selectDirectory.mockImplementationOnce(
+			() => new Promise(resolve => (pick = () => resolve({ tag: "Dir", inner: [{ uuid: "target" }] })))
+		)
+		h.transfersUpload.mockImplementationOnce(() => new Promise(resolve => (settle = () => resolve({}))))
+		share(["b.txt"])
+
+		const { rerender } = render(<IncomingShare />)
+		const first = h.upload?.()
+
+		await vi.waitFor(() => expect(h.selectDirectory).toHaveBeenCalledTimes(1))
+
+		const second = "file:///shared/second/c.txt"
+
+		h.payloads = [{ contentUri: second, originalName: "c.txt" }]
+		fs.set(second, new Uint8Array([1]))
+		rerender(<IncomingShare />)
+		pick()
+
+		await vi.waitFor(() => expect(uploadedNames()).toEqual(["b.txt"]))
+
+		expect(h.goBack).not.toHaveBeenCalled()
+		expect(fs.has(second)).toBe(true)
+
+		await act(async () => {
+			await h.upload?.()
+		})
+
+		expect(uploadedNames()).toEqual(["b.txt", "c.txt"])
+		expect(h.goBack).toHaveBeenCalledTimes(1)
+
+		settle()
+		await act(async () => await first)
+
+		expect(tmpFiles()).toEqual([])
+	})
+
+	it("tells the handler for as long as it is mounted", () => {
+		const { unmount } = render(<IncomingShare />)
+
+		expect(useIncomingShareStore.getState().screenMounted).toBe(true)
+
+		unmount()
+
+		expect(useIncomingShareStore.getState().screenMounted).toBe(false)
 	})
 })

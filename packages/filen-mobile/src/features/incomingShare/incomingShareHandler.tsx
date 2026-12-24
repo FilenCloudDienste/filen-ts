@@ -29,7 +29,15 @@ const IncomingShareHandler = () => {
 			return
 		}
 
-		if (pathname.startsWith("/incomingShare") || navigationId?.startsWith("/incomingShare")) {
+		// An existing share screen, also one under its directory picker, takes the new batch from the hook itself. Left
+		// set, the flag would push a second screen once the pathname changes.
+		if (
+			pathname.startsWith("/incomingShare") ||
+			navigationId?.startsWith("/incomingShare") ||
+			useIncomingShareStore.getState().screenMounted
+		) {
+			useIncomingShareStore.getState().setProcess(false)
+
 			return
 		}
 
