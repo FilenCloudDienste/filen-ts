@@ -1,4 +1,5 @@
 import { appendAll } from "../../arrays"
+import { anchorAxis } from "../../docx/model/drawings"
 import { MAX_TABLE_COLUMNS } from "../../docx/props/parse"
 import { parseFraction } from "../../drawingml/reader"
 import { symbolTable, symbolToUnicode } from "../../fonts/symbols"
@@ -1665,7 +1666,7 @@ export class Lowering {
 		const embed = blip < 0 ? undefined : (document.attribute(blip, "r:embed") ?? document.attribute(blip, "r:link"))
 		const relationship = embed === undefined ? undefined : this.links.relationship(embed)
 		const boxes = this.descendants(holder, "txbxContent")
-		const keep = ["extent", "docPr", "positionH", "positionV", "simplePos", "effectExtent"]
+		const keep = ["extent", "docPr", "simplePos", "effectExtent"]
 		const wraps = ["wrapNone", "wrapSquare", "wrapTight", "wrapThrough", "wrapTopAndBottom"]
 		let inner = ""
 
@@ -1673,6 +1674,12 @@ export class Lowering {
 			const local = document.localName(child)
 
 			if (keep.includes(local) || wraps.includes(local)) inner += this.clean(child)
+		}
+
+		for (const axis of ["positionH", "positionV"] as const) {
+			const { position } = anchorAxis(document, holder, axis)
+
+			if (position >= 0) inner += this.clean(position)
 		}
 
 		const attributes = this.attributes(holder, [

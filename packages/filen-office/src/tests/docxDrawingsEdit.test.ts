@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs"
 import type { Node } from "prosemirror-model"
 import { NodeSelection, TextSelection, type EditorState } from "prosemirror-state"
 import { describe, expect, it } from "vitest"
@@ -382,6 +383,37 @@ describe("docx drawing commands", () => {
 		})
 	}
 
+	it("saves a drawing of a relative size resized and set inline, in either order", async () => {
+		const sizes = (local: "H" | "V", child: string): string =>
+			`<wp14:sizeRel${local} relativeFrom="margin"><wp14:${child}>40000</wp14:${child}></wp14:sizeRel${local}>`
+
+		for (const relative of [sizes("H", "pctWidth") + sizes("V", "pctHeight"), sizes("V", "pctHeight")]) {
+			const source = docx(
+				`<w:p>${anchoredShape(1905000, 952500).replace("</wp:anchor>", `${relative}</wp:anchor>`)}</w:p>` + p("After")
+			)
+			const resize: DocxEditorCommand = { type: "drawing.resize", cx: 3810000, cy: 1905000 }
+			const inline: DocxEditorCommand = { type: "drawing.wrap", mode: "inline" }
+
+			for (const commands of [
+				[resize, inline],
+				[inline, resize]
+			]) {
+				const { editor, pkg, context } = await pagedEditor(source)
+
+				for (const command of commands) {
+					select(editor)
+					expect(await run(editor, command)).toBe(true)
+				}
+
+				const after = await saved(editor, pkg, context)
+
+				expect(after.drawings[0]).toMatchObject({ placement: "inline", width: 3810000, height: 1905000 })
+				expect(await partText(after.bytes, "word/document.xml")).not.toContain("wp14:sizeRel")
+				await sameLayout(editor, after.bytes)
+			}
+		}
+	})
+
 	it("sets and clears alt text on wp:docPr and the picture", async () => {
 		const { editor, pkg, context } = await pagedEditor(INLINE)
 
@@ -528,6 +560,39 @@ describe("docx drawing commands", () => {
 		await sameLayout(editor, after.bytes)
 	})
 
+	it("keeps an aligned drawing's VML copy aligned when only its wrapping changes, and moves it once moved", async () => {
+		const aligned = docx(
+			`<w:p>${anchoredShape(1905000, 952500)
+				.replace(
+					'<wp:positionH relativeFrom="column"><wp:posOffset>12700</wp:posOffset>',
+					'<wp:positionH relativeFrom="margin"><wp:align>center</wp:align>'
+				)
+				.replace(
+					"margin-left:1pt;margin-top:2pt;width:150pt;height:75pt;z-index:251659264;mso-position-horizontal-relative:text",
+					"margin-left:0;margin-top:2pt;width:150pt;height:75pt;z-index:251659264;mso-position-horizontal:center;mso-position-horizontal-relative:margin"
+				)}</w:p>` + p("After")
+		)
+		const { editor, pkg, context } = await pagedEditor(aligned)
+
+		select(editor)
+		expect(await run(editor, { type: "drawing.wrap", mode: "behind" })).toBe(true)
+
+		const wrapped = (await partText((await saved(editor, pkg, context)).bytes, "word/document.xml")) ?? ""
+
+		expect(wrapped).toContain('<wp:positionH relativeFrom="margin"><wp:align>center</wp:align></wp:positionH>')
+		expect(wrapped).toContain(
+			'style="position:absolute;margin-left:0;margin-top:2pt;width:150pt;height:75pt;z-index:-251658240;mso-position-horizontal:center;mso-position-horizontal-relative:margin;mso-position-vertical-relative:text"'
+		)
+
+		select(editor)
+		expect(await run(editor, { type: "drawing.position", x: 63500, y: 127000 })).toBe(true)
+
+		const moved = (await partText((await saved(editor, pkg, context)).bytes, "word/document.xml")) ?? ""
+
+		expect(moved).toContain("margin-left:5pt;margin-top:10pt")
+		expect(moved).toContain("mso-position-horizontal:absolute")
+	})
+
 	it("deletes the selected drawing, and with it the part only it used; undone, all of it is written again", async () => {
 		// The picture's part with its own Override: Word writes neither once nothing uses the part.
 		const { editor, pkg, context } = await pagedEditor(
@@ -616,6 +681,105 @@ describe("docx drawing commands", () => {
 		expect(await partText(withoutHeader, "word/document.xml")).toContain('r:embed="rIdImg"')
 		expect(await partText(withoutHeader, "word/header1.xml")).not.toContain("rIdLogo")
 		header.editor.dispose()
+	})
+})
+
+// A position in percent as Word writes one: an mc:AlternateContent child of the anchor per axis, its fallback holding the
+// offset Word worked out.
+function percentPosition(axis: "H" | "V", percent: number, offset: number): string {
+	return (
+		`<mc:AlternateContent><mc:Choice Requires="wp14"><wp:position${axis} relativeFrom="page"><wp14:pctPos${axis}Offset>${percent}</wp14:pctPos${axis}Offset></wp:position${axis}></mc:Choice>` +
+		`<mc:Fallback><wp:position${axis} relativeFrom="page"><wp:posOffset>${offset}</wp:posOffset></wp:position${axis}></mc:Fallback></mc:AlternateContent>`
+	)
+}
+
+const POSITION_H = '<wp:positionH relativeFrom="column"><wp:posOffset>12700</wp:posOffset></wp:positionH>'
+const POSITION_V = '<wp:positionV relativeFrom="paragraph"><wp:posOffset>25400</wp:posOffset></wp:positionV>'
+
+describe("docx drawings placed by a percentage of the page", () => {
+	it("reads them where Word's fallback offsets put them and moves them without a second position", async () => {
+		const bytes = new Uint8Array(readFileSync(new URL("./fixtures/docx-corpus/oxpt__HC031-Complicated-Document.docx", import.meta.url)))
+		const { editor, pkg, context } = await pagedEditor(bytes)
+		// The drawing before them is aligned.
+		const placed = [1, 2].map(index => {
+			select(editor, index)
+
+			return editor.snapshot().context.drawing
+		})
+
+		expect(placed).toMatchObject([
+			{ x: 3536315, y: 6939915, relH: "page", relV: "page" },
+			{ x: 3536315, y: 3520440, relH: "page", relV: "page" }
+		])
+		expect(context.model.drawings.find(drawing => drawing?.anchor?.vertical?.offset === 6939915)?.anchor).toMatchObject({
+			horizontal: { percentOffset: 45500 },
+			vertical: { percentOffset: 69000 }
+		})
+
+		select(editor, 1)
+		expect(await run(editor, { type: "drawing.position", x: 914400, y: 1828800 })).toBe(true)
+
+		const after = await saved(editor, pkg, context)
+		const xml = (await partText(after.bytes, "word/document.xml")) ?? ""
+		const [, first, second] = [...xml.matchAll(/<wp:anchor [\s\S]*?<wp:extent/g)].map(match => match[0])
+
+		expect(first).toContain(
+			'<wp:positionH relativeFrom="page"><wp:posOffset>914400</wp:posOffset></wp:positionH><wp:positionV relativeFrom="page"><wp:posOffset>1828800</wp:posOffset></wp:positionV>'
+		)
+		expect(first).not.toContain("mc:AlternateContent")
+		expect(second?.match(/<mc:AlternateContent>/g)).toHaveLength(2)
+	})
+
+	it("moves one with an axis placed by an offset, its VML copy out of its percentages too", async () => {
+		const source = docx(
+			`<w:p>${anchoredShape(1905000, 952500)
+				.replace(POSITION_H, percentPosition("H", 50000, 3886200))
+				.replace("z-index:251659264;", "z-index:251659264;mso-left-percent:500;mso-top-percent:500;")}</w:p>` + p("After")
+		)
+		const { editor, pkg, context } = await pagedEditor(source)
+
+		select(editor)
+		expect(editor.snapshot().context.drawing).toMatchObject({ x: 3886200, y: 25400, relH: "page", relV: "paragraph" })
+		// Another change leaves the percentage.
+		expect(await run(editor, { type: "drawing.altText", text: "Box" })).toBe(true)
+
+		const described = (await partText((await saved(editor, pkg, context)).bytes, "word/document.xml")) ?? ""
+
+		expect(described).toContain(percentPosition("H", 50000, 3886200))
+		expect(described).toContain("mso-left-percent:500")
+
+		select(editor)
+		expect(await run(editor, { type: "drawing.position", x: 63500, y: 127000 })).toBe(true)
+
+		const after = await saved(editor, pkg, context)
+		const xml = (await partText(after.bytes, "word/document.xml")) ?? ""
+
+		expect(xml).toContain(
+			'<wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="page"><wp:posOffset>63500</wp:posOffset></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>127000</wp:posOffset></wp:positionV><wp:extent'
+		)
+		expect(xml).not.toMatch(/mso-(left|top)-percent/)
+		await sameLayout(editor, after.bytes)
+	})
+
+	it("takes a position written beside a percentage as the drawing's, and drops the percentage when it moves", async () => {
+		const both = docx(
+			`<w:p>${anchoredShape(1905000, 952500).replace(
+				POSITION_H + POSITION_V,
+				percentPosition("H", 50000, 3886200) + percentPosition("V", 50000, 5029200) + POSITION_H + POSITION_V
+			)}</w:p>` + p("After")
+		)
+		const { editor, pkg, context } = await pagedEditor(both)
+
+		select(editor)
+		expect(editor.snapshot().context.drawing).toMatchObject({ x: 12700, y: 25400, relH: "column", relV: "paragraph" })
+		expect(await run(editor, { type: "drawing.position", x: 63500, y: 127000 })).toBe(true)
+
+		const after = await saved(editor, pkg, context)
+		const xml = (await partText(after.bytes, "word/document.xml")) ?? ""
+
+		expect(xml.match(/<wp:position[HV]/g)).toHaveLength(2)
+		expect(xml).not.toContain("pctPos")
+		await sameLayout(editor, after.bytes)
 	})
 })
 
@@ -1143,6 +1307,25 @@ describe("docx picture crop", () => {
 		expect(xml).toContain('<a:blip r:embed="rIdImg"/><a:srcRect/><a:stretch>')
 		expect(after.drawings[0]).toMatchObject({ width: 2552750, height: 1695554 })
 		await sameLayout(editor, after.bytes)
+	})
+
+	it("crops a picture Change Picture swapped, whatever crop its source had", async () => {
+		for (const rect of ["", '<a:srcRect l="25000" r="25000"/>', '<a:srcRect t="10000"/>']) {
+			const { editor, pkg, context } = await pagedEditor(docx(`<w:p>${croppedPicture(1905000, 952500, rect)}</w:p>` + p("After")))
+
+			select(editor)
+			expect(await run(editor, { type: "image.insert", media: editor.addMedia(png(100, 100)) as number })).toBe(true)
+			select(editor)
+			expect(await run(editor, { type: "drawing.crop", left: 25000, top: 0, right: 25000, bottom: 0 })).toBe(true)
+
+			const after = await saved(editor, pkg, context)
+			const xml = (await partText(after.bytes, "word/document.xml")) ?? ""
+
+			expect(xml).toMatch(/<a:blip r:embed="rId\d+"\/><a:srcRect l="25000" r="25000"\/><a:stretch>/)
+			expect(xml.match(/<a:srcRect/g)).toHaveLength(1)
+			expect(after.drawings[0]).toMatchObject({ width: 476250, height: 952500 })
+			await sameLayout(editor, after.bytes)
+		}
 	})
 
 	it("pads with a negative crop, crops new pictures and keeps the VML copy in line", async () => {

@@ -145,6 +145,25 @@ describe("DOCX → ODT shapes, groups, charts and SmartArt", () => {
 		expect(lossy).toEqual([])
 	})
 
+	it("places a shape Word positions by a percentage where its fallback offsets put it", async () => {
+		const percent = (axis: "H" | "V", offset: number): string =>
+			`<mc:AlternateContent><mc:Choice Requires="wp14"><wp:position${axis} relativeFrom="page"><wp14:pctPos${axis}Offset>45500</wp14:pctPos${axis}Offset></wp:position${axis}></mc:Choice>` +
+			`<mc:Fallback><wp:position${axis} relativeFrom="page"><wp:posOffset>${String(offset)}</wp:posOffset></wp:position${axis}></mc:Fallback></mc:AlternateContent>`
+		const shape = wsp(box(0, 0, 1_800_000, 900_000), '<a:prstGeom prst="ellipse"><a:avLst/></a:prstGeom>', "")
+		const { content, lossy } = await converted(
+			`<w:p>${anchored(SHAPE_URI, shape, 1_800_000, 900_000).replace(
+				/<wp:positionH .*<\/wp:positionV>/u,
+				percent("H", 3_600_000) + percent("V", 720_000)
+			)}</w:p>`
+		)
+		const drawn = /<draw:custom-shape draw:style-name="([^"]+)"([^>]*)>/u.exec(content)
+
+		expect(drawn?.[2]).toContain('svg:x="10cm" svg:y="2cm"')
+		expect(style(content, drawn?.[1] ?? "")).toContain('style:horizontal-rel="page"')
+		expect(style(content, drawn?.[1] ?? "")).toContain('style:vertical-rel="page"')
+		expect(lossy).toEqual([])
+	})
+
 	it("draws a group's members in its child space, a connector's arrow as a marker", async () => {
 		const group =
 			'<wpg:wgp><wpg:cNvGrpSpPr/><wpg:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1800000" cy="900000"/><a:chOff x="0" y="0"/><a:chExt cx="3600000" cy="1800000"/></a:xfrm></wpg:grpSpPr>' +

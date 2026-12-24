@@ -15,6 +15,8 @@ const nodes = docxSchema.nodes
 
 function docx(body: string): Uint8Array {
 	return buildDocx({
+		relationships: [{ id: "rIdImg", type: "image", target: "media/a.png" }],
+		parts: [{ name: "word/media/a.png", data: png(200, 100) }],
 		document:
 			`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document ${NAMESPACES}><w:body>${body}` +
 			'<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr></w:body></w:document>'
@@ -42,6 +44,35 @@ function textBox(id: number, x: number, text: string): string {
 		"<wps:bodyPr/>",
 		`<wps:txbx><w:txbxContent><w:p><w:r><w:t>${text}</w:t></w:r></w:p></w:txbxContent></wps:txbx><wps:bodyPr/>`
 	)
+}
+
+// A floating picture `x` EMUs from its column, its pic:cNvPr's attributes `own` and its wp:docPr's `docPr`.
+function picture(id: number, x: number, docPr = "", own = ""): string {
+	return shape(id, x)
+		.replace(`name="Rectangle ${String(id)}"/>`, `name="Photo ${String(id)}"${docPr}/>`)
+		.replace(
+			/<a:graphic>.*<\/a:graphic>/,
+			'<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr>' +
+				`<pic:cNvPr id="0" name="a.png"${own}/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="rIdImg"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>` +
+				'<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="914400" cy="457200"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic>'
+		)
+}
+
+// A PNG header of a width x height picture.
+function png(width: number, height: number): Uint8Array {
+	const u32 = (value: number): number[] => [(value >>> 24) & 255, (value >>> 16) & 255, (value >>> 8) & 255, value & 255]
+	const chunk = (type: string, data: readonly number[]): number[] => [
+		...u32(data.length),
+		...[...type].map(c => c.charCodeAt(0)),
+		...data,
+		...u32(0)
+	]
+
+	return new Uint8Array([
+		...[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a],
+		...chunk("IHDR", [...u32(width), ...u32(height), 8, 6, 0, 0, 0]),
+		...chunk("IEND", [])
+	])
 }
 
 async function run(editor: PagedEditor, command: DocxEditorCommand): Promise<boolean> {
@@ -74,6 +105,31 @@ function drawingPositions(doc: Node): number[] {
 	})
 
 	return out
+}
+
+function selectDrawing(editor: PagedEditor, index: number): void {
+	const doc = editor.session.state.doc
+
+	editor.dispatch(editor.session.state.tr.setSelection(NodeSelection.create(doc, drawingPositions(doc)[index] ?? -1)))
+}
+
+async function describeDrawing(editor: PagedEditor, index: number, text: string): Promise<void> {
+	selectDrawing(editor, index)
+	expect(await run(editor, { type: "drawing.altText", text })).toBe(true)
+}
+
+// The alt text and title of each drawing as the file reads, in document order, after taking its group apart.
+async function ungroupedNames(bytes: Uint8Array): Promise<(readonly [string, string])[]> {
+	const opened = await pagedEditor(bytes)
+
+	selectDrawing(opened.editor, 0)
+	expect(await run(opened.editor, { type: "drawing.ungroup" })).toBe(true)
+
+	const { xml } = await saved(opened.editor, opened)
+
+	return [...xml.matchAll(/<wp:docPr ([^>]*)>/g)].map(
+		([, attributes = ""]) => [/ descr="([^"]*)"/.exec(attributes)?.[1] ?? "", / title="([^"]*)"/.exec(attributes)?.[1] ?? ""] as const
+	)
 }
 
 function selectAll(editor: PagedEditor): void {
@@ -191,6 +247,208 @@ describe("docx grouping drawings", () => {
 		const ungrouped = await saved(editor, opened)
 
 		expect(ungrouped.drawings.map(drawing => drawing.width)).toEqual([457200, 457200])
+	})
+
+	it("keeps the alternative texts and titles of the drawings it groups on their own elements", async () => {
+		const described = shape(1, 0).replace('name="Rectangle 1"/>', 'name="Rectangle 1" descr="From &amp; file" title="First"/>')
+		const opened = await pagedEditor(
+			docx(
+				`<w:p>${described}${shape(2, 1828800)}${picture(3, 3657600, ' descr="Old"', ' descr="Old"')}${picture(4, 0, ' descr="On the frame"')}` +
+					`${picture(5, 914400, "", ' descr="On the picture"')}${shape(6, 0)}<w:r><w:t>Text</w:t></w:r></w:p>`
+			)
+		)
+		const { editor } = opened
+
+		await describeDrawing(editor, 1, "Typed")
+		await describeDrawing(editor, 2, "Typed anew")
+		editor.dispatch(editor.session.state.tr.setSelection(TextSelection.atEnd(editor.session.state.doc)))
+		expect(await run(editor, { type: "shape.insert", preset: "ellipse" })).toBe(true)
+		await describeDrawing(editor, 6, "A new one")
+		selectAll(editor)
+		expect(await run(editor, { type: "drawing.group" })).toBe(true)
+
+		const after = await saved(editor, opened)
+		const shapes = after.xml.match(/<wps:wsp[ >].*?<wps:cNvSpPr/g) ?? []
+
+		expect(after.drawings).toHaveLength(1)
+		expect(shapes[0]).toMatch(/><wps:cNvPr id="\d+" name="Rectangle 1" descr="From &amp; file" title="First"\/><wps:cNvSpPr$/)
+		expect(shapes[1]).toMatch(/><wps:cNvPr id="\d+" name="Rectangle 2" descr="Typed"\/><wps:cNvSpPr$/)
+		// One without a text gets no element for it.
+		expect(shapes[2]).not.toContain("cNvPr ")
+		expect(shapes[3]).toMatch(/name="Shape \d+" descr="A new one"\/>/)
+		expect(after.xml.match(/<pic:cNvPr [^>]*>/g)).toEqual([
+			'<pic:cNvPr id="0" name="a.png" descr="Typed anew"/>',
+			'<pic:cNvPr id="0" name="a.png" descr="On the frame"/>',
+			'<pic:cNvPr id="0" name="a.png" descr="On the picture"/>'
+		])
+
+		const ids = [...after.xml.matchAll(/<(?:wp:docPr|wps:cNvPr) id="(\d+)"/g)].map(match => match[1])
+
+		expect(new Set(ids).size).toBe(ids.length)
+		// Saved again, the same bytes.
+		expect((await saved(editor, opened)).xml).toBe(after.xml)
+		expect(await ungroupedNames(after.bytes)).toEqual([
+			["From &amp; file", "First"],
+			["Typed", ""],
+			["Typed anew", ""],
+			["On the frame", ""],
+			["On the picture", ""],
+			["", ""],
+			["A new one", ""]
+		])
+		await settleAll(editor)
+		expect(pageDigest(editor.layout)).toEqual(await savedDigest(after.bytes))
+	})
+
+	it("clears a text taken off a drawing and the decorative flag of one described anew", async () => {
+		const decorative =
+			'<a:extLst><a:ext uri="{C183D7F6-B498-43B3-948B-1728B52AA6E4}"><adec:decorative xmlns:adec="http://schemas.microsoft.com/office/drawing/2017/decorative" val="1"/></a:ext></a:extLst>'
+		const opened = await pagedEditor(
+			docx(
+				`<w:p>${picture(1, 0, ' descr="Old"', ' descr="Old"')}` +
+					`${picture(2, 1828800).replace('name="a.png"/>', `name="a.png">${decorative}</pic:cNvPr>`)}<w:r><w:t>Text</w:t></w:r></w:p>`
+			)
+		)
+		const { editor } = opened
+
+		await describeDrawing(editor, 0, "")
+		await describeDrawing(editor, 1, "A photo")
+		selectAll(editor)
+		expect(await run(editor, { type: "drawing.group" })).toBe(true)
+
+		const { xml } = await saved(editor, opened)
+
+		expect(xml.match(/<pic:cNvPr [^>]*>/g)).toEqual([
+			'<pic:cNvPr id="0" name="a.png"/>',
+			'<pic:cNvPr id="0" name="a.png" descr="A photo">'
+		])
+		expect(xml).toMatch(/<adec:decorative [^>]*val="0"\/>/)
+	})
+
+	it("keeps a drawing taken out of its group described as it was last, also grouped again", async () => {
+		const decorative =
+			'<a:extLst><a:ext uri="{C183D7F6-B498-43B3-948B-1728B52AA6E4}"><adec:decorative xmlns:adec="http://schemas.microsoft.com/office/drawing/2017/decorative" val="1"/></a:ext></a:extLst>'
+		const source = docx(
+			`<w:p>${shape(1, 0)}${shape(2, 1828800)}${picture(3, 3657600)}` +
+				`${picture(4, 0).replace('name="a.png"/>', `name="a.png">${decorative}</pic:cNvPr>`)}<w:r><w:t>Text</w:t></w:r></w:p>`
+		)
+		const descriptions = (xml: string, element: string): string[] =>
+			[...xml.matchAll(new RegExp(`<${element} ([^>]*)>`, "g"))].map(
+				([, attributes = ""]) => / descr="([^"]*)"/.exec(attributes)?.[1] ?? ""
+			)
+
+		// The texts changed in the session that takes the group apart, then in one after it.
+		for (const reopen of [false, true]) {
+			let opened = await pagedEditor(source)
+
+			await describeDrawing(opened.editor, 0, "First")
+			await describeDrawing(opened.editor, 1, "Second")
+			await describeDrawing(opened.editor, 2, "Third")
+			selectAll(opened.editor)
+			expect(await run(opened.editor, { type: "drawing.group" })).toBe(true)
+			opened = await pagedEditor((await saved(opened.editor, opened)).bytes)
+			selectDrawing(opened.editor, 0)
+			expect(await run(opened.editor, { type: "drawing.ungroup" })).toBe(true)
+
+			if (reopen) opened = await pagedEditor((await saved(opened.editor, opened)).bytes)
+
+			await describeDrawing(opened.editor, 0, "")
+			await describeDrawing(opened.editor, 1, "Second anew")
+			await describeDrawing(opened.editor, 2, "")
+			await describeDrawing(opened.editor, 3, "Fourth")
+
+			const apart = await saved(opened.editor, opened)
+
+			expect(descriptions(apart.xml, "wp:docPr")).toEqual(["", "Second anew", "", "Fourth"])
+			expect(descriptions(apart.xml, "wps:cNvPr")).toEqual(["", "Second anew"])
+			expect(descriptions(apart.xml, "pic:cNvPr")).toEqual(["", "Fourth"])
+			expect(apart.xml).not.toMatch(/<adec:decorative [^>]*val="1"/)
+
+			opened = await pagedEditor(apart.bytes)
+			selectAll(opened.editor)
+			expect(await run(opened.editor, { type: "drawing.group" })).toBe(true)
+
+			const { xml } = await saved(opened.editor, opened)
+
+			expect(descriptions(xml, "wps:cNvPr")).toEqual(["", "Second anew"])
+			expect(descriptions(xml, "pic:cNvPr")).toEqual(["", "Fourth"])
+		}
+	})
+
+	it("keeps a group taken out of its group described as it was last", async () => {
+		let opened = await pagedEditor(docx(`<w:p>${shape(1, 0)}${shape(2, 1828800)}${shape(3, 0)}<w:r><w:t>Text</w:t></w:r></w:p>`))
+		const groupIndex = (editor: PagedEditor): number =>
+			drawingPositions(editor.session.state.doc).findIndex((_, index) => {
+				selectDrawing(editor, index)
+
+				return editor.snapshot().context.drawing?.kind === "group"
+			})
+		const doc = opened.editor.session.state.doc
+		const pair = drawingsSelection(doc, drawingPositions(doc).slice(0, 2))
+
+		if (pair === undefined) throw new Error("no drawings")
+
+		opened.editor.dispatch(opened.editor.session.state.tr.setSelection(pair))
+		expect(await run(opened.editor, { type: "drawing.group" })).toBe(true)
+		await describeDrawing(opened.editor, groupIndex(opened.editor), "The pair")
+		selectAll(opened.editor)
+		expect(await run(opened.editor, { type: "drawing.group" })).toBe(true)
+		opened = await pagedEditor((await saved(opened.editor, opened)).bytes)
+		selectDrawing(opened.editor, 0)
+		expect(await run(opened.editor, { type: "drawing.ungroup" })).toBe(true)
+		opened = await pagedEditor((await saved(opened.editor, opened)).bytes)
+		await describeDrawing(opened.editor, groupIndex(opened.editor), "")
+		expect((await saved(opened.editor, opened)).xml).not.toContain("descr=")
+	})
+
+	it("keeps the texts of a group put into a group, never on a member of it", async () => {
+		const opened = await pagedEditor(docx(`<w:p>${picture(1, 0)}${shape(2, 1828800)}${shape(3, 0)}<w:r><w:t>Text</w:t></w:r></w:p>`))
+		const { editor } = opened
+		const positions = drawingPositions(editor.session.state.doc)
+		const pair = drawingsSelection(editor.session.state.doc, positions.slice(0, 2))
+
+		if (pair === undefined) throw new Error("no drawings")
+
+		editor.dispatch(editor.session.state.tr.setSelection(pair))
+		expect(await run(editor, { type: "drawing.group" })).toBe(true)
+
+		const grouped = await saved(editor, opened)
+		const nested = /<wpg:grpSp[^>]*><wpg:cNvPr id="\d+" name="[^"]*" descr="The pair"\/><wpg:cNvGrpSpPr/
+		const outer = async (source: Awaited<ReturnType<typeof pagedEditor>>): Promise<string> => {
+			const doc = source.editor.session.state.doc
+			const kinds = drawingPositions(doc).map(pos => {
+				source.editor.dispatch(source.editor.session.state.tr.setSelection(NodeSelection.create(doc, pos)))
+
+				return source.editor.snapshot().context.drawing?.kind
+			})
+
+			await describeDrawing(source.editor, kinds.indexOf("group"), "The pair")
+			expect((await saved(source.editor, source)).xml).toContain('<pic:cNvPr id="0" name="a.png"/>')
+			selectAll(source.editor)
+			expect(await run(source.editor, { type: "drawing.group" })).toBe(true)
+
+			return (await saved(source.editor, source)).xml
+		}
+
+		// A group made in the session, then one the file has.
+		for (const xml of [await outer(opened), await outer(await pagedEditor(grouped.bytes))]) {
+			expect(xml).toMatch(nested)
+			expect(xml).toContain('<pic:cNvPr id="0" name="a.png"/>')
+			expect(xml.match(/descr=/g)).toHaveLength(1)
+		}
+	})
+
+	it("keeps the crop of a swapped picture it groups", async () => {
+		const opened = await pagedEditor(docx(`<w:p>${picture(1, 0)}${shape(2, 1828800)}<w:r><w:t>Text</w:t></w:r></w:p>`))
+		const { editor } = opened
+
+		selectDrawing(editor, 0)
+		expect(await run(editor, { type: "image.insert", media: editor.addMedia(png(100, 100)) as number })).toBe(true)
+		selectDrawing(editor, 0)
+		expect(await run(editor, { type: "drawing.crop", left: 25000, top: 0, right: 25000, bottom: 0 })).toBe(true)
+		selectAll(editor)
+		expect(await run(editor, { type: "drawing.group" })).toBe(true)
+		expect((await saved(editor, opened)).xml).toMatch(/<a:blip r:embed="rId\d+"\/><a:srcRect l="25000" r="25000"\/><a:stretch>/)
 	})
 
 	it("refuses inline drawings, a single drawing, and deletes all of the drawings selected", async () => {

@@ -1,4 +1,4 @@
-import { NodeKind } from "../../xml/index"
+import { NodeKind, type XmlDocument } from "../../xml/index"
 import { GRAPHIC_URIS, Ns, type GraphicKind } from "./namespaces"
 import { afterSubtree, parseInteger, type PartReader } from "./reader"
 
@@ -112,13 +112,64 @@ function textValue(reader: PartReader, node: number): string | undefined {
 	return node < 0 ? undefined : reader.text(node).trim()
 }
 
-function position(reader: PartReader, node: number, percentName: string): AnchorPosition | undefined {
-	if (node < 0) return undefined
+// Where a wp:anchor states its position along one axis (nodes of its document; -1 when absent).
+export interface AnchorAxis {
+	// The wp:positionH / wp:positionV whose alignment or offset counts.
+	readonly position: number
+	// The one that may hold a percentage (wp14:pctPosHOffset / pctPosVOffset).
+	readonly percent: number
+	// The anchor's children stating it, in document order: what a new position replaces.
+	readonly holders: readonly number[]
+}
 
+// A position in percent is an mc:AlternateContent child of the anchor: a wp14 mc:Choice of the percentage and an
+// mc:Fallback of the offset Word worked out from it, which counts, as nothing lays the percentage out. A position
+// directly in the anchor goes first: files exist that hold one written later beside the mc:AlternateContent.
+export function anchorAxis(document: XmlDocument, anchor: number, local: "positionH" | "positionV"): AnchorAxis {
+	const holders: number[] = []
+	let direct = -1
+	let choice = -1
+	let fallback = -1
+
+	for (let child = document.firstChildElement(anchor); child >= 0; child = document.nextSiblingElement(child)) {
+		const name = document.localName(child)
+
+		if (name === local) {
+			holders.push(child)
+			if (direct < 0) direct = child
+		} else if (name === "AlternateContent") {
+			let holds = false
+
+			for (let branch = document.firstChildElement(child); branch >= 0; branch = document.nextSiblingElement(branch)) {
+				for (let node = document.firstChildElement(branch); node >= 0; node = document.nextSiblingElement(node)) {
+					if (document.localName(node) !== local) continue
+
+					holds = true
+					if (document.localName(branch) === "Fallback") fallback = fallback < 0 ? node : fallback
+					else choice = choice < 0 ? node : choice
+				}
+			}
+
+			if (holds) holders.push(child)
+		}
+	}
+
+	return { position: direct >= 0 ? direct : fallback >= 0 ? fallback : choice, percent: direct >= 0 ? direct : choice, holders }
+}
+
+function position(reader: PartReader, anchor: number, local: "positionH" | "positionV", percentName: string): AnchorPosition | undefined {
 	const document = reader.document
+	const axis = anchorAxis(document, anchor, local)
+	const node = axis.position
 	let percentNode = -1
 
-	for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child)) {
+	if (node < 0) return undefined
+
+	for (
+		let child = axis.percent < 0 ? -1 : document.firstChildElement(axis.percent);
+		child >= 0;
+		child = document.nextSiblingElement(child)
+	) {
 		if (document.localName(child) === percentName) percentNode = child
 	}
 
@@ -170,8 +221,8 @@ function anchor(reader: PartReader, frame: number): AnchorInfo {
 		simplePos: onOffAttribute(reader, frame, "simplePos"),
 		simpleX: simple < 0 ? 0 : reader.int(simple, Ns.None, "x", 0),
 		simpleY: simple < 0 ? 0 : reader.int(simple, Ns.None, "y", 0),
-		horizontal: position(reader, reader.child(frame, Ns.WP, "positionH"), "pctPosHOffset"),
-		vertical: position(reader, reader.child(frame, Ns.WP, "positionV"), "pctPosVOffset"),
+		horizontal: position(reader, frame, "positionH", "pctPosHOffset"),
+		vertical: position(reader, frame, "positionV", "pctPosVOffset"),
 		wrap,
 		wrapText: wrapNode < 0 ? undefined : reader.attr(wrapNode, Ns.None, "wrapText"),
 		wrapNode

@@ -147,6 +147,26 @@ const MEMBER_KINDS: ReadonlyMap<string, { readonly ns: Ns; readonly graphic: Dra
 	["grpSp", { ns: Ns.Wpg, graphic: "group" }]
 ])
 
+// The cNvPr of graphic element `element` itself (a wps:wsp's or wpg group's own, a pic:pic's in its pic:nvPicPr), never
+// a member's inside it; -1 for none.
+export function graphicProperties(part: StoryPart, element: number): number {
+	const document = part.document
+	const reader = part.reader
+
+	for (let child = document.firstChildElement(element); child >= 0; child = document.nextSiblingElement(child)) {
+		const local = document.localName(child)
+
+		if (local === "cNvPr") return child
+		if (!local.startsWith("nv") || !local.endsWith("Pr")) continue
+
+		const inner = reader.child(child, reader.group(child), "cNvPr")
+
+		if (inner >= 0) return inner
+	}
+
+	return -1
+}
+
 const memberDrawings = new WeakMap<StoryPart, Map<number, DrawingInfo | null>>()
 
 // The drawing a source group's member `element` of story part `part` stands for once taken out of its group: its kind,
@@ -174,15 +194,8 @@ export function memberDrawing(context: DocxEditContext, part: number, element: n
 	let found: DrawingInfo | null = null
 
 	if (kind !== undefined && reader.group(element) === kind.ns) {
-		let name = -1
+		const name = graphicProperties(story, element)
 		let textboxes = 0
-
-		for (let child = document.firstChildElement(element); child >= 0 && name < 0; child = document.nextSiblingElement(child)) {
-			const local = document.localName(child)
-
-			if (local === "cNvPr") name = child
-			else if (local.startsWith("nv") && local.endsWith("Pr")) name = reader.child(child, reader.group(child), "cNvPr")
-		}
 
 		if (reader.descendant(element, Ns.W, "txbxContent") >= 0) textboxes = 1
 
