@@ -296,7 +296,8 @@ export function resolveStructured(
 // A sheet's #REF! (Sheet!#REF!, 'My sheet'!#REF!, a reference to a deleted sheet's cells) as #REF!, as LibreOffice
 // reads it, outside string literals: a quoted string that spells one stays as it is.
 export function sheetErrorsAsErrors(text: string): string {
-	const identifier = (c: string): boolean => /[\w.]/.test(c)
+	// A name written without quotes holds any character past ASCII.
+	const identifier = (c: string): boolean => /[\w.\u0080-\uffff]/.test(c)
 	let out = ""
 	let at = 0
 
@@ -333,7 +334,7 @@ export function sheetErrorsAsErrors(text: string): string {
 			continue
 		}
 
-		if (/[A-Za-z_]/.test(c) && (at === 0 || !identifier(text[at - 1] ?? ""))) {
+		if (/[A-Za-z_\u0080-\uffff]/.test(c) && (at === 0 || !identifier(text[at - 1] ?? ""))) {
 			let end = at + 1
 
 			while (end < text.length && identifier(text[end] ?? "")) end++

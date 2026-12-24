@@ -54,6 +54,28 @@ describe("Formulas written as OpenFormula", () => {
 		expect(written("MyName*2")).toBe("of:=MyName*2")
 	})
 
+	it("takes TRUE() and FALSE() and any case of the logical words for the constants they are", () => {
+		expect(written("IF(A1>0,TRUE(),FALSE())")).toBe("of:=IF([.A1]>0;TRUE();FALSE())")
+		expect(written("IF(A1>0,true,False)")).toBe("of:=IF([.A1]>0;TRUE();FALSE())")
+		expect(written("vlookup(1,A1:B2,2,false( ))")).toBe("of:=VLOOKUP(1;[.A1:.B2];2;FALSE())")
+		expect(written("true()")).toBe("of:=TRUE()")
+		expect(canonicalFormula("TRUE( )&false")).toBe("TRUE&FALSE")
+		// Text, sheets, longer names and a call with arguments are not the constants.
+		expect(canonicalFormula('"true()"&true!A1&true.x&TRUE(A1)')).toBe("\"true()\"&'true'!A1&true.x&TRUE(A1)")
+		expect(written('IF(true,"true","false()")')).toBe('of:=IF(TRUE();"true";"false()")')
+	})
+
+	it("writes the logical constants bare in an inline array, as calls elsewhere, and reads both spellings", () => {
+		expect(written("SUM({TRUE,FALSE;1,2})")).toBe("of:=SUM({TRUE;FALSE|1;2})")
+		expect(written("{true,FALSE()}")).toBe("of:={TRUE;FALSE}")
+		expect(written("IF({TRUE},TRUE,FALSE)")).toBe("of:=IF({TRUE};TRUE();FALSE())")
+		expect(translateFormula("of:=SUM({TRUE();FALSE()})")).toEqual({ text: "SUM({TRUE,FALSE})" })
+	})
+
+	it("refuses a name intersected with a range in parentheses, which would read back as a call", () => {
+		expect(refusal("MyRange (A1:B2)")).toBe("round trip")
+	})
+
 	it("writes the union and the intersection as Part 4's ~ and ! (§5.5)", () => {
 		expect(written("SUM((A1,B1))")).toBe("of:=SUM(([.A1]~[.B1]))")
 		expect(written("A1:C3 B2:D4")).toBe("of:=[.A1:.C3]![.B2:.D4]")

@@ -115,6 +115,14 @@ describe("LibreOffice functions without a SpreadsheetML counterpart", () => {
 		session.close()
 	})
 
+	it("write the complex functions of LibreOffice's analysis add-in under their bare names, and read both spellings", () => {
+		for (const name of ["IMCOSH", "IMCOT", "IMCSC", "IMCSCH", "IMSEC", "IMSECH", "IMSINH", "IMTAN"]) {
+			expect(openFormula(`_xlfn.${name}("1+2i")`)).toEqual({ text: `of:=${name}("1+2i")` })
+			expect(stored(`${name}([.A1])`)).toBe(`_xlfn.${name}(A1)`)
+			expect(stored(`COM.MICROSOFT.${name}([.A1])`)).toBe(`_xlfn.${name}(A1)`)
+		}
+	})
+
 	it("are refused without their ORG.OPENOFFICE namespace, which LibreOffice reads as no function", async () => {
 		for (const formula of [
 			"DAYSINMONTH([.A1])",

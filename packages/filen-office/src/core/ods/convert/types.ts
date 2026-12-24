@@ -68,7 +68,8 @@ export function aborted(options: SheetConvertOptions): boolean {
 	return options.turns?.signal.aborted === true
 }
 
-// Whether a number format shows a calendar date (not only a time of day or an elapsed span).
+// Whether a number format shows a calendar date (not only a time of day, an elapsed span or a weekday's name, which
+// both date systems give a serial alike).
 export function showsDate(code: string, memo: Map<string, boolean>): boolean {
 	let shows = memo.get(code)
 
@@ -82,7 +83,7 @@ export function showsDate(code: string, memo: Map<string, boolean>): boolean {
 					token =>
 						token.kind === Tok.YEAR ||
 						token.kind === Tok.MONTH ||
-						token.kind === Tok.DAY ||
+						(token.kind === Tok.DAY && token.count <= 2) ||
 						token.kind === Tok.BUDDHIST_YEAR ||
 						token.kind === Tok.ERA
 				)
@@ -91,4 +92,9 @@ export function showsDate(code: string, memo: Map<string, boolean>): boolean {
 	}
 
 	return shows
+}
+
+// Whether a number format shows a weekday's name.
+export function showsWeekday(code: string): boolean {
+	return parseNumFmt(code).sections.some(section => section.tokens.some(token => token.kind === Tok.DAY && token.count > 2))
 }

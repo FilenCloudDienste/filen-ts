@@ -17,9 +17,20 @@ const SIGNED = new Map([
 	["_XLFN.CEILING.MATH", "CEILING"],
 	["_XLFN.FLOOR.MATH", "FLOOR"]
 ])
-// Excel functions LibreOffice reads and writes under their bare name (Part 4 §6.18.6 B as BINOM.DIST.RANGE), not in
-// the COM.MICROSOFT namespace functions.generated.ts gives: LibreOffice reads that spelling as no function.
-const BARE_NAMES: ReadonlySet<string> = new Set(["BINOM.DIST.RANGE"])
+// Excel functions LibreOffice reads and writes under their bare name (Part 4 §6.18.6 B as BINOM.DIST.RANGE, the
+// complex functions of its analysis add-in), not in the COM.MICROSOFT namespace functions.generated.ts gives:
+// LibreOffice reads that spelling as no function.
+const BARE_NAMES: ReadonlySet<string> = new Set([
+	"BINOM.DIST.RANGE",
+	"IMCOSH",
+	"IMCOT",
+	"IMCSC",
+	"IMCSCH",
+	"IMSEC",
+	"IMSECH",
+	"IMSINH",
+	"IMTAN"
+])
 
 function isSpace(c: string): boolean {
 	return c === " " || c === "\n" || c === "\r" || c === "\t"
@@ -89,8 +100,25 @@ function oneCell(area: RefArea): RefArea {
 		: area
 }
 
-// The formula with every reference spelled one way (sheet names quoted only where needed, letters upper case) and
-// every function name upper case: two spellings of one formula compare equal.
+// A call's "(" after its name, and its ")" when it has no arguments.
+const CALL_OPEN = / *\((\s*\))?/y
+
+// Past the logical constant that the word ending at `end` is (TRUE or FALSE in any case, and the "()" after it if
+// any), -1 when it is none.
+function logicalEnd(text: string, word: string, end: number): number {
+	if (!/^(?:TRUE|FALSE)$/i.test(word)) return -1
+
+	CALL_OPEN.lastIndex = end
+
+	const call = CALL_OPEN.exec(text)
+
+	if (call === null) return end
+
+	return call[1] === undefined ? -1 : CALL_OPEN.lastIndex
+}
+
+// The formula with every reference spelled one way (sheet names quoted only where needed, letters upper case), every
+// function name upper case and TRUE() as TRUE: two spellings of one formula compare equal.
 export function canonicalFormula(text: string): string {
 	const spans = sheetSpanReferences(text)
 	let out = ""
@@ -123,9 +151,10 @@ export function canonicalFormula(text: string): string {
 			while (j < text.length && isWord(text[j] ?? "") && (next === undefined || j < next.start)) j++
 
 			const word = text.slice(at, j)
+			const logical = logicalEnd(text, word, j)
 
-			out += text[j] === "(" ? word.toUpperCase() : word
-			at = j
+			out += logical >= 0 || text[j] === "(" ? word.toUpperCase() : word
+			at = logical >= 0 ? logical : j
 		} else {
 			out += c
 			at++
@@ -317,6 +346,19 @@ class Writer {
 
 				// A LET or LAMBDA name bare, as OpenFormula holds it (_xlpm. is SpreadsheetML's file syntax).
 				const word = withoutPrefix(text.slice(at, j))
+				const logical = logicalEnd(text, word, j)
+
+				if (logical >= 0) {
+					const upper = word.toUpperCase()
+
+					// An inline array holds constants, not calls: LibreOffice reads {TRUE()} as an error.
+					out += braces > 0 ? upper : `${upper}()`
+					at = logical
+					operandEnd = false
+
+					continue
+				}
+
 				let k = j
 
 				while (k < to && text[k] === " ") k++
@@ -333,8 +375,6 @@ class Writer {
 					continue
 				}
 
-				const upper = word.toUpperCase()
-
 				if (/^[0-9.]/.test(word)) {
 					// A number, with its exponent's sign.
 					let n = j
@@ -349,9 +389,9 @@ class Writer {
 					at = n
 					operandEnd = false
 				} else {
-					out += upper === "TRUE" || upper === "FALSE" ? `${upper}()` : word
+					out += word
 					at = j
-					operandEnd = upper !== "TRUE" && upper !== "FALSE"
+					operandEnd = true
 				}
 			} else {
 				out += c

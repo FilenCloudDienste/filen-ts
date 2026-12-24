@@ -5,7 +5,7 @@ import { parseRangeRef } from "../../xlsx/write/text"
 import { columnName } from "../../sheet/refs/cellRef"
 import { decodeUtf8, encodeUtf8, escapeAttribute, parseXml, type XmlDocument } from "../../xml/index"
 import { validationRuleKey } from "../features"
-import { ofSheetName, openFormula } from "../formula/toOf"
+import { canonicalFormula, ofSheetName, openFormula } from "../formula/toOf"
 import type { OdsTableSource } from "../source"
 import { SourceAxis } from "./axis"
 import { OdsSheet } from "../workbook"
@@ -32,6 +32,8 @@ export interface SheetValidations {
 
 interface Rule {
 	readonly key: string
+	// The key of the element without its formulas.
+	readonly attributesKey: string
 	readonly attributes: ReadonlyMap<string, string>
 	readonly formula1: string | null
 	readonly formula2: string | null
@@ -82,12 +84,13 @@ function readRules(markup: string): Rule[] {
 			return range === undefined ? [] : [range]
 		})
 
+		const text = ascii
+			? markup.slice(document.start(node), document.end(node))
+			: decodeUtf8(bytes.subarray(document.start(node), document.end(node)))
+
 		out.push({
-			key: validationRuleKey(
-				ascii
-					? markup.slice(document.start(node), document.end(node))
-					: decodeUtf8(bytes.subarray(document.start(node), document.end(node)))
-			),
+			key: validationRuleKey(text),
+			attributesKey: validationRuleKey(text.slice(0, text.indexOf(">") + 1)),
 			attributes,
 			formula1,
 			formula2,
@@ -206,9 +209,14 @@ export interface Rect {
 	readonly name: string
 }
 
-// A dataValidations section as rectangles each naming its rule (by its key): what two sheets compare by.
+// A dataValidations section as rectangles each naming its rule: what two sheets compare by. The formulas are compared
+// as canonicalFormula has them: one read back is not always spelled as it was typed.
 export function validationRects(markup: string): Rect[] {
-	return rules(markup).flatMap(rule => rule.ranges.map(range => ({ range, name: rule.key })))
+	return rules(markup).flatMap(rule => {
+		const name = JSON.stringify([rule.attributesKey, canonicalFormula(rule.formula1 ?? ""), canonicalFormula(rule.formula2 ?? "")])
+
+		return rule.ranges.map(range => ({ range, name }))
+	})
 }
 
 // Whether two sets of rectangles name the same rule on every cell.
