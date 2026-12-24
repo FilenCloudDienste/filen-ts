@@ -130,59 +130,59 @@ export function renderRibbon(props: Partial<DocxEditToolbarProps> = {}) {
 	const pages = createDocxPageStore()
 	const clipboard = { cut: vi.fn(), copy: vi.fn(), paste: vi.fn() }
 
-	const result = render(
-		<DocxEditToolbar
-			snapshot={ribbonSnapshot()}
-			readOnly={false}
-			apple={false}
-			execute={execute}
-			clipboard={clipboard}
-			viewOnly={[]}
-			find={{
-				open: false,
-				replace: false,
-				focus: 0,
-				controls: {
-					query: "",
-					caseSensitive: false,
-					count: 0,
-					capped: false,
-					active: -1,
-					search: vi.fn(),
-					step: vi.fn(),
-					close: vi.fn(),
-					replace: { disabled: true, one: vi.fn(), all: vi.fn() }
-				}
-			}}
-			onFindOpen={onFindOpen}
-			onFindClosed={vi.fn()}
-			markup={null}
-			onMarkupChange={vi.fn()}
-			zoom={1}
-			zoomFit={false}
-			onZoom={onZoom}
-			pages={pages}
-			onGoTo={onGoTo}
-			onGoToClosed={vi.fn()}
-			reflow={false}
-			onReflowChange={onReflowChange}
-			surface="pages"
-			styleEntries={builtInStyleEntries(["normal", "heading1", "heading2"])}
-			fonts={FONTS}
-			theme={themeSwatches(name => THEME[name])}
-			pageColor=""
-			painter="off"
-			onPainterCancel={onPainterCancel}
-			fieldCodes={false}
-			formattingMarks={false}
-			inputRequest={null}
-			requestInput={requestInput}
-			onInputDone={vi.fn()}
-			{...props}
-		/>
-	)
+	const all: DocxEditToolbarProps = {
+		snapshot: ribbonSnapshot(),
+		readOnly: false,
+		apple: false,
+		execute,
+		clipboard,
+		viewOnly: [],
+		find: {
+			open: false,
+			replace: false,
+			focus: 0,
+			controls: {
+				query: "",
+				caseSensitive: false,
+				count: 0,
+				capped: false,
+				active: -1,
+				search: vi.fn(),
+				step: vi.fn(),
+				close: vi.fn(),
+				replace: { disabled: true, one: vi.fn(), all: vi.fn() }
+			}
+		},
+		onFindOpen,
+		onFindClosed: vi.fn(),
+		markup: null,
+		onMarkupChange: vi.fn(),
+		zoom: 1,
+		zoomFit: false,
+		onZoom,
+		pages,
+		onGoTo,
+		onGoToClosed: vi.fn(),
+		reflow: false,
+		onReflowChange,
+		surface: "pages",
+		styleEntries: builtInStyleEntries(["normal", "heading1", "heading2"]),
+		fonts: FONTS,
+		theme: themeSwatches(name => THEME[name]),
+		pageColor: "",
+		painter: "off",
+		onPainterCancel,
+		fieldCodes: false,
+		formattingMarks: false,
+		inputRequest: null,
+		requestInput,
+		onInputDone: vi.fn(),
+		...props
+	}
 
-	return { ...result, execute, onPainterCancel, requestInput, onFindOpen, onZoom, onReflowChange, onGoTo, pages, clipboard }
+	const result = render(<DocxEditToolbar {...all} />)
+
+	return { ...result, props: all, execute, onPainterCancel, requestInput, onFindOpen, onZoom, onReflowChange, onGoTo, pages, clipboard }
 }
 
 // Style list entries for built-in paragraph styles a document does not define (docxStyleList's).

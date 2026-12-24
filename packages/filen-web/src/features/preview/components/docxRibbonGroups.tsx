@@ -63,7 +63,7 @@ import { slotCommand } from "@/features/preview/components/docxRibbon.logic"
 import { DocxCommandButton } from "@/features/preview/components/docxRibbonControls"
 import { DecideMenu, MarkupMenu, NewCommentButton, StepButton, TrackChangesButton } from "@/features/preview/components/docxReviewMenu"
 import type { ReviewView } from "@/features/preview/components/docxReview.logic"
-import { DocxProtectButtons, type DocxProtectionControls } from "@/features/preview/components/docxRestrictEditing"
+import { DocxProtectButtons, type DocxProtectRequest, type DocxProtectionControls } from "@/features/preview/components/docxRestrictEditing"
 import {
 	TableAlignment,
 	TableCellSize,
@@ -359,12 +359,14 @@ export function docxReferencesGroups(props: DocxToolbarSlotProps, t: TFunction<"
 }
 
 // Comments, tracking (`markup` null for a document without comments or tracked changes), changes and protection
-// (`protection` undefined while the document cannot be protected or stopped here).
+// (`protection` undefined while the document cannot be protected or stopped here; its dialogs are asked for with
+// `onProtect`).
 export function docxReviewGroups(
 	props: DocxToolbarSlotProps,
 	markup: DocxMarkupMode | null,
 	onMarkupChange: (mode: DocxMarkupMode) => void,
 	t: TFunction<"preview">,
+	onProtect: (request: DocxProtectRequest) => void,
 	protection?: DocxProtectionControls,
 	review?: ReviewView
 ): RibbonGroup[] {
@@ -476,6 +478,7 @@ export function docxReviewGroups(
 				<DocxProtectButtons
 					controls={protection}
 					lockTracking={track}
+					onRequest={onProtect}
 				/>
 			)
 		})

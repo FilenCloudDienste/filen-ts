@@ -26,6 +26,8 @@ export interface DocxPasswordPromptProps {
 	// Checks a password; never rejects. `signal` aborts when the user cancels or the prompt goes away.
 	verify: (password: string, signal: AbortSignal) => Promise<PasswordVerdict>
 	onOpenChange: (open: boolean) => void
+	// Closed, its transition done.
+	onClosed?: () => void
 	// Where focus goes when the prompt closes (default: where it was before it opened).
 	finalFocus?: RefObject<HTMLElement | null>
 	// What was typed, kept beyond this prompt: it starts from it and keeps it up to date.
@@ -47,6 +49,7 @@ export function DocxPasswordPrompt({
 	progressLabel,
 	verify,
 	onOpenChange,
+	onClosed,
 	finalFocus,
 	draft
 }: DocxPasswordPromptProps) {
@@ -69,6 +72,7 @@ export function DocxPasswordPrompt({
 
 		if (open) {
 			setPassword("")
+			setRevealed(false)
 			setWrong(false)
 		}
 	}
@@ -152,6 +156,11 @@ export function DocxPasswordPrompt({
 				}
 
 				onOpenChange(next)
+			}}
+			onOpenChangeComplete={next => {
+				if (!next) {
+					onClosed?.()
+				}
 			}}
 		>
 			{/* The dialog's own initial focus, not autoFocus: a preview overlay opened just before queues its initial

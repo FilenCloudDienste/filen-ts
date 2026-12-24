@@ -18,6 +18,8 @@ interface FormDialogProps {
 	submitTitle?: string | undefined
 	wide?: boolean
 	onOpenChange: (open: boolean) => void
+	// Closed, its transition done.
+	onClosed?: () => void
 	onSubmit: (e: SubmitEvent) => void
 	children: ReactNode
 }
@@ -37,6 +39,7 @@ function FormDialog({
 	submitTitle,
 	wide,
 	onOpenChange,
+	onClosed,
 	onSubmit,
 	children
 }: FormDialogProps) {
@@ -46,6 +49,11 @@ function FormDialog({
 		<Dialog
 			open={open}
 			onOpenChange={handleOpenChange}
+			onOpenChangeComplete={next => {
+				if (!next) {
+					onClosed?.()
+				}
+			}}
 		>
 			<DialogContent
 				closeButtonDisabled={pending}

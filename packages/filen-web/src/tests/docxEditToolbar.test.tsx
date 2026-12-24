@@ -432,6 +432,21 @@ describe("DocxEditToolbar", () => {
 		expect(screen.queryByRole("button", { name: /^Page / })).toBeNull()
 	})
 
+	it("offers no zoom in Mobile view, which fits its width", () => {
+		renderRibbon()
+		tab("View")
+		expect(within(commands()).getByRole("group", { name: "Zoom" })).toBeTruthy()
+		expect(screen.getAllByRole("button", { name: /^Zoom level/ })).toHaveLength(2)
+		cleanup()
+
+		renderRibbon({ surface: "reflow", reflow: true })
+		tab("View")
+		expect(within(commands()).queryByRole("group", { name: "Zoom" })).toBeNull()
+		expect(screen.queryByRole("button", { name: /^Zoom level/ })).toBeNull()
+		expect(within(commands()).getByRole("button", { name: "Mobile view" })).toBeTruthy()
+		expect(within(commands()).getByRole("button", { name: "Show field codes" })).toBeTruthy()
+	})
+
 	it("tells the page indicator only of a change (scrolling within a page notifies nothing)", () => {
 		const pages = createDocxPageStore()
 		const listener = vi.fn()

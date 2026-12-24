@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
 import { FileLockIcon, LockIcon } from "lucide-react"
@@ -40,75 +40,36 @@ type ProtectKey =
 	| "previewDocxRestrictComments"
 	| "previewDocxRestrictForms"
 
-// The Protect group's buttons and their dialogs. `lockTracking`: the group offers Lock Tracking too.
-export function DocxProtectButtons({ controls, lockTracking }: { controls: DocxProtectionControls; lockTracking: boolean }) {
+// The dialog a button asked for: Restrict Editing, Lock Tracking, or the password of the protection to stop.
+export type DocxProtectRequest =
+	| { readonly kind: "restrict" }
+	| { readonly kind: "lock" }
+	| { readonly kind: "stop"; readonly protection: DocxDocumentProtection }
+
+// The Protect group's buttons. `lockTracking`: the group offers Lock Tracking too. They only ask for a dialog
+// (DocxProtectDialogs): a ribbon popup they are in closes on the click and unmounts them.
+export function DocxProtectButtons({
+	controls,
+	lockTracking,
+	onRequest
+}: {
+	controls: DocxProtectionControls
+	lockTracking: boolean
+	onRequest: (request: DocxProtectRequest) => void
+}) {
 	const { t } = useTranslation("preview")
-	const [starting, setStarting] = useState<"restrict" | "lock" | null>(null)
-	const [pending, setPending] = useState(false)
-	const [unprotecting, setUnprotecting] = useState<DocxDocumentProtection | null>(null)
 	const protectedNow = controls.mode !== "none"
 
 	const stop = (): void => {
 		const found = controls.read()
-		const password = found?.password
 
-		if (password === undefined) {
+		if (found?.password === undefined) {
 			controls.set(undefined)
-		} else if (password === "unsupported") {
+		} else if (found.password === "unsupported") {
 			toast.error(t("previewDocxUnprotectUnsupported"))
 		} else {
-			setUnprotecting(found ?? null)
+			onRequest({ kind: "stop", protection: found })
 		}
-	}
-
-	const verify = async (value: string, signal: AbortSignal): Promise<PasswordVerdict> => {
-		const password = unprotecting?.password
-
-		if (password === undefined || password === "unsupported") {
-			return "aborted"
-		}
-
-		try {
-			const verdict = await verifyProtectionPassword(password, value, { signal })
-
-			if (verdict === "unsupported") {
-				toast.error(t("previewDocxUnprotectUnsupported"))
-				setUnprotecting(null)
-
-				return "aborted"
-			}
-
-			if (verdict === "wrong") {
-				return "wrong"
-			}
-
-			controls.set(undefined)
-			setUnprotecting(null)
-
-			return "accepted"
-		} catch {
-			// Cancelled.
-			return "aborted"
-		}
-	}
-
-	const start = (request: StartRequest): void => {
-		setPending(true)
-
-		const hashed = request.password === "" ? Promise.resolve(undefined) : hashDocumentProtectionPassword(request.password)
-
-		hashed
-			.then(hash => {
-				controls.set({ edit: request.edit, formatting: request.formatting, ...(hash === undefined ? {} : { password: hash }) })
-				setStarting(null)
-			})
-			.catch((error: unknown) => {
-				log.error("docx", "protecting failed", { error })
-				toast.error(t("previewDocxProtectFailed"))
-			})
-			.finally(() => {
-				setPending(false)
-			})
 	}
 
 	const tracking = controls.mode === "trackedChanges"
@@ -125,7 +86,7 @@ export function DocxProtectButtons({ controls, lockTracking }: { controls: DocxP
 					if (protectedNow) {
 						stop()
 					} else {
-						setStarting("restrict")
+						onRequest({ kind: "restrict" })
 					}
 				}}
 			/>
@@ -141,24 +102,120 @@ export function DocxProtectButtons({ controls, lockTracking }: { controls: DocxP
 						if (tracking) {
 							stop()
 						} else {
-							setStarting("lock")
+							onRequest({ kind: "lock" })
 						}
 					}}
 				/>
 			) : null}
+		</>
+	)
+}
+
+// The Protect group's dialogs, mounted beside the ribbon. `controls` as they are now: the document can be reopened
+// while a password is hashed or checked. `focusDocument`: where focus goes when a dialog closes and what had it
+// before is gone.
+export function DocxProtectDialogs({
+	controls,
+	request,
+	onClose,
+	focusDocument
+}: {
+	controls: DocxProtectionControls | undefined
+	request: DocxProtectRequest | null
+	onClose: () => void
+	focusDocument: () => void
+}) {
+	const { t } = useTranslation("preview")
+	const [pending, setPending] = useState(false)
+	const controlsRef = useRef(controls)
+
+	useEffect(() => {
+		controlsRef.current = controls
+	}, [controls])
+
+	const setProtection: DocxProtectionControls["set"] = setting => {
+		controlsRef.current?.set(setting)
+	}
+
+	const verify = async (value: string, signal: AbortSignal): Promise<PasswordVerdict> => {
+		const password = request?.kind === "stop" ? request.protection.password : undefined
+
+		if (password === undefined || password === "unsupported") {
+			return "aborted"
+		}
+
+		try {
+			const verdict = await verifyProtectionPassword(password, value, { signal })
+
+			if (verdict === "unsupported") {
+				toast.error(t("previewDocxUnprotectUnsupported"))
+				onClose()
+
+				return "aborted"
+			}
+
+			if (verdict === "wrong") {
+				return "wrong"
+			}
+
+			setProtection(undefined)
+			onClose()
+
+			return "accepted"
+		} catch {
+			// Cancelled.
+			return "aborted"
+		}
+	}
+
+	const start = (setting: StartRequest): void => {
+		setPending(true)
+
+		const hashed = setting.password === "" ? Promise.resolve(undefined) : hashDocumentProtectionPassword(setting.password)
+
+		hashed
+			.then(hash => {
+				setProtection({
+					edit: setting.edit,
+					formatting: setting.formatting,
+					...(hash === undefined ? {} : { password: hash })
+				})
+				onClose()
+			})
+			.catch((error: unknown) => {
+				log.error("docx", "protecting failed", { error })
+				toast.error(t("previewDocxProtectFailed"))
+			})
+			.finally(() => {
+				setPending(false)
+			})
+	}
+
+	// On the next frame: the dialog has given focus back by then, if it could.
+	const onClosed = (): void => {
+		requestAnimationFrame(() => {
+			if (document.activeElement === null || document.activeElement === document.body) {
+				focusDocument()
+			}
+		})
+	}
+
+	return (
+		<>
 			<DocxProtectDialog
-				open={starting !== null}
-				lockTracking={starting === "lock"}
+				open={request?.kind === "restrict" || request?.kind === "lock"}
+				lockTracking={request?.kind === "lock"}
 				pending={pending}
 				onOpenChange={open => {
 					if (!open && !pending) {
-						setStarting(null)
+						onClose()
 					}
 				}}
+				onClosed={onClosed}
 				onStart={start}
 			/>
 			<DocxPasswordPrompt
-				open={unprotecting !== null}
+				open={request?.kind === "stop"}
 				title={t("previewDocxUnprotectTitle")}
 				body={t("previewDocxUnprotectBody")}
 				wrongMessage={t("previewDocxUnprotectWrong")}
@@ -168,9 +225,10 @@ export function DocxProtectButtons({ controls, lockTracking }: { controls: DocxP
 				verify={verify}
 				onOpenChange={open => {
 					if (!open) {
-						setUnprotecting(null)
+						onClose()
 					}
 				}}
+				onClosed={onClosed}
 			/>
 		</>
 	)
@@ -190,12 +248,14 @@ function DocxProtectDialog({
 	lockTracking,
 	pending,
 	onOpenChange,
+	onClosed,
 	onStart
 }: {
 	open: boolean
 	lockTracking: boolean
 	pending: boolean
 	onOpenChange: (open: boolean) => void
+	onClosed: () => void
 	onStart: (request: StartRequest) => void
 }) {
 	const { t } = useTranslation(["preview", "common"])
@@ -228,6 +288,7 @@ function DocxProtectDialog({
 			cancelLabel={t("common:cancel")}
 			canSubmit={!mismatch}
 			onOpenChange={onOpenChange}
+			onClosed={onClosed}
 			onSubmit={event => {
 				event.preventDefault()
 

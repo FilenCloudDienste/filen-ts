@@ -82,6 +82,39 @@ describe("DocxPasswordPrompt", () => {
 		})
 	})
 
+	it("asks masked again on its next opening, and keeps the choice after a wrong password", async () => {
+		const verify = vi.fn(() => Promise.resolve<PasswordVerdict>("wrong"))
+		const element = (open: boolean) => (
+			<DocxPasswordPrompt
+				open={open}
+				title="Document password"
+				body="Enter it."
+				wrongMessage="Wrong."
+				label="Password"
+				submitLabel="Open"
+				progressLabel="Checking…"
+				verify={verify}
+				onOpenChange={vi.fn()}
+			/>
+		)
+		const { rerender } = render(element(true))
+
+		fireEvent.click(screen.getByRole("button", { name: "Show password" }))
+		fireEvent.change(field(), { target: { value: "pw" } })
+		fireEvent.click(screen.getByRole("button", { name: "Open" }))
+		await screen.findByRole("alert")
+		expect(screen.getByRole("button", { name: "Hide password" })).toBeTruthy()
+
+		rerender(element(false))
+		await waitFor(() => {
+			expect(screen.queryByLabelText("Password", { selector: "input" })).toBeNull()
+		})
+		rerender(element(true))
+
+		expect(field().className).toContain("[-webkit-text-security:disc]")
+		expect(screen.getByRole("button", { name: "Show password" }).getAttribute("aria-pressed")).toBe("false")
+	})
+
 	it("drops the typed password once checked", async () => {
 		const verify = vi.fn(() => Promise.resolve<PasswordVerdict>("wrong"))
 

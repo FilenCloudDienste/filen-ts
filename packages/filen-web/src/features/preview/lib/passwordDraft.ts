@@ -32,6 +32,7 @@ export class PasswordDraft {
 
 		if (dismissed) {
 			this.#password = ""
+			this.#revealed = false
 		}
 	}
 }

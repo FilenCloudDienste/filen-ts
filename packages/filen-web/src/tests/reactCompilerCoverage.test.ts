@@ -244,6 +244,7 @@ describe("React Compiler coverage", () => {
 			["../filen-office/src/react/docx/DocxEditor.tsx", "EditorPage"],
 			["src/features/preview/components/docxEditToolbar.tsx", "DocxEditToolbar"],
 			["src/features/preview/components/docxEditToolbar.tsx", "CommandButton"],
+			["src/features/preview/components/docxRestrictEditing.tsx", "DocxProtectDialogs"],
 			["src/features/preview/components/docxFormatControls.tsx", "DocxFormatControls"],
 			["src/features/office/components/officeColorGrid.tsx", "DocxColorGrid"],
 			["src/features/preview/components/docxTableMenu.tsx", "TableRowsColumns"],

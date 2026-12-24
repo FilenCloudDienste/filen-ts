@@ -87,7 +87,7 @@ import { DocxListMenu, type DocxListMenuKind } from "@/features/preview/componen
 import { DocxBordersMenu, DocxParagraphShadingButton } from "@/features/preview/components/docxParagraphBorders"
 import { DocxPageColorButton } from "@/features/preview/components/docxPageDesign"
 import { docxInsertGroups, docxReferencesGroups, docxReviewGroups, docxTableGroups } from "@/features/preview/components/docxRibbonGroups"
-import type { DocxProtectionControls } from "@/features/preview/components/docxRestrictEditing"
+import { DocxProtectDialogs, type DocxProtectRequest, type DocxProtectionControls } from "@/features/preview/components/docxRestrictEditing"
 import type { DocxTableBorderTools } from "@/features/preview/components/docxTableMenu"
 import { reflowCommands } from "@/features/preview/components/docxReflow.logic"
 import {
@@ -230,7 +230,7 @@ export interface DocxEditToolbarProps {
 	pages: DocxPageStore
 	// Go To: the caret to the page (index) and the page into view.
 	onGoTo: (page: number) => void
-	// Go To closed: focus back to the document.
+	// Go To closed (or a dialog of this toolbar's with nowhere else to return it): focus back to the document.
 	onGoToClosed: () => void
 	// The reflowed (mobile) view instead of pages.
 	reflow: boolean
@@ -782,6 +782,13 @@ export function DocxEditToolbar(props: DocxEditToolbarProps) {
 	const { t } = useTranslation("preview")
 	const { snapshot, readOnly, apple, execute, find } = props
 	const [selected, setSelected] = useState("home")
+	const [protectRequest, setProtectRequest] = useState<DocxProtectRequest | null>(null)
+
+	// A request goes with the controls it was made for.
+	if (protectRequest !== null && props.protection === undefined) {
+		setProtectRequest(null)
+	}
+
 	const locked = snapshot?.selection.locked ?? null
 	const table = TABLE_SLOT.length > 0 && snapshot?.context.table != null
 	const several = snapshot?.context.drawings != null
@@ -1171,59 +1178,72 @@ export function DocxEditToolbar(props: DocxEditToolbarProps) {
 				})
 			}
 
-			groups.push(...docxReviewGroups(slotProps(REVIEW_SLOT), props.markup, props.onMarkupChange, t, props.protection, props.review))
+			groups.push(
+				...docxReviewGroups(
+					slotProps(REVIEW_SLOT),
+					props.markup,
+					props.onMarkupChange,
+					t,
+					setProtectRequest,
+					props.protection,
+					props.review
+				)
+			)
 			break
 		}
 		case "view": {
 			const reflow = VIEW_SLOT.find(command => command.info.type === "view.reflow")
 			const fieldCodes = VIEW_SLOT.find(command => command.info.type === "view.fieldCodes")
 
-			groups.push({
-				id: "zoom",
-				label: t("previewOfficeRibbonZoom"),
-				icon: ZoomInIcon,
-				width: ZOOM_CONTROLS_WIDTH + ZOOM_100 + BUTTON,
-				priority: 3,
-				content: (
-					<>
-						<ZoomControls
-							percent={percent}
-							presets={DOCX_ZOOM_PRESETS}
-							fits={DOCX_ZOOM_FITS}
-							mode={props.zoomFit ? "fitWidth" : "custom"}
-							canIn={canZoomIn(props.zoom)}
-							canOut={canZoomOut(props.zoom)}
-							onIn={() => {
-								props.onZoom("in")
-							}}
-							onOut={() => {
-								props.onZoom("out")
-							}}
-							onPercent={next => {
-								props.onZoom(next / 100)
-							}}
-							onFit={() => {
-								props.onZoom("fit")
-							}}
-						/>
-						<RibbonButton
-							label={t("previewDocxZoom100Action")}
-							icon={null}
-							text={t("previewDocxZoomIndicator", { percent: 100 })}
-							onClick={() => {
-								props.onZoom(1)
-							}}
-						/>
-						<RibbonButton
-							label={t("previewDocxFitWidth")}
-							icon={<MoveHorizontalIcon />}
-							onClick={() => {
-								props.onZoom("fit")
-							}}
-						/>
-					</>
-				)
-			})
+			// The pages only: Mobile view fits its width.
+			if (props.surface !== "reflow") {
+				groups.push({
+					id: "zoom",
+					label: t("previewOfficeRibbonZoom"),
+					icon: ZoomInIcon,
+					width: ZOOM_CONTROLS_WIDTH + ZOOM_100 + BUTTON,
+					priority: 3,
+					content: (
+						<>
+							<ZoomControls
+								percent={percent}
+								presets={DOCX_ZOOM_PRESETS}
+								fits={DOCX_ZOOM_FITS}
+								mode={props.zoomFit ? "fitWidth" : "custom"}
+								canIn={canZoomIn(props.zoom)}
+								canOut={canZoomOut(props.zoom)}
+								onIn={() => {
+									props.onZoom("in")
+								}}
+								onOut={() => {
+									props.onZoom("out")
+								}}
+								onPercent={next => {
+									props.onZoom(next / 100)
+								}}
+								onFit={() => {
+									props.onZoom("fit")
+								}}
+							/>
+							<RibbonButton
+								label={t("previewDocxZoom100Action")}
+								icon={null}
+								text={t("previewDocxZoomIndicator", { percent: 100 })}
+								onClick={() => {
+									props.onZoom(1)
+								}}
+							/>
+							<RibbonButton
+								label={t("previewDocxFitWidth")}
+								icon={<MoveHorizontalIcon />}
+								onClick={() => {
+									props.onZoom("fit")
+								}}
+							/>
+						</>
+					)
+				})
+			}
 
 			if (reflow !== undefined) {
 				groups.push({
@@ -1355,18 +1375,20 @@ export function DocxEditToolbar(props: DocxEditToolbarProps) {
 								onOpen={props.words.onOpen}
 							/>
 						)}
-						<StatusZoomMenu
-							percent={percent}
-							presets={DOCX_ZOOM_PRESETS}
-							fits={DOCX_ZOOM_FITS}
-							mode={props.zoomFit ? "fitWidth" : "custom"}
-							onPercent={next => {
-								props.onZoom(next / 100)
-							}}
-							onFit={() => {
-								props.onZoom("fit")
-							}}
-						/>
+						{props.surface === "reflow" ? null : (
+							<StatusZoomMenu
+								percent={percent}
+								presets={DOCX_ZOOM_PRESETS}
+								fits={DOCX_ZOOM_FITS}
+								mode={props.zoomFit ? "fitWidth" : "custom"}
+								onPercent={next => {
+									props.onZoom(next / 100)
+								}}
+								onFit={() => {
+									props.onZoom("fit")
+								}}
+							/>
+						)}
 					</>
 				}
 				groups={groups}
@@ -1386,6 +1408,14 @@ export function DocxEditToolbar(props: DocxEditToolbarProps) {
 				}
 			/>
 			{picture ? <DocxPictureCrop {...slotProps(PICTURE_SLOT)} /> : null}
+			<DocxProtectDialogs
+				controls={props.protection}
+				request={protectRequest}
+				onClose={() => {
+					setProtectRequest(null)
+				}}
+				focusDocument={props.onGoToClosed}
+			/>
 		</>
 	)
 }

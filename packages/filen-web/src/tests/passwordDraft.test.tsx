@@ -114,6 +114,21 @@ describe("a document's password prompt across a version move", () => {
 		fireEvent.click(screen.getByRole("button", { name: "Enter password" }))
 		expect(field().value).toBe("")
 	})
+
+	it("asks masked when brought back, across a version move too", async () => {
+		const draft = new PasswordDraft()
+		const { rerender } = render(gate("v1", draft))
+
+		fireEvent.click(screen.getByRole("button", { name: "Show password" }))
+		fireEvent.click(screen.getByRole("button", { name: "Cancel" }))
+		await waitFor(() => {
+			expect(screen.queryByLabelText("Password", { selector: "input" })).toBeNull()
+		})
+		fireEvent.click(screen.getByRole("button", { name: "Enter password" }))
+		rerender(gate("v2", draft))
+
+		expect(screen.getByRole("button", { name: "Show password" })).toBeTruthy()
+	})
 })
 
 function pdfPrompt(version: string, draft: PasswordDraft, onSubmit = vi.fn()) {
