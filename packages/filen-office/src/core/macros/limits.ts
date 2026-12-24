@@ -33,8 +33,10 @@ export const MACRO_PROJECT_LIMITS = Object.freeze({
 // Lexer and parser.
 export const MACRO_PARSE_LIMITS = Object.freeze({
 	tokensPerModule: 2_000_000,
+	// Tokens of every module of one project together: all their syntax trees are alive at once, outside the heap ledger.
+	tokensPerProject: 4_000_000,
 	identifierChars: 255,
-	// Line continuations (" _") in one logical line, as VBA allows.
+	// Line continuations ("_" at a line's end) in one logical line, as VBA allows.
 	continuationsPerLine: 24,
 	logicalLineChars: 64 * KB,
 	// Nesting of blocks and expressions together; bounds the parser's JS stack.

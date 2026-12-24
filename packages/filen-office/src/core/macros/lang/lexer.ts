@@ -5,9 +5,9 @@ import type { NumberType, TypeSuffix } from "./ast"
 
 // The VBA/StarBasic lexer. It is pulled one token at a time by the parser, so a module
 // never exists as a token array: memory is the source plus a lookahead of a few tokens. Every lexer cap is
-// enforced here before the over-cap text is kept: tokens per module, identifier length, line continuations per
-// logical line and logical line length. Source text is only ever compared, sliced and lower-cased; it never becomes
-// a RegExp, a property key or code.
+// enforced here before the over-cap text is kept: tokens per module and per project, identifier length, line
+// continuations per logical line and logical line length. Source text is only ever compared, sliced and lower-cased;
+// it never becomes a RegExp, a property key or code.
 
 export class MacroSyntaxError extends Error {
 	readonly line: number
@@ -43,6 +43,11 @@ export interface Token {
 	readonly lineStart: boolean
 	readonly line: number
 	readonly col: number
+}
+
+// The tokens read so far in the modules of one project, shared by their lexers and never refunded.
+export interface TokenBudget {
+	used: number
 }
 
 const DIRECTIVES: ReadonlySet<string> = new Set(["if", "elseif", "else", "end", "endif", "const"])
@@ -85,8 +90,8 @@ function isNewline(c: number): boolean {
 	return c === CH_LF || c === CH_CR
 }
 
-// Whether `name` is whole one plain identifier as this lexer reads it (a procedure or module name), within its length
-// cap in UTF-16 units.
+// Whether `name` is whole one plain VBA identifier (a procedure or module name), within its length cap in UTF-16 units.
+// VBA has none that start with an underscore; the lexer reads those as words for LibreOffice Basic.
 export function isMacroIdentifier(name: string): boolean {
 	if (name.length === 0 || name.length > MACRO_PARSE_LIMITS.identifierChars || !isIdentStart(name.charCodeAt(0))) {
 		return false
@@ -285,6 +290,7 @@ function classifyDecimal(value: number, integral: boolean, suffix: TypeSuffix | 
 export class Lexer {
 	private readonly src: string
 	private readonly length: number
+	private readonly project: TokenBudget
 	private pos = 0
 	private line = 1
 	// Offset of the current physical line and of the current logical line.
@@ -300,9 +306,10 @@ export class Lexer {
 	// A continuation was consumed since the last token.
 	private continuedBefore = false
 
-	constructor(source: string) {
+	constructor(source: string, project: TokenBudget = { used: 0 }) {
 		this.src = source
 		this.length = source.length
+		this.project = project
 	}
 
 	next(): Token {
@@ -421,7 +428,7 @@ export class Lexer {
 				break
 			}
 
-			if (isIdentStart(c)) {
+			if (this.isWordStart(this.pos, c)) {
 				const start = this.pos
 
 				while (isIdentPart(this.code(this.pos))) {
@@ -475,12 +482,14 @@ export class Lexer {
 		}
 	}
 
-	// " _" at the end of a physical line (trailing blanks allowed).
-	private isContinuation(p: number): boolean {
-		if (p > this.physStart && !isBlank(this.code(p - 1))) {
-			return false
-		}
+	// A name starts with a letter or, in StarBasic, with a "_" that more of the name follows.
+	private isWordStart(p: number, c: number): boolean {
+		return isIdentStart(c) || (c === CH_UNDERSCORE && isIdentPart(this.code(p + 1)))
+	}
 
+	// "_" at the end of a physical line (trailing blanks allowed). VBA always writes a blank before it, StarBasic needs
+	// none; an underscore that ends a name was read with the name.
+	private isContinuation(p: number): boolean {
 		let q = p + 1
 
 		while (isBlank(this.code(q))) {
@@ -579,8 +588,9 @@ export class Lexer {
 	): Token {
 		if (kind !== "eof") {
 			this.tokens++
+			this.project.used++
 
-			if (this.tokens > MACRO_PARSE_LIMITS.tokensPerModule) {
+			if (this.tokens > MACRO_PARSE_LIMITS.tokensPerModule || this.project.used > MACRO_PARSE_LIMITS.tokensPerProject) {
 				throw new MacroSyntaxError("Module too large", line, col)
 			}
 		}
@@ -687,7 +697,7 @@ export class Lexer {
 		const line = this.line
 		const col = start - this.physStart + 1
 
-		if (isIdentStart(c)) {
+		if (this.isWordStart(start, c)) {
 			return this.scanWord(start, space, line, col)
 		}
 

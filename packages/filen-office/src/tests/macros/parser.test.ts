@@ -214,6 +214,74 @@ describe("macro parser: module items", () => {
 		])
 	})
 
+	it("takes a keyword as a Type member name when a type follows", () => {
+		const module = parse("Type T\nCode As String\nType As String\nNext As Long: End As Date\nEnd Type")
+
+		expect(module.items).toMatchObject([
+			{
+				type: "typeDecl",
+				members: [
+					{ key: "code" },
+					{ name: "Type", key: "type", asType: { key: "string" }, line: 3, col: 1 },
+					{ key: "next", asType: { key: "long" } },
+					{ key: "end", asType: { key: "date" } }
+				]
+			}
+		])
+		// Without a type, with bounds, or in an Enum it stays a keyword.
+		expect(parseError("Type T\nNext\nEnd Type")).toMatchObject({ message: "Expected member name", line: 2, col: 1 })
+		expect(parseError("Type T\nTo(3) As Long\nEnd Type")).toMatchObject({ message: "Expected member name", line: 2, col: 1 })
+		expect(parseError("Enum E\nNext = 1\nEnd Enum").message).toBe("Expected member name")
+		expect(parseError("Type T\nType As String").message).toBe("Expected End Type")
+	})
+
+	it("tells an Event declaration from a name", () => {
+		const module = parse(
+			[
+				"Public Event Changed(ByVal value As Long)",
+				"Event Closed",
+				"Public Event As Object",
+				"Private Event, other As Long",
+				"Dim event(3)",
+				"Sub A(Event, Optional b)",
+				"Set Event = Nothing",
+				"x = event.Source",
+				"End Sub"
+			].join("\n")
+		)
+
+		expect(module.items).toMatchObject([
+			{ type: "event", key: "changed", visibility: "public" },
+			{ type: "event", key: "closed" },
+			{ type: "variables", scope: "public", variables: [{ key: "event", asType: { key: "object" } }] },
+			{ type: "variables", scope: "private", variables: [{ key: "event" }, { key: "other" }] },
+			{ type: "variables", scope: "dim", variables: [{ key: "event", bounds: [{}] }] },
+			{
+				type: "procedure",
+				params: [{ key: "event" }, { key: "b" }],
+				body: [
+					{ type: "assign", set: true, target: { key: "event" } },
+					{ type: "assign", value: { type: "member", key: "source", object: { key: "event" } } }
+				]
+			}
+		])
+		expect(parseError("Event").message).toBe("Invalid outside procedure")
+	})
+
+	it("takes names that start with an underscore", () => {
+		expect(parse("Private _x As Integer\nSub _Helper()\nobj._Get 1\n_y = _x\nEnd Sub").items).toMatchObject([
+			{ type: "variables", variables: [{ key: "_x" }] },
+			{
+				type: "procedure",
+				key: "_helper",
+				body: [
+					{ type: "call", callee: { type: "member", key: "_get" } },
+					{ type: "assign", target: { key: "_y" }, value: { key: "_x" } }
+				]
+			}
+		])
+	})
+
 	it("keeps every branch of #If, including Declare in inactive ones", () => {
 		const module = parse(
 			[
@@ -349,6 +417,68 @@ describe("macro parser: statements", () => {
 			elseBody: [{ type: "call" }]
 		})
 		expect(only("If a Then\nEndIf")).toMatchObject({ type: "if" })
+	})
+
+	it("parses a block statement written on the line of a single-line If", () => {
+		const branch = (source: string): unknown => {
+			const statement = only(source)
+
+			return statement.type === "if" ? { then: statement.branches[0]?.body, else: statement.elseBody } : statement
+		}
+
+		expect(branch("If a Then For i = 1 To 2: x = i: Next i")).toMatchObject({
+			then: [{ type: "for", body: [{ type: "assign" }], next: { key: "i" } }],
+			else: undefined
+		})
+		expect(branch("If a Then For i = 1 To 2: For j = 1 To 2: Next j, i: y = 1 Else z = 1")).toMatchObject({
+			then: [{ type: "for", next: { key: "i" }, body: [{ type: "for", next: { key: "j" } }] }, { type: "assign" }],
+			else: [{ type: "assign" }]
+		})
+		expect(branch("If a Then For Each v In c: Foo v: Next Else For Each v In d: Next")).toMatchObject({
+			then: [{ type: "forEach", body: [{ type: "call" }] }],
+			else: [{ type: "forEach", body: [] }]
+		})
+		expect(branch("If a Then Do While b: b = False: Loop Else Do: Loop Until c")).toMatchObject({
+			then: [{ type: "do", condition: { position: "pre" }, body: [{ type: "assign" }] }],
+			else: [{ type: "do", condition: { position: "post" } }]
+		})
+		expect(branch("If a Then While b: b = False: Wend")).toMatchObject({ then: [{ type: "while", body: [{ type: "assign" }] }] })
+		expect(branch("If a Then With b: .c = 1: End With Else x = 1")).toMatchObject({
+			then: [{ type: "with", body: [{ type: "assign" }] }],
+			else: [{ type: "assign" }]
+		})
+		expect(branch("If a Then Select Case b: Case 1: x = 1: Case Else: x = 2: End Select Else x = 3")).toMatchObject({
+			then: [{ type: "select", cases: [{ body: [{ type: "assign" }] }], elseBody: [{ type: "assign" }] }],
+			else: [{ type: "assign" }]
+		})
+		// Continued lines are one logical line.
+		expect(branch("If a Then For i = 1 To 2: _\nx = i: _\nNext")).toMatchObject({ then: [{ type: "for" }] })
+	})
+
+	it("refuses a block statement that leaves the line of a single-line If", () => {
+		const message = "Multi-line block inside a single-line If"
+
+		for (const source of [
+			"If a Then For i = 1 To 2\nx = i\nNext",
+			"If a Then For i = 1 To 2: x = i\nNext",
+			"If a Then For i = 1 To 2: x = i:\nNext",
+			"If a Then For Each v In c\nNext",
+			"If a Then Do\nLoop",
+			"If a Then x = 1 Else Do: x = 2\nLoop",
+			"If a Then While b\nWend",
+			"If a Then With b: .c = 1\nEnd With",
+			"If a Then Select Case b\nCase 1\nEnd Select",
+			"If a Then Select Case b:\nCase 1: End Select",
+			"If a Then Select Case b: Case 1\nEnd Select"
+		]) {
+			expect(parseError(`Sub A()\n${source}\nEnd Sub`), source).toMatchObject({ message, line: 2 })
+		}
+
+		expect(parseError("Sub A()\nIf a Then If b Then\nEnd If\nEnd Sub").message).toBe("Block If inside a single-line If")
+		// Else does not close a loop, and Next cannot close a For outside the If.
+		expect(parseError("Sub A()\nIf a Then For i = 1 To 2: x = i Else y = 1\nEnd Sub").message).toBe("Else without If")
+		expect(parseError("Sub A()\nFor i = 1 To 2\nIf a Then For j = 1 To 2: Next j, i\nEnd Sub").message).toBe("Next without For")
+		expect(parseError("Sub A()\nFor i = 1 To 2\nIf a Then For j = 1 To 2: Next j,\ni\nEnd Sub").message).toBe("Next without For")
 	})
 
 	it("parses Select Case with Is, To and lists", () => {
@@ -490,6 +620,48 @@ describe("macro parser: statements", () => {
 			{ type: "stop" },
 			{ type: "end" }
 		])
+	})
+
+	it("parses ReDim of an array reached through indexed elements", () => {
+		const target = (source: string): unknown => {
+			const statement = only(source)
+			const [first] = statement.type === "redim" ? statement.targets : []
+
+			return (
+				first && {
+					target: show(first.target),
+					bounds: first.bounds.map(b => [show(b.lower), show(b.upper)]),
+					as: first.asType?.key
+				}
+			)
+		}
+
+		expect(target("ReDim Preserve arr(i).items(5)")).toEqual({ target: "arr(i).items", bounds: [["_", "5"]], as: undefined })
+		expect(target("ReDim .rows(i, 2).cells(1 To 5) As String")).toEqual({
+			target: ".rows(i, 2).cells",
+			bounds: [["1", "5"]],
+			as: "string"
+		})
+		expect(target("ReDim Me.a(1).b.c(2).d(n, 1 To 3)")).toEqual({
+			target: "Me.a(1).b.c(2).d",
+			bounds: [
+				["_", "n"],
+				["1", "3"]
+			],
+			as: undefined
+		})
+		expect(target("ReDim a(1)!Row(2).items(5)")).toEqual({ target: "a(1)!Row(2).items", bounds: [["_", "5"]], as: undefined })
+		expect(only("ReDim a(1).b(2), c(3)")).toMatchObject({
+			targets: [
+				{ target: { object: { type: "index", args: [{ name: undefined, value: { value: 1 }, byVal: false }], line: 2, col: 8 } } },
+				{ target: { key: "c" } }
+			]
+		})
+		// Bounds are no index, and an element is not resized.
+		expect(parseError("Sub A()\nReDim a(1 To 2).b(3)\nEnd Sub")).toMatchObject({ message: "Expected array index", line: 2, col: 8 })
+		expect(parseError("Sub A()\nReDim a().b(3)\nEnd Sub")).toMatchObject({ message: "Expected array index", line: 2, col: 8 })
+		expect(parseError("Sub A()\nReDim a(1)(5)\nEnd Sub")).toMatchObject({ message: "Expected end of statement", line: 2, col: 11 })
+		expect(parseError("Sub A()\nReDim a(1).b\nEnd Sub").message).toBe("Expected (")
 	})
 
 	it("represents refused and unsupported statements without parsing their operands", () => {
@@ -653,7 +825,6 @@ describe("macro parser: errors and caps", () => {
 		expect(parseError("Sub A()\nLoop\nEnd Sub").message).toBe("Loop without Do")
 		expect(parseError("Sub A()\nx = 1").message).toBe("Expected End Sub")
 		expect(parseError("x = 1").message).toBe("Invalid outside procedure")
-		expect(parseError("Sub A()\nIf a Then For i = 1 To 2: Next\nEnd Sub").message).toBe("Block statement inside a single-line If")
 		expect(parseError("Sub A()\nx = #13/45/2020#\nEnd Sub").message).toBe("Invalid date literal")
 		expect(parseError("#Else\n").message).toBe("Unexpected directive")
 		expect(parseError("#If A Then\nSub X()\n#Else\nEnd Sub\n#End If").message).toBe("Expected End Sub")
@@ -683,6 +854,30 @@ describe("macro parser: errors and caps", () => {
 		const error = parseError(" ".repeat(MACRO_PROJECT_LIMITS.sourcePerModule + 1))
 
 		expect(error).toMatchObject({ message: "Module too large", line: 1, col: 1 })
+	})
+
+	it("caps the tokens of a project's modules together", () => {
+		const budget = { used: 0 }
+		const source = "Sub A()\nx = 1\nEnd Sub"
+
+		expect(parseModule(source, "M", budget).ok).toBe(true)
+
+		const tokens = budget.used
+
+		expect(tokens).toBe(12)
+		// A module that does not parse counts as well.
+		expect(parseModule("Sub A()\nx = 1\nEnd Sub Sub", "M", budget)).toMatchObject({ ok: false })
+		expect(budget.used).toBeGreaterThan(tokens * 2 - 2)
+
+		budget.used = MACRO_PARSE_LIMITS.tokensPerProject - tokens
+		expect(parseModule(source, "M", budget).ok).toBe(true)
+		expect(parseModule(`\n${source}`, "Next", budget)).toEqual({
+			ok: false,
+			error: { module: "Next", message: "Module too large", line: 2, col: 1 }
+		})
+		expect(parseModule(source, "M", budget).ok).toBe(false)
+		// A module on its own has the whole budget.
+		expect(parseModule(source, "M").ok).toBe(true)
 	})
 
 	it("parses a long flat expression without deep recursion", () => {

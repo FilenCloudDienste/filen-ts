@@ -31,7 +31,7 @@ import type {
 	VariableDeclarator,
 	Visibility
 } from "./ast"
-import { Lexer, MacroSyntaxError, type Token } from "./lexer"
+import { Lexer, MacroSyntaxError, type Token, type TokenBudget } from "./lexer"
 
 // Recursive-descent parser for one VBA or StarBasic module. Blocks and
 // expressions share one explicit nesting counter capped at MACRO_PARSE_LIMITS.nesting, so the JS stack stays
@@ -48,13 +48,14 @@ export interface MacroParseError {
 
 export type MacroParseResult = { readonly ok: true; readonly module: ModuleAst } | { readonly ok: false; readonly error: MacroParseError }
 
-export function parseModule(source: string, moduleName: string): MacroParseResult {
+// Modules of one project pass the same budget, so their tokens are capped together.
+export function parseModule(source: string, moduleName: string, project?: TokenBudget): MacroParseResult {
 	try {
 		if (source.length > MACRO_PROJECT_LIMITS.sourcePerModule) {
 			throw new MacroSyntaxError("Module too large", 1, 1)
 		}
 
-		return { ok: true, module: new Parser(source, moduleName).parseModule() }
+		return { ok: true, module: new Parser(source, moduleName, project).parseModule() }
 	} catch (error) {
 		if (error instanceof MacroSyntaxError) {
 			return { ok: false, error: { module: moduleName, message: error.message, line: error.line, col: error.col } }
@@ -86,7 +87,6 @@ const RESERVED: ReadonlySet<string> = new Set([
 	"enum",
 	"eqv",
 	"erase",
-	"event",
 	"exit",
 	"false",
 	"for",
@@ -258,11 +258,11 @@ class Parser {
 	private depth = 0
 	// `Next j, i` closes several loops: the commas still owed to enclosing For statements.
 	private pendingNext = 0
-	// Inside a single-line If, where Else ends a statement.
+	// Inside a single-line If, where Else ends a statement and no statement may leave the line.
 	private singleLine = 0
 
-	constructor(source: string, moduleName: string) {
-		this.lexer = new Lexer(source)
+	constructor(source: string, moduleName: string, project: TokenBudget | undefined) {
+		this.lexer = new Lexer(source, project)
 		this.moduleName = moduleName
 		this.tok = this.lexer.next()
 	}
@@ -339,6 +339,7 @@ class Parser {
 		const t = this.tok
 
 		if (t.kind === "newline" || this.isOp(":")) {
+			this.refuseLineEnd()
 			this.advance()
 
 			return
@@ -353,7 +354,15 @@ class Parser {
 
 	private skipSeparators(): void {
 		while (this.tok.kind === "newline" || this.isOp(":")) {
+			this.refuseLineEnd()
 			this.advance()
+		}
+	}
+
+	// A loop, With or Select after Then has to close on the same logical line.
+	private refuseLineEnd(): void {
+		if (this.singleLine > 0 && this.tok.kind === "newline") {
+			this.fail("Multi-line block inside a single-line If")
 		}
 	}
 
@@ -618,7 +627,8 @@ class Parser {
 			return this.parseConstants(t, visibility ?? "dim")
 		}
 
-		if (this.isWord("event")) {
+		// StarBasic has variables named Event.
+		if (this.isWord("event") && this.isPlainName(this.peek(1))) {
 			this.advance()
 
 			const name = this.parseDeclName("event name")
@@ -912,7 +922,9 @@ class Parser {
 				this.fail("Expected End Type")
 			}
 
-			const member = this.parseDeclName("member name")
+			// A keyword names a member when its type follows (`Type As String`).
+			const keyword = this.tok.kind === "word" && !this.isPlainName() && this.isWord("as", this.peek(1))
+			const member = keyword ? this.parseMemberName() : this.parseDeclName("member name")
 			let bounds: ArrayBound[] | undefined
 			let asType: TypeRef | undefined
 
@@ -1507,6 +1519,10 @@ class Parser {
 
 				body.push(this.parseStatement())
 
+				if (this.pendingNext > 0) {
+					this.fail("Next without For")
+				}
+
 				if (!this.atStatementEnd()) {
 					this.fail("Expected end of statement")
 				}
@@ -1552,16 +1568,9 @@ class Parser {
 		return { type: "if", branches, elseBody, singleLine: false, line: start.line, col: start.col }
 	}
 
-	private refuseInSingleLine(): void {
-		if (this.singleLine > 0) {
-			this.fail("Block statement inside a single-line If")
-		}
-	}
-
 	private parseSelect(): Statement {
 		const start = this.tok
 
-		this.refuseInSingleLine()
 		this.advance()
 		this.expectWord("case", "Expected Case")
 
@@ -1650,7 +1659,6 @@ class Parser {
 	private parseFor(): Statement {
 		const start = this.tok
 
-		this.refuseInSingleLine()
 		this.advance()
 
 		const isEnd = (): boolean => this.isWord("next")
@@ -1720,7 +1728,6 @@ class Parser {
 	private parseDo(): Statement {
 		const start = this.tok
 
-		this.refuseInSingleLine()
 		this.advance()
 
 		let condition: LoopCondition | undefined
@@ -1759,7 +1766,6 @@ class Parser {
 	private parseWhile(): Statement {
 		const start = this.tok
 
-		this.refuseInSingleLine()
 		this.advance()
 
 		const cond = this.parseExpression()
@@ -1780,7 +1786,6 @@ class Parser {
 	private parseWith(): Statement {
 		const start = this.tok
 
-		this.refuseInSingleLine()
 		this.advance()
 
 		const object = this.parseExpression()
@@ -1940,29 +1945,37 @@ class Parser {
 				}
 			}
 
-			while (this.isOp(".")) {
-				const dot = this.tok
+			let bounds: ArrayBound[]
 
-				this.advance()
+			for (;;) {
+				while (this.isOp(".") || this.isOp("!")) {
+					const { key, line, col } = this.tok
 
-				const member = this.parseMemberName()
+					this.advance()
 
-				target = {
-					type: "member",
-					object: target,
-					name: member.name,
-					key: member.key,
-					suffix: member.suffix,
-					line: dot.line,
-					col: dot.col
+					const member = this.parseMemberName()
+
+					target =
+						key === "!"
+							? { type: "bang", object: target, name: member.name, line, col }
+							: { type: "member", object: target, name: member.name, key: member.key, suffix: member.suffix, line, col }
 				}
-			}
 
-			if (target.type === "me" || !this.isOp("(")) {
-				this.fail("Expected (")
-			}
+				const open = this.tok
 
-			const bounds = this.parseBounds()
+				if (target.type === "me" || !this.isOp("(")) {
+					this.fail("Expected (")
+				}
+
+				bounds = this.parseBounds()
+
+				if (!this.isOp(".") && !this.isOp("!")) {
+					break
+				}
+
+				// The array is a member further on: this list indexes an element (`ReDim groups(i).items(n)`).
+				target = { type: "index", target, args: this.indexArguments(bounds, open), line: open.line, col: open.col }
+			}
 
 			if (bounds.length === 0) {
 				this.fail("Expected array bounds")
@@ -1985,6 +1998,22 @@ class Parser {
 		}
 
 		return { type: "redim", preserve, targets, line: start.line, col: start.col }
+	}
+
+	// Bounds that turned out to be the index of an element.
+	private indexArguments(bounds: readonly ArrayBound[], open: Token): Argument[] {
+		if (bounds.length === 0 || bounds.some(bound => bound.lower !== undefined)) {
+			this.fail("Expected array index", open)
+		}
+
+		return bounds.map(({ upper }) => ({
+			name: undefined,
+			key: undefined,
+			value: upper,
+			byVal: false,
+			line: upper.line,
+			col: upper.col
+		}))
 	}
 
 	private parseErase(): Statement {

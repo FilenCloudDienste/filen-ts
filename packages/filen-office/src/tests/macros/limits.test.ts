@@ -37,6 +37,7 @@ describe("macro limits", () => {
 	it("pins the parser caps", () => {
 		expect(MACRO_PARSE_LIMITS).toEqual({
 			tokensPerModule: 2_000_000,
+			tokensPerProject: 4_000_000,
 			identifierChars: 255,
 			continuationsPerLine: 24,
 			logicalLineChars: 65_536,
@@ -162,6 +163,7 @@ describe("macro limits", () => {
 		// A whole-project inflate can never be larger than the project cap, nor one read than the per-run cap.
 		expect(MACRO_PROJECT_LIMITS.pptInflateOutput).toBe(MACRO_PROJECT_LIMITS.projectBytes)
 		expect(MACRO_PROJECT_LIMITS.decompressedPerStream).toBeLessThanOrEqual(MACRO_PROJECT_LIMITS.decompressedPerProject)
+		expect(MACRO_PARSE_LIMITS.tokensPerModule).toBeLessThanOrEqual(MACRO_PARSE_LIMITS.tokensPerProject)
 		expect(MACRO_BRIDGE_LIMITS.cellsPerRead).toBeLessThanOrEqual(MACRO_BRIDGE_LIMITS.cellsReadPerRun)
 		expect(MACRO_BRIDGE_LIMITS.findLimitPerCall).toBeLessThanOrEqual(MACRO_BRIDGE_LIMITS.findResultsPerRun)
 		expect(MACRO_BRIDGE_LIMITS.previewCellsPerCall).toBeLessThanOrEqual(MACRO_BRIDGE_LIMITS.previewCellsPerRun)

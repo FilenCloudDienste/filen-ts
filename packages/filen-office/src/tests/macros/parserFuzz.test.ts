@@ -87,6 +87,7 @@ const SPLICES = [
 	"))))",
 	" _\n",
 	" _\r\n",
+	"&_\n",
 	"\n",
 	":",
 	":=",
@@ -150,6 +151,7 @@ const SPLICES = [
 	"Resume ",
 	"GoSub ",
 	"ReDim ",
+	"ReDim a(1).b(",
 	"Mid(s, 1) = "
 ]
 

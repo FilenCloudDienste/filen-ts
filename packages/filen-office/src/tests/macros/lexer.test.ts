@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { Lexer, MacroSyntaxError, parseDateLiteral, type Token } from "../../core/macros/lang/lexer"
+import { isMacroIdentifier, Lexer, MacroSyntaxError, parseDateLiteral, type Token } from "../../core/macros/lang/lexer"
 import { MACRO_PARSE_LIMITS } from "../../core/macros/limits"
 
 function lex(source: string): Token[] {
@@ -190,6 +190,41 @@ describe("macro lexer", () => {
 		expect(tokens[4]?.afterContinuation).toBe(false)
 	})
 
+	it("joins a continued line without a blank before the underscore", () => {
+		expect(kinds('x = "a" &_\n"b"')).toEqual(kinds('x = "a" & _\n"b"'))
+		expect(kinds("Foo 1,_\r\n2")).toEqual(kinds("Foo 1, _\r\n2"))
+		expect(kinds("Foo(_ \n1)_\n+ [a]_\n+ 2")).toEqual(kinds("Foo( _\n1) _\n+ [a] _\n+ 2"))
+		expect(lex("x = a +_\nb")[4]).toMatchObject({ key: "b", spaceBefore: true, afterContinuation: true, line: 2, col: 1 })
+		// An underscore that ends a name belongs to the name.
+		expect(kinds("foo_\nbar")).toEqual(["word:foo_", "newline", "word:bar", "newline", "eof"])
+		// A comment still needs the blank.
+		expect(kinds("a ' note_\nb")).toEqual(["word:a", "newline", "word:b", "newline", "eof"])
+		expect(lexError("x = 1" + " +_\n1".repeat(MACRO_PARSE_LIMITS.continuationsPerLine + 1)).message).toBe("Too many line continuations")
+
+		const skipped = new Lexer("Print #1, a,_\nb: c")
+
+		skipped.next()
+		skipped.skipStatementRaw()
+		expect(skipped.next().key).toBe(":")
+	})
+
+	it("reads names that start with an underscore", () => {
+		expect(lex("__proto__ = 1")[0]).toMatchObject({ kind: "word", key: "__proto__", text: "__proto__", bracketed: false })
+		expect(kinds("obj._Get(_x1)")).toEqual(["word:obj", "op:.", "word:_get", "op:(", "word:_x1", "op:)", "newline", "eof"])
+		expect(kinds("a&_b")).toEqual(["word:a", "op:&", "word:_b", "newline", "eof"])
+		expect(kinds("x = _\n_y")).toEqual(["word:x", "op:=", "word:_y", "newline", "eof"])
+		expect(lexError("_".repeat(MACRO_PARSE_LIMITS.identifierChars + 1)).message).toBe("Identifier too long")
+		// The names an action may call stay the ones VBA can store.
+		expect(isMacroIdentifier("_x")).toBe(false)
+
+		// `_Else` is a name inside skipped operands too, not the `Else` keyword.
+		const skipped = new Lexer("Print #1, _Else, x Else y")
+
+		skipped.next()
+		skipped.skipStatementRaw()
+		expect(skipped.next()).toMatchObject({ key: "else", col: 20 })
+	})
+
 	it("caps continuations per logical line", () => {
 		const ok = "x = 1" + " _\n+ 1".repeat(MACRO_PARSE_LIMITS.continuationsPerLine)
 
@@ -229,7 +264,8 @@ describe("macro lexer", () => {
 	it("refuses characters outside the language", () => {
 		expect(lexError("x = 1 ? 2").message).toBe("Invalid character")
 		expect(lexError("x = a\u0000").message).toBe("Invalid character")
-		expect(lexError("__proto__ = 1").message).toBe("Invalid character")
+		expect(lexError("x = 1 _ 2").message).toBe("Invalid character")
+		expect(lexError("x = _\t' note").message).toBe("Invalid character")
 		expect(lexError("[a\nb]").message).toBe("Invalid bracketed name")
 	})
 
