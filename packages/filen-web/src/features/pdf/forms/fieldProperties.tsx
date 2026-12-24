@@ -17,7 +17,14 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Switch } from "@/components/ui/switch"
-import { optionLines, partialName, prepareFormStore, selectedWidget, WIDGET_KIND_LABELS } from "@/features/pdf/forms/prepareForm.logic"
+import {
+	formHoldsXfa,
+	optionLines,
+	partialName,
+	prepareFormStore,
+	selectedWidget,
+	WIDGET_KIND_LABELS
+} from "@/features/pdf/forms/prepareForm.logic"
 import { deleteField } from "@/features/pdf/forms/prepareFormActions"
 import { PdfSidePanel } from "@/features/pdf/tools/pdfSidePanel"
 import { withPdfSession, type PdfToolContext, type PdfToolPanelProps } from "@/features/pdf/tools/registry"
@@ -135,24 +142,42 @@ function FieldForm({ context, widget }: { context: PdfToolContext; widget: PdfWi
 	const nameError = nameDraft.error
 	const tooltipDraft = useDraft<never>(widget.tooltip)
 	const tooltip = tooltipDraft.value
-	const maxLengthDraft = useDraft<never>(widget.maxLength === 0 ? "" : String(widget.maxLength))
+	const committedMaxLength = widget.maxLength === 0 ? "" : String(widget.maxLength)
+	const maxLengthDraft = useDraft<never>(committedMaxLength)
 	const maxLength = maxLengthDraft.value
 	const exportDraft = useDraft<true>(widget.exportValue ?? "")
 	const exportValue = exportDraft.value
 	const exportError = exportDraft.error !== null
-	const optionsDraft = useDraft<never>(optionLines(widget))
+	const committedOptions = optionLines(widget)
+	const optionsDraft = useDraft<never>(committedOptions)
 	const options = optionsDraft.value
-	const locked = widget.locked || !context.editable
+	const locked = widget.locked || !context.editable || formHoldsXfa(context.snapshot)
 	const text = widget.type === "text"
 	const button = widget.type === "checkbox" || widget.type === "radio"
 	const choice = widget.type === "combobox" || widget.type === "listbox"
+
+	// A refused value is told beside its box. A press on the page may have taken the box away (it leaves the box first,
+	// then selects, hence the microtask), or, with a kind chosen, takes it away once the new field is placed: a toast
+	// tells it then.
+	const tellWhenGone = (message: string): void => {
+		queueMicrotask(() => {
+			const { kind, selected } = store.get()
+
+			if (kind !== null || selected?.page !== widget.page || selected.id !== widget.id) toast.error(message)
+		})
+	}
+
+	const failName = (error: NameError): void => {
+		nameDraft.fail(error)
+		tellWhenGone(t(NAME_ERRORS[error]))
+	}
 
 	const update = (properties: PdfFieldProperties): void => {
 		void withPdfSession(context, session =>
 			session.dispatch("forms.updateField", { page: widget.page, widget: widget.id, properties })
 		).catch((error: unknown) => {
 			if (error instanceof Error && error.message === "forms.nameTaken") {
-				nameDraft.fail("taken")
+				failName("taken")
 
 				return
 			}
@@ -163,6 +188,9 @@ function FieldForm({ context, widget }: { context: PdfToolContext; widget: PdfWi
 	}
 
 	const commitName = (): void => {
+		// Untouched: a name with spaces around it stays as the document has it.
+		if (name === committedName) return
+
 		const next = name.trim()
 
 		if (next === committedName) return
@@ -170,7 +198,7 @@ function FieldForm({ context, widget }: { context: PdfToolContext; widget: PdfWi
 		const problem = fieldNameProblem(next)
 
 		if (problem === null) update({ name: next })
-		else nameDraft.fail(problem)
+		else failName(problem)
 	}
 
 	const flag = (key: "required" | "readOnly" | "multiline" | "editable" | "multiSelect", label: string, checked: boolean) => (
@@ -188,7 +216,10 @@ function FieldForm({ context, widget }: { context: PdfToolContext; widget: PdfWi
 	)
 
 	return (
-		<div className="flex flex-col gap-4">
+		<div
+			className="flex flex-col gap-4"
+			data-pdf-field-properties
+		>
 			<p className="text-xs text-muted-foreground">{t(WIDGET_KIND_LABELS[widget.type])}</p>
 			{widget.locked ? <p className="text-xs text-muted-foreground">{t("previewPdfFormDesignLocked")}</p> : null}
 			<div className="flex flex-col gap-1.5">
@@ -253,6 +284,8 @@ function FieldForm({ context, widget }: { context: PdfToolContext; widget: PdfWi
 							maxLengthDraft.edit(event.target.value.replace(/\D/gu, ""))
 						}}
 						onBlur={() => {
+							if (maxLength === committedMaxLength) return
+
 							const next = Math.min(PDF_FIELD_MAX_LENGTH, maxLength === "" ? 0 : Number(maxLength))
 
 							if (next !== widget.maxLength) update({ maxLength: next })
@@ -279,6 +312,7 @@ function FieldForm({ context, widget }: { context: PdfToolContext; widget: PdfWi
 							if (exportValue === widget.exportValue) return
 							if (exportValueProblem(exportValue) !== null) {
 								exportDraft.fail(true)
+								tellWhenGone(t("previewPdfFormDesignExportInvalid"))
 
 								return
 							}
@@ -305,7 +339,11 @@ function FieldForm({ context, widget }: { context: PdfToolContext; widget: PdfWi
 							optionsDraft.edit(event.target.value)
 						}}
 						onBlur={() => {
+							// Untouched: blank and repeated choices stay as the document has them.
+							if (options === committedOptions) return
+
 							const next = optionsFromLines(options, widget.options)
+
 							if (optionsKey(next) !== optionsKey(widget.options)) update({ options: next })
 						}}
 					/>

@@ -6,7 +6,8 @@ import { usePdfEditSession } from "@filen/office/react/pdfedit"
 import { cn } from "@filen/shared"
 import { Button } from "@/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
-import { PREPARE_FIELD_KINDS, PREPARE_FORM_IDLE, prepareFormStore } from "@/features/pdf/forms/prepareForm.logic"
+import { formHoldsXfa, PREPARE_FIELD_KINDS, PREPARE_FORM_IDLE, prepareFormStore } from "@/features/pdf/forms/prepareForm.logic"
+import { focusPdfPages } from "@/features/pdf/lib/toolKeys"
 import { useToolSession } from "@/features/pdf/session/useToolSession"
 import { withPdfSession, type PdfToolPanelProps } from "@/features/pdf/tools/registry"
 import { usePdfToolState } from "@/features/pdf/tools/toolState"
@@ -18,6 +19,13 @@ import { log } from "@/lib/log"
 
 const NO_PAGES = { subscribe: () => () => undefined, current: () => 0 }
 
+// The pages under the bar `control` is in (the bar is a preview surface of its own) get the focus.
+function focusPagesBeside(control: Element): void {
+	const surface = control.closest('[role="toolbar"]')?.parentElement?.closest("[data-preview-surface]")
+
+	if (surface) focusPdfPages(surface)
+}
+
 export function PrepareFormBar({ context }: PdfToolPanelProps) {
 	const { t } = useTranslation("preview")
 	const store = prepareFormStore(context.swap)
@@ -27,7 +35,7 @@ export function PrepareFormBar({ context }: PdfToolPanelProps) {
 	const pages = context.pages
 	const current = useSyncExternalStore(pages?.subscribe ?? NO_PAGES.subscribe, () => pages?.getSnapshot().current ?? NO_PAGES.current())
 	const [detecting, setDetecting] = useState(false)
-	const xfa = (snapshot?.state.form.xfa ?? "none") !== "none"
+	const xfa = formHoldsXfa(snapshot)
 	const disabled = snapshot === null || xfa || !context.editable
 
 	useEffect(
@@ -93,8 +101,13 @@ export function PrepareFormBar({ context }: PdfToolPanelProps) {
 					aria-pressed={state.kind === entry.kind}
 					className={cn(state.kind === entry.kind && "bg-accent")}
 					disabled={disabled}
-					onClick={() => {
-						store.set({ ...store.get(), kind: state.kind === entry.kind ? null : entry.kind })
+					onClick={event => {
+						const kind = state.kind === entry.kind ? null : entry.kind
+
+						store.set({ ...store.get(), kind })
+
+						// Chosen from the keyboard (a click without a count): the next Enter, on the pages, places it.
+						if (kind !== null && event.detail === 0) focusPagesBeside(event.currentTarget)
 					}}
 				>
 					<entry.icon aria-hidden="true" />

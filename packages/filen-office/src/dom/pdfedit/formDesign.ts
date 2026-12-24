@@ -648,6 +648,8 @@ export function updateFormField(
 
 // Moves or resizes a widget to `rect` (page space) and draws it again.
 export function moveFormField(document: PDFDocument, page: PDFPage, widgetObject: number, rect: PdfRect): void {
+	refuseXfa(document)
+
 	const widget = findWidget(page, widgetObject) ?? refuse("notFound")
 
 	widget.setRect([rect[0], rect[1], rect[2], rect[3]])

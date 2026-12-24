@@ -1,7 +1,7 @@
-import type { PdfAnnotationInfo, PdfRect } from "@filen/office/core/pdfedit/annotations"
+import type { PdfAnnotationInfo, PdfPoint, PdfRect } from "@filen/office/core/pdfedit/annotations"
 import { PDF_FIELD_SIZES, type PdfDesignFieldKind, type PdfWidgetSummary } from "@filen/office/core/pdfedit"
 import { centredRect, selectKey } from "@filen/office/react/pdfedit/tools"
-import { prepareFormStore, type PrepareFormStore } from "@/features/pdf/forms/prepareForm.logic"
+import { prepareFormStore, selectedWidget, type PrepareFormStore } from "@/features/pdf/forms/prepareForm.logic"
 import type { PdfToolContext, PdfToolKeyEvent } from "@/features/pdf/tools/registry"
 
 // Prepare form's changes, each one command (one undo step): a field placed, a widget moved, resized or deleted; and
@@ -44,39 +44,45 @@ export function deleteField(context: PdfToolContext, store: PrepareFormStore, pa
 	context.edit(session => session.dispatch("forms.deleteField", { page, widget }))
 }
 
-// The keys while Prepare form is in effect. With a field selected: arrows nudge it (Shift ×10), Alt+arrows resize it,
-// Delete removes it, Escape drops the selection. Without: Enter places the chosen kind of field at the centre of the
-// page in view, Escape drops the chosen kind, then ends the tool.
+// Places the chosen kind of field from the keyboard: at the centre of `page`, or, for a radio button joining the one
+// selected there, under that one while there is room (never on top of it).
+function placeFromKeys(context: PdfToolContext, store: PrepareFormStore, page: number, kind: PdfDesignFieldKind): void {
+	const box = store.boxes.get(page)
+
+	if (box === undefined) return
+
+	const size = PDF_FIELD_SIZES[kind]
+	const selected = selectedWidget(context.snapshot?.widgets.get(page), store.get().selected)
+	const shown = kind === "radio" && selected?.type === "radio" ? store.shown.get(page) : undefined
+	const under = shown !== undefined && shown.id === selected?.id ? shown.rect : null
+	const at: PdfPoint =
+		under !== null && under[3] + size.height * 1.5 <= box[3]
+			? [(under[0] + under[2]) / 2, under[3] + size.height]
+			: [(box[0] + box[2]) / 2, (box[1] + box[3]) / 2]
+
+	placeField(context, store, page, kind, centredRect(at, size.width, size.height, box), selected)
+}
+
+// The keys while Prepare form is in effect. Enter places the chosen kind of field on the page in view. With a field
+// selected: arrows nudge it (Shift ×10), Alt+arrows resize it, Delete removes it, Escape drops the selection. Without:
+// Escape drops the chosen kind, then ends the tool.
 export function prepareFormKey(event: PdfToolKeyEvent, context: PdfToolContext): boolean {
 	if (event.kind !== "down" || event.key === "Space") return false
 
 	const store = prepareFormStore(context.swap)
 	const state = store.get()
 
+	if (event.key === "Enter" && state.kind !== null) {
+		// Until the last change is answered the next field would land exactly on top of it.
+		if ((context.snapshot?.pending ?? 0) === 0) placeFromKeys(context, store, event.page, state.kind)
+
+		return true
+	}
+
 	if (state.selected === null) {
-		if (event.key === "Escape") {
-			if (state.kind === null) context.finish()
-			else store.set({ ...state, kind: null })
-
-			return true
-		}
-
-		if (event.key !== "Enter" || state.kind === null) return false
-
-		const box = store.boxes.get(event.page)
-
-		if (box !== undefined) {
-			const size = PDF_FIELD_SIZES[state.kind]
-
-			placeField(
-				context,
-				store,
-				event.page,
-				state.kind,
-				centredRect([(box[0] + box[2]) / 2, (box[1] + box[3]) / 2], size.width, size.height, box),
-				null
-			)
-		}
+		if (event.key !== "Escape") return false
+		if (state.kind === null) context.finish()
+		else store.set({ ...state, kind: null })
 
 		return true
 	}

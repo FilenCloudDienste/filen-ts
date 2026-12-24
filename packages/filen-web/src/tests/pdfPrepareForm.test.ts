@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest"
 import type { PdfCommandResult, PdfWidgetSummary } from "@filen/office/core/pdfedit"
-import { PageViewport, type PdfEditSessionModel } from "@filen/office/react/pdfedit"
+import { PageViewport, type PdfEditSessionModel, type PdfEditSnapshot } from "@filen/office/react/pdfedit"
 import { fakeToolContext } from "@/tests/support/pdfToolContext"
 import type { PdfToolContext, PdfToolKeyEvent } from "@/features/pdf/tools/registry"
 
@@ -143,6 +143,48 @@ describe("prepare form actions and keys", () => {
 		expect(prepareFormKey(key("Escape"), context)).toBe(true)
 		expect(finish).toHaveBeenCalledOnce()
 		expect(prepareFormKey(key("Enter"), context)).toBe(false)
+	})
+
+	it("places the chosen kind on Enter with a field selected too: a radio button joins the selected one, under it", () => {
+		const recorded = recording()
+		const { commands } = recorded
+		const space = pageSpace(new PageViewport({ viewBox: [0, 0, 595, 842], scale: 1, rotation: 0 }), 0)
+		const select = (selected: PdfWidgetSummary, kind: "radio" | "text", page = 0) => {
+			const context = { ...recorded.context, snapshot: { widgets: new Map([[0, [selected]]]) } as unknown as PdfEditSnapshot }
+			const store = prepareFormStore(context.swap)
+
+			store.boxes.set(0, [0, 0, 595, 842])
+			store.boxes.set(1, [0, 0, 595, 842])
+			store.shown.set(0, widgetInfo(space, selected))
+			store.set({ kind, selected: { page: 0, id: selected.id } })
+
+			expect(prepareFormKey(key("Enter", { page }), context)).toBe(true)
+
+			return commands.at(-1)?.args
+		}
+		const radio = widget({ type: "radio", field: "Group1", rect: [100, 700, 114, 714] })
+		const centre = [290.5, 414, 304.5, 428]
+
+		expect(select(radio, "radio")).toMatchObject({ page: 0, kind: "radio", group: "Group1", rect: [100, 149, 114, 163] })
+		// No room under it.
+		expect(select({ ...radio, rect: [100, 5, 114, 19] }, "radio")).toMatchObject({ group: "Group1", rect: centre })
+		// As with the pointer, a button on another page, beside another kind of field or of another kind joins none.
+		expect(select(radio, "radio", 1)).toMatchObject({ page: 1, group: null, rect: centre })
+		expect(select(widget(), "radio")).toMatchObject({ group: null, rect: centre })
+		expect(select(radio, "text")).toMatchObject({ kind: "text", group: null })
+		expect(commands).toHaveLength(5)
+	})
+
+	it("takes Enter without placing a field while the editor has not answered the last change", () => {
+		const recorded = recording()
+		const context = { ...recorded.context, snapshot: { pending: 1, widgets: new Map() } as unknown as PdfEditSnapshot }
+		const store = prepareFormStore(context.swap)
+
+		store.boxes.set(0, [0, 0, 600, 800])
+		store.set({ kind: "text", selected: null })
+
+		expect(prepareFormKey(key("Enter"), context)).toBe(true)
+		expect(recorded.commands).toHaveLength(0)
 	})
 
 	it("nudges, resizes and deletes the selected field, each one command", () => {

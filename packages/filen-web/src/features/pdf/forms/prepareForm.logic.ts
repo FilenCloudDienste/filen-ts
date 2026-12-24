@@ -2,6 +2,7 @@ import { CircleDotIcon, ListIcon, SquareCheckIcon, SquareChevronDownIcon, TextCu
 import type { PdfAnnotationInfo, PdfRect } from "@filen/office/core/pdfedit/annotations"
 import type { PdfDesignFieldKind, PdfWidgetSummary, PdfWidgetType } from "@filen/office/core/pdfedit"
 import { normalizeRect } from "@filen/office/core/pdfedit/annotations"
+import type { PdfEditSnapshot } from "@filen/office/react/pdfedit"
 import type { PageSpace } from "@/features/pdf/annotations/pageSpace.logic"
 import { pdfToolState, type PdfToolState } from "@/features/pdf/tools/toolState"
 import type { PreviewKey } from "@/lib/i18n"
@@ -77,8 +78,28 @@ export function widgetPageRect(space: PageSpace, rect: PdfWidgetSummary["rect"])
 	return normalizeRect([ax, ay, bx, by])
 }
 
-// A widget as the select tool reads it: moved and resized by its rect, unless a signature locks its field.
-export function widgetInfo(space: PageSpace, widget: PdfWidgetSummary): PdfAnnotationInfo {
+// The form holds XFA: its fields are shown but never changed (the editor refuses it, the XFA would no longer describe
+// them).
+export function formHoldsXfa(snapshot: PdfEditSnapshot | null): boolean {
+	return snapshot !== null && snapshot.state.form.xfa !== "none"
+}
+
+// Leaves the properties pane's box being edited (the pane marks its form data-pdf-field-properties), which commits its
+// text. A press on the page calls it before it changes the selection: that takes the box away before the browser would
+// move the focus off it.
+export function leaveFieldProperties(document: Document): void {
+	const focused = document.activeElement
+
+	if (
+		(focused instanceof HTMLInputElement || focused instanceof HTMLTextAreaElement) &&
+		focused.closest("[data-pdf-field-properties]") !== null
+	)
+		focused.blur()
+}
+
+// A widget as the select tool reads it: moved and resized by its rect, unless a signature locks its field or the whole
+// form is locked.
+export function widgetInfo(space: PageSpace, widget: PdfWidgetSummary, formLocked = false): PdfAnnotationInfo {
 	return {
 		page: widget.page,
 		id: widget.id,
@@ -94,7 +115,7 @@ export function widgetInfo(space: PageSpace, widget: PdfWidgetSummary): PdfAnnot
 		text: "",
 		replyTo: null,
 		geometry: "rect",
-		locked: widget.locked
+		locked: widget.locked || formLocked
 	}
 }
 

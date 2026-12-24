@@ -362,6 +362,23 @@ describe("form authoring commands", () => {
 			await expect(engine.client.call("dispatch", { command: "forms.detectFields", args: { pages: [0] } })).rejects.toMatchObject({
 				failure: "notAllowed"
 			})
+
+			const before = await widgets(engine.client)
+			const field = before[0]?.id ?? 0
+
+			for (const [command, args] of [
+				["forms.updateField", { page: 0, widget: field, properties: { required: true } }],
+				["forms.moveField", { page: 0, widget: field, rect: [300, 300, 400, 330] }],
+				["forms.deleteField", { page: 0, widget: field }]
+			] as const) {
+				await expect(engine.client.call("dispatch", { command, args })).rejects.toMatchObject({
+					failure: "notAllowed",
+					message: "forms.xfa"
+				})
+			}
+
+			expect(before).not.toEqual([])
+			expect(await widgets(engine.client)).toEqual(before)
 		},
 		TIMEOUT
 	)

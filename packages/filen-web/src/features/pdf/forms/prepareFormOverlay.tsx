@@ -16,7 +16,15 @@ import {
 	type ToolPointer
 } from "@filen/office/react/pdfedit/tools"
 import { pageLayerStyle, pageSpace } from "@/features/pdf/annotations/pageSpace.logic"
-import { designWidgets, partialName, prepareFormStore, selectedWidget, widgetInfo } from "@/features/pdf/forms/prepareForm.logic"
+import {
+	designWidgets,
+	formHoldsXfa,
+	leaveFieldProperties,
+	partialName,
+	prepareFormStore,
+	selectedWidget,
+	widgetInfo
+} from "@/features/pdf/forms/prepareForm.logic"
 import { moveField, placeField } from "@/features/pdf/forms/prepareFormActions"
 import type { PdfToolOverlayProps } from "@/features/pdf/tools/registry"
 import { usePdfToolState } from "@/features/pdf/tools/toolState"
@@ -40,7 +48,8 @@ export function PrepareFormOverlay(props: PdfToolOverlayProps) {
 	const space = pageSpace(props.viewport, 0)
 	const tolerance = HIT_SLOP_PX / Math.max(0.01, space.scale)
 	const widgets = designWidgets(props.widgets)
-	const infos = widgets.map(widget => widgetInfo(space, widget))
+	const xfa = formHoldsXfa(props.context.snapshot)
+	const infos = widgets.map(widget => widgetInfo(space, widget, xfa))
 	const selection = state.selected?.page === props.page ? state.selected : null
 	const selectedInfo = selection === null ? null : (infos.find(info => info.id === selection.id) ?? null)
 	const [, , width, height] = space.box
@@ -135,6 +144,7 @@ export function PrepareFormOverlay(props: PdfToolOverlayProps) {
 			onPointerDown={event => {
 				if (event.button !== 0) return
 
+				leaveFieldProperties(event.currentTarget.ownerDocument)
 				event.currentTarget.setPointerCapture(event.pointerId)
 				step(event, "down")
 			}}
