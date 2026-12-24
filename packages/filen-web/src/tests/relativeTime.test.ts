@@ -28,6 +28,14 @@ describe("formatRelativeTime", () => {
 		expect(formatRelativeTime(NOW - 2 * DAY, t, NOW)).toBe("relativeDaysAgo:2")
 	})
 
+	it("uses the inline keys for a label inside a sentence", () => {
+		expect(formatRelativeTime(NOW, t, NOW, { inline: true })).toBe("relativeJustNowInline")
+		expect(formatRelativeTime(NOW - 5 * 60 * 1000, t, NOW, { inline: true })).toBe("relativeMinutesAgoInline:5")
+		expect(formatRelativeTime(NOW - 3 * 60 * 60 * 1000, t, NOW, { inline: true })).toBe("relativeHoursAgoInline:3")
+		expect(formatRelativeTime(NOW - 2 * DAY, t, NOW, { inline: true })).toBe("relativeDaysAgoInline:2")
+		expect(formatRelativeTime(NOW - 7 * DAY, t, NOW, { inline: true })).toBe(formatShortDate(NOW - 7 * DAY))
+	})
+
 	it("measures against the passed clock, not the system time", () => {
 		expect(formatRelativeTime(NOW, t, NOW + 2 * 60 * 60 * 1000)).toBe("relativeHoursAgo:2")
 	})

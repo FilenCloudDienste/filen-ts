@@ -905,7 +905,7 @@ export const drive = {
 	/** Public-link dialog — empty-state title shown before a link has been created for this item */
 	driveLinkNoLinkTitle: "No public link",
 	/** Public-link dialog — empty-state description under driveLinkNoLinkTitle */
-	driveLinkNoLinkDescription: "Anyone with the link can access this item.",
+	driveLinkNoLinkDescription: "Create a link to share this item with anyone.",
 	/** Public-link dialog — error toast: a change found the link disabled on another device; nothing was saved */
 	driveLinkGoneElsewhere: "This link was disabled on another device, so your changes were not saved.",
 	/** Public-link dialog — error toast: a change found the link replaced by a new one on another device; the dialog now shows the new link */

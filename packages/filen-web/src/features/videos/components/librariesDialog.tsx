@@ -106,7 +106,7 @@ function RootCard({
 					shows > 0 ? t("videosLibraryCountsWithShows", { videos, shows: t("videosLibraryShows", { count: shows }) }) : videos,
 				scan:
 					(status?.completeAt ?? 0) > 0
-						? t("videosLibraryScanned", { time: formatRelativeTime(status?.completeAt ?? 0, tCommon, now) })
+						? t("videosLibraryScanned", { time: formatRelativeTime(status?.completeAt ?? 0, tCommon, now, { inline: true }) })
 						: t("videosLibraryNotScanned")
 			})
 		: t("videosLibrarySublineOff", { path })

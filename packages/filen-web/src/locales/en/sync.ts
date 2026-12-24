@@ -70,12 +70,14 @@ export const sync = {
 	modeTwoWayDescription: "Changes on either side sync to the other, deletions too.",
 	/** Sync mode — local to cloud */
 	modeLocalToRemote: "This device to the cloud",
-	/** Sync mode — local to cloud, description */
-	modeLocalToRemoteDescription: "Changes on this device sync to the cloud. Changes in the cloud stay there.",
+	/** Sync mode — local to cloud, description; the second sentence warns that what exists or changed only in the cloud is lost */
+	modeLocalToRemoteDescription:
+		"Changes on this device sync to the cloud, deletions too. Anything added or changed only in the cloud is deleted or overwritten.",
 	/** Sync mode — cloud to local */
 	modeRemoteToLocal: "The cloud to this device",
-	/** Sync mode — cloud to local, description */
-	modeRemoteToLocalDescription: "Changes in the cloud sync to this device. Changes on this device stay here.",
+	/** Sync mode — cloud to local, description; the second sentence warns that what exists or changed only on this device is lost */
+	modeRemoteToLocalDescription:
+		"Changes in the cloud sync to this device, deletions too. Anything added or changed only on this device is deleted or overwritten.",
 	/** Sync mode — local backup */
 	modeLocalBackup: "Back up this device",
 	/** Sync mode — local backup, description */

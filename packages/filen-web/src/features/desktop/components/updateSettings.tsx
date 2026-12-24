@@ -62,7 +62,7 @@ function UpToDate({ at }: { at: number }) {
 	const { t: tCommon } = useTranslation("common")
 	const now = useNowMinute()
 
-	return t("settingsUpdatesUpToDate", { time: formatRelativeTime(at, tCommon, now) })
+	return t("settingsUpdatesUpToDate", { time: formatRelativeTime(at, tCommon, now, { inline: true }) })
 }
 
 // Settings > Desktop > Updates: the installed version, what the updater does now and the one action that fits it. A

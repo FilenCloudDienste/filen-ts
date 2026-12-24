@@ -103,6 +103,8 @@ export const contacts = {
 	// ── Deny-request confirm ─────────────────────────────────────────────────
 	/** Deny-request confirm dialog — title; the confirm button reuses contactsActionDeny */
 	contactsDenyConfirmTitle: "Deny request?",
+	/** Deny-request confirm dialog — title for multiple requests; the confirm button reuses contactsActionDeny */
+	contactsDenySelectedConfirmTitle: "Deny requests?",
 	/** Deny-request confirm dialog — body for a single request */
 	contactsDenyConfirmBodySingle: "Are you sure you want to deny this contact request?",
 	/** Deny-request confirm dialog — body for multiple requests; {{count}} = requests being denied */
@@ -113,8 +115,14 @@ export const contacts = {
 	// ── Cancel-request confirm ───────────────────────────────────────────────
 	/** Cancel-request confirm dialog — title; the confirm button reuses contactsActionCancelRequest */
 	contactsCancelConfirmTitle: "Cancel request?",
+	/** Cancel-request confirm dialog — title for multiple requests; the confirm button is contactsCancelSelectedAction */
+	contactsCancelSelectedConfirmTitle: "Cancel requests?",
 	/** Cancel-request confirm dialog — dismiss button, keeps the request */
 	contactsCancelKeep: "Keep request",
+	/** Cancel-request confirm dialog — dismiss button for multiple requests, keeps them */
+	contactsCancelSelectedKeep: "Keep requests",
+	/** Cancel-request confirm dialog — confirm button for multiple requests */
+	contactsCancelSelectedAction: "Cancel requests",
 	/** Cancel-request confirm dialog — body for a single request */
 	contactsCancelConfirmBodySingle: "Are you sure you want to cancel this contact request?",
 	/** Cancel-request confirm dialog — body for multiple requests; {{count}} = requests being cancelled */
@@ -125,6 +133,8 @@ export const contacts = {
 	// ── Remove-contact confirm (destructive) ─────────────────────────────────
 	/** Remove-contact confirm dialog — title; the confirm button reuses contactsActionRemove */
 	contactsRemoveConfirmTitle: "Remove contact?",
+	/** Remove-contact confirm dialog — title for multiple contacts; the confirm button reuses contactsActionRemove */
+	contactsRemoveSelectedConfirmTitle: "Remove contacts?",
 	/** Remove-contact confirm dialog — body for a single contact */
 	contactsRemoveConfirmBodySingle: "Are you sure you want to remove this contact?",
 	/** Remove-contact confirm dialog — body for multiple contacts; {{count}} = contacts being removed */
@@ -135,6 +145,8 @@ export const contacts = {
 	// ── Block-contact confirm (destructive) ──────────────────────────────────
 	/** Block-contact confirm dialog — title; the confirm button reuses contactsActionBlock */
 	contactsBlockConfirmTitle: "Block contact?",
+	/** Block-contact confirm dialog — title for multiple contacts; the confirm button reuses contactsActionBlock */
+	contactsBlockSelectedConfirmTitle: "Block contacts?",
 	/** Block-contact confirm dialog — body for a single contact */
 	contactsBlockConfirmBodySingle: "Are you sure you want to block this contact?",
 	/** Block-contact confirm dialog — body for multiple contacts; {{count}} = contacts being blocked */
@@ -145,6 +157,8 @@ export const contacts = {
 	// ── Unblock-contact confirm ───────────────────────────────────────────────
 	/** Unblock-contact confirm dialog — title; the confirm button reuses contactsActionUnblock */
 	contactsUnblockConfirmTitle: "Unblock contact?",
+	/** Unblock-contact confirm dialog — title for multiple contacts; the confirm button reuses contactsActionUnblock */
+	contactsUnblockSelectedConfirmTitle: "Unblock contacts?",
 	/** Unblock-contact confirm dialog — body for a single contact */
 	contactsUnblockConfirmBodySingle: "Are you sure you want to unblock this contact?",
 	/** Unblock-contact confirm dialog — body for multiple contacts; {{count}} = contacts being unblocked */

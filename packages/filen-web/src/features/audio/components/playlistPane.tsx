@@ -482,7 +482,7 @@ function PlaylistUpdated({ updated }: { updated: number }) {
 	const { t: tCommon } = useTranslation("common")
 	const now = useNowMinute()
 
-	return t("playlistUpdated", { time: formatRelativeTime(updated, tCommon, now) })
+	return t("playlistUpdated", { time: formatRelativeTime(updated, tCommon, now, { inline: true }) })
 }
 
 interface TrackRowProps {

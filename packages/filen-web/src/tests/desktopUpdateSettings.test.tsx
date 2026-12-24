@@ -165,12 +165,12 @@ describe("update settings row", () => {
 		expect(desktop.t).toHaveBeenCalledWith("settingsUpdatesDownloadingStatus", { version: "4.0.1" })
 	})
 
-	it("the up-to-date line uses the common relative time", () => {
+	it("the up-to-date line uses the common relative time for inside a sentence", () => {
 		show({ ...idle, lastCheck: { at: NOW - 5 * 60_000, ok: true } })
 
-		expect(desktop.t).toHaveBeenCalledWith("relativeMinutesAgo", expect.objectContaining({ count: 5 }))
+		expect(desktop.t).toHaveBeenCalledWith("relativeMinutesAgoInline", expect.objectContaining({ count: 5 }))
 		expect(desktop.t).toHaveBeenCalledWith("settingsUpdatesUpToDate", {
-			time: "relativeMinutesAgo " + JSON.stringify({ count: 5 })
+			time: "relativeMinutesAgoInline " + JSON.stringify({ count: 5 })
 		})
 	})
 })

@@ -221,6 +221,15 @@ describe("playlists split view", () => {
 		expect(screen.getByRole("link", { name: /^Focus/ }).textContent).toContain("2 tracks")
 	})
 
+	it("writes a fresh update time to fit its place: alone in the row, inside a sentence in the pane", () => {
+		usePlaylistsQuery.mockReturnValue(success(TWO))
+
+		renderSplitView()
+
+		expect(screen.getByRole("link", { name: /^Road trip/ }).textContent).toContain("· Just now")
+		expect(screen.getByRole("region", { name: "Road trip" }).textContent).toContain("Updated just now")
+	})
+
 	it("selects the first playlist when no param is given", () => {
 		usePlaylistsQuery.mockReturnValue(success(TWO))
 

@@ -170,6 +170,17 @@ describe("sync copy", () => {
 		expectAllKeysExist(ROOT_WARNING_KEY, ["iCloud", "cloudStorage", "oneDrive"])
 	})
 
+	// Both modes make the destination match the source: what exists or changed only there does not survive a pass.
+	it.each([
+		["localToRemote", "only in the cloud"],
+		["remoteToLocal", "only on this device"]
+	] as const)("the %s description warns that destination-only changes are lost", (mode, where) => {
+		const description = sync[MODE_DESCRIPTION_KEY[mode] as keyof typeof sync]
+
+		expect(description).toContain(where)
+		expect(description).toMatch(/deleted or overwritten/)
+	})
+
 	it("maps every phase, mode, notice, finding, held reason, refusal, list, action and unsyncable reason", () => {
 		expectAllKeysExist(PHASE_KEY, [
 			"idle",

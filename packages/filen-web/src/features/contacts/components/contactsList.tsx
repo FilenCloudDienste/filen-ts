@@ -66,8 +66,9 @@ const LIST_PADDING_BOTTOM = 24
 
 // The per-kind dialog payload threaded through useDialogHost, widened with a `bulk` flag: every kind
 // here can be reached either from a single row's own action (bulk: false, a 1-length items array) or
-// from the bulk bar (bulk: true, the whole gated section selection) — same dialog, same title/body
-// (the count just interpolates), only the confirm handler's run-single-vs-run-bulk branch differs.
+// from the bulk bar (bulk: true, the whole gated section selection) — same dialog. Its wording follows
+// the number of items, not the flag (a mixed selection can hold one item of a section); the flag only
+// picks the confirm handler's run-single-vs-run-bulk branch.
 // Accept has no dialog kind: it never confirms (mirrors mobile), so it never reaches this host.
 type ActiveContactDialog =
 	| { kind: "deny"; bulk: boolean; items: ContactRequestIn[] }
@@ -434,7 +435,7 @@ export function ContactsList({ section }: { section: ContactsSectionFilter }) {
 		switch (activeDialog.kind) {
 			case "deny":
 				return renderConfirm({
-					title: t("contactsDenyConfirmTitle"),
+					title: t(singleOrCountKey(count, "contactsDenyConfirmTitle", "contactsDenySelectedConfirmTitle")),
 					body: t(singleOrCountKey(count, "contactsDenyConfirmBodySingle", "contactsDenyConfirmBody"), { count }),
 					confirmLabel: t("contactsActionDeny"),
 					section: "requests",
@@ -445,10 +446,10 @@ export function ContactsList({ section }: { section: ContactsSectionFilter }) {
 				})
 			case "cancel":
 				return renderConfirm({
-					title: t("contactsCancelConfirmTitle"),
+					title: t(singleOrCountKey(count, "contactsCancelConfirmTitle", "contactsCancelSelectedConfirmTitle")),
 					body: t(singleOrCountKey(count, "contactsCancelConfirmBodySingle", "contactsCancelConfirmBody"), { count }),
-					confirmLabel: t("contactsActionCancelRequest"),
-					cancelLabel: t("contactsCancelKeep"),
+					confirmLabel: t(singleOrCountKey(count, "contactsActionCancelRequest", "contactsCancelSelectedAction")),
+					cancelLabel: t(singleOrCountKey(count, "contactsCancelKeep", "contactsCancelSelectedKeep")),
 					section: "pending",
 					keys: CONTACTS_CANCEL_REQUEST,
 					items: activeDialog.items,
@@ -457,7 +458,7 @@ export function ContactsList({ section }: { section: ContactsSectionFilter }) {
 				})
 			case "remove":
 				return renderConfirm({
-					title: t("contactsRemoveConfirmTitle"),
+					title: t(singleOrCountKey(count, "contactsRemoveConfirmTitle", "contactsRemoveSelectedConfirmTitle")),
 					body: t(singleOrCountKey(count, "contactsRemoveConfirmBodySingle", "contactsRemoveConfirmBody"), { count }),
 					confirmLabel: t("contactsActionRemove"),
 					destructive: true,
@@ -469,7 +470,7 @@ export function ContactsList({ section }: { section: ContactsSectionFilter }) {
 				})
 			case "block":
 				return renderConfirm({
-					title: t("contactsBlockConfirmTitle"),
+					title: t(singleOrCountKey(count, "contactsBlockConfirmTitle", "contactsBlockSelectedConfirmTitle")),
 					body: t(singleOrCountKey(count, "contactsBlockConfirmBodySingle", "contactsBlockConfirmBody"), { count }),
 					confirmLabel: t("contactsActionBlock"),
 					destructive: true,
@@ -481,7 +482,7 @@ export function ContactsList({ section }: { section: ContactsSectionFilter }) {
 				})
 			case "unblock":
 				return renderConfirm({
-					title: t("contactsUnblockConfirmTitle"),
+					title: t(singleOrCountKey(count, "contactsUnblockConfirmTitle", "contactsUnblockSelectedConfirmTitle")),
 					body: t(singleOrCountKey(count, "contactsUnblockConfirmBodySingle", "contactsUnblockConfirmBody"), { count }),
 					confirmLabel: t("contactsActionUnblock"),
 					section: "blocked",

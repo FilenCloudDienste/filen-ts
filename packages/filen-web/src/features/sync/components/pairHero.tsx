@@ -140,7 +140,7 @@ export function PairHero({ pair }: { pair: DesktopSyncPair }) {
 	} else if (progress !== null) {
 		status.push(t("detailProgress", { done: progress.done, total: progress.total }))
 	} else if (pair.lastSyncedAt !== null) {
-		status.push(t("detailLastSynced", { time: formatRelativeTime(pair.lastSyncedAt, tCommon, now) }))
+		status.push(t("detailLastSynced", { time: formatRelativeTime(pair.lastSyncedAt, tCommon, now, { inline: true }) }))
 	}
 
 	return (

@@ -162,7 +162,7 @@ describe("LinkDialog details", () => {
 		linkState.current = null
 		renderDialog()
 
-		expect(screen.getByText("Anyone with the link can access this item.")).toBeTruthy()
+		expect(screen.getByText("Create a link to share this item with anyone.")).toBeTruthy()
 		expect(screen.getByText("End-to-end encrypted: the key after # in the link never reaches Filen's servers.")).toBeTruthy()
 	})
 

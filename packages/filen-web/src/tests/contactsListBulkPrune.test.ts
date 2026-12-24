@@ -5,7 +5,7 @@ import { createElement } from "react"
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { QueryClient } from "@tanstack/react-query"
 import type { ExternalToast } from "sonner"
-import type { Contact, ContactRequestIn } from "@filen/sdk-rs"
+import type { BlockedContact, Contact, ContactRequestIn, ContactRequestOut } from "@filen/sdk-rs"
 
 // A bulk contacts op deliberately prunes only what SUCCEEDED, so the failures stay selected and the user
 // can retry them in one click. Drive's analogous helper is pinned (bulkActionBar.test.ts's runBulkFavorite);
@@ -64,7 +64,7 @@ vi.mock("@/features/contacts/queries/contacts", () => ({
 
 import "@/lib/i18n"
 import { stubElementSize } from "@/tests/stubElementSize"
-import { EMPTY_CONTACT_SELECTION } from "@/features/contacts/lib/selection"
+import { EMPTY_CONTACT_SELECTION, type ContactSectionKey } from "@/features/contacts/lib/selection"
 import { ContactsList } from "@/features/contacts/components/contactsList"
 
 // The list is virtualized: jsdom lays nothing out, so it gets a box to window over.
@@ -91,12 +91,14 @@ const CONTACT_B = contact("contact-b", "b@example.com")
 const REQUEST_A = request("request-a", "ra@example.com")
 const REQUEST_B = request("request-b", "rb@example.com")
 
-function selectionStub(selected: { contacts?: string[]; requests?: string[] }) {
+function selectionStub(selected: Partial<Record<ContactSectionKey, string[]>>) {
 	return {
 		selection: {
 			...EMPTY_CONTACT_SELECTION,
 			contacts: new Set(selected.contacts ?? []),
-			requests: new Set(selected.requests ?? [])
+			requests: new Set(selected.requests ?? []),
+			pending: new Set(selected.pending ?? []),
+			blocked: new Set(selected.blocked ?? [])
 		},
 		activeIndexFor: () => 0,
 		registerRowRef: vi.fn(),
@@ -236,5 +238,58 @@ describe("ContactsList — bulk actions prune only what succeeded", () => {
 
 		expect(pruneSelection).toHaveBeenCalledWith("contacts", [CONTACT_A.uuid, CONTACT_B.uuid])
 		expect(toastSuccess).toHaveBeenCalledExactlyOnceWith("Removed 2 contacts", expect.anything())
+	})
+})
+
+describe("ContactsList — confirm wording follows the number of items", () => {
+	const PENDING = [request("pending-a", "pa@example.com"), request("pending-b", "pb@example.com")] as unknown as ContactRequestOut[]
+	const BLOCKED = [contact("blocked-a", "ba@example.com"), contact("blocked-b", "bb@example.com")] as unknown as BlockedContact[]
+
+	beforeEach(() => {
+		queryData.current = { contacts: [CONTACT_A, CONTACT_B], blocked: BLOCKED, incoming: [REQUEST_A, REQUEST_B], outgoing: PENDING }
+	})
+
+	it.each([
+		{ section: "requests", action: "Deny", one: "Deny request?", many: "Deny requests?", buttons: ["Cancel", "Deny"] },
+		{
+			section: "pending",
+			action: "Cancel request",
+			one: "Cancel request?",
+			many: "Cancel requests?",
+			buttons: ["Keep requests", "Cancel requests"]
+		},
+		{ section: "contacts", action: "Remove", one: "Remove contact?", many: "Remove contacts?", buttons: ["Cancel", "Remove"] },
+		{ section: "contacts", action: "Block", one: "Block contact?", many: "Block contacts?", buttons: ["Cancel", "Block"] },
+		{ section: "blocked", action: "Unblock", one: "Unblock contact?", many: "Unblock contacts?", buttons: ["Cancel", "Unblock"] }
+	] as const)("$many for two, $one for one", async ({ section, action, one, many, buttons }) => {
+		const uuids = {
+			requests: [REQUEST_A.uuid, REQUEST_B.uuid],
+			pending: PENDING.map(item => item.uuid),
+			contacts: [CONTACT_A.uuid, CONTACT_B.uuid],
+			blocked: BLOCKED.map(item => item.uuid)
+		}
+
+		useContactsListSelection.mockReturnValue(selectionStub({ [section]: uuids[section] }))
+		render(createElement(ContactsList, { section }))
+		fireEvent.click(screen.getByRole("button", { name: `${action} (2)` }))
+
+		const dialog = await screen.findByRole("alertdialog", { name: many })
+
+		for (const name of buttons) {
+			expect(within(dialog).getByRole("button", { name })).toBeTruthy()
+		}
+
+		cleanup()
+
+		// The bar opens over a mixed selection too, with a single item of this section.
+		const other = section === "contacts" ? "requests" : "contacts"
+
+		useContactsListSelection.mockReturnValue(
+			selectionStub({ [section]: uuids[section].slice(0, 1), [other]: uuids[other].slice(0, 1) })
+		)
+		render(createElement(ContactsList, { section: "all" }))
+		fireEvent.click(screen.getByRole("button", { name: `${action} (1)` }))
+
+		expect(await screen.findByRole("alertdialog", { name: one })).toBeTruthy()
 	})
 })

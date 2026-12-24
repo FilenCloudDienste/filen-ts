@@ -176,6 +176,20 @@ export const common = {
 	relativeDaysAgo_one: "{{count}} day ago",
 	/** Relative time — days ago; plural */
 	relativeDaysAgo_other: "{{count}} days ago",
+	/** Relative time inside a sentence, after words such as "Updated" or "Last synced", so written as in the middle of a sentence — under a minute old */
+	relativeJustNowInline: "just now",
+	/** Relative time inside a sentence, after words such as "Updated" or "Last synced", so written as in the middle of a sentence — minutes ago; singular */
+	relativeMinutesAgoInline_one: "{{count}} minute ago",
+	/** Relative time inside a sentence, after words such as "Updated" or "Last synced", so written as in the middle of a sentence — minutes ago; plural */
+	relativeMinutesAgoInline_other: "{{count}} minutes ago",
+	/** Relative time inside a sentence, after words such as "Updated" or "Last synced", so written as in the middle of a sentence — hours ago; singular */
+	relativeHoursAgoInline_one: "{{count}} hour ago",
+	/** Relative time inside a sentence, after words such as "Updated" or "Last synced", so written as in the middle of a sentence — hours ago; plural */
+	relativeHoursAgoInline_other: "{{count}} hours ago",
+	/** Relative time inside a sentence, after words such as "Updated" or "Last synced", so written as in the middle of a sentence — days ago; singular */
+	relativeDaysAgoInline_one: "{{count}} day ago",
+	/** Relative time inside a sentence, after words such as "Updated" or "Last synced", so written as in the middle of a sentence — days ago; plural */
+	relativeDaysAgoInline_other: "{{count}} days ago",
 
 	// Not-found page — the router's global 404, also the browser tab title for any unmatched URL
 	/** Not-found page — heading shown when a URL matches no route */
