@@ -2,7 +2,7 @@ import { setFavoritedItems, trashItems, renameItem, type ActionOutcome } from "@
 import { type BulkOutcome, type BulkProgress } from "@/lib/actions/bulk"
 import type { DriveItem } from "@/features/drive/lib/item"
 import { photosListingsUpdate } from "@/features/photos/queries/photos"
-import type { PhotoItem } from "@/features/photos/lib/captureSort"
+import { placePhotos, type PhotoItem } from "@/features/photos/lib/captureSort"
 
 export type { ActionOutcome }
 
@@ -20,15 +20,13 @@ export type { ActionOutcome }
 // (contacts/notes/audio/chats, see actions.ts's own grep-able usage) already reaches into drive's
 // action helpers the same way this file does, never the other way around.
 
-// Attribute-only refresh (a favorite flag or name changed) — replaces the row in place, never
+// Attribute-only refresh (a favorite flag or name changed) — replaces the row, where its name now sorts, never
 // appends: the item may have left the listing meanwhile. Called with the favorite result of drive's
 // own item menu (tile and preview) and after a rename, so the grid updates at once rather than on the
 // socket echo.
 export function patchPhoto(rootUuids: readonly string[], item: DriveItem): void {
 	if (item.type === "file") {
-		photosListingsUpdate(rootUuids, new Set([item.data.uuid]), prev =>
-			prev.map(existing => (existing.data.uuid === item.data.uuid ? item : existing))
-		)
+		photosListingsUpdate(rootUuids, new Set([item.data.uuid]), prev => placePhotos(prev, [item]))
 	}
 }
 

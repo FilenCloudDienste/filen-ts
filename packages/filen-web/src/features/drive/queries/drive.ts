@@ -3,8 +3,7 @@ import { sdkApi } from "@/lib/sdk/client"
 import { currentSocketEpoch, socketLiveSince } from "@/lib/sdk/socketSession"
 import { queryClient } from "@/queries/client"
 import { queryNow } from "@/queries/queryNow"
-import { persister } from "@/queries/persist"
-import { readSignOutPending } from "@/lib/signOutPending"
+import { createPatchedQueryWriter } from "@/queries/persistPatched"
 import { cachedQueriesWithPrefix, cachedQuery, setQueryDataKeepInvalidated } from "@/queries/patch"
 // Whole-statement `import type` here too — sdk.worker.ts's own top-level code pulls in
 // @filen/sdk-rs as a real value import, same elision hazard as above.
@@ -836,9 +835,9 @@ function applyPatches(queued: readonly Patch[]): void {
 			setQueryDataKeepInvalidated(query, next)
 
 			if (writeNow) {
-				persistNow(query)
+				listingWriter.now(query)
 			} else {
-				persistLater(query)
+				listingWriter.later(query)
 			}
 		}
 	}
@@ -848,121 +847,19 @@ function applyPatches(queued: readonly Patch[]): void {
 	}
 }
 
-// The persister writes a query's row only after its read: a listing patched since (a save, an upload, a
-// socket event) would come back from disk as it was read, naming versions since replaced, until the first
-// read after the next boot lands. So patched listings are written too. Serializing one blocks the main
-// thread for about 50 ms per 20,000 rows, while a bulk upload or a socket burst patches it every few hundred
-// ms, so a listing is written only once its patches pause, one listing per task, and at once when the page
-// is hidden or left, which may be the last chance (that write is async and can die with the page). A patch
-// that replaces a file's version in place (a save, a restored version: the uuid rotates) is written at once:
-// a reload before the pause would restore the row naming the version replaced, open it on a click, and swap
-// it away on the listing's first read. Such writes are rare, one per save. Never once a sign-out started:
-// its wipe must not be undone.
+// Patched listings are written to disk too (createPatchedQueryWriter): one restored as it was last read would name
+// versions since replaced. Serializing one takes about 50 ms per 20,000 rows, while a bulk upload or a socket burst
+// patches it every few hundred ms, hence the pause. A patch that replaces a file's version in place (a save, a
+// restored version: the uuid rotates) is written at once instead: a reload before the pause would restore the row
+// naming the version replaced, open it on a click, and swap it away on the listing's first read. Such writes are
+// rare, one per save.
 const LISTING_PERSIST_IDLE_MS = 2_000
-// Each patched listing not yet written, with the rows its latest patch left.
-const unpersistedListings = new Map<Query, unknown>()
-let listingPersistTimer: ReturnType<typeof setTimeout> | undefined
-let listingPersistFlushBound = false
-// Patched-listing writes issued and not yet answered by the kv store (its setItem never rejects).
-let listingWritesInFlight = 0
+const listingWriter = createPatchedQueryWriter(LISTING_PERSIST_IDLE_MS)
 
-function writeListing(query: Query): void {
-	listingWritesInFlight++
-	void persister.persistQuery(query).finally(() => {
-		listingWritesInFlight--
-	})
-}
-
-// Whether every patched listing is on disk: none waiting for its pause, none being written. A page left
-// before that comes back from disk as it was last read (pagehide's write can die with the page).
+// A page left before every patched listing is on disk comes back from disk as it was last read (pagehide's write
+// can die with the page).
 export function patchedListingsWritten(): boolean {
-	return unpersistedListings.size === 0 && listingWritesInFlight === 0
-}
-
-function persistLater(query: Query): void {
-	unpersistedListings.set(query, query.state.data)
-	clearTimeout(listingPersistTimer)
-	listingPersistTimer = setTimeout(persistIdleListings, LISTING_PERSIST_IDLE_MS)
-
-	if (!listingPersistFlushBound && typeof document !== "undefined") {
-		listingPersistFlushBound = true
-
-		window.addEventListener("pagehide", persistAllListings)
-		document.addEventListener("visibilitychange", () => {
-			if (document.visibilityState === "hidden") {
-				persistAllListings()
-			}
-		})
-	}
-}
-
-// Written at once, a read under way included (it writes again when it lands, its replay holding this patch).
-function persistNow(query: Query): void {
-	unpersistedListings.delete(query)
-
-	if (!readSignOutPending()) {
-		writeListing(query)
-	}
-}
-
-// Whether a listing's patched rows still need writing. One removed meanwhile (a sign-out, a dropped
-// listing) stays gone, and rows a read replaced were written by that read.
-function stillUnpersisted(query: Query, rows: unknown): boolean {
-	return queryClient.getQueryCache().get(query.queryHash) === query && query.state.data === rows
-}
-
-function persistIdleListings(): void {
-	listingPersistTimer = undefined
-
-	if (readSignOutPending()) {
-		unpersistedListings.clear()
-
-		return
-	}
-
-	let wrote = false
-
-	for (const [query, rows] of unpersistedListings) {
-		if (!stillUnpersisted(query, rows)) {
-			unpersistedListings.delete(query)
-		} else if (query.state.fetchStatus !== "fetching") {
-			unpersistedListings.delete(query)
-			writeListing(query)
-
-			wrote = true
-
-			break
-		}
-		// Else its read under way writes the rows, patches included, or fails and leaves them to the next pass.
-	}
-
-	if (unpersistedListings.size > 0) {
-		listingPersistTimer = setTimeout(persistIdleListings, wrote ? 0 : LISTING_PERSIST_IDLE_MS)
-	}
-}
-
-function persistAllListings(): void {
-	if (unpersistedListings.size === 0) {
-		return
-	}
-
-	clearTimeout(listingPersistTimer)
-	listingPersistTimer = undefined
-
-	const pending = [...unpersistedListings]
-
-	unpersistedListings.clear()
-
-	if (readSignOutPending()) {
-		return
-	}
-
-	for (const [query, rows] of pending) {
-		// A read under way too: the page may not live to see it land.
-		if (stillUnpersisted(query, rows)) {
-			writeListing(query)
-		}
-	}
+	return listingWriter.allWritten()
 }
 
 // A bulk action's items finish one worker reply at a time, and a patch per reply would rewrite and re-render
@@ -1189,9 +1086,7 @@ export function discardListingPatches(): void {
 	listingReads.clear()
 	listingsReadThisSession.clear()
 	listingsFetchedThisSession.clear()
-	clearTimeout(listingPersistTimer)
-	listingPersistTimer = undefined
-	unpersistedListings.clear()
+	listingWriter.discard()
 }
 
 // For a patch that can't carry its whole change (a directory row whose colour no current listing holds):

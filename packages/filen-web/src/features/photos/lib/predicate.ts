@@ -1,4 +1,5 @@
-import { asDirectoryOrFile, type DriveItem } from "@/features/drive/lib/item"
+import type { DecryptedFileMeta, UuidStr } from "@filen/sdk-rs"
+import { asDirectoryOrFile, narrowItem, type DriveItem } from "@/features/drive/lib/item"
 import type { FileVerdict } from "@filen/shared"
 import {
 	CATEGORY_POLICY,
@@ -68,4 +69,23 @@ export function isPhotoCandidate(item: DriveItem): boolean {
 	}
 
 	return needsContentSniff(item, null) === "transportStream" && isPhotoItem(item, "transportStream")
+}
+
+// isPhotoCandidate of a file only whose metadata is known, as a rename's event carries it.
+export function isPhotoCandidateMeta(uuid: UuidStr, meta: DecryptedFileMeta): boolean {
+	return isPhotoCandidate(
+		narrowItem({
+			uuid,
+			stableUUID: undefined,
+			parent: uuid,
+			size: meta.size,
+			favorited: false,
+			region: "",
+			bucket: "",
+			timestamp: meta.modified,
+			chunks: 0n,
+			canMakeThumbnail: false,
+			meta: { type: "decoded", data: meta }
+		})
+	)
 }

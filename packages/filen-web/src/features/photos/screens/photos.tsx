@@ -54,7 +54,7 @@ export function PhotosScreen() {
 	// Roots that failed with nothing held while others listed: their photos are missing from what shows.
 	const unreadCount = timeline.status === "success" ? unreadPhotosRootCount(failures, isOnline) : 0
 
-	// Root-gone detection, per root: an error whose message matches DIRECTORY_NOT_FOUND_PREFIX (isRootGoneError,
+	// Root-gone detection, per root: an error saying the directory is deleted or in the trash (isRootGoneError,
 	// features/photos/lib/root.ts) AND the tab believes it's online (shouldResetRootOnError's defense-in-depth
 	// second gate) drops that root from the library — a transient network failure, or the same error while offline,
 	// leaves it untouched so a flaky fetch can never remove it.

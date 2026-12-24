@@ -102,7 +102,14 @@ import {
 	type TransferRetryState,
 	type UploadName
 } from "@filen/shared"
-import { asErrorDTO, toErrorDTO, PARENT_NOT_FOUND_PREFIX, DIRECTORY_NOT_FOUND_PREFIX, SHARED_DIRECTORY_NOT_FOUND } from "@/lib/sdk/errors"
+import {
+	asErrorDTO,
+	isOwnDirectoryGoneError,
+	toErrorDTO,
+	PARENT_NOT_FOUND_PREFIX,
+	DIRECTORY_NOT_FOUND_PREFIX,
+	SHARED_DIRECTORY_NOT_FOUND
+} from "@/lib/sdk/errors"
 import {
 	compressReportToDTO,
 	copyReportToDTO,
@@ -120,6 +127,7 @@ import { PROGRESS_THROTTLE_MS, throttle } from "@filen/shared/throttle"
 import {
 	cacheDirs,
 	cacheSharedDirContext,
+	classifyUnderRoot,
 	clearDirectoryCache,
 	evictDirs,
 	forgetFoundDirs,
@@ -1577,9 +1585,8 @@ const walkCoordinator = new WalkCoordinator<DirsAndFiles>(async dirUuid => {
 	// just trashed (or already had cached from browsing it in the chooser) resolves here as a
 	// stale-but-truthy Dir whose `parent` the trash move rewrote to the sentinel "trash" ParentUuid.
 	// Treat that exactly like a genuinely unresolvable uuid: a trashed root is just as unreachable
-	// to a recursive walk as a deleted one, and letting it fall through to listDirRecursive instead
-	// throws the SDK's own "folder is inside the trash" species:"sdk" error, which root.ts's
-	// isRootGoneError (a plain-Error message-prefix check) has no way to recognize.
+	// to a recursive walk as a deleted one, and the server would only refuse to list it. One trashed or deleted
+	// elsewhere is still cached as live, and that refusal is how it is found gone (isOwnDirectoryGoneError).
 	if (dir === undefined || dir.parent === "trash") {
 		throw new Error(`${DIRECTORY_NOT_FOUND_PREFIX}${dirUuid}`)
 	}
@@ -1587,15 +1594,32 @@ const walkCoordinator = new WalkCoordinator<DirsAndFiles>(async dirUuid => {
 	return c.listDirRecursive(dir, () => undefined)
 })
 
-// Not found, or (the SDK's refusal to list a directory inside the trash) trashed.
 function isGoneWalkError(e: unknown): boolean {
-	const dto = asErrorDTO(e)
+	return isOwnDirectoryGoneError(asErrorDTO(e))
+}
 
-	if (dto.kind === "FolderNotFound" || (dto.species === "plain" && dto.message.startsWith(DIRECTORY_NOT_FOUND_PREFIX))) {
-		return true
+// Whether directory `uuid` is gone or sits below a trashed one, read from the server up to the drive root. A trashed
+// directory is flagged before its event, what it held only later, so until then only its ancestors tell; the
+// directory cache can't, as it may predate a move.
+async function isInsideTrash(c: Client, uuid: string): Promise<boolean> {
+	const driveRootUuid = c.root().uuid
+	const seen = new Set<string>()
+	let current = uuid
+
+	while (current !== driveRootUuid && isUuid(current) && !seen.has(current)) {
+		seen.add(current)
+
+		const dir = await c.getDirOptional(current)
+
+		if (dir === undefined || dir.parent === "trash") {
+			return true
+		}
+
+		cacheDirs([dir])
+		current = dir.parent
 	}
 
-	return dto.species === "sdk" && /\btrash\b/i.test(`${dto.message} ${dto.serverMessage ?? ""} ${dto.innerMessage ?? ""}`)
+	return false
 }
 
 // A directory's ancestors as far as the directory cache knows them, nearest first. No request.
@@ -1920,8 +1944,19 @@ const api = {
 	// params are the dir and a progress callback — so a stale walk from a fast root change is discarded
 	// purely by react-query's own key-change semantics (same rationale as listDirectory's own no-signal
 	// note), never a worker-side cancel. Returns every dir of the root but only its photo files
-	// (narrowOwnedWalk).
-	async listPhotosRecursive(rootUuid: string): Promise<NormalDirsAndFiles> {
+	// (narrowOwnedWalk). `trashedDirs`: directories trashed since the last walk; one the root may sit under is looked
+	// into first (isInsideTrash), as the walk alone could still return what the trash hasn't reached yet.
+	async listPhotosRecursive(rootUuid: string, trashedDirs: string[] = []): Promise<NormalDirsAndFiles> {
+		const c = requireClient()
+		const driveRootUuid = c.root().uuid
+
+		if (
+			trashedDirs.some(uuid => classifyUnderRoot(rootUuid, uuid, driveRootUuid) !== "nonMember") &&
+			(await isInsideTrash(c, rootUuid))
+		) {
+			throw new Error(`${DIRECTORY_NOT_FOUND_PREFIX}${rootUuid}`)
+		}
+
 		return narrowOwnedWalk(await walkCoordinator.walk(rootUuid), isPhotoCandidate)
 	},
 	// A slideshow's "include subdirectories" list: the same walk (a settled one is reused), every dir but only
@@ -1932,10 +1967,11 @@ const api = {
 
 		return { dirs, files: orderSlideshowFiles(dirs, walk.files, rules, isSlideable) }
 	},
-	// Photos' socket scoping: whether every dir provably sits outside `rootUuid`, judged from the dir cache
-	// alone. Deciding to skip a refetch must never cost a round trip of its own.
-	isOutsidePhotosRoot(rootUuid: string, dirUuids: string[]): boolean {
-		return isOutsideRoot(dirUuids, rootUuid, requireClient().root().uuid)
+	// Photos' socket scoping: whether every dir provably sits outside `rootUuid`, and the root not under a
+	// directory just trashed, judged from the dir cache alone. Deciding to skip a refetch must never cost a round
+	// trip of its own.
+	isOutsidePhotosRoot(rootUuid: string, dirUuids: string[], trashedUuid?: string): boolean {
+		return isOutsideRoot(dirUuids, rootUuid, requireClient().root().uuid, trashedUuid)
 	},
 	// Backend directory create is idempotent and case-insensitive: an existing directory with this
 	// name under this parent returns ITS uuid rather than erroring (a name clash with a FILE still

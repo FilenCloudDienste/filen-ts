@@ -27,6 +27,14 @@ export function sortPhotosByCaptureDesc(items: PhotoItem[]): PhotoItem[] {
 		.map(({ item }) => item)
 }
 
+// `photos` (sorted as above) with `placed` where they sort, each instead of the row it already has: a new name alone
+// moves a row among equal capture times.
+export function placePhotos(photos: readonly PhotoItem[], placed: readonly PhotoItem[]): PhotoItem[] {
+	const uuids = new Set(placed.map(photo => photo.data.uuid))
+
+	return mergePhotosByCaptureDesc([photos.filter(photo => !uuids.has(photo.data.uuid)), sortPhotosByCaptureDesc([...placed])])
+}
+
 // Lists each sorted by sortPhotosByCaptureDesc, merged into that same order in one pass over a handful of heads. A
 // photo listed twice (it sorts next to itself) is kept once.
 export function mergePhotosByCaptureDesc(lists: readonly (readonly PhotoItem[])[]): PhotoItem[] {

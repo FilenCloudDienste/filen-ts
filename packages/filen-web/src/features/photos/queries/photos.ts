@@ -1,9 +1,11 @@
 import { useEffect, useSyncExternalStore } from "react"
-import { useQueries, type FetchStatus, type Query, type SetDataOptions } from "@tanstack/react-query"
+import { replaceEqualDeep, useQueries, type FetchStatus, type Query, type SetDataOptions } from "@tanstack/react-query"
+import type { FileMeta, UuidStr } from "@filen/sdk-rs"
 import { sdkApi } from "@/lib/sdk/client"
 import { currentSocketEpoch, socketLiveSince } from "@/lib/sdk/socketSession"
 import { queryClient } from "@/queries/client"
 import { removeQueriesAndPersisted } from "@/queries/persist"
+import { createPatchedQueryWriter } from "@/queries/persistPatched"
 import {
 	cachedQueriesWithPrefix,
 	cachedQuery,
@@ -12,12 +14,13 @@ import {
 	isReadAgainQueued,
 	setQueryDataKeepInvalidated
 } from "@/queries/patch"
-import { narrowItem, type DriveItem } from "@/features/drive/lib/item"
-import { isPhotoCandidate, isPhotoCategory } from "@/features/photos/lib/predicate"
+import { shareRows } from "@/queries/shareRows"
+import { narrowItem, withFileMeta, type DriveItem } from "@/features/drive/lib/item"
+import { isPhotoCandidate, isPhotoCandidateMeta, isPhotoCategory } from "@/features/photos/lib/predicate"
 import { subscribeFileKindVerdicts } from "@/features/drive/lib/fileKindVerdicts"
 import { itemFileKind } from "@/features/drive/lib/preview.logic"
 import { createListenerSet } from "@/lib/listenerSet"
-import { mergePhotosByCaptureDesc, sortPhotosByCaptureDesc, type PhotoItem } from "@/features/photos/lib/captureSort"
+import { mergePhotosByCaptureDesc, placePhotos, sortPhotosByCaptureDesc, type PhotoItem } from "@/features/photos/lib/captureSort"
 import { outermostOfRoots, useDirectoryRootChains } from "@/lib/directoryRoots"
 import { photoFolderPaths } from "@/features/photos/lib/search"
 import { isOwnSave } from "@/features/preview/lib/ownSaves"
@@ -41,6 +44,22 @@ export interface PhotosListing {
 	photos: PhotoItem[]
 	// Path below the root of each directory directly holding a photo, for search (photoFolderPaths).
 	folders: Record<string, string>
+}
+
+// A listing changed in place is written to disk too, or a restart shows the photos of its last walk until the next
+// one is through, and for as long as it stays offline. Serializing 50,000 photos takes about 330 ms, hence the
+// long pause.
+const LISTING_PERSIST_IDLE_MS = 30_000
+const listingWriter = createPatchedQueryWriter(LISTING_PERSIST_IDLE_MS)
+
+function patchListing(query: Query, listing: PhotosListing): void {
+	const before = query.state.data
+
+	setQueryDataKeepInvalidated(query, listing, patchDataOptions(query.queryKey[2], query))
+
+	if (query.state.data !== before) {
+		listingWriter.later(query)
+	}
 }
 
 // Roots whose latest walk ran entirely under a live socket. A persisted listing restores with its
@@ -85,6 +104,130 @@ function withFavoriteFlips(photos: PhotoItem[], flips: ReadonlyMap<string, boole
 	return next ?? photos
 }
 
+// Photos that arrive while a walk runs, by root and uuid, for its latest walk: it may have read their directory
+// before they landed, and what it returns also proves whether that directory sits under the root. A stream of
+// uploads then doesn't keep walks running back to back.
+const arrivalsDuringWalk = new Map<string, Map<string, PhotoItem>>()
+
+// Directories photos arrived in, by root and uuid: "outside" once a walk that began after such an arrival returned
+// without them, until then the event of the first arrival (photosEventSeq). The worker's directory cache holds only what
+// was browsed or walked, so for any other directory outside the root each upload into it would set off a walk. Forgotten
+// whenever a directory moved or was restored.
+const arrivalDirs = new Map<string, Map<string, number | "outside">>()
+
+function isKnownOutside(rootUuid: string, dirUuid: string): boolean {
+	return arrivalDirs.get(rootUuid)?.get(dirUuid) === "outside"
+}
+
+function noteArrivalDir(rootUuid: string, dirUuid: string, seq: number): void {
+	const noted = arrivalDirs.get(rootUuid)
+
+	if (noted === undefined) {
+		arrivalDirs.set(rootUuid, new Map([[dirUuid, seq]]))
+	} else if (!noted.has(dirUuid)) {
+		noted.set(dirUuid, seq)
+	}
+}
+
+// What a walk that began at event `walkSeq` and returned `dirs` proves about them.
+function placeArrivalDirs(rootUuid: string, dirs: ReadonlySet<string>, walkSeq: number): void {
+	const noted = arrivalDirs.get(rootUuid)
+
+	for (const [dirUuid, seq] of noted ?? []) {
+		if (dirs.has(dirUuid)) {
+			noted?.delete(dirUuid)
+		} else if (seq !== "outside" && seq <= walkSeq) {
+			noted?.set(dirUuid, "outside")
+		}
+	}
+}
+
+// Photos that arrived in a listed directory or were renamed, and listed ones that were removed (null), by root and uuid,
+// waiting to change the listing together: each write filters and lays out the whole timeline again. The latest change of
+// a photo counts, and every other event and local change lands them first (flushQueuedChanges), so it finds the
+// listing they leave.
+let queuedChanges = new Map<string, Map<string, PhotoItem | null>>()
+let queuedChangesTimer: ReturnType<typeof setTimeout> | undefined
+
+const QUEUED_CHANGES_MS = 250
+
+// `atOnce`: with nothing waiting it shows at once; the ones that follow it land together.
+function queueChange(rootUuid: string, uuid: string, photo: PhotoItem | null, atOnce: boolean): void {
+	const queued = queuedChanges.get(rootUuid)
+
+	if (queued === undefined) {
+		queuedChanges.set(rootUuid, new Map([[uuid, photo]]))
+	} else {
+		queued.set(uuid, photo)
+	}
+
+	if (queuedChangesTimer === undefined) {
+		queuedChangesTimer = setTimeout(flushQueuedChanges, QUEUED_CHANGES_MS)
+
+		if (atOnce) {
+			writeQueuedChanges()
+		}
+	}
+}
+
+// The root's row of a photo as its latest change leaves it, waiting or not.
+function latestRow(rootUuid: string, photos: readonly PhotoItem[], uuid: string): PhotoItem | undefined {
+	const waiting = queuedChanges.get(rootUuid)?.get(uuid)
+
+	return waiting === undefined ? photos.find(photo => photo.data.uuid === uuid) : (waiting ?? undefined)
+}
+
+// A photo removed while its arrival or new name still waits never lands.
+function dropQueuedRow(uuid: string): void {
+	for (const queued of queuedChanges.values()) {
+		if (queued.has(uuid)) {
+			queued.set(uuid, null)
+		}
+	}
+}
+
+function flushQueuedChanges(): void {
+	clearTimeout(queuedChangesTimer)
+	queuedChangesTimer = undefined
+	writeQueuedChanges()
+}
+
+function writeQueuedChanges(): void {
+	const queued = queuedChanges
+
+	queuedChanges = new Map()
+
+	for (const [rootUuid, changes] of queued) {
+		const query = cachedQuery(photosListingQueryKey(rootUuid))
+		const listing = query?.state.data as PhotosListing | undefined
+
+		if (query === undefined || listing === undefined) {
+			continue
+		}
+
+		const arrived = [...changes.values()].filter(photo => photo !== null)
+		const kept = listing.photos.filter(photo => !changes.has(photo.data.uuid))
+
+		if (arrived.length > 0 || kept.length < listing.photos.length) {
+			patchListing(query, { ...listing, photos: arrived.length === 0 ? kept : placePhotos(kept, arrived) })
+		}
+	}
+}
+
+// Directories trashed since the root's last walk that it may sit under. Their trash reaches it only later, so the
+// next walk is told to look (listPhotosRecursive).
+const trashedDirs = new Map<string, Set<string>>()
+
+function noteTrashedDir(rootUuid: string, dirUuid: string): void {
+	const noted = trashedDirs.get(rootUuid)
+
+	if (noted === undefined) {
+		trashedDirs.set(rootUuid, new Set([dirUuid]))
+	} else {
+		noted.add(dirUuid)
+	}
+}
+
 // Drive events counted in arrival order, and the count each root's latest walk started at: an event
 // counted before the walk under way began is already in what that walk reads, so it needs no walk after.
 let photosEventSeq = 0
@@ -96,20 +239,39 @@ const walkStartSeq = new Map<string, number>()
 export async function fetchPhotosListing(rootUuid: string): Promise<PhotosListing> {
 	const epoch = currentSocketEpoch()
 	const flips = new Map<string, boolean>()
+	const arrivals = new Map<string, PhotoItem>()
+	const trashed = [...(trashedDirs.get(rootUuid) ?? [])]
+	// Directories of what arrived meanwhile that the walk didn't return; undefined until it has.
+	let unknownDirs: string[] | undefined
 
 	flipsDuringWalks.add(flips)
-	walkStartSeq.set(rootUuid, photosEventSeq)
+	arrivalsDuringWalk.set(rootUuid, arrivals)
+
+	const walkSeq = photosEventSeq
+
+	walkStartSeq.set(rootUuid, walkSeq)
 
 	try {
-		const { dirs, files } = await sdkApi.listPhotosRecursive(rootUuid)
+		const { dirs, files } = await (trashed.length === 0
+			? sdkApi.listPhotosRecursive(rootUuid)
+			: sdkApi.listPhotosRecursive(rootUuid, trashed))
+
+		for (const dirUuid of trashed) {
+			trashedDirs.get(rootUuid)?.delete(dirUuid)
+		}
+
+		const walked = new Set([rootUuid, ...dirs.map(dir => dir.uuid)])
 
 		if (socketLiveSince(epoch)) {
 			readThisSession.add(rootUuid)
+			placeArrivalDirs(rootUuid, walked, walkSeq)
 		} else {
 			readThisSession.delete(rootUuid)
 		}
 
 		const photos = files.map(narrowItem).filter(isPhotoCandidate) as PhotoItem[]
+
+		unknownDirs = addArrivals(photos, arrivals, walked).filter(dirUuid => !isKnownOutside(rootUuid, dirUuid))
 
 		return {
 			photos: withFavoriteFlips(sortPhotosByCaptureDesc(photos), flips),
@@ -117,7 +279,67 @@ export async function fetchPhotosListing(rootUuid: string): Promise<PhotosListin
 		}
 	} finally {
 		flipsDuringWalks.delete(flips)
+
+		// A later walk of the root, which replaced a cancelled one, reads what arrived during this.
+		if (arrivalsDuringWalk.get(rootUuid) === arrivals) {
+			arrivalsDuringWalk.delete(rootUuid)
+
+			const query = cachedQuery(photosListingQueryKey(rootUuid))
+
+			if (query !== undefined && arrivals.size > 0 && unknownDirs?.length !== 0) {
+				if (unknownDirs === undefined || !readThisSession.has(rootUuid)) {
+					invalidateJoiningInFlight(query)
+				} else {
+					const seq = photosEventSeq
+
+					walkUnlessOutside(sdkApi.isOutsidePhotosRoot(rootUuid, unknownDirs), () => {
+						walkUnlessReadSince(query, rootUuid, seq)
+					})
+				}
+			}
+		}
 	}
+}
+
+// Adds the arrivals a walk missed to its photos, and returns the directories of those that sit in none it returned,
+// which says nothing about where they are.
+function addArrivals(photos: PhotoItem[], arrivals: ReadonlyMap<string, PhotoItem>, dirs: ReadonlySet<string>): string[] {
+	if (arrivals.size === 0) {
+		return []
+	}
+
+	const listed = new Set(photos.map(photo => photo.data.uuid))
+	const unknown = new Set<string>()
+
+	for (const photo of arrivals.values()) {
+		if (listed.has(photo.data.uuid)) {
+			continue
+		}
+
+		if (dirs.has(photo.data.parent)) {
+			photos.push(photo)
+		} else {
+			unknown.add(photo.data.parent)
+		}
+	}
+
+	return [...unknown]
+}
+
+// A walk that began after event `seq` already reads what it changed.
+function walkUnlessReadSince(query: Query, rootUuid: string, seq: number): void {
+	if (query.state.fetchStatus === "idle" || (walkStartSeq.get(rootUuid) ?? -1) < seq) {
+		invalidateJoiningInFlight(query)
+	}
+}
+
+// A check that fails proves nothing either.
+function walkUnlessOutside(outsideRoot: Promise<boolean>, walk: () => void): void {
+	outsideRoot.then(outside => {
+		if (!outside) {
+			walk()
+		}
+	}, walk)
 }
 
 // A full recursive walk, and drive socket events already mark the listing stale when something under the
@@ -126,13 +348,29 @@ export async function fetchPhotosListing(rootUuid: string): Promise<PhotosListin
 // may have been missed meanwhile.
 const PHOTOS_LISTING_STALE_TIME = 15 * 60 * 1000
 
+// Rows keep their identity whatever comes or goes around them (shareRows): search entries are cached per row.
+function sharePhotosListing(prev: unknown, next: unknown): unknown {
+	const before = prev as PhotosListing | undefined
+	const after = next as PhotosListing
+
+	if (before === undefined) {
+		return after
+	}
+
+	const photos = shareRows(before.photos, after.photos, photo => photo.data.uuid)
+	const folders = replaceEqualDeep(before.folders, after.folders)
+
+	return photos === before.photos && folders === before.folders ? before : { ...after, photos, folders }
+}
+
 // Key, walk and freshness in one place, so a read outside the grid (the assistant) reuses the grid's listing.
 export function photosListingQueryOptions(rootUuid: string) {
 	return {
 		queryKey: photosListingQueryKey(rootUuid),
 		queryFn: () => fetchPhotosListing(rootUuid),
 		staleTime: (query: { queryKey: ReturnType<typeof photosListingQueryKey> }) =>
-			readThisSession.has(query.queryKey[2]) ? PHOTOS_LISTING_STALE_TIME : 0
+			readThisSession.has(query.queryKey[2]) ? PHOTOS_LISTING_STALE_TIME : 0,
+		structuralSharing: sharePhotosListing
 	}
 }
 
@@ -360,6 +598,9 @@ export function forgetPhotosListings(rootUuids: readonly string[]): void {
 	for (const rootUuid of rootUuids) {
 		readThisSession.delete(rootUuid)
 		walkStartSeq.delete(rootUuid)
+		queuedChanges.delete(rootUuid)
+		trashedDirs.delete(rootUuid)
+		arrivalDirs.delete(rootUuid)
 		removeQueriesAndPersisted(queryClient, photosListingQueryKey(rootUuid))
 	}
 }
@@ -386,6 +627,9 @@ export function photosListingsUpdate(
 	touched: ReadonlySet<string>,
 	updater: (prev: PhotoItem[]) => PhotoItem[]
 ): void {
+	// A row still waiting would replace the patched one later, and one waiting to leave is listed no more.
+	flushQueuedChanges()
+
 	for (const rootUuid of rootUuids) {
 		const photos = queryClient.getQueryData<PhotosListing>(photosListingQueryKey(rootUuid))?.photos
 
@@ -400,10 +644,11 @@ export function photosListingsUpdate(
 // concerns). A cache miss (nobody has viewed this root yet) is left alone; a photos patch is the tail of
 // an action taken FROM an already-rendered grid anyway. Unlike drive's patches it still cancels a walk
 // under way, whose result may predate the patched change; an active listing walks again at once, as the
-// mutation behind the patch has resolved by now, and an inactive one stays marked for its next mount.
+// mutation behind the patch has resolved by now, and an inactive one stays marked for its next mount. The
+// caller lands the queued changes before it looks at the listing.
 export function photosListingQueryUpdate(rootUuid: string, updater: (prev: PhotoItem[]) => PhotoItem[]): void {
 	const queryKey = photosListingQueryKey(rootUuid)
-	const query = cachedQuery<PhotosListing>(queryKey)
+	const query = cachedQuery(queryKey)
 
 	if (query?.state.data === undefined) {
 		return
@@ -420,6 +665,7 @@ export function photosListingQueryUpdate(rootUuid: string, updater: (prev: Photo
 		prev => (prev === undefined ? prev : { ...prev, photos: updater(prev.photos) }),
 		patchDataOptions(rootUuid, query)
 	)
+	listingWriter.later(query)
 
 	// A queued rewalk already walks again once the cancelled one settles.
 	if (walking && query.isActive() && !isReadAgainQueued(query)) {
@@ -438,6 +684,8 @@ export function patchPhotosFavorite(item: DriveItem): void {
 	if (item.type !== "file" || !isPhotoCandidate(item)) {
 		return
 	}
+
+	flushQueuedChanges()
 
 	const flip = new Map([[item.data.uuid, item.data.favorited]])
 
@@ -459,64 +707,141 @@ export function patchPhotosFavorite(item: DriveItem): void {
 		}
 
 		// No cancel: the walk under way returns the flip too.
-		setQueryDataKeepInvalidated(query, { ...listing, photos: next }, patchDataOptions(query.queryKey[2], query))
+		patchListing(query, { ...listing, photos: next })
 	}
 }
 
 // What a drive event touched, for deciding whether a photos listing can have changed: every directory
 // it landed in or left, and the item itself. The event concerns a listing when the item is the root or
-// a photo the listing holds, or when any of `dirs` may sit under the root.
+// a photo the listing holds, when any of `dirs` may sit under the root, or when the root may sit under a
+// directory that was trashed.
 export interface PhotosEventScope {
 	dirs: readonly string[]
-	item: string
-	// The item arrived (a new file): an own save the preview already spliced in needs nothing (splicePhotoSave).
-	arrived?: boolean
+	item: UuidStr
+	// The item is a new file, this one: an own save the preview already spliced in needs nothing (splicePhotoSave).
+	arrived?: DriveItem
+	// The item is a file whose metadata is now this. Where it sits is not known, only that it stayed there.
+	meta?: Extract<FileMeta, { type: "decoded" }>
+	// The item is a directory that went to the trash with everything below it.
+	trashedDir?: boolean
+	// The item is a directory that came back from the trash with everything below it.
+	restoredDir?: boolean
 }
 
-// Refetches the whole recursive walk rather than splice-patching the event's single item in: a photo
-// three subdirectories down has no cheap membership test from a bare uuid/parent payload. A removal is
-// the exception, as it needs none: the listed photo is dropped in place. Given a scope, a listing is
-// skipped only when that is proven harmless; anything unproven invalidates. The proof reads the
-// worker's dir cache, which is only trusted for an active listing that was read this session and is
-// neither mid-walk (the walk may predate the change, so it walks once more after) nor already
-// invalidated (a missed or pending change may have left cached parent pointers stale). An inactive
-// listing is just marked stale, which costs nothing until it mounts.
+// Whether a listing that events keep current holds the file.
+function inCurrentListing(uuid: string): boolean {
+	return cachedQueriesWithPrefix(PHOTOS_LISTING_KEY_PREFIX).some(query => {
+		const rootUuid = query.queryKey[2]
+		const listing = query.state.data as PhotosListing | undefined
+
+		return (
+			typeof rootUuid === "string" &&
+			readThisSession.has(rootUuid) &&
+			query.state.fetchStatus === "idle" &&
+			!query.state.isInvalidated &&
+			listing !== undefined &&
+			latestRow(rootUuid, listing.photos, uuid) !== undefined
+		)
+	})
+}
+
+// What an event proves is patched into the listing: a photo that arrived in a directory known to hold photos,
+// one that left, or one renamed. Anything else refetches the whole recursive walk. Given a scope, a listing is
+// skipped only when that is proven harmless; anything unproven invalidates. That trusts a listing read this
+// session that is neither mid-walk (the walk may predate the change, so it walks once more after) nor already
+// invalidated (a change was missed or is pending). Where a directory sits is read from the listing or the
+// worker's dir cache, for an active listing only: an inactive one is just marked stale, which costs nothing
+// until it mounts.
 export function invalidatePhotosListing(scope: PhotosEventScope | null): void {
 	const seq = ++photosEventSeq
+	const arrived = scope?.arrived?.type === "file" ? scope.arrived : undefined
+
+	// Without directories the item itself left the tree: trashed, deleted or superseded by a new version.
+	const removed = scope?.dirs.length === 0 && scope.meta === undefined
+
+	if (removed) {
+		dropQueuedRow(scope.item)
+	} else if (arrived === undefined && scope?.meta === undefined) {
+		flushQueuedChanges()
+
+		// Only a directory that moved (which has no scope) or came back can bring another one under a root.
+		if (scope === null || scope.restoredDir === true) {
+			arrivalDirs.clear()
+		}
+	}
 
 	for (const query of cachedQueriesWithPrefix(PHOTOS_LISTING_KEY_PREFIX)) {
 		const queryKey = query.queryKey
 		const rootUuid = queryKey[2]
-		const photos = queryClient.getQueryData<PhotosListing>(queryKey)?.photos
+		const listing = queryClient.getQueryData<PhotosListing>(queryKey)
+		const photos = listing?.photos
+
+		if (arrived !== undefined && typeof rootUuid === "string") {
+			if (isKnownOutside(rootUuid, arrived.data.parent)) {
+				continue
+			}
+
+			noteArrivalDir(rootUuid, arrived.data.parent, seq)
+		}
 
 		// Read at call time: a scope check resolving later may find a walk already under way. An inactive
 		// listing is only marked, on the query itself rather than through a filter that scans the cache.
 		const invalidate = (): void => {
-			// A walk that began after this event arrived already reads what it changed.
-			if (query.state.fetchStatus !== "idle" && typeof rootUuid === "string" && (walkStartSeq.get(rootUuid) ?? -1) >= seq) {
+			if (typeof rootUuid === "string" && scope?.trashedDir !== true) {
+				walkUnlessReadSince(query, rootUuid, seq)
+
 				return
+			}
+
+			// Even a walk begun since may not see the trash, so another one is told of it.
+			if (typeof rootUuid === "string" && scope !== null) {
+				noteTrashedDir(rootUuid, scope.item)
 			}
 
 			invalidateJoiningInFlight(query)
 		}
 
 		if (query.state.fetchStatus !== "idle") {
+			const arrivals = typeof rootUuid === "string" ? arrivalsDuringWalk.get(rootUuid) : undefined
+
+			if (arrivals !== undefined && arrived !== undefined) {
+				arrivals.set(arrived.data.uuid, arrived)
+
+				continue
+			}
+
+			if (scope !== null) {
+				arrivals?.delete(scope.item)
+			}
+
+			// A name waiting from before must not replace what the walks return.
+			if (scope?.meta !== undefined) {
+				flushQueuedChanges()
+			}
+
 			invalidate()
 
 			continue
 		}
 
 		// The echo of this tab's own save, already in the listing: the row it would bring is the one there.
-		if (scope?.arrived === true && photos?.some(photo => photo.data.uuid === scope.item) === true && isOwnSave(scope.item)) {
+		if (
+			scope !== null &&
+			arrived !== undefined &&
+			photos?.some(photo => photo.data.uuid === scope.item) === true &&
+			isOwnSave(scope.item)
+		) {
 			continue
 		}
 
 		if (
 			scope === null ||
 			typeof rootUuid !== "string" ||
+			listing === undefined ||
 			photos === undefined ||
 			!readThisSession.has(rootUuid) ||
-			!query.isActive() ||
+			// Without directories the listing itself holds the whole answer.
+			(!query.isActive() && scope.dirs.length > 0) ||
 			query.state.isInvalidated
 		) {
 			invalidate()
@@ -530,32 +855,54 @@ export function invalidatePhotosListing(scope: PhotosEventScope | null): void {
 			continue
 		}
 
-		const listed = photos.some(photo => photo.data.uuid === scope.item)
+		const listed = photos.find(photo => photo.data.uuid === scope.item)
 
-		// Only the item itself was involved: a file that left the tree (trashed, deleted, superseded by a
-		// new version). A listed one just leaves the listing, whichever surface removed it; an unlisted
-		// one changes nothing.
-		if (scope.dirs.length === 0) {
-			if (listed) {
-				queryClient.setQueryData<PhotosListing>(queryKey, prev =>
-					prev === undefined ? prev : { ...prev, photos: prev.photos.filter(photo => photo.data.uuid !== scope.item) }
-				)
+		if (scope.meta !== undefined) {
+			const row = latestRow(rootUuid, photos, scope.item)
+
+			if (row !== undefined) {
+				const renamed = withFileMeta(row, scope.meta)
+
+				// The echo of a rename made here changes nothing.
+				if (replaceEqualDeep(row.data.meta, scope.meta) !== row.data.meta) {
+					queueChange(rootUuid, scope.item, renamed.type === "file" && isPhotoCandidate(renamed) ? renamed : null, true)
+				}
+			} else if (isPhotoCandidateMeta(scope.item, scope.meta.data) && !inCurrentListing(scope.item)) {
+				// It may only now have become a photo, under this root or not. One listed under another root was one already.
+				invalidate()
 			}
 
 			continue
 		}
 
-		if (listed) {
+		// A listed one just leaves the listing, whichever surface removed it; an unlisted one changes nothing.
+		if (removed) {
+			if (listed !== undefined) {
+				queueChange(rootUuid, scope.item, null, true)
+			}
+
+			continue
+		}
+
+		if (listed !== undefined) {
 			invalidate()
 
 			continue
 		}
 
-		sdkApi.isOutsidePhotosRoot(rootUuid, [...scope.dirs]).then(outside => {
-			if (!outside) {
-				invalidate()
-			}
-		}, invalidate)
+		// A directory the listing names was under the root when it was walked, and one that moves or leaves walks again.
+		if (arrived !== undefined && (arrived.data.parent === rootUuid || Object.hasOwn(listing.folders, arrived.data.parent))) {
+			queueChange(rootUuid, arrived.data.uuid, arrived, false)
+
+			continue
+		}
+
+		const outsideRoot =
+			scope.trashedDir === true
+				? sdkApi.isOutsidePhotosRoot(rootUuid, [...scope.dirs], scope.item)
+				: sdkApi.isOutsidePhotosRoot(rootUuid, [...scope.dirs])
+
+		walkUnlessOutside(outsideRoot, invalidate)
 	}
 }
 
@@ -568,6 +915,9 @@ export function splicePhotoSave(previousUuid: string, item: DriveItem, placement
 	}
 
 	const saved = item
+
+	// Its echoes can arrive before this and still wait: once they land, a listing that lost the old row lists the new one.
+	flushQueuedChanges()
 
 	for (const query of cachedQueriesWithPrefix(PHOTOS_LISTING_KEY_PREFIX)) {
 		const rootUuid = query.queryKey[2]
@@ -588,5 +938,6 @@ export function splicePhotoSave(previousUuid: string, item: DriveItem, placement
 // A dropped socket may have missed events: mark every listing stale without refetching while the socket
 // is down. The next mount, focus or event reads it again, and the scoping above stays off until it has.
 export function markPhotosListingStale(): void {
+	arrivalDirs.clear()
 	void queryClient.invalidateQueries({ queryKey: PHOTOS_LISTING_KEY_PREFIX, refetchType: "none" })
 }

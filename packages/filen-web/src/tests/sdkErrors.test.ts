@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest"
 import {
+	DIRECTORY_NOT_FOUND_PREFIX,
 	toErrorDTO,
 	asErrorDTO,
 	labelFirst,
 	isDirectoryGoneError,
+	isOwnDirectoryGoneError,
 	plainErrorDTO,
 	SHARED_DIRECTORY_NOT_FOUND,
 	type ErrorDTO
@@ -147,5 +149,22 @@ describe("isDirectoryGoneError", () => {
 		expect(isDirectoryGoneError({ species: "sdk", kind: "Server", serverCode: "internal_error", label: "", message: "" })).toBe(false)
 		// Another resource's not-found: an auth failure, not a missing directory.
 		expect(isDirectoryGoneError(toErrorDTO(live()))).toBe(false)
+	})
+})
+
+describe("isOwnDirectoryGoneError", () => {
+	it("is an unresolved, a deleted or a trashed directory", () => {
+		expect(isOwnDirectoryGoneError(plainErrorDTO(`${DIRECTORY_NOT_FOUND_PREFIX}x`))).toBe(true)
+		expect(isOwnDirectoryGoneError({ species: "sdk", kind: "FolderNotFound", label: "", message: "" })).toBe(true)
+		expect(isOwnDirectoryGoneError({ species: "sdk", kind: "Server", serverCode: "folder_inside_trash", label: "", message: "" })).toBe(
+			true
+		)
+	})
+
+	it("is no other failure, whatever its words", () => {
+		expect(isOwnDirectoryGoneError(plainErrorDTO("network down"))).toBe(false)
+		expect(isOwnDirectoryGoneError({ species: "sdk", kind: "Server", serverCode: "internal_error", label: "", message: "trash" })).toBe(
+			false
+		)
 	})
 })

@@ -275,4 +275,16 @@ describe("classifyUnderRoot", () => {
 		expect(isOutsideRoot([C, testUuid("uncached")], PHOTOS_ROOT, DRIVE_ROOT)).toBe(false)
 		expect(isOutsideRoot([], PHOTOS_ROOT, DRIVE_ROOT)).toBe(true)
 	})
+
+	it("a trashed directory above the root, or one that may be, is not outside it", () => {
+		seedTree()
+		cacheDirs([mockDir({ uuid: PHOTOS_ROOT, parent: C })])
+
+		expect(isOutsideRoot([DRIVE_ROOT], PHOTOS_ROOT, DRIVE_ROOT, C)).toBe(false)
+		expect(isOutsideRoot([DRIVE_ROOT], PHOTOS_ROOT, DRIVE_ROOT, testUuid("sibling"))).toBe(true)
+
+		evictDirs([C])
+
+		expect(isOutsideRoot([DRIVE_ROOT], PHOTOS_ROOT, DRIVE_ROOT, testUuid("sibling"))).toBe(false)
+	})
 })

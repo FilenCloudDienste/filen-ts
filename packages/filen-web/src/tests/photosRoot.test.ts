@@ -14,10 +14,8 @@ function transientDto(): ErrorDTO {
 	return { species: "plain", message: "network request failed", label: "network request failed" }
 }
 
-// A gone-directory error is never an SDK-kind error (getCachedDir/getDirOptional's own resolution
-// fails before the SDK layer is ever reached — see sdk.worker.ts's "uuid" branch) — this fixture
-// proves the message-prefix check doesn't accidentally also match an SDK error carrying an
-// unrelated kind that happens to share the same english words.
+// An SDK error is judged by its kind and server code, never its words: this fixture proves the
+// message-prefix check doesn't also match one of an unrelated kind that happens to share them.
 function sdkKindDto(kind: string): ErrorDTO {
 	return { species: "sdk", kind, message: `directory not found: x`, label: `directory not found: x` }
 }
@@ -33,6 +31,19 @@ describe("isRootGoneError", () => {
 
 	it("does not match an SDK-species error even if its message contains the same words", () => {
 		expect(isRootGoneError(sdkKindDto("network"))).toBe(false)
+	})
+
+	// A root this tab already walked is still in the worker's directory cache, so its walk reaches the server.
+	it.each(["folder_not_found", "folder_inside_trash"])("matches the server's %s for a root trashed or deleted elsewhere", serverCode => {
+		const dto: ErrorDTO = { species: "sdk", kind: "Server", message: "API Error", label: "API Error", serverCode }
+
+		expect(isRootGoneError(dto)).toBe(true)
+		expect(shouldResetRootOnError(dto, true)).toBe(true)
+		expect(shouldResetRootOnError(dto, false)).toBe(false)
+	})
+
+	it.each(["internal_error", "api_key_not_found"])("does not match the server's %s", serverCode => {
+		expect(isRootGoneError({ species: "sdk", kind: "Server", message: "API Error", label: "API Error", serverCode })).toBe(false)
 	})
 })
 

@@ -86,9 +86,13 @@ export function classifyUnderRoot(uuid: string, rootUuid: string, driveRootUuid:
 	return "unknown"
 }
 
-// True only when every one of `dirUuids` is provably outside `rootUuid`.
-export function isOutsideRoot(dirUuids: readonly string[], rootUuid: string, driveRootUuid: string): boolean {
-	return dirUuids.every(uuid => classifyUnderRoot(uuid, rootUuid, driveRootUuid) === "nonMember")
+// True only when every one of `dirUuids` is provably outside `rootUuid`, and the root provably not under
+// `trashedUuid`, a directory whose trash took everything below it.
+export function isOutsideRoot(dirUuids: readonly string[], rootUuid: string, driveRootUuid: string, trashedUuid?: string): boolean {
+	return (
+		dirUuids.every(uuid => classifyUnderRoot(uuid, rootUuid, driveRootUuid) === "nonMember") &&
+		(trashedUuid === undefined || classifyUnderRoot(rootUuid, trashedUuid, driveRootUuid) === "nonMember")
+	)
 }
 
 // Upserts every dir into both maps — the population point for every Dir the worker sees: listings,

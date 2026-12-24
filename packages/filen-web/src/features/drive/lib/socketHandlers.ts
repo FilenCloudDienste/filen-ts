@@ -188,13 +188,13 @@ const PHOTOS_INVALIDATING_EVENT_TYPES: ReadonlySet<DriveSocketEvent["inner"]["ty
 	"deleteAll"
 ])
 
-// null when the payload can't locate every end of the change, which always invalidates: a move names
-// only its destination, a file rename carries no parent (and can turn a file into a photo), and a
-// permanently deleted dir may already be gone from the dir cache. A restore's other end is the trash.
+// null when the payload can't locate every end of the change, which always invalidates: a directory's move
+// names only its destination, a permanently deleted dir may already be gone from the dir cache, and a file's new
+// metadata may not be readable. A restore's other end is the trash.
 function photosEventScope(inner: DriveSocketEvent["inner"]): PhotosEventScope | null {
 	switch (inner.type) {
 		case "fileNew":
-			return { dirs: [inner.file.parent], item: inner.file.uuid, arrived: true }
+			return { dirs: [inner.file.parent], item: inner.file.uuid, arrived: narrowItem(inner.file) }
 
 		case "fileRestore":
 			return { dirs: [inner.file.parent], item: inner.file.uuid }
@@ -212,11 +212,15 @@ function photosEventScope(inner: DriveSocketEvent["inner"]): PhotosEventScope | 
 		case "fileDeletedPermanent":
 			return { dirs: [], item: inner.uuid }
 
+		case "fileMetadataChanged":
+			return inner.metadata.type === "decoded" ? { dirs: [], item: inner.uuid, meta: inner.metadata } : null
+
+		// Everything below the directory went with it, perhaps the photos root itself.
 		case "folderTrash":
-			return { dirs: [inner.parent], item: inner.uuid }
+			return { dirs: [inner.parent], item: inner.uuid, trashedDir: true }
 
 		case "folderRestore":
-			return { dirs: [inner.dir.parent], item: inner.dir.uuid }
+			return { dirs: [inner.dir.parent], item: inner.dir.uuid, restoredDir: true }
 
 		// A rename leaves the dir where it was, so its own cached chain locates it.
 		case "folderMetadataChanged":
@@ -231,7 +235,7 @@ function photosEventScope(inner: DriveSocketEvent["inner"]): PhotosEventScope | 
 // one already; a listed photo superseded by a non-photo version leaves through its own fileArchived. Saves
 // of non-photo files (a playlist or other `.filen` JSON) would otherwise re-walk a root that contains them.
 // A uuid-only event naming a known `.filen` file (the version a save retired) can't concern photos either,
-// and would otherwise mark an unmounted photos listing for a walk on its next mount.
+// and would otherwise cost another walk when it lands during one.
 function cannotChangePhotos(inner: DriveSocketEvent["inner"]): boolean {
 	switch (inner.type) {
 		case "fileNew":
