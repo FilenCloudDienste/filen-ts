@@ -1140,8 +1140,8 @@ export class AssistantRuntime implements AssistantModel {
 		}
 	}
 
-	// Cancels a download, unloads, and removes this build's model from OPFS, and every other one that is an
-	// earlier version.
+	// Cancels a download, unloads, and removes this build's model and every other one that is an earlier version; in
+	// the desktop app every copy, the page's own and the native engine's (engineHost.ts).
 	async deleteModel(): Promise<void> {
 		writeDownloadIntent(null)
 		this.cancelDownload()

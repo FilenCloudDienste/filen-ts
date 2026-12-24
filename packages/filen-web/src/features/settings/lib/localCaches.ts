@@ -13,7 +13,8 @@ import { resetTrackTags } from "@/features/audio/store/useTrackTagsStore"
 import { TRACK_EDGES_KV_PREFIX } from "@/features/audio/lib/smoothTransitions.types"
 import { resetTrackEdges } from "@/features/audio/lib/trackEdges"
 import { trackMetadata } from "@/features/audio/lib/trackMetadata"
-import { MODEL_LOCK, MODELS_DIRECTORY, deleteModels } from "@/features/assistant/runtime/modelStore"
+import { deleteModels } from "@/features/assistant/runtime/engineHost"
+import { MODEL_LOCK, MODELS_DIRECTORY } from "@/features/assistant/runtime/modelStore"
 import { removeAssistantModel } from "@/features/assistant/store/assistantSession"
 import { useAssistantStore } from "@/features/assistant/store/useAssistantStore"
 import { callMounts } from "@/features/mounts/lib/mountsActions"
@@ -100,6 +101,14 @@ export async function measureRow(row: MeasuredRow, signal?: AbortSignal): Promis
 			return app === undefined ? null : app.browserCacheSize()
 		}
 	}
+}
+
+// The desktop app's own model files, on disk outside the origin, whichever engine runs the model now. The shell sums
+// every model but the one named, and no model has this id.
+export async function nativeModelBytes(): Promise<number> {
+	const assistant = desktopBridge()?.assistant
+
+	return assistant === undefined ? 0 : (await assistant.otherModels("none")).bytes
 }
 
 // What the origin uses in all, the measured rows and everything no row names (the database file, the old app's
@@ -262,7 +271,7 @@ export class ModelInUseError extends Error {
 
 // Removes the downloaded model through the runtime, which first stops a download and unloads it. A runtime that
 // found the device unable to run the model never looked at the disk, so a model left from before is removed directly,
-// under the lock every tab takes to run it.
+// under the lock every tab takes to run it, with the desktop app's own files.
 export async function removeModel(): Promise<void> {
 	const state = useAssistantStore.getState().modelState.kind
 

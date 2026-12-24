@@ -8,7 +8,9 @@ import { Spinner } from "@/components/ui/spinner"
 import { ConfirmDialog } from "@/components/dialogs/confirmDialog"
 import { SettingsBlock, SettingsGroup, SettingsRow } from "@/features/settings/components/settingsLayout"
 import {
+	addSizes,
 	useCacheSizes,
+	useNativeModelBytes,
 	useNetworkDriveCacheBytes,
 	useOriginUsage,
 	type RowSize
@@ -122,6 +124,7 @@ function StorageCaches() {
 	const desktop = desktopBridge() !== undefined
 	const rows = CACHE_ROWS.filter(row => desktop || !DESKTOP_ROWS.has(row))
 	const measured = useCacheSizes(rows.filter((row): row is MeasuredRow => row !== "networkDrive"))
+	const nativeModel = useNativeModelBytes()
 	const origin = useOriginUsage()
 	const networkDrive = useNetworkDriveCacheBytes()
 	const [confirm, setConfirm] = useState<Target | null>(null)
@@ -131,11 +134,14 @@ function StorageCaches() {
 		showReports(takeReportsAfterReload())
 	}, [])
 
-	const sizes: Partial<Record<CacheRow, RowSize>> = { ...measured, networkDrive }
-	const modelBytes = sizes.model
+	const modelBytes = addSizes(measured.model, nativeModel)
+	const sizes: Partial<Record<CacheRow, RowSize>> = { ...measured, model: modelBytes, networkDrive }
 	// The model row shows only while a model is on disk.
 	const visibleRows = rows.filter(row => row !== "model" || (typeof modelBytes === "number" && modelBytes > 0))
-	const usage = storageUsage({ rows: rows.map(row => [row, sizes[row]] as const), origin })
+	const usage = storageUsage({
+		rows: [...rows.map(row => [row, row === "model" ? measured.model : sizes[row]] as const), ["nativeModel", nativeModel] as const],
+		origin
+	})
 	const clearAll = clearAllRows(desktop, networkDrive)
 
 	function start(target: Target): void {

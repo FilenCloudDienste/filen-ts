@@ -1,5 +1,5 @@
 import { useQueries, useQuery } from "@tanstack/react-query"
-import { measureRow, originUsage, type CacheRow, type MeasuredRow } from "@/features/settings/lib/localCaches"
+import { measureRow, nativeModelBytes, originUsage, type CacheRow, type MeasuredRow } from "@/features/settings/lib/localCaches"
 import { STORAGE_QUERY_ROOT } from "@/features/settings/lib/storageActions"
 import { useMountsStore, useRefreshCacheUsage } from "@/features/mounts/lib/mountsStore"
 import { noDiskPersister } from "@/queries/persist"
@@ -50,6 +50,26 @@ export function useOriginUsage(): RowSize {
 	})
 
 	return query.isPending ? undefined : query.isError ? null : query.data
+}
+
+// The desktop app's own model files, 0 in a browser; under the model row's key, so measured again with it.
+export function useNativeModelBytes(): RowSize {
+	const query = useQuery<number>({
+		...SIZE_QUERY_OPTIONS,
+		queryKey: [...STORAGE_QUERY_ROOT, "model", "native"],
+		queryFn: nativeModelBytes
+	})
+
+	return query.isPending ? undefined : query.isError ? null : query.data
+}
+
+// Two parts of one row: measured once both are, unknown only when neither could be.
+export function addSizes(a: RowSize, b: RowSize): RowSize {
+	if (a === undefined || b === undefined) {
+		return undefined
+	}
+
+	return a === null && b === null ? null : (a ?? 0) + (b ?? 0)
 }
 
 // The drive cache as the shell last measured it, asked again while this is mounted; it only knows while its host runs.

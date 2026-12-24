@@ -54,12 +54,31 @@ export function otherModels(id: string): Promise<{ present: boolean; bytes: numb
 	return native === null ? opfs.otherModels(id) : native.otherModels(id)
 }
 
-// The desktop app runs the one build of the page it ships, so its other models are earlier versions: they go too.
+// Removing the model in the desktop app: the page's own copy may outlive a switch to the native engine, and the native
+// files a fallback to the worker, so both go whichever runs. The app runs the one build of the page it ships, so its
+// other models are earlier versions: they go too. A failure in one place leaves the other's removal running.
+async function deleteEveryCopy(bridge: DesktopAssistant): Promise<void> {
+	const outcomes = await Promise.allSettled([bridge.deleteModels(null), opfs.deleteModels()])
+	const failed = outcomes.find(outcome => outcome.status === "rejected")
+
+	if (failed !== undefined) {
+		throw failed.reason
+	}
+}
+
 export function deleteModelDirectory(id: string): Promise<void> {
-	return native === null ? opfs.deleteModelDirectory(id) : native.deleteModels(null)
+	const bridge = nativeAssistant()
+
+	return bridge === undefined ? opfs.deleteModelDirectory(id) : deleteEveryCopy(bridge)
 }
 
 export function deleteModels(keep: string | null = null): Promise<void> {
+	const bridge = nativeAssistant()
+
+	if (keep === null && bridge !== undefined) {
+		return deleteEveryCopy(bridge)
+	}
+
 	return native === null ? opfs.deleteModels(keep) : native.deleteModels(keep)
 }
 

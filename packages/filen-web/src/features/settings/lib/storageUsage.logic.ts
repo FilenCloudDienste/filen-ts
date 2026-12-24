@@ -1,5 +1,5 @@
 // Which rows live in the origin's storage (and so in navigator.storage.estimate()) and which on disk outside it.
-const OUTSIDE_ORIGIN = new Set<string>(["browserCache", "networkDrive"])
+const OUTSIDE_ORIGIN = new Set<string>(["browserCache", "networkDrive", "nativeModel"])
 
 export interface UsageInput<Row extends string> {
 	// A size of undefined is still measured, null could not be.
@@ -15,8 +15,8 @@ export interface Usage {
 }
 
 // "Other" is what the origin holds beyond the measured rows (the database file's own pages, another build's model,
-// leftovers no row names), floored at 0 since the browser's figure can lag right after a clear. The disk caches outside
-// the origin add to the total on top.
+// leftovers no row names), floored at 0 since the browser's figure can lag right after a clear. The disk caches and
+// model files outside the origin add to the total on top.
 export function storageUsage<Row extends string>({ rows, origin }: UsageInput<Row>): Usage {
 	let pending = origin === undefined
 	let inOrigin = 0

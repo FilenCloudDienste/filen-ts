@@ -25,6 +25,10 @@ const mocks = vi.hoisted(() => ({
 		| {
 				app: { browserCacheSize: () => Promise<number>; clearBrowserCache: () => Promise<void> }
 				mounts: { clearCache: () => Promise<DesktopMountsResult<null>> }
+				assistant?: {
+					otherModels: (id: string) => Promise<{ present: boolean; bytes: number }>
+					deleteModels: (keep: string | null) => Promise<void>
+				}
 		  }
 }))
 
@@ -52,9 +56,10 @@ vi.mock("@/features/assistant/runtime/modelStore", () => ({
 	deleteModels: mocks.deleteModels
 }))
 vi.mock("@/queries/persist", () => ({ PERSIST_FAMILY: "rq." }))
-vi.mock("@/lib/desktop", () => ({ desktopBridge: () => mocks.bridge }))
+vi.mock("@/workers/assistant.worker.ts?worker", () => ({ default: vi.fn() }))
+vi.mock("@/lib/desktop", () => ({ desktopBridge: () => mocks.bridge, desktopAssistant: () => mocks.bridge?.assistant }))
 
-const { clearAllRows, clearRow, clearRows, measureRow, removeModel, ModelInUseError, CacheClearError, CLEAR_ALL_ROWS } =
+const { clearAllRows, clearRow, clearRows, measureRow, nativeModelBytes, removeModel, ModelInUseError, CacheClearError, CLEAR_ALL_ROWS } =
 	await import("@/features/settings/lib/localCaches")
 const { VIDEO_CACHE_KV_PREFIXES } = await import("@/features/videos/lib/cacheKeys.logic")
 
@@ -89,6 +94,13 @@ function locksGranting(granted: boolean) {
 	})
 }
 
+function desktop() {
+	return {
+		app: { browserCacheSize: vi.fn(() => Promise.resolve(7)), clearBrowserCache: vi.fn(() => Promise.resolve()) },
+		mounts: { clearCache: vi.fn(() => Promise.resolve({ ok: true as const, value: null })) }
+	}
+}
+
 beforeEach(() => {
 	vi.unstubAllGlobals()
 
@@ -111,10 +123,7 @@ beforeEach(() => {
 	mocks.removeAssistantModel.mockReset().mockResolvedValue(undefined)
 	mocks.deleteModels.mockReset().mockResolvedValue(undefined)
 	mocks.modelState = "downloaded"
-	mocks.bridge = {
-		app: { browserCacheSize: vi.fn(() => Promise.resolve(7)), clearBrowserCache: vi.fn(() => Promise.resolve()) },
-		mounts: { clearCache: vi.fn(() => Promise.resolve({ ok: true as const, value: null })) }
-	}
+	mocks.bridge = desktop()
 })
 
 describe("video cache prefixes", () => {
@@ -165,6 +174,28 @@ describe("measureRow", () => {
 		mocks.bridge = undefined
 
 		expect(await measureRow("browserCache")).toBeNull()
+	})
+})
+
+describe("nativeModelBytes", () => {
+	it("is every model in the desktop app's own directory, apart from the origin's copy", async () => {
+		const assistant = {
+			otherModels: vi.fn(() => Promise.resolve({ present: true, bytes: 2_700 })),
+			deleteModels: vi.fn(() => Promise.resolve())
+		}
+
+		mocks.bridge = { ...desktop(), assistant }
+
+		expect(await nativeModelBytes()).toBe(2_700)
+		// An id the shell accepts (it refuses an empty one) and no model has.
+		expect(assistant.otherModels).toHaveBeenCalledExactlyOnceWith("none")
+		expect(await measureRow("model")).toBe(100)
+	})
+
+	it("is nothing in a browser", async () => {
+		mocks.bridge = undefined
+
+		expect(await nativeModelBytes()).toBe(0)
 	})
 })
 
@@ -320,6 +351,37 @@ describe("removeModel", () => {
 
 		expect(mocks.deleteModels).toHaveBeenCalledOnce()
 		expect(mocks.removeAssistantModel).not.toHaveBeenCalled()
+	})
+
+	it.each(["checking", "unavailable"])("removes the desktop app's own files too while the model is %s", async state => {
+		const assistant = {
+			otherModels: vi.fn(() => Promise.resolve({ present: true, bytes: 1 })),
+			deleteModels: vi.fn(() => Promise.resolve())
+		}
+
+		mocks.bridge = { ...desktop(), assistant }
+		mocks.modelState = state
+		locksGranting(true)
+
+		await removeModel()
+
+		expect(assistant.deleteModels).toHaveBeenCalledExactlyOnceWith(null)
+		expect(mocks.deleteModels).toHaveBeenCalledOnce()
+	})
+
+	it("fails when the desktop app's own files could not be removed", async () => {
+		mocks.bridge = {
+			...desktop(),
+			assistant: {
+				otherModels: vi.fn(() => Promise.resolve({ present: true, bytes: 1 })),
+				deleteModels: vi.fn(() => Promise.reject(new Error("EBUSY")))
+			}
+		}
+		mocks.modelState = "checking"
+		locksGranting(true)
+
+		await expect(removeModel()).rejects.toThrow("EBUSY")
+		expect(mocks.deleteModels).toHaveBeenCalledOnce()
 	})
 
 	it("refuses while another tab holds the model", async () => {

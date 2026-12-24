@@ -105,6 +105,19 @@ describe("storageUsage", () => {
 		expect(usage).toEqual({ total: 1075, other: 600 })
 	})
 
+	it("keeps the desktop app's own model files out of Other, and the browser's copy in the origin", () => {
+		const usage = storageUsage({
+			rows: [
+				["thumbnails", 100],
+				["model", 200],
+				["nativeModel", 2700]
+			],
+			origin: 1000
+		})
+
+		expect(usage).toEqual({ total: 3700, other: 700 })
+	})
+
 	it("floors Other at 0 when the browser's figure lags behind a clear", () => {
 		const usage = storageUsage({ rows: [["thumbnails", 500]], origin: 200 })
 

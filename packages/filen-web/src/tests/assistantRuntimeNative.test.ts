@@ -23,12 +23,12 @@ const { remote, opfs, bridge, listeners, device } = vi.hoisted(() => {
 			reprime: vi.fn(() => Promise.resolve()),
 			generate: vi.fn(() => Promise.resolve({ content: "", toolCalls: [] }))
 		},
-		opfs: { inspection: null as ModelInspection | null },
+		opfs: { inspection: null as ModelInspection | null, deleteModels: vi.fn<(keep?: string | null) => Promise<void>>() },
 		bridge: {
 			available: vi.fn(() => Promise.resolve(true)),
 			inspect: vi.fn(() => Promise.resolve({ presentBytes: 10, verifiedBytes: 10, complete: true })),
 			otherModels: vi.fn(() => Promise.resolve({ present: false, bytes: 0 })),
-			deleteModels: vi.fn(() => Promise.resolve()),
+			deleteModels: vi.fn<DesktopAssistant["deleteModels"]>(() => Promise.resolve()),
 			download: vi.fn(() => Promise.resolve({ ok: true as const, value: null })),
 			cancelDownload: vi.fn(),
 			importChunk: vi.fn(() => Promise.resolve({ ok: true as const, value: "present" as const })),
@@ -80,7 +80,7 @@ vi.mock("@/features/assistant/runtime/deviceCheck", () => ({
 vi.mock("@/features/assistant/runtime/modelStore", () => ({
 	MODEL_LOCK: "filen-assistant-model",
 	inspectModel: () => Promise.resolve(opfs.inspection ?? { presentBytes: 0, verifiedBytes: 0, complete: false }),
-	deleteModels: () => Promise.resolve(),
+	deleteModels: opfs.deleteModels,
 	deleteModelDirectory: () => Promise.resolve(),
 	otherModels: () => Promise.resolve({ present: false, bytes: 0 })
 }))
@@ -108,6 +108,8 @@ beforeEach(() => {
 	opfs.inspection = null
 	device.gpu = true
 	listeners.clear()
+	opfs.deleteModels.mockReset().mockResolvedValue(undefined)
+	bridge.deleteModels.mockClear()
 	bridge.load.mockClear()
 	bridge.release.mockClear()
 	remote.load.mockClear()
@@ -187,5 +189,44 @@ describe("assistant runtime in the desktop app", () => {
 
 		expect(remote.load).not.toHaveBeenCalled()
 		expect(assistant.getState()).toMatchObject({ kind: "error", error: "out-of-memory" })
+	})
+
+	it("removes the page's own copy together with the native one", async () => {
+		const assistant = await runtime()
+
+		await assistant.init()
+		await assistant.deleteModel()
+
+		expect(bridge.deleteModels).toHaveBeenCalledExactlyOnceWith(null)
+		expect(opfs.deleteModels).toHaveBeenCalledOnce()
+		expect(assistant.getState().kind).toBe("not-downloaded")
+	})
+
+	it("removes what the native engine left after the page's own took over", async () => {
+		bridge.load.mockResolvedValueOnce({ ok: false, error: "unavailable", message: "no backend" })
+		opfs.inspection = { presentBytes: 10, verifiedBytes: 10, complete: true }
+
+		const assistant = await runtime()
+
+		await assistant.init()
+		await assistant.load()
+		await assistant.deleteModel()
+
+		expect(bridge.deleteModels).toHaveBeenCalledExactlyOnceWith(null)
+		expect(opfs.deleteModels).toHaveBeenCalledOnce()
+	})
+
+	it("still removes the page's own copy when the native files could not be, and reports the failure", async () => {
+		bridge.load.mockResolvedValueOnce({ ok: false, error: "unavailable", message: "no backend" })
+		bridge.deleteModels.mockRejectedValueOnce(new Error("EBUSY"))
+		opfs.inspection = { presentBytes: 10, verifiedBytes: 10, complete: true }
+
+		const assistant = await runtime()
+
+		await assistant.init()
+		await assistant.load()
+
+		await expect(assistant.deleteModel()).rejects.toThrow("EBUSY")
+		expect(opfs.deleteModels).toHaveBeenCalledOnce()
 	})
 })

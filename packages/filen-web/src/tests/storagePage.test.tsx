@@ -22,7 +22,7 @@ const mocks = vi.hoisted(() => ({
 	toastSuccess: vi.fn(),
 	toastError: vi.fn(),
 	estimate: vi.fn<() => Promise<{ usage?: number }>>(),
-	bridge: undefined as undefined | { app: { browserCacheSize: () => Promise<number> }; mounts: object }
+	bridge: undefined as undefined | { app: { browserCacheSize: () => Promise<number> }; mounts: object; assistant?: object }
 }))
 
 vi.mock("sonner", () => ({ toast: { success: mocks.toastSuccess, error: mocks.toastError, info: vi.fn() } }))
@@ -58,7 +58,8 @@ vi.mock("@/features/settings/lib/cacheReload", () => ({
 	showReports: mocks.showReports,
 	takeReportsAfterReload: () => []
 }))
-vi.mock("@/lib/desktop", () => ({ desktopBridge: () => mocks.bridge }))
+vi.mock("@/workers/assistant.worker.ts?worker", () => ({ default: vi.fn() }))
+vi.mock("@/lib/desktop", () => ({ desktopBridge: () => mocks.bridge, desktopAssistant: () => mocks.bridge?.assistant }))
 
 const { queryClient } = await import("@/queries/client")
 const { useMountsStore } = await import("@/features/mounts/lib/mountsStore")
@@ -315,6 +316,58 @@ describe("Local data and caches", () => {
 		expect(refreshCacheUsage).toHaveBeenCalledTimes(1)
 		fireEvent.focus(window)
 		expect(refreshCacheUsage).toHaveBeenCalledTimes(1)
+	})
+
+	it("counts and removes the desktop app's own model files, with the browser's copy beside them", async () => {
+		let native = 2_700_000_000
+
+		mocks.bridge = {
+			app: { browserCacheSize: () => Promise.resolve(0) },
+			mounts: { refreshCacheUsage: vi.fn() },
+			assistant: { otherModels: () => Promise.resolve({ present: native > 0, bytes: native }) }
+		}
+		TREE_BYTES["models"] = 4_000_000
+		mocks.removeAssistantModel.mockImplementation(() => {
+			native = 0
+			TREE_BYTES["models"] = 0
+
+			return Promise.resolve()
+		})
+		renderPage()
+
+		await waitFor(() => {
+			expect(within(row("AI model")).getByText(formatBytes(2_704_000_000))).toBeTruthy()
+		})
+		expect(await findTotal("Used by Filen on this device")).toContain(formatBytes(2_710_000_000))
+		expect(within(row("Other")).getByText(formatBytes(10_000_000 - 3_000_000 - 1_505_000 - 3000 - 4_000_000))).toBeTruthy()
+
+		fireEvent.click(within(row("AI model")).getByRole("button", { name: "Remove: AI model" }))
+
+		const dialog = await screen.findByRole("alertdialog")
+
+		expect(within(dialog).getByText(new RegExp(formatBytes(2_704_000_000).replace(".", "\\.")))).toBeTruthy()
+		fireEvent.click(within(dialog).getByRole("button", { name: "Remove" }))
+
+		await waitFor(() => {
+			expect(screen.queryByText("AI model", { selector: "p" })).toBeNull()
+		})
+		expect(mocks.toastSuccess).toHaveBeenCalledWith("AI model removed")
+	})
+
+	it("still offers the browser's copy of the model when the shell cannot say what it holds", async () => {
+		mocks.bridge = {
+			app: { browserCacheSize: () => Promise.resolve(0) },
+			mounts: { refreshCacheUsage: vi.fn() },
+			assistant: { otherModels: () => Promise.reject(new Error("EACCES")) }
+		}
+		TREE_BYTES["models"] = 4_000_000
+		renderPage()
+
+		await waitFor(() => {
+			expect(within(row("AI model")).getByText(formatBytes(4_000_000))).toBeTruthy()
+		})
+		expect(await findTotal("Used by Filen on this device")).toContain(formatBytes(10_000_000))
+		TREE_BYTES["models"] = 0
 	})
 
 	it("asks for the drive's size again when the window gains focus, and shows none until it is measured", async () => {
