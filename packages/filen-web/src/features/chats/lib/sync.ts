@@ -433,6 +433,10 @@ export class Sync {
 
 		await this.initPromise
 
+		if (isAborted(signal)) {
+			return false
+		}
+
 		const result = await run(async () => {
 			const filtered = Object.fromEntries(Object.entries(inflightChatMessages).filter(([, { messages }]) => messages.length > 0))
 
@@ -469,6 +473,8 @@ export class Sync {
 	// queue rather than dropping everything. Then kick sync() only when disk had content AND the store
 	// still holds pending work.
 	private async restoreFromDisk(): Promise<void> {
+		// The session this restore belongs to: it may end, and a new one start, during the read below.
+		const signal = this.abortController.signal
 		const result = await run(async defer => {
 			await this.mutex.acquire()
 
@@ -487,6 +493,13 @@ export class Sync {
 			const liveBeforeMerge = useChatsInflightStore.getState().inflightMessages
 
 			useChatsInflightStore.getState().setInflightMessages(prev => mergeInflightQueuesByUnion(prev, fromDisk))
+			// The store holds everything the disk does, so writes need not wait for the prune (sends do, on the
+			// mutex). A flush already waiting holds a snapshot from before the merge: the merged store is written
+			// right behind it, and followers told what is on disk then.
+			this.resolveInit()
+			void this.flushToDisk(useChatsInflightStore.getState().inflightMessages).then(() => {
+				this.broadcastState()
+			})
 
 			if (!onlineManager.isOnline()) {
 				return true
@@ -531,7 +544,7 @@ export class Sync {
 
 		// Persist what the restore settled on (the prune, and on a promotion this tab's own unconfirmed sends,
 		// which only ever lived in its memory) so the broadcast below can list it.
-		if (result.data === true || Object.keys(useChatsInflightStore.getState().inflightMessages).length > 0) {
+		if (!isAborted(signal) && (result.data === true || Object.keys(useChatsInflightStore.getState().inflightMessages).length > 0)) {
 			await this.flushToDisk(useChatsInflightStore.getState().inflightMessages)
 		}
 

@@ -612,6 +612,36 @@ describe("notes — versions this tab builds on, and versions it does not", () =
 
 		expect(question()).toBeUndefined()
 	})
+
+	it("a question about another tab's text follows that tab's restore of the version the typing builds on: retired", async () => {
+		openNote()
+
+		const cloud = cloudOf("old")
+
+		type("old + mine")
+
+		// Another tab's writes are this browser's own pushes: its typing, then its restore from history.
+		rememberNotePush(note.uuid, hashNoteContent("Y"))
+		cloud.set("Y")
+		handleNoteEvent(contentEdited("Y", ME))
+
+		expect(question()).toEqual({ theirs: "Y" })
+
+		rememberNotePush(note.uuid, hashNoteContent("old"))
+		cloud.set("old")
+		handleNoteEvent(contentEdited("old", ME))
+
+		expect(question()).toBeUndefined()
+		expect(tabEditorDirty(note.uuid)).toBe(true)
+
+		// The typing is held back no more, and overwrites nothing newer.
+		sync.executeNow()
+		await until(() => {
+			expect(cloud.get()).toBe("old + mine")
+		})
+
+		expect(toast).not.toHaveBeenCalledWith("notes:noteOverwroteNewerRemoteChanges")
+	})
 })
 
 // This outbox plays the leader; the socket handler and tab editor play follower F.
@@ -1295,6 +1325,14 @@ describe("notes — answering about an orphan draft", () => {
 
 		expect(cloud.get()).toBe("old!")
 		expect(toast).not.toHaveBeenCalledWith("notes:noteOverwroteNewerRemoteChanges")
+	})
+
+	it("another tab's save of the version the typing builds on leaves the question: the draft is still queued", async () => {
+		await askedAboutAnOrphan()
+		rememberNotePush(note.uuid, hashNoteContent("old"))
+		handleNoteEvent(contentEdited("old", ME))
+
+		expect(question()).toEqual({ theirs: "old+f", base: hashNoteContent("old") })
 	})
 
 	it("Load theirs of it warns of no overwrite", async () => {

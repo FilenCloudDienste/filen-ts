@@ -16,11 +16,19 @@ import { onlineManager } from "@tanstack/react-query"
 import type { Note } from "@filen/sdk-rs"
 import { sdkApi } from "@/lib/sdk/client"
 import { warnIfSlow } from "@/lib/sdk/slowCall"
-import { cancelCached } from "@/queries/patch"
+import { cancelCached, invalidateCached } from "@/queries/patch"
 import { i18n } from "@/lib/i18n"
 import { forgetNotePushes, rememberNotePush } from "@/features/notes/lib/pushEchoes"
 import { heldNotes, releaseAllNoteHolds, whenNoteHoldReleased } from "@/features/notes/lib/remoteEditHolds"
-import { forgetTabEditors, tabEditorAdopts, tabEditorHasPush, tabEditorLanded, tabEditorPushed } from "@/features/notes/lib/tabEditors"
+import {
+	forgetTabEditors,
+	tabEditorAdopts,
+	tabEditorBuffer,
+	tabEditorHasPush,
+	tabEditorLanded,
+	tabEditorPushed,
+	tabEditorSynced
+} from "@/features/notes/lib/tabEditors"
 import { followContent, writeContentKeepingRemountKey } from "@/features/notes/lib/remoteContent"
 import { followShowableDrafts } from "@/features/notes/lib/showableDrafts"
 import { log } from "@/lib/log"
@@ -42,14 +50,18 @@ import {
 	type InflightEntry
 } from "@/features/notes/store/useNotesInflight"
 import {
+	continuesEntryOf,
 	INFLIGHT_NOTE_CONTENT_KV_KEY,
 	inflightContentSchema,
 	noteFailedStateSchema,
 	notePreviewFor,
 	reconcileFollower,
 	remoteEnqueueToPatch,
+	typedOnPushed,
 	type NoteFailedState,
-	type RemoteEnqueue
+	type PushedEntry,
+	type RemoteEnqueue,
+	type UnansweredPush
 } from "@/features/notes/lib/sync.logic"
 
 // A failed push is re-sent on its own only while online. Not gated on this tab being visible: the leader is
@@ -142,6 +154,9 @@ function toastGaveUp({
 
 const SYNC_DEBOUNCE_MS = 3000
 
+// Per note, how many pushes without an answer are kept.
+const MAX_UNANSWERED = 8
+
 // The sidebar row reads the pushed preview and edited time (its text, sort position and date group), and
 // the socket echo of this tab's own push leaves the row alone. Only those two fields: the Note the push
 // returns carries the metadata of the pre-push snapshot, which a socket patch may have moved on since.
@@ -228,7 +243,12 @@ export class Sync {
 	// follower's keystroke typed before it heard the push carries the pushed entry's base; ingested after
 	// the prune, it is rebased here as the prune would have (only the same tab's: another tab's entry on
 	// that base never saw the push, and its overwrite must still be told).
-	private readonly landed = new Map<string, { origin: string | undefined; from: string; to: string; upTo: number }>()
+	private readonly landed = new Map<string, PushedEntry>()
+	// Per note, the pushes sent since one last landed, oldest first: any of them may have reached the cloud with
+	// its answer lost, and what was typed on it since still carries the base from before it (typedOnPush). A
+	// follower keeps what the leader told it. One that buried a newer version leaves telling it to the next push that
+	// lands. Dropped with the note's queue.
+	private readonly unanswered = new Map<string, UnansweredPush[]>()
 	// This tab's id, the origin of every entry it queues: which push is this tab's own, exactly, whatever
 	// else it or another tab typed meanwhile, in whichever millisecond. The app's outbox is TAB_ID's.
 	private readonly tabId: string
@@ -309,6 +329,7 @@ export class Sync {
 		this.lastPushedHashes.clear()
 		this.answeredNotes.clear()
 		this.landed.clear()
+		this.unanswered.clear()
 		this.unacked = {}
 		this.pauseResend()
 		this.failedNotes.clear()
@@ -343,6 +364,7 @@ export class Sync {
 			this.transport?.sendDrop?.(noteUuid)
 		}
 
+		this.unanswered.delete(noteUuid)
 		useNotesInflightStore.getState().setInflightContent(prev => withoutKey(prev, noteUuid))
 
 		if (this.role === "leader" && this.failedNotes.delete(noteUuid)) {
@@ -553,13 +575,16 @@ export class Sync {
 		const own = newestEntry(entries)
 		const previous = newestEntry(useNotesInflightStore.getState().inflightContent[note.uuid])
 		// Typed on this tab's own previous entry, or on the orphan draft its editor showed: it carries that
-		// entry's base.
+		// entry's base, and every later keystroke the draft's origin.
 		const continues = previous !== undefined && (previous.origin === this.tabId || tabEditorAdopts(note.uuid, previous.content))
 		// Typed over another tab's draft this tab never showed: it replaces that draft, so it is based on it
 		// (not on that draft's own base, as buildInflightEntries carries). Its push then warns unless the
 		// cloud already holds the draft: the text it discards is told, never lost unseen.
 		const tag: Pick<InflightEntry, "origin" | "carriedFrom" | "baseContentHash"> = continues
-			? { origin: this.tabId, carriedFrom: previous.origin ?? "" }
+			? {
+					origin: this.tabId,
+					carriedFrom: (previous.origin === this.tabId ? previous.carriedFrom : undefined) ?? previous.origin ?? ""
+				}
 			: previous !== undefined
 				? { origin: this.tabId, baseContentHash: hashNoteContent(previous.content) }
 				: { origin: this.tabId }
@@ -596,22 +621,30 @@ export class Sync {
 	public heardPush(noteUuid: string, hash: string, detail: PushDetail = {}): void {
 		this.lastPushedHashes.set(noteUuid, hash)
 
+		if (detail.stamp !== undefined) {
+			this.recordUnanswered(noteUuid, hash, detail.stamp, detail)
+		}
+
 		if (detail.stamp !== undefined && (detail.origin === this.tabId || tabEditorAdopts(noteUuid, undefined, hash))) {
 			tabEditorPushed(noteUuid, hash, detail.stamp)
 		}
 	}
 
 	// ANY ROLE: the cloud holds `hash` for the note, pushed (or found there) by the leader from the entry
-	// `detail.stamp` of the tab `detail.origin`. When that tab is this one: its text is synced, echo or not,
-	// its content cache follows it (no editor needed, no read: this tab has the text), its entries typed on
-	// top of it build on it (the leader's prune rebased its copies the same way), and an overwrite it made
-	// is told here.
+	// `detail.stamp` of the tab `detail.origin`. When that tab is this one, or this tab's editor showed that
+	// entry as an orphan draft: its text is synced, echo or not, its content cache follows it (no editor
+	// needed, no read: this tab has the text), its entries typed on top of it build on it (the leader's prune
+	// rebased its copies the same way), and an overwrite it made is told here.
 	public heardLanded(noteUuid: string, hash: string, detail: PushDetail): void {
 		this.lastPushedHashes.set(noteUuid, hash)
+		this.unanswered.delete(noteUuid)
 
 		const stamp = detail.stamp
 
-		if (stamp === undefined || (detail.origin !== this.tabId && !tabEditorHasPush(noteUuid, stamp))) {
+		if (
+			stamp === undefined ||
+			(detail.origin !== this.tabId && !tabEditorHasPush(noteUuid, stamp) && !tabEditorAdopts(noteUuid, undefined, hash))
+		) {
 			return
 		}
 
@@ -629,7 +662,9 @@ export class Sync {
 		// arrives, carries its base, and a leader promoted meanwhile pushes it as it stands.
 		const rebase = (entries: InflightEntry[] | undefined): InflightEntry[] | undefined =>
 			entries?.map(entry =>
-				isPushed(entry) || (entry.carriedFrom === origin && entry.timestamp > stamp) ? { ...entry, baseContentHash: hash } : entry
+				isPushed(entry) || (entry.timestamp > stamp && continuesEntryOf(entry, origin))
+					? { ...entry, baseContentHash: hash }
+					: entry
 			)
 		const unacked = rebase(this.unacked[noteUuid])
 
@@ -654,6 +689,110 @@ export class Sync {
 		}
 	}
 
+	// Whether `entry` was typed on a push hashed `hash` that was never answered: the cloud holding that is no
+	// news to it.
+	public typedOnPush(noteUuid: string, entry: InflightEntry, hash: string): boolean {
+		return this.unanswered.get(noteUuid)?.some(pushed => pushed.to === hash && typedOnPushed(entry, pushed)) === true
+	}
+
+	// Once per entry, however often it is sent. One queued without a base is pushed unchecked, and so is what is
+	// typed on it.
+	private recordUnanswered(noteUuid: string, hash: string, stamp: number, { origin, base, overwrote }: PushDetail): void {
+		const sent = this.unanswered.get(noteUuid) ?? []
+		const known = sent.find(pushed => pushed.upTo === stamp && pushed.origin === origin)
+		const buried = overwrote === true
+
+		if (known !== undefined) {
+			// Sent again over a version that came since.
+			known.buried ||= buried
+		} else if (base !== undefined) {
+			this.unanswered.set(noteUuid, [...sent, { origin, from: base, to: hash, upTo: stamp, buried }].slice(-MAX_UNANSWERED))
+		}
+	}
+
+	private recordLanded(noteUuid: string, landed: InflightEntry, hash: string): void {
+		this.unanswered.delete(noteUuid)
+
+		if (landed.baseContentHash !== undefined) {
+			this.landed.set(noteUuid, {
+				origin: landed.origin,
+				from: landed.baseContentHash,
+				to: hash,
+				upTo: landed.timestamp
+			})
+		}
+	}
+
+	// LEADER: applies the restore's cloud reads to the queue. A restored entry the cloud already holds has
+	// landed (its push reached the server, the disk never heard): it is dropped like a pushed one, and the
+	// editors and entries that build on it follow. Tells whether the queue changed.
+	private settleRestored(
+		fromDisk: InflightContent,
+		cloudNoteUuids: ReadonlySet<string>,
+		cloudContentByUuid: ReadonlyMap<string, string>
+	): boolean {
+		const landed = new Map<string, { entry: InflightEntry; hash: string }>()
+
+		for (const [noteUuid, content] of cloudContentByUuid) {
+			const entry = newestEntry(fromDisk[noteUuid]?.filter(restored => restored.content === content) ?? [])
+
+			if (entry === undefined) {
+				continue
+			}
+
+			const hash = hashNoteContent(content)
+			const buffer = tabEditorBuffer(noteUuid)
+
+			landed.set(noteUuid, { entry, hash })
+			this.recordLanded(noteUuid, entry, hash)
+
+			// Before the queue drops the entry, which re-enables the content query. An editor showing another
+			// text does not build on this one.
+			if (buffer === content || tabEditorAdopts(noteUuid, content)) {
+				tabEditorSynced(noteUuid, content, hash)
+				writeContentKeepingRemountKey(noteUuid, content)
+			} else if (buffer === undefined) {
+				invalidateCached(noteContentQueryKey(noteUuid))
+			}
+
+			const detail: PushDetail = { stamp: entry.timestamp, landed: true }
+
+			if (entry.origin !== undefined) {
+				detail.origin = entry.origin
+			}
+
+			this.transport?.broadcastPushed(noteUuid, hash, detail)
+		}
+
+		const before = useNotesInflightStore.getState().inflightContent
+
+		// Applied as a functional update so any edit made during the reads is preserved.
+		useNotesInflightStore.getState().setInflightContent(prev => {
+			const settled: InflightContent = reconcileNoteOutboxAgainstCloud(
+				prev,
+				Object.keys(fromDisk),
+				cloudNoteUuids,
+				cloudContentByUuid
+			)
+
+			for (const [noteUuid, { entry, hash }] of landed) {
+				const remaining = pruneAndRebaseNoteOutboxAfterPush(settled[noteUuid], entry.timestamp, hash, survivor =>
+					continuesEntryOf(survivor, entry.origin)
+				)
+
+				if (remaining !== undefined) {
+					settled[noteUuid] = remaining
+				}
+			}
+
+			return settled
+		})
+
+		const after = useNotesInflightStore.getState().inflightContent
+
+		return landed.size > 0 || Object.keys(fromDisk).some(noteUuid => after[noteUuid]?.length !== before[noteUuid]?.length)
+	}
+
 	// LEADER: ingest an edit a follower forwarded. Merge it by its (follower-local) timestamp —
 	// last-enqueue-wins per note, reusing mergeInflight — then persist and arm the debounce exactly like
 	// a local enqueue, and broadcast the new authoritative state once it is durable. Two tabs editing the
@@ -673,17 +812,8 @@ export class Sync {
 			this.answeredNotes.add(msg.note.uuid)
 		}
 
-		// Only a keystroke typed on that tab's own previous entry carries the pushed entry's base; a fresh
-		// session on the same text (a stale seed, a history restore) is news to the push, and stays so.
 		const landed = this.landed.get(msg.note.uuid)
-		const rebased =
-			landed !== undefined &&
-			msg.carriedFrom !== undefined &&
-			msg.carriedFrom === (landed.origin ?? "") &&
-			msg.baseContentHash === landed.from &&
-			msg.timestamp > landed.upTo
-				? { ...msg, baseContentHash: landed.to }
-				: msg
+		const rebased = landed !== undefined && typedOnPushed(msg, landed) ? { ...msg, baseContentHash: landed.to } : msg
 
 		useNotesInflightStore.getState().setInflightContent(prev => mergeInflight(prev, remoteEnqueueToPatch(rebased)))
 
@@ -706,6 +836,12 @@ export class Sync {
 
 		this.unacked = reconciled.unacked
 		useNotesInflightStore.getState().setInflightContent(() => reconciled.store)
+
+		for (const noteUuid of [...this.unanswered.keys()]) {
+			if ((reconciled.store[noteUuid] ?? []).length === 0) {
+				this.unanswered.delete(noteUuid)
+			}
+		}
 
 		// A drained note's answer went out with it.
 		for (const noteUuid of [...this.answeredNotes]) {
@@ -940,6 +1076,8 @@ export class Sync {
 	// work (driven by the store, never the fetch result, so offline-restored inflight is queued for
 	// the reconnect trigger).
 	private async restoreFromDisk(): Promise<void> {
+		// The session this restore belongs to: it may end, and a new one start, during the reads below.
+		const signal = this.abortController.signal
 		const result = await run(async defer => {
 			await this.mutex.acquire()
 
@@ -954,7 +1092,7 @@ export class Sync {
 			useNotesInflightStore.getState().setInflightContent(prev => orphan(prev))
 
 			if (!read || Object.keys(read).length === 0) {
-				return false
+				return null
 			}
 
 			const fromDisk = orphan(read)
@@ -964,10 +1102,15 @@ export class Sync {
 			// The store is truthful now — release the editor's gate BEFORE the (network) reconcile below,
 			// which must never hold an editor's first paint hostage.
 			this.markHydrated(Object.keys(fromDisk))
+			// The store holds everything the disk does, so writes need not wait for the reconcile either (pushes
+			// do, on the mutex). A flush already waiting holds a snapshot from before the merge: the merged store
+			// is written right behind it. Never awaited: this must not hold the reconcile up.
+			this.resolveInit()
+			void this.flushToDisk(useNotesInflightStore.getState().inflightContent)
 
 			// (2) Reconcile only when online.
 			if (!onlineManager.isOnline()) {
-				return true
+				return { settled: false }
 			}
 
 			const reconcile = await run(async () => {
@@ -1002,19 +1145,14 @@ export class Sync {
 					})
 				)
 
-				// Applied as a functional update so any edit made during the fetch is preserved.
-				useNotesInflightStore
-					.getState()
-					.setInflightContent(prev =>
-						reconcileNoteOutboxAgainstCloud(prev, Object.keys(fromDisk), new Set(cloudByUuid.keys()), cloudContentByUuid)
-					)
+				return !isAborted(signal) && this.settleRestored(fromDisk, new Set(cloudByUuid.keys()), cloudContentByUuid)
 			})
 
 			if (!reconcile.success) {
 				log.warn("notes-sync", "cloud reconcile after restore failed; stale inflight entries may persist", reconcile.error)
 			}
 
-			return true
+			return { settled: reconcile.success && reconcile.data }
 		})
 
 		if (!result.success) {
@@ -1025,6 +1163,12 @@ export class Sync {
 		// leaves pending work to protect, and neither may hold the editor's gate closed.
 		this.markHydrated([])
 		this.resolveInit()
+
+		// What the reconcile dropped leaves the disk too, or a later start would push it over whatever the
+		// cloud holds by then. An empty queue starts no pass that would write it.
+		if (result.data?.settled === true && !isAborted(signal)) {
+			await this.flushToDisk(useNotesInflightStore.getState().inflightContent)
+		}
 
 		// Publish the restored/reconciled outbox so any follower already present reflects it (no-op
 		// single-tab). A follower that joins later drives its own catch-up via requestState().
@@ -1118,8 +1262,10 @@ export class Sync {
 					// current cloud content: if the cloud moved past our base AND past what we are about
 					// to write, this push buries newer remote work and the user hears about it once.
 					// Entries without a base hash push unchecked (legacy grace); a failed or undecryptable
-					// peek also pushes unchecked (availability beats the toast).
-					let overwritesNewerRemoteContent = false
+					// peek also pushes unchecked (availability beats the toast), but for what an unanswered push
+					// of this queue buried: landed or not, that version is gone once this one lands.
+					const buried = this.unanswered.get(noteUuid)?.filter(sent => sent.buried) ?? []
+					let overwritesNewerRemoteContent = buried.length > 0 && !this.answeredNotes.has(noteUuid)
 					// The peek found the content already in the cloud: nothing to send.
 					let alreadyInCloud = false
 
@@ -1132,9 +1278,11 @@ export class Sync {
 
 							alreadyInCloud = remote === mostRecentContent.content
 							overwritesNewerRemoteContent =
-								!alreadyInCloud &&
-								remoteHash !== mostRecentContent.baseContentHash &&
-								!(this.answeredNotes.has(noteUuid) && remoteHash === this.lastPushedHashes.get(noteUuid))
+								buried.some(sent => sent.to === remoteHash) ||
+								(!alreadyInCloud &&
+									remoteHash !== mostRecentContent.baseContentHash &&
+									!this.typedOnPush(noteUuid, mostRecentContent, remoteHash) &&
+									!(this.answeredNotes.has(noteUuid) && remoteHash === this.lastPushedHashes.get(noteUuid)))
 						} else {
 							log.warn(
 								"notes-sync",
@@ -1150,14 +1298,23 @@ export class Sync {
 					const pushedContentHash = hashNoteContent(mostRecentContent.content)
 
 					if (!alreadyInCloud) {
+						const sent: PushDetail = { stamp: syncedUpTo }
+
+						if (mostRecentContent.origin !== undefined) {
+							sent.origin = mostRecentContent.origin
+						}
+
+						if (mostRecentContent.baseContentHash !== undefined) {
+							sent.base = mostRecentContent.baseContentHash
+						}
+
+						if (overwritesNewerRemoteContent) {
+							sent.overwrote = true
+						}
+
 						rememberNotePush(noteUuid, pushedContentHash)
-						this.transport?.broadcastPushed(
-							noteUuid,
-							pushedContentHash,
-							mostRecentContent.origin === undefined
-								? { stamp: syncedUpTo }
-								: { origin: mostRecentContent.origin, stamp: syncedUpTo }
-						)
+						this.recordUnanswered(noteUuid, pushedContentHash, syncedUpTo, sent)
+						this.transport?.broadcastPushed(noteUuid, pushedContentHash, sent)
 
 						if (own) {
 							tabEditorPushed(noteUuid, pushedContentHash, syncedUpTo)
@@ -1217,6 +1374,7 @@ export class Sync {
 						this.nonRetryableRejections.delete(noteUuid)
 						this.answeredNotes.delete(noteUuid)
 						this.failedNotes.delete(noteUuid)
+						this.unanswered.delete(noteUuid)
 
 						useNotesInflightStore.getState().setInflightContent(prev => withoutKey(prev, noteUuid))
 
@@ -1252,14 +1410,7 @@ export class Sync {
 					this.lastPushedHashes.set(noteUuid, pushedContentHash)
 					this.answeredNotes.delete(noteUuid)
 
-					if (mostRecentContent.baseContentHash !== undefined) {
-						this.landed.set(noteUuid, {
-							origin: mostRecentContent.origin,
-							from: mostRecentContent.baseContentHash,
-							to: pushedContentHash,
-							upTo: syncedUpTo
-						})
-					}
+					this.recordLanded(noteUuid, mostRecentContent, pushedContentHash)
 
 					// This tab's text is in the cloud now, and not before: a push the outbox gives up on
 					// leaves it unsaved on screen. The other tabs hear it too, also when nothing was sent.
@@ -1300,12 +1451,8 @@ export class Sync {
 					// every entry typed during the round trip (they survive the prune). Without this the
 					// next pass would flag our OWN push as a conflict against their stale session base.
 					useNotesInflightStore.getState().setInflightContent(prev => {
-						// Only the pushing tab's own continuations were typed on the push; another tab's never saw it.
-						const remaining = pruneAndRebaseNoteOutboxAfterPush(
-							prev[noteUuid],
-							syncedUpTo,
-							pushedContentHash,
-							entry => entry.carriedFrom !== undefined && entry.carriedFrom === (mostRecentContent.origin ?? "")
+						const remaining = pruneAndRebaseNoteOutboxAfterPush(prev[noteUuid], syncedUpTo, pushedContentHash, survivor =>
+							continuesEntryOf(survivor, mostRecentContent.origin)
 						)
 
 						return remaining === undefined ? withoutKey(prev, noteUuid) : { ...prev, [noteUuid]: remaining }

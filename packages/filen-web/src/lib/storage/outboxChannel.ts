@@ -27,8 +27,10 @@ export type AnswerChoice = "theirs" | "mine" | "copy"
 export interface PushDetail {
 	origin?: string
 	stamp?: number
+	// What the pushed entry was typed on (notes only).
+	base?: string
 	landed?: true
-	// The push buried a newer version: the tab it came from says so.
+	// The push buried a newer version: the tab it came from says so once it landed.
 	overwrote?: true
 }
 

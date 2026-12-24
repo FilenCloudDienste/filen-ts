@@ -1,6 +1,7 @@
 import type { SocketEvent } from "@filen/sdk-rs"
 import { registerSocketHandler } from "@/lib/sdk/socket"
-import { contactRequestsQueryUpdate } from "@/features/contacts/queries/contacts"
+import { registerSocketRecovery } from "@/lib/sdk/socketRecovery"
+import { contactRequestsQueryRefetch, contactRequestsQueryUpdate } from "@/features/contacts/queries/contacts"
 
 // The realtime CONTACT event handlers — a faithful port of filen-mobile's contacts socketHandlers.ts
 // semantics onto the wasm surface, registered on the generic socket bridge. The wasm ContactEvent union
@@ -13,8 +14,22 @@ type ContactSocketEvent = Extract<SocketEvent, { type: "contact" }>
 
 // Registers the contact handler on the generic bridge; returns the unregister fn. Called once by the
 // authed shell's socket host. Only "contact" events reach handleContactEvent — the registry routes by type.
+// A request received during a socket drop never arrives as an event, so the mounted requests are read once
+// it ends.
 export function registerContactSocketHandlers(): () => void {
-	return registerSocketHandler("contact", handleContactEvent)
+	const unregisterContact = registerSocketHandler("contact", handleContactEvent)
+	const unregisterRecovery = registerSocketRecovery({
+		recovered: networkReturned => {
+			if (!networkReturned) {
+				contactRequestsQueryRefetch()
+			}
+		}
+	})
+
+	return () => {
+		unregisterContact()
+		unregisterRecovery()
+	}
 }
 
 export function handleContactEvent(event: ContactSocketEvent): void {

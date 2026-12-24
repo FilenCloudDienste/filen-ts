@@ -20,6 +20,7 @@ const { kvStore, kvGetJson, kvSetJson, kvDelete } = await vi.hoisted(async () =>
 vi.mock("@/lib/storage/adapter", () => ({ kvGetJson, kvSetJson, kvDelete }))
 vi.mock("@/queries/client", () => ({ queryClient: new QueryClient() }))
 
+import { queryClient } from "@/queries/client"
 import { Sync } from "@/features/chats/lib/sync"
 import { CommittedIdLedger, type RemoteChatEnqueue } from "@/features/chats/lib/sync.logic"
 import { useChatsInflightStore, type InflightChatMessages } from "@/features/chats/store/useChatsInflight"
@@ -106,6 +107,44 @@ describe("outbox role state machine — unresolved / leader / follower / shutdow
 
 		expect(persisted).toBe(false)
 		expect(kvSetJson).not.toHaveBeenCalled()
+	})
+
+	it("a flush waiting for the restore writes nothing once cancelled", async () => {
+		const s = new Sync()
+
+		s.start()
+
+		const flushed = s.flushToDisk(group("chat-a-a-a", optimistic("chat-a-a-a", "inf-1-1-1", 500n)))
+
+		s.cancel()
+
+		await expect(flushed).resolves.toBe(false)
+		expect(kvSetJson).not.toHaveBeenCalled()
+	})
+
+	it("a restore outlived by its session writes nothing into the next one", async () => {
+		const s = new Sync()
+		const list = Promise.withResolvers<Chat[]>()
+
+		queryClient.clear()
+		kvStore.set("inflightChatMessages", group("chat-a-a-a", optimistic("chat-a-a-a", "inf-1-1-1", 500n)))
+		listChats.mockReturnValueOnce(list.promise)
+		s.start()
+		await settle()
+		expect(listChats).toHaveBeenCalled()
+
+		s.cancel()
+		useChatsInflightStore.setState({ inflightMessages: {}, inflightErrors: {} })
+		kvStore.clear()
+		kvSetJson.mockClear()
+		kvDelete.mockClear()
+		s.start()
+		list.resolve([outboxChat("chat-a-a-a")])
+		await settle()
+
+		expect(kvSetJson).not.toHaveBeenCalled()
+		expect(kvDelete).not.toHaveBeenCalled()
+		s.cancel()
 	})
 })
 

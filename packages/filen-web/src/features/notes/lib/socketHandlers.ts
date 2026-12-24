@@ -1,26 +1,47 @@
 import { hashNoteContent, newestEntry, run } from "@filen/shared"
 import type { SocketEvent, Note } from "@filen/sdk-rs"
 import { registerSocketHandler, decryptedOrSkip } from "@/lib/sdk/socket"
+import { currentSocketEpoch, socketLiveSince } from "@/lib/sdk/socketSession"
+import { registerSocketRecovery } from "@/lib/sdk/socketRecovery"
+import { i18n } from "@/lib/i18n"
 import { queryClient } from "@/queries/client"
 import { cancelCached, invalidateCached } from "@/queries/patch"
-import { removeQueriesAndPersisted } from "@/queries/persist"
 import { log } from "@/lib/log"
 import { accountQueryGet } from "@/queries/account"
 import { useNotesInflightStore, endEditingSession, type InflightEntry } from "@/features/notes/store/useNotesInflight"
-import { useNotesRemoteEditStore } from "@/features/notes/store/useNoteRemoteEdit"
+import { useNotesRemoteEditStore, type NoteRemoteEdit } from "@/features/notes/store/useNoteRemoteEdit"
+import { endDropHolds, startDropHolds } from "@/features/notes/lib/dropHolds"
+import { exceedsNoteSizeCap } from "@/features/notes/hooks/useNoteEditor.logic"
 import { sync } from "@/features/notes/lib/sync"
 import { notePreviewFor } from "@/features/notes/lib/sync.logic"
-import { notesQueryUpdate, notesQueryRemove, notesQueryFind, notesQueryRefetch, notesQueryUpsert } from "@/features/notes/queries/notes"
-import { noteSearchIndex } from "@/features/notes/lib/searchIndex"
-import { markNoteContentUnsynced, noteContentQueryKey, readNoteContent } from "@/features/notes/queries/noteContent"
-import { isOwnNotePush, recordNotePush } from "@/features/notes/lib/pushEchoes"
 import {
+	notesQueryUpdate,
+	notesQueryRemove,
+	notesQueryFind,
+	notesQueryNoteAnnounced,
+	notesQueryRefetch,
+	notesQueryUpsert,
+	runOwnNoteCreate
+} from "@/features/notes/queries/notes"
+import { noteSearchIndex } from "@/features/notes/lib/searchIndex"
+import {
+	fetchTrackedNoteContent,
+	markNoteContentUnsynced,
+	noteContentQueryKey,
+	readNoteContent
+} from "@/features/notes/queries/noteContent"
+import { isOwnNotePush, isUnheardNotePush, recordNotePush } from "@/features/notes/lib/pushEchoes"
+import {
+	shownTabEditors,
+	takeLandedTabPushes,
 	takeTabEditorEcho,
+	tabEditorBaseHash,
 	tabEditorBuffer,
 	tabEditorBuildsOn,
 	tabEditorSeededWithDraft,
 	tabEditorDirty,
 	tabEditorSynced,
+	tabEditorSyncedContent,
 	tabNoteContent
 } from "@/features/notes/lib/tabEditors"
 import { followContent, takeRemoteContent } from "@/features/notes/lib/remoteContent"
@@ -38,9 +59,109 @@ import type { AnswerChoice } from "@/lib/storage/outboxChannel"
 type NoteSocketEvent = Extract<SocketEvent, { type: "note" }>
 
 // Registers the note handler on the generic bridge; returns the unregister fn. Called once by the
-// authed shell's socket host. Only "note" events reach handleNoteEvent — the registry routes by type.
+// authed shell's socket host. Only "note" events reach handleNoteEvent — the registry routes by type. A
+// drop loses the events sent meanwhile, so what is on screen is read again once it ends.
 export function registerNoteSocketHandlers(): () => void {
-	return registerSocketHandler("note", handleNoteEvent)
+	const unregisterNote = registerSocketHandler("note", handleNoteEvent)
+	const unregisterRecovery = registerSocketRecovery({ dropped: handleSocketDropped, recovered: handleSocketRecovered })
+
+	return () => {
+		unregisterNote()
+		unregisterRecovery()
+		endDropHolds()
+	}
+}
+
+// ── A socket drop ─────────────────────────────────────────────────────────
+// A note on screen may have been saved elsewhere during a drop, unheard, so its pushes are held meanwhile
+// (dropHolds.ts). The first authSuccess after the drop reads each such note and decides as the missed event
+// would have, then lets the pushes go.
+let dropCount = 0
+// The notes being read again. An edit's event is newer than a read it outran, and takes the note out.
+const rereads = new Set<string>()
+
+function handleSocketDropped(): void {
+	dropCount++
+	startDropHolds()
+}
+
+function handleSocketRecovered(networkReturned: boolean): void {
+	if (!networkReturned) {
+		notesQueryRefetch()
+	}
+
+	// Pushes answered by now echoed before this or never will: kept, their text saved again on another device
+	// (an undo there) would pass for this tab's own.
+	for (const { uuid, hash } of takeLandedTabPushes()) {
+		isOwnNotePush(uuid, hash)
+	}
+
+	const drop = dropCount
+
+	startDropHolds()
+
+	void Promise.all(shownTabEditors().map(rereadShownNote)).then(() => {
+		// A new drop meanwhile holds them for its own read.
+		if (drop === dropCount) {
+			endDropHolds()
+		}
+	})
+}
+
+async function rereadShownNote(uuid: string): Promise<void> {
+	const note = notesQueryFind(uuid)
+
+	if (note === undefined) {
+		return
+	}
+
+	rereads.add(uuid)
+
+	const epoch = currentSocketEpoch()
+	const synced = tabEditorSyncedContent(uuid)
+	const baseHash = tabEditorBaseHash(uuid)
+	const asked = useNotesRemoteEditStore.getState().remoteEdited[uuid]
+	const read = await run(async () => fetchTrackedNoteContent(note))
+
+	if (!socketLiveSince(epoch)) {
+		return
+	}
+
+	const outrun = !rereads.delete(uuid)
+
+	if (!read.success) {
+		log.warn("notes", "could not read the note on screen again after a socket drop", uuid, read.error)
+
+		return
+	}
+
+	// Outrun, the editor left the note, a push of this tab's landed (or another version was taken), or the
+	// question was answered: the read may be older than that.
+	if (
+		outrun ||
+		tabEditorBuffer(uuid) === undefined ||
+		tabEditorSyncedContent(uuid) !== synced ||
+		tabEditorBaseHash(uuid) !== baseHash ||
+		useNotesRemoteEditStore.getState().remoteEdited[uuid] !== asked
+	) {
+		return
+	}
+
+	const hash = hashNoteContent(read.data)
+	const own = isUnheardNotePush(uuid, hash)
+	// Taken typed on or not: an echo still to come finds this tab's text built on it.
+	const mine = own && takeTabEditorEcho(uuid, hash) === "this tab"
+
+	// This tab's own push, whose answer or echo the drop lost, typed on since. Also once that typing undid it:
+	// the text it was typed on is on screen again, but still to be pushed over it.
+	if (mine && noteIsDirty(uuid)) {
+		tabEditorSynced(uuid, read.data, hash)
+		followContent(uuid, read.data)
+
+		return
+	}
+
+	settleCloudContent(uuid, read.data, !own && useNotesRemoteEditStore.getState().openNote === uuid)
 }
 
 export function handleNoteEvent(event: NoteSocketEvent): void {
@@ -60,7 +181,7 @@ export function handleNoteEvent(event: NoteSocketEvent): void {
 		}
 
 		case "deleted": {
-			dropNote(inner.note)
+			notesQueryRemove(inner.note)
 
 			break
 		}
@@ -90,9 +211,10 @@ export function handleNoteEvent(event: NoteSocketEvent): void {
 		}
 
 		case "participantRemoved": {
-			// Removed by the owner, or left in another session: the note is gone for this account, as if deleted.
+			// This account left, or was removed, on another client: the note is gone here too. Edits of it still
+			// queued stay with the outbox, whose rejected push tells the user.
 			if (inner.userId === accountQueryGet()?.id) {
-				dropNote(inner.note)
+				notesQueryRemove(inner.note)
 
 				break
 			}
@@ -124,9 +246,8 @@ export function handleNoteEvent(event: NoteSocketEvent): void {
 		case "new": {
 			// A note this account owns that is already listed was written by its own confirmed create,
 			// import or duplicate (or read after it), and later changes arrive as their own events: a re-list
-			// learns nothing. Someone else's cached row may be the leftover of a removal no event reported (the
-			// socket was down, or the account id not known yet), which a re-share announces again, so that still
-			// reads.
+			// learns nothing. Someone else's cached row may be the leftover of a removal this client never heard
+			// of, which a re-share announces again, so that still reads.
 			const cached = notesQueryFind(inner.note)
 			const userId = accountQueryGet()?.id
 
@@ -138,8 +259,9 @@ export function handleNoteEvent(event: NoteSocketEvent): void {
 			// row. It runs through the query, never out of band: a write landing while it is in flight
 			// (createNote's own upsert, the type and title edits that follow a create elsewhere) replaces it
 			// with a read that starts after (notesQueryUpdate, handleContentEdited), so no snapshot older
-			// than those writes reaches the cache.
-			notesQueryRefetch()
+			// than those writes reaches the cache. It waits for this tab's own creates, whose announcement
+			// arrives before their row does.
+			notesQueryNoteAnnounced(inner.note)
 
 			break
 		}
@@ -159,15 +281,10 @@ export function handleNoteEvent(event: NoteSocketEvent): void {
 	}
 }
 
-// A note this account no longer has: its row and its decrypted content go, in memory and on disk.
-function dropNote(uuid: string): void {
-	notesQueryRemove(uuid)
-	removeQueriesAndPersisted(queryClient, noteContentQueryKey(uuid))
-}
-
 function handleContentEdited(inner: Extract<NoteSocketEvent["inner"], { type: "contentEdited" }>): void {
 	// Before every early return below: whichever branch runs, the cached content may now be behind.
 	markNoteContentUnsynced(inner.note)
+	rereads.delete(inner.note)
 
 	const content = decryptedOrSkip(inner.content, "note contentEdited")
 
@@ -217,6 +334,36 @@ function handleContentEdited(inner: Extract<NoteSocketEvent["inner"], { type: "c
 		return
 	}
 
+	if (noteIsDirty(inner.note)) {
+		patchRowType(inner, note)
+	} else {
+		// editedTimestamp, noteType, and a fresh preview when the content decrypted.
+		patchRowFromContentEdited(inner, content)
+	}
+
+	settleCloudContent(inner.note, content, useNotesRemoteEditStore.getState().openNote === inner.note)
+}
+
+// The unsynced changes keep the row's preview and time, but their next push must carry the type the server
+// now holds: it refuses any other. Only forward in time: an event older than the row can have arrived after
+// this tab's own later retype, so the list is read instead.
+function patchRowType(inner: Extract<NoteSocketEvent["inner"], { type: "contentEdited" }>, note: Note): void {
+	if (inner.noteType === note.noteType) {
+		return
+	}
+
+	if (inner.editedTimestamp < note.editedTimestamp) {
+		notesQueryRefetch()
+
+		return
+	}
+
+	notesQueryUpdate(prev => prev.map(n => (n.uuid === inner.note ? { ...n, noteType: inner.noteType } : n)))
+}
+
+// The cloud holds `content` (undefined when it did not decrypt), saved elsewhere. `announce`: say so when
+// it is taken.
+function settleCloudContent(uuid: string, content: string | undefined, announce: boolean): void {
 	// Dirty ≡ unsynced local changes: an outbox entry, or text typed in this tab's editor that the cloud
 	// does not hold yet. Dirty → ASK (the editor's remote-change dialog), never reseed: the user may be
 	// typing between debounce flushes, and a reseed remounts the editor under the caret. Content equal to
@@ -224,36 +371,42 @@ function handleContentEdited(inner: Extract<NoteSocketEvent["inner"], { type: "c
 	// not in the cloud, so a reseed loses nothing. A question already asked follows each newer version:
 	// asked about the newest, retired once there is nothing left to ask (one left on a note not on screen
 	// would otherwise offer an outdated version when the note is opened).
-	if (noteIsDirty(inner.note)) {
+	if (noteIsDirty(uuid)) {
+		// The question is about a closed tab's draft, still queued, and the cloud is as this tab's text knows it.
+		if (
+			content !== undefined &&
+			useNotesRemoteEditStore.getState().remoteEdited[uuid]?.base !== undefined &&
+			tabEditorBuildsOn(uuid, content)
+		) {
+			return
+		}
+
 		// The version every unsynced change builds on: no news (a late echo of this browser's own write
 		// that was never recorded, or a save of the same text elsewhere).
-		if (content !== undefined && unsyncedChangesBuildOn(inner.note, content)) {
-			useNotesRemoteEditStore.getState().retireRemoteEdited(inner.note)
+		if (content !== undefined && unsyncedChangesBuildOn(uuid, content)) {
+			useNotesRemoteEditStore.getState().retireRemoteEdited(uuid)
 
 			return
 		}
 
-		if (content === undefined || content !== tabNoteContent(inner.note)) {
-			useNotesRemoteEditStore.getState().setRemoteEdited(inner.note, { theirs: content })
+		if (content === undefined || content !== tabNoteContent(uuid)) {
+			useNotesRemoteEditStore.getState().setRemoteEdited(uuid, { theirs: content })
 
 			return
 		}
 
-		if (tabEditorBuffer(inner.note) === content) {
-			tabEditorSynced(inner.note, content, undefined)
-			followContent(inner.note, content)
+		if (tabEditorBuffer(uuid) === content) {
+			tabEditorSynced(uuid, content, undefined)
+			followContent(uuid, content)
 		}
 
-		useNotesRemoteEditStore.getState().retireRemoteEdited(inner.note)
+		useNotesRemoteEditStore.getState().retireRemoteEdited(uuid)
 
 		return
 	}
 
-	useNotesRemoteEditStore.getState().retireRemoteEdited(inner.note)
-	// Patch the row (editedTimestamp, noteType, and a fresh preview when the content decrypted), then
-	// reseed from their content, saying so when that editor is on screen.
-	patchRowFromContentEdited(inner, content)
-	takeRemoteContent(inner.note, content, useNotesRemoteEditStore.getState().openNote === inner.note)
+	useNotesRemoteEditStore.getState().retireRemoteEdited(uuid)
+	takeRemoteContent(uuid, content, announce)
 }
 
 // An echo never patches the row's type: it may be older than this tab's own later change. A stale type
@@ -299,11 +452,15 @@ function queuedFor(uuid: string): InflightEntry[] {
 
 // Every unsynced change of the note (queued, and typed in this tab) was made on `content`.
 function unsyncedChangesBuildOn(uuid: string, content: string): boolean {
-	if (tabEditorDirty(uuid) && !tabEditorBuildsOn(uuid, content)) {
+	const queued = queuedFor(uuid)
+	const newest = newestEntry(queued)?.content
+	// Text typed in this tab, or the text it builds on, may be queued with the version it was made on, which
+	// the editor does not know: a closed tab's draft taken here was never in the cloud.
+	const viaQueue = newest !== undefined && (newest === tabEditorBuffer(uuid) || tabEditorBuildsOn(uuid, newest))
+
+	if (tabEditorDirty(uuid) && !tabEditorBuildsOn(uuid, content) && !viaQueue) {
 		return false
 	}
-
-	const queued = queuedFor(uuid)
 
 	if (queued.length === 0) {
 		return true
@@ -311,7 +468,7 @@ function unsyncedChangesBuildOn(uuid: string, content: string): boolean {
 
 	const hash = hashNoteContent(content)
 
-	return queued.every(entry => entry.baseContentHash === hash)
+	return queued.every(entry => entry.baseContentHash === hash || sync.typedOnPush(uuid, entry, hash))
 }
 
 // An echo of content this browser pushed, from this tab or another. The tab that typed it now builds on
@@ -350,6 +507,17 @@ function followOwnPush(uuid: string, content: string, hash: string): void {
 	}
 
 	if (tabEditorDirty(uuid)) {
+		// What this tab's text already builds on: a closed tab's draft pushed since (keepOverCapMine), or that
+		// version saved again by another tab. A question about a version in between has nothing left to ask;
+		// one about a closed tab's draft (`base`), still queued, stays.
+		if (tabEditorBuildsOn(uuid, content)) {
+			if (useNotesRemoteEditStore.getState().remoteEdited[uuid]?.base === undefined) {
+				useNotesRemoteEditStore.getState().retireRemoteEdited(uuid)
+			}
+
+			return
+		}
+
 		useNotesRemoteEditStore.getState().setRemoteEdited(uuid, { theirs: content })
 
 		return
@@ -428,10 +596,57 @@ export async function keepMineOverRemoteEdit(note: Note): Promise<void> {
 		return
 	}
 
+	if (exceedsNoteSizeCap(mine)) {
+		await keepOverCapMine(note, edit, theirs)
+
+		return
+	}
+
+	// The text on screen builds on their version now, also once it is typed on past the size cap. A closed
+	// tab's draft (`base`) was never in the cloud, so nothing builds on that.
+	if (theirs !== undefined && edit.base === undefined) {
+		tabEditorSynced(note.uuid, theirs, hashNoteContent(theirs))
+	}
+
 	sync.dropEntry(note.uuid)
 	await sync.enqueueAnswer(note, mine, edit.base ?? (theirs === undefined ? null : hashNoteContent(theirs)))
 	useNotesRemoteEditStore.getState().clearRemoteEdited(note.uuid, "mine")
 	sync.executeNow()
+}
+
+// "Keep mine" with text too long to send: nothing is queued, and the text stays on screen, unsaved and
+// building on their version, so its first push once shortened warns of no overwrite. What is still queued
+// is an older, shorter mine, which would land over theirs; but a closed tab's draft asked about (`base`)
+// is held nowhere else, so that one is left to be pushed. The other tabs hear "theirs": no push of mine
+// follows for them to wait for.
+async function keepOverCapMine(note: Note, edit: NoteRemoteEdit, theirs: string | undefined): Promise<void> {
+	const orphanAsked = edit.base !== undefined
+
+	if (!orphanAsked) {
+		sync.dropEntry(note.uuid)
+		sync.clearRejections(note.uuid)
+	}
+
+	if (theirs !== undefined) {
+		tabEditorSynced(note.uuid, theirs, hashNoteContent(theirs))
+		followContent(note.uuid, theirs)
+	}
+
+	if (!orphanAsked) {
+		const flushed = await sync.flushToDisk(useNotesInflightStore.getState().inflightContent)
+
+		if (!flushed) {
+			log.warn("notes", "remote-edit keep: outbox flush failed", note.uuid)
+		}
+
+		sync.broadcastState()
+	}
+
+	useNotesRemoteEditStore.getState().clearRemoteEdited(note.uuid, "theirs")
+
+	if (orphanAsked) {
+		sync.executeNow()
+	}
 }
 
 // The dialog's "Save mine as copy": the local edits go to a new note beside this one, titled as a
@@ -444,6 +659,22 @@ export async function saveRemoteEditMineAsCopy(note: Note, title: string): Promi
 		return { status: "error", dto: plainErrorDTO("saveRemoteEditMineAsCopy: no local content") }
 	}
 
+	// The editor's own cap holds for a copy too. Before anything is created, and the question stays open: the
+	// text is on screen only.
+	if (exceedsNoteSizeCap(mine)) {
+		return { status: "error", dto: plainErrorDTO(i18n.t("notes:noteSizeLimitReached")) }
+	}
+
+	const outcome = await runOwnNoteCreate(() => createConflictedCopy(note, title, mine))
+
+	if (outcome.status === "success") {
+		await loadTheirs(note, "copy")
+	}
+
+	return outcome
+}
+
+async function createConflictedCopy(note: Note, title: string, mine: string): Promise<ActionOutcome<Note>> {
 	let copy: Note | null = null
 
 	try {
@@ -463,7 +694,6 @@ export async function saveRemoteEditMineAsCopy(note: Note, title: string): Promi
 
 	queryClient.setQueryData(noteContentQueryKey(copy.uuid), mine)
 	notesQueryUpsert(copy)
-	await loadTheirs(note, "copy")
 
 	return { status: "success", item: copy }
 }

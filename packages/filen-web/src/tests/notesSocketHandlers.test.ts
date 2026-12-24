@@ -21,7 +21,8 @@ vi.mock("@/lib/sdk/client", () => ({
 
 // The sync outbox singleton — mocked so the reload action's seam calls are observable and sync.ts's heavy
 // deps stay out of node. The store it reads (useNotesInflight) is NOT mocked (the editing test is real).
-const { dropEntry, clearRejections, flushToDisk, enqueueAnswer, executeNow } = vi.hoisted(() => ({
+const { dropEntry, clearRejections, flushToDisk, enqueueAnswer, executeNow, broadcastState } = vi.hoisted(() => ({
+	broadcastState: vi.fn<() => void>(),
 	dropEntry: vi.fn<(uuid: string) => void>(),
 	clearRejections: vi.fn<(uuid: string) => void>(),
 	flushToDisk: vi.fn<() => Promise<boolean>>(() => Promise.resolve(true)),
@@ -29,7 +30,9 @@ const { dropEntry, clearRejections, flushToDisk, enqueueAnswer, executeNow } = v
 	executeNow: vi.fn<() => void>()
 }))
 
-vi.mock("@/features/notes/lib/sync", () => ({ sync: { dropEntry, clearRejections, flushToDisk, enqueueAnswer, executeNow } }))
+vi.mock("@/features/notes/lib/sync", () => ({
+	sync: { dropEntry, clearRejections, flushToDisk, enqueueAnswer, executeNow, broadcastState, typedOnPush: () => false }
+}))
 
 const { toast } = vi.hoisted(() => ({ toast: vi.fn() }))
 
@@ -53,11 +56,16 @@ import { heldNotes, releaseAllNoteHolds } from "@/features/notes/lib/remoteEditH
 import {
 	forgetTabEditors,
 	seedTabEditor,
+	tabEditorBaseHash,
+	tabEditorBuildsOn,
 	tabEditorChanged,
 	tabEditorDirty,
 	tabEditorPushed,
-	tabEditorSynced
+	tabEditorSynced,
+	tabNoteContent
 } from "@/features/notes/lib/tabEditors"
+import { i18n } from "@/lib/i18n"
+import { MAX_NOTE_SIZE } from "@/features/notes/hooks/useNoteEditor.logic"
 import { hashNoteContent } from "@filen/shared"
 import type { AnswerChoice } from "@/lib/storage/outboxChannel"
 
@@ -237,6 +245,18 @@ describe("note socket handlers — metadata", () => {
 		handleNoteEvent(noteEvt({ type: "participantRemoved", note: "a" as never, userId: 7n }))
 
 		expect(getNotes()[0]?.participants.map(p => p.userId)).toEqual([1n])
+	})
+
+	it("participantRemoved of this account takes the note away; of someone else only the participant", () => {
+		const shared = { participants: [mockNoteParticipant({ userId: 1n }), mockNoteParticipant({ userId: 7n })] }
+
+		setAccountId(7n)
+		seedNotes([makeNote("a", shared), makeNote("b", shared)])
+		handleNoteEvent(noteEvt({ type: "participantRemoved", note: "a" as never, userId: 1n }))
+		handleNoteEvent(noteEvt({ type: "participantRemoved", note: "b" as never, userId: 7n }))
+
+		expect(getNotes().map(n => n.uuid)).toEqual(["a"])
+		expect(getNotes()[0]?.participants.map(p => p.userId)).toEqual([7n])
 	})
 
 	it("participantPermissions flips permissionsWrite on the matching participant", () => {
@@ -574,6 +594,35 @@ describe("note socket handlers — contentEdited", () => {
 		expect(invalidate).not.toHaveBeenCalled()
 		expect(testQueryClient.getQueryState(noteContentQueryKey("a"))?.dataUpdatedAt).toBe(1)
 		expect(getNotes()[0]?.editedTimestamp).toBe(1n)
+	})
+
+	const retyped = (content: { Decrypted: string } | { Encrypted: string }, editedTimestamp = 999n) =>
+		noteEvt({ type: "contentEdited", note: "a" as never, content, noteType: "md", editorId: 99, editedTimestamp })
+
+	it("dirty note retyped elsewhere: the row takes the type its next push must carry, and nothing else", () => {
+		setAccountId(7n)
+		showEditor("a", "old", "old", "typed")
+
+		for (const content of [{ Decrypted: "old" }, { Decrypted: "server text" }, { Encrypted: "cipher" }]) {
+			seedNotes([makeNote("a", { editedTimestamp: 1n, noteType: "text", preview: "mine" })])
+			handleNoteEvent(retyped(content))
+
+			expect(getNotes()[0]).toMatchObject({ noteType: "md", editedTimestamp: 1n, preview: "mine" })
+		}
+
+		expect(useNotesRemoteEditStore.getState().remoteEdited["a"]).toEqual({ theirs: undefined })
+	})
+
+	it("dirty note: an edit older than the row leaves its type to a list read", () => {
+		setAccountId(7n)
+		showEditor("a", "old", "old", "typed")
+		seedNotes([makeNote("a", { editedTimestamp: 1000n, noteType: "text" })])
+		mountList()
+
+		handleNoteEvent(retyped({ Decrypted: "old" }))
+
+		expect(getNotes()[0]?.noteType).toBe("text")
+		expect(listNotes).toHaveBeenCalledTimes(1)
 	})
 
 	it("clean note under an open editing session (its typing pushed): takes their version and says so", () => {
@@ -915,6 +964,99 @@ describe("note socket handlers — reload/keep actions", () => {
 	})
 })
 
+describe("note socket handlers — answering with text over the size cap on screen", () => {
+	const overCap = "x".repeat(MAX_NOTE_SIZE + 1)
+
+	function askedOverCap(edit: { theirs: string | undefined; base?: string }): ReturnType<typeof vi.fn> {
+		const broadcast = vi.fn()
+
+		setNoteAnswerBroadcast(broadcast)
+		testQueryClient.setQueryData(noteContentQueryKey("a"), "old", { updatedAt: 1 })
+		showEditor("a", "old", "old", "mine", overCap)
+		setStore({ a: [{ timestamp: 1, content: "mine", note: makeNote("a"), baseContentHash: hashNoteContent("old") }] })
+		useNotesRemoteEditStore.getState().setRemoteEdited("a", edit)
+
+		return broadcast
+	}
+
+	afterEach(() => {
+		setNoteAnswerBroadcast(null)
+	})
+
+	it("keep sends nothing, drops the older queued text, and leaves the text on screen building on theirs", async () => {
+		const broadcast = askedOverCap({ theirs: "server text" })
+
+		await keepMineOverRemoteEdit(makeNote("a"))
+
+		expect(enqueueAnswer).not.toHaveBeenCalled()
+		expect(dropEntry).toHaveBeenCalledExactlyOnceWith("a")
+		expect(clearRejections).toHaveBeenCalledWith("a")
+		expect(flushToDisk).toHaveBeenCalledTimes(1)
+		expect(useNotesRemoteEditStore.getState().remoteEdited["a"]).toBeUndefined()
+		// No push of mine follows, which the other tabs would wait for.
+		expect(broadcast).toHaveBeenCalledExactlyOnceWith("a", "theirs")
+		expect(tabNoteContent("a")).toBe(overCap)
+		expect(tabEditorDirty("a")).toBe(true)
+		expect(tabEditorBuildsOn("a", "server text")).toBe(true)
+		expect(tabEditorBaseHash("a")).toBe(hashNoteContent("server text"))
+		// The cache follows theirs under the same remount key.
+		expect(testQueryClient.getQueryData(noteContentQueryKey("a"))).toBe("server text")
+		expect(testQueryClient.getQueryState(noteContentQueryKey("a"))?.dataUpdatedAt).toBe(1)
+	})
+
+	it("keep closes the question when theirs cannot be read either", async () => {
+		askedOverCap({ theirs: undefined })
+		getNoteContent.mockRejectedValueOnce(new Error("offline"))
+
+		await keepMineOverRemoteEdit(makeNote("a"))
+
+		expect(enqueueAnswer).not.toHaveBeenCalled()
+		expect(dropEntry).toHaveBeenCalledWith("a")
+		expect(useNotesRemoteEditStore.getState().remoteEdited["a"]).toBeUndefined()
+		expect(tabNoteContent("a")).toBe(overCap)
+	})
+
+	it("keep over a closed tab's draft leaves that draft to be pushed: it is nowhere else", async () => {
+		askedOverCap({ theirs: "draft", base: hashNoteContent("old") })
+
+		await keepMineOverRemoteEdit(makeNote("a"))
+
+		expect(dropEntry).not.toHaveBeenCalled()
+		expect(executeNow).toHaveBeenCalledTimes(1)
+		expect(tabEditorBuildsOn("a", "draft")).toBe(true)
+
+		// Its push's echo is then no news.
+		seedNotes([makeNote("a")])
+		setAccountId(7n)
+		rememberNotePush("a", hashNoteContent("draft"))
+		handleNoteEvent(
+			noteEvt({
+				type: "contentEdited",
+				note: "a" as never,
+				content: { Decrypted: "draft" },
+				noteType: "text",
+				editorId: 7,
+				editedTimestamp: 999n
+			})
+		)
+
+		expect(useNotesRemoteEditStore.getState().remoteEdited["a"]).toBeUndefined()
+	})
+
+	it("save as copy sends nothing and leaves the question and the text as they are", async () => {
+		askedOverCap({ theirs: "server text" })
+
+		const outcome = await saveRemoteEditMineAsCopy(makeNote("a"), "copy")
+
+		expect(outcome).toMatchObject({ status: "error", dto: { species: "plain", label: i18n.t("notes:noteSizeLimitReached") } })
+		expect(duplicateNote).not.toHaveBeenCalled()
+		expect(enqueueAnswer).not.toHaveBeenCalled()
+		expect(dropEntry).not.toHaveBeenCalled()
+		expect(useNotesRemoteEditStore.getState().remoteEdited["a"]).toEqual({ theirs: "server text" })
+		expect(tabNoteContent("a")).toBe(overCap)
+	})
+})
+
 describe("note socket handlers — save mine as copy", () => {
 	it("writes the copy as this browser's own push, lists the note the last write returned, and loads theirs", async () => {
 		testQueryClient.setQueryData(noteContentQueryKey("a"), "mine")
@@ -940,6 +1082,26 @@ describe("note socket handlers — save mine as copy", () => {
 		expect(isOwnNotePush("c", hashNoteContent("mine"))).toBe(true)
 		expect(enqueueAnswer).toHaveBeenCalledWith(expect.objectContaining({ uuid: "a" }), "server text", hashNoteContent("server text"))
 		expect(trashNote).not.toHaveBeenCalled()
+	})
+
+	it("reads no list for the copy's own announcement, which arrives before the copy is listed", async () => {
+		testQueryClient.setQueryData(noteContentQueryKey("a"), "mine")
+		seedNotes([makeNote("a")])
+		mountList()
+		useNotesRemoteEditStore.getState().setRemoteEdited("a", { theirs: "server text" })
+		duplicateNote.mockImplementationOnce(() => {
+			handleNoteEvent(noteEvt({ type: "new", note: "c" as never }))
+
+			return Promise.resolve({ original: makeNote("a"), duplicated: makeNote("c") })
+		})
+		setNoteTitle.mockResolvedValueOnce(makeNote("c", { title: "copy" }))
+		setNoteContent.mockResolvedValueOnce(makeNote("c", { title: "copy" }))
+
+		await saveRemoteEditMineAsCopy(makeNote("a"), "copy")
+		await settle()
+
+		expect(getNotes().map(n => n.uuid)).toEqual(["a", "c"])
+		expect(listNotes).not.toHaveBeenCalled()
 	})
 
 	it("deletes a copy that failed partway, and leaves the dialog up", async () => {

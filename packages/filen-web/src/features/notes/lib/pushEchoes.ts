@@ -35,6 +35,11 @@ export function isOwnNotePush(uuid: string, hash: string): boolean {
 	return pushes.isOwn(uuid, hash)
 }
 
+// The same of content that did not come as an echo, which may still come and is then to be recognised.
+export function isUnheardNotePush(uuid: string, hash: string): boolean {
+	return pushes.hasPushed(uuid, hash)
+}
+
 export function forgetNotePushes(): void {
 	pushes.clear()
 	broadcast = null

@@ -41,9 +41,11 @@ import { registerNoteSocketHandlers, handleNoteEvent } from "@/features/notes/li
 import { registerChatSocketHandlers, handleChatEvent, handleReconnecting, handleAuthSuccess } from "@/features/chats/lib/socketHandlers"
 import { registerContactSocketHandlers, handleContactEvent } from "@/features/contacts/lib/socketHandlers"
 
-// The three domains that subscribe exactly one category.
-const SINGLE_REGISTRATIONS = [
-	{ category: "general", register: registerGeneralSocketHandlers, handler: handleGeneralEvent },
+// The domain that subscribes exactly one category.
+const SINGLE_REGISTRATIONS = [{ category: "general", register: registerGeneralSocketHandlers, handler: handleGeneralEvent }] as const
+
+// The domains that read what is mounted again after a socket drop (socketRecovery.ts), beside their own events.
+const RECOVERING_REGISTRATIONS = [
 	{ category: "note", register: registerNoteSocketHandlers, handler: handleNoteEvent },
 	{ category: "contact", register: registerContactSocketHandlers, handler: handleContactEvent }
 ] as const
@@ -63,7 +65,26 @@ describe("socket handler registration", () => {
 		expect(register()).toBe(unregister)
 	})
 
-	// Chats is the one domain with more than one subscription: the thread cache patcher plus the two
+	it.each(RECOVERING_REGISTRATIONS)(
+		"subscribes $category events to its own handler alongside the drop's two",
+		({ category, register, handler }) => {
+			register()
+
+			expect(registerSocketHandler.mock.calls).toEqual([
+				[category, handler],
+				["reconnecting", expect.any(Function)],
+				["authSuccess", expect.any(Function)]
+			])
+		}
+	)
+
+	it.each(RECOVERING_REGISTRATIONS)("the $category disposer releases all three of its subscriptions", ({ register }) => {
+		register()()
+
+		expect(unregister).toHaveBeenCalledTimes(3)
+	})
+
+	// Chats subscribes its own events and the drop's: the thread cache patcher plus the two
 	// connection-lifecycle handlers it needs to resync after a drop.
 	it("subscribes the chat thread handler alongside its two connection-lifecycle handlers", () => {
 		registerChatSocketHandlers()
@@ -103,7 +124,7 @@ describe("socket handler registration", () => {
 	// Connection-lifecycle categories are shared by design: every domain that caches socket-fed data
 	// needs to know when the socket dropped.
 	it("no two domains claim the same domain category", () => {
-		for (const { register } of SINGLE_REGISTRATIONS) {
+		for (const { register } of [...SINGLE_REGISTRATIONS, ...RECOVERING_REGISTRATIONS]) {
 			register()
 		}
 

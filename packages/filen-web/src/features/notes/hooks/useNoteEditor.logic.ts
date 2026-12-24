@@ -68,11 +68,69 @@ export function deriveEditorSeed({
 // The editor's remount key. `dataUpdatedAt` cannot advance while the note has an inflight entry (its
 // content query is disabled-while-inflight, noteContent.ts), so this key is FROZEN across an editing
 // session and the editor never remounts mid-edit and wipes the cursor. It only changes on a real
-// reseed event: a different note (uuid) or a completed fetch for a note with no pending edits.
+// reseed event: a different note (uuid) or a completed fetch for a note with no pending edits, unless that
+// fetch brought the text already on screen (advanceEditorSurface).
 // `reseeds`: how often the editor was told to seed again without a content read (an orphan draft it may
 // now show).
 export function deriveEditorRemountKey({ uuid, dataUpdatedAt, reseeds }: { uuid: string; dataUpdatedAt: number; reseeds: number }): string {
 	return `${uuid}:${String(dataUpdatedAt)}:${String(reseeds)}`
+}
+
+export interface EditorSurface {
+	uuid: string
+	// The remount key, and the content read (its dataUpdatedAt) and reseed count it accounts for. A read that
+	// brought the text the surface already shows is accounted for without moving the key.
+	key: string
+	dataUpdatedAt: number
+	reseeds: number
+	shown: boolean
+	// The text the surface was seeded with, until something is typed into it.
+	untouched: string | null
+	// The cloud holds that text by a read that left the key as it was.
+	confirmed: boolean
+	// Text on screen past the size cap: queued nowhere, so an editor mounted afresh under this key (another
+	// note type) is seeded with it.
+	overCap: string | null
+}
+
+export interface EditorSurfaceInput {
+	uuid: string
+	dataUpdatedAt: number
+	reseeds: number
+	shown: boolean
+	seed: string
+	queryContent: string | undefined
+}
+
+// The editor surface after a render. A new content read is judged once, when it is first seen: judged on
+// every render, the first keystroke after it would move the key. Only a surface nothing was typed into keeps
+// its key, so a version put over typing (a history restore, "Load theirs", a save elsewhere) always seeds it
+// again, even one equal to the text it began with.
+export function advanceEditorSurface(current: EditorSurface | null, input: EditorSurfaceInput): EditorSurface {
+	const { uuid, dataUpdatedAt, reseeds, shown, seed, queryContent } = input
+
+	if (current?.uuid === uuid && current.reseeds === reseeds) {
+		if (current.dataUpdatedAt === dataUpdatedAt) {
+			return current.shown === shown
+				? current
+				: { ...current, shown, untouched: shown ? seed : null, confirmed: false, overCap: null }
+		}
+
+		if (current.shown && shown && current.untouched === queryContent && current.untouched === seed) {
+			return { ...current, dataUpdatedAt, confirmed: true }
+		}
+	}
+
+	return {
+		uuid,
+		key: deriveEditorRemountKey({ uuid, dataUpdatedAt, reseeds }),
+		dataUpdatedAt,
+		reseeds,
+		shown,
+		untouched: shown ? seed : null,
+		confirmed: false,
+		overCap: null
+	}
 }
 
 // Read-only when the note is trashed, or when this user has no write access to it (a shared note

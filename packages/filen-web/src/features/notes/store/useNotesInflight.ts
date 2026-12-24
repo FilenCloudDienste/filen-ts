@@ -11,8 +11,9 @@ import { withoutKey } from "@/lib/utils"
 // (see sync.ts). `origin` is the id of the tab that queued the entry (Sync's tabId): which push is a tab's
 // own. `orphan`: that tab is gone (an earlier page load, a closed leader), so any tab may show and continue
 // it. An entry of an older build has no origin and is an orphan too. `carriedFrom`: typed on top of the
-// previous entry (this tab's own, or the orphan draft its editor showed), whose base it carries, and that
-// entry's origin ("" for none); only such an entry is rebased onto that entry's push when it lands.
+// previous entry (this tab's own, or the orphan draft its editor showed), whose base it carries, and the
+// origin that typing started from: the draft's ("" for none), kept by every later keystroke, else this tab's.
+// Only such an entry is rebased when the entry it builds on lands (continuesEntryOf).
 export type InflightEntry = SharedInflightEntry<Note> & { origin?: string; orphan?: true; carriedFrom?: string }
 
 // This tab's id, the origin of every entry it queues.

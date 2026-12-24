@@ -1,44 +1,66 @@
-// Notes whose remote-edit dialog is open in some tab: the push loop must not send the local edits over
-// the version the user is still deciding about. The dialog can be in a follower tab while the leader
-// pushes, so the hold is a shared Web Lock per note: every tab sees it (LockManager.query), and it is
+// Notes whose remote-edit dialog is open in some tab, or whose shown editor may have missed a version saved
+// elsewhere (dropHolds.ts): the push loop must not send the local edits over a version the user is still
+// deciding about, or was not asked about yet. The dialog or the editor can be in a follower tab while the
+// leader pushes, so the hold is a shared Web Lock per note: every tab sees it (LockManager.query), and it is
 // released with the tab that took it, so a tab closed mid-dialog never stalls the note's sync.
 const LOCK_PREFIX = "filen-web-notes-remote-edit:"
 
-const releases = new Map<string, () => void>()
+// Why this tab holds a note: a question about it is open, or a socket drop is. Held until neither is left.
+export type NoteHoldReason = "question" | "drop"
 
-export function holdNoteForRemoteEdit(uuid: string): void {
-	if (releases.has(uuid)) {
+const holds = new Map<string, { reasons: Set<NoteHoldReason>; release: () => void }>()
+
+export function holdNoteForRemoteEdit(uuid: string, reason: NoteHoldReason = "question"): void {
+	const hold = holds.get(uuid)
+
+	if (hold !== undefined) {
+		hold.reasons.add(reason)
+
 		return
 	}
 
-	let release = (): void => undefined
-	const held = new Promise<void>(resolve => {
-		release = resolve
-	})
+	const { promise: held, resolve: release } = Promise.withResolvers<undefined>()
 
-	releases.set(uuid, release)
+	holds.set(uuid, {
+		reasons: new Set([reason]),
+		release: () => {
+			release(undefined)
+		}
+	})
 
 	// Shared: several tabs may show the same note's dialog.
 	void navigator.locks.request(`${LOCK_PREFIX}${uuid}`, { mode: "shared" }, () => held)
 }
 
-export function releaseNoteHold(uuid: string): void {
-	releases.get(uuid)?.()
-	releases.delete(uuid)
+export function releaseNoteHold(uuid: string, reason: NoteHoldReason = "question"): void {
+	const hold = holds.get(uuid)
+
+	if (hold?.reasons.delete(reason) !== true || hold.reasons.size > 0) {
+		return
+	}
+
+	hold.release()
+	holds.delete(uuid)
+}
+
+export function releaseNoteHoldsFor(reason: NoteHoldReason): void {
+	for (const uuid of [...holds.keys()]) {
+		releaseNoteHold(uuid, reason)
+	}
 }
 
 export function releaseAllNoteHolds(): void {
-	for (const release of releases.values()) {
+	for (const { release } of holds.values()) {
 		release()
 	}
 
-	releases.clear()
+	holds.clear()
 }
 
 // This tab's holds first: a lock just requested may not be listed by the query yet. Only the shared holds: an
 // exclusive request is a wait for their release (whenNoteHoldReleased), never a hold.
 export async function heldNotes(): Promise<Set<string>> {
-	const held = new Set(releases.keys())
+	const held = new Set(holds.keys())
 	const snapshot = await navigator.locks.query()
 
 	for (const lock of [...(snapshot.held ?? []), ...(snapshot.pending ?? [])]) {

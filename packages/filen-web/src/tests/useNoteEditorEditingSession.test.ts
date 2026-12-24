@@ -31,7 +31,17 @@ import { queryClient } from "@/queries/client"
 import { TAB_ID, useNotesInflightStore } from "@/features/notes/store/useNotesInflight"
 import { noteContentQueryKey } from "@/features/notes/queries/noteContent"
 import { useNoteEditor } from "@/features/notes/hooks/useNoteEditor"
-import { forgetTabEditors, tabEditorBuffer, tabEditorDirty, tabEditorLanded } from "@/features/notes/lib/tabEditors"
+import { MAX_NOTE_SIZE } from "@/features/notes/hooks/useNoteEditor.logic"
+import { endDropHolds, startDropHolds } from "@/features/notes/lib/dropHolds"
+import { heldNotes, holdNoteForRemoteEdit, releaseAllNoteHolds, releaseNoteHold } from "@/features/notes/lib/remoteEditHolds"
+import {
+	forgetTabEditors,
+	tabEditorBaseHash,
+	tabEditorBuffer,
+	tabEditorDirty,
+	tabEditorLanded,
+	tabNoteContent
+} from "@/features/notes/lib/tabEditors"
 import { hashNoteContent } from "@filen/shared"
 
 const NOTE: Note = {
@@ -208,5 +218,269 @@ describe("useNoteEditor — which queued entries it shows", () => {
 			expect(result.current.seed).toBe("draft")
 			unmount()
 		}
+	})
+})
+
+const OVER_CAP = "x".repeat(MAX_NOTE_SIZE + 1)
+
+// The cache write of a history restore, a "Load theirs" or a version taken from elsewhere.
+function reseed(content: string): void {
+	act(() => {
+		queryClient.setQueryData(noteContentQueryKey(NOTE.uuid), content, { updatedAt: Date.now() + 1000 })
+	})
+}
+
+describe("useNoteEditor — text over the size cap", () => {
+	beforeEach(() => {
+		forgetTabEditors()
+		queryClient.clear()
+	})
+
+	async function shownNote() {
+		getNoteContent.mockResolvedValue("seed")
+
+		const rendered = renderHook(({ note }: { note: Note }) => useNoteEditor(note, 1n), { wrapper, initialProps: { note: NOTE } })
+
+		await waitFor(() => {
+			expect(rendered.result.current.status).toBe("ready")
+		})
+
+		return rendered
+	}
+
+	it("counts as unsaved typing, queues nothing, and stays what the note's own readers see", async () => {
+		const { result, unmount } = await shownNote()
+
+		act(() => {
+			result.current.onChange(OVER_CAP)
+		})
+
+		expect(result.current.sizeReached).toBe(true)
+		expect(tabEditorDirty(NOTE.uuid)).toBe(true)
+		expect(tabNoteContent(NOTE.uuid)).toBe(OVER_CAP)
+		expect(enqueue).not.toHaveBeenCalled()
+
+		act(() => {
+			result.current.onChange("short")
+		})
+
+		expect(result.current.sizeReached).toBe(false)
+		expect(enqueue).toHaveBeenCalledExactlyOnceWith(NOTE, "short", hashNoteContent("seed"))
+		unmount()
+	})
+
+	it("is what an editor mounted afresh under the same key shows (a note retyped elsewhere)", async () => {
+		const { result, unmount } = await shownNote()
+		const key = result.current.remountKey
+
+		act(() => {
+			result.current.onChange(OVER_CAP)
+		})
+
+		expect(result.current.remountKey).toBe(key)
+		expect(result.current.seed).toBe(OVER_CAP)
+		unmount()
+	})
+
+	it("the notice goes with the text once another version replaces it", async () => {
+		const { result, unmount } = await shownNote()
+
+		act(() => {
+			result.current.onChange(OVER_CAP)
+		})
+		reseed("restored")
+
+		await waitFor(() => {
+			expect(result.current.seed).toBe("restored")
+		})
+		expect(result.current.sizeReached).toBe(false)
+		unmount()
+	})
+})
+
+describe("useNoteEditor — a content read that lands under a shown editor", () => {
+	beforeEach(() => {
+		forgetTabEditors()
+		queryClient.clear()
+	})
+
+	// A body restored from disk, shown while the mount's read runs.
+	function shownFromCache(): { read: PromiseWithResolvers<string>; rendered: ReturnType<typeof render> } {
+		const read = Promise.withResolvers<string>()
+
+		getNoteContent.mockReturnValue(read.promise)
+		queryClient.setQueryData(noteContentQueryKey(NOTE.uuid), "cached", { updatedAt: 1 })
+
+		const rendered = render()
+
+		expect(rendered.result.current.status).toBe("ready")
+
+		return { read, rendered }
+	}
+
+	function render() {
+		return renderHook(() => useNoteEditor(NOTE, 1n), { wrapper })
+	}
+
+	async function land(read: PromiseWithResolvers<string>, content: string): Promise<void> {
+		read.resolve(content)
+		await waitFor(() => {
+			expect(queryClient.getQueryState(noteContentQueryKey(NOTE.uuid))?.dataUpdatedAt).toBeGreaterThan(1)
+			expect(queryClient.getQueryState(noteContentQueryKey(NOTE.uuid))?.fetchStatus).toBe("idle")
+		})
+		await act(() => Promise.resolve())
+	}
+
+	it("leaves it mounted when the text is the same, then and while typing on", async () => {
+		const { read, rendered } = shownFromCache()
+		const { result, unmount } = rendered
+		const key = result.current.remountKey
+
+		await land(read, "cached")
+
+		expect(result.current.remountKey).toBe(key)
+
+		act(() => {
+			result.current.onChange("cached, typed")
+		})
+
+		expect(result.current.remountKey).toBe(key)
+		expect(enqueue).toHaveBeenLastCalledWith(NOTE, "cached, typed", hashNoteContent("cached"))
+		unmount()
+	})
+
+	it("seeds it again when the text differs", async () => {
+		const { read, rendered } = shownFromCache()
+		const { result, unmount } = rendered
+		const key = result.current.remountKey
+
+		await land(read, "changed elsewhere")
+
+		expect(result.current.remountKey).not.toBe(key)
+		expect(result.current.seed).toBe("changed elsewhere")
+		unmount()
+	})
+
+	it("seeds it again when the text it was seeded with is restored over later typing", async () => {
+		const { read, rendered } = shownFromCache()
+		const { result, unmount } = rendered
+
+		await land(read, "cached")
+
+		for (const typed of ["cached, typed", OVER_CAP]) {
+			const key = result.current.remountKey
+
+			act(() => {
+				result.current.onChange(typed)
+			})
+			reseed("cached")
+
+			await waitFor(() => {
+				expect(result.current.remountKey).not.toBe(key)
+			})
+		}
+
+		unmount()
+	})
+
+	it("a draft no longer queued that the read finds in the cloud becomes what new typing builds on", () => {
+		queryClient.setQueryData(noteContentQueryKey(NOTE.uuid), "old", { updatedAt: 1 })
+		useNotesInflightStore.setState({
+			inflightContent: {
+				[NOTE.uuid]: [
+					{ timestamp: 1, content: "draft", note: NOTE, origin: "closed", orphan: true, baseContentHash: hashNoteContent("old") }
+				]
+			}
+		})
+
+		const read = Promise.withResolvers<string>()
+
+		getNoteContent.mockReturnValue(read.promise)
+
+		const { result, unmount } = render()
+		const key = result.current.remountKey
+
+		expect(result.current.seed).toBe("draft")
+		expect(tabEditorBaseHash(NOTE.uuid)).toBe(hashNoteContent("old"))
+
+		// Dropped from the queue as already in the cloud (the outbox's reconcile), then read.
+		act(() => {
+			queryClient.setQueryData(noteContentQueryKey(NOTE.uuid), "draft", { updatedAt: 2 })
+			useNotesInflightStore.setState({ inflightContent: {} })
+		})
+
+		expect(result.current.remountKey).toBe(key)
+
+		act(() => {
+			result.current.onChange("draft, typed")
+		})
+
+		expect(enqueue).toHaveBeenLastCalledWith(NOTE, "draft, typed", hashNoteContent("draft"))
+		unmount()
+	})
+})
+
+describe("useNoteEditor — a hold on the note's pushes", () => {
+	beforeEach(() => {
+		forgetTabEditors()
+		queryClient.clear()
+		// jsdom has no Web Locks; this tab's own holds are listed without them.
+		Object.defineProperty(navigator, "locks", {
+			configurable: true,
+			value: { request: () => Promise.resolve(), query: () => Promise.resolve({ held: [], pending: [] }) }
+		})
+		releaseAllNoteHolds()
+	})
+
+	async function held(): Promise<boolean> {
+		return (await heldNotes()).has(NOTE.uuid)
+	}
+
+	it("a socket drop's covers an editor shown during it, goes with that editor, and comes back with it", async () => {
+		getNoteContent.mockResolvedValue("seed")
+		startDropHolds()
+
+		expect(await held()).toBe(false)
+
+		for (let i = 0; i < 2; i++) {
+			const { unmount } = renderHook(() => useNoteEditor(NOTE, 1n), { wrapper })
+
+			await waitFor(async () => {
+				expect(await held()).toBe(true)
+			})
+			unmount()
+
+			expect(await held()).toBe(false)
+		}
+
+		const { unmount } = renderHook(() => useNoteEditor(NOTE, 1n), { wrapper })
+
+		await waitFor(async () => {
+			expect(await held()).toBe(true)
+		})
+		endDropHolds()
+
+		expect(await held()).toBe(false)
+		unmount()
+	})
+
+	it("an open question's outlives the drop's", async () => {
+		getNoteContent.mockResolvedValue("seed")
+		startDropHolds()
+
+		const { unmount } = renderHook(() => useNoteEditor(NOTE, 1n), { wrapper })
+
+		await waitFor(async () => {
+			expect(await held()).toBe(true)
+		})
+		holdNoteForRemoteEdit(NOTE.uuid)
+		endDropHolds()
+		unmount()
+
+		expect(await held()).toBe(true)
+
+		releaseNoteHold(NOTE.uuid)
+
+		expect(await held()).toBe(false)
 	})
 })

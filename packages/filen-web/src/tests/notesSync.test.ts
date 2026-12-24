@@ -64,7 +64,14 @@ import { deriveSessionBaseHash } from "@/features/notes/hooks/useNoteEditor.logi
 import { holdNoteForRemoteEdit, releaseAllNoteHolds } from "@/features/notes/lib/remoteEditHolds"
 import { isOwnNotePush } from "@/features/notes/lib/pushEchoes"
 import { log } from "@/lib/log"
-import { forgetTabEditors, seedTabEditor, tabEditorBaseHash, tabEditorChanged, tabEditorDirty } from "@/features/notes/lib/tabEditors"
+import {
+	forgetTabEditor,
+	forgetTabEditors,
+	seedTabEditor,
+	tabEditorBaseHash,
+	tabEditorChanged,
+	tabEditorDirty
+} from "@/features/notes/lib/tabEditors"
 
 function makeNote(uuid: string, overrides: Partial<Note> = {}): Note {
 	return mockNote({ uuid: uuid as Note["uuid"], title: `note-${uuid}`, ...overrides })
@@ -1402,6 +1409,399 @@ describe("push loop — a push outstanding too long", () => {
 
 		expect(queued("a")).toBe(false)
 		expect(vi.getTimerCount()).toBe(0)
+		s.cancel()
+	})
+})
+
+function onDisk(): Record<string, string[]> {
+	const content = (kvStore.get("inflightNoteContent") ?? {}) as InflightContent
+
+	return Object.fromEntries(Object.entries(content).map(([uuid, entries]) => [uuid, entries.map(entry => entry.content)]))
+}
+
+describe("restoreFromDisk — edits made while the reconcile still reads the cloud", () => {
+	it("writes them to disk before the reads settle, and pushes only after", async () => {
+		const noteA = makeNote("a")
+		const noteB = makeNote("b")
+		const cloud = Promise.withResolvers<Note[]>()
+
+		kvStore.set("inflightNoteContent", { a: [{ timestamp: 1, content: "draft", note: noteA }] })
+		listNotes.mockReturnValue(cloud.promise)
+		getNoteContent.mockResolvedValue("cloud-old")
+		setNoteContent.mockImplementation(n => Promise.resolve(n))
+
+		const s = new Sync()
+
+		s.start()
+		await until(() => {
+			expect(listNotes).toHaveBeenCalled()
+		})
+
+		await expect(s.enqueue(noteA, "draft, typed on")).resolves.toBe(true)
+		await expect(s.enqueue(noteB, "typed")).resolves.toBe(true)
+		s.executeNow()
+
+		expect(onDisk()).toEqual({ a: ["draft, typed on"], b: ["typed"] })
+		expect(setNoteContent).not.toHaveBeenCalled()
+
+		cloud.resolve([noteA, noteB])
+		await settled()
+		await until(() => {
+			expect(setNoteContent.mock.calls.map(([, content]) => content).sort()).toEqual(["draft, typed on", "typed"])
+		})
+		s.cancel()
+	})
+
+	it("an edit queued before the disk was read never overwrites the restored drafts", async () => {
+		const noteA = makeNote("a")
+		const noteB = makeNote("b")
+		const read = Promise.withResolvers<undefined>()
+
+		kvStore.set("inflightNoteContent", { a: [{ timestamp: 1, content: "draft", note: noteA }] })
+		kvGetJson.mockImplementationOnce(key => read.promise.then(() => kvStore.get(key) ?? null))
+		listNotes.mockReturnValue(new Promise<Note[]>(() => undefined))
+
+		const s = new Sync()
+
+		s.start()
+
+		const flushed = s.enqueue(noteB, "typed early")
+
+		read.resolve(undefined)
+		await expect(flushed).resolves.toBe(true)
+		await until(() => {
+			expect(onDisk()).toEqual({ a: ["draft"], b: ["typed early"] })
+		})
+		expect(listNotes).toHaveBeenCalled()
+		s.cancel()
+	})
+})
+
+describe("restoreFromDisk — what the reconcile settled is persisted", () => {
+	it("a synced draft leaves the disk, so a later start never pushes it over newer content", async () => {
+		const note = makeNote("a")
+
+		kvStore.set("inflightNoteContent", { a: [{ timestamp: 1, content: "synced", note }] })
+		listNotes.mockResolvedValue([note])
+		getNoteContent.mockResolvedValue("synced")
+		setNoteContent.mockResolvedValue(note)
+
+		const first = new Sync()
+
+		first.start()
+		await settled()
+		await until(() => {
+			expect(kvStore.has("inflightNoteContent")).toBe(false)
+		})
+		first.cancel()
+
+		getNoteContent.mockResolvedValue("edited elsewhere")
+		setStore({})
+
+		const second = new Sync()
+
+		second.start()
+		await settled()
+
+		expect(queued("a")).toBe(false)
+		expect(setNoteContent).not.toHaveBeenCalled()
+		second.cancel()
+	})
+
+	it("a deleted note's draft leaves the disk, a pending one stays", async () => {
+		const pending = makeNote("pending")
+
+		kvStore.set("inflightNoteContent", {
+			gone: [{ timestamp: 1, content: "x", note: makeNote("gone") }],
+			pending: [{ timestamp: 1, content: "typed", note: pending }]
+		})
+		listNotes.mockResolvedValue([pending])
+		getNoteContent.mockResolvedValue("cloud-old")
+		// The pass that follows stays open, so its own write cannot stand in.
+		const response = Promise.withResolvers<Note>()
+
+		setNoteContent.mockReturnValue(response.promise)
+
+		const s = new Sync()
+
+		s.start()
+		await until(() => {
+			expect(setNoteContent).toHaveBeenCalledTimes(1)
+			expect(onDisk()).toEqual({ pending: ["typed"] })
+		})
+		s.cancel()
+		response.resolve(pending)
+		await settled()
+	})
+
+	it("a failed reconcile, an offline start and an unreadable disk keep the row", async () => {
+		const row = { a: [{ timestamp: 1, content: "draft", note: makeNote("a") }] }
+
+		kvStore.set("inflightNoteContent", row)
+		listNotes.mockRejectedValue(new Error("fetch failed"))
+		setNoteContent.mockRejectedValue(new Error("fetch failed"))
+
+		const failed = new Sync()
+
+		failed.start()
+		await until(() => {
+			expect(setNoteContent).toHaveBeenCalledTimes(1)
+		})
+		await settled()
+		expect(onDisk()).toEqual({ a: ["draft"] })
+		failed.cancel()
+
+		setStore({})
+		onlineManager.setOnline(false)
+
+		const offline = new Sync()
+
+		offline.start()
+		await settled()
+		expect(onDisk()).toEqual({ a: ["draft"] })
+		offline.cancel()
+
+		setStore({})
+		onlineManager.setOnline(true)
+		kvGetJson.mockRejectedValueOnce(new Error("kv unavailable"))
+		kvDelete.mockClear()
+
+		const unreadable = new Sync()
+
+		unreadable.start()
+		await until(() => {
+			expect(hydrated()).toBe(true)
+		})
+		await settled()
+		expect(onDisk()).toEqual({ a: ["draft"] })
+		expect(kvDelete).not.toHaveBeenCalled()
+		unreadable.cancel()
+	})
+
+	it("a shutdown and a fresh start during the reconcile: the old session writes nothing", async () => {
+		const note = makeNote("a")
+		const cloud = Promise.withResolvers<Note[]>()
+
+		kvStore.set("inflightNoteContent", { a: [{ timestamp: 1, content: "synced", note }] })
+		listNotes.mockReturnValueOnce(cloud.promise)
+		getNoteContent.mockResolvedValue("synced")
+
+		const s = new Sync()
+
+		s.start()
+		await until(() => {
+			expect(listNotes).toHaveBeenCalled()
+			expect(kvSetJson).toHaveBeenCalled()
+		})
+		s.cancel()
+		setStore({})
+		kvStore.clear()
+		kvSetJson.mockClear()
+		kvDelete.mockClear()
+		s.start()
+		testQueryClient.setQueryData(noteContentQueryKey("a"), "next session")
+		cloud.resolve([note])
+		await settled()
+		await until(() => {
+			expect(hydrated()).toBe(true)
+		})
+
+		expect(kvSetJson).not.toHaveBeenCalled()
+		expect(kvDelete).not.toHaveBeenCalled()
+		expect(testQueryClient.getQueryData(noteContentQueryKey("a"))).toBe("next session")
+		s.cancel()
+	})
+})
+
+// The editor of note "a" shows the draft an earlier page load left on disk, and the cloud already holds it.
+describe("restored draft the cloud already holds — the text on screen builds on it", () => {
+	const note = makeNote("a")
+	let cloud = ""
+
+	beforeEach(() => {
+		cloud = "D"
+		forgetTabEditors()
+		getNoteContent.mockImplementation(() => Promise.resolve(cloud))
+		setNoteContent.mockImplementation((n, content) => {
+			cloud = content
+
+			return Promise.resolve(n)
+		})
+		kvStore.set("inflightNoteContent", {
+			a: [{ timestamp: 1, content: "D", note, baseContentHash: hashNoteContent("C0"), origin: "old-page" }]
+		})
+		testQueryClient.setQueryData(noteContentQueryKey("a"), "C0", { updatedAt: 1 })
+	})
+
+	afterEach(() => {
+		forgetTabEditors()
+	})
+
+	function typeInto(s: Sync, value: string): void {
+		tabEditorChanged("a", value)
+		void s.enqueue(note, value, tabEditorBaseHash("a") ?? hashNoteContent("C0"))
+	}
+
+	// Restored and on screen (`seed`), the reconcile's list read not answered yet.
+	async function restored(seed: string): Promise<{ s: Sync; reconcile: () => Promise<void> }> {
+		const list = Promise.withResolvers<Note[]>()
+
+		listNotes.mockReturnValue(list.promise)
+
+		const s = new Sync()
+
+		s.start()
+		await until(() => {
+			expect(listNotes).toHaveBeenCalled()
+		})
+		seedTabEditor("a", "a:1", seed, "C0")
+
+		return {
+			s,
+			reconcile: async () => {
+				list.resolve([note])
+				await settled()
+			}
+		}
+	}
+
+	async function push(s: Sync): Promise<void> {
+		s.executeNow()
+		await settled()
+	}
+
+	it("typing after the reconcile overwrites nothing newer", async () => {
+		const { s, reconcile } = await restored("D")
+
+		await reconcile()
+		expect(tabEditorBaseHash("a")).toBe(hashNoteContent("D"))
+		expect(testQueryClient.getQueryState(noteContentQueryKey("a"))).toMatchObject({ data: "D", dataUpdatedAt: 1 })
+
+		typeInto(s, "D1")
+		await push(s)
+
+		expect(cloud).toBe("D1")
+		expect(toast).not.toHaveBeenCalled()
+		s.cancel()
+	})
+
+	it.each([[["D1"]], [["D1", "D12", "D123"]]])("typing %j during the reconcile overwrites nothing newer", async keystrokes => {
+		const { s, reconcile } = await restored("D")
+
+		for (const value of keystrokes) {
+			typeInto(s, value)
+		}
+
+		await reconcile()
+		await push(s)
+
+		expect(cloud).toBe(keystrokes.at(-1))
+		expect(toast).not.toHaveBeenCalled()
+		s.cancel()
+	})
+
+	it("several keystrokes during the draft's push overwrite nothing newer", async () => {
+		cloud = "C0"
+
+		const response = Promise.withResolvers<Note>()
+
+		setNoteContent.mockImplementationOnce((_n, content) => {
+			cloud = content
+
+			return response.promise
+		})
+
+		const { s, reconcile } = await restored("D")
+		const reconciled = reconcile()
+
+		await until(() => {
+			expect(cloud).toBe("D")
+		})
+		typeInto(s, "D1")
+		typeInto(s, "D12")
+		response.resolve(note)
+		await reconciled
+		await push(s)
+
+		expect(cloud).toBe("D12")
+		expect(toast).not.toHaveBeenCalled()
+		s.cancel()
+	})
+
+	it.each([
+		["left", undefined],
+		["left and opened again", "D12"]
+	])("keystrokes typed during the reconcile, the note %s before it ends, overwrite nothing newer", async (_, reopened) => {
+		const { s, reconcile } = await restored("D")
+
+		typeInto(s, "D1")
+		typeInto(s, "D12")
+		forgetTabEditor("a")
+
+		if (reopened !== undefined) {
+			seedTabEditor("a", "a:2", reopened, "C0")
+		}
+
+		await reconcile()
+		await push(s)
+
+		expect(cloud).toBe("D12")
+		expect(toast).not.toHaveBeenCalled()
+		s.cancel()
+	})
+
+	it("keystrokes typed during the draft's push, the note left before it lands, overwrite nothing newer", async () => {
+		cloud = "C0"
+
+		const response = Promise.withResolvers<Note>()
+
+		setNoteContent.mockImplementationOnce((_n, content) => {
+			cloud = content
+
+			return response.promise
+		})
+
+		const { s, reconcile } = await restored("D")
+		const reconciled = reconcile()
+
+		await until(() => {
+			expect(cloud).toBe("D")
+		})
+		typeInto(s, "D1")
+		typeInto(s, "D12")
+		forgetTabEditor("a")
+		response.resolve(note)
+		await reconciled
+		await push(s)
+
+		expect(cloud).toBe("D12")
+		expect(toast).not.toHaveBeenCalled()
+		s.cancel()
+	})
+
+	it("a save made elsewhere after the reconcile is still told", async () => {
+		const { s, reconcile } = await restored("D")
+
+		await reconcile()
+		cloud = "theirs"
+		typeInto(s, "D1")
+		await push(s)
+
+		expect(toast).toHaveBeenCalledExactlyOnceWith("notes:noteOverwroteNewerRemoteChanges")
+		s.cancel()
+	})
+
+	it("an editor that never showed the draft does not build on it", async () => {
+		const { s, reconcile } = await restored("C0")
+
+		await reconcile()
+		expect(tabEditorBaseHash("a")).toBeUndefined()
+		expect(testQueryClient.getQueryData(noteContentQueryKey("a"))).toBe("C0")
+
+		typeInto(s, "mine")
+		await push(s)
+
+		expect(toast).toHaveBeenCalledExactlyOnceWith("notes:noteOverwroteNewerRemoteChanges")
 		s.cancel()
 	})
 })

@@ -13,13 +13,22 @@ import {
 	forgetEditorReseeds,
 	useEditorReseeds
 } from "@/features/notes/store/useNotesInflight"
+import { holdShownNoteForDrop } from "@/features/notes/lib/dropHolds"
+import { releaseNoteHold } from "@/features/notes/lib/remoteEditHolds"
 import { sync } from "@/features/notes/lib/sync"
-import { forgetTabEditor, seedTabEditor, tabEditorBaseHash, tabEditorChanged, unseedTabEditor } from "@/features/notes/lib/tabEditors"
+import {
+	forgetTabEditor,
+	seedTabEditor,
+	tabEditorBaseHash,
+	tabEditorChanged,
+	tabEditorSynced,
+	unseedTabEditor
+} from "@/features/notes/lib/tabEditors"
 import { cancelCached } from "@/queries/patch"
 import { asErrorDTO, type ErrorDTO } from "@/lib/sdk/errors"
 import {
 	deriveEditorSeed,
-	deriveEditorRemountKey,
+	advanceEditorSurface,
 	deriveEditorReadOnly,
 	deriveEditorLoadState,
 	deriveSessionBaseHash,
@@ -40,10 +49,10 @@ export interface NoteEditorController {
 	seed: string
 	// note.uuid + dataUpdatedAt + reseeds — the editor's remount key. Cannot advance mid-edit (the content query
 	// is disabled for the whole editing session), so a keyed editor never remounts and wipes the cursor
-	// mid-session.
+	// mid-session. Nor does a read of the text already on screen move it (advanceEditorSurface).
 	remountKey: string
 	readOnly: boolean
-	// True once a change pushed the content past MAX_NOTE_SIZE — the over-cap change was NOT enqueued.
+	// True while the text on screen is past MAX_NOTE_SIZE — the over-cap change was NOT enqueued.
 	sizeReached: boolean
 	onChange: (value: string) => void
 }
@@ -59,7 +68,6 @@ export function useNoteEditor(note: Note, currentUserId: bigint | undefined): No
 	// The outbox's async hydration edge — the editor stays on its loading state until the inflight view
 	// is truthful, so a seed frozen here can never be the server's pre-edit content over a queued edit.
 	const outboxHydrated = useOutboxHydrated()
-	const [sizeReached, setSizeReached] = useState(false)
 
 	// Reactive read of the freshest inflight content for the seed — a zustand selector (not a plain
 	// getState() read during render) so React Compiler treats its return value as always-fresh and a
@@ -78,9 +86,26 @@ export function useNoteEditor(note: Note, currentUserId: bigint | undefined): No
 	})
 	const readOnly = deriveEditorReadOnly(note, currentUserId)
 
-	const seed = deriveEditorSeed({ inflightLatest, queryContent: query.data })
+	const syncableSeed = deriveEditorSeed({ inflightLatest, queryContent: query.data })
 	const reseeds = useEditorReseeds(note.uuid)
-	const remountKey = deriveEditorRemountKey({ uuid: note.uuid, dataUpdatedAt: query.dataUpdatedAt, reseeds })
+	const surfaceInput = {
+		uuid: note.uuid,
+		dataUpdatedAt: query.dataUpdatedAt,
+		reseeds,
+		shown: status === "ready",
+		seed: syncableSeed,
+		queryContent: query.data
+	}
+	const [heldSurface, setHeldSurface] = useState(() => advanceEditorSurface(null, surfaceInput))
+	const surface = advanceEditorSurface(heldSurface, surfaceInput)
+
+	if (surface !== heldSurface) {
+		setHeldSurface(surface)
+	}
+
+	const remountKey = surface.key
+	const seed = surface.overCap ?? syncableSeed
+	const sizeReached = surface.overCap !== null
 	const errorDto = query.isError ? asErrorDTO(query.error) : undefined
 
 	// Session base hash: the hash of the content THIS editing session was seeded from, stamped onto
@@ -93,11 +118,11 @@ export function useNoteEditor(note: Note, currentUserId: bigint | undefined): No
 
 	useEffect(() => {
 		sessionBaseHashRef.current = deriveSessionBaseHash({
-			seed,
+			seed: syncableSeed,
 			hasInflight: isInflight,
 			current: sessionBaseHashRef.current
 		})
-	}, [note.uuid, seed, isInflight])
+	}, [note.uuid, syncableSeed, isInflight])
 
 	// The editing session this controller owns: opened by the first local change below, closed when the
 	// editor unmounts (switching notes, leaving the route). It is what keeps the content query — and so
@@ -108,6 +133,8 @@ export function useNoteEditor(note: Note, currentUserId: bigint | undefined): No
 			endEditingSession(note.uuid)
 			forgetTabEditor(note.uuid)
 			forgetEditorReseeds(note.uuid)
+			// One taken for the editor on screen during a socket drop goes with it.
+			releaseNoteHold(note.uuid, "drop")
 		}
 	}, [note.uuid])
 
@@ -117,11 +144,21 @@ export function useNoteEditor(note: Note, currentUserId: bigint | undefined): No
 
 	useEffect(() => {
 		if (status === "ready") {
-			seedTabEditor(note.uuid, remountKey, seed, shownContent)
+			seedTabEditor(note.uuid, remountKey, syncableSeed, shownContent)
+			holdShownNoteForDrop(note.uuid)
 		} else {
 			unseedTabEditor(note.uuid)
 		}
-	}, [note.uuid, status, remountKey, seed, shownContent])
+	}, [note.uuid, status, remountKey, syncableSeed, shownContent])
+
+	// A read that left the key as it was moves no seed above: the text, a restored draft's too, builds on it.
+	const confirmedText = surface.confirmed ? surface.untouched : null
+
+	useEffect(() => {
+		if (confirmedText !== null) {
+			tabEditorSynced(note.uuid, confirmedText, undefined)
+		}
+	}, [note.uuid, confirmedText, surface.dataUpdatedAt])
 
 	// Coalesced per-note warning that a durable persist failed (the edit lives in memory + is still
 	// pushed when online, but is not safely on this device's disk). One warning per failure streak;
@@ -147,23 +184,25 @@ export function useNoteEditor(note: Note, currentUserId: bigint | undefined): No
 			cancelCached(noteContentQueryKey(note.uuid))
 		}
 
-		// Block the ENQUEUE past the cap, never the keystroke — CodeMirror keeps the text on screen, but
-		// a push of it would be server-rejected. The last under-cap content stays the outbox truth.
-		if (exceedsNoteSizeCap(value)) {
-			setSizeReached(true)
+		const overCap = exceedsNoteSizeCap(value) ? value : null
 
-			return
+		// Every change counts as this tab's unsaved typing, an over-cap one too: a version saved elsewhere
+		// asks before it replaces the text.
+		tabEditorChanged(note.uuid, value)
+
+		if (surface.untouched !== null || surface.overCap !== overCap) {
+			setHeldSurface(current => ({ ...current, untouched: null, overCap }))
 		}
 
-		if (sizeReached) {
-			setSizeReached(false)
+		// Block the ENQUEUE past the cap, never the keystroke — CodeMirror keeps the text on screen, but
+		// a push of it would be server-rejected. The last under-cap content stays the outbox truth.
+		if (overCap !== null) {
+			return
 		}
 
 		// The outbox persists immediately (survives-window-close) and arms the 3s debounce. Surface a
 		// coalesced warning if that disk write failed — mirrors the chat composer's persist-failure toast,
 		// debounced across keystrokes so a sustained failure warns once, not per character.
-		tabEditorChanged(note.uuid, value)
-
 		void sync.enqueue(note, value, tabEditorBaseHash(note.uuid) ?? sessionBaseHashRef.current).then(persisted => {
 			const notice = reducePersistFailureNotice({
 				persisted,

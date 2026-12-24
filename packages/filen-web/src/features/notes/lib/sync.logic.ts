@@ -111,6 +111,39 @@ export function remoteEnqueueToPatch(msg: RemoteEnqueue): InflightContent {
 	return { [msg.note.uuid]: [entry] }
 }
 
+// Whether a later entry was typed on top of one queued by the tab `origin`, so that its base moves on when
+// that one lands: a keystroke on the orphan draft that tab left, or a further one in that tab. An entry of a
+// tab that never showed the landed one keeps its own base: it overwrites it unseen.
+export function continuesEntryOf(entry: Pick<InflightEntry, "origin" | "carriedFrom">, origin: string | undefined): boolean {
+	const landed = origin ?? ""
+
+	return entry.carriedFrom !== undefined && (entry.carriedFrom === landed || entry.origin === landed)
+}
+
+// A push of a queued entry: the tab it came from, the hashes it was typed on (`from`) and pushed as (`to`), and
+// its stamp.
+export interface PushedEntry {
+	origin: string | undefined
+	from: string
+	to: string
+	upTo: number
+}
+
+// A push that was never answered. `buried`: the cloud held a newer version when it was sent, and nobody was told.
+export interface UnansweredPush extends PushedEntry {
+	buried: boolean
+}
+
+// Whether `entry` was typed after `pushed` in the same line of typing, carrying the base that one was typed on.
+// Only such an entry: a fresh session on the same text (a stale seed, a history restore) and another tab's
+// entry never saw the push.
+export function typedOnPushed(
+	entry: Pick<InflightEntry, "origin" | "carriedFrom" | "baseContentHash" | "timestamp">,
+	pushed: PushedEntry
+): boolean {
+	return entry.baseContentHash === pushed.from && entry.timestamp > pushed.upTo && continuesEntryOf(entry, pushed.origin)
+}
+
 // The newest entry over the entries this tab's editor may show (entryIsShowable): never another live tab's.
 export function newestShowableEntry(entries: readonly InflightEntry[] | undefined): InflightEntry | undefined {
 	return newestEntry(entries?.filter(entryIsShowable))

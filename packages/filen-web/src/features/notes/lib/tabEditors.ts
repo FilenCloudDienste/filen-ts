@@ -14,7 +14,7 @@ interface TabEditor {
 	seed: string
 	draft: boolean
 	draftHash: string | undefined
-	// The editor's text: its seed, then every change it queued.
+	// The editor's text: its seed, then every change made in it, also one too long to queue.
 	buffer: string
 	// What the buffer builds on and the cloud holds, as far as this tab knows.
 	synced: string | undefined
@@ -87,7 +87,7 @@ export function forgetTabEditors(): void {
 	editors.clear()
 }
 
-// A change the editor queued.
+// A change made in the editor.
 export function tabEditorChanged(uuid: string, value: string): void {
 	const editor = shown(uuid)
 
@@ -170,6 +170,21 @@ export function takeTabEditorEcho(uuid: string, hash: string): EchoOrigin {
 	return editor.pushes.some(push => push.landed) ? "this tab, superseded" : "this tab"
 }
 
+// Takes this tab's pushes that landed and were not heard back, by note, oldest first: a socket that dropped
+// since lost their echoes. Shown or not, a note opened again keeps them.
+export function takeLandedTabPushes(): { uuid: string; hash: string }[] {
+	const landed: { uuid: string; hash: string }[] = []
+
+	for (const [uuid, editor] of editors) {
+		if (editor.pushes.some(push => push.landed)) {
+			landed.push(...editor.pushes.filter(push => push.landed).map(({ hash }) => ({ uuid, hash })))
+			editor.pushes = editor.pushes.filter(push => !push.landed)
+		}
+	}
+
+	return landed
+}
+
 // The cloud holds `content` (hashed `hash`, when known), and this tab's text builds on it.
 export function tabEditorSynced(uuid: string, content: string, hash: string | undefined): void {
 	const editor = shown(uuid)
@@ -178,6 +193,11 @@ export function tabEditorSynced(uuid: string, content: string, hash: string | un
 		editor.synced = content
 		editor.baseHash = hash
 	}
+}
+
+// What this tab's text builds on, to tell whether a push of it landed or another version was taken since.
+export function tabEditorSyncedContent(uuid: string): string | undefined {
+	return shown(uuid)?.synced
 }
 
 // The cloud holding `content` is no news to this tab's editor: its text builds on it.

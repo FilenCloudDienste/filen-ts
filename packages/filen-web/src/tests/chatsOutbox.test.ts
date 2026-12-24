@@ -20,6 +20,7 @@ const { kvStore, kvGetJson, kvSetJson, kvDelete } = await vi.hoisted(async () =>
 vi.mock("@/lib/storage/adapter", () => ({ kvGetJson, kvSetJson, kvDelete }))
 vi.mock("@/queries/client", () => ({ queryClient: new QueryClient() }))
 
+import { queryClient } from "@/queries/client"
 import { Sync, enqueueChatMessage, sync } from "@/features/chats/lib/sync"
 import { inflightChatMessagesSchema } from "@/features/chats/lib/sync.logic"
 import { useChatsInflightStore, type InflightChatMessages } from "@/features/chats/store/useChatsInflight"
@@ -138,6 +139,58 @@ describe("restore reconcile — prune queued sends for chats that no longer exis
 		const queue = useChatsInflightStore.getState().inflightMessages
 		expect(queue["chat-gone-x-x"]).toBeUndefined()
 		expect(queue["chat-live-y-y"]?.messages).toHaveLength(1)
+	})
+})
+
+describe("a send made while the restore still reads the chats list", () => {
+	const chat = outboxChat("chat-a-a-a")
+
+	beforeEach(() => {
+		queryClient.clear()
+		kvStore.set("inflightChatMessages", { [chat.uuid]: { chat, messages: [optimistic(chat.uuid, "inf-disk-1-1", 1n)] } })
+	})
+
+	it("is on disk and settled before the read is, and goes out only after it", async () => {
+		const list = Promise.withResolvers<Chat[]>()
+
+		listChats.mockReturnValueOnce(list.promise)
+
+		const fresh = new Sync()
+
+		fresh.start()
+		await tick()
+		expect(listChats).toHaveBeenCalled()
+
+		await expect(fresh.enqueue({ chat, content: "typed", sender: SENDER })).resolves.toBe(true)
+		expect(persistedQueue()?.[chat.uuid]?.messages).toHaveLength(2)
+		expect(sendChatMessage).not.toHaveBeenCalled()
+
+		list.resolve([chat])
+		await vi.waitFor(() => {
+			expect(sendChatMessage).toHaveBeenCalledTimes(2)
+			expect(kvStore.has("inflightChatMessages")).toBe(false)
+		})
+		fresh.cancel()
+	})
+
+	it("made before the disk was read, it never overwrites the restored queue", async () => {
+		const read = Promise.withResolvers<InflightChatMessages | null>()
+
+		kvGetJson.mockReturnValueOnce(read.promise)
+		listChats.mockReturnValueOnce(new Promise(() => undefined))
+
+		const fresh = new Sync()
+
+		fresh.start()
+
+		const flushed = fresh.enqueue({ chat: outboxChat("chat-b-b-b"), content: "typed early", sender: SENDER })
+
+		read.resolve(persistedQueue() ?? null)
+		await expect(flushed).resolves.toBe(true)
+		await tick()
+
+		expect(Object.keys(persistedQueue() ?? {}).sort()).toEqual(["chat-a-a-a", "chat-b-b-b"])
+		fresh.cancel()
 	})
 })
 

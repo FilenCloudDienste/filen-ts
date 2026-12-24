@@ -55,7 +55,7 @@ import { hashNoteContent } from "@filen/shared"
 import { reconcileFollower, type NoteFailedState, type RemoteEnqueue } from "@/features/notes/lib/sync.logic"
 import { isOwnNotePush } from "@/features/notes/lib/pushEchoes"
 import type { PushDetail } from "@/lib/storage/outboxChannel"
-import { forgetTabEditors, seedTabEditor, takeTabEditorEcho, tabEditorChanged } from "@/features/notes/lib/tabEditors"
+import { forgetTabEditors, seedTabEditor, takeTabEditorEcho, tabEditorBaseHash, tabEditorChanged } from "@/features/notes/lib/tabEditors"
 
 function makeNote(uuid: string, overrides: Partial<Note> = {}): Note {
 	return mockNote({ uuid: uuid as Note["uuid"], title: `note-${uuid}`, ...overrides })
@@ -628,6 +628,173 @@ describe("a follower hears the leader's pushes", () => {
 		follower.cancel()
 		leader.cancel()
 	})
+
+	it.each([
+		["", "old", 0],
+		[", and that it buried somebody's edit", "theirs", 1]
+	])("taking over, it knows the text it typed on a push the leader never heard back from%s", async (_, cloud, told) => {
+		const leader = newSync()
+		const leaderTransport = mockTransport()
+		const follower = newSync()
+		const followerTransport = mockTransport()
+		const note = makeNote("a")
+
+		leader.attachTransport(leaderTransport)
+		leader.start()
+		await flushAsync()
+		follower.attachTransport(followerTransport)
+		follower.startAsFollower()
+		await follower.enqueue(note, "v1", hashNoteContent("old"))
+		leader.ingestRemoteEnqueue(firstEnqueue(followerTransport))
+		getNoteContent.mockResolvedValue(cloud)
+		setNoteContent.mockRejectedValueOnce(new Error("lost"))
+		leader.executeNow()
+		await flushAsync()
+
+		const sent = leaderTransport.broadcastPushed.mock.calls[0]
+
+		follower.heardPush("a", sent?.[1] ?? "", sent?.[2] ?? {})
+		await follower.enqueue(note, "v1, more", hashNoteContent("old"))
+
+		const more = followerTransport.sendEnqueue.mock.lastCall?.[0]
+
+		if (more === undefined) {
+			throw new Error("nothing forwarded")
+		}
+
+		// The disk keeps only the newest text: nothing there tells that "v1" was sent.
+		leader.ingestRemoteEnqueue(more)
+		await flushAsync()
+		leader.cancel()
+		getNoteContent.mockResolvedValue("v1")
+		listNotes.mockResolvedValue([note])
+		setNoteContent.mockResolvedValue(note)
+		follower.promoteToLeader()
+		await vi.waitFor(() => {
+			expect(setNoteContent).toHaveBeenLastCalledWith(note, "v1, more", expect.any(String))
+			expect(getStore()["a"]).toBeUndefined()
+		})
+		await flushAsync()
+
+		expect(toast).toHaveBeenCalledTimes(told)
+		follower.cancel()
+	})
+
+	it("the draft it shows, found in the cloud by the leader's restore, is what its text builds on", async () => {
+		const note = makeNote("a")
+		const draft = {
+			timestamp: 1,
+			content: "D",
+			note,
+			baseContentHash: hashNoteContent("C0"),
+			origin: "old-page",
+			orphan: true as const
+		}
+		const leader = newSync()
+		const transport = mockTransport()
+
+		kvStore.set("inflightNoteContent", { a: [draft] })
+		listNotes.mockResolvedValue([note])
+		getNoteContent.mockResolvedValue("D")
+		leader.attachTransport(transport)
+		leader.start()
+		await vi.waitFor(() => {
+			expect(transport.broadcastPushed).toHaveBeenCalledExactlyOnceWith("a", hashNoteContent("D"), {
+				stamp: 1,
+				origin: "old-page",
+				landed: true
+			})
+		})
+
+		const follower = newSync()
+
+		follower.startAsFollower()
+		forgetTabEditors()
+		setStore({ a: [draft] })
+		seedTabEditor("a", "a:1", "D", "C0")
+		follower.heardLanded("a", hashNoteContent("D"), { stamp: 1, origin: "old-page", landed: true })
+
+		expect(tabEditorBaseHash("a")).toBe(hashNoteContent("D"))
+		forgetTabEditors()
+	})
+
+	it.each(["before", "after"])(
+		"several keystrokes of its on the draft, reaching the leader %s it finds the draft in the cloud, overwrite nothing newer",
+		async order => {
+			const note = makeNote("a")
+			const draft = {
+				timestamp: 1,
+				content: "D",
+				note,
+				baseContentHash: hashNoteContent("C0"),
+				origin: "old-page",
+				orphan: true as const
+			}
+			const follower = newSync()
+			const followerTransport = mockTransport()
+
+			follower.attachTransport(followerTransport)
+			follower.startAsFollower()
+			setStore({ a: [draft] })
+			seedTabEditor("a", "a:1", "D", "C0")
+			await follower.enqueue(note, "D1", hashNoteContent("C0"))
+			await follower.enqueue(note, "D12", hashNoteContent("C0"))
+			follower.heardLanded("a", hashNoteContent("D"), { stamp: 1, origin: "old-page", landed: true })
+
+			const followerQueue = getStore()["a"]?.map(entry => [entry.content, entry.baseContentHash])
+
+			// The leader's tab: its own queue, no editor on the note.
+			forgetTabEditors()
+			setStore({})
+
+			const forwarded = followerTransport.sendEnqueue.mock.calls.map(([msg]) => msg)
+			const list = Promise.withResolvers<Note[]>()
+			const leader = newSync()
+			const leaderTransport = mockTransport()
+			let cloud = "D"
+
+			kvStore.set("inflightNoteContent", { a: [draft] })
+			listNotes.mockReturnValue(list.promise)
+			getNoteContent.mockImplementation(() => Promise.resolve(cloud))
+			setNoteContent.mockImplementation((n, content) => {
+				cloud = content
+
+				return Promise.resolve(n)
+			})
+			leader.attachTransport(leaderTransport)
+			leader.start()
+			await vi.waitFor(() => {
+				expect(listNotes).toHaveBeenCalled()
+			})
+
+			if (order === "after") {
+				list.resolve([note])
+				await vi.waitFor(() => {
+					expect(queued("a")).toBe(false)
+				})
+			}
+
+			for (const msg of forwarded) {
+				leader.ingestRemoteEnqueue(msg)
+			}
+
+			list.resolve([note])
+			leader.executeNow()
+			await vi.waitFor(() => {
+				expect(cloud).toBe("D12")
+				expect(queued("a")).toBe(false)
+			})
+
+			// Told by the tab that typed it, when it is one.
+			expect(leaderTransport.broadcastPushed).toHaveBeenLastCalledWith(
+				"a",
+				hashNoteContent("D12"),
+				expect.not.objectContaining({ overwrote: true })
+			)
+			expect(toast).not.toHaveBeenCalled()
+			expect(followerQueue).toEqual([["D12", hashNoteContent("D")]])
+		}
+	)
 
 	it("a follower's drop reaches the leader, and a follower writes no durable outbox", async () => {
 		const s = newSync()

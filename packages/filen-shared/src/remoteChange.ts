@@ -155,6 +155,11 @@ export class PushEchoes {
 		return true
 	}
 
+	// Whether `hash` is a push of this item not heard back yet, its echo still to come. Non-consuming.
+	public hasPushed(id: string, hash: string): boolean {
+		return this.pushes.get(id)?.includes(hash) ?? false
+	}
+
 	// A push of this item has not been heard back yet. Non-consuming; emptied items are deleted, never kept.
 	public hasPending(id: string): boolean {
 		return this.pushes.has(id)

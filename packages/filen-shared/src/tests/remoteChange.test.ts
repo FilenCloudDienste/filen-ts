@@ -239,4 +239,18 @@ describe("PushEchoes", () => {
 
 		expect(echoes.hasPending("a")).toBe(false)
 	})
+
+	it("tells whether some content was pushed and not heard back, without taking its echo", () => {
+		const echoes = new PushEchoes()
+
+		echoes.remember("a", "c0")
+		echoes.remember("a", "c1")
+
+		expect(echoes.hasPushed("a", "c1")).toBe(true)
+		expect(echoes.hasPushed("a", "c2")).toBe(false)
+		expect(echoes.hasPushed("b", "c0")).toBe(false)
+		expect(echoes.isOwn("a", "c0")).toBe(true)
+		expect(echoes.hasPushed("a", "c0")).toBe(false)
+		expect(echoes.isOwn("a", "c1")).toBe(true)
+	})
 })

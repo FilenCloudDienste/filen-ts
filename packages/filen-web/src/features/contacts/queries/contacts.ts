@@ -3,7 +3,7 @@ import { sdkApi } from "@/lib/sdk/client"
 import { currentSocketEpoch, socketLiveSince } from "@/lib/sdk/socketSession"
 import { queryClient } from "@/queries/client"
 import { queryNow } from "@/queries/queryNow"
-import { patchQuery } from "@/queries/patch"
+import { invalidateCached, patchQuery } from "@/queries/patch"
 import type { BlockedContact, Contact, ContactRequestIn, ContactRequestOut } from "@filen/sdk-rs"
 
 // Two independent caches, mirroring filen-mobile's own split (useContacts.query.ts /
@@ -113,6 +113,11 @@ export function useContactRequestsQuery(): UseQueryResult<ContactRequestsQueryDa
 
 export function contactRequestsQueryUpdate(updater: (prev: ContactRequestsQueryData) => ContactRequestsQueryData): void {
 	patchQuery<ContactRequestsQueryData>(CONTACT_REQUESTS_QUERY_KEY, prev => updater(prev ?? { incoming: [], outgoing: [] }))
+}
+
+// Mounted, the requests are read again at once; otherwise on their next mount.
+export function contactRequestsQueryRefetch(): void {
+	invalidateCached(CONTACT_REQUESTS_QUERY_KEY)
 }
 
 // Reads back one half of a cache after a write whose op returns too little to patch it. One read runs
