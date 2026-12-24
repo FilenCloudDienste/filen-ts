@@ -107,6 +107,26 @@ describe("cells.move in a workbook", () => {
 		session.close()
 	})
 
+	it("moves on after a move onto the sheet's only linked, validated or conditionally formatted cell", async () => {
+		const data = '<sheetData><row r="1"><c r="A1"><v>1</v></c><c r="B1"><v>2</v></c><c r="C1"><v>3</v></c></row></sheetData>'
+
+		for (const section of [
+			'<conditionalFormatting sqref="C1"><cfRule type="expression" priority="1"><formula>C1&gt;1</formula></cfRule></conditionalFormatting>',
+			'<dataValidations count="1"><dataValidation type="whole" sqref="C1"><formula1>1</formula1><formula2>9</formula2></dataValidation></dataValidations>',
+			'<hyperlinks><hyperlink ref="C1" location="One!A1"/></hyperlinks>'
+		]) {
+			const { session, sheet } = await opened({ sheets: [{ name: "One", body: data + section }] })
+
+			changeOf(
+				await session.command({ type: "cells.move", sheet, range: range(0, 0), to: { row: 0, col: 2 }, copy: false, replace: true })
+			)
+			changeOf(await session.command({ type: "cells.move", sheet, range: range(0, 1), to: { row: 4, col: 0 }, copy: false }))
+			expect(await textAt(session, sheet, 4, 0)).toBe("2")
+			await savedBytes(session)
+			session.close()
+		}
+	})
+
 	it("keeps the moved formula's reference to a cell it did not move", async () => {
 		const { session, sheet } = await opened()
 

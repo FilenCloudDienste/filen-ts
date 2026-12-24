@@ -564,6 +564,8 @@ export interface XlsxTheme {
 
 export interface XlsxWorkbookModel {
 	readonly variant: XlsxVariant
+	// The file format the workbook was read from ("ods": an OpenDocument spreadsheet read into this model).
+	readonly format?: "xlsx" | "ods"
 	readonly strict: boolean
 	readonly parts: XlsxPartMap
 	readonly workbookPart: string

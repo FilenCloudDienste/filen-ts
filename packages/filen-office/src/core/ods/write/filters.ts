@@ -1,11 +1,14 @@
 import { parseRangeRef } from "../../xlsx/write/text"
+import { booleanAttribute } from "../../xlsx/read/styleRecords"
+import { filterNumber } from "../../sheet/filter/criteria"
 import { columnName } from "../../sheet/refs/cellRef"
 import { ofSheetName } from "../formula/toOf"
 import { encodeUtf8, escapeAttribute, parseXml, type XmlDocument } from "../../xml/index"
 
 // A sheet's autoFilter as the table:database-range LibreOffice keeps it in (ODF 1.3 Part 3 §9.4.15): its range with
 // filter buttons, and its criteria as table:filter conditions (§9.5), the inverse of features.ts filterColumns. A
-// criterion the reader cannot take back (top ten, dynamic, colour filters, "or" across columns) is refused.
+// criterion the reader cannot take back (top ten, dynamic, colour filters, "or" across columns, an equality with a
+// wildcard inside its text) is refused.
 
 export class FilterRefused extends Error {}
 
@@ -18,6 +21,51 @@ const OPERATORS: Readonly<Record<string, string>> = {
 	greaterThanOrEqual: ">="
 }
 
+// A text test by whether anything may follow the text and precede it, in the names LibreOffice reads and writes (ODF's
+// own, begins and !begins, it takes for an equality).
+const STARTS = ["begins-with", "does-not-begin-with"] as const
+const ENDS = ["ends-with", "does-not-end-with"] as const
+const HOLDS = ["contains", "does-not-contain"] as const
+
+interface Criterion {
+	readonly operator: string
+	readonly value: string
+	// "number", or "text" for a value whose wildcard characters stand for themselves.
+	readonly type?: "number" | "text"
+	// Its value is a pattern with a wildcard inside, which no operator says: written as it is, only this reader takes it
+	// for one.
+	readonly pattern?: boolean
+}
+
+// A customFilter as table:filter-condition says it.
+function criterion(operator: string, value: string): Criterion {
+	const said = OPERATORS[operator]
+
+	if (said === undefined) throw new FilterRefused("A custom filter's operator")
+
+	const negated = operator === "notEqual"
+
+	// The blank tests, with the values LibreOffice gives them.
+	if (negated && (value === "" || value === " ")) return { operator: "!empty", value: "67", type: "number" }
+	if (operator === "equal" && value === "") return { operator: "empty", value: "66", type: "number" }
+	if (!Number.isNaN(filterNumber(value))) return { operator: said, value, type: "number" }
+	if (!negated && operator !== "equal") return { operator: said, value }
+
+	// Each character, an escaped one ("~*") as one; a "*" at either end is what the operator says.
+	const characters = value.match(/~[*?~]|[^]/g) ?? []
+	const before = characters[0] === "*"
+	const after = characters.length > 1 && characters.at(-1) === "*"
+	const inner = characters.slice(before ? 1 : 0, after ? -1 : undefined)
+
+	if (inner.includes("*") || inner.includes("?")) return { operator: said, value, pattern: true }
+
+	const literal = inner.map(character => character.at(-1) ?? "").join("")
+
+	if (before || after) return { operator: (before ? (after ? HOLDS : ENDS) : STARTS)[negated ? 1 : 0], value: literal }
+
+	return /[*?~]/.test(literal) ? { operator: said, value: literal, type: "text" } : { operator: said, value }
+}
+
 function elements(document: XmlDocument, node: number, local: string): number[] {
 	const out: number[] = []
 
@@ -27,15 +75,17 @@ function elements(document: XmlDocument, node: number, local: string): number[] 
 	return out
 }
 
-function condition(field: number, operator: string, value: string, items: readonly string[] = []): string {
+function condition(field: number, operator: string, value: string, items: readonly string[] = [], type?: string): string {
 	const set = items.map(item => `<table:filter-set-item table:value="${escapeAttribute(item)}"/>`).join("")
-	const open = `<table:filter-condition table:field-number="${field}" table:value="${escapeAttribute(value)}" table:operator="${escapeAttribute(operator)}"`
+	const open = `<table:filter-condition table:field-number="${field}"${type === undefined ? "" : ` table:data-type="${type}"`} table:value="${escapeAttribute(value)}" table:operator="${escapeAttribute(operator)}"`
 
 	return set === "" ? `${open}/>` : `${open}>${set}</table:filter-condition>`
 }
 
-// The database range of an autoFilter section on `sheet` (its name as table:name shows it), null without one.
-export function filterRange(markup: string, sheet: string, name: string): string | null {
+// The database range of an autoFilter section on `sheet` (its name as table:name shows it), null without one. `exact`
+// refuses a pattern no operator says wherever it is; without it only what the reader takes otherwise is refused, as
+// files saved with such a pattern must stay savable.
+export function filterRange(markup: string, sheet: string, name: string, exact = false): string | null {
 	if (markup.trim() === "") return null
 
 	const document = parseXml(encodeUtf8(markup))
@@ -55,7 +105,7 @@ export function filterRange(markup: string, sheet: string, name: string): string
 		const customs = elements(document, filterColumn, "customFilters")[0]
 
 		if (values !== undefined) {
-			if (document.attribute(values, "blank") === "1" || elements(document, values, "dateGroupItem").length > 0)
+			if (booleanAttribute(document, values, "blank", false) || elements(document, values, "dateGroupItem").length > 0)
 				throw new FilterRefused("A blank or date-group filter")
 
 			const items = elements(document, values, "filter").map(node => document.attribute(node, "val") ?? "")
@@ -68,21 +118,52 @@ export function filterRange(markup: string, sheet: string, name: string): string
 
 			if (list.length > 2) throw new FilterRefused("More than two custom filters")
 
-			const and = document.attribute(customs, "and") === "1"
+			const and = booleanAttribute(document, customs, "and", false)
+			const criteria = list.map(custom =>
+				criterion(document.attribute(custom, "operator") ?? "equal", document.attribute(custom, "val") ?? "")
+			)
 
-			if (!and && list.length > 1) {
+			const patterned = criteria.some(({ pattern }) => pattern === true)
+
+			if (exact && patterned) throw new FilterRefused("A wildcard inside a custom filter's text")
+
+			// Equalities alone, any of which shows a row, are read as a list of values: right for texts.
+			const either = criteria.length > 0 && !(and && criteria.length > 1) && criteria.every(({ operator }) => operator === "=")
+
+			if (either && criteria.every(({ type }) => type !== "number")) {
+				if (patterned) throw new FilterRefused("A wildcard inside a custom filter's text")
+
+				const values = criteria.map(({ value }) => value)
+
+				conditions.push(condition(field, "=", values[0] ?? "", values.length > 1 ? values : []))
+
+				continue
+			}
+
+			if (!and && criteria.length > 1) {
 				if (elements(document, root, "filterColumn").length > 1)
 					throw new FilterRefused("Custom filters joined by or with other columns")
 
 				combined = "or"
 			}
 
-			for (const custom of list) {
-				const operator = OPERATORS[document.attribute(custom, "operator") ?? "equal"]
+			for (const { operator, value, type } of criteria) {
+				const said = condition(field, operator, value, [], type)
 
-				if (operator === undefined) throw new FilterRefused("A custom filter's operator")
+				if (!either) {
+					conditions.push(said)
 
-				conditions.push(condition(field, operator, document.attribute(custom, "val") ?? ""))
+					continue
+				}
+
+				// A number is that between itself and itself (features.ts onlyNumber): LibreOffice writes "=" for one picked
+				// from its list, which is the text its cells show.
+				const terms =
+					type === "number" ? [condition(field, ">=", value, [], type), condition(field, "<=", value, [], type)] : [said]
+
+				// Each a group of its own, a text too: LibreOffice joins a condition after a group by and.
+				if (criteria.length === 1) conditions.push(...terms)
+				else conditions.push(`<table:filter-and>${terms.join("")}</table:filter-and>`)
 			}
 		} else {
 			throw new FilterRefused("A top ten, dynamic or colour filter")

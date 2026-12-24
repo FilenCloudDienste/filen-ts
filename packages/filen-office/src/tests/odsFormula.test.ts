@@ -34,6 +34,19 @@ describe("OpenFormula to Excel's grammar", () => {
 		expect(text("of:=[.#REF!]+1")).toBe("#REF!+1")
 	})
 
+	it("reads the names OpenOffice.org's grammar gives another meaning (oooc:), the rest as OpenFormula's", () => {
+		expect(text("oooc:=FDIST([.A1];4;5)")).toBe("FDIST(A1,4,5)")
+		expect(text("oooc:=fdist(1;2;3)+FINV(0.1;4;5)")).toBe("FDIST(1,2,3)+FINV(0.1,4,5)")
+		expect(text("oooc:=DURATION(0.05;1000;2000)")).toBe("_xlfn.PDURATION(0.05,1000,2000)")
+		expect(text("oooc:=EFFECTIVE(0.1;4)")).toBe("EFFECT(0.1,4)")
+		expect(refused("oooc:=CONVERT(1;1;1)")).toBe("function CONVERT")
+		expect(refused("oooc:=ERRORTYPE([.A1])")).toBe("function ERRORTYPE")
+		expect(text("oooc:=CHISQDIST(1;2)+SUM([.A1:.A3])")).toBe(text("of:=CHISQDIST(1;2)+SUM([.A1:.A3])"))
+		// A formula of no prefix is OpenFormula.
+		expect(text("=FDIST(1;2;3)")).toBe("_xlfn.F.DIST(1,2,3,TRUE)")
+		expect(text("of:=DURATION(1;2;3;4)")).toBe("DURATION(1,2,3,4)")
+	})
+
 	it("reads separators, inline arrays, strings, errors and constants (§5.12-§5.13)", () => {
 		expect(text('of:=IF([.A1]>0;"a;b";"c""d")')).toBe('IF(A1>0,"a;b","c""d")')
 		expect(text("of:=SUM({1;2|3;4})")).toBe("SUM({1,2;3,4})")

@@ -1,9 +1,11 @@
 import type { SheetId, SheetRange } from "../../sheet/protocol"
-import type { XlsxWorkbookModel } from "../model/types"
+import { sheetNameNeedsQuotes } from "../../sheet/refs/formulaRefs"
+import type { XlsxSheetEntry, XlsxWorkbookModel } from "../model/types"
 import { parseRangeRef } from "../write/text"
 
 // Where a link inside the workbook goes: a location (§18.3.1.47 location; HYPERLINK's "#" link_location) is a
-// reference, optionally on a named sheet, or a defined name (local to the link's sheet first, then the workbook's).
+// reference, optionally on a named sheet, or a defined name (local to the link's sheet first, then the workbook's). In an
+// OpenDocument spreadsheet it may be a sheet's name alone ("#Two"), which names the sheet however its cells move.
 
 export interface LinkPlace {
 	readonly sheet: SheetId
@@ -35,7 +37,45 @@ function reference(text: string): SheetRange | null {
 	return parseRangeRef(text.trim().replaceAll("$", "")) ?? null
 }
 
-export function resolvePlace(workbook: XlsxWorkbookModel, own: SheetId, location: string, depth = 0): LinkPlace | null {
+export function resolvePlace(workbook: XlsxWorkbookModel, own: SheetId, location: string): LinkPlace | null {
+	const place = resolveReference(workbook, own, location)
+
+	if (place !== null) return place
+
+	const sheet = sheetAlone(workbook, own, location)
+
+	return sheet === null ? null : { sheet: sheet.id, range: { startRow: 0, startCol: 0, endRow: 0, endCol: 0 } }
+}
+
+// The sheet name a place of an OpenDocument spreadsheet writes, quoted or not ("Two", "$Two", "$'My Sheet'").
+export function placeSheetName(text: string): string {
+	const name = text.replace(/^\$/, "")
+
+	return /^'.*'$/s.test(name) ? name.slice(1, -1).replaceAll("''", "'") : name
+}
+
+// The sheet an OpenDocument spreadsheet's location names alone, null where it is a reference, a defined name or no sheet.
+export function sheetAlone(workbook: XlsxWorkbookModel, own: SheetId, location: string): XlsxSheetEntry | null {
+	if (workbook.format !== "ods") return null
+
+	const name = placeSheetName(location.replace(/^#/, "")).toUpperCase()
+	const sheet = workbook.sheets.find(entry => entry.kind === "worksheet" && entry.name.toUpperCase() === name)
+
+	return sheet === undefined || resolveReference(workbook, own, location) !== null ? null : sheet
+}
+
+// A sheet's location by its name alone, or by its first cell where the name alone would read as something else.
+export function sheetLocation(workbook: XlsxWorkbookModel, name: string): string {
+	const upper = name.toUpperCase()
+
+	if (!/[!$'.:#]/.test(name) && reference(name) === null && !workbook.definedNames.some(defined => defined.name.toUpperCase() === upper))
+		return name
+
+	return `${sheetNameNeedsQuotes(name) ? `'${name.replaceAll("'", "''")}'` : name}!A1`
+}
+
+// A reference or a defined name, never a sheet's name alone.
+export function resolveReference(workbook: XlsxWorkbookModel, own: SheetId, location: string, depth = 0): LinkPlace | null {
 	let text = location.trim()
 
 	if (text.startsWith("#")) text = text.slice(1)
@@ -60,7 +100,7 @@ export function resolvePlace(workbook: XlsxWorkbookModel, own: SheetId, location
 		workbook.definedNames.find(name => name.sheet === own && name.name.toUpperCase() === upper) ??
 		workbook.definedNames.find(name => name.sheet === null && name.name.toUpperCase() === upper)
 
-	return defined === undefined ? null : resolvePlace(workbook, defined.sheet ?? own, defined.formula, depth + 1)
+	return defined === undefined ? null : resolveReference(workbook, defined.sheet ?? own, defined.formula, depth + 1)
 }
 
 // A HYPERLINK formula's arguments as written: up to its first two, split at top-level commas (strings, parentheses

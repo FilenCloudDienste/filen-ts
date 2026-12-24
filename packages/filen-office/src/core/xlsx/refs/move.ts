@@ -8,6 +8,7 @@ import type { XlsxSheetEntry, XlsxSheetModel, XlsxWorkbookModel } from "../model
 import { RefRefused, refuse } from "./catalogue"
 import { FormulaShift } from "./formulas"
 import { childElements, descendants, editMarkup, type Edited, type RefJob } from "./markup"
+import { sheetAlone } from "../hyperlinks/location"
 import { contains, intersects, type CellMove } from "./moveRefs"
 import { pivotSource, rewriteChart, rewriteConnections, rewriteControlProperties, rewriteDrawing, rewriteVml } from "./parts"
 import { lastSegment, partKind, type Step } from "./plan"
@@ -168,6 +169,9 @@ function setCount(edited: Edited, node: number, value: number): void {
 
 // One occurrence of a travelling section on the cut's or the paste's sheet: the new markup, "" when it goes.
 function travelSection(name: string, markup: string, sheet: SheetMove, job: RefJob): string {
+	// A section an edit emptied.
+	if (markup.trim() === "") return markup
+
 	const edited = editMarkup(encodeUtf8(markup), `section ${name}`)
 	const { document, editor } = edited
 	const root = document.documentElement()
@@ -210,7 +214,10 @@ function travelSection(name: string, markup: string, sheet: SheetMove, job: RefJ
 			if (placed === "moved") editor.setAttribute(node, "ref", formatRef(sheet.offset(range)))
 
 			const location = document.attribute(node, "location")
-			const next = location === undefined || location === "" ? location : job.formulas.shift(location, job.own)
+			const next =
+				location === undefined || location === ""
+					? location
+					: (job.sheetLocation?.(location) ?? job.formulas.shift(location, job.own))
 
 			if (next !== undefined && next !== location) editor.setAttribute(node, "location", next)
 		}
@@ -367,7 +374,15 @@ async function plan(workbook: XlsxWorkbookModel, move: CellMove, slicing: Slicin
 			if (!relationship.external && relationship.partName !== undefined) owners.set(partKey(relationship.partName), entry)
 
 		const sheet = new SheetMove(entry, move)
-		const job: RefJob = { own: entry.name, shift: null, formulas, touch }
+		const job: RefJob = {
+			own: entry.name,
+			shift: null,
+			formulas,
+			touch,
+			...(workbook.format === "ods" && {
+				sheetLocation: (location: string) => (sheetAlone(workbook, entry.id, location) === null ? null : location)
+			})
+		}
 
 		if (sheet.touched.length > 0) await placedParts(workbook, entry, model, sheet)
 

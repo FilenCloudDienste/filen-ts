@@ -7,7 +7,7 @@ import type { SheetStore } from "../model/store"
 import { FormulaKind, type XlsxFormulaTable, type XlsxSheetModel } from "../model/types"
 import { linksOf, removeLinks, setLinks, type LinkTarget } from "./edit"
 import { linkAt, type LinkEntry, type LinksSection } from "./links"
-import { hyperlinkArguments, resolvePlace, stringLiteral, type LinkPlace } from "./location"
+import { hyperlinkArguments, resolvePlace, resolveReference, stringLiteral, type LinkPlace } from "./location"
 
 // Hyperlinks: cells under a link of the sheet's hyperlinks section, and cells whose formula is a HYPERLINK call, carry
 // CellFlag.HYPERLINK; link.get says where one goes (an external URL, which the app opens through the shared link
@@ -190,7 +190,7 @@ function formulaLink(document: XlsxDocument, model: XlsxSheetModel, row: number,
 	let target = stringLiteral(first)
 
 	if (target === null) {
-		const place = /^[A-Za-z$'_]/.test(first) ? resolvePlace(document.workbook, model.id, first) : null
+		const place = /^[A-Za-z$'_]/.test(first) ? resolveReference(document.workbook, model.id, first) : null
 
 		if (place !== null && place.range.startRow === place.range.endRow && place.range.startCol === place.range.endCol)
 			target = document.cellView(place.sheet, place.range.startRow, place.range.startCol).text

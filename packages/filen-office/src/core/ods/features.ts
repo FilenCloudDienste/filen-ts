@@ -2,6 +2,8 @@ import { appendAll, minOf } from "../arrays"
 import type { OdfElement } from "../odf/tree"
 import { parseColor } from "../odf/units"
 import { parseRelationships, type Relationship } from "../opc/relationships"
+import { placeSheetName } from "../xlsx/hyperlinks/location"
+import { filterNumber } from "../sheet/filter/criteria"
 import { CF_EXT, DATA_BAR_EXT, X14_NS, XM_NS } from "../sheet/cf/rules"
 import { columnIndex } from "../sheet/refs/cellRef"
 import { holdsRelativeReference, relativeNameAt } from "../sheet/refs/formulaRefs"
@@ -11,6 +13,7 @@ import {
 	callsOpenDocumentOnly,
 	cellAddress,
 	columnText,
+	type FormulaGrammar,
 	rangeAddress,
 	rangeAddresses,
 	type ReferenceShift,
@@ -136,14 +139,14 @@ function splitArguments(text: string): string[] {
 	return out
 }
 
-// The formula grammar prefix of a condition ("of:", "oooc:"), dropped.
-function withoutNamespace(text: string): string {
-	return text.replace(/^(?:of|oooc|msoxl):/, "").trim()
+// A condition or a named expression without its formula grammar prefix ("of:", "oooc:"), and that grammar.
+function withoutNamespace(text: string): { readonly text: string; readonly grammar: FormulaGrammar } {
+	return { text: text.replace(/^(?:of|oooc|msoxl):/, "").trim(), grammar: text.startsWith("oooc:") ? "oooc" : "of" }
 }
 
 // `excel`: for a SpreadsheetML file, where a call only an OpenDocument spreadsheet calculates is refused too.
-function expression(text: string, shift?: ReferenceShift, excel = false): string | null {
-	const translated = translateExpression(text, shift)
+function expression(text: string, shift?: ReferenceShift, excel = false, grammar?: FormulaGrammar): string | null {
+	const translated = translateExpression(text, shift, grammar)
 
 	if (!("text" in translated)) return null
 
@@ -251,9 +254,45 @@ function commentsPart(
 
 // --- Links ---
 
+// A cell or a range of cells as a place names it, and one with its sheet's name on both ends, quoted or not.
+const PLACE_CELL = "\\$?[A-Za-z]{1,3}\\$?\\d+"
+const PLACE = new RegExp(`^${PLACE_CELL}(?::${PLACE_CELL})?$`)
+const PLACE_TWICE = new RegExp(`^\\$?([^!]{1,255})\\.(${PLACE_CELL}):\\$?\\1\\.(${PLACE_CELL})$`, "i")
+
+// A place in the workbook ("Sheet2.A1", decoded) as a reference SpreadsheetML has, null for one that names no cells.
+// Links hold a sheet's name bare whatever is in it ("#My Sheet.A1", "#It's.A1"), which is no address of §19.595.
+function placeReference(place: string): string | null {
+	const dot = place.lastIndexOf(".")
+	const cells = place.slice(dot + 1)
+	const named = (sheet: string, range: string): string => `${sheetRef(placeSheetName(sheet))}${range}`
+
+	// "#Sheet2.#REF!" names a deleted cell.
+	if (dot > 0 && cells === "#REF!") return named(place.slice(0, dot), cells)
+	// A "!" ends a sheet's name as in SpreadsheetML ("#Two!A2"), but one in a quoted name ("#'Q1!'.A2").
+	if (place.lastIndexOf("!") > 0 && !/^\$?'(?:[^']|'')+'\./.test(place)) return null
+
+	const twice = PLACE_TWICE.exec(place)
+
+	if (twice !== null) return named(twice[1] ?? "", `${twice[2] ?? ""}:${twice[3] ?? ""}`)
+
+	const translated = rangeAddresses(place)
+	const [range = "", ...others] = "parts" in translated ? translated.parts : []
+	const own = withoutSheet(range)
+
+	if (others.length === 0 && own !== range && PLACE.test(own)) return range
+
+	return dot > 0 && PLACE.test(cells) ? named(place.slice(0, dot), cells) : null
+}
+
 // A link target as SpreadsheetML holds it: a place in the workbook (location) or an external target; undefined for a
-// place whose percent-encoding is malformed (the cell keeps its text, without the link).
-function linkTarget(href: string): { location: string } | { external: string } | null | undefined {
+// place whose percent-encoding is malformed (the cell keeps its text, without the link). A place that names no cells is
+// a name or a sheet ("#Two"): `alone` gives what stands for the sheet where it cannot be named so. So does one whose cell
+// is the end of a sheet's name ("#Plan.B2"), `isSheet` saying which are sheets.
+function linkTarget(
+	href: string,
+	alone: (place: string) => string | null,
+	isSheet: (place: string) => boolean
+): { location: string } | { external: string } | null | undefined {
 	if (href.startsWith("#")) {
 		let place: string
 
@@ -263,23 +302,14 @@ function linkTarget(href: string): { location: string } | { external: string } |
 			return undefined
 		}
 
-		// "#Sheet2.A1" and "#Sheet2!A1" name a cell, "#Sheet2.#REF!" a deleted one; anything else is a name or a range
-		// of the workbook.
+		const reference = placeReference(place)
 		const dot = place.lastIndexOf(".")
-		const bang = place.lastIndexOf("!")
-		const dead = dot > 0 && place.slice(dot + 1) === "#REF!"
 
-		if (bang > 0 && !dead) return { location: place }
-		if (dead || (dot > 0 && /^\$?[A-Za-z]{1,3}\$?\d+(?::\$?[A-Za-z]{1,3}\$?\d+)?$/.test(place.slice(dot + 1)))) {
-			const sheet = place
-				.slice(0, dot)
-				.replace(/^\$/, "")
-				.replace(/^'(.*)'$/, "$1")
+		// In the form a cell's place is written in, which is what the name reads as once the sheet is gone.
+		if (reference !== null && isSheet(place) && !isSheet(place.slice(0, dot)))
+			return { location: alone(place) ?? `${place.slice(0, dot).replace(/^\$/, "")}${place.slice(dot).toUpperCase()}` }
 
-			return { location: `${sheetRef(sheet)}${place.slice(dot + 1)}` }
-		}
-
-		return { location: place }
+		return { location: reference ?? alone(place) ?? place }
 	}
 
 	return href === "" ? null : { external: href }
@@ -306,7 +336,7 @@ interface ValidationRule {
 
 // table:condition (ODF 1.3 Part 3 §19.618) as a validation type, operator and formulas.
 function validationRule(condition: string, shift: ReferenceShift | undefined, excel: boolean): ValidationRule | string {
-	const text = withoutNamespace(condition)
+	const { text, grammar } = withoutNamespace(condition)
 	const list = /^cell-content-is-in-list\((.*)\)$/s.exec(text)
 
 	if (list !== null) {
@@ -316,7 +346,7 @@ function validationRule(condition: string, shift: ReferenceShift | undefined, ex
 		const only = (items[0] ?? "").trim()
 
 		if (items.length === 1 && (only.startsWith("[") || (!only.startsWith('"') && only !== "" && Number.isNaN(Number(only))))) {
-			const range = expression(only, shift, excel)
+			const range = expression(only, shift, excel, grammar)
 
 			return range === null ? "list range" : { type: "list", operator: "between", formula1: range, formula2: null }
 		}
@@ -338,7 +368,7 @@ function validationRule(condition: string, shift: ReferenceShift | undefined, ex
 	const truth = /^is-true-formula\((.*)\)$/s.exec(text)
 
 	if (truth !== null) {
-		const formula = expression(truth[1] ?? "", shift, excel)
+		const formula = expression(truth[1] ?? "", shift, excel, grammar)
 
 		return formula === null ? "formula" : { type: "custom", operator: "between", formula1: formula, formula2: null }
 	}
@@ -346,7 +376,7 @@ function validationRule(condition: string, shift: ReferenceShift | undefined, ex
 	const length = /^cell-content-text-length\(\)\s*(<=|>=|!=|<>|<|>|=)\s*(.*)$/s.exec(text)
 
 	if (length !== null) {
-		const value = expression(length[2] ?? "", shift, excel)
+		const value = expression(length[2] ?? "", shift, excel, grammar)
 
 		return value === null
 			? "value"
@@ -355,7 +385,7 @@ function validationRule(condition: string, shift: ReferenceShift | undefined, ex
 
 	const lengthBetween = /^cell-content-text-length-is-(not-)?between\((.*)\)$/s.exec(text)
 
-	if (lengthBetween !== null) return between("textLength", lengthBetween[1] !== undefined, lengthBetween[2] ?? "", shift, excel)
+	if (lengthBetween !== null) return between("textLength", lengthBetween[1] !== undefined, lengthBetween[2] ?? "", shift, excel, grammar)
 
 	const typed = /^cell-content-is-(whole-number|decimal-number|date|time)\(\)\s+and\s+(.*)$/s.exec(text)
 
@@ -366,23 +396,30 @@ function validationRule(condition: string, shift: ReferenceShift | undefined, ex
 		const compare = /^cell-content\(\)\s*(<=|>=|!=|<>|<|>|=)\s*(.*)$/s.exec(rest)
 
 		if (compare !== null) {
-			const value = expression(compare[2] ?? "", shift, excel)
+			const value = expression(compare[2] ?? "", shift, excel, grammar)
 
 			return value === null ? "value" : { type, operator: OPERATORS[compare[1] ?? "="] ?? "equal", formula1: value, formula2: null }
 		}
 
 		const range = /^cell-content-is-(not-)?between\((.*)\)$/s.exec(rest)
 
-		if (range !== null) return between(type, range[1] !== undefined, range[2] ?? "", shift, excel)
+		if (range !== null) return between(type, range[1] !== undefined, range[2] ?? "", shift, excel, grammar)
 	}
 
 	return "condition"
 }
 
-function between(type: string, negated: boolean, args: string, shift: ReferenceShift | undefined, excel: boolean): ValidationRule | string {
+function between(
+	type: string,
+	negated: boolean,
+	args: string,
+	shift: ReferenceShift | undefined,
+	excel: boolean,
+	grammar: FormulaGrammar
+): ValidationRule | string {
 	const [low = "", high = ""] = splitArguments(args)
-	const formula1 = expression(low, shift, excel)
-	const formula2 = expression(high, shift, excel)
+	const formula1 = expression(low, shift, excel, grammar)
+	const formula2 = expression(high, shift, excel, grammar)
 
 	if (formula1 === null || formula2 === null) return "value"
 
@@ -550,7 +587,7 @@ interface TargetRange {
 }
 
 // "Sheet1.A1:Sheet1.D20" as the sheet it is on and its A1 text.
-function targetRange(address: string): TargetRange | null {
+export function targetRange(address: string): TargetRange | null {
 	const translated = rangeAddress(address)
 
 	if ("refused" in translated) return null
@@ -579,9 +616,76 @@ const FILTER_OPERATORS: Readonly<Record<string, string>> = {
 	">=": "greaterThanOrEqual"
 }
 
+// A text test's operator and what surrounds its value in SpreadsheetML's pattern, by LibreOffice's names and ODF's.
+const FILTER_PATTERNS: Readonly<Record<string, readonly [operator: string, before: string, after: string]>> = {
+	"begins-with": ["equal", "", "*"],
+	begins: ["equal", "", "*"],
+	"ends-with": ["equal", "*", ""],
+	ends: ["equal", "*", ""],
+	contains: ["equal", "*", "*"],
+	"does-not-begin-with": ["notEqual", "", "*"],
+	"!begins": ["notEqual", "", "*"],
+	"does-not-end-with": ["notEqual", "*", ""],
+	"!ends": ["notEqual", "*", ""],
+	"does-not-contain": ["notEqual", "*", "*"],
+	"!contains": ["notEqual", "*", "*"]
+}
+
+// The number a pair of conditions joined by and lets through alone ("at least 2", then "at most 2"), null for any other. The
+// writer says an equality with a number so (write/filters.ts): a lone "=" is a value picked from a list, as its cells show
+// it. The pair the other way round stays two conditions, which are written as they stand.
+function onlyNumber(conditions: readonly OdfElement[]): string | null {
+	const [first, second] = conditions
+
+	if (first === undefined || second === undefined || conditions.length > 2) return null
+
+	const said = (name: string): boolean => first.attributes.get(name) === second.attributes.get(name)
+	const value = first.attributes.get("table:value") ?? ""
+
+	return conditions.every(condition => condition.name === "table:filter-condition") &&
+		first.attributes.get("table:operator") === ">=" &&
+		second.attributes.get("table:operator") === "<=" &&
+		said("table:field-number") &&
+		said("table:value") &&
+		!Number.isNaN(filterNumber(value))
+		? value
+		: null
+}
+
+function equalNumber(value: string): string {
+	return `<customFilter operator="equal" val="${escapeAttribute(value)}"/>`
+}
+
+// A table:filter-condition as a customFilter, null for an operator SpreadsheetML has none for. An equality's value is a
+// pattern (earlier versions wrote one so) unless it is said to be text. A group is one onlyNumber takes.
+function customFilter(condition: OdfElement): string | null {
+	if (condition.name !== "table:filter-condition") return equalNumber(onlyNumber(condition.children) ?? "")
+
+	const name = condition.attributes.get("table:operator") ?? ""
+	const value = condition.attributes.get("table:value") ?? ""
+	const literal = value.replace(/[*?~]/g, "~$&")
+	const pattern = FILTER_PATTERNS[name]
+	let operator = FILTER_OPERATORS[name]
+	let val = (name === "=" || name === "!=") && condition.attributes.get("table:data-type") === "text" ? literal : value
+
+	if (pattern !== undefined) {
+		operator = pattern[0]
+		val = `${pattern[1]}${literal}${pattern[2]}`
+	} else if (name === "empty") {
+		operator = "equal"
+		val = ""
+	} else if (name === "!empty") {
+		operator = "notEqual"
+		val = " "
+	}
+
+	return operator === undefined ? null : `<customFilter operator="${operator}" val="${escapeAttribute(val)}"/>`
+}
+
 // The criteria of a table:filter (§9.5.2) by field, in the shapes SpreadsheetML can say (its filterColumns are joined
 // by and): one condition; one table:filter-and of conditions, two on the same field an and pair; one table:filter-or
-// whose conditions all name one field. A group of one stands for what it holds. Null for any other nesting.
+// whose conditions all name one field, a pair saying one number (onlyNumber) as one of them. A group of one stands for
+// what it holds. Null for any other nesting.
 function filterCriteria(filter: OdfElement): Map<number, { readonly conditions: OdfElement[]; readonly and: boolean }> | null {
 	const unwrap = (element: OdfElement): OdfElement => {
 		let node = element
@@ -607,9 +711,11 @@ function filterCriteria(filter: OdfElement): Map<number, { readonly conditions: 
 	for (const child of root.children) {
 		const condition = unwrap(child)
 
-		if (condition.name !== "table:filter-condition") return null
+		const number = condition.name === "table:filter-and" && onlyNumber(condition.children) !== null
 
-		const field = fieldOf(condition)
+		if (condition.name !== "table:filter-condition" && !number) return null
+
+		const field = fieldOf(number ? (condition.children[0] ?? condition) : condition)
 		const entry = out.get(field)
 
 		if (entry === undefined) out.set(field, { conditions: [condition], and })
@@ -637,9 +743,16 @@ function filterColumns(filter: OdfElement | undefined, table: string, issues: Od
 	for (const [field, { conditions: list, and }] of byField) {
 		const pair = and && list.length > 1
 		const equal = list.every(condition => (condition.attributes.get("table:operator") ?? "=") === "=")
+		const only = pair ? onlyNumber(list) : null
+
+		if (only !== null) {
+			out.push(`<filterColumn colId="${field}"><customFilters>${equalNumber(only)}</customFilters></filterColumn>`)
+
+			continue
+		}
 
 		// Values any of which shows a row: one condition, or conditions joined by or.
-		if (equal && !pair) {
+		if (equal && !pair && list.every(condition => condition.name === "table:filter-condition")) {
 			const values = list.flatMap(condition => {
 				const set = condition.children
 					.filter(child => child.name === "table:filter-set-item")
@@ -655,13 +768,7 @@ function filterColumns(filter: OdfElement | undefined, table: string, issues: Od
 			continue
 		}
 
-		const custom = list.map(condition => {
-			const operator = FILTER_OPERATORS[condition.attributes.get("table:operator") ?? ""]
-
-			return operator === undefined
-				? null
-				: `<customFilter operator="${operator}" val="${escapeAttribute(condition.attributes.get("table:value") ?? "")}"/>`
-		})
+		const custom = list.map(customFilter)
 
 		if (
 			custom.some(entry => entry === null) ||
@@ -969,21 +1076,21 @@ function cfRule(
 
 		return out
 	}
-	const dxfId = (name: string | undefined): number => {
-		if (name === undefined) return -1
+	// A named style's look as a rule's dxfId; none for a condition naming no style (LibreOffice writes an empty name).
+	const dxfId = (name: string | undefined): string => {
+		if (name === undefined || name === "") return ""
 
 		const id = styles.table.appendDxf(dxfOf(styles, name))
 
 		if (!styles.conditionStyles.has(id)) styles.conditionStyles.set(id, name)
 
-		return id
+		return ` dxfId="${id}"`
 	}
 
 	switch (rule.name) {
 		case "calcext:condition": {
 			const value = (rule.attributes.get("calcext:value") ?? "").trim()
-			const dxf = dxfId(rule.attributes.get("calcext:apply-style-name"))
-			const head = `priority="${priority}" dxfId="${dxf}"`
+			const head = `priority="${priority}"${dxfId(rule.attributes.get("calcext:apply-style-name"))}`
 			const compare = /^(<=|>=|!=|<|>|=)(.*)$/s.exec(value)
 
 			if (compare !== null) {
@@ -1137,7 +1244,7 @@ function cfRule(
 				return null
 			}
 
-			return `<cfRule type="timePeriod" priority="${priority}" dxfId="${dxfId(rule.attributes.get("calcext:style"))}" timePeriod="${period}"/>`
+			return `<cfRule type="timePeriod" priority="${priority}"${dxfId(rule.attributes.get("calcext:style"))} timePeriod="${period}"/>`
 		}
 		default:
 			issues.add("conditionalFormat", table, rule.name)
@@ -1170,8 +1277,9 @@ export function nameKey(sheet: number | null, name: string, attribute: string): 
 	return `name\u0000${sheet ?? ""}\u0000${name.toUpperCase()}\u0000${attribute}`
 }
 
-// A database range the model does not hold: its range and its filter's output address. Its filter, sort and
-// subtotal rules name columns by their position in it (table:field-number), so it moves only whole.
+// A database range the model does not hold: its range and its filter's output address. Its filter names columns by
+// their position in it (table:field-number), so with one it moves only whole; the writer moves those its sort and
+// subtotal rules name.
 function databaseRangeAddresses(range: OdfElement, unheld: UnheldCollector): void {
 	const name = range.attributes.get("table:name") ?? ""
 	const positional = (element: OdfElement): boolean =>
@@ -1180,7 +1288,12 @@ function databaseRangeAddresses(range: OdfElement, unheld: UnheldCollector): voi
 		)
 	const target = range.attributes.get("table:target-range-address")
 
-	if (target !== undefined) unheld.element(positional(range) ? "fields" : "address", `db\u0000${name}\u0000target-range-address`, target)
+	if (target !== undefined)
+		unheld.element(
+			range.children.some(child => child.name === "table:filter" && positional(child)) ? "fields" : "address",
+			`db\u0000${name}\u0000target-range-address`,
+			target
+		)
 
 	const walk = (element: OdfElement, path: string): void => {
 		element.children.forEach((child, index) => {
@@ -1211,6 +1324,8 @@ export function* featurePartsSteps(
 	const overrides: string[] = [...charts.overrides]
 	const definedNames: XlsxDefinedName[] = []
 	const sheetIndex = new Map(content.tables.map((table, index) => [table.name, index]))
+	// The names links find them by, in any case.
+	const tableNames = new Map(content.tables.map(table => [table.name.toUpperCase(), table.name]))
 	const filters = new Map<number, string>()
 	const noteBudget: NoteBudget = { cells: MAX_NOTE_CELLS, bytes: MAX_NOTE_BYTES }
 
@@ -1267,13 +1382,9 @@ export function* featurePartsSteps(
 
 				formula = "text" in translated ? translated.text : null
 			} else if (named.name === "table:named-expression") {
-				const translated = expression(
-					withoutNamespace(named.attributes.get("table:expression") ?? "").replace(/^=/, ""),
-					undefined,
-					excel
-				)
+				const { text, grammar } = withoutNamespace(named.attributes.get("table:expression") ?? "")
 
-				formula = translated
+				formula = expression(text.replace(/^=/, ""), undefined, excel, grammar)
 			} else {
 				continue
 			}
@@ -1325,7 +1436,7 @@ export function* featurePartsSteps(
 			})
 		}
 
-		const links = hyperlinks(table.built.links, relationships, table.name)
+		const links = hyperlinks(table.built.links, relationships, index, table.name)
 
 		if (links !== null) sections.push(section("hyperlinks", links))
 
@@ -1384,14 +1495,29 @@ export function* featurePartsSteps(
 	function hyperlinks(
 		list: readonly OdsCellLink[],
 		relationships: { id: string; type: string; target: string; external: boolean }[],
+		sheet: number,
 		sheetName: string
 	): string | null {
 		const out: string[] = []
+		const tableNamed = (place: string): string | undefined => tableNames.get(placeSheetName(place).toUpperCase())
+		// SpreadsheetML has no place that is a sheet: its first cell. An OpenDocument spreadsheet keeps the name
+		// (hyperlinks/location.ts resolvePlace), which stays the sheet's however its cells move.
+		const alone = (place: string): string | null => {
+			const name = placeSheetName(place).toUpperCase()
+
+			if (!excel || PLACE.test(place)) return null
+			if (definedNames.some(defined => (defined.sheet === null || defined.sheet === sheet) && defined.name.toUpperCase() === name))
+				return null
+
+			const table = tableNamed(place)
+
+			return table === undefined ? null : `${sheetRef(table)}A1`
+		}
 		// One relationship per external target, however many cells link to it.
 		const external = new Map<string, string>()
 
 		for (const link of list) {
-			const target = linkTarget(link.href)
+			const target = linkTarget(link.href, alone, place => tableNamed(place) !== undefined)
 			const ref = rangeRef(link.row, link.col, link.endRow, link.endCol)
 
 			if (target === undefined) {

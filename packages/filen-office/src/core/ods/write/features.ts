@@ -1,9 +1,10 @@
 import { partKey, resolvePartName } from "../../opc/partNames"
 import type { Relationship } from "../../opc/relationships"
+import { sheetAlone } from "../../xlsx/hyperlinks/location"
 import { parseCellRef, parseRangeRef } from "../../xlsx/write/text"
 import { CellKind, type XlsxSection, type XlsxSheetModel, type XlsxWorkbookModel } from "../../xlsx/model/types"
 import type { SheetStore } from "../../xlsx/model/store"
-import type { SheetRange } from "../../sheet/protocol"
+import type { SheetId, SheetRange } from "../../sheet/protocol"
 import { decodeUtf8, encodeUtf8, escapeText, NodeKind, parseXml, type XmlDocument } from "../../xml/index"
 import type { OdsSource, OdsTableSource } from "../source"
 import { SourceAxis } from "./axis"
@@ -152,6 +153,8 @@ function movedTextCells(store: SheetStore, rows: SourceAxis, cols: SourceAxis): 
 // cells `cells` gives; a link on none of them keeps its first cell (where it is now, `first`), so that a link the
 // save cannot write still differs from what it reads back.
 function readLinks(
+	workbook: XlsxWorkbookModel,
+	own: SheetId,
 	markup: string,
 	relationships: ReadonlyMap<string, string>,
 	store: SheetStore,
@@ -176,7 +179,8 @@ function readLinks(
 
 		for (const { name, value } of document.attributes(link)) if (name.endsWith(":id")) id = value
 
-		const href = location !== undefined ? `#${placeHref(location)}` : id === undefined ? undefined : relationships.get(id)
+		const href =
+			location !== undefined ? `#${placeHref(workbook, own, location)}` : id === undefined ? undefined : relationships.get(id)
 
 		if (href === undefined) continue
 
@@ -198,19 +202,32 @@ function readLinks(
 
 const IN_PLACE = (row: number, col: number): readonly [number, number] => [row, col]
 
-// A place in the workbook ("Sheet 2!A1", a name) as LibreOffice writes it after "#" ("Sheet 2.A1").
+// A place in the workbook ("Sheet 2!A1", a name) as LibreOffice writes it after "#" ("Sheet 2.A1"), its cells in the
+// one form the reader gives them, whatever case the place names them in.
 // A place whose cells were deleted ("Sheet 2!#REF!") keeps its error whole ("Sheet 2.#REF!").
-function placeHref(location: string): string {
-	const bang = /(?:^|!)#REF!$/.test(location) ? location.length - "!#REF!".length : location.lastIndexOf("!")
+function placeHref(workbook: XlsxWorkbookModel, own: SheetId, location: string): string {
+	const dead = /(?:^|!)#REF!$/.test(location)
+	const bang = dead ? location.length - "!#REF!".length : location.lastIndexOf("!")
 
-	if (bang < 0) return encodeURI(location)
+	// No "!" past a quoted name ("'Q1!'"): it is part of the name.
+	if (bang < 0 || /^\$?'(?:[^']|'')+'(?:[^'!]|$)/.test(location)) return encodeURI(location)
+
+	const place = location.slice(bang + 1).replaceAll("$", "")
+	const cells = parseRangeRef(place) !== undefined
+
+	// Nor one in a bare name that is a sheet's.
+	if (!dead && !cells && sheetAlone(workbook, own, location) !== null) return encodeURI(location)
 
 	const sheet = location
 		.slice(0, bang)
 		.replace(/^'(.*)'$/, "$1")
 		.replaceAll("''", "'")
 
-	return encodeURI(`${sheet}.${location.slice(bang + 1).replaceAll("$", "")}`)
+	// Bare, whatever the name holds, but for a "$" it starts with, which would read as an absolute sheet's, and a "!",
+	// which would read as the end of the name.
+	const named = /^\$|!/.test(sheet) ? `'${sheet.replaceAll("'", "''")}'` : sheet
+
+	return encodeURI(`${named}.${cells ? place.toUpperCase() : place}`)
 }
 
 export function sectionText(sections: readonly XlsxSection[], name: string): string {
@@ -321,6 +338,8 @@ export function currentLinks(workbook: XlsxWorkbookModel, model: XlsxSheetModel)
 	const store = model.store as SheetStore
 
 	return readLinks(
+		workbook,
+		model.id,
 		currentSection(workbook, model, "hyperlinks") ?? sectionText(model.sections, "hyperlinks"),
 		external,
 		store,
@@ -383,12 +402,22 @@ export async function sheetFeatures(
 			if (relationship.type === HYPERLINK_TYPE) sourceExternal.set(relationship.id, relationship.target)
 
 		const store = model.store as SheetStore
-		const now = readLinks(linkMarkup ?? sectionText(model.sections, "hyperlinks"), external, store, textCells(store), IN_PLACE)
+		const now = readLinks(
+			workbook,
+			model.id,
+			linkMarkup ?? sectionText(model.sections, "hyperlinks"),
+			external,
+			store,
+			textCells(store),
+			IN_PLACE
+		)
 		// The source's, on its cells where they are now.
 		const before =
 			table === null
 				? new Map<string, string>()
 				: readLinks(
+						workbook,
+						model.id,
 						sectionText(table.sections, "hyperlinks"),
 						sourceExternal,
 						store,

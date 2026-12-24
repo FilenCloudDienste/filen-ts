@@ -69,6 +69,20 @@ const NO_EQUIVALENT: ReadonlySet<string> = new Set([
 	"STYLE"
 ])
 
+// The grammars a formula's prefix names (§19.642): OpenFormula, and OpenOffice.org's before it ("oooc:", ODF 1.0 and 1.1).
+export type FormulaGrammar = "of" | "oooc"
+
+// The names OpenOffice.org's grammar gives another meaning than OpenFormula: Excel's name, null where it has none (its
+// CONVERT and ERRORTYPE are LibreOffice's ORG.OPENOFFICE.CONVERT and ORG.OPENOFFICE.ERRORTYPE).
+const OPENOFFICE_NAMES: ReadonlyMap<string, string | null> = new Map([
+	["FDIST", "FDIST"],
+	["FINV", "FINV"],
+	["DURATION", "PDURATION"],
+	["EFFECTIVE", "EFFECT"],
+	["CONVERT", null],
+	["ERRORTYPE", null]
+])
+
 // The arguments after which a call whose Cumulative argument Part 4 defaults to TRUE and Excel requires takes it.
 const CUMULATIVE_AFTER: ReadonlyMap<string, number> = new Map([
 	["FDIST", 3],
@@ -275,8 +289,11 @@ export function callsOpenDocumentOnly(text: string): boolean {
 }
 
 // A function's Excel name as a file stores it, null when it has none.
-export function excelFunction(name: string): string | null {
+export function excelFunction(name: string, grammar: FormulaGrammar = "of"): string | null {
 	const upper = name.toUpperCase()
+	const own = grammar === "oooc" ? OPENOFFICE_NAMES.get(upper) : undefined
+
+	if (own !== undefined) return own === null ? null : (functionPrefix(own) ?? "") + own
 
 	if (isOpenDocumentCall(upper)) return upper
 	if (/^(ORG\.OPENOFFICE\.|ORG\.LIBREOFFICE\.|COM\.SUN\.|ORG\.GNUMERIC\.)/.test(upper) || NO_EQUIVALENT.has(upper)) return null
@@ -313,6 +330,7 @@ interface Frame {
 // A formula as table:formula holds it ("of:=SUM([.A1:.A3])"): the namespace prefix names the grammar (§19.642).
 export function translateFormula(formula: string): Translated {
 	let source = formula
+	let grammar: FormulaGrammar = "of"
 	const colon = /^([A-Za-z][A-Za-z0-9.-]*):/.exec(source)
 
 	if (colon !== null && !source.startsWith("=")) {
@@ -328,11 +346,13 @@ export function translateFormula(formula: string): Translated {
 		}
 
 		if (namespace !== "of" && namespace !== "oooc") return { refused: `formula grammar ${namespace}` }
+
+		grammar = namespace
 	}
 
 	if (source.startsWith("=")) source = source.slice(1)
 
-	return translateExpression(source)
+	return translateExpression(source, undefined, grammar)
 }
 
 // Characters that end a reference expression: every operator but the reference ones (":", "!", "~").
@@ -348,7 +368,8 @@ function namesFunction(c: string): boolean {
 }
 
 // An OpenFormula expression (no "="), translated in one pass over its text; `shift` moves its relative references.
-export function translateExpression(source: string, shift?: ReferenceShift): Translated {
+// `grammar`: the one its function names are of.
+export function translateExpression(source: string, shift?: ReferenceShift, grammar: FormulaGrammar = "of"): Translated {
 	if (source.length > MAX_SOURCE) return { refused: "formula too long" }
 
 	const out: string[] = []
@@ -552,12 +573,12 @@ export function translateExpression(source: string, shift?: ReferenceShift): Tra
 					continue
 				}
 
-				const name = excelFunction(word)
+				const name = excelFunction(word, grammar)
 
 				if (name === null) return { refused: `function ${word}` }
 				if (braces === 0 && (upper === "CEILING" || upper === "FLOOR")) signedNext = { name, at: out.length }
 
-				cumulativeNext = CUMULATIVE_AFTER.get(upper) ?? 0
+				cumulativeNext = grammar === "oooc" && OPENOFFICE_NAMES.has(upper) ? 0 : (CUMULATIVE_AFTER.get(upper) ?? 0)
 				// A call may give a reference (INDEX, OFFSET): the ")" it ends with is one a union takes.
 				if (!operand(name, true)) return { refused: "union" }
 

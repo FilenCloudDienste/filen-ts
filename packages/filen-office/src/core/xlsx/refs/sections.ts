@@ -70,11 +70,14 @@ type Rewriter = (edited: Edited, root: number, job: RefJob) => boolean
 
 // Rewrites one occurrence of a section: the new markup, "" when it goes, the same string when nothing changed.
 export function rewriteSection(name: string, markup: string, job: RefJob): string {
+	// A section an edit emptied.
+	if (markup.trim() === "") return markup
+
 	// Positions on another sheet do not move here: only formulas that name the edited sheet can change.
 	if (
 		job.shift === null &&
 		!job.formulas.markupMayChange(markup, job.own) &&
-		!(name === "dataConsolidate" && job.formulas.namesTarget(markup))
+		!((name === "dataConsolidate" || (name === "hyperlinks" && job.sheetLocation !== undefined)) && job.formulas.namesTarget(markup))
 	)
 		return markup
 
@@ -475,7 +478,14 @@ function hyperlinks(edited: Edited, root: number, job: RefJob): boolean {
 		if (job.shift?.band !== undefined && range !== null && straddles(range, job.shift)) refuse("structureLocked", "hyperlinks")
 		if (!shiftRefAttribute(edited, node, "ref", job, "hyperlinks")) return true
 
-		shiftFormulaAttribute(edited, node, "location", job, "hyperlinks", null)
+		const location = edited.document.attribute(node, "location") ?? ""
+		const sheet = job.sheetLocation?.(location) ?? null
+
+		if (sheet === null) shiftFormulaAttribute(edited, node, "location", job, "hyperlinks", null)
+		else if (sheet !== location) {
+			job.touch("hyperlinks")
+			edited.editor.setAttribute(node, "location", sheet)
+		}
 
 		return false
 	})

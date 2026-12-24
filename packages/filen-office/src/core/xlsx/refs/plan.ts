@@ -47,6 +47,7 @@ import {
 } from "./parts"
 import { pivotsMoved, pivotsRemoved, type PivotMove, type PivotRemoved } from "../pivot/moves"
 import { withoutCache } from "../pivot/parts"
+import { sheetAlone, sheetLocation } from "../hyperlinks/location"
 import { MODEL_SECTIONS, PLAIN_SECTIONS, rewriteSection, sectionKnown, viewsNamePivot } from "./sections"
 import { formatRef, parseRef } from "./sqref"
 import { liveRelationships, refState, type RefState } from "./state"
@@ -542,10 +543,22 @@ async function plan(workbook: XlsxWorkbookModel, edit: RefEdit): Promise<RefPlan
 		if (model === null || entry === deletedSheet) continue
 
 		const own = shift !== null && entry.id === edit.sheet ? shift : null
-		const job: RefJob =
-			own !== null && pivotRemoval !== null
-				? { own: entry.name, shift: own, formulas, removedPivots: pivotRemoval.relationships, touch }
-				: { own: entry.name, shift: own, formulas, touch }
+		const job: RefJob = {
+			own: entry.name,
+			shift: own,
+			formulas,
+			touch,
+			...(own !== null && pivotRemoval !== null && { removedPivots: pivotRemoval.relationships }),
+			...(workbook.format === "ods" && {
+				sheetLocation: (location: string) => {
+					const named = sheetAlone(workbook, entry.id, location)
+
+					if (named === null) return null
+
+					return edit.kind === "renameSheet" && named.id === edit.sheet ? sheetLocation(workbook, edit.name) : location
+				}
+			})
+		}
 
 		planSheet(workbook, entry, model, job, steps, formulaCells, touch)
 	}
@@ -923,9 +936,10 @@ function modelStep(
 			set(after)
 			source?.apply()
 		},
+		// Last, as when applied: the source's own runs stand, the rows the store holds in them too.
 		revert: () => {
-			source?.revert()
 			set(before)
+			source?.revert()
 		}
 	}
 }

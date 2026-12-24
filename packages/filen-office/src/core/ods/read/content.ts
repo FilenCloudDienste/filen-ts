@@ -96,7 +96,8 @@ function collapses(text: string): boolean {
 
 const VALUE_TYPES = ["float", "percentage", "currency", "string", "date", "time", "boolean", "void"]
 // An error result as LibreOffice writes its text: "#NAME?", "#VALUE!" (in the document's language), "Err:502".
-const ERROR_TEXT = /^(?:Err:\d{3}|#[^\s#]{1,24})$/
+// A name holds a letter and starts with no number: "#5" and "#0kg" are numbers their format shows so.
+const ERROR_TEXT = /^(?:Err:\d{3}|#(?![\d+\-.,])(?=[^\s#]*\p{L})[^\s#]{1,24})$/u
 
 // Value types (office:value-type, §19.389), with an error result (calcext:value-type="error").
 const NONE = 0
@@ -132,8 +133,7 @@ interface TableState {
 	forms: Uint8Array | undefined
 	rowOutline: number
 	colOutline: number
-	// Per open table:table-row-group / table:table-column-group, whether it is collapsed (table:display="false").
-	readonly rowGroups: boolean[]
+	// Per open table:table-column-group, whether it is collapsed (table:display="false").
 	readonly colGroups: boolean[]
 	// A collapsed group just closed: the row or column after it, its summary (Excel's default summaryBelow and
 	// summaryRight), carries the collapsed state (ECMA-376 Part 1 §18.3.1.73, §18.3.1.13).
@@ -408,7 +408,7 @@ export class ContentReader implements ScanHandler {
 
 				if (table !== null) {
 					table.rowOutline--
-					if (table.rowGroups.pop() === true) table.rowSummaryCollapsed = true
+					if (table.builder.rowGroupEnd()) table.rowSummaryCollapsed = true
 				}
 				break
 			}
@@ -663,7 +663,6 @@ export class ContentReader implements ScanHandler {
 			forms: undefined,
 			rowOutline: 0,
 			colOutline: 0,
-			rowGroups: [],
 			colGroups: [],
 			rowSummaryCollapsed: false,
 			colSummaryCollapsed: false,
@@ -730,7 +729,7 @@ export class ContentReader implements ScanHandler {
 			case E["table:table-row-group"]:
 				if (!selfClosing) {
 					table.rowOutline++
-					table.rowGroups.push(scanner.is(A["table:display"], "false"))
+					table.builder.rowGroupStart(scanner.is(A["table:display"], "false"))
 					this.stack.push(element)
 				}
 				break
@@ -1091,9 +1090,9 @@ export class ContentReader implements ScanHandler {
 
 		switch (valueType) {
 			case NUMBER:
-				// An error result written as a number with its error text, in the writer's language (older LibreOffice):
+				// An error result written as the number 0 with its error text, in the writer's language (older LibreOffice):
 				// shown until the engine calculates it, which gives the error in its own words.
-				if (this.hasFormula && ERROR_TEXT.test(this.cellText)) {
+				if (this.hasFormula && (cell.number === 0 || !Number.isFinite(cell.number)) && ERROR_TEXT.test(this.cellText)) {
 					cell.kind = CellKind.ERROR
 					cell.text = this.cellText
 					cell.recalculate = true

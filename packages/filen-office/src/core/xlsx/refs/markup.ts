@@ -14,6 +14,9 @@ export interface RefJob {
 	readonly formulas: FormulaShift
 	// The sheet's relationship ids of the pivot tables the edit removes (their views' pivot selections go).
 	readonly removedPivots?: ReadonlySet<string>
+	// A link's location that is a sheet's name alone, which holds no reference, as it is after the edit; null for any
+	// other. Set where links may name a sheet so (an OpenDocument spreadsheet).
+	readonly sheetLocation?: (location: string) => string | null
 	touch(construct: RefConstruct): void
 }
 

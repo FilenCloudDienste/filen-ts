@@ -1,4 +1,6 @@
+import { strFromU8, unzipSync } from "fflate"
 import { describe, expect, it, vi } from "vitest"
+import { convertSheet } from "../core/ods/convert/index"
 import { ODS_CHECK_BOUNDS } from "../core/ods/write/check"
 import type { SheetCommand, SheetRenderStyle, SheetStyleAppend, SheetTile } from "../core/sheet/protocol"
 import { ChangeLog } from "../core/xlsx/model/changes"
@@ -277,6 +279,125 @@ describe("an ODS session", () => {
 		expect((await session.command({ type: "cellStyle.apply", sheet: 0, ranges: [range], name: "Good" })).ok).toBe(false)
 		expect((await session.command({ type: "cellStyle.define", sheet: 0, row: 0, col: 0, name: "Mine" })).ok).toBe(false)
 		session.close()
+	})
+})
+
+// A cell of a formula with its result as written: `value` is office:value's, `shown` the text its format gives.
+const formulaCell = (formula: string, value: string, shown: string, style = ""): string =>
+	`<table:table-row><table:table-cell${style} table:formula="${formula}"${value === "" ? "" : ` office:value-type="float" office:value="${value}"`}><text:p>${shown}</text:p></table:table-cell></table:table-row>`
+const contentOf = (bytes: Uint8Array | undefined): string =>
+	strFromU8(unzipSync(bytes ?? new Uint8Array(0))["content.xml"] ?? new Uint8Array(0))
+
+describe("a formula of an ODS shown with a #", () => {
+	const automatic =
+		'<number:number-style style:name="N1"><number:text>#</number:text><number:number number:decimal-places="0" number:min-integer-digits="1"/></number:number-style><style:style style:name="hash" style:family="table-cell" style:parent-style-name="Default" style:data-style-name="N1"/>'
+	const HASH = ' table:style-name="hash"'
+
+	it("is the number it holds, an error only where its value is 0 and its text names one", async () => {
+		const shown: readonly (readonly [value: string, text: string, exported: string])[] = [
+			["5", "#5", "<v>5</v>"],
+			["0", "#0", "<v>0</v>"],
+			["0", "#0kg", "<v>0</v>"],
+			["0", "#-1", "<v>0</v>"],
+			["7", "#VALUE!", "<v>7</v>"],
+			["0", "#VALUE!", "<v>#VALUE!</v>"],
+			["0", "#WERT!", "<v>#N/A</v>"],
+			["0", "Err:502", "<v>#VALUE!</v>"]
+		]
+		const result = await convertSheet(
+			odsBytes({ body: table("One", shown.map(([value, text]) => formulaCell("of:=[.C1]", value, text)).join("")) }),
+			"ods",
+			"xlsx"
+		)
+
+		if (!result.ok) throw new Error(result.message)
+
+		const sheet = strFromU8(unzipSync(result.bytes)["xl/worksheets/sheet1.xml"] ?? new Uint8Array(0))
+
+		expect([...sheet.matchAll(/<v>[^<]*<\/v>/g)].map(match => match[0])).toEqual(shown.map(([, , exported]) => exported))
+	})
+
+	it("saves once what it reads changes", async () => {
+		const { session, sheet } = await open({
+			automatic,
+			body: table("One", NUMBERS([4]) + formulaCell("of:=[.A1]+1", "5", "#5", HASH) + formulaCell("of:=[.A1]-4", "0", "#0", HASH))
+		})
+		const set = async (input: string): Promise<string> => {
+			await session.command({
+				type: "cells.set",
+				sheet,
+				cells: { rows: Uint32Array.of(0), cols: Uint16Array.of(0), inputs: [input] }
+			})
+
+			const saved = await session.save()
+
+			return saved.ok ? contentOf(saved.bytes) : saved.message
+		}
+
+		const nine = await set("9")
+
+		expect(nine).toMatch(/office:value="10"[^>]*><text:p>#10</)
+		expect(nine).toMatch(/office:value="5"[^>]*><text:p>#5</)
+		expect(await set("4")).toMatch(/office:value="0"[^>]*><text:p>#0</)
+		session.close()
+	})
+})
+
+describe("an ODS of OpenOffice.org's formula grammar", () => {
+	it("calculates and rewrites the functions it names otherwise as they are", async () => {
+		const { session, sheet } = await open({
+			body: table(
+				"One",
+				NUMBERS([1]) +
+					formulaCell("oooc:=FDIST([.A1];4;5)", "0.5", "0.5") +
+					formulaCell("oooc:=DURATION(0.05;1000;[.A1])", "0.5", "0.5") +
+					formulaCell("oooc:=EFFECTIVE(0.1;[.A1])", "0.5", "0.5")
+			)
+		})
+
+		await session.command({
+			type: "cells.set",
+			sheet,
+			cells: { rows: Uint32Array.of(0), cols: Uint16Array.of(0), inputs: ["2"] }
+		})
+
+		const saved = await session.save()
+		const values = [...(saved.ok ? contentOf(saved.bytes) : saved.message).matchAll(/office:value="([^"]*)"/g)].map(match =>
+			Number(match[1])
+		)
+
+		expect(values[1]).toBeCloseTo(0.232882694665674, 10)
+		expect(values[3]).toBeCloseTo(0.1025, 10)
+
+		await session.command({ type: "axis.insert", sheet, axis: "rows", at: 0, count: 1 })
+
+		const moved = await session.save()
+
+		expect(moved.ok ? contentOf(moved.bytes) : moved.message).toContain('table:formula="of:=LEGACY.FDIST([.A2];4;5)"')
+		session.close()
+	})
+
+	it("reads its named expressions and conditions by the same names", async () => {
+		const result = await convertSheet(
+			odsBytes({
+				body:
+					'<table:content-validations><table:content-validation table:name="v" table:condition="oooc:is-true-formula(FDIST([.A1];4;5)&gt;0)" table:base-cell-address="One.A1"/></table:content-validations>' +
+					table(
+						"One",
+						'<table:table-row><table:table-cell table:content-validation-name="v" office:value-type="float" office:value="1"><text:p>1</text:p></table:table-cell></table:table-row>'
+					) +
+					'<table:named-expressions><table:named-expression table:name="Tail" table:base-cell-address="$One.$A$1" table:expression="oooc:=FDIST(2;4;5)"/></table:named-expressions>'
+			}),
+			"ods",
+			"xlsx"
+		)
+
+		if (!result.ok) throw new Error(result.message)
+
+		const parts = unzipSync(result.bytes)
+
+		expect(strFromU8(parts["xl/worksheets/sheet1.xml"] ?? new Uint8Array(0))).toContain("<formula1>FDIST(A1,4,5)&gt;0</formula1>")
+		expect(strFromU8(parts["xl/workbook.xml"] ?? new Uint8Array(0))).toMatch(/<definedName name="Tail"[^>]*>FDIST\(2,4,5\)</)
 	})
 })
 
