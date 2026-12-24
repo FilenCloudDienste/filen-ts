@@ -1,13 +1,13 @@
 import { describe, expect, it } from "vitest"
 import { advancedCriteria, criterionCondition, passesCriteria } from "../core/sheet/data/advancedFilter"
 import { consolidate, type ConsolidateSource } from "../core/sheet/data/consolidate"
-import { callsSubtotal, subtotalPlan, subtotalRuns } from "../core/sheet/data/subtotal"
+import { callsSubtotal, subtotalAt, subtotalPlan, subtotalRuns, subtotalSpans } from "../core/sheet/data/subtotal"
 import type { FilterCell } from "../core/sheet/filter/criteria"
 import { applyFlash, flashPattern, flashWrites } from "../core/sheet/fill/flash"
 import { RenderStyleTable } from "../core/sheet/session"
 import { bytesSource } from "../core/opc/index"
 import { DEFAULT_FILL_LISTS, fillListsOf, fillSeries, type FillValue } from "../core/sheet/fill/series"
-import type { SheetCommandResult, SheetOpened, SheetTile } from "../core/sheet/protocol"
+import { AxisFlag, type SheetCommandResult, type SheetOpened, type SheetTile } from "../core/sheet/protocol"
 import { SortType } from "../core/sheet/sort/order"
 import { NUMFMT_EN_US, type NumFmtLocale } from "../core/sheet/numfmt/index"
 import { XlsxDocument } from "../core/xlsx/edit/document"
@@ -16,7 +16,7 @@ import { openXlsx } from "../core/xlsx/read/index"
 import { inThreadSheetHost } from "../dom/sheet/host"
 import { inThreadTextHost } from "../dom/sheet/text"
 import { odsBytes, table } from "./odsFixtures"
-import { IMMEDIATE, openFixture, savedBytes, tileTexts } from "./sheetSessionFixtures"
+import { IMMEDIATE, openFixture, savedBytes, tileEntry, tileTexts } from "./sheetSessionFixtures"
 import { TYPES, relationship } from "./xlsxRefsFixtures"
 import { buildFixture, parts, type Fixture } from "./xlsxWriteFixtures"
 import { budget, cpuMs } from "./timing"
@@ -172,10 +172,97 @@ describe("Subtotal plans", () => {
 		})
 	})
 
+	it("ends a run at a skipped row and places the grand total after the rows that follow the last run", () => {
+		const keys = ["a", "b", "", "b", "", ""]
+		const runs = subtotalRuns(
+			1,
+			6,
+			row => keys[row - 1] ?? "",
+			row => [3, 5, 6].includes(row)
+		)
+
+		expect(runs).toEqual([
+			{ start: 1, end: 1 },
+			{ start: 2, end: 2 },
+			{ start: 4, end: 4 }
+		])
+		expect(subtotalPlan(runs, 6)).toEqual({
+			inserts: [
+				{ at: 2, count: 1 },
+				{ at: 3, count: 1 },
+				{ at: 5, count: 1 },
+				{ at: 7, count: 1 }
+			],
+			groups: [
+				{ start: 1, end: 1, total: 2 },
+				{ start: 3, end: 3, total: 4 },
+				{ start: 6, end: 6, total: 7 }
+			],
+			grand: 10,
+			first: 1,
+			last: 9
+		})
+		expect(subtotalSpans([{ start: 1, end: 5 }], runs)).toEqual([{ start: 1, end: 8 }])
+		expect(
+			subtotalSpans(
+				[
+					{ start: 1, end: 2 },
+					{ start: 4, end: 4 }
+				],
+				runs
+			)
+		).toEqual([
+			{ start: 1, end: 4 },
+			{ start: 6, end: 7 }
+		])
+	})
+
 	it("recognises SUBTOTAL calls, not names that end in it", () => {
 		expect(callsSubtotal("SUBTOTAL(9,B2:B4)")).toBe(true)
 		expect(callsSubtotal("1+subtotal (1,A1:A2)")).toBe(true)
 		expect(callsSubtotal("MYSUBTOTAL(1)")).toBe(false)
+	})
+
+	it("takes a SUBTOTAL over its own column's other rows for a subtotal, not one numbering or totalling a row", () => {
+		// In C5 of the sheet Data.
+		const at = (formula: string): boolean => subtotalAt(formula, 4, 2, "Data")
+
+		for (const formula of [
+			"SUBTOTAL(9,C2:C4)",
+			"SUBTOTAL(9,C4)",
+			"SUBTOTAL(9,C$6:C$8)",
+			"ROUND(subtotal (109,$C$2:$C$4),2)",
+			"SUBTOTAL(3,B2:B4)+SUBTOTAL(9,C2:C4)",
+			"SUBTOTAL(9,Data!C2:C4)",
+			"SUBTOTAL(9,'data'!C2:C4)",
+			"SUBTOTAL(9,Jan!C2:C4)+SUBTOTAL(9,C2:C4)",
+			"SUBTOTAL(9,E2:E4,C2:C4)",
+			// Cells no plain reference names.
+			"SUBTOTAL(109,Table1[Sales])",
+			"SUBTOTAL(109,Table1[[#Data],[Sales]])",
+			"SUBTOTAL(9,Sales)",
+			"SUBTOTAL(9,#REF!)"
+		])
+			expect(at(formula), formula).toBe(true)
+
+		for (const formula of [
+			"SUBTOTAL(3,B$2:B5)",
+			"SUBTOTAL(3,B$1:B4)+1",
+			"SUBTOTAL(103,B5)",
+			"SUBTOTAL(9,D5:F5)",
+			"SUBTOTAL(9,E:E)",
+			"SUBTOTAL(9,Jan!C2:C4)",
+			"SUBTOTAL(9,'Q1 Sales'!C$6:C$8)",
+			"SUBTOTAL(9,Jan:Mar!C2:C4)",
+			"SUBTOTAL(9,[1]Data!C2:C4)",
+			"SUBTOTAL(103,[@Region])",
+			"SUBTOTAL(103,Table1[@[Sales Region]])",
+			"SUBTOTAL(103,Table1[[#This Row],[Region]])",
+			"SUBTOTAL(3,OFFSET(B$2,ROW()-2,0))",
+			'SUBTOTAL(103,INDIRECT("B"&ROW()))',
+			"SUM(C2:C4)"
+		])
+			expect(at(formula), formula).toBe(false)
 	})
 })
 
@@ -382,6 +469,302 @@ describe("data.subtotal over a workbook", () => {
 			sheetData(parts(opened.bytes)["xl/worksheets/sheet1.xml"])
 		)
 		opened.session.close()
+	})
+})
+
+describe("data.subtotal over a list with subtotals", () => {
+	const LIST: readonly (readonly [string, string, number])[] = [
+		["N", "A", 1],
+		["N", "A", 2],
+		["N", "B", 3],
+		["S", "B", 4],
+		["S", "C", 5]
+	]
+	const text = (ref: string, value: string): string => `<c r="${ref}" t="inlineStr"><is><t>${value}</t></is></c>`
+	const range = { startRow: 0, startCol: 0, endRow: LIST.length, endCol: 2 }
+	const labels = { group: "{value} Total", grand: "Grand Total" }
+
+	// The list with Region | Product | Sales, subtotalled by region: rows 1-8 after its header.
+	async function subtotalled() {
+		const opened = await openFixture({
+			sheets: [
+				{
+					name: "Data",
+					body:
+						"<sheetData>" +
+						`<row r="1">${text("A1", "Region")}${text("B1", "Product")}${text("C1", "Sales")}</row>` +
+						LIST.map(([region, product, sales], k) => {
+							const r = k + 2
+
+							return `<row r="${r}">${text(`A${r}`, region)}${text(`B${r}`, product)}${n(`C${r}`, sales)}</row>`
+						}).join("") +
+						"</sheetData>"
+				}
+			]
+		})
+		const { session } = opened
+		const sheet = opened.info.sheets[0]!.id
+		const command = { type: "data.subtotal", sheet, range, groupBy: 0, fn: 9, columns: [2], replace: true, labels } as const
+		// Each row's outline level, then "h" when hidden and "c" when marked collapsed.
+		const outline = async (last: number): Promise<string[]> => {
+			const { rows } = await session.layout(sheet)
+			const out = new Array<string>(last).fill("0")
+
+			rows.indices.forEach((first, k) => {
+				const flags = rows.flags[k] ?? 0
+				const level = (flags & AxisFlag.OUTLINE_MASK) >> AxisFlag.OUTLINE_SHIFT
+				const marks = `${level}${flags & AxisFlag.HIDDEN ? "h" : ""}${flags & AxisFlag.COLLAPSED ? "c" : ""}`
+
+				for (let row = first; row < first + (rows.counts?.[k] ?? 1); row++) if (row >= 1 && row <= last) out[row - 1] = marks
+			})
+
+			return out
+		}
+		const rows = async (last: number): Promise<string[]> => {
+			const { tiles } = await session.tiles(sheet, Uint32Array.of(0, 0))
+			const tile = tiles[0] as SheetTile
+			const cells = tileTexts(tile)
+
+			return Array.from({ length: last }, (_, k) => {
+				const formula = tileEntry(tile, k + 1, 2)?.input ?? ""
+
+				return `${[0, 1, 2].map(col => cells.get(`${k + 1},${col}`) ?? "").join("|")}${formula}`
+			})
+		}
+
+		await session.intent()
+		ok(await session.command(command))
+
+		return { session, sheet, command, full: { ...range, endRow: 8 }, outline, rows }
+	}
+
+	const COLLAPSES = [
+		["to its totals", { op: "level", level: 2 }, ["2h", "2h", "2h", "1c", "2h", "2h", "1c", "0"]],
+		["to its grand total", { op: "level", level: 1 }, ["2h", "2h", "2h", "1hc", "2h", "2h", "1hc", "0c"]],
+		["in one group", { op: "collapse", at: 1, level: 2 }, ["2h", "2h", "2h", "1c", "2", "2", "1", "0"]]
+	] as const
+
+	it.each(COLLAPSES)("shows the detail of a list collapsed %s as its subtotals are removed or replaced", async (_, edit, collapsed) => {
+		const { session, sheet, command, full, outline, rows } = await subtotalled()
+		const before = await rows(9)
+
+		ok(await session.command({ type: "axis.outline", sheet, axis: "rows", edit }))
+		expect(await outline(8)).toEqual(collapsed)
+
+		ok(await session.command({ type: "data.removeSubtotals", sheet, range: full }))
+		expect(await outline(8)).toEqual(new Array(8).fill("0"))
+		expect(await rows(6)).toEqual([...LIST.map(row => row.join("|")), "||"])
+		ok(await session.undo())
+		expect(await outline(8)).toEqual(collapsed)
+
+		ok(await session.command({ ...command, range: full }))
+		expect(await outline(8)).toEqual(["2", "2", "2", "1", "2", "2", "1", "0"])
+		expect(await rows(9)).toEqual(before)
+		ok(await session.undo())
+		expect(await outline(8)).toEqual(collapsed)
+
+		// Subtotals added to these leave no detail hidden either.
+		ok(await session.command({ ...command, range: full, groupBy: 1, replace: false }))
+		expect(await outline(13)).toEqual(["4", "4", "3", "4", "3", "2", "4", "3", "4", "3", "2", "1", "0"])
+		ok(await session.undo())
+		expect(await outline(8)).toEqual(collapsed)
+		expect(await rows(9)).toEqual(before)
+		session.close()
+	})
+
+	it("nests subtotals by another column, none of the kept ones subtotalled", async () => {
+		const { session, sheet, command, full, outline, rows } = await subtotalled()
+		const before = await rows(9)
+
+		ok(await session.command({ ...command, range: full, groupBy: 1, replace: false }))
+		expect(await rows(14)).toEqual([
+			"N|A|1",
+			"N|A|2",
+			"|A Total|3=SUBTOTAL(9,C2:C3)",
+			"N|B|3",
+			"|B Total|3=SUBTOTAL(9,C5:C5)",
+			"N Total||6=SUBTOTAL(9,C2:C5)",
+			"S|B|4",
+			"|B Total|4=SUBTOTAL(9,C8:C8)",
+			"S|C|5",
+			"|C Total|5=SUBTOTAL(9,C10:C10)",
+			"S Total||9=SUBTOTAL(9,C8:C10)",
+			"Grand Total||15=SUBTOTAL(9,C2:C12)",
+			"|Grand Total|15=SUBTOTAL(9,C2:C13)",
+			"||"
+		])
+		expect(await outline(13)).toEqual(["4", "4", "3", "4", "3", "2", "4", "3", "4", "3", "2", "1", "0"])
+
+		ok(await session.undo())
+		expect(await rows(9)).toEqual(before)
+		expect(await outline(8)).toEqual(["2", "2", "2", "1", "2", "2", "1", "0"])
+
+		ok(await session.redo())
+		ok(await session.command({ type: "axis.outline", sheet, axis: "rows", edit: { op: "level", level: 2 } }))
+		ok(await session.command({ type: "data.removeSubtotals", sheet, range: { ...range, endRow: 13 } }))
+		expect(await rows(6)).toEqual([...LIST.map(row => row.join("|")), "||"])
+		expect(await outline(13)).toEqual(new Array(13).fill("0"))
+		session.close()
+	})
+
+	it("adds a second function by the same column", async () => {
+		const { session, command, full, rows } = await subtotalled()
+
+		ok(await session.command({ ...command, range: full, fn: 4, replace: false }))
+		expect(await rows(11)).toEqual([
+			"N|A|1",
+			"N|A|2",
+			"N|B|3",
+			"N Total||3=SUBTOTAL(4,C2:C4)",
+			"N Total||6=SUBTOTAL(9,C2:C4)",
+			"S|B|4",
+			"S|C|5",
+			"S Total||5=SUBTOTAL(4,C7:C8)",
+			"S Total||9=SUBTOTAL(9,C7:C8)",
+			"Grand Total||15=SUBTOTAL(9,C2:C10)",
+			"Grand Total||5=SUBTOTAL(4,C2:C11)"
+		])
+		session.close()
+	})
+
+	it("subtotals a table whose rows say by SUBTOTAL whether they show", async () => {
+		const DATA = ["N", "N", "S"]
+		const opened = await openFixture({
+			sheets: [
+				{
+					name: "Data",
+					body:
+						"<sheetData>" +
+						`<row r="1">${text("A1", "Region")}${text("B1", "Sales")}${text("C1", "Shown")}</row>` +
+						DATA.map((region, k) => {
+							const r = k + 2
+
+							return `<row r="${r}">${text(`A${r}`, region)}${n(`B${r}`, r)}<c r="C${r}"><f>SUBTOTAL(103,Items[[#This Row],[Region]])</f><v>1</v></c></row>`
+						}).join("") +
+						'</sheetData><tableParts count="1"><tablePart r:id="rId1"/></tableParts>',
+					rels: relationship("rId1", "table", "../tables/table1.xml")
+				}
+			],
+			parts: {
+				"xl/tables/table1.xml": {
+					type: TYPES.table,
+					text: '<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="1" name="Items" displayName="Items" ref="A1:C4"><tableColumns count="3"><tableColumn id="1" name="Region"/><tableColumn id="2" name="Sales"/><tableColumn id="3" name="Shown"/></tableColumns></table>'
+				}
+			}
+		})
+		const { session } = opened
+		const sheet = opened.info.sheets[0]!.id
+
+		await session.intent()
+		ok(
+			await session.command({
+				type: "data.subtotal",
+				sheet,
+				range: { ...range, endRow: 3 },
+				groupBy: 0,
+				fn: 9,
+				columns: [1],
+				labels,
+				replace: false
+			})
+		)
+		expect(column(await texts(opened), 0, 0, 7)).toEqual(["Region", "N", "N", "N Total", "S", "S Total", "Grand Total", ""])
+		session.close()
+	})
+
+	it("keeps the rows of a list numbered by SUBTOTAL as data", async () => {
+		const DATA = ["N", "N", "S"]
+		const opened = await openFixture({
+			sheets: [
+				{
+					name: "Data",
+					body:
+						"<sheetData>" +
+						`<row r="1">${text("A1", "No")}${text("B1", "Region")}${text("C1", "Sales")}</row>` +
+						DATA.map((region, k) => {
+							const r = k + 2
+
+							return `<row r="${r}"><c r="A${r}"><f>SUBTOTAL(3,B$2:B${r})</f><v>${k + 1}</v></c>${text(`B${r}`, region)}${n(`C${r}`, r)}</row>`
+						}).join("") +
+						"</sheetData>"
+				}
+			]
+		})
+		const { session } = opened
+		const sheet = opened.info.sheets[0]!.id
+		const list = { ...range, endRow: 3 }
+		const command = { type: "data.subtotal", sheet, range: list, groupBy: 1, fn: 9, columns: [2], labels } as const
+		const regions = async (): Promise<string[]> => column(await texts(opened), 1, 0, 7)
+		const plain = ["Region", ...DATA, "", "", "", ""]
+		const totalled = ["Region", "N", "N", "N Total", "S", "S Total", "Grand Total", ""]
+
+		await session.intent()
+
+		for (const replace of [false, true]) {
+			ok(await session.command({ ...command, replace }))
+			expect(await regions()).toEqual(totalled)
+			ok(await session.command({ ...command, range: { ...list, endRow: 6 }, replace: true }))
+			expect(await regions()).toEqual(totalled)
+			ok(await session.command({ type: "data.removeSubtotals", sheet, range: { ...list, endRow: 6 } }))
+			expect(await regions()).toEqual(plain)
+			expect(column(await texts(opened), 0, 1, 3)).toEqual(["1", "2", "3"])
+		}
+
+		session.close()
+	})
+
+	it("keeps the rows of a list reading another sheet's column by SUBTOTAL as data", async () => {
+		const QUARTERS = ["Q1", "Q1", "Q2"]
+		const opened = await openFixture({
+			sheets: [
+				{
+					name: "Overview",
+					body:
+						"<sheetData>" +
+						`<row r="1">${text("A1", "Quarter")}${text("B1", "Month")}${text("C1", "Sales")}</row>` +
+						QUARTERS.map((quarter, k) => {
+							const r = k + 2
+
+							return `<row r="${r}">${text(`A${r}`, quarter)}${n(`B${r}`, k + 1)}<c r="C${r}"><f>SUBTOTAL(9,Months!C$${k + 5}:C$10)</f><v>${6 - k}</v></c></row>`
+						}).join("") +
+						"</sheetData>"
+				},
+				{
+					name: "Months",
+					body: `<sheetData>${[5, 6, 7, 8, 9, 10].map(r => `<row r="${r}">${n(`C${r}`, 1)}</row>`).join("")}</sheetData>`
+				}
+			]
+		})
+		const { session } = opened
+		const sheet = opened.info.sheets[0]!.id
+		const list = { ...range, endRow: 3 }
+		const command = { type: "data.subtotal", sheet, range: list, groupBy: 0, fn: 9, columns: [2], labels } as const
+		const quarters = async (): Promise<string[]> => column(await texts(opened), 0, 0, 7)
+		const totalled = ["Quarter", "Q1", "Q1", "Q1 Total", "Q2", "Q2 Total", "Grand Total", ""]
+
+		await session.intent()
+
+		for (const replace of [false, true]) {
+			ok(await session.command({ ...command, replace }))
+			expect(await quarters()).toEqual(totalled)
+			ok(await session.command({ ...command, range: { ...list, endRow: 6 }, replace: true }))
+			expect(await quarters()).toEqual(totalled)
+			ok(await session.command({ type: "data.removeSubtotals", sheet, range: { ...list, endRow: 6 } }))
+			expect(await quarters()).toEqual(["Quarter", ...QUARTERS, "", "", "", ""])
+			expect(column(await texts(opened), 2, 1, 3)).toEqual(["6", "5", "4"])
+		}
+
+		session.close()
+	})
+
+	it("refuses a range holding only subtotal rows", async () => {
+		const { session, command, rows } = await subtotalled()
+		const before = await rows(9)
+		const result = await session.command({ ...command, range: { ...range, startRow: 6, endRow: 8 }, replace: false })
+
+		expect(result).toMatchObject({ ok: false, refusal: { reason: "unsupported", detail: "subtotalRange" } })
+		expect(await rows(9)).toEqual(before)
+		session.close()
 	})
 })
 

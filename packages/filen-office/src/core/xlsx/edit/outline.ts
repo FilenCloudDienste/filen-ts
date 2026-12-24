@@ -177,7 +177,7 @@ function bitsAt(list: readonly OutlinePiece[], index: number): number {
 	return piece !== undefined && piece.first <= index ? piece.bits : 0
 }
 
-function groupsOf(list: readonly OutlinePiece[]): OutlineGroup[][] {
+export function groupsOf(list: readonly OutlinePiece[]): OutlineGroup[][] {
 	return outlineGroups({
 		length: list.length,
 		first: k => list[k]?.first ?? 0,

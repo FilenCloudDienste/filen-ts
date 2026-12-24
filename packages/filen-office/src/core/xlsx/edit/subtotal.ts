@@ -1,5 +1,13 @@
 import { orderedAxisSpans, moveAxisSpans } from "../../sheet/axisSpans"
-import { callsSubtotal, rowSpans, subtotalFormula, subtotalPlan, subtotalRefusal, subtotalRuns } from "../../sheet/data/subtotal"
+import {
+	rowSpans,
+	subtotalAt,
+	subtotalFormula,
+	subtotalPlan,
+	subtotalRefusal,
+	subtotalRuns,
+	subtotalSpans
+} from "../../sheet/data/subtotal"
 import { inGrid } from "../../sheet/data/tools"
 import { OUTLINE_MAX_LEVEL } from "../../sheet/outlineGroups"
 import { SHEET_MAX_ROWS, type SheetCommandOf, type SheetId, type SheetRange, type SheetRefusal } from "../../sheet/protocol"
@@ -9,7 +17,7 @@ import type { SheetStore } from "../model/store"
 import { setCells } from "./cells"
 import type { XlsxDocument } from "./document"
 import { applyFormat } from "./format"
-import { outlineAxis } from "./outline"
+import { groupsOf, outlineAxis, rowPieces, type OutlineSpan } from "./outline"
 import { moveAxis } from "./structure-basic"
 import { Steps } from "./tables"
 
@@ -17,13 +25,14 @@ import { Steps } from "./tables"
 // axis.delete move them, so references elsewhere follow; the SUBTOTAL formulas and labels written as typed en-US
 // entries, the labels bold; the outline grouped as Group does it.
 
-// The rows of `range` after its header holding a SUBTOTAL formula in its columns.
+// The rows of `range` after its header holding a subtotal in its columns.
 function subtotalRows(document: XlsxDocument, sheet: SheetId, range: SheetRange): number[] {
 	const model = document.model(sheet)
 
 	if (model === null) return []
 
 	const store = model.store as SheetStore
+	const own = document.workbook.sheet(sheet)?.name ?? ""
 	const rows: number[] = []
 
 	for (const block of store.blocks) {
@@ -42,7 +51,7 @@ function subtotalRows(document: XlsxDocument, sheet: SheetId, range: SheetRange)
 
 				if (col < range.startCol || col > range.endCol || formula < 0) continue
 
-				if (callsSubtotal(document.formulaText(model, formula, row, col))) {
+				if (subtotalAt(document.formulaText(model, formula, row, col), row, col, own)) {
 					rows.push(row)
 
 					break
@@ -87,20 +96,21 @@ async function removeSubtotals(
 ): Promise<{ readonly range: SheetRange } | { readonly refused: SheetRefusal }> {
 	const rows = subtotalRows(document, sheet, range)
 	const spans = rowSpans(rows)
+	// Ungrouped while the subtotal rows are there: they hold the collapsed marks that say which detail to show again.
+	const refusal = await ungroupRows(document, sheet, range.startRow + 1, Math.max(range.startRow + 1, range.endRow), steps, changes)
+
+	if (refusal !== null) return { refused: refusal }
 
 	if (spans.length > 0) {
 		const deleted = await moveAxisSpans(orderedAxisSpans(spans, SHEET_MAX_ROWS), changes, span =>
 			moveAxis(document, sheet, "rows", "delete", span.at, span.count, changes, slicing)
 		)
-		const refusal = await steps.add(deleted, changes)
+		const failed = await steps.add(deleted, changes)
 
-		if (refusal !== null) return { refused: refusal }
+		if (failed !== null) return { refused: failed }
 	}
 
-	const after = { ...range, endRow: range.endRow - rows.length }
-	const refusal = await ungroupRows(document, sheet, after.startRow + 1, Math.max(after.startRow + 1, after.endRow), steps, changes)
-
-	return refusal === null ? { range: after } : { refused: refusal }
+	return { range: { ...range, endRow: range.endRow - rows.length } }
 }
 
 export async function subtotal(
@@ -114,8 +124,7 @@ export async function subtotal(
 
 	if (refusal !== null) return { refused: refusal }
 
-	await document.ready(sheet, slicing)
-
+	const model = await document.ready(sheet, slicing)
 	const steps = new Steps()
 	let range = command.range
 
@@ -127,21 +136,43 @@ export async function subtotal(
 		range = removed.range
 	}
 
-	if (range.endRow <= range.startRow) {
+	const key = (row: number): string => document.cellView(sheet, row, groupBy).text.toLowerCase()
+	const kept = new Set(command.replace ? [] : subtotalRows(document, sheet, range))
+	const runs = subtotalRuns(range.startRow + 1, range.endRow, key, row => kept.has(row))
+
+	if (runs.length === 0) {
 		await steps.rollback(changes)
 
 		return { refused: { reason: "unsupported", detail: "subtotalRange" } }
 	}
 
-	const key = (row: number): string => document.cellView(sheet, row, groupBy).text.toLowerCase()
-	const runs = subtotalRuns(range.startRow + 1, range.endRow, key)
 	const labelOf = runs.map(run => document.cellView(sheet, run.start, groupBy).text)
-	const plan = subtotalPlan(runs)
+	const plan = subtotalPlan(runs, range.endRow)
 
 	if (plan === null || plan.grand >= SHEET_MAX_ROWS) {
 		await steps.rollback(changes)
 
 		return { refused: { reason: "tooLarge" } }
+	}
+
+	// The groups of subtotals kept, by level: taken off (showing what they hid) and put back around the new rows.
+	const nested: OutlineSpan[][] = []
+
+	if (kept.size > 0) {
+		const start = range.startRow + 1
+		const end = range.endRow
+
+		for (const groups of groupsOf(rowPieces(model))) {
+			const inside = groups
+				.filter(group => group.start <= end && group.end >= start)
+				.map(group => ({ start: Math.max(group.start, start), end: Math.min(group.end, end) }))
+
+			if (inside.length > 0) nested.push(subtotalSpans(inside, runs))
+		}
+
+		const ungrouped = await ungroupRows(document, sheet, start, end, steps, changes)
+
+		if (ungrouped !== null) return { refused: ungrouped }
 	}
 
 	const inserted = await moveAxisSpans(orderedAxisSpans(plan.inserts, SHEET_MAX_ROWS), changes, span =>
@@ -196,17 +227,13 @@ export async function subtotal(
 		writes.push(() => applyFormat(document, sheet, bold, { bold: true }, changes, slicing))
 	}
 
-	writes.push(
-		() => outlineAxis(document, sheet, "rows", { op: "group", spans: [{ start: plan.first, end: plan.last }] }, changes),
-		() =>
-			outlineAxis(
-				document,
-				sheet,
-				"rows",
-				{ op: "group", spans: plan.groups.map(group => ({ start: group.start, end: group.end })) },
-				changes
-			)
-	)
+	const levels: readonly (readonly OutlineSpan[])[] = [
+		...nested,
+		[{ start: plan.first, end: plan.last }],
+		plan.groups.map(group => ({ start: group.start, end: group.end }))
+	]
+
+	for (const spans of levels) writes.push(() => outlineAxis(document, sheet, "rows", { op: "group", spans }, changes))
 
 	for (const run of writes) {
 		const stepRefusal = await steps.add(await run(), changes)
