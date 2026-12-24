@@ -209,6 +209,39 @@ describe("formatting marks in the reflowed view", () => {
 		view.destroy()
 		editor.dispose()
 	})
+
+	it("follows a tracked change of the next section's type that is rejected", async () => {
+		const size = '<w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>'
+		const { editor } = await pagedEditor(
+			buildDocx({
+				body:
+					p("first", `<w:sectPr>${size}</w:sectPr>`) +
+					p("last") +
+					`<w:sectPr><w:type w:val="continuous"/>${size}<w:sectPrChange w:id="9" w:author="Ann" w:date="2026-01-01T00:00:00Z"><w:sectPr><w:type w:val="oddPage"/>${size}</w:sectPr></w:sectPrChange></w:sectPr>`
+			})
+		)
+		const scroller = document.createElement("div")
+
+		scroller.className = "fo-docx-reflow"
+		document.body.appendChild(scroller)
+
+		const view = new ReflowView(editor, scroller, options())
+		const label = (): string | null | undefined => scroller.querySelector("[data-fo-section]")?.getAttribute("data-fo-section")
+
+		editor.setFormattingMarks(true)
+		await editor.whenSettled()
+		expect(label()).toBe("Section Break (Continuous)")
+
+		expect(await editor.execute({ type: "review.rejectAll" })).toBe(true)
+		// Drawn again.
+		editor.setFormattingMarks(false)
+		editor.setFormattingMarks(true)
+		await editor.whenSettled()
+		expect(label()).toBe("Section Break (Odd Page)")
+
+		view.destroy()
+		editor.dispose()
+	})
 })
 
 describe("formatting marks on a patched line that starts with an object", () => {

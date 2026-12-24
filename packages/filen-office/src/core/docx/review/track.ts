@@ -151,7 +151,8 @@ export function markable(node: Node): boolean {
 	return node.isInline && (inlineLevel(node) === "run" || node.type === nodes.field) && !UNMARKED.has(node.type)
 }
 
-function untrackableField(node: Node, session: DocxEditorSession): boolean {
+// A source w:fldSimple a tracked change cannot hold (it has no complex form).
+export function untrackableField(node: Node, session: DocxEditorSession): boolean {
 	if (node.type !== nodes.field) return false
 
 	const own = node.attrs["src"] as number
@@ -2653,7 +2654,7 @@ interface MarkState {
 
 export const MARK_FLAGS = RevisionFlag.Inserted | RevisionFlag.Deleted | RevisionFlag.MovedFrom | RevisionFlag.MovedTo
 
-function sourceStamp(session: DocxEditorSession, src: number, kind: number): RevisionStamp | undefined {
+export function sourceStamp(session: DocxEditorSession, src: number, kind: number): RevisionStamp | undefined {
 	if (src === NO_SOURCE) return undefined
 
 	const part = session.story.part

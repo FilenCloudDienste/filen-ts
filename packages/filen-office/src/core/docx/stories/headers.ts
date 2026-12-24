@@ -1,13 +1,15 @@
-import { Fragment, Slice } from "prosemirror-model"
+import { Fragment } from "prosemirror-model"
 import { TextSelection } from "prosemirror-state"
 import type { DocxEditContext } from "../edit/context"
 import { builtInStyleId } from "../edit/formats"
-import { freshSlice, markInternal } from "../edit/invariants/index"
+import { markInternal } from "../edit/invariants/index"
 import { docxSchema } from "../edit/schema"
-import { sourceCopies, type DocxEditorSession } from "../edit/session"
+import type { DocxEditorSession } from "../edit/session"
 import type { HeaderFooterSet, Section } from "../model/index"
 import type { PagedEditor } from "../paged/editor"
-import { cloneStory, copySessions, type StoryTemplate } from "./clone"
+import { wantReviewIndex } from "../review/index"
+import { cloneStory, copySessions, edited, type StoryTemplate } from "./clone"
+import { keptNew, placedAtoms, renewedKeeping } from "./storyCopy"
 import { hasStyleDefinition } from "../write/styles"
 import { resolveSection } from "../styles/index"
 import {
@@ -18,7 +20,6 @@ import {
 	pageOfCaret,
 	registerSectionStory,
 	sectionDocument,
-	sectionNode,
 	sectionProps,
 	setEvenAndOddHeaders,
 	setTitlePage,
@@ -147,40 +148,52 @@ export function canEditHeader(editor: PagedEditor): boolean {
 type AddStory = (kind: DocxHeaderKind, id?: string, template?: StoryTemplate) => DocxEditorSession | undefined
 
 // A new header or footer story, outside the undo history (the section edit referring to it is what undoes):
-// a copy of story `copy` (the one an unlinked section showed, stories/clone.ts), else one empty paragraph of
-// the Header or Footer style (added for section `section` when the document lacks it: its tabs are that
-// section's).
+// a copy of story `copy` (the one an unlinked section showed; undefined where one cannot be made whole: nothing is
+// dropped), else one empty paragraph of the Header or Footer style (added for section `section` when the document
+// lacks it: its tabs are that section's).
 export function newStory(editor: PagedEditor, kind: DocxHeaderKind, section: number, copy?: number): number | undefined {
-	const template = copy === undefined ? undefined : copyOf(editor, copy)
+	const copied = copy === undefined ? undefined : copyOf(editor, copy)
+
+	if (copy !== undefined && copied === undefined) return undefined
+
 	const add: AddStory = editor.addStory.bind(editor)
-	const session = add(kind, undefined, template)
+	const session = add(kind, undefined, copied?.template)
 
 	if (session === undefined) return undefined
 
 	const context = session.context
 
-	// Made from the template, the story holds the copy; else its content is set here.
-	if (session.story.story.item < 0) {
-		const style = context.styles.byName(kind, "paragraph")?.id ?? (hasStyleDefinition(kind) ? builtInStyleId(context, kind) : null)
+	// Made whole from the template, the story holds the copy; else its content is set here.
+	if (copied === undefined || copied.content !== undefined) {
+		const blocks = copied?.content === undefined ? emptyBlocks(editor, kind, section, context) : copied.content(session)
 
-		// The first section to add the style sets its tabs, as in Word.
-		if (style !== null && context.newStyles.has(style) && !context.newStyleWidths.has(style)) {
-			const width = textWidth(editor, section)
+		// Nothing refers to the story: it is left out of the save.
+		if (blocks === undefined) return undefined
 
-			if (width !== undefined) context.newStyleWidths.set(style, width)
-		}
-
-		const blocks =
-			(copy === undefined ? undefined : pastedContent(editor, copy, session.story.part.index)) ??
-			Fragment.from(nodes.paragraph.create({ styleId: style }))
 		const tr = session.state.tr.replaceWith(0, session.state.doc.content.size, blocks)
 
 		if (!session.dispatch(markInternal(tr).setMeta("addToHistory", false))) return undefined
+		// Tracked changes laid over the copy are counted (an internal step passes no transformer).
+		if (copied?.content !== undefined) wantReviewIndex(session)
 	}
 
 	registerSectionStory(context, session.story.story)
 
 	return session.story.story.index
+}
+
+// One empty paragraph of the Header or Footer style.
+function emptyBlocks(editor: PagedEditor, kind: DocxHeaderKind, section: number, context: DocxEditContext): Fragment {
+	const style = context.styles.byName(kind, "paragraph")?.id ?? (hasStyleDefinition(kind) ? builtInStyleId(context, kind) : null)
+
+	// The first section to add the style sets its tabs, as in Word.
+	if (style !== null && context.newStyles.has(style) && !context.newStyleWidths.has(style)) {
+		const width = textWidth(editor, section)
+
+		if (width !== undefined) context.newStyleWidths.set(style, width)
+	}
+
+	return Fragment.from(nodes.paragraph.create({ styleId: style }))
 }
 
 // The twips of text body section `index` holds across: its page less the side margins and a gutter at a side.
@@ -197,36 +210,47 @@ function textWidth(editor: PagedEditor, index: number): number | undefined {
 	return width > 0 ? width : undefined
 }
 
-// The part a copy of story `story` makes, as it is now (its session's document, when it has one, with the
-// text boxes in it as their sessions have them).
-function copyOf(editor: PagedEditor, story: number): StoryTemplate | undefined {
-	const stories = editor.edits.model.stories
-	const target = stories[story]
-	const part = target === undefined ? undefined : editor.edits.model.parts[target.part]
-
-	if (target === undefined || part === undefined || target.item < 0 || (target.kind !== "header" && target.kind !== "footer"))
-		return undefined
-
-	const { session, textboxes } = copySessions(editor, story)
-
-	return cloneStory(editor.body.session.context, part, target.item, session, textboxes)
+// What a copy of a header or footer is made of: the part it is built from (undefined: it starts empty) and, where
+// that part does not hold it whole, the content laid over it (undefined where something of it cannot be kept).
+interface HeaderCopy {
+	readonly template: StoryTemplate | undefined
+	readonly content?: (copy: DocxEditorSession) => Fragment | undefined
 }
 
-// A story's content made new (as a paste into part `target` makes it): what an unlinked section gets where the
-// story cannot be copied whole (stories/clone.ts says when).
-function pastedContent(editor: PagedEditor, story: number, target: number): Fragment | undefined {
-	const session: DocxEditorSession | undefined = editor.storySession(story)
+// A copy of story `story` as it is now (its session's document, when it has one, with the text boxes in it as their
+// sessions have them), or undefined where it cannot be made whole.
+function copyOf(editor: PagedEditor, story: number): HeaderCopy | undefined {
+	const target = editor.edits.model.stories[story]
+	const part = target === undefined ? undefined : editor.edits.model.parts[target.part]
 
-	if (session === undefined) return undefined
+	if (target === undefined || part === undefined || (target.kind !== "header" && target.kind !== "footer")) return undefined
 
-	const fresh = freshSlice(
-		new Slice(session.state.doc.content, 0, 0),
-		sourceCopies(session.context),
-		session.story.part.index,
-		target
-	).content
+	const context = editor.body.session.context
+	const { session, textboxes } = copySessions(editor, story)
+	const whole = target.item < 0 ? undefined : cloneStory(context, part, target.item, session, textboxes)
 
-	return fresh.childCount === 0 ? undefined : fresh
+	if (whole !== undefined) return { template: whole }
+	// Its source, which the copy is made from, holds its text boxes as they were.
+	if (textboxes.some(edited)) return undefined
+
+	const live = session ?? editor.storySession(story)
+
+	if (live === undefined) return undefined
+
+	// Made in the editor, or holding what only a save can place (a new picture, list or link): its source as opened,
+	// if any, with the content as it is now laid over it.
+	const template = target.item < 0 ? undefined : cloneStory(context, part, target.item, undefined)
+
+	return {
+		template,
+		content: copy =>
+			renewedKeeping(
+				live,
+				context,
+				copy.story.part.index,
+				template === undefined ? atom => keptNew(atom, context) : placedAtoms(live, copy.story.doc, context, true)
+			)
+	}
 }
 
 function references(
@@ -430,12 +454,9 @@ function editedKind(editor: PagedEditor): DocxHeaderKind | undefined {
 export function toggleTitlePage(editor: PagedEditor): boolean {
 	const page = caretPage(editor)
 	const shown = shownType(editor, page)
-	const { states } = bodySectionsOf(editor)
+	const { part, states } = bodySectionsOf(editor)
 	const state = shown === undefined ? undefined : states[shown.section]
-	const body = editor.body.session
-	const node = state === undefined ? -1 : sectionNode(body.story.part, state.edit?.base ?? state.key)
-	const current =
-		state?.edit?.titlePage ?? (node >= 0 ? body.context.store.section(body.story.part.document, node).titlePage === true : false)
+	const current = state !== undefined && sectionProps(editor.body.session.context, part, state).titlePage === true
 
 	return reenter(editor, editedKind(editor), page, setTitlePage(editor, !current))
 }

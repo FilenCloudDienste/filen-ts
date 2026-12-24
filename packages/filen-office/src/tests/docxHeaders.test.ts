@@ -1,4 +1,4 @@
-import { TextSelection } from "prosemirror-state"
+import { NodeSelection, TextSelection } from "prosemirror-state"
 import { describe, expect, it } from "vitest"
 import { OpcPackage, Relationships, bytesSource, type Relationship } from "@filen/office/core/opc"
 import type { DocxPackage } from "@filen/office/core/docx"
@@ -728,5 +728,350 @@ describe("docx headers and footers", () => {
 
 		expect(error).toBeInstanceOf(DocxSaveError)
 		editor.dispose()
+	})
+})
+
+// A copy of a header holding what only a save can place (a new picture, link or list), or made in the editor: it
+// keeps every drawing, each with an id of its own and a relationship of the copy's part.
+describe("docx headers copied with what the editor made in them", () => {
+	const LOGO = `<w:p>${PICTURE}<w:r><w:t>Company</w:t></w:r></w:p>`
+	const LOGO_PARTS = (part: string): readonly ExtraPart[] => [
+		{ name: "word/media/a.png", data: pngHeader(96, 48) },
+		{ name: `word/_rels/${part}.xml.rels`, data: RELATIONSHIPS(RELATIONSHIP("rIdImg", "image", "media/a.png")) }
+	]
+	const PLAIN = buildDocx({
+		body: p("First section") + `<w:p><w:pPr>${SECTION("")}</w:pPr></w:p>` + p("Second section") + SECTION("")
+	})
+	const withHeader = (content: string): Uint8Array =>
+		buildDocx({
+			body:
+				p("First section") + `<w:p><w:pPr>${SECTION(HEADER("default", "rIdH"))}</w:pPr></w:p>` + p("Second section") + SECTION(""),
+			headers: { rIdH: content },
+			parts: LOGO_PARTS("header1")
+		})
+	const select = (editor: PagedEditor, from: number, to = from): void => {
+		const session = editor.session
+
+		session.dispatch(session.state.tr.setSelection(TextSelection.create(session.state.doc, from, to)))
+	}
+	const picture = (editor: PagedEditor): Promise<boolean> =>
+		run(editor, { type: "image.insert", media: editor.addMedia(pngHeader(64, 32)) as number, altText: "New" })
+	const link = (editor: PagedEditor): Promise<boolean> => {
+		select(editor, 3, 9)
+
+		return run(editor, { type: "link.set", target: "https://example.com/" })
+	}
+	// Edits the header (footer) of the first section, then unlinks the second's from it.
+	const unlink = async (
+		opened: Opened,
+		edit: (editor: PagedEditor) => Promise<boolean>,
+		command: "header.edit" | "footer.edit" = "header.edit",
+		between?: () => Promise<unknown>
+	): Promise<boolean> => {
+		const { editor } = opened
+
+		select(editor, 3)
+		expect(await run(editor, { type: command })).toBe(true)
+		expect(await edit(editor)).toBe(true)
+		editor.exitStory()
+		await settleAll(editor)
+		await between?.()
+		select(editor, 20)
+		expect(await run(editor, { type: command })).toBe(true)
+
+		return await run(editor, { type: "header.linkToPrevious" })
+	}
+	const drawings = (xml: string): number => xml.match(/<w:drawing>/g)?.length ?? 0
+	// The copy holds the original's drawings: ids of its own, relationships in its part.
+	const compared = async (bytes: Uint8Array, count: number, stem = "header"): Promise<{ original: string; copy: string }> => {
+		const original = await read(bytes, `word/${stem}1.xml`)
+		const copy = await read(bytes, `word/${stem}2.xml`)
+		const ids = [...(original + copy).matchAll(/<wp:docPr id="(\d+)"/g)].map(match => match[1])
+		const relationships = await (await OpcPackage.open(bytesSource(bytes))).relationships(`word/${stem}2.xml`)
+
+		expect(drawings(original)).toBe(count)
+		expect(drawings(copy)).toBe(count)
+		expect(new Set(ids).size).toBe(2 * count)
+
+		for (const [, id] of copy.matchAll(/<a:blip r:embed="([^"]+)"/g))
+			expect(relationships.byId(id ?? "")?.partName).toMatch(/^word\/media\//)
+
+		return { original, copy }
+	}
+
+	it("keeps the picture of a header made in the editor, saved before the unlink or not", async () => {
+		for (const savedFirst of [false, true]) {
+			const opened = await pagedEditor(PLAIN)
+			const { editor } = opened
+			const done = await unlink(
+				opened,
+				async made => {
+					type(made, "Hdr ")
+
+					return await picture(made)
+				},
+				"header.edit",
+				savedFirst ? () => saved(opened) : undefined
+			)
+
+			expect(done).toBe(true)
+			expect(editor.snapshot().context.story.header).toMatchObject({ section: 1, linkedToPrevious: false })
+
+			const { copy } = await compared(await saved(opened), 1)
+
+			expect(copy).toContain("Hdr ")
+
+			// Linked again, the copy goes; so it does when the unlink is undone.
+			expect(await run(editor, { type: "header.linkToPrevious" })).toBe(true)
+			expect((await openBytes(await saved(opened))).pkg.has("word/header2.xml")).toBe(false)
+			editor.exitStory()
+			expect(await run(editor, { type: "history.undo" })).toBe(true)
+			await compared(await saved(opened), 1)
+			expect(await run(editor, { type: "history.undo" })).toBe(true)
+			expect((await openBytes(await saved(opened))).pkg.has("word/header2.xml")).toBe(false)
+			editor.dispose()
+		}
+	})
+
+	it("keeps the picture of a footer made in the editor", async () => {
+		const opened = await pagedEditor(PLAIN)
+
+		expect(await unlink(opened, picture, "footer.edit")).toBe(true)
+		await compared(await saved(opened), 1, "footer")
+		opened.editor.dispose()
+	})
+
+	it("keeps a source picture beside a new link, picture or list", async () => {
+		const linked = await pagedEditor(withHeader(LOGO))
+
+		expect(await unlink(linked, link)).toBe(true)
+
+		const { copy } = await compared(await saved(linked), 1)
+		const target = /<w:hyperlink r:id="([^"]+)"/.exec(copy)?.[1]
+
+		expect(copy.replace(/<[^>]+>/g, "")).toBe("Company")
+		expect(await read(await saved(linked), "word/_rels/header2.xml.rels")).toMatch(
+			new RegExp(`Id="${target ?? ""}"[^>]*Target="https://example.com/"|Target="https://example.com/"[^>]*Id="${target ?? ""}"`)
+		)
+		linked.editor.dispose()
+
+		const second = await pagedEditor(withHeader(LOGO))
+
+		expect(
+			await unlink(second, async editor => {
+				select(editor, 9)
+
+				return await picture(editor)
+			})
+		).toBe(true)
+		await compared(await saved(second), 2)
+		second.editor.dispose()
+
+		const listed = await pagedEditor(withHeader(LOGO))
+
+		expect(
+			await unlink(listed, async editor => {
+				select(editor, 4)
+
+				return await run(editor, { type: "list.bullet" })
+			})
+		).toBe(true)
+		expect((await compared(await saved(listed), 1)).copy).toContain("<w:numPr>")
+		listed.editor.dispose()
+	})
+
+	it("keeps what was set on a source picture, and the link set over it", async () => {
+		const opened = await pagedEditor(withHeader(LOGO))
+
+		expect(
+			await unlink(opened, async editor => {
+				const session = editor.session
+
+				session.dispatch(session.state.tr.setSelection(NodeSelection.create(session.state.doc, 1)))
+				expect(await run(editor, { type: "drawing.resize", cx: 1828800, cy: 914400 })).toBe(true)
+				select(editor, 1, 9)
+
+				return await run(editor, { type: "link.set", target: "https://example.com/" })
+			})
+		).toBe(true)
+
+		const { original, copy } = await compared(await saved(opened), 1)
+
+		for (const xml of [original, copy]) {
+			expect(xml).toContain('<wp:extent cx="1828800" cy="914400"/>')
+			expect(xml).toMatch(/<w:hyperlink [^>]*>.*<w:drawing>.*Company.*<\/w:hyperlink>/)
+		}
+		opened.editor.dispose()
+	})
+
+	it("keeps a content control locked as its bytes", async () => {
+		const locked =
+			'<w:sdt><w:sdtPr><w:id w:val="5"/><w:lock w:val="contentLocked"/></w:sdtPr><w:sdtContent><w:p><w:r><w:t>Locked</w:t></w:r></w:p></w:sdtContent></w:sdt>'
+		const opened = await pagedEditor(withHeader(LOGO + locked))
+
+		expect(await unlink(opened, link)).toBe(true)
+
+		const { copy } = await compared(await saved(opened), 1)
+
+		expect(copy).toMatch(/<w:lock w:val="contentLocked"\/><\/w:sdtPr><w:sdtContent><w:p><w:r><w:t>Locked</)
+		expect(copy).not.toContain('<w:id w:val="5"/>')
+		opened.editor.dispose()
+	})
+
+	it("keeps the changes tracked in the header: a source picture replaced, text deleted", async () => {
+		const opened = await pagedEditor(withHeader(LOGO))
+		const { editor, context } = opened
+
+		context.identity.author = "Bob"
+		context.review.tracking = true
+
+		expect(
+			await unlink(opened, async made => {
+				// The logo and "Co".
+				select(made, 1, 4)
+				made.session.dispatch(made.session.state.tr.deleteSelection())
+				select(made, made.session.state.doc.content.size - 1)
+
+				return await picture(made)
+			})
+		).toBe(true)
+
+		const { original, copy } = await compared(await saved(opened), 2)
+
+		for (const xml of [original, copy]) {
+			const deleted = [...xml.matchAll(/<w:del [^>]*w:author="Bob"[^>]*>.*?<\/w:del>/g)].map(match => match[0]).join("")
+
+			expect(drawings(deleted)).toBe(1)
+			expect(deleted).toContain("<w:delText")
+			expect(deleted.replace(/<[^>]+>/g, "")).toBe("Co")
+			expect(drawings(xml.replace(/<w:(del|ins) .*?<\/w:\1>/g, ""))).toBe(0)
+		}
+
+		// Its changes are decided apart from the original's.
+		expect(await run(editor, { type: "review.acceptAll" })).toBe(true)
+
+		const accepted = await read(await saved(opened), "word/header2.xml")
+
+		expect(drawings(accepted)).toBe(1)
+		expect(accepted).not.toMatch(/<w:(del|ins) /)
+		expect(accepted.replace(/<[^>]+>/g, "")).toBe("mpany")
+		editor.dispose()
+	})
+
+	it("keeps the tracked changes of the file, each by its author, and leaves out what nobody deleted", async () => {
+		const by = (local: string, author: string, id: number, inner = ""): string =>
+			`<w:${local} w:id="${String(id)}" w:author="${author}" w:date="2026-01-01T00:00:00Z"${inner === "" ? "/>" : `>${inner}</w:${local}>`}`
+		const text = (value: string, name = "t"): string => `<w:r><w:${name}>${value}</w:${name}></w:r>`
+		const content =
+			LOGO +
+			`<w:p><w:pPr><w:rPr>${by("ins", "Ann", 21)}${by("del", "Bob", 22)}</w:rPr></w:pPr>${by("del", "Bob", 23, text("Gone", "delText"))}${by("ins", "Ann", 24, text("New"))}` +
+			`${by("moveFrom", "Eve", 25, text("Off"))}${by("moveTo", "Eve", 26, text("To"))}<w:del w:id="27">${text("Nobody", "delText")}</w:del>` +
+			`<w:sdt><w:sdtPr><w:id w:val="99"/><w:text/></w:sdtPr><w:sdtContent>${text("Ctl")}${by("ins", "Ann", 28, text("More"))}</w:sdtContent></w:sdt></w:p>` +
+			'<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/></w:tblPr><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid>' +
+			`<w:tr><w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr>${p("Row")}</w:tc></w:tr>` +
+			`<w:tr><w:trPr>${by("del", "Bob", 29)}</w:trPr><w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr><w:p>${by("del", "Bob", 30, text("Cell", "delText"))}</w:p></w:tc></w:tr></w:tbl>` +
+			p("Last")
+		const opened = await pagedEditor(withHeader(content))
+
+		expect(await unlink(opened, link)).toBe(true)
+
+		const { copy } = await compared(await saved(opened), 1)
+		const authors = (local: string): string[] =>
+			[...copy.matchAll(new RegExp(`<w:${local} [^>]*w:author="([^"]*)"`, "g"))].map(match => match[1] ?? "").sort()
+
+		expect(authors("ins")).toEqual(["Ann", "Ann", "Ann", "Eve"])
+		expect(authors("del")).toEqual(["Bob", "Bob", "Bob", "Bob", "Eve"])
+		expect(copy).toMatch(/<w:trPr>.*<w:del [^>]*w:author="Bob"[^>]*\/>.*<\/w:trPr>/)
+		expect(copy).not.toContain("Nobody")
+		expect(copy).not.toContain('<w:id w:val="99"/>')
+
+		// Accepted, the copy holds what the header shows then.
+		expect(await run(opened.editor, { type: "review.acceptAll" })).toBe(true)
+
+		const accepted = await read(await saved(opened), "word/header2.xml")
+
+		expect(accepted.replace(/<[^>]+>/g, "")).toBe("CompanyNewToCtlMoreRowLast")
+		expect(accepted.match(/<w:tr>|<w:tr /g)).toHaveLength(1)
+		opened.editor.dispose()
+	})
+
+	it("keeps the picture a field shows", async () => {
+		const run = (inner: string): string => `<w:r>${inner}</w:r>`
+		const code = ' INCLUDEPICTURE "x.png" '
+		const complex =
+			run('<w:fldChar w:fldCharType="begin"/>') +
+			run(`<w:instrText xml:space="preserve">${code}</w:instrText>`) +
+			run('<w:fldChar w:fldCharType="separate"/>') +
+			PICTURE +
+			run('<w:fldChar w:fldCharType="end"/>')
+		const simple = `<w:fldSimple w:instr="${code.replaceAll('"', "&quot;")}">${PICTURE}</w:fldSimple>`
+		const tracked = `<w:ins w:id="7" w:author="Ann" w:date="2026-01-01T00:00:00Z">${complex}</w:ins>`
+
+		for (const field of [complex, simple, tracked]) {
+			const opened = await pagedEditor(withHeader(`<w:p>${field}<w:r><w:t>Company</w:t></w:r></w:p>`))
+
+			expect(
+				await unlink(opened, async editor => {
+					select(editor, editor.session.state.doc.content.size - 1)
+
+					return await picture(editor)
+				})
+			).toBe(true)
+
+			const { copy } = await compared(await saved(opened), 2)
+
+			expect(copy).toContain("INCLUDEPICTURE")
+			expect(copy.includes('w:author="Ann"')).toBe(field === tracked)
+			opened.editor.dispose()
+		}
+	})
+
+	it("refuses a copy that would leave out a text box's edits, and changes nothing", async () => {
+		const opened = await pagedEditor(OWNING)
+		const { editor } = opened
+		const box = editor.edits.model.stories.find(story => story?.kind === "textbox")
+
+		expect(editor.enterStory(box?.index ?? -1, 0)).toBe(true)
+		select(editor, 1)
+		type(editor, "Edited ")
+		editor.exitStory()
+
+		expect(
+			await unlink(opened, async made => {
+				select(made, made.session.state.doc.content.size - 1)
+
+				return await picture(made)
+			})
+		).toBe(false)
+		expect(editor.snapshot().context.story.header).toMatchObject({ section: 1, linkedToPrevious: true })
+		expect((await openBytes(await saved(opened))).pkg.has("word/header2.xml")).toBe(false)
+		editor.dispose()
+	})
+})
+
+describe("docx different first page", () => {
+	it("is toggled from what rejecting a tracked change to it left", async () => {
+		const TITLE = "<w:titlePg/>"
+
+		for (const [now, before] of [
+			["", TITLE],
+			[TITLE, ""]
+		] as const) {
+			const size = `<w:pgSz w:w="12240" w:h="15840"/>${MARGINS}`
+			const opened = await pagedEditor(
+				buildDocx({
+					body:
+						p("Body text") +
+						`<w:sectPr>${size}${now}<w:sectPrChange w:id="9" w:author="Ann" w:date="2026-01-01T00:00:00Z"><w:sectPr>${size}${before}</w:sectPr></w:sectPrChange></w:sectPr>`
+				})
+			)
+			const { editor } = opened
+
+			expect(await run(editor, { type: "review.rejectAll" })).toBe(true)
+			await settleAll(editor)
+			expect(await run(editor, { type: "header.differentFirst" })).toBe(true)
+			expect((await read(await saved(opened), "word/document.xml")).includes(TITLE)).toBe(before === "")
+			editor.dispose()
+		}
 	})
 })

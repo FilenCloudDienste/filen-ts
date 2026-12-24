@@ -136,6 +136,11 @@ interface Edit {
 	readonly text: string
 }
 
+// Whether a session's story differs from its source.
+export function edited(session: DocxEditorSession): boolean {
+	return session.state.doc !== session.story.doc
+}
+
 // The story's root element as a save would write it now: its source bytes where neither it nor a text box in
 // it (`textboxes`, their sessions) is edited, else the writer's output, the text boxes written into it as a save
 // writes them (undefined when it holds something only a save can place: a new picture, list or link).
@@ -148,7 +153,6 @@ function storyBytes(
 ): Uint8Array | undefined {
 	const document = part.document
 	const node = part.node(item)
-	const edited = (candidate: DocxEditorSession): boolean => candidate.state.doc !== candidate.story.doc
 
 	if (session === undefined || (!edited(session) && !textboxes.some(edited)))
 		return document.bytes.subarray(document.start(node), document.end(node))
@@ -591,8 +595,9 @@ export function copySessions(
 		return false
 	}
 	const textboxes = editor.sessions.filter(candidate => candidate.story.story.kind === "textbox" && within(candidate.story.story.index))
-	const edited = textboxes.some(candidate => candidate.state.doc !== candidate.story.doc)
-	const session = edited ? editor.storySession(story) : editor.sessions.find(candidate => candidate.story.story.index === story)
+	const session = textboxes.some(edited)
+		? editor.storySession(story)
+		: editor.sessions.find(candidate => candidate.story.story.index === story)
 
 	return { session, textboxes }
 }

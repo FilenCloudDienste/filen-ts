@@ -9,7 +9,7 @@ import { ReviewKind, reviewIndexKept } from "../../../core/docx/review/index"
 import { SECTION_SHIFT, sectionBreakFlags } from "../../../core/docx/layout/output"
 import { halfPoints } from "../../../core/docx/layout/units"
 import type { PictureBullet } from "../../../core/docx/numbering/index"
-import { bodySections, endsSection, sectionNode } from "../../../core/docx/stories/sections"
+import { bodySections, endsSection, sectionProps } from "../../../core/docx/stories/sections"
 import type { DocxEditorMark } from "../edit/surface"
 import { gapRowCount, type StoryStarts } from "../edit/window"
 import { LINE_BREAK_MARK, NBSP_MARK, SPACE_MARK, sectionLabel, type DocxMarkLabels } from "../paint/marks"
@@ -520,12 +520,7 @@ function sectionBreakLabel(session: ReflowSource, doc: Node, node: Node, labels:
 
 	if (next === undefined) return undefined
 
-	// An edit's type (null: none, a new page) stands for the source's.
-	const edited = next.edit?.type
-	const sectPr = edited === undefined ? sectionNode(part, next.key) : -1
-	const type = edited !== undefined ? edited : sectPr < 0 ? undefined : session.context.store.section(part.document, sectPr).type
-
-	return sectionLabel(labels, sectionBreakFlags(type) >> SECTION_SHIFT)
+	return sectionLabel(labels, sectionBreakFlags(sectionProps(session.context, part, next).type) >> SECTION_SHIFT)
 }
 
 // Formatting marks in what the view holds: a dot on each space and a degree sign on each non-breaking space, an

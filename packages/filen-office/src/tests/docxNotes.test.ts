@@ -1,4 +1,4 @@
-import { TextSelection } from "prosemirror-state"
+import { NodeSelection, TextSelection } from "prosemirror-state"
 import { describe, expect, it } from "vitest"
 import { OpcPackage, bytesSource } from "@filen/office/core/opc"
 import type { DocxPackage } from "@filen/office/core/docx"
@@ -11,6 +11,7 @@ import { cloneNote } from "../core/docx/stories/clone"
 import { docxNotes, noteReferences } from "../core/docx/stories/notes"
 import { openBytes } from "./docxEditFixtures"
 import { buildDocx, p } from "./docxSynthetic"
+import { pngHeader } from "./fuzz/ops/drawings"
 import { pageDigest, pagedEditor, savedDigest, settleAll } from "./pagedFixtures"
 
 const decoder = new TextDecoder()
@@ -731,5 +732,217 @@ describe("docx notes copied and converted", () => {
 		// The legacy picture's o:relid names the same image as before, in the endnotes part.
 		expect(targets(endnotes, rels, "o:relid")).toEqual(["media/old.png"])
 		editor.dispose()
+	})
+})
+
+describe("docx notes converted with a picture changed in them", () => {
+	it("keep the size set on a source picture beside a picture inserted since", async () => {
+		const picture =
+			'<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="914400" cy="457200"/><wp:docPr id="5" name="Logo"/>' +
+			'<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="0" name="a.png"/><pic:cNvPicPr/></pic:nvPicPr>' +
+			'<pic:blipFill><a:blip r:embed="rIdImg"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="914400" cy="457200"/></a:xfrm>' +
+			'<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>'
+		const opened = await pagedEditor(
+			buildDocx({
+				body: `<w:p><w:r><w:t>One</w:t></w:r>${REFERENCE("footnote", "1")}</w:p>`,
+				footnotes: SEPARATORS("footnote") + `<w:footnote w:id="1"><w:p>${picture}<w:r><w:t>Text</w:t></w:r></w:p></w:footnote>`,
+				parts: [
+					{ name: "word/media/a.png", data: pngHeader(96, 48) },
+					{
+						name: "word/_rels/footnotes.xml.rels",
+						data: '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdImg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/a.png"/></Relationships>'
+					}
+				]
+			})
+		)
+		const { editor } = opened
+		const story = editor.edits.model.footnotes.get("1")
+
+		expect(editor.enterStory(story?.index ?? -1, -1)).toBe(true)
+
+		const session = editor.session
+
+		session.dispatch(session.state.tr.setSelection(NodeSelection.create(session.state.doc, 1)))
+		expect(await run(editor, { type: "drawing.resize", cx: 1828800, cy: 914400 })).toBe(true)
+		session.dispatch(session.state.tr.setSelection(TextSelection.atEnd(session.state.doc)))
+		expect(await run(editor, { type: "image.insert", media: editor.addMedia(pngHeader(64, 32)) as number })).toBe(true)
+		expect(await run(editor, { type: "note.convert" })).toBe(true)
+
+		const note = Object.values(await notesOf(await saved(opened), "endnote")).join()
+
+		expect(note.match(/<w:drawing>/g)).toHaveLength(2)
+		expect(note).toContain('<wp:extent cx="1828800" cy="914400"/>')
+		editor.dispose()
+	})
+})
+
+describe("docx notes converted with tracked changes and a field in them", () => {
+	it("keep each change by its author, tracking or not, and the picture the field shows", async () => {
+		const inRun = (inner: string): string => `<w:r>${inner}</w:r>`
+		const picture = inRun(
+			'<w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="914400" cy="457200"/><wp:docPr id="5" name="Logo"/>' +
+				'<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="0" name="a.png"/><pic:cNvPicPr/></pic:nvPicPr>' +
+				'<pic:blipFill><a:blip r:embed="rIdImg"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="914400" cy="457200"/></a:xfrm>' +
+				'<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing>'
+		)
+		const code = "INCLUDEPICTURE x.png"
+		const stamp = 'w:author="Ann" w:date="2026-01-01T00:00:00Z"'
+		const fields = [
+			inRun('<w:fldChar w:fldCharType="begin"/>') +
+				inRun(`<w:instrText xml:space="preserve"> ${code} </w:instrText>`) +
+				inRun('<w:fldChar w:fldCharType="separate"/>') +
+				picture +
+				inRun('<w:fldChar w:fldCharType="end"/>'),
+			`<w:fldSimple w:instr=" ${code} ">${picture}</w:fldSimple>`
+		]
+
+		for (const field of fields) {
+			for (const tracking of [false, true]) {
+				const opened = await pagedEditor(
+					buildDocx({
+						body: `<w:p><w:r><w:t>One</w:t></w:r>${REFERENCE("footnote", "1")}</w:p>`,
+						footnotes:
+							SEPARATORS("footnote") +
+							`<w:footnote w:id="1"><w:p>${field}${inRun("<w:t>Text</w:t>")}<w:del w:id="7" ${stamp}>${inRun("<w:delText>gone</w:delText>")}</w:del>` +
+							`<w:ins w:id="8" ${stamp}>${inRun("<w:t>more</w:t>")}</w:ins></w:p></w:footnote>`,
+						parts: [
+							{ name: "word/media/a.png", data: pngHeader(96, 48) },
+							{
+								name: "word/_rels/footnotes.xml.rels",
+								data: '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdImg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/a.png"/></Relationships>'
+							}
+						]
+					})
+				)
+				const { editor, context } = opened
+
+				context.identity.author = "Bob"
+				context.review.tracking = tracking
+				expect(editor.enterStory(editor.edits.model.footnotes.get("1")?.index ?? -1, -1)).toBe(true)
+				expect(await run(editor, { type: "note.convert" })).toBe(true)
+
+				const note = Object.values(await notesOf(await saved(opened), "endnote")).join()
+
+				expect(note).toContain(code)
+				expect(note.match(/<w:drawing>/g)).toHaveLength(1)
+				expect(note).toMatch(/<w:del [^>]*w:author="Ann"[^>]*>(?:(?!<\/w:del>).)*<w:delText[^>]*>gone</)
+				expect(note).toMatch(/<w:ins [^>]*w:author="Ann"[^>]*>(?:(?!<\/?w:ins).)*>more</)
+				expect(note).not.toMatch(/<w:t(?: [^>]*)?>gone</)
+				expect(note.includes('w:author="Bob"')).toBe(tracking)
+				expect(note).not.toMatch(/<w:ins [^>]*>(?:(?!<\/w:ins>).)*<w:ins /)
+				editor.dispose()
+			}
+		}
+	})
+})
+
+// A note inserted at the edge of a tracked change or a link is no part of it, as text typed there: accepting or
+// rejecting the change keeps the note.
+describe("docx notes inserted beside tracked changes and links", () => {
+	const STAMP = 'w:author="Ann" w:date="2026-01-01T00:00:00Z"'
+	const RUN = (text: string, name = "t"): string => `<w:r><w:${name} xml:space="preserve">${text}</w:${name}></w:r>`
+	const beside = (middle: string): Uint8Array => buildDocx({ body: `<w:p>${RUN("Keep")}${middle}${RUN("after")}</w:p>` })
+	const DELETED = `<w:del w:id="7" ${STAMP}>${RUN("gone", "delText")}</w:del>`
+	const INSERTED = `<w:ins w:id="7" ${STAMP}>${RUN("more")}</w:ins>`
+	const LINKED = `<w:hyperlink w:anchor="there">${RUN("link")}</w:hyperlink>`
+	const reference = (editor: PagedEditor): string[] =>
+		noteReferences(editor.body.session.state.doc)
+			.flatMap(({ node }) => node.marks)
+			.map(mark => (mark.type.name === "insertion" ? `insertion:${String(mark.attrs["author"])}` : mark.type.name))
+			.filter(name => name !== "char_style")
+			.sort()
+	// Opens `middle` between two runs and inserts a note at `pos`, tracking as Bob or not.
+	const inserted = async (middle: string, pos: number, tracking: boolean): Promise<Opened> => {
+		const opened = await pagedEditor(beside(middle))
+		const { editor, context } = opened
+
+		context.identity.author = "Bob"
+		context.review.tracking = tracking
+		caret(editor, pos)
+		expect(await run(editor, { type: "note.insertFootnote" })).toBe(true)
+		type(editor, "kept")
+		editor.exitStory()
+
+		return opened
+	}
+
+	it("takes no deletion, insertion or link that ends at the caret, tracking or not", async () => {
+		for (const tracking of [false, true]) {
+			for (const middle of [DELETED, INSERTED, LINKED]) {
+				const opened = await inserted(middle, 9, tracking)
+
+				expect(reference(opened.editor)).toEqual(tracking ? ["insertion:Bob"] : [])
+
+				const xml = await read(await saved(opened), "word/document.xml")
+
+				expect(xml).not.toMatch(/<w:(del|hyperlink) [^>]*>(?:(?!<\/w:(?:del|hyperlink)>).)*footnoteReference/)
+				expect(xml).not.toMatch(/<w:ins [^>]*>(?:(?!<\/w:ins>).)*<w:ins /)
+
+				// Deciding the changes keeps the note (its own insertion accepted, Ann's change alone rejected).
+				expect(await run(opened.editor, { type: tracking || middle === DELETED ? "review.acceptAll" : "review.rejectAll" })).toBe(
+					tracking || middle !== LINKED
+				)
+				expect(Object.values(await notesOf(await saved(opened), "footnote")).join()).toContain("kept")
+				opened.editor.dispose()
+			}
+		}
+	})
+
+	it("takes no deletion that starts its paragraph", async () => {
+		const opened = await pagedEditor(buildDocx({ body: `<w:p>${DELETED}${RUN("after")}</w:p>` }))
+
+		caret(opened.editor, 1)
+		expect(await run(opened.editor, { type: "note.insertFootnote" })).toBe(true)
+		expect(reference(opened.editor)).toEqual([])
+		await saved(opened)
+		opened.editor.dispose()
+	})
+
+	it("stays when the deletion it was put after, made while tracking, is accepted", async () => {
+		const opened = await pagedEditor(beside(RUN("gone")))
+		const { editor, context } = opened
+
+		context.identity.author = "Bob"
+		context.review.tracking = true
+
+		const session = editor.session
+
+		session.dispatch(session.state.tr.setSelection(TextSelection.create(session.state.doc, 5, 9)))
+		session.dispatch(session.state.tr.deleteSelection())
+		caret(editor, 9)
+		expect(await run(editor, { type: "note.insertFootnote" })).toBe(true)
+		type(editor, "kept")
+		editor.exitStory()
+		expect(await run(editor, { type: "review.acceptAll" })).toBe(true)
+		expect(editor.session.state.doc.textContent).toBe("Keepafter")
+		expect(Object.values(await notesOf(await saved(opened), "footnote")).join()).toContain("kept")
+		editor.dispose()
+	})
+
+	it("stays in a link around the caret and splits an insertion around it", async () => {
+		for (const tracking of [false, true]) {
+			const linked = await inserted(LINKED, 7, tracking)
+
+			expect(reference(linked.editor)).toEqual(tracking ? ["insertion:Bob", "link"] : ["link"])
+			expect(await read(await saved(linked), "word/document.xml")).toMatch(
+				/<w:hyperlink [^>]*>(?:(?!<\/w:hyperlink>).)*footnoteReference/
+			)
+			linked.editor.dispose()
+
+			const split = await inserted(INSERTED, 7, tracking)
+
+			expect(reference(split.editor)).toEqual(tracking ? ["insertion:Bob"] : [])
+			expect((await read(await saved(split), "word/document.xml")).match(/w:author="Ann"/g)).toHaveLength(2)
+			split.editor.dispose()
+		}
+	})
+
+	it("stays in a content control ending at the caret, as text typed there", async () => {
+		const control = `<w:sdt><w:sdtPr><w:id w:val="5"/></w:sdtPr><w:sdtContent>${RUN("ctrl")}</w:sdtContent></w:sdt>`
+		const opened = await inserted(control, 9, false)
+
+		expect(reference(opened.editor)).toEqual(["content_control"])
+		expect(await read(await saved(opened), "word/document.xml")).toMatch(/<w:sdtContent>.*footnoteReference.*<\/w:sdtContent>/)
+		opened.editor.dispose()
 	})
 })

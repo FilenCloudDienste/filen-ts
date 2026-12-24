@@ -22,7 +22,6 @@ import {
 	editSections,
 	evenAndOddHeaders,
 	pageDesignSupported,
-	sectionNode,
 	sectionProps,
 	type DocxHeaderType,
 	type HeaderReferenceEdits,
@@ -313,11 +312,7 @@ function scaleOf(context: DocxEditContext, media: number, width: number): number
 
 // Whether section `state` shows a different first page (w:titlePg), as edited.
 function titlePage(context: DocxEditContext, part: StoryPart, state: SectionState): boolean {
-	if (state.edit?.titlePage !== undefined) return state.edit.titlePage
-
-	const node = sectionNode(part, state.edit?.base ?? state.key)
-
-	return node >= 0 && context.store.section(part.document, node).titlePage === true
+	return sectionProps(context, part, state).titlePage === true
 }
 
 // The EMUs a section's text takes across and down: its page less the margins (and a gutter at a side).

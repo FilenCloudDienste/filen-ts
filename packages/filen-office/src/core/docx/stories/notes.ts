@@ -1,16 +1,17 @@
-import { Fragment, Slice, type Mark, type Node } from "prosemirror-model"
+import { Fragment, type Mark, type Node } from "prosemirror-model"
 import { NodeSelection, TextSelection, type EditorState, type Transaction } from "prosemirror-state"
 import { MAX_NOTE_MARK, type DocxNoteKind } from "../edit/commands/notes"
 import type { DocxEditContext } from "../edit/context"
 import { builtInStyleId } from "../edit/formats"
-import { freshSlice, markCommand, markInternal, writableNew } from "../edit/invariants/index"
+import { markCommand, markInternal } from "../edit/invariants/index"
 import { wantReviewIndex } from "../review/index"
-import { NO_SOURCE, WRAPPER_MARKS, docxSchema } from "../edit/schema"
-import { sourceCopies, type DocxEditorSession } from "../edit/session"
+import { NO_SOURCE, docxSchema } from "../edit/schema"
+import type { DocxEditorSession } from "../edit/session"
 import type { Story } from "../model/index"
 import type { PagedEditor } from "../paged/editor"
-import { cloneNote, copySessions } from "./clone"
-import { revisionStamp } from "../review/track"
+import { cloneNote, copySessions, edited } from "./clone"
+import { byteAtoms, keptNew, placedAtoms, renewedKeeping, type KeepAtom } from "./storyCopy"
+import { revisionStamp, untrackableField } from "../review/track"
 import { hasStyleDefinition } from "../write/styles"
 
 // Footnotes and endnotes: a note is a story of its own (Word's w:footnote / w:endnote) and a reference to it in
@@ -22,7 +23,8 @@ import { hasStyleDefinition } from "../write/styles"
 
 const nodes = docxSchema.nodes
 const marks = docxSchema.marks
-const WRAPPERS: ReadonlySet<unknown> = new Set(WRAPPER_MARKS.map(name => marks[name]))
+// The wrappers a new reference joins (a revision stays its author's, as with text typed there).
+const JOINED: ReadonlySet<unknown> = new Set([marks.content_control, marks.wrapper])
 const MARK_KINDS: Readonly<Record<DocxNoteKind, string>> = { footnote: "FootnoteMark", endnote: "EndnoteMark" }
 
 // A note as the caret finds it: its kind and id, its story, and where its reference is in the body.
@@ -53,113 +55,6 @@ function referenceMarks(context: DocxEditContext, kind: DocxNoteKind): readonly 
 	const style = styleOf(context, `${kind} reference`, "character")
 
 	return style === undefined ? [marks.vert_align.create({ value: "superscript" })] : [marks.char_style.create({ styleId: style })]
-}
-
-// What a copy of a note keeps of an atom freshSlice leaves out of a paste (content kept as its source bytes,
-// what the editor made): the atom to stand where it stood, undefined to leave it out as a paste does (a range
-// marker or comment reference stays with the original; a spelling mark, a rendered break), or null where it
-// cannot be kept (the copy is refused: nothing is dropped).
-type KeepAtom = (atom: Node) => Node | undefined | null
-
-// Atoms a copy leaves out as a paste does.
-const LEFT_WITH_ORIGINAL = new Set([nodes.marker, nodes.comment_ref, nodes.proof_err, nodes.rendered_break])
-// Atoms written from their source bytes (or, made by the editor, from what they carry).
-const BYTE_ATOMS = new Set([nodes.drawing, nodes.run_object, nodes.math, nodes.opaque_inline])
-// Stands for a kept atom while the rest is made new: U+FFFF, which no XML text holds.
-const KEPT = "\uffff"
-
-// `content` (built from part `origin`) made new as freshSlice makes a copy of it for part `target`, each atom it
-// leaves out kept as `keep` says where it stood; undefined where something cannot be kept (a block kept as its
-// bytes, an atom `keep` refuses).
-function renewedKeeping(content: Fragment, context: DocxEditContext, origin: number, target: number, keep: KeepAtom): Fragment | undefined {
-	const kept: Node[] = []
-	let refused = false
-	const stand = (fragment: Fragment): Fragment => {
-		const out: Node[] = []
-
-		fragment.forEach(child => {
-			if (refused) return
-
-			if (child.type === nodes.locked_block || child.type === nodes.note_ref) {
-				refused = true
-
-				return
-			}
-
-			if (child.isInline && (BYTE_ATOMS.has(child.type) || LEFT_WITH_ORIGINAL.has(child.type))) {
-				const atom = LEFT_WITH_ORIGINAL.has(child.type) ? undefined : keep(child)
-
-				if (atom === null) refused = true
-				if (atom === undefined || atom === null) return
-
-				kept.push(atom)
-				out.push(docxSchema.text(KEPT, child.marks))
-
-				return
-			}
-
-			out.push(child.isLeaf || child.isText ? child : child.copy(stand(child.content)))
-		})
-
-		return Fragment.fromArray(out)
-	}
-	const stood = stand(content)
-
-	if (refused) return undefined
-
-	const fresh = freshSlice(new Slice(stood, 0, 0), sourceCopies(context), origin, target).content
-	let next = 0
-	const back = (fragment: Fragment): Fragment => {
-		const out: Node[] = []
-
-		fragment.forEach(child => {
-			if (child.isText) {
-				const text = child.text ?? ""
-				let from = 0
-
-				for (let at = text.indexOf(KEPT); at >= 0; at = text.indexOf(KEPT, from)) {
-					if (at > from) out.push(child.cut(from, at))
-
-					const atom = kept[next++]
-
-					if (atom !== undefined) out.push(atom)
-
-					from = at + 1
-				}
-
-				if (from < text.length) out.push(from === 0 ? child : child.cut(from))
-			} else {
-				out.push(child.isLeaf ? child : child.copy(back(child.content)))
-			}
-		})
-
-		return Fragment.fromArray(out)
-	}
-
-	return back(fresh)
-}
-
-// The atoms of a story document written from bytes (with `source`, those of the source only), in document order.
-function byteAtoms(doc: Node, source: boolean): Node[] {
-	const out: Node[] = []
-
-	doc.descendants(node => {
-		if (BYTE_ATOMS.has(node.type) && (!source || node.attrs["src"] !== NO_SOURCE)) out.push(node)
-
-		return !node.isInline
-	})
-
-	return out
-}
-
-// An atom the editor made that a copy can hold as it is (writableNew): a picture with a drawing id of its own.
-function keptNew(atom: Node, context: DocxEditContext): Node | null {
-	if (atom.attrs["src"] !== NO_SOURCE || !writableNew(atom)) return null
-	if (atom.type !== nodes.drawing) return atom
-
-	const overrides = atom.attrs["overrides"] as Record<string, unknown>
-
-	return atom.type.create({ ...atom.attrs, overrides: { ...overrides, docPr: context.ids.next("docPr") } }, null, atom.marks)
 }
 
 // `node` with character style mark `from` (a reference style) made `to` wherever it stands.
@@ -307,7 +202,6 @@ export class DocxNotes {
 		if (mark !== undefined && !Object.hasOwn(nodes.note_ref.spec.attrs ?? {}, "custom")) return false
 
 		const session = this.body
-		const context = this.context
 		const at = session.state.selection.to
 		const made = this.newNote(kind, mark, undefined)
 
@@ -325,7 +219,7 @@ export class DocxNotes {
 		tr.setSelection(TextSelection.create(tr.doc, at + content.size))
 
 		// A command transaction: tracked changes record the reference as inserted.
-		if (!session.dispatch(markCommand(this.tracked(tr, at, at + content.size, context)))) return false
+		if (!session.dispatch(markCommand(this.tracked(tr, at, at + content.size, session)))) return false
 
 		return this.enter(made.story)
 	}
@@ -494,18 +388,42 @@ export class DocxNotes {
 		return session.dispatch(session.state.tr.setSelection(TextSelection.create(doc, Math.max(1, end))).scrollIntoView())
 	}
 
-	// Insertion marks for `from`..`to` of `tr` while tracking.
-	private tracked(tr: Transaction, from: number, to: number, context: DocxEditContext): Transaction {
+	// Insertion marks for `from`..`to` of `tr` (in `session`) while tracking, but on what is inserted already (a
+	// copied note's own changes) or cannot be in a tracked change.
+	private tracked(tr: Transaction, from: number, to: number, session: DocxEditorSession): Transaction {
+		const context = session.context
 		const stamp = context.review.tracking ? revisionStamp(context.identity) : undefined
 
 		if (stamp === undefined) return tr
 
-		return tr.addMark(from, to, marks.insertion.create({ src: NO_SOURCE, id: context.ids.next("revision"), ...stamp }))
+		const mark = marks.insertion.create({ src: NO_SOURCE, id: context.ids.next("revision"), ...stamp })
+		const inserted: number[] = []
+
+		tr.doc.nodesBetween(from, to, (node, pos) => {
+			if (!node.isInline) return true
+			if (marks.insertion.isInSet(node.marks) !== undefined || untrackableField(node, session)) return false
+
+			// Next to what is marked already, one range.
+			if (inserted.at(-1) === pos) inserted.pop()
+			else inserted.push(Math.max(from, pos))
+
+			inserted.push(Math.min(to, pos + node.nodeSize))
+
+			return false
+		})
+
+		for (let k = 0; k < inserted.length; k += 2) tr.addMark(inserted[k] ?? 0, inserted[k + 1] ?? 0, mark)
+
+		return tr
 	}
 
 	private referenceNode(kind: DocxNoteKind, id: string, custom: boolean, doc: Node, at: number): Node {
 		const $at = doc.resolve(at)
-		const around = [...($at.nodeBefore?.marks ?? $at.nodeAfter?.marks ?? [])].filter(mark => WRAPPERS.has(mark.type))
+		// A link only from within it: $at.marks() leaves it out at its end.
+		const around = [
+			...$at.marks().filter(mark => mark.type === marks.link),
+			...($at.nodeBefore?.marks ?? $at.nodeAfter?.marks ?? []).filter(mark => JOINED.has(mark.type))
+		]
 		let nodeMarks: readonly Mark[] = referenceMarks(this.context, kind)
 
 		for (const mark of around) nodeMarks = mark.addToSet(nodeMarks)
@@ -534,7 +452,7 @@ export class DocxNotes {
 
 		const blocks = made ?? Fragment.from(this.firstParagraph(kind, mark, Fragment.from(docxSchema.text(" "))))
 		const tr = session.state.tr.replaceWith(0, session.state.doc.content.size, blocks)
-		const tracked = this.tracked(tr, 0, tr.doc.content.size, context)
+		const tracked = this.tracked(tr, 0, tr.doc.content.size, session)
 
 		if (!session.dispatch(markInternal(tracked).setMeta("addToHistory", false))) return undefined
 		// What tracking recorded is counted (an internal step passes no transformer).
@@ -546,8 +464,8 @@ export class DocxNotes {
 	// A new note of `kind` holding note story `story` whole (a paste copies it into a note of its kind, a
 	// conversion moves it into one of the other): what it holds as source bytes with what a document needs unique
 	// made new and the parts it owns copied by the save (stories/clone.ts cloneNote), what the editor made in it
-	// (writableNew) kept; outside the undo history and marked inserted while tracking. Undefined where it cannot
-	// be made whole: the caller refuses, nothing is dropped.
+	// (writableNew) and its tracked insertions and deletions kept; outside the undo history and marked inserted while
+	// tracking. Undefined where it cannot be made whole: the caller refuses, nothing is dropped.
 	private noteCopy(kind: DocxNoteKind, story: Story, custom: boolean): { id: string; story: number } | undefined {
 		const context = this.context
 		const editor = this.editor
@@ -572,7 +490,7 @@ export class DocxNotes {
 			const byPlace = template === undefined
 
 			if (byPlace) {
-				if (textboxes.some(candidate => candidate.state.doc !== candidate.story.doc)) return undefined
+				if (textboxes.some(edited)) return undefined
 
 				template = cloneNote(context, part, story.item, id, undefined, [], target)
 			}
@@ -584,43 +502,24 @@ export class DocxNotes {
 			// The note as the editor holds it, each source atom standing for its copy (the copy's own bytes, made
 			// unique), containers carrying what their source had as data (their copy goes into the notes part,
 			// write/parts/notes.ts).
-			const copies = byteAtoms(session.state.doc, false)
+			const copy = session.state.doc
 			const keep: KeepAtom = byPlace
-				? (() => {
-						// The source's atoms as opened stand for theirs; what the editor made is kept as it is.
-						const opened = byteAtoms(live.story.doc, true)
-						const map = new Map(opened.map((atom, k) => [atom.attrs["src"] as number, copies[k]]))
-
-						return atom =>
-							atom.attrs["src"] === NO_SOURCE
-								? keptNew(atom, context)
-								: opened.length !== copies.length
-									? null
-									: (map.get(atom.attrs["src"] as number) ?? null)
-					})()
+				? placedAtoms(live, copy, context)
 				: (() => {
 						// The copy was written from the note as it is: its atoms one for one.
 						const now = byteAtoms(live.state.doc, false)
+						const copies = byteAtoms(copy, false)
 						const map = new Map(now.map((atom, k) => [atom, copies[k]]))
 
 						return atom => (now.length !== copies.length ? null : (map.get(atom) ?? null))
 					})()
 
-			content = renewedKeeping(live.state.doc.content, context, live.story.part.index, into.index, atom => {
-				const copied = keep(atom)
-
-				return copied === null || copied === undefined ? copied : copied.type.create(copied.attrs, null, atom.marks)
-			})
+			content = renewedKeeping(live, context, into.index, keep)
 		} else {
 			const made = editor.addStory(kind)
 
 			session = made
-			content =
-				made === undefined
-					? undefined
-					: renewedKeeping(live.state.doc.content, context, live.story.part.index, made.story.part.index, atom =>
-							atom.attrs["src"] === NO_SOURCE ? keptNew(atom, context) : null
-						)
+			content = made === undefined ? undefined : renewedKeeping(live, context, made.story.part.index, atom => keptNew(atom, context))
 		}
 
 		const madeId = session === undefined ? undefined : context.newStories.get(session.story.story)?.id
@@ -630,9 +529,11 @@ export class DocxNotes {
 		const blocks = kind === from ? content : this.converted(content, kind, from, custom)
 		const tr = session.state.tr.replaceWith(0, session.state.doc.content.size, blocks)
 
-		if (!session.dispatch(markInternal(this.tracked(tr, 0, tr.doc.content.size, context)).setMeta("addToHistory", false)))
+		if (!session.dispatch(markInternal(this.tracked(tr, 0, tr.doc.content.size, session)).setMeta("addToHistory", false)))
 			return undefined
-		if (context.review.tracking) wantReviewIndex(session)
+
+		// So are the tracked changes the copy has of the note's.
+		wantReviewIndex(session)
 
 		return { id: madeId, story: session.story.story.index }
 	}

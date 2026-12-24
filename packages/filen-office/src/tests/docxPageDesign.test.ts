@@ -747,6 +747,38 @@ describe("watermark", () => {
 		editor.dispose()
 	})
 
+	it("covers the first page as rejecting a tracked change to it left the section", async () => {
+		const TITLE = "<w:titlePg/>"
+		const size =
+			'<w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/>'
+
+		for (const [now, before] of [
+			["", TITLE],
+			[TITLE, ""]
+		] as const) {
+			const opened = await pagedEditor(
+				buildDocx({
+					body:
+						p("Body text") +
+						`<w:sectPr>${size}${now}<w:sectPrChange w:id="9" w:author="Ann" w:date="2026-01-01T00:00:00Z"><w:sectPr>${size}${before}</w:sectPr></w:sectPrChange></w:sectPr>`
+				})
+			)
+			const { editor } = opened
+
+			expect(await editor.execute({ type: "review.rejectAll" })).toBe(true)
+			expect(await editor.execute({ type: "page.watermark", watermark: { kind: "text", text: "DRAFT" } })).toBe(true)
+			expect(currentWatermark(editor)).not.toHaveProperty("partial")
+
+			const bytes = await saved(editor, opened)
+			const first = before === TITLE
+
+			expect(part(bytes, "word/document.xml").includes('w:headerReference w:type="first"')).toBe(first)
+			expect(headerParts(bytes)).toHaveLength(first ? 2 : 1)
+			expect(headerParts(bytes).every(header => count(header, /PowerPlusWaterMarkObject/g) === 1)).toBe(true)
+			editor.dispose()
+		}
+	})
+
 	it("puts a picture behind the text, washed out", async () => {
 		const opened = await pagedEditor(buildDocx({ body: p("Body text") + SECTION }))
 		const { editor } = opened
