@@ -69,6 +69,20 @@ export function makeEpub(options: EpubOptions = {}): Uint8Array {
 	return zipSync(files)
 }
 
+// A book of one chapter with its own style sheet.
+export function makeStyledEpub(css: string, body: string): Uint8Array {
+	return zipSync({
+		mimetype: [strToU8("application/epub+zip"), { level: 0 }],
+		"META-INF/container.xml": strToU8(
+			'<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="c.opf" media-type="application/oebps-package+xml"/></rootfiles></container>'
+		),
+		"c.opf": strToU8(
+			'<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="id"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="id">styled</dc:identifier><dc:title>Styled</dc:title></metadata><manifest><item id="c" href="c.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c"/></spine></package>'
+		),
+		"c.xhtml": strToU8(XHTML(body).replace("</head>", `<style>${css}</style></head>`))
+	})
+}
+
 // An incompressible CMYK JPEG of side x side pixels.
 export function cmykJpeg(side: number): Uint8Array {
 	const pixmap = new mupdf.Pixmap(mupdf.ColorSpace.DeviceCMYK, [0, 0, side, side], false)

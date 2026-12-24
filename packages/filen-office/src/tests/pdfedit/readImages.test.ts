@@ -102,6 +102,36 @@ describe("the read role's image files", () => {
 		expect(bitmap.output === "bitmap" ? [bitmap.bitmap.width, bitmap.bitmap.height] : []).toEqual([38, 25])
 	})
 
+	it("draws every row and column of a page whose size in points is not exact", async () => {
+		// [width, height, resolution, the pixel budget]: at 300 dpi these sides come back from points just below the
+		// integer, at the image's own scale or at the one a budget of exactly its pixels gives.
+		for (const [width, height, dpi, maxPixels] of [
+			[242, 216, 300, UNBOUNDED],
+			[466, 568, 300, UNBOUNDED],
+			[781, 799, 300, 781 * 799]
+		] as const) {
+			const client = await open("tiff", makeTiff([[width, height]], dpi))
+			const page = await rgba(client, { page: 0, maxPixels })
+
+			expect(await client.call("imageExtent", { page: 0, generation: 0 })).toEqual({ width, height })
+			expect([page.width, page.height]).toEqual([width, height])
+
+			for (const [x, y] of [
+				[0, height - 1],
+				[width - 1, 0],
+				[width - 1, height - 1]
+			] as const)
+				expect([x, y, ...sampleAt(page, x, y)]).toEqual([
+					x,
+					y,
+					imageSample(0, x, y, 0),
+					imageSample(0, x, y, 1),
+					imageSample(0, x, y, 2),
+					255
+				])
+		}
+	})
+
 	it("assembles a page of several tiles in place", async () => {
 		const client = await open("tiff", makeTiff([[1500, 1100]]))
 		const page = await rgba(client, { page: 0, maxPixels: UNBOUNDED })

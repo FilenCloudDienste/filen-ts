@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import * as mupdf from "mupdf"
 import { PDF_DESKTOP_MEMORY, PDF_MOBILE_MEMORY } from "../../core/pdfedit/budget"
 import { pageImageScale, PDF_PAGE_IMAGE_BYTES_PER_PIXEL } from "../../core/pdfedit/pageImage"
@@ -264,6 +264,57 @@ describe("reduceImages", () => {
 		small.deletePage(1)
 		expect(reduceImages(mupdf, small, "small", Number.MAX_SAFE_INTEGER)).toBe(1)
 		small.destroy()
+	})
+
+	it("keeps an image that does not load, and reduces the others", () => {
+		const broken: readonly (readonly [string, Record<string, unknown>])[] = [
+			["an unknown colour space", { ColorSpace: "NoSuchSpace" }],
+			["an unreadable JPEG 2000 header", { Filter: "JPXDecode" }]
+		]
+
+		for (const [name, extra] of broken) {
+			const doc = new mupdf.PDFDocument()
+			const softMask = rawImage(doc, 1200, 600, { ColorSpace: "DeviceGray" })
+			const bad = rawImage(doc, 1200, 600, { SMask: softMask, ...extra })
+			const good = rawImage(doc, 1200, 600)
+			const page = doc.addPage(
+				[0, 0, 200, 100],
+				0,
+				doc.addObject({ XObject: { Bad: bad, Good: good } }),
+				"q 200 0 0 100 0 0 cm /Bad Do /Good Do Q"
+			)
+
+			doc.insertPage(-1, page)
+
+			const entries = (): string[] => {
+				const out: string[] = []
+
+				xobject(doc, "Bad").forEach((value, key) => out.push(`${key} ${value.toString()}`))
+
+				return out.sort()
+			}
+			const before = entries()
+			const stream = bad.readRawStream().asUint8Array().slice()
+
+			expect([name, reduceImages(mupdf, doc, "small", Number.MAX_SAFE_INTEGER)]).toEqual([name, 1])
+			expect(xobject(doc, "Good").get("Filter").asName()).toBe("DCTDecode")
+			expect(entries()).toEqual(before)
+			expect(Buffer.compare(bad.readRawStream().asUint8Array(), stream)).toBe(0)
+			doc.destroy()
+		}
+	})
+
+	it("passes on a failed read and a broken heap instead of keeping the image", () => {
+		for (const error of ["TRYLATER", "ABORT"]) {
+			const doc = open(makeImagesPdf().bytes)
+
+			// MuPDF throws both as bare strings.
+			vi.spyOn(doc, "loadImage").mockImplementation(() => {
+				throw error as unknown as Error
+			})
+			expect(() => reduceImages(mupdf, doc, "small", Number.MAX_SAFE_INTEGER)).toThrow(error)
+			doc.destroy()
+		}
 	})
 
 	it("keeps images whose decoding would pass the memory budget", () => {

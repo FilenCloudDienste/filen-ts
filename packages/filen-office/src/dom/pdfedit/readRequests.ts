@@ -73,11 +73,20 @@ export function encryptionAlgorithms(xml: string): string[] {
 	return out
 }
 
-// The user style sheet a reflowed book is set with (the publisher's applies under it): text takes the layout's size
-// (A−/A+), whatever fixed px or pt size a publisher wrote, and dark publisher backgrounds or light text never reach
-// the paper-white page.
+// The user style sheet a reflowed book is set with (the publisher's applies under it): body text takes the layout's size
+// (A−/A+), whatever fixed px or pt size a publisher wrote, and every element is black on no background, as the page is
+// paper-white: one without the other leaves light text on white or black text on a dark box. A universal selector loses
+// to a publisher's `body{…!important}`, so the usual elements are also named, which wins the tie; it comes last, as MuPDF
+// takes a selector list's specificity from its first match. An inline style or a more specific !important rule (a class)
+// still wins. A highlight keeps its marker, and a horizontal rule, which may be drawn by its background alone, gets the
+// default sheet's border in place of any the publisher drew it with.
 export const READ_USER_CSS =
-	"body,p,div,span,li,td,th,dd,dt,blockquote,a,em,strong,i,b{font-size:1em!important;color:#000!important;background:transparent!important}"
+	"html,body,section,article,aside,header,footer,nav,main,div,figure,figcaption,blockquote,center,address,hr,h1,h2,h3,h4,h5,h6,p,pre," +
+	"ul,ol,li,dl,dt,dd,table,caption,thead,tbody,tfoot,tr,td,th,span,a,em,strong,i,b,u,s,small,big,sub,sup,cite,q,code,kbd,samp,tt," +
+	"font,*{color:#000!important;background:transparent!important}" +
+	"mark{color:#000!important;background:#ff0!important}" +
+	"hr{border:0!important;border-bottom:1px solid #000!important}" +
+	"body,p,div,span,li,td,th,dd,dt,blockquote,a,em,strong,i,b{font-size:1em!important}"
 
 // Layout bounds: points, and the font size.
 const LAYOUT_MIN = 72
@@ -86,6 +95,9 @@ const EM_MIN = 4
 const EM_MAX = 144
 
 type OutlineItem = NonNullable<ReturnType<Mupdf.Document["loadOutline"]>>[number]
+
+// Page bounds are single-precision points: a side in pixels computed from them may land this far below its integer.
+const PIXEL_TOLERANCE = 1e-2
 
 // The longest text locate searches for.
 const LOCATE_MAX_CHARS = 512
@@ -430,8 +442,8 @@ async function renderWholePage(
 			? Number.POSITIVE_INFINITY
 			: Math.max(largest.width / pageWidth, largest.height / pageHeight)
 	const scale = Math.min(fit, own)
-	const width = Math.max(1, Math.floor(pageWidth * scale))
-	const height = Math.max(1, Math.floor(pageHeight * scale))
+	const width = Math.max(1, Math.floor(pageWidth * scale + PIXEL_TOLERANCE))
+	const height = Math.max(1, Math.floor(pageHeight * scale + PIXEL_TOLERANCE))
 	const rgba = new Uint8ClampedArray(width * height * 4)
 
 	for (let y = 0; y < height; y += PDF_TILE_DESKTOP) {

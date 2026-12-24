@@ -1,5 +1,6 @@
 import type { PDFDocument, PDFObject } from "mupdf"
 import { PDF_REDUCE_SETTINGS, reducedImageSize, type PdfReduceLevel } from "../../../core/pdfedit/reduce"
+import { isFatalEngineError } from "../context"
 import type { MupdfModule } from "../protocol"
 import { at, deref, isTrue, MAX_DEPTH, MAX_NODES, nameOf, numbers, pageAnnots, ref } from "./objects"
 
@@ -9,9 +10,9 @@ import { at, deref, isTrue, MAX_DEPTH, MAX_NODES, nameOf, numbers, pageAnnots, r
 // than its stream. Left as they are: image masks, images with a colour-key /Mask, alpha inside JPEG 2000, 1-bit and
 // fax/JBIG2 images (bilevel scans, already compact), colour spaces other than grey and RGB (CMYK, separations,
 // indexed: a conversion would change their colours), images larger than `maxSourcePixels` (their decoding would
-// pass the memory budget), and images whose soft mask has /Matte (ISO 32000 §11.6.5.3: the mask must keep its image's
-// size, and the image's colours are premultiplied with the matte). Any other soft mask stays as it is: its size need
-// not match its image's.
+// pass the memory budget), images whose soft mask has /Matte (ISO 32000 §11.6.5.3: the mask must keep its image's
+// size, and the image's colours are premultiplied with the matte), and images MuPDF fails to load (the page is drawn
+// without them). Any other soft mask stays as it is: its size need not match its image's.
 
 export const PDF_REDUCE_WRITE_OPTIONS = "garbage=deduplicate,compress,compress-images,compress-fonts,objstms"
 
@@ -172,7 +173,16 @@ export function reduceImages(
 
 		if (size === null) continue
 
-		const jpeg = redrawn(mupdf, document, image, dict, size.width, size.height, quality)
+		let jpeg: ReturnType<typeof redrawn>
+
+		try {
+			jpeg = redrawn(mupdf, document, image, dict, size.width, size.height, quality)
+		} catch (error) {
+			if (error === "TRYLATER" || isFatalEngineError(error)) throw error
+
+			continue
+		}
+
 		const stored = positive(at(dict, "Length"))
 
 		if (jpeg === null || (stored !== null && jpeg.bytes.length >= stored)) continue

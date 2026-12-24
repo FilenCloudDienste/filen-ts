@@ -4,10 +4,10 @@ import { PdfEngineError, type PdfEngineClient } from "../../dom/pdfedit/client"
 import { MUPDF_FORMATS, type MupdfFormat } from "../../dom/pdfedit/formats"
 import type { PdfEngineArgs, PdfEngineOp, PdfOpenResult, PdfRenderArgs } from "../../dom/pdfedit/protocol"
 import { PDF_ENGINE_REQUESTS } from "../../dom/pdfedit/requests"
-import { ENCRYPTION_XML_MAX_BYTES, encryptionAlgorithms, READ_REQUESTS } from "../../dom/pdfedit/readRequests"
+import { ENCRYPTION_XML_MAX_BYTES, encryptionAlgorithms, READ_REQUESTS, READ_USER_CSS } from "../../dom/pdfedit/readRequests"
 import { localEngine, stopLocalEngines } from "./localEngine"
 import { startEngine, stopEngines } from "./harness"
-import { EPUB_CHAPTERS, makeEpub, makeFb2, makeMobi } from "./readFixtures"
+import { EPUB_CHAPTERS, makeEpub, makeFb2, makeMobi, makeStyledEpub } from "./readFixtures"
 import { makePdf } from "./fixtures"
 import { budget } from "../timing"
 import { strToU8, unzipSync, zipSync } from "fflate"
@@ -42,6 +42,48 @@ async function openBytes(
 
 function tile(page: number, generation: number, scale = 1): PdfRenderArgs {
 	return { page, scale, rotation: 0, tile: [0, 0, 256, 256], priority: "visible", generation }
+}
+
+// What the first page of a one-chapter book with the style sheet `css` paints under the user sheet: its glyphs' colours
+// and sizes, and the filled boxes and borders ("colour @ bounds").
+function paint(
+	css: string,
+	body: string,
+	sheet = READ_USER_CSS
+): { readonly textColors: readonly string[]; readonly textSizes: readonly number[]; readonly fills: readonly string[] } {
+	const document = mupdf.Document.openDocument(makeStyledEpub(css, body), MUPDF_FORMATS.epub.magic)
+	const textColors: string[] = []
+	const textSizes: number[] = []
+	const fills: string[] = []
+	const device = new mupdf.Device({
+		fillText: (text, _ctm, _colorspace, color) => {
+			textColors.push(color.join())
+			text.walk({
+				showGlyph: (_font, trm) => {
+					textSizes.push(Math.abs(trm[3]))
+				}
+			})
+		},
+		fillPath: (path, _evenOdd, ctm, _colorspace, color) => {
+			const stroke = new mupdf.StrokeState({ lineCap: "Butt", lineJoin: "Miter", lineWidth: 0, miterLimit: 10 })
+
+			fills.push(`${color.join()} @ ${path.getBounds(stroke, ctm).join()}`)
+			stroke.destroy()
+		}
+	})
+
+	document.style(true, sheet)
+	document.layout(LAYOUT.width, LAYOUT.height, LAYOUT.em)
+
+	const page = document.loadPage(0)
+
+	page.run(device, mupdf.Matrix.identity)
+	device.close()
+	device.destroy()
+	page.destroy()
+	document.destroy()
+
+	return { textColors, textSizes, fills }
 }
 
 describe("the read role", () => {
@@ -351,6 +393,73 @@ describe("the read role", () => {
 		const large = await client.call("layout", { ...LAYOUT, em: 18, generation: 1 })
 
 		expect(large.pageCount).toBeGreaterThan(small * 1.5)
+	})
+
+	it("sets every element black on no background, whatever a publisher's style sheet colours", () => {
+		const cases: readonly (readonly [string, string, string])[] = [
+			["heading in a banner", "div.head{background:#222} h1{color:#fff}", '<div class="head"><h1>Title</h1></div><p>Text</p>'],
+			["heading by class", ".b{background:#365f91} .t{color:#fff}", '<div class="b"><h2 class="t">Title</h2></div>'],
+			["section", "section{background:#000;color:#fff}", "<section><p>Text</p></section>"],
+			["page", "html{background:#000} body{color:#fff} h1{color:#fff}", "<h1>Title</h1><p>Text</p>"],
+			["code", "pre{background:#222;color:#eee} code{color:#eee}", "<pre>Text</pre><p><code>Text</code></p>"],
+			["table", "table{background:#111} tr{background:#222} th{color:#fff}", "<table><tr><th>Title</th><td>Text</td></tr></table>"],
+			// An element's own !important rule.
+			["important page", "body{background:#000!important;color:#fff!important}", "<h1>Title</h1><p>Text</p>"],
+			["important root", "html{background:#000!important;color:#fff!important}", "<h1>Title</h1><p>Text</p>"],
+			[
+				"important box",
+				"blockquote,div{background:#333!important;color:#fff!important}",
+				"<blockquote><p>Text</p></blockquote><div>Text</div>"
+			],
+			["important text", "p,a,h1{color:#fff!important}", '<h1>Title</h1><p>Text <a href="#x">Link</a></p>'],
+			["important section", "section{background:#000!important}", "<section><p>Text</p></section>"],
+			["important table", "td{background:#000!important} tr{background:#222!important}", "<table><tr><td>Text</td></tr></table>"],
+			["important code", "pre,code{background:#222!important;color:#eee!important}", "<pre>Text</pre><p><code>Text</code></p>"]
+		]
+
+		for (const [name, css, body] of cases) {
+			const { textColors, fills } = paint(css, body)
+
+			expect([name, [...new Set(textColors)], fills]).toEqual([name, ["0,0,0"], []])
+		}
+	})
+
+	it("keeps a highlight's marker, readable whatever the publisher made of it", () => {
+		const body = "<p>Text <mark>marked</mark></p>"
+		const marker = paint("", body, "").fills
+
+		expect(marker).toEqual([expect.stringMatching(/^1,1,0 @ /)])
+
+		for (const css of ["", "mark{background:#222;color:#fff}", "mark,p{background:#222!important;color:#fff!important}"]) {
+			const { textColors, fills } = paint(css, body)
+
+			expect([css, [...new Set(textColors)], fills]).toEqual([css, ["0,0,0"], marker])
+		}
+	})
+
+	it("keeps a heading's size", () => {
+		expect(paint("h1{color:#fff}", "<h1>Title</h1>").textSizes).toEqual(paint("", "<h1>Title</h1>", "").textSizes)
+	})
+
+	it("draws every horizontal rule as a line, the default one unchanged", () => {
+		const rule = "<p>a</p><hr/><p>b</p>"
+		const line = [expect.stringMatching(/^0,0,0 @ /)]
+
+		expect(paint("", rule).fills).toEqual(line)
+		expect(paint("", rule).fills).toEqual(paint("", rule, "").fills)
+		// Drawn by its background, on this page or a dark one.
+		expect(paint("hr{border:0;height:3px;background:#000}", rule).fills).toEqual(line)
+		expect(paint("body{background:#000} hr{border:0;height:1px;background:#fff}", rule).fills).toEqual(line)
+
+		// Drawn by the publisher's own borders: one line, not another beside them.
+		for (const css of [
+			"hr{display:block;height:1px;border:0;border-top:1px solid #ccc;margin:1em 0}",
+			"hr{border:none;border-top:3px double #000}",
+			"hr{border:1px solid #888}",
+			"hr{border-style:solid;border-width:2px 0 4px;border-color:#888}",
+			"hr{border:0!important;height:3px;background:#888!important}"
+		])
+			expect([css, paint(css, rule).fills]).toEqual([css, line])
 	})
 
 	it("keeps the format table's answers and MuPDF's void isReflowable", () => {
