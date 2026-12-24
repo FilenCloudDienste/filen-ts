@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import { beforeEach, describe, expect, it, vi } from "vitest"
+import { exifBlock, field, jpegWithExif, pngWithExif } from "@/tests/support/exifBytes"
 
 // A stamp from a picture our own decoders read is scaled to the stamp's size in the worker: the page gets that bitmap,
 // never the full-resolution RGBA.
@@ -75,6 +76,65 @@ describe("prepareStampImage", () => {
 
 			expect(createImageBitmap.mock.calls[0]?.[1]).toBeUndefined()
 			expect(image).toMatchObject({ width: 640, height: 480 })
+		} finally {
+			vi.unstubAllGlobals()
+		}
+	})
+
+	// The browser's decode: the size it reports has the orientation applied.
+	function stubNative(width: number, height: number) {
+		const close = vi.fn()
+		const types: (string | undefined)[] = []
+
+		vi.stubGlobal(
+			"createImageBitmap",
+			vi.fn(() => Promise.resolve({ width, height, close }))
+		)
+		HTMLCanvasElement.prototype.toBlob = function (callback: BlobCallback, type?: string) {
+			types.push(type)
+			callback(new Blob([new Uint8Array([1, 2, 3])]))
+		}
+
+		return { close, types }
+	}
+
+	const oriented = (orientation: number) => exifBlock(false, { ifd0: [field.short(false, 0x0112, orientation)] })
+
+	it.each([2, 3, 4, 5, 6, 7, 8])("draws a small picture with orientation %i upright, a JPEG back into a JPEG", async orientation => {
+		const size = orientation >= 5 ? { width: 600, height: 800 } : { width: 800, height: 600 }
+		const { close, types } = stubNative(size.width, size.height)
+
+		try {
+			for (const [bytes, name] of [
+				[jpegWithExif(oriented(orientation)), "photo.jpg"],
+				[pngWithExif(oriented(orientation)), "photo.png"]
+			] as const) {
+				expect(await prepareStampImage(bytes, name)).toEqual({ bytes: new Uint8Array([1, 2, 3]), ...size })
+			}
+
+			expect(types).toEqual(["image/jpeg", "image/png"])
+			expect(close).toHaveBeenCalledTimes(2)
+		} finally {
+			vi.unstubAllGlobals()
+		}
+	})
+
+	it("passes a small picture stored upright through as it is", async () => {
+		const { types } = stubNative(800, 600)
+
+		try {
+			for (const [bytes, name] of [
+				[jpegWithExif(oriented(1)), "photo.jpg"],
+				[jpegWithExif(exifBlock(true, {})), "photo.jpg"],
+				[pngWithExif(oriented(1)), "photo.png"]
+			] as const) {
+				const image = await prepareStampImage(bytes, name)
+
+				expect(image.bytes).toBe(bytes)
+				expect(image).toMatchObject({ width: 800, height: 600 })
+			}
+
+			expect(types).toEqual([])
 		} finally {
 			vi.unstubAllGlobals()
 		}

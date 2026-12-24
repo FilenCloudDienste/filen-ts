@@ -1,5 +1,6 @@
 import type { Image, PDFDocument, PDFObject } from "mupdf"
 import { deleteOrder, isIdentityOrder, isPermutation, selectionPages } from "../../../core/pdfedit/pageOrder"
+import { imageOrientation, orientationMatrix } from "../../../core/pdfwrite/images"
 import type { MupdfModule } from "../protocol"
 import { copyPages } from "./copy"
 import { at, catalog, deref, ensureArray, items, MAX_DEPTH, nameOf, numOf, pageAnnots, ref, shallowCopy } from "./objects"
@@ -351,7 +352,8 @@ export function insertedImageBytes(mupdf: MupdfModule, bytes: Uint8Array): numbe
 }
 
 // Inserts an image (bytes MuPDF can decode: JPEG, PNG, GIF, BMP, TIFF, JPEG 2000, JBIG2, PNM) as a new page before page
-// `at`: the page is sized like its neighbour, turned to the image's orientation, the image fitted and centred.
+// `at`: the page is sized like its neighbour, turned to the image's orientation, the image fitted and centred. MuPDF and
+// PDF readers draw the pixels as stored, so the page's matrix turns a photo upright and its file goes in as it is.
 export function insertImagePage(mupdf: MupdfModule, doc: PDFDocument, bytes: Uint8Array, at_: number): PageOpResult {
 	const pages = doc.countPages()
 	const start = Math.max(0, Math.min(pages, Math.trunc(at_)))
@@ -364,8 +366,10 @@ export function insertImagePage(mupdf: MupdfModule, doc: PDFDocument, bytes: Uin
 	}
 
 	try {
-		const imageWidth = image.getWidth()
-		const imageHeight = image.getHeight()
+		const orientation = imageOrientation(bytes)
+		const turned = orientation >= 5
+		const imageWidth = turned ? image.getHeight() : image.getWidth()
+		const imageHeight = turned ? image.getWidth() : image.getHeight()
 
 		if (imageWidth <= 0 || imageHeight <= 0) throw new PageOpError("badImage")
 
@@ -384,7 +388,17 @@ export function insertImagePage(mupdf: MupdfModule, doc: PDFDocument, bytes: Uin
 		xobjects.put("Im1", doc.addImage(image))
 		resources.put("XObject", xobjects)
 
-		const content = `q ${drawWidth.toFixed(4)} 0 0 ${drawHeight.toFixed(4)} ${x.toFixed(4)} ${y.toFixed(4)} cm /Im1 Do Q`
+		// The matrix is y-down; the page and the image's own space are y-up.
+		const [a, b, c, d, e, f] = orientationMatrix(orientation)
+		const matrix = [
+			drawWidth * a,
+			-drawHeight * b,
+			-drawWidth * c,
+			drawHeight * d,
+			x + drawWidth * (c + e),
+			y + drawHeight * (1 - d - f)
+		]
+		const content = `q ${matrix.map(value => value.toFixed(4)).join(" ")} cm /Im1 Do Q`
 
 		doc.insertPage(start, doc.addPage([0, 0, width, height], 0, resources, content))
 	} finally {

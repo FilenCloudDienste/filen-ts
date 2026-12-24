@@ -1,3 +1,4 @@
+import { crc32 } from "node:zlib"
 import { describe, expect, it } from "vitest"
 import * as mupdf from "mupdf"
 import {
@@ -306,6 +307,72 @@ describe("duplicate", () => {
 	})
 })
 
+const QUADRANTS: Readonly<Record<string, readonly number[]>> = {
+	red: [255, 0, 0],
+	green: [0, 255, 0],
+	blue: [0, 0, 255],
+	white: [255, 255, 255]
+}
+
+// 400 × 200 as stored: red, green over blue, white.
+function quadrantPixmap(): mupdf.Pixmap {
+	const pixmap = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, 400, 200], false)
+	const pixels = pixmap.getPixels()
+	const stored = ["red", "green", "blue", "white"]
+
+	for (let y = 0; y < 200; y++) {
+		for (let x = 0; x < 400; x++) {
+			pixels.set(QUADRANTS[stored[(y < 100 ? 0 : 2) + (x < 200 ? 0 : 1)] ?? ""] ?? [], y * pixmap.getStride() + x * 3)
+		}
+	}
+
+	return pixmap
+}
+
+// A big-endian TIFF header with one IFD entry, Orientation (0x0112).
+function orientationTiff(orientation: number): number[] {
+	return [0x4d, 0x4d, 0, 0x2a, 0, 0, 0, 8, 0, 1, 0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, orientation, 0, 0, 0, 0, 0, 0]
+}
+
+// The picture as a JPEG with an EXIF APP1 segment after SOI.
+function turnedJpeg(orientation: number): Uint8Array {
+	const file = quadrantPixmap().asJPEG(95, false)
+	const payload = [0x45, 0x78, 0x69, 0x66, 0, 0, ...orientationTiff(orientation)]
+
+	return Uint8Array.from([0xff, 0xd8, 0xff, 0xe1, 0, payload.length + 2, ...payload, ...file.subarray(2)])
+}
+
+// The picture as a PNG with an eXIf chunk after IHDR.
+function turnedPng(orientation: number): Uint8Array {
+	const file = quadrantPixmap().asPNG()
+	const body = Uint8Array.from([0x65, 0x58, 0x49, 0x66, ...orientationTiff(orientation)])
+	const chunk = Buffer.alloc(body.length + 8)
+
+	chunk.writeUInt32BE(body.length - 4, 0)
+	chunk.set(body, 4)
+	chunk.writeUInt32BE(crc32(body), body.length + 4)
+
+	return Uint8Array.from([...file.subarray(0, 33), ...chunk, ...file.subarray(33)])
+}
+
+// The colours in the middle of each quadrant of a width × height picture centred on the page.
+function quadrants(page: mupdf.PDFPage, width: number, height: number): string {
+	const pixmap = page.toPixmap(mupdf.Matrix.identity, mupdf.ColorSpace.DeviceRGB, false)
+	const pixels = pixmap.getPixels()
+	const at = (dx: number, dy: number): string => {
+		const x = Math.round(pixmap.getWidth() / 2 + dx * width)
+		const y = Math.round(pixmap.getHeight() / 2 + dy * height)
+		const offset = y * pixmap.getStride() + x * 3
+		const near = Object.entries(QUADRANTS).find(([, rgb]) =>
+			rgb.every((value, index) => Math.abs(value - (pixels[offset + index] ?? 0)) < 16)
+		)
+
+		return near?.[0] ?? "none"
+	}
+
+	return [at(-0.25, -0.25), at(0.25, -0.25), at(-0.25, 0.25), at(0.25, 0.25)].join(" ")
+}
+
 describe("insert", () => {
 	it("inserts blank pages sized like the page before them", () => {
 		const doc = open(makeOrganisedPdf())
@@ -332,6 +399,34 @@ describe("insert", () => {
 		expect(width).toBe(842)
 		expect(height).toBe(595)
 		expect(() => insertImagePage(mupdf, doc, new Uint8Array([1, 2, 3]), 0)).toThrow(PageOpError)
+	})
+
+	// The quadrants' colours, read left to right and top to bottom, of a 400 × 200 picture stored red, green / blue, white.
+	it.each([
+		[1, "red green blue white"],
+		[2, "green red white blue"],
+		[3, "white blue green red"],
+		[4, "blue white red green"],
+		[5, "red blue green white"],
+		[6, "blue red white green"],
+		[7, "white green blue red"],
+		[8, "green white red blue"]
+	])("draws a photo with EXIF orientation %i upright, its file as it is", (orientation, upright) => {
+		for (const file of [turnedJpeg(orientation), turnedPng(orientation)]) {
+			const doc = open(makeOrganisedPdf())
+
+			op(doc, "Insert image", () => insertImagePage(mupdf, doc, file, 1))
+
+			const page = doc.loadPage(1)
+			const portrait = orientation >= 5
+
+			expect(page.getBounds()).toEqual(portrait ? [0, 0, 595, 842] : [0, 0, 842, 595])
+			expect(quadrants(page, portrait ? 421 : 842, portrait ? 842 : 421)).toBe(upright)
+
+			const image = page.getObject().get("Resources").get("XObject").get("Im1")
+
+			if (file[0] === 0xff) expect(image.readRawStream().asUint8Array()).toEqual(file)
+		}
 	})
 
 	it("inserts pages of another document without its scripts, keeping links between inserted pages", async () => {

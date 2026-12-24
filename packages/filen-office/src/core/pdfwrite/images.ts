@@ -216,15 +216,49 @@ export interface JpegInfo {
 	readonly icc: readonly (readonly [number, number, number, number])[]
 }
 
+// A header walk that asks for byte ranges ([offset, length]) and is resumed with each, so one walk reads a windowed
+// source as well as bytes in memory.
+type HeaderWalk<T> = Generator<readonly [number, number], T | undefined, Uint8Array>
+
+async function walkSource<T>(source: ByteSource, walk: HeaderWalk<T>): Promise<T | undefined> {
+	let step = walk.next()
+
+	while (step.done !== true) step = walk.next(await source.read(step.value[0], step.value[1]))
+
+	return step.value
+}
+
+function walkBytes<T>(bytes: Uint8Array, walk: HeaderWalk<T>): T | undefined {
+	let step = walk.next()
+
+	while (step.done !== true) step = walk.next(bytes.subarray(step.value[0], step.value[0] + step.value[1]))
+
+	return step.value
+}
+
+export function readJpeg(source: ByteSource): Promise<JpegInfo | undefined> {
+	return walkSource(source, walkJpeg(source.size))
+}
+
+// The orientation (1-8) a JPEG's EXIF or a PNG's eXIf chunk gives the picture; 1 for every other file.
+export function imageOrientation(bytes: Uint8Array): number {
+	const format = sniffFormat(bytes)
+
+	if (format === "jpeg") return walkBytes(bytes, walkJpeg(bytes.length))?.orientation ?? 1
+	if (format === "png") return walkBytes(bytes, walkPng(bytes.length))?.orientation ?? 1
+
+	return 1
+}
+
 // Walks the segments up to the frame header (ITU T.81 §B.1.1.3).
-export async function readJpeg(source: ByteSource): Promise<JpegInfo | undefined> {
+function* walkJpeg(size: number): HeaderWalk<JpegInfo> {
 	let at = 2
 	let adobe = false
 	let orientation = 1
 	const icc: [number, number, number, number][] = []
 
-	while (at + 4 <= source.size) {
-		const head = await source.read(at, 4)
+	while (at + 4 <= size) {
+		const head = yield [at, 4]
 
 		if (head[0] !== 0xff) return undefined
 
@@ -247,7 +281,7 @@ export async function readJpeg(source: ByteSource): Promise<JpegInfo | undefined
 		const isFrame = marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc
 
 		if (isFrame) {
-			const frame = await source.read(at + 4, 6)
+			const frame = yield [at + 4, 6]
 			const precision = frame[0] ?? 0
 			const height = u16(frame, 1)
 			const width = u16(frame, 3)
@@ -267,15 +301,15 @@ export async function readJpeg(source: ByteSource): Promise<JpegInfo | undefined
 		}
 
 		if (marker === 0xee && length >= 14) {
-			const segment = await source.read(at + 4, 5)
+			const segment = yield [at + 4, 5]
 
 			adobe = segment[0] === 0x41 && segment[1] === 0x64 && segment[2] === 0x6f && segment[3] === 0x62 && segment[4] === 0x65
 		} else if (marker === 0xe1 && length >= 16) {
-			const segment = await source.read(at + 4, Math.min(length - 2, 4096))
+			const segment = yield [at + 4, Math.min(length - 2, 4096)]
 
 			if (u32(segment, 0) === 0x45786966 && u16(segment, 4) === 0) orientation = exifOrientation(segment, 6)
 		} else if (marker === 0xe2 && length > 16) {
-			const segment = await source.read(at + 4, 14)
+			const segment = yield [at + 4, 14]
 
 			if (ICC_SEGMENT.every((byte, index) => segment[index] === byte)) {
 				icc.push([at + 18, at + 2 + length, segment[12] ?? 0, segment[13] ?? 0])
@@ -336,8 +370,12 @@ export interface PngInfo {
 	readonly chromaticities: readonly number[] | undefined
 }
 
+export function readPng(source: ByteSource): Promise<PngInfo | undefined> {
+	return walkSource(source, walkPng(source.size))
+}
+
 // Walks the chunks (PNG §5.3): only headers are read, plus PLTE, tRNS, eXIf and the colour chunks (§11.3.2).
-export async function readPng(source: ByteSource): Promise<PngInfo | undefined> {
+function* walkPng(size: number): HeaderWalk<PngInfo> {
 	let at = 8
 	let header: Uint8Array | undefined
 	let palette: Uint8Array | undefined
@@ -349,35 +387,35 @@ export async function readPng(source: ByteSource): Promise<PngInfo | undefined> 
 	let chromaticities: number[] | undefined
 	const data: [number, number][] = []
 
-	while (at + 8 <= source.size) {
-		const head = await source.read(at, 8)
+	while (at + 8 <= size) {
+		const head = yield [at, 8]
 		const length = u32(head, 0)
 		const type = u32(head, 4)
 		const start = at + 8
 		const end = start + length
 
-		if (end + 4 > source.size) return undefined
+		if (end + 4 > size) return undefined
 
-		if (type === 0x49484452) header = (await source.read(start, 13)).slice()
-		else if (type === 0x504c5445) palette = (await source.read(start, Math.min(length, 768))).slice()
-		else if (type === 0x74524e53) transparency = (await source.read(start, Math.min(length, 256))).slice()
+		if (type === 0x49484452) header = (yield [start, 13]).slice()
+		else if (type === 0x504c5445) palette = (yield [start, Math.min(length, 768)]).slice()
+		else if (type === 0x74524e53) transparency = (yield [start, Math.min(length, 256)]).slice()
 		else if (type === 0x49444154) data.push([start, end])
 		else if (type === 0x65584966 && length >= 8) {
 			// A TIFF header straight away (PNG 3rd edition §11.3.4.1).
-			const exif = await source.read(start, Math.min(length, 4096))
+			const exif = yield [start, Math.min(length, 4096)]
 			const marker = u32(exif, 0)
 
 			if (marker === 0x49492a00 || marker === 0x4d4d002a) orientation = exifOrientation(exif, 0)
 		} else if (type === 0x69434350 && length > 3) {
 			// Profile name (1-79 bytes), a null, compression method 0, the zlib stream.
-			const head = await source.read(start, Math.min(length, 81))
+			const head = yield [start, Math.min(length, 81)]
 			const nul = head.indexOf(0)
 
 			if (nul >= 1 && head[nul + 1] === 0 && nul + 2 < length) iccp = [start + nul + 2, end]
 		} else if (type === 0x73524742) srgb = true
-		else if (type === 0x67414d41 && length === 4) gamma = u32(await source.read(start, 4), 0)
+		else if (type === 0x67414d41 && length === 4) gamma = u32(yield [start, 4], 0)
 		else if (type === 0x6348524d && length === 32) {
-			const values = await source.read(start, 32)
+			const values = yield [start, 32]
 
 			chromaticities = Array.from({ length: 8 }, (_, index) => u32(values, index * 4))
 		} else if (type === 0x49454e44) break

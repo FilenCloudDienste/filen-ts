@@ -2,6 +2,7 @@ import { PDF_STAMP_MAX_BYTES } from "@filen/office/dom/pdfedit"
 import type { DriveItem } from "@/features/drive/lib/item"
 import { extensionOf, itemTypeExtension } from "@/features/drive/lib/preview.logic"
 import { IMAGE_FORMATS, type ImageDecode, type ImageFormat } from "@/features/preview/lib/imageFormat"
+import { sniffImage } from "@/features/preview/lib/imageSniff/sniffImage"
 import { decodeRasterRgba, displayRaster, RASTER_BYTES_PER_PIXEL } from "@/features/preview/lib/rasterDecode"
 import { deviceProfile } from "@/lib/deviceProfile"
 import { workerDecodePixels } from "@/lib/pixelBudget"
@@ -10,10 +11,11 @@ import { mupdfImagePixels, openMupdfReader } from "@/lib/mupdf/reader"
 import { readerPageSource } from "@/features/preview/lib/imagePageSource"
 
 // A picture for an image stamp, as the editor takes it: PNG or JPEG bytes no wider or taller than STAMP_MAX_SIDE and
-// within the engine's size limit. A PNG or JPEG that already fits goes in as it is; HEIC, QOI and JPEG XL are decoded
-// off the main thread (the raster decode pool, whatever the browser decodes itself), a TIFF's first page or a Photoshop
-// composite is drawn by the MuPDF engine, and every other picture the browser decodes; those are drawn into a PNG,
-// scaled down to fit.
+// within the engine's size limit. A PNG or JPEG that already fits goes in as it is, unless it is stored turned: PDF
+// readers ignore the orientation the browser applies, so that one is drawn upright into its own format. HEIC, QOI and
+// JPEG XL are decoded off the main thread (the raster decode pool, whatever the browser decodes itself), a TIFF's first
+// page or a Photoshop composite is drawn by the MuPDF engine, and every other picture the browser decodes; those are
+// drawn into a PNG, scaled down to fit.
 
 export const STAMP_MAX_SIDE = 2048
 
@@ -47,26 +49,27 @@ export interface PdfStampImage {
 	readonly height: number
 }
 
-function kind(bytes: Uint8Array): "png" | "jpeg" | null {
-	if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return "png"
-	if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "jpeg"
+type StampEncoding = "image/png" | "image/jpeg"
 
-	return null
-}
+const JPEG_QUALITY = 0.92
 
-function canvasPng(canvas: HTMLCanvasElement): Promise<Uint8Array> {
+function encoded(canvas: HTMLCanvasElement, type: StampEncoding): Promise<Uint8Array> {
 	return new Promise((resolve, reject) => {
-		canvas.toBlob(blob => {
-			if (blob === null) reject(new Error("the picture could not be encoded"))
-			else
-				blob.arrayBuffer().then(buffer => {
-					resolve(new Uint8Array(buffer))
-				}, reject)
-		}, "image/png")
+		canvas.toBlob(
+			blob => {
+				if (blob === null) reject(new Error("the picture could not be encoded"))
+				else
+					blob.arrayBuffer().then(buffer => {
+						resolve(new Uint8Array(buffer))
+					}, reject)
+			},
+			type,
+			JPEG_QUALITY
+		)
 	})
 }
 
-async function drawn(source: CanvasImageSource, width: number, height: number): Promise<PdfStampImage> {
+async function drawn(source: CanvasImageSource, width: number, height: number, type: StampEncoding = "image/png"): Promise<PdfStampImage> {
 	const scale = Math.min(1, STAMP_MAX_SIDE / Math.max(width, height))
 	const canvas = document.createElement("canvas")
 
@@ -74,7 +77,7 @@ async function drawn(source: CanvasImageSource, width: number, height: number): 
 	canvas.height = Math.max(1, Math.round(height * scale))
 	canvas.getContext("2d")?.drawImage(source, 0, 0, canvas.width, canvas.height)
 
-	const bytes = await canvasPng(canvas)
+	const bytes = await encoded(canvas, type)
 
 	// The canvas's pixels go now rather than with the next collection.
 	canvas.width = 0
@@ -164,8 +167,18 @@ async function prepared(bytes: Uint8Array, name: string): Promise<PdfStampImage>
 	const bitmap = await createImageBitmap(new Blob([bytes.slice()]))
 
 	try {
-		if (kind(bytes) !== null && Math.max(bitmap.width, bitmap.height) <= STAMP_MAX_SIDE && bytes.byteLength <= PDF_STAMP_MAX_BYTES)
-			return { bytes, width: bitmap.width, height: bitmap.height }
+		const source = sniffImage(bytes, bytes.byteLength)
+
+		if (
+			(source?.mime === "image/png" || source?.mime === "image/jpeg") &&
+			Math.max(bitmap.width, bitmap.height) <= STAMP_MAX_SIDE &&
+			bytes.byteLength <= PDF_STAMP_MAX_BYTES
+		) {
+			if (source.orientation === 1) return { bytes, width: bitmap.width, height: bitmap.height }
+
+			// The document holds a PNG as its decoded samples until it is saved in full, a JPEG as its file.
+			return await drawn(bitmap, bitmap.width, bitmap.height, source.mime)
+		}
 
 		return await drawn(bitmap, bitmap.width, bitmap.height)
 	} finally {
