@@ -1,4 +1,4 @@
-import type { CSSProperties, ReactNode, RefObject } from "react"
+import type { CSSProperties, ReactNode, Ref } from "react"
 import { useTranslation } from "react-i18next"
 import { usePreviewDownloadOfflineBlocked } from "@/features/preview/lib/accessMode"
 import {
@@ -238,7 +238,7 @@ export interface PdfCommandBarProps {
 	onPrint: (() => void) | undefined
 	onProperties: () => void
 	// The page field, for the Go to Page key.
-	pageInputRef: RefObject<HTMLInputElement | null>
+	pageInputRef: Ref<HTMLInputElement>
 	// The outline pane beside the pages, where the host shows one: its toggle replaces the bookmarks menu from sm up.
 	outlinePane?: { readonly open: boolean; readonly toggle: () => void }
 	// A host's own groups, before Find (the e-book reader's text size).

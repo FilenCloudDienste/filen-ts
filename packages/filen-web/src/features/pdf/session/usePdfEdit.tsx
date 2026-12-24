@@ -51,6 +51,7 @@ import { useAnnouncement } from "@/features/pdf/tools/liveRegion"
 import { PdfPagesController, type PdfDraft } from "@/features/pdf/pages/pagesController"
 import { writeEditedCopy } from "@/features/preview/lib/editedCopy"
 import { recordOwnSave } from "@/features/preview/lib/ownSaves"
+import { usePreviewReplace } from "@/features/preview/lib/previewReplace"
 import { log } from "@/lib/log"
 
 // The PDF viewer's editing: the swap to the editor, the session's state for the view (history, policy, banners), and
@@ -136,6 +137,17 @@ export function usePdfEdit(
 	const { t } = useTranslation("preview")
 	const online = useIsOnline()
 	const [pages] = useState(() => new PdfPagesController())
+	const replace = usePreviewReplace()
+	const mountedRef = useRef(false)
+
+	useEffect(() => {
+		mountedRef.current = true
+
+		return () => {
+			mountedRef.current = false
+		}
+	}, [])
+
 	const [swap] = useState(
 		() =>
 			new PdfEditSwap({
@@ -351,7 +363,15 @@ export function usePdfEdit(
 										action: {
 											label: t("previewPdfOpenCopy"),
 											onClick: () => {
-												onOpenFile(copy)
+												// The slot on screen is another file's by now.
+												if (!mountedRef.current) return
+
+												if (replace === undefined) onOpenFile(copy)
+												else
+													replace((open, settled) => {
+														open(copy)
+														settled()
+													})
 											}
 										}
 									}

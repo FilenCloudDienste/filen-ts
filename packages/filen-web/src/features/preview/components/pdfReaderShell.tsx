@@ -9,6 +9,7 @@ import { pdfDocumentReader } from "@/features/preview/lib/documentReaders"
 import { elementSelection } from "@/lib/activeDocument"
 import { type DriveItem } from "@/features/drive/lib/item"
 import { usePdfFullReadGuard } from "@/features/preview/hooks/usePdfFullReadGuard"
+import { usePageField } from "@/features/preview/hooks/usePageField"
 import { usePdfScrollRoom } from "@/features/preview/hooks/usePdfScrollRoom"
 import { PDF_FULL_READ_WARN_BYTES } from "@/features/preview/lib/pdfLimits"
 import { pdfViewerSetup } from "@/features/preview/lib/pdfViewerSetup"
@@ -494,7 +495,7 @@ export function PdfReaderShell({
 	usePdfPageKeys(rootRef, surface)
 
 	const overrides = useBindings()
-	const pageInputRef = useRef<HTMLInputElement | null>(null)
+	const pageField = usePageField()
 	const surfaceRef = useRef<HTMLDivElement | null>(null)
 	// The editor's tools take their keys on the page surface first (a tool letter, a key for the tool in effect).
 	const onToolKey = (event: KeyboardEvent): boolean =>
@@ -503,7 +504,12 @@ export function PdfReaderShell({
 	const runHostAction = (action: PdfHostAction): void => {
 		switch (action) {
 			case "preview.pdfGoToPage":
-				pageInputRef.current?.focus()
+				// Find stands in the field's place.
+				if (state.find.open) {
+					dispatch({ type: "find.close" })
+				}
+
+				pageField.focus()
 				break
 			case "preview.pdfFullScreen":
 				if (fullscreenSupported()) {
@@ -624,7 +630,7 @@ export function PdfReaderShell({
 					onProperties={() => {
 						setProperties(true)
 					}}
-					pageInputRef={pageInputRef}
+					pageInputRef={pageField.ref}
 					scrollRoom={scrollRoom}
 					outlinePane={{ open: paneOpen, toggle: togglePdfOutlinePane }}
 					{...(commandGroups === undefined ? {} : { extraGroups: commandGroups })}
@@ -645,7 +651,7 @@ export function PdfReaderShell({
 					onProperties={() => {
 						setProperties(true)
 					}}
-					pageInputRef={pageInputRef}
+					pageInputRef={pageField.ref}
 					scrollRoom={scrollRoom}
 					tools={transformOffered ? PDF_TOOLS : PDF_TOOLS_WITHOUT_ASSISTANT}
 					policy={edit.policy}
@@ -657,6 +663,7 @@ export function PdfReaderShell({
 						edit.swap.prefetch()
 					}}
 					history={edit.history}
+					pageFieldRequested={pageField.requested}
 				/>
 			)}
 			{edit?.banner}

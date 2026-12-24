@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react"
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react"
 import { useTranslation } from "react-i18next"
 import { Dialog as DialogPrimitive } from "@base-ui/react/dialog"
 import { XIcon } from "lucide-react"
@@ -34,6 +34,7 @@ import { driveItemName, formatBytes } from "@filen/shared"
 import { PdfReaderShell, type PdfSignatures } from "@/features/preview/components/pdfReaderShell"
 import { PDFJS } from "@/features/preview/lib/pdfjsModule"
 import type { WindowLayerSurface } from "@/lib/desktop"
+import { useLatestRef } from "@/lib/useLatestRef"
 import { useWindowLayer } from "@/lib/useWindowLayer"
 
 export interface PdfViewerProps {
@@ -112,13 +113,15 @@ interface PdfDocumentProps {
 	// Opens the source again: a ranged source's own retry gets a new port.
 	onRetry?: () => void
 	signatures: PdfSignatures
+	// pdf.js has its document on screen, or no longer.
+	onShown?: ((shown: boolean) => void) | undefined
 }
 
 function loadFailedKey(kind: PdfErrorKind): "previewPdfReadFailed" | "previewPdfLoadFailed" {
 	return kind === "transportFailed" ? "previewPdfReadFailed" : "previewPdfLoadFailed"
 }
 
-function PdfDocument({ item, notice, edit, source, alt, size, onRetry, signatures }: PdfDocumentProps) {
+function PdfDocument({ item, notice, edit, source, alt, size, onRetry, signatures, onShown }: PdfDocumentProps) {
 	const { t } = useTranslation("preview")
 	const { state, password, retry, fullyRead, resident, reopen, acceptedPassword, release } = usePdfDocument(
 		PDFJS,
@@ -131,6 +134,20 @@ function PdfDocument({ item, notice, edit, source, alt, size, onRetry, signature
 	const editing = edit?.phase.kind === "editing"
 	// The editor starting from this document (it reads its facts) or holding it: nothing reopens it meanwhile.
 	const editorHolds = editing || edit?.phase.kind === "starting"
+
+	const shown = ready !== null
+
+	useLayoutEffect(() => {
+		if (!shown) {
+			return
+		}
+
+		onShown?.(true)
+
+		return () => {
+			onShown?.(false)
+		}
+	}, [shown, onShown])
 
 	// The editor takes the view from this document (and the password pdf.js accepted for it, memory only).
 	useEffect(() => {
@@ -217,9 +234,10 @@ interface PdfSourceProps {
 	signatures: PdfSignatures
 	edit: PdfEditView | null
 	notice: ReactNode
+	onShown?: (shown: boolean) => void
 }
 
-export function BufferedPdf({ item, alt, limit, signatures, edit, notice }: PdfSourceProps) {
+export function BufferedPdf({ item, alt, limit, signatures, edit, notice, onShown }: PdfSourceProps) {
 	return (
 		<PreviewGate result={usePreviewBytes(item)}>
 			{ready => (
@@ -231,6 +249,7 @@ export function BufferedPdf({ item, alt, limit, signatures, edit, notice }: PdfS
 					alt={alt}
 					limit={limit}
 					signatures={signatures}
+					onShown={onShown}
 				/>
 			)}
 		</PreviewGate>
@@ -243,7 +262,11 @@ function bytesSource(bytes: Uint8Array, limit: number | undefined): PdfSource {
 
 // The source is held for its bytes and limit: a view [0, limit) built again would be a new source to pdf.js, which
 // reopens the document (a rename or a favorite would reset the reader).
-function BufferedPdfDocument({ bytes, limit, ...rest }: Omit<PdfSourceProps, "limit"> & { bytes: Uint8Array; limit: number | undefined }) {
+function BufferedPdfDocument({
+	bytes,
+	limit,
+	...rest
+}: Omit<PdfDocumentProps, "source" | "size"> & { bytes: Uint8Array; limit: number | undefined }) {
 	const [held, setHeld] = useState(() => ({ bytes, limit, source: bytesSource(bytes, limit) }))
 	let current = held
 
@@ -261,7 +284,7 @@ function BufferedPdfDocument({ bytes, limit, ...rest }: Omit<PdfSourceProps, "li
 	)
 }
 
-function RangedPdf({ item, alt, limit, signatures, edit, notice }: PdfSourceProps) {
+function RangedPdf({ item, alt, limit, signatures, edit, notice, onShown }: PdfSourceProps) {
 	return (
 		<PreviewGate result={usePreviewRangeSource(item, limit === undefined ? undefined : { limit })}>
 			{ready => (
@@ -274,9 +297,92 @@ function RangedPdf({ item, alt, limit, signatures, edit, notice }: PdfSourceProp
 					size={limit ?? Number(item.data.size)}
 					onRetry={ready.refetch}
 					signatures={signatures}
+					onShown={onShown}
 				/>
 			)}
 		</PreviewGate>
+	)
+}
+
+const NO_REOPEN = (): void => undefined
+
+// The editor's document, shown without pdf.js.
+function HeldPdfDocument({
+	item,
+	alt,
+	signatures,
+	edit,
+	notice,
+	ranged,
+	document
+}: Omit<PdfSourceProps, "limit" | "onShown"> & { ranged: boolean; document: PdfDomDocument }) {
+	// The signatures pdf.js read are the same in every revision: checked once, not after each change.
+	const [viewerDocument] = useState(document)
+
+	return (
+		<PdfReaderShell
+			item={item}
+			notice={notice}
+			document={document}
+			viewerDocument={viewerDocument}
+			edit={edit}
+			alt={alt}
+			size={Number(item.data.size)}
+			fullyRead={false}
+			resident={false}
+			ranged={ranged}
+			onReopen={NO_REOPEN}
+			signatures={signatures}
+			publishes
+		/>
+	)
+}
+
+// pdf.js on the file, whose view the editor takes over in place. Where the editor has the document and pdf.js does not
+// show it (back from a signed version, a lost port), the editor's document shows on its own: pdf.js would open only to
+// be closed again, on a version a save here may have replaced.
+function PdfFile({ ranged, ...props }: PdfSourceProps & { ranged: boolean }) {
+	const { edit, limit, ...shared } = props
+	const document = edit?.phase.kind === "editing" ? (edit.snapshot?.document ?? null) : null
+	const editing = document !== null
+	const editingRef = useLatestRef(editing)
+	const shownRef = useRef(false)
+	const [held, setHeld] = useState(editing)
+	const [onShown] = useState(() => (shown: boolean) => {
+		shownRef.current = shown
+
+		if (!shown && editingRef.current) {
+			setHeld(true)
+		}
+	})
+
+	// The editor was ready before pdf.js had the document on screen.
+	useEffect(() => {
+		if (editing && !shownRef.current) {
+			setHeld(true)
+		}
+	}, [editing])
+
+	if (document !== null && held) {
+		return (
+			<HeldPdfDocument
+				{...shared}
+				edit={edit}
+				ranged={ranged}
+				document={document}
+			/>
+		)
+	}
+
+	const Source = ranged ? RangedPdf : BufferedPdf
+
+	return (
+		<Source
+			{...shared}
+			edit={edit}
+			limit={limit}
+			onShown={onShown}
+		/>
 	)
 }
 
@@ -345,27 +451,6 @@ export function PdfViewer({ item, alt, variant, editing, onOpenFile }: PdfViewer
 	// The signed version of the file as it now is (the editor's saves may have signed it since pdf.js opened it).
 	const sourceItem = signedVersion === null ? shownItem : item
 	const ranged = entry === null && Number(sourceItem.data.size) > BLOCK_BYTES
-	const source = ranged ? (
-		<RangedPdf
-			key={key}
-			item={sourceItem}
-			alt={alt}
-			limit={limit}
-			signatures={signatures}
-			edit={sourceEdit}
-			notice={notice}
-		/>
-	) : (
-		<BufferedPdf
-			key={key}
-			item={sourceItem}
-			alt={alt}
-			limit={limit}
-			signatures={signatures}
-			edit={sourceEdit}
-			notice={notice}
-		/>
-	)
 
 	return (
 		<>
@@ -375,7 +460,16 @@ export function PdfViewer({ item, alt, variant, editing, onOpenFile }: PdfViewer
 					saveSource={editView.saveSource}
 				/>
 			) : null}
-			{source}
+			<PdfFile
+				key={key}
+				ranged={ranged}
+				item={sourceItem}
+				alt={alt}
+				limit={limit}
+				signatures={signatures}
+				edit={sourceEdit}
+				notice={notice}
+			/>
 			{draft === null ? null : (
 				<PdfDraftDocument
 					key={draft.id}

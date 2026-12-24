@@ -32,6 +32,7 @@ import { driveItemMime, isLinkedEmbedItem, type DriveItem } from "@/features/dri
 import { TextViewer } from "@/features/preview/components/textViewer"
 import type { DriveVariant } from "@/features/drive/lib/preferences"
 import { readOnlyOrigin } from "@/features/drive/lib/previewSave.logic"
+import { usePageField } from "@/features/preview/hooks/usePageField"
 import { usePreviewBytes } from "@/features/preview/hooks/usePreviewBytes"
 import { usePreviewAccessMode, useProvidedPreviewOrigin } from "@/features/preview/lib/accessMode"
 import { DOCX_FONT_URLS, docxHost, docxLegacy, docxProtection, prewarmDocxWorker } from "@/features/preview/lib/docxEngine"
@@ -81,7 +82,7 @@ import { PreviewErrorState, PreviewGate, PreviewLoading, PreviewUnsupportedState
 import { errorLabel } from "@/lib/i18n/errorLabel"
 import { keyForEditor } from "@/lib/keymap/dialogGuard"
 import { useEditorLayerKeys } from "@/lib/keymap/editorLayerKeys"
-import { IN_EDITORS, useAction } from "@/lib/keymap/useAction"
+import { IN_EDITORS, producesTextInput, useAction } from "@/lib/keymap/useAction"
 import { isSafeAbsoluteHref } from "@/lib/safeUrl"
 import { log } from "@/lib/log"
 import { officeViewSettings } from "@/features/office/lib/officeViewSettings"
@@ -1268,7 +1269,7 @@ function DocxPageList({
 	)
 
 	// The Word editor's zoom and Go To keys, in the same layer; preventDefault only once the key is taken.
-	const pageInputRef = useRef<HTMLInputElement | null>(null)
+	const pageField = usePageField()
 	const layerKey = (keyboardEvent: KeyboardEvent): boolean => {
 		const root = rootRef.current
 
@@ -1311,12 +1312,20 @@ function DocxPageList({
 		IN_EDITORS,
 		[dispatch]
 	)
-	// Go To: the page number field, where a number and Enter go to that page.
+	// Go To: the page number field, where a number and Enter go to that page. A key the find bar took stays its own
+	// (Ctrl+G is Find next too); a key that types text is always cancelled by useAction itself.
 	useAction(
 		"docx.goTo",
 		keyboardEvent => {
-			if (pageInputRef.current !== null && layerKey(keyboardEvent)) {
-				pageInputRef.current.focus()
+			const taken = keyboardEvent.defaultPrevented && !producesTextInput(keyboardEvent)
+
+			if (!taken && layerKey(keyboardEvent)) {
+				// Find stands in the field's place.
+				if (state.find.open) {
+					dispatch({ type: "find.close" })
+				}
+
+				pageField.focus()
 			}
 		},
 		IN_EDITORS
@@ -1382,7 +1391,7 @@ function DocxPageList({
 				onFindClosed={() => {
 					wrapper?.querySelector<HTMLElement>(".fo-docx-pages")?.focus()
 				}}
-				pageInputRef={pageInputRef}
+				pageInputRef={pageField.ref}
 			/>
 			{macros.banner}
 			{macros.dialogs}

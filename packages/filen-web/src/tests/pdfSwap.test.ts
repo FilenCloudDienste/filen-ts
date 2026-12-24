@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest"
 import type { AnyFile } from "@filen/sdk-rs"
 import type { PdfEditState, PdfWidgetSummary } from "@filen/office/core/pdfedit"
+import type { PdfDomDocument } from "@filen/office/react/pdf"
 import type { PdfEngine } from "@/features/pdf/session/engineWorker"
 import type { PdfEditSessionModel } from "@filen/office/react/pdfedit"
 import { PdfEditSwap } from "@/features/pdf/session/swap"
@@ -26,6 +27,13 @@ function fakeEngine(calls: string[]): PdfEngine {
 		opened: { status: "open", access: "none", document: { encryption: "None" } as never },
 		close: () => Promise.resolve({ heapBytes: 0 })
 	}
+}
+
+function viewerDocument(): PdfDomDocument {
+	return {
+		getMetadata: () => Promise.resolve({ info: null }),
+		getOutline: () => Promise.resolve(null)
+	} as unknown as PdfDomDocument
 }
 
 const FILE = { uuid: "f" } as unknown as AnyFile
@@ -108,6 +116,31 @@ describe("the swap to the editor", () => {
 		swap.warm()
 		await expect(swap.started()).resolves.toBeNull()
 		expect(swap.getSnapshot().kind).toBe("failed")
+	})
+
+	it("keeps the password the viewer accepted while the editor has the document and pdf.js is gone", async () => {
+		const swap = new PdfEditSwap({
+			open: () => Promise.resolve(fakeEngine([])),
+			mobile: false,
+			onChangeFailed: () => undefined
+		})
+
+		swap.setFile(FILE)
+		swap.setViewer(viewerDocument(), "secret")
+		swap.warm()
+		await swap.started()
+		swap.setViewer(null, null)
+		expect(swap.password()).toBe("secret")
+
+		// A retry of an engine that did not open on the saved file needs it too.
+		await swap.respawn(() => Promise.reject(new Error("offline")))
+		expect(swap.getSnapshot().kind).toBe("reopenFailed")
+		swap.setViewer(null, null)
+		expect(swap.password()).toBe("secret")
+
+		swap.close()
+		swap.setViewer(null, null)
+		expect(swap.password()).toBeUndefined()
 	})
 
 	it("marks an engine opened on a file a save wrote, whose signatures pdf.js never read", async () => {

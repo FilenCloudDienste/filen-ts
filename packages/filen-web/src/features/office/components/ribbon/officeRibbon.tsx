@@ -85,6 +85,9 @@ export interface OfficeRibbonProps {
 	groups: readonly RibbonGroup[]
 	// Shown in place of the groups (the find field), under the tabs even while the ribbon shows tabs only.
 	replacement?: ReactNode
+	// The host is about to focus a control of the command row (a key's field): a ribbon showing tabs only shows the row,
+	// as a click on its tab does, and leaves the focus to the host.
+	rowRequested?: boolean | undefined
 }
 
 // The line, its margins and the row's gap on both sides.
@@ -114,13 +117,18 @@ function ranCommand(event: MouseEvent): boolean {
 
 // A popup of the ribbon (a collapsed group, the overflow, the peeked command row): closed by a command run in it,
 // which leaves focus where the command put it (the document), else where it was before the popup opened. One no
-// longer `available` closes and leaves focus to what took its place.
-function useRibbonPopup(available = true): {
+// longer `available` closes and leaves focus to what took its place; one `requested` opens.
+function useRibbonPopup(
+	available = true,
+	requested = false
+): {
 	open: boolean
 	setOpen: (open: boolean) => void
 	onClick: (event: MouseEvent) => void
 	onKeyDownCapture: (event: ReactKeyboardEvent<HTMLElement>) => void
 	finalFocus: () => HTMLElement | boolean
+	// What had the focus before it opened, while that is still there.
+	before: () => HTMLElement | null
 } {
 	const [open, setOpenState] = useState(false)
 	const beforeRef = useRef<HTMLElement | null>(null)
@@ -128,7 +136,22 @@ function useRibbonPopup(available = true): {
 
 	if (open && !available) {
 		setOpenState(false)
+	} else if (!open && requested) {
+		setOpenState(true)
 	}
+
+	// Over a popup already open the requested control has the focus by now: what had it before the popup opened stays.
+	useLayoutEffect(() => {
+		if (requested) {
+			const active = activeElement()
+
+			if (active?.closest("[data-ribbon-popup]") == null) {
+				beforeRef.current = active
+			}
+
+			ranRef.current = false
+		}
+	}, [requested])
 
 	return {
 		open,
@@ -200,6 +223,13 @@ function useRibbonPopup(available = true): {
 			}
 
 			return beforeRef.current?.isConnected === true ? beforeRef.current : true
+		},
+		before: () => {
+			const before = beforeRef.current
+
+			return before?.isConnected === true && before !== document.body && before.closest("[data-ribbon-popup]") === null
+				? before
+				: null
 		}
 	}
 }
@@ -801,13 +831,19 @@ export function OfficeRibbon(props: OfficeRibbonProps) {
 	const [panel, setPanel] = useState<HTMLDivElement | null>(null)
 	// What replaces the commands has the row in place even then: it is not a tab's, and stays until it is closed.
 	const tabsOnly = collapsed && props.replacement == null
+	const requested = props.rowRequested === true && tabsOnly
 	// Show tabs only: the command row a clicked tab shows over the content until a command runs or focus leaves.
-	const peek = useRibbonPopup(tabsOnly)
+	const peek = useRibbonPopup(tabsOnly, requested)
 	const setPeek = peek.setOpen
 	// Whether the row showed as a press on a tab began: the press closes it (outside press, focus out) before the click.
 	const pressedOpenRef = useRef(false)
 	// A tab chosen from the keyboard takes focus into the row it shows.
 	const [peekFocus, setPeekFocus] = useState(false)
+
+	if (requested && peekFocus) {
+		setPeekFocus(false)
+	}
+
 	// The tab list scrolls when a narrow screen has no room for every tab; the clipped sides fade out as the cue.
 	const [tabList, setTabList] = useState<HTMLDivElement | null>(null)
 	const [overflow, setOverflow] = useState({ start: false, end: false })
@@ -980,7 +1016,16 @@ export function OfficeRibbon(props: OfficeRibbonProps) {
 								data-preview-surface
 								data-ribbon-popup
 								initialFocus={peekFocus}
-								finalFocus={peek.finalFocus}
+								finalFocus={() => {
+									const target = peek.finalFocus()
+
+									// The popover's own answer may be the field the host focused as the row opened, which goes with it.
+									if (target !== true) {
+										return target
+									}
+
+									return peek.before() ?? tabRow?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]') ?? true
+								}}
 								className="border-b border-border bg-background shadow-md outline-none"
 								onClick={peek.onClick}
 								onKeyDownCapture={peek.onKeyDownCapture}

@@ -78,6 +78,8 @@ export interface PdfRibbonProps extends PdfCommandBarProps {
 	readonly onPrefetch: () => void
 	// Null until the editor holds the document.
 	readonly history: PdfRibbonHistory | null
+	// The page field is wanted (the Go to Page key): Home shows until it is there.
+	readonly pageFieldRequested?: boolean
 }
 
 const TOOL_GROUP_PRIORITY = 4
@@ -370,6 +372,8 @@ export function PdfRibbon(props: PdfRibbonProps) {
 	// Nothing left to discard (a save ran meanwhile): the question goes, and never comes back on a later change.
 	if (discarding && history?.dirty !== true) setDiscarding(false)
 
+	if (props.pageFieldRequested === true && tab !== "home") setTab("home")
+
 	return (
 		<>
 			<OfficeRibbon
@@ -402,6 +406,7 @@ export function PdfRibbon(props: PdfRibbonProps) {
 				}
 				groups={groups}
 				replacement={parts.replacement}
+				rowRequested={props.pageFieldRequested}
 			/>
 			<ConfirmDialog
 				open={discarding && history?.dirty === true}

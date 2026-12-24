@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { beforeEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { mockScrollablePageColumn, mockViewportHeight } from "@/tests/support/viewport"
 import "@/lib/i18n"
@@ -146,6 +146,7 @@ class FakeIntersectionObserver {
 }
 
 const { PdfViewer } = await import("@/features/preview/components/pdfViewer")
+const { setRibbonCollapsed } = await import("@/features/office/lib/ribbonSettings")
 
 registerAllActions()
 
@@ -498,5 +499,152 @@ describe("PdfViewer", () => {
 		expect(fireEvent.keyDown(dialog, { key: "=", code: "Equal", ctrlKey: true })).toBe(true)
 		// The modal hides the command bar from the accessibility tree.
 		expect(screen.getByRole("button", { name: "Zoom level, 100%", hidden: true })).toBeTruthy()
+	})
+})
+
+// The page field stands in the Home tab's command row, which Find, another tab or a ribbon showing tabs only takes away.
+describe("the PDF viewer's Go to Page key", () => {
+	const HOST = { writable: true, onDirtyChange: () => undefined, saveRef: { current: null }, onSave: () => false }
+
+	async function mountEditor(): Promise<void> {
+		render(
+			<PdfViewer
+				item={item}
+				alt="doc.pdf"
+				editing={HOST}
+			/>,
+			{ wrapper: queryClientWrapper(createTestQueryClient()) }
+		)
+		await screen.findByRole("tab", { name: "Home" })
+		await waitFor(() => {
+			expect(pages.get(1)?.getViewport).toHaveBeenCalled()
+		})
+	}
+
+	function scroller(): HTMLElement {
+		return document.querySelector<HTMLElement>(".fo-pdf-page")?.closest<HTMLElement>("[tabindex]") ?? document.body
+	}
+
+	function goToPageKey(target: Element): boolean {
+		return fireEvent.keyDown(target, { key: "g", code: "KeyG", ctrlKey: true, altKey: true })
+	}
+
+	// Past the frames a popup's own focus handling takes.
+	async function settled(): Promise<void> {
+		await act(() => new Promise(resolve => setTimeout(resolve, 60)))
+	}
+
+	afterEach(() => {
+		act(() => {
+			setRibbonCollapsed(false)
+		})
+	})
+
+	it("closes Find in the read-only bar, from the find field and from the pages", async () => {
+		await mount()
+
+		for (const from of ["field", "pages"]) {
+			fireEvent.click(screen.getByRole("button", { name: "Find in document" }))
+
+			const find = await screen.findByRole("searchbox", { name: "Find" })
+
+			expect(goToPageKey(from === "field" ? find : scroller())).toBe(false)
+			await settled()
+			expect(screen.queryByRole("searchbox", { name: "Find" })).toBeNull()
+			expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "Page number" }))
+		}
+	})
+
+	it("shows the Home tab from another one", async () => {
+		await mountEditor()
+		fireEvent.click(screen.getByRole("tab", { name: "Protect" }))
+		expect(screen.queryByRole("textbox", { name: "Page number" })).toBeNull()
+
+		expect(goToPageKey(scroller())).toBe(false)
+		await settled()
+		expect(screen.getByRole("tab", { name: "Home" }).getAttribute("aria-selected")).toBe("true")
+		expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "Page number" }))
+
+		// Asked for once: the tabs are the user's again.
+		fireEvent.click(screen.getByRole("tab", { name: "Protect" }))
+		await settled()
+		expect(screen.getByRole("tab", { name: "Protect" }).getAttribute("aria-selected")).toBe("true")
+	})
+
+	it("shows a collapsed ribbon's row for the field, keeping the ribbon collapsed", async () => {
+		await mountEditor()
+		act(() => {
+			setRibbonCollapsed(true)
+		})
+		expect(screen.queryByRole("textbox", { name: "Page number" })).toBeNull()
+
+		act(() => {
+			scroller().focus()
+		})
+		expect(goToPageKey(scroller())).toBe(false)
+		await settled()
+
+		const field = screen.getByRole("textbox", { name: "Page number" })
+
+		expect(document.activeElement).toBe(field)
+		expect(screen.getByRole("button", { name: "Always show the ribbon" })).toBeTruthy()
+
+		// Escape closes the row, focus back in the pages.
+		fireEvent.keyDown(field, { key: "Escape" })
+		await settled()
+		expect(screen.queryByRole("textbox", { name: "Page number" })).toBeNull()
+		expect(document.activeElement).toBe(scroller())
+	})
+
+	it("gives focus back to the tab after a command run in a row already shown for another tab", async () => {
+		await mountEditor()
+		act(() => {
+			setRibbonCollapsed(true)
+		})
+
+		const protect = screen.getByRole("tab", { name: "Protect" })
+
+		act(() => {
+			protect.focus()
+		})
+		fireEvent.click(protect)
+		await settled()
+
+		const row = document.querySelector("[data-ribbon-popup]")
+
+		expect(row).not.toBeNull()
+		expect(goToPageKey(scroller())).toBe(false)
+		await settled()
+		expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "Page number" }))
+		expect(document.querySelector("[data-ribbon-popup]")).toBe(row)
+
+		fireEvent.click(screen.getByRole("button", { name: "Rotate clockwise" }))
+		await settled()
+		expect(screen.queryByRole("textbox", { name: "Page number" })).toBeNull()
+		expect(document.activeElement).toBe(protect)
+	})
+
+	it("reaches the field with Find open over another tab of a collapsed ribbon", async () => {
+		await mountEditor()
+		fireEvent.click(screen.getByRole("tab", { name: "Protect" }))
+		act(() => {
+			setRibbonCollapsed(true)
+		})
+		fireEvent.keyDown(scroller(), { key: "f", code: "KeyF", ctrlKey: true, metaKey: true })
+
+		const find = await screen.findByRole("searchbox", { name: "Find" })
+
+		expect(goToPageKey(find)).toBe(false)
+		await settled()
+		expect(screen.queryByRole("searchbox", { name: "Find" })).toBeNull()
+
+		const field = screen.getByRole("textbox", { name: "Page number" })
+
+		expect(document.activeElement).toBe(field)
+
+		// The find field focus came from is gone: the selected tab takes it back.
+		fireEvent.keyDown(field, { key: "Escape" })
+		await settled()
+		expect(document.activeElement).toBe(screen.getByRole("tab", { name: "Home" }))
 	})
 })

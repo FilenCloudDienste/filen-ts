@@ -128,6 +128,12 @@ export class PdfEditSwap {
 	// The viewer's document shown now, or null when it went.
 	setViewer(document: PdfDomDocument | null, password: string | null): void {
 		this.viewer = document
+
+		// The editor still opens and checks the file with the password (a signed version shown over it, a retry).
+		if (document === null && (this.phase.kind === "starting" || this.phase.kind === "editing" || this.phase.kind === "reopenFailed")) {
+			return
+		}
+
 		this.accepted = password ?? undefined
 	}
 

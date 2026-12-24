@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest"
 import { act, fireEvent, render as renderUi, screen, waitFor } from "@testing-library/react"
 import type { ReactElement } from "react"
 import { createTestQueryClient, queryClientWrapper } from "@/tests/testQueryClient"
@@ -16,6 +16,7 @@ import type {
 } from "@filen/office/dom/docx"
 import "@/lib/i18n"
 import { registerAllActions } from "@/lib/keymap/actions"
+import { clearUserCombo, setUserCombo } from "@/lib/keymap/registry"
 import type { DriveItem } from "@/features/drive/lib/item"
 import { linkedFileItem } from "@/tests/fixtures/sdk"
 import { barePackage } from "@/tests/fixtures/docxPackage"
@@ -538,6 +539,81 @@ describe("DocxViewer", () => {
 
 		expect(escape.defaultPrevented).toBe(true)
 		expect(screen.queryByRole("searchbox")).toBeNull()
+	})
+
+	it("closes Find for the page field on the Go To key", async () => {
+		render(
+			<DocxViewer
+				item={item}
+				alt="doc.docx"
+			/>
+		)
+
+		await emit(opened({}))
+		await emit(pages())
+
+		const goTo = { key: "g", code: "KeyG", ctrlKey: true }
+
+		fireEvent.keyDown(document.body, goTo)
+		expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "Page number" }))
+
+		fireEvent.keyDown(document.body, { key: "f", code: "KeyF", ctrlKey: true, metaKey: true })
+		await screen.findByRole("searchbox", { name: "Find" })
+
+		expect(fireEvent.keyDown(document.body, goTo)).toBe(false)
+		expect(screen.queryByRole("searchbox", { name: "Find" })).toBeNull()
+		expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "Page number" }))
+	})
+
+	it("leaves a key the find bar took to the find bar", async () => {
+		// jsdom has neither the Highlight API nor range boxes.
+		Range.prototype.getClientRects = () => [] as unknown as DOMRectList
+		host.session = { ...emptySession(), find: () => Promise.resolve(Int32Array.from([0, 0, 0, 4, 0, 0, 1, 3])) }
+
+		render(
+			<DocxViewer
+				item={item}
+				alt="doc.docx"
+			/>
+		)
+
+		await emit(opened({}))
+		await emit(pages())
+
+		fireEvent.keyDown(document.body, { key: "f", code: "KeyF", ctrlKey: true, metaKey: true })
+
+		const field = await screen.findByRole("searchbox", { name: "Find" })
+
+		fireEvent.change(field, { target: { value: "hel" } })
+		fireEvent.keyDown(field, { key: "Enter" })
+		expect(await screen.findByText("1/2")).toBeTruthy()
+
+		const next = screen.getByRole("button", { name: "Next match" })
+
+		// Ctrl+G is both Find next and Go To.
+		next.focus()
+		fireEvent.keyDown(next, { key: "g", code: "KeyG", ctrlKey: true })
+
+		expect(await screen.findByText("2/2")).toBeTruthy()
+		expect(screen.getByRole("searchbox", { name: "Find" })).toBe(field)
+		expect(document.activeElement).toBe(next)
+	})
+
+	it("goes to the page field on a Go To key set to a letter", async () => {
+		await setUserCombo("docx.goTo", "j")
+		onTestFinished(() => clearUserCombo("docx.goTo"))
+		render(
+			<DocxViewer
+				item={item}
+				alt="doc.docx"
+			/>
+		)
+
+		await emit(opened({}))
+		await emit(pages())
+
+		fireEvent.keyDown(document.body, { key: "j", code: "KeyJ" })
+		expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "Page number" }))
 	})
 
 	it("fits the page to the width again from the zoom menu", async () => {
