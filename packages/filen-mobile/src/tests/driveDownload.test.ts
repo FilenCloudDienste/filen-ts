@@ -139,6 +139,18 @@ vi.mock("@/lib/i18n", () => ({
 	}
 }))
 
+vi.mock("@filen/sdk-rs", async () => ({
+	...(await import("@/tests/mocks/sdkRs")),
+	AnyLinkedDirWithContext: { new: (value: unknown) => value }
+}))
+
+vi.mock("@/lib/cache", () => ({
+	default: {
+		directoryUuidToAnyNormalDir: new Map(),
+		directoryUuidToAnyLinkedDirWithMeta: new Map()
+	}
+}))
+
 // mime-types maps extension to content type — keep the real module (it's node-safe).
 // No need to mock it.
 
@@ -154,7 +166,9 @@ import {
 	ensureSaveToPhotosPermission,
 	saveDriveItemToPhotos
 } from "@/features/drive/driveDownload"
+import cache from "@/lib/cache"
 import type { DriveItem } from "@/types"
+import type { DrivePath } from "@/hooks/useDrivePath"
 
 // ------------------------------------------------------------------
 // Helpers
@@ -247,6 +261,42 @@ beforeEach(() => {
 	// Reset the per-item MediaStore deduplication cache so tests are isolated.
 	mockPublicExists.mockReset().mockResolvedValue(false)
 	mockPublicUnlink.mockReset().mockResolvedValue(undefined)
+})
+
+describe("downloadDriveItemToDevice — a directory in a link view", () => {
+	const linkPath: DrivePath = { type: "linked", uuid: "root", linked: { uuid: "link", key: "key", rootName: "root" } }
+	const dir = { tag: "Dir" }
+	const meta = { password: "none" }
+
+	const contextFor = async (item: DriveItem, drivePath?: DrivePath) => {
+		mockTransfersDownload.mockResolvedValue(null)
+
+		await downloadDriveItemToDevice({ item, drivePath })
+
+		return mockTransfersDownload.mock.lastCall?.[0].directoryContext
+	}
+
+	beforeEach(() => {
+		cache.directoryUuidToAnyNormalDir.clear()
+		cache.directoryUuidToAnyLinkedDirWithMeta.clear()
+		cache.directoryUuidToAnyLinkedDirWithMeta.set("d-1", { dir, meta } as never)
+	})
+
+	it("downloads through the link", async () => {
+		expect(await contextFor(makeDirItem({ uuid: "d-1" }), linkPath)).toEqual({ tag: "Linked", inner: [{ dir, link: meta }] })
+	})
+
+	it("downloads an own directory seen through its own link as an own one", async () => {
+		cache.directoryUuidToAnyNormalDir.set("d-1", {} as never)
+
+		expect(await contextFor(makeDirItem({ uuid: "d-1" }), linkPath)).toBeUndefined()
+	})
+
+	it("never uses the link outside a link view, or for a file", async () => {
+		expect(await contextFor(makeDirItem({ uuid: "d-1" }), { type: "drive", uuid: null })).toBeUndefined()
+		expect(await contextFor(makeDirItem({ uuid: "d-1" }))).toBeUndefined()
+		expect(await contextFor(makeFileItem({ uuid: "d-1" }), linkPath)).toBeUndefined()
+	})
 })
 
 // ------------------------------------------------------------------

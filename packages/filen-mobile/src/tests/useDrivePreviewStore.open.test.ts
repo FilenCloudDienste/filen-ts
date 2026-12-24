@@ -216,6 +216,68 @@ describe("useDrivePreviewStore.open — uncovered spec cases", () => {
 		})
 	})
 
+	describe("opening on an unknown file", () => {
+		it.each(["archive.zip", "budget.xlsx", "setup.exe", "noextension"])("opens %s alone, on its no-preview page", name => {
+			useDrivePreviewStore.getState().open({
+				items: [makeDriveGalleryItem("img1", "photo.jpg"), makeDriveGalleryItem("unknown1", name)],
+				initialItem: makeInitialDriveItem("unknown1", name)
+			})
+
+			const state = useDrivePreviewStore.getState()
+
+			expect(state.items).toHaveLength(1)
+			expect(uuidOf(state.currentItem)).toBe("unknown1")
+			expect(state.currentIndex).toBe(0)
+			expect(mockRouterPush).toHaveBeenCalledTimes(1)
+		})
+
+		it("opens nothing for a file without decrypted metadata", () => {
+			const nullMetaItem = makeDriveGalleryItem("null-meta", "archive.zip", "file", null)
+
+			useDrivePreviewStore.getState().open({
+				items: [nullMetaItem],
+				initialItem: {
+					type: "drive",
+					data: {
+						item: nullMetaItem.data as never,
+						drivePath: makeDrivePath()
+					}
+				}
+			})
+
+			expect(useDrivePreviewStore.getState().currentItem).toBeNull()
+			expect(mockRouterPush).not.toHaveBeenCalled()
+		})
+	})
+
+	describe("showAsText", () => {
+		it("switches the open no-preview page to the text viewer in place", () => {
+			useDrivePreviewStore.getState().open({
+				items: [],
+				initialItem: makeInitialDriveItem("bin1", "data.bin")
+			})
+			useDrivePreviewStore.getState().showAsText("bin1")
+
+			const state = useDrivePreviewStore.getState()
+
+			expect(state.items).toEqual([expect.objectContaining({ type: "drive", asText: true })])
+			expect(state.currentItem).toMatchObject({ type: "drive", asText: true })
+			expect(state.currentIndex).toBe(0)
+			expect(mockRouterPush).toHaveBeenCalledTimes(1)
+		})
+
+		it("leaves every other page alone", () => {
+			useDrivePreviewStore.getState().open({
+				items: [],
+				initialItem: makeInitialDriveItem("bin1", "data.bin")
+			})
+			useDrivePreviewStore.getState().showAsText("other")
+
+			expect(useDrivePreviewStore.getState().currentItem).not.toHaveProperty("asText")
+			expect(useDrivePreviewStore.getState().items[0]).not.toHaveProperty("asText")
+		})
+	})
+
 	describe("open as text", () => {
 		it("opens just that file, flagged as text, whatever the list holds", () => {
 			const initialItem = makeInitialDriveItem("bin1", "data.bin")

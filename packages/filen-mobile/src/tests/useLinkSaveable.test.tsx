@@ -13,7 +13,7 @@ vi.mock("@/lib/logger", async () => await import("@/tests/mocks/logger"))
 vi.mock("@filen/sdk-rs", () => ({ AnyNormalDir: {}, AnySharedDir: {}, AnySharedDirWithContext: {}, AnyLinkedDir: {} }))
 vi.mock("@/lib/auth", () => ({ default: { getSdkClients: async () => ({ authedSdkClient: sdk }) } }))
 
-import useLinkSaveable, { isLinkOwned } from "@/features/drive/hooks/useLinkSaveable"
+import useLinkSaveable, { isLinkOwned, useLinkOwned } from "@/features/drive/hooks/useLinkSaveable"
 import cache from "@/lib/cache"
 import type { AnyNormalDir, File } from "@filen/sdk-rs"
 import type { LinkSaveTarget } from "@/features/drive/linkedSave"
@@ -60,6 +60,24 @@ describe("isLinkOwned request counts", () => {
 		sdk.getDirOptional.mockRejectedValueOnce(new Error("offline"))
 
 		expect(await isLinkOwned({ kind: "directory", uuid: "root-1" })).toBe(false)
+	})
+})
+
+describe("useLinkOwned", () => {
+	it("tells an own link from a foreign one, and from one not answered yet", async () => {
+		sdk.getDirOptional.mockImplementation(async (uuid: string) => (uuid === "own" ? { uuid } : undefined))
+
+		const own = renderHook(() => useLinkOwned({ kind: "directory", uuid: "own" }), { wrapper })
+		const foreign = renderHook(() => useLinkOwned({ kind: "directory", uuid: "foreign" }), { wrapper })
+
+		expect(own.result.current).toBeUndefined()
+
+		await waitFor(() => {
+			expect(own.result.current).toBe(true)
+			expect(foreign.result.current).toBe(false)
+		})
+
+		expect(renderHook(() => useLinkOwned(null), { wrapper }).result.current).toBeUndefined()
 	})
 })
 

@@ -2,14 +2,15 @@ import { vi, describe, it, expect, beforeEach } from "vitest"
 import { type TFunction } from "i18next"
 
 const h = vi.hoisted(() => ({
-	open: vi.fn()
+	open: vi.fn(),
+	showAsText: vi.fn()
 }))
 
 vi.mock("@/lib/logger", async () => await import("@/tests/mocks/logger"))
 vi.mock("@filen/shared", async () => await import("@/tests/mocks/filenShared"))
 vi.mock("@/constants", async () => await import("@/tests/mocks/constants"))
 vi.mock("@/components/textEditor/constants", () => ({ MAX_TEXT_BYTES: 1024 }))
-vi.mock("@/stores/useDrivePreview.store", () => ({ default: { getState: () => ({ open: h.open }) } }))
+vi.mock("@/stores/useDrivePreview.store", () => ({ default: { getState: () => ({ open: h.open, showAsText: h.showAsText }) } }))
 vi.mock("expo-crypto", () => ({ randomUUID: vi.fn(() => "mock-uuid") }))
 vi.mock("expo-clipboard", () => ({ setStringAsync: vi.fn() }))
 vi.mock("@/lib/router", () => ({ router: { push: vi.fn() } }))
@@ -127,12 +128,13 @@ function ids(buttons: MenuButton[]): string[] {
 	return buttons.flatMap(button => [button.id, ...(button.subButtons ? ids(button.subButtons) : [])])
 }
 
-function menuFor(item: DriveItem, opts: { pathType?: DrivePathType; isPreview?: boolean } = {}): MenuButton[] {
+function menuFor(item: DriveItem, opts: { pathType?: DrivePathType; isPreview?: boolean; isNoPreviewPage?: boolean } = {}): MenuButton[] {
 	return createMenuButtons({
 		item,
 		drivePath: makeDrivePath(opts.pathType ?? "drive"),
 		isStoredOffline: false,
 		isPreview: opts.isPreview,
+		isNoPreviewPage: opts.isNoPreviewPage,
 		t
 	})
 }
@@ -172,6 +174,24 @@ describe("item menu Open as text", () => {
 
 	it("is not offered inside the preview", () => {
 		expect(ids(menuFor(makeItem("file", { name: "data.bin" }), { isPreview: true }))).not.toContain("openAsText")
+	})
+
+	describe("on the preview's no-preview page", () => {
+		const page = { isPreview: true, isNoPreviewPage: true }
+
+		it("is offered for an unrecognised file, and switches the page in place", () => {
+			menuFor(makeItem("file", { name: "data.bin" }), page)
+				.find(button => button.id === "openAsText")
+				?.onPress?.()
+
+			expect(h.showAsText).toHaveBeenCalledExactlyOnceWith("file-1")
+			expect(h.open).not.toHaveBeenCalled()
+		})
+
+		it("is not offered past the size cap, or for a file renamed to a type the app recognises", () => {
+			expect(ids(menuFor(makeItem("file", { name: "data.bin", size: 1025n }), page))).not.toContain("openAsText")
+			expect(ids(menuFor(makeItem("file", { name: "notes.txt" }), page))).not.toContain("openAsText")
+		})
 	})
 
 	it("is not offered for an undecryptable file", () => {

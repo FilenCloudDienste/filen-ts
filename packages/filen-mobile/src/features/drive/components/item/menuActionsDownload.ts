@@ -20,6 +20,7 @@ import {
 } from "@/features/drive/driveDownload"
 import { isFileItem, photoLibraryAcceptsSvg } from "@/features/drive/driveSelectors"
 import logger from "@/lib/logger"
+import type { DrivePath } from "@/hooks/useDrivePath"
 
 // Builds the "Download" submenu buttons (download-to-device / make-available-offline /
 // save-to-photos / export) for a drive item, gated on item type,
@@ -27,12 +28,15 @@ import logger from "@/lib/logger"
 // under the menu's Download entry.
 export function buildDownloadSubButtons({
 	item,
+	drivePath,
 	isStoredOffline,
 	parentForOfflineStorage,
 	previewType,
 	t
 }: {
 	item: DriveItem
+	// The view a directory downloads through when it is a link's (downloadDriveItemToDevice).
+	drivePath?: DrivePath
 	isStoredOffline: boolean
 	parentForOfflineStorage: OfflineParent | OfflineUuidParent | null
 	previewType: PreviewType | null
@@ -47,7 +51,7 @@ export function buildDownloadSubButtons({
 			icon: "download",
 			requiresOnline: true,
 			onPress: async () => {
-				const result = await downloadDriveItemToDevice({ item })
+				const result = await downloadDriveItemToDevice({ item, drivePath })
 
 				if (!result.success) {
 					logger.error("drive", "download to device failed", { error: result.error, uuid: item.data.uuid })

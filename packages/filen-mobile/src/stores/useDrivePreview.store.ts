@@ -2,7 +2,7 @@ import { create } from "zustand"
 import type { GalleryItemTagged, InitialItem } from "@/components/drivePreview/gallery"
 import { router } from "@/lib/router"
 import type { DrivePath } from "@/hooks/useDrivePath"
-import { getDriveItemFileKind, getDriveItemPreviewType, isImagePreviewType, isUncheckedTransportStream } from "@/lib/previewType"
+import { getDriveItemPreviewType, isImagePreviewType, isUncheckedTransportStream } from "@/lib/previewType"
 import { isFileItem } from "@/features/drive/driveSelectors"
 import fileKindVerdicts from "@/lib/fileKindVerdicts"
 import { VERDICT_MAX_RECORDS, type ContentVerdict } from "@filen/shared"
@@ -46,6 +46,8 @@ export type DrivePreviewStore = {
 	// Pins what the `.ts` gate found as the verdict the file's page renders by, or a stream the platform's player
 	// does not read.
 	pinVerdict: (uuid: string, found: ContentVerdict | "unplayable") => void
+	// Switches the open page of that file to the read-only text viewer ("Open as text" on the no-preview page).
+	showAsText: (uuid: string) => void
 	open(params: OpenPreviewParams): void
 	// Whether the currently-open editable text preview has unsaved edits. Published by previewText;
 	// read by the route-level unsaved-changes guard to decide whether to prompt on navigate-away.
@@ -183,6 +185,15 @@ export const useDrivePreviewStore = create<DrivePreviewStore>((set, get) => ({
 			currentItem: state.currentItem ? pin(state.currentItem) : null
 		}))
 	},
+	showAsText(uuid) {
+		const show = (item: GalleryItemTagged): GalleryItemTagged =>
+			item.type === "drive" && item.data.data.uuid === uuid ? { ...item, asText: true } : item
+
+		set(state => ({
+			items: state.items.map(show),
+			currentItem: state.currentItem ? show(state.currentItem) : null
+		}))
+	},
 	setHasUnsavedEdits(value) {
 		set({
 			hasUnsavedEdits: value
@@ -217,6 +228,11 @@ export const useDrivePreviewStore = create<DrivePreviewStore>((set, get) => ({
 			return
 		}
 
+		// Without its metadata a file has neither a name to type it by nor a key to read it with.
+		if (initialItem.type === "drive" && !initialItem.data.item.data.decryptedMeta) {
+			return
+		}
+
 		const itemsFiltered = withOpenVerdicts(
 			((): GalleryItemTagged[] => {
 				if (initialItem.type === "external") {
@@ -240,14 +256,13 @@ export const useDrivePreviewStore = create<DrivePreviewStore>((set, get) => ({
 				}
 
 				const base = initialItem.data.item
-				const baseKind = getDriveItemFileKind(base)
-				const basePreviewType = baseKind.kind ?? "unknown"
+				const basePreviewType = getDriveItemPreviewType(base)
 
 				// If it's a docx, text, pdf, or code file, we won't show the gallery and just show that file, so we return an array with just that file as the item to render.
-				// A `.ts`/`.mts` a read could still find to be a transport stream opens alone too, behind its gate, and so
-				// does one a read found to be a stream this platform does not play, to its no-preview page.
+				// A file no viewer takes opens alone too, on its no-preview page, and so does a `.ts`/`.mts` a read could
+				// still find to be a transport stream, behind its gate.
 				if (
-					(basePreviewType === "unknown" && baseKind.source === "sniff") ||
+					basePreviewType === "unknown" ||
 					basePreviewType === "docx" ||
 					basePreviewType === "text" ||
 					basePreviewType === "pdf" ||

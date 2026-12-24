@@ -16,7 +16,8 @@ import {
 	type DownloadError,
 	type UploadError,
 	type FilenSdkErrorInterface,
-	type TransferNetState
+	type TransferNetState,
+	type AnyDirWithContext
 } from "@filen/sdk-rs"
 import { stoppedByLeaving } from "@/features/transfers/leftForeground"
 import useTransfersStore, { type Transfer, type FinishedTransfer } from "@/features/transfers/store/useTransfers.store"
@@ -465,6 +466,8 @@ export type UploadParams = {
 export type DownloadParams = {
 	item: DriveItem
 	destination: FileSystem.File | FileSystem.Directory
+	// What a directory download reads, when the item alone does not say it (a directory in a link view).
+	directoryContext?: AnyDirWithContext
 	// Background abort-scope. true = a sync-engine transfer launched by the OS background task (idempotent /
 	// retried; survives an app→background transition via the foreground service). Omitted/false = a manual or
 	// foreground-initiated transfer, cancelled when the app backgrounds without an active foreground service.
@@ -949,6 +952,7 @@ export async function downloadCore(
 	{
 		item,
 		destination,
+		directoryContext,
 		automatic,
 		awaitExternalCompletionBeforeMarkingAsFinished,
 		signal,
@@ -1020,7 +1024,7 @@ export async function downloadCore(
 				scanErrors: []
 			}
 
-			const targetDir = driveItemToAnyDirWithContext(item)
+			const targetDir = directoryContext ?? driveItemToAnyDirWithContext(item)
 
 			if (!preserveDestinationOnStart && destination.exists) {
 				destination.delete()

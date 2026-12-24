@@ -27,9 +27,9 @@ export async function isLinkOwned(target: LinkSaveTarget): Promise<boolean> {
 	}
 }
 
-// "Save to Cloud Drive" applies to a saveable link (see linkSaveTarget) that isn't the account's own.
-// Asked once per link per session; hidden until answered.
-export function useLinkSaveable(target: LinkSaveTarget | null): boolean {
+// Whether the link is the account's own, undefined until answered and without a target. Asked once per link per
+// session.
+export function useLinkOwned(target: LinkSaveTarget | null): boolean | undefined {
 	const owned = useQuery({
 		queryKey: [LINK_OWNED_QUERY_KEY, target],
 		queryFn: async () => (target ? await isLinkOwned(target) : true),
@@ -39,7 +39,13 @@ export function useLinkSaveable(target: LinkSaveTarget | null): boolean {
 		refetchOnReconnect: false
 	})
 
-	return target !== null && owned.data === false
+	return target !== null ? owned.data : undefined
+}
+
+// "Save to Cloud Drive" applies to a saveable link (see linkSaveTarget) that isn't the account's own.
+// Hidden until answered.
+export function useLinkSaveable(target: LinkSaveTarget | null): boolean {
+	return useLinkOwned(target) === false
 }
 
 export default useLinkSaveable

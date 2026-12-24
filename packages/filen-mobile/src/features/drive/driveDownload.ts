@@ -13,6 +13,8 @@ import { diskName } from "@/lib/diskName"
 import { newTmpDir, newTmpStagedFile } from "@/lib/tmp"
 import { createCompletionGate } from "@/lib/completionGate"
 import { isFileItem } from "@/features/drive/driveSelectors"
+import { linkedDirectoryContext } from "@/lib/sdkSources"
+import type { DrivePath } from "@/hooks/useDrivePath"
 import transfers from "@/features/transfers/transfers"
 import { hasAllNeededMediaPermissions } from "@/hooks/useMediaPermissions"
 import alerts from "@/lib/alerts"
@@ -193,11 +195,18 @@ function replaceIn({
  * Download a single Drive item (file or directory) to the device's downloads
  * area. Stages the download, then moves it into Documents/Downloads on iOS or
  * copies it to MediaStore on Android. Used by both the single-item context-menu
- * action and the bulk Download action.
+ * action and the bulk Download action. A link view passes its `drivePath`, so
+ * a directory in it downloads through the link.
  *
  * Returns a Result<void, Error> via `run()`. Throws nothing.
  */
-export async function downloadDriveItemToDevice({ item }: { item: DriveItem }): Promise<ReturnType<typeof run<void>>> {
+export async function downloadDriveItemToDevice({
+	item,
+	drivePath
+}: {
+	item: DriveItem
+	drivePath?: DrivePath
+}): Promise<ReturnType<typeof run<void>>> {
 	return await run<void>(async defer => {
 		if (!item.data.decryptedMeta) {
 			throw new Error("Missing decrypted metadata")
@@ -233,6 +242,8 @@ export async function downloadDriveItemToDevice({ item }: { item: DriveItem }): 
 		const result = await transfers.download({
 			item,
 			destination,
+			directoryContext:
+				drivePath?.type === "linked" && item.type === "directory" ? linkedDirectoryContext(item.data.uuid) : undefined,
 			awaitExternalCompletionBeforeMarkingAsFinished: () =>
 				Platform.select({
 					android: gate.wait(),

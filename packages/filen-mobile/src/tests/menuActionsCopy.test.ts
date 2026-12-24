@@ -289,6 +289,18 @@ describe("link-view Download", () => {
 		vi.mocked(buildDownloadSubButtons).mockReturnValue([{ id: "downloadToDevice", title: "download_to_device" }])
 	})
 
+	it("tells the download which view it starts from", () => {
+		idsFor("directory", "linked")
+
+		expect(buildDownloadSubButtons).toHaveBeenLastCalledWith(expect.objectContaining({ drivePath: makeDrivePath("linked") }))
+	})
+
+	it("reads the account's own link as its own drive", () => {
+		createMenuButtons({ item: makeItem("directory"), drivePath: makeDrivePath("linked"), isStoredOffline: false, linkOwned: true, t })
+
+		expect(buildDownloadSubButtons).toHaveBeenLastCalledWith(expect.objectContaining({ drivePath: undefined }))
+	})
+
 	for (const itemType of ["file", "directory"] as const) {
 		it(`${itemType}: offered while the link allows downloads, and nothing under it is built when it doesn't`, () => {
 			expect(idsFor(itemType, "linked")).toEqual(expect.arrayContaining(["download", "downloadToDevice"]))

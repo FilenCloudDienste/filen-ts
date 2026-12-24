@@ -70,8 +70,10 @@ export function createMenuButtons({
 	drivePath,
 	isStoredOffline,
 	isPreview,
+	isNoPreviewPage,
 	clipboard,
 	linkSaveable,
+	linkOwned,
 	isSelected,
 	selectable = true,
 	verdict,
@@ -84,10 +86,14 @@ export function createMenuButtons({
 	// destructive actions that remove the previewed item pop the preview on success.
 	// List-row menus leave this false (they must NOT pop the underlying list).
 	isPreview?: boolean
+	// True while that preview shows its no-preview page: no viewer takes the file.
+	isNoPreviewPage?: boolean
 	// The drive clipboard, for "Paste into" on directory rows; callers without one offer no paste.
 	clipboard?: DriveClipboardEntry | null
 	// A link view whose link may be saved (useLinkSaveable): not the account's own, downloads allowed.
 	linkSaveable?: boolean
+	// A link view of the account's own link (useLinkOwned), undefined until that is known.
+	linkOwned?: boolean
 	// Passed in rather than read from the store so it is part of the callers' compiler memo key.
 	isSelected?: boolean
 	// False for a single item shown without a list, where a selection could neither be seen nor used.
@@ -176,10 +182,10 @@ export function createMenuButtons({
 	}
 
 	// A file nothing recognises may still be text (a config with an odd extension, a log): offer the read-only
-	// text viewer, within its size cap. Not inside the preview, which already shows the file, and not for one a
-	// read of its content already recognised (a transport stream iOS does not play).
+	// text viewer, within its size cap. Inside the preview only on its no-preview page, since any other page already
+	// shows the file, and not for one a read of its content already recognised (a transport stream iOS does not play).
 	if (
-		!isPreview &&
+		(!isPreview || isNoPreviewPage) &&
 		previewType === "unknown" &&
 		fileKind?.source !== "sniff" &&
 		isFileItem(item) &&
@@ -191,6 +197,13 @@ export function createMenuButtons({
 			title: t("open_as_text"),
 			icon: "text",
 			onPress: () => {
+				// open() ignores a call while a preview is on screen.
+				if (isPreview) {
+					useDrivePreviewStore.getState().showAsText(item.data.uuid)
+
+					return
+				}
+
 				useDrivePreviewStore.getState().open({
 					initialItem: {
 						type: "drive",
@@ -210,6 +223,8 @@ export function createMenuButtons({
 	const downloadSubButtons = linkAllowsDownload(drivePath, item)
 		? buildDownloadSubButtons({
 				item,
+				// A link lists less than its owner's drive holds, and can expire: an own one downloads as the drive.
+				drivePath: linkOwned ? undefined : drivePath,
 				isStoredOffline,
 				parentForOfflineStorage,
 				// By name alone: save-to-photos is its one consumer, and the OS photo library reads a file's

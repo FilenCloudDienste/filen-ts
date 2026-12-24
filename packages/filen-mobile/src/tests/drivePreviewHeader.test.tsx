@@ -8,6 +8,7 @@ const h = vi.hoisted(() => ({
 	platform: { OS: "ios" as "ios" | "android" },
 	previewType: "image" as PreviewType,
 	needsSniff: false,
+	menuProps: vi.fn(),
 	store: {
 		currentItem: null as unknown,
 		drivePath: null,
@@ -69,7 +70,17 @@ vi.mock("@/components/ui/safeAreaView", () => ({ default: Host.create() }))
 vi.mock("@/components/ui/text", () => ({ default: Host.create("title") }))
 vi.mock("@/components/ui/pressables", () => ({ PressableScale: Host.create("close") }))
 vi.mock("@/components/ui/menu", () => ({ default: Host.create("menu") }))
-vi.mock("@/features/drive/components/item/menu", () => ({ default: Host.create("menu") }))
+vi.mock("@/features/drive/components/item/menu", () => {
+	const Menu = Host.create("menu")
+
+	return {
+		default: (props: { children?: ReactNode }) => {
+			h.menuProps(props)
+
+			return <Menu>{props.children}</Menu>
+		}
+	}
+})
 vi.mock("@/features/offline/hooks/useIsItemStoredOffline", () => ({ default: () => false }))
 vi.mock("@/hooks/useResolveClassNames", () => ({
 	useResolveClassNames: (className: string) => ({ color: className, backgroundColor: className })
@@ -151,5 +162,23 @@ describe("the preview header's colors", () => {
 		h.needsSniff = true
 
 		expect(renderHeader().getByTestId("title").className).toContain("text-white")
+	})
+})
+
+describe("the preview header's item menu", () => {
+	const drivePage = { type: "drive", data: { data: { uuid: "a" } } }
+
+	it.each<[string, PreviewType, object, boolean]>([
+		["a file no viewer takes", "unknown", drivePage, true],
+		["the same file shown as text", "text", { ...drivePage, asText: true }, false],
+		["an image", "image", drivePage, false],
+		["a stream the platform does not play", "unknown", { ...drivePage, unplayable: true }, false]
+	])("tells the menu whether %s is on the no-preview page", (_name, previewType, item, expected) => {
+		h.previewType = previewType
+		h.store.currentItem = item
+
+		renderHeader()
+
+		expect(h.menuProps).toHaveBeenLastCalledWith(expect.objectContaining({ isPreview: true, isNoPreviewPage: expected }))
 	})
 })

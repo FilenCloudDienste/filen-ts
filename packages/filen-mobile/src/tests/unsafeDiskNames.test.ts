@@ -20,6 +20,8 @@ vi.mock("@filen/shared", async () => await import("@/tests/mocks/filenShared"))
 
 vi.mock("@/constants", async () => await import("@/tests/mocks/constants"))
 
+vi.mock("@filen/sdk-rs", async () => await import("@/tests/mocks/sdkRs"))
+
 vi.mock("react-native-blob-util", () => ({
 	default: {
 		media: { copyToMediaStore: mockCopyToMediaStore },

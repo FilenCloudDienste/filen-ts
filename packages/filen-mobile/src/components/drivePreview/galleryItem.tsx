@@ -98,7 +98,8 @@ const GalleryItem = ({
 
 		switch (previewType) {
 			case "unknown": {
-				// A drive file only reaches here as a transport stream the platform does not play (iOS).
+				// A drive file no viewer takes, or a transport stream the platform does not play (iOS). Nothing is read
+				// for it; the header menu offers "Open as text" and the downloads.
 				return info.item.type === "drive" ? (
 					<ListEmpty
 						icon="eye-off-outline"

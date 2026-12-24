@@ -191,6 +191,17 @@ describe("GalleryItem — URL resolution only for URL-rendered types", () => {
 	})
 })
 
+describe("GalleryItem — a file no viewer takes", () => {
+	it("shows the no-preview page on the black backdrop and resolves no URL", () => {
+		mockUseFileUrlQuery.mockReset().mockReturnValue({ status: "pending", fetchStatus: "idle", data: undefined })
+
+		const { container } = renderItem("archive.zip")
+
+		expect(container.querySelector("[data-testid='no-preview']")?.getAttribute("data-on-black")).toBe("true")
+		expect(mockUseFileUrlQuery).toHaveBeenCalledWith(expect.objectContaining({ type: "drive" }), { enabled: false })
+	})
+})
+
 describe("GalleryItem — rawImage", () => {
 	beforeEach(() => {
 		mockUseFileUrlQuery.mockReset().mockReturnValue({ status: "pending", data: undefined })

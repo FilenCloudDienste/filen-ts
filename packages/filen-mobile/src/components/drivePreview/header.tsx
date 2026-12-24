@@ -197,6 +197,7 @@ const GalleryHeader = ({
 									}
 									isStoredOffline={isStoredOffline}
 									isPreview={true}
+									isNoPreviewPage={currentItemPreviewType === "unknown" && !currentItem.unplayable}
 								>
 									<HeaderMenuTrigger
 										plain={plainIcons}

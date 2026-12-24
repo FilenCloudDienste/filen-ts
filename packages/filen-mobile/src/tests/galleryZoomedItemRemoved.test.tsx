@@ -13,6 +13,7 @@ type ListProps = {
 const h = vi.hoisted(() => ({
 	list: null as unknown,
 	bars: null as unknown,
+	gesture: null as unknown,
 	focused: true,
 	unlock: vi.fn(async () => {}),
 	lock: vi.fn(async () => {})
@@ -38,7 +39,11 @@ vi.mock("react-native-edge-to-edge", () => ({
 	}
 }))
 vi.mock("react-native-gesture-handler", () => ({
-	GestureDetector: ({ children }: { children: React.ReactNode }) => children,
+	GestureDetector: ({ gesture, children }: { gesture: unknown; children: React.ReactNode }) => {
+		h.gesture = gesture
+
+		return children
+	},
 	GestureStateManager: {},
 	usePanGesture: (config: unknown) => config
 }))
@@ -74,9 +79,9 @@ vi.mock("@/lib/logger", async () => await import("@/tests/mocks/logger"))
 vi.mock("@/lib/router", () => ({ router: { canGoBack: () => true, back: vi.fn(), push: vi.fn() } }))
 vi.mock("@/lib/fileKindVerdicts", () => ({ default: { get: () => undefined } }))
 vi.mock("@/lib/previewType", () => ({
-	getPreviewType: () => "image",
-	isImagePreviewType: () => true,
-	isUncheckedTransportStream: () => false
+	getPreviewType: (name: string) => (name.endsWith(".zip") || name.endsWith(".m2ts") ? "unknown" : "image"),
+	isImagePreviewType: (type: string) => type === "image",
+	isUncheckedTransportStream: (name: string) => name.endsWith(".m2ts")
 }))
 vi.mock("@/features/drive/driveSelectors", () => ({ isFileItem: () => true }))
 vi.mock("@/components/ui/view", () => ({ default: ({ children }: { children?: React.ReactNode }) => <div>{children}</div> }))
@@ -155,6 +160,36 @@ describe("removing a file while the gallery is zoomed in", () => {
 		expect(list().scrollEnabled).toBe(false)
 		expect(pageProps().galleryZoomScale.value).toBe(2)
 		expect(h.unlock).not.toHaveBeenCalled()
+	})
+})
+
+describe("swiping down to close", () => {
+	const showAlone = (name: string, asText?: boolean) => {
+		const item = {
+			type: "drive",
+			data: { type: "file", data: { uuid: "z", size: 1n, decryptedMeta: { name } } },
+			asText
+		} as unknown as GalleryItemTagged
+
+		act(() => useDrivePreviewStore.setState({ items: [item], currentItem: item, currentIndex: 0, initialScrollIndex: 0 }))
+	}
+
+	it("closes the no-preview page, until its file is shown as text", () => {
+		showAlone("archive.zip")
+		render(<Gallery />)
+
+		expect(h.gesture).toMatchObject({ enabled: true })
+
+		act(() => useDrivePreviewStore.getState().showAsText("z"))
+
+		expect(h.gesture).toMatchObject({ enabled: false })
+	})
+
+	it("stays off while a read still decides what the page shows", () => {
+		showAlone("clip.m2ts")
+		render(<Gallery />)
+
+		expect(h.gesture).toMatchObject({ enabled: false })
 	})
 })
 

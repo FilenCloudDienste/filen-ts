@@ -559,6 +559,7 @@ const Gallery = () => {
 	const isImage = isImagePreviewType(previewType)
 	const isVideo = previewType === "video"
 	const isAudio = previewType === "audio"
+	const isNoPreview = previewType === "unknown" && !needsSniff
 
 	const onSingleTap = () => {
 		if (!isImage) {
@@ -638,7 +639,7 @@ const Gallery = () => {
 		goBackFromGestureDismiss,
 		onDismissGestureStart,
 		onDismissGestureEnd,
-		isImage || isVideo || isAudio || items.length === 0
+		isImage || isVideo || isAudio || isNoPreview || items.length === 0
 	)
 
 	useEffect(() => {

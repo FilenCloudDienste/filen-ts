@@ -1,4 +1,4 @@
-import { AnyDirWithContext, AnyFile, AnyNormalDir, AnySharedDir, AnySharedDirWithContext } from "@filen/sdk-rs"
+import { AnyDirWithContext, AnyFile, AnyLinkedDirWithContext, AnyNormalDir, AnySharedDir, AnySharedDirWithContext } from "@filen/sdk-rs"
 import type { DriveItem, DriveItemDirectoryExtracted } from "@/types"
 import cache from "@/lib/cache"
 import { unwrapParentUuid } from "@/lib/sdkUnwrap"
@@ -62,6 +62,25 @@ export function tryDriveItemToAnyDirWithContext(item: DriveItemDirectoryExtracte
 			)
 		}
 	}
+}
+
+// A directory listed inside a public link, read through that link: its owner's endpoints refuse every other account.
+// Undefined for one held as the account's own, which its own drive reads in full, and for one whose link is not held.
+// An own directory never listed in the drive is not recognised here: the caller checks whose the link is. For link views
+// only: the link's listing of an own directory can be incomplete, which offline sync and copies must never act on.
+export function linkedDirectoryContext(uuid: string): AnyDirWithContext | undefined {
+	const linked = cache.directoryUuidToAnyLinkedDirWithMeta.get(uuid)
+
+	if (!linked || cache.directoryUuidToAnyNormalDir.has(uuid)) {
+		return undefined
+	}
+
+	return new AnyDirWithContext.Linked(
+		AnyLinkedDirWithContext.new({
+			dir: linked.dir,
+			link: linked.meta
+		})
+	)
 }
 
 export function driveItemToAnyDirWithContext(item: DriveItemDirectoryExtracted): AnyDirWithContext {

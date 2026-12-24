@@ -6,7 +6,7 @@ import { useTranslation } from "react-i18next"
 import { createMenuButtons } from "@/features/drive/components/item/menuActions"
 import useDriveClipboardStore from "@/features/drive/store/useDriveClipboard.store"
 import { offersPasteInto } from "@/features/drive/components/clipboardMenu"
-import useLinkSaveable from "@/features/drive/hooks/useLinkSaveable"
+import { useLinkOwned } from "@/features/drive/hooks/useLinkSaveable"
 import { linkSaveTarget } from "@/features/drive/linkedSave"
 import { type ContentVerdict } from "@filen/shared"
 
@@ -24,6 +24,8 @@ type MenuProps = {
 	style?: StyleProp<ViewStyle>
 	// Set by the preview (gallery) header so destructive actions close the preview on success.
 	isPreview?: boolean
+	// Set by the preview header while its page is the no-preview one (createMenuButtons).
+	isNoPreviewPage?: boolean
 	previewBackground?: boolean
 	isSelected?: boolean
 	// The file's content verdict as its row holds it (useFileKindVerdict); the store's at render when absent.
@@ -43,11 +45,13 @@ const MenuInner = ({
 	disabled,
 	style,
 	isPreview,
+	isNoPreviewPage,
 	previewBackground,
 	isSelected,
 	verdict,
-	linkSaveable
-}: MenuProps & { linkSaveable?: boolean }) => {
+	linkSaveable,
+	linkOwned
+}: MenuProps & { linkSaveable?: boolean; linkOwned?: boolean }) => {
 	const { t } = useTranslation()
 	// Only rows offering "Paste into" re-render when the clipboard changes.
 	const followsClipboard = !disabled && offersPasteInto(drivePath, item)
@@ -59,8 +63,10 @@ const MenuInner = ({
 				drivePath,
 				isStoredOffline,
 				isPreview,
+				isNoPreviewPage,
 				clipboard,
 				linkSaveable,
+				linkOwned,
 				isSelected,
 				verdict,
 				t
@@ -84,14 +90,15 @@ const MenuInner = ({
 	)
 }
 
-// Only link views ask whether the link may be saved, so rows elsewhere pay for no query observer.
+// Only link views ask whose the link is, so rows elsewhere pay for no query observer.
 const LinkedMenu = (props: MenuProps) => {
-	const linkSaveable = useLinkSaveable(props.disabled ? null : linkSaveTarget(props.drivePath, props.item))
+	const linkOwned = useLinkOwned(props.disabled ? null : linkSaveTarget(props.drivePath, props.item))
 
 	return (
 		<MenuInner
 			{...props}
-			linkSaveable={linkSaveable}
+			linkSaveable={linkOwned === false}
+			linkOwned={linkOwned}
 		/>
 	)
 }

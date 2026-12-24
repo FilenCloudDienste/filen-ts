@@ -2212,6 +2212,24 @@ describe("Transfers", () => {
 				expect(result).not.toBeNull()
 			})
 
+			it("hands a caller's directoryContext to the SDK in place of the item's own", async () => {
+				const item = { type: "directory" as const, data: { uuid: "dir-uuid" } }
+				const directoryContext = { tag: "Linked", inner: [{ dir: "dir", link: "link" }] }
+
+				await transfers.download({
+					item: item as any,
+					destination: new FsDirectory("file:///document/destdir"),
+					directoryContext: directoryContext as any
+				})
+				await transfers.download({
+					item: item as any,
+					destination: new FsDirectory("file:///document/destdir")
+				})
+
+				expect(mockDownloadDirRecursively.mock.calls[0]?.[2]).toBe(directoryContext)
+				expect((mockDownloadDirRecursively.mock.calls[1]?.[2] as any).tag).toBe("Normal")
+			})
+
 			// Regression: a sharedDirectory (non-root) download must target the CHILD directory itself
 			// (item.data), borrowing only the shareInfo from the cached parent — NOT the parent's whole
 			// AnySharedDirWithContext, which would download the parent's (larger) tree.
