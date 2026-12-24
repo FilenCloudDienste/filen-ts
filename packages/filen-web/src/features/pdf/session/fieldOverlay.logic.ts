@@ -127,6 +127,26 @@ export function pdfjsFields(annotations: readonly unknown[]): OverlayField[] {
 	return fields
 }
 
+const FILLABLE_TYPES: ReadonlySet<unknown> = new Set(["text", "checkbox", "radiobutton", "combobox", "listbox"])
+
+// The first page (1-based) with a field to fill, from pdf.js's field objects (getFieldObjects), null without one: of
+// the kinds pdfjsFields gives a control, not hidden, read-only or a password.
+export function firstFillablePage(fields: ReadonlyMap<string, readonly unknown[]> | null): number | null {
+	let first: number | null = null
+
+	for (const field of [...(fields?.values() ?? [])].flat()) {
+		if (!isRecord(field) || !FILLABLE_TYPES.has(field["type"]) || objectNumber(field["id"]) === null) continue
+		if (field["editable"] !== true || field["hidden"] === true || field["password"] === true) continue
+
+		const page = field["page"]
+
+		// -1: on no page.
+		if (typeof page === "number" && page >= 0 && (first === null || page < first - 1)) first = page + 1
+	}
+
+	return first
+}
+
 const ENGINE_KINDS: Readonly<Partial<Record<PdfWidgetSummary["type"], PdfFormControlKind>>> = {
 	text: "text",
 	checkbox: "checkbox",

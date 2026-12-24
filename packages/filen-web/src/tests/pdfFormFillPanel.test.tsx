@@ -1,7 +1,8 @@
 // @vitest-environment happy-dom
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { toast } from "sonner"
 import { formFillPlan, type FormFillField } from "@filen/shared/assistant"
 import type { PdfWidgetSummary } from "@filen/office/core/pdfedit"
 import type { PdfDomDocument } from "@filen/office/react/pdf"
@@ -29,20 +30,23 @@ let unregister: () => void
 
 // What the model answers, as lines over the offered fields.
 let modelLines = ""
+// Holds the model's answer back until it resolves.
+let answer: Promise<void> = Promise.resolve()
 
 beforeEach(() => {
 	requests = []
+	answer = Promise.resolve()
 	unregister = registerAssistantFormFiller({
 		run: request => {
 			requests.push(request)
 
-			return Promise.resolve({
+			return answer.then(() => ({
 				ok: true,
 				...formFillPlan(request.fields, modelLines, request.details),
 				offered: request.fields,
 				left: [],
 				truncated: false
-			})
+			}))
 		},
 		shutdown: () => undefined
 	})
@@ -102,19 +106,29 @@ function mount() {
 		getTextContent: () => Promise.resolve({ items: [{ str: "Full name:", transform: [12, 0, 0, 12, 40, 694], width: 70, height: 12 }] })
 	}
 	const document = { getPage: () => Promise.resolve(page) } as unknown as PdfDomDocument
-	const dispatch = vi.fn(() => Promise.resolve({}))
+	const dispatch = vi.fn((): Promise<object> => Promise.resolve({}))
 	const session = { engine: { call: () => Promise.resolve([{ page: 0, widgets: [widget(7), widget(8)] }]) }, dispatch }
 	const finish = vi.fn()
+	const listeners = new Set<() => void>()
+	let pageInView = { current: 0 }
 	const context = {
 		swap: {},
 		snapshot: null,
+		pages: {
+			subscribe: (listener: () => void) => {
+				listeners.add(listener)
+
+				return () => listeners.delete(listener)
+			},
+			getSnapshot: () => pageInView
+		},
 		edit: (change: (session: unknown) => Promise<unknown>) => {
 			void change(session)
 		},
 		finish
 	} as unknown as PdfToolContext
 
-	render(
+	const { unmount } = render(
 		<FormFillPanel
 			context={context}
 			document={document}
@@ -123,7 +137,33 @@ function mount() {
 		/>
 	)
 
-	return { dispatch, finish }
+	return {
+		dispatch,
+		finish,
+		unmount,
+		showPage: (current: number) => {
+			act(() => {
+				pageInView = { current }
+
+				for (const listener of listeners) listener()
+			})
+		}
+	}
+}
+
+// A promise and what resolves it.
+function held<T>() {
+	let release: (value: T) => void = () => undefined
+	const promise = new Promise<T>(resolve => {
+		release = resolve
+	})
+
+	return { promise, release }
+}
+
+async function startMatch(text: string): Promise<void> {
+	fireEvent.change(await screen.findByRole("textbox", { name: previewPdfForms.previewPdfFormFillDetails }), { target: { value: text } })
+	fireEvent.click(screen.getByRole("button", { name: previewPdfForms.previewPdfFormFillRun }))
 }
 
 describe("the form fill panel", () => {
@@ -164,5 +204,101 @@ describe("the form fill panel", () => {
 		await screen.findByText("Will fill (1)")
 		expect(screen.getByText(/Full name \(value not in your details\)/u)).toBeTruthy()
 		expect(screen.getByRole("button", { name: "Fill 1 field" })).toBeTruthy()
+	})
+
+	it("stops the match and drops its answer when another page comes into view", async () => {
+		modelLines = "1: Jane Doe\n"
+
+		const first = held<undefined>()
+
+		answer = first.promise
+
+		const { showPage } = mount()
+
+		await startMatch("Jane Doe")
+		expect(requests[0]?.signal.aborted).toBe(false)
+
+		showPage(1)
+		expect(requests[0]?.signal.aborted).toBe(true)
+
+		// The new page's own match keeps running when the old one answers.
+		const second = held<undefined>()
+
+		answer = second.promise
+		await startMatch("Jane Doe")
+		await act(async () => {
+			first.release(undefined)
+			await first.promise
+		})
+		expect(screen.queryByText("Will fill (1)")).toBeNull()
+		expect(screen.getByText(previewPdfForms.previewPdfFormFillMatching)).toBeTruthy()
+		expect(requests[1]?.signal.aborted).toBe(false)
+
+		second.release(undefined)
+		expect(await screen.findByText("Will fill (1)")).toBeTruthy()
+	})
+
+	it("stops the match when the panel closes", async () => {
+		answer = new Promise(() => undefined)
+
+		const { unmount } = mount()
+
+		await startMatch("Jane Doe")
+		unmount()
+		expect(requests[0]?.signal.aborted).toBe(true)
+	})
+
+	it("reports a fill that lands after a page change, and never closes a tool opened since the panel went", async () => {
+		modelLines = "1: Jane Doe\n"
+
+		const success = vi.spyOn(toast, "success")
+
+		for (const leave of ["page", "close"] as const) {
+			success.mockClear()
+
+			const { dispatch, finish, showPage, unmount } = mount()
+			const written = held<object>()
+
+			dispatch.mockReturnValue(written.promise)
+			await startMatch("Jane Doe")
+			fireEvent.click(await screen.findByRole("button", { name: "Fill 1 field" }))
+			await waitFor(() => {
+				expect(dispatch).toHaveBeenCalled()
+			})
+
+			if (leave === "page") showPage(1)
+			else unmount()
+
+			await act(async () => {
+				written.release({})
+				await written.promise
+			})
+			await waitFor(() => {
+				expect(success).toHaveBeenCalledTimes(1)
+			})
+			expect(finish).toHaveBeenCalledTimes(leave === "page" ? 1 : 0)
+			cleanup()
+		}
+	})
+
+	it("says nothing about a failed fill under another page", async () => {
+		modelLines = "1: Jane Doe\n"
+
+		const { dispatch, finish, showPage } = mount()
+		const written = held<object>()
+
+		dispatch.mockReturnValue(written.promise.then(() => Promise.reject(new Error("no"))))
+		await startMatch("Jane Doe")
+		fireEvent.click(await screen.findByRole("button", { name: "Fill 1 field" }))
+		await waitFor(() => {
+			expect(dispatch).toHaveBeenCalled()
+		})
+		showPage(1)
+		written.release({})
+		await act(() => new Promise(resolve => setTimeout(resolve, 5)))
+
+		expect(finish).not.toHaveBeenCalled()
+		expect(screen.queryByRole("alert")).toBeNull()
+		expect(screen.queryByText("Will fill (1)")).toBeNull()
 	})
 })

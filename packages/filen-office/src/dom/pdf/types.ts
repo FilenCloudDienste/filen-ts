@@ -83,6 +83,8 @@ export interface PdfDocument<S = unknown> {
 	getPermissions?(): Promise<ReadonlySet<number> | null>
 	// The signatures' metadata (field name, /ByteRange, ...) from the AcroForm alone, no page loaded; null when unsigned.
 	getSignatures?(): Promise<unknown[] | null>
+	// The AcroForm's fields by name, each a widget with its 0-based `page`; null without any. pdf.js's documents only.
+	getFieldObjects?(): Promise<ReadonlyMap<string, readonly unknown[]> | null>
 	// The optional content groups' visibility (a new config per call), for rendering and the layers list. pdf.js's
 	// documents only.
 	getOptionalContentConfig?(params?: { readonly intent?: string }): Promise<unknown>

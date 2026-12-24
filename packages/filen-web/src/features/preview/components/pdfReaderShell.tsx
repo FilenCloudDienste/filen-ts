@@ -667,6 +667,9 @@ export function PdfReaderShell({
 					document={document}
 					snapshot={edit.snapshot}
 					scrollerRef={viewer.pages.scrollerRef}
+					onGoToPage={page => {
+						viewer.dispatch({ type: "page.goto", page, instant: true })
+					}}
 					onFill={
 						FORM_FILL_TOOL.enabledWhen(edit.policy).enabled
 							? () => {

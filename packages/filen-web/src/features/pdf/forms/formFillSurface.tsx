@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, useSyncExternalStore } from "react"
+import { useEffect, useId, useRef, useState, useSyncExternalStore } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
 import { SparklesIcon, TriangleAlertIcon } from "lucide-react"
@@ -121,6 +121,19 @@ export function FormFillPanel({ context, document }: PdfToolPanelProps) {
 		}
 	}, [document, engine, widgets, source, page, form, context.swap])
 
+	// The match under way: over with the page it was started for, and with the panel.
+	const matching = useRef<AbortController | null>(null)
+	const shown = useRef<number | null>(null)
+
+	useEffect(() => {
+		shown.current = page
+
+		return () => {
+			shown.current = null
+			matching.current?.abort()
+		}
+	}, [page])
+
 	const review = phase.kind === "review" || phase.kind === "applying" ? phase : null
 	const checked = review === null ? [] : review.result.fill.filter(entry => !review.unchecked.has(entry.field.id))
 
@@ -139,14 +152,19 @@ export function FormFillPanel({ context, document }: PdfToolPanelProps) {
 	async function match(): Promise<void> {
 		if (view === null || view.offered.length === 0 || details.trim().length === 0) return
 
+		const controller = new AbortController()
+
+		matching.current = controller
 		setProblem(null)
 		setPhase({ kind: "matching" })
 
 		const outcome = await fillAssistantForm({
 			fields: view.offered.map(candidate => candidate.fill),
 			details,
-			signal: new AbortController().signal
+			signal: controller.signal
 		})
+
+		if (controller.signal.aborted) return
 
 		if (!outcome.ok) {
 			setPhase({ kind: "details" })
@@ -176,10 +194,15 @@ export function FormFillPanel({ context, document }: PdfToolPanelProps) {
 
 		if (outcome?.ok === true) {
 			toast.success(t("previewPdfFormFillDone", { count: outcome.filled }))
-			context.finish()
+
+			// Closed meanwhile: the tool in effect is another one.
+			if (shown.current !== null) context.finish()
 
 			return
 		}
+
+		// Another page's by now, or closed.
+		if (shown.current !== page) return
 
 		setPhase({ kind: "review", result, unchecked })
 
