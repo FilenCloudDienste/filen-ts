@@ -56,6 +56,16 @@ describe("cell styles", () => {
 		expect(styleSwatchCss({ top: { style: "double", color: 0 } }).borderTop).toBe("3px double #000000")
 	})
 
+	it("keeps a font colour legible on the app's surface without a fill, and as the file has it on one", () => {
+		expect(styleSwatchCss({ color: 0 }).color).toBe("light-dark(#000000, var(--foreground))")
+		expect(styleSwatchCss({ color: 0xffffff }).color).toBe("light-dark(var(--foreground), #ffffff)")
+		expect(styleSwatchCss({ color: 0xffffff, fill: 0x4472c4 }).color).toBe("#ffffff")
+		expect(styleSwatchCss({ color: 0, pattern: { type: "gray125", color: 0, background: 0xffffff } }).color).toBe("#000000")
+		// Automatic: the surface's own text colour, black on a fill as in the grid.
+		expect(styleSwatchCss({}).color).toBeUndefined()
+		expect(styleSwatchCss({ fill: 0xffffcc }).color).toBe("#000000")
+	})
+
 	it("refuses an empty, too long or taken name, and suggests the first free one", () => {
 		expect(styleNameProblem("  ", STYLES)).toBe("empty")
 		expect(styleNameProblem("x".repeat(256), STYLES)).toBe("tooLong")

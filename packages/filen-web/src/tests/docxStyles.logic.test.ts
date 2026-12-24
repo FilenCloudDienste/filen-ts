@@ -150,6 +150,28 @@ describe("docx styles: the style dialog", () => {
 		expect(styleDialogCommand(null, initial, { ...initial, name: "  " })).toBeNull()
 	})
 
+	it("sends the automatic colour over a base that has one, and for a style based on nothing", () => {
+		const blue = styleFormOf({ ...VALUES, color: "2F5496" })
+
+		expect(styleDialogCommand("BodyCopy", blue, { ...blue, color: "" })).toEqual({
+			type: "style.modify",
+			styleId: "BodyCopy",
+			definition: { color: "auto" }
+		})
+
+		const created = styleDialogCommand(null, blue, { ...blue, name: "Plain", basedOn: "Heading1", color: "" }, blue)
+
+		expect(created?.type === "style.create" ? created.definition : undefined).toEqual({ basedOn: "Heading1", color: "auto" })
+
+		const plain = styleFormOf(VALUES)
+		const same = styleDialogCommand(null, plain, { ...plain, name: "Plain", bold: true }, plain)
+		const loose = styleDialogCommand(null, plain, { ...plain, name: "Loose", basedOn: "" }, null)
+
+		expect(same?.type === "style.create" ? same.definition : undefined).toEqual({ basedOn: "Normal", bold: true })
+		// The document's defaults still reach a style based on nothing.
+		expect(loose?.type === "style.create" ? loose.definition : undefined).toMatchObject({ basedOn: null, color: "auto" })
+	})
+
 	it("names a new style with the first number no style has", () => {
 		const taken = new Set(["style1", "style2"])
 
@@ -192,5 +214,11 @@ describe("docx styles: the style dialog", () => {
 				lineSpacing: { rule: "auto", value: 360 }
 			}
 		})
+	})
+
+	it("updates a coloured style to automatic text as the automatic colour", () => {
+		const command = matchSelectionCommand({ ...VALUES, color: "2F5496" }, snapshot())
+
+		expect(command?.type === "style.modify" ? command.definition.color : undefined).toBe("auto")
 	})
 })

@@ -3,7 +3,7 @@ import { TextSelection } from "prosemirror-state"
 import { describe, expect, it } from "vitest"
 import { decodeUtf8 } from "@filen/office/core/xml"
 import { parseDocxEditorCommand } from "@filen/office/core/docx/edit"
-import { docxStyleList, type PagedEditor } from "@filen/office/core/docx/paged"
+import { docxStyleList, docxStyleValues, type PagedEditor } from "@filen/office/core/docx/paged"
 import { translateOdt } from "../core/odt/index"
 import { bytesSource } from "@filen/office/core/opc"
 import { readRtf } from "../core/rtf/index"
@@ -92,6 +92,34 @@ describe("style definitions in RTF", () => {
 		expect(body.indexOf(`<w:pStyle w:val="${style[1]}"/>`)).toBeLessThan(body.indexOf("First paragraph"))
 	})
 
+	it("saves a new style's automatic colour over a coloured base", async () => {
+		const editing = await editRtf(
+			latin1(
+				"{\\rtf1\\ansi\\ansicpg1252\\deff0{\\fonttbl{\\f0\\froman Times New Roman;}}{\\colortbl;\\red47\\green84\\blue150;}" +
+					"{\\stylesheet{\\s0\\f0\\fs24 Normal;}{\\s1\\sbasedon0\\f0\\fs24\\cf1 Lead;}}" +
+					"\\pard\\plain\\s1\\f0\\fs24\\cf1 First paragraph\\par\n\\pard\\plain\\f0\\fs24 Second paragraph\\par\n}"
+			)
+		)
+		const lead = idOf(editing.editor, "Lead")
+
+		selectFirst(editing.editor)
+		expect(
+			await run(editing.editor, {
+				type: "style.create",
+				kind: "paragraph",
+				name: "Callout",
+				definition: { basedOn: lead, color: "auto" }
+			})
+		).toBe(true)
+		expect(docxStyleValues(editing.editor, lead)?.color).toBe("2F5496")
+		expect(docxStyleValues(editing.editor, idOf(editing.editor, "Callout"))?.color).toBeNull()
+
+		const reopened = await editRtf((await saveRtf(editing)).bytes)
+
+		expect(docxStyleValues(reopened.editor, idOf(reopened.editor, "Lead"))?.color).toBe("2F5496")
+		expect(docxStyleValues(reopened.editor, idOf(reopened.editor, "Callout"))?.color).toBeNull()
+	})
+
 	it("refuses a changed definition of the file's own style with its own reason", async () => {
 		// As a WordprocessingML document's editor would: the change reaches the RTF writer.
 		const editing = await editRtf(RTF, { format: "docx" })
@@ -140,5 +168,34 @@ describe("style definitions in ODT", () => {
 		expect(leadXml).toContain("<w:b/>")
 		expect(leadXml).toContain("<w:i/>")
 		expect(calloutXml).toContain('<w:jc w:val="center"/>')
+	})
+
+	it("saves an automatic colour over a coloured base, in a changed style and a new one", async () => {
+		const styles =
+			STYLES.replace('<style:text-properties fo:font-style="italic"/>', '<style:text-properties fo:color="#2f5496"/>') +
+			'<style:style style:name="Sub" style:family="paragraph" style:parent-style-name="Lead"/>'
+		const editing = await editOdt(
+			odtBytes({ styles, body: '<text:p text:style-name="Sub">First paragraph</text:p><text:p>Second paragraph</text:p>' })
+		)
+		const lead = idOf(editing.editor, "Lead")
+		const sub = idOf(editing.editor, "Sub")
+
+		expect(docxStyleValues(editing.editor, sub)?.color).toBe("2F5496")
+		expect(await run(editing.editor, { type: "style.modify", styleId: sub, definition: { color: "auto" } })).toBe(true)
+		selectFirst(editing.editor)
+		expect(
+			await run(editing.editor, {
+				type: "style.create",
+				kind: "paragraph",
+				name: "Callout",
+				definition: { basedOn: lead, color: "auto" }
+			})
+		).toBe(true)
+
+		const reopened = await editOdt((await saveOdt(editing)).bytes)
+
+		expect(docxStyleValues(reopened.editor, idOf(reopened.editor, "Lead"))?.color).toBe("2F5496")
+		expect(docxStyleValues(reopened.editor, idOf(reopened.editor, "Sub"))?.color).toBeNull()
+		expect(docxStyleValues(reopened.editor, idOf(reopened.editor, "Callout"))?.color).toBeNull()
 	})
 })

@@ -5,6 +5,7 @@ import type { SheetCellStyleEntry } from "@filen/office/core/sheet"
 import type { SheetGridModel } from "@filen/office/react/sheet"
 import { cn } from "@filen/shared"
 import { FormDialog } from "@/components/dialogs/formDialog"
+import { REVEAL_CLASS } from "@/components/rowReveal"
 import { Button } from "@/components/ui/button"
 import {
 	DropdownMenu,
@@ -380,7 +381,7 @@ function CellStyleRow({
 								size="icon-sm"
 								aria-label={t("previewSheetCellStyleActions", { name: style.name })}
 								disabled={!canEdit}
-								className="shrink-0 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 aria-expanded:opacity-100"
+								className={REVEAL_CLASS.plain}
 							/>
 						}
 					>

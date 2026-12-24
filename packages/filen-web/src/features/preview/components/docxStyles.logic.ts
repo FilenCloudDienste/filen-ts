@@ -219,8 +219,9 @@ export function styleDefinitionOf(initial: DocxStyleForm | null, form: DocxStyle
 		}
 	}
 
-	if (changed("color") && (form.color !== "" || !creating)) {
-		out["color"] = form.color === "" ? null : form.color
+	// Automatic is a colour of its own, not the base's or the document defaults'.
+	if (changed("color")) {
+		out["color"] = form.color === "" ? "auto" : form.color
 	}
 
 	if (form.kind === "paragraph") {

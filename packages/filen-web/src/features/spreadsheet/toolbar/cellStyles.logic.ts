@@ -6,6 +6,7 @@ import {
 	type SheetCellStyleGroup,
 	type SheetRenderStyle
 } from "@filen/office/core/sheet"
+import { legibleColor } from "@/features/office/lib/legibleColor"
 import { cssColor } from "@/features/spreadsheet/tabs/sheetTabs.logic"
 import type { PreviewKey } from "@/lib/i18n"
 
@@ -49,16 +50,18 @@ function borderCss(line: SheetBorderLine | undefined): string | undefined {
 }
 
 // How a swatch shows a style: its font's weight, slant, lines and colour, its fill and borders, its size bounded
-// so a title stays a swatch. The file's font family is not put into CSS.
+// so a title stays a swatch. The file's font family is not put into CSS. On a fill the text is as in the grid
+// (automatic: black); without one it is on the app's surface.
 export function styleSwatchCss(look: SheetRenderStyle): CSSProperties {
 	const lines = [look.underline === undefined ? "" : "underline", look.strike === true ? "line-through" : ""].filter(line => line !== "")
+	const filled = look.fill !== undefined || look.pattern !== undefined
 
 	return {
 		fontWeight: look.bold === true ? 700 : 400,
 		fontStyle: look.italic === true ? "italic" : "normal",
 		fontSize: `${String(Math.min(16, Math.max(11, look.size ?? 11)))}px`,
 		textDecorationLine: lines.length === 0 ? "none" : lines.join(" "),
-		...(look.color !== undefined && { color: cssColor(look.color) }),
+		...(filled ? { color: cssColor(look.color ?? 0) } : look.color !== undefined && { color: legibleColor(cssColor(look.color)) }),
 		...(look.fill !== undefined && { backgroundColor: cssColor(look.fill) }),
 		...(look.pattern !== undefined && { backgroundColor: cssColor(look.pattern.background) }),
 		...(look.top !== undefined && { borderTop: borderCss(look.top) }),

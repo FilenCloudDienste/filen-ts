@@ -34,7 +34,7 @@ export interface DocxStyleFormat {
 	readonly italic?: boolean | null
 	readonly underline?: boolean | null
 	readonly strike?: boolean | null
-	// "RRGGBB".
+	// "RRGGBB", or "auto" for the automatic colour, also over a base that has one.
 	readonly color?: string | null
 	// Paragraph styles only.
 	readonly align?: DocxAlignment | null
@@ -122,7 +122,7 @@ const PROPERTIES: readonly (readonly [keyof DocxStyleDefinition, (holder: object
 	["italic", boolArg],
 	["underline", boolArg],
 	["strike", boolArg],
-	["color", hexArg],
+	["color", (holder, key) => (field(holder, key) === "auto" ? "auto" : hexArg(holder, key))],
 	["align", (holder, key) => choiceArg<DocxAlignment>(holder, key, ALIGNMENTS)],
 	["spaceBefore", twips],
 	["spaceAfter", twips],

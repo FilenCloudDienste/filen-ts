@@ -2,7 +2,15 @@ import { TextSelection } from "prosemirror-state"
 import { describe, expect, it } from "vitest"
 import { OpcPackage, bytesSource } from "@filen/office/core/opc"
 import { docxSchema, parseDocxEditorCommand, type DocxEditContext } from "@filen/office/core/docx/edit"
-import { docxStyleDescendants, docxStyleList, docxStyleNameFree, docxStyleValues, type PagedEditor } from "@filen/office/core/docx/paged"
+import {
+	docxDefaultStyleId,
+	docxStyleDescendants,
+	docxStyleList,
+	docxStyleNameFree,
+	docxStyleValues,
+	docxUnstyledValues,
+	type PagedEditor
+} from "@filen/office/core/docx/paged"
 import { saveDocx } from "@filen/office/core/docx/write"
 import type { DocxPackage } from "@filen/office/core/docx"
 import { buildDocx, p } from "./docxSynthetic"
@@ -96,6 +104,16 @@ describe("docx style commands: parsing", () => {
 			type: "style.modify",
 			styleId: "Normal",
 			definition: { bold: null, color: "C00000" }
+		})
+		expect(parseDocxEditorCommand({ type: "style.modify", styleId: "Normal", definition: { color: "auto" } })).toEqual({
+			type: "style.modify",
+			styleId: "Normal",
+			definition: { color: "auto" }
+		})
+		expect(parseDocxEditorCommand({ type: "style.modify", styleId: "Normal", definition: { color: null } })).toEqual({
+			type: "style.modify",
+			styleId: "Normal",
+			definition: { color: null }
 		})
 	})
 })
@@ -279,6 +297,105 @@ describe("docx style commands: modifying definitions", () => {
 		expect(await run(editor, { type: "style.modify", styleId: "Accent", definition: { italic: true } })).toBe(true)
 		expect(await run(editor, { type: "style.modify", styleId: "Accent", definition: { italic: true } })).toBe(false)
 		editor.dispose()
+	})
+
+	it("sets a style's colour to automatic over a coloured base, and takes it out so the base's shows", async () => {
+		const styles = STYLES_XML.replace(
+			"</w:styles>",
+			'<w:style w:type="paragraph" w:customStyle="1" w:styleId="Blue"><w:name w:val="Blue"/><w:basedOn w:val="Normal"/><w:rPr><w:color w:val="2F5496" w:themeColor="accent1" w:themeShade="BF"/></w:rPr></w:style>' +
+				'<w:style w:type="paragraph" w:customStyle="1" w:styleId="BlueSub"><w:name w:val="Blue Sub"/><w:basedOn w:val="Blue"/></w:style>' +
+				"</w:styles>"
+		)
+		const opened = await open(undefined, undefined, styles)
+		const { editor } = opened
+
+		select(editor, 3)
+		expect(await run(editor, { type: "style.apply", styleId: "BlueSub" })).toBe(true)
+		expect(docxStyleValues(editor, "BlueSub")?.color).toBe("2F5496")
+		expect(await run(editor, { type: "style.modify", styleId: "BlueSub", definition: { color: "auto" } })).toBe(true)
+		expect(docxStyleValues(editor, "BlueSub")?.color).toBeNull()
+		expect(editor.snapshot().values.colorRgb).toBe("auto")
+		expect(await run(editor, { type: "style.modify", styleId: "BlueSub", definition: { color: "auto" } })).toBe(false)
+
+		// Over the style's own theme colour too.
+		expect(await run(editor, { type: "style.modify", styleId: "Blue", definition: { color: "auto" } })).toBe(true)
+		expect(docxStyleValues(editor, "Blue")?.color).toBeNull()
+		expect(await run(editor, { type: "history.undo" })).toBe(true)
+
+		select(editor, 20)
+		expect(
+			await run(editor, {
+				type: "style.create",
+				kind: "paragraph",
+				name: "Plain Sub",
+				definition: { basedOn: "Blue", color: "auto" }
+			})
+		).toBe(true)
+		expect(docxStyleValues(editor, "PlainSub")?.color).toBeNull()
+
+		const bytes = await saved(opened)
+		const written = await part(bytes, "word/styles.xml")
+
+		expect(styleXml(written, "BlueSub")).toContain('<w:color w:val="auto"/>')
+		expect(styleXml(written, "PlainSub")).toContain('<w:color w:val="auto"/>')
+		expect(pageDigest(editor.layout)).toEqual(await savedDigest(bytes))
+
+		expect(await run(editor, { type: "style.modify", styleId: "BlueSub", definition: { color: null } })).toBe(true)
+		expect(docxStyleValues(editor, "BlueSub")?.color).toBe("2F5496")
+		editor.dispose()
+	})
+
+	it("makes a style based on none automatic over a colour in the document's defaults", async () => {
+		const opened = await open(
+			undefined,
+			undefined,
+			STYLES_XML.replace(
+				"<w:latentStyles",
+				'<w:docDefaults><w:rPrDefault><w:rPr><w:color w:val="595959"/></w:rPr></w:rPrDefault></w:docDefaults><w:latentStyles'
+			)
+		)
+		const { editor } = opened
+
+		for (const [name, color] of [
+			["Inherits", undefined],
+			["Automatic", "auto"]
+		] as const) {
+			expect(await run(editor, { type: "style.create", kind: "paragraph", name, definition: { basedOn: null, color } })).toBe(true)
+		}
+
+		expect(docxStyleValues(editor, "Inherits")?.color).toBe("595959")
+		expect(docxStyleValues(editor, "Automatic")?.color).toBeNull()
+		expect(styleXml(await part(await saved(opened), "word/styles.xml"), "Automatic")).toContain('<w:color w:val="auto"/>')
+		editor.dispose()
+	})
+
+	it("gives a style based on none the values text in no style has, whatever defaults the document lacks", async () => {
+		const defaults =
+			'<w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Georgia" w:hAnsi="Georgia"/><w:sz w:val="26"/></w:rPr></w:rPrDefault></w:docDefaults>'
+		const lacking = STYLES_XML.replace("<w:latentStyles", `${defaults}<w:latentStyles`).replace(
+			/<w:style w:type="character" w:default="1".*?<\/w:style>/,
+			""
+		)
+		const paragraphOnly = await open(undefined, undefined, lacking)
+		const normal = docxStyleValues(paragraphOnly.editor, "Normal")
+
+		expect(docxDefaultStyleId(paragraphOnly.editor, "character")).toBeNull()
+		expect(docxUnstyledValues(paragraphOnly.editor)).toEqual({ ...normal, id: "", name: "" })
+		expect(docxUnstyledValues(paragraphOnly.editor)).toMatchObject({ size: 22, spaceAfter: 160 })
+		paragraphOnly.editor.dispose()
+
+		const none = await open(undefined, undefined, lacking.replace(' w:default="1"', ""))
+
+		expect(docxDefaultStyleId(none.editor, "paragraph")).toBeNull()
+		expect(docxUnstyledValues(none.editor)).toMatchObject({ font: "Georgia", size: 26, bold: false, color: null, basedOn: null })
+		none.editor.dispose()
+
+		// The default character style of a document with both resolves to the same.
+		const both = await open()
+		const { font, size, bold, color } = docxUnstyledValues(both.editor)
+
+		expect(docxStyleValues(both.editor, "DefaultParagraphFont")).toMatchObject({ font, size, bold, color })
+		both.editor.dispose()
 	})
 
 	it("tells a dialog which names are free and which bases make no cycle", async () => {

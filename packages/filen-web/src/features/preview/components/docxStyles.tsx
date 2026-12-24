@@ -7,6 +7,7 @@ import {
 	docxStyleDescendants,
 	docxStyleNameFree,
 	docxStyleValues,
+	docxUnstyledValues,
 	type DocxStyleEntry,
 	type PagedEditor
 } from "@filen/office/core/docx/paged"
@@ -28,7 +29,9 @@ import {
 } from "@/features/preview/components/docxStyles.logic"
 import { DocxChoiceField } from "@/features/preview/components/docxFields"
 import { DocxColorGrid } from "@/features/office/components/officeColorGrid"
+import { legibleColor } from "@/features/office/lib/legibleColor"
 import { FormDialog } from "@/components/dialogs/formDialog"
+import { REVEAL_CLASS } from "@/components/rowReveal"
 import { Button } from "@/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { Field, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field"
@@ -40,7 +43,8 @@ import { TooltipIconButton } from "@/components/ui/tooltipIconButton"
 // in its own formatting, filtered by name; a press applies one, its menu modifies it or updates it to match the
 // selection, and New Style makes one from the selection. The gallery (Home > Styles) offers the quick styles.
 
-// A style's name in its own formatting (bounded, so a 72 pt title stays a row).
+// A style's name in its own formatting (bounded, so a 72 pt title stays a row; its colour where the theme's surface
+// carries it).
 export function StylePreviewLabel({ entry, label }: { entry: DocxStyleEntry; label: string }) {
 	const preview = entry.preview
 	const decorations = [preview.underline ? "underline" : "", preview.strike ? "line-through" : ""].filter(line => line !== "").join(" ")
@@ -54,7 +58,7 @@ export function StylePreviewLabel({ entry, label }: { entry: DocxStyleEntry; lab
 				fontWeight: preview.bold ? 700 : 400,
 				fontStyle: preview.italic ? "italic" : "normal",
 				textDecorationLine: decorations === "" ? "none" : decorations,
-				color: preview.color === null ? undefined : `#${preview.color}`
+				color: preview.color === null ? undefined : legibleColor(`#${preview.color}`)
 			}}
 		>
 			{label}
@@ -122,7 +126,7 @@ export function DocxStylesPane(props: DocxStylesPaneProps) {
 	const openNew = (): void => {
 		const base = docxStyleValues(editor, snapshot?.paragraph.styleId ?? "")
 		const fallbackId = docxDefaultStyleId(editor, "paragraph")
-		const values = base ?? (fallbackId === null ? undefined : docxStyleValues(editor, fallbackId))
+		const values = base ?? (fallbackId === null ? docxUnstyledValues(editor) : docxStyleValues(editor, fallbackId))
 
 		if (values === undefined) {
 			return
@@ -303,7 +307,7 @@ function DocxStyleRow({
 								size="icon-sm"
 								aria-label={t("previewDocxStyleActions", { name: label })}
 								disabled={!canModify}
-								className="shrink-0 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 aria-expanded:opacity-100"
+								className={REVEAL_CLASS.plain}
 							/>
 						}
 					>
@@ -353,7 +357,7 @@ const LINE_RULES = [
 const NONE = "__none__"
 
 // The values of the style a new style is based on, as the dialog shows them (null: based on none; a character
-// style's "" is the default character style).
+// style's "" is the default character style, or text in no style where the document has none).
 function newStyleBase(editor: PagedEditor, state: NonNullable<DialogState>): DocxStyleForm | null {
 	if (state.modifying !== null) {
 		return null
@@ -361,7 +365,8 @@ function newStyleBase(editor: PagedEditor, state: NonNullable<DialogState>): Doc
 
 	const form = state.form
 	const id = form.basedOn !== "" ? form.basedOn : form.kind === "character" ? docxDefaultStyleId(editor, "character") : null
-	const values = id === null ? undefined : docxStyleValues(editor, id)
+	const unstyled = form.kind === "character" ? docxUnstyledValues(editor) : undefined
+	const values = id === null ? unstyled : docxStyleValues(editor, id)
 
 	return values === undefined ? null : styleFormOf(values)
 }
@@ -414,10 +419,18 @@ function DocxStyleDialog({
 	const label = useStyleEntryLabel()
 	const ofKind = (kind: "paragraph" | "character") =>
 		entries.filter(entry => entry.id !== null && entry.kind === kind && entry.id !== modifying && excluded?.has(entry.id) !== true)
-	const choices = (kind: "paragraph" | "character", none: string) => [
-		{ value: NONE, label: none },
-		...ofKind(kind).map(entry => ({ value: entry.id ?? "", label: label(entry) }))
-	]
+	// The styles the pane lists, and those the field holds or opened with (`held`) that are not among them (a hidden
+	// one, or a next style based on this one), so each shows by its name and can be chosen again.
+	const choices = (kind: "paragraph" | "character", none: string, held: readonly (string | undefined)[]) => {
+		const listed = ofKind(kind).map(entry => ({ value: entry.id ?? "", label: label(entry) }))
+		const unlisted = [...new Set(held)].flatMap(id => {
+			const values = id === undefined || id === "" || listed.some(item => item.value === id) ? undefined : docxStyleValues(editor, id)
+
+			return values?.kind === kind ? [{ value: values.id, label: values.name }] : []
+		})
+
+		return [{ value: NONE, label: none }, ...listed, ...unlisted]
+	}
 
 	return (
 		<FormDialog
@@ -487,7 +500,8 @@ function DocxStyleDialog({
 						value={form.basedOn === "" ? NONE : form.basedOn}
 						items={choices(
 							form.kind,
-							t(form.kind === "character" ? "previewDocxStyleDefaultCharacterBase" : "previewDocxStyleNoBase")
+							t(form.kind === "character" ? "previewDocxStyleDefaultCharacterBase" : "previewDocxStyleNoBase"),
+							[state?.initial.basedOn, form.basedOn]
 						)}
 						onChange={basedOn => {
 							set({ basedOn: basedOn === NONE ? "" : basedOn })
@@ -497,7 +511,7 @@ function DocxStyleDialog({
 						<DocxChoiceField
 							label={t("previewDocxStyleNext")}
 							value={form.next === "" ? NONE : form.next}
-							items={choices("paragraph", t("previewDocxStyleNextSame"))}
+							items={choices("paragraph", t("previewDocxStyleNextSame"), [state?.initial.next, form.next])}
 							onChange={next => {
 								set({ next: next === NONE ? "" : next })
 							}}

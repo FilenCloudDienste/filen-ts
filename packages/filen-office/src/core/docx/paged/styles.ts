@@ -255,6 +255,29 @@ export function docxStyleList(editor: PagedEditor): DocxStyleList {
 	return list
 }
 
+function formatValuesOf(
+	resolver: PropertyResolver,
+	style: StyleDef | undefined
+): Omit<DocxStyleValues, "id" | "name" | "kind" | "custom" | "basedOn" | "next"> {
+	const run = runOf(resolver, style)
+	const props = paragraphFormat(resolver, style).props
+	const align = alignmentOf(props.alignment)
+
+	return {
+		font: run.fonts.ascii,
+		size: run.size,
+		bold: run.bold,
+		italic: run.italic,
+		underline: run.underline !== undefined && run.underline.style !== "none",
+		strike: run.strike,
+		color: colorOf(run.color),
+		align: style?.type !== "character" && align !== "other" ? align : null,
+		spaceBefore: props.spacing.before,
+		spaceAfter: props.spacing.after,
+		lineSpacing: { rule: props.spacing.lineRule, value: props.spacing.line }
+	}
+}
+
 // What style `id` defines with everything it is based on, for a dialog to start from; undefined for no paragraph or
 // character style.
 export function docxStyleValues(editor: PagedEditor, id: string): DocxStyleValues | undefined {
@@ -265,12 +288,9 @@ export function docxStyleValues(editor: PagedEditor, id: string): DocxStyleValue
 	if (style === undefined || (style.type !== "paragraph" && style.type !== "character")) return undefined
 
 	const kind = style.type
-	const run = runOf(context.resolver, style)
-	const props = paragraphFormat(context.resolver, style).props
 	const created = docStyleChanges(editor.body.session.state.doc)[style.id]?.created === true
 	const parent = styles.parent(style)
 	const next = kind === "paragraph" && style.next !== undefined ? styles.byId(style.next) : undefined
-	const align = alignmentOf(props.alignment)
 
 	return {
 		id: style.id,
@@ -281,17 +301,21 @@ export function docxStyleValues(editor: PagedEditor, id: string): DocxStyleValue
 		// hidden; both resolve alike).
 		basedOn: parent === undefined || (kind === "character" && parent === styles.defaultOf("character")) ? null : parent.id,
 		next: next?.type === "paragraph" ? next.id : null,
-		font: run.fonts.ascii,
-		size: run.size,
-		bold: run.bold,
-		italic: run.italic,
-		underline: run.underline !== undefined && run.underline.style !== "none",
-		strike: run.strike,
-		color: colorOf(run.color),
-		align: kind === "paragraph" && align !== "other" ? align : null,
-		spaceBefore: props.spacing.before,
-		spaceAfter: props.spacing.after,
-		lineSpacing: { rule: props.spacing.lineRule, value: props.spacing.line }
+		...formatValuesOf(context.resolver, style)
+	}
+}
+
+// The formatting text in no style has, as docxStyleValues gives a style's: what a character style based on none
+// changes, and what a dialog starts from in a document without a default paragraph style.
+export function docxUnstyledValues(editor: PagedEditor): DocxStyleValues {
+	return {
+		id: "",
+		name: "",
+		kind: "paragraph",
+		custom: false,
+		basedOn: null,
+		next: null,
+		...formatValuesOf(editor.body.session.context.resolver, undefined)
 	}
 }
 

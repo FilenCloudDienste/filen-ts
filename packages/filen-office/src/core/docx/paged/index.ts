@@ -34,6 +34,7 @@ export {
 	docxStyleList,
 	docxStyleNameFree,
 	docxStyleValues,
+	docxUnstyledValues,
 	type DocxStyleEntry,
 	type DocxStyleList,
 	type DocxStylePreview,
