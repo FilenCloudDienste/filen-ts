@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { compileMacroDialectProject } from "@filen/office/core/macros/lang/dialects"
-import { MACRO_INSPECTION_KILL_MS } from "@filen/office/core/macros/limits"
+import { MACRO_INSPECTION_KILL_MS, MACRO_PROJECT_LIMITS } from "@filen/office/core/macros/limits"
 import type { MacroModule } from "@filen/office/core/macros/types"
 import { findMacroRefusals, macroModuleInputs, parseMacroFindingsReply } from "@/features/office/macros/findings"
 import { runPreviewDisposers } from "@/lib/workers/previewDisposers"
@@ -89,6 +89,34 @@ describe("finding a project's refused code", () => {
 		expect(kinds.has("scripting.dictionary")).toBe(false)
 	})
 
+	it("locates each finding by the index of the module handed over", () => {
+		const quiet: MacroModule = { ...MODULE, library: "Standard", source: "Sub Hello()\nEnd Sub" }
+		const calls = (library: string): MacroModule => ({ ...MODULE, library, source: 'Sub Hello()\n    Shell "calc.exe"\nEnd Sub' })
+		const modules = [quiet, calls("Tools"), { ...quiet, library: "More" }, calls("Last")]
+		const { findings } = compileMacroDialectProject(macroModuleInputs(modules), { language: "basic", globals: new Set() })
+
+		expect(findings.map(finding => finding.locations)).toEqual([
+			[
+				{ module: 1, line: 2 },
+				{ module: 3, line: 2 }
+			]
+		])
+		expect(parseMacroFindingsReply(structuredClone({ ok: true, findings }))).toEqual(findings)
+	})
+
+	it("finds what LibreOffice Basic refuses, in a module that also calls host functions", () => {
+		const source = 'Sub Hello()\n    MsgBox "a"\n    x = CreateUnoService("com.sun.star.x")\n    y = StarDesktop\nEnd Sub'
+		const { findings } = compileMacroDialectProject(macroModuleInputs([{ ...MODULE, library: "Standard", source }]), {
+			language: "basic",
+			globals: new Set()
+		})
+
+		expect(findings.map(finding => [finding.kind, finding.name, finding.line])).toEqual([
+			["com", "CreateUnoService", 3],
+			["documents", "StarDesktop", 4]
+		])
+	})
+
 	it("resolves the validated findings and terminates the worker", async () => {
 		const { worker, result } = start()
 
@@ -142,5 +170,13 @@ describe("finding a project's refused code", () => {
 		expect(parseMacroFindingsReply({ ok: true, findings: [] })).toEqual([])
 		expect(parseMacroFindingsReply({ ok: true, findings: [{ ...FINDING, name: "x".repeat(256) }] })).toBeNull()
 		expect(parseMacroFindingsReply(null)).toBeNull()
+
+		for (const location of [
+			{ module: -1, line: 1 },
+			{ module: MACRO_PROJECT_LIMITS.modules, line: 1 },
+			{ module: 0, line: 1, extra: 1 }
+		]) {
+			expect(parseMacroFindingsReply({ ok: true, findings: [{ ...FINDING, locations: [location] }] })).toBeNull()
+		}
 	})
 })

@@ -432,6 +432,12 @@ export type MacroRefusalKind = (typeof MACRO_REFUSAL_KINDS)[number]
 export const MACRO_MAX_REFUSALS = 100
 export const MACRO_MAX_REFUSAL_NAME = 255
 
+// The first line of a module that has a finding. module is its index in the project, whose modules may share a name.
+export interface MacroFindingLocation {
+	readonly module: number
+	readonly line: number
+}
+
 // A refused construct the code contains, found without running it. name is attacker text (sanitize for display).
 export interface MacroFinding {
 	readonly kind: MacroRefusalKind
@@ -441,6 +447,8 @@ export interface MacroFinding {
 	readonly col: number
 	// Occurrences of the same kind and name across the project.
 	readonly count: number
+	// The modules that have it, in order: always the first one, further ones up to MACRO_MAX_REPEATED_LOCATIONS a project.
+	readonly locations?: readonly MacroFindingLocation[]
 }
 
 export interface MacroProgram {

@@ -1,20 +1,8 @@
 import type { MacroLanguage } from "../types"
-import {
-	type MacroConstValue,
-	type MacroFinding,
-	type MacroModuleCode,
-	type MacroProcedure,
-	type MacroProgram,
-	type MacroRefusalKind,
-	OP,
-	OP_COUNT,
-	OP_OPERANDS,
-	STORE_ANY,
-	STORE_LET
-} from "./bytecode"
+import { type MacroConstValue, type MacroModuleCode, type MacroProgram, OP, OP_COUNT, OP_OPERANDS, STORE_ANY, STORE_LET } from "./bytecode"
 import { compileProject } from "./compile"
 import { raise } from "./errors"
-import type { MacroCompileOptions, MacroModuleInput } from "./resolve"
+import type { MacroCompileOptions, MacroModuleInput, MacroRefusedGlobal } from "./resolve"
 import type { MacroArgNames, MacroNativeContext, MacroNativeResult, MacroValue } from "./variant"
 import type { MacroNative } from "./vm"
 
@@ -91,16 +79,10 @@ export function macroDialectOf(language: MacroLanguage, module: Pick<MacroModule
 // ---------------------------------------------------------------------------------------------------------------
 // StarBasic runtime
 
-interface Refused {
-	readonly kind: MacroRefusalKind
-	// The name shown in the post-run notice and the consent dialog (not attacker text).
-	readonly display: string
-}
-
 // StarBasic runtime functions and properties refused in every module of a StarBasic project, by
 // lower-case name. A refusal raises 429 (com, documents), 70 (files, self-modification) or "Not supported in Filen"
 // (forms), and is counted for the post-run notice.
-export const MACRO_STARBASIC_REFUSED: ReadonlyMap<string, Refused> = new Map<string, Refused>(
+export const MACRO_STARBASIC_REFUSED: ReadonlyMap<string, MacroRefusedGlobal> = new Map<string, MacroRefusedGlobal>(
 	(
 		[
 			["CreateUnoService", "com"],
@@ -132,7 +114,7 @@ const STARBASIC_HOST_GLOBALS: readonly string[] = ["thiscomponent", "hasunointer
 // Globals the VM itself supplies (vm.ts): Err and DoEvents.
 const VM_GLOBALS: readonly string[] = ["err", "doevents"]
 
-function refusedNative(refused: Refused): MacroNative {
+function refusedNative(refused: MacroRefusedGlobal): MacroNative {
 	const refuse = (ctx: MacroNativeContext): never => ctx.refuse(refused.kind, refused.display)
 
 	return {
@@ -301,56 +283,24 @@ export function macroDialectSetup(options: MacroDialectSetupOptions): MacroDiale
 // ---------------------------------------------------------------------------------------------------------------
 // Compilation
 
-// Compiles a project and applies its dialects: the stores of every StarBasic-dialect procedure take references
-// without Set, and the refused StarBasic functions the code names join the findings.
+// Compiles a project and applies its dialects: the refused StarBasic functions the code names join the findings, and
+// the stores of every StarBasic-dialect procedure take references without Set.
 export function compileMacroDialectProject(inputs: readonly MacroModuleInput[], options: MacroCompileOptions): MacroProgram {
-	const program = compileProject(inputs, options)
-
 	if (options.language !== "basic") {
-		return program
+		return compileProject(inputs, options)
 	}
 
-	const found = new Map<string, { finding: MacroFinding; count: number }>()
+	const program = compileProject(inputs, { ...options, refusedGlobals: MACRO_STARBASIC_REFUSED })
 
 	for (const procedure of program.procedures) {
 		const module = program.modules[procedure.module]
 
-		if (module === undefined || module.error !== undefined) {
-			continue
-		}
-
-		if (!macroDialectOf("basic", module).setRequired) {
+		if (module !== undefined && module.error === undefined && !macroDialectOf("basic", module).setRequired) {
 			relaxSet(procedure.code)
 		}
-
-		collectRefusals(program, module, procedure, found)
 	}
 
-	if (found.size === 0) {
-		return program
-	}
-
-	const findings: MacroFinding[] = []
-	const index = new Map<string, number>()
-
-	for (const finding of program.findings) {
-		index.set(`${finding.kind}\u0000${finding.name.toLowerCase()}`, findings.length)
-		findings.push(finding)
-	}
-
-	// Bounded by MACRO_STARBASIC_REFUSED: names come from the table, never from the code.
-	for (const [key, { finding, count }] of found) {
-		const at = index.get(key)
-		const known = at === undefined ? undefined : findings[at]
-
-		if (at !== undefined && known !== undefined) {
-			findings[at] = Object.freeze({ ...known, count: known.count + count })
-		} else {
-			findings.push(Object.freeze({ ...finding, count }))
-		}
-	}
-
-	return { ...program, findings }
+	return program
 }
 
 // The mode operand's position after the opcode, for the stores into variables, fields, elements and members.
@@ -389,68 +339,6 @@ function relaxSet(code: Int32Array): void {
 
 		if (mode > 0 && code[pc + mode] === STORE_LET) {
 			code[pc + mode] = STORE_ANY
-		}
-
-		pc += 1 + operands
-	}
-}
-
-// The line of the statement containing pc (procedure.statements holds start, end, line triples sorted by start).
-function lineAt(procedure: MacroProcedure, pc: number): number {
-	const regions = procedure.statements
-
-	for (let i = 0; i + 2 < regions.length; i += 3) {
-		const start = regions[i] ?? 0
-		const end = regions[i + 1] ?? 0
-
-		if (pc >= start && pc < end) {
-			return regions[i + 2] ?? procedure.line
-		}
-
-		if (start > pc) {
-			break
-		}
-	}
-
-	return procedure.line
-}
-
-function collectRefusals(
-	program: MacroProgram,
-	module: MacroModuleCode,
-	procedure: MacroProcedure,
-	found: Map<string, { finding: MacroFinding; count: number }>
-): void {
-	const code = procedure.code
-	let pc = 0
-
-	while (pc < code.length) {
-		const op = code[pc] ?? -1
-		const operands = OP_OPERANDS[op] ?? 0
-
-		if (op === OP.CALL_GLOBAL || op === OP.STORE_GLOBAL) {
-			const refused = MACRO_STARBASIC_REFUSED.get(program.names[code[pc + 1] ?? -1] ?? "")
-
-			if (refused !== undefined) {
-				const key = `${refused.kind}\u0000${refused.display.toLowerCase()}`
-				const known = found.get(key)
-
-				if (known !== undefined) {
-					known.count++
-				} else {
-					found.set(key, {
-						finding: {
-							kind: refused.kind,
-							name: refused.display,
-							module: module.name,
-							line: lineAt(procedure, pc),
-							col: 1,
-							count: 1
-						},
-						count: 1
-					})
-				}
-			}
 		}
 
 		pc += 1 + operands

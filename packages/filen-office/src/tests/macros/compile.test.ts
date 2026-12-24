@@ -11,7 +11,12 @@ import {
 } from "../../core/macros/lang/bytecode"
 import { compileProject, type MacroCompileOptions, type MacroModuleInput } from "../../core/macros/lang/compile"
 import { binaryOp, convertTo, MacroScalarError, numberText, parseNumericText, roundHalfEven } from "../../core/macros/lang/coerce"
-import { MACRO_CREATABLE_CLASSES, MACRO_REFUSED_GLOBALS } from "../../core/macros/lang/resolve"
+import {
+	MACRO_CREATABLE_CLASSES,
+	MACRO_MAX_FINDINGS,
+	MACRO_MAX_REPEATED_LOCATIONS,
+	MACRO_REFUSED_GLOBALS
+} from "../../core/macros/lang/resolve"
 import type { MacroModuleKind } from "../../core/macros/types"
 
 const GLOBALS: ReadonlySet<string> = new Set([
@@ -817,6 +822,9 @@ describe("options", () => {
 })
 
 describe("static refusals", () => {
+	const declares = (count: number): string =>
+		Array.from({ length: count }, (_, i) => `Declare PtrSafe Function F${i} Lib "user32" () As Long`).join("\n")
+
 	it("refuses Declare in any branch and lists it", () => {
 		const active = compile('Private Declare PtrSafe Function GetTickCount Lib "kernel32" () As Long\nSub T()\nEnd Sub')
 
@@ -1051,6 +1059,56 @@ describe("static refusals", () => {
 		const emoji = ok(sub(`    Set o = CreateObject("${"a".repeat(254)}\u{1F600}")`))
 
 		expect(emoji.findings[0]?.name).toBe("a".repeat(254))
+	})
+
+	it("lists one finding per name with the first line of every module that has it", () => {
+		const program = compile([
+			{ name: "Module1", source: sub('    x = Shell("a")\n    x = shell("b")') },
+			{ name: "Module2", source: "Dim y\n" },
+			{ name: "Module3", source: "\n\n" + sub('    x = Shell("c")') }
+		])
+
+		expect(program.findings).toHaveLength(1)
+		expect(program.findings[0]).toMatchObject({ kind: "os", name: "Shell", module: "Module1", line: 3, count: 3 })
+		expect(program.findings[0]?.locations).toEqual([
+			{ module: 0, line: 3 },
+			{ module: 2, line: 5 }
+		])
+	})
+
+	it("tells apart modules of the same name", () => {
+		const program = compile([
+			{ name: "Module1", source: "Dim y\n" },
+			{ name: "Module1", source: sub('    x = Shell("a")') }
+		])
+
+		expect(program.findings.map(f => f.locations)).toEqual([[{ module: 1, line: 3 }]])
+	})
+
+	it("lists a module for a name of its own procedures behind a long block of repeated declarations", () => {
+		const source = `${declares(150)}\n${sub('    x = Shell("a")')}`
+		const program = compile([
+			{ name: "Module1", source },
+			{ name: "Module2", source }
+		])
+
+		expect(program.findings).toHaveLength(151)
+		expect(program.findings.every(f => f.locations?.map(at => at.module).join() === "0,1")).toBe(true)
+	})
+
+	it("bounds the repeated locations of a project, never the names or a name's first location", () => {
+		const names = MACRO_MAX_FINDINGS - 1
+		const modules = Math.ceil(MACRO_MAX_REPEATED_LOCATIONS / names) + 2
+		const program = compile([
+			...Array.from({ length: modules }, (_, i) => ({ name: `Module${i}`, source: declares(names) })),
+			{ name: "Last", source: 'Declare PtrSafe Function Own Lib "user32" () As Long' }
+		])
+		const listed = program.findings.reduce((sum, f) => sum + (f.locations?.length ?? 0), 0)
+
+		expect(program.findings).toHaveLength(names + 1)
+		expect(program.findings.every(f => f.count === (f.name === "user32!Own" ? 1 : modules))).toBe(true)
+		expect(program.findings.find(f => f.name === "user32!Own")?.locations).toEqual([{ module: modules, line: 1 }])
+		expect(listed).toBe(names + 1 + MACRO_MAX_REPEATED_LOCATIONS)
 	})
 
 	it("does not list a project procedure that shares a refused name", () => {

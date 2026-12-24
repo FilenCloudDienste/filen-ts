@@ -354,6 +354,51 @@ describe("StarBasic runtime refusals", () => {
 		)
 	})
 
+	it("lists every module that names a refused function", () => {
+		const { findings } = program("basic", [
+			{ name: "Module1", source: main('x = CreateObject("StarDesktop")\ny = CreateObject("CreateUnoService")') },
+			{ name: "Module1", source: main('x = CreateUnoService("a")\ny = CreateUnoService("b")\nz = StarDesktop') },
+			{ name: "Module2", source: main("z = StarDesktop") }
+		]).compiled
+		const line = findings.find(f => f.name === "StarDesktop" && f.kind === "documents")?.line ?? 0
+
+		expect(findings.find(f => f.name === "StarDesktop" && f.kind === "documents")).toMatchObject({
+			count: 2,
+			locations: [
+				{ module: 1, line },
+				{ module: 2, line: line - 2 }
+			]
+		})
+
+		// A class name spelled like the function is the same finding.
+		expect(findings.filter(f => f.name === "CreateUnoService")).toEqual([
+			expect.objectContaining({
+				count: 3,
+				locations: [
+					{ module: 0, line: line - 1 },
+					{ module: 1, line: line - 2 }
+				]
+			})
+		])
+	})
+
+	it("lists the refused functions whatever globals the project is compiled with", () => {
+		const list = (source: string) =>
+			compileMacroDialectProject([{ name: "Module1", kind: "standard", source, attributes: [] }], {
+				language: "basic",
+				globals: new Set()
+			}).findings.map(({ kind, name, line, count }) => ({ kind, name, line, count }))
+
+		expect(list(main('MsgBox "a"\nx = createunoservice("b")\ny = StarDesktop\nStarDesktop = 1\nGlobalScope.BasicLibraries'))).toEqual([
+			{ kind: "com", name: "CreateUnoService", line: 4, count: 1 },
+			{ kind: "documents", name: "StarDesktop", line: 5, count: 2 },
+			{ kind: "selfModification", name: "GlobalScope", line: 7, count: 1 }
+		])
+
+		// The project's own names are not the runtime's.
+		expect(list(`Function FileExists(x)\nEnd Function\n${main('Dim StarDesktop\nStarDesktop = FileExists("a")')}`)).toEqual([])
+	})
+
 	it("does not add StarBasic names to a VBA project", () => {
 		const { setup, compiled } = program("vba", [{ name: "Module1", source: main('x = CreateUnoService("a")') }])
 

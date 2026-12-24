@@ -12,7 +12,8 @@ import { macroDescriptor, macroBannerDisabled, macroRunConfirm } from "./helpers
 // shape carrying a macro is an ordinary click until macros are enabled; then a transparent shape's macro is refused,
 // and a shown shape's first click asks once, runs its macro in the sandbox with the ribbon inert (Alt opens no KeyTips),
 // keeps autosave paused until the post-run prompt is answered, and [Undo run] takes the whole run back as one step; the
-// Run list runs a macro too, and [Keep changes] saves. Write lane: the workbook is uploaded into the test's own scratch
+// Run list runs a macro too, and [Keep changes] saves. A module with many attribute badges leaves View code its room for
+// the code, and the banner and View code fit a phone. Write lane: the workbook is uploaded into the test's own scratch
 // directory.
 test.describe.configure({ mode: "default" })
 
@@ -37,6 +38,17 @@ const MODULE = [
 	""
 ].join("\r\n")
 
+// A module whose every procedure has a description, each one a badge in View code.
+const DESCRIBED = [
+	'Attribute VB_Name = "Module1"',
+	...Array.from({ length: 40 }, (_, index) => {
+		const name = `Macro${String(index)}`
+
+		return [`Sub ${name}()`, `Attribute ${name}.VB_Description = "Recorded macro ${String(index)}"`, "End Sub"].join("\r\n")
+	}),
+	""
+].join("\r\n")
+
 function banner(dialog: Locator): Locator {
 	return dialog.getByRole("region", { name: preview.previewOfficeMacroBannerLabel, exact: true })
 }
@@ -45,11 +57,11 @@ function shape(dialog: Locator, name: string): Locator {
 	return dialog.locator(`.fo-sheet-object[aria-label="${name}"]`)
 }
 
-async function openWorkbook(page: Page, listbox: Locator, name: string): Promise<Locator> {
+async function openWorkbook(page: Page, listbox: Locator, name: string, module = MODULE): Promise<Locator> {
 	const bytes = await macroXlsm({
 		modules: [
 			{ name: "ThisWorkbook", kind: "document", source: THIS_WORKBOOK },
-			{ name: "Module1", kind: "standard", source: MODULE }
+			{ name: "Module1", kind: "standard", source: module }
 		],
 		cells: { A1: MARKER },
 		shapes: [
@@ -177,4 +189,35 @@ test("a workbook's macro runs only when asked, as one undo step, with autosave h
 		}).toPass({ timeout: LIVE_WRITE_TIMEOUT_MS })
 	})
 	expect(cspViolations).toEqual([])
+})
+
+test("View code keeps room for the code beside many badges, and it and the banner fit a phone", async ({ page }) => {
+	await withScratchDirectory(page, "macro-view", async ({ listbox, runId }) => {
+		const dialog = await openWorkbook(page, listbox, `e2e-macro-view-${runId}.xlsm`, DESCRIBED)
+		const viewCode = banner(dialog).getByRole("button", { name: preview.previewOfficeMacroViewCode })
+		const code = page.getByRole("dialog").filter({ hasText: "Module1" })
+		const source = code.locator("[data-slot='macro-source']")
+
+		for (const [viewport, minWidth] of [
+			[{ width: 1280, height: 720 }, 500],
+			[{ width: 390, height: 844 }, 250]
+		] as const) {
+			await page.setViewportSize(viewport)
+
+			for (const name of [preview.previewOfficeMacroViewCode, preview.previewOfficeMacroEnable]) {
+				// 0.99: a text-sized box can end a fraction of a pixel outside.
+				await expect(banner(dialog).getByRole("button", { name })).toBeInViewport({ ratio: 0.99 })
+			}
+
+			await expect.poll(async () => (await banner(dialog).locator("p").boundingBox())?.width ?? 0).toBeGreaterThanOrEqual(200)
+
+			await viewCode.click()
+			await code.getByRole("button", { name: /^Module1/ }).click()
+			await expect(code.getByRole("group", { name: "Module1", exact: true }).locator("[data-macro-attribute]")).toHaveCount(41)
+			await expect.poll(async () => (await source.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(150)
+			await expect.poll(async () => (await source.boundingBox())?.width ?? 0).toBeGreaterThanOrEqual(minWidth)
+			await page.keyboard.press("Escape")
+			await expect(code).toHaveCount(0)
+		}
+	})
 })

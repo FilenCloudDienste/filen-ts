@@ -27,6 +27,12 @@ export type MacroFindingsReply =
 // A worker error message is logged, never shown; this bounds what a log line holds.
 const MAX_ERROR_CHARS = 1000
 
+const LocationSchema = type({
+	"+": "reject",
+	module: type.number.divisibleBy(1).atLeast(0).lessThan(MACRO_PROJECT_LIMITS.modules),
+	line: "number.integer >= 0"
+})
+
 const FindingSchema = type({
 	"+": "reject",
 	kind: type.enumerated(...MACRO_REFUSAL_KINDS),
@@ -34,7 +40,8 @@ const FindingSchema = type({
 	module: type.string.atMostLength(MACRO_PROJECT_LIMITS.projectBytes),
 	line: "number.integer >= 0",
 	col: "number.integer >= 0",
-	count: "number.integer >= 1"
+	count: "number.integer >= 1",
+	"locations?": LocationSchema.array().atMostLength(MACRO_PROJECT_LIMITS.modules)
 })
 
 const ReplySchema = type({ "+": "reject", ok: "true", findings: FindingSchema.array().atMostLength(MACRO_MAX_FINDINGS) }).or({
@@ -62,7 +69,8 @@ export function parseMacroFindingsReply(data: unknown): readonly MacroFinding[] 
 	return Object.freeze(reply.findings.map(finding => Object.freeze({ ...finding })))
 }
 
-// A project's modules as the compiler and the sandbox take them: fresh objects with the declared fields only.
+// A project's modules as the compiler and the sandbox take them: fresh objects with the declared fields only, in the
+// project's order (a finding's locations are indexes into it).
 export function macroModuleInputs(modules: readonly MacroModule[]): MacroModuleInput[] {
 	return modules.map(module => ({
 		name: module.name,

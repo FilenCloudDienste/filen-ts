@@ -35,6 +35,7 @@ import type {
 	MacroCompileError,
 	MacroConstValue,
 	MacroFinding,
+	MacroFindingLocation,
 	MacroParam,
 	MacroRefusalKind,
 	MacroScalarType,
@@ -71,10 +72,18 @@ export interface MacroModuleInput {
 	readonly library?: string
 }
 
+// A refused global of one dialect, and the name its finding shows.
+export interface MacroRefusedGlobal {
+	readonly kind: MacroRefusalKind
+	readonly display: string
+}
+
 export interface MacroCompileOptions {
 	readonly language: MacroLanguage
 	// Built-in and host names resolved at run time, in lower case: functions, objects and constants.
 	readonly globals: ReadonlySet<string>
+	// The dialect's own refused globals, by lower-case name, beside MACRO_REFUSED_GLOBALS (compileMacroDialectProject).
+	readonly refusedGlobals?: ReadonlyMap<string, MacroRefusedGlobal>
 	// Values of intrinsic constants (vbCrLf, xlUp), folded into constant expressions and loaded directly.
 	readonly intrinsics?: ReadonlyMap<string, MacroConstValue>
 	// The dir stream's PROJECTCONSTANTS text, "Name = 1 : Other = -1": conditional compilation arguments.
@@ -258,6 +267,9 @@ export const MACRO_EXPRESSION_DEPTH = 256
 
 // Distinct findings kept per project.
 export const MACRO_MAX_FINDINGS = 1000
+
+// Locations kept per project beyond each finding's first: a project may repeat all its findings in every module.
+export const MACRO_MAX_REPEATED_LOCATIONS = 20_000
 
 // Characters of attacker text a finding's name keeps.
 export const MACRO_MAX_FINDING_TEXT = 255
@@ -494,7 +506,8 @@ export class ResolvedProject {
 	private readonly nameIndex = new Map<string, number>()
 	private readonly typeIndex = new Map<string, number>()
 	private readonly udtStates: UdtState[] = []
-	private readonly findingIndex = new Map<string, { finding: MacroFinding; count: number }>()
+	private readonly findingIndex = new Map<string, { finding: MacroFinding; count: number; locations: MacroFindingLocation[] }>()
+	private repeatedLocations = 0
 	private readonly projectConditionals = new Map<string, MacroConstValue>()
 	private depth = 0
 	// Characters of folded text read or kept (chargeText).
@@ -627,6 +640,7 @@ export class ResolvedProject {
 
 		if (known !== undefined) {
 			known.count++
+			this.addLocation(known.locations, module, at)
 
 			return
 		}
@@ -635,12 +649,24 @@ export class ResolvedProject {
 			return
 		}
 
-		this.findingIndex.set(key, { finding: { kind, name, module: module.name, line: at.line, col: at.col, count: 1 }, count: 1 })
+		this.findingIndex.set(key, {
+			finding: { kind, name, module: module.name, line: at.line, col: at.col, count: 1 },
+			count: 1,
+			locations: [Object.freeze({ module: module.index, line: at.line })]
+		})
+	}
+
+	// Findings are collected module by module, so a module already listed is the last one.
+	private addLocation(locations: MacroFindingLocation[], module: ResolvedModule, at: Position): void {
+		if (this.repeatedLocations < MACRO_MAX_REPEATED_LOCATIONS && locations.at(-1)?.module !== module.index) {
+			this.repeatedLocations++
+			locations.push(Object.freeze({ module: module.index, line: at.line }))
+		}
 	}
 
 	finishFindings(): void {
-		for (const { finding, count } of this.findingIndex.values()) {
-			this.findings.push(Object.freeze({ ...finding, count }))
+		for (const { finding, count, locations } of this.findingIndex.values()) {
+			this.findings.push(Object.freeze({ ...finding, count, locations: Object.freeze(locations) }))
 		}
 	}
 
@@ -753,7 +779,11 @@ export class ResolvedProject {
 	}
 
 	isGlobal(key: string): boolean {
-		return this.options.globals.has(key) || MACRO_REFUSED_GLOBALS.has(key)
+		return this.options.globals.has(key) || MACRO_REFUSED_GLOBALS.has(key) || this.refusedGlobal(key) !== undefined
+	}
+
+	refusedGlobal(key: string): MacroRefusedGlobal | undefined {
+		return this.options.refusedGlobals?.get(key)
 	}
 
 	intrinsic(key: string): MacroConstValue | undefined {
@@ -2276,6 +2306,14 @@ class FindingWalker {
 
 		if (kind !== undefined) {
 			this.project.addFinding(kind, name, this.module, at)
+
+			return
+		}
+
+		const refused = this.project.refusedGlobal(key)
+
+		if (refused !== undefined) {
+			this.project.addFinding(refused.kind, refused.display, this.module, at)
 
 			return
 		}

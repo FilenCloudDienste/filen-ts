@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useId, useState } from "react"
 import type { TFunction } from "i18next"
 import { Trans, useTranslation } from "react-i18next"
 import type { Extension } from "@codemirror/state"
@@ -233,13 +233,33 @@ function SignaturePanel({ signature, stomped }: { signature: MacroSignature; sto
 	)
 }
 
-function ModuleDetails({ module, findings }: { module: MacroModule; findings: readonly MacroFinding[] }) {
+// A module's badges, in their own scroll area so that any number of them leaves the code its room. index is the module's
+// in the project, labelledBy the id of its name.
+function ModuleDetails({
+	module,
+	index,
+	findings,
+	labelledBy
+}: {
+	module: MacroModule
+	index: number
+	findings: readonly MacroFinding[]
+	labelledBy: string
+}) {
 	const { t } = useTranslation("preview")
-	const name = module.name.toLowerCase()
-	const own = findings.filter(finding => finding.module.toLowerCase() === name)
+	const own = findings.flatMap(finding => {
+		const location = finding.locations?.find(({ module: at }) => at === index)
+
+		return location === undefined ? [] : [{ kind: finding.kind, name: finding.name, line: location.line }]
+	})
 
 	return (
-		<div className="flex flex-wrap items-center gap-1.5 text-xs">
+		<div
+			role="group"
+			aria-labelledby={labelledBy}
+			tabIndex={0}
+			className="flex max-h-24 shrink-0 flex-wrap items-center gap-1.5 overflow-y-auto rounded-sm text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+		>
 			<Badge variant="secondary">{t(MODULE_KIND_LABELS[module.kind])}</Badge>
 			{module.hidden && <Badge variant="outline">{t("previewOfficeMacroViewHidden")}</Badge>}
 			{module.readOnly && <Badge variant="outline">{t("previewOfficeMacroViewReadOnly")}</Badge>}
@@ -359,6 +379,7 @@ export interface MacroCodeViewerProps {
 export function MacroCodeViewer({ open, onOpenChange, fileName, inspection, findings }: MacroCodeViewerProps) {
 	const { t } = useTranslation("preview")
 	const [selected, setSelected] = useState<Entry>({ kind: "module", index: 0 })
+	const nameId = useId()
 	const project = inspection.kind === "project" && inspection.project.readable ? inspection.project : undefined
 	const xlm = inspection.xlm.kind === "found" ? inspection.xlm.xlm : (project?.xlm ?? undefined)
 	const modules = project?.modules ?? []
@@ -470,10 +491,10 @@ export function MacroCodeViewer({ open, onOpenChange, fileName, inspection, find
 						</p>
 					)}
 					{entry !== undefined && (
-						<div className="flex min-h-80 flex-1 gap-3">
+						<div className="flex flex-1 flex-col gap-3 sm:min-h-80 sm:flex-row">
 							<ul
 								aria-label={t("previewOfficeMacroViewModules")}
-								className="flex w-56 shrink-0 flex-col gap-0.5 overflow-y-auto"
+								className="flex max-h-40 shrink-0 flex-col gap-0.5 overflow-y-auto sm:max-h-none sm:w-56"
 							>
 								{modules.map((item, index) => (
 									<li key={`m${String(index)}`}>
@@ -490,6 +511,7 @@ export function MacroCodeViewer({ open, onOpenChange, fileName, inspection, find
 											}}
 										>
 											<MacroQualifiedName
+												{...(entry.kind === "module" && entry.index === index ? { id: nameId } : {})}
 												parts={moduleParts(item)}
 												className="font-medium"
 											/>
@@ -527,13 +549,17 @@ export function MacroCodeViewer({ open, onOpenChange, fileName, inspection, find
 							<div className="flex min-w-0 flex-1 flex-col gap-2">
 								{module !== undefined && (
 									<ModuleDetails
+										// Another module's badges start at the top.
+										key={entry.index}
 										module={module}
+										index={entry.index}
 										findings={allFindings}
+										labelledBy={nameId}
 									/>
 								)}
 								<div
 									data-slot="macro-source"
-									className="min-h-0 flex-1 overflow-hidden rounded-md border"
+									className="relative min-h-48 flex-1 overflow-hidden rounded-md border"
 								>
 									{module !== undefined && module.source === undefined ? (
 										<p className="p-3 text-muted-foreground">{t("previewOfficeMacroViewProtected")}</p>
@@ -541,7 +567,8 @@ export function MacroCodeViewer({ open, onOpenChange, fileName, inspection, find
 										<CodeEditor
 											// A different module is a different document: remount.
 											key={entry.kind === "module" ? `m${String(entry.index)}` : `x${String(entry.index)}`}
-											className="size-full"
+											// Out of flow: the code never adds to the box's height, it scrolls inside.
+											className="absolute inset-0"
 											doc={module !== undefined ? (module.source ?? "") : sheet === undefined ? "" : xlmText(sheet)}
 											extensions={module !== undefined ? SOURCE_EXTENSIONS : PLAIN_EXTENSIONS}
 											label={t("previewOfficeMacroViewCodeLabel")}

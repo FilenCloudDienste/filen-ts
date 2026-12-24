@@ -6,6 +6,8 @@ import { sanitizeDisplay } from "@filen/office/core/macros/display"
 import type { MacroDisplayField } from "@filen/office/core/macros/limits"
 import { cn } from "@filen/shared"
 import { Button } from "@/components/ui/button"
+import { Spinner } from "@/components/ui/spinner"
+import { EXPLAINED_DISABLED_CLASS } from "@/components/ui/tooltipIconButton"
 import { MACRO_STOMPING_WARNING, macroBannerModel, type MacroBannerConsent } from "@/features/office/macros/macroUi.logic"
 
 // The macro banner of the sheet, docx and deck chrome.
@@ -27,9 +29,12 @@ export function MacroText({ text, field, className }: { text: string; field: Mac
 
 // A dotted name (Module.Proc, Library.Module.Proc): each part is its own name, sanitized and capped on its own,
 // joined by a fixed ".", so a long module name never hides the procedure's.
-export function MacroQualifiedName({ parts, className }: { parts: readonly string[]; className?: string }) {
+export function MacroQualifiedName({ parts, className, id }: { parts: readonly string[]; className?: string; id?: string }) {
 	return (
-		<span className={className}>
+		<span
+			id={id}
+			className={className}
+		>
 			{parts.map((part, index) => (
 				<Fragment
 					// The parts are positional and never reorder.
@@ -55,6 +60,8 @@ export interface MacroBannerProps {
 	onDisable: () => void
 	// A run or its prompt is in progress: [Run macro…] and [Disable] wait for it.
 	busy?: boolean
+	// The project is read again before consent is asked: [Enable…] waits for it.
+	enablePending?: boolean
 	// Macros can run where the document is shown (false in a read-only view: View code only). Default true.
 	runnable?: boolean
 	className?: string
@@ -68,6 +75,7 @@ export function MacroBanner({
 	onRunMacro,
 	onDisable,
 	busy,
+	enablePending,
 	runnable,
 	className
 }: MacroBannerProps) {
@@ -93,7 +101,7 @@ export function MacroBanner({
 				aria-hidden
 				className={cn("size-4 shrink-0", model.warning ? "text-destructive" : "text-muted-foreground")}
 			/>
-			<p className="min-w-0 flex-1">
+			<p className="min-w-0 flex-1 basis-64">
 				<span data-slot="macro-banner-message">{model.message}</span>
 				{model.stomped && (
 					<>
@@ -107,7 +115,7 @@ export function MacroBanner({
 					</>
 				)}
 			</p>
-			<div className="flex shrink-0 items-center gap-2">
+			<div className="flex flex-wrap items-center gap-2">
 				{enabled && (
 					<Button
 						size="sm"
@@ -130,8 +138,18 @@ export function MacroBanner({
 					<Button
 						size="sm"
 						variant="outline"
+						disabled={enablePending === true}
+						focusableWhenDisabled
+						aria-busy={enablePending === true}
+						className={EXPLAINED_DISABLED_CLASS}
 						onClick={onEnable}
 					>
+						{enablePending === true && (
+							<Spinner
+								data-icon="inline-start"
+								aria-hidden
+							/>
+						)}
 						{t("previewOfficeMacroEnable")}
 					</Button>
 				)}
