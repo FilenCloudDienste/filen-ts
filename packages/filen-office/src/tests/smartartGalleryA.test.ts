@@ -203,6 +203,22 @@ describe("SmartArt gallery: lists, processes, cycles and pyramids", () => {
 		}
 	})
 
+	it("gives no style label of a colour definition a light line around a light fill, which a light background hides", () => {
+		const first = (label: string, list: "fillClrLst" | "linClrLst"): string | undefined =>
+			new RegExp(`<sa:${list}[^>/]*>\\s*<dr:schemeClr val="([^"]+)"`, "u").exec(label)?.[1]
+
+		for (const { file, xml } of COLORS) {
+			const labels = [...xml.matchAll(/<sa:styleLbl name="([^"]+)">(.*?)<\/sa:styleLbl>/gsu)]
+			const hidden = labels
+				.filter(([, , label = ""]) => first(label, "fillClrLst") === "lt1" && first(label, "linClrLst") === "lt1")
+				.map(([, name]) => name)
+
+			expect(labels.length, file).toBeGreaterThan(0)
+			expect(first(labels[0]?.[2] ?? "", "linClrLst"), file).toBeDefined()
+			expect(hidden, file).toEqual([])
+		}
+	})
+
 	it("mirrors a row layout for a right-to-left diagram", () => {
 		const layout = LAYOUTS.find(each => each.file === "process-basic.xml")
 

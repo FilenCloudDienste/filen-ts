@@ -77,42 +77,42 @@
 	</sa:styleLbl>
 	<sa:styleLbl name="fgAcc0">
 		<sa:fillClrLst meth="repeat"><dr:schemeClr val="lt1"><dr:alpha val="90000"/></dr:schemeClr></sa:fillClrLst>
-		<sa:linClrLst meth="repeat"><dr:schemeClr val="lt1"/></sa:linClrLst>
+		<sa:linClrLst meth="repeat"><dr:schemeClr val="accent1"/></sa:linClrLst>
 		<sa:txFillClrLst meth="repeat"><dr:schemeClr val="dk1"/></sa:txFillClrLst>
 	</sa:styleLbl>
 	<sa:styleLbl name="fgAcc1">
 		<sa:fillClrLst meth="repeat"><dr:schemeClr val="lt1"><dr:alpha val="90000"/></dr:schemeClr></sa:fillClrLst>
-		<sa:linClrLst meth="repeat"><dr:schemeClr val="lt1"/></sa:linClrLst>
+		<sa:linClrLst meth="repeat"><dr:schemeClr val="accent1"/></sa:linClrLst>
 		<sa:txFillClrLst meth="repeat"><dr:schemeClr val="dk1"/></sa:txFillClrLst>
 	</sa:styleLbl>
 	<sa:styleLbl name="fgAcc2">
 		<sa:fillClrLst meth="repeat"><dr:schemeClr val="lt1"><dr:alpha val="90000"/></dr:schemeClr></sa:fillClrLst>
-		<sa:linClrLst meth="repeat"><dr:schemeClr val="lt1"/></sa:linClrLst>
+		<sa:linClrLst meth="repeat"><dr:schemeClr val="accent1"/></sa:linClrLst>
 		<sa:txFillClrLst meth="repeat"><dr:schemeClr val="dk1"/></sa:txFillClrLst>
 	</sa:styleLbl>
 	<sa:styleLbl name="fgAcc3">
 		<sa:fillClrLst meth="repeat"><dr:schemeClr val="lt1"><dr:alpha val="90000"/></dr:schemeClr></sa:fillClrLst>
-		<sa:linClrLst meth="repeat"><dr:schemeClr val="lt1"/></sa:linClrLst>
+		<sa:linClrLst meth="repeat"><dr:schemeClr val="accent1"/></sa:linClrLst>
 		<sa:txFillClrLst meth="repeat"><dr:schemeClr val="dk1"/></sa:txFillClrLst>
 	</sa:styleLbl>
 	<sa:styleLbl name="fgAcc4">
 		<sa:fillClrLst meth="repeat"><dr:schemeClr val="lt1"><dr:alpha val="90000"/></dr:schemeClr></sa:fillClrLst>
-		<sa:linClrLst meth="repeat"><dr:schemeClr val="lt1"/></sa:linClrLst>
+		<sa:linClrLst meth="repeat"><dr:schemeClr val="accent1"/></sa:linClrLst>
 		<sa:txFillClrLst meth="repeat"><dr:schemeClr val="dk1"/></sa:txFillClrLst>
 	</sa:styleLbl>
 	<sa:styleLbl name="fgAccFollowNode1">
 		<sa:fillClrLst meth="repeat"><dr:schemeClr val="lt1"><dr:alpha val="90000"/></dr:schemeClr></sa:fillClrLst>
-		<sa:linClrLst meth="repeat"><dr:schemeClr val="lt1"/></sa:linClrLst>
+		<sa:linClrLst meth="repeat"><dr:schemeClr val="accent1"/></sa:linClrLst>
 		<sa:txFillClrLst meth="repeat"><dr:schemeClr val="dk1"/></sa:txFillClrLst>
 	</sa:styleLbl>
 	<sa:styleLbl name="conFgAcc1">
 		<sa:fillClrLst meth="repeat"><dr:schemeClr val="lt1"><dr:alpha val="90000"/></dr:schemeClr></sa:fillClrLst>
-		<sa:linClrLst meth="repeat"><dr:schemeClr val="lt1"/></sa:linClrLst>
+		<sa:linClrLst meth="repeat"><dr:schemeClr val="accent1"/></sa:linClrLst>
 		<sa:txFillClrLst meth="repeat"><dr:schemeClr val="dk1"/></sa:txFillClrLst>
 	</sa:styleLbl>
 	<sa:styleLbl name="solidFgAcc1">
 		<sa:fillClrLst meth="repeat"><dr:schemeClr val="lt1"><dr:alpha val="90000"/></dr:schemeClr></sa:fillClrLst>
-		<sa:linClrLst meth="repeat"><dr:schemeClr val="lt1"/></sa:linClrLst>
+		<sa:linClrLst meth="repeat"><dr:schemeClr val="accent1"/></sa:linClrLst>
 		<sa:txFillClrLst meth="repeat"><dr:schemeClr val="dk1"/></sa:txFillClrLst>
 	</sa:styleLbl>
 	<sa:styleLbl name="alignAcc1">
@@ -237,7 +237,7 @@
 	</sa:styleLbl>
 	<sa:styleLbl name="callout">
 		<sa:fillClrLst meth="repeat"><dr:schemeClr val="lt1"><dr:alpha val="90000"/></dr:schemeClr></sa:fillClrLst>
-		<sa:linClrLst meth="repeat"><dr:schemeClr val="lt1"/></sa:linClrLst>
+		<sa:linClrLst meth="repeat"><dr:schemeClr val="accent1"/></sa:linClrLst>
 		<sa:txFillClrLst meth="repeat"><dr:schemeClr val="dk1"/></sa:txFillClrLst>
 	</sa:styleLbl>
 </sa:colorsDef>
