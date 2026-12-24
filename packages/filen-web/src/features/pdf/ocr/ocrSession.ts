@@ -1,6 +1,7 @@
 import { OCR_ASSETS } from "virtual:ocr-assets"
 import {
 	OcrClient,
+	OcrError,
 	runOcrPages,
 	type OcrEngineVariant,
 	type OcrModel,
@@ -15,6 +16,7 @@ import OcrSimdWorker from "@/features/pdf/workers/ocrSimd.worker.ts?worker"
 import OcrPlainWorker from "@/features/pdf/workers/ocrPlain.worker.ts?worker"
 import type { OcrLanguage } from "@/features/pdf/ocr/languages"
 import { ocrEngineVariant } from "@/features/pdf/ocr/ocrWorkerHost"
+import { recoverIfNewerBuild } from "@/lib/appUpdate"
 import { transferList } from "@/lib/transferList"
 
 // Recognising text in a document: the OCR workers (one; two on a large Chromium machine), the picked languages'
@@ -69,6 +71,11 @@ const OCR_WORKERS: Readonly<Record<OcrEngineVariant, new (options?: WorkerOption
 
 function spawn(variant: OcrEngineVariant): OcrClient {
 	const worker = new OCR_WORKERS[variant]({ name: "pdf-ocr" })
+
+	worker.addEventListener("error", () => {
+		// A deploy that changed this worker removes its old file (appUpdate.ts).
+		recoverIfNewerBuild()
+	})
 
 	return new OcrClient({
 		postMessage: (message, transfer) => {
@@ -126,6 +133,9 @@ export async function recogniseDocument(options: RecogniseOptions): Promise<OcrR
 		if (first === undefined) throw new Error("no OCR worker")
 
 		await first.call("load", { models }, [], options.onModels).catch((error: unknown) => {
+			// A dead worker says nothing about the models. Asked of the error: a worker reports the failed call before its end.
+			if (error instanceof OcrError && error.failure === "poisoned") throw error
+
 			throw new OcrModelsError(error instanceof Error ? error.message : String(error))
 		})
 		await Promise.all(rest.map(client => client.call("load", { models })))

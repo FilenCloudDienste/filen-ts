@@ -1,12 +1,13 @@
 // @vitest-environment jsdom
 
 import { useEffect, useRef, useState } from "react"
-import { beforeEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest"
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import type { PdfViewport } from "@filen/office/dom/pdf"
 import type { PdfWidgetSummary } from "@filen/office/core/pdfedit"
 import type { PdfDomDocument } from "@filen/office/react/pdf"
 import type { PdfEditSessionModel } from "@filen/office/react/pdfedit"
+import type { SignatureDialog } from "@/features/pdf/fillSign/signatureDialog"
 import type { CertificateSigningDialog } from "@/features/pdf/signing/certificateSigningDialog"
 import type { PdfCertificateSigning } from "@/features/pdf/signing/signing.logic"
 import type { PdfToolContext } from "@/features/pdf/tools/registry"
@@ -24,8 +25,11 @@ vi.mock("@/lib/storage/adapter", () => ({
 }))
 vi.mock("@/features/pdf/tools/liveRegion", () => ({ useAnnouncement: () => undefined }))
 
+const terminate = vi.fn()
+// What the certificate dialog hands over next.
+let appearance: PdfCertificateSigning["options"]["appearance"] = "details"
 const signing = fakeInstance<PdfCertificateSigning>({
-	signer: fakeInstance<PdfCertificateSigning["signer"]>({ terminate: vi.fn() }),
+	signer: fakeInstance<PdfCertificateSigning["signer"]>({ terminate }),
 	summary: {
 		signer: {
 			subject: "CN=Ada Lovelace",
@@ -45,11 +49,34 @@ const signing = fakeInstance<PdfCertificateSigning>({
 	options: { reason: "", location: "", appearance: "text", certify: null } as unknown as PdfCertificateSigning["options"]
 })
 
+// Place chooses, then closes, as the real dialog does.
+vi.mock("@/features/pdf/fillSign/signatureDialog", () => ({
+	SignatureDialog: ({ onPlace, onOpenChange }: Parameters<typeof SignatureDialog>[0]) => (
+		<>
+			<button
+				onClick={() => {
+					onPlace({ kind: "strokes", width: 10, height: 10, strokes: [[0, 0, 10, 10]] })
+					onOpenChange(false)
+				}}
+			>
+				place drawing
+			</button>
+			<button
+				onClick={() => {
+					onOpenChange(false)
+				}}
+			>
+				dismiss drawing
+			</button>
+		</>
+	)
+}))
+
 vi.mock("@/features/pdf/signing/certificateSigningDialog", () => ({
 	CertificateSigningDialog: ({ onPlace }: Parameters<typeof CertificateSigningDialog>[0]) => (
 		<button
 			onClick={() => {
-				onPlace(signing)
+				onPlace({ ...signing, options: { ...signing.options, appearance } })
 			}}
 		>
 			place
@@ -69,7 +96,8 @@ const VIEWPORT = fakeInstance<PdfViewport>({
 	scale: 1,
 	width: 595,
 	height: 842,
-	convertToViewportPoint: (x: number, y: number) => [x, 842 - y]
+	convertToViewportPoint: (x: number, y: number) => [x, 842 - y],
+	convertToPdfPoint: (x: number, y: number) => [x, 842 - y]
 })
 const FIELD = fakeInstance<PdfWidgetSummary>({
 	id: 1,
@@ -82,6 +110,7 @@ const FIELD = fakeInstance<PdfWidgetSummary>({
 
 interface Harness {
 	readonly swap: PdfToolContext["swap"]
+	readonly sign: Mock<PdfToolContext["sign"]>
 	// Ends the running signature.
 	readonly settle: (signed: boolean) => Promise<void>
 	readonly pick: (tool: string | null) => void
@@ -98,10 +127,12 @@ function mount(edit?: PdfToolContext["edit"]): Harness {
 	const session = fakeInstance<PdfEditSessionModel>({
 		getSnapshot: () => ({ state: { signatures: { fields: [] } } }) as unknown as ReturnType<PdfEditSessionModel["getSnapshot"]>
 	})
-	const sign = (): Promise<boolean> =>
-		new Promise<boolean>(resolve => {
-			settle = resolve
-		})
+	const sign = vi.fn<PdfToolContext["sign"]>(
+		() =>
+			new Promise<boolean>(resolve => {
+				settle = resolve
+			})
+	)
 	let pick: (tool: string | null) => void = () => undefined
 	let showReader: (shown: boolean) => void = () => undefined
 	let current: string | null = null
@@ -182,6 +213,7 @@ function mount(edit?: PdfToolContext["edit"]): Harness {
 
 	return {
 		swap,
+		sign,
 		settle: signed =>
 			act(async () => {
 				settle(signed)
@@ -229,6 +261,7 @@ async function startSigning(): Promise<Harness> {
 
 beforeEach(() => {
 	cleanup()
+	appearance = "details"
 })
 
 describe("Sign with certificate while the signature is written", () => {
@@ -308,6 +341,199 @@ describe("Sign with certificate while the signature is written", () => {
 
 		expect(await screen.findByText("place")).toBeTruthy()
 		expect(screen.queryByText("previewPdfSigningSaving")).toBeNull()
+	})
+})
+
+describe("Sign with certificate and a signature drawn for it", () => {
+	async function openDrawing(): Promise<Harness> {
+		const harness = mount()
+
+		appearance = "visual"
+		fireEvent.click(await screen.findByText("place"))
+		terminate.mockClear()
+
+		return harness
+	}
+
+	it("places the drawn signature, keeping the unlocked signer", async () => {
+		const { activeTool } = await openDrawing()
+
+		fireEvent.click(screen.getByText("place drawing"))
+
+		expect(activeTool()).toBe(SIGN_CERTIFICATE_TOOL.id)
+		expect(terminate).not.toHaveBeenCalled()
+		expect(screen.getByText("previewPdfSigningPlaceHint")).toBeTruthy()
+		expect(screen.getByRole("application")).toBeTruthy()
+	})
+
+	it("ends and drops the signer when the drawing is dismissed", async () => {
+		const { activeTool } = await openDrawing()
+
+		fireEvent.click(screen.getByText("dismiss drawing"))
+
+		expect(activeTool()).toBeNull()
+		expect(terminate).toHaveBeenCalledTimes(1)
+	})
+})
+
+describe("Sign with certificate's placement", () => {
+	type Point = readonly [x: number, y: number]
+
+	afterEach(() => {
+		vi.unstubAllGlobals()
+	})
+
+	// A pointer on the placement surface; the first one down is the primary one.
+	function finger(pointerId: number, pointerType = "touch") {
+		const send =
+			(event: typeof fireEvent.pointerDown) =>
+			([clientX, clientY]: Point, target: Element = screen.getByRole("application")): void => {
+				event(target, { pointerId, isPrimary: pointerId === 1, pointerType, button: 0, clientX, clientY })
+			}
+
+		return { down: send(fireEvent.pointerDown), move: send(fireEvent.pointerMove), up: send(fireEvent.pointerUp) }
+	}
+
+	async function placing(): Promise<Harness> {
+		const harness = mount()
+		const surface = await chooseCertificate()
+
+		surface.setPointerCapture = () => undefined
+
+		return harness
+	}
+
+	function drag(from: Point, to: Point, pointerType?: string): void {
+		const first = finger(1, pointerType)
+
+		first.down(from)
+		first.move(to)
+		first.up(to)
+	}
+
+	it("takes a finger's drag, leaving scrolling and pinching to the browser", async () => {
+		await placing()
+
+		const classes = screen.getByRole("application").className
+
+		expect(classes).toContain("touch-pan-y")
+		expect(classes).toContain("touch-pinch-zoom")
+	})
+
+	it("leaves every finger pan to the browser while the pages are wider than the view", async () => {
+		const measures = new Set<() => void>()
+
+		vi.stubGlobal(
+			"ResizeObserver",
+			class {
+				constructor(measure: () => void) {
+					measures.add(measure)
+				}
+				observe = () => undefined
+				disconnect = () => undefined
+			}
+		)
+		await placing()
+
+		const scroller = screen.getByTestId("pages")
+		const resize = (scrollWidth: number): void => {
+			Object.defineProperty(scroller, "clientWidth", { value: 412, configurable: true })
+			Object.defineProperty(scroller, "scrollWidth", { value: scrollWidth, configurable: true })
+			act(() => {
+				for (const measure of measures) measure()
+			})
+		}
+
+		resize(900)
+		expect(screen.getByRole("application").className).not.toContain("touch-")
+		resize(412)
+		expect(screen.getByRole("application").className).toContain("touch-pan-y")
+	})
+
+	it("leaves every finger pan to the browser while the screen is pinched larger", async () => {
+		const screenView = Object.assign(new EventTarget(), { scale: 1 })
+		const pinch = (scale: number): void => {
+			screenView.scale = scale
+			act(() => {
+				screenView.dispatchEvent(new Event("resize"))
+			})
+		}
+
+		vi.stubGlobal("visualViewport", screenView)
+		await placing()
+
+		pinch(2)
+		expect(screen.getByRole("application").className).not.toContain("touch-")
+		pinch(1)
+		expect(screen.getByRole("application").className).toContain("touch-pan-y")
+	})
+
+	it.each<[string, Point, Point, readonly number[]]>([
+		["the dragged box", [100, 200], [220, 260], [100, 200, 220, 260]],
+		["the default size where it was clicked", [300, 400], [308, 403], [208, 373, 408, 433]]
+	])("signs %s", async (_what, from, to, rect) => {
+		const { sign } = await placing()
+
+		drag(from, to)
+
+		expect(sign).toHaveBeenCalledTimes(1)
+		expect(sign.mock.calls[0]?.[0].field.placement).toEqual({ kind: "rect", page: 0, rect })
+	})
+
+	it("signs the default size for a mouse drag along a line", async () => {
+		const { sign } = await placing()
+
+		drag([100, 200], [300, 204], "mouse")
+
+		expect(sign.mock.calls[0]?.[0].field.placement).toEqual({ kind: "rect", page: 0, rect: [200, 174, 400, 234] })
+	})
+
+	it.each<[string, Point]>([
+		["down", [102, 500]],
+		["across", [400, 203]],
+		["across that drifts", [300, 220]]
+	])("signs nothing for a swipe %s", async (_way, to) => {
+		const { sign } = await placing()
+
+		drag([100, 200], to)
+
+		expect(sign).not.toHaveBeenCalled()
+		expect(screen.getByText("previewPdfSigningPlaceHint")).toBeTruthy()
+	})
+
+	it.each(["on the page", "on its signature field", "beside the page"])("signs nothing once a second finger is down %s", async where => {
+		const { sign } = await placing()
+		const [first, second] = [finger(1), finger(2)]
+		const target =
+			where === "on the page"
+				? screen.getByRole("application")
+				: where === "beside the page"
+					? screen.getByTestId("pages")
+					: screen.getByText("previewPdfSigningSignHere")
+
+		first.down([100, 200])
+		first.move([150, 220])
+		second.down([300, 400], target)
+		first.move([220, 260])
+		second.move([350, 450])
+		second.up([350, 450])
+		first.up([220, 260])
+
+		expect(sign).not.toHaveBeenCalled()
+
+		drag([100, 200], [220, 260])
+
+		expect(sign).toHaveBeenCalledTimes(1)
+	})
+})
+
+describe("Sign with certificate when chosen", () => {
+	it("only reads the document", () => {
+		const edit = vi.fn<PdfToolContext["edit"]>()
+
+		mount(edit)
+
+		expect(edit.mock.calls.map(([, , kind]) => kind)).toEqual(["read"])
 	})
 })
 

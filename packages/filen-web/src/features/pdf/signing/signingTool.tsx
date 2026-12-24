@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useState, type KeyboardEvent, type PointerEvent } from "react"
+import { useEffect, useEffectEvent, useRef, useState, type KeyboardEvent, type PointerEvent, type RefObject } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
 import { cn } from "@filen/shared"
@@ -30,8 +30,12 @@ import { Spinner } from "@/components/ui/spinner"
 // A signature's default size in points (a click, or the keyboard).
 const DEFAULT_WIDTH = 200
 const DEFAULT_HEIGHT = 60
-// A drag shorter than this (CSS px) is a click.
+// CSS px. A mouse drag with a side shorter than this is a click.
 const DRAG_MIN = 6
+// CSS px, for a finger or pen. One that moved less than TAP_MAX is a tap (it drifts); the box of a longer drag has both
+// sides at least TOUCH_BOX_MIN, so a swipe across the page places nothing.
+const TAP_MAX = 16
+const TOUCH_BOX_MIN = 24
 // Pen colour of a drawn visual signature (as Fill & Sign draws it) and its line width per unit of the drawing.
 const INK: readonly [number, number, number] = [0.05, 0.1, 0.35]
 const LINE_WIDTH = 0.012
@@ -132,8 +136,9 @@ export function SignPanel({ context }: PdfToolPanelProps) {
 		loadSavedSignatures().catch((error: unknown) => {
 			log.warn("pdf", "saved signatures not loaded", { error })
 		})
-		// The editor has the document from here (signing changes it); only an unsigned document may be certified.
-		withPdfSession(context, session => Promise.resolve(session.getSnapshot().state.signatures.fields.length === 0)).then(
+		// The editor has the document from here (signing changes it); only an unsigned document may be certified. A read:
+		// choosing the tool leaves the file unchanged.
+		withPdfSession(context, session => Promise.resolve(session.getSnapshot().state.signatures.fields.length === 0), "read").then(
 			setCanCertify,
 			(error: unknown) => {
 				log.warn("pdf", "the editor did not open for signing", { error })
@@ -185,7 +190,8 @@ export function SignPanel({ context }: PdfToolPanelProps) {
 					open
 					role="signature"
 					onOpenChange={open => {
-						if (!open) context.finish()
+						// Closed by Place (the phase moved on) or dismissed (the tool ends).
+						if (!open && phaseState.get().kind === "drawing") context.finish()
 					}}
 					onPlace={visual => {
 						phaseState.set({ kind: "placing", signing: phase.signing, visual })
@@ -244,16 +250,52 @@ function surfaceBox(viewport: PdfToolOverlayProps["viewport"], rect: readonly [n
 	return { left: Math.min(ax, bx), top: Math.min(ay, by), width: Math.abs(bx - ax), height: Math.abs(by - ay) }
 }
 
+// Whether a finger can pan the pages sideways: they are wider than their scroller, or the screen is pinched larger.
+function usePansSideways(surface: RefObject<HTMLElement | null>, enabled: boolean): boolean {
+	const [pans, setPans] = useState(false)
+
+	useEffect(() => {
+		const scroller = enabled ? surface.current?.closest(".fo-pdf-scroller") : null
+
+		if (scroller == null) return
+
+		const view = window.visualViewport
+		const measure = (): void => {
+			setPans(scroller.scrollWidth > scroller.clientWidth || (view?.scale ?? 1) > 1)
+		}
+		// Reports once when it starts. The scroller's content is as wide as the widest page.
+		const observer = new ResizeObserver(measure)
+
+		for (const element of [scroller, ...scroller.children]) observer.observe(element)
+
+		view?.addEventListener("resize", measure)
+
+		return () => {
+			observer.disconnect()
+			view?.removeEventListener("resize", measure)
+		}
+	}, [surface, enabled])
+
+	return pans
+}
+
 export function SignOverlay({ context, page, viewport, widgets, editing }: PdfToolOverlayProps) {
 	const { t } = useTranslation("preview")
 	const phase = usePdfToolState(phaseState)
 	const words = useStampWords()
-	const [drag, setDrag] = useState<{ readonly from: readonly [number, number]; readonly to: readonly [number, number] } | null>(null)
+	const [drag, setDrag] = useState<{
+		readonly pointer: number
+		readonly from: readonly [number, number]
+		readonly to: readonly [number, number]
+	} | null>(null)
+	const dragging = drag !== null
 	const [x0 = 0, y0 = 0, x1 = 0, y1 = 0] = viewport.viewBox
 	const size = { width: x1 - x0, height: y1 - y0 }
 	const done = t("previewPdfSigningSigned")
 	const placing = phase.kind === "placing" && editing ? phase : null
 	const busy = signingIn(phase, context.swap) && phase.page === page
+	const surface = useRef<HTMLDivElement | null>(null)
+	const pansSideways = usePansSideways(surface, placing !== null)
 
 	const placeAt = (rect: readonly [number, number, number, number]): void => {
 		if (placing !== null) sign(context, placing, page, { kind: "rect", page, rect: [rect[0], rect[1], rect[2], rect[3]] }, words, done)
@@ -271,6 +313,21 @@ export function SignOverlay({ context, page, viewport, widgets, editing }: PdfTo
 		context.swap,
 		placing === null || keyboard.rect === null ? null : t("previewPdfPlacementPosition", placementPosition(keyboard.rect, size))
 	)
+
+	// A second finger, wherever it goes down, drops the drag: placing signs and saves at once.
+	useEffect(() => {
+		if (!dragging) return
+
+		const drop = (): void => {
+			setDrag(null)
+		}
+
+		window.addEventListener("pointerdown", drop, true)
+
+		return () => {
+			window.removeEventListener("pointerdown", drop, true)
+		}
+	}, [dragging])
 
 	if (placing === null && !busy) return null
 
@@ -296,13 +353,17 @@ export function SignOverlay({ context, page, viewport, widgets, editing }: PdfTo
 
 	return (
 		<div
+			ref={surface}
 			data-slot={PLACEMENT_SLOT}
 			role="application"
 			aria-label={t("previewPdfSigningPlaceOnPage", { page: page + 1 })}
 			aria-busy={busy}
 			tabIndex={0}
+			// Whatever pans or zooms stays the browser's (its pointercancel drops the drag) and may not sign: vertical swipes
+			// and pinches, and every swipe while there is something to pan to sideways.
 			className={cn(
 				"absolute inset-0 outline-none focus-visible:ring-2 focus-visible:ring-primary",
+				!pansSideways && "touch-pan-y touch-pinch-zoom",
 				busy ? "pointer-events-none" : "pointer-events-auto cursor-crosshair"
 			)}
 			onKeyDown={(event: KeyboardEvent<HTMLDivElement>) => {
@@ -314,29 +375,32 @@ export function SignOverlay({ context, page, viewport, widgets, editing }: PdfTo
 				} else keyboard.onKeyDown(event)
 			}}
 			onPointerDown={event => {
-				if (event.button !== 0 || event.target !== event.currentTarget) return
+				if (!event.isPrimary || event.button !== 0 || event.target !== event.currentTarget) return
 
 				event.currentTarget.setPointerCapture(event.pointerId)
-				setDrag({ from: point(event), to: point(event) })
+				setDrag({ pointer: event.pointerId, from: point(event), to: point(event) })
 			}}
 			onPointerMove={event => {
-				if (drag !== null) setDrag({ from: drag.from, to: point(event) })
+				if (event.pointerId === drag?.pointer) setDrag({ ...drag, to: point(event) })
 			}}
 			onPointerUp={event => {
-				if (drag === null) return
+				if (event.pointerId !== drag?.pointer) return
 
 				const to = point(event)
+				const width = Math.abs(to[0] - drag.from[0])
+				const height = Math.abs(to[1] - drag.from[1])
+				const mouse = event.pointerType === "mouse"
 
 				setDrag(null)
 
-				if (Math.abs(to[0] - drag.from[0]) < DRAG_MIN || Math.abs(to[1] - drag.from[1]) < DRAG_MIN) {
+				if (mouse ? Math.min(width, height) < DRAG_MIN : Math.max(width, height) < TAP_MAX) {
 					// A click: the default size, centred where it was.
 					const [cx, cy] = surfaceToDisplay(viewport, to[0], to[1])
 					const left = Math.min(Math.max(0, cx - DEFAULT_WIDTH / 2), Math.max(0, size.width - DEFAULT_WIDTH))
 					const top = Math.min(Math.max(0, cy - DEFAULT_HEIGHT / 2), Math.max(0, size.height - DEFAULT_HEIGHT))
 
 					placeAt([left, top, left + DEFAULT_WIDTH, top + DEFAULT_HEIGHT])
-				} else placeAt(displayRect(viewport, drag.from, to))
+				} else if (mouse || Math.min(width, height) >= TOUCH_BOX_MIN) placeAt(displayRect(viewport, drag.from, to))
 			}}
 			onPointerCancel={() => {
 				setDrag(null)

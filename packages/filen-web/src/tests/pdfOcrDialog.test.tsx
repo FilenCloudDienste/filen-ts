@@ -24,6 +24,8 @@ vi.mock("@/lib/storage/adapter", () => ({
 	}
 }))
 
+vi.mock("@/lib/appUpdate", () => ({ recoverIfNewerBuild: vi.fn() }))
+
 // The recognition pipeline, as each run test has it answer.
 const pipeline = vi.hoisted((): { run: (signal: AbortSignal) => Promise<never> } => ({
 	run: () => Promise.reject(new Error("unset"))
