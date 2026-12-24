@@ -158,7 +158,7 @@ function RowValue({ row }: { row: EventDetailRow }) {
 		const { contact } = row
 
 		return (
-			<span className="inline-flex min-w-0 items-center gap-2">
+			<span className="inline-flex max-w-full min-w-0 items-center gap-2">
 				<UserAvatar
 					src={contact.avatar}
 					name={contact.name ?? contact.email}
@@ -181,7 +181,7 @@ function RowValue({ row }: { row: EventDetailRow }) {
 					color="default"
 					className="size-4 shrink-0"
 				/>
-				<bdi className="min-w-0 break-words">{row.value}</bdi>
+				<bdi className="min-w-0 wrap-anywhere">{row.value}</bdi>
 			</span>
 		)
 	}
@@ -264,6 +264,7 @@ export function EventDetailRowView({
 				label={t("eventsActionOpenLocation")}
 				className="-my-1 shrink-0 text-muted-foreground"
 				disabled={locationPending || !isOnline}
+				focusableWhenDisabled
 				title={isOnline ? undefined : t("common:offlineActionDisabled")}
 				onClick={() => {
 					onOpenLocation(location)

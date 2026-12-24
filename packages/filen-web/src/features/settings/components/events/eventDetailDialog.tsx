@@ -1,4 +1,4 @@
-import { useRef, useState, type ReactNode, type RefObject } from "react"
+import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react"
 import { useTranslation } from "react-i18next"
 import { CircleHelpIcon, CloudOffIcon, CopyIcon, FolderSearchIcon, TriangleAlertIcon, type LucideIcon } from "lucide-react"
 import { RELATIVE_TIME_CUTOFF_DAYS } from "@filen/shared"
@@ -23,7 +23,7 @@ import {
 } from "@/features/settings/components/events/eventDetailDialog.logic"
 import { EventDetailSectionView, EventHeroTile, RawEventView } from "@/features/settings/components/events/eventDetailRows"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from "@/components/ui/dialog"
-import { Button } from "@/components/ui/button"
+import { Button, EXPLAINED_DISABLED_CLASS } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
 import { useAction } from "@/lib/keymap/useAction"
 import type { Options } from "react-hotkeys-hook"
@@ -48,6 +48,18 @@ interface Shown {
 const FULL_DATE_TIME = new Intl.DateTimeFormat(undefined, { dateStyle: "full", timeStyle: "medium" })
 const RELATIVE_CUTOFF_MS = RELATIVE_TIME_CUTOFF_DAYS * 24 * 60 * 60 * 1000
 
+// Focus left on the page is outside the dialog's keys, and on the popup it no longer scrolls the details: either moves
+// to the details, or to the popup while there are none. Any other element keeps it.
+function focusDetails(popup: HTMLElement | null, details: HTMLElement | null): void {
+	const focused = document.activeElement
+
+	if (popup !== null && (focused === document.body || focused === popup)) {
+		const target = details ?? popup
+
+		target.focus()
+	}
+}
+
 // Open while `eventUuid` is set. The event last shown stays rendered through the exit animation.
 export function EventDetailDialog({ eventUuid, entry, waitForList, onClose, onStep }: EventDetailDialogProps) {
 	const [shown, setShown] = useState<Shown | null>(eventUuid === null ? null : { uuid: eventUuid, entry })
@@ -65,7 +77,8 @@ export function EventDetailDialog({ eventUuid, entry, waitForList, onClose, onSt
 	}
 
 	// Defs in features/settings/lib/keymap.ts: ← and → page through the listed events from inside this dialog only.
-	useAction(
+	// Listened for on the popup itself: Base UI's popup stops an arrow key before it reaches the document.
+	const previousRef = useAction(
 		"settings.previousEvent",
 		event => {
 			event.preventDefault()
@@ -75,7 +88,7 @@ export function EventDetailDialog({ eventUuid, entry, waitForList, onClose, onSt
 		[onStep]
 	)
 
-	useAction(
+	const nextRef = useAction(
 		"settings.nextEvent",
 		event => {
 			event.preventDefault()
@@ -84,6 +97,32 @@ export function EventDetailDialog({ eventUuid, entry, waitForList, onClose, onSt
 		stepOptions,
 		[onStep]
 	)
+
+	function setPopup(element: HTMLDivElement | null) {
+		popupRef.current = element
+
+		const releases = [previousRef(element), nextRef(element)]
+
+		return () => {
+			popupRef.current = null
+
+			for (const release of releases) {
+				if (typeof release === "function") {
+					release()
+				}
+			}
+		}
+	}
+
+	const loaded = entry !== null
+
+	// A step replaces the body, and with it the element the key was pressed in. So does the list bringing the entry of a
+	// deep-linked event.
+	useEffect(() => {
+		if (eventUuid !== null) {
+			focusDetails(popupRef.current, scrollRef.current)
+		}
+	}, [eventUuid, loaded])
 
 	return (
 		<Dialog
@@ -100,7 +139,7 @@ export function EventDetailDialog({ eventUuid, entry, waitForList, onClose, onSt
 			}}
 		>
 			<DialogContent
-				ref={popupRef}
+				ref={setPopup}
 				className="flex max-h-[calc(100dvh-2rem)] flex-col sm:max-w-lg"
 				initialFocus={scrollRef}
 			>
@@ -109,6 +148,7 @@ export function EventDetailDialog({ eventUuid, entry, waitForList, onClose, onSt
 						key={view.uuid}
 						uuid={view.uuid}
 						waitForList={waitForList}
+						popupRef={popupRef}
 						scrollRef={scrollRef}
 					/>
 				) : (
@@ -139,15 +179,22 @@ function DeepLinkStatus({ icon: Icon, title, children }: { icon: LucideIcon; tit
 function DeepLinkedEvent({
 	uuid,
 	waitForList,
+	popupRef,
 	scrollRef
 }: {
 	uuid: string
 	waitForList: boolean
+	popupRef: RefObject<HTMLDivElement | null>
 	scrollRef: RefObject<HTMLDivElement | null>
 }) {
 	const { t } = useTranslation(["events", "common"])
 	const isOnline = useIsOnline()
 	const query = useEventDetailQuery(uuid, !waitForList)
+
+	// A retry removes the button that was pressed, and a finished read brings the details.
+	useEffect(() => {
+		focusDetails(popupRef.current, scrollRef.current)
+	}, [query.status, popupRef, scrollRef])
 
 	if (query.status === "success") {
 		return (
@@ -194,6 +241,7 @@ function DeepLinkedEvent({
 			<Button
 				variant="outline"
 				disabled={query.isFetching || !isOnline}
+				title={isOnline ? undefined : t("common:offlineActionDisabled")}
 				onClick={() => {
 					void query.refetch()
 				}}
@@ -369,9 +417,12 @@ function EventDetailContent({
 					{t("eventsActionCopyDetails")}
 				</Button>
 				{lookupRef === undefined ? null : (
+					// Focusable while disabled: the focus it would drop to the page is outside the dialog's keys.
 					<Button
 						disabled={actions.itemStatus !== "idle" || !isOnline}
+						focusableWhenDisabled
 						title={isOnline ? undefined : tCommon("offlineActionDisabled")}
+						className={EXPLAINED_DISABLED_CLASS}
 						onClick={() => {
 							void actions.showInDrive()
 						}}

@@ -31,6 +31,8 @@ export function TooltipIconButton(props: {
 	onClick?: ButtonProps["onClick"]
 	onMouseDown?: ButtonProps["onMouseDown"]
 	disabled?: boolean | undefined
+	// Keeps the focus through a disabled state without a `title`, such as a pending one; with a title it always does.
+	focusableWhenDisabled?: boolean | undefined
 	pressed?: boolean | undefined
 	variant?: ButtonProps["variant"]
 	size?: ButtonProps["size"]
@@ -44,6 +46,7 @@ export function TooltipIconButton(props: {
 	const reasonId = useId()
 	const reason = props.disabled === true ? props.title : undefined
 	const explained = reason !== undefined
+	const focusable = explained || props.focusableWhenDisabled === true
 
 	return (
 		<Tooltip>
@@ -57,9 +60,9 @@ export function TooltipIconButton(props: {
 						aria-pressed={props.pressed}
 						aria-describedby={explained ? reasonId : undefined}
 						disabled={props.disabled}
-						focusableWhenDisabled={explained}
+						focusableWhenDisabled={focusable}
 						tabIndex={props.tabIndex}
-						className={explained ? cn(EXPLAINED_DISABLED_CLASS, props.className) : props.className}
+						className={focusable ? cn(EXPLAINED_DISABLED_CLASS, props.className) : props.className}
 						onMouseDown={props.onMouseDown}
 						onClick={props.onClick}
 					>

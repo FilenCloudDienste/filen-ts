@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { useNavigate } from "@tanstack/react-router"
 import { toast } from "sonner"
@@ -27,11 +27,26 @@ export type EventItemStatus = "idle" | "pending" | "gone"
 
 // Show in Cloud Drive and Open location, each looked up on click. Leaving for the drive closes the dialog with
 // the settings route; a lookup that finds nothing marks the item gone instead. Offline, neither looks anything up.
+// Closing the view first drops the action: a late answer neither navigates nor toasts.
 export function useEventItemActions({ item, rootUuid }: { item: EventItemRef | undefined; rootUuid: string | undefined }) {
 	const { t } = useTranslation("events")
 	const navigate = useNavigate()
 	const [itemStatus, setItemStatus] = useState<EventItemStatus>("idle")
 	const [locationPending, setLocationPending] = useState(false)
+	const mounted = useRef(false)
+
+	useEffect(() => {
+		mounted.current = true
+
+		return () => {
+			mounted.current = false
+		}
+	}, [])
+
+	// A call, not a read of the ref: TypeScript keeps a ref's narrowing across an await.
+	function closed(): boolean {
+		return !mounted.current
+	}
 
 	function go(destination: EventDriveDestination): void {
 		switch (destination.type) {
@@ -70,14 +85,28 @@ export function useEventItemActions({ item, rootUuid }: { item: EventItemRef | u
 		try {
 			const found = await lookupEventItem(item, eventItemLookupDeps)
 
+			if (closed()) {
+				return
+			}
+
 			if (found === null) {
 				setItemStatus("gone")
 
 				return
 			}
 
-			go(await itemDestination(found, defaultRevealDeps))
+			const destination = await itemDestination(found, defaultRevealDeps)
+
+			if (closed()) {
+				return
+			}
+
+			go(destination)
 		} catch (e) {
+			if (closed()) {
+				return
+			}
+
 			toast.error(errorLabel(e))
 		}
 
@@ -92,8 +121,18 @@ export function useEventItemActions({ item, rootUuid }: { item: EventItemRef | u
 		setLocationPending(true)
 
 		try {
-			go(await locationDestination(uuid, rootUuid, eventItemLookupDeps, defaultRevealDeps))
+			const destination = await locationDestination(uuid, rootUuid, eventItemLookupDeps, defaultRevealDeps)
+
+			if (closed()) {
+				return
+			}
+
+			go(destination)
 		} catch (e) {
+			if (closed()) {
+				return
+			}
+
 			toast.error(errorLabel(e))
 		}
 

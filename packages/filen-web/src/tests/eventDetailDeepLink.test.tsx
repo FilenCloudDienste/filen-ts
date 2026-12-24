@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import type { ComponentProps } from "react"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { QueryClientProvider } from "@tanstack/react-query"
@@ -183,5 +184,34 @@ describe("EventDetailRowView offline", () => {
 		online.value = false
 		rerender(view(() => undefined))
 		expect(screen.getByRole("button", { name: "Open location" }).getAttribute("aria-disabled")).toBe("true")
+	})
+})
+
+// jsdom has no layout: only `anywhere` lets a long unbroken name lower the row's min-content width.
+describe("EventDetailRowView long names", () => {
+	function renderRow(row: ComponentProps<typeof EventDetailRowView>["row"]) {
+		render(
+			<EventDetailRowView
+				row={row}
+				locationPending={false}
+				onOpenLocation={() => undefined}
+			/>
+		)
+	}
+
+	it("wraps a long directory name inside the Location row", () => {
+		const name = "Quarterly_report_".repeat(5)
+
+		renderRow({ key: "location", label: "Location", value: name, location: testUuid("docs") })
+
+		expect(screen.getByText(name).classList).toContain("wrap-anywhere")
+	})
+
+	it("keeps a long contact name within its row, so it truncates", () => {
+		const name = "Alexandria_".repeat(8)
+
+		renderRow({ key: "contact", label: "Contact", value: "a@example.com", contact: { name, email: "a@example.com" } })
+
+		expect(screen.getByText(name).parentElement?.parentElement?.classList).toContain("max-w-full")
 	})
 })
