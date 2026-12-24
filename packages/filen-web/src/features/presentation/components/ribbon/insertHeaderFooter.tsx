@@ -437,7 +437,7 @@ function DateTimeControl({ editor, text, masterView }: { editor: PresentationRib
 							<DropdownMenuItem
 								key={type}
 								onClick={() => {
-									focus.ran()
+									focus.kept()
 									controller.run(insertField(type, fieldId(), shown, lang))
 								}}
 							>

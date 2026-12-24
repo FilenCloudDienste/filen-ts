@@ -49,7 +49,7 @@ export function ThemesControl() {
 	const targets = (): readonly SlideRef[] =>
 		editor === undefined ? [] : selectedOnly ? editor.selection : editor.document.slides.map(slide => slide.ref)
 	const run = (op: Parameters<PresentationEditor["command"]>[0]): void => {
-		focus.ran()
+		focus.kept()
 		void editor?.command(op)
 	}
 

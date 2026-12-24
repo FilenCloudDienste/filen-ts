@@ -36,6 +36,7 @@ import {
 } from "@/features/presentation/hooks/usePresentationSession"
 import { StatusZoomMenu, ZoomControls, type FitShortcuts } from "@/features/preview/components/commandBarControls"
 import { ZOOM_CONTROLS_WIDTH, type ZoomFit } from "@/features/preview/components/commandBar.logic"
+import { useCommandMenuFocus } from "@/features/preview/components/docxInsert.logic"
 import { DOCX_ZOOM_PRESETS } from "@/features/preview/components/docxViewer.logic"
 import { Kbd } from "@/lib/keymap/kbd"
 
@@ -145,11 +146,14 @@ function ShowButtons() {
 function ShowButtonsOf({ editor }: { editor: PresentationEditor }) {
 	const { t } = useTranslation("preview")
 	const store = editor.store
+	const focus = useCommandMenuFocus()
 	const shown = useViewAidsShown(store)
 	const info = editor.document.info
 	const guidesShown = shown.guides ?? info?.showGuides ?? false
 	const savesGuides = editor.editable && info?.format === "pptx"
 	const addGuide = (axis: "x" | "y"): void => {
+		focus.kept()
+
 		if (info === undefined) return
 
 		const aids = viewAidsOf(info)
@@ -184,12 +188,15 @@ function ShowButtonsOf({ editor }: { editor: PresentationEditor }) {
 					setViewAidsShown(store, { guides: !guidesShown })
 				}}
 			/>
-			<DropdownMenu>
+			<DropdownMenu onOpenChange={focus.opened}>
 				<RibbonMenuTrigger
 					label={t("previewPptxRibbonGridGuides")}
 					icon={<LayoutGridIcon />}
 				/>
-				<DropdownMenuContent data-preview-surface>
+				<DropdownMenuContent
+					finalFocus={focus.finalFocus}
+					data-preview-surface
+				>
 					{savesGuides ? (
 						<>
 							<DropdownMenuGroup>

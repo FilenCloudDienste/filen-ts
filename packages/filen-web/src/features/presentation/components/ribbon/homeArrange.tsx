@@ -46,7 +46,7 @@ function ArrangeMenu({ editor }: { editor: PresentationRibbonEditor }) {
 							key={item.to}
 							disabled={slide === undefined || !canZOrder(order, chosen, item.to)}
 							onClick={() => {
-								focus.ran()
+								focus.kept()
 
 								if (slide !== undefined) run(zOrderOp(slide, ids, item.to))
 							}}
@@ -62,7 +62,7 @@ function ArrangeMenu({ editor }: { editor: PresentationRibbonEditor }) {
 					<DropdownMenuItem
 						disabled={slide === undefined || !canGroup(selected)}
 						onClick={() => {
-							focus.ran()
+							focus.kept()
 
 							if (slide !== undefined) runGrouping(editor, slide, selected, "group")
 						}}
@@ -73,7 +73,7 @@ function ArrangeMenu({ editor }: { editor: PresentationRibbonEditor }) {
 					<DropdownMenuItem
 						disabled={slide === undefined || !canUngroup(selected)}
 						onClick={() => {
-							focus.ran()
+							focus.kept()
 
 							if (slide !== undefined) runGrouping(editor, slide, selected, "ungroup")
 						}}

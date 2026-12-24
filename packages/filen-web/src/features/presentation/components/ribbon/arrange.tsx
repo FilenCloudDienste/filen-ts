@@ -301,7 +301,7 @@ function ZOrderMenu({
 						label={t(item.label)}
 						disabled={!canZOrder(order, chosen, item.to)}
 						onClick={() => {
-							focus.ran()
+							focus.kept()
 
 							if (slide !== undefined) run(zOrderOp(slide, ids, item.to))
 						}}
@@ -401,7 +401,7 @@ function AlignControls({ editor }: { editor: PresentationRibbonEditor }) {
 						label={t(item.label)}
 						disabled={!canAlign(ids.length)}
 						onClick={() => {
-							focus.ran()
+							focus.kept()
 
 							if (slide !== undefined) run(alignOp(slide, ids, item.edge, target))
 						}}
@@ -415,7 +415,7 @@ function AlignControls({ editor }: { editor: PresentationRibbonEditor }) {
 						label={t(item.label)}
 						disabled={!canDistribute(ids.length, target)}
 						onClick={() => {
-							focus.ran()
+							focus.kept()
 
 							if (slide !== undefined) run(distributeOp(slide, ids, item.axis, target))
 						}}
@@ -451,7 +451,7 @@ function RotateControls({ editor }: { editor: PresentationRibbonEditor }) {
 			label={t(label)}
 			disabled={disabled}
 			onClick={() => {
-				focus.ran()
+				focus.kept()
 				run(op())
 			}}
 		/>

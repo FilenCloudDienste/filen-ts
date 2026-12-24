@@ -293,7 +293,9 @@ export function useCommandMenuFocus(): {
 				return false
 			}
 
-			return focused?.isConnected === true ? focused : true
+			// What a popup of the ribbon holds, the menu's trigger among it, is no document: the popup focused its first
+			// control as it opened.
+			return focused?.isConnected === true && focused.closest("[data-ribbon-popup]") === null ? focused : true
 		},
 		closed: open => {
 			const pending = pendingRef.current
@@ -325,6 +327,9 @@ export function useCommandMenuFocus(): {
 	}
 }
 
+// Null with nothing focused (the body): a menu given the body would focus the page's first control, not its trigger.
 function activeElement(): HTMLElement | null {
-	return document.activeElement instanceof HTMLElement ? document.activeElement : null
+	const active = document.activeElement
+
+	return active instanceof HTMLElement && active !== document.body ? active : null
 }

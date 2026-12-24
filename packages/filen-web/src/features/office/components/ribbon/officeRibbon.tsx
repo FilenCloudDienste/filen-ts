@@ -107,6 +107,27 @@ function activeElement(): HTMLElement | null {
 	return document.activeElement instanceof HTMLElement ? document.activeElement : null
 }
 
+// Whether `element` is what a ribbon popup leaves the focus to: neither nothing nor a control in one of them.
+function outsidePopups(element: HTMLElement | null): element is HTMLElement {
+	return element !== null && element !== document.body && element.closest("[data-ribbon-popup]") === null
+}
+
+// A press on a tab leaves the focus in the document, as one on a command does, so what a menu of the tab gives focus
+// back to is the document. A field loses it as ever, wherever it is (a cell's entry, the ribbon's own): that commits
+// what was typed, which a command of the tab then works on. So does a popover of a command: the press closes it.
+function keepDocumentFocus(event: MouseEvent<HTMLElement>): void {
+	const active = activeElement()
+
+	if (
+		outsidePopups(active) &&
+		active.closest("[data-office-ribbon]") === null &&
+		inRibbonLayer(event.currentTarget, active) &&
+		!active.matches("input, textarea, select")
+	) {
+		keepFocus(event)
+	}
+}
+
 // Whether a click in a popup of the ribbon ran a command (it closes the popup, as Office's do): a button or item
 // that opens nothing further.
 function ranCommand(event: MouseEvent): boolean {
@@ -218,7 +239,7 @@ function useRibbonPopup(
 			const focused = activeElement()
 
 			// The command moved focus on (the document): it stays there.
-			if (focused !== null && focused !== document.body && focused.closest("[data-ribbon-popup]") === null) {
+			if (outsidePopups(focused)) {
 				return false
 			}
 
@@ -227,9 +248,7 @@ function useRibbonPopup(
 		before: () => {
 			const before = beforeRef.current
 
-			return before?.isConnected === true && before !== document.body && before.closest("[data-ribbon-popup]") === null
-				? before
-				: null
+			return before?.isConnected === true && outsidePopups(before) ? before : null
 		}
 	}
 }
@@ -628,7 +647,7 @@ function RibbonKeyTips({
 		const fired = trigger.keydown(event)
 
 		if (fired) {
-			if (layer !== null || keyTipsAllowed(root, event.target)) {
+			if (layer !== null || inRibbonLayer(root, event.target)) {
 				event.preventDefault()
 				setLayer(layer === null ? { level: "tabs", typed: "", badges: null } : null)
 			}
@@ -690,7 +709,7 @@ function RibbonKeyTips({
 	})
 
 	const onKeyUp = useEffectEvent((event: KeyboardEvent): void => {
-		if (!trigger.keyup(event) || (layer === null && !keyTipsAllowed(root, event.target))) return
+		if (!trigger.keyup(event) || (layer === null && !inRibbonLayer(root, event.target))) return
 
 		event.preventDefault()
 		setLayer(layer === null ? { level: "tabs", typed: "", badges: null } : null)
@@ -795,8 +814,9 @@ const RIBBON_KEYS = { ...IN_EDITORS_AND_FIELDS, preventDefault: true }
 
 const MODIFIERS = new Set(["Alt", "AltGraph", "Control", "Meta", "Shift", "OS", "CapsLock"])
 
-// The layer opens over the ribbon's own layer only: not from a dialog over it, nor while the ribbon is hidden or inert.
-function keyTipsAllowed(root: HTMLElement | null, target: EventTarget | null): boolean {
+// Whether a key pressed at `target` is one for the ribbon: not in a dialog or popover over its layer (a popup of its own
+// included), nor while the ribbon is hidden or inert.
+function inRibbonLayer(root: HTMLElement | null, target: EventTarget | null): boolean {
 	if (root === null || !root.isConnected || root.closest("[inert]") !== null) return false
 
 	const dialog = target instanceof Element ? target.closest('[role="dialog"], [role="alertdialog"]') : null
@@ -843,6 +863,45 @@ export function OfficeRibbon(props: OfficeRibbonProps) {
 	if (requested && peekFocus) {
 		setPeekFocus(false)
 	}
+
+	// Escape outside the shown row (the focus stayed in the document) closes the row and nothing else: the preview's
+	// dialog hears it at the page too, and would close the file. Taken first, in the window's capture phase. One in the row
+	// is the popup's own (onKeyDownCapture), one in a menu, list or dialog, or on what holds one open, is theirs.
+	const onRowEscape = useEffectEvent((event: KeyboardEvent): void => {
+		const target = event.target instanceof Element ? event.target : null
+
+		if (
+			event.key !== "Escape" ||
+			event.defaultPrevented ||
+			isImeKeydown(event) ||
+			event.ctrlKey ||
+			event.metaKey ||
+			event.altKey ||
+			!inRibbonLayer(root, target) ||
+			target?.closest('[role="menu"], [role="listbox"], [aria-expanded="true"]') != null
+		) {
+			return
+		}
+
+		event.preventDefault()
+		event.stopImmediatePropagation()
+		setPeek(false)
+	})
+	const rowShown = tabsOnly && peek.open
+
+	useEffect(() => {
+		if (!rowShown) return undefined
+
+		const down = (event: KeyboardEvent): void => {
+			onRowEscape(event)
+		}
+
+		window.addEventListener("keydown", down, true)
+
+		return () => {
+			window.removeEventListener("keydown", down, true)
+		}
+	}, [rowShown])
 
 	// The tab list scrolls when a narrow screen has no room for every tab; the clipped sides fade out as the cue.
 	const [tabList, setTabList] = useState<HTMLDivElement | null>(null)
@@ -960,6 +1019,7 @@ export function OfficeRibbon(props: OfficeRibbonProps) {
 								"shrink-0 border-b-2 border-transparent px-2.5 text-sm whitespace-nowrap text-muted-foreground outline-none hover:text-foreground focus-visible:rounded-md focus-visible:ring-3 focus-visible:ring-ring/30 aria-selected:border-primary aria-selected:font-medium aria-selected:text-foreground",
 								tab.contextual === true && "text-primary aria-selected:text-primary"
 							)}
+							onMouseDown={keepDocumentFocus}
 							onPointerDown={() => {
 								pressedOpenRef.current = peek.open
 							}}
@@ -1022,6 +1082,11 @@ export function OfficeRibbon(props: OfficeRibbonProps) {
 									// The popover's own answer may be the field the host focused as the row opened, which goes with it.
 									if (target !== true) {
 										return target
+									}
+
+									// A press elsewhere closed the row: what it focused keeps the focus.
+									if (outsidePopups(activeElement())) {
+										return false
 									}
 
 									return peek.before() ?? tabRow?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]') ?? true

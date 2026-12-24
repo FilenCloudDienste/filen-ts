@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import { useEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
+import { Dialog } from "@base-ui/react/dialog"
 import { BoldIcon, ClipboardIcon, PilcrowIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { i18n } from "@/lib/i18n"
@@ -349,6 +350,140 @@ describe("OfficeRibbon", () => {
 		page.remove()
 	})
 
+	it("leaves the focus in the document on a press of a tab, but takes it from a field of the ribbon", async () => {
+		renderRibbon()
+
+		const page = document.createElement("div")
+
+		page.tabIndex = 0
+		document.body.append(page)
+
+		const insert = screen.getByRole("tab", { name: "Insert" })
+
+		// Nothing has the focus: the tab takes it, as any control does.
+		expect(fireEvent.mouseDown(insert)).toBe(true)
+
+		page.focus()
+		expect(fireEvent.mouseDown(insert)).toBe(false)
+		fireEvent.click(insert, { detail: 1 })
+		expect(document.activeElement).toBe(page)
+
+		// What a field of the row holds is committed as it loses the focus, before its tab goes.
+		screen.getByRole("textbox", { name: "Size" }).focus()
+		expect(fireEvent.mouseDown(screen.getByRole("tab", { name: "Home" }))).toBe(true)
+
+		// The same for one in the row a tab shows over the content.
+		act(() => {
+			setRibbonCollapsed(true)
+		})
+		page.focus()
+		expect(fireEvent.mouseDown(insert)).toBe(false)
+		fireEvent.click(insert, { detail: 1 })
+		;(await screen.findByRole("textbox", { name: "Size" })).focus()
+		expect(fireEvent.mouseDown(screen.getByRole("tab", { name: "Home" }))).toBe(true)
+		page.remove()
+	})
+
+	it("takes the focus from a popover over it on a press of a tab, which closes that, but not from its own dialog", () => {
+		renderRibbon()
+
+		const button = document.createElement("button")
+		const popover = document.createElement("div")
+		const insert = screen.getByRole("tab", { name: "Insert" })
+
+		popover.setAttribute("role", "dialog")
+		popover.append(button)
+		document.body.append(popover)
+		button.focus()
+		expect(fireEvent.mouseDown(insert)).toBe(true)
+		popover.remove()
+
+		// The preview is a dialog itself: what it shows shares the ribbon's.
+		const layer = insert.closest("body > div")
+
+		layer?.setAttribute("role", "dialog")
+		layer?.append(button)
+		button.focus()
+		expect(fireEvent.mouseDown(insert)).toBe(false)
+	})
+
+	it("takes the focus from a field outside it on a press of a tab, so what was typed there is committed", () => {
+		renderRibbon()
+
+		for (const name of ["input", "textarea", "select"]) {
+			const field = document.createElement(name)
+
+			document.body.append(field)
+			field.focus()
+			expect(document.activeElement).toBe(field)
+			expect(fireEvent.mouseDown(screen.getByRole("tab", { name: "Insert" }))).toBe(true)
+			field.remove()
+		}
+	})
+
+	it("leaves the focus in a field pressed while the row a tab shows is open", async () => {
+		renderRibbon()
+		act(() => {
+			setRibbonCollapsed(true)
+		})
+
+		const page = document.createElement("div")
+		const notes = document.createElement("textarea")
+
+		page.tabIndex = 0
+		document.body.append(page, notes)
+		page.focus()
+
+		const insert = screen.getByRole("tab", { name: "Insert" })
+
+		expect(fireEvent.mouseDown(insert)).toBe(false)
+		fireEvent.click(insert, { detail: 1 })
+		await screen.findByRole("toolbar", { name: "Commands" })
+		fireEvent.pointerDown(notes)
+		fireEvent.mouseDown(notes)
+		act(() => {
+			notes.focus()
+		})
+		fireEvent.click(notes)
+		await waitFor(() => {
+			expect(screen.queryByRole("toolbar", { name: "Commands" })).toBeNull()
+		})
+		// The popup gives focus back once it is gone.
+		await act(() => new Promise(resolve => setTimeout(resolve, 20)))
+		expect(document.activeElement).toBe(notes)
+		page.remove()
+		notes.remove()
+	})
+
+	it("gives the document its focus back after a command in the row a pressed tab shows", async () => {
+		renderRibbon()
+		act(() => {
+			setRibbonCollapsed(true)
+		})
+
+		const page = document.createElement("div")
+
+		page.tabIndex = 0
+		document.body.append(page)
+		page.focus()
+
+		const insert = screen.getByRole("tab", { name: "Insert" })
+
+		if (fireEvent.mouseDown(insert)) insert.focus()
+
+		fireEvent.click(insert, { detail: 1 })
+
+		const table = within(await screen.findByRole("toolbar", { name: "Commands" })).getByRole("button", { name: "Table" })
+
+		table.focus()
+		fireEvent.click(table)
+		await waitFor(() => {
+			expect(screen.queryByRole("toolbar", { name: "Commands" })).toBeNull()
+		})
+		expect(document.activeElement).toBe(page)
+		page.remove()
+	})
+
 	it("moves groups into the overflow menu on a phone, under their names", async () => {
 		vi.spyOn(window, "matchMedia").mockImplementation(
 			query =>
@@ -558,6 +693,72 @@ describe("OfficeRibbon", () => {
 		await waitFor(() => {
 			expect(document.activeElement).toBe(insert)
 		})
+	})
+
+	it("closes a tab's shown row, and not the dialog around the editor, with Escape pressed in the document", async () => {
+		const dismissed = vi.fn()
+
+		// As the preview overlay: an Escape something took is not a close.
+		render(
+			<Dialog.Root
+				open
+				onOpenChange={(_, details) => {
+					details.cancel()
+
+					if (!details.event.defaultPrevented) dismissed(details.reason)
+				}}
+			>
+				<Dialog.Portal>
+					<Dialog.Popup>
+						<Harness onCommand={vi.fn()} />
+						<div
+							data-testid="page"
+							tabIndex={0}
+						/>
+						<div role="menu">
+							<button>Item</button>
+						</div>
+					</Dialog.Popup>
+				</Dialog.Portal>
+			</Dialog.Root>
+		)
+		act(() => {
+			setRibbonCollapsed(true)
+		})
+
+		const page = screen.getByTestId("page")
+		const insert = screen.getByRole("tab", { name: "Insert" })
+
+		// The dialog's own focus as it opens.
+		await waitFor(() => {
+			expect(document.activeElement).toBe(screen.getByRole("button", { name: "File" }))
+		})
+
+		act(() => {
+			page.focus()
+		})
+		expect(fireEvent.mouseDown(insert)).toBe(false)
+		fireEvent.click(insert, { detail: 1 })
+
+		const row = await screen.findByRole("toolbar", { name: "Commands" })
+
+		// An input method's, and one of a menu over the document, are theirs.
+		fireEvent.keyDown(page, { key: "Escape", isComposing: true })
+		expect(fireEvent.keyDown(screen.getByRole("button", { name: "Item" }), { key: "Escape" })).toBe(true)
+		dismissed.mockClear()
+		expect(screen.getByRole("toolbar", { name: "Commands" })).toBe(row)
+
+		expect(fireEvent.keyDown(page, { key: "Escape" })).toBe(false)
+		await waitFor(() => {
+			expect(screen.queryByRole("toolbar", { name: "Commands" })).toBeNull()
+		})
+		await act(() => new Promise(resolve => setTimeout(resolve, 20)))
+		expect(dismissed).not.toHaveBeenCalled()
+		expect(document.activeElement).toBe(page)
+
+		// With no row shown it is the dialog's again.
+		fireEvent.keyDown(page, { key: "Escape" })
+		expect(dismissed).toHaveBeenCalledExactlyOnceWith("escape-key")
 	})
 
 	it("collapses groups whose controls are wider than estimated, and keeps them collapsed", () => {

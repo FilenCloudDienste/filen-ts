@@ -16,6 +16,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem } from "@/component
 import { RibbonButton, RibbonMenuTrigger } from "@/features/office/components/ribbon/ribbonControls"
 import type { PresentationGroups } from "@/features/presentation/components/ribbon/tabs"
 import { usePresentationEditor } from "@/features/presentation/hooks/usePresentationSession"
+import { useCommandMenuFocus } from "@/features/preview/components/docxInsert.logic"
 import type { PreviewKey } from "@/lib/i18n"
 
 // The Slide Master tab (shown only in the Slide Master view, PowerPoint's): Edit Master (Insert Layout, Duplicate,
@@ -112,6 +113,7 @@ function EditMasterControls() {
 function MasterLayoutControls() {
 	const { t } = useTranslation("preview")
 	const scope = usePresentationEditor()
+	const focus = useCommandMenuFocus()
 
 	if (scope === undefined) return null
 
@@ -124,7 +126,7 @@ function MasterLayoutControls() {
 
 	return (
 		<>
-			<DropdownMenu>
+			<DropdownMenu onOpenChange={focus.opened}>
 				<RibbonMenuTrigger
 					label={t("previewPptxRibbonInsertPlaceholder")}
 					icon={<SquareDashedIcon />}
@@ -132,12 +134,14 @@ function MasterLayoutControls() {
 				/>
 				<DropdownMenuContent
 					align="start"
+					finalFocus={focus.finalFocus}
 					data-preview-surface
 				>
 					{MASTER_PLACEHOLDER_KINDS.map(kind => (
 						<DropdownMenuItem
 							key={kind}
 							onClick={() => {
+								focus.kept()
 								master.insertPlaceholder(kind)
 							}}
 						>

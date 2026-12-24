@@ -96,7 +96,7 @@ function PlaybackControls({ editor, kind }: { editor: PresentationRibbonEditor; 
 					<DropdownMenuRadioGroup
 						value={volume}
 						onValueChange={value => {
-							focus.ran()
+							focus.kept()
 
 							const item = VOLUMES.find(candidate => candidate.value === value)
 

@@ -361,6 +361,48 @@ describe("Design tab", () => {
 		})
 	})
 
+	it.each([
+		["Colors", "Slate, variant 1"],
+		["Fonts", /./]
+	])("gives focus back to the slide after a pick from the theme's %s", async (trigger, item) => {
+		const { ops } = mount("pptx", true)
+		const canvas = document.createElement("div")
+
+		canvas.tabIndex = 0
+		document.body.append(canvas)
+
+		try {
+			canvas.focus()
+			fireEvent.click(screen.getByRole("button", { name: trigger }))
+
+			const menu = await screen.findByRole("menu")
+			const first = within(menu).getAllByRole("menuitem", { name: item })[0]
+
+			if (first === undefined) throw new Error("no item")
+
+			fireEvent.click(first)
+			expect(ops).toHaveLength(1)
+			await waitFor(() => {
+				expect(screen.queryByRole("menu")).toBeNull()
+			})
+			await act(() => Promise.resolve())
+			expect(document.activeElement).toBe(canvas)
+
+			// Customize: the dialog keeps the focus it takes.
+			fireEvent.click(screen.getByRole("button", { name: trigger }))
+			fireEvent.click(await screen.findByRole("menuitem", { name: /^Customize/ }))
+
+			const dialog = await screen.findByRole("dialog")
+
+			await waitFor(() => {
+				expect(screen.queryByRole("menu")).toBeNull()
+				expect(dialog.contains(document.activeElement)).toBe(true)
+			})
+		} finally {
+			canvas.remove()
+		}
+	})
+
 	it("offers no theme colours or fonts in an OpenDocument presentation", () => {
 		mount("odp")
 

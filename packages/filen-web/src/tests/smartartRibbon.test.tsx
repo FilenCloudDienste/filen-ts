@@ -265,6 +265,106 @@ describe("SmartArt pane store", () => {
 	})
 })
 
+describe("SmartArt Design ▸ Create graphic while a new node is not listed yet", () => {
+	const read = async (session: Mounted["session"], revision: number): Promise<void> => {
+		await act(async () => {
+			smartArtPane.request(session as unknown as PresentationSessionApi, { slide: ref, id: 7 }, revision)
+			await Promise.resolve()
+		})
+	}
+
+	it("sends nothing until the outline lists the chosen node, and acts on the last one once it is gone", async () => {
+		const { ops, session } = mount(smartartDesignGroups)
+
+		await waitFor(() => {
+			expect(button("Demote").disabled).toBe(false)
+		})
+		act(() => {
+			smartArtPane.focusNode("{new}", 0)
+		})
+		fireEvent.click(button("Demote"))
+		fireEvent.click(button("Move up"))
+		fireEvent.click(button("Add shape"))
+		await act(async () => {
+			fireEvent.click(await screen.findByRole("menuitem", { name: "Add shape after" }))
+			await Promise.resolve()
+		})
+		expect(ops).toEqual([])
+		expect(button("Demote").disabled).toBe(false)
+
+		// The outline of a later render lists no such node: it was undone.
+		await read(session, 2)
+		fireEvent.click(button("Demote"))
+		expect(ops).toEqual([{ family: "smartart", kind: "demote", target: { slide: ref, id: 7 }, node: "{3}" }])
+
+		// Nor does each reading after it hold the commands back.
+		session.smartArtInfo.mockReturnValueOnce(new Promise(() => undefined))
+		await read(session, 3)
+		fireEvent.click(button("Demote"))
+		expect(ops).toHaveLength(2)
+	})
+
+	it("sends nothing on an outline of an earlier command's render while the node's own command is still out", async () => {
+		const { ops, session } = mount(smartartDesignGroups)
+
+		await waitFor(() => {
+			expect(button("Demote").disabled).toBe(false)
+		})
+		act(() => {
+			smartArtPane.making("{new}")
+			smartArtPane.focusNode("{new}", 0)
+		})
+		await read(session, 2)
+		fireEvent.click(button("Demote"))
+		expect(ops).toEqual([])
+
+		// Another node chosen and back.
+		act(() => {
+			smartArtPane.setNode("{1}")
+			smartArtPane.setNode("{new}")
+		})
+		await read(session, 3)
+		fireEvent.click(button("Demote"))
+		expect(ops).toEqual([])
+
+		// Answered: the outline of a later render lists the node.
+		act(() => {
+			smartArtPane.made("{new}")
+		})
+		fireEvent.click(button("Demote"))
+		expect(ops).toEqual([])
+		session.smartArtInfo.mockResolvedValueOnce({
+			...DIAGRAM,
+			nodes: [DIAGRAM.nodes[0], { id: "{new}", level: 1, type: "node", text: "" }, DIAGRAM.nodes[2]]
+		})
+		await read(session, 4)
+		fireEvent.click(button("Demote"))
+		expect(ops).toEqual([{ family: "smartart", kind: "demote", target: { slide: ref, id: 7 }, node: "{new}" }])
+	})
+
+	it("leaves the focus on Add shape after a shape was added from the keyboard", async () => {
+		const { ops } = mount(smartartDesignGroups)
+
+		await waitFor(() => {
+			expect(button("Demote").disabled).toBe(false)
+		})
+		act(() => {
+			button("Add shape").focus()
+		})
+		fireEvent.click(button("Add shape"))
+		await act(async () => {
+			fireEvent.click(await screen.findByRole("menuitem", { name: "Add shape after" }))
+			await Promise.resolve()
+		})
+		await waitFor(() => {
+			expect(screen.queryByRole("menu")).toBeNull()
+		})
+		expect(ops).toHaveLength(1)
+		expect(button("Add shape").disabled).toBe(false)
+		expect(document.activeElement).toBe(button("Add shape"))
+	})
+})
+
 describe("Insert ▸ SmartArt", () => {
 	it("inserts the chosen layout centred on the slide in view with its sample outline, and opens the text pane", async () => {
 		const { ops, selection, session } = mount(insertSmartArtGroups, { selected: false })
@@ -476,7 +576,7 @@ describe("SmartArt Design tab", () => {
 		])
 	})
 
-	it("closes the layout, style and colours menus on a choice, giving focus back to the trigger", async () => {
+	it("closes the layout, style and colours menus on a choice, giving focus back to the trigger they were opened from", async () => {
 		const { ops } = mount(smartartDesignGroups)
 
 		await waitFor(() => {
@@ -491,6 +591,7 @@ describe("SmartArt Design tab", () => {
 		] as const) {
 			const opener = button(trigger)
 
+			opener.focus()
 			fireEvent.click(opener)
 
 			const items = await screen.findAllByRole("menuitemradio")

@@ -130,7 +130,7 @@ export function MergeShapesControl({ editor }: { editor: PresentationRibbonEdito
 							key={kind}
 							disabled={shapes === undefined}
 							onClick={() => {
-								focus.ran()
+								focus.kept()
 
 								if (slide === undefined || shapes === undefined) return
 

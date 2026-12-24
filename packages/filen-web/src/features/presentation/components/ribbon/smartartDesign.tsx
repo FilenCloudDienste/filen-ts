@@ -1,4 +1,4 @@
-import type { ReactNode } from "react"
+import { useRef, type ReactNode } from "react"
 import { useTranslation } from "react-i18next"
 import {
 	ArrowDownIcon,
@@ -102,23 +102,56 @@ export function definitionChoices(
 
 function useDesign(editor: PresentationRibbonEditor) {
 	const diagram = useSmartArtDiagram(editor)
-	const index = activeNodeIndex(diagram.info, diagram.pane.node)
+	const { node, chosenAt } = diagram.pane
+	const index = activeNodeIndex(diagram.info, node)
+	// A node just made is chosen before the outline lists it: nothing to act on until then, least of all the last node.
+	// The controls stay as they are meanwhile (one switched off would lose the focus).
+	const awaited = node !== undefined && chosenAt !== undefined && !diagram.info?.nodes.some(each => each.id === node)
 
-	return { ...diagram, index, moves: nodeMoves(diagram.info?.nodes ?? [], index) }
+	return { ...diagram, index, awaited, moves: nodeMoves(diagram.info?.nodes ?? [], index) }
 }
 
 // ---- create graphic ----------------------------------------------------------------------------------------------
 
+// The text pane's field that has the focus.
+function focusedField(): HTMLElement | null {
+	const active = document.activeElement
+
+	return active instanceof HTMLElement && active.matches("aside[data-office-pane] li > textarea") ? active : null
+}
+
 function CreateGraphicControls({ editor }: { editor: PresentationRibbonEditor }) {
 	const { t } = useTranslation("preview")
-	const { target, info, index, moves, pane } = useDesign(editor)
+	const { target, info, index, awaited, moves, pane } = useDesign(editor)
 	const focus = useCommandMenuFocus()
+	// The text pane's field Add shape was opened from.
+	const fieldRef = useRef<HTMLElement | null>(null)
 	const node = info?.nodes[index]
-	const run = (op: SmartArtOp | undefined, chosen?: string): void => {
-		if (op === undefined) return
+	const run = (op: SmartArtOp | undefined): void => {
+		if (op !== undefined && !awaited) void runSmartArtOp(editor, op)
+	}
+	const add = (op: SmartArtOp, id: string): void => {
+		const field = fieldRef.current
+		const added = runSmartArtOp(editor, op).then(ok => {
+			if (ok) smartArtPane.setNode(id)
 
-		void runSmartArtOp(editor, op).then(ok => {
-			if (ok && chosen !== undefined) smartArtPane.setNode(chosen)
+			return ok
+		})
+
+		if (field === null) {
+			focus.kept()
+
+			return
+		}
+
+		// The field has the focus back once the menu closed, which chooses its node again: the added node's field takes
+		// both from it.
+		focus.afterClose(() => {
+			void added.then(ok => {
+				const active = document.activeElement
+
+				if (ok && (active === field || active === document.body)) smartArtPane.focusNode(id, "end")
+			})
 		})
 	}
 	const nodeOp = (kind: "promote" | "demote"): SmartArtOp | undefined =>
@@ -130,7 +163,14 @@ function CreateGraphicControls({ editor }: { editor: PresentationRibbonEditor })
 
 	return (
 		<>
-			<DropdownMenu onOpenChange={focus.opened}>
+			<DropdownMenu
+				onOpenChange={open => {
+					if (open) fieldRef.current = focusedField()
+
+					focus.opened(open)
+				}}
+				onOpenChangeComplete={focus.closed}
+			>
 				<RibbonMenuTrigger
 					label={t("previewPptxSmartArtAddShape")}
 					icon={<PlusIcon />}
@@ -145,13 +185,12 @@ function CreateGraphicControls({ editor }: { editor: PresentationRibbonEditor })
 							key={item.position}
 							disabled={!canAdd(item.position)}
 							onClick={() => {
-								focus.ran()
-
-								if (target === undefined || info === undefined) return
+								if (target === undefined || info === undefined || awaited) return
 
 								const id = newNodeId()
+								const op = addNodeOp(target, info, index, item.position, id)
 
-								run(addNodeOp(target, info, index, item.position, id), id)
+								if (op !== undefined) add(op, id)
 							}}
 						>
 							{t(item.label)}
@@ -221,7 +260,10 @@ function DefinitionMenu({
 	const { t } = useTranslation("preview")
 	const { target, info } = useSmartArtDiagram(editor)
 	const { gallery, deck, current } = definitionChoices(info, kind)
+	const focus = useCommandMenuFocus()
 	const choose = (value: string): void => {
+		focus.kept()
+
 		const def = refOf(value)
 
 		if (def === undefined || target === undefined || value === current) return
@@ -230,14 +272,15 @@ function DefinitionMenu({
 	}
 
 	return (
-		// A choice closes the menu (its entries go while the diagram is read again) and focus goes back to the trigger.
-		<DropdownMenu>
+		// A choice closes the menu: its entries go while the diagram is read again.
+		<DropdownMenu onOpenChange={focus.opened}>
 			<RibbonMenuTrigger
 				label={t(label)}
 				icon={icon}
 				disabled={info === undefined || gallery.length + deck.length === 0}
 			/>
 			<DropdownMenuContent
+				finalFocus={focus.finalFocus}
 				data-preview-surface
 				className="max-h-[60dvh] overflow-y-auto"
 			>
@@ -351,7 +394,7 @@ function ConvertMenu({ editor }: { editor: PresentationRibbonEditor }) {
 						key={item.to}
 						disabled={!usable}
 						onClick={() => {
-							focus.ran()
+							focus.kept()
 
 							if (target === undefined || shape === undefined) return
 

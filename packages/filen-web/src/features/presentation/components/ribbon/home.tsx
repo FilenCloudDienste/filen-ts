@@ -17,6 +17,7 @@ import { TooltipIconButton } from "@/components/ui/tooltipIconButton"
 import { FormatPainterButton } from "@/features/office/components/formatPainterButton"
 import { keepFocus } from "@/features/office/lib/officeControls"
 import { usePresentationEditor } from "@/features/presentation/hooks/usePresentationSession"
+import { useCommandMenuFocus } from "@/features/preview/components/docxInsert.logic"
 import { isMacPlatform } from "@/lib/keymap/kbd.logic"
 import { KbdKeys } from "@/lib/keymap/kbd"
 import { TEXT_ROLES, editorOf, type TextRibbonEditor } from "@/features/presentation/components/ribbon/homeText.logic"
@@ -101,6 +102,7 @@ function ClipboardButtons({ ribbon }: { ribbon: TextRibbonEditor }) {
 	const { t } = useTranslation("preview")
 	const scope = usePresentationEditor()
 	const dialog = useRibbonDialog(ribbon)
+	const focus = useCommandMenuFocus()
 
 	if (scope?.clipboard === undefined) return null
 
@@ -121,7 +123,7 @@ function ClipboardButtons({ ribbon }: { ribbon: TextRibbonEditor }) {
 			>
 				<ClipboardPasteIcon />
 			</TooltipIconButton>
-			<DropdownMenu>
+			<DropdownMenu onOpenChange={focus.opened}>
 				<Tooltip>
 					<TooltipTrigger
 						render={
@@ -145,10 +147,12 @@ function ClipboardButtons({ ribbon }: { ribbon: TextRibbonEditor }) {
 				</Tooltip>
 				<DropdownMenuContent
 					align="start"
+					finalFocus={focus.finalFocus}
 					data-preview-surface
 				>
 					<DropdownMenuItem
 						onClick={() => {
+							focus.kept()
 							clipboard.paste()
 						}}
 					>

@@ -25,6 +25,7 @@ import { Field, FieldGroup, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { RibbonMenuTrigger } from "@/features/office/components/ribbon/ribbonControls"
 import { DocxChoiceField } from "@/features/preview/components/docxFields"
+import { useCommandMenuFocus } from "@/features/preview/components/docxInsert.logic"
 import { THEME_NAME_KEYS, previewFont } from "@/features/presentation/components/design/design.logic"
 import { designState } from "@/features/presentation/components/design/designState"
 import { useRibbonDialog } from "@/features/presentation/components/ribbon/ribbonDialogs"
@@ -236,19 +237,23 @@ export function ThemeFontsDialog({ onOpenChange }: { onOpenChange: (open: boolea
 	)
 }
 
-// Opens a dialog from a menu item: the dialog takes focus, so the closing menu leaves it there.
+// A menu whose items run a command (`kept`: focus goes back to where it was when the menu opened) or open a dialog
+// (which takes focus, so the closing menu leaves it there).
 function useMenuDialog(ribbon: PresentationRibbonEditor) {
 	const chose = useRef(false)
 	const dialog = useRibbonDialog(ribbon)
+	const focus = useCommandMenuFocus()
 
 	return {
 		view: dialog.view,
-		finalFocus: (): boolean => {
+		opened: focus.opened,
+		kept: focus.kept,
+		finalFocus: (): HTMLElement | boolean => {
 			const leave = chose.current
 
 			chose.current = false
 
-			return !leave
+			return leave ? false : focus.finalFocus()
 		},
 		open: (render: (close: () => void) => ReactNode): void => {
 			chose.current = true
@@ -264,12 +269,14 @@ export function ThemeColorsControl({ ribbon }: { ribbon: PresentationRibbonEdito
 	const disabled = editor?.editable !== true || master === undefined || current === undefined
 	const menu = useMenuDialog(ribbon)
 	const pick = (colors: ThemeColorScheme | "theme"): void => {
+		menu.kept()
+
 		if (editor !== undefined && master !== undefined) void editor.command(themeColorsOp(master, colors))
 	}
 
 	return (
 		<>
-			<DropdownMenu>
+			<DropdownMenu onOpenChange={menu.opened}>
 				<RibbonMenuTrigger
 					label={t("previewPptxDesignColors")}
 					text={t("previewPptxDesignColors")}
@@ -341,10 +348,15 @@ export function ThemeFontsControl({ ribbon }: { ribbon: PresentationRibbonEditor
 	const { master, current } = designState(editor)
 	const disabled = editor?.editable !== true || master === undefined || current === undefined
 	const menu = useMenuDialog(ribbon)
+	const pick = (fonts: Parameters<typeof themeFontsOp>[1]): void => {
+		menu.kept()
+
+		if (editor !== undefined && master !== undefined) void editor.command(themeFontsOp(master, fonts))
+	}
 
 	return (
 		<>
-			<DropdownMenu>
+			<DropdownMenu onOpenChange={menu.opened}>
 				<RibbonMenuTrigger
 					label={t("previewPptxDesignFonts")}
 					text={t("previewPptxDesignFonts")}
@@ -368,8 +380,7 @@ export function ThemeFontsControl({ ribbon }: { ribbon: PresentationRibbonEditor
 									aria-label={label}
 									className={chosen ? "flex-col items-start gap-0 bg-accent/60" : "flex-col items-start gap-0"}
 									onClick={() => {
-										if (editor !== undefined && master !== undefined)
-											void editor.command(themeFontsOp(master, { name: label, ...pair }))
+										pick({ name: label, ...pair })
 									}}
 								>
 									<span
@@ -405,7 +416,7 @@ export function ThemeFontsControl({ ribbon }: { ribbon: PresentationRibbonEditor
 					{current?.custom?.fonts === undefined ? null : (
 						<DropdownMenuItem
 							onClick={() => {
-								if (editor !== undefined && master !== undefined) void editor.command(themeFontsOp(master, "theme"))
+								pick("theme")
 							}}
 						>
 							{t("previewPptxDesignFontsReset")}

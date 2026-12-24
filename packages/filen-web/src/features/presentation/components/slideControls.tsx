@@ -38,6 +38,7 @@ import { useReuseSlides } from "@/features/presentation/hooks/useReuseSlides"
 import type { PresentationRibbonEditor } from "@/features/presentation/components/ribbon/tabs"
 import { usePresentationEditor } from "@/features/presentation/hooks/usePresentationSession"
 import { presentationShortcutKeys } from "@/features/presentation/lib/keymap/editor"
+import { useCommandMenuFocus } from "@/features/preview/components/docxInsert.logic"
 import { Kbd, KbdKeys } from "@/lib/keymap/kbd"
 import { useKeyboardLayout } from "@/lib/keymap/layout"
 import { useBindings } from "@/lib/keymap/registry"
@@ -155,6 +156,7 @@ function NewSlideMenu({ extra }: { extra?: ReactNode }) {
 	const scope = usePresentationEditor()
 	const overrides = useBindings()
 	const keyLayout = useKeyboardLayout()
+	const focus = useCommandMenuFocus()
 
 	if (scope === undefined) return null
 
@@ -173,7 +175,7 @@ function NewSlideMenu({ extra }: { extra?: ReactNode }) {
 					editor.slides.add()
 				}}
 			/>
-			<DropdownMenu>
+			<DropdownMenu onOpenChange={focus.opened}>
 				<Tooltip>
 					<TooltipTrigger
 						render={
@@ -197,12 +199,14 @@ function NewSlideMenu({ extra }: { extra?: ReactNode }) {
 				</Tooltip>
 				<DropdownMenuContent
 					align="start"
+					finalFocus={focus.finalFocus}
 					data-preview-surface
 					className="max-h-[min(28rem,var(--available-height))] overflow-y-auto"
 				>
 					<LayoutItems
 						layouts={editor.layouts}
 						onChoose={layout => {
+							focus.kept()
 							editor.slides.add(layout)
 						}}
 					/>
@@ -216,13 +220,14 @@ function NewSlideMenu({ extra }: { extra?: ReactNode }) {
 export function LayoutMenu() {
 	const { t } = useTranslation("preview")
 	const scope = usePresentationEditor()
+	const focus = useCommandMenuFocus()
 
 	if (scope === undefined) return null
 
 	const { editor } = scope
 
 	return (
-		<DropdownMenu>
+		<DropdownMenu onOpenChange={focus.opened}>
 			<RibbonMenuTrigger
 				label={t("previewPptxRibbonLayout")}
 				icon={<LayoutTemplateIcon />}
@@ -230,6 +235,7 @@ export function LayoutMenu() {
 			/>
 			<DropdownMenuContent
 				align="start"
+				finalFocus={focus.finalFocus}
 				data-preview-surface
 				className="max-h-[min(28rem,var(--available-height))] overflow-y-auto"
 			>
@@ -237,6 +243,7 @@ export function LayoutMenu() {
 					layouts={editor.layouts}
 					checked={editor.currentLayout ?? editor.layouts[0]?.ref}
 					onChoose={layout => {
+						focus.kept()
 						editor.slides.setLayout(layout)
 					}}
 				/>
@@ -245,8 +252,8 @@ export function LayoutMenu() {
 	)
 }
 
-// Add, rename and remove a section.
-function SectionItems() {
+// Add, rename and remove a section. `onRemove` before one is removed: the others ask in a dialog, which takes the focus.
+function SectionItems({ onRemove }: { onRemove: () => void }) {
 	const { t } = useTranslation("preview")
 	const scope = usePresentationEditor()
 
@@ -275,7 +282,10 @@ function SectionItems() {
 			</DropdownMenuItem>
 			<DropdownMenuItem
 				disabled={section === undefined}
-				onClick={editor.slides.removeSection}
+				onClick={() => {
+					onRemove()
+					editor.slides.removeSection()
+				}}
 			>
 				{t("previewPptxEditorRemoveSection")}
 			</DropdownMenuItem>
@@ -286,12 +296,13 @@ function SectionItems() {
 export function SectionMenu() {
 	const { t } = useTranslation("preview")
 	const scope = usePresentationEditor()
+	const focus = useCommandMenuFocus()
 
 	// Sections are a PresentationML feature: an OpenDocument presentation has none.
 	if (scope?.editor.document.info?.format !== "pptx") return null
 
 	return (
-		<DropdownMenu>
+		<DropdownMenu onOpenChange={focus.opened}>
 			<RibbonMenuTrigger
 				label={t("previewPptxRibbonSection")}
 				icon={<SquareSplitVerticalIcon />}
@@ -299,9 +310,10 @@ export function SectionMenu() {
 			/>
 			<DropdownMenuContent
 				align="start"
+				finalFocus={focus.finalFocus}
 				data-preview-surface
 			>
-				<SectionItems />
+				<SectionItems onRemove={focus.kept} />
 			</DropdownMenuContent>
 		</DropdownMenu>
 	)

@@ -84,7 +84,7 @@ function ChartMenu({ editor }: { editor: PresentationRibbonEditor }) {
 					{INSERT_CHART_TYPES.map(({ type, groupings }) => {
 						const Icon = CHART_ICONS[type]
 						const insert = (grouping?: ChartGrouping): void => {
-							focus.ran()
+							focus.kept()
 							void insertObject(editor, (at, id) => insertChartOp(deck, at, id, type, sampleCells(type, t), grouping))
 						}
 

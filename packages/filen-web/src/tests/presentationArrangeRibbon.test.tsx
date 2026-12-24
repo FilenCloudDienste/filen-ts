@@ -157,6 +157,62 @@ describe("presentation Arrange tab", () => {
 		expect(ops).toEqual([{ family: "shape", kind: "align", slide: ref, shapes: [2], edge: "left", relativeTo: "slide" }])
 	})
 
+	it("gives focus back to the slide after a menu command, so the arrow keys nudge the shape", async () => {
+		const canvas = document.createElement("div")
+
+		canvas.tabIndex = 0
+		document.body.append(canvas)
+
+		try {
+			mount(["shape", "shape", "shape", "shape", "shape"], [3, 4, 5])
+
+			for (const [trigger, item] of [
+				["Align", "Align left"],
+				["Align", "Distribute horizontally"],
+				["Bring forward", "Bring to front"],
+				["Send backward", "Send to back"],
+				["Rotate", "Rotate right 90°"]
+			] as const) {
+				const before = ops.length
+
+				canvas.focus()
+				await menuItem(trigger, item)
+				expect(ops).toHaveLength(before + 1)
+				await waitFor(() => {
+					expect(screen.queryByRole("menu")).toBeNull()
+				})
+				await waitFor(() => {
+					expect(document.activeElement).toBe(canvas)
+				})
+			}
+		} finally {
+			canvas.remove()
+		}
+	})
+
+	it("gives focus back to a menu's button when the menu was opened from it, or with nothing focused", async () => {
+		mount(["shape", "shape"], [2, 3])
+
+		const trigger = within(commands()).getByRole("button", { name: "Align" })
+
+		for (const focused of [true, false]) {
+			if (focused) {
+				trigger.focus()
+			} else {
+				trigger.blur()
+			}
+
+			expect(document.activeElement).toBe(focused ? trigger : document.body)
+			await menuItem("Align", "Align left")
+			await waitFor(() => {
+				expect(screen.queryByRole("menu")).toBeNull()
+			})
+			await waitFor(() => {
+				expect(document.activeElement).toBe(trigger)
+			})
+		}
+	})
+
 	it("leaves shapes the file locks against moving out of Align", async () => {
 		mount(["shape", "shape", "shape"], [2, 3, 4], { 3: { noMove: true } })
 

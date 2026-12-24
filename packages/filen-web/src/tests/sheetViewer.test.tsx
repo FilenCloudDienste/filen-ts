@@ -113,9 +113,15 @@ async function cellOf(saved: Uint8Array, kind: SheetFileKind, row: number, col: 
 async function enter(cell: string, text: string): Promise<void> {
 	const box = screen.getByRole("textbox", { name: preview.previewSheetNameBox })
 
-	fireEvent.focus(box)
+	act(() => {
+		box.focus()
+	})
 	fireEvent.change(box, { target: { value: cell } })
 	fireEvent.keyDown(box, { key: "Enter" })
+	// The box gives the focus back once the cell is selected, which waits for the sheet's layout.
+	await waitFor(() => {
+		expect(document.activeElement).not.toBe(box)
+	})
 
 	const bar = await screen.findByRole("textbox", { name: preview.previewSpreadsheetCellContents })
 
@@ -167,6 +173,77 @@ describe("the spreadsheet viewer", () => {
 		// Clean once commit resolved: the overlay ends its save then.
 		await act(() => snapshot.commit())
 		expect(dirty).toHaveBeenLastCalledWith(false)
+	}, 30_000)
+
+	it("sorts what was just typed in a cell, its entry committed as another ribbon tab is pressed", async () => {
+		sheetBytes.current = await writeXlsx({
+			sheets: [
+				{
+					name: "S",
+					rows: [
+						["Item", "Cost"],
+						["C", 3],
+						["B", 2],
+						["A", 1]
+					]
+				}
+			]
+		})
+
+		const saveRef = createRef<(() => Promise<SpreadsheetSnapshot>) | null>() as { current: (() => Promise<SpreadsheetSnapshot>) | null }
+
+		render(
+			<SheetViewer
+				item={file("s.xlsx")}
+				documentKey="k9"
+				alt="s.xlsx"
+				editable
+				saveRef={saveRef}
+			/>
+		)
+
+		const bar = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: preview.previewSpreadsheetCellContents })
+		const box = screen.getByRole("textbox", { name: preview.previewSheetNameBox })
+
+		fireEvent.focus(box)
+		fireEvent.change(box, { target: { value: "A2" } })
+		fireEvent.keyDown(box, { key: "Enter" })
+		await waitFor(() => {
+			expect(bar.value).toBe("C")
+		})
+		await act(async () => {
+			bar.focus()
+			await Promise.resolve()
+		})
+		fireEvent.change(bar, { target: { value: "Zed" } })
+
+		// A press moves the focus unless it is prevented, as a browser's does.
+		const press = async (control: HTMLElement): Promise<void> => {
+			await act(async () => {
+				if (fireEvent.mouseDown(control)) control.focus()
+
+				fireEvent.click(control, { detail: 1 })
+				await Promise.resolve()
+			})
+		}
+
+		await press(screen.getByRole("tab", { name: preview.previewSheetRibbonTabData }))
+		await press(await screen.findByRole("button", { name: preview.previewSheetSortAscending }))
+		await waitFor(() => {
+			expect(bar.value).toBe("A")
+		})
+
+		const snapshot = await act(() => saveRef.current?.() ?? Promise.reject(new Error("no save")))
+		const rows = []
+
+		for (let row = 1; row < 4; row++)
+			rows.push([(await cellOf(snapshot.bytes, "xlsx", row, 0)).text, (await cellOf(snapshot.bytes, "xlsx", row, 1)).text])
+
+		expect(rows).toEqual([
+			["A", "1"],
+			["B", "2"],
+			["Zed", "3"]
+		])
 	}, 30_000)
 
 	it("opens a password-protected workbook with its password and saves it sealed", async () => {
