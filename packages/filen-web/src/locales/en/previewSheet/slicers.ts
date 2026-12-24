@@ -17,6 +17,8 @@ export const previewSheetSlicers = {
 	previewSheetObjectTimeline: "Timeline",
 	/** Timeline — the label when every date is included */
 	previewSheetTimelineAll: "All periods",
+	/** Timeline — accessible name of the level menu, which sets how long a period each cell covers */
+	previewSheetTimelineLevel: "Time level",
 	/** Timeline — level menu: one cell per year */
 	previewSheetTimelineYears: "Years",
 	/** Timeline — level menu: one cell per quarter */

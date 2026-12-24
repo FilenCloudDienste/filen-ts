@@ -1,4 +1,13 @@
-import { useEffect, useRef, useState, type CSSProperties, type PointerEvent, type ReactNode } from "react"
+import {
+	useEffect,
+	useRef,
+	useState,
+	type CSSProperties,
+	type KeyboardEvent,
+	type MouseEvent,
+	type PointerEvent,
+	type ReactNode
+} from "react"
 import { useTranslation } from "react-i18next"
 import { FilterXIcon, ListChecksIcon } from "lucide-react"
 import {
@@ -18,14 +27,15 @@ import {
 	type TimelineText
 } from "@filen/office/core/sheet"
 import type { SheetHandle } from "@/features/spreadsheet/hooks/useSheetSession"
+import { isScrollbarPress } from "@/features/drive/lib/clickAway.logic"
 import { slicerSelection } from "@/features/spreadsheet/slicers/slicers.logic"
 
 // A slicer and a timeline drawn in their frames over the grid, as Excel draws them: a header with the caption and the
 // Multi-Select and Clear Filter buttons, then the items as buttons in the slicer's columns (selected ones filled,
 // those no row holds dimmed); a timeline's header, its selection's label and level, and a strip of periods under
 // their years, the selected ones marked. A click selects (Ctrl/Cmd or Multi-Select adds, Shift extends); dragging over
-// a timeline's periods selects them. Each reads its state from the session again whenever the session changes. Presses
-// on the controls do not move the frame.
+// a timeline's periods selects them. Each reads its state from the session again whenever the session changes. Presses,
+// double-clicks and the controls' own keys do not reach the frame, which would move or open the alternative text.
 
 export interface SheetControlProps {
 	readonly handle: SheetHandle
@@ -52,6 +62,37 @@ function hex(color: number): string {
 // What the frame's own presses do: nothing to the frame (no drag, no selection change).
 function keep(event: PointerEvent): void {
 	event.stopPropagation()
+}
+
+// A timeline's strip of periods is a control too, though no button.
+function keepDoubleClick(event: MouseEvent): void {
+	if (event.target instanceof Element && event.target.closest("button, select, [data-timeline-strip]") !== null) event.stopPropagation()
+}
+
+const PICKER_KEYS: ReadonlySet<string> = new Set([
+	"ArrowUp",
+	"ArrowDown",
+	"ArrowLeft",
+	"ArrowRight",
+	"Home",
+	"End",
+	"PageUp",
+	"PageDown",
+	"Enter",
+	"F4"
+])
+
+// Keeps the keys a focused control acts on (the browser's own handling still runs); shortcuts, Escape, Tab and Delete
+// stay the frame's.
+function keepKeys(event: KeyboardEvent): void {
+	if (event.ctrlKey || event.metaKey || !(event.target instanceof Element)) return
+
+	const own =
+		event.target.closest("select") !== null
+			? PICKER_KEYS.has(event.key) || (event.key.length === 1 && !event.altKey)
+			: event.target.closest("button") !== null && (event.key === "Enter" || event.key === " ") && !event.altKey
+
+	if (own) event.stopPropagation()
 }
 
 interface ControlState<T> {
@@ -98,6 +139,8 @@ interface FrameProps {
 function Frame({ width, height, scale, border, children }: FrameProps) {
 	return (
 		<div
+			onDoubleClick={keepDoubleClick}
+			onKeyDown={keepKeys}
 			style={{
 				width,
 				height,
@@ -421,7 +464,7 @@ export function SheetTimelineView(props: SheetControlProps) {
 				picker={
 					timeline.showTimeLevel ? (
 						<select
-							aria-label={t("previewSheetTimelineMonths")}
+							aria-label={t("previewSheetTimelineLevel")}
 							value={level}
 							onPointerDown={keep}
 							onChange={event => {
@@ -518,6 +561,7 @@ function TimelineStrip({
 				{picker}
 			</div>
 			<div
+				data-timeline-strip=""
 				role="group"
 				aria-label={caption}
 				onScroll={event => {
@@ -528,6 +572,11 @@ function TimelineStrip({
 				}}
 				onPointerDown={event => {
 					event.stopPropagation()
+
+					const box = event.currentTarget.getBoundingClientRect()
+
+					// A press on the strip's own scrollbar only scrolls.
+					if (isScrollbarPress(event.clientX - box.left, event.clientY - box.top, event.currentTarget)) return
 
 					const period = periodAt(event)
 
