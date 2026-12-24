@@ -10,6 +10,7 @@ import {
 	pickSnapshot,
 	readSnapshotHeader
 } from "@/workers/videoIndex/snapshot.logic"
+import { decodeSnapshotWatermark, encodeSnapshotWatermark } from "@/workers/videoIndex/snapshotStore"
 import { FakeDrive, hexUuid } from "@/tests/support/videoDrive"
 
 const ROOT = hexUuid()
@@ -218,5 +219,43 @@ describe("snapshot interning", () => {
 
 		expect(last?.bucket).toBe("bucket-69999")
 		expect([...restored.files.values()].every((file, index) => file.bucket === `bucket-${String(index)}`)).toBe(true)
+	})
+})
+
+describe("library index watermark record", () => {
+	it("round-trips a watermark and whether the root is missing, each without the other", () => {
+		for (const watermark of [null, 0n, 123_456_789_012n]) {
+			for (const missing of [false, true]) {
+				const mark = { generation: 7n, crc: 0xfedcba98, watermark, missing, restored: null }
+
+				expect(decodeSnapshotWatermark(encodeSnapshotWatermark(mark))).toEqual(mark)
+			}
+		}
+	})
+
+	it("round-trips an awaited restore to the second, read as having no watermark by versions that don't know it", () => {
+		for (const files of [0, 70_000, Infinity]) {
+			for (const missing of [false, true]) {
+				const mark = { generation: 7n, crc: 0xfedcba98, watermark: null, missing, restored: { at: 1_798_070_400_999, files } }
+				const bytes = encodeSnapshotWatermark(mark)
+
+				expect(decodeSnapshotWatermark(bytes)).toEqual({ ...mark, restored: { at: 1_798_070_400_000, files } })
+				expect(new DataView(bytes.buffer).getUint32(4, true) & 3).toBe(missing ? 2 : 0)
+			}
+		}
+	})
+
+	it("reads a record written before the root's state was kept as not missing", () => {
+		const bytes = new Uint8Array(32)
+		const view = new DataView(bytes.buffer)
+
+		view.setUint32(0, 0x4d575646, true)
+		view.setUint32(4, 1, true)
+		view.setBigUint64(8, 7n, true)
+		view.setBigUint64(16, 50n, true)
+		view.setUint32(24, 9, true)
+		view.setUint32(28, crc32(bytes.subarray(0, 28)), true)
+
+		expect(decodeSnapshotWatermark(bytes)).toEqual({ generation: 7n, crc: 9, watermark: 50n, missing: false, restored: null })
 	})
 })

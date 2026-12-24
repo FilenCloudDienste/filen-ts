@@ -105,6 +105,10 @@ export const SLICE_MS = 6
 const INPUT_STEP = 8192
 // Events held for a root while it can't apply them; past this, it is walked instead.
 export const EVENT_BUFFER_CAP = 5_000
+// The server takes what a restored directory held out of the trash only after its event, and doesn't tell when it is done:
+// a root still gone, or holding less than before, is walked again this long after the event (or after the walk that found
+// it back), and a last time once the floor has passed.
+export const RESTORE_WALKS_MS = [15_000, 120_000] as const
 
 export interface IndexRootConfig {
 	uuid: string
@@ -113,11 +117,21 @@ export interface IndexRootConfig {
 }
 
 // A root's watermark kept apart from its snapshot, so a watermark-only change costs a few bytes rather than a whole
-// slot. It applies only to the snapshot of that generation and checksum.
+// slot. It applies only to the snapshot of that generation and checksum. What the snapshot itself doesn't tell: `missing`,
+// the root was gone at the watermark; `restored`, the restore still awaited, while which there is no watermark.
 export interface SnapshotWatermark {
 	generation: bigint
 	crc: number
 	watermark: bigint | null
+	missing: boolean
+	restored: AwaitedRestore | null
+}
+
+// A root back from the trash whose files may still be coming: since when, and how many it held (all of them count as
+// outstanding, Infinity, for one never walked).
+export interface AwaitedRestore {
+	at: number
+	files: number
 }
 
 export interface SnapshotStore {
@@ -141,7 +155,7 @@ export interface CatalogStore {
 	write: (slot: 0 | 1, bytes: Uint8Array<ArrayBuffer>, cancelled: () => boolean) => Promise<void>
 }
 
-// `ancestors`: the root's ancestor directories as far as known (trashing one takes the root away too).
+// `ancestors`: the root's ancestor directories as far as known, as VideoIndexDeps.cachedAncestors gives them.
 export type WalkOutcome = { type: "ok"; name: string; raw: DirsAndFiles; ancestors: string[] } | { type: "gone" }
 
 export interface VideoIndexDeps {
@@ -149,6 +163,11 @@ export interface VideoIndexDeps {
 	// directory, but only one that started after `startedAfter` (a walkMark taken before the watermark was read).
 	walkRoot: (rootUuid: string, startedAfter: number) => Promise<WalkOutcome>
 	walkMark: () => number
+	// The directories above one as far as known without a request, nearest first; the drive root ends the list when it
+	// is known whole.
+	cachedAncestors: (dirUuid: string) => string[]
+	// The same read from the server, one request per directory; `gone` when the root is, or lies below a trashed one.
+	readAncestors: (rootUuid: string) => Promise<{ ancestors: string[]; gone: boolean }>
 	// A directory's recursive listing, for one that came into a root.
 	walkDir: (dirUuid: string) => Promise<DirsAndFiles | null>
 	lastDriveEventId: () => Promise<bigint>
@@ -183,6 +202,9 @@ const WALK_REASON_RANK: Record<WalkReason, number> = {
 // Consecutive failed snapshot writes after which writing stops for the session (storage unusable here).
 const MAX_WRITE_FAILURES = 3
 
+// A directory's return to a place, which may bring back a root found gone.
+type DirReturn = Extract<DriveEvent, { type: "folderRestore" | "folderMove" }>
+
 interface BufferedEvent {
 	id: bigint
 	// null for an event that couldn't be decoded.
@@ -210,8 +232,14 @@ interface RootRuntime {
 	scoped: Set<string>
 	scopedTimer: ReturnType<typeof setTimeout> | null
 	moved: boolean
-	// The root's ancestors as far as known.
-	ancestors: Set<string>
+	// The directories above the root as far as known, nearest first, and whether that is all of them.
+	ancestors: string[]
+	ancestorsKnown: boolean
+	// While the ancestors are being read: the directory events to follow once they are known.
+	ancestorEvents: DriveEvent[] | null
+	// The next walk of a root that may be back from the trash, and the restore it waits for.
+	returnTimer: ReturnType<typeof setTimeout> | null
+	restored: AwaitedRestore | null
 	// The snapshot was written under other classification or filtering rules: walk, whatever the floor.
 	outdated: boolean
 	// Video files the latest classification found in this root.
@@ -225,8 +253,8 @@ interface RootRuntime {
 	writeTimer: ReturnType<typeof setTimeout> | null
 	writing: Promise<void> | null
 	lastWriteAt: number
-	// Only the watermark changed since the last write: written with the next one, or on its own when the page goes
-	// away.
+	// Only what is kept beside the snapshot (SnapshotWatermark) changed since the last write: written with the next one, or
+	// on its own when the page goes away.
 	watermarkDirty: boolean
 	// The checksum of the stored snapshot the state matches (loaded or last written); null when none does.
 	storedCrc: number | null
@@ -385,6 +413,8 @@ export class VideoIndexEngine {
 	private lastEventId: bigint | null = null
 	private socketLive = false
 	private sawReconnecting = false
+	// Counts socket drops: a walk during which it rose may have missed a change.
+	private drops = 0
 	private rebuilding: Promise<void> | null = null
 	private rebuildAgain = false
 	// The last classification failed: until another one runs, calls answer from what is held instead of waiting.
@@ -540,7 +570,11 @@ export class VideoIndexEngine {
 			scoped: new Set(),
 			scopedTimer: null,
 			moved: false,
-			ancestors: new Set(),
+			ancestors: [],
+			ancestorsKnown: false,
+			ancestorEvents: null,
+			returnTimer: null,
+			restored: null,
 			outdated: false,
 			videoCount: 0,
 			walkSeq: 0,
@@ -594,7 +628,9 @@ export class VideoIndexEngine {
 
 			const mark = await this.deps.store.readWatermark(uuid).catch(() => null)
 
-			if (mark !== null && mark.generation === decoded.header.generation && mark.crc === crc) {
+			const applies = mark !== null && mark.generation === decoded.header.generation && mark.crc === crc
+
+			if (applies) {
 				decoded.header.watermark = mark.watermark
 			}
 
@@ -607,7 +643,12 @@ export class VideoIndexEngine {
 
 			rt.state = state
 			rt.storedCrc = crc
-			rt.status = "ready"
+			rt.status = applies && mark.missing ? "missing" : "ready"
+
+			if (applies && mark.restored !== null) {
+				rt.restored = { at: Math.min(mark.restored.at, this.deps.now()), files: mark.restored.files }
+			}
+
 			rt.outdated = !snapshotIsCurrent(decoded)
 			// Only partial walks were ever stored.
 			rt.incomplete = state.completeAt === 0
@@ -628,7 +669,7 @@ export class VideoIndexEngine {
 		// A write still out ends (abandoned) before the files go, so it can't bring them back.
 		const flushed = removeSnapshot
 			? (rt.writing ?? Promise.resolve()).catch(() => undefined)
-			: this.writer && rt.version > rt.writtenVersion
+			: this.writer && (rt.version > rt.writtenVersion || rt.watermarkDirty)
 				? this.writeNow(rt)
 				: Promise.resolve()
 
@@ -642,7 +683,7 @@ export class VideoIndexEngine {
 	}
 
 	private clearTimers(rt: RootRuntime): void {
-		for (const timer of [rt.deferredWalk, rt.scopedTimer, rt.writeTimer]) {
+		for (const timer of [rt.deferredWalk, rt.scopedTimer, rt.returnTimer, rt.writeTimer]) {
 			if (timer !== null) {
 				clearTimeout(timer)
 			}
@@ -650,6 +691,7 @@ export class VideoIndexEngine {
 
 		rt.deferredWalk = null
 		rt.scopedTimer = null
+		rt.returnTimer = null
 		rt.writeTimer = null
 	}
 
@@ -722,7 +764,11 @@ export class VideoIndexEngine {
 				continue
 			}
 
-			walks.push(this.walk(rt, "auto", { watermark: latest, mark }))
+			// A missing one may have been restored unseen: walked whatever the floor, as one still gone lists nothing. So is
+			// one whose restore an earlier session still awaited.
+			const awaited = rt.restored !== null && rt.returnTimer === null
+
+			walks.push(this.walk(rt, rt.status === "missing" || awaited ? "event" : "auto", { watermark: latest, mark }))
 		}
 
 		this.pushRoots()
@@ -760,6 +806,7 @@ export class VideoIndexEngine {
 		rt.userStopped = true
 		rt.incomplete = true
 		rt.walkAgain = null
+		this.setRestored(rt, null)
 
 		if (rt.state === null) {
 			rt.status = "error"
@@ -769,7 +816,8 @@ export class VideoIndexEngine {
 	}
 
 	// Applies the events held since `watermark`, which the state is current to, when they run without a gap through
-	// `through` (the drive's latest event id): then nothing is missing. False, changing nothing, otherwise.
+	// `through` (the drive's latest event id): then nothing is missing. False, changing nothing, otherwise. While the
+	// socket is down more may be missed, so the root is held for the check that follows.
 	private settle(rt: RootRuntime, watermark: bigint, through: bigint): boolean {
 		const state = rt.state
 
@@ -800,8 +848,12 @@ export class VideoIndexEngine {
 			return false
 		}
 
-		rt.buffer = null
-		rt.mode = "live"
+		const inGap = this.inGap()
+
+		rt.buffer = inGap ? [] : null
+		rt.mode = inGap ? "pending" : "live"
+		// First, as a held event may start a walk, which takes the watermark as its base.
+		this.setWatermark(rt, expected - 1n)
 
 		for (const event of buffer) {
 			if (event.id > watermark && event.inner !== null) {
@@ -809,7 +861,6 @@ export class VideoIndexEngine {
 			}
 		}
 
-		this.setWatermark(rt, expected - 1n)
 		this.resumeScoped(rt)
 
 		return true
@@ -824,6 +875,8 @@ export class VideoIndexEngine {
 		rt.mode = "stale"
 		// Without a watermark there is nothing left to hold; only a walk makes the root current again.
 		rt.walkOwed = false
+		// Moves may have been missed: what was above the root is no longer certain.
+		this.setAncestors(rt, [])
 
 		if (rt.state === null) {
 			return
@@ -848,6 +901,23 @@ export class VideoIndexEngine {
 
 		rt.state.watermark = watermark
 		rt.watermarkDirty = true
+	}
+
+	// Whether the root is missing is kept beside the snapshot, as the watermark is.
+	private setStatus(rt: RootRuntime, status: RootRuntime["status"]): void {
+		if ((rt.status === "missing") !== (status === "missing")) {
+			rt.watermarkDirty = true
+		}
+
+		rt.status = status
+	}
+
+	// Kept beside the snapshot too, so a session opened before the files are back goes on waiting for them.
+	private setRestored(rt: RootRuntime, restored: AwaitedRestore | null): void {
+		if (rt.restored !== restored) {
+			rt.restored = restored
+			rt.watermarkDirty = true
+		}
 	}
 
 	// ── Walks ──
@@ -887,6 +957,11 @@ export class VideoIndexEngine {
 			rt.deferredWalk = null
 		}
 
+		if (rt.returnTimer !== null) {
+			clearTimeout(rt.returnTimer)
+			rt.returnTimer = null
+		}
+
 		// A live root is current to its watermark, so walking from there needs no lookup.
 		const base = rt.mode === "live" ? (rt.state?.watermark ?? null) : null
 		const mark = known?.mark ?? this.deps.walkMark()
@@ -902,8 +977,15 @@ export class VideoIndexEngine {
 
 			rt.walkAgain = null
 
-			if (again !== null && this.roots.get(rt.config.uuid) === rt) {
+			if (this.roots.get(rt.config.uuid) !== rt) {
+				return
+			}
+
+			if (again !== null) {
 				void this.walk(rt, again)
+			} else if (rt.state !== null && rt.mode === "pending" && this.socketLive) {
+				// The socket dropped while it ran and is back: a check meanwhile left the root out, as it was walking.
+				this.checkAfterDrop()
 			}
 		})
 
@@ -954,27 +1036,65 @@ export class VideoIndexEngine {
 		const uuid = rt.config.uuid
 		// Re-listings queued before the walk began: its listing covers them.
 		const covered = [...rt.scoped]
+		const drops = this.drops
+		const startedInGap = this.inGap()
+		// Whether a change may have been missed since the walk began.
+		const dropped = (): boolean => startedInGap || this.drops !== drops
 
 		try {
 			const watermark = knownWatermark ?? (this.socketLive ? this.lastEventId : null) ?? (await this.deps.lastDriveEventId())
+			let heldBefore = rt.buffer?.length ?? 0
+			// The server lists what lies in a trashed directory until its trash job is through, so a root known to be missing
+			// is listed only once nothing above it is in the trash.
+			const inTrash = rt.status === "missing" && (await this.deps.readAncestors(uuid)).gone
+
+			if (token !== this.token || this.roots.get(uuid) !== rt) {
+				return
+			}
+
 			// Events held by now were delivered before the listing is taken, and each delivery stops a listing begun
 			// earlier from being joined, so the listing reflects those up to the watermark. One delivered later may
 			// have changed what a joined listing had already read, even with an id up to the watermark.
 			const held = rt.buffer
-			const heldBefore = held?.length ?? 0
 			const startedAt = this.deps.now()
-			const outcome = await this.deps.walkRoot(uuid, mark)
+
+			if (!inTrash) {
+				heldBefore = held?.length ?? 0
+			}
+
+			const outcome: WalkOutcome = inTrash ? { type: "gone" } : await this.deps.walkRoot(uuid, mark)
 
 			if (token !== this.token || this.roots.get(uuid) !== rt) {
 				return
 			}
 
 			if (outcome.type === "gone") {
+				// Never walked, it has nothing to apply what is held to: what may have brought it back is followed here.
+				const unseen = rt.state === null ? (rt.buffer ?? []).slice(heldBefore) : []
+
 				rt.stopped = false
-				rt.status = "missing"
+				this.setStatus(rt, "missing")
+				this.awaitRestored(rt, null)
 				this.toStale(rt)
 
+				for (const { inner } of unseen) {
+					if (isDirReturn(inner)) {
+						this.followReturn(rt, inner)
+					}
+				}
+
+				if (dropped()) {
+					this.recheckMissing(rt)
+				}
+
 				return
+			}
+
+			const foundAgain = rt.status === "missing"
+
+			// Found again, whether or not the listing is wanted any more.
+			if (foundAgain) {
+				this.setStatus(rt, "ready")
 			}
 
 			if (rt.stopped) {
@@ -984,11 +1104,22 @@ export class VideoIndexEngine {
 				return
 			}
 
+			// Its restore may have gone unseen, and may still be under way: what it held is counted before the listing
+			// replaces it.
+			if (foundAgain) {
+				this.restoredNow(rt)
+			}
+
+			// The same goes for a restore among the events held: this listing may lack files it has yet to bring back.
+			const awaited = rt.restored
+			const heldFiles = rt.state?.byUuid.size ?? Infinity
+			let returned = false
+
 			const projection = projectWalk(uuid, outcome.raw, uuid === this.deps.driveRoot())
 			const state = rt.state ?? emptyRootState(uuid, outcome.name)
 
 			state.name = outcome.name
-			rt.ancestors = new Set(outcome.ancestors)
+			this.setAncestors(rt, outcome.ancestors)
 			applyWalk({
 				state,
 				walk: projection,
@@ -996,7 +1127,7 @@ export class VideoIndexEngine {
 				now: this.deps.now()
 			})
 			rt.state = state
-			rt.status = "ready"
+			this.setStatus(rt, "ready")
 			rt.walkSeq++
 
 			for (const dirUuid of covered) {
@@ -1026,6 +1157,13 @@ export class VideoIndexEngine {
 			// `settle` does: the listing reflects them, and a held event from before a drop would otherwise undo a later
 			// one the drop swallowed.
 			for (const [index, event] of buffer.entries()) {
+				if (event.inner?.type === "folderRestore") {
+					const dirUuid = event.inner.dir.uuid
+
+					// One that may lie above it counts for a root walked before: a listing that holds what it did settles it.
+					returned ||= dirUuid === uuid || this.isAbove(rt, dirUuid) || (!rt.ancestorsKnown && heldFiles !== Infinity)
+				}
+
 				if (buffer === held && index < heldBefore && event.id <= watermark) {
 					continue
 				}
@@ -1041,6 +1179,13 @@ export class VideoIndexEngine {
 			}
 
 			rt.mode = contiguous ? "live" : "stale"
+
+			// No event held after a drop tells that one was missed: held for a check, as a live root is when it drops.
+			if (contiguous && dropped()) {
+				rt.mode = "pending"
+				rt.buffer = []
+			}
+
 			this.markPersist(rt)
 			this.setWatermark(rt, contiguous ? expected - 1n : null)
 			this.scheduleRebuild("now")
@@ -1058,6 +1203,17 @@ export class VideoIndexEngine {
 			} else if (!projection.complete) {
 				this.deferWalk(rt)
 			}
+
+			// A restore applied above has asked for a walk, and that one tells what is back: this listing may be older.
+			const walkFollows = rt.restored !== awaited
+
+			if (returned || walkFollows) {
+				this.setRestored(rt, { at: this.deps.now(), files: Math.max(heldFiles, rt.restored?.files ?? 0) })
+			}
+
+			if (!walkFollows) {
+				this.awaitRestored(rt, projection.complete ? state.byUuid.size : null)
+			}
 		} catch (e) {
 			if (token !== this.token) {
 				return
@@ -1067,9 +1223,111 @@ export class VideoIndexEngine {
 
 			rt.stopped = false
 			rt.incomplete = true
-			rt.status = rt.state === null ? "error" : "ready"
+
+			// One known to be missing still is, as far as this walk tells.
+			if (rt.status !== "missing") {
+				this.setStatus(rt, rt.state === null ? "error" : "ready")
+			}
+
+			this.awaitRestored(rt, null)
 			this.toStale(rt)
 			this.deferWalk(rt)
+
+			if (dropped()) {
+				this.recheckMissing(rt)
+			}
+		}
+	}
+
+	// ── Roots back from the trash ──
+
+	// A walk landed while a restore was awaited, with `files` in the root (null: none it can be judged by). It is walked
+	// again until it holds what it did, for as long as there are walks left, then once more when the floor allows.
+	private awaitRestored(rt: RootRuntime, files: number | null): void {
+		const restored = rt.restored
+
+		if (restored === null) {
+			return
+		}
+
+		if (files !== null && files >= restored.files) {
+			this.setRestored(rt, null)
+
+			return
+		}
+
+		const elapsed = this.deps.now() - restored.at
+		const next = RESTORE_WALKS_MS.find(after => after > elapsed)
+
+		if (next !== undefined) {
+			this.walkReturn(rt, next - elapsed)
+
+			return
+		}
+
+		this.setRestored(rt, null)
+
+		// The watermark can't vouch for what may still come back until that walk lands.
+		if (rt.state !== null) {
+			rt.walkOwed = true
+		}
+
+		this.deferWalk(rt)
+	}
+
+	private restoredNow(rt: RootRuntime): void {
+		this.setRestored(rt, {
+			at: this.deps.now(),
+			files: Math.max(rt.state?.byUuid.size ?? Infinity, rt.restored?.files ?? 0)
+		})
+	}
+
+	// A directory that may lie above a missing root is back somewhere. Many may be moved at once, nearly always
+	// elsewhere: the root is looked for once they are through.
+	private followReturn(rt: RootRuntime, inner: DirReturn): void {
+		if (inner.type === "folderRestore") {
+			this.restoredNow(rt)
+		}
+
+		this.walkReturn(rt, SCOPED_WALK_COALESCE_MS)
+	}
+
+	private walkReturn(rt: RootRuntime, delay: number): void {
+		if (rt.returnTimer !== null) {
+			clearTimeout(rt.returnTimer)
+		}
+
+		// The watermark can't vouch for a root whose return is still to be found.
+		if (rt.state !== null) {
+			rt.walkOwed = true
+		}
+
+		rt.returnTimer = setTimeout(() => {
+			rt.returnTimer = null
+
+			if (this.roots.get(rt.config.uuid) !== rt) {
+				return
+			}
+
+			if (this.inGap()) {
+				this.walkReturn(rt, delay)
+			} else {
+				void this.walk(rt, "event")
+			}
+		}, delay)
+	}
+
+	// The restore of a root a walk left missing may have been lost while the socket was down: checked once it is back.
+	private recheckMissing(rt: RootRuntime): void {
+		if (rt.status !== "missing" || rt.userStopped) {
+			return
+		}
+
+		if (rt.state !== null) {
+			rt.mode = "pending"
+			rt.buffer = []
+		} else if (this.socketLive) {
+			rt.walkAgain ??= "event"
 		}
 	}
 
@@ -1102,15 +1360,22 @@ export class VideoIndexEngine {
 		}
 	}
 
+	// The socket dropped and isn't known to be back: an event delivered since tells as much as its authSuccess.
+	private inGap(): boolean {
+		return this.sawReconnecting && this.lastEventId === null
+	}
+
 	private onReconnecting(): void {
 		this.socketLive = false
 		this.sawReconnecting = true
+		this.drops++
 		// What was delivered before the drop says nothing about what the drive holds after it.
 		this.lastEventId = null
 
-		// What arrives after the drop may follow a gap: held until checked again.
+		// What arrives after the drop may follow a gap: held until checked again. So is a missing root, whose restore may
+		// be lost in it.
 		for (const rt of this.roots.values()) {
-			if (rt.mode === "live") {
+			if (rt.mode === "live" || (rt.mode === "stale" && rt.status === "missing" && !rt.userStopped)) {
 				rt.mode = "pending"
 				rt.buffer ??= []
 			}
@@ -1127,11 +1392,22 @@ export class VideoIndexEngine {
 
 		this.sawReconnecting = false
 
-		if ([...this.roots.values()].some(rt => rt.state !== null && rt.mode === "pending")) {
-			void this.check().catch((e: unknown) => {
-				log.warn("videos.index", "check after reconnect failed", e)
-			})
+		// Nothing is held for one found gone before it was ever walked: looked for again.
+		for (const rt of this.roots.values()) {
+			if (rt.state === null && rt.status === "missing" && rt.walking === null && !rt.userStopped) {
+				void this.walk(rt, "event")
+			}
 		}
+
+		if ([...this.roots.values()].some(rt => rt.state !== null && rt.mode === "pending")) {
+			this.checkAfterDrop()
+		}
+	}
+
+	private checkAfterDrop(): void {
+		void this.check().catch((e: unknown) => {
+			log.warn("videos.index", "check after reconnect failed", e)
+		})
 	}
 
 	private onDriveEvent(id: bigint, inner: DriveEvent | null): void {
@@ -1139,11 +1415,16 @@ export class VideoIndexEngine {
 		this.eventSeq++
 
 		for (const rt of this.roots.values()) {
-			// Gone before it was ever walked: nothing to hold events for, walked again once it is restored.
+			// Gone before it was ever walked: nothing to hold events for, walked again once it, or a directory that may lie
+			// above it, is restored.
 			if (rt.state === null && rt.walking === null && rt.status === "missing") {
-				if ((inner?.type === "folderRestore" || inner?.type === "folderMove") && inner.dir.uuid === rt.config.uuid) {
-					rt.status = "loading"
-					void this.walk(rt, "event")
+				if (isDirReturn(inner)) {
+					this.followReturn(rt, inner)
+
+					if (inner.dir.uuid === rt.config.uuid) {
+						rt.status = "loading"
+						void this.walk(rt, "event")
+					}
 				}
 
 				continue
@@ -1251,20 +1532,21 @@ export class VideoIndexEngine {
 
 			// Known to another root: placed there by the rename itself, nothing to look up.
 			case "getFile":
-				if (![...this.roots.values()].some(other => other.state?.byUuid.has(followUp.uuid) === true)) {
+				if (!this.holdsFile(followUp.uuid)) {
 					this.lookUp(followUp.uuid, rt)
 				}
 
 				return
 
 			case "rootGone":
-				rt.status = "missing"
+				this.setStatus(rt, "missing")
 				this.pushRoots()
 
 				return
 
 			case "rootRestored":
-				rt.status = "ready"
+				this.restoredNow(rt)
+				this.setStatus(rt, "ready")
 				this.walkInstead(rt)
 
 				return
@@ -1277,38 +1559,172 @@ export class VideoIndexEngine {
 		}
 	}
 
-	// A directory above the root trashed or deleted takes the root with it (its index is kept, flagged); one
-	// restored brings it back; one moved may have nested it under another root.
+	// A directory above the root trashed or deleted takes the root with it (its index is kept, flagged); one restored
+	// brings it back; one moved may have nested it under another root. The root's own move or restore, and one of a
+	// directory above it, also change what lies above it.
 	private followAncestors(rt: RootRuntime, inner: DriveEvent): void {
-		switch (inner.type) {
-			case "folderTrash":
-			case "folderDeletedPermanent":
-				if (rt.ancestors.has(inner.uuid)) {
-					rt.status = "missing"
-					this.pushRoots()
-				}
-
-				return
-
-			case "folderRestore":
-				if (rt.ancestors.has(inner.dir.uuid) && rt.status === "missing") {
-					rt.status = "ready"
-					this.walkInstead(rt)
-				}
-
-				return
-
-			case "folderMove":
-				if (rt.ancestors.has(inner.dir.uuid)) {
-					rt.moved = true
-					this.pushRoots()
-				}
-
-				return
-
-			default:
-				return
+		if (
+			(inner.type !== "folderTrash" &&
+				inner.type !== "folderDeletedPermanent" &&
+				inner.type !== "folderRestore" &&
+				inner.type !== "folderMove") ||
+			// Nothing lies above the whole drive.
+			rt.config.uuid === this.deps.driveRoot()
+		) {
+			return
 		}
+
+		if (rt.ancestorEvents !== null) {
+			rt.ancestorEvents.push(inner)
+
+			return
+		}
+
+		const dirUuid = "dir" in inner ? inner.dir.uuid : inner.uuid
+
+		// A directory of the root's own.
+		if (rt.state?.dirs.has(dirUuid) === true) {
+			return
+		}
+
+		if (inner.type === "folderTrash" || inner.type === "folderDeletedPermanent") {
+			// The root itself is followed by the state's own patch.
+			if (dirUuid === rt.config.uuid || rt.status === "missing") {
+				return
+			}
+
+			if (this.isAbove(rt, dirUuid)) {
+				this.setStatus(rt, "missing")
+				this.pushRoots()
+			} else if (!rt.ancestorsKnown) {
+				this.readAncestors(rt, inner)
+			}
+
+			return
+		}
+
+		if (dirUuid === rt.config.uuid) {
+			this.setAncestors(rt, this.chainFrom(inner.dir.parent))
+
+			// Moved, so there again; its restore is followed by the state's own patch.
+			if (inner.type === "folderMove" && rt.status === "missing") {
+				this.setStatus(rt, "ready")
+				this.walkInstead(rt)
+			}
+
+			return
+		}
+
+		const missing = rt.status === "missing"
+
+		if (this.isAbove(rt, dirUuid)) {
+			this.setAncestors(rt, [...rt.ancestors.slice(0, rt.ancestors.indexOf(dirUuid) + 1), ...this.chainFrom(inner.dir.parent)])
+
+			if (inner.type === "folderMove") {
+				rt.moved = true
+				this.pushRoots()
+			} else if (missing) {
+				this.restoredNow(rt)
+				this.setStatus(rt, "ready")
+			}
+
+			if (missing) {
+				this.walkInstead(rt)
+			}
+		} else if (missing && !rt.ancestorsKnown) {
+			this.followReturn(rt, inner)
+		}
+	}
+
+	private setAncestors(rt: RootRuntime, ancestors: string[]): void {
+		const driveRoot = this.deps.driveRoot()
+
+		rt.ancestors = ancestors
+		rt.ancestorsKnown = driveRoot !== null && ancestors.includes(driveRoot)
+	}
+
+	// A directory and those above it. An event's own parent leads: it is newer than anything cached.
+	private chainFrom(dirUuid: string): string[] {
+		return isUuidStr(dirUuid) ? [dirUuid, ...this.deps.cachedAncestors(dirUuid)] : []
+	}
+
+	private isAbove(rt: RootRuntime, dirUuid: string): boolean {
+		if (!rt.ancestorsKnown && !rt.ancestors.includes(dirUuid)) {
+			const above = this.deps
+				.cachedAncestors(rt.ancestors.at(-1) ?? rt.config.uuid)
+				.filter(uuid => uuid !== rt.config.uuid && !rt.ancestors.includes(uuid))
+
+			if (above.length > 0) {
+				this.setAncestors(rt, [...rt.ancestors, ...above])
+			}
+		}
+
+		return rt.ancestors.includes(dirUuid)
+	}
+
+	// A directory was trashed that may lie above the root: what does is read once, and kept current from the events then.
+	private readAncestors(rt: RootRuntime, trashed: DriveEvent): void {
+		const token = this.token
+		const drops = this.drops
+		const events = [trashed]
+		const dropped = (): boolean => token !== this.token || this.roots.get(rt.config.uuid) !== rt
+
+		rt.ancestorEvents = events
+		rt.followUps++
+
+		void this.deps
+			.readAncestors(rt.config.uuid)
+			.then(
+				({ ancestors, gone }) => {
+					if (dropped()) {
+						return
+					}
+
+					rt.ancestorEvents = null
+					rt.ancestors = ancestors
+					// A move may have been missed since a drop.
+					rt.ancestorsKnown = !gone && this.drops === drops
+
+					if (gone) {
+						this.setStatus(rt, "missing")
+						this.pushRoots()
+					}
+
+					for (const event of events) {
+						this.followAncestors(rt, event)
+					}
+				},
+				(e: unknown) => {
+					if (dropped()) {
+						return
+					}
+
+					log.warn("videos.index", "the directories above a root could not be read; it is walked instead", rt.config.uuid, e)
+
+					rt.ancestorEvents = null
+
+					if (rt.walking === null) {
+						this.toStale(rt)
+					}
+
+					void this.walk(rt, "auto")
+				}
+			)
+			.finally(() => {
+				if (token === this.token) {
+					this.endFollowUp(rt)
+				}
+			})
+	}
+
+	private holdsFile(uuid: string): boolean {
+		for (const rt of this.roots.values()) {
+			if (rt.state?.byUuid.has(uuid) === true) {
+				return true
+			}
+		}
+
+		return false
 	}
 
 	// Starts an out-of-band patch: events applied until it lands are re-applied over its result.
@@ -1318,30 +1734,47 @@ export class VideoIndexEngine {
 		return this.eventSeq
 	}
 
-	// `walked`: directories the patch re-listed, whose own move or restore needs no second listing.
-	private endAsyncPatch(startSeq: number, root: RootRuntime | null, walked: ReadonlySet<string> | null): void {
+	// `walked`: directories the patch re-listed, whose own move or restore needs no second listing. `lookedUp`: the one
+	// file a lookup placed.
+	private endAsyncPatch({
+		startSeq,
+		root,
+		walked,
+		lookedUp
+	}: {
+		startSeq: number
+		root: RootRuntime | null
+		walked: ReadonlySet<string> | null
+		lookedUp: string | null
+	}): void {
+		// Any other file no root holds now was already looked up, or still is: replaying its rename asks for nothing new.
+		// One held now is asked for again when the replay takes it out.
+		const settled = new Set<string>()
+
+		if (lookedUp !== null) {
+			for (const { seq, inner } of this.patchLog) {
+				if (seq > startSeq && inner.type === "fileMetadataChanged" && inner.uuid !== lookedUp && !this.holdsFile(inner.uuid)) {
+					settled.add(inner.uuid)
+				}
+			}
+		}
+
 		for (const entry of this.patchLog) {
 			const rt = this.roots.get(entry.root)
 
-			if (entry.seq > startSeq && rt !== undefined && (root === null || rt === root)) {
-				this.afterPatch(
-					rt,
-					rt.state === null
-						? {
-								changed: false,
-								dirty: false,
-								followUp: {
-									type: "none"
-								}
-							}
-						: applyDriveEvent({
-								state: rt.state,
-								inner: entry.inner,
-								now: this.deps.now(),
-								driveRoot: rt.config.uuid === this.deps.driveRoot()
-							}),
-					walked
-				)
+			if (entry.seq > startSeq && rt !== undefined && rt.state !== null && (root === null || rt === root)) {
+				const result = applyDriveEvent({
+					state: rt.state,
+					inner: entry.inner,
+					now: this.deps.now(),
+					driveRoot: rt.config.uuid === this.deps.driveRoot()
+				})
+
+				if (result.followUp.type === "getFile" && settled.has(result.followUp.uuid)) {
+					result.followUp = { type: "none" }
+				}
+
+				this.afterPatch(rt, result, walked)
 			}
 		}
 
@@ -1352,8 +1785,8 @@ export class VideoIndexEngine {
 		}
 	}
 
-	// A file renamed into a video name, located once and placed in whichever root holds it. `asker` is the root whose
-	// event asked: one that loaded or settled while the lookup was out joins it.
+	// A file renamed into a name the index keeps, located once and placed in whichever root holds it. `asker` is the
+	// root whose event asked: one that loaded or settled while the lookup was out joins it.
 	private lookUp(uuid: string, asker: RootRuntime): void {
 		const out = this.lookups.get(uuid)
 
@@ -1459,7 +1892,7 @@ export class VideoIndexEngine {
 					}
 				}
 
-				this.endAsyncPatch(startSeq, null, null)
+				this.endAsyncPatch({ startSeq, root: null, walked: null, lookedUp: uuid })
 			})
 	}
 
@@ -1558,7 +1991,7 @@ export class VideoIndexEngine {
 		} finally {
 			if (token === this.token) {
 				this.endFollowUp(rt)
-				this.endAsyncPatch(startSeq, rt, new Set(dirs))
+				this.endAsyncPatch({ startSeq, root: rt, walked: new Set(dirs), lookedUp: null })
 			}
 		}
 	}
@@ -2549,8 +2982,10 @@ export class VideoIndexEngine {
 		const epoch = this.writeEpoch
 		const cancelled = (): boolean => token !== this.token || epoch !== this.writeEpoch || rt.removed
 		// Follow-ups out for events the watermark already covers: what is written must not vouch for them.
-		const held = rt.followUps > 0 || rt.scoped.size > 0 || rt.walkOwed
+		const held = rt.followUps > 0 || rt.scoped.size > 0 || rt.walkOwed || rt.restored !== null
 		const watermark = held ? null : state.watermark
+		const missing = rt.status === "missing"
+		const restored = rt.restored
 
 		rt.watermarkDirty = false
 		rt.heldWatermark ||= held
@@ -2574,16 +3009,7 @@ export class VideoIndexEngine {
 				}
 
 				if (rt.checkedEpoch === epoch) {
-					try {
-						await this.deps.store.writeWatermark(
-							uuid,
-							{ generation: state.generation, crc: rt.storedCrc, watermark },
-							cancelled
-						)
-					} catch (e) {
-						rt.watermarkDirty = true
-						log.warn("videos.index", "watermark write failed", uuid, e)
-					}
+					await this.writeRecord(rt, { generation: state.generation, crc: rt.storedCrc, watermark, missing, restored }, cancelled)
 
 					return
 				}
@@ -2606,12 +3032,20 @@ export class VideoIndexEngine {
 			await this.deps.store.write(uuid, slot, bytes, cancelled)
 
 			if (!cancelled()) {
-				rt.storedCrc = snapshotCrc(bytes)
+				const crc = snapshotCrc(bytes)
+
+				rt.storedCrc = crc
 				rt.storedSlot = { slot, generation }
 				rt.checkedEpoch = epoch
 				rt.writtenVersion = version
 				rt.lastWriteAt = this.deps.now()
 				this.writeFailures = 0
+
+				// The record so far names the previous snapshot, and this one doesn't tell that the root is missing or its restore
+				// awaited.
+				if (missing || restored !== null) {
+					await this.writeRecord(rt, { generation, crc, watermark, missing, restored }, cancelled)
+				}
 			}
 		} catch (e) {
 			rt.watermarkDirty = true
@@ -2625,6 +3059,15 @@ export class VideoIndexEngine {
 			} else {
 				log.warn("videos.index", "snapshot write failed", uuid, e)
 			}
+		}
+	}
+
+	private async writeRecord(rt: RootRuntime, mark: SnapshotWatermark, cancelled: () => boolean): Promise<void> {
+		try {
+			await this.deps.store.writeWatermark(rt.config.uuid, mark, cancelled)
+		} catch (e) {
+			rt.watermarkDirty = true
+			log.warn("videos.index", "watermark write failed", rt.config.uuid, e)
 		}
 	}
 
@@ -2716,6 +3159,10 @@ export class VideoIndexEngine {
 		// Calls waiting on the signed-out account's library answer from the empty one.
 		this.settleWaiters()
 	}
+}
+
+function isDirReturn(inner: DriveEvent | null): inner is DirReturn {
+	return inner?.type === "folderRestore" || inner?.type === "folderMove"
 }
 
 function newestGeneration([a, b]: readonly [bigint | null, bigint | null]): bigint | null {

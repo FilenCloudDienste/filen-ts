@@ -745,6 +745,8 @@ describe("corrections in the library index", () => {
 				return Promise.resolve({ type: "ok", name: meta?.type === "decoded" ? meta.data.name : "", raw, ancestors: [] })
 			},
 			walkMark: () => 0,
+			cachedAncestors: () => [],
+			readAncestors: () => Promise.resolve({ ancestors: [], gone: false }),
 			walkDir: uuid => Promise.resolve(drive.walk(uuid)),
 			lastDriveEventId: () => Promise.resolve(50n),
 			driveRoot: () => null,

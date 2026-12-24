@@ -1,7 +1,8 @@
 // Whole-statement `import type` (not the usual inline `type` keyword — see queries/drive.ts): the
 // inline form doesn't reliably elide under vitest for this package, and a non-elided import drags
 // in the wasm-bindgen worker glue (references `self`, undefined under Node).
-import type { Dir, DirMeta, AnySharedDir, SharingRole } from "@filen/sdk-rs"
+import type { Dir, DirMeta, DriveEvent, AnySharedDir, SharingRole } from "@filen/sdk-rs"
+import { isUuidStr } from "@/lib/uuidStr"
 
 // In-memory only — persistence is deferred. Imported into sdk.worker.ts (the only place that calls
 // listDir/createDir/getDirOptional), so population and cache-first reads live right next to the SDK
@@ -112,6 +113,26 @@ export function isOutsideRoot(dirUuids: readonly string[], rootUuid: string, dri
 	)
 }
 
+// The directories above `uuid` as far as the cached parents tell, nearest first; the drive root ends the list when they
+// reach it. A parent cached before events were missed isn't followed, as the directory may have been moved since.
+export function cachedAncestors(uuid: string): string[] {
+	const out: string[] = []
+	let current = uuid
+
+	while (!isNameUnverified(current)) {
+		const parent = dirsByUuid.get(current)?.parent ?? foundParentsByUuid.get(current)
+
+		if (parent === undefined || !isUuidStr(parent) || parent === uuid || out.includes(parent)) {
+			break
+		}
+
+		out.push(parent)
+		current = parent
+	}
+
+	return out
+}
+
 // Upserts every dir into both maps — the population point for every Dir the worker sees: listings,
 // creates, renames/moves/trashes/restores, item paths and resolveOwnedDir's cold getDirOptional
 // fallback. A found directory's uuid-only entry gives way to the Dir. A dir whose meta isn't decodable updates the Dir map only; any name
@@ -130,8 +151,52 @@ export function cacheDirs(dirs: readonly Dir[]): void {
 	}
 }
 
-// A rename made elsewhere, for a directory already held. Metadata that can't be read leaves it as it is.
-export function cacheRenamedDir(uuid: string, meta: DirMeta): void {
+// A drive event, whichever device caused it, before anything reads the cache because of it. Only what is already held is
+// touched, so bulk changes made elsewhere don't fill the cache.
+export function applyDirectoryEvent(inner: DriveEvent): void {
+	switch (inner.type) {
+		case "folderMove":
+		case "folderRestore":
+			cacheMovedDir(inner.dir)
+
+			return
+
+		case "folderMetadataChanged":
+			cacheRenamedDir(inner.uuid, inner.meta)
+
+			return
+
+		// Read again when it is asked for: the server tells whether it is in the trash or gone.
+		case "folderTrash":
+		case "folderDeletedPermanent":
+			evictDirs([inner.uuid])
+
+			return
+
+		case "deleteAll":
+			clearOwnedDirs()
+
+			return
+
+		default:
+			return
+	}
+}
+
+// The event's directory replaces the held one whole (one trashed before names where it was), but for the colour, which
+// these events don't carry, and a name they couldn't decrypt.
+function cacheMovedDir(dir: Dir): void {
+	const held = dirsByUuid.get(dir.uuid)
+
+	if (held !== undefined) {
+		cacheDirs([{ ...dir, color: held.color, meta: dir.meta.type === "decoded" ? dir.meta : held.meta }])
+	} else if (foundParentsByUuid.has(dir.uuid)) {
+		foundParentsByUuid.set(dir.uuid, dir.parent)
+	}
+}
+
+// Metadata that can't be read leaves the held directory as it is.
+function cacheRenamedDir(uuid: string, meta: DirMeta): void {
 	const held = dirsByUuid.get(uuid)
 
 	if (held !== undefined && meta.type === "decoded") {
@@ -158,10 +223,14 @@ export function sharedDirName(dir: AnySharedDir): string | undefined {
 	return meta.type === "decoded" ? meta.data.name : undefined
 }
 
-export function clearDirectoryCache(): void {
+function clearOwnedDirs(): void {
 	dirsByUuid.clear()
 	namesByUuid.clear()
 	foundParentsByUuid.clear()
+}
+
+export function clearDirectoryCache(): void {
+	clearOwnedDirs()
 	sharedDirContextByUuid.clear()
 	cachedSinceMissedRenames = undefined
 }

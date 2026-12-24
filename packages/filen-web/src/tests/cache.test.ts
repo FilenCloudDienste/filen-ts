@@ -4,7 +4,10 @@ import { beforeEach, describe, expect, it } from "vitest"
 // in the wasm-bindgen worker glue (references `self`, undefined under Node).
 import type { UuidStr, SharedRootDir, SharingRole } from "@filen/sdk-rs"
 import {
+	applyDirectoryEvent,
 	cacheDirs,
+	cacheFoundDir,
+	cachedAncestors,
 	cacheSharedDirContext,
 	classifyUnderRoot,
 	clearDirectoryCache,
@@ -12,9 +15,12 @@ import {
 	getCachedDir,
 	getCachedName,
 	getSharedDirContext,
-	isOutsideRoot
+	isFoundDir,
+	isOutsideRoot,
+	markNamesUnverified
 } from "@/features/drive/lib/cache"
 import { testUuid } from "@/tests/support/uuid"
+import { hexUuid } from "@/tests/support/videoDrive"
 import { mockDir, sharerRole } from "@/tests/fixtures/sdk"
 
 // Every test starts from an empty cache — this doubles as coverage for clearDirectoryCache itself
@@ -286,5 +292,111 @@ describe("classifyUnderRoot", () => {
 		evictDirs([C])
 
 		expect(isOutsideRoot([DRIVE_ROOT], PHOTOS_ROOT, DRIVE_ROOT, testUuid("sibling"))).toBe(false)
+	})
+})
+
+describe("applyDirectoryEvent", () => {
+	const DIR = hexUuid()
+	const OLD_PARENT = hexUuid()
+	const NEW_PARENT = hexUuid()
+
+	it.each(["folderMove", "folderRestore"] as const)("%s replaces a held directory, keeping only its colour", type => {
+		cacheDirs([mockDir({ uuid: DIR, parent: "trash", trashedFrom: OLD_PARENT, color: "red" })])
+
+		applyDirectoryEvent({
+			type,
+			dir: mockDir({ uuid: DIR, parent: NEW_PARENT, color: "default", meta: { type: "decoded", data: { name: "Films" } } })
+		})
+
+		expect(getCachedDir(DIR)).toMatchObject({ parent: NEW_PARENT, color: "red" })
+		expect(getCachedDir(DIR)).not.toHaveProperty("trashedFrom")
+		expect(getCachedName(DIR)).toBe("Films")
+	})
+
+	it("keeps a decoded name over one the event couldn't decrypt", () => {
+		cacheDirs([mockDir({ uuid: DIR, parent: OLD_PARENT, meta: { type: "decoded", data: { name: "Films" } } })])
+
+		applyDirectoryEvent({ type: "folderMove", dir: mockDir({ uuid: DIR, parent: NEW_PARENT, meta: { type: "encrypted", data: "x" } }) })
+
+		expect(getCachedDir(DIR)).toMatchObject({ parent: NEW_PARENT, meta: { type: "decoded", data: { name: "Films" } } })
+	})
+
+	it("caches nothing for a directory it doesn't hold, and moves one known by its parent alone", () => {
+		applyDirectoryEvent({ type: "folderMove", dir: mockDir({ uuid: DIR, parent: NEW_PARENT }) })
+
+		expect(getCachedDir(DIR)).toBeUndefined()
+
+		cacheFoundDir(DIR, OLD_PARENT)
+		applyDirectoryEvent({ type: "folderMove", dir: mockDir({ uuid: DIR, parent: NEW_PARENT }) })
+
+		expect(getCachedDir(DIR)).toBeUndefined()
+		expect(cachedAncestors(DIR)).toEqual([NEW_PARENT])
+	})
+
+	it("renames a held directory", () => {
+		cacheDirs([mockDir({ uuid: DIR, parent: OLD_PARENT, color: "red" })])
+
+		applyDirectoryEvent({ type: "folderMetadataChanged", uuid: DIR, meta: { type: "decoded", data: { name: "Films" } } })
+
+		expect(getCachedName(DIR)).toBe("Films")
+		expect(getCachedDir(DIR)).toMatchObject({ parent: OLD_PARENT, color: "red" })
+	})
+
+	it("drops a directory trashed or deleted", () => {
+		cacheDirs([mockDir({ uuid: DIR, parent: OLD_PARENT }), mockDir({ uuid: NEW_PARENT })])
+		cacheFoundDir(OLD_PARENT, NEW_PARENT)
+
+		applyDirectoryEvent({ type: "folderTrash", uuid: DIR, parent: OLD_PARENT })
+		applyDirectoryEvent({ type: "folderDeletedPermanent", uuid: OLD_PARENT })
+
+		expect(getCachedDir(DIR)).toBeUndefined()
+		expect(isFoundDir(OLD_PARENT)).toBe(false)
+		expect(getCachedDir(NEW_PARENT)).toBeDefined()
+	})
+
+	it("a whole-drive delete drops the own directories, not the shared ones", () => {
+		cacheDirs([mockDir({ uuid: DIR })])
+		cacheFoundDir(OLD_PARENT, DIR)
+
+		const role = sharerRole(42, "sharer@filen.io")
+
+		cacheSharedDirContext(NEW_PARENT, { dir: mockSharedRootDir(NEW_PARENT, role), role })
+
+		applyDirectoryEvent({ type: "deleteAll" })
+
+		expect(getCachedDir(DIR)).toBeUndefined()
+		expect(getCachedName(DIR)).toBeUndefined()
+		expect(isFoundDir(OLD_PARENT)).toBe(false)
+		expect(getSharedDirContext(NEW_PARENT)).toBeDefined()
+	})
+})
+
+describe("cachedAncestors", () => {
+	const DRIVE_ROOT = hexUuid()
+	const A = hexUuid()
+	const B = hexUuid()
+
+	it("lists the known ancestors nearest first, up to and including the drive root", () => {
+		cacheDirs([mockDir({ uuid: B, parent: A }), mockDir({ uuid: A, parent: DRIVE_ROOT })])
+
+		expect(cachedAncestors(B)).toEqual([A, DRIVE_ROOT])
+		expect(cachedAncestors(DRIVE_ROOT)).toEqual([])
+	})
+
+	it("ends at a trash parent and at a cycle", () => {
+		cacheDirs([mockDir({ uuid: B, parent: "trash" })])
+		expect(cachedAncestors(B)).toEqual([])
+
+		cacheDirs([mockDir({ uuid: B, parent: A }), mockDir({ uuid: A, parent: B })])
+		expect(cachedAncestors(B)).toEqual([A])
+	})
+
+	it("doesn't trust a parent cached before events were missed", () => {
+		cacheDirs([mockDir({ uuid: B, parent: A }), mockDir({ uuid: A, parent: DRIVE_ROOT })])
+		markNamesUnverified()
+		expect(cachedAncestors(B)).toEqual([])
+
+		cacheDirs([mockDir({ uuid: B, parent: A })])
+		expect(cachedAncestors(B)).toEqual([A])
 	})
 })

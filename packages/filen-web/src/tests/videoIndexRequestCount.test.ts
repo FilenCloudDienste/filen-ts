@@ -15,6 +15,7 @@ const counts = vi.hoisted(() => ({
 	walks: 0,
 	lastEventIds: 0,
 	getFile: 0,
+	readAncestors: 0,
 	findDirectoryUuid: 0,
 	createDirectory: 0,
 	// `.filen` listed, which finding its Videos directory never needs; listDirectory counts the Videos directory's.
@@ -68,6 +69,7 @@ function requests(): number {
 		counts.walks +
 		counts.lastEventIds +
 		counts.getFile +
+		counts.readAncestors +
 		counts.findDirectoryUuid +
 		counts.createDirectory +
 		counts.listDotFilen +
@@ -125,6 +127,12 @@ function startWorker(): void {
 			ancestors: []
 		}),
 		walkMark: () => coordinator.mark(),
+		cachedAncestors: () => [],
+		readAncestors: () => {
+			counts.readAncestors++
+
+			return Promise.resolve({ ancestors: [], gone: false })
+		},
 		walkDir: uuid => coordinator.walk(uuid),
 		lastDriveEventId: () => {
 			counts.lastEventIds++

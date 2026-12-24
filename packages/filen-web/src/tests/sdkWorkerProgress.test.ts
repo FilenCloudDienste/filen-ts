@@ -26,6 +26,7 @@ const { exposed, fakeClient, fakeUnauth } = vi.hoisted(() => {
 					(params: {
 						progress: BytesProgress
 						knownSize: number | undefined
+						modified?: bigint
 						managedFuture: { abortSignal?: AbortSignal }
 					}) => Promise<unknown>
 				>(),
@@ -282,6 +283,20 @@ describe("sdk worker byte progress", () => {
 		await api.uploadFile(null, "t-sized", sized)
 
 		expect(fakeClient.uploadFileFromReader.mock.calls.map(([params]) => params.knownSize)).toEqual([undefined, 3])
+	})
+
+	it("uploads a file with its own date, and leaves the date out when the file has none", async () => {
+		fakeClient.uploadFileFromReader.mockResolvedValue({ uuid: "uploaded" })
+
+		await api.uploadFile(null, "t-dated", new File(["abc"], "a.txt", { lastModified: 1_500_000_000_000 }))
+		await api.uploadFile(null, "t-undated", new File(["abc"], "b.txt", { lastModified: 0 }))
+
+		const [dated, undated] = fakeClient.uploadFileFromReader.mock.calls.map(([params]) => params)
+
+		expect(dated?.modified).toBe(1_500_000_000_000n)
+		// The file's own Exif dates still win over it.
+		expect(dated).not.toHaveProperty("noExifOverride")
+		expect(undated).not.toHaveProperty("modified")
 	})
 
 	it("posts the last value before a failed op rejects", async () => {

@@ -68,10 +68,13 @@ function writeSlot(name: string, bytes: Uint8Array<ArrayBuffer>, cancelled: () =
 	})
 }
 
-// A root's watermark beside its slots (32 B): "FVWM", flags u32 (1: a watermark is set), generation u64, watermark
-// u64, the snapshot's crc32 u32, and a crc32 u32 over the bytes before it.
+// A root's watermark beside its slots (32 B): "FVWM", flags u32 (1: a watermark is set, 2: the root is missing, 4: its
+// restore is awaited), generation u64, watermark u64, the snapshot's crc32 u32, and a crc32 u32 over the bytes before it.
+// There is no watermark while a restore is awaited: its place holds since when (u32, seconds) and how many files the root
+// held (u32, all ones for Infinity). Versions that don't know the flag read such a record as one without a watermark.
 const WATERMARK_MAGIC = 0x4d575646
 const WATERMARK_BYTES = 32
+const ALL_FILES = 0xffffffff
 
 function watermarkName(rootUuid: string): string {
 	return `${rootUuid}.fvwm`
@@ -82,9 +85,16 @@ export function encodeSnapshotWatermark(mark: SnapshotWatermark): Uint8Array<Arr
 	const view = new DataView(bytes.buffer)
 
 	view.setUint32(0, WATERMARK_MAGIC, true)
-	view.setUint32(4, mark.watermark === null ? 0 : 1, true)
+	view.setUint32(4, (mark.missing ? 2 : 0) | (mark.restored !== null ? 4 : mark.watermark !== null ? 1 : 0), true)
 	view.setBigUint64(8, mark.generation, true)
-	view.setBigUint64(16, mark.watermark ?? 0n, true)
+
+	if (mark.restored === null) {
+		view.setBigUint64(16, mark.watermark ?? 0n, true)
+	} else {
+		view.setUint32(16, Math.floor(mark.restored.at / 1_000), true)
+		view.setUint32(20, Math.min(mark.restored.files, ALL_FILES), true)
+	}
+
 	view.setUint32(24, mark.crc, true)
 	view.setUint32(28, crc32(bytes.subarray(0, 28)), true)
 
@@ -103,10 +113,15 @@ export function decodeSnapshotWatermark(bytes: Uint8Array): SnapshotWatermark | 
 		return null
 	}
 
+	const flags = view.getUint32(4, true)
+	const files = view.getUint32(20, true)
+
 	return {
 		generation: view.getBigUint64(8, true),
-		watermark: (view.getUint32(4, true) & 1) === 1 ? view.getBigUint64(16, true) : null,
-		crc: view.getUint32(24, true)
+		watermark: (flags & 1) !== 0 ? view.getBigUint64(16, true) : null,
+		crc: view.getUint32(24, true),
+		missing: (flags & 2) !== 0,
+		restored: (flags & 4) !== 0 ? { at: view.getUint32(16, true) * 1_000, files: files === ALL_FILES ? Infinity : files } : null
 	}
 }
 

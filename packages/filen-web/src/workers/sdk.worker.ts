@@ -125,8 +125,9 @@ import {
 import { log, type LogEntry } from "@/lib/log"
 import { PROGRESS_THROTTLE_MS, throttle } from "@filen/shared/throttle"
 import {
+	applyDirectoryEvent,
 	cacheDirs,
-	cacheRenamedDir,
+	cachedAncestors,
 	cacheSharedDirContext,
 	classifyUnderRoot,
 	clearDirectoryCache,
@@ -1549,6 +1550,16 @@ function readOwnedDir(c: Client, uuid: string): Promise<Dir | undefined> {
 	})
 }
 
+// A directory about to be read or walked as a library root, undefined when it is gone or in the trash. trashDirectory
+// caches the SDK's returned Dir (parent "trash"), and a restore made elsewhere may have been missed, so a trashed one is
+// asked of the server before it is given up.
+async function resolveLiveDir(c: Client, uuid: string): Promise<Dir | undefined> {
+	const cached = getCachedDir(uuid)
+	const dir = cached === undefined || cached.parent === "trash" ? await readOwnedDir(c, uuid) : cached
+
+	return dir?.parent === "trash" ? undefined : dir
+}
+
 // The user's own file behind a Shared by me row: the SDK's shared listings name no stable id, without which it refuses a
 // file for every drive operation. The lookup only answers for the caller's own files, so a file someone else shared or
 // a linked one stays refused. `inTrash`: the file is expected there (a restore), where it is gone for anything else.
@@ -1617,16 +1628,12 @@ const walkCoordinator = new WalkCoordinator<DirsAndFiles>(async dirUuid => {
 		return c.listDirRecursive(driveRoot, () => undefined)
 	}
 
-	const dir = await resolveOwnedDir(c, dirUuid)
+	const dir = await resolveLiveDir(c, dirUuid)
 
-	// A cached dir survives its own trashing — trashDirectory re-caches the SDK's returned Dir
-	// rather than evicting it (cache.ts's own cacheDirs doc comment) — so a root this same session
-	// just trashed (or already had cached from browsing it in the chooser) resolves here as a
-	// stale-but-truthy Dir whose `parent` the trash move rewrote to the sentinel "trash" ParentUuid.
-	// Treat that exactly like a genuinely unresolvable uuid: a trashed root is just as unreachable
-	// to a recursive walk as a deleted one, and the server would only refuse to list it. One trashed or deleted
-	// elsewhere is still cached as live, and that refusal is how it is found gone (isOwnDirectoryGoneError).
-	if (dir === undefined || dir.parent === "trash") {
+	// A trashed root is just as unreachable to a recursive walk as a deleted one, and the server would only refuse to list
+	// it. One trashed or deleted elsewhere while events were missed is still cached as live, and that refusal is how it is
+	// found gone (isOwnDirectoryGoneError).
+	if (dir === undefined) {
 		throw new Error(`${DIRECTORY_NOT_FOUND_PREFIX}${dirUuid}`)
 	}
 
@@ -1637,43 +1644,32 @@ function isGoneWalkError(e: unknown): boolean {
 	return isOwnDirectoryGoneError(asErrorDTO(e))
 }
 
-// Whether directory `uuid` is gone or sits below a trashed one, read from the server up to the drive root. A trashed
-// directory is flagged before its event, what it held only later, so until then only its ancestors tell; the
-// directory cache can't, as it may predate a move.
-async function isInsideTrash(c: Client, uuid: string): Promise<boolean> {
+// The directories above `uuid`, nearest first and through the drive root, read from the server; `gone` when it is gone or
+// sits below a trashed one, where the list ends. A trashed directory is flagged before its event, what it held only
+// later, so until then only its ancestors tell; the directory cache can't, as it may predate a move.
+async function readAncestors(c: Client, uuid: string): Promise<{ ancestors: string[]; gone: boolean }> {
 	const driveRootUuid = c.root().uuid
-	const seen = new Set<string>()
+	const ancestors: string[] = []
 	let current = uuid
 
-	while (current !== driveRootUuid && isUuid(current) && !seen.has(current)) {
-		seen.add(current)
-
+	while (current !== driveRootUuid && isUuid(current)) {
 		const dir = await c.getDirOptional(current)
 
 		if (dir === undefined || dir.parent === "trash") {
-			return true
+			return { ancestors, gone: true }
 		}
 
 		cacheDirs([dir])
+
+		if (dir.parent === uuid || ancestors.includes(dir.parent)) {
+			break
+		}
+
 		current = dir.parent
+		ancestors.push(current)
 	}
 
-	return false
-}
-
-// A directory's ancestors as far as the directory cache knows them, nearest first. No request.
-function cachedAncestors(dir: Dir): string[] {
-	const out: string[] = []
-
-	for (let parent = getCachedDir(dir.parent); parent !== undefined && !out.includes(parent.uuid); parent = getCachedDir(parent.parent)) {
-		out.push(parent.uuid)
-	}
-
-	if (isUuid(dir.parent) && !out.includes(dir.parent)) {
-		out.unshift(dir.parent)
-	}
-
-	return out
+	return { ancestors, gone: false }
 }
 
 // Hands the thread back between classification slices without the clamping nested timers get.
@@ -1688,16 +1684,16 @@ const videoIndex = new VideoIndexEngine({
 	async walkRoot(rootUuid, startedAfter) {
 		const c = requireClient()
 		const driveRoot = c.root()
-		const dir = rootUuid === driveRoot.uuid ? null : await resolveOwnedDir(c, rootUuid)
+		const dir = rootUuid === driveRoot.uuid ? null : await resolveLiveDir(c, rootUuid)
 
-		if (dir === undefined || dir?.parent === "trash") {
+		if (dir === undefined) {
 			return { type: "gone" }
 		}
 
 		try {
 			const raw = await walkCoordinator.walk(rootUuid, startedAfter)
 
-			return { type: "ok", name: dir === null ? "" : dirName(dir.meta), raw, ancestors: dir === null ? [] : cachedAncestors(dir) }
+			return { type: "ok", name: dir === null ? "" : dirName(dir.meta), raw, ancestors: cachedAncestors(rootUuid) }
 		} catch (e) {
 			if (isGoneWalkError(e)) {
 				return { type: "gone" }
@@ -1705,6 +1701,10 @@ const videoIndex = new VideoIndexEngine({
 
 			throw e
 		}
+	},
+	cachedAncestors,
+	async readAncestors(rootUuid) {
+		return await readAncestors(requireClient(), rootUuid)
 	},
 	walkMark: () => walkCoordinator.mark(),
 	async walkDir(dirUuid) {
@@ -1984,14 +1984,14 @@ const api = {
 	// purely by react-query's own key-change semantics (same rationale as listDirectory's own no-signal
 	// note), never a worker-side cancel. Returns every dir of the root but only its photo files
 	// (narrowOwnedWalk). `trashedDirs`: directories trashed since the last walk; one the root may sit under is looked
-	// into first (isInsideTrash), as the walk alone could still return what the trash hasn't reached yet.
+	// into first (readAncestors), as the walk alone could still return what the trash hasn't reached yet.
 	async listPhotosRecursive(rootUuid: string, trashedDirs: string[] = []): Promise<NormalDirsAndFiles> {
 		const c = requireClient()
 		const driveRootUuid = c.root().uuid
 
 		if (
 			trashedDirs.some(uuid => classifyUnderRoot(rootUuid, uuid, driveRootUuid) !== "nonMember") &&
-			(await isInsideTrash(c, rootUuid))
+			(await readAncestors(c, rootUuid)).gone
 		) {
 			throw new Error(`${DIRECTORY_NOT_FOUND_PREFIX}${rootUuid}`)
 		}
@@ -2087,6 +2087,9 @@ const api = {
 					// failed even though the (empty) file had been created. Left unknown, it reads to EOF.
 					knownSize: file.size > 0 ? file.size : undefined,
 					...(file.type ? { mime: file.type } : {}),
+					// Without it the SDK dates the file now. It becomes the creation date too, and the file's own Exif
+					// or track dates still replace both.
+					...(file.lastModified > 0 ? { modified: BigInt(file.lastModified) } : {}),
 					progress,
 					onNetworkState: netStateTo(transferId),
 					managedFuture
@@ -3930,7 +3933,7 @@ const api = {
 		}
 
 		// Its own name and parent come from this copy: one cached before a gap in the events may be out of date.
-		const dir = await (isNameUnverified(uuid) ? readOwnedDir(c, uuid) : resolveOwnedDir(c, uuid))
+		const dir = await (isNameUnverified(uuid) ? readOwnedDir(c, uuid) : resolveLiveDir(c, uuid))
 
 		if (dir === undefined || dir.parent === "trash") {
 			return null
@@ -3967,8 +3970,14 @@ const api = {
 				return
 			}
 
-			// The worker's own consumers first: a walk begun before a drive event can't be shared after it, and
-			// the Videos index patches itself before the main thread hears of the event.
+			// The worker's own consumers first. The directory cache leads: the walk a drive event starts, and the names and
+			// paths the main thread asks for on it, are read through it.
+			if (event.type === "drive") {
+				applyDirectoryEvent(event.inner)
+			}
+
+			// A walk begun before a drive event can't be shared after it, and the Videos index patches itself before the
+			// main thread hears of the event.
 			if (
 				event.type === "drive" ||
 				event.type === "driveMalformed" ||
@@ -3978,15 +3987,9 @@ const api = {
 				walkCoordinator.invalidate()
 			}
 
-			// The directory names too, before a breadcrumb the event refreshes asks for one. The authSuccess that ends a
-			// gap marks them again: a name looked up during it may have changed since. A session's first ends none.
-			if (event.type === "drive" && event.inner.type === "folderMetadataChanged") {
-				cacheRenamedDir(event.inner.uuid, event.inner.meta)
-			} else if (
-				event.type === "driveMalformed" ||
-				event.type === "reconnecting" ||
-				(event.type === "authSuccess" && sawReconnecting)
-			) {
+			// The authSuccess that ends a gap marks the names again: one looked up during it may have changed since. A
+			// session's first ends none.
+			if (event.type === "driveMalformed" || event.type === "reconnecting" || (event.type === "authSuccess" && sawReconnecting)) {
 				markNamesUnverified()
 			}
 
