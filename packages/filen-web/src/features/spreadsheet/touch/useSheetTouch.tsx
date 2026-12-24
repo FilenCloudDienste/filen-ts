@@ -20,6 +20,7 @@ export interface SheetTouch {
 	readonly wrapper: {
 		readonly ref: RefObject<HTMLDivElement | null>
 		readonly onPointerDownCapture: (event: { readonly pointerType: string }) => void
+		readonly onKeyDownCapture: () => void
 		readonly onTouchStartCapture: (event: SyntheticEvent) => void
 		readonly onContextMenuCapture: (event: SyntheticEvent) => void
 	}
@@ -145,6 +146,10 @@ export function useSheetTouch({
 			ref: wrapperRef,
 			onPointerDownCapture: event => {
 				lastPointer.current = event.pointerType
+			},
+			// A key's contextmenu (Shift+F10, the Menu key) is no finger's, whatever pressed the grid before it.
+			onKeyDownCapture: () => {
+				lastPointer.current = ""
 			},
 			onTouchStartCapture: event => {
 				event.stopPropagation()

@@ -8,7 +8,8 @@ import { touchMenuPlace } from "@/features/spreadsheet/touch/sheetTouchMenu.logi
 // The touch menu over the selection, as the DOCX editor's: a compact row of Cut, Copy, Paste and Select all (and
 // Edit, which opens the active cell with the soft keyboard), above the selection or below it when there is no room.
 // It sits in the grid's overlay layer and re-places itself on every frame the grid draws, without a render. A row of
-// buttons, so a toolbar (WAI-ARIA APG): one Tab stop, the arrows, Home and End move between them.
+// buttons, so a toolbar (WAI-ARIA APG): one Tab stop, the arrows, Home and End move between them. Never wider than the
+// grid: labels too long for it scroll sideways, and ⋯ stays in view beside them.
 
 export interface SheetTouchActions {
 	edit: (() => void) | null
@@ -83,6 +84,23 @@ export function SheetTouchMenu({
 		{ key: "more", label: "⋯", name: t("previewSheetTouchMore"), run: actions.more }
 	].filter(item => item.run !== null)
 	const stop = Math.min(current, items.length - 1)
+	const buttons = items.map((item, index) => (
+		<button
+			key={item.key}
+			type="button"
+			tabIndex={index === stop ? 0 : -1}
+			aria-label={"name" in item ? item.name : undefined}
+			className={cn("h-full min-w-11 shrink-0 px-3 whitespace-nowrap active:bg-accent", index > 0 && "border-l border-border")}
+			onFocus={() => {
+				setCurrent(index)
+			}}
+			onClick={() => {
+				item.run?.()
+			}}
+		>
+			{item.label}
+		</button>
+	))
 
 	function handleKeyDown(event: KeyboardEvent<HTMLDivElement>): void {
 		const last = items.length - 1
@@ -103,7 +121,12 @@ export function SheetTouchMenu({
 
 		event.preventDefault()
 		setCurrent(next)
-		menuRef.current?.querySelectorAll<HTMLButtonElement>("button")[next]?.focus()
+
+		const button = menuRef.current?.querySelectorAll<HTMLButtonElement>("button")[next]
+
+		button?.focus()
+		// Focus alone leaves a button that is partly in view cut off.
+		button?.scrollIntoView({ block: "nearest", inline: "nearest" })
 	}
 
 	return (
@@ -112,7 +135,7 @@ export function SheetTouchMenu({
 			role="toolbar"
 			aria-label={t("common:selectionActionsLabel")}
 			data-preview-surface
-			className="pointer-events-auto absolute top-0 left-0 flex h-11 items-center overflow-hidden rounded-xl bg-popover text-sm text-popover-foreground shadow-md ring-1 ring-foreground/10"
+			className="pointer-events-auto absolute top-0 left-0 flex h-11 max-w-[calc(100%-1rem)] items-center overflow-hidden rounded-xl bg-popover text-sm text-popover-foreground shadow-md ring-1 ring-foreground/10"
 			style={{ visibility: "hidden" }}
 			// Pressing the menu keeps the grid's focus and selection.
 			onPointerDown={event => {
@@ -120,23 +143,14 @@ export function SheetTouchMenu({
 			}}
 			onKeyDown={handleKeyDown}
 		>
-			{items.map((item, index) => (
-				<button
-					key={item.key}
-					type="button"
-					tabIndex={index === stop ? 0 : -1}
-					aria-label={"name" in item ? item.name : undefined}
-					className={cn("h-full min-w-11 px-3 whitespace-nowrap active:bg-accent", index > 0 && "border-l border-border")}
-					onFocus={() => {
-						setCurrent(index)
-					}}
-					onClick={() => {
-						item.run?.()
-					}}
-				>
-					{item.label}
-				</button>
-			))}
+			<div
+				// Browsers make a scroller a Tab stop of its own otherwise.
+				tabIndex={-1}
+				className="flex h-full min-w-0 [scrollbar-width:none] overflow-x-auto overflow-y-hidden overscroll-x-contain [&::-webkit-scrollbar]:hidden"
+			>
+				{buttons.slice(0, -1)}
+			</div>
+			{buttons.at(-1)}
 		</div>
 	)
 }

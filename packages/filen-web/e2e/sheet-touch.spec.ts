@@ -4,14 +4,15 @@ import { test, expect } from "./fixtures"
 import { withScratchDirectory, LAZY_VIEWER_TIMEOUT_MS, uploadFiles } from "./helpers/listing"
 import { common } from "@/locales/en/common"
 import { ribbonControl } from "./helpers/ribbon"
-import { framedCenterOf } from "./helpers/geometry"
+import { boxOf, framedCenterOf } from "./helpers/geometry"
 import { activeCell, expectSelection, nameBox, selectByNameBox, XLSX_MIME } from "./helpers/sheet"
 import { preview } from "@/locales/en/preview"
 
 // The office engine's grid under a finger, on a sheet's whole range and for a screen reader. A tap selects and a pan
 // selects nothing, a double tap opens the entry with focus in it (the soft keyboard's target), a long press shows the
 // touch menu above the cell (Cut, Copy, Paste, Select all, Edit, More, with 44 px targets), the start handle drags a touch
-// selection wider, and the menu's Edit and Select all work. The name box and Ctrl+arrows reach row 1,048,576 and
+// selection wider, and the menu's Edit and Select all work. On a phone in a language with long labels the menu stays
+// inside the grid, its labels scroll and ⋯ is in view. The name box and Ctrl+arrows reach row 1,048,576 and
 // column XFD through a scroll range the browsers hold, the wheel moves the sheet by its own pixels there and the
 // scrollbar maps linearly onto it. The grid is a named ARIA grid whose live region says the active cell and the
 // selected range.
@@ -246,6 +247,65 @@ test.describe("touch", () => {
 			await menu.getByRole("button", { name: preview.previewSheetTouchEdit }).click()
 			await expect(editor).toBeFocused()
 			await page.keyboard.press("Escape")
+		})
+	})
+})
+
+test.describe("a phone in German", () => {
+	test.use({ hasTouch: true, viewport: { width: 390, height: 844 } })
+
+	test("the touch menu stays inside the grid, ⋯ in view and Edit a scroll away", async ({ page, browserName }) => {
+		test.slow()
+
+		const dialog = page.getByRole("dialog").first()
+		const menu = dialog.locator(".fo-sheet-overlays").getByRole("toolbar")
+		const buttons = menu.getByRole("button")
+		// As another tab's pick arrives (lib/i18n/language.ts); null follows the browser again.
+		const pickLanguage = async (language: string | null): Promise<void> => {
+			await page.evaluate(pick => {
+				if (pick === null) localStorage.removeItem("filen.language")
+				else localStorage.setItem("filen.language", pick)
+
+				window.dispatchEvent(new StorageEvent("storage", { key: "filen.language", newValue: pick }))
+			}, language)
+			await expect(page.locator("html")).toHaveAttribute("lang", language ?? "en")
+		}
+
+		await withScratchDirectory(page, "sheet-touch-de", async ({ listbox, runId }) => {
+			await openWorkbook(page, listbox, runId, dialog)
+			// The listing's helpers size the viewport for themselves.
+			await page.setViewportSize({ width: 390, height: 844 })
+			await selectByNameBox(dialog, "B6")
+
+			try {
+				await pickLanguage("de")
+				await touch(page, browserName, [await framedCenterOf(dialog.locator(".fo-sheet-a11y"))], LONG_PRESS_HOLD_MS)
+				await expect(buttons).toHaveText(["Ausschneiden", "Kopieren", "Einfügen", "Alles auswählen", "Bearbeiten", "⋯"])
+
+				const grid = await boxOf(dialog.locator(".fo-sheet-overlays"))
+
+				await expect
+					.poll(async () => {
+						const box = await boxOf(menu)
+
+						return box.x >= grid.x && box.x + box.width <= grid.x + grid.width
+					})
+					.toBe(true)
+				// 0.99: a text-sized box can end a fraction of a pixel outside.
+				await expect(buttons.last()).toBeInViewport({ ratio: 0.99 })
+				await expect(buttons.nth(4)).not.toBeInViewport({ ratio: 0.99 })
+
+				await buttons.nth(4).scrollIntoViewIfNeeded()
+				await expect(buttons.nth(4)).toBeInViewport({ ratio: 0.99 })
+				await expect(buttons.last()).toBeInViewport({ ratio: 0.99 })
+
+				await buttons.last().click()
+				await expect(page.locator("[data-slot='context-menu-content']")).toBeVisible()
+				await page.keyboard.press("Escape")
+			} finally {
+				// The cleanup finds the app's controls by their English names.
+				await pickLanguage(null)
+			}
 		})
 	})
 })

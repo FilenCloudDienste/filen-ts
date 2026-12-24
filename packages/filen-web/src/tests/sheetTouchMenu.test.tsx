@@ -25,6 +25,13 @@ vi.mock("sonner", () => ({
 	}
 }))
 
+// jsdom has no scrollIntoView.
+const scrolledTo = vi.fn<(element: Element) => void>()
+
+Element.prototype.scrollIntoView = function (this: Element) {
+	scrolledTo(this)
+}
+
 describe("where the touch menu goes", () => {
 	it("goes above the selection, below it when there is no room, and stays inside the grid", () => {
 		const menu = { width: 300, height: 44 }
@@ -174,6 +181,26 @@ describe("the touch menu", () => {
 		expect(stops()).toEqual([0])
 	})
 
+	it("keeps the part that scrolls from being a Tab stop of its own", async () => {
+		const { ask } = await mount(true)
+
+		ask(true)
+
+		const scroller = screen.getByRole("button", { name: preview.previewSheetTouchCut }).parentElement
+
+		expect(scroller).not.toBe(screen.getByRole("toolbar", { name: "Selection actions" }))
+		expect(scroller?.getAttribute("tabindex")).toBe("-1")
+	})
+
+	it("scrolls the button the arrows reach into view, as focus alone leaves one cut off at the row's edge", async () => {
+		const { ask } = await mount(true)
+
+		ask(true)
+		fireEvent.keyDown(screen.getByRole("toolbar", { name: "Selection actions" }), { key: "ArrowRight" })
+
+		expect(scrolledTo).toHaveBeenLastCalledWith(screen.getByRole("button", { name: preview.previewSheetTouchCopy }))
+	})
+
 	it("copies and pastes through the clipboard's API, says when the browser blocks it, and selects the whole sheet", async () => {
 		const { model, clipboard, ask } = await mount(true)
 
@@ -229,6 +256,28 @@ describe("the touch menu", () => {
 		wrapper.dispatchEvent(clicked)
 
 		expect(clicked.defaultPrevented).toBe(false)
+	})
+
+	it("leaves the menu a key opens to the grid after a tap, and still keeps the next long press from it", async () => {
+		await mount(true)
+
+		const wrapper = screen.getByTestId("wrapper")
+		const contextMenu = (): MouseEvent => {
+			const event = new MouseEvent("contextmenu", { bubbles: true, cancelable: true })
+
+			wrapper.dispatchEvent(event)
+
+			return event
+		}
+
+		fireEvent.pointerDown(wrapper, { pointerType: "touch" })
+		fireEvent.keyDown(wrapper, { key: "F10", shiftKey: true })
+
+		expect(contextMenu().defaultPrevented).toBe(false)
+
+		fireEvent.pointerDown(wrapper, { pointerType: "touch" })
+
+		expect(contextMenu().defaultPrevented).toBe(true)
 	})
 
 	it("opens the grid's full menu from ⋯ at the active cell, with finger-sized items until it closes", async () => {
