@@ -10,7 +10,8 @@ export interface SelectionPaneState {
 	readonly open: boolean
 	// The outline of the slide last asked about; undefined while the first answer for a slide is on its way.
 	readonly outline: SlideOutline | undefined
-	readonly failed: boolean
+	// The slide whose outline could not be read.
+	readonly failed: SlideRef | undefined
 	// Groups collapsed in the list (expanded is the default, as PowerPoint opens it).
 	readonly collapsed: ReadonlySet<number>
 	// Bumps when the pane should take focus (Alt+F10).
@@ -65,9 +66,11 @@ export function stableOutline(previous: readonly OutlineShape[] | undefined, nex
 const NO_COLLAPSED: ReadonlySet<number> = new Set()
 
 export function createSelectionPane(): SelectionPaneStore {
-	let state: SelectionPaneState = { open: false, outline: undefined, failed: false, collapsed: NO_COLLAPSED, focus: 0 }
+	let state: SelectionPaneState = { open: false, outline: undefined, failed: undefined, collapsed: NO_COLLAPSED, focus: 0 }
 	let token = 0
 	let asked: { readonly session: object; readonly slide: SlideRef; readonly revision: number } | undefined
+	// The slide last asked about, kept over a close: the collapsed groups are its.
+	let last: { readonly session: object; readonly slide: SlideRef } | undefined
 	const listeners = new Set<() => void>()
 	const set = (next: Partial<SelectionPaneState>): void => {
 		state = { ...state, ...next }
@@ -83,7 +86,7 @@ export function createSelectionPane(): SelectionPaneStore {
 			token++
 		}
 
-		set({ open, ...(open ? {} : { outline: undefined, failed: false }), ...(open && focus ? { focus: state.focus + 1 } : {}) })
+		set({ open, ...(open ? {} : { outline: undefined, failed: undefined }), ...(open && focus ? { focus: state.focus + 1 } : {}) })
 	}
 
 	return {
@@ -103,14 +106,16 @@ export function createSelectionPane(): SelectionPaneStore {
 			if (!state.open) return
 			if (asked?.session === session && asked.slide === slide && asked.revision === revision) return
 
-			const other = state.outline?.slide !== slide || asked?.session !== session
+			const other = last?.session !== session || last.slide !== slide
 
 			asked = { session, slide, revision }
+			last = asked
 
 			const mine = ++token
 
 			// Another slide: its list is not the last one's (a new revision of the same slide keeps it until the answer).
-			if (other && state.outline !== undefined) set({ outline: undefined, failed: false, collapsed: NO_COLLAPSED })
+			if (other && (state.outline !== undefined || state.failed !== undefined || state.collapsed.size > 0))
+				set({ outline: undefined, failed: undefined, collapsed: NO_COLLAPSED })
 
 			void session.outline(slide).then(
 				outline => {
@@ -118,10 +123,10 @@ export function createSelectionPane(): SelectionPaneStore {
 
 					const shapes = stableOutline(state.outline?.slide === slide ? state.outline.shapes : undefined, outline.shapes)
 
-					set({ outline: shapes === outline.shapes ? outline : { ...outline, shapes }, failed: false })
+					set({ outline: shapes === outline.shapes ? outline : { ...outline, shapes }, failed: undefined })
 				},
 				() => {
-					if (mine === token) set({ outline: undefined, failed: true })
+					if (mine === token) set({ outline: undefined, failed: slide })
 				}
 			)
 		},
@@ -131,7 +136,7 @@ export function createSelectionPane(): SelectionPaneStore {
 	}
 }
 
-const CLOSED: SelectionPaneState = { open: false, outline: undefined, failed: false, collapsed: NO_COLLAPSED, focus: 0 }
+const CLOSED: SelectionPaneState = { open: false, outline: undefined, failed: undefined, collapsed: NO_COLLAPSED, focus: 0 }
 const NO_STORE = {
 	subscribe: () => () => undefined,
 	getSnapshot: () => CLOSED

@@ -22,7 +22,7 @@ import {
 import { createShapeSelection, useShapeSelection, type ObjectKeyBindings, type ShapeSelectionState } from "@filen/office/react/presentation"
 import { chordText } from "@/lib/keymap/keyText"
 import { isMacPlatform } from "@/lib/keymap/kbd.logic"
-import { matchesCombo, parseCombo } from "@filen/shared/keymap"
+import { isImeKeydown, matchesCombo, parseCombo } from "@filen/shared/keymap"
 import { usePresentationObjectBindings } from "@/features/presentation/lib/keymap/objects"
 import { Button } from "@/components/ui/button"
 import { TooltipIconButton } from "@/components/ui/tooltipIconButton"
@@ -541,7 +541,7 @@ export function SelectionPane({
 					role="status"
 					className="p-3 text-sm text-muted-foreground"
 				>
-					{t(pane.failed ? "previewPptxSelectionFailed" : "previewPptxSelectionLoading")}
+					{t(slide !== undefined && pane.failed === slide ? "previewPptxSelectionFailed" : "previewPptxSelectionLoading")}
 				</p>
 			) : rows.length === 0 ? (
 				<p className="p-3 text-sm text-muted-foreground">{t("previewPptxSelectionEmpty")}</p>
@@ -732,7 +732,8 @@ export function SelectionPaneButton() {
 	)
 }
 
-// The rename box in place of a row's name: Enter or leaving it renames, Escape keeps the name.
+// The rename box in place of a row's name: Enter or leaving it renames, Escape keeps the name. Enter and Escape give
+// focus back to the row.
 function RenameField({ label, initial, onDone }: { label: string; initial: string; onDone: (value: string | undefined) => void }) {
 	const done = useRef(false)
 	const finish = (value: string | undefined): void => {
@@ -740,6 +741,11 @@ function RenameField({ label, initial, onDone }: { label: string; initial: strin
 
 		done.current = true
 		onDone(value)
+	}
+	// The row is focused while the box still holds focus: once the box is gone, focus is outside the list.
+	const finishToRow = (field: HTMLInputElement, value: string | undefined): void => {
+		finish(value)
+		rowElement(field)?.focus()
 	}
 
 	return (
@@ -760,12 +766,15 @@ function RenameField({ label, initial, onDone }: { label: string; initial: strin
 			onKeyDown={event => {
 				event.stopPropagation()
 
+				// Keys an input method is composing with are its own (Enter confirms the composition, Escape cancels it).
+				if (isImeKeydown(event.nativeEvent)) return
+
 				if (event.key === "Enter") {
 					event.preventDefault()
-					finish(event.currentTarget.value)
+					finishToRow(event.currentTarget, event.currentTarget.value)
 				} else if (event.key === "Escape") {
 					event.preventDefault()
-					finish(undefined)
+					finishToRow(event.currentTarget, undefined)
 				}
 			}}
 			onBlur={event => {

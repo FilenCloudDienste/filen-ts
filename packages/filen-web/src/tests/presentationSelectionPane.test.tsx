@@ -54,8 +54,17 @@ const SHAPES: readonly OutlineShape[] = [
 	{ id: 9, name: "", hidden: false, role: "picture" }
 ]
 
-function renderOf(revision: number): SlideRender {
-	return { ref, index: 0, revision, hidden: false, background: {}, layers: [], notesText: "", animated: false } as unknown as SlideRender
+function renderOf(revision: number, slide = ref): SlideRender {
+	return {
+		ref: slide,
+		index: 0,
+		revision,
+		hidden: false,
+		background: {},
+		layers: [],
+		notesText: "",
+		animated: false
+	} as unknown as SlideRender
 }
 
 let ops: DeckOp[]
@@ -66,7 +75,8 @@ interface Mounted {
 	readonly store: SelectionPaneStore
 	readonly selection: ShapeSelection
 	readonly left: { count: number }
-	rerender(revision: number): void
+	// Without a revision, the slide is not drawn yet.
+	rerender(revision: number | undefined, slide?: typeof ref): void
 	// The editor takes the pane away (a slide show) and draws it again.
 	remount(): void
 }
@@ -81,9 +91,9 @@ function mount(editable = true): Mounted {
 	store.setOpen(true)
 	ops = []
 
-	const editorAt = (revision: number): PresentationRibbonEditor => ({
+	const editorAt = (revision: number | undefined, slide?: typeof ref): PresentationRibbonEditor => ({
 		info: INFO,
-		render: renderOf(revision),
+		render: revision === undefined ? undefined : renderOf(revision, slide),
 		selection,
 		session,
 		command: (op: DeckOp): Promise<CommandResult> => {
@@ -92,9 +102,9 @@ function mount(editable = true): Mounted {
 			return Promise.resolve({ ok: true, revision: ops.length + 1, dirty: true })
 		}
 	})
-	const pane = (revision: number) => (
+	const pane = (revision: number | undefined, slide?: typeof ref) => (
 		<SelectionPane
-			editor={editorAt(revision)}
+			editor={editorAt(revision, slide)}
 			store={store}
 			editable={editable}
 			phone={false}
@@ -113,8 +123,8 @@ function mount(editable = true): Mounted {
 			view.unmount()
 			view = render(pane(1))
 		},
-		rerender: revision => {
-			view.rerender(pane(revision))
+		rerender: (revision, slide) => {
+			view.rerender(pane(revision, slide))
 		}
 	}
 }
@@ -267,6 +277,66 @@ describe("the Selection Pane", () => {
 		fireEvent.keyDown(other, { key: "Escape" })
 		expect(screen.queryByRole("textbox")).toBeNull()
 		expect(ops).toHaveLength(1)
+	})
+
+	it("Enter and Escape in the rename box give focus back to the row; leaving it for another control does not", async () => {
+		mount()
+
+		const rename = (name: string): HTMLElement => {
+			row(name).focus()
+			fireEvent.keyDown(row(name), { key: "F2" })
+
+			return screen.getByRole("textbox", { name: `Name of ${name}` })
+		}
+
+		await screen.findByRole("tree")
+
+		const field = rename("Box A")
+
+		fireEvent.change(field, { target: { value: "Logo" } })
+		fireEvent.keyDown(field, { key: "Enter" })
+		expect(screen.queryByRole("textbox")).toBeNull()
+		expect(document.activeElement).toBe(row("Box A"))
+		expect(ops).toHaveLength(1)
+
+		fireEvent.keyDown(rename("Title 1"), { key: "Escape" })
+		expect(document.activeElement).toBe(row("Title 1"))
+		expect(ops).toHaveLength(1)
+
+		const showAll = screen.getByRole("button", { name: "Show All" })
+
+		fireEvent.change(rename("Box A"), { target: { value: "Mark" } })
+		act(() => {
+			showAll.focus()
+		})
+		expect(screen.queryByRole("textbox")).toBeNull()
+		expect(document.activeElement).toBe(showAll)
+		expect(ops).toHaveLength(2)
+	})
+
+	it("leaves the keys an input method is composing with to it", async () => {
+		mount()
+
+		fireEvent.doubleClick(await screen.findByRole("treeitem", { name: "Box A" }))
+
+		const field = screen.getByRole("textbox", { name: "Name of Box A" })
+
+		fireEvent.change(field, { target: { value: "部分" } })
+
+		// The last is Safari's Enter: it confirms the composition after its end.
+		for (const init of [
+			{ key: "Enter", isComposing: true },
+			{ key: "Escape", isComposing: true },
+			{ key: "Enter", keyCode: 229 }
+		]) {
+			// Not cancelled: the input method gets the key.
+			expect(fireEvent.keyDown(field, init)).toBe(true)
+			expect(screen.queryByRole("textbox")).toBe(field)
+		}
+
+		expect(ops).toEqual([])
+		fireEvent.keyDown(field, { key: "Enter" })
+		expect(ops).toEqual([{ family: "shape", kind: "setName", target: { slide: ref, id: 3 }, name: "部分" }])
 	})
 
 	it("PowerPoint's keys: arrows move, Left and Right collapse and expand, Space selects, Ctrl+Shift+S, F and B act", async () => {
@@ -509,6 +579,41 @@ describe("the Selection Pane's state", () => {
 		})
 		store.setOpen(false)
 		expect(store.getSnapshot().outline).toBeUndefined()
+	})
+
+	it("keeps the collapsed groups of a slide over a close, and drops them for another slide", () => {
+		const store = createSelectionPane()
+		const session = { outline } as unknown as PresentationSessionApi
+		const reopen = (slide: typeof ref): void => {
+			store.setOpen(false)
+			store.setOpen(true)
+			store.request(session, slide, 1)
+		}
+
+		store.setOpen(true)
+		store.request(session, ref, 1)
+		store.setCollapsed(new Set([6]))
+		reopen(ref)
+		expect([...store.getSnapshot().collapsed]).toEqual([6])
+		reopen(slideRef(257))
+		expect([...store.getSnapshot().collapsed]).toEqual([])
+	})
+
+	it("says a slide could not be read for that slide only", async () => {
+		const m = mount()
+
+		await screen.findByRole("tree")
+		outline.mockRejectedValueOnce(new Error("unreadable"))
+		m.rerender(2)
+		expect(await screen.findByText("The objects on this slide could not be listed.")).toBeDefined()
+
+		// The next slide while it is not drawn yet, then while its list is read.
+		m.rerender(undefined)
+		expect(screen.getByRole("status").textContent).toBe("Loading objects…")
+		outline.mockReturnValueOnce(new Promise(() => undefined))
+		m.rerender(1, slideRef(257))
+		expect(screen.getByRole("status").textContent).toBe("Loading objects…")
+		expect(m.store.getSnapshot().failed).toBeUndefined()
 	})
 
 	it("Alt+F10 is the Selection Pane's key", () => {

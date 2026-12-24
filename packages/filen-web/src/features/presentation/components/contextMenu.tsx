@@ -144,7 +144,7 @@ function ClipboardItems({ at, cuts, separated = true }: { at: ClipboardScope; cu
 			</ContextMenuItem>
 			<ContextMenuItem
 				onClick={() => {
-					clipboard.paste(at)
+					clipboard.paste()
 				}}
 			>
 				<ClipboardPasteIcon />
@@ -809,7 +809,7 @@ export function SlideCanvasContextMenu({
 									} else if (read.items.length === 0) {
 										toast(t("assistantShapeTransformNothing"))
 									} else {
-										setShapeTransform({ request: { items: read.items, skipped: read.skipped, ...pick }, at })
+										setShapeTransform({ request: { targets, items: read.items, skipped: read.skipped, ...pick }, at })
 									}
 								})
 						}}
@@ -823,6 +823,9 @@ export function SlideCanvasContextMenu({
 					command={op => ribbon.command(op)}
 					flush={() => ribbon.text?.flush() ?? Promise.resolve()}
 					anchor={() => shapeTransform.at}
+					onReread={request => {
+						setShapeTransform({ ...shapeTransform, request })
+					}}
 					onClose={() => {
 						setShapeTransform(null)
 					}}

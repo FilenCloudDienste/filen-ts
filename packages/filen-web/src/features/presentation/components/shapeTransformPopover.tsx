@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { SparklesIcon, TriangleAlertIcon } from "lucide-react"
+import { toast } from "sonner"
 import { cn } from "@filen/shared"
 import type { TransformKind, TransformLanguage } from "@filen/shared/assistant"
 import type { CommandResult } from "@filen/office/dom/presentation"
@@ -19,6 +20,7 @@ import { diffSegments } from "@/features/assistant/transform/transform.logic"
 import { TRANSFORM_KIND_LABELS, useTransformLanguageName } from "@/features/assistant/transform/transformMenuParts"
 import { ModelNotReady } from "@/features/assistant/transform/transformPopover"
 import {
+	readShapeTexts,
 	shapeTransformOp,
 	type ShapeTransformItem,
 	type ShapeTransformSkip,
@@ -28,9 +30,12 @@ import {
 // The selection transform on whole text bodies: one popover with a row per box (its text, then the result as it is
 // written, one box after another), the boxes left out listed, a Changes toggle, then Accept all (one batch: one undo
 // takes every box back), Try again or Discard. Accept all is off while any box's result would bring in a link or
-// address its text did not hold, was cut short or failed, and is refused once any box changed since.
+// address its text did not hold, was cut short or failed, and is refused once any box changed since; Try again then
+// reads every box again.
 
 export interface ShapeTransformRequest {
+	// The boxes asked for, in the slide's order: `items` and `skipped` are what reading them gave.
+	readonly targets: readonly ShapeTransformTarget[]
 	readonly items: readonly ShapeTransformItem[]
 	readonly skipped: readonly ShapeTransformSkip[]
 	readonly kind: TransformKind
@@ -69,6 +74,7 @@ export function ShapeTransformPopover({
 	command,
 	flush,
 	anchor,
+	onReread,
 	onClose
 }: {
 	request: ShapeTransformRequest
@@ -77,6 +83,8 @@ export function ShapeTransformPopover({
 	// Sends the open body's pending text (the deck's text editing).
 	flush: () => Promise<void>
 	anchor: () => DOMRect
+	// The request with its boxes read again (they changed since): shown in place of `request`.
+	onReread: (request: ShapeTransformRequest) => void
 	onClose: () => void
 }) {
 	const { t } = useTranslation("assistant")
@@ -86,12 +94,26 @@ export function ShapeTransformPopover({
 	const modelState = useAssistantStore(state => state.modelState)
 	const startable = modelAcceptsMessages(modelState)
 	const [attempt, setAttempt] = useState(0)
-	const [run, setRun] = useState<{ readonly attempt: number; readonly rows: readonly Row[] }>({ attempt: 0, rows: [] })
+	const [run, setRun] = useState<{
+		readonly attempt: number
+		readonly items: readonly ShapeTransformItem[]
+		readonly rows: readonly Row[]
+	}>({ attempt, items, rows: [] })
 	const [showChanges, setShowChanges] = useState(false)
 	const [blocked, setBlocked] = useState<"changed" | "refused" | null>(null)
 	const [applying, setApplying] = useState(false)
+	const [reading, setReading] = useState(false)
+	const mounted = useRef(false)
 	const acceptRef = useRef<HTMLButtonElement | null>(null)
-	const rows = run.attempt === attempt ? run.rows : []
+	const rows = run.attempt === attempt && run.items === items ? run.rows : []
+
+	useEffect(() => {
+		mounted.current = true
+
+		return () => {
+			mounted.current = false
+		}
+	}, [])
 
 	// One body after another (the worker runs one generation at a time), each streamed into its row.
 	useEffect(() => {
@@ -102,11 +124,11 @@ export function ShapeTransformPopover({
 		const controller = new AbortController()
 		const update = (index: number, row: Row) => {
 			setRun(previous => {
-				const next = previous.attempt === attempt ? [...previous.rows] : []
+				const next = previous.attempt === attempt && previous.items === items ? [...previous.rows] : []
 
 				next[index] = row
 
-				return { attempt, rows: next }
+				return { attempt, items, rows: next }
 			})
 		}
 
@@ -201,6 +223,38 @@ export function ShapeTransformPopover({
 		} else {
 			setBlocked("refused")
 		}
+	}
+
+	async function tryAgain(): Promise<void> {
+		setShowChanges(false)
+
+		if (blocked !== "changed") {
+			setBlocked(null)
+			setAttempt(previous => previous + 1)
+
+			return
+		}
+
+		// The texts held are not the slide's any more: a result for them could not be applied.
+		setReading(true)
+		await flush()
+
+		const read = await readShapeTexts(session, request.targets, kind)
+
+		if (!mounted.current) {
+			return
+		}
+
+		if (!read.ok || read.items.length === 0) {
+			toast(t("assistantShapeTransformNothing"))
+			onClose()
+
+			return
+		}
+
+		setReading(false)
+		setBlocked(null)
+		onReread({ ...request, items: read.items, skipped: read.skipped })
 	}
 
 	return (
@@ -326,12 +380,8 @@ export function ShapeTransformPopover({
 						<Button
 							size="sm"
 							variant="outline"
-							disabled={writing || applying}
-							onClick={() => {
-								setShowChanges(false)
-								setBlocked(null)
-								setAttempt(previous => previous + 1)
-							}}
+							disabled={writing || applying || reading}
+							onClick={() => void tryAgain()}
 						>
 							{t("assistantTransformTryAgain")}
 						</Button>
