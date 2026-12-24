@@ -1,3 +1,4 @@
+import { onlineManager } from "@tanstack/react-query"
 import {
 	joinNotes,
 	listRest,
@@ -8,13 +9,25 @@ import {
 	unknownSizesNote
 } from "@filen/shared/assistant"
 import { storageSummary } from "@filen/shared"
+import { queryClient } from "@/queries/client"
 import { queryNow } from "@/queries/queryNow"
 import { ACCOUNT_QUERY_KEY, ACCOUNT_STALE_TIME, fetchAccount } from "@/queries/account"
 import { previewType } from "@/features/drive/lib/preview.logic"
-import { mergePhotosListings, photosListingQueryOptions } from "@/features/photos/queries/photos"
+import {
+	mergePhotosListings,
+	photosListingQueryKey,
+	photosListingQueryOptions,
+	photosListingReadThisSession,
+	unreadPhotosRootCount,
+	type PhotosListing,
+	type PhotosRootFailure
+} from "@/features/photos/queries/photos"
 import { photosLibraryRoots } from "@/features/photos/lib/library"
+import { shouldResetRootOnError } from "@/features/photos/lib/root"
+import { asErrorDTO } from "@/lib/sdk/errors"
 import { resolveOutermostRoots } from "@/lib/directoryRoots"
 import { captureTimestamp } from "@/features/photos/lib/captureSort"
+import { isPhotoItem } from "@/features/photos/lib/predicate"
 import {
 	cachedDriveRows,
 	driveKind,
@@ -22,6 +35,7 @@ import {
 	optionalString,
 	readUnsyncedListing,
 	showDrive,
+	UNSYNCED_LISTING_REUSE_MS,
 	type ToolAdapter
 } from "@/features/assistant/tools/entities"
 import { AssistantToolError, isoDate, throwIfStopped } from "@/features/assistant/tools/format"
@@ -100,8 +114,18 @@ export const recentItemsTool: ToolAdapter = async (input, scope) => {
 	}
 }
 
-// The Photos timeline's own listing, by the date it shows (captureTimestamp). A listing the grid already holds
-// is reused unless an event marked it stale; otherwise this is the walk opening Photos would run.
+const HELD_PHOTOS_NOTE = "Photos could not be read again just now: recent changes may be missing from this list."
+
+function unreadRootsNote(unread: number): { note?: string } {
+	return unread === 0
+		? {}
+		: {
+				note: `${String(unread)} of the user's Photos directories could not be read; photos in ${unread === 1 ? "it" : "them"} are not listed here.`
+			}
+}
+
+// The Photos timeline's own listing, by the date it shows (captureTimestamp). One read this session is reused
+// unless an event marked it stale; otherwise this is the walk opening Photos would run.
 export const listPhotosTool: ToolAdapter = async (input, scope) => {
 	const selection = dateSelection(input, ["taken"], scope.calendar)
 	const kind = optionalString(input, "kind") ?? "any"
@@ -112,15 +136,53 @@ export const listPhotosTool: ToolAdapter = async (input, scope) => {
 		throw new AssistantToolError("Photos has no directory set up yet; the user chooses one on the Photos screen")
 	}
 
-	// The roots the grid lists, each listing walked only when the grid doesn't hold it already.
+	// The roots the grid lists. A listing restored from disk missed what changed while the app was closed, so it is
+	// walked once; one whose walk the socket didn't cover is reused only for a turn's retries and follow-ups.
 	const listed = await resolveOutermostRoots(roots)
-	const { photos } = mergePhotosListings(
-		await Promise.all(listed.map(root => queryNow({ ...photosListingQueryOptions(root), staleTime: Infinity })))
+	const reads = await Promise.allSettled(
+		listed.map(root =>
+			queryNow({
+				...photosListingQueryOptions(root),
+				staleTime: () => (photosListingReadThisSession(root) ? Infinity : UNSYNCED_LISTING_REUSE_MS)
+			})
+		)
 	)
 
 	throwIfStopped(scope)
 
-	const ofKind = photos.filter(photo => kind === "any" || (previewType(photo) === "video") === (kind === "video"))
+	const listings: PhotosListing[] = []
+	const failures: PhotosRootFailure[] = []
+
+	for (const [index, read] of reads.entries()) {
+		if (read.status === "fulfilled") {
+			listings.push(read.value)
+		} else {
+			const rootUuid = listed[index] ?? ""
+			// As the grid: photos listed earlier still show, unless their directory is gone.
+			const held = shouldResetRootOnError(asErrorDTO(read.reason), onlineManager.isOnline())
+				? undefined
+				: queryClient.getQueryData<PhotosListing>(photosListingQueryKey(rootUuid))
+
+			if (held !== undefined) {
+				listings.push(held)
+			}
+
+			failures.push({ rootUuid, error: read.reason, held: held !== undefined })
+		}
+	}
+
+	const [firstFailure] = failures
+
+	// Likewise one directory that fails, or is gone, does not hide the others' photos.
+	if (listings.length === 0 && firstFailure !== undefined) {
+		throw firstFailure.error
+	}
+
+	const { photos } = mergePhotosListings(listings)
+	const unread = unreadPhotosRootCount(failures, onlineManager.isOnline())
+
+	// The listing also holds files only a content verdict could make a photo, or hide; the grid leaves those out too.
+	const ofKind = photos.filter(photo => isPhotoItem(photo) && (kind === "any" || (previewType(photo) === "video") === (kind === "video")))
 	const kept = ofKind.filter(photo => selects(selection, captureTimestamp(photo)))
 	// The listing is newest first.
 	const ordered = oldestFirst ? kept.toReversed() : kept
@@ -134,7 +196,11 @@ export const listPhotosTool: ToolAdapter = async (input, scope) => {
 			})),
 			...listRest(ordered.length, PHOTOS_ITEMS),
 			...datesField(selection),
-			...emptyDatesNote(selection, kept.length, ofKind.length)
+			...joinNotes(
+				emptyDatesNote(selection, kept.length, ofKind.length),
+				unreadRootsNote(unread),
+				failures.some(failure => failure.held) ? { note: HELD_PHOTOS_NOTE } : {}
+			)
 		}
 	}
 }

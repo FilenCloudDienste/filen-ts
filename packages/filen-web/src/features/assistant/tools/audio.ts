@@ -1,15 +1,23 @@
 import { toast } from "sonner"
-import type { Playlist } from "@filen/shared"
+import { driveItemName, filterHiddenItems, isHiddenName, type Playlist } from "@filen/shared"
 import { listRest, MAX_ARRAY_ITEMS } from "@filen/shared/assistant"
 import { errorLabel } from "@/lib/i18n/errorLabel"
 import { playlistsQueryRead } from "@/features/audio/queries/playlists"
 import { playlistFileTrack } from "@/features/audio/lib/playlists"
 import { playPlaylistFrom } from "@/features/audio/lib/playlistPlayback"
 import { audioEngine } from "@/features/audio/lib/audioEngine"
-import { deriveAudioHandoff, isAudioItem } from "@/features/audio/lib/handoff"
+import { deriveAudioHandoff, isAudioItem, isPlaylistSong } from "@/features/audio/lib/handoff"
 import { useAudioStore } from "@/features/audio/store/useAudioStore"
 import { cachedListing } from "@/features/drive/queries/drive"
 import { isDirectoryItem, type DriveItem } from "@/features/drive/lib/item"
+import {
+	DEFAULT_HIDE_HIDDEN_ITEMS,
+	DEFAULT_SORT_PREFERENCES,
+	getHideHiddenItems,
+	getSortPreferences,
+	resolveEffectiveSort
+} from "@/features/drive/lib/preferences"
+import { sortDriveItems } from "@/features/drive/lib/sort"
 import { sortListing } from "@/features/assistant/tools/drive"
 import { assistantRouter, navigateChecked } from "@/features/assistant/tools/navigation"
 import {
@@ -78,27 +86,46 @@ export const openPlaylistTool: ToolAdapter = async (input, scope) => {
 	}
 }
 
-// Opening an audio file in a listing queues its audio siblings in listing order; the assistant does the
-// same with the file's directory listing when the drive has it, else the file alone.
-function driveQueue(item: DriveItem): ReturnType<typeof deriveAudioHandoff> {
+// Whether the drive leaves dot-prefixed names out of its listings; its default when the setting cannot be read.
+function driveHidesHiddenItems(): Promise<boolean> {
+	return getHideHiddenItems().catch(() => DEFAULT_HIDE_HIDDEN_ITEMS)
+}
+
+// Opening an audio file in a listing queues the audio siblings the drive shows, in its order; the assistant does
+// the same with the file's directory listing when the drive has it, else the file alone.
+async function driveQueue(item: DriveItem): Promise<ReturnType<typeof deriveAudioHandoff>> {
 	const parent = item.data.parent === rootDirUuid() ? null : item.data.parent
 	const siblings = cachedListing("drive", parent)
-	const listing = siblings?.some(sibling => sibling.data.uuid === item.data.uuid) === true ? siblings : [item]
 
-	return deriveAudioHandoff(listing, item.data.uuid, false)
+	if (siblings?.some(sibling => sibling.data.uuid === item.data.uuid) !== true) {
+		return deriveAudioHandoff([item], item.data.uuid, false)
+	}
+
+	// A cached listing holds the rows as they were read; the screen sorts them, by the default when this read fails.
+	const [preferences, hide] = await Promise.all([getSortPreferences().catch(() => DEFAULT_SORT_PREFERENCES), driveHidesHiddenItems()])
+	const sort = resolveEffectiveSort(preferences, { variant: "drive", uuid: parent })
+	// The file asked for plays even when it is hidden itself.
+	const queued = hide
+		? siblings.filter(sibling => sibling.data.uuid === item.data.uuid || !isHiddenName(driveItemName(sibling)))
+		: siblings
+
+	return deriveAudioHandoff(sortDriveItems(queued, sort), item.data.uuid, false)
 }
 
 // A directory's audio files in name order, from its own listing (the drive screen's query, cached when the
-// user browsed it): the queue a click on its first track would build.
+// user browsed it): the queue a click on its first track would build. Hidden files play only when there is nothing
+// else, and count as shown in someone else's share, as on its screen.
 async function directoryQueue(item: DriveItem, shared: readonly string[] | undefined): Promise<ReturnType<typeof deriveAudioHandoff>> {
-	const listing =
-		shareDirection(item) === "in"
-			? await readSharedInListing(item.data.uuid, shared ?? [item.data.uuid])
-			: await readDriveListing(item.data.uuid)
-	const ordered = sortListing(listing, "name", "modified")
-	const first = ordered.find(entry => isAudioItem(entry) && !entry.data.undecryptable)
+	const sharedIn = shareDirection(item) === "in"
+	const listing = sharedIn
+		? await readSharedInListing(item.data.uuid, shared ?? [item.data.uuid])
+		: await readDriveListing(item.data.uuid)
+	const audio = sortListing(listing, "name", "modified").filter(isPlaylistSong)
+	const shown = filterHiddenItems({ items: audio, hide: !sharedIn && (await driveHidesHiddenItems()) })
+	const queued = shown.length > 0 ? shown : audio
+	const first = queued[0]
 
-	return first === undefined ? null : deriveAudioHandoff(ordered, first.data.uuid, false)
+	return first === undefined ? null : deriveAudioHandoff(queued, first.data.uuid, false)
 }
 
 // The playlist screen's Play: the toast on failure is the one startPlaylist shows.
@@ -167,7 +194,7 @@ export const playTool: ToolAdapter = async (input, scope) => {
 				}
 			}
 
-			const handoff = isAudioItem(item) ? driveQueue(item) : null
+			const handoff = isAudioItem(item) ? await driveQueue(item) : null
 
 			if (handoff === null) {
 				throw new AssistantToolError(`"${driveName(item)}" is not an audio file`, { invalid: true })

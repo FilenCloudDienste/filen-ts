@@ -1,5 +1,5 @@
 import { useEffect, useSyncExternalStore } from "react"
-import { useQueries, type FetchStatus } from "@tanstack/react-query"
+import { useQueries, type FetchStatus, type Query, type SetDataOptions } from "@tanstack/react-query"
 import { sdkApi } from "@/lib/sdk/client"
 import { currentSocketEpoch, socketLiveSince } from "@/lib/sdk/socketSession"
 import { queryClient } from "@/queries/client"
@@ -47,6 +47,17 @@ export interface PhotosListing {
 // original read time, the socket can't replay what changed while the app was closed, and a walk it
 // wasn't up for may predate an event it never delivered.
 const readThisSession = new Set<string>()
+
+// Whether events alone keep the root's listing current: they mark it stale, so it needs no re-read by age.
+export function photosListingReadThisSession(rootUuid: string): boolean {
+	return readThisSession.has(rootUuid)
+}
+
+// A patch is not a walk: a listing events don't keep current keeps its read time, or it would look freshly read
+// while still missing what changed before the patch.
+function patchDataOptions<T>(rootUuid: unknown, query: Query<T>): SetDataOptions | undefined {
+	return typeof rootUuid === "string" && readThisSession.has(rootUuid) ? undefined : { updatedAt: query.state.dataUpdatedAt }
+}
 
 // Favorite flips that land while a walk runs, one map per walk. The walk may have read a flag before its
 // flip, so it applies them to what it returns. The echo carries the whole change, the new flag, so unlike
@@ -404,7 +415,11 @@ export function photosListingQueryUpdate(rootUuid: string, updater: (prev: Photo
 	const refreshPending = walking || query.state.isInvalidated
 
 	cancelInFlightIfCached(query)
-	queryClient.setQueryData<PhotosListing>(queryKey, prev => (prev === undefined ? prev : { ...prev, photos: updater(prev.photos) }))
+	queryClient.setQueryData<PhotosListing>(
+		queryKey,
+		prev => (prev === undefined ? prev : { ...prev, photos: updater(prev.photos) }),
+		patchDataOptions(rootUuid, query)
+	)
 
 	// A queued rewalk already walks again once the cancelled one settles.
 	if (walking && query.isActive() && !isReadAgainQueued(query)) {
@@ -444,7 +459,7 @@ export function patchPhotosFavorite(item: DriveItem): void {
 		}
 
 		// No cancel: the walk under way returns the flip too.
-		setQueryDataKeepInvalidated(query, { ...listing, photos: next })
+		setQueryDataKeepInvalidated(query, { ...listing, photos: next }, patchDataOptions(query.queryKey[2], query))
 	}
 }
 

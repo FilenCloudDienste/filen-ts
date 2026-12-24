@@ -53,7 +53,8 @@ function itemHandle(transfer: Transfer, scope: ToolScope): { handle?: string } {
 // failed and finished ones. Nothing here pauses, resumes or stops a transfer.
 export const getTransfersTool: ToolAdapter = (_input, scope) => {
 	const { transfers, speedSamples, uploadBatches } = useTransfersStore.getState()
-	const queued = new Set([...waitingJobIds(useDriveJobsStore.getState().jobs), ...scanningRunIds(uploadBatches)])
+	const waiting = waitingJobIds(useDriveJobsStore.getState().jobs)
+	const queued = new Set([...waiting, ...scanningRunIds(uploadBatches)])
 	const grouped = groupRows([transfers], transfer => transferGroupOf(transfer, queued.has(transfer.id)))
 	const activeEnd = groupEnd(grouped, TRANSFER_GROUP.paused)
 	const active = grouped.rows.slice(0, activeEnd)
@@ -75,7 +76,11 @@ export const getTransfersTool: ToolAdapter = (_input, scope) => {
 						name: transfer.item === undefined ? transfer.name : driveName(transfer.item),
 						...itemHandle(transfer, scope),
 						kind: transfer.direction,
-						status: transfer.paused ? "paused" : transfer.waitingForSlot === true ? "waiting" : "running",
+						status: transfer.paused
+							? "paused"
+							: transfer.waitingForSlot === true || waiting.has(transfer.id)
+								? "waiting"
+								: "running",
 						...(transfer.size > 0 ? { progress: percent(transferProgress(transfer)), size: formatBytes(transfer.size) } : {}),
 						...(left === undefined ? {} : { left })
 					}

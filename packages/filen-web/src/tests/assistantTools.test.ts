@@ -15,12 +15,14 @@ import {
 	type AssistantToolFailure
 } from "@filen/shared/assistant"
 import { testUuid } from "@/tests/support/uuid"
+import { compressJob } from "@/tests/support/archiveJobFixtures"
 import { mockChat, mockChatMessage, mockChatParticipant } from "@/tests/fixtures/sdk"
 
 const sdk = vi.hoisted(() => ({
 	searchQuery: vi.fn(),
 	searchQueryCancel: vi.fn(),
 	listDirectory: vi.fn(),
+	listPhotosRecursive: vi.fn(),
 	getItemInfo: vi.fn(),
 	getItemPath: vi.fn(),
 	getDirSize: vi.fn(),
@@ -65,6 +67,16 @@ const photosRoots = vi.hoisted(() => ({ value: [] as string[] }))
 vi.mock("@/features/photos/lib/library", async importOriginal => ({
 	...(await importOriginal<typeof import("@/features/photos/lib/library")>()),
 	photosLibraryRoots: () => Promise.resolve(photosRoots.value)
+}))
+// The drive's stored sort order and hidden-items setting.
+const { getSortPreferences, getHideHiddenItems } = vi.hoisted(() => ({
+	getSortPreferences: vi.fn<() => Promise<DrivePreferences<DriveSortBy>>>(),
+	getHideHiddenItems: vi.fn<() => Promise<boolean>>()
+}))
+vi.mock("@/features/drive/lib/preferences", async importOriginal => ({
+	...(await importOriginal<typeof import("@/features/drive/lib/preferences")>()),
+	getSortPreferences,
+	getHideHiddenItems
 }))
 vi.mock("@/features/audio/lib/playlists", async importOriginal => ({
 	...(await importOriginal<typeof import("@/features/audio/lib/playlists")>()),
@@ -146,6 +158,9 @@ import { noteContentQueryKey } from "@/features/notes/queries/noteContent"
 import { chatMessagesQueryKey } from "@/features/chats/queries/chatMessages"
 import { driveListingQueryKey, driveNamesQueryKey, itemInfoQueryKey } from "@/features/drive/queries/drive"
 import { narrowItem } from "@/features/drive/lib/item"
+import { DEFAULT_SORT_PREFERENCES, getPerDirectoryKey, type DrivePreferences } from "@/features/drive/lib/preferences"
+import type { DriveSortBy } from "@/features/drive/lib/sort"
+import { recordFileKindVerdict, resetFileKindVerdicts } from "@/features/drive/lib/fileKindVerdicts"
 import { playPlaylistFrom } from "@/features/audio/lib/playlistPlayback"
 import { clearPreviewCache, loadPreviewBytes } from "@/features/preview/lib/previewCache"
 import { useDriveStore } from "@/features/drive/store/useDriveStore"
@@ -158,9 +173,12 @@ import { CHATS_QUERY_KEY } from "@/features/chats/queries/chats"
 import { createAssistantToolExecutor } from "@/features/assistant/tools/executor"
 import { DIRECTORY_SIZE_READS, SEARCH_CAP_MS } from "@/features/assistant/tools/drive"
 import { userCalendar } from "@/features/assistant/tools/dates"
-import { photosListingQueryOptions } from "@/features/photos/queries/photos"
+import { patchPhotosFavorite, photosListingQueryOptions, splicePhotoSave } from "@/features/photos/queries/photos"
+import { DIRECTORY_NOT_FOUND_PREFIX } from "@/lib/sdk/errors"
 import type { AssistantToolExecution, ToolExecutor } from "@/features/assistant/runtime/executor"
 import { useTransfersStore, type Transfer } from "@/features/transfers/store/useTransfersStore"
+import { useDriveJobsStore } from "@/features/transfers/store/useDriveJobsStore"
+import { socketAuthenticated, socketDropped } from "@/lib/sdk/socketSession"
 import { clearActiveDocument, publishActiveDocument, type DocumentReader } from "@/lib/activeDocument"
 import { DocumentTextBuilder } from "@/lib/documentText"
 
@@ -344,11 +362,14 @@ beforeEach(() => {
 		message(testUuid("m3"), self, "Hello Anna", 3n)
 	])
 	fetchPlaylistEntries.mockResolvedValue([{ status: "ok", playlist }])
+	getSortPreferences.mockResolvedValue(DEFAULT_SORT_PREFERENCES)
+	getHideHiddenItems.mockResolvedValue(false)
 	useDriveStore.setState({ selectedItems: [], pendingReveal: null })
 	useAudioStore.setState({ queue: [], currentIndex: 0, status: "idle" })
 	useChatComposerStore.setState({ entries: {} })
 	useNotesInflightStore.setState({ inflightContent: {}, editingSessions: {} })
 	useTransfersStore.setState({ transfers: [], speedSamples: [], rowSpeedSamples: {} })
+	useDriveJobsStore.setState({ jobs: {} })
 	clearPreviewCache()
 	photosRoots.value = []
 	mailboxBytes.current = new Uint8Array(0)
@@ -1505,6 +1526,87 @@ describe("audio", () => {
 		expect(audioEngine.enqueueAndPlay).toHaveBeenCalledWith([expect.objectContaining({ uuid: testUuid("song") })], 0)
 	})
 
+	it("queues a drive audio file's siblings in the order the drive shows them, not the one they were read in", async () => {
+		const album = ["03.mp3", "01.mp3", "02.mp3"].map(name =>
+			rawFile(testUuid(name), name, docs.data.uuid, "audio/mpeg", BigInt(10 * Number(name.slice(0, 2))))
+		)
+		const queued = () => {
+			const [tracks, start] = vi.mocked(audioEngine.enqueueAndPlay).mock.lastCall as unknown as [{ name: string }[], number]
+
+			return { names: tracks.map(track => track.name), start }
+		}
+
+		queryClient.setQueryData(driveListingQueryKey({ variant: "drive", uuid: docs.data.uuid }), album.map(narrowItem))
+		sdk.listDirectory.mockImplementation((target: { kind: string }) =>
+			Promise.resolve(target.kind === "root" ? { dirs: [docsRaw], files: [readmeRaw] } : { dirs: [], files: album })
+		)
+
+		const listed = json(await call("list_directory", { path: "/Docs" }))["items"] as { handle: string; name: string }[]
+		const first = listed.find(item => item.name === "01.mp3")?.handle
+
+		await call("play", { handle: first })
+
+		expect(queued()).toEqual({ names: ["01.mp3", "02.mp3", "03.mp3"], start: 0 })
+
+		getSortPreferences.mockResolvedValue({
+			mode: "perDirectory",
+			global: "nameAsc",
+			perDirectory: { [getPerDirectoryKey({ variant: "drive", uuid: docs.data.uuid })]: "sizeDesc" }
+		})
+		await call("play", { handle: first })
+
+		expect(queued()).toEqual({ names: ["03.mp3", "02.mp3", "01.mp3"], start: 2 })
+
+		// The drive shows its default order when the stored one cannot be read.
+		getSortPreferences.mockRejectedValue(new Error("storage"))
+		await call("play", { handle: first })
+
+		expect(queued()).toEqual({ names: ["01.mp3", "02.mp3", "03.mp3"], start: 0 })
+	})
+
+	it("leaves the audio files the drive hides out of the queue, but plays a hidden one it is asked for", async () => {
+		const album = ["01.mp3", "._01.mp3", "02.mp3", "._02.mp3"].map(name => rawFile(testUuid(name), name, docs.data.uuid, "audio/mpeg"))
+		const queued = () => {
+			const [tracks, start] = vi.mocked(audioEngine.enqueueAndPlay).mock.lastCall as unknown as [{ name: string }[], number]
+
+			return { names: tracks.map(track => track.name), start }
+		}
+		const serve = (files: File[]) => {
+			queryClient.setQueryData(driveListingQueryKey({ variant: "drive", uuid: docs.data.uuid }), files.map(narrowItem))
+			sdk.listDirectory.mockImplementation((target: { kind: string }) =>
+				Promise.resolve(target.kind === "root" ? { dirs: [docsRaw], files: [readmeRaw] } : { dirs: [], files })
+			)
+		}
+
+		serve(album)
+		await call("list_directory", { path: "/" })
+
+		const listed = json(await call("list_directory", { path: "/Docs" }))["items"] as { handle: string; name: string }[]
+		const handle = (name: string) => listed.find(item => item.name === name)?.handle
+
+		await call("play", { handle: handle("01.mp3") })
+
+		expect(queued().names).toHaveLength(4)
+
+		getHideHiddenItems.mockResolvedValue(true)
+		await call("play", { handle: handle("01.mp3") })
+
+		expect(queued()).toEqual({ names: ["01.mp3", "02.mp3"], start: 0 })
+
+		await call("play", { handle: "d1" })
+
+		expect(queued()).toEqual({ names: ["01.mp3", "02.mp3"], start: 0 })
+
+		await call("play", { handle: handle("._02.mp3") })
+
+		expect(queued()).toEqual({ names: ["01.mp3", "02.mp3", "._02.mp3"], start: 2 })
+
+		// A directory with nothing but hidden audio still plays when asked for.
+		serve(album.filter(file => file.uuid === testUuid("._01.mp3")))
+
+		expect(await call("play", { handle: "d1" })).toMatchObject({ ok: true, result: { playing: "._01.mp3", tracks: 1 } })
+	})
+
 	it("plays a directory's audio files in name order, and says so when it holds none", async () => {
 		await call("list_directory", { path: "/" })
 
@@ -1765,6 +1867,159 @@ describe("date filters and insights", () => {
 			photos: [],
 			note: "Nothing is dated 2025-10-08; 3 items are outside those dates."
 		})
+	})
+
+	it("lists only what the Photos grid shows of the files its listing holds", async () => {
+		const root = testUuid("photosRootKinds")
+		const held = (name: string, mime: string) => narrowItem(dated(rawFile(testUuid(name), name, root, mime, 5_000n), day(1)))
+		const names = async (args: Record<string, unknown>) =>
+			(json(await call("list_photos", args))["photos"] as { name: string }[]).map(photo => photo.name)
+
+		photosRoots.value = [root]
+		queryClient.setQueryData(photosListingQueryOptions(root).queryKey, {
+			photos: [
+				held("index.ts", "text/plain"),
+				held("camera.ts", "video/mp2t"),
+				held("voice.webm", "video/webm"),
+				held("beach.jpg", "image/jpeg")
+			],
+			folders: {}
+		})
+		recordFileKindVerdict(testUuid("camera.ts"), "transportStream", { memoryOnly: true })
+		recordFileKindVerdict(testUuid("voice.webm"), "audio", { memoryOnly: true })
+
+		try {
+			expect(await names({})).toEqual(["camera.ts", "beach.jpg"])
+			expect(await names({ kind: "image" })).toEqual(["beach.jpg"])
+			expect(await names({ kind: "video" })).toEqual(["camera.ts"])
+			expect(json(await call("list_photos", { period: "today" }))).toMatchObject({
+				photos: [],
+				note: "Nothing is dated 2025-10-08; 2 items are outside those dates."
+			})
+		} finally {
+			resetFileKindVerdicts()
+		}
+	})
+
+	describe("a Photos listing restored from disk", () => {
+		const old = rawFile(testUuid("oldShot"), "old.jpg", ROOT, "image/jpeg", 1_000n)
+		const fresh = rawFile(testUuid("freshShot"), "fresh.jpg", ROOT, "image/jpeg", 1_000n)
+		const names = async () => (json(await call("list_photos", {}))["photos"] as { name: string }[]).map(photo => photo.name)
+
+		function restore(root: string): void {
+			photosRoots.value = [root]
+			queryClient.setQueryData(
+				photosListingQueryOptions(root).queryKey,
+				{ photos: [narrowItem(old)], folders: {} },
+				{ updatedAt: Date.now() - 7 * 24 * 60 * 60 * 1000 }
+			)
+			sdk.listPhotosRecursive.mockReset()
+			sdk.listPhotosRecursive.mockResolvedValue({ dirs: [], files: [fresh] })
+		}
+
+		afterEach(() => {
+			socketDropped()
+		})
+
+		it("is walked once, then reused for as long as the socket keeps it current", async () => {
+			socketAuthenticated()
+			restore(testUuid("photosRootRestored"))
+
+			expect(await names()).toEqual(["fresh.jpg"])
+
+			vi.setSystemTime(Date.now() + 60 * 60 * 1000)
+
+			expect(await names()).toEqual(["fresh.jpg"])
+			expect(sdk.listPhotosRecursive).toHaveBeenCalledTimes(1)
+		})
+
+		it("still answers, said to be possibly out of date, when its walk fails, and not once its directory is gone", async () => {
+			const root = testUuid("photosRootWalkFails")
+
+			socketAuthenticated()
+			restore(root)
+			sdk.listPhotosRecursive.mockRejectedValue(new Error("timed out"))
+
+			expect(json(await call("list_photos", {}))).toMatchObject({
+				photos: [{ name: "old.jpg" }],
+				note: "Photos could not be read again just now: recent changes may be missing from this list."
+			})
+
+			sdk.listPhotosRecursive.mockRejectedValue(new Error(`${DIRECTORY_NOT_FOUND_PREFIX}${root}`))
+
+			expect(await call("list_photos", {})).toMatchObject({ ok: false })
+		})
+
+		it("is not walked again by a turn's follow-ups while the socket is down", async () => {
+			restore(testUuid("photosRootSocketDown"))
+
+			expect(await names()).toEqual(["fresh.jpg"])
+			expect(await names()).toEqual(["fresh.jpg"])
+			expect(sdk.listPhotosRecursive).toHaveBeenCalledTimes(1)
+
+			vi.setSystemTime(Date.now() + 2 * 60 * 1000)
+			await names()
+
+			expect(sdk.listPhotosRecursive).toHaveBeenCalledTimes(2)
+		})
+
+		it.each([
+			[
+				"a favorite",
+				() => {
+					patchPhotosFavorite(narrowItem({ ...old, favorited: !old.favorited }))
+				}
+			],
+			[
+				"an edited copy",
+				() => {
+					splicePhotoSave(old.uuid, narrowItem(rawFile(testUuid("copyShot"), "copy.jpg", ROOT, "image/jpeg", 1_000n)), "beside")
+				}
+			]
+		])("is still walked after %s was patched into it", async (name, patch) => {
+			const root = testUuid(`photosRootPatched ${name}`)
+
+			socketAuthenticated()
+			restore(root)
+
+			const held = queryClient.getQueryData(photosListingQueryOptions(root).queryKey)
+
+			patch()
+
+			expect(queryClient.getQueryData(photosListingQueryOptions(root).queryKey)).not.toBe(held)
+			expect(await names()).toEqual(["fresh.jpg"])
+			expect(sdk.listPhotosRecursive).toHaveBeenCalledTimes(1)
+		})
+	})
+
+	it("lists the Photos directories it could read when another fails, and fails only when none could be", async () => {
+		const [readable, failing] = [testUuid("photosRootReadable"), testUuid("photosRootFailing")]
+		const answer = async (error: Error) => {
+			sdk.listPhotosRecursive.mockImplementation((root: string) =>
+				root === failing
+					? Promise.reject(error)
+					: Promise.resolve({ dirs: [], files: [rawFile(testUuid("beach"), "beach.jpg", root, "image/jpeg", 1_000n)] })
+			)
+
+			return json(await call("list_photos", {}))
+		}
+
+		photosRoots.value = [readable, failing]
+
+		expect(await answer(new Error("timed out"))).toMatchObject({
+			photos: [{ name: "beach.jpg" }],
+			note: "1 of the user's Photos directories could not be read; photos in it are not listed here."
+		})
+
+		// A deleted directory holds no photos to miss.
+		const gone = await answer(new Error(`${DIRECTORY_NOT_FOUND_PREFIX}${failing}`))
+
+		expect(gone).toMatchObject({ photos: [{ name: "beach.jpg" }] })
+		expect(gone["note"]).toBeUndefined()
+
+		photosRoots.value = [failing]
+
+		expect(await call("list_photos", {})).toMatchObject({ ok: false })
 	})
 
 	it("says when Photos has no directory yet", async () => {
@@ -2036,6 +2291,35 @@ describe("drive lists, sharing, contacts and transfers", () => {
 			]
 		})
 		expect(useTransfersStore.getState().transfers).toEqual([running, failed])
+	})
+
+	it("reports an archive job waiting for its slot as waiting, and a paused one as paused", async () => {
+		const row = (id: string, paused = false): Transfer => ({
+			id,
+			direction: "compress",
+			name: `${id}.zip`,
+			size: 0,
+			bytesTransferred: 0,
+			status: "compressing",
+			paused,
+			parentUuid: null,
+			startedAt: 1
+		})
+
+		useTransfersStore.setState({ transfers: [row("a"), row("b"), row("c", true)], speedSamples: [], rowSpeedSamples: {} })
+		useDriveJobsStore.setState({
+			jobs: {
+				a: compressJob({ phase: "compressing" }, "a"),
+				b: compressJob({ phase: "waitingForWorker" }, "b"),
+				c: compressJob({ phase: "waitingForWorker" }, "c")
+			}
+		})
+
+		expect(json(await call("get_transfers", {}))["transfers"]).toMatchObject([
+			{ name: "a.zip", status: "running" },
+			{ name: "b.zip", status: "waiting" },
+			{ name: "c.zip", status: "paused" }
+		])
 	})
 
 	it("gives no overall progress while no running transfer has a known size, and reports a cancelled one as stopped", async () => {
