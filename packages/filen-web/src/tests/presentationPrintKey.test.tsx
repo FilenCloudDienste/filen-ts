@@ -13,7 +13,7 @@ import type { OpenInfo, PresentationSessionApi } from "@filen/office/dom/present
 
 const mocks = vi.hoisted(() => ({
 	toast: Object.assign(vi.fn(), { loading: vi.fn(), dismiss: vi.fn(), error: vi.fn(), info: vi.fn() }),
-	printDeck: vi.fn(() => Promise.resolve())
+	printDeck: vi.fn((_job: { readonly signal: AbortSignal }) => Promise.resolve())
 }))
 
 vi.mock("sonner", () => ({ toast: mocks.toast }))
@@ -40,11 +40,11 @@ const INFO = {
 	notesSize: { cx: 6858000, cy: 9144000 }
 } as unknown as OpenInfo
 
-function pressModP(): KeyboardEvent {
+function pressModP(target: HTMLElement = document.body): KeyboardEvent {
 	const event = new KeyboardEvent("keydown", { key: "p", code: "KeyP", ctrlKey: true, metaKey: true, bubbles: true, cancelable: true })
 
 	act(() => {
-		document.body.dispatchEvent(event)
+		target.dispatchEvent(event)
 	})
 
 	return event
@@ -157,6 +157,34 @@ describe("print over an open deck", () => {
 		})
 
 		expect(screen.getByRole("combobox", { name: "Print layout" }).matches(":disabled")).toBe(true)
+	})
+
+	it("leaves a print being prepared alone when Mod+P is pressed again", async () => {
+		mocks.printDeck.mockImplementationOnce(() => new Promise<void>(() => undefined))
+		render(createElement(Host, { current: 3 as SlideRef }), { wrapper: wrapper(true) })
+		pressModP()
+
+		const dialog = await screen.findByRole("dialog")
+
+		await act(async () => {
+			fireEvent.click(screen.getByRole("button", { name: "Print…" }))
+			await Promise.resolve()
+		})
+		expect(pressModP().defaultPrevented).toBe(true)
+
+		expect(mocks.printDeck).toHaveBeenCalledOnce()
+		expect(mocks.printDeck.mock.calls[0]?.[0].signal.aborted).toBe(false)
+		expect(screen.getByRole("dialog")).toBe(dialog)
+	})
+
+	it("takes Mod+P from the open dialog's radio buttons, the dialog staying", async () => {
+		render(createElement(Host), { wrapper: wrapper(true) })
+		pressModP()
+
+		const dialog = await screen.findByRole("dialog")
+
+		expect(pressModP(screen.getByRole("radio", { name: "All slides" })).defaultPrevented).toBe(true)
+		expect(screen.getByRole("dialog")).toBe(dialog)
 	})
 
 	it("opens the dialog from the File menu's Print… with the slide it names as the current one", async () => {

@@ -3,16 +3,18 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import type { PdfDomDocument } from "@filen/office/react/pdf"
+import { PDF_FULL_READ_WARN_BYTES } from "@/features/preview/lib/pdfLimits"
 import "@/lib/i18n"
 
 // Every print job holds the viewer's document while its pages render, whatever pages it prints: the viewer would
 // otherwise reopen the document under the job once it read past its resident limit.
 
-const job = vi.hoisted(() => ({ finish: (): void => undefined }))
+const job = vi.hoisted(() => ({ finish: (): void => undefined, drawFirst: null as boolean | null }))
 
 vi.mock("@/features/pdf/print/pdfPrint", () => ({
-	printPdf: () =>
+	printPdf: ({ drawFirst }: { drawFirst: boolean }) =>
 		new Promise<void>(resolve => {
+			job.drawFirst = drawFirst
 			job.finish = resolve
 		})
 }))
@@ -56,5 +58,26 @@ describe("PdfPrintDialog hold", () => {
 			await Promise.resolve()
 		})
 		expect(release).toHaveBeenCalledTimes(1)
+	})
+
+	// Firefox draws the pages itself only after the job is over and the document let go.
+	it.each([
+		["not for a file the viewer never reopens", PDF_FULL_READ_WARN_BYTES, false],
+		["for a file it may reopen", PDF_FULL_READ_WARN_BYTES + 1, true]
+	])("asks for every page drawn before the browser prints where the viewer may reopen the file: %s", (_case, size, drawFirst) => {
+		render(
+			<PdfPrintDialog
+				document={document}
+				current={3}
+				size={size}
+				permissions={{ print: true, highQuality: true }}
+				constrained={false}
+				fullRead={undefined}
+				onClose={() => undefined}
+			/>
+		)
+
+		fireEvent.click(screen.getByRole("button", { name: "Print…" }))
+		expect(job.drawFirst).toBe(drawFirst)
 	})
 })

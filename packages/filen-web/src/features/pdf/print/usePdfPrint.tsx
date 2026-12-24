@@ -6,8 +6,9 @@ import { pdfPrintPermissions, type PdfPrintPermissions } from "@/features/pdf/pr
 import { usePreviewDownloadable } from "@/features/preview/lib/accessMode"
 import { pdfMemoryConstrained } from "@/features/preview/lib/pdfLimits"
 import { i18n } from "@/lib/i18n"
-import { IN_EDITORS_AND_FIELDS, useAction } from "@/lib/keymap/useAction"
+import { useAction } from "@/lib/keymap/useAction"
 import { log } from "@/lib/log"
+import { PRINT_KEYS } from "@/lib/print/printKeys"
 
 export interface PdfPrint {
 	// Opens the print dialog (the File menu's Print…); undefined where printing is not offered.
@@ -34,7 +35,7 @@ export interface PdfPrintInput {
 // from it, with a notice saying why nothing prints.
 export function usePdfPrint({ document, current, size, fullRead, prefetch }: PdfPrintInput): PdfPrint {
 	const downloadable = usePreviewDownloadable()
-	const [opened, setOpened] = useState(0)
+	const [opened, setOpened] = useState(false)
 	const [permissions, setPermissions] = useState<{ readonly document: PdfDomDocument; readonly value: PdfPrintPermissions } | null>(null)
 	const allowed = permissions?.document === document ? permissions.value : null
 
@@ -68,7 +69,8 @@ export function usePdfPrint({ document, current, size, fullRead, prefetch }: Pdf
 			? undefined
 			: () => {
 					prefetch?.()
-					setOpened(opened + 1)
+					// Already open, the dialog stays as it is: its choices, and a print it is preparing.
+					setOpened(true)
 				}
 
 	useAction(
@@ -90,16 +92,15 @@ export function usePdfPrint({ document, current, size, fullRead, prefetch }: Pdf
 				toast.info(i18n.t("preview:previewPdfPrintRestricted"))
 			}
 		},
-		IN_EDITORS_AND_FIELDS,
+		PRINT_KEYS,
 		[open, downloadable, allowed, prefetch]
 	)
 
 	return {
 		open,
 		dialog:
-			opened === 0 || allowed === null ? null : (
+			!opened || allowed === null ? null : (
 				<PdfPrintDialog
-					key={opened}
 					document={document}
 					current={current}
 					size={size}
@@ -107,7 +108,7 @@ export function usePdfPrint({ document, current, size, fullRead, prefetch }: Pdf
 					constrained={pdfMemoryConstrained()}
 					fullRead={fullRead}
 					onClose={() => {
-						setOpened(0)
+						setOpened(false)
 					}}
 				/>
 			)

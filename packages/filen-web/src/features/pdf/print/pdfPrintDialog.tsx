@@ -22,7 +22,7 @@ import {
 	type PdfPrintForm,
 	type PdfPrintPermissions
 } from "@/features/pdf/print/pdfPrint.logic"
-import { PDF_FULL_READ_WARN_BYTES } from "@/features/preview/lib/pdfLimits"
+import { PDF_FULL_READ_WARN_BYTES, pdfViewerLimits } from "@/features/preview/lib/pdfLimits"
 import { PrintDialogFrame } from "@/lib/print/printDialogFrame"
 import { log } from "@/lib/log"
 
@@ -121,6 +121,8 @@ export function PdfPrintDialog({ document, current, size, permissions, constrain
 			dpi: PDF_PRINT_DPI[quality],
 			maxPixels,
 			annotations: form.annotations,
+			// A file the viewer may reopen once the hold is released must have no page left to draw by then.
+			drawFirst: size > pdfViewerLimits().residentReopenBytes,
 			signal: job.signal,
 			onProgress: (done, pages) => {
 				setProgress({ done, pages })

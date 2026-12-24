@@ -6,7 +6,8 @@ import { usePresentationPdfExport } from "@/features/presentation/hooks/usePrese
 import { PresentationPrintDialog } from "@/features/presentation/print/presentationPrintDialog"
 import { usePreviewDownloadable } from "@/features/preview/lib/accessMode"
 import { i18n } from "@/lib/i18n"
-import { IN_EDITORS_AND_FIELDS, useAction } from "@/lib/keymap/useAction"
+import { useAction } from "@/lib/keymap/useAction"
+import { PRINT_KEYS } from "@/lib/print/printKeys"
 
 // File ▸ Print… and Mod+P over an open deck open the print dialog (presentationPrintDialog.tsx). A print is a copy of
 // the file like a download, so it is offered only where the file may be downloaded. The dialog is mounted by the deck's
@@ -67,14 +68,15 @@ export function usePresentationPrintHost(
 			? null
 			: { session, fileName, encrypted: info.protection.encrypted }
 	)
-	const [opened, setOpened] = useState<{ readonly count: number; readonly current: SlideRef | undefined } | null>(null)
+	const [opened, setOpened] = useState<{ readonly current: SlideRef | undefined } | null>(null)
 	const available = offered(session, info, downloadable)
 
 	useEffect(() => {
 		if (session === undefined) return
 
 		const opener = (current: SlideRef | undefined): void => {
-			setOpened(previous => ({ count: (previous?.count ?? 0) + 1, current }))
+			// Already open, the dialog stays as it is: its slide, and a print it is preparing.
+			setOpened(previous => previous ?? { current })
 		}
 
 		openers.set(session, opener)
@@ -94,7 +96,7 @@ export function usePresentationPrintHost(
 			if (available && session !== undefined) openers.get(session)?.(shown.get(session))
 			else if (!downloadable) toast.info(i18n.t("preview:previewPptxPrintNotAllowed"))
 		},
-		IN_EDITORS_AND_FIELDS,
+		PRINT_KEYS,
 		[available, downloadable, session]
 	)
 
@@ -113,7 +115,6 @@ export function usePresentationPrintHost(
 
 	return opened === null || !available || session === undefined || info === undefined ? null : (
 		<PresentationPrintDialog
-			key={opened.count}
 			session={session}
 			info={info}
 			current={opened.current}

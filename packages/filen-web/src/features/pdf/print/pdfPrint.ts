@@ -1,6 +1,7 @@
 import { pageRangesCount, pageRangesPages, type PageRange } from "@filen/office/core/pdfedit/pageRanges"
 import { pdfBox, type PdfPage, type PdfViewport } from "@filen/office/dom/pdf"
 import type { PdfDomDocument } from "@filen/office/react/pdf"
+import { log } from "@/lib/log"
 import { createPrintRoot, type PrintRoot } from "@/lib/print/printRoot"
 import { pdfPrintCanvas, pdfPrintEncoding } from "@/features/pdf/print/pdfPrint.logic"
 
@@ -9,7 +10,8 @@ import { pdfPrintCanvas, pdfPrintEncoding } from "@/features/pdf/print/pdfPrint.
 // redaction marks (Redact annotations not yet applied) are filled black over the rendering, so what they cover never
 // reaches the printer (after the swap the editor's engine draws them so itself). Pages
 // are rendered one after another and each canvas is released once its picture is made, so one page's pixels are alive
-// at a time. Firefox renders each page itself while it prints (mozPrintCallback), so nothing is made beforehand there.
+// at a time. Firefox renders each page itself while it prints (mozPrintCallback), so nothing is made beforehand there
+// unless the job asks for it (drawFirst).
 
 // pdf.js AnnotationMode.
 const ANNOTATIONS_NONE = 0
@@ -24,15 +26,18 @@ export interface PdfPrintJob {
 	readonly dpi: number
 	readonly maxPixels: number
 	readonly annotations: boolean
+	// Every page is drawn before the browser prints, Firefox included: it draws its pages only after printPdf resolved
+	// (afterprint comes first), so the document must outlive the job otherwise.
+	readonly drawFirst: boolean
 	readonly signal: AbortSignal
 	readonly onProgress?: (done: number, total: number) => void
 }
 
-// Firefox's print callback: the canvas is drawn into for the printer while the print dialog runs.
+// Firefox's print callback: the canvas is drawn into for the printer. done() is its only answer, and a page that never
+// gives it keeps the ones after it from printing.
 interface MozPrintContext {
 	readonly context: CanvasRenderingContext2D
 	done(): void
-	abort(): void
 }
 
 function lazyPrintSupported(): boolean {
@@ -101,9 +106,9 @@ export async function pendingRedactionRects(page: Pick<PdfPage, "getAnnotations"
 	return redactionRects(await page.getAnnotations({ intent: "any" }))
 }
 
-async function fillRedactions(page: PdfPage, viewport: PdfViewport, context: CanvasRenderingContext2D): Promise<void> {
-	const rects = await pendingRedactionRects(page)
+type RedactionRects = Awaited<ReturnType<typeof pendingRedactionRects>>
 
+function fillRedactions(rects: RedactionRects, viewport: PdfViewport, context: CanvasRenderingContext2D): void {
 	if (rects.length === 0) return
 
 	context.save()
@@ -125,12 +130,12 @@ async function renderInto(
 	page: PdfPage,
 	layout: PageLayout,
 	job: PdfPrintJob,
-	canvas: HTMLCanvasElement,
-	context: CanvasRenderingContext2D | null
+	target: HTMLCanvasElement | CanvasRenderingContext2D
 ): Promise<void> {
 	const task = page.render({
-		canvas,
-		...(context === null ? {} : { canvasContext: context }),
+		// pdf.js draws into a canvas it is given and ignores the context; left out, it takes the context's own canvas and
+		// does the same. Only an explicit null makes it draw on the context.
+		...(target instanceof HTMLCanvasElement ? { canvas: target } : { canvas: null, canvasContext: target }),
 		viewport: layout.viewport,
 		intent: "print",
 		annotationMode: job.annotations ? ANNOTATIONS_APPEARANCES : ANNOTATIONS_NONE
@@ -143,12 +148,47 @@ async function renderInto(
 	await task.promise.finally(() => {
 		job.signal.removeEventListener("abort", cancel)
 	})
+}
 
-	const drawn = context ?? canvas.getContext("2d")
+// The page with its redaction marks filled, on a canvas of its own (its pixels go with releaseCanvas).
+async function drawPage(page: PdfPage, layout: PageLayout, job: PdfPrintJob, rects: RedactionRects): Promise<HTMLCanvasElement> {
+	const canvas = document.createElement("canvas")
 
-	if (drawn === null) throw new Error("no canvas to print on")
+	canvas.width = layout.canvas.width
+	canvas.height = layout.canvas.height
 
-	await fillRedactions(page, layout.viewport, drawn)
+	await renderInto(page, layout, job, canvas)
+
+	const context = canvas.getContext("2d")
+
+	if (context === null) throw new Error("no canvas to print on")
+
+	fillRedactions(rects, layout.viewport, context)
+
+	return canvas
+}
+
+function releaseCanvas(canvas: HTMLCanvasElement): void {
+	canvas.width = 0
+	canvas.height = 0
+}
+
+// The page on Firefox's print surface. The surface records what is drawn, so in a print to a PDF file the text under a
+// filled box stays readable: a page with redaction marks is drawn on its own canvas and reaches the surface as pixels.
+// Firefox asks for a page again for each preview and once more for the printer: every time gets a new canvas.
+async function drawForPrinter(page: PdfPage, layout: PageLayout, job: PdfPrintJob, surface: CanvasRenderingContext2D): Promise<void> {
+	const rects = await pendingRedactionRects(page)
+
+	if (rects.length === 0) {
+		await renderInto(page, layout, job, surface)
+
+		return
+	}
+
+	const canvas = await drawPage(page, layout, job, rects)
+
+	surface.drawImage(canvas, 0, 0)
+	releaseCanvas(canvas)
 }
 
 // Every page as an encoded picture in the root.
@@ -160,20 +200,13 @@ async function addRenderedPages(root: PrintRoot, job: PdfPrintJob, total: number
 
 		const page = await job.document.getPage(number)
 		const layout = pageLayout(page, job)
-		const canvas = document.createElement("canvas")
-
-		canvas.width = layout.canvas.width
-		canvas.height = layout.canvas.height
-
-		await renderInto(page, layout, job, canvas, null)
-
+		const canvas = await drawPage(page, layout, job, await pendingRedactionRects(page))
 		const blob = await toBlob(canvas, encodingOf(canvas))
 		const url = URL.createObjectURL(blob)
 		const picture = document.createElement("img")
 
 		// The canvas's pixels go now; the encoded picture is all the root keeps.
-		canvas.width = 0
-		canvas.height = 0
+		releaseCanvas(canvas)
 		page.cleanup()
 		root.keepUrl(url)
 		picture.alt = ""
@@ -197,15 +230,14 @@ async function addLazyPages(root: PrintRoot, job: PdfPrintJob, total: number): P
 		canvas.width = layout.canvas.width
 		canvas.height = layout.canvas.height
 		Reflect.set(canvas, "mozPrintCallback", (print: MozPrintContext) => {
-			renderInto(page, layout, job, canvas, print.context).then(
-				() => {
+			drawForPrinter(page, layout, job, print.context)
+				.catch((error: unknown) => {
+					log.warn("preview", "pdf print page failed", error)
+				})
+				.finally(() => {
 					page.cleanup()
 					print.done()
-				},
-				() => {
-					print.abort()
-				}
-			)
+				})
 		})
 		root.addPage({ width: layout.width, height: layout.height, unit: "pt" }).append(canvas)
 		job.onProgress?.(++done, total)
@@ -218,7 +250,7 @@ export async function printPdf(job: PdfPrintJob): Promise<void> {
 	const total = pageRangesCount(job.ranges)
 
 	try {
-		if (lazyPrintSupported()) await addLazyPages(root, job, total)
+		if (lazyPrintSupported() && !job.drawFirst) await addLazyPages(root, job, total)
 		else await addRenderedPages(root, job, total)
 
 		await root.print({ signal: job.signal })
