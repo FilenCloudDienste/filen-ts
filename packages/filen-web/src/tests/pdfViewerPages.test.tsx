@@ -87,6 +87,10 @@ vi.mock("pdfjs-dist", () => ({
 			return Promise.resolve()
 		}
 
+		update(): void {
+			// A zoom settling after the page drew; nothing to redraw here.
+		}
+
 		cancel(): void {
 			// Renders at once.
 		}

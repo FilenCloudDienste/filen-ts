@@ -959,6 +959,52 @@ describe("extracted pages as a new unsaved document", () => {
 	})
 })
 
+describe("crop drawn on a page", () => {
+	const drawn = { page: 1, bounds: [0, 0, 600, 800], rect: [0, 0, 600, 500], viewRotation: 0 } as const
+
+	it("goes with every change of the pages, which may turn or move its page", async () => {
+		const fake = fakeSession(4, command => ({ pages: [0, 1, 2, 3], count: command === "pages.delete" ? 3 : 4 }))
+
+		for (const change of [
+			(controller: PdfPagesController) => {
+				controller.rotate([1], 90)
+			},
+			(controller: PdfPagesController) => {
+				controller.move([1, 0, 2, 3])
+			},
+			(controller: PdfPagesController) => {
+				controller.remove([0])
+			}
+		]) {
+			const controller = new PdfPagesController()
+
+			fake.count = 4
+			controller.bind(host(fake))
+			controller.sync(4)
+			controller.setCrop(drawn)
+			change(controller)
+			await settle()
+			expect(controller.getSnapshot().crop).toBeNull()
+		}
+	})
+
+	it("stays when the ids are first made, and goes when the page count changes or the editor closes", () => {
+		const controller = new PdfPagesController()
+
+		controller.setCrop(drawn)
+		controller.sync(4)
+		expect(controller.getSnapshot().crop).toBe(drawn)
+		controller.sync(5)
+		expect(controller.getSnapshot().crop).toBeNull()
+
+		controller.setCrop(drawn)
+		controller.sessionChanged(fakeSession(5, () => ({ pages: [], count: 5 })).session)
+		expect(controller.getSnapshot().crop).toBe(drawn)
+		controller.sessionChanged(null)
+		expect(controller.getSnapshot().crop).toBeNull()
+	})
+})
+
 describe("crop geometry", () => {
 	it("turns margins drawn on a turned view back to the page's own", () => {
 		const margins = { left: 1, top: 2, right: 3, bottom: 4 }

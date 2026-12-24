@@ -1,14 +1,19 @@
 // @vitest-environment jsdom
 
-import { describe, expect, it, vi } from "vitest"
-import { act, fireEvent, render, screen, within } from "@testing-library/react"
+import { useState } from "react"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react"
 import i18n from "i18next"
 import { PdfPagesRail, type PdfPagesRailProps } from "@/features/pdf/pages/pagesRail"
 import { PdfExtractDialog, type PdfExtractDialogProps } from "@/features/pdf/pages/extractDialog"
 import { PdfSplitDialog, type PdfSplitDialogProps } from "@/features/pdf/pages/splitDialog"
-import { PdfCropBar } from "@/features/pdf/pages/cropBar"
+import { PdfCropBar, type PdfCropBarProps } from "@/features/pdf/pages/cropBar"
 import { PdfCropOverlay } from "@/features/pdf/pages/cropOverlay"
+import { PdfCropToolOverlay, PdfCropToolPanel } from "@/features/pdf/pages/cropTool"
+import { PdfPagesController, PDF_CROP_DEFAULTS } from "@/features/pdf/pages/pagesController"
+import { PdfPagesSurfaceContext, type PdfPagesSurfaceValue } from "@/features/pdf/pages/pagesSurfaceContext"
 import { PdfOrganiseGrid } from "@/features/pdf/pages/organiseGrid"
+import { PdfPagesNotices } from "@/features/pdf/pages/pagesSurface"
 import { previewPdfPages } from "@/locales/en/previewPdf/pages"
 import "@/lib/i18n"
 
@@ -342,13 +347,26 @@ describe("split dialog", () => {
 	})
 })
 
+// The bar with its options held, as the controller holds them for the tool.
+function CropBar(props: Omit<PdfCropBarProps, "options" | "onOptions">) {
+	const [options, setOptions] = useState(PDF_CROP_DEFAULTS)
+
+	return (
+		<PdfCropBar
+			{...props}
+			options={options}
+			onOptions={setOptions}
+		/>
+	)
+}
+
 describe("crop", () => {
 	it("applies to the chosen pages and says that cropping only hides", () => {
 		const onApply = vi.fn()
 		const onRemoveMargins = vi.fn()
 
 		render(
-			<PdfCropBar
+			<CropBar
 				pageCount={5}
 				current={2}
 				selected={[]}
@@ -402,5 +420,377 @@ describe("crop", () => {
 		expect(onCommit).toHaveBeenCalledTimes(1)
 		fireEvent.keyDown(area, { key: "Escape" })
 		expect(onCancel).toHaveBeenCalledTimes(1)
+	})
+})
+
+interface CropView {
+	// The page's box in points, as the engine reports it.
+	readonly width?: number
+	readonly height?: number
+	readonly viewRotation?: number
+	// The page's own /Rotate as pdf.js reports it (the editor's pages carry it in their box).
+	readonly pageRotate?: number
+	readonly zoom?: number
+	readonly userUnit?: number
+	readonly snapshot?: {
+		readonly touched: readonly number[]
+		readonly state: { readonly canRedo: boolean }
+		readonly pending?: number
+	} | null
+	readonly open?: boolean
+}
+
+describe("crop tool", () => {
+	beforeEach(() => {
+		Element.prototype.setPointerCapture = () => undefined
+	})
+
+	afterEach(() => {
+		Reflect.deleteProperty(Element.prototype, "setPointerCapture")
+	})
+
+	function cropTool(initial: CropView = {}) {
+		const controller = new PdfPagesController()
+		const crop = vi.spyOn(controller, "crop").mockImplementation(() => undefined)
+		const finish = vi.fn()
+		const context = { finish, swap: {} } as never
+		let shown = initial
+		const element = () => {
+			const {
+				width = 600,
+				height = 800,
+				viewRotation = 0,
+				pageRotate = 0,
+				zoom = 1,
+				userUnit = 1,
+				snapshot = null,
+				open = true
+			} = shown
+			const rotation = (viewRotation + pageRotate) % 360
+			const sideways = rotation % 180 === 90
+			const viewport = {
+				viewBox: [0, 0, width, height],
+				rotation,
+				userUnit,
+				width: (sideways ? height : width) * zoom * userUnit,
+				height: (sideways ? width : height) * zoom * userUnit
+			} as never
+			const surface = { controller, document: { numPages: 6 }, viewRotation, snapshot } as unknown as PdfPagesSurfaceValue
+
+			return (
+				<PdfPagesSurfaceContext value={surface}>
+					{open ? (
+						<>
+							<PdfCropToolPanel
+								context={context}
+								document={{} as never}
+								active
+								phone={false}
+							/>
+							{Array.from({ length: 6 }, (_, page) => (
+								<PdfCropToolOverlay
+									key={page}
+									context={context}
+									page={page}
+									viewport={viewport}
+									widgets={null}
+									editing
+									document={{} as never}
+									variant={null}
+								/>
+							))}
+						</>
+					) : null}
+				</PdfPagesSurfaceContext>
+			)
+		}
+		const { rerender } = render(element())
+
+		return {
+			controller,
+			crop,
+			finish,
+			show: (next: CropView): void => {
+				shown = { ...shown, ...next }
+				rerender(element())
+			}
+		}
+	}
+
+	// Drags the bottom edge up by `by` CSS pixels, which leaves the handle focused.
+	function dragBottom(by: number): HTMLElement {
+		const handle = screen.getByRole("button", { name: "Bottom edge of the crop" })
+
+		fireEvent.pointerDown(handle, { button: 0, pointerId: 1, clientX: 0, clientY: by })
+		fireEvent.pointerMove(handle, { pointerId: 1, clientX: 0, clientY: 0 })
+		fireEvent.pointerUp(handle, { pointerId: 1 })
+
+		return handle
+	}
+
+	function applies(): boolean {
+		return !screen.getByRole<HTMLButtonElement>("button", { name: "Apply" }).disabled
+	}
+
+	const area = (): HTMLElement => screen.getByRole("group", { name: "Crop area" })
+	const outside = (): HTMLElement => screen.getByRole("switch", { name: "Remove content outside the crop" })
+
+	it("applies on Enter what Apply would: the chosen pages, and the removal of what lies outside", () => {
+		const { controller, crop, finish } = cropTool()
+
+		act(() => {
+			controller.setCropOptions({ ...controller.getSnapshot().cropOptions, scope: "all" })
+		})
+		fireEvent.click(outside())
+		fireEvent.keyDown(dragBottom(300), { key: "Enter" })
+		expect(crop.mock.calls).toEqual([[[0, 1, 2, 3, 4, 5], { left: 0, top: 0, right: 0, bottom: 300 }, true]])
+		expect(finish).toHaveBeenCalledTimes(1)
+
+		fireEvent.click(screen.getByRole("button", { name: "Apply" }))
+		expect(crop.mock.calls[1]).toEqual(crop.mock.calls[0])
+	})
+
+	it("does nothing on Enter and stays open while the typed range is empty or cannot be read", () => {
+		const { controller, crop, finish } = cropTool()
+		const handle = dragBottom(300)
+
+		act(() => {
+			controller.setCropOptions({ ...controller.getSnapshot().cropOptions, scope: "range" })
+		})
+
+		for (const range of ["", "9-12"]) {
+			fireEvent.change(screen.getByRole("textbox", { name: "Pages to crop" }), { target: { value: range } })
+			fireEvent.keyDown(handle, { key: "Enter" })
+			expect(applies()).toBe(false)
+		}
+
+		expect(crop).not.toHaveBeenCalled()
+		expect(finish).not.toHaveBeenCalled()
+		fireEvent.change(screen.getByRole("textbox", { name: "Pages to crop" }), { target: { value: "2-3" } })
+		fireEvent.keyDown(handle, { key: "Enter" })
+		expect(crop).toHaveBeenCalledWith([1, 2], { left: 0, top: 0, right: 0, bottom: 300 }, false)
+	})
+
+	it("falls back to this page once the selection it was set to is gone", () => {
+		const { controller, crop } = cropTool()
+
+		act(() => {
+			controller.select(new Set([2, 3]))
+			controller.setCropOptions({ ...controller.getSnapshot().cropOptions, scope: "selected" })
+		})
+		expect(screen.getByRole("combobox").textContent).toContain("Selected pages")
+		act(() => {
+			controller.select(new Set([3]))
+		})
+		expect(screen.getByRole("combobox").textContent).toContain("This page")
+		fireEvent.keyDown(dragBottom(300), { key: "Enter" })
+		expect(crop).toHaveBeenCalledWith([0], { left: 0, top: 0, right: 0, bottom: 300 }, false)
+	})
+
+	it("opens anew with its default options and no crop drawn", () => {
+		const { show } = cropTool()
+
+		fireEvent.click(outside())
+		dragBottom(300)
+		show({ open: false })
+		show({ open: true })
+		expect(outside().getAttribute("aria-checked")).toBe("false")
+		expect(applies()).toBe(false)
+		expect(area().style.height).toBe("800px")
+	})
+
+	it("says that content stays only while the crop would keep it", () => {
+		cropTool()
+		dragBottom(300)
+
+		const note = "Cropping hides content; it isn't removed."
+		const apply = screen.getByRole("button", { name: "Apply" })
+		const described = apply.getAttribute("aria-describedby")
+
+		expect(document.getElementById(described ?? "")?.textContent).toContain("That content stays in the file")
+		fireEvent.click(outside())
+		expect(screen.queryByText(note)).toBeNull()
+		expect(screen.queryByText(/That content stays in the file/)).toBeNull()
+		expect(apply.hasAttribute("aria-describedby")).toBe(false)
+		fireEvent.click(outside())
+		expect(screen.getByText(note)).toBeTruthy()
+		expect(apply.getAttribute("aria-describedby")).toBe(described)
+	})
+
+	it("leaves a crop drawn before the view was turned out of the turned view", () => {
+		for (const viewRotation of [90, 180, 270]) {
+			const { crop, finish, show } = cropTool()
+
+			dragBottom(300)
+			expect(applies()).toBe(true)
+			show({ viewRotation })
+			expect(applies()).toBe(false)
+			expect(area().style.width).toBe(viewRotation === 180 ? "600px" : "800px")
+			expect(area().style.height).toBe(viewRotation === 180 ? "800px" : "600px")
+			fireEvent.keyDown(area(), { key: "Enter" })
+			expect(crop).not.toHaveBeenCalled()
+			expect(finish).not.toHaveBeenCalled()
+			cleanup()
+		}
+	})
+
+	it("does not apply one page's crop from another page", () => {
+		const { controller, crop, finish } = cropTool()
+
+		dragBottom(300)
+		act(() => {
+			controller.setCurrent(2)
+		})
+		expect(area().style.height).toBe("800px")
+		fireEvent.keyDown(area(), { key: "Enter" })
+		expect(applies()).toBe(false)
+		expect(crop).not.toHaveBeenCalled()
+		expect(finish).not.toHaveBeenCalled()
+	})
+
+	it("keeps the crop through a zoom, the pages rail opening and the swap to the editor", () => {
+		// pdf.js's page: /Rotate 90 and a UserUnit of 2, both already in the editor's box.
+		const { controller, crop, show } = cropTool({ width: 400, height: 300, pageRotate: 90, userUnit: 2 })
+
+		dragBottom(300)
+		show({ zoom: 2 })
+		expect(area().style.height).toBe("1000px")
+		show({ zoom: 1 })
+		act(() => {
+			controller.sync(6)
+		})
+		show({ width: 600.001, height: 799.999, pageRotate: 0, userUnit: 1, snapshot: { touched: [], state: { canRedo: false } } })
+		// The change that started the editor lands on the same page.
+		show({ snapshot: { touched: [0], state: { canRedo: false } } })
+		expect(applies()).toBe(true)
+		expect(area().style.height).toBe("500px")
+		fireEvent.click(screen.getByRole("button", { name: "Apply" }))
+		expect(crop).toHaveBeenCalledWith([0], { left: 0, top: 0, right: 0, bottom: 300 }, false)
+	})
+
+	it("drops the crop with an undo and with a redo, which may turn or move its page", () => {
+		const { show } = cropTool({ snapshot: { touched: [0], state: { canRedo: false } } })
+
+		dragBottom(300)
+		show({ snapshot: { touched: [0, 1], state: { canRedo: true } } })
+		expect(applies()).toBe(false)
+
+		dragBottom(300)
+		expect(applies()).toBe(true)
+		show({ snapshot: { touched: [0, 1], state: { canRedo: false } } })
+		expect(applies()).toBe(false)
+	})
+
+	it("does not apply a crop while an undo or redo is on its way", () => {
+		const before = { touched: [0], state: { canRedo: false } }
+		const { crop, finish, show } = cropTool({ snapshot: { ...before, pending: 0 } })
+		const handle = dragBottom(300)
+
+		expect(applies()).toBe(true)
+		show({ snapshot: { ...before, pending: 1 } })
+		expect(applies()).toBe(false)
+		fireEvent.keyDown(handle, { key: "Enter" })
+		expect(crop).not.toHaveBeenCalled()
+		expect(finish).not.toHaveBeenCalled()
+	})
+
+	it("does not apply a crop while a change of the pages is still waiting for the editor", async () => {
+		const { controller, crop, finish } = cropTool()
+		const waiting: { change: (session: never) => Promise<unknown>; dropped?: () => void }[] = []
+		const session = {
+			dispatch: () => Promise.resolve({ pages: [0], state: { pageCount: 6, tagged: false } }),
+			getSnapshot: () => ({ state: { pageCount: 6 } })
+		} as never
+
+		controller.bind({
+			t: i18n.t,
+			edit: (change: (of: never) => Promise<unknown>, dropped?: () => void) => {
+				waiting.push({ change, ...(dropped === undefined ? {} : { dropped }) })
+			}
+		} as never)
+		act(() => {
+			controller.sync(6)
+		})
+
+		const handle = dragBottom(300)
+
+		act(() => {
+			controller.rotate([0], 90)
+			controller.move([1, 0, 2, 3, 4, 5])
+		})
+		// Neither the crop drawn before nor one drawn meanwhile.
+		expect(applies()).toBe(false)
+		fireEvent.keyDown(handle, { key: "Enter" })
+		dragBottom(100)
+		expect(applies()).toBe(false)
+		fireEvent.keyDown(handle, { key: "Enter" })
+		expect(crop).not.toHaveBeenCalled()
+		expect(finish).not.toHaveBeenCalled()
+
+		await act(async () => {
+			await waiting[0]?.change(session)
+		})
+		expect(area().style.height).toBe("800px")
+		dragBottom(300)
+		expect(applies()).toBe(false)
+		// The other change never ran: the pages are as the crop drawn since shows them.
+		act(() => {
+			waiting[1]?.dropped?.()
+		})
+		expect(applies()).toBe(true)
+		expect(area().style.height).toBe("500px")
+	})
+
+	it("drops the crop for good once the page's box is another one", () => {
+		const { show } = cropTool()
+
+		dragBottom(300)
+		show({ width: 800, height: 600 })
+		expect(applies()).toBe(false)
+		expect(area().style.height).toBe("600px")
+		show({ width: 600, height: 800 })
+		expect(applies()).toBe(false)
+	})
+})
+
+describe("page changes while the pages rail is closed", () => {
+	it("keep the page in view the current one, and go in after it", async () => {
+		const controller = new PdfPagesController()
+		const dispatch = vi.fn((_command: string, args: { readonly pages?: readonly number[]; readonly at?: number }) =>
+			Promise.resolve({ pages: args.pages ?? [args.at], state: { pageCount: 4, tagged: false } })
+		)
+		const session = { dispatch, getSnapshot: () => ({ state: { pageCount: 4 } }) } as never
+		const failed = vi.fn()
+		const surface = { controller, document: { numPages: 4 } } as unknown as PdfPagesSurfaceValue
+		const run = async (change: () => void): Promise<void> => {
+			await act(async () => {
+				change()
+				await Promise.resolve()
+			})
+		}
+
+		controller.bind({ t: i18n.t, edit: (change: (of: never) => Promise<unknown>) => void change(session), onFailed: failed } as never)
+		render(
+			<PdfPagesSurfaceContext value={surface}>
+				<PdfPagesNotices />
+			</PdfPagesSurfaceContext>
+		)
+		act(() => {
+			controller.viewerPage(2, () => true)
+		})
+		await run(() => {
+			controller.crop([2], { left: 0, top: 0, right: 0, bottom: 300 }, false)
+		})
+		expect(dispatch).toHaveBeenCalledTimes(1)
+		expect(controller.getSnapshot().current).toBe(2)
+		await run(() => {
+			controller.insertBlank()
+		})
+		expect(dispatch).toHaveBeenLastCalledWith("pages.insertBlank", { at: 3, count: 1 })
+		await run(() => {
+			controller.remove([3])
+		})
+		expect(dispatch).toHaveBeenLastCalledWith("pages.delete", { pages: [3] })
+		expect(failed).not.toHaveBeenCalled()
 	})
 })

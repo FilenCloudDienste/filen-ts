@@ -1,14 +1,15 @@
-import { useId, useState } from "react"
+import { useId } from "react"
 import { useTranslation } from "react-i18next"
 import { CropIcon, ScanIcon } from "lucide-react"
-import { cropScopePages, type CropScope } from "@filen/office/core/pdfedit/crop"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Switch } from "@/components/ui/switch"
+import type { PdfCropOptions } from "@/features/pdf/pages/pagesController"
+import { cropPages, cropScope } from "@/features/pdf/pages/pagesSurface.logic"
 
-export type CropScopeKind = CropScope["kind"]
+export type CropScopeKind = PdfCropOptions["scope"]
 
 export interface PdfCropApply {
 	// 0-based pages the crop applies to.
@@ -22,6 +23,9 @@ export interface PdfCropBarProps {
 	// 0-based.
 	readonly current: number
 	readonly selected: readonly number[]
+	// The bar's choices, held by the host (Enter on the page applies them too).
+	readonly options: PdfCropOptions
+	readonly onOptions: (options: PdfCropOptions) => void
 	// A crop rect is drawn on the page.
 	readonly canApply: boolean
 	readonly busy?: boolean
@@ -34,15 +38,26 @@ export interface PdfCropBarProps {
 const SCOPES: readonly CropScopeKind[] = ["current", "selected", "all", "odd", "even", "range"]
 
 // The crop tool's bar: which pages (this page ▾ / selected / all / odd / even / typed range), Remove white margins,
-// the "remove content outside" switch, Apply and Cancel, and the honest note that cropping hides rather than removes.
-export function PdfCropBar({ pageCount, current, selected, canApply, busy, onRemoveMargins, onApply, onCancel }: PdfCropBarProps) {
+// the "remove content outside" switch, Apply and Cancel, and the honest note that cropping hides rather than removes
+// (while the switch is off).
+export function PdfCropBar({
+	pageCount,
+	current,
+	selected,
+	options,
+	onOptions,
+	canApply,
+	busy,
+	onRemoveMargins,
+	onApply,
+	onCancel
+}: PdfCropBarProps) {
 	const { t } = useTranslation("preview")
 	const id = useId()
-	const [scope, setScope] = useState<CropScopeKind>("current")
-	const [range, setRange] = useState("")
-	const [removeOutside, setRemoveOutside] = useState(false)
+	const { range, removeOutside } = options
+	const scope = cropScope(options, selected)
 	const kinds = SCOPES.filter(kind => kind !== "selected" || selected.length > 1)
-	const pages = cropScopePages(scope === "range" ? { kind: "range", text: range } : { kind: scope }, pageCount, current, selected)
+	const pages = cropPages(options, pageCount, current, selected)
 	const rangeInvalid = scope === "range" && range.trim().length > 0 && pages === null
 	const working = busy === true
 	const label = (kind: CropScopeKind): string => {
@@ -81,7 +96,7 @@ export function PdfCropBar({ pageCount, current, selected, canApply, busy, onRem
 				onValueChange={next => {
 					const found = kinds.find(kind => kind === next)
 
-					if (found !== undefined) setScope(found)
+					if (found !== undefined) onOptions({ ...options, scope: found })
 				}}
 			>
 				<SelectTrigger
@@ -114,7 +129,7 @@ export function PdfCropBar({ pageCount, current, selected, canApply, busy, onRem
 					value={range}
 					disabled={working}
 					onChange={event => {
-						setRange(event.target.value)
+						onOptions({ ...options, range: event.target.value })
 					}}
 				/>
 			) : null}
@@ -134,22 +149,28 @@ export function PdfCropBar({ pageCount, current, selected, canApply, busy, onRem
 					id={`${id}-outside`}
 					checked={removeOutside}
 					disabled={working}
-					onCheckedChange={setRemoveOutside}
+					onCheckedChange={checked => {
+						onOptions({ ...options, removeOutside: checked })
+					}}
 				/>
 				<Label htmlFor={`${id}-outside`}>{t("previewPdfCropRemoveOutside")}</Label>
 			</div>
-			<span
-				className="text-xs text-muted-foreground"
-				title={t("previewPdfCropNotice")}
-			>
-				{t("previewPdfCropNote")}
-			</span>
-			<span
-				id={`${id}-notice`}
-				className="sr-only"
-			>
-				{t("previewPdfCropNotice")}
-			</span>
+			{removeOutside ? null : (
+				<>
+					<span
+						className="text-xs text-muted-foreground"
+						title={t("previewPdfCropNotice")}
+					>
+						{t("previewPdfCropNote")}
+					</span>
+					<span
+						id={`${id}-notice`}
+						className="sr-only"
+					>
+						{t("previewPdfCropNotice")}
+					</span>
+				</>
+			)}
 			<div className="ml-auto flex items-center gap-2">
 				<Button
 					variant="outline"
@@ -161,7 +182,7 @@ export function PdfCropBar({ pageCount, current, selected, canApply, busy, onRem
 				</Button>
 				<Button
 					size="sm"
-					aria-describedby={`${id}-notice`}
+					aria-describedby={removeOutside ? undefined : `${id}-notice`}
 					disabled={working || !canApply || pages === null || pages.length === 0}
 					onClick={() => {
 						if (pages !== null) onApply({ pages, removeOutside })

@@ -1,8 +1,9 @@
 import { loadPdfOutline, resolveDestination, type PdfDocument } from "@filen/office/dom/pdf"
-import type { CropMargins, CropRect } from "@filen/office/core/pdfedit/crop"
+import { cropScopePages, type CropMargins, type CropRect } from "@filen/office/core/pdfedit/crop"
+import type { PdfCropDraft, PdfCropOptions } from "@/features/pdf/pages/pagesController"
 
 // Plain helpers of the page surfaces: where the top-level bookmarks start (Split by bookmarks), the browser's file
-// picker opened from a click, and the crop drawn on a turned view as the page's own margins.
+// picker opened from a click, the crop drawn on a turned view as the page's own margins, and the pages it applies to.
 
 // Top-level bookmarks looked up past one per page: a few bookmarks sharing a page are common, thousands are not.
 export const BOOKMARK_STARTS_SLACK = 1000
@@ -96,4 +97,29 @@ export function cropMargins(bounds: CropRect, rect: CropRect): CropMargins {
 
 export function hasMargins(margins: CropMargins): boolean {
 	return margins.left > 0 || margins.top > 0 || margins.right > 0 || margins.bottom > 0
+}
+
+// The crop drawn on `page` in the view's present turn, null when none is: one drawn on another page, or before the view
+// was turned, says nothing about this page as it shows.
+export function pageCrop(crop: PdfCropDraft | null, page: number, viewRotation: number): PdfCropDraft | null {
+	return crop?.page === page && crop.viewRotation === viewRotation ? crop : null
+}
+
+// Points two readings of one page's box differ by at most (pdf.js's and the editor's).
+const BOX_TOLERANCE = 0.5
+
+export function sameBox(a: CropRect, b: CropRect): boolean {
+	return a.every((value, index) => Math.abs(value - (b[index] ?? 0)) <= BOX_TOLERANCE)
+}
+
+// The scope in effect: "selected" is offered for two pages or more, and is this page once fewer are selected.
+export function cropScope(options: PdfCropOptions, selected: readonly number[]): PdfCropOptions["scope"] {
+	return options.scope === "selected" && selected.length < 2 ? "current" : options.scope
+}
+
+// The 0-based pages the crop bar's choices mean, null when the typed range cannot be read.
+export function cropPages(options: PdfCropOptions, count: number, current: number, selected: readonly number[]): number[] | null {
+	const kind = cropScope(options, selected)
+
+	return cropScopePages(kind === "range" ? { kind, text: options.range } : { kind }, count, current, selected)
 }

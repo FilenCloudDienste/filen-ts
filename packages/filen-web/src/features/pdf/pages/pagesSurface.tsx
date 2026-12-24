@@ -61,12 +61,9 @@ function useRailProps(surface: PdfPagesSurfaceValue): Omit<PdfPagesRailProps, "l
 	const size = useFirstPageSize(document)
 	const count = document.numPages
 
-	// Ids follow the document's page count; pages a change redrew (the editor's revision shown) get new thumbnails.
+	// Pages a change redrew (the editor's revision shown) get new thumbnails.
 	const touched = snapshot?.document === document ? snapshot.touched : null
 
-	useEffect(() => {
-		controller.sync(count)
-	}, [controller, count])
 	useEffect(() => {
 		if (touched !== null) controller.invalidate(touched.flatMap(page => controller.getSnapshot().ids[page] ?? []))
 	}, [controller, touched])
@@ -163,11 +160,17 @@ function PdfPagesSideRail({ outline }: { outline: ReactNode }) {
 	)
 }
 
-// The tags notice (once), and the second PDF's password prompt.
+// The tags notice (once), and the second PDF's password prompt. Mounted before the rail and the tools for as long as the
+// document shows, so the controller's pages follow the document's here: page changes need them with the rail closed too.
 export function PdfPagesNotices() {
 	const { t } = useTranslation("preview")
-	const { controller } = usePdfPagesSurface()
+	const { controller, document } = usePdfPagesSurface()
 	const view = usePagesView(controller)
+	const count = document.numPages
+
+	useEffect(() => {
+		controller.sync(count)
+	}, [controller, count])
 
 	return (
 		<>

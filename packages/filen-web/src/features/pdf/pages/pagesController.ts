@@ -4,7 +4,7 @@ import { deleteOrder, rangesToPages } from "@filen/office/core/pdfedit/pageOrder
 import type { PageRange } from "@filen/office/core/pdfedit/pageRanges"
 import { preparedPassword } from "@filen/office/core/pdfedit/security"
 import type { PdfCommandResult, PdfMemoryProfile, PdfPageImageFormat, PdfPageMarks, PdfReduceLevel } from "@filen/office/core/pdfedit"
-import type { CropMargins, CropRect } from "@filen/office/core/pdfedit/crop"
+import type { CropMargins, CropRect, CropScope } from "@filen/office/core/pdfedit/crop"
 import {
 	createSyncRangeBuffer,
 	PdfEngineError,
@@ -51,6 +51,10 @@ export interface PdfPagesView {
 	readonly progress: { readonly done: number; readonly count: number } | undefined
 	// The crop drawn on a page (points, as the view shows the page), null before one is drawn.
 	readonly crop: PdfCropDraft | null
+	// What the crop bar has chosen, kept apart from the crop drawn (chosen before one is, too).
+	readonly cropOptions: PdfCropOptions
+	// A change of the pages was asked for and has not ended: the page shown may be about to turn or move.
+	readonly changing: boolean
 	// The extracted pages open as a new document, null when none is.
 	readonly draft: PdfDraft | null
 }
@@ -69,12 +73,23 @@ export interface PdfDraft {
 	readonly open: (onPoisoned: (message: string) => void) => Promise<PdfEngine>
 }
 
-// A crop being drawn: its page, the page's box and the crop in points, as the view shows the page.
+// A crop being drawn: its page, the page's box and the crop in points, as the view shows the page, and the view's turn
+// it was drawn in.
 export interface PdfCropDraft {
 	readonly page: number
 	readonly bounds: CropRect
 	readonly rect: CropRect
+	readonly viewRotation: number
 }
+
+// The crop bar's choices: the pages, the text of a typed range, and whether what lies outside is deleted too.
+export interface PdfCropOptions {
+	readonly scope: CropScope["kind"]
+	readonly range: string
+	readonly removeOutside: boolean
+}
+
+export const PDF_CROP_DEFAULTS: PdfCropOptions = { scope: "current", range: "", removeOutside: false }
 
 // A second PDF to insert.
 export type PdfInsertSource = { readonly kind: "drive"; readonly file: AnyFile } | { readonly kind: "device"; readonly file: File }
@@ -237,11 +252,15 @@ export class PdfPagesController {
 		password: null,
 		progress: undefined,
 		crop: null,
+		cropOptions: PDF_CROP_DEFAULTS,
+		changing: false,
 		draft: null
 	}
 	// Ends the open draft: whether it was saved.
 	private draftEnd: ((saved: boolean) => void) | null = null
 	private readonly listeners = new Set<() => void>()
+	// Page changes asked for and not ended.
+	private changes = 0
 	private taggedShown = false
 	private passwordAnswer: ((password: string | null) => void) | null = null
 	// Channels of the second PDFs the engine holds open, closed with the session they belong to.
@@ -289,7 +308,9 @@ export class PdfPagesController {
 		this.set({
 			ids: newIds(count),
 			selected: new Set([...this.view.selected].filter(page => page < count)),
-			current: Math.min(this.view.current, Math.max(0, count - 1))
+			current: Math.min(this.view.current, Math.max(0, count - 1)),
+			// The pages changed (the ids first made say nothing about them).
+			...(this.view.ids.length === 0 ? {} : { crop: null })
 		})
 	}
 
@@ -300,6 +321,9 @@ export class PdfPagesController {
 		for (const source of this.sources) if (source.session !== session) source.channel.close()
 
 		this.sources = keep
+
+		// Without the editor the file's own pages show again, as they were before its changes.
+		if (session === null) this.setCrop(null)
 	}
 
 	// The viewer is gone (after its engines were closed): the open draft ends unsaved and every second PDF's channel is
@@ -348,7 +372,16 @@ export class PdfPagesController {
 	}
 
 	setCrop(crop: PdfCropDraft | null): void {
-		this.set({ crop })
+		if (crop !== this.view.crop) this.set({ crop })
+	}
+
+	setCropOptions(cropOptions: PdfCropOptions): void {
+		this.set({ cropOptions })
+	}
+
+	// The crop tool closed: nothing of it carries over to the next crop.
+	endCrop(): void {
+		this.set({ crop: null, cropOptions: PDF_CROP_DEFAULTS })
 	}
 
 	dismissTagged(): void {
@@ -369,7 +402,8 @@ export class PdfPagesController {
 	}
 
 	// After a change: ids moved with their pages (`from`), the selection with them, the touched pages' thumbnails
-	// redrawn, the sentence for the live region, the tags notice once.
+	// redrawn, the sentence for the live region, the tags notice once. A crop drawn before it goes: its page may have
+	// turned, moved or gone.
 	private changed(result: PdfCommandResult, from: readonly number[], change: PageChange, current?: number): void {
 		const fresh = newIds(from.length)
 		const ids = from.map((old, index) => (old >= 0 ? (this.view.ids[old] ?? fresh[index] ?? "") : (fresh[index] ?? "")))
@@ -386,6 +420,7 @@ export class PdfPagesController {
 			changed,
 			current: current ?? Math.min(this.view.current, Math.max(0, ids.length - 1)),
 			announcement: host === null ? "" : pageChangeAnnouncement(host.t, change),
+			crop: null,
 			...(tagged ? { taggedNotice: true } : {})
 		})
 	}
@@ -394,8 +429,27 @@ export class PdfPagesController {
 		this.host?.edit(change, dropped)
 	}
 
+	// Runs a change that turns, moves, adds, removes or crops pages, which may wait for the editor (its start, a save).
+	private runChange(change: (session: PdfEditSessionModel) => Promise<unknown>): void {
+		const host = this.host
+
+		if (host === null) return
+
+		const ended = (): void => {
+			this.changes--
+
+			if (this.changes === 0) this.set({ changing: false })
+		}
+
+		this.changes++
+
+		if (!this.view.changing) this.set({ changing: true })
+
+		host.edit(session => change(session).finally(ended), ended)
+	}
+
 	rotate(pages: readonly number[], degrees: 90 | -90): void {
-		this.run(async session => {
+		this.runChange(async session => {
 			const result = await session.dispatch("pages.rotate", { pages, degrees })
 
 			this.changed(
@@ -413,7 +467,7 @@ export class PdfPagesController {
 			return
 		}
 
-		this.run(async session => {
+		this.runChange(async session => {
 			const count = session.getSnapshot().state.pageCount
 			const result = await session.dispatch("pages.delete", { pages })
 
@@ -422,7 +476,7 @@ export class PdfPagesController {
 	}
 
 	duplicate(pages: readonly number[]): void {
-		this.run(async session => {
+		this.runChange(async session => {
 			const count = session.getSnapshot().state.pageCount
 			const result = await session.dispatch("pages.duplicate", { pages })
 
@@ -434,7 +488,7 @@ export class PdfPagesController {
 	move(order: readonly number[]): void {
 		const moved = this.targets()
 
-		this.run(async session => {
+		this.runChange(async session => {
 			const result = await session.dispatch("pages.move", { order })
 			const position = order.indexOf(moved[0] ?? 0)
 			const current = Math.max(0, order.indexOf(this.view.current))
@@ -448,7 +502,7 @@ export class PdfPagesController {
 	// Crops `pages` by `margins` (points off each side of each page as it shows); `removeOutside` also deletes what
 	// lies outside.
 	crop(pages: readonly number[], margins: CropMargins, removeOutside: boolean): void {
-		this.run(async session => {
+		this.runChange(async session => {
 			const result = removeOutside
 				? await session.dispatch("crop.removeOutside", { pages, margins })
 				: await session.dispatch("crop.set", { pages, margins })
@@ -459,7 +513,7 @@ export class PdfPagesController {
 
 	// Crops each page to what it draws.
 	cropToContent(pages: readonly number[]): void {
-		this.run(async session => {
+		this.runChange(async session => {
 			this.cropped(await session.dispatch("crop.toContent", { pages, padding: 0 }))
 		})
 	}
@@ -474,7 +528,6 @@ export class PdfPagesController {
 			{ kind: "rotated", pages: result.pages }
 		)
 		this.set({
-			crop: null,
 			announcement:
 				host === null || count === 0
 					? ""
@@ -526,7 +579,7 @@ export class PdfPagesController {
 	insertBlank(): void {
 		const at = this.insertAt()
 
-		this.run(async session => {
+		this.runChange(async session => {
 			const count = session.getSnapshot().state.pageCount
 			const result = await session.dispatch("pages.insertBlank", { at, count: 1 })
 
@@ -544,7 +597,7 @@ export class PdfPagesController {
 
 		const at = this.insertAt()
 
-		this.run(async session => {
+		this.runChange(async session => {
 			const bytes = new Uint8Array(await file.arrayBuffer())
 			const count = session.getSnapshot().state.pageCount
 			// Moved to the engine, not copied (up to PDF_INSERT_IMAGE_MAX_BYTES): nothing here reads it again.
@@ -593,7 +646,7 @@ export class PdfPagesController {
 	insertPdf(source: PdfInsertSource): void {
 		const at = this.insertAt()
 
-		this.run(async session => {
+		this.runChange(async session => {
 			let password: string | undefined
 
 			for (let attempt = 0; ; attempt++) {
