@@ -1,7 +1,6 @@
 import type { DocxTextColor, DocxValuesSnapshot } from "@filen/office/core/docx/edit"
 import { foldDigit } from "@filen/office/core/pdfedit/pageRanges"
 import { HIGHLIGHT_SWATCHES, fromTwips, single, type DocxLengthUnit, type DocxSwatch } from "@/features/preview/components/docxEditor.logic"
-import { i18n } from "@/lib/i18n"
 
 // The Font group's editable boxes: what a typed size or font name applies. And the Paragraph dialogs' By field.
 
@@ -11,10 +10,19 @@ export const DOCX_MAX_HALF_POINTS = 3276
 
 const SIZE_TEXT = /^(?:\d+(?:[.,]\d*)?|[.,]\d+)$/u
 
+const sizeFormats = new Map<string | undefined, Intl.NumberFormat>()
+
 // A size in points as the pickers show it, by the browser's region unless `locale` is given: ungrouped, as
 // parseFontSize reads a separator as the decimal one.
 export function fontSizeText(halfPoints: number, locale?: string): string {
-	return i18n.format(halfPoints / 2, "number(useGrouping: false)", locale)
+	let format = sizeFormats.get(locale)
+
+	if (format === undefined) {
+		format = new Intl.NumberFormat(locale, { useGrouping: false })
+		sizeFormats.set(locale, format)
+	}
+
+	return format.format(halfPoints / 2)
 }
 
 // A size typed in points (any script's digits; a point, comma or Arabic decimal separator) as half-points, rounded to

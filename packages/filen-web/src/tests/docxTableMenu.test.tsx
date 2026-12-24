@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 
+import "@/lib/i18n"
 import "@/tests/support/officeKeys"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"

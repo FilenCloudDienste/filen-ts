@@ -6,6 +6,7 @@ import "@/lib/i18n"
 import type { ModelLoad } from "@/features/preview/workers/model3d.worker"
 import type { ReferenceResolver } from "@/features/preview/lib/referenceResolver"
 import { linkedFileItem } from "@/tests/fixtures/sdk"
+import { setNumberRegion } from "@/tests/support/numberRegion"
 
 // The 3D viewer's states: the model with its toolbar, the notice and information for references not loaded, the
 // fallback cards (no worker WebGL, unreadable, too large, too complex) with View source for text formats only.
@@ -129,6 +130,15 @@ describe("Model3dViewer", () => {
 
 		expect(await screen.findByText("Triangles")).toBeTruthy()
 		expect(screen.getByText("wood.png")).toBeTruthy()
+	})
+
+	it("writes the model's size as the browser's region does", async () => {
+		setNumberRegion("de-DE")
+		scene.next = () => Promise.resolve(outcome("ready", { info: { ...INFO, size: [1.5, 1234, 3] } }))
+		await renderViewer("part.stl")
+		;(await screen.findByRole("button", { name: "Info" })).click()
+
+		expect(await screen.findByText("1,5 × 1.234 × 3")).toBeTruthy()
 	})
 
 	it("serves no reference past the cap left by the model", async () => {

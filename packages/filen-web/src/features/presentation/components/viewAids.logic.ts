@@ -47,11 +47,20 @@ export function submittedSpacing(text: string, current: number, unit: DocxLength
 	return text.trim() === gridSpacingText(current, unit) ? current : parseGridSpacing(text, unit)
 }
 
-// A length (EMU, its sign dropped) in `unit` for the rulers' and guides' readouts.
-export function lengthReadout(emu: number, unit: DocxLengthUnit, locale: string): string {
-	return new Intl.NumberFormat(locale, {
+// A length (EMU, its sign dropped) in `unit` for the rulers' and guides' readouts: the number as the browser's region
+// writes it, the unit in the UI language.
+export function lengthReadout(emu: number, unit: DocxLengthUnit, language: string): string {
+	const length = Math.abs(emu) / emuPer(unit)
+	const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 }).format(length)
+
+	// Ungrouped, so the integer is one part; the same decimals as `number`, so the unit has its plural.
+	return new Intl.NumberFormat(language, {
 		style: "unit",
 		unit: unit === "in" ? "inch" : "centimeter",
-		maximumFractionDigits: 2
-	}).format(Math.abs(emu) / emuPer(unit))
+		maximumFractionDigits: 2,
+		useGrouping: false
+	})
+		.formatToParts(length)
+		.map(({ type, value }) => (type === "integer" ? number : type === "decimal" || type === "fraction" ? "" : value))
+		.join("")
 }

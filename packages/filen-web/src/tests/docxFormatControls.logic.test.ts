@@ -11,6 +11,7 @@ import {
 	specialIndent,
 	typedFont
 } from "@/features/preview/components/docxFormatControls.logic"
+import { setNumberRegion } from "@/tests/support/numberRegion"
 
 // The Font group's editable boxes: a size typed in points as w:sz half-points within Word's 1 to 1638 pt, and a font
 // name typed as a listed font or as itself; and the Paragraph dialog's By field as its special indent changes.
@@ -56,6 +57,13 @@ describe("a size as the box shows it", () => {
 		expect(fontSizeText(21, "fa")).toBe("\u06f1\u06f0\u066b\u06f5")
 		expect(fontSizeText(21, "de")).toBe("10,5")
 		expect(fontSizeText(2400, "en")).toBe("1200")
+	})
+
+	it("follows the browser's region by default, still without grouping", () => {
+		setNumberRegion("de-DE")
+
+		expect(fontSizeText(21)).toBe("10,5")
+		expect(fontSizeText(2400)).toBe("1200")
 	})
 
 	it("is read from a keyboard's own digits", () => {

@@ -1,5 +1,6 @@
 import { useEffect, useEffectEvent, useRef, useState, useSyncExternalStore } from "react"
 import type { Note } from "@filen/sdk-rs"
+import { driveItemName } from "@filen/shared"
 import type { DriveItem } from "@/features/drive/lib/item"
 import { createListenerSet } from "@/lib/listenerSet"
 import { DocumentTextBuilder } from "@/lib/documentText"
@@ -100,9 +101,20 @@ export function activeDocumentKey(entry: Pick<ActiveDocument, "item">): string {
 	return itemKey(entry.item)
 }
 
+function itemName(item: ActiveDocument["item"]): string | null {
+	return "note" in item ? (item.note.title ?? null) : driveItemName(item)
+}
+
 // Two entries a subscriber cannot tell apart (the reader aside, which reads the publisher's latest engine) share one.
 function signatureOf(entry: Omit<ActiveDocument, "token" | "reader">): string {
-	return JSON.stringify([itemKey(entry.item), entry.kind, entry.position, entry.selection?.chars ?? null, entry.editable])
+	return JSON.stringify([
+		itemKey(entry.item),
+		itemName(entry.item),
+		entry.kind,
+		entry.position,
+		entry.selection?.chars ?? null,
+		entry.editable
+	])
 }
 
 export function getActiveDocument(): ActiveDocument | null {

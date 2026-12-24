@@ -18,6 +18,7 @@ import { drawingCrop, setDrawingCrop } from "@/features/preview/components/docxD
 import { DocxDrawingPress, DocxObjectHandles } from "@/features/preview/components/docxObjectHandles"
 import { DocxDrawingMenu, DocxPictureCrop } from "@/features/preview/components/docxDrawingMenu"
 import { DocxFieldChip } from "@/features/preview/components/docxFieldChip"
+import { setNumberRegion } from "@/tests/support/numberRegion"
 import "@/lib/i18n"
 
 // Pictures on the pages: a press selects one and shows its frame and handles; a handle drags into one resize,
@@ -336,14 +337,14 @@ describe("DocxObjectHandles", () => {
 })
 
 describe("DocxDrawingMenu and DocxPictureCrop", () => {
-	function renderGroup(surface: "pages" | "reflow", readOnly = false) {
+	function renderGroup(surface: "pages" | "reflow", readOnly = false, drawing?: DocxDrawingContext) {
 		const execute = vi.fn()
 		const requestInput = vi.fn()
 
 		render(
 			<DocxDrawingMenu
 				commands={slotCommands("picture")}
-				items={drawingItems(slotCommands("picture"), surface)}
+				items={drawingItems(slotCommands("picture"), surface, drawing)}
 				theme={[]}
 				snapshot={snapshot(drawingAt(5))}
 				readOnly={readOnly}
@@ -377,6 +378,14 @@ describe("DocxDrawingMenu and DocxPictureCrop", () => {
 		fireEvent.click(screen.getByRole("button", { name: "Rotate" }))
 		fireEvent.click(await screen.findByRole("menuitem", { name: "Rotate left 90°" }))
 		expect(execute).toHaveBeenLastCalledWith({ type: "drawing.rotate", by: 270 })
+	})
+
+	it("writes the outline weights as the browser's region does", async () => {
+		setNumberRegion("de-DE")
+		renderGroup("pages", false, drawingAt(5))
+		fireEvent.click(screen.getByRole("button", { name: "Shape outline" }))
+
+		expect(await screen.findByRole("button", { name: "1,5 pt" })).toBeTruthy()
 	})
 
 	it("offers a shape's fill, outline, text and stacking order, and none of them for a picture", async () => {

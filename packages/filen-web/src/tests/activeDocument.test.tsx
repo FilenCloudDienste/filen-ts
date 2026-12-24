@@ -5,18 +5,21 @@ import type { ReactNode } from "react"
 import { act, renderHook } from "@testing-library/react"
 import type { ByteOrigin } from "@/lib/sdk/byteOrigin"
 import {
+	activeDocumentKey,
 	clearActiveDocument,
 	elementSelection,
 	getActiveDocument,
 	publishActiveDocument,
 	subscribeActiveDocument,
 	usePublishActiveDocument,
+	type ActiveDocument,
 	type ActiveDocumentPublication,
 	type DocumentReader
 } from "@/lib/activeDocument"
 import { PreviewDocumentContext, previewDocumentItem, usePublishPreviewDocument } from "@/features/preview/lib/activeDocumentScope"
 import { PreviewByteOriginProvider } from "@/features/preview/lib/accessMode"
-import { mockFile, mockFileItem } from "@/tests/fixtures/sdk"
+import { mockNote } from "@/tests/fixtures/notes"
+import { mockFile, mockFileItem, ownedFileItem } from "@/tests/fixtures/sdk"
 
 // The open-document store: one entry, replaced by whoever published last, cleared only by its own publisher, and
 // announced only when what a subscriber sees changed. Viewers publish through a hook, a frame at most, and only for
@@ -166,6 +169,35 @@ describe("usePublishActiveDocument", () => {
 		expect(getActiveDocument()).not.toBeNull()
 		rerender({ ready: false })
 		expect(getActiveDocument()).toBeNull()
+	})
+
+	it.each<[string, ActiveDocument["item"], ActiveDocument["item"]]>([
+		[
+			"a renamed file",
+			ownedFileItem("old.pdf", "application/pdf", { uuid: "aaaa-a-a-a" }),
+			ownedFileItem("new.pdf", "application/pdf", { uuid: "aaaa-a-a-a" })
+		],
+		[
+			"a retitled note",
+			{ kind: "note", note: mockNote({ uuid: "aaaa-a-a-a", title: "old" }) },
+			{ kind: "note", note: mockNote({ uuid: "aaaa-a-a-a", title: "new" }) }
+		]
+	])("follows %s, which stays the same document", async (_, before, after) => {
+		const { rerender } = renderHook(
+			({ named }) => {
+				usePublishActiveDocument(named, publication(1))
+			},
+			{
+				initialProps: { named: before }
+			}
+		)
+
+		await frames()
+		expect(getActiveDocument()?.item).toBe(before)
+		rerender({ named: after })
+		await frames()
+		expect(getActiveDocument()?.item).toBe(after)
+		expect(activeDocumentKey({ item: after })).toBe(activeDocumentKey({ item: before }))
 	})
 })
 

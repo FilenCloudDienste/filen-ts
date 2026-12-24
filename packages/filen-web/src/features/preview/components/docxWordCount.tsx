@@ -63,12 +63,12 @@ async function statistics(editor: PagedEditor, notes: boolean): Promise<DocxWord
 }
 
 export function DocxWordCountDialog({ editor, store, open, onOpenChange }: DocxWordCountDialogProps) {
-	const { t, i18n } = useTranslation("preview")
+	const { t } = useTranslation("preview")
 	const checkboxId = useId()
 	// Word's default: they count.
 	const [notes, setNotes] = useState(true)
 	const [stats, setStats] = useState<DocxWordCountStats | null>(null)
-	const number = new Intl.NumberFormat(i18n.language)
+	const number = new Intl.NumberFormat()
 	const changeOpen = (next: boolean): void => {
 		onOpenChange(next)
 

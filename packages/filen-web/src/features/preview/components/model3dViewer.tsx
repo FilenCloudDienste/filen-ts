@@ -57,7 +57,7 @@ const FORMAT_LABELS: Record<ModelFormat, string> = {
 const NEGLIGIBLE_SIDE = 1e-6
 
 function InfoPanel({ item, scene }: { item: DriveItem; scene: SceneLoad }) {
-	const { t, i18n } = useTranslation("preview")
+	const { t } = useTranslation("preview")
 	const { load, references } = scene
 	const info = load.info
 	const format = modelFormat(itemTypeExtension(item))
@@ -66,7 +66,7 @@ function InfoPanel({ item, scene }: { item: DriveItem; scene: SceneLoad }) {
 
 	if (info !== null) {
 		const largest = Math.max(...info.size)
-		const length = new Intl.NumberFormat(i18n.language, { maximumSignificantDigits: 4 })
+		const length = new Intl.NumberFormat(undefined, { maximumSignificantDigits: 4 })
 
 		sections.push({
 			title: t("previewModelInfoModel"),

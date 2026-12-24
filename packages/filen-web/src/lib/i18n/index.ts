@@ -75,6 +75,25 @@ void i18n.use(initReactI18next).init({
 	}
 })
 
+type NumberOptions = Pick<Intl.NumberFormatOptions, "style" | "minimumFractionDigits">
+
+const numberFormats = new Map<string, Intl.NumberFormat>()
+
+// {{value, number}} follows the browser's region, as every other number does, where i18next's own formatter follows
+// the UI language. `options` holds all of t()'s options beside the format's, so only the two in use are read, and
+// they alone key the cache: the catalogs give the style, a call's formatParams the minimumFractionDigits.
+i18n.services.formatter?.add("number", (value: number, _language, { style, minimumFractionDigits }: NumberOptions) => {
+	const key = `${style ?? ""} ${String(minimumFractionDigits ?? "")}`
+	let format = numberFormats.get(key)
+
+	if (format === undefined) {
+		format = new Intl.NumberFormat(undefined, { style, minimumFractionDigits })
+		numberFormats.set(key, format)
+	}
+
+	return format.format(value)
+})
+
 // Screen readers, hyphenation and spellcheck read the page language.
 i18n.on("languageChanged", language => {
 	if (typeof document !== "undefined") {

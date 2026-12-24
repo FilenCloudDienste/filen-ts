@@ -3,6 +3,7 @@ import { act, renderHook } from "@testing-library/react"
 import { describe, expect, it } from "vitest"
 import { DEFAULT_SLIDE_GRID } from "@filen/office/core/presentation"
 import type { PresentationStore } from "@filen/office/react/presentation"
+import { setNumberRegion } from "@/tests/support/numberRegion"
 import { setViewAidsShown, useViewAidsShown } from "@/features/presentation/components/viewAids"
 import {
 	gridSpacingText,
@@ -53,6 +54,16 @@ describe("presentation view aids", () => {
 	it("reads a guide's distance in the unit, its sign dropped", () => {
 		expect(lengthReadout(-914_400, "in", "en-US")).toBe("1 in")
 		expect(lengthReadout(450_000, "cm", "en-US")).toBe("1.25 cm")
+	})
+
+	it("writes a guide's distance in the browser region's numbers and the UI language's unit", () => {
+		setNumberRegion("ru-RU")
+		expect(lengthReadout(914_400, "cm", "en")).toBe("2,54 cm")
+		expect(lengthReadout(450_000_000, "cm", "en")).toBe("1\u00a0250 cm")
+
+		setNumberRegion("en-US")
+		expect(lengthReadout(914_400, "cm", "ru")).toBe("2.54 см")
+		expect(lengthReadout(2_322_576, "in", "pl")).toBe("2.54 cala")
 	})
 
 	it("keeps the shown aids per deck, the guides as the file shows them until toggled", () => {

@@ -1,18 +1,25 @@
 // @vitest-environment jsdom
 
-import { afterEach, describe, expect, it, vi } from "vitest"
-import { act, fireEvent, render, screen } from "@testing-library/react"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { i18n } from "@/lib/i18n"
-import { VideoEditPanel, type VideoEditTab } from "@/features/preview/videoEdit/components/videoEditPanel"
+import type { VideoEditTab } from "@/features/preview/videoEdit/components/videoEditPanel"
 import type { TimeRange } from "@/features/preview/videoEdit/types"
+import { setNumberRegion } from "@/tests/support/numberRegion"
 import { recipeFor, sourceInfo } from "@/tests/support/videoEditRecipe"
 
-// The panel's numbers and track languages follow the UI language: the speed chips and the gain read as the locale
-// writes them, and a track's ISO code is named. Typed selection times stay inside the video.
+// In a German browser: the speed chips and the gain read as its region writes them, whatever the UI language, and a
+// track's ISO code is named in the UI language. Typed selection times stay inside the video.
 
 const noop = vi.fn()
 
-function renderPanel(tab: VideoEditTab, selection: TimeRange | null = null, onSelection: (range: TimeRange | null) => void = noop) {
+async function renderPanel(
+	tab: VideoEditTab,
+	selection: TimeRange | null = null,
+	onSelection: (range: TimeRange | null) => void = noop
+): Promise<void> {
+	const { VideoEditPanel } = await import("@/features/preview/videoEdit/components/videoEditPanel")
+
 	render(
 		<VideoEditPanel
 			idBase="panel"
@@ -46,14 +53,20 @@ function renderPanel(tab: VideoEditTab, selection: TimeRange | null = null, onSe
 	)
 }
 
+// The panel's formats are built as it loads, with the first render.
+beforeEach(() => {
+	setNumberRegion("de-DE")
+})
+
 afterEach(async () => {
+	cleanup()
 	await act(() => i18n.changeLanguage("en"))
 })
 
 describe("VideoEditPanel in German", () => {
 	it("writes the speed chips with the locale's decimal separator", async () => {
 		await act(() => i18n.changeLanguage("de"))
-		renderPanel("speed")
+		await renderPanel("speed")
 
 		expect(screen.getByText("0,25×")).toBeTruthy()
 		expect(screen.queryByText("0.25×")).toBeNull()
@@ -61,20 +74,27 @@ describe("VideoEditPanel in German", () => {
 
 	it("writes the gain signed with one decimal, and names a track's language", async () => {
 		await act(() => i18n.changeLanguage("de"))
-		renderPanel("audio")
+		await renderPanel("audio")
 
 		expect(screen.getAllByText("+3,5 dB").length).toBeGreaterThan(0)
 		expect(screen.getByText(/1 · Deutsch$/)).toBeTruthy()
 		// A code nothing names stays as it was.
 		expect(screen.getByText(/2 · zzz$/)).toBeTruthy()
 	})
+
+	it("writes the numbers the same under an English UI", async () => {
+		await renderPanel("speed")
+
+		expect(screen.getByRole("tab", { name: "Speed" })).toBeTruthy()
+		expect(screen.getByText("0,25×")).toBeTruthy()
+	})
 })
 
 describe("VideoEditPanel's selection fields", () => {
-	function commit(label: string, value: string): TimeRange | null | undefined {
+	async function commit(label: string, value: string): Promise<TimeRange | null | undefined> {
 		const onSelection = vi.fn<(range: TimeRange | null) => void>()
 
-		renderPanel("trim", { start: 10, end: 20 }, onSelection)
+		await renderPanel("trim", { start: 10, end: 20 }, onSelection)
 
 		const field = screen.getByLabelText(label)
 
@@ -86,14 +106,14 @@ describe("VideoEditPanel's selection fields", () => {
 		return onSelection.mock.calls[0]?.[0]
 	}
 
-	it("stops an In time short of the Out time", () => {
-		const range = commit(i18n.t("previewVideoEditSelectionIn", { ns: "preview" }), "00:25")
+	it("stops an In time short of the Out time", async () => {
+		const range = await commit(i18n.t("previewVideoEditSelectionIn", { ns: "preview" }), "00:25")
 
 		expect(range?.start).toBeCloseTo(19.9)
 		expect(range?.end).toBe(20)
 	})
 
-	it("stops an Out time at the end of the video", () => {
-		expect(commit(i18n.t("previewVideoEditSelectionOut", { ns: "preview" }), "99:00")).toEqual({ start: 10, end: 60 })
+	it("stops an Out time at the end of the video", async () => {
+		expect(await commit(i18n.t("previewVideoEditSelectionOut", { ns: "preview" }), "99:00")).toEqual({ start: 10, end: 60 })
 	})
 })

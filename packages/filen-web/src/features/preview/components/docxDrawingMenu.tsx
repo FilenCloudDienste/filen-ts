@@ -129,7 +129,7 @@ export function DocxPictureCrop(props: DocxToolbarSlotProps) {
 }
 
 export function DocxDrawingMenu(props: DocxDrawingMenuProps) {
-	const { t, i18n } = useTranslation("preview")
+	const { t } = useTranslation("preview")
 	const { snapshot, readOnly, execute, requestInput, items } = props
 	const drawing = snapshot?.context.drawing ?? null
 	const pos = drawing?.pos ?? null
@@ -206,7 +206,7 @@ export function DocxDrawingMenu(props: DocxDrawingMenuProps) {
 					disabled={off("drawing.outline")}
 				>
 					{close => {
-						const numbers = new Intl.NumberFormat(i18n.language)
+						const numbers = new Intl.NumberFormat()
 
 						return (
 							<>

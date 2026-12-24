@@ -102,22 +102,11 @@ const TEXT_COLORS: readonly { color: string; labelKey: PreviewKey }[] = [
 	{ color: "#3b82f6", labelKey: "previewVideoEditColorBlue" }
 ]
 
+// Numbers follow the browser's region: the gain signed with one decimal, the speed with up to two.
+const GAIN_FORMAT = new Intl.NumberFormat(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 1, signDisplay: "exceptZero" })
+const SPEED_FORMAT = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 })
+
 // Why a control is off: this browser cannot save it.
-// The gain (signed, one decimal) and speed (up to two decimals) formats of the UI language, built once per language.
-let numberFormats: { language: string; gain: Intl.NumberFormat; speed: Intl.NumberFormat } | null = null
-
-function numberFormatsFor(language: string): { gain: Intl.NumberFormat; speed: Intl.NumberFormat } {
-	if (numberFormats?.language !== language) {
-		numberFormats = {
-			language,
-			gain: new Intl.NumberFormat(language, { minimumFractionDigits: 1, maximumFractionDigits: 1, signDisplay: "exceptZero" }),
-			speed: new Intl.NumberFormat(language, { maximumFractionDigits: 2 })
-		}
-	}
-
-	return numberFormats
-}
-
 function Unavailable(props: { show: boolean; text: string }) {
 	return props.show ? <p className="rounded-xl bg-muted px-3 py-2 text-xs text-muted-foreground">{props.text}</p> : null
 }
@@ -167,7 +156,6 @@ export interface VideoEditPanelProps {
 export function VideoEditPanel(props: VideoEditPanelProps) {
 	const { t, i18n } = useTranslation("preview")
 	const { recipe, info, unavailable } = props
-	const formats = numberFormatsFor(i18n.language)
 	const duration = info.duration
 	const output = outputDuration(recipe.keep, recipe.speed)
 	const first = recipe.keep[0]
@@ -534,7 +522,7 @@ export function VideoEditPanel(props: VideoEditPanelProps) {
 										disabled={recipe.audio.mute || unavailable.has("gain")}
 										format={value =>
 											t("previewVideoEditGainValue", {
-												gain: formats.gain.format(clampGain(value))
+												gain: GAIN_FORMAT.format(clampGain(value))
 											})
 										}
 										onChange={value => {
@@ -599,7 +587,7 @@ export function VideoEditPanel(props: VideoEditPanelProps) {
 											props.onChange(current => ({ ...current, speed }))
 										}}
 									>
-										{t("previewVideoEditSpeedValue", { speed: formats.speed.format(speed) })}
+										{t("previewVideoEditSpeedValue", { speed: SPEED_FORMAT.format(speed) })}
 									</Chip>
 								))}
 							</div>
@@ -611,7 +599,7 @@ export function VideoEditPanel(props: VideoEditPanelProps) {
 							max={MAX_SPEED}
 							step={0.05}
 							neutral={1}
-							format={value => t("previewVideoEditSpeedValue", { speed: formats.speed.format(clampSpeed(value)) })}
+							format={value => t("previewVideoEditSpeedValue", { speed: SPEED_FORMAT.format(clampSpeed(value)) })}
 							onChange={value => {
 								props.onChange(current => ({ ...current, speed: clampSpeed(value) }), "speed")
 							}}
