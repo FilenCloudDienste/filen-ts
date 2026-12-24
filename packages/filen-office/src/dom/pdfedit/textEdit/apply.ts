@@ -109,16 +109,7 @@ export function applyAddText(
 
 // Indices into `chars` of the target's glyphs; null when one is not on the page (any more).
 function locate(chars: readonly StextChar[], wanted: readonly TextEditChar[]): Set<number> | null {
-	const byKey = new Map<string, number[]>()
-
-	chars.forEach((char, index) => {
-		const key = charKey(char)
-		const list = byKey.get(key)
-
-		if (list === undefined) byKey.set(key, [index])
-		else list.push(index)
-	})
-
+	const byKey = indicesByKey(chars)
 	const selected = new Set<number>()
 
 	for (const char of wanted) {
@@ -130,6 +121,20 @@ function locate(chars: readonly StextChar[], wanted: readonly TextEditChar[]): S
 	}
 
 	return selected
+}
+
+function indicesByKey(chars: readonly StextChar[]): Map<string, number[]> {
+	const byKey = new Map<string, number[]>()
+
+	chars.forEach((char, index) => {
+		const key = charKey(char)
+		const list = byKey.get(key)
+
+		if (list === undefined) byKey.set(key, [index])
+		else list.push(index)
+	})
+
+	return byKey
 }
 
 // Rounding can put the same pen position on either side of a 1/100 pt boundary.
@@ -189,29 +194,31 @@ function sameLine(a: StextChar, b: StextChar): boolean {
 }
 
 function removedExactly(before: readonly StextChar[], selected: ReadonlySet<number>, after: readonly StextChar[]): boolean {
-	const remaining = new Map<string, number>()
+	if (after.length !== before.length - selected.size) return false
 
-	for (const char of after) {
-		const key = charKey(char)
-
-		remaining.set(key, (remaining.get(key) ?? 0) + 1)
-	}
-
-	const expected = new Map<string, number>()
+	const byKey = indicesByKey(after)
+	const taken = new Set<number>()
+	// Matched last: none takes a glyph another one stands at exactly.
+	const rounded: StextChar[] = []
 
 	before.forEach((char, index) => {
 		if (selected.has(index)) return
 
-		const key = charKey(char)
+		const same = byKey.get(charKey(char))?.pop()
 
-		expected.set(key, (expected.get(key) ?? 0) + 1)
+		if (same === undefined) rounded.push(char)
+		else taken.add(same)
 	})
 
-	if (after.length !== before.length - selected.size) return false
+	return rounded.every(char => {
+		const same = nearby(after, char, taken)
 
-	for (const [key, count] of expected) if (remaining.get(key) !== count) return false
+		if (same === undefined) return false
 
-	return true
+		taken.add(same)
+
+		return true
+	})
 }
 
 function detachRedactions(page: Mupdf.PDFPage): DetachedRedact[] {

@@ -14,6 +14,7 @@ import {
 	type TextFitOutcome
 } from "../../dom/pdfedit/textEdit"
 import { allChars, readStext } from "../../dom/pdfedit/textEdit/stext"
+import { targetOf } from "../../dom/pdfedit/textEdit/target"
 import { matchPdfFont } from "../../core/pdfedit/fontMatch"
 import { isTagged } from "../../dom/pdfedit/formState"
 import { nodeFontAssets } from "../sheetPdfFixtures"
@@ -41,6 +42,21 @@ const SECOND_Y = 150
 function target(document: mupdf.PDFDocument, point: readonly [number, number], unit: "block" | "line" = "line"): TextEditTarget {
 	const page = document.loadPage(0)
 	const hit = hitTestText(page, point, { unit })
+
+	page.destroy()
+
+	if (hit.kind !== "target") throw new Error(`No target: ${hit.kind}`)
+
+	return hit.target
+}
+
+// The whole of the page's first block, also where its lines stand side by side: no hit gives that, it is for
+// fitTextEdit alone.
+function firstBlock(document: mupdf.PDFDocument): TextEditTarget {
+	const page = document.loadPage(0)
+	const stext = readStext(page)
+	const bounds = page.getBounds()
+	const hit = targetOf(stext, stext.blocks[0]?.lines ?? [], bounds[2], bounds[3])
 
 	page.destroy()
 
@@ -88,6 +104,39 @@ function inOperation<T extends { status: string }>(document: mupdf.PDFDocument, 
 function near(chars: ReturnType<typeof pageChars>, c: string, x: number, y: number): boolean {
 	return chars.some(char => char.c === c && Math.abs(char.x - x) < 0.05 && Math.abs(char.y - y) < 0.05)
 }
+
+// Lines of Helvetica 11 from (72, 722) down, all but the last spaced out to `width`.
+function justified(lines: readonly string[], width: number): string {
+	const font = new mupdf.Font("Helvetica")
+	const widthOf = (text: string): number =>
+		Array.from(text).reduce((sum, char) => sum + font.advanceGlyph(font.encodeCharacter(char.codePointAt(0) ?? 0), 0) * 11, 0)
+	const rows = lines.map((line, index) => {
+		const space = index === lines.length - 1 ? 0 : (width - widthOf(line)) / (line.split(" ").length - 1)
+
+		return `${space.toFixed(3)} Tw 1 0 0 1 72 ${String(722 - index * 13)} Tm (${line}) Tj`
+	})
+
+	return `BT /F1 11 Tf ${rows.join(" ")} ET`
+}
+
+const LEASE = [
+	"Mietsache waehrend der gesamten Mietdauer pfleglich zu",
+	"behandeln und dem Vermieter jeden Schaden unverzueglich",
+	"schriftlich anzuzeigen. Der Vermieter ist fuer die",
+	"Instandhaltung des Daches, der Aussenwaende und der",
+	"Versorgungsleitungen verantwortlich, soweit nichts anderes",
+	"vereinbart wurde."
+]
+
+// Set at 230, the gaps of several of its lines are above each other.
+const REPAIRS = [
+	"Der Vermieter verpflichtet sich, die Wohnung in",
+	"einem vertragsgemaessen Zustand zu",
+	"uebergeben und waehrend der gesamten",
+	"Mietdauer zu erhalten. Schoenheitsreparaturen",
+	"uebernimmt der Mieter nach Ablauf",
+	"angemessener Fristen auf eigene Kosten."
+]
 
 describe("hit-testing text", () => {
 	it("reads a line's text, size, colour and matched font", () => {
@@ -164,6 +213,377 @@ describe("hit-testing text", () => {
 		expect(hitTestText(page, [76, LINE_Y - 4], { unit: "block" })).toEqual({ kind: "refused", reason: "cantEdit" })
 		page.destroy()
 		document.destroy()
+	})
+
+	describe("where text prints over other text", () => {
+		const BODY = "BT /F1 12 Tf 14 TL 72 722 Td (First line of the body text on this page) Tj T* [(and its)-700(second)-700(line)] TJ ET"
+		const MARK = "0.8 g BT /F1 90 Tf 0.7071 0.7071 -0.7071 0.7071 130 230 Tm (CONFIDENTIAL) Tj ET 0 g"
+		const OVER_MARK = "BT /F1 12 Tf 14 TL 250 450 Td (Body text over the mark) Tj T* [(more)-700(of)-700(it)] TJ ET"
+		const middle = (char: ReturnType<typeof pageChars>[number] | undefined): readonly [number, number] => {
+			if (char === undefined) throw new Error("No such glyph")
+
+			return [(char.quad[0] + char.quad[6]) / 2, (char.quad[1] + char.quad[7]) / 2]
+		}
+
+		it.each([
+			["under", `${MARK} ${BODY} ${OVER_MARK}`],
+			["over", `${BODY} ${OVER_MARK} ${MARK}`]
+		])("takes the body text, not a mark drawn %s it", (_name, content) => {
+			const document = makeDocument({ pages: [{ content }] })
+			const chars = pageChars(document, 0)
+			const marks = chars.filter(char => char.size > 80)
+			const body = chars.filter(char => char.size < 80 && char.c !== " ")
+			// Along and across the mark's baseline, relative to its glyph.
+			const isUnderMark = ([x, y]: readonly [number, number]): boolean =>
+				marks.some(({ quad: [ulx, uly, urx, ury, llx, lly] }) => {
+					const share = (toX: number, toY: number): number =>
+						((x - ulx) * (toX - ulx) + (y - uly) * (toY - uly)) / ((toX - ulx) ** 2 + (toY - uly) ** 2)
+
+					return [share(urx, ury), share(llx, lly)].every(part => part > 0 && part < 1)
+				})
+
+			expect(body.filter(char => isUnderMark(middle(char))).length).toBeGreaterThan(5)
+
+			for (const unit of ["block", "line"] as const)
+				for (const char of body) expect(target(document, middle(char), unit).text).not.toContain("CONFIDENTIAL")
+
+			const under = body.filter(char => isUnderMark(middle(char)))[0]
+
+			expect(target(document, middle(under), "block").text).toBe("Body text over the mark\nmore of it")
+
+			// A gap without a glyph of its own.
+			const gap = chars.findIndex(char => char.c === "e" && chars[chars.indexOf(char) + 1]?.c === "o" && char.size < 80)
+			const [before, after] = [chars[gap], chars[gap + 1]]
+
+			expect(before?.y).toBeCloseTo(842 - 436, 1)
+			expect(target(document, [((before?.quad[2] ?? 0) + (after?.quad[0] ?? 0)) / 2, 842 - 440], "line").text).toBe("more of it")
+			document.destroy()
+		})
+
+		it("takes the mark for a click on it, and nothing for one on a blank spot of its box", () => {
+			const document = makeDocument({ pages: [{ content: `${MARK} ${BODY}` }] })
+			const mark = target(document, middle(pageChars(document, 0).find(char => char.c === "F" && char.size > 80)), "block")
+			const page = document.loadPage(0)
+
+			expect(mark.text).toBe("CONFIDENTIAL")
+			expect(mark.angle).toBeCloseTo(-45, 1)
+			for (const unit of ["block", "line"] as const) {
+				expect(hitTestText(page, [150, 842 - 600], { unit })).toEqual({ kind: "none" })
+				expect(hitTestText(page, [500, 842 - 260], { unit })).toEqual({ kind: "none" })
+			}
+			page.destroy()
+			document.destroy()
+		})
+
+		it.each([
+			["of no size", "BT /F1 0 Tf 300 300 Td (zero) Tj ET"],
+			["of no width", "BT /F1 12 Tf 0 Tz 300 300 Td (zero) Tj ET"],
+			["scaled to nothing", "q 0 0 0 0 300 300 cm BT /F1 12 Tf (zero) Tj ET Q"]
+		])("never takes text %s", (_name, hidden) => {
+			const document = makeDocument({ pages: [{ content: `${BODY} ${hidden}` }] })
+			const page = document.loadPage(0)
+
+			for (const unit of ["block", "line"] as const) {
+				expect(target(document, [76, LINE_Y - 4], unit).text).toContain("First line")
+				expect(hitTestText(page, [400, 300], { unit })).toEqual({ kind: "none" })
+			}
+			page.destroy()
+			document.destroy()
+		})
+
+		it("refuses for the text under the point alone", () => {
+			// The square Type 3 glyph is larger than the text it stands behind.
+			const document = makeDocument({
+				pages: [{ content: "BT /F3 60 Tf 72 700 Td (AAAA) Tj ET BT /F1 12 Tf 80 712 Td (Label) Tj ET" }]
+			})
+			const page = document.loadPage(0)
+
+			expect(target(document, [84, 842 - 716], "block").text).toBe("Label")
+			expect(hitTestText(page, [150, 842 - 716])).toEqual({ kind: "refused", reason: "cantEdit" })
+			page.destroy()
+			document.destroy()
+		})
+	})
+
+	describe("where lines of a block stand side by side", () => {
+		const COLUMNS = [72, 172, 272] as const
+		const ROWS = [
+			["Name", "Amount", "Date"],
+			["Alice", "10.00", "Monday"],
+			["Bob", "250.00", "Friday"]
+		] as const
+		const table = (leading: number): string =>
+			`BT /F1 12 Tf ${ROWS.flatMap((row, index) => row.map((cell, column) => `1 0 0 1 ${String(COLUMNS[column])} ${String(722 - index * leading)} Tm (${cell}) Tj`)).join(" ")} ET`
+
+		it.each([14, 18])("takes only the cell under the point, or the nearest one, with rows %d points apart", leading => {
+			for (const rotate of [0, 90] as const) {
+				const document = makeDocument({ pages: [{ content: table(leading), rotate }] })
+				// The page shown turned clockwise.
+				const shown = (x: number, y: number): readonly [number, number] => (rotate === 0 ? [x, y] : [842 - y, x])
+
+				for (const [index, row] of ROWS.entries()) {
+					for (const [column, cell] of row.entries()) {
+						const [x, y] = [COLUMNS[column] ?? 0, LINE_Y + index * leading]
+
+						// On the letters, at the top of the capitals, before the next cell.
+						for (const [dx, dy] of [
+							[4, -4],
+							[4, -8],
+							[4, 0],
+							[55, -4]
+						] as const) {
+							if (column === 2 && dx === 55) continue
+
+							const edit = target(document, shown(x + dx, y + dy), "block")
+
+							expect(edit.text).toBe(cell)
+							expect(edit.frame.width).toBeNull()
+							expect(edit.frame.lineHeight).toBeCloseTo(14.4, 1)
+						}
+
+						if (column > 0) expect(target(document, shown(x - 5, y - 4), "block").text).toBe(cell)
+					}
+				}
+
+				document.destroy()
+			}
+		})
+
+		it("takes a cell of a table under a title that runs over its columns", () => {
+			const title = "1 0 0 1 72 736 Tm (Everything the customer paid until the end of May) Tj"
+			const document = makeDocument({ pages: [{ content: table(14).replace("Tf", `Tf ${title}`) }] })
+
+			expect(target(document, [176, LINE_Y + 10], "block").text).toBe("10.00")
+			expect(target(document, [176, LINE_Y - 4], "block").text).toBe("Amount")
+			expect(target(document, [76, LINE_Y - 18], "block").text).toBe("Everything the customer paid until the end of May")
+			document.destroy()
+
+			const total = "BT /F1 12 Tf 14 TL 72 722 Td (Everything paid until the end of May) Tj T* (Total) Tj 130 0 Td (99.00) Tj ET"
+			const row = makeDocument({ pages: [{ content: total }] })
+
+			expect(target(row, [204, LINE_Y + 10], "block").text).toBe("99.00")
+			row.destroy()
+		})
+
+		const LINES = [
+			"The parties agreed on the terms below, which hold for",
+			"the whole time that the contract runs and end with it",
+			"on the last day of the year unless both of them agree",
+			"to go on with it for another year from that day on"
+		]
+
+		interface Layout {
+			readonly name: string
+			readonly lines: readonly string[]
+			readonly rows: readonly (readonly (readonly [number, string])[])[]
+		}
+		// [x, text] of each cell.
+		const LAYOUTS: readonly Layout[] = [
+			{
+				name: "a list under a paragraph",
+				lines: LINES.slice(0, 3),
+				rows: [
+					[
+						[72, "-"],
+						[90, "First item"]
+					],
+					[
+						[72, "-"],
+						[90, "Second item"]
+					]
+				]
+			},
+			{
+				name: "narrow columns under two lines",
+				lines: LINES.slice(0, 2),
+				rows: [
+					[
+						[72, "Item"],
+						[132, "Amount"],
+						[192, "Date"]
+					],
+					[
+						[72, "Rent"],
+						[132, "900.00"],
+						[192, "May"]
+					]
+				]
+			},
+			{
+				name: "wider columns under four lines",
+				lines: LINES,
+				rows: [
+					[
+						[72, "Name"],
+						[162, "Amount"]
+					],
+					[
+						[72, "Alice"],
+						[162, "10.00"]
+					]
+				]
+			},
+			{
+				name: "a cell that reaches under the gap above it",
+				lines: LINES,
+				rows: [
+					[
+						[72, "Rent"],
+						[190, "900.00"]
+					],
+					[
+						[72, "Water and power"],
+						[190, "80.00"]
+					]
+				]
+			},
+			{
+				name: "one item under a paragraph",
+				lines: LINES,
+				rows: [
+					[
+						[72, "1."],
+						[102, "Only item"]
+					]
+				]
+			}
+		]
+
+		it.each(LAYOUTS)("takes only the cell or item under the point: $name", ({ lines, rows }) => {
+			for (const above of [true, false]) {
+				const from = above ? lines.length : 0
+				const texts = [
+					...lines.map((text, index) => [72, 722 - (index + (above ? 0 : rows.length)) * 14, text] as const),
+					...rows.flatMap((row, index) => row.map(([x, text]) => [x, 722 - (from + index) * 14, text] as const))
+				].sort((a, b) => b[1] - a[1])
+				const content = texts.map(([x, y, text]) => `1 0 0 1 ${String(x)} ${String(y)} Tm (${text}) Tj`).join(" ")
+				const document = makeDocument({ pages: [{ content: `BT /F1 12 Tf ${content} ET` }] })
+				const page = document.loadPage(0)
+
+				expect(readStext(page).blocks).toHaveLength(1)
+				page.destroy()
+
+				for (const [x, y, text] of texts)
+					expect(target(document, [x + 1, 842 - y - 4], "block").text).toBe(lines.includes(text) ? lines.join("\n") : text)
+
+				document.destroy()
+			}
+		})
+
+		it("takes a label's value between other lines, and the first line of a clause without its number", () => {
+			const labels =
+				"BT /F1 12 Tf 72 722 Td (Invoice number) Tj 108 0 Td (12345) Tj -108 -14 Td (Date) Tj 108 0 Td (1 May 2026) Tj -108 -14 Td (Payable within fourteen days of the date) Tj 0 -14 Td (by transfer to the account under this line) Tj ET"
+			const invoice = makeDocument({ pages: [{ content: labels }] })
+
+			expect(target(invoice, [184, LINE_Y - 4], "block").text).toBe("12345")
+			expect(target(invoice, [76, LINE_Y + 10], "block").text).toBe("Date")
+			expect(target(invoice, [76, LINE_Y + 24], "block").text).toBe(
+				"Payable within fourteen days of the date\nby transfer to the account under this line"
+			)
+			invoice.destroy()
+
+			const clause =
+				"BT /F1 12 Tf 72 722 Td (1.) Tj 36 0 Td (The first line of a numbered clause that) Tj -36 -14 Td (goes on under its number and ends here) Tj ET"
+			const contract = makeDocument({ pages: [{ content: clause }] })
+
+			expect(target(contract, [112, LINE_Y - 4], "block").text).toBe("The first line of a numbered clause that")
+			expect(target(contract, [76, LINE_Y + 10], "block").text).toBe("goes on under its number and ends here")
+			contract.destroy()
+		})
+
+		it("keeps a paragraph whole though a word drawn shorter leaves a hole in a line", () => {
+			const content =
+				"BT /F1 12 Tf 14 TL 72 722 Td (The parties agreed to it on 1 May 2026) Tj T* (that the) Tj 90 0 Td (are all paid) Tj -90 -14 Td (within a month) Tj ET"
+			const document = makeDocument({ pages: [{ content }] })
+
+			expect(target(document, [76, LINE_Y - 4], "block").text).toBe(
+				"The parties agreed to it on 1 May 2026\nthat the\nare all paid\nwithin a month"
+			)
+			document.destroy()
+		})
+
+		it("keeps a justified paragraph whole though its words stand far apart, but not a grid of evenly wide gaps", () => {
+			for (const [lines, width] of [
+				[LEASE, 300],
+				[REPAIRS, 230]
+			] as const) {
+				const paragraph = makeDocument({ pages: [{ content: justified(lines, width) }] })
+				const page = paragraph.loadPage(0)
+
+				// Words of some lines are lines of their own to MuPDF.
+				expect(readStext(page).blocks[0]?.lines.length).toBeGreaterThan(lines.length)
+				page.destroy()
+
+				for (const y of lines.keys())
+					expect(target(paragraph, [76, LINE_Y - 4 + y * 13], "block").text.replace(/\s+/g, " ")).toBe(lines.join(" "))
+
+				paragraph.destroy()
+			}
+
+			const rows = ["1111 2222 3333 4444", "5555 6666 7777 8888", "9999 1111 2222 3333"]
+			const grid = makeDocument({ pages: [{ content: justified([...rows, "0"], 200) }] })
+
+			expect(target(grid, [76, LINE_Y - 4], "block").text.trim()).toBe("1111")
+			expect(target(grid, [76, LINE_Y + 9], "block").text.trim()).toBe("5555")
+			grid.destroy()
+		})
+
+		it("keeps a paragraph whole though every line has a hole, but not rows whose cells line up at an edge", () => {
+			// Each line's text, where the text after its hole starts, and that text.
+			const block = (rows: readonly (readonly [string, number, string])[]): string =>
+				`BT /F1 12 Tf ${rows.map(([before, x, after], index) => `1 0 0 1 72 ${String(722 - index * 14)} Tm (${before}) Tj 1 0 0 1 ${String(x)} ${String(722 - index * 14)} Tm (${after}) Tj`).join(" ")} ET`
+			const paragraph = makeDocument({
+				pages: [
+					{
+						content: block([
+							["The deal", 160, "between both of the parties ends on the last day"],
+							["or of the set", 170, "period that they agreed on."]
+						])
+					}
+				]
+			})
+
+			expect(target(paragraph, [76, LINE_Y - 4], "block").text).toBe(
+				"The deal\nbetween both of the parties ends on the last day\nor of the set\nperiod that they agreed on."
+			)
+			paragraph.destroy()
+
+			// The amounts end at one edge: a digit is 6.672 points wide, the point half of that.
+			const amounts = [
+				["Rent for the rooms on the first floor", 330 - 5.5 * 6.672, "900.00"],
+				["Water, power and heating of the rooms", 330 - 4.5 * 6.672, "80.00"],
+				["Cleaning of the stairs and hall", 330 - 6.5 * 6.672, "1200.00"]
+			] as const
+			const table = makeDocument({ pages: [{ content: block(amounts) }] })
+
+			amounts.forEach(([label, x, amount], index) => {
+				expect(target(table, [76, LINE_Y - 4 + index * 14], "block").text).toBe(label)
+				expect(target(table, [x + 2, LINE_Y - 4 + index * 14], "block").text).toBe(amount)
+			})
+			table.destroy()
+		})
+
+		it("takes the lines of an item, or its bullet, and a whole paragraph beside blanks", () => {
+			const bullet = "BT /F1 12 Tf 14 TL 72 722 Td (-) Tj 18 0 Td (First line of it) Tj T* (second line) Tj ET"
+			const list = makeDocument({ pages: [{ content: bullet }] })
+
+			for (const y of [LINE_Y - 4, LINE_Y + 10]) {
+				expect(target(list, [94, y], "block").text).toBe("First line of it\nsecond line")
+				expect(target(list, [94, y], "line").text).not.toContain("\n")
+			}
+			expect(target(list, [73, LINE_Y - 4], "block").text).toBe("-")
+			list.destroy()
+
+			const blanks = "BT /F1 12 Tf 72 722 Td (First line of it) Tj 200 0 Td ( ) Tj -200 -14 Td (second line) Tj 200 0 Td ( ) Tj ET"
+			const paragraph = makeDocument({ pages: [{ content: blanks }] })
+
+			expect(
+				target(paragraph, [76, LINE_Y - 4], "block")
+					.text.split("\n")
+					.filter(line => line.trim() !== "")
+			).toEqual(["First line of it", "second line"])
+			paragraph.destroy()
+		})
 	})
 })
 
@@ -249,6 +669,18 @@ describe("replacing text", () => {
 		document.destroy()
 	})
 
+	it("lays out no text in boxes for a script whose font does not load", async () => {
+		const document = makeDocument({ pages: [{ content: LATIN_CONTENT }] })
+		const edit = target(document, [76, LINE_Y - 4])
+		const offline = {
+			open: (file: string) => (file.startsWith("noto/") ? Promise.reject(new Error("offline")) : nodeFontAssets.open(file))
+		}
+
+		await expect(prepareTextEdit(edit, "नमस्ते", offline)).rejects.toThrow()
+		expect(await prepareTextEdit(edit, "Hello", offline)).not.toBeNull()
+		document.destroy()
+	})
+
 	it("aborts when removing the text would take a neighbour with it", () => {
 		// "B" drawn 7 pt back over "A": its glyph box overlaps A's, so no quad can hold A without catching B.
 		const document = makeDocument({ pages: [{ content: "BT /F1 12 Tf 72 722 Td [(A) 580 (B) ( tail)] TJ ET" }] })
@@ -267,6 +699,24 @@ describe("replacing text", () => {
 		expect(pageString(document, 0)).toBe(original)
 		expect(document.canUndo()).toBe(false)
 		document.destroy()
+	})
+
+	it("removes a word though the glyphs after it come back a rounding step away", () => {
+		const lines = [
+			"The over Quarterly for team jumps while prepared finance fox dog being",
+			"lazy are by quick the invoices review The over Quarterly for team",
+			"prepared finance fox dog being the brown lazy are by quick the"
+		]
+		const content = `BT /F1 9.96 Tf 13.27 TL 1 0 0 1 72.713 760.313 Tm ${lines.map(line => `(${line}) Tj`).join(" T* ")} ET`
+
+		for (const text of ["fox", "dog", "for"]) {
+			const document = makeDocument({ pages: [{ content }] })
+			const edit = word(target(document, [80, 842 - 763], text === "for" ? "block" : "line"), text)
+
+			expect(applyTextEdit(mupdf, document, 0, edit, null)).toEqual({ status: "applied", pages: [0] })
+			expect(pageChars(document, 0)).toHaveLength(lines.join("").length - text.length)
+			document.destroy()
+		}
 	})
 
 	it("previews the removal in an abandoned operation, the file and journal unchanged", () => {
@@ -445,9 +895,9 @@ describe("text that no longer fits where it stood", () => {
 	const ROW = "BT /F1 12 Tf 72 722 Td (Unit price) Tj 150 0 Td (Amount) Tj 100 0 Td (99) Tj ET"
 	const TABLE = `${ROW} BT /F1 12 Tf 72 706 Td (Next row) Tj 150 0 Td (Two) Tj 100 0 Td (100) Tj ET`
 
-	// `from` of the block at `point` changed to `to`, as the editor applies it.
-	async function edit(document: mupdf.PDFDocument, from: string, to: string, point: readonly [number, number]) {
-		const before = target(document, point, "block")
+	// `from` of the block at `point` (or of the page's first) changed to `to`, as the editor applies it.
+	async function edit(document: mupdf.PDFDocument, from: string, to: string, point: readonly [number, number] | "first block") {
+		const before = point === "first block" ? firstBlock(document) : target(document, point, "block")
 		const start = before.text.indexOf(from)
 
 		expect(start).toBeGreaterThanOrEqual(0)
@@ -478,7 +928,7 @@ describe("text that no longer fits where it stood", () => {
 		content: string,
 		from: string,
 		to: string,
-		point: readonly [number, number] = [76, LINE_Y - 4],
+		point: readonly [number, number] | "first block" = [76, LINE_Y - 4],
 		expected: TextFitOutcome = "applied",
 		// Edits applied before it, one by one.
 		earlier: readonly (readonly [string, string])[] = []
@@ -552,6 +1002,17 @@ describe("text that no longer fits where it stood", () => {
 		expect(rows[1]?.replaced).toBeLessThan("second line of it".length)
 	})
 
+	it("lays out a justified paragraph again for a longer word in a loosely spaced line", { timeout: TIMEOUT }, async () => {
+		for (const [lines, width, y, from, to] of [
+			[LEASE, 300, 26, "schriftlich", "schriftlichs and"],
+			[REPAIRS, 230, 13, "Zustand", "Zustand derselben"]
+		] as const) {
+			const rows = await change(justified(lines, width), from, to, [76, LINE_Y - 4 + y])
+
+			expect(rows.map(row => row.text).join(" ")).toBe(lines.join(" ").replace(from, to))
+		}
+	})
+
 	it("wraps the block again when the line would leave it", { timeout: TIMEOUT }, async () => {
 		const content =
 			"BT /F1 12 Tf 14 TL 72 722 Td (Hello brave new world, here is a full line) Tj T* (second line of it) Tj T* (and the third) Tj ET"
@@ -576,6 +1037,27 @@ describe("text that no longer fits where it stood", () => {
 		expect(rows[1]?.x).toBeCloseTo(72, 0)
 	})
 
+	it.each([
+		["two lines", ["deal", "set"]],
+		["three lines", ["deal", "set", "plan"]],
+		["all lines but the last", ["deal", "set", "plan", "sum"]]
+	])("lays out a paragraph's line again after a word became shorter on %s", { timeout: TIMEOUT }, async (_name, shorter) => {
+		const lines = [
+			"The agreement between both of the parties ends on the last day",
+			"of the settlement period that was fixed by both of the parties",
+			"under the arrangement that the first contract of theirs names",
+			"for the settlement of all that one of them owes to the other",
+			"according to the first contract."
+		]
+		const words = ["agreement", "settlement", "arrangement", "settlement"]
+		const content = `BT /F1 12 Tf 14 TL 72 722 Td ${lines.map(line => `(${line}) Tj`).join(" T* ")} ET`
+		const earlier = shorter.map((word, index) => [words[index] ?? "", word] as const)
+		const rows = await change(content, "deal", "settled contract", undefined, "applied", earlier)
+		const expected = lines.map((line, index) => line.replace(words[index] ?? "", old => shorter[index] ?? old))
+
+		expect(rows.map(row => row.text).join(" ")).toBe(expected.join(" ").replace("deal", "settled contract"))
+	})
+
 	it("moves a paragraph's later lines down for a line break, its widest line kept whole", { timeout: TIMEOUT }, async () => {
 		const rows = await change(PARAGRAPH, "line", "\nline")
 
@@ -587,21 +1069,39 @@ describe("text that no longer fits where it stood", () => {
 	})
 
 	it("keeps a table's other cells in their columns", { timeout: TIMEOUT }, async () => {
-		const wider = await change(TABLE, "Unit", "Single unit")
+		const wider = await change(TABLE, "Unit", "Single unit", "first block")
 
 		expect(wider.map(row => row.text)).toEqual(["Single unit priceAmount99", "Next rowTwo100"])
 		expect(wider[0]?.replaced).toBe("Unit price".length)
 
-		// Wider than its column: the cells after it on the row move, the next row stays.
-		const wide = await change(TABLE, "price", "price of the whole thing sold here")
+		// Wider than its column: the cells after it on the row move, the next row stays. A cell opened by a click has no
+		// others to move and is refused, as in the next test.
+		const wide = await change(TABLE, "price", "price of the whole thing sold here", "first block")
 
 		expect(wide.map(row => row.text)).toEqual(["Unit price of the whole thing sold here Amount 99", "Next rowTwo100"])
 
 		// A line break stays in its cell.
-		const broken = await change(ROW, "price", "\nprice")
+		const broken = await change(ROW, "price", "\nprice", "first block")
 
 		expect(broken.map(row => row.text)).toEqual(["UnitAmount99", "price"])
 		expect(broken[1]?.x).toBeCloseTo(72, 0)
+	})
+
+	it("edits a cell of a table on its own, never over its neighbours", { timeout: TIMEOUT }, async () => {
+		const amount = [226, LINE_Y - 4] as const
+		const rows = await change(TABLE, "Amount", "Sum due", amount)
+
+		expect(rows.map(row => row.text)).toEqual(["Unit priceSum due99", "Next rowTwo100"])
+
+		const gone = await change(TABLE, "Amount", "", amount)
+
+		expect(gone.map(row => row.text)).toEqual(["Unit price99", "Next rowTwo100"])
+
+		for (const text of ["Amount that is due by the end", "Amount\ndue"]) {
+			const kept = await change(TABLE, "Amount", text, amount, "crowded")
+
+			expect(kept.map(row => row.text)).toEqual(["Unit priceAmount99", "Next rowTwo100"])
+		}
 	})
 
 	const LIST =
@@ -616,7 +1116,7 @@ describe("text that no longer fits where it stood", () => {
 		["words after a list item", LIST, "\n-\nSecond", ", (much)\n-\nSecond", ["-First item, (much)", "-Second item", "-Third item"]],
 		["a word after the last item", LIST, "Third item", "Third item more", ["-First item", "-Second item", "-Third item more"]]
 	])("keeps the rows of a table or list for %s", { timeout: TIMEOUT }, async (_name, content, from, to, expected) => {
-		const rows = await change(content, from, to)
+		const rows = await change(content, from, to, "first block")
 
 		expect(rows.map(row => row.text)).toEqual(expected)
 		expect(rows[0]?.replaced).toBeLessThanOrEqual("Third item".length)
@@ -628,7 +1128,7 @@ describe("text that no longer fits where it stood", () => {
 		["a new line after a list's first item", LIST, "\n-\nSecond", "\nmore\n-\nSecond"],
 		["two cells at once", TABLE, "Unit price\nAmount\n99", "Item price\nAmount\n98"]
 	])("refuses what would cover or misplace the other rows: %s", { timeout: TIMEOUT }, async (_name, content, from, to) => {
-		const rows = await change(content, from, to, undefined, "crowded")
+		const rows = await change(content, from, to, "first block", "crowded")
 
 		expect(rows.map(row => row.text)).toEqual(
 			content === TABLE ? ["Unit priceAmount99", "Next rowTwo100"] : ["-First item", "-Second item", "-Third item"]
@@ -645,7 +1145,7 @@ describe("text that no longer fits where it stood", () => {
 		["the last cells of a row", ROW, "\nAmount\n99", ["Unit price"]],
 		["the end of a cell and the next one", TABLE, " price\nAmount", ["Unit99", "Next rowTwo100"]]
 	])("takes out %s and leaves the others where they are", { timeout: TIMEOUT }, async (_name, content, from, expected) => {
-		const rows = await change(content, from, "")
+		const rows = await change(content, from, "", "first block")
 
 		expect(rows.map(row => row.text)).toEqual(expected)
 		rows.forEach(row => {
@@ -658,7 +1158,7 @@ describe("text that no longer fits where it stood", () => {
 			(name, index) =>
 				`1 0 0 1 72 ${String(722 - index * 16)} Tm (${name}) Tj 1 0 0 1 222 ${String(722 - index * 16)} Tm (${String(index)}) Tj`
 		)
-		const rows = await change(`BT /F1 12 Tf ${cells.join(" ")} ET`, "Apricot\n1\nAvocado", "Avocado")
+		const rows = await change(`BT /F1 12 Tf ${cells.join(" ")} ET`, "Apricot\n1\nAvocado", "Avocado", "first block")
 
 		expect(rows.map(row => row.text)).toEqual(["Apple0", "Avocado2"])
 		expect(rows[1]?.y).toBeCloseTo(LINE_Y + 32, 0)
@@ -670,14 +1170,14 @@ describe("text that no longer fits where it stood", () => {
 		["a list, as other lines", LIST, "-\nFirst item\n-\nSecond item\n-\nThird item", "Nothing\nto list", ["Nothing", "to list"]],
 		["a numbered line", "BT /F1 12 Tf 72 722 Td (1.) Tj 30 0 Td (Introduction) Tj ET", "\nIntroduction", " Overview", ["1. Overview"]]
 	])("sets new text in place of %s", { timeout: TIMEOUT }, async (_name, content, from, to, expected) => {
-		const rows = await change(content, from, to)
+		const rows = await change(content, from, to, "first block")
 
 		expect(rows.map(row => row.text)).toEqual(expected)
 		expect(rows[0]?.x).toBeCloseTo(72, 0)
 	})
 
 	it("refuses to set every cell of a row anew at once, one under the other", { timeout: TIMEOUT }, async () => {
-		const rows = await change(ROW, "Unit price\nAmount\n99", "Item\nTotal\n98", undefined, "crowded")
+		const rows = await change(ROW, "Unit price\nAmount\n99", "Item\nTotal\n98", "first block", "crowded")
 
 		expect(rows.map(row => row.text)).toEqual(["Unit priceAmount99"])
 	})
@@ -714,7 +1214,7 @@ describe("text that no longer fits where it stood", () => {
 
 		await change(`${line} ${next(702)}`, " new", "\nnew", undefined, "crowded")
 		// The last item's new line.
-		await change(`${LIST} BT /F1 12 Tf 72 674 Td (Next paragraph) Tj ET`, "Third item", "Third\nitem", undefined, "crowded")
+		await change(`${LIST} BT /F1 12 Tf 72 674 Td (Next paragraph) Tj ET`, "Third item", "Third\nitem", "first block", "crowded")
 	})
 
 	it.each([
@@ -897,7 +1397,7 @@ describe("text that no longer fits where it stood", () => {
 	})
 
 	it("lays out a bullet's own lines for a line break in it", { timeout: TIMEOUT }, async () => {
-		const rows = await change(BULLET, " of the", "\nof the")
+		const rows = await change(BULLET, " of the", "\nof the", "first block")
 
 		expect(rows.map(row => row.text)).toEqual(["-First line", "of the bullet", "second line of it", "third line"])
 		rows.forEach((row, index) => {
@@ -905,10 +1405,33 @@ describe("text that no longer fits where it stood", () => {
 			expect(row.y).toBeCloseTo(LINE_Y + index * 14, 0)
 		})
 
-		const last = await change(LIST, "Third item", "Third\nitem")
+		const last = await change(LIST, "Third item", "Third\nitem", "first block")
 
 		expect(last.map(row => row.text)).toEqual(["-First item", "-Second item", "-Third", "item"])
 		expect(last[3]?.x).toBeCloseTo(90, 0)
+	})
+
+	it("wraps an item, or a paragraph above a list, again when clicked", { timeout: TIMEOUT }, async () => {
+		const item =
+			"BT /F1 12 Tf 14 TL 72 722 Td (-) Tj 18 0 Td (The first item of the list has a long text) Tj T* (and this is its second line.) Tj ET"
+		const wrapped = await change(item, "a long text", "a long and very detailed text by hand", [94, LINE_Y - 4])
+
+		expect(wrapped.length).toBe(3)
+		expect(wrapped.map(row => row.text).join(" ")).toBe(
+			"-The first item of the list has a long and very detailed text by hand and this is its second line."
+		)
+		wrapped.slice(1).forEach(row => {
+			expect(row.x).toBeCloseTo(90, 0)
+		})
+
+		const paragraph =
+			"BT /F1 12 Tf 14 TL 72 722 Td (The parties agreed on the terms below, which hold) Tj T* (for a year) Tj T* (-) Tj 18 0 Td (First item) Tj ET"
+		const rows = await change(paragraph, "agreed", "agreed in writing")
+
+		expect(rows).toHaveLength(3)
+		expect(rows.map(row => row.text).join(" ")).toBe(
+			"The parties agreed in writing on the terms below, which hold for a year -First item"
+		)
 	})
 
 	it("lets short lines under each other grow past the longest, up to the text beside them", { timeout: TIMEOUT }, async () => {

@@ -6,6 +6,7 @@ import {
 	lineEndAt,
 	narrowTarget,
 	onNextRow,
+	paragraphOf,
 	ROW_CLEARANCE,
 	SAME_ROW,
 	WORD_GAP,
@@ -293,28 +294,19 @@ function paragraphAt(
 ): (TextEditTarget & { readonly start: number; readonly end: number; readonly rows: number }) | null {
 	const { size } = target
 	const [dx, dy] = target.frame.direction
-	const startEdge = ({ frame }: TextEditTarget): number =>
-		along(frame.origin[0], frame.origin[1], point(target), dx, dy) + (frame.end ?? 0)
-	const continues = (index: number): boolean => {
-		const line = lines[index]
-		const above = lines[index - 1]
+	const starts = lines.map(({ target: { frame } }) => {
+		const { origin, end = 0 } = frame
 
-		return (
-			line !== undefined &&
-			above !== undefined &&
-			isUnder(above, line) &&
-			Math.abs(startEdge(line.target) - startEdge(above.target)) <= SAME_ROW * size &&
-			lines.every(other => other === line || onNextRow(point(other.target), point(line.target), size, dx, dy))
-		)
-	}
-	let first = lines.findIndex(line => from <= line.end)
-	let last = lines.findIndex(line => to <= line.end)
-
-	for (let index = first + 1; index <= last; index++) if (!continues(index)) return null
-
-	while (continues(first)) first--
-	while (continues(last + 1)) last++
-
+		return { x: origin[0] + end * dx, y: origin[1] + end * dy }
+	})
+	const [first, last] = paragraphOf(
+		starts,
+		lines.findIndex(line => from <= line.end),
+		lines.findIndex(line => to <= line.end),
+		size,
+		dx,
+		dy
+	) ?? [-1, -1]
 	const head = lines[first]
 	const tail = lines[last]
 	const run = head === undefined || tail === undefined ? null : narrowTarget(target, head.start, tail.end)
