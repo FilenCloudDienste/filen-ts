@@ -79,16 +79,24 @@ describe("passwords", () => {
 		expect(preparedPassword("­")).toEqual({ ok: false, reason: "emptyPassword" })
 	})
 
-	it("cuts at 127 UTF-8 bytes on a character boundary", () => {
-		const prepared = preparedPassword("é".repeat(100))
-
-		expect(prepared).toEqual({ ok: true, value: "é".repeat(63) })
+	it("keeps a password past 127 UTF-8 bytes whole, for MuPDF to cut", () => {
+		expect(preparedPassword("é".repeat(100))).toEqual({ ok: true, value: "é".repeat(100) })
 	})
 
 	it("tries a password as typed, then prepared", () => {
 		expect(passwordCandidates("ﬁx")).toEqual(["ﬁx", "fix"])
 		expect(passwordCandidates("plain")).toEqual(["plain"])
 		expect(passwordCandidates("")).toEqual([""])
+		// A prohibited character, or nothing left once prepared: only as typed.
+		expect(passwordCandidates("tab\there")).toEqual(["tab\there"])
+		expect(passwordCandidates("\u00AD")).toEqual(["\u00AD"])
+	})
+
+	it("tries a password cut at a character last, only when byte 127 falls inside one", () => {
+		expect(passwordCandidates("я".repeat(64))).toEqual(["я".repeat(64), "я".repeat(63)])
+		expect(passwordCandidates(`ﬁ${"密".repeat(43)}`)).toEqual([`ﬁ${"密".repeat(43)}`, `fi${"密".repeat(43)}`, `fi${"密".repeat(41)}`])
+		expect(passwordCandidates(`a${"я".repeat(64)}`)).toEqual([`a${"я".repeat(64)}`])
+		expect(passwordCandidates("x".repeat(200))).toEqual(["x".repeat(200)])
 	})
 })
 
@@ -124,6 +132,15 @@ describe("planSecurity", () => {
 			ok: false,
 			reason: "samePasswords"
 		})
+		// Readers compare the first 127 bytes only: these differ past them.
+		expect(
+			planSecurity(plain, {
+				kind: "restrict",
+				ownerPassword: `${"я".repeat(64)}a`,
+				openPassword: `${"я".repeat(64)}b`,
+				allowed
+			})
+		).toEqual({ ok: false, reason: "samePasswords" })
 		expect(planSecurity(plain, { kind: "restrict", ownerPassword: "", openPassword: null, allowed })).toEqual({
 			ok: false,
 			reason: "emptyPassword"

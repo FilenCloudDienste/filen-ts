@@ -2,7 +2,7 @@ import type * as Mupdf from "mupdf"
 import { PdfEngineRefusal, type PdfEngineContext } from "./context"
 import type { PdfAccess, PdfDocumentSummary, PdfEngineArgs, PdfEngineOp, PdfEngineValue, PdfOpenResult, PdfPermission } from "./protocol"
 import { PDF_DESKTOP_MEMORY } from "../../core/pdfedit/budget"
-import { saslPrepPassword } from "../../core/pdfwrite/crypto"
+import { passwordCandidates } from "../../core/pdfedit/security"
 import { ANNOTATION_REQUESTS } from "./annotationRequests"
 import { EDIT_REQUESTS, startEdit } from "./editRequests"
 import { FORM_REQUESTS } from "./formRequests"
@@ -75,7 +75,7 @@ function access(result: number): PdfAccess {
 	return (result & 4) !== 0 ? "owner" : (result & 2) !== 0 ? "user" : "none"
 }
 
-// The open's answer, and the form of the password that authenticated (as typed or SASLprep'd): what every later open
+// The open's answer, and the form of the password that authenticated (see passwordCandidates): what every later open
 // of the same bytes authenticates with. Undefined when no password did.
 interface Opened {
 	readonly result: PdfOpenResult
@@ -101,8 +101,7 @@ function opened(document: Mupdf.PDFDocument, password: string | undefined): Open
 
 	if (password === undefined) return { result: { status: "password" }, password: undefined }
 
-	// As typed, then SASLprep'd (an AES-256 password, PDF 32000-2 §7.6.4.3.3): each attempt authenticates anew, so the
-	// last one decides the document's access.
+	// Each attempt authenticates anew, so the last one decides the document's access.
 	for (const candidate of passwordCandidates(password)) {
 		const result = document.authenticatePassword(candidate)
 
@@ -110,18 +109,6 @@ function opened(document: Mupdf.PDFDocument, password: string | undefined): Open
 	}
 
 	return { result: { status: "password" }, password: undefined }
-}
-
-function passwordCandidates(password: string): string[] {
-	let prepared: string | null = null
-
-	try {
-		prepared = saslPrepPassword(password)
-	} catch {
-		// Prohibited characters: only the password as typed can match.
-	}
-
-	return prepared === null || prepared === password ? [password] : [password, prepared]
 }
 
 // The faces for the text of form fields MuPDF has none for, from the edit session's start on.

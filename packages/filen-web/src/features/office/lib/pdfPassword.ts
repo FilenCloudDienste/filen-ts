@@ -1,5 +1,4 @@
-import { preparedPassword } from "@filen/office/core/pdfedit/security"
-import { PdfWriteError, preparePassword } from "@filen/office/core/pdfwrite"
+import { PdfWriteError, preparePassword, samePreparedPassword } from "@filen/office/core/pdfwrite"
 
 // Whether a PDF can be encrypted with `password`: the standard security handler takes it only through SASLprep
 // (ISO 32000-2 §7.6.4.3.3), so a password it prohibits is refused in the prompt, before any export work starts.
@@ -14,10 +13,14 @@ export function pdfPasswordAllowed(password: string): boolean {
 	}
 }
 
-// Equal as the standard security handler stores them (after SASLprep); a password it cannot prepare is compared as typed.
+// Equal as the standard security handler stores them (after SASLprep and its cut at 127 bytes); a password it cannot
+// prepare is compared as typed.
 export function samePdfPassword(a: string, b: string): boolean {
-	const left = preparedPassword(a)
-	const right = preparedPassword(b)
+	try {
+		return samePreparedPassword(a, b)
+	} catch (error) {
+		if (!(error instanceof PdfWriteError)) throw error
 
-	return left.ok && right.ok ? left.value === right.value : a === b
+		return a === b
+	}
 }

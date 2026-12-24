@@ -1,3 +1,4 @@
+import * as pdfjsNode from "pdfjs-dist/legacy/build/pdf.mjs"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import {
 	classifyPdfError,
@@ -9,6 +10,7 @@ import {
 	type PdfRangeTransport
 } from "../dom/pdf/index"
 import { isNonAppleWebKit } from "../dom/pdf/open"
+import { buildSyntheticPdf } from "./pdfWriteFixtures"
 
 interface FakeTask {
 	params: unknown
@@ -257,6 +259,57 @@ describe("openPdf", () => {
 		task.resolve(DOCUMENT)
 		await expect(opening.promise).resolves.toBe(DOCUMENT)
 		expect(tasks).toHaveLength(1)
+	})
+
+	it("tries the other forms of a password over 127 bytes before calling it incorrect", () => {
+		const { pdfjs, tasks } = fakePdfJs()
+		const reasons: string[] = []
+		const opening = openPdf(
+			pdfjs,
+			{ kind: "bytes", bytes: new Uint8Array(1) },
+			{ worker: SCRIPT, onPassword: reason => reasons.push(reason) }
+		)
+		const ask = only(tasks).onPassword as (update: (password: string) => void, reason: number) => void
+		const update = vi.fn()
+		const typed = `ﬁ${"密".repeat(43)}`
+
+		ask(update, 1)
+		expect(opening.password(typed)).toBe(true)
+		ask(update, 2)
+		// Not asked for meanwhile: the attempt is still running.
+		expect(opening.password("early")).toBe(false)
+		ask(update, 2)
+		expect(reasons).toEqual(["required"])
+		ask(update, 2)
+		expect(reasons).toEqual(["required", "incorrect"])
+		expect(update.mock.calls).toEqual([[typed], [`fi${"密".repeat(43)}`], [`fi${"密".repeat(41)}`]])
+
+		// A short one has a single attempt.
+		expect(opening.password("ﬁx")).toBe(true)
+		ask(update, 2)
+		expect(update).toHaveBeenCalledTimes(4)
+		expect(reasons).toEqual(["required", "incorrect", "incorrect"])
+	})
+
+	it("opens a file sealed with a password cut at a character with the password as typed", async () => {
+		const { bytes } = await buildSyntheticPdf({ pages: 1, password: "я".repeat(63) })
+		const reasons: string[] = []
+		const typed = ["wrong", "я".repeat(64)]
+		const opening = openPdf(
+			pdfjsNode,
+			{ kind: "bytes", bytes: new Uint8Array(bytes) },
+			{
+				worker: { kind: "script", src: pdfjsNode.GlobalWorkerOptions.workerSrc },
+				onPassword: reason => {
+					reasons.push(reason)
+					opening.password(typed.shift() ?? "")
+				}
+			}
+		)
+
+		expect((await opening.promise).numPages).toBe(1)
+		expect(reasons).toEqual(["required", "incorrect"])
+		await opening.destroy()
 	})
 
 	it("destroys the task and ignores a password after that", async () => {

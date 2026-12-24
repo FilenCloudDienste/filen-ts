@@ -1,3 +1,6 @@
+import { passwordCandidates } from "../../core/pdfedit/security"
+import { MAX_PASSWORD_BYTES } from "../../core/pdfwrite/crypto"
+import { utf8 } from "../../core/pdfwrite/objects"
 import { PdfWorkerUnavailableError, passwordReason, type PdfPasswordReason } from "./errors"
 import type { PdfDocument, PdfDocumentParams, PdfJs, PdfRangeTransport } from "./types"
 
@@ -59,7 +62,8 @@ export interface PdfOpenOptions {
 	readonly maxImageSize?: number
 	// Largest canvas pdf.js allocates itself, in bytes. Unset: pdf.js's default.
 	readonly canvasMaxAreaInBytes?: number
-	// pdf.js asks for a password: answer through PdfOpening.password (pdf.js waits meanwhile).
+	// pdf.js asks for a password (again only once every form of the last answer failed): answer through
+	// PdfOpening.password (pdf.js waits meanwhile).
 	readonly onPassword: (reason: PdfPasswordReason) => void
 	// A ranged read failed after the document opened (pdf.js never asks for a failed range again).
 	readonly onReadError?: () => void
@@ -131,6 +135,14 @@ export async function readRange(
 	await Promise.all(Array.from({ length: Math.min(inFlight, Math.ceil(total / maxRead)) }, lane))
 
 	return merged
+}
+
+// The other forms of a password (passwordCandidates) to try before it counts as incorrect. Only for one the handler cuts:
+// pdf.js applies SASLprep itself, but a file may hold the password cut at a character.
+function longPasswordForms(password: string): string[] {
+	const forms = passwordCandidates(password)
+
+	return forms.some(form => utf8(form).length > MAX_PASSWORD_BYTES) ? forms.slice(1) : []
 }
 
 function hasInThreadWorker(): boolean {
@@ -271,8 +283,17 @@ export function openPdf<S>(pdfjs: PdfJs<S>, source: PdfSource, options: PdfOpenO
 	const call: PdfDocumentParams = range === undefined ? withWorker : { ...withWorker, range }
 	const task = pdfjs.getDocument(call)
 	let pending: ((password: string) => void) | null = null
+	let untried: string[] = []
 
 	task.onPassword = (update: (password: string) => void, reason: unknown): void => {
+		const next = untried.shift()
+
+		if (next !== undefined) {
+			update(next)
+
+			return
+		}
+
 		pending = update
 		options.onPassword(passwordReason(reason))
 	}
@@ -294,6 +315,7 @@ export function openPdf<S>(pdfjs: PdfJs<S>, source: PdfSource, options: PdfOpenO
 			if (update === null || destroyed) return false
 
 			pending = null
+			untried = longPasswordForms(password)
 			update(password)
 
 			return true

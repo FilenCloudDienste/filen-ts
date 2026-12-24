@@ -28,7 +28,19 @@ import { budget } from "../timing"
 afterEach(stopEngines)
 
 const TIMEOUT = budget(60_000)
-const NASTY = ["pässwörd", "密码", 'a,b=c"d\\e}{', "ﬁx", 'x","encrypt":"none', ",encrypt=none,owner-password=", "🔑 key ✓", '\\"}{,=']
+// Byte 127, where every reader cuts, falls inside a character of both.
+const LONG = ["я".repeat(64), "秘密の合言葉".repeat(8)]
+const NASTY = [
+	...LONG,
+	"pässwörd",
+	"密码",
+	'a,b=c"d\\e}{',
+	"ﬁx",
+	'x","encrypt":"none',
+	",encrypt=none,owner-password=",
+	"🔑 key ✓",
+	'\\"}{,='
+]
 
 interface Session {
 	readonly client: PdfEngineClient
@@ -203,6 +215,25 @@ describe("PDF security engine", () => {
 			expect(wrong.opened).toMatchObject({ status: "open", access: "none" })
 			expect(snapshot(wrong)).toMatchObject({ security: { ownerAccess: false }, restrictions: { owner: false } })
 			expect(await pageText(wrong.client)).toBe("Page 1")
+		},
+		TIMEOUT
+	)
+
+	it(
+		"opens and unlocks a file sealed with a password cut at a character with the password as typed",
+		async () => {
+			const cut = "я".repeat(63)
+			const opened = await session(makePdf({ pages: 1, userPassword: cut }), "я".repeat(64))
+
+			expect(opened.opened).toMatchObject({ status: "open", access: "owner" })
+			expect(snapshot(opened).security).toMatchObject({ openPassword: true, ownerAccess: true })
+
+			const { client } = await session(makePdf({ pages: 1, userPassword: "u", ownerPassword: cut }), "u")
+
+			expect(await client.call("securityUnlock", { password: "я".repeat(64) })).toMatchObject({
+				ok: true,
+				state: { security: { ownerAccess: true } }
+			})
 		},
 		TIMEOUT
 	)

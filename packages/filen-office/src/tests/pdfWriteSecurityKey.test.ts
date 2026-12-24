@@ -133,6 +133,11 @@ describe("PDF permissions and passwords", () => {
 	it("refuses restrictions an owner password equal to the user password, or empty, would lift", async () => {
 		// Its own reason: a configuration refusal, not a password SASLprep prohibits.
 		const refused = expect.objectContaining({ reason: "protection" })
+		// Readers compare the first 127 bytes only: these differ past them.
+		const cut = { userPassword: `${"я".repeat(64)}a`, ownerPassword: `${"я".repeat(64)}b`, permissions: { copy: false } }
+
+		await expect(standardSecurityKey(cut)).rejects.toEqual(refused)
+		expect(pdfProtectionRefusal(cut)).toBe("protection")
 
 		await expect(standardSecurityKey({ userPassword: "x", ownerPassword: "x", permissions: { copy: false } })).rejects.toBeInstanceOf(
 			PdfWriteError

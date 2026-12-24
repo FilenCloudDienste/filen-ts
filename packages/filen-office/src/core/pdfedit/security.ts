@@ -1,5 +1,6 @@
-import { preparePassword } from "../pdfwrite/crypto"
+import { MAX_PASSWORD_BYTES, samePreparedPassword, saslPrepPassword } from "../pdfwrite/crypto"
 import { PdfWriteError } from "../pdfwrite/errors"
+import { utf8 } from "../pdfwrite/objects"
 import { decodeUtf8 } from "../xml/utf8"
 
 // The rules of a PDF's standard security handler as the editor applies them: what encryption a file uses, which
@@ -170,7 +171,8 @@ export type PdfSecurityRefusal =
 	| "emptyPassword"
 	// SASLprep prohibits a character of the password.
 	| "passwordRefused"
-	// The owner password equals the password to open, which would lift the restrictions for everyone who can open it.
+	// The owner password equals the password to open as stored, which would lift the restrictions for everyone who can
+	// open it.
 	| "samePasswords"
 	// The platform cannot prepare passwords (no Unicode normalization).
 	| "platform"
@@ -201,20 +203,19 @@ const KEEP: PdfSecurityPlan = { ok: true, options: { encrypt: "keep" }, changes:
 
 type Prepared = { readonly ok: true; readonly value: string } | { readonly ok: false; readonly reason: PdfSecurityRefusal }
 
-// A password as the AES-256 handler stores it: SASLprep'd, UTF-8, at most 127 bytes (cut at a character).
+// A password as MuPDF is given it for the AES-256 handler: SASLprep'd and whole. MuPDF cuts its UTF-8 at 127 bytes, which
+// may be inside a character, so the cut form is no string; samePreparedPassword compares two passwords as stored.
 export function preparedPassword(password: string): Prepared {
-	let bytes: Uint8Array
+	let value: string
 
 	try {
-		bytes = preparePassword(password)
+		value = saslPrepPassword(password)
 	} catch (error) {
 		if (error instanceof PdfWriteError && error.reason === "password") return { ok: false, reason: "passwordRefused" }
 		if (error instanceof PdfWriteError) return { ok: false, reason: "platform" }
 
 		throw error
 	}
-
-	const value = decodeUtf8(bytes)
 
 	// SASLprep already prohibits controls; nothing MuPDF's option parser would read back differently may reach it.
 	if (!isWriteOptionText(value)) return { ok: false, reason: "passwordRefused" }
@@ -223,12 +224,35 @@ export function preparedPassword(password: string): Prepared {
 }
 
 // The strings to try for a typed password, in order: as typed (what a legacy handler and a writer that does not
-// prepare stored), then SASLprep'd (what an AES-256 writer that does stored). MuPDF converts each to the handler's
-// encoding (PDFDocEncoding up to R4, UTF-8 for R6) but does not apply SASLprep itself.
+// prepare stored), then SASLprep'd (what an AES-256 writer that does stored), then cut at a character (what earlier
+// versions stored). MuPDF converts each to the handler's encoding (PDFDocEncoding up to R4, UTF-8 for R6) but does not
+// apply SASLprep itself.
 export function passwordCandidates(typed: string): readonly string[] {
-	const prepared = typed === "" ? null : preparedPassword(typed)
+	let prepared: string
 
-	return prepared !== null && prepared.ok && prepared.value !== typed ? [typed, prepared.value] : [typed]
+	try {
+		prepared = saslPrepPassword(typed)
+	} catch {
+		// Prohibited characters: only the password as typed can match.
+		return [typed]
+	}
+
+	if (prepared === "") return [typed]
+
+	const cut = characterCut(prepared)
+
+	return [...new Set(cut === null ? [typed, prepared] : [typed, prepared, cut])]
+}
+
+// `prepared` up to its last whole character within the 127 bytes, or null when the cut falls between two characters
+// (or there is none): it then stores what the whole password does.
+function characterCut(prepared: string): string | null {
+	const bytes = utf8(prepared)
+	let end = MAX_PASSWORD_BYTES
+
+	while (((bytes[end] ?? 0) & 0xc0) === 0x80) end--
+
+	return end === MAX_PASSWORD_BYTES ? null : decodeUtf8(bytes, 0, end)
 }
 
 // Why `{ kind: "upgrade" }` cannot be planned, or null. Both passwords must be carried over: the held password is
@@ -321,7 +345,7 @@ export function planSecurity(state: PdfSecurityState, choice: PdfSecurityChoice)
 		const open = preparedPassword(choice.openPassword)
 
 		if (!open.ok) return open
-		if (open.value === owner.value) return { ok: false, reason: "samePasswords" }
+		if (samePreparedPassword(choice.openPassword, choice.ownerPassword)) return { ok: false, reason: "samePasswords" }
 
 		user = open.value
 	}

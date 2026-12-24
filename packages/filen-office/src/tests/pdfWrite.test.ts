@@ -1,3 +1,4 @@
+import * as mupdf from "mupdf"
 import * as pdfjs from "pdfjs-dist/legacy/build/pdf.mjs"
 import { describe, expect, it } from "vitest"
 import { ByteWriter } from "../core/pdfwrite/bytes"
@@ -116,6 +117,20 @@ describe("PDF writer", () => {
 		expect(latin1(bytes)).toContain("/R 6")
 		// Nothing readable outside the encryption: no text strings, no plain content.
 		expect(latin1(bytes)).not.toContain("Synthetic PDF")
+	})
+
+	it.each([
+		["2-byte characters", "я".repeat(64)],
+		["3-byte characters", "秘密の合言葉".repeat(8)],
+		["4-byte characters", "🔑".repeat(32)]
+	])("opens with the password as typed when byte 127 falls inside one of its %s", async (_, password) => {
+		const { bytes } = await buildSyntheticPdf({ pages: 1, password })
+		const document = mupdf.Document.openDocument(bytes, "application/pdf")
+
+		expect((await open(bytes, password)).numPages).toBe(1)
+		expect(document.authenticatePassword(password)).not.toBe(0)
+
+		document.destroy()
 	})
 
 	it("passes JPEG through and turns it upright for its EXIF orientation", async () => {
@@ -772,7 +787,7 @@ describe("PDF writer", () => {
 		expect(Buffer.from(preparePassword("a b­c")).toString()).toBe("a bc")
 		expect(Buffer.from(preparePassword("Ⅸ")).toString()).toBe("IX")
 		expect(preparePassword("x".repeat(200)).length).toBe(127)
-		expect(preparePassword("é".repeat(100)).length).toBe(126)
+		expect(preparePassword("é".repeat(100)).length).toBe(127)
 		expect(() => preparePassword("a\u0007b")).toThrow(PdfWriteError)
 		expect(() => preparePassword("אaב")).toThrow(PdfWriteError)
 		expect(Buffer.from(preparePassword("אב")).length).toBe(4)

@@ -20,6 +20,10 @@ describe("the Encrypt the PDF dialog's rules", () => {
 		expect(pdfProtectionOf(form({ print: "low", openPassword: "same", ownerPassword: "same" })).errors.owner).toBe("same")
 		// Compared as the handler stores them: U+00A0 is a space after SASLprep.
 		expect(pdfProtectionOf(form({ modify: false, openPassword: "a b", ownerPassword: "a b" })).errors.owner).toBe("same")
+		// Readers compare the first 127 bytes only: these differ past them.
+		expect(
+			pdfProtectionOf(form({ copy: false, openPassword: `${"я".repeat(64)}a`, ownerPassword: `${"я".repeat(64)}b` })).errors.owner
+		).toBe("same")
 		expect(pdfProtectionOf(form({ print: "none", copy: false, assemble: false, ownerPassword: "owner" })).protection).toEqual({
 			userPassword: "",
 			ownerPassword: "owner",

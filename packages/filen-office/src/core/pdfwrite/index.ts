@@ -3,6 +3,7 @@ export {
 	hash2B,
 	pdfProtectionRefusal,
 	preparePassword,
+	samePreparedPassword,
 	standardSecurity,
 	type PdfPermissions,
 	type PdfProtection,

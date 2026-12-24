@@ -76,6 +76,17 @@ describe("Protect document rules", () => {
 				form(plain, { mode: "restrict", ownerPassword: "ﬁ", ownerConfirm: "ﬁ", openPassword: "fi", openConfirm: "fi" })
 			)
 		).toMatchObject({ choice: null, errors: { same: true } })
+
+		// Readers compare the first 127 bytes only: these differ past them.
+		const owner = `${"я".repeat(64)}a`
+		const open = `${"я".repeat(64)}b`
+
+		expect(
+			protectChoice(
+				plain,
+				form(plain, { mode: "restrict", ownerPassword: owner, ownerConfirm: owner, openPassword: open, openConfirm: open })
+			)
+		).toMatchObject({ choice: null, errors: { same: true } })
 		expect(
 			protectChoice(plain, form(plain, { mode: "restrict", ownerPassword: "o", ownerConfirm: "o", openConfirm: "x" })).choice
 		).toBeNull()

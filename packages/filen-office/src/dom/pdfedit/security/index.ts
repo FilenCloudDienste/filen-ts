@@ -81,8 +81,8 @@ export function securitySummary(document: Mupdf.PDFDocument, held: PdfHeldAccess
 	}
 }
 
-// Unlocks owner rights with a typed owner password (as typed, then SASLprep'd). On success the document has owner
-// rights (hasPermission grants everything) and the result replaces the session's held access. On failure (a wrong
+// Unlocks owner rights with a typed owner password (in any form of passwordCandidates). On success the document has
+// owner rights (hasPermission grants everything) and the result replaces the session's held access. On failure (a wrong
 // password, or the password to open) the document is authenticated with `held` again, since MuPDF drops all access on
 // a failed attempt, and the result is null. Touches no pages.
 export function unlockOwner(document: Mupdf.PDFDocument, typed: string, held: PdfHeldAccess): PdfHeldAccess | null {
