@@ -145,12 +145,20 @@ const CHROME = EditorView.theme({
 	".cm-gutters": { backgroundColor: "var(--fo-code-gutter-bg, transparent)", color: "var(--fo-code-gutter-fg, #6e7781)", border: "none" },
 	".cm-activeLine, .cm-activeLineGutter": { backgroundColor: "var(--fo-code-active-line, rgba(0, 0, 0, 0.04))" },
 	".cm-cursor, .cm-dropCursor": { borderLeftColor: "var(--fo-code-caret, currentColor)" },
-	"&.cm-focused .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection": {
+	// The focused selector is the base theme's own: a shorter one is less specific and loses to its fixed colour.
+	"&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection": {
 		backgroundColor: "var(--fo-code-selection, color-mix(in oklab, currentColor 18%, transparent))"
 	},
 	".cm-panels": { backgroundColor: "var(--fo-code-panel-bg, #fff)", color: "var(--fo-code-panel-fg, currentColor)" },
 	".cm-panels.cm-panels-top": { borderBottom: "1px solid var(--fo-code-border, #d0d7de)" },
 	".cm-panels.cm-panels-bottom": { borderTop: "1px solid var(--fo-code-border, #d0d7de)" },
+	".cm-tooltip": {
+		backgroundColor: "var(--fo-code-panel-bg, #fff)",
+		color: "var(--fo-code-panel-fg, currentColor)",
+		border: "1px solid var(--fo-code-border, #d0d7de)"
+	},
+	// The shorthand, as the base theme's background is a gradient.
+	".cm-collapsedLines": { background: "var(--fo-code-active-line, rgba(0, 0, 0, 0.04))", color: "var(--fo-code-muted-fg, #6e7781)" },
 	".cm-search": { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "6px", padding: "8px 36px 8px 12px", fontSize: "13px" },
 	".cm-search br": { flexBasis: "100%", height: "0" },
 	".cm-textfield": {

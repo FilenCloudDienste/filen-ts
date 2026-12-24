@@ -200,4 +200,21 @@ describe("the structure tree", () => {
 		await plain.finder.search("gamma", false, { aborted: false })
 		expect(plain.pages[0]?.getTextContent).toHaveBeenCalledWith(undefined)
 	})
+
+	it("searches a tagged document reading only its first page's tree", async () => {
+		const getStructTree = vi.fn(() => Promise.resolve(TREE))
+		const pages = Array.from({ length: 3 }, () => ({
+			getStructTree,
+			getTextContent: vi.fn(() => Promise.resolve({ items: [{ str: "alpha" }] }))
+		}))
+		const finder = new PdfFinder({ numPages: 3, getPage: (page: number) => Promise.resolve(pages[page - 1]) } as never)
+
+		await finder.search("alpha", false, { aborted: false })
+
+		expect(getStructTree).toHaveBeenCalledOnce()
+
+		for (const page of pages) {
+			expect(page.getTextContent).toHaveBeenCalledExactlyOnceWith({ includeMarkedContent: true })
+		}
+	})
 })

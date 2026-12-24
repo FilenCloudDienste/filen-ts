@@ -39,11 +39,12 @@ export function pageStructTree(document: object, page: StructTreePage): Promise<
 	return tree
 }
 
-// Whether the document's text is read with its marked content: decided by its first page with a tree reader asked.
+// Whether the document's text is read with its marked content: decided by its first page with a tree reader asked, so
+// no other page's tree is read for it.
 export async function documentTagged(document: object, page: StructTreePage): Promise<boolean> {
 	if (page.getStructTree === undefined) return false
 
-	return (await pageStructTree(document, page)) !== null || ((await taggedDocuments.get(document)) ?? false)
+	return taggedDocuments.get(document) ?? (await pageStructTree(document, page)) !== null
 }
 
 // The document's id prefix, so two documents in the DOM never share an id.

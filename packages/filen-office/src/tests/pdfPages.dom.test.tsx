@@ -2609,6 +2609,46 @@ describe("usePdfViewer presentation", () => {
 		expect(latest.viewer?.state.spread).toBe("odd")
 		Reflect.deleteProperty(document, "fullscreenElement")
 	})
+
+	it("brings the page back on entering and leaving when neither the zoom nor the spread changes", async () => {
+		const { pdfjs, opened } = fakePdfJs([fakePage([]), fakePage([]), fakePage([])])
+
+		await mount(pdfjs, opened)
+
+		const scroll = stubLayout(400, 400)
+		const scroller = host.firstElementChild as HTMLElement
+		let fullscreen: Element | null = null
+
+		Object.defineProperty(document, "fullscreenElement", { get: () => fullscreen, configurable: true })
+
+		// The view already shows whole pages, so the presentation's fit gives the same zoom.
+		act(() => latest.viewer?.dispatch({ type: "zoom.fitPage" }))
+		await settle()
+
+		const zoom = latest.viewer?.state.scale
+
+		scroll.top += pageElement(2).getBoundingClientRect().top
+		act(() => {
+			scroller.dispatchEvent(new Event("scroll"))
+		})
+		await settle()
+		expect(latest.viewer?.state.page).toBe(2)
+		expect(zoom).toBeGreaterThan(1)
+
+		for (const element of [scroller, null]) {
+			scrolled.length = 0
+			fullscreen = element
+			act(() => {
+				document.dispatchEvent(new Event("fullscreenchange"))
+			})
+			await settle()
+			expect(latest.viewer?.state.presenting).toBe(element !== null)
+			expect(latest.viewer?.state.scale).toBe(zoom)
+			expect(scrolled).toEqual([pageElement(2)])
+		}
+
+		Reflect.deleteProperty(document, "fullscreenElement")
+	})
 })
 
 describe("PdfPages detail canvas", () => {

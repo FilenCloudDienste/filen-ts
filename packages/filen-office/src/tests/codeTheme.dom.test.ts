@@ -1,8 +1,9 @@
 // @vitest-environment happy-dom
-import { describe, expect, it } from "vitest"
+import { afterEach, beforeEach, describe, expect, it } from "vitest"
 import { defaultHighlightStyle, HighlightStyle } from "@codemirror/language"
+import { EditorView } from "@codemirror/view"
 import { Tag, tags as t } from "@lezer/highlight"
-import { codeHighlightStyle, codeSyntaxVariables } from "../dom/code/index"
+import { codeEditorSetup, codeHighlightStyle, codeSyntaxVariables, codeTheme, mountCodeCompare } from "../dom/code/index"
 
 // One Dark's highlight style as @codemirror/theme-one-dark 6.1.3 defines it.
 const chalky = "#e5c07b"
@@ -126,6 +127,99 @@ describe("code highlight style", () => {
 			for (const value of Object.values(declarations)) {
 				expect(value.startsWith("var(--fo-code-")).toBe(true)
 			}
+		}
+	})
+})
+
+// Computed styles, since CodeMirror's own light rules always apply too: the theme never declares itself dark.
+describe("code editor chrome", () => {
+	const VARIABLES = {
+		"--fo-code-selection": "rgb(1, 1, 1)",
+		"--fo-code-panel-bg": "rgb(2, 2, 2)",
+		"--fo-code-panel-fg": "rgb(3, 3, 3)",
+		"--fo-code-border": "rgb(4, 4, 4)",
+		"--fo-code-muted-fg": "rgb(5, 5, 5)",
+		"--fo-code-active-line": "rgb(6, 6, 6)"
+	}
+
+	let destroy: (() => void) | undefined
+
+	beforeEach(() => {
+		for (const [name, value] of Object.entries(VARIABLES)) {
+			document.body.style.setProperty(name, value)
+		}
+	})
+
+	afterEach(() => {
+		destroy?.()
+		destroy = undefined
+		document.body.removeAttribute("style")
+	})
+
+	function editor(): EditorView {
+		const view = new EditorView({ parent: document.body, extensions: [codeEditorSetup(), codeTheme] })
+
+		destroy = () => {
+			view.destroy()
+		}
+
+		return view
+	}
+
+	// The style of an element as CodeMirror would add it (without layout it draws no selection and places no tooltip).
+	function styleOf(parent: Element | null, className: string): CSSStyleDeclaration {
+		const element = document.createElement("div")
+
+		element.className = className
+		parent?.append(element)
+		expect(element.isConnected).toBe(true)
+
+		return getComputedStyle(element)
+	}
+
+	it("draws the selection in the theme's colour, focused or not", () => {
+		const view = editor()
+		const style = styleOf(view.dom.querySelector(".cm-selectionLayer"), "cm-selectionBackground")
+
+		expect(style.backgroundColor).toBe("rgb(1, 1, 1)")
+
+		view.dom.classList.add("cm-focused")
+
+		expect(style.backgroundColor).toBe("rgb(1, 1, 1)")
+	})
+
+	it("draws the completion popup in the panel colours", () => {
+		const style = styleOf(editor().dom, "cm-tooltip cm-tooltip-autocomplete")
+
+		expect(style.backgroundColor).toBe("rgb(2, 2, 2)")
+		expect(style.color).toBe("rgb(3, 3, 3)")
+		expect(style.borderTopColor).toBe("rgb(4, 4, 4)")
+	})
+
+	it("draws a comparison's collapsed lines in the theme's colours, without CodeMirror's light gradient", () => {
+		const same = Array.from({ length: 20 }, (_, index) => `line ${String(index)}`).join("\n")
+
+		for (const sideBySide of [true, false]) {
+			destroy = mountCodeCompare({
+				parent: document.body,
+				theirs: `${same}\nold`,
+				mine: `${same}\nnew`,
+				sideBySide,
+				extensions: codeTheme
+			})
+
+			const lines = document.querySelector(".cm-collapsedLines")
+
+			expect(lines).not.toBeNull()
+
+			const style = getComputedStyle(lines ?? document.body)
+
+			expect(style.color).toBe("rgb(5, 5, 5)")
+			expect(style.backgroundColor).toBe("rgb(6, 6, 6)")
+			expect(style.backgroundImage).not.toContain("gradient")
+
+			destroy()
+			destroy = undefined
 		}
 	})
 })

@@ -698,7 +698,8 @@ export function usePdfViewer(document: PdfDomDocument): PdfViewer {
 	}
 
 	// Before paint, once the pages are laid out at the new scale or turn: a turn brings the page in view back to
-	// its start, a zoom puts its anchor back where it was in the view.
+	// its start, a zoom puts its anchor back where it was in the view. Full screen lays the pages out differently even
+	// at the same scale, so entering and leaving it bring the page back too.
 	useLayoutEffect(() => {
 		const keep = keepRef.current
 		const anchor = anchorRef.current
@@ -716,7 +717,7 @@ export function usePdfViewer(document: PdfDomDocument): PdfViewer {
 		const element = anchor === null ? undefined : elements.current.get(anchor.page)
 
 		if (anchor !== null && element !== undefined && scroller !== null) restoreAnchor(scroller, element, anchor)
-	}, [scale, rotation, spread])
+	}, [scale, rotation, spread, presenting])
 
 	const shownPage = Math.min(page, pageCount)
 

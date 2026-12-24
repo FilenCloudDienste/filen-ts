@@ -24,3 +24,10 @@ describe("PDF text selection colour", () => {
 		)
 	})
 })
+
+// Without the space, the first and last page's centred snap positions lie past the scroll range, and both are clamped.
+describe("PDF presentation", () => {
+	it("leaves half a screen before the first page and after the last, so both can be centred", () => {
+		expect(css).toMatch(/\.fo-pdf-scroller:fullscreen \{[^}]*\.fo-pdf-column \{[^}]*padding-block: 50vh;/u)
+	})
+})
