@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest"
 import {
 	aspectCrop,
 	clampGain,
+	clampSelection,
 	clampSpeed,
 	clampTexts,
 	cropFromNormalised,
@@ -138,6 +139,52 @@ describe("keep ranges", () => {
 		expect(setTrim([{ start: 0, end: 10 }], "start", 20, 10)).toEqual([{ start: 10 - MIN_KEEP_SECONDS, end: 10 }])
 	})
 
+	it("extends a trimmed start or end again, keeping the cut-outs", () => {
+		expect(setTrim([{ start: 5, end: 10 }], "start", 2, 10)).toEqual([{ start: 2, end: 10 }])
+		expect(setTrim([{ start: 0, end: 5 }], "end", 8, 10)).toEqual([{ start: 0, end: 8 }])
+
+		const keep = [
+			{ start: 1, end: 3 },
+			{ start: 5, end: 8 }
+		]
+
+		expect(setTrim(keep, "start", 0, 10)).toEqual([
+			{ start: 0, end: 3 },
+			{ start: 5, end: 8 }
+		])
+		// Never past the video's end.
+		expect(setTrim(keep, "end", 99, 10)).toEqual([
+			{ start: 1, end: 3 },
+			{ start: 5, end: 10 }
+		])
+	})
+
+	it("keeps a selection inside the video and at least the minimum long", () => {
+		expect(clampSelection({ start: 12, end: 20 }, "start", 60)).toEqual({ start: 12, end: 20 })
+		expect(clampSelection({ start: 10, end: 15 }, "end", 60)).toEqual({ start: 10, end: 15 })
+		expect(clampSelection({ start: 10, end: 5940 }, "end", 60)).toEqual({ start: 10, end: 60 })
+
+		// The edge that was set stops short of the other one.
+		const late = clampSelection({ start: 25, end: 20 }, "start", 60)
+
+		expect(late.start).toBeCloseTo(19.9)
+		expect(late.end).toBe(20)
+
+		const early = clampSelection({ start: 10, end: 5 }, "end", 60)
+
+		expect(early.start).toBe(10)
+		expect(early.end).toBeCloseTo(10.1)
+
+		// No room left at either end of the video: the other edge gives way.
+		const atEnd = clampSelection({ start: 59.95, end: 60 }, "end", 60)
+
+		expect(atEnd.start).toBeCloseTo(59.9)
+		expect(atEnd.end).toBe(60)
+		expect(clampSelection({ start: 0, end: 0.05 }, "start", 60)).toEqual({ start: 0, end: MIN_KEEP_SECONDS })
+		// A video shorter than the minimum is selected whole.
+		expect(clampSelection({ start: 0.02, end: 0.04 }, "start", 0.05)).toEqual({ start: 0, end: 0.05 })
+	})
+
 	it("moves an inner edge within its neighbours and merges on meeting one", () => {
 		const keep = [
 			{ start: 0, end: 3 },
@@ -184,6 +231,69 @@ describe("keep ranges", () => {
 		expect(playableTime(keep, 7, { start: 5, end: 6 })).toEqual({ time: 5, jumped: true })
 		// A loop starting in a removed section starts at the next kept moment.
 		expect(playableTime(keep, 6, { start: 3, end: 5 })).toEqual({ time: 4, jumped: true })
+	})
+
+	it("ignores a loop with nothing kept in it", () => {
+		const keep = [
+			{ start: 1, end: 2 },
+			{ start: 4, end: 8 }
+		]
+
+		for (const loop of [
+			{ start: 0, end: 1 },
+			{ start: 2, end: 4 },
+			{ start: 8, end: 9 }
+		]) {
+			expect(playableTime(keep, 1.5, loop)).toEqual({ time: 1.5, jumped: false })
+			expect(playableTime(keep, 4, loop)).toEqual({ time: 4, jumped: false })
+			expect(playableTime(keep, 8, loop)).toEqual({ time: 1, jumped: true })
+			// Past everything: the start of the next lap, wherever the ignored loop lies.
+			expect(playableTime(keep, Infinity, loop)).toEqual({ time: 1, jumped: true })
+		}
+
+		expect(playableTime(keep, Infinity, { start: 5, end: 6 })).toEqual({ time: 5, jumped: true })
+	})
+
+	it("ignores a loop with too little kept in it to play", () => {
+		const keep = [{ start: 5, end: 10 }]
+
+		// A start typed as the selection's displayed end leaves less than a frame of it.
+		expect(playableTime(keep, 5.02, { start: 0, end: 5.0034 })).toEqual({ time: 5.02, jumped: false })
+		expect(playableTime(keep, 10, { start: 0, end: 5.0034 })).toEqual({ time: 5, jumped: true })
+		expect(playableTime(keep, 5.02, { start: 9.9966, end: 12 })).toEqual({ time: 5.02, jumped: false })
+
+		// The sliver is no place to start a lap either when more of the loop is kept further on.
+		expect(
+			playableTime(
+				[
+					{ start: 0, end: 5 },
+					{ start: 8, end: 10 }
+				],
+				9,
+				{ start: 4.9966, end: 9 }
+			)
+		).toEqual({
+			time: 8,
+			jumped: true
+		})
+
+		// The shortest selection still loops.
+		const shortest = clampSelection({ start: 6, end: 6 }, "end", 60)
+
+		expect(playableTime(keep, 6.2, shortest)).toEqual({ time: 6, jumped: true })
+	})
+
+	it("returns straight to the start of a loop that ends in a removed section", () => {
+		const keep = [
+			{ start: 1, end: 2 },
+			{ start: 4, end: 8 }
+		]
+
+		expect(playableTime(keep, 2, { start: 1.5, end: 3 })).toEqual({ time: 1.5, jumped: true })
+		expect(playableTime(keep, 2, { start: 0, end: 3 })).toEqual({ time: 1, jumped: true })
+		expect(playableTime(keep, 8, { start: 3, end: 9 })).toEqual({ time: 4, jumped: true })
+		// A loop reaching over the removed section still skips it.
+		expect(playableTime(keep, 2, { start: 1.5, end: 5 })).toEqual({ time: 4, jumped: true })
 	})
 })
 

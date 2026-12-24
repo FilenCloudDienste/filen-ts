@@ -1,17 +1,18 @@
 // @vitest-environment jsdom
 
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { act, render, screen } from "@testing-library/react"
+import { act, fireEvent, render, screen } from "@testing-library/react"
 import { i18n } from "@/lib/i18n"
 import { VideoEditPanel, type VideoEditTab } from "@/features/preview/videoEdit/components/videoEditPanel"
+import type { TimeRange } from "@/features/preview/videoEdit/types"
 import { recipeFor, sourceInfo } from "@/tests/support/videoEditRecipe"
 
 // The panel's numbers and track languages follow the UI language: the speed chips and the gain read as the locale
-// writes them, and a track's ISO code is named.
+// writes them, and a track's ISO code is named. Typed selection times stay inside the video.
 
 const noop = vi.fn()
 
-function renderPanel(tab: VideoEditTab) {
+function renderPanel(tab: VideoEditTab, selection: TimeRange | null = null, onSelection: (range: TimeRange | null) => void = noop) {
 	render(
 		<VideoEditPanel
 			idBase="panel"
@@ -25,14 +26,14 @@ function renderPanel(tab: VideoEditTab) {
 			})}
 			unavailable={new Set()}
 			hdrNote={false}
-			selection={null}
+			selection={selection}
 			aspect="free"
 			selectedText={null}
 			thumbnails={null}
 			onTab={noop}
 			onChange={noop}
 			onTrim={noop}
-			onSelection={noop}
+			onSelection={onSelection}
 			onRemoveSelection={noop}
 			onRestore={noop}
 			onAspect={noop}
@@ -66,5 +67,33 @@ describe("VideoEditPanel in German", () => {
 		expect(screen.getByText(/1 · Deutsch$/)).toBeTruthy()
 		// A code nothing names stays as it was.
 		expect(screen.getByText(/2 · zzz$/)).toBeTruthy()
+	})
+})
+
+describe("VideoEditPanel's selection fields", () => {
+	function commit(label: string, value: string): TimeRange | null | undefined {
+		const onSelection = vi.fn<(range: TimeRange | null) => void>()
+
+		renderPanel("trim", { start: 10, end: 20 }, onSelection)
+
+		const field = screen.getByLabelText(label)
+
+		fireEvent.change(field, { target: { value } })
+		fireEvent.keyDown(field, { key: "Enter" })
+
+		expect(onSelection).toHaveBeenCalledTimes(1)
+
+		return onSelection.mock.calls[0]?.[0]
+	}
+
+	it("stops an In time short of the Out time", () => {
+		const range = commit(i18n.t("previewVideoEditSelectionIn", { ns: "preview" }), "00:25")
+
+		expect(range?.start).toBeCloseTo(19.9)
+		expect(range?.end).toBe(20)
+	})
+
+	it("stops an Out time at the end of the video", () => {
+		expect(commit(i18n.t("previewVideoEditSelectionOut", { ns: "preview" }), "99:00")).toEqual({ start: 10, end: 60 })
 	})
 })

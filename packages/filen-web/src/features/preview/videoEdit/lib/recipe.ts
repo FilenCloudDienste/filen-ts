@@ -249,13 +249,22 @@ export function moveKeepEdge(keep: readonly TimeRange[], index: number, edge: Ke
 	return next.length === 0 ? [...keep] : next
 }
 
-// The trim: the first kept range's start or the last one's end, moved. Ranges the trim passes are dropped whole.
+// The trim: the first kept range's start or the last one's end, moved. Ranges the trim passes are dropped whole; moved
+// outwards, it gives back what lies before the first range or after the last.
 export function setTrim(keep: readonly TimeRange[], edge: KeepEdge, time: number, duration: number): TimeRange[] {
 	const first = keep[0]
 	const last = keep[keep.length - 1]
 
 	if (first === undefined || last === undefined) {
 		return [...keep]
+	}
+
+	if (edge === "start" && time < first.start) {
+		return moveKeepEdge(keep, 0, edge, time, duration)
+	}
+
+	if (edge === "end" && time > last.end) {
+		return moveKeepEdge(keep, keep.length - 1, edge, time, duration)
 	}
 
 	if (edge === "start") {
@@ -275,6 +284,22 @@ export function setTrim(keep: readonly TimeRange[], edge: KeepEdge, time: number
 	)
 
 	return next.length === 0 ? [...keep] : next
+}
+
+// A selection whose `edge` was just set, held inside [0, duration] and at least MIN_KEEP_SECONDS long. The set edge
+// stops short of the other one, which gives way only where the video leaves no room.
+export function clampSelection(range: TimeRange, edge: KeepEdge, duration: number): TimeRange {
+	const shortest = Math.min(MIN_KEEP_SECONDS, duration)
+
+	if (edge === "start") {
+		const end = clamp(range.end, shortest, duration)
+
+		return { start: clamp(range.start, 0, end - shortest), end }
+	}
+
+	const start = clamp(range.start, 0, duration - shortest)
+
+	return { start, end: clamp(range.end, start + shortest, duration) }
 }
 
 export function keptDuration(keep: readonly TimeRange[]): number {
@@ -318,7 +343,9 @@ export function outputToSource(keep: readonly TimeRange[], speed: number, time: 
 }
 
 // Where playback should be for a source time it reached: unchanged inside a kept range (and inside `loop` when one is
-// set), else the next kept moment; past the end, back to the start of the loop or of the first kept range.
+// set), else the next kept moment; past the end, back to the first kept moment of the loop or of the video. A loop with
+// less than the shortest kept range left in it is ignored: hardly a frame would be inside both, and playback would only
+// seek.
 export function playableTime(keep: readonly TimeRange[], time: number, loop: TimeRange | null): { time: number; jumped: boolean } {
 	const first = keep[0]
 
@@ -326,13 +353,20 @@ export function playableTime(keep: readonly TimeRange[], time: number, loop: Tim
 		return { time, jumped: false }
 	}
 
-	if (loop !== null && (time >= loop.end || time < loop.start)) {
-		return { time: playableTime(keep, loop.start, null).time, jumped: true }
+	const looped =
+		loop === null
+			? undefined
+			: keep.find(range => Math.min(range.end, loop.end) - Math.max(range.start, loop.start) >= MIN_KEEP_SECONDS - 1e-9)
+	const bounds = loop === null || looped === undefined ? { start: 0, end: Infinity } : loop
+	const restart = Math.max((looped ?? first).start, bounds.start)
+
+	if (time >= bounds.end || time < bounds.start) {
+		return { time: restart, jumped: true }
 	}
 
 	for (const range of keep) {
 		if (time < range.start) {
-			return { time: range.start, jumped: true }
+			return { time: range.start >= bounds.end ? restart : range.start, jumped: true }
 		}
 
 		if (time < range.end) {
@@ -340,7 +374,7 @@ export function playableTime(keep: readonly TimeRange[], time: number, loop: Tim
 		}
 	}
 
-	return { time: loop?.start ?? first.start, jumped: true }
+	return { time: restart, jumped: true }
 }
 
 // The kept range holding `time`, by index; -1 in a removed section.

@@ -28,6 +28,7 @@ import type { AspectPreset } from "@/features/preview/imageEdit/types"
 import type { TextOverlay, TimeRange, VideoAdjustments, VideoEditRecipe, VideoSourceInfo } from "@/features/preview/videoEdit/types"
 import {
 	clampGain,
+	clampSelection,
 	clampSpeed,
 	clampTextSize,
 	clampTextTimes,
@@ -274,7 +275,9 @@ export function VideoEditPanel(props: VideoEditPanelProps) {
 												const selection = props.selection
 
 												if (selection !== null) {
-													props.onSelection({ start: Math.min(seconds, selection.end), end: selection.end })
+													props.onSelection(
+														clampSelection({ start: seconds, end: selection.end }, "start", duration)
+													)
 												}
 											}}
 										/>
@@ -285,7 +288,9 @@ export function VideoEditPanel(props: VideoEditPanelProps) {
 												const selection = props.selection
 
 												if (selection !== null) {
-													props.onSelection({ start: selection.start, end: Math.max(seconds, selection.start) })
+													props.onSelection(
+														clampSelection({ start: selection.start, end: seconds }, "end", duration)
+													)
 												}
 											}}
 										/>
