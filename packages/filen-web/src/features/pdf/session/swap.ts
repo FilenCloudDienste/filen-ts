@@ -20,7 +20,7 @@ import { log } from "@/lib/log"
 // unsaved changes, and the viewer goes back to pdf.js on the file ("poisoned"). While a save holds the document (the
 // engine refuses changes until it ends, a fresh engine opening on the saved file included) changes wait, and run after
 // it in order; a fresh engine that does not open leaves the saved file in the viewer ("reopenFailed", with a retry
-// that keeps those changes).
+// that keeps those changes). Every change counts as unsaved from the moment it is asked for until it ended (`waiting`).
 
 export type PdfEditPhase =
 	| { readonly kind: "view" }
@@ -48,14 +48,19 @@ export interface PdfSwapDeps {
 	mobile: boolean
 	// A change the engine refused (shown to the user).
 	onChangeFailed(error: unknown): void
+	// `change` with its page numbers following their pages until it runs (PdfPagesController.follow).
+	follow?(change: PdfChange): PdfChange
 }
 
-type Change = (session: PdfEditSessionModel) => Promise<unknown>
+export type PdfChange = (session: PdfEditSessionModel) => Promise<unknown>
+
+// What runs on the editor: a change of the document (unsaved until it ended), or a read of it, or of its session.
+export type PdfChangeKind = "change" | "read"
 
 // A change waiting for the editor, and who hears when it is dropped instead (the editor did not start, was poisoned or
 // closed first).
 interface Queued {
-	readonly change: Change
+	readonly change: PdfChange
 	readonly dropped: (() => void) | undefined
 }
 
@@ -70,6 +75,8 @@ export class PdfEditSwap {
 	private readonly deps: PdfSwapDeps
 	private queue: Queued[] = []
 	private running: Promise<void> = Promise.resolve()
+	// The changes (reads aside) asked for and not ended: waiting for the editor or a save, or running.
+	private readonly unsettled = new Set<Queued>()
 	// The viewer's document (what it knows that the engine does not serve is read from it before it closes) and the
 	// password it accepted (memory only, for the engine's open).
 	private viewer: PdfDomDocument | null = null
@@ -97,15 +104,25 @@ export class PdfEditSwap {
 
 	getSnapshot = (): PdfEditPhase => this.phase
 
-	private set(phase: PdfEditPhase): void {
-		this.phase = phase
+	// A change was asked for and has not ended: unsaved, though the document does not know of it yet.
+	waiting = (): boolean => this.unsettled.size > 0
 
+	private notify(): void {
 		for (const listener of this.listeners) listener()
 	}
 
-	// The file the editor opens (the slot's current version).
+	private set(phase: PdfEditPhase): void {
+		this.phase = phase
+		this.notify()
+	}
+
+	// The file the editor opens (the slot's current version, or the one a save here just wrote).
 	setFile(file: AnyFile): void {
 		this.file = file
+	}
+
+	currentFile(): AnyFile | null {
+		return this.file
 	}
 
 	// The viewer's document shown now, or null when it went.
@@ -140,8 +157,17 @@ export class PdfEditSwap {
 	}
 
 	// Runs `change` on the editor, starting it first if needed; `dropped` runs instead when it never will (the editor is
-	// poisoned, or the viewer is gone).
-	edit(change: Change, dropped?: () => void): void {
+	// poisoned, or the viewer is gone). A read runs as it is: it may answer with the session itself.
+	edit(change: PdfChange, dropped?: () => void, kind: PdfChangeKind = "change"): void {
+		this.enqueue(change, dropped, kind, kind === "change")
+	}
+
+	// edit() for the page operations' own changes, which move the pages the others follow.
+	editPages(change: PdfChange, dropped?: () => void, kind: PdfChangeKind = "change"): void {
+		this.enqueue(change, dropped, kind, false)
+	}
+
+	private enqueue(change: PdfChange, dropped: (() => void) | undefined, kind: PdfChangeKind, follows: boolean): void {
 		const phase = this.phase
 
 		if (this.disposed || phase.kind === "poisoned") {
@@ -150,7 +176,15 @@ export class PdfEditSwap {
 			return
 		}
 
-		this.queue.push({ change, dropped })
+		const queued: Queued = { change: follows ? (this.deps.follow?.(change) ?? change) : change, dropped }
+
+		this.queue.push(queued)
+
+		if (kind === "change") {
+			this.unsettled.add(queued)
+
+			if (this.unsettled.size === 1) this.notify()
+		}
 
 		if (phase.kind === "editing") {
 			if (this.holds.size === 0) this.drain(phase.session)
@@ -172,6 +206,20 @@ export class PdfEditSwap {
 
 			if (this.holds.size === 0 && this.phase.kind === "editing") this.drain(this.phase.session)
 		}
+	}
+
+	// Once the changes handed to the editor ended (a hold keeps the others waiting); at once when only reads run.
+	settled(): Promise<void> {
+		return this.waiting() ? this.running : Promise.resolve()
+	}
+
+	// `changes` ended or never run.
+	private settle(changes: readonly Queued[]): void {
+		const waited = this.waiting()
+
+		for (const queued of changes) this.unsettled.delete(queued)
+
+		if (waited && !this.waiting()) this.notify()
 	}
 
 	private savingChanged(): void {
@@ -300,24 +348,31 @@ export class PdfEditSwap {
 
 	// Changes that will not run now: each waiting one's caller hears it.
 	private drop(): void {
-		for (const queued of this.queue.splice(0)) queued.dropped?.()
+		const dropped = this.queue.splice(0)
+
+		for (const queued of dropped) queued.dropped?.()
+
+		this.settle(dropped)
 	}
 
 	// Changes run one after another; one the engine refuses is reported and the next runs.
 	private drain(session: PdfEditSessionModel): void {
-		const changes = this.queue.map(queued => queued.change)
+		const changes = this.queue
 
 		this.queue = []
 
-		for (const change of changes) {
-			this.running = this.running.then(() =>
-				change(session).then(
-					() => undefined,
+		for (const queued of changes) {
+			this.running = this.running
+				.then(() => queued.change(session))
+				.then(
+					() => {
+						this.settle([queued])
+					},
 					(error: unknown) => {
+						this.settle([queued])
 						this.deps.onChangeFailed(error)
 					}
 				)
-			)
 		}
 	}
 
@@ -325,6 +380,8 @@ export class PdfEditSwap {
 		this.generation++
 		this.reopen = null
 		this.drop()
+		// Those running went with the engine.
+		this.unsettled.clear()
 		this.set({ kind: "poisoned" })
 	}
 
@@ -347,6 +404,7 @@ export class PdfEditSwap {
 		this.reopen = null
 		this.holds.clear()
 		this.drop()
+		this.unsettled.clear()
 
 		if (phase.kind === "editing") void phase.engine.close()
 

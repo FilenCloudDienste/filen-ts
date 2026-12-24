@@ -6,7 +6,9 @@ import type { PdfAnnotationInfo } from "@filen/office/core/pdfedit/annotations"
 import { MupdfPdfDocument, PageViewport, type PdfEditSessionModel } from "@filen/office/react/pdfedit"
 import type { PdfDomDocument } from "@filen/office/react/pdf"
 import type { PdfEditPhase, PdfEditSwap } from "@/features/pdf/session/swap"
-import type { PdfToolOverlayProps } from "@/features/pdf/tools/registry"
+import type { PdfToolContext, PdfToolOverlayProps } from "@/features/pdf/tools/registry"
+import type { PdfPagesController } from "@/features/pdf/pages/pagesController"
+import { fakeInstance } from "@/tests/support/fakeInstance"
 import { fakeToolContext } from "@/tests/support/pdfToolContext"
 
 // The annotation layer's changes against an editor that answers late, refuses or never comes, an overlay that goes
@@ -58,6 +60,7 @@ interface Options {
 	// How a change the layer hands over runs; by default at once, on `session`.
 	readonly edit?: (change: Change, dropped: (() => void) | undefined, session: PdfEditSessionModel) => void
 	readonly dispatch?: () => Promise<unknown>
+	readonly context?: Partial<PdfToolContext>
 }
 
 async function mount(name: OverlayName, options: Options = {}) {
@@ -85,7 +88,8 @@ async function mount(name: OverlayName, options: Options = {}) {
 			edit: (change, dropped) => {
 				if (options.edit === undefined) void change(session).catch(refused)
 				else options.edit(change, dropped, session)
-			}
+			},
+			...options.context
 		}),
 		page: 0,
 		viewport: new PageViewport({ viewBox: [0, 0, 600, 800], scale: 1, rotation: 0 }),
@@ -181,6 +185,72 @@ describe("a one-shot tool whose change waits for the editor", () => {
 		land()
 		await act(flush)
 		expect(mounted.finish).toHaveBeenCalledTimes(1)
+	})
+})
+
+describe("strokes drawn one after another", () => {
+	it("join into one drawing, unless the first one's page moved before it was put there", async () => {
+		for (const [page, second] of [
+			[0, "annotations.inkStroke"],
+			[1, "annotations.ink"]
+		] as const) {
+			const mounted = await mount("DrawOverlay", {
+				dispatch: () => Promise.resolve({ state: { revision: 1 }, created: { page, id: 77 } })
+			})
+
+			for (const y of [10, 60]) {
+				point(mounted.layer(), "Down", 10, y)
+				point(mounted.layer(), "Move", 50, y)
+				point(mounted.layer(), "Up", 90, y)
+				await act(flush)
+			}
+
+			expect(mounted.commands.map(([command]) => command)).toEqual(["annotations.ink", second])
+			mounted.view.unmount()
+		}
+	})
+})
+
+describe("a file attachment", () => {
+	const ATTACHMENT: PdfAnnotationInfo = {
+		page: 0,
+		id: 9,
+		type: "FileAttachment",
+		rect: [100, 100, 120, 120],
+		color: [0, 0, 0],
+		interiorColor: null,
+		opacity: 1,
+		width: 1,
+		author: "",
+		created: null,
+		modified: null,
+		text: "",
+		replyTo: null,
+		geometry: null,
+		locked: false
+	}
+
+	it("is downloaded by a read, from where its page stands by then", async () => {
+		const edits: unknown[][] = []
+		const followed = vi.fn(() => Promise.resolve())
+		const follow = vi.fn(() => followed)
+		const mounted = await mount("SelectOverlay", {
+			context: {
+				pages: fakeInstance<PdfPagesController>({ follow }),
+				edit: (...args) => {
+					edits.push(args)
+				}
+			}
+		})
+
+		act(() => {
+			mounted.store.select(ATTACHMENT)
+		})
+		await act(flush)
+		fireEvent.click(mounted.view.getByRole("button", { name: "previewPdfAnnotAttachmentDownloadAny" }))
+
+		expect(follow).toHaveBeenCalledOnce()
+		expect(edits).toEqual([[followed, undefined, "read"]])
 	})
 })
 

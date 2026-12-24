@@ -8,7 +8,7 @@ import type { PdfEditSessionModel, PdfEditSnapshot } from "@filen/office/react/p
 import type { ToolKeyName } from "@filen/office/react/pdfedit/tools"
 import type { DriveItem } from "@/features/drive/lib/item"
 import type { FileItem } from "@/features/drive/lib/actions"
-import type { PdfEditSwap } from "@/features/pdf/session/swap"
+import type { PdfChangeKind, PdfEditSwap } from "@/features/pdf/session/swap"
 import type { PdfPagesController } from "@/features/pdf/pages/pagesController"
 import type { ActionDef } from "@/lib/keymap/registry"
 import type { PreviewKey } from "@/lib/i18n"
@@ -45,8 +45,9 @@ export type PdfToolVerdict = { readonly enabled: true } | { readonly enabled: fa
 // What a tool works with. `edit` runs `change` on the editor session, starting the editor first when the viewer still
 // shows pdf.js (the change waits for it; a failure to start is shown by the host, never thrown here).
 export interface PdfToolContext {
-	// `dropped` runs instead when the change never will (the editor did not start, was poisoned or closed).
-	edit(change: (session: PdfEditSessionModel) => Promise<unknown>, dropped?: () => void): void
+	// `dropped` runs instead when the change never will (the editor did not start, was poisoned or closed). A "read"
+	// changes nothing: it never counts as unsaved, nor is it waited for by a save.
+	edit(change: (session: PdfEditSessionModel) => Promise<unknown>, dropped?: () => void, kind?: PdfChangeKind): void
 	// Ends the active mode tool (back to selection); with `tool`, only while that one is active.
 	finish(tool?: string): void
 	// Makes `tool` the active mode tool, with `variant` (one of its variants' ids) when it has variants.
@@ -69,16 +70,22 @@ export interface PdfToolContext {
 	sign(request: PdfSigningRequest): Promise<boolean>
 }
 
-// Runs `read` on the editor session (starting the editor first if needed) and answers what it returns, its failure
+// Runs `run` on the editor session (starting the editor first if needed) and answers what it returns, its failure
 // coming back here instead of the host's generic "couldn't be made" notice; rejected too when the editor never ran it
-// (it did not start, was poisoned or closed). Never call it from inside another change: changes run one after another.
-export function withPdfSession<T>(context: PdfToolContext, read: (session: PdfEditSessionModel) => Promise<T>): Promise<T> {
+// (it did not start, was poisoned or closed). `kind` "read" when it leaves the document as it is. Never call it from
+// inside another change: changes run one after another.
+export function withPdfSession<T>(
+	context: PdfToolContext,
+	run: (session: PdfEditSessionModel) => Promise<T>,
+	kind: PdfChangeKind = "change"
+): Promise<T> {
 	return new Promise<T>((resolve, reject) => {
 		context.edit(
-			session => read(session).then(resolve, reject),
+			session => run(session).then(resolve, reject),
 			() => {
 				reject(new Error("the editor did not start"))
-			}
+			},
+			kind
 		)
 	})
 }

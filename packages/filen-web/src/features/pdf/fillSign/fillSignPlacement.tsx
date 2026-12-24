@@ -264,7 +264,7 @@ function SignaturePanel({ context, role }: PdfToolPanelProps & { readonly role: 
 	const settings = useOfficeSettings()
 	const choice = useFillSignChoice()
 	const start = useEffectEvent(() => {
-		context.edit(() => Promise.resolve())
+		context.edit(() => Promise.resolve(), undefined, "read")
 	})
 
 	useEffect(() => {
@@ -316,7 +316,7 @@ export function FillSignTextPanel({ context }: PdfToolPanelProps) {
 	const font = useFillTextChoice()
 	const id = useId()
 	const start = useEffectEvent(() => {
-		context.edit(() => Promise.resolve())
+		context.edit(() => Promise.resolve(), undefined, "read")
 	})
 
 	useEffect(() => {
@@ -371,7 +371,7 @@ export function FillSignTextPanel({ context }: PdfToolPanelProps) {
 // The mark tools' panel: starts the editor (their overlays draw on its pages).
 export function FillSignStartPanel({ context }: PdfToolPanelProps) {
 	const start = useEffectEvent(() => {
-		context.edit(() => Promise.resolve())
+		context.edit(() => Promise.resolve(), undefined, "read")
 	})
 
 	useEffect(() => {

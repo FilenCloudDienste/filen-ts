@@ -2,7 +2,10 @@ import { describe, expect, it, vi } from "vitest"
 import type { AnyFile } from "@filen/sdk-rs"
 import type { PdfEditState, PdfWidgetSummary } from "@filen/office/core/pdfedit"
 import type { PdfEngine } from "@/features/pdf/session/engineWorker"
+import type { PdfEditSessionModel } from "@filen/office/react/pdfedit"
 import { PdfEditSwap } from "@/features/pdf/session/swap"
+import { changesSettled } from "@/features/pdf/session/changesSettled"
+import type { PdfDraft, PdfPagesController, PdfPagesView } from "@/features/pdf/pages/pagesController"
 import { engineFields, fieldChecked, pdfjsFields } from "@/features/pdf/session/fieldOverlay.logic"
 
 vi.mock("@/features/pdf/session/engineModule", () => ({ prefetchPdfEngine: () => undefined, prefetchPdfEngineIdle: () => undefined }))
@@ -167,6 +170,186 @@ describe("the swap to the editor", () => {
 		})
 		poison("out of memory")
 		expect(swap.getSnapshot().kind).toBe("poisoned")
+	})
+})
+
+// An engine opened when the test says so, whose dispatches wait for the test's answer.
+function heldEngine() {
+	const calls: string[] = []
+	const answers: { resolve: () => void; reject: (error: Error) => void }[] = []
+	const fake = fakeEngine(calls)
+	const call = (op: string): Promise<unknown> =>
+		op === "dispatch"
+			? new Promise((resolve, reject) => {
+					calls.push(op)
+					answers.push({
+						resolve: () => {
+							resolve({ pages: [], state: STATE, widgets: [] })
+						},
+						reject
+					})
+				})
+			: fake.client.call(op as "state", {})
+
+	return { calls, answers, engine: { ...fake, client: { call } as unknown as PdfEngine["client"] } }
+}
+
+describe("changes not in the document yet", () => {
+	const change = (session: PdfEditSessionModel) => session.dispatch("forms.reset", {})
+
+	async function until(condition: () => boolean): Promise<void> {
+		await vi.waitFor(() => {
+			expect(condition()).toBe(true)
+		})
+	}
+
+	it("count from the moment they are asked for until each one ended, told once each way", async () => {
+		const held = heldEngine()
+		const failed = vi.fn()
+		const swap = new PdfEditSwap({ open: () => Promise.resolve(held.engine), mobile: false, onChangeFailed: failed })
+		const seen: boolean[] = []
+
+		swap.setFile(FILE)
+		swap.subscribe(() => {
+			if (seen.at(-1) !== swap.waiting()) seen.push(swap.waiting())
+		})
+		expect(swap.waiting()).toBe(false)
+		swap.edit(change)
+		swap.edit(change)
+		expect(swap.waiting()).toBe(true)
+		await until(() => held.answers.length === 1)
+		// Taken out of the queue, not answered.
+		expect(swap.waiting()).toBe(true)
+		held.answers[0]?.resolve()
+		await until(() => held.answers.length === 2)
+		expect(swap.waiting()).toBe(true)
+		held.answers[1]?.reject(new Error("refused"))
+		await until(() => !swap.waiting())
+		expect(failed).toHaveBeenCalledTimes(1)
+		expect(seen).toEqual([true, false])
+	})
+
+	it("do not count a read", async () => {
+		const held = heldEngine()
+		const swap = new PdfEditSwap({ open: () => Promise.resolve(held.engine), mobile: false, onChangeFailed: () => undefined })
+
+		swap.setFile(FILE)
+		swap.edit(change, undefined, "read")
+		expect(swap.waiting()).toBe(false)
+		await until(() => held.answers.length === 1)
+		expect(swap.waiting()).toBe(false)
+		// A save does not wait for it either.
+		await swap.settled()
+	})
+
+	it("still count while the saved file did not open again, and no more once the editor is closed", async () => {
+		const swap = new PdfEditSwap({ open: () => Promise.resolve(heldEngine().engine), mobile: false, onChangeFailed: () => undefined })
+
+		swap.setFile(FILE)
+		swap.warm()
+		await swap.started()
+
+		const release = swap.hold()
+
+		swap.edit(change)
+		expect(swap.waiting()).toBe(true)
+		await swap.respawn(() => Promise.reject(new Error("offline")))
+		release()
+		expect(swap.getSnapshot().kind).toBe("reopenFailed")
+		expect(swap.waiting()).toBe(true)
+		swap.close()
+		expect(swap.waiting()).toBe(false)
+	})
+
+	it("are gone when the editor does not start, or stops while they run", async () => {
+		let poison: (message: string) => void = () => undefined
+		let fail = true
+		const held = heldEngine()
+		const swap = new PdfEditSwap({
+			open: (_file, _password, onPoisoned) => {
+				poison = onPoisoned
+
+				return fail ? Promise.reject(new Error("offline")) : Promise.resolve(held.engine)
+			},
+			mobile: false,
+			onChangeFailed: () => undefined
+		})
+
+		swap.setFile(FILE)
+		swap.edit(change)
+		await until(() => swap.getSnapshot().kind === "failed")
+		expect(swap.waiting()).toBe(false)
+
+		fail = false
+		swap.edit(change)
+		await until(() => held.answers.length === 1)
+		poison("out of memory")
+		expect(swap.waiting()).toBe(false)
+	})
+
+	it("follow their pages, except the page operations' own and reads", () => {
+		const followed: unknown[] = []
+		const swap = new PdfEditSwap({
+			open: () => new Promise(() => undefined),
+			mobile: false,
+			onChangeFailed: () => undefined,
+			follow: followedChange => {
+				followed.push(followedChange)
+
+				return followedChange
+			}
+		})
+		const own = () => Promise.resolve()
+
+		swap.setFile(FILE)
+		swap.edit(change)
+		swap.editPages(own)
+		swap.edit(own, undefined, "read")
+		expect(followed).toEqual([change])
+	})
+
+	it("are waited for by a save, unless one takes as long as the user or an upload does", async () => {
+		const held = heldEngine()
+		const swap = new PdfEditSwap({ open: () => Promise.resolve(held.engine), mobile: false, onChangeFailed: () => undefined })
+		const listeners = new Set<() => void>()
+		let view: Partial<PdfPagesView> = { draft: null, password: null, progress: undefined }
+		const pages = {
+			getSnapshot: () => view,
+			subscribe: (listener: () => void) => {
+				listeners.add(listener)
+
+				return () => listeners.delete(listener)
+			}
+		} as unknown as PdfPagesController
+
+		swap.setFile(FILE)
+		await expect(changesSettled(swap, pages)).resolves.toBe(true)
+
+		swap.edit(change)
+		await until(() => held.answers.length === 1)
+
+		const settled = changesSettled(swap, pages)
+
+		await expect(Promise.race([settled, Promise.resolve("waiting")])).resolves.toBe("waiting")
+		held.answers[0]?.resolve()
+		await expect(settled).resolves.toBe(true)
+		expect(listeners.size).toBe(0)
+
+		swap.edit(change)
+
+		// A second PDF comes to ask for its password while the save waits.
+		const asked = changesSettled(swap, pages)
+
+		view = { ...view, password: { attempt: "initial" } }
+		for (const listener of listeners) listener()
+
+		await expect(asked).resolves.toBe(false)
+		expect(listeners.size).toBe(0)
+
+		for (const long of [{ progress: { done: 0, count: 2 } }, { draft: {} as PdfDraft }]) {
+			view = { draft: null, password: null, progress: undefined, ...long }
+			await expect(changesSettled(swap, pages)).resolves.toBe(false)
+		}
 	})
 })
 

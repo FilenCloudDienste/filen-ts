@@ -6,6 +6,7 @@ import {
 	type RedactionTerm
 } from "@filen/office/core/pdfedit/redactVerify"
 import type { PdfEditSessionModel } from "@filen/office/react/pdfedit"
+import { sessionBehind } from "@/features/pdf/pages/followPages"
 import { withPdfSession, type PdfToolContext } from "@/features/pdf/tools/registry"
 import { isRedactionRefusal, markedFindings, markedPages, type RedactionDestination } from "@/features/pdf/redact/redaction.logic"
 import { log } from "@/lib/log"
@@ -29,9 +30,10 @@ function queryKey(query: RedactionQuery): string {
 }
 
 export function rememberSearch(session: PdfEditSessionModel, query: RedactionQuery): void {
-	const known = searches.get(session)
+	const own = sessionBehind(session)
+	const known = searches.get(own)
 
-	if (known === undefined) searches.set(session, new Map([[queryKey(query), query]]))
+	if (known === undefined) searches.set(own, new Map([[queryKey(query), query]]))
 	else known.set(queryKey(query), query)
 }
 
@@ -74,7 +76,7 @@ export type ApplyRedactionsOutcome =
 
 // The terms searched in this session that the marks now cover everywhere they were found.
 async function termsToVerify(session: PdfEditSessionModel): Promise<RedactionTerm[]> {
-	const queries = [...(searches.get(session)?.values() ?? [])]
+	const queries = [...(searches.get(sessionBehind(session))?.values() ?? [])]
 
 	if (queries.length === 0) return []
 
@@ -102,10 +104,23 @@ async function applySteps(session: PdfEditSessionModel, request: ApplyRedactions
 		await session.dispatch("redact.apply", { page, removeAnnotations: request.removeAnnotations, terms, sanitize: request.sanitize })
 	}
 
-	if (terms.length > 0) await session.dispatch("redact.scrub", { terms })
-	if (request.sanitize) await session.dispatch("redact.sanitize", {})
+	let steps = pages.length
+	// A scrub or sanitize with nothing to change makes no step: the one at the top is still the step before it.
+	const count = (step: "redact.scrub" | "redact.sanitize"): void => {
+		if (session.getSnapshot().state.undoLabel === step) steps++
+	}
 
-	return pages.length + (terms.length > 0 ? 1 : 0) + (request.sanitize ? 1 : 0)
+	if (terms.length > 0) {
+		await session.dispatch("redact.scrub", { terms })
+		count("redact.scrub")
+	}
+
+	if (request.sanitize) {
+		await session.dispatch("redact.sanitize", {})
+		count("redact.sanitize")
+	}
+
+	return steps
 }
 
 function isRedactionStep(label: string | null): boolean {

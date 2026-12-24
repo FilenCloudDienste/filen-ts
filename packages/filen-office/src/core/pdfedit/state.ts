@@ -109,6 +109,9 @@ export interface PdfEditState {
 	// The document reads a file this editor wrote (a save it went on on), which the viewer's parser never read: its
 	// signatures are the engine's own reading (signatureHints).
 	readonly ownFile: boolean
+	// The last save rewrote the file while the document went on on the one before it: what is appended to the file next
+	// (a signature) needs the document rewritten again, or opened again on the saved file.
+	readonly fileBehind: boolean
 	// The document carries accessibility tags (/MarkInfo /Marked and a structure tree).
 	readonly tagged: boolean
 	readonly form: PdfFormState

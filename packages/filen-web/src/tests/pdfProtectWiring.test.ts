@@ -93,6 +93,7 @@ function deps(begun: PdfSaveBegun[], verdict: unknown, calls: Calls, extra: Reco
 		},
 		versioning: () => true,
 		hold: () => () => undefined,
+		settled: () => Promise.resolve(true),
 		needsRespawn: () => false,
 		respawn: () => Promise.resolve(true),
 		onHistoryReset: vi.fn(),

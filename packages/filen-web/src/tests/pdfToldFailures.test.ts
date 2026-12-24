@@ -14,6 +14,7 @@ vi.mock("@/lib/keymap/kbd.logic", () => ({ isMacPlatform: () => false }))
 
 const { historyStep } = await import("@/features/pdf/session/toolSession")
 const { downloadAttachmentTold } = await import("@/features/pdf/annotations/attachments")
+const { followPages } = await import("@/features/pdf/pages/followPages")
 
 const flush = () => new Promise(resolve => setTimeout(resolve, 0))
 const WORDS = { failed: "failed", missing: "missing" }
@@ -74,5 +75,39 @@ describe("told failures", () => {
 		)
 		expect(downloadBlob).toHaveBeenCalledTimes(1)
 		expect(toastError).toHaveBeenCalledTimes(2)
+	})
+
+	it("saves an attachment under its name when its page moved before the download ran", async () => {
+		const at = (page: number) => ({ kind: "annotation", ref: { page, id: 7 } }) as const
+		const call = vi.fn((op: string) =>
+			Promise.resolve(op === "attachment" ? new Uint8Array([1]) : [{ source: at(1), name: "a.txt", size: 1 }])
+		)
+		const run = followPages(
+			live => downloadAttachmentTold(live, at(2), WORDS),
+			["a", "b", "c"],
+			() => ["b", "c"]
+		)
+
+		await run({ engine: { call } } as unknown as PdfEditSessionModel)
+
+		expect(call).toHaveBeenCalledWith("attachment", { source: at(1) }, undefined)
+		expect(downloadBlob).toHaveBeenCalledWith("a.txt", expect.any(Blob))
+	})
+
+	it("saves an attachment written directly in its page, which has no object number, under its own name", async () => {
+		const at = (page: number) => ({ kind: "annotation", ref: { page, id: 0 } }) as const
+		const call = (op: string) =>
+			Promise.resolve(
+				op === "attachment"
+					? new Uint8Array([1])
+					: [
+							{ source: at(0), name: "a.txt", size: 1 },
+							{ source: at(1), name: "b.txt", size: 1 }
+						]
+			)
+
+		await downloadAttachmentTold({ engine: { call } } as unknown as PdfEditSessionModel, at(1), WORDS)
+
+		expect(downloadBlob).toHaveBeenCalledWith("b.txt", expect.any(Blob))
 	})
 })

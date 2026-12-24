@@ -233,9 +233,11 @@ describe("tool keys", () => {
 		expect(pdfSurfaceKey(key({ key: "n", code: "KeyN" }), PDF_TOOLS, {}, false)).toBeNull()
 	})
 
-	it("takes the flatten step before the save when chosen", async () => {
+	it("takes the flatten step before the save when chosen, where the document allows it", async () => {
 		const order: string[] = []
+		let content: "signed" | null = null
 		const session = {
+			getSnapshot: () => ({ state: { tools: { content } } }),
 			dispatch: (command: string) => {
 				order.push(command)
 
@@ -246,6 +248,11 @@ describe("tool keys", () => {
 		await flattenedFirst(session, false, () => Promise.resolve(order.push("save")))
 		await flattenedFirst(session, true, () => Promise.resolve(order.push("save")))
 		expect(order).toEqual(["save", "annotations.flatten", "save"])
+
+		// Signed since it was chosen: the engine would refuse the step, and the save with it.
+		content = "signed"
+		await flattenedFirst(session, true, () => Promise.resolve(order.push("save")))
+		expect(order).toEqual(["save", "annotations.flatten", "save", "save"])
 	})
 })
 

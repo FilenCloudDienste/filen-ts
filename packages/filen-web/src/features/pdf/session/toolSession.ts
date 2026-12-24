@@ -15,9 +15,9 @@ import { toast } from "sonner"
 const MAC = isMacPlatform()
 
 // With "Flatten annotations" chosen, every annotation is drawn into its page (one undo step) before `save` writes the
-// document.
+// document, where the document allows it (a signed one keeps its annotations).
 export async function flattenedFirst<T>(session: PdfEditSessionModel | null, flatten: boolean, save: () => Promise<T>): Promise<T> {
-	if (flatten && session !== null) await session.dispatch("annotations.flatten", {})
+	if (flatten && session?.getSnapshot().state.tools.content === null) await session.dispatch("annotations.flatten", {})
 
 	return save()
 }

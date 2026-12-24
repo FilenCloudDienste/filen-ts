@@ -6,7 +6,7 @@ import { engineDocumentPermissions, type PdfEditSessionModel } from "@filen/offi
 import type { DriveItem } from "@/features/drive/lib/item"
 import type { ErrorDTO } from "@/lib/sdk/errors"
 import type { PdfEngine } from "@/features/pdf/session/engineWorker"
-import type { PdfToolContext } from "@/features/pdf/tools/registry"
+import type { PdfToolContext, PdfToolSaveOutcome } from "@/features/pdf/tools/registry"
 
 // Every save ends, whatever fails on its way, and holds the editor's changes until it did; an account whose versioning
 // is not known is taken as keeping none; a fresh engine that does not open after a save is told apart from a lost session; drafts typed into
@@ -24,11 +24,12 @@ vi.mock("@/queries/account", async importOriginal => ({
 	accountQueryGet: () => account.current
 }))
 
-const { savePdfCopy, savePdfVersion } = await import("@/features/pdf/save/pdfSave")
+const { PDF_ADOPT_MAX_BYTES, savePdfCopy, savePdfVersion } = await import("@/features/pdf/save/pdfSave")
 const { PdfEditSwap } = await import("@/features/pdf/session/swap")
 const { FormOverlaySession } = await import("@/features/pdf/session/fieldOverlay.logic")
 const { pdfEditActions } = await import("@/features/pdf/session/pdfEditActions")
-const { applyRedactions } = await import("@/features/pdf/redact/redactFlow")
+const { applyRedactions, rememberSearch } = await import("@/features/pdf/redact/redactFlow")
+const { followPages } = await import("@/features/pdf/pages/followPages")
 const { writeEditedCopy } = await import("@/features/preview/lib/editedCopy")
 const { accountKeepsVersions } = await import("@/features/pdf/save/accountVersions")
 
@@ -62,7 +63,7 @@ interface Calls {
 // after it until `upload` answers it, or the page aborts its end of the port (never, when neither comes).
 function saveDeps(
 	calls: Calls,
-	options: { upload?: Promise<{ uploaded: boolean }>; versioning?: () => boolean; begun?: PdfSaveBegun } = {}
+	options: { upload?: Promise<{ uploaded: boolean }>; versioning?: () => boolean; begun?: PdfSaveBegun; history?: "kept" | "reset" } = {}
 ) {
 	let writing: Promise<unknown> = Promise.resolve()
 	const call = (op: string, args: unknown): Promise<unknown> => {
@@ -72,7 +73,7 @@ function saveDeps(
 			case "saveBegin":
 				return Promise.resolve(options.begun ?? WRITTEN)
 			case "saveEnd":
-				return writing.then(() => ({ state: STATE, heapBytes: 0, history: "kept" }))
+				return writing.then(() => ({ state: STATE, heapBytes: 0, history: options.history ?? "kept" }))
 			case "writeOutput": {
 				const { port } = args as { readonly port: MessagePort }
 				const aborted = new Promise(resolve => {
@@ -117,7 +118,8 @@ function saveDeps(
 
 				released = true
 			}
-		}
+		},
+		settled: () => Promise.resolve(true)
 	}
 }
 
@@ -209,6 +211,96 @@ describe("every PDF save ends", () => {
 		expect(deps.respawn).toHaveBeenCalledTimes(1)
 		expect(deps.onHistoryReset).not.toHaveBeenCalled()
 		expect(calls.held).toBe(0)
+	})
+
+	it("moves a save a signing follows to a fresh engine when the file is too large to open in place", async () => {
+		const begun: PdfSaveBegun = { ...WRITTEN, size: PDF_ADOPT_MAX_BYTES + 1 }
+		const large = (adopt: boolean, history: "kept" | "reset" = "kept") => {
+			const calls: Calls = { ops: [], held: 0 }
+			const deps = saveDeps(calls, { upload: Promise.resolve({ uploaded: true }), begun, history })
+
+			return savePdfVersion(deps, ITEM, adopt)
+				.then(edits => edits.commit(ITEM))
+				.then(() => ({ deps, ends: ends(calls) }))
+		}
+		const signing = await large(true)
+
+		expect(signing.ends).toEqual([{ outcome: "saved", next: "continue" }])
+		expect(signing.deps.respawn).toHaveBeenCalledTimes(1)
+		expect(signing.deps.onHistoryReset).toHaveBeenCalledTimes(1)
+
+		// A plain save goes on where it is; a history started again is on the written file already.
+		expect((await large(false)).deps.respawn).not.toHaveBeenCalled()
+
+		const reset = await large(true, "reset")
+
+		expect(reset.deps.respawn).not.toHaveBeenCalled()
+		expect(reset.deps.onHistoryReset).toHaveBeenCalledTimes(1)
+	})
+
+	it("begins only once the changes already running ended, and none is refused for the save", async () => {
+		const calls: Calls = { ops: [], held: 0 }
+		const deps = saveDeps(calls)
+		const order: string[] = []
+		const failed = vi.fn()
+		let saving = false
+		let finishFirst: () => void = () => undefined
+		const engine = fakeEngine([]).engine
+		const client = {
+			call: (op: string, args: unknown) => {
+				if (op === "state") return Promise.resolve(STATE)
+
+				order.push(op)
+
+				// The engine refuses a change from a save's begin to its end.
+				if (op === "saveBegin") saving = true
+				else if (op === "saveEnd") saving = false
+				else if (op === "dispatch" && saving) return Promise.reject(new Error("a save is under way"))
+				else if (op === "attachSource") {
+					return new Promise(resolve => {
+						finishFirst = () => {
+							resolve(null)
+						}
+					})
+				}
+
+				return op === "dispatch"
+					? Promise.resolve({ pages: [], state: STATE, widgets: [] })
+					: deps.engine.client.call(op as "state", args as never)
+			}
+		} as unknown as PdfEngine["client"]
+		const swap = new PdfEditSwap({ open: () => Promise.resolve({ ...engine, client }), mobile: false, onChangeFailed: failed })
+
+		await editing(swap)
+		// A change of two requests, and one behind it.
+		swap.edit(async session => {
+			await session.engine.call("attachSource", {} as never)
+
+			return session.dispatch("forms.reset", {})
+		})
+		swap.edit(session => session.dispatch("forms.reset", {}))
+		await vi.waitFor(() => {
+			expect(order).toEqual(["attachSource"])
+		})
+
+		const copy = savePdfCopy(
+			{ ...deps, engine: { ...engine, client }, hold: () => swap.hold(), settled: () => swap.settled().then(() => true) },
+			() => Promise.resolve(null)
+		)
+
+		await new Promise(resolve => setTimeout(resolve, 5))
+		finishFirst()
+		await copy
+		expect(order.slice(0, 4)).toEqual(["attachSource", "dispatch", "dispatch", "saveBegin"])
+		expect(failed).not.toHaveBeenCalled()
+	})
+
+	it("is refused, its hold released, when the changes running do not end for it", async () => {
+		const calls: Calls = { ops: [], held: 0 }
+		const deps = { ...saveDeps(calls), settled: () => Promise.resolve(false) }
+
+		await expect(savePdfVersion(deps, ITEM)).rejects.toMatchObject({ messageKey: "previewPdfSaveFailed", silent: false })
+		expect(calls).toMatchObject({ ops: [], held: 0 })
 	})
 
 	it("refuses a save past the size the engine edits, said as such, with nothing uploaded", async () => {
@@ -472,36 +564,94 @@ describe("drafts typed into form fields", () => {
 })
 
 describe("a redaction saved as a copy", () => {
-	it("is undone in the document afterwards, all of its steps at once", async () => {
+	const REQUEST = {
+		sanitize: true,
+		removeAnnotations: false,
+		destination: { kind: "copy", name: "a (redacted).pdf" },
+		copySuffix: () => "redacted"
+	} as const
+
+	// A session with a mark on page 1 over the only match of "Secret", and the steps `made` before. A command in `noop`
+	// changes nothing, so it makes no step.
+	function marked(made: string[], noop: readonly string[] = []) {
+		const steps = [...made]
 		const undone: (number | undefined)[] = []
+		const quad = [0, 0, 1, 0, 0, 1, 1, 1]
 		const session = {
 			engine: {
-				call: (op: string) => Promise.resolve(op === "redactMarks" ? [{ page: 0, id: 1, kind: "area", rect: [0, 0, 1, 1] }] : [])
+				call: (op: string) =>
+					Promise.resolve(
+						op === "redactMarks"
+							? [{ page: 0, id: 1, kind: "text", rect: [0, 0, 1, 1], quads: [quad] }]
+							: [{ id: "0:0", page: 0, text: "Secret", quads: [quad], source: { kind: "term", index: 0 } }]
+					)
 			},
-			dispatch: () => Promise.resolve(null),
-			undo: (steps?: number) => {
-				undone.push(steps)
+			dispatch: (command: string) => {
+				if (!noop.includes(command)) steps.push(command)
 
 				return Promise.resolve(null)
 			},
-			getSnapshot: () => ({ state: STATE })
+			undo: (count = 1) => {
+				undone.push(count)
+				steps.length = Math.max(0, steps.length - count)
+
+				return Promise.resolve(null)
+			},
+			getSnapshot: () => ({ state: { ...STATE, undoLabel: steps.at(-1) ?? null } })
 		} as unknown as PdfEditSessionModel
-		const context = {
+
+		return { session, steps, undone }
+	}
+
+	function contextOf(session: PdfEditSessionModel, saved: PdfToolSaveOutcome): PdfToolContext {
+		return {
 			edit: (change: (session: PdfEditSessionModel) => Promise<unknown>) => {
 				void change(session)
 			},
-			host: { save: () => Promise.resolve({ status: "saved", name: "a (redacted).pdf" }) }
+			host: { save: () => Promise.resolve(saved) }
 		} as unknown as PdfToolContext
+	}
 
-		const outcome = await applyRedactions(context, {
-			sanitize: true,
-			removeAnnotations: false,
-			destination: { kind: "copy", name: "a (redacted).pdf" },
-			copySuffix: () => "redacted"
-		})
+	it("is undone in the document afterwards, all of its steps at once", async () => {
+		const { session, undone } = marked([])
+		const outcome = await applyRedactions(contextOf(session, { status: "saved", name: "a (redacted).pdf" }), REQUEST)
 
 		expect(outcome).toEqual({ kind: "saved", copy: "a (redacted).pdf" })
 		// The page's mark applied, then the sanitize.
 		expect(undone).toEqual([2])
+	})
+
+	it.each([
+		["the scrub", ["redact.scrub"]],
+		["the scrub and the sanitize", ["redact.scrub", "redact.sanitize"]],
+		["neither", []]
+	])("leaves the user's own steps when the copy fails and %s changed nothing", async (_name, noop) => {
+		const own = ["redact.markFindings", "redact.markArea"]
+		const { session, steps, undone } = marked(own, noop)
+
+		rememberSearch(session, { terms: [{ text: "Secret", matchCase: true, wholeWord: false }], presets: [] })
+
+		const error = new Error("offline")
+
+		expect(await applyRedactions(contextOf(session, { status: "failed", error }), REQUEST)).toEqual({ kind: "failed", error })
+		expect(steps).toEqual(own)
+		// One rebuild for all of them.
+		expect(undone).toHaveLength(1)
+	})
+
+	it("still verifies the searched terms when a page moved between the search and the apply", async () => {
+		const { session, steps } = marked([])
+		const context = {
+			...contextOf(session, { status: "failed", error: null }),
+			edit: (change: (session: PdfEditSessionModel) => Promise<unknown>) => {
+				void followPages(change, ["a", "b"], () => ["b", "a"])(session)
+			}
+		}
+		const ran = vi.spyOn(session, "dispatch")
+
+		rememberSearch(session, { terms: [{ text: "Secret", matchCase: true, wholeWord: false }], presets: [] })
+		await applyRedactions(context, REQUEST)
+		expect(ran.mock.calls.map(([command]) => command)).toEqual(["redact.apply", "redact.scrub", "redact.sanitize"])
+		expect(steps).toEqual([])
 	})
 })

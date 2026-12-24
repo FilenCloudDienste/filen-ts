@@ -79,6 +79,8 @@ describe("signing with a certificate", () => {
 		saves: (boolean | "cancelled")[]
 		protecting?: boolean
 		redacting?: boolean
+		behind?: boolean
+		reopens?: boolean
 	}) {
 		const calls: string[] = []
 		const signer = {
@@ -92,6 +94,7 @@ describe("signing with a certificate", () => {
 			getSnapshot: () => ({
 				state: {
 					dirty: options.dirty,
+					fileBehind: options.behind === true,
 					signatures: { fields: [] },
 					security: { pending: options.protecting === true ? "protect" : null },
 					redacting: options.redacting === true
@@ -124,6 +127,11 @@ describe("signing with a certificate", () => {
 				digest,
 				hints: () => Promise.resolve([])
 			}),
+			reopen: () => {
+				calls.push("reopen")
+
+				return Promise.resolve(options.reopens !== false)
+			},
 			onSaveChangesFirst: () => calls.push("notice"),
 			onFailed: error => calls.push(`failed ${error instanceof Error ? error.message : ""}`)
 		}
@@ -194,5 +202,31 @@ describe("signing with a certificate", () => {
 
 		expect(await signWithCertificate(deps, request)).toBe(false)
 		expect(calls).toEqual(["notice", "save", "failed previewPdfSaveFailed", "terminate"])
+	})
+
+	it("opens the editor again on the saved file when the document is still on the one before and the rewrite does not fit", async () => {
+		const large = harness({ dirty: false, behind: true, size: 120 * MIB, saves: [true] })
+
+		expect(await signWithCertificate(large.deps, large.request)).toBe(true)
+		expect(large.calls).toEqual(["reopen", "sign.addField", "signedSave", "terminate"])
+
+		// The rewrite and the signature fit together: nothing is read again.
+		const small = harness({ dirty: false, behind: true, size: 10 * MIB, saves: [true] })
+
+		expect(await signWithCertificate(small.deps, small.request)).toBe(true)
+		expect(small.calls).toEqual(["sign.addField", "signedSave", "terminate"])
+
+		// Unsaved changes too: their own save brings the editor onto the file.
+		const dirty = harness({ dirty: true, behind: true, size: 120 * MIB, saves: [true, true] })
+
+		expect(await signWithCertificate(dirty.deps, dirty.request)).toBe(true)
+		expect(dirty.calls).toEqual(["notice", "save", "sign.addField", "signedSave", "terminate"])
+	})
+
+	it("places nothing when the editor does not open again on the saved file", async () => {
+		const { calls, deps, request } = harness({ dirty: false, behind: true, size: 120 * MIB, saves: [true], reopens: false })
+
+		expect(await signWithCertificate(deps, request)).toBe(false)
+		expect(calls).toEqual(["reopen", "failed the editor is not on the saved file", "terminate"])
 	})
 })

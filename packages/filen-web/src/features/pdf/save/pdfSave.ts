@@ -57,6 +57,9 @@ export interface PdfSaveDeps {
 	readonly respawn: (saved: DriveItem) => Promise<boolean>
 	// Holds the editor's changes from the start of a save until the returned release (PdfEditSwap.hold).
 	readonly hold: () => () => void
+	// Waits for the changes already running as the hold was taken, so the save writes them. False when the save cannot go
+	// on: one of them takes as long as the user does, or the editor went meanwhile.
+	readonly settled: () => Promise<boolean>
 	// The history started again (the user is told).
 	readonly onHistoryReset: () => void
 	// Asked before a save that invalidates `count` signatures; false cancels it. Without it such a save is refused.
@@ -216,15 +219,20 @@ async function endQuietly(deps: PdfSaveDeps, outcome: "copied" | "failed"): Prom
 	})
 }
 
-// The written file and the edits held until `run` settles, however it does (release once, at the end).
+// The written file and the edits held until `run` settles, however it does (release once, at the end). Changes already
+// running end first: the engine refuses their next request once the save began.
 async function holding<T>(deps: PdfSaveDeps, run: (release: () => void) => Promise<T>): Promise<T> {
 	const release = deps.hold()
 
-	return run(release).catch((error: unknown) => {
+	try {
+		if (!(await deps.settled())) throw new SaveRefusedError("previewPdfSaveFailed")
+
+		return await run(release)
+	} catch (error) {
 		release()
 
 		throw error
-	})
+	}
 }
 
 // Streams the held file to an upload over a new channel; resolves whether the upload made the file. `port` is the
@@ -317,11 +325,14 @@ async function commitVersion(
 	const keepsOld = deps.versioning()
 	const next: PdfAfterSave = (keepsOld && !adopt) || begun.size > PDF_ADOPT_MAX_BYTES ? "continue" : "adopt"
 	const ended = await end(deps, "saved", next)
+	// Asked to go on on the written file, too large to open in place: a fresh engine reads it (a history started again is
+	// on it already).
+	const adoptsByRespawn = adopt && next === "continue" && ended.history !== "reset"
 
 	// The file opens with its new passwords from now on (a respawn reads it with them).
 	if (begun.protection.kind !== "keep") deps.onProtected?.(openingPassword(begun.protection, undefined))
 
-	if ((!keepsOld && next === "continue") || deps.needsRespawn(ended.heapBytes)) {
+	if ((!keepsOld && next === "continue") || adoptsByRespawn || deps.needsRespawn(ended.heapBytes)) {
 		if (await deps.respawn(saved)) deps.onHistoryReset()
 	} else if (ended.history === "reset") deps.onHistoryReset()
 

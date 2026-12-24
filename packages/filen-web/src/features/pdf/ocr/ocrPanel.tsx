@@ -32,8 +32,8 @@ interface Scan {
 // The editor's side of a run, through the session (the swap's queue keeps everything in order).
 function engineSteps(context: PdfToolContext): OcrEngineSteps {
 	return {
-		render: page => withPdfSession(context, session => session.engine.call("ocrRender", { page })),
-		flush: () => withPdfSession(context, session => session.engine.call("ocrFlush", {})).then(() => undefined),
+		render: page => withPdfSession(context, session => session.engine.call("ocrRender", { page }), "read"),
+		flush: () => withPdfSession(context, session => session.engine.call("ocrFlush", {}), "read").then(() => undefined),
 		apply: edit =>
 			withPdfSession(context, session =>
 				session.dispatch("ocr.applyPage", { page: edit.page, pdf: edit.pdf, matrix: edit.matrix })
@@ -53,11 +53,15 @@ async function scanPages(context: PdfToolContext, scanning: { readonly stopped: 
 	for (let from = 0; from < pageCount; from += SCAN_RUN) {
 		if (scanning.stopped) return null
 
-		const run = await withPdfSession(context, async session => {
-			const value = await session.engine.call("ocrScan", { from, count: SCAN_RUN })
+		const run = await withPdfSession(
+			context,
+			async session => {
+				const value = await session.engine.call("ocrScan", { from, count: SCAN_RUN })
 
-			return { ...value, tagged: session.getSnapshot().state.tagged }
-		})
+				return { ...value, tagged: session.getSnapshot().state.tagged }
+			},
+			"read"
+		)
 
 		pageCount = run.pageCount
 		tagged = run.tagged

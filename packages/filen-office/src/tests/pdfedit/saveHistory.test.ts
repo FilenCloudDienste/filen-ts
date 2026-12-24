@@ -100,7 +100,11 @@ describe("the history across a save", () => {
 			const square = shape.created?.id ?? -1
 			const widget = (await nameWidget(engine.client)).id
 
+			expect((await engine.client.call("state", {})).fileBehind).toBe(false)
 			await save(engine.client, source.length)
+
+			// The drive holds the rewrite, the document goes on on the file before it.
+			expect(await engine.client.call("state", {})).toMatchObject({ dirty: false, fileBehind: true })
 
 			// What the page holds still names the same objects.
 			expect((await nameWidget(engine.client)).id).toBe(widget)

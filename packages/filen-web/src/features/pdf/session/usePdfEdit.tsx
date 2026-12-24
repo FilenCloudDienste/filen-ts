@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode, type
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
 import { driveItemName, formatBytes } from "@filen/shared"
+import type { AnyFile } from "@filen/sdk-rs"
 import { usePdfEditSession, type PdfEditSessionModel, type PdfEditSnapshot } from "@filen/office/react/pdfedit"
 import { currentRootUuid } from "@/features/drive/lib/actions"
 import { narrowToAnyFile } from "@/features/drive/lib/download"
@@ -17,6 +18,7 @@ import { SignatureInvalidationDialog } from "@/features/pdf/signing/signatureInv
 import { PROTECT_DOCUMENT_TOOL_ID } from "@/features/pdf/tools/protect.tool"
 import { pdfMemoryConstrained } from "@/features/preview/lib/pdfLimits"
 import type { PreviewAccessMode } from "@/features/preview/lib/accessMode"
+import { changesSettled } from "@/features/pdf/session/changesSettled"
 import { PdfEditSwap, type PdfEditPhase } from "@/features/pdf/session/swap"
 import {
 	engineNeedsRespawn,
@@ -133,6 +135,7 @@ export function usePdfEdit(
 	const onOpenFile = options?.onOpenFile
 	const { t } = useTranslation("preview")
 	const online = useIsOnline()
+	const [pages] = useState(() => new PdfPagesController())
 	const [swap] = useState(
 		() =>
 			new PdfEditSwap({
@@ -143,7 +146,8 @@ export function usePdfEdit(
 				mobile: pdfMemoryConstrained(),
 				onChangeFailed: error => {
 					toast.error(t(changeFailedKey(error)))
-				}
+				},
+				follow: change => pages.follow(change)
 			})
 	)
 
@@ -168,6 +172,9 @@ export function usePdfEdit(
 	// Text typed into a field and not committed yet is unsaved too (a save commits it first).
 	const drafted = useSyncExternalStore(form.subscribe, form.drafted)
 	const dirty = (snapshot?.state.dirty ?? false) || drafted
+	// Changes the document does not hold yet (the editor is starting, a save holds them, one is running): lost with the
+	// preview like any unsaved change, but nothing the ribbon could save or discard now.
+	const waiting = useSyncExternalStore(swap.subscribe, swap.waiting)
 	// A save holds the document (its changes wait for it).
 	const saving = phase.kind === "editing" && phase.saving
 	const [activeTool, setActiveToolState] = useState<string | null>(null)
@@ -181,7 +188,6 @@ export function usePdfEdit(
 	const [invalidation, setInvalidation] = useState<{ readonly count: number; readonly answer: (confirmed: boolean) => void } | null>(null)
 	// The version an in-place save that removed content just wrote (its earlier versions still hold that content).
 	const [earlier, setEarlier] = useState<DriveItem | null>(null)
-	const [pages] = useState(() => new PdfPagesController())
 	// Extracted pages open as a new document over this one: unsaved until the draft is saved.
 	const openDraft = useSyncExternalStore(pages.subscribe, () => pages.getSnapshot().draft)
 	// The draft's Save as copy under way.
@@ -192,8 +198,8 @@ export function usePdfEdit(
 	const onDirtyChange = host?.onDirtyChange
 
 	useEffect(() => {
-		onDirtyChange?.(dirty || openDraft !== null)
-	}, [dirty, openDraft, onDirtyChange])
+		onDirtyChange?.(dirty || waiting || openDraft !== null)
+	}, [dirty, waiting, openDraft, onDirtyChange])
 
 	// The viewer going away closes the editor with it, drops a draft of its pages left open (its unsaved changes were
 	// asked about by the overlay), and then releases the second PDFs the closed engine read for inserting.
@@ -216,8 +222,8 @@ export function usePdfEdit(
 	useEffect(() => {
 		pages.bind({
 			t,
-			edit: (change, dropped) => {
-				swap.edit(change, dropped)
+			edit: (change, dropped, kind) => {
+				swap.editPages(change, dropped, kind)
 			},
 			access,
 			password: () => swap.password(),
@@ -254,6 +260,12 @@ export function usePdfEdit(
 		toast.error(t("previewPdfRedactVerifyFailed", { reason: t(reason.key, reason.params) }))
 	}
 
+	// The editor replaced by a fresh one on `file`, a version a save here wrote.
+	const respawnOn = (file: AnyFile): Promise<boolean> =>
+		swap.respawn((password, onPoisoned) =>
+			openPdfEngine({ file, access, role: "edit", ...(password === undefined ? {} : { password }), onPoisoned })
+		)
+
 	// Read when a save runs, from the editor as it is then (a save asked for while it started runs once it has the
 	// document).
 	const saveDeps = (): PdfSaveActionDeps | null => {
@@ -270,21 +282,18 @@ export function usePdfEdit(
 					openVerifier: (channel, password) => openPdfEngineOnChannel(channel, password),
 					versioning: accountKeepsVersions,
 					hold: () => swap.hold(),
+					settled: () =>
+						changesSettled(swap, pages).then(settled => {
+							const now = swap.getSnapshot()
+
+							return settled && now.kind === "editing" && now.session === current.session
+						}),
 					commitDrafts: () =>
 						form.commitDrafts((change, dropped) => {
 							swap.edit(change, dropped)
 						}),
 					needsRespawn: engineNeedsRespawn,
-					respawn: saved =>
-						swap.respawn((password, onPoisoned) =>
-							openPdfEngine({
-								file: narrowToAnyFile(saved),
-								access,
-								role: "edit",
-								...(password === undefined ? {} : { password }),
-								onPoisoned
-							})
-						),
+					respawn: saved => respawnOn(narrowToAnyFile(saved)),
 					onHistoryReset: () => {
 						toast.info(t("previewPdfHistoryReset"))
 					},
@@ -374,6 +383,17 @@ export function usePdfEdit(
 
 	const actions = pdfEditActions(saveDeps, item)
 
+	// `save` with the annotations drawn in first when `on`: those still on their way to the document too. Changes a save
+	// does not wait for refuse it here, before anything is drawn in.
+	const flattening = <T,>(live: PdfEditSessionModel | null, on: boolean, save: () => Promise<T>): Promise<T> =>
+		on
+			? changesSettled(swap, pages).then(settled => {
+					if (!settled) throw new SaveRefusedError("previewPdfSaveFailed")
+
+					return flattenedFirst(live, on, save)
+				})
+			: save()
+
 	// A Save refused before saveVersion took a tool's parked request: the request ends here (cancelled when another save
 	// holds the document, failed otherwise), so the tool hears and the next plain Save is not run as its save.
 	const refusedBeforeSave = (error: SaveRefusedError, cancelled: boolean): Promise<never> => {
@@ -387,12 +407,24 @@ export function usePdfEdit(
 	const versionSave = (live: PdfEditSessionModel | null): Promise<PresentationSaveEdits> => {
 		const request = saveRequest.current
 
-		return flattenedFirst(live, flatten && (request?.job ?? null) === null, () => actions.saveVersion()).catch((error: unknown) => {
-			// saveVersion takes the request first: still parked, the save never reached it.
-			if (request !== null && saveRequest.current === request) request.settle({ status: "failed", error })
+		return flattening(live, flatten && (request?.job ?? null) === null, () => actions.saveVersion()).then(
+			edits => ({
+				...edits,
+				commit: saved => {
+					// Before the save lets go of the document: what waited for it may open the file again (reopenSaved) ahead of
+					// the render that brings the new `item`.
+					swap.setFile(narrowToAnyFile(saved))
 
-			throw error
-		})
+					return edits.commit(saved)
+				}
+			}),
+			(error: unknown) => {
+				// saveVersion takes the request first: still parked, the save never reached it.
+				if (request !== null && saveRequest.current === request) request.settle({ status: "failed", error })
+
+				throw error
+			}
+		)
 	}
 
 	// A Save the overlay runs now, for a tool (a save in place, or a signing save with `job`): how it ended. The overlay's
@@ -440,6 +472,30 @@ export function usePdfEdit(
 		return ended
 	}
 
+	// The editor opened again on the file as last saved, for a signature a document still on the file before it has no
+	// memory for. False when it is not on it: changes were made meanwhile, or it did not open (the banner says so).
+	const reopenSaved = (): Promise<boolean> => {
+		const current = saveDeps()
+
+		if (current === null) return Promise.resolve(false)
+
+		const release = current.hold()
+
+		return current
+			.settled()
+			.then(settled => {
+				const file = swap.currentFile()
+
+				return settled && file !== null && !current.session.getSnapshot().state.dirty && respawnOn(file)
+			})
+			.then(reopened => {
+				if (reopened) current.onHistoryReset()
+
+				return reopened
+			})
+			.finally(release)
+	}
+
 	// The signatures a verifier cross-checks its reading of the editor's file against: pdf.js's (read before the swap)
 	// while the engine reads the file pdf.js read; once it reads one a save here wrote, the engine's own reading of it.
 	const expectedSignatures = (): Promise<readonly PdfSignatureFieldHint[] | null> => {
@@ -471,7 +527,7 @@ export function usePdfEdit(
 		setDraftSaving(true)
 		// What was typed into its fields is saved with it.
 		void (saveDeps()?.commitDrafts() ?? Promise.resolve())
-			.then(() => flattenedFirst(live, flatten, () => actions.saveCopyAs(current.draft.suffix)))
+			.then(() => flattening(live, flatten, () => actions.saveCopyAs(current.draft.suffix)))
 			.catch((error: unknown) => ({ status: "failed" as const, error }))
 			.then(outcome => {
 				setDraftSaving(false)
@@ -513,20 +569,25 @@ export function usePdfEdit(
 
 						if (saving) return
 
-						void flattenedFirst(session, flatten, () => actions.saveCopy()).catch((error: unknown) => {
+						void flattening(session, flatten, () => actions.saveCopy()).catch((error: unknown) => {
 							log.warn("pdf", "saving a copy failed", { error })
+							saveDeps()?.onCopyFailed(error)
 						})
 					},
 					security: () => {
 						setActiveToolState(PROTECT_DOCUMENT_TOOL_ID)
 					},
 					discard: () => {
-						if (draft === undefined) swap.close()
-						else draft.onEnd(false)
+						if (draft === undefined) {
+							// What was typed into the fields goes with the other changes.
+							form.discard()
+							swap.close()
+						} else draft.onEnd(false)
 					},
 					...(draft === undefined ? {} : { draft: true }),
 					flatten: {
-						on: flatten,
+						// Chosen before the document stopped allowing it (it was signed): not in effect.
+						on: flatten && snapshot.state.tools.content === null,
 						enabled: snapshot.state.tools.content === null,
 						toggle: () => {
 							setFlatten(!flatten)
@@ -544,8 +605,8 @@ export function usePdfEdit(
 	const editable = host?.writable === true && online && !poisoned
 	const policy: PdfPolicyState = { editable: host?.writable === true, online, tools: snapshot?.state.tools ?? null, poisoned }
 	const toolContext: PdfToolContext = {
-		edit: (change, dropped) => {
-			swap.edit(change, dropped)
+		edit: (change, dropped, kind) => {
+			swap.edit(change, dropped, kind)
 		},
 		finish: tool => {
 			setActiveToolState(active => (tool === undefined || active === tool ? null : active))
@@ -583,8 +644,8 @@ export function usePdfEdit(
 		sign: request =>
 			signWithCertificate(
 				{
-					session: read => withPdfSession(toolContext, read),
-					fileSize: () => Number(item.data.size),
+					session: (run, kind) => withPdfSession(toolContext, run, kind),
+					fileSize: () => Number(swap.currentFile()?.size ?? item.data.size),
 					memory: pdfEngineMemory(),
 					// The changes saved first are signed on next: the session goes on on that file.
 					save: job => requestSave(job, job === null).then(outcome => outcome.status),
@@ -593,6 +654,7 @@ export function usePdfEdit(
 						digest,
 						hints: expectedSignatures
 					}),
+					reopen: reopenSaved,
 					onSaveChangesFirst: () => {
 						setNotice(
 							<PdfNoticeLine
@@ -719,7 +781,13 @@ export function usePdfEdit(
 													? refusedBeforeSave(new SaveRefusedError("previewPdfSaveFailed"), false)
 													: versionSave(started)
 											)
-						: null,
+						: // The saved file did not open again: changes made since it was saved wait for the retry, and cannot be saved now.
+							phase.kind === "reopenFailed"
+							? options =>
+									options.auto
+										? Promise.resolve(null)
+										: refusedBeforeSave(new SaveRefusedError("previewPdfEditorUnavailable"), false)
+							: null,
 		activeTool,
 		toolVariants,
 		setActiveTool,

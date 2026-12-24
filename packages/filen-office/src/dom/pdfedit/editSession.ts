@@ -414,6 +414,7 @@ export class PdfEditSession {
 			security: { ...securitySummary(document, this.held), pending: this.security?.choice.kind ?? null },
 			redacting: redactsContent(this.appliedSteps()),
 			ownFile: this.ownFile,
+			fileBehind: this.fileBehind,
 			tagged: this.tagged,
 			// XFA read live: removing it before a save is a step that undo takes back.
 			form: { ...this.form, xfa: xfaState(document) }

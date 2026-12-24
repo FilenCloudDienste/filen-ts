@@ -13,10 +13,18 @@ import { toast } from "sonner"
 // be, so the browser saves them and never opens them inline. Files are added to it as the document's attachments or as
 // file attachment annotations on a page.
 
-function sameSource(a: PdfAttachmentInfo["source"], b: PdfAttachmentInfo["source"]): boolean {
-	if (a.kind === "document") return b.kind === "document" && a.key === b.key
+// The entry of `list` for `source`. An annotation is looked for on its page first, then by its object number alone (its
+// page may have moved since `source` was taken). One written directly in its page has no number (0): its page tells it
+// from the others.
+function entryOf(list: readonly PdfAttachmentInfo[], source: PdfAttachmentInfo["source"]): PdfAttachmentInfo | undefined {
+	if (source.kind === "document") return list.find(entry => entry.source.kind === "document" && entry.source.key === source.key)
 
-	return b.kind === "annotation" && a.ref.page === b.ref.page && a.ref.id === b.ref.id
+	const { page, id } = source.ref
+	const numbered = list.filter(entry => entry.source.kind === "annotation" && entry.source.ref.id === id)
+
+	return (
+		numbered.find(entry => entry.source.kind === "annotation" && entry.source.ref.page === page) ?? (id === 0 ? undefined : numbered[0])
+	)
 }
 
 // Downloads the attachment `source` under the name the document gives it; false when it is gone or empty.
@@ -25,7 +33,7 @@ export async function downloadAttachment(session: PdfEditSessionModel, source: P
 
 	if (bytes === null) return false
 
-	const name = list.find(entry => sameSource(entry.source, source))?.name ?? "attachment"
+	const name = entryOf(list, source)?.name ?? "attachment"
 
 	// The engine transferred its own copy: viewed as it is, not copied again.
 	const owned = bytes.buffer instanceof ArrayBuffer ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength) : bytes.slice()

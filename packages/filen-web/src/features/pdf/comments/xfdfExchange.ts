@@ -22,7 +22,7 @@ export function xfdfFileName(pdfName: string): string {
 
 export async function exportComments(context: PdfToolContext): Promise<void> {
 	try {
-		const xfdf = await withPdfSession(context, session => session.engine.call("exportXfdf", { href: context.host.fileName }))
+		const xfdf = await withPdfSession(context, session => session.engine.call("exportXfdf", { href: context.host.fileName }), "read")
 
 		downloadBlob(xfdfFileName(context.host.fileName), new Blob([xfdf], { type: XFDF_TYPE }))
 	} catch (error) {

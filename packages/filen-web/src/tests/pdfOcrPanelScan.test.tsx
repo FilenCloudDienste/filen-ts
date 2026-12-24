@@ -18,6 +18,8 @@ vi.mock("@/lib/storage/adapter", () => ({
 	kvSetJson: () => Promise.resolve()
 }))
 
+vi.mock("@/lib/appUpdate", () => ({ recoverIfNewerBuild: vi.fn() }))
+
 const { OcrPanel } = await import("@/features/pdf/ocr/ocrPanel")
 
 interface ScanCall {

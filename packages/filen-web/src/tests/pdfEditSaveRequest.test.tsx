@@ -8,15 +8,24 @@ import type { PdfEditSessionModel } from "@filen/office/react/pdfedit"
 import type { PdfEditPhase } from "@/features/pdf/session/swap"
 import type { PdfEngine } from "@/features/pdf/session/engineWorker"
 import type { PdfToolSaveOutcome } from "@/features/pdf/tools/registry"
+import type { PdfSigningRequest } from "@/features/pdf/signing/signDocument"
+import type { DriveItem } from "@/features/drive/lib/item"
+import type { PresentationSaveEdits } from "@/features/drive/lib/previewSave.logic"
 import { linkedFileItem } from "@/tests/fixtures/sdk"
+import { toast } from "sonner"
 
 // The viewer's editing hook as a tool's save request goes through it: the overlay's Save refused before the save
 // itself (a flatten that fails, a hold taken during a tool's step) still ends the request, a signing save skips the
-// flatten, and the viewer going away releases the second PDFs held for inserting after the editor closed.
+// flatten, and the viewer going away releases the second PDFs held for inserting after the editor closed. Changes the
+// document does not hold yet count as unsaved, a flatten the document refuses is no part of a save, and a signing the
+// document has no memory for opens the editor again on the saved file.
 
 vi.mock("@/features/pdf/save/remoteChange", () => ({
-	checkRemoteHead: () => Promise.reject(new Error("offline"))
+	checkRemoteHead: vi.fn(() => Promise.reject(new Error("offline")))
 }))
+
+vi.mock("@/features/pdf/session/engineWorker", { spy: true })
+vi.mock("@/features/pdf/save/pdfSave", { spy: true })
 
 vi.mock("@/lib/storage/adapter", () => ({
 	kvGetJson: () => Promise.resolve(null),
@@ -34,7 +43,11 @@ vi.mock("@/lib/storage/adapter", () => ({
 
 const { usePdfEdit } = await import("@/features/pdf/session/usePdfEdit")
 const { PdfEditSwap } = await import("@/features/pdf/session/swap")
+const { formOverlaySession } = await import("@/features/pdf/session/fieldOverlay.logic")
 const { PdfPagesController } = await import("@/features/pdf/pages/pagesController")
+const { checkRemoteHead } = await import("@/features/pdf/save/remoteChange")
+const { savePdfVersion } = await import("@/features/pdf/save/pdfSave")
+const { openPdfEngine } = await import("@/features/pdf/session/engineWorker")
 
 const STATE = {
 	revision: 1,
@@ -51,15 +64,20 @@ const STATE = {
 	tools: { content: null },
 	encryption: { method: "None", access: "owner" },
 	security: { pending: null },
+	form: { fields: 0, scripts: false, xfa: "none" },
 	redacting: false,
 	tagged: false,
-	ownFile: false
+	ownFile: false,
+	fileBehind: false
 }
 
 // An editor session whose commands are recorded; `flatten` decides how annotations.flatten ends.
-function fakeSession(flatten: () => Promise<unknown> = () => Promise.resolve({})) {
+function fakeSession(
+	flatten: () => Promise<unknown> = () => Promise.resolve({}),
+	state: Partial<Record<keyof typeof STATE, unknown>> = {}
+) {
 	const dispatched: string[] = []
-	const snapshot = { state: STATE, pending: 0, document: { facts: { signatures: null } } }
+	const snapshot = { state: { ...STATE, ...state }, pending: 0, document: { facts: { signatures: null } } }
 	const session = {
 		subscribe: () => () => undefined,
 		getSnapshot: () => snapshot,
@@ -85,12 +103,13 @@ function editing(swap: InstanceType<typeof PdfEditSwap>, session: PdfEditSession
 }
 
 // The hook with an overlay whose Save runs the hook's save source, as the preview overlay does.
-function mount() {
+function mount(file: Partial<{ size: bigint }> = {}) {
 	const saves: Promise<unknown>[] = []
+	const dirty = vi.fn()
 	const view: { current: ReturnType<typeof usePdfEdit> | null } = { current: null }
 	const host = {
 		writable: true,
-		onDirtyChange: () => undefined,
+		onDirtyChange: dirty,
 		saveRef: { current: null },
 		onSave: () => {
 			const source = view.current?.saveSource ?? null
@@ -102,20 +121,23 @@ function mount() {
 			return true
 		}
 	}
+	const base = linkedFileItem("contract.pdf")
+	const item = { ...base, data: { ...base.data, ...file } } as DriveItem
 	const rendered = renderHook(() => {
-		const current = usePdfEdit(linkedFileItem("contract.pdf"), "authed", host)
+		const current = usePdfEdit(item, "authed", host)
 
 		view.current = current
 
 		return current
 	})
 
-	return { rendered, saves }
+	return { rendered, saves, dirty }
 }
 
 afterEach(() => {
 	vi.useRealTimers()
 	vi.restoreAllMocks()
+	vi.mocked(openPdfEngine).mockClear()
 })
 
 describe("a tool's save request", () => {
@@ -275,6 +297,276 @@ describe("a tool's save request", () => {
 		expect(signed).toBe(false)
 		expect(dispatched).toEqual(["sign.addField"])
 		expect(terminate).toHaveBeenCalledTimes(1)
+		rendered.unmount()
+	})
+})
+
+describe("changes the document does not hold yet", () => {
+	it("are reported unsaved while the editor starts, unlike a read, but offer no save in the ribbon", () => {
+		const { rendered, dirty } = mount()
+		const { toolContext } = rendered.result.current
+
+		act(() => {
+			toolContext.edit(() => Promise.resolve(), undefined, "read")
+		})
+		expect(rendered.result.current.phase.kind).toBe("starting")
+		expect(dirty).not.toHaveBeenCalledWith(true)
+
+		act(() => {
+			toolContext.edit(() => Promise.resolve())
+		})
+		expect(dirty).toHaveBeenLastCalledWith(true)
+		expect(rendered.result.current.history).toBeNull()
+
+		act(() => {
+			rendered.result.current.swap.close()
+		})
+		expect(dirty).toHaveBeenLastCalledWith(false)
+		rendered.unmount()
+	})
+
+	it("stay reported from a save's hold until they ran, and leave the ribbon's own state to the document", async () => {
+		const { rendered, dirty } = mount()
+		const { session } = fakeSession(undefined, { dirty: false })
+		let finish: () => void = () => undefined
+
+		editing(rendered.result.current.swap, session)
+		expect(dirty).toHaveBeenLastCalledWith(false)
+
+		let release: () => void = () => undefined
+
+		act(() => {
+			release = rendered.result.current.swap.hold()
+			rendered.result.current.toolContext.edit(
+				() =>
+					new Promise<void>(resolve => {
+						finish = resolve
+					})
+			)
+		})
+		expect(dirty).toHaveBeenLastCalledWith(true)
+		expect(rendered.result.current.history).toMatchObject({ dirty: false, canSave: false })
+		await act(async () => {
+			release()
+			await Promise.resolve()
+		})
+		expect(dirty).toHaveBeenLastCalledWith(true)
+		await act(async () => {
+			finish()
+			await new Promise(resolve => setTimeout(resolve, 5))
+		})
+		expect(dirty).toHaveBeenLastCalledWith(false)
+		rendered.unmount()
+	})
+
+	it("cannot be saved while the saved file did not open again: said, and a tool's request ends", async () => {
+		const { rendered } = mount()
+		const { session } = fakeSession()
+
+		editing(rendered.result.current.swap, session)
+		await act(async () => {
+			const release = rendered.result.current.swap.hold()
+
+			rendered.result.current.toolContext.edit(() => Promise.resolve())
+			await rendered.result.current.swap.respawn(() => Promise.reject(new Error("offline")))
+			release()
+		})
+		expect(rendered.result.current.phase.kind).toBe("reopenFailed")
+
+		const source = rendered.result.current.saveSource
+
+		await expect(source?.({ auto: true })).resolves.toBeNull()
+		await expect(source?.({ auto: false })).rejects.toMatchObject({ messageKey: "previewPdfEditorUnavailable", silent: false })
+
+		const outcome = await act(() => rendered.result.current.toolContext.host.save({ kind: "version" }))
+
+		expect(outcome.status).toBe("failed")
+		rendered.unmount()
+	})
+
+	it("take the text typed into the fields with them when discarded, not when the editor closes for a tool", () => {
+		const { rendered } = mount()
+		const { swap } = rendered.result.current
+		const form = formOverlaySession(swap)
+
+		editing(swap, fakeSession().session)
+		act(() => {
+			form.setDraft(7, { page: 0, text: "Ada" })
+			rendered.result.current.toolContext.host.close()
+		})
+		expect(form.drafted()).toBe(true)
+
+		editing(swap, fakeSession().session)
+		act(() => {
+			rendered.result.current.history?.discard()
+		})
+		expect(form.drafted()).toBe(false)
+		expect(rendered.result.current.phase.kind).toBe("view")
+		rendered.unmount()
+	})
+})
+
+describe("flattening the annotations as a save's first step", () => {
+	it("is off, and skipped, on a document that stopped allowing it", async () => {
+		const { rendered } = mount()
+
+		editing(rendered.result.current.swap, fakeSession().session)
+		act(() => {
+			rendered.result.current.history?.flatten?.toggle()
+		})
+		expect(rendered.result.current.history?.flatten).toMatchObject({ on: true, enabled: true })
+
+		// Signed: the session goes on on the signed file.
+		const { session, dispatched } = fakeSession(undefined, { tools: { content: "signed" } })
+
+		editing(rendered.result.current.swap, session)
+		expect(rendered.result.current.history?.flatten).toMatchObject({ on: false, enabled: false })
+
+		// The save itself runs (and fails on the remote check).
+		await expect(rendered.result.current.saveSource?.({ auto: false })).rejects.toThrow("offline")
+		expect(dispatched).toEqual([])
+		rendered.unmount()
+	})
+
+	it("is no part of a save refused for a change that takes as long as an upload", async () => {
+		const { rendered } = mount()
+		const { session, dispatched } = fakeSession()
+		let finish: () => void = () => undefined
+
+		editing(rendered.result.current.swap, session)
+		act(() => {
+			rendered.result.current.history?.flatten?.toggle()
+		})
+
+		// Files are being made of the pages while a change waits behind them.
+		const snapshot = rendered.result.current.pages.getSnapshot()
+
+		vi.spyOn(rendered.result.current.pages, "getSnapshot").mockReturnValue({ ...snapshot, progress: { done: 0, count: 3 } })
+		act(() => {
+			rendered.result.current.toolContext.edit(
+				() =>
+					new Promise<void>(resolve => {
+						finish = resolve
+					})
+			)
+		})
+		await expect(rendered.result.current.saveSource?.({ auto: false })).rejects.toMatchObject({ messageKey: "previewPdfSaveFailed" })
+		expect(dispatched).toEqual([])
+		await act(async () => {
+			finish()
+			await Promise.resolve()
+		})
+		rendered.unmount()
+	})
+
+	it("tells a Save as copy whose flatten failed", async () => {
+		const error = vi.spyOn(toast, "error").mockReturnValue("id")
+		const { rendered } = mount()
+
+		editing(rendered.result.current.swap, fakeSession(() => Promise.reject(new Error("refused"))).session)
+		act(() => {
+			rendered.result.current.history?.flatten?.toggle()
+		})
+		await act(async () => {
+			rendered.result.current.history?.saveAsCopy()
+			await new Promise(resolve => setTimeout(resolve, 5))
+		})
+		expect(error).toHaveBeenCalledTimes(1)
+		rendered.unmount()
+	})
+})
+
+describe("signing a saved document whose editor is still on the file before that save", () => {
+	const REQUEST = {
+		signer: { terminate: () => undefined },
+		summary: { digest: "SHA-256", capacity: 4000 },
+		field: {
+			placement: { kind: "rect", page: 0, rect: [0, 0, 100, 40] },
+			visual: null,
+			lines: [],
+			name: null,
+			reason: null,
+			location: null,
+			certify: null
+		}
+	} as unknown as PdfSigningRequest
+
+	it("opens the editor again under a hold and says once that the history starts again", async () => {
+		const { rendered } = mount({ size: 200n * 1024n * 1024n })
+		const { swap } = rendered.result.current
+		const before = fakeSession(undefined, { dirty: false, fileBehind: true })
+		const after = fakeSession(undefined, { dirty: false })
+		const info = vi.spyOn(toast, "info").mockReturnValue("id")
+		const held: boolean[] = []
+
+		vi.spyOn(toast, "error").mockReturnValue("id")
+		editing(swap, before.session)
+		vi.spyOn(swap, "respawn").mockImplementation(() => {
+			const phase = swap.getSnapshot()
+
+			held.push(phase.kind === "editing" && phase.saving)
+			editing(swap, after.session)
+
+			return Promise.resolve(true)
+		})
+
+		await act(() => rendered.result.current.toolContext.sign(REQUEST))
+		expect(held).toEqual([true])
+		expect(before.dispatched).toEqual([])
+		expect(after.dispatched).toEqual(["sign.addField"])
+		expect(info).toHaveBeenCalledTimes(1)
+		rendered.unmount()
+	})
+
+	it("opens the file the save wrote for a signature placed during that save, before the viewer shows that file", async () => {
+		const { rendered } = mount({ size: 1024n })
+		const { swap } = rendered.result.current
+		const { session, dispatched } = fakeSession(undefined, { dirty: true })
+		const uuid = "5a5ed000-0000-4000-8000-000000000001"
+		const saved = linkedFileItem("contract.pdf", { uuid, size: 200n * 1024n * 1024n })
+		const error = vi.spyOn(toast, "error").mockReturnValue("id")
+
+		editing(swap, session)
+		vi.mocked(checkRemoteHead).mockResolvedValueOnce({ kind: "current" })
+		vi.mocked(savePdfVersion).mockImplementationOnce(deps => {
+			const release = deps.hold()
+
+			return Promise.resolve({
+				commit: () => {
+					Object.assign(session.getSnapshot().state, { dirty: false, fileBehind: true })
+					release()
+
+					return Promise.resolve({ dirty: false })
+				}
+			} as unknown as PresentationSaveEdits)
+		})
+		vi.mocked(openPdfEngine).mockRejectedValueOnce(new Error("offline"))
+
+		await act(async () => {
+			const edits = await rendered.result.current.saveSource?.({ auto: false })
+			const signed = rendered.result.current.toolContext.sign(REQUEST)
+
+			await edits?.commit(saved)
+			await signed
+		})
+		expect(vi.mocked(openPdfEngine).mock.calls.map(([options]) => (options.file as { uuid: string }).uuid)).toEqual([uuid])
+		expect(dispatched).toEqual([])
+		expect(error).toHaveBeenCalledTimes(1)
+		rendered.unmount()
+	})
+
+	it("places nothing when the saved file does not open", async () => {
+		const { rendered } = mount({ size: 200n * 1024n * 1024n })
+		const { swap } = rendered.result.current
+		const { session, dispatched } = fakeSession(undefined, { dirty: false, fileBehind: true })
+		const error = vi.spyOn(toast, "error").mockReturnValue("id")
+
+		editing(swap, session)
+		vi.spyOn(swap, "respawn").mockResolvedValue(false)
+
+		expect(await act(() => rendered.result.current.toolContext.sign(REQUEST))).toBe(false)
+		expect(dispatched).toEqual([])
+		expect(error).toHaveBeenCalledTimes(1)
 		rendered.unmount()
 	})
 })
