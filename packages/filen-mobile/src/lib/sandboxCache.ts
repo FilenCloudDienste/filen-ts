@@ -9,8 +9,8 @@ import logger from "@/lib/logger"
 //
 // The filen-tmp/ subdirectory is excluded from both clear() and size(): it holds in-flight
 // staging files (uploads, exports, share-sheet payloads, atomic writes). Wiping it mid-transfer
-// would corrupt active operations. Orphans from crashed sessions are swept at app launch via
-// sweepTmpDir() in lib/tmp.ts.
+// would corrupt active operations. sweepTmpDir() in lib/tmp.ts clears it: at logout, and from the
+// "Clean up temporary files" action in the Advanced settings.
 //
 // Other libraries (expo, react-native, third parties) may also write here; clearing wipes their
 // caches too. That's intentional — the user explicitly opts in via the Advanced settings modal.

@@ -8,7 +8,7 @@ import { diskName } from "@/lib/diskName"
 // sandbox-cache clear action (which wipes other-libs' detritus from Paths.cache) can
 // skip them, preventing in-flight transfers/uploads/exports from losing their staging.
 // Orphans from crashed sessions are swept by sweepTmpDir() via the Settings → Advanced
-// "Clean up temporary files" action (gated on the transfers/sync stores).
+// "Clean up temporary files" action (gated on the transfers/sync stores) and at logout.
 export const TMP_DIR_NAME = "filen-tmp"
 
 const directory = new FileSystem.Directory(FileSystem.Paths.join(FileSystem.Paths.cache, TMP_DIR_NAME))
@@ -71,9 +71,9 @@ export function newTmpStagedFile(name: string): FileSystem.File {
 	return new FileSystem.File(FileSystem.Paths.join(dir.uri, diskName(name)))
 }
 
-// Document picks are staged here by pickDocuments (see documentPicker.ts) and deleted by whoever
-// consumes them. A pick is only ever consumed in the process that made it, so on the first setup()
-// of a process every entry is a crash orphan.
+// Document and media picks are staged here by pickDocuments and pickMedia (see documentPicker.ts and
+// mediaPicker.ts) and deleted by whoever consumes them. A pick is only ever consumed in the process
+// that made it, so on the first setup() of a process every entry is a crash orphan.
 const pickDirectory = new FileSystem.Directory(FileSystem.Paths.join(directory.uri, "document-picks"))
 let picksSwept = false
 
@@ -108,8 +108,8 @@ export function sweepOrphanedPicks(): void {
 
 // Wipes every entry under filen-tmp/. Safe to call only when no transfers/uploads/
 // exports can be in flight — the Settings → Advanced action that invokes this gates
-// on the transfers and sync stores. Best-effort; failures are swallowed so an
-// unreadable orphan doesn't block the others.
+// on the transfers and sync stores, and logout cancels them first. Best-effort; failures
+// are swallowed so an unreadable orphan doesn't block the others.
 export function sweepTmpDir(): void {
 	if (!directory.exists) {
 		return

@@ -23,6 +23,8 @@ export abstract class OutboxSync<S extends object> {
 	// hold the mutex and wedge every future pass). Nothing was hydrated to sync without a prior
 	// restore anyway; persisted work flushes on the next foreground open.
 	private started: boolean = false
+	// Set by clearForLogout, never cleared: logout ends in a JS reload.
+	private locked: boolean = false
 
 	protected constructor({ sqliteKvKey, logScope }: { sqliteKvKey: string; logScope: string }) {
 		this.sqliteKvKey = sqliteKvKey
@@ -46,6 +48,14 @@ export abstract class OutboxSync<S extends object> {
 		this.abortController = new AbortController()
 	}
 
+	// Called by logout before it wipes SQLite: from here on nothing is sent or written. cancel() alone leaves the
+	// next pass (a reconnect, the app going to the background) free to write the unsent queue back after the wipe.
+	public clearForLogout(): void {
+		this.locked = true
+
+		this.cancel()
+	}
+
 	// Must call resolveInit() once the queue on disk is merged into the store (nothing written before that may replace
 	// it), whatever the outcome.
 	protected abstract restoreFromDisk(): Promise<void>
@@ -66,6 +76,11 @@ export abstract class OutboxSync<S extends object> {
 		const beforeRestore = !this.initialized
 
 		await this.initPromise
+
+		// Dropped with the account, so nothing to report as unsaved.
+		if (this.locked) {
+			return true
+		}
 
 		const result = await run(async () => {
 			const persisted = this.toPersisted(beforeRestore ? this.withRestored(value) : value)
@@ -91,7 +106,7 @@ export abstract class OutboxSync<S extends object> {
 	 * the flush. `afterRun` runs once the pass settles unless it was aborted.
 	 */
 	protected async runPass(body: (signal: AbortSignal) => Promise<S | null>, afterRun?: () => void): Promise<void> {
-		if (!this.started) {
+		if (!this.started || this.locked) {
 			return
 		}
 

@@ -40,6 +40,8 @@ import rawPreviewCache from "@/lib/rawPreviewCache"
 import audioCache from "@/features/audio/audioCache"
 import thumbnails from "@/lib/thumbnails"
 import sandboxCache from "@/lib/sandboxCache"
+import { sweepTmpDir } from "@/lib/tmp"
+import { createAbortError } from "@/lib/sharedTask"
 import { clearCaptures } from "@/lib/captures"
 import logger from "@/lib/logger"
 import { queryClientPersisterKv } from "@/queries/client"
@@ -132,9 +134,8 @@ class Auth {
 	}
 
 	/**
-	 * Re-arm clientsReady with a fresh unresolved promise + resolver. Called on logout so any
-	 * post-wipe getSdkClients() awaiter blocks on the next setSdkClients()/login() instead of
-	 * being handed a client whose persisted credentials were just erased.
+	 * Re-arm clientsReady with a fresh unresolved promise + resolver, so a getSdkClients() after the
+	 * clients are gone waits for the next setSdkClients()/login(). While a logout runs it rejects instead.
 	 */
 	private armClientsReady(): void {
 		this.clientsReady = new Promise(resolve => {
@@ -254,6 +255,11 @@ class Auth {
 		}
 	}
 
+	/**
+	 * The live clients, waiting for them at launch and around the login reload. Rejects with an AbortError
+	 * once a running logout has taken them: nothing brings them back before its reload, and a caller waiting
+	 * inside a store's clear barrier would block the wipe forever.
+	 */
 	public async getSdkClients(): Promise<{
 		authedSdkClient: JsClientInterface
 		unauthedSdkClient: UnauthJsClientInterface
@@ -265,9 +271,17 @@ class Auth {
 			}
 		}
 
+		if (this.logoutPromise) {
+			throw createAbortError()
+		}
+
 		await this.clientsReady
 
 		if (!this.authedClient || !this.unauthedClient) {
+			if (this.logoutPromise) {
+				throw createAbortError()
+			}
+
 			logger.error("auth", "SDK clients null after clientsReady resolved — invariant violation", {
 				hasAuthed: !!this.authedClient,
 				hasUnauthed: !!this.unauthedClient
@@ -689,6 +703,7 @@ class Auth {
 			notesSync.cancel()
 			notesOffline.cancel()
 			offlineSync.cancel()
+			offline.cancel()
 		} catch (e) {
 			logger.warn("auth", "logout phase-2 cancel threw", { err: e })
 		}
@@ -698,8 +713,8 @@ class Auth {
 		await transfers.awaitCopiesSettled(COPY_SETTLE_WAIT_MS)
 
 		// Phase 3 — snapshot the SDK clients, then immediately null the fields and re-arm clientsReady
-		// BEFORE any further await. A post-wipe getSdkClients() must block on the next session's
-		// re-init rather than be handed a client whose persisted credentials are about to be erased.
+		// BEFORE any further await. A getSdkClients() from here on must reject rather than be handed a
+		// client whose persisted credentials are about to be erased.
 		const authedClient = this.authedClient
 		const unauthedClient = this.unauthedClient
 
@@ -707,6 +722,9 @@ class Auth {
 		this.unauthedClient = null
 		this.lastStringifiedClient = null
 
+		// Wakes callers still waiting from before the logout (a launch or login that never got its clients);
+		// they reject.
+		this.notifyClientsReady()
 		this.armClientsReady()
 
 		// Phase 3.5 — close the cache search BEFORE destroying the client. close() releases the
@@ -768,6 +786,15 @@ class Auth {
 			logger.error("auth", "offline-notes ledger clear failed during logout", { err: e })
 		}
 
+		// Unsent chat messages and note edits: closed, or a pass started after the cancel above writes them
+		// back after the kv wipe.
+		try {
+			chatsSync.clearForLogout()
+			notesSync.clearForLogout()
+		} catch (e) {
+			logger.error("auth", "outbox close failed during logout", { err: e })
+		}
+
 		// Drop the query persister's in-memory buffer and dirty sets BEFORE the kv wipe below, and close it
 		// until the reload. Its writes go through executeBatch, which bypasses sqlite's clearGeneration
 		// guard, so any later update (a socket event, a copy's trash still running past the wait above, a
@@ -820,6 +847,14 @@ class Auth {
 			if (result.status === "rejected") {
 				console.error("logout wipe failed", { store: WIPE_OPS[wipe.indexOf(result)], err: String(result.reason) })
 			}
+		}
+
+		// Decrypted temporary files (files opened in another app, exports whose share was cut off). After the
+		// wipes, not among them: offline.clearAll ends with an index write staged in this directory.
+		try {
+			sweepTmpDir()
+		} catch (e) {
+			console.error("logout wipe failed", { store: "tmp", err: String(e) })
 		}
 
 		// Phase 7 — reload the JS bundle. The in-memory + native state is now safe, so a failed reload
@@ -900,7 +935,9 @@ export function useSdkClients(): {
 			}
 		}
 
-		fetchSdkClients()
+		fetchSdkClients().catch((e: unknown) => {
+			logger.warn("auth", "useSdkClients got no clients", { err: e })
+		})
 
 		return () => {
 			isMounted = false

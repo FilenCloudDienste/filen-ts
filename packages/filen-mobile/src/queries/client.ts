@@ -8,7 +8,7 @@ import { unwrapSdkError, isNetworkClassError, isTlsVerificationError } from "@/l
 import connectionTrust from "@/lib/connectionTrust"
 import reachability from "@/lib/reachability"
 import { ErrorKind } from "@filen/sdk-rs"
-import { errorMessage } from "@filen/shared"
+import { errorMessage, isAbortError } from "@filen/shared"
 import { AppState } from "react-native"
 import auth from "@/lib/auth"
 import { isUnlockedForeground } from "@/lib/unlockedForeground"
@@ -804,6 +804,11 @@ export function decideQueryErrorAction(
 	// query-local error UX — stale-while-error listings, hidden size labels, the not-found screen.
 	// A banner adds only noise, and the per-uuid messages defeat the dedupe window.
 	if (err instanceof Error && (err.name === "DriveDirectoryNotFoundError" || err.name === "DirectorySizeUnresolvedError")) {
+		return "suppress"
+	}
+
+	// The caller's own cancellation, or a query that ran after a logout took the SDK clients.
+	if (isAbortError(err)) {
 		return "suppress"
 	}
 

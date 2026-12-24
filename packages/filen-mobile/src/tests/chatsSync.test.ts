@@ -1392,6 +1392,49 @@ describe("Sync (Chats)", () => {
 
 	// The 3-strike drop for permanently rejected sends, classified through the REAL
 	// src/lib/sdkErrors helpers (the same ones the notes sync uses).
+	describe("clearForLogout", () => {
+		const queued = () => ({
+			"chat-1": {
+				chat: mockChat("chat-1"),
+				messages: [mockMessage("msg-1", "unsent", 1000)]
+			}
+		})
+
+		it("a pass started after it writes nothing back", async () => {
+			const sync = await createSync()
+
+			chatsState.inflightMessages = queued()
+			mockSendMessage.mockRejectedValue(new DOMException("Aborted", "AbortError"))
+			sync.clearForLogout()
+			kvStore.clear()
+			sync.syncNow()
+			await new Promise(resolve => setTimeout(resolve, 0))
+
+			expect(kvStore.size).toBe(0)
+			expect(mockSendMessage).not.toHaveBeenCalled()
+		})
+
+		it("a pass under way and a direct flush write nothing back", async () => {
+			const sync = await createSync()
+			let reject = (_error: unknown) => {}
+
+			chatsState.inflightMessages = queued()
+			mockSendMessage.mockImplementationOnce(() => new Promise((_, r) => (reject = r)))
+			sync.syncNow()
+			await new Promise(resolve => setTimeout(resolve, 0))
+
+			expect(mockSendMessage).toHaveBeenCalledOnce()
+
+			sync.clearForLogout()
+			kvStore.clear()
+			reject(new DOMException("Aborted", "AbortError"))
+			await sync.flushToDisk(chatsState.inflightMessages)
+			await new Promise(resolve => setTimeout(resolve, 0))
+
+			expect(kvStore.size).toBe(0)
+		})
+	})
+
 	describe("non-retryable rejection bound", () => {
 		it("drops the message from the queue after MAX consecutive permanent SDK rejections, keeping the error entry visible", async () => {
 			const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {})

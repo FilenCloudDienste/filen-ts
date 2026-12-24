@@ -121,6 +121,9 @@ vi.mock("@/features/chats/components/sync", () => ({
 	sync: {
 		cancel: vi.fn(() => {
 			callLog.push("chatsSync.cancel")
+		}),
+		clearForLogout: vi.fn(() => {
+			callLog.push("chatsSync.clearForLogout")
 		})
 	},
 	SyncHost: vi.fn()
@@ -163,15 +166,19 @@ vi.mock("@/features/notes/components/sync", () => ({
 	sync: {
 		cancel: vi.fn(() => {
 			callLog.push("notesSync.cancel")
+		}),
+		clearForLogout: vi.fn(() => {
+			callLog.push("notesSync.clearForLogout")
 		})
 	},
 	SyncHost: vi.fn()
 }))
 
-// The Offline storage layer has no cancel() — nothing reads an abort signal there anymore; the
-// sync orchestrator (offlineSync.cancel) owns in-flight cancellation.
 vi.mock("@/features/offline/offline", () => ({
 	default: {
+		cancel: vi.fn(() => {
+			callLog.push("offline.cancel")
+		}),
 		clearAll: vi.fn(async () => {
 			callLog.push("offline.clearAll")
 		})
@@ -289,6 +296,13 @@ vi.mock("@/lib/sandboxCache", () => ({
 			callLog.push("sandboxCache.clear")
 		})
 	}
+}))
+
+// Stubbed like rawPreviewCache: the real module reaches expo-crypto.
+vi.mock("@/lib/tmp", () => ({
+	sweepTmpDir: vi.fn(() => {
+		callLog.push("sweepTmpDir")
+	})
 }))
 
 vi.mock("@/lib/logger", () => ({
@@ -524,6 +538,136 @@ describe("auth.logout", () => {
 		expect(callLog).toContain("offlineSync.cancel")
 	})
 
+	it("cancels offline stores in the cancel block, before waiting for copies and before the clients go", async () => {
+		const internals = authInternals()
+
+		internals.authedClient = {
+			uniffiDestroy: vi.fn(() => {
+				callLog.push("authedClient.uniffiDestroy")
+			})
+		}
+
+		const promise = auth.logout()
+
+		await vi.runAllTimersAsync()
+		await promise
+
+		const cancelIdx = callLog.indexOf("offline.cancel")
+
+		expect(cancelIdx).toBeGreaterThan(callLog.indexOf("transfers.cancelAll"))
+		expect(callLog.indexOf("transfers.awaitCopiesSettled:6000")).toBeGreaterThan(cancelIdx)
+		expect(callLog.indexOf("authedClient.uniffiDestroy")).toBeGreaterThan(cancelIdx)
+		expect(callLog.indexOf("offline.clearAll")).toBeGreaterThan(cancelIdx)
+	})
+
+	// The offline store and the disk caches ask for the clients inside the clear barrier their wipe waits for.
+	it("still wipes and reloads when a store asks for the SDK clients after they are gone", async () => {
+		const offline = (await import("@/features/offline/offline")).default
+		const internals = authInternals()
+
+		internals.authedClient = { uniffiDestroy: vi.fn() }
+		internals.unauthedClient = { uniffiDestroy: vi.fn() }
+
+		let queuedStore: Promise<unknown> | null = null
+
+		vi.mocked(offline.clearAll).mockImplementationOnce(async () => {
+			queuedStore = auth.getSdkClients().catch((e: unknown) => e)
+
+			await queuedStore
+
+			callLog.push("offline.clearAll")
+		})
+
+		const promise = auth.logout()
+
+		await vi.runAllTimersAsync()
+
+		expect(callLog).toContain("reloadAppAsync")
+
+		await promise
+
+		expect(await queuedStore).toMatchObject({ name: "AbortError" })
+	})
+
+	it("rejects a getSdkClients() that was already waiting when the logout began", async () => {
+		resetAuthClients()
+
+		const waiter = auth.getSdkClients().catch((e: unknown) => e)
+		const settled = vi.fn()
+
+		void waiter.then(settled)
+
+		const promise = auth.logout()
+
+		await vi.runAllTimersAsync()
+		await promise
+
+		expect(settled).toHaveBeenCalledWith(expect.objectContaining({ name: "AbortError" }))
+	})
+
+	it("hands out the live clients while a logout still settles its copies", async () => {
+		const transfers = (await import("@/features/transfers/transfers")).default
+		const internals = authInternals()
+		const authedClient = { uniffiDestroy: vi.fn() }
+		let duringSettle: unknown = null
+
+		internals.authedClient = authedClient
+		internals.unauthedClient = { uniffiDestroy: vi.fn() }
+
+		vi.mocked(transfers.awaitCopiesSettled).mockImplementationOnce(async () => {
+			duringSettle = (await auth.getSdkClients()).authedSdkClient
+		})
+
+		const promise = auth.logout()
+
+		await vi.runAllTimersAsync()
+		await promise
+
+		expect(duringSettle).toBe(authedClient)
+	})
+
+	it("sweeps the temporary directory after every wipe has settled and before the reload", async () => {
+		const offline = (await import("@/features/offline/offline")).default
+
+		// clearAll ends with an index write staged in the temporary directory.
+		vi.mocked(offline.clearAll).mockImplementationOnce(async () => {
+			await new Promise(resolve => setTimeout(resolve, 50))
+
+			callLog.push("offline.clearAll")
+		})
+
+		const promise = auth.logout()
+
+		await vi.runAllTimersAsync()
+		await promise
+
+		const sweepIdx = callLog.indexOf("sweepTmpDir")
+
+		expect(sweepIdx).toBeGreaterThan(callLog.indexOf("offline.clearAll"))
+		expect(sweepIdx).toBeGreaterThan(callLog.indexOf("sandboxCache.clear"))
+		expect(callLog.indexOf("reloadAppAsync")).toBeGreaterThan(sweepIdx)
+	})
+
+	it("reloads even when the temporary directory sweep throws", async () => {
+		const { sweepTmpDir } = await import("@/lib/tmp")
+		const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined)
+
+		vi.mocked(sweepTmpDir).mockImplementationOnce(() => {
+			throw new Error("disk full")
+		})
+
+		const promise = auth.logout()
+
+		await vi.runAllTimersAsync()
+
+		await expect(promise).resolves.toBeUndefined()
+		expect(sweepTmpDir).toHaveBeenCalledTimes(1)
+		expect(consoleError).toHaveBeenCalled()
+		expect(callLog).toContain("reloadAppAsync")
+
+		consoleError.mockRestore()
+	})
+
 	it("continues even when audio.stop throws", async () => {
 		const audio = await import("@/features/audio/audio")
 
@@ -617,6 +761,13 @@ describe("auth.logout", () => {
 
 		if (kvWipeIdx > -1) {
 			expect(notesLedgerClearIdx).toBeLessThan(kvWipeIdx)
+		}
+
+		// The outboxes hold unsent plaintext: closed before the kv wipe, or a pass started after the cancel
+		// writes them back.
+		for (const outbox of ["chatsSync.clearForLogout", "notesSync.clearForLogout"]) {
+			expect(callLog).toContain(outbox)
+			expect(callLog.indexOf(outbox)).toBeLessThan(sqliteClearIdx)
 		}
 
 		// The file-kind verdicts are account-scoped too: memory forgotten and writes refused before the kv wipe.

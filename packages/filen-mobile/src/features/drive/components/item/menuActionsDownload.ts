@@ -220,7 +220,7 @@ export function buildOpenWithButton({ item, id, t }: { item: DriveItem; id: stri
 
 			// Deliberately NOT deleted after the chooser opens: ACTION_VIEW hands the external app a content
 			// URI it reads lazily, so the staged bytes must outlive this handler. filen-tmp/ lives under the
-			// OS cache — reclaimed under cache pressure and by the Advanced "Clean up temporary files" sweep.
+			// OS cache — reclaimed under cache pressure, by the Advanced "Clean up temporary files" sweep and at logout.
 			const destination = result.data
 
 			// open.file expects a raw filesystem path (on Android it does `new File(path)` and wraps it through

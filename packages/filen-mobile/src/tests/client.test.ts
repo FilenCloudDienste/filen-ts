@@ -43,7 +43,10 @@ vi.mock("react-native", async () => {
 	}
 })
 
-vi.mock("@filen/shared", async () => await import("@/tests/mocks/filenShared"))
+vi.mock("@filen/shared", async () => ({
+	...(await import("@/tests/mocks/filenShared")),
+	isAbortError: (await vi.importActual<typeof import("@filen/shared")>("@filen/shared")).isAbortError
+}))
 
 vi.mock("@/constants", async () => await import("@/tests/mocks/constants"))
 
@@ -359,6 +362,21 @@ describe("decideQueryErrorAction", () => {
 		mockIsOnline.mockReturnValue(true)
 
 		expect(decideQueryErrorAction(new Error("cancelled"), baseDeps)).toBe("suppress")
+	})
+
+	it("suppresses an abort even while online (the clients are gone during a logout)", () => {
+		mockIsOnline.mockReturnValue(true)
+
+		const err = new Error("Aborted")
+		err.name = "AbortError"
+
+		expect(decideQueryErrorAction(err, baseDeps)).toBe("suppress")
+	})
+
+	it("suppresses an abort that is not an Error instance", () => {
+		mockIsOnline.mockReturnValue(true)
+
+		expect(decideQueryErrorAction({ name: "AbortError", message: "Aborted" }, baseDeps)).toBe("suppress")
 	})
 
 	it("alerts for a plain JS error (no SDK inner, not network class)", () => {
