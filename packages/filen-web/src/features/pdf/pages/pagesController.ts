@@ -1,6 +1,6 @@
 import type { TFunction } from "i18next"
 import type { AnyFile } from "@filen/sdk-rs"
-import { deleteOrder, rangesToPages } from "@filen/office/core/pdfedit/pageOrder"
+import { deleteOrder, isIdentityOrder, moveBeforeOrder, rangesToPages, shiftOrder } from "@filen/office/core/pdfedit/pageOrder"
 import type { PageRange } from "@filen/office/core/pdfedit/pageRanges"
 import { preparedPassword } from "@filen/office/core/pdfedit/security"
 import type { PdfCommandResult, PdfMemoryProfile, PdfPageImageFormat, PdfPageMarks, PdfReduceLevel } from "@filen/office/core/pdfedit"
@@ -18,7 +18,9 @@ import { BLOCK_BYTES } from "@filen/shared/videos"
 import type { DriveItem } from "@/features/drive/lib/item"
 import type { PreviewAccessMode } from "@/features/preview/lib/accessMode"
 import type { PdfEngine } from "@/features/pdf/session/engineWorker"
+import type { PdfChange, PdfChangeKind } from "@/features/pdf/session/swap"
 import { checkHeldOutput, serveHeldOutput, uploadHeldOutput } from "@/features/pdf/save/pdfSave"
+import { followPages, pagePositions } from "@/features/pdf/pages/followPages"
 import { actionPages, pageChangeAnnouncement, remapSelection, type PageChange } from "@/features/pdf/pages/organise.logic"
 import { extractSuffix, type CopySuffix } from "@/features/pdf/pages/names"
 import { openSyncRange, syncRangeSlots } from "@/lib/media/syncRange"
@@ -28,11 +30,12 @@ import { singleOrCountKey } from "@/lib/i18n"
 
 // The pages rail's and Organise grid's state (stable page ids, the current page, the selection, the live region's
 // sentence, thumbnails to draw again), and the page operations the tools run: each change one engine command through
-// the editor session (started on first use), new files of pages (split, one file per page) made one at a time in the
-// engine, checked by a verifying engine and uploaded beside the PDF, extracted pages opened as a new unsaved document
-// (a draft: a second editing engine reads it from the first one's heap; saved as a copy beside the PDF, or dropped),
-// and second PDFs read for inserting through their own sync range channel (from the drive, or a file on this device
-// read in slices). A view subscribes (useSyncExternalStore).
+// the editor session (started on first use), on the pages it was asked for, wherever they are once it runs; new files
+// of pages (split, one file per page) made one at a time in the engine, checked by a verifying engine and uploaded
+// beside the PDF; extracted pages opened as a new unsaved document (a draft: a second editing engine reads it from the
+// first one's heap; saved as a copy beside the PDF, or dropped); and second PDFs read for inserting through their own
+// sync range channel (from the drive, or a file on this device read in slices). A view subscribes
+// (useSyncExternalStore).
 
 export interface PdfPagesView {
 	// Per page, an id kept across moves (a moved page keeps its thumbnail).
@@ -40,6 +43,8 @@ export interface PdfPagesView {
 	// 0-based.
 	readonly current: number
 	readonly selected: ReadonlySet<number>
+	// The page last chosen or toggled, or a range's first: where a range extends from (rangeAnchor).
+	readonly anchor: string | null
 	readonly announcement: string
 	// Ids whose thumbnails are to be drawn again.
 	readonly changed: readonly string[]
@@ -120,12 +125,16 @@ const PAGE_IMAGE_TYPES: Readonly<Record<PdfPageImageFormat, { readonly extension
 	jpeg: { extension: "jpg", mime: "image/jpeg" }
 }
 
+// Where pages move: so many places on (back when negative) as one block, or before the page now at `before` (the page
+// count: to the end).
+export type PdfPageMove = { readonly by: number } | { readonly before: number }
+
 // What the controller works with, bound by the viewer on every render.
 export interface PdfPagesHost {
 	readonly t: TFunction<"preview">
 	// Runs a change on the editor session (starting the editor first; a failure is reported by the host); `dropped` runs
-	// instead when it never will (the editor did not start).
-	readonly edit: (change: (session: PdfEditSessionModel) => Promise<unknown>, dropped?: () => void) => void
+	// instead when it never will (the editor did not start). "read": it changes nothing in this PDF ("change" otherwise).
+	readonly edit: (change: PdfChange, dropped?: () => void, kind?: PdfChangeKind) => void
 	readonly access: PreviewAccessMode
 	// The password the PDF was opened with (memory only), undefined without one.
 	readonly password: () => string | undefined
@@ -246,6 +255,7 @@ export class PdfPagesController {
 		ids: [],
 		current: 0,
 		selected: new Set(),
+		anchor: null,
 		announcement: "",
 		changed: [],
 		taggedNotice: false,
@@ -261,6 +271,11 @@ export class PdfPagesController {
 	private readonly listeners = new Set<() => void>()
 	// Page changes asked for and not ended.
 	private changes = 0
+	// Changes of the page count at the engine, their ids not moved yet, and the count the view showed meanwhile.
+	private counting = 0
+	private shownCount: number | null = null
+	// Ids to redraw asked for meanwhile, of another change too (an undo waits for no other).
+	private uncounted: string[] = []
 	private taggedShown = false
 	private passwordAnswer: ((password: string | null) => void) | null = null
 	// Channels of the second PDFs the engine holds open, closed with the session they belong to.
@@ -301,8 +316,15 @@ export class PdfPagesController {
 	}
 
 	// The document's page count as the view shows it: ids follow it (new ones when it changed some other way than
-	// through this controller, an undo or redo).
+	// through this controller, an undo or redo). The session shows a change of this controller's before its ids moved:
+	// they are left to it.
 	sync(count: number): void {
+		if (this.counting > 0) {
+			this.shownCount = count
+
+			return
+		}
+
 		if (this.view.ids.length === count) return
 
 		this.set({
@@ -361,14 +383,29 @@ export class PdfPagesController {
 	choose(index: number): void {
 		const extended = this.extended
 
+		const kept = extended && this.view.selected.has(index)
+
 		this.extended = false
 		this.chosen = true
-		this.set({ current: index, selected: extended && this.view.selected.has(index) ? this.view.selected : new Set() })
+		this.set({
+			current: index,
+			selected: kept ? this.view.selected : new Set(),
+			// A range extended keeps where it started.
+			anchor: kept ? this.view.anchor : (this.view.ids[index] ?? null)
+		})
 		this.navigate(index)
 	}
 
+	// Where ranges extend from: the page one started at, or one toggled.
+	setAnchor(index: number): void {
+		this.set({ anchor: this.view.ids[index] ?? null })
+	}
+
+	// While a change of the page count is under way they wait for it. Its own pages come here under the ids from before
+	// it, which are off by the pages it added or removed: all of them pages it redraws itself.
 	invalidate(ids: readonly string[]): void {
-		if (ids.length > 0) this.set({ changed: ids })
+		if (this.counting > 0) this.uncounted.push(...ids)
+		else if (ids.length > 0) this.set({ changed: ids })
 	}
 
 	setCrop(crop: PdfCropDraft | null): void {
@@ -407,9 +444,12 @@ export class PdfPagesController {
 	private changed(result: PdfCommandResult, from: readonly number[], change: PageChange, current?: number): void {
 		const fresh = newIds(from.length)
 		const ids = from.map((old, index) => (old >= 0 ? (this.view.ids[old] ?? fresh[index] ?? "") : (fresh[index] ?? "")))
-		const changed = result.pages.map(page => ids[page]).filter((id): id is string => id !== undefined)
+		const redrawn = new Set(result.pages.map(page => ids[page]).concat(this.uncounted))
+		const changed = ids.filter(id => redrawn.has(id))
 		const host = this.host
 		const tagged = result.state.tagged && !this.taggedShown
+
+		this.uncounted = []
 
 		if (tagged) this.taggedShown = true
 		if (current !== undefined) this.chosen = true
@@ -425,12 +465,87 @@ export class PdfPagesController {
 		})
 	}
 
-	private run(change: (session: PdfEditSessionModel) => Promise<unknown>, dropped?: () => void): void {
-		this.host?.edit(change, dropped)
+	private run(change: PdfChange, dropped?: () => void, kind?: PdfChangeKind): void {
+		this.host?.edit(this.onAnswered(change), dropped, kind)
+	}
+
+	// `change` once an undo or redo sent straight to the session is answered, as it waits for no change: the pages it adds
+	// or removes are numbered anew here first, so page numbers from before it are not taken for theirs.
+	private onAnswered(change: PdfChange): PdfChange {
+		return session => (session.getSnapshot().pending > 0 ? this.answered(session).then(() => change(session)) : change(session))
+	}
+
+	private answered(session: PdfEditSessionModel): Promise<void> {
+		return new Promise(resolve => {
+			const unsubscribe = session.subscribe(() => {
+				const { pending, state } = session.getSnapshot()
+
+				if (pending > 0) return
+
+				unsubscribe()
+				this.sync(state.pageCount)
+				resolve()
+			})
+		})
+	}
+
+	// A tool's change, asked for now: it runs on the pages its page numbers mean now, wherever the changes before it take
+	// them, and ends without being made when its page is gone by then (its commands reject for it to clean up).
+	follow(change: PdfChange): PdfChange {
+		return this.onAnswered(followPages(change, this.view.ids, () => this.view.ids))
+	}
+
+	// Where pages numbered now stand when it is asked later, those gone left out. Throws when an undo or redo numbered
+	// the pages anew meanwhile.
+	private later(): (pages: readonly number[]) => number[] {
+		const asked = this.view.ids
+
+		return pages => {
+			const at = pagePositions(asked, this.view.ids)
+
+			return at === null ? [...pages] : pages.map(at).filter(page => page !== null)
+		}
+	}
+
+	// Sends a command that changes the page count and moves the ids with it (`from`: per page of the result, the old
+	// index it came from) before the view's own count can replace them. A null answer: nothing was made.
+	private async recount(
+		session: PdfEditSessionModel,
+		send: () => Promise<PdfCommandResult | null>,
+		from: (count: number) => readonly number[],
+		change: PageChange,
+		current?: number
+	): Promise<boolean> {
+		const { pageCount } = session.getSnapshot().state
+
+		this.counting++
+
+		try {
+			const result = await send()
+
+			if (result !== null) this.changed(result, from(pageCount), change, current)
+
+			return result !== null
+		} finally {
+			this.counting--
+
+			if (this.counting === 0) {
+				const shown = this.shownCount
+				const uncounted = this.uncounted
+
+				this.shownCount = null
+				this.uncounted = []
+
+				if (shown !== null) this.sync(shown)
+
+				// Nothing was made: no change of the ids has taken them.
+				this.invalidate(uncounted)
+			}
+		}
 	}
 
 	// Runs a change that turns, moves, adds, removes or crops pages, which may wait for the editor (its start, a save).
-	private runChange(change: (session: PdfEditSessionModel) => Promise<unknown>): void {
+	private runChange(change: PdfChange): void {
 		const host = this.host
 
 		if (host === null) return
@@ -445,17 +560,25 @@ export class PdfPagesController {
 
 		if (!this.view.changing) this.set({ changing: true })
 
-		host.edit(session => change(session).finally(ended), ended)
+		const answered = this.onAnswered(change)
+
+		host.edit(session => answered(session).finally(ended), ended)
 	}
 
 	rotate(pages: readonly number[], degrees: 90 | -90): void {
+		const now = this.later()
+
 		this.runChange(async session => {
-			const result = await session.dispatch("pages.rotate", { pages, degrees })
+			const turned = now(pages)
+
+			if (turned.length === 0) return
+
+			const result = await session.dispatch("pages.rotate", { pages: turned, degrees })
 
 			this.changed(
 				result,
 				this.view.ids.map((_, index) => index),
-				{ kind: "rotated", pages }
+				{ kind: "rotated", pages: turned }
 			)
 		})
 	}
@@ -467,34 +590,79 @@ export class PdfPagesController {
 			return
 		}
 
-		this.runChange(async session => {
-			const count = session.getSnapshot().state.pageCount
-			const result = await session.dispatch("pages.delete", { pages })
+		const now = this.later()
 
-			this.changed(result, deleteOrder(count, pages), { kind: "deleted", pages })
+		this.runChange(async session => {
+			await this.removeNow(session, now(pages))
 		})
+	}
+
+	private async removeNow(session: PdfEditSessionModel, pages: readonly number[]): Promise<void> {
+		if (pages.length === 0) return
+
+		if (pages.length >= session.getSnapshot().state.pageCount) {
+			this.host?.onFailed("previewPdfPagesLastPage")
+
+			return
+		}
+
+		await this.recount(
+			session,
+			() => session.dispatch("pages.delete", { pages }),
+			count => deleteOrder(count, pages),
+			{ kind: "deleted", pages }
+		)
 	}
 
 	duplicate(pages: readonly number[]): void {
-		this.runChange(async session => {
-			const count = session.getSnapshot().state.pageCount
-			const result = await session.dispatch("pages.duplicate", { pages })
+		const now = this.later()
 
-			this.changed(result, duplicateFrom(count, pages), { kind: "duplicated", pages })
+		this.runChange(async session => {
+			const doubled = now(pages)
+
+			if (doubled.length === 0) return
+
+			await this.recount(
+				session,
+				() => session.dispatch("pages.duplicate", { pages: doubled }),
+				count => duplicateFrom(count, doubled),
+				{ kind: "duplicated", pages: doubled }
+			)
 		})
 	}
 
-	// `order`: every old index once, in the new order.
-	move(order: readonly number[]): void {
-		const moved = this.targets()
+	// Moves `pages` (keeping their relative order); nothing where they already stand there.
+	move(pages: readonly number[], to: PdfPageMove): void {
+		const now = this.later()
+		const count = this.view.ids.length
+		// The page to stand before, and those after it in its place should it be gone.
+		const targets = "before" in to ? Array.from({ length: Math.max(0, count - to.before) }, (_, index) => to.before + index) : []
+		const order = (): readonly number[] | null => {
+			const total = this.view.ids.length
+			const moving = now(pages)
+
+			if ("by" in to) return shiftOrder(total, moving, to.by)
+
+			const moved = moveBeforeOrder(total, moving, now(targets)[0] ?? total)
+
+			return isIdentityOrder(moved) ? null : moved
+		}
+
+		// Nothing to do, unless a change before it is still to make room.
+		if (this.changes === 0 && order() === null) return
 
 		this.runChange(async session => {
-			const result = await session.dispatch("pages.move", { order })
-			const position = order.indexOf(moved[0] ?? 0)
-			const current = Math.max(0, order.indexOf(this.view.current))
+			const next = order()
+
+			if (next === null) return
+
+			const moved = now(pages)
+			const result = await session.dispatch("pages.move", { order: next })
+			const position = next.indexOf(moved[0] ?? 0)
+			const current = Math.max(0, next.indexOf(this.view.current))
 
 			// The current page goes on being the one in view, where it now stands.
-			this.changed(result, order, { kind: "moved", pages: moved, position }, current)
+			this.changed(result, next, { kind: "moved", pages: moved, position }, current)
 			this.navigate(current)
 		})
 	}
@@ -502,10 +670,16 @@ export class PdfPagesController {
 	// Crops `pages` by `margins` (points off each side of each page as it shows); `removeOutside` also deletes what
 	// lies outside.
 	crop(pages: readonly number[], margins: CropMargins, removeOutside: boolean): void {
+		const now = this.later()
+
 		this.runChange(async session => {
+			const cropped = now(pages)
+
+			if (cropped.length === 0) return
+
 			const result = removeOutside
-				? await session.dispatch("crop.removeOutside", { pages, margins })
-				: await session.dispatch("crop.set", { pages, margins })
+				? await session.dispatch("crop.removeOutside", { pages: cropped, margins })
+				: await session.dispatch("crop.set", { pages: cropped, margins })
 
 			this.cropped(result)
 		})
@@ -513,8 +687,12 @@ export class PdfPagesController {
 
 	// Crops each page to what it draws.
 	cropToContent(pages: readonly number[]): void {
+		const now = this.later()
+
 		this.runChange(async session => {
-			this.cropped(await session.dispatch("crop.toContent", { pages, padding: 0 }))
+			const cropped = now(pages)
+
+			if (cropped.length > 0) this.cropped(await session.dispatch("crop.toContent", { pages: cropped, padding: 0 }))
 		})
 	}
 
@@ -539,17 +717,29 @@ export class PdfPagesController {
 	}
 
 	// Lays out page marks (a watermark, a header and footer, Bates numbers) for `pages` in the engine and adds them as
-	// one step. Resolves whether they were added (a failure is the editor's to report).
+	// one step. Resolves whether they were added (a failure is the editor's to report; no page left is none).
 	addMarks(pages: readonly number[], spec: PdfPageMarks): Promise<boolean> {
 		if (this.host === null) return Promise.resolve(false)
 
 		const done = Promise.withResolvers<boolean>()
+		const now = this.later()
 
 		this.run(
 			async session => {
 				try {
-					const overlay = await session.engine.call("marksPrepare", { pages, spec })
-					const result = await session.dispatch("pageMarks.add", { pages, overlay, kind: spec.kind }, undefined, [overlay.buffer])
+					// In document order, which numbers them.
+					const marked = now(pages).sort((a, b) => a - b)
+
+					if (marked.length === 0) {
+						done.resolve(false)
+
+						return
+					}
+
+					const overlay = await session.engine.call("marksPrepare", { pages: marked, spec })
+					const result = await session.dispatch("pageMarks.add", { pages: marked, overlay, kind: spec.kind }, undefined, [
+						overlay.buffer
+					])
 
 					this.changed(
 						result,
@@ -571,20 +761,51 @@ export class PdfPagesController {
 		return done.promise
 	}
 
-	// New pages go after the current one.
-	private insertAt(): number {
-		return Math.min(this.view.ids.length, this.view.current + 1)
+	// New pages go after the page current now, where it stands once they are added (gone by then: after the nearest page
+	// left before it; none known any more: after the page current then).
+	private insertAt(): () => number {
+		const { ids: asked, current: after } = this.view
+
+		return () => {
+			const { ids, current } = this.view
+
+			for (let page = after; page >= 0; page--) {
+				const at = ids.indexOf(asked[page] ?? "")
+
+				if (at !== -1) return at + 1
+			}
+
+			return asked.some(id => ids.includes(id)) ? 0 : Math.min(ids.length, current + 1)
+		}
+	}
+
+	// Sends the command that adds `count` pages at `at` and shows the first of them.
+	private async insert(
+		session: PdfEditSessionModel,
+		at: number,
+		added: number,
+		send: () => Promise<PdfCommandResult | null>
+	): Promise<boolean> {
+		const inserted = await this.recount(
+			session,
+			send,
+			count => insertFrom(count, at, added),
+			{ kind: "inserted", count: added, position: at },
+			at
+		)
+
+		if (inserted) this.navigate(at)
+
+		return inserted
 	}
 
 	insertBlank(): void {
-		const at = this.insertAt()
+		const position = this.insertAt()
 
 		this.runChange(async session => {
-			const count = session.getSnapshot().state.pageCount
-			const result = await session.dispatch("pages.insertBlank", { at, count: 1 })
+			const at = position()
 
-			this.changed(result, insertFrom(count, at, 1), { kind: "inserted", count: 1, position: at }, at)
-			this.navigate(at)
+			await this.insert(session, at, 1, () => session.dispatch("pages.insertBlank", { at, count: 1 }))
 		})
 	}
 
@@ -595,23 +816,21 @@ export class PdfPagesController {
 			return
 		}
 
-		const at = this.insertAt()
+		const position = this.insertAt()
 
 		this.runChange(async session => {
 			const bytes = new Uint8Array(await file.arrayBuffer())
-			const count = session.getSnapshot().state.pageCount
+			const at = position()
+
 			// Moved to the engine, not copied (up to PDF_INSERT_IMAGE_MAX_BYTES): nothing here reads it again.
-			const result = await session.dispatch("pages.insertImage", { at, bytes }, undefined, [bytes.buffer]).catch((error: unknown) => {
-				log.warn("pdf", "inserting a picture failed", { error })
-				this.host?.onFailed(overBudget(error) ? "previewPdfOverBudget" : "previewPdfPagesInsertImageFailed")
+			await this.insert(session, at, 1, () =>
+				session.dispatch("pages.insertImage", { at, bytes }, undefined, [bytes.buffer]).catch((error: unknown) => {
+					log.warn("pdf", "inserting a picture failed", { error })
+					this.host?.onFailed(overBudget(error) ? "previewPdfOverBudget" : "previewPdfPagesInsertImageFailed")
 
-				return null
-			})
-
-			if (result === null) return
-
-			this.changed(result, insertFrom(count, at, 1), { kind: "inserted", count: 1, position: at }, at)
-			this.navigate(at)
+					return null
+				})
+			)
 		})
 	}
 
@@ -644,7 +863,7 @@ export class PdfPagesController {
 	// Every page of a second PDF, after the current page. An encrypted one asks for its password (again after a wrong
 	// one); cancelling inserts nothing.
 	insertPdf(source: PdfInsertSource): void {
-		const at = this.insertAt()
+		const position = this.insertAt()
 
 		this.runChange(async session => {
 			let password: string | undefined
@@ -665,25 +884,18 @@ export class PdfPagesController {
 				if (attached.status === "open") {
 					this.sources.push({ session, channel: held })
 
-					const count = session.getSnapshot().state.pageCount
+					const at = position()
 					const pages = Array.from({ length: attached.pageCount }, (_, index) => index)
-					const result = await session
-						.dispatch("pages.insertFrom", { at, source: attached.source, pages })
-						.catch((error: unknown) => {
+					const inserted = await this.insert(session, at, pages.length, () =>
+						session.dispatch("pages.insertFrom", { at, source: attached.source, pages }).catch((error: unknown) => {
 							log.warn("pdf", "inserting pages failed", { error })
 							this.host?.onFailed(overBudget(error) ? "previewPdfOverBudget" : "previewPdfPagesInsertFileFailed")
 
 							return null
 						})
+					)
 
-					if (result === null) {
-						void session.engine.call("detachSource", { source: attached.source }).catch(() => undefined)
-
-						return
-					}
-
-					this.changed(result, insertFrom(count, at, pages.length), { kind: "inserted", count: pages.length, position: at }, at)
-					this.navigate(at)
+					if (!inserted) void session.engine.call("detachSource", { source: attached.source }).catch(() => undefined)
 
 					return
 				}
@@ -720,11 +932,12 @@ export class PdfPagesController {
 		if (this.host === null) return Promise.resolve(false)
 
 		const done = Promise.withResolvers<boolean>()
+		const now = this.later()
 
 		this.set({ progress: { done: 0, count: files.length } })
 		this.run(
 			async session => {
-				const { saved, failed } = await this.copies(session, files, options.protect)
+				const { saved, failed } = await this.copies(session, files, now, options.protect)
 
 				this.set({ progress: undefined })
 
@@ -745,12 +958,7 @@ export class PdfPagesController {
 
 				// The files exist whatever the delete does: a failed delete is the editor's to report (onChangeFailed).
 				try {
-					if (options.deletes.length > 0) {
-						const count = session.getSnapshot().state.pageCount
-						const result = await session.dispatch("pages.delete", { pages: options.deletes })
-
-						this.changed(result, deleteOrder(count, options.deletes), { kind: "deleted", pages: options.deletes })
-					}
+					await this.removeNow(session, now(options.deletes))
 				} finally {
 					done.resolve(true)
 				}
@@ -760,7 +968,8 @@ export class PdfPagesController {
 				this.set({ progress: undefined })
 				this.host?.onFailed(options.failedKey)
 				done.resolve(false)
-			}
+			},
+			options.deletes.length === 0 ? "read" : "change"
 		)
 
 		return done.promise
@@ -845,19 +1054,21 @@ export class PdfPagesController {
 			() => {
 				// The editor did not start: nothing was made.
 				fail("previewPdfReduceFailed", "failed")
-			}
+			},
+			"read"
 		)
 
 		return done.promise
 	}
 
 	// Pages (0-based) drawn as picture files beside the PDF, one at a time, each saved before the next is drawn.
-	// Resolves whether every page was saved; those saved before a failure stay.
+	// Resolves whether every page was saved (one gone meanwhile left out); those saved before a failure stay.
 	exportImages(pages: readonly number[], format: PdfPageImageFormat, dpi: number): Promise<boolean> {
 		if (this.host === null) return Promise.resolve(false)
 
 		const done = Promise.withResolvers<boolean>()
 		const type = PAGE_IMAGE_TYPES[format]
+		const now = this.later()
 
 		this.set({ progress: { done: 0, count: pages.length } })
 		this.run(
@@ -874,8 +1085,12 @@ export class PdfPagesController {
 					return
 				}
 
-				for (const page of pages) {
+				for (const asked of pages) {
 					try {
+						const page = now([asked])[0]
+
+						if (page === undefined) continue
+
 						const drawn = await session.engine.call("pageImage", { page, format, dpi, memory: host.memory() })
 						const written = await host.writeFile(
 							new Blob([drawn.bytes], { type: type.mime }),
@@ -888,7 +1103,12 @@ export class PdfPagesController {
 						names.push(written.name)
 						items.push(written.outcome.item)
 					} catch (error) {
-						log.warn("pdf", "exporting a page as an image failed", { error, page, made: names.length, count: pages.length })
+						log.warn("pdf", "exporting a page as an image failed", {
+							error,
+							page: asked,
+							made: names.length,
+							count: pages.length
+						})
 						failed = true
 
 						break
@@ -900,6 +1120,8 @@ export class PdfPagesController {
 				this.set({ progress: undefined })
 
 				if (names.length > 0) host.onCopied(names, items)
+				else failed = true
+
 				if (failed) host.onFailed("previewPdfExportImagesFailed")
 
 				done.resolve(!failed)
@@ -908,7 +1130,8 @@ export class PdfPagesController {
 				this.set({ progress: undefined })
 				this.host?.onFailed("previewPdfExportImagesFailed")
 				done.resolve(false)
-			}
+			},
+			"read"
 		)
 
 		return done.promise
@@ -919,11 +1142,12 @@ export class PdfPagesController {
 	// draft was saved. Resolves whether the draft opened.
 	openDraft(file: PdfCopyFile, options: { readonly protect: boolean; readonly deletes: readonly number[] }): Promise<boolean> {
 		const opened = Promise.withResolvers<boolean>()
+		const now = this.later()
 
 		this.set({ progress: { done: 0, count: 1 } })
 		this.run(
 			async session => {
-				const saved = await this.heldDraft(session, file, options.protect, () => {
+				const saved = await this.heldDraft(session, file, now, options.protect, () => {
 					opened.resolve(true)
 				}).catch((error: unknown) => {
 					log.warn("pdf", "extracting pages failed", { error })
@@ -940,19 +1164,15 @@ export class PdfPagesController {
 					return
 				}
 
-				if (saved && options.deletes.length > 0) {
-					const count = session.getSnapshot().state.pageCount
-					const result = await session.dispatch("pages.delete", { pages: options.deletes })
-
-					this.changed(result, deleteOrder(count, options.deletes), { kind: "deleted", pages: options.deletes })
-				}
+				if (saved) await this.removeNow(session, now(options.deletes))
 			},
 			() => {
 				// The editor did not start: nothing was made.
 				this.set({ progress: undefined })
 				this.host?.onFailed("previewPdfExtractFailed")
 				opened.resolve(false)
-			}
+			},
+			options.deletes.length === 0 ? "read" : "change"
 		)
 
 		return opened.promise
@@ -966,14 +1186,24 @@ export class PdfPagesController {
 		end?.(saved)
 	}
 
-	// Makes the draft and holds it until it ends; resolves whether it was saved.
-	private async heldDraft(session: PdfEditSessionModel, file: PdfCopyFile, protect: boolean, onOpen: () => void): Promise<boolean> {
+	// Makes the draft of `file`'s pages (`now`: where they stand) and holds it until it ends; resolves whether it was
+	// saved.
+	private async heldDraft(
+		session: PdfEditSessionModel,
+		file: PdfCopyFile,
+		now: (pages: readonly number[]) => number[],
+		protect: boolean,
+		onOpen: () => void
+	): Promise<boolean> {
 		const host = this.host
 
 		if (host === null) throw new Error("no host")
 
+		const pages = now(rangesToPages(file.ranges))
+
+		if (pages.length === 0) throw new Error("the pages are gone")
+
 		const { engine } = session
-		const pages = rangesToPages(file.ranges)
 		const begun = await engine.call("extractBegin", { pages, protect, inputBytes: host.fileSize, memory: host.memory() })
 
 		if (begun.status === "refused") throw new Error(begun.reason)
@@ -1027,12 +1257,13 @@ export class PdfPagesController {
 	private async copies(
 		session: PdfEditSessionModel,
 		files: readonly PdfCopyFile[],
+		now: (pages: readonly number[]) => number[],
 		protect: boolean
 	): Promise<{ readonly saved: readonly { readonly name: string; readonly item: DriveItem }[]; readonly failed: boolean }> {
 		const saved: { readonly name: string; readonly item: DriveItem }[] = []
 
 		try {
-			await this.copyEach(session, files, protect, saved)
+			await this.copyEach(session, files, now, protect, saved)
 		} catch (error) {
 			log.warn("pdf", "making new files of pages failed", { error, made: saved.length, count: files.length })
 
@@ -1042,10 +1273,12 @@ export class PdfPagesController {
 		return { saved, failed: false }
 	}
 
-	// Pushes each file onto `saved` once it was uploaded; throws on the first failure.
+	// Pushes each file onto `saved` once it was uploaded; throws on the first failure. `now`: where the files' pages stand
+	// (one with none left is skipped; without any file it fails).
 	private async copyEach(
 		session: PdfEditSessionModel,
 		files: readonly PdfCopyFile[],
+		now: (pages: readonly number[]) => number[],
 		protect: boolean,
 		saved: { readonly name: string; readonly item: DriveItem }[]
 	): Promise<void> {
@@ -1056,7 +1289,10 @@ export class PdfPagesController {
 		const { engine } = session
 
 		for (const file of files) {
-			const pages = rangesToPages(file.ranges)
+			const pages = now(rangesToPages(file.ranges))
+
+			if (pages.length === 0) continue
+
 			const begun = await engine.call("extractBegin", { pages, protect, inputBytes: host.fileSize, memory: host.memory() })
 
 			if (begun.status === "refused") throw new Error(begun.reason)
@@ -1064,6 +1300,8 @@ export class PdfPagesController {
 			saved.push(await this.uploadHeld(session, begun, file.suffix))
 			this.set({ progress: { done: saved.length, count: files.length } })
 		}
+
+		if (saved.length === 0) throw new Error("the pages are gone")
 	}
 
 	// The engine's held new file checked by a verifying engine and uploaded beside the PDF; the held file is ended

@@ -260,7 +260,7 @@ export async function applyFormFill(
 	entries: readonly FormFillEntry[]
 ): Promise<FormFillApplied> {
 	const read = await session.engine.call("widgets", { pages: [page] })
-	const now = new Map(engineFields(read.find(entry => entry.page === page)?.widgets ?? []).map(field => [field.id, field]))
+	const now = new Map(engineFields(read[0]?.widgets ?? []).map(field => [field.id, field]))
 	const changed = entries
 		.filter(entry => {
 			const field = now.get(entry.field.id)

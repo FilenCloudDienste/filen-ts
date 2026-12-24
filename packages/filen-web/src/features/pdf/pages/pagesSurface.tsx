@@ -14,6 +14,7 @@ import { PdfExtractDialog, type PdfCopyContext } from "@/features/pdf/pages/extr
 import { batchCopyNames, extractSuffix, partSuffix, reducedSuffix, unsignedSuffix } from "@/features/pdf/pages/names"
 import { PdfExportImagesDialog, PdfReduceDialog } from "@/features/pdf/pages/exportDialogs"
 import { PdfOrganiseGrid } from "@/features/pdf/pages/organiseGrid"
+import { rangeAnchor } from "@/features/pdf/pages/organise.logic"
 import { PdfPagesRail, type PdfPagesRailProps } from "@/features/pdf/pages/pagesRail"
 import { isPdfItem, usePagesView, usePdfPagesSurface, type PdfPagesSurfaceValue } from "@/features/pdf/pages/pagesSurfaceContext"
 import { bookmarkStarts } from "@/features/pdf/pages/pagesSurface.logic"
@@ -72,6 +73,10 @@ function useRailProps(surface: PdfPagesSurfaceValue): Omit<PdfPagesRailProps, "l
 		pages: view.ids.map(id => ({ id, width: size.width, height: size.height })),
 		current: Math.min(view.current, Math.max(0, count - 1)),
 		selected: view.selected,
+		anchor: rangeAnchor(view.ids, view.anchor, view.selected, view.current),
+		onAnchor: index => {
+			controller.setAnchor(index)
+		},
 		onSelect: index => {
 			controller.choose(index)
 		},
@@ -80,8 +85,8 @@ function useRailProps(surface: PdfPagesSurfaceValue): Omit<PdfPagesRailProps, "l
 		},
 		renderThumbnail: thumbnailRenderer(document, surface.engine),
 		editable: toolEnabled("pages", surface.policy).enabled,
-		onReorder: order => {
-			controller.move(order)
+		onMove: (pages, to) => {
+			controller.move(pages, to)
 		},
 		onRotate: (pages, degrees) => {
 			controller.rotate(pages, degrees)
@@ -265,7 +270,7 @@ function useCopyContext(surface: PdfPagesSurfaceValue): PdfCopyContext {
 
 	// What the dialog says (encryption, signatures) is the editor's to know: it starts while the dialog is open.
 	const startEditor = useEffectEvent(() => {
-		toolContext.edit(() => Promise.resolve())
+		toolContext.edit(() => Promise.resolve(), undefined, "read")
 	})
 
 	useEffect(() => {
@@ -287,6 +292,12 @@ function useCopyContext(surface: PdfPagesSurfaceValue): PdfCopyContext {
 	}
 }
 
+// Whether to ask the editor to protect new files: as the dialog says, and always while the editor has not read the
+// document, when the dialog cannot say whether it is encrypted (the editor protects no copy of one that is not).
+function askProtected(surface: PdfPagesSurfaceValue, protect: boolean): boolean {
+	return protect || surface.snapshot === null
+}
+
 export function PdfExtractPanel({ onClose }: { onClose: () => void }) {
 	const { t } = useTranslation("preview")
 	const surface = usePdfPagesSurface()
@@ -301,15 +312,16 @@ export function PdfExtractPanel({ onClose }: { onClose: () => void }) {
 			onExtract={request => {
 				const files = request.files.map(file => ({ ranges: file.ranges, suffix: extractSuffix(t, file.ranges) }))
 				const first = files[0]
+				const protect = askProtected(surface, request.protect)
 				// One file opens as a new unsaved PDF (saved from there); one per page is saved at once.
 				const done =
 					request.separate || first === undefined
 						? surface.controller.makeCopies(files, {
-								protect: request.protect,
+								protect,
 								deletes: request.deletes,
 								failedKey: "previewPdfExtractFailed"
 							})
-						: surface.controller.openDraft(first, { protect: request.protect, deletes: request.deletes })
+						: surface.controller.openDraft(first, { protect, deletes: request.deletes })
 
 				void done.then(ended => {
 					if (ended) onClose()
@@ -348,7 +360,7 @@ export function PdfSplitPanel({ onClose }: { onClose: () => void }) {
 				void surface.controller
 					.makeCopies(
 						request.parts.map((part, index) => ({ ranges: [part.range], suffix: partSuffix(t, index + 1) })),
-						{ protect: request.protect, deletes: [], failedKey: "previewPdfSplitFailed" }
+						{ protect: askProtected(surface, request.protect), deletes: [], failedKey: "previewPdfSplitFailed" }
 					)
 					.then(saved => {
 						if (saved) onClose()
@@ -549,7 +561,7 @@ export function PdfReduceToolPanel({ context }: PdfToolPanelProps) {
 			outputName={batchCopyNames(copy.name, [suffix], copy.taken)[0] ?? copy.name}
 			onClose={close}
 			onReduce={request => {
-				void surface.controller.reduceCopy(request.level, request.protect, suffix).then(outcome => {
+				void surface.controller.reduceCopy(request.level, askProtected(surface, request.protect), suffix).then(outcome => {
 					if (outcome === "saved") context.finish()
 				})
 			}}

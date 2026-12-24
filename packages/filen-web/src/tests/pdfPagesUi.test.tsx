@@ -11,7 +11,8 @@ import { PdfCropBar, type PdfCropBarProps } from "@/features/pdf/pages/cropBar"
 import { PdfCropOverlay } from "@/features/pdf/pages/cropOverlay"
 import { PdfCropToolOverlay, PdfCropToolPanel } from "@/features/pdf/pages/cropTool"
 import { PdfPagesController, PDF_CROP_DEFAULTS } from "@/features/pdf/pages/pagesController"
-import { PdfPagesSurfaceContext, type PdfPagesSurfaceValue } from "@/features/pdf/pages/pagesSurfaceContext"
+import { rangeAnchor } from "@/features/pdf/pages/organise.logic"
+import { PdfPagesSurfaceContext, usePagesView, type PdfPagesSurfaceValue } from "@/features/pdf/pages/pagesSurfaceContext"
 import { PdfOrganiseGrid } from "@/features/pdf/pages/organiseGrid"
 import { PdfPagesNotices } from "@/features/pdf/pages/pagesSurface"
 import { previewPdfPages } from "@/locales/en/previewPdf/pages"
@@ -34,7 +35,7 @@ function railProps(overrides: Partial<PdfPagesRailProps> = {}): PdfPagesRailProp
 		renderThumbnail: vi.fn(() => Promise.resolve({ width: 96, height: 136, close: () => undefined })),
 		layout: "rail",
 		editable: true,
-		onReorder: vi.fn(),
+		onMove: vi.fn(),
 		onRotate: vi.fn(),
 		onDelete: vi.fn(),
 		...overrides
@@ -61,7 +62,7 @@ describe("pages rail", () => {
 		const list = screen.getByRole("listbox", { name: "Pages" })
 
 		fireEvent.keyDown(list, { key: "ArrowDown", altKey: true })
-		expect(props.onReorder).toHaveBeenCalledWith([0, 3, 1, 2, 4, 5])
+		expect(props.onMove).toHaveBeenCalledWith([1, 2], { by: 1 })
 		fireEvent.keyDown(list, { key: "Delete" })
 		expect(props.onDelete).toHaveBeenCalledWith([1, 2])
 		fireEvent.keyDown(list, { key: " " })
@@ -93,8 +94,98 @@ describe("pages rail", () => {
 	})
 })
 
+describe("pages rail ranges", () => {
+	function Rail({ controller, layout }: { controller: PdfPagesController; layout: "rail" | "grid" }) {
+		const view = usePagesView(controller)
+
+		return (
+			<PdfPagesRail
+				{...railProps({ layout, current: view.current, selected: view.selected })}
+				anchor={rangeAnchor(view.ids, view.anchor, view.selected, view.current)}
+				onAnchor={index => {
+					controller.setAnchor(index)
+				}}
+				onSelect={index => {
+					controller.choose(index)
+				}}
+				onSelectionChange={selected => {
+					controller.select(selected)
+				}}
+			/>
+		)
+	}
+
+	async function rail(layout: "rail" | "grid") {
+		vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(1200)
+		vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(900)
+
+		const controller = new PdfPagesController()
+
+		controller.sync(6)
+		render(
+			<Rail
+				controller={controller}
+				layout={layout}
+			/>
+		)
+		await act(() => Promise.resolve())
+
+		const list = screen.getByRole("listbox", { name: "Pages" })
+
+		return {
+			press: async (key: string, init: object = {}): Promise<number[]> => {
+				await act(async () => {
+					fireEvent.keyDown(list, { key, ...init })
+					await Promise.resolve()
+				})
+
+				return [...controller.getSnapshot().selected].sort((a, b) => a - b)
+			},
+			click: async (index: number, init: object = {}): Promise<number[]> => {
+				await act(async () => {
+					fireEvent.click(within(list).getByRole("option", { name: `Page ${String(index + 1)} of 6` }), init)
+					await Promise.resolve()
+				})
+
+				return [...controller.getSnapshot().selected].sort((a, b) => a - b)
+			}
+		}
+	}
+
+	afterEach(() => {
+		vi.restoreAllMocks()
+	})
+
+	it.each(["rail", "grid"] as const)("grows and shrinks with Shift and the arrows in the %s", async layout => {
+		const { press } = await rail(layout)
+		const [on, back] = layout === "rail" ? ["ArrowDown", "ArrowUp"] : ["ArrowRight", "ArrowLeft"]
+
+		await press(on, { shiftKey: true })
+		await press(on, { shiftKey: true })
+		expect(await press(on, { shiftKey: true })).toEqual([0, 1, 2, 3])
+		expect(await press(back, { shiftKey: true })).toEqual([0, 1, 2])
+		expect(await press(on)).toEqual([])
+	})
+
+	it("runs from the page clicked or toggled in to each page clicked with Shift", async () => {
+		const { click } = await rail("rail")
+
+		await click(1)
+		expect(await click(3, { shiftKey: true })).toEqual([1, 2, 3])
+		expect(await click(5, { shiftKey: true })).toEqual([1, 2, 3, 4, 5])
+		await click(0)
+		// The current page joins what is toggled in, as before.
+		expect(await click(3, { ctrlKey: true })).toEqual([0, 3])
+		expect(await click(4, { shiftKey: true })).toEqual([3, 4])
+		// Toggled out again: a range runs from the current page.
+		expect(await click(3, { ctrlKey: true })).toEqual([4])
+		expect(await click(5, { shiftKey: true })).toEqual([4, 5])
+	})
+})
+
 describe("pages rail thumbnails", () => {
-	// A 600 px rail: rows of 136 + 12 px, so pages 1–5 in view and page 6 mounted as overscan.
+	// A 600 px rail: rows of 136 px, the number line and the gap (168 px), so pages 1–4 in view and the others mounted as
+	// overscan.
 	async function railWith(overrides: Partial<PdfPagesRailProps>): Promise<{ drawn: () => number[]; list: HTMLElement }> {
 		vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(600)
 		vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(128)
@@ -134,8 +225,8 @@ describe("pages rail thumbnails", () => {
 		fireEvent.wheel(rail.list)
 		await settle()
 
-		// Never the overscan: page 6 is not in view.
-		expect(rail.drawn()).toEqual([0, 1, 2, 3, 4])
+		// Never the overscan: pages 5 and 6 are not in view.
+		expect(rail.drawn()).toEqual([0, 1, 2, 3])
 		vi.restoreAllMocks()
 	})
 })
@@ -716,7 +807,7 @@ describe("crop tool", () => {
 
 		act(() => {
 			controller.rotate([0], 90)
-			controller.move([1, 0, 2, 3, 4, 5])
+			controller.move([0], { by: 1 })
 		})
 		// Neither the crop drawn before nor one drawn meanwhile.
 		expect(applies()).toBe(false)

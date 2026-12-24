@@ -113,6 +113,21 @@ test("organises pages with the keyboard alone and saves them", async ({ page }) 
 		// Undo brings the pages back.
 		await dialog.getByRole("button", { name: preview.previewPdfUndo }).click()
 		await expect(options).toHaveCount(3)
+
+		// Deleting a page that is not the last keeps the focus on the pages, so the next key reaches them too.
+		await options.first().focus()
+		await page.keyboard.press("Delete")
+		await expect(live).toHaveText("Page 1 deleted")
+		await expect(options).toHaveCount(2)
+		await expect(options.first()).toBeFocused()
+		await dialog.getByRole("button", { name: preview.previewPdfUndo }).click()
+		await expect(options).toHaveCount(3)
+
+		// The page number shows whole under its thumbnail, inside the item that clips it.
+		const item = await options.first().boundingBox()
+		const number = await options.first().getByText("1", { exact: true }).boundingBox()
+
+		expect((number?.y ?? Infinity) + (number?.height ?? 0)).toBeLessThanOrEqual((item?.y ?? 0) + (item?.height ?? 0))
 		await grid.getByRole("button", { name: preview.previewPdfPagesOrganiseDone }).click()
 
 		await dialog.getByRole("button", { name: preview.previewPdfSave, exact: true }).click()

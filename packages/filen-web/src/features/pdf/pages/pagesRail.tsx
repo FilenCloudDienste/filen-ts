@@ -1,14 +1,14 @@
 import { useEffect, useEffectEvent, useRef, useState, useSyncExternalStore, type KeyboardEvent } from "react"
 import { useTranslation } from "react-i18next"
 import { RotateCcwIcon, RotateCwIcon, Trash2Icon } from "lucide-react"
-import { moveBeforeOrder, shiftOrder } from "@filen/office/core/pdfedit/pageOrder"
 import { PageRail, PageRailThumb } from "@filen/office/react/shared/pageRail"
 import "@filen/office/css/pageRail.css"
 import { actionPages, extendSelection, selectAll, toggleSelection } from "@/features/pdf/pages/organise.logic"
+import type { PdfPageMove } from "@/features/pdf/pages/pagesController"
 import { PageThumbnails, thumbnailWindow, type RenderThumbnail } from "@/features/pdf/pages/thumbnails"
 
 // The PDF's pages as thumbnails: the rail beside the pages, or the Organise grid. Selection lives here as values in
-// and callbacks out; every page change is a callback with the pages it applies to (or the new order), which the host
+// and callbacks out; every page change is a callback with the pages it applies to (and where they move), which the host
 // turns into one engine command. The host also gives the live region's sentence after each change.
 
 export interface PdfRailPage {
@@ -23,14 +23,17 @@ export interface PdfPagesRailProps {
 	readonly pages: readonly PdfRailPage[]
 	readonly current: number
 	readonly selected: ReadonlySet<number>
+	// Where Shift extends a range from (rangeAnchor), the current page when absent; and where it does from now on (the
+	// page a range started at, or one toggled).
+	readonly anchor?: number
+	readonly onAnchor?: (index: number) => void
 	readonly onSelect: (index: number) => void
 	readonly onSelectionChange: (selected: Set<number>) => void
 	readonly renderThumbnail: RenderThumbnail
 	readonly layout: "rail" | "grid"
 	// Page changes are allowed (not signed, not restricted, editable): drag, Alt+arrows, Delete and hover actions.
 	readonly editable: boolean
-	// The new order (old indices in their new order).
-	readonly onReorder: (order: number[]) => void
+	readonly onMove: (pages: number[], to: PdfPageMove) => void
 	readonly onRotate: (pages: number[], degrees: 90 | -90) => void
 	readonly onDelete: (pages: number[]) => void
 	// The host's keys first (rotate, duplicate from the keymap): true when handled.
@@ -47,8 +50,10 @@ export interface PdfPagesRailProps {
 // Thumbnails stay small (≤ 96 px wide in the rail); the grid shows them larger.
 export const RAIL_THUMB_WIDTH = 96
 export const GRID_THUMB_WIDTH = 144
-// What an item adds around its thumbnail (pageRail.css: 6 px padding each side), and the number line under it.
+// What an item adds to its thumbnail's width (pageRail.css: 6 px padding each side), and to its height past the space
+// between rows, which its padding takes: the page number under it (a 16 px line, 4 px below the thumbnail).
 const ITEM_CHROME = 12
+const NUMBER_LINE = 20
 // Rail overscan: rows mounted (and thumbnails kept) beyond the view on each side.
 const OVERSCAN = 4
 
@@ -65,12 +70,14 @@ export function PdfPagesRail({
 	pages,
 	current,
 	selected,
+	anchor,
+	onAnchor,
 	onSelect,
 	onSelectionChange,
 	renderThumbnail,
 	layout,
 	editable,
-	onReorder,
+	onMove,
 	onRotate,
 	onDelete,
 	onCommandKey,
@@ -242,17 +249,22 @@ export function PdfPagesRail({
 				layout={grid ? "grid" : "list"}
 				thumbWidth={thumbWidth}
 				cellChrome={ITEM_CHROME}
+				rowChrome={NUMBER_LINE}
 				overscan={OVERSCAN}
 				className={className === undefined ? "size-full" : `size-full ${className}`}
 				focusMode="roving"
 				selected={selected}
 				onExtend={(index, mode) => {
-					onSelectionChange(extendSelection(selected, current, index, mode))
+					const from = mode === "range" ? (anchor ?? current) : current
+
+					onSelectionChange(extendSelection(selected, from, index, mode))
+					onAnchor?.(mode === "range" ? from : index)
 
 					if (mode === "range") onSelect(index)
 				}}
 				onToggle={index => {
 					onSelectionChange(toggleSelection(selected, index))
+					onAnchor?.(index)
 				}}
 				onSelectAll={() => {
 					onSelectionChange(selectAll(count))
@@ -260,12 +272,10 @@ export function PdfPagesRail({
 				{...(editable
 					? {
 							onMove: (before: number) => {
-								onReorder(moveBeforeOrder(count, targets(), before))
+								onMove(targets(), { before })
 							},
 							onShift: (delta: number) => {
-								const order = shiftOrder(count, targets(), delta)
-
-								if (order !== null) onReorder(order)
+								onMove(targets(), { by: delta })
 							},
 							onDelete: () => {
 								onDelete(targets())

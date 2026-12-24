@@ -69,6 +69,8 @@ export interface PageRailProps {
 	readonly thumbWidth?: number
 	// In a grid, what an item adds to its thumbnail's width (padding, number): its cell is thumbWidth + this.
 	readonly cellChrome?: number
+	// In a vertical rail or a grid, what an item adds to its thumbnail's height beside `gap` (a line of text under it).
+	readonly rowChrome?: number
 	// Space between rows along the rail (px); the CSS draws the item inside its extent.
 	readonly gap?: number
 	readonly overscan?: number
@@ -233,6 +235,7 @@ export function PageRail({
 	layout,
 	thumbWidth: thumbWidthProp,
 	cellChrome,
+	rowChrome,
 	gap: gapProp,
 	overscan: overscanProp,
 	className,
@@ -259,7 +262,7 @@ export function PageRail({
 	const gap = Math.max(0, gapProp ?? RAIL_ITEM_GAP)
 	const thumbWidth = Math.max(16, Math.round(thumbWidthProp ?? 160))
 	const thumbHeight = Math.max(9, Math.round(thumbWidth * (aspect > 0 && Number.isFinite(aspect) ? aspect : 0.5625)))
-	const extent = (vertical ? thumbHeight : thumbWidth) + gap
+	const extent = (vertical ? thumbHeight + Math.max(0, rowChrome ?? 0) : thumbWidth) + gap
 	const headerExtent = Math.max(0, headerExtentProp ?? 0)
 	const overscan = Math.max(0, overscanProp ?? 3)
 	const containerRef = useRef<HTMLDivElement | null>(null)

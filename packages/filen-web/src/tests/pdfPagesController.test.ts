@@ -4,7 +4,7 @@ import type { AnyFile } from "@filen/sdk-rs"
 import { savePortReader, savePortWriter, type SavePortEnd } from "@filen/shared/savePort"
 import { PDF_DESKTOP_MEMORY } from "@filen/office/core/pdfedit"
 import type { PdfCommandResult, PdfEditState } from "@filen/office/core/pdfedit"
-import type { PdfEditSessionModel } from "@filen/office/react/pdfedit"
+import { PdfEditSessionModel } from "@filen/office/react/pdfedit"
 import type { DriveItem } from "@/features/drive/lib/item"
 import { PdfPagesController, type PdfPagesHost } from "@/features/pdf/pages/pagesController"
 import {
@@ -15,6 +15,8 @@ import {
 	pageShown,
 	unrotateMargins
 } from "@/features/pdf/pages/pagesSurface.logic"
+import { extendSelection, rangeAnchor } from "@/features/pdf/pages/organise.logic"
+import { sessionBehind } from "@/features/pdf/pages/followPages"
 import type { PdfEngine } from "@/features/pdf/session/engineWorker"
 import { previewPdfPages } from "@/locales/en/previewPdf/pages"
 
@@ -154,7 +156,7 @@ describe("page changes", () => {
 		const ids = controller.getSnapshot().ids
 
 		controller.choose(2)
-		controller.move([2, 0, 1, 3])
+		controller.move([2], { before: 0 })
 		await settle()
 
 		const view = controller.getSnapshot()
@@ -390,6 +392,461 @@ describe("page changes", () => {
 	})
 })
 
+// A document of labelled pages (P1, P2, ...) whose changes wait until `run`, as while the editor starts or a save holds
+// it.
+function waitingDocument(count: number, engine?: (op: string, args: unknown) => Promise<unknown>) {
+	let pages = Array.from({ length: count }, (_, index) => `P${String(index + 1)}`)
+	const applyCommand = (command: string, args: unknown): void => {
+		const given = args as { pages: number[]; order: number[]; at: number; count?: number }
+
+		if (command === "pages.move") pages = given.order.map(page => pages[page] ?? "")
+		else if (command === "pages.delete") pages = pages.filter((_, page) => !given.pages.includes(page))
+		else if (command === "pages.duplicate")
+			pages = pages.flatMap((page, at) => (given.pages.includes(at) ? [page, `${page}'`] : [page]))
+		else if (command === "pages.insertBlank") pages.splice(given.at, 0, "new")
+		else if (command === "pages.insertFrom") pages.splice(given.at, 0, ...given.pages.map(page => `X${String(page + 1)}`))
+	}
+	const fake = fakeSession(
+		count,
+		(command, args) => {
+			applyCommand(command, args)
+
+			return { pages: [], count: pages.length }
+		},
+		engine
+	)
+	const waiting: { change: (session: PdfEditSessionModel) => Promise<unknown>; kind: string | undefined }[] = []
+	const errors: unknown[] = []
+	const bound = host(fake, {
+		edit: (change, _dropped, kind) => {
+			waiting.push({ change, kind })
+		}
+	})
+	const controller = new PdfPagesController()
+
+	controller.bind(bound)
+	controller.sync(count)
+
+	return {
+		fake,
+		controller,
+		bound,
+		errors,
+		waiting,
+		labels: () => pages.join(" "),
+		run: async (): Promise<void> => {
+			for (const { change } of waiting.splice(0)) {
+				await change(fake.session).catch((error: unknown) => {
+					errors.push(error)
+				})
+			}
+		}
+	}
+}
+
+describe("page changes waiting behind others", () => {
+	it("moves on one place per press, and back again", async () => {
+		const doc = waitingDocument(5)
+
+		doc.controller.choose(0)
+		doc.controller.move([0], { by: 1 })
+		doc.controller.move([0], { by: 1 })
+		doc.controller.move([0], { by: 1 })
+		doc.controller.move([0], { by: -1 })
+		await doc.run()
+		expect(doc.labels()).toBe("P2 P3 P1 P4 P5")
+		expect(doc.controller.getSnapshot().current).toBe(2)
+		expect(doc.controller.getSnapshot().announcement).toBe("Page 4 moved to position 3")
+	})
+
+	it("stops at either end without a change", async () => {
+		const doc = waitingDocument(3)
+
+		// Nothing is waiting: the editor is not even asked.
+		doc.controller.move([0], { by: -1 })
+		expect(doc.waiting).toHaveLength(0)
+		doc.controller.move([1], { by: 1 })
+		doc.controller.move([1], { by: 1 })
+		await doc.run()
+		expect(doc.labels()).toBe("P1 P3 P2")
+		expect(doc.fake.dispatched).toHaveLength(1)
+	})
+
+	it("drops pages before the page they were dropped on, or the next one left of those after it", async () => {
+		const doc = waitingDocument(6)
+
+		doc.controller.remove([0, 3])
+		doc.controller.move([5], { before: 3 })
+		doc.controller.move([1], { before: 6 })
+		await doc.run()
+		expect(doc.labels()).toBe("P3 P6 P5 P2")
+	})
+
+	it("deletes the pages chosen, once", async () => {
+		const doc = waitingDocument(8)
+
+		doc.controller.remove([1, 2, 3])
+		doc.controller.remove([1, 2, 3])
+		doc.controller.remove([4])
+		await doc.run()
+		expect(doc.labels()).toBe("P1 P6 P7 P8")
+		expect(doc.fake.dispatched).toHaveLength(2)
+		expect(doc.controller.getSnapshot().announcement).toBe("Page 2 deleted")
+		expect(doc.errors).toEqual([])
+	})
+
+	it("keeps the last page when two deletes together ask for every page", async () => {
+		const doc = waitingDocument(3)
+
+		doc.controller.remove([0, 1])
+		doc.controller.remove([2])
+		await doc.run()
+		expect(doc.labels()).toBe("P3")
+		expect(doc.bound.failed).toEqual(["previewPdfPagesLastPage"])
+	})
+
+	it("turns, crops, copies and adds after the pages chosen", async () => {
+		const doc = waitingDocument(6)
+
+		doc.controller.setCurrent(3)
+		doc.controller.move([0], { before: 6 })
+		doc.controller.rotate([1, 3], 90)
+		doc.controller.crop([2], { left: 1, top: 0, right: 0, bottom: 0 }, false)
+		doc.controller.cropToContent([4])
+		doc.controller.duplicate([1])
+		doc.controller.insertBlank()
+		await doc.run()
+		expect(doc.fake.dispatched.slice(1, 4)).toEqual([
+			{ command: "pages.rotate", args: { pages: [0, 2], degrees: 90 } },
+			{ command: "crop.set", args: { pages: [1], margins: { left: 1, top: 0, right: 0, bottom: 0 } } },
+			{ command: "crop.toContent", args: { pages: [3], padding: 0 } }
+		])
+		expect(doc.labels()).toBe("P2 P2' P3 P4 new P5 P6 P1")
+	})
+
+	it("adds after the nearest page left before the one it was asked after", async () => {
+		const doc = waitingDocument(4)
+
+		doc.controller.setCurrent(2)
+		doc.controller.remove([1, 2])
+		doc.controller.insertBlank()
+		await doc.run()
+		expect(doc.labels()).toBe("P1 new P4")
+	})
+
+	it("deletes the page chosen while a second PDF was still being read", async () => {
+		const attach = Promise.withResolvers<unknown>()
+		const doc = waitingDocument(6, op => (op === "attachSource" ? attach.promise : Promise.resolve(null)))
+
+		doc.controller.insertPdf({ kind: "device", file: new File([new Uint8Array(10)], "other.pdf") })
+		doc.controller.remove([4])
+
+		const ran = doc.run()
+
+		await settle()
+		attach.resolve({ status: "open", source: 1, pageCount: 3 })
+		await ran
+		expect(doc.labels()).toBe("P1 X1 X2 X3 P2 P3 P4 P6")
+		doc.controller.dispose()
+	})
+
+	it("reports a change whose pages an undo replaced, and changes nothing", async () => {
+		const doc = waitingDocument(4)
+
+		doc.controller.remove([1])
+		doc.controller.rotate([1], 90)
+		doc.controller.sync(5)
+		await doc.run()
+		expect(doc.fake.dispatched).toEqual([])
+		expect(doc.errors).toHaveLength(2)
+		expect(doc.controller.getSnapshot().changing).toBe(false)
+	})
+
+	it("waits for an undo still unanswered, and changes nothing once it brought a page back", async () => {
+		for (const back of [1, 0]) {
+			const answer = Promise.withResolvers<unknown>()
+			const engine = { call: (op: string) => (op === "undo" ? answer.promise : dispatched(op)) }
+			const dispatched = vi.fn((_op: string) => Promise.resolve({ pages: [], widgets: [], state: state(3) }))
+			const document = { next: () => document, unrestricted: () => document }
+			const open = {
+				...state(4),
+				restrictions: { print: true, edit: true, annotate: true, form: true, assemble: true, owner: false }
+			}
+			const session = new PdfEditSessionModel(engine as never, document as never, open)
+			const errors: unknown[] = []
+			const followed = vi.fn()
+			const controller = new PdfPagesController()
+
+			controller.bind(
+				host(
+					fakeSession(4, () => ({ pages: [], count: 4 })),
+					{
+						edit: change => {
+							change(session).catch((error: unknown) => {
+								errors.push(error)
+							})
+						}
+					}
+				)
+			)
+			controller.sync(4)
+			void session.undo()
+			controller.remove([2])
+			controller
+				.follow(async live => {
+					await live.dispatch("annotations.delete", { page: 2, id: 1 })
+					followed()
+				})(session)
+				.catch((error: unknown) => {
+					errors.push(error)
+				})
+			await settle()
+			expect(dispatched).not.toHaveBeenCalled()
+
+			answer.resolve({ pages: [], widgets: [], state: { ...open, pageCount: 4 + back, revision: 2 } })
+			await settle()
+			expect(errors).toHaveLength(back === 1 ? 2 : 0)
+			expect(dispatched).toHaveBeenCalledTimes(back === 1 ? 0 : 2)
+			expect(followed).toHaveBeenCalledTimes(back === 1 ? 0 : 1)
+			expect(controller.getSnapshot().changing).toBe(false)
+		}
+	})
+
+	it("draws the pages an undo changed while a delete is unanswered, whether it is made or refused", async () => {
+		for (const refused of [false, true]) {
+			const fake = fakeSession(6, () => ({ pages: [4], count: 5 }))
+			const dispatch = fake.session.dispatch.bind(fake.session)
+			const answer = Promise.withResolvers<undefined>()
+			const controller = new PdfPagesController()
+
+			fake.session.dispatch = (...sent) => answer.promise.then(() => dispatch(...sent))
+			controller.bind(
+				host(fake, {
+					edit: change => {
+						change(fake.session).catch(() => undefined)
+					}
+				})
+			)
+			controller.sync(6)
+
+			const { ids } = controller.getSnapshot()
+
+			controller.remove([4])
+			await settle()
+			controller.invalidate(ids.slice(0, 3))
+			// The delete's own, its pages by the ids before it.
+			if (!refused) controller.invalidate(ids.slice(4, 5))
+			// Nothing is drawn for a page about to go, or twice.
+			expect(controller.getSnapshot().changed).toEqual([])
+
+			if (refused) answer.reject(new Error("refused"))
+			else answer.resolve(undefined)
+
+			await settle()
+			expect(controller.getSnapshot().changed).toEqual(refused ? ids.slice(0, 3) : [ids[0], ids[1], ids[2], ids[5]])
+
+			// Said once: the next change redraws its own pages only.
+			fake.session.dispatch = dispatch
+			controller.rotate([4], 90)
+			await settle()
+			expect(controller.getSnapshot().changed).toEqual([controller.getSnapshot().ids[4]])
+		}
+	})
+
+	it("marks and draws the pages chosen, and leaves out those gone", async () => {
+		const doc = waitingDocument(5, op =>
+			Promise.resolve(op === "marksPrepare" ? new Uint8Array(8) : { bytes: new Uint8Array([1]), width: 1, height: 1, dpi: 72 })
+		)
+		const spec = { kind: "watermark" } as never
+
+		Object.assign(doc.bound, {
+			writeFile: (_blob: Blob, extension: string, suffix: (number: number) => string) =>
+				Promise.resolve({ outcome: { status: "success", item: { data: { uuid: "u" } } }, name: `${suffix(1)}.${extension}` })
+		})
+		doc.controller.remove([0, 1])
+
+		const marked = doc.controller.addMarks([1, 2, 4], spec)
+		const none = doc.controller.addMarks([0], spec)
+		const drawn = doc.controller.exportImages([0, 3], "png", 72)
+
+		expect(doc.waiting.map(entry => entry.kind ?? "change")).toEqual(["change", "change", "change", "read"])
+		await doc.run()
+		expect(await marked).toBe(true)
+		expect(await none).toBe(false)
+		expect(await drawn).toBe(true)
+		expect(doc.fake.calls.filter(call => call.op === "marksPrepare").map(call => call.args)).toEqual([{ pages: [0, 2], spec }])
+		expect(doc.fake.calls.filter(call => call.op === "pageImage").map(call => (call.args as { page: number }).page)).toEqual([1])
+		expect(doc.bound.copied).toEqual([["page 2.png"]])
+	})
+})
+
+describe("a tool's change waiting behind page changes", () => {
+	const ref = { page: 2, id: 9 }
+
+	it("runs on the session itself while every page stands where it did", async () => {
+		const doc = waitingDocument(4)
+		let ranOn: PdfEditSessionModel | null = null
+		const change = doc.controller.follow(session => {
+			ranOn = session
+
+			return Promise.resolve()
+		})
+
+		doc.controller.rotate([0], 90)
+		await doc.run()
+		await change(doc.fake.session)
+		expect(ranOn).toBe(doc.fake.session)
+	})
+
+	it("follows its pages, nested ones too, in commands and engine requests", async () => {
+		const doc = waitingDocument(5)
+		const bytes = new Uint8Array([1, 2])
+		const change = doc.controller.follow(async session => {
+			await session.engine.call("widgets", { pages: [2, 4] })
+			await session.dispatch("annotations.delete", ref)
+			await session.dispatch("redact.markFindings", {
+				findings: [
+					{ page: 0, quads: [] },
+					{ page: 4, quads: [] }
+				]
+			})
+			await session.dispatch("links.set", { ...ref, destination: { kind: "page", page: 1 } })
+			await session.dispatch("ocr.applyPage", { page: 3, pdf: bytes, matrix: [1, 0, 0, 1, 0, 0] })
+
+			return session.getSnapshot().state.pageCount
+		})
+
+		doc.controller.remove([0])
+		doc.controller.move([1], { before: 5 })
+		await doc.run()
+		doc.fake.dispatched.length = 0
+		// P3 P4 P5 P2
+		expect(await change(doc.fake.session)).toBe(4)
+		expect(doc.fake.calls).toEqual([{ op: "widgets", args: { pages: [0, 2] } }])
+		expect(doc.fake.dispatched).toEqual([
+			{ command: "annotations.delete", args: { page: 0, id: 9 } },
+			{ command: "redact.markFindings", args: { findings: [{ page: 2, quads: [] }] } },
+			{ command: "links.set", args: { page: 0, id: 9, destination: { kind: "page", page: 3 } } },
+			{ command: "ocr.applyPage", args: { page: 1, pdf: bytes, matrix: [1, 0, 0, 1, 0, 0] } }
+		])
+		expect((doc.fake.dispatched[3]?.args as { pdf: Uint8Array }).pdf).toBe(bytes)
+	})
+
+	it("ends quietly without a command once its page is gone, its own failure handling run", async () => {
+		const doc = waitingDocument(4)
+		const refused = vi.fn()
+		const change = doc.controller.follow(session =>
+			session.dispatch("annotations.delete", ref).catch((error: unknown) => {
+				refused()
+
+				throw error
+			})
+		)
+
+		doc.controller.remove([2])
+		await doc.run()
+		doc.fake.dispatched.length = 0
+		await expect(change(doc.fake.session)).resolves.toBeUndefined()
+		expect(refused).toHaveBeenCalledTimes(1)
+		expect(doc.fake.dispatched).toEqual([])
+	})
+
+	it("fails when an undo replaced the pages, and still runs one that names none", async () => {
+		const doc = waitingDocument(4)
+		const change = doc.controller.follow(session => session.dispatch("annotations.delete", ref))
+		const whole = doc.controller.follow(session => session.dispatch("forms.reset", {}))
+
+		doc.controller.sync(5)
+		await expect(change(doc.fake.session)).rejects.toThrow("the pages")
+		await whole(doc.fake.session)
+		expect(doc.fake.dispatched).toEqual([{ command: "forms.reset", args: {} }])
+	})
+
+	it("leaves the page numbers alone that the run itself read from the engine", async () => {
+		const doc = waitingDocument(4, op => Promise.resolve(op === "redactMarks" ? [{ page: 0, id: 1 }] : null))
+		const seen: PdfEditSessionModel[] = []
+		const change = doc.controller.follow(async session => {
+			seen.push(session)
+
+			for (const mark of await session.engine.call("redactMarks", {}))
+				await session.dispatch("redact.apply", { page: mark.page, removeAnnotations: false, terms: [], sanitize: false })
+		})
+
+		doc.controller.remove([0])
+		await doc.run()
+		await change(doc.fake.session)
+		expect(doc.fake.dispatched.at(-1)).toMatchObject({ command: "redact.apply", args: { page: 0 } })
+		expect(seen.map(session => session === doc.fake.session)).toEqual([false])
+		expect(seen.map(sessionBehind)).toEqual([doc.fake.session])
+	})
+})
+
+describe("the selection's range anchor", () => {
+	const anchorOf = (controller: PdfPagesController): number => {
+		const { ids, anchor, selected, current } = controller.getSnapshot()
+
+		return rangeAnchor(ids, anchor, selected, current)
+	}
+	// What the rail does for Shift with a click or an arrow.
+	const extend = (controller: PdfPagesController, index: number): number[] => {
+		const from = anchorOf(controller)
+
+		controller.select(extendSelection(controller.getSnapshot().selected, from, index, "range"))
+		controller.setAnchor(from)
+		controller.choose(index)
+
+		return [...controller.getSnapshot().selected]
+	}
+
+	it("stays while a range is extended, and moves with a plain choice", async () => {
+		const controller = new PdfPagesController()
+
+		controller.sync(8)
+		controller.choose(1)
+		await settle()
+		expect(extend(controller, 4)).toEqual([1, 2, 3, 4])
+		await settle()
+		expect(extend(controller, 6)).toEqual([1, 2, 3, 4, 5, 6])
+		await settle()
+		expect(extend(controller, 0)).toEqual([0, 1])
+		await settle()
+		controller.choose(5)
+		await settle()
+		expect(extend(controller, 7)).toEqual([5, 6, 7])
+	})
+
+	it("is the page toggled in, and the current page once the view moved on", async () => {
+		const controller = new PdfPagesController()
+
+		controller.sync(30)
+		controller.choose(2)
+		await settle()
+		controller.select(new Set([2, 6]))
+		controller.setAnchor(6)
+		await settle()
+		expect(extend(controller, 8)).toEqual([6, 7, 8])
+		await settle()
+		controller.setCurrent(20)
+		expect(extend(controller, 21)).toEqual([20, 21])
+	})
+
+	it("follows its page through a move, and falls back to the current page once it is gone", async () => {
+		const doc = waitingDocument(6)
+
+		doc.controller.choose(1)
+		await settle()
+		extend(doc.controller, 2)
+		await settle()
+		doc.controller.move([1, 2], { by: 2 })
+		await doc.run()
+		expect(extend(doc.controller, 5)).toEqual([3, 4, 5])
+		await settle()
+		doc.controller.remove([3])
+		await doc.run()
+		expect(anchorOf(doc.controller)).toBe(doc.controller.getSnapshot().current)
+	})
+})
+
 describe("new files of pages", () => {
 	// An engine holding written files: checkSaved passes, writeOutput streams `bytes` over the save port.
 	function copyEngine(bytes: Uint8Array, check: { ok: boolean } = { ok: true }) {
@@ -612,6 +1069,43 @@ describe("new files of pages", () => {
 		expect(controller.getSnapshot().progress).toBeUndefined()
 		expect(bound.failed).toEqual(["previewPdfSplitFailed"])
 		expect(fake.calls).toEqual([])
+	})
+
+	it("copies and deletes the pages chosen when others went first, and is a read without deletes", async () => {
+		const doc = waitingDocument(5, copyEngine(new Uint8Array([37, 80, 68, 70])))
+
+		Object.assign(doc.bound, {
+			openVerifier: verifier({ ok: true }),
+			write: async (content: { port: MessagePort }) => {
+				const reader = savePortReader(content.port)
+
+				while ((await reader.read()) !== undefined) {
+					// Drained.
+				}
+
+				reader.settled(true)
+
+				return { outcome: { status: "success", item: { data: { uuid: "u" } } }, name: "copy.pdf" }
+			}
+		})
+		doc.controller.remove([0, 1])
+
+		const parts = [
+			{ ranges: [{ first: 1, last: 1 }], suffix: () => "a" },
+			{ ranges: [{ first: 2, last: 3 }], suffix: () => "b" }
+		]
+		const saved = doc.controller.makeCopies(parts, { protect: false, deletes: [1, 2], failedKey: "previewPdfExtractFailed" })
+		const gone = doc.controller.makeCopies(parts.slice(0, 1), { protect: false, deletes: [], failedKey: "previewPdfSplitFailed" })
+
+		expect(doc.waiting.map(entry => entry.kind ?? "change")).toEqual(["change", "change", "read"])
+		await doc.run()
+		expect(await saved).toBe(true)
+		expect(await gone).toBe(false)
+		expect(doc.fake.calls.filter(call => call.op === "extractBegin").map(call => (call.args as { pages: number[] }).pages)).toEqual([
+			[0]
+		])
+		expect(doc.bound.failed).toEqual(["previewPdfSplitFailed"])
+		expect(doc.labels()).toBe("P4 P5")
 	})
 
 	it("settles at once, showing no progress, when nothing is bound", async () => {
@@ -936,6 +1430,34 @@ describe("extracted pages as a new unsaved document", () => {
 		expect(fake.calls).toEqual([])
 	})
 
+	it("opens the pages chosen when others went first, and says it failed when none is left or known", async () => {
+		const doc = waitingDocument(5, draftEngine())
+		const openPages = (first: number, last: number) =>
+			doc.controller.openDraft({ ranges: [{ first, last }], suffix: () => "pages" }, { protect: true, deletes: [last - 1] })
+
+		Object.assign(doc.bound, { openVerifier: () => Promise.resolve(engine({ ok: true }, [], "verifier")) })
+		doc.controller.remove([0])
+
+		const gone = openPages(1, 1)
+		const kept = openPages(3, 4)
+		const ran = doc.run()
+
+		expect(await gone).toBe(false)
+		expect(await kept).toBe(true)
+		doc.controller.closeDraft(true)
+		await ran
+		expect(doc.fake.calls.find(call => call.op === "extractBegin")?.args).toMatchObject({ pages: [1, 2] })
+		expect(doc.labels()).toBe("P2 P3 P5")
+
+		const lost = openPages(1, 1)
+
+		doc.controller.sync(5)
+		await doc.run()
+		expect(await lost).toBe(false)
+		expect(doc.controller.getSnapshot().progress).toBeUndefined()
+		expect(doc.bound.failed).toEqual(["previewPdfExtractFailed", "previewPdfExtractFailed"])
+	})
+
 	it("opens nothing when the pages fail their check", async () => {
 		const fake = fakeSession(3, () => ({ pages: [], count: 3 }), draftEngine())
 		const controller = new PdfPagesController()
@@ -970,7 +1492,7 @@ describe("crop drawn on a page", () => {
 				controller.rotate([1], 90)
 			},
 			(controller: PdfPagesController) => {
-				controller.move([1, 0, 2, 3])
+				controller.move([1], { before: 0 })
 			},
 			(controller: PdfPagesController) => {
 				controller.remove([0])

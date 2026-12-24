@@ -173,6 +173,24 @@ describe("page rail", () => {
 		expect(grid.onShift).toHaveBeenLastCalledWith(1)
 	})
 
+	it("makes room under each thumbnail for what the host draws there, along the rail only", () => {
+		renderRail({ rowChrome: 20 })
+
+		// 120 px of thumbnail, 20 of the host's and the 12 px gap.
+		expect(host.querySelector<HTMLElement>("[data-fo-index='1']")?.style).toMatchObject({ top: "152px", height: "152px" })
+
+		renderRail({ layout: "grid", cellChrome: 12, rowChrome: 20 })
+		expect(host.querySelector<HTMLElement>("[data-fo-index='4']")?.style).toMatchObject({
+			top: "152px",
+			height: "152px",
+			left: "120px",
+			width: "120px"
+		})
+
+		renderRail({ orientation: "horizontal", rowChrome: 20 })
+		expect(host.querySelector<HTMLElement>("[data-fo-index='1']")?.style.left).toBe("108px")
+	})
+
 	it("lays a grid out in columns and drags across it", () => {
 		const handlers = renderRail({ layout: "grid", cellChrome: 12 })
 		const first = host.querySelector<HTMLElement>("[data-fo-index='0']")

@@ -69,7 +69,7 @@ export class PdfEditSessionModel {
 		this.set({ ...this.snapshot, pending: this.snapshot.pending + delta })
 	}
 
-	// An answer: a newer snapshot replaces the held one, and the touched pages' widgets theirs.
+	// The answer to a pending change: a newer snapshot replaces the held one, and the touched pages' widgets theirs.
 	private apply(result: PdfCommandResult, outline: boolean): void {
 		const current = this.snapshot
 		const widgets = new Map(current.widgets)
@@ -104,7 +104,7 @@ export class PdfEditSessionModel {
 			document: current.document.next(result.pages, result.state.pageCount, outline),
 			state: result.state.revision >= current.state.revision ? result.state : current.state,
 			widgets,
-			pending: current.pending,
+			pending: current.pending - 1,
 			touched: result.pages
 		})
 	}
@@ -122,10 +122,17 @@ export class PdfEditSessionModel {
 	private async run(call: () => Promise<PdfCommandResult>, outline: boolean): Promise<PdfCommandResult> {
 		this.pending(1)
 
-		const result = await call().finally(() => {
-			this.pending(-1)
-		})
+		let result: PdfCommandResult
 
+		try {
+			result = await call()
+		} catch (error) {
+			this.pending(-1)
+
+			throw error
+		}
+
+		// Its state shows with it no longer pending.
 		this.apply(result, outline)
 
 		return result

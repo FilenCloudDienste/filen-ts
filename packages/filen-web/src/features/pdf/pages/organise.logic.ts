@@ -12,7 +12,16 @@ import { singleOrCountKey } from "@/lib/i18n"
 // The pages rail's selection, the screen reader's sentences after a page change, and the Extract and Split dialogs'
 // plans, as pure functions. Pages are 0-based here, 1-based in ranges and in what people read.
 
-// The selection after a click or key: Shift extends a range from the anchor (the current page), Ctrl/Cmd toggles.
+// Where a range selection starts: the page last chosen or toggled in (`anchor`, its id) while the selection still holds
+// it and the current page, else the current page (the view moved on, the page is gone).
+export function rangeAnchor(ids: readonly string[], anchor: string | null, selected: ReadonlySet<number>, current: number): number {
+	const page = anchor === null ? -1 : ids.indexOf(anchor)
+
+	return selected.has(page) && selected.has(current) ? page : current
+}
+
+// The selection after a click or key: Shift selects the range from the anchor (rangeAnchor), Ctrl/Cmd toggles, `anchor`
+// (the current page) in with it.
 export function extendSelection(selected: ReadonlySet<number>, anchor: number, index: number, mode: "range" | "toggle"): Set<number> {
 	if (mode === "toggle") {
 		const next = new Set(selected)
