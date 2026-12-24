@@ -202,15 +202,17 @@ export const DOWNLOAD_WORKER_UNAVAILABLE = "DownloadWorkerUnavailable"
 // catalog.
 export const DOWNLOAD_SAVE_FAILED = "DownloadSaveFailed"
 
-// The label kind of a server refusal because the name is taken in the target directory (a move, rename or restore);
-// the server says so only by its code, which isNameTakenError reads. Labelled in the "errors" catalog.
+// The label kind of a server refusal because the name is taken in the target directory (a move, rename, restore or
+// upload); the server says so only by its code, which isNameTakenError reads. Labelled in the "errors" catalog.
 export const NAME_TAKEN = "NameTaken"
 
 const NAME_TAKEN_SERVER_CODES: ReadonlySet<string> = new Set([
 	"file_with_same_name_exists_in_parent",
 	"file_with_same_name_exists_at_destination",
+	"file_with_name_already_exists_at_destination",
 	"folder_with_same_name_exists_at_destination",
 	"folder_with_name_already_exists_at_destination",
+	"folder_with_name_exists_in_parent",
 	"dir_with_name_already_exists_at_destination"
 ])
 

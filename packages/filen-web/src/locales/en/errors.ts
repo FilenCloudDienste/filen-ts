@@ -67,8 +67,8 @@ export const errors = {
 	ArchiveUnsupported: "This archive format isn't supported.",
 	/** Fires when extracting would pass a safety limit: more items than allowed, more data than the decompression-bomb guard lets through, or a decoder needing more memory than the browser budget */
 	ArchiveTooLarge: "This archive is too large to extract here.",
-	/** Fires when a compress format's encoder needs more than the archive memory set in Advanced settings (also, rarely, when the browser can't hold a very large response) */
-	InsufficientMemory: "This needs more archive memory than Advanced settings allow. Raise it there, or choose another format.",
+	/** Fires when Filen has no memory left for an operation: loading a very large directory, a download, creating an archive. "it" is Filen: a page to reload in a browser; the desktop app has no reload control, so there "restart" means quitting it and opening it again. Shown wherever the operation reports */
+	InsufficientMemory: "Filen ran out of memory. Reload or restart it and try again.",
 	/** Fires when a request kept failing after the SDK's own retries; on the web mostly while taking the account lock, which another device or tab may be holding; the operation can simply be tried again */
 	RetryFailed: "Another device may be changing this right now, or the connection is unstable. Please try again.",
 	/** Fires when an item's metadata could not be decrypted (made with a different key or damaged); surfaces via errorLabel wherever the operation reports */
@@ -107,7 +107,7 @@ export const errors = {
 	DownloadWorkerUnavailable: "The download couldn't start. Please try again.",
 	/** Raised by the app (not the SDK) when the browser couldn't write a download into the file the user picked in the save dialog (the file changed or was removed meanwhile, e.g. by a sync app, or the disk is full); shown on the download's row in transfers and wherever the download reports */
 	DownloadSaveFailed: "The file couldn't be saved to that location. Please try again or choose a different directory.",
-	/** Raised by the app from the server's answer when an item can't take a name because another item in that directory already has it (a move, rename or restore); shown wherever the operation reports */
+	/** Raised by the app from the server's answer when an item can't take a name because another item in that directory already has it (a move, rename, restore or upload); shown wherever the operation reports */
 	NameTaken: "An item with this name already exists in that directory."
 } as const satisfies Partial<
 	Record<

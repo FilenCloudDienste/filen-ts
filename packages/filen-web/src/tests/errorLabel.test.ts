@@ -26,12 +26,12 @@ describe("errorLabel", () => {
 		)
 	})
 
-	it("points an encoder's memory refusal at the archive memory setting", () => {
-		const dto: ErrorDTO = { species: "sdk", kind: "InsufficientMemory", message: "needs 600 MiB", label: "needs 600 MiB" }
+	// The SDK reports a listing, a response or an archive encoder that finds no memory under the one kind.
+	it("says memory ran out without naming what needed it", () => {
+		const message = "failed to allocate memory for the listing"
+		const dto: ErrorDTO = { species: "sdk", kind: "InsufficientMemory", message, label: message }
 
-		expect(errorLabel(dto)).toBe(
-			"This needs more archive memory than Advanced settings allow. Raise it there, or choose another format."
-		)
+		expect(errorLabel(dto)).toBe("Filen ran out of memory. Reload or restart it and try again.")
 	})
 
 	it("labels an exhausted retry and a stale state from the catalog, not the SDK's English message", () => {
@@ -86,6 +86,29 @@ describe("errorLabel", () => {
 		expect(errorLabel({ species: "sdk", kind: "Server", message, label: message })).toBe(
 			"The server returned an error. Please try again later."
 		)
+	})
+
+	it.each([
+		"file_with_same_name_exists_in_parent",
+		"file_with_same_name_exists_at_destination",
+		"file_with_name_already_exists_at_destination",
+		"folder_with_same_name_exists_at_destination",
+		"folder_with_name_already_exists_at_destination",
+		"folder_with_name_exists_in_parent",
+		"dir_with_name_already_exists_at_destination"
+	])("translates the server's taken-name refusal %s", serverCode => {
+		const serverMessage = "File with the same name already exists at destination."
+
+		expect(
+			errorLabel({
+				species: "sdk",
+				kind: "Server",
+				message: "Error of kind Server: error: API Error",
+				serverMessage,
+				serverCode,
+				label: serverMessage
+			})
+		).toBe("An item with this name already exists in that directory.")
 	})
 })
 
