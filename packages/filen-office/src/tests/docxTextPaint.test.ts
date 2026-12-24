@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest"
 import type { DocxPdfDocument, DocxPdfStyle } from "../core/docx/pdf/types"
 import { toDocxPdfPage } from "../core/presentation/text/page"
 import { fixtureTextPage } from "./fixtures/presentation/textPage"
-import { pdfOf } from "./docxPdfFixtures"
+import { openPdf, paintAlphas, pdfOf } from "./docxPdfFixtures"
 
 // DocxPagePainter drawing DrawingML text (a presentation TextPage through toDocxPdfPage): a style's paint, alpha
 // and outline as PDF operators; a document's styles (none of those fields) as before.
@@ -21,7 +21,7 @@ const PLAIN: DocxPdfStyle = {
 	fit: "spread"
 }
 
-function documentOf(styles: readonly DocxPdfStyle[]): DocxPdfDocument {
+function documentOf(styles: readonly DocxPdfStyle[], paints?: DocxPdfDocument["paints"]): DocxPdfDocument {
 	const text = fixtureTextPage(["Plain line", "Gradient title"], { decorated: [1] })
 
 	return {
@@ -36,7 +36,7 @@ function documentOf(styles: readonly DocxPdfStyle[]): DocxPdfDocument {
 		outline: [],
 		lang: "en-GB",
 		title: "Deck",
-		paints: text.paints,
+		paints: paints ?? text.paints,
 		strokes: text.strokes
 	}
 }
@@ -63,9 +63,25 @@ describe("PDF page painter: DrawingML text paint", () => {
 		// The gradient: the glyphs as a clip (mode 7), the shading painted through it inside one q … Q, then the
 		// outline stroked over (mode 1) in its own colour (the fixture's outline paint, 1F2937), reading as nothing.
 		expect(content).toMatch(/q\n[^Q]*\n7 Tr\n[\s\S]*?ET\n[^Q]*\/Sh\w* sh\n[\s\S]*?Q\n/)
+		// The mode stays 7 until ET, where the clip applies (PDFium drops a clip whose mode was reset before it).
+		expect(content).toMatch(/\n7 Tr\n(?:(?! Tr\n)[\s\S])*?\nET\n0 Tr\n/)
 		expect(content).toMatch(/\n1 Tr\n/)
 		expect(content).toMatch(/0\.122 0\.161 0\.216 RG/)
 		expect(content).toMatch(/\/ActualText \(\)|\/ActualText <FEFF>|\/ActualText <>/)
+	})
+
+	it("paints a fill fading to transparent through its own stops only", async () => {
+		const fading: NonNullable<DocxPdfDocument["paints"]>[number] = {
+			kind: "linear",
+			stops: { offsets: Float32Array.of(0, 1), colors: Uint32Array.of(0xff0000ff, 0xff000000) },
+			angle: 0,
+			scaled: false
+		}
+		const result = await pdfOf(documentOf([PLAIN, { ...PLAIN, paint: 0 }], [fading]))
+		const shadings = (await paintAlphas(await openPdf(result.bytes), 1)).filter(([kind]) => kind === "shading")
+
+		expect(shadings.length).toBeGreaterThan(0)
+		expect(shadings.every(([, alpha]) => alpha === 1)).toBe(true)
 	})
 
 	it("draws a document's styles exactly as before", async () => {

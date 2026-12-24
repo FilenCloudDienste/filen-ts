@@ -648,6 +648,7 @@ export class PresentationPdf {
 
 		page.saveState()
 		page.concat(placement)
+		page.fillAlpha(1)
 		page.drawImage(made.image, made.box.x, made.box.y, made.box.width, made.box.height)
 		page.restoreState()
 
@@ -1265,6 +1266,7 @@ export class PresentationPdf {
 			if (image === undefined) continue
 
 			page.beginArtifact({ type: "Layout" })
+			page.fillAlpha(1)
 			page.drawImage(image, data.objectFloats[k * 4] ?? 0, data.objectFloats[k * 4 + 1] ?? 0, width, height)
 			page.endArtifact()
 		}

@@ -174,3 +174,34 @@ export async function structRoles(pdf: pdfjs.PDFDocumentProxy, page: number): Pr
 
 	return out
 }
+
+// The constant fill opacity in effect at each picture, shading and filled path a page paints, in order (what a soft
+// mask's group paints left out).
+export async function paintAlphas(
+	document: pdfjs.PDFDocumentProxy,
+	page: number
+): Promise<[kind: "image" | "shading" | "fill", alpha: number][]> {
+	const { fnArray, argsArray } = await (await document.getPage(page)).getOperatorList()
+	const alphas = [1]
+	const painted: [kind: "image" | "shading" | "fill", alpha: number][] = []
+	let groups = 0
+
+	for (let k = 0; k < fnArray.length; k++) {
+		const fn = fnArray[k]
+		const args = argsArray[k] as unknown[] | null
+		const alpha = alphas[alphas.length - 1] ?? 1
+
+		if (fn === pdfjs.OPS.beginGroup) groups++
+		else if (fn === pdfjs.OPS.endGroup) groups--
+		else if (groups > 0) continue
+		else if (fn === pdfjs.OPS.save) alphas.push(alpha)
+		else if (fn === pdfjs.OPS.restore) alphas.pop()
+		else if (fn === pdfjs.OPS.setGState) {
+			for (const [key, value] of (args?.[0] ?? []) as [string, unknown][]) if (key === "ca") alphas[alphas.length - 1] = Number(value)
+		} else if (fn === pdfjs.OPS.paintImageXObject) painted.push(["image", alpha])
+		else if (fn === pdfjs.OPS.shadingFill) painted.push(["shading", alpha])
+		else if (fn === pdfjs.OPS.constructPath && args?.[0] === pdfjs.OPS.fill) painted.push(["fill", alpha])
+	}
+
+	return painted
+}

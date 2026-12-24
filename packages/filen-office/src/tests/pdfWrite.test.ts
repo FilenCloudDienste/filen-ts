@@ -5,6 +5,7 @@ import { preparePassword } from "../core/pdfwrite/crypto"
 import { ByteSource, platformImageDecoder, readJpeg } from "../core/pdfwrite/images"
 import { serialize } from "../core/pdfwrite/objects"
 import { PdfWriteError, PdfWriter, pdfName, type PdfBlobLike, type PdfImageDecoder, type PdfTextRun } from "../core/pdfwrite"
+import { paintAlphas } from "./docxPdfFixtures"
 import { buildSyntheticPdf, encodePng, inflatedStreams, JPEG_32x24, latin1, naturalWidth, StubFont, TestDecoder } from "./pdfWriteFixtures"
 
 async function bytesOf(writer: PdfWriter): Promise<Uint8Array> {
@@ -700,6 +701,61 @@ describe("PDF writer", () => {
 		// Repeat over 100 px of a 10 px period: domain 0..10, ten periods.
 		expect(text).toContain("/Coords [0 0 100 0] /Domain [0 10]")
 		expect(text).toContain("/ca 0.502")
+	})
+
+	it("paints gradients at their stops' opacity after a translucent fill, and writes no state without one", async () => {
+		const content = async (translucent: boolean): Promise<{ bytes: Uint8Array; text: string }> => {
+			const writer = await PdfWriter.create({ deterministic: true, deflate: null })
+			const page = writer.beginPage(100, 100)
+			const gradient = (colors: readonly number[]): Promise<void> =>
+				page.gradient({ type: "axial", coords: [0, 0, 100, 0], offsets: [0, 1], colors, bounds: [0, 0, 100, 100] })
+
+			page.fillColor(translucent ? 0x00000033 : 0x000000ff)
+				.rect(0, 0, 10, 10)
+				.fill()
+			await gradient([0xff0000ff, 0x00ff00ff])
+
+			if (translucent) {
+				// Fading (a soft mask), then uniformly translucent.
+				await gradient([0xff0000ff, 0x00ff0000])
+				await gradient([0xff000080, 0x00ff0080])
+			}
+
+			await page.mesh({ points: Float32Array.of(0, 0, 100, 0, 0, 50), colors: Uint32Array.of(0xff0000ff, 0x00ff00ff, 0x0000ffff) })
+			page.rect(20, 0, 10, 10).fill()
+			await writer.endPage(page)
+
+			const bytes = await bytesOf(writer)
+
+			return { bytes, text: latin1(bytes) }
+		}
+		const { bytes } = await content(true)
+
+		expect((await paintAlphas(await open(bytes), 1)).map(([kind, alpha]) => [kind, Math.round(alpha * 1000) / 1000])).toEqual([
+			["fill", 0.2],
+			["shading", 1],
+			["shading", 1],
+			["shading", 0.502],
+			["shading", 1],
+			["fill", 0.2]
+		])
+		expect((await content(false)).text).not.toMatch(/ gs\n/)
+	})
+
+	it("keeps the clip rendering mode until the text object ends", async () => {
+		const font = new StubFont()
+		const writer = await PdfWriter.create({ deterministic: true, deflate: null })
+		const page = writer.beginPage(100, 100)
+
+		page.saveState()
+		page.text([font.shape("Clip")], { x: 0, y: 10, size: 10, render: "clip" })
+		page.restoreState()
+		page.text([font.shape("Line")], { x: 0, y: 30, size: 10, render: "stroke" })
+		await writer.endPage(page)
+
+		const operators = [...latin1(await bytesOf(writer)).matchAll(/^(?:(\d) Tr|BT|ET)$/gm)].map(match => match[0])
+
+		expect(operators).toEqual(["BT", "7 Tr", "ET", "0 Tr", "BT", "1 Tr", "0 Tr", "ET"])
 	})
 
 	it("writes numbers without exponents and escapes names and strings", () => {

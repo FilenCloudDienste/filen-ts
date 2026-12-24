@@ -6,7 +6,7 @@ import { JPEG_32x24, inflatedStreams } from "./pdfWriteFixtures"
 import { COLOR_MAP, NS, body, buildPptx, para, sp, tree, xfrm } from "./pptxFixtures"
 import { deckPdf, installTestRealm, jobSession, openDeck } from "./presentationExportFixtures"
 import { installPresentationRealm, type RealmCanvas } from "../dom/presentation/services"
-import { openPdf, pageText, pdfAssets, structRoles } from "./docxPdfFixtures"
+import { openPdf, pageText, paintAlphas, pdfAssets, structRoles } from "./docxPdfFixtures"
 import { pdfJob } from "../dom/presentation/jobs/pdf"
 import { installJobsRealm } from "../dom/presentation/raster"
 import { METHOD_HANDLERS, PRESENTATION_LANES } from "../dom/presentation/engine"
@@ -195,6 +195,22 @@ describe("presentation PDF export", () => {
 		const images = operators.fnArray.filter(fn => fn === pdfjs.OPS.paintImageXObject || fn === pdfjs.OPS.paintInlineImageXObject)
 
 		expect(images.length).toBe(1)
+	})
+
+	it("draws a picture bullet opaque beside translucent text", { timeout: 60_000 }, async () => {
+		const bullet =
+			'<a:p><a:pPr marL="342900" indent="-342900"><a:buBlip><a:blip r:embed="rId9"/></a:buBlip></a:pPr><a:r><a:rPr lang="en-GB" sz="2400">' +
+			'<a:solidFill><a:srgbClr val="FF0000"><a:alpha val="20000"/></a:srgbClr></a:solidFill></a:rPr><a:t>Faint</a:t></a:r></a:p>'
+		const context = await openDeck(
+			buildPptx({
+				sldSz: '<p:sldSz cx="9144000" cy="5143500"/>',
+				slides: [{ shapes: bodyShape(bullet), rels: [["rId9", "image", "../media/image1.jpeg"]] }],
+				parts: { "ppt/media/image1.jpeg": { data: PIXEL, type: "image/jpeg" } }
+			})
+		)
+		const pdf = await openPdf((await deckPdf(context)).bytes)
+
+		expect((await paintAlphas(pdf, 1)).filter(([kind]) => kind === "image")).toEqual([["image", 1]])
 	})
 
 	it("draws an SVG picture without a raster fallback from the realm's raster of it", { timeout: 60_000 }, async () => {

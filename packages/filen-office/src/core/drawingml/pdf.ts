@@ -740,8 +740,7 @@ class DrawingPainter {
 		const alpha = clamp(image.alpha, 0, 1, 1) * opacity
 
 		page.saveState()
-
-		if (alpha < 1) page.graphicsState({ fillAlpha: alpha })
+		page.fillAlpha(alpha)
 
 		await page.tile(
 			picture,
@@ -779,8 +778,7 @@ class DrawingPainter {
 		const cropped = left !== 0 || top !== 0 || right !== 0 || bottom !== 0
 
 		page.saveState()
-
-		if (alpha < 1) page.graphicsState({ fillAlpha: alpha })
+		page.fillAlpha(alpha)
 
 		if (cropped) {
 			page.rect(x, y, width, height).clip()

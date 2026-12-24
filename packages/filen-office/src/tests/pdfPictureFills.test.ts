@@ -7,6 +7,7 @@ import { paintDrawingPdf, pictureKey, pictureSource, type PdfDrawingData } from 
 import { PdfFontSet } from "../core/pdfwrite/fonts/fontSet"
 import type { PdfImage } from "../core/pdfwrite/page"
 import { PdfWriter } from "../core/pdfwrite/writer"
+import { openPdf, paintAlphas } from "./docxPdfFixtures"
 import { nodePngDecoder } from "./presentationExportFixtures"
 import { encodePng } from "./oracles/presentation/pixel"
 import { nodeFontAssets, pdfBytes } from "./sheetPdfFixtures"
@@ -99,6 +100,11 @@ function rgbPng(): Uint8Array {
 // A 100 x 50 rectangle filled with the picture (tiled when `tile` is given), as an uncompressed PDF's text; without
 // `decoder`, a writer that can only embed pictures as they are.
 async function painted(image: DrawingImage, tile?: ImageTile, decoder: boolean = true): Promise<string> {
+	return Buffer.from(await paintedBytes(image, tile, decoder)).toString("latin1")
+}
+
+// The same as bytes; `behind` a fill colour the page painted before (0xRRGGBBAA).
+async function paintedBytes(image: DrawingImage, tile?: ImageTile, decoder: boolean = true, behind?: number): Promise<Uint8Array> {
 	const list = new DrawingList()
 
 	list.width = 100
@@ -124,6 +130,8 @@ async function painted(image: DrawingImage, tile?: ImageTile, decoder: boolean =
 	const page = writer.beginPage(200, 200)
 	const images = new Map<string, Promise<PdfImage>>()
 
+	if (behind !== undefined) page.fillColor(behind).rect(0, 0, 10, 10).fill()
+
 	await paintDrawingPdf(
 		{
 			page,
@@ -145,11 +153,11 @@ async function painted(image: DrawingImage, tile?: ImageTile, decoder: boolean =
 	)
 	await writer.endPage(page)
 
-	const text = Buffer.from(pdfBytes((await writer.finish()).parts)).toString("latin1")
+	const out = pdfBytes((await writer.finish()).parts)
 
 	fonts.close()
 
-	return text
+	return out
 }
 
 function recolored(image: DrawingImage): string {
@@ -205,6 +213,18 @@ describe("picture fills in PDF", () => {
 		expect(turned).not.toMatch(/\/PatternType/u)
 		expect(turned).toMatch(/\n0 -1 1 0 25 75 cm\n/u)
 		expect(turned.match(/\/Im\d+ Do/gu)?.length).toBe(1)
+	})
+
+	it("draws a picture at its own opacity after a translucent fill, and writes no state without one", async () => {
+		const alphas = async (image: DrawingImage, tile?: ImageTile): Promise<unknown> =>
+			(await paintAlphas(await openPdf(await paintedBytes(image, tile, true, 0x00000033)), 1)).slice(1)
+
+		expect(await alphas(picture())).toEqual([["image", 1]])
+		expect(await alphas(picture({ alpha: 0.5 }))).toEqual([["image", 0.5]])
+		expect(await alphas(picture(), TILE)).toEqual([["fill", 1]])
+		expect(await alphas(picture({ alpha: 0.5 }), TILE)).toEqual([["fill", 0.5]])
+		expect(await painted(picture())).not.toMatch(/ gs\n/u)
+		expect(await painted(picture(), TILE)).not.toMatch(/ gs\n/u)
 	})
 
 	it.each([

@@ -290,6 +290,12 @@ export class PdfPage extends ContentBuilder {
 		return this.named(name.name, "gs")
 	}
 
+	// Sets the constant fill alpha (nothing when it is in effect): what paints without fillColor (pictures, shadings)
+	// would otherwise take the last fill colour's.
+	fillAlpha(alpha: number): this {
+		return this.state.fillAlpha === alpha ? this : this.graphicsState({ fillAlpha: alpha })
+	}
+
 	// Masks what is painted next, until restoreState, by the luminosity `content` paints over `bbox` (current space).
 	async softMask(content: Uint8Array, bbox: readonly [number, number, number, number]): Promise<this> {
 		this.live()
@@ -308,6 +314,8 @@ export class PdfPage extends ContentBuilder {
 		const resources = await this.writer.gradient(gradient)
 
 		this.saveState()
+		// The paint's own opacity, if any, is in its state.
+		this.fillAlpha(1)
 		this.shadings.set(resources.shading.name, resources.shading.ref)
 
 		if (resources.state !== undefined) {
@@ -328,6 +336,8 @@ export class PdfPage extends ContentBuilder {
 		if (resources === undefined) return false
 
 		this.saveState()
+		// The paint's own opacity, if any, is in its state.
+		this.fillAlpha(1)
 		this.shadings.set(resources.shading.name, resources.shading.ref)
 
 		if (resources.state !== undefined) {
@@ -565,9 +575,12 @@ export class PdfPage extends ContentBuilder {
 		if (charSpacing !== 0) this.op("0 Tc")
 		if (rise !== 0) this.op("0 Ts")
 		if (scaling !== 1) this.op("100 Tz")
-		if (options.render !== undefined && options.render !== "fill") this.op("0 Tr")
+		if (options.render !== undefined && options.render !== "fill" && options.render !== "clip") this.op("0 Tr")
 
 		this.op("ET")
+
+		// The clip applies at ET, and only in a clipping mode for some viewers (PDFium): reset after it.
+		if (options.render === "clip") this.op("0 Tr")
 
 		return this
 	}
