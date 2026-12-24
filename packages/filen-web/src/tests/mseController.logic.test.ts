@@ -121,6 +121,27 @@ describe("backBufferEviction", () => {
 		expect(backBufferEviction({ ...base, currentTime: 8 })).toBeNull()
 		expect(backBufferEviction({ ...base, currentTime: 10.5 })).toBeNull()
 	})
+
+	it("cuts video in front of the last fragment that starts behind that edge", () => {
+		const starts = [0, 16.67, 33.3].map(key => ({ key, openGop: false }))
+
+		// Everything up to the key picture at 16.67 s would go, the frames at the playhead included.
+		expect(backBufferEviction({ ...base, currentTime: 11.5, starts })).toBeNull()
+		expect(backBufferEviction({ ...base, currentTime: 27, starts })).toEqual([0, expect.closeTo(16.67)])
+		// Below the key picture itself, or rounding could carry the removal on to the next one.
+		expect(backBufferEviction({ ...base, currentTime: 27, starts })?.[1]).toBeLessThan(16.67)
+		// The rest of the GOP before it is all there is behind the edge.
+		expect(backBufferEviction({ ...base, bufferedStart: 16.6, currentTime: 27, starts })).toBeNull()
+		expect(backBufferEviction({ ...base, starts: [] })).toBeNull()
+	})
+
+	it("counts on an open GOP going with what lies before it", () => {
+		const starts = [0, 8, 16, 24].map(key => ({ key, openGop: key > 0 }))
+
+		// Removing up to 16 s takes that GOP's leading pictures, and with them everything up to 24 s.
+		expect(backBufferEviction({ ...base, currentTime: 27, starts })).toEqual([0, expect.closeTo(8)])
+		expect(backBufferEviction({ ...base, currentTime: 34, starts })).toEqual([0, expect.closeTo(16)])
+	})
 })
 
 describe("trackBitrate", () => {
@@ -137,6 +158,39 @@ describe("quotaAction", () => {
 
 		expect(quotaAction({ attempt: 0, currentTime: 30, ranges, scale: 1 })).toEqual({ type: "evict", range: [0, 28] })
 		expect(quotaAction({ attempt: 1, currentTime: 30, ranges, scale: 1 })).toEqual({ type: "shrink", scale: 0.7 })
+	})
+
+	it("evicts video in front of a fragment behind the playhead, and shrinks when there is none", () => {
+		const ranges = [[0, 60]] as const
+		const starts = [0, 8.3, 16.6].map(key => ({ key, openGop: false }))
+
+		expect(quotaAction({ attempt: 0, currentTime: 12, ranges, scale: 1, starts })).toEqual({
+			type: "evict",
+			range: [0, expect.closeTo(8.3)]
+		})
+		expect(quotaAction({ attempt: 0, currentTime: 6, ranges, scale: 1, starts })).toEqual({ type: "shrink", scale: 0.7 })
+		// The buffer already begins there: a removal would free nothing.
+		expect(quotaAction({ attempt: 0, currentTime: 12, ranges: [[8.3, 60]], scale: 1, starts })).toEqual({ type: "shrink", scale: 0.7 })
+	})
+
+	it("gives up the GOP that plays once nothing is left ahead of the playhead", () => {
+		const starts = [{ key: 0, openGop: false }]
+
+		expect(quotaAction({ attempt: 0, currentTime: 8.28, ranges: [[0, 8.3]], scale: 1, starts })).toEqual({
+			type: "evict",
+			range: [0, expect.closeTo(6.28)]
+		})
+	})
+
+	it("gives up the whole GOPs behind the playhead before the one that plays", () => {
+		const starts = [0, 8].map(key => ({ key, openGop: false }))
+		const dry = { currentTime: 10.55, scale: 1, starts }
+
+		expect(quotaAction({ ...dry, attempt: 0, ranges: [[0, 10.6]] })).toEqual({ type: "evict", range: [0, expect.closeTo(8)] })
+		// Still no room, at the end of the buffer too: the GOP that plays goes next, and only once.
+		expect(quotaAction({ ...dry, attempt: 1, ranges: [[8, 10.6]] })).toEqual({ type: "evict", range: [0, expect.closeTo(8.55)] })
+		expect(quotaAction({ ...dry, attempt: 1, ranges: [[8, 10.55]] })).toEqual({ type: "evict", range: [0, expect.closeTo(8.55)] })
+		expect(quotaAction({ ...dry, attempt: 2, ranges: [[8, 10.55]] })).toEqual({ type: "fatal" })
 	})
 
 	it("fails when the segment alone does not fit", () => {

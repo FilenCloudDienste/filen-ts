@@ -85,16 +85,23 @@ class FakeSourceBuffer extends EventTarget {
 	// A removal stays in progress until finishRemove().
 	public holdRemoves = false
 	public readonly removes: Range[] = []
+	// How much later than its first picture a range is reported to start, as Firefox rounds it.
+	public startLag = 0
+	// The key pictures a removal's end moves on to; null for audio, where every packet is one.
+	public keyTimes: number[] | null
 	private removing: (() => void) | null = null
+	private readonly parent: FakeMediaSource
 	private readonly managed: boolean
 
-	public constructor(managed: boolean) {
+	public constructor(parent: FakeMediaSource, managed: boolean, keyTimes: number[] | null) {
 		super()
+		this.parent = parent
 		this.managed = managed
+		this.keyTimes = keyTimes
 	}
 
 	public get buffered(): FakeTimeRanges {
-		return new FakeTimeRanges(this.ranges)
+		return new FakeTimeRanges(this.ranges.map(([start, end]) => [start + this.startLag, end]))
 	}
 
 	public appendBuffer(): void {
@@ -115,6 +122,7 @@ class FakeSourceBuffer extends EventTarget {
 			throw new DOMException("full", "QuotaExceededError")
 		}
 
+		this.parent.reopen()
 		this.updating = true
 		setTimeout(() => {
 			this.updating = false
@@ -122,9 +130,12 @@ class FakeSourceBuffer extends EventTarget {
 		}, 0)
 	}
 
-	public remove(start: number, end: number): void {
-		this.removes.push([start, end])
+	public remove(start: number, removeEnd: number): void {
+		this.removes.push([start, removeEnd])
+		this.parent.reopen()
 		this.updating = true
+
+		const end = this.keyTimes === null ? removeEnd : (this.keyTimes.find(key => key >= removeEnd) ?? Number.POSITIVE_INFINITY)
 
 		const done = () => {
 			this.removing = null
@@ -171,8 +182,12 @@ class FakeSourceBuffer extends EventTarget {
 		this.removing?.()
 	}
 
-	// As MSE specifies: a range removal in progress cannot be aborted.
+	// As MSE specifies: only an open MediaSource's SourceBuffer can be aborted, and no range removal in progress.
 	public abort(): void {
+		if (this.parent.readyState !== "open") {
+			throw new DOMException("the parent media source is not open", "InvalidStateError")
+		}
+
 		if (this.removing !== null) {
 			throw new DOMException("removal in progress", "InvalidStateError")
 		}
@@ -181,7 +196,7 @@ class FakeSourceBuffer extends EventTarget {
 	}
 
 	public changeType(): void {
-		// Same type throughout these tests.
+		this.parent.reopen()
 	}
 
 	// The browser dropping media on its own.
@@ -203,8 +218,8 @@ class FakeMediaSource extends EventTarget {
 		return true
 	}
 
-	public addSourceBuffer(): FakeSourceBuffer {
-		const buffer = new FakeSourceBuffer(FakeMediaSource.managed)
+	public addSourceBuffer(mime: string): FakeSourceBuffer {
+		const buffer = new FakeSourceBuffer(this, FakeMediaSource.managed, mime.startsWith("audio/") ? null : [])
 
 		this.buffers.push(buffer)
 
@@ -213,6 +228,13 @@ class FakeMediaSource extends EventTarget {
 
 	public endOfStream(): void {
 		this.readyState = "ended"
+	}
+
+	// An append, removal or type change on an ended MediaSource opens it again.
+	public reopen(): void {
+		if (this.readyState === "ended") {
+			this.readyState = "open"
+		}
 	}
 }
 
@@ -338,8 +360,26 @@ async function open(options: Partial<RemuxSessionOptions> = {}) {
 	return { session, element, failures }
 }
 
-function segment(kind: "video" | "audio", generation: number): RemuxEvent {
-	return { type: "segment", kind, generation, bytes: new Uint8Array(64), init: false }
+function segment(kind: "video" | "audio", generation: number, key: number | null = null): RemuxEvent {
+	return {
+		type: "segment",
+		kind,
+		generation,
+		bytes: new Uint8Array(64),
+		init: false,
+		start: key === null ? null : { key, openGop: false }
+	}
+}
+
+// Video fragments starting at `keys` arrive and are appended.
+async function appendGops(video: FakeSourceBuffer, generation: number, keys: number[]): Promise<void> {
+	video.keyTimes = keys
+
+	for (const key of keys) {
+		await worker.onEvent?.(segment("video", generation, key))
+	}
+
+	await settle()
 }
 
 beforeEach(() => {
@@ -373,6 +413,7 @@ beforeEach(() => {
 
 afterEach(() => {
 	vi.unstubAllGlobals()
+	vi.restoreAllMocks()
 })
 
 describe("MediaSource remux session", () => {
@@ -413,6 +454,7 @@ describe("MediaSource remux session", () => {
 
 		const generation = worker.seek.mock.calls.at(-1)?.[1].generation ?? 0
 
+		await appendGops(video, generation, [0, 6, 12, 18, 24])
 		video.ranges = [[0, 30]]
 		video.quotaOnce = true
 		video.holdRemoves = true
@@ -420,7 +462,7 @@ describe("MediaSource remux session", () => {
 		await settle()
 
 		// The append hit the quota and its eviction behind the playhead is in progress.
-		expect(video.removes).toEqual([[0, 18]])
+		expect(video.removes).toEqual([[0, expect.closeTo(18)]])
 
 		element.currentTime = 200
 		await settle()
@@ -428,6 +470,29 @@ describe("MediaSource remux session", () => {
 		await settle()
 
 		expect(worker.seek).toHaveBeenCalledTimes(3)
+		expect(failures).toEqual([])
+		session.dispose()
+	})
+
+	it("leaves no picture behind where the buffer is reported to start late", async () => {
+		const { session, element, failures } = await open()
+		const { video } = buffersOf(lastMediaSource())
+
+		element.loadMetadata()
+		element.currentTime = 20
+		await settle()
+
+		const generation = worker.seek.mock.calls.at(-1)?.[1].generation ?? 0
+
+		await appendGops(video, generation, [8, 16, 24])
+		video.startLag = 0.001
+		video.ranges = [[8, 40]]
+		video.quotaOnce = true
+		await worker.onEvent?.(segment("video", generation))
+		await settle()
+
+		expect(video.removes).toHaveLength(1)
+		expect(video.ranges).toEqual([[16, 40]])
 		expect(failures).toEqual([])
 		session.dispose()
 	})
@@ -442,6 +507,10 @@ describe("MediaSource remux session", () => {
 
 		const generation = worker.seek.mock.calls.at(-1)?.[1].generation ?? 0
 
+		await appendGops(video, generation, [20, 20.5, 30])
+
+		const appended = video.appendAttempts
+
 		// Nothing behind the playhead to evict: each quota error shrinks the window and holds its track.
 		video.ranges = [[20, 40]]
 		audio.ranges = [[20, 40]]
@@ -453,15 +522,15 @@ describe("MediaSource remux session", () => {
 		await worker.onEvent?.(segment("audio", generation))
 		await settle()
 
-		expect(video.appendAttempts).toBe(1)
+		expect(video.appendAttempts - appended).toBe(1)
 		expect(audio.appendAttempts).toBe(1)
 
 		// Only the video wait has seen the playhead move on enough: video evicts and retries, audio stays held.
 		element.advance(22.5)
 		await settle()
 
-		expect(video.removes).toEqual([[20, 20.5]])
-		expect(video.appendAttempts).toBe(3)
+		expect(video.removes).toEqual([[0, expect.closeTo(20.5)]])
+		expect(video.appendAttempts - appended).toBe(3)
 		expect(audio.appendAttempts).toBe(1)
 		expect(failures).toEqual([])
 		session.dispose()
@@ -642,10 +711,341 @@ describe("MediaSource remux session", () => {
 		session.dispose()
 	})
 
+	it("cuts the back buffer in front of a key picture, never into the GOP that plays", async () => {
+		const { session, element, failures } = await open()
+		const { video, audio } = buffersOf(lastMediaSource())
+		const generation = worker.seek.mock.calls.at(-1)?.[1].generation ?? 0
+
+		// The first removal is due at once.
+		vi.spyOn(performance, "now").mockReturnValue(60_000)
+		element.loadMetadata()
+		await worker.onEvent?.(segment("audio", generation))
+		video.ranges = [[0, 66.7]]
+		audio.ranges = [[0, 66.7]]
+		await appendGops(video, generation, [0, 16.67, 33.33, 50])
+
+		// 1 s lies between two key pictures: only audio, all key packets, is cut there.
+		element.advance(11)
+		await settle()
+
+		expect(video.removes).toEqual([])
+		expect(video.ranges).toEqual([[0, 66.7]])
+		expect(audio.ranges).toEqual([[1, 66.7]])
+
+		element.advance(27)
+		await settle()
+
+		expect(video.ranges).toEqual([[16.67, 66.7]])
+		// Nothing was taken for the browser's eviction and fetched again.
+		expect(worker.seek).toHaveBeenCalledTimes(1)
+		expect(failures).toEqual([])
+		session.dispose()
+	})
+
+	it("cuts what a previous start buffered at that start's key pictures", async () => {
+		const { session, element, failures } = await open()
+		const { video, audio } = buffersOf(lastMediaSource())
+		const first = worker.seek.mock.calls.at(-1)?.[1].generation ?? 0
+
+		vi.spyOn(performance, "now").mockReturnValue(60_000)
+		element.loadMetadata()
+		await worker.onEvent?.(segment("audio", first))
+		await appendGops(video, first, [0, 3, 6, 9, 12, 15, 18, 21, 24])
+		video.ranges = [[0, 25]]
+		audio.ranges = [[0, 25]]
+		element.currentTime = 24.8
+		await settle()
+
+		expect(worker.seek).toHaveBeenCalledTimes(2)
+
+		// The restart kept [14.8, 24.8) extended to the next key picture, and starts over at 24.
+		expect(video.ranges).toEqual([[15, 24.8]])
+
+		const second = worker.seek.mock.calls.at(-1)?.[1].generation ?? 0
+
+		await worker.onEvent?.(segment("audio", second))
+		await appendGops(video, second, [24, 27, 30, 33])
+		video.ranges = [[15, 40]]
+		video.keyTimes = [15, 18, 21, 24, 27, 30, 33]
+		audio.ranges = [[15, 40]]
+		element.advance(32)
+		await settle()
+
+		expect(video.ranges).toEqual([[21, 40]])
+		expect(failures).toEqual([])
+		session.dispose()
+	})
+
+	it("plays the last GOP out before making room when no key picture lies behind the playhead", async () => {
+		const { session, element, failures } = await open()
+		const { video, audio } = buffersOf(lastMediaSource())
+		const generation = worker.seek.mock.calls.at(-1)?.[1].generation ?? 0
+
+		element.loadMetadata()
+		audio.ranges = [[0, 20]]
+		await worker.onEvent?.(segment("audio", generation))
+		await appendGops(video, generation, [0])
+		video.ranges = [[0, 8.3]]
+		element.advance(7)
+		video.quotaOnce = true
+		await worker.onEvent?.(segment("video", generation, 8.3))
+		await settle()
+
+		expect(video.removes).toEqual([])
+
+		const attempts = video.appendAttempts
+
+		// The buffer runs dry: nothing ahead is left to lose.
+		video.quotaOnce = true
+		element.advance(8.25)
+		await settle()
+
+		expect(video.ranges).toEqual([])
+		expect(video.appendAttempts - attempts).toBe(2)
+		expect(failures).toEqual([])
+		session.dispose()
+	})
+
+	it("shrinks the window once for a segment that is refused again and again", async () => {
+		const { session, element, failures } = await open()
+		const { video, audio } = buffersOf(lastMediaSource())
+		const generation = worker.seek.mock.calls.at(-1)?.[1].generation ?? 0
+
+		element.loadMetadata()
+		audio.ranges = [[0, 40]]
+		await worker.onEvent?.(segment("audio", generation))
+		await appendGops(video, generation, [0])
+		video.ranges = [[0, 20]]
+
+		const { ahead } = await session.diagnostics()
+		const attempts = video.appendAttempts
+
+		// One GOP fills the buffer: nothing can go while it plays.
+		video.quotaAlways = true
+		await worker.onEvent?.(segment("video", generation, 20))
+		await settle()
+
+		for (const time of [2, 4, 6, 8]) {
+			element.advance(time)
+			await settle()
+		}
+
+		expect(video.appendAttempts - attempts).toBe(5)
+		expect((await session.diagnostics()).ahead).toBeCloseTo(ahead * 0.7)
+
+		// Another segment that finds no room shrinks it again.
+		video.quotaAlways = false
+		element.advance(10)
+		await settle()
+		video.quotaAlways = true
+		await worker.onEvent?.(segment("video", generation, 24))
+		await settle()
+
+		expect((await session.diagnostics()).ahead).toBeCloseTo(ahead * 0.7 * 0.7)
+		expect(failures).toEqual([])
+		session.dispose()
+	})
+
+	it("starts over on an ended MediaSource when seeked to the end", async () => {
+		const { session, element, failures } = await open()
+		const mediaSource = lastMediaSource()
+		const { video, audio } = buffersOf(mediaSource)
+
+		element.loadMetadata()
+		await settle()
+
+		const playToEnd = async () => {
+			const generation = worker.seek.mock.calls.at(-1)?.[1].generation ?? 0
+
+			await worker.onEvent?.(segment("video", generation, 0))
+			await worker.onEvent?.(segment("audio", generation))
+			await settle()
+			video.ranges = [[0, 6]]
+			audio.ranges = [[0, 6]]
+			await worker.onEvent?.({ type: "ended", kind: "video", generation })
+			await worker.onEvent?.({ type: "ended", kind: "audio", generation })
+			await settle()
+		}
+
+		await playToEnd()
+
+		expect(mediaSource.readyState).toBe("ended")
+
+		const attempts = video.appendAttempts
+
+		element.currentTime = 6
+		await settle()
+
+		expect(worker.seek).toHaveBeenCalledTimes(2)
+
+		await playToEnd()
+
+		expect(video.removes).toEqual([])
+		expect(video.appendAttempts - attempts).toBe(1)
+		expect(mediaSource.readyState).toBe("ended")
+		expect(failures).toEqual([])
+		session.dispose()
+	})
+
 	it("takes over a warmed file without a port", async () => {
 		const { session } = await open({ warmKey: "warm-1" })
 
 		expect(worker.open.mock.calls[0]?.[0]).toEqual({ warmKey: "warm-1" })
+		session.dispose()
+	})
+})
+
+describe("a full buffer while the playhead stands still", () => {
+	beforeEach(() => {
+		vi.useFakeTimers()
+	})
+
+	afterEach(() => {
+		vi.useRealTimers()
+	})
+
+	// Playing at 5 s with every video append refused and nothing behind the playhead to give up.
+	async function openFull() {
+		const opening = open()
+
+		await vi.advanceTimersByTimeAsync(10)
+
+		const opened = await opening
+		const { video, audio } = buffersOf(lastMediaSource())
+		const generation = worker.seek.mock.calls.at(-1)?.[1].generation ?? 0
+
+		opened.element.loadMetadata()
+		await opened.element.play()
+		video.ranges = [[4, 15]]
+		audio.ranges = [[4, 15]]
+		await worker.onEvent?.(segment("audio", generation))
+		await worker.onEvent?.(segment("video", generation, 4))
+		await vi.advanceTimersByTimeAsync(10)
+		opened.element.advance(5)
+		video.quotaAlways = true
+		await worker.onEvent?.(segment("video", generation, 15))
+		// The poll that sees the playhead at 5 s.
+		await vi.advanceTimersByTimeAsync(250)
+
+		return { ...opened, video, audio }
+	}
+
+	it("ends playback once it outlasts the stall detection", async () => {
+		const { session, failures } = await openFull()
+
+		expect(failures).toEqual([])
+		await vi.advanceTimersByTimeAsync(1500)
+
+		expect(failures[0]).toEqual(["keyframeIntervalTooLarge", "playback stalled with the buffer full"])
+		session.dispose()
+	})
+
+	it("is not a dead end while an audio switch waits for the new track's first fragment", async () => {
+		const { session, element, audio, failures } = await openFull()
+
+		worker.switchAudio.mockImplementation(async (_id, params) => {
+			await new Promise(resolve => setTimeout(resolve, 2000))
+
+			return { startTime: params.time, mime: AUDIO_MIME }
+		})
+
+		const switched = session.selectAudio(3, "copy")
+
+		await vi.advanceTimersByTimeAsync(2010)
+		await switched
+
+		const generation = worker.switchAudio.mock.calls[0]?.[1].generation ?? 0
+
+		// The worker answers with the first packet read and sends the file type box; the first fragment takes longer.
+		await worker.onEvent?.(segment("audio", generation))
+		await vi.advanceTimersByTimeAsync(2000)
+
+		expect(failures).toEqual([])
+
+		audio.ranges = [[4, 15]]
+		await worker.onEvent?.(segment("audio", generation))
+		element.advance(5.2)
+		await vi.advanceTimersByTimeAsync(500)
+
+		expect(failures).toEqual([])
+
+		// Watched again from there on.
+		await vi.advanceTimersByTimeAsync(1500)
+
+		expect(failures[0]).toEqual(["keyframeIntervalTooLarge", "playback stalled with the buffer full"])
+		session.dispose()
+	})
+
+	it("is not a dead end while the playhead waits for more audio", async () => {
+		const { session, element, audio, failures } = await openFull()
+		const switched = session.selectAudio(3, "copy")
+
+		await vi.advanceTimersByTimeAsync(10)
+		await switched
+
+		const generation = worker.switchAudio.mock.calls[0]?.[1].generation ?? 0
+
+		audio.ranges = [[4.9, 5.9]]
+		await worker.onEvent?.(segment("audio", generation))
+		element.advance(5.9)
+		await vi.advanceTimersByTimeAsync(3000)
+
+		expect(failures).toEqual([])
+
+		// The audio goes on after a gap in the file: nothing that is still to come moves the playhead.
+		audio.ranges = [
+			[4.9, 5.9],
+			[30, 31]
+		]
+		await worker.onEvent?.(segment("audio", generation))
+		await vi.advanceTimersByTimeAsync(1750)
+
+		expect(failures[0]).toEqual(["keyframeIntervalTooLarge", "playback stalled with the buffer full"])
+		session.dispose()
+	})
+
+	it("is no dead end while paused, nor right after playback resumes", async () => {
+		const { session, element, failures } = await openFull()
+
+		element.pause()
+		await vi.advanceTimersByTimeAsync(3000)
+		await element.play()
+		await vi.advanceTimersByTimeAsync(500)
+
+		expect(failures).toEqual([])
+		session.dispose()
+	})
+
+	it("is still reported when a new MediaSource for another audio type never starts playing", async () => {
+		const { session, element, failures } = await openFull()
+
+		worker.switchAudio.mockImplementation((_id, params) =>
+			Promise.resolve({ startTime: params.time, mime: 'audio/mp4; codecs="opus"' })
+		)
+		element.play = () => new Promise<void>(() => undefined)
+
+		const switched = session.selectAudio(3, "copy")
+
+		await vi.advanceTimersByTimeAsync(10)
+
+		const { video, audio } = buffersOf(lastMediaSource())
+		const generation = worker.seek.mock.calls.at(-1)?.[1].generation ?? 0
+
+		expect(mediaSources.size).toBe(2)
+		element.loadMetadata()
+		video.ranges = [[4, 5]]
+		audio.ranges = [[4, 15]]
+		video.quotaAlways = true
+		await worker.onEvent?.(segment("audio", generation))
+		await worker.onEvent?.(segment("video", generation, 4))
+		await vi.advanceTimersByTimeAsync(10)
+
+		// Audio is appended while the element waits to play.
+		expect(audio.appendAttempts).toBe(1)
+		await switched
+		await vi.advanceTimersByTimeAsync(2000)
+
+		expect(failures[0]?.[0]).toBe("keyframeIntervalTooLarge")
 		session.dispose()
 	})
 })

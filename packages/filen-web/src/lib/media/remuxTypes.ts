@@ -128,9 +128,25 @@ export interface RemuxTextCue {
 	hint: number
 }
 
+// Where a video fragment starts: the only places the buffer can be cut without breaking what is kept.
+export interface FragmentStart {
+	// Its key picture's timestamp.
+	key: number
+	// Pictures decoded after the key picture are presented before it (an open GOP's leading pictures).
+	openGop: boolean
+}
+
 export type RemuxEvent =
-	// `init`: the bytes begin with an initialization segment.
-	| { type: "segment"; kind: TrackKind; generation: number; bytes: Uint8Array<ArrayBuffer>; init: boolean }
+	// `init`: the bytes begin with an initialization segment. `start`: null for audio, and for bytes without a
+	// fragment (the file type box goes out ahead).
+	| {
+			type: "segment"
+			kind: TrackKind
+			generation: number
+			bytes: Uint8Array<ArrayBuffer>
+			init: boolean
+			start: FragmentStart | null
+	  }
 	| { type: "ended"; kind: TrackKind; generation: number }
 	// `fragmentTooLarge`: a single key-packet interval holds more than a SourceBuffer can. `sourceLost`: the
 	// file's bytes could not be read (the range port's server went away, a download failed), which says

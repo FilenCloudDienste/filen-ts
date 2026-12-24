@@ -1,5 +1,5 @@
 import { codecStringAlternatives } from "@filen/shared/videos"
-import type { AudioMode } from "@/lib/media/remuxTypes"
+import type { AudioMode, FragmentStart } from "@/lib/media/remuxTypes"
 
 // The decisions behind the remux player's MediaSource buffering, as pure functions of plain numbers.
 
@@ -127,26 +127,53 @@ export const MIN_EVICTION_GAP_MS = 5_000
 // Less than this behind the back-buffer edge is left for the next removal.
 const MIN_REMOVAL_SECONDS = 1
 
+// How far below a key picture a removal ends: one ending past it, by rounding, would go on to the next.
+const KEY_CUT_LEAD_SECONDS = 0.001
+
+// Not where the buffer is reported to start: a first picture that starts a rounding earlier would stay behind, and
+// every later removal would find it again.
+const REMOVAL_START = 0
+
+// Where video can be cut at or before `limit`, or null. A removal goes on to the next key picture past its
+// end, since nothing of a GOP that lost its beginning can be decoded: ending it inside the GOP that plays would
+// take the playhead's own frames. In front of an open GOP it takes that GOP's leading pictures and, by the
+// specification, what is decoded after them, so everything up to the fragment after it has to be expendable.
+function keyCut(starts: readonly FragmentStart[], limit: number): number | null {
+	for (let index = starts.length - 1; index >= 0; index--) {
+		const start = starts[index]
+		const reach = start?.openGop === true ? starts[index + 1] : start
+
+		if (start !== undefined && reach !== undefined && reach.key <= limit) {
+			return start.key - KEY_CUT_LEAD_SECONDS
+		}
+	}
+
+	return null
+}
+
 // The range behind the playhead to remove now, or null. Removal is batched (at most every interval)
 // because each remove() is a round trip through the media pipeline; a filling buffer brings it forward,
-// but never to more than one removal per MIN_EVICTION_GAP_MS.
+// but never to more than one removal per MIN_EVICTION_GAP_MS. `starts`: where the track's fragments start, in
+// order; absent for audio, which can be cut anywhere.
 export function backBufferEviction(params: {
 	currentTime: number
 	bufferedStart: number
 	now: number
 	lastEvictionAt: number
 	fillShare: number
+	starts?: readonly FragmentStart[]
 }): TimeRange | null {
-	const end = params.currentTime - BACK_BUFFER_SECONDS
+	const limit = params.currentTime - BACK_BUFFER_SECONDS
+	const end = params.starts === undefined ? limit : keyCut(params.starts, limit)
 
-	if (end - params.bufferedStart < MIN_REMOVAL_SECONDS) {
+	if (end === null || end - params.bufferedStart < MIN_REMOVAL_SECONDS) {
 		return null
 	}
 
 	const since = params.now - params.lastEvictionAt
 	const due = since >= BACK_BUFFER_INTERVAL_MS || (params.fillShare > EVICT_FILL_SHARE && since >= MIN_EVICTION_GAP_MS)
 
-	return due ? [params.bufferedStart, end] : null
+	return due ? [REMOVAL_START, end] : null
 }
 
 // A track's bitrate from what has been appended to it, once there is enough to tell; `fallback` before.
@@ -169,6 +196,12 @@ export function estimatedBytes(ranges: readonly TimeRange[], bitrate: number): n
 export const QUOTA_KEEP_BEHIND_SECONDS = 2
 export const QUOTA_SHRINK = 0.7
 
+// How far the playhead moves on before an append refused for room is tried again: far enough to free some, or to
+// where the track's buffer runs dry.
+export function quotaRetryAfter(ranges: readonly TimeRange[], currentTime: number): number {
+	return Math.min(QUOTA_KEEP_BEHIND_SECONDS, Math.max(0, bufferedAhead(ranges, currentTime) - MAX_BUFFER_HOLE))
+}
+
 export type QuotaAction =
 	// Remove [start, end) and retry the same append.
 	| { type: "evict"; range: TimeRange }
@@ -177,24 +210,37 @@ export type QuotaAction =
 	// The segment alone does not fit: nothing to make room with.
 	| { type: "fatal" }
 
-// What to do after an append failed with QuotaExceededError.
-export function quotaAction(params: { attempt: number; currentTime: number; ranges: readonly TimeRange[]; scale: number }): QuotaAction {
-	const { attempt, currentTime, ranges, scale } = params
+// What to do after an append failed with QuotaExceededError. `starts` as for backBufferEviction.
+export function quotaAction(params: {
+	attempt: number
+	currentTime: number
+	ranges: readonly TimeRange[]
+	scale: number
+	starts?: readonly FragmentStart[]
+}): QuotaAction {
+	const { attempt, currentTime, ranges, scale, starts } = params
 	const first = ranges[0]
 
 	if (first === undefined) {
 		return { type: "fatal" }
 	}
 
-	const evictEnd = currentTime - QUOTA_KEEP_BEHIND_SECONDS
+	const ahead = bufferedAhead(ranges, currentTime)
+	const limit = currentTime - QUOTA_KEEP_BEHIND_SECONDS
+	const evictEnd = starts === undefined ? limit : keyCut(starts, limit)
 
-	if (attempt === 0 && evictEnd > first[0]) {
-		return { type: "evict", range: [first[0], evictEnd] }
+	if (attempt === 0 && evictEnd !== null && evictEnd > first[0]) {
+		return { type: "evict", range: [REMOVAL_START, evictEnd] }
+	}
+
+	// With nothing left to play and no whole GOP to give up, or not enough of them, the GOP at the playhead goes as well.
+	if (starts !== undefined && attempt <= 1 && ahead <= MAX_BUFFER_HOLE && limit > first[0]) {
+		return { type: "evict", range: [REMOVAL_START, limit] }
 	}
 
 	// Behind the playhead is already gone and nothing ahead of it will drain: the segment is bigger than
 	// the buffer could ever hold.
-	if (bufferedAhead(ranges, currentTime) <= 0) {
+	if (ahead <= 0) {
 		return { type: "fatal" }
 	}
 

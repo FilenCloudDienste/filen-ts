@@ -24,6 +24,7 @@ import {
 	IdrUnreachableError,
 	SourceReadError,
 	SupersededError,
+	type FragmentStart,
 	type RemuxAudioInfo,
 	type RemuxAudioStart,
 	type RemuxAudioStartParams,
@@ -610,8 +611,8 @@ export class RemuxEngine {
 			},
 			gate,
 			maxFragmentBytes: this.maxFragmentBytes.video,
-			onSegment: bytes => {
-				this.segment("video", params.generation, bytes)
+			onSegment: (bytes, start) => {
+				this.segment("video", params.generation, bytes, start)
 			}
 		})
 		let keyTime = time
@@ -777,8 +778,8 @@ export class RemuxEngine {
 			}
 		}
 		const gate = new PumpGate(this.audioHorizon(params.horizon))
-		const onSegment = (bytes: Uint8Array<ArrayBuffer>) => {
-			this.segment("audio", params.generation, bytes)
+		const onSegment = (bytes: Uint8Array<ArrayBuffer>, start: FragmentStart | null) => {
+			this.segment("audio", params.generation, bytes, start)
 		}
 		const started = Promise.withResolvers<number>()
 		let startTime = params.time
@@ -973,14 +974,14 @@ export class RemuxEngine {
 		return this.encoderTarget
 	}
 
-	private segment(kind: TrackKind, generation: number, bytes: Uint8Array<ArrayBuffer>): void {
+	private segment(kind: TrackKind, generation: number, bytes: Uint8Array<ArrayBuffer>, start: FragmentStart | null): void {
 		if (this.runs.get(kind)?.generation !== generation) {
 			return
 		}
 
 		this.stats.segmentsOut++
 		this.stats.bytesOut += bytes.length
-		this.emit({ type: "segment", kind, generation, bytes, init: isInitSegment(bytes) })
+		this.emit({ type: "segment", kind, generation, bytes, init: isInitSegment(bytes), start })
 	}
 
 	private ended(kind: TrackKind, generation: number): void {

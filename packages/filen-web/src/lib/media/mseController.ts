@@ -20,6 +20,7 @@ import {
 	playableRanges,
 	QUOTA_SHRINK,
 	quotaAction,
+	quotaRetryAfter,
 	rangesOutside,
 	recentEvictions,
 	seekPlan,
@@ -46,6 +47,7 @@ import {
 	isSuperseded,
 	type AudioMode,
 	type AudioTarget,
+	type FragmentStart,
 	type RemuxAudioInfo,
 	type RemuxEvent,
 	type RemuxTextCue,
@@ -192,6 +194,11 @@ interface Piece {
 	bytes: Uint8Array<ArrayBuffer>
 	// Total bytes of the segment this piece belongs to, for the quota decision.
 	segmentBytes: number
+	// On the first piece of a video fragment.
+	start: FragmentStart | null
+	// The forward window has been shrunk for it: it is tried again as playback moves on, which says nothing new
+	// about the window.
+	shrunk: boolean
 }
 
 type HoldReason = "setup" | "switch" | "quota"
@@ -214,6 +221,9 @@ class TrackBuffer {
 	public buffer: SourceBuffer | null = null
 	// Every range observed buffered after this generation's appends, for telling eviction from a gap.
 	public seen: TimeRange[] = []
+	// Where the video fragments appended to this SourceBuffer start, in order: over every generation, as a restart
+	// keeps what lies before it.
+	public starts: FragmentStart[] = []
 	public lastEvictionAt = 0
 	// A removal of the session's own is in progress: what a ManagedSourceBuffer reports removed meanwhile is
 	// not the browser's eviction.
@@ -228,6 +238,8 @@ class TrackBuffer {
 	private appendedBytes = 0
 	private appendedSeconds = 0
 	private readonly hooks: TrackHooks
+	// The SourceBuffer's parent.
+	private mediaSource: MediaSource | null = null
 
 	public constructor(kind: TrackKind, hooks: TrackHooks) {
 		this.kind = kind
@@ -251,6 +263,12 @@ class TrackBuffer {
 		return this.pieces.length === 0 && !this.running
 	}
 
+	// Whether playback at `time` waits for what is still to come: nothing of this generation reached past it yet. A gap
+	// with media behind it, in the file or cut by the browser, is not filled by waiting.
+	public awaitedAt(time: number): boolean {
+		return this.buffer !== null && !(this.ended && this.idle) && !this.seen.some(([, end]) => end > time + MAX_BUFFER_HOLE)
+	}
+
 	public get updating(): boolean {
 		return this.buffer?.updating === true
 	}
@@ -272,9 +290,9 @@ class TrackBuffer {
 		return this.holds.has(reason)
 	}
 
-	public push(generation: number, bytes: Uint8Array<ArrayBuffer>): void {
-		for (const piece of splitForAppend(bytes)) {
-			this.pieces.push({ generation, bytes: piece, segmentBytes: bytes.length })
+	public push(generation: number, bytes: Uint8Array<ArrayBuffer>, start: FragmentStart | null): void {
+		for (const [index, piece] of splitForAppend(bytes).entries()) {
+			this.pieces.push({ generation, bytes: piece, segmentBytes: bytes.length, start: index === 0 ? start : null, shrunk: false })
 		}
 
 		this.resume()
@@ -288,7 +306,7 @@ class TrackBuffer {
 
 	// Starts a new generation: queued pieces and a quota hold go, an append in flight is cut short, and
 	// the next append starts with the new generation's init segment.
-	public reset(generation: number, mediaSource: MediaSource | null): void {
+	public reset(generation: number): void {
 		this.generation = generation
 		this.ended = false
 		this.pieces = []
@@ -296,14 +314,16 @@ class TrackBuffer {
 		this.holds.delete("quota")
 
 		// Only an append can be aborted; a remove in progress is left to finish.
-		if (this.appending && this.buffer?.updating === true && mediaSource?.readyState === "open") {
+		if (this.appending && this.buffer?.updating === true && this.mediaSource?.readyState === "open") {
 			this.buffer.abort()
 		}
 	}
 
 	// Replaces the SourceBuffer (a new MediaSource); everything queued belonged to the old one.
-	public attachBuffer(buffer: SourceBuffer | null): void {
+	public attachBuffer(buffer: SourceBuffer | null, mediaSource: MediaSource | null): void {
 		this.buffer = buffer
+		this.mediaSource = mediaSource
+		this.starts = []
 		this.appendedGeneration = -1
 		this.queue = Promise.resolve()
 	}
@@ -312,6 +332,23 @@ class TrackBuffer {
 		this.pieces = []
 		this.holds.clear()
 		this.buffer = null
+		this.mediaSource = null
+	}
+
+	// Forgets the fragments that begin no later than the buffer does: there is nothing in front of them to cut.
+	public pruneStarts(bufferedStart: number): void {
+		const kept = this.starts.findIndex(start => start.key > bufferedStart)
+
+		this.starts.splice(0, kept === -1 ? this.starts.length : kept)
+	}
+
+	// A generation fetches everything from its first fragment on again, so what an earlier one left there goes.
+	private noteStart(start: FragmentStart): void {
+		while ((this.starts.at(-1)?.key ?? Number.NEGATIVE_INFINITY) >= start.key) {
+			this.starts.pop()
+		}
+
+		this.starts.push(start)
 	}
 
 	public remove(start: number, end: number): Promise<void> {
@@ -389,8 +426,9 @@ class TrackBuffer {
 						}
 
 						// A new generation starts with an init segment, while the parser may still be inside the
-						// old generation's last media segment (cut off between two pieces): reset it first.
-						if (current.generation !== this.appendedGeneration) {
+						// old generation's last media segment (cut off between two pieces): reset it first. An ended
+						// MediaSource got every segment whole and refuses the abort; the append opens it again.
+						if (current.generation !== this.appendedGeneration && this.mediaSource?.readyState === "open") {
 							buffer.abort()
 						}
 
@@ -430,6 +468,11 @@ class TrackBuffer {
 					this.appendedBytes += current.bytes.length
 					this.appendedSeconds += Math.max(0, totalSeconds(ranges) - before)
 					this.seen = unionRanges(this.seen, ranges)
+
+					if (current.start !== null) {
+						this.noteStart(current.start)
+					}
+
 					this.hooks.onAppended(this)
 				}
 			}
@@ -687,7 +730,8 @@ class MseRemuxSession implements RemuxSession {
 	private stallTimer: ReturnType<typeof setInterval> | undefined
 	private lastProgressTime = -1
 	private lastProgressAt = 0
-	// When the playhead last moved, seeking or not; a quota hold that outlasts it is a dead end.
+	// When the playhead last moved, or last had a reason of the session's own not to; a quota hold that outlasts it
+	// is a dead end, seeking or not.
 	private lastAdvanceAt = 0
 	private nudges = 0
 	// The latest restart asked for is the user's seek, not one of this controller's own (an eviction refetch).
@@ -976,7 +1020,7 @@ class MseRemuxSession implements RemuxSession {
 		}
 
 		if (event.type === "segment") {
-			track.push(event.generation, event.bytes)
+			track.push(event.generation, event.bytes, event.start)
 		} else if (event.type === "ended") {
 			track.ended = true
 			this.maybeEndOfStream()
@@ -1013,8 +1057,8 @@ class MseRemuxSession implements RemuxSession {
 		this.pendingStart = null
 		this.mediaSource = mediaSource
 		this.objectUrl = url
-		this.video.attachBuffer(null)
-		this.audio.attachBuffer(null)
+		this.video.attachBuffer(null, null)
+		this.audio.attachBuffer(null, null)
 		// Both SourceBuffers exist before the first append: engines refuse a new one once the first has
 		// been initialised. The audio MIME is only known once the worker picked its output.
 		this.video.hold("setup")
@@ -1041,10 +1085,13 @@ class MseRemuxSession implements RemuxSession {
 					throw new Error("no playable video track")
 				}
 
-				this.video.attachBuffer(this.addSourceBuffer(this.video, mediaSource, videoInfo.mime))
+				this.video.attachBuffer(this.addSourceBuffer(this.video, mediaSource, videoInfo.mime), mediaSource)
 			}
 
-			this.audio.attachBuffer(result.audio === null ? null : this.addSourceBuffer(this.audio, mediaSource, result.audio.mime))
+			this.audio.attachBuffer(
+				result.audio === null ? null : this.addSourceBuffer(this.audio, mediaSource, result.audio.mime),
+				mediaSource
+			)
 			this.audioMime = result.audio?.mime ?? null
 
 			// Exactly where asked (a resume position), or the key packet a cues-less file was clamped to. A start before
@@ -1064,8 +1111,10 @@ class MseRemuxSession implements RemuxSession {
 			this.audio.release("setup")
 		}
 
+		// Not awaited: it settles only once playback starts, which takes what this operation's caller still holds back
+		// (audio, while it is being switched) and would keep a seek made meanwhile waiting.
 		if (resumePlaying) {
-			await element.play().catch(() => undefined)
+			element.play().catch(() => undefined)
 		}
 	}
 
@@ -1175,12 +1224,11 @@ class MseRemuxSession implements RemuxSession {
 	// before `time`, buffering up to `ahead` past `playhead`. Null when a newer restart replaced this one.
 	private async startPumps(time: number, playhead: number = time): Promise<RemuxSeekResult | null> {
 		const generation = this.nextGeneration++
-		const mediaSource = this.mediaSource
 
 		this.restarts++
 		this.clearQuotaWaits()
-		this.video.reset(generation, mediaSource)
-		this.audio.reset(generation, mediaSource)
+		this.video.reset(generation)
+		this.audio.reset(generation)
 		this.horizon = Math.max(time, playhead + this.ahead)
 
 		const audio =
@@ -1297,7 +1345,7 @@ class MseRemuxSession implements RemuxSession {
 	private async switchAudio(trackId: number, mode: AudioMode, element: HTMLMediaElement): Promise<void> {
 		const generation = this.nextGeneration++
 
-		this.audio.reset(generation, this.mediaSource)
+		this.audio.reset(generation)
 		this.audio.hold("switch")
 
 		try {
@@ -1452,6 +1500,11 @@ class MseRemuxSession implements RemuxSession {
 			}
 
 			const video = track.kind === "video"
+
+			if (video) {
+				track.pruneStarts(first[0])
+			}
+
 			const limit = video ? this.limits.video : this.limits.audio
 			const bitrate = track.bitrate(video ? this.info.bitrate : this.audioBitrateGuess())
 			const eviction = backBufferEviction({
@@ -1459,7 +1512,8 @@ class MseRemuxSession implements RemuxSession {
 				bufferedStart: first[0],
 				now: at,
 				lastEvictionAt: track.lastEvictionAt,
-				fillShare: estimatedBytes(ranges, bitrate) / limit
+				fillShare: estimatedBytes(ranges, bitrate) / limit,
+				...(video ? { starts: track.starts } : {})
 			})
 
 			if (eviction !== null) {
@@ -1502,7 +1556,8 @@ class MseRemuxSession implements RemuxSession {
 			attempt,
 			currentTime: element.currentTime,
 			ranges: track.ranges,
-			scale: this.aheadScale
+			scale: this.aheadScale,
+			...(track.kind === "video" ? { starts: track.starts } : {})
 		})
 
 		if (action.type === "fatal") {
@@ -1517,13 +1572,16 @@ class MseRemuxSession implements RemuxSession {
 			return true
 		}
 
-		this.aheadScale = action.scale
+		if (!piece.shrunk) {
+			piece.shrunk = true
+			this.aheadScale = action.scale
+		}
+
 		this.clearQuotaWait(track)
 		track.hold("quota")
 
-		// Retried once the playhead has moved on enough to free some of what is buffered; a restart
-		// (seek) clears the hold instead.
-		const resumeAt = element.currentTime + 2
+		// Retried once the playhead has moved on; a restart (seek) clears the hold instead.
+		const resumeAt = element.currentTime + quotaRetryAfter(track.ranges, element.currentTime)
 		const resume = () => {
 			if (element.currentTime < resumeAt) {
 				return
@@ -1555,6 +1613,17 @@ class MseRemuxSession implements RemuxSession {
 		}
 	}
 
+	// Whether the playhead is not meant to move: paused, or waiting for an operation of the session's own or for a
+	// track that has room.
+	private holdsPlayhead(element: HTMLMediaElement): boolean {
+		return (
+			element.paused ||
+			this.pendingStart !== null ||
+			this.ops.busy ||
+			this.tracks().some(track => !this.quotaWaits.has(track) && track.awaitedAt(element.currentTime))
+		)
+	}
+
 	private watchStall(): void {
 		const element = this.element
 
@@ -1571,6 +1640,10 @@ class MseRemuxSession implements RemuxSession {
 			this.nudges = 0
 
 			return
+		}
+
+		if (this.holdsPlayhead(element)) {
+			this.lastAdvanceAt = now
 		}
 
 		// Held for room the playhead never frees, seeking or not.
