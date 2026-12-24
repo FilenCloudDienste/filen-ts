@@ -100,8 +100,9 @@ function n4384Tables(pdf: string): Record<(typeof N4384_SETS)[number], number[]>
 }
 
 // Adobe maps a few codes twice (Delta as U+0394 and U+2206, mu as U+00B5 and U+03BC ...): the Greek
-// letter wins, else the first line. Private-use targets have no character, except the serif and sans
-// designs of the registered, copyright and trademark signs, which Unicode encodes once.
+// letter wins, else the first line. Private-use targets stay 0 (src/core/fonts/symbols.ts fills in the bracket,
+// brace and integral pieces), except the serif and sans designs of the registered, copyright and trademark
+// signs, which Unicode encodes once.
 const ADOBE_DESIGNS: Readonly<Record<string, number>> = {
 	registerserif: 0xae,
 	registersans: 0xae,

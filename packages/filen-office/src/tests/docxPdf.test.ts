@@ -419,6 +419,17 @@ describe("DOCX to PDF", () => {
 		for (const char of ["▪", "⮚", "✓", "❖", "❑", "☐", "☒"]) expect(text).toContain(char)
 	})
 
+	it("draws the bracket, brace and integral pieces of the Symbol font", async () => {
+		const sym = (char: string) => `<w:r><w:sym w:font="Symbol" w:char="${char}"/></w:r>`
+		const docx = buildDocx({ body: `<w:p>${["F0E6", "F0E7", "F0E8", "F0ED", "F0F4", "F0BE"].map(sym).join("")}</w:p>` })
+		const { bytes, report } = await pdfOf(await snapshotOf(docx))
+		const text = await pageText(await openPdf(bytes), 1)
+
+		expect(report.missing.size).toBe(0)
+
+		for (const char of ["\u239B", "\u239C", "\u239D", "\u23A8", "\u23AE", "\u23AF"]) expect(text).toContain(char)
+	})
+
 	it("finds the bookmarks of a model whose editing layout dropped parts", async () => {
 		const { model } = (await layOut(structuredDocx(), { view: RevisionView.Final })).loaded
 		const sparse = { ...model, parts: [undefined, ...model.parts] } as unknown as typeof model

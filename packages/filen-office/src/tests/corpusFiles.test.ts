@@ -2,7 +2,15 @@ import { createHash } from "node:crypto"
 import { existsSync, readFileSync, readdirSync } from "node:fs"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
-import { CONTAINERS, FAMILIES, familyOf, unavailableAllowed, type CorpusFamily, type CorpusManifest } from "../scripts/corpusManifest"
+import {
+	CONTAINERS,
+	FAMILIES,
+	familyOf,
+	readme,
+	unavailableAllowed,
+	type CorpusFamily,
+	type CorpusManifest
+} from "../scripts/corpusManifest"
 import { CORPUS_DIR } from "./corpusDir"
 
 // Every corpus family, with an engine or not: the fetched files are the bytes the manifest pins and the container
@@ -53,6 +61,13 @@ describe("corpus manifest", () => {
 
 		expect(problems).toEqual([])
 		expect(catalogue.files.length).toBe(manifest.files.length)
+	})
+
+	it("commits the README its generator writes, naming no publisher for another's files", () => {
+		const text = readme(manifest)
+
+		expect(readFileSync(join(COMMITTED, "README.md"), "utf8")).toBe(text)
+		expect(text.split("\n").find(line => line.startsWith("| eia |"))).not.toContain("GOV.UK")
 	})
 
 	// A package without docProps/app.xml says nothing of its producer; LibreOffice fixtures are not Google exports.

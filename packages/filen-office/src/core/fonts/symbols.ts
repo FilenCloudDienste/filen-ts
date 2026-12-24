@@ -2,8 +2,44 @@ import { SYMBOL_TABLES } from "./symbols.generated"
 
 export type SymbolTable = readonly number[]
 
+// The pieces tall brackets, braces and integrals are built from, which Adobe's Symbol mapping leaves in the
+// private use area: factual mappings from Apple's Mac OS Symbol table, version c02 (© Apple Computer, Inc.;
+// THIRD_PARTY_NOTICES.md).
+const SYMBOL_PIECES: readonly (readonly [number, number])[] = [
+	[0xbd, 0x23d0],
+	[0xbe, 0x23af],
+	[0xe6, 0x239b],
+	[0xe7, 0x239c],
+	[0xe8, 0x239d],
+	[0xe9, 0x23a1],
+	[0xea, 0x23a2],
+	[0xeb, 0x23a3],
+	[0xec, 0x23a7],
+	[0xed, 0x23a8],
+	[0xee, 0x23a9],
+	[0xef, 0x23aa],
+	[0xf4, 0x23ae],
+	[0xf6, 0x239e],
+	[0xf7, 0x239f],
+	[0xf8, 0x23a0],
+	[0xf9, 0x23a4],
+	[0xfa, 0x23a5],
+	[0xfb, 0x23a6],
+	[0xfc, 0x23ab],
+	[0xfd, 0x23ac],
+	[0xfe, 0x23ad]
+]
+
+function withPieces(base: SymbolTable): SymbolTable {
+	const table = base.slice()
+
+	for (const [code, unicode] of SYMBOL_PIECES) if (table[code - 0x20] === 0) table[code - 0x20] = unicode
+
+	return table
+}
+
 const TABLES: ReadonlyMap<string, SymbolTable> = new Map<string, SymbolTable>([
-	["symbol", SYMBOL_TABLES.symbol],
+	["symbol", withPieces(SYMBOL_TABLES.symbol)],
 	["wingdings", SYMBOL_TABLES.wingdings],
 	["wingdings 2", SYMBOL_TABLES.wingdings2],
 	["wingdings 3", SYMBOL_TABLES.wingdings3],

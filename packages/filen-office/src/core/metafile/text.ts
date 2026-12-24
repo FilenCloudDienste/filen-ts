@@ -26,48 +26,9 @@ export interface MetafileFont {
 	readonly descent: number
 }
 
-// Symbol with the pieces equation editors build tall brackets, braces and integrals from (Adobe's table
-// leaves them in the private use area): factual mappings from Apple's Mac OS Symbol table, version c02
-// (© Apple Computer, Inc.; THIRD_PARTY_NOTICES.md).
-const SYMBOL_WITH_PIECES: SymbolTable | undefined = (() => {
-	const base = symbolTable("symbol")
-
-	if (base === undefined) return undefined
-
-	const table = base.slice()
-	const pieces: readonly (readonly [number, number])[] = [
-		[0xbd, 0x23d0],
-		[0xbe, 0x23af],
-		[0xe6, 0x239b],
-		[0xe7, 0x239c],
-		[0xe8, 0x239d],
-		[0xe9, 0x23a1],
-		[0xea, 0x23a2],
-		[0xeb, 0x23a3],
-		[0xec, 0x23a7],
-		[0xed, 0x23a8],
-		[0xee, 0x23a9],
-		[0xef, 0x23aa],
-		[0xf4, 0x23ae],
-		[0xf6, 0x239e],
-		[0xf7, 0x239f],
-		[0xf8, 0x23a0],
-		[0xf9, 0x23a4],
-		[0xfa, 0x23a5],
-		[0xfb, 0x23a6],
-		[0xfc, 0x23ab],
-		[0xfd, 0x23ac],
-		[0xfe, 0x23ad]
-	]
-
-	for (const [code, unicode] of pieces) if ((table[code - 0x20] ?? 0) === 0) table[code - 0x20] = unicode
-
-	return table
-})()
-
-// Advance widths (em fractions) of those pieces in Symbol, from Adobe's Symbol font metrics (the Core 14
-// AFM files): a piece drawn without advances is centred in its Symbol cell, so the wider pieces of a
-// substitute face do not run into the characters they enclose.
+// Advance widths (em fractions) of the bracket, brace and integral pieces in Symbol, from Adobe's Symbol font
+// metrics (the Core 14 AFM files): a piece drawn without advances is centred in its Symbol cell, so the wider
+// pieces of a substitute face do not run into the characters they enclose.
 export function pieceAdvance(code: number): number {
 	if ((code >= 0x239b && code <= 0x23a6) || code === 0x23a2) return 0.384
 	if (code >= 0x23a7 && code <= 0x23ad) return 0.494
@@ -81,11 +42,7 @@ export function pieceAdvance(code: number): number {
 // The symbol table for a face: the shared symbol fonts, MT Extra, or undefined (a symbol-charset face the
 // tables do not know keeps its codes).
 export function faceSymbols(face: string): SymbolTable | undefined {
-	const name = face.trim().toLowerCase()
-
-	if (name === "symbol") return SYMBOL_WITH_PIECES
-
-	return symbolTable(face) ?? (name === "mt extra" ? MT_EXTRA : undefined)
+	return symbolTable(face) ?? (face.trim().toLowerCase() === "mt extra" ? MT_EXTRA : undefined)
 }
 
 function fraction(units: number, unitsPerEm: number, fallback: number): number {

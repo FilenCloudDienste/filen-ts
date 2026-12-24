@@ -156,7 +156,7 @@ function rows(head: Record<string, unknown>, key: string, entries: readonly unkn
 	return `{\n${lines.join("\n")}\n\t${JSON.stringify(key)}: [\n${entries.map(entry => `\t\t${JSON.stringify(entry)}`).join(",\n")}\n\t]\n}\n`
 }
 
-function readme(manifest: CorpusManifest): string {
+export function readme(manifest: CorpusManifest): string {
 	const bySource = new Map<string, number>()
 	const byFamily = new Map<string, { files: number; bytes: number; formats: Map<string, number> }>()
 
@@ -178,7 +178,7 @@ function readme(manifest: CorpusManifest): string {
 	const pinned = (source: CorpusSource): string =>
 		source.repo !== undefined && source.commit !== undefined
 			? `[${source.repo}@${source.commit.slice(0, 10)}](https://github.com/${source.repo}/tree/${source.commit})`
-			: "GOV.UK publication attachments (URL per file)"
+			: "URL per file"
 
 	return [
 		"# Office test corpus",
@@ -187,7 +187,7 @@ function readme(manifest: CorpusManifest): string {
 		"",
 		"GOV.UK and EIA replace a publication's attachments in place, so their files come from the `office-corpus-mirror` release of this repository first, each asset named by its SHA-256 (`pnpm run corpus:mirror` uploads what it lacks), and from the source only if the mirror lacks them.",
 		"",
-		"- `manifest.json`: per file the path, size, SHA-256, source, licence and download URL (raw files at pinned commits, GOV.UK asset URLs).",
+		"- `manifest.json`: per file the path, size, SHA-256, source, licence and download URL (raw files at pinned commits, GOV.UK and EIA download URLs).",
 		"- `catalogue.json`: per file the producer and version, application metadata and feature counts (zero and empty values omitted), to pick files by feature. Counts are cheap heuristics over the raw parts and records, not engine output; `container` appears only where a file is not the container its extension implies (an encrypted OOXML package, an RTF or HTML file named `.doc`, a pre-OLE Excel or Word stream).",
 		"- `pnpm run corpus:fetch --family pptx,ppt` fetches only some families.",
 		"",

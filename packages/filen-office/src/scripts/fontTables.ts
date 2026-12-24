@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto"
 import { readFileSync, writeFileSync } from "node:fs"
 import { fileURLToPath } from "node:url"
+import { parseArgs } from "node:util"
 import { gunzipSync } from "node:zlib"
 import { formatGenerated } from "./formatGenerated"
 import type { BundledFace, LineMetricsEntry, OriginalMetrics } from "../core/fonts/bundled"
@@ -14,7 +15,9 @@ import { sfntFromWoff2 } from "./woff2Tables"
 // from the metric sources the manifest names (downloaded and checked here, never shipped) and the numbers it
 // records from an original's own tables.
 //
-//   pnpm run generate:fonts [--metric-source <downloaded archive>]
+//   pnpm run generate:fonts [--metric-source <downloaded archive>]...
+//
+// A given archive is matched to its source by SHA-256; only sources without one are downloaded.
 
 export const ASSETS = fileURLToPath(new URL("../../assets/fonts/", import.meta.url))
 export const OUTPUT = fileURLToPath(new URL("../core/fonts/tables.generated.ts", import.meta.url))
@@ -302,17 +305,33 @@ export const CLONE_METRICS: ReadonlyMap<BundledFamily, OriginalMetrics> = new Ma
 	return formatGenerated(OUTPUT, source)
 }
 
-async function main(): Promise<void> {
-	const manifest = readManifest()
+// The local archives (by path) keyed by the URL of the source whose SHA-256 each has.
+export function localMetricArchives(
+	sources: readonly Pick<MetricSource, "url" | "sha256">[],
+	local: ReadonlyMap<string, Uint8Array>
+): Map<string, Uint8Array> {
 	const archives = new Map<string, Uint8Array>()
-	const local = process.argv.indexOf("--metric-source")
+
+	for (const [path, bytes] of local) {
+		const hash = sha256(bytes)
+		const source = sources.find(candidate => candidate.sha256 === hash)
+
+		if (source === undefined) throw new Error(`${path} matches no metric source of the manifest`)
+
+		archives.set(source.url, bytes)
+	}
+
+	return archives
+}
+
+async function main(): Promise<void> {
+	const { values } = parseArgs({ options: { "metric-source": { type: "string", multiple: true, default: [] } } })
+	const manifest = readManifest()
+	const local = new Map(values["metric-source"].map(path => [path, new Uint8Array(readFileSync(path))] as const))
+	const archives = localMetricArchives(manifest.metricSources, local)
 
 	for (const source of manifest.metricSources) {
-		if (local >= 0 && process.argv[local + 1] !== undefined) {
-			archives.set(source.url, new Uint8Array(readFileSync(process.argv[local + 1] ?? "")))
-
-			continue
-		}
+		if (archives.has(source.url)) continue
 
 		const response = await fetch(source.url)
 
