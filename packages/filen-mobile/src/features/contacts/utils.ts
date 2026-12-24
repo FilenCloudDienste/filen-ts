@@ -1,4 +1,4 @@
-import { fastLocaleCompare, contactDisplayName } from "@filen/shared"
+import { fastLocaleCompare, contactDisplayName, matchesNameSearch, nameSearchKey } from "@filen/shared"
 import { type ContactListItem, type ContactListItemWithHeader } from "@/features/contacts/store/useContacts.store"
 import { type SelectOptions } from "@/features/contacts/contactsSelect"
 import type { Contact, BlockedContact, ContactRequestIn, ContactRequestOut } from "@filen/sdk-rs"
@@ -112,9 +112,9 @@ export function filterContactSections({
 	items: ContactListItemWithHeader[]
 	searchQuery: string
 }): ContactListItemWithHeader[] {
-	const searchQueryNormalized = searchQuery.trim().toLowerCase()
+	const searchKey = nameSearchKey(searchQuery)
 
-	if (searchQueryNormalized.length === 0) {
+	if (searchKey.length === 0) {
 		return items
 	}
 
@@ -123,9 +123,6 @@ export function filterContactSections({
 			return false
 		}
 
-		const email = item.data.email.toLowerCase().trim()
-		const displayName = contactDisplayName(item.data).toLowerCase().trim()
-
-		return email.includes(searchQueryNormalized) || displayName.includes(searchQueryNormalized)
+		return matchesNameSearch(item.data.email, searchKey) || matchesNameSearch(contactDisplayName(item.data), searchKey)
 	})
 }

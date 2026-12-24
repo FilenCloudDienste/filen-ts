@@ -160,6 +160,16 @@ describe("filterNoteListItemsBySearchQuery", () => {
 		expect(result.map(item => (item.type === "note" ? item.uuid : item.id))).toEqual(["n2"])
 	})
 
+	it.each([
+		["composed", "NFC"],
+		["decomposed", "NFD"]
+	])("finds a title in either Unicode form with a %s query", (_, form) => {
+		const composed = makeListNote("nfc", "Crème brûlée".normalize("NFC"))
+		const decomposed = makeListNote("nfd", "Crème brûlée".normalize("NFD"))
+
+		expect(filterNoteListItemsBySearchQuery([...list, composed, decomposed], "brûlée".normalize(form))).toEqual([composed, decomposed])
+	})
+
 	it("returns an empty array when nothing matches", () => {
 		expect(filterNoteListItemsBySearchQuery(list, "zzz")).toEqual([])
 	})
@@ -189,6 +199,16 @@ describe("filterNoteTagsBySearchQuery", () => {
 		const result = filterNoteTagsBySearchQuery(tags, "WORK")
 
 		expect(result).toEqual([work])
+	})
+
+	it.each([
+		["composed", "NFC"],
+		["decomposed", "NFD"]
+	])("finds a tag in either Unicode form with a %s query", (_, form) => {
+		const composed = makeNamedTag("nfc", "Büro".normalize("NFC"))
+		const decomposed = makeNamedTag("nfd", "Büro".normalize("NFD"))
+
+		expect(filterNoteTagsBySearchQuery([...tags, composed, decomposed], "büro".normalize(form))).toEqual([composed, decomposed])
 	})
 
 	it("returns an empty array when nothing matches", () => {

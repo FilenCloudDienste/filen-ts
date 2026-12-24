@@ -13,7 +13,7 @@ import audio from "@/features/audio/audio"
 import { runWithLoading } from "@/components/ui/fullScreenLoadingModal"
 import ReorderableList from "react-native-reorderable-list"
 import usePlaylistTracksStore from "@/features/audio/store/usePlaylistTracks.store"
-import { pruneSelection } from "@filen/shared"
+import { pruneSelection, nameSearchKey } from "@filen/shared"
 import { useShallow } from "zustand/shallow"
 import { useTranslation } from "react-i18next"
 import Track from "@/features/audio/components/track"
@@ -108,9 +108,9 @@ export function Playlist() {
 			return playlist.files
 		}
 
-		const normalized = searchQuery.trim().toLowerCase()
+		const searchKey = nameSearchKey(searchQuery)
 
-		return playlist.files.filter(track => trackMatchesSearch(track.item, normalized, cachedAudioMetadataQueryGet))
+		return playlist.files.filter(track => trackMatchesSearch(track.item, searchKey, cachedAudioMetadataQueryGet))
 	})()
 
 	const baseRightMenuButtons = tracksInSelectionMode ? buildSelectionMenuButtons({ t, playlist, selectedTracks, visibleTracks }) : []

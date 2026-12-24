@@ -18,6 +18,7 @@ vi.mock("@/lib/decryption", () => ({
 // Real module under test
 // ---------------------------------------------------------------------------
 
+import { nameSearchKey } from "@filen/shared"
 import { resolveAudioTrackLabels, trackMatchesSearch, type AudioTrackLabels } from "@/features/audio/utils"
 import type { QueueItem } from "@/features/audio/audio"
 
@@ -190,6 +191,20 @@ describe("trackMatchesSearch", () => {
 	it.each([undefined, null, { title: null, artist: null }, {}])("goes by the name alone without tags (%s)", missing => {
 		expect(trackMatchesSearch(item, "yesterday", () => missing)).toBe(false)
 		expect(trackMatchesSearch(item, "track", () => missing)).toBe(true)
+	})
+
+	it.each([
+		["NFC", "NFD"],
+		["NFD", "NFC"]
+	])("matches a %s name and %s tags in either Unicode form", (nameForm, tagForm) => {
+		mockDriveItemDisplayName.mockReturnValue("Déjà vu.mp3".normalize(nameForm))
+
+		const accented = { title: "Señorita".normalize(tagForm), artist: "Beyoncé".normalize(tagForm) }
+
+		for (const query of ["déjà", "señorita", "beyoncé"]) {
+			expect(trackMatchesSearch(item, nameSearchKey(query.normalize("NFC")), () => accented)).toBe(true)
+			expect(trackMatchesSearch(item, nameSearchKey(query.normalize("NFD")), () => accented)).toBe(true)
+		}
 	})
 
 	it("reads the tags only when the name doesn't match", () => {

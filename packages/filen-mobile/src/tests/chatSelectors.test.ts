@@ -443,6 +443,19 @@ describe("filterChatsBySearchQuery", () => {
 		expect(filterChatsBySearchQuery(all, query, ME, "Just you").map(c => c.uuid)).toEqual(uuids)
 	})
 
+	it.each([
+		["NFC", "NFD"],
+		["NFD", "NFC"]
+	])("finds a %s name, message or nickname with a %s query", (textForm, queryForm) => {
+		const accented = [
+			chat({ uuid: "name", name: "Café".normalize(textForm) }),
+			chat({ uuid: "text", name: "x", lastMessage: text("At the café".normalize(textForm)) }),
+			chat({ uuid: "person", name: "x", participants: [person(SOMEONE_ELSE, "d@x.io", "Café Owner".normalize(textForm))] })
+		]
+
+		expect(filterChatsBySearchQuery([...all, ...accented], "café".normalize(queryForm), ME, "Just you")).toEqual(accented)
+	})
+
 	it("keeps every chat without a query", () => {
 		expect(filterChatsBySearchQuery(all, "", ME, "Just you")).toEqual(all)
 	})

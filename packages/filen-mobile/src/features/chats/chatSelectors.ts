@@ -8,7 +8,9 @@ import {
 	chatLastFocus,
 	contactDisplayName,
 	isListedChat,
-	isOneOnOneWithBlocked
+	isOneOnOneWithBlocked,
+	matchesNameSearch,
+	nameSearchKey
 } from "@filen/shared"
 import type { ChatMessageWithInflightId } from "@/features/chats/store/useChats.store"
 import { isOptimisticCopy } from "@/features/chats/chatsWrap"
@@ -151,23 +153,25 @@ export function filterChatsBySearchQuery(
 	selfUserId: bigint | undefined,
 	soloFallback: string
 ): Chat[] {
-	const query = searchQuery.toLowerCase().trim()
+	const key = nameSearchKey(searchQuery)
 
-	if (query.length === 0) {
+	if (key.length === 0) {
 		return chats
 	}
 
 	return chats.filter(chat => {
-		if (selfUserId !== undefined && chatDisplayName(chat, selfUserId, soloFallback).toLowerCase().includes(query)) {
+		if (selfUserId !== undefined && matchesNameSearch(chatDisplayName(chat, selfUserId, soloFallback), key)) {
 			return true
 		}
 
-		if (chat.lastMessage?.inner.message?.toLowerCase().includes(query)) {
+		const lastMessage = chat.lastMessage?.inner.message
+
+		if (lastMessage && matchesNameSearch(lastMessage, key)) {
 			return true
 		}
 
 		return chat.participants.some(
-			participant => participant.email.toLowerCase().includes(query) || contactDisplayName(participant).toLowerCase().includes(query)
+			participant => matchesNameSearch(participant.email, key) || matchesNameSearch(contactDisplayName(participant), key)
 		)
 	})
 }

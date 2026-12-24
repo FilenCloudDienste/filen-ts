@@ -9,7 +9,7 @@ import Button from "@/components/ui/button"
 import useClearSelectionOnFocusChange from "@/hooks/useClearSelectionOnFocusChange"
 import { router } from "@/lib/router"
 import usePlaylistsQuery from "@/features/audio/queries/usePlaylists.query"
-import { run, pruneSelection, createPlaylist, comparePlaylists } from "@filen/shared"
+import { run, pruneSelection, createPlaylist, comparePlaylists, matchesNameSearch, nameSearchKey } from "@filen/shared"
 import alerts from "@/lib/alerts"
 import audio, { type PlaylistWithItems } from "@/features/audio/audio"
 import { inputPrompt } from "@/lib/promptFlow"
@@ -77,9 +77,9 @@ export function Playlists() {
 			return allPlaylists
 		}
 
-		const normalized = searchQuery.trim().toLowerCase()
+		const searchKey = nameSearchKey(searchQuery)
 
-		return allPlaylists.filter(playlist => playlist.name.toLowerCase().includes(normalized))
+		return allPlaylists.filter(playlist => matchesNameSearch(playlist.name, searchKey))
 	})()
 
 	// Same indexed lookup as playlistMenuButtons — identical semantics, no nested scan.

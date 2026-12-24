@@ -2,6 +2,7 @@ import { type QueueItem } from "@/features/audio/audio"
 import { driveItemDisplayName } from "@/lib/decryption"
 import type { Events } from "@/lib/events"
 import type { DriveItemFileExtracted } from "@/types"
+import { matchesNameSearch } from "@filen/shared"
 
 export type AudioTrackLabels = {
 	titleLabel: string
@@ -61,14 +62,14 @@ export function resolveAudioTrackLabels(
 
 /**
  * Whether a playlist row matches a search: its file name, or the title or artist its tags show instead.
- * `query` is trimmed and lowercase. `tagsOf` is asked only when the name doesn't match.
+ * `searchKey` comes from `nameSearchKey`. `tagsOf` is asked only when the name doesn't match.
  */
 export function trackMatchesSearch(
 	item: DriveItemFileExtracted,
-	query: string,
+	searchKey: string,
 	tagsOf: (uuid: string) => { title?: string | null; artist?: string | null } | null | undefined
 ): boolean {
-	if (driveItemDisplayName(item).toLowerCase().includes(query)) {
+	if (matchesNameSearch(driveItemDisplayName(item), searchKey)) {
 		return true
 	}
 
@@ -78,7 +79,7 @@ export function trackMatchesSearch(
 
 	const tags = tagsOf(item.data.uuid)
 
-	return [tags?.title, tags?.artist].some(tag => tag?.toLowerCase().includes(query) ?? false)
+	return [tags?.title, tags?.artist].some(tag => (tag ? matchesNameSearch(tag, searchKey) : false))
 }
 
 export type PassedOverTracks = Events["audioTracksPassedOver"]

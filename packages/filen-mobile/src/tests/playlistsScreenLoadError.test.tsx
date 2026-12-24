@@ -145,4 +145,30 @@ describe("Playlists screen when loading succeeded", () => {
 
 		expect(container.textContent).toContain("no_results")
 	})
+	it.each([
+		["composed", "NFC"],
+		["decomposed", "NFD"]
+	])("finds a playlist name in either Unicode form with a %s query", (_, form) => {
+		mocks.query.status = "success"
+		mocks.query.data = [
+			PLAYLIST,
+			{ ...PLAYLIST, uuid: "nfc", name: "Été 1".normalize("NFC") },
+			{ ...PLAYLIST, uuid: "nfd", name: "Été 2".normalize("NFD") }
+		]
+
+		const { container } = render(<Playlists />)
+		const input = container.querySelector("input")
+
+		if (!input) {
+			throw new Error("no search input")
+		}
+
+		fireEvent.change(input, { target: { value: "été".normalize(form) } })
+
+		const shown = container.textContent?.normalize("NFC")
+
+		expect(shown).toContain("Été 1".normalize("NFC"))
+		expect(shown).toContain("Été 2".normalize("NFC"))
+		expect(shown).not.toContain(PLAYLIST.name)
+	})
 })

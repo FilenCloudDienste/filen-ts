@@ -19,7 +19,9 @@ const mocks = vi.hoisted(() => ({
 		isCacheSearch: false
 	},
 	focused: true,
-	list: null as { keys: string[]; loading: boolean } | null
+	list: null as { keys: string[]; loading: boolean } | null,
+	canCreate: false,
+	empty: null as { title: string; description?: string; action?: unknown } | null
 }))
 
 vi.mock("@filen/sdk-rs", () => ({}))
@@ -47,8 +49,8 @@ vi.mock("@/features/drive/driveViewModePreference", () => ({ useDriveViewMode: (
 vi.mock("@/features/drive/driveHiddenItems", () => ({ useHideHiddenItems: () => [false], useShowDotFilen: () => [true] }))
 vi.mock("@/features/drive/dotFilenGuard", () => ({ rootDotFilenFilter: () => undefined, rootDotFilenLeads: () => undefined }))
 vi.mock("@/features/drive/driveSelectors", () => ({ isPlainDrivePath: () => false, hiddenFilterAppliesTo: () => false }))
-vi.mock("@/features/drive/utils", () => ({
-	getDriveEmptyState: () => ({}),
+vi.mock("@/features/drive/utils", async importOriginal => ({
+	getDriveEmptyState: (await importOriginal<typeof import("@/features/drive/utils")>()).getDriveEmptyState,
 	resolveDriveSearchScopeName: () => null,
 	filterDriveItemsBySearchQuery: (items: { data: { uuid: string } }[], query: string) =>
 		query.trim() === "" ? items : items.filter(item => item.data.uuid.includes(query.trim()))
@@ -57,24 +59,45 @@ vi.mock("@/features/drive/components/header", () => ({ default: () => null }))
 vi.mock("@/features/drive/components/item", () => ({ default: () => null }))
 vi.mock("@/features/drive/components/item/gridItem", () => ({ default: () => null }))
 vi.mock("@/features/drive/components/listFooter", () => ({ default: () => null }))
-vi.mock("@/features/drive/components/driveCreateMenu", () => ({}))
+vi.mock("@/features/drive/components/driveCreateMenu", () => ({
+	getDriveParent: () => null,
+	canShowDriveCreateMenu: () => mocks.canCreate
+}))
 vi.mock("@/features/drive/store/useDriveClipboard.store", () => ({ default: () => null }))
 vi.mock("@/features/offline/offlineSync", () => ({ default: {} }))
 vi.mock("@/features/offline/components/syncErrorsHeaderRow", () => ({ default: () => null }))
 vi.mock("@/components/lazyWrapper", () => ({ LazyWrapper: ({ children }: { children?: ReactNode }) => children }))
 vi.mock("@/components/ui/safeAreaView", () => ({ default: ({ children }: { children?: ReactNode }) => children }))
 vi.mock("@/components/ui/view", () => ({ default: ({ children }: { children?: ReactNode }) => children }))
-vi.mock("@/components/ui/listEmpty", () => ({ default: () => null, NoResultsEmpty: () => null, LoadErrorEmpty: () => null }))
+vi.mock("@/components/ui/listEmpty", () => ({
+	default: (props: NonNullable<typeof mocks.empty>) => {
+		mocks.empty = props
+
+		return null
+	},
+	NoResultsEmpty: () => null,
+	LoadErrorEmpty: () => null
+}))
 vi.mock("@/components/ui/button", () => ({ default: () => null }))
 vi.mock("@/components/ui/menu", () => ({ default: () => null }))
 vi.mock("@/components/ui/pressables", () => ({ PressableScale: () => null }))
 vi.mock("@/components/ui/text", () => ({ default: () => null }))
 vi.mock("@expo/vector-icons/Ionicons", () => ({ default: () => null }))
 vi.mock("@/components/ui/virtualList", () => ({
-	default: ({ data, keyExtractor, loading }: { data: DriveItem[]; keyExtractor: (item: DriveItem) => string; loading: boolean }) => {
+	default: ({
+		data,
+		keyExtractor,
+		loading,
+		emptyComponent
+	}: {
+		data: DriveItem[]
+		keyExtractor: (item: DriveItem) => string
+		loading: boolean
+		emptyComponent: () => ReactNode
+	}) => {
 		mocks.list = { keys: data.map(keyExtractor), loading }
 
-		return null
+		return data.length === 0 && !loading ? emptyComponent() : null
 	}
 }))
 
@@ -115,6 +138,8 @@ beforeEach(() => {
 	mocks.listing = { ...mocks.listing, data: [], status: "success" }
 	mocks.search = search
 	mocks.focused = true
+	mocks.canCreate = false
+	mocks.empty = null
 	useDriveStore.getState().clearSelectedItems()
 })
 
@@ -172,5 +197,33 @@ describe("the spinner over the rows", () => {
 		render(<Drive />)
 
 		expect(mocks.list).toEqual({ keys: ["alpha"], loading: false })
+	})
+})
+
+describe("an empty directory", () => {
+	it.each([
+		["linked", null],
+		["sharedIn", "dir"],
+		["offline", "dir"]
+	])("gets no upload hint where nothing can be created (%s/%s)", (type, uuid) => {
+		mocks.drivePath = { type, uuid }
+		show([])
+
+		expect(mocks.empty).toMatchObject({ title: "folder_is_empty", description: undefined, action: undefined })
+	})
+
+	it("keeps the upload hint next to the Add button", () => {
+		mocks.drivePath = { type: "drive", uuid: "dir" }
+		mocks.canCreate = true
+		show([])
+
+		expect(mocks.empty).toMatchObject({ title: "folder_is_empty", description: "folder_is_empty_description" })
+		expect(mocks.empty?.action).toBeDefined()
+	})
+
+	it("keeps a variant root's own description without an Add button", () => {
+		show([])
+
+		expect(mocks.empty).toMatchObject({ title: "trash_is_empty", description: "trash_is_empty_description", action: undefined })
 	})
 })

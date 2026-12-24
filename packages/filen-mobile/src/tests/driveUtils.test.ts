@@ -816,6 +816,16 @@ describe("filterDriveItemsBySearchQuery", () => {
 		expect(filterDriveItemsBySearchQuery([report, broken], "xyz")).toEqual([broken])
 	})
 
+	it.each([
+		["composed", "NFC"],
+		["decomposed", "NFD"]
+	])("finds a name in either Unicode form with a %s query", (_, form) => {
+		const composed = namedItem("nfc", "Résumé.pdf".normalize("NFC"))
+		const decomposed = namedItem("nfd", "Résumé.pdf".normalize("NFD"))
+
+		expect(filterDriveItemsBySearchQuery([composed, report, decomposed], "résumé".normalize(form))).toEqual([composed, decomposed])
+	})
+
 	it("the filtered subset is what select-all would receive — never the full list when a search is active", () => {
 		// Models the header fix: selectAllItems(listItems) must equal the visible
 		// rows, not every item in the directory.

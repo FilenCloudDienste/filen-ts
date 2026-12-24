@@ -161,6 +161,21 @@ describe("canShowDriveCreateMenu", () => {
 		).toBe(true)
 	})
 
+	it.each<[string, Partial<DrivePath>]>([
+		["a linked directory", { type: "linked" }],
+		["a directory shared with the user", { type: "sharedIn" }],
+		["an offline directory", { type: "offline" }],
+		["a picker", { type: "drive", selectOptions: {} as DrivePath["selectOptions"] }]
+	])("hides the create menu in %s, even with a resolved parent", (_, context) => {
+		expect(
+			canShowDriveCreateMenu({
+				drivePath: { uuid: DIR_UUID, ...context } as DrivePath,
+				parent: { tag: "Dir" } as unknown as AnyNormalDir,
+				selectionMode: false
+			})
+		).toBe(false)
+	})
+
 	it("hides the create menu while items are selected", () => {
 		cache.rootUuid = ROOT_UUID
 

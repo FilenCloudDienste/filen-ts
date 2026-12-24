@@ -542,14 +542,17 @@ const Drive = () => {
 
 								const emptyState = getDriveEmptyState(drivePath.type, drivePath.uuid)
 								const parent = getDriveParent(drivePath)
+								const canCreate = canShowDriveCreateMenu({ drivePath, parent, selectionMode: false })
+								// The directory description suggests uploading or creating, so it needs the Add button.
+								const showDescription = canCreate || emptyState.titleKey !== "folder_is_empty"
 
 								return (
 									<ListEmpty
 										icon={emptyState.icon}
 										title={t(emptyState.titleKey)}
-										description={t(emptyState.descriptionKey)}
+										description={showDescription ? t(emptyState.descriptionKey) : undefined}
 										action={
-											canShowDriveCreateMenu({ drivePath, parent, selectionMode: false }) ? (
+											canCreate ? (
 												<EmptyAddMenu
 													parent={parent}
 													drivePath={drivePath}

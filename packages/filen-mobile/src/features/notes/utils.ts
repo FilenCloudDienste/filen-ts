@@ -2,7 +2,7 @@ import { NoteType, type Note as SdkNote, type NoteTag as SdkNoteTag } from "@fil
 import { type Note, type NoteTag } from "@/types"
 import { noteDisplayTitle, tagDisplayName } from "@/lib/decryption"
 import { type ListItem as NoteListItem } from "@/features/notes/components/note"
-import { type BlockedUsers } from "@filen/shared"
+import { type BlockedUsers, matchesNameSearch, nameSearchKey } from "@filen/shared"
 
 // Narrows a (grouped) note list to the subset matching the active search query.
 // An empty/whitespace query returns the list unchanged. Section headers are dropped
@@ -13,9 +13,9 @@ import { type BlockedUsers } from "@filen/shared"
 // both the list body and the header can derive the SAME visible set from one source
 // — otherwise select-all / deselect-all would operate on search-hidden notes.
 export function filterNoteListItemsBySearchQuery(notes: NoteListItem[], searchQuery: string): NoteListItem[] {
-	const normalized = searchQuery.trim().toLowerCase()
+	const key = nameSearchKey(searchQuery)
 
-	if (normalized.length === 0) {
+	if (key.length === 0) {
 		return notes
 	}
 
@@ -24,7 +24,7 @@ export function filterNoteListItemsBySearchQuery(notes: NoteListItem[], searchQu
 			return false
 		}
 
-		if (noteDisplayTitle(note).toLowerCase().includes(normalized)) {
+		if (matchesNameSearch(noteDisplayTitle(note), key)) {
 			return true
 		}
 
@@ -36,13 +36,13 @@ export function filterNoteListItemsBySearchQuery(notes: NoteListItem[], searchQu
 // An empty/whitespace query returns the list unchanged. Matching is case-insensitive
 // against `tagDisplayName`. Pure (no React/store reads).
 export function filterNoteTagsBySearchQuery(tags: NoteTag[], searchQuery: string): NoteTag[] {
-	const normalized = searchQuery.trim().toLowerCase()
+	const key = nameSearchKey(searchQuery)
 
-	if (normalized.length === 0) {
+	if (key.length === 0) {
 		return tags
 	}
 
-	return tags.filter(tag => tagDisplayName(tag).toLowerCase().includes(normalized))
+	return tags.filter(tag => matchesNameSearch(tagDisplayName(tag), key))
 }
 
 export function wrapSdkNote(sdk: SdkNote): Note {

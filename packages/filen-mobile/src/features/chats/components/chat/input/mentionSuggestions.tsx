@@ -4,14 +4,15 @@ import View from "@/components/ui/view"
 import Text from "@/components/ui/text"
 import Avatar from "@/components/ui/avatar"
 import { useStringifiedClient } from "@/lib/auth"
-import { fastLocaleCompare, contactDisplayName } from "@filen/shared"
+import { fastLocaleCompare, contactDisplayName, foldForNameSearch, matchesNameSearch } from "@filen/shared"
 import AutocompleteSuggestions from "@/features/chats/components/chat/input/autocompleteSuggestions"
 
 export const MentionSuggestions = ({ chat }: { chat: Chat }) => {
 	const stringifiedClient = useStringifiedClient()
 
 	const getItems = (text: string): ChatParticipant[] => {
-		const textNormalized = text.toLowerCase().trim().slice(1)
+		// Not nameSearchKey: trimming what follows the trigger would match a word on the next line.
+		const key = foldForNameSearch(text.trim().slice(1))
 
 		return chat.participants
 			.filter(p => {
@@ -19,14 +20,11 @@ export const MentionSuggestions = ({ chat }: { chat: Chat }) => {
 					return false
 				}
 
-				if (textNormalized.length === 0) {
+				if (key.length === 0) {
 					return true
 				}
 
-				return (
-					contactDisplayName(p).toLowerCase().trim().includes(textNormalized) ||
-					p.email.toLowerCase().trim().includes(textNormalized)
-				)
+				return matchesNameSearch(contactDisplayName(p), key) || matchesNameSearch(p.email, key)
 			})
 			.sort((a, b) => fastLocaleCompare(contactDisplayName(a), contactDisplayName(b)))
 	}

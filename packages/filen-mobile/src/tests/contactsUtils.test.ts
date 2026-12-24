@@ -200,6 +200,18 @@ describe("filterContactSections", () => {
 		expect(filtered[0]).toMatchObject({ data: { uuid: "c1" } })
 	})
 
+	it.each([
+		["composed", "NFC"],
+		["decomposed", "NFD"]
+	])("matches a display name in either Unicode form with a %s query", (_, form) => {
+		const accented = [
+			{ type: "contact", data: { uuid: "nfc", email: "a@example.com", nickName: "Zoë".normalize("NFC") } },
+			{ type: "contact", data: { uuid: "nfd", email: "b@example.com", nickName: "Zoë".normalize("NFD") } }
+		] as unknown as ContactListItemWithHeader[]
+
+		expect(filterContactSections({ items: [...items, ...accented], searchQuery: "zoë".normalize(form) })).toEqual(accented)
+	})
+
 	it("returns nothing when no row matches", () => {
 		expect(filterContactSections({ items, searchQuery: "zzz-nomatch" })).toHaveLength(0)
 	})

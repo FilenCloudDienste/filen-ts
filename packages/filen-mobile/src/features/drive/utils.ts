@@ -1,4 +1,5 @@
 import { type TFunction } from "i18next"
+import { matchesNameSearch, nameSearchKey } from "@filen/shared"
 import { type FetchStatus } from "@tanstack/react-query"
 import { PasswordState, AnyLinkedDir, type DirPublicInfo, type DirPublicLink } from "@filen/sdk-rs"
 import Ionicons from "@expo/vector-icons/Ionicons"
@@ -51,19 +52,19 @@ const DRIVE_EMPTY_STATE: Record<DrivePathType, DriveEmptyState> = {
 
 // Narrows a (sorted) DriveItem list to the subset matching the active search
 // query. An empty/whitespace query returns the list unchanged. Matching is
-// case-insensitive against `driveItemDisplayName`, which yields the
+// `matchesNameSearch` against `driveItemDisplayName`, which yields the
 // `cannot_decrypt_<uuid>` placeholder for undecryptable items so they stay
 // searchable via that text. Pure (no React/store reads) so both the list body
 // and the header can derive the SAME visible set from one source — otherwise
 // select-all / deselect-all would operate on search-hidden items.
 export function filterDriveItemsBySearchQuery<T extends DriveItem>(items: T[], searchQuery: string): T[] {
-	const normalized = searchQuery.trim().toLowerCase()
+	const key = nameSearchKey(searchQuery)
 
-	if (normalized.length === 0) {
+	if (key.length === 0) {
 		return items
 	}
 
-	return items.filter(item => driveItemDisplayName(item).toLowerCase().includes(normalized))
+	return items.filter(item => matchesNameSearch(driveItemDisplayName(item), key))
 }
 
 // A uuid names a real directory browsed inside a variant (e.g. favorites/<uuid>): only the variant's root gets its own state.
