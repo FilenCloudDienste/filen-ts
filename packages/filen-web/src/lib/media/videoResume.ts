@@ -1,7 +1,9 @@
 import { type } from "arktype"
-import { isResumablePosition } from "@filen/shared/videos"
-import { kvLoadOnce, kvSetJsonQuiet } from "@/lib/storage/kvBestEffort"
+import { isResumablePosition, MAX_RESUME_PCT, MIN_RESUME_DURATION_SEC } from "@filen/shared/videos"
+import { kvGetJson, kvSetJson } from "@/lib/storage/adapter"
+import { kvLoadOnce } from "@/lib/storage/kvBestEffort"
 import { signOutWritesHeld } from "@/lib/signOutPending"
+import { log } from "@/lib/log"
 
 // Where a long video opened from Drive or Photos was left, kept on this device across sessions so the next open
 // resumes there. The Videos tab keeps its own synced progress for library titles (videos/lib/watchState.ts); this is
@@ -9,8 +11,12 @@ import { signOutWritesHeld } from "@/lib/signOutPending"
 // local and capped. Keyed by the file's stable uuid, which survives a content edit, so an entry also carries the
 // version's uuid and size: a replaced file of another size starts from the top. Read during boot (lib/sdk/boot.ts),
 // so an open reads it synchronously.
+//
+// Tabs share the one row: a save applies only what this tab changed to the list as stored then, under a Web Lock, and
+// the tab goes on with the result.
 
 const KV_KEY = "media.videoResume.v1"
+const LOCK = "filen-video-resume"
 
 export const VIDEO_RESUME_CAP = 200
 
@@ -26,49 +32,93 @@ export interface ResumableFile {
 	size: number
 }
 
+// An entry to store, or null to drop the key.
+type Change = readonly [key: string, entry: Entry | null]
+
 // Map insertion order is the LRU order: a write deletes and re-adds its key.
-const entries = new Map<string, Entry>()
-// Keys written or dropped this session before the stored list arrived; the load never overwrites them.
-const touched = new Set<string>()
+let entries = new Map<string, Entry>()
+// Changes held in memory and not stored yet, oldest first.
+const unsaved: Change[] = []
+let saving = Promise.resolve()
+
+function apply(target: Map<string, Entry>, changes: readonly Change[]): Map<string, Entry> {
+	for (const [key, entry] of changes) {
+		target.delete(key)
+
+		if (entry !== null) {
+			target.set(key, entry)
+		}
+	}
+
+	for (const key of target.keys()) {
+		if (target.size <= VIDEO_RESUME_CAP) {
+			break
+		}
+
+		target.delete(key)
+	}
+
+	return target
+}
+
+function byKey(list: readonly Entry[]): Map<string, Entry> {
+	return new Map(list.map(entry => [entry[0], entry]))
+}
 
 export const loadVideoResume = kvLoadOnce(
 	KV_KEY,
 	storeSchema,
 	stored => {
-		const live = [...entries.values()]
-
-		entries.clear()
-
-		for (const entry of stored) {
-			if (!touched.has(entry[0])) {
-				entries.set(entry[0], entry)
-			}
-		}
-
-		for (const entry of live) {
-			entries.set(entry[0], entry)
-		}
-
-		trim()
+		entries = apply(byKey(stored), unsaved)
 	},
 	"media",
 	"video resume positions"
 )
 
-function trim(): void {
-	for (const key of entries.keys()) {
-		if (entries.size <= VIDEO_RESUME_CAP) {
-			return
-		}
+function change(key: string, entry: Entry | null): void {
+	const next: Change = [key, entry]
 
-		entries.delete(key)
+	apply(entries, [next])
+
+	if (!signOutWritesHeld()) {
+		unsaved.push(next)
+		saving = saving.then(() => save(next))
 	}
 }
 
-function persist(): void {
-	if (!signOutWritesHeld()) {
-		void kvSetJsonQuiet(KV_KEY, [...entries.values()], "media", "video resume positions")
+// Stores the changes up to `last`, among them any an earlier save failed to. Never rejects, so the next save in the
+// chain runs.
+async function save(last: Change): Promise<void> {
+	// The boot read must not land after this one and undo it.
+	await loadVideoResume()
+
+	try {
+		// Absent outside secure contexts.
+		await (typeof navigator.locks === "undefined" ? storeThrough(last) : navigator.locks.request(LOCK, () => storeThrough(last)))
+	} catch (error) {
+		log.warn("media", "failed to persist video resume positions", error)
 	}
+}
+
+async function storeThrough(last: Change): Promise<void> {
+	const list = byKey((await kvGetJson(KV_KEY, storeSchema)) ?? [])
+	const changes = unsaved.slice(0, unsaved.indexOf(last) + 1)
+
+	// A sign-out may have started during the read.
+	if (signOutWritesHeld()) {
+		return
+	}
+
+	const changed = changes.some(([key, entry]) => entry !== null || list.has(key))
+
+	apply(list, changes)
+
+	if (changed) {
+		await kvSetJson(KV_KEY, [...list.values()])
+	}
+
+	unsaved.splice(0, changes.length)
+	entries = apply(list, unsaved)
 }
 
 // The remembered position for `file`, in seconds, or undefined.
@@ -88,22 +138,22 @@ export function recordVideoResume(file: ResumableFile, positionSec: number, dura
 	const key = file.stableUuid
 	const existing = entries.get(key)
 
-	touched.add(key)
-
 	if (ended || !isResumablePosition({ pos: positionSec, dur: durationSec })) {
-		if (existing !== undefined) {
-			entries.delete(key)
-			persist()
+		// Unknown here, another tab may have stored it: finishing the video forgets that too, a glance at its start doesn't.
+		const finished = durationSec >= MIN_RESUME_DURATION_SEC && (ended || (positionSec / durationSec) * 100 > MAX_RESUME_PCT)
+
+		if (existing !== undefined || finished) {
+			change(key, null)
 		}
 
 		return
 	}
 
-	entries.delete(key)
-	entries.set(key, [key, file.uuid, file.size, positionSec, durationSec])
-	trim()
+	const entry: Entry = [key, file.uuid, file.size, positionSec, durationSec]
 
 	if (existing?.[1] !== file.uuid || Math.abs(existing[3] - positionSec) >= 1) {
-		persist()
+		change(key, entry)
+	} else {
+		apply(entries, [[key, entry]])
 	}
 }

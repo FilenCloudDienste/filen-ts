@@ -99,7 +99,7 @@ function useVideoContinuity(video: HTMLVideoElement | null, positionKey: string)
 		// A video that ran to its end starts over next time; at a broken stream's false end, where it broke still stands.
 		function record(): void {
 			if (!endedBroken(element)) {
-				setVideoPosition(positionKey, element.ended ? 0 : element.currentTime, element.duration)
+				setVideoPosition(positionKey, element.ended ? 0 : element.currentTime, element.duration, element.ended)
 			}
 		}
 

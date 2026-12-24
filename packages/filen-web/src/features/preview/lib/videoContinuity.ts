@@ -25,15 +25,15 @@ export function getVideoPosition(uuid: string): number | undefined {
 	return positions.get(uuid)
 }
 
-// `durationSec` decides whether the position is worth keeping past the session; a video that ran to its end is
-// recorded at 0, which forgets it.
-export function setVideoPosition(uuid: string, seconds: number, durationSec = 0): void {
+// `durationSec` decides whether the position is worth keeping past the session; a video that ran to its end (`ended`)
+// is recorded at 0, which forgets it.
+export function setVideoPosition(uuid: string, seconds: number, durationSec = 0, ended = false): void {
 	positions.set(uuid, seconds)
 
 	const file = resumable.get(uuid)
 
 	if (file !== undefined) {
-		recordVideoResume(file, seconds, durationSec, seconds === 0)
+		recordVideoResume(file, seconds, durationSec, ended)
 	}
 }
 

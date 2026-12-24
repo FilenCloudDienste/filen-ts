@@ -6,8 +6,9 @@ import { testUuid } from "@/tests/support/uuid"
 
 // A sign-out in another tab wipes the storage the tabs share, then has this one reload. Whatever this page writes in
 // between would outlive the account.
-const { rows, sdkApi, remux } = vi.hoisted(() => ({
+const { rows, reads, sdkApi, remux } = vi.hoisted(() => ({
 	rows: new Map<string, unknown>(),
+	reads: { before: (): Promise<void> => Promise.resolve() },
 	sdkApi: {
 		storeThumbnail: vi.fn<(uuid: string, bytes: Uint8Array) => Promise<void>>(() => Promise.resolve()),
 		copyThumbnails: vi.fn(() => Promise.resolve()),
@@ -18,7 +19,11 @@ const { rows, sdkApi, remux } = vi.hoisted(() => ({
 
 vi.mock("@/lib/sdk/client", () => ({ sdkApi }))
 vi.mock("@/lib/storage/adapter", () => ({
-	kvGetJson: (key: string) => Promise.resolve(rows.get(key) ?? null),
+	kvGetJson: async (key: string) => {
+		await reads.before()
+
+		return rows.get(key) ?? null
+	},
 	kvSetJson: (key: string, value: unknown) => {
 		rows.set(key, value)
 
@@ -112,6 +117,7 @@ async function page() {
 
 beforeEach(() => {
 	rows.clear()
+	reads.before = () => Promise.resolve()
 	localStorage.clear()
 	URL.createObjectURL = vi.fn(() => "blob:thumbnail")
 	URL.revokeObjectURL = vi.fn()
@@ -169,6 +175,29 @@ describe("a page's writes around a sign-out", () => {
 		expect([...rows.keys()]).toEqual([])
 		expect(sdkApi.storeThumbnail).not.toHaveBeenCalled()
 		expect(sdkApi.holdThumbnailWrites).toHaveBeenCalled()
+	})
+
+	it("stop for a video's resume position whose list was being read as another tab signed out", async () => {
+		await page()
+
+		const { loadVideoResume, recordVideoResume } = await import("@/lib/media/videoResume")
+
+		await loadVideoResume()
+
+		let answer = (): void => undefined
+
+		reads.before = () =>
+			new Promise(resolve => {
+				answer = resolve
+			})
+		recordVideoResume({ stableUuid: "a", uuid: "a", size: 1_000 }, HOUR / 2, HOUR, false)
+		await new Promise(resolve => setTimeout(resolve, 0))
+		signOutElsewhere()
+		wipesLandedElsewhere()
+		answer()
+		await new Promise(resolve => setTimeout(resolve, 0))
+
+		expect([...rows.keys()]).toEqual([])
 	})
 
 	it("go on in a page that opened with the flag set, once its boot cleared it", async () => {
