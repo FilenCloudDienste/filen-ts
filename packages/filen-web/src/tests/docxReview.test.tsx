@@ -25,6 +25,15 @@ interface OfficeView {
 	loaded: boolean
 }
 
+// Ahead of UTC, set before the date formats are made: a time read as UTC shows as another day.
+const previousZone = vi.hoisted(() => {
+	const zone = process.env["TZ"]
+
+	process.env["TZ"] = "Asia/Tokyo"
+
+	return zone
+})
+
 const hooks = vi.hoisted(() => ({
 	hosts: [] as DocxEditingHost[],
 	settings: ((): OfficeView => ({ authorName: "Ann Lee", autosave: false, loaded: true }))(),
@@ -126,6 +135,12 @@ beforeAll(() => {
 })
 
 afterAll(() => {
+	if (previousZone === undefined) {
+		delete process.env["TZ"]
+	} else {
+		process.env["TZ"] = previousZone
+	}
+
 	if (clientWidth !== undefined) {
 		Object.defineProperty(HTMLElement.prototype, "clientWidth", clientWidth)
 	}
@@ -146,8 +161,8 @@ afterEach(() => {
 })
 
 // A document whose body is `body` (WordprocessingML), which has `comments` comments ("Comment 0" on) and `header` in its
-// pages' header, in the least package that opens.
-function docxOf(body: string, comments = 0, header?: string): Uint8Array<ArrayBuffer> {
+// pages' header, in the least package that opens. `commentDate`: the comments' w:date.
+function docxOf(body: string, comments = 0, header?: string, commentDate?: string): Uint8Array<ArrayBuffer> {
 	const rels = (inner: string): Uint8Array =>
 		strToU8(
 			'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
@@ -187,7 +202,7 @@ function docxOf(body: string, comments = 0, header?: string): Uint8Array<ArrayBu
 				Array.from(
 					{ length: comments },
 					(_, k) =>
-						`<w:comment w:id="${String(k)}" w:author="Bob" w:initials="B">${paragraph(`Comment ${String(k)}`)}</w:comment>`
+						`<w:comment w:id="${String(k)}" w:author="Bob" w:initials="B"${commentDate === undefined ? "" : ` w:date="${commentDate}"`}>${paragraph(`Comment ${String(k)}`)}</w:comment>`
 				).join("") +
 				"</w:comments>"
 		),
@@ -517,6 +532,16 @@ describe("comments in the margin", () => {
 		await waitFor(() => {
 			expect(store.threads().some(thread => thread.comment.text === "From the popover")).toBe(true)
 		})
+	})
+})
+
+describe("a comment's date", () => {
+	it("is the day its author wrote it, not moved to the reader's zone", async () => {
+		await openEditor(true, docxOf(commented(0), 1, undefined, "2026-03-04T16:00:00Z"))
+		await waitFor(() => {
+			expect(balloons()).toHaveLength(1)
+		})
+		expect(balloons()[0]?.textContent).toContain("Mar 4, 2026")
 	})
 })
 

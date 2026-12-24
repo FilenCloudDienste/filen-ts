@@ -97,7 +97,7 @@ describe("docx annotations", () => {
 			id: "1",
 			author: 0,
 			initials: "A",
-			date: "2024-01-01T00:00:00Z",
+			date: "2024-01-01T00:00:00",
 			parent: -1,
 			done: true,
 			rectCount: 1
@@ -533,6 +533,59 @@ describe("places at a wrap", () => {
 
 		expect(viewer[2]).toBeCloseTo(pages[0]?.lineFloats[5] ?? 0, 2)
 		expect(note[2]).toBeCloseTo(pages[0]?.lineFloats[0] ?? 0, 2)
+	})
+})
+
+describe("boxes on lines of mixed direction", () => {
+	const HEBREW = "\u05d0\u05d1\u05d2"
+	const word = (text: string): string =>
+		`<w:r>${text.includes(HEBREW) ? "<w:rPr><w:rtl/></w:rPr>" : ""}<w:t xml:space="preserve">${text}</w:t></w:r>`
+
+	// The left and width of each box of a change over `marked` (runs), between `before` and `after`.
+	async function boxes(before: string, marked: readonly string[], after: string, bidi = false): Promise<number[][]> {
+		const { annotations, pages } = await open(
+			buildDocx({
+				body:
+					`<w:p>${bidi ? "<w:pPr><w:bidi/></w:pPr>" : ""}${word(before)}` +
+					`<w:ins w:id="1" w:author="Bob" w:date="2024-01-01T00:00:00Z">${marked.map(word).join("")}</w:ins>${word(after)}</w:p>`
+			})
+		)
+		const page = pages[0]
+		const change = annotations?.revisions[0]
+
+		if (annotations === null || page === undefined || change === undefined) throw new Error("not laid out")
+
+		const { char } = lineMetrics(page, 0)
+		const left = page.lineFloats[3] ?? 0
+
+		return Array.from({ length: change.rectCount }, (_, k) => {
+			const at = (change.firstRect + k) * RECT_FLOATS
+
+			// In characters from the line's left edge.
+			return [
+				Math.round((((annotations.rectFloats[at] ?? 0) - left) / char) * 100) / 100,
+				Math.round(((annotations.rectFloats[at + 2] ?? 0) / char) * 100) / 100
+			]
+		})
+	}
+
+	it("cover a word of the other direction alone, and never the word beside it", async () => {
+		expect(await boxes("aaa ", [HEBREW], " bbb")).toEqual([[4, 3]])
+		expect(await boxes("", ["aaa "], `${HEBREW} bbb`)).toEqual([[0, 4]])
+		// Right to left: the line's first word is its rightmost.
+		expect(await boxes(`${HEBREW} `, ["abc"], ` ${HEBREW}`, true)).toEqual([[4, 3]])
+	})
+
+	it("are one per piece, the one its text starts in first", async () => {
+		expect(await boxes("x ", ["aaa ", HEBREW], " bbb")).toEqual([
+			[2, 4],
+			[6, 3]
+		])
+		expect(await boxes(HEBREW, [" ", "abc", ` ${HEBREW}`], "", true)).toEqual([
+			[7, 1],
+			[4, 3],
+			[0, 4]
+		])
 	})
 })
 

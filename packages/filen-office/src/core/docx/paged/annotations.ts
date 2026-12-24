@@ -1,8 +1,11 @@
-import type { Node } from "prosemirror-model"
-import { SOURCE_INTS, SourceInt, type PageDisplayList, type RevisionAuthors } from "../layout/index"
+import type { Node, ResolvedPos } from "prosemirror-model"
+import { Selection } from "prosemirror-state"
+import { Region, SOURCE_INTS, SourceInt, type PageDisplayList, type RevisionAuthors } from "../layout/index"
+import { LINE_INTS, LineInt } from "../../text/index"
+import { ref } from "../layout/edits"
 import { modelAuthors } from "../layout/styles"
 import { equationChangeOf, storyHasTrackedEquations } from "../math/edit"
-import { MAX_COMMENT_CHARS, MAX_PREVIEW, MAX_RECTS, dateOf, preview } from "../model/comments"
+import { MAX_COMMENT_CHARS, MAX_PREVIEW, MAX_RECTS, commentDateOf, preview, wallDateOf } from "../model/comments"
 import { reviewIndexWanted, storyReviewIndex } from "../review/accept"
 import { docxComments, type DocxComment as StoreComment, type DocxComments } from "../review/comments"
 import { paragraphChangeFormat, textFormatChanges, type EditFormatItem } from "../review/formatChanges"
@@ -23,7 +26,7 @@ import {
 import { docxSchema } from "../edit/schema"
 import type { DocxEditorSession } from "../edit/session"
 import type { PagedEditor } from "./editor"
-import { MarkBoxes, type Affinity, type PagedGeometry } from "./geometry"
+import { MarkBoxes, type Affinity, type CaretBox, type PagedGeometry } from "./geometry"
 
 // The comments and tracked changes of a document being edited, live: what a viewer's annotations hold
 // (dom/docx/annotations.ts DocxAnnotations, the same shape), read from each story's review index and comments,
@@ -46,7 +49,7 @@ export interface EditAnnotationComment {
 	// Index into the authors, or -1 when the comment names none.
 	readonly author: number
 	readonly initials: string
-	// ISO 8601 as the document records it (UTC where known), or "".
+	// ISO 8601 as the document records it: UTC (with "Z") where known, else its author's wall-clock time (no zone), or "".
 	readonly date: string
 	// The comment's paragraphs, each its runs.
 	readonly paragraphs: readonly (readonly EditAnnotationRun[])[]
@@ -70,6 +73,7 @@ export interface EditAnnotationRevision {
 	readonly kind: EditAnnotationRevisionKind
 	readonly target: EditAnnotationRevisionTarget
 	readonly author: number
+	// Its author's wall-clock time (ISO 8601, no zone), or "".
 	readonly date: string
 	// The inserted, deleted or moved text (shortened), "" for formatting.
 	readonly text: string
@@ -102,9 +106,8 @@ export interface EditAnnotationData {
 const PREVIEW_READ = 4 * MAX_PREVIEW
 // Numbers per box while gathering: page, x, y, width, height.
 const BOX = 5
-// Past this many comments in a story, those outside the page are passed over before boxing.
-const FILTERED = 8
-const FULL = { from: 0, to: Number.MAX_SAFE_INTEGER }
+// A change of up to this many ranges keeps its boxes per page (see boxesOf).
+const KEPT_RANGES = 8
 
 interface Range {
 	readonly from: number
@@ -129,6 +132,12 @@ interface Located {
 	readonly pages: readonly number[]
 }
 
+// What the layout lays a paragraph out as (StoryEdits.keyOf).
+interface ParagraphKey {
+	readonly part: number
+	readonly item: number
+}
+
 interface Change {
 	readonly story: Located
 	readonly id: string
@@ -139,7 +148,7 @@ interface Change {
 	readonly format: readonly EditFormatItem[]
 	readonly ranges: Range[]
 	readonly points: number[]
-	// Boxes found already (a story read page by page from its cache), else found from ranges and points.
+	// Boxes found already (a story read page by page from its cache, or boxChanges), else found from ranges and points.
 	boxes?: number[]
 }
 
@@ -215,6 +224,8 @@ export class EditAnnotations {
 	private readonly storyBoxes = new WeakMap<PagedGeometry, Map<number, KeptChangeBoxes>>()
 	// Boxes of the comments of the body (or the story being edited) per page (see commentBoxesOf).
 	private readonly commentPages = new WeakMap<PagedGeometry, Map<number, KeptBoxes>>()
+	// The sources of each paragraph (ref of its part and item) on the pages of the read under way.
+	private sources = new WeakMap<PageDisplayList, Map<number, number[]>>()
 	// The store's comments in order, kept while it is unchanged.
 	private flat: { readonly version: number; readonly list: readonly StoreComment[]; readonly order: ReadonlyMap<string, number> } = {
 		version: -1,
@@ -294,6 +305,7 @@ export class EditAnnotations {
 	// change, `comments: false` boxes no comment (each is listed without boxes).
 	read(pages: readonly number[], options?: { readonly comments?: boolean; readonly changes?: boolean }): EditAnnotationData {
 		this.reads++
+		this.sources = new WeakMap()
 
 		const located = this.located(pages)
 		const { list: flat, order } = this.flatComments()
@@ -302,6 +314,7 @@ export class EditAnnotations {
 		const commentBoxes: number[][] = flat.map(() => [])
 		const changes = new Map<string, Change>()
 		const seen = new Set<string>()
+		const evicted = pages.some(page => this.pages.pageInfo(page)?.resident === false)
 
 		for (const story of located) {
 			const index = this.index(story.session)
@@ -311,8 +324,21 @@ export class EditAnnotations {
 			if (story.session === this.editor.body.session || story.session === this.editor.session) {
 				if (boxComments) this.commentBoxesOf(story.geometry, index, order, story.pages, commentBoxes)
 
-				if (readChanges && index.revisionCount > 0)
-					for (const page of story.pages) this.pageChanges(story, index, page, changes, seen)
+				if (readChanges && index.revisionCount > 0) {
+					const gather = (): void => {
+						for (const page of story.pages) this.pageChanges(story, index, page, changes, seen)
+					}
+
+					if (evicted)
+						story.geometry.read(() => {
+							gather()
+							this.boxChanges(
+								story,
+								[...changes.values()].filter(change => change.story === story)
+							)
+						})
+					else gather()
+				}
 
 				continue
 			}
@@ -340,20 +366,26 @@ export class EditAnnotations {
 		const comments = this.commentsOf(flat, order, commentBoxes, rectPages, rectFloats)
 		const revisions: EditAnnotationRevision[] = []
 		const owned: number[][] = [[]]
+		const repeats = new Map<PagedGeometry, boolean>()
 
 		for (const change of changes.values()) {
 			const boxes = change.boxes ?? owned[0] ?? []
 
 			if (change.boxes === undefined) {
 				boxes.length = 0
-				this.boxesOf(change.story.geometry, change.ranges, pages, owned)
 
-				for (const point of change.points) {
-					const caret = change.story.geometry.locate(point, -1)
+				const geometry = change.story.geometry
+				let repeating = repeats.get(geometry)
 
-					if (caret !== undefined && pages.includes(caret.page) && boxes.length < MAX_RECTS * BOX)
-						boxes.push(caret.page, caret.x, caret.top, caret.width ?? 0, caret.height)
+				if (repeating === undefined && change.points.length > 0) {
+					repeating = pages.some(page => this.repeatsRows(geometry, page))
+					repeats.set(geometry, repeating)
 				}
+
+				this.boxesOf(geometry, change.ranges, pages, owned)
+				addPoints(change, pages, boxes, point =>
+					repeating !== true || pages.some(page => this.mayShow(geometry, point, page)) ? geometry.locate(point, -1) : undefined
+				)
 			}
 
 			if (boxes.length === 0) continue
@@ -365,7 +397,7 @@ export class EditAnnotations {
 				kind: change.kind,
 				target: change.target,
 				author: authors.index(change.stamp.author),
-				date: dateOf(change.stamp.date),
+				date: wallDateOf(change.stamp.date),
 				text: change.text,
 				properties: [],
 				format: change.format,
@@ -504,7 +536,7 @@ export class EditAnnotations {
 			if (base === undefined) {
 				base = {
 					initials: comment.initials?.trim() ?? "",
-					date: dateOf(comment.dateUtc ?? comment.date),
+					date: commentDateOf(comment),
 					paragraphs: plainParagraphs(comment.text)
 				}
 				this.commentBases.set(comment, base)
@@ -674,7 +706,7 @@ export class EditAnnotations {
 
 		const { ids, changes: changeList, ranges } = this.storyReview(story, index, doc)
 		const owned = Array.from({ length: ids.size + changeList.length }, (): number[] => [])
-		const found = this.pageBoxes(story.geometry, ranges, page, true)
+		const found = this.pageBoxes(story.geometry, ranges, page)
 
 		for (let k = 0; k + BOX < found.length; k += BOX + 1) owned[found[k] ?? -1]?.push(...found.slice(k + 1, k + 1 + BOX))
 
@@ -755,11 +787,10 @@ export class EditAnnotations {
 	private boxesOf(geometry: PagedGeometry, ranges: readonly Range[], pages: readonly number[], out: number[][]): void {
 		if (ranges.length === 0) return
 
-		// A change of few ranges is boxed without finding first what of the story the page shows (that reads
-		// every line of the page as boxing does), and its boxes on a page are kept while the page is laid out as
-		// before. They are kept by the ranges' places from the page's first position: typing on an earlier page
-		// moves the page's places without laying it out again, which keeps its boxes and changes no other key.
-		const small = ranges.length <= FILTERED
+		// The boxes a change of few ranges has on a page are kept while the page is laid out as before, by the ranges'
+		// places from the page's first position: typing on an earlier page moves the page's places without laying it out
+		// again, which keeps its boxes and changes no other key.
+		const small = ranges.length <= KEPT_RANGES
 		let kept = small ? this.storyBoxes.get(geometry) : undefined
 
 		if (small && kept === undefined) {
@@ -772,7 +803,7 @@ export class EditAnnotations {
 			const start = content === undefined ? undefined : geometry.pageRange(page)?.from
 
 			if (kept === undefined || content === undefined || start === undefined) {
-				addBoxes(this.pageBoxes(geometry, ranges, page, small), out)
+				addBoxes(this.pageBoxes(geometry, ranges, page), out)
 
 				continue
 			}
@@ -789,11 +820,42 @@ export class EditAnnotations {
 			}
 
 			const key = ranges.map(range => `${String(range.from - start)}:${String(range.to - start)}:${String(range.owner)}`).join(",")
-			const found = slot.current.get(key) ?? slot.previous.get(key) ?? this.pageBoxes(geometry, ranges, page, small)
+			const found = slot.current.get(key) ?? slot.previous.get(key) ?? this.pageBoxes(geometry, ranges, page)
 
 			slot.current.set(key, found)
 			addBoxes(found, out)
 		}
+	}
+
+	// Boxes every change of `story` at once, a page at a time: change by change, evicted pages would be laid out again
+	// for each. The boxes and their order are boxesOf()'s, then the points'.
+	private boxChanges(story: Located, changes: readonly Change[]): void {
+		const geometry = story.geometry
+		const owned = changes.map((): number[] => [])
+		const ranges = changes
+			.flatMap((change, owner) => change.ranges.map(({ from, to }): Range => ({ from, to, owner })))
+			.sort((a, b) => a.from - b.from)
+		const points = changes.flatMap(change => change.points).sort((a, b) => a - b)
+		const carets = new Map<number, CaretBox | undefined>()
+		let next = 0
+		// Each point while the pages around it are at hand.
+		const locate = (end: number): void => {
+			for (let point = points[next]; point !== undefined && point <= end; point = points[++next])
+				if (!carets.has(point)) carets.set(point, geometry.locate(point, -1))
+		}
+
+		for (const page of story.pages) {
+			addBoxes(this.pageBoxes(geometry, ranges, page), owned)
+			locate(geometry.pageRange(page)?.to ?? -1)
+		}
+
+		locate(Infinity)
+		changes.forEach((change, k) => {
+			const boxes = owned[k] ?? []
+
+			addPoints(change, story.pages, boxes, point => carets.get(point))
+			change.boxes = boxes
+		})
 	}
 
 	// The boxes of the comments of the story being read in full (the body, or the story edited) on `pages`. A
@@ -827,7 +889,7 @@ export class EditAnnotations {
 				found = cached.boxes
 			} else {
 				ranges ??= commentRanges(index, order)
-				found = ranges.length === 0 ? [] : this.pageBoxes(geometry, ranges, page, ranges.length <= FILTERED)
+				found = ranges.length === 0 ? [] : this.pageBoxes(geometry, ranges, page)
 
 				if (content !== undefined) kept.set(page, { content, key, boxes: found })
 			}
@@ -837,27 +899,42 @@ export class EditAnnotations {
 	}
 
 	// The boxes of `ranges` (sorted by from) on page `page`, each its owner and then page, x, y, width, height.
-	private pageBoxes(geometry: PagedGeometry, ranges: readonly Range[], page: number, small: boolean): number[] {
+	private pageBoxes(geometry: PagedGeometry, ranges: readonly Range[], page: number): number[] {
 		const out: number[] = []
-		const shown = small ? FULL : geometry.pageRange(page)
+		const shown = geometry.pageRange(page)
 
 		if (shown === undefined) return out
 
 		let longest = 0
+		let before: number | undefined
 		const spans: Range[] = []
+		// A zero-width box where a range starts (zero-height in sideways text), when that is on the page. A position the
+		// page does not show is not located: that would lay its own page out again.
+		const caretBox = ({ from, owner }: Range, affinity: Affinity): void => {
+			if (from >= shown.to) return
+
+			// Between blocks a position is drawn at the start of the text after it, which may be the page's first.
+			if (from < shown.from && from <= (before ??= textEndBefore(geometry.story.document, shown.from))) return
+			if (!this.mayShow(geometry, from, page)) return
+
+			const caret = geometry.locate(from, affinity)
+
+			if (caret?.page === page) out.push(owner, page, caret.x, caret.top, caret.width ?? 0, caret.height)
+		}
 
 		for (const range of ranges) {
 			if (range.from > shown.to) break
-			if (range.to < shown.from) continue
 
-			if (range.from < range.to) {
-				spans.push(range)
-				longest = Math.max(longest, range.to - range.from)
+			if (range.from === range.to) {
+				caretBox(range, 1)
 
 				continue
 			}
 
-			this.caretBox(geometry, range.from, page, range.owner, out)
+			if (range.to < shown.from) continue
+
+			spans.push(range)
+			longest = Math.max(longest, range.to - range.from)
 		}
 
 		if (spans.length === 0) return out
@@ -882,18 +959,142 @@ export class EditAnnotations {
 			if (boxed.has(range.owner)) continue
 
 			boxed.add(range.owner)
-			this.caretBox(geometry, range.from, page, range.owner, out, -1)
+			caretBox(range, -1)
 		}
 
 		return out
 	}
 
-	// A zero-width box where `pos` is drawn (zero-height in sideways text), when that is on page `page`: its owner,
-	// then the box.
-	private caretBox(geometry: PagedGeometry, pos: number, page: number, owner: number, out: number[], affinity: Affinity = 1): void {
-		const caret = geometry.locate(pos, affinity)
+	// Whether page `page` may show position `pos` of its range, told from the pages' sources. The range of a page that
+	// repeats a table's header rows starts at those, and takes in the rows of the pages between.
+	private mayShow(geometry: PagedGeometry, pos: number, page: number): boolean {
+		const list = this.pages.pageInfo(page)
+		const doc = geometry.story.document
+		let $text = Selection.findFrom(doc.resolve(pos), 1, true)?.$from
+		let depth = $text?.depth ?? 0
 
-		if (caret?.page === page) out.push(owner, page, caret.x, caret.top, caret.width ?? 0, caret.height)
+		while (depth > 0 && $text?.node(depth).type !== docxSchema.nodes.table_cell) depth--
+
+		if (list === undefined || $text === undefined || depth === 0) return true
+
+		// Back in the cell to the first paragraph drawn: those without a source of their own may be joined to it.
+		for (const cell = $text.start(depth); $text !== undefined && $text.pos > cell;) {
+			const start = $text.before()
+			const key = geometry.story.keyOf(start, $text.parent)
+			const source = key === undefined ? -1 : this.sourceOn(list, geometry, key)
+
+			// A repeated row's text is located on the first page showing it.
+			if (key !== undefined && source >= 0)
+				return !(
+					geometry.region === Region.BODY &&
+					textStart(list, source) === 0 &&
+					this.shownOn(geometry, key, (other, at) => other.index < page && textStart(other, at) === 0)
+				)
+
+			if (key !== undefined && this.shownOn(geometry, key)) return false
+
+			$text = Selection.findFrom(doc.resolve(start), -1, true)?.$from
+		}
+
+		return false
+	}
+
+	// Whether page `page` starts with a table's header rows repeated from a page before: its range then takes in what
+	// pages before it show.
+	private repeatsRows(geometry: PagedGeometry, page: number): boolean {
+		const from = geometry.pageRange(page)?.from
+
+		return from !== undefined && !this.mayShow(geometry, from, page)
+	}
+
+	// Whether a page (one `accept` takes, given the source) shows the paragraph laid out as `key`, told from the sources.
+	private shownOn(geometry: PagedGeometry, key: ParagraphKey, accept?: (page: PageDisplayList, source: number) => boolean): boolean {
+		const entry = geometry.story.entryOf(key.part, key.item)
+
+		if (entry === undefined) return false
+
+		return geometry.index.pagesOf(entry).some(index => {
+			const list = this.pages.pageInfo(index)
+			const source = list === undefined ? -1 : this.sourceOn(list, geometry, key)
+
+			return list !== undefined && source >= 0 && (accept?.(list, source) ?? true)
+		})
+	}
+
+	// The source of `list` that paragraph `key` of the geometry's story is laid out under, or -1.
+	private sourceOn(list: PageDisplayList, geometry: PagedGeometry, key: ParagraphKey): number {
+		const story = geometry.story.story.story.index
+		let sources = this.sources.get(list)
+
+		if (sources === undefined) {
+			sources = new Map()
+
+			for (let source = 0; source < list.sourceCount; source++) {
+				const paragraph = ref(list.sourceParts[source] ?? 0, list.sourceInts[source * SOURCE_INTS + SourceInt.ITEM] ?? 0)
+				const known = sources.get(paragraph)
+
+				if (known === undefined) sources.set(paragraph, [source])
+				else known.push(source)
+			}
+
+			this.sources.set(list, sources)
+		}
+
+		return (
+			sources
+				.get(ref(key.part, key.item))
+				?.find(
+					source =>
+						list.sourceInts[source * SOURCE_INTS + SourceInt.REGION] === geometry.region &&
+						list.sourceInts[source * SOURCE_INTS + SourceInt.STORY] === story
+				) ?? -1
+		)
+	}
+
+	// The end of the blocks that end with `$to` (where a page's last paragraph ends), whatever follows in them that no
+	// page draws (rows the view hides). A row ends with it whatever cells follow, as those continuing a merged one.
+	private closedAfter(geometry: PagedGeometry, $to: ResolvedPos): number {
+		let end = $to.pos
+
+		for (let depth = $to.depth; depth > 0; depth--) {
+			const node = $to.node(depth)
+
+			if (node.type !== docxSchema.nodes.table_row) {
+				let after = end
+
+				for (let k = $to.indexAfter(depth); k < node.childCount; k++) {
+					const size = node.child(k).nodeSize
+
+					if (this.drawn(geometry, after, after + size)) break
+
+					after += size
+				}
+
+				if (after !== $to.end(depth)) break
+			}
+
+			end = $to.after(depth)
+		}
+
+		return end
+	}
+
+	// Whether a page draws a paragraph of the blocks in [from, to).
+	private drawn(geometry: PagedGeometry, from: number, to: number): boolean {
+		const { story } = geometry
+		let found = false
+
+		story.document.nodesBetween(from, to, (node, pos) => {
+			if (!found && node.isTextblock) {
+				const key = story.keyOf(pos, node)
+
+				found = key !== undefined && this.shownOn(geometry, key)
+			}
+
+			return !found && !node.isTextblock
+		})
+
+		return found
 	}
 
 	// The changes with an entry on page `page` of a story, added to `changes` (one per change). `seen`: the
@@ -905,7 +1106,8 @@ export class EditAnnotations {
 
 		const doc = story.session.state.doc
 		// A block's change sits at its end: the paragraph the page ends in counts whole, and the page holding the
-		// story's last paragraph the final section's change (at the story's end).
+		// story's last paragraph the final section's change (at the story's end). A cell's, a row's and a table's sit
+		// where each ends, after the last paragraph on the page.
 		const $to = doc.resolve(Math.min(doc.content.size, shown.to))
 		const last = lastTextEnd(doc)
 		const to =
@@ -913,7 +1115,7 @@ export class EditAnnotations {
 				? doc.content.size + 1
 				: $to.depth > 0 && $to.parent.isTextblock
 					? $to.end() + 1
-					: shown.to
+					: this.closedAfter(story.geometry, $to)
 
 		for (const entry of index.between(shown.from, to)) {
 			if (entry.kind <= ReviewKind.COMMENT_REFERENCE) continue
@@ -1029,6 +1231,23 @@ function paragraphStyleAt(doc: Node, pos: number): string | undefined {
 	return typeof style === "string" ? style : undefined
 }
 
+// Where the text before `pos` (a block's start) ends, or -1 when there is none.
+function textEndBefore(doc: Node, pos: number): number {
+	return Selection.findFrom(doc.resolve(pos), -1, true)?.to ?? -1
+}
+
+// Where the part of its text that `source`'s lines on page `list` show starts, or -1 without a line.
+function textStart(list: PageDisplayList, source: number): number {
+	if (list.sourceSpans !== undefined) return list.sourceSpans[source * 2] ?? -1
+
+	const { lineCount, lineInts } = list.text
+
+	for (let line = 0; line < lineCount; line++)
+		if (lineInts[line * LINE_INTS + LineInt.SOURCE] === source) return lineInts[line * LINE_INTS + LineInt.TEXT_START] ?? -1
+
+	return -1
+}
+
 // Adds an entry's place to its change: its text, or a paragraph mark's place at its paragraph's end, or a
 // block's text (a paragraph's or row's properties).
 function place(change: Change, doc: Node, entry: ReviewEntry): void {
@@ -1056,6 +1275,16 @@ function place(change: Change, doc: Node, entry: ReviewEntry): void {
 
 	if (block.end > block.start) change.ranges.push({ from: block.start, to: block.end, owner: 0 })
 	else change.points.push(block.start)
+}
+
+// Adds the boxes of a change's points on `pages`, each where `locate` places it.
+function addPoints(change: Change, pages: readonly number[], boxes: number[], locate: (point: number) => CaretBox | undefined): void {
+	for (const point of change.points) {
+		const caret = locate(point)
+
+		if (caret !== undefined && pages.includes(caret.page) && boxes.length < MAX_RECTS * BOX)
+			boxes.push(caret.page, caret.x, caret.top, caret.width ?? 0, caret.height)
+	}
 }
 
 // Boxes found (each its owner, then page, x, y, width, height) added to their owners' lists.

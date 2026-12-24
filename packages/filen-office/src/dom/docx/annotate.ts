@@ -9,10 +9,20 @@ import {
 	type PageDisplayList,
 	type StoryPart
 } from "../../core/docx/index"
-import { MAX_COMMENT_CHARS, MAX_RECTS, dateOf, preview } from "../../core/docx/model/comments"
+import { MAX_COMMENT_CHARS, MAX_RECTS, commentDateOf, preview, wallDateOf } from "../../core/docx/model/comments"
 import { commentShown, revisionShown, type RevisionMarks } from "../../core/docx/layout/styles"
 import { Ns } from "../../core/docx/model/namespaces"
-import { FRAGMENT_FLOATS, FRAGMENT_INTS, HitTester, LINE_FLOATS, LINE_INTS, LineInt, type StyleTable } from "../../core/text/index"
+import {
+	FRAGMENT_FLOATS,
+	FRAGMENT_INTS,
+	FRAGMENT_LEVEL_SHIFT,
+	FragmentInt,
+	HitTester,
+	LINE_FLOATS,
+	LINE_INTS,
+	LineInt,
+	type StyleTable
+} from "../../core/text/index"
 import type { DocxPdfComment } from "../../core/docx/pdf/types"
 import {
 	EMPTY_ANNOTATIONS,
@@ -90,7 +100,7 @@ function walkParagraph(part: StoryPart, paragraph: number, view: RevisionView): 
 }
 
 // A comment run's text as Word shows it: symbol-font characters (w:sym) as the Unicode characters they
-// draw, as layout does; field codes left out.
+// draw, as layout does; field codes and the annotations of phonetic guides left out.
 function runText(part: StoryPart, run: number): string {
 	const end = part.end(run)
 	let out = ""
@@ -122,6 +132,10 @@ function runText(part: StoryPart, run: number): string {
 
 				break
 			}
+			case Item.RubyText:
+				item = part.end(item) - 1
+
+				break
 		}
 	}
 
@@ -710,9 +724,14 @@ class Annotator {
 
 				if (collapsed ? start < lineStart || start > lineEnd : end <= lineStart || start >= lineEnd) continue
 
+				const from = Math.max(start, lineStart)
+				const to = Math.min(end, lineEnd)
+
+				if (!collapsed && this.hit !== undefined && this.fragmentRects(page, source, line, from, to, first)) continue
+
 				const lf = line * LINE_FLOATS
-				const x0 = this.xAt(page, source, line, Math.max(start, lineStart))
-				const x1 = collapsed ? x0 : this.xAt(page, source, line, Math.min(end, lineEnd))
+				const x0 = this.xAt(page, source, line, from)
+				const x1 = collapsed ? x0 : this.xAt(page, source, line, to)
 
 				this.rectPages.push(page.index)
 				this.rectFloats.push(Math.min(x0, x1), text.lineFloats[lf] ?? 0, Math.abs(x1 - x0), text.lineFloats[lf + 1] ?? 0)
@@ -720,6 +739,47 @@ class Annotator {
 				if (collapsed) return
 			}
 		}
+	}
+
+	// On a line with right-to-left text, the boxes of [from, to) per fragment, in the text's order (the first holds its
+	// start); false on another, or where none covers any of it.
+	private fragmentRects(page: PageDisplayList, source: number, line: number, from: number, to: number, first: number): boolean {
+		const text = page.text
+		const start = text.lineInts[line * LINE_INTS + LineInt.FIRST_FRAGMENT] ?? 0
+		const end = start + (text.lineInts[line * LINE_INTS + LineInt.FRAGMENT_COUNT] ?? 0)
+		let mixed = false
+
+		for (let f = start; f < end && !mixed; f++) mixed = rightToLeft(text, f)
+
+		if (!mixed) return false
+
+		const startOf = (f: number): number => text.fragmentInts[f * FRAGMENT_INTS + FragmentInt.TEXT_START] ?? 0
+		const endOf = (f: number): number => text.fragmentInts[f * FRAGMENT_INTS + FragmentInt.TEXT_END] ?? 0
+		const fragments: number[] = []
+
+		for (let f = start; f < end; f++) if (startOf(f) < to && endOf(f) > from) fragments.push(f)
+
+		fragments.sort((a, b) => startOf(a) - startOf(b))
+
+		for (const f of fragments) {
+			if (this.rectPages.length - first >= MAX_RECTS) break
+
+			const x = text.fragmentFloats[f * FRAGMENT_FLOATS] ?? 0
+			const width = text.fragmentFloats[f * FRAGMENT_FLOATS + 1] ?? 0
+			const x0 = this.xAt(page, source, line, Math.max(from, startOf(f)))
+			// The fragment's own end: the place of that offset is where the next fragment starts.
+			const x1 = to < endOf(f) ? this.xAt(page, source, line, to) : rightToLeft(text, f) ? x : x + width
+
+			this.rectPages.push(page.index)
+			this.rectFloats.push(
+				Math.min(x0, x1),
+				text.lineFloats[line * LINE_FLOATS] ?? 0,
+				Math.abs(x1 - x0),
+				text.lineFloats[line * LINE_FLOATS + 1] ?? 0
+			)
+		}
+
+		return fragments.length > 0
 	}
 
 	// Where the text after a position starts: at a wrap, the end of one line and the start of the next, on the next one.
@@ -756,6 +816,10 @@ class Annotator {
 	private xAt(page: PageDisplayList, source: number, line: number, offset: number): number {
 		return this.hit?.xAtOffset(page.text, line, page.sourceTexts[source] ?? "", offset) ?? xAt(page, line, offset)
 	}
+}
+
+function rightToLeft(text: PageDisplayList["text"], fragment: number): boolean {
+	return (((text.fragmentInts[fragment * FRAGMENT_INTS + FragmentInt.INFO] ?? 0) >> FRAGMENT_LEVEL_SHIFT) & 1) === 1
 }
 
 // The first index whose value is above `value` in an ascending list.
@@ -949,7 +1013,7 @@ function pdfCommentsAt(model: DocxModel, annotator: Annotator, filter: RevisionM
 
 			return {
 				author: comment?.author ?? "",
-				date: dateOf(comment?.dateUtc ?? comment?.date),
+				date: comment === undefined ? "" : commentDateOf(comment),
 				text: comment === undefined ? "" : commentPlainText(commentParagraphsOf(model, comment.story))
 			}
 		},
@@ -1074,7 +1138,7 @@ export function collectAnnotations(
 			id: comment.id,
 			author: author(comment.author),
 			initials: comment.initials?.trim() ?? "",
-			date: dateOf(comment.dateUtc ?? comment.date),
+			date: commentDateOf(comment),
 			paragraphs: commentParagraphsOf(model, comment.story),
 			parent: comment.parentId === undefined ? -1 : (byId.get(comment.parentId) ?? -1),
 			done: comment.done,
@@ -1093,7 +1157,7 @@ export function collectAnnotations(
 			kind: described.kind,
 			target: described.target,
 			author: author(model.string(table.author[row] ?? -1)),
-			date: dateOf(model.string(table.date[row] ?? -1)),
+			date: wallDateOf(model.string(table.date[row] ?? -1)),
 			text:
 				described.kind === "formatting" || described.target !== "text"
 					? ""

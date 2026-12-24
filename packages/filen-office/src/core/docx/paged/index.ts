@@ -74,7 +74,8 @@ export {
 	type DocxKeyRun,
 	type KeyLike
 } from "./keys"
-export { tableBorderOf, tableCellEdgeOf, type DocxCellEdgeTarget, type DocxTableBorder } from "../edit/tables/hits"
+export { tableBorderCaret, tableBorderOf, tableCellEdgeOf, type DocxCellEdgeTarget, type DocxTableBorder } from "../edit/tables/hits"
+export { commentDateOf } from "../model/comments"
 export * from "./annotations"
 export * from "./uiQueries"
 export { docxRulerOf, sameDocxRuler, type DocxRulerArea, type DocxRulerEdge, type DocxRulerGeometry } from "./ruler"

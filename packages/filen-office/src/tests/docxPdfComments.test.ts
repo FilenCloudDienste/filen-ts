@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import { bytesSource } from "../core/opc/index"
 import type { DocxEngineServices } from "../dom/docx/index"
 import { inThreadEditingHost } from "../dom/docx/editing"
@@ -93,6 +93,8 @@ describe("PDF export of a document's comments", () => {
 	})
 
 	it("writes each comment as a note where its text starts, replies threaded under it, on the page it is on", async () => {
+		vi.stubEnv("TZ", "Asia/Tokyo")
+
 		const bytes = await exported({ markup: "simple" })
 		const text = objectsText(bytes)
 		const [first, second] = await annotationsOf(bytes)
@@ -116,7 +118,8 @@ describe("PDF export of a document's comments", () => {
 		// At "world" on the first line, right of "Hello ".
 		expect(rect[0]).toBeGreaterThan(72)
 		expect(rect[3]).toBeGreaterThan(600)
-		expect(note?.["modificationDate"]).toBe("D:20240101000000Z")
+		// Midnight on the author's clock (w:date names no zone, whatever its "Z" says), as an instant.
+		expect(note?.["modificationDate"]).toBe("D:20231231150000Z")
 	})
 
 	it("keeps only what Show Markup shows: threads by their first comment's author, changes by kind and author", async () => {

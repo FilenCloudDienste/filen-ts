@@ -15,7 +15,13 @@ import { CheckIcon, MessageSquareTextIcon, MoreHorizontalIcon, XIcon } from "luc
 import { cn } from "@filen/shared"
 import { isImeKeydown, isMacPlatform, matchesCombo } from "@filen/shared/keymap"
 import type { DocxEditorCommand } from "@filen/office/core/docx/edit"
-import type { DocxCommentThread, DocxComment as LiveComment, EditAnnotationRevision, PagedEditor } from "@filen/office/core/docx/paged"
+import {
+	commentDateOf,
+	type DocxCommentThread,
+	type DocxComment as LiveComment,
+	type EditAnnotationRevision,
+	type PagedEditor
+} from "@filen/office/core/docx/paged"
 import { markupInfo, revisionColor, type DocxMarkupMode } from "@filen/office/dom/docx"
 import type { DocxObjectPress, DocxPageOverlay } from "@filen/office/react/docx/editor"
 import type { DocxAuthorGate } from "@/features/preview/components/docxAuthorGate.logic"
@@ -103,7 +109,7 @@ function authorColor(authors: readonly string[], name: string | undefined): stri
 }
 
 function commentDate(comment: LiveComment): string {
-	return reviewDate(comment.dateUtc ?? comment.date)
+	return reviewDate(commentDateOf(comment))
 }
 
 // Mod+Enter (Cmd on a Mac, Ctrl elsewhere) submits a comment field, Escape cancels it; neither while an input method

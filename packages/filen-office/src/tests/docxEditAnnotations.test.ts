@@ -1,10 +1,18 @@
 import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
+import type { Node } from "prosemirror-model"
 import { TextSelection } from "prosemirror-state"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { RevisionView, type DocxPackage } from "@filen/office/core/docx"
 import type { DocxEditContext } from "@filen/office/core/docx/edit"
-import { EditAnnotations, type EditAnnotationData, type PagedEditor } from "@filen/office/core/docx/paged"
+import {
+	EditAnnotations,
+	RESIDENT_MARGIN,
+	commentDateOf,
+	docxComments,
+	type EditAnnotationData,
+	type PagedEditor
+} from "@filen/office/core/docx/paged"
 import { saveDocx } from "@filen/office/core/docx/write"
 import { RECT_FLOATS, type DocxAnnotations } from "@filen/office/dom/docx"
 import { collectAnnotations } from "../dom/docx/annotate"
@@ -111,6 +119,22 @@ const ANNOTATED = buildDocx({
 		p("Third paragraph"),
 	comments:
 		'<w:comment w:id="1" w:author="Bo" w:date="2020-01-01T00:00:00Z" w:initials="B"><w:p><w:r><w:t>First</w:t></w:r></w:p></w:comment>'
+})
+
+describe("collectAnnotations", () => {
+	it("shows a comment's phonetic guide as its base text", async () => {
+		const ruby =
+			"<w:r><w:ruby><w:rubyPr/><w:rt><w:r><w:t>かんじ</w:t></w:r></w:rt><w:rubyBase><w:r><w:t>漢字</w:t></w:r></w:rubyBase></w:ruby></w:r>"
+		const data = await viewerAnnotations(
+			buildDocx({
+				body: '<w:p><w:commentRangeStart w:id="1"/><w:r><w:t>text</w:t></w:r><w:commentRangeEnd w:id="1"/><w:r><w:commentReference w:id="1"/></w:r></w:p>',
+				comments: `<w:comment w:id="1" w:author="Bo"><w:p><w:r><w:t xml:space="preserve">Nice </w:t></w:r>${ruby}</w:p></w:comment>`
+			}),
+			RevisionView.Markup
+		)
+
+		expect(data.comments[0]?.paragraphs.map(paragraph => paragraph.map(run => run.text).join(""))).toEqual(["Nice 漢字"])
+	})
 })
 
 describe("live annotations (EditAnnotations)", () => {
@@ -794,9 +818,9 @@ describe("changes inside equations", () => {
 			.sort((a, b) => String(a).localeCompare(String(b)))
 
 		expect(changes).toEqual([
-			["deletion", "Bob", "2026-02-02T11:00:00Z", ""],
-			["insertion", "Ada", "2026-01-01T10:00:00Z", ""],
-			["insertion", "Bob", "2026-02-02T11:00:00Z", ""]
+			["deletion", "Bob", "2026-02-02T11:00:00", ""],
+			["insertion", "Ada", "2026-01-01T10:00:00", ""],
+			["insertion", "Bob", "2026-02-02T11:00:00", ""]
 		])
 		expect(data.revisions.every(revision => revision.rectCount > 0)).toBe(true)
 	})
@@ -995,6 +1019,417 @@ describe("change boxes kept per page", () => {
 		expect(boxed).not.toHaveBeenCalled()
 		expect(rects(kept)).toEqual(rects(new EditAnnotations(editor).read(mounted)))
 		annotations.dispose()
+	})
+})
+
+describe("tracked changes and comments on evicted pages", () => {
+	const LINE = "the parties agree that the supplier shall deliver the goods in accordance with the schedule "
+	const BOB = 'w:author="Bob" w:date="2026-01-01T00:00:00Z"'
+
+	// How many pages are laid out again from here on: every one, and those of them kept.
+	function layouts(editor: PagedEditor): { all: number; kept: number } {
+		const layout = editor.layout
+		const counts = { all: 0, kept: 0 }
+		const restore = layout.restore.bind(layout)
+		const peekRange = layout.peekRange.bind(layout)
+
+		vi.spyOn(layout, "restore").mockImplementation((first, last) => {
+			const pages = restore(first, last)
+
+			counts.kept += pages.length
+
+			return pages
+		})
+		vi.spyOn(layout, "peekRange").mockImplementation((first, last) => {
+			const pages = peekRange(first, last)
+
+			counts.all += pages.size
+
+			return pages
+		})
+
+		return counts
+	}
+
+	const boxesOf = (data: EditAnnotationData): unknown[] =>
+		data.revisions.map(revision => [
+			revision.id,
+			revision.kind,
+			revision.target,
+			[...data.rectPages.subarray(revision.firstRect, revision.firstRect + revision.rectCount)],
+			[...data.rectFloats.subarray(revision.firstRect * RECT_FLOATS, (revision.firstRect + revision.rectCount) * RECT_FLOATS)]
+		])
+
+	it("boxes every change laying each page out a few times, not once per change", { timeout: 60_000 }, async () => {
+		const kinds = [
+			(id: number) => `<w:ins w:id="${String(id)}" ${BOB}><w:r><w:t xml:space="preserve"> added ${String(id)}</w:t></w:r></w:ins>`,
+			(id: number) =>
+				`<w:del w:id="${String(id)}" ${BOB}><w:r><w:delText xml:space="preserve"> removed ${String(id)}</w:delText></w:r></w:del>`
+		]
+		let body = ""
+
+		for (let k = 0; k < 560; k++) {
+			const mark = k % 14 === 7 ? `<w:pPr><w:rPr><w:ins w:id="${String(5000 + k)}" ${BOB}/></w:rPr></w:pPr>` : ""
+			const change = k % 7 === 0 ? (kinds[(k / 7) % 2]?.(k + 1) ?? "") : ""
+
+			body += `<w:p>${mark}<w:r><w:t xml:space="preserve">${String(k)} ${LINE.repeat(4)}</w:t></w:r>${change}</w:p>`
+		}
+
+		const { editor } = await open(buildDocx({ body }))
+
+		for (const view of [RevisionView.Final, RevisionView.Markup]) {
+			editor.setView(view)
+			// Every page laid out: boxed change by change.
+			await settleAll(editor)
+
+			const pages = allPages(editor)
+			const resident = new EditAnnotations(editor).read(pages, { comments: false })
+
+			expect(pages.length).toBeGreaterThan(4 * RESIDENT_MARGIN)
+			expect(resident.revisions.length).toBe(120)
+			editor.setVisible(0, 0)
+			await Promise.resolve()
+			expect(editor.pageInfo(pages.length - 1)?.resident).toBe(false)
+
+			const counts = layouts(editor)
+			const read = new EditAnnotations(editor).read(pages, { comments: false })
+
+			expect(counts.kept).toBe(0)
+			expect(counts.all).toBeLessThanOrEqual(3 * pages.length)
+			expect(boxesOf(read)).toEqual(boxesOf(resident))
+			vi.restoreAllMocks()
+		}
+	})
+
+	it("lays no far page out again to box a page that shows none of a few comments", { timeout: 60_000 }, async () => {
+		let body = ""
+		let comments = ""
+
+		for (let k = 0; k < 560; k++) {
+			if (k > 2) {
+				body += p(`${String(k)} ${LINE.repeat(4)}`)
+
+				continue
+			}
+
+			const id = `w:id="${String(k)}"`
+			// Text hidden in Final, one that starts at a position between blocks, and one without a range.
+			const text = k === 0 ? `<w:del w:id="900" ${BOB}><w:r><w:delText>gone</w:delText></w:r></w:del>` : "<w:r><w:t>text</w:t></w:r>"
+			const reference = `<w:r><w:commentReference ${id}/></w:r>`
+
+			body +=
+				k === 2
+					? `<w:p><w:r><w:t>point</w:t></w:r>${reference}</w:p>`
+					: k === 1
+						? `<w:commentRangeStart ${id}/><w:p>${text}<w:commentRangeEnd ${id}/>${reference}</w:p>`
+						: `<w:p><w:r><w:t xml:space="preserve">Kept </w:t></w:r><w:commentRangeStart ${id}/>${text}<w:commentRangeEnd ${id}/>${reference}</w:p>`
+			comments += `<w:comment ${id} w:author="Ada" w:date="2026-01-01T00:00:00Z">${p("note")}</w:comment>`
+		}
+
+		const { editor } = await open(buildDocx({ body, comments }))
+
+		editor.setView(RevisionView.Final)
+		await settleAll(editor)
+		expect(editor.pageCount).toBeGreaterThan(4 * RESIDENT_MARGIN)
+		editor.setVisible(0, 0)
+		await Promise.resolve()
+
+		const annotations = new EditAnnotations(editor)
+
+		expect(annotations.read([0]).comments.map(comment => comment.rectCount)).toEqual([1, 1, 1])
+
+		const counts = layouts(editor)
+		let laidOut = 0
+
+		for (let page = 20; page < 30; page++) {
+			editor.setVisible(page, page)
+			await Promise.resolve()
+
+			const before = counts.all
+
+			expect(annotations.read([page - 1, page, page + 1]).comments.map(comment => comment.rectCount)).toEqual([0, 0, 0])
+			laidOut += counts.all - before
+		}
+
+		expect(laidOut).toBe(0)
+		annotations.dispose()
+	})
+
+	// A table longer than what one read keeps, its first row repeated on every page: each twelfth row has a change, and
+	// each 600th and the header row a comment at a point too. The changes are inserted text, text a view hides and
+	// paragraph marks, one of them the header row's.
+	async function repeatedHeader(): Promise<PagedEditor> {
+		const cell = (content: string): string => `<w:tc><w:tcPr/>${content}</w:tc>`
+		let rows = ""
+		let comments = ""
+
+		for (let k = 0; k < 2400; k++) {
+			const id = String(k)
+			const by = `w:id="${String(5000 + k)}" ${BOB}`
+			const kind = k === 0 ? 2 : k % 12 === 0 ? (k / 12) % 3 : -1
+			const mark = kind === 2 ? `<w:pPr><w:rPr><w:ins ${by}/></w:rPr></w:pPr>` : ""
+			const change =
+				kind === 0
+					? `<w:ins ${by}><w:r><w:t>added</w:t></w:r></w:ins>`
+					: kind === 1
+						? `<w:del ${by}><w:r><w:delText>removed</w:delText></w:r></w:del>`
+						: ""
+			const reference = k % 600 === 0 ? `<w:r><w:commentReference w:id="${id}"/></w:r>` : ""
+
+			if (reference !== "")
+				comments += `<w:comment w:id="${id}" w:author="Ada" w:date="2026-01-01T00:00:00Z">${p("note")}</w:comment>`
+
+			rows +=
+				`<w:tr>${k === 0 ? "<w:trPr><w:tblHeader/></w:trPr>" : ""}` +
+				`${cell(`<w:p>${mark}<w:r><w:t>Row ${id}</w:t></w:r>${change}${reference}</w:p>`)}${cell(p("b"))}</w:tr>`
+		}
+
+		const { editor } = await open(
+			buildDocx({
+				body:
+					'<w:tbl><w:tblPr><w:tblW w:w="5000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="2500"/><w:gridCol w:w="2500"/></w:tblGrid>' +
+					`${rows}</w:tbl>${p("end")}`,
+				comments
+			})
+		)
+
+		editor.setView(RevisionView.Final)
+		await settleAll(editor)
+		expect(editor.pageCount).toBeGreaterThan(32)
+
+		return editor
+	}
+
+	it("boxes the changes of a table that repeats its header row laying each page out a few times", { timeout: 60_000 }, async () => {
+		const editor = await repeatedHeader()
+		const pages = allPages(editor)
+		const resident = new EditAnnotations(editor).read(pages)
+
+		expect(resident.revisions.length).toBe(200)
+		editor.setVisible(0, 0)
+		await Promise.resolve()
+
+		const counts = layouts(editor)
+		const read = new EditAnnotations(editor).read(pages, { comments: false })
+
+		expect(counts.kept).toBe(0)
+		expect(counts.all).toBeLessThanOrEqual(3 * pages.length)
+		expect(boxesOf(read)).toEqual(boxesOf(resident))
+		vi.restoreAllMocks()
+	})
+
+	it("lays no far page out again for the rows between a page and the header row it repeats", { timeout: 60_000 }, async () => {
+		const editor = await repeatedHeader()
+		const pages = allPages(editor)
+		const reader = new EditAnnotations(editor)
+		// What each page shows, read with every page laid out.
+		const shown = (data: EditAnnotationData, page: number): unknown[] => [
+			data.comments.filter(comment =>
+				data.rectPages.subarray(comment.firstRect, comment.firstRect + comment.rectCount).includes(page)
+			).length,
+			data.revisions
+				.filter(revision => data.rectPages.subarray(revision.firstRect, revision.firstRect + revision.rectCount).includes(page))
+				.map(revision => revision.id)
+		]
+		const all = reader.read(pages)
+		const counts = layouts(editor)
+		const annotations = new EditAnnotations(editor)
+		let laidOut = 0
+
+		expect(all.comments.map(comment => comment.rectCount)).toEqual([1, 1, 1, 1])
+
+		for (let page = 20; page < 26; page++) {
+			editor.setVisible(page, page)
+			await Promise.resolve()
+
+			const before = counts.all + counts.kept
+			const data = annotations.read([page - 1, page, page + 1])
+
+			laidOut += counts.all + counts.kept - before
+			expect(shown(data, page)).toEqual(shown(all, page))
+		}
+
+		expect(laidOut).toBe(0)
+		vi.restoreAllMocks()
+	})
+
+	it("passes over the comments of earlier pages without looking each one up", async () => {
+		const COUNT = 100
+		let body = ""
+		let comments = ""
+
+		for (let k = 0; k <= COUNT; k++) {
+			const id = `w:id="${String(k)}"`
+
+			// Each at a point; the last one between blocks, drawn at the start of the page after it.
+			body +=
+				k === COUNT
+					? `<w:commentRangeStart ${id}/><w:p><w:pPr><w:pageBreakBefore/></w:pPr><w:r><w:t>last</w:t></w:r></w:p>`
+					: `<w:p><w:r><w:t>text</w:t></w:r><w:r><w:commentReference ${id}/></w:r></w:p>`
+			comments += `<w:comment ${id} w:author="Ada" w:date="2026-01-01T00:00:00Z">${p("note")}</w:comment>`
+		}
+
+		const { editor } = await open(buildDocx({ body, comments }))
+
+		await settleAll(editor)
+
+		const annotations = new EditAnnotations(editor)
+		const page = editor.pageCount - 1
+
+		// What does not depend on the page.
+		annotations.read([0])
+
+		const resolve = vi.spyOn(Object.getPrototypeOf(editor.session.state.doc) as Node, "resolve")
+		const drawn = annotations.read([page]).comments.filter(comment => comment.rectCount > 0)
+
+		expect(resolve.mock.calls.length).toBeLessThan(COUNT / 4)
+		expect(drawn.map(comment => comment.id)).toEqual([String(COUNT)])
+		vi.restoreAllMocks()
+		annotations.dispose()
+	})
+})
+
+describe("changes of the table rows a page ends with", () => {
+	const BY = 'w:author="Bob" w:date="2026-01-01T00:00:00Z"'
+	const cell = (content: string, properties = ""): string => `<w:tc><w:tcPr>${properties}</w:tcPr>${content}</w:tc>`
+	const table = (rows: string, properties = ""): string =>
+		`<w:tbl><w:tblPr><w:tblW w:w="5000" w:type="dxa"/>${properties}</w:tblPr>` +
+		`<w:tblGrid><w:gridCol w:w="2500"/><w:gridCol w:w="2500"/></w:tblGrid>${rows}</w:tbl>`
+	const insertedRow = (id: number): string => `<w:trPr><w:ins w:id="${String(id)}" ${BY}/></w:trPr>`
+	const NEXT = "<w:p><w:pPr><w:pageBreakBefore/></w:pPr><w:r><w:t>next</w:t></w:r></w:p>"
+	const TABLE_CHANGE = `<w:tblPrChange w:id="5" ${BY}><w:tblPr/></w:tblPrChange>`
+
+	// The changes of table blocks an editor lists, each with the pages its boxes are on.
+	async function tableChanges(body: string, view: RevisionView = RevisionView.Markup): Promise<{ kind: string; pages: number[] }[]> {
+		const bytes = buildDocx({ body })
+		const { editor } = await open(bytes)
+
+		editor.setView(view)
+		await settleAll(editor)
+
+		const data = new EditAnnotations(editor).read(allPages(editor))
+		const viewer = await viewerAnnotations(bytes, view)
+
+		// The viewer gives the changes of a hidden row a place too.
+		const compared = ({ kind }: { readonly kind: string }): boolean => view === RevisionView.Markup || kind === "formatting"
+
+		expect(data.revisions.filter(compared).length).toBe(viewer.revisions.filter(compared).length)
+
+		return data.revisions
+			.filter(revision => revision.target === "table")
+			.map(revision => ({
+				kind: revision.kind,
+				pages: [...new Set(data.rectPages.subarray(revision.firstRect, revision.firstRect + revision.rectCount))]
+			}))
+	}
+
+	it("lists a tracked row at the end of every page", async () => {
+		const rows = Array.from(
+			{ length: 120 },
+			(_, k) => `<w:tr>${insertedRow(k + 1)}${cell(p(`row ${String(k)}`))}${cell(p("b"))}</w:tr>`
+		)
+		const changes = await tableChanges(p("before") + table(rows.join("")) + p("after"))
+
+		expect(changes).toHaveLength(120)
+		expect(new Set(changes.flatMap(change => change.pages)).size).toBeGreaterThan(1)
+	})
+
+	it("lists the change of a table that ends its page, nested tables too", async () => {
+		const row = `<w:tr>${cell(p("a"))}${cell(p("b"))}</w:tr>`
+
+		expect(await tableChanges(p("before") + table(row, TABLE_CHANGE) + NEXT)).toEqual([{ kind: "formatting", pages: [0] }])
+		expect(
+			await tableChanges(
+				p("before") + table(`<w:tr>${insertedRow(9)}${cell(p("a"))}${cell(table(row) + p("end"))}</w:tr>`, TABLE_CHANGE) + NEXT
+			)
+		).toEqual([
+			{ kind: "insertion", pages: [0] },
+			{ kind: "formatting", pages: [0] }
+		])
+	})
+
+	it("lists a tracked last row whose last cell continues a merged one", async () => {
+		const merged = (value: string): string => `<w:vMerge${value}/>`
+		const rows =
+			`<w:tr>${cell(p("top"))}${cell(p("merged"), merged(' w:val="restart"'))}</w:tr>` +
+			`<w:tr>${insertedRow(9)}${cell(p("low"))}${cell("<w:p/>", merged(""))}</w:tr>`
+
+		expect(await tableChanges(p("before") + table(rows, TABLE_CHANGE) + NEXT)).toEqual([
+			{ kind: "insertion", pages: [0] },
+			{ kind: "formatting", pages: [0] }
+		])
+	})
+
+	it("lists the change of a table whose last rows the view hides", async () => {
+		const row = `<w:tr>${cell(p("a"))}${cell(p("b"))}</w:tr>`
+		const gone = (id: number): string => {
+			const text = `<w:p><w:del w:id="${String(id + 1)}" ${BY}><w:r><w:delText>gone</w:delText></w:r></w:del></w:p>`
+
+			return `<w:tr><w:trPr><w:del w:id="${String(id)}" ${BY}/></w:trPr>${cell(text)}${cell(text)}</w:tr>`
+		}
+		const formatting = [{ kind: "formatting", pages: [0] }]
+		const inner = table(row + gone(20), TABLE_CHANGE.replace('w:id="5"', 'w:id="6"'))
+
+		expect(await tableChanges(p("before") + table(row + gone(10) + gone(12), TABLE_CHANGE) + NEXT, RevisionView.Final)).toEqual(
+			formatting
+		)
+		// At every level: the page ends with the last row of a nested table that is drawn.
+		expect(
+			await tableChanges(
+				p("before") + table(`<w:tr>${cell(p("a"))}${cell(inner + p("end"))}</w:tr>${gone(30)}`, TABLE_CHANGE) + NEXT,
+				RevisionView.Final
+			)
+		).toEqual([...formatting, ...formatting])
+		// A hidden row (w:hidden) is not drawn either.
+		expect(
+			await tableChanges(
+				p("before") + table(`${row}<w:tr><w:trPr><w:hidden/></w:trPr>${cell(p("a"))}${cell(p("b"))}</w:tr>`, TABLE_CHANGE) + NEXT
+			)
+		).toEqual(formatting)
+	})
+})
+
+describe("dates shown", () => {
+	const DATED = buildDocx({
+		body:
+			'<w:p><w:commentRangeStart w:id="1"/><w:ins w:id="10" w:author="Bob" w:date="2026-03-04T16:00:00Z"><w:r><w:t>Inserted</w:t></w:r></w:ins>' +
+			'<w:commentRangeEnd w:id="1"/><w:r><w:commentReference w:id="1"/></w:r></w:p>' +
+			'<w:p><w:ins w:id="11" w:author="Cy" w:date="2026-03-04"><w:r><w:t>By day</w:t></w:r></w:ins></w:p>',
+		comments: `<w:comment w:id="1" w:author="Bo" w:date="2026-03-04T01:30:00Z">${p("First")}</w:comment>`
+	})
+	// The day a reader of the string shows.
+	const day = (date: string): string => {
+		const shown = new Date(date)
+
+		return `${String(shown.getFullYear())}-${String(shown.getMonth() + 1)}-${String(shown.getDate())}`
+	}
+
+	it.each(["Asia/Tokyo", "America/New_York", "UTC"])("are those the document names, whatever the zone (%s)", async zone => {
+		vi.stubEnv("TZ", zone)
+
+		const { editor } = await open(DATED)
+
+		editor.setView(RevisionView.Markup)
+		await settleAll(editor)
+
+		const data = new EditAnnotations(editor).read(allPages(editor))
+		const viewer = await viewerAnnotations(DATED, RevisionView.Markup)
+
+		for (const annotations of [data, viewer]) {
+			expect(annotations.revisions.map(revision => day(revision.date))).toEqual(["2026-3-4", "2026-3-4"])
+			expect(annotations.comments.map(comment => day(comment.date))).toEqual(["2026-3-4"])
+		}
+
+		// The store keeps what the file says: a save writes it back.
+		expect(docxComments(editor).threads()[0]?.comment.date).toBe("2026-03-04T01:30:00Z")
+	})
+
+	it("keep the instant of a comment whose UTC time is known", () => {
+		expect(commentDateOf({ date: "2026-03-04T16:00:00Z", dateUtc: "2026-03-04T07:00:00Z" })).toBe("2026-03-04T07:00:00Z")
+		expect(commentDateOf({ date: "2026-03-04T16:00:00Z", dateUtc: undefined })).toBe("2026-03-04T16:00:00")
+		expect(commentDateOf({ date: "2026-03-04", dateUtc: undefined })).toBe("2026-03-04T00:00:00")
+		expect(commentDateOf({ date: "someday", dateUtc: undefined })).toBe("")
+		expect(commentDateOf({ date: undefined, dateUtc: undefined })).toBe("")
 	})
 })
 

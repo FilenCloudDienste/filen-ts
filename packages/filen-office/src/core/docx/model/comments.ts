@@ -51,6 +51,20 @@ export function dateOf(value: string | undefined): string {
 	return value !== undefined && value.length <= 40 && !Number.isNaN(Date.parse(value)) ? value : ""
 }
 
+// dateOf() of a w:date, to show: its author's wall-clock time, whatever zone "Z" names after it (see minuteDate in
+// review/track.ts), so without the "Z", and a date alone at its midnight, which a reader takes as local. Not for what is
+// written back, nor for a UTC date (dateUtc).
+export function wallDateOf(value: string | undefined): string {
+	const local = dateOf(value).replace(/Z$/iu, "")
+
+	return dateOf(/^\d{4}-\d{2}-\d{2}$/u.test(local) ? `${local}T00:00:00` : local)
+}
+
+// A comment's date to show: the instant where it is known, else its w:date.
+export function commentDateOf(comment: { readonly date: string | undefined; readonly dateUtc: string | undefined }): string {
+	return comment.dateUtc === undefined ? wallDateOf(comment.date) : dateOf(comment.dateUtc)
+}
+
 function children(
 	document: XmlDocument,
 	rootGroup: Ns,
@@ -261,6 +275,7 @@ export function commentParagraphTexts(part: StoryPart, root: number): string[] {
 				}
 				case Item.Paragraph:
 				case Item.Textbox:
+				case Item.RubyText:
 					item = part.end(item) - 1
 					break
 			}
