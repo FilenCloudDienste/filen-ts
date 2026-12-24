@@ -140,6 +140,39 @@ function SearchSnippet({ snippet }: { snippet: string }) {
 	)
 }
 
+// The tag line. Its own component: the React Compiler leaves the sorted tag list unmemoized inside NoteRow, which would
+// render the row's link again on every scroll step.
+function NoteTagChips({ note }: { note: Note }) {
+	const { t } = useTranslation("notes")
+	const tags = noteRowTags(note)
+	const hiddenTags = tags.length > NOTE_ROW_MAX_TAGS ? tags.slice(NOTE_ROW_MAX_TAGS) : null
+	const hiddenTagNames = hiddenTags !== null ? hiddenTags.map(tagDisplayName).join(", ") : ""
+
+	return (
+		<span className="flex min-w-0 gap-1 overflow-hidden pt-0.5">
+			{tags.slice(0, NOTE_ROW_MAX_TAGS).map(tag => (
+				<span
+					key={tag.uuid}
+					className="min-w-0 truncate rounded-full bg-muted px-1.5 text-xs leading-4 text-muted-foreground"
+				>
+					{tagDisplayName(tag)}
+				</span>
+			))}
+			{hiddenTags !== null ? (
+				<LazyTooltip
+					label={hiddenTagNames}
+					className="flex shrink-0"
+				>
+					<span className="rounded-full bg-muted px-1.5 text-xs leading-4 text-muted-foreground tabular-nums">
+						<span aria-hidden>{t("noteMoreTags", { hidden: hiddenTags.length })}</span>
+						<span className="sr-only">{hiddenTagNames}</span>
+					</span>
+				</LazyTooltip>
+			) : null}
+		</span>
+	)
+}
+
 // One note row, shared by both sidebar views (the notes list and a tag group's expanded members). The
 // row container carries the selection state; the Link inside it is the activation target — a Link to
 // /notes/$uuid, where the uuid is a selection key, not a path hierarchy — with the pin/favorite toggles
@@ -183,9 +216,6 @@ export function NoteRow({
 				]
 					.filter(line => line !== null)
 					.join("\n")
-	const tags = note.tags.length > 0 ? noteRowTags(note) : note.tags
-	const hiddenTags = tags.length > NOTE_ROW_MAX_TAGS ? tags.slice(NOTE_ROW_MAX_TAGS) : null
-	const hiddenTagNames = hiddenTags !== null ? hiddenTags.map(tagDisplayName).join(", ") : ""
 	const offersFlags = noteOffersPinAndFavorite(note)
 	// The menu's own reasons, in its order (noteMenu.tsx).
 	const flagsDisabledTitle = inflight ? t("noteSyncing") : isOnline ? undefined : t("common:offlineActionDisabled")
@@ -278,29 +308,7 @@ export function NoteRow({
 									` · ${preview}`
 								) : null}
 							</span>
-							{tags.length > 0 ? (
-								<span className="flex min-w-0 gap-1 overflow-hidden pt-0.5">
-									{tags.slice(0, NOTE_ROW_MAX_TAGS).map(tag => (
-										<span
-											key={tag.uuid}
-											className="min-w-0 truncate rounded-full bg-muted px-1.5 text-xs leading-4 text-muted-foreground"
-										>
-											{tagDisplayName(tag)}
-										</span>
-									))}
-									{hiddenTags !== null ? (
-										<LazyTooltip
-											label={hiddenTagNames}
-											className="flex shrink-0"
-										>
-											<span className="rounded-full bg-muted px-1.5 text-xs leading-4 text-muted-foreground tabular-nums">
-												<span aria-hidden>{t("noteMoreTags", { hidden: hiddenTags.length })}</span>
-												<span className="sr-only">{hiddenTagNames}</span>
-											</span>
-										</LazyTooltip>
-									) : null}
-								</span>
-							) : null}
+							{note.tags.length > 0 ? <NoteTagChips note={note} /> : null}
 						</Link>
 						<div className="-my-0.5 flex shrink-0 items-center">
 							{offersFlags ? (

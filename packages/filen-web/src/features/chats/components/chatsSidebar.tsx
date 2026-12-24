@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react"
+import { Fragment, useEffect, useId, useRef, useState, type CSSProperties, type ReactNode } from "react"
 import { useTranslation } from "react-i18next"
 import { useNavigate, useRouterState } from "@tanstack/react-router"
 import type { Options } from "react-hotkeys-hook"
@@ -9,6 +9,7 @@ import { SearchIcon, MessagesSquareIcon, SquarePenIcon, ChevronDownIcon } from "
 import type { Chat } from "@filen/sdk-rs"
 import { cn, type BlockedUsers } from "@filen/shared"
 import { useChats } from "@/features/chats/queries/chats"
+import { blockingQueryError } from "@/queries/blockingError"
 import { useAccountQuery } from "@/queries/account"
 import {
 	buildChatList,
@@ -30,7 +31,7 @@ import { adjacentChatUuid, adjacentUnreadChatUuid, chatCommandTargets, inChatPan
 import { runMarkChatRead, runMarkChatsRead, runSetChatMuted, runSetChatsMuted } from "@/features/chats/lib/directActions"
 import { useChatsSelectionStore } from "@/features/chats/store/useChatsSelectionStore"
 import { useChatsListSelection } from "@/features/chats/hooks/useChatsListSelection"
-import { ChatRow, type ChatRowProps } from "@/features/chats/components/chatRow"
+import { ChatRow } from "@/features/chats/components/chatRow"
 import { ChatsBulkActionBar } from "@/features/chats/components/chatsBulkActionBar"
 import {
 	applyOfflineGate,
@@ -47,6 +48,7 @@ import { useIsOnline } from "@/lib/useIsOnline"
 import { errorLabel } from "@/lib/i18n/errorLabel"
 import { ignoredUnderOverlays, OUTSIDE_OVERLAYS, useAction } from "@/lib/keymap/useAction"
 import type { ListPointerSelection } from "@/lib/useListPointerSelection"
+import { useListRowHandlers } from "@/lib/useListRowHandlers"
 import { Button } from "@/components/ui/button"
 import { TooltipIconButton } from "@/components/ui/tooltipIconButton"
 import { Kbd } from "@/lib/keymap/kbd"
@@ -378,7 +380,7 @@ export function ChatsSidebar() {
 			)
 		}
 
-		if (chatsQuery.isError) {
+		if (blockingQueryError(chatsQuery) !== null) {
 			return (
 				<SidebarNotice
 					role="alert"
@@ -572,47 +574,6 @@ function ChatSectionHeader({
 	)
 }
 
-type ChatListCallbacks = Pick<ChatsVirtualListProps, "onAction" | "onPointerSelect" | "onToggleSelect">
-
-interface RowHandlerCache {
-	onAction: ChatRowProps["onAction"]
-	rowAt: (index: number) => Pick<ChatRowProps, "onPointerSelect" | "onLongPress">
-	setLatest: (callbacks: ChatListCallbacks) => void
-}
-
-// Identity-stable row handlers for the memoized ChatRow: built in the uncompiled list host below, fresh closures would
-// re-render every mounted row on each range change. Each handler is bound to its index once and calls the newest
-// callbacks when it runs (set after every commit, so before any event can reach a row).
-function createRowHandlerCache(initial: ChatListCallbacks): RowHandlerCache {
-	let latest = initial
-	const byIndex = new Map<number, Pick<ChatRowProps, "onPointerSelect" | "onLongPress">>()
-
-	return {
-		onAction: (kind, chat) => {
-			latest.onAction(kind, chat)
-		},
-		rowAt: index => {
-			let handlers = byIndex.get(index)
-
-			if (handlers === undefined) {
-				handlers = {
-					onPointerSelect: (event, pointerType) => latest.onPointerSelect(index, event, pointerType),
-					onLongPress: () => {
-						latest.onToggleSelect(index)
-					}
-				}
-
-				byIndex.set(index, handlers)
-			}
-
-			return handlers
-		},
-		setLatest: callbacks => {
-			latest = callbacks
-		}
-	}
-}
-
 // Owns the virtualized list, which re-renders it on every range change while scrolling; split out so those renders
 // stay here rather than reaching ChatsSidebar. Mounted in every state, so the list lives exactly as long as the
 // sidebar.
@@ -638,10 +599,15 @@ export function ChatsVirtualList({
 	onToggleSelect
 }: ChatsVirtualListProps) {
 	const baseId = useId()
-	const [rowHandlers] = useState(() => createRowHandlerCache({ onAction, onPointerSelect, onToggleSelect }))
+	const rowHandlers = useListRowHandlers({
+		onAction,
+		onPointerSelect,
+		onToggleSelect,
+		indexOf: rowKey => {
+			const item = items.find(({ key }) => key === rowKey)
 
-	useLayoutEffect(() => {
-		rowHandlers.setLatest({ onAction, onPointerSelect, onToggleSelect })
+			return item?.kind === "chat" ? item.index : -1
+		}
 	})
 
 	const list = useVirtualList({
@@ -684,8 +650,8 @@ export function ChatsVirtualList({
 				continue
 			}
 
-			const { chat, index } = item
-			const handlers = rowHandlers.rowAt(index)
+			const { chat } = item
+			const handlers = rowHandlers.rowFor(item.key)
 
 			options.push(
 				// Presentational: this wrapper only positions the row, and a generic container between

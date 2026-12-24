@@ -13,6 +13,8 @@ export const NOTES_ACTIONS: readonly ActionDef[] = [
 	{ id: "notes.newNote", defaultCombo: "n", scope: "notes", descriptionKey: "notes:notesNewNote" },
 	{ id: "notes.selectAll", defaultCombo: "mod+a", scope: "notes", descriptionKey: "notes:notesCommandSelectAll" },
 	{ id: "notes.clearSelection", defaultCombo: "escape", scope: "notes", descriptionKey: "common:clearSelection" },
+	// The selection's notes when it permits it, else the focused or open note. A selection of just the open note, which a
+	// click leaves behind, is none.
 	{
 		id: "notes.trash",
 		defaultCombo: "delete,backspace",
@@ -25,7 +27,7 @@ export const NOTES_ACTIONS: readonly ActionDef[] = [
 	// The note acted on: the one whose row has focus in the list, else the note on screen.
 	{ id: "notes.rename", defaultCombo: "f2", scope: "notes", descriptionKey: "notes:notesCommandRename" },
 	{ id: "notes.duplicate", defaultCombo: "mod+shift+d", scope: "notes", descriptionKey: "notes:notesCommandDuplicate" },
-	// The selection's notes when it permits it, else the focused or open note, if it is in the trash.
+	// As notes.trash, for notes in the trash.
 	{
 		id: "notes.deletePermanently",
 		defaultCombo: "shift+delete",

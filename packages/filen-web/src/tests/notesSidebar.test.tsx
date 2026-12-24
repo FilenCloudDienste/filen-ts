@@ -1,18 +1,34 @@
 // @vitest-environment jsdom
 
 // The notes sidebar's header actions: the tags empty state's New tag button is gated offline like every other
-// create-tag entry point, and Export all runs once at a time from the menu item and the shortcut alike.
+// create-tag entry point, and Export all and New note run once at a time from every trigger alike. A failed read says
+// why and offers a retry, but never takes a held list down.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
-import type { Note } from "@filen/sdk-rs"
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import type { Note, NoteTag } from "@filen/sdk-rs"
 import { mockNote } from "@/tests/fixtures/notes"
 import { testUuid } from "@/tests/support/uuid"
 import "@/lib/i18n"
 
-const { online, view, notesData, openCreateTagDialog, exportAllNotes, toastNotesExportOutcome } = vi.hoisted(() => ({
+const {
+	online,
+	view,
+	notesData,
+	failed,
+	refetchNotes,
+	refetchTags,
+	createNote,
+	openCreateTagDialog,
+	exportAllNotes,
+	toastNotesExportOutcome
+} = vi.hoisted(() => ({
 	online: { current: true },
 	view: { mode: "notes" },
-	notesData: { current: [] as Note[] },
+	notesData: { current: [] as Note[] | undefined },
+	failed: { notes: null as Error | null, tags: null as Error | null },
+	refetchNotes: vi.fn(() => Promise.resolve()),
+	refetchTags: vi.fn(() => Promise.resolve()),
+	createNote: vi.fn<() => Promise<{ status: "success"; item: Note }>>(),
 	openCreateTagDialog: vi.fn(),
 	exportAllNotes: vi.fn<(notes: readonly Note[]) => Promise<{ status: "success"; skipped: number }>>(),
 	toastNotesExportOutcome: vi.fn()
@@ -32,9 +48,29 @@ vi.mock("@tanstack/react-router", () => ({
 	useRouterState: () => "/notes"
 }))
 vi.mock("@/features/notes/queries/notes", () => ({
-	useNotes: () => ({ isPending: false, isError: false, data: notesData.current })
+	useNotes: () => ({
+		status: failed.notes === null ? "success" : "error",
+		isPending: false,
+		isError: failed.notes !== null,
+		error: failed.notes,
+		data: notesData.current,
+		refetch: refetchNotes
+	})
 }))
-vi.mock("@/features/notes/queries/noteTags", () => ({ useNoteTags: () => ({ isPending: false, isError: false, data: [] }) }))
+vi.mock("@/features/notes/queries/noteTags", () => ({
+	useNoteTags: () => ({
+		status: failed.tags === null ? "success" : "error",
+		isPending: false,
+		isError: failed.tags !== null,
+		error: failed.tags,
+		data: failed.tags === null ? ([] as NoteTag[]) : undefined,
+		refetch: refetchTags
+	})
+}))
+vi.mock("@/features/notes/lib/actions", async importOriginal => ({
+	...(await importOriginal<typeof import("@/features/notes/lib/actions")>()),
+	createNote
+}))
 vi.mock("@/features/notes/queries/preferences", () => ({
 	useNotesViewModeQuery: () => ({ data: view.mode }),
 	useNoteTagsSortByQuery: () => ({ data: undefined })
@@ -104,6 +140,8 @@ beforeEach(() => {
 	online.current = true
 	view.mode = "notes"
 	notesData.current = []
+	failed.notes = null
+	failed.tags = null
 })
 
 afterEach(() => {
@@ -186,6 +224,89 @@ describe("Export all", () => {
 			expect(exportAllNotes).toHaveBeenCalledTimes(2)
 		}
 	)
+})
+
+describe("New note", () => {
+	function pressNewNoteShortcut(): void {
+		fireEvent.keyDown(document.body, { key: "n", code: "KeyN" })
+		fireEvent.keyUp(document.body, { key: "n", code: "KeyN" })
+	}
+
+	it.each(["resolve", "reject"] as const)(
+		"creates one note for overlapping button and shortcut triggers, and another once it settled (%s)",
+		async settle => {
+			const run = deferred<{ status: "success"; item: Note }>()
+
+			createNote.mockReturnValueOnce(run.promise)
+			renderSidebar()
+
+			const button = screen.getByRole("button", { name: "New note" })
+
+			fireEvent.click(button)
+			fireEvent.click(button)
+			pressNewNoteShortcut()
+			expect(createNote).toHaveBeenCalledOnce()
+
+			await act(async () => {
+				if (settle === "resolve") {
+					run.resolve({ status: "success", item: mockNote({ uuid: testUuid("a") }) })
+				} else {
+					run.reject(new Error("boom"))
+				}
+
+				await run.promise.catch(() => undefined)
+			})
+
+			createNote.mockResolvedValueOnce({ status: "success", item: mockNote({ uuid: testUuid("b") }) })
+			pressNewNoteShortcut()
+			await waitFor(() => {
+				expect(createNote).toHaveBeenCalledTimes(2)
+			})
+		}
+	)
+})
+
+describe("a failed read", () => {
+	it("says why and retries the notes", () => {
+		notesData.current = undefined
+		failed.notes = new Error("Disk full")
+		renderSidebar()
+
+		expect(screen.getByRole("alert").textContent).toContain("Disk full")
+		fireEvent.click(screen.getByRole("button", { name: "Try again" }))
+		expect(refetchNotes).toHaveBeenCalledOnce()
+		expect(refetchTags).not.toHaveBeenCalled()
+	})
+
+	it("retries the tags in the tags view", () => {
+		view.mode = "tags"
+		failed.tags = new Error("Disk full")
+		renderSidebar()
+
+		fireEvent.click(screen.getByRole("button", { name: "Try again" }))
+		expect(refetchTags).toHaveBeenCalledOnce()
+		expect(refetchNotes).not.toHaveBeenCalled()
+	})
+
+	it("keeps the notes it holds when a background refresh fails", () => {
+		notesData.current = [mockNote({ uuid: testUuid("a") })]
+		failed.notes = new Error("Disk full")
+		renderSidebar()
+
+		expect(screen.queryByRole("alert")).toBeNull()
+		expect(document.querySelector("ul")).not.toBeNull()
+	})
+})
+
+describe("the more options menu", () => {
+	it("gives every entry an icon", async () => {
+		renderSidebar()
+		await openMoreMenu()
+
+		for (const item of screen.getAllByRole("menuitem")) {
+			expect(item.querySelector("svg"), item.textContent).not.toBeNull()
+		}
+	})
 })
 
 describe("NotesSidebar write keys offline", () => {

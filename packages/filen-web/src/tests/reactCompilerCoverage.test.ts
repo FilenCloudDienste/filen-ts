@@ -458,6 +458,7 @@ describe("React Compiler coverage", () => {
 		["src/features/audio/components/audioPlayerBar.tsx", "TrackTitle"],
 		// Mounted by every row and tile of the click-to-select lists.
 		["src/lib/useTouchLongPress.ts", "useTouchLongPress"],
+		["src/lib/useListRowHandlers.ts", "useListRowHandlers"],
 		["src/features/photos/components/photoTile.tsx", "PhotoTile"],
 		["src/features/notes/components/noteRow.tsx", "NoteRow"],
 		["src/features/chats/components/chatRow.tsx", "ChatRow"],

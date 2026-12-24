@@ -30,6 +30,8 @@ import { ChatsSidebar } from "@/features/chats/components/chatsSidebar"
 import { plainErrorDTO } from "@/lib/sdk/errors"
 import { registerAllActions } from "@/lib/keymap/actions"
 import { liveActionIds } from "@/lib/keymap/liveActions"
+import { mockChat } from "@/tests/fixtures/sdk"
+import { testUuid } from "@/tests/support/uuid"
 
 registerAllActions()
 
@@ -47,6 +49,7 @@ describe("ChatsSidebar load error", () => {
 			data: undefined,
 			isPending: false,
 			isError: true,
+			status: "error",
 			error: plainErrorDTO("Disk full"),
 			refetch
 		})
@@ -60,6 +63,22 @@ describe("ChatsSidebar load error", () => {
 		fireEvent.click(screen.getByRole("button", { name: "Try again" }))
 
 		expect(refetch).toHaveBeenCalledOnce()
+	})
+
+	it("keeps the conversations it holds when a background refresh fails", () => {
+		useChats.mockReturnValue({
+			data: [mockChat({ uuid: testUuid("a"), participants: [] })],
+			isPending: false,
+			isError: true,
+			status: "error",
+			error: plainErrorDTO("Disk full"),
+			refetch: vi.fn()
+		})
+
+		render(createElement(ChatsSidebar))
+
+		expect(screen.queryByRole("alert")).toBeNull()
+		expect(screen.getByRole("group", { name: "Conversations" })).toBeDefined()
 	})
 })
 

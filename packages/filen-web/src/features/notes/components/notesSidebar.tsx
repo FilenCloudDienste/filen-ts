@@ -24,6 +24,7 @@ import {
 	TagIcon,
 	MoreHorizontalIcon,
 	UploadIcon,
+	DownloadIcon,
 	ArrowDownNarrowWideIcon
 } from "lucide-react"
 import type { Note, NoteTag } from "@filen/sdk-rs"
@@ -32,6 +33,7 @@ import { useNotes } from "@/features/notes/queries/notes"
 import { useNoteTags } from "@/features/notes/queries/noteTags"
 import { useNotesViewModeQuery, useNoteTagsSortByQuery } from "@/features/notes/queries/preferences"
 import { useAccountQuery } from "@/queries/account"
+import { blockingQueryError } from "@/queries/blockingError"
 import { useBlockedUsers } from "@/features/contacts/hooks/useBlockedUsers"
 import { setNotesViewMode, DEFAULT_NOTES_VIEW_MODE, setNoteTagsSortBy, type NotesViewMode } from "@/features/notes/lib/preferences"
 import { tagDisplayName, isNoteUndecryptable } from "@/features/notes/lib/sort"
@@ -54,6 +56,7 @@ import {
 import { createNote } from "@/features/notes/lib/actions"
 import { exportAllNotes, toastNotesExportOutcome, type ExportAllOutcome } from "@/features/notes/lib/export"
 import { asErrorDTO } from "@/lib/sdk/errors"
+import { errorLabel } from "@/lib/i18n/errorLabel"
 import { createFailedAs, notesTrashActivity, runNoteCreateActivity } from "@/features/notes/lib/activity"
 import { runBulkActivity } from "@/lib/activity/activity"
 import { importNoteFromFile } from "@/features/notes/lib/import"
@@ -76,6 +79,7 @@ import { availableNoteAction, isNoteActionOfflineGated, type NoteActionId } from
 import type { Options } from "react-hotkeys-hook"
 import { canBulkDeleteNotes } from "@/features/notes/components/notesBulkActionBar.logic"
 import type { ListPointerSelection } from "@/lib/useListPointerSelection"
+import { useListRowHandlers } from "@/lib/useListRowHandlers"
 import { useIsSidebarPanelVisible } from "@/features/shell/lib/sidebarPanelVisibility"
 import { ResizableSidebarPanel } from "@/features/shell/components/sidebarPanel"
 import { NoteRow } from "@/features/notes/components/noteRow"
@@ -141,7 +145,7 @@ export function TagGroupRow({
 	onCreateNoteInTag
 }: {
 	row: Extract<NotesSidebarRow, { kind: "tag" }>
-	onToggle: () => void
+	onToggle: (uuid: string) => void
 	onTagAction: (kind: NoteTagDialogKind, tag: NoteTag) => void
 	onCreateNoteInTag: (created: Note) => void
 }) {
@@ -152,6 +156,7 @@ export function TagGroupRow({
 	// opening an empty popup. Its label is styled apart so a real tag a user named "Untagged" stays
 	// distinguishable.
 	const isVirtual = isUntaggedTagUuid(row.tag.uuid)
+	const count = t("notesTagCount", { count: row.noteCount })
 
 	const trigger = (
 		<button
@@ -159,7 +164,11 @@ export function TagGroupRow({
 			aria-expanded={row.expanded}
 			data-notes-row=""
 			aria-label={t(row.expanded ? "notesTagCollapse" : "notesTagExpand", { name })}
-			onClick={onToggle}
+			// Described, not named: the toggle's accessible name stays its bare label, which hides its content.
+			aria-description={row.tag.favorite ? `${t("notesTagFavorite")}, ${count}` : count}
+			onClick={() => {
+				onToggle(row.tag.uuid)
+			}}
 			className="group flex w-full items-center gap-1.5 rounded-xl px-2.5 py-2 text-left focus-ring transition-colors outline-none app-region-no-drag hover:bg-sidebar-accent/60"
 		>
 			<ChevronRightIcon className={cn("size-3.5 shrink-0 text-muted-foreground transition-transform", row.expanded && "rotate-90")} />
@@ -167,12 +176,12 @@ export function TagGroupRow({
 			<span className={cn("min-w-0 flex-1 truncate text-sm font-medium", isVirtual && "text-muted-foreground italic")}>{name}</span>
 			{row.tag.favorite ? (
 				<StarIcon
-					aria-label={t("notesTagFavorite")}
+					aria-hidden="true"
 					className="size-3 shrink-0 text-amber-500"
 				/>
 			) : null}
 			<span
-				aria-label={t("notesTagCount", { count: row.noteCount })}
+				aria-hidden="true"
 				className="shrink-0 text-xs text-muted-foreground tabular-nums"
 			>
 				{row.noteCount}
@@ -312,6 +321,7 @@ export function NotesSidebar() {
 	const [expandedTags, setExpandedTags] = useState<ReadonlySet<string>>(() => new Set())
 	const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null)
 	const importInputRef = useRef<HTMLInputElement | null>(null)
+	const creatingNoteRef = useRef(false)
 	const exportingAllRef = useRef(false)
 	const [exportingAll, setExportingAll] = useState(false)
 	// The header holding the filter field notes.search focuses (ListFilterInput takes no ref).
@@ -379,6 +389,18 @@ export function NotesSidebar() {
 	}
 	const selection = useNotesListSelection({ notes: selectableNotes, resetKey: viewMode, selectionCount: liveSelectedNotes.length })
 
+	// A plain click selects the note it opens; a note opened any other way (created, imported, duplicated, browser
+	// history) must not leave the one clicked before it selected. Two or more were picked on purpose and stay.
+	const dropStaleSelection = useEffectEvent(() => {
+		if (selectedUuid !== "" && liveSelectedNotes.length === 1 && liveSelectedNotes[0]?.uuid !== selectedUuid) {
+			useNotesSelectionStore.getState().clearSelectedNotes()
+		}
+	})
+
+	useEffect(() => {
+		dropStaleSelection()
+	}, [selectedUuid])
+
 	async function handleViewModeChange(next: NotesViewMode): Promise<void> {
 		if (next === viewMode) {
 			return
@@ -394,17 +416,28 @@ export function NotesSidebar() {
 
 	// Target of every "open the note just created/duplicated" path, including the tag-menu's
 	// create-then-tag round trip (noteMenu.tsx).
-	async function openNote(note: Note): Promise<void> {
-		await navigate({ to: "/notes/$uuid", params: { uuid: note.uuid } })
+	function openNote(note: Note): void {
+		void navigate({ to: "/notes/$uuid", params: { uuid: note.uuid } })
 	}
 
+	// One New note at a time, from the button, the shortcut and the palette alike: nothing opens until the create
+	// resolves, and a second trigger meanwhile would leave an extra empty note behind. A rejection reopens the gate too;
+	// the activity has shown it by then.
 	async function handleNewNote(): Promise<void> {
+		if (creatingNoteRef.current) {
+			return
+		}
+
+		creatingNoteRef.current = true
+
 		const created = await runNoteCreateActivity(t("notesCreating"), async () =>
 			createFailedAs(await createNote(), t("notesCreateError"))
-		)
+		).catch(() => null)
+
+		creatingNoteRef.current = false
 
 		if (created !== null) {
-			await openNote(created)
+			openNote(created)
 		}
 	}
 
@@ -438,7 +471,7 @@ export function NotesSidebar() {
 		)
 
 		if (imported !== null) {
-			await openNote(imported)
+			openNote(imported)
 		}
 	}
 
@@ -523,32 +556,46 @@ export function NotesSidebar() {
 			dialogHost.openNoteDialog(descriptor.dialogKind, note)
 		} else {
 			void runNoteDirectAction(note, descriptor.id, t, duplicated => {
-				void openNote(duplicated)
+				openNote(duplicated)
 			})
 		}
 
 		return true
 	}
 
-	// Def in features/notes/lib/keymap.ts. A selection (shown only with the panel in sight) is trashed as the bulk bar
-	// does, when it offers Trash at all (canBulkTrashNotes, its own gate); with none, the focused note, else the open one,
-	// as its menu's Trash does. Unconfirmed: the toast offers Undo. preventDefault only once it acts: Backspace still has
-	// a "go back" default in some engines.
+	// The selection the trash keys act on, null for the key's own note: only one that shows, so with the panel in sight
+	// and wearing the ring. A click also selects the note it opens, which shows no ring and must not win over the row
+	// the focus has moved to since.
+	function trashKeySelection(): Note[] | null {
+		const ringed = multiSelectionRingUuids(
+			liveSelectedNotes.map(note => note.uuid),
+			selectedUuid
+		)
+
+		return panelVisible && ringed.size > 0 ? liveSelectedNotes : null
+	}
+
+	// Def in features/notes/lib/keymap.ts. A selection (trashKeySelection) is trashed as the bulk bar does, when it offers
+	// Trash at all (canBulkTrashNotes, its own gate); without one, the focused note, else the open one, as its menu's Trash
+	// does. Unconfirmed: the toast offers Undo. preventDefault only once it acts: Backspace still has a "go back" default
+	// in some engines.
 	useAction(
 		"notes.trash",
 		keyboardEvent => {
-			if (panelVisible && liveSelectedNotes.length > 0) {
-				if (!canBulkTrashNotes(aggregateNoteSelectionFlags(liveSelectedNotes, currentUserId, isNoteUndecryptable))) {
+			const selectedNotes = trashKeySelection()
+
+			if (selectedNotes !== null) {
+				if (!canBulkTrashNotes(aggregateNoteSelectionFlags(selectedNotes, currentUserId, isNoteUndecryptable))) {
 					return
 				}
 
 				keyboardEvent.preventDefault()
-				void runBulkActivity(notesTrashActivity(liveSelectedNotes))
+				void runBulkActivity(notesTrashActivity(selectedNotes))
 
 				return
 			}
 
-			if (runNoteKey(noteWithUuid(rowNoteUuid(keyboardEvent.target) ?? selectedUuid), "trash")) {
+			if (runNoteKey(keyTargetNote(keyboardEvent), "trash")) {
 				keyboardEvent.preventDefault()
 			}
 		},
@@ -561,13 +608,15 @@ export function NotesSidebar() {
 	useAction(
 		"notes.deletePermanently",
 		keyboardEvent => {
-			if (panelVisible && liveSelectedNotes.length > 0) {
-				if (!canBulkDeleteNotes(aggregateNoteSelectionFlags(liveSelectedNotes, currentUserId, isNoteUndecryptable))) {
+			const selectedNotes = trashKeySelection()
+
+			if (selectedNotes !== null) {
+				if (!canBulkDeleteNotes(aggregateNoteSelectionFlags(selectedNotes, currentUserId, isNoteUndecryptable))) {
 					return
 				}
 
 				keyboardEvent.preventDefault()
-				dialogHost.openBulkDialog("deleteSelected", liveSelectedNotes)
+				dialogHost.openBulkDialog("deleteSelected", selectedNotes)
 
 				return
 			}
@@ -695,12 +744,24 @@ export function NotesSidebar() {
 			)
 		}
 
-		if (activeQuery.isError) {
+		if (blockingQueryError(activeQuery) !== null) {
 			return (
 				<SidebarNotice
 					role="alert"
 					icon={<StickyNoteIcon />}
 					title={t("notesLoadError")}
+					description={errorLabel(activeQuery.error)}
+					action={
+						<Button
+							size="sm"
+							variant="outline"
+							onClick={() => {
+								void activeQuery.refetch()
+							}}
+						>
+							{t("common:tryAgain")}
+						</Button>
+					}
 				/>
 			)
 		}
@@ -834,6 +895,7 @@ export function NotesSidebar() {
 										void handleExportAll()
 									}}
 								>
+									<DownloadIcon />
 									{t("notesExportAllAction")}
 								</DropdownMenuItem>
 								<DropdownMenuItem
@@ -998,7 +1060,7 @@ interface NotesSidebarListProps {
 	searchHits: NoteSearchHits | undefined
 	selectableIndexByRowKey: ReadonlyMap<string, number>
 	onToggleTag: (uuid: string) => void
-	onOpenNote: (note: Note) => Promise<void>
+	onOpenNote: (note: Note) => void
 	onTagAction: (kind: NoteTagDialogKind, tag: NoteTag) => void
 	onNoteAction: (kind: NoteActionDialogKind, note: Note) => void
 	onPointerSelect: ListPointerSelection["handlePointerSelect"]
@@ -1056,6 +1118,14 @@ function NotesSidebarList({
 		},
 		// The pinned header is read off the range at render.
 		scrollState: true
+	})
+
+	// The index comes from the row's own key: a note under several expanded tags has a row, and an index, in each.
+	const rowHandlers = useListRowHandlers({
+		onAction: onNoteAction,
+		onPointerSelect,
+		onToggleSelect,
+		indexOf: rowKey => selectableIndexByRowKey.get(rowKey) ?? -1
 	})
 
 	// The pinned header's <li>, set by its ref below.
@@ -1180,6 +1250,7 @@ function NotesSidebarList({
 				}
 
 				const sticky = virtualRow.index === stickyIndex
+				const handlers = rowHandlers.rowFor(sidebarRowKey(row))
 
 				return (
 					<li
@@ -1204,13 +1275,9 @@ function NotesSidebarList({
 						) : row.kind === "tag" ? (
 							<TagGroupRow
 								row={row}
-								onToggle={() => {
-									onToggleTag(row.tag.uuid)
-								}}
+								onToggle={onToggleTag}
 								onTagAction={onTagAction}
-								onCreateNoteInTag={created => {
-									void onOpenNote(created)
-								}}
+								onCreateNoteInTag={onOpenNote}
 							/>
 						) : (
 							<NoteRow
@@ -1225,16 +1292,10 @@ function NotesSidebarList({
 								inflight={inflightUuids.has(row.note.uuid)}
 								saveFailed={failedUuids.has(row.note.uuid)}
 								snippet={searchHits?.body.get(row.note.uuid)?.snippet}
-								onAction={onNoteAction}
-								onDuplicated={duplicated => {
-									void onOpenNote(duplicated)
-								}}
-								onPointerSelect={(event, pointerType) =>
-									onPointerSelect(selectableIndexByRowKey.get(sidebarRowKey(row)) ?? -1, event, pointerType)
-								}
-								onLongPress={() => {
-									onToggleSelect(selectableIndexByRowKey.get(sidebarRowKey(row)) ?? -1)
-								}}
+								onAction={rowHandlers.onAction}
+								onDuplicated={onOpenNote}
+								onPointerSelect={handlers.onPointerSelect}
+								onLongPress={handlers.onLongPress}
 							/>
 						)}
 					</li>

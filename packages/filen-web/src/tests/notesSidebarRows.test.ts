@@ -55,10 +55,10 @@ function renderNoteRow(
 	)
 }
 
-function renderTagRow(expanded: boolean) {
+function renderTagRow(expanded: boolean, favorite = false) {
 	return render(
 		createElement(TagGroupRow, {
-			row: { kind: "tag", tag: mockNoteTag({ name: "Recipes" }), noteCount: 2, expanded },
+			row: { kind: "tag", tag: mockNoteTag({ name: "Recipes", favorite }), noteCount: 2, expanded },
 			onToggle: () => undefined,
 			onTagAction: () => undefined,
 			onCreateNoteInTag: () => undefined
@@ -122,6 +122,18 @@ describe("notes sidebar rows — list + disclosure semantics", () => {
 
 		expect(toggleOf(expanded.container).getAttribute("aria-expanded")).toBe("true")
 		expect(toggleOf(expanded.container).getAttribute("aria-label")).toBe("Collapse Recipes")
+	})
+
+	it("describes the tag toggle by its note count, and its favorite mark", () => {
+		const plain = renderTagRow(false)
+
+		expect(toggleOf(plain.container).getAttribute("aria-description")).toBe("2 notes")
+
+		cleanup()
+
+		const favorite = renderTagRow(false, true)
+
+		expect(toggleOf(favorite.container).getAttribute("aria-description")).toBe("Favorite tag, 2 notes")
 	})
 })
 
