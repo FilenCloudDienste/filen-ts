@@ -105,10 +105,22 @@ describe("verifyPdfSignatures", () => {
 	})
 
 	it("rejects a signature dictionary a later revision redefined", async () => {
-		const signature = await only("isa-redefined-sig.pdf")
+		// The new dictionary's range covers the whole file.
+		expect(await only("isa-redefined-sig.pdf")).toMatchObject({ state: "invalid", invalidReason: "dictionaryChanged" })
+	})
 
-		expect(signature.state).toBe("invalid")
-		expect(["byteRange", "dictionaryChanged"]).toContain(signature.invalidReason)
+	it("rejects a redefined signature dictionary that keeps the signed range", async () => {
+		const text = new TextDecoder("latin1").decode(fixture("isa-redefined-sig.pdf"))
+		const [signed = "", redefined = ""] = text.match(/\/ByteRange \[[^\]]*\]/g) ?? []
+		const at = text.lastIndexOf(redefined)
+		const kept = signed.replace(/ (\d+)\]/, (_, length: string) => ` ${length.padStart(5)}]`)
+
+		expect(kept).toHaveLength(redefined.length)
+
+		const bytes = Uint8Array.from(text.slice(0, at) + kept + text.slice(at + redefined.length), char => char.charCodeAt(0))
+		const [signature] = (await verifyBytes(bytes)).signatures
+
+		expect(signature).toMatchObject({ state: "invalid", invalidReason: "dictionaryChanged" })
 	})
 
 	it.each([

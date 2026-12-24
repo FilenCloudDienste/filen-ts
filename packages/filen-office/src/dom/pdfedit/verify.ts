@@ -63,6 +63,8 @@ const MAX_CHANGED_OBJECTS = 100_000
 const TRAILING_CHECK_BYTES = 64 * 1024
 // /I: the indices of a choice field's chosen options, written with its /V.
 const FORM_KEYS = new Set(["V", "I", "AS", "AP", "M"])
+// What a writer notes about itself in the document information on every save.
+const INFO_SAVE_KEYS = new Set(["ModDate", "Producer"])
 const ACROFORM_FORM_KEYS = new Set(["NeedAppearances", "DR", "DA"])
 // How often a walk over every object of a revision looks at the abort signal.
 const ABORT_CHECK_OBJECTS = 4096
@@ -107,6 +109,11 @@ interface ChangeContext {
 	readonly roles: SignedRoles
 	readonly rootNum: number | null
 	readonly acroFormNum: number | null
+	// The form's /Fields array when it is its own object, the same one in both revisions, and the signed revision
+	// refers to it from nowhere else.
+	readonly fieldsNum: number | null
+	// The signed revision's document information, when only its trailer refers to it.
+	readonly infoNum: number | null
 	// New objects (absent from the signed revision) that a signed object already refers to: adding one changes what
 	// the signed revision shows.
 	readonly shadowed: boolean
@@ -246,37 +253,64 @@ function renderedObjects(revision: PDFDocument, pages: ReadonlySet<number>, sign
 	return seen
 }
 
-// Whether any object of the signed revision (or its trailer) refers to one of `wanted`: object numbers it does not
-// define, so the reference reads as null at signing and as whatever a later revision adds there after. References
-// are read from each object's serialization; a string that merely looks like one only errs towards "changed".
-function referencesAny(revision: PDFDocument, wanted: ReadonlySet<number>, signal: VerifyPdfSignaturesOptions["signal"]): boolean {
-	if (wanted.size === 0) return false
+interface References {
+	// Whether anything refers to one of the `missing` objects.
+	readonly shadowed: boolean
+	// The `watched` objects referred to exactly once.
+	readonly single: ReadonlySet<number>
+}
 
-	const refers = (serialized: string): boolean => {
-		for (const match of serialized.matchAll(/(\d+) \d+ R/g)) if (wanted.has(Number(match[1]))) return true
+// One pass over every object of the signed revision and its trailer. `missing`: object numbers it does not define, so
+// a reference to one reads as null at signing and as whatever a later revision adds there after. `watched`: objects
+// whose references are counted. References are read from each object's serialization; a string that merely looks like
+// one only errs towards "changed", and so does an object that cannot be loaded.
+function scanReferences(
+	revision: PDFDocument,
+	missing: ReadonlySet<number>,
+	watched: readonly number[],
+	signal: VerifyPdfSignaturesOptions["signal"]
+): References {
+	const uses = new Map(watched.map(objectNum => [objectNum, 0]))
+	let shadowed = false
 
-		return false
+	if (missing.size === 0 && uses.size === 0) return { shadowed, single: new Set() }
+
+	const count = (serialized: string): void => {
+		for (const match of serialized.matchAll(/(\d+) \d+ R/g)) {
+			const target = Number(match[1])
+			const used = uses.get(target)
+
+			if (missing.has(target)) shadowed = true
+			if (used !== undefined) uses.set(target, used + 1)
+		}
 	}
 
-	if (refers(revision.getTrailer().toString(true))) return true
+	count(revision.getTrailer().toString(true))
 
-	const count = revision.countObjects()
+	const objects = revision.countObjects()
 
-	for (let objectNum = 1; objectNum < count; objectNum++) {
+	for (let objectNum = 1; objectNum < objects; objectNum++) {
 		if (objectNum % ABORT_CHECK_OBJECTS === 0 && signal?.aborted === true) throw new Error("aborted")
 
-		let serialized: string
-
 		try {
-			serialized = revision.newIndirect(objectNum).resolve().toString(true)
-		} catch {
-			return true
-		}
+			const object = revision.newIndirect(objectNum)
+			const value = object.resolve()
 
-		if (refers(serialized)) return true
+			count(value.toString(true))
+
+			// A cross-reference stream repeats the trailer.
+			if (uses.size > 0 && object.isStream() && name(ref(value, "Type")) === "XRef") {
+				const info = num(ref(value, "Info"))
+				const used = info === null ? undefined : uses.get(info)
+
+				if (info !== null && used !== undefined) uses.set(info, used - 1)
+			}
+		} catch {
+			return { shadowed: true, single: new Set() }
+		}
 	}
 
-	return false
+	return { shadowed, single: new Set([...uses].filter(([, used]) => used === 1).map(([objectNum]) => objectNum)) }
 }
 
 function changedKeys(before: PDFObject, after: PDFObject): Set<string> {
@@ -368,8 +402,8 @@ function annotsChanges(before: PDFObject, after: PDFObject, context: ChangeConte
 }
 
 function fieldsChanges(before: PDFObject, after: PDFObject, context: ChangeContext): PdfChange[] {
-	const old = entries(before).indirect
-	const current = entries(after).indirect
+	const { indirect: old, direct: oldDirect } = entries(before)
+	const { indirect: current, direct: currentDirect } = entries(after)
 	const changes: PdfChange[] = []
 
 	for (const item of current) {
@@ -382,6 +416,10 @@ function fieldsChanges(before: PDFObject, after: PDFObject, context: ChangeConte
 	}
 
 	if ([...old].some(item => !current.has(item))) changes.push({ kind: "content" })
+
+	// No writer signs through a field written into the array itself: any difference among those is content.
+	if (oldDirect.size !== currentDirect.size || [...oldDirect].some(([key, items]) => currentDirect.get(key)?.length !== items.length))
+		changes.push({ kind: "content" })
 
 	return changes
 }
@@ -404,21 +442,50 @@ function annotationChange(objectNum: number, context: ChangeContext): PdfChange 
 	return formChange(appearance.field)
 }
 
+function formDictChanges(keys: ReadonlySet<string>, before: PDFObject, after: PDFObject, context: ChangeContext): PdfChange[] {
+	return [...keys].flatMap((key): PdfChange[] => {
+		if (key === "Fields") return fieldsChanges(ref(before, "Fields"), ref(after, "Fields"), context)
+		if (key === "SigFlags") return [{ kind: "signature" }]
+
+		return [{ kind: ACROFORM_FORM_KEYS.has(key) ? "form" : "content" }]
+	})
+}
+
+function catalogChanges(keys: ReadonlySet<string>, before: PDFObject, after: PDFObject, context: ChangeContext): PdfChange[] {
+	return [...keys].flatMap((key): PdfChange[] => {
+		if (key === "DSS") return [{ kind: "dss" }]
+
+		if (key === "AcroForm") {
+			const oldForm = ref(before, key)
+			const form = ref(after, key)
+
+			// A form written inline in both revisions; one added, removed, moved or pointed elsewhere is content.
+			if ([oldForm, form].every(value => num(value) === null && value.isDictionary()))
+				return formDictChanges(changedKeys(oldForm, form), oldForm, form, context)
+		}
+
+		return [{ kind: "content" }]
+	})
+}
+
+// Whether only what a writer notes about itself changed in the document information, as strings written in place.
+function onlySaveInfo(keys: ReadonlySet<string>, before: PDFObject, after: PDFObject): boolean {
+	const directString = (value: PDFObject): boolean => num(value) === null && value.isString()
+
+	return [...keys].every(key => {
+		const old = ref(before, key)
+
+		return INFO_SAVE_KEYS.has(key) && (old.isNull() || directString(old)) && directString(ref(after, key))
+	})
+}
+
 function dictChanges(objectNum: number, before: PDFObject, after: PDFObject, context: ChangeContext): PdfChange[] {
 	const keys = changedKeys(before, after)
 
 	if (keys.size === 0) return []
 
-	if (objectNum === context.rootNum) return [...keys].map(key => ({ kind: key === "DSS" ? "dss" : "content" }))
-
-	if (objectNum === context.acroFormNum) {
-		return [...keys].flatMap((key): PdfChange[] => {
-			if (key === "Fields") return fieldsChanges(ref(before, "Fields"), ref(after, "Fields"), context)
-			if (key === "SigFlags") return [{ kind: "signature" }]
-
-			return [{ kind: ACROFORM_FORM_KEYS.has(key) ? "form" : "content" }]
-		})
-	}
+	if (objectNum === context.rootNum) return catalogChanges(keys, before, after, context)
+	if (objectNum === context.acroFormNum) return formDictChanges(keys, before, after, context)
 
 	const { roles } = context
 
@@ -442,7 +509,11 @@ function dictChanges(objectNum: number, before: PDFObject, after: PDFObject, con
 		return [formChange(field)]
 	}
 
-	return [annotationChange(objectNum, context) ?? { kind: "content" }]
+	const annotation = annotationChange(objectNum, context)
+
+	if (annotation !== null) return [annotation]
+
+	return objectNum === context.infoNum && onlySaveInfo(keys, before, after) ? [] : [{ kind: "content" }]
 }
 
 function classifyObject(objectNum: number, context: ChangeContext): PdfChange[] {
@@ -471,8 +542,10 @@ function classifyObject(objectNum: number, context: ChangeContext): PdfChange[] 
 	if (after.isArray() && before.isArray()) {
 		if (after.toString(true) === before.toString(true)) return []
 
-		// An indirect /Annots array of a signed page; any other array is content.
-		return context.roles.annotsArrays.has(objectNum) ? annotsChanges(before, after, context) : [{ kind: "content" }]
+		// An indirect /Annots array of a signed page or the form's /Fields array; any other array is content.
+		if (context.roles.annotsArrays.has(objectNum)) return annotsChanges(before, after, context)
+
+		return objectNum === context.fieldsNum ? fieldsChanges(before, after, context) : [{ kind: "content" }]
 	}
 
 	if (after.isDictionary() && before.isDictionary()) return dictChanges(objectNum, before, after, context)
@@ -777,13 +850,24 @@ function changesAfter(
 
 	try {
 		const added = new Set([...nums].filter(objectNum => deref(revision.newIndirect(objectNum)).isNull()))
+		const formFields = (of: PDFDocument): number | null => num(ref(of.getTrailer(), "Root", "AcroForm", "Fields"))
+		const fieldsNum = formFields(revision)
+		const infoNum = num(ref(revision.getTrailer(), "Info"))
+		const { shadowed, single } = scanReferences(
+			revision,
+			added,
+			[fieldsNum, infoNum].filter(objectNum => objectNum !== null).filter(objectNum => nums.has(objectNum)),
+			signal
+		)
 		const changeContext: ChangeContext = {
 			document,
 			revision,
 			roles: signedRoles(revision, signal),
 			rootNum: context.rootNum,
 			acroFormNum: context.acroFormNum,
-			shadowed: referencesAny(revision, added, signal)
+			fieldsNum: fieldsNum !== null && single.has(fieldsNum) && formFields(document) === fieldsNum ? fieldsNum : null,
+			infoNum: infoNum !== null && single.has(infoNum) ? infoNum : null,
+			shadowed
 		}
 
 		// A new catalog, encryption or information: new objects then matter whether or not a changed object refers to

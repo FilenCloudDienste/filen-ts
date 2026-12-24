@@ -191,10 +191,6 @@ class PdfWriter {
 		this.parts.push(bytes)
 		this.size = bytes.length
 	}
-
-	get length(): number {
-		return this.size
-	}
 }
 
 const ID = "[<0123456789ABCDEF0123456789ABCDEF> <0123456789ABCDEF0123456789ABCDEF>]"
@@ -268,13 +264,19 @@ function cmsSign(data: Buffer, options: SignOptions): Buffer {
 	return ossl(args)
 }
 
+// Fixed-width, so writing the range in moves no offset.
+const BYTE_RANGE_PLACEHOLDER = "/ByteRange [0 0000000000 0000000000 0000000000]"
+
+function writeByteRange(bytes: Buffer, at: number, range: readonly [number, number, number, number]): void {
+	bytes.write(`/ByteRange [${range.join(" ")}]`.padEnd(BYTE_RANGE_PLACEHOLDER.length, " "), at, "latin1")
+}
+
 // Appends a signing revision: the signature dictionary with placeholders, then ByteRange and Contents patched.
 function sign(pdf: PdfWriter, options: SignOptions): void {
 	const sigNum = pdf.objectCount + 1
 	const fieldNum = options.fieldNum ?? 7
 	const subFilter = options.subFilter ?? "ETSI.CAdES.detached"
 	const reference = options.reference === undefined ? "" : ` /Reference [${options.reference}]`
-	const placeholder = "/ByteRange [0 0000000000 0000000000 0000000000]"
 	const filter =
 		subFilter === "ETSI.RFC3161"
 			? "/Type /DocTimeStamp"
@@ -282,7 +284,7 @@ function sign(pdf: PdfWriter, options: SignOptions): void {
 
 	pdf.object(
 		sigNum,
-		`<< ${filter} /Filter /Adobe.PPKLite /SubFilter /${subFilter}${reference} ${placeholder} /Contents <${"0".repeat(CONTENTS_BYTES * 2)}> >>`
+		`<< ${filter} /Filter /Adobe.PPKLite /SubFilter /${subFilter}${reference} ${BYTE_RANGE_PLACEHOLDER} /Contents <${"0".repeat(CONTENTS_BYTES * 2)}> >>`
 	)
 	pdf.object(
 		fieldNum,
@@ -306,10 +308,8 @@ function sign(pdf: PdfWriter, options: SignOptions): void {
 	const gt = bytes.indexOf(latin1(">"), lt) + 1
 	const actual = [0, lt, gt, bytes.length - gt] as const
 	const range = options.range?.(actual) ?? actual
-	const text = `/ByteRange [${range.join(" ")}]`
-	const rangeAt = bytes.indexOf(latin1(placeholder), sigAt)
 
-	bytes.write(text.padEnd(placeholder.length, " "), rangeAt, "latin1")
+	writeByteRange(bytes, bytes.indexOf(latin1(BYTE_RANGE_PLACEHOLDER), sigAt), range)
 
 	const data = Buffer.concat([bytes.subarray(range[0], range[0] + range[1]), bytes.subarray(range[2], range[2] + range[3])])
 	const der = options.cms?.(data) ?? (subFilter === "ETSI.RFC3161" ? timestampToken(data) : cmsSign(data, options))
@@ -564,14 +564,19 @@ make("isa-redefined-sig.pdf", pdf => {
 	pdf.stream(4, "", "BT /F1 24 Tf 72 760 Td (Shadowed content) Tj ET")
 	pdf.revision([4], TRAILER)
 
-	const total = pdf.length + 400
 	const lt = bytes.indexOf(latin1("/Contents <"), sigAt) + "/Contents ".length
+	const gt = lt + contents.length + 2
 
 	pdf.object(
 		sigNum,
-		`<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /ETSI.CAdES.detached /ByteRange [0 ${lt} ${lt + contents.length + 2} ${total}] /Contents <${contents}> >>`
+		`<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /ETSI.CAdES.detached ${BYTE_RANGE_PLACEHOLDER} /Contents <${contents}> >>`
 	)
 	pdf.revision([sigNum], TRAILER)
+
+	const redefined = pdf.bytes()
+
+	writeByteRange(redefined, redefined.lastIndexOf(latin1(BYTE_RANGE_PLACEHOLDER)), [0, lt, gt, redefined.length - gt])
+	pdf.replace(redefined)
 })
 // Shadow attack (hide-and-replace): the signed revision carries an unused page content; a later revision swaps it
 // in through the page dictionary only.
