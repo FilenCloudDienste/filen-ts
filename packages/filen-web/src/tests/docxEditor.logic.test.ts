@@ -855,6 +855,145 @@ describe("formatting, tables and page setup logic", () => {
 			expect(en).toHaveProperty(entry.label)
 		}
 	})
+
+	it("scales the document's own unequal columns to a changed text width for the whole document", () => {
+		const current = {
+			size: { width: 12_240, height: 15_840 },
+			orientation: "portrait" as const,
+			margins: { top: 1440, bottom: 1440, left: 1440, right: 1440, header: 720, footer: 720, gutter: 0 },
+			columns: {
+				count: 3,
+				space: 720,
+				separator: false,
+				widths: [
+					{ width: 3000, space: 720 },
+					{ width: 3000, space: 720 },
+					{ width: 1920, space: 0 }
+				]
+			},
+			verticalAlignment: "top" as const,
+			pageBorders: null,
+			mirrorMargins: false,
+			pageNumbers: { start: null, format: "decimal" as const },
+			lineNumbers: null
+		}
+		const form = { ...pageSetupForm(current), scope: "document" as const }
+		const columnsOf = (setup: typeof current, choices: typeof form) => {
+			const sent = pageSetupCommand(setup, choices, true)
+
+			expect(parseDocxEditorCommand(sent)).toBeDefined()
+
+			return sent?.type === "page.setup" ? sent.columns : undefined
+		}
+		const sides = (twips: number) => ({ ...form.margins, left: twips, right: twips })
+
+		expect(form.columnLayout).toBe("custom")
+		// 6" of text: narrower columns, the last taking what rounding leaves.
+		expect(columnsOf(current, { ...form, margins: sides(1800) })).toEqual({
+			count: 3,
+			space: 720,
+			widths: [
+				{ width: 2727, space: 720 },
+				{ width: 2727, space: 720 },
+				{ width: 1746, space: 0 }
+			]
+		})
+		// 9" of text: the turned page filled.
+		expect(columnsOf(current, { ...form, orientation: "landscape" })?.widths).toEqual([
+			{ width: 4364, space: 720 },
+			{ width: 4364, space: 720 },
+			{ width: 2792, space: 0 }
+		])
+		// The gutter takes its room before and after.
+		expect(
+			columnsOf({ ...current, margins: { ...current.margins, left: 1080, gutter: 360 } }, { ...form, margins: sides(1440) })?.widths
+		).toEqual([
+			{ width: 2864, space: 720 },
+			{ width: 2864, space: 720 },
+			{ width: 1832, space: 0 }
+		])
+		// A text width left as it is, or without room for any column: as they are.
+		expect(columnsOf(current, { ...form, margins: { ...form.margins, top: 720 } })?.widths).toEqual(current.columns.widths)
+		expect(columnsOf(current, { ...form, margins: sides(5800) })?.widths).toEqual(current.columns.widths)
+
+		// A column scaled away is none page.setup takes: every section keeps its own.
+		const narrow = {
+			...current,
+			columns: {
+				...current.columns,
+				count: 2,
+				widths: [
+					{ width: 1, space: 720 },
+					{ width: 8639, space: 0 }
+				]
+			}
+		}
+
+		expect(columnsOf(narrow, { ...form, columns: 2, margins: sides(4000) })).toBeUndefined()
+	})
+
+	it("keeps the line numbers' distance from the text when they or the whole document change", () => {
+		const numbered = (distance: number) => ({
+			size: { width: 12_240, height: 15_840 },
+			orientation: "portrait" as const,
+			margins: { top: 1440, bottom: 1440, left: 1440, right: 1440, header: 720, footer: 720, gutter: 0 },
+			columns: { count: 1, space: 720, separator: false },
+			verticalAlignment: "top" as const,
+			pageBorders: null,
+			mirrorMargins: false,
+			pageNumbers: { start: null, format: "decimal" as const },
+			lineNumbers: { countBy: 5, start: 3, distance, restart: "newPage" as const }
+		})
+		const sent = (distance: number, patch: Partial<ReturnType<typeof pageSetupForm>>) => {
+			const command = pageSetupCommand(numbered(distance), { ...pageSetupForm(numbered(distance)), ...patch }, true)
+
+			expect(parseDocxEditorCommand(command)).toBeDefined()
+
+			return command
+		}
+
+		expect(sent(720, { lineNumbers: "continuous" })).toEqual({
+			type: "page.setup",
+			lineNumbers: { countBy: 5, start: 3, distance: 720, restart: "continuous" },
+			scope: "section"
+		})
+		expect(sent(0, { scope: "document" })).toMatchObject({
+			lineNumbers: { countBy: 5, start: 3, distance: 0, restart: "newPage" }
+		})
+		expect(sent(720, { lineNumbers: null })).toMatchObject({ lineNumbers: null })
+
+		// The default stays unset, and a distance page.setup would not take is left out.
+		for (const distance of [360, -20, 40_000]) {
+			expect(sent(distance, { scope: "document" })).toMatchObject({ lineNumbers: { countBy: 5, start: 3, restart: "newPage" } })
+			expect(sent(distance, { scope: "document" })).not.toHaveProperty("lineNumbers.distance")
+		}
+	})
+
+	it("reads the page's orientation from its shape, whatever the file calls it", () => {
+		const wide = {
+			size: { width: 15_840, height: 12_240 },
+			orientation: "portrait" as const,
+			margins: { top: 1080, bottom: 1080, left: 1440, right: 1440, header: 720, footer: 720, gutter: 0 },
+			columns: { count: 1, space: 720, separator: false },
+			verticalAlignment: "top" as const,
+			pageBorders: null,
+			mirrorMargins: false,
+			pageNumbers: { start: null, format: "decimal" as const },
+			lineNumbers: null
+		}
+		const form = pageSetupForm(wide)
+
+		expect(form).toMatchObject({ width: 12_240, height: 15_840, orientation: "landscape" })
+		expect(pageSetupCommand(wide, form, true)).toBeNull()
+		expect(pageSetupCommand(wide, { ...form, verticalAlignment: "center", scope: "document" }, true)).toMatchObject({
+			size: { width: 12_240, height: 15_840 },
+			orientation: "landscape",
+			margins: form.margins
+		})
+		// A square page has no shape to tell it by.
+		expect(pageSetupForm({ ...wide, size: { width: 12_240, height: 12_240 } }).orientation).toBe("portrait")
+		expect(pageSetupForm({ ...wide, size: { width: 12_240, height: 12_240 }, orientation: "landscape" }).orientation).toBe("landscape")
+	})
 })
 
 describe("context menu and row room for pictures and links", () => {
@@ -915,6 +1054,9 @@ describe("context menu and row room for pictures and links", () => {
 		expect(outside["link.remove"]).toBeUndefined()
 		// Paragraph… opens the paragraph dialog anywhere in text.
 		expect(outside["paragraph.indent"]).toBe("input")
+		expect(contextCommands(snapshot(), false).find(command => command.info.type === "paragraph.indent")?.label).toBe(
+			"previewDocxParagraphAction"
+		)
 		expect(contextCommands(snapshot(), true).some(command => command.info.type === "paragraph.indent")).toBe(false)
 		// A new comment asks for its text, a change at the caret is accepted as it is.
 		const review = { ...REVIEW, current: "7", revisionCount: 1 }

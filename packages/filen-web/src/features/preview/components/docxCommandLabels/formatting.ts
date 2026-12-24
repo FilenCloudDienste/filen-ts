@@ -23,7 +23,7 @@ export const FORMATTING_LABELS: Required<DocxCommandLabels<"formatting">> = {
 	"color.highlight": "previewDocxHighlightColor",
 	"paragraph.lineSpacing": "previewDocxLineSpacing",
 	"paragraph.spacing": "previewDocxParagraphSpacing",
-	"paragraph.indent": "previewDocxIndents",
+	"paragraph.indent": "previewDocxParagraphAction",
 	"paragraph.hangingIndent": "previewDocxHangingIndent",
 	"paragraph.move": "previewDocxMoveParagraph",
 	"paragraph.tabs": "previewDocxTabs",

@@ -134,6 +134,9 @@ function pageBordersOf(borders: PageBorders | undefined): DocxPageBorders | null
 // The watermark the pages show, as the Watermark dialog opens with it (null: none).
 export { currentWatermark, type DocxCurrentWatermark } from "../stories/watermark"
 
+// Unequal columns scaled to a changed text width, as page.setup scales a section's own.
+export { scaledColumnWidths } from "../stories/sections"
+
 // Whether `editor`'s document keeps a page colour, page borders, vertical alignment, unequal columns and a watermark
 // (not one saved back as an OpenDocument text).
 export function pageDesignSupportedOf(editor: PagedEditor): boolean {
@@ -141,7 +144,7 @@ export function pageDesignSupportedOf(editor: PagedEditor): boolean {
 }
 const NOTE_NUMBER_FORMATS: ReadonlySet<string> = new Set(DOCX_NOTE_NUMBER_FORMATS)
 // Word's line numbers' distance from the text when the file gives none ("Auto": a quarter inch, as layout takes it).
-const LINE_NUMBER_DISTANCE = 360
+export const LINE_NUMBER_DISTANCE = 360
 
 // The properties of the caret's section as edited (from the markup a save writes).
 export function caretSectionProps(editor: PagedEditor): SectionProps {

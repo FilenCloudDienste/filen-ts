@@ -2,7 +2,7 @@ import type { Node } from "prosemirror-model"
 import { TextSelection, type Transaction } from "prosemirror-state"
 import { decodeUtf8, encodeUtf8, escapeAttribute, parseXml, type XmlDocument } from "../../xml/index"
 import type { DocxNoteOptions } from "../edit/commands/notes"
-import type { DocxPageSetup } from "../edit/commands/sections"
+import type { DocxColumnWidth, DocxPageSetup } from "../edit/commands/sections"
 import type { DocxEditContext } from "../edit/context"
 import { markInternal } from "../edit/invariants/index"
 import { NO_MARKERS, NO_SOURCE, docxSchema } from "../edit/schema"
@@ -1633,29 +1633,37 @@ function textWidthLoss(margins: PageMargins): number {
 	return twips(margins.left, 1440) + twips(margins.right, 1440) + twips(margins.gutter, 0)
 }
 
-// Unequal columns that shared text `was` wide sharing text `now` wide: spacing kept, widths scaled (the last
-// takes what rounding leaves). Undefined for equal columns or a text width that did not change.
-function unequalColumns(columns: ColumnsProps, was: number, now: number): { readonly width: number; readonly space: number }[] | undefined {
+// A section's unequal columns that shared text `was` wide sharing text `now` wide (scaledColumnWidths). Undefined for
+// equal columns too.
+function unequalColumns(columns: ColumnsProps, was: number, now: number): DocxColumnWidth[] | undefined {
 	const own = columns.columns
 
-	if (columns.equalWidth !== false || own === undefined || own.length === 0 || was === now || was <= 0) return undefined
+	if (columns.equalWidth !== false || own === undefined) return undefined
 
-	const spaces = own.map((column, k) => (k < own.length - 1 ? twips(column.space, 0) : 0))
-	const spacing = spaces.reduce((sum, space) => sum + space, 0)
-	const widths = own.map(column => twips(column.width, 0))
-	const total = widths.reduce((sum, width) => sum + width, 0)
-	const room = now - spacing
+	return scaledColumnWidths(
+		own.map((column, k) => ({ width: twips(column.width, 0), space: k < own.length - 1 ? twips(column.space, 0) : 0 })),
+		was,
+		now
+	)
+}
 
-	if (total <= 0 || room <= 0) return undefined
+// `columns` (twips, the last without space after it) that shared text `was` wide sharing text `now` wide: spacing
+// kept, widths scaled (the last takes what rounding leaves). Undefined where they stay as they are: a text width that
+// did not change, or one the spacing leaves no room in.
+export function scaledColumnWidths(columns: readonly DocxColumnWidth[], was: number, now: number): DocxColumnWidth[] | undefined {
+	const total = columns.reduce((sum, column) => sum + column.width, 0)
+	const room = now - columns.reduce((sum, column) => sum + column.space, 0)
+
+	if (was === now || was <= 0 || total <= 0 || room <= 0) return undefined
 
 	let left = room
 
-	return widths.map((width, k) => {
-		const scaled = k === widths.length - 1 ? left : Math.round((width * room) / total)
+	return columns.map(({ width, space }, k) => {
+		const scaled = k === columns.length - 1 ? left : Math.round((width * room) / total)
 
 		left -= scaled
 
-		return { width: scaled, space: spaces[k] ?? 0 }
+		return { width: scaled, space }
 	})
 }
 

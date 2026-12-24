@@ -19,6 +19,7 @@ import {
 	fromTwips,
 	lengthUnit,
 	marginsPresetOf,
+	pageOrientation,
 	pageSetupCommand,
 	pageSetupForm,
 	paperOf,
@@ -162,10 +163,7 @@ function orientationOf(draft: Draft, unit: DocxLengthUnit): DocxOrientation {
 		return draft.orientation
 	}
 
-	const width = lengthOf(draft, "width", unit)
-	const height = lengthOf(draft, "height", unit)
-
-	return width > height ? "landscape" : height > width ? "portrait" : draft.orientation
+	return pageOrientation(lengthOf(draft, "width", unit), lengthOf(draft, "height", unit), draft.orientation)
 }
 
 // The draft as the dialog's choices; null while a length or the start number is no valid number.

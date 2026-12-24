@@ -3,7 +3,13 @@ import { OPS as pdfjsOps } from "pdfjs-dist/legacy/build/pdf.mjs"
 import { describe, expect, it } from "vitest"
 import { GRAPHIC_FLOATS, GRAPHIC_INTS, PageGraphic, Region, type DocumentLayout } from "@filen/office/core/docx"
 import { parseDocxEditorCommand } from "@filen/office/core/docx/edit"
-import { currentPageSetup, currentWatermark, pageDesignSupportedOf, type PagedEditor } from "@filen/office/core/docx/paged"
+import {
+	currentPageSetup,
+	currentWatermark,
+	pageDesignSupportedOf,
+	scaledColumnWidths,
+	type PagedEditor
+} from "@filen/office/core/docx/paged"
 import { saveDocx, serializeDocx, verifyDocxParts } from "@filen/office/core/docx/write"
 import { bytesSource } from "@filen/office/core/opc"
 import { FRAGMENT_INTS, LINE_INTS, LineInt } from "@filen/office/core/text"
@@ -342,6 +348,37 @@ describe("page borders, vertical alignment and unequal columns", () => {
 		expect(await editor.execute({ type: "page.setup", columns: { count: 2, space: 720 } })).toBe(true)
 		expect(currentPageSetup(editor).columns.widths).toBeUndefined()
 		editor.dispose()
+	})
+
+	it("scales unequal columns to a text width, as page.setup does itself and takes them back", async () => {
+		const own = [
+			{ width: 3000, space: 720 },
+			{ width: 3000, space: 720 },
+			{ width: 1920, space: 0 }
+		]
+		const scaled = [
+			{ width: 2727, space: 720 },
+			{ width: 2727, space: 720 },
+			{ width: 1746, space: 0 }
+		]
+
+		expect(scaledColumnWidths(own, 9360, 8640)).toEqual(scaled)
+		// The same width, and one the spacing alone fills.
+		expect(scaledColumnWidths(own, 9360, 9360)).toBeUndefined()
+		expect(scaledColumnWidths(own, 9360, 1440)).toBeUndefined()
+
+		const margins = { left: 1800, right: 1800 }
+
+		for (const columns of [undefined, { count: 3, space: 720, widths: scaled }]) {
+			const { editor } = await pagedEditor(buildDocx({ body: p("Columns") + SECTION }))
+
+			expect(await editor.execute({ type: "page.setup", columns: { count: 3, space: 720, widths: own } })).toBe(true)
+			expect(
+				await editor.execute({ type: "page.setup", margins, ...(columns === undefined ? {} : { columns }), scope: "document" })
+			).toBe(true)
+			expect(currentPageSetup(editor).columns.widths).toEqual(scaled)
+			editor.dispose()
+		}
 	})
 
 	it("records a tracked change of them in w:sectPrChange, and rejecting it takes them away again", async () => {

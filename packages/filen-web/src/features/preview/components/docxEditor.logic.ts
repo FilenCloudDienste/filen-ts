@@ -38,7 +38,13 @@ import {
 import { HIGHLIGHT_COLORS, RevisionView, applyThemeShade, applyThemeTint, hexToRgb, rgbToHsl } from "@filen/office/core/docx"
 import { DEFAULT_MARKUP_MODE, markupInfo, type DocxMarkupInfo, type DocxMarkupMode } from "@filen/office/dom/docx"
 import type { DocxEditorInteractions, DocxEditorMark, DocxObjectPress } from "@filen/office/react/docx/editor"
-import type { DocxCurrentPageSetup, DocxTableBorder, ObjectHitKind } from "@filen/office/core/docx/paged"
+import {
+	LINE_NUMBER_DISTANCE,
+	scaledColumnWidths,
+	type DocxCurrentPageSetup,
+	type DocxTableBorder,
+	type ObjectHitKind
+} from "@filen/office/core/docx/paged"
 import type { SpellingMark } from "@filen/office/core/docx/spelling"
 import type { DocxViewOnlyReason } from "@/features/preview/components/docxViewer.logic"
 import type { PreviewKey } from "@/lib/i18n"
@@ -1406,7 +1412,7 @@ export interface DocxPageSetupForm {
 	readonly mirrored: boolean
 	readonly columns: number
 	// Word's Columns presets: equal columns, two with the narrow one on the left or right, or unequal ones of the
-	// document's own (kept as they are).
+	// document's own (kept, scaled when the text width changes).
 	readonly columnLayout: DocxColumnLayout
 	readonly verticalAlignment: DocxPageAlignment
 	// A box of one border all round the page (Word's Page Borders > Box), none, or the document's own (kept).
@@ -1514,13 +1520,19 @@ function boxBorderOf(borders: DocxPageBorders | null): DocxBoxBorder | null | "c
 	return { style: top.style, size: top.size, color: top.color }
 }
 
+// The orientation of a page so wide and high (wider than tall is landscape), `square` for a square one or no size.
+export function pageOrientation(width: number, height: number, square: DocxOrientation): DocxOrientation {
+	return width > height ? "landscape" : height > width ? "portrait" : square
+}
+
 export function pageSetupForm(current: DocxCurrentPageSetup): DocxPageSetupForm {
 	const { width, height } = current.size
 
 	return {
 		width: Math.min(width, height),
 		height: Math.max(width, height),
-		orientation: current.orientation,
+		// A file may call a wide page portrait (w:orient): its width and height turn it.
+		orientation: pageOrientation(width, height, current.orientation),
 		margins: { top: current.margins.top, bottom: current.margins.bottom, left: current.margins.left, right: current.margins.right },
 		mirrored: current.mirrorMargins,
 		columns: current.columns.count,
@@ -1590,21 +1602,30 @@ export function pageSetupCommand(current: DocxCurrentPageSetup, form: DocxPageSe
 	const bordered = form.border !== "custom" && !sameBorder(form.border, before.border)
 
 	// "Whole document" gives every section the dialog's paper, margins, columns, vertical alignment, page borders and
-	// line numbers, changed or not (Word's Apply to), unequal columns no preset matches going as they are (left out
-	// where page.setup would not take them); page numbering stays each section's unless changed. A section without
+	// line numbers, changed or not (Word's Apply to), unequal columns no preset matches scaled to the text width (left
+	// out where page.setup would not take them); page numbering stays each section's unless changed. A section without
 	// borders the dialog can show gives the others none only when that was chosen (its own may be an art border it
 	// does not show).
 	const all = form.scope === "document"
 	const allDesign = all && design
-	const ownWidths =
-		current.columns.widths !== undefined && acceptedColumnWidths(current.columns.widths) ? current.columns.widths : undefined
+	const pageWidth = form.orientation === "landscape" ? form.height : form.width
+	const { gutter } = current.margins
+	const text = textWidthOf(pageWidth, form.margins, gutter)
+	const widths =
+		current.columns.widths === undefined
+			? undefined
+			: (scaledColumnWidths(current.columns.widths, textWidthOf(current.size.width, current.margins, gutter), text) ??
+				current.columns.widths)
+	const ownWidths = widths !== undefined && acceptedColumnWidths(widths) ? widths : undefined
 	const ownSpace = current.columns.space >= 0 && current.columns.space <= MAX_TWIPS ? { space: current.columns.space } : {}
 
 	if (!sized && !turned && !margins && !numbers && !lines && !columns && !mirror && !aligned && !bordered && !all) {
 		return null
 	}
 
-	const pageWidth = form.orientation === "landscape" ? form.height : form.width
+	const distance = current.lineNumbers?.distance ?? LINE_NUMBER_DISTANCE
+	// Left out for the default and where page.setup would not take it.
+	const ownDistance = distance !== LINE_NUMBER_DISTANCE && distance >= 0 && distance <= MAX_TWIPS ? { distance } : {}
 	const unequal = form.columnLayout === "left" || form.columnLayout === "right" ? form.columnLayout : undefined
 	const border = form.border === "custom" ? null : form.border
 
@@ -1617,7 +1638,7 @@ export function pageSetupCommand(current: DocxCurrentPageSetup, form: DocxPageSe
 					columns: {
 						count: 2,
 						space: COLUMN_SPACE,
-						widths: presetColumnWidths(unequal, textWidthOf(pageWidth, form.margins, current.margins.gutter))
+						widths: presetColumnWidths(unequal, text)
 					}
 				}
 			: (columns || all) && form.columnLayout === "equal"
@@ -1666,6 +1687,7 @@ export function pageSetupCommand(current: DocxCurrentPageSetup, form: DocxPageSe
 							: {
 									countBy: current.lineNumbers?.countBy ?? 1,
 									start: current.lineNumbers?.start ?? 1,
+									...ownDistance,
 									restart: form.lineNumbers
 								}
 				}

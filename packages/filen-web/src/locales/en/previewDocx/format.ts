@@ -50,8 +50,6 @@ export const previewDocxFormat = {
 	previewDocxLineSpacingValue: "{{value, number}}",
 	/** Docx editor — label of the space before/after paragraph command */
 	previewDocxParagraphSpacing: "Paragraph spacing",
-	/** Docx editor — label of the paragraph indent command */
-	previewDocxIndents: "Indents",
 	/** Docx editor — label of the hanging indent command (Ctrl+T / Ctrl+Shift+T) */
 	previewDocxHangingIndent: "Hanging indent",
 	/** Docx editor — label of the tab stops command (the Tabs dialog) */
