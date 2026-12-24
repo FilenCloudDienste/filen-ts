@@ -207,9 +207,10 @@ export function controlField(field: OverlayField): PdfFormControlField {
 	}
 }
 
-// A required field without a value (the save's warning marks it).
+// A required field without a value (the save's warning marks it). Every widget of a group holds the group's value, its
+// own on state or another's.
 export function fieldEmpty(field: OverlayField): boolean {
-	if (field.kind === "checkbox" || field.kind === "radio") return !fieldChecked(field)
+	if (field.kind === "checkbox" || field.kind === "radio") return field.value === "" || field.value === "Off"
 	if (field.kind === "combo" || field.kind === "list") return field.selected.length === 0 && field.value === ""
 
 	return field.value === ""
@@ -229,9 +230,9 @@ export function combSpacing(
 
 // The form state the overlay keeps per open document (it outlives the page overlays, which remount whenever the page
 // is drawn anew): the naming scope (one per document, so radio groups stay grouped across pages), text typed and not
-// yet committed, by widget (a change not saved yet: a save commits it first), the control that had the focus when its
-// page's overlay was taken down (given back when it mounts again), and whether a save warned about empty required
-// fields (they are marked from then on).
+// yet run by the editor, by widget (the one place it is held; a change not saved yet: a save commits it first), the
+// control that had the focus when its page's overlay was taken down (given back when it mounts again), and whether a
+// save warned about empty required fields (they are marked from then on).
 export interface FieldFocus {
 	readonly widget: number
 	readonly start: number | null
@@ -250,7 +251,7 @@ export type FormDraftEdit = (change: (session: PdfEditSessionModel) => Promise<u
 export class FormOverlaySession {
 	readonly scope: FormWidgetScope = createFormWidgetScope()
 	private readonly drafts = new Map<number, FieldDraft>()
-	// Text committed as a field's value and not run yet, by widget.
+	// Text committed as a field's value and not run yet, by widget (the latest).
 	private readonly sending = new Map<number, { readonly text: string; readonly ran: Promise<boolean> }>()
 	private refocus: FieldFocus | null = null
 	private warned = false
@@ -266,7 +267,7 @@ export class FormOverlaySession {
 
 	requiredWarned = (): boolean => this.warned
 
-	// Text typed into a field and not committed: unsaved like any change.
+	// Text typed into a field that the editor has not run: unsaved like any change.
 	drafted = (): boolean => this.drafts.size > 0
 
 	private changed(): void {
@@ -279,17 +280,45 @@ export class FormOverlaySession {
 
 	// The draft of `widget` (null: none, the field shows its value).
 	setDraft(widget: number, draft: FieldDraft | null): void {
-		const had = this.drafts.has(widget)
+		const held = this.drafts.get(widget)
+
+		if (held?.text === draft?.text && held?.page === draft?.page) return
 
 		if (draft === null) this.drafts.delete(widget)
 		else this.drafts.set(widget, draft)
 
-		if (had !== (draft !== null)) this.changed()
+		this.changed()
+	}
+
+	// Whether text committed into `widget` is on its way to the editor: the field's value is about to change.
+	committing(widget: number): boolean {
+		return this.sending.has(widget)
+	}
+
+	// `widget` is drawn on `page` with `value`: a draft of the same text has nothing left to commit, any other goes
+	// with the field to the page it is on.
+	drawn(widget: number, page: number, value: string): void {
+		const draft = this.drafts.get(widget)
+
+		if (draft === undefined) return
+
+		this.setDraft(widget, draft.text === value && !this.committing(widget) ? null : { page, text: draft.text })
+	}
+
+	// The changes are discarded: no text, no focus to give back, no required field marked. A commit still on its way
+	// changes nothing here when it ends.
+	discard(): void {
+		this.drafts.clear()
+		this.sending.clear()
+		this.refocus = null
+		this.warned = false
+		this.changed()
 	}
 
 	// Commits `text` as `widget`'s value, as one step, unless the same text is on its way to the editor already (Enter,
 	// then leaving the field, then a save, all before the editor ran it): resolves whether it ran (false: dropped or
-	// refused, and it can be committed again).
+	// refused, and it can be committed again). The draft goes once it ran, whatever the editor stored for it, unless
+	// another text was typed or committed meanwhile.
 	commitText(widget: number, page: number, text: string, edit: FormDraftEdit): Promise<boolean> {
 		const current = this.sending.get(widget)
 
@@ -313,26 +342,31 @@ export class FormOverlaySession {
 				}
 			)
 		})
-		const entry = { text, ran }
+		const entry = {
+			text,
+			ran: ran.then(done => {
+				if (this.sending.get(widget) === entry) {
+					this.sending.delete(widget)
+
+					if (done && this.drafts.get(widget)?.text === text) this.drafts.delete(widget)
+
+					this.changed()
+				}
+
+				return done
+			})
+		}
 
 		this.sending.set(widget, entry)
-		void ran.then(() => {
-			if (this.sending.get(widget) === entry) this.sending.delete(widget)
-		})
+		this.changed()
 
-		return ran
+		return entry.ran
 	}
 
 	// Every draft committed as the field's value (one step each, in order), once each: resolves when the editor ran
-	// them. One that does not run is a draft again.
+	// them. One that does not run stays a draft.
 	commitDrafts(edit: FormDraftEdit): Promise<void> {
-		const pending = [...this.drafts].map(([widget, draft]) => {
-			this.setDraft(widget, null)
-
-			return this.commitText(widget, draft.page, draft.text, edit).then(ran => {
-				if (!ran && !this.drafts.has(widget)) this.setDraft(widget, draft)
-			})
-		})
+		const pending = [...this.drafts].map(([widget, draft]) => this.commitText(widget, draft.page, draft.text, edit))
 
 		return Promise.all(pending).then(() => undefined)
 	}

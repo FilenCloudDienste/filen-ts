@@ -691,8 +691,12 @@ export function formatFieldValue(script: PdfFieldScript, value: string): string 
 
 const SPECIAL_LENGTHS: readonly (readonly number[])[] = [[5], [9], [7, 10], [9]]
 
+// A number of one point and three digits after it, as a style with "." between thousands writes 1234.
+const POINT_GROUPED = /^[+-]?[1-9]\d{0,2}\.\d{3}$/u
+
 // What a committed value becomes under the field's keystroke and validate actions: the value to store (a number
-// typed with a decimal comma is stored with a point, as AFNumber_Keystroke does), or null when it is refused.
+// typed with a decimal comma is stored with a point, as AFNumber_Keystroke does), or null when it is refused. A comma
+// style takes the point too (a field shows its stored value while it is edited), but where it could group thousands.
 export function commitFieldValue(keystroke: PdfFieldScript | null, validate: PdfFieldScript | null, value: string): string | null {
 	const trimmed = value.trim()
 	let committed = value
@@ -702,9 +706,10 @@ export function commitFieldValue(keystroke: PdfFieldScript | null, validate: Pdf
 			case "number":
 			case "percent": {
 				const comma = keystroke.separators > 1
-				const pattern = comma ? /^[+-]?(\d+(,\d*)?|,\d+)$/u : /^[+-]?(\d+(\.\d*)?|\.\d+)$/u
+				const pattern = comma ? /^[+-]?(\d+([.,]\d*)?|[.,]\d+)$/u : /^[+-]?(\d+(\.\d*)?|\.\d+)$/u
 
 				if (!pattern.test(trimmed)) return null
+				if (SEPARATORS[keystroke.separators]?.[0] === "." && POINT_GROUPED.test(trimmed)) return null
 
 				committed = comma ? String(Number(trimmed.replace(",", "."))) : trimmed
 

@@ -23,7 +23,8 @@ vi.mock("@/lib/storage/adapter", () => ({
 vi.mock("@/features/office/lib/officeSettings", () => ({ useOfficeSettings: () => ({ authorName: "Jane Doe" }) }))
 
 const { PdfFieldOverlay } = await import("@/features/pdf/session/fieldOverlay")
-const { combSpacing, controlField, engineFields, fieldEmpty, pdfjsFields } = await import("@/features/pdf/session/fieldOverlay.logic")
+const { combSpacing, controlField, engineFields, fieldEmpty, formOverlaySession, pdfjsFields } =
+	await import("@/features/pdf/session/fieldOverlay.logic")
 const { pdfFormSaveGate } = await import("@/features/pdf/forms/formSave")
 const { FillSignOverlay, FillSignTextPanel, FillSignToolOverlay } = await import("@/features/pdf/fillSign/fillSignPlacement")
 const { setFillTextChoice } = await import("@/features/pdf/fillSign/fillSignChoice")
@@ -213,6 +214,368 @@ describe("a clicked radio button the editor refuses", () => {
 		await waitFor(() => {
 			expect(radio).toHaveProperty("checked", false)
 		})
+	})
+})
+
+const TEXT_WIDGET: PdfWidgetSummary = {
+	id: 10,
+	page: 0,
+	rect: [72, 740, 300, 760],
+	type: "text",
+	field: "amount",
+	label: "Amount",
+	tooltip: "",
+	value: "",
+	selected: [],
+	onState: null,
+	exportValue: null,
+	options: [],
+	maxLength: 0,
+	readOnly: false,
+	required: false,
+	multiline: false,
+	password: false,
+	comb: false,
+	multiSelect: false,
+	editable: false,
+	hidden: false,
+	locked: false
+}
+
+// The overlay over the editor's document, drawn with what the editor holds; changes run when `run` says so.
+function engineOverlay(widgets: readonly PdfWidgetSummary[] = [TEXT_WIDGET]) {
+	const document = Object.create(MupdfPdfDocument.prototype) as MupdfPdfDocument
+	const queued: { readonly change: (session: PdfEditSessionModel) => Promise<unknown>; readonly dropped: (() => void) | undefined }[] = []
+	const dispatch = vi.fn((_command: string, _args: unknown): Promise<unknown> => Promise.resolve(null))
+	const session = { dispatch } as unknown as PdfEditSessionModel
+	const edit = vi.fn((change: (session: PdfEditSessionModel) => Promise<unknown>, dropped?: () => void) => {
+		queued.push({ change, dropped })
+	})
+	const swap = { prefetch: vi.fn(), warm: vi.fn(), withSession: vi.fn(), edit }
+	const overlay = (values: Readonly<Record<number, Partial<PdfWidgetSummary>>> = {}, key = "page") => (
+		<PdfFieldOverlay
+			key={key}
+			document={document}
+			page={1}
+			viewport={VIEWPORT}
+			swap={swap as never}
+			snapshot={
+				{
+					document,
+					state: {},
+					widgets: new Map([[0, widgets.map(widget => ({ ...widget, ...values[widget.id] }))]]),
+					pending: 0,
+					touched: []
+				} as unknown as PdfEditSnapshot
+			}
+			starting={false}
+			editable
+		/>
+	)
+	const run = (): Promise<void> =>
+		act(async () => {
+			for (const { change } of queued.splice(0)) await change(session).catch(() => undefined)
+		})
+	const drop = (): void => {
+		act(() => {
+			for (const { dropped } of queued.splice(0)) dropped?.()
+		})
+	}
+
+	return { overlay, dispatch, edit, form: formOverlaySession(swap), run, drop }
+}
+
+const amount = () => screen.getByRole<HTMLInputElement>("textbox", { name: "Amount" })
+
+describe("typed text the editor stores differently", () => {
+	it.each(["leaving the field", "Enter", "a save", "a save after the page was drawn anew"])(
+		"shows the stored value after %s",
+		async how => {
+			const { overlay, dispatch, edit, form, run } = engineOverlay()
+			const { rerender } = render(overlay())
+
+			fireEvent.change(amount(), { target: { value: "12,5" } })
+			expect(amount().value).toBe("12,5")
+
+			if (how === "leaving the field") fireEvent.blur(amount())
+			else if (how === "Enter") fireEvent.keyDown(amount(), { key: "Enter" })
+			else {
+				if (how !== "a save") rerender(overlay({}, "again"))
+
+				void form.commitDrafts(edit)
+			}
+
+			// Shown until the editor drew it.
+			expect(amount().value).toBe("12,5")
+			rerender(overlay({ 10: { value: "12.5" } }))
+			await run()
+
+			expect(dispatch).toHaveBeenCalledTimes(1)
+			expect(amount().value).toBe("12.5")
+			expect(amount().classList.contains("bg-white")).toBe(false)
+			expect(form.drafted()).toBe(false)
+
+			// Undone: the field follows, and neither leaving it nor a save sets it again.
+			rerender(overlay({ 10: { value: "" } }))
+			expect(amount().value).toBe("")
+			fireEvent.blur(amount())
+			await form.commitDrafts(edit)
+			await run()
+			expect(dispatch).toHaveBeenCalledTimes(1)
+		}
+	)
+
+	it("goes from a control drawn anew while its commit ran", async () => {
+		const { overlay, form, run } = engineOverlay()
+		const { rerender } = render(overlay())
+
+		fireEvent.change(amount(), { target: { value: "12,5" } })
+		fireEvent.blur(amount())
+		rerender(overlay({ 10: { value: "12.5" } }, "again"))
+		expect(amount().value).toBe("12,5")
+
+		await run()
+		expect(amount().value).toBe("12.5")
+		expect(form.drafted()).toBe(false)
+	})
+
+	it("stays typed when the editor refuses it, and when more was typed meanwhile", async () => {
+		const { overlay, dispatch, form, run } = engineOverlay()
+
+		render(overlay())
+		dispatch.mockRejectedValueOnce(new Error("refused"))
+		fireEvent.change(amount(), { target: { value: "x" } })
+		fireEvent.blur(amount())
+		await run()
+		expect(amount().value).toBe("x")
+		expect(form.drafted()).toBe(true)
+
+		fireEvent.change(amount(), { target: { value: "1" } })
+		fireEvent.keyDown(amount(), { key: "Enter" })
+		fireEvent.change(amount(), { target: { value: "12" } })
+		await run()
+		expect(amount().value).toBe("12")
+		expect(form.drafted()).toBe(true)
+	})
+
+	it("is no draft once typed back to the field's value, unless another text is on its way", async () => {
+		const { overlay, dispatch, form, run } = engineOverlay([{ ...TEXT_WIDGET, value: "7" }])
+
+		render(overlay())
+		fireEvent.change(amount(), { target: { value: "78" } })
+		expect(form.drafted()).toBe(true)
+		fireEvent.change(amount(), { target: { value: "7" } })
+		expect(form.drafted()).toBe(false)
+
+		fireEvent.change(amount(), { target: { value: "78" } })
+		fireEvent.keyDown(amount(), { key: "Enter" })
+		fireEvent.change(amount(), { target: { value: "7" } })
+		fireEvent.blur(amount())
+		await run()
+		expect(dispatch.mock.calls.map(call => (call[1] as { value: unknown }).value)).toEqual([
+			{ kind: "text", text: "78" },
+			{ kind: "text", text: "7" }
+		])
+	})
+})
+
+describe("discarding the changes", () => {
+	it("shows the document's values again, also on a page drawn anew", () => {
+		const { overlay, form } = engineOverlay()
+		const { rerender } = render(overlay())
+
+		fireEvent.change(amount(), { target: { value: "typed" } })
+		act(() => {
+			form.discard()
+		})
+		expect(amount().value).toBe("")
+
+		rerender(overlay({}, "again"))
+		expect(amount().value).toBe("")
+		expect(form.drafted()).toBe(false)
+	})
+})
+
+describe("the focus of a field whose page is drawn anew", () => {
+	function remount(meanwhile: () => void): void {
+		const { overlay } = engineOverlay()
+		const frame = (shown: boolean) => (
+			<div>
+				<div
+					tabIndex={-1}
+					data-testid="popup"
+				>
+					{shown ? overlay() : null}
+				</div>
+				<input aria-label="Find" />
+			</div>
+		)
+		const { rerender } = render(frame(true))
+
+		amount().focus()
+		rerender(frame(false))
+		act(meanwhile)
+		rerender(frame(true))
+	}
+
+	it("comes back from the page or the dialog around it", () => {
+		remount(() => {
+			;(document.activeElement as HTMLElement | null)?.blur()
+		})
+		expect(document.activeElement).toBe(amount())
+		cleanup()
+
+		remount(() => {
+			screen.getByTestId("popup").focus()
+		})
+		expect(document.activeElement).toBe(amount())
+	})
+
+	it("stays where the user went meanwhile", () => {
+		remount(() => {
+			screen.getByRole("textbox", { name: "Find" }).focus()
+		})
+		expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "Find" }))
+	})
+})
+
+describe("keys of an input method in a text field", () => {
+	it.each([
+		{ multiline: false, ime: { isComposing: true } },
+		{ multiline: false, ime: { keyCode: 229 } },
+		{ multiline: true, ime: { isComposing: true } },
+		{ multiline: true, ime: { keyCode: 229 } }
+	])("neither commit nor take the text back: %o", ({ multiline, ime }) => {
+		const { overlay, edit } = engineOverlay([{ ...TEXT_WIDGET, multiline }])
+
+		render(overlay())
+		fireEvent.change(amount(), { target: { value: "とう" } })
+		fireEvent.keyDown(amount(), { key: "Escape", ...ime })
+		expect(amount().value).toBe("とう")
+		fireEvent.keyDown(amount(), { key: "Enter", ctrlKey: true, ...ime })
+		expect(edit).not.toHaveBeenCalled()
+
+		// The same keys of the keyboard act.
+		fireEvent.keyDown(amount(), { key: "Enter", ctrlKey: true })
+		expect(edit).toHaveBeenCalledTimes(1)
+		fireEvent.keyDown(amount(), { key: "Escape" })
+		expect(amount().value).toBe("")
+	})
+})
+
+describe("a choice the editor never applied", () => {
+	const COUNTRY: PdfWidgetSummary = {
+		...TEXT_WIDGET,
+		type: "combobox",
+		label: "Country",
+		options: [
+			{ value: "DE", label: "Germany" },
+			{ value: "FR", label: "France" }
+		]
+	}
+	const country = () => screen.getByRole<HTMLSelectElement>("combobox", { name: "Country" })
+
+	it("goes back to the document's value when dropped or refused", async () => {
+		const { overlay, dispatch, run, drop } = engineOverlay([COUNTRY])
+
+		render(overlay())
+		fireEvent.change(country(), { target: { value: "DE" } })
+		expect(country().value).toBe("DE")
+		drop()
+		expect(country().value).toBe("")
+
+		dispatch.mockRejectedValueOnce(new Error("refused"))
+		fireEvent.change(country(), { target: { value: "DE" } })
+		await run()
+		expect(country().value).toBe("")
+	})
+
+	it("leaves a later choice shown", async () => {
+		const { overlay, dispatch, run } = engineOverlay([COUNTRY])
+
+		render(overlay())
+		dispatch.mockRejectedValueOnce(new Error("refused"))
+		fireEvent.change(country(), { target: { value: "DE" } })
+		fireEvent.change(country(), { target: { value: "FR" } })
+		await run()
+		expect(country().value).toBe("FR")
+	})
+
+	describe("in a list box", () => {
+		const list = () => screen.getByRole<HTMLSelectElement>("listbox", { name: "Country" })
+
+		it("leaves nothing chosen where the document has nothing", async () => {
+			const { overlay, dispatch, edit, run, drop } = engineOverlay([{ ...COUNTRY, type: "listbox" }])
+			render(overlay())
+
+			expect(list().selectedIndex).toBe(-1)
+			fireEvent.change(list(), { target: { value: "FR" } })
+			expect(list().value).toBe("FR")
+			drop()
+			expect(list().selectedIndex).toBe(-1)
+
+			dispatch.mockRejectedValueOnce(new Error("refused"))
+			fireEvent.change(list(), { target: { value: "FR" } })
+			await run()
+			expect(list().selectedIndex).toBe(-1)
+
+			// Dropped at once: the editor is gone already.
+			edit.mockImplementationOnce((_change, dropped) => dropped?.())
+			fireEvent.change(list(), { target: { value: "FR" } })
+			expect(list().selectedIndex).toBe(-1)
+		})
+
+		it("shows a choice, and nothing once it is undone", async () => {
+			const { overlay, run } = engineOverlay([{ ...COUNTRY, type: "listbox" }])
+			const { rerender } = render(overlay())
+
+			fireEvent.change(list(), { target: { value: "DE" } })
+			rerender(overlay({ 10: { value: "DE", selected: ["DE"] } }))
+			await run()
+			expect(list().value).toBe("DE")
+			rerender(overlay())
+			expect(list().selectedIndex).toBe(-1)
+		})
+
+		it("goes back to the document's choice", () => {
+			const { overlay, edit, drop } = engineOverlay([{ ...COUNTRY, type: "listbox", value: "DE", selected: ["DE"] }])
+
+			render(overlay())
+			fireEvent.change(list(), { target: { value: "FR" } })
+			drop()
+			expect(list().value).toBe("DE")
+
+			edit.mockImplementationOnce((_change, dropped) => dropped?.())
+			fireEvent.change(list(), { target: { value: "FR" } })
+			expect(list().value).toBe("DE")
+		})
+	})
+})
+
+describe("a radio group after a save warned about empty required fields", () => {
+	const buttons = ["A", "B", "C"].map((onState, index): PdfWidgetSummary => ({
+		...TEXT_WIDGET,
+		id: 30 + index,
+		type: "radio",
+		field: "group",
+		label: "Group",
+		value: "Off",
+		onState,
+		required: true
+	}))
+
+	it("marks its buttons only while it is unanswered", () => {
+		const { overlay, form } = engineOverlay(buttons)
+		const { rerender } = render(overlay())
+		const marked = () => screen.getAllByRole("radio").map(radio => radio.getAttribute("aria-invalid"))
+
+		act(() => {
+			form.warnRequired()
+		})
+		expect(marked()).toEqual(["true", "true", "true"])
+
+		rerender(overlay({ 30: { value: "B" }, 31: { value: "B" }, 32: { value: "B" } }))
+		expect(marked()).toEqual(["false", "false", "false"])
 	})
 })
 

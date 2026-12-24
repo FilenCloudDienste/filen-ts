@@ -132,6 +132,20 @@ describe("a form fill page", () => {
 			[3, "tick"]
 		])
 	})
+
+	it("never names the other buttons of an answered group", () => {
+		const group = (value: string): FormFillCandidate[] =>
+			(["radio", "checkbox"] as const).flatMap((kind, row) =>
+				["A", "B", "C"].map((onState, index) => ({
+					field: field(row * 10 + index, { kind, name: kind, label: onState, value, onState }),
+					box: at(100 + index * 20, 100 + row * 20, 12, 12)
+				}))
+			)
+
+		expect(formFillPage(group("B"), PAGE, [], NO_DRAFTS).left).toEqual([])
+		expect(formFillPage(group("Off"), PAGE, [], NO_DRAFTS).left).toHaveLength(6)
+		expect(formFillPage(group(""), PAGE, [], NO_DRAFTS).left).toHaveLength(6)
+	})
 })
 
 describe("accepting a form fill", () => {

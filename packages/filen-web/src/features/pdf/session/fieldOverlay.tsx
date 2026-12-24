@@ -6,6 +6,7 @@ import type { PdfFieldValue } from "@filen/office/dom/pdfedit/fillSign"
 import type { PdfDomDocument } from "@filen/office/react/pdf"
 import { isMupdfDocument, type PdfEditSnapshot } from "@filen/office/react/pdfedit"
 import { cn } from "@filen/shared"
+import { isImeKeydown } from "@filen/shared/keymap"
 import {
 	combSpacing,
 	controlField,
@@ -166,9 +167,13 @@ function sameValues(a: readonly string[], b: readonly string[]): boolean {
 function FieldControl({ field, page, viewport, swap, form, starting, editable, warned }: FieldControlProps) {
 	const { t } = useTranslation("preview")
 	const element = useRef<ControlElement | null>(null)
-	// What was typed or chosen and not yet drawn by the engine; null: the field's value.
-	const [draft, setDraft] = useState<string | null>(() => form.draft(field.id)?.text ?? null)
-	const [chosen, setChosen] = useState<readonly string[] | null>(null)
+	// What was typed and not yet run by the engine; null: the field's value. The form session holds it: it outlives the
+	// control (a page may be drawn anew) and a save commits it.
+	const draft = useSyncExternalStore(form.subscribe, () => form.draft(field.id)?.text ?? null)
+	const committing = useSyncExternalStore(form.subscribe, () => form.committing(field.id))
+	// What was chosen and not yet drawn by the engine (`values` null: nothing). A choice taken back is a new object, so
+	// the control is drawn again even when it was taken back at once.
+	const [chosen, setChosen] = useState<{ readonly values: readonly string[] | null }>({ values: null })
 	// A check box or radio button clicked and not yet drawn by the engine: shown as clicked meanwhile (else it would
 	// spring back until the editor answers, and a second click would ask for the same state again).
 	// Kept until the engine draws the field again (`from`: its value at the click), whatever it then shows: a radio button
@@ -205,26 +210,36 @@ function FieldControl({ field, page, viewport, swap, form, starting, editable, w
 		}
 	}
 
-	// The engine drew the committed value: the draft goes.
-	if (draft !== null && draft === field.value) setDraft(null)
+	const picked = chosen.values ?? (field.selected.length > 0 ? field.selected : field.value === "" ? [] : [field.value])
+	const known = field.options.some(option => option.value === (picked[0] ?? ""))
+	// A list box taking one choice, with none of its options chosen.
+	const unpicked = field.kind === "list" && !field.multiSelect && !known
 
-	if (chosen !== null && sameValues(chosen, field.selected)) setChosen(null)
+	if (chosen.values !== null && sameValues(chosen.values, field.selected)) setChosen({ values: null })
 
 	if (toggled !== null && (toggled.from !== field.value || toggled.checked === fieldChecked(field))) setToggled(null)
 
-	// The draft outlives the control (its page is drawn anew on every change), and a save commits it.
 	useEffect(() => {
-		form.setDraft(field.id, draft === null ? null : { page, text: draft })
-	}, [form, field.id, page, draft])
+		form.drawn(field.id, page, field.value)
+	}, [form, field.id, field.value, page, draft, committing])
 
-	// The focus comes back to the control that had it when the page was drawn anew (every change redraws), and is
-	// noted when this control goes with the focus on it.
+	// React would choose the first option for a value that is none of them; without a value it leaves the choice alone,
+	// the user's too once it was taken back.
+	useLayoutEffect(() => {
+		if (unpicked && element.current instanceof HTMLSelectElement) element.current.selectedIndex = -1
+	}, [unpicked, chosen])
+
+	// The focus comes back to the control that had it when the page was drawn anew, unless the user went elsewhere
+	// meanwhile (free: on nothing, or on what holds the control, the page or a dialog's popup), and is noted when this
+	// control goes with the focus on it.
 	useLayoutEffect(() => {
 		const node = element.current
 		const text = textControl(node)
 		const refocus = node === null ? null : form.takeFocus(field.id)
 
-		if (node !== null && refocus !== null) {
+		const active = node?.ownerDocument.activeElement ?? null
+
+		if (node !== null && refocus !== null && (active === null || active.contains(node))) {
 			node.focus({ preventScroll: true })
 
 			if (text !== null && refocus.start !== null && refocus.end !== null) text.setSelectionRange(refocus.start, refocus.end)
@@ -250,9 +265,11 @@ function FieldControl({ field, page, viewport, swap, form, starting, editable, w
 	}
 
 	const commit = (): void => {
-		if (draft === null || draft === field.value) return
+		const text = form.draft(field.id)?.text
 
-		void form.commitText(field.id, page, draft, (change, dropped) => {
+		if (text === undefined || (text === field.value && !form.committing(field.id))) return
+
+		void form.commitText(field.id, page, text, (change, dropped) => {
 			swap.edit(change, dropped)
 		})
 	}
@@ -262,7 +279,7 @@ function FieldControl({ field, page, viewport, swap, form, starting, editable, w
 		if (event.key === "Escape" && draft !== null) {
 			event.preventDefault()
 			event.stopPropagation()
-			setDraft(null)
+			form.setDraft(field.id, null)
 		}
 	}
 
@@ -326,9 +343,7 @@ function FieldControl({ field, page, viewport, swap, form, starting, editable, w
 	}
 
 	if (field.kind === "list" || (field.kind === "combo" && !field.editable)) {
-		const shown = chosen ?? (field.selected.length > 0 ? field.selected : field.value === "" ? [] : [field.value])
 		const multiple = field.kind === "list" && field.multiSelect
-		const known = field.options.some(option => option.value === (shown[0] ?? ""))
 
 		return (
 			<select
@@ -339,7 +354,7 @@ function FieldControl({ field, page, viewport, swap, form, starting, editable, w
 				disabled={locked}
 				multiple={multiple}
 				size={field.kind === "list" ? Math.max(2, field.options.length) : undefined}
-				value={multiple ? [...shown] : (shown[0] ?? "")}
+				value={multiple ? [...picked] : unpicked ? undefined : (picked[0] ?? "")}
 				className={cn(
 					className,
 					"cursor-pointer text-transparent focus-visible:text-black",
@@ -349,12 +364,14 @@ function FieldControl({ field, page, viewport, swap, form, starting, editable, w
 				onChange={event => {
 					const values = Array.from(event.currentTarget.selectedOptions, option => option.value).filter(value => value !== "")
 
-					setChosen(values)
-					dispatch({ kind: "choice", values })
+					setChosen({ values })
+					dispatch({ kind: "choice", values }, () => {
+						setChosen(current => (current.values === values ? { values: null } : current))
+					})
 				}}
 			>
 				{/* A combo box with nothing chosen (or a value that is no option) shows nothing. */}
-				{field.kind === "combo" && !known ? <option value={shown[0] ?? ""} /> : null}
+				{field.kind === "combo" && !known ? <option value={picked[0] ?? ""} /> : null}
 				{field.options.map(option => (
 					<option
 						key={option.value}
@@ -371,7 +388,7 @@ function FieldControl({ field, page, viewport, swap, form, starting, editable, w
 	// Drawn by the engine once committed; the control shows the text only while it differs from the drawing.
 	const textClass = cn(className, draft === null && "text-transparent caret-black focus-visible:text-black", draft !== null && "bg-white")
 	const onChange = (value: string): void => {
-		setDraft(value)
+		form.setDraft(field.id, value === field.value && !form.committing(field.id) ? null : { page, text: value })
 		swap.warm()
 	}
 	const onBlur = (event: { readonly currentTarget: Element }): void => {
@@ -395,6 +412,9 @@ function FieldControl({ field, page, viewport, swap, form, starting, editable, w
 				}}
 				onBlur={onBlur}
 				onKeyDown={event => {
+					// An input method's Enter and Escape are its own.
+					if (isImeKeydown(event.nativeEvent)) return
+
 					onEscape(event)
 
 					// Enter is a new line; Mod+Enter commits.
@@ -427,6 +447,9 @@ function FieldControl({ field, page, viewport, swap, form, starting, editable, w
 				}}
 				onBlur={onBlur}
 				onKeyDown={event => {
+					// An input method's Enter and Escape are its own.
+					if (isImeKeydown(event.nativeEvent)) return
+
 					onEscape(event)
 
 					if (event.key === "Enter") {
