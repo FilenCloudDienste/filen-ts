@@ -61,7 +61,8 @@ const KV_KEY_PREFIX = `${PERSIST_PREFIX}-`
 // row key. Deleted unrestored on every boot, since a tab or desktop app on an older build can write one again.
 const RETIRED_KEY_PREFIXES: readonly string[] = [
 	`${KV_KEY_PREFIX}["notes","history",`, // every version's full text
-	`${KV_KEY_PREFIX}["drive","route",` // whether a directory is in the trash, gone or moved, true only when asked
+	`${KV_KEY_PREFIX}["drive","route",`, // whether a directory is in the trash, gone or moved, true only when asked
+	`${KV_KEY_PREFIX}["chats","trustedLinkDomains"]` // a Set, stored as an empty object
 ]
 
 // Every kv read is arktype-validated. This checks the OUTER `PersistedQuery` wrapper only —

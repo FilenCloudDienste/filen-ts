@@ -66,7 +66,7 @@ describe("MarkdownRenderer links", () => {
 		const client = renderGated()
 
 		await waitFor(() => {
-			expect(client.getQueryState(["chats", "trustedLinkDomains"])?.status).toBe("success")
+			expect(client.getQueryState(["trustedLinks", "domains"])?.status).toBe("success")
 		})
 
 		expect(click("web", 2).defaultPrevented).toBe(false)
@@ -83,7 +83,7 @@ describe("MarkdownRenderer links", () => {
 		const client = renderGated()
 
 		await waitFor(() => {
-			expect(client.getQueryState(["chats", "trustedLinkDomains"])?.status).toBe("success")
+			expect(client.getQueryState(["trustedLinks", "domains"])?.status).toBe("success")
 		})
 
 		expect(click("web").defaultPrevented).toBe(false)

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { act, cleanup, renderHook } from "@testing-library/react"
+import { act, cleanup, render, renderHook, screen } from "@testing-library/react"
 import "@/lib/i18n"
 
 // A link a surface intercepted itself (in a frame whose own navigation is off) opens through the same gate as a click
@@ -44,6 +44,48 @@ describe("requestOpen", () => {
 
 		expect(open).toHaveBeenCalledTimes(2)
 		expect(result.current.pending).toBe(true)
+	})
+})
+
+describe("onClick", () => {
+	function Container({ html }: { html: string }) {
+		const gate = useTrustedLinkGate()
+
+		return (
+			<>
+				<div
+					dangerouslySetInnerHTML={{ __html: html }}
+					onClick={gate.onClick}
+				/>
+				{gate.dialog}
+			</>
+		)
+	}
+
+	function clickIn(html: string): boolean {
+		render(<Container html={html} />)
+
+		const event = new MouseEvent("click", { bubbles: true, cancelable: true })
+
+		act(() => {
+			screen.getByText("link").dispatchEvent(event)
+		})
+
+		return event.defaultPrevented
+	}
+
+	it("judges an SVG link by its attribute and refuses one it cannot resolve", () => {
+		expect(clickIn('<svg><a target="_blank" href="https://trusted.example/a"><text>link</text></a></svg>')).toBe(false)
+		cleanup()
+		expect(clickIn('<svg><a target="_blank" href="//trusted.example/a"><text>link</text></a></svg>')).toBe(true)
+		expect(screen.queryByRole("alertdialog")).toBeNull()
+		cleanup()
+		expect(clickIn('<svg><a target="_blank" href="https://untrusted.example/a"><text>link</text></a></svg>')).toBe(true)
+		expect(screen.queryByRole("alertdialog")).not.toBeNull()
+	})
+
+	it("leaves an anchor that opens no new tab to its own handler", () => {
+		expect(clickIn('<a href="#bookmark">link</a>')).toBe(false)
 	})
 })
 

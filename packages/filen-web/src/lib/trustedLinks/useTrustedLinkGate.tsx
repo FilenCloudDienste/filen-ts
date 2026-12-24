@@ -24,12 +24,30 @@ export function linkHrefOf(target: EventTarget | null): string | null {
 	return element?.closest?.(`[${EMAIL_LINK_ATTRIBUTE}]`)?.getAttribute(EMAIL_LINK_ATTRIBUTE) ?? null
 }
 
+// The URL a click on `anchor` may open: its address when the link policy allows it, else the one the browser resolves it
+// to ("//host", "https:\\host", a space in a path or a phone number). Null for the rest: a refused scheme, and an address
+// that resolves to this site (relative, a fragment), which would open a copy of the app.
+function anchorUrl(anchor: Element): string | null {
+	const url = safeAbsoluteHref(anchor.getAttribute("href") ?? "")
+
+	if (url !== null) {
+		return url
+	}
+
+	if (!(anchor instanceof HTMLAnchorElement) || anchor.origin === window.location.origin) {
+		return null
+	}
+
+	// The URL parser keeps the spaces of a tel: or sms: address; the link policy refuses them.
+	return safeAbsoluteHref(anchor.href.replaceAll(" ", "%20"))
+}
+
 export interface TrustedLinkGate {
 	// True when `href` leads to a domain not trusted yet: the confirmation is shown and the caller must not
 	// open the link itself. False when it may open now (a trusted domain, a Filen link, no host to confirm).
 	intercept: (href: string) => boolean
 	// Delegated click and middle-click handlers for a container of anchors that open in a new tab: the
-	// anchor's own navigation goes ahead unless intercept asks first.
+	// anchor's own navigation goes ahead unless intercept asks first or the link policy refuses the address.
 	onClick: (event: MouseEvent<HTMLElement>) => void
 	onAuxClick: (event: MouseEvent<HTMLElement>) => void
 	// The confirmation, rendered by the caller.
@@ -65,9 +83,14 @@ export function useTrustedLinkGate(): TrustedLinkGate {
 
 	const onClick = (event: MouseEvent<HTMLElement>): void => {
 		const anchor = event.target instanceof Element ? event.target.closest("a[target='_blank'][href]") : null
-		const href = anchor?.getAttribute("href")
 
-		if (href !== null && href !== undefined && intercept(href)) {
+		if (anchor === null) {
+			return
+		}
+
+		const url = anchorUrl(anchor)
+
+		if (url === null || intercept(url)) {
 			event.preventDefault()
 		}
 	}
