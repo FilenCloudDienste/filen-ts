@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest"
 import { TextSelection } from "prosemirror-state"
 import { DocxEditorSession, docxSchema, openDocxEditContext, setDocumentProtection } from "@filen/office/core/docx/edit"
 import { buildDocxModel, openDocxPackage } from "@filen/office/core/docx"
+import { saveDocx } from "@filen/office/core/docx/write"
 import { bytesSource } from "@filen/office/core/opc"
 import {
 	MACRO_DOCX_READ_CHARS,
@@ -12,6 +13,7 @@ import {
 	macroReplyBytes
 } from "@filen/office/core/macros/bridge/protocol"
 import { MacroDocxBridge, type MacroDocxAnswer, type MacroDocxRefusalKind } from "@filen/office/dom/docx/macroBridge"
+import { resolveChanges, storyReviewIndex } from "../core/docx/review/accept"
 import { CORPUS_DIR, corpusFiles } from "./corpusDir"
 import { openSpec } from "./docxEditFixtures"
 import { p, type SyntheticDocx } from "./docxSynthetic"
@@ -417,6 +419,317 @@ describe("docx macro bridge: one transaction per run", () => {
 		expect(refused(bridge.replace({ from: 0, to: 1, text: "Q" }))).toBe("tooLarge")
 		expect(bridge.end()).toBe("tooLarge")
 		expect(session.state.doc).toBe(before)
+	})
+})
+
+// The steps of each transaction dispatched to the session after this call (the invariants' own included).
+function dispatchedSteps(session: DocxEditorSession): number[] {
+	const steps: number[] = []
+
+	session.onApplied(transactions => {
+		for (const tr of transactions) if (tr.docChanged) steps.push(tr.steps.length)
+	})
+
+	return steps
+}
+
+const paragraphsOf = (doc: Node): Node[] => {
+	const out: Node[] = []
+
+	doc.descendants(node => {
+		if (node.type === docxSchema.nodes.paragraph) out.push(node)
+
+		return !node.isTextblock
+	})
+
+	return out
+}
+
+const sourceOf = (node: Node | null | undefined, type = marks.run): unknown => type.isInSet(node?.marks ?? [])?.attrs["src"]
+
+describe("docx macro bridge: text of several paragraphs", () => {
+	it("goes in as one step, its new paragraphs without a source and the last with the end's properties", async () => {
+		const jc = (align: string, content: string): string => `<w:p><w:pPr><w:jc w:val="${align}"/></w:pPr>${content}</w:p>`
+		const { session, bridge } = await opened({
+			body: jc("right", run("First", "<w:b/>")) + jc("center", run("Second", "<w:i/>")) + p("Third")
+		})
+		const before = session.state.doc
+		const [first, second] = paragraphsOf(before)
+		const steps = dispatchedSteps(session)
+
+		bridge.begin()
+		// From inside "First" to inside "Second".
+		ok(bridge.replace({ from: 2, to: 9, text: "a\rb\tc\r\rd" }))
+		expect(storyText(bridge, 20)).toBe("Fia\rb\tc\r\rdond\rThird\r")
+		expect(bridge.end()).toBe("committed")
+		expect(steps).toEqual([1])
+
+		const now = paragraphsOf(session.state.doc)
+
+		expect(now.map(node => node.textContent)).toEqual(["Fia", "bc", "", "dond", "Third"])
+		expect(now.map(node => node.attrs["align"])).toEqual(["right", "right", "right", "center", null])
+		// Every other attribute of a new paragraph is the first one's.
+		expect(now[1]?.attrs).toEqual({ ...first?.attrs, src: -1 })
+		expect(now[2]?.attrs).toEqual({ ...first?.attrs, src: -1 })
+		expect(now[0]?.attrs).toEqual(first?.attrs)
+		expect(now[3]?.attrs).toEqual(second?.attrs)
+		expect(textWith(session.state.doc, "bold")).toBe("Fiabcd")
+		expect(textWith(session.state.doc, "italic")).toBe("ond")
+
+		const source = sourceOf(first?.firstChild)
+
+		expect(source).toBeGreaterThanOrEqual(0)
+		expect(now[1]?.children.map(node => sourceOf(node))).toEqual([-1, -1, -1])
+		expect(now[3]?.children.map(node => sourceOf(node))).toEqual([source, sourceOf(second?.firstChild)])
+		expect(session.execute({ type: "history.undo" })).toBe(true)
+		expect(session.state.doc.eq(before)).toBe(true)
+	})
+
+	it("takes thousands of lines at once in one step", async () => {
+		const { session, bridge } = await opened({ body: p("x") })
+		const before = session.state.doc
+		const steps = dispatchedSteps(session)
+
+		bridge.begin()
+		ok(bridge.replace({ from: 0, to: 1, text: Array.from({ length: 4000 }, (_, k) => `line ${String(k)}`).join("\r") }))
+		expect(bridge.overflowed).toBe(false)
+		expect(bridge.end()).toBe("committed")
+		// The write; nothing left for the invariants to make new.
+		expect(steps).toEqual([1])
+		expect(session.state.doc.childCount).toBe(4000)
+		expect(session.state.doc.child(3999).textContent).toBe("line 3999")
+		expect(bridge.undoRun()).toBe(true)
+		expect(session.state.doc.eq(before)).toBe(true)
+	})
+
+	it("keeps the open range of a protected document around what it writes over all of it", async () => {
+		const { session, bridge } = await opened({
+			body: p("Locked") + `<w:p><w:permStart w:id="3" w:edGrp="everyone"/>${run("Open")}<w:permEnd w:id="3"/>${run("shut")}</w:p>`,
+			settings: protection("readOnly")
+		})
+		const length = bridge.begin()
+
+		expect(storyText(bridge, length)).toBe("Locked\rOpenshut\r")
+		ok(bridge.replace({ from: 7, to: 11, text: "one\rtwo\rthree" }))
+		ok(bridge.replace({ from: 7, to: 10, text: "zero\rone" }))
+		ok(bridge.replace({ from: 25, to: 25, text: "\rfour" }))
+		expect(storyText(bridge, 35)).toBe("Locked\rzero\rone\rtwo\rthree\rfourshut\r")
+		expect(refused(bridge.replace({ from: 31, to: 32, text: "x" }))).toBe("protected")
+		expect(refused(bridge.replace({ from: 5, to: 5, text: "x" }))).toBe("protected")
+		expect(bridge.end()).toBe("committed")
+		expect(storyOf(session)).toBe("Locked\rzero\rone\rtwo\rthree\rfourshut\r")
+	})
+
+	it("goes over what the user typed during the run", async () => {
+		const { session, bridge } = await opened({ body: p("First") + p("Second") + p("Third") })
+
+		bridge.begin()
+		ok(bridge.replace({ from: 3, to: 9, text: "1\r2\r3" }))
+		ok(bridge.replace({ from: 6, to: 6, text: "+" }))
+		expect(session.dispatch(session.state.tr.insertText("My ", 1))).toBe(true)
+		expect(bridge.end()).toBe("committed")
+		expect(storyOf(session)).toBe("My Fir1\r2+\r3ond\rThird\r")
+	})
+
+	it("leaves a content control its identity once", async () => {
+		const { session, bridge } = await opened({
+			body: `<w:p>${run("a ")}<w:sdt><w:sdtPr><w:id w:val="9"/></w:sdtPr><w:sdtContent>${run("rich text")}</w:sdtContent></w:sdt>${run(" b")}</w:p>`
+		})
+
+		bridge.begin()
+		ok(bridge.replace({ from: 7, to: 11, text: "1\r2\r3" }))
+		expect(bridge.end()).toBe("committed")
+
+		const held = paragraphsOf(session.state.doc).map(node =>
+			node.children.filter(child => marks.content_control.isInSet(child.marks) !== undefined)
+		)
+
+		expect(held.map(list => list.map(child => child.text))).toEqual([["rich 1"], ["2"], ["3"]])
+		expect(held.filter(list => sourceOf(list[0], marks.content_control) !== -1)).toHaveLength(1)
+	})
+
+	it("records all of it as tracked, with what the run writes into it later", async () => {
+		const tracked = async () => {
+			const made = await opened({ body: p("Hello world") + p("Next") }, "Ann")
+
+			made.session.context.review.tracking = true
+			made.bridge.begin()
+			ok(made.bridge.replace({ from: 0, to: 5, text: "one\rtwo\rthree" }))
+			ok(made.bridge.replace({ from: 5, to: 6, text: "W\rw" }))
+			ok(made.bridge.format({ from: 0, to: 3, run: { bold: true } }))
+			ok(made.bridge.replace({ from: 3, to: 3, text: "!" }))
+			expect(storyText(made.bridge, 28)).toBe("one!\rtW\rwo\rthree world\rNext\r")
+			expect(made.bridge.end()).toBe("committed")
+			expect(textWith(made.session.state.doc, "bold")).toBe("one!")
+			made.session.context.review.tracking = false
+
+			return made.session
+		}
+		const resolve = (session: DocxEditorSession, accept: boolean): void => {
+			const { tr } = resolveChanges(session, storyReviewIndex(session), { all: true }, accept)
+
+			if (tr === null) throw new Error("no changes")
+
+			expect(session.dispatch(tr)).toBe(true)
+		}
+		const accepted = await tracked()
+
+		resolve(accepted, true)
+		expect(storyOf(accepted)).toBe("one!\rtW\rwo\rthree world\rNext\r")
+
+		const rejected = await tracked()
+
+		resolve(rejected, false)
+		expect(storyOf(rejected)).toBe("Hello world\rNext\r")
+	})
+
+	it("records lines written before or after lines of the same run", async () => {
+		const runs: { readonly name: string; readonly writes: [number, number, string][]; readonly text: string }[] = [
+			{
+				name: "a title before",
+				writes: [
+					[0, 10, "a\rb"],
+					[0, 0, "Title\r"]
+				],
+				text: "Title\ra\rb\rgamma\r"
+			},
+			{
+				name: "a blank line before",
+				writes: [
+					[0, 10, "a\rb"],
+					[0, 0, "\r"]
+				],
+				text: "\ra\rb\rgamma\r"
+			},
+			{
+				name: "within a paragraph",
+				writes: [
+					[6, 10, "a\rb"],
+					[6, 6, "Title\r"]
+				],
+				text: "alpha Title\ra\rb\rgamma\r"
+			},
+			{
+				name: "one by one before",
+				writes: [
+					[0, 0, "a\r"],
+					[0, 0, "b\r"],
+					[0, 0, "c\r"]
+				],
+				text: "c\rb\ra\ralpha beta\rgamma\r"
+			},
+			{
+				name: "one by one after",
+				writes: [
+					[16, 16, "\ra"],
+					[18, 18, "\rb"],
+					[20, 20, "\rc"]
+				],
+				text: "alpha beta\rgamma\ra\rb\rc\r"
+			},
+			{
+				name: "over the end of its own last line",
+				writes: [
+					[0, 10, "foo\rbar"],
+					[4, 7, "c\rd"]
+				],
+				text: "foo\rc\rd\rgamma\r"
+			}
+		]
+
+		for (const { name, writes, text } of runs) {
+			for (const accept of [true, false]) {
+				const { session, bridge } = await opened({ body: p("alpha beta") + p("gamma") }, "Ann")
+
+				session.context.review.tracking = true
+				bridge.begin()
+
+				for (const [from, to, written] of writes) ok(bridge.replace({ from, to, text: written }))
+
+				expect(bridge.end()).toBe("committed")
+				session.context.review.tracking = false
+
+				const { tr } = resolveChanges(session, storyReviewIndex(session), { all: true }, accept)
+
+				if (tr === null) throw new Error("no changes")
+
+				expect(session.dispatch(tr)).toBe(true)
+				expect(storyOf(session), `${name} ${String(accept)}`).toBe(accept ? text : "alpha beta\rgamma\r")
+			}
+		}
+	})
+
+	it("records a deleted paragraph mark where a later write splits its paragraph", async () => {
+		const { session, bridge } = await opened({ body: p("World wide") + p("next") }, "Ann")
+
+		session.context.review.tracking = true
+		bridge.begin()
+		ok(bridge.replace({ from: 8, to: 14, text: "" }))
+		ok(bridge.replace({ from: 6, to: 8, text: "one\rtwo" }))
+		expect(storyText(bridge, 15)).toBe("World one\rtwot\r")
+		expect(bridge.end()).toBe("committed")
+		session.context.review.tracking = false
+
+		const { tr } = resolveChanges(session, storyReviewIndex(session), { all: true }, true)
+
+		if (tr === null) throw new Error("no changes")
+
+		expect(session.dispatch(tr)).toBe(true)
+		expect(storyOf(session)).toBe("World one\rtwot\r")
+	})
+})
+
+describe("docx macro bridge: characters of two code units", () => {
+	const EMOJI = "\u{1F600}"
+
+	it("formats the whole character for half of it", async () => {
+		const opening = await openSpec({ body: p("x".repeat(50)) + p(`${EMOJI}!`) })
+		const session = new DocxEditorSession(opening.context, { proof: null })
+		const bridge = new MacroDocxBridge(session)
+		const length = bridge.begin()
+
+		// More positions than the session looks up for one transaction, each character sized apart.
+		for (let k = 0; k < length - 1; k++) ok(bridge.format({ from: k, to: k + 1, run: { size: 10 + (k % 7) } }))
+
+		expect(storyText(bridge, length)).toBe(`${"x".repeat(50)}\r${EMOJI}!\r`)
+		expect(bridge.end()).toBe("committed")
+
+		const last = session.state.doc.child(1)
+
+		expect(last.children.map(node => node.text)).toEqual([EMOJI, "!"])
+		// The second half's, which came last.
+		expect(marks.size.isInSet(last.firstChild?.marks ?? [])?.attrs["value"]).toBe(2 * (10 + (52 % 7)))
+
+		const { bytes } = await saveDocx({ pkg: opening.pkg, context: opening.context, sessions: [session] })
+		const saved = await openDocxPackage(bytesSource(bytes as Uint8Array))
+
+		if (!saved.ok) throw new Error(saved.reason)
+
+		const model = await buildDocxModel(saved.package)
+		const again = new DocxEditorSession(await openDocxEditContext(saved.package, model), { proof: null })
+
+		expect(storyOf(again)).toBe(`${"x".repeat(50)}\r${EMOJI}!\r`)
+	})
+
+	it("refuses to replace half of one or to write into it, and commits the run's other edits", async () => {
+		const { session, bridge } = await opened({ body: p("Hello") + p(`a${EMOJI}b`) })
+
+		bridge.begin()
+		ok(bridge.replace({ from: 0, to: 5, text: "Changed" }))
+		expect(refused(bridge.replace({ from: 9, to: 10, text: "" }))).toBe("structure")
+		expect(refused(bridge.replace({ from: 10, to: 11, text: "x" }))).toBe("structure")
+		expect(refused(bridge.replace({ from: 10, to: 10, text: "x" }))).toBe("structure")
+		expect(refused(bridge.replace({ from: 3, to: 10, text: "x" }))).toBe("structure")
+		// A collapsed range inside one formats nothing.
+		ok(bridge.format({ from: 10, to: 10, run: { bold: true } }))
+		expect(textWith(session.state.doc, "bold")).toBe("")
+		expect(bridge.end()).toBe("committed")
+		expect(storyOf(session)).toBe(`Changed\ra${EMOJI}b\r`)
+
+		bridge.begin()
+		ok(bridge.replace({ from: 9, to: 11, text: "" }))
+		expect(bridge.end()).toBe("committed")
+		expect(storyOf(session)).toBe("Changed\rab\r")
 	})
 })
 

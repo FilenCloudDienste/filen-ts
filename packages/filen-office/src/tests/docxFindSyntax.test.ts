@@ -16,6 +16,7 @@ import {
 	replaceMatches,
 	replacementPieces
 } from "@filen/office/core/docx/edit"
+import { paragraphChange } from "../core/docx/review/track"
 import { nodeText, openSpec, sessionOf } from "./docxEditFixtures"
 import { p } from "./docxSynthetic"
 
@@ -287,6 +288,67 @@ describe("replace with special characters", () => {
 
 		session.dispatch(replacing(replaceAll(session.state, "^p", " ")).tr)
 		expect(paragraphs(session.state.doc)).toEqual(["a b c d"])
+	})
+
+	it("weighs a Replace All by the paragraphs its steps copy, those it makes and joins included", async () => {
+		const items = (count: number): string => Array.from({ length: count }, (_, k) => `w${k}`).join("; ")
+		const row = `<w:tr>${`<w:tc><w:tcPr/>${p(items(26))}</w:tc>`.repeat(10)}</w:tr>`
+
+		for (const { body, query, by, count } of [
+			// Joining makes none, and leaves fewer.
+			{ body: Array.from({ length: 2700 }, (_, k) => p(`line ${k}`)).join(""), query: "^p", by: " ", count: 2699 },
+			// A split makes one.
+			{ body: p(items(100)).repeat(50), query: "; ", by: "^p", count: 4950 },
+			// One made in a cell is copied by the steps in that cell only.
+			{ body: `<w:tbl><w:tblPr/><w:tblGrid/>${row.repeat(24)}</w:tbl>${p("")}`, query: "; ", by: "^p", count: 6000 }
+		]) {
+			const session = await sessionOf({ body })
+			const result = replacing(replaceAll(session.state, query, by))
+
+			expect(result.count).toBe(count)
+			expect(result.tr.steps).toHaveLength(count)
+		}
+
+		// Every split is copied by the ones after it.
+		const session = await sessionOf({ body: p(items(6001)) })
+
+		expect(replaceAll(session.state, "; ", "^p")).toEqual({ refused: "tooLarge" })
+	})
+
+	it("replaces each match in one step, recording all of a tracked replacement", async () => {
+		const { context } = await openSpec({ body: p("a, b") + p("c, d") })
+
+		context.identity.author = "Ann"
+		context.review.tracking = true
+
+		const session = new DocxEditorSession(context, { proof: null })
+		const result = replacing(replaceAll(session.state, ", ", "^pnew^p"))
+
+		expect(result.tr.steps).toHaveLength(2)
+		expect(session.dispatch(result.tr)).toBe(true)
+		expect(paragraphs(session.state.doc)).toEqual(["a, ", "new", "b", "c, ", "new", "d"])
+
+		for (const k of [1, 4]) {
+			const made = session.state.doc.child(k)
+
+			expect(made.attrs["src"]).toBe(-1)
+			expect(paragraphChange(made)?.inserted?.author).toBe("Ann")
+			expect(docxSchema.marks.insertion.isInSet(made.firstChild?.marks ?? [])).toBeDefined()
+		}
+	})
+
+	it("gives the part of a content control a replacement splits off an identity of its own", async () => {
+		const session = await sessionOf({
+			body: `<w:p><w:sdt><w:sdtPr><w:id w:val="9"/></w:sdtPr><w:sdtContent>${run("rich foo")}</w:sdtContent></w:sdt>${run(" end")}</w:p>`
+		})
+
+		session.dispatch(replacing(replaceAll(session.state, "foo", "a^pb")).tr)
+		expect(paragraphs(session.state.doc)).toEqual(["rich a", "b end"])
+
+		const controls = [0, 1].map(k => docxSchema.marks.content_control.isInSet(session.state.doc.child(k).firstChild?.marks ?? []))
+
+		expect(controls[0]?.attrs["src"]).toBeGreaterThanOrEqual(0)
+		expect(controls[1]?.attrs["src"]).toBe(-1)
 	})
 
 	it("inserts tabs and line breaks as the document's own", async () => {

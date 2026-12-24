@@ -3457,9 +3457,9 @@ function copiedRevisions(doc: Node, inserted: readonly number[], moved: Readonly
 }
 
 // Source run-level content controls in inserted content (by `inserted`, pairs) that are copies: each run of a
-// control's content not next to more of it, unless the edit took the control's content out (a move, a rebuild)
-// or it has none elsewhere, once; with what it becomes (a copy of the control: its properties, an identity of its
-// own). Another part's controls are left to the repair of alien runs.
+// control's content not next to more of it, unless the edit took the control's content out (a move, a rebuild) and
+// left none in it, or it has none elsewhere, once; with what it becomes (a copy of the control: its properties, an
+// identity of its own). Another part's controls are left to the repair of alien runs.
 function copiedControls(
 	doc: Node,
 	inserted: readonly number[],
@@ -3501,12 +3501,17 @@ function copiedControls(
 		})
 	}
 
-	// Next to more of its control: typed into it, or a split of it.
-	const copies = islands.filter(
-		({ from, to, mark }) =>
-			!mark.isInSet(wholeBefore(walk.resolve(from).$pos)?.marks ?? []) &&
-			!mark.isInSet(wholeAfter(walk.resolve(to).$pos)?.marks ?? [])
-	)
+	const copies: typeof islands = []
+	// Controls some of the insertion is next to more of: typed into them, or a split of them. They stay there.
+	const extended = new Set<number>()
+
+	for (const island of islands) {
+		const { from, to, mark } = island
+
+		if (mark.isInSet(wholeBefore(walk.resolve(from).$pos)?.marks ?? []) || mark.isInSet(wholeAfter(walk.resolve(to).$pos)?.marks ?? []))
+			extended.add(mark.attrs["src"] as number)
+		else copies.push(island)
+	}
 
 	if (copies.length === 0) return []
 
@@ -3536,7 +3541,7 @@ function copiedControls(
 		const own = mark.attrs["src"] as number
 
 		// The control moved or was rebuilt here, or has no content elsewhere: it keeps its identity (once).
-		if (!kept.has(own) && !elsewhere.has(own)) {
+		if (!kept.has(own) && !extended.has(own) && !elsewhere.has(own)) {
 			kept.add(own)
 
 			continue

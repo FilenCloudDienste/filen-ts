@@ -16,6 +16,7 @@ import { revisionChecks } from "../core/docx/write/checks/revisions"
 import { resolveChanges, storyReviewIndex } from "../core/docx/review/accept"
 import { ReviewKind } from "../core/docx/review/index"
 import { parseReviewCommand } from "../core/docx/edit/commands/review"
+import { splitParagraph } from "../core/docx/paged/keys"
 import { flushComposition, minuteDate, paragraphChange, setParagraphChange } from "../core/docx/review/track"
 import { CORPUS_DIR } from "./corpusDir"
 import { openBytes, openSpec, type Opened } from "./docxEditFixtures"
@@ -1336,6 +1337,74 @@ describe("docx tracked changes: recording details", () => {
 
 			if (how === "reject") expect(session.state.doc.eq(before)).toBe(true)
 			else expect(texts(session)).toEqual(["alpma"])
+		}
+	})
+
+	it("keeps the mark of the paragraph an edit across a table boundary ends in", async () => {
+		const cell = (content: string): string => `<w:tc><w:tcPr/>${content}</w:tc>`
+		const body =
+			p("delta") +
+			`<w:tbl><w:tblPr/><w:tblGrid><w:gridCol/></w:tblGrid><w:tr>${cell(p("c one") + p("c two"))}</w:tr><w:tr>${cell(p("three"))}</w:tr></w:tbl>` +
+			p("zeta end") +
+			p("tail")
+		const source = ["delta", "c one", "c two", "three", "zeta end", "tail"]
+		const at = (doc: Node, text: string): number => {
+			let found = -1
+
+			doc.descendants((node, pos) => {
+				if (node.isText && node.text?.includes(text) === true) found = pos + node.text.indexOf(text)
+			})
+
+			return found
+		}
+		const edits = {
+			enter: (session: DocxEditorSession) => splitParagraph(session.state, session.formats),
+			delete: (session: DocxEditorSession) => session.state.tr.deleteSelection(),
+			type: (session: DocxEditorSession) => session.state.tr.insertText("Q")
+		}
+		const accepted = {
+			// From "ta" to "c on": into the first cell.
+			into: {
+				enter: ["del", "e", "c two", "three", "zeta end", "tail"],
+				delete: ["del", "e", "c two", "three", "zeta end", "tail"],
+				type: ["delQ", "e", "c two", "three", "zeta end", "tail"]
+			},
+			// From "ree" to "zeta ": out of the last one.
+			out: {
+				enter: ["delta", "c one", "c two", "th", "end", "tail"],
+				delete: ["delta", "c one", "c two", "th", "end", "tail"],
+				type: ["delta", "c one", "c two", "thQ", "end", "tail"]
+			},
+			// From "ta" to all of "c one": nothing of that paragraph is left, and its mark goes.
+			whole: {
+				enter: ["del", "", "c two", "three", "zeta end", "tail"],
+				delete: ["del", "c two", "three", "zeta end", "tail"],
+				type: ["delQ", "c two", "three", "zeta end", "tail"]
+			}
+		}
+
+		for (const range of ["into", "out", "whole"] as const) {
+			for (const edit of ["enter", "delete", "type"] as const) {
+				for (const accept of [true, false]) {
+					const { session } = await tracked({ body })
+					const doc = session.state.doc
+					const [from, to] = {
+						into: [at(doc, "delta") + 3, at(doc, "c one") + 4],
+						out: [at(doc, "three") + 2, at(doc, "zeta end") + 5],
+						whole: [at(doc, "delta") + 3, at(doc, "c one") + 5]
+					}[range] as [number, number]
+
+					select(session, from, to)
+
+					const tr = edits[edit](session)
+
+					if (tr === null) throw new Error("no edit")
+
+					expect(session.dispatch(tr)).toBe(true)
+					session.dispatch(resolveChanges(session, storyReviewIndex(session), { all: true }, accept).tr as never)
+					expect(texts(session), `${range} ${edit} ${String(accept)}`).toEqual(accept ? accepted[range][edit] : source)
+				}
+			}
 		}
 	})
 

@@ -7,6 +7,7 @@ import { PARAGRAPH_STYLE_NAMES, type DocxParagraphStyle } from "../../core/docx/
 import { MAX_HALF_POINTS } from "../../core/docx/edit/commands/formatting"
 import { applySegments, marksAt } from "../../core/docx/edit/find"
 import { builtInStyleId, changeMarkSets, normalStyleId, runPiecesIn } from "../../core/docx/edit/formats"
+import { insidePair } from "../../core/docx/edit/invariants/codePoints"
 import { formattingRestricted, permissionRanges, protectionOf, styleLocked } from "../../core/docx/edit/protection"
 import { NO_SOURCE, docxSchema } from "../../core/docx/edit/schema"
 import type { DocxEditorSession } from "../../core/docx/edit/session"
@@ -43,7 +44,8 @@ import { foldCase, isWordAfter, isWordBefore } from "../../core/text/caseFold"
 // read-only, tracked changes without an author, protection (only within ranges open to everyone; forms are not
 // filled by macros), formatting restrictions and locked styles, content controls other than editable rich text,
 // tracked deletions, locked blocks, section breaks, fields spanning paragraphs, ranges across tables or controls,
-// and the final paragraph mark. The dispatch stays the authority: a run it refuses changes nothing.
+// half of a surrogate pair and the final paragraph mark. The dispatch stays the authority: a run it refuses changes
+// nothing.
 //
 // Text a macro writes takes the formatting where it goes, without hyperlinks and revision marks, so it can never
 // spread a link. A run whose steps would copy past MAX_COPIED_SLOTS cannot be one undo step: its writes are
@@ -510,6 +512,9 @@ export class MacroDocxBridge {
 			}
 		}
 
+		// Half a character cannot go or be written into. The sandbox counts what it replaces: never widened here.
+		if (insidePair(doc, a) || (b !== a && insidePair(doc, b))) return refusal(STRUCTURE)
+
 		const why = this.contentGate(doc, a, b, i, j, true) ?? this.protectionGate(a, b)
 
 		if (why !== undefined) return refusal(why)
@@ -517,12 +522,13 @@ export class MacroDocxBridge {
 		const set = marksAt(doc, a).filter(mark => !NOT_INHERITED.has(mark.type))
 		const segments = textSegments(text, set)
 
-		if (!this.charge(segments.length * 2 * (spineSlots(doc, a) + (b - a)) + text.length)) return refusal(TOO_LARGE)
+		// One step, made here and again as the run is applied.
+		if (!this.charge(2 * (spineSlots(doc, a) + (b - a) + segments.length) + text.length)) return refusal(TOO_LARGE)
 
 		const steps = tr.steps.length
 		const before = doc.content.size
 
-		applySegments(tr, { from: a, to: b }, segments)
+		applySegments(tr, { from: a, to: b }, segments, this.session)
 		this.mapOpen(steps)
 		this.patch(i, j, segments.length, tr.doc.content.size - before, text.length - (to - from))
 
@@ -550,8 +556,15 @@ export class MacroDocxBridge {
 		const i = this.paragraphAt(from)
 		const j = this.paragraphAt(from < to ? to - 1 : from)
 		const doc = tr.doc
-		const a = this.docPosition(from, from === to)
-		const b = from === to ? a : this.docPosition(to, true)
+		let a = this.docPosition(from, from === to)
+		let b = from === to ? a : this.docPosition(to, true)
+
+		// A character of two code units is formatted whole.
+		if (a < b) {
+			if (insidePair(doc, a)) a--
+			if (insidePair(doc, b)) b++
+		}
+
 		const why = this.contentGate(doc, a, b, i, j, false)
 
 		if (why !== undefined) return refusal(why)

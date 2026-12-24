@@ -703,6 +703,11 @@ export class DocxEditorSession {
 		return this.context.identity.author
 	}
 
+	// What copies of this document's content keep that only their source's part holds (see sourceCopies()).
+	get copies(): SourceCopies {
+		return sourceCopies(this.context)
+	}
+
 	// The document as last saved (or opened): what feature units compare against.
 	get savedDoc(): Node {
 		return this.saved

@@ -16,7 +16,7 @@ import { controlSpans } from "../forms/positions"
 import { sessionOfDoc } from "../forms/sessions"
 import { prebuiltTracking, trackedReplace } from "../review/track"
 import type { StoryPart } from "../model/index"
-import { MAX_COPIED_SLOTS, RebuildStep, containment, type Replace } from "./invariants/core"
+import { MAX_COPIED_SLOTS, RebuildStep, containment, freshSlice, type Replace } from "./invariants/core"
 import { permissionRanges, protectionOf } from "./protection"
 import { docxSchema } from "./schema"
 import type { DocxEditorSession } from "./session"
@@ -656,14 +656,6 @@ function replacementSegments(doc: Node, match: StoryMatch, pieces: readonly Repl
 	return segments
 }
 
-function sizeOf(segment: readonly Node[]): number {
-	let size = 0
-
-	for (const node of segment) size += node.nodeSize
-
-	return size
-}
-
 // The paragraph a match ends in when it starts in a sibling one (the replace joins them), else null.
 function endParagraph(doc: Node, match: StoryMatch): Node | null {
 	const $from = doc.resolve(match.from)
@@ -677,43 +669,47 @@ function endParagraph(doc: Node, match: StoryMatch): Node | null {
 		: null
 }
 
-// Steps applySegments() makes (each copies the document's spine and keeps a document in the transaction).
-function stepsOf(segments: readonly (readonly Node[])[]): number {
-	let steps = 1
+// What typing makes (see textSegments()): nothing of it is a source item's alone.
+const TYPED: ReadonlySet<Node["type"]> = new Set([nodes.text, nodes.tab, nodes.break, nodes.hyphen])
 
-	for (let k = 1; k < segments.length; k++) steps += (segments[k] ?? []).length > 0 ? 2 : 1
+// A paragraph a replacement makes like `paragraph`, holding `segment`. Made new here, not by the invariants: they
+// repair each copy of a source paragraph on a step of its own. One holding objects is left to them.
+function madeParagraph(paragraph: Node, segment: readonly Node[], session: DocxEditorSession | undefined): Node {
+	const copy = paragraph.copy(Fragment.from(segment))
 
-	return steps
+	if (session === undefined || !segment.every(node => TYPED.has(node.type))) return copy
+
+	const part = session.story.part.index
+
+	return freshSlice(new Slice(Fragment.from(copy), 0, 0), session.copies, part, part).content.firstChild ?? copy
 }
 
-// Replaces a match with `segments` (see replacementSegments()): its content, a paragraph split for each break.
-// The last paragraph keeps the properties (attrs and node marks) of the one the match ends in, as Word keeps
-// the following paragraph's mark.
-export function applySegments(tr: Transaction, match: StoryMatch, segments: readonly (readonly Node[])[]): void {
+// Replaces a match with `segments` (see replacementSegments()) in one step: its content, a paragraph for each
+// break between them. The last paragraph keeps the properties (attrs and node marks) of the one the match ends
+// in, as Word keeps the following paragraph's mark. `session`: the one the transaction goes to.
+export function applySegments(
+	tr: Transaction,
+	match: StoryMatch,
+	segments: readonly (readonly Node[])[],
+	session: DocxEditorSession | undefined
+): void {
 	const first = segments[0] ?? []
-	const end = segments.length > 1 ? endParagraph(tr.doc, match) : null
+	const last = segments.length - 1
 
-	if (first.length === 0) tr.delete(match.from, match.to)
-	else tr.replaceWith(match.from, match.to, first)
+	if (last < 1) {
+		if (first.length === 0) tr.delete(match.from, match.to)
+		else tr.replaceWith(match.from, match.to, first)
 
-	let pos = match.from + sizeOf(first)
-
-	for (let k = 1; k < segments.length; k++) {
-		const segment = segments[k] ?? []
-
-		if (end !== null && k === segments.length - 1) {
-			const before = tr.doc.resolve(pos).parent.copy()
-
-			tr.step(new ReplaceStep(pos, pos, new Slice(Fragment.fromArray([before, end.copy()]), 1, 1), true))
-		} else tr.split(pos)
-
-		pos += 2
-
-		if (segment.length > 0) {
-			tr.insert(pos, segment)
-			pos += sizeOf(segment)
-		}
+		return
 	}
+
+	const start = tr.doc.resolve(match.from).parent
+	const end = endParagraph(tr.doc, match) ?? start
+	const made = segments.map((segment, k) =>
+		k === 0 || k === last ? (k === 0 ? start : end).copy(Fragment.from(segment)) : madeParagraph(start, segment, session)
+	)
+
+	tr.step(new ReplaceStep(match.from, match.to, new Slice(Fragment.from(made), 1, 1)))
 }
 
 // What a node holds, for Replace All: a content control or a block keeping rules of its own (LOCKS: taken out
@@ -825,7 +821,7 @@ export function replaceMatches(
 	const sorted = [...matches].sort((a, b) => b.from - a.from)
 	let last = Number.POSITIVE_INFINITY
 
-	const part = sessionOfDoc(state.doc)?.story.part
+	const session = sessionOfDoc(state.doc)
 
 	for (const match of sorted) {
 		// Overlapping matches (a query found again inside itself) are replaced once.
@@ -833,9 +829,9 @@ export function replaceMatches(
 
 		const matched = matchAt(state.doc, match, pattern)
 
-		if (matched === null || !replaceable(part, state.doc, match)) continue
+		if (matched === null || !replaceable(session?.story.part, state.doc, match)) continue
 
-		applySegments(tr, match, replacementSegments(state.doc, match, pieces, matched))
+		applySegments(tr, match, replacementSegments(state.doc, match, pieces, matched), session)
 		last = match.from
 	}
 
@@ -1317,7 +1313,7 @@ export function replaceAll(
 	}
 	const splits = findSpansParagraphs(pattern) || pieces.some(piece => typeof piece === "string" && piece.includes(FindChar.paragraph))
 	const tr = splits
-		? replaceApart(state, matches, segmentsOf)
+		? replaceApart(state, matches, segmentsOf, session)
 		: replaceInFewSteps(state, matches, k => {
 				const [content] = segmentsOf(k)
 
@@ -1330,35 +1326,42 @@ export function replaceAll(
 	return tr === null ? { refused: "unreplaceable" } : { tr: closeHistory(tr), count: matches.length }
 }
 
-// Replaces `matches` (in document order, apart) each on its own steps, from the end: what replaces in few steps
-// cannot build (a match across paragraphs, a replacement splitting one). "tooLarge" when the steps would copy past
-// MAX_COPIED_SLOTS.
+// Replaces `matches` (in document order, apart) each on a step of its own, from the end: what replaces in few
+// steps cannot build (a match across paragraphs, a replacement splitting one). "tooLarge" when the steps would copy
+// past MAX_COPIED_SLOTS.
 function replaceApart(
 	state: EditorState,
 	matches: readonly StoryMatch[],
-	segmentsOf: (k: number) => Node[][]
+	segmentsOf: (k: number) => Node[][],
+	session: DocxEditorSession | undefined
 ): Transaction | "tooLarge" | null {
 	const doc = state.doc
+	// Last match first, as applied.
 	const all: Node[][][] = []
+	// By the container (where its content starts): paragraphs the steps so far add to it (joined ones less).
+	const added = new Map<number, number>()
 	let copied = 0
 
-	for (const [k, match] of matches.entries()) {
+	for (let k = matches.length - 1; k >= 0; k--) {
+		const match = matches[k] as StoryMatch
 		const $from = doc.resolve(match.from)
 		const segments = segmentsOf(k)
-		let spine = doc.childCount
+		const depth = $from.depth - 1
 
-		for (let depth = 0; depth < $from.depth; depth++) spine += $from.node(depth).childCount
-
-		copied += spine * stepsOf(segments)
+		for (let d = 0; d <= depth; d++) copied += $from.node(d).childCount + (added.get($from.start(d)) ?? 0)
 
 		if (copied > MAX_COPIED_SLOTS) return "tooLarge"
 
+		const container = $from.start(depth)
+		const joined = doc.resolve(match.to).index(depth) - $from.index(depth)
+
+		added.set(container, (added.get(container) ?? 0) + segments.length - 1 - joined)
 		all.push(segments)
 	}
 
 	const tr = state.tr
 
-	for (let k = matches.length - 1; k >= 0; k--) applySegments(tr, matches[k] as StoryMatch, all[k] as Node[][])
+	for (const [n, segments] of all.entries()) applySegments(tr, matches[matches.length - 1 - n] as StoryMatch, segments, session)
 
 	return tr.docChanged ? tr : null
 }

@@ -215,8 +215,10 @@ export interface TrackPlan {
 	readonly session: DocxEditorSession
 	readonly inserted: Range[]
 	readonly deleted: Range[]
-	// Paragraphs (by position) whose mark the edit deleted, table rows it deleted whole.
-	readonly marks: { readonly pos: number; readonly at: number }[]
+	// Paragraphs whose mark the edit deleted, by position or (`end`) by the end of their content, which stays with
+	// the mark as a later step splits the paragraph; or (`split`) by the end of what it deleted at the start of a
+	// paragraph whose mark stays: the part a later step splits off there goes. Table rows it deleted whole.
+	readonly marks: { readonly pos: number; readonly at: number; readonly side?: "end" | "split" }[]
 	// Equations it deleted whole (marked inside them).
 	readonly equations: { readonly pos: number; readonly at: number }[]
 	readonly rows: { readonly pos: number; readonly at: number }[]
@@ -721,6 +723,8 @@ interface Deletion {
 	readonly real: [number, number][]
 	readonly marked: [number, number][]
 	readonly paragraphs: number[]
+	// The ends of their content.
+	readonly paragraphEnds: number[]
 	// Table rows taken whole: flagged deleted.
 	readonly rows: number[]
 	// Equations taken whole: their runs and objects marked deleted inside them.
@@ -739,7 +743,16 @@ function pushPiece(list: [number, number][], start: number, end: number): void {
 }
 
 function classify(doc: Node, from: number, to: number, author: string, session: DocxEditorSession): Deletion {
-	const result: Deletion = { real: [], marked: [], paragraphs: [], rows: [], equations: [], kept: false, refused: false }
+	const result: Deletion = {
+		real: [],
+		marked: [],
+		paragraphs: [],
+		paragraphEnds: [],
+		rows: [],
+		equations: [],
+		kept: false,
+		refused: false
+	}
 	// Pieces to mark are one range across block boundaries until content that is not marked lies between.
 	let broken = true
 	// Comment anchors that stay by themselves (no revision of their own), and where other content stays.
@@ -843,8 +856,10 @@ function classify(doc: Node, from: number, to: number, author: string, session: 
 				(next?.type === nodes.paragraph || next?.type === nodes.table) &&
 				(sectPr === NO_SOURCE || breaks) &&
 				((node.attrs["revision"] as number) & RevisionFlag.Deleted) === 0
-			)
+			) {
 				result.paragraphs.push(pos)
+				result.paragraphEnds.push(pos + node.nodeSize - 1)
+			}
 
 			return true
 		}
@@ -1245,6 +1260,8 @@ export function trackTransaction(tr: Transaction, session: DocxEditorSession): T
 	sessions.set(out, session)
 	const plan = emptyPlan(stamp, session, composing, moveSource(tr, session))
 	const inverted: StepMap[] = []
+	// The user's steps that insert something, each with the step of `out` inserting it.
+	const insertions: [number, number][] = []
 	let mapping = new Mapping()
 	let caret: number | undefined
 	const alone = tr.steps.length === 1 ? state : undefined
@@ -1258,8 +1275,9 @@ export function trackTransaction(tr: Transaction, session: DocxEditorSession): T
 	}
 
 	// The user's step `index` is mapped onto `out` through the inverses of the user's steps before it and what
-	// `out` made of them. While `out` took every step as it was, positions agree (no mapping at all: a long
-	// transaction of mark steps stays linear).
+	// `out` made of them; a position inside what one of them inserted, onto the same place where `out` inserted it.
+	// While `out` took every step as it was, positions agree (no mapping at all: a long transaction of mark steps
+	// stays linear).
 	let same = true
 
 	for (let index = 0; index < tr.steps.length; index++) {
@@ -1285,10 +1303,17 @@ export function trackTransaction(tr: Transaction, session: DocxEditorSession): T
 
 		if (map !== undefined) inverted.unshift(map.invert())
 
+		const made = out.steps.length > before ? out.mapping.maps[out.steps.length - 1] : undefined
+
+		if (map !== undefined && made !== undefined && insertsAlike(map, made)) insertions.push([index, out.steps.length - 1])
+
 		if (same && mapped !== null && out.steps.length === before + 1 && out.steps[before] === mapped) continue
 
 		same = false
-		mapping = new Mapping([...inverted, ...out.mapping.maps])
+		mapping = new Mapping(
+			[...inverted, ...out.mapping.maps],
+			insertions.flatMap(([user, own]) => [index - user, inverted.length + own])
+		)
 	}
 
 	// What the composition typed and this edit deleted went for real (the author's own, not marked yet).
@@ -1329,6 +1354,21 @@ export function trackTransaction(tr: Transaction, session: DocxEditorSession): T
 	plans.set(out, plan)
 
 	return out
+}
+
+// Whether two steps insert as much in as many places: what one inserts is where the other does.
+function insertsAlike(a: StepMap, b: StepMap): boolean {
+	const sizes = (map: StepMap): number[] => {
+		const out: number[] = []
+
+		map.forEach((_oldStart, _oldEnd, newStart, newEnd) => out.push(newEnd - newStart))
+
+		return out
+	}
+	const own = sizes(a)
+	const other = sizes(b)
+
+	return own.length === other.length && own.some(size => size > 0) && own.every((size, k) => size === other[k])
 }
 
 // The insertion mark text typed by `step` takes in the step itself, or undefined when the step is more than
@@ -1510,7 +1550,14 @@ function rewriteStep(
 
 				if (pasted === undefined || deletes) {
 					recordDeletion(plan, before, markAt)
-					recordDeletion(plan, after, markAt)
+
+					// A step keeping the text of a paragraph only closes it after the gap: its mark stays with the text.
+					const inText = out.doc.resolve(step.gapTo).parent.isTextblock
+					const paragraphEnds = inText && step.gapTo > step.gapFrom ? [] : after.paragraphEnds
+
+					recordDeletion(plan, { ...after, paragraphEnds }, markAt)
+
+					if (inText && paragraphEnds.length === 0) plan.marks.push({ pos: step.gapFrom, at: markAt, side: "split" })
 				}
 
 				for (const [a, b] of [...before.real, ...after.real].sort((x, y) => y[0] - x[0])) out.delete(a, b)
@@ -1604,13 +1651,42 @@ function pastedBeforeGap(step: ReplaceAroundStep, doc: Node): Slice | undefined 
 	const before = slice.content.cut(0, gap)
 	let content = false
 
-	before.descendants(node => {
-		if (node.isInline || node.type === nodes.table) content = true
-
-		return !content
+	before.forEach(node => {
+		if (holdsContent(node)) content = true
 	})
 
-	return content ? new Slice(withOpenedCell(before, doc), slice.openStart, 0) : undefined
+	if (!content) return undefined
+
+	// Text going into the paragraph the step starts in, and nothing after it: the paragraph is not split for it.
+	let first = before
+	let only = true
+
+	for (let depth = 0; depth < slice.openStart && !inlineContent(first); depth++) {
+		first.forEach((node, _offset, index) => {
+			if (index > 0 && holdsContent(node)) only = false
+		})
+		first = first.firstChild?.content ?? Fragment.empty
+	}
+
+	if (only && inlineContent(first)) return new Slice(first, 0, 0)
+
+	return new Slice(withOpenedCell(before, doc), slice.openStart, 0)
+}
+
+function inlineContent(content: Fragment): boolean {
+	return content.firstChild?.isInline === true
+}
+
+function holdsContent(node: Node): boolean {
+	let found = node.type === nodes.table
+
+	node.descendants(child => {
+		if (child.isInline || child.type === nodes.table) found = true
+
+		return !found
+	})
+
+	return found
 }
 
 // The pasted content with the cell the slice was cut in the middle of (made by the fit around its first row,
@@ -1672,7 +1748,7 @@ function withOpenedCell(content: Fragment, doc: Node): Fragment {
 
 function recordDeletion(plan: TrackPlan, deletion: Deletion, at: number): void {
 	for (const [from, to] of deletion.marked) plan.deleted.push({ from, to, at })
-	for (const pos of deletion.paragraphs) plan.marks.push({ pos, at })
+	for (const pos of deletion.paragraphEnds) plan.marks.push({ pos, at, side: "end" })
 	for (const pos of deletion.rows) plan.rows.push({ pos, at })
 	for (const pos of deletion.equations) plan.equations.push({ pos, at })
 }
@@ -2349,6 +2425,18 @@ function applyMarking(tr: Transaction, marking: Marking): boolean {
 	return true
 }
 
+// `pos` through one step of a transaction after the rewritten one. A repair that puts a block in again changed (its id)
+// replaces it by one of its size: a position inside keeps its place in it.
+function throughRepair(map: StepMap, pos: number, assoc: number): number {
+	let kept: number | undefined
+
+	map.forEach((oldStart, oldEnd, newStart, newEnd) => {
+		if (pos > oldStart && pos < oldEnd && oldEnd - oldStart === newEnd - newStart) kept = pos - oldStart + newStart
+	})
+
+	return kept ?? map.map(pos, assoc)
+}
+
 // The tracking stage's repair: the marks the plans of `transactions` recorded, as one internal transaction.
 export function trackingRepair(transactions: readonly Transaction[], state: EditorState): Transaction | null {
 	let repair: Transaction | null = markFollows(transactions, state)
@@ -2367,10 +2455,10 @@ export function trackingRepair(transactions: readonly Transaction[], state: Edit
 		while (moving >= 0 && maps[moving] === StepMap.empty) moving--
 
 		const movers = later.filter(other => other.docChanged)
-		const map = (pos: number, at: number, assoc: number): number => {
+		const map = (pos: number, at: number, assoc: number, repaired = assoc): number => {
 			let mapped = at > moving ? pos : trackTr.mapping.slice(at).map(pos, assoc)
 
-			for (const other of movers) mapped = other.mapping.map(mapped, assoc)
+			for (const other of movers) for (const moved of other.mapping.maps) mapped = throughRepair(moved, mapped, repaired)
 
 			return mapped
 		}
@@ -2387,12 +2475,12 @@ export function trackingRepair(transactions: readonly Transaction[], state: Edit
 }
 
 // Adds what `plan` recorded to `tr`; `map` takes a position recorded after step `at` of the rewritten
-// transaction to `tr`'s document. `batch`: the transactions applied since the rewritten one (for text an IME
-// is still composing, which waits).
+// transaction to `tr`'s document (`repaired`: its side in the transactions after that one, when another).
+// `batch`: the transactions applied since the rewritten one (for text an IME is still composing, which waits).
 function applyPlan(
 	tr: Transaction,
 	plan: TrackPlan,
-	map: (pos: number, at: number, assoc: number) => number,
+	map: (pos: number, at: number, assoc: number, repaired?: number) => number,
 	batch: readonly Transaction[]
 ): boolean {
 	const doc = tr.doc
@@ -2409,10 +2497,12 @@ function applyPlan(
 	const inserted: number[] = []
 	const equations: { pos: number; omml: string }[] = []
 
+	// A paragraph a repair put in whole again stays in the range that starts or ends in it.
 	for (const range of plan.inserted) {
-		const at = mapped(range)
+		const from = Math.max(0, Math.min(size, map(range.from, range.at, 1, -1)))
+		const to = Math.max(0, Math.min(size, map(range.to, range.at, -1, 1)))
 
-		if (at !== undefined) inserted.push(at[0], at[1])
+		if (to > from) inserted.push(from, to)
 	}
 
 	const move = recordedMove(plan, doc, inserted, mapped)
@@ -2487,7 +2577,14 @@ function applyPlan(
 
 	// The blocks recorded by position, found in one walk (a node lookup per position is linear in the blocks
 	// before it).
-	const markAt = plan.marks.map(({ pos, at }) => map(pos, at, 1))
+	const ends = new OrderedDoc(doc)
+	const markAt = plan.marks.map(({ pos, at, side }) =>
+		side === "end"
+			? textblockHolding(ends, map(pos, at, 1))
+			: side === "split"
+				? splitOff(ends, map(pos, at, -1), map(pos, at, 1))
+				: map(pos, at, 1)
+	)
 	const rowAt = plan.rows.map(({ pos, at }) => map(pos, at, 1))
 	const propsAt = plan.props.map(change => map(change.pos, change.at, 1))
 	const blocks = nodesAt(doc, [...markAt, ...rowAt, ...propsAt])
@@ -2608,6 +2705,21 @@ function applyPlan(
 	else if (plan.cut === true) cuts.delete(plan.session)
 
 	return bulk
+}
+
+// The position of the textblock whose content holds `pos`, or -1.
+function textblockHolding(walk: OrderedDoc, pos: number): number {
+	const { $pos, start } = walk.resolve(pos)
+
+	return !$pos.parent.isTextblock ? -1 : $pos.depth === 0 ? start - 1 : start + $pos.before()
+}
+
+// The position of the textblock ending at `before`, when `after` is in another one, or -1.
+function splitOff(walk: OrderedDoc, before: number, after: number): number {
+	const $before = walk.resolve(before).$pos
+	const pos = textblockHolding(walk, before)
+
+	return $before.parentOffset === $before.parent.content.size && pos !== textblockHolding(walk, after) ? pos : -1
 }
 
 // The nodes starting at `positions` of `doc` (any order; positions where none starts are left out), in one walk.
