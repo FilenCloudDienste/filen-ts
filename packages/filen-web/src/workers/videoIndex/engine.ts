@@ -21,7 +21,15 @@ import {
 	applyScopedWalk,
 	applyWalk,
 	emptyRootState,
+	doubtDropped,
+	droppedUuids,
+	forgetDropped,
 	fromRecordsSteps,
+	isWhole,
+	liesIn,
+	mayBelongIn,
+	missingFiles,
+	movedOut,
 	projectWalk,
 	type IndexFile,
 	type PatchResult,
@@ -107,7 +115,8 @@ const INPUT_STEP = 8192
 export const EVENT_BUFFER_CAP = 5_000
 // The server takes what a restored directory held out of the trash only after its event, and doesn't tell when it is done:
 // a root still gone, or holding less than before, is walked again this long after the event (or after the walk that found
-// it back), and a last time once the floor has passed.
+// it back), and a last time once the floor has passed. A directory inside a root is listed again this long after the
+// event, and no more after that.
 export const RESTORE_WALKS_MS = [15_000, 120_000] as const
 
 export interface IndexRootConfig {
@@ -132,6 +141,25 @@ export interface SnapshotWatermark {
 export interface AwaitedRestore {
 	at: number
 	files: number
+}
+
+// A walkMark every walk began after.
+const ANY_WALK = -1
+
+// A directory inside a root back from the trash whose contents may still be coming: since when, when it is listed again
+// (null: a listing of it, or a walk of the root, is still to land), and the walkMark that listing must have begun after.
+interface ReturningDir {
+	at: number
+	next: number | null
+	mark: number
+}
+
+// What may still be coming into a directory about to be moved.
+interface ComingBack {
+	// The directories still coming back that it lies in, or may belong in.
+	around: readonly [string, ReturningDir][]
+	// When one was restored outside the root, which it may be or have come out of.
+	elsewhere: number | null
 }
 
 export interface SnapshotStore {
@@ -168,8 +196,8 @@ export interface VideoIndexDeps {
 	cachedAncestors: (dirUuid: string) => string[]
 	// The same read from the server, one request per directory; `gone` when the root is, or lies below a trashed one.
 	readAncestors: (rootUuid: string) => Promise<{ ancestors: string[]; gone: boolean }>
-	// A directory's recursive listing, for one that came into a root.
-	walkDir: (dirUuid: string) => Promise<DirsAndFiles | null>
+	// A directory's recursive listing, for one that came into a root; shared as walkRoot's is.
+	walkDir: (dirUuid: string, startedAfter: number) => Promise<DirsAndFiles | null>
 	lastDriveEventId: () => Promise<bigint>
 	// The signed-in account's drive root: a root that is the drive root leaves Filen's own directory out.
 	driveRoot: () => string | null
@@ -240,6 +268,12 @@ interface RootRuntime {
 	// The next walk of a root that may be back from the trash, and the restore it waits for.
 	returnTimer: ReturnType<typeof setTimeout> | null
 	restored: AwaitedRestore | null
+	// The directories inside the root whose restore is awaited, and the timer listing them again.
+	returning: Map<string, ReturningDir>
+	returningTimer: ReturnType<typeof setTimeout> | null
+	// When a directory outside the root was last restored, or one still coming back left the root: one moved in soon after
+	// may lack what is still coming back.
+	restoredElsewhere: number | null
 	// The snapshot was written under other classification or filtering rules: walk, whatever the floor.
 	outdated: boolean
 	// Video files the latest classification found in this root.
@@ -575,6 +609,9 @@ export class VideoIndexEngine {
 			ancestorEvents: null,
 			returnTimer: null,
 			restored: null,
+			returning: new Map(),
+			returningTimer: null,
+			restoredElsewhere: null,
 			outdated: false,
 			videoCount: 0,
 			walkSeq: 0,
@@ -683,7 +720,7 @@ export class VideoIndexEngine {
 	}
 
 	private clearTimers(rt: RootRuntime): void {
-		for (const timer of [rt.deferredWalk, rt.scopedTimer, rt.returnTimer, rt.writeTimer]) {
+		for (const timer of [rt.deferredWalk, rt.scopedTimer, rt.returnTimer, rt.returningTimer, rt.writeTimer]) {
 			if (timer !== null) {
 				clearTimeout(timer)
 			}
@@ -692,6 +729,7 @@ export class VideoIndexEngine {
 		rt.deferredWalk = null
 		rt.scopedTimer = null
 		rt.returnTimer = null
+		rt.returningTimer = null
 		rt.writeTimer = null
 	}
 
@@ -807,6 +845,12 @@ export class VideoIndexEngine {
 		rt.incomplete = true
 		rt.walkAgain = null
 		this.setRestored(rt, null)
+
+		// What is yet to come back into it is left out: only a rescan makes the root current again.
+		if (rt.returning.size > 0) {
+			rt.returning.clear()
+			rt.walkOwed = true
+		}
 
 		if (rt.state === null) {
 			rt.status = "error"
@@ -1040,6 +1084,7 @@ export class VideoIndexEngine {
 		const startedInGap = this.inGap()
 		// Whether a change may have been missed since the walk began.
 		const dropped = (): boolean => startedInGap || this.drops !== drops
+		let startedAt = this.deps.now()
 
 		try {
 			const watermark = knownWatermark ?? (this.socketLive ? this.lastEventId : null) ?? (await this.deps.lastDriveEventId())
@@ -1056,7 +1101,8 @@ export class VideoIndexEngine {
 			// earlier from being joined, so the listing reflects those up to the watermark. One delivered later may
 			// have changed what a joined listing had already read, even with an id up to the watermark.
 			const held = rt.buffer
-			const startedAt = this.deps.now()
+
+			startedAt = this.deps.now()
 
 			if (!inTrash) {
 				heldBefore = held?.length ?? 0
@@ -1165,6 +1211,17 @@ export class VideoIndexEngine {
 				}
 
 				if (buffer === held && index < heldBefore && event.id <= watermark) {
+					// Listed, but maybe without all it held.
+					if (event.inner?.type === "folderRestore") {
+						if (state.dirs.has(event.inner.dir.uuid)) {
+							this.awaitReturning(rt, event.inner.dir.uuid)
+						} else {
+							rt.restoredElsewhere = this.deps.now()
+						}
+					} else if (event.inner?.type === "folderMove") {
+						this.awaitMoved(rt, event.inner.dir.uuid, this.comingBack(rt, event.inner, walked))
+					}
+
 					continue
 				}
 
@@ -1214,6 +1271,8 @@ export class VideoIndexEngine {
 			if (!walkFollows) {
 				this.awaitRestored(rt, projection.complete ? state.byUuid.size : null)
 			}
+
+			this.returningListed(rt, new Set([...rt.returning.keys(), ...droppedUuids(state)]), startedAt)
 		} catch (e) {
 			if (token !== this.token) {
 				return
@@ -1231,6 +1290,7 @@ export class VideoIndexEngine {
 
 			this.awaitRestored(rt, null)
 			this.toStale(rt)
+			this.returningListed(rt, rt.returning.keys(), startedAt)
 			this.deferWalk(rt)
 
 			if (dropped()) {
@@ -1280,6 +1340,11 @@ export class VideoIndexEngine {
 			at: this.deps.now(),
 			files: Math.max(rt.state?.byUuid.size ?? Infinity, rt.restored?.files ?? 0)
 		})
+
+		// The directories below come back with it.
+		for (const returning of rt.returning.values()) {
+			returning.at = this.deps.now()
+		}
 	}
 
 	// A directory that may lie above a missing root is back somewhere. Many may be moved at once, nearly always
@@ -1329,6 +1394,195 @@ export class VideoIndexEngine {
 		} else if (this.socketLive) {
 			rt.walkAgain ??= "event"
 		}
+	}
+
+	// ── Directories back from the trash ──
+
+	// Each is listed again until all it held is back, for as long as there are listings left. Called when a listing
+	// of it is queued or was just taken.
+	private awaitReturning(rt: RootRuntime, dirUuid: string, at = this.deps.now()): void {
+		rt.returning.set(dirUuid, { at, next: null, mark: ANY_WALK })
+	}
+
+	// Read before the move is applied. A directory a listing already placed (`walked`, or one that landed before the event
+	// was told of) no longer tells where it lay.
+	private comingBack(rt: RootRuntime, inner: DriveEvent, walked: ReadonlySet<string> | null): ComingBack {
+		const state = rt.state
+		const recent = rt.restoredElsewhere !== null && this.deps.now() - rt.restoredElsewhere < RESTORE_WALKS_MS[1]
+
+		if (state === null || inner.type !== "folderMove" || (rt.returning.size === 0 && !recent) || rt.returning.has(inner.dir.uuid)) {
+			return { around: [], elsewhere: null }
+		}
+
+		const { uuid, parent } = inner.dir
+		const known = state.dirs.get(uuid)
+		const placed = known !== undefined && walked?.has(uuid) !== true && known.parent !== parent
+
+		return {
+			around: [...rt.returning].filter(([dirUuid]) => mayBelongIn(state, dirUuid, uuid, placed)),
+			elsewhere: recent && !placed ? rt.restoredElsewhere : null
+		}
+	}
+
+	// A directory was moved out of one still coming back, whose listings no longer tell of it, or into the root while it may
+	// be coming back itself: it is waited for on its own. Whether it is.
+	private awaitMoved(rt: RootRuntime, dirUuid: string, { around, elsewhere }: ComingBack): boolean {
+		const state = rt.state
+
+		if (state?.dirs.has(dirUuid) !== true) {
+			return false
+		}
+
+		const since = around.filter(([returning]) => !liesIn(state, dirUuid, returning)).map(([, { at }]) => at)
+
+		if (elsewhere !== null) {
+			since.push(elsewhere)
+			// It may have been given more while it was outside.
+			doubtDropped(state, dirUuid)
+		}
+
+		if (since.length === 0) {
+			return false
+		}
+
+		this.awaitReturning(rt, dirUuid, Math.max(...since))
+
+		return true
+	}
+
+	// Listings of these directories begun at `startedAt` landed (or failed), or a walk of the root, which tells of them all.
+	private returningListed(rt: RootRuntime, dirUuids: Iterable<string>, startedAt: number): void {
+		const state = rt.state
+
+		if (state === null) {
+			return
+		}
+
+		const now = this.deps.now()
+		const dropped = droppedUuids(state)
+
+		for (const dirUuid of dirUuids) {
+			// Back without a restore seen: that may have been missed, or one below it was still under way when it was moved out
+			// and back.
+			const returning = rt.returning.get(dirUuid) ?? (dropped.has(dirUuid) ? { at: now, next: null, mark: ANY_WALK } : undefined)
+
+			// Restored again since: a listing taken after that is queued.
+			if (rt.scoped.has(dirUuid)) {
+				continue
+			}
+
+			// Gone again: what is missing from it matters to its next restore.
+			if (!state.dirs.has(dirUuid)) {
+				rt.returning.delete(dirUuid)
+
+				continue
+			}
+
+			const next =
+				returning === undefined ? undefined : RESTORE_WALKS_MS.map(after => returning.at + after).find(at => at > startedAt)
+
+			if (returning === undefined || next === undefined || isWhole(state, dirUuid)) {
+				rt.returning.delete(dirUuid)
+				forgetDropped(state, dirUuid)
+			} else {
+				returning.next = next
+				rt.returning.set(dirUuid, returning)
+
+				// Those that lie elsewhere by now, moved there unseen maybe, aren't in its listings.
+				for (const moved of movedOut(state, dirUuid)) {
+					if (!rt.returning.has(moved)) {
+						rt.returning.set(moved, { at: returning.at, next, mark: ANY_WALK })
+					}
+				}
+			}
+		}
+
+		this.armReturning(rt)
+		this.releaseWatermark(rt)
+	}
+
+	// Those due soon after the first wait for one another, so directories restored in a burst are listed together.
+	private armReturning(rt: RootRuntime): void {
+		if (rt.returningTimer !== null) {
+			clearTimeout(rt.returningTimer)
+			rt.returningTimer = null
+		}
+
+		const due = [...rt.returning.values()].flatMap(({ next }) => next ?? []).sort((a, b) => a - b)
+		const first = due[0]
+
+		if (first === undefined || this.roots.get(rt.config.uuid) !== rt) {
+			return
+		}
+
+		const at = due.findLast(next => next <= first + RESTORE_WALKS_MS[0]) ?? first
+
+		rt.returningTimer = setTimeout(
+			() => {
+				rt.returningTimer = null
+				this.listReturning(rt)
+			},
+			Math.max(0, at - this.deps.now())
+		)
+	}
+
+	private listReturning(rt: RootRuntime): void {
+		const now = this.deps.now()
+		const inGap = this.inGap()
+		const due: string[] = []
+
+		for (const [dirUuid, returning] of rt.returning) {
+			if (returning.next === null || returning.next > now) {
+				continue
+			}
+
+			if (inGap) {
+				returning.next = now + RESTORE_WALKS_MS[0]
+			} else if (rt.state?.dirs.has(dirUuid) !== true) {
+				rt.returning.delete(dirUuid)
+			} else {
+				// The server's restore job sends no event that would keep the listing before from being shared.
+				returning.next = null
+				returning.mark = this.deps.walkMark()
+				due.push(dirUuid)
+			}
+		}
+
+		// A walk under way tells of them too, as does the one that finds a missing root again; where it began before they
+		// were due, they are listed once it lands.
+		if (rt.walking === null && rt.status !== "missing") {
+			if (due.length > SCOPED_WALK_MAX_PENDING) {
+				this.walkInstead(rt)
+			} else {
+				for (const dirUuid of due) {
+					this.queueScoped(rt, dirUuid)
+				}
+			}
+		}
+
+		this.armReturning(rt)
+		this.releaseWatermark(rt)
+	}
+
+	// What the next session waits for: it walks the root, so all that is awaited inside it counts as the root's.
+	private awaitedRestore(rt: RootRuntime): AwaitedRestore | null {
+		const state = rt.state
+		// Without those trashed again.
+		const awaited = [...rt.returning].filter(([dirUuid]) => state?.dirs.has(dirUuid) === true)
+
+		if (state === null || awaited.length === 0) {
+			return rt.restored
+		}
+
+		let at = rt.restored?.at ?? 0
+		let files = state.byUuid.size
+
+		for (const [dirUuid, returning] of awaited) {
+			at = Math.max(at, returning.at)
+			files += missingFiles(state, dirUuid)
+		}
+
+		return { at, files: Math.max(files, rt.restored?.files ?? 0) }
 	}
 
 	// ── Socket ──
@@ -1474,8 +1728,8 @@ export class VideoIndexEngine {
 		})
 	}
 
-	// One event against one root, with its follow-ups. `walked` names directories a just-applied walk listed, so a
-	// replayed move into one of them needs no re-listing.
+	// One event against one root, with its follow-ups. `walked` names directories a just-applied walk listed, so the
+	// replayed restore of one of them needs no re-listing.
 	private apply(rt: RootRuntime, inner: DriveEvent, walked: ReadonlySet<string> | null): void {
 		const state = rt.state
 
@@ -1485,7 +1739,16 @@ export class VideoIndexEngine {
 
 		this.followAncestors(rt, inner)
 
-		const result = applyDriveEvent({
+		// What a directory leaving the root held isn't known when the index may lack some of it: contents may still be coming
+		// back, and for a trashed one a walk just applied may have been too late, or listings may be out.
+		const partial =
+			(inner.type === "folderTrash" && (walked !== null || rt.scoped.size > 0 || rt.followUps > 0)) ||
+			((inner.type === "folderTrash" || inner.type === "folderMove") &&
+				[...rt.returning.keys()].some(dirUuid => missingFiles(state, dirUuid) === Infinity))
+		const listed = this.stillListed(state, inner, walked)
+		const comingBack = this.comingBack(rt, inner, walked)
+
+		let result = applyDriveEvent({
 			state,
 			inner,
 			now: this.deps.now(),
@@ -1500,7 +1763,31 @@ export class VideoIndexEngine {
 			})
 		}
 
-		this.afterPatch(rt, result, walked)
+		if (inner.type === "folderRestore" && result.followUp.type === "scopedWalk") {
+			this.awaitReturning(rt, inner.dir.uuid)
+		} else if (inner.type === "folderRestore" && result.followUp.type === "none") {
+			rt.restoredElsewhere = this.deps.now()
+		} else if (inner.type === "folderMove" && result.followUp.type !== "fullWalk" && this.awaitMoved(rt, inner.dir.uuid, comingBack)) {
+			result = { ...result, followUp: { type: "scopedWalk", dirUuid: inner.dir.uuid } }
+		} else if (partial) {
+			doubtDropped(state, inner.type === "folderMove" ? inner.dir.uuid : inner.uuid)
+		}
+
+		// Those gone with a directory above them are waited for with it, and with any other they come back in.
+		for (const dirUuid of rt.returning.keys()) {
+			if (!state.dirs.has(dirUuid)) {
+				rt.restoredElsewhere = this.deps.now()
+				rt.returning.delete(dirUuid)
+			}
+		}
+
+		this.afterPatch(rt, result, listed)
+	}
+
+	// `walked` for an event about to be replayed; null when an event replayed before it took the directory out of the
+	// root again, with all that was listed in it.
+	private stillListed(state: RootState, inner: DriveEvent, walked: ReadonlySet<string> | null): ReadonlySet<string> | null {
+		return "dir" in inner && state.dirs.has(inner.dir.uuid) ? walked : null
 	}
 
 	private afterPatch(rt: RootRuntime, result: PatchResult, walked: ReadonlySet<string> | null): void {
@@ -1734,7 +2021,7 @@ export class VideoIndexEngine {
 		return this.eventSeq
 	}
 
-	// `walked`: directories the patch re-listed, whose own move or restore needs no second listing. `lookedUp`: the one
+	// `walked`: directories the patch re-listed, whose own restore needs no second listing. `lookedUp`: the one
 	// file a lookup placed.
 	private endAsyncPatch({
 		startSeq,
@@ -1763,6 +2050,7 @@ export class VideoIndexEngine {
 			const rt = this.roots.get(entry.root)
 
 			if (entry.seq > startSeq && rt !== undefined && rt.state !== null && (root === null || rt === root)) {
+				const listed = this.stillListed(rt.state, entry.inner, walked)
 				const result = applyDriveEvent({
 					state: rt.state,
 					inner: entry.inner,
@@ -1774,7 +2062,7 @@ export class VideoIndexEngine {
 					result.followUp = { type: "none" }
 				}
 
-				this.afterPatch(rt, result, walked)
+				this.afterPatch(rt, result, listed)
 			}
 		}
 
@@ -1938,6 +2226,7 @@ export class VideoIndexEngine {
 		}
 
 		const dirs = [...rt.scoped]
+		const startedAt = this.deps.now()
 
 		rt.scoped.clear()
 
@@ -1960,7 +2249,7 @@ export class VideoIndexEngine {
 
 		try {
 			for (const dirUuid of dirs) {
-				const raw = await this.deps.walkDir(dirUuid)
+				const raw = await this.deps.walkDir(dirUuid, rt.returning.get(dirUuid)?.mark ?? ANY_WALK)
 				const state = rt.state
 
 				if (token !== this.token || this.roots.get(rt.config.uuid) !== rt) {
@@ -1992,6 +2281,10 @@ export class VideoIndexEngine {
 			if (token === this.token) {
 				this.endFollowUp(rt)
 				this.endAsyncPatch({ startSeq, root: rt, walked: new Set(dirs), lookedUp: null })
+				// With those that left the root and nothing waits for: one may be back below what was listed.
+				const left = [...droppedUuids(rt.state)].filter(uuid => !rt.returning.has(uuid))
+
+				this.returningListed(rt, new Set([...dirs, ...left]), startedAt)
 			}
 		}
 	}
@@ -2025,7 +2318,7 @@ export class VideoIndexEngine {
 
 	// No follow-up is out any more: a watermark a write left out is written with the next one.
 	private releaseWatermark(rt: RootRuntime): void {
-		if (rt.heldWatermark && rt.followUps === 0 && rt.scoped.size === 0 && !rt.walkOwed) {
+		if (rt.heldWatermark && rt.followUps === 0 && rt.scoped.size === 0 && rt.returning.size === 0 && !rt.walkOwed) {
 			rt.heldWatermark = false
 			rt.watermarkDirty = true
 		}
@@ -2982,10 +3275,10 @@ export class VideoIndexEngine {
 		const epoch = this.writeEpoch
 		const cancelled = (): boolean => token !== this.token || epoch !== this.writeEpoch || rt.removed
 		// Follow-ups out for events the watermark already covers: what is written must not vouch for them.
-		const held = rt.followUps > 0 || rt.scoped.size > 0 || rt.walkOwed || rt.restored !== null
+		const restored = this.awaitedRestore(rt)
+		const held = rt.followUps > 0 || rt.scoped.size > 0 || rt.walkOwed || restored !== null
 		const watermark = held ? null : state.watermark
 		const missing = rt.status === "missing"
-		const restored = rt.restored
 
 		rt.watermarkDirty = false
 		rt.heldWatermark ||= held

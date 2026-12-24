@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { DirsAndFiles, UuidStr } from "@filen/sdk-rs"
+import { WALK_SETTLED_REUSE_MS, WalkCoordinator } from "@/workers/walkCoordinator"
 import { CLASSIFIER_VERSION, HLC_SPAN, itemKey, type ItemRec, type LibraryOverride } from "@filen/shared/videos"
 import {
 	CatalogCallAbandoned,
@@ -33,6 +34,13 @@ let calls: { walks: number; lastEventIds: number; getFile: number }
 let titles: Map<string, VideoTitleView>
 let walkFails: number
 let walkResult: (raw: DirsAndFiles) => DirsAndFiles
+// The directories re-listed below a root, and what such a listing tells of them.
+let dirWalks: string[]
+let dirResult: (raw: DirsAndFiles) => DirsAndFiles
+// Holds back those listings.
+let dirGate: Promise<void>
+// Shares listings of a directory as the worker does, where a test needs it.
+let dirCoordinator: WalkCoordinator<DirsAndFiles> | null
 let writeFailures: number
 let driveRootUuid: string | null
 let lastIdFails: number
@@ -119,6 +127,17 @@ const store: SnapshotStore = {
 	}
 }
 
+// What a directory holds when its listing begins.
+async function listDir(uuid: string): Promise<DirsAndFiles> {
+	dirWalks.push(uuid)
+
+	const raw = dirResult(drive.walk(uuid))
+
+	await dirGate
+
+	return raw
+}
+
 function engineFor(catalogStore = memoryCatalogStore(), yieldSlice = () => Promise.resolve()): VideoIndexEngine {
 	const engine = new VideoIndexEngine({
 		walkRoot: async uuid => {
@@ -147,7 +166,7 @@ function engineFor(catalogStore = memoryCatalogStore(), yieldSlice = () => Promi
 				ancestors: ancestorsOf(uuid).slice(0, toldAbove)
 			}
 		},
-		walkMark: () => 0,
+		walkMark: () => dirCoordinator?.mark() ?? 0,
 		cachedAncestors: uuid => {
 			const out: string[] = []
 
@@ -174,7 +193,7 @@ function engineFor(catalogStore = memoryCatalogStore(), yieldSlice = () => Promi
 
 			return rootGone ? { ancestors: [], gone: true } : { ancestors: end === -1 ? chain : chain.slice(0, end + 1), gone: end !== -1 }
 		},
-		walkDir: uuid => Promise.resolve(drive.walk(uuid)),
+		walkDir: (uuid, startedAfter) => (dirCoordinator === null ? listDir(uuid) : dirCoordinator.walk(uuid, startedAfter)),
 		lastDriveEventId: () => {
 			calls.lastEventIds++
 
@@ -233,6 +252,10 @@ beforeEach(() => {
 	titles = new Map()
 	walkFails = 0
 	walkResult = raw => raw
+	dirWalks = []
+	dirResult = raw => raw
+	dirGate = Promise.resolve()
+	dirCoordinator = null
 	writeFailures = 0
 	driveRootUuid = null
 	lastIdFails = 0
@@ -1973,6 +1996,1117 @@ describe("library index directories above a root", () => {
 		await settle()
 
 		expect(engine.rootStatuses()[0]).toMatchObject({ state: "ready", current: true })
+	})
+})
+
+describe("library index directories restored inside a root", () => {
+	const nothing = (): DirsAndFiles => ({ dirs: [], files: [] })
+	const oneFile = (raw: DirsAndFiles): DirsAndFiles => ({ dirs: raw.dirs, files: raw.files.slice(0, 1) })
+	const without =
+		(dirUuid: string) =>
+		(raw: DirsAndFiles): DirsAndFiles => ({
+			dirs: raw.dirs.filter(dir => dir.type !== "normal" || dir.uuid !== dirUuid),
+			files: raw.files.filter(file => file.parent !== dirUuid)
+		})
+
+	function dirNamed(name: string): string {
+		const dir = [...drive.dirs.values()].find(({ meta }) => meta.type === "decoded" && meta.data.name === name)
+
+		if (dir === undefined) {
+			throw new Error("no directory")
+		}
+
+		return dir.uuid
+	}
+
+	// Films opened again from its snapshot, with a directory of three movies in directories of their own.
+	async function withPack(): Promise<{ engine: VideoIndexEngine; films: string; pack: string }> {
+		const { films } = addFilms()
+		const pack = drive.addDir(films, "Pack")
+
+		for (const name of ["Ronin (1998)", "Alien (1979)", "Tenet (2020)"]) {
+			drive.addFile(drive.addDir(pack, name), `${name}.mkv`)
+		}
+
+		await (await open(films)).flush()
+		resetCalls()
+
+		const engine = await open(films)
+
+		expect(titles.size).toBe(4)
+
+		return { engine, films, pack }
+	}
+
+	// The watermark the next session would read.
+	function storedWatermark(root: string): bigint | null | undefined {
+		const mark = watermarks.get(root)
+		const written = newestSnapshot(root)
+
+		return mark?.generation === written?.header.generation ? mark?.watermark : written?.header.watermark
+	}
+
+	it.each([
+		["no file", nothing, 1],
+		["some of its files", oneFile, 2]
+	] as const)(
+		"lists a directory again until what it held is back when the first listing holds %s, and no longer",
+		async (_label, first, shown) => {
+			const { engine, films, pack } = await withPack()
+
+			trashDir(engine, pack)
+			await settle()
+			expect(titles.size).toBe(1)
+
+			dirResult = first
+			restoreDir(engine, pack)
+			await settle()
+			expect(dirWalks).toEqual([pack])
+			expect(titles.size).toBe(shown)
+
+			// Not vouched for while it is waited for.
+			await engine.flush()
+			expect(storedWatermark(films)).toBeNull()
+
+			dirResult = raw => raw
+			await vi.advanceTimersByTimeAsync(RESTORE_WALKS_MS[0])
+			expect(titles.size).toBe(4)
+			expect(engine.rootStatuses()[0]).toMatchObject({ state: "ready", current: true })
+
+			await engine.flush()
+			expect(storedWatermark(films)).toBe(latest)
+
+			await vi.advanceTimersByTimeAsync(2 * WALK_FLOOR_MS)
+			expect(dirWalks).toEqual([pack, pack])
+			expect(calls.walks).toBe(0)
+		}
+	)
+
+	it("lists a directory once whose first listing holds all it did", async () => {
+		const { engine, films, pack } = await withPack()
+
+		trashDir(engine, pack)
+		await settle()
+		restoreDir(engine, pack)
+		await vi.advanceTimersByTimeAsync(2 * WALK_FLOOR_MS)
+
+		expect(titles.size).toBe(4)
+		expect(dirWalks).toEqual([pack])
+		expect(calls.walks).toBe(0)
+
+		await engine.flush()
+		expect(storedWatermark(films)).toBe(latest)
+	})
+
+	// The server takes all a directory holds out of the trash with it, however it got there.
+	it("waits for files that were in the trash before their directory was", async () => {
+		const { engine, pack } = await withPack()
+
+		for (const file of drive.walk(pack).files) {
+			engine.onSocketEvent(driveEvent(++latest, { type: "fileTrash", uuid: file.uuid, stableUUID: file.uuid, newUUID: undefined }))
+		}
+
+		trashDir(engine, pack)
+		await settle()
+		dirResult = nothing
+		restoreDir(engine, pack)
+		await settle()
+		expect(titles.size).toBe(1)
+
+		dirResult = raw => raw
+		await vi.advanceTimersByTimeAsync(RESTORE_WALKS_MS[0])
+		expect(titles.size).toBe(4)
+		expect(dirWalks).toEqual([pack, pack])
+	})
+
+	it("waits for a directory that was in the trash before the one above it was", async () => {
+		const { engine, pack } = await withPack()
+		const ronin = dirNamed("Ronin (1998)")
+
+		trashDir(engine, ronin)
+		await settle()
+		trashDir(engine, pack)
+		await settle()
+		dirResult = without(ronin)
+		restoreDir(engine, pack)
+		await settle()
+		expect(titles.size).toBe(3)
+
+		dirResult = raw => raw
+		await vi.advanceTimersByTimeAsync(RESTORE_WALKS_MS[0])
+		expect(titles.size).toBe(4)
+		expect(dirWalks).toEqual([pack, pack])
+	})
+
+	it("waits for a directory without videos, which later uploads may go to", async () => {
+		const { engine, pack } = await withPack()
+		const empty = drive.addDir(pack, "Heat 2 (2027)")
+
+		engine.onSocketEvent(driveEvent(++latest, { type: "folderSubCreated", dir: driveDir(pack, "Heat 2 (2027)", empty as UuidStr) }))
+		trashDir(engine, pack)
+		await settle()
+		dirResult = without(empty)
+		restoreDir(engine, pack)
+		await settle()
+		expect(titles.size).toBe(4)
+
+		dirResult = raw => raw
+		await vi.advanceTimersByTimeAsync(2 * RESTORE_WALKS_MS[1])
+		expect(dirWalks).toEqual([pack, pack])
+
+		engine.onSocketEvent(driveEvent(++latest, { type: "fileNew", file: drive.addFile(empty, "Heat 2 (2027).mkv") }))
+		await settle()
+		expect(titles.size).toBe(5)
+	})
+
+	it("doesn't take the answer of a slow first listing for that of the next", async () => {
+		const { engine, pack } = await withPack()
+		const listing = 6_000
+
+		// Settled just before the next listing is due, so it is still shared then.
+		expect(listing + WALK_SETTLED_REUSE_MS).toBeGreaterThan(RESTORE_WALKS_MS[0])
+		dirCoordinator = new WalkCoordinator(async uuid => {
+			const raw = await listDir(uuid)
+
+			await new Promise(resolve => setTimeout(resolve, listing))
+
+			return raw
+		})
+
+		trashDir(engine, pack)
+		await settle()
+		dirResult = nothing
+		restoreDir(engine, pack)
+		await vi.advanceTimersByTimeAsync(2_000 + listing)
+		dirResult = raw => raw
+		await vi.advanceTimersByTimeAsync(RESTORE_WALKS_MS[0] + listing + 6_000)
+
+		expect(titles.size).toBe(4)
+		expect(dirWalks).toEqual([pack, pack])
+	})
+
+	it("goes on waiting for a directory trashed and restored while a file is looked up", async () => {
+		const { engine, pack } = await withPack()
+		const { held, release } = gate()
+		const outside = drive.addFile(hexUuid(), "Elsewhere (2001).mkv")
+
+		if (outside.meta.type !== "decoded") {
+			throw new Error("no name")
+		}
+
+		getFileGate = held
+		engine.onSocketEvent(driveEvent(++latest, { type: "fileMetadataChanged", uuid: outside.uuid, metadata: outside.meta }))
+		expect(calls.getFile).toBe(1)
+
+		dirResult = nothing
+		trashDir(engine, pack)
+		restoreDir(engine, pack)
+		release()
+		await settle()
+		expect(titles.size).toBe(1)
+
+		dirResult = raw => raw
+		await vi.advanceTimersByTimeAsync(RESTORE_WALKS_MS[0])
+		expect(titles.size).toBe(4)
+	})
+
+	it.each(["another directory", "the same directory"] as const)(
+		"goes on waiting for a directory trashed and restored while %s is listed",
+		async which => {
+			const { engine, films, pack } = await withPack()
+			const other = drive.addDir(films, "Extra")
+			const listed = which === "the same directory" ? pack : other
+
+			engine.onSocketEvent(driveEvent(++latest, { type: "folderSubCreated", dir: driveDir(films, "Extra", other as UuidStr) }))
+
+			const { held, release } = gate()
+
+			trashDir(engine, listed)
+			await settle()
+			dirResult = oneFile
+			dirGate = held
+			restoreDir(engine, listed)
+			await settle()
+			expect(dirWalks).toEqual([listed])
+
+			trashDir(engine, pack)
+			restoreDir(engine, pack)
+			release()
+			await settle()
+			expect(titles.size).toBe(2)
+
+			dirResult = raw => raw
+			await vi.advanceTimersByTimeAsync(RESTORE_WALKS_MS[0])
+			expect(titles.size).toBe(4)
+		}
+	)
+
+	it.each([
+		["before the first listing", 0],
+		["after one that told of it without its files", 6_000]
+	] as const)("waits for a directory moved out of one still coming back %s", async (_label, wait) => {
+		const { engine, films, pack } = await withPack()
+		const ronin = dirNamed("Ronin (1998)")
+
+		trashDir(engine, pack)
+		await settle()
+		dirResult = raw => ({ dirs: raw.dirs, files: [] })
+		restoreDir(engine, pack)
+		await vi.advanceTimersByTimeAsync(wait)
+		moveDir(engine, ronin, films)
+		await settle()
+		expect(titles.size).toBe(1)
+
+		dirResult = raw => raw
+		await vi.advanceTimersByTimeAsync(RESTORE_WALKS_MS[0])
+		expect(titles.size).toBe(4)
+
+		await vi.advanceTimersByTimeAsync(2 * WALK_FLOOR_MS)
+		expect(dirWalks.filter(uuid => uuid === ronin).length).toBeLessThanOrEqual(1 + RESTORE_WALKS_MS.length)
+		expect(calls.walks).toBe(0)
+		await engine.flush()
+		expect(storedWatermark(films)).toBe(latest)
+	})
+
+	it("waits for a directory moved out of one restored while a walk was out", async () => {
+		const { engine, films, pack } = await withPack()
+		const { held, release } = gate()
+
+		walkGate = held
+		walkResult = raw => ({ dirs: raw.dirs, files: raw.files.slice(0, 1) })
+		dirResult = nothing
+		trashDir(engine, pack)
+		await settle()
+
+		const walk = engine.rescan(films)
+
+		await vi.advanceTimersByTimeAsync(0)
+		restoreDir(engine, pack)
+		moveDir(engine, dirNamed("Ronin (1998)"), films)
+		release()
+		await walk
+		await settle()
+		expect(titles.size).toBe(1)
+
+		dirResult = raw => raw
+		await vi.advanceTimersByTimeAsync(RESTORE_WALKS_MS[0])
+		expect(titles.size).toBe(4)
+		expect(calls.walks).toBe(1)
+	})
+
+	// Trashed in an earlier session, so what it held isn't known, and the walk already lists the moved one at its new place.
+	it.each(["before the walk's listing", "twice while the walk was out", "during the walk and told of after it"] as const)(
+		"waits for a directory moved out of one trashed in an earlier session (moved %s)",
+		async when => {
+			const { engine: first, films, pack } = await withPack()
+			const ronin = dirNamed("Ronin (1998)")
+
+			trashDir(first, pack)
+			await settle()
+			await first.flush()
+			first.reset()
+			titles.clear()
+
+			const engine = await open(films)
+
+			resetCalls()
+			// Read as late as it can be.
+			walkResult = () => ({ dirs: drive.walk(films).dirs, files: drive.walk(films).files.slice(0, 1) })
+			dirResult = nothing
+
+			if (when === "before the walk's listing") {
+				await vi.advanceTimersByTimeAsync(WALK_FLOOR_MS)
+				engine.onSocketEvent({ type: "reconnecting" })
+				latest++
+				restoreDir(engine, pack)
+				moveDir(engine, ronin, films)
+				engine.onSocketEvent({ type: "authSuccess" })
+			} else {
+				const { held, release } = gate()
+
+				walkGate = held
+
+				const walk = engine.rescan(films)
+
+				await vi.advanceTimersByTimeAsync(0)
+				restoreDir(engine, pack)
+
+				if (when === "twice while the walk was out") {
+					moveDir(engine, ronin, dirNamed("Heat (1995)"))
+					moveDir(engine, ronin, films)
+					release()
+					await walk
+				} else {
+					drive.dirs.set(ronin, driveDir(films, "Ronin (1998)", ronin as UuidStr))
+					release()
+					await walk
+					moveDir(engine, ronin, films)
+				}
+			}
+
+			await settle()
+			expect(titles.size).toBe(1)
+
+			dirResult = raw => raw
+			await vi.advanceTimersByTimeAsync(RESTORE_WALKS_MS[0])
+			expect(titles.size).toBe(4)
+
+			await vi.advanceTimersByTimeAsync(2 * WALK_FLOOR_MS)
+			expect(dirWalks.filter(uuid => uuid === ronin).length).toBeLessThanOrEqual(1 + RESTORE_WALKS_MS.length)
+			expect(calls.walks).toBe(1)
+			await engine.flush()
+			expect(storedWatermark(films)).toBe(latest)
+		}
+	)
+
+	it.each(["the restore", "the restore and the move"] as const)(
+		"waits for a directory moved out of one restored when %s went unseen",
+		async unseen => {
+			const { engine, films, pack } = await withPack()
+			const ronin = dirNamed("Ronin (1998)")
+
+			trashDir(engine, pack)
+			await vi.advanceTimersByTimeAsync(WALK_FLOOR_MS)
+			walkResult = raw => ({ dirs: raw.dirs, files: raw.files.slice(0, 1) })
+			dirResult = nothing
+			engine.onSocketEvent({ type: "reconnecting" })
+			trashed.delete(pack)
+			latest++
+
+			if (unseen === "the restore") {
+				moveDir(engine, ronin, films)
+			} else {
+				drive.dirs.set(ronin, driveDir(films, "Ronin (1998)", ronin as UuidStr))
+				latest++
+			}
+
+			engine.onSocketEvent({ type: "authSuccess" })
+			await settle()
+			expect(titles.size).toBe(1)
+
+			dirResult = raw => raw
+			await vi.advanceTimersByTimeAsync(RESTORE_WALKS_MS[0])
+			expect(titles.size).toBe(4)
+
+			await vi.advanceTimersByTimeAsync(2 * WALK_FLOOR_MS)
+			expect(dirWalks.filter(uuid => uuid === ronin).length).toBeLessThanOrEqual(RESTORE_WALKS_MS.length)
+			expect(calls.walks).toBe(1)
+			await engine.flush()
+			expect(storedWatermark(films)).toBe(latest)
+		}
+	)
+
+	it.each([
+		["the restored one", "live"],
+		["one out of the restored one", "live"],
+		["one that was in the root before", "live"],
+		["the restored one", "while a walk was out"],
+		["the restored one", "before the walk's listing"]
+	] as const)("waits for a directory moved in from outside soon after a restore there (%s, %s)", async (which, when) => {
+		const { engine, films, pack } = await withPack()
+		const downloads = drive.addDir(DRIVE_ROOT, "Downloads")
+		const outer = which === "one that was in the root before" ? pack : drive.addDir(downloads, "Outer")
+		const moved = which === "one out of the restored one" ? drive.addDir(outer, "Inner") : outer
+		const { held, release } = gate()
+		let walk = Promise.resolve()
+
+		if (outer === pack) {
+			// What lies above the root is read at the first directory trashed, which leaves in doubt what one trashed meanwhile held.
+			trashDir(engine, drive.addDir(downloads, "Old"))
+			await settle()
+			moveDir(engine, pack, downloads)
+			await settle()
+		}
+
+		const before = titles.size
+
+		drive.addFile(drive.addDir(moved, "Dune (2021)"), "Dune (2021).mkv")
+		trashDir(engine, outer)
+		await vi.advanceTimersByTimeAsync(WALK_FLOOR_MS)
+
+		const lacking = without(dirNamed("Dune (2021)"))
+
+		dirResult = lacking
+		walkResult = lacking
+
+		if (when === "while a walk was out") {
+			walkGate = held
+			walk = engine.rescan(films)
+			await vi.advanceTimersByTimeAsync(0)
+		} else if (when === "before the walk's listing") {
+			engine.onSocketEvent({ type: "reconnecting" })
+			latest++
+		}
+
+		restoreDir(engine, outer)
+		moveDir(engine, moved, films)
+		engine.onSocketEvent({ type: "authSuccess" })
+		release()
+		await walk
+		await settle()
+
+		const known = outer === pack ? 3 : 0
+
+		expect(titles.size).toBe(before + known)
+		await engine.flush()
+		expect(storedWatermark(films)).toBeNull()
+
+		dirResult = raw => raw
+		await vi.advanceTimersByTimeAsync(RESTORE_WALKS_MS[0])
+		expect(titles.size).toBe(before + known + 1)
+
+		await vi.advanceTimersByTimeAsync(2 * WALK_FLOOR_MS)
+		expect(new Set(dirWalks)).toEqual(new Set([moved]))
+		expect(dirWalks.length).toBeLessThanOrEqual(1 + RESTORE_WALKS_MS.length)
+		expect(calls.walks).toBe(when === "live" ? 0 : 1)
+		await engine.flush()
+		expect(storedWatermark(films)).toBe(latest)
+	})
+
+	it("lists a directory once that is moved in long after a restore outside the root", async () => {
+		const { engine, films } = await withPack()
+		const outer = drive.addDir(drive.addDir(DRIVE_ROOT, "Downloads"), "Outer")
+
+		drive.addFile(drive.addDir(outer, "Dune (2021)"), "Dune (2021).mkv")
+		trashDir(engine, outer)
+		restoreDir(engine, outer)
+		await vi.advanceTimersByTimeAsync(RESTORE_WALKS_MS[1])
+		moveDir(engine, outer, films)
+		await vi.advanceTimersByTimeAsync(2 * WALK_FLOOR_MS)
+
+		expect(titles.size).toBe(5)
+		expect(dirWalks).toEqual([outer])
+		expect(calls.walks).toBe(0)
+	})
+
+	it("lists nothing for a directory moved within the root soon after a restore outside it", async () => {
+		const { engine, films } = await withPack()
+		const outer = drive.addDir(drive.addDir(DRIVE_ROOT, "Downloads"), "Outer")
+
+		trashDir(engine, outer)
+		restoreDir(engine, outer)
+		moveDir(engine, dirNamed("Ronin (1998)"), films)
+		await vi.advanceTimersByTimeAsync(2 * WALK_FLOOR_MS)
+
+		expect(titles.size).toBe(4)
+		expect(dirWalks).toEqual([])
+		expect(calls.walks).toBe(0)
+	})
+
+	it("lists nothing more for a directory moved within the root that isn't coming back", async () => {
+		const { engine, films, pack } = await withPack()
+		const other = drive.addDir(films, "Other")
+
+		engine.onSocketEvent(driveEvent(++latest, { type: "folderSubCreated", dir: driveDir(films, "Other", other as UuidStr) }))
+		trashDir(engine, pack)
+		await settle()
+		dirResult = nothing
+		restoreDir(engine, pack)
+		await settle()
+		moveDir(engine, other, dirNamed("Heat (1995)"))
+		await settle()
+		expect(dirWalks).toEqual([pack])
+	})
+
+	it("lists a directory again after a long walk that began before that was due", async () => {
+		const { engine, films, pack } = await withPack()
+
+		trashDir(engine, pack)
+		await settle()
+		dirResult = nothing
+		restoreDir(engine, pack)
+		await settle()
+
+		const { held, release } = gate()
+
+		walkGate = held
+		walkResult = raw => ({ dirs: raw.dirs, files: raw.files.slice(0, 1) })
+
+		const walk = engine.rescan(films)
+
+		await vi.advanceTimersByTimeAsync(RESTORE_WALKS_MS[1])
+		dirResult = raw => raw
+		release()
+		await walk
+		await settle()
+
+		expect(titles.size).toBe(4)
+		expect(dirWalks).toEqual([pack, pack])
+		await vi.advanceTimersByTimeAsync(2 * WALK_FLOOR_MS)
+		expect(dirWalks).toEqual([pack, pack])
+		expect(calls.walks).toBe(1)
+		await engine.flush()
+		expect(storedWatermark(films)).toBe(latest)
+	})
+
+	it("stops listing a directory that stays smaller", async () => {
+		const { engine, films, pack } = await withPack()
+
+		trashDir(engine, pack)
+		await settle()
+		dirResult = oneFile
+		restoreDir(engine, pack)
+		await vi.advanceTimersByTimeAsync(3 * WALK_FLOOR_MS)
+
+		expect(dirWalks).toHaveLength(1 + RESTORE_WALKS_MS.length)
+		expect(calls.walks).toBe(0)
+		expect(titles.size).toBe(2)
+		expect(engine.rootStatuses()[0]).toMatchObject({ state: "ready", current: true })
+
+		await engine.flush()
+		expect(storedWatermark(films)).toBe(latest)
+	})
+
+	it("lists a directory as often as it may take when what it held isn't known", async () => {
+		const { engine, films, pack } = await withPack()
+
+		trashDir(engine, pack)
+		await settle()
+		await engine.flush()
+		engine.reset()
+		titles.clear()
+
+		const second = await open(films)
+
+		dirResult = oneFile
+		restoreDir(second, pack)
+		await vi.advanceTimersByTimeAsync(RESTORE_WALKS_MS[0] + 6_000)
+		expect(titles.size).toBe(2)
+
+		dirResult = raw => raw
+		await vi.advanceTimersByTimeAsync(3 * WALK_FLOOR_MS)
+		expect(titles.size).toBe(4)
+		expect(dirWalks).toHaveLength(1 + RESTORE_WALKS_MS.length)
+		expect(calls.walks).toBe(0)
+	})
+
+	it.each(["before the first listing", "after it"] as const)(
+		"goes on waiting for a directory's files when the app is reopened %s",
+		async when => {
+			const { engine, films, pack } = await withPack()
+
+			trashDir(engine, pack)
+			await settle()
+			dirResult = nothing
+			restoreDir(engine, pack)
+
+			if (when === "after it") {
+				await settle()
+			}
+
+			await engine.flush()
+			engine.reset()
+			titles.clear()
+			resetCalls()
+			// The walk the next session starts with is too early as well.
+			walkResult = raw => ({ dirs: raw.dirs, files: raw.files.slice(0, 1) })
+
+			const second = await open(films)
+
+			expect(calls.walks).toBe(1)
+			expect(titles.size).toBe(1)
+
+			walkResult = raw => raw
+			await vi.advanceTimersByTimeAsync(RESTORE_WALKS_MS[0])
+			await settle()
+			expect(titles.size).toBe(4)
+			expect(second.rootStatuses()[0]).toMatchObject({ state: "ready", current: true })
+
+			await vi.advanceTimersByTimeAsync(2 * WALK_FLOOR_MS)
+			expect(calls.walks).toBe(2)
+
+			await second.flush()
+			second.reset()
+			resetCalls()
+			await open(films)
+			await vi.advanceTimersByTimeAsync(2 * WALK_FLOOR_MS)
+			expect(calls.walks).toBe(0)
+		}
+	)
+
+	it.each([
+		["come back", true],
+		["stay away", false]
+	] as const)(
+		"walks the root until many directories restored at once are back, and no longer when their files %s",
+		async (_label, back) => {
+			const { films } = addFilms()
+			const dirs = Array.from({ length: 30 }, (_, i) => drive.addDir(films, `Movie ${i.toString()} (2001)`))
+
+			for (const [i, dir] of dirs.entries()) {
+				drive.addFile(dir, `Movie ${i.toString()} (2001).mkv`)
+			}
+
+			const engine = await open(films)
+
+			for (const dir of dirs) {
+				trashDir(engine, dir)
+			}
+
+			await settle()
+			expect(titles.size).toBe(1)
+			resetCalls()
+
+			const parents = new Set(dirs)
+
+			walkResult = raw => ({ dirs: raw.dirs, files: raw.files.filter(file => !parents.has(file.parent)) })
+			dirResult = nothing
+
+			for (const dir of dirs) {
+				restoreDir(engine, dir)
+				await vi.advanceTimersByTimeAsync(100)
+			}
+
+			await settle()
+			expect(titles.size).toBe(1)
+
+			const walks = calls.walks
+
+			if (back) {
+				walkResult = raw => raw
+			}
+
+			await vi.advanceTimersByTimeAsync(2 * WALK_FLOOR_MS)
+			expect(titles.size).toBe(back ? 31 : 1)
+			expect(calls.walks).toBe(walks + (back ? 1 : RESTORE_WALKS_MS.length))
+			expect(engine.rootStatuses()[0]).toMatchObject({ state: "ready", current: true })
+		}
+	)
+
+	it.each(["while a walk was out", "just before a walk began"] as const)(
+		"lists a directory again that was restored %s which found it without its files",
+		async when => {
+			const { engine, films, pack } = await withPack()
+
+			walkResult = raw => ({ dirs: raw.dirs, files: raw.files.slice(0, 1) })
+			dirResult = nothing
+
+			if (when === "while a walk was out") {
+				const { held, release } = gate()
+
+				walkGate = held
+
+				const walk = engine.rescan(films)
+
+				await vi.advanceTimersByTimeAsync(0)
+				trashDir(engine, pack)
+				restoreDir(engine, pack)
+				release()
+				await walk
+			} else {
+				await vi.advanceTimersByTimeAsync(WALK_FLOOR_MS)
+				engine.onSocketEvent({ type: "reconnecting" })
+				latest++
+				trashDir(engine, pack)
+				restoreDir(engine, pack)
+				engine.onSocketEvent({ type: "authSuccess" })
+			}
+
+			await settle()
+			expect(titles.size).toBe(1)
+
+			dirResult = raw => raw
+			await vi.advanceTimersByTimeAsync(RESTORE_WALKS_MS[0])
+			expect(titles.size).toBe(4)
+			expect(calls.walks).toBe(1)
+			expect(engine.rootStatuses()[0]).toMatchObject({ state: "ready", current: true })
+		}
+	)
+
+	it("lists nothing more once a walk of the root finds the files", async () => {
+		const { engine, films, pack } = await withPack()
+
+		trashDir(engine, pack)
+		await settle()
+		dirResult = nothing
+		restoreDir(engine, pack)
+		await settle()
+		await engine.rescan(films)
+		await vi.advanceTimersByTimeAsync(2 * WALK_FLOOR_MS)
+
+		expect(titles.size).toBe(4)
+		expect(dirWalks).toEqual([pack])
+		expect(calls.walks).toBe(1)
+	})
+
+	it("still knows what a directory held that is trashed and restored again before its files were back", async () => {
+		const { engine, films, pack } = await withPack()
+
+		trashDir(engine, pack)
+		await settle()
+		dirResult = oneFile
+		restoreDir(engine, pack)
+		await settle()
+		trashDir(engine, pack)
+		// Nothing is awaited while it is in the trash.
+		await engine.flush()
+		expect(storedWatermark(films)).toBe(latest)
+		await vi.advanceTimersByTimeAsync(RESTORE_WALKS_MS[1])
+		expect(dirWalks).toEqual([pack])
+
+		restoreDir(engine, pack)
+		await settle()
+		expect(titles.size).toBe(2)
+
+		dirResult = raw => raw
+		await vi.advanceTimersByTimeAsync(RESTORE_WALKS_MS[0])
+		expect(titles.size).toBe(4)
+		expect(dirWalks).toHaveLength(3)
+	})
+
+	it("doesn't take the part of a directory that was back when it is trashed again for all it held", async () => {
+		const { engine, films, pack } = await withPack()
+
+		trashDir(engine, pack)
+		await settle()
+		await engine.flush()
+		engine.reset()
+		titles.clear()
+
+		const second = await open(films)
+
+		dirResult = oneFile
+		restoreDir(second, pack)
+		await settle()
+		trashDir(second, pack)
+		await settle()
+		restoreDir(second, pack)
+		await settle()
+		expect(titles.size).toBe(2)
+
+		dirResult = raw => raw
+		await vi.advanceTimersByTimeAsync(RESTORE_WALKS_MS[0])
+		expect(titles.size).toBe(4)
+	})
+
+	it("lists nothing on its own while a walk of the root is out", async () => {
+		const { engine, films, pack } = await withPack()
+
+		trashDir(engine, pack)
+		await settle()
+		dirResult = nothing
+		restoreDir(engine, pack)
+		await settle()
+
+		const { held, release } = gate()
+
+		walkGate = held
+
+		const walk = engine.rescan(films)
+
+		await vi.advanceTimersByTimeAsync(RESTORE_WALKS_MS[0] + 6_000)
+		release()
+		await walk
+		await vi.advanceTimersByTimeAsync(2 * WALK_FLOOR_MS)
+
+		expect(titles.size).toBe(4)
+		expect(dirWalks).toEqual([pack])
+		expect(calls.walks).toBe(1)
+	})
+
+	it("waits for the socket before it lists a directory again", async () => {
+		const { engine, pack } = await withPack()
+
+		trashDir(engine, pack)
+		await settle()
+		dirResult = nothing
+		restoreDir(engine, pack)
+		await settle()
+		engine.onSocketEvent({ type: "reconnecting" })
+		await vi.advanceTimersByTimeAsync(2 * RESTORE_WALKS_MS[1])
+		expect(dirWalks).toEqual([pack])
+
+		dirResult = raw => raw
+		engine.onSocketEvent({ type: "authSuccess" })
+		await vi.advanceTimersByTimeAsync(RESTORE_WALKS_MS[0] + 6_000)
+		expect(titles.size).toBe(4)
+		expect(calls.walks).toBe(0)
+		expect(engine.rootStatuses()[0]).toMatchObject({ state: "ready", current: true })
+	})
+
+	it("still waits for a directory's files when the root goes missing and comes back meanwhile", async () => {
+		const { engine, films, pack } = await withPack()
+
+		trashDir(engine, pack)
+		await settle()
+		dirResult = nothing
+		restoreDir(engine, pack)
+		await settle()
+		trashDir(engine, films)
+		await vi.advanceTimersByTimeAsync(2 * RESTORE_WALKS_MS[1])
+		expect(dirWalks).toEqual([pack])
+
+		walkResult = raw => ({ dirs: raw.dirs, files: raw.files.slice(0, 1) })
+		restoreDir(engine, films)
+		await settle()
+		expect(titles.size).toBe(1)
+
+		dirResult = raw => raw
+		await vi.advanceTimersByTimeAsync(RESTORE_WALKS_MS[0])
+		await settle()
+		expect(titles.size).toBe(4)
+	})
+
+	it.each([
+		["lacks its files", 1, 1],
+		["holds them", 4, 0]
+	] as const)(
+		"waits for a directory whose restore was lost with the socket when the walk after it %s",
+		async (_label, shown, listings) => {
+			const { engine, films, pack } = await withPack()
+
+			trashDir(engine, pack)
+			await vi.advanceTimersByTimeAsync(WALK_FLOOR_MS)
+			expect(titles.size).toBe(1)
+
+			engine.onSocketEvent({ type: "reconnecting" })
+			latest++
+			trashed.delete(pack)
+
+			if (listings > 0) {
+				walkResult = raw => ({ dirs: raw.dirs, files: raw.files.slice(0, 1) })
+			}
+
+			engine.onSocketEvent({ type: "authSuccess" })
+			await settle()
+			expect(calls.walks).toBe(1)
+			expect(titles.size).toBe(shown)
+
+			await engine.flush()
+			expect(storedWatermark(films)).toBe(listings > 0 ? null : latest)
+
+			await vi.advanceTimersByTimeAsync(RESTORE_WALKS_MS[0])
+			expect(titles.size).toBe(4)
+
+			await vi.advanceTimersByTimeAsync(2 * WALK_FLOOR_MS)
+			expect(dirWalks).toHaveLength(listings)
+			expect(calls.walks).toBe(1)
+			expect(engine.rootStatuses()[0]).toMatchObject({ state: "ready", current: true })
+
+			await engine.flush()
+			expect(storedWatermark(films)).toBe(latest)
+		}
+	)
+
+	it("lists a directory that was moved out and back while a walk was out", async () => {
+		const { engine, films, pack } = await withPack()
+		const elsewhere = drive.addDir(DRIVE_ROOT, "Elsewhere")
+		const { held, release } = gate()
+
+		walkGate = held
+
+		const walk = engine.rescan(films)
+
+		await vi.advanceTimersByTimeAsync(0)
+		moveDir(engine, pack, elsewhere)
+		moveDir(engine, pack, films)
+		release()
+		await walk
+		await settle()
+
+		expect(titles.size).toBe(4)
+
+		await vi.advanceTimersByTimeAsync(2 * WALK_FLOOR_MS)
+		expect(dirWalks).toEqual([pack])
+		expect(calls.walks).toBe(1)
+		expect(engine.rootStatuses()[0]).toMatchObject({ state: "ready", current: true })
+	})
+
+	it("lists nothing for a directory only moved within the root while a walk was out", async () => {
+		const { engine, films } = await withPack()
+		const { held, release } = gate()
+
+		walkGate = held
+
+		const walk = engine.rescan(films)
+
+		await vi.advanceTimersByTimeAsync(0)
+		moveDir(engine, dirNamed("Tenet (2020)"), films)
+		release()
+		await walk
+		await vi.advanceTimersByTimeAsync(2 * WALK_FLOOR_MS)
+
+		expect(titles.size).toBe(4)
+		expect(dirWalks).toEqual([])
+		expect(calls.walks).toBe(1)
+	})
+
+	it("keeps a directory moved out and back when an older listing of it lands after the newer one", async () => {
+		const { engine, films, pack } = await withPack()
+		const elsewhere = drive.addDir(DRIVE_ROOT, "Elsewhere")
+		const { held, release } = gate()
+
+		dirGate = held
+		moveDir(engine, pack, elsewhere)
+		moveDir(engine, pack, films)
+		await settle()
+		expect(dirWalks).toEqual([pack])
+
+		dirGate = Promise.resolve()
+		moveDir(engine, pack, elsewhere)
+		moveDir(engine, pack, films)
+		await settle()
+		expect(dirWalks).toEqual([pack, pack])
+		expect(titles.size).toBe(4)
+
+		release()
+		await settle()
+		expect(titles.size).toBe(4)
+
+		await vi.advanceTimersByTimeAsync(2 * WALK_FLOOR_MS)
+		expect(dirWalks).toHaveLength(3)
+		expect(calls.walks).toBe(0)
+	})
+
+	it.each(["is known", "isn't known"] as const)(
+		"goes on waiting when the directory above one still coming back is moved out and back and what that held %s",
+		async known => {
+			const first = await withPack()
+			const { films, pack } = first
+			const ronin = dirNamed("Ronin (1998)")
+			const elsewhere = drive.addDir(DRIVE_ROOT, "Elsewhere")
+			const filesOf = (dirUuid: string) => (raw: DirsAndFiles) => ({
+				dirs: raw.dirs,
+				files: raw.files.filter(file => file.parent !== dirUuid)
+			})
+			let engine = first.engine
+
+			trashDir(engine, ronin)
+			await settle()
+
+			if (known === "isn't known") {
+				await engine.flush()
+				engine.reset()
+				titles.clear()
+				resetCalls()
+				engine = await open(films)
+			}
+
+			dirResult = filesOf(ronin)
+			restoreDir(engine, ronin)
+			await settle()
+			expect(titles.size).toBe(3)
+
+			moveDir(engine, pack, elsewhere)
+			await settle()
+			expect(titles.size).toBe(1)
+			moveDir(engine, pack, films)
+			await settle()
+			expect(titles.size).toBe(3)
+			await engine.flush()
+			expect(storedWatermark(films)).toBeNull()
+
+			dirResult = raw => raw
+			await vi.advanceTimersByTimeAsync(RESTORE_WALKS_MS[0])
+			expect(titles.size).toBe(4)
+
+			await vi.advanceTimersByTimeAsync(2 * WALK_FLOOR_MS)
+			expect(dirWalks).toEqual([ronin, ...Array.from({ length: 1 + RESTORE_WALKS_MS.length }, () => pack)])
+			expect(calls.walks).toBe(0)
+			await engine.flush()
+			expect(storedWatermark(films)).toBe(latest)
+		}
+	)
+
+	// Each: one directory of the root is still coming back from the trash when the moves take it out of the index and in again.
+	it.each([
+		["one of its directories moved in after it left", "part"],
+		["the directory it was moved into outside", "around"],
+		["a directory between it and the one moved out", "between"],
+		["one just restored, not listed yet, that it was moved into", "unlisted"]
+	] as const)("waits for a directory still coming back that returns with %s", async (_, how) => {
+		const { engine, films, pack } = await withPack()
+		const elsewhere = drive.addDir(DRIVE_ROOT, "Elsewhere")
+		const outer = drive.addDir(pack, "Outer")
+		const slow = drive.addDir(outer, "Slow")
+		const film = drive.addDir(slow, "Dune (2021)")
+		const other = drive.addDir(films, "Other")
+		const below = drive.addDir(other, "Below")
+
+		drive.addFile(film, "Dune (2021).mkv")
+		await engine.rescan(films)
+		await settle()
+		expect(titles.size).toBe(5)
+
+		if (how === "unlisted") {
+			trashDir(engine, other)
+			await settle()
+		}
+
+		dirResult = raw => ({ dirs: raw.dirs, files: raw.files.filter(file => file.parent !== film) })
+		trashDir(engine, slow)
+		await settle()
+		restoreDir(engine, slow)
+		await settle()
+		expect(titles.size).toBe(4)
+		resetCalls()
+
+		if (how === "part") {
+			moveDir(engine, slow, elsewhere)
+			moveDir(engine, film, films)
+		} else if (how === "around") {
+			const inside = drive.addDir(elsewhere, "Inside")
+
+			moveDir(engine, slow, inside)
+			moveDir(engine, inside, films)
+		} else if (how === "between") {
+			moveDir(engine, pack, elsewhere)
+			moveDir(engine, outer, films)
+		} else {
+			restoreDir(engine, other)
+			moveDir(engine, slow, below)
+		}
+
+		await settle()
+		dirResult = raw => raw
+		await vi.advanceTimersByTimeAsync(2 * WALK_FLOOR_MS)
+
+		expect(titles.size).toBe(how === "between" ? 2 : 5)
+		expect(calls.walks).toBe(0)
+		await engine.flush()
+		expect(storedWatermark(films)).toBe(latest)
+	})
+
+	it("lists a directory once that was only moved out and back", async () => {
+		const { engine, films, pack } = await withPack()
+
+		moveDir(engine, pack, drive.addDir(DRIVE_ROOT, "Elsewhere"))
+		await settle()
+		moveDir(engine, pack, films)
+		await vi.advanceTimersByTimeAsync(2 * WALK_FLOOR_MS)
+
+		expect(titles.size).toBe(4)
+		expect(dirWalks).toEqual([pack])
+		expect(calls.walks).toBe(0)
+	})
+
+	it("lists nothing again for a root whose scan the user stopped", async () => {
+		const { engine, films, pack } = await withPack()
+
+		trashDir(engine, pack)
+		await settle()
+		dirResult = nothing
+		restoreDir(engine, pack)
+		await settle()
+
+		const { held, release } = gate()
+
+		walkGate = held
+
+		const walk = engine.rescan(films)
+
+		await vi.advanceTimersByTimeAsync(0)
+		engine.stopWalk(films)
+		release()
+		await walk
+		await vi.advanceTimersByTimeAsync(2 * WALK_FLOOR_MS)
+
+		expect(dirWalks).toEqual([pack])
+		expect(calls.walks).toBe(1)
+		// What is missing isn't vouched for.
+		expect(engine.rootStatuses()[0]).toMatchObject({ current: false, incomplete: true })
+		await engine.flush()
+		expect(storedWatermark(films)).toBeNull()
 	})
 })
 

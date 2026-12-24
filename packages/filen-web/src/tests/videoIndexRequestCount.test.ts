@@ -133,7 +133,7 @@ function startWorker(): void {
 
 			return Promise.resolve({ ancestors: [], gone: false })
 		},
-		walkDir: uuid => coordinator.walk(uuid),
+		walkDir: (uuid, startedAfter) => coordinator.walk(uuid, startedAfter),
 		lastDriveEventId: () => {
 			counts.lastEventIds++
 

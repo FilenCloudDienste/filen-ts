@@ -548,6 +548,11 @@ function wouldCycle(state: RootState, dirUuid: string, parent: string): boolean 
 	return current === dirUuid
 }
 
+// Whether a directory is `dirUuid` or lies below it.
+export function liesIn(state: RootState, other: string, dirUuid: string): boolean {
+	return wouldCycle(state, dirUuid, other)
+}
+
 // Sets a directory, keeping the child index current.
 function placeDir(state: RootState, dir: IndexDir): void {
 	const index = treeIndexes.get(state)
@@ -601,6 +606,139 @@ function liveFileIn(state: RootState, dirs: ReadonlySet<string>): boolean {
 	return false
 }
 
+// What a directory held when it left the root, all that was in the trash before it included: the server takes that out
+// of the trash with it.
+interface DroppedDir {
+	parent: string | undefined
+	// Stable uuids.
+	files: Set<string>
+	// Itself included.
+	dirs: Set<string>
+	// Whether that is known to be all.
+	complete: boolean
+}
+
+// By directory uuid, and those dropped directly below each directory. While the session lasts.
+interface DroppedDirs {
+	byUuid: Map<string, DroppedDir>
+	below: Map<string, Set<string>>
+}
+
+const droppedDirs = new WeakMap<RootState, DroppedDirs>()
+
+// How many files a directory held when it left the root are still missing; Infinity when that isn't known.
+export function missingFiles(state: RootState, dirUuid: string): number {
+	const dropped = droppedDirs.get(state)?.byUuid.get(dirUuid)
+
+	if (dropped?.complete !== true) {
+		return Infinity
+	}
+
+	let missing = 0
+
+	for (const stable of dropped.files) {
+		if ((state.files.get(stable)?.tombstoneAt ?? 0) !== 0) {
+			missing++
+		}
+	}
+
+	return missing
+}
+
+// Whether a directory holds the files and directories again that it did when it left the root. Uploads into one of
+// those directories can't be placed while it is missing.
+export function isWhole(state: RootState, dirUuid: string): boolean {
+	if (missingFiles(state, dirUuid) !== 0) {
+		return false
+	}
+
+	for (const uuid of droppedDirs.get(state)?.byUuid.get(dirUuid)?.dirs ?? []) {
+		if (!state.dirs.has(uuid)) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// Whether a directory lies in `dirUuid`, or may have when that left the root. `placed`: the index knows where `other` lay.
+export function mayBelongIn(state: RootState, dirUuid: string, other: string, placed: boolean): boolean {
+	const dropped = droppedDirs.get(state)?.byUuid.get(dirUuid)
+
+	return liesIn(state, other, dirUuid) || dropped?.dirs.has(other) === true || (dropped?.complete !== true && !placed)
+}
+
+// The topmost directories that `dirUuid` held when it left the root and that lie elsewhere in it now.
+export function movedOut(state: RootState, dirUuid: string): string[] {
+	const held = droppedDirs.get(state)?.byUuid.get(dirUuid)?.dirs ?? new Set<string>()
+	const out = [...held].filter(uuid => state.dirs.has(uuid) && !liesIn(state, uuid, dirUuid))
+	const moved = new Set(out)
+
+	return out.filter(uuid => !moved.has(state.dirs.get(uuid)?.parent ?? ""))
+}
+
+// The index may have lacked some of what the directory held when it left the root.
+export function doubtDropped(state: RootState, dirUuid: string): void {
+	const dropped = droppedDirs.get(state)?.byUuid.get(dirUuid)
+
+	if (dropped !== undefined) {
+		dropped.complete = false
+	}
+}
+
+// The directories that left the root while the session lasts, but those known to be back with all they held.
+export function droppedUuids(state: RootState): ReadonlySet<string> {
+	return new Set(droppedDirs.get(state)?.byUuid.keys())
+}
+
+export function forgetDropped(state: RootState, dirUuid: string): void {
+	droppedDirs.get(state)?.byUuid.delete(dirUuid)
+}
+
+// Notes what a directory leaving the root holds, with what is still missing from an earlier restore of one of `dirs` or
+// left from below one of them before.
+function noteDropped(state: RootState, dirUuid: string, dirs: Set<string>): void {
+	const known = droppedDirs.get(state) ?? { byUuid: new Map<string, DroppedDir>(), below: new Map<string, Set<string>>() }
+	const parent = state.dirs.get(dirUuid)?.parent
+	const dropped: DroppedDir = { parent, files: new Set(), dirs: new Set(dirs), complete: true }
+
+	for (const file of filesIn(state, dirs)) {
+		dropped.files.add(file.stableUuid)
+	}
+
+	for (const uuid of dirs) {
+		for (const earlier of [uuid, ...(known.below.get(uuid) ?? [])]) {
+			const held = known.byUuid.get(earlier)
+
+			// Restored elsewhere since, when its parent is another one.
+			if (held === undefined || (earlier !== uuid && held.parent !== uuid)) {
+				continue
+			}
+
+			for (const stable of held.files) {
+				dropped.files.add(stable)
+			}
+
+			for (const dir of held.dirs) {
+				dropped.dirs.add(dir)
+			}
+
+			dropped.complete &&= held.complete
+			known.byUuid.delete(earlier)
+		}
+
+		known.below.delete(uuid)
+	}
+
+	known.byUuid.set(dirUuid, dropped)
+
+	if (parent !== undefined) {
+		addTo(known.below, parent, dirUuid)
+	}
+
+	droppedDirs.set(state, known)
+}
+
 // A directory left the root (moved out, trashed, deleted): its directories go and its files become tombstones,
 // which a later return revives with their dateAdded. The classification changes only when a live file went.
 function dropSubtree(state: RootState, dirUuid: string, now: number): PatchResult {
@@ -608,6 +746,8 @@ function dropSubtree(state: RootState, dirUuid: string, now: number): PatchResul
 	const { children } = treeIndex(state)
 	const parent = state.dirs.get(dirUuid)?.parent
 	let changed = false
+
+	noteDropped(state, dirUuid, dirs)
 
 	// Tombstoning keeps each file where it lies, so the index stays valid.
 	for (const file of filesIn(state, dirs)) {
@@ -915,6 +1055,7 @@ export function applyDriveEvent({
 		case "deleteAll":
 			forgetChildIndex(state)
 			tombstonedByState.delete(state)
+			droppedDirs.delete(state)
 			state.dirs.clear()
 			state.files.clear()
 			state.byUuid.clear()

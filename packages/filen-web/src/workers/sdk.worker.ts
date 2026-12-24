@@ -1707,9 +1707,9 @@ const videoIndex = new VideoIndexEngine({
 		return await readAncestors(requireClient(), rootUuid)
 	},
 	walkMark: () => walkCoordinator.mark(),
-	async walkDir(dirUuid) {
+	async walkDir(dirUuid, startedAfter) {
 		try {
-			return await walkCoordinator.walk(dirUuid)
+			return await walkCoordinator.walk(dirUuid, startedAfter)
 		} catch (e) {
 			if (isGoneWalkError(e)) {
 				return null
