@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest"
+import { HyperFormula } from "hyperformula"
+import { describe, expect, it, vi } from "vitest"
 import { FormulaEngine, type EngineSheet } from "../core/sheet/formula/index"
 import { engineArrayFormula, engineCellFormula, engineSpillFormula, storedFormula } from "../core/sheet/refs/formulaRefs"
 import { cells, firstTile, openFixture, tileEntry } from "./sheetSessionFixtures"
@@ -140,6 +141,38 @@ describe("dynamic-array functions over whole columns", () => {
 				'SWITCH(1,ROWS(SORT(A:A)),"a","b")'
 			])
 		).toEqual(Array.from({ length: 6 }, () => "#ERROR!"))
+	})
+
+	it.each([
+		{
+			text: "SUM(TAKE(TAKE(SORT(FILTER(UNIQUE(B1:B4),ISNUMBER(B1:B4))),3),2))",
+			names: ["SORT", "FILTER", "UNIQUE", "ISNUMBER"],
+			value: 1
+		},
+		{
+			text: "SUMPRODUCT((Bounded=3)*(INDEX(Bounded,MATCH(1,ISNUMBER(Bounded)*(Bounded=3),0))=3))",
+			names: ["INDEX", "MATCH", "ISNUMBER"],
+			value: 1
+		}
+	])("calculate their arrays once over ranges that end with the cells: $text", ({ text, names, value }) => {
+		const built = new FormulaEngine([{ name: "S", rows: DATA, formulas: [] }], [{ name: "Bounded", expression: "S!$B$1:$B$4" }], false)
+		const spies = names.map(name => {
+			const plugin = HyperFormula.getFunctionPlugin(name)
+			const method = plugin?.implementedFunctions[name]?.method ?? ""
+
+			return vi.spyOn(plugin?.prototype as unknown as Record<string, () => unknown>, method)
+		})
+
+		try {
+			built.set(0, [{ row: 20, col: 12, content: cell(text) }])
+
+			expect(built.result(0, 20, 12).value).toBe(value)
+			expect(spies.map(spy => spy.mock.calls.length)).toEqual(names.map(() => 1))
+		} finally {
+			for (const spy of spies) spy.mockRestore()
+
+			built.destroy()
+		}
 	})
 
 	it("spill a typed formula over its values, and follow the column as it grows", { timeout: 60_000 }, async () => {

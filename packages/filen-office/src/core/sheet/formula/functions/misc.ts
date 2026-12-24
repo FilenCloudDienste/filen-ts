@@ -28,7 +28,7 @@ const ERROR_NUMBERS: Readonly<Partial<Record<ErrorType, number>>> = {
 }
 
 // Functions that give a reference (each one area here).
-const REFERENCE_FUNCTIONS: ReadonlySet<string> = new Set(["INDEX", "OFFSET", "INDIRECT", OFFSET_FUNCTION, RANGE_FUNCTION])
+export const REFERENCE_FUNCTIONS: ReadonlySet<string> = new Set(["INDEX", "OFFSET", "INDIRECT", OFFSET_FUNCTION, RANGE_FUNCTION])
 
 export class MiscFunctions extends SheetFunctionPlugin {
 	static override implementedFunctions: ImplementedFunctions = {

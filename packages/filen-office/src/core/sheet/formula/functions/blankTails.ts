@@ -1,11 +1,15 @@
-import { CellError, EmptyValue, HyperFormula, SimpleRangeValue } from "hyperformula"
+import { CellError, EmptyValue, FunctionArgumentType, HyperFormula, SimpleRangeValue } from "hyperformula"
 import { MAX_COLUMNS, MAX_ROWS } from "../../model/model"
+import { CALL_FUNCTION, CRITERION_FUNCTION, OFFSET_FUNCTION } from "../../functions/engineNames"
 import { MAX_ARRAY_CELLS } from "../../refs/formulaRefs"
+import { REFERENCE_FUNCTIONS } from "./misc"
 import {
 	hugeBlockSize,
+	nameExpression,
 	rawNumber,
 	unmodeledError,
 	wholeTail,
+	type NameHost,
 	type PluginAst,
 	type PluginCall,
 	type PluginScalar,
@@ -38,45 +42,113 @@ function tailOf(plugin: Plugin, ast: PluginAst | undefined, state: PluginState):
 	return value instanceof SimpleRangeValue ? wholeTail(value) : 0
 }
 
-// Whether an empty cell meets a criterion argument (an array of criteria answers no: the engine gives an array then).
-function meetsEmpty(plugin: Plugin, ast: PluginAst | undefined, state: PluginState): boolean {
-	if (ast === undefined) return false
+// Whether an empty cell meets a criterion: only "" or one starting with an operator, any other (a number, a logical
+// value, text with or without wildcards) is met by a value alone and not built.
+function meetsEmpty(plugin: Plugin, value: unknown): boolean {
+	if (typeof value !== "string" || !/^(?:$|[<>=])/.test(value)) return false
+
+	return plugin.interpreter.criterionBuilder.fromCellValue(value, plugin.arithmeticHelper)?.lambda(EmptyValue) === true
+}
+
+// Whether SUMPRODUCT or a SUMX* sum is calculated (summingBlanks), which adds the empty rows of a whole column with what
+// each of them gives: the criteria for each row of one (1/COUNTIF(A:A,A:A&"")) count its blanks whole there.
+let summing = false
+
+function withSumming<T>(sums: boolean, work: () => T): T {
+	const previous = summing
+
+	summing = sums
+
+	try {
+		return work()
+	} finally {
+		summing = previous
+	}
+}
+
+// Whether an empty cell meets the criterion an argument gives for the call's result at (row, col): an array of criteria
+// gives one each, a single row or column of them repeated as the engine does. Null where no empty rest is to be added:
+// an empty cell meets none, or the array has a criterion for each row of a whole column with an empty rest, whose rows
+// are not all here (SUM(1/COUNTIF(A:A,A:A&"")) adds up to one for the blanks over the rows the engine reads).
+function emptyMet(
+	plugin: Plugin,
+	ast: PluginAst | undefined,
+	state: PluginState,
+	lifted: boolean
+): ((row: number, col: number) => boolean) | null {
+	if (ast === undefined) return null
 
 	const value = plugin.evaluateAst(ast, state)
-	const raw =
-		typeof value === "string" || typeof value === "boolean" ? value : typeof value === "object" ? rawNumber(value as never) : value
 
-	if (typeof raw !== "string" && typeof raw !== "boolean" && typeof raw !== "number") return false
+	if (!(value instanceof SimpleRangeValue)) return meetsEmpty(plugin, value) ? () => true : null
+	// One criterion of a range the engine chose by the formula's place.
+	if (!lifted && value.range !== undefined) return null
+	if (!summing && tailsByLine(plugin, ast as Node, state)) return null
 
-	return plugin.interpreter.criterionBuilder.fromCellValue(raw, plugin.arithmeticHelper)?.lambda(EmptyValue) === true
+	const met = new Map<unknown, boolean>()
+	const meets = value.data.map(line =>
+		line.map(criterion => {
+			let meeting = met.get(criterion)
+
+			if (meeting === undefined) {
+				meeting = meetsEmpty(plugin, criterion)
+				met.set(criterion, meeting)
+			}
+
+			return meeting
+		})
+	)
+
+	if (!meets.some(line => line.includes(true))) return null
+
+	return (row, col) => meets[value.height() === 1 ? 0 : row]?.[value.width() === 1 ? 0 : col] === true
 }
 
 // COUNTIF(range, criterion) and COUNTIFS(range1, criterion1, …): the empty rest, counted where every criterion meets an
-// empty cell (the ranges have one size, else the engine gave #VALUE!).
+// empty cell (the ranges have one size, else the engine gave #VALUE!), in each count an array of criteria gives.
 function countingBlanks(run: Method): Method {
 	return function (ast, state) {
 		const counted = run.call(this, ast, state)
+		const lifted = counted instanceof SimpleRangeValue
 
-		if (typeof counted !== "number") return counted
+		if (typeof counted !== "number" && !lifted) return counted
 
 		const tail = tailOf(this, ast.args[0], state)
 
 		if (tail === 0) return counted
 
+		const criteria: ((row: number, col: number) => boolean)[] = []
+
 		for (let index = 0; index < ast.args.length; index += 2) {
 			if (index > 0 && tailOf(this, ast.args[index], state) !== tail) return counted
-			if (!meetsEmpty(this, ast.args[index + 1], state)) return counted
+
+			const met = emptyMet(this, ast.args[index + 1], state, lifted)
+
+			if (met === null) return counted
+
+			criteria.push(met)
 		}
 
-		return counted + tail
+		const rest = (row: number, col: number): number => (criteria.every(met => met(row, col)) ? tail : 0)
+
+		if (!lifted) return counted + rest(0, 0)
+
+		return SimpleRangeValue.onlyValues(
+			counted.data.map((line, row) => line.map((count, col) => (typeof count === "number" ? count + rest(row, col) : count)))
+		)
 	}
 }
 
-// Functions an empty row's value is read through cell by cell, the same in every row (no position, no aggregate).
+// Functions an empty row's value is read through cell by cell, the same in every row (no position, no aggregate). Not
+// CONCATENATE, which the engine gives a range's cells joined into one text.
 const ELEMENTWISE = new Set([
 	"ABS",
+	"DATEVALUE",
+	"DAY",
 	"EXACT",
 	"FALSE",
+	"FIND",
+	"HOUR",
 	"IF",
 	"IFERROR",
 	"IFNA",
@@ -95,15 +167,31 @@ const ELEMENTWISE = new Set([
 	"LEN",
 	"LOWER",
 	"MID",
+	"MINUTE",
+	"MOD",
+	"MONTH",
 	"N",
 	"NOT",
+	"POWER",
 	"PROPER",
+	"REPLACE",
 	"RIGHT",
+	"ROUND",
+	"ROUNDDOWN",
+	"ROUNDUP",
+	"SEARCH",
+	"SECOND",
 	"SIGN",
+	"SQRT",
+	"SUBSTITUTE",
+	"TEXT",
 	"TRIM",
 	"TRUE",
+	"TRUNC",
 	"UPPER",
-	"VALUE"
+	"VALUE",
+	"WEEKDAY",
+	"YEAR"
 ])
 
 const OPERATORS = new Set([
@@ -124,7 +212,7 @@ const OPERATORS = new Set([
 	"POWER_OP"
 ])
 
-type Node = PluginAst & { readonly type: string; readonly [key: string]: unknown }
+export type Node = PluginAst & { readonly type: string; readonly [key: string]: unknown }
 
 // Functions read the same in every row an empty one is (no position, no aggregate over the column).
 const UNIFORM = new Set([...ELEMENTWISE])
@@ -245,6 +333,133 @@ function tailIn(plugin: Plugin, ast: Node, state: PluginState): number {
 	return ast.type === "ARRAY" || complete(ast) ? 0 : Math.max(0, ...children(ast).map(child => tailIn(plugin, child, state)))
 }
 
+// Whether a function reads its argument at `index` as a range, not each value of it on its own (the last parameters of
+// its metadata repeat).
+function takesRange(name: string, index: number): boolean {
+	const { parameters = [], repeatLastArgs = 0 } = HyperFormula.getFunctionPlugin(name)?.implementedFunctions[name] ?? {}
+	const past = index - parameters.length
+	const type =
+		parameters[past < 0 || repeatLastArgs === 0 ? index : parameters.length - repeatLastArgs + (past % repeatLastArgs)]?.argumentType
+
+	return type === FunctionArgumentType.RANGE || type === FunctionArgumentType.ANY
+}
+
+// Whether the array an argument gives has a line for each line of a whole column (row) with an empty rest: not where it
+// is read as a range by a function that gives one value of it (LARGE(A:A,{1,2}), but VLOOKUP(A:A,B:C,2,0)).
+export function tailsByLine(plugin: Plugin, ast: Node, state: PluginState): boolean {
+	return byLine(plugin, ast, state, false)
+}
+
+// Whether it has one for each line of a computed array a name (LET's, a LAMBDA's) holds that has one itself.
+export function namedTailsByLine(plugin: Plugin, ast: Node, state: PluginState): boolean {
+	return byLine(plugin, ast, state, true)
+}
+
+// By the computed arrays names were bound to: whether each has a line for each line of a whole column with an empty rest,
+// told from the syntax it was computed from once it is asked for.
+const namedArrays = new WeakMap<SimpleRangeValue, () => boolean>()
+
+// Notes what the names bound to `value` hold of the whole columns in `ast`, which gave it in the names of `within`. The
+// first is kept: a name for a name's array (LET(a,A:A*2,b,a,...)) tells nothing of it.
+export function noteNamedArray(plugin: Plugin, value: unknown, ast: PluginAst, state: PluginState, within: <T>(work: () => T) => T): void {
+	if (!(value instanceof SimpleRangeValue) || value.range !== undefined || namedArrays.has(value)) return
+
+	let known: boolean | undefined
+
+	namedArrays.set(value, () => {
+		known ??= within(() => tailsByLine(plugin, ast as Node, state) || namedTailsByLine(plugin, ast as Node, state))
+
+		return known
+	})
+}
+
+// What a name's array is noted to hold, also of a part of it that is given to a LAMBDA in its place.
+export function noteNamedPart(part: unknown, whole: unknown): void {
+	const known = whole instanceof SimpleRangeValue ? namedArrays.get(whole) : undefined
+
+	if (known !== undefined && part instanceof SimpleRangeValue) namedArrays.set(part, known)
+}
+
+// Whether it is a call of a LAMBDA not written there (a name's), whose calculation may read a whole column unseen.
+function callsNamedLambda(ast: Node): boolean {
+	const name = ast.type === "FUNCTION_CALL" ? ast["procedureName"] : undefined
+
+	if (name !== CALL_FUNCTION && name !== "REDUCE") return false
+
+	const lambda = (ast["args"] as Node[]).at(name === "REDUCE" ? -1 : 0)
+	const node = lambda === undefined ? undefined : unwrapped(lambda)
+
+	return node !== undefined && !(node.type === "FUNCTION_CALL" && node["procedureName"] === "LAMBDA")
+}
+
+// `unbound`: within a LAMBDA whose names hold nothing now, so that what it calculates gives is not known.
+function byLine(plugin: Plugin, ast: Node, state: PluginState, named: boolean, unbound = false): boolean {
+	if (isWhole(plugin, ast, state)) {
+		if (!named) return tailOf(plugin, ast, state) > 0
+		if (ast.type !== "NAMED_EXPRESSION") return false
+
+		const value = plugin.evaluateAst(ast, state)
+
+		if (!(value instanceof SimpleRangeValue) || value.range !== undefined) return false
+
+		const noted = namedArrays.get(value)
+
+		if (noted !== undefined) return noted()
+
+		// A defined name's is told from its expression; another not noted (REDUCE's accumulator) may.
+		const defined = nameExpression(plugin as unknown as NameHost, ast as unknown as PluginAst, state.formulaAddress.sheet)
+
+		if (defined === null || (defined.vertex as { getCellValue?(): unknown }).getCellValue?.() !== value) return true
+
+		const expression = defined.expression as unknown as Node
+
+		return byLine(plugin, expression, state, false) || byLine(plugin, expression, state, true)
+	}
+
+	if (named && callsNamedLambda(ast)) return true
+
+	// An array function refuses the whole columns written in it (complete), not those a name's array was computed from.
+	if (ast.type === "ARRAY" || (!named && complete(ast))) return false
+
+	const name = ast.type === "FUNCTION_CALL" ? String(ast["procedureName"]) : ""
+
+	// INDEX(A:C,0,2) and INDIRECT("A:A") are a whole column themselves, A1:INDEX(A:A,9) is none.
+	if (!named && REFERENCE_FUNCTIONS.has(name)) {
+		const value = plugin.evaluateAst(ast, state)
+
+		if (value instanceof SimpleRangeValue && value.range !== undefined) return wholeTail(value) > 0
+	}
+
+	// A LAMBDA called where it is written: its names are not bound here.
+	if (name === CALL_FUNCTION) {
+		const lambda = unwrapped((ast["args"] as Node[])[0] as Node)
+		const body = lambda.type === "FUNCTION_CALL" && lambda["procedureName"] === "LAMBDA" ? (lambda["args"] as Node[]).at(-1) : undefined
+
+		if (body !== undefined && byLine(plugin, body, state, named, true)) return true
+	}
+
+	// INDEX gives one value of its array, or a whole line of it (INDEX(A:B*2,0,1)).
+	const line =
+		name === "INDEX" &&
+		(ast["args"] as Node[]).slice(1).some(index => {
+			const value = index.type === "EMPTY" ? EmptyValue : plugin.evaluateAst(index, state)
+
+			return value === 0 || value === EmptyValue
+		})
+	const reduces = !line && (RANGE_AGGREGATES.has(name) || SELF_GUARDED.has(name))
+
+	if (!children(ast).some((child, index) => !(reduces && takesRange(name, index)) && byLine(plugin, child, state, named, unbound)))
+		return false
+
+	// Any other function of a whole column that may give one value: STDEV(INDIRECT("A:A")).
+	return (
+		unbound ||
+		name === "" ||
+		name === CRITERION_FUNCTION ||
+		plugin.evaluateAst(ast, { ...state, arraysFlag: true }) instanceof SimpleRangeValue
+	)
+}
+
 // Whether the whole columns and rows read in the argument with an empty rest past the engine's end are all columns
 // (`columns`) or all rows; true when none has one.
 function tailsAlong(plugin: Plugin, ast: Node, state: PluginState, columns: boolean): boolean {
@@ -282,48 +497,93 @@ function exactMatch(ast: Node | undefined): boolean {
 	return node?.type === "NUMBER" && node["value"] === 0
 }
 
+// The whole column (row) or cut block `value` that `ast` gives, as its cells in its last row (column), with its empty
+// cells added to `tails` (per row, or per column); null where it cannot be read so, undefined for any other value.
+function wholeAtLastLine(plugin: Plugin, ast: Node, value: unknown, tails: Set<number>): Node | null | undefined {
+	const range = value instanceof SimpleRangeValue ? (value.range as FixedRange | undefined) : undefined
+
+	if (!(value instanceof SimpleRangeValue) || range === undefined) return undefined
+
+	// A block past MAX_RANGE_CELLS the engine reads to its end is any other; else its own last row (past its sheet's
+	// cells, so empty) stands for every row of the rest.
+	if (hugeBlockSize(range, plugin.dependencyGraph) !== null) {
+		const tail = wholeTail(value)
+
+		if (tail === 0) return ast
+
+		tails.add(tail / value.width())
+
+		const at = (col: number) => ({
+			sheet: range.sheet,
+			toSimpleCellAddress: () => ({ sheet: range.sheet, col, row: range.end.row })
+		})
+
+		return { type: "CELL_RANGE", start: at(range.start.col), end: at(range.end.col) } as unknown as Node
+	}
+
+	const columns = range.end.row === Number.POSITIVE_INFINITY
+
+	if (!columns && range.end.col !== Number.POSITIVE_INFINITY) return undefined
+
+	// Columns (rows) the engine leaves unread across as well (wholeRanges.ts): the empty rest is no number of
+	// empty lines like the last.
+	if (columns ? value.width() !== range.end.col - range.start.col + 1 : value.height() !== range.end.row - range.start.row + 1)
+		return null
+
+	tails.add(wholeTail(value) / (columns ? value.width() : value.height()))
+
+	return lastLine(range, columns)
+}
+
+// Whether a row or column number INDEX is given is one of a line, by its syntax: a number but 0, or a MATCH (or an error).
+function numbersLine(ast: Node | undefined): boolean {
+	const node = ast === undefined ? undefined : unwrapped(ast)
+
+	return (
+		(node?.type === "NUMBER" && node["value"] !== 0) ||
+		(node?.type === "FUNCTION_CALL" && (node["procedureName"] === "MATCH" || node["procedureName"] === "XMATCH"))
+	)
+}
+
+// The whole column (row) with an empty rest that INDEX (0 or nothing for the row or the column) or OFFSET gives of one
+// it is given as it is, or INDIRECT, by other arguments that read no empty rest themselves; undefined where the call
+// gives anything else.
+function referredWhole(plugin: Plugin, ast: Node, name: string, state: PluginState): SimpleRangeValue | undefined {
+	const args = ast["args"] as readonly Node[]
+
+	if (name === "INDEX" || name === OFFSET_FUNCTION) {
+		const [array] = args
+
+		if (array === undefined || !isWhole(plugin, unwrapped(array), state)) return undefined
+		// Without an empty rest of its own it gives none: the numbers, which may be costly, are not evaluated for it.
+		if (tailOf(plugin, array, state) === 0) return undefined
+
+		// Nor does INDEX where it gives one line across it, the number of which may be costly too.
+		if (name === "INDEX") {
+			const across = tailsAlong(plugin, array, state, true) ? args[1] : (args[2] ?? args[1])
+
+			if (numbersLine(across)) return undefined
+		}
+	} else if (name !== "INDIRECT") return undefined
+
+	if (args.slice(name === "INDIRECT" ? 0 : 1).some(arg => uniformTail(plugin, arg, state) !== 0)) return undefined
+
+	const value = plugin.evaluateAst(ast, state)
+
+	return value instanceof SimpleRangeValue && wholeTail(value) > 0 ? value : undefined
+}
+
+// The functions looking their first argument up, each value of an array of them.
+const LOOKUPS = new Set(["HLOOKUP", "MATCH", "VLOOKUP"])
+
 // The argument read at the grid's last row (column), each whole column (row) in it as its cells there, with the empty
 // cells past where the engine ends reading them added to `tails` (per row, or per column); null where the engine
 // cannot read it so (a whole column through a function not in `allowed` that reads it by row, or is unknown here).
 function atLastLine(plugin: Plugin, ast: Node, state: PluginState, tails: Set<number>, allowed: ReadonlySet<string>): Node | null {
 	if (isWhole(plugin, ast, state)) {
-		const value = plugin.evaluateAst(ast, state)
-		const range = value instanceof SimpleRangeValue ? (value.range as FixedRange | undefined) : undefined
-		const block = range === undefined ? null : hugeBlockSize(range, plugin.dependencyGraph)
+		const line = wholeAtLastLine(plugin, ast, plugin.evaluateAst(ast, state), tails)
 
-		// A block past MAX_RANGE_CELLS the engine reads to its end is any other; else its own last row (past its sheet's
-		// cells, so empty) stands for every row of the rest.
-		if (value instanceof SimpleRangeValue && range !== undefined && block !== null) {
-			const tail = wholeTail(value)
-
-			if (tail === 0) return ast
-
-			tails.add(tail / value.width())
-
-			const at = (col: number) => ({
-				sheet: range.sheet,
-				toSimpleCellAddress: () => ({ sheet: range.sheet, col, row: range.end.row })
-			})
-
-			return { type: "CELL_RANGE", start: at(range.start.col), end: at(range.end.col) } as unknown as Node
-		}
-
-		if (value instanceof SimpleRangeValue && range !== undefined) {
-			const columns = range.end.row === Number.POSITIVE_INFINITY
-
-			if (columns || range.end.col === Number.POSITIVE_INFINITY) {
-				// Columns (rows) the engine leaves unread across as well (wholeRanges.ts): the empty rest is no number of
-				// empty lines like the last.
-				if (
-					columns ? value.width() !== range.end.col - range.start.col + 1 : value.height() !== range.end.row - range.start.row + 1
-				)
-					return null
-
-				tails.add(wholeTail(value) / (columns ? value.width() : value.height()))
-
-				return lastLine(range, columns)
-			}
-		}
+		if (line !== undefined) return line
 
 		return ast.type === "NAMED_EXPRESSION" ? ast : null
 	}
@@ -335,6 +595,7 @@ function atLastLine(plugin: Plugin, ast: Node, state: PluginState, tails: Set<nu
 		case "CELL_RANGE":
 		case "EMPTY":
 		case "ERROR":
+		case "ERROR_WITH_RAW_INPUT":
 		case "ARRAY":
 			return ast
 		case "PARENTHESES": {
@@ -346,12 +607,54 @@ function atLastLine(plugin: Plugin, ast: Node, state: PluginState, tails: Set<nu
 			const name = String(ast["procedureName"])
 			const args = ast["args"] as Node[]
 
-			if (SELF_GUARDED.has(name) || !holdsWhole(plugin, ast, state)) return ast
-			if (RANGE_AGGREGATES.has(name) && args.every(arg => !holdsWhole(plugin, arg, state) || isWhole(plugin, unwrapped(arg), state)))
-				return ast
-			// An exact MATCH finds the first: the engine's rows hold an empty one, the same as all past its end.
-			if (name === "MATCH" && exactMatch(args[2]) && args.every(arg => atLastLine(plugin, arg, state, new Set(), UNIFORM) !== null))
-				return ast
+			// One criterion for each row, the empty rows' among them.
+			if (summing && (name === "COUNTIF" || name === "COUNTIFS")) {
+				const next: Node[] = []
+
+				for (const [index, arg] of args.entries()) {
+					const read =
+						index % 2 === 0 || !tailsByLine(plugin, arg, state)
+							? arg
+							: atLastLine(plugin, arg, state, tails, new Set([...allowed, CRITERION_FUNCTION]))
+
+					if (read === null) return null
+
+					next.push(read)
+				}
+
+				return { ...ast, args: next }
+			}
+
+			if (SELF_GUARDED.has(name)) return ast
+
+			const referred = wholeAtLastLine(plugin, ast, referredWhole(plugin, ast, name, state), tails)
+
+			if (referred !== undefined) return referred
+
+			// A value looked up for each row, the empty rows' among them; the arguments beside it as below.
+			const [sought] = args
+			const byLine = sought !== undefined && LOOKUPS.has(name) && tailsByLine(plugin, sought, state)
+
+			// A function read cell by cell is gone into even so: INDIRECT in it may give one.
+			if (!allowed.has(name) && !byLine && !holdsWhole(plugin, ast, state)) return ast
+
+			const beside = byLine ? args.slice(1) : args
+
+			if (
+				(RANGE_AGGREGATES.has(name) &&
+					beside.every(arg => !holdsWhole(plugin, arg, state) || isWhole(plugin, unwrapped(arg), state))) ||
+				// An exact MATCH finds the first: the engine's rows hold an empty one, the same as all past its end.
+				(name === "MATCH" &&
+					exactMatch(args[2]) &&
+					beside.every(arg => atLastLine(plugin, arg, state, new Set(), UNIFORM) !== null))
+			) {
+				if (!byLine) return ast
+
+				const read = atLastLine(plugin, sought, state, tails, allowed)
+
+				return read === null ? null : { ...ast, args: [read, ...beside] }
+			}
+
 			if (!allowed.has(name)) return null
 
 			const next: Node[] = []
@@ -419,7 +722,7 @@ export function lastLineValue(plugin: Plugin, ast: PluginAst | undefined, state:
 // rows past their end (an error there is the result, as Excel meets it in those rows). Where that row's value cannot
 // be told, not calculated (unmodeled: the file's result is kept).
 function summingBlanks(run: Method): Method {
-	return function (ast, state) {
+	const sum: Method = function (ast, state) {
 		const total = run.call(this, ast, state)
 
 		if (typeof total !== "number") return total
@@ -442,7 +745,15 @@ function summingBlanks(run: Method): Method {
 
 		const row = run.call(this, { ...ast, args }, state)
 
+		// A call left as it is with a value for each row (SUMIF(A:A,A:A,B:B), XMATCH(A:A,B:B)) is no single row's value: only
+		// where the others give 0 for the empty rows is the total right.
+		if (row !== 0 && args.some(arg => tailsByLine(this, arg, state))) return unmodeledError()
+
 		return typeof row === "number" ? total + row * tail : row
+	}
+
+	return function (ast, state) {
+		return withSumming(true, () => sum.call(this, ast, state))
 	}
 }
 
@@ -572,14 +883,26 @@ function refusingTails(run: Method, name: string): Method {
 		const searchMode = name === "XLOOKUP" ? args[5] : undefined
 		const plain =
 			(ARRAYS_OF_NUMBERS.has(name) && (searchMode === undefined || (searchMode.type === "NUMBER" && searchMode["value"] === 1))) ||
-			(name === "TRIMRANGE" && trimsTails(args)) ||
-			(name === "UNIQUE" && uniqueReadsTails(this, args, state)) ||
-			(name === "FILTER" && filterReadsTails(this, args, state)) ||
-			(name === "TAKE" && takeReadsTails(this, args, state))
+			(name === "TRIMRANGE" && trimsTails(args))
 
-		if (!plain && args.some(arg => holdsWhole(this, arg, state) && tailIn(this, arg, state) > 0)) return unmodeledError()
+		// Whether the empty rest is read right is asked only where there is one: it evaluates the arguments once more.
+		if (!plain && args.some(arg => holdsWhole(this, arg, state) && tailIn(this, arg, state) > 0)) {
+			const read =
+				(name === "UNIQUE" && uniqueReadsTails(this, args, state)) ||
+				(name === "FILTER" && filterReadsTails(this, args, state)) ||
+				(name === "TAKE" && takeReadsTails(this, args, state))
+
+			if (!read) return unmodeledError()
+		}
 
 		return run.call(this, ast, state)
+	}
+}
+
+// A function giving one value or an array of its own of what it reads: that is no part of the rows a sum around it adds.
+function apart(run: Method): Method {
+	return function (ast, state) {
+		return summing ? withSumming(false, () => run.call(this, ast, state)) : run.call(this, ast, state)
 	}
 }
 
@@ -613,5 +936,6 @@ export function installBlankTails(arrayResults: ReadonlySet<string>): void {
 	wrap("ROW", run => positions(run, true))
 	wrap("COLUMN", run => positions(run, false))
 
-	for (const name of arrayResults) wrap(name, run => refusingTails(run, name))
+	for (const name of arrayResults) wrap(name, run => apart(refusingTails(run, name)))
+	for (const name of RANGE_AGGREGATES) if (!LOOKUPS.has(name) && name !== "INDEX") wrap(name, apart)
 }
