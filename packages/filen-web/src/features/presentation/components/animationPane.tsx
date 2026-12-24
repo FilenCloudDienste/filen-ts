@@ -7,6 +7,7 @@ import type { EffectRow } from "@filen/office/core/presentation"
 import { paintSlide, SlideShow, type ShowController } from "@filen/office/react/presentation"
 import { Button } from "@/components/ui/button"
 import { TooltipIconButton } from "@/components/ui/tooltipIconButton"
+import { focusLost } from "@/features/office/components/commentThreads.logic"
 import {
 	animationPane,
 	ClassIcon,
@@ -176,6 +177,17 @@ function rowElement(target: EventTarget | null): HTMLElement | null {
 	return target instanceof Element ? target.closest<HTMLElement>("[data-effect]") : null
 }
 
+function effectElement(list: HTMLElement | null, id: number): HTMLElement | null {
+	return list?.querySelector<HTMLElement>(`[data-effect="${String(id)}"]`) ?? null
+}
+
+// An effect to focus, once.
+interface FocusRequest {
+	readonly id: number
+	// A moved effect: the rows it was moved in, until the ones with its new place arrive.
+	readonly after?: readonly EffectRow[]
+}
+
 export function AnimationPane({
 	editor,
 	editable,
@@ -197,27 +209,36 @@ export function AnimationPane({
 	const anchor = useRef<number | undefined>(undefined)
 	const dropRef = useRef<HTMLElement | null>(null)
 	const [announce, setAnnounce] = useState("")
-	const [focusId, setFocusId] = useState<number | undefined>(undefined)
+	const [focusRequest, setFocusRequest] = useState<FocusRequest | undefined>(undefined)
+	const focusDone = useRef<FocusRequest | undefined>(undefined)
 	const layout = listLayout(state.rows)
 
-	// The effect to focus, scrolled into the window first when it is outside it (only the rows in view are drawn).
+	// The effect to focus, scrolled into the window first when it is outside it (only the rows in view are drawn). The
+	// request is dropped once its effect is gone (another slide's effects reuse ids) or focus went elsewhere meanwhile;
+	// not when it fell back to the overlay, as it does when the focused row leaves the window.
 	useEffect(() => {
+		if (focusRequest === undefined || focusRequest === focusDone.current || focusRequest.after === state.rows) return
+
 		const scroller = listRef.current
+		const top = layout.tops.get(focusRequest.id)
 
-		if (focusId === undefined || scroller === null) return
-
-		const element = scroller.querySelector<HTMLElement>(`[data-effect="${String(focusId)}"]`)
-
-		if (element !== null) {
-			element.focus({ preventScroll: false })
+		if (scroller === null || top === undefined || !(focusLost(scroller) || scroller.contains(document.activeElement))) {
+			focusDone.current = focusRequest
 
 			return
 		}
 
-		const top = layout.tops.get(focusId)
+		const element = effectElement(scroller, focusRequest.id)
 
-		if (top !== undefined) scroller.scrollTop = Math.max(0, top - scroller.clientHeight / 2)
-	}, [focusId, list, layout, scroll])
+		if (element === null) {
+			scroller.scrollTop = Math.max(0, top - scroller.clientHeight / 2)
+
+			return
+		}
+
+		focusDone.current = focusRequest
+		element.focus({ preventScroll: false })
+	}, [focusRequest, list, layout, scroll, state.rows])
 
 	useEffect(
 		() => () => {
@@ -271,6 +292,8 @@ export function AnimationPane({
 		return Number.isFinite(id) ? byId.get(id) : undefined
 	}
 	const pick = (row: EffectRow, event: { readonly shiftKey: boolean; readonly metaKey: boolean; readonly ctrlKey: boolean }): void => {
+		setFocusRequest(undefined)
+
 		if (event.shiftKey && anchor.current !== undefined) {
 			const from = rows.findIndex(other => other.id === anchor.current)
 			const to = rows.indexOf(row)
@@ -296,10 +319,19 @@ export function AnimationPane({
 	}
 	// Announced and refocused only for a move that was made (not past either end, nor onto itself).
 	const move = (row: EffectRow, to: number): void => {
-		if (!moveEffect(editor, state, row, to)) return
+		const made = moveEffect(editor, state, row, to)
+
+		if (made === undefined) return
+
+		const request: FocusRequest = { id: row.id, after: rows }
 
 		setAnnounce(t("previewPptxAnimMoved", { n: to + 1 }))
-		setFocusId(row.id)
+		effectElement(listRef.current, row.id)?.focus({ preventScroll: false })
+		setFocusRequest(request)
+
+		void made.then(result => {
+			if (!result.ok) setFocusRequest(current => (current === request ? undefined : current))
+		})
 	}
 	const onKey = (event: KeyboardEvent<HTMLDivElement>): void => {
 		const row = rowOf(event.target)
@@ -323,7 +355,7 @@ export function AnimationPane({
 
 			if (next !== undefined) {
 				pick(next, event)
-				setFocusId(next.id)
+				setFocusRequest({ id: next.id })
 			}
 
 			return
@@ -693,6 +725,14 @@ export function AnimationPreview({ editor }: { editor: PresentationRibbonEditor 
 	useEffect(() => {
 		if (request !== undefined && slide !== request.slide) animationPane.stop()
 	}, [request, slide])
+
+	// So does the canvas going (a show starts, the deck closes): it does not play again when the canvas is back.
+	useEffect(
+		() => () => {
+			animationPane.stop()
+		},
+		[]
+	)
 
 	if (request === undefined || slide !== request.slide) return null
 

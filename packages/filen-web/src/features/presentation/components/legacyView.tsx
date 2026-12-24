@@ -54,12 +54,19 @@ export interface LegacySaveCopy {
 function SavedCopyDialog({ session }: { session: PresentationSessionApi | undefined }) {
 	const { t } = useTranslation(["preview", "common"])
 	const saved = useSavedCopy(session)
-	const replacing = saved?.replace !== undefined
+	// The last copy shown keeps its words through the exit animation; dropped once that ends.
+	const [last, setLast] = useState(saved)
+
+	if (saved !== null && saved !== last) setLast(saved)
+
+	const view = saved ?? last
+	const replacing = view?.replace !== undefined
 	// A copy that replaces the deck: Open the copy opens it and lets the original go; any other close keeps both.
 	const close = (openCopy: boolean): void => {
-		showSavedCopy(null)
-
+		// Already closing: a late press on the fading dialog does nothing.
 		if (saved === null) return
+
+		showSavedCopy(null)
 
 		if (openCopy) {
 			saved.open?.(saved.item)
@@ -77,24 +84,27 @@ function SavedCopyDialog({ session }: { session: PresentationSessionApi | undefi
 			onOpenChange={open => {
 				if (!open) close(false)
 			}}
+			onOpenChangeComplete={open => {
+				if (!open) setLast(null)
+			}}
 		>
 			<AlertDialogContent>
 				<AlertDialogHeader>
-					<AlertDialogTitle>{saved === null ? "" : t("previewPptxSavedAsPptx", { name: saved.name })}</AlertDialogTitle>
+					<AlertDialogTitle>{view === null ? "" : t("previewPptxSavedAsPptx", { name: view.name })}</AlertDialogTitle>
 					<AlertDialogDescription>
 						{[
 							t(
-								saved !== null && saved.differently.length > 0
+								view !== null && view.differently.length > 0
 									? "previewPptxSavedDifferently"
 									: "previewPptxConvertSavedWhole"
 							),
-							...(saved?.protected === true ? [t("previewPptxSaveAsPptxPassword")] : [])
+							...(view?.protected === true ? [t("previewPptxSaveAsPptxPassword")] : [])
 						].join(" ")}
 					</AlertDialogDescription>
 				</AlertDialogHeader>
-				{saved === null || saved.differently.length === 0 ? null : (
+				{view === null || view.differently.length === 0 ? null : (
 					<ul className="flex max-h-[50dvh] list-disc flex-col gap-1 overflow-y-auto ps-5 text-sm">
-						{saved.differently.map(line => (
+						{view.differently.map(line => (
 							<li
 								key={line}
 								className="break-words"
@@ -106,10 +116,10 @@ function SavedCopyDialog({ session }: { session: PresentationSessionApi | undefi
 				)}
 				{replacing ? <p className="text-sm text-muted-foreground">{t("previewPptxSavedReplaceChoice")}</p> : null}
 				<AlertDialogFooter>
-					<AlertDialogCancel autoFocus={saved?.open === undefined}>
+					<AlertDialogCancel autoFocus={view?.open === undefined}>
 						{t(replacing ? "previewPptxKeepOriginal" : "common:close")}
 					</AlertDialogCancel>
-					{saved?.open === undefined ? null : (
+					{view?.open === undefined ? null : (
 						<AlertDialogAction
 							autoFocus
 							onClick={() => {

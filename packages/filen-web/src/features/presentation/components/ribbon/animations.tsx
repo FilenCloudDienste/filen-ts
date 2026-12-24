@@ -38,7 +38,7 @@ import {
 	type SlideEffects,
 	type SlideRef
 } from "@filen/office/core/presentation"
-import type { PresentationSessionApi, SlideRender } from "@filen/office/dom/presentation"
+import type { CommandResult, PresentationSessionApi, SlideRender } from "@filen/office/dom/presentation"
 import { selectedShapes, slideShapes, useShapeSelection, type SlideShape } from "@filen/office/react/presentation"
 import {
 	DropdownMenu,
@@ -500,17 +500,20 @@ export function removeEffects(editor: PresentationRibbonEditor, state: SlideAnim
 	}
 }
 
-// Whether a move was asked of the editor (none past either end of its sequence, nor onto its own place).
-export function moveEffect(editor: PresentationRibbonEditor, state: SlideAnimations, row: EffectRow, to: number): boolean {
-	if (state.slide === undefined) return false
+// The move asked of the editor (undefined: none past either end of its sequence, nor onto its own place).
+export function moveEffect(
+	editor: PresentationRibbonEditor,
+	state: SlideAnimations,
+	row: EffectRow,
+	to: number
+): Promise<CommandResult> | undefined {
+	if (state.slide === undefined) return undefined
 
 	const count = state.rows.filter(other => other.sequence === row.sequence).length
 
-	if (to < 0 || to >= count || to === row.index) return false
+	if (to < 0 || to >= count || to === row.index) return undefined
 
-	void editor.command(moveEffectOp(state.slide, row.id, to))
-
-	return true
+	return editor.command(moveEffectOp(state.slide, row.id, to))
 }
 
 function timeEffects(editor: PresentationRibbonEditor, state: SlideAnimations, timing: Parameters<typeof effectTimingOp>[2]): void {
@@ -1063,7 +1066,7 @@ function TimingControls({ editor, state }: { editor: PresentationRibbonEditor; s
 				icon={<ArrowUpIcon />}
 				disabled={row === undefined || disabled || row.index === 0 || state.active.length !== 1}
 				onClick={() => {
-					if (row !== undefined) moveEffect(editor, state, row, row.index - 1)
+					if (row !== undefined) void moveEffect(editor, state, row, row.index - 1)
 				}}
 			/>
 			<RibbonButton
@@ -1071,7 +1074,7 @@ function TimingControls({ editor, state }: { editor: PresentationRibbonEditor; s
 				icon={<ArrowDownIcon />}
 				disabled={row === undefined || disabled || row.index >= count - 1 || state.active.length !== 1}
 				onClick={() => {
-					if (row !== undefined) moveEffect(editor, state, row, row.index + 1)
+					if (row !== undefined) void moveEffect(editor, state, row, row.index + 1)
 				}}
 			/>
 		</>

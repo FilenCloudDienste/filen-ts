@@ -137,7 +137,12 @@ export function SelectionPane({
 	const selection = useShapeSelection(selectionStore)
 	const headingId = useId()
 	const keysId = useId()
+	const sectionRef = useRef<HTMLElement | null>(null)
 	const treeRef = useRef<HTMLDivElement | null>(null)
+	// The last focus request taken; one from before this mount is not taken again.
+	const taken = useRef(pane.focus)
+	// The control focused in the list's place while the list is not drawn yet.
+	const placeholder = useRef<HTMLElement | null>(null)
 	const anchor = useRef<number | undefined>(undefined)
 	const drag = useRef<{ readonly ids: readonly number[]; readonly parent: number } | undefined>(undefined)
 	const dropRef = useRef<HTMLElement | null>(null)
@@ -155,15 +160,23 @@ export function SelectionPane({
 		if (pane.open && session !== undefined && slide !== undefined) store.request(session, slide, revision)
 	}, [pane.open, session, slide, revision, store])
 
-	// Alt+F10: into the list (its focus row), else the pane's first control.
+	// Alt+F10: into the list (its focus row). Until the list is drawn the pane's first control has focus, and it passes
+	// it on if it still has it then.
 	useEffect(() => {
-		if (pane.focus === 0) return
+		const row = treeRef.current?.querySelector<HTMLElement>('[data-outline][tabindex="0"]') ?? null
 
-		const tree = treeRef.current
-		const row = tree?.querySelector<HTMLElement>('[data-outline][tabindex="0"]')
+		if (pane.focus !== taken.current) {
+			const target = row ?? sectionRef.current?.querySelector<HTMLElement>("button") ?? null
 
-		;(row ?? tree?.closest("section")?.querySelector<HTMLElement>("button") ?? null)?.focus({ preventScroll: false })
-	}, [pane.focus])
+			taken.current = pane.focus
+			placeholder.current = row === null ? target : null
+			target?.focus({ preventScroll: false })
+		} else if (pane.outline !== undefined && placeholder.current !== null) {
+			if (placeholder.current === document.activeElement) row?.focus({ preventScroll: false })
+
+			placeholder.current = null
+		}
+	}, [pane.focus, pane.outline])
 
 	// The row keys moved to takes focus once drawn.
 	useEffect(() => {
@@ -441,6 +454,7 @@ export function SelectionPane({
 
 	return (
 		<section
+			ref={sectionRef}
 			data-preview-surface
 			data-office-pane
 			data-selection-pane=""

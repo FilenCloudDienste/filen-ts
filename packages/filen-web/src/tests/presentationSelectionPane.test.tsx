@@ -67,6 +67,8 @@ interface Mounted {
 	readonly selection: ShapeSelection
 	readonly left: { count: number }
 	rerender(revision: number): void
+	// The editor takes the pane away (a slide show) and draws it again.
+	remount(): void
 }
 
 function mount(editable = true): Mounted {
@@ -101,12 +103,16 @@ function mount(editable = true): Mounted {
 			}}
 		/>
 	)
-	const view = render(pane(1))
+	let view = render(pane(1))
 
 	return {
 		store,
 		selection,
 		left,
+		remount: () => {
+			view.unmount()
+			view = render(pane(1))
+		},
 		rerender: revision => {
 			view.rerender(pane(revision))
 		}
@@ -423,6 +429,50 @@ describe("the Selection Pane", () => {
 		expect(row("Box A").getAttribute("draggable")).toBe("false")
 		fireEvent.keyDown(row("Box A"), { key: "F2" })
 		expect(screen.queryByRole("textbox")).toBeNull()
+	})
+})
+
+describe("the Selection Pane's focus", () => {
+	const button = () => screen.getByRole("button", { name: "Close Selection Pane" })
+	// Alt+F10 with the pane closed: the list is not read yet.
+	const open = (m: Mounted): void => {
+		act(() => {
+			m.store.setOpen(false)
+		})
+		act(() => {
+			m.store.toggle(true)
+		})
+	}
+
+	it("opened with focus, takes it at once and moves into the list once that is drawn", async () => {
+		open(mount())
+		expect(document.activeElement).toBe(button())
+
+		await screen.findByRole("tree")
+		expect(document.activeElement).toBe(row("Picture 9"))
+	})
+
+	it("leaves focus where the user took it before the list was drawn", async () => {
+		const outside = document.body.appendChild(document.createElement("button"))
+
+		open(mount())
+		outside.focus()
+		await screen.findByRole("tree")
+		expect(document.activeElement).toBe(outside)
+		outside.remove()
+	})
+
+	it("does not take focus again when it is drawn again", async () => {
+		const m = mount()
+		const slide = document.body.appendChild(document.createElement("button"))
+
+		open(m)
+		await screen.findByRole("tree")
+		slide.focus()
+		m.remount()
+		await screen.findByRole("tree")
+		expect(document.activeElement).toBe(slide)
+		slide.remove()
 	})
 })
 

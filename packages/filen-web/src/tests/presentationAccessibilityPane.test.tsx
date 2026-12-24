@@ -71,10 +71,15 @@ function mount(report: AccessibilityReport) {
 
 	store.setOpen(true)
 
-	const view = render(pane(1))
+	let view = render(pane(1))
 
 	return {
 		store,
+		// The editor takes the pane away (a slide show, the Slide Master view) and draws it again.
+		remount: () => {
+			view.unmount()
+			view = render(pane(1))
+		},
 		selection,
 		accessibility,
 		shown,
@@ -122,6 +127,25 @@ describe("the Accessibility pane", () => {
 		expect(within(pane).getAllByRole("button", { name: "Picture 4 (slide 1)" })).toHaveLength(2)
 		expect(error.mock.calls.some(call => String(call[0]).includes("same key"))).toBe(false)
 		error.mockRestore()
+	})
+
+	it("takes focus when it is opened with focus, not again when it is drawn again", () => {
+		const { store, remount } = mount(REPORT)
+		const slide = document.body.appendChild(document.createElement("button"))
+
+		act(() => {
+			store.setOpen(false)
+		})
+		act(() => {
+			store.toggle(true)
+		})
+		expect(document.activeElement).toBe(screen.getByRole("button", { name: "Close Accessibility pane" }))
+
+		slide.focus()
+		remount()
+		expect(screen.getByRole("region", { name: "Accessibility" })).toBeTruthy()
+		expect(document.activeElement).toBe(slide)
+		slide.remove()
 	})
 
 	it("says when nothing was found", async () => {

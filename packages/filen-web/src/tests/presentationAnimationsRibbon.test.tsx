@@ -6,9 +6,10 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import i18n from "i18next"
 import { addEffectsOp, EFFECT_PRESETS, slideRef, type DeckOp } from "@filen/office/core/presentation"
 import type { CommandResult, OpenInfo, PresentationSessionApi, SlideLayer, SlideRender } from "@filen/office/dom/presentation"
+import type * as OfficePresentation from "@filen/office/react/presentation"
 import { createShapeSelection } from "@filen/office/react/presentation"
 import { OfficeRibbon } from "@/features/office/components/ribbon/officeRibbon"
-import { AnimationPane } from "@/features/presentation/components/animationPane"
+import { AnimationPane, AnimationPreview } from "@/features/presentation/components/animationPane"
 import {
 	animationPane,
 	animationsGroups,
@@ -28,6 +29,12 @@ vi.mock("@/lib/storage/adapter", () => ({
 	kvGetJson: () => Promise.resolve(null),
 	kvSetJson: () => Promise.resolve(),
 	kvDelete: () => Promise.resolve()
+}))
+
+// The preview's player: these tests only check whether it is drawn.
+vi.mock("@filen/office/react/presentation", async importOriginal => ({
+	...(await importOriginal<typeof OfficePresentation>()),
+	SlideShow: () => <div data-testid="preview-stage" />
 }))
 
 const EMU = 9525
@@ -378,6 +385,215 @@ describe("moving an effect in the pane", () => {
 
 		fireEvent.keyDown(at(rows, 0), { key: "ArrowDown", altKey: true })
 		expect(await screen.findByText("Moved to position 2.")).toBeTruthy()
+	})
+})
+
+describe("the pane's focus", () => {
+	const other = slideRef(257)
+	const drawn = (id: number): HTMLElement => {
+		const row = document.querySelector<HTMLElement>(`[data-effect="${String(id)}"]`)
+
+		if (row === null) throw new Error(`effect ${String(id)} is not drawn`)
+
+		return row
+	}
+	const ids = (): (string | null)[] => screen.getAllByRole("option").map(row => row.getAttribute("data-effect"))
+
+	// The pane beside a text field in an overlay, over a slide of `effects` (ids); `show` draws a new render with other
+	// effects, of another slide when named.
+	async function mountPane(effects: readonly number[], accepted = true) {
+		const selection = createShapeSelection()
+		const session = { timegraph: () => Promise.resolve({ source: { timing: timing() } }) } as unknown as PresentationSessionApi
+		const command = (op: DeckOp): Promise<CommandResult> => {
+			ops.push(op)
+
+			return Promise.resolve(
+				accepted ? { ok: true, revision: ops.length, dirty: true } : ({ ok: false, reason: "locked" } as unknown as CommandResult)
+			)
+		}
+		const view = (slide: typeof ref) => (
+			<div
+				data-testid="overlay"
+				tabIndex={-1}
+			>
+				<input aria-label="Field" />
+				<AnimationPane
+					editor={{ info: INFO, render: { ...renderOf(true), ref: slide }, selection, session, command }}
+					editable
+					phone={false}
+				/>
+			</div>
+		)
+		const answerWith = (next: readonly number[], late: number): void => {
+			answer = () => offGrid(clicksTiming(next.map(id => effectOf("entr", 10, id))), 500, late, 250)
+		}
+
+		ops = []
+		selection.show(ref)
+		answerWith(effects, 0)
+		animationPane.setOpen(true)
+
+		const mounted = render(view(ref))
+
+		await screen.findAllByRole("option")
+
+		return {
+			show: async (next: readonly number[], slide = ref, late = 0): Promise<void> => {
+				answerWith(next, late)
+				mounted.rerender(view(slide))
+				await act(async () => {
+					await new Promise(resolve => setTimeout(resolve, 0))
+				})
+			}
+		}
+	}
+
+	it("stays in a field when the effects change after an arrow key", async () => {
+		const { show } = await mountPane([10, 11, 12, 13])
+
+		fireEvent.keyDown(drawn(10), { key: "ArrowDown" })
+		expect(document.activeElement).toBe(drawn(11))
+
+		const field = screen.getByLabelText("Field")
+
+		field.focus()
+		await show([10, 11, 12, 13], ref, 11)
+		expect(document.activeElement).toBe(field)
+	})
+
+	it("stays on the effect clicked after an arrow key when the list scrolls, so Delete removes that one", async () => {
+		await mountPane([10, 11, 12, 13])
+
+		fireEvent.keyDown(drawn(10), { key: "ArrowDown" })
+		drawn(13).focus()
+		fireEvent.click(drawn(13))
+
+		const list = drawn(13).closest<HTMLElement>(".overflow-y-auto")
+
+		if (list === null) throw new Error("no list")
+
+		list.scrollTop = 5
+		fireEvent.scroll(list)
+		await act(async () => {
+			await new Promise(resolve => requestAnimationFrame(resolve))
+		})
+		expect(document.activeElement).toBe(drawn(13))
+
+		fireEvent.keyDown(drawn(13), { key: "Delete" })
+		expect(ops).toEqual([expect.objectContaining({ family: "timing", kind: "removeEffect", node: 13 })])
+	})
+
+	it("follows an arrow key back to the effect it last moved to", async () => {
+		await mountPane([10, 11, 12])
+
+		fireEvent.keyDown(drawn(10), { key: "ArrowDown" })
+		drawn(10).focus()
+		fireEvent.click(drawn(10))
+		fireEvent.keyDown(drawn(10), { key: "ArrowDown" })
+		expect(animationPane.getSnapshot().selected).toEqual([11])
+		expect(document.activeElement).toBe(drawn(11))
+	})
+
+	it("is not pulled into the list by another slide whose effect has the same id", async () => {
+		const { show } = await mountPane([10, 11, 12])
+
+		fireEvent.keyDown(drawn(10), { key: "ArrowDown" })
+		fireEvent.keyDown(drawn(11), { key: "ArrowDown", altKey: true })
+
+		const field = screen.getByLabelText("Field")
+
+		field.focus()
+		await show([11, 12], other)
+		expect(ids()).toEqual(["11", "12"])
+		expect(document.activeElement).toBe(field)
+	})
+
+	it("lets the list scroll away from the effect Shift+Down reached", async () => {
+		await mountPane(Array.from({ length: 80 }, (_, k) => 10 + k))
+
+		fireEvent.click(drawn(10))
+		fireEvent.keyDown(drawn(10), { key: "ArrowDown", shiftKey: true })
+
+		const list = drawn(11).closest<HTMLElement>(".overflow-y-auto")
+
+		if (list === null) throw new Error("no list")
+
+		list.scrollTop = 1500
+		fireEvent.scroll(list)
+		await act(async () => {
+			await new Promise(resolve => requestAnimationFrame(resolve))
+		})
+		expect(ids()).not.toContain("11")
+		expect(list.scrollTop).toBe(1500)
+	})
+
+	it("stays on a moved effect once its new place is drawn, also when that is outside the drawn rows", async () => {
+		const all = Array.from({ length: 80 }, (_, k) => 10 + k)
+		const { show } = await mountPane(all)
+
+		// Not chosen, so only the window decides whether it is drawn.
+		drawn(12).focus()
+		fireEvent.keyDown(drawn(12), { key: "ArrowDown", altKey: true })
+		expect(document.activeElement).toBe(drawn(12))
+
+		const list = drawn(12).closest<HTMLElement>(".overflow-y-auto")
+
+		await show([...all.filter(id => id !== 12), 12])
+		expect(list?.scrollTop).toBeGreaterThan(0)
+
+		// The focused row was removed; the overlay's focus manager then focuses the overlay.
+		expect(document.activeElement).toBe(document.body)
+		screen.getByTestId("overlay").focus()
+
+		if (list !== null) fireEvent.scroll(list)
+		await act(async () => {
+			await new Promise(resolve => requestAnimationFrame(resolve))
+		})
+		expect(document.activeElement).toBe(drawn(12))
+	})
+
+	it("leaves a field alone while a move is on its way, and forgets a move that was refused", async () => {
+		const { show } = await mountPane([10, 11, 12])
+
+		drawn(10).focus()
+		fireEvent.keyDown(drawn(10), { key: "ArrowDown", altKey: true })
+
+		const field = screen.getByLabelText("Field")
+
+		field.focus()
+		await show([11, 10, 12])
+		expect(document.activeElement).toBe(field)
+
+		cleanup()
+
+		const refused = await mountPane([10, 11, 12], false)
+
+		drawn(10).focus()
+		fireEvent.keyDown(drawn(10), { key: "ArrowDown", altKey: true })
+		await act(async () => {
+			await Promise.resolve()
+		})
+		drawn(10).blur()
+		await refused.show([10, 11, 12, 13])
+		expect(document.activeElement).toBe(document.body)
+	})
+})
+
+describe("the animation preview", () => {
+	it("ends with the canvas that plays it, and does not play again in the next one", () => {
+		const editor = { info: INFO, render: renderOf(true) } as unknown as PresentationRibbonEditor
+		const canvas = render(<AnimationPreview editor={editor} />)
+
+		act(() => {
+			animationPane.play(ref, 0, [0, 5000])
+		})
+		expect(screen.getByTestId("preview-stage")).toBeTruthy()
+
+		canvas.unmount()
+		expect(animationPane.getSnapshot().preview).toBeUndefined()
+
+		render(<AnimationPreview editor={editor} />)
+		expect(screen.queryByTestId("preview-stage")).toBeNull()
 	})
 })
 

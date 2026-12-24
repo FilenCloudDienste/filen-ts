@@ -54,6 +54,8 @@ export function AccessibilityPane({
 	const pane = useAccessibilityPane(store)
 	const headingId = useId()
 	const sectionRef = useRef<HTMLElement | null>(null)
+	// The last focus request taken; one from before this mount is not taken again.
+	const taken = useRef(pane.focus)
 	const session = editor?.session
 
 	useEffect(() => {
@@ -64,7 +66,10 @@ export function AccessibilityPane({
 	}, [pane.open, session, revision, store, deck])
 
 	useEffect(() => {
-		if (pane.focus !== 0) sectionRef.current?.querySelector<HTMLElement>("button")?.focus({ preventScroll: false })
+		if (pane.focus === taken.current) return
+
+		taken.current = pane.focus
+		sectionRef.current?.querySelector<HTMLElement>("button")?.focus({ preventScroll: false })
 	}, [pane.focus])
 
 	if (!pane.open || editor === undefined) return null

@@ -545,6 +545,39 @@ describe("PowerPoint 97–2003 first save", () => {
 		}
 	})
 
+	it("keeps the list's words while it fades out, and a late Open the copy does nothing", async () => {
+		const never = new Promise<never>(() => undefined)
+		const opened: DriveItem[] = []
+
+		renderBar({ opened, losses: [{ kind: "media", count: 1 }] })
+		await choose("Replace the .ppt with .pptx")
+
+		const list = await screen.findByRole("alertdialog", { name: "Saved as deck.pptx" })
+		const words = list.textContent
+
+		// An exit animation that never ends holds the closing dialog on screen.
+		Object.defineProperty(Element.prototype, "getAnimations", {
+			configurable: true,
+			value: () => [{ finished: never, pending: false, playState: "running" }]
+		})
+
+		try {
+			fireEvent.click(within(list).getByRole("button", { name: "Keep the original" }))
+			await waitFor(() => {
+				expect(list.hasAttribute("data-closed")).toBe(true)
+			})
+			expect(list.isConnected).toBe(true)
+			expect(list.textContent).toBe(words)
+
+			fireEvent.click(within(list).getByText("Open the copy"))
+			await new Promise(resolve => setTimeout(resolve, 20))
+			expect(events).toEqual(["upload"])
+			expect(opened).toEqual([])
+		} finally {
+			Reflect.deleteProperty(Element.prototype, "getAnimations")
+		}
+	})
+
 	it("tries the Trash again on the next save when the first move failed", async () => {
 		failing.trash = true
 		renderBar({ opened: [] })
