@@ -4,9 +4,10 @@ import {
 	crateSourceDir,
 	describeCargoCrate,
 	HEIF_DECODERS,
+	heifDecoderNotice,
 	lockedCrates,
 	readJson,
-	splitCopyright,
+	submoduleUrl,
 	vendoredNotice,
 	type CollectedNotice
 } from "@filen/shared/tooling"
@@ -63,58 +64,30 @@ export function heifDecoderNotices(filenRs: string, commit: string, submodules: 
 		throw new Error(`filen-rs vendors decoder submodules HEIF_DECODERS does not list: ${unlisted.join(", ")}`)
 	}
 
-	const gitmodules = readFileSync(join(filenRs, ".gitmodules"), "utf8").split(/^\[submodule /m)
+	const gitmodules = readFileSync(join(filenRs, ".gitmodules"), "utf8")
 
 	return HEIF_DECODERS.map(decoder => {
 		const submodule = status.get(decoder.path)
 
-		if (submodule?.state !== " ") {
+		if (submodule?.state !== " " || submodule.pin === undefined) {
 			throw new Error(
 				`filen-rs/${decoder.path} is not checked out at its pinned commit — run git submodule update --init ${HEIF_DECODERS_DIR} in filen-rs`
 			)
 		}
 
-		const read = (file: string) => readFileSync(join(filenRs, decoder.path, file), "utf8")
-		const entry = gitmodules.find(section => /^\s*path\s*=\s*(\S+)\s*$/m.exec(section)?.[1] === decoder.path) ?? ""
-		const url = /^\s*url\s*=\s*(\S+?)(?:\.git)?\s*$/m.exec(entry)?.[1]
-		const version = decoder.version.exec(read(decoder.versionFile))?.[1]
+		const url = submoduleUrl(gitmodules, decoder.path)
 
-		if (url === undefined || version === undefined) {
-			throw new Error(`${decoder.name}: no url in filen-rs/.gitmodules or no version in ${decoder.versionFile}`)
+		if (url === undefined) {
+			throw new Error(`${decoder.name}: no url in filen-rs/.gitmodules`)
 		}
 
-		const source = `${url}/tree/${submodule.pin}`
-		const license = read(decoder.licenseFile)
-		// The LGPL files name no holder of the library: it comes from the main header, the others are referred to the
-		// source, and the file ships whole.
-		const ownHolder = decoder.holderFile === decoder.licenseFile
-		const holder = ownHolder ? undefined : /^\W*(Copyright \(c\) .+?)\s*$/im.exec(read(decoder.holderFile))?.[1]
-
-		if (!ownHolder && holder === undefined) {
-			throw new Error(`${decoder.name}: no copyright holder in ${decoder.holderFile}`)
-		}
-
-		const licensing =
-			holder === undefined
-				? splitCopyright(license)
-				: {
-						copyright: [holder, `and the other copyright holders named in the source files at ${source}`],
-						terms: license.trim()
-					}
-
-		return vendoredNotice(
-			{
-				name: decoder.name,
-				version,
-				license: decoder.license,
-				copyright: licensing.copyright,
-				repository: url,
-				terms: [
-					licensing.terms,
-					`Linked statically into the Filen SDK library (@filen/sdk-rs), the iOS File Provider extension and the Android documents provider, which filen-rs's heif-decoder feature builds with it: ${decoder.name} ${version} from ${source}, the submodule ${decoder.path} of filen-rs at https://github.com/FilenCloudDienste/filen-rs/tree/${commit}. That is the filen-rs commit this app builds its File Provider extension and documents provider from; @filen/sdk-rs is built from filen-rs at its own release.`
-				]
-			},
-			"vendored"
+		return heifDecoderNotice(
+			decoder,
+			{ url, pin: submodule.pin },
+			commit,
+			file => readFileSync(join(filenRs, decoder.path, file), "utf8"),
+			source =>
+				`Linked statically into the Filen SDK library (@filen/sdk-rs), the iOS File Provider extension and the Android documents provider, which filen-rs's heif-decoder feature builds with it: ${source}. That is the filen-rs commit this app builds its File Provider extension and documents provider from; @filen/sdk-rs is built from filen-rs at its own release.`
 		)
 	})
 }

@@ -25,6 +25,8 @@ import { QWEN35_4B } from "../src/features/assistant/runtime/models"
 import { CLDR_WINDOWS_ZONES_COMMIT } from "./windowsZonesSource"
 import { NPM_LICENSE_OVERRIDES, NPM_NOT_SHIPPED } from "../src/features/settings/lib/thirdPartyNpmRules"
 import { DICOM_DICTIONARY_EDITION } from "./generateDicomTagsSource"
+import { readTessdataManifest } from "../vite/ocr-tessdata"
+import { assertInstalledVersion, libheifJsNotices, sdkWasmNotices } from "./thirdPartyNoticesSources"
 
 /**
  * Emits the third-party attribution payload the Third party notices dialog renders.
@@ -43,12 +45,12 @@ import { DICOM_DICTIONARY_EDITION } from "./generateDicomTagsSource"
  * holder, which is worse than an honest gap.
  *
  * Four sources reach the browser: the npm tree (minus dev/optional entries, which are build tooling),
- * the Rust crates the SDK and spellchecker wasm modules are compiled from, components vendored into
- * this package as built output, described from the manifest their build script writes, and the
- * assistant's model weights, which Filen serves from its own host. @filen/sdk-rs is
- * a registry package and is described here; @filen/shared, @filen/office and @filen/spellcheck are
- * workspace members, so pnpm does not report them and they are correctly absent — first-party code needs
- * no attribution. Their dependencies are reported through them; their peers are reported only because this
+ * the Rust crates the SDK and spellchecker wasm modules are compiled from (with the C and C++ libraries
+ * the SDK's links beside them), components vendored into this package as built output, described from the
+ * manifest their build script writes, and the assistant's model weights, which Filen serves from its own
+ * host. @filen/sdk-rs is a registry package and is described here; @filen/shared, @filen/office and
+ * @filen/spellcheck are workspace members, so pnpm does not report them and they are correctly absent —
+ * first-party code needs no attribution. Their dependencies are reported through them; their peers are reported only because this
  * package declares each one, as the app that provides them (src/tests/thirdPartyNotices.test.ts fails on a
  * peer it does not). The third-party material @filen/office and @filen/spellcheck carry (fonts, derived
  * code, crates, dictionaries) is vendored and described from their own records.
@@ -57,9 +59,10 @@ import { DICOM_DICTIONARY_EDITION } from "./generateDicomTagsSource"
  * mobile, the npm dedup key here is `name@version` rather than the bare name (this tree ships 30
  * packages at two versions, and a bare-name key would silently describe only one of each pair).
  *
- * CANNOT RUN IN CI: it needs a filen-rs checkout and the local cargo caches. Re-run after any
- * @filen/sdk-rs bump; the payload's exported SDK version is checked against the installed tree by
- * src/tests/thirdPartyNotices.test.ts, so a stale payload fails there rather than shipping quietly.
+ * CANNOT RUN IN CI: it needs a filen-rs checkout, its heif-decoder submodules initialised, and the local
+ * cargo caches. Re-run after any @filen/sdk-rs bump; the payload's exported SDK version is checked against
+ * the installed tree by src/tests/thirdPartyNotices.test.ts, so a stale payload fails there rather than
+ * shipping quietly.
  *
  * Run from the package root (tsx, for the app's path alias the model manifest imports with):
  *   pnpm exec tsx scripts/generateThirdPartyNotices.ts
@@ -172,7 +175,7 @@ function withVendoredLicense(entry: Collected): Collected {
  * The Rust crates the shipped wasm is compiled from, read at the RELEASE TAG matching the installed
  * @filen/sdk-rs version (filenRsReleaseLock).
  */
-function collectRust(expected: string): { entries: Collected[]; ref: string; source: string; crates: number } {
+function collectRust(expected: string): { entries: Collected[]; path: string; ref: string; source: string; crates: number } {
 	const checkout = resolveFilenRsCheckout("../../../filen-rs")
 	const { lock: cargoLock, ref } = filenRsReleaseLock(checkout.path, expected, process.argv.includes("--allow-untagged"))
 	const roots = crateSourceRoots()
@@ -212,7 +215,7 @@ function collectRust(expected: string): { entries: Collected[]; ref: string; sou
 		entries.push(entry)
 	}
 
-	return { entries, ref, source: checkout.source, crates }
+	return { entries, path: checkout.path, ref, source: checkout.source, crates }
 }
 
 // The one definition of "the installed SDK": what pnpm reports for the installed tree, which is also
@@ -1503,7 +1506,7 @@ const MUPDF_COMPONENTS: readonly MupdfComponent[] = [
 		copyright: ["Copyright (C) 2004-2026 Artifex Software, Inc."],
 		mirror: "mupdf",
 		commit: MUPDF_VERSION,
-		what: "The MuPDF library and its WebAssembly bindings (the mupdf package, whose JavaScript is patched as its own notice says; the WebAssembly module is unmodified), licensed under the GNU Affero General Public License, version 3 or later. Corresponding source: the MuPDF release tagged 1.28.6, its submodules and platform/wasm (the package's build).",
+		what: `The MuPDF library and its WebAssembly bindings (the mupdf package, whose JavaScript is patched as its own notice says; the WebAssembly module is unmodified), licensed under the GNU Affero General Public License, version 3 or later. Corresponding source: the MuPDF release tagged ${MUPDF_VERSION}, its submodules and platform/wasm (the package's build).`,
 		files: ["agpl-3.0.txt"]
 	},
 	{
@@ -1606,6 +1609,8 @@ const MUPDF_COMPONENTS: readonly MupdfComponent[] = [
 ]
 
 function mupdfNotices(): Collected[] {
+	assertInstalledVersion("mupdf", MUPDF_VERSION, "library pins")
+
 	const runtime = [
 		vendoredNotice(
 			{
@@ -1670,8 +1675,6 @@ const TESSERACT_CORE_COMMIT = "acffef2b66eb44a31df297e11d905f4b39001068"
 const TESSERACT_EMSCRIPTEN = "4.0.15"
 const TESSERACT_LICENSES = "scripts/licenses/tesseract"
 const TESSERACT_CORE_SOURCE = `https://github.com/naptha/tesseract.js-core/tree/${TESSERACT_CORE_COMMIT}`
-const TESSDATA_FAST_REPOSITORY = "https://github.com/tesseract-ocr/tessdata_fast"
-const TESSDATA_FAST_COMMIT = "87416418657359cb625c412a48b6e1d6d41c29bd"
 
 interface TesseractComponent {
 	readonly name: string
@@ -1780,6 +1783,9 @@ const TESSERACT_COMPONENTS: readonly TesseractComponent[] = [
 ]
 
 function tesseractNotices(): Collected[] {
+	assertInstalledVersion("tesseract.js-core", TESSERACT_CORE_VERSION, "library pins")
+
+	const tessdata = readTessdataManifest()
 	const runtime = [
 		vendoredNotice(
 			{
@@ -1813,13 +1819,13 @@ function tesseractNotices(): Collected[] {
 	const models = vendoredNotice(
 		{
 			name: "tessdata_fast",
-			version: `git ${TESSDATA_FAST_COMMIT.slice(0, 12)}`,
+			version: `git ${tessdata.commit.slice(0, 12)}`,
 			license: "Apache-2.0",
 			// The repository names no holder beyond its contributors.
 			copyright: ["Copyright the tessdata_fast contributors"],
-			repository: TESSDATA_FAST_REPOSITORY,
+			repository: tessdata.repository,
 			terms: [
-				`Trained models for Tesseract (the fast integer LSTM models), served unmodified from the app's own origin and downloaded only for the languages a user picks. Source: ${TESSDATA_FAST_REPOSITORY}/tree/${TESSDATA_FAST_COMMIT}.`,
+				`Trained models for Tesseract (the fast integer LSTM models), served unmodified from the app's own origin and downloaded only for the languages a user picks. Source: ${tessdata.repository}/tree/${tessdata.commit}.`,
 				readFileSync(`${TESSERACT_LICENSES}/tessdata_fast-LICENSE`, "utf8")
 			]
 		},
@@ -1993,13 +1999,7 @@ function jsquashNotices(): Collected[] {
 	return [
 		...runtime,
 		...JSQUASH_PACKAGES.flatMap(pkg => {
-			const installedVersion = requireJson(`node_modules/${pkg.name}/package.json`)["version"]
-
-			if (installedVersion !== pkg.version) {
-				throw new Error(
-					`${pkg.name} is installed at ${String(installedVersion)}, its codec pins are read for ${pkg.version}: read them again`
-				)
-			}
+			assertInstalledVersion(pkg.name, pkg.version, "codec pins")
 
 			const release = `${JSQUASH_REPOSITORY}/tree/${pkg.commit}`
 
@@ -2157,13 +2157,7 @@ function dicomCodecNotices(): Collected[] {
 			"vendored"
 		),
 		...DICOM_CODECS.map(codec => {
-			const installedVersion = requireJson(`node_modules/${codec.pkg}/package.json`)["version"]
-
-			if (installedVersion !== codec.version) {
-				throw new Error(
-					`${codec.pkg} is installed at ${String(installedVersion)}, its library pin is read for ${codec.version}: read it again`
-				)
-			}
+			assertInstalledVersion(codec.pkg, codec.version, "library pins")
 
 			return vendoredNotice(
 				{
@@ -2205,6 +2199,8 @@ function dicomDictionaryNotices(): Collected[] {
 
 const npm = collectNpm(installed)
 const rust = collectRust(expectedSdk)
+const sdkWasm = sdkWasmNotices(rust, expectedSdk)
+const libheifJs = libheifJsNotices()
 const ffmpeg = ffmpegModuleNotices()
 const libopenmpt = libopenmptNotices()
 const soundFont = soundFontNotice()
@@ -2242,6 +2238,8 @@ const emojiData = emojiDataNotices(".")
 const dicomDictionary = dicomDictionaryNotices()
 const dicomCodecs = dicomCodecNotices()
 const vendored = [
+	...sdkWasm,
+	...libheifJs,
 	...ffmpeg,
 	...libopenmpt,
 	soundFont,
@@ -2281,7 +2279,9 @@ const output = `// AUTO-GENERATED by scripts/generateThirdPartyNotices.ts — do
 //
 // npm:  pnpm licenses list --json --prod --no-optional --filter @filen/web... (${String(npm.length)} name@version packages)
 // rust: filen-rs @ ${rust.ref} (${String(rust.crates)} crates)  [resolved via: ${rust.source}]
-// vendored: ${ffmpeg.map(entry => `${entry.name} ${entry.version}`).join(", ")} (${FFMPEG_MANIFEST})
+// vendored: ${sdkWasm.map(entry => `${entry.name} ${entry.version}`).join(", ")} (filen-rs @ ${rust.ref}'s heif-decoder)
+//   ${libheifJs.map(entry => `${entry.name} ${entry.version}`).join(", ")} (libheif-js's wasm)
+//   ${ffmpeg.map(entry => `${entry.name} ${entry.version}`).join(", ")} (${FFMPEG_MANIFEST})
 //   ${aacEncoder.map(entry => `${entry.name} ${entry.version}`).join(", ")} (${AAC_ENCODER} README provenance)
 //   ${threeDecoders.map(entry => `${entry.name} ${entry.version}`).join(", ")} (${THREE_PACKAGE}'s examples/jsm/libs, ${THREE_LICENSES})
 //   ${dxfParser.name} ${dxfParser.version} (${DXF_VIEWER_PACKAGE}'s ${DXF_PARSER_LICENSE})

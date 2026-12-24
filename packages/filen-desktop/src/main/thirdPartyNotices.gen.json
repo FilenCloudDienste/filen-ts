@@ -422,7 +422,7 @@
 		},
 		{
 			"name": "dav1d",
-			"version": "1.5.5",
+			"version": "1.5.5 (Cloud Files helper)",
 			"license": "BSD-2-Clause",
 			"ecosystem": "vendored",
 			"copyright": ["Copyright © 2018-2025, VideoLAN and dav1d authors"],
@@ -2727,7 +2727,7 @@
 		},
 		{
 			"name": "libde265",
-			"version": "1.0.16",
+			"version": "1.0.16 (Cloud Files helper)",
 			"license": "LGPL-3.0-or-later",
 			"ecosystem": "vendored",
 			"copyright": [
@@ -2739,7 +2739,7 @@
 		},
 		{
 			"name": "libheif",
-			"version": "1.23.1",
+			"version": "1.23.1 (Cloud Files helper)",
 			"license": "LGPL-3.0-or-later",
 			"ecosystem": "vendored",
 			"copyright": [

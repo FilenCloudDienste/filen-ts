@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs"
 import path from "node:path"
 import type { DesktopThirdPartyNotice, DesktopThirdPartyNotices } from "@filen/shared/desktop"
+import type { CollectedNotice } from "@filen/shared/tooling"
 import { build } from "esbuild"
 import { THIRD_PARTY_NOTICES_FILE } from "../src/main/thirdPartyNotices.ts"
 import { bundleOptions } from "./bundles.ts"
@@ -26,6 +27,12 @@ export const HEIF_DECODER_FEATURE = "heif-decoder"
 // What that feature links statically into the helper, each a submodule of filen-rs at the commit the desktop's
 // submodule pins.
 export { HEIF_DECODERS as HELPER_DECODERS } from "@filen/shared/tooling"
+
+// filen-web lists the SDK's own copies of these libraries, often at the same version, and an entry it lists already is
+// left out of desktop's: the helper's copies keep a version of their own, so what they are linked into is always stated.
+export function helperDecoderNotice(notice: CollectedNotice<"vendored">): CollectedNotice<"vendored"> {
+	return { ...notice, version: `${notice.version} (Cloud Files helper)` }
+}
 
 // The committed payload: what it was generated against, then the notices themselves (indices into its own `texts`).
 export interface DesktopNoticesFile extends DesktopThirdPartyNotices {

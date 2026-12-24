@@ -12,6 +12,7 @@ import {
 	DRAG_ADDON_LOCK,
 	HEIF_DECODER_FEATURE,
 	HELPER_DECODERS,
+	helperDecoderNotice,
 	NODE_API_HEADERS,
 	packageDir,
 	readDesktopNotices,
@@ -132,6 +133,22 @@ describe("desktop third-party notices drift guard", () => {
 			expect(terms, decoder.name).toContain(`/tree/${helper.decoders[decoder.name] ?? ""}`)
 			expect(terms, decoder.name).toContain(`/filen-rs/tree/${file.generated.fileProviderFilenRs}`)
 		}
+	})
+
+	it("keys the helper's decoders apart from the SDK's own copies at the same version, which filen-web lists", () => {
+		const sdk = {
+			ecosystem: "vendored" as const,
+			name: "libheif",
+			version: "1.23.1",
+			license: "LGPL-3.0-or-later",
+			copyright: ["Copyright (c) 2017 Holder"],
+			repository: null,
+			texts: [],
+			terms: ["terms"]
+		}
+
+		expect(helperDecoderNotice(sdk)).toEqual({ ...sdk, version: "1.23.1 (Cloud Files helper)" })
+		expect(key(helperDecoderNotice(sdk))).not.toBe(key(sdk))
 	})
 
 	it("describes the assistant engine's prebuilt backends and the llama.cpp in them, at the installed node-llama-cpp", () => {

@@ -10,8 +10,10 @@ import {
 	crateSourceDir,
 	finalizeNotices,
 	gitBlobId,
+	HEIF_DECODERS,
 	lockedCrates,
 	npmPackageNotice,
+	pinnedHeifDecoderNotices,
 	poolLicenseTexts,
 	repositoryOf,
 	sortNoticeTexts,
@@ -335,6 +337,58 @@ describe("emojiDataNotices", () => {
 
 	it("refuses a filen-web without emojibase-data installed", () => {
 		expect(() => emojiDataNotices(packageDir({}))).toThrow("pnpm install")
+	})
+})
+
+describe("pinnedHeifDecoderNotices", () => {
+	const commit = "f".repeat(40)
+	const pin = "a".repeat(40)
+	const gitmodules = HEIF_DECODERS.map(
+		({ name, path }) => `[submodule "${path}"]\n\tpath = ${path}\n\turl = https://github.com/upstream/${name}.git\n`
+	).join("")
+	const tree = HEIF_DECODERS.map(({ path }) => `160000 commit ${pin}\t${path}\n`).join("")
+	const git = (answers: { tree?: string; gitmodules?: string; initialised?: boolean }) => (_dir: string, args: string[]) => {
+		switch (args[0]) {
+			case "ls-tree":
+				return answers.tree ?? tree
+			case "cat-file":
+				if (answers.initialised === false) throw new Error("bad object")
+
+				return ""
+			default:
+				if (args[1] === `${commit}:.gitmodules`) return answers.gitmodules ?? gitmodules
+
+				// Every file at once: the readers each pick their own line.
+				return "Copyright (c) 2017 Holder\nproject(libheif VERSION 1.2.3)\nproject(libde265 VERSION 1.2.3)\nproject('dav1d', version: '1.2.3')\n"
+		}
+	}
+	const run = (answers: Parameters<typeof git>[0]) =>
+		pinnedHeifDecoderNotices("/filen-rs", commit, source => `Linked: ${source}.`, git(answers))
+
+	it("describes each decoder at its pin, naming the filen-rs commit that pins it", () => {
+		const decoders = run({})
+
+		expect(decoders.map(({ pin: at, notice }) => [notice.name, notice.version, at])).toEqual(
+			HEIF_DECODERS.map(({ name }) => [name, "1.2.3", pin])
+		)
+
+		for (const { notice } of decoders) {
+			expect(notice.repository).toBe(`https://github.com/upstream/${notice.name}`)
+			expect(notice.copyright[0]).toBe("Copyright (c) 2017 Holder")
+			expect(notice.terms[1]).toBe(
+				`Linked: ${notice.name} 1.2.3 from https://github.com/upstream/${notice.name}/tree/${pin}, the submodule heif-decoder/deps/${notice.name} of filen-rs at https://github.com/FilenCloudDienste/filen-rs/tree/${commit}.`
+			)
+		}
+	})
+
+	it("refuses a decoder it does not know, one that is gone, and a submodule without its pinned commit", () => {
+		expect(() => run({ tree: `${tree}160000 commit ${pin}\theif-decoder/deps/x265\n` })).toThrow("heif-decoder/deps/x265")
+		expect(() => run({ tree: tree.split("\n").slice(1).join("\n") })).toThrow("no submodule at heif-decoder/deps/libheif")
+		expect(() => run({ gitmodules: "" })).toThrow("no submodule at heif-decoder/deps/libheif")
+		// The update alone only gets the pin of what is checked out, which need not be the commit described.
+		expect(() => run({ initialised: false })).toThrow(
+			`git submodule update --init heif-decoder/deps/libheif in /filen-rs, then git -C /filen-rs/heif-decoder/deps/libheif fetch origin ${pin}`
+		)
 	})
 })
 

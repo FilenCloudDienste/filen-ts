@@ -946,6 +946,116 @@ export function gitIn(checkout: string, args: string[]): string {
 	return execFileSync("git", ["-C", checkout, ...args], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 })
 }
 
+/** The repository URL a .gitmodules text gives the submodule at `path`, without its `.git`. */
+export function submoduleUrl(gitmodules: string, path: string): string | undefined {
+	const section = gitmodules.split(/^\[submodule /m).find(entry => /^\s*path\s*=\s*(\S+)\s*$/m.exec(entry)?.[1] === path)
+
+	return section === undefined ? undefined : /^\s*url\s*=\s*(\S+?)(?:\.git)?\s*$/m.exec(section)?.[1]
+}
+
+/**
+ * One decoder's notice. `source` is the repository and commit filen-rs pins, `filenRsCommit` the filen-rs commit that
+ * pins it, `read` returns the text of one of the decoder's files at its pin, and `linked` words what the decoder is
+ * linked into around the description of its source.
+ */
+export function heifDecoderNotice(
+	decoder: HeifDecoder,
+	source: { readonly url: string; readonly pin: string },
+	filenRsCommit: string,
+	read: (file: string) => string,
+	linked: (source: string) => string
+): CollectedNotice<"vendored"> {
+	const version = decoder.version.exec(read(decoder.versionFile))?.[1]
+
+	if (version === undefined) {
+		throw new Error(`${decoder.name} at ${source.pin}: no version in ${decoder.versionFile}`)
+	}
+
+	const tree = `${source.url}/tree/${source.pin}`
+	const license = read(decoder.licenseFile)
+	// The LGPL files name no holder of the library: it comes from the main header, the others are referred to the
+	// source, and the file ships whole.
+	const ownHolder = decoder.holderFile === decoder.licenseFile
+	const holder = ownHolder ? undefined : /^\W*(Copyright \(c\) .+?)\s*$/im.exec(read(decoder.holderFile))?.[1]
+
+	if (!ownHolder && holder === undefined) {
+		throw new Error(`${decoder.name} at ${source.pin}: no copyright holder in ${decoder.holderFile}`)
+	}
+
+	const licensing =
+		holder === undefined
+			? splitCopyright(license)
+			: { copyright: [holder, `and the other copyright holders named in the source files at ${tree}`], terms: license.trim() }
+
+	return vendoredNotice(
+		{
+			name: decoder.name,
+			version,
+			license: decoder.license,
+			copyright: licensing.copyright,
+			repository: source.url,
+			terms: [
+				licensing.terms,
+				linked(
+					`${decoder.name} ${version} from ${tree}, the submodule ${decoder.path} of filen-rs at https://github.com/FilenCloudDienste/filen-rs/tree/${filenRsCommit}`
+				)
+			]
+		},
+		"vendored"
+	)
+}
+
+/**
+ * The decoders the filen-rs checkout at `checkout` pins at `commit`, whatever it has checked out: pins, URLs and files
+ * are read from git objects, so its decoder submodules must be initialised. Throws on a decoder submodule HEIF_DECODERS
+ * does not list, which would ship without a notice.
+ */
+export function pinnedHeifDecoderNotices(
+	checkout: string,
+	commit: string,
+	linked: (source: string) => string,
+	git: typeof gitIn = gitIn
+): { pin: string; notice: CollectedNotice<"vendored"> }[] {
+	const pins = new Map(
+		[...new Set(HEIF_DECODERS.map(decoder => dirname(decoder.path)))]
+			.flatMap(dir => [...git(checkout, ["ls-tree", commit, `${dir}/`]).matchAll(/^160000 commit ([0-9a-f]{40})\t(.+)$/gm)])
+			.map(([, pin, path]) => [path, pin] as const)
+	)
+	const known = new Set(HEIF_DECODERS.map(decoder => decoder.path))
+	const unlisted = [...pins.keys()].filter(path => path !== undefined && !known.has(path))
+
+	if (unlisted.length > 0) {
+		throw new Error(`filen-rs ${commit} vendors decoder submodules HEIF_DECODERS does not list: ${unlisted.join(", ")}`)
+	}
+
+	const gitmodules = git(checkout, ["show", `${commit}:.gitmodules`])
+
+	return HEIF_DECODERS.map(decoder => {
+		const pin = pins.get(decoder.path)
+		const url = submoduleUrl(gitmodules, decoder.path)
+
+		if (pin === undefined || url === undefined) {
+			throw new Error(`filen-rs ${commit} has no submodule at ${decoder.path} (pin ${pin ?? "none"}, url ${url ?? "none"})`)
+		}
+
+		const submodule = join(checkout, decoder.path)
+
+		try {
+			git(submodule, ["cat-file", "-e", pin])
+		} catch (error) {
+			throw new Error(
+				`${submodule} does not have ${pin} — run git submodule update --init ${decoder.path} in ${checkout}, then git -C ${submodule} fetch origin ${pin}`,
+				{ cause: error }
+			)
+		}
+
+		return {
+			pin,
+			notice: heifDecoderNotice(decoder, { url, pin }, commit, file => git(submodule, ["show", `${pin}:${file}`]), linked)
+		}
+	})
+}
+
 /** The value of a `--flag=value` command-line argument. */
 export function argValue(flag: string, argv: readonly string[] = process.argv.slice(2)): string | undefined {
 	return argv.find(arg => arg.startsWith(`${flag}=`))?.slice(flag.length + 1)

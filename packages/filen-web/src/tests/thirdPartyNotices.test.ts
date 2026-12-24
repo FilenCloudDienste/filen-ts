@@ -1,7 +1,7 @@
 import { isUtf8 } from "node:buffer"
 import { readFileSync } from "node:fs"
 import { beforeAll, describe, expect, it } from "vitest"
-import { listInstalledNpm, type InstalledNpmPackage } from "@filen/shared/tooling"
+import { HEIF_DECODERS, listInstalledNpm, type InstalledNpmPackage } from "@filen/shared/tooling"
 import {
 	filterThirdPartyNotices,
 	findThirdPartyNotice,
@@ -20,6 +20,7 @@ import wllamaManifest from "@/vendor/wllama/manifest.json"
 import officeFontsManifest from "@filen/office/assets/fonts/manifest.json"
 import spellcheckManifest from "@filen/spellcheck/dictionaries/manifest.json"
 
+const { readTessdataManifest } = await import("../../vite/ocr-tessdata")
 const { notices: THIRD_PARTY_NOTICES, texts: LICENSE_TEXTS } = thirdPartyNoticesPayload()
 
 /**
@@ -358,6 +359,37 @@ describe("third-party notices payload integrity", () => {
 		for (const [name, hash] of Object.entries(wllamaManifest.sources)) {
 			expect(build).toContain(`packages/filen-web/scripts/wllama/${name} (SHA-256 ${hash})`)
 		}
+	})
+
+	it("describes the libraries in the installed MuPDF and tesseract.js-core modules, and the pinned recognition models", () => {
+		const vendored = THIRD_PARTY_NOTICES.filter(notice => notice.ecosystem === "vendored")
+		const installedVersion = (name: string) => installed.find(entry => entry.name === name)?.version ?? "(not installed)"
+		const compiledInto = (module: string) =>
+			vendored.filter(notice => thirdPartyLicenseTexts(notice).some(text => text.includes(module)))
+		const models = readTessdataManifest()
+		const tessdata = vendored.find(notice => notice.name === "tessdata_fast")
+
+		expect(vendored.find(notice => notice.name === "MuPDF")?.version).toBe(installedVersion("mupdf"))
+		expect(compiledInto(`MuPDF ${installedVersion("mupdf")}'s WebAssembly module`).map(notice => notice.name)).toContain("FreeType")
+		expect(
+			compiledInto(`tesseract.js-core ${installedVersion("tesseract.js-core")}'s WebAssembly modules`).map(notice => notice.name)
+		).toContain("Leptonica")
+		expect(tessdata?.version).toBe(`git ${models.commit.slice(0, 12)}`)
+		expect(tessdata?.repository).toBe(models.repository)
+	})
+
+	it("describes the C and C++ libraries in the SDK's module", () => {
+		const linked = THIRD_PARTY_NOTICES.filter(notice =>
+			thirdPartyLicenseTexts(notice).some(text =>
+				text.includes(
+					`Linked statically into sdk-rs_bg.wasm, the WebAssembly module of @filen/sdk-rs ${THIRD_PARTY_NOTICES_SDK_VERSION}`
+				)
+			)
+		)
+
+		expect(linked.map(({ name, license }) => `${name}: ${license}`).sort()).toEqual(
+			[...HEIF_DECODERS.map(({ name, license }) => `${name}: ${license}`), "wasi-libc: MIT AND BSD-2-Clause"].sort()
+		)
 	})
 
 	it("describes every font @filen/office ships, as its manifest records it", () => {
