@@ -178,6 +178,46 @@ describe("a save's copy pass over a range port", () => {
 		return { source: rangeByteSource({ kind: "range", port: port2, size: bytes.length, checked: true }, new Map()), reads, lifetime }
 	}
 
+	for (const method of ["read", "readMedia"] as const) {
+		it(`${method} hands out bytes a transfer may take: a whole block, or a file shorter than one, reads the same again`, async () => {
+			const files: [Uint8Array, number, number][] = [
+				[pattern(3 * MiB), MiB, MiB],
+				[pattern(300_000), 0, 300_000]
+			]
+
+			for (const [bytes, offset, length] of files) {
+				const { source, reads } = served(bytes)
+
+				// The block as it arrives, then the resident one twice.
+				for (let time = 0; time < 3; time++) {
+					const answer = (await source[method]?.(offset, length)) ?? new Uint8Array(0)
+					const moved = structuredClone(answer, { transfer: [answer.buffer as ArrayBuffer] })
+
+					expect(answer.length).toBe(0)
+					expect(same(moved, bytes.subarray(offset, offset + length))).toBe(true)
+				}
+
+				expect(reads).toEqual([[offset, offset + length]])
+			}
+		})
+	}
+
+	it("keeps a copy pass's block when a plain read of all of it is transferred", async () => {
+		const bytes = pattern(5 * MiB)
+		const { source, reads } = served(bytes)
+
+		source.beginCopies?.()
+
+		const answer = await source.read(0, 4 * MiB)
+
+		structuredClone(answer, { transfer: [answer.buffer as ArrayBuffer] })
+
+		const copied = await source.readChecked?.(100, MiB, 0)
+
+		expect(same(copied?.bytes ?? new Uint8Array(0), bytes.subarray(100, 100 + MiB))).toBe(true)
+		expect(reads).toEqual([[0, 4 * MiB]])
+	})
+
 	it("reads media through a cache of its own, so a medium never evicts the deck's blocks", async () => {
 		const bytes = pattern(12 * MiB)
 		const { source, reads } = served(bytes)

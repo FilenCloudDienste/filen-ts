@@ -91,7 +91,11 @@ class CopyBlocks implements CopyPass {
 
 		if (!inside && offset !== this.cursor) return undefined
 
-		return this.read(offset, length, 0).then(read => read.bytes)
+		return apart(
+			this.read(offset, length, 0).then(read => read.bytes),
+			offset,
+			COPY_BLOCK_BYTES
+		)
 	}
 
 	public end(): number {
@@ -135,6 +139,16 @@ function joined(pieces: readonly Uint8Array[], length: number): Uint8Array {
 	}
 
 	return out
+}
+
+// What a cache of `blockBytes` blocks answered at `offset`, as a reader may transfer it. A read of one whole block is a
+// view of the held block's entire buffer, which looks like the reader's own and would detach in the cache: copied. A
+// view of part of a block shares its buffer visibly, and a read across blocks was assembled into an array of its own.
+async function apart(answer: Uint8Array | Promise<Uint8Array>, offset: number, blockBytes: number): Promise<Uint8Array> {
+	const bytes = await answer
+	const oneBlock = Math.floor(offset / blockBytes) === Math.floor((offset + bytes.length - 1) / blockBytes)
+
+	return oneBlock && bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength ? bytes.slice() : bytes
 }
 
 // A ByteSource over a range port: every read goes through the deck's block cache. A checked port (the SDK worker's
@@ -185,7 +199,7 @@ export function rangeByteSource(spec: Extract<SourceSpec, { kind: "range" }>, de
 		read(offset, length) {
 			if (outside(offset, length)) return Promise.reject(new RangeError("Read outside the source"))
 
-			return pass?.plain(offset, length) ?? Promise.resolve(cache.read(offset, offset + length))
+			return pass?.plain(offset, length) ?? apart(cache.read(offset, offset + length), offset, BLOCK_BYTES)
 		},
 		readMedia(offset, length) {
 			if (outside(offset, length)) return Promise.reject(new RangeError("Read outside the source"))
@@ -196,7 +210,7 @@ export function rangeByteSource(spec: Extract<SourceSpec, { kind: "range" }>, de
 				{ capacity: MEDIA_BLOCK_CAPACITY }
 			)
 
-			return Promise.resolve(mediaCache.read(offset, offset + length))
+			return apart(mediaCache.read(offset, offset + length), offset, BLOCK_BYTES)
 		},
 		close
 	}
@@ -267,25 +281,29 @@ const rangePortMediaServer: MediaPortServer = {
 	}
 }
 
-// Serves the protocol on `scope` (the engine's host, with the realm in `options`). A deck's port, block cache and
-// reader go when its session is disposed or the same session id opens another source.
+// Serves the protocol on `scope` (the engine's host, with the realm in `options`). A deck's ports, block caches and
+// readers go when its session is disposed or the same session id opens another source.
 export function servePresentationDeckWorker(
 	scope: PresentationWorkerScope,
 	options: Omit<PresentationWorkerOptions, "rangeSource"> = {}
 ): () => void {
 	const decks = new Map<unknown, RangeDeck>()
-	// The range port each session opened with.
-	const ports = new Map<number, unknown>()
+	// The range ports each session reads through: the one it opened with or moved onto, and any the engine still drains.
+	const ports = new Map<number, Set<unknown>>()
+	const track = (s: number, port: unknown): void => {
+		const held = ports.get(s) ?? new Set()
+
+		// Ports whose source closed since are no longer the session's.
+		for (const each of held) if (!decks.has(each)) held.delete(each)
+
+		ports.set(s, held.add(port))
+	}
 	const release = (s: number): void => {
-		const port = ports.get(s)
+		const held = ports.get(s) ?? []
 
 		ports.delete(s)
 
-		if (port === undefined) return
-
-		const deck = decks.get(port)
-
-		deck?.close()
+		for (const port of held) decks.get(port)?.close()
 	}
 	const watch = (event: { readonly data: unknown }): void => {
 		const message: unknown = event.data
@@ -296,13 +314,12 @@ export function servePresentationDeckWorker(
 		else if (message.t === "open") {
 			release(message.s)
 
-			if (message.source.kind === "range") ports.set(message.s, message.source.port)
+			if (message.source.kind === "range") track(message.s, message.source.port)
 		} else if (message.t === "call" && message.method === "commitSaved") {
-			// The session moves onto the saved file's port: the old file's reader goes (its reads are held, then served
-			// from the saved file by the rebase), the new port is the session's from now on. A save kept in memory closes
-			// that port unread (its source's close()), so its reader is never made.
-			release(message.s)
-			ports.set(message.s, message.args[0].port)
+			// The session moves onto the saved file's port. The engine closes the old one once the reads of it in flight
+			// end, and the new one unread when it keeps the save in memory or refuses the commit; until then both are the
+			// session's, released with it.
+			track(message.s, message.args[0].port)
 		}
 	}
 	// Seen before the server handles the message, so a reopen releases the old source first.
