@@ -68,6 +68,14 @@ function digitsAttribute(element: OdfElement, name: string, fallback: number, he
 	return MAX_DIGITS
 }
 
+// An integer part's required digits (`integers`), the leading ones LibreOffice marks as blanks
+// (loext:max-blank-integer-digits, counted in number:min-integer-digits) as "?".
+function integerDigits(element: OdfElement, integers: number): string {
+	const blanks = Math.min(integers, intAttribute(element, "loext:max-blank-integer-digits", 0))
+
+	return "?".repeat(blanks) + "0".repeat(integers - blanks)
+}
+
 function isLong(element: OdfElement): boolean {
 	return element.attributes.get("number:style") === "long"
 }
@@ -91,11 +99,11 @@ function numberCode(element: OdfElement, held: string[]): string {
 	let integer: string
 
 	if (grouping) {
-		const digits = "0".repeat(integers).padStart(4, "#")
+		const digits = integerDigits(element, integers).padStart(4, "#")
 
 		integer = `${digits.slice(0, -3)},${digits.slice(-3)}`
 	} else {
-		integer = integers > 0 ? "0".repeat(integers) : "#"
+		integer = integers > 0 ? integerDigits(element, integers) : "#"
 	}
 
 	if (attributes.has("number:decimal-replacement")) held.push("decimalReplacement")
@@ -192,10 +200,16 @@ function sectionCode(style: OdfDataStyle, held: string[], general: boolean): { c
 				const integers = Math.max(1, digitsAttribute(part, "number:min-integer-digits", 1, held))
 				const exponent = Math.max(1, digitsAttribute(part, "number:min-exponent-digits", 2, held))
 				// Engineering notation: the exponent a multiple of the interval (§19.355), "##0" in a code.
-				const interval = digitsAttribute(part, "number:exponent-interval", 1, held)
-				const mantissa = interval > integers ? "#".repeat(interval - integers) + "0".repeat(integers) : "0".repeat(integers)
+				const interval = digitsAttribute(
+					part,
+					"number:exponent-interval",
+					digitsAttribute(part, "loext:exponent-interval", 1, held),
+					held
+				)
+				const mantissa = "#".repeat(Math.max(0, interval - integers)) + integerDigits(part, integers)
 				// A sign for positive exponents too unless number:forced-exponent-sign says otherwise (§19.356).
-				const sign = part.attributes.get("number:forced-exponent-sign") === "false" ? "E-" : "E+"
+				const forced = part.attributes.get("number:forced-exponent-sign") ?? part.attributes.get("loext:forced-exponent-sign")
+				const sign = forced === "false" ? "E-" : "E+"
 
 				code += `${mantissa}${decimals > 0 ? `.${"0".repeat(decimals)}` : ""}${sign}${"0".repeat(exponent)}`
 				break
@@ -207,7 +221,7 @@ function sectionCode(style: OdfDataStyle, held: string[], general: boolean): { c
 				const numerator = Math.max(1, digitsAttribute(part, "number:min-numerator-digits", 1, held))
 				const denominator = Math.max(1, digitsAttribute(part, "number:min-denominator-digits", 1, held))
 				const fixed = part.attributes.get("number:denominator-value")
-				const whole = integers === undefined ? "" : `${integers > 0 ? "0".repeat(integers) : "#"} `
+				const whole = integers === undefined ? "" : `${integers > 0 ? integerDigits(part, integers) : "#"} `
 				const fixedOk = fixed !== undefined && /^\d{1,9}$/.test(fixed)
 
 				if (fixed !== undefined && !fixedOk) held.push("denominator")
@@ -215,7 +229,9 @@ function sectionCode(style: OdfDataStyle, held: string[], general: boolean): { c
 				code += `${whole}${"?".repeat(numerator)}/${fixedOk ? fixed : "?".repeat(denominator)}`
 				break
 			}
+			// LibreOffice writes a fill character and the text before it in its own namespace in ODF 1.2 extended files.
 			case "number:text":
+			case "loext:text":
 				// A percent sign in a percentage style is the percent (the value shows times 100); anywhere else, text.
 				code += style.kind === "percentage" ? part.text.split("%").map(literal).join("%") : literal(part.text)
 				break
@@ -227,6 +243,7 @@ function sectionCode(style: OdfDataStyle, held: string[], general: boolean): { c
 				code += part.text === "" ? "" : `[$${part.text.replaceAll("]", "")}]`
 				break
 			case "number:fill-character":
+			case "loext:fill-character":
 				code += `*${part.text === "" ? " " : (part.text[0] ?? " ")}`
 				break
 			case "number:boolean":

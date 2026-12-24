@@ -196,8 +196,8 @@ describe("a sheet an ODS save created", () => {
 })
 
 describe("a number format an ODS data style cannot hold", () => {
-	// "?" placeholders are blanks a number:number element has no attribute for: written, they read back as "#" or "0".
-	for (const code of ["?.??", "??0.00"]) {
+	// "?" placeholders of the decimals, alone or right of a digit are written as "#" or "0", which read back as those.
+	for (const code of ["?.??", "???", "0?0"]) {
 		it(`is refused when applied, not at save, for ${code}`, async () => {
 			const bytes = odsBytes(LIBRE)
 			const { session, sheet } = await open(bytes)
@@ -216,6 +216,32 @@ describe("a number format an ODS data style cannot hold", () => {
 			expect(saved.ok).toBe(true)
 		})
 	}
+
+	it("is accepted with leading blanks, also into a file that does not declare LibreOffice's namespace", async () => {
+		const plain = ODS_NS.replace(/ xmlns:loext="[^"]*"/, "")
+
+		expect(plain).not.toBe(ODS_NS)
+
+		for (const [code, minimum, blanks] of [
+			["??0.00", 3, 2],
+			["?0", 2, 1]
+		] as const) {
+			const saved = await save(odsBytes({ ...LIBRE, namespaces: plain }), sheet => [
+				{ type: "format.apply", sheet, ranges: [{ startRow: 0, startCol: 0, endRow: 0, endCol: 0 }], patch: { numFmt: code } }
+			])
+
+			expect(odsContent(saved)).toMatch(
+				new RegExp(
+					`number:min-integer-digits="${String(minimum)}" xmlns:loext="[^"]+" loext:max-blank-integer-digits="${String(blanks)}"`
+				)
+			)
+
+			// What it wrote opens, and is edited and written again as it is.
+			expect(odsContent(await save(saved, sheet => [set(sheet, 0, 1, "again")]))).toContain(
+				`loext:max-blank-integer-digits="${String(blanks)}"`
+			)
+		}
+	})
 
 	it("is accepted when its data style reads back as it, with optional decimals", async () => {
 		const first = await save(odsBytes(LIBRE), sheet => [

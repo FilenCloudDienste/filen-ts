@@ -2,8 +2,9 @@ import { NUMFMT_EN_US, type NumFmtLocale } from "../../sheet/numfmt/locale"
 
 // The languages an ODF data style names (number:language, number:country: ISO 639 and 3166 codes), as the Windows
 // locale ids a number format's [$-xxxx] tag carries, with what the number formatter shows for each: separators and
-// the short and long date LibreOffice's locale data defines (i18npool/source/localedata/data/<locale>.xml,
-// FormatCode of DATE_SYS_DDMMYY / DATE_SYSTEM_SHORT and DATE_SYSTEM_LONG). A language not listed keeps the app's.
+// the short and long date LibreOffice 25.8's locale data defines (i18npool/source/localedata/data/<locale>.xml,
+// FormatCode of formatindex 18, DATE_SYSTEM_SHORT, and 19, DATE_SYSTEM_LONG). en-IN's groups of two (12,34,567) are
+// not held. A language not listed keeps the app's.
 
 interface LocaleFacts {
 	readonly lcid: number
@@ -15,42 +16,41 @@ interface LocaleFacts {
 }
 
 const NBSP = " "
-const NNBSP = " "
 
 const LOCALES: ReadonlyMap<string, LocaleFacts> = new Map([
 	["en-US", { lcid: 0x409, decimal: ".", group: ",", shortDate: "m/d/yy", longDate: "dddd, mmmm d, yyyy" }],
-	["en-GB", { lcid: 0x809, decimal: ".", group: ",", shortDate: "dd/mm/yyyy", longDate: "dddd, d mmmm yyyy" }],
+	["en-GB", { lcid: 0x809, decimal: ".", group: ",", shortDate: "dd/mm/yy", longDate: "dddd d mmmm yyyy" }],
 	["en-AU", { lcid: 0xc09, decimal: ".", group: ",", shortDate: "d/mm/yy", longDate: "dddd, d mmmm yyyy" }],
-	["en-CA", { lcid: 0x1009, decimal: ".", group: ",", shortDate: "yyyy-mm-dd", longDate: "dddd, mmmm d, yyyy" }],
-	["en-IE", { lcid: 0x1809, decimal: ".", group: ",", shortDate: "dd/mm/yyyy", longDate: "dddd d mmmm yyyy" }],
+	["en-CA", { lcid: 0x1009, decimal: ".", group: ",", shortDate: "yy-m-d", longDate: "dddd, mmmm d, yyyy" }],
+	["en-IE", { lcid: 0x1809, decimal: ".", group: ",", shortDate: "dd/mm/yy", longDate: "dddd d mmmm yyyy" }],
 	["en-NZ", { lcid: 0x1409, decimal: ".", group: ",", shortDate: "d/mm/yy", longDate: "dddd, d mmmm yyyy" }],
-	["en-ZA", { lcid: 0x1c09, decimal: ".", group: NBSP, shortDate: "yyyy/mm/dd", longDate: "dddd, dd mmmm yyyy" }],
-	["en-IN", { lcid: 0x4009, decimal: ".", group: ",", shortDate: "dd/mm/yy", longDate: "dddd, d mmmm, yyyy" }],
+	["en-ZA", { lcid: 0x1c09, decimal: ".", group: ",", shortDate: "yy-mm-dd", longDate: "dddd d mmmm yyyy" }],
+	["en-IN", { lcid: 0x4009, decimal: ".", group: ",", shortDate: "dd/mm/yy", longDate: "dddd d mmmm yyyy" }],
 	["de-DE", { lcid: 0x407, decimal: ",", group: ".", shortDate: "dd.mm.yy", longDate: "dddd, d. mmmm yyyy" }],
-	["de-AT", { lcid: 0xc07, decimal: ",", group: NBSP, shortDate: "dd.mm.yy", longDate: "dddd, d. mmmm yyyy" }],
-	["de-CH", { lcid: 0x807, decimal: ".", group: "'", shortDate: "dd.mm.yy", longDate: "dddd, d. mmmm yyyy" }],
-	["fr-FR", { lcid: 0x40c, decimal: ",", group: NNBSP, shortDate: "dd/mm/yy", longDate: "dddd d mmmm yyyy" }],
-	["fr-BE", { lcid: 0x80c, decimal: ",", group: ".", shortDate: "dd/mm/yy", longDate: "dddd d mmmm yyyy" }],
-	["fr-CA", { lcid: 0xc0c, decimal: ",", group: NBSP, shortDate: "yy-mm-dd", longDate: "dddd d mmmm yyyy" }],
-	["fr-CH", { lcid: 0x100c, decimal: ".", group: "'", shortDate: "dd.mm.yy", longDate: "dddd, d mmmm yyyy" }],
-	["it-IT", { lcid: 0x410, decimal: ",", group: ".", shortDate: "dd/mm/yy", longDate: "dddd d mmmm yyyy" }],
-	["es-ES", { lcid: 0xc0a, decimal: ",", group: ".", shortDate: "dd/mm/yy", longDate: "dddd, d \\de mmmm \\de yyyy" }],
-	["es-MX", { lcid: 0x80a, decimal: ".", group: ",", shortDate: "dd/mm/yy", longDate: "dddd, d \\de mmmm \\de yyyy" }],
-	["nl-NL", { lcid: 0x413, decimal: ",", group: ".", shortDate: "dd-mm-yy", longDate: "dddd d mmmm yyyy" }],
-	["nl-BE", { lcid: 0x813, decimal: ",", group: ".", shortDate: "dd/mm/yy", longDate: "dddd d mmmm yyyy" }],
-	["pt-PT", { lcid: 0x816, decimal: ",", group: NBSP, shortDate: "dd/mm/yy", longDate: "dddd, d \\de mmmm \\de yyyy" }],
-	["pt-BR", { lcid: 0x416, decimal: ",", group: ".", shortDate: "dd/mm/yy", longDate: "dddd, d \\de mmmm \\de yyyy" }],
-	["da-DK", { lcid: 0x406, decimal: ",", group: ".", shortDate: "dd-mm-yy", longDate: "dddd \\d\\e\\n d. mmmm yyyy" }],
+	["de-AT", { lcid: 0xc07, decimal: ",", group: ".", shortDate: "dd.mm.yyyy", longDate: "dddd, dd. mmmm yyyy" }],
+	["de-CH", { lcid: 0x807, decimal: ".", group: "'", shortDate: "d.mm.yy", longDate: "dddd, dd. mmmm yyyy" }],
+	["fr-FR", { lcid: 0x40c, decimal: ",", group: NBSP, shortDate: "dd/mm/yyyy", longDate: "dddd d mmmm yyyy" }],
+	["fr-BE", { lcid: 0x80c, decimal: ",", group: ".", shortDate: "d/mm/yy", longDate: "dddd d mmmm yyyy" }],
+	["fr-CA", { lcid: 0xc0c, decimal: ",", group: NBSP, shortDate: "yy-m-d", longDate: "dddd d mmmm yyyy" }],
+	["fr-CH", { lcid: 0x100c, decimal: ".", group: "'", shortDate: "d.mm.yy", longDate: "dddd, dd. mmmm yyyy" }],
+	["it-IT", { lcid: 0x410, decimal: ",", group: ".", shortDate: "dd/mm/yy", longDate: "dddd dd mmmm yyyy" }],
+	["es-ES", { lcid: 0xc0a, decimal: ",", group: ".", shortDate: "d/mm/yy", longDate: "dddd, d \\d\\e mmmm \\d\\e yyyy" }],
+	["es-MX", { lcid: 0x80a, decimal: ".", group: ",", shortDate: "d/mm/yy", longDate: "dddd d \\d\\e mmmm \\d\\e yyyy" }],
+	["nl-NL", { lcid: 0x413, decimal: ",", group: ".", shortDate: "d-mm-yy", longDate: "dddd d mmmm yyyy" }],
+	["nl-BE", { lcid: 0x813, decimal: ",", group: ".", shortDate: "d/mm/yy", longDate: "dddd d mmmm yyyy" }],
+	["pt-PT", { lcid: 0x816, decimal: ",", group: NBSP, shortDate: "dd-mm-yyyy", longDate: "dddd, d \\d\\e mmmm \\d\\e yyyy" }],
+	["pt-BR", { lcid: 0x416, decimal: ",", group: ".", shortDate: "dd/mm/yy", longDate: "dddd, d \\d\\e mmmm \\d\\e yyyy" }],
+	["da-DK", { lcid: 0x406, decimal: ",", group: ".", shortDate: "dd-mm-yy", longDate: "dddd d. mmmm yyyy" }],
 	["sv-SE", { lcid: 0x41d, decimal: ",", group: NBSP, shortDate: "yyyy-mm-dd", longDate: "dddd d mmmm yyyy" }],
-	["nb-NO", { lcid: 0x414, decimal: ",", group: NBSP, shortDate: "dd.mm.yy", longDate: "dddd d. mmmm yyyy" }],
-	["fi-FI", { lcid: 0x40b, decimal: ",", group: NBSP, shortDate: "d.m.yy", longDate: "dddd d. mmmm yyyy" }],
-	["pl-PL", { lcid: 0x415, decimal: ",", group: NBSP, shortDate: "dd.mm.yy", longDate: "dddd, d mmmm yyyy" }],
-	["cs-CZ", { lcid: 0x405, decimal: ",", group: NBSP, shortDate: "dd.mm.yy", longDate: "dddd d. mmmm yyyy" }],
-	["ru-RU", { lcid: 0x419, decimal: ",", group: NBSP, shortDate: "dd.mm.yy", longDate: "dddd, d mmmm yyyy" }],
-	["tr-TR", { lcid: 0x41f, decimal: ",", group: ".", shortDate: "dd.mm.yyyy", longDate: "d mmmm yyyy dddd" }],
+	["nb-NO", { lcid: 0x414, decimal: ",", group: NBSP, shortDate: "dd.mm.yy", longDate: "dddd dd. mmmm yyyy" }],
+	["fi-FI", { lcid: 0x40b, decimal: ",", group: NBSP, shortDate: "d.m.yyyy", longDate: "dddd d. mmmm yyyy" }],
+	["pl-PL", { lcid: 0x415, decimal: ",", group: NBSP, shortDate: "yy-m-d", longDate: "dddd dd mmmm yyyy" }],
+	["cs-CZ", { lcid: 0x405, decimal: ",", group: NBSP, shortDate: "d. m. yyyy", longDate: "dddd, dd. mmmm yyyy" }],
+	["ru-RU", { lcid: 0x419, decimal: ",", group: NBSP, shortDate: "d.m.yy", longDate: "dddd, dd mmmm, yyyy" }],
+	["tr-TR", { lcid: 0x41f, decimal: ",", group: ".", shortDate: "dd.mm.yy", longDate: "dddd d.mmmm.yyyy" }],
 	["hu-HU", { lcid: 0x40e, decimal: ",", group: NBSP, shortDate: "yyyy. mm. dd.", longDate: "yyyy. mmmm d., dddd" }],
-	["ja-JP", { lcid: 0x411, decimal: ".", group: ",", shortDate: "yy/mm/dd", longDate: "yyyy/mm/dd" }],
-	["zh-CN", { lcid: 0x804, decimal: ".", group: ",", shortDate: "yy-mm-dd", longDate: "yyyy/mm/dd" }]
+	["ja-JP", { lcid: 0x411, decimal: ".", group: ",", shortDate: "yy/m/d", longDate: 'yyyy"年"mm"月"dd"日（"dddd"）"' }],
+	["zh-CN", { lcid: 0x804, decimal: ".", group: ",", shortDate: 'yy"年"m"月"d"日"', longDate: 'yyyy"年"m"月"d"日\u3000"dddd' }]
 ])
 
 // A language alone (no country) takes its main country's facts.

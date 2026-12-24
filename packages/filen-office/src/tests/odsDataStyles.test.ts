@@ -4,7 +4,7 @@ import { formatStandard, formatValue, formatValue as formatWith } from "../core/
 import { OdfStyleSheet } from "../core/odf/styles"
 import { parseXml } from "../core/xml/index"
 import { dataStyleCode } from "../core/ods/styles/dataStyle"
-import { dataStyles, sameShown } from "../core/ods/write/dataStyle"
+import { dataStyles, readBack, sameShown } from "../core/ods/write/dataStyle"
 import { numFmtLocaleFor } from "../core/ods/styles/locale"
 import { DEFAULT_PALETTE } from "../core/sheet/style/palette"
 import { ODS_NS } from "./odsFixtures"
@@ -168,6 +168,132 @@ describe("ODF data styles as number formats", () => {
 		}
 	})
 
+	it("reads the text and fill character before the digits in LibreOffice's namespace (its ODF 1.2 extended files)", () => {
+		const locale = 'number:language="en" number:country="GB"'
+		const digits =
+			'<number:number number:decimal-places="0" loext:min-decimal-places="0" number:min-integer-digits="1" number:grouping="true"/><number:text> </number:text>'
+		const accounting = (name: string, symbol: string): string =>
+			`<number:number-style style:name="${name}P0" style:volatile="true" ${locale}><loext:text> ${symbol}</loext:text><loext:fill-character> </loext:fill-character>${digits}</number:number-style>` +
+			`<number:number-style style:name="${name}P1" style:volatile="true" ${locale}><loext:text>-${symbol}</loext:text><loext:fill-character> </loext:fill-character>${digits}</number:number-style>` +
+			`<number:number-style style:name="${name}P2" style:volatile="true" ${locale}><loext:text> ${symbol}</loext:text><loext:fill-character> </loext:fill-character><number:text>- </number:text></number:number-style>` +
+			`<number:text-style style:name="${name}" ${locale}><number:text> </number:text><number:text-content/><number:text> </number:text><style:map style:condition="value()&gt;0" style:apply-style-name="${name}P0"/><style:map style:condition="value()&lt;0" style:apply-style-name="${name}P1"/><style:map style:condition="value()=0" style:apply-style-name="${name}P2"/></number:text-style>`
+		const plain = code(accounting("N10121", ""), "N10121")
+		const pounds = code(accounting("N10122", "£"), "N10122")
+
+		expect(plain).toEqual({ code: "[$-809] * #,##0 ;[$-809]-* #,##0 ;[$-809] * - ;[$-809] @ ", held: [] })
+		expect(formatValue(1234, plain.code).text).toBe(" 1,234 ")
+		expect(formatValue(-1234, plain.code).text).toBe("-1,234 ")
+		expect(pounds.held).toEqual([])
+		expect(formatValue(1234, pounds.code).text).toBe(" £1,234 ")
+		expect(formatValue(-1234, pounds.code).text).toBe("-£1,234 ")
+		// A percentage's sign stays the percent.
+		expect(
+			code(
+				'<number:percentage-style style:name="P"><loext:text>%</loext:text><loext:fill-character> </loext:fill-character><number:number number:decimal-places="0" number:min-integer-digits="1"/></number:percentage-style>',
+				"P"
+			)
+		).toEqual({ code: "%* 0", held: [] })
+	})
+
+	it("reads the exponent's interval and sign in LibreOffice's namespace too", () => {
+		const scientific = (attributes: string): string =>
+			code(
+				`<number:number-style style:name="N"><number:scientific-number number:decimal-places="1" loext:min-decimal-places="1" number:min-integer-digits="1" number:min-exponent-digits="1" ${attributes}/></number:number-style>`,
+				"N"
+			).code
+
+		expect(scientific('loext:exponent-interval="3" loext:forced-exponent-sign="true"')).toBe("##0.0E+0")
+		expect(scientific('loext:exponent-interval="1" loext:forced-exponent-sign="false"')).toBe("0.0E-0")
+	})
+
+	it("reads the integer digits LibreOffice marks as blanks as ?", () => {
+		const body = (element: string): string => code(`<number:number-style style:name="N">${element}</number:number-style>`, "N").code
+		const number = (minimum: number, blank: number, more = ""): string =>
+			body(
+				`<number:number number:decimal-places="0" number:min-integer-digits="${minimum}" loext:max-blank-integer-digits="${blank}"${more}/>`
+			)
+		const grouped = ' number:grouping="true"'
+
+		expect(number(2, 2)).toBe("??")
+		expect(number(2, 1)).toBe("?0")
+		expect(number(2, 0)).toBe("00")
+		expect(number(2, 300_000_000)).toBe("??")
+		expect(number(3, 2, grouped)).toBe("#,??0")
+		expect(number(4, 3, grouped)).toBe("?,??0")
+		expect(
+			body(
+				'<number:number number:decimal-places="0" number:min-integer-digits="5" loext:max-blank-integer-digits="4"><number:embedded-text number:position="3">-</number:embedded-text></number:number>'
+			)
+		).toBe("??-??0")
+		expect(
+			body(
+				'<number:scientific-number number:decimal-places="2" number:min-integer-digits="2" loext:max-blank-integer-digits="1" number:min-exponent-digits="2"/>'
+			)
+		).toBe("?0.00E+00")
+		expect(
+			body(
+				'<number:fraction number:min-integer-digits="3" loext:max-blank-integer-digits="3" number:min-numerator-digits="1" number:min-denominator-digits="1"/>'
+			)
+		).toBe("??? ?/?")
+	})
+
+	it("shows a zero in Excel's accounting format, as LibreOffice writes it, as a dash", () => {
+		const text = (value: string): string => `<number:text loext:blank-width-char="-">${value}</number:text>`
+		const fill = "<number:fill-character> </number:fill-character>"
+		const digits =
+			'<number:number number:decimal-places="2" number:min-decimal-places="2" number:min-integer-digits="1" number:grouping="true"/>'
+		const read = code(
+			`<number:number-style style:name="NP0" style:volatile="true">${text(" ")}${fill}${digits}${text(" ")}</number:number-style>` +
+				`<number:number-style style:name="NP1" style:volatile="true">${text("-")}${fill}${digits}${text(" ")}</number:number-style>` +
+				`<number:number-style style:name="NP2" style:volatile="true">${text(" ")}${fill}<number:text>-</number:text><number:number number:decimal-places="0" number:min-decimal-places="0" number:min-integer-digits="2" loext:max-blank-integer-digits="2"/>${text(" ")}</number:number-style>` +
+				`<number:text-style style:name="N">${text(" ")}<number:text-content/>${text(" ")}<style:map style:condition="value()&gt;0" style:apply-style-name="NP0"/><style:map style:condition="value()&lt;0" style:apply-style-name="NP1"/><style:map style:condition="value()=0" style:apply-style-name="NP2"/></number:text-style>`,
+			"N"
+		)
+
+		expect(read).toEqual({ code: " * #,##0.00 ;-* #,##0.00 ; * -?? ; @ ", held: [] })
+		expect(formatValue(0, read.code).text).toMatch(/^ -\s{3}$/)
+	})
+
+	it("writes leading blanks as LibreOffice's attribute, and a section of blanks alone as optional digits", () => {
+		const written = (format: string): string => {
+			const result = dataStyles(format, "N")
+
+			if ("refused" in result) throw new Error(`${format}: ${result.refused}`)
+
+			return result.styles.map(style => style.markup).join("")
+		}
+
+		for (const format of ["?0", "??0.00", "#,??0", "?,??0", "??-??0", "?0.00E+00", "??? ?/?"]) {
+			const markup = written(format)
+
+			expect(markup).toContain("loext:max-blank-integer-digits=")
+			expect(code(markup, "N"), format).toEqual({ code: format, held: [] })
+
+			// Its own declaration: a file written into need not have LibreOffice's.
+			const result = dataStyles(format, "N")
+
+			if ("refused" in result) throw new Error(result.refused)
+
+			expect(readBack(result.styles, "N"), format).toBe(format)
+		}
+
+		// A reader without the attribute would show Excel's accounting zero as "-00".
+		const accounting = '_(* #,##0.00_);_(* \\(#,##0.00\\);_(* "-"??_);_(@_)'
+		const markup = written(accounting)
+
+		expect(markup).not.toContain("max-blank")
+		expect(sameShown(accounting, code(markup, "N").code)).toBe(true)
+
+		// And a fraction's zero whole part as "0 1/4", where optional digits show the same as its one blank.
+		for (const format of ["? ?/?", "#? ??/??"]) {
+			const fraction = written(format)
+
+			expect(fraction, format).toContain('number:min-integer-digits="0"')
+			expect(fraction, format).not.toContain("max-blank")
+			expect(sameShown(format, code(fraction, "N").code), format).toBe(true)
+		}
+	})
+
 	it("reads LibreOffice's Standard (min-integer-digits alone) as General", () => {
 		expect(
 			code('<number:number-style style:name="N0"><number:number number:min-integer-digits="1"/></number:number-style>', "N0").code
@@ -255,6 +381,90 @@ describe("ODF data styles as number formats", () => {
 		expect(code(`<number:date-style style:name="D" number:format-source="language">${parts}</number:date-style>`, "D").code).toBe(
 			"m/d/yy"
 		)
+	})
+
+	// What LibreOffice 25.8.4 shows for each listed locale: 1234567.5 grouped with two decimals, then its own short and
+	// long date (number:format-source="language") for 2003-02-01 and 2023-11-25.
+	const LIBRE_OFFICE_25_8: readonly (readonly [string, string, string, string, string, string])[] = [
+		["en-US", "1,234,567.50", "2/1/03", "11/25/23", "Saturday, February 1, 2003", "Saturday, November 25, 2023"],
+		["en-GB", "1,234,567.50", "01/02/03", "25/11/23", "Saturday 1 February 2003", "Saturday 25 November 2023"],
+		["en-AU", "1,234,567.50", "1/02/03", "25/11/23", "Saturday, 1 February 2003", "Saturday, 25 November 2023"],
+		["en-CA", "1,234,567.50", "03-2-1", "23-11-25", "Saturday, February 1, 2003", "Saturday, November 25, 2023"],
+		["en-IE", "1,234,567.50", "01/02/03", "25/11/23", "Saturday 1 February 2003", "Saturday 25 November 2023"],
+		["en-NZ", "1,234,567.50", "1/02/03", "25/11/23", "Saturday, 1 February 2003", "Saturday, 25 November 2023"],
+		["en-ZA", "1,234,567.50", "03-02-01", "23-11-25", "Saturday 1 February 2003", "Saturday 25 November 2023"],
+		["en-IN", "12,34,567.50", "01/02/03", "25/11/23", "Saturday 1 February 2003", "Saturday 25 November 2023"],
+		["de-DE", "1.234.567,50", "01.02.03", "25.11.23", "Samstag, 1. Februar 2003", "Samstag, 25. November 2023"],
+		["de-AT", "1.234.567,50", "01.02.2003", "25.11.2023", "Samstag, 01. Februar 2003", "Samstag, 25. November 2023"],
+		["de-CH", "1'234'567.50", "1.02.03", "25.11.23", "Samstag, 01. Februar 2003", "Samstag, 25. November 2023"],
+		["fr-FR", "1\u00a0234\u00a0567,50", "01/02/2003", "25/11/2023", "samedi 1 février 2003", "samedi 25 novembre 2023"],
+		["fr-BE", "1.234.567,50", "1/02/03", "25/11/23", "samedi 1 février 2003", "samedi 25 novembre 2023"],
+		["fr-CA", "1\u00a0234\u00a0567,50", "03-2-1", "23-11-25", "samedi 1 février 2003", "samedi 25 novembre 2023"],
+		["fr-CH", "1'234'567.50", "1.02.03", "25.11.23", "samedi, 01. février 2003", "samedi, 25. novembre 2023"],
+		["it-IT", "1.234.567,50", "01/02/03", "25/11/23", "sabato 01 febbraio 2003", "sabato 25 novembre 2023"],
+		["es-ES", "1.234.567,50", "1/02/03", "25/11/23", "sábado, 1 de febrero de 2003", "sábado, 25 de noviembre de 2023"],
+		["es-MX", "1,234,567.50", "1/02/03", "25/11/23", "sábado 1 de febrero de 2003", "sábado 25 de noviembre de 2023"],
+		["nl-NL", "1.234.567,50", "1-02-03", "25-11-23", "zaterdag 1 februari 2003", "zaterdag 25 november 2023"],
+		["nl-BE", "1.234.567,50", "1/02/03", "25/11/23", "zaterdag 1 februari 2003", "zaterdag 25 november 2023"],
+		["pt-PT", "1\u00a0234\u00a0567,50", "01-02-2003", "25-11-2023", "sábado, 1 de fevereiro de 2003", "sábado, 25 de novembro de 2023"],
+		["pt-BR", "1.234.567,50", "01/02/03", "25/11/23", "sábado, 1 de fevereiro de 2003", "sábado, 25 de novembro de 2023"],
+		["da-DK", "1.234.567,50", "01-02-03", "25-11-23", "lørdag 1. februar 2003", "lørdag 25. november 2023"],
+		["sv-SE", "1\u00a0234\u00a0567,50", "2003-02-01", "2023-11-25", "lördag 1 februari 2003", "lördag 25 november 2023"],
+		["nb-NO", "1\u00a0234\u00a0567,50", "01.02.03", "25.11.23", "lørdag 01. februar 2003", "lørdag 25. november 2023"],
+		["fi-FI", "1\u00a0234\u00a0567,50", "1.2.2003", "25.11.2023", "lauantai 1. helmikuuta 2003", "lauantai 25. marraskuuta 2023"],
+		["pl-PL", "1\u00a0234\u00a0567,50", "03-2-1", "23-11-25", "sobota 01 lutego 2003", "sobota 25 listopada 2023"],
+		["cs-CZ", "1\u00a0234\u00a0567,50", "1. 2. 2003", "25. 11. 2023", "sobota, 01. února 2003", "sobota, 25. listopadu 2023"],
+		["ru-RU", "1\u00a0234\u00a0567,50", "1.2.03", "25.11.23", "суббота, 01 февраля, 2003", "суббота, 25 ноября, 2023"],
+		["tr-TR", "1.234.567,50", "01.02.03", "25.11.23", "Cumartesi 1.Şubat.2003", "Cumartesi 25.Kasım.2023"],
+		["hu-HU", "1\u00a0234\u00a0567,50", "2003. 02. 01.", "2023. 11. 25.", "2003. február 1., szombat", "2023. november 25., szombat"],
+		["ja-JP", "1,234,567.50", "03/2/1", "23/11/25", "2003年02月01日（土曜日）", "2023年11月25日（土曜日）"],
+		["zh-CN", "1,234,567.50", "03年2月1日", "23年11月25日", "2003年2月1日\u3000星期六", "2023年11月25日\u3000星期六"]
+	]
+
+	const languageStyle = (tag: string, kind: string, attributes: string, body: string): string => {
+		const [language, country] = tag.split("-")
+
+		return code(
+			`<number:${kind} style:name="L" number:language="${language ?? ""}" number:country="${country ?? ""}"${attributes}>${body}</number:${kind}>`,
+			"L"
+		).code
+	}
+
+	const localDate = (tag: string, long: boolean): string =>
+		languageStyle(
+			tag,
+			"date-style",
+			' number:automatic-order="true" number:format-source="language"',
+			long
+				? '<number:day-of-week number:style="long"/><number:text>, </number:text><number:day/><number:text>. </number:text><number:month number:style="long" number:textual="true"/><number:text> </number:text><number:year number:style="long"/>'
+				: "<number:day/><number:text>.</number:text><number:month/><number:text>.</number:text><number:year/>"
+		)
+
+	it("shows each locale's separators and own dates as LibreOffice does", () => {
+		const options = { localeFor: numFmtLocaleFor, lcidSeparators: true }
+
+		for (const [tag, number, shortEarly, shortLate, longEarly, longLate] of LIBRE_OFFICE_25_8) {
+			const grouped = languageStyle(
+				tag,
+				"number-style",
+				"",
+				'<number:number number:decimal-places="2" number:min-integer-digits="1" number:grouping="true"/>'
+			)
+			const short = localDate(tag, false)
+			const long = localDate(tag, true)
+
+			// India's groups of two are more than a separator: shown in threes.
+			expect(formatValue(1234567.5, grouped, options).text, tag).toBe(tag === "en-IN" ? "1,234,567.50" : number)
+			expect(
+				[37653, 45255].flatMap(day => [formatValue(day, short, options).text, formatValue(day, long, options).text]),
+				tag
+			).toEqual([shortEarly, longEarly, shortLate, longLate])
+			// A bare "e" is a year.
+			expect(long.replace(/\[[^\]]*\]|"[^"]*"|\\./g, ""), tag).not.toMatch(/e/i)
+		}
+
+		// An unlisted country takes its language's main one.
+		expect(formatValue(37653, localDate("es-AR", true), options).text).toBe("sábado, 1 de febrero de 2003")
 	})
 
 	it("joins conditional maps into sections: >=0, >0 <0, and a text style's four", () => {

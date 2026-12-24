@@ -35,18 +35,32 @@ interface Section {
 	readonly body: string
 }
 
+// The required digits of an integer part's placeholders ("#??0": three), the leading "?" among them marked as
+// LibreOffice does. Its namespace is declared here: a file written into need not declare it.
+function integerAttributes(integer: string): string {
+	const digits = integer.replace(/^[#?]*#/, "")
+	const blanks = digits.search(/[^?]|$/)
+
+	return (
+		`number:min-integer-digits="${digits.length}"` +
+		(blanks > 0 ? ` xmlns:loext="${OdfNs.loext}" loext:max-blank-integer-digits="${blanks}"` : "")
+	)
+}
+
 // The digit placeholders of a number section, written as number:number (§16.29.3), its embedded texts inside.
 function numberElement(section: NumFmtSection, embedded: string): string {
 	const fraction = section.patterns.fraction
 	const integer = section.patterns.integer
 	const decimals = fraction.length
 	const minimumDecimals = fraction.replace(/[#?]+$/, "").length
-	const integers = integer.replace(/^[#?,]+/, "").replaceAll(",", "").length
+	// Blanks alone (the "??" of an accounting format's zero) stay optional digits: a reader without LibreOffice's
+	// attribute would show them as zeros. Those before decimals ("??.00") need it: optional digits lose their width.
+	const optional = fraction === "" && /^[#?]*$/.test(integer)
 	const factor = section.thousands > 0 ? 1000 ** section.thousands : 1
 	const attributes = [
 		`number:decimal-places="${decimals}"`,
 		minimumDecimals !== decimals ? `number:min-decimal-places="${minimumDecimals}"` : "",
-		`number:min-integer-digits="${integers}"`,
+		optional ? 'number:min-integer-digits="0"' : integerAttributes(integer),
 		section.grouping ? 'number:grouping="true"' : "",
 		factor !== 1 ? `number:display-factor="${factor}"` : ""
 	]
@@ -103,8 +117,10 @@ function sectionMarkup(section: NumFmtSection, palette: readonly number[]): Sect
 				flush()
 
 				const whole = section.patterns.integer
+				// One blank alone shows as an optional digit does, so it needs no LibreOffice attribute; more are wider.
+				const optional = /^#*\?$/.test(whole)
 				const attributes = [
-					whole === "" ? "" : `number:min-integer-digits="${whole.replace(/^[#?]+/, "").length}"`,
+					whole === "" ? "" : optional ? 'number:min-integer-digits="0"' : integerAttributes(whole),
 					`number:min-numerator-digits="${Math.max(1, section.patterns.numerator.length)}"`,
 					fraction.fixed > 0
 						? `number:denominator-value="${fraction.fixed}"`
@@ -157,13 +173,13 @@ function sectionMarkup(section: NumFmtSection, palette: readonly number[]): Sect
 
 				const decimals = section.patterns.fraction.length
 				const integer = section.patterns.integer
-				const integers = Math.max(1, integer.replaceAll("#", "").length)
+				const required = integer.replaceAll("#", "") || "0"
 				// Engineering notation: the exponent a multiple of the integer digits (§19.355 number:exponent-interval).
-				const interval = integer.length > 1 && integers === 1 ? ` number:exponent-interval="${integer.length}"` : ""
+				const interval = integer.length > 1 && required.length === 1 ? ` number:exponent-interval="${integer.length}"` : ""
 				const sign = token.text.endsWith("-") ? ' number:forced-exponent-sign="false"' : ""
 
 				parts.push(
-					`<number:scientific-number number:decimal-places="${decimals}" number:min-integer-digits="${integers}" number:min-exponent-digits="${section.patterns.exponent.length}"${interval}${sign}/>`
+					`<number:scientific-number number:decimal-places="${decimals}" ${integerAttributes(required)} number:min-exponent-digits="${section.patterns.exponent.length}"${interval}${sign}/>`
 				)
 				digitsWritten = true
 				break
@@ -380,8 +396,8 @@ export function dataStyles(code: string, name: string, palette: readonly number[
 // Values a code is tried with: what it shows for each must not change by writing it.
 const PROBES: readonly (number | string)[] = [-1234.5678, -1, -0.25, 0, 0.25, 1, 7, 1234.5678, 45000.75, 0.000123, 1e10, "text"]
 
-// Text as compared: runs of white space as one and none at the ends. A "?" placeholder and "_x" padding are blanks
-// a data style has no element for (LibreOffice 7.5 writes Excel's accounting formats without them too).
+// Text as compared: runs of white space as one and none at the ends. "_x" padding, the "?" of decimals
+// and a section's "?" alone are blanks the data styles written here do not say.
 export function shownKey(text: string): string {
 	return text.replace(/\s+/g, " ").trim()
 }
