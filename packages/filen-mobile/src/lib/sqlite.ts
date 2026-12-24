@@ -1,4 +1,4 @@
-import { open, type DB } from "@op-engineering/op-sqlite"
+import { open, type DB, type SQLiteError } from "@op-engineering/op-sqlite"
 import { Semaphore, run, runOrThrow } from "@filen/shared"
 import { serialize, deserialize } from "@/lib/serializer"
 import { normalizeFilePathForSdk } from "@/lib/paths"
@@ -21,6 +21,8 @@ const uriToPath = (uri: string): string => {
 }
 
 export const initQueries = (tmpDir: string): string[] => [
+	// No statement here may write to a file that holds rows, or the app cannot start on a full disk. That rules out
+	// auto_vacuum, which commits even when the mode is unchanged: compactEmptyKv sets it.
 	"PRAGMA page_size = 8192",
 	"PRAGMA journal_mode = WAL",
 	// "PRAGMA locking_mode = EXCLUSIVE",
@@ -43,7 +45,7 @@ export const initQueries = (tmpDir: string): string[] => [
 	// Memory-mapped reads cover the boot restore's full-table range scans (file-backed
 	// clean pages — evictable, not dirty RSS). INVARIANT: safe only while THIS app is
 	// the sole process opening sqlite.db — an mmap'd file truncated by ANOTHER process
-	// (our incremental_vacuum / post-wipe vacuum truncate the main file) can SIGBUS its
+	// (our post-wipe vacuum truncates the main file) can SIGBUS its
 	// readers; same-process/same-connection truncation is handled by SQLite itself. The
 	// FP extension consumes auth.json + its own rusqlite DB, never this file. Revisit
 	// before ever pointing a second process at the kv.
@@ -56,8 +58,8 @@ export const initQueries = (tmpDir: string): string[] => [
 	// FILE, not MEMORY. temp_store=MEMORY puts transient indices (ORDER BY / GROUP BY /
 	// DISTINCT without a covering index), materialized subqueries, AND the transient
 	// database built by a full VACUUM entirely on the heap — a full VACUUM briefly
-	// holds a second copy of the whole database in RAM, i.e. an OOM-on-logout.
-	// (incremental_vacuum is unaffected either way: in-file page moves only.)
+	// holds a second copy of the whole database in RAM. (compactEmptyKv only ever vacuums
+	// an empty kv, a few pages.)
 	// Requires a writable temp dir: the iOS sandbox exports TMPDIR; Android does not,
 	// and bare bundled builds fall through to /tmp (doesn't exist) → SQLITE_CANTOPEN on
 	// first spill. Hence the directory pragma below (deprecated but functional and
@@ -68,18 +70,25 @@ export const initQueries = (tmpDir: string): string[] => [
 
 	"PRAGMA wal_autocheckpoint = 500",
 	"PRAGMA journal_size_limit = 16777216",
-	"PRAGMA auto_vacuum = INCREMENTAL",
 	"PRAGMA trusted_schema = OFF",
 	// FAST zeroes freed pages whenever it costs no extra I/O — near-free insurance that
-	// ordinary deletes of decrypted metadata don't linger in free pages. The logout wipe
-	// additionally runs a full vacuum + WAL truncate (reclaimAfterWipe).
+	// ordinary deletes of decrypted metadata don't linger in free pages. It skips the pages
+	// a whole-table delete frees, so the logout wipe rewrites the file (compactEmptyKv).
 	"PRAGMA secure_delete = FAST",
 	"PRAGMA cell_size_check = OFF",
 	"PRAGMA max_page_count = 2147483646",
 	"PRAGMA encoding = 'UTF-8'",
-	"CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL) WITHOUT ROWID",
-	"PRAGMA optimize = 0x10002"
+	"CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL) WITHOUT ROWID"
 ]
+
+// SQLITE_CORRUPT and SQLITE_NOTADB: the file itself is damaged, so every later open fails the same way.
+const DAMAGED_FILE_CODES: readonly (number | undefined)[] = [11, 26]
+
+// Rows of the re-fetchable query cache, of every persister version (see queries/client.ts).
+const QUERY_CACHE_KEY_PREFIX = "reactQuery_v"
+
+// Rows per salvage read.
+const SALVAGE_PAGE_SIZE = 32
 
 /** Keys per batched IN read — well under the 999-variable floor SQLite guarantees. */
 const KV_GET_MANY_CHUNK_SIZE = 256
@@ -101,15 +110,15 @@ class Sqlite {
 	// land mid-write and a held SQLite lock at suspension is a kill (0xdead10cc; observed in
 	// production crash logs as pwrite→walWriteOneFrame at kill time). wal_autocheckpoint (set in
 	// INIT_QUERIES) keeps the WAL bounded during normal writes, `PRAGMA optimize` runs at open,
-	// and the logout wipe still performs the full vacuum + WAL truncate (reclaimAfterWipe).
+	// and the logout wipe performs a full vacuum + WAL truncate (compactEmptyKv).
 	// Accepted trade: with no periodic incremental_vacuum, freed pages are recycled internally
 	// but only returned to the OS at logout — the DB file parks at its high-water mark.
 
 	public async openDb(): Promise<DB> {
 		let attempt = 0
 
-		// Bounded retry with backoff. A persistent init() failure (corrupt DB file,
-		// filesystem permission error, out-of-disk during PRAGMA) must not busy-loop
+		// Bounded retry with backoff. A persistent init() failure (filesystem
+		// permission error, out-of-disk during PRAGMA) must not busy-loop
 		// re-entering init() — it surfaces as a rejection after exhausting attempts.
 		while (!this.initDone) {
 			const result = await run(() => this.init())
@@ -143,21 +152,150 @@ class Sqlite {
 					return
 				}
 
-				if (!this.db) {
-					ensureDirectory(SQLITE_DB_FILE_DIRECTORY)
+				let db: DB
+				const opened = await run<DB, SQLiteError>(() => this.openAndPrepare())
 
-					// Changing the on-disk database file format requires bumping SQLITE_VERSION in storageRoots.ts.
-					this.db = open({
-						name: SQLITE_DB_FILE_NAME,
-						location: normalizeFilePathForSdk(SQLITE_DB_FILE_DIRECTORY.uri)
-					})
+				if (opened.success) {
+					db = opened.data
+				} else if (this.db && DAMAGED_FILE_CODES.includes(opened.error.code)) {
+					db = await this.replaceDamagedFile(this.db, opened.error, await this.salvageRows(this.db))
+				} else {
+					throw opened.error
 				}
 
-				await this.db.execute(initQueries(FileSystem.Paths.cache.uri).join("; "))
+				// Reads data pages the statements above never touch. A damaged one costs the statistics, not the file.
+				try {
+					await db.execute("PRAGMA optimize = 0x10002")
+				} catch (err) {
+					logger.warn("sqlite", "PRAGMA optimize failed", { error: err })
+				}
 
 				this.initDone = true
 			})
 		)
+	}
+
+	private async openAndPrepare(): Promise<DB> {
+		if (!this.db) {
+			ensureDirectory(SQLITE_DB_FILE_DIRECTORY)
+
+			// Changing the on-disk database file format requires bumping SQLITE_VERSION in storageRoots.ts.
+			this.db = open({
+				name: SQLITE_DB_FILE_NAME,
+				location: normalizeFilePathForSdk(SQLITE_DB_FILE_DIRECTORY.uri)
+			})
+		}
+
+		const db = this.db
+
+		await db.execute(initQueries(FileSystem.Paths.cache.uri).join("; "))
+
+		// Also proves the table readable, which CREATE TABLE IF NOT EXISTS does not.
+		const isEmpty = (await db.executeRaw("SELECT 1 FROM kv LIMIT 1", [])).rawRows.length === 0
+
+		// Gives a new file its auto_vacuum mode. The wipe that emptied an older one may have been cut off before its vacuum
+		// or checkpoint, or come from a version that reclaimed nothing: the previous session's rows are then still in the
+		// file. Costs a few pages.
+		if (isEmpty) {
+			await this.compactEmptyKv(db)
+		}
+
+		return db
+	}
+
+	// Every later open would fail on the same file. Replaces it once; a failure of the new file rejects.
+	// Reports to console.error, which reaches the logger as well: logout purges the logger before its wipe gets here.
+	private async replaceDamagedFile(damaged: DB, cause: SQLiteError, salvaged: Map<string, string>): Promise<DB> {
+		console.error("sqlite database file is damaged, replacing it", {
+			code: cause.code,
+			err: String(cause),
+			salvagedRows: salvaged.size
+		})
+
+		this.db = null
+
+		try {
+			damaged.delete()
+		} catch (err) {
+			// The handle is closed either way. The file is already gone, or opening it again fails as before.
+			console.error("sqlite deleting the damaged database file failed", { err: String(err) })
+		}
+
+		const db = await this.openAndPrepare()
+
+		if (salvaged.size > 0) {
+			try {
+				await db.executeBatch(Array.from(salvaged, row => ["INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)", row]))
+			} catch (err) {
+				console.error("sqlite restoring rows of the damaged database failed", { err: String(err) })
+			}
+		}
+
+		return db
+	}
+
+	// What a damaged file still yields outside the query cache: unsent notes and messages, offline marks, the
+	// camera-upload ledger. A walk ends at the first unreadable page, so each key range is then walked from its other end.
+	private async salvageRows(db: DB): Promise<Map<string, string>> {
+		const rows = new Map<string, string>()
+		const ranges: [string, string][] = [
+			["", QUERY_CACHE_KEY_PREFIX],
+			[prefixUpperBound(QUERY_CACHE_KEY_PREFIX), "\uffff"]
+		]
+
+		for (const [lower, upper] of ranges) {
+			for (const order of ["ASC", "DESC"] as const) {
+				if (await this.salvageRange(db, rows, lower, upper, order)) {
+					break
+				}
+			}
+		}
+
+		return rows
+	}
+
+	// Whether the walk reached the end of the range or a row that is already salvaged.
+	private async salvageRange(db: DB, rows: Map<string, string>, lower: string, upper: string, order: "ASC" | "DESC"): Promise<boolean> {
+		let after = lower
+		let before = upper
+		let limit = SALVAGE_PAGE_SIZE
+
+		for (;;) {
+			const read = await run(() =>
+				db.executeRaw(`SELECT key, value FROM kv WHERE key > ? AND key < ? ORDER BY key ${order} LIMIT ?`, [after, before, limit])
+			)
+
+			if (!read.success) {
+				if (limit === 1) {
+					return false
+				}
+
+				// A read that touches the damaged page yields none of its rows: take those before it one at a time.
+				limit = 1
+
+				continue
+			}
+
+			const page = read.data.rawRows
+			const lastKey = page[page.length - 1]?.[0]
+
+			// A key seen before means the damaged tree loops.
+			if (typeof lastKey !== "string" || rows.has(lastKey)) {
+				return true
+			}
+
+			for (const [key, value] of page) {
+				if (typeof key === "string" && typeof value === "string") {
+					rows.set(key, value)
+				}
+			}
+
+			if (order === "ASC") {
+				after = lastKey
+			} else {
+				before = lastKey
+			}
+		}
 	}
 
 	/**
@@ -185,19 +323,18 @@ class Sqlite {
 		}
 	}
 
-	// Reclaim disk + scrub residue after a kv wipe (logout): the DELETE moves every page
-	// of decrypted metadata to the freelist, where the bytes otherwise LINGER on disk
-	// until the slow background drip (incremental_vacuum(64) per app-backgrounding)
-	// happens to reach them — and up to journal_size_limit of pre-wipe frames stay
-	// readable in the WAL. An unbounded incremental_vacuum returns every free page to
-	// the OS; wal_checkpoint(TRUNCATE) resets the WAL to zero bytes. Failures are
-	// logged, never thrown — the wipe itself already succeeded.
-	private async reclaimAfterWipe(db: DB): Promise<void> {
-		try {
-			await db.execute("PRAGMA incremental_vacuum")
-			await db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-		} catch (err) {
-			logger.warn("sqlite", "Post-wipe reclaim failed — freed pages may persist on disk", { error: err })
+	// Rewrites the file without its free pages. A whole-table delete leaves every page of decrypted metadata readable
+	// on the freelist, and up to journal_size_limit of older frames in the WAL. VACUUM rather than incremental_vacuum,
+	// which does nothing in a file created with auto_vacuum off; the VACUUM also applies the mode set before it.
+	// Only for an empty kv: a VACUUM copies every remaining row. Failures never throw, and go to console.error because
+	// logout purges the logger before its wipe.
+	private async compactEmptyKv(db: DB): Promise<void> {
+		for (const query of ["PRAGMA auto_vacuum = INCREMENTAL; VACUUM", "PRAGMA wal_checkpoint(TRUNCATE)"]) {
+			try {
+				await db.execute(query)
+			} catch (err) {
+				console.error("sqlite compaction failed", { query, err: String(err) })
+			}
 		}
 	}
 
@@ -208,9 +345,27 @@ class Sqlite {
 
 		const db = await this.openDb()
 
-		await db.execute("DELETE FROM kv")
+		const deleted = await run<unknown, SQLiteError>(() => db.execute("DELETE FROM kv"))
 
-		await this.reclaimAfterWipe(db)
+		if (deleted.success) {
+			await this.compactEmptyKv(db)
+
+			return
+		}
+
+		// The delete visits every page, so one that init never read fails it. The rows must go all the same.
+		if (!DAMAGED_FILE_CODES.includes(deleted.error.code)) {
+			throw deleted.error
+		}
+
+		await this.initMutex.withPermit(async () => {
+			// Stays unset when the new file fails, so the next openDb starts over.
+			this.initDone = false
+
+			await this.replaceDamagedFile(db, deleted.error, new Map())
+
+			this.initDone = true
+		})
 	}
 
 	public kvAsync = {

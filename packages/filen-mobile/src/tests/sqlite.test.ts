@@ -142,7 +142,7 @@ describe("Sqlite", () => {
 				location: expect.any(String)
 			})
 
-			const execArg = mockDb.execute.mock.calls[0]![0] as string
+			const execArg = mockDb.execute.mock.calls.map(call => call[0] as string).join("; ")
 
 			expect(execArg).toContain("PRAGMA journal_mode = WAL")
 			expect(execArg).toContain("CREATE TABLE IF NOT EXISTS kv")
@@ -421,6 +421,131 @@ describe("Sqlite", () => {
 			} finally {
 				vi.useRealTimers()
 			}
+		})
+	})
+
+	describe("damaged database recovery", () => {
+		const sqliteError = (message: string, code: number) => Object.assign(new Error(`statement execution error: ${message}`), { code })
+
+		const failExecute = (isTarget: (query: string) => boolean, error: Error, times: number = Number.POSITIVE_INFINITY) => {
+			let failures = 0
+
+			mockDb.execute.mockImplementation(async (query: string, params?: unknown[]) => {
+				if (isTarget(query) && failures < times) {
+					failures++
+
+					throw error
+				}
+
+				return await executeImpl(query, params)
+			})
+		}
+
+		it.each([
+			["SQLITE_CORRUPT", 11],
+			["SQLITE_NOTADB", 26]
+		])("replaces the file once when the init statements fail with %s", async (_name, code) => {
+			failExecute(query => query.includes("CREATE TABLE"), sqliteError("damaged", code), 1)
+
+			const sqlite = await createSqlite()
+
+			await sqlite.init()
+
+			expect(mockDb.delete).toHaveBeenCalledTimes(1)
+			expect(open).toHaveBeenCalledTimes(2)
+
+			await sqlite.kvAsync.set("after", "reset")
+
+			expect(await sqlite.kvAsync.get("after")).toBe("reset")
+		})
+
+		it("rejects after one replacement when the new file fails too, and a later init starts over", async () => {
+			failExecute(query => query.includes("CREATE TABLE"), sqliteError("damaged", 11), 2)
+
+			const sqlite = await createSqlite()
+
+			await expect(sqlite.init()).rejects.toMatchObject({ code: 11 })
+
+			expect(mockDb.delete).toHaveBeenCalledTimes(1)
+			expect(open).toHaveBeenCalledTimes(2)
+
+			await expect(sqlite.init()).resolves.toBeUndefined()
+		})
+
+		it("reopens when the damaged file is already gone", async () => {
+			failExecute(query => query.includes("CREATE TABLE"), sqliteError("damaged", 11), 1)
+			mockDb.delete.mockImplementationOnce(() => {
+				throw new Error("op-sqlite: db file not found")
+			})
+
+			const sqlite = await createSqlite()
+
+			await expect(sqlite.init()).resolves.toBeUndefined()
+
+			expect(open).toHaveBeenCalledTimes(2)
+		})
+
+		it("reports a wipe's replacement and its failed delete without the logger, which logout has purged", async () => {
+			const consoleError = vi.spyOn(console, "error").mockImplementation(() => {})
+			const sqlite = await createSqlite()
+
+			await sqlite.init()
+			failExecute(query => query === "DELETE FROM kv", sqliteError("damaged", 11), 1)
+			mockDb.delete.mockImplementationOnce(() => {
+				throw new Error("op-sqlite: db file not found")
+			})
+
+			await sqlite.clearAsync()
+
+			const reported = consoleError.mock.calls.map(call => JSON.stringify(call)).join("\n")
+
+			consoleError.mockRestore()
+
+			expect(reported).toContain("statement execution error: damaged")
+			expect(reported).toContain("op-sqlite: db file not found")
+		})
+
+		it("opens the file again after a wipe could not reopen it", async () => {
+			const sqlite = await createSqlite()
+
+			await sqlite.init()
+			failExecute(query => query === "DELETE FROM kv", sqliteError("damaged", 11), 1)
+			open.mockImplementationOnce(() => {
+				throw new Error("cannot open")
+			})
+
+			await expect(sqlite.clearAsync()).rejects.toThrow("cannot open")
+
+			await sqlite.kvAsync.set("after", "wipe")
+
+			expect(await sqlite.kvAsync.get("after")).toBe("wipe")
+		})
+
+		it.each([
+			["SQLITE_BUSY", 5],
+			["SQLITE_IOERR", 10],
+			["SQLITE_FULL", 13]
+		])("keeps the file and rejects on %s", async (_name, code) => {
+			failExecute(query => query.includes("CREATE TABLE"), sqliteError("database disk image is malformed", code))
+
+			const sqlite = await createSqlite()
+
+			await expect(sqlite.init()).rejects.toMatchObject({ code })
+
+			expect(mockDb.delete).not.toHaveBeenCalled()
+			expect(open).toHaveBeenCalledTimes(1)
+		})
+
+		it("opens and keeps the rows when only the optimize pass hits a damaged page", async () => {
+			store.set("inflightChatMessages", "{}")
+			failExecute(query => query.includes("PRAGMA optimize"), sqliteError("damaged", 11))
+
+			const sqlite = await createSqlite()
+
+			await expect(sqlite.init()).resolves.toBeUndefined()
+
+			expect(mockDb.delete).not.toHaveBeenCalled()
+			expect(store.has("inflightChatMessages")).toBe(true)
 		})
 	})
 

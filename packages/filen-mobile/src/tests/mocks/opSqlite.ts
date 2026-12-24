@@ -24,7 +24,8 @@ export const mockDb = {
 	executeRawSync: vi.fn().mockReturnValue({ rawRows: [], columnNames: [], rowsAffected: 0 }),
 	executeBatch: vi.fn().mockResolvedValue({ rowsAffected: 0 }),
 	prepareStatement: vi.fn(() => createMockPreparedStatement()),
-	close: vi.fn()
+	close: vi.fn(),
+	delete: vi.fn()
 }
 
 export const open = vi.fn(() => mockDb)
