@@ -1234,6 +1234,12 @@ export function markListingsStale(): void {
 	void queryClient.invalidateQueries({ queryKey: DRIVE_LISTING_KEY_PREFIX, refetchType: "none" })
 }
 
+// The own row behind a Shared by me root no listing holds it for, kept briefly by whoever looked it up. Every
+// change to the uuid drops it (driveListingQueryUpdateGlobal).
+export function ownRowQueryKey(uuid: string) {
+	return ["drive", "ownRow", uuid] as const
+}
+
 // Fan-out patch across EVERY currently-instantiated listing, any variant, any uuid — a
 // `["drive","listing"]` queryKey filter only compares the indices IT specifies (verified against
 // the installed @tanstack/query-core's partialMatchKey: it walks Object.keys of the FILTER key, so
@@ -1245,6 +1251,13 @@ export function markListingsStale(): void {
 // whose first read is under way gets the change through that read's replay. `where` limits it to the
 // listings it picks.
 export function driveListingQueryUpdateGlobal(change: ListingRowChange, where?: (params: DriveListingParams) => boolean): void {
+	const ownRow = cachedQuery(ownRowQueryKey(change.uuid))
+
+	// No patch rewrites it: the next use looks the row up again.
+	if (ownRow !== undefined) {
+		queryClient.getQueryCache().remove(ownRow)
+	}
+
 	submitPatch({ params: undefined, where, change })
 }
 

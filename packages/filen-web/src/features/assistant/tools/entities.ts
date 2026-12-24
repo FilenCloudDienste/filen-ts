@@ -2,6 +2,7 @@ import { contactDisplayName, driveItemName, shareRoleKind, type BlockedUsers, ty
 import type { Chat, Note } from "@filen/sdk-rs"
 import type { AssistantSignal, AssistantToolProgress } from "@filen/shared/assistant"
 import { i18n } from "@/lib/i18n"
+import { getActiveDocument, type ActiveDocument } from "@/lib/activeDocument"
 import { queryNow } from "@/queries/queryNow"
 import { accountQueryGet } from "@/queries/account"
 import { contactsQueryRead } from "@/features/contacts/queries/contacts"
@@ -122,6 +123,13 @@ export function freshDriveItem(item: DriveItem): DriveItem {
 	return findOwnedListingItem(item.data.uuid)?.item ?? findCachedListingItem(item.data.uuid) ?? item
 }
 
+// The open document, when `item` is it: its viewer's engine reads it, with nothing downloaded or parsed again.
+export function openDocumentOf(item: DriveItem): ActiveDocument | null {
+	const open = getActiveDocument()
+
+	return open !== null && !("note" in open.item) && open.item.data.uuid === item.data.uuid ? open : null
+}
+
 export function freshNote(note: Note): Note {
 	return notesQueryFind(note.uuid) ?? note
 }
@@ -153,9 +161,11 @@ export function freshEntity(entity: AssistantEntity): AssistantEntity {
 }
 
 // The path a drive handle was found at, while it still describes `live` (its fresh row): a move or a rename
-// since then, of the item or of a directory above it, leaves it naming where the item used to be.
+// since then, of the item or of a directory above it, leaves it naming where the item used to be. A shared root's row
+// names itself as its parent, so no move shows on it.
 export function livePath(entity: { item: DriveItem; path?: string }, live: DriveItem): string | undefined {
 	return entity.path !== undefined &&
+		live.data.parent !== live.data.uuid &&
 		live.data.parent === entity.item.data.parent &&
 		driveItemName(live) === driveItemName(entity.item) &&
 		ancestorsStillAt(entity.path, live.data.parent)

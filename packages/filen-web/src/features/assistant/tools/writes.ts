@@ -10,6 +10,7 @@ import { createDirectory, renameItem, restoreItems, setFavoritedItems, trashItem
 import { driveActivity, DRIVE_RESTORE, DRIVE_TRASH, favoriteKeys } from "@/features/drive/lib/activity"
 import { moveActivity } from "@/features/drive/lib/dnd"
 import { isRootDotFilenItem } from "@/features/drive/lib/dotFilenGuard"
+import { resolveMoveConflicts } from "@/features/drive/lib/moveConflicts"
 import { startCopyWithCard } from "@/features/transfers/lib/copyToast"
 import {
 	notesActivity,
@@ -478,6 +479,8 @@ export const renameItemTool: ToolAdapter = async (input, scope) => {
 	return { value: { renamed: { handle: showDrive(scope, outcome.item), from: driveName(item), name: driveName(outcome.item) } } }
 }
 
+// As every move in the app: names the destination already holds are asked about first (a file moved onto another would
+// become its new version), and what the user skips stays where it is.
 export const moveItemsTool: ToolAdapter = async (input, scope) => {
 	const items = await driveItemsOf(scope, handleList(input, "handles"))
 	const destination = await destinationOf(scope, requiredString(input, "destination"))
@@ -490,10 +493,33 @@ export const moveItemsTool: ToolAdapter = async (input, scope) => {
 	throwIfStopped(scope)
 
 	const path = await destinationPath(destination.entity)
-	const outcome = await runBulkActivity(moveActivity(items, { uuid: destination.uuid, name: destination.name }))
-	const { done, failed } = bulkResult(outcome, driveName)
+	const resolved = await resolveMoveConflicts(items, destination.uuid)
 
-	return { value: { moved: done, to: path ?? destination.name, ...(failed === undefined ? {} : { failed }) } }
+	throwIfStopped(scope)
+
+	if (resolved.items.length === 0) {
+		throw new AssistantToolError(
+			`Nothing was moved: "${path ?? destination.name}" already holds these names, and the user skipped them`
+		)
+	}
+
+	const outcome = await runBulkActivity(
+		moveActivity(resolved.items, { uuid: destination.uuid, name: destination.name }, resolved.renames)
+	)
+	const { failed } = bulkResult(outcome, driveName)
+	const moving = new Set(resolved.items.map(item => item.data.uuid))
+	const skipped = items
+		.filter(item => !moving.has(item.data.uuid))
+		.map(item => ({ name: driveName(item), reason: "The destination already holds that name, and the user skipped it" }))
+
+	return {
+		value: {
+			moved: outcome.succeeded.map(item => resolved.renames.get(item.data.uuid) ?? driveName(item)),
+			to: path ?? destination.name,
+			...(skipped.length === 0 ? {} : { skipped }),
+			...(failed === undefined ? {} : { failed })
+		}
+	}
 }
 
 // A copy runs as a transfer with its own progress card, as the menu's Copy to starts one: the call reports it

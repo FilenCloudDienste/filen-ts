@@ -22,10 +22,12 @@ import {
 	unknownSizesNote,
 	type AssistantSignal
 } from "@filen/shared/assistant"
+import { CancelledError } from "@tanstack/react-query"
 import type { DirSizeResponse } from "@filen/sdk-rs"
 import type { ItemInfoResult } from "@/workers/sdk.worker"
 import { log } from "@/lib/log"
 import { queryClient } from "@/queries/client"
+import { noDiskPersister } from "@/queries/persist"
 import { queryNow } from "@/queries/queryNow"
 import {
 	cachedListing,
@@ -33,15 +35,25 @@ import {
 	directorySizeQueryOptions,
 	fetchItemInfo,
 	itemInfoQueryKey,
+	ownRowQueryKey,
 	type DirectorySizeItem
 } from "@/features/drive/queries/drive"
-import { asDirectoryOrFile, driveItemMime, isDirectoryItem, lastModifiedOf, narrowItem, type DriveItem } from "@/features/drive/lib/item"
+import {
+	asDirectoryOrFile,
+	driveItemMime,
+	isDirectoryItem,
+	isSharedRootDriveItem,
+	lastModifiedOf,
+	narrowItem,
+	type DriveItem
+} from "@/features/drive/lib/item"
 import { CATEGORY_POLICY, extensionOf, itemTypeExtension, previewType } from "@/features/drive/lib/preview.logic"
 import { defaultRevealDeps, resolveContainingDirectoryTarget } from "@/features/drive/lib/reveal"
 import { moreThanCount } from "@/features/drive/hooks/useDriveSearch.logic"
 import { searchDriveOnce, type DriveSearchOnceResult } from "@/features/drive/lib/searchQuery"
 import { WATCHDOG_MS } from "@/features/drive/lib/searchStatus.logic"
 import { useDriveStore } from "@/features/drive/store/useDriveStore"
+import { fetchOwnRow } from "@/features/offline/lib/offlineActions"
 import { spreadsheetFileKind } from "@/features/spreadsheet/lib/fileKind"
 import { loadDriveFileBytes } from "@/features/preview/lib/fileBytes"
 import { EMAIL_MAX_BYTES } from "@/features/preview/lib/previewCaps"
@@ -60,6 +72,7 @@ import {
 	freshDriveItem,
 	joinPath,
 	livePath,
+	openDocumentOf,
 	optionalString,
 	readDriveListing,
 	readSharedInListing,
@@ -70,6 +83,7 @@ import {
 	shareDirection,
 	sharedByOf,
 	showDrive,
+	UNSYNCED_LISTING_REUSE_MS,
 	type ToolAdapter,
 	type ToolScope
 } from "@/features/assistant/tools/entities"
@@ -398,14 +412,40 @@ export const searchItemsTool: ToolAdapter = async (input, scope) => {
 	}
 }
 
+// The user's own item behind a Shared by me root, whose row names itself as its parent, so nothing finds its location.
+// `item` as it is when it is no such row, or when its own one is gone, in the trash or unreadable. Asked for only where
+// no cached listing holds the own row (freshDriveItem), and reused by a turn's follow-ups until the item changes.
+async function ownDriveItem(item: DriveItem): Promise<DriveItem> {
+	if (!isSharedRootDriveItem(item) || shareDirection(item) !== "out") {
+		return item
+	}
+
+	const lookUp = () =>
+		queryNow({
+			queryKey: ownRowQueryKey(item.data.uuid),
+			queryFn: async () => (await fetchOwnRow(item)) ?? null,
+			staleTime: UNSYNCED_LISTING_REUSE_MS,
+			gcTime: UNSYNCED_LISTING_REUSE_MS,
+			persister: noDiskPersister
+		})
+	// A change to the item during the lookup drops the entry, which cancels it: asked once more.
+	const own = await lookUp()
+		.catch((e: unknown) => (e instanceof CancelledError ? lookUp() : null))
+		.catch(() => null)
+
+	return own === null || own.data.parent === "trash" ? item : own
+}
+
 // Item-info entries read this page, by uuid: the entry is persisted, and a move keeps the uuid it is keyed
 // by, so one restored from disk may name where the item used to be.
 const infoReadThisPage = new Set<string>()
 
 // The path the info dialog's Location row reads, from the same item-info query: read again once a page, as
 // the dialog does (its staleTime is 0), then from the cache while the cached listings still show the item
-// under the directories the entry names (nothing updates the entry on a rename or a move).
-async function itemInfo(item: DriveItem): Promise<ItemInfoResult> {
+// under the directories the entry names (nothing updates the entry on a rename or a move). One without a path is a
+// failed walk, or the info dialog's read of a Shared by me row: always read again.
+async function itemInfo(row: DriveItem): Promise<ItemInfoResult> {
+	const item = await ownDriveItem(row)
 	const base = asDirectoryOrFile(item)
 	const queryKey = itemInfoQueryKey(base.data.uuid)
 	const cached = queryClient.getQueryData<ItemInfoResult>(queryKey)
@@ -413,7 +453,8 @@ async function itemInfo(item: DriveItem): Promise<ItemInfoResult> {
 		infoReadThisPage.has(base.data.uuid) &&
 		cached !== undefined &&
 		(cached.ancestors.at(-1)?.uuid ?? rootDirUuid()) === base.data.parent &&
-		(cached.path === null || ancestorsStillAt(infoPath(cached, item), base.data.parent))
+		cached.path !== null &&
+		ancestorsStillAt(infoPath(cached, item), base.data.parent)
 	const info = await queryNow({
 		queryKey,
 		queryFn: () => fetchItemInfo(base.data),
@@ -564,7 +605,7 @@ export const getItemInfoTool: ToolAdapter = async (input, scope) => {
 		return { value: { handle: scope.show(entity, "/"), name: "/", kind: "directory", path: "/" } }
 	}
 
-	const item = freshDriveItem(entity.item)
+	const item = await ownDriveItem(freshDriveItem(entity.item))
 
 	if (item.data.undecryptable) {
 		throw new AssistantToolError("This item cannot be decrypted")
@@ -638,10 +679,14 @@ export const readTextFileTool: ToolAdapter = async (input, scope) => {
 		return await readMailboxTool(scope, entity, item, name)
 	}
 
-	const csv = spreadsheetFileKind(extensionOf(name).toLowerCase())
-
+	const spreadsheet = spreadsheetFileKind(extensionOf(name).toLowerCase())
 	// CSV and TSV preview as spreadsheets but are text.
-	if (!CATEGORY_POLICY[previewType(item)].textFamily && csv !== "csv" && csv !== "tsv") {
+	const delimited = spreadsheet === "csv" || spreadsheet === "tsv"
+	const active = openDocumentOf(item)
+	const open = active?.kind === "text" || (active?.kind === "sheet" && delimited) ? active : null
+
+	// One a text viewer shows is text, whatever its type (a file opened as text, a drawing's source).
+	if (open === null && !CATEGORY_POLICY[previewType(item)].textFamily && !delimited) {
 		throw new AssistantToolError(readWithDocument(name), { invalid: true })
 	}
 
@@ -649,13 +694,12 @@ export const readTextFileTool: ToolAdapter = async (input, scope) => {
 		throw new AssistantToolError(`"${name}" is too large to read here (${formatBytes(Number(item.data.size))}); read_document reads it`)
 	}
 
-	const bytes = await loadDriveFileBytes(item, abortSignalOf(scope.signal))
-
-	if (!looksLikeText(bytes)) {
-		throw new AssistantToolError(`"${name}" is not a text file`)
-	}
-
-	const { text, truncated } = clipText((await readTextFileDetected(bytes)).text, TEXT_FILE_MAX_CHARS)
+	const signal = abortSignalOf(scope.signal)
+	// An open file as its viewer holds it, unsaved edits included.
+	const { text, truncated } =
+		open === null
+			? await savedText(item, name, signal)
+			: await open.reader.text({ from: 1, to: 1 }, signal ?? new AbortController().signal, TEXT_FILE_MAX_CHARS)
 
 	return {
 		value: {
@@ -665,6 +709,16 @@ export const readTextFileTool: ToolAdapter = async (input, scope) => {
 			...(truncated ? { truncated: true } : {})
 		}
 	}
+}
+
+async function savedText(item: DriveItem, name: string, signal: AbortSignal | undefined): Promise<{ text: string; truncated: boolean }> {
+	const bytes = await loadDriveFileBytes(item, signal)
+
+	if (!looksLikeText(bytes)) {
+		throw new AssistantToolError(`"${name}" is not a text file`)
+	}
+
+	return clipText((await readTextFileDetected(bytes)).text, TEXT_FILE_MAX_CHARS)
 }
 
 async function readEmailTool(
@@ -762,7 +816,7 @@ export const revealItemTool: ToolAdapter = async (input, scope) => {
 		return { value: { shown: "/" } }
 	}
 
-	const item = freshDriveItem(entity.item)
+	const item = await ownDriveItem(freshDriveItem(entity.item))
 	const outcome = await resolveContainingDirectoryTarget(defaultRevealDeps, item)
 
 	throwIfStopped(scope)

@@ -11,7 +11,7 @@ import {
 	splitDocumentText,
 	type AssistantDocumentKind
 } from "@filen/shared/assistant"
-import { getActiveDocument, type ActiveDocument, type DocumentText, type UnitReader } from "@/lib/activeDocument"
+import type { ActiveDocument, DocumentText, UnitReader } from "@/lib/activeDocument"
 import { isDirectoryItem, type DriveItem } from "@/features/drive/lib/item"
 import { CATEGORY_POLICY, extensionOf, previewType } from "@/features/drive/lib/preview.logic"
 import { spreadsheetFileKind } from "@/features/spreadsheet/lib/fileKind"
@@ -24,6 +24,7 @@ import {
 	driveName,
 	freshDriveItem,
 	livePath,
+	openDocumentOf,
 	requiredString,
 	resolveHandle,
 	showDrive,
@@ -39,13 +40,6 @@ export const DOCUMENT_MAX_BYTES = 32 * 1024 * 1024
 // The open document's kind as read_document names it; a note is a text.
 function documentKind(kind: ActiveDocument["kind"]): AssistantDocumentKind {
 	return kind === "note" ? "text" : kind
-}
-
-// The open document, when `item` is it: its viewer's engine reads it, with nothing downloaded or parsed again.
-function openDocumentOf(item: DriveItem): ActiveDocument | null {
-	const open = getActiveDocument()
-
-	return open !== null && !("note" in open.item) && open.item.data.uuid === item.data.uuid ? open : null
 }
 
 interface DocumentSource {
