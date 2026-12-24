@@ -63,7 +63,8 @@ const {
 	mockUnwrappedFileIntoDriveItem,
 	mockUnwrapDirMeta,
 	mockUnwrappedDirIntoDriveItem,
-	mockRemoveFromSelection
+	mockRemoveFromSelection,
+	mockClearSelectedItems
 } = vi.hoisted(() => ({
 	mockDriveItemsQueryUpdateGlobal: vi.fn(),
 	mockDriveItemsQueryUpdate: vi.fn(),
@@ -78,7 +79,8 @@ const {
 	mockUnwrappedFileIntoDriveItem: vi.fn((x: unknown) => x),
 	mockUnwrapDirMeta: vi.fn((x: unknown) => x),
 	mockUnwrappedDirIntoDriveItem: vi.fn((x: unknown) => x),
-	mockRemoveFromSelection: vi.fn()
+	mockRemoveFromSelection: vi.fn(),
+	mockClearSelectedItems: vi.fn()
 }))
 
 // ---------------------------------------------------------------------------
@@ -90,6 +92,7 @@ vi.mock("@/features/drive/queries/useDriveItems.query", () => ({
 	driveItemsQueryUpdate: mockDriveItemsQueryUpdate,
 	driveItemsQueryUpdateRoot: (type: string, updater: unknown) =>
 		mockDriveItemsQueryUpdate({ params: { path: { type, uuid: null } }, updater }),
+	driveItemsQueryGet: vi.fn(),
 	driveItemsQueryUpdateForNormalParent: mockDriveItemsQueryUpdateForNormalParent,
 	driveItemsQueryUpdateForPhotos: vi.fn(),
 	driveItemsQueryMoveFileInPhotos: vi.fn(),
@@ -110,7 +113,8 @@ vi.mock("@/lib/cache", () => ({
 		fileUuidToNormalFile: { get: mockCacheFileUuidToNormalFileGet },
 		forgetItem: mockCacheForgetItem,
 		cacheNewFile: mockCacheNewFile,
-		cacheNewNormalDir: mockCacheNewNormalDir
+		cacheNewNormalDir: mockCacheNewNormalDir,
+		cacheDriveItem: vi.fn()
 	}
 }))
 
@@ -126,7 +130,7 @@ vi.mock("@/lib/sdkUnwrap", () => ({
 
 vi.mock("@/features/drive/store/useDrive.store", () => ({
 	default: {
-		getState: () => ({ removeFromSelection: mockRemoveFromSelection })
+		getState: () => ({ removeFromSelection: mockRemoveFromSelection, clearSelectedItems: mockClearSelectedItems })
 	}
 }))
 

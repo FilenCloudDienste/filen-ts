@@ -185,8 +185,9 @@ export default function useEditableTarget(item: GalleryItemTagged): EditableTarg
 		readOnly,
 		applySaved: (newItem: DriveItemFileExtracted) => {
 			// An upload rotates the uuid because the content changed. The new item is already cached by
-			// uploadCore; drop the stale entry and announce the rotation so the list, preview and search
-			// re-key rather than holding a uuid that no longer exists.
+			// uploadCore; announce the rotation so the list, preview and search re-key rather than holding
+			// the old version's uuid. That one stays cached: the socket event that retires it finds the
+			// listings to take it from there, and can arrive after the upload's reply.
 			const oldUuid = itemToUse?.data.uuid
 
 			setItemEdited(newItem)
@@ -195,10 +196,6 @@ export default function useEditableTarget(item: GalleryItemTagged): EditableTarg
 
 			if (!oldUuid) {
 				return
-			}
-
-			if (oldUuid !== newItem.data.uuid) {
-				cache.forgetItem(oldUuid)
 			}
 
 			// The preview reloads from this, because it must: the file's identity has moved and the

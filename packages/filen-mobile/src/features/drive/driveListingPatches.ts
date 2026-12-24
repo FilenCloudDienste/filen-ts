@@ -1,4 +1,5 @@
 import type { DriveItem } from "@/types"
+import cache from "@/lib/cache"
 import { normalParentUuidOf } from "@/lib/sdkUnwrap"
 import {
 	driveItemsQueryMoveFileInPhotos,
@@ -8,6 +9,62 @@ import {
 } from "@/features/drive/queries/useDriveItems.query"
 
 type FileItem = Extract<DriveItem, { type: "file" }>
+
+// Restored items and new files that are favourites (re)join Favorites, which only a favourite toggle fills
+// otherwise. One write for all of them. The row of an item that is no favourite stays: it became one since.
+export function rejoinFavorites(items: readonly DriveItem[]): void {
+	const favorites = items.filter(item => (item.type === "file" || item.type === "directory") && item.data.favorited)
+
+	if (favorites.length === 0) {
+		return
+	}
+
+	const uuids = new Set(favorites.map(item => item.data.uuid))
+
+	driveItemsQueryUpdateRoot("favorites", prev => [...prev.filter(row => !uuids.has(row.data.uuid)), ...favorites])
+}
+
+// The row of an own item after a change of that item. A shared-out row, one per receiver, only takes the name: it
+// carries the share, which the own item knows nothing of.
+function changedRow(row: DriveItem, item: DriveItem): DriveItem {
+	if (row.data.uuid !== item.data.uuid) {
+		return row
+	}
+
+	if (row.type === item.type) {
+		return item
+	}
+
+	if (item.type === "file" && (row.type === "sharedFile" || row.type === "sharedRootFile")) {
+		const { meta, decryptedMeta, undecryptable } = item.data
+
+		// Spread per type, which keeps each variant's own shape.
+		return row.type === "sharedFile"
+			? { ...row, data: { ...row.data, meta, decryptedMeta, undecryptable } }
+			: { ...row, data: { ...row.data, meta, decryptedMeta, undecryptable } }
+	}
+
+	if (item.type === "directory" && (row.type === "sharedDirectory" || row.type === "sharedRootDirectory")) {
+		const { meta, decryptedMeta, undecryptable } = item.data
+
+		return row.type === "sharedDirectory"
+			? { ...row, data: { ...row.data, inner: { ...row.data.inner, meta }, decryptedMeta, undecryptable } }
+			: { ...row, data: { ...row.data, inner: { ...row.data.inner, meta }, decryptedMeta, undecryptable } }
+	}
+
+	return row
+}
+
+// A renamed, recoloured or favourited own item in every listing that holds it.
+export function replaceChangedItem({ item, parentUuid }: { item: DriveItem; parentUuid: string }): void {
+	driveItemsQueryUpdateGlobal({
+		parentUuid,
+		updater: prev => prev.map(row => changedRow(row, item))
+	})
+
+	// A patched shared-out row was cached under the uuid, which own screens read the item by.
+	cache.cacheDriveItem(item)
+}
 
 // The restored version in place of the row it supersedes, whose favourite it keeps: the server gives the
 // version the current file's flag, but the socket event carries the version's own.

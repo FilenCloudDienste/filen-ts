@@ -2,8 +2,9 @@ import auth from "@/lib/auth"
 import { CreatedTime, DirColor, NonRootNormalItem } from "@filen/sdk-rs"
 import type { DriveItem } from "@/types"
 import { unwrapParentUuid } from "@/lib/sdkUnwrap"
-import { driveItemsQueryUpdateGlobal, driveItemsQueryUpdateRoot } from "@/features/drive/queries/useDriveItems.query"
+import { driveItemsQueryUpdateRoot } from "@/features/drive/queries/useDriveItems.query"
 import { itemFromModified } from "@/features/drive/driveModified"
+import { replaceChangedItem } from "@/features/drive/driveListingPatches"
 import events from "@/lib/events"
 import { applyMembershipPatch } from "@filen/shared"
 
@@ -12,9 +13,9 @@ function replaceInListings({ previousUuid, item }: { previousUuid: string; item:
 	const unwrappedParentUuid = unwrapParentUuid(item.data.parent)
 
 	if (unwrappedParentUuid) {
-		driveItemsQueryUpdateGlobal({
-			parentUuid: unwrappedParentUuid,
-			updater: prev => prev.map(i => (i.data.uuid === item.data.uuid ? item : i))
+		replaceChangedItem({
+			item,
+			parentUuid: unwrappedParentUuid
 		})
 	}
 

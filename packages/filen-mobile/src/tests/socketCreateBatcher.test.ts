@@ -25,6 +25,7 @@ vi.mock("@/features/drive/queries/useDriveItems.query", () => ({
 	driveItemsQueryUpdateGlobal: h.updateGlobal,
 	driveItemsQueryUpdateRoot: h.updateRoot
 }))
+vi.mock("@/lib/sdkUnwrap", () => ({}))
 vi.mock("@/features/drive/queries/useDirectorySize.query", () => ({ markDirectorySizesStale: h.markStale }))
 
 import socketCreateBatcher, { SocketCreateBatcher, SOCKET_CREATE_FLUSH_MS } from "@/features/drive/socketCreateBatcher"

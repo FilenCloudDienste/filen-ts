@@ -3,6 +3,7 @@ import type { DriveItem } from "@/types"
 import {
 	driveItemsQueryUpdateGlobal,
 	driveItemsQueryUpdateRoot,
+	driveItemsQueryGet,
 	driveItemsQueryUpdateForNormalParent,
 	driveItemsQueryUpdateForPhotos,
 	driveItemsQueryRemoveDirectoryFromPhotos,
@@ -12,7 +13,7 @@ import {
 } from "@/features/drive/queries/useDriveItems.query"
 import { unwrapParentUuid, unwrapFileMeta, unwrappedFileIntoDriveItem, unwrapDirMeta, unwrappedDirIntoDriveItem } from "@/lib/sdkUnwrap"
 import { applyMembershipPatch, upsertItem } from "@filen/shared"
-import { replaceMovedItem, replaceSupersededVersion } from "@/features/drive/driveListingPatches"
+import { rejoinFavorites, replaceChangedItem, replaceMovedItem, replaceSupersededVersion } from "@/features/drive/driveListingPatches"
 import cache from "@/lib/cache"
 import useDriveStore from "@/features/drive/store/useDrive.store"
 import { markDirectorySizesStale } from "@/features/drive/queries/useDirectorySize.query"
@@ -236,6 +237,9 @@ export async function handleDriveEvent({ event }: { event: DriveSocketEvent }): 
 
 				// In case of a restore from trash, we need to remove the item from the trash list
 				driveItemsQueryUpdateRoot("trash", prev => prev.filter(i => i.data.uuid !== inner.file.uuid))
+				// Left selected there, a permanent delete of the selection would take the restored file.
+				useDriveStore.getState().removeFromSelection([inner.file.uuid])
+				rejoinFavorites([driveItem])
 			}
 
 			break
@@ -334,9 +338,9 @@ export async function handleDriveEvent({ event }: { event: DriveSocketEvent }): 
 				const driveItem = cacheFile({ ...fromCache, meta: inner.metadata })
 
 				if (unwrappedParentUuid) {
-					driveItemsQueryUpdateGlobal({
-						parentUuid: unwrappedParentUuid,
-						updater: prev => prev.map(i => (i.data.uuid === inner.uuid ? driveItem : i))
+					replaceChangedItem({
+						item: driveItem,
+						parentUuid: unwrappedParentUuid
 					})
 				}
 
@@ -373,6 +377,10 @@ export async function handleDriveEvent({ event }: { event: DriveSocketEvent }): 
 					parentUuid: unwrappedParentUuidOld,
 					updater: prev => prev.filter(i => i.data.uuid !== inner.file.uuid)
 				})
+
+				if (unwrappedParentUuidOld !== unwrappedParentUuidNew) {
+					useDriveStore.getState().removeFromSelection([inner.file.uuid])
+				}
 			}
 
 			if (unwrappedParentUuidNew) {
@@ -415,6 +423,10 @@ export async function handleDriveEvent({ event }: { event: DriveSocketEvent }): 
 					parentUuid: unwrappedParentUuidOld,
 					updater: prev => prev.filter(i => i.data.uuid !== inner.dir.uuid)
 				})
+
+				if (unwrappedParentUuidOld !== unwrappedParentUuidNew) {
+					useDriveStore.getState().removeFromSelection([inner.dir.uuid])
+				}
 			}
 
 			if (unwrappedParentUuidNew) {
@@ -451,9 +463,9 @@ export async function handleDriveEvent({ event }: { event: DriveSocketEvent }): 
 				const driveItem = cacheDir({ ...fromCache, meta: inner.meta })
 
 				if (unwrappedParentUuid) {
-					driveItemsQueryUpdateGlobal({
-						parentUuid: unwrappedParentUuid,
-						updater: prev => prev.map(i => (i.data.uuid === inner.uuid ? driveItem : i))
+					replaceChangedItem({
+						item: driveItem,
+						parentUuid: unwrappedParentUuid
 					})
 				}
 
@@ -592,8 +604,10 @@ export async function handleDriveEvent({ event }: { event: DriveSocketEvent }): 
 			const [inner] = eventInner.inner.inner
 
 			const unwrappedParentUuid = unwrapParentUuid(inner.dir.parent)
+			// Read before the write-through: like a move's, the payload carries no colour.
+			const fromCache = cache.getNormalDir(inner.dir.uuid)
 			// Cached so the directory is navigable / previewable without a refetch.
-			const driveItem = cacheDir(inner.dir)
+			const driveItem = cacheDir(fromCache ? { ...inner.dir, color: fromCache.color } : inner.dir)
 
 			if (unwrappedParentUuid) {
 				driveItemsQueryUpdateForNormalParent({
@@ -604,6 +618,9 @@ export async function handleDriveEvent({ event }: { event: DriveSocketEvent }): 
 
 			// In case of a restore from trash, we need to remove the item from the trash list
 			driveItemsQueryUpdateRoot("trash", prev => prev.filter(i => i.data.uuid !== inner.dir.uuid))
+			// As for a restored file.
+			useDriveStore.getState().removeFromSelection([inner.dir.uuid])
+			rejoinFavorites([driveItem])
 
 			break
 		}
@@ -635,6 +652,18 @@ export async function handleDriveEvent({ event }: { event: DriveSocketEvent }): 
 		}
 
 		case DriveEvent_Tags.TrashEmpty: {
+			// The payload names nothing; a selection on another screen stays.
+			const trashed = driveItemsQueryGet({
+				path: {
+					type: "trash",
+					uuid: null
+				}
+			})
+
+			if (trashed) {
+				useDriveStore.getState().removeFromSelection(trashed.map(item => item.data.uuid))
+			}
+
 			driveItemsQueryUpdateRoot("trash", () => [])
 
 			break
@@ -644,6 +673,7 @@ export async function handleDriveEvent({ event }: { event: DriveSocketEvent }): 
 			// No per-item payload to patch listings with.
 			driveItemsQueryInvalidateAfterDeleteAll()
 			clearClipboardAfterDeleteAll()
+			useDriveStore.getState().clearSelectedItems()
 
 			break
 		}

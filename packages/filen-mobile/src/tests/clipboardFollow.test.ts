@@ -27,6 +27,8 @@ vi.mock("@/lib/cache", () => ({
 		},
 		cacheNewFile: (file: RawFile) => h.files.set(file.uuid, file),
 		cacheNewNormalDir: (dir: RawDir) => h.dirs.set(dir.uuid, { tag: "Dir", inner: [dir] }),
+		// The raw maps already hold the item: here only its row is written again.
+		cacheDriveItem: vi.fn(),
 		forgetItem: (uuid: string) => {
 			h.files.delete(uuid)
 			h.dirs.delete(uuid)
@@ -63,7 +65,9 @@ vi.mock("@/features/drive/queries/useDirectorySize.query", () => ({ markDirector
 vi.mock("@/features/drive/socketCreateBatcher", () => ({
 	default: { enqueue: vi.fn(), flushNow: vi.fn(), flushCreates: vi.fn(), remove: vi.fn() }
 }))
-vi.mock("@/features/drive/store/useDrive.store", () => ({ default: { getState: () => ({ removeFromSelection: vi.fn() }) } }))
+vi.mock("@/features/drive/store/useDrive.store", () => ({
+	default: { getState: () => ({ removeFromSelection: vi.fn(), clearSelectedItems: vi.fn() }) }
+}))
 
 import events from "@/lib/events"
 import useDriveClipboardStore from "@/features/drive/store/useDriveClipboard.store"

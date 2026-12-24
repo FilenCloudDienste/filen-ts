@@ -7,6 +7,7 @@ import {
 	driveItemsQueryUpsertManyIntoPhotos,
 	driveItemsQueryUpdateForRecents
 } from "@/features/drive/queries/useDriveItems.query"
+import { rejoinFavorites } from "@/features/drive/driveListingPatches"
 import { markDirectorySizesStale } from "@/features/drive/queries/useDirectorySize.query"
 import { applyDriveRemovals, type DriveRemoval } from "@/features/drive/driveRemovals"
 import events from "@/lib/events"
@@ -161,6 +162,7 @@ export class SocketCreateBatcher {
 		const copying = copyActivity.isActive()
 		const photos: { parentUuid: string; item: DriveItem }[] = []
 		const recents: DriveItem[] = []
+		const files: DriveItem[] = []
 
 		for (const [parentUuid, byUuid] of pending) {
 			const items: DriveItem[] = []
@@ -181,6 +183,7 @@ export class SocketCreateBatcher {
 					cache.cacheDriveItem(item)
 				}
 
+				files.push(item)
 				photos.push({
 					parentUuid,
 					item
@@ -207,6 +210,7 @@ export class SocketCreateBatcher {
 			})
 		}
 
+		rejoinFavorites(files)
 		markDirectorySizesStale()
 	}
 }

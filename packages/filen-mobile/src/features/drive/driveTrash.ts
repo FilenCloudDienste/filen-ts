@@ -13,7 +13,7 @@ import {
 import socketCreateBatcher from "@/features/drive/socketCreateBatcher"
 import { driveItemVersionsQueryInvalidate, driveItemVersionsQueryReadCurrent } from "@/features/drive/queries/useDriveItemVersions.query"
 import { deselectFileVersion, dropFileVersion } from "@/features/drive/heldFileVersions"
-import { replaceSupersededVersion } from "@/features/drive/driveListingPatches"
+import { rejoinFavorites, replaceSupersededVersion } from "@/features/drive/driveListingPatches"
 import { markDirectorySizesStale } from "@/features/drive/queries/useDirectorySize.query"
 import { upsertItem } from "@filen/shared"
 import cache from "@/lib/cache"
@@ -125,6 +125,7 @@ export async function restore({ item }: { item: DriveItem }) {
 	}
 
 	driveItemsQueryUpdateRoot("trash", prev => prev.filter(i => i.data.uuid !== item.data.uuid))
+	rejoinFavorites([item])
 
 	// Drop the item from an open preview showing it (restored out of trash).
 	events.emit("driveItemRemoved", {

@@ -56,7 +56,7 @@ vi.mock("@/lib/cache", () => ({
 		directoryUuidToAnyLinkedDirWithMeta: cacheState.linkedDirs,
 		cacheDriveItem: (item: { data: { uuid: string } }) => cacheState.files.set(item.data.uuid, item.data),
 		cacheNewNormalDir: (dir: { uuid: string }) => cacheState.dirs.set(dir.uuid, dir),
-		forgetItem: vi.fn()
+		forgetItem: (uuid: string) => cacheState.files.delete(uuid)
 	}
 }))
 vi.mock("@/lib/auth", () => ({ default: { getSdkClients: () => Promise.resolve({ authedSdkClient: { getDirOptional } }) } }))
@@ -131,6 +131,20 @@ describe("useEditableTarget", () => {
 		})
 
 		expect((hook.result.current.itemToUse?.data as { parent?: string } | undefined)?.parent).toBe("moved-to")
+	})
+
+	it("keeps the version a save superseded cached, for the event that takes it out of the listings", () => {
+		cacheState.dirs.set("dir", { uuid: "dir" })
+
+		// One object, as the gallery holds it: a new one would be cached again.
+		const item = galleryItem("v1", "dir")
+		const hook = renderHook(() => useEditableTarget(item))
+
+		act(() => {
+			hook.result.current.applySaved((galleryItem("v2", "dir") as { data: unknown }).data as never)
+		})
+
+		expect(cacheState.files.has("v1")).toBe(true)
 	})
 
 	// Its bytes are whatever they are: saving a binary's decoded text back would corrupt it.
