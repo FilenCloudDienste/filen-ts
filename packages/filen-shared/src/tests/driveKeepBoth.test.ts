@@ -5,6 +5,7 @@ import {
 	ellipsizedUtf8,
 	findNameConflicts,
 	nameCollisionKey,
+	nestedPolicyOf,
 	resolveNames,
 	type HeldName
 } from "@filen/shared"
@@ -171,6 +172,11 @@ describe("name conflicts", () => {
 			[2, "directory"],
 			[4, "file"]
 		])
+	})
+
+	it("reads a merge's policy, one for every conflict or one per conflict", () => {
+		expect(nestedPolicyOf({ choices: ["merge", "merge"], nested: "skip" }, 1)).toBe("skip")
+		expect(nestedPolicyOf({ choices: ["merge", "merge"], nested: ["skip", "keepBoth"] }, 1)).toBe("keepBoth")
 	})
 
 	it("names Keep both clear of held names and of the batch's own", () => {

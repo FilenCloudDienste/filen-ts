@@ -6,12 +6,12 @@ import { DirectoryGlyph, FileTypeIcon } from "@/features/drive/components/itemIc
 import { isDirectoryRunRow, isDriveJobDirection, type Transfer } from "@/features/transfers/store/useTransfersStore"
 
 // A transfer's item glyph: a drive job shows what it makes or moves (one directory, one file or several
-// items; a compress its archive's file type), a directory upload its directory, any other transfer its
+// items; a compress its archive's file type), a directory upload (or a directory of it that failed) its directory, any other transfer its
 // file's type.
 export function TransferIcon({ transfer, className }: { transfer: Transfer; className: string }) {
 	const glyph = useDriveJobsStore(state => (isDriveJobDirection(transfer.direction) ? state.jobs[transfer.id]?.glyph : undefined))
 
-	if (glyph === "directory" || isDirectoryRunRow(transfer)) {
+	if (glyph === "directory" || isDirectoryRunRow(transfer) || transfer.retry?.kind === "directory") {
 		return (
 			<DirectoryGlyph
 				color="default"

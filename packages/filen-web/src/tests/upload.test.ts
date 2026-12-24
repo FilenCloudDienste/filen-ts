@@ -75,7 +75,7 @@ import { useReminderStore } from "@/features/shell/store/useReminderStore"
 import { queryClient } from "@/queries/client"
 import { ACCOUNT_QUERY_KEY } from "@/queries/account"
 import { addAccountStorageUsed } from "@/features/drive/lib/quota"
-import { directorySizeQueryKey, driveListingQueryKey, queueListingCreate } from "@/features/drive/queries/drive"
+import { DIRECTORY_SIZE_STALE_TIME, directorySizeQueryKey, driveListingQueryKey, queueListingCreate } from "@/features/drive/queries/drive"
 import { testUuid } from "@/tests/support/uuid"
 import { log } from "@/lib/log"
 
@@ -853,11 +853,12 @@ describe("invalidateUploadedDirectorySizes", () => {
 	}
 
 	// A cached size entry whose query function counts its fetches, the way useDriveDirectorySizes leaves
-	// one: fetched once, with no observer.
-	async function cacheSize(uuid: string): Promise<ReturnType<typeof vi.fn>> {
+	// one: fetched once, with no observer, by default long enough ago that the server computes it again.
+	async function cacheSize(uuid: string, age = DIRECTORY_SIZE_STALE_TIME): Promise<ReturnType<typeof vi.fn>> {
 		const fetchSize = vi.fn(() => Promise.resolve({ size: 1n, files: 1n, dirs: 0n }))
 
 		await queryClient.query({ queryKey: directorySizeQueryKey(uuid), queryFn: fetchSize, staleTime: Infinity })
+		queryClient.setQueryData(directorySizeQueryKey(uuid), { size: 1n, files: 1n, dirs: 0n }, { updatedAt: Date.now() - age })
 
 		return fetchSize
 	}
@@ -925,7 +926,7 @@ describe("invalidateUploadedDirectorySizes", () => {
 			staleTime: Infinity
 		}).subscribe(() => undefined)
 
-		// Prefetched the moment the create patched it in, while its files were still uploading.
+		// Prefetched the moment the create patched it in, a long upload before.
 		const createdFetch = await cacheSize(created)
 
 		invalidateUploadedDirectorySizes(null, [created])
@@ -933,6 +934,35 @@ describe("invalidateUploadedDirectorySizes", () => {
 		await vi.waitFor(() => {
 			expect(createdFetch).toHaveBeenCalledTimes(2)
 		})
+
+		unsubscribe()
+	})
+
+	it("leaves a size the server still answers from its cache alone, on screen or not", async () => {
+		const root = testUuid("root")
+		const shown = testUuid("shown")
+		const hidden = testUuid("hidden")
+
+		queryClient.setQueryData<DriveItem[]>(driveListingQueryKey({ variant: "drive", uuid: null }), [dirRow(shown, root)])
+
+		const unsubscribe = new QueryObserver(queryClient, {
+			queryKey: driveListingQueryKey({ variant: "drive", uuid: null }),
+			queryFn: () => Promise.resolve([]),
+			staleTime: Infinity
+		}).subscribe(() => undefined)
+
+		const shownFetch = await cacheSize(shown, DIRECTORY_SIZE_STALE_TIME - 60_000)
+		const hiddenFetch = await cacheSize(hidden, 0)
+		const readAt = queryClient.getQueryState(directorySizeQueryKey(shown))?.dataUpdatedAt
+
+		invalidateUploadedDirectorySizes(null, [shown, hidden])
+		await new Promise(resolve => setTimeout(resolve, 0))
+
+		expect(shownFetch).toHaveBeenCalledTimes(1)
+		expect(hiddenFetch).toHaveBeenCalledTimes(1)
+		expect(isInvalidated(shown)).toBe(false)
+		expect(isInvalidated(hidden)).toBe(false)
+		expect(queryClient.getQueryState(directorySizeQueryKey(shown))?.dataUpdatedAt).toBe(readAt)
 
 		unsubscribe()
 	})

@@ -215,6 +215,41 @@ describe("withConvertedHeic", () => {
 		expect(settled.filter(result => result.status === "rejected")).toHaveLength(1)
 	})
 
+	it("converts nothing more once the batch stopped, running the waiting files' originals and giving every permit back", async () => {
+		const inFlight = [Promise.withResolvers<Blob>(), Promise.withResolvers<Blob>()]
+		let started = 0
+		const transform = vi.fn<HeicUploadConvertDeps["transform"]>(() => inFlight[started++]?.promise ?? jpeg())
+		const files = Array.from({ length: HEIC_CONVERTED_BACKLOG + 4 }, (_, index) => mockFile(`photo${String(index)}.heic`))
+		const reads = files.map(file => vi.spyOn(file, "arrayBuffer"))
+		let stopped = false
+		const runs = files.map(file =>
+			withConvertedHeic(
+				{ transform },
+				file,
+				true,
+				prepared => Promise.resolve(prepared),
+				() => stopped
+			)
+		)
+
+		await idle()
+		expect(transform).toHaveBeenCalledTimes(2)
+
+		stopped = true
+		for (const conversion of inFlight) conversion.resolve(await jpeg())
+
+		const prepared = await Promise.all(runs)
+
+		expect(transform).toHaveBeenCalledTimes(2)
+		expect(reads.filter(read => read.mock.calls.length > 0)).toHaveLength(2)
+		expect(prepared.slice(2)).toEqual(files.slice(2))
+
+		// A later batch is held up by nothing.
+		await expect(withConvertedHeic({ transform: jpeg }, mockFile("next.heic"), true, next => Promise.resolve(next.name))).resolves.toBe(
+			"next.jpg"
+		)
+	})
+
 	it("gives the permit back at once for a cancelled file and for a failed conversion", async () => {
 		// Cancelled while being prepared: the run answers at once without uploading.
 		const cancelled = await Promise.all(

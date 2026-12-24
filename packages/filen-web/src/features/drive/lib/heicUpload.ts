@@ -57,8 +57,14 @@ const heicConvertLock = new Semaphore(2)
 // preference is on — mirrors filen-mobile's maybeConvertHeicForUpload (useDriveUpload.ts). A non-HEIC
 // file, or the preference off, returns the original File untouched (no bytes ever read). A failed
 // conversion also falls back to the original rather than throwing — an opportunistic re-encode must
-// never block the upload it was meant to improve.
-export async function maybeConvertHeicUpload(deps: HeicUploadConvertDeps, file: File, enabled: boolean): Promise<File> {
+// never block the upload it was meant to improve. So does a file whose turn comes once `stopped` says its batch uploads
+// nothing more.
+export async function maybeConvertHeicUpload(
+	deps: HeicUploadConvertDeps,
+	file: File,
+	enabled: boolean,
+	stopped?: () => boolean
+): Promise<File> {
 	if (!enabled || !isHeicUploadCandidate(file)) {
 		return file
 	}
@@ -66,6 +72,10 @@ export async function maybeConvertHeicUpload(deps: HeicUploadConvertDeps, file: 
 	await heicConvertLock.acquire()
 
 	try {
+		if (stopped?.() === true) {
+			return file
+		}
+
 		const bytes = new Uint8Array(await file.arrayBuffer())
 		const jpeg = await deps.transform(bytes)
 
@@ -88,12 +98,14 @@ const heicBacklogLock = new Semaphore(HEIC_CONVERTED_BACKLOG)
 
 // Runs `run` (the file's upload) on the file as maybeConvertHeicUpload prepares it. A file to convert takes a backlog
 // permit before its decode slot (so no decode slot waits on the backlog) and keeps it until `run` settled, however it
-// ends; a failed conversion gives it back at once, its original being disk-backed. Anything else runs as it is.
+// ends; a failed conversion gives it back at once, its original being disk-backed. Anything else runs as it is, and so
+// does what still waits once `stopped`, for `run` to settle.
 export async function withConvertedHeic<T>(
 	deps: HeicUploadConvertDeps,
 	file: File,
 	enabled: boolean,
-	run: (prepared: File) => Promise<T>
+	run: (prepared: File) => Promise<T>,
+	stopped?: () => boolean
 ): Promise<T> {
 	if (!enabled || !isHeicUploadCandidate(file)) {
 		return await run(file)
@@ -110,7 +122,7 @@ export async function withConvertedHeic<T>(
 	}
 
 	try {
-		const prepared = await maybeConvertHeicUpload(deps, file, true)
+		const prepared = stopped?.() === true ? file : await maybeConvertHeicUpload(deps, file, true, stopped)
 
 		if (prepared === file) {
 			release()

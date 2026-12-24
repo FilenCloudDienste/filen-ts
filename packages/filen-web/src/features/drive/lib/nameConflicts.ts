@@ -12,6 +12,7 @@ import { claimParent, claimedUploadNames } from "@/features/drive/lib/uploadClai
 export {
 	choiceFor,
 	findNameConflicts,
+	nestedPolicyOf,
 	primaryChoice,
 	resolveNames,
 	type ConflictAnswer,

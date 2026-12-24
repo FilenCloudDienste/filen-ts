@@ -13,6 +13,7 @@ import { queryClient } from "@/queries/client"
 import { cachedQueriesWithPrefix } from "@/queries/patch"
 import { asDirectoryOrFile, narrowItem, type DriveItem } from "@/features/drive/lib/item"
 import {
+	DIRECTORY_SIZE_STALE_TIME,
 	DRIVE_LISTING_KEY_PREFIX,
 	directorySizeQueryKey,
 	findCachedListingItem,
@@ -23,6 +24,7 @@ import { accountQueryGet, fetchAccountFresh, markAccountStale } from "@/queries/
 import { openStorageFull } from "@/features/shell/store/useReminderStore"
 import {
 	useTransfersStore,
+	type FailedDirectory,
 	type RetryOrigin,
 	type Transfer,
 	type TransfersStore,
@@ -233,7 +235,15 @@ function quotaStopFailure(deps: RunUploadDeps, stop: QuotaStop | undefined, dto:
 // A run's files share its stop and pause controls, so a storage stop cancels the run by its id.
 async function runRunFileUpload(
 	deps: RunUploadDeps,
-	args: { parentUuid: string | null; file: File; batch: UploadBatchRef; counted?: number; name?: string; quotaStop?: QuotaStop }
+	args: {
+		parentUuid: string | null
+		file: File
+		batch: UploadBatchRef
+		counted?: number
+		name?: string
+		quotaStop?: QuotaStop
+		origin?: RetryOrigin | undefined
+	}
 ): Promise<UploadOutcome> {
 	const { parentUuid, file, batch } = args
 	const id = crypto.randomUUID()
@@ -263,7 +273,7 @@ async function runRunFileUpload(
 				return { status: "cancelled" }
 			}
 
-			const networkFailedAt = networkFailureTime(dto, {})
+			const networkFailedAt = networkFailureTime(dto, args.origin ?? {})
 
 			logTransferFailure(id, dto)
 			deps.store.settleRunFile(id, "error", dto, {
@@ -312,7 +322,8 @@ export function landUpload(
 // observers (useDriveDirectorySizes prefetches), so a plain invalidation only marks them stale; one that
 // is a row of a listing on screen is refetched at once instead, or that row keeps its pre-upload size
 // (for a directory the batch created, the near-empty size prefetched the moment it was patched in).
-// The rest refetch when a listing showing them next mounts.
+// The rest refetch when a listing showing them next mounts. A size read within DIRECTORY_SIZE_STALE_TIME is left as it
+// is: the server answers from its own cache for that long, so reading it again would only restart the wait.
 export function invalidateUploadedDirectorySizes(parentUuid: string | null, createdDirectoryUuids: readonly string[] = []): void {
 	const targets = new Set<string>(createdDirectoryUuids)
 
@@ -326,9 +337,12 @@ export function invalidateUploadedDirectorySizes(parentUuid: string | null, crea
 
 	// Only sizes something cached: a directory the batch created that no listing showed has none.
 	const queryCache = queryClient.getQueryCache()
+	const now = Date.now()
 
 	for (const uuid of targets) {
-		if (queryCache.get(hashKey(directorySizeQueryKey(uuid))) === undefined) {
+		const cached = queryCache.get(hashKey(directorySizeQueryKey(uuid)))
+
+		if (cached === undefined || now - cached.state.dataUpdatedAt < DIRECTORY_SIZE_STALE_TIME) {
 			targets.delete(uuid)
 		}
 	}
@@ -400,6 +414,9 @@ export interface UploadBatchControl {
 	isCancelled: (id: string) => boolean
 	// `skippedBytes`: the size of the files among the items, which the run was sized with.
 	fail: (id: string, count: number, error?: ErrorDTO, skippedBytes?: number) => void
+	// A directory that failed, with what is below it, on a row it is retried from (failRunDirectory). Its items are
+	// counted by `fail`.
+	failDirectory?: (id: string, path: string, directory: FailedDirectory, error: ErrorDTO, networkFailedAt?: number) => void
 	// Files the run was sized with that a merge leaves out (their names taken).
 	skip?: (id: string, count: number, bytes: number) => void
 	// A directory run's top-level directory exists: its row's "Show in directory" opens it.
@@ -421,6 +438,9 @@ export const uploadBatchControl: UploadBatchControl = {
 	isCancelled: id => useTransfersStore.getState().uploadBatches[id]?.cancelled === true,
 	fail: (id, count, error, skippedBytes) => {
 		useTransfersStore.getState().failUploadBatchItems(id, count, error, skippedBytes)
+	},
+	failDirectory: (id, path, directory, error, networkFailedAt) => {
+		useTransfersStore.getState().failRunDirectory(id, path, directory, error, networkFailedAt)
 	},
 	skip: (id, count, bytes) => {
 		useTransfersStore.getState().skipUploadBatchItems(id, count, bytes)
@@ -613,21 +633,27 @@ async function uploadBatch(
 					return await runUpload(defaultUploadDeps, { parentUuid, file, batch, row, quotaStop, origin })
 				}
 
-				return await withConvertedHeic(defaultHeicUploadDeps.convert, file, convertHeic, async prepared => {
-					// Cancelled from the listing while this one was still being prepared.
-					if (uploadBatchControl.isCancelled(batch.id)) {
-						return { status: "cancelled" }
-					}
+				return await withConvertedHeic(
+					defaultHeicUploadDeps.convert,
+					file,
+					convertHeic,
+					async prepared => {
+						// Cancelled from the listing while this one was still being prepared.
+						if (uploadBatchControl.isCancelled(batch.id)) {
+							return { status: "cancelled" }
+						}
 
-					return await runUpload(defaultUploadDeps, {
-						parentUuid,
-						file: withUploadName(prepared, entry?.rename),
-						batch,
-						counted: file.size,
-						quotaStop,
-						origin
-					})
-				})
+						return await runUpload(defaultUploadDeps, {
+							parentUuid,
+							file: withUploadName(prepared, entry?.rename),
+							batch,
+							counted: file.size,
+							quotaStop,
+							origin
+						})
+					},
+					() => uploadBatchControl.isCancelled(batch.id) || quotaStop.refusal !== undefined
+				)
 			} finally {
 				entry?.release()
 			}

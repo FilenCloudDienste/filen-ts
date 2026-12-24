@@ -1,8 +1,9 @@
 import { refuseOffline } from "@/lib/refuseOffline"
 import { startUploads } from "@/features/drive/lib/upload"
+import { retryDirectoryUploads } from "@/features/drive/lib/uploadDirectory"
 import { startDownloads } from "@/features/drive/lib/download"
 import { retryNativeTransfers, retryOfflineRows } from "@/features/transfers/lib/nativeTransfers"
-import { retryUploadRows } from "@/features/transfers/lib/retry"
+import { failedDirectoriesOf, retryUploadRows } from "@/features/transfers/lib/retry"
 import { useTransfersStore, type RetryOrigin, type Transfer } from "@/features/transfers/store/useTransfersStore"
 
 // A transfer row's Retry and Upload again (transferRow.tsx), starting uploads as the upload menu does: from the page.
@@ -12,8 +13,8 @@ function startFileUploads(files: File[], parentUuid: string | null, origin?: Ret
 	void (origin === undefined ? startUploads(files, parentUuid) : startUploads(files, parentUuid, origin))
 }
 
-// Re-runs the rows that can be: their uploads into the directory each went to, each download as it was asked for, and
-// the desktop app's native rows through main, in one call. `origin` is how the re-run started (lib/autoRestart.ts); a
+// Re-runs the rows that can be: their uploads into the directory each went to, the directories that failed whole and
+// the desktop app's native rows (through main) in one call each, and each download as it was asked for. `origin` is how the re-run started (lib/autoRestart.ts); a
 // manual Retry passes none, so its run may restart once.
 export function retryTransfers(rows: readonly Transfer[], origin?: RetryOrigin): void {
 	if (refuseOffline()) {
@@ -31,6 +32,12 @@ export function retryTransfers(rows: readonly Transfer[], origin?: RetryOrigin):
 		} else if (row.retry?.kind === "native") {
 			native.push(row)
 		}
+	}
+
+	const directories = failedDirectoriesOf(others)
+
+	if (directories.length > 0) {
+		void retryDirectoryUploads(directories, origin)
 	}
 
 	if (native.length > 0) {

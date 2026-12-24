@@ -29,6 +29,8 @@ export function NameConflictPrompt({ ask }: NameConflictPromptProps) {
 	const { conflicts, operation } = ask
 	const [position, setPosition] = useState(0)
 	const [choices, setChoices] = useState<ConflictChoice[]>([])
+	// The policy each decided conflict was answered with.
+	const [policies, setPolicies] = useState<NestedPolicy[]>([])
 	const [applyToAll, setApplyToAll] = useState(false)
 	const [nested, setNested] = useState<NestedPolicy>("replace")
 	const conflict = conflicts[position]
@@ -40,8 +42,16 @@ export function NameConflictPrompt({ ask }: NameConflictPromptProps) {
 	const remaining = conflicts.length - position
 	const primary = primaryChoice(conflict, operation)
 
+	// One policy when every merge was given the same.
+	function settle(decided: ConflictChoice[], decidedPolicies: NestedPolicy[]): void {
+		const [first = "replace", ...others] = decidedPolicies.filter((_, index) => decided[index] === "merge")
+
+		ask.settle({ choices: decided, nested: others.every(policy => policy === first) ? first : decidedPolicies })
+	}
+
 	function choose(choice: ConflictChoice): void {
 		const next = [...choices]
+		const nextPolicies = [...policies]
 
 		if (applyToAll) {
 			for (let index = position; index < conflicts.length; index++) {
@@ -49,24 +59,30 @@ export function NameConflictPrompt({ ask }: NameConflictPromptProps) {
 
 				if (other !== undefined) {
 					next[index] = choiceFor(other, operation, choice)
+					nextPolicies[index] = nested
 				}
 			}
 		} else {
 			next[position] = choice
+			nextPolicies[position] = nested
 		}
 
 		if (applyToAll || position + 1 >= conflicts.length) {
-			ask.settle({ choices: next, nested })
+			settle(next, nextPolicies)
 
 			return
 		}
 
 		setChoices(next)
+		setPolicies(nextPolicies)
 		setPosition(position + 1)
 	}
 
 	function dismiss(): void {
-		ask.settle({ choices: conflicts.map((_, index) => choices[index] ?? "skip"), nested })
+		settle(
+			conflicts.map((_, index) => choices[index] ?? "skip"),
+			conflicts.map((_, index) => policies[index] ?? "skip")
+		)
 	}
 
 	return (

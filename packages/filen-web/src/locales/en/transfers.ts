@@ -114,9 +114,9 @@ export const transfers = {
 	transfersRowFilesProgress_one: "{{done}} of {{count}} file",
 	/** Transfer row of a directory upload — files finished out of the directory's files; {{done}} = files finished so far, {{count}} = files in all; plural */
 	transfersRowFilesProgress_other: "{{done}} of {{count}} files",
-	/** Transfer row of a finished directory upload — how many of its files and sub-directories could not be uploaded; each failed file also has a row of its own; singular */
+	/** Transfer row of a finished directory upload — how many of its files and sub-directories could not be uploaded; a file that failed, or a sub-directory that failed with everything in it, also has a row of its own; singular */
 	transfersRowFailedItems_one: "{{count}} failed",
-	/** Transfer row of a finished directory upload — how many of its files and sub-directories could not be uploaded; each failed file also has a row of its own; plural */
+	/** Transfer row of a finished directory upload — how many of its files and sub-directories could not be uploaded; a file that failed, or a sub-directory that failed with everything in it, also has a row of its own; plural */
 	transfersRowFailedItems_other: "{{count}} failed",
 	/** Transfer row and archive job card — button opening the directory a finished upload, copy, archive or extracted directory landed in, with the item selected */
 	transfersRowShowInDirectory: "Show in directory",
@@ -148,7 +148,7 @@ export const transfers = {
 	transfersRowRetry: "Retry",
 	/** Transfer row — accessible label on the button opening the file picker for a failed upload whose file is no longer held (it opens on the directory the upload went to) */
 	transfersRowUploadAgain: "Upload again",
-	/** Upload summary toast — action on a summary with failures, uploading the failed files again */
+	/** Upload summary toast — action on a summary with failures, uploading the failed files and directories again */
 	transfersRetryFailed: "Retry failed",
 	/** Transfer row — accessible label on the button opening the single-transfer Cancel confirm dialog; also reused as the confirm dialog's own destructive confirm button label */
 	transfersRowCancel: "Cancel",

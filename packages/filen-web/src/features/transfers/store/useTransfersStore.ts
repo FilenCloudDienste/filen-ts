@@ -3,7 +3,7 @@ import { create } from "zustand"
 import { useShallow } from "zustand/shallow"
 import type { ErrorDTO } from "@/lib/sdk/errors"
 import type { DriveItem } from "@/features/drive/lib/item"
-import { clampedRatio, type DriveJobKind, type TransferRetryState } from "@filen/shared"
+import { clampedRatio, type DriveJobKind, type NestedPolicy, type TransferRetryState } from "@filen/shared"
 import type { DesktopTransferProgress } from "@filen/shared/desktop"
 import { withoutKey } from "@/lib/utils"
 
@@ -33,8 +33,8 @@ export function isDriveJobDirection(direction: TransferDirection): direction is 
 // features/drive/lib/upload.ts's runUpload and features/drive/lib/download.ts's runDownload (a zip
 // transfer is one row too — features/drive/lib/downloadZip.ts's runZipDownload); a drive job's row is
 // one whole job (features/drive/lib/copy.ts, archiveJobs.ts), never one row per file it touches, and so
-// is each top-level directory of a directory upload (its run's row, see isDirectoryRunRow): only a file
-// of it that failed gets a row of its own.
+// is each top-level directory of a directory upload (its run's row, see isDirectoryRunRow): only a file or a
+// directory of it that failed gets a row of its own.
 // "cancelled" is a real, if short-lived, status: a cancel path settles to it then immediately removes
 // the row (mobile parity — no history entry for an aborted transfer), so it is never expected to render.
 // "completedWithErrors" is a job that finished with some of its items failed.
@@ -89,14 +89,30 @@ export interface Transfer {
 }
 
 // What a failed transfer re-runs from: the browser File an upload read (a handle, never its bytes, unless the page
-// made them, a converted HEIC) into the row's parentUuid, the items a download saved, or (`native`) the desktop app's
-// row id, whose source main kept. `autoRestarted` marks the run lib/autoRestart.ts started, which is not restarted
+// made them, a converted HEIC) into the row's parentUuid, the directories a directory upload failed on, the items a
+// download saved, or (`native`) the desktop app's row id, whose source main kept. `autoRestarted` marks the run lib/autoRestart.ts started, which is not restarted
 // again; it rides on the row's own payload, never on the shared File or DriveItem (query-cache objects a later,
 // unrelated transfer of the same item would inherit it from).
 export type TransferRetry =
 	| { kind: "upload"; file: File; autoRestarted?: true }
+	| { kind: "directory"; directories: readonly FailedDirectory[]; autoRestarted?: true }
 	| { kind: "download"; items: DriveItem[]; autoRestarted?: true }
 	| { kind: "native"; id: string; autoRestarted?: true }
+
+// A directory an upload could not create or list, so that nothing below it was uploaded: what to run again for it
+// (uploadDirectory.ts's retryDirectoryUploads).
+export interface FailedDirectory {
+	// The remote directory it goes into, null for the root, and its upload name there.
+	parentUuid: string | null
+	name: string
+	// What to do with a file its remote directory turns out to hold.
+	nested: NestedPolicy
+	// Local name to upload name, for the names below it that change.
+	remoteNames: ReadonlyMap<string, string>
+	// The directories and files below it, by local path relative to it.
+	dirs: readonly string[]
+	files: readonly { file: File; relPath: string }[]
+}
 
 // How a re-run started: by lib/autoRestart.ts. A manual Retry passes none, so each manual attempt may restart once.
 export interface RetryOrigin {
@@ -500,6 +516,10 @@ export function hasActiveDriveJobs(transfers: readonly Transfer[]): boolean {
 	return transfersIndexOf(transfers).activeJobs > 0
 }
 
+// The failed directories of one run that get a row each; the last row then stands for every further one, so a tree
+// failing by the hundred neither floods the history nor loses its retries to MAX_FINISHED_TRANSFERS.
+const MAX_RUN_DIRECTORY_ROWS = 50
+
 // Finished (non-active) rows kept in history; capFinished drops the oldest past it. Mirrors mobile's
 // MAX_FINISHED_TRANSFERS.
 const MAX_FINISHED_TRANSFERS = 200
@@ -640,6 +660,9 @@ export interface TransfersStore {
 	// Items a directory run could not start: a directory it failed to create and everything under it.
 	// `skippedBytes` is the size of the files among them, which the run was sized with.
 	failUploadBatchItems: (id: string, count: number, error?: ErrorDTO, skippedBytes?: number) => void
+	// A row for a directory of the run that failed with everything below it (`path` in the picked tree), which it is
+	// retried from. No counting: failUploadBatchItems does it, item by item.
+	failRunDirectory: (id: string, path: string, directory: FailedDirectory, error: ErrorDTO, networkFailedAt?: number) => void
 	// Files the run was sized with that it leaves out (a merge skipping names its directory holds): no longer counted.
 	skipUploadBatchItems: (id: string, count: number, bytes: number) => void
 	cancelUploadBatches: (ids: ReadonlySet<string>) => void
@@ -1559,6 +1582,53 @@ export const useTransfersStore = create<TransfersStore>((set, get) => ({
 			syncRunRow(draft, next)
 
 			return { uploadBatches: { ...state.uploadBatches, [id]: next }, ...draft.result() }
+		})
+	},
+	failRunDirectory: (id, path, directory, error, networkFailedAt) => {
+		set(state => {
+			const batch = state.uploadBatches[id]
+
+			if (batch === undefined || batch.cancelled) {
+				return state
+			}
+
+			const draft = new RowsDraft(state.transfers)
+			const size = directory.files.reduce((sum, entry) => sum + entry.file.size, 0)
+			const flagged = networkFailedAt === undefined ? {} : { networkFailedAt }
+			const rows = state.transfers.filter(row => row.batch?.id === id && row.retry?.kind === "directory")
+			const last = rows.at(-1)
+
+			if (rows.length >= MAX_RUN_DIRECTORY_ROWS && last?.retry?.kind === "directory") {
+				draft.replace(draft.position(last.id), {
+					...last,
+					...flagged,
+					name: batch.ref.directoryName ?? last.name,
+					size: last.size + size,
+					retry: { ...last.retry, directories: [...last.retry.directories, directory] }
+				})
+
+				return draft.result()
+			}
+
+			draft.append({
+				id: crypto.randomUUID(),
+				direction: "upload",
+				name: path,
+				size,
+				bytesTransferred: 0,
+				status: "error",
+				paused: false,
+				parentUuid: directory.parentUuid,
+				startedAt: Date.now(),
+				error,
+				batch: batch.ref,
+				retry: { kind: "directory", directories: [directory] },
+				...flagged
+			})
+
+			const evicted = draft.capFinished()
+
+			return { ...draft.result(), rowSpeedSamples: withoutKeys(state.rowSpeedSamples, evicted) }
 		})
 	},
 	skipUploadBatchItems: (id, count, bytes) => {

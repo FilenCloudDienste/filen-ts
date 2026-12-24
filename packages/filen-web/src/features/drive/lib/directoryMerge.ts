@@ -1,5 +1,6 @@
 import { driveKeepBothName, nameCollisionKey } from "@filen/shared"
 import { log } from "@/lib/log"
+import { asErrorDTO, type ErrorDTO } from "@/lib/sdk/errors"
 import { sdkApi } from "@/lib/sdk/client"
 import { narrowItem } from "@/features/drive/lib/item"
 import { cachedListing, isDriveListingCurrent } from "@/features/drive/queries/drive"
@@ -8,7 +9,7 @@ import { heldNamesOf, withClaims, type HeldNames, type NestedPolicy } from "@/fe
 // The lazy recursive check of a directory upload merged into an existing directory. Only a local directory whose name
 // its remote parent already holds needs a listing of its own (one per merged directory, its files waiting only for
 // it); everything below a directory the run created fresh is new and checked against nothing. Every decision is made
-// once the run starts: no prompt mid-run, the merge's one policy (NestedPolicy) answers each clash below it.
+// once the run starts: no prompt mid-run, each merge's one policy (NestedPolicy) answers every clash below it.
 
 // A remote directory the run writes into: `held` the names it held when the run listed it, null for one the run
 // created (nothing to clash with); `allocated` the names the run gave in it so far (local case or NFC variants of
@@ -18,6 +19,8 @@ export interface RunDirectory {
 	readonly uuid: string | null
 	readonly held: HeldNames | null
 	readonly allocated: Set<string>
+	// Why the names of an existing directory are unknown: its listing failed (`held` null then too).
+	readonly unlisted?: ErrorDTO
 }
 
 export interface DirectoryMergeDeps {
@@ -55,8 +58,8 @@ export class RunDirectories {
 		return this.directory(uuid, false)
 	}
 
-	// A directory that existed: listed once, with the names uploads of this tab claim in it. A listing that fails
-	// leaves it unchecked, as a fresh one: an upload is never blocked by its check.
+	// A directory that existed: listed once, with the names uploads of this tab claim in it. A listing that fails says
+	// so (`unlisted`): only Replace may go on without knowing what the directory holds.
 	public merged(uuid: string): Promise<RunDirectory> {
 		return this.directory(uuid, true)
 	}
@@ -69,17 +72,17 @@ export class RunDirectories {
 		}
 
 		const directory = (async (): Promise<RunDirectory> => {
-			let held: HeldNames | null = null
-
-			if (list && uuid !== null) {
-				try {
-					held = withClaims(await this.deps.listDirectory(uuid), uuid)
-				} catch (e) {
-					log.warn("upload", "directory merge: listing failed, its files are not checked", uuid, e)
-				}
+			if (!list || uuid === null) {
+				return { uuid, held: null, allocated: new Set() }
 			}
 
-			return { uuid, held, allocated: new Set() }
+			try {
+				return { uuid, held: withClaims(await this.deps.listDirectory(uuid), uuid), allocated: new Set() }
+			} catch (e) {
+				log.warn("upload", "directory merge: listing failed", uuid, e)
+
+				return { uuid, held: null, allocated: new Set(), unlisted: asErrorDTO(e) }
+			}
 		})()
 
 		this.directories.set(uuid ?? "", directory)

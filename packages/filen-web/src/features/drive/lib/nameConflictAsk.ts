@@ -14,7 +14,8 @@ export interface NameConflictAsk {
 	// The directory written into, by name.
 	readonly destination: string
 	readonly conflicts: readonly NameConflict[]
-	// Whether a replaced file's previous version stays in its versions (the account's setting).
+	// Whether a replaced file's previous version stays in its versions: always for a move, by the account's setting for an
+	// upload.
 	readonly versioning: boolean
 	// null: dismissed, every conflict skipped.
 	readonly settle: (answer: ConflictAnswer | null) => void
@@ -79,7 +80,7 @@ export function askNameConflicts({
 					operation,
 					destination: destinationLabel(parentUuid),
 					conflicts,
-					versioning: accountQueryGet()?.versioningEnabled !== false,
+					versioning: operation === "move" || accountQueryGet()?.versioningEnabled !== false,
 					settle: answer => {
 						if (current === ask) {
 							publish(null)

@@ -10,7 +10,8 @@ import { plainErrorDTO } from "@/lib/sdk/errors"
 import { makeTransfer } from "@/tests/fixtures/transfers"
 import "@/lib/i18n"
 
-const { startUploads, startDownloads, nativeAvailable, toast } = vi.hoisted(() => ({
+const { startUploads, startDownloads, retryDirectoryUploads, nativeAvailable, toast } = vi.hoisted(() => ({
+	retryDirectoryUploads: vi.fn(() => Promise.resolve()),
 	startUploads: vi.fn(() => Promise.resolve()),
 	startDownloads: vi.fn(() => Promise.resolve()),
 	nativeAvailable: vi.fn(() => false),
@@ -20,11 +21,11 @@ const { startUploads, startDownloads, nativeAvailable, toast } = vi.hoisted(() =
 vi.mock("sonner", () => ({ toast }))
 vi.mock("@/features/drive/lib/upload", () => ({ startUploads }))
 // The real nativeTransfers loads this; its module scope reads the upload module's deps, which the mock above leaves out.
-vi.mock("@/features/drive/lib/uploadDirectory", () => ({ startDirectoryUpload: vi.fn() }))
+vi.mock("@/features/drive/lib/uploadDirectory", () => ({ startDirectoryUpload: vi.fn(), retryDirectoryUploads }))
 vi.mock("@/features/drive/lib/download", () => ({ startDownloads }))
 vi.mock("@/features/transfers/lib/nativeHost", () => ({ nativeTransfersAvailable: nativeAvailable }))
 
-import { useTransfersStore, type Transfer } from "@/features/transfers/store/useTransfersStore"
+import { useTransfersStore, type FailedDirectory, type Transfer } from "@/features/transfers/store/useTransfersStore"
 import { canRetry, canUploadAgain, retryFailedRuns } from "@/features/transfers/lib/retry"
 import { retryTransfers, uploadAgain } from "@/features/transfers/lib/retryActions"
 import { settleTransferFailure } from "@/features/transfers/lib/settle"
@@ -61,6 +62,14 @@ function failedUpload(id: string, parentUuid: string | null, handle: File | unde
 		error: plainErrorDTO("nope"),
 		...(handle === undefined ? {} : { retry: { kind: "upload", file: handle } })
 	})
+}
+
+function failedDirectory(name: string): FailedDirectory {
+	return { parentUuid: PARENT, name, nested: "keepBoth", remoteNames: new Map(), dirs: [], files: [] }
+}
+
+function failedDirectoryRow(id: string, directories: FailedDirectory[]): Transfer {
+	return makeTransfer({ id, status: "error", parentUuid: PARENT, batch: RUN, retry: { kind: "directory", directories } })
 }
 
 function ids(): string[] {
@@ -130,6 +139,22 @@ describe("retryTransfers", () => {
 		expect(startDownloads).toHaveBeenCalledExactlyOnceWith([ITEM], { autoRestarted: true })
 	})
 
+	it("re-runs every failed directory in one start, its origin with it, beside the failed files", () => {
+		const a = file("a")
+		const [x, y, z] = [failedDirectory("x"), failedDirectory("y"), failedDirectory("z")]
+		const rows = [failedDirectoryRow("d1", [x]), failedUpload("a", PARENT, a), failedDirectoryRow("d2", [y, z])]
+		useTransfersStore.setState({ transfers: rows })
+
+		expect(rows.every(canRetry)).toBe(true)
+		expect(rows.some(canUploadAgain)).toBe(false)
+
+		retryTransfers(rows, { autoRestarted: true })
+
+		expect(retryDirectoryUploads).toHaveBeenCalledExactlyOnceWith([x, y, z], { autoRestarted: true })
+		expect(startUploads).toHaveBeenCalledExactlyOnceWith([a], PARENT, { autoRestarted: true })
+		expect(ids()).toEqual([])
+	})
+
 	it("retries a failed upload on desktop through startUploads, carrying the auto-restart origin", () => {
 		nativeAvailable.mockReturnValue(true)
 		const a = file("a.txt")
@@ -170,6 +195,20 @@ describe("retryFailedRuns", () => {
 
 		expect(start).toHaveBeenCalledExactlyOnceWith([a], PARENT)
 		expect(ids()).toEqual(["other-run"])
+	})
+
+	it("offers the retry when only directories failed", () => {
+		const x = failedDirectory("x")
+		useTransfersStore.setState({ transfers: [failedDirectoryRow("d", [x])] })
+
+		const start = vi.fn()
+		const startDirectories = vi.fn()
+
+		retryFailedRuns(new Set([RUN.id]), start, startDirectories)?.()
+
+		expect(startDirectories).toHaveBeenCalledExactlyOnceWith([x])
+		expect(start).not.toHaveBeenCalled()
+		expect(ids()).toEqual([])
 	})
 
 	it("offers nothing when no failed row can be retried", () => {

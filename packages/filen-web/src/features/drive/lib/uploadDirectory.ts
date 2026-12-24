@@ -14,7 +14,14 @@ import { sdkApi } from "@/lib/sdk/client"
 import { runCreateDirectory, type CreateDirectoryDeps } from "@/features/drive/lib/createDirectory"
 import type { DriveItem } from "@/features/drive/lib/item"
 import { claimUploadName } from "@/features/drive/lib/uploadClaims"
-import { findNameConflicts, namesHeldIn, resolveNames, withClaims, type NestedPolicy } from "@/features/drive/lib/nameConflicts"
+import {
+	findNameConflicts,
+	namesHeldIn,
+	nestedPolicyOf,
+	resolveNames,
+	withClaims,
+	type NestedPolicy
+} from "@/features/drive/lib/nameConflicts"
 import { askNameConflicts } from "@/features/drive/lib/nameConflictAsk"
 import {
 	defaultDirectoryMergeDeps,
@@ -37,10 +44,18 @@ import {
 	withUploadName,
 	type RunUploadDeps,
 	type UploadRename,
+	type QuotaStop,
 	type UploadBatchControl,
 	type UploadOutcome
 } from "@/features/drive/lib/upload"
-import { useTransfersStore, type UploadBatchRef, type UploadBatchTotals } from "@/features/transfers/store/useTransfersStore"
+import { networkFailureTime } from "@/features/transfers/lib/settle"
+import {
+	useTransfersStore,
+	type FailedDirectory,
+	type RetryOrigin,
+	type UploadBatchRef,
+	type UploadBatchTotals
+} from "@/features/transfers/store/useTransfersStore"
 import {
 	defaultHeicUploadDeps,
 	heicUploadConversionEnabled,
@@ -50,7 +65,7 @@ import {
 	type HeicUploadDeps
 } from "@/features/drive/lib/heicUpload"
 import { batchListingPatches, driveListingQueryUpdate } from "@/features/drive/queries/drive"
-import { checkUploadQuota, refuseForQuota } from "@/features/drive/lib/quota"
+import { checkUploadQuota, ensureUploadQuota, refuseForQuota } from "@/features/drive/lib/quota"
 
 // Directory upload: pick/drop a whole directory and recreate its sub-directory tree in the current
 // listing, uploading every file into its recreated parent. The wasm SDK has no recursive-upload
@@ -58,7 +73,39 @@ import { checkUploadQuota, refuseForQuota } from "@/features/drive/lib/quota"
 // parent-before-child via runCreateDirectory (createDirectory.ts — the RAW worker op only caches
 // worker-side, it never patches the query cache, so a created sub-directory would stay invisible
 // until a refetch), then fans the files out through runUpload (upload.ts). Each top-level directory is
-// one run with one row, which its files move; only a file that fails gets a row of its own.
+// one run with one row, which its files move; only a file that fails, or a directory that fails with all of its tree, gets
+// a row of its own.
+
+// A top-level entry's key: the first segment of every path below it, its name unless another entry of the same drop has
+// that name (dropped from two directories), told apart by a mark no name can hold. The key addresses the entry in the walk,
+// the plan and the runs; pickedPath takes the mark off again for every name that leaves them.
+const KEY_MARK = "\u0000"
+
+function topLevelKey(name: string, taken: { has: (key: string) => boolean; size: number }): string {
+	return taken.has(name) ? `${name}${KEY_MARK}${String(taken.size)}` : name
+}
+
+function topLevelKeys(entries: readonly FileSystemEntry[]): string[] {
+	const keys = new Set<string>()
+
+	for (const entry of entries) {
+		keys.add(topLevelKey(entry.name, keys))
+	}
+
+	return [...keys]
+}
+
+function pickedPath(path: string): string {
+	const mark = path.indexOf(KEY_MARK)
+
+	if (mark === -1) {
+		return path
+	}
+
+	const rest = path.indexOf("/", mark)
+
+	return rest === -1 ? path.slice(0, mark) : path.slice(0, mark) + path.slice(rest)
+}
 
 // ---------------------------------------------------------------------------
 // collectDirectoryUploads — normalize both directory-pick shapes into one flat file list (each
@@ -67,6 +114,7 @@ import { checkUploadQuota, refuseForQuota } from "@/features/drive/lib/quota"
 
 export interface CollectedFile {
 	file: File
+	// Its first segment is its top-level entry's key (topLevelKey).
 	relPath: string
 	// A top-level file's name from its conflict (Keep both).
 	rename?: UploadRename | undefined
@@ -81,6 +129,8 @@ export interface CollectedDirectoryUpload {
 	// Entries the browser could not read (a file or sub-directory removed after the drop, an unreadable
 	// sub-directory): each is left out, subtree and all, and counted as one failure in the summary.
 	skipped: number
+	// `skipped` by the top-level entry they are in, by key.
+	skippedIn?: ReadonlyMap<string, number>
 }
 
 // The two shapes a directory pick arrives in: a `webkitdirectory` file input's FileList, already
@@ -151,6 +201,7 @@ async function collectFromEntries(
 	const dirs = new Set<string>()
 	let files: CollectedFile[] = []
 	let skipped = 0
+	const skippedIn = new Map<string, number>()
 	let firstError: { error: unknown } | undefined
 	const cancelled = new Set<string>()
 
@@ -173,9 +224,16 @@ async function collectFromEntries(
 	}
 
 	function skip(relPath: string, e: unknown): void {
-		log.warn("upload", "directory walk: skipped unreadable entry", relPath, e)
+		if (stopped(relPath)) {
+			return
+		}
+
+		log.warn("upload", "directory walk: skipped unreadable entry", pickedPath(relPath), e)
+
+		const top = topLevelOf(relPath) ?? relPath
 
 		skipped += 1
+		skippedIn.set(top, (skippedIn.get(top) ?? 0) + 1)
 		firstError ??= { error: e }
 	}
 
@@ -227,13 +285,15 @@ async function collectFromEntries(
 		}
 	}
 
-	await Promise.all(entries.map(entry => walk(entry, entry.name)))
+	const keys = topLevelKeys(entries)
+
+	await Promise.all(entries.map((entry, index) => walk(entry, keys[index] ?? entry.name)))
 
 	if (dirs.size === 0 && files.length === 0 && firstError !== undefined) {
 		throw firstError.error
 	}
 
-	return { dirs: [...dirs], files, skipped }
+	return { dirs: [...dirs], files, skipped, ...(skipped === 0 ? {} : { skippedIn }) }
 }
 
 // FileSystemEntry's isDirectory/isFile are plain booleans, not literal-typed discriminants — TS
@@ -343,34 +403,76 @@ function topLevelOf(relPath: string): string | null {
 	return index === -1 ? null : relPath.slice(0, index)
 }
 
-// `directoryRuns`: runs startDirectoryUpload already started for top-level directories while they were
-// walked, by name. `merges`: the top-level directories merged into the existing directory of their name, by name, with
-// that directory's row when a listing held it; below them, `nested` answers every name already taken (directoryMerge.ts).
-export async function runDirectoryUpload(
-	deps: RunDirectoryUploadDeps,
-	args: {
-		rootParentUuid: string | null
-		dirs: string[]
-		files: CollectedFile[]
-		skipped?: number
-		directoryRuns?: ReadonlyMap<string, UploadBatchRef>
-		merges?: ReadonlyMap<string, DriveItem | undefined>
-		nested?: NestedPolicy
-		// Local name to upload name, for the names the SDK refuses (remoteNameMap). Paths stay local.
-		remoteNames?: ReadonlyMap<string, string>
-	}
-): Promise<void> {
-	const { rootParentUuid, dirs, files, skipped = 0 } = args
+export interface DirectoryTree {
+	rootParentUuid: string | null
+	dirs: string[]
+	files: CollectedFile[]
+	skipped?: number
+	// Runs startDirectoryUpload already started for top-level directories while they were walked, by key.
+	directoryRuns?: ReadonlyMap<string, UploadBatchRef>
+	// The top-level directories merged into the existing directory of their name, by key, with that directory's row when a
+	// listing held it.
+	merges?: ReadonlyMap<string, DriveItem | undefined>
+	// What answers every name already taken below them (directoryMerge.ts): one policy, or each directory's own by key.
+	nested?: NestedPolicy | ReadonlyMap<string, NestedPolicy>
+	// Local name to upload name, for the names the SDK refuses (remoteNameMap). Paths stay local.
+	remoteNames?: ReadonlyMap<string, string>
+	// How a re-run started (retryActions.ts): an auto-restart's failures are not restarted again.
+	origin?: RetryOrigin | undefined
+}
 
-	if (dirs.length === 0 && files.length === 0 && skipped === 0) {
+export async function runDirectoryUpload(deps: RunDirectoryUploadDeps, tree: DirectoryTree): Promise<void> {
+	await runDirectoryUploads(deps, [tree])
+}
+
+// Several trees, each into its own directory, as one upload: one summary, one reaction to a storage refusal.
+async function runDirectoryUploads(deps: RunDirectoryUploadDeps, picked: readonly DirectoryTree[]): Promise<void> {
+	const trees = picked.filter(tree => tree.dirs.length > 0 || tree.files.length > 0 || (tree.skipped ?? 0) > 0)
+
+	if (trees.length === 0) {
 		return
 	}
 
+	const quotaStop = newQuotaStop()
+	const outcomes = await Promise.all(trees.map(tree => uploadTree(deps, tree, quotaStop)))
+	const succeeded = outcomes.reduce((sum, outcome) => sum + outcome.succeeded, 0)
+	const failed = outcomes.reduce((sum, outcome) => sum + outcome.failed, 0)
+	const runIds = new Set(outcomes.flatMap(outcome => outcome.runIds))
+
+	toastSummary(
+		succeeded,
+		failed,
+		{
+			complete: "transfers:transfersDirectoryUploadSummaryComplete",
+			withFailures: "transfers:transfersDirectoryUploadSummaryCompleteWithFailures"
+		},
+		{ retry: failed > 0 ? retryFailedRuns(runIds, startUploadsAgain, startDirectoriesAgain) : undefined }
+	)
+
+	if (quotaStop.refusal !== undefined) {
+		const react = deps.onStorageRefusal ?? reactToStorageRefusal
+
+		react()
+	}
+}
+
+async function uploadTree(
+	deps: RunDirectoryUploadDeps,
+	args: DirectoryTree,
+	quotaStop: QuotaStop
+): Promise<{ succeeded: number; failed: number; runIds: string[] }> {
+	const { rootParentUuid, dirs, files, skipped = 0, nested } = args
 	const merges = args.merges ?? new Map<string, DriveItem | undefined>()
-	const policy = args.nested ?? "replace"
+	// The policy the user answered for the top-level directory a path is in; undefined when none was asked.
+	const answeredPolicy = (relPath: string): NestedPolicy | undefined =>
+		typeof nested === "string" ? nested : nested?.get(topLevelOf(relPath) ?? relPath)
 	const remoteNames = args.remoteNames ?? new Map<string, string>()
 	const remote = (local: string): string => remoteNames.get(local) ?? local
-	const remotePath = (relPath: string): string => (remoteNames.size === 0 ? relPath : relPath.split("/").map(remote).join("/"))
+	const remotePath = (relPath: string): string => {
+		const path = pickedPath(relPath)
+
+		return remoteNames.size === 0 ? path : path.split("/").map(remote).join("/")
+	}
 	// Why a directory failed, which every item under it fails with.
 	const dirFailures = new Map<string, ErrorDTO>()
 	const runDirectories = new RunDirectories(deps.merge ?? defaultDirectoryMergeDeps)
@@ -400,7 +502,7 @@ export async function runDirectoryUpload(
 	if (batches !== undefined) {
 		for (const relPath of dirs) {
 			if (topLevelOf(relPath) === null) {
-				directoryRuns.set(relPath, args.directoryRuns?.get(relPath) ?? newUploadBatchRef(rootParentUuid, relPath))
+				directoryRuns.set(relPath, args.directoryRuns?.get(relPath) ?? newUploadBatchRef(rootParentUuid, pickedPath(relPath)))
 			}
 		}
 
@@ -477,11 +579,78 @@ export async function runDirectoryUpload(
 		return parentPath === null ? rootDirectory : (dirResults.get(parentPath) ?? Promise.resolve(undefined))
 	}
 
+	// What lies directly in each directory, by its path; read only once a directory failed.
+	let children: Map<string | null, { dirs: string[]; files: CollectedFile[] }> | undefined
+
+	function childrenOf(relPath: string): { dirs: string[]; files: CollectedFile[] } | undefined {
+		if (children === undefined) {
+			children = new Map()
+
+			for (const dir of dirs) {
+				childrenIn(children, dirnameOf(dir)).dirs.push(dir)
+			}
+
+			for (const file of files) {
+				childrenIn(children, dirnameOf(file.relPath)).files.push(file)
+			}
+		}
+
+		return children.get(relPath)
+	}
+
+	// Everything below a directory that failed, by path relative to it.
+	function subtreeOf(relPath: string): Pick<FailedDirectory, "dirs" | "files"> {
+		const from = relPath.length + 1
+		const below: string[] = [relPath]
+		const filesBelow: { file: File; relPath: string }[] = []
+
+		for (const dir of below) {
+			const inside = childrenOf(dir)
+
+			for (const child of inside?.dirs ?? []) {
+				below.push(child)
+			}
+
+			for (const entry of inside?.files ?? []) {
+				filesBelow.push({ file: entry.file, relPath: entry.relPath.slice(from) })
+			}
+		}
+
+		return { dirs: below.slice(1).map(dir => dir.slice(from)), files: filesBelow }
+	}
+
+	// `relPath` could not be created or listed: it fails here, and everything below it with the same reason as its turn
+	// comes. The run keeps the whole of it to be run again into `parentUuid`, the directory it was to go into.
+	function failDirectory(relPath: string, parentUuid: string | null, name: string, error: ErrorDTO): void {
+		const run = directoryRunOf(relPath)
+
+		failedDirs += 1
+		dirFailures.set(relPath, error)
+
+		if (run === undefined) {
+			return
+		}
+
+		batches?.fail(run.id, 1, error)
+
+		if (batches?.failDirectory !== undefined && !isCancelled(run)) {
+			batches.failDirectory(
+				run.id,
+				pickedPath(relPath),
+				// Where no conflict was answered, a run again later must not replace what it finds.
+				{ parentUuid, name, nested: answeredPolicy(relPath) ?? "keepBoth", remoteNames, ...subtreeOf(relPath) },
+				error,
+				networkFailureTime(error, args.origin ?? {})
+			)
+		}
+	}
+
 	const orderedDirs = [...dirs].sort((a, b) => pathSegmentDepth(a) - pathSegmentDepth(b))
 
 	for (const relPath of orderedDirs) {
 		const local = basenameOf(relPath)
-		const name = remote(local)
+		const name = remote(pickedPath(local))
+		const policy = answeredPolicy(relPath) ?? "replace"
 		const claimKey = nameCollisionKey(remotePath(relPath))
 		const earlierClaim = nameClaims.get(claimKey)
 		const topLevel = topLevelOf(relPath) === null
@@ -536,33 +705,45 @@ export async function runDirectoryUpload(
 					batches?.created(run.id, existing)
 				}
 
+				const directory = await runDirectories.merged(decision.uuid)
+
+				if (directory.unlisted !== undefined && policy !== "replace") {
+					failDirectory(relPath, parent.uuid, name, directory.unlisted)
+
+					return undefined
+				}
+
 				mergedUuids.push(decision.uuid)
 
-				return await runDirectories.merged(decision.uuid)
+				return directory
 			}
 
-			const outcome = await runCreateDirectory(deps.createDirectory, parent.uuid, decision.action === "create" ? decision.name : name)
+			const createdName = decision.action === "create" ? decision.name : name
+			const outcome = await runCreateDirectory(deps.createDirectory, parent.uuid, createdName)
 
 			if (outcome.status === "error") {
-				failedDirs += 1
-				dirFailures.set(relPath, outcome.dto)
-
-				if (run !== undefined) {
-					batches?.fail(run.id, 1, outcome.dto)
-				}
+				failDirectory(relPath, parent.uuid, createdName, outcome.dto)
 
 				return undefined
 			}
 
 			const uuid = outcome.item.data.uuid
 
-			createdUuids.push(uuid)
-
 			if (run !== undefined && topLevel) {
 				batches?.created(run.id, outcome.item)
 			}
 
-			return await (decision.action === "merge" ? runDirectories.merged(uuid) : runDirectories.fresh(uuid))
+			const directory = await (decision.action === "merge" ? runDirectories.merged(uuid) : runDirectories.fresh(uuid))
+
+			if (directory.unlisted !== undefined && policy !== "replace") {
+				failDirectory(relPath, parent.uuid, createdName, directory.unlisted)
+
+				return undefined
+			}
+
+			createdUuids.push(uuid)
+
+			return directory
 		})()
 
 		dirResults.set(relPath, created)
@@ -585,7 +766,6 @@ export async function runDirectoryUpload(
 
 	// Files fan out in parallel — no JS queue/semaphore, same rationale as startUploads: the SDK's own
 	// Tower layer throttles real upload concurrency, never reimplemented here.
-	const quotaStop = newQuotaStop()
 	const [fileOutcomes] = await Promise.all([
 		Promise.all(
 			files.map(async ({ file: picked, relPath, rename }): Promise<UploadOutcome["status"] | "skipped"> => {
@@ -619,7 +799,7 @@ export async function runDirectoryUpload(
 				// A top-level file's name was settled with its conflict, before the run.
 				if (dirnameOf(relPath) !== null) {
 					const planned = convert && isHeicUploadName(file.name) ? renameToJpg(file.name) : file.name
-					const decision = nestedFileDecision(parent, planned, policy)
+					const decision = nestedFileDecision(parent, planned, answeredPolicy(relPath) ?? "replace")
 
 					if (decision.action === "skip") {
 						skipFile(run, file.size)
@@ -633,22 +813,29 @@ export async function runDirectoryUpload(
 
 				try {
 					// renameToJpg only rewrites file.name; `relPath` is untouched and still resolved the parent above.
-					return await withConvertedHeic(deps.heic.convert, file, convert, async prepared => {
-						if (isCancelled(run)) {
-							return "cancelled"
-						}
+					return await withConvertedHeic(
+						deps.heic.convert,
+						file,
+						convert,
+						async prepared => {
+							if (isCancelled(run)) {
+								return "cancelled"
+							}
 
-						return (
-							await runUpload(deps.upload, {
-								parentUuid: parent.uuid,
-								file: withUploadName(prepared, uploadRename),
-								batch: run,
-								name: relPath,
-								quotaStop,
-								...(run === undefined ? {} : { counted: file.size })
-							})
-						).status
-					})
+							return (
+								await runUpload(deps.upload, {
+									parentUuid: parent.uuid,
+									file: withUploadName(prepared, uploadRename),
+									batch: run,
+									name: pickedPath(relPath),
+									quotaStop,
+									origin: args.origin,
+									...(run === undefined ? {} : { counted: file.size })
+								})
+							).status
+						},
+						() => isCancelled(run) || quotaStop.refusal !== undefined
+					)
 				} finally {
 					release?.()
 				}
@@ -671,26 +858,26 @@ export async function runDirectoryUpload(
 		deps.upload.invalidateDirectorySizes?.(rootParentUuid, mergedUuids.length === 0 ? createdUuids : [...createdUuids, ...mergedUuids])
 	}
 
-	const succeeded = createdUuids.length + uploadedFiles
-	const failed = failedDirs + skipped + fileOutcomes.filter(status => status === "error").length
-
-	const runIds = new Set([...directoryRuns.values(), ...(topLevelFilesRun === undefined ? [] : [topLevelFilesRun])].map(run => run.id))
-
-	toastSummary(
-		succeeded,
-		failed,
-		{
-			complete: "transfers:transfersDirectoryUploadSummaryComplete",
-			withFailures: "transfers:transfersDirectoryUploadSummaryCompleteWithFailures"
-		},
-		{ retry: failed > 0 ? retryFailedRuns(runIds, startUploadsAgain) : undefined }
-	)
-
-	if (quotaStop.refusal !== undefined) {
-		const react = deps.onStorageRefusal ?? reactToStorageRefusal
-
-		react()
+	return {
+		succeeded: createdUuids.length + uploadedFiles,
+		failed: failedDirs + skipped + fileOutcomes.filter(status => status === "error").length,
+		runIds: [...directoryRuns.values(), ...(topLevelFilesRun === undefined ? [] : [topLevelFilesRun])].map(run => run.id)
 	}
+}
+
+function childrenIn(
+	children: Map<string | null, { dirs: string[]; files: CollectedFile[] }>,
+	parentPath: string | null
+): { dirs: string[]; files: CollectedFile[] } {
+	let inside = children.get(parentPath)
+
+	if (inside === undefined) {
+		inside = { dirs: [], files: [] }
+
+		children.set(parentPath, inside)
+	}
+
+	return inside
 }
 
 // ---------------------------------------------------------------------------
@@ -699,7 +886,7 @@ export async function runDirectoryUpload(
 // instead of a flat file list).
 // ---------------------------------------------------------------------------
 
-const defaultDirectoryUploadDeps: RunDirectoryUploadDeps = {
+export const defaultDirectoryUploadDeps: RunDirectoryUploadDeps = {
 	createDirectory: {
 		createDirectory: (parentUuid, name) => sdkApi.createDirectory(parentUuid, name),
 		patchListing: driveListingQueryUpdate
@@ -710,17 +897,94 @@ const defaultDirectoryUploadDeps: RunDirectoryUploadDeps = {
 	batchPatches: batchListingPatches
 }
 
+// Runs failed directories again (retryActions.ts, a summary's Retry failed), each into the directory it was to go into and
+// under the name decided for it then: nothing is asked again. The directory may exist by now (its create landed and only
+// the answer was lost, or it was made since), so unless its files replace anyway it is listed first, as a merge.
+export async function retryDirectoryUploads(directories: readonly FailedDirectory[], origin?: RetryOrigin): Promise<void> {
+	if (directories.length === 0 || refuseOffline()) {
+		return
+	}
+
+	const needed = directories.filter(directory => directory.nested !== "skip").flatMap(directory => directory.files)
+
+	if (!(await ensureUploadQuota(sumBytes(needed.map(entry => entry.file.size))))) {
+		return
+	}
+
+	toastTransferStarted({ direction: "upload", name: directories[0]?.name ?? "", count: directories.length, noun: "items" })
+
+	const releases = directories.map(directory => claimUploadName(directory.parentUuid, directory.name, "directory"))
+
+	try {
+		await runDirectoryUploads(defaultDirectoryUploadDeps, retryTrees(directories, origin))
+	} finally {
+		for (const release of releases) {
+			release()
+		}
+	}
+}
+
+function startDirectoriesAgain(directories: FailedDirectory[]): void {
+	void retryDirectoryUploads(directories)
+}
+
+// One tree per parent, so that two directories naming one remote directory share it as they did in their first run.
+function retryTrees(directories: readonly FailedDirectory[], origin: RetryOrigin | undefined): DirectoryTree[] {
+	const trees = new Map<string | null, ReturnType<typeof emptyRetryTree>>()
+
+	for (const { parentUuid, name, nested, remoteNames, dirs, files } of directories) {
+		const tree = trees.get(parentUuid) ?? emptyRetryTree(parentUuid, origin)
+		const key = topLevelKey(name, tree.nested)
+
+		trees.set(parentUuid, tree)
+		tree.nested.set(key, nested)
+		tree.dirs.push(key)
+
+		if (nested !== "replace") {
+			tree.merges.set(key, undefined)
+		}
+
+		for (const dir of dirs) {
+			tree.dirs.push(`${key}/${dir}`)
+		}
+
+		for (const { file, relPath } of files) {
+			tree.files.push({ file, relPath: `${key}/${relPath}` })
+		}
+
+		for (const [local, remote] of remoteNames) {
+			tree.remoteNames.set(local, remote)
+		}
+	}
+
+	return [...trees.values()]
+}
+
+function emptyRetryTree(rootParentUuid: string | null, origin: RetryOrigin | undefined) {
+	return {
+		rootParentUuid,
+		origin,
+		dirs: new Array<string>(),
+		files: new Array<CollectedFile>(),
+		merges: new Map<string, undefined>(),
+		nested: new Map<string, NestedPolicy>(),
+		remoteNames: new Map<string, string>()
+	} satisfies DirectoryTree
+}
+
 // A drop's top-level directories, each a run whose row shows from the drop on, scanning while its tree is
 // walked. A picked directory's files are known at once, so it needs none.
 function scanningRuns(input: DirectoryUploadInput, rootParentUuid: string | null): Map<string, UploadBatchRef> {
 	const runs = new Map<string, UploadBatchRef>()
 
 	if (input.kind === "entries") {
-		for (const entry of input.entries) {
-			if (entry.isDirectory && !runs.has(entry.name) && !isOsJunkName(entry.name)) {
+		const keys = topLevelKeys(input.entries)
+
+		for (const [index, entry] of input.entries.entries()) {
+			if (entry.isDirectory && !isOsJunkName(entry.name)) {
 				const ref = newUploadBatchRef(rootParentUuid, entry.name)
 
-				runs.set(entry.name, ref)
+				runs.set(keys[index] ?? entry.name, ref)
 				uploadBatchControl.start(ref, { files: 0, bytes: 0 }, { scanning: true })
 			}
 		}
@@ -848,10 +1112,13 @@ async function uploadCollected({
 		return
 	}
 
-	// Checked before any sub-directory is created, so a blocked upload leaves nothing behind.
+	// Checked before any sub-directory is created, so a blocked upload leaves nothing behind. The files of a directory
+	// merged with Skip are left out, as those it already holds need no storage and only its listings tell which: such a
+	// merge that does not fit is stopped by the server instead, part of it uploaded.
 	// The names below the top level are resolved alongside the quota check; the plan resolved the top level's.
+	const needed = collected.files.filter(entry => plan.nested.get(topLevelOf(entry.relPath) ?? "") !== "skip")
 	const [verdict, nestedNames] = await Promise.all([
-		checkUploadQuota(sumBytes(collected.files.map(entry => entry.file.size))),
+		checkUploadQuota(sumBytes(needed.map(entry => entry.file.size))),
 		remoteNameMap(nestedPathNames(collected))
 	])
 
@@ -868,7 +1135,10 @@ async function uploadCollected({
 	if (topLevel.length === 0) {
 		toast.dismiss(scanningToastId)
 	} else {
-		toastTransferStarted({ direction: "upload", name: topLevel[0] ?? "", count: topLevel.length, noun: "items" }, scanningToastId)
+		toastTransferStarted(
+			{ direction: "upload", name: pickedPath(topLevel[0] ?? ""), count: topLevel.length, noun: "items" },
+			scanningToastId
+		)
 	}
 
 	await runDirectoryUpload(defaultDirectoryUploadDeps, {
@@ -896,14 +1166,19 @@ function* nestedPathNames(collected: CollectedDirectoryUpload): Generator<string
 	}
 }
 
-// The collected tree without the top-level directories named in `names`.
-function withoutTopLevel(collected: CollectedDirectoryUpload, names: ReadonlySet<string>): CollectedDirectoryUpload {
-	const kept = (relPath: string): boolean => !names.has(topLevelOf(relPath) ?? relPath)
+// The collected tree without the top-level entries of `keys`, what could not be read of them included.
+function withoutTopLevel(collected: CollectedDirectoryUpload, keys: ReadonlySet<string>): CollectedDirectoryUpload {
+	const kept = (relPath: string): boolean => !keys.has(topLevelOf(relPath) ?? relPath)
+	let skipped = collected.skipped
+
+	for (const key of keys) {
+		skipped -= collected.skippedIn?.get(key) ?? 0
+	}
 
 	return {
 		dirs: collected.dirs.filter(kept),
 		files: collected.files.filter(entry => kept(entry.relPath)),
-		skipped: collected.skipped
+		skipped
 	}
 }
 
@@ -934,6 +1209,7 @@ function renameTopLevel(collected: CollectedDirectoryUpload, plan: TopLevelPlan)
 
 // One top-level entry of a pick or a drop, as it will be named in the target: a HEIC file's converted name.
 interface TopLevelCandidate {
+	// Its key (topLevelKey).
 	local: string
 	name: string
 	isDirectory: boolean
@@ -942,9 +1218,11 @@ interface TopLevelCandidate {
 // A drop's entries as dropped; a picked directory's one top-level directory (every file's path starts with it).
 function topLevelCandidates(input: DirectoryUploadInput): { local: string; isDirectory: boolean }[] {
 	if (input.kind === "entries") {
+		const keys = topLevelKeys(input.entries)
+
 		return input.entries
-			.filter(entry => !isOsJunkName(entry.name))
-			.map(entry => ({ local: entry.name, isDirectory: entry.isDirectory }))
+			.map((entry, index) => ({ local: keys[index] ?? entry.name, isDirectory: entry.isDirectory }))
+			.filter(entry => !isOsJunkName(pickedPath(entry.local)))
 	}
 
 	const seen = new Map<string, boolean>()
@@ -960,14 +1238,15 @@ function topLevelCandidates(input: DirectoryUploadInput): { local: string; isDir
 	return [...seen].map(([local, isDirectory]) => ({ local, isDirectory }))
 }
 
-// What the top-level conflicts were answered with, by local name. `release` gives up the claims on the top-level names,
+// What the top-level conflicts were answered with, by key. `release` gives up the claims on the top-level names,
 // once the upload ended.
 interface TopLevelPlan {
 	readonly skip: ReadonlySet<string>
 	readonly directoryRenames: ReadonlyMap<string, string>
 	readonly fileRenames: ReadonlyMap<string, UploadRename>
 	readonly merges: ReadonlyMap<string, DriveItem | undefined>
-	readonly nested: NestedPolicy
+	// Each merge's policy.
+	readonly nested: ReadonlyMap<string, NestedPolicy>
 	// Local name to upload name, for the top-level names that change.
 	readonly remoteNames: ReadonlyMap<string, string>
 	readonly release: () => void
@@ -976,8 +1255,12 @@ interface TopLevelPlan {
 // Checks the top-level names against the target (startUploads' check) and asks about the conflicts. Never throws:
 // without a listing to check against, everything uploads as picked.
 async function planTopLevel(parentUuid: string | null, entries: { local: string; isDirectory: boolean }[]): Promise<TopLevelPlan> {
-	const remoteNames = await remoteNameMap(entries.map(entry => entry.local))
-	const named = entries.map(entry => ({ ...entry, remote: remoteNames.get(entry.local) ?? entry.local }))
+	const remoteNames = await remoteNameMap(entries.map(entry => pickedPath(entry.local)))
+	const named = entries.map(entry => {
+		const local = pickedPath(entry.local)
+
+		return { ...entry, remote: remoteNames.get(local) ?? local }
+	})
 	const convertHeic = named.some(entry => !entry.isDirectory && isHeicUploadName(entry.remote))
 		? await defaultHeicUploadDeps.readPreference().catch(() => false)
 		: false
@@ -993,15 +1276,13 @@ async function planTopLevel(parentUuid: string | null, entries: { local: string;
 	const directoryRenames = new Map<string, string>()
 	const fileRenames = new Map<string, UploadRename>()
 	const merges = new Map<string, DriveItem | undefined>()
-	let nested: NestedPolicy = "replace"
+	const nested = new Map<string, NestedPolicy>()
 
 	if (held !== null && conflicts.length > 0) {
 		const answer = await askNameConflicts({ operation: "upload", parentUuid, conflicts })
 		const names = resolveNames({ candidates, held, conflicts, answer })
 
-		nested = answer?.nested ?? nested
-
-		for (const { index } of conflicts) {
+		for (const [position, { index }] of conflicts.entries()) {
 			const candidate = candidates[index]
 			const name = names[index]
 
@@ -1028,6 +1309,10 @@ async function planTopLevel(parentUuid: string | null, entries: { local: string;
 					break
 				case "merge":
 					merges.set(candidate.local, held.get(nameCollisionKey(candidate.name))?.item)
+
+					if (answer !== null) {
+						nested.set(candidate.local, nestedPolicyOf(answer, position))
+					}
 
 					break
 				case "keep":

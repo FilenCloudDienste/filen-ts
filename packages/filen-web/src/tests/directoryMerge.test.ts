@@ -7,6 +7,8 @@ vi.mock("@/queries/client", () => ({ queryClient: new QueryClient() }))
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn(), loading: vi.fn(), dismiss: vi.fn() } }))
 vi.mock("@/features/transfers/lib/transferStartToast", () => ({ toastTransferStarted: vi.fn() }))
 
+import { toast } from "sonner"
+import "@/lib/i18n"
 import { runDirectoryUpload, type RunDirectoryUploadDeps } from "@/features/drive/lib/uploadDirectory"
 import { heldNamesOf, type HeldNames, type NestedPolicy } from "@/features/drive/lib/nameConflicts"
 import { nestedDirectoryDecision, nestedFileDecision, type RunDirectory } from "@/features/drive/lib/directoryMerge"
@@ -92,6 +94,7 @@ async function mergePhotos(policy: NestedPolicy) {
 }
 
 beforeEach(() => {
+	vi.clearAllMocks()
 	discardUploadClaims()
 })
 
@@ -142,6 +145,69 @@ describe("runDirectoryUpload merging into an existing directory", () => {
 
 		expect(h.listDirectory).not.toHaveBeenCalled()
 		expect(h.create).toHaveBeenCalledTimes(2)
+	})
+
+	it("applies each merged directory's own policy", async () => {
+		const h = harness()
+		const other = testUuid("remote-other")
+
+		h.listDirectory.mockResolvedValue(heldNamesOf([item(sdkFile("a.jpg"))]))
+
+		await runDirectoryUpload(h.deps, {
+			rootParentUuid: testUuid("root"),
+			dirs: ["Photos", "Other"],
+			files: ["Photos/a.jpg", "Other/a.jpg"].map(relPath => ({ file: browserFile("a.jpg"), relPath })),
+			merges: new Map([
+				["Photos", item(sdkDir("Photos", PHOTOS))],
+				["Other", item(sdkDir("Other", other))]
+			]),
+			nested: new Map([
+				["Photos", "skip"],
+				["Other", "replace"]
+			])
+		})
+
+		expect(h.upload.mock.calls.map(([parent, , file]) => `${parent ?? "root"}/${file.name}`)).toEqual([`${other}/a.jpg`])
+	})
+
+	it.each(["skip", "keepBoth"] as const)("writes nothing below a directory it could not list under %s", async policy => {
+		const h = harness()
+
+		h.listDirectory.mockImplementation(uuid =>
+			uuid === YEAR ? Promise.reject(new Error("unreachable")) : Promise.resolve(new Map(REMOTE[uuid] ?? []))
+		)
+
+		await runDirectoryUpload(h.deps, {
+			rootParentUuid: testUuid("root"),
+			dirs: ["Photos", "Photos/2024", "Photos/2024/May"],
+			files: ["Photos/new.jpg", "Photos/2024/b.jpg", "Photos/2024/May/c.jpg"].map(relPath => ({
+				file: browserFile(relPath.slice(relPath.lastIndexOf("/") + 1)),
+				relPath
+			})),
+			merges: new Map([["Photos", item(sdkDir("Photos", PHOTOS))]]),
+			nested: policy
+		})
+
+		expect(h.create).not.toHaveBeenCalled()
+		expect(h.upload.mock.calls.map(([parent, , file]) => `${parent ?? "root"}/${file.name}`)).toEqual([`${PHOTOS}/new.jpg`])
+		// The two directories and their two files.
+		expect(vi.mocked(toast.error).mock.lastCall?.[0]).toBe("1 item uploaded, 4 failed")
+	})
+
+	it("still replaces in a directory it could not list under Replace", async () => {
+		const h = harness()
+
+		h.listDirectory.mockRejectedValue(new Error("unreachable"))
+
+		await runDirectoryUpload(h.deps, {
+			rootParentUuid: testUuid("root"),
+			dirs: ["Photos"],
+			files: [{ file: browserFile("a.jpg"), relPath: "Photos/a.jpg" }],
+			merges: new Map([["Photos", item(sdkDir("Photos", PHOTOS))]]),
+			nested: "replace"
+		})
+
+		expect(h.upload.mock.calls.map(([parent, , file]) => `${parent ?? "root"}/${file.name}`)).toEqual([`${PHOTOS}/a.jpg`])
 	})
 
 	it("creates a merged directory a listing did not name (another upload claims it) and lists it then", async () => {

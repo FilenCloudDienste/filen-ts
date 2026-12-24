@@ -32,6 +32,7 @@ function ask(conflicts: NameConflict[], options: { operation?: ConflictOperation
 
 const FILE: NameConflict = { index: 0, name: "a.txt", isDirectory: false, existing: "file" }
 const DIRECTORY: NameConflict = { index: 1, name: "Photos", isDirectory: true, existing: "directory" }
+const SECOND_DIRECTORY: NameConflict = { index: 3, name: "Music", isDirectory: true, existing: "directory" }
 const FILE_ON_DIRECTORY: NameConflict = { index: 2, name: "b", isDirectory: false, existing: "directory" }
 
 describe("NameConflictPrompt", () => {
@@ -83,6 +84,55 @@ describe("NameConflictPrompt", () => {
 		fireEvent.click(screen.getByRole("button", { name: "Replace" }))
 
 		expect(settle).toHaveBeenCalledExactlyOnceWith({ choices: ["replace", "merge", "keepBoth"], nested: "replace" })
+	})
+
+	it("keeps the policy each directory was merged with", () => {
+		const { value, settle } = ask([DIRECTORY, SECOND_DIRECTORY])
+
+		render(<NameConflictPrompt ask={value} />)
+
+		fireEvent.click(screen.getByRole("radio", { name: "Skip them" }))
+		fireEvent.click(screen.getByRole("button", { name: "Merge" }))
+		fireEvent.click(screen.getByRole("radio", { name: "Replace them" }))
+		fireEvent.click(screen.getByRole("button", { name: "Merge" }))
+
+		expect(settle).toHaveBeenCalledExactlyOnceWith({ choices: ["merge", "merge"], nested: ["skip", "replace"] })
+	})
+
+	it.each(["Skip", "Escape"])("leaves the first directory's policy alone when the second ends with %s", ending => {
+		const { value, settle } = ask([DIRECTORY, SECOND_DIRECTORY])
+
+		render(<NameConflictPrompt ask={value} />)
+
+		fireEvent.click(screen.getByRole("radio", { name: "Skip them" }))
+		fireEvent.click(screen.getByRole("button", { name: "Merge" }))
+		// The next directory starts at the last policy.
+		expect(screen.getByRole("radio", { name: "Skip them" }).getAttribute("aria-checked")).toBe("true")
+		fireEvent.click(screen.getByRole("radio", { name: "Replace them" }))
+
+		if (ending === "Skip") {
+			fireEvent.click(screen.getByRole("button", { name: "Skip" }))
+		} else {
+			fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" })
+		}
+
+		expect(settle).toHaveBeenCalledExactlyOnceWith({ choices: ["merge", "skip"], nested: "skip" })
+	})
+
+	it("applies the policy to every remaining directory, not to those merged before", () => {
+		const { value, settle } = ask([DIRECTORY, SECOND_DIRECTORY, { ...DIRECTORY, index: 4, name: "Videos" }])
+
+		render(<NameConflictPrompt ask={value} />)
+
+		fireEvent.click(screen.getByRole("button", { name: "Merge" }))
+		fireEvent.click(screen.getByRole("radio", { name: "Keep both" }))
+		fireEvent.click(screen.getByRole("checkbox", { name: "Do this for all 2 remaining conflicts" }))
+		fireEvent.click(screen.getByRole("button", { name: "Merge" }))
+
+		expect(settle).toHaveBeenCalledExactlyOnceWith({
+			choices: ["merge", "merge", "merge"],
+			nested: ["replace", "keepBoth", "keepBoth"]
+		})
 	})
 
 	it("offers no Merge for a moved directory", () => {

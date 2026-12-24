@@ -227,7 +227,13 @@ export type NestedPolicy = "replace" | "skip" | "keepBoth"
 export interface ConflictAnswer {
 	// One per conflict, in order.
 	choices: ConflictChoice[]
-	nested: NestedPolicy
+	// For every merge, or one per conflict, in order.
+	nested: NestedPolicy | readonly NestedPolicy[]
+}
+
+// The policy of the merge that answers the conflict at `position`.
+export function nestedPolicyOf(answer: ConflictAnswer, position: number): NestedPolicy {
+	return typeof answer.nested === "string" ? answer.nested : (answer.nested[position] ?? "skip")
 }
 
 export function primaryChoice(

@@ -13,6 +13,7 @@ import {
 	transferById,
 	transfersIndexOf,
 	useTransfersStore,
+	type FailedDirectory,
 	type SpeedSample,
 	type Transfer
 } from "@/features/transfers/store/useTransfersStore"
@@ -1010,5 +1011,54 @@ describe("directory runs — fewer writes", () => {
 
 		expect(listener).not.toHaveBeenCalled()
 		expect(useTransfersStore.getState().uploadBatches["run"]).toMatchObject({ files: 2, bytes: 20 })
+	})
+})
+
+describe("failRunDirectory", () => {
+	const run = { id: "run", parentUuid: null, directoryName: "project" }
+
+	beforeEach(() => {
+		useTransfersStore.setState({ uploadBatches: {} })
+	})
+
+	function directory(name: string): FailedDirectory {
+		return {
+			parentUuid: "parent",
+			name,
+			nested: "keepBoth",
+			remoteNames: new Map(),
+			dirs: [],
+			files: [{ file: new File(["12"], "a.txt"), relPath: "a.txt" }]
+		}
+	}
+
+	it("gathers the directories past a run's row limit on one row named after the run, so none is lost to the history's cap", () => {
+		const store = useTransfersStore.getState()
+		const count = 300
+
+		store.startUploadBatch(run)
+
+		for (let i = 0; i < count; i++) {
+			store.failRunDirectory("run", `project/${String(i)}`, directory(String(i)), sdkDto("Reqwest"), i === 0 ? undefined : 1_000 + i)
+		}
+
+		const rows = useTransfersStore.getState().transfers.filter(row => row.retry?.kind === "directory")
+		const retried = rows.flatMap(row => (row.retry?.kind === "directory" ? row.retry.directories.map(entry => entry.name) : []))
+
+		expect(rows.length).toBeLessThan(100)
+		expect(retried).toEqual(Array.from({ length: count }, (_, i) => String(i)))
+		expect(rows[0]).toMatchObject({ name: "project/0", size: 2, batch: run })
+		expect(rows[0]?.networkFailedAt).toBeUndefined()
+		expect(rows.at(-1)).toMatchObject({ name: "project", networkFailedAt: 1_000 + count - 1 })
+	})
+
+	it("adds no row to a cancelled run", () => {
+		const store = useTransfersStore.getState()
+
+		store.startUploadBatch(run)
+		store.cancelUploadBatches(new Set(["run"]))
+		store.failRunDirectory("run", "project/a", directory("a"), sdkDto("Reqwest"))
+
+		expect(useTransfersStore.getState().transfers.map(row => row.id)).toEqual(["run"])
 	})
 })
