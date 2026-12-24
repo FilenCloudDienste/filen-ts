@@ -183,4 +183,28 @@ describe("ODP picture sizes for crops", () => {
 			crop: { l: 10_000, t: 0, r: 20_000, b: 20_000 }
 		})
 	})
+
+	it("keeps the crop of a JPEG with fill bytes and of a BMP with a 12-byte header", async () => {
+		// Both 100 × 50 px at 96 per inch.
+		const jpeg = new Uint8Array([
+			...[0xff, 0xd8, 0xff, 0xff, 0xe0, 0, 16, 0x4a, 0x46, 0x49, 0x46, 0, 1, 1, 1, 0, 96, 0, 96, 0, 0],
+			...[0xff, 0xff, 0xc0, 0, 11, 8, 0, 50, 0, 100, 1, 1, 0x11, 0, 0xff, 0xd9]
+		])
+		const bmp = concat([
+			new Uint8Array([0x42, 0x4d, 0, 0, 0, 0, 0, 0, 0, 0, 26, 0, 0, 0, 12, 0, 0, 0, 100, 0, 50, 0, 1, 0, 24, 0]),
+			new Uint8Array(300 * 50).fill(0xff)
+		])
+		const opened = await openOdpFixture({
+			extra: [
+				{ name: "Pictures/c.jpg", data: jpeg, mediaType: "image/jpeg" },
+				{ name: "Pictures/d.bmp", data: bmp, mediaType: "image/bmp" }
+			],
+			automatic: clipped,
+			body: page(frame("c.jpg")) + page(frame("d.bmp"))
+		})
+		const crop = { l: 10_000, t: 0, r: 20_000, b: 20_000 }
+
+		expect((await slideOf(opened, 0)).shapes[0]?.props?.fill).toEqual({ kind: "picture", part: "/Pictures/c.jpg", crop })
+		expect((await slideOf(opened, 1)).shapes[0]?.props?.fill).toEqual({ kind: "picture", part: "/Pictures/d.bmp", crop })
+	})
 })

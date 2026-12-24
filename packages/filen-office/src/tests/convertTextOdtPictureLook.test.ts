@@ -37,10 +37,13 @@ function picture(blip: string, blipFill: string = "", xfrm: string = ""): string
 	)
 }
 
-async function converted(run: string): Promise<{ content: string; bytes: Uint8Array; lossy: { kind: string; count: number }[] }> {
+async function converted(
+	run: string,
+	contentType?: string
+): Promise<{ content: string; bytes: Uint8Array; lossy: { kind: string; count: number }[] }> {
 	const source = buildDocx({
 		body: `<w:p>${run}</w:p>${p("After")}`,
-		parts: [{ name: "word/media/image1.png", data: PNG }],
+		parts: [{ name: "word/media/image1.png", data: PNG, ...(contentType === undefined ? {} : { contentType }) }],
 		relationships: [{ id: "rIdImg", type: "image", target: "media/image1.png" }]
 	})
 	const result = await convertText(source, "docx", "odt")
@@ -66,6 +69,17 @@ describe("DOCX → ODT picture look", () => {
 		const { content, lossy } = await converted(picture('<a:blip r:embed="rIdImg"/>', '<a:srcRect l="10000" t="20000" r="30000"/>'))
 
 		// Top 20% of 75pt, right 30% of 150pt, bottom 0, left 10% of 150pt.
+		expect(graphicOf(content)).toContain('fo:clip="rect(0.5292cm, 1.5875cm, 0cm, 0.5292cm)"')
+		expect(lossy).toEqual([])
+	})
+
+	it.each(["image/jpg", "IMAGE/PNG"])("keeps the crop of a picture typed %s", async contentType => {
+		// The header decides the size; the type only says that one states it.
+		const { content, lossy } = await converted(
+			picture('<a:blip r:embed="rIdImg"/>', '<a:srcRect l="10000" t="20000" r="30000"/>'),
+			contentType
+		)
+
 		expect(graphicOf(content)).toContain('fo:clip="rect(0.5292cm, 1.5875cm, 0cm, 0.5292cm)"')
 		expect(lossy).toEqual([])
 	})

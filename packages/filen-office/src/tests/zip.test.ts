@@ -19,6 +19,7 @@ import {
 	ZIP64_OFFSET,
 	ZIP64_UNCOMPRESSED
 } from "@filen/office/core/opc"
+import { fixedHuffman } from "./fixedHuffman"
 import { buildZip, sameBytes, text } from "./zipBuilder"
 
 const FIXTURES = join(import.meta.dirname, "fixtures")
@@ -261,37 +262,7 @@ describe("ZipArchive refusals", () => {
 			data[at] = seed >>> 24
 		}
 
-		const out: number[] = []
-		let bits = 0
-		let count = 0
-		const put = (value: number, length: number): void => {
-			bits |= value << count
-			count += length
-
-			while (count >= 8) {
-				out.push(bits & 0xff)
-				bits >>>= 8
-				count -= 8
-			}
-		}
-		// Huffman codes go most significant bit first.
-		const code = (value: number, length: number): void => {
-			for (let bit = length - 1; bit >= 0; bit--) put((value >>> bit) & 1, 1)
-		}
-
-		put(1, 1)
-		put(1, 2)
-
-		for (const byte of data) {
-			if (byte < 144) code(0x30 + byte, 8)
-			else code(0x190 + byte - 144, 9)
-		}
-
-		code(0, 7)
-
-		if (count > 0) out.push(bits & 0xff)
-
-		const compressed = Uint8Array.from(out)
+		const compressed = fixedHuffman(data)
 
 		expect(compressed.length).toBeGreaterThan(data.length + 5 * Math.ceil(data.length / 16_383) + 1024)
 		expect(sameBytes(new Uint8Array(inflateRawSync(compressed)), data)).toBe(true)

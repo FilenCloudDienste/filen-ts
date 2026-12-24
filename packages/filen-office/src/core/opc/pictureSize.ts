@@ -3,8 +3,17 @@ import type { ZipArchive, ZipEntry } from "./zipReader"
 
 export type PictureSize = { readonly width: number; readonly height: number }
 
-// The picture types whose header states a size (pictureSize).
-const SIZED_PICTURE_TYPES: ReadonlySet<string> = new Set(["image/png", "image/jpeg", "image/gif", "image/bmp"])
+// The picture types whose header states a size (pictureSize), with the aliases packages declare them under.
+const SIZED_PICTURE_TYPES: ReadonlySet<string> = new Set([
+	"image/png",
+	"image/jpeg",
+	"image/jpg",
+	"image/pjpeg",
+	"image/gif",
+	"image/bmp",
+	"image/x-bmp",
+	"image/x-ms-bmp"
+])
 // Largest picture whose header is read for its size.
 export const MAX_SIZED_PICTURE_BYTES = 64 * 1024 * 1024
 // Most of a streamed picture held while looking for its header: a JPEG's SOFn follows only its metadata segments
@@ -65,7 +74,26 @@ function pictureHeader(bytes: Uint8Array, complete: boolean): PictureSize | unde
 			if (bytes[at] !== 0xff) return undefined
 
 			const marker = bytes[at + 1] ?? 0
+
+			// Fill bytes: any number of FF may precede a marker.
+			if (marker === 0xff) {
+				while (bytes[at + 1] === 0xff) at++
+
+				continue
+			}
+
+			// Standalone markers (TEM, RSTn, SOI) carry no length.
+			if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) {
+				at += 2
+
+				continue
+			}
+
 			const length = u16(at + 2)
+
+			// Start of scan, end of image, or no segment a decoder skips by its length (ITU-T T.81 §B.1.1): no frame
+			// header came first.
+			if (marker === 0xda || marker === 0xd9 || marker <= 0xbf || length < 2) return undefined
 
 			if (marker === 0xe0 && bytes[at + 4] === 0x4a && bytes[at + 5] === 0x46 && (bytes[at + 11] === 1 || bytes[at + 11] === 2)) {
 				if (!complete && at + 16 > bytes.length) return "more"
@@ -93,6 +121,8 @@ function pictureHeader(bytes: Uint8Array, complete: boolean): PictureSize | unde
 
 	if (bytes[0] === 0x42 && bytes[1] === 0x4d) {
 		if (!complete && bytes.length < 46) return "more"
+		// A 12-byte BITMAPCOREHEADER holds 16-bit sizes and no resolution.
+		if (le32(14) === 12) return { width: points(le16(18), 96), height: points(le16(20), 96) }
 
 		const perMeterX = le32(38)
 		const perMeterY = le32(42)
@@ -152,7 +182,9 @@ export async function entryHead<T>(
 // A package picture's own size from its header (the entry is streamed only until the header is in), or undefined
 // for a type, size or picture that states none. `type` is the picture's media type when the package names one.
 export async function entryPictureSize(archive: ZipArchive, entry: ZipEntry, type: string | undefined): Promise<PictureSize | undefined> {
-	if (entry.uncompressedSize > MAX_SIZED_PICTURE_BYTES || (type !== undefined && !SIZED_PICTURE_TYPES.has(type))) return undefined
+	const named = type?.toLowerCase().split(";")[0]?.trim()
+
+	if (entry.uncompressedSize > MAX_SIZED_PICTURE_BYTES || (named !== undefined && !SIZED_PICTURE_TYPES.has(named))) return undefined
 
 	return entryHead(
 		archive,

@@ -1,7 +1,8 @@
 import { inflateRawSync } from "node:zlib"
 import { describe, expect, it } from "vitest"
 import { crc32, ZipError } from "@filen/office/core/opc"
-import { deflateBound, deflateCeiling, InflateIndex, inflateInto, type InflateInput } from "../core/opc/inflateIndex"
+import { deflateCeiling, InflateIndex, inflateInto, type InflateInput } from "../core/opc/inflateIndex"
+import { fixedHuffman } from "./fixedHuffman"
 import { budget, cpuMs } from "./timing"
 
 // Deflate streams built to cost time without output: an entry whose compressed bytes pass what its size can need is
@@ -192,17 +193,42 @@ function padded(): Uint8Array {
 describe("hostile deflate streams", () => {
 	it("refuses an entry whose compressed bytes pass what its size can need, before reading any", async () => {
 		const reads = { bytes: 0 }
-		const compressed = new Uint8Array(deflateBound(1000) + 1)
+		const compressed = new Uint8Array(deflateCeiling(1000) + 1)
 
 		await expect(InflateIndex.build(counted(compressed, reads), { size: 1000, crc32: 0 })).rejects.toBeInstanceOf(ZipError)
 		expect(reads.bytes).toBe(0)
+	})
+
+	it("indexes a fixed-Huffman stream larger than its incompressible data", async () => {
+		const data = new Uint8Array(300_000)
+		let seed = 0x2545f491
+
+		for (let at = 0; at < data.length; at++) {
+			seed = (Math.imul(seed, 1_664_525) + 1_013_904_223) >>> 0
+			data[at] = seed >>> 24
+		}
+
+		const compressed = fixedHuffman(data)
+
+		// Past what an encoder that falls back to stored blocks would emit.
+		expect(compressed.length).toBeGreaterThan(data.length + 5 * Math.ceil(data.length / 16_383) + 1024)
+		expect(new Uint8Array(inflateRawSync(compressed))).toEqual(data)
+
+		const index = await InflateIndex.build(inputOf(compressed), { size: data.length, crc32: crc32(data), every: 64 * 1024 })
+
+		for (const [offset, length] of [
+			[0, 1000],
+			[65_000, 70_000],
+			[data.length - 10, 10]
+		] as const)
+			expect(await index.read(offset, length)).toEqual(data.slice(offset, offset + length))
 	})
 
 	it("decodes empty blocks in slices the clock bounds, and reads after them start past them", async () => {
 		const compressed = padded()
 		const raw = new Uint8Array(SIZE)
 
-		expect(compressed.length).toBeLessThanOrEqual(deflateBound(SIZE))
+		expect(compressed.length).toBeLessThanOrEqual(deflateCeiling(SIZE))
 
 		// The longest slice in this thread's CPU time: what a slice computed between two yields, not the wall time a
 		// busy machine adds while the thread waits.

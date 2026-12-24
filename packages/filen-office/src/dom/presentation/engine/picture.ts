@@ -64,7 +64,7 @@ async function imageSize(context: CallContext, fill: PictureFill | undefined): P
 	const size =
 		archive === undefined
 			? pictureSize(await parts.opc.read(key, context.slicing))
-			: await entryPictureSize(archive, entry, parts.contentTypes.typeOf(key)?.toLowerCase())
+			: await entryPictureSize(archive, entry, parts.contentTypes.typeOf(key))
 
 	if (size === undefined || !(size.width > 0) || !(size.height > 0)) return undefined
 

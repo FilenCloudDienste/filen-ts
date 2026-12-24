@@ -12,9 +12,11 @@ import { viewCapability } from "../dom/presentation/engine/view"
 import { indexesOver } from "../dom/presentation/media"
 import type { MediaRefusal, PortLike, PortStreamMeta, PresentationEvent } from "../dom/presentation/protocol"
 import { CORPUS_DIR } from "./corpusDir"
+import { fixedHuffman } from "./fixedHuffman"
 import { editHarness, type EditHarness } from "./presentationEditFixtures"
 import { body, buildPptx, para, sp } from "./pptxFixtures"
 import { image } from "./presentationObjectsFixtures"
+import { buildZip } from "./zipBuilder"
 
 // Media served by range from the deck's package or a registered file: a stored entry where the zip has it, a
 // deflated one only once its inflate index is built (meanwhile "preparing" with progress notices), an inserted
@@ -226,6 +228,30 @@ describe("presentation media serving", () => {
 		await viewCapability.render(context, [harness.session.deck.slides[0] as never])
 
 		expect(harness.tasks).toHaveLength(0)
+	})
+
+	it("prepares and serves a video an encoder without stored blocks deflated to more than its size", async () => {
+		const video = mp4(300_000)
+		const deck = buildZip(
+			Object.entries(unzipSync(videoDeck(video))).map(([name, data]) =>
+				name.endsWith(".mp4") ? { name, data, compressed: fixedHuffman(data) } : { name, data }
+			)
+		)
+		const entry = (await ZipArchive.open(bytesSource(deck))).get("ppt/media/media1.mp4")
+
+		expect(entry?.compressedSize).toBeGreaterThan(video.length * 1.05)
+
+		const harness = await mediaHarness(deck)
+		const context = { ...harness.h.context, session: harness.session, lane: "background" as const }
+
+		await viewCapability.render(context, [harness.session.deck.slides[0] as never])
+
+		expect(harness.tasks).toHaveLength(1)
+
+		await harness.runTasks()
+
+		expect(await harness.media("/ppt/media/media1.mp4")).toEqual({ size: video.length, contentType: "video/mp4", seekable: true })
+		expect(equal(await (harness.served[0] as Served).read(100_000, 200_000, SIGNAL), video.subarray(100_000, 200_000))).toBe(true)
 	})
 
 	it("stops a deflated read whose request was cancelled", async () => {

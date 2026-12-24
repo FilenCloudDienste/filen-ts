@@ -140,18 +140,11 @@ export interface InflateInput {
 	read(offset: number, length: number): Promise<Uint8Array>
 }
 
-// The most compressed bytes a deflate stream of `size` bytes needs: every block stored (5 bytes of header per block
-// of up to 65,535 bytes), with room for encoders that store shorter blocks and for a few headers and padding. A
-// longer stream carries input that inflates to nothing (empty blocks), which only costs the reader time.
-export function deflateBound(size: number): number {
-	return size + 5 * Math.ceil(size / 16_383) + 1024
-}
-
 // The most compressed bytes any real encoder's deflate stream of `size` bytes can take: every literal under a 15-bit
 // code (the longest RFC 1951 allows; fixed codes take at most 9 bits) is 15/8 of the size, and the rest leaves room for
-// block headers and flush markers. Unlike deflateBound it holds without a stored-block fallback (old .NET
-// DeflateStream grows incompressible media by up to 12.5%), and it still bounds the empty blocks a reader can be fed
-// linearly in the declared size.
+// block headers and flush markers. It holds for encoders without a stored-block fallback too (old .NET DeflateStream
+// grows incompressible media by up to 12.5%). A longer stream carries input that inflates to nothing (empty blocks),
+// which only costs the reader time.
 export function deflateCeiling(size: number): number {
 	return 2 * size + 64 * Math.ceil(size / 16_383) + 1024
 }
@@ -851,9 +844,9 @@ export class InflateIndex {
 	}
 
 	// Inflates the whole entry once, checking its size and CRC-32, and records a checkpoint every `every` bytes of
-	// output and of input. An entry whose compressed bytes pass deflateBound is refused before any is read.
+	// output and of input. An entry whose compressed bytes pass deflateCeiling is refused before any is read.
 	static async build(input: InflateInput, options: InflateIndexBuild): Promise<InflateIndex> {
-		if (input.size > deflateBound(options.size))
+		if (input.size > deflateCeiling(options.size))
 			throw new ZipError("corrupt", "The entry's compressed size passes what its declared size can need")
 
 		const inflater = new Inflater(input)

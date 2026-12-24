@@ -8,7 +8,7 @@ import {
 	type Slicing,
 	type ZipEntry
 } from "../../core/opc/index"
-import { deflateBound, InflateIndex } from "../../core/opc/inflateIndex"
+import { InflateIndex } from "../../core/opc/inflateIndex"
 import { MEDIA_LIMITS, sniffMedia, type MediaContainer } from "../../core/opc/mediaPolicy"
 import { pictureSize } from "../../core/opc/pictureSize"
 import { chartWritesOf, commitChartWrites, type ChartWrites } from "../../core/presentation/edit/apply/chart"
@@ -256,8 +256,6 @@ export async function mediaServing(session: EngineSession, part: string): Promis
 			return owned(await mediaRead(at.source, (await at.layout).dataOffset + start, end - start))
 		}
 	} else {
-		if (entry.compressedSize > deflateBound(entry.uncompressedSize)) return refusal("notMedia")
-
 		const build = state.builds.get(key)
 
 		if (build?.failed === true) return refusal("notMedia")
@@ -346,7 +344,6 @@ export function prepareSlideMedia(session: EngineSession, ref: SlideRef): void {
 			entry === undefined ||
 			entry.method !== 8 ||
 			entry.uncompressedSize > PREPARE_AT_RENDER ||
-			entry.compressedSize > deflateBound(entry.uncompressedSize) ||
 			(pptx !== undefined && !pptx.media.has(key))
 		)
 			return
