@@ -10,12 +10,21 @@ import {
 	errorMessage,
 	validateUuid,
 	isListingDegraded,
+	isNetworkClassErrorKind,
+	isTlsVerificationErrorKind,
 	type DeferFn
 } from "@filen/shared"
 import transfers from "@/features/transfers/transfers"
 import { serialize, deserialize, serializeEquals } from "@/lib/serializer"
 import auth from "@/lib/auth"
-import { NonRootDir_Tags, AnyDirWithContext, AnySharedDir, AnySharedDirWithContext } from "@filen/sdk-rs"
+import {
+	NonRootDir_Tags,
+	AnyDirWithContext,
+	AnySharedDir,
+	AnySharedDirWithContext,
+	ErrorKind,
+	type FilenSdkErrorInterface
+} from "@filen/sdk-rs"
 import { unwrapFileMeta, unwrapDirMeta, unwrapAnyDirUuid, unwrappedDirIntoDriveItem, unwrappedFileIntoDriveItem } from "@/lib/sdkUnwrap"
 import { ensureDirectory, sumLocalDirectoryFileBytes } from "@/lib/fsUtils"
 import { ClearBarrier } from "@/lib/clearBarrier"
@@ -34,7 +43,13 @@ import {
 	type OfflineSyncError,
 	type OfflineSyncErrorKind
 } from "@/features/offline/offlineHelpers"
-import { planTreeReconcile, uuidFromSyncTmpName, type LocalTreeEntry, type RemoteTreeEntry } from "@/features/offline/offlineSyncPlanner"
+import {
+	planTreeReconcile,
+	uuidFromSyncTmpName,
+	type LocalTreeEntry,
+	type RemoteTreeEntry,
+	type TreeOp
+} from "@/features/offline/offlineSyncPlanner"
 import { driveItemsQueryUpdate } from "@/features/drive/queries/useDriveItems.query"
 import { isFileItem, isDirectoryItem } from "@/features/drive/driveSelectors"
 import useOfflineStore from "@/features/offline/store/useOffline.store"
@@ -46,7 +61,8 @@ import {
 	OFFLINE_DIRECTORIES_DIRECTORY,
 	OFFLINE_INDEX_FILE
 } from "@/lib/storageRoots"
-import { toSignalOpts } from "@/lib/signals"
+import { toSignalOpts, createCompositeAbortSignal } from "@/lib/signals"
+import { unwrapSdkError, sdkErrorPartsToHumanReadable } from "@/lib/sdkErrors"
 
 export type Uuid = string
 
@@ -73,6 +89,10 @@ export type DirectoryOfflineMeta = FileOrDirectoryOfflineMeta & {
 			// Same contract as FileOrDirectoryOfflineMeta.diskSize — present only for files
 			// whose verified on-disk size diverges from their meta size.
 			diskSize?: number
+			// The remote bytes do not match the hash the file declares, so the SDK delivered nothing and
+			// nothing is on disk. The same uuid can never be delivered: the entry is claimed, so that no
+			// pass downloads it again, but every reader treats it as not stored.
+			damaged?: true
 		}
 	>
 }
@@ -101,7 +121,7 @@ type TreeView = {
 	// Directory entries only, last write wins, tree root preset to "/".
 	uuidToPath: Record<string, string>
 	pathToItem: Record<string, DriveItem>
-	// Entries grouped by dirname, each bucket in Object.keys order.
+	// Entries grouped by dirname, each bucket in Object.keys order. Without damaged files, like every view.
 	childrenByDir: Map<string, TreeEntry[]> | null
 	// Totals per directory path, counting every entry whose dirname is that path or lies below it.
 	subtreeStats: Map<string, OfflineSizeStats> | null
@@ -113,6 +133,113 @@ export const DIRECTORY = OFFLINE_DIRECTORY
 export const FILES_DIRECTORY = OFFLINE_FILES_DIRECTORY
 export const DIRECTORIES_DIRECTORY = OFFLINE_DIRECTORIES_DIRECTORY
 export const INDEX_FILE = OFFLINE_INDEX_FILE
+
+// Spacing between two rewrites of the index file while stores and removals keep landing. A large index takes
+// longer to rebuild, so the pause grows with the last rebuild, up to the maximum.
+const INDEX_FLUSH_INTERVAL_MS = 1000
+const INDEX_FLUSH_MAX_INTERVAL_MS = 30_000
+const INDEX_FLUSH_DUTY_FACTOR = 20
+
+// Up to this many missing files are downloaded one by one. Above it the directory download is used: one transfer
+// row instead of many, at the price of a second listing and a hash of every stored file.
+const SELECTIVE_DOWNLOAD_MAX_FILES = 16
+
+// A certificate the connection could not verify counts too: a captive portal or an intercepting proxy is left behind.
+function isConnectionFailureKind(kind: ErrorKind | undefined): boolean {
+	return kind !== undefined && (isNetworkClassErrorKind(ErrorKind[kind]) || isTlsVerificationErrorKind(ErrorKind[kind]))
+}
+
+// Callbacks hand over the bare SDK error, unlike the wrapped one a rejected call throws.
+function callbackErrorKind(error: FilenSdkErrorInterface): ErrorKind | undefined {
+	try {
+		return error.kind()
+	} catch {
+		return undefined
+	}
+}
+
+// A name the SDK would also join onto a download directory.
+function isSingleComponentName(item: DriveItem): boolean {
+	const name = item.data.decryptedMeta?.name
+
+	return name !== undefined && diskName(name) === name
+}
+
+// Whether a planned move takes its file or directory from a path that belongs to another remote entry (swapped or
+// rotated names). When an earlier pass already moved but could not commit, the same plan runs again and moves the
+// wrong bytes, so such a pass needs the directory download, which checks the content of every stored file.
+function movesFromReusedPath(ops: readonly TreeOp[], remote: ReadonlyMap<string, RemoteTreeEntry>): boolean {
+	const movedFrom = new Map<string, string>()
+
+	for (const op of ops) {
+		if (op.type === "move") {
+			movedFrom.set(op.from, op.uuid)
+		}
+	}
+
+	if (movedFrom.size === 0) {
+		return false
+	}
+
+	for (const { uuid, path } of remote.values()) {
+		const mover = movedFrom.get(path)
+
+		if (mover !== undefined && mover !== uuid) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// Whether the disk is already where the planned moves lead: an earlier pass moved but could not commit, so a file
+// this tree does not claim sits at a destination while the source holds what came to that path since. The move
+// would fail on every pass. A claim under another case counts too, if the disk answers for its spelling: on a
+// case-insensitive volume it is the same file, elsewhere the claimed one is gone.
+function movesAlreadyApplied(liveDirUri: string, ops: readonly TreeOp[], local: readonly LocalTreeEntry[]): boolean {
+	const exists = (path: string): boolean =>
+		new FileSystem.File(liveDirUri, path).exists || new FileSystem.Directory(liveDirUri, path).exists
+	const sources = new Map<string, string>()
+	// The claimed paths by their spelling without case, in which alone two entries of a tree never differ.
+	let claimed: Map<string, string> | null = null
+
+	for (const op of ops) {
+		if (op.type !== "move") {
+			continue
+		}
+
+		// Every mover has two ops: out of its path into a temp, then to its destination.
+		const source = sources.get(op.uuid)
+
+		if (source === undefined) {
+			sources.set(op.uuid, op.from)
+
+			continue
+		}
+
+		if (!exists(op.to) || !exists(source)) {
+			continue
+		}
+
+		if (!claimed) {
+			claimed = new Map()
+
+			for (const { path, existsOnDisk } of local) {
+				if (existsOnDisk) {
+					claimed.set(normalizeNfcFast(path).toLowerCase(), path)
+				}
+			}
+		}
+
+		const claim = claimed.get(normalizeNfcFast(op.to).toLowerCase())
+
+		if (claim === undefined || !exists(claim)) {
+			return true
+		}
+	}
+
+	return false
+}
 
 function indexHasItem(index: Index, item: DriveItem): boolean {
 	return isDirectoryItem(item) ? Boolean(index.directories[item.data.uuid]) : Boolean(index.files[item.data.uuid])
@@ -191,9 +318,9 @@ function writeStandaloneMeta(
 //   - File UUIDs rotate on every content change (same uuid ⟹ identical bytes), so tree state is a
 //     pure uuid set-diff — there are NO timestamp comparisons anywhere.
 //   - reconcileTree() converges one stored tree onto its remote listing IN PLACE: rename/move/delete
-//     local entries per the pure planner (offlineSyncPlanner), run at most ONE hash-idempotent
-//     directory download for missing entries, verify (after downloads, and end-to-end on thorough
-//     passes), and only then commit meta + index. The LOCAL view is index-only by default
+//     local entries per the pure planner (offlineSyncPlanner), download the missing entries (a few
+//     files one by one, otherwise ONE hash-idempotent directory download), verify (after downloads,
+//     and end-to-end on thorough passes), and only then commit meta + index. The LOCAL view is index-only by default
 //     (automatic passes trust the meta — no per-entry stats) and disk-verified when thorough: true
 //     (user-explicit passes) or when leftover .sync-tmp-* temps prove a crashed pass. No staging,
 //     no swap — a failed pass leaves disk state untouched, returns OfflineSyncErrors, and the next
@@ -207,7 +334,15 @@ export class Offline {
 	private indexCache: Index | null = null
 	// One-shot: the first render-time read before any rebuild seeds indexCache from disk.
 	private indexWarmStarted = false
-	// storeMutex(3): allows up to 3 concurrent file/directory downloads while still bounding I/O.
+	// The in-memory index is ahead of INDEX_FILE: the next flush must write even when a rebuild finds the
+	// in-memory index unchanged. Cleared only by a successful write.
+	private indexFileBehind = false
+	private indexFlushTimer: ReturnType<typeof setTimeout> | null = null
+	private nextIndexFlushAt = 0
+	private lastIndexRebuildMs = 0
+	// storeMutex(3): allows up to 3 concurrent file/directory downloads while still bounding I/O. Taken only by
+	// sections that download, and before the per-uuid lock: a section queued for a permit holds no lock, so a
+	// removal waits only for a running download of the same item.
 	private readonly storeMutex = new Semaphore(3)
 	// storeItemMutexes: per-UUID Semaphore(1) lock serializing storeFile/storeDirectory/reconcileTree
 	// for the same item. Without this, two concurrent store calls for the same UUID both pass the
@@ -215,6 +350,11 @@ export class Offline {
 	// call B wipes call A's in-flight download target mid-transfer. Keyed by UUID so distinct items
 	// still download concurrently up to storeMutex(3).
 	private readonly storeItemMutexes = new KeyedSemaphores()
+	// uuid → store sections running or queued for it. A store has no meta until it commits, so the
+	// broken-entry scans leave these uuids out.
+	private readonly activeSections = new Map<string, number>()
+	// Aborted and replaced by cancel(). Every download captures the signal before it queues, so queued ones end too.
+	private cancelController = new AbortController()
 	// clearBarrier: serializes clearAll against in-flight storeFile/storeDirectory/reconcileTree/removeItem.
 	private readonly clearBarrier = new ClearBarrier()
 	private readonly listDirectoriesCache = new Map<string, Awaited<ReturnType<Offline["listDirectories"]>>>()
@@ -235,16 +375,22 @@ export class Offline {
 	private readonly metaGenerations = new Map<string, number>()
 	private metaEpoch = 0
 	private uuidToTopLevelCache: Map<string, string> | null = null
+	// tree uuid → entry path → file uuid, for files a pass delivered but could not commit, so that the next pass
+	// neither deletes nor downloads them again.
+	private readonly uncommittedDownloads = new Map<string, Map<string, string>>()
 	// In-flight reads shared by concurrent cold callers (startup rebuild + first sync pass) so each
 	// multi-MB tree meta is parsed once. Dropped with the uuid's meta so later calls read fresh.
 	private readonly directoryMetaReads = new Map<string, Promise<DirectoryOfflineMeta | null>>()
 	private listFilesRead: Promise<OfflineEntry[]> | null = null
 	private uuidToTopLevelBuild: Promise<Map<string, string>> | null = null
-	// Monotonic count of cache invalidations — every disk mutation path calls invalidateCaches,
-	// so an unchanged counter proves the store is byte-identical to the last in-process rebuild.
-	// Derived-cache fills capture it before their first await and store only if it is unchanged,
-	// so a read that raced a commit never writes pre-commit data back into the cleared cache.
+	// Monotonic count of cache invalidations — every disk mutation path calls invalidateCaches or, when
+	// it touched files/ only, invalidateStandaloneCaches, so an unchanged counter proves the store is
+	// byte-identical to the last in-process rebuild. Derived-cache fills capture it before their first
+	// await and store only if it is unchanged, so a read that raced a commit never writes pre-commit data
+	// back into the cleared cache.
 	private mutationCounter = 0
+	// Same, for mutations that touch a stored tree. The uuid→top-level map holds trees only.
+	private treeMutationCounter = 0
 	// mutationCounter value captured after the last FULL in-process index rebuild. -1 until the
 	// first rebuild this session: an index loaded from disk is never trusted as rebuild-fresh
 	// (it may be stale from a crashed previous session), so the first updateIndex always runs.
@@ -294,19 +440,30 @@ export class Offline {
 	}
 
 	/**
-	 * Enter a per-uuid store section: clearBarrier → per-uuid lock → [storeMutex] → ensureDirectories.
+	 * Enter a per-uuid store section: clearBarrier → [storeMutex, downloads only] → per-uuid lock → ensureDirectories.
 	 * This is the one lock order every store method takes (callers never hold the per-uuid lock when
-	 * entering another section), so no deadlock is possible. Releases are registered on the caller's
+	 * entering another section), so no deadlock is possible: whoever holds a uuid lock has everything it
+	 * needs, so a permit holder waiting for that lock always gets it. Releases are registered on the caller's
 	 * run() defer and so unwind in reverse. Argument validation stays in the caller, before this.
 	 */
 	private async enterStoreSection(defer: DeferFn, uuid: string, opts?: { storeMutex?: boolean }): Promise<void> {
+		this.activeSections.set(uuid, (this.activeSections.get(uuid) ?? 0) + 1)
+
+		defer(() => {
+			const remaining = (this.activeSections.get(uuid) ?? 1) - 1
+
+			if (remaining > 0) {
+				this.activeSections.set(uuid, remaining)
+			} else {
+				this.activeSections.delete(uuid)
+			}
+		})
+
 		await this.clearBarrier.enter()
 
 		defer(() => {
 			this.clearBarrier.leave()
 		})
-
-		defer(await this.storeItemMutexes.acquire(uuid))
 
 		if (opts?.storeMutex) {
 			await this.storeMutex.acquire()
@@ -316,27 +473,69 @@ export class Offline {
 			})
 		}
 
+		defer(await this.storeItemMutexes.acquire(uuid))
+
 		this.ensureDirectories()
 	}
 
+	/**
+	 * Ends every running and queued store, reconcile and redownload as aborted. Does not latch: whatever starts
+	 * afterwards runs normally.
+	 */
+	public cancel(): void {
+		this.cancelController.abort()
+		this.cancelController = new AbortController()
+	}
+
+	// Must be called before the caller's first await, so that a later cancel() reaches it while it queues.
+	private captureAbort(signal: AbortSignal | undefined): {
+		isAborted: () => boolean
+		combinedSignal: (defer: DeferFn) => AbortSignal
+	} {
+		const cancelSignal = this.cancelController.signal
+
+		return {
+			isAborted: () => cancelSignal.aborted || signal?.aborted === true,
+			combinedSignal: defer => {
+				if (!signal) {
+					return cancelSignal
+				}
+
+				const combined = createCompositeAbortSignal(cancelSignal, signal)
+
+				defer(combined.dispose)
+
+				return combined
+			}
+		}
+	}
+
+	// Heal-only removal: the caller saw the entry without a readable meta before it got the lock, and a store
+	// holding the lock may have committed one since.
 	private async removeStoredDirectory(rootUri: string, uuid: string): Promise<void> {
 		await run(
 			async defer => {
 				await this.enterStoreSection(defer, uuid)
 
-				const dir = new FileSystem.Directory(FileSystem.Paths.join(rootUri, uuid))
+				const meta = await (rootUri === FILES_DIRECTORY_URI ? this.readStandaloneMeta(uuid) : this.readDirectoryMeta(uuid))
 
-				if (dir.exists) {
-					dir.delete()
+				if (meta !== null) {
+					return
 				}
 
 				if (rootUri === FILES_DIRECTORY_URI) {
-					this.invalidateStandaloneMeta(uuid)
-				} else {
-					this.invalidateTreeMeta(uuid)
-				}
+					const dir = new FileSystem.Directory(FileSystem.Paths.join(rootUri, uuid))
 
-				this.invalidateCaches()
+					if (dir.exists) {
+						dir.delete()
+					}
+
+					this.invalidateStandaloneMeta(uuid)
+					this.invalidateStandaloneCaches()
+				} else {
+					this.deleteTree(uuid)
+					this.invalidateCaches()
+				}
 			},
 			{
 				throw: true
@@ -344,18 +543,40 @@ export class Offline {
 		)
 	}
 
+	// Deletes directories/{uuid} and what is held in memory for that tree. The caller drops the derived caches.
+	private deleteTree(uuid: string): boolean {
+		const dir = new FileSystem.Directory(FileSystem.Paths.join(DIRECTORIES_DIRECTORY_URI, uuid))
+		const existed = dir.exists
+
+		if (existed) {
+			dir.delete()
+		}
+
+		this.uncommittedDownloads.delete(uuid)
+		this.invalidateTreeMeta(uuid)
+
+		return existed
+	}
+
 	// Called after any mutation to offline storage. Drops every derived cache; the mutator drops
 	// the parsed metas it touched itself (invalidateTreeMeta / invalidateStandaloneMeta).
 	private invalidateCaches(): void {
-		this.mutationCounter++
-		this.listFilesCache = null
+		this.invalidateStandaloneCaches()
+
+		this.treeMutationCounter++
 		this.listDirectoriesCache.clear()
 		this.listDirectoriesRecursiveCache = null
+		this.uuidToTopLevelCache = null
+		this.uuidToTopLevelBuild = null
+	}
+
+	// For mutations of files/ only: caches derived from the stored trees stay valid.
+	private invalidateStandaloneCaches(): void {
+		this.mutationCounter++
+		this.listFilesCache = null
 		this.itemSizeCache.clear()
 		this.getLocalFileCache.clear()
 		this.listFilesRead = null
-		this.uuidToTopLevelCache = null
-		this.uuidToTopLevelBuild = null
 		this.directoriesEnsured = false
 	}
 
@@ -379,6 +600,7 @@ export class Offline {
 		this.directoryMetaReads.clear()
 		this.standaloneMetaCache.clear()
 		this.metaGenerations.clear()
+		this.uncommittedDownloads.clear()
 		this.metaEpoch++
 	}
 
@@ -544,7 +766,7 @@ export class Offline {
 	}
 
 	private async buildUuidToTopLevelIndexFromDisk(): Promise<Map<string, string>> {
-		const epoch = this.mutationCounter
+		const epoch = this.treeMutationCounter
 		const index = new Map<string, string>()
 		const topLevelEntries = DIRECTORIES_DIRECTORY.list()
 
@@ -566,13 +788,13 @@ export class Offline {
 			for (const uuid in meta.entries) {
 				const entry = meta.entries[uuid]
 
-				if (entry) {
+				if (entry && !entry.damaged) {
 					index.set(entry.item.data.uuid, topLevelEntry.name)
 				}
 			}
 		}
 
-		if (epoch === this.mutationCounter) {
+		if (epoch === this.treeMutationCounter) {
 			this.uuidToTopLevelCache = index
 		}
 
@@ -582,9 +804,10 @@ export class Offline {
 	// Public entry point: participate in the clearBarrier so a concurrent clearAll() drains this
 	// rebuild before it wipes the directory, and a new rebuild can't start mid-clear (without
 	// this, a disk-scan-then-write here resurrects a stale index after the bytes are gone). The
-	// in-barrier callers (reconcileTree / storeFile / removeItem) call rebuildIndex() directly — they
-	// ALREADY hold the barrier, and re-entering it here would deadlock a queued clearAll (runExclusive
-	// waits for them to drain while they block on enter()).
+	// in-barrier callers (reconcileTree / storeFile / removeItem) go through commitIndex() instead —
+	// they ALREADY hold the barrier, and re-entering it here would deadlock a queued clearAll
+	// (runExclusive waits for them to drain while they block on enter()). Also flushes what
+	// commitIndex() left unwritten.
 	public async updateIndex(): Promise<void> {
 		await run(
 			async defer => {
@@ -602,10 +825,132 @@ export class Offline {
 		)
 	}
 
-	// Rebuild the on-disk index from the per-item metas (serialized by indexMutex). Does NOT take the
-	// clearBarrier — see updateIndex() above for the public, barrier-participating entry point.
-	private async rebuildIndex(): Promise<void> {
+	// Index update of a store section that just mutated the disk, made while it still holds the clearBarrier.
+	// The in-memory index is current when this resolves. The file is written at once when none was written
+	// recently, otherwise by one shared trailing flush, so a bulk action does not rewrite the whole index per
+	// item. `patch` edits a copy of the file entries; without one the in-memory index is rebuilt. With
+	// `inMemoryOnly` the caller's pass writes the file at its end.
+	// Never throws: a failed index write must not undo a stored item, and the metas are the truth.
+	private async commitIndex(
+		patch?: (files: Index["files"], uuidToTopLevel: ReadonlyMap<string, string>) => void,
+		inMemoryOnly: boolean = false
+	): Promise<void> {
+		const result = await run(async () => {
+			if (inMemoryOnly && patch !== undefined) {
+				await this.patchIndexFiles(patch)
+
+				return
+			}
+
+			const now = Date.now()
+
+			if (now >= this.nextIndexFlushAt) {
+				// Claimed before the first await, so concurrent commits take the deferred branch.
+				this.nextIndexFlushAt = now + INDEX_FLUSH_INTERVAL_MS
+
+				await this.rebuildIndex()
+
+				this.spaceNextIndexFlush()
+
+				return
+			}
+
+			const patched = patch !== undefined && (await this.patchIndexFiles(patch))
+
+			if (!patched) {
+				await this.rebuildIndex({ deferWrite: true })
+			}
+
+			this.scheduleIndexFlush()
+		})
+
+		if (!result.success) {
+			logger.warn("offline", "Index update failed", { error: result.error })
+
+			this.scheduleIndexFlush()
+		}
+	}
+
+	// Under indexMutex, so it lands on top of a rebuild that scanned the disk earlier. False when there is no
+	// in-memory index to patch. The map holds trees only: a file entry change never touches it.
+	private async patchIndexFiles(patch: (files: Index["files"], uuidToTopLevel: ReadonlyMap<string, string>) => void): Promise<boolean> {
+		return await this.indexMutex.withPermit(async () => {
+			const uuidToTopLevel = await this.buildUuidToTopLevelIndex()
+
+			if (!this.indexCache) {
+				return false
+			}
+
+			const files = {
+				...this.indexCache.files
+			}
+
+			patch(files, uuidToTopLevel)
+
+			this.indexFileBehind = true
+			this.setIndexCache({
+				files,
+				directories: this.indexCache.directories
+			})
+
+			return true
+		})
+	}
+
+	private spaceNextIndexFlush(): void {
+		this.nextIndexFlushAt =
+			Date.now() +
+			Math.min(INDEX_FLUSH_MAX_INTERVAL_MS, Math.max(INDEX_FLUSH_INTERVAL_MS, this.lastIndexRebuildMs * INDEX_FLUSH_DUTY_FACTOR))
+	}
+
+	private scheduleIndexFlush(): void {
+		if (this.indexFlushTimer !== null) {
+			return
+		}
+
+		this.indexFlushTimer = setTimeout(
+			() => {
+				this.indexFlushTimer = null
+				this.nextIndexFlushAt = Date.now() + INDEX_FLUSH_INTERVAL_MS
+
+				// updateIndex, not rebuildIndex: the timer holds no barrier. A failure is not retried here; the
+				// file stays marked behind for the next commit or updateIndex.
+				this.updateIndex()
+					.then(() => {
+						this.spaceNextIndexFlush()
+					})
+					.catch(e => {
+						logger.warn("offline", "Index flush failed", { error: e })
+					})
+			},
+			Math.min(INDEX_FLUSH_MAX_INTERVAL_MS, Math.max(0, this.nextIndexFlushAt - Date.now()))
+		)
+	}
+
+	private dropIndexFlush(): void {
+		if (this.indexFlushTimer !== null) {
+			clearTimeout(this.indexFlushTimer)
+
+			this.indexFlushTimer = null
+		}
+	}
+
+	private writeIndexFile(index: Index): void {
+		this.indexFileBehind = true
+
+		atomicWrite(INDEX_FILE, serialize(index satisfies Index))
+
+		this.indexFileBehind = false
+
+		this.dropIndexFlush()
+	}
+
+	// Rebuild the index from the per-item metas (serialized by indexMutex) and write it, or with deferWrite
+	// leave the file behind for the next flush. Does NOT take the clearBarrier — see updateIndex() above for
+	// the public, barrier-participating entry point.
+	private async rebuildIndex(opts?: { deferWrite?: boolean }): Promise<void> {
 		await this.indexMutex.withPermit(async () => {
+			const startedAt = Date.now()
 			// Previous in-memory index — the fixed-point base for the index write below. It
 			// survives invalidateCaches (only rebuildIndex, clearAll and readIndex assign it).
 			const previousIndex = this.indexCache
@@ -615,11 +960,16 @@ export class Offline {
 			// counter since the last FULL in-process rebuild proves this rebuild would produce
 			// the identical index — skip the meta re-reads and write entirely. The first
 			// updateIndex of a session never skips (indexRebuildMutationCounter starts -1), so
-			// staleness left by a crashed previous session is rebuilt away.
+			// staleness left by a crashed previous session is rebuilt away. The file still has to
+			// catch up when the in-memory index is ahead of it.
 			if (previousIndex !== null && this.indexRebuildMutationCounter === this.mutationCounter) {
 				this.ensureDirectories()
 
 				await this.buildUuidToTopLevelIndex()
+
+				if (this.indexFileBehind && !opts?.deferWrite) {
+					this.writeIndexFile(previousIndex)
+				}
 
 				return
 			}
@@ -655,16 +1005,26 @@ export class Offline {
 			// Skip the (multi-MB at scale) serialize + atomic rewrite when the rebuilt index
 			// structurally equals the previous one and the file is still on disk — it already
 			// holds exactly this content. serializeEquals is conservative: any doubt falls
-			// back to the write.
-			const indexUnchanged = previousIndex !== null && INDEX_FILE.info().exists && serializeEquals(index, previousIndex)
+			// back to the write. Never while the file is behind: the previous index is then the
+			// in-memory one, which says nothing about the file.
+			const indexUnchanged =
+				!opts?.deferWrite &&
+				!this.indexFileBehind &&
+				previousIndex !== null &&
+				INDEX_FILE.info().exists &&
+				serializeEquals(index, previousIndex)
 
 			if (indexUnchanged) {
 				// Structurally equal: no stored-offline answer can flip, so skip the selector re-runs.
 				this.indexCache = index
 			} else {
-				atomicWrite(INDEX_FILE, serialize(index satisfies Index))
-
 				this.setIndexCache(index)
+
+				if (opts?.deferWrite) {
+					this.indexFileBehind = true
+				} else {
+					this.writeIndexFile(index)
+				}
 			}
 
 			// Eagerly warm uuidToTopLevelCache so the sync isItemTopLevelStoredSync
@@ -677,6 +1037,7 @@ export class Offline {
 			// Mark this rebuild as current — updateIndex calls with no interleaving mutation
 			// take the no-mutation skip above.
 			this.indexRebuildMutationCounter = rebuildEpoch
+			this.lastIndexRebuildMs = Date.now() - startedAt
 		})
 	}
 
@@ -882,6 +1243,7 @@ export class Offline {
 	// whether any non-.filenmeta file is present and dataFileSize its on-disk byte size (null when
 	// absent) — together they decide rebuild (cheap meta rewrite, only around bytes at the EXPECTED
 	// size) vs redownload (no bytes, or wrong-size residue that must never be blessed) in the heal.
+	// An entry a store section is working on is not broken: its meta comes with the commit.
 	public async listBrokenStandaloneUuids(): Promise<{ uuid: string; hasDataFile: boolean; dataFileSize: number | null }[]> {
 		this.ensureDirectories()
 
@@ -895,7 +1257,7 @@ export class Offline {
 				continue
 			}
 
-			if (knownReadable?.has(entry.name)) {
+			if (knownReadable?.has(entry.name) || this.activeSections.has(entry.name)) {
 				continue
 			}
 
@@ -929,14 +1291,15 @@ export class Offline {
 	// Used by the sync top-level pass to rebuild (own cloud, alive) or remove (trashed/deleted)
 	// broken trees that nothing else lists: listDirectories skips meta-less dirs, so without this
 	// scan an aborted/crashed partial tree would stay invisible on disk forever. No hasDataFile
-	// distinction — reconcileTree's hash-idempotent download skips healthy bytes either way.
+	// distinction — reconcileTree's hash-idempotent download skips healthy bytes either way. Like
+	// the standalone scan, it leaves out entries a store section is working on.
 	public async listBrokenTreeUuids(): Promise<string[]> {
 		this.ensureDirectories()
 
 		const broken: string[] = []
 
 		for (const entry of DIRECTORIES_DIRECTORY.list()) {
-			if (!(entry instanceof FileSystem.Directory) || !validateUuid(entry.name)) {
+			if (!(entry instanceof FileSystem.Directory) || !validateUuid(entry.name) || this.activeSections.has(entry.name)) {
 				continue
 			}
 
@@ -1056,7 +1419,7 @@ export class Offline {
 				})
 
 				this.invalidateStandaloneMeta(item.data.uuid)
-				this.invalidateCaches()
+				this.invalidateStandaloneCaches()
 			},
 			{
 				throw: true
@@ -1081,15 +1444,22 @@ export class Offline {
 	//        entry stat-checked (file size mismatch counts as missing — truncation self-heal).
 	//   4. Pure plan (offlineSyncPlanner): two-phase moves via tree-root temps + deletes (deletes are
 	//      skipped while the listing is degraded by scan errors) — then execute.
-	//   5. One in-place hash-idempotent directory download for missing uuids; per-entry download
-	//      errors fail the pass.
-	//   6. Verify-after-download — stat every remote entry on disk. Runs after EVERY download
-	//      regardless of pass mode (it is what makes a committed meta trustworthy at write time) and
-	//      on disk-verified passes even without one; an index-only pass that downloaded nothing
-	//      changed no bytes and skips the stats. Then commit meta + index ONLY when every collected
-	//      error is a DEGRADED-listing marker (see below) — verify and download errors always
-	//      block. A rebuilt meta identical to the existing file skips the meta write/index update;
-	//      a TRUE no-op pass (no download, readable meta) performs zero writes and no sweep.
+	//      An earlier pass may have executed the same plan without committing. What it moved is then
+	//      left in place, and the directory download of step 5 checks the content.
+	//   5. Download the missing uuids: a few new files over a trusted tree one by one (every entry is
+	//      checked on disk first, and absent or truncated ones join them), everything else with one
+	//      in-place hash-idempotent directory download (which reads every stored file).
+	//      Per-entry download errors fail the pass, except a content hash mismatch: the SDK can never
+	//      deliver that uuid, so the entry commits marked `damaged` with a degraded error.
+	//   6. Verify-after-download — stat every remote entry on disk, except those the check before
+	//      single-file downloads found in place. Runs after EVERY download regardless of pass mode
+	//      (it is what makes a committed meta trustworthy at write time) and on disk-verified passes
+	//      even without one; an index-only pass that downloaded nothing changed no bytes and skips
+	//      the stats. Then commit meta + index ONLY when every collected error is degraded: the
+	//      listing markers (see below), a size mismatch, a content hash mismatch. Every other
+	//      download error and every absent entry block. A rebuilt meta identical to the existing file
+	//      skips the meta write/index update; a TRUE no-op pass (no download, readable meta) performs
+	//      zero writes and no sweep.
 	//   7. After a verified pass that downloaded or started with an unreadable meta — including a
 	//      pure self-heal pass whose rebuilt meta is byte-identical — orphan sweep deletes physical
 	//      paths the meta does not claim (incl. crashed .filendl partials).
@@ -1111,6 +1481,13 @@ export class Offline {
 	// error entries beyond already-collected degraded markers) and keep committed state — except an
 	// aborted initial store with no readable prior meta, whose meta-less partial tree is deleted so
 	// it is not stranded as a broken tree the next sync pass would pointlessly resurrect.
+	//
+	// The caller's view of the entry may be stale by the time the lock is held: without initialStore a
+	// tree whose directory is gone was removed meanwhile and stays removed, and onlyIfBroken (the
+	// heal) leaves a tree alone whose meta became readable.
+	//
+	// onIncomplete fires at most once, when the listing or a download failed for a network reason or
+	// the pass was aborted: the tree may not match the remote and nothing is wrong with it.
 	public async reconcileTree({
 		directory,
 		parent,
@@ -1118,6 +1495,8 @@ export class Offline {
 		initialStore,
 		thorough,
 		background,
+		onlyIfBroken,
+		onIncomplete,
 		signal
 	}: {
 		directory: DriveItem
@@ -1126,9 +1505,21 @@ export class Offline {
 		initialStore?: boolean
 		thorough?: boolean
 		background?: boolean
+		onlyIfBroken?: boolean
+		onIncomplete?: () => void
 		signal?: AbortSignal
 	}): Promise<OfflineSyncError[]> {
-		return await runOrThrow(async defer => {
+		const { isAborted, combinedSignal } = this.captureAbort(signal)
+		let incomplete = false
+		const markIncomplete = (): void => {
+			if (!incomplete) {
+				incomplete = true
+
+				onIncomplete?.()
+			}
+		}
+
+		const result = await run(async defer => {
 			if (!isDirectoryItem(directory)) {
 				throw new Error("Item not of type directory")
 			}
@@ -1143,6 +1534,12 @@ export class Offline {
 			await this.enterStoreSection(defer, topLevelUuid, { storeMutex: true })
 
 			const { errors, push: pushError } = createSyncErrorCollector()
+
+			if (isAborted()) {
+				markIncomplete()
+
+				return errors
+			}
 
 			const treeError = (kind: OfflineSyncErrorKind, message: string, degraded?: boolean): OfflineSyncError =>
 				makeSyncError({
@@ -1165,6 +1562,16 @@ export class Offline {
 			// concatenation with liveDirUri is only allowed for provably URI-safe segments
 			// (uuids + fixed ASCII suffixes), where encoding is the identity.
 			const liveDirUri = liveDir.uri
+
+			if (!initialStore && !liveDir.exists) {
+				return errors
+			}
+
+			if (onlyIfBroken && (await this.readDirectoryMeta(topLevelUuid)) !== null) {
+				return errors
+			}
+
+			const abortSignal = combinedSignal(defer)
 
 			ensureDirectory(liveDir)
 
@@ -1248,11 +1655,7 @@ export class Offline {
 				const fatal = collected.filter(error => error.degraded !== true)
 
 				if (initialStore && fatal.length > 0 && existingMeta === null) {
-					if (liveDir.exists) {
-						liveDir.delete()
-					}
-
-					this.invalidateTreeMeta(topLevelUuid)
+					this.deleteTree(topLevelUuid)
 					this.invalidateCaches()
 
 					logger.error("offline", "Initial directory store failed — partial tree deleted", {
@@ -1273,12 +1676,10 @@ export class Offline {
 			// tree that the next sync pass needlessly re-downloads (and effectively resurrects a
 			// store the user chose to abort).
 			const finishAborted = (): OfflineSyncError[] => {
-				if (initialStore && existingMeta === null) {
-					if (liveDir.exists) {
-						liveDir.delete()
-					}
+				markIncomplete()
 
-					this.invalidateTreeMeta(topLevelUuid)
+				if (initialStore && existingMeta === null) {
+					this.deleteTree(topLevelUuid)
 					this.invalidateCaches()
 				}
 
@@ -1287,14 +1688,28 @@ export class Offline {
 
 			// Remote listing — one bulk recursive metadata fetch. Listing paths are RAW root-relative
 			// original decrypted names; we only prefix "/" and never decode/encode them.
-			const { authedSdkClient } = await auth.getSdkClients()
+			if (isAborted()) {
+				return finishAborted()
+			}
+
+			const sdkClients = await run(async () => auth.getSdkClients())
+
+			if (isAborted()) {
+				return finishAborted()
+			}
+
+			if (!sdkClients.success) {
+				throw sdkClients.error
+			}
+
+			const { authedSdkClient } = sdkClients.data
 			const remoteDir = directoryDriveItemToAnyDirWithContext(directory)
 
 			if (!remoteDir || typeof remoteDir === "string") {
 				throw new Error("Cannot resolve directory context for the remote listing")
 			}
 
-			const scanErrors: unknown[] = []
+			const scanErrors: FilenSdkErrorInterface[] = []
 
 			const listingResult = await run(async () =>
 				authedSdkClient.listDirRecursiveWithPaths(
@@ -1309,20 +1724,28 @@ export class Offline {
 							scanErrors.push(...errs)
 						}
 					},
-					toSignalOpts(signal)
+					toSignalOpts(abortSignal)
 				)
 			)
 
 			if (!listingResult.success) {
-				if (signal?.aborted) {
+				if (isAborted()) {
 					// The threaded signal aborted the listing itself — same silent-abort policy as
 					// the ops/download abort paths below, not a listing failure.
 					return finishAborted()
 				}
 
+				if (isConnectionFailureKind(unwrapSdkError(listingResult.error)?.kind())) {
+					markIncomplete()
+				}
+
 				pushError(treeError("listing", errorMessage(listingResult.error)))
 
 				return finish(errors)
+			}
+
+			if (scanErrors.some(error => isConnectionFailureKind(callbackErrorKind(error)))) {
+				markIncomplete()
 			}
 
 			// FAST FIXED POINT — the dominant pass in practice (nothing changed remotely): an
@@ -1486,11 +1909,13 @@ export class Offline {
 					// thorough pass forever.
 					const expectedSize = entry.diskSize ?? expectedFileSize(entry.item)
 
+					// A damaged entry is absent by design: counting it as missing would download it, and
+					// fail, every thorough pass.
 					local.push({
 						uuid,
 						path: entry.path,
 						isDirectory: false,
-						existsOnDisk: dataFileInfo.exists && (dataFileInfo.size ?? 0) === expectedSize
+						existsOnDisk: dataFileInfo.exists ? (dataFileInfo.size ?? 0) === expectedSize : entry.damaged === true
 					})
 				}
 			}
@@ -1541,11 +1966,44 @@ export class Offline {
 				pushError(treeError("listing", `Remote listing degraded (${reasons.join(", ")}) — skipped deletions for this pass`, true))
 			}
 
+			const uncommitted = this.uncommittedDownloads.get(topLevelUuid)
+
+			if (uncommitted) {
+				for (const [path, uuid] of uncommitted) {
+					if (remote.get(uuid)?.path !== path) {
+						uncommitted.delete(path)
+					}
+				}
+			}
+
+			// The meta still claims what an uncommitted download replaced, so the plan deletes that path again.
+			const holdsUncommitted = (path: string, isDirectory: boolean): boolean => {
+				if (!uncommitted) {
+					return false
+				}
+
+				if (!isDirectory) {
+					return uncommitted.has(path)
+				}
+
+				for (const uncommittedPath of uncommitted.keys()) {
+					if (uncommittedPath.startsWith(`${path}/`)) {
+						return true
+					}
+				}
+
+				return false
+			}
+
+			// Then nothing is moved or deleted: the directory download keeps every file that is right, fetches the
+			// rest, and the orphan sweep removes what is left over.
+			const alreadyApplied = !listingDegraded && movesAlreadyApplied(liveDirUri, plan.ops, local)
+
 			// Execute the planned local mutations. All remote-truth-following and idempotent — safe
 			// even when the pass later fails, since the next pass re-converges from disk state.
 			const opsResult = await run(async () => {
-				for (const op of plan.ops) {
-					if (signal?.aborted) {
+				for (const op of alreadyApplied ? [] : plan.ops) {
+					if (isAborted()) {
 						return false
 					}
 
@@ -1570,6 +2028,10 @@ export class Offline {
 							}
 						}
 
+						continue
+					}
+
+					if (holdsUncommitted(op.path, op.isDirectory)) {
 						continue
 					}
 
@@ -1608,13 +2070,70 @@ export class Offline {
 				return finishAborted()
 			}
 
-			// Download missing/changed entries — at most ONE in-place directory download per pass.
-			// The Rust downloader is idempotent per file (size+hash skip), so renames-before-download
-			// maximize skips and only missing/changed bytes transfer.
-			let downloadRan = false
+			// Files whose bytes this pass found not to match their declared hash.
+			const damagedUuids = new Set<string>()
 
-			if (plan.missingUuids.length > 0) {
-				if (signal?.aborted) {
+			const pushDownloadError = (
+				remoteEntry: (RemoteTreeEntry & { item: DriveItem }) | null,
+				errorKind: ErrorKind | undefined,
+				message: string
+			): void => {
+				if (isConnectionFailureKind(errorKind)) {
+					markIncomplete()
+				}
+
+				const damaged = remoteEntry !== null && errorKind === ErrorKind.ContentHashMismatch
+
+				if (damaged) {
+					damagedUuids.add(remoteEntry.uuid)
+
+					// Warned about when it was marked.
+					if (existingEntries[remoteEntry.uuid]?.damaged) {
+						return
+					}
+				}
+
+				pushError(
+					makeSyncError({
+						itemUuid: remoteEntry?.uuid ?? topLevelUuid,
+						topLevelUuid,
+						name: remoteEntry?.item.data.decryptedMeta?.name ?? directoryName,
+						itemType: remoteEntry?.item.type ?? directory.type,
+						kind: "download",
+						...(damaged
+							? {
+									degraded: true,
+									message: sdkErrorPartsToHumanReadable({
+										kind: errorKind,
+										serverMessage: undefined,
+										innerMessage: undefined
+									})
+								}
+							: {
+									message
+								})
+					})
+				)
+			}
+
+			const downloadParams = {
+				background: background ?? false,
+				// Work of a sync pass, which repeats it by itself.
+				automatic: initialStore ? undefined : true,
+				signal: abortSignal
+			}
+
+			// Download missing/changed entries. A few new files over a trusted, cleanly listed tree are
+			// fetched one by one; the directory download lists the tree again and hashes every stored
+			// file, so it is kept for passes that need that repair and for large sets.
+			let downloadRan = false
+			// Entries a selective download checked on disk before it ran; the verify below skips them.
+			let checked: ReadonlyMap<string, number | null> = new Map()
+			// Missing files a directory download did not report: whatever is at their path is the remote content.
+			const confirmedUuids = new Set<string>()
+
+			if (plan.missingUuids.length > 0 || alreadyApplied) {
+				if (isAborted()) {
 					return finishAborted()
 				}
 
@@ -1624,26 +2143,119 @@ export class Offline {
 
 				defer(gate.open)
 
-				const downloadResult = await run(async () =>
-					transfers.download({
-						item: directory,
-						destination: liveDir,
-						background: background ?? false,
-						awaitExternalCompletionBeforeMarkingAsFinished: gate.wait,
-						preserveDestinationOnStart: true,
-						signal
-					})
-				)
+				const selection =
+					!initialStore &&
+					!metaWasUnreadable &&
+					!thoroughLocalView &&
+					!listingDegraded &&
+					!alreadyApplied &&
+					plan.deferredMoves.length === 0 &&
+					!movesFromReusedPath(plan.ops, remote)
+						? this.selectMissingEntries({
+								topLevelUuid,
+								liveDirUri,
+								remote,
+								existingEntries,
+								missingUuids: missingSet
+							})
+						: null
 
-				if (!downloadResult.success) {
+				if (selection) {
+					checked = selection.checked
+
+					const directoriesResult = await run(async () => {
+						for (const { path } of selection.directories) {
+							ensureDirectory(new FileSystem.Directory(liveDirUri, path))
+						}
+					})
+
+					if (!directoriesResult.success) {
+						pushError(treeError("store", errorMessage(directoriesResult.error)))
+
+						return finish(errors)
+					}
+
+					if (isAborted()) {
+						return finishAborted()
+					}
+
+					// Concurrency is the SDK's: it caps the files in flight.
+					const downloads = await Promise.all(
+						selection.files.map(async remoteEntry => ({
+							remoteEntry,
+							outcome: await run(async () => {
+								const destination = new FileSystem.File(liveDirUri, remoteEntry.path)
+
+								ensureDirectory(new FileSystem.Directory(FileSystem.Paths.dirname(destination.uri)))
+
+								const delivered = await transfers.download({
+									...downloadParams,
+									item: remoteEntry.item,
+									destination,
+									awaitExternalCompletionBeforeMarkingAsFinished: gate.wait,
+									bypassCache: true
+								})
+
+								if (delivered) {
+									this.rememberUncommittedDownload(topLevelUuid, remoteEntry)
+								}
+
+								return delivered
+							})
+						}))
+					)
+
+					if (isAborted()) {
+						return finishAborted()
+					}
+
+					let aborted = false
+
+					for (const { remoteEntry, outcome } of downloads) {
+						if (!outcome.success) {
+							const sdkError = unwrapSdkError(outcome.error)
+
+							// The thrown wrapper's own message is a debug dump.
+							pushDownloadError(remoteEntry, sdkError?.kind(), sdkError?.message() ?? errorMessage(outcome.error))
+						} else if (!outcome.data) {
+							aborted = true
+						}
+					}
+
+					if (aborted) {
+						return finishAborted()
+					}
+				}
+
+				const downloadResult = selection
+					? null
+					: await run(async () =>
+							transfers.download({
+								...downloadParams,
+								item: directory,
+								destination: liveDir,
+								awaitExternalCompletionBeforeMarkingAsFinished: gate.wait,
+								preserveDestinationOnStart: true
+							})
+						)
+
+				if (downloadResult && !downloadResult.success) {
+					if (isAborted()) {
+						return finishAborted()
+					}
+
+					if (isConnectionFailureKind(unwrapSdkError(downloadResult.error)?.kind())) {
+						markIncomplete()
+					}
+
 					pushError(treeError("download", errorMessage(downloadResult.error)))
 
 					return finish(errors)
 				}
 
-				const transferred = downloadResult.data
+				const transferred = downloadResult?.data
 
-				if (!transferred) {
+				if (downloadResult && !transferred) {
 					// Aborted — nothing committed; the next pass picks this tree up again.
 					return finishAborted()
 				}
@@ -1653,7 +2265,11 @@ export class Offline {
 				// resolved Ok. The dropped entries surface as fatal verify-missing errors below —
 				// this degraded marker only records WHY, so the user sees the cause instead of a
 				// bare "missing on disk".
-				if ("scanErrors" in transferred && transferred.scanErrors.length > 0) {
+				if (transferred && "scanErrors" in transferred && transferred.scanErrors.length > 0) {
+					if (transferred.scanErrors.some(error => isConnectionFailureKind(callbackErrorKind(error)))) {
+						markIncomplete()
+					}
+
 					pushError(
 						treeError(
 							"listing",
@@ -1663,7 +2279,13 @@ export class Offline {
 					)
 				}
 
-				if ("errors" in transferred && transferred.errors.length > 0) {
+				if (transferred && !("scanErrors" in transferred && transferred.scanErrors.length > 0)) {
+					for (const uuid of plan.missingUuids) {
+						confirmedUuids.add(uuid)
+					}
+				}
+
+				if (transferred && "errors" in transferred && transferred.errors.length > 0) {
 					// First insertion wins, matching a first-seen tie-break between identical paths.
 					const remoteByPath = new Map<string, RemoteTreeEntry & { item: DriveItem }>()
 
@@ -1690,17 +2312,18 @@ export class Offline {
 							}
 						}
 
+						if (matched) {
+							confirmedUuids.delete(matched.uuid)
+						} else {
+							confirmedUuids.clear()
+						}
+
 						const downloadMessage = await run(async () => downloadError.error.message())
 
-						pushError(
-							makeSyncError({
-								itemUuid: matched?.uuid ?? topLevelUuid,
-								topLevelUuid,
-								name: matched?.item.data.decryptedMeta?.name ?? directoryName,
-								itemType: matched?.item.type ?? directory.type,
-								kind: "download",
-								message: downloadMessage.success ? downloadMessage.data : "Download failed"
-							})
+						pushDownloadError(
+							matched,
+							callbackErrorKind(downloadError.error),
+							downloadMessage.success ? downloadMessage.data : "Download failed"
 						)
 					}
 				}
@@ -1713,18 +2336,42 @@ export class Offline {
 			// stats entirely (external damage is detected on thorough passes or at file-access
 			// time, an accepted trade-off).
 			//
-			// Absence is FATAL (blocks the commit). A size that diverges from the item's meta size
-			// is NOT — meta sizes are client-supplied and remote content can genuinely be shorter
-			// than claimed (crashed uploads); the SDK downloads every chunk that exists and reports
-			// success. Treating the divergence as fatal would block the whole tree forever (the SDK
-			// can never produce different bytes for the same uuid). Instead the delivered size is
-			// recorded on the committed entry (so heals stop re-downloading it) and a DEGRADED
-			// warning surfaces the likely-corrupt remote once per fresh observation.
+			// Absence is FATAL (blocks the commit), except for a file whose content does not match its
+			// declared hash: the SDK refuses to deliver that uuid, so it commits marked `damaged`. A copy
+			// from before the SDK checked hashes, which the meta already claims, commits as it is. Any other
+			// file at that path (an earlier version, leftovers, a truncated copy) is not this uuid's content.
+			//
+			// A size that diverges from the item's meta size is NOT fatal — meta sizes are
+			// client-supplied and remote content can genuinely be shorter than claimed (crashed uploads,
+			// for files that declare no hash); the SDK downloads every chunk that exists and reports
+			// success. Treating the divergence as fatal would block the whole tree forever (the SDK can
+			// never produce different bytes for the same uuid). Instead the delivered size is recorded on
+			// the committed entry (so heals stop re-downloading it) and a DEGRADED warning surfaces the
+			// likely-corrupt remote once per fresh observation.
 			const verifiedFileUuids = new Set<string>()
 			const observedSizeMismatches = new Map<string, number>()
+			const entriesVerified = downloadRan || thoroughLocalView
+			const damagedAbsentUuids = new Set<string>()
+			const damagedStrayFiles: FileSystem.File[] = []
 
-			if (downloadRan || thoroughLocalView) {
+			if (entriesVerified) {
 				for (const [uuid, remoteEntry] of remote) {
+					const checkedSize = checked.get(uuid)
+
+					if (checkedSize !== undefined) {
+						if (checkedSize === null) {
+							damagedAbsentUuids.add(uuid)
+						} else if (!remoteEntry.isDirectory) {
+							verifiedFileUuids.add(uuid)
+
+							if (checkedSize !== expectedFileSize(remoteEntry.item)) {
+								observedSizeMismatches.set(uuid, checkedSize)
+							}
+						}
+
+						continue
+					}
+
 					// Deferred movers (and entries riding inside them) knowingly sit at their CURRENT
 					// paths, not their remote ones — stat where the bytes actually are.
 					const expectedPath = expectedDiskPath(uuid, remoteEntry.path)
@@ -1747,9 +2394,16 @@ export class Offline {
 					}
 
 					// One info() call per file — exists + size in a single native hop instead of two.
-					const dataFileInfo = new FileSystem.File(liveDirUri, expectedPath).info()
+					const dataFile = new FileSystem.File(liveDirUri, expectedPath)
+					const dataFileInfo = dataFile.info()
 
 					if (!dataFileInfo.exists) {
+						if (damagedUuids.has(uuid) || existingEntries[uuid]?.damaged) {
+							damagedAbsentUuids.add(uuid)
+
+							continue
+						}
+
 						pushError(
 							makeSyncError({
 								itemUuid: uuid,
@@ -1766,6 +2420,17 @@ export class Offline {
 
 					const observedSize = dataFileInfo.size ?? 0
 					const expectedSize = expectedFileSize(remoteEntry.item)
+
+					if (damagedUuids.has(uuid)) {
+						const existing = existingEntries[uuid]
+
+						if (!existing || existing.damaged || missingSet.has(uuid) || observedSize !== (existing.diskSize ?? expectedSize)) {
+							damagedAbsentUuids.add(uuid)
+							damagedStrayFiles.push(dataFile)
+
+							continue
+						}
+					}
 
 					verifiedFileUuids.add(uuid)
 
@@ -1793,11 +2458,30 @@ export class Offline {
 			}
 
 			// Commit — advances ONLY when the pass verified clean apart from DEGRADED markers.
-			// Download errors and missing-on-disk verify errors are never degraded, so they block
-			// here. A verify SIZE-MISMATCH is degraded (committed-but-suspect — see the
-			// verify-after-download rationale above) and intentionally does NOT block.
+			// Download errors and missing-on-disk verify errors are not degraded, so they block here; the
+			// one exception is a content hash mismatch, which no retry can fix. A verify SIZE-MISMATCH is
+			// degraded (committed-but-suspect — see the verify-after-download rationale above) and
+			// intentionally does NOT block.
 			if (errors.some(error => error.degraded !== true)) {
+				// A first store without a prior meta deletes its tree in finish(): nothing to remember.
+				if (!initialStore || existingMeta !== null) {
+					for (const uuid of confirmedUuids) {
+						const remoteEntry = remote.get(uuid)
+
+						if (remoteEntry && verifiedFileUuids.has(uuid) && !observedSizeMismatches.has(uuid)) {
+							this.rememberUncommittedDownload(topLevelUuid, remoteEntry)
+						}
+					}
+				}
+
 				return finish(errors)
+			}
+
+			// Only now: a pass that cannot commit deletes nothing the current meta may still claim.
+			for (const strayFile of damagedStrayFiles) {
+				if (strayFile.exists) {
+					strayFile.delete()
+				}
 			}
 
 			// THOROUGH FIXED POINT — disk-verified no-op (a manual sync over a healthy committed
@@ -1828,6 +2512,7 @@ export class Offline {
 						!existing ||
 						existing.path !== remoteEntry.path ||
 						committedDiskSize !== existing.diskSize ||
+						damagedAbsentUuids.has(uuid) !== (existing.damaged === true) ||
 						!serializeEquals(existing.item, remoteEntry.item)
 					) {
 						fixedPoint = false
@@ -1853,6 +2538,7 @@ export class Offline {
 					item: DriveItem
 					path: string
 					diskSize?: number
+					damaged?: true
 				}
 			>()
 
@@ -1861,13 +2547,20 @@ export class Offline {
 				// entry this pass did NOT stat (index-only commit) carries its existing record; a
 				// verified entry whose size matches its meta drops any stale record.
 				const diskSize = verifiedFileUuids.has(uuid) ? observedSizeMismatches.get(uuid) : existingEntries[uuid]?.diskSize
+				// The same for the damaged marker: gone once the verify found the file on disk.
+				const damaged = entriesVerified ? damagedAbsentUuids.has(uuid) : existingEntries[uuid]?.damaged === true
 
 				committedEntries.set(uuid, {
 					item: remoteEntry.item,
 					path: expectedDiskPath(uuid, remoteEntry.path),
-					...(diskSize !== undefined
+					...(diskSize !== undefined && !damaged
 						? {
 								diskSize
+							}
+						: {}),
+					...(damaged
+						? {
+								damaged
 							}
 						: {})
 				})
@@ -1922,7 +2615,7 @@ export class Offline {
 						if (!new FileSystem.Directory(liveDirUri, path).exists) {
 							continue
 						}
-					} else {
+					} else if (!entry.damaged) {
 						const preservedInfo = new FileSystem.File(liveDirUri, path).info()
 						const expectedSize = entry.diskSize ?? expectedFileSize(entry.item)
 
@@ -1937,6 +2630,11 @@ export class Offline {
 						...(entry.diskSize !== undefined
 							? {
 									diskSize: entry.diskSize
+								}
+							: {}),
+						...(entry.damaged
+							? {
+									damaged: entry.damaged
 								}
 							: {})
 					})
@@ -2007,8 +2705,9 @@ export class Offline {
 					storedTreeUuids.add(entry.name)
 				}
 
-				for (const entryUuid of committedEntries.keys()) {
-					if (standaloneFileUuids.has(entryUuid) && currentIndex.files[entryUuid]) {
+				for (const [entryUuid, { damaged }] of committedEntries) {
+					// This tree does not hold a damaged file's bytes, so a standalone copy is the only one.
+					if (!damaged && standaloneFileUuids.has(entryUuid) && currentIndex.files[entryUuid]) {
 						const standaloneFileDir = new FileSystem.Directory(`${FILES_DIRECTORY_URI}/${entryUuid}`)
 
 						if (standaloneFileDir.exists) {
@@ -2020,24 +2719,19 @@ export class Offline {
 
 					// Don't delete ourselves — we're reconciling this tree, not a nested one.
 					if (storedTreeUuids.has(entryUuid) && entryUuid !== topLevelUuid && currentIndex.directories[entryUuid]) {
-						const standaloneDirDir = new FileSystem.Directory(`${DIRECTORIES_DIRECTORY_URI}/${entryUuid}`)
-
-						if (standaloneDirDir.exists) {
-							standaloneDirDir.delete()
-						}
-
-						this.invalidateTreeMeta(entryUuid)
+						this.deleteTree(entryUuid)
 					}
 				}
 
 				this.invalidateCaches()
 
 				if (!skipIndexUpdate) {
-					// In-barrier: reconcileTree already holds the clearBarrier — rebuild
-					// directly rather than via updateIndex(), which would re-enter and deadlock a clear.
-					await this.rebuildIndex()
+					await this.commitIndex()
 				}
 			}
+
+			// The meta claims every downloaded file now.
+			this.uncommittedDownloads.delete(topLevelUuid)
 
 			// Orphan sweep — only after a verified, NON-DEGRADED pass that ran a download or started
 			// with an unreadable meta: delete physical paths the COMMITTED meta does not claim (this
@@ -2109,11 +2803,131 @@ export class Offline {
 			// reporting the listing degradation until it clears.
 			return errors
 		})
+
+		if (!result.success) {
+			// Whatever broke after the abort (a logout tears the SDK client down) is part of it.
+			if (isAborted()) {
+				markIncomplete()
+
+				return []
+			}
+
+			throw result.error
+		}
+
+		return result.data
+	}
+
+	// Which single files and directories bring a trusted tree up to the remote view, or null when that takes the
+	// directory download: too many files are missing, or one may already be on disk. Every entry is checked on
+	// disk: the pass trusted the meta so far, and the bytes a directory download would have restored must not
+	// end up committed as they are. `checked` holds the entries found in place, with their size on disk, or null
+	// for a damaged file that is not there.
+	private selectMissingEntries({
+		topLevelUuid,
+		liveDirUri,
+		remote,
+		existingEntries,
+		missingUuids
+	}: {
+		topLevelUuid: string
+		liveDirUri: string
+		remote: ReadonlyMap<string, RemoteTreeEntry & { item: DriveItem }>
+		existingEntries: DirectoryOfflineMeta["entries"]
+		missingUuids: ReadonlySet<string>
+	}): {
+		directories: RemoteTreeEntry[]
+		files: (RemoteTreeEntry & { item: DriveItem })[]
+		checked: Map<string, number | null>
+	} | null {
+		let missingFileCount = 0
+
+		for (const uuid of missingUuids) {
+			if (remote.get(uuid)?.isDirectory === false && ++missingFileCount > SELECTIVE_DOWNLOAD_MAX_FILES) {
+				return null
+			}
+		}
+
+		const uncommitted = this.uncommittedDownloads.get(topLevelUuid)
+		const directories: RemoteTreeEntry[] = []
+		const files: (RemoteTreeEntry & { item: DriveItem })[] = []
+		const checked = new Map<string, number | null>()
+		// The SDK skips a name that is not a single path component, and everything below it. Such entries are not
+		// downloaded here either and surface as missing, like after a directory download.
+		const unsafePrefixes: string[] = []
+
+		for (const { item, path, isDirectory } of remote.values()) {
+			if (isDirectory && !isSingleComponentName(item)) {
+				unsafePrefixes.push(`${path}/`)
+			}
+		}
+
+		for (const remoteEntry of remote.values()) {
+			const { uuid, item, path, isDirectory } = remoteEntry
+
+			if (!isSingleComponentName(item) || unsafePrefixes.some(prefix => path.startsWith(prefix))) {
+				continue
+			}
+
+			if (isDirectory) {
+				if (new FileSystem.Directory(liveDirUri, path).exists) {
+					checked.set(uuid, 0)
+				} else {
+					directories.push(remoteEntry)
+				}
+
+				continue
+			}
+
+			const existing = existingEntries[uuid]
+			const info = new FileSystem.File(liveDirUri, path).info()
+
+			if (info.exists && (info.size ?? 0) === (existing?.diskSize ?? expectedFileSize(item))) {
+				// An unclaimed file that this process did not deliver. It may be what an earlier process downloaded
+				// and could not commit: only the directory download compares it with the remote hash and keeps it.
+				if (!existing && uncommitted?.get(path) !== uuid) {
+					return null
+				}
+
+				checked.set(uuid, info.size ?? 0)
+
+				continue
+			}
+
+			if (!info.exists && existing?.damaged) {
+				checked.set(uuid, null)
+
+				continue
+			}
+
+			files.push(remoteEntry)
+
+			if (files.length > SELECTIVE_DOWNLOAD_MAX_FILES) {
+				return null
+			}
+		}
+
+		return {
+			directories,
+			files,
+			checked
+		}
+	}
+
+	private rememberUncommittedDownload(topLevelUuid: string, { uuid, path }: RemoteTreeEntry): void {
+		const downloads = this.uncommittedDownloads.get(topLevelUuid)
+
+		if (downloads) {
+			downloads.set(path, uuid)
+		} else {
+			this.uncommittedDownloads.set(topLevelUuid, new Map([[path, uuid]]))
+		}
 	}
 
 	// Resolves true when the file IS stored offline on return (download completed + meta written,
 	// or it was already stored / nested inside a stored tree), false when the download was ABORTED
-	// (transfers.download returned null) — nothing was committed and the partial dir is cleaned up.
+	// (transfers.download returned null, or the signal or cancel() fired while it queued) — nothing was
+	// committed and the partial dir is cleaned up.
 	// Failures still throw. Callers that must not treat an aborted store as durable (e.g. the sync
 	// version adoption, which only drops the old copy once the new one is stored) check the boolean.
 	public async storeFile({
@@ -2129,6 +2943,8 @@ export class Offline {
 		background?: boolean
 		signal?: AbortSignal
 	}): Promise<boolean> {
+		const { isAborted, combinedSignal } = this.captureAbort(signal)
+
 		const result = await run(async defer => {
 			if (!isFileItem(file)) {
 				throw new Error("Item not of type file")
@@ -2142,6 +2958,10 @@ export class Offline {
 			// store call for the same file, so neither wipes the other's in-flight target.
 			await this.enterStoreSection(defer, file.data.uuid, { storeMutex: true })
 
+			if (isAborted()) {
+				return false
+			}
+
 			if (await this.isItemStored(file)) {
 				return true
 			}
@@ -2151,6 +2971,11 @@ export class Offline {
 
 			if (uuidToTopLevel.has(file.data.uuid)) {
 				return true
+			}
+
+			// Nothing awaits between here and the download call.
+			if (isAborted()) {
+				return false
 			}
 
 			const standaloneDir = new FileSystem.Directory(FileSystem.Paths.join(FILES_DIRECTORY.uri, file.data.uuid))
@@ -2177,8 +3002,10 @@ export class Offline {
 					item: file,
 					destination: dataFile,
 					background: background ?? false,
+					// Only a sync pass batches its index update, and it repeats its stores by itself.
+					automatic: skipIndexUpdate ? true : undefined,
 					awaitExternalCompletionBeforeMarkingAsFinished: gate.wait,
-					signal
+					signal: combinedSignal(defer)
 				})
 
 				// Aborted (null result): nothing was committed — no meta write, no index update.
@@ -2193,13 +3020,20 @@ export class Offline {
 				})
 
 				this.invalidateStandaloneMeta(file.data.uuid)
-				this.invalidateCaches()
+				this.invalidateStandaloneCaches()
 
-				if (!skipIndexUpdate) {
-					// In-barrier: storeFile already holds the clearBarrier — rebuild directly
-					// rather than via updateIndex(), which would re-enter and deadlock a clear.
-					await this.rebuildIndex()
-				}
+				await this.commitIndex(
+					(files, uuidToTopLevel) => {
+						// A stored tree's entry wins, as in a rebuild.
+						if (!uuidToTopLevel.has(file.data.uuid)) {
+							files[file.data.uuid] = {
+								item: file,
+								parent
+							}
+						}
+					},
+					skipIndexUpdate
+				)
 
 				return true
 			})
@@ -2230,6 +3064,11 @@ export class Offline {
 		})
 
 		if (!result.success) {
+			// Whatever broke after the abort (a logout tears the SDK client down) is part of it.
+			if (isAborted()) {
+				return false
+			}
+
 			logger.error("offline", "storeFile failed", { uuid: file.data.uuid, error: result.error })
 
 			throw result.error
@@ -2244,17 +3083,22 @@ export class Offline {
 	// download. A failed or aborted heal leaves the meta untouched — the item stays listed offline
 	// so the next sync pass retries. No index update — callers batch one at the end of their pass.
 	// Resolves true when the download completed and the meta was rewritten, false when the download
-	// was aborted (null result). Failures still throw.
+	// was aborted, or when there is nothing left to heal once the lock is held: the entry was removed
+	// meanwhile, or with onlyIfBroken its meta became readable. Failures still throw.
 	public async redownloadStandaloneFile({
 		item,
 		parent,
+		onlyIfBroken,
 		signal
 	}: {
 		item: DriveItem
 		parent: OfflineParent
+		onlyIfBroken?: boolean
 		signal?: AbortSignal
 	}): Promise<boolean> {
-		return await runOrThrow(async defer => {
+		const { isAborted, combinedSignal } = this.captureAbort(signal)
+
+		const result = await run(async defer => {
 			if (!isFileItem(item)) {
 				throw new Error("Item not of type file")
 			}
@@ -2267,7 +3111,18 @@ export class Offline {
 
 			const standaloneDir = new FileSystem.Directory(FileSystem.Paths.join(FILES_DIRECTORY.uri, item.data.uuid))
 
-			ensureDirectory(standaloneDir)
+			if (!standaloneDir.exists) {
+				return false
+			}
+
+			if (onlyIfBroken && (await this.readStandaloneMeta(item.data.uuid)) !== null) {
+				return false
+			}
+
+			// Nothing awaits between here and the download call.
+			if (isAborted()) {
+				return false
+			}
 
 			const metaName = metaFileName(item.data.uuid)
 			const dataFileName = diskName(item.data.decryptedMeta.name)
@@ -2298,7 +3153,7 @@ export class Offline {
 				// The physical data changed underneath the derived caches (getLocalFile may have
 				// cached the old-name file) — drop them even if the download below fails.
 				this.invalidateStandaloneMeta(item.data.uuid)
-				this.invalidateCaches()
+				this.invalidateStandaloneCaches()
 			}
 
 			const dataFile = new FileSystem.File(FileSystem.Paths.join(standaloneDir.uri, dataFileName))
@@ -2307,11 +3162,12 @@ export class Offline {
 				item,
 				destination: dataFile,
 				background: false,
+				automatic: true,
 				// Re-download fresh bytes. Without this the download's cache shortcut resolves the
 				// source to this exact dataFile (offline.getLocalFile returns it), then deletes it and
 				// copies the now-deleted file onto itself — destroying the bytes the heal is replacing.
 				bypassCache: true,
-				signal
+				signal: combinedSignal(defer)
 			})
 
 			if (!downloaded) {
@@ -2328,10 +3184,20 @@ export class Offline {
 			})
 
 			this.invalidateStandaloneMeta(item.data.uuid)
-			this.invalidateCaches()
+			this.invalidateStandaloneCaches()
 
 			return true
 		})
+
+		if (!result.success) {
+			if (isAborted()) {
+				return false
+			}
+
+			throw result.error
+		}
+
+		return result.data
 	}
 
 	public async storeDirectory({
@@ -2347,6 +3213,8 @@ export class Offline {
 		background?: boolean
 		signal?: AbortSignal
 	}): Promise<OfflineSyncError[]> {
+		const { isAborted } = this.captureAbort(signal)
+
 		if (await this.isItemStored(directory)) {
 			return []
 		}
@@ -2356,6 +3224,11 @@ export class Offline {
 		const topLevelUuid = uuidToTopLevel.get(directory.data.uuid)
 
 		if (topLevelUuid && topLevelUuid !== directory.data.uuid) {
+			return []
+		}
+
+		// reconcileTree captures the abort state itself, but only from here on.
+		if (isAborted()) {
 			return []
 		}
 
@@ -2431,7 +3304,7 @@ export class Offline {
 		for (let i = 0; i < entryUuids.length; i++) {
 			const entryMeta = meta.entries[entryUuids[i] as string]
 
-			if (!entryMeta) {
+			if (!entryMeta || entryMeta.damaged) {
 				continue
 			}
 
@@ -2740,7 +3613,7 @@ export class Offline {
 				for (let i = 0; i < entryUuids.length; i++) {
 					const entryMeta = directoryMeta.entries[entryUuids[i] as string]
 
-					if (!entryMeta) {
+					if (!entryMeta || entryMeta.damaged) {
 						continue
 					}
 
@@ -2869,8 +3742,13 @@ export class Offline {
 		return sizeResult
 	}
 
+	// Cancels running and queued downloads first: the exclusive section waits for every store section to leave.
 	public async clearAll(): Promise<void> {
+		this.cancel()
+
 		await this.clearBarrier.runExclusive(async () => {
+			this.dropIndexFlush()
+
 			if (DIRECTORY.exists) {
 				DIRECTORY.delete()
 			}
@@ -2908,11 +3786,13 @@ export class Offline {
 			// The per-uuid lock keeps a removal from interleaving with a same-uuid reconcile/redownload
 			// mid-pass — without it the delete can land between that pass's download and commit,
 			// whose meta/index write then resurrects the item.
-			await this.enterStoreSection(defer, item.data.uuid, { storeMutex: true })
+			// No storeMutex: it would make the removal wait for unrelated downloads.
+			await this.enterStoreSection(defer, item.data.uuid)
 
+			const isFile = isFileItem(item)
 			let didDelete = false
 
-			if (isFileItem(item)) {
+			if (isFile) {
 				const parentDirectory = new FileSystem.Directory(FileSystem.Paths.join(FILES_DIRECTORY.uri, item.data.uuid))
 
 				if (parentDirectory.exists) {
@@ -2928,15 +3808,7 @@ export class Offline {
 				const directoryMeta = await this.readDirectoryMeta(item.data.uuid)
 
 				if (directoryMeta && isDirectoryItem(directoryMeta.item)) {
-					const dataDirectory = new FileSystem.Directory(FileSystem.Paths.join(DIRECTORIES_DIRECTORY_URI, item.data.uuid))
-
-					if (dataDirectory.exists) {
-						dataDirectory.delete()
-
-						didDelete = true
-					}
-
-					this.invalidateTreeMeta(item.data.uuid)
+					didDelete = this.deleteTree(item.data.uuid)
 				}
 			}
 
@@ -2945,11 +3817,20 @@ export class Offline {
 				// every other mutator. updateIndex's no-mutation skip relies on mutators owning
 				// their own invalidation; removeItem previously leaned on updateIndex's internal
 				// invalidate for it.
-				this.invalidateCaches()
+				if (isFile) {
+					this.invalidateStandaloneCaches()
 
-				// In-barrier: removeItem already holds the clearBarrier — rebuild directly
-				// rather than via updateIndex(), which would re-enter and deadlock a clear.
-				await this.rebuildIndex()
+					await this.commitIndex((files, uuidToTopLevel) => {
+						// Still stored when a tree holds it too; its entry is then the tree's.
+						if (!uuidToTopLevel.has(item.data.uuid)) {
+							delete files[item.data.uuid]
+						}
+					})
+				} else {
+					this.invalidateCaches()
+
+					await this.commitIndex()
+				}
 
 				// Optimistically prune the /offline virtual-root listing so the row
 				// disappears without waiting for the next mount-driven refetch.

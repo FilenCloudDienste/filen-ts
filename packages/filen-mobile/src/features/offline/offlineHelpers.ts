@@ -48,9 +48,10 @@ export type OfflineSyncError = {
 	// A degraded-listing marker (scan errors / undecodable listed metas): the reconcile pass
 	// skipped its delete phase but is otherwise trustworthy, so a pass whose errors are ALL
 	// degraded still commits (verified-union meta). Download failures and missing-on-disk verify
-	// failures are NEVER degraded (they block the commit). The one exception is a verify
-	// SIZE-MISMATCH, which IS degraded and intentionally does NOT block — the remote content is
-	// likely incomplete but the delivered bytes are committed (see reconcileTree verify-after-download).
+	// failures block the commit. Two permanent states of one remote file are degraded instead, because
+	// no retry can change them: a verify SIZE-MISMATCH (the delivered bytes are committed) and a
+	// download that fails with a content hash mismatch (the entry is committed as damaged). See
+	// reconcileTree verify-after-download.
 	degraded?: boolean
 	timestamp: number
 }

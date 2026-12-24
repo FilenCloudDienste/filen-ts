@@ -39,6 +39,7 @@ import rawPreviewCache from "@/lib/rawPreviewCache"
 import audioCache from "@/features/audio/audioCache"
 import sandboxCache from "@/lib/sandboxCache"
 import offline from "@/features/offline/offline"
+import offlineSync from "@/features/offline/offlineSync"
 import diagnostics from "@/features/settings/diagnostics"
 import useCacheSizesQuery, { invalidateCacheSizesQuery } from "@/features/settings/queries/useCacheSizes.query"
 import { useTranslation } from "react-i18next"
@@ -912,6 +913,9 @@ function Advanced() {
 										title: t("clear_offline_files"),
 										message: t("clear_offline_files_confirmation"),
 										action: async () => {
+											// A running pass would go on with the entries it listed before the clear.
+											offlineSync.cancel()
+
 											await offline.clearAll()
 
 											await clearExpoImageCache()

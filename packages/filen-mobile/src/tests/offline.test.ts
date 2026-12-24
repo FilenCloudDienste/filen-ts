@@ -141,13 +141,27 @@ vi.mock("@/lib/sdkUnwrap", () => ({
 }))
 
 vi.mock("@/lib/sdkErrors", () => ({
-	unwrapSdkError: vi.fn(() => null)
+	// Rejections of a mocked call that carry kind() stand for wrapped SDK errors. The wrapper's own message is
+	// a debug dump, the inner error's message() is not.
+	unwrapSdkError: vi.fn((error: unknown) => {
+		const wrapped = error as { kind?: unknown; message?: unknown } | null
+
+		return typeof wrapped?.kind === "function" ? { kind: wrapped.kind, message: () => `inner ${wrapped.message}` } : null
+	}),
+	sdkErrorPartsToHumanReadable: vi.fn(({ kind }: { kind: number }) => `label of ${kind}`)
 }))
 
 vi.mock("@filen/sdk-rs", async () => ({
 	...(await import("@/tests/mocks/sdkRs")),
 	ErrorKind: {
-		FolderNotFound: "FolderNotFound"
+		FolderNotFound: "FolderNotFound",
+		// Numeric with a reverse map, like the generated enum.
+		Reqwest: 2,
+		2: "Reqwest",
+		TlsVerification: 3,
+		3: "TlsVerification",
+		ContentHashMismatch: 40,
+		40: "ContentHashMismatch"
 	}
 }))
 
@@ -162,7 +176,7 @@ import { serialize, deserialize } from "@/lib/serializer"
 import { fs, File } from "@/tests/mocks/expoFileSystem"
 import type { DriveItem } from "@/types"
 import { makeFileItem, makeDirItem, makeParent, makeListingFile, makeListingDir } from "@/tests/fixtures/offline"
-import { AnyDirWithContext, AnyNormalDir, SharingRole_Tags, NonRootDir_Tags, type Dir } from "@filen/sdk-rs"
+import { AnyDirWithContext, AnyNormalDir, ErrorKind, SharingRole_Tags, NonRootDir_Tags, type Dir } from "@filen/sdk-rs"
 import transfers from "@/features/transfers/transfers"
 import { driveItemsQueryUpdate } from "@/features/drive/queries/useDriveItems.query"
 import auth from "@/lib/auth"
@@ -282,11 +296,23 @@ function readDirectoryMetaFromDisk(uuid: string): DirectoryOfflineMeta | null {
 	return deserialize(new TextDecoder().decode(raw)) as DirectoryOfflineMeta
 }
 
+const createdInstances: OfflineInstance[] = []
+
 async function createOffline(): Promise<OfflineInstance> {
 	const mod = await import("@/features/offline/offline")
+	const instance = new (mod.Offline as new () => OfflineInstance)()
 
-	return new (mod.Offline as new () => OfflineInstance)()
+	createdInstances.push(instance)
+
+	return instance
 }
+
+// A pending trailing index flush would write into the next test's file system.
+afterEach(() => {
+	for (const instance of createdInstances.splice(0)) {
+		instance.dropIndexFlush()
+	}
+})
 
 describe("Offline", () => {
 	beforeEach(() => {
@@ -4581,39 +4607,35 @@ describe("Offline", () => {
 	})
 
 	describe("storeFile signal propagation", () => {
-		it("passes the signal to transfers.download", async () => {
+		it("aborting the caller's signal aborts the signal passed to transfers.download", async () => {
 			const uuid = "11111111-1111-1111-1111-111111111111"
 			const fileItem = makeFileItem(uuid, "signaled.txt")
 			const parent = makeParent("22222222-2222-2222-2222-222222222222")
-			let capturedSignal: AbortSignal | undefined
+			const controller = new AbortController()
+			const observed: (boolean | undefined)[] = []
 
-			vi.mocked(transfers.download).mockImplementationOnce(async ({ destination, signal: s }) => {
-				capturedSignal = s
+			// Combined with the store's own cancel signal, so not the same instance.
+			vi.mocked(transfers.download).mockImplementationOnce(async ({ signal }) => {
+				observed.push(signal?.aborted)
 
-				if (destination instanceof File) {
-					destination.writeSync(new Uint8Array([1, 2, 3]))
-				}
+				controller.abort()
 
-				return { files: [], directories: [] }
+				observed.push(signal?.aborted)
+
+				return null
 			})
 
 			const offline = await createOffline()
-			const controller = new AbortController()
 
-			await offline.storeFile({ file: fileItem, parent, signal: controller.signal })
+			await expect(offline.storeFile({ file: fileItem, parent, signal: controller.signal })).resolves.toBe(false)
 
-			// The exact same AbortSignal instance must have been forwarded to the download.
-			expect(capturedSignal).toBe(controller.signal)
+			expect(observed).toEqual([false, true])
 		})
 
-		it("rejects with AbortError when called with an already-aborted signal", async () => {
+		it("resolves false without downloading or touching the disk when called with an already-aborted signal", async () => {
 			const uuid = "22222222-2222-2222-2222-222222222222"
 			const fileItem = makeFileItem(uuid, "aborted.txt")
 			const parent = makeParent("33333333-3333-3333-3333-333333333333")
-
-			vi.mocked(transfers.download).mockRejectedValueOnce(
-				Object.assign(new Error("The operation was aborted"), { name: "AbortError" })
-			)
 
 			const controller = new AbortController()
 
@@ -4621,11 +4643,9 @@ describe("Offline", () => {
 
 			const offline = await createOffline()
 
-			await expect(offline.storeFile({ file: fileItem, parent, signal: controller.signal })).rejects.toThrow(
-				"The operation was aborted"
-			)
+			await expect(offline.storeFile({ file: fileItem, parent, signal: controller.signal })).resolves.toBe(false)
 
-			// The aborted download must have triggered cleanup — no partial directory left.
+			expect(transfers.download).not.toHaveBeenCalled()
 			expect(fs.has(`${FILES_DIR_URI}/${uuid}`)).toBe(false)
 		})
 	})
@@ -5425,7 +5445,7 @@ describe("Offline", () => {
 				}
 			})
 
-			const errors = await offline.reconcileTree({ directory: dirItem, parent, skipIndexUpdate: true })
+			const errors = await offline.reconcileTree({ directory: dirItem, parent, skipIndexUpdate: true, thorough: true })
 
 			const downloadErrors = errors.filter((e: { kind: string }) => e.kind === "download")
 
@@ -5645,7 +5665,7 @@ describe("Offline", () => {
 				}
 			})
 
-			const errors = await offline.reconcileTree({ directory: dirItem, parent, skipIndexUpdate: true })
+			const errors = await offline.reconcileTree({ directory: dirItem, parent, skipIndexUpdate: true, thorough: true })
 
 			const downloadError = errors.find((e: { kind: string }) => e.kind === "download")
 
@@ -5693,7 +5713,7 @@ describe("Offline", () => {
 				}
 			})
 
-			const errors = await offline.reconcileTree({ directory: dirItem, parent, skipIndexUpdate: true })
+			const errors = await offline.reconcileTree({ directory: dirItem, parent, skipIndexUpdate: true, thorough: true })
 			const downloadErrors = errors.filter((e: { kind: string }) => e.kind === "download")
 
 			expect(downloadErrors.map((e: { itemUuid: string; message: string }) => [e.itemUuid, e.message])).toEqual([
@@ -5980,7 +6000,7 @@ describe("Offline", () => {
 			})
 
 			vi.mocked(transfers.download).mockImplementationOnce(async ({ destination }): Promise<any> => {
-				fs.set(`${(destination as { uri: string }).uri}/b.txt`, new Uint8Array([2]))
+				fs.set((destination as { uri: string }).uri, new Uint8Array([2]))
 
 				return {
 					files: [],
@@ -6079,11 +6099,17 @@ describe("Offline", () => {
 			const metaBefore = fs.get(`${treeUri}/${treeUuid}.filenmeta`)
 			const offline = await createOffline()
 
-			mockListing({ files: [makeListingFile(fileAUuid, "a.txt", "a.txt", 1n)] })
-
 			const controller = new AbortController()
 
-			controller.abort()
+			vi.mocked(auth.getSdkClients).mockResolvedValueOnce({
+				authedSdkClient: {
+					listDirRecursiveWithPaths: vi.fn(async () => {
+						controller.abort()
+
+						return { files: [makeListingFile(fileAUuid, "a.txt", "a.txt", 1n)], dirs: [] }
+					})
+				}
+			} as any)
 
 			const errors = await offline.reconcileTree({
 				directory: dirItem,
@@ -6129,11 +6155,17 @@ describe("Offline", () => {
 			const parent = makeParent(parentUuid)
 			const offline = await createOffline()
 
-			mockListing({ files: [makeListingFile(fileAUuid, "a.txt", "a.txt", 1n)] })
-
 			const controller = new AbortController()
 
-			controller.abort()
+			vi.mocked(auth.getSdkClients).mockResolvedValueOnce({
+				authedSdkClient: {
+					listDirRecursiveWithPaths: vi.fn(async () => {
+						controller.abort()
+
+						return { files: [makeListingFile(fileAUuid, "a.txt", "a.txt", 1n)], dirs: [] }
+					})
+				}
+			} as any)
 
 			const errors = await offline.reconcileTree({
 				directory: dirItem,
@@ -6156,7 +6188,17 @@ describe("Offline", () => {
 			})
 
 			const offline = await createOffline()
-			const listMock = vi.fn().mockResolvedValue({ files: [makeListingFile(fileAUuid, "a.txt", "a.txt", 3n)], dirs: [] })
+			const controller = new AbortController()
+			const observed: (boolean | undefined)[] = []
+			const listMock = vi.fn(async (_dir: unknown, _progress: unknown, _errors: unknown, asyncOpts?: { signal: AbortSignal }) => {
+				observed.push(asyncOpts?.signal.aborted)
+
+				controller.abort()
+
+				observed.push(asyncOpts?.signal.aborted)
+
+				return { files: [makeListingFile(fileAUuid, "a.txt", "a.txt", 3n)], dirs: [] }
+			})
 
 			vi.mocked(auth.getSdkClients).mockResolvedValue({
 				authedSdkClient: {
@@ -6164,16 +6206,13 @@ describe("Offline", () => {
 				}
 			} as any)
 
-			const controller = new AbortController()
-
 			await offline.reconcileTree({ directory: dirItem, parent, skipIndexUpdate: true, signal: controller.signal })
 			await offline.reconcileTree({ directory: dirItem, parent, skipIndexUpdate: true })
 
+			// asyncOpts { signal } as the 4th arg (generated-bindings contract): the caller's signal reaches it when
+			// there is one, otherwise only the store's own cancel does.
 			expect(listMock).toHaveBeenCalledTimes(2)
-			// With a signal: asyncOpts { signal } as the 4th arg (generated-bindings contract).
-			expect(listMock.mock.calls[0]?.[3]?.signal).toBe(controller.signal)
-			// Without: undefined.
-			expect(listMock.mock.calls[1]?.[3]).toBeUndefined()
+			expect(observed).toEqual([false, true, false, false])
 		})
 
 		it("throws on non-directory items and missing decrypted meta", async () => {
@@ -6845,7 +6884,7 @@ describe("Offline", () => {
 
 				await downloadGate
 
-				fs.set(`${(destination as { uri: string }).uri}/a.txt`, new Uint8Array([1]))
+				fs.set((destination as { uri: string }).uri, new Uint8Array([1]))
 
 				return {
 					files: [],
@@ -6882,6 +6921,1476 @@ describe("Offline", () => {
 			expect(removed).toBe(true)
 			expect(fs.has(treeUri)).toBe(false)
 			expect(fs.has(`${treeUri}/${treeUuid}.filenmeta`)).toBe(false)
+		})
+	})
+})
+
+describe("Offline: concurrent stores, removals and passes", () => {
+	const parent = makeParent("99999999-9999-9999-9999-999999999999")
+	const treeUuid = "11111111-1111-1111-1111-111111111111"
+	const treeUri = `${DIRECTORIES_DIR_URI}/${treeUuid}`
+	const ErrorKindMock = ErrorKind as unknown as { ContentHashMismatch: number; Reqwest: number; TlsVerification: number }
+
+	function uuidAt(index: number): string {
+		return `${index.toString(16).padStart(8, "0")}-0000-4000-8000-000000000000`
+	}
+
+	function deferred(): { promise: Promise<void>; resolve: () => void } {
+		let resolve!: () => void
+		const promise = new Promise<void>(r => {
+			resolve = r
+		})
+
+		return { promise, resolve }
+	}
+
+	async function settle(): Promise<void> {
+		for (let i = 0; i < 50; i++) {
+			await Promise.resolve()
+		}
+	}
+
+	type DownloadArgs = { item: DriveItem; destination: { uri: string }; signal?: AbortSignal; automatic?: boolean }
+
+	// Writes the bytes a file download delivers.
+	function deliver({ item, destination }: DownloadArgs): any {
+		fs.set(destination.uri, new Uint8Array(Number((item.data.decryptedMeta as { size: bigint }).size)))
+
+		return { files: [], directories: [] }
+	}
+
+	// Every download waits for its gate, or resolves null when its signal aborts, like transferCore.
+	function gateDownloads(): { release: () => void; started: DownloadArgs[] } {
+		const gate = deferred()
+		const started: DownloadArgs[] = []
+
+		vi.mocked(transfers.download).mockImplementation((async (args: DownloadArgs) => {
+			started.push(args)
+
+			const aborted = new Promise<"aborted">(resolve => {
+				if (args.signal?.aborted) {
+					resolve("aborted")
+				}
+
+				args.signal?.addEventListener("abort", () => resolve("aborted"))
+			})
+
+			if ((await Promise.race([gate.promise, aborted])) === "aborted") {
+				return null
+			}
+
+			return deliver(args)
+		}) as any)
+
+		return { release: gate.resolve, started }
+	}
+
+	function sdkError(kind: number, message = "sdk error"): Error & { kind: () => number } {
+		return Object.assign(new Error(message), { kind: () => kind })
+	}
+
+	function countIndexWrites(): () => number {
+		const spy = vi.spyOn(fs, "set")
+
+		return () => spy.mock.calls.filter(call => call[0] === INDEX_FILE_URI).length
+	}
+
+	function listing({ files = [], dirs = [] }: { files?: unknown[]; dirs?: unknown[] }): void {
+		vi.mocked(auth.getSdkClients).mockResolvedValue({
+			authedSdkClient: {
+				listDirRecursiveWithPaths: vi.fn().mockResolvedValue({ files, dirs })
+			}
+		} as any)
+	}
+
+	// A committed tree holding `names`, two bytes each.
+	function seedTree(names: string[]): { dirItem: DriveItem; files: { uuid: string; name: string }[] } {
+		const dirItem = makeDirItem(treeUuid, "Tree")
+		const files = names.map((name, i) => ({ uuid: uuidAt(i + 1), name }))
+		const byPath: Record<string, DriveItem> = {}
+
+		for (const { uuid, name } of files) {
+			byPath[`/${name}`] = makeFileItem(uuid, name, 2n)
+		}
+
+		writeDirectoryMeta(treeUuid, { item: dirItem, parent, entries: makeEntries(byPath) })
+
+		for (const { name } of files) {
+			fs.set(`${treeUri}/${name}`, new Uint8Array(2))
+		}
+
+		return { dirItem, files }
+	}
+
+	function listed(files: { uuid: string; name: string }[]): unknown[] {
+		return files.map(({ uuid, name }) => makeListingFile(uuid, name, name, 2n))
+	}
+
+	beforeEach(() => {
+		fs.clear()
+		vi.clearAllMocks()
+		vi.mocked(transfers.download)
+			.mockReset()
+			.mockImplementation((async (args: DownloadArgs) => deliver(args)) as any)
+		vi.mocked(auth.getSdkClients).mockReset()
+		listing({})
+	})
+
+	afterEach(() => {
+		vi.restoreAllMocks()
+		vi.useRealTimers()
+	})
+
+	describe("heals against a running store", () => {
+		const fileUuid = uuidAt(1)
+		const file = makeFileItem(fileUuid, "video.mp4", 2n)
+
+		it("a queued heal removal keeps a standalone file that was committed meanwhile", async () => {
+			const offline = await createOffline()
+			const { release } = gateDownloads()
+			const store = offline.storeFile({ file, parent })
+
+			await settle()
+
+			const removal = offline.removeStandaloneDirectory(fileUuid)
+
+			release()
+
+			await expect(store).resolves.toBe(true)
+			await removal
+
+			expect(fs.has(`${FILES_DIR_URI}/${fileUuid}/video.mp4`)).toBe(true)
+			await expect(offline.isItemStored(file)).resolves.toBe(true)
+		})
+
+		it("a queued heal removal keeps a tree that was committed meanwhile", async () => {
+			const offline = await createOffline()
+			const directory = makeDirItem(treeUuid, "Tree")
+			const gate = deferred()
+
+			listing({ files: [makeListingFile(fileUuid, "a.txt", "a.txt", 2n)] })
+			vi.mocked(transfers.download).mockImplementation((async ({ destination }: DownloadArgs) => {
+				await gate.promise
+
+				fs.set(`${destination.uri}/a.txt`, new Uint8Array(2))
+
+				return { errors: [], scanErrors: [] }
+			}) as any)
+
+			const store = offline.storeDirectory({ directory, parent })
+
+			await settle()
+
+			const removal = offline.removeTreeDirectory(treeUuid)
+
+			gate.resolve()
+
+			await expect(store).resolves.toEqual([])
+			await removal
+
+			expect(fs.has(`${treeUri}/a.txt`)).toBe(true)
+			await expect(offline.isItemStored(directory)).resolves.toBe(true)
+		})
+
+		it("the broken scans leave out entries that are being stored or queue for it", async () => {
+			const offline = await createOffline()
+			const { release } = gateDownloads()
+
+			listing({ files: [makeListingFile(uuidAt(9), "a.txt", "a.txt", 2n)] })
+			fs.set(`${FILES_DIR_URI}/${uuidAt(7)}`, "dir")
+
+			const stores = [
+				offline.storeFile({ file, parent }),
+				offline.storeDirectory({ directory: makeDirItem(treeUuid, "Tree"), parent })
+			]
+
+			await settle()
+
+			expect(fs.has(`${FILES_DIR_URI}/${fileUuid}`)).toBe(true)
+			expect(fs.has(treeUri)).toBe(true)
+			expect((await offline.listBrokenStandaloneUuids()).map(({ uuid }: { uuid: string }) => uuid)).toEqual([uuidAt(7)])
+			await expect(offline.listBrokenTreeUuids()).resolves.toEqual([])
+
+			release()
+
+			await Promise.allSettled(stores)
+
+			expect(offline.activeSections.size).toBe(0)
+		})
+
+		it("redownloadStandaloneFile with onlyIfBroken leaves a committed file alone", async () => {
+			const offline = await createOffline()
+			const { release, started } = gateDownloads()
+			const store = offline.storeFile({ file, parent })
+
+			await settle()
+
+			const heal = offline.redownloadStandaloneFile({ item: file, parent, onlyIfBroken: true })
+
+			release()
+
+			await expect(store).resolves.toBe(true)
+			await expect(heal).resolves.toBe(false)
+			expect(started).toHaveLength(1)
+		})
+
+		it("redownloadStandaloneFile does not bring back a store that was cancelled while it waited", async () => {
+			const offline = await createOffline()
+			const controller = new AbortController()
+			const { started } = gateDownloads()
+			const store = offline.storeFile({ file, parent, signal: controller.signal })
+
+			await settle()
+
+			const heal = offline.redownloadStandaloneFile({ item: file, parent, onlyIfBroken: true })
+
+			controller.abort()
+
+			await expect(store).resolves.toBe(false)
+			await expect(heal).resolves.toBe(false)
+			expect(started).toHaveLength(1)
+			expect(fs.has(`${FILES_DIR_URI}/${fileUuid}`)).toBe(false)
+		})
+
+		it("onlyIfBroken still heals a broken standalone file and a broken tree", async () => {
+			const offline = await createOffline()
+
+			fs.set(`${FILES_DIR_URI}/${fileUuid}`, "dir")
+			fs.set(treeUri, "dir")
+			listing({ files: [] })
+
+			await expect(offline.redownloadStandaloneFile({ item: file, parent, onlyIfBroken: true })).resolves.toBe(true)
+			await expect(offline.reconcileTree({ directory: makeDirItem(treeUuid, "Tree"), parent, onlyIfBroken: true })).resolves.toEqual(
+				[]
+			)
+
+			expect(fs.has(`${FILES_DIR_URI}/${fileUuid}/video.mp4`)).toBe(true)
+			expect(readDirectoryMetaFromDisk(treeUuid)?.entries).toEqual({})
+		})
+
+		it("reconcileTree with onlyIfBroken does not list a tree whose meta is readable", async () => {
+			const { dirItem } = seedTree(["a.txt"])
+			const offline = await createOffline()
+
+			await expect(offline.reconcileTree({ directory: dirItem, parent, onlyIfBroken: true })).resolves.toEqual([])
+			expect(auth.getSdkClients).not.toHaveBeenCalled()
+		})
+	})
+
+	describe("an entry removed before a pass reaches it", () => {
+		it.each([false, true])("reconcileTree does not restore the tree (cleared: %s)", async cleared => {
+			const { dirItem, files } = seedTree(["a.txt"])
+			const offline = await createOffline()
+
+			await offline.updateIndex()
+			listing({ files: listed(files) })
+
+			await (cleared ? offline.clearAll() : offline.removeItem(dirItem))
+			await expect(offline.reconcileTree({ directory: dirItem, parent })).resolves.toEqual([])
+
+			expect(transfers.download).not.toHaveBeenCalled()
+			expect(fs.has(treeUri)).toBe(false)
+			await expect(offline.isItemStored(dirItem)).resolves.toBe(false)
+		})
+
+		it("redownloadStandaloneFile does not restore the file", async () => {
+			const file = makeFileItem(uuidAt(1), "a.txt", 2n)
+			const offline = await createOffline()
+
+			await offline.storeFile({ file, parent })
+			await offline.removeItem(file)
+			vi.mocked(transfers.download).mockClear()
+
+			await expect(offline.redownloadStandaloneFile({ item: file, parent })).resolves.toBe(false)
+			expect(transfers.download).not.toHaveBeenCalled()
+			expect(fs.has(`${FILES_DIR_URI}/${uuidAt(1)}`)).toBe(false)
+		})
+	})
+
+	describe("coalesced index writes", () => {
+		it("a bulk store writes the index once at the start and once at the end, with the in-memory index current after each file", async () => {
+			vi.useFakeTimers()
+
+			seedTree(["nested.txt"])
+
+			const offline = await createOffline()
+
+			await offline.updateIndex()
+
+			const writes = countIndexWrites()
+			const items = Array.from({ length: 20 }, (_, i) => makeFileItem(uuidAt(100 + i), `${i}.jpg`, 2n))
+
+			for (const file of items) {
+				await offline.storeFile({ file, parent })
+
+				expect(offline.isItemStoredSync(file)).toBe(true)
+				expect(offline.isItemTopLevelStoredSync(file)).toBe(true)
+			}
+
+			expect(writes()).toBe(1)
+
+			await vi.advanceTimersByTimeAsync(30_000)
+
+			expect(writes()).toBe(2)
+			expect(Object.keys(readIndex().files)).toHaveLength(21)
+
+			const cold = await createOffline()
+
+			await cold.updateIndex()
+
+			expect(serialize(cold.indexCache)).toBe(serialize(offline.indexCache))
+		})
+
+		it("a bulk removal keeps the in-memory index current and flushes once", async () => {
+			vi.useFakeTimers()
+
+			const items = Array.from({ length: 10 }, (_, i) => makeFileItem(uuidAt(100 + i), `${i}.jpg`, 2n))
+
+			for (const item of items) {
+				writeFileData(item.data.uuid, item.data.decryptedMeta?.name ?? "")
+				writeFileMeta(item.data.uuid, { item, parent })
+			}
+
+			const offline = await createOffline()
+
+			await offline.updateIndex()
+
+			const writes = countIndexWrites()
+
+			for (const item of items) {
+				await offline.removeItem(item)
+
+				expect(offline.isItemStoredSync(item)).toBe(false)
+			}
+
+			expect(writes()).toBe(1)
+
+			await vi.advanceTimersByTimeAsync(30_000)
+
+			expect(writes()).toBe(2)
+			expect(readIndex().files).toEqual({})
+		})
+
+		it("a store of a pass is in the in-memory index at once and writes nothing before the pass does", async () => {
+			vi.useFakeTimers()
+
+			const offline = await createOffline()
+			const first = makeFileItem(uuidAt(1), "1.jpg", 2n)
+			const second = makeFileItem(uuidAt(2), "2.jpg", 2n)
+
+			await offline.updateIndex()
+
+			const writes = countIndexWrites()
+
+			for (const file of [first, second]) {
+				await offline.storeFile({ file, parent, skipIndexUpdate: true })
+
+				expect(offline.isItemStoredSync(file)).toBe(true)
+			}
+
+			await expect(offline.storeFile({ file: second, parent })).resolves.toBe(true)
+			await vi.advanceTimersByTimeAsync(30_000)
+
+			expect(transfers.download).toHaveBeenCalledTimes(2)
+			expect(writes()).toBe(0)
+
+			await offline.updateIndex()
+
+			expect(writes()).toBe(1)
+			expect(Object.keys(readIndex().files).sort()).toEqual([uuidAt(1), uuidAt(2)])
+		})
+
+		it("updateIndex writes what a commit left unwritten, although the in-memory index already holds it", async () => {
+			const offline = await createOffline()
+			const first = makeFileItem(uuidAt(1), "1.jpg", 2n)
+			const second = makeFileItem(uuidAt(2), "2.jpg", 2n)
+
+			await offline.storeFile({ file: first, parent })
+			await offline.storeFile({ file: second, parent })
+
+			expect(readIndex().files[uuidAt(2)]).toBeUndefined()
+
+			await offline.updateIndex()
+
+			expect(readIndex().files[uuidAt(2)]).toBeDefined()
+			expect(offline.indexFlushTimer).toBeNull()
+		})
+
+		it("updateIndex writes a tree commit that only rebuilt the in-memory index", async () => {
+			const offline = await createOffline()
+			const directory = makeDirItem(treeUuid, "Tree")
+
+			await offline.storeFile({ file: makeFileItem(uuidAt(1), "1.jpg", 2n), parent })
+			await offline.storeDirectory({ directory, parent })
+
+			expect(offline.isItemStoredSync(directory)).toBe(true)
+			expect(readIndex().directories[treeUuid]).toBeUndefined()
+
+			await offline.updateIndex()
+
+			expect(readIndex().directories[treeUuid]).toBeDefined()
+		})
+
+		it("removing a standalone copy keeps a file that a stored tree also holds", async () => {
+			const { files } = seedTree(["a.txt"])
+			const nested = makeFileItem(files[0]?.uuid ?? "", "a.txt", 2n)
+
+			writeFileData(nested.data.uuid, "a.txt")
+			writeFileMeta(nested.data.uuid, { item: nested, parent })
+
+			const offline = await createOffline()
+
+			await offline.updateIndex()
+			await offline.storeFile({ file: makeFileItem(uuidAt(50), "other.jpg", 2n), parent })
+			await offline.removeItem(nested)
+
+			expect(fs.has(`${FILES_DIR_URI}/${nested.data.uuid}`)).toBe(false)
+			expect(offline.isItemStoredSync(nested)).toBe(true)
+			expect(offline.isItemTopLevelStoredSync(nested)).toBe(false)
+		})
+
+		it("a removed item can be stored again before the trailing write", async () => {
+			const offline = await createOffline()
+			const file = makeFileItem(uuidAt(1), "1.jpg", 2n)
+
+			await offline.storeFile({ file, parent })
+			await offline.removeItem(file)
+			await expect(offline.storeFile({ file, parent })).resolves.toBe(true)
+
+			expect(transfers.download).toHaveBeenCalledTimes(2)
+			expect(fs.has(`${FILES_DIR_URI}/${uuidAt(1)}/1.jpg`)).toBe(true)
+		})
+
+		it("a rebuild that scanned the disk earlier does not lose a commit", async () => {
+			const offline = await createOffline()
+			const file = makeFileItem(uuidAt(2), "2.jpg", 2n)
+
+			await offline.storeFile({ file: makeFileItem(uuidAt(1), "1.jpg", 2n), parent })
+			offline.invalidateCaches()
+
+			const scanned = deferred()
+			const listFiles = offline.listFiles.bind(offline)
+
+			vi.spyOn(offline, "listFiles").mockImplementationOnce(async () => {
+				const result = await listFiles()
+
+				await scanned.promise
+
+				return result
+			})
+
+			const rebuild = offline.updateIndex()
+
+			await settle()
+
+			const store = offline.storeFile({ file, parent })
+
+			await settle()
+			scanned.resolve()
+			await Promise.all([rebuild, store])
+
+			expect(offline.isItemStoredSync(file)).toBe(true)
+		})
+
+		it("a failed index write does not undo the stored file, and the next write repairs the index", async () => {
+			const offline = await createOffline()
+			const file = makeFileItem(uuidAt(1), "1.jpg", 2n)
+			const originalMoveSync = File.prototype.moveSync
+
+			vi.spyOn(File.prototype, "moveSync").mockImplementation(function (this: File, ...args: Parameters<File["moveSync"]>) {
+				if ((args[0] as { uri: string }).uri === INDEX_FILE_URI) {
+					throw new Error("disk full")
+				}
+
+				return originalMoveSync.apply(this, args)
+			})
+
+			await expect(offline.storeFile({ file, parent })).resolves.toBe(true)
+			expect(offline.isItemStoredSync(file)).toBe(true)
+			expect(fs.has(INDEX_FILE_URI)).toBe(false)
+
+			vi.mocked(File.prototype.moveSync).mockRestore()
+
+			await offline.updateIndex()
+
+			expect(readIndex().files[uuidAt(1)]).toBeDefined()
+		})
+
+		it("clearAll drops the pending flush", async () => {
+			const offline = await createOffline()
+
+			await offline.storeFile({ file: makeFileItem(uuidAt(1), "1.jpg", 2n), parent })
+			await offline.storeFile({ file: makeFileItem(uuidAt(2), "2.jpg", 2n), parent })
+
+			expect(offline.indexFlushTimer).not.toBeNull()
+
+			await offline.clearAll()
+
+			expect(offline.indexFlushTimer).toBeNull()
+			expect(readIndex()).toEqual({ files: {}, directories: {} })
+		})
+	})
+
+	describe("removals and clears next to queued downloads", () => {
+		it("removing another item does not wait for running and queued downloads", async () => {
+			const stored = makeFileItem(uuidAt(1), "stored.jpg", 2n)
+			const offline = await createOffline()
+
+			await offline.storeFile({ file: stored, parent })
+
+			const { release, started } = gateDownloads()
+			const stores = [10, 11, 12, 13].map(i => offline.storeFile({ file: makeFileItem(uuidAt(i), `${i}.jpg`, 2n), parent }))
+
+			await settle()
+			expect(started).toHaveLength(3)
+
+			await offline.removeItem(stored)
+
+			expect(started).toHaveLength(3)
+			expect(offline.isItemStoredSync(stored)).toBe(false)
+
+			release()
+
+			await expect(Promise.all(stores)).resolves.toEqual([true, true, true, true])
+		})
+
+		it("removing a tree whose pass only waits for a download slot does not wait for unrelated downloads", async () => {
+			const { dirItem, files } = seedTree(["a.txt"])
+			const offline = await createOffline()
+			const { release, started } = gateDownloads()
+			const stores = [10, 11, 12].map(i => offline.storeFile({ file: makeFileItem(uuidAt(i), `${i}.jpg`, 2n), parent }))
+
+			await settle()
+			listing({ files: listed([...files, { uuid: uuidAt(9), name: "new.txt" }]) })
+
+			const reconcile = offline.reconcileTree({ directory: dirItem, parent })
+			let removed = false
+			const removal = offline.removeItem(dirItem).then(() => {
+				removed = true
+			})
+
+			await settle()
+
+			const removedWhileDownloading = removed
+
+			release()
+			await Promise.all([...stores, removal])
+
+			expect(removedWhileDownloading).toBe(true)
+			await expect(reconcile).resolves.toEqual([])
+			expect(started).toHaveLength(3)
+			expect(fs.has(treeUri)).toBe(false)
+			expect(offline.isItemStoredSync(dirItem)).toBe(false)
+		})
+
+		it("clearAll ends running and queued stores without starting the queued ones, and later stores work", async () => {
+			const offline = await createOffline()
+			const { release, started } = gateDownloads()
+			const stores = [10, 11, 12, 13, 14].map(i => offline.storeFile({ file: makeFileItem(uuidAt(i), `${i}.jpg`, 2n), parent }))
+			const directoryStore = offline.storeDirectory({ directory: makeDirItem(treeUuid, "Tree"), parent })
+
+			await settle()
+			await offline.clearAll()
+
+			await expect(Promise.all(stores)).resolves.toEqual([false, false, false, false, false])
+			await expect(directoryStore).resolves.toEqual([])
+			expect(started).toHaveLength(3)
+			expect([...fs.keys()].filter(key => key.startsWith(`${FILES_DIR_URI}/`) || key.startsWith(`${DIRECTORIES_DIR_URI}/`))).toEqual(
+				[]
+			)
+
+			release()
+
+			await expect(offline.storeFile({ file: makeFileItem(uuidAt(20), "20.jpg", 2n), parent })).resolves.toBe(true)
+		})
+
+		it("an error after cancel() counts as the abort, for a file and for a directory", async () => {
+			const offline = await createOffline()
+			const gate = deferred()
+
+			vi.mocked(transfers.download).mockImplementation(async () => {
+				await gate.promise
+
+				throw new Error("Not authenticated")
+			})
+			vi.mocked(auth.getSdkClients).mockImplementation(async () => {
+				await gate.promise
+
+				throw new Error("Not authenticated")
+			})
+
+			const onIncomplete = vi.fn()
+			const file = offline.storeFile({ file: makeFileItem(uuidAt(1), "1.jpg", 2n), parent })
+			const directory = offline.reconcileTree({ directory: makeDirItem(treeUuid, "Tree"), parent, initialStore: true, onIncomplete })
+
+			await settle()
+			offline.cancel()
+			gate.resolve()
+
+			await expect(file).resolves.toBe(false)
+			await expect(directory).resolves.toEqual([])
+			expect(onIncomplete).toHaveBeenCalledTimes(1)
+			expect(fs.has(`${FILES_DIR_URI}/${uuidAt(1)}`)).toBe(false)
+			expect(fs.has(treeUri)).toBe(false)
+		})
+
+		it("single-file downloads of a pass that fail after cancel() are not reported", async () => {
+			const { dirItem, files } = seedTree(["a.txt"])
+			const offline = await createOffline()
+			const gate = deferred()
+			const onIncomplete = vi.fn()
+
+			listing({ files: listed([...files, { uuid: uuidAt(8), name: "8.txt" }, { uuid: uuidAt(9), name: "9.txt" }]) })
+			vi.mocked(transfers.download).mockImplementation(async () => {
+				await gate.promise
+
+				throw new Error("Not authenticated")
+			})
+
+			const reconcile = offline.reconcileTree({ directory: dirItem, parent, onIncomplete })
+
+			await settle()
+			expect(transfers.download).toHaveBeenCalledTimes(2)
+			offline.cancel()
+			gate.resolve()
+
+			await expect(reconcile).resolves.toEqual([])
+			expect(onIncomplete).toHaveBeenCalledTimes(1)
+		})
+
+		it("cancel() keeps a committed tree and a standalone file that were queued for a pass", async () => {
+			const { dirItem, files } = seedTree(["a.txt"])
+			const standalone = makeFileItem(uuidAt(30), "s.txt", 2n)
+
+			writeFileData(standalone.data.uuid, "s.txt")
+			writeFileMeta(standalone.data.uuid, { item: standalone, parent })
+			listing({ files: listed([...files, { uuid: uuidAt(31), name: "new.txt" }]) })
+
+			const offline = await createOffline()
+			const { started } = gateDownloads()
+			const stores = [10, 11, 12].map(i => offline.storeFile({ file: makeFileItem(uuidAt(i), `${i}.jpg`, 2n), parent }))
+
+			await settle()
+
+			const reconcile = offline.reconcileTree({ directory: dirItem, parent })
+			const redownload = offline.redownloadStandaloneFile({ item: standalone, parent })
+
+			await settle()
+			offline.cancel()
+
+			await expect(reconcile).resolves.toEqual([])
+			await expect(redownload).resolves.toBe(false)
+			await Promise.all(stores)
+
+			expect(started).toHaveLength(3)
+			expect(fs.has(`${treeUri}/a.txt`)).toBe(true)
+			expect(fs.has(`${FILES_DIR_URI}/${uuidAt(30)}/s.txt`)).toBe(true)
+		})
+	})
+
+	describe("onIncomplete and automatic", () => {
+		it("reports a network failure of the listing, but not another failure", async () => {
+			const { dirItem } = seedTree(["a.txt"])
+			const offline = await createOffline()
+
+			for (const { error, calls } of [
+				{ error: sdkError(ErrorKindMock.Reqwest), calls: 1 },
+				{ error: sdkError(ErrorKindMock.TlsVerification), calls: 1 },
+				{ error: new Error("decode"), calls: 0 }
+			]) {
+				const onIncomplete = vi.fn()
+
+				vi.mocked(auth.getSdkClients).mockResolvedValue({
+					authedSdkClient: {
+						listDirRecursiveWithPaths: vi.fn().mockRejectedValue(error)
+					}
+				} as any)
+
+				const errors = await offline.reconcileTree({ directory: dirItem, parent, onIncomplete })
+
+				expect(errors.map((e: { kind: string }) => e.kind)).toEqual(["listing"])
+				expect(onIncomplete).toHaveBeenCalledTimes(calls)
+			}
+		})
+
+		it("reports a network failure of a file, of the directory download and of one of its entries", async () => {
+			const { dirItem, files } = seedTree(["a.txt"])
+			const offline = await createOffline()
+			const run = async (thorough: boolean): Promise<number> => {
+				const onIncomplete = vi.fn()
+
+				listing({ files: listed([...files, { uuid: uuidAt(9), name: "new.txt" }]) })
+				await offline.reconcileTree({ directory: dirItem, parent, thorough, onIncomplete })
+
+				return onIncomplete.mock.calls.length
+			}
+
+			vi.mocked(transfers.download).mockRejectedValue(sdkError(ErrorKindMock.Reqwest))
+
+			await expect(run(false)).resolves.toBe(1)
+			await expect(run(true)).resolves.toBe(1)
+
+			vi.mocked(transfers.download).mockResolvedValue({
+				errors: [{ path: "/x/new.txt", error: sdkError(ErrorKindMock.Reqwest), item: {} }],
+				scanErrors: []
+			} as any)
+
+			await expect(run(true)).resolves.toBe(1)
+		})
+
+		it("marks the downloads of a pass as automatic and those of a manual store not", async () => {
+			const { dirItem, files } = seedTree(["a.txt"])
+			const offline = await createOffline()
+			const { release, started } = gateDownloads()
+
+			release()
+			listing({ files: listed([...files, { uuid: uuidAt(9), name: "new.txt" }]) })
+
+			await offline.reconcileTree({ directory: dirItem, parent })
+			await offline.storeFile({ file: makeFileItem(uuidAt(20), "adopted.txt", 2n), parent, skipIndexUpdate: true })
+			await offline.redownloadStandaloneFile({ item: makeFileItem(uuidAt(20), "adopted.txt", 2n), parent })
+			await offline.storeFile({ file: makeFileItem(uuidAt(21), "manual.txt", 2n), parent })
+			await offline.storeDirectory({ directory: makeDirItem(uuidAt(22), "Manual"), parent }).catch(() => {})
+
+			expect(started.map(args => args.automatic === true)).toEqual([true, true, true, false, false])
+		})
+	})
+
+	describe("downloading only what a tree is missing", () => {
+		it("downloads a new file on its own, creates new directories, commits and sweeps", async () => {
+			const { dirItem, files } = seedTree(["a.txt", "b.txt"])
+
+			fs.set(`${treeUri}/stray.txt`, new Uint8Array(1))
+			listing({
+				files: [...listed(files), makeListingFile(uuidAt(9), "sub/deep/new.txt", "new.txt", 2n)],
+				dirs: [
+					makeListingDir(uuidAt(21), "sub/deep", "deep"),
+					makeListingDir(uuidAt(20), "sub", "sub"),
+					makeListingDir(uuidAt(22), "empty", "empty")
+				]
+			})
+
+			const offline = await createOffline()
+
+			await expect(offline.reconcileTree({ directory: dirItem, parent, background: true })).resolves.toEqual([])
+
+			expect(transfers.download).toHaveBeenCalledTimes(1)
+			expect(vi.mocked(transfers.download).mock.calls[0]?.[0]).toMatchObject({
+				item: { data: { uuid: uuidAt(9) } },
+				bypassCache: true,
+				background: true
+			})
+			expect(fs.has(`${treeUri}/empty`)).toBe(true)
+			expect(fs.has(`${treeUri}/stray.txt`)).toBe(false)
+			expect(Object.keys(readDirectoryMetaFromDisk(treeUuid)?.entries ?? {}).sort()).toEqual(
+				[uuidAt(1), uuidAt(2), uuidAt(9), uuidAt(20), uuidAt(21), uuidAt(22)].sort()
+			)
+		})
+
+		it("also restores trusted files that are gone or truncated, but not one recorded with a different size", async () => {
+			const { dirItem, files } = seedTree(["gone.txt", "short.txt", "drifted.txt"])
+			const meta = readDirectoryMetaFromDisk(treeUuid) as DirectoryOfflineMeta
+			const drifted = meta.entries[uuidAt(3)]
+
+			if (!drifted) {
+				throw new Error("missing fixture entry")
+			}
+
+			writeDirectoryMeta(treeUuid, { ...meta, entries: { ...meta.entries, [uuidAt(3)]: { ...drifted, diskSize: 1 } } })
+			fs.delete(`${treeUri}/gone.txt`)
+			fs.set(`${treeUri}/short.txt`, new Uint8Array(1))
+			fs.set(`${treeUri}/drifted.txt`, new Uint8Array(1))
+			listing({ files: listed([...files, { uuid: uuidAt(9), name: "new.txt" }]) })
+
+			const offline = await createOffline()
+
+			await expect(offline.reconcileTree({ directory: dirItem, parent })).resolves.toEqual([])
+
+			expect(
+				vi
+					.mocked(transfers.download)
+					.mock.calls.map(([{ item }]) => item.data.uuid)
+					.sort()
+			).toEqual([uuidAt(1), uuidAt(2), uuidAt(9)])
+			expect(readDirectoryMetaFromDisk(treeUuid)?.entries[uuidAt(3)]?.diskSize).toBe(1)
+			expect(readDirectoryMetaFromDisk(treeUuid)?.entries[uuidAt(2)]?.diskSize).toBeUndefined()
+		})
+
+		it("goes on after a failed file, does not commit, and downloads only that file on the next pass", async () => {
+			const { dirItem, files } = seedTree(["a.txt"])
+			const remote = [...files, { uuid: uuidAt(8), name: "bad.txt" }, { uuid: uuidAt(9), name: "good.txt" }]
+
+			listing({ files: listed(remote) })
+			vi.mocked(transfers.download).mockImplementation((async (args: DownloadArgs) => {
+				if (args.item.data.uuid === uuidAt(8)) {
+					throw new Error("chunk gone")
+				}
+
+				return deliver(args)
+			}) as any)
+
+			const offline = await createOffline()
+			const errors = await offline.reconcileTree({ directory: dirItem, parent })
+
+			expect(errors.find((e: { kind: string }) => e.kind === "download")).toMatchObject({
+				itemUuid: uuidAt(8),
+				name: "bad.txt",
+				message: "chunk gone"
+			})
+			expect(fs.has(`${treeUri}/good.txt`)).toBe(true)
+			expect(readDirectoryMetaFromDisk(treeUuid)?.entries[uuidAt(9)]).toBeUndefined()
+
+			vi.mocked(transfers.download).mockClear()
+			await offline.reconcileTree({ directory: dirItem, parent })
+
+			expect(vi.mocked(transfers.download).mock.calls.map(([{ item }]) => item.data.uuid)).toEqual([uuidAt(8)])
+		})
+
+		it("does not delete and fetch again what an earlier pass finished: a replaced file, a file in a replaced directory", async () => {
+			const dirItem = makeDirItem(treeUuid, "Tree")
+			const kept = { uuid: uuidAt(1), name: "a.txt" }
+
+			writeDirectoryMeta(treeUuid, {
+				item: dirItem,
+				parent,
+				entries: {
+					...makeEntries({
+						"/a.txt": makeFileItem(uuidAt(1), "a.txt", 2n),
+						"/edited.txt": makeFileItem(uuidAt(2), "edited.txt", 2n),
+						"/sub/old.txt": makeFileItem(uuidAt(3), "old.txt", 2n)
+					}),
+					[uuidAt(20)]: { item: makeDirItem(uuidAt(20), "sub"), path: "/sub" }
+				}
+			})
+			fs.set(`${treeUri}/a.txt`, new Uint8Array(2))
+			fs.set(`${treeUri}/edited.txt`, new Uint8Array(2))
+			fs.set(`${treeUri}/sub`, "dir")
+			fs.set(`${treeUri}/sub/old.txt`, new Uint8Array(2))
+			listing({
+				files: [
+					...listed([kept, { uuid: uuidAt(12), name: "edited.txt" }, { uuid: uuidAt(8), name: "bad.txt" }]),
+					makeListingFile(uuidAt(13), "sub/new.txt", "new.txt", 2n)
+				],
+				dirs: [makeListingDir(uuidAt(21), "sub", "sub")]
+			})
+
+			let failing = true
+
+			vi.mocked(transfers.download).mockImplementation((async (args: DownloadArgs) => {
+				if (failing && args.item.data.uuid === uuidAt(8)) {
+					throw new Error("chunk gone")
+				}
+
+				return deliver(args)
+			}) as any)
+
+			const offline = await createOffline()
+
+			await offline.reconcileTree({ directory: dirItem, parent })
+			expect(transfers.download).toHaveBeenCalledTimes(3)
+
+			vi.mocked(transfers.download).mockClear()
+			await offline.reconcileTree({ directory: dirItem, parent })
+
+			expect(vi.mocked(transfers.download).mock.calls.map(([{ item }]) => item.data.uuid)).toEqual([uuidAt(8)])
+			expect(fs.has(`${treeUri}/edited.txt`)).toBe(true)
+			expect(fs.has(`${treeUri}/sub/new.txt`)).toBe(true)
+
+			failing = false
+
+			await expect(offline.reconcileTree({ directory: dirItem, parent })).resolves.toEqual([])
+			expect(fs.has(`${treeUri}/sub/old.txt`)).toBe(false)
+			expect(Object.keys(readDirectoryMetaFromDisk(treeUuid)?.entries ?? {}).sort()).toEqual(
+				[uuidAt(1), uuidAt(8), uuidAt(12), uuidAt(13), uuidAt(21)].sort()
+			)
+		})
+
+		it("after a restart, leaves files an interrupted pass finished to the directory download, which keeps them", async () => {
+			const { dirItem, files } = seedTree(["a.txt"])
+			const added = [7, 8, 9].map(i => ({ uuid: uuidAt(i), name: `new-${i}.txt` }))
+
+			listing({ files: listed([...files, ...added]) })
+			vi.mocked(transfers.download).mockImplementation((async (args: DownloadArgs) =>
+				args.item.data.uuid === uuidAt(9) ? null : deliver(args)) as any)
+
+			await (await createOffline()).reconcileTree({ directory: dirItem, parent })
+
+			expect(transfers.download).toHaveBeenCalledTimes(3)
+
+			// A new process: the directory download reports the file that keeps failing.
+			vi.mocked(transfers.download)
+				.mockClear()
+				.mockImplementation((async (args: DownloadArgs) =>
+					args.item.data.uuid === treeUuid
+						? {
+								errors: [
+									{
+										path: `${treeUri.replace("file://", "")}/new-9.txt`,
+										error: { kind: () => ErrorKindMock.Reqwest, message: () => "network" },
+										item: {}
+									}
+								],
+								scanErrors: []
+							}
+						: deliver(args)) as any)
+
+			const offline = await createOffline()
+
+			await offline.reconcileTree({ directory: dirItem, parent })
+
+			expect(vi.mocked(transfers.download).mock.calls.map(([{ item }]) => item.data.uuid)).toEqual([treeUuid])
+
+			// The directory download vouched for the other two.
+			vi.mocked(transfers.download).mockClear()
+
+			await expect(offline.reconcileTree({ directory: dirItem, parent })).resolves.toEqual([])
+			expect(vi.mocked(transfers.download).mock.calls.map(([{ item }]) => item.data.uuid)).toEqual([uuidAt(9)])
+		})
+
+		it("does not take over an unclaimed file of the same size at the path of a new one", async () => {
+			const { dirItem, files } = seedTree(["a.txt"])
+
+			fs.set(`${treeUri}/new.txt`, new Uint8Array([7, 7]))
+			listing({ files: listed([...files, { uuid: uuidAt(9), name: "new.txt" }]) })
+
+			const offline = await createOffline()
+
+			await offline.reconcileTree({ directory: dirItem, parent })
+			// Only the directory download compares it with the remote hash.
+			expect(vi.mocked(transfers.download).mock.calls.map(([{ item }]) => item.data.uuid)).toEqual([treeUuid])
+		})
+
+		it.each([
+			{ label: "failed", interrupted: async () => Promise.reject(new Error("offline")) },
+			{ label: "aborted", interrupted: async () => null }
+		])("repairs two files whose names were swapped when the pass that moved them $label", async ({ interrupted }) => {
+			const { dirItem } = seedTree(["a.txt", "b.txt"])
+			const contents: Record<string, number[]> = { "a.txt": [2, 2], "b.txt": [1, 1], "new.txt": [3, 3] }
+
+			fs.set(`${treeUri}/a.txt`, new Uint8Array([1, 1]))
+			fs.set(`${treeUri}/b.txt`, new Uint8Array([2, 2]))
+			listing({
+				files: listed([
+					{ uuid: uuidAt(1), name: "b.txt" },
+					{ uuid: uuidAt(2), name: "a.txt" },
+					{ uuid: uuidAt(9), name: "new.txt" }
+				])
+			})
+			vi.mocked(transfers.download).mockImplementation((async ({ item, destination }: DownloadArgs) => {
+				if (item.data.uuid !== treeUuid) {
+					return deliver({ item, destination })
+				}
+
+				for (const [name, bytes] of Object.entries(contents)) {
+					fs.set(`${destination.uri}/${name}`, new Uint8Array(bytes))
+				}
+
+				return { errors: [], scanErrors: [] }
+			}) as any)
+			vi.mocked(transfers.download).mockImplementationOnce(interrupted as any)
+
+			await (await createOffline()).reconcileTree({ directory: dirItem, parent })
+			await expect((await createOffline()).reconcileTree({ directory: dirItem, parent })).resolves.toEqual([])
+
+			expect(Array.from(fs.get(`${treeUri}/a.txt`) as Uint8Array)).toEqual([2, 2])
+			expect(Array.from(fs.get(`${treeUri}/b.txt`) as Uint8Array)).toEqual([1, 1])
+			expect(readDirectoryMetaFromDisk(treeUuid)?.entries[uuidAt(1)]?.path).toBe("/b.txt")
+		})
+
+		it.each([
+			{ label: "a renamed file with a new one in its place", before: ["log"], rotated: ["log.1"] },
+			{ label: "a chain of renames", before: ["log", "log.1"], rotated: ["log.1", "log.2"] },
+			// Storage that tells them apart holds no "LOG.1" once "log.1" took its place.
+			{ label: "a chain of renames through another case", before: ["log", "LOG.1"], rotated: ["log.1", "log.2"] }
+		])("converges after an interrupted pass that moved $label", async ({ before, rotated }) => {
+			const { dirItem } = seedTree(before)
+			const names = [...rotated, "log"]
+			const contentOf = (name: string): number[] => (name === "log" ? [9, 9] : [names.indexOf(name) + 1, 0])
+
+			before.forEach((name, i) => {
+				fs.set(`${treeUri}/${name}`, new Uint8Array([i + 1, 0]))
+			})
+			listing({
+				files: listed([...rotated.map((name, i) => ({ uuid: uuidAt(i + 1), name })), { uuid: uuidAt(9), name: "log" }])
+			})
+
+			let finishes = false
+
+			// Keeps what is right and writes the rest, like the SDK. The first run ends after the new file.
+			vi.mocked(transfers.download).mockImplementation((async ({ destination }: DownloadArgs) => {
+				fs.set(`${destination.uri}/log`, new Uint8Array(contentOf("log")))
+
+				if (!finishes) {
+					return null
+				}
+
+				for (const name of names) {
+					if (fs.get(`${destination.uri}/${name}`)?.toString() !== contentOf(name).toString()) {
+						fs.set(`${destination.uri}/${name}`, new Uint8Array(contentOf(name)))
+					}
+				}
+
+				return { errors: [], scanErrors: [] }
+			}) as any)
+
+			await (await createOffline()).reconcileTree({ directory: dirItem, parent })
+
+			// A pass that is interrupted again leaves the moved files where they belong.
+			await expect((await createOffline()).reconcileTree({ directory: dirItem, parent })).resolves.toEqual([])
+
+			for (const name of names) {
+				expect(Array.from(fs.get(`${treeUri}/${name}`) as Uint8Array)).toEqual(contentOf(name))
+			}
+
+			finishes = true
+
+			await expect((await createOffline()).reconcileTree({ directory: dirItem, parent })).resolves.toEqual([])
+
+			for (const name of names) {
+				expect(Array.from(fs.get(`${treeUri}/${name}`) as Uint8Array)).toEqual(contentOf(name))
+			}
+
+			expect(
+				Object.values(readDirectoryMetaFromDisk(treeUuid)?.entries ?? {})
+					.map(({ path }) => path)
+					.sort()
+			).toEqual(names.map(name => `/${name}`).sort())
+			expect([...fs.keys()].some(key => key.includes(".sync-tmp-"))).toBe(false)
+		})
+
+		it("a plain rename next to a new file still downloads only that file", async () => {
+			const { dirItem } = seedTree(["a.txt"])
+
+			listing({
+				files: listed([
+					{ uuid: uuidAt(1), name: "renamed.txt" },
+					{ uuid: uuidAt(9), name: "new.txt" }
+				])
+			})
+
+			await expect((await createOffline()).reconcileTree({ directory: dirItem, parent })).resolves.toEqual([])
+			expect(vi.mocked(transfers.download).mock.calls.map(([{ item }]) => item.data.uuid)).toEqual([uuidAt(9)])
+			expect(fs.has(`${treeUri}/renamed.txt`)).toBe(true)
+		})
+
+		it("an aborted file ends the pass without a commit", async () => {
+			const { dirItem, files } = seedTree(["a.txt"])
+			const onIncomplete = vi.fn()
+
+			listing({ files: listed([...files, { uuid: uuidAt(9), name: "new.txt" }]) })
+			vi.mocked(transfers.download).mockResolvedValue(null as any)
+
+			const offline = await createOffline()
+
+			await expect(offline.reconcileTree({ directory: dirItem, parent, onIncomplete })).resolves.toEqual([])
+			expect(onIncomplete).toHaveBeenCalledTimes(1)
+			expect(readDirectoryMetaFromDisk(treeUuid)?.entries[uuidAt(9)]).toBeUndefined()
+		})
+
+		it("reports a failed file with the SDK's message, not the wrapper's", async () => {
+			const { dirItem, files } = seedTree(["a.txt"])
+
+			listing({ files: listed([...files, { uuid: uuidAt(9), name: "new.txt" }]) })
+			vi.mocked(transfers.download).mockRejectedValue(sdkError(ErrorKindMock.Reqwest, "text"))
+
+			const errors = await (await createOffline()).reconcileTree({ directory: dirItem, parent })
+
+			expect(errors.find(({ kind }: { kind: string }) => kind === "download")).toMatchObject({
+				itemUuid: uuidAt(9),
+				message: "inner text"
+			})
+		})
+
+		it("remembers no uncommitted downloads of a tree that is gone", async () => {
+			const { dirItem, files } = seedTree(["a.txt"])
+			const offline = await createOffline()
+
+			listing({ files: listed([...files, { uuid: uuidAt(8), name: "8.txt" }, { uuid: uuidAt(9), name: "9.txt" }]) })
+			vi.mocked(transfers.download).mockImplementation((async (args: DownloadArgs) =>
+				args.item.data.uuid === uuidAt(9) ? Promise.reject(new Error("failed")) : deliver(args)) as any)
+
+			await offline.reconcileTree({ directory: dirItem, parent })
+			expect(offline.uncommittedDownloads.size).toBe(1)
+
+			await offline.removeItem(dirItem)
+			expect(offline.uncommittedDownloads.size).toBe(0)
+
+			// A first store that fails deletes its partial tree.
+			vi.mocked(transfers.download).mockImplementation((async ({ destination }: DownloadArgs) => {
+				fs.set(`${destination.uri}/a.txt`, new Uint8Array(2))
+
+				return {
+					errors: [{ path: "/x/9.txt", error: { kind: () => ErrorKindMock.Reqwest, message: () => "network" }, item: {} }],
+					scanErrors: []
+				}
+			}) as any)
+
+			await expect(offline.storeDirectory({ directory: dirItem, parent })).rejects.toThrow("network")
+			expect(fs.has(treeUri)).toBe(false)
+			expect(offline.uncommittedDownloads.size).toBe(0)
+		})
+
+		it("does not download a name that is not a single path component", async () => {
+			const { dirItem, files } = seedTree(["a.txt"])
+
+			listing({
+				files: [
+					...listed(files),
+					makeListingFile(uuidAt(8), "../../escape.txt", "../../escape.txt", 2n),
+					makeListingFile(uuidAt(9), "x/y/inside.txt", "inside.txt", 2n)
+				],
+				dirs: [makeListingDir(uuidAt(20), "x/y", "x/y")]
+			})
+
+			const offline = await createOffline()
+			const errors = await offline.reconcileTree({ directory: dirItem, parent })
+
+			expect(transfers.download).not.toHaveBeenCalled()
+			expect(errors.every((e: { kind: string }) => e.kind === "verify")).toBe(true)
+			expect(errors.map((e: { itemUuid: string }) => e.itemUuid)).toContain(uuidAt(8))
+		})
+
+		it.each([
+			{ label: "many missing files", count: 17, options: {} },
+			{ label: "a thorough pass", count: 1, options: { thorough: true } }
+		])("keeps the directory download for $label", async ({ count, options }) => {
+			const { dirItem, files } = seedTree(["a.txt"])
+			const added = Array.from({ length: count }, (_, i) => ({ uuid: uuidAt(50 + i), name: `new-${i}.txt` }))
+
+			listing({ files: listed([...files, ...added]) })
+			vi.mocked(transfers.download).mockImplementation((async ({ destination }: DownloadArgs) => {
+				for (const { name } of added) {
+					fs.set(`${destination.uri}/${name}`, new Uint8Array(2))
+				}
+
+				return { errors: [], scanErrors: [] }
+			}) as any)
+
+			const offline = await createOffline()
+
+			await expect(offline.reconcileTree({ directory: dirItem, parent, ...options })).resolves.toEqual([])
+			expect(transfers.download).toHaveBeenCalledTimes(1)
+			expect(vi.mocked(transfers.download).mock.calls[0]?.[0].item.data.uuid).toBe(treeUuid)
+		})
+	})
+
+	describe("a rename that only changes the case of a name", () => {
+		// Both spellings of a path exist on a case-insensitive volume.
+		function answerForBothSpellings(...names: string[]): void {
+			const get = fs.get.bind(fs)
+
+			vi.spyOn(fs, "get").mockImplementation(
+				uri =>
+					get(uri) ??
+					(names.some(name => uri === `${treeUri}/${name}`)
+						? get(`${treeUri}/${uri.slice(treeUri.length + 1).toLowerCase()}`)
+						: undefined)
+			)
+		}
+
+		it("is moved, not taken for one an earlier pass already made", async () => {
+			const { dirItem } = seedTree(["foto.jpg"])
+
+			listing({ files: listed([{ uuid: uuidAt(1), name: "Foto.jpg" }]) })
+			answerForBothSpellings("Foto.jpg")
+
+			const offline = await createOffline()
+
+			await expect(offline.reconcileTree({ directory: dirItem, parent })).resolves.toEqual([])
+
+			expect(transfers.download).not.toHaveBeenCalled()
+			expect([...fs.keys()]).toContain(`${treeUri}/Foto.jpg`)
+			expect([...fs.keys()]).not.toContain(`${treeUri}/foto.jpg`)
+		})
+
+		it("is told apart when the new name is the old one of another moved file", async () => {
+			const { dirItem } = seedTree(["a.jpg", "b.jpg"])
+
+			listing({
+				files: listed([
+					{ uuid: uuidAt(1), name: "B.jpg" },
+					{ uuid: uuidAt(2), name: "c.jpg" }
+				])
+			})
+			answerForBothSpellings("B.jpg")
+
+			const offline = await createOffline()
+
+			await expect(offline.reconcileTree({ directory: dirItem, parent })).resolves.toEqual([])
+
+			expect(transfers.download).not.toHaveBeenCalled()
+			expect([...fs.keys()].filter(uri => uri.startsWith(treeUri) && uri.endsWith(".jpg")).sort()).toEqual([
+				`${treeUri}/B.jpg`,
+				`${treeUri}/c.jpg`
+			])
+		})
+	})
+
+	describe("files whose content does not match their hash", () => {
+		const damagedUuid = uuidAt(8)
+		const damagedItem = makeFileItem(damagedUuid, "damaged.bin", 2n)
+		const damagedListing = { uuid: damagedUuid, name: "damaged.bin" }
+
+		// The directory download delivers `delivered` and reports the damaged file.
+		function directoryDownload(delivered: string[], path = "damaged.bin"): void {
+			vi.mocked(transfers.download).mockImplementation((async ({ destination }: DownloadArgs) => {
+				for (const name of delivered) {
+					fs.set(`${destination.uri}/${name}`, new Uint8Array(2))
+				}
+
+				return {
+					errors: [
+						{
+							path: `${destination.uri.replace("file://", "")}/${path}`,
+							error: { kind: () => ErrorKindMock.ContentHashMismatch, message: () => "hash mismatch" },
+							item: {}
+						}
+					],
+					scanErrors: []
+				}
+			}) as any)
+		}
+
+		async function storeDamagedTree(): Promise<{ offline: OfflineInstance; dirItem: DriveItem; errors: any[] }> {
+			const dirItem = makeDirItem(treeUuid, "Tree")
+			const offline = await createOffline()
+
+			listing({ files: listed([{ uuid: uuidAt(1), name: "ok.txt" }, damagedListing]) })
+			directoryDownload(["ok.txt"])
+
+			return { offline, dirItem, errors: await offline.storeDirectory({ directory: dirItem, parent }) }
+		}
+
+		it("a first store keeps the other files and warns once, naming the file", async () => {
+			const { offline, dirItem, errors } = await storeDamagedTree()
+
+			expect(errors).toHaveLength(1)
+			expect(errors[0]).toMatchObject({
+				itemUuid: damagedUuid,
+				name: "damaged.bin",
+				kind: "download",
+				degraded: true,
+				message: `label of ${ErrorKindMock.ContentHashMismatch}`
+			})
+			expect(readDirectoryMetaFromDisk(treeUuid)?.entries[damagedUuid]?.damaged).toBe(true)
+
+			vi.mocked(transfers.download).mockClear()
+
+			await expect(offline.reconcileTree({ directory: dirItem, parent })).resolves.toEqual([])
+			await expect(offline.reconcileTree({ directory: dirItem, parent, thorough: true })).resolves.toEqual([])
+			expect(transfers.download).not.toHaveBeenCalled()
+		})
+
+		it("readers treat the damaged file as not stored", async () => {
+			const { offline, dirItem } = await storeDamagedTree()
+
+			expect(offline.isItemStoredSync(damagedItem)).toBe(false)
+			await expect(offline.itemSize(damagedItem)).resolves.toEqual({ size: 0, files: 0, dirs: 0 })
+			await expect(offline.itemSize(dirItem)).resolves.toEqual({ size: 2, files: 1, dirs: 0 })
+			await expect(offline.getLocalFile(damagedItem)).resolves.toBeNull()
+			expect(
+				(await offline.listDirectories({ kind: "uuid", uuid: treeUuid })).files.map(
+					({ item }: { item: DriveItem }) => item.data.uuid
+				)
+			).toEqual([uuidAt(1)])
+
+			// Not "already stored inside a tree" either: the user gets the real error.
+			vi.mocked(transfers.download).mockRejectedValue(new Error("content hash mismatch"))
+			await expect(offline.storeFile({ file: damagedItem, parent })).rejects.toThrow("content hash mismatch")
+		})
+
+		it("a damaged file added to a stored tree does not block later changes, warns once and is not retried", async () => {
+			const { dirItem, files } = seedTree(["a.txt"])
+			const offline = await createOffline()
+
+			vi.mocked(transfers.download).mockImplementation((async (args: DownloadArgs) => {
+				if (args.item.data.uuid === damagedUuid) {
+					throw sdkError(ErrorKindMock.ContentHashMismatch)
+				}
+
+				return deliver(args)
+			}) as any)
+
+			listing({ files: listed([...files, damagedListing]) })
+
+			const first = await offline.reconcileTree({ directory: dirItem, parent })
+
+			expect(first).toHaveLength(1)
+			expect(first[0]).toMatchObject({ itemUuid: damagedUuid, degraded: true })
+
+			vi.mocked(transfers.download).mockClear()
+			listing({ files: listed([...files, damagedListing, { uuid: uuidAt(9), name: "new.txt" }]) })
+
+			await expect(offline.reconcileTree({ directory: dirItem, parent })).resolves.toEqual([])
+			expect(vi.mocked(transfers.download).mock.calls.map(([{ item }]) => item.data.uuid)).toEqual([uuidAt(9)])
+			expect(readDirectoryMetaFromDisk(treeUuid)?.entries[damagedUuid]?.damaged).toBe(true)
+			expect(readDirectoryMetaFromDisk(treeUuid)?.entries[uuidAt(9)]).toBeDefined()
+		})
+
+		it("a repeated failure during a later directory download does not warn again", async () => {
+			const { offline, dirItem } = await storeDamagedTree()
+
+			fs.delete(`${treeUri}/ok.txt`)
+
+			await expect(offline.reconcileTree({ directory: dirItem, parent, thorough: true })).resolves.toEqual([])
+			expect(fs.has(`${treeUri}/ok.txt`)).toBe(true)
+			expect(readDirectoryMetaFromDisk(treeUuid)?.entries[damagedUuid]?.damaged).toBe(true)
+		})
+
+		it("keeps a standalone copy of a damaged file", async () => {
+			const offline = await createOffline()
+
+			await offline.storeFile({ file: damagedItem, parent })
+			listing({ files: listed([{ uuid: uuidAt(1), name: "ok.txt" }, damagedListing]) })
+			directoryDownload(["ok.txt"])
+			await offline.storeDirectory({ directory: makeDirItem(treeUuid, "Tree"), parent })
+
+			expect(fs.has(`${FILES_DIR_URI}/${damagedUuid}/damaged.bin`)).toBe(true)
+			expect(offline.isItemStoredSync(damagedItem)).toBe(true)
+			expect(offline.isItemTopLevelStoredSync(damagedItem)).toBe(true)
+			expect((await offline.getLocalFile(damagedItem))?.uri).toBe(`${FILES_DIR_URI}/${damagedUuid}/damaged.bin`)
+		})
+
+		it("clears the marker when the file is on disk after all", async () => {
+			const { offline, dirItem } = await storeDamagedTree()
+
+			fs.set(`${treeUri}/damaged.bin`, new Uint8Array(2))
+			await expect(offline.reconcileTree({ directory: dirItem, parent, thorough: true })).resolves.toEqual([])
+
+			expect(readDirectoryMetaFromDisk(treeUuid)?.entries[damagedUuid]?.damaged).toBeUndefined()
+			expect(offline.isItemStoredSync(damagedItem)).toBe(true)
+		})
+
+		it("a copy from before the check stays stored", async () => {
+			const { dirItem, files } = seedTree(["damaged.bin", "a.txt"])
+			const offline = await createOffline()
+
+			listing({ files: listed([...files, { uuid: uuidAt(9), name: "new.txt" }]) })
+			directoryDownload(["new.txt"])
+
+			const errors = await offline.reconcileTree({ directory: dirItem, parent, thorough: true })
+
+			expect(errors).toHaveLength(1)
+			expect(errors[0]?.degraded).toBe(true)
+			expect(readDirectoryMetaFromDisk(treeUuid)?.entries[uuidAt(1)]?.damaged).toBeUndefined()
+			expect(fs.has(`${treeUri}/damaged.bin`)).toBe(true)
+		})
+
+		it("a damaged new version does not take over the old version's bytes when the listing is degraded", async () => {
+			const { dirItem } = seedTree(["damaged.bin", "a.txt"])
+			const offline = await createOffline()
+
+			vi.mocked(auth.getSdkClients).mockResolvedValue({
+				authedSdkClient: {
+					listDirRecursiveWithPaths: vi.fn(
+						async (_dir: unknown, _progress: unknown, callback: { onErrors: (errors: unknown[]) => void }) => {
+							callback.onErrors([sdkError(ErrorKindMock.Reqwest)])
+
+							return { files: listed([damagedListing, { uuid: uuidAt(2), name: "a.txt" }]), dirs: [] }
+						}
+					)
+				}
+			} as any)
+			directoryDownload([])
+
+			const errors = await offline.reconcileTree({ directory: dirItem, parent })
+
+			expect(errors.every(({ degraded }: { degraded?: boolean }) => degraded === true)).toBe(true)
+			expect(errors.map(({ itemUuid }: { itemUuid: string }) => itemUuid)).toContain(damagedUuid)
+
+			const entries = readDirectoryMetaFromDisk(treeUuid)?.entries
+
+			expect(entries?.[damagedUuid]?.damaged).toBe(true)
+			expect(entries?.[uuidAt(1)]).toBeUndefined()
+			expect(fs.has(`${treeUri}/damaged.bin`)).toBe(false)
+			expect(fs.has(`${treeUri}/a.txt`)).toBe(true)
+			await expect(offline.getLocalFile(damagedItem)).resolves.toBeNull()
+		})
+
+		it("a tree without a readable meta does not claim leftover bytes for a damaged file", async () => {
+			fs.set(treeUri, "dir")
+			fs.set(`${treeUri}/damaged.bin`, new Uint8Array(5))
+			listing({ files: listed([{ uuid: uuidAt(1), name: "ok.txt" }, damagedListing]) })
+			directoryDownload(["ok.txt"])
+
+			const offline = await createOffline()
+			const errors = await offline.reconcileTree({ directory: makeDirItem(treeUuid, "Tree"), parent, onlyIfBroken: true })
+
+			expect(errors).toHaveLength(1)
+			expect(errors[0]).toMatchObject({ itemUuid: damagedUuid, degraded: true })
+			expect(readDirectoryMetaFromDisk(treeUuid)?.entries[damagedUuid]).toMatchObject({ damaged: true })
+			expect(readDirectoryMetaFromDisk(treeUuid)?.entries[damagedUuid]?.diskSize).toBeUndefined()
+			expect(fs.has(`${treeUri}/damaged.bin`)).toBe(false)
+		})
+
+		it("a truncated copy of a damaged file is not blessed at its truncated size", async () => {
+			const { dirItem, files } = seedTree(["damaged.bin", "a.txt"])
+
+			fs.set(`${treeUri}/damaged.bin`, new Uint8Array(1))
+			listing({ files: listed(files) })
+			directoryDownload([])
+
+			const errors = await (await createOffline()).reconcileTree({ directory: dirItem, parent, thorough: true })
+
+			expect(errors).toHaveLength(1)
+			expect(readDirectoryMetaFromDisk(treeUuid)?.entries[uuidAt(1)]).toMatchObject({ damaged: true })
+			expect(fs.has(`${treeUri}/damaged.bin`)).toBe(false)
+		})
+
+		it("keeps the old version on disk when the pass cannot commit", async () => {
+			const { dirItem } = seedTree(["damaged.bin", "a.txt"])
+
+			vi.mocked(auth.getSdkClients).mockResolvedValue({
+				authedSdkClient: {
+					listDirRecursiveWithPaths: vi.fn(
+						async (_dir: unknown, _progress: unknown, callback: { onErrors: (errors: unknown[]) => void }) => {
+							callback.onErrors([sdkError(ErrorKindMock.Reqwest)])
+
+							return { files: listed([damagedListing, { uuid: uuidAt(9), name: "missing.txt" }]), dirs: [] }
+						}
+					)
+				}
+			} as any)
+			directoryDownload([])
+
+			const errors = await (await createOffline()).reconcileTree({ directory: dirItem, parent })
+
+			expect(errors.some(({ degraded }: { degraded?: boolean }) => degraded !== true)).toBe(true)
+			expect(fs.has(`${treeUri}/damaged.bin`)).toBe(true)
+			expect(readDirectoryMetaFromDisk(treeUuid)?.entries[uuidAt(1)]).toBeDefined()
+		})
+
+		it("a degraded listing that omits the damaged file keeps its marker", async () => {
+			const { offline, dirItem } = await storeDamagedTree()
+
+			vi.mocked(auth.getSdkClients).mockResolvedValue({
+				authedSdkClient: {
+					listDirRecursiveWithPaths: vi.fn(
+						async (_dir: unknown, _progress: unknown, callback: { onErrors: (errors: unknown[]) => void }) => {
+							callback.onErrors([sdkError(ErrorKindMock.Reqwest)])
+
+							return { files: listed([{ uuid: uuidAt(1), name: "renamed.txt" }]), dirs: [] }
+						}
+					)
+				}
+			} as any)
+
+			await offline.reconcileTree({ directory: dirItem, parent })
+
+			const entries = readDirectoryMetaFromDisk(treeUuid)?.entries
+
+			expect(entries?.[uuidAt(1)]?.path).toBe("/renamed.txt")
+			expect(entries?.[damagedUuid]?.damaged).toBe(true)
+		})
+
+		it("stays fatal when the failed path matches no listed file", async () => {
+			const offline = await createOffline()
+
+			listing({ files: listed([damagedListing]) })
+			directoryDownload([], "elsewhere.bin")
+
+			await expect(offline.storeDirectory({ directory: makeDirItem(treeUuid, "Tree"), parent })).rejects.toThrow("hash mismatch")
+			expect(fs.has(treeUri)).toBe(false)
 		})
 	})
 })

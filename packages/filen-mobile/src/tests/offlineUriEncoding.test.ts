@@ -97,7 +97,7 @@ vi.mock("@filen/sdk-rs", async () => ({
 import { strictFs, strictFsHelpers } from "@/tests/mocks/strictUriExpoFileSystem"
 import { Offline, VERSION as OFFLINE_VERSION } from "@/features/offline/offline"
 import type { DriveItem } from "@/types"
-import { makeFileItem, makeDirItem, makeParent, makeListingFile } from "@/tests/fixtures/offline"
+import { makeFileItem, makeDirItem, makeParent, makeListingFile, makeListingDir } from "@/tests/fixtures/offline"
 import type { OfflineParent } from "@/features/offline/offlineHelpers"
 
 const TREE_UUID = "11111111-1111-4111-8111-111111111111"
@@ -212,6 +212,36 @@ describe("offline disk addressing survives URI-illegal filename characters", () 
 		})
 
 		expect(errors).toEqual([])
+	})
+
+	it("a new file downloaded on its own into a new directory lands at its encoded path", async () => {
+		const { directory, parent } = setupNastyTreeFixture()
+		const offline = new Offline()
+
+		await offline.storeDirectory({
+			directory,
+			parent
+		})
+
+		const newUuid = fileUuid(NASTY_NAMES.length)
+		const [firstName = "", secondName = ""] = NASTY_NAMES
+
+		H.listing = {
+			files: [...H.listing.files, makeListingFile(newUuid, `${secondName}.d/new ${firstName}`, `new ${firstName}`)],
+			dirs: [makeListingDir(fileUuid(NASTY_NAMES.length + 1), `${secondName}.d`, `${secondName}.d`)]
+		}
+		H.downloadPlan = []
+		H.fileBytes = new Uint8Array(100)
+
+		const errors = await offline.reconcileTree({
+			directory,
+			parent
+		})
+
+		H.fileBytes = null
+
+		expect(errors).toEqual([])
+		expect((await offline.getLocalFile(makeFileItem(newUuid, `new ${firstName}`)))?.exists).toBe(true)
 	})
 })
 
