@@ -15,13 +15,14 @@ import {
 	quadOverlapsRect,
 	segmentCrossesRect,
 	streamReadings,
+	transformRectQuad,
 	utf8Text,
 	verifiedTerms,
 	type RedactionFinding,
 	type RedactionPreset
 } from "../core/pdfedit/redactVerify"
 import { foldCase } from "../core/text/caseFold"
-import { budget } from "./timing"
+import { budget, cpuMs } from "./timing"
 
 const bytes = (text: string): Uint8Array => Uint8Array.from(text, char => char.charCodeAt(0))
 const text = (data: Uint8Array): string => String.fromCharCode(...data)
@@ -332,6 +333,17 @@ describe("terms and presets", () => {
 			{ text: "AB-1234", matchCase: true, wholeWord: false }
 		])
 	})
+
+	it("verifies no term that was found nowhere: the marks cover none of it", () => {
+		const terms = [
+			{ text: "draft", matchCase: false, wholeWord: false },
+			{ text: "Ada", matchCase: false, wholeWord: false }
+		]
+		const found: RedactionFinding = { id: "0:0", page: 0, text: "Ada", quads: [], source: { kind: "term", index: 1 } }
+
+		expect(verifiedTerms(terms.slice(0, 1), [], new Set())).toEqual([])
+		expect(verifiedTerms(terms, [found], new Set(["0:0"]))).toEqual([terms[1]])
+	})
 })
 
 describe("decoding", () => {
@@ -514,6 +526,81 @@ describe("geometry", () => {
 		})
 
 		expect(visited).toEqual(["1,1"])
+	})
+
+	it("visits an upright or quarter-turned image's pixels as the test of each pixel's outline does, and quickly", () => {
+		type Matrix = Parameters<typeof forEachCoveredPixel>[0]
+		type Rect = Parameters<typeof forEachCoveredPixel>[3]
+
+		// Every pixel's inset outline against the rectangle.
+		const outlined = (ctm: Matrix, width: number, height: number, rect: Rect): string[] => {
+			const pixels: string[] = []
+
+			for (let row = 0; row < height; row++) {
+				for (let column = 0; column < width; column++) {
+					const pixel = transformRectQuad(ctm, [
+						(column + 1e-3) / width,
+						(row + 1e-3) / height,
+						(column + 1 - 1e-3) / width,
+						(row + 1 - 1e-3) / height
+					])
+
+					if (quadOverlapsRect(pixel, rect)) pixels.push(`${String(column)},${String(row)}`)
+				}
+			}
+
+			return pixels
+		}
+		let seed = 7
+		const random = (): number => (seed = (seed * 48_271) % 2_147_483_647) / 2_147_483_647
+		const between = (from: number, to: number): number => from + random() * (to - from)
+		let covered = 0
+
+		for (let round = 0; round < 3_000; round++) {
+			const width = 1 + Math.floor(random() * 9)
+			const height = 1 + Math.floor(random() * 9)
+			// Every other round on pixel edges, where a neighbour only touches.
+			const aligned = round % 2 === 0
+			const step = aligned ? Math.ceil(random() * 12) / 4 : between(0.05, 3)
+			const across = step * (random() < 0.5 ? -1 : 1)
+			const down = step * (random() < 0.5 ? -1 : 1)
+			const x = aligned ? Math.floor(random() * 50) : between(-50, 50)
+			const y = aligned ? Math.floor(random() * 50) : between(-50, 50)
+			const turned = random() < 0.5
+			const ctm: Matrix = turned ? [0, across * width, down * height, 0, x, y] : [across * width, 0, 0, down * height, x, y]
+			const [wide, tall] = turned ? [down * height, across * width] : [across * width, down * height]
+			const edge = (at: number, extent: number): number =>
+				aligned ? at + Math.round(between(-0.2, 1.2) * (extent / step)) * step : at + between(-0.2, 1.2) * extent
+			const [x0, x1, y0, y1] = [edge(x, wide), edge(x, wide), edge(y, tall), edge(y, tall)]
+			const rect: Rect = [Math.min(x0, x1), Math.min(y0, y1), Math.max(x0, x1), Math.max(y0, y1)]
+			const visited: string[] = []
+
+			forEachCoveredPixel(ctm, width, height, rect, (column, row) => {
+				visited.push(`${String(column)},${String(row)}`)
+
+				return true
+			})
+
+			expect(visited).toEqual(outlined(ctm, width, height, rect))
+			covered += visited.length
+
+			if (visited.length > 1) {
+				let calls = 0
+
+				forEachCoveredPixel(ctm, width, height, rect, () => ++calls < 2)
+				expect(calls).toBe(2)
+			}
+		}
+
+		expect(covered).toBeGreaterThan(10_000)
+
+		// A 300 dpi A4 scan under a mark over all of it: building every pixel's outline took over 2 s.
+		const start = cpuMs()
+		let count = 0
+
+		forEachCoveredPixel([595, 0, 0, 842, 0, 0], 2480, 3508, [0, 0, 595, 842], () => ++count > 0)
+		expect(count).toBe(2480 * 3508)
+		expect(cpuMs() - start).toBeLessThan(budget(500))
 	})
 })
 

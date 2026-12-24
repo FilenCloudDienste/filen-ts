@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest"
-import { exportValueProblem, fieldNameProblem, newFieldName, optionsFromLines, type PdfRect } from "../../core/pdfedit"
+import {
+	exportValueProblem,
+	fieldNameProblem,
+	newFieldName,
+	optionsFromLines,
+	PDF_FIELD_OPTIONS_MAX,
+	type PdfRect
+} from "../../core/pdfedit"
 import {
 	cleanLabel,
 	detectFormFields,
@@ -15,6 +22,20 @@ import { budget, cpuMs } from "../timing"
 // A line of text at `y` (its baseline) from `x`, each character 6 points wide and 12 tall.
 function line(text: string, x: number, y: number): DetectLine {
 	return { chars: [...text].map((c, index) => ({ c, rect: [x + index * 6, y - 9.6, x + (index + 1) * 6, y + 2.4] as PdfRect })) }
+}
+
+// A line at y 100 of characters at their own places, in the order a reader gives them: [text, left edge], a negative edge
+// running left.
+function placed(parts: readonly (readonly [string, number])[]): DetectLine {
+	return {
+		chars: parts.flatMap(([text, at]) =>
+			[...text].map((c, index) => {
+				const x = at < 0 ? -at - index * 6 : at + index * 6
+
+				return { c, rect: [x, 90.4, x + 6, 102.4] as PdfRect }
+			})
+		)
+	}
 }
 
 function page(input: Partial<DetectInput>): DetectInput {
@@ -43,6 +64,66 @@ describe("field names and values", () => {
 			{ value: "fr", label: "France" },
 			{ value: "Spain", label: "Spain" },
 			{ value: "Italy", label: "Italy" }
+		])
+	})
+
+	it("keeps the blank, repeated and padded choices a field had when another line is edited", () => {
+		const previous = [
+			{ value: " ", label: " " },
+			{ value: "IL", label: "Springfield" },
+			{ value: "MA", label: "Springfield" },
+			{ value: "1", label: "Yes " },
+			{ value: "0", label: "None" },
+			{ value: "0", label: "Never" },
+			{ value: "", label: "" }
+		]
+		const lines = previous.map(option => option.label)
+
+		expect(optionsFromLines(lines.join("\n"), previous)).toEqual(previous)
+		// A choice added, with a new blank line and new repeats, and one taken out.
+		expect(optionsFromLines([...lines, "Maybe", "", "Springfield", "Yes "].join("\n"), previous)).toEqual([
+			...previous,
+			{ value: "Maybe", label: "Maybe" }
+		])
+		expect(optionsFromLines(lines.toSpliced(1, 1).join("\n"), previous)).toEqual([
+			previous[0],
+			{ value: "IL", label: "Springfield" },
+			...previous.slice(3)
+		])
+		// A typed choice whose value one of the field's choices has is a repeat, wherever it stands.
+		expect(optionsFromLines(`IL\n${lines.join("\n")}`, previous)).toEqual(previous)
+		expect(optionsFromLines("", previous)).toEqual([])
+	})
+
+	it("keeps the export value of every line left alone when a choice of the same label is renamed or removed", () => {
+		const [illinois, massachusetts, yes, chicago] = [
+			{ value: "IL", label: "Springfield" },
+			{ value: "MA", label: "Springfield" },
+			{ value: "Y", label: "Yes" },
+			{ value: "C", label: "Chicago" }
+		]
+		const renamed = { value: "Springfield, Illinois", label: "Springfield, Illinois" }
+
+		expect(optionsFromLines("Springfield, Illinois\nSpringfield\nYes", [illinois, massachusetts, yes])).toEqual([
+			renamed,
+			massachusetts,
+			yes
+		])
+		expect(optionsFromLines("Chicago\nSpringfield", [illinois, chicago, massachusetts])).toEqual([chicago, massachusetts])
+		expect(optionsFromLines("Springfield\nChicago", [illinois, chicago, massachusetts])).toEqual([illinois, chicago])
+	})
+
+	it("limits the choices added, never the ones a field had", () => {
+		const previous = Array.from({ length: PDF_FIELD_OPTIONS_MAX }, (_, index) => ({
+			value: `v${String(index)}`,
+			label: `Choice ${String(index)}`
+		}))
+		const lines = previous.map(option => option.label)
+
+		expect(optionsFromLines(["New", ...lines].join("\n"), previous)).toEqual(previous)
+		expect(optionsFromLines(["New", "Newer", ...lines.slice(1)].join("\n"), previous)).toEqual([
+			{ value: "New", label: "New" },
+			...previous.slice(1)
 		])
 	})
 })
@@ -127,6 +208,114 @@ describe("form field detection", () => {
 
 		expect(detectFormFields(page({ lines: [line("Name: ________", 72, 100)] }))).toHaveLength(1)
 		expect(detectFormFields(page({ lines: [line("Name: ________", 72, 100), ...prose] }))).toEqual([])
+	})
+
+	it("names a right-to-left line's fields by the text on their other side, wherever its characters stand in the line", () => {
+		const name = "\u0627\u0644\u0627\u0633\u0645"
+		const phone = "\u0627\u0644\u0647\u0627\u062a\u0641"
+		const blanks = placed([
+			["______", 60],
+			[" :", 96],
+			[name, -300],
+			[": ", -270],
+			["______", -258],
+			[" ", -222],
+			[phone, -138]
+		])
+
+		expect(detectFormFields(page({ lines: [blanks] }))).toEqual([
+			{ kind: "text", rect: [60, 102.4 - 12, 96, 102.4], label: phone },
+			{ kind: "text", rect: [228, 102.4 - 12, 264, 102.4], label: name }
+		])
+
+		// Lines of their own, the far one first: the nearest names a box.
+		const yes = placed([["\u05db\u05df", -186]])
+		const no = placed([["\u05dc\u05d0", -106]])
+		const boxes: PdfRect[] = [
+			[200, 90, 212, 102],
+			[120, 90, 132, 102]
+		]
+
+		expect(detectFormFields(page({ lines: [no, yes], boxes })).map(field => field.label)).toEqual(["\u05db\u05df", "\u05dc\u05d0"])
+	})
+
+	it("names each box character of a right-to-left line by the text on its left", () => {
+		// As a browser prints it: the first word 9 points from its box, the box's own blank between them.
+		const [agree, no] = ["\u05de\u05e1\u05db\u05d9\u05dd", "\u05dc\u05d0"]
+		const row = placed([
+			["\u2610", 568],
+			[" ", 562],
+			[agree, -556],
+			[" ", 528.5],
+			["\u2610", 522.5],
+			[" ", 519],
+			[no, -513]
+		])
+
+		expect(detectFormFields(page({ lines: [row] })).map(field => field.label)).toEqual([agree, no])
+		// A heading right of the boxes, on a page of mostly left-to-right text.
+		const titled = placed([
+			["\u05de\u05d9\u05df:", -600],
+			["\u2610", 568],
+			[" ", 562],
+			[agree, -556],
+			[" ", 526],
+			["\u2610", 520],
+			[" ", 514],
+			[no, -508]
+		])
+
+		expect(detectFormFields(page({ lines: [line("Questionnaire", 72, 40), titled] })).map(field => field.label)).toEqual([agree, no])
+	})
+
+	it("reads the row for a field with text on both sides, then the page", () => {
+		const [name, phone] = ["\u05e9\u05dd", "\u05d8\u05dc\u05e4\u05d5\u05df"]
+		const box: PdfRect = [200, 88, 300, 104]
+		const both = [placed([["Name", 170]]), placed([[name, -312]])]
+		const hebrew = line("\u05d8\u05d5\u05e4\u05e1", 72, 40)
+		const labels = (input: Partial<DetectInput>): string[] => detectFormFields(page(input)).map(field => field.label)
+
+		expect(labels({ lines: both, boxes: [box] })).toEqual(["Name"])
+		expect(labels({ lines: [...both, hebrew], boxes: [box] })).toEqual([name])
+		// Left-to-right labels on a right-to-left form.
+		expect(labels({ lines: [hebrew, placed([["Fax", 306]]), placed([[phone, -454]])], boxes: [box, [340, 88, 420, 104]] })).toEqual([
+			"Fax",
+			phone
+		])
+		// The colon in a column of its own.
+		expect(
+			labels({
+				lines: [
+					placed([
+						[":", 306],
+						[name, -372]
+					])
+				],
+				boxes: [box]
+			})
+		).toEqual([name])
+		// An item's number is no label for the box after it.
+		expect(
+			labels({
+				lines: [
+					line("Languages", 72, 40),
+					placed([
+						["3.", 180],
+						[name, -224]
+					])
+				],
+				boxes: [[200, 90, 212, 102]]
+			})
+		).toEqual([name])
+	})
+
+	it("bounds its work on a right-to-left line of many fields", () => {
+		const start = cpuMs()
+		const found = detectFormFields(page({ lines: [line("\u05d0 ___".repeat(9_900), 0, 100)], box: [0, 0, 300_000, 842] }))
+
+		expect(cpuMs() - start).toBeLessThan(budget(1_500))
+		expect(found).toHaveLength(PDF_DETECT_MAX_PER_PAGE)
+		expect(found[0]?.label).toBe("\u05d0")
 	})
 
 	it("cleans a label: spaces collapsed, a trailing colon dropped, long text cut at the field's side", () => {

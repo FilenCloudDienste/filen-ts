@@ -229,11 +229,40 @@ export function forEachCoveredPixel(
 	if (inverse === null || width <= 0 || height <= 0) return
 
 	const area = transformRect(inverse, rect)
-	const columnFrom = Math.max(0, Math.floor(area[0] * width))
-	const columnTo = Math.min(width - 1, Math.ceil(area[2] * width) - 1)
-	const rowFrom = Math.max(0, Math.floor(area[1] * height))
-	const rowTo = Math.min(height - 1, Math.ceil(area[3] * height) - 1)
+	let columnFrom = Math.max(0, Math.floor(area[0] * width))
+	let columnTo = Math.min(width - 1, Math.ceil(area[2] * width) - 1)
+	let rowFrom = Math.max(0, Math.floor(area[1] * height))
+	let rowTo = Math.min(height - 1, Math.ceil(area[3] * height) - 1)
 	const inset = 1e-3
+	const upright = ctm[1] === 0 && ctm[2] === 0
+
+	// Upright or turned by a quarter, exactly: a pixel is a rectangle whose sides depend on its column alone and its row
+	// alone, so only the columns and rows at the range's ends need the test (the one below, on one axis).
+	if (upright || (ctm[0] === 0 && ctm[3] === 0)) {
+		const covers = (index: number, count: number, scale: number, offset: number, low: number, high: number): boolean => {
+			const from = scale * ((index + inset) / count) + offset
+			const to = scale * ((index + 1 - inset) / count) + offset
+
+			return Math.min(from, to) < high && low < Math.max(from, to)
+		}
+		const columnCovers = (column: number): boolean =>
+			upright ? covers(column, width, ctm[0], ctm[4], rect[0], rect[2]) : covers(column, width, ctm[1], ctm[5], rect[1], rect[3])
+		const rowCovers = (row: number): boolean =>
+			upright ? covers(row, height, ctm[3], ctm[5], rect[1], rect[3]) : covers(row, height, ctm[2], ctm[4], rect[0], rect[2])
+
+		while (columnFrom <= columnTo && !columnCovers(columnFrom)) columnFrom++
+		while (columnFrom <= columnTo && !columnCovers(columnTo)) columnTo--
+		while (rowFrom <= rowTo && !rowCovers(rowFrom)) rowFrom++
+		while (rowFrom <= rowTo && !rowCovers(rowTo)) rowTo--
+
+		for (let row = rowFrom; row <= rowTo; row++) {
+			for (let column = columnFrom; column <= columnTo; column++) {
+				if (visit(column, row) === false) return
+			}
+		}
+
+		return
+	}
 
 	for (let row = rowFrom; row <= rowTo; row++) {
 		for (let column = columnFrom; column <= columnTo; column++) {
@@ -831,23 +860,29 @@ export interface RedactionFinding {
 		| { readonly kind: "preset"; readonly preset: RedactionPreset }
 }
 
-// The terms the verifier must find nowhere: a query term counts when every one of its findings stays marked (a hit
-// the user chose to keep would otherwise fail the check); each marked preset or pattern hit counts as its literal text.
+// The terms the verifier must find nowhere: a query term counts when it was found and every one of its findings stays
+// marked (a hit the user chose to keep would otherwise fail the check, and a term found nowhere was never marked); each
+// marked preset or pattern hit counts as its literal text.
 export function verifiedTerms(
 	terms: readonly RedactionTerm[],
 	findings: readonly RedactionFinding[],
 	marked: ReadonlySet<string>
 ): RedactionTerm[] {
+	const found = new Set<number>()
 	const kept = new Set<number>()
 	const out: RedactionTerm[] = []
 	const literals = new Set<string>()
 
 	for (const finding of findings) {
-		if (finding.source.kind === "term" && !marked.has(finding.id)) kept.add(finding.source.index)
+		if (finding.source.kind !== "term") continue
+
+		found.add(finding.source.index)
+
+		if (!marked.has(finding.id)) kept.add(finding.source.index)
 	}
 
 	terms.forEach((term, index) => {
-		if (!kept.has(index) && isSearchableTerm(term.text)) out.push(term)
+		if (found.has(index) && !kept.has(index) && isSearchableTerm(term.text)) out.push(term)
 	})
 
 	for (const finding of findings) {

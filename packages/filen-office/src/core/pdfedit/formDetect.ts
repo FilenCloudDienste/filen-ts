@@ -1,3 +1,5 @@
+import { BidiClass } from "../text/classes"
+import { bidiClassTable } from "../text/unicode"
 import type { PdfRect } from "./state"
 
 // Finding where a flat form wants fields, from what its page draws (page space: points, origin top left, y down):
@@ -11,7 +13,8 @@ export interface DetectChar {
 	readonly rect: PdfRect
 }
 
-// A horizontal line of text, its characters in reading order.
+// A horizontal line of text, its characters in reading order (on a right-to-left line that order follows no edge: words
+// run left, and a blank or a colon may come before the words right of it).
 export interface DetectLine {
 	readonly chars: readonly DetectChar[]
 }
@@ -69,10 +72,15 @@ const TEXT_MAX_HEIGHT = 48
 const TEXT_MIN_WIDTH = 36
 const FIELD_HEIGHT = 18
 const FIELD_MAX_HEIGHT = 22
+// The colon and leaders that may come before a right-to-left label in its line's order.
+const LEADERS = /^[\s:.…]+/u
+const LETTER = /\p{L}/u
 // How far a label may sit from its field, and its longest text.
 const LABEL_GAP = 200
 const LABEL_ABOVE = 14
 const LABEL_MAX = 60
+// The most characters read for a label that is picked by place (blanks collapse, so more than it keeps).
+const LABEL_READ = 4 * LABEL_MAX
 // The share of the smaller of two rects their overlap may cover before one is dropped.
 const OVERLAP = 0.2
 
@@ -146,25 +154,43 @@ function textAfter(line: DetectLine, x: number): string {
 interface LineBox {
 	readonly line: DetectLine
 	readonly rect: PdfRect
+	// How many of its letters are left-to-right and right-to-left ones.
+	readonly ltr: number
+	readonly rtl: number
+	// Its characters' indexes by left edge.
+	readonly byX: readonly number[]
 }
 
 function lineBoxes(lines: readonly DetectLine[]): LineBox[] {
+	const classes = bidiClassTable()
 	const boxes: LineBox[] = []
 
 	for (const line of lines) {
+		const { chars } = line
 		let x0 = Infinity
 		let y0 = Infinity
 		let x1 = -Infinity
 		let y1 = -Infinity
+		let ltr = 0
+		let rtl = 0
 
-		for (const { rect } of line.chars) {
+		for (const { c, rect } of chars) {
+			const direction = classes.get(c.codePointAt(0) ?? 0)
+
+			if (direction === BidiClass.L) ltr++
+			else if (direction === BidiClass.R || direction === BidiClass.AL) rtl++
+
 			x0 = Math.min(x0, rect[0])
 			y0 = Math.min(y0, rect[1])
 			x1 = Math.max(x1, rect[2])
 			y1 = Math.max(y1, rect[3])
 		}
 
-		if (x0 < x1) boxes.push({ line, rect: [x0, y0, x1, y1] })
+		if (x0 >= x1) continue
+
+		const byX = Array.from(chars, (_, index) => index).sort((a, b) => (chars[a]?.rect[0] ?? 0) - (chars[b]?.rect[0] ?? 0))
+
+		boxes.push({ line, rect: [x0, y0, x1, y1], ltr, rtl, byX })
 	}
 
 	return boxes
@@ -264,30 +290,200 @@ function hasText(index: CharIndex, rect: PdfRect): boolean | null {
 	return complete ? found : null
 }
 
-// The text naming a field: on its row to its left, else just above it.
-function labelOf(lines: readonly LineBox[], rect: PdfRect): string {
-	const middle = (rect[1] + rect[3]) / 2
-	let best: { readonly label: string; readonly gap: number } | null = null
+// A place found: its label is worked out only for the places kept.
+interface Candidate {
+	readonly kind: PdfDetectedField["kind"]
+	readonly rect: PdfRect
+	// The line its underscores or box character are part of, which alone names it; null: any line on its row does.
+	readonly line: LineBox | null
+	// Its left and right edges as drawn.
+	readonly x0: number
+	readonly x1: number
+}
 
-	for (const { line, rect: bounds } of lines) {
-		if (bounds[1] > middle || bounds[3] < middle || bounds[0] >= rect[0]) continue
+interface Page {
+	readonly lines: readonly LineBox[]
+	readonly fields: readonly Candidate[]
+	// Whether most of its letters are right-to-left ones, and whether most of any line's are.
+	readonly rtl: boolean
+	readonly someRtl: boolean
+}
 
-		const label = textBefore(line, rect[0])
-		const end = line.chars.reduce(
-			(last, char) => (char.rect[2] <= rect[0] + 1 && !blank(char.c) ? Math.max(last, char.rect[2]) : last),
-			-Infinity
-		)
-		const gap = rect[0] - end
+type Side = "left" | "right"
 
-		if (label.length > 0 && gap <= LABEL_GAP && (best === null || gap < best.gap)) best = { label, gap }
+interface Beside {
+	readonly label: string
+	// How far from the field the text starts.
+	readonly gap: number
+	readonly line: LineBox
+}
+
+function onRow(rect: PdfRect, middle: number): boolean {
+	return rect[1] <= middle && rect[3] >= middle
+}
+
+// How far a character starts from x on one side of it.
+function distance(rect: PdfRect, x: number, side: Side): number {
+	return side === "right" ? rect[0] - x : x - rect[2]
+}
+
+// Where in `byX` the visible character nearest to x on one side stands, or -1.
+function placeBeside({ byX, line: { chars } }: LineBox, x: number, side: Side): number {
+	const right = side === "right"
+	const edge = right ? x - 1 : x + 1
+	let low = 0
+	let high = byX.length
+
+	while (low < high) {
+		const middle = (low + high) >>> 1
+
+		if ((chars[byX[middle] ?? 0]?.rect[0] ?? 0) >= edge) high = middle
+		else low = middle + 1
 	}
 
-	if (best !== null) return best.label
+	for (let at = right ? low : low - 1; at >= 0 && at < byX.length; at += right ? 1 : -1) {
+		const char = chars[byX[at] ?? 0]
 
-	for (const { line, rect: bounds } of lines) {
+		if (char !== undefined && !blank(char.c) && distance(char.rect, x, side) >= -1) return at
+	}
+
+	return -1
+}
+
+// The text from `place` in `byX` away from x, picked by where it stands: up to `stop` from x, the next fill or a gap
+// wider than the text is tall (another field's place), in the line's order.
+function textFrom({ byX, line: { chars } }: LineBox, place: number, x: number, side: Side, keep: "start" | "end", stop: number): string {
+	const right = side === "right"
+	const picked: number[] = []
+	// How far from x the text reaches, once it is more than a colon or leaders.
+	let end = Infinity
+
+	for (let at = place; at >= 0 && at < byX.length && picked.length < LABEL_READ; at += right ? 1 : -1) {
+		const index = byX[at] ?? 0
+		const char = chars[index]
+
+		if (char === undefined) break
+
+		const { c, rect } = char
+		const near = distance(rect, x, side)
+
+		if (near < -1) continue
+		if (near >= stop || isFill(c) || near - end > rect[3] - rect[1]) break
+
+		picked.push(index)
+
+		const far = right ? rect[2] - x : x - rect[0]
+
+		if (end !== Infinity) end = Math.max(end, far)
+		else if (!LEADERS.test(c)) end = far
+	}
+
+	const text = picked
+		.sort((a, b) => a - b)
+		.map(index => chars[index]?.c ?? "")
+		.join("")
+
+	return cleanLabel(text.replace(LEADERS, ""), keep)
+}
+
+// The nearest text of `row` on one side of x, for `field`.
+function nearest(page: Page, row: readonly LineBox[], field: Candidate, x: number, side: Side): Beside | null {
+	const check = field.kind === "checkbox"
+	const usual = check === (side === "right")
+	const limit = check || field.line !== null ? Infinity : LABEL_GAP
+	const keep = check ? "start" : "end"
+	const byPlace = ({ ltr, rtl }: LineBox): boolean => !usual || rtl > ltr
+	let best: Beside | null = null
+
+	for (const line of row) {
+		const { chars } = line.line
+		const place = placeBeside(line, x, side)
+		const char = chars[line.byX[place] ?? -1]
+
+		if (char === undefined) continue
+
+		const gap = distance(char.rect, x, side)
+
+		if (gap > limit || (best !== null && gap >= best.gap)) continue
+
+		const label = byPlace(line)
+			? textFrom(line, place, x, side, keep, Infinity)
+			: check
+				? textAfter(line.line, x)
+				: textBefore(line.line, x)
+
+		if (label.length > 0) best = { label, gap, line }
+	}
+
+	if (best === null || !byPlace(best.line)) return best
+
+	// A drawn box or rule leaves no more than a blank in a right-to-left line: the text ends at the next one past its start.
+	const { gap, line } = best
+	const middle = (field.rect[1] + field.rect[3]) / 2
+	let stop = Infinity
+
+	for (const { rect } of page.fields) {
+		const at = distance(rect, x, side)
+
+		if (at > gap && at < stop && onRow(rect, middle)) stop = at
+	}
+
+	if (stop === Infinity) return best
+
+	const label = textFrom(line, placeBeside(line, x, side), x, side, keep, stop)
+
+	return label.length > 0 ? { label, gap, line } : null
+}
+
+// Whether a field with text on both its sides is named as on a right-to-left form, by `other`.
+function mirrored(page: Page, row: readonly LineBox[], field: Candidate, usual: Beside, other: Beside): boolean {
+	const check = field.kind === "checkbox"
+	const middle = (field.rect[1] + field.rect[3]) / 2
+	let { x0, x1 } = field
+
+	for (const { kind, rect, line, x0: left, x1: right } of page.fields) {
+		if (kind !== field.kind || line !== field.line || !onRow(rect, middle)) continue
+
+		x0 = Math.min(x0, left)
+		x1 = Math.max(x1, right)
+	}
+
+	// Text at only one end of the row's fields: the side their labels are on.
+	const before = nearest(page, row, field, x0, "left") !== null
+	const after = nearest(page, row, field, x1, "right") !== null
+
+	if (before !== after) return check ? before : after
+	if (row.every(line => line.rtl === 0)) return false
+	// A check box stands by its own label.
+	if (check && Math.abs(usual.gap - other.gap) > (field.rect[3] - field.rect[1]) / 2) return other.gap < usual.gap
+
+	return page.rtl || row.every(line => line.ltr === 0)
+}
+
+// The text naming a field: a text field's on its row to its left, else just above it, a check box's on its row to its
+// right; on a right-to-left form on the other side.
+function labelOf(page: Page, field: Candidate): string {
+	const { rect, x0, x1 } = field
+	const check = field.kind === "checkbox"
+	const middle = (rect[1] + rect[3]) / 2
+	let row = field.line === null ? page.lines.filter(line => onRow(line.rect, middle)) : [field.line]
+
+	if (!page.someRtl && check) row = row.filter(line => line.rect[2] > x1).slice(0, 1)
+
+	const usual = check ? nearest(page, row, field, x1, "right") : nearest(page, row, field, x0, "left")
+	const beside = !page.someRtl ? null : check ? nearest(page, row, field, x0, "left") : nearest(page, row, field, x1, "right")
+	// On a left-to-right page only a right-to-left line's words (not an item's number) may be a label there.
+	const other = beside !== null && (page.rtl || (beside.line.rtl > beside.line.ltr && LETTER.test(beside.label))) ? beside : null
+
+	if (usual !== null && other !== null) return mirrored(page, row, field, usual, other) ? other.label : usual.label
+	if (usual !== null || other !== null) return (usual ?? other)?.label ?? ""
+	if (check || field.line !== null) return ""
+
+	for (const { line, rect: bounds, ltr, rtl } of page.lines) {
 		if (bounds[3] > rect[1] + 1 || bounds[3] < rect[1] - LABEL_ABOVE || bounds[2] < rect[0] || bounds[0] > rect[2]) continue
 
-		const label = cleanLabel(line.chars.map(char => char.c).join(""), "start")
+		const text = line.chars.map(char => char.c).join("")
+		const label = cleanLabel(rtl > ltr ? text.replace(LEADERS, "") : text, "start")
 
 		if (label.length > 0) return label
 	}
@@ -295,18 +491,11 @@ function labelOf(lines: readonly LineBox[], rect: PdfRect): string {
 	return ""
 }
 
-// A place found: its label is worked out only for the places kept.
-interface Candidate {
-	readonly kind: PdfDetectedField["kind"]
-	readonly rect: PdfRect
-	readonly label: string | (() => string)
-}
-
 function underscoreFields(lines: readonly LineBox[], found: Candidate[]): void {
-	for (const { line } of lines) {
+	for (const line of lines) {
 		if (found.length >= MAX_CANDIDATES) return
 
-		const chars = line.chars
+		const { chars } = line.line
 		let start = 0
 
 		while (start < chars.length) {
@@ -322,18 +511,24 @@ function underscoreFields(lines: readonly LineBox[], found: Candidate[]): void {
 
 			const first = chars[start]
 			const last = chars[end]
+			// Between right-to-left words a run's characters go left.
+			let x0 = Infinity
+			let x1 = -Infinity
 
-			if (
-				first !== undefined &&
-				last !== undefined &&
-				end - start + 1 >= MIN_UNDERSCORES &&
-				last.rect[2] - first.rect[0] >= MIN_UNDERSCORE_WIDTH
-			) {
+			for (let index = start; index <= end; index++) {
+				const rect = chars[index]?.rect
+
+				if (rect === undefined) continue
+
+				x0 = Math.min(x0, rect[0])
+				x1 = Math.max(x1, rect[2])
+			}
+
+			if (first !== undefined && last !== undefined && end - start + 1 >= MIN_UNDERSCORES && x1 - x0 >= MIN_UNDERSCORE_WIDTH) {
 				const bottom = Math.max(first.rect[3], last.rect[3])
 				const height = Math.min(FIELD_MAX_HEIGHT, Math.max(12, first.rect[3] - first.rect[1]))
-				const x = first.rect[0]
 
-				found.push({ kind: "text", rect: [x, bottom - height, last.rect[2], bottom], label: () => textBefore(line, x) })
+				found.push({ kind: "text", rect: [x0, bottom - height, x1, bottom], line, x0, x1 })
 
 				if (found.length >= MAX_CANDIDATES) return
 			}
@@ -344,8 +539,8 @@ function underscoreFields(lines: readonly LineBox[], found: Candidate[]): void {
 }
 
 function glyphFields(lines: readonly LineBox[], found: Candidate[]): void {
-	for (const { line } of lines) {
-		for (const char of line.chars) {
+	for (const line of lines) {
+		for (const char of line.line.chars) {
 			if (found.length >= MAX_CANDIDATES) return
 			if (!BOX_GLYPHS.has(char.c)) continue
 
@@ -359,22 +554,16 @@ function glyphFields(lines: readonly LineBox[], found: Candidate[]): void {
 			found.push({
 				kind: "checkbox",
 				rect: [cx - side / 2, baseline - side, cx + side / 2, baseline],
-				label: () => textAfter(line, x1)
+				line,
+				x0,
+				x1
 			})
 		}
 	}
 }
 
-// The text after a check box on its row.
-function checkLabel(lines: readonly LineBox[], rect: PdfRect): string {
-	const middle = (rect[1] + rect[3]) / 2
-	const row = lines.find(({ rect: bounds }) => bounds[1] <= middle && bounds[3] >= middle && bounds[2] > rect[2])
-
-	return row === undefined ? "" : textAfter(row.line, rect[2])
-}
-
 // False when the visit budget ran out (the rules are then not looked at).
-function boxFields(input: DetectInput, lines: readonly LineBox[], index: CharIndex, found: Candidate[]): boolean {
+function boxFields(input: DetectInput, index: CharIndex, found: Candidate[]): boolean {
 	for (const rect of input.boxes) {
 		if (found.length >= MAX_CANDIDATES) return true
 
@@ -395,14 +584,14 @@ function boxFields(input: DetectInput, lines: readonly LineBox[], index: CharInd
 		if (filled) continue
 
 		if (check) {
-			found.push({ kind: "checkbox", rect, label: () => checkLabel(lines, rect) })
+			found.push({ kind: "checkbox", rect, line: null, x0: rect[0], x1: rect[2] })
 
 			continue
 		}
 
 		const field: PdfRect = [rect[0] + 1, rect[1] + 1, rect[2] - 1, rect[3] - 1]
 
-		found.push({ kind: "text", rect: field, label: () => labelOf(lines, field) })
+		found.push({ kind: "text", rect: field, line: null, x0: field[0], x1: field[2] })
 	}
 
 	return true
@@ -472,7 +661,7 @@ function inGrid(rule: DetectRule, index: VerticalBands, chars: CharIndex): boole
 	return spend(chars, at - low) ? false : null
 }
 
-function ruleFields(input: DetectInput, lines: readonly LineBox[], index: CharIndex, found: Candidate[]): void {
+function ruleFields(input: DetectInput, index: CharIndex, found: Candidate[]): void {
 	const grid = input.rules.length > 0 ? verticalBands(input.verticals, input.box) : null
 
 	for (const rule of input.rules) {
@@ -504,7 +693,7 @@ function ruleFields(input: DetectInput, lines: readonly LineBox[], index: CharIn
 
 		const rect: PdfRect = [rule.x0, rule.y - height, rule.x1, rule.y - 0.5]
 
-		found.push({ kind: "text", rect, label: () => labelOf(lines, rect) })
+		found.push({ kind: "text", rect, line: null, x0: rule.x0, x1: rule.x1 })
 	}
 }
 
@@ -534,7 +723,7 @@ export function detectFormFields(input: DetectInput): PdfDetectedField[] {
 	underscoreFields(lines, candidates)
 	glyphFields(lines, candidates)
 
-	if (boxFields(input, lines, index, candidates)) ruleFields(input, lines, index, candidates)
+	if (boxFields(input, index, candidates)) ruleFields(input, index, candidates)
 
 	const kept: Candidate[] = []
 
@@ -547,5 +736,8 @@ export function detectFormFields(input: DetectInput): PdfDetectedField[] {
 		kept.push(candidate)
 	}
 
-	return kept.map(({ kind, rect, label }) => ({ kind, rect, label: typeof label === "string" ? label : label() }))
+	const letters = lines.reduce((balance, { ltr, rtl }) => balance + rtl - ltr, 0)
+	const page: Page = { lines, fields: candidates, rtl: letters > 0, someRtl: lines.some(({ ltr, rtl }) => rtl > ltr) }
+
+	return kept.map(field => ({ kind: field.kind, rect: field.rect, label: labelOf(page, field) }))
 }

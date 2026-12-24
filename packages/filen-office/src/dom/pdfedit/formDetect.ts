@@ -42,7 +42,7 @@ function textLines(page: Mupdf.PDFPage): DetectLine[] | null {
 	try {
 		text.walk({
 			beginLine: (_bbox, wmode, direction) => {
-				// Horizontal, left-to-right lines only: forms are filled across.
+				// Horizontal lines only: forms are filled across. Right-to-left text has the same direction.
 				chars = wmode === 0 && Math.abs(direction[1]) < 0.01 && direction[0] > 0 ? [] : null
 			},
 			onChar: (c, _origin, _font, _size, quad) => {

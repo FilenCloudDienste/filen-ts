@@ -104,27 +104,64 @@ export interface PdfFieldProperties {
 	readonly exportValue?: string
 }
 
-// Options typed one per line: each line a label, its export value the one `previous` gave that label, else the label;
-// blank lines and repeats dropped.
+// Options typed one per line. The lines unchanged at the start and at the end stay the options of `previous` they are;
+// one between them that reads as an option not taken yet stays that option. Options kept may be blank, repeated or
+// padded, and are never left out. Any other line is a new option, its label also its export value, and dropped when
+// blank, too long, a repeat of a label or value, or past PDF_FIELD_OPTIONS_MAX options.
 export function optionsFromLines(text: string, previous: readonly PdfWidgetOption[] = []): PdfWidgetOption[] {
+	if (text.length === 0) return []
+
+	const lines = text.split(/\r\n?|\n/u)
+	const shift = previous.length - lines.length
+	const shorter = Math.min(lines.length, previous.length)
+	let start = 0
+	let end = lines.length
+
+	while (start < shorter && lines[start] === previous[start]?.label) start++
+	while (end > start && end + shift > start && lines[end - 1] === previous[end + shift - 1]?.label) end--
+
+	// Per label, the options between not taken yet, the first one last.
+	const unused = new Map<string, PdfWidgetOption[]>()
+
+	for (const option of previous.slice(start, end + shift).toReversed()) {
+		const same = unused.get(option.label)
+
+		if (same === undefined) unused.set(option.label, [option])
+		else same.push(option)
+	}
+
 	const labels = new Set<string>()
 	const values = new Set<string>()
+	let count = 0
+	const entries = lines.map((line, index) => {
+		const label = line.trim()
+		const kept =
+			index < start ? previous[index] : index >= end ? previous[index + shift] : (unused.get(line)?.pop() ?? unused.get(label)?.pop())
+
+		if (kept !== undefined) {
+			labels.add(kept.label.trim())
+			values.add(kept.value)
+			count++
+		}
+
+		return { label, kept }
+	})
 	const options: PdfWidgetOption[] = []
 
-	for (const line of text.split(/\r\n?|\n/u)) {
-		const label = line.trim()
+	for (const { label, kept } of entries) {
+		if (kept !== undefined) {
+			options.push(kept)
 
-		if (label.length === 0 || label.length > PDF_FIELD_OPTION_MAX || labels.has(label)) continue
+			continue
+		}
 
-		const value = previous.find(option => option.label === label)?.value ?? label
-
-		if (values.has(value)) continue
+		if (count >= PDF_FIELD_OPTIONS_MAX || label.length === 0 || label.length > PDF_FIELD_OPTION_MAX) continue
+		if (labels.has(label) || values.has(label)) continue
 
 		labels.add(label)
-		values.add(value)
-		options.push({ value, label })
-
-		if (options.length >= PDF_FIELD_OPTIONS_MAX) break
+		values.add(label)
+		count++
+		options.push({ value: label, label })
 	}
 
 	return options

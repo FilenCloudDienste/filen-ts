@@ -9,6 +9,7 @@ import { detectedFieldName, detectPageFields, lineArt, PDF_DETECT_MAX_SEGMENTS }
 import { readPageFields } from "../../dom/pdfedit/fillSign/fields"
 import { addFormField, deleteFormField, formFieldNames, updateFormField } from "../../dom/pdfedit/formDesign"
 import { startEngine, stopEngines, upload } from "./harness"
+import { arimoCodes, makeDocument } from "./textEditFixtures"
 import { budget } from "../timing"
 
 // Preparing a form in the editor: fields of every kind added, their properties changed, moved, deleted and detected
@@ -403,6 +404,95 @@ describe("form field detection on a page", () => {
 			page.destroy()
 			document.destroy()
 		}
+	})
+
+	// Drawn from left to right, as the glyphs stand on the page: Hebrew words turned round.
+	function drawnAt(x: number, y: number, ...parts: string[]): string {
+		const text = parts.map(part => (/\p{Script=Hebrew}/u.test(part) ? [...part].reverse().join("") : part)).join("")
+
+		return `BT /F5 14 Tf ${String(x)} ${String(y)} Td ${arimoCodes(text)} Tj ET`
+	}
+
+	// The fields found on a page of `content`: kind, left edge and label.
+	function labels(...content: string[]): string[] {
+		const document = makeDocument({ pages: [{ content: content.join("\n"), mediaBox: [0, 0, 420, 300] }] })
+		const page = document.loadPage(0)
+
+		try {
+			return detectPageFields(mupdf, page).map(field => `${field.kind} ${String(Math.round(field.rect[0]))} ${field.label}`)
+		} finally {
+			page.destroy()
+			document.destroy()
+		}
+	}
+
+	it("finds every field of a right-to-left form and names it by the text on its right, a check box by that on its left", () => {
+		const drawn = (x: number, ...parts: string[]): string => drawnAt(x, 240, ...parts)
+		const [name, phone, surname, agree, no, blank] = ["שם", "טלפון", "משפחה", "מסכים", "לא", "__________"]
+
+		expect(labels(drawn(60, blank, " :", phone, "   ", blank, " :", name))).toEqual([`text 60 ${phone}`, `text 190 ${name}`])
+		expect(labels(drawn(60, blank, " :", surname, " ", name))).toEqual([`text 60 ${name} ${surname}`])
+		// Each part drawn on its own.
+		expect(labels(drawn(60, blank), drawn(142, ":", phone), drawn(220, blank), drawn(302, ":", name))).toEqual([
+			`text 60 ${phone}`,
+			`text 220 ${name}`
+		])
+		expect(labels("1 w 60 238 m 200 238 l S", drawn(205, ":", name))).toEqual([`text 60 ${name}`])
+		// Two drawn boxes in one row, each with its label.
+		expect(labels("1 w 60 236 80 20 re S 220 236 80 20 re S", drawn(146, ":", phone), drawn(306, ":", name))).toEqual([
+			`text 61 ${phone}`,
+			`text 221 ${name}`
+		])
+		expect(labels("1 w 200 240 12 12 re S 110 240 12 12 re S", drawn(90, no), drawn(150, agree))).toEqual([
+			`checkbox 200 ${agree}`,
+			`checkbox 110 ${no}`
+		])
+		// Boxes inside one line of text, a blank from the words around them.
+		const [single, married, other, gap] = ["רווק", "נשוי", "אחר", "     "]
+
+		expect(
+			labels(
+				"1 w 175 240 10 10 re S 133 240 10 10 re S 90 240 10 10 re S",
+				drawnAt(60, 240, other, gap, married, gap, single, gap, ":", name)
+			)
+		).toEqual([`checkbox 175 ${single}`, `checkbox 133 ${married}`, `checkbox 90 ${other}`])
+	})
+
+	it("names the fields of a left-to-right form by the text on their left, a check box by that on its right, in any script", () => {
+		const [hebrew, no, yes, surname, city, dates] = ["עברית", "לאלא", "מסכים", "משפחה", "בעירייה", "תאריכים"]
+		const [cityLabel, dateLabel] = [`City / ${city}`, `Date / ${dates}`]
+
+		// A list of languages, another box on one of its rows.
+		expect(
+			labels(
+				"1 w 50 240 12 12 re S 50 200 12 12 re S 50 160 12 12 re S 200 200 12 12 re S",
+				drawnAt(68, 240, "English"),
+				drawnAt(68, 200, hebrew),
+				drawnAt(68, 160, "Deutsch"),
+				drawnAt(218, 200, "Polski")
+			)
+		).toEqual(["checkbox 50 English", `checkbox 50 ${hebrew}`, "checkbox 50 Deutsch", "checkbox 200 Polski"])
+		expect(labels("1 w 50 240 12 12 re S 250 240 12 12 re S", drawnAt(68, 240, "No / ", no), drawnAt(268, 240, "Yes / ", yes))).toEqual(
+			[`checkbox 50 No / ${no}`, `checkbox 250 Yes / ${yes}`]
+		)
+		// One label and its field, and two in a row, drawn as underscores, rules and boxes.
+		expect(labels("1 w 160 236 100 20 re S", drawnAt(50, 240, "City / ", city))).toEqual([`text 161 ${cityLabel}`])
+		expect(labels("1 w 100 238 m 200 238 l S", drawnAt(50, 240, surname))).toEqual([`text 100 ${surname}`])
+		expect(
+			labels(drawnAt(50, 240, "City / ", city, " ______"), drawnAt(210, 240, "Date / ", dates, " ______")).map(label =>
+				label.replace(/^text \d+ /u, "")
+			)
+		).toEqual([cityLabel, dateLabel])
+		expect(
+			labels(
+				"1 w 150 238 m 205 238 l S 310 238 m 400 238 l S",
+				drawnAt(50, 240, "City / ", city),
+				drawnAt(210, 240, "Date / ", dates)
+			)
+		).toEqual([`text 150 ${cityLabel}`, `text 310 ${dateLabel}`])
+		expect(
+			labels("1 w 150 236 55 20 re S 310 236 90 20 re S", drawnAt(50, 240, "City / ", city), drawnAt(210, 240, "Date / ", dates))
+		).toEqual([`text 151 ${cityLabel}`, `text 311 ${dateLabel}`])
 	})
 })
 

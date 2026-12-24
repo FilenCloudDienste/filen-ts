@@ -635,6 +635,22 @@ describe("applying redactions", () => {
 		expect(finds).toEqual([query(false), query(true)])
 	})
 
+	it("scrubs nothing for a search that found nothing", async () => {
+		const query: RedactionQuery = { terms: [{ text: "draft", matchCase: false, wholeWord: false }], presets: [] }
+		const { session, dispatched } = historySession()
+
+		rememberSearch(session, query)
+		await applyRedactions(
+			toolContext(session, () => Promise.resolve({ status: "saved", name: null })),
+			inPlace
+		)
+
+		expect(dispatched).toEqual([
+			["redact.apply", { page: 0, removeAnnotations: true, terms: [], sanitize: true }],
+			["redact.sanitize", {}]
+		])
+	})
+
 	it("says once that the save failed when it could not start, and nothing when there was nothing to apply", async () => {
 		toastError.mockClear()
 
