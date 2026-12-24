@@ -69,9 +69,13 @@ export function isOverlayOpenBesides(...nodes: (Element | null)[]): boolean {
 	return false
 }
 
+// A menu, or a select's list (its popup's slot, components/ui/select.tsx: a list on the page is a listbox too).
+const POPUP_LIST_SELECTOR = '[role="menu"], [data-slot="select-content"]'
+
 // Whether a key pressed with focus on `target` is for the editor at `root`: pressed in the editor, or anywhere else in
 // the layer the editor is shown in (the preview overlay, which Safari and macOS Firefox leave focused after a click),
-// but never in a native field outside the editor, which owns the key, nor in a dialog over the editor.
+// but never in a native field outside the editor, which owns the key, nor in a dialog, menu or select list over the
+// editor (its own ones portal out of it).
 export function keyForEditor(root: Element, target: EventTarget | null): boolean {
 	if (!(target instanceof Element)) {
 		return false
@@ -82,6 +86,10 @@ export function keyForEditor(root: Element, target: EventTarget | null): boolean
 	}
 
 	if (target.matches("input, textarea, select") || (target instanceof HTMLElement && target.isContentEditable)) {
+		return false
+	}
+
+	if (target.closest(POPUP_LIST_SELECTOR) !== null) {
 		return false
 	}
 

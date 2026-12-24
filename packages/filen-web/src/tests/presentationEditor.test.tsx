@@ -812,6 +812,19 @@ describe("presentation editor find", () => {
 		expect(document.activeElement?.closest("[data-office-ribbon]")).not.toBeNull()
 	})
 
+	it("keeps F6 in a menu opened from the ribbon, whose keys bubble to the editor through React", async () => {
+		await openEditor({}, editing(), "deck.pptx", true)
+		fireEvent.click(within(commands()).getByRole("button", { name: /^Find/u }))
+
+		const item = await screen.findByRole("menuitem", { name: "Replace" })
+
+		act(() => {
+			item.focus()
+		})
+		expect(fireEvent.keyDown(item, { key: "F6", code: "F6" })).toBe(true)
+		expect(document.activeElement).toBe(item)
+	})
+
 	it("gives focus back to the open body's editor when Find closes, else to the slide", async () => {
 		await openEditor({}, editing(), "deck.pptx", true)
 

@@ -991,6 +991,8 @@ describe("React Compiler coverage of the spreadsheet grid and its shell", () => 
 		["src/features/spreadsheet/components/sheetStatusBar.tsx", "SheetStatusBar"],
 		["src/features/spreadsheet/components/sheetFormulaBar.tsx", "SheetFormulaBar"],
 		["src/features/spreadsheet/components/sheetFormulaBar.tsx", "NameBox"],
+		["src/features/spreadsheet/components/sheetFormulaBar.tsx", "EntryField"],
+		["src/features/spreadsheet/components/sheetReadOnlyNote.tsx", "SheetReadOnlyNote"],
 		["src/features/spreadsheet/formulaBar/formulaHelper.tsx", "FormulaHelper"],
 		["src/features/spreadsheet/components/sheetGridMenu.tsx", "SheetGridMenu"],
 		["src/features/spreadsheet/components/sheetGridMenu.tsx", "ResetItems"],

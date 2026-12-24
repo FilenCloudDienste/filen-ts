@@ -301,6 +301,95 @@ interface BarScroll {
 
 const NO_SCROLL: BarScroll = { left: 0, top: 0 }
 
+// The active cell's contents, and the entry while one is open. The scroll is held here, to go with the
+// field: one shown again starts unscrolled and fires no scroll event.
+function EntryField({
+	grid,
+	gridRef,
+	coloredText
+}: {
+	grid: SheetGridState
+	gridRef: RefObject<SheetGridHandle | null>
+	coloredText: ReactNode
+}) {
+	const { t } = useTranslation("preview")
+	const { model, editing, active } = grid
+	const [scroll, setScroll] = useState(NO_SCROLL)
+	const colored = coloredText !== null
+
+	// The entry's keys are the in-cell editor's (one handler for both). The bar opens the entry in edit mode, so the
+	// arrows move the caret, as in Excel's formula bar.
+	function handleKey(event: KeyboardEvent<HTMLTextAreaElement>): void {
+		const handle = gridRef.current
+
+		if (handle !== null) {
+			handle.editorKey(event)
+		} else if (event.key === "Enter" && !event.altKey && !isImeKeydown(event.nativeEvent)) {
+			// Only Alt+Enter breaks the line.
+			event.preventDefault()
+		}
+	}
+
+	return (
+		<div className="relative flex h-7 min-w-0 flex-1 rounded-md focus-within:bg-muted/60">
+			{colored ? (
+				<ReferenceBackdrop
+					colored={coloredText}
+					scroll={scroll}
+				/>
+			) : null}
+			{/* A textarea: an input's value drops line breaks, which an edit here would then write to the cell. */}
+			<textarea
+				data-sheet-editor=""
+				aria-label={t("previewSpreadsheetCellContents")}
+				aria-invalid={editing?.invalid === true}
+				value={editing === null ? active.input : editing.text}
+				rows={1}
+				wrap="off"
+				spellCheck={false}
+				autoComplete="off"
+				className={cn(
+					"relative h-7 min-w-0 flex-1 resize-none [scrollbar-width:none] overflow-auto bg-transparent px-2 py-0 font-mono text-xs leading-7 whitespace-pre outline-none aria-invalid:text-destructive pointer-coarse:text-base",
+					colored && "text-transparent caret-foreground selection:text-transparent"
+				)}
+				onScroll={event => {
+					const { scrollLeft: left, scrollTop: top } = event.currentTarget
+
+					setScroll(previous => (previous.left === left && previous.top === top ? previous : { left, top }))
+				}}
+				onFocus={event => {
+					if (editing !== null) {
+						return
+					}
+
+					const bar = event.currentTarget
+
+					// The in-cell editor takes focus as it appears; the entry is typed here, so focus comes back.
+					flushSync(() => {
+						model.startEditing(null, "edit")
+					})
+					bar.focus({ preventScroll: true })
+				}}
+				onChange={event => {
+					model.setEditText(event.target.value)
+				}}
+				onKeyDown={handleKey}
+				onBlur={event => {
+					const related = event.relatedTarget
+
+					if (related instanceof Element && related.closest("[data-sheet-editor]") !== null) {
+						return
+					}
+
+					if (model.getSnapshot().editing !== null && document.hasFocus() && !model.holdsEntry()) {
+						void model.commitEditing(null)
+					}
+				}}
+			/>
+		</div>
+	)
+}
+
 // The bar over the grid: the name box, AutoSum, the active cell's contents (editable as the in-cell editor is: both
 // edit one entry), and what the viewer has to say beside them.
 export function SheetFormulaBar({
@@ -331,28 +420,12 @@ export function SheetFormulaBar({
 	children: ReactNode
 }) {
 	const { t } = useTranslation("preview")
-	const { model, editing, active } = grid
+	const { editing, active } = grid
 	// A chartsheet's, dialog sheet's or macro sheet's cells are not edited.
 	const editable = canEdit && cellsEditable(grid)
-	const [scroll, setScroll] = useState(NO_SCROLL)
-	const coloredText = editing === null ? null : (formula?.coloredText ?? null)
-	const colored = coloredText !== null
 	// A formula whose result this app does not calculate (a function it lacks, a name over a huge area, a legacy
 	// array): the cell shows what the file saved, which an edit elsewhere does not update.
 	const cached = editing === null && active.known && (active.flags & CellFlag.CACHED) !== 0
-
-	// The entry's keys are the in-cell editor's (one handler for both). The bar opens the entry in edit mode, so the
-	// arrows move the caret, as in Excel's formula bar.
-	function handleKey(event: KeyboardEvent<HTMLTextAreaElement>): void {
-		const handle = gridRef.current
-
-		if (handle !== null) {
-			handle.editorKey(event)
-		} else if (event.key === "Enter" && !event.altKey && !isImeKeydown(event.nativeEvent)) {
-			// Only Alt+Enter breaks the line.
-			event.preventDefault()
-		}
-	}
 
 	if (hidden === true) {
 		return (
@@ -429,62 +502,11 @@ export function SheetFormulaBar({
 			) : null}
 			{editable && formula !== undefined && formulaHelper === true ? <FormulaHelper grid={grid} /> : null}
 			{editable ? (
-				<div className="relative flex h-7 min-w-0 flex-1 rounded-md focus-within:bg-muted/60">
-					{colored ? (
-						<ReferenceBackdrop
-							colored={coloredText}
-							scroll={scroll}
-						/>
-					) : null}
-					{/* A textarea: an input's value drops line breaks, which an edit here would then write to the cell. */}
-					<textarea
-						data-sheet-editor=""
-						aria-label={t("previewSpreadsheetCellContents")}
-						aria-invalid={editing?.invalid === true}
-						value={editing === null ? active.input : editing.text}
-						rows={1}
-						wrap="off"
-						spellCheck={false}
-						autoComplete="off"
-						className={cn(
-							"relative h-7 min-w-0 flex-1 resize-none [scrollbar-width:none] overflow-auto bg-transparent px-2 py-0 font-mono text-xs leading-7 whitespace-pre outline-none aria-invalid:text-destructive pointer-coarse:text-base",
-							colored && "text-transparent caret-foreground selection:text-transparent"
-						)}
-						onScroll={event => {
-							const { scrollLeft: left, scrollTop: top } = event.currentTarget
-
-							setScroll(previous => (previous.left === left && previous.top === top ? previous : { left, top }))
-						}}
-						onFocus={event => {
-							if (editing !== null) {
-								return
-							}
-
-							const bar = event.currentTarget
-
-							// The in-cell editor takes focus as it appears; the entry is typed here, so focus comes back.
-							flushSync(() => {
-								model.startEditing(null, "edit")
-							})
-							bar.focus({ preventScroll: true })
-						}}
-						onChange={event => {
-							model.setEditText(event.target.value)
-						}}
-						onKeyDown={handleKey}
-						onBlur={event => {
-							const related = event.relatedTarget
-
-							if (related instanceof Element && related.closest("[data-sheet-editor]") !== null) {
-								return
-							}
-
-							if (model.getSnapshot().editing !== null && document.hasFocus() && !model.holdsEntry()) {
-								void model.commitEditing(null)
-							}
-						}}
-					/>
-				</div>
+				<EntryField
+					grid={grid}
+					gridRef={gridRef}
+					coloredText={editing === null ? null : (formula?.coloredText ?? null)}
+				/>
 			) : (
 				// An output names its contents (a span may not carry a name); not a live region: the grid says where it is.
 				<output

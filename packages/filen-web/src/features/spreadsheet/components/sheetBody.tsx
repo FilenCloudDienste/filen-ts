@@ -28,13 +28,15 @@ import {
 } from "@filen/office/react/sheet"
 import { fetchFontAssets } from "@filen/office/dom/docx"
 import { OFFICE_FONT_URLS } from "virtual:office-fonts"
-import { onRibbonEscape } from "@/features/office/components/ribbon/ribbonFocus"
+import { onRibbonEscape, pressedIn } from "@/features/office/components/ribbon/ribbonFocus"
 import { paneAfter } from "@/features/spreadsheet/components/sheetPanes"
 import { CellStylesPane } from "@/features/spreadsheet/toolbar/cellStyles"
 import { setCellStylesPaneOpen, useCellStylesPaneOpen } from "@/features/spreadsheet/toolbar/cellStylesState"
 import { useEditorLayerKeys } from "@/lib/keymap/editorLayerKeys"
 import "@filen/office/css/sheet.css"
 import "@/features/spreadsheet/sheetTheme.css"
+import { cn } from "@filen/shared"
+import { matchesCombo } from "@filen/shared/keymap"
 import { Button } from "@/components/ui/button"
 import { ConfirmDialog } from "@/components/dialogs/confirmDialog"
 import { PasswordBadge } from "@/features/preview/components/docxToolbar"
@@ -43,6 +45,7 @@ import type { SpreadsheetSaveSource, SpreadsheetSnapshot } from "@/features/spre
 import { assertSealedUpload } from "@/features/spreadsheet/lib/xlsxEncryption"
 import { sayClipboardRefusal, useSheetClipboard } from "@/features/spreadsheet/clipboard/useSheetClipboard"
 import { SheetFormulaBar } from "@/features/spreadsheet/components/sheetFormulaBar"
+import { SheetReadOnlyNote } from "@/features/spreadsheet/components/sheetReadOnlyNote"
 import { openSheetFind, stepSheetFind } from "@/features/spreadsheet/find/findState"
 import { SheetAxisDialog, type SheetAxisDialogKind } from "@/features/spreadsheet/components/sheetAxisDialog"
 import { PasteSpecialDialog } from "@/features/spreadsheet/clipboard/pasteSpecialDialog"
@@ -195,7 +198,7 @@ export interface SheetBodyProps {
 	fileBytes?: Uint8Array | undefined
 	// The drive file's uuid a consent to its macros may be remembered under; null or absent for none.
 	macroFileUuid?: string | null | undefined
-	// A save the user asks for ([Keep changes] after a macro), resolved with whether it stored the file once it ended.
+	// A save the user asks for ([Keep changes] after a macro, the save keys in a note's card), resolved with whether it stored the file once it ended.
 	requestSave?: (() => Promise<boolean>) | undefined
 }
 
@@ -228,7 +231,8 @@ export function SheetBody({
 	const { t } = useTranslation(["preview", "common"])
 	const downloadable = usePreviewDownloadable()
 	// The grid's keys as the user has them bound (Settings → Keyboard), one object per change.
-	const bindings = sheetBindings(useBindings())
+	const appBindings = useBindings()
+	const bindings = sheetBindings(appBindings)
 	// The format shortcuts' currency, date and time in the regional format, as typing and the cells follow it.
 	const regional = useRegionalLanguage()
 	const numberFormats = sheetShortcutFormats(regional)
@@ -277,6 +281,8 @@ export function SheetBody({
 	// A workbook that turns out read-only keeps the toolbar, disabled, so the grid never moves as the verdict lands.
 	const toolbarShown = canEdit || (mayEdit && !text)
 	const noteKey = readOnlyNoteKey({ editable, readOnlyReason, unnamed, renamed, writability: grid.writability, kind })
+	const alertKey =
+		grid.failed !== null ? "previewSheetFailed" : grid.editing?.invalid === true ? "previewSpreadsheetFormulaInvalid" : null
 	const entryChanged = grid.editing !== null && editingChanged(grid.editing)
 	const dirty = grid.state.dirty || entryChanged
 	const shown = grid.sheets.find(sheet => sheet.id === grid.sheet)
@@ -306,6 +312,29 @@ export function SheetBody({
 	// A chartsheet or dialog sheet has no cells; a macro sheet's are shown, not edited (the session refuses both).
 	const cellless = celllessSheet(grid)
 	const cellsWritable = canEdit && cellsEditable(grid)
+	const annotations = useSheetAnnotations({
+		grid,
+		gridRef,
+		handle,
+		canEdit: cellsWritable,
+		text,
+		// The save keys in a card, a dialog of its own that preview.save's listener leaves alone: they save here, a changed
+		// note with the rest, and never open the browser's Save Page As.
+		onCardKey: event => {
+			if (shortcutOf(event, MAC, bindings) !== "save") {
+				return
+			}
+
+			event.preventDefault()
+
+			// Keys held down ask once, as preview.save does.
+			if (!event.repeat && matchesCombo(event, appBindings["preview.save"] ?? "", MAC)) {
+				void requestSave?.()
+			}
+		}
+	})
+	// Text typed in a note or comment and not sent is lost with the view, as an open entry is.
+	const unsaved = dirty || annotations.unsent === true
 	const ods = kind === "ods" || kind === "ots"
 	// A text file holds no styles; an OpenDocument one keeps no named styles it is given.
 	const stylesPaneShown = useCellStylesPaneOpen(model) && !text && !ods
@@ -375,8 +404,8 @@ export function SheetBody({
 	}, [model, t, kind, askMerge])
 
 	useEffect(() => {
-		onDirtyChange?.(dirty)
-	}, [dirty, onDirtyChange])
+		onDirtyChange?.(unsaved)
+	}, [unsaved, onDirtyChange])
 
 	// The workbook's macros: banner, dialogs, the run overlay and the click triggers (only a workbook that has some).
 	const macros = useSheetMacros({
@@ -401,8 +430,9 @@ export function SheetBody({
 		editing: grid.editing !== null,
 		canSave: canEdit && saveRef !== undefined,
 		paused: macros.paused,
-		// Read at the moment it fires too: a run that just started pauses it before the view knows.
-		onAutosave: onAutosave === undefined ? undefined : () => (macroRun.paused ? false : onAutosave())
+		// Read at the moment it fires too: a run or an entry that just started holds it before the view knows.
+		onAutosave:
+			onAutosave === undefined ? undefined : () => (macroRun.paused || model.getSnapshot().editing !== null ? false : onAutosave())
 	})
 
 	const clipboard = useSheetClipboard({
@@ -438,13 +468,35 @@ export function SheetBody({
 		}
 	}
 
-	// An open entry is committed first; the session saves after every edit already sent. A protected workbook's
-	// save comes back sealed, and nothing else leaves it.
-	async function save(options?: { readonly auto: boolean }): Promise<SpreadsheetSnapshot> {
+	// An open entry is committed first (an autosave leaves it open and is refused), and a changed note written (an
+	// autosave leaves it in its card); the session saves after every edit already sent. A protected workbook's save comes
+	// back sealed, and nothing else leaves it.
+	async function save(options?: { readonly auto: boolean; readonly leaving?: boolean }): Promise<SpreadsheetSnapshot> {
 		const auto = options?.auto === true
+		const leaving = options?.leaving === true
 
 		refuseForMacros(auto)
+
+		// An autosave queued behind a running save meets an entry begun since; it is asked for again once that ends.
+		if (auto && model.getSnapshot().editing !== null) {
+			// Silent: the message is never shown.
+			throw new SaveRefusedError("previewSpreadsheetEditFailed", { silent: true })
+		}
+
 		await model.commitEditing(null)
+
+		const settled = auto ? undefined : annotations.settle?.()
+		const unsent = settled === undefined ? annotations.unsent === true : await settled
+
+		// A comment still being typed (or a note refused) is not in the bytes: with nothing else unsaved there is nothing
+		// new to upload, and a view about to be replaced would drop the text.
+		if (unsent && (leaving || !model.getSnapshot().state.dirty)) {
+			if (!auto) {
+				annotations.showUnsent?.()
+			}
+
+			throw new SaveRefusedError("previewSheetTextUnsent", { silent: auto })
+		}
 
 		const result = await handle.session.save()
 
@@ -557,7 +609,6 @@ export function SheetBody({
 		}
 	})
 
-	const annotations = useSheetAnnotations({ grid, gridRef, handle, canEdit: cellsWritable, text })
 	const sortFilter = useSheetSortFilter({ grid, gridRef, handle, canEdit: cellsWritable, text, run })
 	const dataTools = useSheetDataTools({ grid, kind, canEdit: cellsWritable, text })
 	const whatIf = useSheetWhatIf({ grid, kind, canEdit: cellsWritable, text })
@@ -1021,6 +1072,11 @@ export function SheetBody({
 					return
 				}
 
+				// A dialog or menu of the view keeps its own.
+				if (!pressedIn(event.currentTarget, event.target)) {
+					return
+				}
+
 				const target = paneAfter(event.currentTarget, event.target as Element, !event.shiftKey)
 
 				if (target !== null) {
@@ -1080,29 +1136,7 @@ export function SheetBody({
 							}
 						})}
 				>
-					{grid.failed !== null ? (
-						<span
-							role="alert"
-							className="max-w-1/2 shrink truncate text-xs text-destructive"
-						>
-							{t("previewSheetFailed")}
-						</span>
-					) : grid.editing?.invalid === true ? (
-						<span
-							role="alert"
-							className="max-w-1/2 shrink truncate text-xs text-destructive"
-						>
-							{t("previewSpreadsheetFormulaInvalid")}
-						</span>
-					) : noteKey === null ? null : (
-						<span
-							role="status"
-							title={t(noteKey)}
-							className="max-w-1/2 shrink truncate text-xs text-muted-foreground"
-						>
-							{t(noteKey)}
-						</span>
-					)}
+					{alertKey !== null || noteKey === null ? null : <SheetReadOnlyNote noteKey={noteKey} />}
 					{editAnyway !== undefined && editable && !unnamed && !renamed && !neverEditable ? (
 						<Button
 							variant="outline"
@@ -1140,6 +1174,23 @@ export function SheetBody({
 					)}
 					{pdf.prompt}
 				</SheetFormulaBar>
+				{/* In full, on lines of its own, and never a control: focus moved out of an open entry would commit it. An
+				    entry's takes no room, as the grid would else move under a press that begins or ends it: it lies over the
+				    grid's top, or with the bar off, when only the cell shows the entry, over the ribbon's lower edge. */}
+				{alertKey === null ? null : (
+					<div className="relative shrink-0">
+						<div
+							role="alert"
+							className={cn(
+								"border-b border-border bg-background px-2 py-0.5 text-xs text-destructive",
+								grid.failed === null && "pointer-events-none absolute inset-x-0 z-20",
+								grid.failed === null && (formulaBarShown ? "top-0" : "bottom-0")
+							)}
+						>
+							{t(alertKey)}
+						</div>
+					</div>
+				)}
 			</div>
 			{/* The chart editor's side panel takes a column at the right; on a narrow screen it covers the grid's lower part. */}
 			{/* The cells' area: a macro run's overlay covers it, and the rest of the view is made inert for the run. */}

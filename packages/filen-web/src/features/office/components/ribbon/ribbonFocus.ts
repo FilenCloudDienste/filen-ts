@@ -26,9 +26,20 @@ export interface PaneKeyEvent {
 	preventDefault(): void
 }
 
-// F6 and Shift+F6 in a viewer (`root`) move between its command bar and its content, as Office's panes.
+// Whether a key React hands to `root` was pressed in it: one pressed in a dialog, menu or popup portalled out of it
+// bubbles there through React too, and its F6 is not the root's.
+export function pressedIn(root: Element, target: EventTarget | null): boolean {
+	return target instanceof Node && root.contains(target)
+}
+
+// F6 and Shift+F6 in a viewer (`root`) move between its command bar and its content, as Office's panes. One of the
+// page's events (useEditorLayerKeys) was pressed outside the root, and is known to be the viewer's.
 export function onCommandBarF6(event: PaneKeyEvent, root: Element, focusContent: () => void): void {
 	if (event.key !== "F6" || event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) {
+		return
+	}
+
+	if (event.nativeEvent !== undefined && !pressedIn(root, event.target)) {
 		return
 	}
 

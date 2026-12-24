@@ -809,6 +809,22 @@ describe("DocxEditView", () => {
 		})
 	})
 
+	it("keeps F6 in a dialog over the editor, whose keys bubble to it through React", async () => {
+		await openEditor()
+		fireEvent.click(screen.getByRole("tab", { name: "Insert" }))
+		fireEvent.click(await screen.findByRole("button", { name: /^Link/u }))
+
+		const field = within(await screen.findByRole("dialog")).getAllByRole("textbox")[0]
+
+		if (field === undefined) throw new Error("no field in the dialog")
+
+		act(() => {
+			field.focus()
+		})
+		expect(fireEvent.keyDown(field, { key: "F6" })).toBe(true)
+		expect(document.activeElement).toBe(field)
+	})
+
 	it("shows the Table tab while the caret is in a table, and the context menu offers its rows and columns", async () => {
 		const { editor } = await openEditor()
 

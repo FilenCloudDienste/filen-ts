@@ -115,7 +115,7 @@ import { DocxContextCommands } from "@/features/preview/components/docxContextMe
 import { DocxEditToolbar, type DocxRibbonClipboard } from "@/features/preview/components/docxEditToolbar"
 import { DocxFileMenu, type DocxTemplateControl } from "@/features/preview/components/docxFileMenu"
 import { coarsePointer } from "@/features/office/components/ribbon/phoneMedia"
-import { onRibbonEscape, ribbonLanding } from "@/features/office/components/ribbon/ribbonFocus"
+import { onRibbonEscape, pressedIn, ribbonLanding } from "@/features/office/components/ribbon/ribbonFocus"
 import { useDocxPdfExport } from "@/features/preview/hooks/useDocxPdfExport"
 import { editedFile } from "@/features/preview/lib/docxLiveFile"
 import type { LiveFile } from "@/features/drive/lib/downloadAs"
@@ -1486,12 +1486,8 @@ export function DocxEditView({
 		return true
 	}
 
-	// F6 and Shift+F6 move between the ribbon and the document, as Word's panes; and the host's own Word keys.
+	// F6 and Shift+F6 move between the ribbon and the document, as Word's panes.
 	const onPaneKey = (event: KeyboardEvent, root: Element): void => {
-		if (onHostKey(event, root)) {
-			return
-		}
-
 		if (event.key !== "F6" || event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) {
 			return
 		}
@@ -1513,7 +1509,11 @@ export function DocxEditView({
 
 	// The same keys pressed elsewhere in the editor's layer (focus left on the preview overlay itself after a click, as
 	// Safari and macOS Firefox do).
-	useEditorLayerKeys(rootRef, onPaneKey)
+	useEditorLayerKeys(rootRef, (event, root) => {
+		if (!onHostKey(event, root)) {
+			onPaneKey(event, root)
+		}
+	})
 
 	// An Escape pressed there closes the preview before it reaches the document, so a comment being written takes it
 	// ahead of that.
@@ -2393,7 +2393,9 @@ export function DocxEditView({
 			onKeyDown={event => {
 				if (
 					!onRibbonEscape(event, event.currentTarget, focusEditor, "bubble") &&
-					!onCommentEscape(event.nativeEvent, event.currentTarget)
+					!onCommentEscape(event.nativeEvent, event.currentTarget) &&
+					!onHostKey(event.nativeEvent, event.currentTarget) &&
+					pressedIn(event.currentTarget, event.target)
 				) {
 					onPaneKey(event.nativeEvent, event.currentTarget)
 				}

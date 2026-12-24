@@ -34,7 +34,7 @@ import type { DriveVariant } from "@/features/drive/lib/preferences"
 import { readOnlyOrigin } from "@/features/drive/lib/previewSave.logic"
 import { OfficeRibbon, type RibbonGroup, type RibbonTab } from "@/features/office/components/ribbon/officeRibbon"
 import { usePhoneWidth } from "@/features/office/components/ribbon/phoneMedia"
-import { onRibbonEscape, ribbonLanding } from "@/features/office/components/ribbon/ribbonFocus"
+import { onRibbonEscape, pressedIn, ribbonLanding } from "@/features/office/components/ribbon/ribbonFocus"
 import { keepFocus } from "@/features/office/lib/officeControls"
 import { usePreviewDownloadable } from "@/features/preview/lib/accessMode"
 import { SlideCanvasContextMenu, SlideListContextMenu } from "@/features/presentation/components/contextMenu"
@@ -1070,7 +1070,7 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 
 					if (
 						onRibbonEscape(event, event.currentTarget, focusDocument, "bubble") ||
-						onPaneKey(event, event.currentTarget, focusCanvas) ||
+						(pressedIn(event.currentTarget, event.target) && onPaneKey(event, event.currentTarget, focusCanvas)) ||
 						onFormatKey(event, slideEditor, editor.editable, overrides)
 					)
 						return

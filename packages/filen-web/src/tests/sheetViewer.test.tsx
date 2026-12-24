@@ -3,7 +3,7 @@
 import "@/tests/support/officeKeys"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { createRef } from "react"
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { writeXlsx } from "hucre/xlsx"
 import { inThreadSheetHost } from "@filen/office/dom/sheet"
 import { isSealedOfficeFile } from "@filen/office/dom/encryption"
@@ -16,8 +16,10 @@ import { file, sheetBytes, stubSheetCanvas } from "@/tests/support/sheetViewerHa
 // The spreadsheet viewer over real sessions, on this thread (the in-thread host stands in for the workers):
 // what is typed in the formula bar reaches the session, and the overlay's save hands out what it holds.
 
-const { hosts } = vi.hoisted(() => ({
-	hosts: { current: null as ReturnType<typeof import("@filen/office/dom/sheet").inThreadSheetHost> | null }
+const { hosts, autosave } = vi.hoisted(() => ({
+	hosts: { current: null as ReturnType<typeof import("@filen/office/dom/sheet").inThreadSheetHost> | null },
+	// What the view last gave its idle autosave.
+	autosave: { input: null as import("@/features/spreadsheet/save/useSheetAutosave").SheetAutosaveInput | null }
 }))
 
 vi.mock("@/providers/themeProvider", async importOriginal =>
@@ -37,6 +39,19 @@ vi.mock("@/features/spreadsheet/lib/sheetHosts", async importOriginal => ({
 	}
 }))
 
+vi.mock("@/features/spreadsheet/save/useSheetAutosave", async importOriginal => {
+	const actual = await importOriginal<typeof import("@/features/spreadsheet/save/useSheetAutosave")>()
+
+	return {
+		...actual,
+		useSheetAutosave: (input: Parameters<typeof actual.useSheetAutosave>[0]) => {
+			autosave.input = input
+			actual.useSheetAutosave(input)
+		}
+	}
+})
+
+const { setFormulaBarShown } = await import("@/features/spreadsheet/components/formulaBarShown")
 const { SheetViewer } = await import("@/features/spreadsheet/sheetViewer")
 
 beforeEach(() => {
@@ -210,4 +225,196 @@ describe("the spreadsheet viewer", () => {
 		expect(screen.queryByRole("textbox", { name: preview.previewSpreadsheetCellContents })).toBeNull()
 		expect(saveRef.current).toBeNull()
 	})
+
+	it("offers the whole read-only note from its shortened label, with the formula bar shown or off", async () => {
+		sheetBytes.current = Uint8Array.from(new TextEncoder().encode("a,b\r\n1,2\r\n"))
+
+		render(
+			<SheetViewer
+				item={file("data.bin")}
+				documentKey="k4"
+				alt="data.bin"
+				editable
+				saveRef={{ current: null }}
+			/>
+		)
+
+		const text = preview.previewSpreadsheetReadOnlyUnnamed
+
+		try {
+			for (const shown of [true, false]) {
+				act(() => {
+					setFormulaBarShown(shown)
+				})
+
+				const label = await screen.findByRole("button", { name: text })
+
+				expect(label.closest('[role="status"]')).not.toBeNull()
+				// As tall as the strip's other controls, for a finger.
+				expect(label.className.split(" ")).toContain("h-7")
+				fireEvent.click(label)
+				expect((await screen.findByRole("dialog")).textContent).toBe(text)
+				fireEvent.click(label)
+				await waitFor(() => {
+					expect(screen.queryByRole("dialog")).toBeNull()
+				})
+			}
+		} finally {
+			act(() => {
+				setFormulaBarShown(true)
+			})
+		}
+	})
+
+	it("says a formula cannot be read on a line of its own, which takes no focus from the entry", async () => {
+		sheetBytes.current = await budget()
+		render(
+			<SheetViewer
+				item={file("b.xlsx")}
+				documentKey="k5"
+				alt="b.xlsx"
+				editable
+				saveRef={{ current: null }}
+			/>
+		)
+		await screen.findByRole("textbox", { name: preview.previewSpreadsheetCellContents })
+		await enter("C2", "=SUM(A1")
+
+		const alert = await screen.findByText(preview.previewSpreadsheetFormulaInvalid)
+
+		expect(alert.getAttribute("role")).toBe("alert")
+		expect(alert.className).not.toContain("truncate")
+		// After the bar's strip, not in it.
+		expect(alert.closest('[data-sheet-pane="formula"]')).not.toBeNull()
+		expect(document.querySelector("[data-sheet-name-box]")?.parentElement?.contains(alert)).toBe(false)
+		expect(alert.closest("button, [tabindex]")).toBeNull()
+		expect(alert.querySelector("button, [tabindex]")).toBeNull()
+		expect(alert.className).toContain("top-0")
+
+		// With the bar off only the cell shows the entry: the line keeps off the cells.
+		try {
+			act(() => {
+				setFormulaBarShown(false)
+			})
+
+			const line = await screen.findByText(preview.previewSpreadsheetFormulaInvalid)
+
+			expect(line.className).toContain("bottom-0")
+			expect(line.className).not.toContain("top-0")
+		} finally {
+			act(() => {
+				setFormulaBarShown(true)
+			})
+		}
+	}, 30_000)
+
+	it("keeps F6 in the File menu on a page of its own, with no dialog around the viewer", async () => {
+		sheetBytes.current = await budget()
+		render(
+			<SheetViewer
+				item={file("b.xlsx")}
+				documentKey="k8"
+				alt="b.xlsx"
+				editable
+				saveRef={{ current: null }}
+			/>
+		)
+		await screen.findByRole("grid", {}, { timeout: 5000 })
+		fireEvent.click(await screen.findByRole("button", { name: "File" }))
+
+		const item = (await screen.findAllByRole("menuitem"))[0]
+
+		if (item === undefined) throw new Error("no menu item")
+
+		act(() => {
+			item.focus()
+		})
+
+		for (const shiftKey of [false, true]) {
+			expect(fireEvent.keyDown(item, { key: "F6", shiftKey })).toBe(true)
+			expect(document.activeElement).toBe(item)
+		}
+	}, 30_000)
+
+	it("keeps an open entry from a save nobody asked for, and commits it for one the user asked for", async () => {
+		sheetBytes.current = await budget()
+
+		const saveRef = { current: null as ((options?: { readonly auto: boolean }) => Promise<SpreadsheetSnapshot>) | null }
+		const onAutosave = vi.fn(() => true)
+
+		render(
+			<SheetViewer
+				item={file("b.xlsx")}
+				documentKey="k6"
+				alt="b.xlsx"
+				editable
+				saveRef={saveRef}
+				onAutosave={onAutosave}
+			/>
+		)
+		await screen.findByRole("textbox", { name: preview.previewSpreadsheetCellContents })
+		await enter("B2", "500")
+		await waitFor(() => {
+			expect(saveRef.current).not.toBeNull()
+		})
+		expect(autosave.input?.onAutosave?.()).toBe(true)
+
+		const bar = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: preview.previewSpreadsheetCellContents })
+
+		await act(async () => {
+			bar.focus()
+			await Promise.resolve()
+		})
+		fireEvent.change(bar, { target: { value: "12" } })
+		onAutosave.mockClear()
+
+		await expect(act(() => saveRef.current?.({ auto: true }) ?? Promise.resolve(null))).rejects.toMatchObject({
+			name: "SaveRefusedError",
+			silent: true
+		})
+		expect(bar.value).toBe("12")
+		expect(document.activeElement).toBe(bar)
+		// A timer that fires as the entry opens saves nothing and is asked for again.
+		expect(autosave.input?.onAutosave?.()).toBe(false)
+		expect(onAutosave).not.toHaveBeenCalled()
+
+		const snapshot = await act(() => saveRef.current?.() ?? Promise.reject(new Error("no save")))
+
+		expect(await cellOf(snapshot.bytes, "xlsx", 2, 1)).toMatchObject({ text: "12" })
+	}, 30_000)
+
+	it("keeps F6 in a dialog of the view, whose keys bubble to it through React", async () => {
+		sheetBytes.current = await budget()
+		render(
+			<SheetViewer
+				item={file("b.xlsx")}
+				documentKey="k7"
+				alt="b.xlsx"
+				editable
+				saveRef={{ current: null }}
+			/>
+		)
+
+		const grid = await screen.findByRole("grid", {}, { timeout: 5000 })
+
+		await enter("B2", "500")
+		act(() => {
+			grid.focus()
+		})
+		fireEvent.keyDown(grid, { key: "-", code: "Minus", ctrlKey: true })
+
+		const dialog = await screen.findByRole("dialog", { name: preview.previewSheetDeleteDialogTitle })
+		const option = within(dialog).getAllByRole("radio")[0]
+
+		if (option === undefined) throw new Error("no option")
+
+		act(() => {
+			option.focus()
+		})
+
+		for (const shiftKey of [false, true]) {
+			expect(fireEvent.keyDown(option, { key: "F6", shiftKey })).toBe(true)
+			expect(dialog.contains(document.activeElement)).toBe(true)
+		}
+	}, 30_000)
 })

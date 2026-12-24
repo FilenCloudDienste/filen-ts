@@ -3,6 +3,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { useRef } from "react"
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { dialogLayerOf, keyForEditor, KEY_LAYER_PROPS } from "@/lib/keymap/dialogGuard"
 import { useEditorLayerKeys } from "@/lib/keymap/editorLayerKeys"
 
@@ -41,6 +43,47 @@ function Overlay({ onKey }: { onKey: (key: string) => void }) {
 				<button type="button">Inner</button>
 			</div>
 		</div>
+	)
+}
+
+// An editor on the page itself (a public file link), with no dialog around it: its menus and lists portal beside it.
+function PageEditor({ onKey, open }: { onKey: (key: string) => void; open: "menu" | "list" }) {
+	const root = useRef<HTMLDivElement | null>(null)
+
+	useEditorLayerKeys(root, event => {
+		onKey(event.key)
+	})
+
+	return (
+		<>
+			<button type="button">Beside</button>
+			<div ref={root}>
+				{open === "menu" ? (
+					<DropdownMenu
+						defaultOpen
+						modal={false}
+					>
+						<DropdownMenuTrigger>File</DropdownMenuTrigger>
+						<DropdownMenuContent>
+							<DropdownMenuItem>Print</DropdownMenuItem>
+						</DropdownMenuContent>
+					</DropdownMenu>
+				) : (
+					<Select
+						defaultOpen
+						modal={false}
+						defaultValue="100"
+					>
+						<SelectTrigger aria-label="Zoom">
+							<SelectValue />
+						</SelectTrigger>
+						<SelectContent>
+							<SelectItem value="100">100%</SelectItem>
+						</SelectContent>
+					</Select>
+				)}
+			</div>
+		</>
 	)
 }
 
@@ -118,5 +161,25 @@ describe("keys for an editor in its layer", () => {
 
 		expect(keyForEditor(editor, screen.getByRole("button", { name: "New conversation" }))).toBe(false)
 		expect(keyForEditor(editor, screen.getByRole("button", { name: "Elsewhere" }))).toBe(true)
+	})
+
+	it.each([
+		["menu", "menuitem"],
+		["list", "option"]
+	] as const)("never belong to a page editor from its own open %s, which portals out of it", async (open, role) => {
+		const onKey = vi.fn()
+
+		render(
+			<PageEditor
+				onKey={onKey}
+				open={open}
+			/>
+		)
+
+		fireEvent.keyDown(await screen.findByRole(role), { key: "F6" })
+		expect(onKey).not.toHaveBeenCalled()
+
+		fireEvent.keyDown(screen.getByText("Beside"), { key: "F6" })
+		expect(onKey.mock.calls).toEqual([["F6"]])
 	})
 })

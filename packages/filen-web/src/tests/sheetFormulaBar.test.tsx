@@ -506,6 +506,37 @@ describe("keys in the formula bar are the in-cell editor's", () => {
 
 		expect(bar()).toBeTruthy()
 	})
+
+	it("draws a formula's colours where its text is after the bar was scrolled, hidden and shown again", async () => {
+		await openViewer()
+		await goTo("B2")
+
+		const scrolled = bar()
+
+		// jsdom lays nothing out: the scroll a long entry leaves behind.
+		scrolled.scrollLeft = 200
+		fireEvent.scroll(scrolled)
+		act(() => {
+			setFormulaBarShown(false)
+		})
+		act(() => {
+			setFormulaBarShown(true)
+		})
+
+		const field = await typeInBar("=A2+A3")
+
+		expect(field).not.toBe(scrolled)
+		expect(field.scrollLeft).toBe(0)
+		await waitFor(() => {
+			expect(field.className).toContain("text-transparent")
+		})
+
+		const colours = field.parentElement?.querySelector<HTMLElement>('[aria-hidden="true"] > div')
+
+		expect(colours?.textContent).toBe("=A2+A3")
+		expect(colours?.style.transform).not.toContain("200")
+	})
+
 	it("shows the name box alone for Go To (F5) while the bar is off, and goes there", async () => {
 		const grid = await openViewer()
 

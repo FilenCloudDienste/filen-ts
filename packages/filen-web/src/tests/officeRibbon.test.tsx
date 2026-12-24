@@ -2,6 +2,7 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { useEffect, useRef, useState } from "react"
+import { createPortal } from "react-dom"
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { BoldIcon, ClipboardIcon, PilcrowIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
@@ -758,5 +759,32 @@ describe("OfficeCommandBar", () => {
 		bar(false)
 		fireEvent.keyDown(document.getElementById("content") ?? document.body, { key: "F6" })
 		expect(document.activeElement).toBe(screen.getByRole("button", { name: "Next" }))
+	})
+
+	it("leaves F6 to a dialog portalled out of the viewer, whose keys bubble through React, and takes the page's from its layer", () => {
+		const view = render(
+			<div
+				data-testid="viewer"
+				onKeyDown={event => {
+					onCommandBarF6(event, event.currentTarget, () => undefined)
+				}}
+			>
+				<OfficeCommandBar
+					label="Commands"
+					file={<button data-ribbon-file>File</button>}
+					groups={[]}
+				/>
+				{createPortal(<input aria-label="In the dialog" />, document.body)}
+			</div>
+		)
+		const field = screen.getByRole("textbox", { name: "In the dialog" })
+
+		field.focus()
+		expect(fireEvent.keyDown(field, { key: "F6" })).toBe(true)
+		expect(document.activeElement).toBe(field)
+
+		// A native event is one useEditorLayerKeys handed over, pressed outside the viewer by definition.
+		onCommandBarF6(new KeyboardEvent("keydown", { key: "F6" }), view.getByTestId("viewer"), () => undefined)
+		expect(document.activeElement?.textContent).toBe("File")
 	})
 })
