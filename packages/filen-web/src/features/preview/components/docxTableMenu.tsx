@@ -292,18 +292,26 @@ function ShadingButton(props: DocxTableTabProps) {
 		return null
 	}
 
+	const { shading } = table
+	const rgb =
+		shading === null || shading === "mixed"
+			? undefined
+			: shading.startsWith("theme:")
+				? props.theme.flat().find(swatch => swatch.key === shading)?.rgb
+				: shading
+
 	return (
 		<DocxColorButton
 			label={t(label)}
 			icon={<PaintBucketIcon />}
-			rgb={table.shading === null || table.shading === "mixed" || table.shading.startsWith("theme:") ? undefined : table.shading}
+			rgb={rgb}
 			disabled={off(props, "table.cell.shading")}
 		>
 			{close => (
 				<DocxColorGrid
 					theme={props.theme}
 					standard={STANDARD_SWATCHES}
-					chosen={table.shading === "mixed" ? undefined : (table.shading ?? "none")}
+					chosen={shading === "mixed" ? undefined : (shading ?? "none")}
 					none={{ label: t("previewOfficeColorNone"), key: "none" }}
 					onPick={swatch => {
 						const color = swatch?.color
@@ -721,6 +729,25 @@ export function DocxTableSplitDialog({ editor, readOnly, inputRequest, onInputDo
 	)
 }
 
+// A set of margin fields under its heading, which names it: both sets' fields have the same labels.
+function MarginGroup({ id, heading, children }: { id: string; heading: string; children: ReactNode }) {
+	return (
+		<div
+			role="group"
+			aria-labelledby={id}
+			className="col-span-2 grid grid-cols-2 gap-4"
+		>
+			<p
+				id={id}
+				className="col-span-2 text-sm leading-snug font-medium"
+			>
+				{heading}
+			</p>
+			{children}
+		</div>
+	)
+}
+
 export interface DocxTablePropertiesDialogProps extends DocxInputChannelProps {
 	table: DocxTableContext | null
 	execute: (command: DocxEditorCommand) => void
@@ -806,48 +833,56 @@ export function DocxTablePropertiesDialog({ table, execute, inputRequest, onInpu
 						/>
 						<FieldLabel htmlFor="docx-table-row-break">{t("previewDocxTableRowBreak")}</FieldLabel>
 					</Field>
-					<FieldLabel className="col-span-2">{t("previewDocxTableCellMargins")}</FieldLabel>
-					{TABLE_MARGIN_SIDES.map(side => (
-						<Field key={side}>
-							<FieldLabel htmlFor={`docx-table-margin-${side}`}>{t(MARGIN_LABELS[side], { unit })}</FieldLabel>
-							<Input
-								id={`docx-table-margin-${side}`}
-								inputMode="decimal"
-								value={draft[side]}
-								onChange={event => {
-									set({ [side]: event.target.value })
-								}}
-							/>
-						</Field>
-					))}
-					<FieldLabel className="col-span-2">{t("previewDocxTableCellOwnMargins")}</FieldLabel>
-					<Field
-						orientation="horizontal"
-						className="col-span-2"
+					<MarginGroup
+						id="docx-table-margins"
+						heading={t("previewDocxTableCellMargins")}
 					>
-						<Switch
-							id="docx-table-cell-same"
-							checked={draft.cellSame}
-							onCheckedChange={cellSame => {
-								set({ cellSame })
-							}}
-						/>
-						<FieldLabel htmlFor="docx-table-cell-same">{t("previewDocxTableCellMarginsSame")}</FieldLabel>
-					</Field>
-					{TABLE_MARGIN_SIDES.map(side => (
-						<Field key={`cell-${side}`}>
-							<FieldLabel htmlFor={`docx-table-cell-margin-${side}`}>{t(MARGIN_LABELS[side], { unit })}</FieldLabel>
-							<Input
-								id={`docx-table-cell-margin-${side}`}
-								inputMode="decimal"
-								disabled={draft.cellSame}
-								value={draft.cell[side]}
-								onChange={event => {
-									set({ cell: { ...draft.cell, [side]: event.target.value } })
+						{TABLE_MARGIN_SIDES.map(side => (
+							<Field key={side}>
+								<FieldLabel htmlFor={`docx-table-margin-${side}`}>{t(MARGIN_LABELS[side], { unit })}</FieldLabel>
+								<Input
+									id={`docx-table-margin-${side}`}
+									inputMode="decimal"
+									value={draft[side]}
+									onChange={event => {
+										set({ [side]: event.target.value })
+									}}
+								/>
+							</Field>
+						))}
+					</MarginGroup>
+					<MarginGroup
+						id="docx-table-cell-margins"
+						heading={t("previewDocxTableCellOwnMargins")}
+					>
+						<Field
+							orientation="horizontal"
+							className="col-span-2"
+						>
+							<Switch
+								id="docx-table-cell-same"
+								checked={draft.cellSame}
+								onCheckedChange={cellSame => {
+									set({ cellSame })
 								}}
 							/>
+							<FieldLabel htmlFor="docx-table-cell-same">{t("previewDocxTableCellMarginsSame")}</FieldLabel>
 						</Field>
-					))}
+						{TABLE_MARGIN_SIDES.map(side => (
+							<Field key={`cell-${side}`}>
+								<FieldLabel htmlFor={`docx-table-cell-margin-${side}`}>{t(MARGIN_LABELS[side], { unit })}</FieldLabel>
+								<Input
+									id={`docx-table-cell-margin-${side}`}
+									inputMode="decimal"
+									disabled={draft.cellSame}
+									value={draft.cell[side]}
+									onChange={event => {
+										set({ cell: { ...draft.cell, [side]: event.target.value } })
+									}}
+								/>
+							</Field>
+						))}
+					</MarginGroup>
 					{commands === null ? <FieldError className="col-span-2">{t("previewDocxTablePropertiesInvalid")}</FieldError> : null}
 				</FieldGroup>
 			)}

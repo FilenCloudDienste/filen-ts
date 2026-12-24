@@ -6,6 +6,7 @@ import { tableBorderOf, type DocxTableBorder, type PagedEditor } from "@filen/of
 import type { DocxObjectPress } from "@filen/office/react/docx/editor"
 import { borderDragOffset, borderDragWidth } from "@/features/preview/components/docxEditor.logic"
 import { useLatestRef } from "@/lib/useLatestRef"
+import { exceedsDragThreshold } from "@/lib/windowDrag"
 
 // Dragging a table's column border on the pages (a press on a "tableBorder" hit): a guide follows the pointer
 // over the pages, and the release sets the column's width (table.column.width, which takes the width from the
@@ -59,6 +60,17 @@ export function DocxTableBorderDrag({ editor, press, onPressDone, container, zoo
 
 		const start = dragPress
 		const line = dragBorder
+		const current = line.widths[line.column] ?? 0
+		let moved = false
+		// The column's width for the pointer there: its own until the press becomes a drag, as the least width would
+		// already change a narrower column (or the one after it) for a press alone.
+		const widthAt = (clientX: number): number => {
+			const deltaX = clientX - start.clientX
+
+			moved = moved || exceedsDragThreshold(deltaX, 0)
+
+			return moved ? borderDragWidth(line, deltaX, zoom) : current
+		}
 		// Where the guide for a column `twips` wide shows, from the container's box as it is now.
 		const leftFor = (twips: number): number | null =>
 			container === null ? null : start.clientX - container.getBoundingClientRect().left + borderDragOffset(line, twips, zoom)
@@ -70,9 +82,9 @@ export function DocxTableBorderDrag({ editor, press, onPressDone, container, zoo
 			setGuide(previous => ({ press: start, left: previous?.press === start ? previous.left : null, ended: true }))
 
 			if (event !== null) {
-				const width = borderDragWidth(line, event.clientX - start.clientX, zoom)
+				const width = widthAt(event.clientX)
 
-				if (width !== (line.widths[line.column] ?? 0)) {
+				if (width !== current) {
 					const hit = editor.hitTest(start.page, start.x, start.y)
 
 					if (hit !== undefined) {
@@ -87,7 +99,7 @@ export function DocxTableBorderDrag({ editor, press, onPressDone, container, zoo
 		}
 		const move = (event: PointerEvent): void => {
 			if (event.pointerId === start.pointerId) {
-				setGuide({ press: start, left: leftFor(borderDragWidth(line, event.clientX - start.clientX, zoom)), ended: false })
+				setGuide({ press: start, left: leftFor(widthAt(event.clientX)), ended: false })
 			}
 		}
 		const up = (event: PointerEvent): void => {
@@ -109,7 +121,7 @@ export function DocxTableBorderDrag({ editor, press, onPressDone, container, zoo
 		}
 
 		// At the border itself until the pointer moves; a guide this press already has stays where it is.
-		const initial = leftFor(line.widths[line.column] ?? 0)
+		const initial = leftFor(current)
 
 		setGuide(previous => (previous?.press === start ? previous : { press: start, left: initial, ended: false }))
 		window.addEventListener("pointermove", move)

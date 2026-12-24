@@ -381,4 +381,71 @@ describe("dragging on the ruler", () => {
 
 		expect(execute).toHaveBeenCalledWith({ type: "page.setup", margins: { left: 2160 } }, undefined)
 	})
+
+	// Between the grid's steps: Word's centred header stop, and a margin of 1" on a grid of centimetres.
+	it.each([
+		["a margin", "de-DE", "Left margin", 96, 0],
+		["a stop", "en-US", /tab stop$/, 96 + 4513 / 15, 0],
+		["a marker beside its centre", "en-US", "Left indent", 96, 4],
+		["a marker with a slight movement", "en-US", "Left indent", 96, -4]
+	] as const)("changes nothing for %s pressed and not dragged", async (_, language, name, at, beside) => {
+		Object.defineProperty(navigator, "language", { value: language, configurable: true })
+
+		const execute = renderRulers([{ position: 4513, alignment: "center", leader: "none" }])
+
+		await shown()
+
+		const marker = screen.getByRole("slider", { name })
+		const left = marker.style.left
+		const clientX = PAGE_LEFT + at + beside
+
+		fireEvent.pointerDown(marker, { button: 0, pointerId: 5, clientX, clientY: 12 })
+		fireEvent.pointerMove(marker, { pointerId: 5, clientX: clientX + 1, clientY: 13 })
+
+		expect(screen.getByRole("slider", { name }).style.left).toBe(left)
+
+		fireEvent.pointerUp(marker, { pointerId: 5, clientX: clientX + 1, clientY: 13, altKey: beside < 0 })
+
+		expect(execute).not.toHaveBeenCalled()
+	})
+
+	it("moves a marker by the drag, wherever on it the press was", async () => {
+		const execute = renderRulers([])
+
+		await shown()
+
+		const marker = screen.getByRole("slider", { name: "Left indent" })
+
+		fireEvent.pointerDown(marker, { button: 0, pointerId: 6, clientX: PAGE_LEFT + 100, clientY: 12 })
+		fireEvent.pointerMove(marker, { pointerId: 6, clientX: PAGE_LEFT + 124, clientY: 12 })
+
+		expect(screen.getByRole("slider", { name: "Left indent" }).style.left).toBe("120px")
+		expect(document.querySelector<HTMLElement>(".border-dashed")?.style.left).toBe(`${String(PAGE_LEFT + 120)}px`)
+
+		fireEvent.pointerUp(marker, { pointerId: 6, clientX: PAGE_LEFT + 124, clientY: 12 })
+
+		expect(execute).toHaveBeenCalledWith({ type: "paragraph.indent", start: 360 }, undefined)
+	})
+
+	it("keeps a drag back to where it began a drag", async () => {
+		const execute = renderRulers([{ position: 4513, alignment: "center", leader: "none" }])
+
+		await shown()
+
+		const [stop] = tabSliders()
+
+		if (stop === undefined) throw new Error("no stop")
+
+		const clientX = PAGE_LEFT + 96 + 4513 / 15
+
+		fireEvent.pointerDown(stop, { button: 0, pointerId: 7, clientX, clientY: 12 })
+		fireEvent.pointerMove(stop, { pointerId: 7, clientX: clientX + 40, clientY: 12 })
+		fireEvent.pointerMove(stop, { pointerId: 7, clientX, clientY: 12 })
+		fireEvent.pointerUp(stop, { pointerId: 7, clientX, clientY: 12 })
+
+		expect(execute).toHaveBeenCalledWith(
+			{ type: "paragraph.tabs", clear: [4513], set: [{ position: 4500, alignment: "center", leader: "none" }] },
+			undefined
+		)
+	})
 })

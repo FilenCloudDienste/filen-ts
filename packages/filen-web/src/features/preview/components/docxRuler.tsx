@@ -25,6 +25,7 @@ import {
 	type RulerTick
 } from "@/features/preview/components/docxRuler.logic"
 import type { PreviewKey } from "@/lib/i18n"
+import { exceedsDragThreshold } from "@/lib/windowDrag"
 
 // Word's horizontal and vertical rulers over the caret's page: the margins (grey) and the section's columns, the
 // caret's paragraph's indent markers and tab stops. Dragging a marker sets the paragraphs' indents, a tab stop
@@ -44,6 +45,12 @@ type DragTarget =
 interface Drag {
 	readonly target: DragTarget
 	readonly pointerId: number
+	// Where the press was (client px), and how far along the ruler the marker was from it (client px).
+	readonly startX: number
+	readonly startY: number
+	readonly grab: number
+	// The press became a drag: a marker only pressed stays. A press on the ruler sets a stop without one.
+	readonly moved: boolean
 	// Where the dragged thing is (px of the page, along the ruler), and whether it is off the ruler (a stop goes).
 	readonly at: number
 	readonly off: boolean
@@ -213,8 +220,8 @@ export function DocxRulers({ editor, handleRef, shown, values, enabled, zoom, ex
 
 	const vertical = (target: DragTarget): boolean => target.kind === "margin" && (target.side === "top" || target.side === "bottom")
 
-	// Page px along the ruler and how far off it (screen px) a pointer is.
-	const pointerAt = (target: DragTarget, clientX: number, clientY: number): { at: number; off: number } | undefined => {
+	// Page px along the ruler and how far off it (screen px) a pointer is, and where the page starts along it (client px).
+	const pointerAt = (target: DragTarget, clientX: number, clientY: number): { at: number; off: number; start: number } | undefined => {
 		const rect = shownRuler === undefined ? undefined : handleRef.current?.pageClientRect(shownRuler.page)
 		const bar = (vertical(target) ? vBarRef.current : hBarRef.current)?.getBoundingClientRect()
 
@@ -225,11 +232,13 @@ export function DocxRulers({ editor, handleRef, shown, values, enabled, zoom, ex
 		return vertical(target)
 			? {
 					at: Math.max(0, Math.min(rect.height / zoom, (clientY - rect.top) / zoom)),
-					off: Math.max(bar.left - clientX, clientX - bar.right, 0)
+					off: Math.max(bar.left - clientX, clientX - bar.right, 0),
+					start: rect.top
 				}
 			: {
 					at: Math.max(0, Math.min(rect.width / zoom, (clientX - rect.left) / zoom)),
-					off: Math.max(bar.top - clientY, clientY - bar.bottom, 0)
+					off: Math.max(bar.top - clientY, clientY - bar.bottom, 0),
+					start: rect.left
 				}
 	}
 
@@ -241,7 +250,8 @@ export function DocxRulers({ editor, handleRef, shown, values, enabled, zoom, ex
 			: { at: clientX, from: scroller?.top ?? 0, length: scroller?.height ?? 0 }
 	}
 
-	const startDrag = (event: PointerEvent<HTMLElement>, target: DragTarget): void => {
+	// `marker`: where the pressed marker is (px of the page), none for a press on the ruler itself.
+	const startDrag = (event: PointerEvent<HTMLElement>, target: DragTarget, marker?: number): void => {
 		if (event.button !== 0 || drag !== null) {
 			return
 		}
@@ -256,7 +266,44 @@ export function DocxRulers({ editor, handleRef, shown, values, enabled, zoom, ex
 		event.preventDefault()
 		event.stopPropagation()
 		event.currentTarget.setPointerCapture(event.pointerId)
-		setDrag({ target, pointerId: event.pointerId, at: found.at, off: false, guide: guideFor(target, event.clientX, event.clientY) })
+
+		const { clientX, clientY } = event
+		const isVertical = vertical(target)
+		const grab = marker === undefined ? 0 : found.start + marker * zoom - (isVertical ? clientY : clientX)
+
+		setDrag({
+			target,
+			pointerId: event.pointerId,
+			startX: clientX,
+			startY: clientY,
+			grab,
+			moved: marker === undefined,
+			at: marker ?? found.at,
+			off: false,
+			guide: guideFor(target, isVertical ? clientX : clientX + grab, isVertical ? clientY + grab : clientY)
+		})
+	}
+
+	// The drag with the pointer where the event has it: the marker keeps its distance from the pointer.
+	const dragged = (from: Drag, event: PointerEvent<HTMLElement>): Drag => {
+		if (!from.moved && !exceedsDragThreshold(event.clientX - from.startX, event.clientY - from.startY)) {
+			return from
+		}
+
+		const isVertical = vertical(from.target)
+		const clientX = isVertical ? event.clientX : event.clientX + from.grab
+		const clientY = isVertical ? event.clientY + from.grab : event.clientY
+		const found = pointerAt(from.target, clientX, clientY)
+
+		return found === undefined
+			? from
+			: {
+					...from,
+					moved: true,
+					at: found.at,
+					off: from.target.kind !== "margin" && from.target.kind !== "indent" && found.off > TAB_REMOVE_DISTANCE,
+					guide: guideFor(from.target, clientX, clientY)
+				}
 	}
 
 	// A marker's events do not reach the scale under it as well.
@@ -266,17 +313,7 @@ export function DocxRulers({ editor, handleRef, shown, values, enabled, zoom, ex
 		}
 
 		event.stopPropagation()
-
-		const found = pointerAt(drag.target, event.clientX, event.clientY)
-
-		if (found !== undefined) {
-			setDrag({
-				...drag,
-				at: found.at,
-				off: drag.target.kind !== "margin" && drag.target.kind !== "indent" && found.off > TAB_REMOVE_DISTANCE,
-				guide: guideFor(drag.target, event.clientX, event.clientY)
-			})
-		}
+		setDrag(dragged(drag, event))
 	}
 
 	const endDrag = (event: PointerEvent<HTMLElement>, apply: boolean): void => {
@@ -287,7 +324,8 @@ export function DocxRulers({ editor, handleRef, shown, values, enabled, zoom, ex
 		event.stopPropagation()
 		setDrag(null)
 
-		const command = apply ? commandFor(drag.target, drag.at, drag.off, event.altKey) : null
+		const ended = apply ? dragged(drag, event) : null
+		const command = ended?.moved === true ? commandFor(ended.target, ended.at, ended.off, event.altKey) : null
 
 		if (command !== null) {
 			execute(command)
@@ -436,7 +474,7 @@ export function DocxRulers({ editor, handleRef, shown, values, enabled, zoom, ex
 				onPointerDown={
 					interactive
 						? event => {
-								startDrag(event, target)
+								startDrag(event, target, at)
 							}
 						: undefined
 				}
