@@ -1,5 +1,8 @@
 import type { XmlDocument } from "../../xml/index"
 import { canonical } from "./digest"
+import { OFF, childNamed, type StyleDirection } from "./wml"
+
+export { childNamed }
 
 // Style sheets compared across translations: style ids by name, and each style as its chain states it.
 
@@ -62,6 +65,54 @@ export function styleChain(styles: XmlDocument, node: number): number[] {
 		chain.push(base)
 		at = base
 	}
+}
+
+// The direction a style sheet gives text; undefined where no style is right-to-left.
+export function styleDirection(styles: XmlDocument | undefined): StyleDirection | undefined {
+	if (styles === undefined) return undefined
+
+	const stated = new Map<string, boolean>()
+	const bases = new Map<string, string>()
+	const root = styles.documentElement()
+	let normal: string | undefined
+
+	for (let style = styles.firstChildElement(root); style >= 0; style = styles.nextSiblingElement(style)) {
+		const id = styles.localName(style) === "style" ? styles.attribute(style, "w:styleId") : undefined
+
+		if (id === undefined) continue
+
+		const rtl = childNamed(styles, childNamed(styles, style, "rPr"), "rtl")
+		const basedOn = childNamed(styles, style, "basedOn")
+
+		if (rtl >= 0) stated.set(id, !OFF.has(styles.attribute(rtl, "w:val") ?? ""))
+		if (basedOn >= 0) bases.set(id, styles.attribute(basedOn, "w:val") ?? "")
+		if (styles.attribute(style, "w:type") === "paragraph" && !OFF.has(styles.attribute(style, "w:default") ?? "0")) normal ??= id
+	}
+
+	if (![...stated.values()].includes(true)) return undefined
+
+	const directions = new Map<string, boolean | undefined>()
+	// Of the style or the nearest it is based on that states one.
+	const directionOf = (id: string): boolean | undefined => {
+		if (directions.has(id)) return directions.get(id)
+
+		const seen = new Set<string>()
+		let at: string | undefined = id
+
+		while (at !== undefined && !stated.has(at) && !seen.has(at)) {
+			seen.add(at)
+			at = bases.get(at)
+		}
+
+		const direction = at === undefined ? undefined : stated.get(at)
+
+		directions.set(id, direction)
+
+		return direction
+	}
+
+	return (character, paragraph) =>
+		(character === undefined ? undefined : directionOf(character)) ?? directionOf(paragraph ?? normal ?? "") ?? false
 }
 
 // Properties the chain gives (`local`: pPr or rPr), canonical: a style's own property replaces its base's,
@@ -129,13 +180,4 @@ export function styleDefinition(styles: XmlDocument, id: string, names: XmlDocum
 		chainProperties(styles, chain, "pPr"),
 		chainProperties(styles, chain, "rPr")
 	])
-}
-
-export function childNamed(document: XmlDocument, node: number, local: string): number {
-	if (node < 0) return -1
-
-	for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child))
-		if (document.localName(child) === local) return child
-
-	return -1
 }

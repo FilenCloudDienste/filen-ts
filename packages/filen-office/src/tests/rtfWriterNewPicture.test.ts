@@ -1,6 +1,7 @@
 import { strFromU8 } from "fflate"
-import { TextSelection } from "prosemirror-state"
+import { NodeSelection, TextSelection } from "prosemirror-state"
 import { describe, expect, it, vi } from "vitest"
+import type { DocxEditorCommand } from "../core/docx/edit/index"
 import * as picture from "../core/rtf/write/picture"
 import { writeRtf } from "../core/rtf/write/writer"
 import { PNG, editRtf, editsOf, latin1, paragraphs } from "./rtfWriteFixtures"
@@ -17,6 +18,17 @@ const DOC = latin1(
 		"\\pard\\plain\\f0\\fs24 First paragraph here\\par\n" +
 		"\\pard\\plain\\f0\\fs24 Second paragraph here\\par\n}"
 )
+
+// A PNG whose header states another size: nothing here decodes its pixels.
+function sized(width: number, height: number): Uint8Array {
+	const bytes = PNG.slice()
+	const view = new DataView(bytes.buffer)
+
+	view.setUint32(16, width)
+	view.setUint32(20, height)
+
+	return bytes
+}
 
 // The bytes in hex as Word writes them: CR LF before each line of 64 bytes.
 function wordHex(bytes: Uint8Array): string {
@@ -70,5 +82,48 @@ describe("RTF writer, a picture the edit inserted", () => {
 		expect(lines.length).toBeGreaterThan(1)
 		expect(lines.slice(0, -1).every(line => line.length === 128)).toBe(true)
 		expect(lines.at(-1)?.length).toBeLessThanOrEqual(128)
+	})
+
+	const A4 = "\\paperw11906\\paperh16838\\margl1440\\margr1440\\margt1440\\margb1440"
+	const inserted = async (paper: string, width: number, height: number, command?: DocxEditorCommand): Promise<Uint8Array> => {
+		const editing = await editRtf(
+			latin1(`{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Arial;}}${paper}\\pard\\plain\\f0\\fs24 First paragraph here\\par\n}`)
+		)
+		const session = editing.session
+		const media = session.context.media.add(sized(width, height))
+
+		if (media === undefined) throw new Error("no media")
+
+		session.dispatch(session.state.tr.setSelection(TextSelection.create(session.state.doc, 1)))
+		expect(await editing.editor.execute({ type: "image.insert", media, altText: "Dots" })).toBe(true)
+
+		if (command !== undefined) {
+			let at = -1
+
+			session.state.doc.descendants((node, pos) => {
+				if (node.type.name === "drawing") at = pos
+			})
+			session.dispatch(session.state.tr.setSelection(NodeSelection.create(session.state.doc, at)))
+			expect(await editing.editor.execute(command)).toBe(true)
+		}
+
+		const { bytes } = await writeRtf(editing.source, await editsOf(editing))
+
+		expect((await editRtf(bytes)).locked).toBe(0)
+
+		return bytes
+	}
+	const goals = (bytes: Uint8Array): number[] =>
+		(/\\pngblip\\picw\d+\\pich\d+\\picwgoal(\d+)\\pichgoal(\d+)/u.exec(strFromU8(bytes, true)) ?? []).slice(1).map(Number)
+
+	it("saves a picture fitted to the page at the nearest whole twip", async () => {
+		expect(goals(await inserted(A4, 4032, 3024))).toEqual([9026, 6770])
+		expect(goals(await inserted(A4, 1920, 1080))).toEqual([9026, 5077])
+		expect(goals(await inserted("", 1333, 777))).toEqual([8640, 5036])
+	})
+
+	it("saves a picture resized to a size between twips, or under one", async () => {
+		expect(goals(await inserted("", 100, 80, { type: "drawing.resize", cx: 1234567, cy: 765432 }))).toEqual([1944, 1205])
+		expect(goals(await inserted("", 100, 80, { type: "drawing.resize", cx: 200, cy: 100 }))).toEqual([1, 1])
 	})
 })

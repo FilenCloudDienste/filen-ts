@@ -3,7 +3,8 @@ import { languageIdentifier } from "../../docx/forms/dates"
 import { BORDER_STYLES, UNDERLINES, textureWord } from "../props"
 import { encodeText } from "./encode"
 import { RtfOut, RtfWriteRefusal, joinChunks, latin1Bytes } from "./out"
-import { OFF, TEXT, preserves } from "./wml"
+import { childNamed, styleChain } from "./styles"
+import { OFF, TEXT, inheritedRtl, paragraphStyle, preserves, type StyleDirection } from "./wml"
 
 // WordprocessingML paragraphs and table rows as RTF (Microsoft RTF Specification 1.9.1), the inverse of what the
 // reader translates: every property spelled out after \pard\plain, every run in a group of its own starting with
@@ -22,6 +23,8 @@ export interface EmitContext {
 	style(id: string, type: "paragraph" | "character" | "table"): number
 	list(numId: number): number
 	author(name: string): number
+	// The direction the styles give text; absent where none is right-to-left.
+	readonly styleDirection?: StyleDirection | undefined
 	// Writes the group of note `id` of the part `kind`.
 	note(kind: NoteKind, id: string, out: RtfOut): void
 	// Writes comment `id` where its reference is: \\atnid, \\atnauthor, \\chatn and its \\annotation group.
@@ -85,7 +88,7 @@ for (const [word, style] of UNDERLINES) if (!UNDERLINE_WORDS.has(style)) UNDERLI
 
 // A border's words after the word naming its side.
 function border(document: XmlDocument, node: number, context: EmitContext, out: RtfOut): void {
-	only(document, node, ["w:val", "w:sz", "w:space", "w:color"])
+	only(document, node, ["w:val", "w:sz", "w:space", "w:color", "w:shadow"])
 
 	const style = document.attribute(node, "w:val") ?? "single"
 
@@ -98,6 +101,11 @@ function border(document: XmlDocument, node: number, context: EmitContext, out: 
 	const word = BORDER_WORDS.get(style)
 
 	if (word === undefined) refuse("border", style)
+
+	const shadow = document.attribute(node, "w:shadow")
+
+	// Before the line style: a reader taking \\brdrsh for a style of its own then keeps the border's.
+	if (shadow !== undefined && !OFF.has(shadow)) out.word("brdrsh")
 
 	out.word(word)
 
@@ -144,8 +152,10 @@ function shading(
 
 	const fill = document.attribute(node, "w:fill")
 	const pattern = document.attribute(node, "w:color")
+	const patterned = texture !== undefined || percent !== 0 || (pattern !== undefined && pattern !== "auto")
 
-	if (fill !== undefined && fill !== "auto") out.word(words.fill, context.color(fill))
+	// No fill at all is stated with the automatic colour: it takes away a fill the style or the table gives.
+	if ((fill !== undefined && fill !== "auto") || !patterned) out.word(words.fill, context.color(fill ?? "auto"))
 	if (pattern !== undefined && pattern !== "auto") out.word(words.pattern, context.color(pattern))
 	if (percent !== 0) out.word(words.percent, percent)
 }
@@ -155,10 +165,6 @@ const THEME_FONT = ["w:asciiTheme", "w:hAnsiTheme", "w:eastAsiaTheme", "w:csthem
 const THEME_FILL = ["w:themeFill", "w:themeFillShade", "w:themeFillTint", ...THEME_COLOR]
 
 const CHAR_TOGGLES = new Map([
-	["b", "b"],
-	["bCs", "ab"],
-	["i", "i"],
-	["iCs", "ai"],
 	["caps", "caps"],
 	["smallCaps", "scaps"],
 	["strike", "strike"],
@@ -170,6 +176,14 @@ const CHAR_TOGGLES = new Map([
 	["noProof", "noproof"],
 	["vanish", "v"],
 	["webHidden", "webhidden"]
+])
+
+// The toggles a run has twice: their word, and whether the property is the complex script's.
+const SCRIPT_TOGGLES = new Map<string, readonly [word: string, complex: boolean]>([
+	["b", ["b", false]],
+	["bCs", ["b", true]],
+	["i", ["i", false]],
+	["iCs", ["i", true]]
 ])
 
 const EMPHASIS_WORDS = new Map([
@@ -230,10 +244,28 @@ const HIGHLIGHT_COLORS = new Map([
 	["lightGray", "C0C0C0"]
 ])
 
-// The words of a w:rPr (after \plain).
+// The words of a w:rPr (after \plain). A run's font, size, bold, italic and language come twice, for its own direction
+// and, as associated properties, for the other one (RTF 1.9.1, "Associated Character Properties"): the associated words
+// follow the other direction's word, then the run's direction word is the last before its plain words, which are the
+// complex script's (w:cs, w:szCs, ...) where the run is right-to-left (w:rtl, its own or its styles').
 export function charWords(document: XmlDocument, rPr: number, context: EmitContext, out: RtfOut): void {
-	for (const child of children(document, rPr)) {
+	const properties = children(document, rPr)
+	const direction = directionOf(document, rPr, context)
+	const complex = direction === true
+
+	if (associatedWords(document, properties, complex, direction !== undefined, context, out)) out.word(complex ? "rtlch" : "ltrch")
+
+	for (const child of properties) {
 		const local = document.localName(child)
+		const script = SCRIPT_TOGGLES.get(local)
+
+		if (script !== undefined) {
+			only(document, child, ["w:val"])
+			if (script[1] === complex) out.word(script[0], on(document, child) ? undefined : 0)
+
+			continue
+		}
+
 		const toggle = CHAR_TOGGLES.get(local)
 
 		if (toggle !== undefined) {
@@ -284,12 +316,11 @@ export function charWords(document: XmlDocument, rPr: number, context: EmitConte
 				const ascii = document.attribute(child, "w:ascii")
 				const hAnsi = document.attribute(child, "w:hAnsi")
 				const eastAsia = document.attribute(child, "w:eastAsia")
-				const cs = document.attribute(child, "w:cs")
+				const font = complex ? document.attribute(child, "w:cs") : ascii
 
-				if (ascii !== undefined) out.word("f", context.font(ascii))
+				if (font !== undefined) out.word("f", context.font(font))
 				if (eastAsia !== undefined) out.word("dbch").word("af", context.font(eastAsia))
 				if (hAnsi !== undefined && hAnsi !== ascii) out.word("hich").word("af", context.font(hAnsi))
-				if (cs !== undefined) out.word("ltrch").word("af", context.font(cs))
 				break
 			}
 			case "color": {
@@ -319,12 +350,12 @@ export function charWords(document: XmlDocument, rPr: number, context: EmitConte
 				break
 			}
 			case "sz":
-				only(document, child, ["w:val"])
-				out.word("fs", int(document, child, "w:val") ?? 24)
-				break
 			case "szCs":
 				only(document, child, ["w:val"])
-				out.word("afs", int(document, child, "w:val") ?? 24)
+				if ((local === "szCs") === complex) out.word("fs", int(document, child, "w:val") ?? 24)
+				break
+			case "rtl":
+				only(document, child, ["w:val"])
 				break
 			case "highlight": {
 				only(document, child, ["w:val"])
@@ -382,13 +413,11 @@ export function charWords(document: XmlDocument, rPr: number, context: EmitConte
 				only(document, child, ["w:val", "w:eastAsia", "w:bidi"])
 
 				// Word writes each language with its \\langnp twin; so does this.
-				const latin = document.attribute(child, "w:val")
+				const own = document.attribute(child, complex ? "w:bidi" : "w:val")
 				const eastAsia = document.attribute(child, "w:eastAsia")
-				const bidi = document.attribute(child, "w:bidi")
 
-				if (latin !== undefined) out.word("lang", languageWord(latin)).word("langnp", languageWord(latin))
+				if (own !== undefined) out.word("lang", languageWord(own)).word("langnp", languageWord(own))
 				if (eastAsia !== undefined) out.word("langfe", languageWord(eastAsia)).word("langfenp", languageWord(eastAsia))
-				if (bidi !== undefined) out.word("alang", languageWord(bidi))
 				break
 			}
 			case "shd":
@@ -414,6 +443,73 @@ export function charWords(document: XmlDocument, rPr: number, context: EmitConte
 				refuse("runProperty", local)
 		}
 	}
+}
+
+// Whether a run's properties are of right-to-left text, undefined where nothing states a direction: a style's also from
+// the styles it is based on, whose words are written before its own; a run's from its styles, which RTF text does not
+// inherit from.
+function directionOf(document: XmlDocument, rPr: number, context: EmitContext): boolean | undefined {
+	const own = childNamed(document, rPr, "rtl")
+
+	if (own >= 0) return on(document, own)
+
+	const parent = document.parent(rPr)
+
+	if (parent < 0 || document.localName(parent) !== "style") return inheritedRtl(document, rPr, context.styleDirection) || undefined
+
+	let inherited: boolean | undefined
+
+	for (const style of styleChain(document, parent)) {
+		const direction = childNamed(document, childNamed(document, style, "rPr"), "rtl")
+
+		if (direction >= 0) inherited = on(document, direction)
+	}
+
+	return inherited
+}
+
+// The associated words of a run's properties under the other direction's word; false when there are none and its
+// direction is not `stated` (one stated takes both words: a single one leaves what was read before it to the reader).
+// `complex`: whether the run's own words are the complex script's.
+function associatedWords(
+	document: XmlDocument,
+	properties: readonly number[],
+	complex: boolean,
+	stated: boolean,
+	context: EmitContext,
+	out: RtfOut
+): boolean {
+	const other = complex ? "ltrch" : "rtlch"
+	let any = stated
+	const word = (name: string, value?: number): void => {
+		if (!any) out.word(other)
+
+		any = true
+		out.word(name, value)
+	}
+
+	if (stated) out.word(other)
+
+	for (const child of properties) {
+		const local = document.localName(child)
+		const script = SCRIPT_TOGGLES.get(local)
+
+		if (script !== undefined) {
+			if (script[1] !== complex) word(`a${script[0]}`, on(document, child) ? undefined : 0)
+		} else if (local === "rFonts") {
+			const font = document.attribute(child, complex ? "w:ascii" : "w:cs")
+
+			if (font !== undefined) word("af", context.font(font))
+		} else if (local === (complex ? "sz" : "szCs")) {
+			word("afs", int(document, child, "w:val") ?? 24)
+		} else if (local === "lang") {
+			const language = document.attribute(child, complex ? "w:val" : "w:bidi")
+
+			if (language !== undefined) word("alang", languageWord(language))
+		}
+	}
+
+	return any
 }
 
 const ALIGNMENT_WORDS = new Map([
@@ -462,13 +558,38 @@ const PARA_BORDERS = new Map([
 	["bar", "brdrbar"]
 ])
 
-// The words of a w:pPr after \pard (its w:rPr and w:sectPr are the caller's).
-export function paraWords(document: XmlDocument, pPr: number, context: EmitContext, out: RtfOut): void {
+// The toggles the w:pPr of a style's chain (the first base first) turn off in the end and RTF has no off word for: a
+// style states them by leaving their word out.
+export function wordlessOff(document: XmlDocument, chain: readonly number[]): ReadonlySet<string> {
+	const off = new Set<string>()
+
+	for (const pPr of chain) {
+		if (pPr < 0) continue
+
+		for (const child of children(document, pPr)) {
+			const local = document.localName(child)
+			const toggle = PARA_TOGGLES.get(local)
+
+			if (toggle === undefined || toggle[1] !== undefined) continue
+
+			if (on(document, child)) off.delete(local)
+			else off.add(local)
+		}
+	}
+
+	return off
+}
+
+// The words of a w:pPr after \pard (its w:rPr and w:sectPr are the caller's). `omitted`, for a style's entry: the toggles
+// its chain turns off in the end (wordlessOff), written nowhere; one a later style turns on again is only written on.
+export function paraWords(document: XmlDocument, pPr: number, context: EmitContext, out: RtfOut, omitted?: ReadonlySet<string>): void {
 	for (const child of children(document, pPr)) {
 		const local = document.localName(child)
 		const toggle = PARA_TOGGLES.get(local)
 
 		if (toggle !== undefined) {
+			if (omitted !== undefined && toggle[1] === undefined && (omitted.has(local) || !on(document, child))) continue
+
 			only(document, child, ["w:val"])
 
 			const word = on(document, child) ? toggle[0] : toggle[1]
@@ -1016,9 +1137,17 @@ function oldProps(
 	out.rtf("}")
 }
 
-// The run properties and revision of an item, as words after \plain.
-function runWords(document: XmlDocument, rPr: number, revision: Revision | undefined, context: EmitContext, out: RtfOut): void {
+// The run properties and revision of an item, as words after \plain. `rtl`: text without properties is right-to-left.
+function runWords(
+	document: XmlDocument,
+	rPr: number,
+	revision: Revision | undefined,
+	rtl: boolean,
+	context: EmitContext,
+	out: RtfOut
+): void {
 	if (rPr >= 0) charWords(document, rPr, context, out)
+	else if (rtl) out.word("ltrch").word("rtlch")
 	if (revision !== undefined) revisionWords(revision, out)
 }
 
@@ -1032,8 +1161,9 @@ function revisionWords(revision: Revision, out: RtfOut): void {
 	}
 }
 
-// The items of a paragraph's content as RTF, fields as \field groups (one paragraph's fields must close in it).
-function writeItems(document: XmlDocument, items: readonly Item[], context: EmitContext, out: RtfOut): void {
+// The items of a paragraph's content as RTF, fields as \field groups (one paragraph's fields must close in it). `rtl`:
+// the paragraph's style is right-to-left.
+function writeItems(document: XmlDocument, items: readonly Item[], rtl: boolean, context: EmitContext, out: RtfOut): void {
 	// Each field's end item, for the properties the reader gives it (those of the group around the field).
 	const ends = new Map<number, number>()
 	const open: number[] = []
@@ -1070,7 +1200,7 @@ function writeItems(document: XmlDocument, items: readonly Item[], context: Emit
 
 				out.rtf("{").word("plain")
 				if (encoded.unicode) out.word("uc", 1)
-				runWords(document, item.rPr, item.revision, context, out)
+				runWords(document, item.rPr, item.revision, rtl, context, out)
 				out.bytes(latin1Bytes(encoded.rtf)).rtf("}")
 				break
 			}
@@ -1081,7 +1211,7 @@ function writeItems(document: XmlDocument, items: readonly Item[], context: Emit
 					break
 				}
 				out.rtf("{").word("plain")
-				runWords(document, item.rPr, item.revision, context, out)
+				runWords(document, item.rPr, item.revision, rtl, context, out)
 				out.word(item.words.slice(1)).rtf("}")
 				break
 			case "field": {
@@ -1089,12 +1219,12 @@ function writeItems(document: XmlDocument, items: readonly Item[], context: Emit
 					const end = items[ends.get(index) ?? -1]
 
 					out.rtf("{").word("plain")
-					if (end !== undefined && end.kind === "field") runWords(document, end.rPr, end.revision, context, out)
+					if (end !== undefined && end.kind === "field") runWords(document, end.rPr, end.revision, rtl, context, out)
 					out.rtf("{").word("field")
 					if (item.lock) out.word("fldlock")
 					if (item.dirty) out.word("flddirty")
 					out.word("plain")
-					runWords(document, item.rPr, item.revision, context, out)
+					runWords(document, item.rPr, item.revision, rtl, context, out)
 					out.rtf("{\\*").word("fldinst")
 					state.push("instr")
 					symbols.push(false)
@@ -1104,7 +1234,7 @@ function writeItems(document: XmlDocument, items: readonly Item[], context: Emit
 
 					symbols[symbols.length - 1] = /^\s*SYMBOL\s/iu.test(instruction)
 					out.rtf("}").word("plain")
-					runWords(document, item.rPr, item.revision, context, out)
+					runWords(document, item.rPr, item.revision, rtl, context, out)
 					out.rtf("{").word("fldrslt")
 					state[state.length - 1] = "result"
 				} else {
@@ -1127,14 +1257,14 @@ function writeItems(document: XmlDocument, items: readonly Item[], context: Emit
 			case "note":
 				if (state.length > 0) refuse("note", "in a field")
 				out.rtf("{").word("plain")
-				runWords(document, item.rPr, item.revision, context, out)
+				runWords(document, item.rPr, item.revision, rtl, context, out)
 				if (!item.custom) out.word("chftn")
 				context.note(item.note, item.id, out)
 				out.rtf("}")
 				break
 			case "noteMark":
 				out.rtf("{").word("plain")
-				runWords(document, item.rPr, item.revision, context, out)
+				runWords(document, item.rPr, item.revision, rtl, context, out)
 				out.word("chftn").rtf("}")
 				break
 			case "commentRange": {
@@ -1151,18 +1281,18 @@ function writeItems(document: XmlDocument, items: readonly Item[], context: Emit
 			case "comment":
 				if (state.length > 0) refuse("comment", "in a field")
 				out.rtf("{").word("plain")
-				runWords(document, item.rPr, item.revision, context, out)
+				runWords(document, item.rPr, item.revision, rtl, context, out)
 				context.comment(item.id, out)
 				out.rtf("}")
 				break
 			case "commentMark":
 				out.rtf("{").word("plain")
-				runWords(document, item.rPr, item.revision, context, out)
+				runWords(document, item.rPr, item.revision, rtl, context, out)
 				out.word("chatn").rtf("}")
 				break
 			case "picture":
 				out.rtf("{").word("plain")
-				runWords(document, item.rPr, item.revision, context, out)
+				runWords(document, item.rPr, item.revision, rtl, context, out)
 				out.bytes(item.bytes).rtf("}")
 				break
 		}
@@ -1212,14 +1342,15 @@ export function writeParagraph(
 	if (place.depth >= 2) out.word("itap", place.depth)
 	if (pPr >= 0) paraWords(document, pPr, context, out)
 
+	const rtl = context.styleDirection?.(undefined, paragraphStyle(document, paragraph)) ?? false
 	const content = new Content(document, context, bookmarks)
 
 	content.walk(paragraph, undefined)
-	writeItems(document, content.items, context, out)
+	writeItems(document, content.items, rtl, context, out)
 
-	if (mark >= 0) {
+	if (mark >= 0 || rtl) {
 		out.word("plain")
-		charWords(document, mark, context, out)
+		runWords(document, mark, undefined, rtl, context, out)
 	}
 
 	if (typeof place.term === "string") out.word(place.term)
@@ -1327,17 +1458,22 @@ export function writeRow(
 		tblPrEx,
 		trPr,
 		tcPrs: tcs.map(tc => children(document, tc).find(child => document.localName(child) === "tcPr") ?? -1),
-		grid: gridOf(document, tblPr)
+		grid: columnWidths(document, tableGrid(document, tblPr)),
+		before: widthBefore(document, tblPr, tableGrid(document, tblPr), false)
 	}
 	const defs = new RtfOut()
-	const spans = rowDefinition(document, view, context, defs, base, source, dividedEdges(document, row, view.grid.length))
+	const divided = dividedEdges(document, row, view.grid.length)
+	const spans = rowDefinition(document, view, context, defs, base, source, divided)
 	const change = rowChange(document, view)
 
 	if (change !== undefined) {
 		// Old properties (RTF 1.9.1, "Old Properties"): the row as it was defined, \\trauthN and \\trdateN ("Table Row
-		// Revision Tracking") naming who changed it and when.
+		// Revision Tracking") naming who changed it and when. A cell across columns has as many definitions as the row's
+		// own: readers pair them with its cells in order.
+		const oldBase = indentOf(document, change.view.tblPr) === undefined ? base : undefined
+
 		defs.rtf("{\\*").word("oldtprops")
-		rowDefinition(document, change.view, context, defs, indentOf(document, change.view.tblPr) === undefined ? base : undefined)
+		rowDefinition(document, change.view, context, defs, oldBase, undefined, divided)
 		defs.word("trauth", context.author(change.author))
 		if (change.date !== 0) defs.word("trdate", change.date)
 		defs.rtf("}")
@@ -1384,6 +1520,8 @@ interface RowView {
 	readonly trPr: number
 	readonly tcPrs: readonly number[]
 	readonly grid: readonly number[]
+	// The width of the columns before the table's first row: its indent is that row's.
+	readonly before: number
 }
 
 function indentOf(document: XmlDocument, tblPr: number): number | undefined {
@@ -1398,8 +1536,7 @@ function rowChange(document: XmlDocument, view: RowView): { view: RowView; autho
 	const changeOf = (node: number, name: string): number =>
 		node < 0 ? -1 : (children(document, node).find(child => document.localName(child) === name) ?? -1)
 	const innerOf = (change: number, name: string, fallback: number): number => (change < 0 ? fallback : changeOf(change, name))
-	const table = view.tblPr < 0 ? -1 : document.parent(view.tblPr)
-	const tblGrid = table < 0 ? -1 : changeOf(table, "tblGrid")
+	const tblGrid = tableGrid(document, view.tblPr)
 	const tblPrChange = changeOf(view.tblPr, "tblPrChange")
 	const gridChange = changeOf(tblGrid, "tblGridChange")
 	const trPrChange = changeOf(view.trPr, "trPrChange")
@@ -1430,7 +1567,8 @@ function rowChange(document: XmlDocument, view: RowView): { view: RowView; autho
 			tblPrEx: view.tblPrEx,
 			trPr: innerOf(trPrChange, "trPr", view.trPr),
 			tcPrs: view.tcPrs.map((tcPr, k) => innerOf(tcPrChanges[k] ?? -1, "tcPr", tcPr)),
-			grid: oldGrid < 0 ? view.grid : children(document, oldGrid).map(column => int(document, column, "w:w") ?? 0)
+			grid: oldGrid < 0 ? view.grid : columnWidths(document, oldGrid),
+			before: widthBefore(document, view.tblPr, oldGrid < 0 ? tblGrid : oldGrid, true)
 		},
 		author: first === undefined ? "Unknown" : (document.attribute(first, "w:author") ?? "Unknown"),
 		date: first === undefined ? 0 : toDttm(document.attribute(first, "w:date"))
@@ -1559,7 +1697,7 @@ function rowDefinition(
 	out.word("trgaph", leading).word("trpaddl", leading).word("trpaddr", trailing).word("trpaddfl", 3).word("trpaddfr", 3)
 	if (autofit) out.word("trautofit", 1)
 
-	let left = base ?? (indent ?? 0) - leading
+	let left = base ?? (indent ?? 0) - leading - view.before
 	let after = 0
 	let column = 0
 	const grid = view.grid
@@ -1819,11 +1957,37 @@ function dividedEdges(document: XmlDocument, row: number, columns: number): Uint
 	return counts
 }
 
-function gridOf(document: XmlDocument, tblPr: number): number[] {
-	const table = tblPr < 0 ? -1 : document.parent(tblPr)
-	const grid = table < 0 ? undefined : children(document, table).find(child => document.localName(child) === "tblGrid")
+// A table's w:tblGrid, by its w:tblPr: before its rows, which are not gone through.
+function tableGrid(document: XmlDocument, tblPr: number): number {
+	return childNamed(document, tblPr < 0 ? -1 : document.parent(tblPr), "tblGrid")
+}
 
-	return grid === undefined ? [] : children(document, grid).map(column => int(document, column, "w:w") ?? 0)
+// The width a table's w:tblGrid gives the columns its first row leaves out before its cells (`old`: left out before
+// that row's tracked change).
+function widthBefore(document: XmlDocument, tblPr: number, tblGrid: number, old: boolean): number {
+	const trPr = childNamed(document, childNamed(document, tblPr < 0 ? -1 : document.parent(tblPr), "tr"), "trPr")
+	const was = old ? childNamed(document, childNamed(document, trPr, "trPrChange"), "trPr") : -1
+	const skipped = childNamed(document, was < 0 ? trPr : was, "gridBefore")
+	let width = 0
+	let column = childNamed(document, tblGrid, "gridCol")
+
+	for (let k = skipped < 0 ? 0 : (int(document, skipped, "w:val") ?? 0); k > 0 && column >= 0; k--) {
+		width += int(document, column, "w:w") ?? 0
+		column = document.nextSiblingElement(column)
+	}
+
+	return width
+}
+
+// The widths of a w:tblGrid's columns. One without a width (0: sized by its content) takes a twip, the least the
+// reader keeps two \\cellxN apart: cells across columns and rows starting at a later one keep their edges.
+function columnWidths(document: XmlDocument, tblGrid: number): number[] {
+	const widths: number[] = []
+
+	for (const column of tblGrid < 0 ? [] : children(document, tblGrid))
+		if (document.localName(column) === "gridCol") widths.push(Math.max(1, int(document, column, "w:w") ?? 0))
+
+	return widths
 }
 
 // ---- sections
@@ -1924,15 +2088,14 @@ export function sectionWords(document: XmlDocument, sectPr: number, context: Emi
 				only(document, child, ["w:countBy", "w:distance", "w:start", "w:restart"])
 
 				const countBy = int(document, child, "w:countBy") ?? 0
-				const distance = int(document, child, "w:distance")
-				const start = int(document, child, "w:start")
 				const restart = LINE_RESTART_WORDS.get(document.attribute(child, "w:restart") ?? "newPage")
 
 				if (restart === undefined) refuse("section", "lnNumType restart")
 				if (countBy > 0) out.word("linemod", countBy)
-				if (distance !== undefined) out.word("linex", distance)
-				// \linestartsN is the first number; w:start counts from 0.
-				if (start !== undefined) out.word("linestarts", start + 1)
+				// An absent w:distance is the automatic one, \\linex's default. \\linestartsN is the first number; w:start
+				// counts from 0.
+				out.word("linex", int(document, child, "w:distance") ?? 360)
+				out.word("linestarts", (int(document, child, "w:start") ?? 0) + 1)
 				out.word(restart)
 				break
 			}
@@ -1958,11 +2121,9 @@ export function sectionWords(document: XmlDocument, sectPr: number, context: Emi
 
 				children(document, child).forEach((column, k) => {
 					only(document, column, ["w:w", "w:space"])
+					// Without \\colsrN a column is spaced by \\colsxN.
 					out.word("colno", k + 1).word("colw", int(document, column, "w:w") ?? 0)
-
-					const after = int(document, column, "w:space")
-
-					if (after !== undefined) out.word("colsr", after)
+					out.word("colsr", int(document, column, "w:space") ?? 0)
 				})
 				break
 			}

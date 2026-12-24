@@ -112,6 +112,11 @@ function stretchDibMetafile(image: Uint8Array, format: "png" | "jpeg", width: nu
 	return out
 }
 
+// A size in EMUs as \picwgoal and \pichgoal state it: whole twips, 635 EMUs each.
+export function goalTwips(emu: number): number {
+	return Math.max(1, Math.round(emu / 635))
+}
+
 export interface NewPicture {
 	readonly bytes: Uint8Array
 	// The size shown, in EMUs.
@@ -126,11 +131,10 @@ export function writeNewPicture(picture: NewPicture, codepage: number, out: RtfO
 	if (typeof info === "string" || (info.format !== "png" && info.format !== "jpeg"))
 		throw new RtfWriteRefusal("picture", "a picture neither PNG nor JPEG (RTF 1.9.1's blips besides metafiles)")
 
-	// \picwgoal / \pichgoal are twips, 635 EMUs each: a size between two twips has no form.
-	if (picture.cx % 635 !== 0 || picture.cy % 635 !== 0) throw new RtfWriteRefusal("picture", "a size between twips")
+	if (!Number.isFinite(picture.cx) || !Number.isFinite(picture.cy)) throw new RtfWriteRefusal("picture", "a picture without a size")
 
-	const goalW = picture.cx / 635
-	const goalH = picture.cy / 635
+	const goalW = goalTwips(picture.cx)
+	const goalH = goalTwips(picture.cy)
 	const blip = info.format === "png" ? "pngblip" : "jpegblip"
 
 	out.rtf("{\\*").word("shppict").rtf("{").word("pict")

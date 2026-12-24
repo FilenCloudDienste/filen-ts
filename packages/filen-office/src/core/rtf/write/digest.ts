@@ -1,5 +1,6 @@
 import { NodeKind, type XmlDocument } from "../../xml/index"
-import { OFF, TEXT, descendant, preserves } from "./wml"
+import { goalTwips } from "./picture"
+import { OFF, TEXT, descendant, inheritedRtl, preserves, type StyleDirection } from "./wml"
 
 // What a block of WordprocessingML means, as a string two blocks share exactly when a reader shows and edits them
 // alike: properties in a canonical form (attributes sorted, toggles and synonyms normalized, revision-session ids
@@ -55,18 +56,48 @@ const WRAPPERS = new Set(["ins", "del", "moveFrom", "moveTo", "hyperlink", "smar
 // Attributes that number or date an editing session, never meaning.
 const DROPPED = /^(w:rsid|w14:|w:id$|w15:)/u
 
+// Attributes that say what their absence does, by element: a tab stop without a leader, a minimum row height, line
+// numbers 18 pt from the text counting from one on each page, the last of unequal columns, a grid column its row's edges
+// only keep a twip apart (rowDefinition).
+const DEFAULTS = new Map<string, ReadonlySet<string>>([
+	["tab", new Set(['w:leader="none"'])],
+	["trHeight", new Set(['w:hRule="atLeast"'])],
+	["lnNumType", new Set(['w:distance="360"', 'w:start="0"', 'w:restart="newPage"'])],
+	["col", new Set(['w:space="0"'])],
+	["gridCol", new Set(['w:w="0"', 'w:w="1"'])]
+])
+
 // What the ids of a part name: relationship targets (media by their bytes), styles by their names.
 export interface DigestContext {
 	target(relationshipId: string): string
 	style?(id: string): string
+	// The direction the styles give text; absent where none is right-to-left.
+	readonly styleDirection?: StyleDirection | undefined
 }
 
-// The style names and relationship targets of the digest being made (set by blockDigests, which runs synchronously).
+// The style names and relationship targets of the digest being made, and the direction its styles give (set by
+// digesting, which runs synchronously).
 let styleNames: ((id: string) => string) | undefined
 let targets: ((id: string) => string) | undefined
+let styleDirection: StyleDirection | undefined
+
+function digesting<T>(context: DigestContext, digest: () => T): T {
+	styleNames = context.style === undefined ? undefined : id => context.style?.(id) ?? id
+	targets = id => context.target(id)
+	styleDirection = context.styleDirection
+
+	try {
+		return digest()
+	} finally {
+		styleNames = undefined
+		targets = undefined
+		styleDirection = undefined
+	}
+}
 
 function attributes(document: XmlDocument, node: number, toggle: boolean): string {
 	const out: string[] = []
+	const defaults = DEFAULTS.get(document.localName(node))
 
 	for (const attribute of document.attributes(node)) {
 		const name = attribute.name
@@ -85,7 +116,16 @@ function attributes(document: XmlDocument, node: number, toggle: boolean): strin
 			continue
 		}
 
-		out.push(`${name}=${JSON.stringify(attribute.value)}`)
+		// Whether a border has one, however that is spelled.
+		if (name === "w:shadow") {
+			if (!OFF.has(attribute.value)) out.push(name)
+
+			continue
+		}
+
+		const stated = `${name}=${JSON.stringify(attribute.value)}`
+
+		if (defaults?.has(stated) !== true) out.push(stated)
 	}
 
 	return out.sort().join(" ")
@@ -117,11 +157,24 @@ export function canonical(document: XmlDocument, node: number): string {
 
 	const children: string[] = []
 	let text = ""
+	let change = -1
 
 	for (let child = document.firstChild(node); child >= 0; child = document.nextSibling(child)) {
 		const kind = document.kind(child)
 
 		if (kind === NodeKind.Element) {
+			const childLocal = document.localName(child)
+
+			if (childLocal === "tcPrChange" || childLocal === "trPrChange") {
+				change = child
+
+				continue
+			}
+
+			// A direction the text's styles give it says nothing.
+			if (childLocal === "rtl" && targets !== undefined && inheritedRtl(document, node, styleDirection) === isOn(document, child))
+				continue
+
 			const form = canonical(document, child)
 
 			// An element left with nothing (w:rFonts naming theme fonts only) says nothing; nor does one column's
@@ -134,7 +187,21 @@ export function canonical(document: XmlDocument, node: number): string {
 
 	if (name.startsWith("w:")) name = local
 
-	return `<${name}${attrs === "" ? "" : ` ${attrs}`}>${children.sort().join("")}${text}`
+	const form = `<${name}${attrs === "" ? "" : ` ${attrs}`}>${children.sort().join("")}${text}`
+
+	return change < 0 ? form : form + oldProperties(document, change, form)
+}
+
+function isOn(document: XmlDocument, toggle: number): boolean {
+	return !OFF.has(document.attribute(toggle, "w:val") ?? "")
+}
+
+// The tracked old properties of a table, row or cell; "" where they are its present ones (`now`), as they are read.
+function oldProperties(document: XmlDocument, change: number, now: string): string {
+	const inner = document.firstChildElement(change)
+	const old = inner < 0 ? "" : document.localName(inner) === "tblPr" ? tableProperties(document, inner) : canonical(document, inner)
+
+	return old === now ? "" : `<${document.localName(change)} ${attributes(document, change, false)}>${old}`
 }
 
 function emptyRunProperties(form: string): string {
@@ -392,8 +459,8 @@ function inlinePicture(document: XmlDocument, drawing: number, context: DigestCo
 	}
 
 	return `picture ${JSON.stringify([
-		document.attribute(extent, "cx"),
-		document.attribute(extent, "cy"),
+		goalTwips(Number(document.attribute(extent, "cx"))),
+		goalTwips(Number(document.attribute(extent, "cy"))),
 		blip < 0 ? null : context.target(document.attribute(blip, "r:embed") ?? ""),
 		crop < 0 ? null : canonical(document, crop),
 		docPr < 0 ? "" : (document.attribute(docPr, "descr") ?? ""),
@@ -430,28 +497,12 @@ export function blockDigestsExcept(
 	context: DigestContext,
 	skip: (index: number) => boolean
 ): (string | undefined)[] {
-	styleNames = context.style === undefined ? undefined : id => context.style?.(id) ?? id
-	targets = id => context.target(id)
-
-	try {
-		return digests(document, container, context, skip)
-	} finally {
-		styleNames = undefined
-		targets = undefined
-	}
+	return digesting(context, () => digests(document, container, context, skip))
 }
 
 // The digest of one block of a container as blockDigests gives it, where no block before it starts a bookmark.
 export function blockDigest(document: XmlDocument, block: number, context: DigestContext): string {
-	styleNames = context.style === undefined ? undefined : id => context.style?.(id) ?? id
-	targets = id => context.target(id)
-
-	try {
-		return digestOf(document, block, context, new Map())
-	} finally {
-		styleNames = undefined
-		targets = undefined
-	}
+	return digesting(context, () => digestOf(document, block, context, new Map()))
 }
 
 function digestOf(document: XmlDocument, block: number, context: DigestContext, bookmarks: Map<string, string>): string {
@@ -517,11 +568,13 @@ function tableDigest(document: XmlDocument, table: number, context: DigestContex
 }
 
 // A table's properties with what a table without a style takes when they are absent written out (ISO/IEC 29500-1
-// §17.4: no indent; cell margins 115 twips leading and trailing, none above and below), start and end as left and
-// right, and w:tblLook left out: the table styles of an RTF document's translation hold none of these.
+// §17.4: no indent; cell margins 115 twips leading and trailing, none above and below) or, for the automatic layout,
+// left out, start and end as left and right, and w:tblLook left out: the table styles of an RTF document's translation
+// hold none of these.
 function tableProperties(document: XmlDocument, tblPr: number): string {
 	const entries = new Map<string, string>()
 	let aligned = false
+	let change = -1
 	const margins: Record<string, number> = { left: 115, right: 115, top: 0, bottom: 0 }
 
 	for (let child = document.firstChildElement(tblPr); child >= 0; child = document.nextSiblingElement(child)) {
@@ -543,7 +596,8 @@ function tableProperties(document: XmlDocument, tblPr: number): string {
 			continue
 		}
 
-		entries.set(local, canonical(document, child))
+		if (local === "tblPrChange") change = child
+		else entries.set(local, canonical(document, child))
 	}
 
 	// An RTF document's table styles hold no conditional formats (nor margins or an indent): w:tblLook selects nothing.
@@ -551,8 +605,11 @@ function tableProperties(document: XmlDocument, tblPr: number): string {
 	if (aligned) entries.delete("tblInd")
 	else if (!entries.has("tblInd")) entries.set("tblInd", '<tblInd w:type="dxa" w:w="0">')
 	if (entries.get("jc") === '<jc w:val="left">') entries.delete("jc")
+	if (entries.get("tblLayout") === '<tblLayout w:type="autofit">') entries.delete("tblLayout")
 
-	return `<tblPr>${[...entries.values()].sort().join("")}${JSON.stringify(margins)}`
+	const form = `<tblPr>${[...entries.values()].sort().join("")}${JSON.stringify(margins)}`
+
+	return change < 0 ? form : form + oldProperties(document, change, form)
 }
 
 function rowDigest(document: XmlDocument, row: number, context: DigestContext, bookmarks = new Map<string, string>()): string {
@@ -573,7 +630,10 @@ function rowDigest(document: XmlDocument, row: number, context: DigestContext, b
 				else out += canonical(document, inner)
 			}
 		} else {
-			out += canonical(document, child)
+			const form = canonical(document, child)
+
+			// Without properties a w:trPr says nothing.
+			if (form !== "<trPr>") out += form
 		}
 	}
 
