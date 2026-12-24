@@ -1,13 +1,17 @@
 import { useEffect, useLayoutEffect, useRef, type KeyboardEvent, type ReactNode } from "react"
 import { cn } from "@filen/shared"
+import { isImeKeydown } from "@filen/shared/keymap"
 
 // A row of ribbon controls as one Tab stop (WAI-ARIA toolbar): the arrow keys move between its controls, Home and End
-// to the first and last, and Tab leaves for what follows. Which control holds the stop is kept in the DOM (roving
-// tabindex), whatever renders the controls (buttons, menu and popover triggers, selects), so nothing below needs to
-// know it sits in a toolbar.
+// to the first and last, and Tab leaves for what follows. A text field keeps its keys, but an arrow key at that edge of
+// its text moves on: a control between two fields has no other way in. Which control holds the stop is kept in the DOM
+// (roving tabindex), whatever renders the controls (buttons, menu and popover triggers, selects, switches), so nothing
+// below needs to know it sits in a toolbar.
 
 // Every control; those that take part are enabled (not those in a popup opened from one: portalled elsewhere anyway).
-const CONTROLS = 'button, [role="combobox"], input'
+// Not the hidden input Base UI renders beside a select or a switch: it hands its focus straight back. Nor the button that
+// opens a combobox field's list: the field opens it itself, and a letter typed on the button picks an item at once.
+const CONTROLS = 'button:not([aria-haspopup="listbox"]), [role="combobox"], [role="switch"], input:not([aria-hidden="true"])'
 
 function enabled(element: HTMLElement): boolean {
 	return !element.matches(":disabled") && !element.hasAttribute("data-disabled")
@@ -39,6 +43,29 @@ function mark(root: HTMLElement, target: HTMLElement): void {
 
 	target.setAttribute("data-ribbon-current", "")
 	sync(root)
+}
+
+// Whether an arrow key in a text field has nowhere to go in it: no selection, the caret at the edge the key points to.
+// A held key stops at that edge, and a combobox keeps its keys while its list is open.
+function leavesField(event: KeyboardEvent, field: HTMLInputElement): boolean {
+	const caret = field.selectionStart
+
+	if (
+		(event.key !== "ArrowLeft" && event.key !== "ArrowRight") ||
+		event.shiftKey ||
+		event.repeat ||
+		field.getAttribute("aria-expanded") === "true" ||
+		isImeKeydown(event.nativeEvent) ||
+		// Null for an input with no caret (a range, a number, a checkbox).
+		caret === null ||
+		caret !== field.selectionEnd
+	) {
+		return false
+	}
+
+	const forward = (event.key === "ArrowRight") !== (getComputedStyle(field).direction === "rtl")
+
+	return caret === (forward ? field.value.length : 0)
 }
 
 export function RibbonToolbar({ label, className, children }: { label: string; className?: string | undefined; children: ReactNode }) {
@@ -77,8 +104,8 @@ export function RibbonToolbar({ label, className, children }: { label: string; c
 			return
 		}
 
-		// Keys typed into a field are the field's.
-		if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) {
+		// Keys typed into a field are the field's, up to its edges.
+		if (target instanceof HTMLTextAreaElement || (target instanceof HTMLInputElement && !leavesField(event, target))) {
 			return
 		}
 

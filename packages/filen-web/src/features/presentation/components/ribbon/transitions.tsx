@@ -463,6 +463,9 @@ function SecondsField({
 	}
 
 	const commit = (): void => {
+		// Untouched: the field shows the value rounded to 10 ms, and committing that would change it.
+		if (text === shown) return
+
 		const parsed = parseSeconds(text, max)
 
 		if (parsed === undefined) {
