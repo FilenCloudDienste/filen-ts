@@ -31,7 +31,7 @@ interface UsePreviewDismissalParams {
 	logoutRequest: PreviewUnsavedGuardStore["logoutRequest"]
 	pendingIntent: PreviewDismissIntent | null
 	setPendingIntent: Dispatch<SetStateAction<PreviewDismissIntent | null>>
-	pendingReplaceRef: RefObject<(() => void) | null>
+	pendingReplaceRef: RefObject<((discarded: boolean) => void) | null>
 	contentRef: RefObject<TextBuffer | null>
 	requestOrRun: (intent: PreviewDismissIntent, run: () => void) => void
 	requestExitImageEdit: () => void
@@ -199,7 +199,7 @@ export function usePreviewDismissal({
 		} else if (actions.intent === "last") {
 			onStep(items.length)
 		} else if (actions.intent === "replace") {
-			pendingReplaceRef.current?.()
+			pendingReplaceRef.current?.(dirty)
 		} else if (actions.intent === "exitEdit") {
 			if (videoEditing !== null) {
 				exitVideoEdit()

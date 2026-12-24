@@ -64,6 +64,7 @@ import { DocxPasswordGate, type PasswordVerdict } from "@/features/preview/compo
 import { DocxEditView, DocxProtectedEditView, type DocxSaveSource } from "@/features/preview/components/docxEditor"
 import { DocxFileMenu, type DocxTemplateControl } from "@/features/preview/components/docxFileMenu"
 import { docxTemplateAction, runDocxTemplateAction } from "@/features/preview/lib/docxTemplate"
+import { usePreviewReplace } from "@/features/preview/lib/previewReplace"
 import { useLeaveViewerFullScreen } from "@/features/preview/components/commandBar.logic"
 import { onCommandBarF6, onRibbonEscape } from "@/features/office/components/ribbon/ribbonFocus"
 import { useDocxPdfExport, type DocxPdfExportTarget } from "@/features/preview/hooks/useDocxPdfExport"
@@ -123,7 +124,7 @@ const WHEEL_SENSITIVITY = 0.0015
 // each range it asked for, never of the whole file: the buffer stays shared with the preview cache and the
 // Download action), or a password-protected file's decrypted package, held in the docx worker by its unlocked
 // document (never on the page). `file`: the buffer, for docx-preview's fallback; none for a decrypted package.
-interface DocxContent {
+export interface DocxContent {
 	readonly host: DocxHost
 	readonly bytes: ByteSource
 	readonly file: Uint8Array | null
@@ -165,7 +166,8 @@ export function DocxViewer(props: DocxViewerProps) {
 function DocxViewerBody({ item, alt, variant, editing, canSaveCopy, onOpenFile }: DocxViewerProps) {
 	// Editing or viewing is decided as the file mounts. The editor keeps the document it opened across the
 	// user's own saves (each makes the file a new version under a new uuid): its bytes stay the ones it read.
-	const format = docxFormatOf(alt)
+	// So is the format it is read as: renamed to another one it stays open as it was, read-only.
+	const [format] = useState(() => docxFormatOf(alt))
 	// Every format edits: an RTF or OpenDocument text document as the package it reads as, saved in its own format
 	// (rtfDocument.tsx).
 	const [edit] = useState(() => editing?.writable === true)
@@ -324,7 +326,7 @@ function DocxViewerBody({ item, alt, variant, editing, canSaveCopy, onOpenFile }
 							}
 							const viewer = (
 								<DocxDocumentView
-									content={{ host: rtf.host, bytes: rtf.bytes, file: null }}
+									content={rtf.content}
 									alt={alt}
 									format="docx"
 									encrypted={rtf.integrity}
@@ -848,7 +850,8 @@ function DocxLegacyView({
 }
 
 // New document from template on a .dotx, .dotm or .ott, Save as template on a .docx, .docm or .odt: a copy of the saved
-// file beside it (the copy-name rule). A new document opens in this preview's place; a template saved is only named.
+// file beside it (the copy-name rule). A new document opens in this preview's place, asking first about edits made while
+// it was uploaded (previewReplace.ts); a template saved is only named.
 // Offered where a copy can be saved beside the file (`canSave`).
 function useDocxTemplate(
 	item: DriveItem,
@@ -857,6 +860,7 @@ function useDocxTemplate(
 	onOpenFile: ((item: DriveItem) => void) | undefined
 ): DocxTemplateControl | undefined {
 	const { t } = useTranslation("preview")
+	const replace = usePreviewReplace()
 	const [pending, setPending] = useState(false)
 	const action = canSave ? docxTemplateAction(name) : undefined
 
@@ -866,34 +870,43 @@ function useDocxTemplate(
 
 	const failed = action === "fromTemplate" ? "previewDocxNewFromTemplateFailed" : "previewDocxSaveAsTemplateFailed"
 
+	const run = (open: ((made: DriveItem) => void) | undefined, settled?: () => void): void => {
+		setPending(true)
+		void runDocxTemplateAction(item, action)
+			.catch((e: unknown) => {
+				log.error("docx", action === "fromTemplate" ? "new document from template failed" : "save as template failed", e)
+
+				return { status: "error", dto: null } as const
+			})
+			.then(outcome => {
+				if (outcome.status === "error") {
+					toast.error(outcome.dto === null ? t(failed) : errorLabel(outcome.dto))
+
+					return
+				}
+
+				if (action === "fromTemplate") {
+					toast.success(t("previewDocxCreatedFromTemplate", { name: outcome.name }))
+					open?.(outcome.item)
+				} else {
+					toast.success(t("previewDocxSavedAsTemplate", { name: outcome.name }))
+				}
+			})
+			.finally(() => {
+				setPending(false)
+				settled?.()
+			})
+	}
+
 	return {
 		action,
 		pending,
 		onSelect: () => {
-			setPending(true)
-			void runDocxTemplateAction(item, action)
-				.catch((e: unknown) => {
-					log.error("docx", action === "fromTemplate" ? "new document from template failed" : "save as template failed", e)
-
-					return { status: "error", dto: null } as const
-				})
-				.then(outcome => {
-					if (outcome.status === "error") {
-						toast.error(outcome.dto === null ? t(failed) : errorLabel(outcome.dto))
-
-						return
-					}
-
-					if (action === "fromTemplate") {
-						toast.success(t("previewDocxCreatedFromTemplate", { name: outcome.name }))
-						onOpenFile?.(outcome.item)
-					} else {
-						toast.success(t("previewDocxSavedAsTemplate", { name: outcome.name }))
-					}
-				})
-				.finally(() => {
-					setPending(false)
-				})
+			if (action === "fromTemplate" && replace !== undefined) {
+				replace(run)
+			} else {
+				run(onOpenFile)
+			}
 		}
 	}
 }

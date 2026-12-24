@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { createElement, useEffect } from "react"
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { QueryClient } from "@tanstack/react-query"
+import type { DriveItem } from "@/features/drive/lib/item"
 
 // A close (Escape) asked for while a save is in flight waits for it: it runs once the save settled with nothing left
 // unsaved, and never after a failed save, whose edits stay on screen.
@@ -16,6 +17,7 @@ const harness = vi.hoisted(() => ({
 	finishUpload: [] as (() => void)[],
 	actions: new Map<string, (event: KeyboardEvent) => void>(),
 	setDirty: (_dirty: boolean): void => undefined,
+	replace: undefined as ((make: (open: (item: DriveItem) => void, settled: () => void) => void) => void) | undefined,
 	toasts: { success: vi.fn(), error: vi.fn(), warning: vi.fn(), info: vi.fn() }
 }))
 
@@ -61,8 +63,14 @@ vi.mock("@/features/drive/lib/previewSave.logic", async () => {
 			})
 	}
 })
-vi.mock("@/features/presentation/components/presentationViewer", () => ({
-	PresentationViewer: ({ editing }: { editing?: { saveRef: { current: unknown }; onDirtyChange: (dirty: boolean) => void } }) => {
+vi.mock("@/features/presentation/components/presentationViewer", async () => {
+	const { usePreviewReplace } = await vi.importActual<typeof import("@/features/preview/lib/previewReplace")>(
+		"@/features/preview/lib/previewReplace"
+	)
+
+	function PresentationViewer({ editing }: { editing?: { saveRef: { current: unknown }; onDirtyChange: (dirty: boolean) => void } }) {
+		harness.replace = usePreviewReplace()
+
 		useEffect(() => {
 			if (editing === undefined) return
 
@@ -92,7 +100,9 @@ vi.mock("@/features/presentation/components/presentationViewer", () => ({
 
 		return null
 	}
-}))
+
+	return { PresentationViewer }
+})
 
 import "@/lib/i18n"
 import { registerAllActions } from "@/lib/keymap/actions"
@@ -219,6 +229,37 @@ describe("PreviewOverlay — a close during a save", () => {
 
 		expect(onClose).not.toHaveBeenCalled()
 		expect(screen.queryByRole("alertdialog")).toBeNull()
+	})
+
+	it("asks nothing for a new file ready meanwhile, and opens it neither", async () => {
+		harness.edited = true
+		harness.dirtyAfter = false
+		const onClose = shown()
+		await screen.findByRole("button", { name: "More actions" })
+
+		let ready: ((item: DriveItem) => void) | undefined
+
+		act(() => {
+			harness.replace?.(open => {
+				ready = open
+			})
+		})
+		act(() => {
+			harness.setDirty(true)
+		})
+		await started()
+		pressEscape()
+		act(() => {
+			ready?.(deck())
+		})
+		await act(() => Promise.resolve())
+
+		expect(ready).toBeDefined()
+		expect(screen.queryByRole("alertdialog")).toBeNull()
+
+		await settle()
+
+		expect(onClose).toHaveBeenCalledTimes(1)
 	})
 
 	it("closes at once without a save in flight", async () => {

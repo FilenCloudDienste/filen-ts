@@ -1,8 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react"
 import { useTranslation } from "react-i18next"
 import { odfPasswordState } from "@filen/office/core/odf"
-import { bytesSource, type ByteSource } from "@filen/office/core/opc"
-import type { DocxHost } from "@filen/office/dom/docx"
+import { bytesSource } from "@filen/office/core/opc"
 import type { DocxPasswordCheck, DocxRtfDocument } from "@filen/office/dom/docx/rtf"
 import type { DocxEditingBackend } from "@/features/preview/lib/docxEditing"
 import { docxOdt, docxRtf } from "@/features/preview/lib/docxEngine"
@@ -10,6 +9,7 @@ import { rtfEditingBackend } from "@/features/preview/lib/rtfEditing"
 import { PreviewLoading, PreviewUnsupportedState } from "@/features/preview/components/previewErrorState"
 import { DocxPasswordGate, type PasswordVerdict } from "@/features/preview/components/docxPasswordPrompt"
 import type { PasswordIntegrity } from "@/features/preview/components/docxToolbar"
+import type { DocxContent } from "@/features/preview/components/docxViewer"
 import type { DriveItem } from "@/features/drive/lib/item"
 import { log } from "@/lib/log"
 
@@ -24,9 +24,8 @@ import { log } from "@/lib/log"
 // prepares it again without asking for the password.
 
 export interface RtfOpened {
-	// The viewer's source: the package where the worker holds it.
-	readonly host: DocxHost
-	readonly bytes: ByteSource
+	// The viewer's source: the package where the worker holds it. One object per opening: another opens it again.
+	readonly content: DocxContent
 	// A copy of the package the viewer shows (Download as ▸ PDF), and what the file shows that it leaves out.
 	readonly take: () => Promise<Uint8Array>
 	readonly untranslated: number
@@ -79,6 +78,7 @@ async function prepared(
 	const checkPassword =
 		check === undefined ? undefined : (password: string, checkSignal: AbortSignal) => check(password, { signal: checkSignal })
 
+	const content: DocxContent = { host: document.host, bytes: document.bytes, file: null }
 	const take = () => document.take()
 	const untranslated = document.untranslated
 	const macros = document.macros
@@ -86,8 +86,7 @@ async function prepared(
 
 	if (!edit) {
 		return {
-			host: document.host,
-			bytes: document.bytes,
+			content,
 			take,
 			untranslated,
 			macros,
@@ -114,8 +113,7 @@ async function prepared(
 	const docx = await taking
 
 	return {
-		host: document.host,
-		bytes: document.bytes,
+		content,
 		take,
 		untranslated,
 		macros,

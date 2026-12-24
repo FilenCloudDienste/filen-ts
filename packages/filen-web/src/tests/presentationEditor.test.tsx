@@ -885,6 +885,23 @@ describe("presentation editor saving", () => {
 		expect(screen.getByText("Saving…")).toBeTruthy()
 	})
 
+	it("tells the overlay again about each edit made to a deck already unsaved", async () => {
+		const edit = await openEditor()
+
+		await emit({ type: "changed", revision: 1, dirty: true, slides: [] })
+		expect(edit.onDirtyChange).toHaveBeenLastCalledWith(true)
+		vi.mocked(edit.onDirtyChange).mockClear()
+		await emit({ type: "changed", revision: 2, dirty: true, slides: [] })
+		expect(edit.onDirtyChange).toHaveBeenLastCalledWith(true)
+
+		vi.mocked(edit.onDirtyChange).mockClear()
+		act(() => {
+			typing.pending = true
+			typing.notify()
+		})
+		expect(edit.onDirtyChange).toHaveBeenLastCalledWith(true)
+	})
+
 	it("tells the overlay a clean deck is unsaved while typing the worker has not answered is pending", async () => {
 		const edit = await openEditor()
 

@@ -71,8 +71,8 @@ export function PresentationTemplatesEntries({ context }: PresentationFileMenuEn
 	const choose = (kind: Kind): void => {
 		context.close()
 
-		const make = (open: (item: DriveItem) => void): void => {
-			void create(kind, open)
+		const make = (open: (item: DriveItem) => void, settled?: () => void): void => {
+			void create(kind, open).finally(settled)
 		}
 
 		if (replace === undefined)

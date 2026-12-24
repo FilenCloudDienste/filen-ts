@@ -128,7 +128,7 @@ import { Kbd } from "@/lib/keymap/kbd"
 import { Spinner } from "@/components/ui/spinner"
 import { ConfirmDialog } from "@/components/dialogs/confirmDialog"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
-import { dialogLayerOf, isAnyMenuOpen } from "@/lib/keymap/dialogGuard"
+import { dialogLayerOf, isAnyMenuOpen, isOverlayOpenBesides } from "@/lib/keymap/dialogGuard"
 import { PreviewAssistantPane } from "@/features/assistant/components/assistantPanel"
 import { PreviewAssistantToggle } from "@/features/assistant/components/assistantToggle"
 import { isDesktopApp, type WindowLayerSurface } from "@/lib/desktop"
@@ -364,9 +364,17 @@ export function PreviewOverlay({
 		}
 	}, [saving])
 
-	// What a "replace" intent runs once the edits are discarded; kept through the prompt's close (WebKit can report
-	// it before the confirm), cleared by the confirm and replaced by the next request.
-	const pendingReplaceRef = useRef<(() => void) | null>(null)
+	// What a "replace" intent runs once the edits are discarded (told whether there were any); kept through the prompt's
+	// close (WebKit can report it before the confirm), cleared by the confirm and replaced by the next request.
+	const pendingReplaceRef = useRef<((discarded: boolean) => void) | null>(null)
+	// The edits on screen were discarded for a file still being made (requestReplace), and the editor, which keeps them
+	// until that file opens, has reported nothing since.
+	const discardedRef = useRef(false)
+	// One identity for the editors' effects.
+	const [reportDirty] = useState(() => (next: boolean) => {
+		discardedRef.current = false
+		setPreviewDirty(next)
+	})
 	// A menu action's Try again can land after this overlay closed, where closing it would close whatever
 	// dialog replaced it.
 	const mountedRef = useRef(false)
@@ -802,8 +810,12 @@ export function PreviewOverlay({
 	// on a buffer that no longer exists — a prompt about nothing, an armed route block and beforeunload.
 	const slotKey = driveItem === undefined ? null : bodyKey(driveItem, currentDocumentKey, pin)
 	const slotSettled = useSettledSlot(slotKey)
+	// Counts the slot's mounts: a file made for one (requestReplace) opens only while it is still on screen.
+	const slotMountRef = useRef(0)
 
 	useEffect(() => {
+		slotMountRef.current++
+		discardedRef.current = false
 		dropPreviewBuffer(contentRef)
 	}, [slotKey])
 
@@ -1054,23 +1066,71 @@ export function PreviewOverlay({
 		[editable, anyEditing, driveItem, downloadable, variant]
 	)
 
-	// Another file in this slot (File ▸ New presentation, made by `make` once allowed) drops the buffer: asked about
-	// first like close/prev/next, so nothing is made when the user keeps the edits; also asked while a save is in
-	// flight, whose own commit would put the saved file back in the slot.
+	// Opens the file made for the slot mounted as `mount`, as things stand once it is ready. Edits or a save begun while
+	// it was made are asked about first. Not once that slot left the screen, nor over another question or before a close
+	// waiting for a save: its toast names it.
+	function openMade(mount: number, open: () => void): void {
+		if (!mountedRef.current || slotMountRef.current !== mount || saveBlocked || queuedCloseRef.current !== null) {
+			return
+		}
+
+		if (!saving && !usePreviewUnsavedGuardStore.getState().dirty) {
+			open()
+
+			return
+		}
+
+		// A dialog of the viewer's own counts as another question too.
+		if (isOverlayOpenBesides(popupRef.current)) {
+			return
+		}
+
+		pendingReplaceRef.current = open
+		setPendingIntent("replace")
+	}
+
+	const openMadeRef = useLatestRef(openMade)
+
+	// Another file in this slot (File ▸ New presentation, New document from template, made by `make` once allowed) drops
+	// the buffer: asked about first like close/prev/next, so nothing is made when the user keeps the edits; also asked
+	// while a save is in flight, whose own commit would put the saved file back in the slot.
 	function requestReplace(make: PreviewReplaceMake): void {
 		if (rawDriveItem === undefined) {
 			return
 		}
 
 		const frozenUuid = rawDriveItem.data.uuid
-		const run = (): void => {
-			make(item => {
-				commitSaved(frozenUuid, item)
-			})
+		const mount = slotMountRef.current
+		const run = (discarded: boolean): void => {
+			// Opened before `make` returns, nothing changed since the user's answer.
+			let answered = true
+
+			discardedRef.current = discarded
+			make(
+				item => {
+					const open = (): void => {
+						discardedRef.current = false
+						commitSaved(frozenUuid, item)
+					}
+
+					if (answered) {
+						open()
+					} else {
+						openMadeRef.current(mount, open)
+					}
+				},
+				() => {
+					// Nothing opened over the discarded edits: they are on screen still, to save or to be asked about.
+					if (mountedRef.current && slotMountRef.current === mount && discardedRef.current) {
+						reportDirty(true)
+					}
+				}
+			)
+			answered = false
 		}
 
 		if (!dirty && !saving) {
-			run()
+			run(discardedRef.current)
 
 			return
 		}
@@ -1718,7 +1778,7 @@ export function PreviewOverlay({
 																				isViewOnlyPdf(driveItem)
 																			}
 																			locked={saving}
-																			onDirtyChange={setPreviewDirty}
+																			onDirtyChange={reportDirty}
 																			readAs={readAs}
 																			onTextState={state => {
 																				if (rawDriveItem !== undefined) {

@@ -762,9 +762,10 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 	)
 	const dirty = deck.dirty || typing
 
+	// Told again on each edit: the overlay may have let go of the earlier ones (a discard for a new presentation).
 	useEffect(() => {
 		onDirtyChange(dirty)
-	}, [dirty, onDirtyChange])
+	}, [dirty, typing, deck.revision, onDirtyChange])
 
 	// The overlay saves through this while the deck can be saved here.
 	const saveSource = editor.editable ? editor.saveSource : undefined
