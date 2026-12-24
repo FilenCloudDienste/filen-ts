@@ -743,6 +743,101 @@ describe("saving an edited document", () => {
 		TIMEOUT
 	)
 
+	// Signed files no revision can be appended to: MuPDF repairs the first two, and appends to the third with offsets
+	// that lead nowhere.
+	it.each([
+		[
+			"a wrong startxref",
+			true,
+			(text: string) => text.replace(/(startxref\s+)(\d+)(\s+%%EOF\s*)$/u, (_, a, at, b) => `${a}${Number(at) + 7}${b}`)
+		],
+		["bytes after its end", true, (text: string) => text + "\0".repeat(3000)],
+		["bytes before its header", false, (text: string) => `Content-Type: application/pdf\r\n\r\n${text}`]
+	] as const)(
+		"saves a signed file with %s as a rewrite once its signatures are given up",
+		async (_, repaired, damage) => {
+			for (const outcome of ["copied", "saved"] as const) {
+				const text = damage(Buffer.from(signedFixture("approval-rsa.pdf")).toString("latin1"))
+				const source = new Uint8Array(Buffer.from(text, "latin1"))
+				const engine = startEngine(source)
+				const opened = await engine.open()
+
+				expect(opened).toMatchObject({ status: "open", document: { repaired } })
+
+				const field = await textField(engine.client)
+
+				await engine.client.call("dispatch", {
+					command: "forms.setField",
+					args: { page: 0, widget: field.id, value: { kind: "text", text: "kept" } }
+				})
+
+				const save = (invalidateConfirmed: boolean) =>
+					engine.client.call("saveBegin", { inputBytes: source.length, memory: PDF_DESKTOP_MEMORY, invalidateConfirmed })
+
+				expect(await save(false)).toMatchObject({
+					status: "refused",
+					reason: "invalidatesSignatures",
+					plan: { mode: "full", invalidates: ["Signature1"] }
+				})
+
+				const begun = await save(true)
+
+				if (begun.status !== "written") throw new Error("refused")
+
+				expect(
+					await checkInVerifier(engine.client, begun.size, { pageCount: 1, versions: begun.versions, encryption: "None" })
+				).toEqual({ ok: true })
+
+				const { bytes } = await upload(engine.client)
+				const ended = await engine.client.call("saveEnd", { outcome, next: "continue" })
+
+				// The next save appends to the rewrite when it became the file.
+				expect(ended).toMatchObject(
+					outcome === "saved" ? { history: "reset", state: { dirty: false } } : { history: "kept", state: { dirty: true } }
+				)
+				expect((await save(false)).plan.mode).toBe(outcome === "saved" ? "incremental" : "full")
+
+				const reopened = startEngine(bytes)
+
+				expect(await reopened.open()).toMatchObject({ document: { repaired: false, versions: 1 } })
+				expect((await textField(reopened.client)).value).toBe("kept")
+			}
+		},
+		TIMEOUT
+	)
+
+	it(
+		"copies a signed file with bytes before its header as it is when every edit was undone",
+		async () => {
+			const source = new Uint8Array(Buffer.concat([Buffer.from("\n"), signedFixture("approval-rsa.pdf")]))
+			const engine = startEngine(source)
+
+			expect(await engine.open()).toMatchObject({ document: { repaired: false, versions: 2 } })
+
+			const field = await textField(engine.client)
+
+			await engine.client.call("dispatch", {
+				command: "forms.setField",
+				args: { page: 0, widget: field.id, value: { kind: "text", text: "dropped" } }
+			})
+			await engine.client.call("undo", {})
+
+			const begun = await engine.client.call("saveBegin", {
+				inputBytes: source.length,
+				memory: PDF_DESKTOP_MEMORY,
+				invalidateConfirmed: false
+			})
+
+			expect(begun).toMatchObject({ status: "written", versions: 2, plan: { mode: "incremental", invalidates: [] } })
+			if (begun.status !== "written") throw new Error("refused")
+			expect(await checkInVerifier(engine.client, begun.size, { pageCount: 1, versions: 2, encryption: "None" })).toEqual({
+				ok: true
+			})
+			expect(Buffer.from((await upload(engine.client)).bytes).equals(Buffer.from(source))).toBe(true)
+		},
+		TIMEOUT
+	)
+
 	it.each([
 		["failed", false],
 		["failed", true],

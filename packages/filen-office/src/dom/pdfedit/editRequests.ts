@@ -12,7 +12,6 @@ import {
 	type PdfHeldAccess
 } from "../../core/pdfedit/security"
 import type { PdfCommandResult, PdfPageWidgets } from "../../core/pdfedit/state"
-import { saslPrepPassword } from "../../core/pdfwrite/crypto"
 import { pdfCommand, redactionManifest } from "./commands/index"
 import { isIndex, isRecord, outcomePages, type PdfCommand, type PdfCommandContext, type PdfCommandOutcome } from "./commands/types"
 import { pendingSignature } from "./commands/sign"
@@ -101,15 +100,8 @@ function heldAtStart(
 	// Whether the file opens without a password (an owner password may have unlocked one that does); the candidates
 	// below authenticate again either way.
 	const openPassword = document.authenticatePassword("") === 0
-	const candidates = new Set(passwordCandidates(password))
 
-	try {
-		candidates.add(saslPrepPassword(password))
-	} catch {
-		// Prohibited characters: only the forms already listed can match.
-	}
-
-	for (const candidate of candidates) {
+	for (const candidate of passwordCandidates(password)) {
 		const bits = document.authenticatePassword(candidate)
 
 		if (bits !== 0) return { password: candidate, bits, openPassword }
@@ -459,6 +451,24 @@ export function freeForSave(context: PdfEngineContext): void {
 	context.mupdf.emptyStore()
 }
 
+const PDF_HEADER = "%PDF-"
+
+// Whether a revision can be appended to the file the document reads: MuPDF appends none to a file it repaired, and after
+// one with bytes before its header (its offsets count from there) it writes offsets no reader finds the revision by.
+function canAppend({ document, edit, reader, source }: Editing): boolean {
+	if (!document.canBeSavedIncrementally()) return false
+	// Nothing to append: the file is written as it is. MuPDF's own flag alone does not tell: a rewrite clears it, also when
+	// it was a copy and the open file still lacks the changes.
+	if (edit.changes().length === 0 && !document.hasUnsavedChanges()) return true
+
+	let start = new Uint8Array(PDF_HEADER.length)
+
+	if (source !== null && source !== undefined) start = source.asUint8Array().slice(0, start.length)
+	else if (reader.read(start, 0, start.length, 0) === -1) throw new PdfEngineRefusal("readFailed", reader.failure ?? undefined)
+
+	return String.fromCharCode(...start) === PDF_HEADER
+}
+
 // Writes the document into the heap. MuPDF 1.28 cannot pack a document into object streams that drew a widget it had to
 // make an appearance for while an undone step's objects are gone ("cannot find object in xref"): that one is written
 // with its objects on their own.
@@ -590,7 +600,8 @@ export const EDIT_REQUESTS: Handlers = {
 		return { value: changedAll(open, shown) }
 	},
 	saveBegin: (context, { inputBytes, memory, invalidateConfirmed }) => {
-		const { document, edit } = editing(context)
+		const open = editing(context)
+		const { document, edit } = open
 
 		idle(edit)
 		edit.endOpen(document)
@@ -602,6 +613,8 @@ export const EDIT_REQUESTS: Handlers = {
 			inputBytes,
 			signatures: edit.signatures,
 			changes: edit.changes(),
+			// Read now, as MuPDF may repair a file long after it opened it; only a signed document is appended to.
+			canAppend: edit.signatures.fields.length === 0 || canAppend(open),
 			invalidateConfirmed,
 			poisoned: false,
 			memory,

@@ -107,7 +107,8 @@ function parseSignature(value: unknown): PdfVisualSignature | null {
 			Array.isArray(stroke) &&
 			stroke.length >= 2 &&
 			stroke.length % 2 === 0 &&
-			stroke.length <= PDF_SIGNATURE_MAX_POINTS * 2 &&
+			// One point more than strokes are thinned to: saved signatures may hold it.
+			stroke.length <= (PDF_SIGNATURE_MAX_POINTS + 1) * 2 &&
 			stroke.every(coordinate => isFiniteIn(coordinate, -MAX_SIGNATURE_SIDE, MAX_SIGNATURE_SIDE))
 	)
 
@@ -200,7 +201,7 @@ export const FILL_SIGN_COMMANDS: PdfCommandTable<PdfFillSignCommands> = {
 		}
 	},
 	"fillSign.signature": {
-		tool: "sign",
+		tool: "visualSign",
 		parse: args => {
 			const placement = parsePlacement(args)
 

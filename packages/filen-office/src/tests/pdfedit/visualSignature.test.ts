@@ -35,12 +35,20 @@ describe("visual signature strokes", () => {
 	})
 
 	it("thins very long strokes and merges repeated points", () => {
-		const long = Array.from({ length: PDF_SIGNATURE_MAX_POINTS * 3 * 2 }, (_, index) => (index % 2 === 0 ? index : index % 7))
-		const thinned = normalizeStrokes([long])
-		const repeated = normalizeStrokes([[0, 0, 0, 0, 0, 0, 10, 10]])
+		// Counts where every step-th point does and does not end on the last one.
+		for (const count of [PDF_SIGNATURE_MAX_POINTS + 1, 3999, 4000, 4001, 5999, 6000]) {
+			// From edge to edge, already in the normalised units, so no two points merge.
+			const point = (index: number) => [(index % 2) * PDF_SIGNATURE_UNITS, index % 1000]
+			const long = Array.from({ length: count }, (_, index) => point(index)).flat()
+			const thinned = normalizeStrokes([long], 0)?.strokes[0] ?? []
 
-		expect((thinned?.strokes[0]?.length ?? 0) / 2).toBeLessThanOrEqual(PDF_SIGNATURE_MAX_POINTS + 1)
-		expect(repeated?.strokes[0]?.length).toBe(4)
+			expect(thinned.length / 2).toBeLessThanOrEqual(PDF_SIGNATURE_MAX_POINTS)
+			expect(thinned.length / 2).toBeGreaterThan(PDF_SIGNATURE_MAX_POINTS / 2)
+			expect(thinned.slice(0, 2)).toEqual(point(0))
+			expect(thinned.slice(-2)).toEqual(point(count - 1))
+		}
+
+		expect(normalizeStrokes([[0, 0, 0, 0, 0, 0, 10, 10]])?.strokes[0]?.length).toBe(4)
 	})
 
 	it("fits into a box keeping the aspect, centred", () => {

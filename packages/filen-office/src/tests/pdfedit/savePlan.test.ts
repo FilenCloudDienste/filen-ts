@@ -56,6 +56,14 @@ describe("planSave", () => {
 		expect(planSave(input({ signatures: APPROVED, changes: ["pages"], invalidateConfirmed: true })).refuse).toBeNull()
 	})
 
+	it("rewrites a signed document nothing can be appended to, after asking", () => {
+		const asked = planSave(input({ signatures: APPROVED, canAppend: false }))
+
+		expect(asked).toMatchObject({ mode: "full", invalidates: ["Signature1"], refuse: "invalidatesSignatures" })
+		expect(planSave(input({ signatures: APPROVED, canAppend: false, invalidateConfirmed: true })).refuse).toBeNull()
+		expect(planSave(input({ canAppend: false }))).toMatchObject({ mode: "full", invalidates: [], refuse: null })
+	})
+
 	it("follows the certification level", () => {
 		const certified = (certification: 1 | 2 | 3): PdfSignatureState => ({ fields: ["Cert"], certification, locks: [] })
 
@@ -63,6 +71,8 @@ describe("planSave", () => {
 		expect(planSave(input({ signatures: certified(2), changes: ["formFill", "sign"] })).mode).toBe("incremental")
 		expect(planSave(input({ signatures: certified(2), changes: ["annotate"] })).mode).toBe("full")
 		expect(planSave(input({ signatures: certified(3), changes: ["annotate"] })).mode).toBe("incremental")
+		expect(planSave(input({ signatures: certified(2), changes: ["visualSign"] })).invalidates).toEqual(["Cert"])
+		expect(planSave(input({ signatures: certified(3), changes: ["visualSign"] })).mode).toBe("incremental")
 	})
 
 	it("refuses a save over the memory budget and a poisoned engine's", () => {
@@ -85,6 +95,7 @@ describe("toolAvailability", () => {
 			formFill: null,
 			annotate: null,
 			sign: null,
+			visualSign: null,
 			pages: "signed",
 			content: "signed",
 			security: "signed"
@@ -92,7 +103,12 @@ describe("toolAvailability", () => {
 
 		const p1 = toolAvailability({ fields: ["C"], certification: 1, locks: [] }, PDF_UNRESTRICTED)
 
-		expect(p1).toMatchObject({ formFill: "signed", annotate: "signed", sign: "signed" })
+		expect(p1).toMatchObject({ formFill: "signed", annotate: "signed", sign: "signed", visualSign: "signed" })
+
+		// Level 2 allows signing a field, not the annotation a drawn signature is.
+		const p2 = toolAvailability({ fields: ["C"], certification: 2, locks: [] }, PDF_UNRESTRICTED)
+
+		expect(p2).toMatchObject({ formFill: null, annotate: "signed", sign: null, visualSign: "signed" })
 	})
 
 	it("honours an author's restrictions until the owner password unlocks them", () => {
@@ -102,6 +118,8 @@ describe("toolAvailability", () => {
 		expect(tools).toMatchObject({
 			formFill: null,
 			annotate: "restricted",
+			sign: null,
+			visualSign: null,
 			pages: "restricted",
 			content: "restricted",
 			security: "restricted"

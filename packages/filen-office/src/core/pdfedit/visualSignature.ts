@@ -62,13 +62,13 @@ export function smoothStroke(points: readonly number[], rounds = 2): number[] {
 	return current
 }
 
-// Every `step`-th point (and the last) of a stroke longer than `max` points.
+// At most `max` points of a stroke: every `step`-th, and the last.
 function thin(points: readonly number[], max: number): readonly number[] {
 	const count = points.length / 2
 
 	if (count <= max) return points
 
-	const step = Math.ceil(count / max)
+	const step = Math.ceil((count - 1) / (max - 1))
 	const kept: number[] = []
 
 	for (let index = 0; index < count; index += step) kept.push(points[index * 2] ?? 0, points[index * 2 + 1] ?? 0)

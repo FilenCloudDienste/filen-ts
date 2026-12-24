@@ -16,8 +16,8 @@ import { pdfToolAction } from "@/features/pdf/lib/toolKeys"
 // The Fill & Sign tab's placing tools: Add text, the check / cross / dot marks, and Sign (signature, initials). Each is
 // a mode tool: its overlay (one for all, the mode from FILL_SIGN_MODES) makes every page shown a surface to place on
 // (pointer or keyboard), its panel starts the editor (Add text's, a bar above the pages, also picks the face; Sign's
-// asks for the signature first). Text and marks are annotations; a visual signature is the "sign" kind of change (a
-// picture of a signature, never a certificate signature).
+// asks for the signature first). Text and marks are annotations; a visual signature is the "visualSign" kind of change
+// (a picture of a signature, never a certificate signature).
 
 function fillSignTool(
 	id: string,
@@ -60,7 +60,7 @@ export const FILL_SIGN_TOOLS: readonly PdfTool[] = [
 		200,
 		"previewPdfFillSignature",
 		SignatureIcon,
-		"sign",
+		"visualSign",
 		"fillSign.signature",
 		FillSignSignaturePanel,
 		pdfToolAction("pdf.tool.sign", "s", "preview:previewPdfKeyToolSign")
@@ -71,7 +71,7 @@ export const FILL_SIGN_TOOLS: readonly PdfTool[] = [
 		210,
 		"previewPdfFillInitials",
 		TypeOutlineIcon,
-		"sign",
+		"visualSign",
 		"fillSign.signature",
 		FillSignInitialsPanel
 	)

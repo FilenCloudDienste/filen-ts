@@ -3,7 +3,8 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import * as mupdf from "mupdf"
 import * as pdfjs from "pdfjs-dist/legacy/build/pdf.mjs"
 import { PDF_DESKTOP_MEMORY, type PdfWidgetSummary } from "../../core/pdfedit"
-import { normalizeStrokes } from "../../core/pdfedit/visualSignature"
+import { PDF_ALLOW_NONE, permissionsValue } from "../../core/pdfedit/security"
+import { normalizeStrokes, PDF_SIGNATURE_MAX_POINTS } from "../../core/pdfedit/visualSignature"
 import { flattenAnnotations } from "../../dom/pdfedit/annotations/flatten"
 import type { PdfEngineClient } from "../../dom/pdfedit/client"
 import { missingRequiredFields, placeVisualSignature, resetForm, setFieldValue } from "../../dom/pdfedit/fillSign"
@@ -23,6 +24,8 @@ import { budget } from "../timing"
 afterEach(stopEngines)
 
 const TIMEOUT = budget(30_000)
+// The /P bit for filling in form fields.
+const PDF_FILL_FORMS = 1 << 8
 const FIXTURES = new URL("../fixtures/pdfforms/", import.meta.url)
 
 function fixture(name: string): Uint8Array {
@@ -466,7 +469,7 @@ describe("Fill & Sign commands", () => {
 				signature: { kind: "image", png: pngSignature(), width: 90, height: 30 }
 			})
 
-			expect(image.state.changes).toEqual(expect.arrayContaining(["annotate", "sign"]))
+			expect(image.state.changes).toEqual(expect.arrayContaining(["annotate", "visualSign"]))
 
 			// Refused: a box off the page, a picture that is not a PNG, an unknown mark.
 			await expect(place("fillSign.mark", { box: [5000, 5000, 5020, 5020], mark: "check", color: [0, 0, 0] })).rejects.toMatchObject({
@@ -510,6 +513,95 @@ describe("Fill & Sign commands", () => {
 			const theirs = (await pdfjsAnnotations(bytes))[1]?.map(annotation => annotation["subtype"]) ?? []
 
 			expect(theirs).toEqual(expect.arrayContaining(["FreeText", "Ink", "Circle", "Stamp"]))
+		},
+		TIMEOUT
+	)
+})
+
+describe("a visual signature on a signed or restricted document", () => {
+	const args = {
+		page: 0,
+		author: "Jane Doe",
+		box: [100, 300, 200, 340],
+		role: "signature",
+		signature: { kind: "strokes", width: 100, height: 40, strokes: [[0, 0, 50, 40, 100, 0]] }
+	}
+
+	it(
+		"is refused where the certification allows no annotation, as a mark is",
+		async () => {
+			const engine = startEngine(signedFixture("certified-p2.pdf"))
+
+			await engine.open()
+			expect((await engine.client.call("state", {})).tools).toMatchObject({ sign: null, visualSign: "signed" })
+			await expect(engine.client.call("dispatch", { command: "fillSign.signature", args })).rejects.toMatchObject({
+				failure: "notAllowed"
+			})
+			expect((await engine.client.call("state", {})).dirty).toBe(false)
+		},
+		TIMEOUT
+	)
+
+	it.each(["certified-p3.pdf", "approval-rsa.pdf"])(
+		"is saved as a change the signer allowed: %s",
+		async name => {
+			const source = signedFixture(name)
+			const engine = startEngine(source)
+
+			await engine.open()
+			await engine.client.call("dispatch", { command: "fillSign.signature", args })
+
+			const bytes = await saved(engine.client, source.length)
+
+			expect(bytes.subarray(0, source.length)).toEqual(source)
+			expect((await verifyBytes(bytes)).signatures.at(-1)?.changes).toEqual({ allowed: true, kinds: ["annotation"] })
+		},
+		TIMEOUT
+	)
+
+	it(
+		"is placed on a file whose author allows only filling in forms",
+		async () => {
+			const document = new mupdf.PDFDocument(makeFormPdf())
+			const restricted = document
+				.saveToBuffer({
+					encrypt: "aes-256",
+					"owner-password": "owner",
+					"user-password": "",
+					permissions: permissionsValue(PDF_ALLOW_NONE) | PDF_FILL_FORMS
+				})
+				.asUint8Array()
+				.slice()
+
+			document.destroy()
+
+			const engine = startEngine(restricted)
+
+			await engine.open()
+			expect((await engine.client.call("state", {})).tools).toMatchObject({ annotate: "restricted", visualSign: null })
+			expect((await engine.client.call("dispatch", { command: "fillSign.signature", args })).pages).toEqual([0])
+		},
+		TIMEOUT
+	)
+
+	it(
+		"takes a stroke of one point over the limit, as saved signatures may hold, and no longer one",
+		async () => {
+			const engine = startEngine(makePdf({ pages: 1 }))
+
+			await engine.open()
+
+			const place = (points: number) => {
+				const stroke = Array.from({ length: points * 2 }, (_, index) => index % 40)
+
+				return engine.client.call("dispatch", {
+					command: "fillSign.signature",
+					args: { ...args, signature: { ...args.signature, strokes: [stroke] } }
+				})
+			}
+
+			expect((await place(PDF_SIGNATURE_MAX_POINTS + 1)).pages).toEqual([0])
+			await expect(place(PDF_SIGNATURE_MAX_POINTS + 2)).rejects.toMatchObject({ failure: "badRequest" })
 		},
 		TIMEOUT
 	)

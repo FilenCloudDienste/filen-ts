@@ -219,7 +219,7 @@ describe("the Prepare form tool", () => {
 			tool?.enabledWhen({
 				editable: true,
 				online: true,
-				tools: { formFill: null, annotate: null, sign: null, pages: null, content: "signed", security: null }
+				tools: { formFill: null, annotate: null, sign: null, visualSign: null, pages: null, content: "signed", security: null }
 			})
 		).toEqual({ enabled: false, reasonKey: "previewPdfToolSigned" })
 	})

@@ -13,8 +13,11 @@ export type PdfToolClass =
 	| "formFill"
 	// Annotations and comments.
 	| "annotate"
-	// Visual and certificate signatures.
+	// Certificate signatures.
 	| "sign"
+	// Visual signatures and initials: an annotation to the signatures (never a signature field), a signature to the
+	// author's restrictions.
+	| "visualSign"
 	// Page organisation (reorder, rotate, delete, insert, crop).
 	| "pages"
 	// The page content itself: text editing, redaction, OCR.
@@ -22,7 +25,7 @@ export type PdfToolClass =
 	// Passwords and restrictions.
 	| "security"
 
-export const PDF_TOOL_CLASSES: readonly PdfToolClass[] = ["formFill", "annotate", "sign", "pages", "content", "security"]
+export const PDF_TOOL_CLASSES: readonly PdfToolClass[] = ["formFill", "annotate", "sign", "visualSign", "pages", "content", "security"]
 
 // What a document's signatures declare.
 export interface PdfSignatureState {
@@ -62,6 +65,7 @@ export function signatureAllows(signatures: PdfSignatureState, tool: PdfToolClas
 		case "sign":
 			return signatures.certification !== 1
 		case "annotate":
+		case "visualSign":
 			return signatures.certification === null || signatures.certification === 3
 		case "pages":
 		case "content":
@@ -76,6 +80,7 @@ function restrictionAllows(restrictions: PdfRestrictions, tool: PdfToolClass): b
 	switch (tool) {
 		case "formFill":
 		case "sign":
+		case "visualSign":
 			return restrictions.form || restrictions.annotate
 		case "annotate":
 			return restrictions.annotate
@@ -96,6 +101,7 @@ export function toolAvailability(signatures: PdfSignatureState, restrictions: Pd
 		formFill: verdict("formFill"),
 		annotate: verdict("annotate"),
 		sign: verdict("sign"),
+		visualSign: verdict("visualSign"),
 		pages: verdict("pages"),
 		content: verdict("content"),
 		security: verdict("security")

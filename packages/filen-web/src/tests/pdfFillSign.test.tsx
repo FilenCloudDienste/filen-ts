@@ -28,6 +28,7 @@ const { combSpacing, controlField, engineFields, fieldEmpty, formOverlaySession,
 const { pdfFormSaveGate } = await import("@/features/pdf/forms/formSave")
 const { FillSignOverlay, FillSignTextPanel, FillSignToolOverlay } = await import("@/features/pdf/fillSign/fillSignPlacement")
 const { setFillTextChoice } = await import("@/features/pdf/fillSign/fillSignChoice")
+const { FILL_SIGN_TOOLS } = await import("@/features/pdf/tools/fillSign.tool")
 const { PdfLiveRegion } = await import("@/features/pdf/tools/pdfLiveRegion")
 const { markSize, pageBox, signatureSize, textBox } = await import("@/features/pdf/fillSign/fillSign.logic")
 
@@ -716,6 +717,23 @@ describe("the form's save gate", () => {
 
 		expect(await pdfFormSaveGate(plain.session, "copy", { askXfa: vi.fn(), warnRequired })).toBe("copy")
 		expect(warnRequired).toHaveBeenCalledWith(2)
+	})
+})
+
+describe("Fill & Sign tools", () => {
+	it("offers signatures and initials by their own kind of change, apart from certificate signing", () => {
+		const policy = (visualSign: "signed" | null, annotate: "restricted" | "signed") => ({
+			editable: true,
+			online: true,
+			tools: { formFill: null, annotate, sign: null, visualSign, pages: null, content: null, security: null }
+		})
+
+		for (const id of ["fillSign.signature", "fillSign.initials"]) {
+			const tool = FILL_SIGN_TOOLS.find(entry => entry.id === id)
+
+			expect(tool?.enabledWhen(policy("signed", "signed"))).toEqual({ enabled: false, reasonKey: "previewPdfToolSigned" })
+			expect(tool?.enabledWhen(policy(null, "restricted"))).toEqual({ enabled: true })
+		}
 	})
 })
 

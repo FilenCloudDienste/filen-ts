@@ -2,11 +2,11 @@ import { estimateSavePeak, fitsBudget, PDF_FRESH_HEAP, type PdfHeapUse, type Pdf
 import { signatureAllows, type PdfSignatureState, type PdfToolClass } from "./signaturePolicy"
 
 // How a document is written, decided before anything is written. A signed document is saved incrementally (its
-// signed byte ranges stay as they are) when every change made is one its signers allowed. Everything else is a full
-// rewrite with unused objects dropped: an incremental save of an unsigned document would keep deleted pages,
-// annotations and text in the revision before it, readable by anyone with the file. Encryption is kept as it is. A
-// save is refused when a rewrite would break signatures the user did not agree to break, when its memory estimate
-// passes the engine's budget, or when the engine is poisoned.
+// signed byte ranges stay as they are) when every change made is one its signers allowed and a revision can be
+// appended to its file. Everything else is a full rewrite with unused objects dropped: an incremental save of an
+// unsigned document would keep deleted pages, annotations and text in the revision before it, readable by anyone with
+// the file. Encryption is kept as it is. A save is refused when a rewrite would break signatures the user did not agree
+// to break, when its memory estimate passes the engine's budget, or when the engine is poisoned.
 
 export type PdfSaveMode = "incremental" | "full"
 
@@ -24,6 +24,8 @@ export interface PdfSaveInput {
 	readonly signatures: PdfSignatureState
 	// Kinds of change made since opening.
 	readonly changes: readonly PdfToolClass[]
+	// Whether a revision can be appended to the file; absent: it can.
+	readonly canAppend?: boolean
 	// The user agreed to invalidate the signatures (a save that breaks them).
 	readonly invalidateConfirmed: boolean
 	readonly poisoned: boolean
@@ -56,7 +58,7 @@ export const PDF_INCREMENTAL_SAVE_OPTIONS = "incremental"
 
 export function planSave(input: PdfSaveInput): PdfSavePlan {
 	const signed = input.signatures.fields.length > 0
-	const incremental = signed && input.changes.every(change => signatureAllows(input.signatures, change))
+	const incremental = signed && input.canAppend !== false && input.changes.every(change => signatureAllows(input.signatures, change))
 	const invalidates = signed && !incremental ? input.signatures.fields : []
 	const peakBytes = estimateSavePeak(input.inputBytes, false, input.heap ?? PDF_FRESH_HEAP)
 	const refuse: PdfSaveRefusal | null = input.poisoned
