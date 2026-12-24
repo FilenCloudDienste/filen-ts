@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 
-import { describe, expect, it, vi } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import { EditorState, TextSelection, type Transaction } from "prosemirror-state"
 import { bodyToDoc, type TextEditing } from "@filen/office/react/presentation"
 import type { TextBody } from "@filen/office/core/presentation"
@@ -78,5 +78,57 @@ describe("the slide selection transform host", () => {
 		const readOnly = editing(BODY, 1, 10)
 
 		expect(slideTransform(readOnly.text as unknown as TextEditing, () => false).selection()).toBeNull()
+	})
+})
+
+describe("where the slide selection is on screen", () => {
+	afterEach(() => {
+		document.body.replaceChildren()
+	})
+
+	function boxed(rect: DOMRect, className = ""): HTMLElement {
+		const element = document.createElement("div")
+
+		element.className = className
+		element.getBoundingClientRect = () => rect
+
+		return element
+	}
+
+	// The open body's layers: its painted page, its spelling marks (a dot at the body's corner), its highlight.
+	function openBody(highlight: DOMRect[]): DOMRect {
+		const body = new DOMRect(100, 100, 400, 900)
+		const editor = document.createElement("div")
+		const box = boxed(body, "fo-text-edit-box")
+		const spelling = boxed(body)
+		const marks = boxed(body, "fo-text-marks")
+
+		editor.setAttribute("data-fo-text-editor", "")
+		spelling.append(boxed(new DOMRect(100, 100, 1, 1)))
+		marks.append(...highlight.map(rect => boxed(rect)))
+		box.append(boxed(body), spelling, marks)
+		editor.append(box)
+		document.body.append(editor)
+
+		return body
+	}
+
+	it("is what its highlight covers", () => {
+		openBody([new DOMRect(150, 300, 200, 20), new DOMRect(120, 320, 80, 20)])
+
+		const { host } = editing(BODY, 1, 31)
+		const selection = host.selection()
+
+		if (selection === null || selection === "unsupported") throw new Error("no selection")
+
+		expect(host.selectionRect()).toEqual(new DOMRect(120, 300, 230, 40))
+		expect(selection.rect()).toEqual(new DOMRect(120, 300, 230, 40))
+	})
+
+	it("is the body's box while nothing is highlighted", () => {
+		const body = openBody([])
+
+		expect(editing(BODY, 1, 31).host.selectionRect()).toBe(body)
+		expect(editing(BODY, 3, 3).host.selectionRect()).toBeNull()
 	})
 })

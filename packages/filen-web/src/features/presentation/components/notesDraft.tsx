@@ -141,7 +141,8 @@ export function NotesDraft({
 	const canAccept = done !== null && blockedBy === null && !applying && !refused
 	const writing = startable && result === null
 	const shown = done?.text ?? live?.text ?? ""
-	const failure = result?.ok === false && result.error !== "cancelled" && result.error !== "model-unavailable" ? result.error : null
+	// A model that cannot start is explained by its state instead.
+	const failure = startable && result?.ok === false ? result.error : null
 
 	useEffect(() => {
 		if (canAccept) {

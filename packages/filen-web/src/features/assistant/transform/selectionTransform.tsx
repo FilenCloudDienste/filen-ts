@@ -33,6 +33,59 @@ function pointAnchor(x: number, y: number): Anchor {
 	return { getBoundingClientRect: () => new DOMRect(x, y, 0, 0) }
 }
 
+// The editor's box on screen: the root's own, else (a root without one: display: contents) its first child's. Null when
+// neither has one.
+function editorBox(root: HTMLElement): DOMRect | null {
+	for (const element of [root, root.firstElementChild]) {
+		const box = element?.getBoundingClientRect()
+
+		if (box !== undefined && (box.width > 0 || box.height > 0)) {
+			return box
+		}
+	}
+
+	return null
+}
+
+// The part of a rect inside a box, null when it is fully outside. A caret's rect has no width: one on the box's side edge
+// is still inside.
+function within(rect: DOMRect, box: DOMRect): DOMRect | null {
+	if (rect.bottom <= box.top || rect.top >= box.bottom || rect.right < box.left || rect.left > box.right) {
+		return null
+	}
+
+	const left = Math.max(rect.left, box.left)
+	const top = Math.max(rect.top, box.top)
+
+	return new DOMRect(left, top, Math.min(rect.right, box.right) - left, Math.min(rect.bottom, box.bottom) - top)
+}
+
+// What shows of the selection's rect: the part inside the editor's box and inside whatever scrolls around the focus in it
+// (a deck's zoomed slide, or its speaker notes below). Null once all of it is scrolled out.
+function shownPart(rect: DOMRect, root: HTMLElement): DOMRect | null {
+	const box = editorBox(root)
+	let shown = box === null ? rect : within(rect, box)
+
+	for (let element = document.activeElement; shown !== null && element !== null && element !== root; element = element.parentElement) {
+		if (["auto", "scroll"].includes(getComputedStyle(element).overflowY)) {
+			shown = within(shown, element.getBoundingClientRect())
+		}
+	}
+
+	return shown
+}
+
+// Where the shortcut's menu opens: under what shows of the selection, else (all of it scrolled out) at the nearest point
+// of the editor's box. Always inside the window: the menu flips there but never moves back into it.
+function menuPoint(rect: DOMRect, root: HTMLElement): Anchor {
+	const { left, bottom } = shownPart(rect, root) ?? rect
+	const view = new DOMRect(0, 0, window.innerWidth, window.innerHeight)
+	const box = editorBox(root)
+	const bounds = (box === null ? null : within(box, view)) ?? view
+
+	return pointAnchor(Math.min(Math.max(left, bounds.left), bounds.right), Math.min(Math.max(bottom, bounds.top), bounds.bottom))
+}
+
 // The transform around an editor's own element: a box of its own (`className`), so taking the root re-renders this
 // alone, never the editor beside it.
 export function SelectionTransformRoot({
@@ -96,7 +149,7 @@ export function SelectionTransform({ host, root, readOnly }: { host: TransformHo
 	useAction(
 		"app.assistantTransform",
 		event => {
-			if (!offered || !root?.contains(document.activeElement)) {
+			if (!offered || root?.contains(document.activeElement) !== true) {
 				return
 			}
 
@@ -108,7 +161,7 @@ export function SelectionTransform({ host, root, readOnly }: { host: TransformHo
 
 			// Alt+J types a character on a Mac.
 			event.preventDefault()
-			open(pointAnchor(rect.left, rect.bottom))
+			open(menuPoint(rect, root))
 		},
 		IN_EDITORS_AND_FIELDS
 	)
@@ -122,7 +175,8 @@ export function SelectionTransform({ host, root, readOnly }: { host: TransformHo
 		const update = () => {
 			cancelAnimationFrame(frame)
 			frame = requestAnimationFrame(() => {
-				const rect = root.contains(document.activeElement) ? host.selectionRect() : null
+				const selected = root.contains(document.activeElement) ? host.selectionRect() : null
+				const rect = selected === null ? null : shownPart(selected, root)
 				const x = rect === null ? 0 : Math.min(window.innerWidth - BUTTON_PX - 4, rect.right + 4)
 				const y = rect === null ? 0 : Math.max(4, rect.top - BUTTON_PX - 4)
 
@@ -202,7 +256,7 @@ export function SelectionTransform({ host, root, readOnly }: { host: TransformHo
 			{request === null || !onDevice ? null : (
 				<TransformPopover
 					request={request}
-					anchor={() => root?.getBoundingClientRect() ?? null}
+					anchor={() => (root === null ? null : editorBox(root))}
 					onClose={applied => {
 						setRequest(null)
 

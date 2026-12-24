@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { act } from "react"
+import { TextSelection } from "prosemirror-state"
 import { afterEach, describe, expect, it } from "vitest"
 import type { SpellingChecker } from "../core/spelling/checker"
 import { textSpellingMenu } from "../react/presentation/edit/text/spelling"
@@ -95,6 +96,40 @@ describe("PresentationTextEditor spelling", () => {
 
 		expect(spelling.opened).toBe(0)
 		expect(controller?.spelling).toBeUndefined()
+	})
+
+	it("draws the selection's highlight in the marks layer, apart from the spelling's", async () => {
+		const host = document.createElement("div")
+
+		document.body.append(host)
+
+		const session = { ...fakeSession([], []), textSeed: () => Promise.resolve(seedOf("Hello wrold")) }
+		const { root, editing } = await mountEditor(host, {
+			session,
+			spelling: { checker: checker(), options: { defaultLanguage: "en-US" } }
+		})
+
+		await settle()
+
+		const controller = editing.active
+
+		if (controller === undefined) throw new Error("no open body")
+
+		act(() => {
+			controller.dispatch(controller.state.tr.setSelection(TextSelection.create(controller.state.doc, 1, 6)))
+		})
+		await settle()
+
+		const layer = host.querySelector(".fo-text-edit-box > .fo-text-marks")
+		const marks = [...(layer?.children ?? [])]
+
+		expect(marks.length).toBeGreaterThan(0)
+		expect(marks.every(mark => mark instanceof HTMLElement && mark.style.background !== "")).toBe(true)
+		expect(layer?.querySelector("svg")).toBeNull()
+
+		act(() => {
+			root.unmount()
+		})
 	})
 
 	it("checks nothing without a checker", async () => {

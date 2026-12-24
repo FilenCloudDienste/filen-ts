@@ -3,6 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import "@/lib/i18n"
+import { assistant } from "@/locales/en/assistant"
 
 vi.mock("sonner", () => ({ toast: vi.fn() }))
 
@@ -142,6 +143,48 @@ describe("TransformPopover", () => {
 		show("text")
 
 		expect(screen.getByText(/in use in another tab/)).toBeTruthy()
+	})
+
+	it("states a result that never came, without an empty result box", async () => {
+		show("text")
+
+		await finish({ ok: false, error: "failed" })
+		expect(screen.getByText("Couldn't do this. Try again.")).toBeTruthy()
+		expect(document.querySelector("[aria-busy]")).toBeNull()
+
+		fireEvent.click(screen.getByRole("button", { name: "Try again" }))
+		await finish({ ok: true, text: " ", truncated: false, foreignLinks: [] })
+		expect(screen.getByText("The assistant returned nothing. Try again.")).toBeTruthy()
+		expect(document.querySelector("[aria-busy]")).toBeNull()
+	})
+
+	it("keeps the text written before a failure", async () => {
+		show("text")
+		act(() => {
+			pending?.request.onText("Hel")
+		})
+
+		await finish({ ok: false, error: "failed" })
+		expect(screen.getByText("Hel")).toBeTruthy()
+		expect(screen.getByText("Couldn't do this. Try again.")).toBeTruthy()
+	})
+
+	it.each(["model-unavailable", "cancelled"] as const)("states a run that ended as %s with the model still startable", async error => {
+		show("text")
+		modelState({ kind: "downloaded", model: MODEL, idleUnloaded: false })
+
+		await finish({ ok: false, error })
+		expect(screen.getByText("Couldn't do this. Try again.")).toBeTruthy()
+		expect(document.querySelector("[aria-busy]")).toBeNull()
+	})
+
+	it("explains the model's own error when it could not be loaded", async () => {
+		show("text")
+		modelState({ kind: "error", error: "load-failed", model: MODEL })
+
+		await finish({ ok: false, error: "model-unavailable" })
+		expect(screen.getByText(assistant.assistantTransformModelFailed)).toBeTruthy()
+		expect(screen.queryByText("Couldn't do this. Try again.")).toBeNull()
 	})
 
 	it("discards without applying", () => {

@@ -37,9 +37,13 @@ type Settled =
 	| { attempt: number; ok: true; text: string; truncated: boolean; foreignLinks: readonly string[] }
 	| { attempt: number; ok: false; error: Failure }
 
-const FAILURE_KEYS: Readonly<Record<Exclude<Failure, "cancelled" | "model-unavailable">, AssistantKey>> = {
+const FAILURE_KEYS: Readonly<Record<Failure, AssistantKey>> = {
 	"too-long": "assistantTransformTooLong",
 	failed: "assistantTransformFailed",
+	// The model was lost while it wrote and can start again.
+	"model-unavailable": "assistantTransformFailed",
+	// Stopped by something else, such as a newer request: the popover's own stop never settles.
+	cancelled: "assistantTransformFailed",
 	empty: "assistantTransformEmpty",
 	refused: "assistantTransformRefused"
 }
@@ -108,7 +112,7 @@ export function TransformPopover({
 	onClose
 }: {
 	request: TransformRequest
-	// Where to show it when the selection cannot say (an editor's box).
+	// Where to show it when the selection never could say (an editor's box).
 	anchor: () => DOMRect | null
 	// `applied`: the result replaced the selection (focus is in the editor already).
 	onClose: (applied: boolean) => void
@@ -126,6 +130,8 @@ export function TransformPopover({
 	const [changed, setChanged] = useState(false)
 	const [showChanges, setShowChanges] = useState(false)
 	const acceptRef = useRef<HTMLButtonElement | null>(null)
+	// Where the selection was last seen: an edit of the text takes its rect away, and the popover stays where it was.
+	const lastRect = useRef<DOMRect | null>(null)
 	const result = settled?.attempt === attempt ? settled : null
 	const live = streamed?.attempt === attempt ? streamed : null
 
@@ -203,6 +209,12 @@ export function TransformPopover({
 		}
 	}, [canAccept])
 
+	function anchorRect(): DOMRect {
+		lastRect.current = selection.rect() ?? lastRect.current
+
+		return lastRect.current ?? anchor() ?? new DOMRect()
+	}
+
 	function accept(): void {
 		if (done === null || blockedBy !== null) {
 			return
@@ -231,7 +243,7 @@ export function TransformPopover({
 		onClose(true)
 	}
 
-	const failure = result?.ok === false && result.error !== "cancelled" && result.error !== "model-unavailable" ? result.error : null
+	const failure = result?.ok === false ? result.error : null
 	const waitingOnModel = !tooLong && !startable && result === null
 	const writing = !tooLong && startable && result === null
 
@@ -245,7 +257,7 @@ export function TransformPopover({
 			}}
 		>
 			<PopoverContent
-				anchor={{ getBoundingClientRect: () => selection.rect() ?? anchor() ?? new DOMRect() }}
+				anchor={{ getBoundingClientRect: anchorRect }}
 				align="start"
 				aria-label={t("assistantTransformResultLabel")}
 				data-assistant-transform
@@ -287,7 +299,7 @@ export function TransformPopover({
 							/>
 						)}
 					</div>
-				) : (
+				) : shown.length === 0 ? null : (
 					<div
 						className="max-h-64 scrollbar-gutter-stable overflow-auto rounded-lg bg-muted/50 px-2.5 py-2 break-words whitespace-pre-wrap"
 						aria-busy={writing}

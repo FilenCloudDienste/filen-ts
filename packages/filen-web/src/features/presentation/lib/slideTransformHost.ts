@@ -19,7 +19,9 @@ function paintedSelectionRect(): DOMRect | null {
 		return null
 	}
 
-	const marks = [...(box.children[1]?.children ?? [])].map(mark => mark.getBoundingClientRect()).filter(rect => rect.width > 0)
+	const marks = [...(box.querySelector(".fo-text-marks")?.children ?? [])]
+		.map(mark => mark.getBoundingClientRect())
+		.filter(rect => rect.width > 0)
 
 	if (marks.length === 0) {
 		return box.getBoundingClientRect()

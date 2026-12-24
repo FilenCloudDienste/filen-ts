@@ -117,4 +117,13 @@ describe("the speaker notes draft", () => {
 		)
 		expect(commands).toEqual([])
 	})
+
+	it.each(["model-unavailable", "cancelled"] as const)("states a draft that ended as %s with the model still startable", async error => {
+		outcome = { ok: false, error }
+		useAssistantStore.setState({ modelState: { kind: "downloaded", model: MODEL, idleUnloaded: false } })
+		mount()
+
+		expect(await screen.findByText(assistant.assistantTransformFailed)).toBeTruthy()
+		expect(screen.getByRole("button", { name: assistant.assistantTransformTryAgain })).toBeTruthy()
+	})
 })

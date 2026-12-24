@@ -1059,6 +1059,7 @@ export function PresentationTextEditor({
 				/>
 				<div
 					ref={marksRef}
+					className="fo-text-marks"
 					style={{ position: "absolute", inset: 0, pointerEvents: "none" }}
 				/>
 			</div>
