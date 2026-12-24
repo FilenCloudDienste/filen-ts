@@ -29,6 +29,7 @@ import {
 	setTransferPaused,
 	setTransfersPaused
 } from "@/features/transfers/lib/control"
+import { onTransferCancel } from "@/features/transfers/lib/transferStops"
 import { useTransfersStore } from "@/features/transfers/store/useTransfersStore"
 import { getCopyJob, getDriveJob, useDriveJobsStore } from "@/features/transfers/store/useDriveJobsStore"
 import { createCopyJob } from "@/features/drive/lib/copy.logic"
@@ -50,6 +51,22 @@ describe("cancelTransfer", () => {
 
 		cancelTransfer("t1")
 
+		expect(sdkCancel.mock.calls).toEqual([["t1"]])
+	})
+
+	it("hands the cancel to work that takes it itself, until that work ends", () => {
+		const stop = vi.fn()
+		const release = onTransferCancel("t1", stop)
+
+		useTransfersStore.setState({ transfers: [makeTransfer({ id: "t1", direction: "upload", status: "uploading" })] })
+
+		cancelActiveTransfers()
+		expect(stop).toHaveBeenCalledTimes(1)
+		expect(sdkCancel).not.toHaveBeenCalled()
+
+		release()
+		cancelTransfer("t1")
+		expect(stop).toHaveBeenCalledTimes(1)
 		expect(sdkCancel.mock.calls).toEqual([["t1"]])
 	})
 

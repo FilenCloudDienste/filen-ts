@@ -5,7 +5,6 @@ import { narrowToAnyFile } from "@/features/drive/lib/download"
 import { takenNamesInDirectory } from "@/features/drive/lib/nameTaken"
 import { checkUploadQuota } from "@/features/drive/lib/quota"
 import { driveListingQueryUpdate } from "@/features/drive/queries/drive"
-import { cancelTransfer } from "@/features/transfers/lib/control"
 import { transferById, useTransfersStore } from "@/features/transfers/store/useTransfersStore"
 import { watchState } from "@/features/videos/lib/watchState"
 import { exporter } from "@/features/preview/videoEdit/exportClient"
@@ -44,8 +43,12 @@ export function videoSaveDeps(): VideoSaveDeps {
 		transfers: useTransfersStore.getState(),
 		isPaused: id => transferById(useTransfersStore.getState().transfers, id)?.paused === true,
 		waitingForTurn: waitingForFileTurn,
+		waitingForNetwork: id => transferById(useTransfersStore.getState().transfers, id)?.retryState !== undefined,
 		uploadedBytes: id => transferById(useTransfersStore.getState().transfers, id)?.bytesTransferred ?? 0,
-		cancelTransfer,
+		// Never control.ts's, which hands a cancel of this row to the save (transferStops.ts).
+		cancelTransfer: id => {
+			void sdkApi.cancelTransfer(id)
+		},
 		rebaseWatchState: params => watchState.rebaseEdited(params),
 		// The screen stays on, and the desktop app keeps rendering this window at full speed while it is hidden.
 		keepAwake: () => {

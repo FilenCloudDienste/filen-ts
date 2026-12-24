@@ -1,13 +1,16 @@
 import type { File as SdkFile } from "@filen/sdk-rs"
 import { driveItemName, type QuotaVerdict } from "@filen/shared"
-import { asDirectoryOrFile, type DriveItem } from "@/features/drive/lib/item"
+import { abortSavePort, SAVE_PORT_SETTLE_MS } from "@filen/shared/savePort"
+import { asDirectoryOrFile, narrowItem, type DriveItem } from "@/features/drive/lib/item"
 import { editedCopyName } from "@/features/drive/lib/copyName"
-import { editedSaveTimes, runPreviewSave, withOwnDirectory, type PreviewSaveDeps } from "@/features/drive/lib/previewSave.logic"
+import { editedSaveTimes, outOfTrash, runPreviewSave, withOwnDirectory, type PreviewSaveDeps } from "@/features/drive/lib/previewSave.logic"
 import { settleTransferFailure } from "@/features/transfers/lib/settle"
+import { onTransferCancel } from "@/features/transfers/lib/transferStops"
 import type { Transfer, TransfersStore } from "@/features/transfers/store/useTransfersStore"
 import type { EncodeCapabilities } from "@/lib/media/playback/capabilities.logic"
 import type { ActionOutcome } from "@/lib/actions/outcome"
 import { log } from "@/lib/log"
+import { asErrorDTO, ErrorWithDTO, plainErrorDTO } from "@/lib/sdk/errors"
 import { exportBlockers, planExport, plannedRanges, sourceToOutputTime, type PlanContext } from "@/features/preview/videoEdit/lib/plan"
 import { containerMime, videoSaveTargets } from "@/features/preview/videoEdit/lib/targets"
 import type { Exporter } from "@/features/preview/videoEdit/exportClient"
@@ -29,19 +32,23 @@ import type {
 // save ends so two copies never take the same one), then the export worker writing into the SDK worker's upload over
 // a save port, as a transfer row (progress, ETA, cancel, pause; sign-out cancels it; a running row keeps the tab from
 // closing unasked). The storage pre-flight runs on the estimate (+10 %), never handed to the upload as a size. The
-// upload only finishes once the export committed: a cancel, a failure, a stalled or lost worker all end it without a
-// version. After a new version, the watch state's resume point follows the edit as the worker wrote it.
+// upload only finishes once the export committed: a cancel, a failure, a stall and a worker lost before its commit all
+// end it without a version; a worker lost later changes nothing. After a new version, the watch state's resume point
+// follows the edit as the worker wrote it.
 
 // The quota pre-flight's margin over the plan's estimate.
 const QUOTA_MARGIN = 1.1
 
-// The worker beats every ~250 ms from the start of the export until the upload answered; none for this long means it
-// is gone.
+// The worker beats every ~250 ms from the start of the export until it answers; none for this long means it is gone.
 const HEARTBEAT_LOST_MS = 30_000
 
-// No progress for this long (and the row not paused) is a stall: an export that will not finish. Progress is output
+// No progress for this long (and the row free to move) is a stall: an export that will not finish. Progress is output
 // written while exporting, then the upload's bytes once the export committed.
 export const EXPORT_STALL_MS = 120_000
+
+// How long a worker asked to stop may take to answer before it is given up. It is shared with the other exports running,
+// which end with it.
+const CANCEL_GRACE_MS = 15_000
 
 const WATCHDOG_INTERVAL_MS = 5_000
 
@@ -82,8 +89,11 @@ export interface VideoSaveDeps {
 	isPaused: (transferId: string) => boolean
 	// The transfer row's upload waits for its turn among the desktop host's files at once (never in a browser).
 	waitingForTurn: (transferId: string) => boolean
+	// The SDK holds the transfer row's upload on the network (offline, or sending a failed request again).
+	waitingForNetwork: (transferId: string) => boolean
 	// The bytes the transfer row's upload has sent so far.
 	uploadedBytes: (transferId: string) => number
+	// Cancels the upload under the row's id, if one is open.
 	cancelTransfer: (transferId: string) => void
 	rebaseWatchState: (params: {
 		stableUuid: string
@@ -188,6 +198,11 @@ export function startVideoSave(
 	let cancelRequested = false
 	let cancelRun: (() => void) | null = null
 
+	const cancel = (): void => {
+		cancelRequested = true
+		cancelRun?.()
+	}
+
 	const start = (): Promise<VideoSaveOutcome> => {
 		if (base.type !== "file") {
 			return Promise.resolve(refused("target", "not a file"))
@@ -205,15 +220,19 @@ export function startVideoSave(
 		running.set(id, entry)
 		runningChanged()
 
+		// The row's cancel, a sign-out's included: before its upload is open, the SDK has nothing to cancel under its id.
+		const release = onTransferCancel(id, cancel)
+
 		return runSave(deps, request, id, entry, {
 			progress: progress => {
 				report?.(progress)
 			},
 			cancelled: () => cancelRequested,
-			onRun: cancel => {
-				cancelRun = cancel
+			onRun: stop => {
+				cancelRun = stop
 			}
 		}).finally(() => {
+			release()
 			running.delete(id)
 			runningChanged()
 		})
@@ -222,14 +241,26 @@ export function startVideoSave(
 	return {
 		id,
 		done: start(),
-		cancel: () => {
-			cancelRequested = true
-			cancelRun?.()
-		},
+		cancel,
 		detach: () => {
 			report = undefined
 		}
 	}
+}
+
+// What the watchdog judges a running export by.
+interface Liveness {
+	lastBeat: number
+	lastAdvance: number
+	written: number
+	seconds: number
+	uploaded: number
+	// The export handed over its whole output; only the upload is left.
+	committed: boolean
+	// The worker's answer is in: it beats no more.
+	answered: boolean
+	// When the export was first asked to stop.
+	stoppedAt: number | null
 }
 
 interface SaveHooks {
@@ -299,23 +330,29 @@ async function runSave(
 		return refused("target", `${target} is not offered for this file`)
 	}
 
-	// A file shared out on its own finds its directory now (withOwnDirectory), once: the upload takes what it found.
-	const own = await withOwnDirectory(item, deps.saveDeps.getFile)
+	const stableUuid = target === "inPlace" ? base.data.stableUUID : undefined
+	let own: DriveItem | undefined
 
-	if (own === undefined) {
-		return { status: "remoteChanged", currentUuid: null }
-	}
+	if (stableUuid === undefined) {
+		// A file shared out on its own finds its directory now (withOwnDirectory), once: the upload takes what it found.
+		own = await withOwnDirectory(item, deps.saveDeps.getFile)
 
-	const parent = own.data.parent === deps.rootUuid() ? null : own.data.parent
-
-	// A new version must be of the version the edit was made on.
-	if (target === "inPlace" && base.data.stableUUID !== undefined) {
-		const head = await deps.getFileByStableUuid(base.data.stableUUID)
+		if (own === undefined) {
+			return { status: "remoteChanged", currentUuid: null }
+		}
+	} else {
+		// A new version must be of the version the edit was made on, under the name and in the directory it has by now: a
+		// rename or a move since the editor opened keeps the version.
+		const head = await deps.getFileByStableUuid(stableUuid)
 
 		if (head?.uuid !== base.data.uuid) {
 			return { status: "remoteChanged", currentUuid: head?.uuid ?? null }
 		}
+
+		own = narrowItem(outOfTrash(head))
 	}
+
+	const parent = own.data.parent === deps.rootUuid() ? null : own.data.parent
 
 	if (hooks.cancelled()) {
 		return { status: "cancelled" }
@@ -331,7 +368,7 @@ async function runSave(
 	const row: Omit<Transfer, "paused"> = {
 		id,
 		direction: "upload",
-		name: copyName ?? name,
+		name: copyName ?? driveItemName(asDirectoryOrFile(own)),
 		size: plan.estimateBytes,
 		bytesTransferred: 0,
 		status: "uploading",
@@ -346,8 +383,20 @@ async function runSave(
 	const source = new MessageChannel()
 	const token = crypto.randomUUID()
 	const started = deps.now()
-	const liveness = { lastBeat: started, lastAdvance: started, written: -1, seconds: -1, uploaded: -1, committed: false }
+	const liveness: Liveness = {
+		lastBeat: started,
+		lastAdvance: started,
+		written: -1,
+		seconds: -1,
+		uploaded: -1,
+		committed: false,
+		answered: false,
+		stoppedAt: null
+	}
 	let stalled: VideoSaveErrorCode | null = null
+	// Asked to stop: ends a storage check still under way, during which nothing reads the save port, so a worker waiting to
+	// write could not answer its cancel.
+	const stopped = Promise.withResolvers<null>()
 
 	try {
 		await deps.openSourcePort(source.port1, item, token)
@@ -383,10 +432,26 @@ async function runSave(
 				hooks.progress(exportProgressOf(progress, now - started))
 			}
 		)
-		const stop = (): void => {
+		// Its source reads end too: a healthy worker waiting on one answers at once.
+		const stopExport = (): void => {
+			liveness.stoppedAt ??= deps.now()
 			run.cancel()
+			deps.cancelSourceReads(token)
+		}
+		const stop = (): void => {
+			stopExport()
+			stopped.resolve(null)
 			deps.cancelTransfer(id)
 		}
+		const answer = run.result.then(result => {
+			liveness.answered = true
+
+			if (result.status === "done" || (result.status === "error" && result.cause === "upload")) {
+				liveness.committed = true
+			}
+
+			return result
+		})
 
 		hooks.onRun(stop)
 
@@ -408,32 +473,55 @@ async function runSave(
 
 				liveness.lastBeat = Math.min(now, liveness.lastBeat + missed)
 				liveness.lastAdvance = Math.min(now, liveness.lastAdvance + missed)
+
+				if (liveness.stoppedAt !== null) {
+					liveness.stoppedAt = Math.min(now, liveness.stoppedAt + missed)
+				}
 			}
 
-			if (now - liveness.lastBeat > HEARTBEAT_LOST_MS) {
-				stalled = "workerLost"
+			// Asked to stop, by a verdict here or a cancel: that stands. The transfer's cancel is sent again, since one sent
+			// before the upload registered reached nothing.
+			if (liveness.stoppedAt !== null) {
+				deps.cancelTransfer(id)
+
+				if (now - liveness.stoppedAt > CANCEL_GRACE_MS) {
+					run.abandon()
+				}
+
+				return
+			}
+
+			if (!liveness.answered && now - liveness.lastBeat > HEARTBEAT_LOST_MS) {
+				// Past its commit the upload needs nothing more from the worker, and decides alone.
+				if (!liveness.committed) {
+					stalled = "workerLost"
+					stop()
+				}
+
+				run.abandon()
+
+				return
+			}
+
+			// Ended without a commit: a paused or queued upload would not notice that its writer is gone.
+			if (liveness.answered && !liveness.committed) {
 				stop()
 
 				return
 			}
 
-			// A paused row, or one whose upload waits for its turn, makes no progress by design: its stall window starts
-			// over once it moves again.
-			if (deps.isPaused(id) || deps.waitingForTurn(id)) {
+			// A paused row, or one whose upload waits for its turn or for the network, makes no progress by design: its
+			// stall window starts over once it moves again.
+			if (deps.isPaused(id) || deps.waitingForTurn(id) || deps.waitingForNetwork(id)) {
 				liveness.lastAdvance = now
 
 				return
 			}
 
+			let stallMs = EXPORT_STALL_MS
+
 			if (liveness.committed) {
 				const uploaded = deps.uploadedBytes(id)
-
-				// Every byte is up: the upload is finishing the file (bounded by the save port's own settle wait).
-				if (uploaded >= liveness.written) {
-					liveness.lastAdvance = now
-
-					return
-				}
 
 				if (uploaded !== liveness.uploaded) {
 					liveness.uploaded = uploaded
@@ -441,9 +529,15 @@ async function runSave(
 
 					return
 				}
+
+				// Every byte is up: the upload is finishing the file, which gets as long as the worker waits for it. Bounded
+				// here too, since the worker's own wait ends without ending the upload.
+				if (uploaded >= liveness.written) {
+					stallMs = SAVE_PORT_SETTLE_MS
+				}
 			}
 
-			if (now - liveness.lastAdvance > EXPORT_STALL_MS) {
+			if (now - liveness.lastAdvance > stallMs) {
 				stalled = "stalled"
 				stop()
 			}
@@ -454,7 +548,18 @@ async function runSave(
 
 		try {
 			const upload = runPreviewSave(
-				{ ...deps.saveDeps, checkQuota: deps.checkQuota },
+				{
+					...deps.saveDeps,
+					checkQuota: async needed => {
+						const verdict = await Promise.race([stopped.promise, deps.checkQuota(needed)])
+
+						if (verdict === null) {
+							throw new ErrorWithDTO(plainErrorDTO("stopped before the upload", "Cancelled"))
+						}
+
+						return verdict
+					}
+				},
 				{
 					item: own,
 					// Queued with the other transfers under the desktop app's files at once, unlike an editor's save.
@@ -463,21 +568,37 @@ async function runSave(
 					times: editedSaveTimes(item, deps.now()),
 					mime: containerMime(plan.container)
 				}
-			).then(outcome => {
-				// Refused or failed before the export finished: it stops writing into a port nobody reads.
-				if (outcome.status === "error") {
-					run.cancel()
-				}
+			)
+				.catch((error: unknown): ActionOutcome<DriveItem> => {
+					// Only the storage check rejects, the port still here.
+					abortSavePort(save.port2, "cancelled")
 
-				return outcome
-			})
+					return { status: "error", dto: asErrorDTO(error) }
+				})
+				.then(outcome => {
+					// Refused or failed before the export finished: it stops writing into a port nobody reads.
+					if (outcome.status === "error") {
+						stopExport()
+					}
 
-			;[uploaded, exported] = await Promise.all([upload, run.result])
+					return outcome
+				})
+
+			;[uploaded, exported] = await Promise.all([upload, answer])
 		} finally {
 			deps.clearInterval(watchdog)
 		}
 
-		return await settle(deps, request, { id, uploaded, exported, stalled, plan, copyName, cancelled: hooks.cancelled() })
+		return await settle(deps, request, {
+			id,
+			uploaded,
+			exported,
+			committed: liveness.committed,
+			stalled,
+			plan,
+			copyName,
+			cancelled: hooks.cancelled()
+		})
 	} catch (error) {
 		// Ports never handed over (the source could not be opened) are closed here; handed-over ones are their holders'.
 		save.port1.close()
@@ -500,6 +621,8 @@ async function settle(
 		id: string
 		uploaded: ActionOutcome<DriveItem>
 		exported: ExportWorkerResult
+		// The export handed over its whole output, whatever its worker answered after.
+		committed: boolean
 		stalled: VideoSaveErrorCode | null
 		plan: ReturnType<typeof planExport>
 		copyName: string | null
@@ -518,9 +641,12 @@ async function settle(
 		transfers.settle(id, "done")
 		transfers.setItem(id, uploaded.item)
 
-		if (exported.status === "done") {
-			transfers.setSize(id, exported.bytes)
-		} else {
+		// The row held the estimate until now.
+		if (saved.type === "file") {
+			transfers.setSize(id, Number(saved.data.size))
+		}
+
+		if (exported.status !== "done") {
 			log.warn("video-edit", "the upload made the file but the export worker did not report done", exported)
 		}
 
@@ -543,26 +669,10 @@ async function settle(
 		return failed(stalled, exported)
 	}
 
-	if (exported.status === "error") {
-		if (exported.refusal !== null) {
-			transfers.settle(id, "error")
-
-			return refused(exported.refusal, exported.message)
-		}
-
-		if (uploaded.dto.kind === "MaxStorageReached") {
-			transfers.settle(id, "cancelled")
-			transfers.remove(id)
-
-			return refused("quota", uploaded.dto.message)
-		}
-
+	if (exported.status === "error" && exported.refusal !== null) {
 		transfers.settle(id, "error")
 
-		return failed(
-			exported.cause === "workerLost" ? "workerLost" : exported.cause === "upload" ? "uploadFailed" : "unknown",
-			exported.message
-		)
+		return refused(exported.refusal, exported.message)
 	}
 
 	if (uploaded.dto.kind === "MaxStorageReached") {
@@ -570,6 +680,13 @@ async function settle(
 		transfers.remove(id)
 
 		return refused("quota", uploaded.dto.message)
+	}
+
+	// The export's own failure, which ended the upload as cancelled. After the commit only the upload's end counts.
+	if (exported.status === "error" && !result.committed) {
+		transfers.settle(id, "error")
+
+		return failed(exported.cause === "workerLost" ? "workerLost" : "unknown", exported.message)
 	}
 
 	// A cancel (the editor's, the row's, a sign-out) drops the row; anything else (the upload failed, which stopped the

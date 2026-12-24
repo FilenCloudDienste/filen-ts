@@ -2,6 +2,7 @@ import { isJobRunning } from "@filen/shared"
 import { sdkApi } from "@/lib/sdk/client"
 import { desktopBridge } from "@/lib/desktop"
 import { cancelSwDownload, notePickedFileCancel, notePickedFilePaused } from "@/features/drive/lib/saveDownload"
+import { stopTransferWork } from "@/features/transfers/lib/transferStops"
 import {
 	isActiveTransfer,
 	isDirectoryRunRow,
@@ -102,6 +103,10 @@ export function cancelTransfers(ids: readonly string[]): void {
 			// Keeps what the job already made; trashing it is an explicit choice made elsewhere.
 			requestJobCancel(id, "keep")
 
+			continue
+		}
+
+		if (stopTransferWork(id)) {
 			continue
 		}
 

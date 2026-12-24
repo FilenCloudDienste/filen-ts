@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest"
 import type { File as SdkFile } from "@filen/sdk-rs"
 import { savePortReader, savePortWriter, SavePortAbortedError } from "@filen/shared/savePort"
 import type { QuotaVerdict } from "@filen/shared"
+import { ErrorWithDTO, type ErrorDTO } from "@/lib/sdk/errors"
 import { narrowItem, type DriveItem } from "@/features/drive/lib/item"
 import {
 	exportProgressOf,
@@ -13,6 +14,7 @@ import {
 import type { Exporter } from "@/features/preview/videoEdit/exportClient"
 import type { ExportWorkerProgress, ExportWorkerResult, StartExportArgs } from "@/features/preview/videoEdit/worker/exportApi"
 import type { TimeRange, VideoEditRecipe, VideoSourceInfo } from "@/features/preview/videoEdit/types"
+import { stopTransferWork } from "@/features/transfers/lib/transferStops"
 import { ALL_ENCODERS, NO_WEBCODECS, recipeFor, sourceInfo } from "@/tests/support/videoEditRecipe"
 import { testUuid } from "@/tests/support/uuid"
 
@@ -54,6 +56,8 @@ function item(name = "clip.mp4"): DriveItem {
 	return narrowItem(sdkFile({}, name))
 }
 
+const CANCELLED: ErrorDTO = { species: "sdk", kind: "Cancelled", label: "Cancelled", message: "cancelled" }
+
 interface Upload {
 	parent: string | null
 	name: string
@@ -73,6 +77,11 @@ function fakeExporter(
 		failCause?: "upload" | "workerLost"
 		silent?: boolean
 		hang?: boolean
+		// Neither writes nor answers, not even its cancel: only abandon() ends the run.
+		deaf?: boolean
+		// What the worker answers right after its commit, the upload still running (the save port's settle wait ran out,
+		// or the worker died).
+		answer?: ExportWorkerResult
 		// What the worker reports once the upload answered, in place of "done" (a worker that died meanwhile).
 		after?: ExportWorkerResult
 		// The ranges the worker reports writing (default: the recipe's).
@@ -81,12 +90,14 @@ function fakeExporter(
 ): Exporter & {
 	runs: StartExportArgs[]
 	cancels: number
+	abandons: number
 	progress: ((progress: ExportWorkerProgress) => unknown) | null
 } {
 	const runs: StartExportArgs[] = []
 	const self = {
 		runs,
 		cancels: 0,
+		abandons: 0,
 		progress: null as ((progress: ExportWorkerProgress) => unknown) | null,
 		run(args: StartExportArgs, onProgress: (progress: ExportWorkerProgress) => unknown) {
 			runs.push(args)
@@ -94,11 +105,16 @@ function fakeExporter(
 
 			const writer = savePortWriter(args.output)
 			const cancelled = Promise.withResolvers<undefined>()
+			const abandoned = Promise.withResolvers<ExportWorkerResult>()
 			let stopped = false
 			// Read through a call: the cancel sets it while the loop awaits.
 			const isStopped = (): boolean => stopped
 			const result = (async (): Promise<ExportWorkerResult> => {
 				writer.announce()
+
+				if (options.deaf === true) {
+					return await abandoned.promise
+				}
 
 				if (options.hang === true) {
 					await cancelled.promise
@@ -149,8 +165,16 @@ function fakeExporter(
 						})
 					}
 
+					if (options.answer !== undefined) {
+						return options.answer
+					}
+
 					const bounds = options.bounds ?? [...args.recipe.keep]
-					const made = await writer.uploaded
+					const made = await Promise.race([writer.uploaded, abandoned.promise])
+
+					if (typeof made === "object") {
+						return made
+					}
 
 					if (options.after !== undefined) {
 						return options.after
@@ -177,6 +201,14 @@ function fakeExporter(
 					self.cancels++
 					stopped = true
 					cancelled.resolve(undefined)
+				},
+				abandon: () => {
+					self.abandons++
+					abandoned.resolve(
+						isStopped() && options.deaf === true
+							? { status: "cancelled" }
+							: { status: "error", message: "no answer", refusal: null, cause: "workerLost" }
+					)
 				}
 			}
 		}
@@ -202,6 +234,8 @@ function harness(
 		quota?: QuotaVerdict
 		// Holds the upload after it read every byte, before it makes the file (a slow uplink finishing).
 		uploadGate?: Promise<unknown>
+		// The row's cancel ends the upload with the SDK's own error, whether it is reading or finishing.
+		rowCancels?: boolean
 	} = {}
 ): Harness {
 	const uploads: Upload[] = []
@@ -212,6 +246,10 @@ function harness(
 	const exporter = fakeExporter(overrides.exporterOptions)
 	const clock: Harness["clock"] = { now: 1_000_000, tick: null }
 	const awake = { held: 0 }
+	const rowCancelled = Promise.withResolvers<never>()
+
+	rowCancelled.promise.catch(() => undefined)
+
 	const deps: VideoSaveDeps = {
 		isOnline: () => true,
 		encodeCapabilities: () => Promise.resolve(ALL_ENCODERS),
@@ -232,21 +270,33 @@ function harness(
 				uploads.push(upload)
 
 				try {
-					for (let chunk = await reader.read(); chunk !== undefined; chunk = await reader.read()) {
+					const read = () => Promise.race([reader.read(), rowCancelled.promise])
+
+					for (let chunk = await read(); chunk !== undefined; chunk = await read()) {
 						upload.bytes += chunk.length
 					}
 				} catch (error) {
 					upload.error = error
+
+					if (error instanceof ErrorWithDTO) {
+						reader.abort("cancelled")
+
+						throw error
+					}
 
 					// As the SDK reports an aborted upload.
 					throw Object.assign(new Error("Cancelled"), { kind: "Cancelled" })
 				}
 
 				try {
-					await overrides.uploadGate
-				} catch {
+					await Promise.race([overrides.uploadGate, rowCancelled.promise])
+				} catch (error) {
 					// Cancelled while finishing: no file, as the SDK answers the writer.
 					reader.settled(false)
+
+					if (error instanceof ErrorWithDTO) {
+						throw error
+					}
 
 					throw Object.assign(new Error("Cancelled"), { kind: "Cancelled" })
 				}
@@ -263,8 +313,13 @@ function harness(
 		transfers: store,
 		isPaused: () => false,
 		waitingForTurn: () => false,
+		waitingForNetwork: () => false,
 		uploadedBytes: () => uploads.at(-1)?.bytes ?? 0,
-		cancelTransfer: vi.fn(),
+		cancelTransfer: vi.fn(() => {
+			if (overrides.rowCancels === true) {
+				rowCancelled.reject(new ErrorWithDTO(CANCELLED))
+			}
+		}),
 		rebaseWatchState: rebase,
 		keepAwake: () => {
 			awake.held++
@@ -298,6 +353,39 @@ function save(
 ) {
 	return startVideoSave(h.deps, { item: file, recipe, info: INFO, target, copySuffix: n => (n === 1 ? "edited" : `edited ${String(n)}`) })
 }
+
+// Watchdog ticks 5 s apart; `beat` keeps the worker's heartbeat going with the same figures.
+function ticks(h: Harness, count: number, beat?: ExportWorkerProgress["phase"]): void {
+	for (let index = 0; index < count; index++) {
+		h.clock.now += 5_000
+
+		if (beat !== undefined) {
+			h.exporter.progress?.({ outputSeconds: 3, outputDuration: 3, bytesWritten: 3 * 1024 * 1024, phase: beat })
+		}
+
+		h.clock.tick?.()
+	}
+}
+
+const MINUTE = 12
+
+async function watched(h: Harness): Promise<void> {
+	await vi.waitFor(() => {
+		expect(h.clock.tick).not.toBeNull()
+	})
+}
+
+// The export handed every byte over and committed; the upload is still held.
+async function committed(h: Harness): Promise<void> {
+	await vi.waitFor(() => {
+		expect(h.uploads[0]?.bytes).toBe(3 * 1024 * 1024)
+	})
+	// The worker's answer, when it gives one at once, has arrived.
+	await new Promise(resolve => setTimeout(resolve, 5))
+}
+
+const UPLOAD_UNANSWERED: ExportWorkerResult = { status: "error", message: "the upload did not finish", refusal: null, cause: "upload" }
+const WORKER_LOST: ExportWorkerResult = { status: "error", message: "the export worker stopped", refusal: null, cause: "workerLost" }
 
 describe("startVideoSave refusals", () => {
 	it("refuses offline before anything starts", async () => {
@@ -402,6 +490,30 @@ describe("startVideoSave", () => {
 		expect(rebase.previous.uuid).toBe(ORIGINAL)
 		expect(rebase.map(25)).toBe(15)
 		expect(rebase.map(5)).toBeNull()
+	})
+
+	it("makes the new version under the name and in the directory the file has by now", async () => {
+		const elsewhere = testUuid("elsewhere")
+		const patched = vi.fn()
+		const h = harness({
+			getFileByStableUuid: () => Promise.resolve(sdkFile({ parent: elsewhere }, "renamed.mp4"))
+		})
+
+		h.deps.saveDeps.patchListing = patched
+
+		expect((await save(h).done).status).toBe("done")
+		expect(h.uploads[0]).toMatchObject({ parent: elsewhere, name: "renamed.mp4" })
+		expect(h.store.add).toHaveBeenCalledWith(expect.objectContaining({ name: "renamed.mp4", parentUuid: elsewhere }))
+		expect(patched).toHaveBeenCalledExactlyOnceWith(elsewhere, expect.any(Function), { writeNow: true })
+	})
+
+	it("makes the new version of a file trashed meanwhile in the directory it was in", async () => {
+		const h = harness({
+			getFileByStableUuid: () => Promise.resolve(sdkFile({ parent: "trash", trashedFrom: PARENT }))
+		})
+
+		expect((await save(h).done).status).toBe("done")
+		expect(h.uploads[0]?.parent).toBe(PARENT)
 	})
 
 	it("saves a copy under a free name, leaving the watch state alone", async () => {
@@ -662,6 +774,410 @@ describe("startVideoSave", () => {
 		})
 
 		expect(await save(failing).done).toEqual({ status: "error", code: "uploadFailed" })
+	})
+})
+
+describe("a worker that never answers", () => {
+	it("is given up as lost at once when its heartbeat stopped, and everything held is released", async () => {
+		const h = harness({ exporterOptions: { deaf: true }, rowCancels: true })
+		const handle = save(h)
+
+		await watched(h)
+		ticks(h, 10)
+
+		expect(await handle.done).toEqual({ status: "error", code: "workerLost" })
+		expect(h.exporter.abandons).toBeGreaterThan(0)
+		expect(h.deps.cancelTransfer).toHaveBeenCalled()
+		expect(h.store.settle).toHaveBeenCalledWith(handle.id, "error")
+		expect(h.awake.held).toBe(0)
+		expect(h.clock.tick).toBeNull()
+		expect(isVideoExportRunning(STABLE)).toBe(false)
+	})
+
+	it("is asked to stop first when it only stalled, and given up once it does not answer", async () => {
+		const h = harness({ exporterOptions: { deaf: true }, rowCancels: true })
+		const handle = save(h)
+
+		await watched(h)
+
+		for (let index = 0; index < 60 && h.exporter.cancels === 0; index++) ticks(h, 1, "exporting")
+
+		expect(h.exporter.cancels).toBe(1)
+		// Its reads of the original end, so a healthy worker waiting on one can answer.
+		expect(h.deps.cancelSourceReads).toHaveBeenCalledTimes(1)
+		expect(h.exporter.abandons).toBe(0)
+
+		// The heartbeat stops meanwhile: the first verdict stands.
+		ticks(h, 2)
+		expect(h.exporter.cancels).toBe(1)
+		expect(h.exporter.abandons).toBe(0)
+		ticks(h, 8)
+
+		expect(await handle.done).toEqual({ status: "error", code: "stalled" })
+		expect(h.awake.held).toBe(0)
+	})
+
+	it("does not hold up a cancel: the save ends as cancelled", async () => {
+		const h = harness({ exporterOptions: { deaf: true }, rowCancels: true })
+		const handle = save(h)
+
+		await watched(h)
+		handle.cancel()
+		ticks(h, 2, "exporting")
+
+		expect(h.exporter.abandons).toBe(0)
+
+		ticks(h, 3, "exporting")
+
+		expect(await handle.done).toEqual({ status: "cancelled" })
+		expect(h.store.settle).toHaveBeenCalledWith(handle.id, "cancelled")
+		expect(h.store.remove).toHaveBeenCalledWith(handle.id)
+		expect(h.awake.held).toBe(0)
+	})
+
+	it("does not hold up a failed upload", async () => {
+		const h = harness({
+			exporterOptions: { deaf: true },
+			saveDeps: {
+				uploadFileBytes: () => Promise.reject(new Error("unused")),
+				uploadFileFromPort: () => Promise.reject(new Error("network gone")),
+				patchListing: vi.fn(),
+				rootUuid: ROOT
+			}
+		})
+		const handle = save(h)
+
+		await vi.waitFor(() => {
+			expect(h.exporter.cancels).toBe(1)
+		})
+		expect(h.deps.cancelSourceReads).toHaveBeenCalledTimes(1)
+		ticks(h, 5)
+
+		expect(await handle.done).toEqual({ status: "error", code: "uploadFailed" })
+	})
+
+	it("is not given up over time the page itself was suspended", async () => {
+		const h = harness({ exporterOptions: { deaf: true }, rowCancels: true })
+		const handle = save(h)
+
+		await watched(h)
+		handle.cancel()
+		h.clock.now += 600_000
+		h.clock.tick?.()
+
+		expect(h.exporter.abandons).toBe(0)
+
+		ticks(h, 5)
+
+		expect(await handle.done).toEqual({ status: "cancelled" })
+	})
+
+	it("is never given up when it answers its cancel", async () => {
+		const h = harness({ exporterOptions: { chunks: 50 } })
+		const handle = save(h)
+
+		await vi.waitFor(() => {
+			expect(h.uploads[0]?.bytes ?? 0).toBeGreaterThan(0)
+		})
+		handle.cancel()
+
+		expect(await handle.done).toEqual({ status: "cancelled" })
+		expect(h.exporter.abandons).toBe(0)
+	})
+})
+
+describe("a row that makes no progress by design", () => {
+	it.each(["exporting", "committed"] as const)("calls no stall while the SDK holds the upload on the network (%s)", async phase => {
+		const gate = Promise.withResolvers<undefined>()
+		let offline = true
+		const h = harness({
+			exporterOptions: phase === "exporting" ? { hang: true } : {},
+			waitingForNetwork: () => offline,
+			uploadGate: gate.promise,
+			// Bytes are left to send in both phases.
+			uploadedBytes: () => 1000,
+			rowCancels: true
+		})
+		const handle = save(h)
+
+		await watched(h)
+
+		if (phase === "committed") await committed(h)
+
+		ticks(h, 15 * MINUTE, phase)
+
+		expect(h.exporter.cancels).toBe(0)
+		expect(h.deps.cancelTransfer).not.toHaveBeenCalled()
+
+		// Back online: a full stall window starts then.
+		offline = false
+		ticks(h, 2 * MINUTE, phase)
+
+		expect(h.exporter.cancels).toBe(0)
+
+		ticks(h, 2, phase)
+
+		expect(await handle.done).toEqual({ status: "error", code: "stalled" })
+	})
+
+	it.each(["isPaused", "waitingForTurn", "waitingForNetwork"] as const)(
+		"keeps a committed export's upload once its worker answered without it (%s)",
+		async held => {
+			const gate = Promise.withResolvers<undefined>()
+			let holding = true
+			const h = harness({
+				exporterOptions: { answer: UPLOAD_UNANSWERED },
+				uploadGate: gate.promise,
+				uploadedBytes: () => 0,
+				[held]: () => holding
+			})
+			const handle = save(h)
+
+			await committed(h)
+			ticks(h, 15 * MINUTE)
+
+			expect(h.exporter.cancels).toBe(0)
+			expect(h.deps.cancelTransfer).not.toHaveBeenCalled()
+
+			holding = false
+			ticks(h, MINUTE)
+			gate.resolve(undefined)
+
+			expect(await handle.done).toMatchObject({ status: "done", item: { data: { uuid: SAVED } } })
+			expect(h.store.settle).toHaveBeenCalledWith(handle.id, "done")
+			// The file's size, which this worker never said, in place of the estimate.
+			expect(h.store.setSize).toHaveBeenCalledWith(handle.id, 3 * 1024 * 1024)
+		}
+	)
+
+	it("lets the upload decide after a worker died past its commit", async () => {
+		const gate = Promise.withResolvers<undefined>()
+		const h = harness({ exporterOptions: { answer: WORKER_LOST }, uploadGate: gate.promise })
+		const handle = save(h)
+
+		await committed(h)
+		ticks(h, 2 * MINUTE)
+
+		expect(h.deps.cancelTransfer).not.toHaveBeenCalled()
+
+		gate.resolve(undefined)
+
+		expect(await handle.done).toMatchObject({ status: "done" })
+	})
+
+	it("lets the upload decide when the worker goes silent past its commit", async () => {
+		const gate = Promise.withResolvers<undefined>()
+		const h = harness({ uploadGate: gate.promise, rowCancels: true })
+		const handle = save(h)
+
+		await committed(h)
+		ticks(h, MINUTE)
+
+		// The worker is given up, its upload is not.
+		expect(h.exporter.abandons).toBeGreaterThan(0)
+		expect(h.exporter.cancels).toBe(0)
+		expect(h.deps.cancelTransfer).not.toHaveBeenCalled()
+
+		gate.resolve(undefined)
+
+		expect(await handle.done).toMatchObject({ status: "done", item: { data: { uuid: SAVED } } })
+		expect(h.store.settle).toHaveBeenCalledWith(handle.id, "done")
+		expect(h.store.setSize).toHaveBeenCalledWith(handle.id, 3 * 1024 * 1024)
+	})
+
+	it.each([
+		["workerLost", WORKER_LOST, { status: "error", code: "workerLost" }],
+		["refused", { status: "error", message: "codec", refusal: "codec" }, { status: "refused", reason: "codec" }]
+	] as [string, ExportWorkerResult, unknown][])(
+		"ends a paused upload whose export ended before its commit, for the export's reason (%s)",
+		async (_label, answer, outcome) => {
+			const h = harness({ isPaused: () => true, rowCancels: true })
+
+			// A paused upload does not notice that its writer is gone.
+			h.deps.exporter = {
+				run: () => ({ result: Promise.resolve(answer), cancel: vi.fn(), abandon: vi.fn() })
+			}
+
+			const handle = save(h)
+
+			await watched(h)
+			await vi.waitFor(() => {
+				expect(h.uploads).toHaveLength(1)
+			})
+			ticks(h, 1)
+
+			expect(await handle.done).toEqual(outcome)
+			expect(h.store.settle).toHaveBeenCalledWith(handle.id, "error")
+		}
+	)
+
+	it("ends an upload that hangs once every byte is up", async () => {
+		const gate = Promise.withResolvers<undefined>()
+		const h = harness({ exporterOptions: { answer: UPLOAD_UNANSWERED }, uploadGate: gate.promise, rowCancels: true })
+		const handle = save(h)
+
+		await committed(h)
+		ticks(h, 9 * MINUTE)
+
+		expect(h.deps.cancelTransfer).not.toHaveBeenCalled()
+
+		ticks(h, 2 * MINUTE)
+
+		expect(await handle.done).toEqual({ status: "error", code: "stalled" })
+		expect(h.awake.held).toBe(0)
+	})
+})
+
+describe("a stop sent before the upload can be cancelled", () => {
+	// `storage`: the check of the account's storage, which the upload waits for.
+	function waiting(storage: Promise<QuotaVerdict>, answer?: ExportWorkerResult) {
+		const line = Promise.withResolvers<SdkFile>()
+		const upload = vi.fn(() => line.promise)
+		const h = harness({
+			// Answers its cancel.
+			exporterOptions: { hang: true },
+			checkQuota: () => storage,
+			waitingForTurn: () => true,
+			cancelTransfer: vi.fn(),
+			saveDeps: {
+				uploadFileBytes: () => Promise.reject(new Error("unused")),
+				uploadFileFromPort: upload,
+				patchListing: vi.fn(),
+				rootUuid: ROOT
+			}
+		})
+
+		if (answer !== undefined) {
+			h.deps.exporter = {
+				run: () => ({ result: Promise.resolve(answer), cancel: vi.fn(), abandon: vi.fn() })
+			}
+		}
+
+		return { h, upload, line }
+	}
+
+	const never = new Promise<QuotaVerdict>(() => undefined)
+
+	it.each([
+		["the editor's", true],
+		["the row's", false]
+	])("ends the save as cancelled at once while the storage check runs, and opens no upload (%s)", async (_label, editor) => {
+		const { h, upload } = waiting(never)
+		const handle = save(h)
+
+		await watched(h)
+
+		if (editor) handle.cancel()
+		else expect(stopTransferWork(handle.id)).toBe(true)
+
+		expect(await handle.done).toEqual({ status: "cancelled" })
+		expect(upload).not.toHaveBeenCalled()
+		expect(h.exporter.abandons).toBe(0)
+		expect(h.store.remove).toHaveBeenCalledWith(handle.id)
+		expect(h.awake.held).toBe(0)
+		// The save is over: nothing takes the row's cancel any more.
+		expect(stopTransferWork(handle.id)).toBe(false)
+	})
+
+	// A worker shared with other exports: one that waits on the port cannot answer its cancel, and giving it up ends them.
+	it("frees a worker waiting to write while the storage check runs", async () => {
+		const { h } = waiting(never)
+		const written = Promise.withResolvers<ExportWorkerResult>()
+
+		h.deps.exporter = {
+			run: args => {
+				const writer = savePortWriter(args.output)
+
+				writer.announce()
+				void writer.write(new Uint8Array(2 * 1024 * 1024)).catch(() => {
+					written.resolve({ status: "cancelled" })
+				})
+
+				return { result: written.promise, cancel: vi.fn(), abandon: vi.fn() }
+			}
+		}
+
+		const handle = save(h)
+
+		await watched(h)
+		handle.cancel()
+
+		expect(await handle.done).toEqual({ status: "cancelled" })
+	})
+
+	it("ends the save for the export's refusal while the storage check runs", async () => {
+		const { h, upload } = waiting(never, { status: "error", message: "codec", refusal: "codec" })
+		const handle = save(h)
+
+		await watched(h)
+		await new Promise(resolve => setTimeout(resolve, 5))
+		ticks(h, 1)
+
+		expect(await handle.done).toEqual({ status: "refused", reason: "codec" })
+		expect(upload).not.toHaveBeenCalled()
+		expect(h.awake.held).toBe(0)
+	})
+
+	it("sends the cancel again until the upload in line takes it", async () => {
+		const { h, upload, line } = waiting(Promise.resolve({ status: "fits" }))
+		const handle = save(h)
+
+		await watched(h)
+		await vi.waitFor(() => {
+			expect(upload).toHaveBeenCalledTimes(1)
+		})
+		handle.cancel()
+		expect(h.deps.cancelTransfer).toHaveBeenCalledTimes(1)
+		h.deps.cancelTransfer = () => {
+			line.reject(new ErrorWithDTO(CANCELLED))
+		}
+		ticks(h, 1)
+
+		expect(await handle.done).toEqual({ status: "cancelled" })
+		expect(h.exporter.abandons).toBe(0)
+		expect(h.store.remove).toHaveBeenCalledWith(handle.id)
+	})
+})
+
+describe("a cancel while the upload is finishing", () => {
+	it.each([
+		["the editor's", undefined, true],
+		["the row's", undefined, false],
+		["the editor's, after its worker answered", UPLOAD_UNANSWERED, true],
+		["the row's, after its worker died", WORKER_LOST, false]
+	] as [string, ExportWorkerResult | undefined, boolean][])("drops the row (%s)", async (_label, answer, editor) => {
+		const gate = Promise.withResolvers<undefined>()
+		const h = harness({
+			exporterOptions: answer === undefined ? {} : { answer },
+			uploadGate: gate.promise,
+			rowCancels: true
+		})
+		const handle = save(h)
+
+		await committed(h)
+
+		if (editor) handle.cancel()
+		else stopTransferWork(handle.id)
+
+		expect(await handle.done).toEqual({ status: "cancelled" })
+		expect(h.store.settle).toHaveBeenCalledWith(handle.id, "cancelled")
+		expect(h.store.remove).toHaveBeenCalledWith(handle.id)
+	})
+
+	it("keeps an encoder's failure an error, though it ends the upload as cancelled", async () => {
+		const h = harness({ exporterOptions: { fail: "decoder error" } })
+		const uploadFileFromPort = h.deps.saveDeps.uploadFileFromPort
+
+		h.deps.saveDeps = {
+			...h.deps.saveDeps,
+			uploadFileFromPort: (...args) =>
+				(uploadFileFromPort?.(...args) ?? Promise.reject(new Error("unused"))).catch(() => {
+					throw new ErrorWithDTO(CANCELLED)
+				})
+		}
+
+		expect(await save(h).done).toEqual({ status: "error", code: "unknown" })
+		expect(h.store.remove).not.toHaveBeenCalled()
 	})
 })
 

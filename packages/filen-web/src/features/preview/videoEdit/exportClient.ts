@@ -17,26 +17,38 @@ const EXPORT_WORKER_IDLE_MS = 30_000
 interface ExportWorkerResource {
 	worker: Worker
 	remote: Comlink.Remote<ExportWorkerApi>
-	// Settles when the worker died (a crash, an out-of-memory kill): a call in flight would never answer.
-	lost: Promise<string>
+	// Settles when the worker died (a crash, an out-of-memory kill) or was given up: a call in flight would never answer.
+	lost: PromiseWithResolvers<string>
+	// Torn down: its released proxy throws at any use.
+	gone: boolean
+}
+
+// Ends every run on `resource` and terminates it; the next export starts a fresh worker.
+function loseWorker(resource: ExportWorkerResource, message: string): void {
+	resource.lost.resolve(message)
+	exportWorker.invalidate(resource)
 }
 
 const exportWorker = idleResource<ExportWorkerResource>(
 	() => {
 		const worker = new ExportWorker({ name: "video-export" })
-		const lost = Promise.withResolvers<string>()
-		const resource: ExportWorkerResource = { worker, remote: Comlink.wrap<ExportWorkerApi>(worker), lost: lost.promise }
+		const resource: ExportWorkerResource = {
+			worker,
+			remote: Comlink.wrap<ExportWorkerApi>(worker),
+			lost: Promise.withResolvers<string>(),
+			gone: false
+		}
 
 		worker.addEventListener("error", event => {
 			// A deploy that changed this worker removes its old file (appUpdate.ts).
 			recoverIfNewerBuild()
-			lost.resolve(event.message || "the export worker stopped")
-			exportWorker.invalidate(resource)
+			loseWorker(resource, event.message || "the export worker stopped")
 		})
 
 		return resource
 	},
 	resource => {
+		resource.gone = true
 		resource.remote[Comlink.releaseProxy]()
 		resource.worker.terminate()
 	},
@@ -47,6 +59,9 @@ const exportWorker = idleResource<ExportWorkerResource>(
 export interface ExportRun {
 	result: Promise<ExportWorkerResult>
 	cancel(): void
+	// Gives up on a worker that does not answer: terminates it, for every export it runs, and settles `result` (as
+	// cancelled after a cancel(), else as the worker's loss). Nothing once the run answered. Idempotent.
+	abandon(): void
 }
 
 export interface Exporter {
@@ -58,6 +73,7 @@ export const exporter: Exporter = {
 	run(args, onProgress) {
 		let live: ExportWorkerResource | null = null
 		let cancelled = false
+		let answered = false
 		// A report that arrives after the export ended would show it running again.
 		const progress = settleGuard(onProgress)
 		const result = exportWorker.use(async resource => {
@@ -72,20 +88,34 @@ export const exporter: Exporter = {
 
 			return await Promise.race([
 				resource.remote.startExport(Comlink.transfer(args, [args.source, args.output]), Comlink.proxy(progress.callback)),
-				resource.lost.then((message): ExportWorkerResult => ({ status: "error", message, refusal: null, cause: "workerLost" }))
+				resource.lost.promise.then((message): ExportWorkerResult =>
+					cancelled ? { status: "cancelled" } : { status: "error", message, refusal: null, cause: "workerLost" }
+				)
 			])
 		})
 
 		return {
-			result: result.finally(progress.settle).catch((error: unknown): ExportWorkerResult => ({
-				status: "error",
-				message: error instanceof Error ? error.message : String(error),
-				refusal: null
-			})),
+			result: result
+				.finally(() => {
+					answered = true
+					progress.settle()
+				})
+				.catch((error: unknown): ExportWorkerResult => ({
+					status: "error",
+					message: error instanceof Error ? error.message : String(error),
+					refusal: null
+				})),
 			cancel: () => {
 				cancelled = true
 
-				void live?.remote.cancel(args.exportId).catch(() => undefined)
+				if (live?.gone === false) {
+					void live.remote.cancel(args.exportId).catch(() => undefined)
+				}
+			},
+			abandon: () => {
+				if (live !== null && !answered) {
+					loseWorker(live, "the export worker stopped answering")
+				}
 			}
 		}
 	}
