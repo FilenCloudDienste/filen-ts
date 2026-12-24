@@ -1,11 +1,13 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { onlineManager } from "@tanstack/react-query"
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import type { ConversionReport, PortLike, PresentationSessionApi } from "@filen/office/dom/presentation"
 import { savePortWriter, type SavePortEnd } from "@filen/shared/savePort"
 import "@/lib/i18n"
 import type { DriveItem } from "@/features/drive/lib/item"
+import { common } from "@/locales/en/common"
 import { linkedFileItem, ownedFileItem } from "@/tests/fixtures/sdk"
 
 // A PowerPoint 97–2003 deck's bar: view-only, and where a copy may be saved, Save as .pptx: the worker's package read
@@ -135,6 +137,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+	onlineManager.setOnline(true)
 	cleanup()
 	uploads.length = 0
 	toasts.success.length = 0
@@ -414,6 +417,47 @@ describe("PowerPoint 97–2003 first save", () => {
 		await waitFor(() => {
 			expect(events).toEqual(["upload", "open", `trash ${item.data.uuid}`])
 		})
+	})
+
+	it("says a save needs the network offline: before the question, once it is confirmed, and with the choice remembered", async () => {
+		const offline = common.offlineActionDisabled
+
+		renderBar()
+		onlineManager.setOnline(false)
+
+		for (const name of ["Save as .pptx", "Save as .odp"]) {
+			fireEvent.click(screen.getByRole("button", { name }))
+			expect(screen.queryByRole("alertdialog")).toBeNull()
+		}
+
+		expect(toasts.error).toEqual([offline, offline])
+
+		onlineManager.setOnline(true)
+		fireEvent.click(screen.getByRole("button", { name: "Save as .pptx" }))
+
+		const dialog = await screen.findByRole("alertdialog")
+
+		onlineManager.setOnline(false)
+		fireEvent.click(within(dialog).getByRole("button", { name: "Save as new .pptx" }))
+		await waitFor(() => {
+			expect(screen.queryByRole("alertdialog")).toBeNull()
+		})
+		expect(toasts.error).toEqual([offline, offline, offline])
+		expect(uploads).toEqual([])
+
+		onlineManager.setOnline(true)
+		await choose("Save as new .pptx")
+		await waitFor(() => {
+			expect(uploads).toHaveLength(1)
+		})
+		await waitFor(() => {
+			expect(screen.getByRole("button", { name: "Save as .pptx" }).hasAttribute("disabled")).toBe(false)
+		})
+
+		onlineManager.setOnline(false)
+		fireEvent.click(screen.getByRole("button", { name: "Save as .pptx" }))
+		expect(toasts.error).toEqual([offline, offline, offline, offline])
+		expect(uploads).toHaveLength(1)
 	})
 
 	it("saves nothing on Cancel and asks again on the next save", async () => {

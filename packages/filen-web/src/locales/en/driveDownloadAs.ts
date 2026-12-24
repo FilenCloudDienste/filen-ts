@@ -45,6 +45,8 @@ export const driveDownloadAs = {
 	driveDownloadAsConvertFailed: "This file could not be converted",
 	/** Download as error — a password-protected file is not converted to an OpenDocument format: the OpenDocument copy could not keep its password protection */
 	driveDownloadAsConvertProtected: "Password-protected files can't be converted to OpenDocument, because the copy would not be protected",
+	/** Download as error — a password-protected OpenDocument file (.odt, .ods) is not converted to a Word or Excel file */
+	driveDownloadAsConvertProtectedOpenDocument: "Password-protected OpenDocument files can't be converted",
 	/** Download as error — the file is too large for the browser to convert */
 	driveDownloadAsConvertTooLarge: "This file is too large to convert here",
 	/** Download as error — a Word 2.0 or older document, which cannot be converted */

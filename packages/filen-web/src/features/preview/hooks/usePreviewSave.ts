@@ -4,7 +4,6 @@ import { toast } from "sonner"
 import { onlineManager } from "@tanstack/react-query"
 import type { DriveItem } from "@/features/drive/lib/item"
 import {
-	editedSaveTimes,
 	isUnresolvableParentError,
 	presentationSaveRefusalKey,
 	runPreviewSave,
@@ -37,11 +36,6 @@ import { useLatestRef } from "@/lib/useLatestRef"
 // What a save uploads (PreviewOverlay's readSaveEdits). `commit`: marks the edits saved once they are stored, null for
 // a text editor. A promise (a spreadsheet, whose session is in a worker) settles once the editor reports what is unsaved.
 export type PreviewSaveEdits = { bytes: Uint8Array; commit: (() => void | Promise<void>) | null; encoding?: string } | PresentationSaveEdits
-
-// A new version's times: the file's own creation time, modified now.
-function timesOfSave(item: DriveItem): ReturnType<typeof editedSaveTimes> {
-	return editedSaveTimes(item, Date.now())
-}
 
 interface UsePreviewSaveParams {
 	cacheScope: string | null
@@ -296,7 +290,7 @@ export function usePreviewSave({
 				patchListing: driveListingQueryUpdate,
 				rootUuid: currentRootUuid()
 			},
-			{ item: targetItem, content, times: timesOfSave(targetItem) }
+			{ item: targetItem, content }
 		)
 
 		phase("uploaded", { status: outcome.status })
@@ -518,7 +512,7 @@ export function usePreviewSave({
 
 		const upload = runPreviewSave(
 			{
-				uploadFileBytes: (parentUuid, data, name, mime) => sdkApi.uploadFileBytes(parentUuid, data, name, mime),
+				uploadFileBytes: (parentUuid, data, name, mime, options) => sdkApi.uploadFileBytes(parentUuid, data, name, mime, options),
 				uploadFileFromPort: (parentUuid, port, name, mime, options) =>
 					sdkApi.uploadFileFromPort(parentUuid, name, mime, port, options),
 				patchListing: driveListingQueryUpdate,
@@ -528,7 +522,7 @@ export function usePreviewSave({
 				item: targetItem,
 				// A PDF knows its file's exact size before the upload.
 				content: { port: edits.port, ...(edits.size === undefined ? {} : { size: edits.size }) },
-				times: edits.times ?? timesOfSave(targetItem)
+				...(edits.times === undefined ? {} : { times: edits.times })
 			}
 		)
 		const result = await edits.result.catch((e: unknown) => {

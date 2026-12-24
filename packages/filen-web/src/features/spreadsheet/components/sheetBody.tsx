@@ -114,6 +114,7 @@ import { useSheetPrint } from "@/features/spreadsheet/print/useSheetPrint"
 import { commitForExport, liveConversion } from "@/features/spreadsheet/save/sheetConvert"
 import { resolveTheme, useTheme } from "@/providers/themeProvider"
 import { log } from "@/lib/log"
+import { refuseOffline } from "@/lib/refuseOffline"
 import { loadFormulaBarShown, useFormulaBarShown } from "@/features/spreadsheet/components/formulaBarShown"
 import { SaveRefusedError } from "@/features/drive/lib/previewSave.logic"
 import { useSheetMacros } from "@/features/spreadsheet/macros/useSheetMacros"
@@ -264,6 +265,11 @@ export function SheetBody({
 	const painter = useSheetFormatPainter(model)
 	const painting = usePainterState(painter) !== "off"
 	const [xlsxSaving, setXlsxSaving] = useState(false)
+	const askSaveAsXlsx = (): void => {
+		if (!refuseOffline()) {
+			setXlsxAsked(true)
+		}
+	}
 	const [circularWarned, setCircularWarned] = useState(false)
 	const text = isTextSheetKind(kind)
 	const mayEdit = editable && !unnamed && !renamed && !neverEditable
@@ -794,7 +800,7 @@ export function SheetBody({
 					return false
 				}
 
-				setXlsxAsked(true)
+				askSaveAsXlsx()
 
 				return true
 			case "exportCsv":
@@ -977,13 +983,7 @@ export function SheetBody({
 			pdfProtected={encryptedFile !== undefined}
 			liveConversion={liveConversion(handle, kind, alt, () => commitForExport(model, sayInvalidEntry))}
 			onPrint={print.open}
-			onSaveAsXlsx={
-				onSaveAsXlsx === undefined
-					? undefined
-					: () => {
-							setXlsxAsked(true)
-						}
-			}
+			onSaveAsXlsx={onSaveAsXlsx === undefined ? undefined : askSaveAsXlsx}
 			autosave={canEdit && onAutosave !== undefined}
 		/>
 	)
@@ -1133,9 +1133,7 @@ export function SheetBody({
 							variant="outline"
 							size="xs"
 							className="shrink-0"
-							onClick={() => {
-								setXlsxAsked(true)
-							}}
+							onClick={askSaveAsXlsx}
 						>
 							{t("previewSpreadsheetSaveAsXlsx")}
 						</Button>
@@ -1293,6 +1291,12 @@ export function SheetBody({
 					cancelLabel={t("common:cancel")}
 					onOpenChange={setXlsxAsked}
 					onConfirm={() => {
+						if (refuseOffline()) {
+							setXlsxAsked(false)
+
+							return
+						}
+
 						setXlsxSaving(true)
 						// A text file's copy holds its edits: an open entry is committed first (one that does not read as
 						// an entry stays open, and nothing is saved).

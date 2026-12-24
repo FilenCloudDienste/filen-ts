@@ -964,12 +964,12 @@ describe("Download as ▸ another editable format", () => {
 		})
 	})
 
-	it("refuses a password-protected OpenDocument text document to .docx as unsupported encryption, not as an OpenDocument copy", async () => {
+	it("refuses a password-protected OpenDocument text document to .docx for its own protection, not as an OpenDocument copy", async () => {
 		mocks.docxConvert.convert.mockResolvedValue({ kind: "refused", reason: "encrypted", message: "x" })
 		await startDownloadAs([file("secret.odt")], "docx", CONTEXT)
 
 		expect(currentPasswordAsk()).toBeNull()
-		expect(mocks.toast.error).toHaveBeenCalledWith("This document uses an encryption method Filen can't open.", {
+		expect(mocks.toast.error).toHaveBeenCalledWith("Password-protected OpenDocument files can't be converted", {
 			description: "secret.odt"
 		})
 	})
@@ -1144,6 +1144,19 @@ describe("Download as ▸ another editable format", () => {
 		expect(locked.unlock).not.toHaveBeenCalled()
 		expect(currentPasswordAsk()).toBeNull()
 		expect(mocks.downloadBlob).not.toHaveBeenCalled()
+	})
+
+	it("refuses a password-protected OpenDocument spreadsheet to .xlsx for its own protection, not as an OpenDocument copy", async () => {
+		const locked = { scheme: "odf", unlock: vi.fn(), dispose: vi.fn() }
+
+		mocks.openSheet.mockResolvedValue({ kind: "needsPassword", locked })
+		await startDownloadAs([file("secret.ods")], "xlsx", CONTEXT)
+
+		expect(locked.dispose).toHaveBeenCalledOnce()
+		expect(currentPasswordAsk()).toBeNull()
+		expect(mocks.toast.error).toHaveBeenCalledWith("Password-protected OpenDocument files can't be converted", {
+			description: "secret.ods"
+		})
 	})
 
 	it("makes a text file's cells a workbook first, then converts that", async () => {

@@ -337,7 +337,11 @@ describe("presentation save on the page", () => {
 		)
 
 		expect(outcome).toMatchObject({ status: "success", item: { data: { uuid: testUuid("saved") } } })
-		expect(uploadFileFromPort).toHaveBeenCalledWith(testUuid("parent"), port2, "deck.pptx", expect.stringContaining("presentation"), {})
+		expect(uploadFileFromPort).toHaveBeenCalledWith(testUuid("parent"), port2, "deck.pptx", expect.stringContaining("presentation"), {
+			created: expect.any(BigInt) as bigint,
+			modified: expect.any(BigInt) as bigint,
+			noExifOverride: true
+		})
 		expect(patchListing).toHaveBeenCalledOnce()
 	})
 

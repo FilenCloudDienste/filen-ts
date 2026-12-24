@@ -4,7 +4,10 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import { act, cleanup, renderHook } from "@testing-library/react"
 import { useState } from "react"
 
-const { runPreviewSave } = vi.hoisted(() => ({ runPreviewSave: vi.fn() }))
+const { runPreviewSave, uploadFileBytes } = vi.hoisted(() => ({
+	runPreviewSave: vi.fn(),
+	uploadFileBytes: vi.fn(() => Promise.resolve())
+}))
 
 vi.mock("@/features/drive/lib/previewSave.logic", async importOriginal => ({
 	...(await importOriginal<typeof import("@/features/drive/lib/previewSave.logic")>()),
@@ -25,10 +28,11 @@ vi.mock("@/features/preview/lib/imageSave", () => ({
 	writeImageInPlace: () => Promise.resolve(null)
 }))
 vi.mock("@/features/preview/store/usePreviewUnsavedGuard", () => ({ dropPreviewBuffer: () => undefined }))
-vi.mock("@/lib/sdk/client", () => ({ sdkApi: {} }))
+vi.mock("@/lib/sdk/client", () => ({ sdkApi: { uploadFileBytes } }))
 vi.mock("@/lib/refuseOffline", () => ({ refuseOffline: () => false }))
 
 import type { DriveItem } from "@/features/drive/lib/item"
+import type { PreviewSaveDeps } from "@/features/drive/lib/previewSave.logic"
 import type { usePreviewRemoteChanges } from "@/features/preview/hooks/usePreviewRemoteChanges"
 import { usePreviewSave } from "@/features/preview/hooks/usePreviewSave"
 
@@ -95,6 +99,25 @@ afterEach(() => {
 })
 
 describe("the preview overlay's saves", () => {
+	it("hands the saved file's times on to the upload", async () => {
+		const options = { created: 1n, modified: 2n, noExifOverride: true }
+		const data = new Uint8Array([1])
+
+		runPreviewSave.mockImplementationOnce(async (deps: Pick<PreviewSaveDeps, "uploadFileBytes">) => {
+			await deps.uploadFileBytes("parent", data, "notes.txt", "text/plain", options)
+
+			return { status: "success", item: SAVED }
+		})
+
+		const { result } = renderHook(useOverlay)
+
+		act(() => {
+			result.current.performSave()
+		})
+		await flush()
+		expect(uploadFileBytes).toHaveBeenCalledExactlyOnceWith("parent", data, "notes.txt", "text/plain", options)
+	})
+
 	it("runs a save asked for as another starts once that one ended, and tells the asker how it ended", async () => {
 		const first = deferred<unknown>()
 		const second = deferred<unknown>()

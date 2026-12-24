@@ -3,11 +3,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { createElement, useEffect, useState } from "react"
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
-import { QueryClient } from "@tanstack/react-query"
+import { onlineManager, QueryClient } from "@tanstack/react-query"
 import { blankDocx, retypePackage } from "@filen/office/core/templates"
 import type { ConvertedCopyOutcome } from "@/features/drive/lib/convertedCopy"
 import type { DocxTemplateControl } from "@/features/preview/components/docxFileMenu"
 import type { DocxEditingProps } from "@/features/preview/components/docxViewer"
+import { common } from "@/locales/en/common"
 import { createTestQueryClient, queryClientWrapper } from "@/tests/testQueryClient"
 
 // The Word viewer in the overlay's slot: a rename keeps the open editor and what it was opened as, a document held in
@@ -187,6 +188,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+	onlineManager.setOnline(true)
 	cleanup()
 	usePreviewUnsavedGuardStore.setState({ dirty: false, logoutRequest: null })
 })
@@ -294,6 +296,21 @@ describe("New document from template", () => {
 			expect(state.toasts).toHaveLength(1)
 		})
 	}
+
+	it("says it needs the network offline, making nothing", async () => {
+		render(overlay([file("Letter.dotx")]))
+		await waitFor(() => {
+			expect(state.template).toBeDefined()
+		})
+
+		onlineManager.setOnline(false)
+		act(() => {
+			state.template?.onSelect()
+		})
+
+		expect(state.toasts).toEqual([common.offlineActionDisabled])
+		expect(state.template?.pending).toBe(false)
+	})
 
 	it("opens in the template's place at once when nothing was edited", async () => {
 		await start([file("Letter.dotx")])

@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 
 import "@/tests/support/officeKeys"
-import { beforeEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { onlineManager } from "@tanstack/react-query"
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { writeXlsx } from "hucre/xlsx"
 import { inThreadSheetHost } from "@filen/office/dom/sheet"
@@ -9,6 +10,7 @@ import { CellFlag, type SheetFileKind, type SheetQueryResult } from "@filen/offi
 import type { DriveItem } from "@/features/drive/lib/item"
 import type { SpreadsheetSnapshot } from "@/features/spreadsheet/save/sheetSave.logic"
 import { WORKBOOK_PASSWORD, encryptedWorkbook } from "@/tests/encryptedWorkbookFixtures"
+import { common } from "@/locales/en/common"
 import { preview } from "@/locales/en/preview"
 import { PreviewDownloadableProvider } from "@/features/preview/lib/accessMode"
 import { file, stubSheetCanvas } from "@/tests/support/sheetViewerHarness"
@@ -88,6 +90,11 @@ vi.mock("@/lib/useIsOnline", () => ({ useIsOnline: () => true }))
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn(), warning: vi.fn(), loading: vi.fn(), dismiss: vi.fn() } }))
 
 const { SheetViewer } = await import("@/features/spreadsheet/sheetViewer")
+const { toast } = await import("sonner")
+
+afterEach(() => {
+	onlineManager.setOnline(true)
+})
 
 beforeEach(() => {
 	stubSheetCanvas()
@@ -215,6 +222,46 @@ describe("saving on the spreadsheet viewer", () => {
 		expect(await cellOf(copy, "xlsx", 3, 0)).toEqual({ text: "Plums", number: false })
 		expect(await cellOf(copy, "xlsx", 3, 1)).toEqual({ text: "12", number: true })
 		expect((opened.mock.calls[0]?.[0] as DriveItem).data.uuid).toBe("copy")
+	}, 30_000)
+
+	it("says Save as .xlsx needs the network offline, before the question and once it is confirmed", async () => {
+		hooks.bytes = Uint8Array.from(new TextEncoder().encode("Name;Qty\r\nApples;3\r\n"))
+
+		render(
+			<SheetViewer
+				item={file("fruit.csv")}
+				documentKey="offline"
+				alt="fruit.csv"
+				editable
+				canSaveCopy
+				saveRef={{ current: null }}
+			/>
+		)
+
+		await screen.findByRole("textbox", { name: preview.previewSpreadsheetCellContents })
+		vi.mocked(toast.error).mockClear()
+		await openFileMenu()
+
+		const entry = await screen.findByRole("menuitem", { name: preview.previewSpreadsheetSaveAsXlsx })
+
+		onlineManager.setOnline(false)
+		fireEvent.click(entry)
+		expect(vi.mocked(toast.error).mock.calls).toEqual([[common.offlineActionDisabled]])
+		expect(screen.queryByRole("alertdialog")).toBeNull()
+
+		onlineManager.setOnline(true)
+		await openFileMenu()
+		fireEvent.click(await screen.findByRole("menuitem", { name: preview.previewSpreadsheetSaveAsXlsx }))
+
+		const confirm = await screen.findByRole("alertdialog")
+
+		onlineManager.setOnline(false)
+		fireEvent.click(within(confirm).getByRole("button", { name: preview.previewSpreadsheetSaveAsXlsx }))
+		await waitFor(() => {
+			expect(screen.queryByRole("alertdialog")).toBeNull()
+		})
+		expect(toast.error).toHaveBeenCalledTimes(2)
+		expect(hooks.uploads).toEqual([])
 	}, 30_000)
 
 	it("downloads the sheet on show as CSV UTF-8, named after the file and the sheet", async () => {

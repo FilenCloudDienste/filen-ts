@@ -85,6 +85,7 @@ import { useEditorLayerKeys } from "@/lib/keymap/editorLayerKeys"
 import { IN_EDITORS, producesTextInput, useAction } from "@/lib/keymap/useAction"
 import { isSafeAbsoluteHref } from "@/lib/safeUrl"
 import { log } from "@/lib/log"
+import { refuseOffline } from "@/lib/refuseOffline"
 import { officeViewSettings } from "@/features/office/lib/officeViewSettings"
 import { officeChartText } from "@/features/office/lib/chartText"
 import { useElementSize } from "@/lib/useElementSize"
@@ -806,7 +807,9 @@ function DocxLegacyView({
 				macros,
 				onSaveAs: canSaveCopy
 					? () => {
-							setAsked(true)
+							if (!refuseOffline()) {
+								setAsked(true)
+							}
 						}
 					: undefined
 			})}
@@ -838,6 +841,12 @@ function DocxLegacyView({
 					cancelLabel={t("common:cancel")}
 					onOpenChange={setAsked}
 					onConfirm={() => {
+						if (refuseOffline()) {
+							setAsked(false)
+
+							return
+						}
+
 						setSaving(true)
 						void save().finally(() => {
 							setSaving(false)
@@ -872,6 +881,13 @@ function useDocxTemplate(
 	const failed = action === "fromTemplate" ? "previewDocxNewFromTemplateFailed" : "previewDocxSaveAsTemplateFailed"
 
 	const run = (open: ((made: DriveItem) => void) | undefined, settled?: () => void): void => {
+		// Again: the question about unsaved edits may have come between.
+		if (refuseOffline()) {
+			settled?.()
+
+			return
+		}
+
 		setPending(true)
 		void runDocxTemplateAction(item, action)
 			.catch((e: unknown) => {
@@ -903,6 +919,10 @@ function useDocxTemplate(
 		action,
 		pending,
 		onSelect: () => {
+			if (refuseOffline()) {
+				return
+			}
+
 			if (action === "fromTemplate" && replace !== undefined) {
 				replace(run)
 			} else {

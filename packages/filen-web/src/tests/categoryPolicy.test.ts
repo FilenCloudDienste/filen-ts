@@ -330,6 +330,12 @@ const CATEGORIES = (Object.keys(CATEGORY_POLICY) as PreviewCategory[]).filter(ca
 const DIRECT: EntryAccess = { type: "direct", packedBytes: 10n }
 
 describe("CATEGORY_POLICY reproduces the gates it replaced", () => {
+	it("opens every text category past its cap as large text", () => {
+		for (const [category, policy] of Object.entries(CATEGORY_POLICY)) {
+			expect(policy.aboveCap, category).toBe(policy.textFamily ? "largeText" : "refuse")
+		}
+	})
+
 	it.each(NAMES)("%s: canPreview and anonPreviewability at every size boundary", name => {
 		for (const size of SIZES) {
 			const item = fileNamed(name, size)
@@ -623,6 +629,17 @@ describe("the geo row", () => {
 		expect(canOpenEntry(storeOf([{ path: name, access: DIRECT, size: Number(TEXT_MAX_BYTES) }]), 0)).toBe(true)
 	})
 
+	it("offers a larger track as text, but not a zipped one", () => {
+		for (const name of ["ride.gpx", "places.kml", "area.geojson"]) {
+			expect(canOpenAsText(fileNamed(name, TEXT_MAX_BYTES)), name).toBe(false)
+			expect(canOpenAsText(fileNamed(name, TEXT_MAX_BYTES + 1n)), name).toBe(true)
+		}
+
+		expect(canOpenAsText(fileNamed("places.kmz", TEXT_MAX_BYTES + 1n))).toBe(false)
+		expect(canOpenAsText(fileNamed("track", TEXT_MAX_BYTES + 1n, "application/gpx+xml"))).toBe(true)
+		expect(canOpenAsText(fileNamed("places", TEXT_MAX_BYTES + 1n, "application/vnd.google-earth.kmz"))).toBe(false)
+	})
+
 	it("reads an extensionless track by its stored type, and keeps topojson and json elsewhere", () => {
 		expect(previewType(fileNamed("track", 1024n, "application/gpx+xml"))).toBe("geo")
 		expect(previewType(fileNamed("shapes", 1024n, "application/geo+json"))).toBe("geo")
@@ -726,11 +743,13 @@ describe("the email row", () => {
 })
 
 describe("the notebook row", () => {
-	// A text-family file up to the text cap, its JSON source editable.
-	it("opens a notebook up to the text cap, editable as text", () => {
+	// A text-family file, its JSON source editable up to the text cap.
+	it("opens a notebook at any size, editable as text", () => {
 		expect(previewType(fileNamed("analysis.ipynb", 1024n))).toBe("notebook")
 		expect(canPreview(fileNamed("analysis.ipynb", TEXT_MAX_BYTES))).toBe(true)
-		expect(canPreview(fileNamed("analysis.ipynb", TEXT_MAX_BYTES + 1n))).toBe(false)
+		// Past the cap it opens in the large text viewer.
+		expect(canPreview(fileNamed("analysis.ipynb", TEXT_MAX_BYTES + 1n))).toBe(true)
+		expect(anonPreviewability(fileNamed("analysis.ipynb", TEXT_MAX_BYTES + 1n))).toBe("previewable")
 		expect(isTextCategory("notebook")).toBe(true)
 		expect(CATEGORY_POLICY.notebook.editsAsText).toBe(true)
 		expect(previewKindLabelKey("notebook")).toBe("drivePreviewKindNotebook")
@@ -802,12 +821,12 @@ describe("the calendar and contact rows", () => {
 })
 
 describe("the mermaid row", () => {
-	// A downloads-only type before: it opens wherever text opens, up to the text cap, and saves as text.
+	// A downloads-only type before: it opens wherever and at any size text opens, and saves as text.
 	it("opens diagram sources as text does and saves them as text", () => {
 		for (const name of ["flow.mmd", "flow.mermaid"]) {
 			expect(previewType(fileNamed(name, 1024n)), name).toBe("mermaid")
 			expect(canPreview(fileNamed(name, TEXT_MAX_BYTES)), name).toBe(true)
-			expect(canPreview(fileNamed(name, TEXT_MAX_BYTES + 1n)), name).toBe(false)
+			expect(canPreview(fileNamed(name, TEXT_MAX_BYTES + 1n)), name).toBe(true)
 			expect(anonPreviewability(fileNamed(name, TEXT_MAX_BYTES)), name).toBe("previewable")
 			expect(canOpenEntry(storeOf([{ path: name, access: DIRECT, size: Number(TEXT_MAX_BYTES) }]), 0), name).toBe(true)
 		}

@@ -353,7 +353,7 @@ export const CATEGORY_POLICY = {
 		streamed: false,
 		ranged: false,
 		bufferCap: TEXT_MAX_BYTES,
-		aboveCap: "refuse",
+		aboveCap: "largeText",
 		entry: "whole",
 		anon: "buffer",
 		textFamily: true,
@@ -616,7 +616,7 @@ export const CATEGORY_POLICY = {
 		streamed: false,
 		ranged: false,
 		bufferCap: TEXT_MAX_BYTES,
-		aboveCap: "refuse",
+		aboveCap: "largeText",
 		entry: "whole",
 		anon: "buffer",
 		textFamily: true,
@@ -1089,11 +1089,21 @@ export function canPreview(item: DriveItem): boolean {
 export function canOpenAsText(item: DriveItem): boolean {
 	const base = asDirectoryOrFile(item)
 
-	const category = previewType(item)
-	// A drawing too large to draw is still text.
-	const readable = category === "other" || (category === "cad" && base.data.size > BigInt(DXF_MAX_BYTES))
+	if (base.type !== "file" || base.data.undecryptable) {
+		return false
+	}
 
-	return base.type === "file" && !base.data.undecryptable && readable
+	// A drawing or a track too large to draw is still text (a .kmz is a zip).
+	switch (previewType(item)) {
+		case "other":
+			return true
+		case "cad":
+			return base.data.size > BigInt(DXF_MAX_BYTES)
+		case "geo":
+			return base.data.size > BigInt(GEO_MAX_BYTES) && itemTypeExtension(item) !== "kmz"
+		default:
+			return false
+	}
 }
 
 // The JS-memory ceiling for a category previewed from a whole buffer; null for none (see CATEGORY_POLICY).

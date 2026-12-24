@@ -299,7 +299,7 @@ describe("isUnresolvableParentError", () => {
 
 // All collaborators injected — no module mocks, mirroring createDirectory.test.ts.
 function makeHarness() {
-	const uploadFileBytes = vi.fn<(parentUuid: string | null, data: Uint8Array, name: string, mime: string) => Promise<SdkFile>>()
+	const uploadFileBytes = vi.fn<PreviewSaveDeps["uploadFileBytes"]>()
 	const patchListing = vi.fn<(parentUuid: string | null, updater: (items: DriveItem[]) => DriveItem[]) => void>()
 	const checkQuota = vi.fn<NonNullable<PreviewSaveDeps["checkQuota"]>>(() => Promise.resolve({ status: "fits" }))
 	const deps: PreviewSaveDeps = { uploadFileBytes, patchListing, checkQuota, rootUuid: ROOT_UUID }
@@ -445,8 +445,37 @@ describe("runPreviewSave (injected deps, no worker or query client)", () => {
 
 		await runPreviewSave(h.deps, { item, content: "x" })
 
-		expect(h.uploadFileBytes).toHaveBeenCalledWith(null, expect.any(Uint8Array), "notes.txt", "text/plain", {})
+		expect(h.uploadFileBytes).toHaveBeenCalledWith(null, expect.any(Uint8Array), "notes.txt", "text/plain", expect.any(Object))
 		expect(h.patchListing).toHaveBeenCalledWith(null, expect.any(Function), { writeNow: true })
+	})
+
+	it("keeps the original's creation date on a save over the file, and leaves a copy's times alone", async () => {
+		const h = makeHarness()
+		h.uploadFileBytes.mockResolvedValue(mockFile({ uuid: testUuid("new") }))
+		const item = fileItem({
+			uuid: testUuid("old"),
+			meta: {
+				type: "decoded",
+				data: {
+					name: "notes.txt",
+					mime: "text/plain",
+					created: 1_500_000_000_000n,
+					modified: 1_550_000_000_000n,
+					size: 1n,
+					key: "k",
+					version: 2
+				}
+			}
+		})
+		const before = BigInt(Date.now())
+
+		await runPreviewSave(h.deps, { item, content: "x" })
+		await runPreviewSave(h.deps, { item, content: "x", asNewFile: "notes (2).txt" })
+
+		const [saved, copied] = h.uploadFileBytes.mock.calls.map(call => call[4])
+		expect(saved).toMatchObject({ created: 1_500_000_000_000n, noExifOverride: true })
+		expect(saved?.modified).toBeGreaterThanOrEqual(before)
+		expect(copied).toEqual({})
 	})
 
 	it("patches the item's own (non-root) parent listing, dropping the old uuid, upserting the new one", async () => {
@@ -588,7 +617,13 @@ describe("runPreviewSave of a file shared out on its own", () => {
 		const outcome = await runPreviewSave({ ...h.deps, getFile }, { item: sharedRootFile(), content: "edited" })
 
 		expect(getFile).toHaveBeenCalledExactlyOnceWith(testUuid("shared-root"))
-		expect(h.uploadFileBytes).toHaveBeenCalledWith(OWN_PARENT_UUID, expect.any(Uint8Array), "notes.txt", "text/plain", {})
+		expect(h.uploadFileBytes).toHaveBeenCalledWith(
+			OWN_PARENT_UUID,
+			expect.any(Uint8Array),
+			"notes.txt",
+			"text/plain",
+			expect.any(Object)
+		)
 		expect(h.patchListing).toHaveBeenCalledWith(OWN_PARENT_UUID, expect.any(Function), { writeNow: true })
 		expect(outcome).toMatchObject({ status: "success", item: { type: "file", data: { uuid: testUuid("new") } } })
 	})
@@ -602,7 +637,7 @@ describe("runPreviewSave of a file shared out on its own", () => {
 
 		await runPreviewSave({ ...h.deps, getFile }, { item: sharedRootFile(), content: "edited" })
 
-		expect(h.uploadFileBytes).toHaveBeenCalledWith(null, expect.any(Uint8Array), "notes.txt", "text/plain", {})
+		expect(h.uploadFileBytes).toHaveBeenCalledWith(null, expect.any(Uint8Array), "notes.txt", "text/plain", expect.any(Object))
 	})
 
 	it("uploads nothing when the file is gone, as an unresolvable parent the editor goes read-only on", async () => {
@@ -624,7 +659,13 @@ describe("runPreviewSave of a file shared out on its own", () => {
 		await runPreviewSave({ ...h.deps, getFile }, { item: fileItem(), content: "edited" })
 
 		expect(getFile).not.toHaveBeenCalled()
-		expect(h.uploadFileBytes).toHaveBeenCalledWith(OTHER_PARENT_UUID, expect.any(Uint8Array), "notes.txt", "text/plain", {})
+		expect(h.uploadFileBytes).toHaveBeenCalledWith(
+			OTHER_PARENT_UUID,
+			expect.any(Uint8Array),
+			"notes.txt",
+			"text/plain",
+			expect.any(Object)
+		)
 	})
 })
 

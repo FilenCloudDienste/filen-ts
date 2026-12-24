@@ -705,7 +705,7 @@ async function exportOne(item: DriveItem, target: DownloadAsTarget, context: Dow
 
 		// Nothing written (no unsaved edit, or a view-only document): the saved file converts below.
 		if (edited.kind === "converted") {
-			return documentConverted(edited.conversion, target)
+			return documentConverted(edited.conversion, format, target)
 		}
 
 		if (edited.kind === "file") {
@@ -784,7 +784,7 @@ function convertedFile(bytes: Uint8Array, target: Exclude<DownloadAsTarget, "pdf
 }
 
 // A text document converted in the document engine's worker (an RTF or Word 97–2003 file read there too). A
-// password-protected file is refused: its copy could not keep the protection.
+// password-protected file is refused (see openDocumentProtected), except a .doc to .docx (protectedDocx).
 async function convertDocument(
 	item: DriveItem,
 	bytes: Uint8Array,
@@ -819,13 +819,26 @@ async function convertDocument(
 		return protectedDocx(bytes, name, run, converted.encryption)
 	}
 
-	return documentConverted(converted, target, earlier)
+	return documentConverted(converted, format, target, earlier)
+}
+
+// Why a protected file gives no copy to or from an OpenDocument format: one written is never protected, and one read is
+// not decrypted for a copy.
+function openDocumentProtected(target: "docx" | "odt" | "xlsx" | "ods"): Exported {
+	return convertFailed(
+		target === "odt" || target === "ods" ? "driveDownloadAsConvertProtected" : "driveDownloadAsConvertProtectedOpenDocument"
+	)
 }
 
 type DocxConverted = Awaited<ReturnType<typeof docxConvert.convert>>
 type DocxEncryptionScheme = Extract<DocxConverted, { kind: "refused" }>["encryption"]
 
-function documentConverted(converted: DocxConverted, target: "docx" | "odt", earlier: readonly LossyFeature[] = []): Exported {
+function documentConverted(
+	converted: DocxConverted,
+	format: DownloadAsFormat,
+	target: "docx" | "odt",
+	earlier: readonly LossyFeature[] = []
+): Exported {
 	switch (converted.kind) {
 		case "aborted":
 			throw new Aborted()
@@ -835,9 +848,12 @@ function documentConverted(converted: DocxConverted, target: "docx" | "odt", ear
 			switch (converted.reason) {
 				case "encrypted":
 				case "wrongPassword":
-					// An OpenDocument copy is never protected; a protected source to .docx is only refused when it is
-					// one Filen cannot decrypt (an ODF file's, a cipher of no known kind).
-					return target === "odt" ? convertFailed("driveDownloadAsConvertProtected") : failed("previewDocxUnsupportedEncryption")
+					if (target === "odt" || format === "odt") {
+						return openDocumentProtected(target)
+					}
+
+					// A protected .doc to .docx is only refused when its cipher is of no known kind.
+					return failed("previewDocxUnsupportedEncryption")
 				case "tooLarge":
 					return convertFailed("driveDownloadAsConvertTooLarge")
 				case "legacyVersion":
@@ -901,11 +917,11 @@ async function protectedDocx(bytes: Uint8Array, name: string, run: Run, encrypti
 
 	switch (prompted.kind) {
 		case "accepted":
-			return documentConverted(prompted.value, "docx")
+			return documentConverted(prompted.value, "doc", "docx")
 		case "refused":
 			return prompted.refusal === "password"
 				? convertFailed("driveDownloadAsConvertFailed")
-				: documentConverted(prompted.refusal, "docx")
+				: documentConverted(prompted.refusal, "doc", "docx")
 		case "skipped":
 			return prompted
 	}
@@ -913,8 +929,8 @@ async function protectedDocx(bytes: Uint8Array, name: string, run: Run, encrypti
 
 // A spreadsheet converted in the workbook worker on a session of its own, closed once done: a workbook (Excel,
 // OpenDocument, Excel 97–2003) by its session's conversion, a text file's cells made a workbook first (as Save as
-// .xlsx makes it), then converted. A password-protected file is refused (its copy could not keep the protection), but
-// to .xlsx from an .xls (protectedXlsx).
+// .xlsx makes it), then converted. A password-protected file is refused (see
+// openDocumentProtected), except an .xls to .xlsx (protectedXlsx).
 async function convertSpreadsheet(
 	item: DriveItem,
 	bytes: Uint8Array,
@@ -933,7 +949,7 @@ async function convertSpreadsheet(
 	let workbookKind = kind
 
 	if (isTextSheetKind(kind)) {
-		const cells = await withSession(workbook, kind, run, session => session.query("saveAs.cells", {}, { signal: run.signal }))
+		const cells = await withSession(workbook, kind, target, run, session => session.query("saveAs.cells", {}, { signal: run.signal }))
 
 		if (cells.kind !== "done") {
 			return cells.exported
@@ -961,6 +977,7 @@ async function convertSpreadsheet(
 	const converted = await withSession(
 		workbook,
 		workbookKind,
+		target,
 		run,
 		// An .ods takes the user's language as its default, as a new one does.
 		session => session.query("saveAs.format", { format: target, language: browserLanguage() }, { signal: run.signal }),
@@ -983,7 +1000,7 @@ function sheetConverted(answer: LiveAnswer, target: "xlsx" | "ods"): Exported {
 		case "aborted":
 			throw new Aborted()
 		case "encrypted":
-			return convertFailed("driveDownloadAsConvertProtected")
+			return openDocumentProtected(target)
 		case "tooLarge":
 			return convertFailed("driveDownloadAsConvertTooLarge")
 		default:
@@ -1311,10 +1328,10 @@ type InSession<T> = { readonly kind: "done"; readonly value: T } | { readonly ki
 async function withSession<T>(
 	bytes: Uint8Array,
 	kind: SheetFileKind,
+	target: "xlsx" | "ods",
 	run: Run,
 	task: (session: SheetOpened["session"]) => Promise<T>,
-	// What a password-protected file gives instead, given what holds it (else it is refused: an OpenDocument copy could
-	// not be protected).
+	// What a password-protected file gives instead, given what holds it (else it is refused, see openDocumentProtected).
 	onLocked?: (locked: SheetLockedFile) => Promise<Exported>
 ): Promise<InSession<T>> {
 	const opened = await openSheet(bytes, { kind, signal: run.signal }, () => undefined)
@@ -1333,7 +1350,7 @@ async function withSession<T>(
 
 			opened.locked.dispose()
 
-			return { kind: "ended", exported: convertFailed("driveDownloadAsConvertProtected") }
+			return { kind: "ended", exported: openDocumentProtected(target) }
 		case "opened":
 			break
 	}

@@ -26,6 +26,7 @@ import {
 	type LegacySaveChoice
 } from "@/features/presentation/lib/legacySave"
 import { saveConvertedCopy, showSavedCopy, useSavedCopy, type PresentationTarget } from "@/features/presentation/lib/presentationConvert"
+import { refuseOffline } from "@/lib/refuseOffline"
 import { useLatestRef } from "@/lib/useLatestRef"
 
 // The read-only face of a PowerPoint 97–2003 deck (.ppt, .pps, .pot): the presentation viewer shows it as it shows any
@@ -230,6 +231,13 @@ export function LegacyPresentationBar({
 	const [shown, setShown] = useState<PresentationTarget>("pptx")
 	const dialog = <SavedCopyDialog session={saveCopy?.session} />
 	const save = (run: () => Promise<unknown>): void => {
+		// Again: the connection may have dropped while the question was open.
+		if (refuseOffline()) {
+			setAsked(null)
+
+			return
+		}
+
 		setSaving(true)
 		void run().finally(() => {
 			setSaving(false)
@@ -237,6 +245,8 @@ export function LegacyPresentationBar({
 		})
 	}
 	const ask = (target: PresentationTarget): void => {
+		if (refuseOffline()) return
+
 		const remembered = saveCopy === undefined || target !== "pptx" ? undefined : legacySaveChoice(saveCopy.session)
 
 		// The session's first save answered the question for the rest of it.

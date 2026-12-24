@@ -308,7 +308,8 @@ export type PreviewSaveContent =
 	| { readonly blob: Blob }
 	| { readonly orientation: Orientation }
 
-// `times`: the new file's (an edited file keeps the original's creation time; its embedded dates never override them).
+// `times`: the new file's; left out, a save over the file keeps the original's creation time (editedSaveTimes) and a
+// copy takes its upload's. Embedded dates never override the times given.
 // `mime`: instead of the file's own, "" letting the SDK take it from the name (a copy in another format).
 export async function runPreviewSave(
 	deps: PreviewSaveDeps,
@@ -320,7 +321,7 @@ export async function runPreviewSave(
 		mime?: string
 	}
 ): Promise<ActionOutcome<DriveItem>> {
-	const { item, content, asNewFile, times } = args
+	const { item, content, asNewFile } = args
 	const base = asDirectoryOrFile(item)
 
 	if (base.type !== "file") {
@@ -331,6 +332,7 @@ export async function runPreviewSave(
 
 	const name = asNewFile ?? driveItemName(base)
 	const mime = args.mime ?? base.data.decryptedMeta?.mime ?? ""
+	const times = args.times ?? (asNewFile === undefined ? editedSaveTimes(item, Date.now()) : undefined)
 	const options: UploadTimes = times === undefined ? {} : { ...times, noExifOverride: true }
 
 	// Encoded once: the pre-flight and the upload both need the bytes.
@@ -492,7 +494,7 @@ export interface ImageSaveEdits {
 	readonly extension: string | null
 }
 
-// The times an edited file (an image, a video) is saved with, as a new version or a copy: created stays the
+// The times an edited file is saved with, as a new version or a copy: created stays the
 // original's (its own, else the capture time the Photos timeline sorts it by), modified is now. Passed as
 // runPreviewSave's `times`, which also keeps the edit's embedded dates (an encoder's "now") from replacing them.
 export function editedSaveTimes(item: DriveItem, now: number): { created: bigint; modified: bigint } {

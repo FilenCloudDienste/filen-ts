@@ -3,6 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { act, cleanup, fireEvent, render as renderUi, screen, waitFor, within } from "@testing-library/react"
 import type { ReactElement } from "react"
+import { onlineManager } from "@tanstack/react-query"
 import { createTestQueryClient, queryClientWrapper } from "@/tests/testQueryClient"
 import type { ByteSource } from "@filen/office/core/opc"
 import {
@@ -17,6 +18,7 @@ import {
 import "@/lib/i18n"
 import { registerAllActions } from "@/lib/keymap/actions"
 import type { DriveItem } from "@/features/drive/lib/item"
+import { common } from "@/locales/en/common"
 import { linkedFileItem } from "@/tests/fixtures/sdk"
 
 // A Word 97–2003 document in the viewer: a compound file that is no encrypted package is converted in the docx
@@ -89,6 +91,8 @@ const { DocxViewer } = await import("@/features/preview/components/docxViewer")
 
 registerAllActions()
 
+const OFFLINE = common.offlineActionDisabled
+
 const item = linkedFileItem("report.doc", {
 	uuid: "aaaaaaaa-0000-0000-0000-000000000009",
 	mime: { Decrypted: "application/msword" },
@@ -141,6 +145,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+	onlineManager.setOnline(true)
 	cleanup()
 })
 
@@ -233,6 +238,36 @@ describe("a Word 97–2003 document in the docx viewer", () => {
 		expect(uploads).toEqual([{ bytes: new Uint8Array([0x50, 0x4b, 3, 4]), extension: "docx" }])
 		expect(toasts.success).toEqual(["Saved as report.docx"])
 		expect((onOpenFile.mock.calls[0]?.[0] as DriveItem).data.uuid).toBe("copy")
+	})
+
+	it("says the save needs the network offline, before the question and once it is confirmed", async () => {
+		const { document } = convertedDocument()
+		const take = vi.spyOn(document, "take")
+
+		legacyOpen.mockResolvedValue({ kind: "converted", document })
+		render(viewer({ canSaveCopy: true }))
+
+		const button = await screen.findByRole("button", { name: "Save as .docx" })
+
+		onlineManager.setOnline(false)
+		fireEvent.click(button)
+		expect(toasts.error).toEqual([OFFLINE])
+		expect(screen.queryByRole("alertdialog")).toBeNull()
+
+		onlineManager.setOnline(true)
+		fireEvent.click(button)
+
+		const dialog = await screen.findByRole("alertdialog", { name: "Save as .docx?" })
+
+		onlineManager.setOnline(false)
+		fireEvent.click(within(dialog).getByRole("button", { name: "Save as .docx" }))
+
+		await waitFor(() => {
+			expect(screen.queryByRole("alertdialog")).toBeNull()
+		})
+		expect(toasts.error).toEqual([OFFLINE, OFFLINE])
+		expect(take).not.toHaveBeenCalled()
+		expect(uploads).toEqual([])
 	})
 
 	it("saves a document whose conversion kept its macros as a macro-enabled .docm copy", async () => {
