@@ -152,6 +152,15 @@ export function ChecklistEditor({
 		if (event.key === "Backspace" && item.content.length === 0) {
 			event.preventDefault()
 
+			// The only row stays in place: a replacement would take the focus with it. At most it loses its check.
+			if (rows.length === 1) {
+				if (item.checked) {
+					commit(patchChecklistItem(rows, id, { checked: false }))
+				}
+
+				return
+			}
+
 			const result = removeChecklistItem(rows, id, crypto.randomUUID())
 
 			if (!result.changed) {

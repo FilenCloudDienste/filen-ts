@@ -17,7 +17,7 @@ import {
 	UnlinkIcon
 } from "lucide-react"
 import { typedRichTextLinkUrl } from "@filen/shared/linkPolicy"
-import { RICH_TEXT_QUILL_FORMATS } from "@filen/shared/dom"
+import { formatQuillLink, RICH_TEXT_QUILL_FORMATS } from "@filen/shared/dom"
 import type { NoteEditorController } from "@/features/notes/hooks/useNoteEditor"
 import { useLatestRef } from "@/lib/useLatestRef"
 import { SelectionTransformRoot } from "@/features/assistant/transform/selectionTransform"
@@ -60,6 +60,25 @@ function pullFormats(quill: Quill, lastRange: RefObject<Range | null>, setFormat
 	const next = reflectRichFormats(quill.getFormat(range))
 
 	setFormats(prev => (sameRichFormats(prev, next) ? prev : next))
+}
+
+// Links the selection, or changes the link the caret is in. Any other caret has no text to format, so the address
+// itself is inserted there: linked, or as plain text in a code block, which holds no links. Quill also reports a link
+// for the caret right behind it, where an added link leaves the caret, so the character after the caret decides.
+function applyLink(quill: Quill, href: string): void {
+	const range = quill.getSelection(true)
+	const formats = quill.getFormat(range)
+	const link = formats["link"]
+
+	if (range.length > 0 || (typeof link === "string" && quill.getFormat(range.index, 1)["link"] === link)) {
+		formatQuillLink(quill, href)
+
+		return
+	}
+
+	quill.insertText(range.index, href, formats["code-block"] ? {} : { link: href }, "user")
+	// Quill keeps the caret in front of an insertion made at it.
+	quill.setSelection(range.index + href.length, 0, "silent")
 }
 
 // A single toolbar control: an icon button reflecting active state, with a tooltip carrying its label.
@@ -175,6 +194,8 @@ export function RichTextEditor({ note, controller }: { note: Note; controller: N
 		// Sanitize-before-seed, pasted "silent" so it never propagates (richText/dom.tsx). Never focus a
 		// read-only editor — web does not autofocus at all, so there is no caret placement to guard.
 		seedRichEditor(quill, seedRef.current)
+		// Quill records silent changes for undo too, so undoing the seed would empty the note and save that.
+		quill.history.clear()
 	}, [t, onChangeRef, transform])
 
 	// Restore the editor selection (lost to a focus shift for the popover), run the format, reflect it.
@@ -207,7 +228,9 @@ export function RichTextEditor({ note, controller }: { note: Note; controller: N
 			return
 		}
 
-		runFormat(quill => quill.format("link", linkHref, "user"))
+		runFormat(quill => {
+			applyLink(quill, linkHref)
+		})
 	}
 
 	return (
@@ -361,7 +384,9 @@ export function RichTextEditor({ note, controller }: { note: Note; controller: N
 					label={t("noteRichUnlink")}
 					disabled={formats.link === null}
 					onPress={() => {
-						runFormat(quill => quill.format("link", false, "user"))
+						runFormat(quill => {
+							formatQuillLink(quill, false)
+						})
 					}}
 				>
 					<UnlinkIcon />

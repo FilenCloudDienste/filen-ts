@@ -151,7 +151,7 @@ describe("toolbar format-value helpers", () => {
 })
 
 // The mounted editor (real Quill on jsdom), so the test covers the constructor options the component passes.
-function mountEditor(seed: string): Quill {
+function mountEditor(seed: string, onChange: (value: string) => void = () => undefined): Quill {
 	const controller: NoteEditorController = {
 		status: "ready",
 		fetchStatus: "idle",
@@ -160,7 +160,7 @@ function mountEditor(seed: string): Quill {
 		remountKey: "note",
 		readOnly: false,
 		sizeReached: false,
-		onChange: () => undefined
+		onChange
 	}
 	const { container } = render(createElement(RichTextEditor, { note: mockNote({ noteType: "rich" }), controller }))
 	const node = container.querySelector(".ql-container")
@@ -295,7 +295,7 @@ describe("RichTextEditor — only the formats the sanitizer keeps", () => {
 	})
 })
 
-describe("RichTextEditor — add link", () => {
+describe("RichTextEditor — links", () => {
 	beforeAll(() => {
 		Range.prototype.getBoundingClientRect = () => new DOMRect()
 		Range.prototype.getClientRects = () => document.createElement("div").getClientRects()
@@ -305,9 +305,9 @@ describe("RichTextEditor — add link", () => {
 		cleanup()
 	})
 
-	async function submitLink(quill: Quill, typed: string): Promise<HTMLElement> {
+	async function submitLink(quill: Quill, typed: string, index = 0, length = 5): Promise<HTMLElement> {
 		act(() => {
-			quill.setSelection(0, 5, "user")
+			quill.setSelection(index, length, "user")
 		})
 		fireEvent.click(screen.getByRole("button", { name: "noteRichLink" }))
 
@@ -335,5 +335,140 @@ describe("RichTextEditor — add link", () => {
 		expect(field.getAttribute("aria-invalid")).toBe("true")
 		expect(field.isConnected).toBe(true)
 		expect(quill.getFormat(0, 5)["link"]).toBeUndefined()
+	})
+
+	const PARTLY_BOLD_LINK = '<p>see <a href="https://a.example">the <strong>big</strong> docs</a> now</p>'
+
+	function links(quill: Quill): [text: unknown, href: unknown][] {
+		return quill
+			.getContents()
+			.ops.filter(op => op.attributes !== undefined && "link" in op.attributes)
+			.map(op => [op.insert, op.attributes?.["link"]])
+	}
+
+	it.each([
+		["inside", 6],
+		["at the end of", 16]
+	])("removes the whole link with the caret %s it", (_position, index) => {
+		const onChange = vi.fn<(value: string) => void>()
+		const quill = mountEditor(PARTLY_BOLD_LINK, onChange)
+
+		act(() => {
+			quill.setSelection(index, 0, "user")
+		})
+		fireEvent.click(screen.getByRole("button", { name: "noteRichUnlink" }))
+
+		expect(links(quill)).toEqual([])
+		expect(quill.getText()).toBe("see the big docs now\n")
+		expect(onChange).toHaveBeenCalledTimes(1)
+		expect(onChange.mock.lastCall?.[0]).not.toContain("<a")
+	})
+
+	it("changes the address of the whole link the caret is in", async () => {
+		const onChange = vi.fn<(value: string) => void>()
+		const quill = mountEditor(PARTLY_BOLD_LINK, onChange)
+
+		await submitLink(quill, "https://b.example", 6, 0)
+
+		expect(links(quill)).toEqual([
+			["the ", "https://b.example"],
+			["big", "https://b.example"],
+			[" docs", "https://b.example"]
+		])
+		expect(onChange).toHaveBeenCalledTimes(1)
+	})
+
+	it("inserts the address as a link at a caret in plain text, with the caret behind it", async () => {
+		const onChange = vi.fn<(value: string) => void>()
+		const quill = mountEditor("<p>hello</p>", onChange)
+
+		await submitLink(quill, "example.com", 2, 0)
+
+		expect(links(quill)).toEqual([["https://example.com", "https://example.com"]])
+		expect(quill.getText()).toBe("hehttps://example.comllo\n")
+		expect(quill.getSelection()).toEqual({ index: 21, length: 0 })
+		expect(onChange).toHaveBeenCalledTimes(1)
+	})
+
+	it("inserts the address as plain text at a caret in a code block", async () => {
+		const onChange = vi.fn<(value: string) => void>()
+		const quill = mountEditor('<pre class="ql-syntax">ab\n</pre>', onChange)
+
+		await submitLink(quill, "https://a.example", 1, 0)
+
+		expect(links(quill)).toEqual([])
+		expect(quill.getText()).toBe("ahttps://a.exampleb\n")
+		expect(quill.root.querySelector("a")).toBeNull()
+		expect(onChange).toHaveBeenCalledTimes(1)
+	})
+
+	it("inserts a second link behind the one just added", async () => {
+		const quill = mountEditor("<p>hello</p>")
+
+		await submitLink(quill, "https://a.example", 5, 0)
+		await submitLink(quill, "https://b.example", 22, 0)
+
+		expect(links(quill)).toEqual([
+			["https://a.example", "https://a.example"],
+			["https://b.example", "https://b.example"]
+		])
+		expect(quill.getSelection()).toEqual({ index: 39, length: 0 })
+	})
+
+	it("saves no trace of a format pressed at the caret before the link", async () => {
+		const onChange = vi.fn<(value: string) => void>()
+		const quill = mountEditor("<p>hello</p>", onChange)
+
+		act(() => {
+			quill.setSelection(2, 0, "user")
+		})
+		fireEvent.click(screen.getByRole("button", { name: "noteRichBold" }))
+		expect(quill.root.querySelector(".ql-cursor")).not.toBeNull()
+		fireEvent.click(screen.getByRole("button", { name: "noteRichLink" }))
+		fireEvent.change(await screen.findByLabelText("noteRichLinkUrl"), { target: { value: "https://a.example" } })
+		fireEvent.click(screen.getByRole("button", { name: "noteRichLinkAdd" }))
+
+		expect(onChange).toHaveBeenCalledTimes(1)
+		expect(onChange.mock.lastCall?.[0]).toMatch(/^<p>he<a [^>]*>https:\/\/a\.example<\/a>llo<\/p>$/)
+	})
+})
+
+describe("RichTextEditor — undo", () => {
+	beforeAll(() => {
+		Range.prototype.getBoundingClientRect = () => new DOMRect()
+		Range.prototype.getClientRects = () => document.createElement("div").getClientRects()
+	})
+
+	afterEach(() => {
+		cleanup()
+	})
+
+	it("keeps the loaded note when nothing was edited", () => {
+		const onChange = vi.fn<(value: string) => void>()
+		const quill = mountEditor("<p>hello</p>", onChange)
+
+		act(() => {
+			quill.history.undo()
+		})
+
+		expect(quill.getText()).toBe("hello\n")
+		expect(onChange).not.toHaveBeenCalled()
+	})
+
+	it("takes back only an edit made right after opening", () => {
+		const onChange = vi.fn<(value: string) => void>()
+		const quill = mountEditor("<p>hello</p>", onChange)
+
+		act(() => {
+			quill.insertText(5, " world", "user")
+		})
+		expect(quill.getText()).toBe("hello world\n")
+
+		act(() => {
+			quill.history.undo()
+		})
+
+		expect(quill.getText()).toBe("hello\n")
+		expect(onChange.mock.lastCall?.[0]).toBe("<p>hello</p>")
 	})
 })

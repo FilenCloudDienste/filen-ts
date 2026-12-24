@@ -15,8 +15,9 @@
 // a note saved in v2 form is read by old web/desktop as a plain numbered list / plain paragraphs with
 // the code's indentation collapsed. Quill v2's importer understands BOTH forms, so a v2 editor renders
 // v1-authored notes correctly on open; the corruption only happens on SAVE. This shim rewrites the v2
-// output back to the exact v1 form before it leaves the editor, leaving all other markup untouched, so
-// the on-disk format stays v1 — the format every client supports.
+// output back to the exact v1 form before it leaves the editor, so the on-disk format stays v1 — the
+// format every client supports. It also drops the cursor element Quill keeps in the document while a
+// format is pending at the caret. All other markup is left untouched.
 //
 // The output reproduces Quill v1's exact getHTML() form (verified byte-for-byte against real Quill
 // 1.3.7): old web's react-quill re-fires onChange on load whenever getHTML(convert(stored)) !== stored,
@@ -136,16 +137,66 @@ function convertCodeBlockContainer(containerHtml: string): string {
 	return pre.outerHTML
 }
 
+const CURSOR_CLASS = "ql-cursor"
+const CURSOR_FILLER = /\uFEFF/g
+const LINE_BLOCKS = "p, h1, h2, h3, h4, h5, h6, li, blockquote, div"
+
+// A format pressed at a bare caret puts <span class="ql-cursor">U+FEFF</span> into the document until the
+// caret moves or text is typed. Remove it with the format elements it leaves empty; a line left empty gets
+// Quill's <br>. Text an IME is composing inside the cursor stays.
+function dropCursor(html: string): string {
+	if (!html.includes(CURSOR_CLASS)) {
+		return html
+	}
+
+	const template = document.createElement("template")
+
+	template.innerHTML = html
+
+	const cursors = Array.from(template.content.querySelectorAll(`span.${CURSOR_CLASS}`))
+
+	if (cursors.length === 0) {
+		return html
+	}
+
+	for (const cursor of cursors) {
+		const text = (cursor.textContent ?? "").replace(CURSOR_FILLER, "")
+
+		if (text.length > 0) {
+			cursor.replaceWith(text)
+
+			continue
+		}
+
+		const line = cursor.closest(LINE_BLOCKS)
+		let emptied: Element = cursor
+
+		while (emptied.parentElement && emptied.parentElement !== line && emptied.parentElement.childNodes.length === 1) {
+			emptied = emptied.parentElement
+		}
+
+		emptied.remove()
+
+		if (line?.childNodes.length === 0) {
+			line.append(document.createElement("br"))
+		}
+	}
+
+	return template.innerHTML
+}
+
 // Block conversions from the previous call. Both converters are pure functions of the block markup, and
 // editors re-serialize the whole note on every keystroke, so unchanged blocks skip the DOM parse. Only one
 // generation is kept, which bounds retention to the previous call's blocks. List keys start with <ol/<ul
 // and code keys with <div, so the two converters never share a key.
 let previousBlocks = new Map<string, string>()
 
-// Translate Quill v2 list + code-block markup in an HTML string to the Quill v1 form. All other markup
-// is returned byte-for-byte unchanged. Idempotent: v1 output carries no data-list / ql-code-block, so a
-// second pass is a no-op.
-export function quillV2ToLegacyV1(html: string): string {
+// Translate Quill v2 list + code-block markup in an HTML string to the Quill v1 form, without Quill's
+// pending-format cursor. All other markup is returned byte-for-byte unchanged. Idempotent: v1 output
+// carries no data-list / ql-code-block / ql-cursor, so a second pass is a no-op.
+export function quillV2ToLegacyV1(editorHtml: string): string {
+	const html = dropCursor(editorHtml)
+
 	if (!DATA_LIST.test(html) && !html.includes("ql-code-block-container")) {
 		if (previousBlocks.size > 0) {
 			previousBlocks.clear()

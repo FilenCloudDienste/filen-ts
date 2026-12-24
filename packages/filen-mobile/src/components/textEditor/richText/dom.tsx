@@ -397,6 +397,8 @@ const RichTextEditorDom = ({
 			})
 
 			quillRef.current.clipboard.dangerouslyPasteHTML(sanitized, "silent")
+			// Quill records silent changes for undo too, so undoing the seed would empty the note and save that.
+			quillRef.current.history.clear()
 		}
 
 		// Baseline for the flush divergence check: the seeded (or empty) document as rendered.

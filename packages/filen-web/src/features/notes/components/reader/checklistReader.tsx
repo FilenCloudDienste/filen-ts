@@ -31,7 +31,7 @@ export function ChecklistReader({ content }: { content: string }) {
 						disabled
 						className="mt-0.5 size-4 shrink-0 rounded border-input accent-primary"
 					/>
-					<span className={cn("leading-6 break-words", item.checked && "text-muted-foreground line-through")}>
+					<span className={cn("min-w-0 leading-6 break-words", item.checked && "text-muted-foreground line-through")}>
 						{item.content}
 					</span>
 				</label>

@@ -89,6 +89,71 @@ describe("ChecklistEditor — IME Enter", () => {
 	})
 })
 
+describe("ChecklistEditor — Backspace on the only row", () => {
+	it("keeps the empty row and its focus, and saves nothing", () => {
+		const onChange = renderEditor("")
+		const [row] = inputs()
+
+		if (!row) {
+			throw new Error("no row rendered")
+		}
+
+		row.focus()
+
+		expect(fireEvent.keyDown(row, { key: "Backspace" })).toBe(false)
+		expect(inputs()).toEqual([row])
+		expect(document.activeElement).toBe(row)
+		expect(onChange).not.toHaveBeenCalled()
+	})
+
+	it("unchecks a checked empty row in place", () => {
+		const onChange = renderEditor(seedOf([{ checked: true, content: "x" }]))
+		const [row] = inputs()
+
+		if (!row) {
+			throw new Error("no row rendered")
+		}
+
+		row.focus()
+		fireEvent.change(row, { target: { value: "" } })
+		onChange.mockClear()
+		fireEvent.keyDown(row, { key: "Backspace" })
+
+		expect(inputs()).toEqual([row])
+		expect(document.activeElement).toBe(row)
+		expect(screen.getByRole("checkbox").getAttribute("aria-checked")).toBe("false")
+		expect(onChange).toHaveBeenCalledTimes(1)
+		expect(lastContents(onChange)).toEqual([{ checked: false, content: "" }])
+	})
+
+	it("stops at the first row when empty rows are cleared upward", () => {
+		const onChange = renderEditor(seedOf([{ checked: false, content: "x" }]))
+		const [first] = inputs()
+
+		if (!first) {
+			throw new Error("no row rendered")
+		}
+
+		fireEvent.keyDown(first, { key: "Enter" })
+		fireEvent.change(first, { target: { value: "" } })
+
+		const second = inputs()[1]
+
+		if (!second) {
+			throw new Error("no second row rendered")
+		}
+
+		second.focus()
+		onChange.mockClear()
+		fireEvent.keyDown(second, { key: "Backspace" })
+		fireEvent.keyDown(first, { key: "Backspace" })
+
+		expect(inputs()).toEqual([first])
+		expect(document.activeElement).toBe(first)
+		expect(onChange).toHaveBeenCalledTimes(1)
+	})
+})
+
 describe("ChecklistEditor — hide completed", () => {
 	it("keeps a ghost row when every item is hidden, which becomes a real item once typed into", () => {
 		const onChange = renderEditor(seedOf([{ checked: true, content: "done" }]), true)

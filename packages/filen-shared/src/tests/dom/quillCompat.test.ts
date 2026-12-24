@@ -190,4 +190,36 @@ describe("quillV2ToLegacyV1", () => {
 			expect(quillV2ToLegacyV1(`${list}${code}`)).toBe(`${expectedList}${expectedCode}`)
 		})
 	})
+
+	describe("pending-format cursor", () => {
+		const cursor = '<span class="ql-cursor">\uFEFF</span>'
+
+		it("drops the cursor and the format elements it leaves empty", () => {
+			expect(quillV2ToLegacyV1(`<p>he<strong><em>${cursor}</em></strong>llo</p>`)).toBe("<p>hello</p>")
+			expect(quillV2ToLegacyV1(`<p><strong>he${cursor}</strong>llo</p>`)).toBe("<p><strong>he</strong>llo</p>")
+		})
+
+		it("leaves a line that held only the cursor in Quill's empty form", () => {
+			expect(quillV2ToLegacyV1(`<p>a</p><h1><strong>${cursor}</strong></h1>`)).toBe("<p>a</p><h1><br></h1>")
+			expect(quillV2ToLegacyV1(`<ol>${v2Item("bullet", `<strong>${cursor}</strong>`)}</ol>`)).toBe("<ul><li><br></li></ul>")
+		})
+
+		it("drops it from list items and code lines that hold text", () => {
+			expect(quillV2ToLegacyV1(`<ol>${v2Item("bullet", `A<strong>${cursor}</strong>`)}</ol>${v2CodeBlock([`b${cursor}`])}`)).toBe(
+				'<ul><li>A</li></ul><pre class="ql-syntax" spellcheck="false">b\n</pre>'
+			)
+		})
+
+		it("keeps text being composed inside the cursor", () => {
+			expect(quillV2ToLegacyV1('<p>a<strong><span class="ql-cursor">\uFEFFbc</span></strong></p>')).toBe(
+				"<p>a<strong>bc</strong></p>"
+			)
+		})
+
+		it("leaves text that only names the class unchanged", () => {
+			const html = "<p>ql-cursor \uFEFF&nbsp;x</p>"
+
+			expect(quillV2ToLegacyV1(html)).toBe(html)
+		})
+	})
 })
