@@ -172,6 +172,8 @@ export const previewPdfAnnotations = {
 	previewPdfAnnotAttachmentsBody: "Files attached to this PDF. They are downloaded, never opened here.",
 	/** Attachments dialog: while the list is read */
 	previewPdfAnnotAttachmentsLoading: "Reading attachments…",
+	/** Attachments dialog: the list could not be read, or the PDF editor did not start */
+	previewPdfAnnotAttachmentsFailed: "The attachments of this PDF could not be read.",
 	/** Attachments dialog: the PDF has no attached files */
 	previewPdfAnnotAttachmentsEmpty: "This PDF has no attachments.",
 	/** Toast when a file attached to a PDF couldn't be downloaded (an error) */

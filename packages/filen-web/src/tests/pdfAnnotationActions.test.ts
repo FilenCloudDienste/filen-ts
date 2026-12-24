@@ -1,9 +1,16 @@
 import { describe, expect, it, vi } from "vitest"
 import type { PdfCommandResult } from "@filen/office/core/pdfedit"
 import type { PdfEditSessionModel } from "@filen/office/react/pdfedit"
-import { applied, postComment } from "@/features/pdf/annotations/annotationActions"
-import type { PdfAnnotationStore, PdfComposing } from "@/features/pdf/annotations/annotationStore"
+import { applied, placeDrivePicture, postComment } from "@/features/pdf/annotations/annotationActions"
+import { PdfAnnotationStore, type PdfComposing, type PdfStampPlacement } from "@/features/pdf/annotations/annotationStore"
+import type { PdfStampImage } from "@/features/pdf/annotations/stampImage"
+import type { DriveItem } from "@/features/drive/lib/item"
 import { fakeToolContext } from "@/tests/support/pdfToolContext"
+
+const picture = vi.hoisted(() => ({ prepare: vi.fn<() => Promise<PdfStampImage>>() }))
+
+vi.mock("@/features/pdf/annotations/stampImage", () => ({ prepareStampImage: picture.prepare }))
+vi.mock("@/features/preview/lib/docxImages", () => ({ readDriveFileBytes: () => Promise.resolve(new Uint8Array([1])) }))
 
 // What the editor does with a change: runs it on `session` (its rejection kept, as the host shows it), or drops it.
 function contextThat(fate: { readonly session: PdfEditSessionModel } | "drops") {
@@ -108,5 +115,89 @@ describe("postComment", () => {
 		expect(await postComment(context, store as unknown as PdfAnnotationStore, note, "hello", "Ann")).toBeNull()
 		expect(store.compose).not.toHaveBeenCalled()
 		expect(store.selectRef).not.toHaveBeenCalled()
+	})
+})
+
+describe("placeDrivePicture", () => {
+	const wanted: PdfStampPlacement = { page: 1, at: [100, 100], box: [0, 0, 600, 800], source: "filen" }
+	const item = { type: "file", data: { uuid: "u", undecryptable: true } } as unknown as DriveItem
+	const image = { bytes: new Uint8Array([1]), width: 10, height: 10 } as unknown as PdfStampImage
+
+	// A picture picked in Filen for a clicked place, still being prepared.
+	async function picked() {
+		const dispatch = vi.fn<PdfEditSessionModel["dispatch"]>(() => Promise.resolve(RESULT))
+		const finish = vi.fn()
+		const context = { ...contextThat({ session: sessionAnswering(dispatch) }).context, finish }
+		const store = new PdfAnnotationStore()
+		const picker = new AbortController()
+		let prepared: (image: PdfStampImage) => void = () => undefined
+
+		picture.prepare.mockReset()
+		picture.prepare.mockImplementation(
+			() =>
+				new Promise(resolve => {
+					prepared = resolve
+				})
+		)
+		store.wantImage(wanted)
+
+		const placed = placeDrivePicture(context, store, wanted, item, picker.signal)
+
+		await vi.waitFor(() => {
+			expect(picture.prepare).toHaveBeenCalledTimes(1)
+		})
+
+		return {
+			dispatch,
+			finish,
+			store,
+			picker,
+			placed,
+			prepare: () => {
+				prepared(image)
+			}
+		}
+	}
+
+	it("places the picture once, the picker closed before the author is asked", async () => {
+		const { dispatch, finish, store, placed, prepare } = await picked()
+		const waiting: unknown[] = []
+
+		store.setAuthorAsk(() => {
+			waiting.push(store.getState().imageWanted)
+
+			return Promise.resolve("Ann")
+		})
+		prepare()
+		await placed
+
+		expect(waiting).toEqual([null])
+		expect(dispatch).toHaveBeenCalledTimes(1)
+		expect(dispatch).toHaveBeenCalledWith("annotations.image", expect.objectContaining({ page: 1, author: "Ann", image: image.bytes }))
+		expect(finish).toHaveBeenCalledTimes(1)
+	})
+
+	it("places nothing when the picker closed while the picture was prepared", async () => {
+		const { dispatch, finish, store, picker, placed, prepare } = await picked()
+
+		picker.abort()
+		store.wantImage(null)
+		prepare()
+		await placed
+
+		expect(dispatch).not.toHaveBeenCalled()
+		expect(finish).not.toHaveBeenCalled()
+	})
+
+	it("leaves a newer place waiting for its own picture", async () => {
+		const { dispatch, store, placed, prepare } = await picked()
+		const newer = { ...wanted, page: 2 }
+
+		store.wantImage(newer)
+		prepare()
+		await placed
+
+		expect(dispatch).not.toHaveBeenCalled()
+		expect(store.getState().imageWanted).toBe(newer)
 	})
 })

@@ -81,7 +81,8 @@ export async function postComment(
 	return String(target.ref.id)
 }
 
-// The stamp picture taken and placed where it was wanted, as one command; the tool goes back to selection.
+// The stamp picture taken and placed where it was wanted, as one command; the tool goes back to selection. Nothing when
+// the place is no longer wanted once the picture is ready (its picker or the viewer closed, another place clicked).
 export async function placePicture(
 	context: PdfToolContext,
 	store: PdfAnnotationStore,
@@ -90,6 +91,9 @@ export async function placePicture(
 	name: string
 ): Promise<void> {
 	const image = await prepareStampImage(bytes, name)
+
+	if (store.getState().imageWanted !== wanted) return
+
 	const size = stampSize(image.width, image.height)
 	const rect = centredRect(wanted.at, size.width, size.height, wanted.box)
 

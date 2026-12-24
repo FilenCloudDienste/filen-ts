@@ -10,7 +10,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { DriveFilePickerDialog } from "@/features/drive/components/driveFilePickerDialog"
 import { useCommentAuthor } from "@/features/office/components/commentAuthor"
 import { applied, placeDrivePicture, placePicture, postComment } from "@/features/pdf/annotations/annotationActions"
-import { annotationStoreOf, editingSession } from "@/features/pdf/annotations/annotationStore"
+import { annotationStoreOf, editingSession, type PdfStampPlacement } from "@/features/pdf/annotations/annotationStore"
 import { attachToDocument, downloadAttachmentTold, placeAttachment, removeAttachment } from "@/features/pdf/annotations/attachments"
 import { pickFile } from "@/features/pdf/pages/pagesSurface.logic"
 import { PdfCommentsPanel } from "@/features/pdf/comments/pdfCommentsPanel"
@@ -33,7 +33,7 @@ export function PdfAnnotationsHost({ context, phone }: PdfToolPanelProps) {
 	const state = useSyncExternalStore(store.subscribe, store.getState)
 	const phase = useSyncExternalStore(context.swap.subscribe, context.swap.getSnapshot)
 	const session = phase.kind === "editing" ? phase.session : null
-	// No editor will read the threads: it did not start, or was poisoned.
+	// No editor will read the threads or the attachments: it did not start, or was poisoned.
 	const unreadable = phase.kind === "failed" || phase.kind === "poisoned" || phase.kind === "reopenFailed"
 	// Back on the viewer (Discard, or the editor closed): no editor is there or starting (opening Comments or Attachments
 	// starts one, leaving this phase in the same call).
@@ -62,6 +62,8 @@ export function PdfAnnotationsHost({ context, phone }: PdfToolPanelProps) {
 
 		return () => {
 			store.setAuthorAsk(null)
+			// A picture still being prepared is placed nowhere once the viewer closed.
+			store.wantImage(null)
 		}
 	}, [store])
 
@@ -79,6 +81,25 @@ export function PdfAnnotationsHost({ context, phone }: PdfToolPanelProps) {
 		}
 	}, [store])
 
+	// Space let go wherever focus is and whatever tool is active by then; or the window losing focus, which sends no key
+	// up.
+	useEffect(() => {
+		const release = (event: KeyboardEvent): void => {
+			if (event.code === "Space") store.setHand(false)
+		}
+		const blur = (): void => {
+			store.setHand(false)
+		}
+
+		window.addEventListener("keyup", release)
+		window.addEventListener("blur", blur)
+
+		return () => {
+			window.removeEventListener("keyup", release)
+			window.removeEventListener("blur", blur)
+		}
+	}, [store])
+
 	const wanted = state.imageWanted
 
 	// A place clicked for a picture from this device: the file chooser opens in the commit of that click.
@@ -93,8 +114,12 @@ export function PdfAnnotationsHost({ context, phone }: PdfToolPanelProps) {
 		if (attachWanted !== null) attachInput.current?.click()
 	}, [attachWanted])
 
-	const pictureFailed = (error: unknown): void => {
+	const pictureFailed = (target: PdfStampPlacement, error: unknown): void => {
 		log.warn("pdf", "stamp picture not read", { error })
+
+		// No longer wanted: nothing to tell, and a newer place keeps waiting for its picture.
+		if (store.getState().imageWanted !== target) return
+
 		store.wantImage(null)
 		toast.error(t("previewPdfAnnotImageFailed"))
 	}
@@ -102,7 +127,10 @@ export function PdfAnnotationsHost({ context, phone }: PdfToolPanelProps) {
 	const selected = state.selected
 	const composing = state.composing
 	const attachmentWords = { failed: t("previewPdfAnnotAttachmentFailed"), missing: t("previewPdfAnnotAttachmentMissing") }
-	const attachments = state.attachmentsOpen ? state.attachments : null
+	const attachments = state.attachments
+	// A save may replace the engine, whose reads are refused from then on; the next session reads again.
+	const saving = phase.kind === "editing" && phase.saving
+	const attachmentsFailed = attachments === null && (unreadable || (state.attachmentsStatus === "failed" && !saving))
 	// Attachments change only where the file may be edited and the document allows it (the engine refuses otherwise).
 	const tools = context.snapshot?.state.tools ?? null
 	const canAttach = context.editable && (tools?.content ?? null) === null
@@ -173,7 +201,9 @@ export function PdfAnnotationsHost({ context, phone }: PdfToolPanelProps) {
 					void file
 						.arrayBuffer()
 						.then(buffer => placePicture(context, store, target, new Uint8Array(buffer), file.name))
-						.catch(pictureFailed)
+						.catch((error: unknown) => {
+							pictureFailed(target, error)
+						})
 				}}
 			/>
 			<input
@@ -202,7 +232,7 @@ export function PdfAnnotationsHost({ context, phone }: PdfToolPanelProps) {
 					accept={isStampPicture}
 					onPick={(item, signal) =>
 						placeDrivePicture(context, store, wanted, item, signal).catch((error: unknown) => {
-							if (!signal.aborted) pictureFailed(error)
+							if (!signal.aborted) pictureFailed(wanted, error)
 						})
 					}
 					onClose={() => {
@@ -226,7 +256,7 @@ export function PdfAnnotationsHost({ context, phone }: PdfToolPanelProps) {
 							role="status"
 							className="text-sm text-muted-foreground"
 						>
-							{t("previewPdfAnnotAttachmentsLoading")}
+							{t(attachmentsFailed ? "previewPdfAnnotAttachmentsFailed" : "previewPdfAnnotAttachmentsLoading")}
 						</p>
 					) : attachments.length === 0 ? (
 						<p className="text-sm text-muted-foreground">{t("previewPdfAnnotAttachmentsEmpty")}</p>

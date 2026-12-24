@@ -427,6 +427,51 @@ describe("the annotation store", () => {
 		expect(store.getState().attachments).toEqual([attachment])
 	})
 
+	it("tells a failed attachments read of the read under way, and reads them again after a change", async () => {
+		const session = fakeSession(new Map([[0, []]]), [])
+		const reads: { resolve: (list: unknown) => void; reject: (error: Error) => void }[] = []
+		const live = {
+			...session,
+			engine: {
+				call: (): Promise<unknown> =>
+					new Promise((resolve, reject) => {
+						reads.push({ resolve, reject })
+					})
+			}
+		}
+		const store = new PdfAnnotationStore()
+
+		store.openAttachments(true)
+		expect(store.getState().attachmentsStatus).toBe("idle")
+		store.bind(live as unknown as PdfEditSessionModel)
+		expect(store.getState().attachmentsStatus).toBe("reading")
+
+		// A change replaces the read under way: the replaced one's failure says nothing about the new one.
+		session.change([0])
+		expect(reads).toHaveLength(2)
+		reads[0]?.reject(new Error("replaced"))
+		await flush()
+		expect(store.getState().attachmentsStatus).toBe("reading")
+
+		reads[1]?.reject(new Error("damaged"))
+		await flush()
+		expect(store.getState().attachmentsStatus).toBe("failed")
+
+		session.change([0])
+		expect(store.getState().attachmentsStatus).toBe("reading")
+		reads[2]?.resolve([])
+		await flush()
+		expect(store.getState().attachmentsStatus).toBe("idle")
+		expect(store.getState().attachments).toEqual([])
+
+		// The failure of one editor's read goes with it.
+		session.change([0])
+		reads[3]?.reject(new Error("damaged"))
+		await flush()
+		store.bind(null)
+		expect(store.getState().attachmentsStatus).toBe("idle")
+	})
+
 	it("joins an ink stroke to the drawing only while nothing else changed", () => {
 		const store = new PdfAnnotationStore()
 

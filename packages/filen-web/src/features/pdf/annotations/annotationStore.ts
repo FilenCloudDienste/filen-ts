@@ -5,6 +5,7 @@ import type { PdfEditSessionModel, PdfEditSnapshot } from "@filen/office/react/p
 import type { ToolKey } from "@filen/office/react/pdfedit/tools"
 import type { PdfEditSwap } from "@/features/pdf/session/swap"
 import type { PdfStampImage } from "@/features/pdf/annotations/stampImage"
+import { log } from "@/lib/log"
 
 // What the annotation tools share across the pages' overlays, the popover and the Comments panel, one per editing
 // swap: the selection, the editor's annotations of the pages shown and its comment threads (read once, read again
@@ -53,6 +54,8 @@ export interface PdfAnnotationState {
 	// Comments panel opens next).
 	readonly threadsStatus: "idle" | "reading" | "failed"
 	readonly attachments: readonly PdfAttachmentInfo[] | null
+	// The same for the attachments (a failed read is asked again when they open next, or once the document changes).
+	readonly attachmentsStatus: "idle" | "reading" | "failed"
 	// Bumped when the editor's annotations or threads change (a view reads them through the store).
 	readonly revision: number
 }
@@ -69,6 +72,7 @@ const INITIAL: PdfAnnotationState = {
 	threads: null,
 	threadsStatus: "idle",
 	attachments: null,
+	attachmentsStatus: "idle",
 	revision: 0
 }
 
@@ -88,8 +92,8 @@ export class PdfAnnotationStore {
 	// Comment threads by page once read (all pages), null before.
 	private threads: Map<number, readonly PdfCommentThread[]> | null = null
 	private threadsAsked = false
-	// The attachments read under way (for the session it was asked of).
-	private attachmentsReading: PdfEditSessionModel | null = null
+	// The attachments read under way, one object per read; null once another session or a change replaced it.
+	private attachmentsReading: object | null = null
 	// The drawing the ink tool's next stroke joins, while nothing else changed the document.
 	private ink: { readonly page: number; readonly id: number; readonly revision: number } | null = null
 	private askAuthor: (() => Promise<string | null>) | null = null
@@ -152,6 +156,7 @@ export class PdfAnnotationStore {
 			threads: null,
 			threadsStatus: "idle",
 			attachments: null,
+			attachmentsStatus: "idle",
 			revision: this.state.revision + 1
 		})
 
@@ -174,7 +179,7 @@ export class PdfAnnotationStore {
 		if (this.threads !== null && snapshot.touched.length > 0) void this.readThreads(snapshot.touched)
 
 		this.attachmentsReading = null
-		this.set({ attachments: null, revision: this.state.revision + 1 })
+		this.set({ attachments: null, attachmentsStatus: "idle", revision: this.state.revision + 1 })
 
 		if (this.state.attachmentsOpen) this.readAttachments()
 	}
@@ -389,18 +394,25 @@ export class PdfAnnotationStore {
 	private readAttachments(): void {
 		const session = this.session
 
-		if (session === null || this.state.attachments !== null || this.attachmentsReading === session) return
+		if (session === null || this.state.attachments !== null || this.attachmentsReading !== null) return
 
-		this.attachmentsReading = session
+		const reading = {}
+
+		this.attachmentsReading = reading
+		this.set({ attachmentsStatus: "reading" })
 		void session.engine.call("attachments", {}).then(
 			list => {
-				if (session !== this.session || this.attachmentsReading !== session) return
+				if (this.attachmentsReading !== reading) return
 
 				this.attachmentsReading = null
-				this.set({ attachments: list, revision: this.state.revision + 1 })
+				this.set({ attachments: list, attachmentsStatus: "idle", revision: this.state.revision + 1 })
 			},
-			() => {
-				if (this.attachmentsReading === session) this.attachmentsReading = null
+			(error: unknown) => {
+				if (this.attachmentsReading !== reading) return
+
+				this.attachmentsReading = null
+				log.warn("pdf", "attachments not read", { error })
+				this.set({ attachmentsStatus: "failed" })
 			}
 		)
 	}
