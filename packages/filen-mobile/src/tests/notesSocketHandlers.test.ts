@@ -9,6 +9,8 @@ const {
 	capturedUpdaters,
 	mockNotesWithContentQueryUpdate,
 	mockNotesQueryReadForNewNote,
+	mockNotesQueryFetch,
+	mockDiscardInflight,
 	mockNotesWithContentQueryGet,
 	mockEventsEmit,
 	mockCurrentUserId,
@@ -27,6 +29,8 @@ const {
 		capturedUpdaters,
 		mockNotesWithContentQueryUpdate,
 		mockNotesQueryReadForNewNote: vi.fn(async () => undefined),
+		mockNotesQueryFetch: vi.fn(async () => []),
+		mockDiscardInflight: vi.fn(async () => true),
 		mockNotesWithContentQueryGet: vi.fn().mockReturnValue([]),
 		mockEventsEmit: vi.fn(),
 		// null = "unknown", which the handler must read as "came from elsewhere" — the safe direction.
@@ -76,8 +80,15 @@ vi.mock("@/features/notes/queries/useNoteContent.query", () => ({
 vi.mock("@/features/notes/queries/useNotesQuery", async () => ({
 	notesQueryUpdate: mockNotesWithContentQueryUpdate,
 	notesQueryReadForNewNote: mockNotesQueryReadForNewNote,
+	notesQueryFetch: mockNotesQueryFetch,
 	notesQueryGet: mockNotesWithContentQueryGet,
 	...(await import("@/tests/mocks/notesQueryWriters")).notesQueryWriters(mockNotesWithContentQueryUpdate)
+}))
+
+vi.mock("@/features/notes/components/sync", () => ({
+	sync: {
+		discardInflight: mockDiscardInflight
+	}
 }))
 
 vi.mock("@/lib/events", () => ({
@@ -106,6 +117,13 @@ vi.mock("@filen/sdk-rs", () => ({
 	SocketEvent_Tags: {
 		Note: "Note",
 		Drive: "Drive"
+	},
+	NoteType: {
+		Text: 0,
+		Md: 1,
+		Code: 2,
+		Rich: 3,
+		Checklist: 4
 	}
 }))
 
@@ -115,10 +133,11 @@ vi.mock("@filen/sdk-rs", () => ({
 
 import loggerMock from "@/tests/mocks/logger"
 import { handleNoteEvent, type NoteSocketEvent } from "@/features/notes/socketHandlers"
-import { NoteEvent_Tags, SocketEvent_Tags } from "@filen/sdk-rs"
+import { NoteEvent_Tags, NoteType, SocketEvent_Tags } from "@filen/sdk-rs"
 import { hashNoteContent } from "@filen/shared"
 import { rememberNotePush, hasPendingNotePush } from "@/features/notes/pushEchoes"
 import { socketEvent } from "@/tests/fixtures/socketEvents"
+import useAppStore from "@/stores/useApp.store"
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -488,6 +507,65 @@ describe("handleNoteEvent — notes socket handler", () => {
 
 			expect(otherParticipants).toHaveLength(2)
 		})
+
+		describe("this account", () => {
+			const listed = [
+				{ uuid: "uuid-1", participants: [{ userId: 100n }, { userId: 200n }] },
+				{ uuid: "uuid-2", participants: [] }
+			]
+			const patched = () => capturedUpdaters.reduce<unknown[]>((notes, updater) => updater(notes), listed)
+
+			it("drops the note, its cached body, its queued edits and its offline ledger row", async () => {
+				mockCurrentUserId.mockReturnValue(100n)
+
+				await handleNoteEvent({ event: makeParticipantRemovedEvent("uuid-1", 100n) })
+
+				expect(patched()).toEqual([listed[1]])
+				expect(mockRemoveQueryEverywhere).toHaveBeenCalledWith(["useNoteContentQuery", { uuid: "uuid-1" }])
+				expect(mockDiscardInflight).toHaveBeenCalledExactlyOnceWith("uuid-1")
+				expect(mockForget).toHaveBeenCalledExactlyOnceWith({ uuid: "uuid-1" })
+			})
+
+			// The echo of a leave from the editor arrives while its loading overlay is still up.
+			it("keeps an open note listed, read-only, until its editor is left", async () => {
+				mockCurrentUserId.mockReturnValue(100n)
+				useAppStore.getState().setPathname("/note/uuid-1")
+
+				try {
+					await handleNoteEvent({ event: makeParticipantRemovedEvent("uuid-1", 100n) })
+
+					expect(patched()).toEqual([{ uuid: "uuid-1", participants: [{ userId: 200n }] }, listed[1]])
+
+					useAppStore.getState().setPathname("/notes")
+
+					expect(patched()).toEqual([listed[1]])
+				} finally {
+					useAppStore.getState().setPathname("/")
+				}
+			})
+
+			it("does not throw when the queued edits or the ledger row cannot be dropped", async () => {
+				mockCurrentUserId.mockReturnValue(100n)
+				mockDiscardInflight.mockRejectedValueOnce(new Error("kv"))
+				mockForget.mockRejectedValueOnce(new Error("kv"))
+
+				await expect(handleNoteEvent({ event: makeParticipantRemovedEvent("uuid-1", 100n) })).resolves.toBeUndefined()
+			})
+
+			it.each([
+				["another user", 200n],
+				["an account not known yet", null]
+			])("only filters the participants for %s", async (_name, currentUserId) => {
+				mockCurrentUserId.mockReturnValue(currentUserId)
+
+				await handleNoteEvent({ event: makeParticipantRemovedEvent("uuid-1", 100n) })
+
+				expect(patched()).toEqual([{ uuid: "uuid-1", participants: [{ userId: 200n }] }, listed[1]])
+				expect(mockRemoveQueryEverywhere).not.toHaveBeenCalled()
+				expect(mockDiscardInflight).not.toHaveBeenCalled()
+				expect(mockForget).not.toHaveBeenCalled()
+			})
+		})
 	})
 
 	// ---------------------------------------------------------------------------
@@ -577,12 +655,26 @@ describe("handleNoteEvent — notes socket handler", () => {
 		})
 
 		it("skips the re-list for a note this device already listed (its own create/import/duplicate echo)", async () => {
-			mockNotesWithContentQueryGet.mockReturnValueOnce([{ uuid: "uuid-own" }])
+			mockCurrentUserId.mockReturnValue(999n)
+			mockNotesWithContentQueryGet.mockReturnValueOnce([{ uuid: "uuid-own", ownerId: 999n }])
 
 			await handleNoteEvent({ event: makeNewEvent("uuid-own") })
 
 			expect(mockNotesQueryReadForNewNote).not.toHaveBeenCalled()
 			expect(mockNotesWithContentQueryUpdate).not.toHaveBeenCalled()
+		})
+
+		// A removal while the socket was down leaves the row, and a re-share announces the note again.
+		it.each([
+			["someone else's listed note", 999n],
+			["a listed note while the account is not known yet", null]
+		])("re-lists for %s", async (_name, currentUserId) => {
+			mockCurrentUserId.mockReturnValue(currentUserId)
+			mockNotesWithContentQueryGet.mockReturnValueOnce([{ uuid: "uuid-shared", ownerId: 5n }])
+
+			await handleNoteEvent({ event: makeNewEvent("uuid-shared") })
+
+			expect(mockNotesQueryReadForNewNote.mock.calls).toEqual([["uuid-shared"]])
 		})
 
 		it("re-lists for a note created elsewhere even when other notes are cached", async () => {
@@ -792,6 +884,96 @@ describe("handleNoteEvent — notes socket handler", () => {
 			} finally {
 				process.off("unhandledRejection", onUnhandled)
 			}
+		})
+	})
+
+	describe("NoteEvent_Tags.ContentEdited brings the listed note up to date", () => {
+		const listed = { uuid: "uuid-1", title: "My Note", noteType: NoteType.Text, editedTimestamp: 10n, preview: "old", pinned: true }
+		const edited = (over: Record<string, unknown>) =>
+			makeContentEditedEvent("uuid-1", {
+				content: { tag: "Decrypted", inner: ["<ul data-checked=\"false\"><li>milk</li></ul>"] },
+				editorId: 5n,
+				editedTimestamp: 20n,
+				noteType: NoteType.Checklist,
+				...over
+			})
+		const patched = (row: Record<string, unknown> = listed) => capturedUpdaters.reduce<unknown[]>((notes, updater) => updater(notes), [row])
+
+		beforeEach(() => {
+			mockNotesWithContentQueryGet.mockReturnValue([listed])
+		})
+
+		it("takes the event's type, time and a preview in that type, before the open editor hears of it", async () => {
+			mockEventsEmit.mockImplementationOnce(() => {
+				expect(capturedUpdaters).toHaveLength(1)
+			})
+
+			await handleNoteEvent({ event: edited({}) })
+
+			expect(patched()).toEqual([{ ...listed, noteType: NoteType.Checklist, editedTimestamp: 20n, preview: "milk" }])
+			expect(mockEventsEmit).toHaveBeenCalledOnce()
+			expect(mockNotesQueryFetch).not.toHaveBeenCalled()
+		})
+
+		// A type change re-sends the content, which this device may have pushed itself.
+		it("takes a type change made on another device that reads as this device's own push", async () => {
+			mockCurrentUserId.mockReturnValue(999n)
+			rememberNotePush("uuid-1", hashNoteContent("same text"))
+
+			await handleNoteEvent({
+				event: edited({ content: { tag: "Decrypted", inner: ["same text"] }, editorId: 999n, noteType: NoteType.Md })
+			})
+
+			expect(mockEventsEmit).not.toHaveBeenCalled()
+			expect(patched()).toEqual([{ ...listed, noteType: NoteType.Md, editedTimestamp: 20n, preview: "same text" }])
+		})
+
+		it("keeps the preview when the content did not decrypt", async () => {
+			await handleNoteEvent({ event: edited({ content: { tag: "Encrypted", inner: ["x"] } }) })
+
+			expect(patched()).toEqual([{ ...listed, noteType: NoteType.Checklist, editedTimestamp: 20n }])
+		})
+
+		it("writes nothing for the echo of a push whose response already landed", async () => {
+			await handleNoteEvent({ event: edited({ editedTimestamp: 10n, noteType: NoteType.Text }) })
+
+			expect(capturedUpdaters).toEqual([])
+			expect(mockNotesQueryFetch).not.toHaveBeenCalled()
+		})
+
+		it("leaves a row a list read brought past the event alone", async () => {
+			await handleNoteEvent({ event: edited({}) })
+
+			const newer = { ...listed, noteType: NoteType.Rich, editedTimestamp: 30n }
+
+			expect(patched(newer)).toEqual([newer])
+		})
+
+		// Late, or the row carries this device's clock (a restored version): the stamps cannot tell which.
+		it("re-reads the list for an older event of another type, instead of taking it", async () => {
+			mockNotesQueryFetch.mockRejectedValueOnce(new Error("offline"))
+
+			await expect(handleNoteEvent({ event: edited({ editedTimestamp: 5n }) })).resolves.toBeUndefined()
+
+			expect(capturedUpdaters).toEqual([])
+			expect(mockNotesQueryFetch).toHaveBeenCalledOnce()
+		})
+
+		// A list read under way may predate the edit; a write made during it is applied to its result.
+		it("records the change for a note a list read under way may bring", async () => {
+			mockNotesWithContentQueryGet.mockReturnValue([])
+
+			await handleNoteEvent({ event: edited({}) })
+
+			expect(patched()).toEqual([{ ...listed, noteType: NoteType.Checklist, editedTimestamp: 20n, preview: "milk" }])
+		})
+
+		it("writes no list while none was ever read", async () => {
+			mockNotesWithContentQueryGet.mockReturnValue(undefined)
+
+			await handleNoteEvent({ event: edited({}) })
+
+			expect(capturedUpdaters).toEqual([])
 		})
 	})
 

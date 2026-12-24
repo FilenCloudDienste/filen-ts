@@ -44,6 +44,9 @@ export const notesQueryUpdate = notesQuery.update
 
 // Through the query registry rather than the bare fetchData, so a mounted observer's in-flight read is shared.
 export function notesQueryFetch(): Promise<Note[]> {
+	// fetchQuery answers from the cache when the clock was set back behind the list's own time.
+	getCachedQuery([BASE_QUERY_KEY])?.invalidate()
+
 	return queryClient.fetchQuery({
 		queryKey: [BASE_QUERY_KEY],
 		queryFn: ({ signal }) =>
@@ -53,15 +56,17 @@ export function notesQueryFetch(): Promise<Note[]> {
 	})
 }
 
-// Notes created elsewhere that the cached list may lack, and whether a run below is already reading for them.
-const newNotes = new Set<string>()
+// Notes shared or created elsewhere that the cached list may lack, or hold as they were before this account was removed
+// from them (true: listed when announced), and whether a run below is already reading for them.
+const newNotes = new Map<string, boolean>()
 let readingForNewNotes = false
 
 // Reads the list for a note created elsewhere, once for all that arrive during a read. A read under way may have begun
 // too early to hold the note, but is never replaced: a burst would restart it each time, and the list would show nothing
-// new until the burst ends. It finishes and shows, and one more follows only if a note is still missing.
+// new until the burst ends. It finishes and shows, and one more follows only if a note is still missing, or was listed
+// before: whether the finished read held it anew or it is the old row cannot be told.
 export async function notesQueryReadForNewNote(uuid: string): Promise<void> {
-	newNotes.add(uuid)
+	newNotes.set(uuid, notesQueryGet()?.some(note => note.uuid === uuid) === true)
 
 	if (readingForNewNotes) {
 		return
@@ -79,14 +84,14 @@ export async function notesQueryReadForNewNote(uuid: string): Promise<void> {
 			} else {
 				// One read each: a note it doesn't list is gone again.
 				newNotes.clear()
-				// fetchQuery answers from the cache when the clock was set back behind the list's own time.
-				query?.invalidate()
 
 				await notesQueryFetch().catch(() => {})
 			}
 
 			for (const note of notesQueryGet() ?? []) {
-				newNotes.delete(note.uuid)
+				if (newNotes.get(note.uuid) === false) {
+					newNotes.delete(note.uuid)
+				}
 			}
 		}
 	} finally {

@@ -805,6 +805,33 @@ describe("notes", () => {
 		expect(shown()).toEqual(["n2"])
 	})
 
+	// The row this account had before it was removed from the note says nothing about what the read brought.
+	it("a note listed from before is read for again after the read under way, once", async () => {
+		await mount([<Notes key="n" />, true])
+		queryClient.setQueryData([NOTES_KEY], [note("n1"), { ...note("shared"), title: "before" }])
+		h.sdk.listNotes.mockClear()
+
+		const answer = holdNext(h.sdk.listNotes)
+
+		connect()
+		await backgroundStay()
+
+		expect(h.sdk.listNotes).toHaveBeenCalledTimes(1)
+
+		const answerAgain = holdNext(h.sdk.listNotes)
+
+		void notesQueryReadForNewNote("shared")
+		await settle()
+		await answer([note("n1"), { ...note("shared"), title: "before" }])
+
+		expect(h.sdk.listNotes).toHaveBeenCalledTimes(2)
+
+		await answerAgain([note("n1"), { ...note("shared"), title: "after" }])
+
+		expect(shown()).toEqual(["n1", "after"])
+		expect(h.sdk.listNotes).toHaveBeenCalledTimes(2)
+	})
+
 	it("a logout during the list's read ends the reading for new notes", async () => {
 		const answer = holdNext(h.sdk.listNotes)
 

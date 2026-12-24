@@ -10,6 +10,7 @@ const {
 	mockNotesSetContent,
 	mockNotesGetContent,
 	mockFetchNotesWithContent,
+	mockNotesQueryFetch,
 	mockCreateExecutableTimeout,
 	mockNotesWithContentQueryGet,
 	mockNoteContentQueryUpdate,
@@ -29,6 +30,7 @@ const {
 	}),
 	mockNotesGetContent: vi.fn().mockResolvedValue(""),
 	mockFetchNotesWithContent: vi.fn().mockResolvedValue([]),
+	mockNotesQueryFetch: vi.fn().mockResolvedValue([]),
 	mockCreateExecutableTimeout: vi.fn(),
 	mockNotesWithContentQueryGet: vi.fn().mockReturnValue(null)
 }))
@@ -109,6 +111,7 @@ vi.mock("@/features/notes/notes", () => ({
 
 vi.mock("@/features/notes/queries/useNotesQuery", () => ({
 	fetchData: mockFetchNotesWithContent,
+	notesQueryFetch: mockNotesQueryFetch,
 	notesQueryGet: mockNotesWithContentQueryGet
 }))
 
@@ -138,6 +141,7 @@ vi.mock("@/lib/i18n", async () => await import("@/tests/mocks/i18n"))
 import { ErrorKind, sdkErrorState, asSdkError } from "@/tests/mocks/sdkErrors"
 import { Sync, SyncHost, sync as singletonSync } from "@/features/notes/components/sync"
 import { hashNoteContent, MAX_NON_RETRYABLE_REJECTIONS } from "@filen/shared"
+import { hasPendingNotePush, isOwnNotePush, rememberNotePush } from "@/features/notes/pushEchoes"
 import sqlite from "@/lib/sqlite"
 import alerts from "@/lib/alerts"
 import events from "@/lib/events"
@@ -153,12 +157,14 @@ function mockNote(uuid: string) {
 	return { uuid } as InflightContent[string][number]["note"]
 }
 
+// Resolves once the restore is over, its reconcile included.
 async function createSync(): Promise<Sync> {
 	const sync = new Sync()
+	const restore = vi.spyOn(sync as unknown as { restoreFromDisk: () => Promise<void> }, "restoreFromDisk")
 
 	sync.start()
 
-	await (sync as unknown as { initPromise: Promise<void> }).initPromise
+	await restore.mock.results[0]?.value
 
 	return sync
 }
@@ -173,6 +179,8 @@ describe("Sync (Notes)", () => {
 		mockNotesGetContent.mockResolvedValue("")
 		mockFetchNotesWithContent.mockClear()
 		mockFetchNotesWithContent.mockResolvedValue([])
+		mockNotesQueryFetch.mockReset()
+		mockNotesQueryFetch.mockResolvedValue([])
 		mockCreateExecutableTimeout.mockClear()
 		mockNotesWithContentQueryGet.mockReturnValue(null)
 		mockNoteContentQueryUpdate.mockClear()
@@ -418,6 +426,68 @@ describe("Sync (Notes)", () => {
 
 			// flushToDisk awaits initPromise — if init didn't resolve, this would hang
 			await sync.flushToDisk({})
+		})
+
+		describe("while the reconcile waits on the network", () => {
+			const drafts = {
+				"note-a": [{ timestamp: 5000, content: "drafted offline", note: mockNote("note-a") }]
+			}
+			const typed = {
+				"note-b": [{ timestamp: 6000, content: "typed now", note: mockNote("note-b") }]
+			}
+
+			async function startReconciling() {
+				const { Semaphore } = await vi.importActual<typeof import("@filen/shared")>("@filen/shared")
+				const list = Promise.withResolvers<{ uuid: string }[]>()
+
+				kvStore.set(KV_KEY, drafts)
+				mockFetchNotesWithContent.mockReturnValue(list.promise)
+				mockNotesGetContent.mockResolvedValue("cloud")
+
+				const sync = new Sync()
+
+				// The mutex is what keeps passes back, and this file's mock of it is a no-op.
+				Object.assign(sync, { mutex: new Semaphore(1) })
+
+				return { sync, list }
+			}
+
+			it("an edit reaches the disk beside the restored drafts, and nothing is pushed until the reconcile ends", async () => {
+				const { sync, list } = await startReconciling()
+
+				sync.start()
+				await vi.waitFor(() => expect(mockFetchNotesWithContent).toHaveBeenCalled())
+
+				notesState.inflightContent = { ...notesState.inflightContent, ...typed }
+
+				expect(await sync.flushToDisk(notesState.inflightContent as unknown as InflightContent)).toBe(true)
+				expect(kvStore.get(KV_KEY)).toEqual({ ...drafts, ...typed })
+
+				sync.executeNow()
+				await new Promise(resolve => setTimeout(resolve, 0))
+
+				expect(mockNotesSetContent).not.toHaveBeenCalled()
+
+				list.resolve([{ uuid: "note-a" }, { uuid: "note-b" }])
+				await vi.waitFor(() => expect(mockNotesSetContent).toHaveBeenCalledTimes(2))
+			})
+
+			it("a flush asked for before the drafts were read never writes a queue without them", async () => {
+				const { sync, list } = await startReconciling()
+
+				sync.start()
+				notesState.inflightContent = typed
+
+				expect(await sync.flushToDisk(typed)).toBe(true)
+
+				for (const [, written] of vi.mocked(sqlite.kvAsync.set).mock.calls) {
+					expect(written).toEqual({ ...drafts, ...typed })
+				}
+
+				expect(kvStore.get(KV_KEY)).toEqual({ ...drafts, ...typed })
+
+				list.resolve([])
+			})
 		})
 	})
 
@@ -1016,6 +1086,200 @@ describe("Sync (Notes)", () => {
 			await new Promise(resolve => setTimeout(resolve, 0))
 
 			expect(notesState.inflightContent["note-1"]).toHaveLength(1)
+		})
+
+		// Content sent under a type the note no longer has is refused like a note that is gone.
+		describe("a note retyped elsewhere with no event", () => {
+			const retypedNote = (noteType: string) => ({ uuid: "note-1", noteType }) as unknown as ReturnType<typeof mockNote>
+			const refusal = () => asSdkError(new Error("note not found"), ErrorKind.Server, "note_not_found")
+			const pass = async (sync: Sync) => {
+				sync.executeNow()
+
+				await new Promise(resolve => setTimeout(resolve, 0))
+			}
+			const queueEdit = () => {
+				notesState.inflightContent = {
+					"note-1": [{ timestamp: 1000, content: "typed", note: retypedNote("text") }]
+				}
+			}
+
+			beforeEach(() => {
+				mockNotesWithContentQueryGet.mockReturnValue([retypedNote("text")])
+			})
+
+			it("is pushed again under its new type after one list read, with the type it was typed in", async () => {
+				const sync = await createSync()
+
+				queueEdit()
+				mockNotesQueryFetch.mockResolvedValue([retypedNote("md")])
+				mockNotesSetContent.mockRejectedValueOnce(refusal())
+
+				await pass(sync)
+
+				expect(mockNotesQueryFetch).toHaveBeenCalledTimes(1)
+				expect(mockNotesSetContent.mock.calls.map(([params]) => [params.note.noteType, params.contentType])).toEqual([
+					["text", "text"],
+					["md", "text"]
+				])
+				expect(notesState.inflightContent["note-1"]).toBeUndefined()
+				expect(alerts.error).not.toHaveBeenCalled()
+			})
+
+			it("counts no strike for the refusal the new type answered", async () => {
+				const sync = await createSync()
+
+				queueEdit()
+				mockNotesQueryFetch.mockResolvedValue([retypedNote("md")])
+
+				for (let attempt = 0; attempt < 2 * MAX_NON_RETRYABLE_REJECTIONS; attempt++) {
+					mockNotesSetContent.mockRejectedValueOnce(refusal()).mockRejectedValueOnce(new Error("network"))
+
+					await pass(sync)
+				}
+
+				expect(notesState.inflightContent["note-1"]).toHaveLength(1)
+
+				sync.cancel()
+			})
+
+			it.each([
+				["still has the type it was sent under", async () => [retypedNote("text")]],
+				["does not list it", async () => []],
+				["fails", async () => Promise.reject(new Error("network"))]
+			])("is dropped after the bound as before when the read %s", async (_name, read) => {
+				const sync = await createSync()
+
+				queueEdit()
+				mockNotesQueryFetch.mockImplementation(read)
+				mockNotesSetContent.mockRejectedValue(refusal())
+
+				for (let attempt = 1; attempt <= MAX_NON_RETRYABLE_REJECTIONS; attempt++) {
+					expect(notesState.inflightContent["note-1"]).toHaveLength(1)
+
+					await pass(sync)
+				}
+
+				expect(notesState.inflightContent["note-1"]).toBeUndefined()
+				expect(mockNotesSetContent).toHaveBeenCalledTimes(MAX_NON_RETRYABLE_REJECTIONS)
+				expect(alerts.error).toHaveBeenCalledTimes(1)
+			})
+
+			describe("the echoes it waits for", () => {
+				const hash = hashNoteContent("typed")
+				// As the real setContent: the push is recorded before it is sent.
+				const setContent =
+					(...outcomes: (() => void)[]) =>
+					async ({ note, contentHash }: { note: { uuid: string }; contentHash: string }) => {
+						rememberNotePush(note.uuid, contentHash)
+						outcomes.shift()?.()
+
+						return { editedTimestamp: BigInt(0) }
+					}
+				const refused = () => {
+					throw refusal()
+				}
+
+				beforeEach(() => {
+					while (isOwnNotePush("note-1", hash)) {
+						// Drops what an earlier test left.
+					}
+				})
+
+				it("are only the one of the push that landed", async () => {
+					const sync = await createSync()
+
+					queueEdit()
+					mockNotesQueryFetch.mockResolvedValue([retypedNote("md")])
+					mockNotesSetContent.mockImplementation(setContent(refused))
+
+					await pass(sync)
+
+					expect(mockNotesSetContent).toHaveBeenCalledTimes(2)
+					expect(isOwnNotePush("note-1", hash)).toBe(true)
+					expect(hasPendingNotePush("note-1")).toBe(false)
+				})
+
+				it("are none after a refused push, sent again or not", async () => {
+					const sync = await createSync()
+
+					for (const listed of ["text", "md"]) {
+						queueEdit()
+						mockNotesQueryFetch.mockResolvedValue([retypedNote(listed)])
+						mockNotesSetContent.mockImplementation(setContent(refused, refused))
+
+						await pass(sync)
+
+						expect(hasPendingNotePush("note-1")).toBe(false)
+					}
+				})
+
+				it("include the one of a push that failed on the way, which may have landed", async () => {
+					const sync = await createSync()
+
+					queueEdit()
+					mockNotesSetContent.mockImplementation(
+						setContent(() => {
+							throw asSdkError(new Error("network down"), ErrorKind.Reqwest)
+						})
+					)
+
+					await pass(sync)
+
+					expect(hasPendingNotePush("note-1")).toBe(true)
+
+					sync.cancel()
+				})
+			})
+
+			it("reads no list for a failure the next attempt can fix", async () => {
+				const sync = await createSync()
+
+				queueEdit()
+				mockNotesSetContent.mockRejectedValue(asSdkError(new Error("network down"), ErrorKind.Reqwest))
+
+				await pass(sync)
+
+				expect(mockNotesQueryFetch).not.toHaveBeenCalled()
+
+				sync.cancel()
+			})
+
+			it("is not pushed again when its edits were discarded or a prompt opened during the read", async () => {
+				const sync = await createSync()
+
+				for (const interrupt of [() => void sync.discardInflight("note-1"), () => void sync.hold("note-1")]) {
+					queueEdit()
+					mockNotesSetContent.mockClear()
+					mockNotesSetContent.mockRejectedValueOnce(refusal())
+					mockNotesQueryFetch.mockImplementationOnce(async () => {
+						interrupt()
+
+						return [retypedNote("md")]
+					})
+
+					await pass(sync)
+
+					expect(mockNotesSetContent).toHaveBeenCalledTimes(1)
+				}
+
+				expect(alerts.error).not.toHaveBeenCalled()
+			})
+
+			it("reads no list, and reports nothing, for a note whose edits were discarded during the push", async () => {
+				const sync = await createSync()
+
+				queueEdit()
+				mockNotesSetContent.mockImplementationOnce(async () => {
+					void sync.discardInflight("note-1")
+
+					throw refusal()
+				})
+
+				await pass(sync)
+
+				expect(mockNotesQueryFetch).not.toHaveBeenCalled()
+				expect(alerts.error).not.toHaveBeenCalled()
+			})
 		})
 
 		it("discardInflight resets the strike count when inflight is cleared OUTSIDE a sync pass (remote-edit reload / restoreFromHistory)", async () => {

@@ -23,8 +23,9 @@ import useNotesInflightStore, {
 } from "@/features/notes/store/useNotesInflight.store"
 import { type Note } from "@/types"
 import sqlite from "@/lib/sqlite"
-import { fetchData as notesQueryFetch, notesQueryGet } from "@/features/notes/queries/useNotesQuery"
+import { fetchData as fetchNotesList, notesQueryFetch, notesQueryGet } from "@/features/notes/queries/useNotesQuery"
 import { noteContentQueryUpdate, noteContentQueryDataUpdatedAt } from "@/features/notes/queries/useNoteContent.query"
+import { forgetNotePush } from "@/features/notes/pushEchoes"
 import { isPermanentSdkRejection } from "@/lib/sdkErrors"
 import logger from "@/lib/logger"
 import events from "@/lib/events"
@@ -32,7 +33,7 @@ import { whenUnlockedForeground } from "@/lib/unlockedForeground"
 import { OutboxSync } from "@/lib/outboxSync"
 
 // The note's newest outbox entry, when it was typed on `base` (none left, or rebased: undefined).
-function newestEntryOnBase(noteUuid: string, base: string): InflightContent[string][number] | undefined {
+function newestEntryOnBase(noteUuid: string, base: string | undefined): InflightContent[string][number] | undefined {
 	const newest = newestEntry(useNotesInflightStore.getState().inflightContent[noteUuid])
 
 	return newest?.baseContentHash === base ? newest : undefined
@@ -245,6 +246,10 @@ export class Sync extends OutboxSync<InflightContent> {
 				// current store so a concurrent edit isn't lost.
 				useNotesInflightStore.getState().setInflightContent(prev => mergeInflight(prev, fromDisk))
 
+				// Flushes wait for the merge only: an edit typed while the reconcile below is on the network must
+				// reach the disk now, and its editor schedules the push after that. Passes stay blocked by the mutex.
+				this.resolveInit()
+
 				// (2) Reconcile against the cloud best-effort, only when online. A failure
 				// here (offline, transient) must NOT undo the hydration above.
 				if (!onlineManager.isOnline()) {
@@ -258,7 +263,7 @@ export class Sync extends OutboxSync<InflightContent> {
 					// Content is no longer carried by the list — fetch it on demand below, and ONLY
 					// for the notes that actually have disk-seeded inflight (never the whole account;
 					// the old bulk per-note getNoteContent fan-out is exactly what we removed).
-					const cloudNotes = await notesQueryFetch({ signal })
+					const cloudNotes = await fetchNotesList({ signal })
 					const cloudByUuid = new Map<string, Note>()
 
 					for (const note of cloudNotes) {
@@ -321,6 +326,7 @@ export class Sync extends OutboxSync<InflightContent> {
 			logger.error("notes-sync", "restoreFromDisk failed; unsaved edits from previous session may be lost", { error: result.error })
 		}
 
+		// Nothing on disk, or it could not be read.
 		this.resolveInit()
 
 		// Kick sync() when we restored something from disk AND the store
@@ -332,6 +338,10 @@ export class Sync extends OutboxSync<InflightContent> {
 		if (result.data && Object.keys(useNotesInflightStore.getState().inflightContent).length > 0) {
 			this.sync()
 		}
+	}
+
+	protected override withRestored(value: InflightContent): InflightContent {
+		return mergeInflight(value, useNotesInflightStore.getState().inflightContent)
 	}
 
 	private sync(): Promise<void> {
@@ -400,6 +410,65 @@ export class Sync extends OutboxSync<InflightContent> {
 			},
 			() => this.scheduleRetry()
 		)
+	}
+
+	// Sends one entry as the note's content. The server refuses content sent under a type the note no longer has, with
+	// the answer it gives for a note that is gone or read-only, and a type changed while the socket was down reached no
+	// event: a refusal re-reads the list once, and the entry goes out again if the note's type did change. False when
+	// a prompt opened, or the entry was discarded or answered, meanwhile: nothing was pushed.
+	private async pushContent(
+		note: Note,
+		entry: InflightContent[string][number],
+		contentHash: string,
+		signal: AbortSignal
+	): Promise<boolean> {
+		const push = async (target: Note) => {
+			try {
+				await notes.setContent({
+					note: target,
+					content: entry.content,
+					signal,
+					contentHash,
+					contentType: entry.note.noteType
+				})
+			} catch (e) {
+				if (isPermanentSdkRejection(e)) {
+					forgetNotePush(note.uuid, contentHash)
+				}
+
+				throw e
+			}
+		}
+		const answered = () => this.holds.has(note.uuid) || newestEntryOnBase(note.uuid, entry.baseContentHash) === undefined
+
+		try {
+			await push(note)
+
+			return true
+		} catch (e) {
+			if (signal.aborted || !isPermanentSdkRejection(e)) {
+				throw e
+			}
+
+			if (answered()) {
+				return false
+			}
+
+			const listed = await run(() => notesQueryFetch())
+			const retyped = listed.success ? listed.data.find(n => n.uuid === note.uuid && n.noteType !== note.noteType) : undefined
+
+			if (signal.aborted || retyped === undefined) {
+				throw e
+			}
+
+			if (answered()) {
+				return false
+			}
+
+			await push(retyped)
+
+			return true
+		}
 	}
 
 	// One note's share of a pass: its conflict peek, then its push. Registered in `passes` by the caller.
@@ -504,12 +573,9 @@ export class Sync extends OutboxSync<InflightContent> {
 		const pushedContentHash = hashNoteContent(mostRecentContent.content)
 
 		try {
-			await notes.setContent({
-				note: liveNote,
-				content: mostRecentContent.content,
-				signal,
-				contentHash: pushedContentHash
-			})
+			if (!(await this.pushContent(liveNote, mostRecentContent, pushedContentHash, signal))) {
+				return
+			}
 		} catch (e) {
 			// A read-only / shared / history note whose edit
 			// reaches sync (e.g. Quill failed to enforce readOnly) is rejected
@@ -605,11 +671,10 @@ export class Sync extends OutboxSync<InflightContent> {
 		// content query cache so any editor reseed after the inflight queue drains
 		// paints exactly what the user typed, never the stale pre-edit cache (the
 		// query is disabled while inflight and staleTime: Infinity, so nothing else
-		// refreshes it after a push). dataUpdatedAt is PRESERVED: the editor's
-		// remount key is this timestamp, so advancing it would remount the WebView
-		// (cursor reset) after every push — preserving it updates the data invisibly.
-		// A never-fetched note has no mounted editor keyed on it, so the fresh
-		// timestamp fallback there is safe.
+		// refreshes it after a push). dataUpdatedAt is PRESERVED: a moved stamp makes
+		// the open editor compare its text with the cached content, which there is no
+		// need for after its own push — preserving it updates the data invisibly.
+		// A never-fetched note has no stamp to keep, so it gets a fresh one.
 		noteContentQueryUpdate({
 			params: {
 				uuid: noteUuid

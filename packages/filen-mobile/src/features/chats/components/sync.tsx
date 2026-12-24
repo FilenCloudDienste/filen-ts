@@ -59,6 +59,10 @@ export class Sync extends OutboxSync<InflightChatMessages> {
 				// gate on hydration.
 				useChatsStore.getState().setInflightMessages(prev => mergeInflightQueuesByUnion(prev, fromDisk))
 
+				// Flushes wait for the merge only: a message sent while the prune below is on the network must reach
+				// the disk now. Passes stay blocked by the mutex.
+				this.resolveInit()
+
 				// Best-effort prune of messages for chats that no longer exist. On a fetch failure
 				// (e.g. offline) keep the unpruned queue rather than dropping everything. The prune
 				// only applies to keys present in the disk snapshot AND absent from the live pre-merge
@@ -95,6 +99,7 @@ export class Sync extends OutboxSync<InflightChatMessages> {
 			logger.error("chats-sync", "restoreFromDisk failed", { error: result.error })
 		}
 
+		// Nothing on disk, or it could not be read.
 		this.resolveInit()
 
 		// Kick sync() when disk had content AND the store still holds pending work — driven by
@@ -104,6 +109,10 @@ export class Sync extends OutboxSync<InflightChatMessages> {
 		if (result.data && Object.keys(useChatsStore.getState().inflightMessages).length > 0) {
 			this.sync()
 		}
+	}
+
+	protected override withRestored(value: InflightChatMessages): InflightChatMessages {
+		return mergeInflightQueuesByUnion(value, useChatsStore.getState().inflightMessages)
 	}
 
 	// Chats whose queue drained are not persisted.

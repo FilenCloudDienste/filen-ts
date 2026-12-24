@@ -117,12 +117,14 @@ function mockMessage(inflightId: string, message: string, sentTimestamp: number)
 	} as InflightChatMessages[string]["messages"][number]
 }
 
+// Resolves once the restore is over, its prune included.
 async function createSync(): Promise<Sync> {
 	const sync = new Sync()
+	const restore = vi.spyOn(sync as unknown as { restoreFromDisk: () => Promise<void> }, "restoreFromDisk")
 
 	sync.start()
 
-	await (sync as unknown as { initPromise: Promise<void> }).initPromise
+	await restore.mock.results[0]?.value
 
 	return sync
 }
@@ -475,6 +477,63 @@ describe("Sync (Chats)", () => {
 			for (const [arg] of mockSetInflightMessages.mock.calls) {
 				expect(typeof arg).toBe("function")
 			}
+		})
+
+		describe("while the prune waits on the network", () => {
+			const chat = mockChat("chat-1")
+			const undelivered = mockMessage("msg-disk", "undelivered", 1000)
+			const typed = mockMessage("msg-live", "typed now", 2000)
+
+			async function startPruning() {
+				const { Semaphore } = await vi.importActual<typeof import("@filen/shared")>("@filen/shared")
+				const list = Promise.withResolvers<{ uuid: string }[]>()
+
+				kvStore.set(KV_KEY, { "chat-1": { chat, messages: [undelivered] } })
+				mockFetchChats.mockReturnValue(list.promise)
+
+				const sync = new Sync()
+
+				// The mutex is what keeps passes back, and this file's mock of it is a no-op.
+				Object.assign(sync, { mutex: new Semaphore(1) })
+
+				return { sync, list }
+			}
+
+			it("a message reaches the disk beside the restored ones, and nothing is sent until the prune ends", async () => {
+				const { sync, list } = await startPruning()
+
+				sync.start()
+				await vi.waitFor(() => expect(mockFetchChats).toHaveBeenCalled())
+
+				chatsState.inflightMessages = { "chat-1": { chat, messages: [...chatsState.inflightMessages["chat-1"]!.messages, typed] } }
+
+				expect(await sync.flushToDisk(chatsState.inflightMessages)).toBe(true)
+				expect(kvStore.get(KV_KEY)).toEqual({ "chat-1": { chat, messages: [undelivered, typed] } })
+
+				sync.syncNow()
+				await new Promise(resolve => setTimeout(resolve, 0))
+
+				expect(mockSendMessage).not.toHaveBeenCalled()
+
+				list.resolve([{ uuid: "chat-1" }])
+				await vi.waitFor(() => expect(kvStore.has(KV_KEY)).toBe(false))
+
+				expect(mockSendMessage.mock.calls.map(([args]) => (args as { message: string }).message)).toEqual(["undelivered", "typed now"])
+			})
+
+			it("a flush asked for before the queue was read never writes one without it", async () => {
+				const { sync, list } = await startPruning()
+
+				sync.start()
+				chatsState.inflightMessages = { "chat-1": { chat, messages: [typed] } }
+
+				expect(await sync.flushToDisk(chatsState.inflightMessages)).toBe(true)
+
+				expect(vi.mocked(sqlite.kvAsync.set).mock.calls).toEqual([[KV_KEY, { "chat-1": { chat, messages: [typed, undelivered] } }]])
+
+				list.resolve([])
+				await vi.waitFor(() => expect(kvStore.has(KV_KEY)).toBe(false))
+			})
 		})
 	})
 

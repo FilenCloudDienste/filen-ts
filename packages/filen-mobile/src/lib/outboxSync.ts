@@ -15,6 +15,7 @@ export abstract class OutboxSync<S extends object> {
 	protected readonly mutex: Semaphore = new Semaphore(1)
 	protected readonly initPromise: Promise<void>
 	protected resolveInit!: () => void
+	private initialized: boolean = false
 	protected abortController: AbortController = new AbortController()
 	// Set true by start() (called only from the SyncHost mount). A headless background run never
 	// mounts SyncHost, so start() never runs and initPromise never resolves — runPass() guards on
@@ -27,7 +28,10 @@ export abstract class OutboxSync<S extends object> {
 		this.sqliteKvKey = sqliteKvKey
 		this.logScope = logScope
 		this.initPromise = new Promise(resolve => {
-			this.resolveInit = resolve
+			this.resolveInit = () => {
+				this.initialized = true
+				resolve()
+			}
 		})
 	}
 
@@ -42,8 +46,12 @@ export abstract class OutboxSync<S extends object> {
 		this.abortController = new AbortController()
 	}
 
-	// Must call resolveInit() once done, whatever the outcome.
+	// Must call resolveInit() once the queue on disk is merged into the store (nothing written before that may replace
+	// it), whatever the outcome.
 	protected abstract restoreFromDisk(): Promise<void>
+
+	// A queue handed to flushToDisk before the restore merged the one on disk in, with that one added.
+	protected abstract withRestored(value: S): S
 
 	// What of the queue is written to disk.
 	protected toPersisted(value: S): S {
@@ -55,10 +63,12 @@ export abstract class OutboxSync<S extends object> {
 	// COMPONENT call sites must surface a `false` — a failing SQLite write means the
 	// user's work survives in memory only and would otherwise die with zero signal.
 	public async flushToDisk(value: S): Promise<boolean> {
+		const beforeRestore = !this.initialized
+
 		await this.initPromise
 
 		const result = await run(async () => {
-			const persisted = this.toPersisted(value)
+			const persisted = this.toPersisted(beforeRestore ? this.withRestored(value) : value)
 
 			if (Object.keys(persisted).length === 0) {
 				await sqlite.kvAsync.remove(this.sqliteKvKey)

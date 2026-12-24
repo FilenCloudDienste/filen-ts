@@ -166,11 +166,13 @@ describe("note socket handlers — metadata", () => {
 		expect(getNotes()[0]).toMatchObject({ archive: false, trash: false })
 	})
 
-	it("deleted removes the row", () => {
+	it("deleted removes the row and its cached content", () => {
 		seedNotes([makeNote("a"), makeNote("b")])
+		testQueryClient.setQueryData(noteContentQueryKey("a"), "secret")
 		handleNoteEvent(noteEvt({ type: "deleted", note: "a" as never }))
 
 		expect(getNotes().map(n => n.uuid)).toEqual(["b"])
+		expect(testQueryClient.getQueryState(noteContentQueryKey("a"))).toBeUndefined()
 	})
 
 	it("titleEdited patches the title from the Decrypted arm", () => {
@@ -206,6 +208,37 @@ describe("note socket handlers — metadata", () => {
 		expect(getNotes()[0]?.participants.map(p => p.userId)).toEqual([2n])
 	})
 
+	it("participantRemoved for this account removes the row and its cached content", () => {
+		seedNotes([
+			makeNote("a", { participants: [mockNoteParticipant({ userId: 1n }), mockNoteParticipant({ userId: 7n })] }),
+			makeNote("b")
+		])
+		testQueryClient.setQueryData(noteContentQueryKey("a"), "secret")
+		testQueryClient.setQueryData(noteContentQueryKey("b"), "kept")
+		setAccountId(7n)
+
+		handleNoteEvent(noteEvt({ type: "participantRemoved", note: "a" as never, userId: 7n }))
+
+		expect(getNotes().map(n => n.uuid)).toEqual(["b"])
+		expect(testQueryClient.getQueryState(noteContentQueryKey("a"))).toBeUndefined()
+		expect(testQueryClient.getQueryData(noteContentQueryKey("b"))).toBe("kept")
+	})
+
+	it("participantRemoved keeps the row for another user, and while the account id is not known", () => {
+		const note = makeNote("a", { participants: [mockNoteParticipant({ userId: 1n }), mockNoteParticipant({ userId: 7n })] })
+
+		seedNotes([note])
+		handleNoteEvent(noteEvt({ type: "participantRemoved", note: "a" as never, userId: 7n }))
+
+		expect(getNotes()[0]?.participants.map(p => p.userId)).toEqual([1n])
+
+		seedNotes([note])
+		setAccountId(1n)
+		handleNoteEvent(noteEvt({ type: "participantRemoved", note: "a" as never, userId: 7n }))
+
+		expect(getNotes()[0]?.participants.map(p => p.userId)).toEqual([1n])
+	})
+
 	it("participantPermissions flips permissionsWrite on the matching participant", () => {
 		seedNotes([makeNote("a", { participants: [mockNoteParticipant({ userId: 1n })] })])
 		handleNoteEvent(noteEvt({ type: "participantPermissions", note: "a" as never, userId: 1n, permissionsWrite: true }))
@@ -239,7 +272,7 @@ describe("note socket handlers — metadata", () => {
 		expect(getNotes().map(n => n.uuid)).toEqual(["a", "b"])
 	})
 
-	// A shared note's row outlives this account's removal from it, so a re-share must refresh it.
+	// The row outlives a removal no event reported, so a re-share must refresh it.
 	it("new for a listed note someone else owns still reads the list", async () => {
 		seedNotes([makeNote("a"), makeNote("b", { ownerId: 99n, title: "stale" })])
 		setAccountId(7n)

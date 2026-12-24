@@ -1,5 +1,5 @@
 import { NoteEvent_Tags, MaybeEncryptedUniffi_Tags, SocketEvent_Tags, type SocketEvent } from "@filen/sdk-rs"
-import { notesQueryPatch, notesQueryGet, notesQueryReadForNewNote } from "@/features/notes/queries/useNotesQuery"
+import { notesQueryPatch, notesQueryGet, notesQueryFetch, notesQueryReadForNewNote } from "@/features/notes/queries/useNotesQuery"
 import events from "@/lib/events"
 import { dropNoteLocally } from "@/features/notes/notesRemoval"
 import notesOffline from "@/features/notes/notesOffline"
@@ -8,6 +8,8 @@ import logger from "@/lib/logger"
 import auth from "@/lib/auth"
 import { hashNoteContent } from "@filen/shared"
 import { isOwnNotePush } from "@/features/notes/pushEchoes"
+import { notePreviewFor } from "@/features/notes/notesContent"
+import { sync } from "@/features/notes/components/sync"
 
 export type NoteSocketEvent = Extract<SocketEvent, { tag: typeof SocketEvent_Tags.Note }>
 
@@ -94,6 +96,28 @@ export async function handleNoteEvent({ event }: { event: NoteSocketEvent }): Pr
 				participants: live.participants.filter(p => p.userId !== inner.userId)
 			}))
 
+			// Removed by the owner, or left, here or on another device: the note is gone for this account, as if
+			// deleted. A leave from the open editor is announced before its request resolves, so that note stays
+			// listed (read-only, from the patch above) until the editor is popped.
+			if (inner.userId === auth.currentUserId()) {
+				dropNoteLocally(inner.note, { deferListRemoval: true })
+
+				// The server rejects every later push of its queued edits, and the last one would be reported as not saved.
+				sync.discardInflight(inner.note).catch((e: unknown) => {
+					logger.warn("notes", "could not discard the queued edits of a note this account was removed from", {
+						noteUuid: inner.note,
+						error: e
+					})
+				})
+
+				notesOffline.forget({ uuid: inner.note }).catch((e: unknown) => {
+					logger.warn("notes", "could not drop the offline ledger row of a note this account was removed from", {
+						noteUuid: inner.note,
+						error: e
+					})
+				})
+			}
+
 			break
 		}
 
@@ -117,9 +141,11 @@ export async function handleNoteEvent({ event }: { event: NoteSocketEvent }): Pr
 		case NoteEvent_Tags.New: {
 			const [inner] = eventInner.inner.inner
 
-			// The event carries only the uuid. A note already listed was written by this device's own
-			// create/import/duplicate before the echo arrived — nothing to learn from a full re-list.
-			if (notesQueryGet()?.some(n => n.uuid === inner.note)) {
+			// The event carries only the uuid. A note of this account already listed was written by this device's own
+			// create/import/duplicate before the echo arrived — nothing to learn from a full re-list. Someone else's
+			// may be left from before this account was removed from it, by a removal no event reported, and a re-share
+			// announces it again.
+			if (notesQueryGet()?.some(n => n.uuid === inner.note && n.ownerId === auth.currentUserId())) {
 				break
 			}
 
@@ -136,6 +162,35 @@ export async function handleNoteEvent({ event }: { event: NoteSocketEvent }): Pr
 
 			const notes = notesQueryGet()
 			const note = notes?.find(n => n.uuid === inner.note)
+			const content = inner.content.tag === MaybeEncryptedUniffi_Tags.Decrypted ? inner.content.inner[0] : undefined
+
+			// The only news of an edit or a type change made elsewhere, and the next push sends the listed type back. Own
+			// echoes too: a type change re-sends the content, so one made on another device can match a push of this one.
+			// The server orders the stamps of a note's writes, so only a newer event changes the row. Compared on the row
+			// it is applied to: a list read under way applies it to its result, also for a note not listed yet.
+			if (notes && (!note || inner.editedTimestamp > note.editedTimestamp)) {
+				const preview = content !== undefined ? notePreviewFor(inner.noteType, content) : undefined
+
+				notesQueryPatch(inner.note, live =>
+					inner.editedTimestamp > live.editedTimestamp
+						? {
+								noteType: inner.noteType,
+								editedTimestamp: inner.editedTimestamp,
+								...(preview !== undefined
+									? {
+											preview
+										}
+									: {})
+							}
+						: {}
+				)
+			} else if (note && inner.noteType !== note.noteType) {
+				// A late event from before a type change made here, or a row stamped by a clock ahead of the server's
+				// (a version restored on this device): the stamps cannot tell.
+				notesQueryFetch().catch((e: unknown) => {
+					logger.warn("notes", "re-reading the notes for a changed type failed", { noteUuid: inner.note, error: e })
+				})
+			}
 
 			if (!note) {
 				logger.warn("notes", "ContentEdited: note not found in cache", { noteUuid: inner.note })
@@ -143,7 +198,6 @@ export async function handleNoteEvent({ event }: { event: NoteSocketEvent }): Pr
 				break
 			}
 
-			const content = inner.content.tag === MaybeEncryptedUniffi_Tags.Decrypted ? inner.content.inner[0] : undefined
 			// Echo suppression for the open editor. The server sends an edit back to every session of its
 			// author, this device's own pushes included. Another user's edit is never ours; one of this
 			// account's is ours only when its content is something this device pushed (pushEchoes.ts): the
@@ -185,10 +239,9 @@ export async function handleNoteEvent({ event }: { event: NoteSocketEvent }): Pr
 			// the person typing with their own push.
 			notesOffline
 				.refreshAfterRemoteEdit({
-					// The event's OWN edit stamp, not the cached note's. The list entry still carries
-					// the pre-edit value, and stamping the ledger with that would make every pass
-					// consider the freshly-fetched body stale and re-fetch it — two full downloads
-					// for every remote edit, forever.
+					// The event's OWN edit stamp. `note` was read before the patch above, and stamping the
+					// ledger with its pre-edit value would make every pass consider the freshly-fetched
+					// body stale and re-fetch it — two full downloads for every remote edit, forever.
 					note: {
 						...note,
 						editedTimestamp: inner.editedTimestamp

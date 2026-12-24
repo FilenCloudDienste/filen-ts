@@ -3,6 +3,7 @@ import type { SocketEvent, Note } from "@filen/sdk-rs"
 import { registerSocketHandler, decryptedOrSkip } from "@/lib/sdk/socket"
 import { queryClient } from "@/queries/client"
 import { cancelCached, invalidateCached } from "@/queries/patch"
+import { removeQueriesAndPersisted } from "@/queries/persist"
 import { log } from "@/lib/log"
 import { accountQueryGet } from "@/queries/account"
 import { useNotesInflightStore, endEditingSession, type InflightEntry } from "@/features/notes/store/useNotesInflight"
@@ -59,7 +60,7 @@ export function handleNoteEvent(event: NoteSocketEvent): void {
 		}
 
 		case "deleted": {
-			notesQueryRemove(inner.note)
+			dropNote(inner.note)
 
 			break
 		}
@@ -89,6 +90,13 @@ export function handleNoteEvent(event: NoteSocketEvent): void {
 		}
 
 		case "participantRemoved": {
+			// Removed by the owner, or left in another session: the note is gone for this account, as if deleted.
+			if (inner.userId === accountQueryGet()?.id) {
+				dropNote(inner.note)
+
+				break
+			}
+
 			notesQueryUpdate(prev =>
 				prev.map(n => (n.uuid === inner.note ? { ...n, participants: n.participants.filter(p => p.userId !== inner.userId) } : n))
 			)
@@ -116,8 +124,9 @@ export function handleNoteEvent(event: NoteSocketEvent): void {
 		case "new": {
 			// A note this account owns that is already listed was written by its own confirmed create,
 			// import or duplicate (or read after it), and later changes arrive as their own events: a re-list
-			// learns nothing. Someone else's cached row may be the leftover of a removal (participantRemoved
-			// keeps it), which a re-share announces again, so that still reads.
+			// learns nothing. Someone else's cached row may be the leftover of a removal no event reported (the
+			// socket was down, or the account id not known yet), which a re-share announces again, so that still
+			// reads.
 			const cached = notesQueryFind(inner.note)
 			const userId = accountQueryGet()?.id
 
@@ -148,6 +157,12 @@ export function handleNoteEvent(event: NoteSocketEvent): void {
 			break
 		}
 	}
+}
+
+// A note this account no longer has: its row and its decrypted content go, in memory and on disk.
+function dropNote(uuid: string): void {
+	notesQueryRemove(uuid)
+	removeQueriesAndPersisted(queryClient, noteContentQueryKey(uuid))
 }
 
 function handleContentEdited(inner: Extract<NoteSocketEvent["inner"], { type: "contentEdited" }>): void {

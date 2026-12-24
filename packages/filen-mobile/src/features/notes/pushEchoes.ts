@@ -10,6 +10,11 @@ export function rememberNotePush(uuid: string, hash: string): void {
 	pushes.remember(uuid, hash)
 }
 
+// A push the server refused: it never echoes. Not for one that failed on the way, which may have landed.
+export function forgetNotePush(uuid: string, hash: string): void {
+	pushes.forget(uuid, hash)
+}
+
 export function isOwnNotePush(uuid: string, hash: string): boolean {
 	return pushes.isOwn(uuid, hash)
 }
