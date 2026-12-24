@@ -116,8 +116,13 @@ export function overlayBox(
 	return { left, top, right: left + size.width, bottom: top + size.height }
 }
 
-// How much the pass shrinks the source along its larger reduction (texels per output pixel); past 2 a mipmapped
-// sample keeps a strong downscale from aliasing.
+// Past this many texels per output pixel one bilinear sample skips texels and a downscale aliases: an RGB source is
+// sampled through a mipmap chain, a planar one averaged (planeSamples).
+export const MIPMAP_MINIFICATION = 2
+
+const MAX_PLANE_SAMPLES = 5
+
+// How much the pass shrinks the source along its larger reduction (texels per output pixel).
 // `m` maps output px to texture coordinates (outputToTexture).
 export function minification(texture: Size, m: Matrix3): number {
 	// Texture px per output px along each output axis.
@@ -125,4 +130,12 @@ export function minification(texture: Size, m: Matrix3): number {
 	const alongY = Math.hypot(m[3] * texture.width, m[4] * texture.height)
 
 	return Math.max(alongX, alongY)
+}
+
+// Samples per output axis averaged from a plane of `size` (integer textures have no mipmaps): one per texel the output
+// pixel covers.
+export function planeSamples(size: Size, m: Matrix3): number {
+	const shrink = minification(size, m)
+
+	return shrink > MIPMAP_MINIFICATION ? Math.min(MAX_PLANE_SAMPLES, Math.ceil(shrink)) : 1
 }

@@ -85,7 +85,7 @@ void main() {
 // A 10-bit planar picture (I420P10 / I422P10 / I444P10, as VideoFrame.copyTo gives it) decoded here, so the tone map
 // sees the stream's own code values whatever the browser would do with them. BT.2020 non-constant-luminance Y′CbCr
 // (ITU-R BT.2020 Table 4) at limited or full range; each plane sampled bilinearly by hand (integer textures are not
-// filterable).
+// filterable), and a strong downscale averaged over the output pixel in code values, before the tone map.
 const PLANES_FRAGMENT = `${GL_FRAGMENT_COMMON}
 precision highp usampler2D;
 
@@ -94,6 +94,9 @@ uniform usampler2D u_planeU;
 uniform usampler2D u_planeV;
 uniform vec2 u_lumaSize;
 uniform vec2 u_chromaSize;
+// Samples per axis of the output pixel.
+uniform int u_lumaSamples;
+uniform int u_chromaSamples;
 uniform vec3 u_outToTexX;
 uniform vec3 u_outToTexY;
 uniform vec2 u_outSize;
@@ -114,12 +117,22 @@ float plane(usampler2D s, vec2 size, vec2 uv) {
 	return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 
+float planeMean(usampler2D s, vec2 size, vec2 outPx, int samples) {
+	float sum = 0.0;
+	for (int j = 0; j < samples; j++) {
+		for (int i = 0; i < samples; i++) {
+			vec2 offset = (vec2(i, j) + 0.5) / float(samples) - 0.5;
+			sum += plane(s, size, mapRows(u_outToTexX, u_outToTexY, outPx + offset));
+		}
+	}
+	return sum / float(samples * samples);
+}
+
 void main() {
 	vec2 outPx = vec2(gl_FragCoord.x, u_outSize.y - gl_FragCoord.y);
-	vec2 uv = mapRows(u_outToTexX, u_outToTexY, outPx);
-	float y = plane(u_planeY, u_lumaSize, uv);
-	float cb = plane(u_planeU, u_chromaSize, uv) - 512.0;
-	float cr = plane(u_planeV, u_chromaSize, uv) - 512.0;
+	float y = planeMean(u_planeY, u_lumaSize, outPx, u_lumaSamples);
+	float cb = planeMean(u_planeU, u_chromaSize, outPx, u_chromaSamples) - 512.0;
+	float cr = planeMean(u_planeV, u_chromaSize, outPx, u_chromaSamples) - 512.0;
 	y = u_fullRange ? y / 1023.0 : (y - 64.0) / 876.0;
 	cb /= u_fullRange ? 1023.0 : 896.0;
 	cr /= u_fullRange ? 1023.0 : 896.0;

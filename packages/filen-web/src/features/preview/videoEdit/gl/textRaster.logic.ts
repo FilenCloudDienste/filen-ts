@@ -60,15 +60,100 @@ export function textFont(fontPx: number): string {
 }
 
 export interface Segmenters {
-	// Break opportunities between words (spaces kept with the word before).
+	// The text cut at word boundaries (spaces and marks are segments of their own).
 	words: (text: string) => Iterable<string>
 	// User-perceived characters, for a word wider than a line.
 	graphemes: (text: string) => Iterable<string>
 }
 
+// Format characters (\p{Cf}, mostly invisible direction marks) are part of the segment before them, or a segment of their
+// own at the start, which then goes to the word after like a mark. A zero-width space is one too, but a line may break
+// at it. Of the other symbols (\p{So}, mostly emoji) only those written against a word are marks.
+const MARKS = /^(?:[\p{P}\p{Sc}\p{Sm}°©®™]|[^\P{Cf}\u200b])+$/u
+// Whitespace a line may break at, so not the no-break spaces.
+const SPACE = /^[^\S\u00a0\u2007\u202f]/
+const NO_BREAK_START = /^[\u00a0\u2007\u202f]/
+const NO_BREAK_END = /[\u00a0\u2007\u202f][^\P{Cf}\u200b]*$/u
+const DIGIT = /^\p{Nd}/u
+// The first part of a time, a ratio or a date ("10:30", "24/7").
+const NUMBER_PART = /\p{Nd}\p{Cf}*[:/][^\P{Cf}\u200b]*$/u
+// Names, addresses and degrees ("Q&A", "anna@filen.io", "25°C"): one of these signs alone between two words joins both.
+const WORD_START = /^[\p{L}\p{N}]/u
+const WORD_END = /[\p{L}\p{N}]\p{Cf}*$/u
+const JOINING_END = /[\p{L}\p{N}]\p{Cf}*[&°]\p{Cf}*$/u
+const AT_START = /^@\p{Cf}*[\p{L}\p{N}]/u
+// In a run of marks between two words, where the ones that open the second start. An initial quote closes in some
+// languages („…“), so it opens only when nothing but opening marks follows it.
+const OPENING = /(?:\p{Pi}\p{Cf}*)*(?:[\p{Ps}¡¿]|(?:[#@]\p{Cf}*)?$)/u
+const OPENING_BEFORE_DIGIT = /(?:\p{Pi}\p{Cf}*)*(?:[\p{Ps}¡¿]|(?:[#@\p{Sc}]\p{Cf}*)?$)/u
+
+// Joins punctuation, currency and math signs to the word they belong to, so a line never breaks between them: marks
+// after a space to the word after, marks before a space to the word before, and marks between two words to the first
+// unless they open the second. Marks alone between spaces stay a unit, as does anything else (spaces, emoji). A no-break
+// space joins what is on both its sides, as do a colon or slash between digits and an ampersand, at or degree sign
+// between words.
+export function joinPunctuation(segments: Iterable<string>): string[] {
+	const units: string[] = []
+	let marks = ""
+
+	const add = (unit: string): void => {
+		const previous = units.at(-1)
+
+		if (
+			previous !== undefined &&
+			!SPACE.test(previous) &&
+			(NO_BREAK_START.test(unit) ||
+				NO_BREAK_END.test(previous) ||
+				(DIGIT.test(unit) && NUMBER_PART.test(previous)) ||
+				(WORD_START.test(unit) && JOINING_END.test(previous)) ||
+				(AT_START.test(unit) && WORD_END.test(previous)))
+		) {
+			units[units.length - 1] = previous + unit
+		} else {
+			units.push(unit)
+		}
+	}
+
+	// `next` is the segment after the marks, empty at the end.
+	const place = (next: string): void => {
+		const previous = units.at(-1)
+		const opens = next !== "" && !SPACE.test(next)
+		let opening = marks
+
+		if (marks !== "" && previous !== undefined && !SPACE.test(previous)) {
+			const at = opens ? marks.search(DIGIT.test(next) ? OPENING_BEFORE_DIGIT : OPENING) : marks.length
+
+			units[units.length - 1] = previous + marks.slice(0, at)
+			opening = marks.slice(at)
+		}
+
+		marks = ""
+
+		if (opens) {
+			add(opening + next)
+
+			return
+		}
+
+		units.push(...[opening, next].filter(unit => unit !== ""))
+	}
+
+	for (const segment of segments) {
+		if (MARKS.test(segment)) {
+			marks += segment
+		} else {
+			place(segment)
+		}
+	}
+
+	place("")
+
+	return units
+}
+
 // Greedy wrapping of each paragraph to `maxWidth` at word boundaries (Intl.Segmenter, so scripts without spaces
-// break where their words do); a word longer than a line is broken between graphemes, never inside one (an emoji
-// sequence stays whole). Trailing spaces do not count toward a line's width.
+// break where their words do), punctuation kept with its word; a word longer than a line is broken between graphemes,
+// never inside one (an emoji sequence stays whole). Trailing spaces do not count toward a line's width.
 export function wrapLines(text: string, maxWidth: number, measure: (text: string) => number, segmenters: Segmenters): string[] {
 	const lines: string[] = []
 
@@ -80,7 +165,7 @@ export function wrapLines(text: string, maxWidth: number, measure: (text: string
 			line = ""
 		}
 
-		for (const word of segmenters.words(paragraph)) {
+		for (const word of joinPunctuation(segmenters.words(paragraph))) {
 			const candidate = line + word
 
 			if (measure(candidate.trimEnd()) <= maxWidth) {

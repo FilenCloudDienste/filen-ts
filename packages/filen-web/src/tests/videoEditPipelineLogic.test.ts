@@ -6,6 +6,7 @@ import {
 	outputToTexture,
 	overlayBox,
 	overlayVisible,
+	planeSamples,
 	videoGrade
 } from "@/features/preview/videoEdit/gl/pipeline.logic"
 import { displayToCoded } from "@/features/preview/videoEdit/lib/plan"
@@ -31,6 +32,7 @@ function recipe(overrides: Partial<VideoEditRecipe> = {}): VideoEditRecipe {
 }
 
 const HD = { width: 1920, height: 1080 }
+const UHD = { width: 3840, height: 2160 }
 
 function expectPoint(actual: [number, number], expected: [number, number]): void {
 	expect(actual[0]).toBeCloseTo(expected[0], 9)
@@ -142,6 +144,32 @@ describe("outputToTexture", () => {
 		expectPoint(transformPoint(m, 96, 54), [0.5, 0.5])
 		expect(minification(HD, m)).toBeCloseTo(10, 9)
 		expect(minification(HD, outputToTexture(HD, 0, recipe(), HD))).toBeCloseTo(1, 9)
+	})
+})
+
+describe("planeSamples", () => {
+	it("takes one sample up to exactly 2x, then one per texel the output pixel covers, up to 5", () => {
+		const at = (width: number, rotate: VideoRotation = 0): number => {
+			const long = { width, height: (width * 9) / 16 }
+			const out = rotate % 180 === 0 ? long : { width: long.height, height: long.width }
+
+			return planeSamples(UHD, outputToTexture(UHD, 0, recipe({ rotate }), out))
+		}
+
+		expect(at(3840)).toBe(1)
+		expect(at(1920)).toBe(1)
+		expect(at(1920, 90)).toBe(1)
+		expect(at(1600)).toBe(3)
+		expect(at(1280)).toBe(3)
+		expect(at(1280, 270)).toBe(3)
+		expect(at(960)).toBe(4)
+		expect(at(320)).toBe(5)
+	})
+
+	it("takes fewer from a subsampled plane", () => {
+		const m = outputToTexture(UHD, 0, recipe(), { width: 1280, height: 720 })
+
+		expect(planeSamples({ width: 1920, height: 1080 }, m)).toBe(1)
 	})
 })
 

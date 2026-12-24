@@ -302,6 +302,40 @@ describe("createFramePipeline", () => {
 		expect(canvas.gl.count("texImage2D")).toBe(1)
 	})
 
+	it("averages the planes over the output pixel past a 2x downscale", async () => {
+		const p = pipeline()
+		const samples = async (width: number, height: number): Promise<unknown[]> => {
+			const hdr = frame({
+				displayWidth: 3840,
+				displayHeight: 2160,
+				visibleRect: { x: 0, y: 0, width: 3840, height: 2160 } as DOMRectReadOnly,
+				format: "I420P10",
+				colorSpace: { primaries: "bt2020", transfer: "pq", matrix: "bt2020-ncl", fullRange: false } as unknown as VideoColorSpace,
+				allocationSize: () => 16,
+				copyTo: () =>
+					Promise.resolve([
+						{ offset: 0, stride: 7680 },
+						{ offset: 0, stride: 3840 },
+						{ offset: 0, stride: 3840 }
+					])
+			} as unknown as Partial<VideoFrame>)
+
+			await p.renderAsync(hdr, recipe(), width, height, 0, "toSdr")
+
+			return ["u_lumaSamples", "u_chromaSamples"].map(
+				name =>
+					canvas.gl.calls
+						.filter(call => call[0] === "uniform1i" && (call[1] as { uniform: string } | null)?.uniform === name)
+						.at(-1)?.[2]
+			)
+		}
+
+		expect(await samples(3840, 2160)).toEqual([1, 1])
+		expect(await samples(1920, 1080)).toEqual([1, 1])
+		expect(await samples(1280, 720)).toEqual([3, 1])
+		expect(await samples(854, 480)).toEqual([5, 3])
+	})
+
 	it("hands a preview off as a bitmap", () => {
 		const p = pipeline()
 		const bitmap = p.renderBitmap(frame(), recipe(), 320, 180, 0, null)

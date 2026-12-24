@@ -2,7 +2,15 @@ import { gradeUniforms, IDENTITY_GRADE, TRANSFER_BT709, type GradeUniforms } fro
 import type { Matrix3, Size } from "@/features/preview/imageEdit/lib/recipe"
 import type { HdrHandling, TextOverlay, TransferCharacteristic, VideoEditRecipe, VideoRotation } from "@/features/preview/videoEdit/types"
 import { hasColourWork } from "@/features/preview/videoEdit/lib/plan"
-import { minification, outputToTexture, overlayBox, overlayVisible, videoGrade } from "@/features/preview/videoEdit/gl/pipeline.logic"
+import {
+	MIPMAP_MINIFICATION,
+	minification,
+	outputToTexture,
+	overlayBox,
+	overlayVisible,
+	planeSamples,
+	videoGrade
+} from "@/features/preview/videoEdit/gl/pipeline.logic"
 import { VIDEO_FRAGMENTS, VIDEO_VERTEX, type VideoProgramName } from "@/features/preview/videoEdit/gl/shaders"
 import { rasterizeText } from "@/features/preview/videoEdit/gl/textRaster"
 import { textRasterKey } from "@/features/preview/videoEdit/gl/textRaster.logic"
@@ -88,9 +96,6 @@ const UNIT_U = 2
 const UNIT_V = 3
 const UNIT_TEXT = 4
 
-// Past this many texels per output pixel the source is sampled through a mipmap chain.
-const MIPMAP_MINIFICATION = 2
-
 // 10-bit planar layouts VideoFrame.copyTo gives, with their chroma subsampling.
 const PLANAR_10: Readonly<Record<string, { x: number; y: number }>> = {
 	I420P10: { x: 2, y: 2 },
@@ -136,6 +141,8 @@ const PROGRAM_UNIFORMS: Record<VideoProgramName, readonly string[]> = {
 		"u_planeV",
 		"u_lumaSize",
 		"u_chromaSize",
+		"u_lumaSamples",
+		"u_chromaSamples",
 		"u_outToTexX",
 		"u_outToTexY",
 		"u_outSize",
@@ -509,6 +516,8 @@ export function createFramePipeline(canvas: OffscreenCanvas, options: FramePipel
 		gl.uniform1i(loc(p, "u_planeV"), UNIT_V)
 		gl.uniform2f(loc(p, "u_lumaSize"), planes.lumaWidth, planes.lumaHeight)
 		gl.uniform2f(loc(p, "u_chromaSize"), planes.chromaWidth, planes.chromaHeight)
+		gl.uniform1i(loc(p, "u_lumaSamples"), planeSamples({ width: planes.lumaWidth, height: planes.lumaHeight }, derived.matrix))
+		gl.uniform1i(loc(p, "u_chromaSamples"), planeSamples({ width: planes.chromaWidth, height: planes.chromaHeight }, derived.matrix))
 		gl.uniform1i(loc(p, "u_fullRange"), fullRange ? 1 : 0)
 		setCommon(p, outWidth, outHeight, input)
 		gl.bindVertexArray(s.vao)
