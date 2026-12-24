@@ -7,7 +7,7 @@ import { createFramePipeline, type FramePipeline } from "@/features/preview/vide
 import { fitWidth } from "@/features/preview/videoEdit/gl/pipeline.logic"
 import { outputGeometry, sourceFrame, sourceToOutputTime } from "@/features/preview/videoEdit/lib/plan"
 import { keyframeAtOrBefore } from "@/features/preview/videoEdit/lib/timeline.logic"
-import { GopDecoder, SupersededError } from "@/features/preview/videoEdit/worker/gopDecoder"
+import { FrameDecodeError, GopDecoder, SupersededError } from "@/features/preview/videoEdit/worker/gopDecoder"
 import { WaveformTap } from "@/features/preview/videoEdit/worker/waveform"
 import {
 	PriorityLock,
@@ -52,6 +52,8 @@ const SAME_KEYFRAME_SECONDS = 0.001
 // Keyframes one filmstrip call decodes at most: a call stays short enough to yield promptly and its bitmaps few
 // enough to hold.
 const FRAME_BATCH_MAX_FRAMES = 24
+// Keyframes in a row that may fail to decode before a filmstrip call gives up: each one costs a new decoder.
+const MAX_FAILED_KEYFRAMES = 4
 
 interface Session {
 	block: BlockInput
@@ -74,6 +76,10 @@ interface Session {
 }
 
 let session: Session | null = null
+// Bumped by every open() and close(): an open() whose number is no longer current never becomes the session.
+let generation = 0
+// The block input of an open() still reading the source's header.
+let opening: BlockInput | null = null
 
 // Another decoder holds the hardware (an export on iOS): nothing decodes until resumeDecoding(). The worker's, not a
 // session's, so a source opened meanwhile starts suspended.
@@ -351,13 +357,24 @@ function closeSession(s: Session): void {
 	s.block.close()
 }
 
-const api = {
-	async open(params: PreviewOpenParams): Promise<VideoSourceInfo> {
-		if (session !== null) {
-			closeSession(session)
-			session = null
-		}
+// Ends the open source, and an open() still in progress.
+function closeCurrent(): void {
+	generation++
+	opening?.close()
+	opening = null
 
+	if (session !== null) {
+		closeSession(session)
+		session = null
+	}
+}
+
+const api = {
+	// A close() or a newer open() meanwhile supersedes this one (it rejects with an AbortError).
+	async open(params: PreviewOpenParams): Promise<VideoSourceInfo> {
+		closeCurrent()
+
+		const opened = generation
 		let tap: WaveformTap | null = null
 		const block = openBlockInput(params.port, params.size, "edit", {
 			onBlock: index => {
@@ -365,10 +382,18 @@ const api = {
 			}
 		})
 
+		opening = block
+
 		try {
 			const { facts, track } = await demuxedFacts(block, params.probe)
+
+			if (generation !== opened) {
+				throw new SupersededError()
+			}
+
 			const info = sourceInfo(params.probe, facts, params.size)
 
+			opening = null
 			session = {
 				block,
 				info,
@@ -395,6 +420,13 @@ const api = {
 			return info
 		} catch (error) {
 			block.close()
+
+			// Its reads were stopped: whatever they failed with is not the source's fault.
+			if (generation !== opened) {
+				throw new SupersededError()
+			}
+
+			opening = null
 
 			throw error
 		}
@@ -544,19 +576,24 @@ const api = {
 
 	// Keyframe stills at the given source times, `height` px high, in display orientation, each answered under its
 	// keyframe's time (keyframeAtOrBefore): at most FRAME_BATCH_MAX_FRAMES distinct keyframes per call, the rest left
-	// out for the timeline to ask again. Yields the decoder to frame requests between stills.
+	// out for the timeline to ask again. A keyframe that does not decode is left out too; the call fails only when none
+	// did. Yields the decoder to frame requests between stills.
 	async filmstrip(id: number, times: readonly number[], height: number): Promise<FilmstripFrame[]> {
 		const s = current()
 		const keys = s.info.keyframes
 		const keyTimes = times.map(time => keyframeAtOrBefore(keys, time))
 		const slots = planFilmstrip(keyTimes, FRAME_BATCH_MAX_FRAMES)
 		const out: FilmstripFrame[] = []
+		// Not cancelFilmstrip(): a cancelled call still finishes the still whose packet it has read.
+		const isCurrent = (): boolean => session === s && !decodingSuspended
+		let failure: FrameDecodeError | null = null
+		let failedInARow = 0
 
 		s.filmstrips.add(id)
 
 		try {
 			for (const slot of slots) {
-				if (!s.filmstrips.has(id) || session !== s || decodingSuspended) {
+				if (!s.filmstrips.has(id) || !isCurrent()) {
 					break
 				}
 
@@ -565,7 +602,9 @@ const api = {
 				try {
 					const decoder = await ensureDecoder(s)
 					// A hair past the listed time, so float rounding never lands on the keyframe before.
-					const frame = await decoder.keyFrameAt(slot.keyTime + 1e-6)
+					const frame = await decoder.keyFrameAt(slot.keyTime + 1e-6, isCurrent)
+
+					failedInARow = 0
 
 					if (frame === null) {
 						continue
@@ -583,10 +622,23 @@ const api = {
 						break
 					}
 
-					throw error
+					if (!(error instanceof FrameDecodeError)) {
+						throw error
+					}
+
+					failure = error
+					failedInARow++
+
+					if (failedInARow >= MAX_FAILED_KEYFRAMES) {
+						break
+					}
 				} finally {
 					release()
 				}
+			}
+
+			if (out.length === 0 && failure !== null) {
+				throw failure
 			}
 		} catch (error) {
 			for (const frame of out) {
@@ -649,10 +701,7 @@ const api = {
 	},
 
 	close(): void {
-		if (session !== null) {
-			closeSession(session)
-			session = null
-		}
+		closeCurrent()
 	}
 }
 

@@ -58,6 +58,10 @@ let made: GopDecoder<EncodedPacket>[] = []
 class FakeDecoder extends EventTarget {
 	public static delay = 0
 	public static failAt: number | null = null
+	// The timestamp decode() itself refuses, as Chromium does a damaged VP8 or VP9 keyframe.
+	public static refuseAt: number | null = null
+	// Puts out everything it holds at once when it holds this many, as a hardware decoder's callbacks bunch up.
+	public static burst: number | null = null
 	public static created: FakeDecoder[] = []
 	public state: "unconfigured" | "configured" | "closed" = "unconfigured"
 	public decodeQueueSize = 0
@@ -84,6 +88,10 @@ class FakeDecoder extends EventTarget {
 			throw new Error("not configured")
 		}
 
+		if (chunk.timestamp === FakeDecoder.refuseAt) {
+			throw new DOMException("not a key frame", "DataError")
+		}
+
 		this.fed.push({ type: chunk.type, timestamp: chunk.timestamp })
 		this.decodeQueueSize++
 		queueMicrotask(() => {
@@ -103,7 +111,13 @@ class FakeDecoder extends EventTarget {
 			this.held.push(chunk.timestamp)
 			this.dispatchEvent(new Event("dequeue"))
 
-			if (this.held.length > FakeDecoder.delay) {
+			if (FakeDecoder.burst !== null) {
+				if (this.held.length >= FakeDecoder.burst) {
+					for (const timestamp of this.held.splice(0)) {
+						this.emit(timestamp)
+					}
+				}
+			} else if (this.held.length > FakeDecoder.delay) {
 				this.emit(this.held.shift() ?? 0)
 			}
 		})
@@ -147,6 +161,8 @@ beforeEach(() => {
 	FakeDecoder.created = []
 	FakeDecoder.delay = 0
 	FakeDecoder.failAt = null
+	FakeDecoder.refuseAt = null
+	FakeDecoder.burst = null
 })
 
 afterEach(async () => {
@@ -263,6 +279,60 @@ describe("GopDecoder", () => {
 		last.close()
 	})
 
+	for (const delay of [8, 16]) {
+		it(`answers the exact frame near the end from a decoder that holds ${String(delay)} frames until it is flushed`, async () => {
+			FakeDecoder.delay = delay
+
+			const frameCount = 6 * FPS
+
+			for (const wanted of [frameCount - 1, frameCount - 2, frameCount - 6]) {
+				const gop = decoder(await sinkOf(plain))
+
+				// The repeat is answered from the clone.
+				for (let ask = 0; ask < 2; ask++) {
+					const frame = await gop.frameAt(wanted / FPS + 0.001, always)
+
+					expect(frame.timestamp).toBe(us(wanted / FPS))
+					frame.close()
+				}
+			}
+		})
+	}
+
+	it("answers the exact frame from a decoder whose output comes in bursts, stepping included", async () => {
+		FakeDecoder.burst = 8
+
+		const seeking = decoder(await sinkOf(plain))
+		const seeked = await seeking.frameAt(13 / FPS + 0.001, always)
+
+		expect(seeked.timestamp).toBe(us(13 / FPS))
+		seeked.close()
+
+		const stepping = decoder(await sinkOf(plain))
+
+		for (let step = 0; step < 20; step++) {
+			const frame = await stepping.frameAt(step / FPS + 0.001, always)
+
+			expect(frame.timestamp).toBe(us(step / FPS))
+			frame.close()
+		}
+	})
+
+	it("holds no more frames than its stash while the target is still to come", async () => {
+		FakeDecoder.burst = 16
+
+		const gop = decoder(await sinkOf(plain))
+		let open = 0
+		const pending = gop.frameAt(40 / FPS + 0.001, () => {
+			open = Math.max(open, frames.filter(frame => !frame.closed).length)
+
+			return true
+		})
+
+		;(await pending).close()
+		expect(open).toBeLessThanOrEqual(2)
+	})
+
 	it("stops a superseded request between packets and keeps the position for the next", async () => {
 		const gop = decoder(await sinkOf(plain))
 		let fed = 0
@@ -283,7 +353,7 @@ describe("GopDecoder", () => {
 
 	it("decodes a keyframe on its own for a still", async () => {
 		const gop = decoder(await sinkOf(plain))
-		const still = await gop.keyFrameAt(3.3)
+		const still = await gop.keyFrameAt(3.3, always)
 
 		expect(still?.timestamp).toBe(us(2))
 		expect(FakeDecoder.created[0]?.fed).toEqual([{ type: "key", timestamp: us(2) }])
@@ -343,7 +413,7 @@ describe("GopDecoder", () => {
 		const fake = FakeDecoder.created[0]
 
 		for (const time of [0.1, 2.1, 4.1]) {
-			;(await gop.keyFrameAt(time))?.close()
+			;(await gop.keyFrameAt(time, always))?.close()
 		}
 
 		// One reset to leave the stepping position, then none between stills; one flush each.
@@ -459,6 +529,64 @@ describe("GopDecoder", () => {
 		expect(frame.timestamp).toBe(us(30 / FPS))
 		expect(FakeDecoder.created).toHaveLength(2)
 		frame.close()
+	})
+
+	it("takes no decoder again for a still released while its packet was read", async () => {
+		const sink = await sinkOf(plain)
+		const gop = decoder(sink)
+
+		;(await gop.keyFrameAt(0, always))?.close()
+
+		const gate = Promise.withResolvers<undefined>()
+		const read = sink.getKeyPacket.bind(sink)
+		let released = false
+
+		vi.spyOn(sink, "getKeyPacket").mockImplementation(async (...args) => {
+			await gate.promise
+
+			return await read(...args)
+		})
+
+		const still = gop.keyFrameAt(2.1, () => !released)
+
+		released = true
+		gop.release()
+		gate.resolve(undefined)
+
+		await expect(still).rejects.toBeInstanceOf(SupersededError)
+		expect(FakeDecoder.created.map(fake => fake.state)).toEqual(["closed"])
+	})
+
+	it("counts a still released during its flush as superseded, not as undecodable", async () => {
+		const gop = decoder(await sinkOf(plain))
+		let released = false
+		// Closing a decoder rejects its pending flush.
+		const flush = vi.spyOn(FakeDecoder.prototype, "flush").mockImplementationOnce(() => {
+			released = true
+			gop.release()
+
+			return Promise.reject(new DOMException("closed", "AbortError"))
+		})
+
+		try {
+			await expect(gop.keyFrameAt(0, () => !released)).rejects.toBeInstanceOf(SupersededError)
+			expect(FakeDecoder.created).toHaveLength(1)
+		} finally {
+			flush.mockRestore()
+		}
+	})
+
+	it("reports a keyframe decode() refuses as undecodable, and decodes the next still", async () => {
+		const gop = decoder(await sinkOf(plain))
+
+		FakeDecoder.refuseAt = us(2)
+
+		await expect(gop.keyFrameAt(2.1, always)).rejects.toBeInstanceOf(FrameDecodeError)
+
+		const still = await gop.keyFrameAt(4.1, always)
+
+		expect(still?.timestamp).toBe(us(4))
+		still?.close()
 	})
 
 	it("closes every frame it holds on release", async () => {

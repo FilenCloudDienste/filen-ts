@@ -1,9 +1,10 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest"
-import { BufferSource, Input, MP4 } from "mediabunny"
+import { CustomSource, Input, MP4 } from "mediabunny"
 import { bytesReadRange, probeSource, probeVideo } from "@filen/shared/videos"
 import type { VideoEditRecipe } from "@/features/preview/videoEdit/types"
 import type { PreviewWorkerApi } from "@/features/preview/videoEdit/worker/preview.worker"
 import { planExport, plannedRanges } from "@/features/preview/videoEdit/lib/plan"
+import { FrameDecodeError } from "@/features/preview/videoEdit/worker/gopDecoder"
 import { firstFragmentInMoovMp4, fragmentedMp4 } from "@/tests/support/fragmentedMp4"
 import { ALL_ENCODERS, recipeFor } from "@/tests/support/videoEditRecipe"
 
@@ -17,7 +18,14 @@ const h = vi.hoisted(() => ({
 	released: 0,
 	renders: [] as { filter: string | null; text: number; width: number; height: number }[],
 	pruned: [] as number[],
-	source: { bytes: null as Uint8Array | null }
+	source: { bytes: null as Uint8Array | null },
+	// The open block inputs' reads wait for this one, when set as they are opened.
+	readGate: null as Promise<undefined> | null,
+	blocks: [] as { closed: number }[],
+	// Every keyframe still asked for, answered at once or by `onKeyFrame`.
+	keyFrames: [] as { time: number; current: () => boolean }[],
+	onKeyFrame: null as ((time: number) => Promise<void>) | null,
+	bitmaps: [] as { closed: boolean }[]
 }))
 
 // The fixture file (made before the worker module loads).
@@ -36,11 +44,31 @@ vi.mock("comlink", () => ({
 }))
 
 vi.mock("@/lib/media/blockInput", () => ({
-	openBlockInput: () => ({
-		input: new Input({ formats: [MP4], source: new BufferSource(sourceBytes()) }),
-		cache: { size: sourceBytes().length, read: (start: number, end: number) => sourceBytes().subarray(start, end) },
-		close: vi.fn()
-	})
+	openBlockInput: () => {
+		const bytes = sourceBytes()
+		const gate = h.readGate
+		const block = { closed: 0 }
+
+		h.blocks.push(block)
+
+		return {
+			input: new Input({
+				formats: [MP4],
+				source: new CustomSource({
+					getSize: () => bytes.length,
+					read: async (start, end) => {
+						await gate
+
+						return bytes.subarray(start, end)
+					}
+				})
+			}),
+			cache: { size: bytes.length, read: (start: number, end: number) => bytes.subarray(start, end) },
+			close: () => {
+				block.closed++
+			}
+		}
+	}
 }))
 
 vi.mock("@/features/preview/videoEdit/worker/preview.logic", async importOriginal => {
@@ -62,6 +90,17 @@ vi.mock("@/features/preview/videoEdit/worker/gopDecoder", async importOriginal =
 
 			h.decodes.push({ time, current, gate })
 			await gate.promise
+
+			if (!current()) {
+				throw new actual.SupersededError()
+			}
+
+			return { timestamp: time * 1e6, close: vi.fn() } as unknown as VideoFrame
+		}
+
+		public async keyFrameAt(time: number, current: () => boolean): Promise<VideoFrame> {
+			h.keyFrames.push({ time, current })
+			await h.onKeyFrame?.(time)
 
 			if (!current()) {
 				throw new actual.SupersededError()
@@ -111,6 +150,22 @@ class FakeCanvas {
 		this.width = width
 		this.height = height
 	}
+
+	public getContext(): unknown {
+		return { translate: vi.fn(), rotate: vi.fn(), drawImage: vi.fn() }
+	}
+
+	public transferToImageBitmap(): unknown {
+		const state = { closed: false }
+
+		h.bitmaps.push(state)
+
+		return {
+			close: () => {
+				state.closed = true
+			}
+		}
+	}
 }
 
 let api: PreviewWorkerApi
@@ -128,6 +183,11 @@ beforeEach(async () => {
 	h.decodes.length = 0
 	h.renders.length = 0
 	h.pruned.length = 0
+	h.readGate = null
+	h.blocks.length = 0
+	h.keyFrames.length = 0
+	h.onKeyFrame = null
+	h.bitmaps.length = 0
 	api.resumeDecoding()
 	await api.open({ port: {} as MessagePort, size: sourceBytes().length, probe: null })
 })
@@ -274,6 +334,145 @@ describe("preview worker", () => {
 
 		await answer(0)
 		expect(await frame).toBeDefined()
+	})
+})
+
+describe("preview worker, a source overtaken while it opens", () => {
+	const open = () => api.open({ port: {} as MessagePort, size: sourceBytes().length, probe: null })
+
+	it("ends an open that close() overtakes, at once, and never makes it current", async () => {
+		const gate = Promise.withResolvers<undefined>()
+
+		h.readGate = gate.promise
+
+		const opening = open()
+
+		expect(h.blocks).toHaveLength(2)
+		api.close()
+		// Its reads stop now, not once the demuxer is done.
+		expect(h.blocks[1]?.closed).toBeGreaterThan(0)
+
+		gate.resolve(undefined)
+		await expect(opening).rejects.toMatchObject({ name: "AbortError" })
+		await expect(api.frameAt(1, recipeFor(4), 640)).rejects.toThrow("no video open")
+	})
+
+	it("ends an open a newer one overtakes; the newer still answers frames", async () => {
+		const gate = Promise.withResolvers<undefined>()
+
+		h.readGate = gate.promise
+
+		const older = open()
+
+		h.readGate = null
+
+		const newer = open()
+
+		expect(h.blocks[1]?.closed).toBeGreaterThan(0)
+		await newer
+		gate.resolve(undefined)
+		await expect(older).rejects.toMatchObject({ name: "AbortError" })
+		expect(h.blocks[2]?.closed).toBe(0)
+
+		const frame = api.frameAt(1, recipeFor(4), 640)
+
+		await answer(0)
+		expect(await frame).toBeDefined()
+
+		api.close()
+		expect(h.blocks[2]?.closed).toBeGreaterThan(0)
+	})
+
+	it("reports a source that fails to open as it failed, and opens the next", async () => {
+		const failure = new Error("read failed")
+		const gate = Promise.withResolvers<undefined>()
+
+		h.readGate = gate.promise
+
+		const failing = open()
+
+		gate.reject(failure)
+		await expect(failing).rejects.toThrow("read failed")
+
+		h.readGate = null
+		expect((await open()).duration).toBeCloseTo(4, 1)
+	})
+})
+
+describe("preview worker filmstrip", () => {
+	let ordinary: Uint8Array | null
+	let long: Uint8Array
+
+	beforeAll(async () => {
+		long = await fragmentedMp4({ seconds: 20, audio: false, fastStart: "in-memory" })
+	})
+
+	// Ten keyframes, two seconds apart.
+	const times = Array.from({ length: 10 }, (_, index) => index * 2)
+
+	beforeEach(async () => {
+		ordinary = h.source.bytes
+		h.source.bytes = long
+		await api.open({ port: {} as MessagePort, size: long.length, probe: null })
+	})
+
+	afterEach(() => {
+		h.source.bytes = ordinary
+	})
+
+	function failingAt(bad: readonly number[], error: () => Error = () => new FrameDecodeError(new Error("damaged"))) {
+		h.onKeyFrame = time => (bad.includes(Math.round(time)) ? Promise.reject(error()) : Promise.resolve())
+	}
+
+	it("leaves out a keyframe that does not decode and answers the others", async () => {
+		failingAt([2, 10, 12])
+
+		const stills = await api.filmstrip(1, times, 40)
+
+		expect(stills.map(still => still.time)).toEqual(times.filter(time => ![2, 10, 12].includes(time)))
+		expect(h.bitmaps.every(bitmap => !bitmap.closed)).toBe(true)
+	})
+
+	it("stops after a few failures in a row, keeping the stills it made", async () => {
+		failingAt(times.slice(2))
+
+		expect((await api.filmstrip(1, times, 40)).map(still => still.time)).toEqual([0, 2])
+		expect(h.keyFrames.length).toBeLessThan(times.length)
+	})
+
+	it("rejects when nothing decodes, without trying every keyframe", async () => {
+		failingAt(times)
+
+		await expect(api.filmstrip(1, times, 40)).rejects.toBeInstanceOf(FrameDecodeError)
+		expect(h.keyFrames.length).toBeLessThan(times.length)
+	})
+
+	it("still rejects a failed read, closing the stills already made", async () => {
+		failingAt([6], () => new Error("read failed"))
+
+		await expect(api.filmstrip(1, times, 40)).rejects.toThrow("read failed")
+		expect(h.bitmaps).toHaveLength(3)
+		expect(h.bitmaps.every(bitmap => bitmap.closed)).toBe(true)
+	})
+
+	it("ends the still in progress when decoding is suspended, not when the filmstrip is cancelled", async () => {
+		const gate = Promise.withResolvers<undefined>()
+
+		h.onKeyFrame = time => (time < 1 ? Promise.resolve() : gate.promise)
+
+		const cancelled = api.filmstrip(1, times, 40)
+
+		await vi.waitFor(() => {
+			expect(h.keyFrames).toHaveLength(2)
+		})
+		api.cancelFilmstrip(1)
+		expect(h.keyFrames[1]?.current()).toBe(true)
+		api.suspendDecoding()
+		expect(h.keyFrames[1]?.current()).toBe(false)
+		gate.resolve(undefined)
+
+		expect((await cancelled).map(still => still.time)).toEqual([0])
+		expect(h.keyFrames).toHaveLength(2)
 	})
 })
 

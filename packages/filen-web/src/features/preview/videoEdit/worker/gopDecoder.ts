@@ -60,6 +60,8 @@ export class GopDecoder<P extends PacketLike> {
 	private readonly candidate: { frame: VideoFrame | null } = { frame: null }
 	// A clone of the frame the last frameAt answered, by the target sample's timestamp (µs): a repeat is answered from it.
 	private last: { targetUs: number; frame: VideoFrame } | null = null
+	// The timestamp decodeUntil is waiting for (µs); null while nothing is.
+	private awaited: number | null = null
 	// The stream ended (flushed): a new keyframe is needed before anything else decodes.
 	private ended = false
 	// A frame was dropped for want of room: continuing would miss it.
@@ -124,14 +126,25 @@ export class GopDecoder<P extends PacketLike> {
 			this.restart(key.sequenceNumber)
 		}
 
-		return this.answer(targetUs, await this.decodeUntil(targetUs, key, current))
+		this.awaited = targetUs
+
+		try {
+			return this.answer(targetUs, await this.decodeUntil(targetUs, key, current))
+		} finally {
+			this.awaited = null
+		}
 	}
 
 	// The keyframe at or before `time`, decoded on its own (a filmstrip still); null when the file has none. The next
 	// frameAt starts over, but the last answer's clone stays (a filmstrip runs while the stage is paused on a frame); a
-	// run of stills keeps the decoder configured, a flushed decoder taking a keyframe next as it is.
-	public async keyFrameAt(time: number): Promise<VideoFrame | null> {
+	// run of stills keeps the decoder configured, a flushed decoder taking a keyframe next as it is. Rejects with
+	// SupersededError once `current` answers false: a decoder released while the packet was read is not taken again.
+	public async keyFrameAt(time: number, current: () => boolean): Promise<VideoFrame | null> {
 		const key = (await this.packets.getKeyPacket(Math.max(0, time))) ?? (await this.packets.getFirstPacket())
+
+		if (!current()) {
+			throw new SupersededError()
+		}
 
 		if (key === null) {
 			return null
@@ -143,10 +156,11 @@ export class GopDecoder<P extends PacketLike> {
 				: this.restart(null)
 
 		this.dropped = false
-		decoder.decode(key.toEncodedVideoChunk())
 		this.lastFed = key
 
 		try {
+			// Throws at once for a chunk the browser does not take for a keyframe.
+			decoder.decode(key.toEncodedVideoChunk())
 			await decoder.flush()
 		} catch (error) {
 			this.failure ??= error
@@ -159,7 +173,8 @@ export class GopDecoder<P extends PacketLike> {
 		this.dropQueue()
 
 		if (frame === null) {
-			throw new FrameDecodeError(this.failure)
+			// A decoder released during the flush puts out nothing either.
+			throw current() ? new FrameDecodeError(this.failure) : new SupersededError()
 		}
 
 		return frame
@@ -221,8 +236,16 @@ export class GopDecoder<P extends PacketLike> {
 				output: frame => {
 					this.lastOut = Math.max(this.lastOut, frame.timestamp)
 
-					// The last answer's clone holds one of the pool's frames too.
-					if (this.queue.length + (this.last === null ? 0 : 1) >= STASH + 1) {
+					if (this.awaited !== null && frame.timestamp <= this.awaited) {
+						// Up to the awaited frame only the latest counts: it takes the place of those before it, so the
+						// awaited one is never the frame there is no room for.
+						while (this.queue[0] !== undefined && this.queue[0].timestamp < frame.timestamp) {
+							this.queue.shift()?.close()
+						}
+
+						this.queue.push(frame)
+						// The last answer's clone holds one of the pool's frames too.
+					} else if (this.queue.length + (this.last === null ? 0 : 1) >= STASH + 1) {
 						frame.close()
 						this.dropped = true
 					} else {

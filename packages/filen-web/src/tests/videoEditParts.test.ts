@@ -252,7 +252,7 @@ describe("edited tags", () => {
 			creationTime: created,
 			raw: {
 				"©xyz": "+1+2/",
-				"com.apple.quicktime.location.ISO6709": "+1+2/",
+				"com.apple.quicktime.location.ISO6709": "+3+4/",
 				"com.apple.quicktime.make": "Apple",
 				udta: new Uint8Array(4)
 			}
@@ -260,16 +260,31 @@ describe("edited tags", () => {
 
 		expect(editedTags(source, { removeLocation: false, fallbackCreationTime: null }).raw).toEqual({
 			"©xyz": "+1+2/",
-			"com.apple.quicktime.location.ISO6709": "+1+2/",
-			"com.apple.quicktime.make": "Apple"
+			"©mak": "Apple"
 		})
 
 		const removed = editedTags(source, { removeLocation: true, fallbackCreationTime: 5 })
 
-		expect(removed.raw).toEqual({ "com.apple.quicktime.make": "Apple" })
+		expect(removed.raw).toEqual({ "©mak": "Apple" })
 		expect(removed.creationTime).toBe(created)
 		expect(removed.title).toBe("Trip")
 		expect(isLocationTag("com.android.location")).toBe(true)
+	})
+
+	it("renames the mdta keys a written file has 4-character atoms for, never over one the source has", () => {
+		const raw = (tags: Record<string, string>) => editedTags({ raw: tags }, { removeLocation: false, fallbackCreationTime: null }).raw
+
+		expect(
+			raw({
+				"com.apple.quicktime.location.ISO6709": "+1+2/",
+				"com.apple.quicktime.model": "iPhone",
+				"com.apple.quicktime.software": "19.0",
+				"com.example.other": "kept"
+			})
+		).toEqual({ "©xyz": "+1+2/", "©mod": "iPhone", "©swr": "19.0", "com.example.other": "kept" })
+		// Whichever comes first.
+		expect(raw({ "com.apple.quicktime.make": "long", "©mak": "short" })).toEqual({ "©mak": "short" })
+		expect(raw({ "©mak": "short", "com.apple.quicktime.make": "long" })).toEqual({ "©mak": "short" })
 	})
 
 	it("names the fallback creation time, or none (never now)", () => {

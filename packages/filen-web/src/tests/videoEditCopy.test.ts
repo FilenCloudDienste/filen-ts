@@ -12,6 +12,7 @@ import { runExport, type EngineDeps, type ExportSummary } from "@/features/previ
 import { copyAudio, copyBounds, copyVideo, GopRule } from "@/features/preview/videoEdit/worker/copy"
 import { ExportRefusedError } from "@/features/preview/videoEdit/worker/errors"
 import { InterleaveGate } from "@/features/preview/videoEdit/worker/gate"
+import { isLocationTag } from "@/features/preview/videoEdit/worker/metadata"
 import { appendOnlyTarget, NonMonotonicWriteError } from "@/features/preview/videoEdit/worker/sink"
 import type { TimeRange, VideoEditRecipe, VideoSourceInfo } from "@/features/preview/videoEdit/types"
 import type { PlanContext } from "@/features/preview/videoEdit/lib/plan"
@@ -256,6 +257,43 @@ describe("copy path", () => {
 		expect(removedTags.raw?.["©xyz"]).toBeUndefined()
 		expect(removedTags.creationTime?.getTime()).toBe(created.getTime())
 	})
+
+	for (const container of ["mov", "mp4"] as const) {
+		it(`keeps the location, camera and software a phone stores under mdta keys (${container})`, async () => {
+			const fixture: FixtureOptions = {
+				seconds: 2,
+				gop: GOP_2S,
+				bframes: false,
+				audio: false,
+				container,
+				metadataFormat: "mdta",
+				tags: {
+					raw: {
+						"com.apple.quicktime.location.ISO6709": "+52.5200+013.4050/",
+						"com.apple.quicktime.make": "Apple",
+						"com.apple.quicktime.model": "iPhone",
+						"com.apple.quicktime.software": "19.0"
+					}
+				}
+			}
+			const options = { context: { name: `clip.${container}` }, info: { container } }
+			const kept = await exportOf(fixture, () => recipeFor(2), options)
+
+			expect((await openInput(kept.source).getMetadataTags()).raw?.["com.apple.quicktime.make"]).toBe("Apple")
+			expect((await openInput(kept.bytes).getMetadataTags()).raw).toMatchObject({
+				"©xyz": "+52.5200+013.4050/",
+				"©mak": "Apple",
+				"©mod": "iPhone",
+				"©swr": "19.0"
+			})
+
+			const removed = await exportOf(fixture, () => recipeFor(2, { removeLocation: true }), options)
+			const removedRaw = (await openInput(removed.bytes).getMetadataTags()).raw ?? {}
+
+			expect(removedRaw).toMatchObject({ "©mak": "Apple", "©mod": "iPhone", "©swr": "19.0" })
+			expect(Object.keys(removedRaw).filter(key => isLocationTag(key))).toEqual([])
+		})
+	}
 
 	it("names the drive's creation time when the file has none, never now", async () => {
 		const source = await sourceFixture({ seconds: 2, gop: GOP_2S, bframes: false, audio: false, tags: { creationTime: null } })

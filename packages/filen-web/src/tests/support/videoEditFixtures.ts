@@ -35,6 +35,8 @@ export interface FixtureOptions {
 	container?: "mp4" | "mov"
 	rotation?: Rotation
 	tags?: MetadataTags
+	// How the tags are stored: the container's usual atoms, or QuickTime's mdta keys as a phone writes them.
+	metadataFormat?: "auto" | "mdta"
 	// Bytes of padding per video packet.
 	padding?: number
 }
@@ -89,8 +91,9 @@ export function decodeOrder(frames: number, gop: number, bframes: boolean, openG
 }
 
 export async function sourceFixture(options: FixtureOptions): Promise<Uint8Array> {
+	const formatOptions = { metadataFormat: options.metadataFormat ?? "auto" }
 	const output = new Output({
-		format: options.container === "mov" ? new MovOutputFormat() : new Mp4OutputFormat(),
+		format: options.container === "mov" ? new MovOutputFormat(formatOptions) : new Mp4OutputFormat(formatOptions),
 		target: new BufferTarget()
 	})
 	const video = new EncodedVideoPacketSource("avc")

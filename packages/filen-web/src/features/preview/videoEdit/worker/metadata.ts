@@ -11,13 +11,27 @@ export function isLocationTag(key: string): boolean {
 	return lower === "©xyz" || lower.startsWith("com.apple.quicktime.location") || lower.startsWith("com.android.location")
 }
 
+// The mdta keys phones write, by the 4-character atom that says the same: the muxer writes raw tags as atoms only and
+// skips any longer key.
+const ATOM_OF_MDTA_KEY: ReadonlyMap<string, string> = new Map([
+	["com.apple.quicktime.location.ISO6709", "©xyz"],
+	["com.apple.quicktime.make", "©mak"],
+	["com.apple.quicktime.model", "©mod"],
+	["com.apple.quicktime.software", "©swr"]
+])
+
 export function editedTags(source: MetadataTags, options: { removeLocation: boolean; fallbackCreationTime: number | null }): MetadataTags {
 	const raw: NonNullable<MetadataTags["raw"]> = {}
 
 	for (const [key, value] of Object.entries(source.raw ?? {})) {
 		// Only text survives: binary user-data atoms are written back by their own writers or not at all.
 		if (typeof value === "string" && !(options.removeLocation && isLocationTag(key))) {
-			raw[key] = value
+			const name = ATOM_OF_MDTA_KEY.get(key) ?? key
+
+			// An atom the source already has wins over its mdta twin.
+			if (name === key || typeof source.raw?.[name] !== "string") {
+				raw[name] = value
+			}
 		}
 	}
 
