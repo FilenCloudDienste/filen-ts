@@ -1,7 +1,7 @@
 import { type Button } from "@/components/ui/settingsGroup"
 import { type TFunction } from "i18next"
 import { type ResolvedStyle } from "@/hooks/useResolveClassNames"
-import useAccountQuery, { accountQueryPatch } from "@/queries/useAccount.query"
+import useAccountQuery, { accountQueryGet, accountQueryPatch, type Account } from "@/queries/useAccount.query"
 import { formatBytes, isValidNickname } from "@filen/shared"
 import { confirmPrompt, inputPrompt } from "@/lib/promptFlow"
 import alerts from "@/lib/alerts"
@@ -23,12 +23,13 @@ import { WEB_APP_URL } from "@/constants"
 
 const ACCOUNT_SETTINGS_URL = `${WEB_APP_URL}settings/account`
 
-type AccountQuerySuccess = Extract<ReturnType<typeof useAccountQuery>, { status: "success" }>
+// A loaded account, including one a failed refetch kept.
+type AccountQuerySuccess = Extract<ReturnType<typeof useAccountQuery>, { data: Account }>
 
 // Builds the Account screen "danger zone" settings buttons (delete versioned files /
 // delete all files & directories / request account deletion). Extracted verbatim from the
 // account screen; each onPress is a confirmed destructive flow. accountQuery is the
-// success-narrowed query (the screen only renders these once data has loaded).
+// data-narrowed query (the screen only renders these once data has loaded).
 export function buildDangerZoneButtons({
 	t,
 	accountQuery,
@@ -87,7 +88,18 @@ export function buildDangerZoneButtons({
 					await authedSdkClient.deleteAllVersions()
 					forgetFoundTracks()
 					markDirectorySizesStale()
-					await accountQuery.refetch()
+
+					// The server only queues the deletion and serves cached figures for a while, so a reread would
+					// show the old ones. storageUsed includes the versions.
+					const account = accountQueryGet()
+
+					if (account) {
+						accountQueryPatch({
+							versionedFiles: 0n,
+							versionedStorage: 0n,
+							storageUsed: account.storageUsed > account.versionedStorage ? account.storageUsed - account.versionedStorage : 0n
+						})
+					}
 				})
 
 				if (!result.success) {
@@ -96,6 +108,8 @@ export function buildDangerZoneButtons({
 
 					return
 				}
+
+				alerts.normal(t("delete_versioned_files_started"))
 			}
 		},
 		{
@@ -106,10 +120,6 @@ export function buildDangerZoneButtons({
 			subTitle: formatBytes(Number(accountQuery.data.storageUsed)),
 			requiresOnline: true,
 			onPress: async () => {
-				if (accountQuery.data.storageUsed <= 0) {
-					return
-				}
-
 				const confirmed = await confirmPrompt(
 					{
 						title: t("delete_all_files_and_directories"),
@@ -150,7 +160,12 @@ export function buildDangerZoneButtons({
 					driveItemsQueryInvalidateAfterDeleteAll()
 					clearClipboardAfterDeleteAll()
 					clearDotFilenDirectoryMemo()
-					await accountQuery.refetch()
+					// Only queued on the server, like the versions above.
+					accountQueryPatch({
+						versionedFiles: 0n,
+						versionedStorage: 0n,
+						storageUsed: 0n
+					})
 				})
 
 				if (!result.success) {
@@ -159,6 +174,8 @@ export function buildDangerZoneButtons({
 
 					return
 				}
+
+				alerts.normal(t("delete_all_files_and_directories_started"))
 			}
 		},
 		{
@@ -340,6 +357,7 @@ export function buildProfileButtons({
 					{
 						title: t("change_nickname"),
 						message: t("enter_nickname"),
+						defaultValue: accountQuery.data.nickName,
 						cancelText: t("cancel"),
 						okText: t("save")
 					},
@@ -349,6 +367,11 @@ export function buildProfileButtons({
 				)
 
 				if (newNickname === null) {
+					return
+				}
+
+				// Before the rule: a stored nickname may predate it.
+				if (newNickname === (accountQuery.data.nickName ?? "")) {
 					return
 				}
 
@@ -579,8 +602,12 @@ export function buildTwoFactorButtons({
 
 						const result = await runWithLoading(async () => {
 							await (await auth.getSdkClients()).authedSdkClient.disable2fa(twoFactor)
-							// A reread, not a patch: the setup key the screen shows next is only returned
-							// once 2FA is off, and whether the server issues a new one isn't known here.
+							// refetch() doesn't throw: if it fails, the kept row must already say 2FA is off.
+							accountQueryPatch({
+								twoFactorEnabled: false
+							})
+							// The setup key the screen shows next is only returned once 2FA is off, and whether
+							// the server issues a new one isn't known here.
 							await accountQuery.refetch()
 						})
 

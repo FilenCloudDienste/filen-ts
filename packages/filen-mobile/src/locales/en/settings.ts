@@ -154,6 +154,8 @@ export const settings = {
 		"This permanently deletes all previous versions of your files. This cannot be undone.",
 	/** Danger zone — second confirm message for deleting versioned files */
 	delete_versioned_files_description_are_you_sure: "Are you sure you want to delete all versioned files?",
+	/** Alert after deleting versioned files: the server accepted it and deletes them in the background. Keep it short: the iOS toast shows two short lines */
+	delete_versioned_files_started: "Deleting all versioned files.",
 	/** Danger zone — row title to delete every file and directory in the account */
 	delete_all_files_and_directories: "Delete all files and directories",
 	/** Danger zone — first confirm message warning that deleting everything cannot be undone */
@@ -161,6 +163,8 @@ export const settings = {
 		"This permanently deletes all of your files and directories. This cannot be undone.",
 	/** Danger zone — second confirm message for deleting all files and directories */
 	delete_all_files_and_directories_description_are_you_sure: "Are you sure you want to delete all of your files and directories?",
+	/** Alert after deleting everything: the server accepted it and deletes the items in the background. Keep it short: the iOS toast shows two short lines */
+	delete_all_files_and_directories_started: "Deleting all files and directories.",
 	/** Danger zone — row title to request account deletion */
 	request_account_deletion: "Request account deletion",
 	/** Danger zone — subtitle for the account-deletion row */

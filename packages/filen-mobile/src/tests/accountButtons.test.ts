@@ -1,14 +1,19 @@
 import { vi, describe, it, expect, beforeEach } from "vitest"
 vi.mock("@/lib/logger", async () => await import("@/tests/mocks/logger"))
 
-const { mockMarkDirectorySizesStale, mockAccountQueryPatch, mockInvalidateAfterDeleteAll, mockClearDotFilenDirectoryMemo } = vi.hoisted(
-	() => ({
-		mockMarkDirectorySizesStale: vi.fn(),
-		mockAccountQueryPatch: vi.fn(),
-		mockInvalidateAfterDeleteAll: vi.fn(),
-		mockClearDotFilenDirectoryMemo: vi.fn()
-	})
-)
+const {
+	mockMarkDirectorySizesStale,
+	mockAccountQueryGet,
+	mockAccountQueryPatch,
+	mockInvalidateAfterDeleteAll,
+	mockClearDotFilenDirectoryMemo
+} = vi.hoisted(() => ({
+	mockMarkDirectorySizesStale: vi.fn(),
+	mockAccountQueryGet: vi.fn(),
+	mockAccountQueryPatch: vi.fn(),
+	mockInvalidateAfterDeleteAll: vi.fn(),
+	mockClearDotFilenDirectoryMemo: vi.fn()
+}))
 
 vi.mock("@/lib/dotFilenDirectory", () => ({
 	clearDotFilenDirectoryMemo: mockClearDotFilenDirectoryMemo
@@ -126,7 +131,11 @@ vi.mock("@/lib/utils", () => ({
 
 // settingsGroup.tsx imports native UI: mock it to avoid transform failures
 vi.mock("@/components/ui/settingsGroup", () => ({}))
-vi.mock("@/queries/useAccount.query", () => ({ default: vi.fn(), accountQueryPatch: mockAccountQueryPatch }))
+vi.mock("@/queries/useAccount.query", () => ({
+	default: vi.fn(),
+	accountQueryGet: mockAccountQueryGet,
+	accountQueryPatch: mockAccountQueryPatch
+}))
 vi.mock("uniwind", () => ({
 	useResolveClassNames: vi.fn(() => ({ color: "#ff0000" }))
 }))
@@ -160,7 +169,7 @@ function makeAccountQuery(
 		versioningEnabled: boolean
 		loginAlertsEnabled: boolean
 		email: string
-		nickName: string
+		nickName: string | undefined
 		personal: unknown
 	}> = {}
 ): AccountQuerySuccess {
@@ -299,8 +308,11 @@ describe("buildDangerZoneButtons", () => {
 		})
 	})
 
-	describe("delete all files button — storageUsed guard", () => {
-		it("does NOT call prompts.alert when storageUsed===0n", async () => {
+	describe("delete all files button", () => {
+		it("still deletes at storageUsed===0n (directories and empty files count no bytes)", async () => {
+			alwaysConfirm()
+			runWithLoadingPassthrough()
+
 			const accountQuery = makeAccountQuery({ storageUsed: 0n })
 			const buttons = buildDangerZoneButtons({
 				t,
@@ -311,7 +323,8 @@ describe("buildDangerZoneButtons", () => {
 
 			await btn?.onPress?.()
 
-			expect(mockPromptsAlert).not.toHaveBeenCalled()
+			expect(mockPromptsAlert).toHaveBeenCalledTimes(2)
+			expect(mockAuthedSdkClient.deleteAllItems).toHaveBeenCalledTimes(1)
 		})
 
 		it("calls deleteAllItems when storageUsed > 0n and confirmed twice", async () => {
@@ -917,6 +930,32 @@ describe("account writes — patch vs reread", () => {
 		expect(mockAccountQueryPatch).toHaveBeenCalledWith({ nickName: undefined })
 	})
 
+	it("nickname: the prompt opens with the current one, and saving it unchanged sends nothing", async () => {
+		// Predates the current rule, so validating it would show an error.
+		const nickName = "jane.doe"
+
+		mockPromptsInput.mockResolvedValueOnce({ cancelled: false, value: nickName })
+
+		await buildProfileButtons({ t, accountQuery: makeAccountQuery({ nickName }) })
+			.find(b => b.title === "change_nickname")
+			?.onPress?.()
+
+		expect(mockPromptsInput).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ defaultValue: nickName }))
+		expect(mockAlertsError).not.toHaveBeenCalled()
+		expect(mockAuthedSdkClient.setNickname).not.toHaveBeenCalled()
+		expect(mockAccountQueryPatch).not.toHaveBeenCalled()
+	})
+
+	it("nickname: an empty save with none set sends nothing", async () => {
+		mockPromptsInput.mockResolvedValueOnce({ cancelled: false, value: "" })
+
+		await buildProfileButtons({ t, accountQuery: makeAccountQuery({ nickName: undefined }) })
+			.find(b => b.title === "change_nickname")
+			?.onPress?.()
+
+		expect(mockAuthedSdkClient.setNickname).not.toHaveBeenCalled()
+	})
+
 	it("enabling 2FA patches it on and withholds the key like getUserInfo does, no reread", async () => {
 		mockPromptsInput.mockResolvedValueOnce({ cancelled: false, value: "123456" })
 		mockAuthedSdkClient.enable2faGetRecoveryKey.mockResolvedValueOnce("recovery-key")
@@ -931,7 +970,7 @@ describe("account writes — patch vs reread", () => {
 		expect(mockRefetch).not.toHaveBeenCalled()
 	})
 
-	it("disabling 2FA rereads (the next setup key only comes from the server)", async () => {
+	it("disabling 2FA patches it off, then rereads (the next setup key only comes from the server)", async () => {
 		mockPromptsAlert.mockResolvedValueOnce({ cancelled: false })
 		mockPromptsInput.mockResolvedValueOnce({ cancelled: false, value: "654321" })
 
@@ -941,8 +980,24 @@ describe("account writes — patch vs reread", () => {
 			await buttons[0].rightItem.onValueChange(false)
 		}
 
+		// The reread never throws and keeps the old row when it fails, so the switch depends on the patch.
+		expect(mockAccountQueryPatch).toHaveBeenCalledExactlyOnceWith({ twoFactorEnabled: false })
 		expect(mockRefetch).toHaveBeenCalledTimes(1)
+		expect(mockAccountQueryPatch).toHaveBeenCalledBefore(mockRefetch)
+	})
+
+	it("a refused 2FA disable patches nothing", async () => {
+		mockPromptsInput.mockResolvedValueOnce({ cancelled: false, value: "654321" })
+		mockAuthedSdkClient.disable2fa.mockRejectedValueOnce(new Error("wrong code"))
+
+		const buttons = buildTwoFactorButtons({ t, accountQuery: makeAccountQuery({ twoFactorEnabled: true }) })
+
+		if (buttons[0]?.rightItem?.type === "switch") {
+			await buttons[0].rightItem.onValueChange(false)
+		}
+
 		expect(mockAccountQueryPatch).not.toHaveBeenCalled()
+		expect(mockAlertsError).toHaveBeenCalledTimes(1)
 	})
 
 	it("requesting account deletion neither rereads nor patches (it only sends an email)", async () => {
@@ -976,18 +1031,49 @@ describe("account writes — patch vs reread", () => {
 		expect(mockAccountQueryPatch).not.toHaveBeenCalled()
 	})
 
-	it("deleting all versions or all items still rereads (freed storage is the server's to report)", async () => {
+	// The server only queues the deletion and serves cached figures for a while: a reread would show the old ones.
+	it.each([
+		{ cached: { versionedStorage: 30n, storageUsed: 100n }, storageUsed: 70n },
+		{ cached: { versionedStorage: 30n, storageUsed: 10n }, storageUsed: 0n }
+	])("deleting all versions takes their bytes off the cached account, no reread: $storageUsed", async ({ cached, storageUsed }) => {
+		alwaysConfirm()
+		mockAccountQueryGet.mockReturnValue(cached)
+
+		// The rendered figures are older than the cached ones.
+		await buildDangerZoneButtons({
+			t,
+			accountQuery: makeAccountQuery({ versionedStorage: 10n, storageUsed: 50n }),
+			textRed500
+		})[0]?.onPress?.()
+
+		expect(mockAccountQueryPatch).toHaveBeenCalledExactlyOnceWith({ versionedFiles: 0n, versionedStorage: 0n, storageUsed })
+		expect(mockMarkDirectorySizesStale).toHaveBeenCalledTimes(1)
+		expect(mockAlertsNormal).toHaveBeenCalledExactlyOnceWith("delete_versioned_files_started")
+		expect(mockRefetch).not.toHaveBeenCalled()
+	})
+
+	it("deleting all items patches every storage figure to zero, no reread", async () => {
 		alwaysConfirm()
 
-		const buttons = buildDangerZoneButtons({
-			t,
-			accountQuery: makeAccountQuery({ versionedStorage: 10n, storageUsed: 10n }),
-			textRed500
-		})
+		await buildDangerZoneButtons({ t, accountQuery: makeAccountQuery(), textRed500 })[1]?.onPress?.()
 
-		await buttons[0]?.onPress?.()
-		await buttons[1]?.onPress?.()
+		expect(mockAccountQueryPatch).toHaveBeenCalledExactlyOnceWith({ versionedFiles: 0n, versionedStorage: 0n, storageUsed: 0n })
+		expect(mockMarkDirectorySizesStale).toHaveBeenCalledTimes(1)
+		expect(mockAlertsNormal).toHaveBeenCalledExactlyOnceWith("delete_all_files_and_directories_started")
+		expect(mockRefetch).not.toHaveBeenCalled()
+	})
 
-		expect(mockRefetch).toHaveBeenCalledTimes(2)
+	it.each([
+		["versions", 0, mockAuthedSdkClient.deleteAllVersions],
+		["items", 1, mockAuthedSdkClient.deleteAllItems]
+	] as const)("a failed delete of all %s patches nothing and reports only the error", async (_, index, sdkCall) => {
+		alwaysConfirm()
+		sdkCall.mockRejectedValueOnce(new Error("boom"))
+
+		await buildDangerZoneButtons({ t, accountQuery: makeAccountQuery(), textRed500 })[index]?.onPress?.()
+
+		expect(mockAccountQueryPatch).not.toHaveBeenCalled()
+		expect(mockAlertsNormal).not.toHaveBeenCalled()
+		expect(mockAlertsError).toHaveBeenCalledTimes(1)
 	})
 })
