@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import { act, cleanup, createEvent, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { bytesSource } from "@filen/office/core/opc"
 import { buildDocxModel, openDocxPackage } from "@filen/office/core/docx"
-import { DocxEditorSession, findInStory, openDocxEditContext, selectMatch } from "@filen/office/core/docx/edit"
+import { DocxEditorSession, findInStory, openDocxEditContext, selectMatch, setDocumentProtection } from "@filen/office/core/docx/edit"
 import { TextSelection } from "prosemirror-state"
 import { docxBookmarkStart, type PagedEditor } from "@filen/office/core/docx/paged"
 import type { FontExtents, TextMeasurer } from "@filen/office/core/text"
@@ -15,6 +15,7 @@ import { i18n } from "@/lib/i18n"
 import { officeSettingsView } from "@/tests/support/officeSettingsView"
 import { registerAllActions } from "@/lib/keymap/actions"
 import { clearUserCombo, setUserCombo, unbindAction } from "@/lib/keymap/registry"
+import { findSeed } from "@/features/preview/components/docxEditorFind.logic"
 import { chordText } from "@/lib/keymap/keyText"
 import { parseCombo } from "@filen/shared/keymap"
 import { isMacPlatform } from "@/lib/keymap/kbd.logic"
@@ -38,6 +39,9 @@ function initialSettings(): TestSettings {
 const hooks = vi.hoisted(() => ({
 	hosts: [] as DocxEditingHost[],
 	settings: initialSettings(),
+	online: true,
+	// What storing the autosave setting does (stored at once when unset).
+	saveAutosave: undefined as ((next: boolean) => Promise<void>) | undefined,
 	// What the context menu's Paste reads.
 	clipboard: null as { html?: string; text?: string } | null,
 	// The one word spelling flags (none when unset).
@@ -131,12 +135,12 @@ vi.mock("@/features/spellcheck/lib/spellcheck", () => ({
 }))
 vi.mock("@/features/office/lib/officeSettings", () => ({
 	loadOfficeSettings: () => Promise.resolve(),
-	saveOfficeAutosave: () => Promise.resolve(),
+	saveOfficeAutosave: (next: boolean) => hooks.saveAutosave?.(next) ?? Promise.resolve(),
 	// The idle autosave waits 200 ms here.
 	useOfficeSettings: () => officeSettingsView({ autosaveDelayMs: 200, ...hooks.settings })
 }))
 vi.mock("sonner", () => ({ toast: toasts }))
-vi.mock("@/lib/useIsOnline", () => ({ useIsOnline: () => true }))
+vi.mock("@/lib/useIsOnline", () => ({ useIsOnline: () => hooks.online }))
 // Followed links' domains are trusted here (no confirmation).
 vi.mock("@/lib/trustedLinks/trustedDomainsQuery", () => ({ useTrustedDomainsQuery: () => ({ data: new Set(["example.com"]) }) }))
 vi.mock("@/features/preview/lib/docxClipboard", async () => ({
@@ -156,14 +160,15 @@ registerAllActions()
 
 // Tests run from the package's directory.
 const BYTES = new Uint8Array(readFileSync(join(process.cwd(), "../filen-office/src/tests/fixtures/01-plain.docx")))
+const HEADER_BYTES = new Uint8Array(readFileSync(join(process.cwd(), "../filen-office/src/tests/fixtures/03-header-footer-footnotes.docx")))
 
-async function openEditor(props: { writable?: boolean; onAutosave?: () => boolean } = {}) {
+async function openEditor(props: { writable?: boolean; onAutosave?: () => boolean; bytes?: Uint8Array } = {}) {
 	const onDirtyChange = vi.fn()
 	const saveRef: { current: DocxSaveSource | null } = { current: null }
 
 	render(
 		<DocxEditView
-			bytes={BYTES}
+			bytes={props.bytes ?? BYTES}
 			alt="report.docx"
 			writable={props.writable ?? true}
 			renamed={false}
@@ -244,6 +249,8 @@ afterEach(() => {
 	hooks.clipboard = null
 	hooks.misspelled = undefined
 	hooks.editor = undefined
+	hooks.online = true
+	hooks.saveAutosave = undefined
 	vi.clearAllMocks()
 })
 
@@ -436,6 +443,123 @@ describe("DocxEditView", () => {
 		await new Promise(resolve => setTimeout(resolve, 500))
 		expect(onAutosave).not.toHaveBeenCalled()
 	})
+
+	// A document with a header, whose first autosave (of an edit of the body) started, and was stored unless `failed`.
+	async function autosavedOnce(failed = false) {
+		// Autosave asks for it before it records tracked changes.
+		hooks.settings = { authorName: "Ann", autosave: true, loaded: true }
+
+		const onAutosave = vi.fn(() => true)
+		const opened = await openEditor({ onAutosave, bytes: HEADER_BYTES })
+		const markSaved = (): void => {
+			act(() => {
+				for (const session of opened.editor.sessions) session.markSaved()
+			})
+		}
+
+		typeAtStart(opened.editor, "Body ")
+		await waitFor(
+			() => {
+				expect(onAutosave).toHaveBeenCalledTimes(1)
+			},
+			{ timeout: 2000 }
+		)
+
+		if (!failed) markSaved()
+
+		const header = opened.editor.edits.model.stories.find(story => story.kind === "header")?.index ?? -1
+
+		return { editor: opened.editor, header, onAutosave, markSaved }
+	}
+
+	async function expectAutosaves(onAutosave: () => boolean, times: number): Promise<void> {
+		await waitFor(
+			() => {
+				expect(onAutosave).toHaveBeenCalledTimes(times)
+			},
+			{ timeout: 2000 }
+		)
+		await act(() => new Promise(resolve => setTimeout(resolve, 400)))
+		expect(onAutosave).toHaveBeenCalledTimes(times)
+	}
+
+	it("autosaves a header edited after the body was autosaved, though the header was left before the pause was over", async () => {
+		const { editor, header, onAutosave } = await autosavedOnce()
+
+		act(() => {
+			expect(editor.enterStory(header, 0)).toBe(true)
+			editor.dispatch(editor.state.tr.insertText("Title", 1))
+			editor.exitStory()
+		})
+		await expectAutosaves(onAutosave, 2)
+	})
+
+	it("autosaves the track switch and the protection turned after an autosave", async () => {
+		const { editor, onAutosave, markSaved } = await autosavedOnce()
+
+		await act(async () => {
+			await editor.execute({ type: "review.track", on: true })
+		})
+		await expectAutosaves(onAutosave, 2)
+		markSaved()
+		await act(async () => {
+			setDocumentProtection(editor.body.session.context, editor.sessions, { edit: "comments", formatting: false })
+			await Promise.resolve()
+		})
+		await expectAutosaves(onAutosave, 3)
+	})
+
+	it("does not try a failed autosave again for entering another story", async () => {
+		const { editor, header, onAutosave } = await autosavedOnce(true)
+
+		act(() => {
+			expect(editor.enterStory(header, 0)).toBe(true)
+		})
+		await expectAutosaves(onAutosave, 1)
+		act(() => {
+			editor.exitStory()
+		})
+		await expectAutosaves(onAutosave, 1)
+	})
+
+	it(
+		"offers the autosave setting only once it was read and online, and tells when it could not be stored",
+		{ timeout: 20_000 },
+		async () => {
+			const autosaveItem = async (): Promise<HTMLElement> => {
+				fireEvent.click(screen.getByRole("button", { name: "File" }))
+
+				return screen.findByRole("menuitemcheckbox", { name: "Save automatically" })
+			}
+
+			hooks.settings = { authorName: null, autosave: true, loaded: false }
+			await openEditor()
+			expect((await autosaveItem()).getAttribute("aria-disabled")).toBe("true")
+			cleanup()
+
+			hooks.settings = { authorName: null, autosave: true, loaded: true }
+			hooks.online = false
+			await openEditor()
+			expect((await autosaveItem()).getAttribute("aria-disabled")).toBe("true")
+			cleanup()
+
+			hooks.online = true
+
+			const save = vi.fn(() => Promise.reject(new Error("offline")))
+
+			hooks.saveAutosave = save
+			await openEditor()
+
+			const item = await autosaveItem()
+
+			expect(item.getAttribute("aria-disabled")).not.toBe("true")
+			fireEvent.click(item)
+			await waitFor(() => {
+				expect(toasts.error).toHaveBeenCalledExactlyOnceWith("The setting couldn't be saved. Try again.")
+			})
+			expect(save).toHaveBeenCalledExactlyOnceWith(false)
+		}
+	)
 
 	it("tells which edits a save had to leave out once the file is stored, and offers their text", async () => {
 		const { editor, saveRef } = await openEditor()
@@ -901,6 +1025,41 @@ describe("DocxEditView", () => {
 		expect(Math.abs(zoomOf() - (start + 30))).toBeLessThanOrEqual(1)
 	})
 
+	it("leaves the pages' zoom alone for a Ctrl+wheel in Mobile view, which has none", async () => {
+		await openEditor()
+		fireEvent.click(screen.getByRole("tab", { name: "View" }))
+
+		// The status bar's zoom, and the View tab's.
+		const zoomOf = (): (string | null)[] =>
+			screen.getAllByRole("button", { name: /^Zoom level, \d+%$/ }).map(button => button.getAttribute("aria-label"))
+		const start = zoomOf()
+
+		fireEvent.click(await screen.findByRole("button", { name: "Mobile view" }))
+		await waitFor(() => {
+			expect(screen.getByRole("button", { name: "Mobile view" }).getAttribute("aria-pressed")).toBe("true")
+		})
+
+		const surface = screen.getByRole("textbox", { name: "report.docx" }).closest("[data-preview-surface]")
+
+		if (surface === null) {
+			throw new Error("no surface")
+		}
+
+		const wheel = createEvent.wheel(surface, { deltaY: -200, cancelable: true })
+
+		Object.defineProperty(wheel, "ctrlKey", { value: true })
+		act(() => {
+			surface.dispatchEvent(wheel)
+		})
+		// The browser does not zoom the app either.
+		expect(wheel.defaultPrevented).toBe(true)
+		fireEvent.click(screen.getByRole("button", { name: "Mobile view" }))
+		await waitFor(() => {
+			expect(screen.getByRole("button", { name: "Mobile view" }).getAttribute("aria-pressed")).toBe("false")
+		})
+		expect(zoomOf()).toEqual(start)
+	})
+
 	it("seeds Find with a short selection and keeps the last search once closed", async () => {
 		const { editor } = await openEditor()
 
@@ -1149,6 +1308,293 @@ describe("DocxEditView, an editor that could not open", () => {
 		})
 
 		expect(log.error).not.toHaveBeenCalled()
+	})
+})
+
+describe("DocxEditView, the Navigation pane's search beside the document", () => {
+	const pane = (): HTMLElement => screen.getByRole("complementary", { name: "Navigation" })
+	const caret = (editor: PagedEditor): [number, number] => [editor.state.selection.from, editor.state.selection.to]
+
+	async function searchInPane(query: string): Promise<HTMLElement> {
+		fireEvent.keyDown(screen.getByRole("textbox", { name: "report.docx" }), { key: "f", code: "KeyF", ctrlKey: true, metaKey: true })
+
+		const search = await within(pane()).findByRole("searchbox", { name: "Search document" })
+
+		fireEvent.change(search, { target: { value: query } })
+
+		return search
+	}
+
+	// The caret in the body, away from any match.
+	function placeCaret(editor: PagedEditor, pos: number): void {
+		act(() => {
+			editor.dispatch(editor.state.tr.setSelection(TextSelection.create(editor.state.doc, pos)))
+		})
+	}
+
+	// Typed at the caret (over the selection), one character at a time.
+	async function typeAtCaret(editor: PagedEditor, text: string): Promise<void> {
+		for (const char of text) {
+			await act(async () => {
+				editor.dispatch(editor.state.tr.insertText(char))
+				await new Promise(resolve => setTimeout(resolve, 0))
+			})
+		}
+	}
+
+	it("does not select the word typed that a search did not find", async () => {
+		const { editor } = await openEditor()
+
+		await searchInPane("Quux")
+		await waitFor(() => {
+			expect(within(pane()).getByRole("status").textContent).toBe("No matches")
+		})
+		placeCaret(editor, 1)
+		await typeAtCaret(editor, "Quux and")
+		expect(editor.state.selection.empty).toBe(true)
+		expect(editor.state.doc.textContent.startsWith("Quux and")).toBe(true)
+		// Found and listed all the same.
+		expect(within(pane()).getByRole("status").textContent).toContain("of 1")
+
+		// The next search shows its first match.
+		fireEvent.change(within(pane()).getByRole("searchbox", { name: "Search document" }), { target: { value: "dolor" } })
+		await waitFor(() => {
+			expect(editor.state.doc.textBetween(...caret(editor))).toBe("dolor")
+		})
+	})
+
+	it("keeps the caret when the pane opens from the View tab with the last search", async () => {
+		const { editor } = await openEditor()
+
+		fireEvent.click(screen.getByRole("tab", { name: "View" }))
+		await searchInPane("dolor")
+		await waitFor(() => {
+			expect(editor.state.doc.textBetween(...caret(editor))).toBe("dolor")
+		})
+		fireEvent.click(within(pane()).getByRole("button", { name: "Close navigation pane" }))
+		placeCaret(editor, 1)
+		fireEvent.click(await screen.findByRole("button", { name: "Navigation pane" }))
+		await waitFor(() => {
+			expect(within(pane()).getByRole("status").textContent).toMatch(/^Result 1 of/u)
+		})
+		await act(() => new Promise(resolve => setTimeout(resolve, 50)))
+		expect(caret(editor)).toEqual([1, 1])
+	})
+
+	it("keeps the caret when the pane opens from the View tab after the find bar closed, which shows its match again", async () => {
+		const { editor } = await openEditor()
+		const findField = async (): Promise<HTMLElement> => {
+			fireEvent.click(screen.getByRole("tab", { name: "Home" }))
+			await openFindField()
+
+			return screen.findByRole("searchbox", { name: "Find" })
+		}
+		const field = await findField()
+
+		fireEvent.change(field, { target: { value: "dolor" } })
+		await waitFor(() => {
+			expect(editor.state.doc.textBetween(...caret(editor))).toBe("dolor")
+		})
+		fireEvent.keyDown(field, { key: "Escape" })
+		await waitFor(() => {
+			expect(screen.queryByRole("searchbox", { name: "Find" })).toBeNull()
+		})
+		placeCaret(editor, 1)
+		await findField()
+		await waitFor(() => {
+			expect(editor.state.doc.textBetween(...caret(editor))).toBe("dolor")
+		})
+		fireEvent.keyDown(screen.getByRole("searchbox", { name: "Find" }), { key: "Escape" })
+		await waitFor(() => {
+			expect(screen.queryByRole("searchbox", { name: "Find" })).toBeNull()
+		})
+		placeCaret(editor, 1)
+		fireEvent.click(screen.getByRole("tab", { name: "View" }))
+		fireEvent.click(await screen.findByRole("button", { name: "Navigation pane" }))
+		await waitFor(() => {
+			expect(within(pane()).getByRole("status").textContent).toMatch(/^Result 1 of/u)
+		})
+		await act(() => new Promise(resolve => setTimeout(resolve, 50)))
+		expect(caret(editor)).toEqual([1, 1])
+	})
+
+	it("keeps a selection the last search's syntax has no query for, and the last search", async () => {
+		const { editor } = await openEditor()
+
+		await openFindField()
+		await act(async () => {
+			fireEvent.click(await screen.findByRole("button", { name: "Search options" }))
+			await Promise.resolve()
+		})
+		fireEvent.click(await screen.findByRole("menuitemradio", { name: "Regular expressions" }))
+		fireEvent.change(await screen.findByRole("searchbox", { name: "Find" }), { target: { value: "dolor" } })
+		await waitFor(() => {
+			expect(editor.state.doc.textBetween(...caret(editor))).toBe("dolor")
+		})
+
+		// A footnote's mark in the middle of the selection.
+		const at = editor.state.selection.to
+
+		placeCaret(editor, at)
+		await act(() => editor.execute({ type: "note.insertFootnote" }))
+		act(() => {
+			editor.exitStory()
+			editor.dispatch(editor.state.tr.setSelection(TextSelection.create(editor.state.doc, at - 2, at + 3)))
+		})
+		expect(findSeed(editor)).toBeDefined()
+
+		for (const key of ["f", "h"]) {
+			fireEvent.keyDown(screen.getByRole("textbox", { name: "report.docx" }), {
+				key,
+				code: key === "f" ? "KeyF" : "KeyH",
+				...(key === "h" && isMacPlatform() ? { shiftKey: true } : {}),
+				...(isMacPlatform() ? { metaKey: true } : { ctrlKey: true })
+			})
+			await act(() => new Promise(resolve => setTimeout(resolve, 50)))
+			expect(caret(editor)).toEqual([at - 2, at + 3])
+		}
+
+		expect(screen.getByRole<HTMLInputElement>("searchbox", { name: "Find" }).value).toBe("dolor")
+	})
+
+	it("steps to and replaces only a match shown, after the pane opened from the View tab with the last search", async () => {
+		const { editor } = await openEditor()
+		const matchFrom = editor.state.selection.from
+
+		typeAtStart(editor, "zebra one zebra two zebra ")
+		placeCaret(editor, matchFrom)
+
+		const reopen = async (pos: number): Promise<void> => {
+			fireEvent.click(within(pane()).getByRole("button", { name: "Close navigation pane" }))
+			placeCaret(editor, pos)
+			fireEvent.click(screen.getByRole("tab", { name: "View" }))
+			fireEvent.click(await screen.findByRole("button", { name: "Navigation pane" }))
+			await waitFor(() => {
+				expect(within(pane()).getByRole("status").textContent).toContain("of 3")
+			})
+			expect(caret(editor)).toEqual([pos, pos])
+		}
+		const search = await searchInPane("zebra")
+
+		await waitFor(() => {
+			expect(editor.state.doc.textBetween(...caret(editor))).toBe("zebra")
+		})
+
+		const [first] = caret(editor)
+
+		fireEvent.keyDown(search, { key: "Enter" })
+		expect(caret(editor)).toEqual([first + 10, first + 15])
+
+		// Listed from the caret, not from the match stepped to before.
+		await reopen(first)
+		expect(within(pane()).getByRole("status").textContent).toMatch(/^Result 1 of/u)
+		fireEvent.keyDown(within(pane()).getByRole("searchbox", { name: "Search document" }), { key: "Enter" })
+		expect(caret(editor)).toEqual([first, first + 5])
+		fireEvent.keyDown(within(pane()).getByRole("searchbox", { name: "Search document" }), { key: "Enter" })
+		expect(caret(editor)).toEqual([first + 10, first + 15])
+
+		await reopen(first)
+		fireEvent.keyDown(screen.getByRole("textbox", { name: "report.docx" }), { key: "h", code: "KeyH", ctrlKey: true })
+
+		const replacement = await screen.findByRole("textbox", { name: "Replace with" })
+		const replaceOne = (): void => {
+			fireEvent.click(screen.getByRole("button", { name: "Replace" }))
+		}
+
+		fireEvent.change(replacement, { target: { value: "okapi" } })
+		replaceOne()
+		expect(caret(editor)).toEqual([first, first + 5])
+		expect(editor.state.doc.textContent).not.toContain("okapi")
+		replaceOne()
+		expect(editor.state.doc.textContent).toContain("okapi one zebra two zebra")
+		expect(caret(editor)).toEqual([first + 10, first + 15])
+	})
+
+	// The pane and the find bar both open, the bar searching for `query`.
+	async function searchInBoth(query: string): Promise<HTMLElement> {
+		await searchInPane("")
+		await openFindField()
+
+		const field = await screen.findByRole("searchbox", { name: "Find" })
+
+		fireEvent.change(field, { target: { value: query } })
+
+		return field
+	}
+
+	it.each(["pane", "find bar"])("keeps the caret when the %s closes while the other goes on searching", async closed => {
+		const { editor } = await openEditor()
+		const close = (field: HTMLElement): void => {
+			if (closed === "pane") fireEvent.click(within(pane()).getByRole("button", { name: "Close navigation pane" }))
+			else fireEvent.keyDown(field, { key: "Escape" })
+		}
+		const field = await searchInBoth("Quux")
+
+		await waitFor(() => {
+			expect(within(pane()).getByRole("status").textContent).toBe("No matches")
+		})
+		placeCaret(editor, 1)
+		await typeAtCaret(editor, "Quux and")
+		close(field)
+		await waitFor(() => {
+			expect(screen.getAllByRole("searchbox")).toHaveLength(1)
+		})
+		await act(() => new Promise(resolve => setTimeout(resolve, 50)))
+		expect(caret(editor)).toEqual([9, 9])
+	})
+
+	it.each([
+		{ edited: false, shown: "selects" },
+		{ edited: true, shown: "does not select" }
+	])("$shown a match on a page laid out after the search (document edited meanwhile: $edited)", async ({ edited }) => {
+		const { editor } = await openEditor({ bytes: HEADER_BYTES })
+		const all = editor.searchStories()
+		const other = all.find((story, k) => k > 0 && story.doc.textContent.trim().length > 0)
+
+		if (other === undefined) throw new Error("no story beside the body")
+
+		// The body only, until its pages are laid out.
+		let settled = false
+		const listed = vi.spyOn(editor, "searchStories")
+		const body = { list: all.slice(0, 1) }
+
+		vi.spyOn(editor, "settled", "get").mockImplementation(() => settled)
+		listed.mockImplementation(() => {
+			const doc = editor.body.session.state.doc
+
+			if (body.list[0]?.doc !== doc) body.list = [{ story: editor.body.session.story.story.index, doc }]
+
+			return body.list
+		})
+
+		const text = other.doc.textContent.trim()
+
+		await searchInPane(text)
+		await waitFor(() => {
+			expect(within(pane()).getByRole("status").textContent).toBe("No matches")
+		})
+		placeCaret(editor, 1)
+
+		if (edited) await typeAtCaret(editor, "x")
+
+		settled = true
+
+		const whole = [body.list[0] ?? all[0], other].filter(story => story !== undefined)
+
+		listed.mockImplementation(() => whole)
+		placeCaret(editor, 2)
+		await waitFor(() => {
+			expect(within(pane()).getByRole("status").textContent).toContain("of 1")
+		})
+		await act(() => new Promise(resolve => setTimeout(resolve, 50)))
+
+		if (edited) {
+			expect(editor.activeStory).toBe(editor.body.session.story.story.index)
+			expect(caret(editor)).toEqual([2, 2])
+		} else {
+			expect(editor.activeStory).toBe(other.story)
+			expect(editor.state.doc.textBetween(...caret(editor))).toBe(text)
+		}
 	})
 })
 

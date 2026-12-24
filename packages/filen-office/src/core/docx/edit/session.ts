@@ -538,6 +538,9 @@ function only<K>(map: ReadonlyMap<K, number>): K | undefined {
 	return map.size === 1 ? map.keys().next().value : undefined
 }
 
+// Meta of a transaction changing only what the document shows, never what a save writes (dispatchDisplay).
+export const DISPLAY_ONLY = "displayOnly"
+
 // The headless editing session of one story: a ProseMirror state with the document invariants, undo
 // history and the read-only gate, driven by serialisable commands. A view (when there is one) dispatches
 // its transactions through dispatch(); a toolbar renders snapshot() and sends execute().
@@ -939,7 +942,7 @@ export class DocxEditorSession {
 		const before = this.current.doc
 		const clean = this.saved === before || !this.docDirty(before)
 
-		if (!this.dispatch(markInternal(tr).setMeta("addToHistory", false))) return false
+		if (!this.dispatch(markInternal(tr).setMeta("addToHistory", false).setMeta(DISPLAY_ONLY, true))) return false
 
 		const after = this.current.doc
 

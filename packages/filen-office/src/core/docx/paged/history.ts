@@ -117,11 +117,11 @@ export class DocumentHistory<S> {
 	// The stories whose edits undo takes back next, as one step (skipping steps a session no longer holds: its
 	// history is bounded), or undefined.
 	nextUndo(undoable: (story: S) => boolean): readonly S[] | undefined {
-		return next(this.undos, undoable)
+		return next(this.undos, undoable, !this.replaying)
 	}
 
 	nextRedo(redoable: (story: S) => boolean): readonly S[] | undefined {
-		return next(this.redos, redoable)
+		return next(this.redos, redoable, !this.replaying)
 	}
 
 	// The top step's stories undo (or redo) in `run`: the step moves to the other stack as one.
@@ -168,14 +168,14 @@ function move<S>(from: S[][], to: S[][], story: S): void {
 	to.push([story])
 }
 
-// The top of `stack` that can still act (each of its stories), dropping those above it that cannot.
-function next<S>(stack: S[][], can: (story: S) => boolean): readonly S[] | undefined {
-	while (stack.length > 0) {
-		const top = stack[stack.length - 1] as S[]
+// The top of `stack` that can still act (each of its stories). Those above it that cannot are dropped with `drop`: not
+// while a step is replayed (a listener reading what undo would do), some of its stories having gone back already.
+function next<S>(stack: S[][], can: (story: S) => boolean, drop: boolean): readonly S[] | undefined {
+	for (let k = stack.length - 1; k >= 0; k--) {
+		const top = stack[k] as S[]
 
 		if (top.every(can)) return top
-
-		stack.pop()
+		if (drop) stack.pop()
 	}
 
 	return undefined

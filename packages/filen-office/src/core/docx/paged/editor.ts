@@ -23,7 +23,9 @@ import {
 	type StorySearch
 } from "../edit/index"
 import { writesUnholdableText } from "../edit/commands/base"
+import type { DocxEditContext } from "../edit/context"
 import { commandAllowed } from "../edit/protection"
+import { DISPLAY_ONLY } from "../edit/session"
 import { withTableGeometry } from "../edit/tables/laid"
 import { docStyleChanges } from "../edit/styleChanges"
 import type { DocxStyles } from "../styles/styles"
@@ -230,6 +232,10 @@ export class PagedEditor {
 	private repeatable: DocxEditorCommand | undefined = undefined
 	private commandRunning = false
 	private headersHidden = false
+	// What editVersion counts, and the track switch (where a save writes it) and protection it was last read with.
+	private editCount = 0
+	private trackingSeen: boolean | undefined
+	private protectionSeen: DocxEditContext["protectionChange"]
 	// While suspended: what the stories applied that their layout views have not taken yet, in order (keepUp),
 	// a story's consecutive applies folded into one change.
 	private readonly behind: { readonly story: EditedStory; pending: PendingChange }[] = []
@@ -260,6 +266,8 @@ export class PagedEditor {
 		// Features changing other stories with an edit (controls bound to one node) get their sessions here.
 		this.unsubscribe.push(hostStories(init.session.context, story => this.storySession(story)))
 		this.finalSeen = init.layout.final
+		this.trackingSeen = this.writtenTracking()
+		this.protectionSeen = init.session.context.protectionChange
 		this.unsubscribe.push(init.layout.subscribe(event => this.onLayout(event)))
 		this.unsubscribe.push(init.layout.onError(error => this.layoutFailed(error)))
 	}
@@ -324,6 +332,28 @@ export class PagedEditor {
 	// Every session (for saving): the body's and those of stories entered.
 	get sessions(): readonly DocxEditorSession[] {
 		return [...this.stories.values()].map(story => story.session)
+	}
+
+	// Changes with every change a save writes: any story's document (undo and redo too), the track switch, the
+	// protection. Not with the selection, the story being edited, a save or what only redraws.
+	get editVersion(): number {
+		const tracking = this.writtenTracking()
+		const protection = this.body.session.context.protectionChange
+
+		if (tracking !== this.trackingSeen || protection !== this.protectionSeen) {
+			this.trackingSeen = tracking
+			this.protectionSeen = protection
+			this.editCount++
+		}
+
+		return this.editCount
+	}
+
+	// The track switch as a save writes it (undefined: it leaves the file's).
+	private writtenTracking(): boolean | undefined {
+		const review = this.body.session.context.review
+
+		return review.persist ? review.tracking : undefined
 	}
 
 	// The editing session of story `story` (one of the document's or one the editor added), made on first
@@ -1051,26 +1081,13 @@ export class PagedEditor {
 
 		const story = step[0] as EditedStory
 
-		// One command's edits of several stories go back together, each where it is (the last made first). With the
-		// body among them, the story being edited may lose the reference showing it: back to the body, as an undo of the body's alone goes.
-		if (step.length > 1) {
-			let done = false
-
+		// One command's edits of several stories go back each where it is. With the body among them, the story being
+		// edited may lose the reference showing it: back to the body, as an undo of the body's alone goes.
+		if (step.some(entry => entry !== story)) {
 			if (this.active !== this.body && step.includes(this.body)) this.exitStory()
-
-			this.history.stepped(undo, () => {
-				for (let k = 0; k < step.length; k++) {
-					const entry = step[undo ? step.length - 1 - k : k] as EditedStory
-
-					if (entry.session.execute({ type: undo ? "history.undo" : "history.redo" })) done = true
-				}
-			})
-
-			return done
 		}
-
 		// A story no page shows (a comment, a note nothing refers to yet) is undone where it is.
-		if (
+		else if (
 			story !== this.active &&
 			story.region !== undefined &&
 			(story === this.body || story.index.firstPage(story.edits.entries) >= 0)
@@ -1079,7 +1096,20 @@ export class PagedEditor {
 			else this.enterStory(story.session.story.story.index, -1)
 		}
 
-		return story.session.execute({ type: undo ? "history.undo" : "history.redo" })
+		if (step.length === 1) return story.session.execute({ type: undo ? "history.undo" : "history.redo" })
+
+		let done = false
+
+		// Together, the last made first.
+		this.history.stepped(undo, () => {
+			for (let k = 0; k < step.length; k++) {
+				const entry = step[undo ? step.length - 1 - k : k] as EditedStory
+
+				if (entry.session.execute({ type: undo ? "history.undo" : "history.redo" })) done = true
+			}
+		})
+
+		return done
 	}
 
 	// The format painter's formatting (set by format.copy, used by format.paste), or undefined when off.
@@ -1476,6 +1506,8 @@ export class PagedEditor {
 		if (this.disposed) return
 
 		this.history.record(story, transactions, state)
+
+		if (transactions[0]?.getMeta(DISPLAY_ONLY) !== true && transactions.some(tr => tr.docChanged)) this.editCount++
 
 		if (!this.commandRunning && this.repeatable !== undefined && transactions.some(tr => tr.docChanged)) this.repeatable = undefined
 

@@ -4,8 +4,9 @@ import { createElement, type ComponentType } from "react"
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
-import { act, render, screen, waitFor } from "@testing-library/react"
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { transformFileSync } from "@babel/core"
+import { setDocumentProtection, type DocxProtectionSetting } from "@filen/office/core/docx/edit"
 import type { PagedEditor } from "@filen/office/core/docx/paged"
 import type { FontExtents, TextMeasurer } from "@filen/office/core/text"
 import type { DocxEditingHost } from "@filen/office/dom/docx/editing"
@@ -185,36 +186,42 @@ function typeAt(editor: PagedEditor, text: string): void {
 	})
 }
 
+async function openEditor(): Promise<PagedEditor> {
+	render(
+		createElement(DocxEditView, {
+			bytes: BYTES,
+			alt: "report.docx",
+			writable: true,
+			renamed: false,
+			onDirtyChange: () => undefined,
+			saveRef: { current: null },
+			onAutosave: () => true,
+			viewer: () => null
+		})
+	)
+
+	const host = hosts.at(-1)
+
+	if (host === undefined) {
+		throw new Error("no editing host")
+	}
+
+	const editor = await act(() => host.editor)
+
+	await waitFor(() => {
+		expect(screen.getByRole("combobox", { name: "Font" })).toBeTruthy()
+	})
+
+	return editor
+}
+
 describe("DocxEditView render counts", () => {
 	let editor: PagedEditor
 
 	// Mounting the view and opening the document is the costly part (the first layout warms the engine up); it
 	// is the setup, not what the test counts, and takes seconds on a loaded runner.
 	beforeAll(async () => {
-		render(
-			createElement(DocxEditView, {
-				bytes: BYTES,
-				alt: "report.docx",
-				writable: true,
-				renamed: false,
-				onDirtyChange: () => undefined,
-				saveRef: { current: null },
-				onAutosave: () => true,
-				viewer: () => null
-			})
-		)
-
-		const host = hosts.at(-1)
-
-		if (host === undefined) {
-			throw new Error("no editing host")
-		}
-
-		editor = await act(() => host.editor)
-
-		await waitFor(() => {
-			expect(screen.getByRole("combobox", { name: "Font" })).toBeTruthy()
-		})
+		editor = await openEditor()
 	}, 60_000)
 
 	it("re-renders neither the toolbar nor its formatting controls on a keystroke", async () => {
@@ -249,4 +256,25 @@ describe("DocxEditView render counts", () => {
 			expect(renders.toolbar).toBeGreaterThan(before.toolbar)
 		})
 	})
+})
+
+describe("DocxEditView compiled", () => {
+	it("follows a protection started and stopped in place", async () => {
+		const editor = await openEditor()
+		const protect = async (setting: DocxProtectionSetting | undefined): Promise<void> => {
+			await act(async () => {
+				setDocumentProtection(editor.body.session.context, editor.sessions, setting)
+				await Promise.resolve()
+			})
+		}
+
+		fireEvent.click(screen.getByRole("tab", { name: "Review" }))
+		expect((await screen.findByRole("button", { name: "Restrict editing" })).getAttribute("aria-pressed")).toBe("false")
+
+		await protect({ edit: "comments", formatting: false })
+		expect((await screen.findByRole("button", { name: "Stop protection" })).getAttribute("aria-pressed")).toBe("true")
+
+		await protect(undefined)
+		expect((await screen.findByRole("button", { name: "Restrict editing" })).getAttribute("aria-pressed")).toBe("false")
+	}, 60_000)
 })

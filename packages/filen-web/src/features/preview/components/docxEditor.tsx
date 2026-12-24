@@ -159,6 +159,7 @@ import { createDocxWordCountStore, editorCountSource, type DocxWordCountStore } 
 import { browserSpeechEngine, createDocxReadAloud, readAloudParagraphs } from "@/features/preview/components/docxReadAloud.logic"
 import { DocxReflowSurface } from "@/features/preview/components/docxReflowSurface"
 import { DocxDrawingPress, DocxObjectHandles } from "@/features/preview/components/docxObjectHandles"
+import { onCommentEscape } from "@/features/preview/components/docxReviewDrafts.logic"
 import { DocxReviewLayer, DocxReviewPageOverlay } from "@/features/preview/components/docxReviewLayer"
 import { BALLOON_COLUMN_WIDTH, balloonsFit, type DocxFindControls } from "@/features/preview/components/docxViewer.logic"
 import { DocxTouchSelection } from "@/features/preview/components/docxTouchSelection"
@@ -239,6 +240,16 @@ function findOptionsOf(caseSensitive: boolean, wholeWord: boolean, syntax: DocxF
 		}
 	)
 }
+
+// Takes the editor, not its state: a callback reading the state would change with every keystroke.
+function matchSelected(editor: PagedEditor, match: DocumentMatch): boolean {
+	const { from, to } = editor.state.selection
+
+	return editor.activeStory === match.story && from === match.from && to === match.to
+}
+
+// In place of the last search's key: the search under way is an earlier one, listed again without showing its match.
+const KEPT_SEARCH = "kept"
 const NO_SPELLING: readonly SpellingMark[] = []
 // The toast shown while a save looks for the blocks the writer refuses.
 const SEARCH_TOAST = "docx-save-search"
@@ -327,6 +338,10 @@ function subscribeNothing(): () => void {
 // Whether an event comes from the review layer (balloons, comment fields), which handles its own input.
 function inReview(target: EventTarget | null): boolean {
 	return target instanceof Element && target.closest("[data-docx-review]") !== null
+}
+
+function noProtection(): DocxProtectionControls["mode"] {
+	return "none"
 }
 
 function noSpelling(): readonly SpellingMark[] {
@@ -707,6 +722,9 @@ export function DocxEditView({
 	const [autosaveHeld, setAutosaveHeld] = useState(false)
 	const [zoomMode, setZoomMode] = useState<"fit" | number>("fit")
 	const [find, setFind] = useState<FindState>(FIND_CLOSED)
+	// The search answered last: its first match shown, or none found. KEPT_SEARCH: the one under way counts as it. A
+	// number: nothing found yet in a document still being laid out, at this edit version.
+	const revealedRef = useRef<string | number | null>(null)
 	const [menu, setMenu] = useState<MenuTarget | null>(null)
 	// The last press on the pages was a touch: selections get handles and the touch menu.
 	const [touch, setTouch] = useState(false)
@@ -715,12 +733,19 @@ export function DocxEditView({
 	const surface: DocxSurface = reflow ? "reflow" : "pages"
 	// A command's input asked of the component that takes it (a comment's text, an equation), until it is done.
 	const [inputRequest, setInputRequest] = useState<DocxInputRequest | null>(null)
+	// A new comment's apart: it is composed beside the document, which stays in use (its dialogs too) meanwhile.
+	const [commentRequest, setCommentRequest] = useState<DocxInputRequest | null>(null)
 	const [requestInput] = useState(() => (type: DocxEditorCommandType, detail?: string): void => {
+		const set = type === "comment.add" ? setCommentRequest : setInputRequest
+
 		inputNonce += 1
-		setInputRequest({ type, nonce: inputNonce, ...(detail === undefined ? {} : { detail }) })
+		set({ type, nonce: inputNonce, ...(detail === undefined ? {} : { detail }) })
 	})
 	const [onInputDone] = useState(() => (nonce: number): void => {
-		setInputRequest(previous => (previous?.nonce === nonce ? null : previous))
+		const done = (previous: DocxInputRequest | null): DocxInputRequest | null => (previous?.nonce === nonce ? null : previous)
+
+		setInputRequest(done)
+		setCommentRequest(done)
 	})
 	const inputChannel = { inputRequest, requestInput, onInputDone }
 	// The page in view for the status bar's Page X of Y, and Go To (Ctrl+G): read by the indicator alone.
@@ -759,6 +784,7 @@ export function DocxEditView({
 	// The assistant's selection transform: ✨ in the Mini toolbar, "Rewrite with assistant ▸" in the context menu, its
 	// key; the menu it opens and the result's popover. The host reads the editor of the latest render.
 	const { t: tAssistant } = useTranslation("assistant")
+	const { t: tSettings } = useTranslation("settings")
 	const transformOnDevice = useTransformOffered()
 	const [transform] = useState(docxTransform)
 	const transformHost = transform.host
@@ -806,6 +832,15 @@ export function DocxEditView({
 		else readAloud.start(readAloudParagraphs(editor))
 	}
 	const setNavigationOpen = (open: boolean): void => {
+		// Opened for no search: the last one's results are listed from the caret, which stays.
+		if (open) {
+			revealedRef.current = KEPT_SEARCH
+
+			if (!find.open && !navigation.open) {
+				setFind(previous => ({ ...previous, active: -1 }))
+			}
+		}
+
 		setNavigation(previous => (open ? openedNavigation(previous, false) : { ...previous, open: false }))
 	}
 	const setNavigationTab = (tab: DocxNavigationState["tab"]): void => {
@@ -902,7 +937,7 @@ export function DocxEditView({
 	if (autosaveHeld && !dirty) {
 		setAutosaveHeld(false)
 	}
-	const doc = editor?.state.doc
+	const editVersion = editor?.editVersion
 	// The editor's layout is what the pages show; the menu's mode follows it.
 	const pagesView = editor === undefined ? markupInfo(markupMode).view : editorMarkupView(editor.view)
 	const shownMode = shownMarkup(markupMode, pagesView)
@@ -1216,12 +1251,12 @@ export function DocxEditView({
 		}
 	}, [editor, writable, opened, saveRef, t, encryption, encryptionIntegrity, macroSource])
 
-	// Idle autosave: a pause this long after the last edit saves once (selection moves are not edits), once
+	// Idle autosave: a pause this long after the last edit of any story saves once (selection moves are not edits), once
 	// the user's setting is known (never on the default before the file was read). A document a save started
 	// for is not tried again (a refused or failed save waits for the next edit); one that could not start (a
 	// save in flight, a dialog open) is tried after the next pause. A refused document holds autosave until a
 	// save by the user stores it.
-	const autosavedRef = useRef<unknown>(null)
+	const autosavedRef = useRef<{ readonly editor: PagedEditor; readonly version: number } | null>(null)
 	const [autosaveRetry, setAutosaveRetry] = useState(0)
 
 	useEffect(() => {
@@ -1234,8 +1269,8 @@ export function DocxEditView({
 			!dirty ||
 			readOnly ||
 			!online ||
-			doc === undefined ||
-			autosavedRef.current === doc
+			editor === undefined ||
+			(autosavedRef.current?.editor === editor && autosavedRef.current.version === editVersion)
 		) {
 			return
 		}
@@ -1246,8 +1281,10 @@ export function DocxEditView({
 				return
 			}
 
+			const version = editor.editVersion
+
 			if (onAutosaveRef.current()) {
-				autosavedRef.current = doc
+				autosavedRef.current = { editor, version }
 			} else {
 				setAutosaveRetry(retry => retry + 1)
 			}
@@ -1265,12 +1302,14 @@ export function DocxEditView({
 		dirty,
 		readOnly,
 		online,
-		doc,
+		editor,
+		editVersion,
 		autosaveRetry,
 		onAutosaveRef
 	])
 
-	// Ctrl/Cmd+wheel zooms (a native non-passive listener, as in the viewer); a plain wheel scrolls.
+	// Ctrl/Cmd+wheel zooms (a native non-passive listener, as in the viewer); a plain wheel scrolls. Mobile view fits its
+	// width: nothing zooms there, the browser's page neither.
 	useEffect(() => {
 		if (wrapper === null) {
 			return
@@ -1283,6 +1322,10 @@ export function DocxEditView({
 
 			event.preventDefault()
 
+			if (reflow) {
+				return
+			}
+
 			const { deltaY } = event
 
 			setZoomMode(previous => wheelZoom(previous, fitZoomRef.current, deltaY))
@@ -1293,7 +1336,7 @@ export function DocxEditView({
 		return () => {
 			wrapper.removeEventListener("wheel", onWheel)
 		}
-	}, [wrapper, fitZoomRef])
+	}, [wrapper, fitZoomRef, reflow])
 
 	// Shows the match `index` of `list`: selected, scrolled to.
 	// A match in another story (the body, a header, a footer, a note, a text box) enters that story first.
@@ -1321,28 +1364,51 @@ export function DocxEditView({
 		showMatch(list[index])
 	}
 
-	// A new search shows its first match from the caret once the results are in.
-	const revealedRef = useRef<string | null>(null)
+	// Whether the current match is only the first from the caret, not selected yet: a step forward or Replace shows it
+	// first.
+	const matchUnseen = (): boolean => {
+		const match = matches[active]
 
+		return editor !== undefined && match !== undefined && find.active < 0 && !matchSelected(editor, match)
+	}
+
+	// A new search shows its first match from the caret once the results are in (the stories come deferred). One that
+	// found nothing is answered too, once every page's stories were searched or the document was edited: a match typed
+	// later is not selected under the caret.
 	useEffect(() => {
-		if (!finding || active < 0 || editor === undefined) {
+		if (!searching || searchedStories.length === 0) {
 			return
 		}
 
 		const key = `${find.query}\u0000${String(find.caseSensitive)}\u0000${String(find.wholeWord)}\u0000${find.syntax}`
+		const answered = revealedRef.current
 
-		if (revealedRef.current !== key) {
-			revealedRef.current = key
+		if (answered === key) {
+			return
+		}
+
+		const version = editor.editVersion
+		const passed = answered === KEPT_SEARCH || (typeof answered === "number" && answered !== version)
+
+		if (active < 0 && !passed && (!editor.settled || editor.searchStories() !== searchedStories)) {
+			revealedRef.current = version
+
+			return
+		}
+
+		revealedRef.current = key
+
+		if (active >= 0 && !passed) {
 			showMatch(matches[active])
 		}
 	})
 
 	// The find bar (Advanced find, Find and replace) opens with the selection's text when it is short and in one
-	// paragraph, else with the last search (Word's).
+	// paragraph, else with the last search (Word's), whose match shows again unless it is still under way.
 	const openFindBar = (replace: boolean): void => {
-		const seed = editor === undefined ? undefined : findSeed(editor)
+		const seed = editor === undefined ? undefined : findSeed(editor, find.syntax)
 
-		if (seed !== undefined) {
+		if (seed !== undefined || !finding) {
 			revealedRef.current = null
 		}
 
@@ -1351,9 +1417,9 @@ export function DocxEditView({
 
 	// Find (Ctrl+F, Home ▸ Find) is the Navigation pane's search box, seeded the same way; a seed lists its results.
 	const openNavigationSearch = (): void => {
-		const seed = editor === undefined ? undefined : findSeed(editor)
+		const seed = editor === undefined ? undefined : findSeed(editor, find.syntax)
 
-		if (seed !== undefined) {
+		if (seed !== undefined || !finding) {
 			revealedRef.current = null
 		}
 
@@ -1376,7 +1442,6 @@ export function DocxEditView({
 	}
 
 	const closeNavigation = (): void => {
-		revealedRef.current = null
 		setNavigationOpen(false)
 		focusEditor()
 	}
@@ -1450,6 +1515,28 @@ export function DocxEditView({
 	// Safari and macOS Firefox do).
 	useEditorLayerKeys(rootRef, onPaneKey)
 
+	// An Escape pressed there closes the preview before it reaches the document, so a comment being written takes it
+	// ahead of that.
+	useEffect(() => {
+		if (commentRequest === null) {
+			return
+		}
+
+		const key = (event: KeyboardEvent): void => {
+			const root = rootRef.current
+
+			if (root !== null && !(event.target instanceof Node && root.contains(event.target))) {
+				onCommentEscape(event, root)
+			}
+		}
+
+		window.addEventListener("keydown", key, true)
+
+		return () => {
+			window.removeEventListener("keydown", key, true)
+		}
+	}, [commentRequest])
+
 	const runRef = useLatestRef((command: DocxEditorCommand, author?: string, options?: ExecuteOptions): void => {
 		if (author !== undefined) {
 			opened.editing.setAuthor(author, authorInitials)
@@ -1513,6 +1600,59 @@ export function DocxEditView({
 		executeRef.current = executeCommand
 	})
 
+	// Commands run as one undo step, each only if the session takes it by then.
+	const runStepRef = useLatestRef((commands: readonly DocxEditorCommand[], author?: string): void => {
+		if (author !== undefined) {
+			opened.editing.setAuthor(author, authorInitials)
+		}
+
+		editor?.groupHistory(() => {
+			for (const command of commands) {
+				if (!(readOnly && isWriteCommand(command.type)) && editor.canExecute(command.type)) {
+					void editor.execute(command)
+				}
+			}
+
+			return true
+		})
+		focusEditor()
+	})
+	const executeStepRef = useLatestRef((commands: readonly DocxEditorCommand[]): void => {
+		const now = editor?.snapshot()
+
+		// The name is asked for once, before the step: its answer comes later, when no step is open any more.
+		if (
+			!readOnly &&
+			now !== undefined &&
+			commands.some(command => now.enabled[command.type] && commandNeedsAuthor(command, now.review))
+		) {
+			withAuthor(author => {
+				runStepRef.current(commands, author)
+			})
+		} else {
+			runStepRef.current(commands)
+		}
+	})
+	// For the dialogs that run a command for each thing changed and then close: one Apply, one undo step.
+	const [stepChannel] = useState(() => {
+		const held: DocxEditorCommand[] = []
+
+		return {
+			execute: (command: DocxEditorCommand): void => {
+				held.push(command)
+			},
+			onInputDone: (nonce: number): void => {
+				const commands = held.splice(0)
+
+				if (commands.length > 0) {
+					executeStepRef.current(commands)
+				}
+
+				onInputDone(nonce)
+			}
+		}
+	})
+
 	// Another markup mode: the open document is laid out again in place (its edits kept); one still opening
 	// (nothing edited yet) opens again laid out for it.
 	const changeMarkup = (mode: DocxMarkupMode): void => {
@@ -1548,11 +1688,19 @@ export function DocxEditView({
 	// records edits under the author's name, asked first. A document saved back as an OpenDocument text has no
 	// protection to start (protectionAvailable).
 	const editContext = editor?.body.session.context
+	// Changed in place on the context: read as an outside value, so the controls follow.
+	const protectionMode = useSyncExternalStore(
+		editor === undefined ? subscribeNothing : listener => editor.subscribeSession(listener),
+		editContext === undefined
+			? noProtection
+			: () => (editContext.gate.includes("protected") ? "readOnly" : protectionOf(editContext).mode),
+		noProtection
+	)
 	const protectionControls: DocxProtectionControls | undefined =
 		editor === undefined || editContext === undefined || !writable || writeProtection !== undefined || !protectionAvailable(editContext)
 			? undefined
 			: {
-					mode: editContext.gate.includes("protected") ? "readOnly" : protectionOf(editContext).mode,
+					mode: protectionMode,
 					canStart: !readOnly && toolbarSnapshot?.readOnly !== true,
 					read: () => documentProtectionOf(editContext),
 					set: setting => {
@@ -1609,13 +1757,12 @@ export function DocxEditView({
 			}))
 		},
 		step: direction => {
-			const next = stepMatch(active, matches.length, direction)
+			const next = direction > 0 && matchUnseen() ? active : stepMatch(active, matches.length, direction)
 
 			setFind(previous => ({ ...previous, active: next }))
 			reveal(matches, next)
 		},
 		close: () => {
-			revealedRef.current = null
 			setFind(closedFind)
 		},
 		replace: {
@@ -1624,6 +1771,12 @@ export function DocxEditView({
 				const match = matches[active]
 
 				if (editor === undefined || match === undefined) {
+					return
+				}
+
+				if (matchUnseen()) {
+					showResult(active)
+
 					return
 				}
 
@@ -2144,6 +2297,7 @@ export function DocxEditView({
 				press={press?.hit.kind === "commentMarker" ? press : null}
 				onPressDone={onPressDone}
 				{...inputChannel}
+				inputRequest={commentRequest}
 			/>
 		)
 
@@ -2237,7 +2391,12 @@ export function DocxEditView({
 				onRibbonEscape(event, event.currentTarget, focusEditor, "capture")
 			}}
 			onKeyDown={event => {
-				if (!onRibbonEscape(event, event.currentTarget, focusEditor, "bubble")) onPaneKey(event.nativeEvent, event.currentTarget)
+				if (
+					!onRibbonEscape(event, event.currentTarget, focusEditor, "bubble") &&
+					!onCommentEscape(event.nativeEvent, event.currentTarget)
+				) {
+					onPaneKey(event.nativeEvent, event.currentTarget)
+				}
 			}}
 		>
 			<DocxEditToolbar
@@ -2249,9 +2408,11 @@ export function DocxEditView({
 						template={template === undefined ? undefined : { ...template, blocked: dirty }}
 						autosave={{
 							checked: settings.autosave,
+							disabled: !settings.loaded || !online,
 							onChange: next => {
 								saveOfficeAutosave(next).catch((error: unknown) => {
 									log.warn("office", "autosave setting not saved", { error })
+									toast.error(tSettings("settingsDocumentsSaveFailed"))
 								})
 							}
 						}}
@@ -2636,6 +2797,7 @@ export function DocxEditView({
 										{...objectProps}
 										withAuthor={withAuthor}
 										press={press?.hit.kind === "commentMarker" ? press : null}
+										inputRequest={commentRequest}
 									/>
 								</>
 							)}
@@ -2643,6 +2805,7 @@ export function DocxEditView({
 								handleRef={handleRef}
 								container={wrapper}
 								shown={touch && hasSelection && !reflow}
+								inBody={editor === undefined || activeStory === editor.body.session.story.story.index}
 								selectionKey={
 									selection === undefined || !touch
 										? ""
@@ -2906,9 +3069,9 @@ export function DocxEditView({
 			)}
 			<DocxParagraphDialog
 				values={toolbarSnapshot?.values}
-				execute={execute}
 				tabs={!readOnly && toolbarSnapshot?.enabled["paragraph.tabs"] === true}
 				{...inputChannel}
+				{...stepChannel}
 			/>
 			<DocxTabsDialog
 				values={toolbarSnapshot?.values}
@@ -2917,8 +3080,8 @@ export function DocxEditView({
 			/>
 			<DocxTablePropertiesDialog
 				table={toolbarSnapshot?.context.table ?? null}
-				execute={execute}
 				{...inputChannel}
+				{...stepChannel}
 			/>
 			<DocxLanguageDialog
 				values={toolbarSnapshot?.values}

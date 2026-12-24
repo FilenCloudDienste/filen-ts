@@ -38,8 +38,8 @@ export interface DocxFileMenuProps {
 	// Download as ▸ another format from the editor's document as it holds it (unsaved edits included); undefined:
 	// from the saved file.
 	liveFile?: LiveFile | undefined
-	// Offers the autosave setting (the editor's).
-	autosave?: { checked: boolean; onChange: (autosave: boolean) => void } | undefined
+	// Offers the autosave setting (the editor's); disabled where a change could not be stored.
+	autosave?: { checked: boolean; disabled: boolean; onChange: (autosave: boolean) => void } | undefined
 	// Offers New document from template or Save as template; undefined where no copy can be saved beside the file.
 	template?: DocxTemplateMenu | undefined
 }
@@ -112,6 +112,7 @@ export function DocxFileMenu({ onDownloadPdf, pdfProtected = false, liveFile, au
 						<DropdownMenuCheckboxItem
 							closeOnClick
 							checked={autosave.checked}
+							disabled={autosave.disabled}
 							onCheckedChange={autosave.onChange}
 						>
 							{t("previewDocxAutosave")}
