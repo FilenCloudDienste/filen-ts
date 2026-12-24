@@ -21,6 +21,10 @@ import { HyperFormula } from "hyperformula"
 // The topological sort of a whole calculation (the build, a recalculation of the workbook) is HyperFormula's own walk
 // and order with typed arrays instead of its sparse arrays and an array allocated per vertex visited, which took about
 // half of a build. A small partial run keeps HyperFormula's, whose memory is the part of the graph it visits.
+//
+// A removed vertex takes the ranges and empty cells only it read with it. HyperFormula looks for them in time quadratic
+// in the cells of a range (it drains a Set from its front) and filters every reader of each one to know whether any is
+// left. Here they are one list walked once, and the first reader answers.
 
 // The edges past which an array of them is grown in place (its growth then wastes a third of it at most).
 const MAX_COPIED = 8
@@ -34,6 +38,15 @@ const ENGINE_VERSION = "3.5.0"
 export interface Vertex {
 	idInGraph?: number
 }
+
+interface Address {
+	readonly sheet: number
+	readonly row: number
+	readonly col: number
+}
+
+// What a vertex reads: the vertex, and its cell (or the range it holds).
+type Dependency = readonly [Address | object, Vertex]
 
 interface GraphPrototype {
 	nodesSparseArray: (Vertex | undefined)[]
@@ -50,7 +63,21 @@ interface GraphPrototype {
 		onCycle: (vertex: Vertex) => void
 	): { sorted: Vertex[]; cycled: Vertex[] }
 	missingNodeError(node: Vertex | number): Error
+	hasNode(node: Vertex): boolean
+	adjacentNodesCount(node: Vertex): number
+	// What the node read, as an array of its own.
+	removeNode(node: Vertex): Dependency[]
 }
+
+interface DependencyGraphPrototype {
+	readonly graph: GraphPrototype
+	readonly rangeMapping: { removeVertexIfExists(vertex: RangeVertex): void }
+	readonly addressMapping: { removeCell(address: Address): void }
+	removeVertexAndCleanupDependencies(vertex: Vertex): void
+	cleanupPlaceholderSheets(sheets: ReadonlySet<number>): void
+}
+
+type VertexClass<T extends Vertex> = abstract new (...args: never[]) => T
 
 // What a range vertex's function results are read and counted through (a Map, or OneFunction).
 interface FunctionCache {
@@ -68,6 +95,7 @@ interface ValueVertex extends Vertex {
 const SAME_VALUE = Symbol("same as parsed")
 
 interface RangeVertex extends Vertex {
+	readonly sheet: number
 	functionCache: FunctionCache
 	criterionFunctionCache: Map<string, Map<string, unknown>>
 	dependentCacheRanges: Set<RangeVertex>
@@ -140,6 +168,14 @@ function cut(graph: GraphPrototype, from: number, to: number): boolean {
 	} else (edges as number[]).splice(index, 1)
 
 	return true
+}
+
+// Whether any vertex reads this one of the graph. Its first edge is almost always to one still there; where it is not,
+// the count drops the edges to removed vertices.
+function isRead(graph: GraphPrototype, node: Vertex): boolean {
+	const first = graph.edgesSparseArray[node.idInGraph as number]?.[0]
+
+	return (first !== undefined && graph.nodesSparseArray[first] !== undefined) || graph.adjacentNodesCount(node) > 0
 }
 
 // Visit states (HyperFormula's TopSort NodeVisitStatus, plus 0 for none).
@@ -282,7 +318,7 @@ export function typedTopSort(
 
 let installed = false
 
-// Installs the above once. HyperFormula's graph, value and range vertex classes are found from a throwaway engine.
+// Installs the above once. HyperFormula's graph, value, range and empty vertex classes are found from a throwaway engine.
 export function installCompactGraph(licenseKey: string): void {
 	if (installed) return
 	if (HyperFormula.version !== ENGINE_VERSION)
@@ -306,7 +342,15 @@ export function installCompactGraph(licenseKey: string): void {
 		if (value === undefined || !("rawValue" in value) || Object.hasOwn(Object.getPrototypeOf(value) as object, "rawValue"))
 			throw new Error("spreadsheet: the engine's value vertex was not found")
 
+		const empty = probe.dependencyGraph.addressMapping.getCell({ sheet: 0, row: 1, col: 0 })
+
+		if (empty === undefined || empty.constructor === value.constructor)
+			throw new Error("spreadsheet: the engine's empty vertex was not found")
+
 		const range = Object.getPrototypeOf(sample) as RangeVertex
+		const RangeVertexClass = range.constructor as VertexClass<RangeVertex>
+		const EmptyVertexClass = empty.constructor as VertexClass<Vertex>
+		const dependencyGraph = Object.getPrototypeOf(probe.dependencyGraph) as DependencyGraphPrototype
 
 		// Set in the constructor and setValues after parsedValue; read through getValues.
 		Object.defineProperty(Object.getPrototypeOf(value), "rawValue", {
@@ -373,6 +417,33 @@ export function installCompactGraph(licenseKey: string): void {
 			return nodes.length * TYPED_SORT_SHARE >= this.nodesSparseArray.length
 				? typedTopSort(this, nodes, operate, onCycle)
 				: topSort.call(this, nodes, operate, onCycle)
+		}
+
+		dependencyGraph.removeVertexAndCleanupDependencies = function (vertex) {
+			const graph = this.graph
+			const read = graph.removeNode(vertex)
+			const sheets = new Set<number>()
+
+			// Grows as it is walked: what a removed range read comes after it.
+			for (const [address, node] of read) {
+				if (!graph.hasNode(node) || isRead(graph, node)) continue
+
+				if (node instanceof RangeVertexClass) {
+					for (const dependency of graph.removeNode(node)) read.push(dependency)
+
+					this.rangeMapping.removeVertexIfExists(node)
+					sheets.add(node.sheet)
+				} else if (node instanceof EmptyVertexClass) {
+					graph.removeNode(node)
+
+					if ("row" in address) {
+						this.addressMapping.removeCell(address)
+						sheets.add(address.sheet)
+					}
+				}
+			}
+
+			this.cleanupPlaceholderSheets(sheets)
 		}
 
 		range.setFunctionValue = function (name, value) {

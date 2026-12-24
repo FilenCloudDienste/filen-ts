@@ -1,12 +1,15 @@
 import { createRequire } from "node:module"
 import { dirname, join } from "node:path"
-import { describe, expect, it } from "vitest"
+import { HyperFormula } from "hyperformula"
+import { describe, expect, it, vi } from "vitest"
 import { typedTopSort, type Vertex } from "../core/sheet/formula/compactGraph"
 import { FormulaEngine, type EngineSheet } from "../core/sheet/formula/index"
 import { rng, type Rand } from "./mulberry32"
+import { budget, cpuMs } from "./timing"
 
 // The engine's graph kept small (compactGraph.ts): exact or shared edge arrays, range caches shared while empty or
-// holding one result, a number value held once, and the whole-graph topological sort over typed arrays.
+// holding one result, a number value held once, the whole-graph topological sort over typed arrays, and the cleanup of
+// what a removed vertex read.
 
 interface RangeVertex {
 	readonly range: { readonly start: { readonly row: number; readonly col: number } }
@@ -146,6 +149,97 @@ function sortRun(
 	)
 
 	return { sorted: result.sorted.map(vertex => vertex.idInGraph), cycled: result.cycled.map(vertex => vertex.idInGraph), calls }
+}
+
+interface EngineGraph {
+	readonly graph: {
+		readonly nodesSparseArray: readonly (Vertex | undefined)[]
+		readonly edgesSparseArray: readonly (readonly (number | undefined)[] | undefined)[]
+	}
+	readonly rangeMapping: { readonly rangeMapping: ReadonlyMap<number, ReadonlyMap<string, Vertex>> }
+	readonly addressMapping: { sheetEntries(sheet: number): Iterable<readonly [unknown, Vertex]> }
+	readonly sheetMapping: { iterateSheetNames(options: { includePlaceholders: boolean }): Iterable<string> }
+}
+
+const RAW_OPTIONS = { licenseKey: "gpl-v3" }
+const CLEANUP = "removeVertexAndCleanupDependencies"
+
+function graphPrototype(): object {
+	const probe = HyperFormula.buildEmpty(RAW_OPTIONS)
+
+	try {
+		return Object.getPrototypeOf(probe.dependencyGraph) as object
+	} finally {
+		probe.destroy()
+	}
+}
+
+// HyperFormula's own cleanup, which the replaced one copies: taken before the first FormulaEngine replaces it.
+const cleanupPrototype = graphPrototype()
+const engineCleanup: unknown = Reflect.get(cleanupPrototype, CLEANUP)
+
+// The graph of a plain engine: its vertices, live edges, ranges, cells and sheets (referenced ones not there included).
+function graphState(engine: HyperFormula): unknown {
+	const { graph, rangeMapping, addressMapping, sheetMapping } = engine.dependencyGraph as unknown as EngineGraph
+	const vertices: unknown[] = []
+
+	graph.nodesSparseArray.forEach((vertex, id) => {
+		if (vertex === undefined) return
+
+		const edges = (graph.edgesSparseArray[id] ?? []).filter(to => to !== undefined && graph.nodesSparseArray[to] !== undefined)
+
+		vertices.push([id, vertex.constructor.name, edges])
+	})
+
+	return {
+		vertices,
+		ranges: [...rangeMapping.rangeMapping].map(([sheet, held]) => [sheet, [...held].map(([key, vertex]) => [key, vertex.idInGraph])]),
+		cells: engine
+			.getSheetNames()
+			.map(name => [...addressMapping.sheetEntries(engine.getSheetId(name) ?? -1)].map(([at, vertex]) => [at, vertex.idInGraph])),
+		sheets: [...sheetMapping.iterateSheetNames({ includePlaceholders: true })]
+	}
+}
+
+// A plain engine's graph after each of the edits drawn from `random`.
+function editRun(random: Rand): unknown[] {
+	const engine = HyperFormula.buildFromSheets({ S: [[1, 2, 3], [4]], T: [[5]] }, RAW_OPTIONS)
+	const pick = (count: number): number => Math.floor(random() * count)
+	const cell = (): string => `${"ABCD".charAt(pick(4))}${String(1 + pick(6))}`
+	const sheet = (): string => ["", "", "", "T!", "Gone!", "Later!"][pick(6)] ?? ""
+	const states: unknown[] = []
+
+	const content = (): string | number | null => {
+		const kind = random()
+
+		if (kind < 0.3) return null
+		if (kind < 0.4) return pick(100)
+		if (kind < 0.55) return `=${sheet()}${cell()}+1`
+		if (kind < 0.6) return "=Total+1"
+		// Ranges from one corner: a longer one builds on a shorter.
+		if (kind < 0.85) return `=SUM(${sheet()}A1:B${String(1 + pick(6))})`
+
+		return `=COUNT(${sheet()}C2:D${String(2 + pick(5))})+SUM(${sheet()}A1:B${String(1 + pick(6))})`
+	}
+
+	try {
+		engine.addNamedExpression("Total", "=SUM(S!$A$1:$B$4)")
+
+		for (let step = 0; step < 40; step++) {
+			const kind = random()
+
+			if (kind < 0.88) engine.setCellContents({ sheet: pick(2), row: pick(8), col: 4 + pick(3) }, content())
+			else if (kind < 0.92) engine.removeRows(0, [pick(6), 1])
+			else if (kind < 0.96) engine.addRows(0, [pick(6), 1])
+			else if (!engine.doesSheetExist("Later")) engine.addSheet("Later")
+
+			states.push(graphState(engine))
+		}
+	} finally {
+		engine.destroy()
+	}
+
+	return states
 }
 
 function withEngine(rows: EngineSheet["rows"], check: (engine: FormulaEngine) => void): void {
@@ -374,5 +468,92 @@ describe("compact graph", () => {
 
 			expect(actual).toEqual(expected)
 		}
+	})
+
+	it("cleans up what a removed formula read exactly as the engine does, over random edits", () => {
+		withEngine([[1]], () => undefined)
+
+		const replaced: unknown = Reflect.get(cleanupPrototype, CLEANUP)
+
+		expect(replaced).not.toBe(engineCleanup)
+
+		for (let seed = 0; seed < 60; seed++) {
+			const actual = editRun(rng(seed))
+			let expected: unknown[]
+
+			Reflect.set(cleanupPrototype, CLEANUP, engineCleanup)
+
+			try {
+				expected = editRun(rng(seed))
+			} finally {
+				Reflect.set(cleanupPrototype, CLEANUP, replaced)
+			}
+
+			expect(actual).toEqual(expected)
+		}
+	})
+
+	it("retypes and clears the only formula reading a large range in time linear in its cells", () => {
+		const rows: EngineSheet["rows"] = Array.from({ length: 20_000 }, (_, row) => Array.from({ length: 8 }, (_, col) => row * 8 + col))
+
+		withEngine(rows, engine => {
+			engine.set(0, [{ row: 0, col: 9, content: "=VLOOKUP(80,A1:H20000,3,0)" }])
+
+			expect(engine.result(0, 0, 9).value).toBe(82)
+			expect(ranges(engine)).toHaveLength(1)
+
+			const started = cpuMs()
+
+			engine.set(0, [{ row: 0, col: 9, content: "=VLOOKUP(80,A1:H20000,4,0)" }])
+
+			expect(engine.result(0, 0, 9).value).toBe(83)
+			expect(ranges(engine)).toHaveLength(1)
+
+			engine.set(0, [{ row: 0, col: 9, content: null }])
+
+			expect(cpuMs() - started).toBeLessThan(budget(800))
+			expect(ranges(engine)).toHaveLength(0)
+		})
+	})
+
+	it("removes formulas sharing one range without walking all its readers for each", () => {
+		const count = 1000
+		const rows: EngineSheet["rows"] = Array.from({ length: count }, (_, row) => [
+			row + 1,
+			`=A${String(row + 1)}/SUM(A$1:A$${String(count)})`
+		])
+
+		withEngine(rows, engine => {
+			const graph = internals(engine).graph
+			const prototype = Object.getPrototypeOf(graph) as { fixEdgesArrayForNode(id: number): readonly number[] }
+			const walk = prototype.fixEdgesArrayForNode
+			let walked = 0
+			const spy = vi.spyOn(prototype, "fixEdgesArrayForNode").mockImplementation(id => {
+				walked += graph.edgesSparseArray[id]?.length ?? 0
+
+				return walk.call(graph, id)
+			})
+
+			try {
+				engine.set(
+					0,
+					Array.from({ length: count - 1 }, (_, row) => ({ row, col: 1, content: null }))
+				)
+			} finally {
+				spy.mockRestore()
+			}
+
+			expect(walked).toBeLessThan(count * 4)
+			expect(ranges(engine)).toHaveLength(1)
+
+			// The last reader still follows the range, which goes with it.
+			engine.set(0, [{ row: 0, col: 0, content: 2 }])
+
+			expect(engine.result(0, count - 1, 1).value).toBe(count / ((count * (count + 1)) / 2 + 1))
+
+			engine.set(0, [{ row: count - 1, col: 1, content: null }])
+
+			expect(ranges(engine)).toHaveLength(0)
+		})
 	})
 })
