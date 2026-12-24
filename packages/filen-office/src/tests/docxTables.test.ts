@@ -226,6 +226,23 @@ describe("table commands", () => {
 		expect((await partXml(bytes)).match(/<w:tcW w:w="1500" w:type="dxa"\/>/g)?.length).toBe(12)
 	})
 
+	it("inserts columns on the side named as the table shows, its columns mirrored in a right-to-left table", async () => {
+		const rows = [tr(["a1", "b1", "c1"].map(text => tc(text, W(2000))))]
+		const direct = docx(tbl([2000, 2000, 2000], rows, "<w:bidiVisual/>"))
+		const styled = docx(
+			tbl([2000, 2000, 2000], rows, '<w:tblStyle w:val="Rtl"/>'),
+			'<w:style w:type="table" w:styleId="Rtl"><w:name w:val="Rtl"/><w:tblPr><w:bidiVisual/></w:tblPr></w:style>'
+		)
+
+		for (const bytes of [direct, styled]) {
+			const left = await edited(bytes, session => select(session, "b1"), [{ type: "table.column.insertLeft" }])
+			const right = await edited(bytes, session => select(session, "b1"), [{ type: "table.column.insertRight" }])
+
+			expect(shape((await reopen(left.bytes)).table)).toEqual(["a1:1 b1:1 :1 c1:1"])
+			expect(shape((await reopen(right.bytes)).table)).toEqual(["a1:1 :1 b1:1 c1:1"])
+		}
+	})
+
 	it("inserts one column per selected cell, as wide as the cell, however many grid columns it spans", async () => {
 		// a1 spans the first two grid columns.
 		const wide = tbl(

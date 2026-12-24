@@ -518,6 +518,24 @@ describe("table edits", () => {
 		).not.toContain("a:tableStyleId")
 	})
 
+	it("inserts columns on the side named as the table shows, its columns mirrored in a right-to-left table", () => {
+		const target = { slide: 256 as never, id: 3 }
+		const shape = {
+			grid: [100, 100, 100, 100],
+			heights: [100],
+			areas: [0, 1, 2, 3].map(c => ({ r: 0, c, rows: 1, cols: 1 }))
+		}
+		const at = (command: "insertLeft" | "insertRight" | "deleteColumns", rtl?: boolean) =>
+			tableCommandOps(target, shape, { row: 0, col: 1, rows: 1, cols: 2 }, command, rtl)
+		const op = { family: "table", target, count: 2 }
+
+		expect(at("insertLeft")).toEqual([{ ...op, kind: "insertColumns", at: 1 }])
+		expect(at("insertRight")).toEqual([{ ...op, kind: "insertColumns", at: 3 }])
+		expect(at("insertLeft", true)).toEqual([{ ...op, kind: "insertColumns", at: 3 }])
+		expect(at("insertRight", true)).toEqual([{ ...op, kind: "insertColumns", at: 1 }])
+		expect(at("deleteColumns", true)).toEqual([{ ...op, kind: "deleteColumns", at: 1 }])
+	})
+
 	it("distributes the selected rows evenly, the sizes summing to their total, and the whole table for one cell", () => {
 		const target = { slide: 256 as never, id: 3 }
 		const heights = [100, 200, 401, 50]

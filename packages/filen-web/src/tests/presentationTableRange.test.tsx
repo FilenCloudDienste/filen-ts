@@ -5,7 +5,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import i18n from "i18next"
 import { slideRef, type DeckOp, type Xfrm } from "@filen/office/core/presentation"
 import type { CommandResult, OpenInfo, SlideLayer, SlideRender } from "@filen/office/dom/presentation"
-import { createShapeSelection, createTextEditing, type TextEditController } from "@filen/office/react/presentation"
+import { createShapeSelection, createTextEditing, type ShapeSelection, type TextEditController } from "@filen/office/react/presentation"
 import { Schema } from "prosemirror-model"
 import { EditorState, TextSelection } from "prosemirror-state"
 import { PresentationTableRange, rangeStoreOf, tableCellAt, tableGroups } from "@/features/presentation/components/ribbon/table"
@@ -59,6 +59,17 @@ function renderOf(areas: readonly number[], rtl = false, at = { x: 0, y: 0 }): S
 	} as unknown as SlideRender
 }
 
+// A plain shape's layer.
+function shapeLayer(id: number, xfrm: Xfrm): SlideLayer {
+	return {
+		shape: { slide: ref, id },
+		role: "shape",
+		drawing: {},
+		matrix: [1, 0, 0, 1, xfrm.x / EMU, xfrm.y / EMU],
+		box: { id, xfrm }
+	} as unknown as SlideLayer
+}
+
 const PLAIN = [0, 0, 1, 1, 0, 1, 1, 1, 0, 2, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 2, 1, 1]
 
 const schema = new Schema({ nodes: { doc: { content: "paragraph+" }, paragraph: { content: "text*" }, text: {} } })
@@ -77,7 +88,13 @@ function openCell(caret: number, { rtl = false, col = 0 }: { rtl?: boolean; col?
 	} as unknown as TextEditController
 }
 
-function mount(areas: readonly number[], open?: TextEditController, rtl = false, at?: { x: number; y: number }) {
+function mount(
+	areas: readonly number[],
+	open?: TextEditController,
+	rtl = false,
+	at?: { x: number; y: number },
+	shown: (render: SlideRender) => SlideRender = render => render
+) {
 	const selection = createShapeSelection()
 	const text = createTextEditing()
 	const ops: DeckOp[] = []
@@ -89,7 +106,7 @@ function mount(areas: readonly number[], open?: TextEditController, rtl = false,
 
 	const editor: PresentationRibbonEditor = {
 		info: INFO,
-		render: renderOf(areas, rtl, at),
+		render: shown(renderOf(areas, rtl, at)),
 		selection,
 		text,
 		session: {} as never,
@@ -101,6 +118,7 @@ function mount(areas: readonly number[], open?: TextEditController, rtl = false,
 	}
 	const groups = tableGroups({ editor, editable: true, t: i18n.getFixedT("en", "preview") } as never)
 	const merge = groups.find(group => group.id === "merge")?.content
+	const lines = groups.find(group => group.id === "rowsColumns")?.content
 	const view = render(
 		<>
 			<div data-testid="slide">
@@ -110,6 +128,7 @@ function mount(areas: readonly number[], open?: TextEditController, rtl = false,
 				/>
 			</div>
 			{merge}
+			{lines}
 		</>
 	)
 
@@ -169,6 +188,95 @@ describe("presentation table cell ranges", () => {
 			expect(left).toBe(true)
 			expect(store.get()).toBeUndefined()
 		}
+	})
+
+	// A press's point, and whether the range layer left it to the layers below with no cells selected.
+	const passes = (slide: HTMLElement, selection: ShapeSelection, x: number, y: number, pointerType = "mouse"): boolean => {
+		const left = fireEvent.pointerDown(slide, { clientX: x, clientY: y, shiftKey: true, pointerId: 1, button: 0, pointerType })
+
+		fireEvent.pointerUp(slide, { clientX: x, clientY: y, pointerId: 1 })
+
+		const none = rangeStoreOf(selection).get() === undefined
+
+		act(() => {
+			rangeStoreOf(selection).set(undefined)
+		})
+
+		return left && none
+	}
+
+	it("leaves Shift+press on a handle of the table to the resize", () => {
+		const { slide, selection } = mount(PLAIN)
+
+		// Inside the table: its bottom right corner, its right side's handle, its top left corner.
+		expect(passes(slide, selection, 297, 197)).toBe(true)
+		expect(passes(slide, selection, 296, 100)).toBe(true)
+		expect(passes(slide, selection, 0, 0)).toBe(true)
+		// Past the handle's reach, a finger's being twice as far.
+		expect(passes(slide, selection, 288, 188)).toBe(false)
+		expect(passes(slide, selection, 291, 191)).toBe(false)
+		expect(passes(slide, selection, 291, 191, "touch")).toBe(true)
+	})
+
+	it("leaves Shift+press on a shape over the table to the selection, and takes one on a shape behind it", () => {
+		const box: Xfrm = { ...FRAME, x: 120 * EMU, y: 20 * EMU, cx: 60 * EMU, cy: 60 * EMU }
+		const over = mount(PLAIN, undefined, false, undefined, render => ({ ...render, layers: [...render.layers, shapeLayer(9, box)] }))
+
+		expect(passes(over.slide, over.selection, 150, 50)).toBe(true)
+		expect(passes(over.slide, over.selection, 50, 50)).toBe(false)
+		over.view.unmount()
+
+		// The table's rows grew past its frame, over a shape behind it: the frame's own box ends above the press.
+		const page: Xfrm = { ...FRAME, cx: 960 * EMU, cy: 540 * EMU }
+		const behind = mount(PLAIN, undefined, false, undefined, render => ({
+			...render,
+			layers: [shapeLayer(9, page), ...render.layers.map(layer => ({ ...layer, box: { id: 4, xfrm: { ...FRAME, cy: 80 * EMU } } }))]
+		}))
+
+		expect(passes(behind.slide, behind.selection, 50, 150)).toBe(false)
+	})
+
+	it("selects cells of a table in a group, where the press is on the table", () => {
+		const { slide, selection } = mount(PLAIN, undefined, false, undefined, render => ({
+			...render,
+			layers: render.layers.map(
+				layer =>
+					({
+						...layer,
+						box: {
+							id: 3,
+							xfrm: FRAME,
+							members: [
+								{ id: 4, role: "table", xfrm: FRAME, own: FRAME },
+								{ id: 5, role: "shape", xfrm: { ...FRAME, x: 220 * EMU, cx: 60 * EMU, cy: 60 * EMU }, own: FRAME }
+							]
+						}
+					}) as unknown as SlideLayer
+			)
+		}))
+
+		expect(passes(slide, selection, 50, 50)).toBe(false)
+		expect(passes(slide, selection, 250, 30)).toBe(true)
+	})
+
+	it("keeps a running range drag over a handle and a shape on the table", () => {
+		const box: Xfrm = { ...FRAME, x: 120 * EMU, y: 20 * EMU, cx: 60 * EMU, cy: 60 * EMU }
+		const { slide, selection } = mount(PLAIN, undefined, false, undefined, render => ({
+			...render,
+			layers: [...render.layers, shapeLayer(9, box)]
+		}))
+		const store = rangeStoreOf(selection)
+
+		act(() => {
+			fireEvent.pointerDown(slide, { clientX: 50, clientY: 50, shiftKey: true, pointerId: 1, button: 0 })
+			fireEvent.pointerMove(slide, { clientX: 150, clientY: 50, pointerId: 1 })
+		})
+		expect(store.get()?.range).toEqual({ row: 0, col: 0, rows: 1, cols: 2 })
+
+		act(() => {
+			fireEvent.pointerMove(slide, { clientX: 298, clientY: 198, pointerId: 1 })
+		})
+		expect(store.get()?.range).toEqual({ row: 0, col: 0, rows: 2, cols: 3 })
 	})
 
 	it("follows a range drag past the table's edges along the cells there", () => {
@@ -336,6 +444,26 @@ describe("presentation table cell ranges", () => {
 
 		expect(ops).toEqual([
 			{ family: "table", kind: "merge", target: { slide: ref, id: 4 }, range: { row: 0, col: 0, rows: 1, cols: 2 } }
+		])
+	})
+
+	it.each([
+		[false, 1, 2],
+		[true, 2, 1]
+	])("inserts a column on the side the command names (right to left: %s)", async (rtl, left, right) => {
+		const { ops } = mount(PLAIN, openCell(5, { col: 1 }), rtl)
+
+		await act(async () => {
+			fireEvent.click(button("Insert left"))
+			fireEvent.click(button("Insert right"))
+			await Promise.resolve()
+		})
+
+		const insert = { family: "table", kind: "insertColumns", target: { slide: ref, id: 4 }, count: 1 }
+
+		expect(ops).toEqual([
+			{ ...insert, at: left },
+			{ ...insert, at: right }
 		])
 	})
 

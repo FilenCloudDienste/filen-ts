@@ -49,7 +49,15 @@ import {
 } from "@filen/office/core/presentation"
 import type { SheetBorderEdges } from "@filen/office/core/sheet"
 import type { SlideLayer, SlideRender } from "@filen/office/dom/presentation"
-import { createTextEditing, selectedShapes, useShapeSelection, useTextEditing, type ShapeSelection } from "@filen/office/react/presentation"
+import {
+	createTextEditing,
+	pressTarget,
+	selectedShapes,
+	useShapeSelection,
+	useTextEditing,
+	type ShapeSelection,
+	type SlideShape
+} from "@filen/office/react/presentation"
 import { FormDialog } from "@/components/dialogs/formDialog"
 import {
 	DropdownMenu,
@@ -88,6 +96,7 @@ const MENU = 44
 // The table frame selected alone on the slide in view, its base layer and its structure.
 interface SelectedTable {
 	readonly target: ShapeRef
+	readonly frame: SlideShape
 	readonly layer: SlideLayer & { readonly table: NonNullable<SlideLayer["table"]> }
 	readonly shape: TableShape
 }
@@ -110,7 +119,7 @@ function useSelectedTable(editor: PresentationRibbonEditor): SelectedTable | und
 
 	if (only === undefined || layer === undefined || render === undefined) return undefined
 
-	return { target: { slide: render.ref, id: only.id }, layer, shape: tableShapeOfLayer(layer.table) }
+	return { target: { slide: render.ref, id: only.id }, frame: only, layer, shape: tableShapeOfLayer(layer.table) }
 }
 
 // A store no body opens in (an editor without text editing).
@@ -301,10 +310,10 @@ function pointInTable(
 
 // The cell range layer over the slide in view (SlideView's overlay slot, beside the selection layer): with a table
 // selected alone, Shift+press on a cell selects the cells from the caret's cell (or the range's first cell) to it,
-// and dragging on extends it; a plain press clears the range and does what it always does (select, move, enter a
-// cell). From the keyboard, Shift+arrow with the caret at the edge of an open cell's text selects from that cell on,
-// and Shift+arrows move the range's far end; a plain arrow clears the range and moves the caret, Escape clears it.
-// It draws the range and announces its size.
+// and dragging on extends it; a plain press, or one on a handle of the table or a shape over it, clears the range and
+// does what it always does (select, move, resize, enter a cell). From the keyboard, Shift+arrow with the caret at the
+// edge of an open cell's text selects from that cell on, and Shift+arrows move the range's far end; a plain arrow
+// clears the range and moves the caret, Escape clears it. It draws the range and announces its size.
 export function PresentationTableRange({ editor, scale }: { editor: PresentationRibbonEditor; scale: number }) {
 	const { t } = useTranslation("preview")
 	const table = useSelectedTable(editor)
@@ -312,11 +321,13 @@ export function PresentationTableRange({ editor, scale }: { editor: Presentation
 	const store = rangeStoreOf(editor.selection)
 	const ranged = useSyncExternalStore(store.subscribe, store.get)
 	const rootRef = useRef<HTMLDivElement | null>(null)
-	// What the listeners read: the latest table, open cell's editor and scale.
-	const latest = useRef({ table, controller, scale })
+	const { render } = editor
+	const editable = editor.info.editable
+	// What the listeners read: the latest table, open cell's editor, slide and scale.
+	const latest = useRef({ table, controller, render, editable, scale })
 
 	useEffect(() => {
-		latest.current = { table, controller, scale }
+		latest.current = { table, controller, render, editable, scale }
 
 		// A range belongs to the table it was made in: another selection drops it (a render in flight after a command,
 		// with the table still the one selected, keeps it).
@@ -335,20 +346,50 @@ export function PresentationTableRange({ editor, scale }: { editor: Presentation
 
 		let dragging: number | undefined
 
-		// `nearest`: past the table's edge, the cell there.
-		const cellUnder = (event: PointerEvent, nearest = false): CellRange | undefined => {
-			const { table: selected, scale: k } = latest.current
+		// The pointer on the slide (slide px).
+		const slidePoint = (event: PointerEvent): { x: number; y: number } | undefined => {
+			const k = latest.current.scale
 			const rect = rootRef.current?.getBoundingClientRect()
 
-			if (selected === undefined || rect === undefined || k <= 0) return undefined
+			return rect === undefined || k <= 0 ? undefined : { x: (event.clientX - rect.left) / k, y: (event.clientY - rect.top) / k }
+		}
 
-			const point = layerPoint(selected.layer, { x: (event.clientX - rect.left) / k, y: (event.clientY - rect.top) / k })
+		// `nearest`: past the table's edge, the cell there.
+		const cellUnder = (event: PointerEvent, nearest = false): CellRange | undefined => {
+			const selected = latest.current.table
+			const at = slidePoint(event)
+
+			if (selected === undefined || at === undefined) return undefined
+
+			const point = layerPoint(selected.layer, at)
 
 			if (point === undefined) return undefined
 
 			const { x, y } = nearest ? pointInTable(selected.layer.table, point) : point
 
 			return cellAt(selected.layer.table, selected.shape.areas, x, y)
+		}
+
+		// Whether a press is the selection layer's: on a handle of the table, or on a shape over it.
+		const covered = (event: PointerEvent, selected: SelectedTable): boolean => {
+			const { render: shown, editable: resizes, scale: k } = latest.current
+			const at = slidePoint(event)
+
+			if (shown === undefined || at === undefined) return false
+
+			const pressed = pressTarget(
+				shown,
+				[selected.target.id],
+				{ placed: [selected.frame], scale: k, editable: resizes, touch: event.pointerType === "touch" },
+				{ x: at.x * EMU_PER_PX, y: at.y * EMU_PER_PX }
+			)
+
+			if (pressed?.kind !== "shape") return pressed !== undefined
+
+			const { shape } = pressed.target
+
+			// Where the table's rows grew past its frame, the press can hit a shape behind the table: the cell is over it.
+			return shape.id !== selected.target.id && (shape.layers.at(-1) ?? Infinity) > shown.layers.indexOf(selected.layer)
 		}
 
 		const extend = (cell: CellRange, anchor: CellRange): void => {
@@ -365,7 +406,7 @@ export function PresentationTableRange({ editor, scale }: { editor: Presentation
 
 			const cell = cellUnder(event)
 
-			if (!event.shiftKey || cell === undefined) {
+			if (!event.shiftKey || cell === undefined || covered(event, selected)) {
 				store.set(undefined)
 
 				return
@@ -568,7 +609,8 @@ function RowsColumnsControls({ editor }: { editor: PresentationRibbonEditor }) {
 	const cells = useCells(editor, table)
 	const focus = useCommandMenuFocus()
 	const command = (which: TableCommand): void => {
-		if (table !== undefined && cells !== undefined) run(editor, tableCommandOps(table.target, table.shape, cells, which))
+		if (table !== undefined && cells !== undefined)
+			run(editor, tableCommandOps(table.target, table.shape, cells, which, table.layer.table.flags.rtl === true))
 	}
 
 	return (
@@ -604,7 +646,7 @@ function RowsColumnsControls({ editor }: { editor: PresentationRibbonEditor }) {
 						<DropdownMenuItem
 							key={which}
 							onClick={() => {
-								focus.ran()
+								focus.kept()
 								command(which)
 							}}
 						>
@@ -723,7 +765,7 @@ function StylesMenu({ editor }: { editor: PresentationRibbonEditor }) {
 						<DropdownMenuItem
 							key={style.id}
 							onClick={() => {
-								focus.ran()
+								focus.kept()
 
 								if (table !== undefined) void editor.command(tableStyleOp(table.target, { styleId: style.id }))
 							}}
@@ -743,7 +785,7 @@ function StylesMenu({ editor }: { editor: PresentationRibbonEditor }) {
 				})}
 				<DropdownMenuItem
 					onClick={() => {
-						focus.ran()
+						focus.kept()
 
 						if (table !== undefined) void editor.command(tableStyleOp(table.target, { styleId: null }))
 					}}
@@ -789,7 +831,7 @@ function OptionsMenu({ editor }: { editor: PresentationRibbonEditor }) {
 						key={option.flag}
 						checked={flags?.[option.flag] === true}
 						onCheckedChange={checked => {
-							focus.ran()
+							focus.kept()
 
 							if (table !== undefined) void editor.command(tableStyleOp(table.target, { flag: option.flag, on: checked }))
 						}}
@@ -934,7 +976,7 @@ function BordersControls({ editor }: { editor: PresentationRibbonEditor }) {
 							{index === 4 || index === 10 ? <DropdownMenuSeparator /> : null}
 							<DropdownMenuItem
 								onClick={() => {
-									borders.ran()
+									borders.kept()
 
 									if (table === undefined || cells === undefined) return
 
@@ -974,7 +1016,7 @@ function BordersControls({ editor }: { editor: PresentationRibbonEditor }) {
 					<DropdownMenuRadioGroup
 						value={String(pen.points)}
 						onValueChange={(value: string) => {
-							weights.ran()
+							weights.kept()
 							store.set({ ...pen, points: Number(value) })
 						}}
 					>
@@ -1071,7 +1113,7 @@ type MarginSide = "marL" | "marR" | "marT" | "marB"
 const MAX_MARGIN = 3_600_000
 
 // A typed margin as EMU; undefined when it is no length within [0, MAX_MARGIN], null when left empty (the side
-// kept as it is).
+// kept as it is). The maximum as the dialog shows it (rounded, in inches up) is taken as the maximum.
 function typedMargin(text: string, unit: DocxLengthUnit): number | null | undefined {
 	if (text.trim() === "") return null
 
@@ -1081,7 +1123,9 @@ function typedMargin(text: string, unit: DocxLengthUnit): number | null | undefi
 
 	const emu = Math.round(twips * 635)
 
-	return emu < 0 || emu > MAX_MARGIN ? undefined : emu
+	if (emu < 0 || fromTwips(emu / 635, unit) > fromTwips(MAX_MARGIN / 635, unit)) return undefined
+
+	return Math.min(emu, MAX_MARGIN)
 }
 
 function shownMargin(emu: number | undefined, unit: DocxLengthUnit): string {
@@ -1253,7 +1297,7 @@ function AlignmentControls({ editor }: { editor: PresentationRibbonEditor }) {
 					<DropdownMenuRadioGroup
 						value={shared?.direction ?? ""}
 						onValueChange={(value: string) => {
-							direction.ran()
+							direction.kept()
 
 							const chosen = DIRECTIONS.find(each => each.vert === value)
 
@@ -1292,7 +1336,7 @@ function AlignmentControls({ editor }: { editor: PresentationRibbonEditor }) {
 								shared.marB === props.marB
 							}
 							onClick={() => {
-								margins.ran()
+								margins.kept()
 								set(props)
 							}}
 						>

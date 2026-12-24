@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 
-import { afterEach, describe, expect, it } from "vitest"
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react"
+import { afterEach, describe, expect, it, vi } from "vitest"
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import i18n from "i18next"
 import { cellTextCode, slideRef, type DeckOp, type Xfrm } from "@filen/office/core/presentation"
 import type { CommandResult, OpenInfo, SlideLayer, SlideRender } from "@filen/office/dom/presentation"
@@ -83,6 +83,12 @@ function mount() {
 
 	render(
 		<>
+			<div
+				data-testid="slide"
+				tabIndex={0}
+			/>
+			<div data-testid="rowsColumns">{groups.find(group => group.id === "rowsColumns")?.content}</div>
+			<div data-testid="styles">{groups.find(group => group.id === "styles")?.content}</div>
 			<div data-testid="borders">{groups.find(group => group.id === "drawBorders")?.content}</div>
 			<div data-testid="alignment">{groups.find(group => group.id === "alignment")?.content}</div>
 			<RibbonDialogsHost editor={editor} />
@@ -107,6 +113,7 @@ async function choose(group: string, trigger: string, item: string, role = "menu
 
 afterEach(() => {
 	cleanup()
+	vi.restoreAllMocks()
 })
 
 describe("presentation table borders and alignment", () => {
@@ -210,6 +217,58 @@ describe("presentation table borders and alignment", () => {
 			target: { slide: ref, id: 4 },
 			range: WHOLE,
 			props: { marL: 0 }
+		})
+	})
+
+	it("takes the largest margin the dialog names, in inches too", async () => {
+		vi.spyOn(navigator, "language", "get").mockReturnValue("en-US")
+
+		const { ops } = mount()
+
+		await choose("alignment", "Cell margins", "Custom margins…")
+
+		const dialog = within(await screen.findByRole("dialog", { name: "Cell margins" }))
+		const left = dialog.getByRole("textbox", { name: "Left (in)" })
+		const apply = dialog.getByRole<HTMLButtonElement>("button", { name: "Apply" })
+
+		fireEvent.change(left, { target: { value: "3.95" } })
+		expect(dialog.getByText("Enter a number from 0 to 3.94.")).toBeDefined()
+		expect(apply.disabled).toBe(true)
+
+		fireEvent.change(left, { target: { value: "3.94" } })
+		expect(left.getAttribute("aria-invalid")).toBe("false")
+		expect(apply.disabled).toBe(false)
+
+		await act(async () => {
+			fireEvent.click(apply)
+			await Promise.resolve()
+		})
+
+		expect(ops.at(-1)).toMatchObject({ kind: "setCellProps", props: { marL: 3_600_000 } })
+	})
+
+	it.each([
+		["borders", "Borders", "Outside borders", "menuitem"],
+		["borders", "Pen weight", "3 pt", "menuitemradio"],
+		["alignment", "Text direction", "Rotate all text 270°", "menuitemradio"],
+		["alignment", "Cell margins", "Wide", "menuitemcheckbox"],
+		["styles", "Table styles", "No style", "menuitem"],
+		["styles", "Style options", "Header row", "menuitemcheckbox"],
+		["rowsColumns", "Delete", "Delete rows", "menuitem"]
+	])("gives the slide the focus back after a command (%s: %s)", async (group, trigger, item, role) => {
+		mount()
+
+		const slide = screen.getByTestId("slide")
+
+		slide.focus()
+		await choose(group, trigger, item, role)
+
+		// A checkbox item leaves its menu open.
+		if (screen.queryByRole("menu") !== null) fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" })
+
+		await waitFor(() => {
+			expect(screen.queryByRole("menu")).toBeNull()
+			expect(document.activeElement).toBe(slide)
 		})
 	})
 })

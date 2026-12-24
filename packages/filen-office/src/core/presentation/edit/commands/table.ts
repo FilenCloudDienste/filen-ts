@@ -120,8 +120,11 @@ function evenly(values: readonly number[], at: number, count: number): number[] 
 	return Array.from({ length: count }, (_, k) => (k === count - 1 ? total - each * (count - 1) : each))
 }
 
-export function tableCommandOps(target: ShapeRef, table: TableShape, selection: CellRange, command: TableCommand): DeckOp[] {
+// `rtl`: a right-to-left table, whose left and right are the model's end and start sides.
+export function tableCommandOps(target: ShapeRef, table: TableShape, selection: CellRange, command: TableCommand, rtl = false): DeckOp[] {
 	const range = selectionRange(table, selection)
+	const before = range.col
+	const after = range.col + range.cols
 	const rowCount = table.heights.length
 	const colCount = table.grid.length
 	const deleteTable: DeckOp = { family: "shape", kind: "delete", slide: target.slide, shapes: [target.id] }
@@ -132,9 +135,9 @@ export function tableCommandOps(target: ShapeRef, table: TableShape, selection: 
 		case "insertBelow":
 			return [{ family: "table", kind: "insertRows", target, at: range.row + range.rows, count: range.rows }]
 		case "insertLeft":
-			return [{ family: "table", kind: "insertColumns", target, at: range.col, count: range.cols }]
+			return [{ family: "table", kind: "insertColumns", target, at: rtl ? after : before, count: range.cols }]
 		case "insertRight":
-			return [{ family: "table", kind: "insertColumns", target, at: range.col + range.cols, count: range.cols }]
+			return [{ family: "table", kind: "insertColumns", target, at: rtl ? before : after, count: range.cols }]
 		case "deleteRows":
 			return range.rows >= rowCount
 				? [deleteTable]

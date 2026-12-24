@@ -38,7 +38,8 @@ function resizedTo(xfrm: Xfrm, axis: Axis, value: number, keepAspect: boolean): 
 	const other = axis === "cx" ? "cy" : "cx"
 	const scaled = keepAspect && xfrm[axis] > 0 ? Math.round((xfrm[other] * value) / xfrm[axis]) : xfrm[other]
 
-	if (scaled < MIN_EMU || scaled > MAX_EMU) return undefined
+	// A side out of range already (a line's, a thin bar's) may stay or come closer.
+	if (scaled < Math.min(MIN_EMU, xfrm[other]) || scaled > Math.max(MAX_EMU, xfrm[other])) return undefined
 
 	return axis === "cx" ? { ...xfrm, cx: value, cy: scaled } : { ...xfrm, cx: scaled, cy: value }
 }

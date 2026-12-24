@@ -3,7 +3,17 @@ import { EMU_PER_PX } from "../core/drawingml/reader"
 import { slideRef, type Xfrm } from "../core/presentation/model"
 import type { LayerRole, SlideLayer, SlideRender } from "../core/presentation/output"
 import { SnapTargets, snapThreshold } from "../react/presentation/edit/guides"
-import { ShapeDrag, boxPoint, handleAt, handleCursor, multiply, previewMatrix, rotatePoint } from "../react/presentation/edit/handles"
+import {
+	HANDLES_LIMIT,
+	ShapeDrag,
+	boxPoint,
+	handleAt,
+	handleCursor,
+	multiply,
+	pressTarget,
+	previewMatrix,
+	rotatePoint
+} from "../react/presentation/edit/handles"
 import { cycleTarget, objectKeyAction, type KeyLike, type ObjectKeyBindings } from "../react/presentation/edit/keyboard"
 import { APPLE_TEXT_BINDINGS, DEFAULT_TEXT_BINDINGS, textKeyCommand } from "../react/presentation/edit/text/keys"
 import {
@@ -58,6 +68,45 @@ const BINDINGS: ObjectKeyBindings = {
 function key(code: string, key: string, modifiers: Partial<KeyLike> = {}): KeyLike {
 	return { code, key, shiftKey: false, ctrlKey: false, metaKey: false, altKey: false, ...modifiers }
 }
+
+describe("what a press on the slide takes", () => {
+	const px = (x: number, y: number, cx: number, cy: number): Xfrm => box(x * EMU_PER_PX, y * EMU_PER_PX, cx * EMU_PER_PX, cy * EMU_PER_PX)
+	const under = px(100, 100, 200, 100)
+	const over = px(150, 120, 50, 50)
+	// A press at x, y (slide px) with the shape 2 selected: the handle's name, or the id of the shape.
+	const press = (boxes: readonly Xfrm[], x: number, y: number, space: Partial<Parameters<typeof pressTarget>[2]> = {}) => {
+		const taken = pressTarget(
+			renderOf(boxes.map((xfrm, k) => layer(k + 2, xfrm))),
+			[2],
+			{ placed: [{ id: 2, xfrm: under }], scale: 1, editable: true, ...space },
+			{ x: x * EMU_PER_PX, y: y * EMU_PER_PX }
+		)
+
+		if (taken?.kind === "handle") return taken.hit.kind === "resize" ? taken.hit.handle : taken.hit.kind
+
+		return taken?.target.shape.id
+	}
+
+	it("is a handle of the selection first, a finger's reach twice as far, else the front shape under it", () => {
+		expect(press([under, over], 297, 197)).toBe("se")
+		expect(press([under, over], 200, 76)).toBe("rotate")
+		expect(press([under, over], 290, 190)).toBe(2)
+		expect(press([under, over], 290, 190, { touch: true })).toBe("se")
+		// Screen px: half as far on the slide at twice its size.
+		expect(press([under, over], 295, 195, { scale: 2 })).toBe(2)
+		expect(press([under, over], 160, 130)).toBe(3)
+		expect(press([under, over], 600, 400)).toBeUndefined()
+	})
+
+	it("is no handle where none shows: a shape locked against resizing, a deck only viewed, a selection past the limit", () => {
+		const placed = { id: 2, xfrm: under }
+
+		expect(press([under], 297, 197, { placed: [{ ...placed, locks: { noResize: true } }] })).toBe(2)
+		expect(press([under], 297, 197, { editable: false })).toBe(2)
+		expect(press([under], 297, 197, { placed: Array.from({ length: HANDLES_LIMIT }, () => placed) })).toBe("se")
+		expect(press([under], 297, 197, { placed: Array.from({ length: HANDLES_LIMIT + 1 }, () => placed) })).toBe(2)
+	})
+})
 
 describe("presentation shape selection", () => {
 	it("lists the slide's own top-level shapes once each, back to front, without master or layout layers", () => {

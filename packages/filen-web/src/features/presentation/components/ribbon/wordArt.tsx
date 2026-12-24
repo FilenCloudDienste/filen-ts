@@ -62,6 +62,8 @@ function GalleryControl({ editor, target }: Props) {
 	const focus = useCommandMenuFocus()
 	const { base } = useThemeColors(editor)
 	const swatchOf = slotSwatches(base)
+	// The styles show on the deck's own background, whatever the app's theme.
+	const page = `#${swatchOf("bg1")?.rgb ?? "FFFFFF"}`
 	const name = (slot: Parameters<typeof swatchOf>[0] | undefined): string => {
 		const swatch = slot === undefined ? undefined : swatchOf(slot)
 
@@ -99,23 +101,32 @@ function GalleryControl({ editor, target }: Props) {
 								})}
 								className="justify-center p-1"
 								onClick={() => {
-									focus.ran()
+									focus.kept()
 									target.apply(defaults => setRunWordArt(style, defaults))
 								}}
 							>
 								<span
 									aria-hidden="true"
-									className="flex size-8 items-center justify-center rounded-sm bg-background text-2xl leading-none font-bold"
-									style={{
-										color: look.color,
-										...(look.background === undefined
-											? {}
-											: { backgroundImage: look.background, backgroundClip: "text", WebkitBackgroundClip: "text" }),
-										...(look.stroke === undefined ? {} : { WebkitTextStroke: `1px ${look.stroke}` }),
-										...(look.shadow === undefined ? {} : { textShadow: look.shadow })
-									}}
+									className="flex size-8 rounded-sm text-2xl leading-none font-bold ring-1 ring-border"
+									style={{ backgroundColor: page }}
 								>
-									A
+									<span
+										className="flex size-full items-center justify-center"
+										style={{
+											color: look.color,
+											...(look.background === undefined
+												? {}
+												: {
+														backgroundImage: look.background,
+														backgroundClip: "text",
+														WebkitBackgroundClip: "text"
+													}),
+											...(look.stroke === undefined ? {} : { WebkitTextStroke: `1px ${look.stroke}` }),
+											...(look.shadow === undefined ? {} : { textShadow: look.shadow })
+										}}
+									>
+										A
+									</span>
 								</span>
 							</DropdownMenuItem>
 						)
@@ -125,7 +136,7 @@ function GalleryControl({ editor, target }: Props) {
 				<DropdownMenuItem
 					className="text-xs"
 					onClick={() => {
-						focus.ran()
+						focus.kept()
 						target.apply(defaults => setRunWordArt(undefined, defaults))
 					}}
 				>
@@ -298,7 +309,7 @@ function TextEffectsControl({ editor, target }: Props) {
 	const { base } = useThemeColors(editor)
 	const accents = base.filter(swatch => swatch.key.startsWith("theme:accent"))
 	const run = (family: TextEffectFamily, effect: Effect | undefined): void => {
-		focus.ran()
+		focus.kept()
 		target.apply(defaults => patchRunEffects(EFFECT_KINDS[family], effect === undefined ? [] : [effect], defaults))
 	}
 

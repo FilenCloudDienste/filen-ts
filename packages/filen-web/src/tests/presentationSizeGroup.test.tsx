@@ -164,6 +164,43 @@ describe("Shape Format ▸ Size", () => {
 		expect(ops).toEqual([])
 		expect(field("Height").value).toBe("1")
 	})
+
+	it("sizes lines and shapes thinner than 1 mm, their other side kept, together with others", () => {
+		const thin = 19_050
+		const ops = mount(shapeFormatGroups, "shapeSize", [
+			{ id: 1, role: "shape", cx: 2 * EMU_PER_UNIT, cy: EMU_PER_UNIT },
+			{ id: 2, role: "shape", cx: 2 * EMU_PER_UNIT, cy: 0 },
+			{ id: 3, role: "shape", cx: 2 * EMU_PER_UNIT, cy: thin },
+			{ id: 4, role: "shape", cx: 2 * EMU_PER_UNIT, cy: 0, locks: { noChangeAspect: true } },
+			{ id: 5, role: "shape", cx: 2 * EMU_PER_UNIT, cy: thin, locks: { noChangeAspect: true } }
+		])
+
+		type("Width", "4")
+		expect(setXfrms(ops[0]).map(entry => [entry.id, entry.xfrm.cx, entry.xfrm.cy])).toEqual([
+			[1, 4 * EMU_PER_UNIT, EMU_PER_UNIT],
+			[2, 4 * EMU_PER_UNIT, 0],
+			[3, 4 * EMU_PER_UNIT, thin],
+			[4, 4 * EMU_PER_UNIT, 0],
+			[5, 4 * EMU_PER_UNIT, 2 * thin]
+		])
+	})
+
+	it("sizes a vertical line by its height", () => {
+		const ops = mount(shapeFormatGroups, "shapeSize", [{ id: 1, role: "shape", cx: 0, cy: EMU_PER_UNIT }])
+
+		type("Height", "3")
+		expect(setXfrms(ops[0]).map(entry => [entry.xfrm.cx, entry.xfrm.cy])).toEqual([[0, 3 * EMU_PER_UNIT]])
+	})
+
+	it("refuses a length whose locked aspect takes a side of 1 mm or more below 1 mm", () => {
+		const ops = mount(shapeFormatGroups, "shapeSize", [
+			{ id: 1, role: "shape", cx: 10 * EMU_PER_UNIT, cy: 40_000, locks: { noChangeAspect: true } }
+		])
+
+		type("Width", "5")
+		expect(ops).toEqual([])
+		expect(field("Width").value).toBe("10")
+	})
 })
 
 describe("Picture ▸ Size", () => {

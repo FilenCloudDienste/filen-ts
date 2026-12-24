@@ -60,6 +60,15 @@ function at(context: StoryCommandContext): TableAt | null {
 	return tableAt(context.state, context.session.story.part, context.context.store)
 }
 
+// Columns beside the selected cells, on the side named as the table shows: a right-to-left table (w:bidiVisual) draws
+// its first column on the right.
+function insertColumnsBeside(context: StoryCommandContext, table: TableAt, side: "left" | "right"): Transaction | null {
+	const part = context.session.story.part
+	const rtl = tableRightToLeft(part, context.context, table.table)
+
+	return insertColumns(context.state, context.context, part, table, (side === "right") !== rtl)
+}
+
 // A handler for a command acting on the table at the selection.
 function onTable<T extends DocxEditorCommandType>(
 	run: (context: StoryCommandContext, table: TableAt, command: DocxCommandOf<T>) => Transaction | null,
@@ -254,14 +263,8 @@ export const TABLE_HANDLERS: FeatureHandlers = {
 			rowsFit
 		),
 		"table.row.delete": onTable((context, table) => deleteRows(context.state, context.context, table)),
-		"table.column.insertLeft": onTable(
-			(context, table) => insertColumns(context.state, context.context, context.session.story.part, table, false),
-			columnsFit
-		),
-		"table.column.insertRight": onTable(
-			(context, table) => insertColumns(context.state, context.context, context.session.story.part, table, true),
-			columnsFit
-		),
+		"table.column.insertLeft": onTable((context, table) => insertColumnsBeside(context, table, "left"), columnsFit),
+		"table.column.insertRight": onTable((context, table) => insertColumnsBeside(context, table, "right"), columnsFit),
 		"table.column.delete": onTable((context, table) => deleteColumns(context.state, context.context, table)),
 		"table.cells.merge": onTable((context, table) => mergeCells(context.state, table), canMerge),
 		"table.cell.split": onTable(

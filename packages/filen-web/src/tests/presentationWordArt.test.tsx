@@ -2,7 +2,7 @@
 
 import "@/tests/support/officeKeys"
 import { afterEach, describe, expect, it } from "vitest"
-import { cleanup, fireEvent, render, screen } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import i18n from "i18next"
 import { AllSelection, EditorState } from "prosemirror-state"
 import {
@@ -28,6 +28,7 @@ import {
 	wordArtStyle
 } from "@/features/presentation/components/ribbon/wordArt.logic"
 import type { PresentationRibbonContext } from "@/features/presentation/components/ribbon/tabs"
+import { PresentationEditorContext, type PresentationEditorScope } from "@/features/presentation/hooks/usePresentationSession"
 import { previewPptxObjects } from "@/locales/en/previewPptx/objects"
 import { previewPptxText } from "@/locales/en/previewPptx/text"
 import "@/lib/i18n"
@@ -92,12 +93,25 @@ function contextOf(format: "pptx" | "odp", runs: TextCommand[], editable = true)
 	} as unknown as PresentationRibbonContext
 }
 
-function mount(runs: TextCommand[]): void {
+// Beside a stand-in for the slide, in an editor whose deck has the theme `colors` when given.
+function mount(runs: TextCommand[], colors?: typeof COLORS): void {
 	const group = wordArtGroups(contextOf("pptx", runs))[0]
+	const scope =
+		colors === undefined
+			? null
+			: ({ editor: { document: { info: { design: { themes: [{ colors }] } } }, layouts: [] } } as unknown as PresentationEditorScope)
 
 	if (group === undefined) throw new Error("no WordArt group")
 
-	render(<>{group.content}</>)
+	render(
+		<PresentationEditorContext value={scope}>
+			<div
+				data-testid="slide"
+				tabIndex={0}
+			/>
+			{group.content}
+		</PresentationEditorContext>
+	)
 }
 
 // What the last command leaves on the text.
@@ -169,6 +183,53 @@ describe("Shape Format ▸ WordArt Styles", () => {
 		fireEvent.click(await screen.findByRole("menuitem", { name: "Clear WordArt" }))
 
 		expect(applied(runs)).toEqual({ b: true })
+	})
+
+	it.each([COLORS, { ...COLORS, background: "1F2937", text: "FFFFFF" }])(
+		"shows the gallery's letters on the deck's own background ($background)",
+		async colors => {
+			mount([], colors)
+			fireEvent.click(screen.getByRole("button", { name: "WordArt" }))
+
+			const styles = (await screen.findAllByRole("menuitem")).filter(item => item.textContent === "A")
+
+			expect(styles).toHaveLength(WORDART_PRESETS.length)
+
+			for (const style of styles) {
+				const tile = style.firstElementChild as HTMLElement
+				const letter = tile.firstElementChild as HTMLElement
+
+				expect(tile.style.backgroundColor.toUpperCase()).toBe(`#${colors.background}`)
+				// A gradient letter clips its own background to the text: the tile's is not on the letter.
+				expect(tile.style.backgroundClip).toBe("")
+				expect(letter.style.backgroundColor).toBe("")
+			}
+		}
+	)
+
+	it.each([
+		["WordArt", undefined, "Clear WordArt"],
+		["Text effects", "Shadow", "Offset: bottom right"]
+	])("gives the slide the focus back after a command (%s)", async (trigger, submenu, item) => {
+		mount([])
+
+		const slide = screen.getByTestId("slide")
+
+		slide.focus()
+		fireEvent.click(screen.getByRole("button", { name: trigger }))
+
+		if (submenu !== undefined) fireEvent.click(await screen.findByRole("menuitem", { name: submenu }))
+
+		const entry = await screen.findByRole("menuitem", { name: item })
+
+		await act(async () => {
+			fireEvent.click(entry)
+			await Promise.resolve()
+		})
+		await waitFor(() => {
+			expect(screen.queryByRole("menu")).toBeNull()
+			expect(document.activeElement).toBe(slide)
+		})
 	})
 
 	it("every gallery style resolves against a theme, in scheme colours, with a thumbnail", () => {

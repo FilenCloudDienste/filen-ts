@@ -38,6 +38,7 @@ import type { CommandResult, PresentationSessionApi } from "../../../dom/present
 import { snapThreshold, type Guide, type Spacing } from "./guides"
 import {
 	DRAG_START_PX,
+	HANDLES_LIMIT,
 	HANDLE_GRAB_PX,
 	ROTATE_OFFSET_PX,
 	ShapeDrag,
@@ -46,18 +47,20 @@ import {
 	boxPoint,
 	cropHandles,
 	endsOf,
-	handleAt,
 	handleCursor,
 	handlePoint,
 	hasEndHandles,
 	hasRotateHandle,
 	multiply,
+	pressTarget,
 	previewMatrix,
 	rotatePoint,
+	shownHandleAt,
 	type DragModifiers,
 	type DrawingHandle,
 	type GlueTarget,
 	type HandleHit,
+	type HandleSpace,
 	type Point,
 	type ShapeDragOptions
 } from "./handles"
@@ -131,9 +134,6 @@ export interface ShapeEditLayerProps {
 		readonly bindings?: TextKeyBindings
 	}
 }
-
-// More selected shapes than this show their frames only (no handles): a marquee over a busy slide stays cheap.
-export const HANDLES_LIMIT = 64
 
 // How far (screen px) the layer reaches past the slide on every side, so handles drawn outside it (a rotate handle
 // above a shape at the top edge, half of every edge handle) still take a press, with a finger too.
@@ -540,6 +540,7 @@ export function ShapeEditLayer({
 	// The picture that crops: the one shape selected, while Crop is on.
 	const cropping =
 		editable && state.cropping !== undefined && placed.length === 1 && placed[0]?.id === state.cropping.id ? state.cropping : undefined
+	const handles: HandleSpace = { placed, scale, editable, cropping: cropping?.id }
 
 	// The layer elements of the painted slide, by layer index.
 	const layerElements = (): Map<number, HTMLElement> => {
@@ -893,30 +894,23 @@ export function ShapeEditLayer({
 		const point = slidePoint(event)
 		const screen = screenPoint(event)
 		const additive = event.shiftKey || event.ctrlKey || event.metaKey
+		const pressed = pressTarget(render, state.ids, { ...handles, touch: event.pointerType === "touch" }, point)
 
-		// A finger covers more than a pointer: handles grab from twice as far.
-		const grab = (event.pointerType === "touch" ? 2 : 1) * HANDLE_GRAB_PX * emuPerScreenPx
-
-		// Handles first, whatever the modifiers: Shift on a corner keeps the proportions, Ctrl resizes from the centre.
-		if (editable && placed.length <= HANDLES_LIMIT) {
-			const hit = handleAt(placed, point, grab, ROTATE_OFFSET_PX * emuPerScreenPx, emuPerScreenPx, cropping?.id)
-
-			if (hit !== undefined) {
-				// The crop is being read again after a render: a drag from the crop held now could move the image.
-				if (hit.kind === "crop" && cropping?.reading === true) {
-					endPointer()
-
-					return
-				}
-
-				startDrag(hit, point)
-				frameRef.current = { point, modifiers: modifiersOf(event), screen }
+		if (pressed?.kind === "handle") {
+			// The crop is being read again after a render: a drag from the crop held now could move the image.
+			if (pressed.hit.kind === "crop" && cropping?.reading === true) {
+				endPointer()
 
 				return
 			}
+
+			startDrag(pressed.hit, point)
+			frameRef.current = { point, modifiers: modifiersOf(event), screen }
+
+			return
 		}
 
-		const target = clickTarget(render, state.ids, point, grab * 0.5)
+		const target = pressed?.target
 		const shape = target?.shape
 		const before = state.ids
 
@@ -986,17 +980,7 @@ export function ShapeEditLayer({
 
 			if (root === null) return
 
-			const hit =
-				editable && placed.length <= HANDLES_LIMIT
-					? handleAt(
-							placed,
-							point,
-							HANDLE_GRAB_PX * emuPerScreenPx,
-							ROTATE_OFFSET_PX * emuPerScreenPx,
-							emuPerScreenPx,
-							cropping?.id
-						)
-					: undefined
+			const hit = shownHandleAt(handles, point)
 			const over =
 				hit === undefined ? hitPath(render, point, HANDLE_GRAB_PX * emuPerScreenPx * 0.5, new Set(state.ids))[0] : undefined
 			const box = hit === undefined ? undefined : placed.find(shape => shape.id === hit.id)?.xfrm
@@ -1419,13 +1403,7 @@ export function ShapeEditLayer({
 			return
 		}
 
-		const onHandle =
-			editable &&
-			placed.length <= HANDLES_LIMIT &&
-			handleAt(placed, point, HANDLE_GRAB_PX * emuPerScreenPx, ROTATE_OFFSET_PX * emuPerScreenPx, emuPerScreenPx, cropping?.id) !==
-				undefined
-
-		if (!onHandle && ids.length > 0) selection.clear()
+		if (shownHandleAt(handles, point) === undefined && ids.length > 0) selection.clear()
 	}
 
 	const onDoubleClick = (event: { readonly clientX: number; readonly clientY: number }): void => {

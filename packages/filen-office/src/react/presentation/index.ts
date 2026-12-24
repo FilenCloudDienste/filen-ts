@@ -67,7 +67,8 @@ export {
 	type ShapeSelectionState,
 	type SlideShape
 } from "./edit/selection"
-export { ShapeEditLayer, HANDLES_LIMIT, type ShapeEditLabels, type ShapeEditLayerProps } from "./edit/overlay"
+export { ShapeEditLayer, type ShapeEditLabels, type ShapeEditLayerProps } from "./edit/overlay"
+export { HANDLES_LIMIT, pressTarget, type PressTarget } from "./edit/handles"
 export { SlideViewAids, type SlideViewAidsLabels, type SlideViewAidsProps } from "./edit/viewAids"
 export { centredGuide, draggedGuides, gridStepPx, guidePosition } from "./edit/guides"
 export * from "./edit/motionPath/index"

@@ -23,10 +23,11 @@ import {
 import { croppedFrame, pictureFrameOp } from "../../../core/presentation/edit/commands/picture"
 import { adjustHandles, adjustOp, adjustedGeometry } from "../../../core/presentation/edit/commands/adjust"
 import type { DeckOp } from "../../../core/presentation/edit/ops"
+import type { SlideRender } from "../../../core/presentation/output"
 import type { ConnectionEnd, EdgeFractions, PresetGeometry, SlideGuide, SlideRef, Xfrm } from "../../../core/presentation/model"
 import { boxPoint as ownPoint, draggedEnd, routeEnds, sitePoint } from "../../../core/presentation/connectors"
 import { SnapTargets, type Guide, type SnapGrid, type Spacing } from "./guides"
-import { boundsOf, unionBounds, type Bounds } from "./selection"
+import { boundsOf, clickTarget, unionBounds, type Bounds, type ClickTarget } from "./selection"
 
 // One pointer drag on the selection, headless: moving it (copying it with Ctrl), resizing it by a handle of one of
 // its shapes (the rest follow by the same proportions), turning it by that shape's rotate handle, dragging one end of
@@ -43,6 +44,8 @@ export { DRAWING_HANDLES, type DrawingHandle }
 // handle sits.
 export const HANDLE_GRAB_PX = 8
 export const ROTATE_OFFSET_PX = 24
+// More selected shapes than this show their frames only (no handles): a marquee over a busy slide stays cheap.
+export const HANDLES_LIMIT = 64
 // A press must move this far (screen px) before it becomes a move or a marquee.
 export const DRAG_START_PX = 3
 
@@ -185,6 +188,53 @@ export function handleAt(
 	}
 
 	return undefined
+}
+
+// The selected shapes as the pointer meets them. `scale`: screen px per slide px; `touch`: a finger, which covers more
+// than a pointer, so handles grab from twice as far.
+export interface HandleSpace {
+	readonly placed: readonly PlacedShape[]
+	readonly scale: number
+	readonly editable: boolean
+	readonly touch?: boolean
+	readonly cropping?: number | undefined
+}
+
+// Screen px as slide EMU.
+function screenEmu(px: number, scale: number): number {
+	return (px * EMU_PER_PX) / (scale > 0 ? scale : 1)
+}
+
+function grabOf(space: HandleSpace): number {
+	return screenEmu((space.touch === true ? 2 : 1) * HANDLE_GRAB_PX, space.scale)
+}
+
+// The handle shown under a slide point (EMU).
+export function shownHandleAt(space: HandleSpace, point: Point): HandleHit | undefined {
+	const { placed, scale, editable, cropping } = space
+
+	if (!editable || placed.length > HANDLES_LIMIT) return undefined
+
+	return handleAt(placed, point, grabOf(space), screenEmu(ROTATE_OFFSET_PX, scale), screenEmu(1, scale), cropping)
+}
+
+// What a press at a slide point (EMU) takes: a handle of the selected shapes first, whatever the modifiers (Shift on a
+// corner keeps the proportions, Ctrl resizes from the centre), else the shape a click there selects.
+export type PressTarget = { readonly kind: "handle"; readonly hit: HandleHit } | { readonly kind: "shape"; readonly target: ClickTarget }
+
+export function pressTarget(
+	render: SlideRender | undefined,
+	ids: readonly number[],
+	space: HandleSpace,
+	point: Point
+): PressTarget | undefined {
+	const hit = shownHandleAt(space, point)
+
+	if (hit !== undefined) return { kind: "handle", hit }
+
+	const target = clickTarget(render, ids, point, grabOf(space) * 0.5)
+
+	return target === undefined ? undefined : { kind: "shape", target }
 }
 
 const CURSORS = ["ew-resize", "nwse-resize", "ns-resize", "nesw-resize"] as const
