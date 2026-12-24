@@ -27,6 +27,18 @@ function slivers(count: number): { points: Float32Array; colors: Uint32Array } {
 	return { points, colors }
 }
 
+function joined(parts: readonly Uint8Array[]): Uint8Array {
+	const bytes = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0))
+	let at = 0
+
+	for (const part of parts) {
+		bytes.set(part, at)
+		at += part.length
+	}
+
+	return bytes
+}
+
 describe("a shaded mesh's raster", () => {
 	it("bounds the pixels 200,000 slivers visit by the work budget, in well under a second of CPU", () => {
 		const { points, colors } = slivers(200_000)
@@ -85,19 +97,28 @@ describe("a shaded mesh's raster", () => {
 
 		while (!png.step(() => true)) steps++
 
-		const parts = png.result()
-		const bytes = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0))
-		let at = 0
-
-		for (const part of parts) {
-			bytes.set(part, at)
-			at += part.length
-		}
-
-		const decoded = decodePng(bytes)
+		const decoded = decodePng(joined(png.result()))
 
 		expect(steps).toBeGreaterThan(2)
 		expect([decoded.width, decoded.height]).toEqual([width, height])
 		expect(Array.from(decoded.data)).toEqual(Array.from(rgba))
+	})
+
+	it("encodes a shaded shape inside a transparent edge as a PNG that decodes", () => {
+		for (let width = 251; width < 400; width += 9) {
+			const height = 8
+			const rgba = new Uint8Array(width * height * 4)
+
+			for (let y = 1; y < height - 1; y++) {
+				for (let x = 1; x < width - 1; x++) {
+					rgba.set([40 + (x * 200) / width, 90 + (y * 100) / height, 200 - (x * 100) / width, 255], (y * width + x) * 4)
+				}
+			}
+
+			const png = new PngSteps(rgba, width, height)
+
+			expect(png.step()).toBe(true)
+			expect(Array.from(decodePng(joined(png.result())).data)).toEqual(Array.from(rgba))
+		}
 	})
 })

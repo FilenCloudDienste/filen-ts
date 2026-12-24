@@ -45,7 +45,7 @@
 		"electron-updater": "6.8.12",
 		"esbuild": "^0.28.2",
 		"eslint": "^10.16.0",
-		"fflate": "^0.8.3",
+		"fflate": "^0.8.4",
 		"hash-wasm": "4.13.0",
 		"node-api-headers": "1.9.0",
 		"node-llama-cpp": "3.22.4",

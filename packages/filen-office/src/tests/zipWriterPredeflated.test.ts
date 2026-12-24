@@ -44,6 +44,35 @@ function content(pieces: readonly Piece[], raws: readonly Uint8Array[], length =
 	}
 }
 
+// Runs of small values between runs of zeros, `lead` zeros first.
+function sparse(lead: number, seed: number): Uint8Array {
+	const out = new Uint8Array(6000)
+	const below = random(seed)
+
+	for (let at = lead; at < out.length; at += 1 + below(120)) {
+		for (let run = 1 + below(6); run > 0 && at < out.length; run--) out[at++] = 1 + below(3)
+	}
+
+	return out
+}
+
+// Content whose first bytes come back again and again, each time after a run of zeros.
+function reopening(seed: number): Uint8Array {
+	const out = new Uint8Array(400)
+	const below = random(seed)
+	const head = Uint8Array.from({ length: 6 + below(8) }, () => 1 + below(3))
+
+	for (let at = 0; at + head.length <= out.length; at += head.length + 4 + below(60)) out.set(head, at)
+
+	return out
+}
+
+function random(seed: number): (limit: number) => number {
+	let state = seed
+
+	return limit => (state = (state * 48271) % 2147483647) % limit
+}
+
 async function zipOf(items: readonly ZipPlanItem[], forceZip64 = false, level?: 0 | 1 | 6): Promise<Uint8Array> {
 	const sink = memorySink()
 
@@ -215,5 +244,74 @@ describe("writeZip with pre-deflated pieces", () => {
 
 		expect(error).toBeInstanceOf(ZipError)
 		expect((error as ZipError).code).toBe("corrupt")
+	})
+})
+
+// A back-reference must not reach before the stream's first byte, which runs of zeros provoke when the deflater's
+// window starts zeroed; node's zlib refuses one, some readers do not.
+describe("deflate streams over content with runs of zeros", () => {
+	const raws = [0, 4, 16, 64].flatMap(lead => Array.from({ length: 20 }, (_, k) => sparse(lead, k + 1)))
+
+	raws.push(...Array.from({ length: 60 }, (_, k) => reopening(k + 1)))
+
+	async function inflated(zip: Uint8Array, names: readonly string[]): Promise<Uint8Array[]> {
+		const archive = await ZipArchive.open(bytesSource(zip))
+
+		return Promise.all(
+			names.map(async name => {
+				const entry = archive.get(name)
+
+				if (entry === undefined) throw new Error(`no entry ${name}`)
+
+				return new Uint8Array(inflateRawSync(await archive.raw(entry)))
+			})
+		)
+	}
+
+	it("writes joined bytes deflated in slices as valid entries", async () => {
+		const sink = memorySink()
+		const names = raws.map((_, k) => `joined${k}.bin`)
+
+		await writeZip({ items: raws.map((bytes, k) => ({ kind: "data", name: names[k] ?? "", bytes, compress: true })) }, null, sink, {
+			slicing: { pause: () => Promise.resolve(), sliceMs: 1e9, now: () => 0 }
+		})
+
+		expect(await inflated(sink.bytes(), names)).toEqual(raws)
+	})
+
+	it("writes content given in pieces as valid entries", async () => {
+		const names = raws.map((_, k) => `pieces${k}.bin`)
+		const zip = await zipOf(
+			raws.map((raw, k) => ({
+				kind: "data",
+				name: names[k] ?? "",
+				bytes: {
+					length: raw.length,
+					chunks: async function* (): AsyncGenerator<Uint8Array> {
+						yield raw.subarray(0, 150)
+						yield raw.subarray(150)
+					}
+				},
+				compress: true
+			}))
+		)
+
+		expect(await inflated(zip, names)).toEqual(raws)
+	})
+
+	it("ends such a stream on a sync flush or a final block", () => {
+		for (const level of [1, 6] as const) {
+			for (const raw of raws) {
+				for (const final of [false, true]) {
+					const stream = new SyncDeflate(level)
+
+					stream.push(raw)
+
+					const flushed = joined([...stream.end(final).parts, ...(final ? [] : [new Uint8Array([0x03, 0x00])])])
+
+					expect(new Uint8Array(inflateRawSync(flushed))).toEqual(raw)
+				}
+			}
+		}
 	})
 })

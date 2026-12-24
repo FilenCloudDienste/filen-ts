@@ -240,7 +240,7 @@
 	"dependencies": {
 		"@filen/shared": "workspace:*",
 		"brotli": "2.2.0",
-		"fflate": "0.8.3",
+		"fflate": "0.8.4",
 		"hyperformula": "3.5.0"
 	},
 	"peerDependencies": {
