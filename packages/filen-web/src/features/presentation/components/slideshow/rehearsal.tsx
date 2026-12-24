@@ -120,6 +120,8 @@ export function useRehearsal({
 	const [kept, setKept] = useState<Kept | undefined>(undefined)
 	// The recording's recorder while it runs.
 	const [recorder, setRecorder] = useState<NarrationRecorder | undefined>(undefined)
+	// When the slide on stage came there, for the bar to draw its times anew (it does not tick while paused).
+	const [shownAt, setShownAt] = useState(0)
 	const live = useRef<{ controller: ShowController | undefined }>({ controller: undefined })
 
 	// A recording the deck closes under lets go of the microphone (one that finished has already).
@@ -208,19 +210,23 @@ export function useRehearsal({
 
 			if (clock === undefined) return () => undefined
 
-			const offSlide = controller.on("slide", event => {
+			const show = (slide: SlideRef, returned = false): void => {
 				const now = performance.now()
 
-				clock.show(event.slide, now)
-				recorder?.slide(event.slide, now)
+				clock.show(slide, now, returned)
+				recorder?.slide(slide, now, returned)
+				setShownAt(now)
+			}
+			const offSlide = controller.on("slide", event => {
+				show(event.slide)
 			})
 			const offScreen = controller.on("screen", event => {
-				if (event.screen !== "end") return
+				if (event.screen === "end") {
+					const now = performance.now()
 
-				const now = performance.now()
-
-				clock.stop(now)
-				recorder?.leave(now)
+					clock.leave(now)
+					recorder?.leave(now)
+				} else if (event.returned === true && clock.slide !== undefined) show(clock.slide, true)
 			})
 
 			return () => {
@@ -235,6 +241,7 @@ export function useRehearsal({
 			clock === undefined ? null : (
 				<RehearsalBar
 					clock={clock}
+					shownAt={shownAt}
 					{...(recorder === undefined ? {} : { recorder })}
 					controller={() => live.current.controller}
 				/>

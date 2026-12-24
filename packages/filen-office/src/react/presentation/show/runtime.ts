@@ -606,7 +606,7 @@ export class ShowPlayer implements ShowController {
 
 		if (this.ended) return
 		if (this.screenState !== "slide") {
-			this.setScreen("slide")
+			this.setScreen("slide", this.screenState === "end")
 
 			return
 		}
@@ -883,7 +883,7 @@ export class ShowPlayer implements ShowController {
 		return true
 	}
 
-	private setScreen(screen: ShowScreen): void {
+	private setScreen(screen: ShowScreen, returned = false): void {
 		if (this.screenState === screen) return
 
 		const from = this.screenState
@@ -891,7 +891,7 @@ export class ShowPlayer implements ShowController {
 		this.screenState = screen
 		this.host.style.visibility = screen === "slide" ? "" : "hidden"
 		this.view.screen(screen)
-		this.emit({ type: "screen", screen })
+		this.emit(returned ? { type: "screen", screen, returned } : { type: "screen", screen })
 
 		const playing = this.playing
 

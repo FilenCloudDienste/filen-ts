@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 
 import { afterEach, describe, expect, it, vi } from "vitest"
+import { useEffect } from "react"
 import { act, cleanup, fireEvent, render, renderHook, screen } from "@testing-library/react"
 import { slideRef, type DeckOp, type InsertedImage, type SlideRef } from "@filen/office/core/presentation"
 import type { CommandResult, MediaInsertSource } from "@filen/office/dom/presentation"
@@ -9,10 +10,11 @@ import {
 	RehearsalClock,
 	type PresentationDocument,
 	type ShowController,
+	type ShowEvent,
 	type TakeRecorder
 } from "@filen/office/react/presentation"
 import { RehearsalBar } from "@/features/presentation/components/slideshow/rehearsalBar"
-import { useRehearsal } from "@/features/presentation/components/slideshow/rehearsal"
+import { useRehearsal, type Rehearsal } from "@/features/presentation/components/slideshow/rehearsal"
 import "@/lib/i18n"
 
 // Record Slide Show on the page: the bar pauses, resumes and repeats the narration with the timing and says it
@@ -82,6 +84,165 @@ function recorder(): { readonly recorder: NarrationRecorder; readonly made: Fake
 		})
 	}
 }
+
+// A running rehearsal with its bar drawn, driven by the show's events at the times given.
+function running(narration?: NarrationRecorder) {
+	const listeners = new Map<string, Set<(event: ShowEvent) => void>>()
+	const controller = {
+		on: (type: string, listener: (event: ShowEvent) => void) => {
+			const set = listeners.get(type) ?? new Set()
+
+			listeners.set(type, set.add(listener))
+
+			return () => set.delete(listener)
+		}
+	} as unknown as ShowController
+	const deck = { session: {}, info: { format: "pptx" } } as unknown as PresentationDocument
+	const now = vi.spyOn(performance, "now").mockReturnValue(0)
+	const hook: { current: Rehearsal | undefined } = { current: undefined }
+
+	function Host() {
+		const rehearsal = useRehearsal({ deck, editable: true, returnFocus: () => null })
+
+		useEffect(() => {
+			hook.current = rehearsal
+		})
+
+		return (
+			<>
+				{rehearsal.bar}
+				{rehearsal.prompt}
+			</>
+		)
+	}
+
+	render(<Host />)
+	act(() => {
+		hook.current?.begin(narration)
+	})
+	act(() => {
+		hook.current?.attach(controller)
+	})
+
+	const emit = (at: number, ...events: ShowEvent[]): void => {
+		now.mockReturnValue(at)
+		act(() => {
+			for (const event of events) for (const listener of listeners.get(event.type) ?? []) listener(event)
+		})
+	}
+
+	return {
+		emit,
+		click: (at: number, name: string): void => {
+			now.mockReturnValue(at)
+			fireEvent.click(screen.getByRole("button", { name }))
+		},
+		finish: async (at: number): Promise<void> => {
+			now.mockReturnValue(at)
+			await act(async () => {
+				hook.current?.finish()
+				await Promise.resolve()
+				await Promise.resolve()
+			})
+		}
+	}
+}
+
+const slideEvent = (index: number): ShowEvent => ({ type: "slide", index, slide: slideRef(256 + index), step: 0, steps: 0 })
+const END: ShowEvent = { type: "screen", screen: "end" }
+// The player shows its stage again just before it says which slide it went to.
+const STAGE: ShowEvent = { type: "screen", screen: "slide" }
+
+describe("the rehearsal's times", () => {
+	it("starts the slide's time from zero when the slide changes while timing is paused", () => {
+		const show = running()
+
+		show.emit(0, slideEvent(0))
+		show.click(45_000, "Pause timing")
+		expect(screen.getByLabelText("Slide time").textContent).toBe("0:45")
+
+		show.emit(50_000, slideEvent(1))
+		expect(screen.getByLabelText("Slide time").textContent).toBe("0:00")
+		expect(screen.getByLabelText("Total time").textContent).toBe("0:45")
+	})
+})
+
+describe("back from the end screen while recording", () => {
+	it("times the slide gone to with its narration, pauses both, and keeps the last slide's take", async () => {
+		const { recorder: narration, made } = recorder()
+		const stop = vi.spyOn(narration, "stop")
+		const show = running(narration)
+
+		show.emit(0, slideEvent(0))
+		show.emit(10_000, slideEvent(1))
+		show.emit(12_000, END)
+		show.emit(20_000, STAGE, slideEvent(0))
+		expect(made).toHaveLength(3)
+
+		show.click(25_000, "Pause recording")
+		expect(made[2]?.state).toBe("paused")
+		expect(screen.getByRole("status").textContent).toBe("Paused")
+
+		show.click(60_000, "Resume recording")
+		expect(made[2]?.state).toBe("recording")
+		show.emit(85_000, END)
+		await show.finish(90_000)
+
+		const takes = await (stop.mock.results[0]?.value as ReturnType<NarrationRecorder["stop"]>)
+
+		expect([...takes].map(([slide, take]) => [slide, take.durationMs])).toEqual(
+			expect.arrayContaining([
+				[slideRef(256), 30_000],
+				[slideRef(257), 2_000]
+			])
+		)
+		// 10 + 2 + 30 seconds, the end screen left out.
+		expect(screen.getByRole("alertdialog", { name: "Keep the recording?" }).textContent).toContain("0:42")
+	})
+
+	it("records the last slide again when the show only steps back to it", async () => {
+		const { recorder: narration, made } = recorder()
+		const stop = vi.spyOn(narration, "stop")
+		const show = running(narration)
+
+		show.emit(0, slideEvent(0))
+		show.emit(4_000, END)
+		show.emit(10_000, { type: "screen", screen: "slide", returned: true })
+		expect(made[1]?.state).toBe("recording")
+		expect(screen.getByLabelText("Slide time").textContent).toBe("0:00")
+
+		await show.finish(17_000)
+
+		const takes = await (stop.mock.results[0]?.value as ReturnType<NarrationRecorder["stop"]>)
+
+		expect(takes.get(slideRef(256))?.durationMs).toBe(7_000)
+	})
+
+	it("keeps the last slide's take when the show steps back through it to the slide before", async () => {
+		const { recorder: narration } = recorder()
+		const stop = vi.spyOn(narration, "stop")
+		const kept = vi.spyOn(RehearsalClock.prototype, "timings")
+		const show = running(narration)
+
+		show.emit(0, slideEvent(0))
+		show.emit(10_000, slideEvent(1))
+		show.emit(30_000, END)
+		show.emit(40_000, { type: "screen", screen: "slide", returned: true })
+		show.emit(40_250, slideEvent(0))
+		await show.finish(45_250)
+
+		const takes = await (stop.mock.results[0]?.value as ReturnType<NarrationRecorder["stop"]>)
+
+		expect(takes.get(slideRef(256))?.durationMs).toBe(5_000)
+		expect(takes.get(slideRef(257))?.durationMs).toBe(20_000)
+		expect(kept.mock.results[0]?.value).toEqual(
+			new Map([
+				[slideRef(256), 5_000],
+				[slideRef(257), 20_000]
+			])
+		)
+	})
+})
 
 describe("Record Slide Show", () => {
 	it("pauses, resumes and repeats the narration with the timing, and says it records", () => {

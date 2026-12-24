@@ -132,6 +132,39 @@ describe("narration recorder", () => {
 		expect((await repeated.recorder.stop(30_000)).has(A)).toBe(false)
 	})
 
+	it("keeps a slide's take when a return to it from the end screen is only passed through", async () => {
+		const passed = harness()
+
+		passed.recorder.slide(A, 0)
+		passed.recorder.slide(B, 10_000)
+		passed.recorder.leave(30_000)
+		passed.recorder.slide(B, 40_000, true)
+		passed.recorder.slide(A, 40_600)
+
+		const kept = await passed.recorder.stop(45_600)
+
+		expect(kept.get(A)?.durationMs).toBe(5_000)
+		expect(kept.get(B)).toMatchObject({ durationMs: 20_000, blob: { size: 101 } })
+
+		const stayed = harness()
+
+		stayed.recorder.slide(B, 0)
+		stayed.recorder.leave(20_000)
+		stayed.recorder.slide(B, 30_000, true)
+
+		expect((await stayed.recorder.stop(35_000)).get(B)).toMatchObject({ durationMs: 5_000, blob: { size: 101 } })
+
+		// Repeated: the take before is given up, however short the new one.
+		const repeated = harness()
+
+		repeated.recorder.slide(B, 0)
+		repeated.recorder.leave(20_000)
+		repeated.recorder.slide(B, 30_000, true)
+		repeated.recorder.repeat(34_000)
+
+		expect((await repeated.recorder.stop(34_100)).has(B)).toBe(false)
+	})
+
 	it("keeps a later visit's decision whatever order the recorders stop in", async () => {
 		const { made, recorder } = harness()
 

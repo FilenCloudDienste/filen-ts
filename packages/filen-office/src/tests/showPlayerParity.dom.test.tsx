@@ -282,6 +282,35 @@ describe("end of the slide show", () => {
 		expect(show.onEnd).toHaveBeenCalledTimes(1)
 	})
 
+	it("says the last slide returned when it only steps back to it, not when it goes to a slide", async () => {
+		const show = await mount(new Map())
+		const since = (from: number) => show.events.slice(from).map(event => (event.type === "slide" ? event.index : event))
+
+		show.controller.goto(2)
+		await settle()
+		show.key("ArrowRight")
+		await settle()
+
+		let from = show.events.length
+
+		show.key("PageUp")
+		await settle()
+		expect(since(from)).toEqual([{ type: "screen", screen: "slide", returned: true }])
+
+		show.key("ArrowRight")
+		await settle()
+		from = show.events.length
+		show.controller.goto(0)
+		await settle()
+		expect(since(from)).toEqual([{ type: "screen", screen: "slide" }, 0])
+
+		// Back from a black screen the slide never left.
+		show.key("b")
+		from = show.events.length
+		show.key("PageUp")
+		expect(since(from)).toEqual([{ type: "screen", screen: "slide" }])
+	})
+
 	it("reaches the end screen by the last slide's timing, and waits there", async () => {
 		const timed: Transition = { kind: "cut", namespace: "p", options: {}, durationMs: 0, advance: { onClick: true, afterMs: 1000 } }
 		const show = await mount(new Map([[slides[2]!.ref, { transition: timed }]]), { settings: PRESENT })

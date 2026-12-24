@@ -32,24 +32,28 @@ function BarButton({ label, onClick, children }: { label: string; onClick: () =>
 	)
 }
 
+// `shownAt`: when the slide on stage came there.
 export function RehearsalBar({
 	clock,
+	shownAt = 0,
 	recorder,
 	controller
 }: {
 	clock: RehearsalClock
+	shownAt?: number
 	recorder?: NarrationRecorder
 	controller: () => ShowController | undefined
 }) {
 	const { t } = useTranslation("preview")
-	const [now, setNow] = useState(() => performance.now())
+	const [tick, setTick] = useState(() => performance.now())
 	const [paused, setPaused] = useState(clock.paused)
+	const now = Math.max(tick, shownAt)
 
 	useEffect(() => {
 		if (paused) return undefined
 
 		const timer = setInterval(() => {
-			setNow(performance.now())
+			setTick(performance.now())
 		}, TICK_MS)
 
 		return () => {
@@ -63,17 +67,18 @@ export function RehearsalBar({
 
 	const togglePause = (): void => {
 		const at = performance.now()
+		const pausing = !paused
 
-		if (clock.paused) {
-			clock.resume(at)
-			recorder?.resume(at)
-		} else {
+		if (pausing) {
 			clock.pause(at)
 			recorder?.pause(at)
+		} else {
+			clock.resume(at)
+			recorder?.resume(at)
 		}
 
-		setPaused(clock.paused)
-		setNow(at)
+		setPaused(pausing)
+		setTick(at)
 	}
 
 	const repeat = (): void => {
@@ -81,7 +86,7 @@ export function RehearsalBar({
 
 		clock.repeat(at)
 		recorder?.repeat(at)
-		setNow(at)
+		setTick(at)
 	}
 
 	return (

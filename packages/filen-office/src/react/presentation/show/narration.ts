@@ -1,4 +1,5 @@
 import type { ShapeNode, SlideRef } from "../../../core/presentation/model"
+import { PASSED_MS } from "./rehearsal"
 
 // Record Slide Show's narration: the microphone recorded slide by slide, each slide a whole file of its own (its own
 // recorder), paused and resumed with the rehearsal's timing; a slide recorded again (visited again, or Repeat) keeps
@@ -50,6 +51,9 @@ interface Segment {
 	readonly order: number
 	readonly recorder: TakeRecorder
 	readonly chunks: Blob[]
+	// Back from the end screen; `passed` once left again too soon to count as a visit.
+	readonly returned: boolean
+	passed: boolean
 	// Recorded time before the last resume; `since` is when recording last started (undefined while paused).
 	held: number
 	since: number | undefined
@@ -78,12 +82,13 @@ export class NarrationRecorder {
 		this.mimeType = mimeType
 	}
 
-	// A slide came on stage: the slide before it keeps its take, this one is recorded.
-	slide(slide: SlideRef, now: number): void {
+	// A slide came on stage: the slide before it keeps its take, this one is recorded. `returned`: back from the end
+	// screen to the last slide.
+	slide(slide: SlideRef, now: number, returned = false): void {
 		if (this.stopped) return
 
 		this.close(now)
-		this.open(slide, now)
+		this.open(slide, now, returned)
 	}
 
 	// The show left its slides (its end screen): nothing more is recorded until a slide comes on stage again.
@@ -175,13 +180,15 @@ export class NarrationRecorder {
 		for (const track of this.stream.getTracks()) track.stop()
 	}
 
-	private open(slide: SlideRef, now: number): void {
+	private open(slide: SlideRef, now: number, returned = false): void {
 		const recorder = this.make(this.mimeType)
 		const segment: Segment = {
 			slide,
 			order: this.next++,
 			recorder,
 			chunks: [],
+			returned,
+			passed: false,
 			held: 0,
 			since: this.paused ? undefined : now,
 			discarded: false
@@ -229,6 +236,7 @@ export class NarrationRecorder {
 		if (segment.since !== undefined) segment.held += now - segment.since
 
 		segment.since = undefined
+		segment.passed = segment.returned && segment.held < PASSED_MS
 
 		if (segment.recorder.state !== "inactive") segment.recorder.stop()
 	}
@@ -237,7 +245,7 @@ export class NarrationRecorder {
 	// none, so an earlier visit's take never outlives a later one.
 	private keep(segment: Segment): void {
 		// Takes stop in the order they were made; a later visit wins whatever order their events come in.
-		if ((this.latest.get(segment.slide) ?? -1) > segment.order) return
+		if (segment.passed || (this.latest.get(segment.slide) ?? -1) > segment.order) return
 
 		this.latest.set(segment.slide, segment.order)
 

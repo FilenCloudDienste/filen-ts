@@ -20,7 +20,8 @@ export type ShowEvent =
 			readonly next?: number | null
 	  }
 	| { readonly type: "step"; readonly index: number; readonly step: number }
-	| { readonly type: "screen"; readonly screen: ShowScreen }
+	// `returned`: back from the end screen to the slide left on stage; no slide event follows.
+	| { readonly type: "screen"; readonly screen: ShowScreen; readonly returned?: true }
 	| { readonly type: "notice"; readonly notice: PresentationNotice }
 	| { readonly type: "ended" }
 
