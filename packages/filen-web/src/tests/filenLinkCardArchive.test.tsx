@@ -2,7 +2,7 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { cleanup, fireEvent, render, screen } from "@testing-library/react"
-import { createElement } from "react"
+import { createElement, type ReactElement } from "react"
 import type { FilenPublicLink } from "@filen/shared"
 import type { PreviewOverlayProps } from "@/features/preview/components/previewOverlay"
 import "@/lib/i18n"
@@ -13,13 +13,18 @@ import "@/lib/i18n"
 
 const overlay = vi.hoisted(() => ({ props: [] as PreviewOverlayProps[] }))
 
-vi.mock("@/features/preview/components/previewOverlay", () => ({
-	PreviewOverlay: (props: PreviewOverlayProps) => {
-		overlay.props.push(props)
+// Portaled like the real overlay's dialog: its synthetic events still bubble through the React tree.
+vi.mock("@/features/preview/components/previewOverlay", async () => {
+	const { createPortal } = await import("react-dom")
 
-		return null
+	return {
+		PreviewOverlay: (props: PreviewOverlayProps) => {
+			overlay.props.push(props)
+
+			return createPortal(<p>previewed text</p>, document.body)
+		}
 	}
-}))
+})
 
 // Off by default (as in jsdom, which has no service worker): only the inline-media tests below turn it on.
 const stream = vi.hoisted(() => ({ available: false }))
@@ -33,6 +38,7 @@ vi.mock("@/features/preview/hooks/usePreviewStreamUrl", () => ({
 	usePreviewStreamUrl: () => ({ status: "success", url: "blob:stream", refetch: vi.fn() })
 }))
 
+import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger } from "@/components/ui/context-menu"
 import { FilenLinkCard } from "@/features/chats/components/thread/embeds/filenLinkCard"
 import { MAX_INLINE_EMBED_IMAGE_BYTES } from "@/features/chats/lib/embeds.logic"
 import type { ChatLinkResolution } from "@/features/chats/queries/chatMessageLinks"
@@ -41,7 +47,7 @@ import { mockLinkedFile } from "@/tests/fixtures/sdk"
 const URL = "https://app.filen.io/f/f1000000-0000-0000-0000-000000000000#key"
 const LINK: FilenPublicLink = { uuid: "f1000000-0000-0000-0000-000000000000", key: "key", type: "file" }
 
-function renderCard(name: string, downloadable = true, size = 1024n, mime = "application/octet-stream"): void {
+function cardElement(name: string, downloadable = true, size = 1024n, mime = "application/octet-stream"): ReactElement {
 	const linkedFile = mockLinkedFile({ name: { Decrypted: name }, mime: { Decrypted: mime }, size, downloadable })
 	const resolution: ChatLinkResolution = {
 		url: URL,
@@ -51,7 +57,11 @@ function renderCard(name: string, downloadable = true, size = 1024n, mime = "app
 		data: { type: "file", name, size, linkedFile }
 	}
 
-	render(createElement(FilenLinkCard, { url: URL, link: LINK, resolution }))
+	return createElement(FilenLinkCard, { url: URL, link: LINK, resolution })
+}
+
+function renderCard(...args: Parameters<typeof cardElement>): void {
+	render(cardElement(...args))
 }
 
 afterEach(() => {
@@ -157,5 +167,63 @@ describe("FilenLinkCard inline media size cap", () => {
 		renderCard("song.mp3", true, CAP + 1n, "audio/mpeg")
 
 		expect(document.querySelector("audio")).not.toBeNull()
+	})
+})
+
+describe("FilenLinkCard inline image that fails to load", () => {
+	function renderImage(): HTMLElement {
+		stream.available = true
+		renderCard("photo.png", true, 1024n, "image/png")
+
+		return screen.getByRole("img", { name: "photo.png" })
+	}
+
+	it("shows the file card in place of the broken image", () => {
+		fireEvent.error(renderImage())
+
+		expect(screen.queryByRole("img", { name: "photo.png" })).toBeNull()
+		expect(screen.getByText("1 KiB")).toBeTruthy()
+
+		fireEvent.click(screen.getByRole("button", { name: "Open preview of photo.png" }))
+
+		expect(overlay.props.at(-1)?.variant).toBe("links")
+	})
+
+	it("keeps a preview opened before the failure", () => {
+		const image = renderImage()
+
+		fireEvent.click(screen.getByRole("button", { name: "Open preview of photo.png" }))
+		fireEvent.error(image)
+
+		expect(screen.queryByRole("img", { name: "photo.png" })).toBeNull()
+		expect(screen.getByText("previewed text")).toBeTruthy()
+	})
+})
+
+describe("a right-click in the opened preview", () => {
+	it.each([
+		{ name: "report.pdf", mime: "application/pdf" },
+		{ name: "photo.png", mime: "image/png" }
+	])("keeps the browser's menu instead of opening the message's ($name)", ({ name, mime }) => {
+		stream.available = true
+		render(
+			<ContextMenu>
+				<ContextMenuTrigger>{cardElement(name, true, 1024n, mime)}</ContextMenuTrigger>
+				<ContextMenuContent>
+					<ContextMenuItem>Reply</ContextMenuItem>
+				</ContextMenuContent>
+			</ContextMenu>
+		)
+
+		const card = screen.getByRole("button", { name: `Open preview of ${name}` })
+
+		fireEvent.click(card)
+
+		// Not prevented: the browser shows its own menu.
+		expect(fireEvent.contextMenu(screen.getByText("previewed text"))).toBe(true)
+		expect(screen.queryByRole("menu")).toBeNull()
+
+		expect(fireEvent.contextMenu(card)).toBe(false)
+		expect(screen.getByRole("menu")).toBeTruthy()
 	})
 })

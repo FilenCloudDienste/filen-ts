@@ -20,7 +20,8 @@ const { kvStore, kvGetJson, kvSetJson, kvDelete } = await vi.hoisted(async () =>
 vi.mock("@/lib/storage/adapter", () => ({ kvGetJson, kvSetJson, kvDelete }))
 vi.mock("@/queries/client", () => ({ queryClient: new QueryClient() }))
 
-import { Sync } from "@/features/chats/lib/sync"
+import { Sync, sync } from "@/features/chats/lib/sync"
+import { removeInflightMessage } from "@/features/chats/lib/inflight"
 import { reconcileChatFollower, type RemoteChatEnqueue } from "@/features/chats/lib/sync.logic"
 import { useChatsInflightStore, type InflightChatMessages } from "@/features/chats/store/useChatsInflight"
 import {
@@ -454,5 +455,76 @@ describe("leader broadcasts — followers learn each commit as it lands", () => 
 		expect(ownId).toHaveLength(1)
 		expect(kvStore.get("inflightChatMessages")).toMatchObject({ "chat-a-a-a": { messages: [{ inflightId: ownId[0] }] } })
 		expect(inflightIdsOf(transport.broadcastState.mock.calls.at(-1)?.[0] ?? {}, "chat-a-a-a")).toEqual(ownId)
+	})
+})
+
+describe("removing a failed send — the other tabs drop it too", () => {
+	const chat = outboxChat("chat-a-a-a")
+	const first = optimistic("chat-a-a-a", "inf-1-1-1", 1n)
+	const second = optimistic("chat-a-a-a", "inf-2-2-2", 2n)
+
+	afterEach(() => {
+		sync.cancel()
+	})
+
+	// removeInflightMessage drives the module's own outbox.
+	async function failedLeader(...messages: (typeof first)[]): Promise<ReturnType<typeof mockTransport>> {
+		const transport = mockTransport()
+
+		sendChatMessage.mockRejectedValue(new Error("network"))
+		sync.attachTransport(transport)
+		sync.start()
+		await settle()
+
+		for (const message of messages) {
+			sync.ingestRemoteEnqueue({ chat, message })
+		}
+
+		await settle()
+
+		expect(useChatsInflightStore.getState().inflightErrors["inf-1-1-1"]).toBeDefined()
+		expect(inflightIdsOf(transport.broadcastState.mock.calls.at(-1)?.[0] ?? {}, "chat-a-a-a")).toEqual(messages.map(m => m.inflightId))
+		transport.broadcastState.mockClear()
+
+		return transport
+	}
+
+	// First: the module's outbox has never led yet, so a pass run here would hold it for good.
+	it("in a follower only asks the leader for a pass, and the tab still sends once promoted", async () => {
+		const transport = mockTransport()
+
+		sync.attachTransport(transport)
+		sync.startAsFollower()
+		sync.applyLeaderState(group("chat-a-a-a", first, second))
+
+		await removeInflightMessage({ chat, message: first })
+
+		expect(transport.broadcastState).not.toHaveBeenCalled()
+		expect(transport.sendExecuteNow).toHaveBeenCalledTimes(1)
+
+		await sync.enqueue({ chat: outboxChat("chat-b-b-b"), content: "b", sender: SENDER })
+		sync.promoteToLeader()
+		await settle()
+
+		expect(pushedChatUuids()).toEqual(["chat-b-b-b"])
+	})
+
+	it("broadcasts the emptied queue when it was the only send", async () => {
+		const transport = await failedLeader(first)
+
+		await removeInflightMessage({ chat, message: first })
+		await settle()
+
+		expect(transport.broadcastState.mock.calls.map(call => call[0])).toEqual([{}])
+		expect(kvStore.get("inflightChatMessages")).toBeUndefined()
+	})
+
+	it("broadcasts the queue without it before the sends behind it go out", async () => {
+		const transport = await failedLeader(first, second)
+
+		sendChatMessage.mockImplementation(() => new Promise(() => undefined))
+		await removeInflightMessage({ chat, message: first })
+
+		expect(transport.broadcastState.mock.calls.map(call => inflightIdsOf(call[0], "chat-a-a-a"))).toEqual([["inf-2-2-2"]])
 	})
 })

@@ -21,6 +21,7 @@ import { useReleaseOnUnmount } from "@/lib/media/useReleaseOnUnmount"
 import { useHoldPageWhilePlaying } from "@/lib/media/useHoldPageWhilePlaying"
 import { errorLabel } from "@/lib/i18n/errorLabel"
 import { noop } from "@/lib/utils"
+import { stopRowPropagation } from "@/lib/domEvents"
 import { useDeviceProfile } from "@/lib/useDeviceProfile"
 import { formatShortDate } from "@/lib/formatDate"
 import { EXTERNAL_LINK_REL } from "@/features/chats/components/thread/externalAnchor"
@@ -100,18 +101,24 @@ function LinkCardShell({
 
 // The single linked file in the SAME PreviewOverlay every owned drive file uses. `variant="links"`: the item is
 // neither owned nor a real tree member, and the item itself keeps the overlay's save path inert (readOnlyOrigin's
-// isLinkedEmbedItem check) as it keeps the menu off.
+// isLinkedEmbedItem check) as it keeps the menu off. The portaled overlay is still a React child of the message row, so
+// a right-click in it must not reach the row's context menu trigger.
 function LinkedPreviewOverlay({ item, downloadable, onClose }: { item: DriveItem; downloadable: boolean; onClose: () => void }) {
 	return (
-		<PreviewOverlay
-			variant="links"
-			items={[item]}
-			index={0}
-			onStep={noop}
-			onClose={onClose}
-			onItemRemoved={onClose}
-			downloadable={downloadable}
-		/>
+		<div
+			className="contents"
+			onContextMenu={stopRowPropagation}
+		>
+			<PreviewOverlay
+				variant="links"
+				items={[item]}
+				index={0}
+				onStep={noop}
+				onClose={onClose}
+				onItemRemoved={onClose}
+				downloadable={downloadable}
+			/>
+		</div>
 	)
 }
 
@@ -184,6 +191,8 @@ function FilenStreamedInlineMedia({
 	const [previewOpen, setPreviewOpen] = useState(false)
 	const result = usePreviewStreamUrl(item, name, contentType)
 	const [image, setImage] = useState<HTMLImageElement | null>(null)
+	// Kept as the URL: a new registration's image gets its own attempt.
+	const [failedUrl, setFailedUrl] = useState<string | null>(null)
 	const { uuid } = asDirectoryOrFile(item).data
 	// Seeded from the size memo, so a remounted row reserves its final frame from the first paint.
 	const [naturalSize, setNaturalSize] = useState(() => rememberedEmbedMediaSize(uuid))
@@ -231,29 +240,40 @@ function FilenStreamedInlineMedia({
 	}
 
 	// image — click opens the full overlay (zoom/pager chrome); video/audio above stay inline-only, native
-	// controls cover play/seek/fullscreen.
+	// controls cover play/seek/fullscreen. An image that fails to load leaves the rich card in the button's place
+	// only, so a preview opened before that stays open.
 	return (
 		<>
-			<button
-				type="button"
-				aria-label={t("chatEmbedOpenPreview", { name })}
-				onClick={() => {
-					setPreviewOpen(true)
-				}}
-				style={frameStyle}
-				className={cn(MEDIA_FRAME_CLASS, "focus-ring outline-none")}
-			>
-				<img
-					ref={setImage}
-					src={result.url}
-					alt={name}
-					loading="lazy"
-					onLoad={event => {
-						handleNaturalSize({ width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight })
+			{failedUrl === result.url ? (
+				fallback
+			) : (
+				<button
+					type="button"
+					aria-label={t("chatEmbedOpenPreview", { name })}
+					onClick={() => {
+						setPreviewOpen(true)
 					}}
-					className="absolute inset-0 size-full object-scale-down"
-				/>
-			</button>
+					style={frameStyle}
+					className={cn(MEDIA_FRAME_CLASS, "focus-ring outline-none")}
+				>
+					<img
+						ref={setImage}
+						src={result.url}
+						alt={name}
+						loading="lazy"
+						onLoad={event => {
+							handleNaturalSize({
+								width: event.currentTarget.naturalWidth,
+								height: event.currentTarget.naturalHeight
+							})
+						}}
+						onError={() => {
+							setFailedUrl(result.url)
+						}}
+						className="absolute inset-0 size-full object-scale-down"
+					/>
+				</button>
+			)}
 			{previewOpen ? (
 				<LinkedPreviewOverlay
 					item={item}

@@ -103,6 +103,10 @@ export async function removeInflightMessage({ chat, message }: { chat: Chat; mes
 		log.warn("chats-inflight", "removeInflightMessage flush failed — removed message may re-appear", message.inflightId, chat.uuid)
 	}
 
+	// Other tabs mirror the queue: they drop the message too, also when nothing is left for a pass to send (no-op in a
+	// single tab).
+	sync.broadcastState()
+
 	// A chat stops at a failed message that stays queued: the ones behind it go out now, not on the resend timer.
 	if (wasQueued && (useChatsInflightStore.getState().inflightMessages[chat.uuid]?.messages.length ?? 0) > 0) {
 		sync.executeNow()

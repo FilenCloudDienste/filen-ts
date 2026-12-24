@@ -164,6 +164,24 @@ describe("EmojiPicker", () => {
 		})
 	})
 
+	it.each([{ isComposing: true }, { keyCode: 229 }])("leaves the keys of an input method in the search field alone (%o)", async init => {
+		const search = await openPicker()
+
+		fireEvent.change(search, { target: { value: "rocket" } })
+		fireEvent.keyDown(search, { key: "ArrowDown", ...init })
+
+		expect(document.activeElement).toBe(search)
+
+		fireEvent.keyDown(search, { key: "Enter", ...init })
+
+		expect(onPick).not.toHaveBeenCalled()
+		expect(screen.getByRole("searchbox", { name: "Search emoji" })).toBe(search)
+
+		fireEvent.keyDown(search, { key: "Enter" })
+
+		expect(onPick).toHaveBeenCalledWith("🚀")
+	})
+
 	it("moves the active cell with the arrow keys", async () => {
 		await openPicker()
 

@@ -34,6 +34,7 @@ import { useVirtualList } from "@/lib/virtualList"
 import { loadEmojiRecents, useEmojiRecents } from "@/features/chats/store/useEmojiRecents"
 import type { ChatsKey } from "@/lib/i18n"
 import { cn } from "@filen/shared"
+import { isImeKeydown } from "@filen/shared/keymap"
 import { applySkinTone, SKIN_TONES, type SkinTone } from "@filen/shared/emojis/standard"
 import { Button } from "@/components/ui/button"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
@@ -126,6 +127,11 @@ function EmojiPickerBody({
 							setActiveIndex(0)
 						}}
 						onKeyDown={event => {
+							// An input method's own Enter and arrows choose its candidate.
+							if (isImeKeydown(event.nativeEvent)) {
+								return
+							}
+
 							if (event.key === "ArrowDown" && items.length > 0) {
 								event.preventDefault()
 								gridRef.current?.focus()
