@@ -6,7 +6,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { createElement, useState, type ReactNode } from "react"
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
-import type { Dir, DirSizeResponse, File } from "@filen/sdk-rs"
+import type { Dir, DirSizeResponse, File, FilePublicLink } from "@filen/sdk-rs"
 import { formatBytes } from "@filen/shared"
 import { testUuid } from "@/tests/support/uuid"
 import "@/lib/i18n"
@@ -17,7 +17,7 @@ const { viewport, stored, sdk } = vi.hoisted(() => ({
 	sdk: {
 		getItemInfo: vi.fn((_item: unknown) => Promise.resolve({ path: "Photos/", ancestors: [] })),
 		getDirSize: vi.fn<(dir: unknown) => Promise<DirSizeResponse>>(),
-		getFileLinkStatus: vi.fn(() => Promise.resolve(null)),
+		getFileLinkStatus: vi.fn<() => Promise<FilePublicLink | null>>(() => Promise.resolve(null)),
 		getDirectoryLinkStatus: vi.fn(() => Promise.resolve(null)),
 		listSharedOutRoot: vi.fn(() => Promise.resolve({ dirs: [], files: [] })),
 		readFileBytesRange: vi.fn((..._args: unknown[]) => new Promise<Uint8Array>(() => undefined)),
@@ -55,7 +55,7 @@ vi.mock("@tanstack/react-router", () => ({
 const { queryClient } = await import("@/queries/client")
 const { queryClientWrapper } = await import("@/tests/testQueryClient")
 const { narrowItem } = await import("@/features/drive/lib/item")
-const { directorySizeQueryKey } = await import("@/features/drive/queries/drive")
+const { directorySizeQueryKey, driveItemLinkStatusQueryKey } = await import("@/features/drive/queries/drive")
 const { DriveDetailsHost, DriveDetailsToggle } = await import("@/features/drive/components/detailsPanel")
 const { driveDetailsPanel, loadDriveDetailsPanelOpen, openDriveDetails } = await import("@/features/drive/store/useDriveDetailsPanel")
 const { useDriveStore } = await import("@/features/drive/store/useDriveStore")
@@ -274,6 +274,33 @@ describe("lazy reads", () => {
 		await waitFor(() => {
 			expect(sdk.cancelPreviewDownload).toHaveBeenCalledWith(token)
 		})
+	})
+})
+
+describe("public link", () => {
+	it("keeps the link and its copy button when a copy's fresh read of the status fails", async () => {
+		const item = file("linked", 10)
+		const link = { linkUuid: testUuid("link"), password: { type: "none" }, expiration: "never", downloadable: true, salt: "salt" }
+
+		sdk.getFileLinkStatus.mockResolvedValueOnce(link as unknown as FilePublicLink)
+		renderListing([item])
+
+		const copy = await screen.findByRole("button", { name: "Copy link" })
+
+		sdk.getFileLinkStatus.mockRejectedValueOnce(new Error("server error"))
+		// Read too long ago for a copy to trust.
+		queryClient.setQueryData(
+			driveItemLinkStatusQueryKey(item.data.uuid),
+			queryClient.getQueryData(driveItemLinkStatusQueryKey(item.data.uuid)),
+			{ updatedAt: 1_000 }
+		)
+		await act(async () => {
+			fireEvent.click(copy)
+			await new Promise(resolve => setTimeout(resolve, 0))
+		})
+
+		expect(queryClient.getQueryState(driveItemLinkStatusQueryKey(item.data.uuid))?.status).toBe("error")
+		expect(screen.getByRole("button", { name: "Copy link" })).toBeTruthy()
 	})
 })
 

@@ -41,15 +41,16 @@ export interface SearchStatusInput {
 // stall backstop) as ONE flag: the caller arms it with whichever duration fits the current state
 // (WATCHDOG_MS with no data yet, STALL_CEILING_MS once results exist), re-armed on every resync
 // heartbeat either way. Its effect on the derivation differs by that same state anyway — fatal
-// (terminal) with no data and no resync in flight, a soft finalize (settled) once anything is
-// actually converging or already on screen — so one flag reproduces both mobile states without a
-// second boolean.
+// (terminal) with no snapshot and no resync in flight, a soft finalize (settled) once anything is
+// actually converging or a snapshot has landed, an empty one included: a converged search with no
+// results goes silent, and the engine never repeats an identical snapshot. So one flag reproduces both
+// mobile states without a second boolean.
 export function deriveSearchStatus(input: SearchStatusInput): SearchStatus {
 	if (input.query.trim().length === 0) {
 		return "idle"
 	}
 
-	if (!input.live || input.rootDeleted || (input.watchdogTripped && input.resultCount === 0 && !input.resyncing)) {
+	if (!input.live || input.rootDeleted || (input.watchdogTripped && !input.hasSnapshot && !input.resyncing)) {
 		return "terminal"
 	}
 

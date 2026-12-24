@@ -3,6 +3,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { createElement } from "react"
+import { onlineManager } from "@tanstack/react-query"
 import type { File, UuidStr } from "@filen/sdk-rs"
 import "@/lib/i18n"
 
@@ -31,6 +32,7 @@ vi.mock("@/lib/keymap/kbd", async () => {
 
 import { narrowItem } from "@/features/drive/lib/item"
 import { queryClient } from "@/queries/client"
+import { copyItemLink } from "@/features/drive/lib/copyLink"
 import { errorLabel } from "@/lib/i18n/errorLabel"
 import { DriveDropdownMenuContent } from "@/features/drive/components/itemMenu"
 import { DropdownMenu, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
@@ -228,5 +230,78 @@ describe("item menu Copy link", () => {
 		expect(writeText).toHaveBeenCalledTimes(1)
 		expect(writeText.mock.calls[0]?.[0]).toContain(LINK_UUID)
 		expect(toastSuccess).toHaveBeenCalledTimes(1)
+	})
+
+	// Nothing reports a link that expired, or was disabled or replaced on another device.
+	describe("with a cached status too old to trust", () => {
+		const OLD = Date.now() - 24 * 60 * 60 * 1000
+		const NEW_LINK_UUID = "newl-0000-0000-0000-000000000000"
+
+		function seed(status: unknown, updatedAt: number): void {
+			queryClient.setQueryData(["drive", "linkStatus", FILE.data.uuid], status === null ? null : { type: "file", status }, {
+				updatedAt
+			})
+		}
+
+		async function copyLink(onItemAction: () => void): Promise<void> {
+			renderMenu(onItemAction)
+
+			await act(async () => {
+				fireEvent.click(screen.getByRole("menuitem", { name: "Copy link" }))
+				await settle()
+			})
+		}
+
+		it.each([
+			["a replaced link", LINK_STATUS, OLD],
+			["no link", null, OLD],
+			[
+				"a link whose expiry has passed since",
+				{ ...LINK_STATUS, expiration: "1h", expiresAt: BigInt(Date.now() - 1_000) },
+				Date.now()
+			]
+		])("reads the status again and copies the current link: %s", async (_, status, updatedAt) => {
+			const { write, writeText } = stubClipboard()
+
+			seed(status, updatedAt)
+			getFileLinkStatus.mockResolvedValueOnce({ ...LINK_STATUS, linkUuid: NEW_LINK_UUID })
+			await copyLink(vi.fn())
+
+			expect(getFileLinkStatus).toHaveBeenCalledTimes(1)
+			expect(writeText).not.toHaveBeenCalled()
+			expect(await (await write.mock.calls[0]?.[0][0]?.text)?.text()).toContain(NEW_LINK_UUID)
+			expect(toastSuccess).toHaveBeenCalledTimes(1)
+		})
+
+		it("opens the dialog when the link is gone", async () => {
+			const { writeText } = stubClipboard()
+			const onItemAction = vi.fn()
+
+			seed(LINK_STATUS, OLD)
+			getFileLinkStatus.mockResolvedValueOnce(undefined)
+			await copyLink(onItemAction)
+
+			expect(onItemAction).toHaveBeenCalledWith("link", [FILE])
+			expect(writeText).not.toHaveBeenCalled()
+			expect(toastSuccess).not.toHaveBeenCalled()
+		})
+
+		it("copies nothing offline", async () => {
+			const { writeText } = stubClipboard()
+
+			seed(LINK_STATUS, OLD)
+			onlineManager.setOnline(false)
+
+			try {
+				await copyItemLink(FILE, "copied", vi.fn())
+			} finally {
+				onlineManager.setOnline(true)
+			}
+
+			expect(getFileLinkStatus).not.toHaveBeenCalled()
+			expect(writeText).not.toHaveBeenCalled()
+			expect(toastError).toHaveBeenCalledTimes(1)
+			expect(toastSuccess).not.toHaveBeenCalled()
+		})
 	})
 })

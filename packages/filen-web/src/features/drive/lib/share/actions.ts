@@ -33,6 +33,7 @@ export async function shareItems(
 	onProgress: (progress: ShareProgress) => void
 ): Promise<BulkOutcome<DriveItem>> {
 	const nextPair = createShareProgress(items.length * contacts.length, onProgress)
+	let sharesSent = 0
 
 	const outcome = await runBulk(items, async item => {
 		const base = asDirectoryOrFile(item)
@@ -47,7 +48,14 @@ export async function shareItems(
 						? sdkApi.shareDirectory(base.data, contact, Comlink.proxy(pair.bytes), Comlink.proxy(pair.items))
 						: sdkApi.shareFile(base.data, contact)
 				)
+
+				sharesSent++
 			} catch (error) {
+				// The directory's own row and its children are posted together, so it may have landed before the failure.
+				if (base.type === "directory") {
+					sharesSent++
+				}
+
 				firstError ??= error
 			} finally {
 				pair.settle()
@@ -66,11 +74,11 @@ export async function shareItems(
 	// optimistically reconstructing a SharedRootItem (error-prone: the wasm result carries share
 	// context this side can't fully rebuild). Nested shared-out listings show an already-shared
 	// directory's own children and are unaffected by a new top-level share, so only the root is
-	// targeted. Skipped when nothing succeeded (nothing changed server-side). Fire-and-forget, same as
-	// renameItem's names-cache invalidation: invalidateQueries resolves even when the refetch it
-	// triggers fails (the query's own error state absorbs that), so it must not gate this helper's own
-	// success resolution.
-	if (outcome.succeeded.length > 0) {
+	// targeted. Skipped when no share can have gone through: an item that failed for one contact may still
+	// have reached another, who then has a row to show. Fire-and-forget, same as renameItem's
+	// names-cache invalidation: invalidateQueries resolves even when the refetch it triggers fails (the
+	// query's own error state absorbs that), so it must not gate this helper's own success resolution.
+	if (sharesSent > 0) {
 		void queryClient.invalidateQueries({ queryKey: driveListingQueryKey({ variant: "sharedOut", uuid: null }) })
 	}
 

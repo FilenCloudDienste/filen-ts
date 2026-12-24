@@ -87,11 +87,11 @@ describe("deriveSearchStatus", () => {
 		expect(deriveSearchStatus(base({ rootDeleted: true }))).toBe("terminal")
 	})
 
-	it("is terminal on a watchdog trip with no data and no resync in flight (a genuine wedge)", () => {
-		expect(deriveSearchStatus(base({ watchdogTripped: true, resultCount: 0, resyncing: false }))).toBe("terminal")
+	it("stays settled on a watchdog trip once an empty snapshot has landed: a converged search goes silent", () => {
+		expect(deriveSearchStatus(base({ watchdogTripped: true, resultCount: 0, resyncing: false, graceElapsed: true }))).toBe("settled")
 	})
 
-	it("is terminal on a watchdog trip even if no snapshot ever arrived — the fatal wedge still wins over the warming guard", () => {
+	it("is terminal on a watchdog trip when no snapshot ever arrived — the fatal wedge wins over the warming guard", () => {
 		expect(deriveSearchStatus(base({ hasSnapshot: false, watchdogTripped: true, resultCount: 0, resyncing: false }))).toBe("terminal")
 	})
 

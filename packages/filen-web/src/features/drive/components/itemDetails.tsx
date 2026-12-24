@@ -30,6 +30,7 @@ import { driveSelectionActions } from "@/features/drive/lib/selectionActions"
 import { useOfflineMarks } from "@/features/offline/lib/offlineStore"
 import { readImageDetails } from "@/features/drive/lib/imageDetails"
 import { imageDetailsQueryKey } from "@/features/drive/lib/imageDetails.logic"
+import { useCachedAncestors } from "@/features/drive/hooks/useCachedAncestors"
 import { useFileKindVerdict } from "@/features/drive/hooks/useFileKindVerdict"
 import {
 	directorySizeQueryOptions,
@@ -54,6 +55,7 @@ import {
 import { runBulkActivity } from "@/lib/activity/activity"
 import { copyText } from "@/lib/copyText"
 import { formatDateTime } from "@/lib/formatDate"
+import { blockingQueryError } from "@/queries/blockingError"
 import { errorLabel } from "@/lib/i18n/errorLabel"
 import { useIsOnline } from "@/lib/useIsOnline"
 import { CannotDecryptState } from "@/components/cannotDecryptState"
@@ -221,9 +223,9 @@ function ItemHero({
 	)
 }
 
-// The general card in filen-mobile's order. The Location path (getItemInfo) and a directory's recursive size are
-// remote and off for trash (`remoteInfoEnabled`: a trashed item's ancestry has nothing navigable to walk, and the
-// worker's calls stall rather than reject on it).
+// The general card in filen-mobile's order. The Location path (the cached listings where current, else getItemInfo) and
+// a directory's recursive size are off for trash (`remoteInfoEnabled`: a trashed item's ancestry has nothing navigable
+// to walk, and the worker's calls stall rather than reject on it).
 function GeneralRows({
 	item,
 	variant,
@@ -238,7 +240,11 @@ function GeneralRows({
 	onNavigate: (() => void) | undefined
 }) {
 	const { t } = useTranslation("drive")
-	const infoQuery = useItemInfoQuery(item.data, { enabled: remoteInfoEnabled && remoteReady })
+	const cached = useCachedAncestors(item, remoteInfoEnabled)
+	const cachedCurrent = cached?.current === true
+	const infoQuery = useItemInfoQuery(item.data, {
+		enabled: remoteInfoEnabled && remoteReady && cached !== undefined && !cachedCurrent
+	})
 	// A shared file reads as a file, a shared directory as a directory (asDirectoryOrFile) — the raw
 	// six-arm `item.type` would miss every shared arm in the branches below (see item.ts).
 	const base = asDirectoryOrFile(item)
@@ -248,10 +254,17 @@ function GeneralRows({
 	// The sharing counterparty on the two shared variants' root rows; the only place it survives once the listing
 	// row sheds its own label on a narrow card (see driveRow.tsx).
 	const shared = sharedIdentityLabel(item, variant)
-	const remoteLoading = remoteInfoEnabled && infoQuery.status === "pending"
-	const remoteError = remoteInfoEnabled && infoQuery.status === "error"
-	const path = infoQuery.status === "success" ? infoQuery.data.path : null
-	const ancestors = infoQuery.status === "success" ? infoQuery.data.ancestors : []
+	const remoteError = remoteInfoEnabled && !cachedCurrent && infoQuery.status === "error"
+	// An outdated chain only stands in until an answer read after it, and past one without a path (getItemInfo's failed
+	// walk). The path names the item itself last, as get_item_path's does.
+	const answered = infoQuery.data !== undefined && infoQuery.data.path !== null
+	const location =
+		cached && (cachedCurrent || !answered || infoQuery.dataUpdatedAt < cached.readAt)
+			? { path: [...cached.chain.map(ancestor => ancestor.name), driveItemName(item)].join("/"), ancestors: cached.chain }
+			: infoQuery.data
+	const remoteLoading = remoteInfoEnabled && location === undefined && infoQuery.status === "pending"
+	const path = location?.path ?? null
+	const ancestors = location?.ancestors ?? []
 	// An item at the drive root resolves an empty path string — the root label instead; a trailing slash (get_item_path
 	// ends every directory segment with one) is trimmed for display only, never from the uuid-based navigation target.
 	const pathLabel = path === "" ? t("driveMyDrive") : (path?.replace(/\/$/, "") ?? "")
@@ -413,6 +426,8 @@ function PhotoSection({ item, remoteReady }: { item: DriveItem; remoteReady: boo
 function LinkSection({ item, remoteReady, onOpenDialog }: { item: DriveItem; remoteReady: boolean; onOpenDialog: OpenDialog }) {
 	const { t } = useTranslation("drive")
 	const query = useQuery({ ...driveItemLinkStatusQueryOptions(item), enabled: remoteReady, staleTime: LINK_STATUS_STALE_MS })
+	// Copy link reads the same entry again: a failure of that, which its toast says, keeps the link it failed to refresh.
+	const error = blockingQueryError(query)
 
 	function openDialog(): void {
 		onOpenDialog("link")
@@ -423,10 +438,10 @@ function LinkSection({ item, remoteReady, onOpenDialog }: { item: DriveItem; rem
 			title={t("driveDetailsPublicLink")}
 			action={<ManageButton onClick={openDialog} />}
 		>
-			{query.status === "pending" ? (
+			{error !== null ? (
+				<p className="text-sm text-destructive">{errorLabel(error)}</p>
+			) : query.data === undefined ? (
 				<LoadingRow />
-			) : query.status === "error" ? (
-				<p className="text-sm text-destructive">{errorLabel(query.error)}</p>
 			) : query.data === null ? (
 				<p className="text-sm text-muted-foreground">{t("driveDetailsLinkOff")}</p>
 			) : (
@@ -450,8 +465,9 @@ function LinkSection({ item, remoteReady, onOpenDialog }: { item: DriveItem; rem
 	)
 }
 
-// Who the item is shared with, from the Shared by me root listing (one read serves every item, and the socket keeps
-// it current for the session), each recipient removable. The share picker adds more.
+// Who the item is shared with, from the Shared by me root listing (one read serves every item; no socket event covers
+// shares, so it reads again on every mount and focus, and after a share), each recipient removable. The share picker
+// adds more.
 function SharedWithSection({ item, remoteReady, onOpenDialog }: { item: DriveItem; remoteReady: boolean; onOpenDialog: OpenDialog }) {
 	const { t } = useTranslation(["drive", "common"])
 	const isOnline = useIsOnline()

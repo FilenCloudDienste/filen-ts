@@ -130,7 +130,9 @@ describe("useDriveSearch — grace window", () => {
 
 describe("useDriveSearch — watchdog ceilings", () => {
 	// One flag, two durations: fatal while nothing has landed, a soft finalize once results exist.
-	it("collapses to terminal only after the full pre-result ceiling", async () => {
+	it("collapses an open that never answers to terminal, only after the full pre-result ceiling", async () => {
+		searchOpen.mockImplementation(() => new Promise(() => undefined))
+
 		const { result } = renderHook(() => useDriveSearch(null, true))
 
 		await typeQuery(result.current.setInput)
@@ -139,13 +141,35 @@ describe("useDriveSearch — watchdog ceilings", () => {
 			await vi.advanceTimersByTimeAsync(WATCHDOG_MS - 1)
 		})
 
-		expect(result.current.status).toBe("settled")
+		expect(result.current.status).toBe("warming")
 
 		await act(async () => {
 			await vi.advanceTimersByTimeAsync(1)
 		})
 
 		expect(result.current.status).toBe("terminal")
+	})
+
+	// The engine never repeats an identical snapshot, so nothing re-arms the ceiling after a delivered empty one.
+	it("keeps a converged search with no results settled past the ceiling, and a later query with none too", async () => {
+		const { result } = renderHook(() => useDriveSearch(null, true))
+
+		await typeQuery(result.current.setInput)
+
+		await act(async () => {
+			await vi.advanceTimersByTimeAsync(WATCHDOG_MS + 1)
+		})
+
+		expect(result.current.status).toBe("settled")
+
+		await typeQuery(result.current.setInput, "invoice")
+
+		await act(async () => {
+			await vi.advanceTimersByTimeAsync(WATCHDOG_MS)
+		})
+
+		expect(searchSetName).toHaveBeenCalledExactlyOnceWith("invoice")
+		expect(result.current.status).toBe("settled")
 	})
 
 	it("uses the shorter stall backstop once results are on screen, and finalizes instead of failing", async () => {
@@ -175,6 +199,8 @@ describe("useDriveSearch — watchdog ceilings", () => {
 	// A first index over a large account can legitimately take minutes and the engine's pushes are lossy,
 	// so a live heartbeat must re-arm the ceiling rather than let a slow search collapse to terminal.
 	it("a heartbeat pushes the ceiling out — a slow but live search is never misreported as dead", async () => {
+		searchOpen.mockImplementation(() => new Promise(() => undefined))
+
 		const { result } = renderHook(() => useDriveSearch(null, true))
 
 		await typeQuery(result.current.setInput)

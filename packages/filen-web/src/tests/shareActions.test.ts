@@ -286,15 +286,37 @@ describe("shareItems", () => {
 		expect(invalidateSpy).toHaveBeenCalledExactlyOnceWith({ queryKey: sharedOutRoot() })
 	})
 
-	it("does NOT invalidate when every item failed (nothing changed server-side)", async () => {
+	it("invalidates once when a share reached one contact but failed for another, though no item succeeded", async () => {
+		const file = mockFileItem({ uuid: testUuid("f") })
+		const invalidateSpy = vi.spyOn(testQueryClient, "invalidateQueries")
+		shareFile.mockResolvedValueOnce(undefined).mockRejectedValueOnce(sdkDto("Forbidden"))
+
+		const outcome = await shareItems([file], [mockContact("good"), mockContact("bad")], noop)
+
+		expect(outcome.succeeded).toEqual([])
+		expect(invalidateSpy).toHaveBeenCalledExactlyOnceWith({ queryKey: sharedOutRoot() })
+	})
+
+	it("does NOT invalidate when every file failed (nothing changed server-side)", async () => {
+		const file = mockFileItem({ uuid: testUuid("f") })
+		const invalidateSpy = vi.spyOn(testQueryClient, "invalidateQueries")
+		shareFile.mockRejectedValueOnce(sdkDto("Forbidden"))
+
+		const outcome = await shareItems([file], [mockContact("alice")], noop)
+
+		expect(outcome.succeeded).toEqual([])
+		expect(invalidateSpy).not.toHaveBeenCalled()
+	})
+
+	it("invalidates once when a directory's only share failed: its root row may have been made first", async () => {
 		const dir = mockDirItem({ uuid: testUuid("d") })
 		const invalidateSpy = vi.spyOn(testQueryClient, "invalidateQueries")
-		shareDirectory.mockRejectedValue(sdkDto("Forbidden"))
+		shareDirectory.mockRejectedValueOnce(sdkDto("Forbidden"))
 
 		const outcome = await shareItems([dir], [mockContact("alice")], noop)
 
 		expect(outcome.succeeded).toEqual([])
-		expect(invalidateSpy).not.toHaveBeenCalled()
+		expect(invalidateSpy).toHaveBeenCalledExactlyOnceWith({ queryKey: sharedOutRoot() })
 	})
 
 	it("resolves to an empty split on an empty selection without calling the worker or invalidating", async () => {
