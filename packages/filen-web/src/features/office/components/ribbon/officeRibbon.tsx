@@ -1,6 +1,7 @@
 import {
 	useEffect,
 	useEffectEvent,
+	useLayoutEffect,
 	useRef,
 	useState,
 	type KeyboardEvent as ReactKeyboardEvent,
@@ -13,6 +14,7 @@ import { Popover as PopoverPrimitive } from "@base-ui/react/popover"
 import { Tabs } from "@base-ui/react/tabs"
 import { ChevronDownIcon, ChevronUpIcon, MoreHorizontalIcon, type LucideIcon } from "lucide-react"
 import { cn } from "@filen/shared"
+import { isImeKeydown } from "@filen/shared/keymap"
 import { Button } from "@/components/ui/button"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { SuspendDragRegions } from "@/components/ui/suspendDragRegions"
@@ -57,12 +59,14 @@ export interface RibbonGroup {
 	readonly label: string
 	// The collapsed group's button.
 	readonly icon: LucideIcon
-	// px in full (its controls, not its divider).
+	// px in full (its controls, not its divider), until the row has measured it: labels take more in some languages.
 	readonly width: number
 	// Higher stays longer in the row; Infinity never leaves it.
 	readonly priority: number
 	// One control already: never collapses into a dropdown of its own.
 	readonly single?: boolean
+	// What the shown text depends on, for a group whose labels switch with a state: each is measured on its own.
+	readonly contentKey?: string
 	readonly content: ReactNode
 }
 
@@ -79,14 +83,13 @@ export interface OfficeRibbonProps {
 	// Badges and the zoom, at the tab row's end.
 	status?: ReactNode
 	groups: readonly RibbonGroup[]
-	// Shown in place of the groups (the find field).
+	// Shown in place of the groups (the find field), under the tabs even while the ribbon shows tabs only.
 	replacement?: ReactNode
 }
 
-const DIVIDER_WIDTH = 11
+// The line, its margins and the row's gap on both sides.
+const DIVIDER_WIDTH = 13
 const COLLAPSED_WIDTH = 44
-// The command row's padding.
-const ROW_PADDING = 16
 
 function Divider() {
 	return (
@@ -110,8 +113,9 @@ function ranCommand(event: MouseEvent): boolean {
 }
 
 // A popup of the ribbon (a collapsed group, the overflow, the peeked command row): closed by a command run in it,
-// which leaves focus where the command put it (the document), else where it was before the popup opened.
-function useRibbonPopup(): {
+// which leaves focus where the command put it (the document), else where it was before the popup opened. One no
+// longer `available` closes and leaves focus to what took its place.
+function useRibbonPopup(available = true): {
 	open: boolean
 	setOpen: (open: boolean) => void
 	onClick: (event: MouseEvent) => void
@@ -121,6 +125,10 @@ function useRibbonPopup(): {
 	const [open, setOpenState] = useState(false)
 	const beforeRef = useRef<HTMLElement | null>(null)
 	const ranRef = useRef(false)
+
+	if (open && !available) {
+		setOpenState(false)
+	}
 
 	return {
 		open,
@@ -159,6 +167,7 @@ function useRibbonPopup(): {
 			if (
 				event.key !== "Escape" ||
 				event.defaultPrevented ||
+				isImeKeydown(event.nativeEvent) ||
 				event.ctrlKey ||
 				event.metaKey ||
 				event.altKey ||
@@ -173,6 +182,10 @@ function useRibbonPopup(): {
 			setOpenState(false)
 		},
 		finalFocus: () => {
+			if (!available) {
+				return false
+			}
+
 			if (!ranRef.current) {
 				return true
 			}
@@ -304,14 +317,64 @@ function Overflow({ groups }: { groups: readonly RibbonGroup[] }) {
 	)
 }
 
+// A group shown with all its controls, reporting the width they take: before its first paint, so the row is never seen
+// unfitted, and when its content, the language or the font changes it.
+function FullGroup({
+	group,
+	groupKey,
+	sizeKey,
+	onWidth
+}: {
+	group: RibbonGroup
+	groupKey: string
+	sizeKey: string
+	onWidth: (groupKey: string, sizeKey: string, width: number) => void
+}) {
+	const ref = useRef<HTMLDivElement>(null)
+
+	useLayoutEffect(() => {
+		if (ref.current === null) return undefined
+
+		const report = (width: number): void => {
+			// 0: not laid out.
+			if (width > 0) onWidth(groupKey, sizeKey, width)
+		}
+		const observer = new ResizeObserver(entries => {
+			report(entries[0]?.contentRect.width ?? 0)
+		})
+
+		report(ref.current.getBoundingClientRect().width)
+		observer.observe(ref.current)
+
+		return () => {
+			observer.disconnect()
+		}
+	}, [groupKey, sizeKey, onWidth])
+
+	return (
+		<div
+			ref={ref}
+			role="group"
+			aria-label={group.label}
+			data-ribbon-group={group.id}
+			className="flex shrink-0 items-center gap-0.5"
+		>
+			{group.content}
+		</div>
+	)
+}
+
 export function CommandRow({
 	commandsLabel,
+	tab,
 	groups,
 	replacement,
 	phone,
 	className
 }: {
 	commandsLabel: string
+	// The tab the groups are of: tabs reuse group ids.
+	tab?: string
 	groups: readonly RibbonGroup[]
 	replacement: ReactNode
 	// usePhoneWidth: groups skip collapsing.
@@ -320,11 +383,29 @@ export function CommandRow({
 }) {
 	const [row, setRow] = useState<HTMLDivElement | null>(null)
 	const { width } = useElementSize(row)
+	const { i18n } = useTranslation()
+	const language = i18n.language
+	// The groups' measured widths: the last by group, and by group and content. A group keeps them while it is
+	// collapsed, or it would come back only to collapse again.
+	const [measured, setMeasured] = useState<ReadonlyMap<string, number>>(() => new Map())
+	const onWidth = (group: string, content: string, px: number): void => {
+		setMeasured(previous =>
+			previous.get(group) === px && previous.get(content) === px ? previous : new Map(previous).set(group, px).set(content, px)
+		)
+	}
+	// A group whose estimate changes shows other controls.
+	const groupKey = (group: RibbonGroup): string => [language, tab, group.id, group.width].join(" ")
+	const sizeKey = (group: RibbonGroup): string =>
+		group.contentKey === undefined ? groupKey(group) : `${groupKey(group)} ${group.contentKey}`
+	// Content not measured yet is given the room of what the group last showed, if that is less than its estimate: shown
+	// in full it is measured before it is painted.
+	const groupWidth = (group: RibbonGroup): number =>
+		measured.get(sizeKey(group)) ?? Math.min(group.width, measured.get(groupKey(group)) ?? Infinity)
 	const states = ribbonFit(
-		width - ROW_PADDING,
+		width,
 		groups.map((group, index) => ({
 			id: group.id,
-			width: group.width + (index > 0 ? DIVIDER_WIDTH : 0),
+			width: groupWidth(group) + (index > 0 ? DIVIDER_WIDTH : 0),
 			collapsedWidth: group.single === true ? null : COLLAPSED_WIDTH + (index > 0 ? DIVIDER_WIDTH : 0),
 			priority: group.priority
 		})),
@@ -337,6 +418,7 @@ export function CommandRow({
 	return (
 		<div
 			ref={setRow}
+			data-ribbon-fitted={width > 0 ? "" : undefined}
 			// A replacement (the find bar) may wrap on a phone: the row grows with it rather than clipping its second line.
 			className={cn("flex min-h-10 min-w-0 items-center px-2", replacement != null && "py-1", className)}
 		>
@@ -354,14 +436,12 @@ export function CommandRow({
 							{state(group) === "collapsed" ? (
 								<CollapsedGroup group={group} />
 							) : (
-								<div
-									role="group"
-									aria-label={group.label}
-									data-ribbon-group={group.id}
-									className="flex shrink-0 items-center gap-0.5"
-								>
-									{group.content}
-								</div>
+								<FullGroup
+									group={group}
+									groupKey={groupKey(group)}
+									sizeKey={sizeKey(group)}
+									onWidth={onWidth}
+								/>
 							)}
 						</div>
 					))}
@@ -391,9 +471,10 @@ interface KeyTipLayer {
 	readonly badges: readonly KeyTipBadge[] | null
 }
 
-// A command's target in the row: a group's controls, a collapsed group's button and the overflow's.
+// A command's target in the row: a group's controls, a collapsed group's button and the overflow's. Not the input a
+// select or combobox hides beside its trigger.
 const KEYTIP_CONTROL =
-	'button, input, select, textarea, [role="button"], [role="combobox"], [role="checkbox"], [role="switch"], [role="radio"]'
+	'button, input:not([aria-hidden="true"]), select, textarea, [role="button"], [role="combobox"], [role="checkbox"], [role="switch"], [role="radio"]'
 const KEYTIP_FIELD = 'input, select, textarea, [role="combobox"]'
 
 function keyTipTargetShown(element: HTMLElement): DOMRect | null {
@@ -629,18 +710,26 @@ function RibbonKeyTips({
 		}
 	}, [active])
 
-	// The level's targets are measured once they are laid out (the picked tab's row rendered, a collapsed ribbon's shown).
+	// The level's targets are measured once they are laid out (the picked tab's row rendered, a collapsed ribbon's shown),
+	// a row just shown only once its groups are fitted: a target taken earlier may be gone from it.
 	const level = layer?.level
 	const measured = layer?.badges != null
 
 	useEffect(() => {
 		if (level === undefined || measured || root === null || (level === "commands" && panel === null)) return undefined
 
-		const frame = requestAnimationFrame(() => {
+		const measure = (): void => {
+			if (level === "commands" && panel?.querySelector("[data-ribbon-fitted]") === null) {
+				frame = requestAnimationFrame(measure)
+
+				return
+			}
+
 			const badges = level === "tabs" || panel === null ? tabBadges(root, tabs) : commandBadges(panel)
 
 			setLayer(previous => (previous?.level === level && previous.badges === null ? { ...previous, badges } : previous))
-		})
+		}
+		let frame = requestAnimationFrame(measure)
 
 		return () => {
 			cancelAnimationFrame(frame)
@@ -710,10 +799,13 @@ export function OfficeRibbon(props: OfficeRibbonProps) {
 	const [tabRow, setTabRow] = useState<HTMLDivElement | null>(null)
 	const [root, setRoot] = useState<HTMLDivElement | null>(null)
 	const [panel, setPanel] = useState<HTMLDivElement | null>(null)
+	// What replaces the commands has the row in place even then: it is not a tab's, and stays until it is closed.
+	const tabsOnly = collapsed && props.replacement == null
 	// Show tabs only: the command row a clicked tab shows over the content until a command runs or focus leaves.
-	const peek = useRibbonPopup()
-	const peeking = collapsed && peek.open
+	const peek = useRibbonPopup(tabsOnly)
 	const setPeek = peek.setOpen
+	// Whether the row showed as a press on a tab began: the press closes it (outside press, focus out) before the click.
+	const pressedOpenRef = useRef(false)
 	// A tab chosen from the keyboard takes focus into the row it shows.
 	const [peekFocus, setPeekFocus] = useState(false)
 	// The tab list scrolls when a narrow screen has no room for every tab; the clipped sides fade out as the cue.
@@ -764,6 +856,7 @@ export function OfficeRibbon(props: OfficeRibbonProps) {
 		>
 			<CommandRow
 				commandsLabel={props.commandsLabel}
+				tab={props.tab}
 				groups={props.groups}
 				replacement={props.replacement}
 				phone={phone}
@@ -789,7 +882,7 @@ export function OfficeRibbon(props: OfficeRibbonProps) {
 					if (tab !== props.tab) props.onTab(tab)
 
 					// Show tabs only: the picked tab's row shows, focus staying in the document until a command runs.
-					if (collapsed) {
+					if (tabsOnly) {
 						setPeekFocus(false)
 						setPeek(true)
 					}
@@ -800,7 +893,7 @@ export function OfficeRibbon(props: OfficeRibbonProps) {
 			/>
 			<div
 				ref={setTabRow}
-				className={cn("flex h-9 items-center gap-1 px-2", !collapsed && "border-b border-border/60")}
+				className={cn("flex h-9 items-center gap-1 px-2", !tabsOnly && "border-b border-border/60")}
 			>
 				{props.file}
 				<Tabs.List
@@ -831,10 +924,17 @@ export function OfficeRibbon(props: OfficeRibbonProps) {
 								"shrink-0 border-b-2 border-transparent px-2.5 text-sm whitespace-nowrap text-muted-foreground outline-none hover:text-foreground focus-visible:rounded-md focus-visible:ring-3 focus-visible:ring-ring/30 aria-selected:border-primary aria-selected:font-medium aria-selected:text-foreground",
 								tab.contextual === true && "text-primary aria-selected:text-primary"
 							)}
+							onPointerDown={() => {
+								pressedOpenRef.current = peek.open
+							}}
+							onClickCapture={event => {
+								// From the keyboard: no press before it.
+								if (event.detail === 0) pressedOpenRef.current = peek.open
+							}}
 							onClick={event => {
-								if (collapsed) {
+								if (tabsOnly) {
 									setPeekFocus(event.detail === 0)
-									setPeek(!(peek.open && tab.id === props.tab))
+									setPeek(!(pressedOpenRef.current && tab.id === props.tab))
 								}
 							}}
 						>
@@ -851,7 +951,6 @@ export function OfficeRibbon(props: OfficeRibbonProps) {
 								variant="ghost"
 								size="icon-xs"
 								aria-label={collapsed ? t("previewOfficeRibbonExpand") : t("previewOfficeRibbonCollapse")}
-								aria-pressed={collapsed}
 								className="shrink-0"
 								onMouseDown={keepFocus}
 								onClick={() => {
@@ -871,7 +970,7 @@ export function OfficeRibbon(props: OfficeRibbonProps) {
 			</div>
 			{collapsed ? (
 				<PopoverPrimitive.Root
-					open={peeking}
+					open={peek.open}
 					onOpenChange={setPeek}
 				>
 					<PopoverPrimitive.Portal>
@@ -884,15 +983,15 @@ export function OfficeRibbon(props: OfficeRibbonProps) {
 								finalFocus={peek.finalFocus}
 								className="border-b border-border bg-background shadow-md outline-none"
 								onClick={peek.onClick}
+								onKeyDownCapture={peek.onKeyDownCapture}
 							>
-								{row}
+								{tabsOnly ? row : null}
 							</PopoverPrimitive.Popup>
 						</RibbonPeekPositioner>
 					</PopoverPrimitive.Portal>
 				</PopoverPrimitive.Root>
-			) : (
-				row
-			)}
+			) : null}
+			{tabsOnly ? null : row}
 		</Tabs.Root>
 	)
 }

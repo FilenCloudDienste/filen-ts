@@ -471,6 +471,7 @@ export function docxReviewGroups(
 			icon: LockIcon,
 			width: track ? 300 : 150,
 			priority: 2,
+			contentKey: protection.mode,
 			content: (
 				<DocxProtectButtons
 					controls={protection}

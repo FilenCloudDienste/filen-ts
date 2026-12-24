@@ -2275,6 +2275,7 @@ export function SheetToolbar({ model, disabled, formats, onFormat, actions, pain
 					icon: StickyNoteIcon,
 					width: 110 + 2 * BUTTON,
 					priority: 3,
+					contentKey: String(note?.exists === true),
 					content: (
 						<>
 							<RibbonButton
@@ -2309,6 +2310,7 @@ export function SheetToolbar({ model, disabled, formats, onFormat, actions, pain
 					icon: ShieldCheckIcon,
 					width: 290,
 					priority: 2,
+					contentKey: `${String(sheetProtected)} ${String(structureLocked)}`,
 					content: (
 						<>
 							<RibbonButton

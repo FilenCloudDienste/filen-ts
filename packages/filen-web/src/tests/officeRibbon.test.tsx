@@ -1,11 +1,11 @@
 // @vitest-environment happy-dom
 
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { BoldIcon, ClipboardIcon, PilcrowIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
-import "@/lib/i18n"
+import { i18n } from "@/lib/i18n"
 
 // The office editors' ribbon on its own: tabs over one row of the selected tab's groups, the row one Tab stop that the
 // arrow keys move through, groups collapsing into dropdowns and then the overflow menu as the row narrows, and Show
@@ -37,8 +37,48 @@ const TABS = [
 	{ id: "table", label: "Table", contextual: true }
 ]
 
+// The find field as the editors pass it: focused as it opens, Escape in it closes it.
+function FindField({ onClose }: { onClose: () => void }) {
+	const ref = useRef<HTMLInputElement>(null)
+
+	useEffect(() => {
+		ref.current?.focus()
+	}, [])
+
+	return (
+		<div>
+			<input
+				ref={ref}
+				type="search"
+				aria-label="Find"
+				onKeyDown={event => {
+					if (event.key === "Escape" && !event.defaultPrevented) {
+						event.preventDefault()
+						onClose()
+					}
+				}}
+			/>
+			<Button aria-label="Next">Next</Button>
+		</div>
+	)
+}
+
 function Harness({ onCommand }: { onCommand: (name: string) => void }) {
 	const [tab, setTab] = useState("home")
+	const [finding, setFinding] = useState(false)
+
+	useEffect(() => {
+		const find = (): void => {
+			setFinding(true)
+		}
+
+		window.addEventListener("test-find", find)
+
+		return () => {
+			window.removeEventListener("test-find", find)
+		}
+	}, [])
+
 	const command = (name: string, disabled = false) => (
 		<Button
 			key={name}
@@ -61,6 +101,15 @@ function Harness({ onCommand }: { onCommand: (name: string) => void }) {
 			onTab={setTab}
 			file={<button data-ribbon-file>File</button>}
 			status={<span>Status</span>}
+			replacement={
+				finding ? (
+					<FindField
+						onClose={() => {
+							setFinding(false)
+						}}
+					/>
+				) : undefined
+			}
 			groups={
 				tab === "home"
 					? [
@@ -97,7 +146,29 @@ function Harness({ onCommand }: { onCommand: (name: string) => void }) {
 								content: [command("Center")]
 							}
 						]
-					: [{ id: "tables", label: "Tables", icon: ClipboardIcon, width: 80, priority: 1, content: command("Table") }]
+					: [
+							{
+								id: "tables",
+								label: "Tables",
+								icon: ClipboardIcon,
+								width: 80,
+								priority: 1,
+								content: [
+									command("Table"),
+									<Button
+										key="find"
+										aria-label="Find in document"
+										onClick={() => {
+											setFinding(true)
+										}}
+									/>,
+									<input
+										key="size"
+										aria-label="Size"
+									/>
+								]
+							}
+						]
 			}
 		/>
 	)
@@ -115,6 +186,58 @@ function commands(): HTMLElement {
 	return screen.getByRole("toolbar", { name: "Commands" })
 }
 
+function openFind(): void {
+	act(() => {
+		window.dispatchEvent(new Event("test-find"))
+	})
+}
+
+// Lays the groups shown in full out at `widths` px, as the browser's ResizeObserver reports them; resize() reports again.
+function layOutGroups(widths: Record<string, number>): { resize: () => void } {
+	const observed = new Map<Element, (width: number) => void>()
+	const report = (element: Element): void => {
+		const id = element.getAttribute("role") === "group" ? element.getAttribute("data-ribbon-group") : null
+
+		if (id !== null) observed.get(element)?.(widths[id] ?? 0)
+	}
+
+	vi.stubGlobal(
+		"ResizeObserver",
+		class {
+			readonly #callback: ResizeObserverCallback
+			readonly #elements = new Set<Element>()
+
+			constructor(callback: ResizeObserverCallback) {
+				this.#callback = callback
+			}
+
+			observe(element: Element): void {
+				this.#elements.add(element)
+				observed.set(element, width => {
+					this.#callback([{ contentRect: new DOMRect(0, 0, width, 28) } as ResizeObserverEntry], this)
+				})
+				report(element)
+			}
+
+			unobserve(element: Element): void {
+				observed.delete(element)
+			}
+
+			disconnect(): void {
+				for (const element of this.#elements) observed.delete(element)
+			}
+		}
+	)
+
+	return {
+		resize: () => {
+			act(() => {
+				for (const element of [...observed.keys()]) report(element)
+			})
+		}
+	}
+}
+
 afterEach(() => {
 	cleanup()
 	size.width = 2000
@@ -122,6 +245,7 @@ afterEach(() => {
 		setRibbonCollapsed(false)
 	})
 	vi.restoreAllMocks()
+	vi.unstubAllGlobals()
 })
 
 describe("OfficeRibbon", () => {
@@ -292,9 +416,9 @@ describe("OfficeRibbon", () => {
 
 		fireEvent.keyDown(document, { key: "F1", code: "F1", ctrlKey: true })
 		expect(await screen.findByRole("toolbar", { name: "Commands" })).toBeTruthy()
-		expect(screen.getByRole("button", { name: "Show tabs only" }).getAttribute("aria-pressed")).toBe("false")
+		expect(screen.getByRole("button", { name: "Show tabs only" }).hasAttribute("aria-pressed")).toBe(false)
 		fireEvent.keyDown(document, { key: "F1", code: "F1", ctrlKey: true })
-		expect(screen.getByRole("button", { name: "Always show the ribbon" }).getAttribute("aria-pressed")).toBe("true")
+		expect(screen.getByRole("button", { name: "Always show the ribbon" }).hasAttribute("aria-pressed")).toBe(false)
 	})
 
 	it("follows a rebound ribbon key, the old one no longer toggling", async () => {
@@ -302,11 +426,255 @@ describe("OfficeRibbon", () => {
 		await act(() => setUserCombo("office.toggleRibbon", "mod+shift+f1"))
 
 		fireEvent.keyDown(document, { key: "F1", code: "F1", ctrlKey: true })
-		expect(screen.getByRole("button", { name: "Show tabs only" }).getAttribute("aria-pressed")).toBe("false")
+		expect(screen.getByRole("button", { name: "Show tabs only" }).hasAttribute("aria-pressed")).toBe(false)
 		fireEvent.keyDown(document, { key: "F1", code: "F1", ctrlKey: true, shiftKey: true })
-		expect(screen.getByRole("button", { name: "Always show the ribbon" }).getAttribute("aria-pressed")).toBe("true")
+		expect(screen.getByRole("button", { name: "Always show the ribbon" }).hasAttribute("aria-pressed")).toBe(false)
 
 		await act(() => clearUserCombo("office.toggleRibbon"))
+	})
+
+	it("shows the find field under the tabs while it shows tabs only, and only the tabs once it closes", async () => {
+		renderRibbon()
+		act(() => {
+			setRibbonCollapsed(true)
+		})
+		openFind()
+
+		const field = screen.getByRole("searchbox", { name: "Find" })
+
+		expect(document.activeElement).toBe(field)
+		// Its buttons and the tabs leave it there.
+		fireEvent.click(screen.getByRole("button", { name: "Next" }))
+		fireEvent.click(screen.getByRole("tab", { name: "Insert" }))
+		await act(() => new Promise(resolve => setTimeout(resolve, 50)))
+		expect(screen.getByRole("searchbox", { name: "Find" })).toBe(field)
+
+		// Nothing pops up when it closes.
+		fireEvent.keyDown(field, { key: "Escape" })
+		await act(() => new Promise(resolve => setTimeout(resolve, 50)))
+		expect(screen.queryByRole("searchbox", { name: "Find" })).toBeNull()
+		expect(screen.queryByRole("toolbar", { name: "Commands" })).toBeNull()
+
+		// A tab shows its commands again.
+		fireEvent.click(screen.getByRole("tab", { name: "Insert" }))
+		expect(await screen.findByRole("toolbar", { name: "Commands" })).toBeTruthy()
+	})
+
+	it("gives the find field the focus when it is opened from a tab's shown row, by its command or by the key", async () => {
+		renderRibbon()
+		act(() => {
+			setRibbonCollapsed(true)
+		})
+
+		for (const byKey of [false, true]) {
+			fireEvent.click(screen.getByRole("tab", { name: "Insert" }))
+
+			const find = within(await screen.findByRole("toolbar", { name: "Commands" })).getByRole("button", { name: "Find in document" })
+
+			act(() => {
+				find.focus()
+			})
+
+			if (byKey) {
+				openFind()
+			} else {
+				fireEvent.click(find)
+			}
+
+			await act(() => new Promise(resolve => setTimeout(resolve, 50)))
+
+			const field = screen.getByRole("searchbox", { name: "Find" })
+
+			expect(document.activeElement).toBe(field)
+			fireEvent.keyDown(field, { key: "Escape" })
+			await act(() => new Promise(resolve => setTimeout(resolve, 50)))
+			expect(screen.queryByRole("searchbox", { name: "Find" })).toBeNull()
+			expect(screen.queryByRole("toolbar", { name: "Commands" })).toBeNull()
+		}
+	})
+
+	it("hides a tab's shown row on a press of that tab, focus in the row or not", async () => {
+		renderRibbon()
+		act(() => {
+			setRibbonCollapsed(true)
+		})
+
+		const insert = screen.getByRole("tab", { name: "Insert" })
+
+		fireEvent.click(insert)
+
+		const size = within(await screen.findByRole("toolbar", { name: "Commands" })).getByRole("textbox", { name: "Size" })
+
+		act(() => {
+			size.focus()
+		})
+		// The press moves focus out of the row, which closes it before the click.
+		fireEvent.pointerDown(insert, { button: 0 })
+		fireEvent.mouseDown(insert, { button: 0 })
+		act(() => {
+			insert.focus()
+		})
+		await waitFor(() => {
+			expect(screen.queryByRole("toolbar", { name: "Commands" })).toBeNull()
+		})
+		fireEvent.pointerUp(insert, { button: 0 })
+		fireEvent.click(insert, { detail: 1 })
+		await act(() => new Promise(resolve => setTimeout(resolve, 50)))
+		expect(screen.queryByRole("toolbar", { name: "Commands" })).toBeNull()
+
+		// The next press shows it.
+		fireEvent.pointerDown(insert, { button: 0 })
+		fireEvent.click(insert, { detail: 1 })
+		expect(await screen.findByRole("toolbar", { name: "Commands" })).toBeTruthy()
+	})
+
+	it("closes a tab's shown row with one Escape on a command in it, focus back on the tab, but not one an input method takes", async () => {
+		renderRibbon()
+		act(() => {
+			setRibbonCollapsed(true)
+		})
+
+		const insert = screen.getByRole("tab", { name: "Insert" })
+
+		insert.focus()
+		fireEvent.click(insert)
+
+		const row = await screen.findByRole("toolbar", { name: "Commands" })
+		const table = within(row).getByRole("button", { name: "Table" })
+
+		expect(fireEvent.keyDown(within(row).getByRole("textbox", { name: "Size" }), { key: "Escape", isComposing: true })).toBe(true)
+		expect(screen.getByRole("toolbar", { name: "Commands" })).toBe(row)
+
+		table.focus()
+		// Its tooltip takes an Escape where it is pressed.
+		table.addEventListener("keydown", event => {
+			if (event.key === "Escape") event.stopPropagation()
+		})
+		expect(fireEvent.keyDown(table, { key: "Escape" })).toBe(false)
+		await waitFor(() => {
+			expect(screen.queryByRole("toolbar", { name: "Commands" })).toBeNull()
+		})
+		await waitFor(() => {
+			expect(document.activeElement).toBe(insert)
+		})
+	})
+
+	it("collapses groups whose controls are wider than estimated, and keeps them collapsed", () => {
+		// Estimated at 899 px with dividers.
+		size.width = 1000
+
+		const widths: Record<string, number> = { undo: 60, clipboard: 200, font: 420, paragraph: 300 }
+		const { resize } = layOutGroups(widths)
+
+		renderRibbon()
+
+		const shown = () =>
+			within(commands())
+				.getAllByRole("group")
+				.map(group => group.getAttribute("aria-label"))
+
+		expect(shown()).toEqual(["Undo", "Clipboard", "Font"])
+		expect(within(commands()).getByRole("button", { name: "Paragraph" })).toBeTruthy()
+		resize()
+		expect(shown()).toEqual(["Undo", "Clipboard", "Font"])
+
+		// Its font loaded: wider still.
+		widths["clipboard"] = 500
+		resize()
+		expect(shown()).toEqual(["Undo", "Font"])
+		resize()
+		expect(shown()).toEqual(["Undo", "Font"])
+	})
+
+	it("keeps every group in full while they fit as measured, whatever their estimates", () => {
+		// Estimated at 899 px with dividers, 819 as laid out: one estimate is too low, one too high.
+		size.width = 850
+
+		const { resize } = layOutGroups({ undo: 60, clipboard: 220, font: 200, paragraph: 300 })
+
+		renderRibbon()
+		resize()
+		expect(
+			within(commands())
+				.getAllByRole("group")
+				.map(group => group.getAttribute("aria-label"))
+		).toEqual(["Undo", "Clipboard", "Font", "Paragraph"])
+	})
+
+	it("fits a group again as its label switches, collapsed or in full", () => {
+		const widths: Record<string, number> = { font: 300, protect: 90 }
+		const { resize } = layOutGroups(widths)
+		const ribbon = (isProtected: boolean) => (
+			<OfficeRibbon
+				label="Tabs"
+				commandsLabel="Commands"
+				tabs={TABS}
+				tab="home"
+				onTab={() => undefined}
+				file={null}
+				groups={[
+					{ id: "font", label: "Font", icon: BoldIcon, width: 300, priority: 2, content: <Button>Bold</Button> },
+					{
+						id: "protect",
+						label: "Protect",
+						icon: ClipboardIcon,
+						width: 160,
+						priority: 1,
+						contentKey: String(isProtected),
+						content: <Button>{isProtected ? "Unprotect" : "Protect"}</Button>
+					}
+				]}
+			/>
+		)
+		const { rerender } = render(ribbon(false))
+		const switchTo = (isProtected: boolean, width: number): void => {
+			widths["protect"] = width
+			rerender(ribbon(isProtected))
+			resize()
+		}
+		const inFull = (): boolean => within(commands()).queryByRole("group", { name: "Protect" }) !== null
+
+		// Room for 117 px of it, less than its estimate.
+		size.width = 430
+		switchTo(false, 90)
+		expect(inFull()).toBe(true)
+
+		// Another label that fits, not measured before.
+		switchTo(true, 110)
+		expect(inFull()).toBe(true)
+
+		// One that does not, and back.
+		cleanup()
+		size.width = 480
+		widths["protect"] = 200
+
+		const second = render(ribbon(true))
+
+		expect(inFull()).toBe(false)
+		widths["protect"] = 90
+		second.rerender(ribbon(false))
+		expect(inFull()).toBe(true)
+		widths["protect"] = 200
+		second.rerender(ribbon(true))
+		expect(inFull()).toBe(false)
+		widths["protect"] = 90
+		second.rerender(ribbon(false))
+		expect(inFull()).toBe(true)
+	})
+
+	it("measures a group again under another language, and takes 0 px as not laid out", async () => {
+		size.width = 1000
+
+		const widths: Record<string, number> = { undo: 60, clipboard: 200, font: 420, paragraph: 300 }
+
+		layOutGroups(widths)
+		renderRibbon()
+		expect(within(commands()).queryByRole("group", { name: "Paragraph" })).toBeNull()
+
+		widths["font"] = 0
+		await act(() => i18n.changeLanguage("de"))
+		expect(within(commands()).getByRole("group", { name: "Paragraph" })).toBeTruthy()
+		await act(() => i18n.changeLanguage("en"))
 	})
 })
 

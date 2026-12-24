@@ -302,6 +302,36 @@ test("ribbon: fits a phone's width in page view, the overflow menu in reach", as
 	})
 })
 
+test("ribbon: every tab's commands fit a desktop's width", async ({ page }) => {
+	await withScratchDirectory(page, "docx-editing-toolbar-desktop", async ({ listbox, runId }) => {
+		const names = await upload(page, listbox, runId, ["docx-tables.docx"])
+		const viewport = page.viewportSize() ?? { width: 1280, height: 800 }
+
+		await openDocument(page, listbox, names["docx-tables.docx"] ?? "", DOCX_FIXTURE_TEXT["docx-tables.docx"])
+
+		try {
+			for (const width of [1728, 1366, 1024]) {
+				await page.setViewportSize({ width, height: 800 })
+
+				for (const tab of [
+					preview.previewOfficeRibbonTabHome,
+					preview.previewOfficeRibbonTabInsert,
+					preview.previewDocxRibbonTabReferences,
+					preview.previewOfficeRibbonTabReview
+				]) {
+					await ribbonTab(page, tab)
+					await expectRibbonFits(page)
+				}
+			}
+		} finally {
+			await page.setViewportSize(viewport)
+		}
+
+		await pageText(page, "A1").click()
+		await closeDocument(page)
+	})
+})
+
 test("ribbon: a pressed picture's tab fits a phone's width", async ({ page }) => {
 	await withScratchDirectory(page, "docx-editing-toolbar-picture", async ({ listbox, runId }) => {
 		const names = await upload(page, listbox, runId, ["docx-tables.docx"])
