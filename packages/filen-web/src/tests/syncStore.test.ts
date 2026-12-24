@@ -86,3 +86,68 @@ describe("sync store", () => {
 		expect(useSyncStore.getState()).toMatchObject({ addPairOpen: true, replaceTarget: null })
 	})
 })
+
+describe("following a pair whose id changes", () => {
+	type Pairs = readonly Pick<DesktopSyncPair, "id" | "localRoot" | "remoteRoot">[]
+
+	// What each id leads to after these overviews came in turn.
+	async function followed(...overviews: Pairs[]): Promise<Record<string, string>> {
+		vi.resetModules()
+		sync.onOverview.mockReset()
+		sync.overview.mockReturnValue(new Promise(() => undefined))
+
+		const store = await import("@/features/sync/lib/syncStore")
+
+		store.loadSync()
+
+		const push = sync.onOverview.mock.calls[0]?.[0] as (overview: DesktopSyncOverview) => void
+
+		for (const pairs of overviews) {
+			push({ host: { state: "running" }, importNote: null, pairs: pairs.map(pair => ({ ...PAIR, ...pair })) })
+		}
+
+		return Object.fromEntries(store.useSyncStore.getState().followedIds)
+	}
+
+	const at = (id: string, localRoot: string, remoteRoot = "r") => ({ id, localRoot, remoteRoot })
+
+	it("leads every earlier id to the current one, and none back to itself", async () => {
+		const held = at("1", "/a")
+		const lost = at("remote:r", "/a")
+
+		expect(await followed([held], [lost])).toEqual({ "1": "remote:r" })
+		expect(await followed([held], [lost], [held])).toEqual({ "remote:r": "1" })
+		expect(await followed([held], [lost], [at("4", "/a")])).toEqual({ "1": "4", "remote:r": "4" })
+	})
+
+	it("follows the pair that has a reused id now", async () => {
+		const lost = at("remote:r", "/a")
+		const reused = at("1", "/b", "other")
+
+		expect(await followed([at("1", "/a")], [lost], [lost, reused], [lost, at("2", "/b", "other")])).toEqual({ "1": "2" })
+	})
+
+	it("stops following an earlier id once another pair has it", async () => {
+		const lost = at("remote:r", "/a")
+		const held = at("1", "/a")
+
+		expect(await followed([at("2", "/a")], [lost], [held], [held, at("2", "/c", "other")])).toEqual({ "remote:r": "1" })
+		expect(await followed([at("2", "/a")], [lost], [held], [held, at("2", "/c", "other")], [held])).toEqual({ "remote:r": "1" })
+		expect(await followed([held], [lost], [lost, at("1", "/c", "other")])).toEqual({})
+	})
+
+	it("leads nowhere once the pair is gone", async () => {
+		expect(await followed([at("legacy:x", "/a")], [at("3", "/a")], [])).toEqual({})
+	})
+
+	it("leads only to a pair that came as the old id went", async () => {
+		expect(await followed([at("3", "/a"), at("legacy:y", "/b")], [at("3", "/a")])).toEqual({})
+		expect(await followed([at("legacy:x", "/a")], [], [at("3", "/a")])).toEqual({})
+		expect(await followed([at("3", "/a")], [at("4", "/a", "other")])).toEqual({})
+	})
+
+	it("tells pairs that share a cloud directory apart by their local one", async () => {
+		expect(await followed([at("legacy:x", "/a"), at("legacy:y", "/b")], [at("3", "/A")])).toEqual({ "legacy:x": "3" })
+		expect(await followed([at("legacy:x", "/a")], [at("legacy:y", "/b"), at("3", "/a")])).toEqual({ "legacy:x": "3" })
+	})
+})

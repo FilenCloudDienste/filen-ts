@@ -9,6 +9,8 @@ import { aggregateSyncState, type SyncAggregate } from "@/features/sync/lib/sync
 interface SyncState {
 	// The shell's latest overview; null until it answered, and always in a browser.
 	overview: DesktopSyncOverview | null
+	// Where the pairs whose id changed are now, by each id they had.
+	followedIds: ReadonlyMap<string, string>
 	// The add-pair dialog, opened from the sidebar or the empty index.
 	addPairOpen: boolean
 	// The pair the add-pair dialog moves to another cloud directory; null for a plain add.
@@ -23,10 +25,71 @@ export interface ReplaceRemoteTarget {
 
 // This page's mirror of the shell's sync overview. Each push is structurally shared with the one before it, so
 // an unchanged pair (or host) keeps its object and a selector on it re-renders nothing while another pair syncs.
-export const useSyncStore = create<SyncState>(() => ({ overview: null, addPairOpen: false, replaceTarget: null }))
+export const useSyncStore = create<SyncState>(() => ({
+	overview: null,
+	followedIds: new Map(),
+	addPairOpen: false,
+	replaceTarget: null
+}))
+
+function sameRoot(a: string, b: string): boolean {
+	return a.toLowerCase() === b.toLowerCase()
+}
+
+// The followed ids after this push. The engine taking a pair, or losing it in a reset, changes the pair's id: the new id
+// comes in the push the old one goes in, with the same cloud directory. A pair listed before is never the one that went,
+// though one the engine refused can share its cloud directory. The local directory only decides between several matches,
+// since it can change to its real path along with the id.
+function followIds(
+	followedIds: ReadonlyMap<string, string>,
+	before: readonly DesktopSyncPair[],
+	after: readonly DesktopSyncPair[]
+): ReadonlyMap<string, string> {
+	const idsAfter = new Set(after.map(pair => pair.id))
+	const gone = before.filter(pair => !idsAfter.has(pair.id))
+
+	// A new pair can take an earlier id without any pair going.
+	if (gone.length === 0 && !after.some(pair => followedIds.has(pair.id))) {
+		return followedIds
+	}
+
+	const idsBefore = new Set(before.map(pair => pair.id))
+	const added = after.filter(pair => !idsBefore.has(pair.id))
+	const moved = new Map<string, string>()
+
+	for (const pair of gone) {
+		const candidates = added.filter(entry => sameRoot(entry.remoteRoot, pair.remoteRoot))
+		const contested = candidates.length > 1 || gone.some(entry => entry !== pair && sameRoot(entry.remoteRoot, pair.remoteRoot))
+		const successor = contested ? candidates.find(entry => sameRoot(entry.localRoot, pair.localRoot)) : candidates[0]
+
+		if (successor !== undefined) {
+			moved.set(pair.id, successor.id)
+		}
+	}
+
+	const next = new Map<string, string>()
+
+	// Earlier ids lead straight to the current one; an id in use again (a reset engine counts afresh) is that pair's.
+	for (const [id, target] of followedIds) {
+		const current = moved.get(target) ?? target
+
+		if (!idsAfter.has(id) && idsAfter.has(current)) {
+			next.set(id, current)
+		}
+	}
+
+	for (const [id, target] of moved) {
+		next.set(id, target)
+	}
+
+	return next
+}
 
 function apply(overview: DesktopSyncOverview): void {
-	useSyncStore.setState(state => ({ overview: replaceEqualDeep(state.overview, overview) }))
+	useSyncStore.setState(state => ({
+		overview: replaceEqualDeep(state.overview, overview),
+		followedIds: followIds(state.followedIds, state.overview?.pairs ?? [], overview.pairs)
+	}))
 }
 
 let loaded = false
@@ -93,6 +156,11 @@ export function useSyncPairIds(): string[] | null {
 
 export function useSyncPair(pairId: string): DesktopSyncPair | undefined {
 	return useSyncStore(state => state.overview?.pairs.find(pair => pair.id === pairId))
+}
+
+// The id the pair once listed as `pairId` has now; undefined when it has none, or kept its own.
+export function useFollowedPairId(pairId: string | null | undefined): string | undefined {
+	return useSyncStore(state => (typeof pairId === "string" ? state.followedIds.get(pairId) : undefined))
 }
 
 export function useSyncAggregate(): SyncAggregate | null {
