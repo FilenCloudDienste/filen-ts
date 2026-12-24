@@ -76,7 +76,7 @@ export const EXTRACT_REQUESTS: { readonly extractBegin: PdfRequestHandler<"extra
 		// An open gesture ends first: the file shows the document as the user sees it.
 		edit.endOpen(document)
 
-		const extracted = extractDocument(context.mupdf, document, pages)
+		const extracted = extractDocument(context.mupdf, document, pages, edit.revision)
 		let buffer
 		let reducedImages = 0
 

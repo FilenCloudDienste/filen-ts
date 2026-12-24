@@ -73,6 +73,39 @@ export function isPermutation(order: readonly number[], count: number): boolean 
 	return true
 }
 
+// The places of a permutation whose pages have to move, ascending: those outside one longest run of pages the order
+// leaves in their old order (a drag moves only the pages dragged).
+export function movedPlaces(order: readonly number[]): number[] {
+	// The place of the smallest last page of a run of each length, and the place before each in its run.
+	const ends: number[] = []
+	const before = new Int32Array(order.length).fill(-1)
+
+	order.forEach((page, place) => {
+		let low = 0
+		let high = ends.length
+
+		while (low < high) {
+			const middle = (low + high) >>> 1
+
+			if ((order[ends[middle] ?? 0] ?? 0) < page) low = middle + 1
+			else high = middle
+		}
+
+		before[place] = low === 0 ? -1 : (ends[low - 1] ?? -1)
+		ends[low] = place
+	})
+
+	const stays = new Uint8Array(order.length)
+
+	for (let place = ends.at(-1) ?? -1; place >= 0; place = before[place] ?? -1) stays[place] = 1
+
+	const moved: number[] = []
+
+	for (let place = 0; place < order.length; place++) if (stays[place] === 0) moved.push(place)
+
+	return moved
+}
+
 // Where each old page went: new index per old index, -1 for a page the order dropped.
 export function orderPositions(order: readonly number[], count: number): Int32Array {
 	const positions = new Int32Array(Math.max(0, count)).fill(-1)

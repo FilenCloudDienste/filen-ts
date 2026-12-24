@@ -20,8 +20,8 @@ export interface ExtractedDocument {
 	readonly droppedTags: boolean
 }
 
-// A new document holding `pages` (0-based source indices, in order).
-export function extractDocument(mupdf: MupdfModule, source: PDFDocument, pages: readonly number[]): ExtractedDocument {
+// A new document holding `pages` (0-based source indices, in order). `revision`: CopyPagesOptions.revision.
+export function extractDocument(mupdf: MupdfModule, source: PDFDocument, pages: readonly number[], revision?: number): ExtractedDocument {
 	const count = source.countPages()
 
 	if (pages.length === 0 || pages.some(page => !Number.isInteger(page) || page < 0 || page >= count)) {
@@ -35,7 +35,8 @@ export function extractDocument(mupdf: MupdfModule, source: PDFDocument, pages: 
 		const copied = copyPages(document, source, pages, 0, {
 			scripts: "keep",
 			outline: "new",
-			documentEntries: whole ? "whole" : "pages"
+			documentEntries: whole ? "whole" : "pages",
+			...(revision === undefined ? {} : { revision })
 		})
 		const language = source.getLanguage()
 

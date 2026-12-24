@@ -1,6 +1,10 @@
 import type { PDFDocument, PDFGraftMap, PDFObject } from "mupdf"
 import type { PdfMatrix } from "../../../core/pdfedit/matrix"
-import { fieldType } from "../fields"
+import { collectFields, fieldType } from "../fields"
+import { FormScripts } from "../fillSign/formScripts"
+import { buttonGroup, setButtonKids, type ButtonGroup, type ButtonKid } from "../formDesign"
+import { ocVisibility } from "../redact/sanitize"
+import { keepInheritance, NO_INHERITANCE } from "./inherit"
 import {
 	appearanceMatrix,
 	appendPageContent,
@@ -24,10 +28,10 @@ import {
 import { mergeOutlineItems } from "./outline"
 
 // Copies pages from one document into another through ONE graft map (shared fonts, images and appearance streams are
-// copied once). MuPDF's graftPage copies a page's content, resources and boxes but not its annotations, so these are
-// copied here, under rules that never let a reference reach a page that is not copied: a grafted reference to another
-// page would copy that page, its parent page tree and so every page of the source (excluded pages' content leaking
-// into an extract). So:
+// copied once). MuPDF's graftPage copies a page's content, resources and boxes but not its transparency group (the
+// colour space its content blends in) or its annotations, so these are copied here, under rules that never let a
+// reference reach a page that is not copied: a grafted reference to another page would copy that page, its parent page
+// tree and so every page of the source (excluded pages' content leaking into an extract). So:
 // - annotations are copied key by key; /P, /Parent, /Popup, /IRT, destinations and actions are rebuilt, never grafted;
 // - links and GoTo actions go to the copied page they pointed at, or are dropped;
 // - only GoTo, URI and Named actions survive (JavaScript too when `scripts` is "keep"); /AA is rebuilt the same way;
@@ -41,11 +45,15 @@ export interface CopyPagesOptions {
 	// document.
 	readonly scripts: "strip" | "keep"
 	// Copy the outline items that go to copied pages (and the headings above them): "new" as the outline of a new
-	// document, "merge" into the target's outline at the place of the pages (mergeOutlineItems).
+	// document, "merge" into the target's outline at the place of the pages (mergeOutlineItems), the source's optional
+	// content groups into the target's too (mergeLayers).
 	readonly outline?: "new" | "merge"
 	// For a new document: carry the source's document-level entries (copyDocumentEntries). "whole" when `pages` are
 	// every source page in order, so page labels still fit.
 	readonly documentEntries?: "whole" | "pages"
+	// A number that changes with every change of the source: copies made at one number read its form once (a split makes
+	// a file per page). Without one each copy reads it.
+	readonly revision?: number
 }
 
 export interface CopiedPages {
@@ -65,9 +73,20 @@ interface Context {
 	readonly targets: Map<number, PDFObject>
 	// Source field object number → its copy.
 	readonly fields: Map<number, PDFObject>
+	// Source widget object number → its (first) copy.
+	readonly widgets: Map<number, PDFObject>
+	// Source field object number → the copied widgets of a button field with an /Opt.
+	readonly buttons: Map<number, CopiedButtons>
 	readonly roots: PDFObject[]
 	readonly scripts: "strip" | "keep"
+	readonly revision: number | undefined
 	flattened: number
+}
+
+interface CopiedButtons {
+	readonly group: ButtonGroup
+	readonly field: PDFObject
+	readonly kids: ButtonKid[]
 }
 
 // Annotation keys rebuilt rather than grafted.
@@ -91,8 +110,11 @@ export function copyPages(
 		named: namedDests(source),
 		targets: new Map(),
 		fields: new Map(),
+		widgets: new Map(),
+		buttons: new Map(),
 		roots: [],
 		scripts: options.scripts,
+		revision: options.revision,
 		flattened: 0
 	}
 	const start = Math.max(0, Math.min(target.countPages(), at_))
@@ -109,7 +131,14 @@ export function copyPages(
 
 		if (options.scripts === "strip") dict.delete("AA")
 
-		const sourceNum = numOf(source.findPage(page))
+		keepInheritance(target, made, NO_INHERITANCE)
+
+		const sourcePage = source.findPage(page)
+		const group = ref(sourcePage, "Group")
+
+		if (deref(group).isDictionary() && !copyReachesPage(group)) dict.put("Group", graft(context, group))
+
+		const sourceNum = numOf(sourcePage)
 
 		if (sourceNum !== null) context.targets.set(sourceNum, made)
 
@@ -122,10 +151,17 @@ export function copyPages(
 		if (made !== undefined) copyAnnotations(context, source.findPage(page), made)
 	})
 
+	for (const { group, field, kids } of context.buttons.values()) {
+		if (items(ref(field, "Kids")).length === kids.length) setButtonKids(target, field, group, kids, option => graft(context, option))
+	}
+
 	registerFields(context)
 
 	if (options.outline === "new") copyOutline(context)
-	else if (options.outline === "merge") mergeOutline(context, start - 1 + pages.length)
+	else if (options.outline === "merge") {
+		mergeOutline(context, start - 1 + pages.length)
+		mergeLayers(context)
+	}
 
 	if (options.documentEntries !== undefined) copyDocumentEntries(context, options.documentEntries === "whole")
 
@@ -181,6 +217,47 @@ function mergeOutline(context: Context, afterPage: number): void {
 	const num = numOf(holder)
 
 	if (num !== null) context.target.deleteObject(num)
+}
+
+// The dictionary at `key` of `dict` (made when missing or not a dictionary).
+function ensureDictionary(doc: PDFDocument, dict: PDFObject, key: string): PDFObject {
+	if (!at(dict, key).isDictionary()) dict.put(key, doc.newDictionary())
+
+	return at(dict, key)
+}
+
+// The source's optional content groups added to the target's, shown or hidden as the source's default configuration has
+// them: a viewer shows content of a group /OCProperties does not list, and offers no way to hide it. Every group the source
+// lists is added, through the same graft map, so the ones the copied pages name are the ones listed.
+function mergeLayers(context: Context): void {
+	const groups = items(at(catalog(context.source), "OCProperties", "OCGs")).filter(
+		group => group.isIndirect() && deref(group).isDictionary() && !copyReachesPage(group)
+	)
+
+	if (groups.length === 0) return
+
+	const { target } = context
+	const visible = ocVisibility(context.source)
+	const properties = ensureDictionary(target, catalog(target), "OCProperties")
+	const listed = ensureArray(target, properties, "OCGs")
+	const config = ensureDictionary(target, properties, "D")
+	const own = items(listed)
+
+	// Without an /Order viewers list every group: the target's own stay listed beside the new ones.
+	if (!at(config, "Order").isArray()) {
+		const order = ensureArray(target, config, "Order")
+
+		for (const group of own) order.push(group)
+	}
+
+	for (const group of groups) {
+		const copy = graft(context, group)
+
+		listed.push(copy)
+		ensureArray(target, config, "Order").push(copy)
+		// Named also when /BaseState already says so.
+		ensureArray(target, config, visible(group) ? "ON" : "OFF").push(copy)
+	}
 }
 
 // Copies the children of `source` under `parent`; returns how many of them (with open descendants) are visible.
@@ -491,9 +568,13 @@ function copyAnnotations(context: Context, sourcePage: PDFObject, targetPage: PD
 
 		if (copy === null) continue
 
-		if (subtype === "Widget") attachWidget(context, dict, copy)
-
 		const num = numOf(annot)
+
+		if (subtype === "Widget") {
+			attachWidget(context, dict, copy)
+
+			if (num !== null) noteWidget(context, dict, num, copy)
+		}
 
 		if (num !== null) copies.set(num, copy)
 
@@ -621,6 +702,30 @@ function attachWidget(context: Context, source: PDFObject, copy: PDFObject): voi
 	context.roots.push(child)
 }
 
+// Records the copy of widget `num`, and of which button of a field with an /Opt it is one.
+function noteWidget(context: Context, source: PDFObject, num: number, copy: PDFObject): void {
+	if (!context.widgets.has(num)) context.widgets.set(num, copy)
+
+	const parent = ref(source, "Parent")
+	const parentNum = numOf(parent)
+	const field = parentNum === null || !ref(source, "T").isNull() ? undefined : context.fields.get(parentNum)
+
+	if (parentNum === null || field === undefined) return
+
+	let buttons = context.buttons.get(parentNum)
+
+	if (buttons === undefined) {
+		const group = buttonGroup(parent)
+
+		if (group === null) return
+
+		buttons = { group, field, kids: [] }
+		context.buttons.set(parentNum, buttons)
+	}
+
+	buttons.kids.push({ widget: copy, place: buttons.group.places.get(num) ?? -1 })
+}
+
 function copyField(context: Context, node: PDFObject): PDFObject {
 	const copy = context.source.newDictionary()
 	const signature = nameOf(ref(node, "FT")) === "Sig"
@@ -734,6 +839,94 @@ function registerFields(context: Context): void {
 
 		form.put("SigFlags", (flags.isInteger() ? flags.asNumber() : 0) | 1)
 	}
+
+	if (context.scripts === "keep") copyCalculationOrder(context, form)
+}
+
+// What the calculation order of a copy takes from the source's form, by object number (no object of the source is held).
+interface CalculationSource {
+	readonly revision: number | undefined
+	// The fields of /CO, in order.
+	readonly order: readonly number[]
+	// By full name, of a terminal field or of one above it: the terminal fields there, each as its own number and its
+	// widgets'. Null until asked for.
+	names: ReadonlyMap<string, readonly (readonly number[])[]> | null
+}
+
+const calculationSources = new WeakMap<PDFDocument, CalculationSource>()
+
+function calculationSource(context: Context): CalculationSource {
+	const { source, revision } = context
+	const known = calculationSources.get(source)
+
+	if (known !== undefined && revision !== undefined && known.revision === revision) return known
+
+	const read: CalculationSource = {
+		revision,
+		order: items(at(catalog(source), "AcroForm", "CO")).flatMap(entry => numOf(entry) ?? []),
+		names: null
+	}
+
+	if (revision !== undefined) calculationSources.set(source, read)
+
+	return read
+}
+
+function fieldsByName(document: PDFDocument): ReadonlyMap<string, readonly (readonly number[])[]> {
+	const names = new Map<string, (readonly number[])[]>()
+
+	for (const { name, num, widgets } of collectFields(document).fields) {
+		const numbers = [num, ...widgets.map(numOf)].filter(number => number !== null)
+
+		for (let end = name.indexOf("."); ; end = name.indexOf(".", end + 1)) {
+			const key = end === -1 ? name : name.slice(0, end)
+			const fields = names.get(key)
+
+			if (fields === undefined) names.set(key, [numbers])
+			else fields.push(numbers)
+
+			if (end === -1) break
+		}
+	}
+
+	return names
+}
+
+// The source's calculation order (/CO) over the copied fields; without one no viewer runs their calculate actions. A
+// total over a field left behind is left out, keeping the value the source shows: calculated again from the copied
+// fields alone it would be wrong.
+function copyCalculationOrder(context: Context, form: PDFObject): void {
+	const source = calculationSource(context)
+	const isCopied = (num: number): boolean => context.fields.has(num) || context.widgets.has(num)
+	// By name, whether a field there was left behind.
+	const left = new Map<string, boolean>()
+	const isLeft = (name: string): boolean => {
+		let found = left.get(name)
+
+		if (found === undefined) {
+			source.names ??= fieldsByName(context.source)
+			found = source.names.get(name)?.some(numbers => !numbers.some(isCopied)) ?? false
+			left.set(name, found)
+		}
+
+		return found
+	}
+	const scripts = new FormScripts()
+	const order = context.target.newArray()
+
+	for (const num of source.order) {
+		const copy = context.fields.get(num) ?? context.widgets.get(num)
+
+		if (copy === undefined) continue
+
+		const script = scripts.get(context.source.newIndirect(num), "C")
+
+		if (script?.kind === "calculate" && script.fields.some(isLeft)) continue
+
+		order.push(copy)
+	}
+
+	if (order.length > 0) form.put("CO", order)
 }
 
 function hasSignatureKid(field: PDFObject, depth: number): boolean {

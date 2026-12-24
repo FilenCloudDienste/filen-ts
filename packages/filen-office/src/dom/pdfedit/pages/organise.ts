@@ -1,9 +1,22 @@
 import type { Image, PDFDocument, PDFObject } from "mupdf"
-import { deleteOrder, isIdentityOrder, isPermutation, selectionPages } from "../../../core/pdfedit/pageOrder"
+import { deleteOrder, isIdentityOrder, isPermutation, movedPlaces, selectionPages } from "../../../core/pdfedit/pageOrder"
 import { imageOrientation, orientationMatrix } from "../../../core/pdfwrite/images"
+import { collectFields, type FieldRecord } from "../fields"
+import {
+	buttonGroup,
+	holdsWidget,
+	onStates,
+	putButtonOption,
+	setButtonKids,
+	splitMergedWidget,
+	type ButtonGroup,
+	type FieldSlot
+} from "../formDesign"
 import type { MupdfModule } from "../protocol"
 import { copyPages } from "./copy"
+import { keepInheritance, NO_INHERITANCE, pageInheritance } from "./inherit"
 import { at, catalog, deref, ensureArray, items, MAX_DEPTH, nameOf, numOf, pageAnnots, ref, shallowCopy } from "./objects"
+import { copyAnnotation, copyDirect } from "./ownCopies"
 import { collectRemoved, pruneReferences } from "./references"
 
 // Page organisation on a live (journaled) document. Each function is one journal operation's worth of change: the
@@ -88,7 +101,9 @@ function writeLabels(doc: PDFDocument, pairs: readonly PDFObject[] | null): void
 }
 
 // Reorders the pages: `order` lists every old page index once, in the new order. Page objects move, so links,
-// outlines, fields and tags (all pointing at page objects) follow their pages; page labels stay with positions.
+// outlines, fields and tags (all pointing at page objects) follow their pages; page labels stay with positions. Only
+// the pages outside the longest run left in order are read and moved: each move walks the page tree, and reading a page
+// object of a scan opened by range fetches a block of it.
 export function reorderPages(doc: PDFDocument, order: readonly number[]): PageOpResult {
 	const count = doc.countPages()
 
@@ -99,22 +114,20 @@ export function reorderPages(doc: PDFDocument, order: readonly number[]): PageOp
 	if (isIdentityOrder(order)) return { from: identityFrom(count), touched: [], tagged }
 
 	const labels = readLabels(doc)
-	const objects = identityFrom(count).map(index => doc.findPage(index))
-	// The page objects' numbers in their current order, updated with every move.
-	const current = objects.map(object => numOf(object) ?? -1)
+	const moves = movedPlaces(order).map(place => {
+		const from = order[place] ?? 0
+		const page = doc.findPage(from)
 
-	order.forEach((wanted, index) => {
-		const want = numOf(objects[wanted] ?? doc.findPage(wanted)) ?? -1
-		const from = current.indexOf(want, index)
-		const object = objects[wanted]
-
-		if (from === index || from < 0 || object === undefined) return
-
-		doc.deletePage(from)
-		doc.insertPage(index, object)
-		current.splice(from, 1)
-		current.splice(index, 0, want)
+		return { place, from, page, inheritance: pageInheritance(page) }
 	})
+
+	for (const from of moves.map(move => move.from).sort((a, b) => b - a)) doc.deletePage(from)
+
+	// Ascending: every page before a place already stands there.
+	for (const { place, page, inheritance } of moves) {
+		doc.insertPage(place, page)
+		keepInheritance(doc, page, inheritance)
+	}
 
 	writeLabels(doc, labels)
 
@@ -150,60 +163,102 @@ export function deletePages(doc: PDFDocument, pages: Iterable<number>): PageOpRe
 	if (doomed.length >= count) throw new PageOpError("lastPage")
 
 	const removed = collectRemoved(doc, doomed)
+	const groups = buttonGroups(doc, doomed)
 
 	for (let index = doomed.length - 1; index >= 0; index--) doc.deletePage(doomed[index] ?? 0)
 
 	pruneReferences(doc, removed)
 
+	for (const { field, group } of groups) {
+		const kids = items(ref(field, "Kids"))
+
+		if (kids.length === 0 || kids.length === group.count) continue
+
+		setButtonKids(
+			doc,
+			field,
+			group,
+			kids.map(widget => ({ widget, place: group.places.get(numOf(widget) ?? -1) ?? -1 })),
+			option => option
+		)
+	}
+
 	return { from: deleteOrder(count, doomed), touched: [], tagged: isTaggedPdf(doc) }
 }
 
-// Field keys moved from a merged field/widget into a new field when the widget gets a sibling.
-const FIELD_KEYS = ["FT", "T", "TU", "TM", "Ff", "V", "DV", "Opt", "TI", "I", "MaxLen", "DA", "Q", "DS", "RV", "Lock", "SV"]
+// The button fields with an /Opt that have widgets on `pages`, as they stand.
+function buttonGroups(doc: PDFDocument, pages: readonly number[]): { readonly field: PDFObject; readonly group: ButtonGroup }[] {
+	const groups: { readonly field: PDFObject; readonly group: ButtonGroup }[] = []
+	const seen = new Set<number>()
+
+	for (const page of pages) {
+		for (const annot of pageAnnots(doc.findPage(page))) {
+			const field = ref(annot, "Parent")
+			const num = numOf(field)
+
+			if (num === null || seen.has(num) || nameOf(ref(annot, "Subtype")) !== "Widget" || !ref(annot, "T").isNull()) continue
+
+			seen.add(num)
+
+			const group = buttonGroup(field)
+
+			if (group !== null) groups.push({ field, group })
+		}
+	}
+
+	return groups
+}
+
 const PAGE_COPY_SKIP = new Set(["Annots", "StructParents", "Parent", "B"])
 const ANNOT_COPY_SKIP = new Set(["P", "Popup", "IRT", "Parent", "StructParent"])
 
-// The field a widget copy joins: its own /Parent, or (a merged field and widget) a new field the original's field
-// keys move into, put where the original stood.
-function widgetField(doc: PDFDocument, widget: PDFObject): PDFObject {
+// The field a widget copy joins: the /Parent of a widget without a name, or (a merged field and widget) a new field the
+// original's field entries move into, put where the original stood. `records`: the form's fields by object number. A
+// named widget the form's tree does not list joins its /Parent.
+function widgetField(doc: PDFDocument, widget: PDFObject, records: () => ReadonlyMap<number, FieldRecord>): PDFObject {
 	const dict = deref(widget)
 	const parent = ref(dict, "Parent")
 
-	if (!parent.isNull()) return parent
+	if (ref(dict, "T").isNull() && !parent.isNull()) return parent
 
-	const field = doc.addObject(doc.newDictionary())
-
-	for (const key of FIELD_KEYS) {
-		const value = ref(dict, key)
-
-		if (!value.isNull()) {
-			field.put(key, value)
-			dict.delete(key)
-		}
-	}
-
-	const kids = doc.newArray()
-
-	kids.push(widget)
-	field.put("Kids", kids)
-	dict.put("Parent", field)
-
-	const fields = at(catalog(doc), "AcroForm", "Fields")
 	const num = numOf(widget)
+	const record = num === null ? undefined : records().get(num)
 
-	if (fields.isArray() && num !== null) {
-		for (let index = 0; index < fields.length; index++) {
-			if (numOf(fields.get(index)) === num) fields.put(index, field)
+	if (record !== undefined) {
+		// The list as it is now: earlier copies changed the form.
+		const slot: FieldSlot = {
+			listing: record.above === null ? at(catalog(doc), "AcroForm", "Fields") : at(record.above, "Kids"),
+			index: record.index,
+			above: record.above
 		}
+
+		if (holdsWidget(slot, widget)) return splitMergedWidget(doc, widget, slot)
 	}
 
-	return field
+	return parent.isNull() ? splitMergedWidget(doc, widget, null) : parent
 }
 
-// A copy of a page as a new page object: content and resources shared, annotations copied (form widgets join their
-// field, so the copy shows and edits the same value), tags left out.
-function copyPageObject(doc: PDFDocument, page: PDFObject): PDFObject {
-	const copy = doc.addObject(shallowCopy(doc, page, PAGE_COPY_SKIP))
+// Adds a copy of `widget` to the widgets of `field`; one of a button field with an /Opt gets the original's entry.
+function joinField(doc: PDFDocument, field: PDFObject, widget: PDFObject, copy: PDFObject): void {
+	const group = buttonGroup(field)
+	const kids = ensureArray(doc, deref(field), "Kids")
+
+	copy.put("Parent", field)
+	kids.push(copy)
+
+	if (group === null) return
+
+	const option = group.options[group.places.get(numOf(widget) ?? -1) ?? -1]
+	const exported = option === undefined ? null : deref(option)
+
+	putButtonOption(doc, field, kids.length - 1, exported?.isString() === true ? exported.asString() : (onStates(widget)[0] ?? "Off"))
+}
+
+// A copy of a page as a new page object: content and resources shared, annotations copied with their appearances (form
+// widgets join their field, so the copy shows and edits the same value), tags left out.
+function copyPageObject(doc: PDFDocument, page: PDFObject, records: () => ReadonlyMap<number, FieldRecord>): PDFObject {
+	const copy = doc.addObject(copyDirect(doc, shallowCopy(doc, page, PAGE_COPY_SKIP)))
+	const streams = new Map<number, PDFObject>()
 	const annots = doc.newArray()
 	const copies = new Map<number, PDFObject>()
 	const pairs: { readonly source: PDFObject; readonly copy: PDFObject }[] = []
@@ -214,15 +269,12 @@ function copyPageObject(doc: PDFDocument, page: PDFObject): PDFObject {
 		if (!source.isDictionary()) continue
 
 		// A merged field/widget first gives its field keys to a new field, so the copy is a plain widget.
-		const field = nameOf(ref(source, "Subtype")) === "Widget" ? widgetField(doc, annot) : null
-		const made = doc.addObject(shallowCopy(doc, source, ANNOT_COPY_SKIP))
+		const field = nameOf(ref(source, "Subtype")) === "Widget" ? widgetField(doc, annot, records) : null
+		const made = doc.addObject(copyAnnotation(doc, source, ANNOT_COPY_SKIP, streams))
 
 		made.put("P", copy)
 
-		if (field !== null) {
-			made.put("Parent", field)
-			ensureArray(doc, deref(field), "Kids").push(made)
-		}
+		if (field !== null) joinField(doc, field, annot, made)
 
 		const num = numOf(annot)
 
@@ -259,11 +311,17 @@ export function duplicatePages(doc: PDFDocument, pages: Iterable<number>): PageO
 	const sources = selectionPages(count, pages)
 	const from: number[] = []
 	const touched: number[] = []
+	let fields: Map<number, FieldRecord> | null = null
+	const records = (): ReadonlyMap<number, FieldRecord> =>
+		(fields ??= new Map(collectFields(doc).fields.flatMap(record => (record.num === null ? [] : [[record.num, record] as const]))))
 
 	for (let index = sources.length - 1; index >= 0; index--) {
 		const page = sources[index] ?? 0
+		const original = doc.findPage(page)
+		const copy = copyPageObject(doc, original, records)
 
-		doc.insertPage(page + 1, copyPageObject(doc, doc.findPage(page)))
+		doc.insertPage(page + 1, copy)
+		keepInheritance(doc, copy, pageInheritance(original))
 	}
 
 	const duplicated = new Set(sources)
@@ -305,6 +363,12 @@ function insertedResult(doc: PDFDocument, count: number, at_: number, added: num
 	return { from, touched, tagged: isTaggedPdf(doc) }
 }
 
+// Inserts a page made by addPage before page `at`, taking nothing from the /Pages node it joins.
+function insertNewPage(doc: PDFDocument, at_: number, page: PDFObject): void {
+	doc.insertPage(at_, page)
+	keepInheritance(doc, page, NO_INHERITANCE)
+}
+
 // Inserts `count` blank pages before page `at` (0..pages), sized like the page before them (the first page at 0).
 export function insertBlankPages(doc: PDFDocument, at_: number, count = 1): PageOpResult {
 	const pages = doc.countPages()
@@ -312,7 +376,7 @@ export function insertBlankPages(doc: PDFDocument, at_: number, count = 1): Page
 	const [width, height] = neighbourSize(doc, start)
 
 	for (let offset = 0; offset < count; offset++) {
-		doc.insertPage(start + offset, doc.addPage([0, 0, width, height], 0, doc.newDictionary(), ""))
+		insertNewPage(doc, start + offset, doc.addPage([0, 0, width, height], 0, doc.newDictionary(), ""))
 	}
 
 	return insertedResult(doc, pages, start, count)
@@ -400,7 +464,7 @@ export function insertImagePage(mupdf: MupdfModule, doc: PDFDocument, bytes: Uin
 		]
 		const content = `q ${matrix.map(value => value.toFixed(4)).join(" ")} cm /Im1 Do Q`
 
-		doc.insertPage(start, doc.addPage([0, 0, width, height], 0, resources, content))
+		insertNewPage(doc, start, doc.addPage([0, 0, width, height], 0, resources, content))
 	} finally {
 		image.destroy()
 	}
@@ -410,7 +474,8 @@ export function insertImagePage(mupdf: MupdfModule, doc: PDFDocument, bytes: Uin
 
 // Inserts pages of a second open document before page `at` through one graft map. Scripts and additional actions of
 // the inserted pages are dropped, signed signature fields are drawn into their pages, form fields join this
-// document's form (renamed when a name is taken), their bookmarks join its outline, and the inserted pages are untagged.
+// document's form (renamed when a name is taken), their bookmarks and layers join its own, and the inserted pages are
+// untagged.
 export function insertPagesFrom(doc: PDFDocument, source: PDFDocument, pages: readonly number[], at_: number): PageOpResult {
 	const count = doc.countPages()
 	const sourceCount = source.countPages()

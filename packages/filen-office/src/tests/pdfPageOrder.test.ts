@@ -14,6 +14,7 @@ import {
 	extractGroups,
 	isPermutation,
 	moveBeforeOrder,
+	movedPlaces,
 	orderPositions,
 	rangesToPages,
 	selectionPages,
@@ -26,6 +27,16 @@ import { parsePageRangeParts, parsePageRanges } from "../core/pdfedit/pageRanges
 // Page order arithmetic, split plans and crop geometry.
 
 describe("page order", () => {
+	it("moves only the pages outside the longest run left in order", () => {
+		expect(movedPlaces([0, 1, 2, 3])).toEqual([])
+		// The first page to the end, the last to the front, a block forward.
+		expect(movedPlaces([1, 2, 3, 4, 0])).toEqual([4])
+		expect(movedPlaces([4, 0, 1, 2, 3])).toEqual([0])
+		expect(movedPlaces([2, 3, 4, 0, 1])).toEqual([3, 4])
+		expect(movedPlaces([3, 2, 1, 0])).toHaveLength(3)
+		expect(movedPlaces([])).toEqual([])
+	})
+
 	it("moves a selection before a page, keeping its order", () => {
 		expect(moveBeforeOrder(6, [4, 1], 0)).toEqual([1, 4, 0, 2, 3, 5])
 		expect(moveBeforeOrder(6, [0, 1], 6)).toEqual([2, 3, 4, 5, 0, 1])

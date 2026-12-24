@@ -9,7 +9,7 @@ import {
 	type PdfFieldProperties
 } from "../../core/pdfedit/formDesign"
 import type { PdfRect } from "../../core/pdfedit/state"
-import { collectFields, deref, type FieldRecord, MAX_FIELD_DEPTH } from "./fields"
+import { collectFields, deref, type FieldRecord, MAX_FIELD_DEPTH, num } from "./fields"
 import {
 	buttonOptions,
 	describeWidget,
@@ -194,7 +194,7 @@ function borderAndCaption(document: PDFDocument, object: PDFObject, rotation: nu
 }
 
 // The on states (normal appearance names other than Off) a widget object has.
-function onStates(widget: PDFObject): string[] {
+export function onStates(widget: PDFObject): string[] {
 	const normal = deref(deref(widget).get("AP", "N"))
 	const states: string[] = []
 
@@ -260,7 +260,7 @@ function ownButtonOptions(document: PDFDocument, field: PDFObject): PDFObject | 
 
 // Sets the /Opt entry of the widget at `index` of button field `field` to `value`. Entries missing before it (an /Opt
 // shorter than /Kids) take their widgets' on states, which is what they export without one.
-function putButtonOption(document: PDFDocument, field: PDFObject, index: number, value: string): void {
+export function putButtonOption(document: PDFDocument, field: PDFObject, index: number, value: string): void {
 	const options = ownButtonOptions(document, field)
 
 	if (options === null || index < 0) return
@@ -275,6 +275,127 @@ function putButtonOption(document: PDFDocument, field: PDFObject, index: number,
 
 	if (index < options.length) options.put(index, document.newString(value))
 	else options.push(document.newString(value))
+}
+
+// Gives `kids`, the widgets of a button field in order, whose on state is the place they had (`places`, ascending; only
+// the first of them may have one) their place now as on state (/2 becomes /1). Buttons with one on state are chosen
+// together, so every widget with it is renamed, and none when another state has the new name: a reader takes the export
+// value from the /Opt entry at the widget's place either way.
+function renumberStates(document: PDFDocument, kids: readonly PDFObject[], places: readonly number[]): void {
+	const holders = new Map<string, PDFObject[]>()
+
+	for (const kid of kids) {
+		for (const state of onStates(kid)) {
+			const widgets = holders.get(state)
+
+			if (widgets === undefined) holders.set(state, [kid])
+			else widgets.push(kid)
+		}
+	}
+
+	places.forEach((place, index) => {
+		const kid = kids[index]
+		const from = String(place)
+		const to = String(index)
+		const widgets = holders.get(from)
+
+		if (place === index || kid === undefined || widgets?.includes(kid) !== true || holders.has(to)) return
+
+		for (const widget of widgets) renameOnState(document, widget, from, to)
+
+		holders.delete(from)
+		holders.set(to, widgets)
+	})
+}
+
+// A button field's /Opt as it stands, its widgets' places in /Kids by object number: read before widgets of it are left
+// out or copied.
+export interface ButtonGroup {
+	readonly options: readonly PDFObject[]
+	readonly places: ReadonlyMap<number, number>
+	readonly count: number
+}
+
+// Null for a field that is no button or has no /Opt.
+export function buttonGroup(field: PDFObject): ButtonGroup | null {
+	const options = buttonOptions(field)
+	const kids = deref(deref(field).get("Kids"))
+
+	if (options === null || !kids.isArray()) return null
+
+	const places = new Map<number, number>()
+
+	for (let place = 0; place < kids.length; place++) {
+		const number = num(kids.get(place))
+
+		if (number !== null && !places.has(number)) places.set(number, place)
+	}
+
+	return { options: Array.from({ length: options.length }, (_, place) => options.get(place)), places, count: kids.length }
+}
+
+export interface ButtonKid {
+	readonly widget: PDFObject
+	// Its place in the group, or its original's; -1 for a widget the group does not list.
+	readonly place: number
+}
+
+// Makes `kids`, widgets of `group` or copies of them, the widgets of button field `field`, in the group's order (more
+// copies of one after the others), so each keeps its export value. When some are left out, the field gets the /Opt
+// entries of the others (`entry` makes one of its document's), a value naming only a button left out becomes Off, and on
+// states that are places in /Kids become the new places (renumberStates).
+export function setButtonKids(
+	document: PDFDocument,
+	field: PDFObject,
+	group: ButtonGroup,
+	kids: readonly ButtonKid[],
+	entry: (option: PDFObject) => PDFObject
+): void {
+	const firsts: ButtonKid[] = []
+	const others: ButtonKid[] = []
+
+	for (const kid of [...kids].sort((a, b) => a.place - b.place)) {
+		if (kid.place >= 0 && firsts.at(-1)?.place !== kid.place) firsts.push(kid)
+		else others.push(kid)
+	}
+
+	const dict = deref(field)
+	const list = document.newArray()
+	const ordered = [...firsts, ...others]
+
+	for (const { widget } of ordered) list.push(widget)
+
+	dict.put("Kids", list)
+
+	const whole = firsts.length === group.count
+
+	if (whole && others.length === 0) return
+
+	const options = document.newArray()
+
+	for (const { widget, place } of ordered) {
+		const option = group.options[place]
+
+		options.push(option === undefined ? document.newString(onStates(widget)[0] ?? "Off") : entry(option))
+	}
+
+	dict.put("Opt", options)
+
+	if (whole) return
+
+	const states = new Set(kids.flatMap(kid => onStates(kid.widget)))
+
+	for (const key of ["V", "DV"]) {
+		const value = deref(dict.get(key))
+
+		if (value.isName() && !states.has(value.asName())) dict.put(key, document.newName("Off"))
+	}
+
+	renumberStates(
+		document,
+		ordered.map(kid => kid.widget),
+		firsts.map(kid => kid.place)
+	)
 }
 
 // Sets a button widget's states to off (a new check box or radio button starts unchosen).
@@ -294,9 +415,9 @@ export interface PdfAddField {
 	readonly tooltip: string
 }
 
-// Field-level entries of a field dictionary (§12.7.3.1, §12.7.4.2.4) and the field's own triggers in /AA (§12.6.3).
-const FIELD_KEYS = ["FT", "T", "TU", "TM", "Ff", "V", "DV", "Opt"] as const
-const FIELD_TRIGGERS = ["K", "F", "V", "C"] as const
+// Field-level entries of a field dictionary (§12.7.3.1, §12.7.4) and the field's own triggers in /AA (§12.6.3).
+const FIELD_KEYS = ["FT", "T", "TU", "TM", "Ff", "V", "DV", "Opt", "TI", "I", "MaxLen", "DA", "Q", "DS", "RV", "Lock", "SV"] as const
+const FIELD_TRIGGERS = new Set(["K", "F", "V", "C"])
 
 // Replaces the reference to object `from` in array `list` with `to`, where there is one.
 function replaceReference(list: PDFObject, from: number, to: PDFObject): void {
@@ -315,19 +436,28 @@ function replaceReference(list: PDFObject, from: number, to: PDFObject): void {
 	}
 }
 
-// Splits a field that is its own widget (merged) into a field and one kid widget: a new field object takes its
-// field entries and the slot the tree lists it in; the widget stays where its page has it. The new field.
-function splitMergedField(document: PDFDocument, record: FieldRecord): PDFObject {
-	const widgetRef = record.ref
-	const listed = record.listing.get(record.index)
+// Where the form's tree lists a field: the array, the index in it and the field above (null at the root).
+export type FieldSlot = Pick<FieldRecord, "listing" | "index" | "above">
 
-	// A merged widget is an annotation, an indirect object; a direct one cannot be split. The slot is checked before
-	// anything moves, and /Parent must be an indirect reference.
-	if (!widgetRef.isIndirect() || !listed.isIndirect() || listed.asIndirect() !== widgetRef.asIndirect()) refuse("noGroup")
-	if (record.above !== null && !record.above.isIndirect()) refuse("noGroup")
+// Whether `slot` lists the merged widget `widget`, so that a new field can take its place: a widget is an annotation, an
+// indirect object, and /Parent must be an indirect reference.
+export function holdsWidget(slot: FieldSlot, widget: PDFObject): boolean {
+	const listed = slot.listing.get(slot.index)
 
+	return (
+		widget.isIndirect() &&
+		listed.isIndirect() &&
+		listed.asIndirect() === widget.asIndirect() &&
+		(slot.above === null || slot.above.isIndirect())
+	)
+}
+
+// Splits a field that is its own widget (merged) into a field and one kid widget: a new field object takes its field
+// entries, its place in the calculation order and `slot`, the place the tree lists it at (null: the tree does not name
+// it; its entry in /Fields, if any); the widget stays where its page has it. The new field.
+export function splitMergedWidget(document: PDFDocument, widgetRef: PDFObject, slot: FieldSlot | null): PDFObject {
 	const widget = deref(widgetRef)
-	const number = widgetRef.asIndirect()
+	const number = num(widgetRef)
 	const field = document.addObject(document.newDictionary())
 
 	for (const key of FIELD_KEYS) {
@@ -341,32 +471,47 @@ function splitMergedField(document: PDFDocument, record: FieldRecord): PDFObject
 
 	const actions = deref(widget.get("AA"))
 
+	// Rebuilt, not changed: fields may share one /AA.
 	if (actions.isDictionary()) {
 		const moved = document.newDictionary()
-		let any = false
+		const kept = document.newDictionary()
+		let movedAny = false
+		let keptAny = false
 
-		for (const trigger of FIELD_TRIGGERS) {
-			const action = actions.get(trigger)
+		actions.forEach((action, trigger) => {
+			if (typeof trigger !== "string") return
 
-			if (action.isNull()) continue
+			if (FIELD_TRIGGERS.has(trigger)) {
+				moved.put(trigger, action)
+				movedAny = true
+			} else {
+				kept.put(trigger, action)
+				keptAny = true
+			}
+		})
 
-			moved.put(trigger, action)
-			actions.delete(trigger)
-			any = true
+		if (movedAny) {
+			field.put("AA", moved)
+
+			if (keptAny) widget.put("AA", kept)
+			else widget.delete("AA")
 		}
-
-		if (any) field.put("AA", moved)
 	}
-
-	// The field takes the slot the walk found it in, under the field the walk came from (a stray /Parent of the
-	// widget's own is not trusted).
-	record.listing.put(record.index, field)
-
-	if (record.above !== null) field.put("Parent", record.above)
 
 	const form = deref(document.getTrailer().get("Root", "AcroForm"))
 
-	if (form.isDictionary()) replaceReference(form.get("CO"), number, field)
+	// The field above is the one the walk came from (a stray /Parent of the widget's own is not trusted).
+	if (slot !== null) {
+		slot.listing.put(slot.index, field)
+
+		if (slot.above !== null) field.put("Parent", slot.above)
+	}
+
+	if (form.isDictionary() && number !== null) {
+		if (slot === null) replaceReference(form.get("Fields"), number, field)
+
+		replaceReference(form.get("CO"), number, field)
+	}
 
 	const kids = document.newArray()
 
@@ -390,7 +535,9 @@ function findGroup(document: PDFDocument, group: string): PDFObject {
 	if (!radio) refuse("noGroup")
 	if (deref(record.dict.get("Kids")).isArray()) return record.ref
 
-	return splitMergedField(document, record)
+	if (!holdsWidget(record, record.ref)) refuse("noGroup")
+
+	return splitMergedWidget(document, record.ref, record)
 }
 
 // Adds one field with one widget on `page`; its widget's object number. `taken`: the form's names (formFieldNames),
@@ -657,7 +804,7 @@ export function moveFormField(document: PDFDocument, page: PDFPage, widgetObject
 }
 
 // A button field's widget at `index` of its /Kids is gone: its /Opt entry goes too, and the widgets after it, now one
-// place earlier, take their new index as on state where their index was their on state (/2 becomes /1).
+// place earlier, take their new index as on state where their index was their on state (renumberStates).
 function dropButtonOption(document: PDFDocument, field: PDFObject, index: number): void {
 	const options = ownButtonOptions(document, field)
 
@@ -667,12 +814,13 @@ function dropButtonOption(document: PDFDocument, field: PDFObject, index: number
 
 	if (!kids.isArray()) return
 
-	for (let place = index; place < kids.length; place++) {
-		const kid = kids.get(place)
-		const was = String(place + 1)
+	const widgets = Array.from({ length: kids.length }, (_, place) => kids.get(place))
 
-		if (onStates(kid).includes(was)) renameOnState(document, kid, was, String(place))
-	}
+	renumberStates(
+		document,
+		widgets,
+		widgets.map((_, place) => (place < index ? place : place + 1))
+	)
 }
 
 function removeReference(list: PDFObject, number: number): void {
