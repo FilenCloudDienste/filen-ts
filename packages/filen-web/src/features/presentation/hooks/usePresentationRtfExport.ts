@@ -21,10 +21,18 @@ const RTF = "application/rtf"
 async function exportRtf(target: PresentationExportTarget, choice: RtfExportChoice): Promise<void> {
 	const name = `${fileStem(target.fileName)}.rtf`
 	const run = exportToast("previewPptxExportRtfProgress")
+	const { signal } = run.controller
 
 	try {
 		if (choice.kind === "outline") {
-			const slides = await target.session.outlineText()
+			const read = target.session.outlineText()
+
+			signal.addEventListener("abort", () => target.abortCall?.(read), { once: true })
+
+			const slides = await read
+
+			signal.throwIfAborted()
+
 			const kept = choice.leaveOut.size === 0 ? slides : slides.filter(slide => !choice.leaveOut.has(slide.ref))
 			const chunks = outlineRtf(kept.map(slide => ({ title: slide.title?.body, body: slide.body?.body })))
 
@@ -33,7 +41,7 @@ async function exportRtf(target: PresentationExportTarget, choice: RtfExportChoi
 			const output = blobSink(RTF)
 
 			await runPresentationJob("handouts", { includeHidden: choice.includeHidden }, target.session, output.sink, {
-				signal: run.controller.signal,
+				signal,
 				onProgress: run.progress
 			})
 			downloadBlob(name, output.blob())

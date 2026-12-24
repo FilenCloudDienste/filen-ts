@@ -252,6 +252,13 @@ export function refusalKey(refusal: PresentationRefusal): PreviewKey {
 	return REFUSAL_KEYS[refusal] ?? "previewPptxEditorRefused"
 }
 
+// The slide shown once `op` deleted its slides from `order`: the one now in the first deleted one's place, else the last.
+export function slideAfterDelete(order: readonly SlideRef[], op: { readonly slides: readonly SlideRef[] }): number {
+	const first = order.findIndex(ref => ref === op.slides[0])
+
+	return Math.max(0, Math.min(first, order.length - op.slides.length - 1))
+}
+
 const NO_LAYOUTS: readonly PresentationLayoutInfo[] = []
 
 function opList(ops: DeckOp | readonly DeckOp[]): readonly DeckOp[] {
@@ -403,6 +410,8 @@ export function usePresentationSession({
 					return
 				}
 
+				// A range and Select All hold the current slide too.
+				refs.delete(target)
 				refs.delete(next)
 				setCurrentState({ ref: next, index: slides.findIndex(slide => slide.ref === next) })
 				setExtra({ refs, anchor: next })
@@ -499,14 +508,20 @@ export function usePresentationSession({
 			return
 		}
 
-		const open = text?.active
-		// A body open in the text editor: its own step (it sends its text first and reseeds from the answer).
-		const stepped =
-			open === undefined ? (direction === "undo" ? session.undo() : session.redo()) : direction === "undo" ? open.undo() : open.redo()
+		const take = (): Promise<CommandResult> => {
+			// A body open in the text editor: its own step (it sends its text first and reseeds from the answer).
+			const history = text?.active ?? session
+
+			return direction === "undo" ? history.undo() : history.redo()
+		}
+		// Text typed in a field and not sent is the latest step: it goes in first. Refused (the user was told), it left no
+		// step, and the one before it is not what was asked for.
+		const sent = drafts.send()
+		const stepped = sent === undefined ? take() : sent.then(taken => (taken ? take() : undefined))
 
 		void stepped
 			.then(result => {
-				if (!result.ok) {
+				if (result !== undefined && !result.ok) {
 					logRefusalDetail(direction, result)
 					toast.error(t(refusalKey(result.refusal)))
 				}
@@ -519,7 +534,6 @@ export function usePresentationSession({
 	const order = slides.map(slide => slide.ref)
 	const sections = info?.sections ?? []
 	const section = sectionOf(sections, currentRef)
-	const firstSelected = selection[0] === undefined ? current : slides.findIndex(slide => slide.ref === selection[0])
 	const lastSelected = selection.length === 0 ? current : slides.findIndex(slide => slide.ref === selection.at(-1))
 	const commands: PresentationSlideCommands = {
 		add: layout => {
@@ -540,7 +554,7 @@ export function usePresentationSession({
 			const op = deleteSlidesOp(order, selection)
 
 			if (op !== undefined) {
-				void run(op, Math.max(0, Math.min(firstSelected, count - op.slides.length - 1)))
+				void run(op, slideAfterDelete(order, op))
 			}
 		},
 		toggleHidden: () => {

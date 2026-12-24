@@ -40,6 +40,12 @@ interface FakeEngine {
 	held: Map<number, () => void>
 	// Runs as a command arrives, before its answer (a test's "changed" event).
 	onCommand?: ((op: DeckOp) => void) | undefined
+	// Runs as an undo or redo arrives, before its answer.
+	onStep?: (() => void) | undefined
+	// The slides' titles where a test changes them, and whether an outline read answers after the page's own turn (with
+	// the text as it was asked for).
+	titles: Map<number, string>
+	outlineLate: boolean
 	// The Outline view's read fails.
 	outlineFails: boolean
 	// Slide 1's title placeholder holds no text body.
@@ -78,6 +84,8 @@ const { sdk, engine, settings, toasts, typing } = vi.hoisted(() => ({
 		held: new Map(),
 		outlineFails: false,
 		outlineEmptyTitle: false,
+		titles: new Map(),
+		outlineLate: false,
 		disposed: 0
 	}))(),
 	settings: { loaded: true, autosave: true, authorName: null },
@@ -197,33 +205,41 @@ vi.mock("@/features/presentation/lib/presentationEngine", () => ({
 			// The notes pane's review of the slide in view: never answered here.
 			review: () => new Promise(() => undefined),
 			// The Outline view's text: each slide's title, the second slide a body with a second-level line.
-			outlineText: () =>
-				engine.outlineFails
-					? Promise.reject(new Error("unreadable"))
-					: Promise.resolve(
-							[1, 2, 3].map(ref => ({
-								index: ref - 1,
-								ref,
-								revision: 0,
-								title: {
-									id: 2,
-									body: ref === 1 && engine.outlineEmptyTitle ? undefined : outlineBody([[`Slide ${String(ref)}`, 0]]),
+			outlineText: () => {
+				if (engine.outlineFails) return Promise.reject(new Error("unreadable"))
+
+				const slides = [1, 2, 3].map(ref => ({
+					index: ref - 1,
+					ref,
+					revision: 0,
+					title: {
+						id: 2,
+						body:
+							ref === 1 && engine.outlineEmptyTitle
+								? undefined
+								: outlineBody([[engine.titles.get(ref) ?? `Slide ${String(ref)}`, 0]]),
+						locked: false
+					},
+					...(ref === 2
+						? {
+								body: {
+									id: 3,
+									body: outlineBody([
+										["Point", 0],
+										["Detail", 1]
+									]),
 									locked: false
-								},
-								...(ref === 2
-									? {
-											body: {
-												id: 3,
-												body: outlineBody([
-													["Point", 0],
-													["Detail", 1]
-												]),
-												locked: false
-											}
-										}
-									: {})
-							}))
-						),
+								}
+							}
+						: {})
+				}))
+
+				return engine.outlineLate
+					? new Promise(resolve => {
+							setTimeout(resolve, 0, slides)
+						})
+					: Promise.resolve(slides)
+			},
 			command: (op: DeckOp) => {
 				engine.commands.push(op)
 				engine.onCommand?.(op)
@@ -232,11 +248,13 @@ vi.mock("@/features/presentation/lib/presentationEngine", () => ({
 			},
 			undo: () => {
 				engine.steps.push("undo")
+				engine.onStep?.()
 
 				return Promise.resolve({ ok: true, revision: 0, dirty: false })
 			},
 			redo: () => {
 				engine.steps.push("redo")
+				engine.onStep?.()
 
 				return Promise.resolve({ ok: true, revision: 1, dirty: true })
 			},
@@ -411,6 +429,9 @@ afterEach(() => {
 	engine.answer = { ok: true, revision: 1, dirty: true }
 	engine.held = new Map()
 	engine.onCommand = undefined
+	engine.onStep = undefined
+	engine.titles = new Map()
+	engine.outlineLate = false
 	engine.outlineFails = false
 	engine.outlineEmptyTitle = false
 	engine.disposed = 0
@@ -678,6 +699,29 @@ describe("presentation editor slide list", () => {
 		fireEvent.keyDown(list, { key: "m", code: "KeyM", ctrlKey: true })
 		await waitFor(() => {
 			expect(engine.commands.at(-1)).toMatchObject({ family: "slide", kind: "add" })
+		})
+	})
+
+	it("leaves the current slide out of a range, or of all slides, when it is toggled off", async () => {
+		await openEditor()
+
+		const list = rail()
+		const option = (index: number): HTMLElement => within(list).getByRole("option", { name: `Slide ${String(index)} of 3` })
+
+		fireEvent.click(option(3), { shiftKey: true })
+		fireEvent.click(option(3), { ctrlKey: true, metaKey: true })
+		expect(option(3).getAttribute("aria-selected")).toBe("false")
+		fireEvent.keyDown(list, { key: "Delete", code: "Delete" })
+		await waitFor(() => {
+			expect(engine.commands).toEqual([{ family: "slide", kind: "delete", slides: [1, 2] }])
+		})
+
+		fireEvent.click(option(2))
+		fireEvent.keyDown(list, { key: "a", code: "KeyA", ctrlKey: true })
+		fireEvent.click(option(2), { ctrlKey: true, metaKey: true })
+		fireEvent.keyDown(list, { key: "Delete", code: "Delete" })
+		await waitFor(() => {
+			expect(engine.commands.at(-1)).toEqual({ family: "slide", kind: "delete", slides: [1, 3] })
 		})
 	})
 
@@ -1201,6 +1245,111 @@ describe("presentation editor views", () => {
 			body: outlineBody([["Closing", 0]])
 		})
 		expect(engine.commands.filter(op => op.family === "text")).toHaveLength(1)
+	})
+
+	// The outline with an earlier step to undo, the Home tab's Undo over it, and slide 3's title as the deck holds it,
+	// changed by the field's command and back by the undo.
+	async function openOutlineHome(): Promise<{ readonly title: HTMLTextAreaElement; readonly undo: HTMLElement }> {
+		await openEditor()
+		fireEvent.click(screen.getByRole("tab", { name: "View" }))
+		fireEvent.click(viewButton("Outline View"))
+
+		const title = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "Slide 3 title" })
+
+		fireEvent.click(screen.getByRole("tab", { name: "Home" }))
+		await emit({ type: "changed", revision: 1, dirty: true, canUndo: true, canRedo: false, slides: [] })
+
+		let revision = 1
+		const changed = (): void => {
+			engine.listener?.({ type: "changed", revision: ++revision, dirty: true, canUndo: true, canRedo: false, slides: [] })
+		}
+
+		engine.outlineLate = true
+		engine.onCommand = op => {
+			engine.steps.push(op.kind)
+
+			if (engine.answer.ok) {
+				engine.titles.set(3, "Closing")
+				changed()
+			}
+		}
+		engine.onStep = () => {
+			engine.titles.delete(3)
+			changed()
+		}
+
+		return { title, undo: within(commands()).getByRole("button", { name: "Undo" }) }
+	}
+
+	it("undoes the text typed in an outline field, not the step before it, and shows the text read back", async () => {
+		const { title, undo } = await openOutlineHome()
+
+		title.focus()
+		fireEvent.input(title, { target: { value: "Closing" } })
+		fireEvent.click(undo)
+		await waitFor(() => {
+			expect(engine.steps).toEqual(["setText", "undo"])
+		})
+		await waitFor(() => {
+			expect(title.value).toBe("Slide 3")
+		})
+
+		// Nothing typed since: nothing is sent, and the next undo goes out in the click.
+		fireEvent.blur(title)
+		fireEvent.click(undo)
+		expect(engine.steps).toEqual(["setText", "undo", "undo"])
+	})
+
+	it("keeps text typed in an outline field after the undo of what it held", async () => {
+		const { title, undo } = await openOutlineHome()
+
+		title.focus()
+		fireEvent.input(title, { target: { value: "Closing" } })
+		fireEvent.click(undo)
+		title.value = "Closing words"
+		fireEvent.input(title)
+		await waitFor(() => {
+			expect(engine.steps).toEqual(["setText", "undo"])
+		})
+		await act(() => new Promise(resolve => setTimeout(resolve, 5)))
+		expect(title.value).toBe("Closing words")
+	})
+
+	it("undoes nothing when an outline field's text is refused, asked for again before the answer or not", async () => {
+		const { title, undo } = await openOutlineHome()
+
+		engine.answer = { ok: false, refusal: "locked" }
+		title.focus()
+		fireEvent.input(title, { target: { value: "Closing" } })
+		fireEvent.click(undo)
+		fireEvent.click(undo)
+		await waitFor(() => {
+			expect(toasts.error).toHaveBeenCalledOnce()
+		})
+		await act(() => new Promise(resolve => setTimeout(resolve, 5)))
+		expect(engine.steps).toEqual(["setText"])
+	})
+
+	it("sends an outline field's typed text before an undo in a body open on the slide", async () => {
+		const { title, undo } = await openOutlineHome()
+
+		typing.active = {
+			shape: { slide: 1, id: 4 },
+			defaults: { paragraph: () => ({}) },
+			format: () => ({ run: {}, paragraph: {}, bodyPr: {} }),
+			subscribe: () => () => undefined,
+			undo: () => {
+				engine.steps.push("body undo")
+
+				return Promise.resolve({ ok: true, revision: 3, dirty: true })
+			}
+		}
+		title.focus()
+		fireEvent.input(title, { target: { value: "Closing" } })
+		fireEvent.click(undo)
+		await waitFor(() => {
+			expect(engine.steps).toEqual(["setText", "body undo"])
+		})
 	})
 
 	it("sends an outline field's typed text before a save, once", async () => {

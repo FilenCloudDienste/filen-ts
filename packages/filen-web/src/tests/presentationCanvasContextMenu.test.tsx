@@ -222,7 +222,7 @@ describe("the slide canvas context menu", () => {
 
 		fireEvent.click(paste)
 
-		expect(harness.paste).toHaveBeenCalledWith("shapes")
+		expect(harness.paste).toHaveBeenCalledOnce()
 		expect(harness.runs).toEqual([])
 		expect(harness.add).not.toHaveBeenCalled()
 	})

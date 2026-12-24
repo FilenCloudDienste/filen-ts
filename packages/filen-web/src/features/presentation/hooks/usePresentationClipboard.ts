@@ -8,7 +8,7 @@ import { selectedShapes, shapeOf, slideShapes, type ShapeSelection } from "@file
 import { isTextField } from "@/features/presentation/components/deckChrome.logic"
 import { insertObject } from "@/features/presentation/components/ribbon/insertObjects"
 import type { PresentationRibbonEditor } from "@/features/presentation/components/ribbon/tabs"
-import type { PresentationEditor } from "@/features/presentation/hooks/usePresentationSession"
+import { slideAfterDelete, type PresentationEditor } from "@/features/presentation/hooks/usePresentationSession"
 import { blobSink, runPresentationJob } from "@/features/presentation/lib/presentationJobs"
 import { convertedSlides, endConversions } from "@/features/presentation/lib/foreignSlides"
 import { pastedHtml, type PasteFormatting } from "@/features/presentation/lib/pastedHtml"
@@ -45,7 +45,7 @@ import { useLatestRef } from "@/lib/useLatestRef"
 export interface PresentationClipboardCommands {
 	// The selected objects (on the slide) or slides (in the slide list, or with no object selected); `at`: the menu's own.
 	readonly copy: (cut: boolean, at?: ClipboardScope) => void
-	readonly paste: (at?: ClipboardScope) => void
+	readonly paste: () => void
 	// Paste Special: reads the clipboard inside the press, then asks how to paste what it holds (`ask` shows the
 	// choices and answers with the one taken).
 	readonly pasteSpecial: (ask: (choices: readonly PasteChoice[], paste: (choice: PasteChoice) => void) => void) => void
@@ -295,7 +295,7 @@ export function usePresentationClipboard({
 				const order = current.document.slides.map(slide => slide.ref)
 				const op = deleteSlidesOp(order, current.selection)
 
-				if (op !== undefined) void current.run(op, Math.max(0, Math.min(current.current, order.length - op.slides.length - 1)))
+				if (op !== undefined) void current.run(op, slideAfterDelete(order, op))
 			},
 			(error: unknown) => {
 				if (error instanceof ClipRefused) tell(error.refusal, false)
@@ -372,7 +372,7 @@ export function usePresentationClipboard({
 
 	// `choice` (Paste Special): how; none, the clip with the slide's theme, else another app's HTML, its text, its
 	// pictures.
-	const pasteData = (data: PastedData | null, at: ClipboardScope, choice?: PasteChoice): boolean => {
+	const pasteData = (data: PastedData | null, choice?: PasteChoice): boolean => {
 		const own = clipOfPaste(data, heldClip())
 
 		if (own !== undefined && (choice === undefined || choice === "destination" || choice === "slidesDestination")) {
@@ -434,7 +434,7 @@ export function usePresentationClipboard({
 			return true
 		}
 
-		if (images.length > 0 && at === "slides") {
+		if (images.length > 0 && choice === undefined) {
 			pictures(images)
 
 			return true
@@ -451,10 +451,8 @@ export function usePresentationClipboard({
 
 			const { copyIn: copy, pasteData: paste, selectedIds: selected, masterView: inMaster } = commands.current
 			const focused = scopeOf(document.activeElement, rootRef.current)
-			// The Slide Master view's rail lists layouts: a key there acts on the canvas's objects, never on slides.
-			const at = focused === "slides" && inMaster ? "shapes" : focused
 
-			if (at === undefined) return
+			if (focused === undefined) return
 
 			if (event.type === "paste") {
 				const data = event.clipboardData
@@ -464,8 +462,9 @@ export function usePresentationClipboard({
 					files: data === null ? [] : [...data.files]
 				}
 
-				// Pictures alone are the slide's picture drop's (insertObjects.tsx), which takes them after this.
-				if (paste(pasted, at)) {
+				// Taken here, pictures too: the event may never pass the slide (Firefox), and must not reach its own paste
+				// handler as well (insertObjects.tsx, which takes pictures pasted while a body is typed in).
+				if (paste(pasted)) {
 					event.preventDefault()
 					event.stopPropagation()
 				}
@@ -473,7 +472,8 @@ export function usePresentationClipboard({
 				return
 			}
 
-			const target = at === "slides" ? "slides" : selected() === undefined ? undefined : "shapes"
+			// The Slide Master view's rail lists layouts: a key there acts on the canvas's objects, never on slides.
+			const target = focused === "slides" && !inMaster ? "slides" : selected() === undefined ? undefined : "shapes"
 
 			if (target === undefined) return
 
@@ -500,18 +500,12 @@ export function usePresentationClipboard({
 
 			if (at !== undefined) copyIn(cut, at)
 		},
-		paste: asked => {
-			const at = asked ?? scope() ?? "shapes"
-
+		paste: () => {
 			void readClipboard().then(data => {
-				if (pasteData(data, at)) return
-				if (data === null) blocked("V")
-				else if (data.files.some(file => file.type.startsWith("image/"))) latest.current.takePictures(data.files)
+				if (!pasteData(data) && data === null) blocked("V")
 			})
 		},
 		pasteSpecial: ask => {
-			const at = scope() ?? "shapes"
-
 			void readClipboard().then(data => {
 				if (data === null) {
 					blocked("V")
@@ -536,7 +530,7 @@ export function usePresentationClipboard({
 				}
 
 				ask(choices, choice => {
-					if (!pasteData(data, at, choice)) toast.error(latest.current.t("previewPptxClipboardNotHere"))
+					if (!pasteData(data, choice)) toast.error(latest.current.t("previewPptxClipboardNotHere"))
 				})
 			})
 		}

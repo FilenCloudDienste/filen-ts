@@ -4,7 +4,7 @@ import { driveItemName } from "@filen/shared"
 import { FileTextIcon, FileTypeIcon, FilmIcon, ImageIcon, PrinterIcon } from "lucide-react"
 import type { SlideRef } from "@filen/office/core/presentation"
 import { DEFAULT_EXPORT_WIDTH, type PdfJobRequest } from "@filen/office/dom/presentation"
-import type { PresentationDocument } from "@filen/office/react/presentation"
+import type { PresentationDocument, PresentationStore } from "@filen/office/react/presentation"
 import {
 	DropdownMenuCheckboxItem,
 	DropdownMenuGroup,
@@ -49,10 +49,12 @@ export interface PresentationExportItemsProps {
 	readonly fileName: string
 	// The host allows downloads (the File menu's context; the viewer's command bar shows these only where it does).
 	readonly downloads: boolean
+	// The deck's store, to stop what a cancelled export still reads.
+	readonly store: Pick<PresentationStore, "abortCall"> | undefined
 }
 
 // The entries, for any File menu over an open deck (the editor's, the viewer's command bar).
-export function PresentationExportItems({ document, current, fileName, downloads }: PresentationExportItemsProps): ReactNode {
+export function PresentationExportItems({ document, current, fileName, downloads, store }: PresentationExportItemsProps): ReactNode {
 	const { t } = useTranslation("preview")
 	const [includeHidden, setIncludeHidden] = useState(remembered.includeHidden)
 	const [width, setWidth] = useState(remembered.width)
@@ -61,7 +63,9 @@ export function PresentationExportItems({ document, current, fileName, downloads
 	const session = document?.session
 	const info = document?.info
 	const target =
-		session === undefined || info === undefined || !downloads ? null : { session, fileName, encrypted: info.protection.encrypted }
+		session === undefined || info === undefined || !downloads
+			? null
+			: { session, fileName, encrypted: info.protection.encrypted, abortCall: (call: Promise<unknown>) => store?.abortCall(call) }
 	const exportPdf = usePresentationPdfExport(target)
 	const exportImages = usePresentationImageExport(target === null ? null : { ...target, current })
 	const exportVideo = usePresentationVideoExport(target)
@@ -341,6 +345,7 @@ export function PresentationExportEntries({ context }: PresentationFileMenuEntry
 			current={scope?.editor.currentRef}
 			fileName={context.item === undefined ? "" : driveItemName(context.item)}
 			downloads={context.downloads}
+			store={scope?.editor.store}
 		/>
 	)
 }

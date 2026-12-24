@@ -4,12 +4,13 @@ import "@/tests/support/officeKeys"
 import { useRef } from "react"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
-import { slideRef, type DeckOp, type ShapeClip, type SlideRef } from "@filen/office/core/presentation"
+import { slideRef, type DeckOp, type ShapeClip, type SlideClip, type SlideRef } from "@filen/office/core/presentation"
 import type { ClipRequest, ClipResult, CommandResult, SlideRender } from "@filen/office/dom/presentation"
 import { createShapeSelection, type ShapeSelection } from "@filen/office/react/presentation"
 import { i18n } from "@/lib/i18n"
 import { SlideListContextMenu } from "@/features/presentation/components/contextMenu"
 import { usePresentationClipboard, type PresentationClipboardCommands } from "@/features/presentation/hooks/usePresentationClipboard"
+import type { PresentationRibbonEditor } from "@/features/presentation/components/ribbon/tabs"
 import {
 	PresentationEditorContext,
 	type PresentationEditor,
@@ -56,46 +57,58 @@ const CLIP: ShapeClip = {
 	text: [["Hello"]]
 }
 
+const SLIDES_CLIP = { kind: "slides", format: "pptx", slides: [slideRef(1)], text: [["Hello"]] } as unknown as SlideClip
+
 interface Harness {
 	readonly selection: ShapeSelection
 	readonly commands: DeckOp[]
 	readonly clips: ClipRequest[]
 	readonly commandsApi: { current: PresentationClipboardCommands | undefined }
 	readonly run: ReturnType<typeof vi.fn>
+	readonly takePictures: ReturnType<typeof vi.fn>
+	// Pictures the slide's own paste handler took (a paste the document's listener left to it).
+	readonly dropped: ReturnType<typeof vi.fn>
 }
 
 // `master`: the Slide Master view is open on a layout (the canvas shows it; the slide list's selection stays set).
-function mount({ master = false }: { master?: boolean } = {}): Harness {
+// `slides`: how many the deck has, with those selected and the one in view (indices).
+function mount({
+	master = false,
+	slides = 2,
+	selected = [0],
+	current = 0
+}: { master?: boolean; slides?: number; selected?: readonly number[]; current?: number } = {}): Harness {
 	const selection = createShapeSelection()
 	const commands: DeckOp[] = []
 	const clips: ClipRequest[] = []
 	const commandsApi: Harness["commandsApi"] = { current: undefined }
 	const run = vi.fn(() => Promise.resolve(true))
+	const takePictures = vi.fn()
+	const dropped = vi.fn()
+	const refs = Array.from({ length: slides }, (_, index) => slideRef(index + 1))
+	const info = { format: "pptx", size: { cx: 960 * EMU, cy: 540 * EMU }, editable: true }
 	const session = {
 		clip: (request: ClipRequest) => {
 			clips.push(request)
 
-			return Promise.resolve({ ok: true, clip: CLIP } as ClipResult)
+			return Promise.resolve({ ok: true, clip: request.kind === "slides" ? SLIDES_CLIP : CLIP } as ClipResult)
 		},
 		clipParts: vi.fn(),
 		image: vi.fn()
 	}
 	const editor = {
 		editable: true,
-		current: 0,
-		currentRef: SLIDE,
-		selection: [SLIDE],
+		current,
+		currentRef: refs[current],
+		selection: refs.filter((_, index) => selected.includes(index)),
 		document: {
 			session,
-			info: { format: "pptx", size: { cx: 960 * EMU, cy: 540 * EMU }, editable: true },
+			info,
 			renders: new Map([
 				[SLIDE, slideRender()],
 				[LAYOUT, slideRender(LAYOUT)]
 			]),
-			slides: [
-				{ ref: SLIDE, hidden: false },
-				{ ref: slideRef(2), hidden: false }
-			]
+			slides: refs.map(ref => ({ ref, hidden: false }))
 		},
 		command: (op: DeckOp) => {
 			commands.push(op)
@@ -113,9 +126,9 @@ function mount({ master = false }: { master?: boolean } = {}): Harness {
 			canvas: master ? LAYOUT : SLIDE,
 			masterView: master,
 			selection,
-			slideEditor: undefined,
+			slideEditor: { info } as unknown as PresentationRibbonEditor,
 			rootRef,
-			takePictures: () => undefined,
+			takePictures,
 			t: i18n.getFixedT(null, "preview")
 		})
 
@@ -126,11 +139,13 @@ function mount({ master = false }: { master?: boolean } = {}): Harness {
 					data-testid="rail"
 					tabIndex={0}
 				/>
-				<div
-					data-fo-shape-edit=""
-					data-testid="layer"
-					tabIndex={0}
-				/>
+				<div onPasteCapture={dropped}>
+					<div
+						data-fo-shape-edit=""
+						data-testid="layer"
+						tabIndex={0}
+					/>
+				</div>
 				<div data-fo-text-editor="">
 					<div
 						contentEditable
@@ -146,22 +161,27 @@ function mount({ master = false }: { master?: boolean } = {}): Harness {
 	selection.set([2])
 	render(<Editor />)
 
-	return { selection, commands, clips, commandsApi, run }
+	return { selection, commands, clips, commandsApi, run, takePictures, dropped }
 }
 
-function clipboardEvent(type: "copy" | "cut" | "paste", data: { html?: string; text?: string } = {}): Event {
+// `target`: what the browser sends the event to, the focused element unless given.
+function clipboardEvent(
+	type: "copy" | "cut" | "paste",
+	data: { html?: string; text?: string; files?: readonly File[] } = {},
+	target: Element | null = document.activeElement
+): Event {
 	const event = new Event(type, { bubbles: true, cancelable: true })
 
 	Object.defineProperty(event, "clipboardData", {
 		value: {
 			getData: (format: string) => (format === "text/html" ? (data.html ?? "") : format === "text/plain" ? (data.text ?? "") : ""),
 			setData: () => undefined,
-			files: []
+			files: data.files ?? []
 		}
 	})
 
 	act(() => {
-		document.activeElement?.dispatchEvent(event)
+		target?.dispatchEvent(event)
 	})
 
 	return event
@@ -204,6 +224,30 @@ describe("the presentation clipboard's keys", () => {
 			expect(h.commands).toEqual([{ family: "shape", kind: "delete", slide: SLIDE, shapes: [2] }])
 		})
 		expect(h.selection.getSnapshot().ids).toEqual([])
+	})
+
+	it("shows the slide after the ones a cut takes, as a delete does, whichever end of the selection is in view", async () => {
+		const h = mount({ slides: 5, selected: [0, 1, 2], current: 2 })
+
+		screen.getByTestId("rail").focus()
+		clipboardEvent("cut")
+		await waitFor(() => {
+			expect(h.run).toHaveBeenCalledExactlyOnceWith({ family: "slide", kind: "delete", slides: [1, 2, 3] }, 0)
+		})
+	})
+
+	// Firefox sends the event to the body when the focused element holds no text selection.
+	it.each(["body", "layer"])("pastes a picture on the slide once with the event sent to the %s", target => {
+		const h = mount()
+		const picture = new File([Uint8Array.of(1)], "image.png", { type: "image/png" })
+
+		screen.getByTestId("layer").focus()
+
+		const event = clipboardEvent("paste", { files: [picture] }, target === "body" ? document.body : screen.getByTestId("layer"))
+
+		expect(event.defaultPrevented).toBe(true)
+		expect(h.takePictures).toHaveBeenCalledExactlyOnceWith([picture])
+		expect(h.dropped).not.toHaveBeenCalled()
 	})
 
 	it("leaves a body being typed in its own clipboard", () => {

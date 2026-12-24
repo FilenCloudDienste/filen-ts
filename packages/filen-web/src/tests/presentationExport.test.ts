@@ -274,6 +274,35 @@ describe("exporting as video and as a document", () => {
 		expect(mocks.runPresentationJob).not.toHaveBeenCalled()
 	})
 
+	it.each([true, false])("downloads no outline whose export was cancelled (its read stopped: %s)", async stoppable => {
+		mocks.downloadBlob.mockReset()
+		mocks.toast.loading.mockReset()
+		mocks.toast.error.mockReset()
+
+		const read = Promise.withResolvers<never[]>()
+		const outlineText = vi.fn(() => read.promise)
+		const abortCall = vi.fn(() => {
+			read.reject(new Error("aborted"))
+		})
+
+		renderHook(() => usePresentationRtfExport({ ...target({ outlineText }), ...(stoppable ? { abortCall } : {}) })).result.current?.({
+			kind: "outline",
+			leaveOut: new Set()
+		})
+
+		const [, options] = mocks.toast.loading.mock.calls[0] as [string, { id: string; action: { onClick: () => void } }]
+
+		options.action.onClick()
+		if (stoppable) expect(abortCall).toHaveBeenCalledExactlyOnceWith(read.promise)
+		else read.resolve([])
+
+		await settle()
+		expect(outlineText).toHaveBeenCalledOnce()
+		expect(mocks.downloadBlob).not.toHaveBeenCalled()
+		expect(mocks.toast.dismiss).toHaveBeenCalledWith(options.id)
+		expect(mocks.toast.error).not.toHaveBeenCalled()
+	})
+
 	it("leaves the slides it is told to skip out of the outline", async () => {
 		mocks.downloadBlob.mockReset()
 

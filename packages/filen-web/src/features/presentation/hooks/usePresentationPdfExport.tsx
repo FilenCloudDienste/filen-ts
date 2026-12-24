@@ -26,6 +26,8 @@ export interface PresentationExportTarget {
 	readonly fileName: string
 	// The deck opened with a password: its PDF is protected with it.
 	readonly encrypted: boolean
+	// Stops a call made through the session (it rejects as aborted).
+	readonly abortCall?: ((call: Promise<unknown>) => void) | undefined
 }
 
 let exports = 0

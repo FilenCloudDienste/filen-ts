@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react"
 import { useTranslation } from "react-i18next"
 import { outlineEditBody, outlineLines, type SlideRef } from "@filen/office/core/presentation"
-import { PresentationCallError, type OutlinePlaceholder, type OutlineSlideText } from "@filen/office/dom/presentation"
+import { PresentationCallError, type CommandResult, type OutlinePlaceholder, type OutlineSlideText } from "@filen/office/dom/presentation"
 import type { PresentationDocument, PresentationStore } from "@filen/office/react/presentation"
 import type { PresentationEditor } from "@/features/presentation/hooks/usePresentationSession"
 import { OUTLINE_MARK, outlineFieldLines, outlineFieldText, outlineIndent } from "@/features/presentation/lib/outlineView"
@@ -14,9 +14,9 @@ import { useLatestRef } from "@/lib/useLatestRef"
 // The Outline view: every slide's title and body text as one outline beside the slide, as PowerPoint's and Impress's.
 // A field per title and body placeholder, a line per paragraph; in a body, Tab and Shift+Tab change the levels of the
 // lines selected, and Shift+Enter breaks a line inside its paragraph. A field's edit goes in as one step when it is
-// left (Enter in a title goes on to the body), the view closes or a save starts. Focusing a slide's text shows that
-// slide. The slides' text is read once as the view opens and again after each change, only the slides changed since
-// being read anew; a change while a read runs aborts it for the next.
+// left (Enter in a title goes on to the body), the view closes, or a save, an undo or a redo starts. Focusing a slide's
+// text shows that slide. The slides' text is read once as the view opens and again after each change, only the slides
+// changed since being read anew; a change while a read runs aborts it for the next.
 
 // The slides' outline as last read, by deck index, kept with the revisions it was read at; "failed" when no read has
 // answered and the last one failed.
@@ -235,13 +235,15 @@ function OutlineField({
 	const draft = useRef<TextDraft | undefined>(undefined)
 	// Commands with this field's text that have not answered yet, and the last one's answer.
 	const sending = useRef(0)
-	const sent = useRef<Promise<unknown> | undefined>(undefined)
+	const sent = useRef<Promise<CommandResult> | undefined>(undefined)
+	// The text of the last reading.
+	const read = useRef(value)
 	// Text typed since, and text on its way, is unsaved.
 	const report = (text: string): void => {
 		draft.current?.setPending(sending.current > 0 || text !== committed.current)
 	}
 	// Sends the field's text when it changed; the command's answer, or undefined when nothing was sent.
-	const commit = (text: string): Promise<unknown> | undefined => {
+	const commit = (text: string): Promise<CommandResult> | undefined => {
 		if (readOnly) return undefined
 		if (text === committed.current) {
 			report(text)
@@ -265,9 +267,11 @@ function OutlineField({
 		sending.current++
 
 		// Refused or not: a refusal is told, and the text is not sent again.
-		sent.current = editor.command({ family: "text", kind: "setText", target: { slide, id: placeholder.id }, body }).then(() => {
+		sent.current = editor.command({ family: "text", kind: "setText", target: { slide, id: placeholder.id }, body }).then(answer => {
 			sending.current--
 			report(field.current?.value ?? committed.current)
+
+			return answer
 		})
 
 		return sent.current
@@ -275,9 +279,16 @@ function OutlineField({
 	const latest = useLatestRef({ commit, drafts: editor.drafts })
 
 	// A text read anew (an edit elsewhere, an undo, this field's own edit back) replaces the field's unless it is
-	// focused with text typed since.
+	// focused with text typed since. A text read anew may be the same as before (an undo of this field's text before
+	// that was read back), so each reading of the placeholder counts.
 	useEffect(() => {
 		const element = field.current
+		const same = read.current === value
+
+		read.current = value
+
+		// Read before this field's text on its way went in: the reading after it follows.
+		if (same && sending.current > 0) return
 
 		if (element !== null && element.value !== value && (element.value === committed.current || element !== document.activeElement)) {
 			element.value = value
@@ -285,7 +296,7 @@ function OutlineField({
 
 		committed.current = value
 		draft.current?.setPending(sending.current > 0 || (element !== null && element.value !== value))
-	}, [value])
+	}, [value, placeholder])
 
 	// Text typed and not yet sent goes in before a save, and as the field leaves (no blur when a focused element is
 	// removed).
@@ -294,7 +305,7 @@ function OutlineField({
 
 		if (element === null) return undefined
 
-		const flush = (): Promise<unknown> | undefined => latest.current.commit(element.value)
+		const flush = (): Promise<CommandResult> | undefined => latest.current.commit(element.value)
 		const held = latest.current.drafts.hold(flush)
 
 		draft.current = held

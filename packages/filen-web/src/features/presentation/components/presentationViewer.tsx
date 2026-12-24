@@ -785,6 +785,7 @@ function DeckSurface({
 								current={ref}
 								fileName={alt}
 								downloads
+								store={store}
 							/>
 						</CommandFileMenu>
 					)

@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest"
 import { outlineEditBody, outlineLines, type TextBody } from "@filen/office/core/presentation"
+import type { CommandResult } from "@filen/office/dom/presentation"
+import { createTextDrafts } from "@/features/presentation/lib/textDrafts"
 import { OUTLINE_ESCAPE, OUTLINE_MARK, outlineFieldLines, outlineFieldText, outlineIndent } from "@/features/presentation/lib/outlineView"
 
 // The Outline view's fields: a placeholder's lines as text (a tab per level, a line break as its mark) and back, and Tab
@@ -64,6 +66,29 @@ describe("the outline fields", () => {
 
 	it("reads at most the deepest level from tabs", () => {
 		expect(outlineFieldLines("\t".repeat(10) + "x", true)).toEqual([{ text: "\t\tx", level: 8 }])
+	})
+})
+
+describe("the outline fields' text on its way", () => {
+	it("is waited for by a send with nothing more to send, which answers as it did", async () => {
+		for (const ok of [true, false]) {
+			const drafts = createTextDrafts()
+			const answer = Promise.withResolvers<CommandResult>()
+			const unsent = [answer.promise]
+			const order: string[] = []
+
+			drafts.hold(() => unsent.pop())
+			drafts.hold(() => undefined)
+
+			const first = drafts.send()?.then(taken => order.push(`first ${String(taken)}`))
+			const second = drafts.send()?.then(taken => order.push(`second ${String(taken)}`))
+
+			expect(second).toBeDefined()
+			answer.resolve(ok ? { ok, revision: 2, dirty: true } : { ok, refusal: "locked" })
+			await Promise.all([first, second])
+			expect(order).toEqual([`first ${String(ok)}`, `second ${String(ok)}`])
+			expect(drafts.send()).toBeUndefined()
+		}
 	})
 })
 
