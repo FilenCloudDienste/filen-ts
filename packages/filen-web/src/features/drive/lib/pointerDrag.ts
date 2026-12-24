@@ -93,6 +93,8 @@ interface Session {
 	// A move said no button was down: the press ends unless its pointerup or a held move follows (onPointerMove).
 	release: ReturnType<typeof setTimeout> | null
 	detach: (() => void)[]
+	// Told once the drag has ended (onPointerDragEnd).
+	ended: (() => void)[]
 }
 
 // How long a move with no button down waits for its pointerup before it ends the press. Chromium on macOS takes a mouse
@@ -159,6 +161,11 @@ export function handOffPointerDrag(): void {
 	}
 }
 
+// Runs `listener` once the drag under way ends, however it ends. Held by the drag itself, so nothing to remove.
+export function onPointerDragEnd(listener: () => void): void {
+	session?.ended.push(listener)
+}
+
 // Ends the drag under way without a drop (a refused or finished hand-off).
 export function cancelPointerDrag(): void {
 	end(false, "held")
@@ -190,7 +197,8 @@ export function pressPointerDrag(event: PointerDragPress, source: PointerDragSou
 		cursor: "",
 		frame: 0,
 		release: null,
-		detach: []
+		detach: [],
+		ended: []
 	}
 
 	listen("pointermove", onPointerMove)
@@ -626,4 +634,8 @@ function end(dropped: boolean, button: EndButton): void {
 	}
 
 	hooks?.onEnd?.(dropped, button === "release")
+
+	for (const listener of current.ended) {
+		listener()
+	}
 }

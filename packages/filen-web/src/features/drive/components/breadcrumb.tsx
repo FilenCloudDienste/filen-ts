@@ -8,7 +8,7 @@ import { useDirectoryNamesQuery } from "@/features/drive/queries/drive"
 import { canDragVariant } from "@/features/drive/lib/dnd.logic"
 import { dropHighlightClass, useDriveDropTarget } from "@/features/drive/hooks/useDriveDropTarget"
 import { LISTING_SPRING, TREE_EXPAND_SPRING, armSpringLoad, cancelSpringLoad } from "@/features/drive/lib/springLoad"
-import { registerDropTarget } from "@/features/drive/lib/pointerDrag"
+import { onPointerDragEnd, registerDropTarget } from "@/features/drive/lib/pointerDrag"
 import { collapsedCrumbRange, type CrumbCollapseInput } from "@/features/drive/components/breadcrumb.logic"
 import { errorLabel } from "@/lib/i18n/errorLabel"
 import { useElementSize } from "@/lib/useElementSize"
@@ -102,7 +102,7 @@ function CrumbLink(props: CrumbTargetProps) {
 	)
 }
 
-function CrumbMenuItem(props: CrumbTargetProps) {
+function CrumbMenuItem({ onFilesDropped, ...props }: CrumbTargetProps & { onFilesDropped: () => void }) {
 	const { drop, linkProps } = useCrumbTarget(props)
 
 	return (
@@ -114,6 +114,10 @@ function CrumbMenuItem(props: CrumbTargetProps) {
 					{...linkProps}
 					aria-current={undefined}
 					{...drop.handlers}
+					onDrop={event => {
+						drop.handlers.onDrop(event)
+						onFilesDropped()
+					}}
 				/>
 			}
 		>
@@ -129,10 +133,11 @@ interface CrumbOverflowProps {
 }
 
 // The "…" standing in for the crumbs a narrow trail hides, oldest first. A drag resting on it opens the
-// menu, whose items are drop targets like the crumbs; not modal, so the drag still reaches the page.
+// menu, whose items are drop targets like the crumbs; not modal, so the drag still reaches the page. That
+// drag's end closes the menu again: neither a drop nor the engine's Escape reaches the menu itself.
 function CrumbOverflow({ variant, routeId, crumbs }: CrumbOverflowProps) {
 	const { t } = useTranslation("drive")
-	const [open, setOpen] = useState(false)
+	const [open, setOpen] = useState<false | "user" | "drag">(false)
 	const draggable = canDragVariant(variant)
 
 	return (
@@ -150,7 +155,10 @@ function CrumbOverflow({ variant, routeId, crumbs }: CrumbOverflowProps) {
 					update: (state, target) => {
 						if (state?.spring === true) {
 							armSpringLoad(owner, target, TREE_EXPAND_SPRING, () => {
-								setOpen(true)
+								setOpen(current => (current === false ? "drag" : current))
+								onPointerDragEnd(() => {
+									setOpen(current => (current === "drag" ? false : current))
+								})
 							})
 						} else {
 							cancelSpringLoad(owner)
@@ -166,8 +174,10 @@ function CrumbOverflow({ variant, routeId, crumbs }: CrumbOverflowProps) {
 			}}
 		>
 			<DropdownMenu
-				open={open}
-				onOpenChange={setOpen}
+				open={open !== false}
+				onOpenChange={next => {
+					setOpen(next ? "user" : false)
+				}}
 				modal={false}
 			>
 				<DropdownMenuTrigger
@@ -183,6 +193,9 @@ function CrumbOverflow({ variant, routeId, crumbs }: CrumbOverflowProps) {
 							variant={variant}
 							routeId={routeId}
 							crumb={crumb}
+							onFilesDropped={() => {
+								setOpen(false)
+							}}
 						/>
 					))}
 				</DropdownMenuContent>

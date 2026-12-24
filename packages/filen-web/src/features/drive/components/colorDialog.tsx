@@ -128,6 +128,11 @@ export function ColorDialog({ directories, onClose }: ColorDialogProps) {
 					disabled={disabled}
 					aria-label={t("driveColorSwatchesLabel")}
 					className="gap-4 py-2"
+					// A pick stores the color and closes the dialog, so arrow keys only move the focus and Space or a
+					// click picks: without the group's own handler, a radio focused by an arrow key is not selected.
+					onKeyDownCapture={event => {
+						event.preventBaseUIHandler()
+					}}
 					onValueChange={value => {
 						if (typeof value === "string") {
 							void handleSelect(value)

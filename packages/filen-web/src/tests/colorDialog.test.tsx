@@ -136,6 +136,42 @@ describe("ColorDialog", () => {
 		expect(saveRecentDirColors).toHaveBeenCalledWith(["#1a2b3c"])
 	})
 
+	it("only moves the focus with the arrow keys and applies the focused color on Space", async () => {
+		renderDialog()
+
+		// The dialog's own initial focus.
+		await waitFor(() => {
+			expect(document.activeElement).toBe(screen.getByRole("radio", { name: "Default" }))
+		})
+
+		for (const name of ["Blue", "Green"]) {
+			await act(async () => {
+				fireEvent.keyDown(document.activeElement ?? document.body, { key: "ArrowRight" })
+				await Promise.resolve()
+			})
+
+			const swatch = screen.getByRole("radio", { name })
+
+			expect(document.activeElement).toBe(swatch)
+			// The group's tab stop follows, so tabbing out and back returns here.
+			expect(swatch.tabIndex).toBe(0)
+		}
+
+		expect(screen.getByRole("radio", { name: "Default" }).getAttribute("aria-checked")).toBe("true")
+		expect(setColor).not.toHaveBeenCalled()
+		expect(onClose).not.toHaveBeenCalled()
+
+		const green = screen.getByRole("radio", { name: "Green" })
+
+		fireEvent.keyDown(green, { key: " " })
+		fireEvent.keyUp(green, { key: " " })
+
+		await waitFor(() => {
+			expect(onClose).toHaveBeenCalledOnce()
+		})
+		expect(setColor.mock.calls.map(call => call[1])).toEqual(["green"])
+	})
+
 	it("leaves arrow keys to the custom color's hue slider", async () => {
 		renderDialog("blue")
 		fireEvent.click(screen.getByRole("button", { name: "Custom color" }))

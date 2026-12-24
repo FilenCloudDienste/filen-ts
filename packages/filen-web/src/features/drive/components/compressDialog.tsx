@@ -237,7 +237,8 @@ function CompressDialogForm({ subject, heading, prefs, infos, budget, onClose, o
 	const encrypted = state.protect && choice.encryptable
 	const single = choice.family === "single"
 	const nameToCheck = compressNameToCheck(state, infoFor)
-	// Asked once typing pauses; the last answer stays shown meanwhile, and a submit asks for the exact name.
+	// Asked once typing pauses, and a submit asks for the exact name. Meanwhile the last name error stays shown, but the
+	// last format does not count: read off a name with another extension, it would never match a format just picked.
 	const checkedName = useDebouncedValue(nameToCheck, NAME_CHECK_DEBOUNCE_MS)
 	const nameErrorQuery = useItemNameError(checkedName ?? "", checkedName !== null)
 	const singleNameInfo = useArchiveNameInfo(checkedName ?? "", single && checkedName !== null)
@@ -246,7 +247,7 @@ function CompressDialogForm({ subject, heading, prefs, infos, budget, onClose, o
 		singleFile,
 		disposeAllowed,
 		nameError: nameErrorQuery.data,
-		nameFormat: single ? singleNameInfo.data?.format : undefined
+		nameFormat: single && checkedName === nameToCheck && !singleNameInfo.isPlaceholderData ? singleNameInfo.data?.format : undefined
 	})
 	const errors = validation.ok ? {} : visibleCompressErrors(state, validation.errors)
 	// The SDK could not be asked about the name; the field says why.

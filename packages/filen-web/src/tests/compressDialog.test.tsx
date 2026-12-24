@@ -177,12 +177,47 @@ function type(label: string, value: string): void {
 	fireEvent.change(screen.getByLabelText(label), { target: { value } })
 }
 
+// Picks a format in the select, then watches the name field through the debounce and the SDK's answer: whether it
+// ever showed the "another format" error.
+async function pickFormat(label: string): Promise<boolean> {
+	fireEvent.click(screen.getByLabelText("Format"))
+
+	const option = (await screen.findAllByRole("option")).find(each => each.textContent.startsWith(`${label} `))
+
+	if (option === undefined) {
+		throw new Error(`no format ${label}`)
+	}
+
+	await act(async () => {
+		fireEvent.pointerDown(option, { pointerType: "mouse" })
+		fireEvent.mouseDown(option)
+		fireEvent.mouseUp(option)
+		fireEvent.click(option)
+		await Promise.resolve()
+	})
+
+	let shown = false
+
+	for (let waited = 0; waited < 400; waited += 25) {
+		shown ||= screen.queryByText(i18n.t("archive:archiveNameOtherFormat")) !== null
+		await act(async () => {
+			await new Promise(resolve => setTimeout(resolve, 25))
+		})
+	}
+
+	return shown
+}
+
+const NAME_FORMATS: readonly [string, ArchiveFormat][] = [
+	[".tar.gz", { type: "tar", codec: "gzip" }],
+	[".gz", { type: "single", codec: "gzip" }],
+	[".bz2", { type: "single", codec: "bzip2" }],
+	[".zip", { type: "zip" }]
+]
+
 // What the SDK reads a name as, for the names these tests compose: a tarball wins over a lone `.gz`.
 function fakeNameInfo(name: string): { format: ArchiveFormat | null; defaultName: string } {
-	return {
-		format: name.endsWith(".tar.gz") ? { type: "tar", codec: "gzip" } : name.endsWith(".gz") ? { type: "single", codec: "gzip" } : null,
-		defaultName: name
-	}
+	return { format: NAME_FORMATS.find(([extension]) => name.endsWith(extension))?.[1] ?? null, defaultName: name }
 }
 
 beforeEach(() => {
@@ -407,6 +442,15 @@ describe("CompressDialog", () => {
 		await submitAndSettle()
 
 		expect(started()[0]).toMatchObject({ name: "backup.gz" })
+	})
+
+	it("never judges the name by the format picked before", async () => {
+		await renderDialog([file("photo.jpg")])
+
+		expect(await pickFormat("gzip")).toBe(false)
+		expect(screen.getByLabelText("Name")).toHaveProperty("value", "photo.jpg")
+		expect(await pickFormat("bzip2")).toBe(false)
+		expect(archiveNameInfo).toHaveBeenLastCalledWith(["photo.jpg.bz2"])
 	})
 
 	it("asks the SDK about a typed name once typing pauses, and says why it refuses one", async () => {

@@ -6,6 +6,7 @@ import { narrowItem } from "@/features/drive/lib/item"
 import {
 	cancelPointerDrag,
 	DRAG_SCROLL_ATTRIBUTE,
+	onPointerDragEnd,
 	pointerDragChip,
 	pressPointerDrag,
 	registerDropTarget,
@@ -114,6 +115,26 @@ describe("the pointer drag engine", () => {
 		expect(handlers.update).toHaveBeenLastCalledWith(null, element)
 		expect(drag.end).toHaveBeenCalledOnce()
 		expect(document.body.classList.contains("pointer-drag")).toBe(false)
+	})
+
+	it("tells an end listener once, after the drop, and no later drag's end", () => {
+		const { element, handlers } = target()
+		const ended = vi.fn()
+
+		hit = element
+		press()
+		move(30, 30)
+		onPointerDragEnd(ended)
+		expect(ended).not.toHaveBeenCalled()
+
+		up(30, 30)
+		expect(ended).toHaveBeenCalledOnce()
+		expect(ended.mock.invocationCallOrder[0]).toBeGreaterThan(handlers.drop.mock.invocationCallOrder[0] ?? Infinity)
+
+		press()
+		move(30, 30)
+		cancelPointerDrag()
+		expect(ended).toHaveBeenCalledOnce()
 	})
 
 	it("tells a target only when its state changes, hit-testing once per frame", () => {
