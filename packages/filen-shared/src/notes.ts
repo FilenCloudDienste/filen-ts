@@ -1,6 +1,15 @@
 import striptags from "striptags"
 import { checklistParser } from "./checklistParser"
 import { decodeHtmlEntities } from "./htmlEntities"
+import { utf8Length } from "./utf8"
+
+// The server takes a note's content as at most this many characters of ciphertext: a 27-character prefix, then
+// the base64 of the JSON `{"content":"…"}` and its 16-byte tag.
+const MAX_ENCRYPTED_NOTE_CONTENT_LENGTH = 2 * 1024 * 1024
+const MAX_NOTE_CONTENT_JSON_BYTES = Math.floor((MAX_ENCRYPTED_NOTE_CONTENT_LENGTH - 27) / 4) * 3 - 16
+
+// The most UTF-8 bytes a note's content can have; characters JSON escapes count for more.
+export const MAX_NOTE_CONTENT_BYTES = MAX_NOTE_CONTENT_JSON_BYTES - '{"content":""}'.length
 
 const PREVIEW_LENGTH = 128
 const STRIP_CHUNK = 4096
@@ -103,6 +112,16 @@ function firstTextLine(content: string): string {
 // A slice keeps the string it was cut from alive, and previews outlive the note content in list caches.
 function detachedPreview(text: string): string {
 	return Array.from(text.slice(0, PREVIEW_LENGTH)).join("")
+}
+
+// Whether the server would refuse this content. A UTF-16 unit is 1 to 6 bytes of JSON, so its length alone
+// decides for all but large content.
+export function exceedsNoteContentLimit(content: string): boolean {
+	if (content.length * 6 <= MAX_NOTE_CONTENT_BYTES) {
+		return false
+	}
+
+	return content.length > MAX_NOTE_CONTENT_BYTES || utf8Length(JSON.stringify({ content })) > MAX_NOTE_CONTENT_JSON_BYTES
 }
 
 export function createNotePreviewFromContentText(type: "rich" | "checklist" | "other", content?: string): string {

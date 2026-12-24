@@ -2,7 +2,10 @@ import { vi, describe, it, expect, beforeEach, afterEach } from "vitest"
 vi.mock("@/lib/logger", async () => await import("@/tests/mocks/logger"))
 
 // buildTagsSortMenuButton delegates to buildSortFieldButton, which imports the actionSheet façade.
-const { mockActionSheetShow } = vi.hoisted(() => ({ mockActionSheetShow: vi.fn() }))
+const { mockActionSheetShow, mockNotesLib } = vi.hoisted(() => ({
+	mockActionSheetShow: vi.fn(),
+	mockNotesLib: { export: vi.fn(), exportMultiple: vi.fn() }
+}))
 
 // NoteType numeric enum — must match sdk-rs values so type subButton id mapping works.
 vi.mock("@filen/sdk-rs", () => ({
@@ -49,7 +52,7 @@ vi.mock("@/features/notes/notesOffline", () => ({
 	}
 }))
 vi.mock("@/features/notes/notes", () => ({
-	default: {}
+	default: mockNotesLib
 }))
 
 vi.mock("@/lib/prompts", () => ({
@@ -128,6 +131,11 @@ import { buildNotesHeaderRightItems, buildTagsSortMenuButton } from "@/features/
 import { Platform } from "react-native"
 import { type NoteSelectionFlags } from "@filen/shared"
 import { type Note, type NoteTag } from "@/types"
+import { type MenuButton } from "@/components/ui/menu"
+import { runBulk } from "@/lib/bulkOps"
+import { shareTmpFile } from "@/lib/share"
+import { router } from "expo-router"
+import useNotesInflightStore from "@/features/notes/store/useNotesInflight.store"
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -212,6 +220,7 @@ function defaultParams() {
 		tagsSortBy: "lastActivityDesc" as const,
 		setTagsSortBy: vi.fn(),
 		noteFlags: makeNoteFlags(),
+		selectionHasInflight: false,
 		markedOffline: {} as Record<string, true>,
 		tag: null,
 		viewMode: "notes" as const,
@@ -1218,6 +1227,129 @@ describe("buildNotesHeaderRightItems", () => {
 			const ids = topLevelIds(items)
 
 			expect(ids).not.toContain("selectAll")
+		})
+	})
+
+	describe("unsynced edits in the selection", () => {
+		const edited = makeNote({ uuid: "edited" })
+		const kept = makeNote({ uuid: "kept" })
+
+		beforeEach(() => {
+			vi.mocked(runBulk).mockClear()
+			vi.mocked(router.push).mockClear()
+			mockNotesLib.export.mockReset()
+			mockNotesLib.exportMultiple.mockReset()
+		})
+
+		afterEach(() => {
+			useNotesInflightStore.getState().setInflightContent({})
+		})
+
+		function selectionMenus(selectionHasInflight: boolean): MenuButton[] {
+			const selected = [edited, kept]
+			const flagSets = [
+				makeNoteFlags({ count: 2, everyOwned: true, hasWriteAccessToAll: true }),
+				makeNoteFlags({ count: 2, everyOwned: true, everyTrashed: true, everyArchivedOrTrashed: true, includesTrashed: true }),
+				makeNoteFlags({ count: 2, participantOfEveryAndNotOwner: true })
+			]
+
+			return flagSets.flatMap(noteFlags => {
+				const item = buildNotesHeaderRightItems({
+					...defaultParams(),
+					onlyNotes: selected,
+					selectedNotes: selected,
+					selectedNotesLive: selected,
+					markedOffline: { kept: true },
+					noteFlags,
+					selectionHasInflight
+				})[0]
+
+				return item?.type === "ellipsisMenu" ? item.buttons : []
+			})
+		}
+
+		const localOnly = ["selectAll", "bulkRemoveOffline"]
+
+		function disabledIds(buttons: MenuButton[], disabled: boolean): string[] {
+			return [...new Set(buttons.filter(b => (b.disabled === true) === disabled).map(b => b.id))].sort()
+		}
+
+		it("disables everything that talks to the server and nothing else", () => {
+			const buttons = selectionMenus(true)
+
+			expect(disabledIds(buttons, false)).toEqual([...localOnly].sort())
+			expect(disabledIds(buttons, true)).toEqual(
+				[
+					"bulkArchive",
+					"bulkDelete",
+					"bulkDuplicate",
+					"bulkExport",
+					"bulkFavorite",
+					"bulkLeave",
+					"bulkMakeAvailableOffline",
+					"bulkPin",
+					"bulkRestore",
+					"bulkTag",
+					"bulkTrash",
+					"type"
+				].sort()
+			)
+		})
+
+		it("disables nothing without unsynced edits", () => {
+			expect(disabledIds(selectionMenus(false), true)).toEqual([])
+		})
+
+		it("keeps plain entries without a subButtons key, which would turn them into submenus on iOS", () => {
+			const buttons = selectionMenus(true)
+
+			expect([...new Set(buttons.filter(b => "subButtons" in b).map(b => b.id))]).toEqual(["type"])
+		})
+
+		it("ignores a press from a menu opened before the edit was queued", async () => {
+			const actions = selectionMenus(false)
+				.filter(b => !localOnly.includes(b.id))
+				.flatMap(b => b.subButtons ?? [b])
+
+			useNotesInflightStore.getState().setInflightContent({ edited: [{ timestamp: 1, content: "new text", note: edited }] })
+
+			for (const action of actions) {
+				await action.onPress?.()
+			}
+
+			expect(runBulk).not.toHaveBeenCalled()
+			expect(router.push).not.toHaveBeenCalled()
+			expect(mockNotesLib.exportMultiple).not.toHaveBeenCalled()
+
+			useNotesInflightStore.getState().setInflightContent({ other: [{ timestamp: 1, content: "new text", note: edited }] })
+
+			await actions[0]?.onPress?.()
+
+			expect(runBulk).toHaveBeenCalledTimes(1)
+		})
+	})
+
+	describe("bulkExport", () => {
+		it.each([
+			["one note as its own file type", [makeNote({ uuid: "a" })], "text/markdown"],
+			["several notes as a zip", [makeNote({ uuid: "a" }), makeNote({ uuid: "b" })], "application/zip"]
+		])("shares %s", async (_, selected, mimeType) => {
+			const exported = { file: { uri: "file:///tmp/export", name: "export" }, cleanup: vi.fn() }
+
+			mockNotesLib.export.mockResolvedValue({ ...exported, mimeType: "text/markdown" })
+			mockNotesLib.exportMultiple.mockResolvedValue({ ...exported, mimeType: "application/zip" })
+			vi.mocked(shareTmpFile).mockReset().mockResolvedValue({ success: true, data: undefined } as never)
+
+			const item = buildNotesHeaderRightItems({
+				...defaultParams(),
+				selectedNotes: selected,
+				selectedNotesLive: selected,
+				noteFlags: makeNoteFlags({ count: selected.length })
+			})[0]
+
+			await (item?.type === "ellipsisMenu" ? item.buttons : []).find(b => b.id === "bulkExport")?.onPress?.()
+
+			expect(shareTmpFile).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ uri: "file:///tmp/export", mimeType }))
 		})
 	})
 

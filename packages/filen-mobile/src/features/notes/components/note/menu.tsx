@@ -21,7 +21,7 @@ import { Platform } from "react-native"
 import { shareTmpFile } from "@/lib/share"
 import { t } from "@/lib/i18n"
 import { type TFunction } from "i18next"
-import * as Clipboard from "expo-clipboard"
+import { copyToClipboard } from "@/lib/clipboard"
 import logger from "@/lib/logger"
 
 export type NoteMenuOrigin = "notes" | "content"
@@ -231,13 +231,13 @@ export function createMenuButtons({
 			})
 		}
 
-		if (note.trash) {
+		if (!isOwner) {
+			buttons.push(leaveNoteButton(note))
+		} else if (note.trash) {
 			buttons.push(restoreNoteButton(note))
 			buttons.push(deleteNoteButton(note))
-		} else if (isOwner) {
-			buttons.push(trashNoteButton(note))
 		} else {
-			buttons.push(leaveNoteButton(note))
+			buttons.push(trashNoteButton(note))
 		}
 
 		return buttons
@@ -544,8 +544,15 @@ export function createMenuButtons({
 				return
 			}
 
-			await Clipboard.setStringAsync(result.data ?? "")
-			alerts.normal(t("copied_to_clipboard"))
+			// undefined is content that failed to decrypt; an empty note yields "".
+			if (result.data === undefined) {
+				logger.error("notes", "copy note content failed: undecryptable content", { noteUuid: note.uuid })
+				alerts.error(t("cannot_decrypt_toast"))
+
+				return
+			}
+
+			await copyToClipboard(result.data, t("copied_to_clipboard"), "notes", "copy note content to clipboard failed")
 		}
 	})
 

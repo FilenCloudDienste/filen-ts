@@ -66,6 +66,8 @@ export const notes = {
 	import_file_not_found: "File not found",
 	/** Error toast when the picked file to import is missing or empty */
 	import_file_not_found_or_empty: "File not found or empty",
+	/** Error toast when the text of the picked file is longer than a note can hold */
+	import_file_too_large: "This file is too large to import as a note",
 
 	// ── Per-note destructive / state confirmations ────────────────────────────
 	/** Confirmation dialog title before trashing a single note */
@@ -151,7 +153,7 @@ export const notes = {
 	enter_tag_name: "Enter a name for the tag",
 	/** Menu action / dialog title: rename a tag */
 	rename_tag: "Rename tag",
-	/** Input dialog title asking for a tag's new name */
+	/** Input dialog title when creating a tag */
 	new_tag_name: "New tag name",
 	/** Confirmation dialog title before deleting a single tag */
 	delete_tag: "Delete tag",

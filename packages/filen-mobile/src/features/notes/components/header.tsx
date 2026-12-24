@@ -4,13 +4,14 @@ import { NoteType } from "@filen/sdk-rs"
 import { Platform } from "react-native"
 import { useLocalSearchParams } from "expo-router"
 import useNotesStore from "@/features/notes/store/useNotes.store"
+import useNotesInflightStore from "@/features/notes/store/useNotesInflight.store"
 import useNotesOfflineStore from "@/features/notes/store/useNotesOffline.store"
 import { useShallow } from "zustand/shallow"
 import useNotesTagsQuery from "@/features/notes/queries/useNotesTags.query"
 import { useStringifiedClient } from "@/lib/auth"
 import { aggregateNoteSelectionFlags } from "@filen/shared"
 import { useTranslation } from "react-i18next"
-import { buildNotesHeaderRightItems } from "@/features/notes/components/notesHeaderMenuBuilders"
+import { buildNotesHeaderRightItems, selectionHasInflightEntries } from "@/features/notes/components/notesHeaderMenuBuilders"
 import { NOTES_VIEW_MODES } from "@/features/notes/notesViewModes"
 import { useNotesViewMode } from "@/features/notes/notesViewModePreference"
 import { useNotesTagsSortBy } from "@/features/notes/notesTagsSortPreference"
@@ -63,7 +64,12 @@ export const Header = ({
 
 		return live ? [live] : []
 	})
+	// The live tags, for the same reason: a tag's own menu can change it while it stays selected.
+	const selectedTagUuids = new Set(selectedTags.map(selectedTag => selectedTag.uuid))
+	const selectedTagsLive = (notesTagsQuery.data ?? []).filter(noteTag => selectedTagUuids.has(noteTag.uuid))
 	const noteFlags = aggregateNoteSelectionFlags(selectedNotesLive, stringifiedClient?.userId, n => n.undecryptable)
+	// One boolean, so a keystroke re-renders the header only when it flips.
+	const selectionHasInflight = useNotesInflightStore(state => selectionHasInflightEntries(state.inflightContent, selectedNotesLive))
 
 	// #84: the virtual "Untagged" screen resolves to the synthesized tag (title via its name); it is
 	// stripped again before any real tag operation (createNote below). A failed refetch keeps the
@@ -82,12 +88,13 @@ export const Header = ({
 		selectedNotes,
 		selectedNotesLive,
 		markedOffline,
-		selectedTags,
+		selectedTags: selectedTagsLive,
 		notesViewMode,
 		setNotesViewMode,
 		tagsSortBy,
 		setTagsSortBy,
 		noteFlags,
+		selectionHasInflight,
 		tag,
 		viewMode,
 		onlyNotes: visibleNotes,

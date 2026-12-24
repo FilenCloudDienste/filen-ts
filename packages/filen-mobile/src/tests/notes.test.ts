@@ -127,6 +127,8 @@ import { type Contact, type NoteType } from "@filen/sdk-rs"
 import { fs } from "@/tests/mocks/expoFileSystem"
 import { makeNote, makeSdkNote } from "@/tests/fixtures/notes"
 import useAppStore from "@/stores/useApp.store"
+import JSZip from "jszip"
+import { MAX_NOTE_CONTENT_BYTES } from "@filen/shared"
 
 // ---------------------------------------------------------------------------
 // Factory helpers
@@ -1533,13 +1535,13 @@ describe("notes.export", () => {
 		expect(mockGetSdkClients).not.toHaveBeenCalled()
 	})
 
-	it("throws 'Note content is empty' when getContent returns undefined", async () => {
+	it("throws the translated decryption error when getContent returns undefined", async () => {
 		const sdkClient = makeMockSdkClient({ getNoteContent: vi.fn().mockResolvedValue(undefined) })
 		mockGetSdkClients.mockResolvedValue({ authedSdkClient: sdkClient })
 
 		const note = makeNote()
 
-		await expect(notes.export({ note })).rejects.toThrow("Note content is empty")
+		await expect(notes.export({ note })).rejects.toThrow("cannot_decrypt_toast")
 	})
 
 	it("empty string content exports successfully to an empty .txt file (not thrown)", async () => {
@@ -1639,16 +1641,30 @@ describe("notes.exportMultiple", () => {
 		await expect(notes.exportMultiple({ notes: [] })).rejects.toThrow("No exportable notes provided")
 	})
 
-	it("notes with null/undefined content (undecryptable) are silently skipped (not added to zip)", async () => {
-		const sdkClient = makeMockSdkClient({ getNoteContent: vi.fn().mockResolvedValue(null) })
+	it("skips notes whose content could not be decrypted and exports the rest as a zip", async () => {
+		const sdkClient = makeMockSdkClient({
+			getNoteContent: vi.fn(async (note: Note) => (note.uuid === "good" ? "content" : undefined))
+		})
 		mockGetSdkClients.mockResolvedValue({ authedSdkClient: sdkClient })
 
-		const note = makeNote({ title: "Undecryptable Note" })
+		const { file, mimeType } = await notes.exportMultiple({
+			notes: [makeNote({ uuid: "good", title: "Good" }), makeNote({ uuid: "bad", title: "Bad" })]
+		})
+		const zip = await JSZip.loadAsync(await file.bytes())
 
-		// Should not throw even though content is null — just produces empty zip
-		const { file } = await notes.exportMultiple({ notes: [note] })
+		expect(Object.keys(zip.files)).toHaveLength(1)
+		expect(Object.keys(zip.files)[0]).toContain("good")
+		expect(mimeType).toBe("application/zip")
+	})
 
-		expect(file).toBeDefined()
+	it("fails instead of producing an empty zip when no content could be decrypted", async () => {
+		const sdkClient = makeMockSdkClient({ getNoteContent: vi.fn().mockResolvedValue(undefined) })
+		mockGetSdkClients.mockResolvedValue({ authedSdkClient: sdkClient })
+
+		await expect(notes.exportMultiple({ notes: [makeNote({ uuid: "a" }), makeNote({ uuid: "b" })] })).rejects.toThrow(
+			"cannot_decrypt_toast"
+		)
+		expect(fs.size).toBe(0)
 	})
 
 	it("notes with empty string content are included in the zip (not silently dropped)", async () => {
@@ -2152,6 +2168,72 @@ describe("notes.create", () => {
 		expect(contentCall[0].params.uuid).toBe("note-uuid-new")
 		expect(contentCall[0].updater).toBe("hello")
 	})
+
+	it.each(["text", "md"])("pushes no content for an empty %s note, but still seeds its content cache", async type => {
+		const sdkClient = makeMockSdkClient({
+			createNote: vi.fn().mockResolvedValue(makeSdkNote("note-uuid-new", { noteType: "text" as unknown as NoteType })),
+			setNoteType: vi.fn().mockResolvedValue(makeSdkNote("note-uuid-new", { noteType: type as unknown as NoteType }))
+		})
+		mockGetSdkClients.mockResolvedValue({ authedSdkClient: sdkClient })
+
+		const created = await notes.create({ title: "New Note", content: "", type: type as unknown as NoteType })
+
+		expect(created.noteType).toBe(type)
+		expect(sdkClient.setNoteType).toHaveBeenCalledTimes(type === "text" ? 0 : 1)
+		expect(sdkClient.setNoteContent).not.toHaveBeenCalled()
+		expect(mockNoteContentQueryUpdate).toHaveBeenCalledExactlyOnceWith({ params: { uuid: "note-uuid-new" }, updater: "" })
+	})
+
+	describe("when a write after the creation fails", () => {
+		function listed(): Note[] {
+			return mockNotesWithContentQueryUpdate.mock.calls.reduce<Note[]>(
+				(prev, [{ updater }]) => (updater as (prev: Note[]) => Note[])(prev),
+				[]
+			)
+		}
+
+		function failingClient(overrides: Record<string, unknown>) {
+			const sdkClient = makeMockSdkClient({
+				createNote: vi.fn().mockResolvedValue(makeSdkNote("note-uuid-new", { noteType: "text" as unknown as NoteType })),
+				setNoteType: vi.fn().mockResolvedValue(makeSdkNote("note-uuid-new", { noteType: "md" as unknown as NoteType })),
+				trashNote: vi.fn().mockResolvedValue(makeSdkNote("note-uuid-new", { trash: true })),
+				...overrides
+			})
+
+			mockGetSdkClients.mockResolvedValue({ authedSdkClient: sdkClient })
+
+			return sdkClient
+		}
+
+		it.each(["setNoteType", "setNoteContent"])("%s: removes the new note and rethrows the original error", async write => {
+			const sdkClient = failingClient({ [write]: vi.fn().mockRejectedValue(new Error("Invalid content.")) })
+			const { signal } = new AbortController()
+
+			await expect(
+				notes.create({ title: "New Note", content: "hello", type: "md" as unknown as NoteType, signal })
+			).rejects.toThrow("Invalid content.")
+
+			// Without the caller's signal: an aborted create has to clean up too.
+			expect(sdkClient.trashNote).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ uuid: "note-uuid-new" }), undefined)
+			expect(sdkClient.deleteNote).toHaveBeenCalledExactlyOnceWith(
+				expect.objectContaining({ uuid: "note-uuid-new", trash: true }),
+				undefined
+			)
+			expect(listed()).toEqual([])
+		})
+
+		it.each(["trashNote", "deleteNote"])("keeps the note listed and the original error when %s fails too", async cleanup => {
+			failingClient({
+				setNoteContent: vi.fn().mockRejectedValue(new Error("Invalid content.")),
+				[cleanup]: vi.fn().mockRejectedValue(new Error("offline"))
+			})
+
+			await expect(notes.create({ title: "New Note", content: "hello", type: "md" as unknown as NoteType })).rejects.toThrow(
+				"Invalid content."
+			)
+			expect(listed().map(n => n.uuid)).toEqual(["note-uuid-new"])
+		})
+	})
 })
 
 // ---------------------------------------------------------------------------
@@ -2281,6 +2363,39 @@ describe("notes.importFromFile", () => {
 		).rejects.toThrow("Import file not found or empty")
 
 		expect(mockGetSdkClients).not.toHaveBeenCalled()
+	})
+
+	it("refuses a file no encoding could fit in a note without reading it", async () => {
+		const { File: MockFile } = await import("@/tests/mocks/expoFileSystem")
+		const text = vi.spyOn(MockFile.prototype, "text")
+
+		fs.set("file:///document/huge.log", new Uint8Array(MAX_NOTE_CONTENT_BYTES * 4 + 5))
+
+		await expect(
+			notes.importFromFile({ uri: "file:///document/huge.log", title: "Log", type: "text" as unknown as NoteType })
+		).rejects.toThrow("import_file_too_large")
+
+		expect(text).not.toHaveBeenCalled()
+		expect(mockGetSdkClients).not.toHaveBeenCalled()
+
+		text.mockRestore()
+	})
+
+	it("refuses text the server would reject before anything is created, and accepts the longest it takes", async () => {
+		const sdkClient = makeMockSdkClient({ createNote: vi.fn().mockResolvedValue(makeSdkNote("note-uuid-imported")) })
+		mockGetSdkClients.mockResolvedValue({ authedSdkClient: sdkClient })
+
+		const importBytes = (length: number) => {
+			fs.set("file:///document/long.log", new Uint8Array(length).fill(97))
+
+			return notes.importFromFile({ uri: "file:///document/long.log", title: "Log", type: "text" as unknown as NoteType })
+		}
+
+		await expect(importBytes(MAX_NOTE_CONTENT_BYTES + 1)).rejects.toThrow("import_file_too_large")
+		expect(sdkClient.createNote).not.toHaveBeenCalled()
+
+		await importBytes(MAX_NOTE_CONTENT_BYTES)
+		expect(sdkClient.setNoteContent).toHaveBeenCalledTimes(1)
 	})
 
 	it("happy path: reads file text and calls create with correct args", async () => {
@@ -2430,5 +2545,20 @@ describe("notes.createWithOptionalTag", () => {
 		expect(sdkClient.addTagToNote).toHaveBeenCalledWith(expect.objectContaining({ uuid: "note-uuid-new" }), tag, undefined)
 		// The returned note should have the tag attached
 		expect(result.uuid).toBe("note-uuid-new")
+	})
+
+	it("keeps the complete note when only the tag could not be added", async () => {
+		const sdkClient = makeMockSdkClient({
+			createNote: vi.fn().mockResolvedValue(makeSdkNote("note-uuid-new")),
+			addTagToNote: vi.fn().mockRejectedValue(new Error("tag failed"))
+		})
+		mockGetSdkClients.mockResolvedValue({ authedSdkClient: sdkClient })
+
+		await expect(
+			notes.createWithOptionalTag({ title: "Tagged", type: "text" as unknown as NoteType, tag: makeTag(), content: "hello" })
+		).rejects.toThrow("tag failed")
+
+		expect(sdkClient.trashNote).not.toHaveBeenCalled()
+		expect(sdkClient.deleteNote).not.toHaveBeenCalled()
 	})
 })

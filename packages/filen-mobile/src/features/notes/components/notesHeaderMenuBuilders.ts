@@ -9,6 +9,7 @@ import alerts from "@/lib/alerts"
 import { Platform } from "react-native"
 import { router } from "@/lib/router"
 import useNotesStore from "@/features/notes/store/useNotes.store"
+import useNotesInflightStore, { hasInflightEntries, type InflightContent } from "@/features/notes/store/useNotesInflight.store"
 import { runWithLoading } from "@/components/ui/fullScreenLoadingModal"
 import { inputPrompt } from "@/lib/promptFlow"
 import notesLib from "@/features/notes/notes"
@@ -115,6 +116,35 @@ function bulkMenuButton<T>({
 	}
 }
 
+// Whether any of these notes has unsynced edits. The server's copy predates them, so a bulk action would
+// retype, duplicate or export the old text.
+export function selectionHasInflightEntries(inflight: InflightContent, selection: Note[]): boolean {
+	return selection.some(n => hasInflightEntries(inflight, n.uuid))
+}
+
+// Shuts a bulk entry while the selection has unsynced edits. Checked again on press: a native menu keeps the
+// handlers it opened with. A leaf must not gain a `subButtons` key (see applyOfflineGate).
+function gateOnInflight(button: MenuButton, selection: Note[], selectionHasInflight: boolean): MenuButton {
+	const { onPress, subButtons } = button
+
+	return {
+		...button,
+		disabled: selectionHasInflight || button.disabled,
+		...(onPress
+			? {
+					onPress: () => {
+						if (selectionHasInflightEntries(useNotesInflightStore.getState().inflightContent, selection)) {
+							return
+						}
+
+						return onPress()
+					}
+				}
+			: {}),
+		...(subButtons ? { subButtons: subButtons.map(b => gateOnInflight(b, selection, selectionHasInflight)) } : {})
+	}
+}
+
 // Builds the notes-screen header's right-hand menu (select-all / create / import / bulk
 // note actions / bulk tag actions / create-tag / view-mode switch) from the current
 // selection + view state. Extracted verbatim from the Header component's headerRightItems
@@ -130,6 +160,7 @@ export function buildNotesHeaderRightItems({
 	tagsSortBy,
 	setTagsSortBy,
 	noteFlags,
+	selectionHasInflight,
 	markedOffline,
 	tag,
 	viewMode,
@@ -151,6 +182,8 @@ export function buildNotesHeaderRightItems({
 	tagsSortBy: NoteTagsSortBy
 	setTagsSortBy: (next: NoteTagsSortBy) => void
 	noteFlags: NoteSelectionFlags
+	// selectionHasInflightEntries over selectedNotesLive, read reactively by the caller.
+	selectionHasInflight: boolean
 	// uuid -> true for every note kept on the device. Read reactively by the caller from the
 	// offline-notes store, so the entries below flip the moment the ledger changes.
 	markedOffline: Record<string, true>
@@ -331,10 +364,11 @@ export function buildNotesHeaderRightItems({
 			// (notesBulkActionBar.logic.ts's noteBulkActions). The two offline-caching entries above
 			// and below have no shared-matrix counterpart and keep reading noteFlags directly.
 			const bulkActionAvailability = noteBulkActionAvailability(noteFlags)
+			const serverActions: MenuButton[] = []
 
 			// Toggles (pin / favorite) sit first — one-tap, most-tapped.
 			if (bulkActionAvailability.pin) {
-				menuButtons.push(
+				serverActions.push(
 					bulkMenuButton({
 						t,
 						id: "bulkPin",
@@ -348,7 +382,7 @@ export function buildNotesHeaderRightItems({
 			}
 
 			if (bulkActionAvailability.favorite) {
-				menuButtons.push(
+				serverActions.push(
 					bulkMenuButton({
 						t,
 						id: "bulkFavorite",
@@ -373,7 +407,7 @@ export function buildNotesHeaderRightItems({
 					// fetched inline, not multi-GB transfers with their own progress bar, so there is
 					// nothing for the user to watch if we return early. notesOffline.mark bounds the
 					// fan-out internally, so a large selection paces itself.
-					menuButtons.push(
+					serverActions.push(
 						bulkMenuButton({
 							t,
 							id: "bulkMakeAvailableOffline",
@@ -388,7 +422,7 @@ export function buildNotesHeaderRightItems({
 			}
 
 			if (bulkActionAvailability.type) {
-				menuButtons.push({
+				serverActions.push({
 					id: "type",
 					title: t("type_change_selected"),
 					icon: "text",
@@ -423,7 +457,7 @@ export function buildNotesHeaderRightItems({
 			// across the whole selection. Add-only inline submenu was divergent
 			// from the per-note flow and lacked a removal path.
 			if (bulkActionAvailability.tags) {
-				menuButtons.push({
+				serverActions.push({
 					id: "bulkTag",
 					title: t("bulk_tag_selected"),
 					icon: "tag",
@@ -440,7 +474,7 @@ export function buildNotesHeaderRightItems({
 			}
 
 			if (bulkActionAvailability.duplicate) {
-				menuButtons.push(
+				serverActions.push(
 					bulkMenuButton({
 						t,
 						id: "bulkDuplicate",
@@ -454,7 +488,7 @@ export function buildNotesHeaderRightItems({
 			}
 
 			if (bulkActionAvailability.export) {
-				menuButtons.push({
+				serverActions.push({
 					id: "bulkExport",
 					title: t("export_selected"),
 					icon: "export",
@@ -484,7 +518,7 @@ export function buildNotesHeaderRightItems({
 						const result = await shareTmpFile({
 							uri: exportResult.data.file.uri,
 							name: exportResult.data.file.name,
-							mimeType: "application/zip",
+							mimeType: exportResult.data.mimeType,
 							cleanup: () => {
 								exportResult.data.cleanup()
 							}
@@ -501,7 +535,7 @@ export function buildNotesHeaderRightItems({
 			}
 
 			if (bulkActionAvailability.archive) {
-				menuButtons.push(
+				serverActions.push(
 					bulkMenuButton({
 						t,
 						id: "bulkArchive",
@@ -515,7 +549,7 @@ export function buildNotesHeaderRightItems({
 			}
 
 			if (bulkActionAvailability.restore) {
-				menuButtons.push(
+				serverActions.push(
 					bulkMenuButton({
 						t,
 						id: "bulkRestore",
@@ -529,7 +563,7 @@ export function buildNotesHeaderRightItems({
 			}
 
 			if (bulkActionAvailability.trash) {
-				menuButtons.push(
+				serverActions.push(
 					bulkMenuButton({
 						t,
 						id: "bulkTrash",
@@ -548,7 +582,7 @@ export function buildNotesHeaderRightItems({
 			}
 
 			if (bulkActionAvailability.delete) {
-				menuButtons.push(
+				serverActions.push(
 					bulkMenuButton({
 						t,
 						id: "bulkDelete",
@@ -567,7 +601,7 @@ export function buildNotesHeaderRightItems({
 			}
 
 			if (bulkActionAvailability.leave) {
-				menuButtons.push(
+				serverActions.push(
 					bulkMenuButton({
 						t,
 						id: "bulkLeave",
@@ -584,6 +618,8 @@ export function buildNotesHeaderRightItems({
 					})
 				)
 			}
+
+			menuButtons.push(...serverActions.map(button => gateOnInflight(button, selectedNotesLive, selectionHasInflight)))
 		}
 	} else {
 		if (notesTags.length > 0) {

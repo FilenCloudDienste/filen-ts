@@ -1,10 +1,12 @@
 import auth from "@/lib/auth"
+import i18n from "@/lib/i18n"
 import logger from "@/lib/logger"
 import { NoteType } from "@filen/sdk-rs"
 import { type Note, type NoteTag } from "@/types"
 import { noteExportFileName, wrapSdkNote } from "@/features/notes/utils"
 import { notesQueryUpdate } from "@/features/notes/queries/useNotesQuery"
-import { hashNoteContent, sanitizeFileName } from "@filen/shared"
+import { noteContentQueryUpdate } from "@/features/notes/queries/useNoteContent.query"
+import { exceedsNoteContentLimit, hashNoteContent, MAX_NOTE_CONTENT_BYTES, run, sanitizeFileName } from "@filen/shared"
 import { writeTmpFile } from "@/lib/tmp"
 import * as FileSystem from "expo-file-system"
 import { addTag, removeTag, createTag, renameTag, deleteTag, favoriteTag } from "@/features/notes/notesTags"
@@ -12,6 +14,22 @@ import { leave, removeParticipant, addParticipant, addParticipants, setParticipa
 import { getContent, setContent, setType, setTitle } from "@/features/notes/notesContent"
 import { setPinned, setFavorited, archive, restore, restoreFromHistory, trash, deleteNote } from "@/features/notes/notesLifecycle"
 import { toSignalOpts } from "@/lib/signals"
+
+// Text is at least a quarter of its file's size in UTF-8 (UTF-32 ASCII, after a 4-byte mark): a file past this
+// cannot fit, whatever its encoding.
+const MAX_IMPORT_FILE_BYTES = MAX_NOTE_CONTENT_BYTES * 4 + 4
+
+// Removes a note whose first writes failed. Best effort, and without the caller's signal, which may be what
+// failed them. A note that cannot be deleted stays listed: it exists on the server.
+async function discardPartialNote(note: Note): Promise<void> {
+	const result = await run(async () => {
+		await deleteNote({ note: await trash({ note }) })
+	})
+
+	if (!result.success) {
+		logger.warn("notes", "could not delete a partially created note", { error: result.error, noteUuid: note.uuid })
+	}
+}
 
 const notes = {
 	addTag,
@@ -73,7 +91,7 @@ const notes = {
 		})
 
 		if (content === undefined) {
-			throw new Error("Note content is empty")
+			throw new Error(i18n.t("cannot_decrypt_toast"))
 		}
 
 		const exportName = noteExportFileName(note)
@@ -118,9 +136,16 @@ const notes = {
 			})
 		)
 
+		if (Object.keys(zip.files).length === 0) {
+			throw new Error(i18n.t("cannot_decrypt_toast"))
+		}
+
 		const buffer = await zip.generateAsync({ type: "uint8array" })
 
-		return await writeTmpFile(sanitizeFileName(`notes_export_${Date.now()}.zip`), buffer)
+		return {
+			...(await writeTmpFile(sanitizeFileName(`notes_export_${Date.now()}.zip`), buffer)),
+			mimeType: "application/zip"
+		}
 	},
 
 	async createWithOptionalTag({
@@ -175,12 +200,22 @@ const notes = {
 			throw new Error("Import file not found or empty")
 		}
 
+		if (file.size > MAX_IMPORT_FILE_BYTES) {
+			throw new Error(i18n.t("import_file_too_large"))
+		}
+
+		const content = await file.text()
+
+		if (exceedsNoteContentLimit(content)) {
+			throw new Error(i18n.t("import_file_too_large"))
+		}
+
 		return await this.createWithOptionalTag({
 			title,
 			type,
 			tag,
 			signal,
-			content: await file.text()
+			content
 		})
 	},
 
@@ -201,21 +236,37 @@ const notes = {
 
 		const contentHash = hashNoteContent(content)
 
-		note = await this.setType({
-			note,
-			type,
-			signal,
-			knownContent: content,
-			knownContentHash: contentHash
-		})
+		try {
+			note = await this.setType({
+				note,
+				type,
+				signal,
+				knownContent: content,
+				knownContentHash: contentHash
+			})
 
-		note = await this.setContent({
-			note,
-			content,
-			signal,
-			updateQuery: true,
-			contentHash
-		})
+			if (content === "") {
+				// The server created the note with this content.
+				noteContentQueryUpdate({
+					params: {
+						uuid: note.uuid
+					},
+					updater: content
+				})
+			} else {
+				note = await this.setContent({
+					note,
+					content,
+					signal,
+					updateQuery: true,
+					contentHash
+				})
+			}
+		} catch (e) {
+			await discardPartialNote(note)
+
+			throw e
+		}
 
 		notesQueryUpdate({
 			updater: prev => [...prev.filter(n => n.uuid !== note.uuid), note]

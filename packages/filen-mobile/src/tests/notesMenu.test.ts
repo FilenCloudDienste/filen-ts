@@ -1,5 +1,7 @@
-import { vi, describe, it, expect } from "vitest"
+import { vi, describe, it, expect, beforeEach } from "vitest"
 vi.mock("@/lib/logger", async () => await import("@/tests/mocks/logger"))
+
+const { mockGetContent } = vi.hoisted(() => ({ mockGetContent: vi.fn<() => Promise<string | undefined>>() }))
 
 // NoteType is a NUMERIC enum in the RN uniffi runtime the app actually runs
 // (@filen/sdk-rs/src/generated/filen_types.ts: Text=0, Md=1, Code=2, Rich=3, Checklist=4),
@@ -47,7 +49,7 @@ vi.mock("@/features/notes/notesOffline", () => ({
 	}
 }))
 vi.mock("@/features/notes/notes", () => ({
-	default: {}
+	default: { getContent: mockGetContent }
 }))
 
 vi.mock("@/lib/prompts", () => ({
@@ -100,6 +102,8 @@ vi.mock("@/components/ui/view", () => ({
 import { NoteType } from "@filen/sdk-rs"
 import { createMenuButtons, NOTE_TYPE_OPTIONS, NOTE_TYPE_LABEL_KEY } from "@/features/notes/components/note/menu"
 import type { Note } from "@/types"
+import alerts from "@/lib/alerts"
+import * as Clipboard from "expo-clipboard"
 
 function makeNote(overrides: Partial<Note> = {}): Note {
 	return {
@@ -181,6 +185,24 @@ describe("createMenuButtons", () => {
 			const ids = buttons.map(b => b.id)
 
 			expect(ids).toEqual(["restore", "delete"])
+		})
+	})
+
+	describe("undecryptable + trashed note of someone else", () => {
+		it("returns only leave — the server lets no one but the owner restore or delete", () => {
+			const note = makeNote({ undecryptable: true, trash: true })
+			const ids = createMenuButtons({ note, writeAccess: false, origin: "notes", isOwner: false }).map(b => b.id)
+
+			expect(ids).toEqual(["leave"])
+		})
+
+		it("keeps the offline removal first", () => {
+			const note = makeNote({ undecryptable: true, trash: true })
+			const ids = createMenuButtons({ note, writeAccess: false, origin: "notes", isOwner: false, isAvailableOffline: true }).map(
+				b => b.id
+			)
+
+			expect(ids).toEqual(["removeOffline", "leave"])
 		})
 	})
 
@@ -304,6 +326,51 @@ describe("createMenuButtons", () => {
 	})
 
 	describe("copy_content", () => {
+		beforeEach(() => {
+			mockGetContent.mockReset()
+			vi.mocked(Clipboard.setStringAsync).mockReset().mockResolvedValue(true)
+			vi.mocked(alerts.error).mockClear()
+			vi.mocked(alerts.normal).mockClear()
+		})
+
+		async function copyContent() {
+			await createMenuButtons({ note: makeNote(), writeAccess: true, origin: "notes", isOwner: true })
+				.find(b => b.id === "copy_content")
+				?.onPress?.()
+		}
+
+		it("leaves the clipboard alone and reports an error when the content could not be decrypted", async () => {
+			mockGetContent.mockResolvedValue(undefined)
+
+			await copyContent()
+
+			expect(Clipboard.setStringAsync).not.toHaveBeenCalled()
+			expect(alerts.error).toHaveBeenCalledWith("cannot_decrypt_toast")
+			expect(alerts.normal).not.toHaveBeenCalled()
+		})
+
+		it.each(["", "hello"])("copies the content %j and confirms it", async content => {
+			mockGetContent.mockResolvedValue(content)
+
+			await copyContent()
+
+			expect(Clipboard.setStringAsync).toHaveBeenCalledWith(content)
+			expect(alerts.normal).toHaveBeenCalledWith("copied_to_clipboard")
+			expect(alerts.error).not.toHaveBeenCalled()
+		})
+
+		it("reports a failed clipboard write instead of a success", async () => {
+			const error = new Error("clipboard unavailable")
+
+			mockGetContent.mockResolvedValue("hello")
+			vi.mocked(Clipboard.setStringAsync).mockRejectedValue(error)
+
+			await copyContent()
+
+			expect(alerts.error).toHaveBeenCalledWith(error)
+			expect(alerts.normal).not.toHaveBeenCalled()
+		})
+
 		it("is present for every note type, including richtext", () => {
 			for (const noteType of [NoteType.Text, NoteType.Md, NoteType.Code, NoteType.Rich, NoteType.Checklist]) {
 				const note = makeNote({ noteType })

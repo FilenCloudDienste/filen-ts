@@ -52,6 +52,8 @@ export const {
 	isHiddenName,
 	fileIconKey,
 	hashNoteContent,
+	exceedsNoteContentLimit,
+	MAX_NOTE_CONTENT_BYTES,
 	mergeInflight,
 	buildInflightEntries,
 	newestEntry,

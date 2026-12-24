@@ -1,7 +1,13 @@
 import { describe, it, expect, vi } from "vitest"
 import { parse } from "node-html-better-parser"
 import striptags from "striptags"
-import { createNotePreviewFromContentText, decodeHtmlEntities, sortNoteHistory } from "@filen/shared"
+import {
+	createNotePreviewFromContentText,
+	decodeHtmlEntities,
+	exceedsNoteContentLimit,
+	MAX_NOTE_CONTENT_BYTES,
+	sortNoteHistory
+} from "@filen/shared"
 import { budget } from "@filen/shared/tooling/testBudget"
 
 vi.mock("node-html-better-parser", async importOriginal => {
@@ -414,5 +420,35 @@ describe("sortNoteHistory", () => {
 		sortNoteHistory(input)
 
 		expect(input).toEqual(snapshot)
+	})
+})
+
+describe("exceedsNoteContentLimit", () => {
+	// "003", 24 hex characters of nonce, then the base64 of the JSON and its 16-byte tag.
+	function encryptedLength(content: string): number {
+		return 27 + 4 * Math.ceil((new TextEncoder().encode(JSON.stringify({ content })).length + 16) / 3)
+	}
+
+	const serverLimit = 2 * 1024 * 1024
+
+	it.each([
+		["ASCII, one byte a character", "a", 1],
+		["a two-byte character", "é", 2],
+		["a three-byte character", "漢", 3],
+		["a surrogate pair of four bytes", "😀", 4],
+		["an escaped newline", "\n", 2],
+		["a control character escaped to six bytes", "\u0001", 6]
+	])("refuses exactly what encrypts past the server's limit: %s", (_, character, bytes) => {
+		const fitting = character.repeat(Math.floor(MAX_NOTE_CONTENT_BYTES / bytes))
+		const tooLong = fitting + character
+
+		expect(encryptedLength(fitting)).toBeLessThanOrEqual(serverLimit)
+		expect(encryptedLength(tooLong)).toBeGreaterThan(serverLimit)
+		expect(exceedsNoteContentLimit(fitting)).toBe(false)
+		expect(exceedsNoteContentLimit(tooLong)).toBe(true)
+	})
+
+	it("accepts empty content", () => {
+		expect(exceedsNoteContentLimit("")).toBe(false)
 	})
 })
