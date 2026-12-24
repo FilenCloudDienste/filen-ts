@@ -502,6 +502,45 @@ describe("DocxEditor", () => {
 		container.remove()
 	})
 
+	it("scrolls to the caret for an edit focused before its frame, and not when told to keep the scroll", async () => {
+		const { editor } = await pagedEditor(LONG)
+		const handle = { current: null as DocxEditorHandle | null }
+
+		act(() =>
+			root.render(
+				<DocxEditor
+					ref={value => {
+						handle.current = value
+					}}
+					editor={editor}
+					document={documentOf(editor)}
+					zoom={1}
+					label="Document"
+				/>
+			)
+		)
+		await act(frame)
+
+		const scroller = handle.current?.scrollElement()
+
+		if (scroller === null || scroller === undefined) throw new Error("no scroll element")
+
+		const edit = async (options?: { keepScroll: boolean }): Promise<void> => {
+			container.querySelector<HTMLElement>("[role=textbox]")?.blur()
+			scroller.scrollTop = 900
+			await act(async () => {
+				editor.dispatch(editor.state.tr.insertText("x", 1))
+				handle.current?.focus(options)
+				await frame()
+			})
+		}
+
+		await edit({ keepScroll: true })
+		expect(scroller.scrollTop).toBe(900)
+		await edit()
+		expect(scroller.scrollTop).toBeLessThan(900)
+	})
+
 	it("renders pages, an input view windowed around the selection, caret and selection", async () => {
 		const { editor } = await pagedEditor(LONG)
 		const handle = { current: null as DocxEditorHandle | null }

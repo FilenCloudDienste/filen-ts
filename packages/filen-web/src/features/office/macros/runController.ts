@@ -131,6 +131,9 @@ interface MacroHostAdapterBase {
 	// them: true at a run's start, false at its end, whatever the end. The run overlay covers only the bubble
 	// phase and the document area.
 	setChromeInert(inert: boolean): void
+	// Moves keyboard focus to the document (the cells, the text, the slide or its show), without scrolling. A
+	// host leaves focus where it is when that would open the on-screen keyboard.
+	focusDocument?(): void
 	// Opens the run's history group. `overflow` is for the host to call the moment the group outgrows its history
 	// budget while the run goes on: the run is then stopped and the group rolled back. Once endGroup is called the
 	// callback does nothing: an overflow found while committing is the adapter's own rollback, reported as "tooLarge".
@@ -529,6 +532,20 @@ export class MacroRunController {
 		}
 	}
 
+	// Keyboard focus back to the document, once what held it for a run is gone. Never while a macro runs (the overlay
+	// keeps focus then).
+	public readonly focusDocument = (): void => {
+		if (this.disposed || this.state.phase === "running") {
+			return
+		}
+
+		try {
+			this.adapter.focusDocument?.()
+		} catch (e) {
+			log.error("macroRun", "the document could not be focused after a macro run", e)
+		}
+	}
+
 	private refuse(reason: Exclude<MacroTriggerRefusal, "disabled">): MacroTriggerRefusal {
 		this.notice({ kind: "refused", reason, message: MACRO_TRIGGER_MESSAGES[reason] })
 
@@ -861,7 +878,12 @@ export class MacroRunController {
 		this.set(Object.freeze({ ...state, pending: true, failed: false }))
 
 		try {
-			await action()
+			const done = action()
+
+			// At the press: the button pressed is disabled from here on and gone once answered. After the action began: a
+			// scroll its edit asked for is already waiting then, and the host drops it.
+			this.focusDocument()
+			await done
 		} catch (e) {
 			log.error("macroRun", "the answer to a macro's post-run prompt failed", e)
 

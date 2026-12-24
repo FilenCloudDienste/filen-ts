@@ -75,6 +75,7 @@ import { TextLinkHost } from "@/features/presentation/components/ribbon/homeText
 import { RibbonDialogsHost } from "@/features/presentation/components/ribbon/ribbonDialogs"
 import { PresentationSlideRail } from "@/features/presentation/components/slideRail"
 import { PresentationSlideSorter } from "@/features/presentation/components/slideSorter"
+import { documentFocusTarget, macroRunFocusTarget } from "@/features/presentation/lib/documentFocus"
 import { sorterThumbWidth } from "@/features/presentation/lib/slideSorter"
 import { PresentationOutline } from "@/features/presentation/components/outlineView"
 import { MasterViewBar, PresentationMasterRail } from "@/features/presentation/components/masterView"
@@ -786,6 +787,11 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 		if (next >= 0) editor.go(next)
 	}
 
+	// The document's focus (Find closing, Escape on the ribbon).
+	const focusDocument = (): void => {
+		documentFocusTarget(rootRef.current, text.active !== undefined, canvasRef.current)?.focus({ preventScroll: true })
+	}
+
 	// The deck's macros: its banner, and the click actions that name one (in the show, and Ctrl+click on the slide).
 	const anon = usePreviewAccessMode() === "anon"
 	const { macros, onMacroAction } = useDeckMacros({
@@ -796,6 +802,9 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 		fileName: alt,
 		anon,
 		rootRef,
+		focusDocument: () => {
+			macroRunFocusTarget(rootRef.current, text.active !== undefined, canvasRef.current)?.focus({ preventScroll: true })
+		},
 		requestSave
 	})
 	const show = useDeckPresentation({
@@ -867,17 +876,6 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 	)
 	const focusCanvas = (): void => {
 		canvasRef.current?.focus()
-	}
-
-	// The document's focus (Find closing, Escape on the ribbon): the body being edited (the notes or a slide's text), as
-	// PowerPoint does; else the slide.
-	const focusDocument = (): void => {
-		const body =
-			text.active === undefined
-				? null
-				: (rootRef.current?.querySelector<HTMLElement>("[data-fo-text-editor] [contenteditable]") ?? null)
-
-		;(body ?? canvasRef.current)?.focus({ preventScroll: true })
 	}
 
 	// The same keys pressed elsewhere in the editor's layer (focus left on the preview overlay itself after a click, as

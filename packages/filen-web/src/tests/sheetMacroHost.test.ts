@@ -467,7 +467,7 @@ describe("the workbook's macro host", () => {
 })
 
 describe("the workbook's run adapter", () => {
-	function adapter(state: Fake, run = new SheetMacroRun()) {
+	function adapter(state: Fake, run = new SheetMacroRun(), focusDocument = (): void => undefined) {
 		return sheetMacroAdapter({
 			host: host(state),
 			model: state.model,
@@ -482,6 +482,7 @@ describe("the workbook's run adapter", () => {
 			setChromeInert: inert => {
 				run.setRunning(inert)
 			},
+			focusDocument,
 			save: () => Promise.resolve()
 		})
 	}
@@ -496,6 +497,13 @@ describe("the workbook's run adapter", () => {
 			workbookCodeName: "ThisWorkbook",
 			sheet: { active: 1, selection: [{ startRow: 0, startCol: 0, endRow: 0, endCol: 0 }], activeCell: { row: 0, col: 0 } }
 		})
+	})
+
+	it("focuses the cells through the view", () => {
+		const focusDocument = vi.fn()
+
+		adapter(fake(), undefined, focusDocument).focusDocument?.()
+		expect(focusDocument).toHaveBeenCalledTimes(1)
 	})
 
 	it("undoes the run's step, and refuses once the workbook was edited after the run", async () => {

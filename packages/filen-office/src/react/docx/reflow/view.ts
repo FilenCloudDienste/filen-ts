@@ -1571,8 +1571,10 @@ export class ReflowView implements ReflowNodeHost {
 		return this.main
 	}
 
-	focus(): void {
+	focus(options?: { readonly keepScroll?: boolean }): void {
 		;(this.activeView() ?? this.main).focus()
+
+		if (options?.keepScroll === true) this.work.caret = false
 	}
 
 	// The editing view of story `story` while it is shown (the body's, a note's or text box's).

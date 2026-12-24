@@ -152,11 +152,14 @@ interface FakeAdapter {
 	readonly adapter: MacroHostAdapter
 	readonly events: string[]
 	readonly inert: boolean[]
+	// How often the document was asked to take focus.
+	focused: number
+	onFocus: (() => void) | null
 	groupEnd: MacroGroupEnd
 	overflow: (() => void) | null
 	saveFails: boolean
 	// Hooks that throw when called: "pauseAutosave", "resumeAutosave", "chrome.inert:true", "chrome.inert:false",
-	// "beginGroup".
+	// "beginGroup", "focusDocument".
 	readonly throws: Set<string>
 	// Runs inside endGroup before it returns, as an adapter's commit would.
 	onEndGroup: ((action: "commit" | "rollback") => MacroGroupEnd | undefined) | null
@@ -166,6 +169,8 @@ function fakeAdapter(events: string[]): FakeAdapter {
 	const fake: FakeAdapter = {
 		events,
 		inert: [],
+		focused: 0,
+		onFocus: null,
 		groupEnd: "changed",
 		overflow: null,
 		saveFails: false,
@@ -222,6 +227,14 @@ function fakeAdapter(events: string[]): FakeAdapter {
 				events.push("undo")
 
 				return Promise.resolve()
+			},
+			focusDocument: () => {
+				fake.focused++
+				fake.onFocus?.()
+
+				if (fake.throws.has("focusDocument")) {
+					throw new Error("focus")
+				}
 			}
 		}
 	}
@@ -540,6 +553,78 @@ describe("MacroRunController: chrome inert for the whole run", () => {
 		controller.runFromList(FILL)
 
 		expect(events.slice(0, 4)).toEqual(["autosave.pause", "chrome.inert:true", "group.begin", "sandbox.run"])
+	})
+})
+
+describe("MacroRunController: the document's focus", () => {
+	it("focuses the document as the post-run prompt is answered, once per answer", async () => {
+		const { sandbox, fake, controller } = setup()
+
+		controller.runFromList(FILL)
+		sandbox.end()
+		await flush()
+		expect(fake.focused).toBe(0)
+
+		const kept = controller.keep()
+
+		// At the press, which disables the prompt's buttons; not once the save ends, when focus may be elsewhere.
+		expect(fake.focused).toBe(1)
+		await kept
+		expect(fake.focused).toBe(1)
+
+		controller.runFromList(FILL)
+		sandbox.end()
+		await flush()
+		await controller.undo()
+		expect(fake.focused).toBe(2)
+	})
+
+	it("focuses the document after the undo began, so a scroll its edit asked for can be dropped", async () => {
+		const { events, sandbox, fake, controller } = setup()
+
+		controller.runFromList(FILL)
+		sandbox.end()
+		await flush()
+
+		let before: readonly string[] = []
+
+		fake.onFocus = () => {
+			before = [...events]
+		}
+
+		const undone = controller.undo()
+
+		expect(before.at(-1)).toBe("undo")
+		await undone
+	})
+
+	it("never focuses the document while a macro runs or once the document closed", async () => {
+		const { sandbox, fake, controller } = setup()
+
+		controller.runFromList(FILL)
+		controller.focusDocument()
+		expect(fake.focused).toBe(0)
+
+		sandbox.end()
+		await flush()
+		controller.focusDocument()
+		expect(fake.focused).toBe(1)
+
+		controller.dispose()
+		controller.focusDocument()
+		expect(fake.focused).toBe(1)
+	})
+
+	it("answers the prompt though the document cannot take focus", async () => {
+		const { events, sandbox, fake, controller } = setup()
+
+		fake.throws.add("focusDocument")
+		controller.runFromList(FILL)
+		sandbox.end()
+		await flush()
+		await controller.keep()
+		expect(events.slice(-2)).toEqual(["save", "autosave.resume"])
+		expect(controller.getSnapshot().phase).toBe("idle")
 	})
 })
 

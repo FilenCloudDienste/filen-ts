@@ -382,6 +382,7 @@ export function SheetBody({
 		fileUuid: macroFileUuid ?? null,
 		refusalText: refusal => t(refusalKey(refusal, kind)),
 		container: containerRef,
+		gridRef,
 		requestSave,
 		dirty,
 		readOnly: !mayEdit

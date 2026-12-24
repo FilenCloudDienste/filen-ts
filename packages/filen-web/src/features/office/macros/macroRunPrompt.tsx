@@ -9,9 +9,10 @@ import { macroRefusalSummary, macroRunOutcomeText } from "@/features/office/macr
 // The post-run prompt: a run that changed the document ends with the
 // outcome, what the macro was refused, and [Keep changes] (closes the run's undo step and saves; autosave resumes) or
 // [Undo run]. It is non-modal: the document stays editable but is not saved automatically until it is answered. A run
-// that changed nothing ends with a toast only; the controller builds that toast from the same text helpers.
+// that changed nothing ends with a toast only; useMacroDocument builds that toast from the same parts (MacroRunOutcome and
+// macroRefusalSummary).
 
-// The outcome, with the error's description and place when there is one. Shared by the prompt and the controller's toast.
+// The outcome, with the error's description and place when there is one. Shared by the prompt and useMacroDocument's toast.
 export function MacroRunOutcome({ result }: { result: Pick<MacroRunResult, "outcome" | "error" | "termination"> }) {
 	const { t } = useTranslation("preview")
 	const error = result.outcome === "error" ? result.error : undefined

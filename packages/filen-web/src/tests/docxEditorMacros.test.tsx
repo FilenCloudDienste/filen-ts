@@ -243,6 +243,84 @@ describe("DocxEditView, macros", () => {
 		)
 	})
 
+	it("focuses the document's text for a run that ended", async () => {
+		await openEditor(
+			() => true,
+			() => Promise.resolve(true)
+		)
+
+		const text = screen.getByRole("textbox", { name: "report.docm" })
+
+		text.blur()
+		expect(document.activeElement).not.toBe(text)
+		act(() => {
+			lastOptions().adapter?.focusDocument?.()
+		})
+		expect(document.activeElement).toBe(text)
+	})
+
+	it("leaves the text alone where focusing it would open the on-screen keyboard", async () => {
+		await openEditor(
+			() => true,
+			() => Promise.resolve(true)
+		)
+
+		const text = screen.getByRole("textbox", { name: "report.docm" })
+		const media = vi.spyOn(window, "matchMedia")
+
+		try {
+			media.mockImplementation(query => ({ matches: query === "(pointer: coarse)" }) as MediaQueryList)
+			text.blur()
+			act(() => {
+				lastOptions().adapter?.focusDocument?.()
+			})
+			expect(document.activeElement).not.toBe(text)
+		} finally {
+			media.mockRestore()
+		}
+	})
+
+	// An edit scrolls to the caret in the next frame while the text has focus, wherever the user was reading.
+	it("keeps the pages where they are as focus comes back after a run and after its undo", async () => {
+		await openEditor(
+			() => true,
+			() => Promise.resolve(true)
+		)
+
+		const frame = (): Promise<void> => act(() => new Promise<void>(resolve => requestAnimationFrame(() => setTimeout(resolve, 0))))
+		const text = screen.getByRole("textbox", { name: "report.docm" })
+		const pages = document.querySelector<HTMLElement>(".fo-docx-pages")
+		const adapter = lastOptions().adapter
+
+		if (adapter?.kind !== "docx" || pages === null) throw new Error("no document")
+
+		await frame()
+		text.blur()
+		pages.scrollTop = 700
+		await frame()
+
+		await act(async () => {
+			adapter.beginGroup(() => undefined)
+			await adapter.docx.replace({ from: 0, to: 0, text: "X" }, new AbortController().signal)
+			expect(await adapter.endGroup("commit")).toBe("changed")
+			adapter.focusDocument?.()
+		})
+		expect(document.activeElement).toBe(text)
+		await frame()
+		expect(pages.scrollTop).toBe(700)
+
+		text.blur()
+		await act(async () => {
+			const undone = adapter.undoRun()
+
+			adapter.focusDocument?.()
+			await undone
+		})
+		expect(document.activeElement).toBe(text)
+		await frame()
+		expect(pages.scrollTop).toBe(700)
+	})
+
 	it("makes the ribbon inert for a run and saves through the user's save on [Keep changes]", async () => {
 		// The overlay's save: resolved with whether it stored the file once it ended.
 		let finish: ((stored: boolean) => void) | undefined

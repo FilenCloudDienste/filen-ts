@@ -1,7 +1,7 @@
 import { useEffect, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react"
 import { basicTriggerTarget } from "@filen/office/core/macros/basic/odf"
 import type { SheetFileKind, SheetFormControl, SheetRefusal } from "@filen/office/core/sheet"
-import type { SheetGridModel } from "@filen/office/react/sheet"
+import type { SheetGridHandle, SheetGridModel } from "@filen/office/react/sheet"
 import type { ChartRender } from "@filen/office/react/sheet/charts"
 import { EMU_PER_PX, type DrawingMacroArea, type DrawingRender, type SheetDrawingObject } from "@filen/office/react/sheet/drawings"
 import { setMacroChromeInert } from "@/features/office/macros/chromeInert"
@@ -36,6 +36,7 @@ export interface SheetMacrosOptions {
 	// The view's root: all of it but the cells' area (marked data-macro-run-host, which the run overlay covers) is made
 	// inert for a run.
 	readonly container: RefObject<HTMLElement | null>
+	readonly gridRef: RefObject<SheetGridHandle | null>
 	// The save the user asks for, resolved with whether it stored the file once it ended (one in flight goes first).
 	readonly requestSave: (() => Promise<boolean>) | undefined
 	readonly dirty: boolean
@@ -130,6 +131,9 @@ export function useSheetMacros(options: SheetMacrosOptions): SheetMacros {
 					setChromeInert: inert => {
 						run.setRunning(inert)
 						setMacroChromeInert(latest.current.container.current, inert)
+					},
+					focusDocument: () => {
+						latest.current.gridRef.current?.focus()
 					},
 					save: () => run.save(() => latest.current.requestSave?.() ?? Promise.resolve(false), latest.current.dirty)
 				})

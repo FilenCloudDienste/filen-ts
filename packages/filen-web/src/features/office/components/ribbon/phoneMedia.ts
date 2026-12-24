@@ -39,6 +39,11 @@ export function usePhoneWidth(): boolean {
 	return useSyncExternalStore(PHONE.subscribe, PHONE.matches)
 }
 
+// Read at an event, outside rendering.
+export function coarsePointer(): boolean {
+	return COARSE.matches()
+}
+
 export function useCoarsePointer(): boolean {
 	return useSyncExternalStore(COARSE.subscribe, COARSE.matches)
 }

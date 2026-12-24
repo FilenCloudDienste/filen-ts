@@ -68,6 +68,8 @@ export interface DeckMacroEditor {
 	pauseAutosave(): void
 	resumeAutosave(): void
 	setChromeInert(inert: boolean): void
+	// Keyboard focus to the slide, the text open in it or the running show.
+	focusDocument(): void
 	// Saves through the editor's save path; rejects when the save could not start or failed.
 	save(): Promise<void>
 }
@@ -376,6 +378,9 @@ export class DeckMacroHost {
 		},
 		setChromeInert: inert => {
 			this.editor.setChromeInert(inert)
+		},
+		focusDocument: () => {
+			this.editor.focusDocument()
 		},
 		beginGroup: overflow => {
 			this.group = `macro:${crypto.randomUUID()}`

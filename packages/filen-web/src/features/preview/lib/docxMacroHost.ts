@@ -36,6 +36,8 @@ export interface DocxMacroHostHooks {
 	setAutosavePaused(paused: boolean): void
 	// The ribbon and every capture-phase shortcut layer (KeyTips) inert, or restored.
 	setChromeInert(inert: boolean): void
+	// Keyboard focus to the document's text, the view staying where it is; nothing where that opens an on-screen keyboard.
+	focusDocument(): void
 	// Saves through the overlay's save path as the user's own save, after any in flight: resolved with whether the file
 	// was stored (true too when that one left nothing unsaved).
 	save(): Promise<boolean>
@@ -72,6 +74,7 @@ const NO_HOOKS: DocxMacroHostHooks = Object.freeze({
 	fileName: () => "",
 	setAutosavePaused: () => undefined,
 	setChromeInert: () => undefined,
+	focusDocument: () => undefined,
 	save: () => Promise.resolve(false)
 })
 
@@ -102,6 +105,9 @@ export class DocxMacroHost {
 			},
 			setChromeInert: inert => {
 				this.hooks.setChromeInert(inert)
+			},
+			focusDocument: () => {
+				this.hooks.focusDocument()
 			},
 			beginGroup: overflow => {
 				this.begin(overflow)

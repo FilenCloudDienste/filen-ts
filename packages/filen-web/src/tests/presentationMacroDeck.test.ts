@@ -45,6 +45,7 @@ interface Fake {
 		readonly pauseAutosave: ReturnType<typeof vi.fn>
 		readonly resumeAutosave: ReturnType<typeof vi.fn>
 		readonly setChromeInert: ReturnType<typeof vi.fn>
+		readonly focusDocument: ReturnType<typeof vi.fn<() => void>>
 		readonly save: ReturnType<typeof vi.fn>
 	}
 	readonly session: { macroDeck: ReturnType<typeof vi.fn>; command: ReturnType<typeof vi.fn>; undo: ReturnType<typeof vi.fn> }
@@ -81,6 +82,7 @@ function fake(results: CommandResult[]): Fake {
 		pauseAutosave: vi.fn(),
 		resumeAutosave: vi.fn(),
 		setChromeInert: vi.fn(),
+		focusDocument: vi.fn<() => void>(),
 		save: vi.fn(() => Promise.resolve())
 	}
 	const editor: DeckMacroEditor = {
@@ -96,6 +98,7 @@ function fake(results: CommandResult[]): Fake {
 		pauseAutosave: mocks.pauseAutosave,
 		resumeAutosave: mocks.resumeAutosave,
 		setChromeInert: mocks.setChromeInert,
+		focusDocument: mocks.focusDocument,
 		save: mocks.save
 	}
 
@@ -323,16 +326,18 @@ describe("a macro run's history group", () => {
 		expect(deck.session.command).not.toHaveBeenCalled()
 	})
 
-	it("names the presentation in the run's init and hands the pause, chrome and save to the editor", async () => {
+	it("names the presentation in the run's init and hands the pause, chrome, focus and save to the editor", async () => {
 		const { host, mocks } = fake([])
 
 		expect(host.adapter.init(undefined)).toEqual({ host: "deck", workbookName: "Quiz.pptm" })
 		host.adapter.pauseAutosave()
 		host.adapter.setChromeInert(true)
+		host.adapter.focusDocument?.()
 		host.adapter.resumeAutosave()
 		await host.adapter.save()
 		expect(mocks.pauseAutosave).toHaveBeenCalledTimes(1)
 		expect(mocks.setChromeInert).toHaveBeenCalledWith(true)
+		expect(mocks.focusDocument).toHaveBeenCalledTimes(1)
 		expect(mocks.resumeAutosave).toHaveBeenCalledTimes(1)
 		expect(mocks.save).toHaveBeenCalledTimes(1)
 	})

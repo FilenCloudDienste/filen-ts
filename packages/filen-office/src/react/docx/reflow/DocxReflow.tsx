@@ -69,7 +69,7 @@ export function DocxReflow(props: DocxReflowProps): ReactNode {
 	const optionsRef = useRef(options)
 
 	useImperativeHandle(ref, () => ({
-		focus: () => viewRef.current?.focus(),
+		focus: options => viewRef.current?.focus(options),
 		scrollToCaret: () => viewRef.current?.scrollToCaret(),
 		scrollToPage: index => viewRef.current?.scrollToPage(index),
 		// No pages here: the page's share of the document.

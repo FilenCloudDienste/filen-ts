@@ -35,7 +35,9 @@ import {
 // data-* attributes, the look as --fo-* variables; toolbars come from useDocxEditor.
 
 export interface DocxEditorHandle {
-	focus(): void
+	// Focuses the text. An edit's frame scrolls to the caret while the text has focus, also when it takes focus after the
+	// edit; `keepScroll` drops a scroll waiting for that frame.
+	focus(options?: { readonly keepScroll?: boolean }): void
 	scrollToCaret(): void
 	scrollToPage(index: number, y?: number): void
 	// Word's Go To a page: the caret to the start of the page's first body line, the page to the top of the view.
@@ -250,6 +252,14 @@ export function DocxEditor(props: DocxEditorProps) {
 	// before its effects run), and the layout it was in.
 	const scrollTopRef = useRef(0)
 	const anchorLayoutRef = useRef<Layout | null>(null)
+	// What the frame requested does (requestFrame).
+	const frameRef = useRef<{ id: number; draw: boolean; scroll: boolean; align: boolean; reveal: boolean }>({
+		id: 0,
+		draw: false,
+		scroll: false,
+		align: false,
+		reveal: false
+	})
 	const [surface] = useState(() => new EditSurface(editor))
 	const [layouts] = useState(() => new PageLayouts())
 	const [viewport, setViewport] = useState<PagesViewport>({ top: 0, height: 0, width: 0 })
@@ -399,7 +409,11 @@ export function DocxEditor(props: DocxEditorProps) {
 	}
 
 	useImperativeHandle(ref, () => ({
-		focus: () => sinkRef.current?.focus(),
+		focus(options) {
+			sinkRef.current?.focus()
+
+			if (options?.keepScroll === true) frameRef.current.scroll = false
+		},
 		scrollToCaret,
 		scrollToPage(index, y = 0) {
 			const container = containerRef.current
@@ -637,13 +651,6 @@ export function DocxEditor(props: DocxEditorProps) {
 
 	// Overlays, scrolling to the caret and the input view's alignment happen once per frame, before it is
 	// painted (after the pages were patched), whatever triggered them.
-	const frameRef = useRef<{ id: number; draw: boolean; scroll: boolean; align: boolean; reveal: boolean }>({
-		id: 0,
-		draw: false,
-		scroll: false,
-		align: false,
-		reveal: false
-	})
 	const requestFrame = (work: { draw?: boolean; scroll?: boolean; align?: boolean; reveal?: boolean }): void => {
 		const frame = frameRef.current
 

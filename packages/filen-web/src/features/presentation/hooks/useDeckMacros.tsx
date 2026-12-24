@@ -28,6 +28,7 @@ export interface DeckMacrosInput {
 	// A public link's file: read anonymously, and its consent is never remembered (it has no uuid of the user's own).
 	readonly anon: boolean
 	readonly rootRef: RefObject<HTMLElement | null>
+	readonly focusDocument: () => void
 	// The overlay's save: true once it stored the file, false when none could start or it failed.
 	readonly requestSave: () => Promise<boolean>
 }
@@ -173,6 +174,9 @@ export function useDeckMacros(input: DeckMacrosInput): DeckMacros {
 				},
 				setChromeInert: inert => {
 					setMacroChromeInert(latest.current.rootRef.current, inert)
+				},
+				focusDocument: () => {
+					latest.current.focusDocument()
 				},
 				save: async () => {
 					const { editor, text, requestSave } = latest.current

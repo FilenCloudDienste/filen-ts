@@ -53,9 +53,12 @@ function fakeEditor(session: DocxEditorSession): PagedEditor {
 	} as unknown as PagedEditor
 }
 
-function hooks(overrides: Partial<DocxMacroHostHooks> = {}): DocxMacroHostHooks & { paused: boolean[]; inert: boolean[] } {
+function hooks(
+	overrides: Partial<DocxMacroHostHooks> = {}
+): DocxMacroHostHooks & { paused: boolean[]; inert: boolean[]; focusDocument: ReturnType<typeof vi.fn<() => void>> } {
 	const paused: boolean[] = []
 	const inert: boolean[] = []
+	const focusDocument = vi.fn<() => void>()
 
 	return {
 		paused,
@@ -68,7 +71,8 @@ function hooks(overrides: Partial<DocxMacroHostHooks> = {}): DocxMacroHostHooks 
 			inert.push(value)
 		},
 		save: () => Promise.resolve(true),
-		...overrides
+		...overrides,
+		focusDocument
 	}
 }
 
@@ -174,7 +178,7 @@ describe("the Word macro host", () => {
 		expect(textOf(other)).toBe(before)
 	})
 
-	it("passes autosave, chrome and [Keep changes] to the editor's hooks", async () => {
+	it("passes autosave, chrome, focus and [Keep changes] to the editor's hooks", async () => {
 		const host = new DocxMacroHost()
 		const connected = hooks({ save: () => Promise.resolve(false) })
 
@@ -188,6 +192,8 @@ describe("the Word macro host", () => {
 		adapter.resumeAutosave()
 		expect(connected.paused).toEqual([true, false])
 		expect(connected.inert).toEqual([true, false])
+		adapter.focusDocument?.()
+		expect(connected.focusDocument).toHaveBeenCalledTimes(1)
 		// Nothing unsaved: already stored.
 		await expect(adapter.save()).resolves.toBeUndefined()
 	})

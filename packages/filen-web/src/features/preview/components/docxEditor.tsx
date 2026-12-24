@@ -114,6 +114,7 @@ import { DocxCommentPopover } from "@/features/preview/components/docxCommentPop
 import { DocxContextCommands } from "@/features/preview/components/docxContextMenu"
 import { DocxEditToolbar, type DocxRibbonClipboard } from "@/features/preview/components/docxEditToolbar"
 import { DocxFileMenu, type DocxTemplateControl } from "@/features/preview/components/docxFileMenu"
+import { coarsePointer } from "@/features/office/components/ribbon/phoneMedia"
 import { onRibbonEscape, ribbonLanding } from "@/features/office/components/ribbon/ribbonFocus"
 import { useDocxPdfExport } from "@/features/preview/hooks/useDocxPdfExport"
 import { editedFile } from "@/features/preview/lib/docxLiveFile"
@@ -865,6 +866,15 @@ export function DocxEditView({
 			},
 			setChromeInert: inert => {
 				rootRef.current?.querySelector("[data-office-ribbon]")?.toggleAttribute("inert", inert)
+			},
+			focusDocument: () => {
+				// Focusing the text would open the on-screen keyboard over what the user is reading.
+				if (coarsePointer()) {
+					return
+				}
+
+				// The run's edit (or its undo) scrolls to the caret once the text has focus: the user stays where they were.
+				handleRef.current?.focus({ keepScroll: true })
 			},
 			save: () => requestSaveRef.current?.() ?? Promise.resolve(false)
 		})

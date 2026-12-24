@@ -603,6 +603,7 @@ export interface SheetMacroAdapterOptions {
 	readonly pauseAutosave: () => void
 	readonly resumeAutosave: () => void
 	readonly setChromeInert: (inert: boolean) => void
+	readonly focusDocument: () => void
 	// [Keep changes]: the normal save path; resolves once the save landed, rejects when it failed.
 	readonly save: () => Promise<void>
 }
@@ -637,6 +638,7 @@ export function sheetMacroAdapter(options: SheetMacroAdapterOptions): MacroHostA
 		pauseAutosave: options.pauseAutosave,
 		resumeAutosave: options.resumeAutosave,
 		setChromeInert: options.setChromeInert,
+		focusDocument: options.focusDocument,
 		beginGroup: overflow => {
 			runVersion = null
 			host.beginGroup(overflow)

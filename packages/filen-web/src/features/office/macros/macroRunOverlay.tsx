@@ -19,7 +19,8 @@ import {
 
 // The "Macro running" overlay. It covers the document while a
 // macro runs, so no edit of the user's interleaves with the run's: pointer input stops at the overlay, its siblings
-// (the document area) are made inert, focus is moved into it and kept there, and no key pressed in it reaches a
+// (the document area) are made inert, focus is moved into it, taken back when lost and given back to the document at the
+// run's end (never taken from a dialog outside the document), and no key pressed in it reaches a
 // bubble-phase shortcut of the document or the app. A capture-phase listener registered earlier on window or document
 // (the ribbon's KeyTips) fires before the overlay and cannot be pre-empted from here: the host makes the
 // ribbon and every other capture-phase shortcut layer inert or disabled for the length of a run. It holds:
@@ -267,6 +268,29 @@ function OutputDrawer({ output }: { output: string }) {
 	)
 }
 
+function takeFocus(root: HTMLElement, stop: HTMLButtonElement | null): void {
+	const active = document.activeElement
+
+	// A button disabled under its focus is about to lose it.
+	if (root.contains(active) && active?.matches(":disabled") !== true) {
+		return
+	}
+
+	if (stop !== null && !stop.disabled) {
+		stop.focus()
+	} else {
+		root.focus()
+	}
+}
+
+// Whether focus is on nothing the user works in: on the page or on a popup around `area` (what held it went away), or in
+// something inert.
+function focusLost(area: Element): boolean {
+	const active = document.activeElement
+
+	return active === null || active.contains(area) || active.closest("[inert]") !== null
+}
+
 export interface MacroRunOverlayProps {
 	module: string
 	procedure: string
@@ -282,6 +306,8 @@ export interface MacroRunOverlayProps {
 	onStop: () => void
 	// Stop was pressed; the run is ending.
 	stopping?: boolean
+	// Moves focus to the document: called as the overlay goes, when focus went with it. One function for the overlay's life.
+	focusDocument?: () => void
 	className?: string
 }
 
@@ -295,6 +321,7 @@ export function MacroRunOverlay({
 	onDialogAnswer,
 	onStop,
 	stopping,
+	focusDocument,
 	className
 }: MacroRunOverlayProps) {
 	const { t } = useTranslation("preview")
@@ -304,7 +331,9 @@ export function MacroRunOverlay({
 	const stopRef = useRef<HTMLButtonElement>(null)
 
 	// The document area (the overlay's siblings, and any added during the run) is inert while the run lasts: it takes
-	// no focus and no keyboard input. Only what this set inert is restored.
+	// no focus and no keyboard input. Only what this set inert is restored; focus then goes back to the document unless it is
+	// somewhere else by now. Not in a layout effect: React puts focus back on the popup it was on before the commit and
+	// drops focus events until the commit is over.
 	useEffect(() => {
 		const root = rootRef.current
 		const parent = root?.parentElement
@@ -343,24 +372,35 @@ export function MacroRunOverlay({
 			for (const element of made) {
 				element.removeAttribute("inert")
 			}
+
+			// Gone when the whole editor closed.
+			if (parent.isConnected && focusLost(parent)) {
+				focusDocument?.()
+			}
 		}
+	}, [focusDocument])
+
+	// Focus moves into the overlay as the run starts, wherever it was (the Run list or the confirm, closing), and once more
+	// in a microtask: the dialog that closed in the same commit gives focus back in one queued before it. A dialog's own
+	// autofocus lands first and is kept.
+	useEffect(() => {
+		const take = (): void => {
+			if (rootRef.current !== null) {
+				takeFocus(rootRef.current, stopRef.current)
+			}
+		}
+
+		take()
+		queueMicrotask(take)
 	}, [])
 
-	// Focus stays in the overlay: on mount, and whenever what held it went away (an answered dialog, Stop disabled).
-	// A dialog's own autofocus lands first and is kept.
+	// And again whenever what held it went away (an answered dialog, Stop disabled) or it got into the covered document;
+	// never from a dialog or control outside the document.
 	useEffect(() => {
 		const root = rootRef.current
 
-		if (root === null || root.contains(document.activeElement)) {
-			return
-		}
-
-		const stop = stopRef.current
-
-		if (stop !== null && !stop.disabled) {
-			stop.focus()
-		} else {
-			root.focus()
+		if (root !== null && (focusLost(root) || root.parentElement?.contains(document.activeElement) === true)) {
+			takeFocus(root, stopRef.current)
 		}
 	})
 
@@ -513,13 +553,16 @@ export function MacroRunOverlay({
 export function MacroRunningOverlay({
 	controller,
 	...props
-}: Omit<MacroRunOverlayProps, "status"> & { readonly controller: Pick<MacroRunController, "subscribeStatus" | "getStatus"> }) {
+}: Omit<MacroRunOverlayProps, "status" | "focusDocument"> & {
+	readonly controller: Pick<MacroRunController, "subscribeStatus" | "getStatus" | "focusDocument">
+}) {
 	const status = useSyncExternalStore(controller.subscribeStatus, controller.getStatus)
 
 	return (
 		<MacroRunOverlay
 			{...props}
 			status={status}
+			focusDocument={controller.focusDocument}
 		/>
 	)
 }

@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 
+import { useState } from "react"
 import { describe, expect, it, vi } from "vitest"
-import { fireEvent, render, screen, within } from "@testing-library/react"
+import { act, fireEvent, render, screen, within } from "@testing-library/react"
 import type { MacroInspection } from "@filen/office/dom/macros/inspect"
 import type { MacroFinding } from "@filen/office/core/macros/lang/bytecode"
 import type { MacroModule, MacroProjectReadable, MacroSignatureState } from "@filen/office/core/macros/types"
@@ -11,7 +12,7 @@ import { MACRO_VIEW_LIST_CAP, MacroCodeViewer } from "@/features/office/macros/m
 import { MacroConsentDialog } from "@/features/office/macros/macroConsentDialog"
 import { RunMacroDialog } from "@/features/office/macros/runMacroDialog"
 import { TriggerConfirmDialog } from "@/features/office/macros/triggerConfirmDialog"
-import { MACRO_OUTPUT_VISIBLE_LINES, MacroRunOverlay } from "@/features/office/macros/macroRunOverlay"
+import { MACRO_OUTPUT_VISIBLE_LINES, MacroRunOverlay, type MacroRunOverlayProps } from "@/features/office/macros/macroRunOverlay"
 import { MacroRunPrompt } from "@/features/office/macros/macroRunPrompt"
 import {
 	MACRO_DIALOG_CAPTION,
@@ -21,6 +22,7 @@ import {
 	macroOutputTail,
 	macroRefusalSummary
 } from "@/features/office/macros/macroUi.logic"
+import { Dialog, DialogContent } from "@/components/ui/dialog"
 import { i18n } from "@/lib/i18n"
 
 // The macro UI: attacker strings render as text, sanitized, inside
@@ -156,6 +158,31 @@ describe("macro banner", () => {
 		expect(screen.getByRole("button", { name: "View code" })).toBeTruthy()
 		expect(screen.getByRole("button", { name: "Enable…" })).toBeTruthy()
 		expect(screen.queryByRole("button", { name: "Run macro…" })).toBeNull()
+	})
+
+	it("shows Enable pending and ignores clicks while the project is read again", () => {
+		const onEnable = vi.fn()
+
+		render(
+			<MacroBanner
+				inspection={inspection()}
+				consent="off"
+				onViewCode={noop}
+				onEnable={onEnable}
+				onRunMacro={noop}
+				onDisable={noop}
+				enablePending
+			/>
+		)
+
+		const enable = screen.getByRole("button", { name: "Enable…" })
+
+		enable.focus()
+		fireEvent.click(enable)
+		expect(onEnable).not.toHaveBeenCalled()
+		expect(enable.getAttribute("aria-busy")).toBe("true")
+		expect(enable.getAttribute("aria-disabled")).toBe("true")
+		expect(document.activeElement).toBe(enable)
 	})
 
 	it("offers run, view and disable once enabled, and calls back", () => {
@@ -848,6 +875,239 @@ describe("macro run overlay", () => {
 		expect(onDialogAnswer).toHaveBeenLastCalledWith({ value: "hello" })
 		fireEvent.click(screen.getByRole("button", { name: "Cancel" }))
 		expect(onDialogAnswer).toHaveBeenLastCalledWith({ value: undefined })
+	})
+})
+
+describe("macro run overlay: keyboard focus", () => {
+	const MSGBOX: MacroRunOverlayProps["dialog"] = { id: 1, request: { op: "dialog.msgbox", prompt: "Go on?", buttons: 4 } }
+
+	interface Page {
+		readonly running: boolean
+		readonly status?: string
+		readonly dialog?: MacroRunOverlayProps["dialog"]
+		readonly stopping?: boolean
+	}
+
+	// The preview's popup (focusable) with a field of a dialog outside the editor, the editor's chrome, and the document
+	// area the overlay covers.
+	function renderPage(first: Page) {
+		let set: (page: Page) => void = noop
+		const focusDocument = vi.fn(() => {
+			const grid = screen.getByRole("textbox", { name: "Document" })
+
+			// Focus is given back only once the document can take it.
+			expect(grid.closest("[inert]")).toBeNull()
+			grid.focus()
+		})
+
+		function Host() {
+			const [page, setPage] = useState(first)
+
+			set = setPage
+
+			return (
+				<div
+					tabIndex={-1}
+					data-testid="popup"
+				>
+					<input aria-label="Outside" />
+					<button data-testid="chrome">Bold</button>
+					<div>
+						<textarea aria-label="Document" />
+						{page.running && (
+							<MacroRunOverlay
+								module="Module1"
+								procedure="Hello"
+								fileName="book.xlsm"
+								status={page.status ?? ""}
+								output=""
+								dialog={page.dialog ?? null}
+								onDialogAnswer={noop}
+								onStop={noop}
+								stopping={page.stopping === true}
+								focusDocument={focusDocument}
+							/>
+						)}
+					</div>
+				</div>
+			)
+		}
+
+		const { unmount } = render(<Host />)
+
+		return {
+			focusDocument,
+			unmount,
+			grid: screen.getByRole("textbox", { name: "Document" }),
+			outside: screen.getByRole("textbox", { name: "Outside" }),
+			show: (page: Page): void => {
+				act(() => {
+					set(page)
+				})
+			}
+		}
+	}
+
+	const stop = (): HTMLElement => screen.getByRole("button", { name: "Stop" })
+
+	it("leaves focus in a dialog outside the document when the overlay renders again", () => {
+		const page = renderPage({ running: true })
+
+		expect(document.activeElement).toBe(stop())
+		page.outside.focus()
+		page.show({ running: true, status: "Row 1" })
+		page.show({ running: true, status: "Row 2" })
+		expect(document.activeElement).toBe(page.outside)
+	})
+
+	it("takes focus as the run starts wherever it was, a closing dialog included", () => {
+		const page = renderPage({ running: false })
+
+		page.outside.focus()
+		page.show({ running: true })
+		expect(document.activeElement).toBe(stop())
+	})
+
+	it("keeps focus from the first trigger's confirm, which gives it back as it closes", async () => {
+		let run: () => void = noop
+
+		function Host() {
+			const [running, setRunning] = useState(false)
+
+			run = () => {
+				setRunning(true)
+			}
+
+			// The preview is itself a dialog: the confirm gives focus back to what last had it in there.
+			return (
+				<Dialog open>
+					<DialogContent>
+						<input aria-label="Outside" />
+						{running ? (
+							<MacroRunOverlay
+								module="Module1"
+								procedure="Hello"
+								fileName="book.xlsm"
+								status=""
+								output=""
+								dialog={null}
+								onDialogAnswer={noop}
+								onStop={noop}
+							/>
+						) : (
+							<Confirm />
+						)}
+					</DialogContent>
+				</Dialog>
+			)
+		}
+
+		function Confirm() {
+			const [open, setOpen] = useState(false)
+
+			return (
+				<>
+					<button
+						onClick={() => {
+							setOpen(true)
+						}}
+					>
+						Shape
+					</button>
+					{open && (
+						<TriggerConfirmDialog
+							open
+							module="Module1"
+							procedure="Hello"
+							onRun={() => {
+								run()
+							}}
+							onCancel={noop}
+						/>
+					)}
+				</>
+			)
+		}
+
+		render(<Host />)
+
+		const outside = screen.getByRole("textbox", { name: "Outside" })
+
+		// Once the preview's focus handling is in place: a press on nothing focusable drops focus.
+		await act(async () => {
+			await new Promise(resolve => setTimeout(resolve, 50))
+		})
+		outside.focus()
+		outside.blur()
+		fireEvent.click(screen.getByRole("button", { name: "Shape" }))
+
+		const go = within(screen.getByRole("alertdialog")).getByRole("button", { name: "Run" })
+
+		go.focus()
+		await act(async () => {
+			go.click()
+			await Promise.resolve()
+		})
+		expect(document.activeElement).toBe(stop())
+	})
+
+	it("takes focus back once it was lost: an answered dialog, the preview's popup, inert chrome", () => {
+		const page = renderPage({ running: true, dialog: MSGBOX })
+
+		expect(document.activeElement?.textContent).toBe("Yes")
+		page.show({ running: true })
+		expect(document.activeElement).toBe(stop())
+
+		screen.getByTestId("popup").focus()
+		page.show({ running: true, status: "Row 1" })
+		expect(document.activeElement).toBe(stop())
+
+		const chrome = screen.getByTestId("chrome")
+
+		chrome.focus()
+		chrome.setAttribute("inert", "")
+		page.show({ running: true, status: "Row 2" })
+		expect(document.activeElement).toBe(stop())
+	})
+
+	it("keeps focus in the overlay when Stop is disabled under it", () => {
+		const page = renderPage({ running: true })
+
+		page.show({ running: true, stopping: true })
+		expect(document.activeElement).toBe(document.querySelector("[data-slot=macro-run-overlay]"))
+	})
+
+	it("gives focus back to the document when the run ends", () => {
+		const page = renderPage({ running: false })
+
+		page.grid.focus()
+		page.show({ running: true })
+		page.show({ running: false })
+		expect(document.activeElement).toBe(page.grid)
+	})
+
+	it("gives focus back when the preview's popup had taken it", () => {
+		const page = renderPage({ running: true })
+
+		screen.getByTestId("popup").focus()
+		page.show({ running: false })
+		expect(document.activeElement).toBe(page.grid)
+	})
+
+	it("leaves focus in a dialog the user opened meanwhile when the run ends", () => {
+		const page = renderPage({ running: true })
+
+		page.outside.focus()
+		page.show({ running: false })
+		expect(page.focusDocument).not.toHaveBeenCalled()
+		expect(document.activeElement).toBe(page.outside)
+	})
+
+	it("focuses nothing when the editor closes with the run", () => {
+		const page = renderPage({ running: true })
+
+		page.unmount()
+		expect(page.focusDocument).not.toHaveBeenCalled()
 	})
 })
 

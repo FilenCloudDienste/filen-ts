@@ -1466,6 +1466,27 @@ describe("ReflowView, stories and focus", () => {
 		scroller.remove()
 	})
 
+	it("scrolls to the caret for an edit focused before its frame, and not when told to keep the scroll", async () => {
+		const { editor } = await pagedEditor(buildDocx({ body: p("First") + p("Second") }))
+		const reflow = open(editor)
+		const session = editor.body.session
+		const scrolls = vi.spyOn(reflow, "scrollToCaret")
+
+		await frame()
+		scrolls.mockClear()
+
+		const edit = async (options?: { keepScroll: boolean }): Promise<void> => {
+			act(() => session.dispatch(session.state.tr.insertText("x", 1)))
+			reflow.focus(options)
+			await frame()
+		}
+
+		await edit({ keepScroll: true })
+		expect(scrolls).not.toHaveBeenCalled()
+		await edit()
+		expect(scrolls).toHaveBeenCalledTimes(1)
+	})
+
 	it("keeps editing a note while its reference is drawn anew and the revision view changes", async () => {
 		const { editor } = await pagedEditor(buildDocx({ body: p("Start") + reference(1), footnotes: NOTES + note(1) }))
 		const reflow = open(editor)
