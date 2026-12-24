@@ -84,6 +84,38 @@ describe("SettingsTab pause row", () => {
 	})
 })
 
+describe("SettingsTab mode and sync now rows", () => {
+	const modeDisabled = (): boolean => screen.getByRole("combobox").hasAttribute("disabled")
+	const syncNowDisabled = (): boolean => screen.getByRole("button", { name: "Sync now" }).hasAttribute("disabled")
+
+	it("offers neither for a pair the engine does not hold", () => {
+		for (const phase of ["waitingForRoot", "unsupported"] as const) {
+			show({ ...PAIR, phase, halted: null })
+
+			expect(modeDisabled()).toBe(true)
+			expect(syncNowDisabled()).toBe(true)
+			cleanup()
+		}
+
+		show({ ...PAIR, phase: "preparing", halted: null, holds: ["driveRoot"] })
+
+		expect(modeDisabled()).toBe(true)
+	})
+
+	it("offers the mode of a preparing pair and both of an idle one", () => {
+		show({ ...PAIR, phase: "preparing", halted: null })
+
+		expect(modeDisabled()).toBe(false)
+		expect(syncNowDisabled()).toBe(true)
+		cleanup()
+
+		show({ ...PAIR, phase: "idle", halted: null })
+
+		expect(modeDisabled()).toBe(false)
+		expect(syncNowDisabled()).toBe(false)
+	})
+})
+
 describe("SettingsTab bin row", () => {
 	async function showBin(code: DesktopSyncErrorCode): Promise<void> {
 		reveal.mockResolvedValueOnce({ ok: false, error: { code } })

@@ -10,7 +10,15 @@ import { SettingsGroup, SettingsRow } from "@/features/settings/components/setti
 import { SettingsSelectRow } from "@/features/settings/components/settingRows"
 import { syncApi, useSyncStore } from "@/features/sync/lib/syncStore"
 import { runSyncAction } from "@/features/sync/lib/syncActions"
-import { MODE_DESCRIPTION_KEY, MODE_KEY, MODES, modeChangeNeedsBacklog, pauseBlocked } from "@/features/sync/lib/syncStatus.logic"
+import {
+	MODE_DESCRIPTION_KEY,
+	MODE_KEY,
+	modeBlocked,
+	modeChangeNeedsBacklog,
+	MODES,
+	pauseBlocked,
+	syncNowBlocked
+} from "@/features/sync/lib/syncStatus.logic"
 import { useRemoteDirectoryName } from "@/features/sync/hooks/useRemoteDirectoryName"
 import { BacklogDialog } from "@/features/sync/components/backlogDialog"
 import { RemovePairDialog } from "@/features/sync/components/removePairDialog"
@@ -82,6 +90,7 @@ export function SettingsTab({ pairId }: { pairId: string }) {
 				: {
 						name: found.name,
 						mode: found.mode,
+						modeBlocked: modeBlocked(found),
 						paused: found.paused,
 						phase: found.phase,
 						localRoot: found.localRoot,
@@ -99,8 +108,6 @@ export function SettingsTab({ pairId }: { pairId: string }) {
 	}
 
 	const currentMode = pair.mode
-	// A pair the shell is still preparing, waiting on or refusing starts and syncs only from its own round.
-	const shellOwned = pair.phase === "preparing" || pair.phase === "waitingForRoot" || pair.phase === "unsupported"
 
 	async function setMode(mode: DesktopSyncMode, backlog: DesktopSyncBacklog | null): Promise<void> {
 		setModePending(true)
@@ -144,7 +151,7 @@ export function SettingsTab({ pairId }: { pairId: string }) {
 					description={t(MODE_DESCRIPTION_KEY[currentMode])}
 					options={MODES.map(mode => ({ value: mode, label: t(MODE_KEY[mode]) }))}
 					value={currentMode}
-					disabled={modePending}
+					disabled={modePending || pair.modeBlocked}
 					onChange={mode => {
 						if (mode === currentMode) {
 							return
@@ -168,7 +175,7 @@ export function SettingsTab({ pairId }: { pairId: string }) {
 					label={t("settingsSyncNow")}
 					description={t("settingsSyncNowDescription")}
 					action={t("settingsSyncNow")}
-					disabled={pair.paused || shellOwned}
+					disabled={syncNowBlocked(pair)}
 					run={() => runSyncAction(() => syncApi().syncNow(pairId))}
 				/>
 			</SettingsGroup>

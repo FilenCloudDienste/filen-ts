@@ -10,14 +10,16 @@ import { registerAllActions } from "@/lib/keymap/actions"
 // A dry run answering after the list or card that asked for it is gone (unmounted, or showing another key) is
 // released, not held in the shell until it expires; a failed dry run read can be retried.
 
-const { api } = vi.hoisted(() => ({
+const { api, toast } = vi.hoisted(() => ({
 	api: {
 		plan: vi.fn(),
 		planPage: vi.fn(),
 		releasePlan: vi.fn()
-	}
+	},
+	toast: { error: vi.fn(), info: vi.fn() }
 }))
 
+vi.mock("sonner", () => ({ toast }))
 vi.mock("@/features/sync/lib/syncStore", () => ({ syncApi: () => api }))
 vi.mock("@tanstack/react-router", () => ({
 	useNavigate: () => vi.fn(),
@@ -200,5 +202,85 @@ describe("review card", () => {
 		})
 
 		expect(api.releasePlan).toHaveBeenCalledWith("plan-1")
+	})
+
+	it("says why a dry run has nothing to show while the cloud directory is still read", async () => {
+		const answer = pendingPlan()
+
+		render(
+			<SyncPairDetail
+				pair={PAIR}
+				tab="settings"
+			/>
+		)
+
+		const button = screen.getByRole("button", { name: "Show changes" })
+
+		fireEvent.click(button)
+
+		expect(button.hasAttribute("disabled")).toBe(true)
+
+		await act(async () => {
+			answer({ ok: true, value: null })
+			await Promise.resolve()
+		})
+
+		expect(toast.info).toHaveBeenCalledExactlyOnceWith(
+			"Filen is still reading the cloud directory, so what the first sync does isn't known yet."
+		)
+		expect(toast.error).not.toHaveBeenCalled()
+		expect(button.hasAttribute("disabled")).toBe(false)
+	})
+
+	it("tells a failed dry run once, and an unconverged one not at all after the card is gone", async () => {
+		const failed = pendingPlan()
+		const { unmount } = render(
+			<SyncPairDetail
+				pair={PAIR}
+				tab="settings"
+			/>
+		)
+
+		fireEvent.click(screen.getByRole("button", { name: "Show changes" }))
+		await act(async () => {
+			failed({ ok: false, error: { code: "timeout" } })
+			await Promise.resolve()
+		})
+
+		expect(toast.error).toHaveBeenCalledOnce()
+
+		const unconverged = pendingPlan()
+
+		fireEvent.click(screen.getByRole("button", { name: "Show changes" }))
+		unmount()
+		await act(async () => {
+			unconverged({ ok: true, value: null })
+			await Promise.resolve()
+		})
+
+		expect(toast.info).not.toHaveBeenCalled()
+	})
+})
+
+describe("header", () => {
+	it("offers Sync now only for a pair the engine holds", () => {
+		for (const [phase, disabled] of [
+			["idle", false],
+			["remoteRootDeleted", false],
+			["syncing", true],
+			["preparing", true],
+			["waitingForRoot", true],
+			["unsupported", true]
+		] as const) {
+			render(
+				<SyncPairDetail
+					pair={{ ...PAIR, paused: false, review: null, phase }}
+					tab="settings"
+				/>
+			)
+
+			expect(screen.getByRole("button", { name: "Sync now" }).hasAttribute("disabled"), phase).toBe(disabled)
+			cleanup()
+		}
 	})
 })

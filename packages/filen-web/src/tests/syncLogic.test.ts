@@ -32,6 +32,7 @@ import {
 	MODE_DIRECTION,
 	MODE_KEY,
 	MODE_SHORT_KEY,
+	modeBlocked,
 	modeChangeNeedsBacklog,
 	MODES,
 	pairNeedsAttention,
@@ -42,8 +43,10 @@ import {
 	PLAN_LIST_KEY,
 	planListsWithEntries,
 	REFUSAL_KEY,
-	SCAN_GAP_KEY
+	SCAN_GAP_KEY,
+	syncNowBlocked
 } from "@/features/sync/lib/syncStatus.logic"
+import { pairIdFromPath } from "@/features/sync/lib/route"
 
 const CATALOG: Record<string, string> = sync
 
@@ -320,6 +323,15 @@ describe("aggregateSyncState", () => {
 		expect(issueTotal({ ...issues, failed: 0 })).toBe(3)
 	})
 
+	it("asks for attention for a pair the engine cannot sync, as for one missing its directory", () => {
+		for (const phase of ["unsupported", "waitingForRoot"] as const) {
+			expect(aggregateSyncState(overview([{ ...PAIR, phase }]))).toBe("attention")
+		}
+
+		// A pair the engine took over again keeps its notice, and asks for nothing.
+		expect(aggregateSyncState(overview([{ ...PAIR, notices: ["refusedLocalRoot"] }]))).toBe("idle")
+	})
+
 	it("asks for attention for a refusal and a hold that waits for the user", () => {
 		expect(aggregateSyncState(overview([{ ...PAIR, refused: "localCollision" }]))).toBe("attention")
 
@@ -338,6 +350,36 @@ describe("pauseBlocked", () => {
 		for (const phase of ["preparing", "waitingForRoot", "unsupported"] as const) {
 			expect(pauseBlocked({ ...PAIR, phase })).toBe(true)
 		}
+	})
+})
+
+describe("syncNowBlocked", () => {
+	it("blocks a paused pair and one the shell still owns, in every phase", () => {
+		const phases = Object.keys(PHASE_KEY) as DesktopSyncPair["phase"][]
+
+		expect(phases.filter(phase => syncNowBlocked({ ...PAIR, phase })).sort()).toEqual(["preparing", "unsupported", "waitingForRoot"])
+		expect(phases.every(phase => syncNowBlocked({ ...PAIR, phase, paused: true }))).toBe(true)
+	})
+})
+
+describe("modeBlocked", () => {
+	it("blocks the pairs the engine does not hold, and no other preparing one", () => {
+		const phases = Object.keys(PHASE_KEY) as DesktopSyncPair["phase"][]
+
+		expect(phases.filter(phase => modeBlocked({ ...PAIR, phase })).sort()).toEqual(["unsupported", "waitingForRoot"])
+		expect(modeBlocked({ ...PAIR, phase: "preparing", holds: ["driveRoot"] })).toBe(true)
+		expect(modeBlocked({ ...PAIR, phase: "preparing", holds: ["cloudListingSlow"] })).toBe(false)
+	})
+})
+
+describe("pairIdFromPath", () => {
+	it("reads the pair of a page or one of its tabs, its id decoded", () => {
+		expect(pairIdFromPath("/sync/7")).toBe("7")
+		expect(pairIdFromPath("/sync/legacy%3Aa-1/settings")).toBe("legacy:a-1")
+		expect(pairIdFromPath("/sync")).toBeNull()
+		expect(pairIdFromPath("/mounts/drive")).toBeNull()
+		// A mistyped address.
+		expect(pairIdFromPath("/sync/%E0%A4%A")).toBe("%E0%A4%A")
 	})
 })
 

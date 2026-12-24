@@ -8,14 +8,13 @@ import { LoadingState } from "@/components/loadingState"
 import { SidebarNotice } from "@/components/sidebarNotice"
 import { ResizableSidebarPanel } from "@/features/shell/components/sidebarPanel"
 import { log } from "@/lib/log"
+import { pairIdFromPath } from "@/features/sync/lib/route"
 import { openAddPair, syncApi, useSyncHost, useSyncImportNote, useSyncPairIds } from "@/features/sync/lib/syncStore"
 import { hostBanner } from "@/features/desktop/lib/hostBanner.logic"
 import { SyncPairRow } from "@/features/sync/components/syncPairRow"
 import { DesktopCallout } from "@/features/desktop/components/desktopCallout"
 import { OUTSIDE_OVERLAYS, useAction } from "@/lib/keymap/useAction"
 import { steppedItem } from "@/features/settings/lib/stepped.logic"
-
-const PAIR_PATH = /^\/sync\/([^/]+)/
 
 // What the native sync host is doing when that is worth telling: starting, restarting, or failed with a retry.
 function HostBanner() {
@@ -89,7 +88,7 @@ function ImportNote() {
 export function SyncSidebar() {
 	const { t } = useTranslation(["sync", "common"])
 	const pairIds = useSyncPairIds()
-	const selectedId = useRouterState({ select: state => PAIR_PATH.exec(state.location.pathname)?.[1] ?? null })
+	const selectedId = useRouterState({ select: state => pairIdFromPath(state.location.pathname) })
 	const navigate = useNavigate()
 
 	function step(direction: 1 | -1): void {

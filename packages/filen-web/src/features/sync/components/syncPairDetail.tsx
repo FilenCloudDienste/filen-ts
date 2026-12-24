@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { Link, useNavigate } from "@tanstack/react-router"
 import { PauseIcon, PlayIcon, RefreshCwIcon } from "lucide-react"
+import { toast } from "sonner"
 import type { DesktopSyncPair, DesktopSyncPlan, DesktopSyncReview } from "@filen/shared/desktop"
 import { log } from "@/lib/log"
 import { Button } from "@/components/ui/button"
@@ -9,7 +10,7 @@ import { Spinner } from "@/components/ui/spinner"
 import { TooltipIconButton } from "@/components/ui/tooltipIconButton"
 import { syncApi } from "@/features/sync/lib/syncStore"
 import { runSyncAction } from "@/features/sync/lib/syncActions"
-import { issueTotal, pauseBlocked } from "@/features/sync/lib/syncStatus.logic"
+import { issueTotal, pauseBlocked, syncNowBlocked } from "@/features/sync/lib/syncStatus.logic"
 import type { SyncTab } from "@/features/sync/lib/syncTabs"
 import { PairHero } from "@/features/sync/components/pairHero"
 import { DesktopCallout } from "@/features/desktop/components/desktopCallout"
@@ -82,9 +83,18 @@ function ReviewPanel({ pair, review }: { pair: Pick<DesktopSyncPair, "id" | "nam
 
 		setBusy(null)
 
-		const planned = done?.value ?? null
+		if (done === null) {
+			return
+		}
+
+		const planned = done.value
 
 		if (planned === null) {
+			// Unconverged: the cloud directory is still being read.
+			if (!unmountedRef.current) {
+				toast.info(t("reviewUnconverged"))
+			}
+
 			return
 		}
 
@@ -247,7 +257,7 @@ export function SyncPairDetail({ pair, tab }: { pair: DesktopSyncPair; tab: Sync
 	const [removing, setRemoving] = useState(false)
 	// One gate per control, shared by its button and its key.
 	const pauseDisabled = toggling || pauseBlocked(pair)
-	const syncNowDisabled = refreshing || pair.paused || pair.phase === "syncing" || pair.phase === "preparing"
+	const syncNowDisabled = refreshing || pair.phase === "syncing" || syncNowBlocked(pair)
 
 	async function togglePause(): Promise<void> {
 		setToggling(true)

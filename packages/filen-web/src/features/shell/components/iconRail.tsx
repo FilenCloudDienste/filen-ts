@@ -359,7 +359,7 @@ function MediaEntry({ reordering, pathname }: RailEntryProps) {
 }
 
 // Desktop app only: visibleRailOrder leaves it out of a browser's rail. Each child's dot: attention (a failed
-// host, a pair in error, review or missing its directory, open issues; a failed mount or server) wins over
+// host, a pair in error, review, refused or missing its directory, open issues; a failed mount or server) wins over
 // work in progress. The aggregates select one string each, so progress pushes re-render nothing here.
 function ComputerEntry({ reordering, pathname }: RailEntryProps) {
 	const { t } = useTranslation(["common", "sync", "mounts"])

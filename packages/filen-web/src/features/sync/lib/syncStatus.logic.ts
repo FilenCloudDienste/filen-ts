@@ -26,7 +26,10 @@ import type { AnyNamespaceKey, SyncKey } from "@/lib/i18n"
 // The rail's one-glance state: anything the user has to act on wins over a running pass.
 export type SyncAggregate = "idle" | "syncing" | "attention"
 
-const ATTENTION_PHASES: ReadonlySet<DesktopSyncPhase> = new Set(["error", "review", "waitingForRoot", "remoteRootDeleted"])
+const ATTENTION_PHASES: ReadonlySet<DesktopSyncPhase> = new Set(["error", "review", "waitingForRoot", "unsupported", "remoteRootDeleted"])
+
+// A pair the shell is still preparing, waiting on or refusing starts, pauses and syncs only from its own round.
+const SHELL_OWNED_PHASES: ReadonlySet<DesktopSyncPhase> = new Set(["preparing", "waitingForRoot", "unsupported"])
 
 // Skipped symlinks are no issue. The engine's problems (`failed`) include the unsyncable items but the unlisted ones, so
 // each counts once. While the problems are left out (an outage's) or not counted yet, the unsyncable items alone count.
@@ -51,16 +54,20 @@ export function pairNeedsAttention(pair: Pick<DesktopSyncPair, "phase" | "issues
 	)
 }
 
-// A pair the shell is still preparing, waiting on or refusing is paused and resumed only from its own round. A running
-// pair whose cloud directory was deleted keeps retrying, which is what resumes it after a restore from the trash; pausing
-// would stop that. A paused one can still be resumed.
+// A running pair whose cloud directory was deleted keeps retrying, which is what resumes it after a restore from the
+// trash; pausing would stop that. A paused one can still be resumed.
 export function pauseBlocked(pair: Pick<DesktopSyncPair, "phase" | "paused">): boolean {
-	return (
-		pair.phase === "preparing" ||
-		pair.phase === "waitingForRoot" ||
-		pair.phase === "unsupported" ||
-		(!pair.paused && pair.phase === "remoteRootDeleted")
-	)
+	return SHELL_OWNED_PHASES.has(pair.phase) || (!pair.paused && pair.phase === "remoteRootDeleted")
+}
+
+export function syncNowBlocked(pair: Pick<DesktopSyncPair, "phase" | "paused">): boolean {
+	return pair.paused || SHELL_OWNED_PHASES.has(pair.phase)
+}
+
+// The engine does not hold a pair missing its directory, a refused one, or a whole-drive one not started yet, so it has
+// no mode to change. It can hold any other preparing pair.
+export function modeBlocked(pair: Pick<DesktopSyncPair, "phase" | "holds">): boolean {
+	return pair.phase === "waitingForRoot" || pair.phase === "unsupported" || pair.holds.includes("driveRoot")
 }
 
 // null before the first overview (and always in a browser).

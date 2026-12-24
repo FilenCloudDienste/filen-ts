@@ -1,5 +1,7 @@
 import { useState } from "react"
 import { useTranslation } from "react-i18next"
+import { useRouter } from "@tanstack/react-router"
+import { toast } from "sonner"
 import {
 	type DesktopSyncHold,
 	type DesktopSyncInfoNotice,
@@ -10,6 +12,8 @@ import {
 import { Button } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
 import { log } from "@/lib/log"
+import { forgetLastOpened } from "@/features/shell/lib/lastOpened"
+import { pairIdFromPath } from "@/features/sync/lib/route"
 import { syncApi } from "@/features/sync/lib/syncStore"
 import { runSyncAction } from "@/features/sync/lib/syncActions"
 import { ROOT_PROBLEM_KEY } from "@/features/sync/lib/syncErrors.logic"
@@ -32,7 +36,8 @@ function DismissButton({ label, onDismiss }: { label: string; onDismiss: () => P
 	)
 }
 
-// Why the engine refused a pair, told until dismissed; dismissing it removes the pair.
+// Why the engine refused a pair, told until dismissed; dismissing it removes the pair and lands on the Sync index, since
+// the pair's own page is gone.
 export function NoticeBanner({
 	pairId,
 	notices,
@@ -43,9 +48,35 @@ export function NoticeBanner({
 	rootProblem: DesktopSyncRootProblem | null
 }) {
 	const { t } = useTranslation("sync")
+	const router = useRouter()
+	const [pending, setPending] = useState(false)
 
 	if (notices.length === 0) {
 		return null
+	}
+
+	async function remove(notice: DesktopSyncNotice): Promise<void> {
+		setPending(true)
+
+		try {
+			await syncApi().dismissNotice(pairId, notice)
+		} catch (error) {
+			log.warn("sync", "refused pair could not be removed", error)
+			toast.error(t("errorUnknown"))
+			setPending(false)
+
+			return
+		}
+
+		setPending(false)
+		// The overview may still list the pair when the index decides where to go.
+		forgetLastOpened("sync", pairId)
+
+		// The overview can take this banner away before the answer. Nothing blocks the page meanwhile, so the user may
+		// have moved on.
+		if (pairIdFromPath(router.state.location.pathname) === pairId) {
+			void router.navigate({ to: "/sync" })
+		}
 	}
 
 	return (
@@ -55,10 +86,17 @@ export function NoticeBanner({
 					key={notice}
 					tone="info"
 					action={
-						<DismissButton
-							label={t("noticeRemove")}
-							onDismiss={() => syncApi().dismissNotice(pairId, notice)}
-						/>
+						<Button
+							variant="outline"
+							size="xs"
+							disabled={pending}
+							onClick={() => {
+								void remove(notice)
+							}}
+						>
+							{pending ? <Spinner data-icon="inline-start" /> : null}
+							{t("noticeRemove")}
+						</Button>
 					}
 				>
 					{t(SYNC_NOTICE_KEY[notice])}
