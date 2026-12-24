@@ -194,6 +194,54 @@ function centreAnchor(scroller: HTMLElement, elements: ReadonlyMap<number, HTMLE
 	return zoomAnchor(scroller, elements, scroller.clientWidth / 2, scroller.clientHeight / 2)
 }
 
+// How long after its last scroll event a scroll counts as over.
+const SCROLL_SETTLE_MS = 150
+
+// Pixel differences up to this are rounding, not a layout change.
+const LAYOUT_SLACK_PX = 1
+
+// Where a navigation puts the view: `page`'s top, or its point `x`/`y` (px from the page's top-left at the current zoom
+// and turn); or an `edge` of the document, which the browser scrolls to for the Home and End keys. Pages take their own
+// size as the scroll nears them, which moves the target, so it stands until the reader scrolls or the view is laid out
+// anew.
+interface Landing {
+	readonly page: number
+	readonly x: number | null
+	readonly y: number | null
+	readonly edge?: "start" | "end"
+	// The scroll position last aimed at, and the one the scroll came to rest at (null while it runs).
+	aimed: number
+	rest: number | null
+}
+
+function edgeTop(scroller: HTMLElement, edge: "start" | "end"): number {
+	return edge === "start" ? 0 : scroller.scrollHeight - scroller.clientHeight
+}
+
+function landingOptions(
+	scroller: HTMLElement,
+	element: HTMLElement,
+	{ x, y }: Pick<Landing, "x" | "y">
+): ScrollToOptions & { top: number } {
+	const box = element.getBoundingClientRect()
+	const view = scroller.getBoundingClientRect()
+	const options: ScrollToOptions & { top: number } = {
+		top: box.top - view.top - scroller.clientTop + scroller.scrollTop + (y === null ? 0 : element.clientTop + y)
+	}
+
+	// Across only when the page is wider than the view: a narrower one stays where the layout centres it.
+	if (x !== null && box.width > scroller.clientWidth) {
+		options.left = box.left - view.left - scroller.clientLeft + scroller.scrollLeft + element.clientLeft + x
+	}
+
+	return options
+}
+
+// The fit with `page` as the page fitted, where whole pages are shown; any other zoom stays.
+function fitToPage(fit: Fit | null, page: number): Fit | null {
+	return fit?.mode === "fitPage" && fit.page !== page ? { mode: "fitPage", page } : fit
+}
+
 // The document's layers as read, with the config the pages render with (toggled in place).
 interface LayerState {
 	readonly document: PdfDomDocument
@@ -286,7 +334,7 @@ export function usePdfViewer(document: PdfDomDocument): PdfViewer {
 	// file's groups).
 	const chosenLayers = useRef(new Map<string, boolean>())
 	const savedView = useRef<SavedView | null>(null)
-	// The view as last rendered, for the full-screen listener (registered once).
+	// The view as last rendered, for listeners and observers registered once.
 	const viewRef = useRef<SavedView & { readonly page: number }>({ scale: PDF_BASE_SCALE, fit: OPENING_FIT, spread: "none", page: 1 })
 	// The latest page step, for the presentation's key listener.
 	const presentStepRef = useRef<(step: "next" | "previous" | "first" | "last") => void>(() => undefined)
@@ -298,6 +346,13 @@ export function usePdfViewer(document: PdfDomDocument): PdfViewer {
 	// The last Next/Previous/go-to target while its scroll runs: the next step counts from it, not from the page
 	// most in view, which lags a smooth scroll. Each scroll event while it stands pushes `until` on.
 	const pendingRef = useRef<{ readonly page: number; until: number } | null>(null)
+	// The last navigation's target, aimed at again when page sizes move it.
+	const landingRef = useRef<Landing | null>(null)
+	// Runs out once the scroll under way is over.
+	const settlingRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+	// The page in view, its top in the scrolled content and the scroll position, as last measured: how far a size change
+	// above moves the page is what the scroll position is corrected by.
+	const placeRef = useRef<{ readonly page: number; readonly top: number; readonly scrolled: number } | null>(null)
 	// Bumped by every navigation, so a destination whose page loads late does not override a newer one.
 	const navigation = useRef(0)
 	const [find, setFind] = useState<FindState>(CLOSED)
@@ -332,19 +387,31 @@ export function usePdfViewer(document: PdfDomDocument): PdfViewer {
 		if (scroller === null) return
 
 		// The user scrolling takes over from a pending Next/Previous target.
-		const onPointerDown = (): void => {
+		const takeOver = (): void => {
 			pendingRef.current = null
+			landingRef.current = null
 		}
 
 		// A key in the view that the host's keymap left to the browser (it prevents the ones it takes) scrolls natively.
 		// On the window in the bubble phase, so it runs after the keymap: a Next key keeps stepping from its target.
 		const onKeyDown = (event: KeyboardEvent): void => {
-			if (!event.defaultPrevented && event.target instanceof Node && scroller.contains(event.target)) pendingRef.current = null
+			if (event.defaultPrevented || !(event.target instanceof Node) || !scroller.contains(event.target)) return
+
+			takeOver()
+
+			const edge = event.key === "Home" ? "start" : event.key === "End" ? "end" : null
+
+			if (edge === null || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey || editableTarget(event.target)) return
+
+			const aimed = edgeTop(scroller, edge)
+			const there = Math.abs(aimed - scroller.scrollTop) <= LAYOUT_SLACK_PX
+
+			landingRef.current = { page: 1, x: null, y: null, edge, aimed, rest: there ? scroller.scrollTop : null }
 		}
 
 		const onWheel = (event: WheelEvent): void => {
 			if (!event.ctrlKey && !event.metaKey) {
-				pendingRef.current = null
+				takeOver()
 
 				return
 			}
@@ -361,12 +428,12 @@ export function usePdfViewer(document: PdfDomDocument): PdfViewer {
 		}
 
 		scroller.addEventListener("wheel", onWheel, { passive: false })
-		scroller.addEventListener("pointerdown", onPointerDown, { passive: true })
+		scroller.addEventListener("pointerdown", takeOver, { passive: true })
 		window.addEventListener("keydown", onKeyDown)
 
 		return () => {
 			scroller.removeEventListener("wheel", onWheel)
-			scroller.removeEventListener("pointerdown", onPointerDown)
+			scroller.removeEventListener("pointerdown", takeOver)
 			window.removeEventListener("keydown", onKeyDown)
 		}
 	}, [])
@@ -380,8 +447,103 @@ export function usePdfViewer(document: PdfDomDocument): PdfViewer {
 
 		let frame = 0
 
+		const topOf = (target: number): number | null => {
+			const element = elements.current.get(target)
+
+			return element === undefined ? null : landingOptions(scroller, element, { x: null, y: null }).top
+		}
+
+		const targetOf = (landing: Landing): (ScrollToOptions & { readonly top: number }) | null => {
+			if (landing.edge !== undefined) return { top: edgeTop(scroller, landing.edge) }
+
+			const element = elements.current.get(landing.page)
+
+			return element === undefined ? null : landingOptions(scroller, element, landing)
+		}
+
+		// Goes to the standing target again if the layout has moved it away from `from`.
+		const aim = (landing: Landing, from: number, smooth: boolean): void => {
+			const options = targetOf(landing)
+
+			if (options !== null && Math.abs(options.top - from) > LAYOUT_SLACK_PX) {
+				landing.aimed = options.top
+				scroller.scrollTo({ ...options, behavior: smooth ? "smooth" : "auto" })
+
+				if (smooth) {
+					settle()
+
+					return
+				}
+			}
+
+			landing.rest = scroller.scrollTop
+		}
+
+		// The scroll stopped. A smooth one ends where its target was as it started (aiming again meanwhile would start it
+		// over in Chromium), so it goes on to where the target is now: at once when that is more than a view away.
+		const settled = (): void => {
+			const landing = landingRef.current
+			const shown = placeRef.current?.page
+
+			if (savedView.current !== null) {
+				if (shown !== undefined) setFit(previous => fitToPage(previous, shown))
+			} else if (landing?.rest === null) {
+				const left = Math.abs((targetOf(landing)?.top ?? 0) - scroller.scrollTop)
+
+				// The browser may have aimed at an edge after the last change.
+				aim(
+					landing,
+					landing.edge === undefined ? landing.aimed : scroller.scrollTop,
+					left <= scroller.clientHeight && !reducedMotion()
+				)
+			}
+		}
+
+		const settle = (): void => {
+			clearTimeout(settlingRef.current)
+			settlingRef.current = setTimeout(settled, SCROLL_SETTLE_MS)
+		}
+
+		// Where the view goes once the page in it moved by `shift`, last measured at the scroll position `last`. A document
+		// grown shorter than the view was scrolled to has already moved it up to the new end, which must not count twice;
+		// one that was scrolling down to the end stays there.
+		const follow = (last: number, shift: number): number => {
+			const now = scroller.scrollTop
+
+			if (now < scroller.scrollHeight - scroller.clientHeight - LAYOUT_SLACK_PX) return now + shift
+
+			return now > last + LAYOUT_SLACK_PX ? now : last + shift
+		}
+
+		// Pages laid out at page 1's size take their own once read. The view stays on the target it was sent to, else on
+		// the page in view, wherever the pages above have moved it. A presentation's pages snap to the screen by themselves.
+		const correct = (resized: boolean): void => {
+			const landing = landingRef.current
+			const place = placeRef.current
+
+			if (savedView.current !== null) return
+
+			const top = place === null ? null : topOf(place.page)
+
+			// A view at the document's start stays there.
+			if (landing === null && place !== null && top !== null && scroller.scrollTop > 0) {
+				const shift = top - place.top
+
+				if (Math.abs(shift) > LAYOUT_SLACK_PX) scroller.scrollTop = follow(place.scrolled, shift)
+			}
+
+			// Counted once, whichever way the view follows.
+			if (place !== null && top !== null) placeRef.current = { page: place.page, top, scrolled: scroller.scrollTop }
+
+			if (landing !== null && resized) {
+				if (landing.rest === null) settle()
+				else aim(landing, scroller.scrollTop, false)
+			}
+		}
+
 		const measure = (): void => {
 			frame = 0
+			correct(false)
 
 			const view = scroller.getBoundingClientRect()
 			const visible = pdfPageInView(
@@ -394,6 +556,10 @@ export function usePdfViewer(document: PdfDomDocument): PdfViewer {
 				view.top,
 				view.bottom
 			)
+
+			const top = visible === null ? null : topOf(visible)
+
+			placeRef.current = visible === null || top === null ? null : { page: visible, top, scrolled: scroller.scrollTop }
 
 			if (visible === null) return
 
@@ -409,6 +575,10 @@ export function usePdfViewer(document: PdfDomDocument): PdfViewer {
 		// A scroll keeps a standing target alive; one after it expired drops it for good.
 		const onScroll = (): void => {
 			const pending = pendingRef.current
+			const rest = landingRef.current?.rest ?? null
+
+			// Scrolled away from where the target was reached (to a match, a field).
+			if (rest !== null && Math.abs(scroller.scrollTop - rest) > LAYOUT_SLACK_PX) landingRef.current = null
 
 			if (pending !== null) {
 				const now = performance.now()
@@ -417,12 +587,19 @@ export function usePdfViewer(document: PdfDomDocument): PdfViewer {
 				else pendingRef.current = null
 			}
 
+			settle()
+			schedule()
+		}
+
+		// At once, not in the next frame: the shifted view is never painted.
+		const onResize = (): void => {
+			correct(true)
 			schedule()
 		}
 
 		scroller.addEventListener("scroll", onScroll, { passive: true })
 
-		const observer = typeof ResizeObserver === "function" ? new ResizeObserver(schedule) : null
+		const observer = typeof ResizeObserver === "function" ? new ResizeObserver(onResize) : null
 
 		observer?.observe(scroller)
 
@@ -434,6 +611,7 @@ export function usePdfViewer(document: PdfDomDocument): PdfViewer {
 			scroller.removeEventListener("scroll", onScroll)
 			observer?.disconnect()
 			cancelAnimationFrame(frame)
+			clearTimeout(settlingRef.current)
 		}
 	}, [])
 
@@ -488,19 +666,24 @@ export function usePdfViewer(document: PdfDomDocument): PdfViewer {
 			const fitted = size
 
 			if (live && fitted !== null) {
-				// The view's centre stays put, unless the view is at the document's start (opening, or a fit there).
-				anchorRef.current = scroller.scrollTop > 0 || scroller.scrollLeft > 0 ? centreAnchor(scroller, elements.current) : null
-				setScale(previous =>
-					pdfFitScale(
-						fit.mode,
-						fitted.width,
-						fitted.height,
-						scroller.clientWidth,
-						scroller.clientHeight,
-						previous,
-						spread === "none" ? 1 : 2
-					)
+				const current = viewRef.current.scale
+				const next = pdfFitScale(
+					fit.mode,
+					fitted.width,
+					fitted.height,
+					scroller.clientWidth,
+					scroller.clientHeight,
+					current,
+					spread === "none" ? 1 : 2
 				)
+
+				// The view's centre stays put, unless the view is at the document's start (opening, or a fit there). A
+				// presentation stays on the page fitted.
+				anchorRef.current = scroller.scrollTop > 0 || scroller.scrollLeft > 0 ? centreAnchor(scroller, elements.current) : null
+
+				if (savedView.current !== null && fit.mode === "fitPage" && next !== current) keepRef.current = fit.page
+
+				setScale(next)
 			}
 		}
 
@@ -567,7 +750,7 @@ export function usePdfViewer(document: PdfDomDocument): PdfViewer {
 		}
 	}, [document])
 
-	useEffect(() => {
+	useLayoutEffect(() => {
 		viewRef.current = { scale, fit, spread, page }
 	})
 
@@ -639,6 +822,21 @@ export function usePdfViewer(document: PdfDomDocument): PdfViewer {
 		}
 	}, [presenting])
 
+	// The target of a scroll just started.
+	const stand = (element: HTMLElement, target: Pick<Landing, "page" | "x" | "y">, behavior: ScrollBehavior): void => {
+		const scroller = scrollerRef.current
+
+		// The end of an earlier scroll is not this one's, which has yet to move the view.
+		clearTimeout(settlingRef.current)
+
+		if (scroller === null || presenting) return
+
+		const aimed = landingOptions(scroller, element, target).top
+		const there = behavior === "auto" || Math.abs(aimed - scroller.scrollTop) <= LAYOUT_SLACK_PX
+
+		landingRef.current = { ...target, aimed, rest: there ? scroller.scrollTop : null }
+	}
+
 	// `left`/`top` (PDF user space) put a destination's point at the view's top-left corner; without `top` the
 	// page's top goes there. The point needs the page's viewport, read only now: a newer navigation while it
 	// loads wins.
@@ -646,14 +844,25 @@ export function usePdfViewer(document: PdfDomDocument): PdfViewer {
 		const clamped = Math.min(Math.max(1, Math.round(target)), pageCount)
 		const sequence = ++navigation.current
 		const element = elements.current.get(clamped)
-		const behavior: ScrollBehavior = smooth && !reducedMotion() ? "smooth" : "auto"
+		// While presenting at once: the browser would snap the page before it takes its size, and not again after.
+		const behavior: ScrollBehavior = smooth && !presenting && !reducedMotion() ? "smooth" : "auto"
+
+		landingRef.current = null
 
 		if (element === undefined) return
 
 		pendingRef.current = { page: clamped, until: performance.now() + NAVIGATION_SETTLE_MS }
 
-		if (top === null) {
+		// The fitted page follows the page shown, and shows whole: a point of it has nowhere to go.
+		if (presenting) setFit(previous => fitToPage(previous, clamped))
+
+		const scrollToPage = (): void => {
 			element.scrollIntoView({ behavior, block: "start" })
+			stand(element, { page: clamped, x: null, y: null }, behavior)
+		}
+
+		if (top === null || (presenting && fit?.mode === "fitPage")) {
+			scrollToPage()
 
 			return
 		}
@@ -673,26 +882,17 @@ export function usePdfViewer(document: PdfDomDocument): PdfViewer {
 				const [x, y] = proxy
 					.getViewport({ scale: at, rotation: pdfPageRotation(proxy.rotate, turn) })
 					.convertToViewportPoint(left ?? 0, top)
-				const box = element.getBoundingClientRect()
-				const view = scroller.getBoundingClientRect()
-				const options: ScrollToOptions = {
-					top: box.top - view.top - scroller.clientTop + scroller.scrollTop + element.clientTop + (typeof y === "number" ? y : 0),
-					behavior
-				}
+				const target = { page: clamped, x: left !== null && typeof x === "number" ? x : null, y: typeof y === "number" ? y : 0 }
 
-				// Across only when the page is wider than the view: a narrower one stays where the layout centres it.
-				if (left !== null && typeof x === "number" && box.width > scroller.clientWidth) {
-					options.left = box.left - view.left - scroller.clientLeft + scroller.scrollLeft + element.clientLeft + x
-				}
-
-				scroller.scrollTo(options)
+				scroller.scrollTo({ ...landingOptions(scroller, element, target), behavior })
+				stand(element, target, behavior)
 			},
 			() => {
 				// An unreadable page is still a page to go to.
 				if (navigation.current !== sequence) return
 
 				pendingRef.current = { page: clamped, until: performance.now() + NAVIGATION_SETTLE_MS }
-				element.scrollIntoView({ behavior, block: "start" })
+				scrollToPage()
 			}
 		)
 	}
@@ -707,6 +907,8 @@ export function usePdfViewer(document: PdfDomDocument): PdfViewer {
 
 		keepRef.current = null
 		anchorRef.current = null
+		landingRef.current = null
+		placeRef.current = null
 
 		if (keep !== null) {
 			elements.current.get(keep)?.scrollIntoView({ block: "start" })
@@ -718,6 +920,11 @@ export function usePdfViewer(document: PdfDomDocument): PdfViewer {
 
 		if (anchor !== null && element !== undefined && scroller !== null) restoreAnchor(scroller, element, anchor)
 	}, [scale, rotation, spread, presenting])
+
+	// The column scrolls to a match by itself.
+	useEffect(() => {
+		landingRef.current = null
+	}, [find.reveal])
 
 	const shownPage = Math.min(page, pageCount)
 
@@ -837,7 +1044,9 @@ export function usePdfViewer(document: PdfDomDocument): PdfViewer {
 				break
 			}
 			case "find.open":
-				setFind(previous => (previous.open ? previous : { ...CLOSED, open: true, caseSensitive: previous.caseSensitive }))
+				setFind(previous =>
+					previous.open ? previous : { ...CLOSED, open: true, caseSensitive: previous.caseSensitive, reveal: previous.reveal }
+				)
 				break
 			case "find.close":
 				setFind(previous => ({ ...CLOSED, caseSensitive: previous.caseSensitive, reveal: previous.reveal }))
