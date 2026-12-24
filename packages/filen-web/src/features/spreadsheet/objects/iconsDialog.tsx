@@ -52,19 +52,22 @@ export function IconsDialog({ onClose, onPick }: { onClose: () => void; onPick: 
 						const label = iconLabel(name)
 
 						return (
-							<button
+							<div
 								key={name}
-								type="button"
 								role="listitem"
-								title={label}
-								aria-label={label}
-								className="flex aspect-square items-center justify-center rounded-md hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-								onClick={event => {
-									pick(event, name)
-								}}
 							>
-								<Icon className="size-6" />
-							</button>
+								<button
+									type="button"
+									title={label}
+									aria-label={label}
+									className="flex aspect-square w-full items-center justify-center rounded-md hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+									onClick={event => {
+										pick(event, name)
+									}}
+								>
+									<Icon className="size-6" />
+								</button>
+							</div>
 						)
 					})}
 				</div>

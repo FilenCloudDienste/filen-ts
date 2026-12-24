@@ -110,8 +110,9 @@ export function FormControlDialog({ control, value, onClose, onApply }: FormCont
 				) : null}
 				{toggle ? (
 					<Field>
-						<FieldLabel>{t("previewSheetFormControlState")}</FieldLabel>
+						<FieldLabel id={`${id}-state`}>{t("previewSheetFormControlState")}</FieldLabel>
 						<RadioGroup
+							aria-labelledby={`${id}-state`}
 							value={fields.value}
 							onValueChange={(next: unknown) => {
 								set("value", String(next))

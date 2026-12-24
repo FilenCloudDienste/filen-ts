@@ -3,6 +3,7 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest"
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { useEffect } from "react"
+import { toast } from "sonner"
 import { gridView, type SheetGridHandle, type SheetGridModel, type SheetGridState } from "@filen/office/react/sheet"
 import { anchorBox, type SheetBox, type SheetDrawingObject } from "@filen/office/react/sheet/drawings"
 import type { SheetLayout } from "@filen/office/core/sheet"
@@ -12,7 +13,9 @@ import { requestImage } from "@/features/spreadsheet/objects/insertRequests"
 import { requestShape } from "@/features/spreadsheet/objects/shapeRequests"
 import { WORDART_ENTRIES, objectLabel, objectsEditable, pictureRefusalKey } from "@/features/spreadsheet/objects/objects.logic"
 import { selectObject, selectedObjectKey } from "@/features/spreadsheet/objects/objectSelection"
-import { openGrid, workbook } from "@/tests/sheetMenusFixtures"
+import { requestFormControl } from "@/features/spreadsheet/objects/formControlRequests"
+import { useSheetFormControls } from "@/features/spreadsheet/objects/useSheetFormControls"
+import { openGrid, sessionOf, workbook } from "@/tests/sheetMenusFixtures"
 import { GridHarness } from "@/tests/sheetMenusHarness"
 import { ContextMenu, ContextMenuContent, ContextMenuTrigger } from "@/components/ui/context-menu"
 
@@ -51,6 +54,14 @@ async function findObject(name: string): Promise<HTMLElement> {
 
 		return found
 	})
+}
+
+function pickFiles(files: readonly File[]): void {
+	const input = document.querySelector<HTMLInputElement>("[data-sheet-picture-input]")
+
+	if (input === null) throw new Error("no file chooser")
+
+	fireEvent.change(input, { target: { files } })
 }
 
 // A grid handle; with `model`, an 800 by 600 px view of its sheet at the top left, drawn whenever the model repaints.
@@ -102,14 +113,16 @@ function Objects({
 	canEdit: boolean
 	onExtension: (extension: SheetBodyExtension) => void
 }) {
-	const extension = useSheetObjects({
+	const options = {
 		grid,
 		gridRef: { current: handle },
 		handle: { session: grid.model.session } as unknown as SheetHandle,
 		canEdit,
 		text: false,
 		ods: false
-	})
+	}
+	const extension = useSheetObjects(options)
+	const controls = useSheetFormControls(options)
 
 	useEffect(() => {
 		onExtension(extension)
@@ -125,13 +138,18 @@ function Objects({
 							className="fo-sheet"
 						>
 							{extension.overlay}
+							{controls.overlay}
 						</div>
 					}
 				/>
-				<ContextMenuContent>{extension.menuItems}</ContextMenuContent>
+				<ContextMenuContent>
+					{extension.menuItems}
+					{controls.menuItems}
+				</ContextMenuContent>
 			</ContextMenu>
 			<button type="button">After the grid</button>
 			{extension.dialogs}
+			{controls.dialogs}
 		</>
 	)
 }
@@ -146,7 +164,13 @@ async function mount(
 		layout?: (layout: SheetLayout) => SheetLayout
 	} = {}
 ): Promise<{ model: SheetGridModel; extension: () => SheetBodyExtension; focus: ReturnType<typeof vi.fn> }> {
-	const model = await openGrid(await workbook([{ name: "One", rows: [["a"]] }]), "xlsx")
+	const model = await openGrid(
+		await workbook([
+			{ name: "One", rows: [["a"]] },
+			{ name: "Two", rows: [["b"]] }
+		]),
+		"xlsx"
+	)
 
 	for (const picture of options.pictures ?? [{ row: 1, alt: "Company logo" }]) {
 		const inserted = await model.command({
@@ -615,6 +639,183 @@ describe("sheet objects view", () => {
 
 		expect((field as HTMLTextAreaElement).value).toBe("Your text here")
 		expect(model.layout(0)?.extensions?.drawings?.objects.at(-1)?.name).toMatch(/^Rectangle \d+$/)
+	})
+
+	for (const { title, pictures } of [
+		{ title: "the sheet's only object", pictures: [] },
+		{ title: "one object of several", pictures: [{ row: 1, alt: "Company logo" }] }
+	]) {
+		it(`gives the keys and the selection back to the cells when the insert of ${title} is undone from it`, async () => {
+			const { model, focus } = await mount({ pictures })
+			const key = pictures.length
+
+			act(() => {
+				requestShape(model, "rect")
+			})
+			await waitFor(() => {
+				expect(selectedObjectKey(model)).toEqual({ sheet: 0, key })
+				expect(document.activeElement?.getAttribute("data-object-key")).toBe(String(key))
+			})
+			expect(focus).not.toHaveBeenCalled()
+
+			const shape = document.activeElement
+
+			if (shape === null) throw new Error("nothing focused")
+
+			// Focus is asked for while nothing holds it: the dialog around the view takes it soon after.
+			focus.mockImplementation(() => {
+				expect(document.activeElement).toBe(document.body)
+			})
+			fireEvent.keyDown(shape, { key: "z", code: "KeyZ", ctrlKey: true })
+			await waitFor(() => {
+				expect(shape.isConnected).toBe(false)
+			})
+			expect(focus).toHaveBeenCalledTimes(1)
+			expect(selectedObjectKey(model)).toBeNull()
+		})
+	}
+
+	it("leaves focus on the tab that shows another sheet", async () => {
+		const { model, focus } = await mount()
+
+		await findObject("Company logo")
+		act(() => {
+			selectObject(model, { sheet: 0, key: 0 })
+		})
+
+		const tab = screen.getByRole("button", { name: "After the grid" })
+
+		tab.focus()
+
+		const other = model.getSnapshot().sheets[1]?.id ?? -1
+
+		await act(() => model.showSheet(other))
+		await waitFor(() => {
+			expect(selectedObjectKey(model)).toBeNull()
+		})
+		expect(document.activeElement).toBe(tab)
+		expect(focus).not.toHaveBeenCalled()
+	})
+
+	it("reads no further picture and reports nothing once the view closes during a batch", async () => {
+		const { model } = await mount({ pictures: [] })
+		const error = vi.spyOn(toast, "error")
+		const first = new File([PNG], "first.png", { type: "image/png" })
+		const second = new File([PNG], "second.png", { type: "image/png" })
+		const read = Promise.withResolvers<ArrayBuffer>()
+		const firstRead = vi.spyOn(first, "arrayBuffer").mockReturnValue(read.promise)
+		const secondRead = vi.spyOn(second, "arrayBuffer").mockResolvedValue(PNG.slice().buffer)
+
+		pickFiles([first, second])
+		await waitFor(() => {
+			expect(firstRead).toHaveBeenCalled()
+		})
+		cleanup()
+		sessionOf(model).close()
+		read.resolve(PNG.slice().buffer)
+		await new Promise(resolve => setTimeout(resolve, 20))
+
+		expect(secondRead).not.toHaveBeenCalled()
+		expect(error).not.toHaveBeenCalled()
+		error.mockRestore()
+	})
+
+	it("inserts the pictures that follow a refused one", async () => {
+		const { model } = await mount({ pictures: [] })
+		const error = vi.spyOn(toast, "error").mockReturnValue("")
+		const good = new File([PNG], "good.png", { type: "image/png" })
+
+		vi.spyOn(good, "arrayBuffer").mockResolvedValue(PNG.slice().buffer)
+		pickFiles([new File([PNG], "photo.heic", { type: "image/heic" }), good])
+		await waitFor(() => {
+			expect(model.layout(0)?.extensions?.drawings?.objects).toHaveLength(1)
+		})
+		expect(error).toHaveBeenCalledTimes(1)
+		error.mockRestore()
+	})
+})
+
+describe("sheet objects and form controls together", () => {
+	async function mountBoth(): Promise<{ model: SheetGridModel; picture: HTMLElement; control: HTMLElement }> {
+		const { model } = await mount({ viewed: true })
+
+		await act(() =>
+			model.command({
+				type: "formControl.insert",
+				sheet: 0,
+				kind: "checkBox",
+				from: { row: 8, col: 1, rowOff: 0, colOff: 0 },
+				text: "Done"
+			})
+		)
+
+		return { model, picture: await findObject("Company logo"), control: await findControl() }
+	}
+
+	async function findControl(): Promise<HTMLElement> {
+		return waitFor(() => {
+			const found = document.querySelector<HTMLElement>("[data-control-key]")
+
+			if (found === null) throw new Error("no control")
+
+			return found
+		})
+	}
+
+	const isSelected = (element: HTMLElement): boolean => element.dataset["selected"] !== undefined
+
+	it("drops the object's selection when a control is selected, and its commands from the menu", async () => {
+		const { model, picture, control } = await mountBoth()
+
+		fireEvent.pointerDown(picture, { button: 0, pointerId: 1, pointerType: "mouse" })
+		expect(isSelected(picture)).toBe(true)
+
+		fireEvent.pointerDown(control, { button: 2, pointerId: 1, pointerType: "mouse" })
+		expect(isSelected(control)).toBe(true)
+		expect(isSelected(picture)).toBe(false)
+		expect(selectedObjectKey(model)).toBeNull()
+
+		fireEvent.contextMenu(control)
+		expect(await screen.findByRole("menuitem", { name: "Delete control" })).toBeDefined()
+		expect(screen.queryByRole("menuitem", { name: "Delete object" })).toBeNull()
+	})
+
+	it("drops the control's selection when an object is selected, for good", async () => {
+		const { model, picture, control } = await mountBoth()
+
+		fireEvent.pointerDown(control, { button: 0, ctrlKey: true, pointerId: 1, pointerType: "mouse" })
+		expect(isSelected(control)).toBe(true)
+
+		fireEvent.pointerDown(picture, { button: 0, pointerId: 1, pointerType: "mouse" })
+		expect(isSelected(picture)).toBe(true)
+		expect(isSelected(control)).toBe(false)
+
+		act(() => {
+			selectObject(model, null)
+		})
+		expect(isSelected(control)).toBe(false)
+	})
+
+	it("selects an inserted control instead of the object", async () => {
+		const { model } = await mount({ viewed: true })
+		const picture = await findObject("Company logo")
+
+		fireEvent.pointerDown(picture, { button: 0, pointerId: 1, pointerType: "mouse" })
+		act(() => {
+			requestFormControl(model, "button")
+		})
+		expect(isSelected(await findControl())).toBe(true)
+		expect(isSelected(picture)).toBe(false)
+	})
+
+	it("keeps a control selected when an object selected before it is deselected late", async () => {
+		const { model, control } = await mountBoth()
+
+		fireEvent.pointerDown(control, { button: 0, ctrlKey: true, pointerId: 1, pointerType: "mouse" })
+		act(() => {
+			selectObject(model, null)
+		})
+		expect(isSelected(control)).toBe(true)
 	})
 })
 

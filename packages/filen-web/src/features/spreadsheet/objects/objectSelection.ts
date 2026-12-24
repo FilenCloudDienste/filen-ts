@@ -4,28 +4,53 @@ import type { SheetGridModel } from "@filen/office/react/sheet"
 import type { SheetDrawingObject } from "@filen/office/react/sheet/drawings"
 import { createModelStore } from "@/features/spreadsheet/lib/modelStore"
 
-// The drawing object selected in a grid (instead of cells), shared by the objects overlay and what acts on it (the
-// grid's menu, a chart's side panel). Named by sheet and z-order key; the object itself is read from the sheet's
-// layout as it now is.
+// The drawing object or form control selected in a grid (instead of cells), shared by their overlays and what acts on
+// it (the grid's menu, a chart's side panel): one at a time, so selecting either replaces the other. Named by sheet and
+// key (an object's z-order); the object or control itself is read from the sheet's layout as it now is.
 
 export interface ObjectSelection {
 	readonly sheet: SheetId
 	readonly key: number
 }
 
-// The same object named again changes nothing.
-const store = createModelStore<ObjectSelection | null>(null, (a, b) => a?.sheet === b?.sheet && a?.key === b?.key)
+type SelectionKind = "object" | "control"
+
+interface Held {
+	readonly kind: SelectionKind
+	readonly at: ObjectSelection
+}
+
+// The same one named again changes nothing.
+const store = createModelStore<Held | null>(null, (a, b) => a?.kind === b?.kind && a?.at.sheet === b?.at.sheet && a?.at.key === b?.at.key)
+
+function selectionOf(held: Held | null, kind: SelectionKind): ObjectSelection | null {
+	return held?.kind === kind ? held.at : null
+}
+
+// Null deselects one of this kind only.
+function select(model: SheetGridModel, kind: SelectionKind, at: ObjectSelection | null): void {
+	if (at !== null) store.set(model, { kind, at })
+	else if (store.get(model)?.kind === kind) store.set(model, null)
+}
 
 export function selectObject(model: SheetGridModel, selection: ObjectSelection | null): void {
-	store.set(model, selection)
+	select(model, "object", selection)
+}
+
+export function selectControl(model: SheetGridModel, selection: ObjectSelection | null): void {
+	select(model, "control", selection)
 }
 
 export function selectedObjectKey(model: SheetGridModel): ObjectSelection | null {
-	return store.get(model)
+	return selectionOf(store.get(model), "object")
 }
 
 export function useObjectSelection(model: SheetGridModel): ObjectSelection | null {
-	return store.useValue(model)
+	return selectionOf(store.useValue(model), "object")
+}
+
+export function useControlSelection(model: SheetGridModel): ObjectSelection | null {
+	return selectionOf(store.useValue(model), "control")
 }
 
 // The selected object as the sheet on show now lists it; null when none is selected (cells are) or it is gone.

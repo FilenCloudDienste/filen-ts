@@ -17,6 +17,7 @@ import { FormControlDialog } from "@/features/spreadsheet/objects/formControlDia
 import { registerFormControlInsert } from "@/features/spreadsheet/objects/formControlRequests"
 import { FORM_CONTROL_KEYS, FORM_CONTROL_NAME_KEYS, opensFormatOnInsert } from "@/features/spreadsheet/objects/formControls.logic"
 import { objectsEditable } from "@/features/spreadsheet/objects/objects.logic"
+import { selectControl, useControlSelection } from "@/features/spreadsheet/objects/objectSelection"
 
 // Form controls over the grid (check boxes, option buttons, drop-downs, list boxes, spin buttons, scroll bars, buttons,
 // group boxes, labels): drawn and operated (a linked cell takes the state), their state read again whenever the
@@ -58,7 +59,7 @@ export function useSheetFormControls({
 	const version = grid.state.version
 	const controls = text ? undefined : grid.layout?.extensions?.formControls
 	const [shown, setShown] = useState<Shown | null>(null)
-	const [selection, setSelection] = useState<{ readonly sheet: number; readonly key: number } | null>(null)
+	const selection = useControlSelection(model)
 	// The control whose Format Control dialog is open (its key and stamp as listed then).
 	const [formatFor, setFormatFor] = useState<{ readonly sheet: number; readonly key: number } | null>(null)
 	const editable = canEdit && !text && objectsEditable(grid.layout)
@@ -110,7 +111,7 @@ export function useSheetFormControls({
 
 		if (added === undefined) return
 
-		setSelection({ sheet: at, key: added.key })
+		selectControl(model, { sheet: at, key: added.key })
 
 		if (opensFormatOnInsert(kind)) setFormatFor({ sheet: at, key: added.key })
 	}
@@ -131,7 +132,7 @@ export function useSheetFormControls({
 	const remove = (control: SheetFormControl): void => {
 		void run({ type: "formControl.delete", sheet, key: control.key, stamp: control.stamp }).then(done => {
 			if (done) {
-				setSelection(null)
+				selectControl(model, null)
 				gridRef.current?.focus()
 			}
 		})
@@ -156,7 +157,7 @@ export function useSheetFormControls({
 		id: "formControls",
 		pointer: (event: SheetCellPointer) => {
 			// A press on a cell gives the selection back to the cells.
-			if (event.kind === "down" && selected !== null) setSelection(null)
+			if (event.kind === "down" && selected !== null) selectControl(model, null)
 
 			return undefined
 		}
@@ -181,7 +182,7 @@ export function useSheetFormControls({
 						void run({ type: "formControl.set", sheet, key: control.key, stamp: control.stamp, value })
 					}}
 					onSelect={control => {
-						setSelection(control === null ? null : { sheet, key: control.key })
+						selectControl(model, control === null ? null : { sheet, key: control.key })
 					}}
 					onMove={(control, anchor) => run({ type: "formControl.move", sheet, key: control.key, stamp: control.stamp, anchor })}
 					onDelete={remove}

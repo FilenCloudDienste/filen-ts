@@ -11,6 +11,7 @@ import { SHEET_CHART_TYPES } from "@/features/spreadsheet/charts/chartPanel.logi
 import { registerChartInsert } from "@/features/spreadsheet/charts/chartRequests"
 import type { SheetBodyExtension } from "@/features/spreadsheet/components/sheetExtension"
 import type { SheetHandle } from "@/features/spreadsheet/hooks/useSheetSession"
+import { focusLost } from "@/features/spreadsheet/lib/focusLost"
 import { selectObject, useSelectedObject } from "@/features/spreadsheet/objects/objectSelection"
 
 // Charts in the sheet view: each chart frame drawn from its cells (the objects overlay places it and calls
@@ -45,11 +46,6 @@ interface OpenChart {
 // Excel puts a new chart beside the data: here two columns right of the selection, level with its top.
 function placementOf(range: SheetRange): { from: { row: number; col: number; rowOff: number; colOff: number } } {
 	return { from: { row: range.startRow, col: Math.min(16_383, range.endCol + 2), rowOff: 0, colOff: 0 } }
-}
-
-// Focus that was in the panel when it unmounted lands on the body.
-function focusLost(): boolean {
-	return document.activeElement === null || document.activeElement === document.body
 }
 
 export function useSheetCharts({ grid, gridRef, handle, canEdit, text }: SheetChartsOptions): SheetCharts {

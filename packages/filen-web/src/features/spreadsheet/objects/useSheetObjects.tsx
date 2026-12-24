@@ -27,6 +27,7 @@ import { BROWSER_PICTURE_CODECS, driveSource, fileSource } from "@/features/prev
 import { isPictureFile, preparePicture, type PictureSource } from "@/features/preview/lib/docxImages.logic"
 import type { SheetBodyExtension } from "@/features/spreadsheet/components/sheetExtension"
 import type { SheetHandle } from "@/features/spreadsheet/hooks/useSheetSession"
+import { focusLost } from "@/features/spreadsheet/lib/focusLost"
 import { clearImageRequest, useImageRequest } from "@/features/spreadsheet/objects/insertRequests"
 import { IconsDialog } from "@/features/spreadsheet/objects/iconsDialog"
 import { registerIconsOpen, registerShapeInsert } from "@/features/spreadsheet/objects/shapeRequests"
@@ -78,7 +79,7 @@ export interface SheetObjectsOptions {
 }
 
 interface TakeDeps {
-	// Controllers of the pictures under way (aborted when the view closes).
+	// Controllers of the pictures and batches under way (aborted when the view closes).
 	readonly running: Set<AbortController>
 	readonly model: SheetGridModel
 	readonly run: (command: SheetCommand) => Promise<boolean>
@@ -86,8 +87,12 @@ interface TakeDeps {
 }
 
 // One picture through the shared pipeline (size, header, WebP to PNG, an SVG's PNG), then into the sheet at the
-// active cell; the new picture is selected. True when it went in.
+// active cell; the new picture is selected. True when it went in. `outer` aborts it (the picker closed, its batch ended).
 async function takePicture(source: PictureSource, outer: AbortSignal | undefined, deps: TakeDeps, alt = ""): Promise<boolean> {
+	if (outer?.aborted === true) {
+		return false
+	}
+
 	const controller = new AbortController()
 	const abort = (): void => {
 		controller.abort()
@@ -144,6 +149,29 @@ async function takePicture(source: PictureSource, outer: AbortSignal | undefined
 	}
 }
 
+// Files picked together, one after another until the view closes; a refused one does not stop the rest.
+async function takeFiles(
+	files: readonly File[],
+	running: Set<AbortController>,
+	take: (source: PictureSource, outer: AbortSignal) => Promise<boolean>
+): Promise<void> {
+	const batch = new AbortController()
+
+	running.add(batch)
+
+	try {
+		for (const file of files) {
+			if (batch.signal.aborted) {
+				return
+			}
+
+			await take(fileSource(file), batch.signal)
+		}
+	} finally {
+		running.delete(batch)
+	}
+}
+
 export function useSheetObjects({
 	grid,
 	gridRef,
@@ -185,12 +213,19 @@ export function useSheetObjects({
 		media: partName => session.query("drawing.media", { partName })
 	}))
 
-	// Another sheet, or the object gone (deleted, undone): the cells have the selection again.
-	useEffect(() => {
-		if (selection !== null && (selection.sheet !== grid.sheet || (drawings !== undefined && selectedObject === undefined))) {
-			selectObject(model, null)
+	// Another sheet, or the object gone (deleted, undone): the cells have the selection again, and the keys if the object
+	// had them.
+	useLayoutEffect(() => {
+		if (selection === null || (selection.sheet === grid.sheet && (grid.layout === null || selectedObject !== undefined))) {
+			return
 		}
-	}, [model, selection, grid.sheet, drawings, selectedObject])
+
+		selectObject(model, null)
+
+		if (focusLost()) {
+			gridRef.current?.focus()
+		}
+	}, [model, gridRef, selection, grid.sheet, grid.layout, selectedObject])
 
 	useEffect(() => {
 		const running = runningRef.current
@@ -591,11 +626,7 @@ export function useSheetObjects({
 						const files = [...(event.target.files ?? [])]
 
 						event.target.value = ""
-						void (async () => {
-							for (const file of files) {
-								await take(fileSource(file))
-							}
-						})()
+						void takeFiles(files, runningRef.current, take)
 					}}
 				/>
 				{driveOpen || driveRequest !== null ? (
