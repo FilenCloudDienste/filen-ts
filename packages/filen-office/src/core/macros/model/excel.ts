@@ -1,6 +1,8 @@
+import { sameDefinedName, shownDefinedName } from "../../sheet/definedNames"
 import {
 	SHEET_ERROR_CODES,
 	SHEET_MAX_COLS,
+	SHEET_MAX_EDIT_CELLS,
 	SHEET_MAX_FORMULA_TEXT,
 	SHEET_MAX_ROWS,
 	type SheetAxis,
@@ -15,7 +17,7 @@ import {
 import { functionSupport } from "../../sheet/functions/catalogue"
 import { columnIndex, columnName } from "../../sheet/refs/cellRef"
 import { definedNameAt, formulaTranslator, sheetNameNeedsQuotes, singleReference } from "../../sheet/refs/formulaRefs"
-import { MAX_RESIZE_TARGETS, clampSize } from "../../sheet/sizes/sizes"
+import { DEFAULT_DIGIT_PX, MAX_RESIZE_TARGETS, clampSize } from "../../sheet/sizes/sizes"
 import type { MacroBridgeClient, MacroCellView } from "../bridge/client"
 import { sanitizeDisplay } from "../display"
 import {
@@ -96,7 +98,12 @@ import { EXCEL_PALETTE, MACRO_EXCEL_INTRINSICS, XL } from "./constants"
 //   nothing else changes it while a macro runs; a Worksheet is reached only through it (ActiveSheet, Worksheets),
 //   so the positions Worksheets.Add needs are known without a second call.
 // - Colours are BGR in VBA and RGB on the bridge (common.ts). Row heights are points and column widths characters,
-//   sent as the pixels of axis.resize.
+//   sent as the pixels of axis.resize. The width of a character is the workbook's own, which the page sends in the init.
+// - Each sheet keeps its selection and active cell while the run moves between sheets; a sheet the run has not selected
+//   on starts at what the grid shows there.
+// - Insert puts in the copied rows while a copy is pending (Copy without Destination, until CutCopyMode = False or an
+//   edit of cells ends it), as Excel's Insert Copied Cells: of filtered rows, the visible ones. The run's clip outlives
+//   the pending copy: PasteSpecial after an edit still pastes it.
 // - Code in a worksheet's document module: `Me` and the unqualified Range, Cells, Rows, Columns and Evaluate are that
 //   sheet, found by the codeName the page sends in the sheet list (SheetModule); without it they are "Not supported
 //   in Filen", never the active sheet. The workbook's module (the init's workbookCodeName) is the Workbook.
@@ -105,7 +112,9 @@ import { EXCEL_PALETTE, MACRO_EXCEL_INTRINSICS, XL } from "./constants"
 //
 // Documented deviations (each raises "Not supported in Filen" rather than doing something else):
 // - Range.Cut, FormulaR1C1, hiding a row or column through a zero size, Insert and Delete of part of a row or column,
-//   Sort of a single cell, Find by columns or in comments, changing Shapes or Names, Worksheet.Delete/Move/Copy,
+//   Insert while a copy is pending that is not of whole rows, or of more cells than one paste writes (so no whole
+//   columns), Sort of a single cell or with Header:=xlGuess, Find by columns or in comments, changing Shapes or Names,
+//   Worksheet.Delete/Move/Copy,
 //   Application.Run of a procedure outside a standard module (Application.Run of another document is refused),
 //   Application.InputBox types other than sums of 1, 2, 4 and 8 (a formula, an error value, an array).
 // - WorksheetFunction over ranges of more than one sheet; an array result gives its first value.
@@ -125,6 +134,8 @@ const ADDRESS_CHARS = 255
 const EVALUATE_CHARS = 255
 // Areas one Range may have (Union in a loop): far above real use, and every operation over them is linear.
 const MAX_AREAS = 2048
+// Sheets whose selection is held, outside the heap ledger: another one's is asked of the grid, which holds them all.
+const MAX_HELD_SELECTIONS = 64
 // Sheets a sheet.list reply may hold.
 const MAX_SHEETS = 65_536
 // The longest number format code Excel accepts, and a font name.
@@ -268,6 +279,49 @@ function cellArea(row: number, col: number): Area {
 }
 
 const WHOLE_SHEET: Area = Object.freeze({ startRow: 0, startCol: 0, endRow: LAST_ROW, endCol: LAST_COL })
+
+function holds(area: Area, row: number, col: number): boolean {
+	return row >= area.startRow && row <= area.endRow && col >= area.startCol && col <= area.endCol
+}
+
+// The one area two areas make when they touch along a whole side; undefined when they overlap or are apart.
+function joined(a: Area, b: Area): Area | undefined {
+	const rows = a.startRow === b.startRow && a.endRow === b.endRow && (b.startCol === a.endCol + 1 || a.startCol === b.endCol + 1)
+	const cols = a.startCol === b.startCol && a.endCol === b.endCol && (b.startRow === a.endRow + 1 || a.startRow === b.endRow + 1)
+
+	return rows || cols
+		? {
+				startRow: Math.min(a.startRow, b.startRow),
+				startCol: Math.min(a.startCol, b.startCol),
+				endRow: Math.max(a.endRow, b.endRow),
+				endCol: Math.max(a.endCol, b.endCol)
+			}
+		: undefined
+}
+
+// Areas with each one joined to those before it as long as they touch, as Excel's Union does.
+function joinAreas(areas: readonly Area[]): Area[] {
+	const out: Area[] = []
+
+	for (const area of areas) {
+		let next = area
+
+		for (let last = out.at(-1); last !== undefined; last = out.at(-1)) {
+			const both = joined(last, next)
+
+			if (both === undefined) {
+				break
+			}
+
+			out.pop()
+			next = both
+		}
+
+		out.push(next)
+	}
+
+	return out
+}
 
 function intersect(a: Area, b: Area): Area | undefined {
 	const startRow = Math.max(a.startRow, b.startRow)
@@ -623,9 +677,16 @@ function listBytes<T>(count: number, list: readonly T[], chars: (item: T) => num
 }
 
 interface NameEntry {
+	// As Excel shows it: "Sheet1!Print_Area" for a name local to a sheet.
 	readonly name: string
+	// The file's own name, without the sheet: "_xlnm.Print_Area".
+	readonly fileName: string
 	readonly refersTo: string
 	readonly visible: boolean
+}
+
+function nameChars(entry: NameEntry): number {
+	return entry.name.length + entry.fileName.length + entry.refersTo.length
 }
 
 function validShapes(result: unknown): readonly MacroShapeInfo[] {
@@ -707,6 +768,26 @@ interface FindSpec {
 	at: { readonly row: number; readonly col: number }
 }
 
+// What is selected on a sheet: its areas (at least one) and the active cell in them.
+interface SheetSelection {
+	readonly areas: readonly Area[]
+	readonly row: number
+	readonly col: number
+}
+
+// The selection of a sheet as the grid shows it (the reply to a ui.select without ranges); A1 when it does not say.
+function shownSelection(result: unknown): SheetSelection {
+	const shown = result as { ranges?: unknown; active?: unknown } | null
+	const areas = Array.isArray(shown?.ranges) ? shown.ranges.slice(0, MAX_AREAS).map(regionArea) : []
+	const first = areas[0]
+
+	if (first === undefined) {
+		return { areas: [cellArea(0, 0)], row: 0, col: 0 }
+	}
+
+	return shown?.active === undefined ? { areas, row: first.startRow, col: first.startCol } : { areas, ...cellResult(shown.active) }
+}
+
 function validSheetList(result: unknown): readonly SheetEntry[] {
 	const list = (result as { sheets?: unknown } | null)?.sheets
 
@@ -763,8 +844,14 @@ class ExcelHost {
 	workbookCodeName: string | undefined
 	sheets: SheetEntry[] | undefined
 	clip: number | undefined
+	// The cells of the pending copy, which Insert puts in, and the rows it holds of them; clip outlives it.
+	copied: { readonly sheet: SheetId; readonly area: Area; readonly rows: number } | undefined
+	// The pixels of the workbook's widest digit, which ColumnWidth counts in.
+	digitPx = DEFAULT_DIGIT_PX
 	lastFind: FindSpec | undefined
 	statusBar: string | undefined
+	// The selection of each sheet the run was on, the last MAX_HELD_SELECTIONS of them.
+	private readonly selections = new Map<SheetId, SheetSelection>()
 	readonly flags = { screenUpdating: true, enableEvents: true, displayAlerts: true, interactive: true, displayStatusBar: true }
 	calculation: number = -4105
 
@@ -780,17 +867,32 @@ class ExcelHost {
 		const sheet = init.host === "sheet" ? init.sheet : undefined
 
 		this.active = sheet?.active
-		this.selection =
-			sheet === undefined ? undefined : { sheet: sheet.active, areas: sheet.selection.filter(validArea).slice(0, MAX_AREAS) }
-		this.activeCell =
-			sheet !== undefined && inSheet(sheet.activeCell.row, sheet.activeCell.col)
-				? { sheet: sheet.active, row: sheet.activeCell.row, col: sheet.activeCell.col }
-				: undefined
+		this.digitPx = sheet?.digitPx ?? DEFAULT_DIGIT_PX
+		this.selections.clear()
+		this.selection = undefined
+		this.activeCell = undefined
+
+		if (sheet !== undefined) {
+			const areas = sheet.selection.filter(validArea).slice(0, MAX_AREAS)
+			const { row, col } = sheet.activeCell
+
+			this.selection = { sheet: sheet.active, areas }
+
+			if (inSheet(row, col)) {
+				this.activeCell = { sheet: sheet.active, row, col }
+
+				if (areas.length > 0) {
+					this.selections.set(sheet.active, { areas, row, col })
+				}
+			}
+		}
+
 		this.caller = init.caller
 		this.workbookName = pageName(init.workbookName, FILE_NAME_CHARS)
 		this.workbookCodeName = pageName(init.workbookCodeName, CODE_NAME_CHARS)
 		this.sheets = undefined
 		this.clip = undefined
+		this.copied = undefined
 		this.lastFind = undefined
 		this.statusBar = undefined
 		this.flags.screenUpdating = true
@@ -799,6 +901,42 @@ class ExcelHost {
 		this.flags.interactive = true
 		this.flags.displayStatusBar = true
 		this.calculation = -4105
+	}
+
+	// sheet becomes the active one, with selection on it.
+	setSelection(sheet: SheetId, selection: SheetSelection): void {
+		this.active = sheet
+		this.selections.delete(sheet)
+		this.selections.set(sheet, selection)
+
+		for (const oldest of this.selections.keys()) {
+			if (this.selections.size <= MAX_HELD_SELECTIONS) {
+				break
+			}
+
+			this.selections.delete(oldest)
+		}
+
+		this.selection = { sheet, areas: selection.areas }
+		this.activeCell = { sheet, row: selection.row, col: selection.col }
+	}
+
+	// Shows sheet with selection on it, or as it was last selected in the run. A sheet the run has not selected on is
+	// asked for without ranges: the grid shows it as the user left it and answers that.
+	select(ctx: MacroNativeContext, sheet: SheetId, selection = this.selections.get(sheet)): MacroNativeResult {
+		const areas = selection?.areas ?? []
+		const first = areas[0]
+		// The grid takes the first area's first cell as the active one unless it is told another.
+		const active =
+			selection === undefined || (first?.startRow === selection.row && first.startCol === selection.col)
+				? {}
+				: { active: { row: selection.row, col: selection.col } }
+
+		return this.client.call(ctx, { op: "ui.select", sheet, ranges: areas, ...active }, result => {
+			this.setSelection(sheet, selection ?? shownSelection(result))
+
+			return EMPTY
+		})
 	}
 
 	requireActive(): SheetId {
@@ -888,6 +1026,24 @@ class ExcelHost {
 
 	query(ctx: MacroNativeContext, query: MacroSheetQuery, decode: (result: unknown) => MacroNativeResult): MacroNativeResult {
 		return this.client.call(ctx, { op: "sheet.query", query }, result => decode(result))
+	}
+
+	// Copies area into the session's clip, whose id goes to done with the rows it holds: fewer than area has when a filter
+	// hides some.
+	copy(ctx: MacroNativeContext, sheet: SheetId, area: Area, done: (clip: number, rows: number) => MacroNativeResult): MacroNativeResult {
+		return this.query(ctx, { type: "copy", sheet, range: area }, result => {
+			const { clip, rows = areaRows(area) } = (result ?? {}) as { clip?: unknown; rows?: unknown }
+
+			if (typeof clip === "number" && Number.isInteger(clip) && clip >= 0) {
+				return typeof rows === "number" && Number.isInteger(rows) && rows >= 0 && rows <= areaRows(area)
+					? done(clip, rows)
+					: hostProtocolError("Invalid copy reply")
+			}
+
+			return (result as { refused?: unknown } | null)?.refused === undefined
+				? hostProtocolError("Invalid copy reply")
+				: hostError("The copy area is too large")
+		})
 	}
 
 	// Range(Cell1, [Cell2]) on sheet (the active one when undefined): addresses, Ranges, or one of each.
@@ -1030,15 +1186,16 @@ class ExcelHost {
 					}
 
 					list.push({
-						name: local === undefined ? info.name : `${quotedSheet(local)}!${info.name}`,
+						name: `${local === undefined ? "" : `${quotedSheet(local)}!`}${shownDefinedName(info.name)}`,
+						fileName: info.name,
 						refersTo: info.refersTo,
 						visible: info.visible
 					})
 				}
 
-				ctx.ledger.charge(listBytes(list.length, list, entry => entry.name.length + entry.refersTo.length))
+				ctx.ledger.charge(listBytes(list.length, list, nameChars))
 
-				const collection = new Names(this, list)
+				const collection = new Names(this, list, sheet !== undefined)
 
 				return args.length === 0 ? collection : collection.member(ctx, "", args, names)
 			})
@@ -1098,7 +1255,7 @@ class ExcelHost {
 
 			ctx.chargeSteps(areas.length)
 
-			return this.range(ctx, sheet, areas)
+			return this.range(ctx, sheet, joinAreas(areas))
 		}
 
 		let areas: readonly Area[] = ranges[0]!.areas
@@ -1208,9 +1365,31 @@ abstract class ExcelObject extends MacroHostObject {
 	}
 }
 
+// The properties a Let of which writes the cells of the Range they return (`ws.Cells(1, 1) = 5`).
+const SHEET_RANGES: ReadonlySet<string> = new Set(["range", "cells", "rows", "columns", "usedrange"])
+const APPLICATION_RANGES: ReadonlySet<string> = new Set(["range", "cells", "rows", "columns", "activecell", "selection"])
+const RANGE_RANGES: ReadonlySet<string> = new Set([
+	"cells",
+	"rows",
+	"columns",
+	"item",
+	"offset",
+	"resize",
+	"end",
+	"entirerow",
+	"entirecolumn",
+	"currentregion",
+	"areas"
+])
+const AREAS_RANGES: ReadonlySet<string> = new Set(["", "item"])
+
 // Application: also what the global names (Range, Cells, ActiveSheet …) reach.
 class Application extends ExcelObject {
 	readonly className = "Application"
+
+	protected override returnsRange(name: string): boolean {
+		return APPLICATION_RANGES.has(name)
+	}
 
 	protected get(ctx: MacroNativeContext, name: string, args: readonly MacroValue[], names: MacroArgNames): MacroNativeResult {
 		const host = this.host
@@ -1315,7 +1494,7 @@ class Application extends ExcelObject {
 			case "calculation":
 				return numberValue(host.calculation, "long")
 			case "cutcopymode":
-				return host.clip === undefined ? FALSE : numberValue(1, "long")
+				return host.copied === undefined ? FALSE : numberValue(1, "long")
 			// The engine recalculates as it writes; nothing to do.
 			case "calculate":
 			case "volatile":
@@ -1381,8 +1560,10 @@ class Application extends ExcelObject {
 
 				return EMPTY
 			case "cutcopymode":
-				if (value.type === "boolean" && !value.value) {
+				// A Long: False is 0. Setting xlCopy or True leaves the copy as it is.
+				if (longArg(ctx, value) === 0) {
 					host.clip = undefined
+					host.copied = undefined
 				}
 
 				return EMPTY
@@ -1810,9 +1991,7 @@ class Sheets extends ExcelObject {
 				state: "visible",
 				codeName: undefined
 			})
-			host.active = id
-			host.selection = { sheet: id, areas: [cellArea(0, 0)] }
-			host.activeCell = { sheet: id, row: 0, col: 0 }
+			host.setSelection(id, { areas: [cellArea(0, 0)], row: 0, col: 0 })
 
 			return host.worksheet(ctx, id)
 		})
@@ -1856,6 +2035,10 @@ class Worksheet extends ExcelObject {
 	constructor(host: ExcelHost, sheet: SheetId) {
 		super(host)
 		this.sheet = sheet
+	}
+
+	protected override returnsRange(name: string): boolean {
+		return SHEET_RANGES.has(name)
 	}
 
 	private entry(sheets: readonly SheetEntry[]): SheetEntry {
@@ -1906,20 +2089,8 @@ class Worksheet extends ExcelObject {
 					host.range(ctx, sheet, [regionArea(result)])
 				)
 			case "activate":
-			case "select": {
-				const selection = host.selection?.sheet === sheet ? host.selection.areas : [cellArea(0, 0)]
-
-				return host.client.call(ctx, { op: "ui.select", sheet, ranges: selection }, () => {
-					host.active = sheet
-					host.selection = { sheet, areas: selection }
-
-					const first = selection[0] ?? cellArea(0, 0)
-
-					host.activeCell = { sheet, row: first.startRow, col: first.startCol }
-
-					return EMPTY
-				})
-			}
+			case "select":
+				return host.select(ctx, sheet)
 			case "paste":
 				return this.paste(ctx, bindArgs(args, names, ["destination", "link"]))
 			case "application":
@@ -2166,12 +2337,15 @@ class Shape extends ExcelObject {
 class Names extends ExcelObject {
 	readonly className = "Names"
 	private readonly list: readonly NameEntry[]
+	// Of one worksheet: its names are found without the sheet too. The workbook's may have one of each sheet.
+	private readonly local: boolean
 	private readonly cost: number
 
-	constructor(host: ExcelHost, list: readonly NameEntry[]) {
+	constructor(host: ExcelHost, list: readonly NameEntry[], local: boolean) {
 		super(host)
 		this.list = list
-		this.cost = listBytes(list.length, list, entry => entry.name.length + entry.refersTo.length)
+		this.local = local
+		this.cost = listBytes(list.length, list, nameChars)
 	}
 
 	override bytes(): number {
@@ -2205,8 +2379,12 @@ class Names extends ExcelObject {
 				if (key.type === "string") {
 					ctx.chargeSteps(this.list.length)
 
-					const wanted = key.value
-					const at = this.list.findIndex(entry => sameName(entry.name, wanted))
+					// A built-in name is found by the file's spelling too ("Sheet1!_xlnm.Print_Area").
+					const bang = key.value.lastIndexOf("!") + 1
+					const wanted = key.value.slice(0, bang) + shownDefinedName(key.value.slice(bang))
+					const at = this.list.findIndex(
+						entry => sameName(entry.name, wanted) || (this.local && sameDefinedName(entry.fileName, wanted))
+					)
 
 					return at < 0 ? hostError("Method 'Item' of object 'Names' failed") : this.entry(ctx, at)
 				}
@@ -2253,6 +2431,10 @@ class Name extends ExcelObject {
 		return objectCost(1)
 	}
 
+	protected override returnsRange(name: string): boolean {
+		return name === "referstorange"
+	}
+
 	// The page sends the file's text, whose relative references are as read from A1.
 	private refersTo(ctx: MacroNativeContext): string {
 		const text = this.entry.refersTo
@@ -2264,7 +2446,7 @@ class Name extends ExcelObject {
 
 		ctx.chargeSteps(text.length)
 
-		const read = definedNameAt({ name: this.entry.name, formula: text }, cell.row, cell.col)
+		const read = definedNameAt({ name: this.entry.fileName, formula: text }, cell.row, cell.col)
 
 		return read === text ? text : detachText(read)
 	}
@@ -2396,6 +2578,10 @@ class Range extends ExcelObject {
 
 	override bytes(): number {
 		return objectCost(this.areas.length)
+	}
+
+	protected override returnsRange(name: string): boolean {
+		return RANGE_RANGES.has(name)
 	}
 
 	private derive(ctx: MacroNativeContext, areas: readonly Area[], unit: Unit = "cells"): Range {
@@ -2581,8 +2767,9 @@ class Range extends ExcelObject {
 			case "findprevious":
 				return this.findAgain(ctx, bindArgs(args, names, ["after"])[0], "before")
 			case "select":
+				return this.select(ctx, false)
 			case "activate":
-				return this.select(ctx)
+				return this.select(ctx, true)
 			case "rowheight":
 				noArgs(args)
 
@@ -2976,6 +3163,8 @@ class Range extends ExcelObject {
 
 		const first = this.first
 
+		this.host.copied = undefined
+
 		for (const area of this.areas) {
 			for (let r = 0; r <= area.endRow - area.startRow; r++) {
 				for (let c = 0; c <= area.endCol - area.startCol; c++) {
@@ -3030,6 +3219,8 @@ class Range extends ExcelObject {
 	}
 
 	private clear(ctx: MacroNativeContext, what: "contents" | "formats" | "all"): MacroNativeResult {
+		this.host.copied = undefined
+
 		return this.host.command(ctx, { type: "cells.clear", sheet: this.sheet, ranges: this.areas, what })
 	}
 
@@ -3043,10 +3234,52 @@ class Range extends ExcelObject {
 		}
 
 		const axis: SheetAxis = rows ? "rows" : "cols"
+		const { copied } = this.host
 
 		ctx.chargeSteps(this.areas.length)
 
+		if (type === "axis.delete") {
+			this.host.copied = undefined
+		} else if (copied !== undefined) {
+			return this.insertCopied(ctx, axis, copied)
+		}
+
 		return this.host.command(ctx, { type, sheet: this.sheet, axis, spans: spansOf(this.areas, axis) })
+	}
+
+	// Insert while a copy is pending: as many rows as it holds, or several times as many when the range spans that many,
+	// each filled with the copy. The insert moves the references the copied cells hold, so they are copied again where it
+	// left them.
+	private insertCopied(ctx: MacroNativeContext, axis: SheetAxis, copied: NonNullable<ExcelHost["copied"]>): MacroNativeResult {
+		const host = this.host
+		const { sheet, area, rows: size } = copied
+		const at = this.first.startRow
+		const count = areaRows(this.first) === 1 ? size : areaRows(this.first)
+
+		if (
+			axis !== "rows" ||
+			!wholeRows(area) ||
+			this.areas.length > 1 ||
+			count % size !== 0 ||
+			count * SHEET_MAX_COLS > SHEET_MAX_EDIT_CELLS ||
+			(sheet === this.sheet && at > area.startRow && at <= area.endRow)
+		) {
+			return notSupported("inserting these copied cells")
+		}
+
+		const target = areaOf(at, 0, at + count - 1, LAST_COL)
+		const moved = sheet === this.sheet && at <= area.startRow ? count : 0
+		const source = areaOf(area.startRow + moved, 0, area.endRow + moved, LAST_COL)
+		const inserted = this.derive(ctx, [target])
+
+		return host.command(ctx, { type: "axis.insert", sheet: this.sheet, axis, spans: [{ at, count }] }, () =>
+			host.copy(ctx, sheet, source, (clip, rows) => {
+				host.clip = clip
+				host.copied = { sheet, area: source, rows }
+
+				return inserted.pasteFrom(ctx, clip, false)
+			})
+		)
 	}
 
 	// RowHeight (points) or ColumnWidth (characters) as axis.resize pixels, within the sizes a sheet has: 255 characters
@@ -3078,7 +3311,7 @@ class Range extends ExcelObject {
 
 		const indices = new Uint32Array(count)
 		const sizes = new Float32Array(count)
-		const pixels = clampSize(axis, axis === "rows" ? rowHeightPixels(size) : columnWidthPixels(size))
+		const pixels = clampSize(axis, axis === "rows" ? rowHeightPixels(size) : columnWidthPixels(size, this.host.digitPx))
 		let at = 0
 
 		for (const span of spans) {
@@ -3109,7 +3342,7 @@ class Range extends ExcelObject {
 				return hostProtocolError("Invalid size reply")
 			}
 
-			return numberValue(axis === "rows" ? rowHeightPoints(size) : columnWidthChars(size), "double")
+			return numberValue(axis === "rows" ? rowHeightPoints(size) : columnWidthChars(size, this.host.digitPx), "double")
 		})
 	}
 
@@ -3127,24 +3360,15 @@ class Range extends ExcelObject {
 			return hostError("That command cannot be used on multiple selections")
 		}
 
-		return this.host.query(ctx, { type: "copy", sheet: this.sheet, range: this.first }, result => {
-			const clip = (result as { clip?: unknown } | null)?.clip
-
-			if (typeof clip === "number" && Number.isInteger(clip) && clip >= 0) {
-				if (destination !== undefined) {
-					return destination.pasteFrom(ctx, clip, false)
-				}
-
-				this.host.clip = clip
-
-				return EMPTY
+		return this.host.copy(ctx, this.sheet, this.first, (clip, rows) => {
+			if (destination !== undefined) {
+				return destination.pasteFrom(ctx, clip, false)
 			}
 
-			if ((result as { refused?: unknown } | null)?.refused !== undefined) {
-				return hostError("The copy area is too large")
-			}
+			this.host.clip = clip
+			this.host.copied = { sheet: this.sheet, area: this.first, rows }
 
-			return hostProtocolError("Invalid copy reply")
+			return EMPTY
 		})
 	}
 
@@ -3223,10 +3447,12 @@ class Range extends ExcelObject {
 			}
 
 			const keyCell = this.sortKey(ctx, key)
-			const index = byRows ? keyCell.col - area.startCol : keyCell.row - area.startRow
+			// The session names a key by its column or row of the sheet.
+			const index = byRows ? keyCell.col : keyCell.row
+			const inside = byRows ? index >= area.startCol && index <= area.endCol : index >= area.startRow && index <= area.endRow
 			const order = args[orderAt] === undefined ? XL.ascending : longArg(ctx, required(args, orderAt))
 
-			if (index < 0 || index >= (byRows ? areaCols(area) : areaRows(area)) || (order !== XL.ascending && order !== XL.descending)) {
+			if (!inside || (order !== XL.ascending && order !== XL.descending)) {
 				return hostError("The sort reference is not valid")
 			}
 
@@ -3237,15 +3463,22 @@ class Range extends ExcelObject {
 			return hostError("The sort reference is not valid")
 		}
 
-		const header = args[7] !== undefined && longArg(ctx, args[7]) === XL.yes
+		const header = args[7] === undefined ? XL.no : longArg(ctx, args[7])
+
+		if (header === XL.guess) {
+			return notSupported("Sort Header:=xlGuess")
+		}
+
 		const caseSensitive = args[9] !== undefined && booleanArg(ctx, args[9])
+
+		this.host.copied = undefined
 
 		return this.host.command(ctx, {
 			type: "sort.apply",
 			sheet: this.sheet,
 			range: area,
 			orientation: byRows ? "rows" : "cols",
-			header,
+			header: header === XL.yes,
 			caseSensitive,
 			keys
 		})
@@ -3380,8 +3613,9 @@ class Range extends ExcelObject {
 		)
 	}
 
-	// Select and Activate: only on the active sheet (Excel's "Select method of Range class failed" otherwise).
-	private select(ctx: MacroNativeContext): MacroNativeResult {
+	// Select and Activate: only on the active sheet (Excel's "Select method of Range class failed" otherwise). Activate of
+	// a cell inside the selection keeps the selection and makes that cell the active one.
+	private select(ctx: MacroNativeContext, activate: boolean): MacroNativeResult {
 		const host = this.host
 		const sheet = this.sheet
 
@@ -3389,16 +3623,12 @@ class Range extends ExcelObject {
 			return hostError("Select method of Range class failed")
 		}
 
-		const areas = this.areas
+		const { startRow: row, startCol: col } = this.first
+		const selected = activate && host.selection?.sheet === sheet ? host.selection.areas : []
 
-		return host.client.call(ctx, { op: "ui.select", sheet, ranges: areas }, () => {
-			const first = areas[0] ?? cellArea(0, 0)
+		ctx.chargeSteps(selected.length)
 
-			host.selection = { sheet, areas }
-			host.activeCell = { sheet, row: first.startRow, col: first.startCol }
-
-			return EMPTY
-		})
+		return host.select(ctx, sheet, { areas: selected.some(area => holds(area, row, col)) ? selected : this.areas, row, col })
 	}
 
 	// For Each: cells row by row in each area, or its rows or columns.
@@ -3466,6 +3696,10 @@ class Areas extends ExcelObject {
 	constructor(host: ExcelHost, range: Range) {
 		super(host)
 		this.range = range
+	}
+
+	protected override returnsRange(name: string): boolean {
+		return AREAS_RANGES.has(name)
 	}
 
 	protected get(ctx: MacroNativeContext, name: string, args: readonly MacroValue[], names: MacroArgNames): MacroNativeResult {
@@ -3638,7 +3872,8 @@ class Font extends ExcelObject {
 			case "colorindex": {
 				const index = longArg(ctx, value)
 
-				return range.format(ctx, { color: index === XL.automatic ? null : paletteColor(index) })
+				// 0 is taken as automatic, as Excel does.
+				return range.format(ctx, { color: index === XL.automatic || index === 0 ? null : paletteColor(index) })
 			}
 			default:
 				return raise(438)
@@ -3710,8 +3945,10 @@ class Interior extends ExcelObject {
 			case "colorindex": {
 				const index = longArg(ctx, value)
 
-				// xlColorIndexNone and xlColorIndexAutomatic both leave the cells without a fill, as in Excel.
-				return range.format(ctx, { fill: index === XL.none || index === XL.automatic ? null : paletteColor(index) })
+				// xlColorIndexNone, xlColorIndexAutomatic and 0 all leave the cells without a fill, as in Excel.
+				return range.format(ctx, {
+					fill: index === XL.none || index === XL.automatic || index === 0 ? null : paletteColor(index)
+				})
 			}
 			case "pattern": {
 				const pattern = longArg(ctx, value)
@@ -3953,7 +4190,13 @@ export function createMacroExcelModel(client: MacroBridgeClient): MacroExcelMode
 			return me === undefined ? application.member(ctx, name, args, names) : me.member(ctx, name, args, names)
 		}
 
-		natives.set(name, objects ? { call, objects: true } : { call })
+		// `Range("A1") = 5` in a sheet's module, whose members wait for the sheet list: the module's own Let.
+		const assign: MacroNative["assign"] =
+			sheetMember && SHEET_RANGES.has(name)
+				? (ctx, args, names, value, set) => (sheetModule(ctx) ?? application).assign(ctx, name, args, names, value, set)
+				: undefined
+
+		natives.set(name, { call, ...(objects ? { objects } : {}), ...(assign === undefined ? {} : { assign }) })
 	}
 
 	// Evaluate("…") and [A1]: text only.

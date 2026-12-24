@@ -44,6 +44,11 @@ export interface FakeCell {
 	formula?: string
 }
 
+interface FakeCellAt {
+	readonly row: number
+	readonly col: number
+}
+
 export interface FakeSheet {
 	readonly id: SheetId
 	name: string
@@ -56,6 +61,8 @@ export interface FakeSheet {
 	// Pixels by index; 20 and 64 by default.
 	readonly rowSizes: Map<number, number>
 	readonly colSizes: Map<number, number>
+	// Rows a filter hides, which a copy leaves out.
+	readonly filteredOut: Set<number>
 }
 
 export const PLAIN_STYLE: MacroCellStyle = Object.freeze({
@@ -87,13 +94,16 @@ export class FakeSheetHost {
 	readonly commands: MacroSheetCommand[] = []
 	readonly queries: MacroSheetQuery[] = []
 	readonly statuses: string[] = []
-	readonly selections: { sheet: SheetId; ranges: readonly SheetRange[] }[] = []
+	readonly selections: { sheet: SheetId; ranges: readonly SheetRange[]; active?: FakeCellAt }[] = []
+	// What the grid has selected on each sheet (A1 when absent), which a ui.select without ranges answers.
+	readonly shown = new Map<SheetId, { ranges: readonly SheetRange[]; active: FakeCellAt }>()
 	readonly dialogs: MacroCall[] = []
 	// Answers of the next dialogs, in order: a MsgBox button or an InputBox text (undefined: Cancel).
 	readonly answers: (number | string | undefined)[] = []
 	preview: (formula: string) => unknown = pagePreview
 	readonly names: MacroNameInfo[] = []
-	private readonly clips = new Map<number, { sheet: SheetId; range: SheetRange }>()
+	// The cells as they were copied.
+	private readonly clips = new Map<number, { range: SheetRange; rows: readonly number[]; cells: ReadonlyMap<string, FakeCell> }>()
 	private nextClip = 7
 	private nextSheet = 100
 
@@ -108,7 +118,8 @@ export class FakeSheetHost {
 				styles: new Map(),
 				shapes: [],
 				rowSizes: new Map(),
-				colSizes: new Map()
+				colSizes: new Map(),
+				filteredOut: new Set()
 			})
 		}
 	}
@@ -223,10 +234,7 @@ export class FakeSheetHost {
 
 				return this.query(call.query)
 			case "ui.select":
-				this.selections.push({ sheet: call.sheet, ranges: call.ranges })
-				this.active = call.sheet
-
-				return {}
+				return this.select(call)
 			case "dialog.msgbox": {
 				this.dialogs.push(call)
 
@@ -248,6 +256,23 @@ export class FakeSheetHost {
 			default:
 				throw new Error(`unexpected ${call.op}`)
 		}
+	}
+
+	private select(call: { sheet: SheetId; ranges: readonly SheetRange[]; active?: FakeCellAt }): unknown {
+		const { sheet, ranges, active } = call
+
+		this.selections.push({ sheet, ranges, ...(active === undefined ? {} : { active }) })
+		this.active = sheet
+
+		const first = ranges[0]
+
+		if (first === undefined) {
+			return this.shown.get(sheet) ?? { ranges: [{ startRow: 0, startCol: 0, endRow: 0, endCol: 0 }], active: { row: 0, col: 0 } }
+		}
+
+		this.shown.set(sheet, { ranges, active: active ?? { row: first.startRow, col: first.startCol } })
+
+		return {}
 	}
 
 	private read(id: SheetId, range: SheetRange, what: "values" | "formulas" | "text" | "formats"): unknown {
@@ -334,7 +359,8 @@ export class FakeSheetHost {
 					styles: new Map(),
 					shapes: [],
 					rowSizes: new Map(),
-					colSizes: new Map()
+					colSizes: new Map(),
+					filteredOut: new Set()
 				}
 
 				this.sheets.splice(command.index ?? this.sheets.length, 0, sheet)
@@ -441,6 +467,16 @@ export class FakeSheetHost {
 					sheet.cells.set(at, cell)
 				}
 
+				if (command.type === "axis.insert" && command.axis === "rows") {
+					const hidden = [...sheet.filteredOut]
+
+					sheet.filteredOut.clear()
+
+					for (const row of hidden) {
+						sheet.filteredOut.add(command.spans.reduce((index, span) => (index >= span.at ? index + span.count : index), row))
+					}
+				}
+
 				return {}
 			}
 			case "clipboard.paste": {
@@ -450,12 +486,17 @@ export class FakeSheetHost {
 					throw new Refusal("No copy")
 				}
 
-				const from = this.sheet(clip.sheet)
 				const to = this.sheet(command.sheet)
+				const rows = clip.rows.length
+				const cols = clip.range.endCol - clip.range.startCol + 1
+				const height = command.target === undefined ? rows : command.target.endRow - command.target.startRow + 1
+				const width = command.target === undefined ? cols : command.target.endCol - command.target.startCol + 1
+				// Repeated over a target of whole multiples of the copy, as the page does.
+				const fills = height % rows === 0 && width % cols === 0
 
-				for (let r = 0; r <= clip.range.endRow - clip.range.startRow; r++) {
-					for (let c = 0; c <= clip.range.endCol - clip.range.startCol; c++) {
-						const cell = from.cells.get(key(clip.range.startRow + r, clip.range.startCol + c))
+				for (let r = 0; r < (fills ? height : rows); r++) {
+					for (let c = 0; c < (fills ? width : cols); c++) {
+						const cell = clip.cells.get(key(clip.rows[r % rows] ?? 0, clip.range.startCol + (c % cols)))
 						const at = key(command.at.row + r, command.at.col + c)
 
 						if (cell === undefined) {
@@ -489,8 +530,9 @@ export class FakeSheetHost {
 
 				rows.sort((a, b) => {
 					for (const { index, descending } of command.keys) {
-						const x = value(a[index])
-						const y = value(b[index])
+						// A key is a column of the sheet.
+						const x = value(a[index - range.startCol])
+						const y = value(b[index - range.startCol])
 
 						if (x !== y) {
 							return (x < y ? -1 : 1) * (descending ? -1 : 1)
@@ -624,10 +666,19 @@ export class FakeSheetHost {
 				return { names: this.names }
 			case "copy": {
 				const clip = this.nextClip++
+				const { cells, filteredOut } = this.sheet(query.sheet)
+				const { startRow, endRow } = query.range
+				const rows: number[] = []
 
-				this.clips.set(clip, { sheet: query.sheet, range: query.range })
+				for (let row = startRow; row <= endRow; row++) {
+					if (!filteredOut.has(row)) {
+						rows.push(row)
+					}
+				}
 
-				return { clip }
+				this.clips.set(clip, { range: query.range, rows, cells: new Map(cells) })
+
+				return filteredOut.size === 0 ? { clip } : { clip, rows: rows.length }
 			}
 			default:
 				return {}

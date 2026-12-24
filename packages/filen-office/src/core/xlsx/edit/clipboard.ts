@@ -95,7 +95,11 @@ export async function copyCells(
 
 	document.holdCopy(clip)
 
-	return { clip: clip.id, text: withText ? clip.grid.tsv : "" }
+	return {
+		clip: clip.id,
+		text: withText ? clip.grid.tsv : "",
+		...(clip.grid.sourceRows !== undefined && { rows: clipRows(clip.grid) })
+	}
 }
 
 // The "text" query: a sheet's cells as shown, every row (a filter's hidden ones too), the session's held copy untouched.
@@ -648,7 +652,20 @@ export async function pasteClip(
 		cellKey((cell.row - at.row) % heldRows, (cell.col - at.col) % clipCols)
 	// One row repeated down a filtered area lands on its visible rows only, as Excel pastes it.
 	const skipped = block.rows > 1 ? repeatSkips(document, model, () => (grid === null ? parseTsv(text).length : heldRows)) : NO_ROWS
-	const cells = skipped.length === 0 ? block.cells : block.cells.filter(cell => !rowHidden(skipped, cell.row))
+	const store = model.store as SheetStore
+	const visible = skipped.length === 0 ? block.cells : block.cells.filter(cell => !rowHidden(skipped, cell.row))
+	// A copy of whole rows is blank past its used cells: past the sheet's too, such a cell has nothing to clear and is
+	// neither written nor held for undo.
+	const cells =
+		held === null || held.grid.cut || clipCols < SHEET_MAX_COLS || model.protection !== null
+			? visible
+			: visible.filter(
+					cell =>
+						cell.col < store.colExtent ||
+						cell.input !== "" ||
+						held.styles.has(offsetOf(cell)) ||
+						held.sources.has(offsetOf(cell))
+				)
 	const styles = own === null ? undefined : Int32Array.from(cells, cell => own.styles.get(offsetOf(cell)) ?? 0)
 	// A values paste's own entries are in the file's own syntax; what the cells show is read in the session's locale.
 	const canonical = values && grid !== null ? Uint8Array.from(cells, cell => (grid.inputs.has(offsetOf(cell)) ? 1 : 0)) : undefined
@@ -658,7 +675,6 @@ export async function pasteClip(
 	if (plan !== null && "refused" in plan) return plan
 
 	// Cells of this clip that hold markup the model does not carry their source cells (the writer keeps that markup).
-	const store = (await document.ready(sheet)).store as SheetStore
 	const origins =
 		own === null || own.sources.size === 0
 			? undefined

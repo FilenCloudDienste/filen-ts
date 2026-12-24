@@ -95,6 +95,8 @@ export class SheetMacroHost implements MacroSheetBridgeHost {
 	// The run's history group, opened once the run's reads are current: resolves whether it opened. null outside a run.
 	private group: Promise<boolean> | null = null
 	private overflow: (() => void) | null = null
+	// The sheet the grid showed as the last run began.
+	private startSheet: SheetId | null = null
 
 	public constructor(options: SheetMacroHostOptions) {
 		this.model = options.model
@@ -152,6 +154,7 @@ export class SheetMacroHost implements MacroSheetBridgeHost {
 		const model = this.model
 
 		this.overflow = overflow
+		this.startSheet = model.getSnapshot().sheet
 		this.clip = null
 		this.names = []
 		this.namesRead = null
@@ -195,7 +198,7 @@ export class SheetMacroHost implements MacroSheetBridgeHost {
 			return "unchanged"
 		}
 
-		const result = await this.model.group(action)
+		const result = await (action === "rollback" ? this.takeBack(() => this.model.group(action)) : this.model.group(action))
 
 		if (!result.ok) {
 			// The group's state is unknown: whatever the run changed may still be there.
@@ -205,6 +208,19 @@ export class SheetMacroHost implements MacroSheetBridgeHost {
 		}
 
 		return action === "commit" && result.steps > 0 ? "changed" : "unchanged"
+	}
+
+	// Undoes the run through `undo`. When that removes the sheet shown (one the run added), the sheet shown as the run
+	// began is shown again.
+	public async takeBack<T>(undo: () => Promise<T>): Promise<T> {
+		const { sheet } = this.model.getSnapshot()
+		const result = await undo()
+
+		if (this.startSheet !== null && !this.model.getSnapshot().sheets.some(entry => entry.id === sheet)) {
+			this.model.setSheet(this.startSheet)
+		}
+
+		return result
 	}
 
 	// A command through the grid, within the open group; the session's refusal as it gave it.
@@ -224,7 +240,9 @@ export class SheetMacroHost implements MacroSheetBridgeHost {
 			return refused(this.refusalText({ reason: "readOnly" }))
 		}
 
-		const result = await this.model.command(command, false)
+		// The run's selection is the object model's, which no edit moves: the grid follows a macro's selects, activations
+		// and added sheets alone, so the two stay the same.
+		const result = await this.model.command(command, false, false)
 
 		if (!result.ok && result.refusal.reason === "tooLarge" && result.refusal.detail === "history") {
 			this.overflow?.()
@@ -400,6 +418,8 @@ export class SheetMacroHost implements MacroSheetBridgeHost {
 
 				if (added !== undefined) {
 					this.extents.set(added.id, { rows: 0, cols: 0 })
+					// The object model makes it the active sheet.
+					this.model.setSheet(added.id)
 				}
 
 				return added === undefined ? {} : { sheet: added.id }
@@ -529,7 +549,9 @@ export class SheetMacroHost implements MacroSheetBridgeHost {
 
 				this.clip = { id: result.clip, text: result.text }
 
-				return { clip: result.clip }
+				const copy = { clip: result.clip, ...(result.rows === undefined ? {} : { rows: result.rows }) }
+
+				return copy
 			}
 			case "axisSize": {
 				const layout = this.model.layout(query.sheet) ?? (await session.layout(query.sheet).catch(() => null))
@@ -553,7 +575,13 @@ export class SheetMacroHost implements MacroSheetBridgeHost {
 		}
 	}
 
-	public select(request: { readonly sheet: SheetId; readonly ranges: readonly SheetRange[] }): MacroBridgeAnswer<object> {
+	// Shows request.sheet with ranges selected, active the active cell when it lies in them (the first range's first cell
+	// otherwise); without ranges, as the grid last showed it, answering its selection.
+	public select(request: {
+		readonly sheet: SheetId
+		readonly ranges: readonly SheetRange[]
+		readonly active?: { readonly row: number; readonly col: number }
+	}): MacroBridgeAnswer<object> {
 		const model = this.model
 		const first = request.ranges[0]
 
@@ -568,16 +596,24 @@ export class SheetMacroHost implements MacroSheetBridgeHost {
 			return macroRefusal("previewOfficeMacroRefusedSheetHidden")
 		}
 
-		if (first === undefined) {
-			return {}
-		}
-
 		if (model.getSnapshot().sheet !== request.sheet) {
 			model.setSheet(request.sheet)
 		}
 
+		if (first === undefined) {
+			return this.shownSelection(request.sheet)
+		}
+
 		const last = request.ranges[request.ranges.length - 1] ?? first
-		const active = { row: first.startRow, col: first.startCol }
+		const asked = request.active
+		const active =
+			asked !== undefined &&
+			request.ranges.some(
+				range =>
+					asked.row >= range.startRow && asked.row <= range.endRow && asked.col >= range.startCol && asked.col <= range.endCol
+			)
+				? { row: asked.row, col: asked.col }
+				: { row: first.startRow, col: first.startCol }
 
 		model.select({
 			active,
@@ -587,6 +623,20 @@ export class SheetMacroHost implements MacroSheetBridgeHost {
 		})
 
 		return {}
+	}
+
+	// The selection of the sheet the grid shows. One first shown now has the file's once its layout is there, which the
+	// grid asked for before this does.
+	private async shownSelection(sheet: SheetId): Promise<object> {
+		const model = this.model
+
+		if (model.layout(sheet) === null) {
+			await model.session.layout(sheet).catch(() => null)
+		}
+
+		const { sheet: shown, selection } = model.getSnapshot()
+
+		return shown === sheet ? { ranges: selection.ranges, active: { row: selection.active.row, col: selection.active.col } } : {}
 	}
 }
 
@@ -600,6 +650,8 @@ export interface SheetMacroAdapterOptions {
 	readonly fileName: () => string
 	// The workbook's codeName (its document module's name), as the file has it.
 	readonly workbookCodeName: string | undefined
+	// The pixels of the workbook's widest digit (sheetDigitWidth.ts); absent for the default font's.
+	readonly digitPx?: number | undefined
 	readonly pauseAutosave: () => void
 	readonly resumeAutosave: () => void
 	readonly setChromeInert: (inert: boolean) => void
@@ -630,7 +682,12 @@ export function sheetMacroAdapter(options: SheetMacroAdapterOptions): MacroHostA
 				...(caller === undefined ? {} : { caller }),
 				workbookName: options.fileName(),
 				...(options.workbookCodeName === undefined ? {} : { workbookCodeName: options.workbookCodeName }),
-				sheet: { active: sheet, selection: selection.ranges, activeCell: { row: selection.active.row, col: selection.active.col } }
+				sheet: {
+					active: sheet,
+					selection: selection.ranges,
+					activeCell: { row: selection.active.row, col: selection.active.col },
+					...(options.digitPx === undefined ? {} : { digitPx: options.digitPx })
+				}
 			}
 
 			return init
@@ -664,7 +721,7 @@ export function sheetMacroAdapter(options: SheetMacroAdapterOptions): MacroHostA
 
 			// The user's own undo may have taken the step back already: nothing is left to undo then.
 			if (step.applied) {
-				const result = await model.undo()
+				const result = await host.takeBack(() => model.undo())
 
 				if (!result.ok) {
 					throw new Error(`the macro run could not be undone (${result.refusal.reason})`)

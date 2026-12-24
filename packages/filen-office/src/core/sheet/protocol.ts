@@ -849,11 +849,11 @@ export const SHEET_GROUP_COMMANDS: ReadonlySet<SheetCommandType> = new Set<Sheet
 // Reads that change nothing, as { request, result }.
 export interface SheetQueryMap {
 	// The cells to copy: tab-separated text for the clipboard, and a clip id a paste of that text can name (the
-	// session holds its latest copy only).
+	// session holds its latest copy only). `rows`: how many rows it holds, when a filter's hidden ones were left out.
 	copy: {
 		// `text` false: the copy is held but its text is not sent (a paste names it by `clip` alone).
 		request: { readonly sheet: SheetId; readonly range: SheetRange; readonly cut: boolean; readonly text?: boolean }
-		result: { readonly clip: number; readonly text: string } | { readonly refused: "tooLarge" }
+		result: { readonly clip: number; readonly text: string; readonly rows?: number } | { readonly refused: "tooLarge" }
 	}
 	// Matches in order from `from` (exclusive), row by row (or column by column), wrapping round; at most `limit` and a
 	// `more` flag.

@@ -79,6 +79,14 @@ describe("copying filtered data", () => {
 		expect((await copy(session, BODY)).text).toBe("apple\t1\t2\r\napple\t3\t6\r\napple\t5\t10")
 	})
 
+	it("answers how many rows it holds when the filter hides some", async () => {
+		const session = await filtered()
+
+		expect(await session.query("copy", { sheet: 0, range: BODY, cut: false })).toMatchObject({ rows: 3 })
+		expect(await session.query("copy", { sheet: 0, range: BODY, cut: true })).not.toHaveProperty("rows")
+		expect(await copy(await handHidden(), BODY)).not.toHaveProperty("rows")
+	})
+
 	it("pastes the visible rows on consecutive rows, each formula moved from its own row", async () => {
 		const session = await filtered()
 		const copied = await copy(session, BODY)

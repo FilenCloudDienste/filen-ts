@@ -1112,3 +1112,41 @@ describe("word model: documents, application and refusals", () => {
 		expect(MACRO_WORD_INTRINSICS.get("vbcrlf")).toMatchObject({ value: "\r\n" })
 	})
 })
+
+describe("word model: a Let of a member that returns a Range", () => {
+	it("replaces the text of the Range", () => {
+		for (const [statement, paragraphs] of [
+			['ActiveDocument.Range(0, 3) = "x"', ["x", "two"]],
+			['ActiveDocument.Paragraphs(1).Range = "x"', ["xtwo"]],
+			['ActiveDocument.Words(1) = "x"', ["x", "two"]],
+			['ActiveDocument.Words.Item(1) = "x"', ["x", "two"]],
+			['ActiveDocument.Words.First = "x"', ["x", "two"]],
+			['Set w = ActiveDocument.Words: w(1) = "x"', ["x", "two"]],
+			['ActiveDocument.Range(0, 3).Words.Last = "x"', ["x", "two"]],
+			['ActiveDocument.Range(0, 3).Characters(2) = "x"', ["oxe", "two"]],
+			['ActiveDocument.Range(0, 3).Characters.Item(2) = "x"', ["oxe", "two"]],
+			['ActiveDocument.Paragraphs(1).Range.Characters.First = "x"', ["xne", "two"]],
+			['ActiveDocument.Range(0, 3).Characters.Last = "x"', ["onx", "two"]],
+			['Set c = ActiveDocument.Characters: c(1) = "x"', ["xne", "two"]],
+			['ActiveDocument.Range(0, 3).Duplicate = "x"', ["x", "two"]],
+			['ActiveDocument.Range(0, 3).Select: Selection.Range = "x"', ["x", "two"]],
+			['ActiveDocument.Range(0, 3).Select: Application.Selection = "x"', ["x", "two"]]
+		] as const) {
+			const page = new FakeDocxHost(["one", "two"])
+
+			lines(statement, page)
+			expect([statement, page.paragraphs()]).toEqual([statement, paragraphs])
+		}
+	})
+
+	it("keeps Start and End numbers, and refuses Set and a Let of a method", () => {
+		expect(lines("Set r = ActiveDocument.Range(0, 5): r.Start = 2: r.End = 4: Debug.Print r.Start; r.End")).toEqual([" 2  4 "])
+		expect(errorOf("Set ActiveDocument.Paragraphs(1).Range = ActiveDocument.Content").number).toBe(438)
+
+		const page = new FakeDocxHost()
+		const text = page.text
+
+		expect(errorOf('ActiveDocument.Range(0, 5).Delete = "x"', page).number).toBe(438)
+		expect(page.text).toBe(text)
+	})
+})

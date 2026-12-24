@@ -8,13 +8,13 @@ import type { PasswordVerdict } from "@/features/preview/components/docxPassword
 import { spreadsheetSaveFormat } from "@/features/spreadsheet/lib/fileKind"
 import { openSheet } from "@/features/spreadsheet/lib/sheetHosts"
 import { SheetEventRelay } from "@/features/spreadsheet/lib/sheetEvents"
-import { withWorkbookDigit } from "@/features/spreadsheet/lib/sheetDigitWidth"
+import { withWorkbookDigit, type MeasuredSheet } from "@/features/spreadsheet/lib/sheetDigitWidth"
 import { openedSheetKind, sheetKindOf } from "@/features/spreadsheet/lib/sheetKind"
 import { log } from "@/lib/log"
 import { type ErrorDTO } from "@/lib/sdk/errors"
 
 // An open session, with its events from the moment it opened.
-export interface SheetHandle extends SheetOpened {
+export interface SheetHandle extends MeasuredSheet {
 	readonly events: SheetEventRelay
 }
 
@@ -118,7 +118,7 @@ export function useSheetSession(item: DriveItem, documentKey: string): SheetSess
 				result.session.close()
 			}
 			void withWorkbookDigit(result, events)
-				.catch((error: unknown) => {
+				.catch((error: unknown): MeasuredSheet => {
 					// Closing the session (the user left) rejects the pending query: that is no failure.
 					if (live) {
 						log.warn("preview", "spreadsheet digit width failed", errorText(error))

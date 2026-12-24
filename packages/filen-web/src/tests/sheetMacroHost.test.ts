@@ -438,6 +438,186 @@ describe("the workbook's macro host", () => {
 		expect(state.model.getSnapshot()).toMatchObject({ sheet: 2, selection: { active: { row: 1, col: 1 }, focus: { row: 2, col: 2 } } })
 	})
 
+	it("makes the active cell a macro names the grid's, and only one inside the selection", () => {
+		const state = fake()
+		const sheetHost = host(state)
+		const ranges = [
+			{ startRow: 0, startCol: 0, endRow: 1, endCol: 1 },
+			{ startRow: 3, startCol: 3, endRow: 4, endCol: 4 }
+		]
+
+		expect(sheetHost.select({ sheet: 1, ranges, active: { row: 4, col: 4 } })).toEqual({})
+		expect(state.model.getSnapshot().selection).toMatchObject({ active: { row: 4, col: 4 }, ranges })
+		expect(sheetHost.select({ sheet: 1, ranges, active: { row: 2, col: 2 } })).toEqual({})
+		expect(state.model.getSnapshot().selection).toMatchObject({ active: { row: 0, col: 0 }, ranges })
+	})
+
+	it("shows a sheet as the user left it, and answers its selection, when a macro names no ranges", async () => {
+		const model = await openGrid(
+			await workbook([
+				{ name: "One", rows: [["a"]] },
+				{ name: "Two", rows: [["b"]] }
+			]),
+			"xlsx"
+		)
+		const sheetHost = new SheetMacroHost({ model, refusalText: refusal => refusal.reason })
+		const ui = { msgbox: vi.fn(), inputbox: vi.fn(), status: vi.fn() }
+		const bridge = new MacroBridge({ kind: "sheet", ui, sheet: sheetHost })
+		const [one, two] = model.getSnapshot().sheets
+		const range = { startRow: 2, startCol: 1, endRow: 4, endCol: 3 }
+
+		if (one === undefined || two === undefined) throw new Error("no sheets")
+
+		model.select({ active: { row: 3, col: 2 }, anchor: { row: 2, col: 1 }, focus: { row: 4, col: 3 }, ranges: [range] })
+
+		// A sheet not shown yet, whose layout is still to come, then the first one again.
+		expect(await bridge.serve({ op: "ui.select", sheet: two.id, ranges: [] }, SIGNAL)).toEqual({
+			outcome: "ok",
+			result: { ranges: [{ startRow: 0, startCol: 0, endRow: 0, endCol: 0 }], active: { row: 0, col: 0 } }
+		})
+		expect(model.getSnapshot().sheet).toBe(two.id)
+		expect(model.layout(two.id)).not.toBeNull()
+		expect(await bridge.serve({ op: "ui.select", sheet: one.id, ranges: [] }, SIGNAL)).toEqual({
+			outcome: "ok",
+			result: { ranges: [range], active: { row: 3, col: 2 } }
+		})
+		expect(model.getSnapshot()).toMatchObject({ sheet: one.id, selection: { active: { row: 3, col: 2 }, ranges: [range] } })
+		// The active cell a macro names goes with the ranges it does.
+		expect(await bridge.serve({ op: "ui.select", sheet: one.id, ranges: [range], active: { row: 4, col: 1 } }, SIGNAL)).toEqual({
+			outcome: "ok",
+			result: {}
+		})
+		expect(model.getSnapshot().selection).toMatchObject({ active: { row: 4, col: 1 }, ranges: [range] })
+	})
+
+	it("leaves the sheet shown and each sheet's selection as they are when a macro pastes", async () => {
+		const model = await openGrid(
+			await workbook([
+				{ name: "One", rows: [["a", "b"]] },
+				{ name: "Two", rows: [["c"]] }
+			]),
+			"xlsx"
+		)
+		const sheetHost = new SheetMacroHost({ model, refusalText: refusal => refusal.reason })
+		const ui = { msgbox: vi.fn(), inputbox: vi.fn(), status: vi.fn() }
+		const bridge = new MacroBridge({ kind: "sheet", ui, sheet: sheetHost })
+		const [one, two] = model.getSnapshot().sheets
+		const range = { startRow: 4, startCol: 1, endRow: 4, endCol: 1 }
+
+		if (one === undefined || two === undefined) throw new Error("no sheets")
+
+		model.setSheet(two.id)
+		model.select({ active: { row: 4, col: 1 }, anchor: { row: 4, col: 1 }, focus: { row: 4, col: 1 }, ranges: [range] })
+		model.setSheet(one.id)
+		sheetHost.beginGroup(() => undefined)
+
+		const copied = await bridge.serve(
+			{ op: "sheet.query", query: { type: "copy", sheet: one.id, range: { startRow: 0, startCol: 0, endRow: 0, endCol: 1 } } },
+			SIGNAL
+		)
+		const { clip } = (copied as { result: { clip: number } }).result
+		const paste = { type: "clipboard.paste", sheet: two.id, at: { row: 2, col: 2 }, clip }
+
+		expect(await bridge.serve({ op: "sheet.command", command: paste }, SIGNAL)).toMatchObject({ outcome: "ok" })
+		expect(model.getSnapshot().sheet).toBe(one.id)
+		expect(await bridge.serve({ op: "ui.select", sheet: two.id, ranges: [] }, SIGNAL)).toEqual({
+			outcome: "ok",
+			result: { ranges: [range], active: { row: 4, col: 1 } }
+		})
+
+		const pasted = await sessionOf(model).query("copy", {
+			sheet: two.id,
+			range: { startRow: 2, startCol: 2, endRow: 2, endCol: 3 },
+			cut: false
+		})
+
+		expect("text" in pasted ? pasted.text : "").toBe("a\tb")
+	})
+
+	it("shows a sheet a macro adds, and the user's again when the run is taken back", async () => {
+		const model = await openGrid(
+			await workbook([
+				{ name: "One", rows: [["x"]] },
+				{ name: "Two", rows: [["a", "b"]] }
+			]),
+			"xlsx"
+		)
+		const sheetHost = new SheetMacroHost({ model, refusalText: refusal => refusal.reason })
+		const ui = { msgbox: vi.fn(), inputbox: vi.fn(), status: vi.fn() }
+		const bridge = new MacroBridge({ kind: "sheet", ui, sheet: sheetHost })
+		const two = model.getSnapshot().sheets[1]
+
+		if (two === undefined) throw new Error("no sheet")
+
+		// Copy, Sheets.Add After:=ActiveSheet, Paste, as the recorder writes them.
+		const run = async (): Promise<number> => {
+			sheetHost.beginGroup(() => undefined)
+
+			const copied = await bridge.serve(
+				{ op: "sheet.query", query: { type: "copy", sheet: two.id, range: { startRow: 0, startCol: 0, endRow: 0, endCol: 1 } } },
+				SIGNAL
+			)
+			const { clip } = (copied as { result: { clip: number } }).result
+			const added = await bridge.serve({ op: "sheet.command", command: { type: "sheet.add", index: 2 } }, SIGNAL)
+			const { sheet } = (added as { result: { sheet: number } }).result
+
+			expect(model.getSnapshot().sheet).toBe(sheet)
+
+			const paste = { type: "clipboard.paste", sheet, at: { row: 0, col: 0 }, clip }
+
+			expect(await bridge.serve({ op: "sheet.command", command: paste }, SIGNAL)).toMatchObject({ outcome: "ok" })
+
+			return sheet
+		}
+
+		model.setSheet(two.id)
+		await run()
+		await sheetHost.endGroup("rollback")
+		expect(model.getSnapshot().sheets).toHaveLength(2)
+		expect(model.getSnapshot().sheet).toBe(two.id)
+
+		const adapter = sheetMacroAdapter({
+			host: sheetHost,
+			model,
+			fileName: () => "Budget.xlsm",
+			workbookCodeName: undefined,
+			pauseAutosave: vi.fn(),
+			resumeAutosave: vi.fn(),
+			setChromeInert: vi.fn(),
+			focusDocument: vi.fn(),
+			save: () => Promise.resolve()
+		})
+		const sheet = await run()
+
+		expect(await adapter.endGroup("commit")).toBe("changed")
+		expect(model.getSnapshot().sheet).toBe(sheet)
+		// The next run starts on it.
+		expect(adapter.init(undefined)).toMatchObject({ sheet: { active: sheet } })
+		await adapter.undoRun()
+		expect(model.getSnapshot().sheets).toHaveLength(2)
+		expect(model.getSnapshot().sheet).toBe(two.id)
+	})
+
+	it("takes a sort key in any row of the sheet", async () => {
+		const state = fake()
+		const sheetHost = host(state)
+		const ui = { msgbox: vi.fn(), inputbox: vi.fn(), status: vi.fn() }
+		const bridge = new MacroBridge({ kind: "sheet", ui, sheet: sheetHost })
+		const command = {
+			type: "sort.apply",
+			sheet: 1,
+			range: { startRow: 19_999, startCol: 0, endRow: 20_001, endCol: 3 },
+			orientation: "cols",
+			header: false,
+			caseSensitive: false,
+			keys: [{ index: 20_000, descending: false }]
+		}
+
+		sheetHost.beginGroup(() => undefined)
+		expect(await bridge.serve({ op: "sheet.command", command }, SIGNAL)).toMatchObject({ outcome: "ok" })
+		expect(state.commands).toEqual([command])
+	})
+
 	it("serves a macro's calls through the bridge only once the run's reads are current", async () => {
 		const state = fake()
 		const sheetHost = host(state)
@@ -473,12 +653,13 @@ describe("the workbook's macro host", () => {
 })
 
 describe("the workbook's run adapter", () => {
-	function adapter(state: Fake, run = new SheetMacroRun(), focusDocument = (): void => undefined) {
+	function adapter(state: Fake, run = new SheetMacroRun(), focusDocument = (): void => undefined, digitPx?: number) {
 		return sheetMacroAdapter({
 			host: host(state),
 			model: state.model,
 			fileName: () => "Budget.xlsm",
 			workbookCodeName: "ThisWorkbook",
+			digitPx,
 			pauseAutosave: () => {
 				run.pause()
 			},
@@ -503,6 +684,10 @@ describe("the workbook's run adapter", () => {
 			workbookCodeName: "ThisWorkbook",
 			sheet: { active: 1, selection: [{ startRow: 0, startCol: 0, endRow: 0, endCol: 0 }], activeCell: { row: 0, col: 0 } }
 		})
+	})
+
+	it("starts a run with the workbook's digit width when it is not the default font's", () => {
+		expect(adapter(fake(), undefined, undefined, 8).init(undefined).sheet).toMatchObject({ active: 1, digitPx: 8 })
 	})
 
 	it("focuses the cells through the view", () => {

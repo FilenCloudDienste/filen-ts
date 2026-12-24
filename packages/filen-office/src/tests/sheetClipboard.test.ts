@@ -172,4 +172,75 @@ describe("a workbook's copy of whole columns and rows", () => {
 		expect(await copyText({ startRow: 10, startCol: 0, endRow: SHEET_MAX_ROWS - 1, endCol: 0 })).toBe("")
 		session.close()
 	})
+
+	it("clears what a pasted whole row lands on, and takes it back", async () => {
+		const { session } = await openKeys({
+			sheets: [
+				{
+					name: "S",
+					body:
+						'<sheetData><row r="1"><c r="A1"><v>1</v></c></row>' +
+						'<row r="2"><c r="A2" s="1"><v>2</v></c><c r="H2" s="1"><v>8</v></c></row>' +
+						'<row r="3"><c r="A3"><v>3</v></c><c r="H3"><v>9</v></c></row></sheetData>'
+				}
+			]
+		})
+		const formats = async (): Promise<number[]> => {
+			const block = await session.query("cells.block", {
+				sheet: 0,
+				range: { startRow: 0, startCol: 0, endRow: 2, endCol: 20 },
+				what: "formats"
+			})
+
+			return "styleIndex" in block ? [...block.styleIndex] : []
+		}
+		const text = async (): Promise<string> => {
+			const copy = await session.query("copy", { sheet: 0, range: { startRow: 0, startCol: 0, endRow: 2, endCol: 7 }, cut: false })
+
+			return "text" in copy ? copy.text : ""
+		}
+		const before = [await formats(), await text()]
+		const copy = await session.query("copy", {
+			sheet: 0,
+			range: { startRow: 0, startCol: 0, endRow: 0, endCol: SHEET_MAX_COLS - 1 },
+			cut: false
+		})
+
+		if ("refused" in copy) throw new Error(copy.refused)
+
+		const target = { startRow: 1, startCol: 0, endRow: 2, endCol: SHEET_MAX_COLS - 1 }
+		const pasted = await session.command({
+			type: "clipboard.paste",
+			sheet: 0,
+			at: { row: 1, col: 0 },
+			text: copy.text,
+			clip: copy.clip,
+			target
+		})
+
+		expect(pasted.ok && pasted.change.selection?.ranges).toEqual([target])
+		expect((await text()).split("\r\n").map(line => line.trimEnd())).toEqual(["1", "1", "1"])
+		expect(new Set(await formats()).size).toBe(1)
+		await session.undo()
+		expect([await formats(), await text()]).toEqual(before)
+
+		// A blank row on a blank one.
+		const row = { startRow: 9, startCol: 0, endRow: 9, endCol: SHEET_MAX_COLS - 1 }
+		const blank = await session.query("copy", { sheet: 0, range: row, cut: false })
+
+		if ("refused" in blank) throw new Error(blank.refused)
+
+		const again = await session.command({
+			type: "clipboard.paste",
+			sheet: 0,
+			at: { row: 19, col: 0 },
+			text: blank.text,
+			clip: blank.clip
+		})
+
+		expect(again.ok && again.change.selection?.ranges).toEqual([{ ...row, startRow: 19, endRow: 19 }])
+		await session.undo()
+		expect(await text()).toBe(before[1])
+		session.close()
+	})
 })

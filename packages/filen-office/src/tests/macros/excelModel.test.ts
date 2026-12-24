@@ -1164,7 +1164,8 @@ describe("excel model: Application.InputBox Type:=8", () => {
 				styles: new Map(),
 				shapes: [],
 				rowSizes: new Map(),
-				colSizes: new Map()
+				colSizes: new Map(),
+				filteredOut: new Set()
 			})
 		}
 
@@ -1253,5 +1254,488 @@ describe("excel model: Application.InputBox Type:=8", () => {
 
 		expect(result.outcome).toBe("done")
 		expect(out).toEqual([" 13 "])
+	})
+})
+
+describe("excel model: a Let of a member that returns a Range", () => {
+	it("writes the cells of the Range a Worksheet, Application or Range member returns", () => {
+		for (const statement of [
+			"ActiveSheet.Cells(1, 1) = 5",
+			'Worksheets("Sheet1").Range("A1") = 5',
+			'ActiveSheet.Range("A1", "A1") = 5',
+			"With ActiveSheet: .Cells(1, 1) = 5: End With",
+			"Dim ws As Worksheet: Set ws = ActiveSheet: For i = 1 To 1: ws.Cells(i, 1) = 5: Next",
+			"Application.ActiveCell = 5",
+			"Application.Selection = 5",
+			'Application.Range("A1") = 5',
+			"Application.Cells(1, 1) = 5",
+			"ActiveCell.Offset(0, 0) = 5",
+			'Range("A1:B2").Cells(1, 1) = 5',
+			'Range("A1:B2").Item(1, 1) = 5',
+			'Range("A1").Resize(1, 1) = 5',
+			'Range("A1").Areas(1) = 5',
+			'Range("A1").Areas.Item(1) = 5',
+			'Set a = Range("A1").Areas: a(1) = 5',
+			'ThisWorkbook.Names("First").RefersToRange = 5',
+			// Replies the run waits for: the used range, the region, Ctrl+arrow.
+			"ActiveSheet.UsedRange = 5",
+			'Range("A1").CurrentRegion = 5',
+			'Range("A1").End(xlUp) = 5'
+		]) {
+			const page = new FakeSheetHost()
+
+			page.names.push({ name: "First", refersTo: "=Sheet1!$A$1", visible: true })
+			lines(statement, page)
+			expect([statement, page.get(0, 0)?.number]).toEqual([statement, 5])
+		}
+
+		const page = new FakeSheetHost()
+
+		lines('Worksheets("Sheet2").Range("A1:B2") = 3: Range("B2:D3").Rows(2) = Array(1, 2, 3)', page)
+		expect([page.get(1, 1, 1)?.number, page.get(2, 1)?.number, page.get(2, 3)?.number]).toEqual([3, 1, 3])
+	})
+
+	it("writes through Me and the unqualified members of a sheet's module, before the sheets are read", () => {
+		for (const statement of ["Me.Cells(1, 1) = 5", 'Me.Range("A1") = 5', 'Range("A1") = 5', "Cells(1, 1) = 5"]) {
+			const page = new FakeSheetHost()
+
+			page.sheet(1).codeName = "Sheet2"
+
+			const { result } = excelHarness([{ name: "Sheet2", kind: "document", source: main(statement) }], page).run()
+
+			expect([statement, result.outcome, page.get(0, 0, 1)?.number, page.get(0, 0)]).toEqual([statement, "done", 5, undefined])
+		}
+	})
+
+	it("keeps Set and a Let of a method or an unknown member an error, running nothing", () => {
+		const page = new FakeSheetHost()
+
+		page.set(0, 0, 1)
+
+		for (const statement of [
+			'Set ActiveSheet.Cells(1, 1) = Range("B1")',
+			'Set Range("A1").Offset(0, 0) = Range("B1")',
+			'Range("A1").EntireRow.Delete = 1',
+			'Range("A1").Clear = 1',
+			'Range("A1").Copy = 1',
+			"ActiveSheet.Nothing_ = 1"
+		]) {
+			expect([statement, errorOf(statement, page).number]).toEqual([statement, 438])
+		}
+
+		expect(page.commands).toEqual([])
+		expect(page.queries).toEqual([])
+	})
+
+	it("counts a refused member once", () => {
+		expect(errorOf('ActiveSheet.Hyperlinks(1) = "x"').refusals).toHaveLength(1)
+	})
+})
+
+describe("excel model: Insert with a pending copy", () => {
+	const column = (page: FakeSheetHost, rows: number, sheet = 0): (number | undefined)[] =>
+		Array.from({ length: rows }, (_, row) => page.get(row, 0, sheet)?.number)
+	const numbered = (): FakeSheetHost => {
+		const page = new FakeSheetHost()
+
+		for (let row = 0; row < 5; row++) {
+			page.set(row, 0, row + 1)
+		}
+
+		return page
+	}
+
+	it("inserts the copied rows, as many as were copied, and again for another Insert", () => {
+		const page = numbered()
+
+		lines("Rows(5).Copy: Rows(3).Insert Shift:=xlDown", page)
+		expect(column(page, 6)).toEqual([1, 2, 5, 3, 4, 5])
+
+		const twice = numbered()
+
+		lines('Rows("1:2").Copy: Rows(5).Insert: Rows(1).Insert', twice)
+		expect(column(twice, 9)).toEqual([1, 2, 1, 2, 3, 4, 1, 2, 5])
+
+		const recorded = numbered()
+
+		lines("Rows(2).Select: Selection.Copy: Selection.Insert Shift:=xlDown: Application.CutCopyMode = False", recorded)
+		expect(column(recorded, 6)).toEqual([1, 2, 2, 3, 4, 5])
+	})
+
+	it("fills several rows with one copied row, on another sheet too", () => {
+		const page = numbered()
+
+		lines('Rows(5).Copy: Rows("2:4").Insert: Worksheets(2).Rows(1).Insert', page)
+		expect(column(page, 8)).toEqual([1, 5, 5, 5, 2, 3, 4, 5])
+		expect(column(page, 2, 1)).toEqual([5, undefined])
+	})
+
+	it("inserts blank rows once the copy ended: CutCopyMode = False, a write, a clear, a delete or a sort", () => {
+		for (const between of [
+			"Application.CutCopyMode = False",
+			"Application.CutCopyMode = 0",
+			'Range("D1").Value = 9',
+			'Range("D1").Formula = "=A1"',
+			'Range("D1").ClearContents',
+			"Rows(9).Delete",
+			'Range("D1:D2").Sort Key1:=Range("D1")'
+		]) {
+			const page = numbered()
+
+			lines(`Rows(5).Copy: ${between}: Rows(2).Insert`, page)
+			expect([between, column(page, 3)]).toEqual([between, [1, undefined, 2]])
+		}
+
+		// Copy with a Destination leaves no copy pending.
+		const page = numbered()
+
+		lines("Rows(5).Copy Rows(9): Rows(2).Insert", page)
+		expect(column(page, 3)).toEqual([1, undefined, 2])
+	})
+
+	it("keeps the copy pending through a paste, and the clip through an edit", () => {
+		const page = numbered()
+
+		lines('Rows(5).Copy: Range("A9").PasteSpecial: Rows(2).Insert', page)
+		expect(column(page, 3)).toEqual([1, 5, 2])
+		expect(errorOf('Range("A1").Copy: Range("D1").Value = 1: Range("E1").PasteSpecial', numbered()).number).toBe(0)
+	})
+
+	it("reads CutCopyMode as whether a copy is pending, as Insert does", () => {
+		expect(
+			lines(
+				[
+					'Rows(5).Copy: Debug.Print Application.CutCopyMode: Range("D1").Value = 1: Debug.Print Application.CutCopyMode',
+					"Rows(5).Copy: Rows(3).Insert: Debug.Print Application.CutCopyMode",
+					"Application.CutCopyMode = False: Debug.Print Application.CutCopyMode"
+				].join("\n"),
+				numbered()
+			)
+		).toEqual([" 1 ", "False", " 1 ", "False"])
+	})
+
+	it("inserts as many rows as a copy of filtered rows holds", () => {
+		const page = numbered()
+
+		page.sheet().filteredOut.add(1)
+		lines('Rows("1:3").Copy: Rows(5).Insert', page)
+		expect(column(page, 7)).toEqual([1, 2, 3, 4, 1, 3, 5])
+
+		const refused = numbered()
+
+		refused.sheet().filteredOut.add(1)
+		expect(errorOf('Rows("1:3").Copy: Rows("5:7").Insert', refused).number).toBe(438)
+		expect(errorOf("Rows(2).Copy: Rows(5).Insert", refused).number).toBe(438)
+		expect(refused.commands).toEqual([])
+	})
+
+	it("refuses an Insert of copied cells it cannot do, inserting nothing", () => {
+		for (const statement of [
+			// Not whole rows, or of the other axis.
+			'Range("A1:B2").Copy: Rows(5).Insert',
+			'Columns("A").Copy: Rows(5).Insert',
+			// Into the copied rows, a count that is no multiple of theirs, and several areas.
+			'Rows("2:4").Copy: Rows(3).Insert',
+			'Rows("1:2").Copy: Rows("5:7").Insert',
+			"Rows(1).Copy: Union(Rows(5), Rows(8)).Insert",
+			// More cells than one paste may write.
+			'Columns("A").Copy: Columns("C").Insert',
+			'Rows("1:13").Copy: Rows(20).Insert',
+			// The refusal of part of a row comes first.
+			'Range("A1:B2").Copy: Range("C1:D2").Insert'
+		]) {
+			const page = numbered()
+
+			expect([statement, errorOf(statement, page).number]).toEqual([statement, 438])
+			expect(page.commands).toEqual([])
+		}
+
+		const page = numbered()
+
+		expect(errorOf('Rows("1:2").Copy: Rows(1048576).Insert', page).number).toBe(1004)
+		expect(page.commands).toEqual([])
+	})
+})
+
+describe("excel model: selections", () => {
+	it("keeps each sheet's selection and active cell while the run moves between sheets", () => {
+		const page = new FakeSheetHost()
+
+		page.set(4, 2, 42)
+		expect(
+			lines(
+				[
+					'Range("C5").Select: Sheets(2).Select: Range("B3").Select: Sheets(1).Select',
+					"Debug.Print ActiveCell.Address; Selection.Address",
+					"ActiveCell.Copy: Sheets(2).Select: ActiveSheet.Paste",
+					"Debug.Print ActiveCell.Address",
+					"Sheets(1).Activate: ActiveCell.Offset(1, 0).Select: Debug.Print ActiveCell.Address"
+				].join("\n"),
+				page
+			)
+		).toEqual(["$C$5$C$5", "$B$3", "$C$6"])
+		expect(page.get(2, 1, 1)?.number).toBe(42)
+	})
+
+	it("takes the selection the grid shows on a sheet the run has not selected on", () => {
+		const page = new FakeSheetHost()
+
+		page.shown.set(1, { ranges: [{ startRow: 1, startCol: 1, endRow: 3, endCol: 3 }], active: { row: 2, col: 2 } })
+		expect(lines("Sheets(2).Activate: Debug.Print Selection.Address; ActiveCell.Address", page)).toEqual(["$B$2:$D$4$C$3"])
+		expect(page.selections).toEqual([{ sheet: 1, ranges: [] }])
+	})
+
+	it("starts at A1 on a sheet whose selection the page does not say", () => {
+		const page = new FakeSheetHost()
+
+		page.shown.set(1, {} as never)
+		expect(lines("Sheets(2).Activate: Debug.Print Selection.Address; ActiveCell.Address", page)).toEqual(["$A$1$A$1"])
+	})
+
+	it("asks the grid again for a sheet it no longer holds the selection of", () => {
+		const page = new FakeSheetHost(Array.from({ length: 70 }, (_, i) => `S${i}`))
+
+		expect(
+			lines(
+				'Range("C5").Select: For Each ws In Worksheets: ws.Activate: Next: Worksheets(1).Activate: Debug.Print ActiveCell.Address',
+				page
+			)
+		).toEqual(["$C$5"])
+		expect(page.selections.at(-1)).toEqual({ sheet: 0, ranges: [] })
+	})
+
+	it("starts at A1 on a sheet it adds, and keeps the other's", () => {
+		expect(
+			lines(
+				[
+					'Set ws = ActiveSheet: Range("C5").Select: Worksheets.Add: Debug.Print ActiveCell.Address',
+					"ws.Activate: Debug.Print ActiveCell.Address"
+				].join("\n")
+			)
+		).toEqual(["$A$1", "$C$5"])
+	})
+
+	it("activates a cell inside the selection without changing the selection", () => {
+		const page = new FakeSheetHost()
+
+		expect(
+			lines(
+				[
+					'Range("A1:C3").Select: Range("B2").Activate: Debug.Print Selection.Address; ActiveCell.Address',
+					"ActiveSheet.Activate: Debug.Print Selection.Address; ActiveCell.Address",
+					"Selection.Value = 1",
+					'Range("A1:B2,D4:E5").Select: Range("E5").Activate: Debug.Print Selection.Address; ActiveCell.Address',
+					'Range("G7").Activate: Debug.Print Selection.Address; ActiveCell.Address'
+				].join("\n"),
+				page
+			)
+		).toEqual(["$A$1:$C$3$B$2", "$A$1:$C$3$B$2", "$A$1:$B$2,$D$4:$E$5$E$5", "$G$7$G$7"])
+		expect(page.get(2, 2)?.number).toBe(1)
+		expect(page.selections[1]).toEqual({
+			sheet: 0,
+			ranges: [{ startRow: 0, startCol: 0, endRow: 2, endCol: 2 }],
+			active: { row: 1, col: 1 }
+		})
+		expect(errorOf('Worksheets(2).Range("A1").Activate').number).toBe(1004)
+	})
+
+	it("starts every run at the grid's selection", () => {
+		const page = new FakeSheetHost()
+		const h = excelHarness(main('Debug.Print ActiveCell.Address: Range("C5").Select'), page)
+		const init = {
+			sheet: { active: 0, selection: [{ startRow: 0, startCol: 0, endRow: 3, endCol: 3 }], activeCell: { row: 1, col: 1 } }
+		}
+
+		expect(h.run(init).lines).toEqual(["$B$2"])
+		expect(h.run(init).lines).toEqual(["$B$2"])
+	})
+})
+
+describe("excel model: ColorIndex 0", () => {
+	it("clears a fill and a font colour, other invalid indices staying 1004", () => {
+		const page = new FakeSheetHost()
+
+		lines(
+			'With Range("A1"): .Interior.Color = vbRed: .Font.Color = vbRed: .Interior.ColorIndex = 0: .Font.ColorIndex = 0: End With',
+			page
+		)
+		expect(page.commands.slice(2)).toMatchObject([{ patch: { fill: null } }, { patch: { color: null } }])
+
+		for (const index of [-1, 57]) {
+			expect(errorOf(`Range("A1").Interior.ColorIndex = ${index}`).number).toBe(1004)
+			expect(errorOf(`Range("A1").Font.ColorIndex = ${index}`).number).toBe(1004)
+		}
+	})
+})
+
+describe("excel model: names of a worksheet", () => {
+	it("finds a sheet's name with or without the sheet, and a built-in one without its prefix", () => {
+		const page = new FakeSheetHost()
+
+		page.names.push(
+			{ name: "Rate", refersTo: "=0.2", visible: true, sheet: 1 },
+			{ name: "_xlnm.Print_Area", refersTo: "=Sheet2!A1:C10", visible: true, sheet: 1 },
+			{ name: "Rate", refersTo: "=0.5", visible: true }
+		)
+
+		expect(
+			lines(
+				[
+					'Range("D5").Select',
+					'Debug.Print Worksheets(2).Names("Rate").RefersTo; Worksheets(2).Names("Sheet2!rate").Name; ThisWorkbook.Names("Rate").RefersTo',
+					'Set n = Worksheets(2).Names("Print_Area")',
+					"Debug.Print n.Name; n.RefersTo; n.RefersToRange.Address",
+					'Debug.Print Worksheets(2).Names("_xlnm.Print_Area").Name; ThisWorkbook.Names("Sheet2!_xlnm.Print_Area").Name'
+				].join("\n"),
+				page
+			)
+		).toEqual(["=0.2Sheet2!Rate=0.5", "Sheet2!Print_Area=Sheet2!A1:C10$A$1:$C$10", "Sheet2!Print_AreaSheet2!Print_Area"])
+		// Several sheets can have one: the workbook's collection needs the sheet.
+		expect(errorOf('Set n = ThisWorkbook.Names("Print_Area")', page).number).toBe(1004)
+		expect(errorOf('Set n = Worksheets(1).Names("Rate")', page).number).toBe(1004)
+	})
+})
+
+describe("excel model: Union of touching ranges", () => {
+	it("joins them into one area, whatever their order", () => {
+		expect(
+			lines(
+				[
+					'Set u = Union(Range("A1"), Range("A2")): Debug.Print u.Address; u.Areas.Count',
+					'Debug.Print Union(Range("A2"), Range("A1")).Address; Union(Range("C1:C2"), Range("B1:B2")).Address',
+					'Debug.Print Union(Range("A1"), Range("B1"), Range("A2:B2")).Address',
+					'Set u = Range("A1"): For Each c In Range("A1:B2"): Set u = Union(u, c): Next: Debug.Print u.Areas.Count',
+					// Overlapping, diagonal or of another size: as given.
+					'Debug.Print Union(Range("A1:A2"), Range("A2:A3")).Address; Union(Range("A1"), Range("B2")).Address',
+					'Debug.Print Union(Range("A1:B1"), Range("A2")).Address; Range("A1,A2").Address'
+				].join("\n")
+			)
+		).toEqual(["$A$1:$A$2 1 ", "$A$1:$A$2$B$1:$C$2", "$A$1:$B$2", " 2 ", "$A$1:$A$2,$A$2:$A$3$A$1,$B$2", "$A$1:$B$1,$A$2$A$1,$A$2"])
+	})
+
+	it("collects more rows than a Range has areas when they touch, upwards too", () => {
+		for (const [from, to, step] of [
+			[3, 5001, 1],
+			[5000, 2, -1]
+		]) {
+			const page = new FakeSheetHost()
+
+			lines(`Set d = Rows(${from! - step!}): For i = ${from} To ${to} Step ${step}: Set d = Union(d, Rows(i)): Next: d.Delete`, page)
+			expect(page.commands).toEqual([{ type: "axis.delete", sheet: 0, axis: "rows", spans: [{ at: 1, count: 5000 }] }])
+		}
+	})
+})
+
+describe("excel model: Sort and recorded constants", () => {
+	it("refuses Header:=xlGuess and sends the other headers", () => {
+		const page = new FakeSheetHost()
+
+		expect(errorOf('Range("A1:B9").Sort Key1:=Range("A1"), Header:=xlGuess', page).number).toBe(438)
+		expect(page.commands).toEqual([])
+		lines('With Range("A1:B9"): .Sort Range("A1"), Header:=xlYes: .Sort Range("A1"), Header:=xlNo: .Sort Range("A1"): End With', page)
+		expect(page.commands.map(c => c.type === "sort.apply" && c.header)).toEqual([true, false, false])
+	})
+
+	it("names a sort key by its column or row of the sheet", () => {
+		const page = new FakeSheetHost()
+
+		lines(
+			[
+				'Range("B3:D9").Sort Range("C3"), xlDescending',
+				'Range("B3:D9").Sort Key1:=Range("B5"), Orientation:=xlSortRows',
+				'Range("B3:D9").Sort Key1:=Range("B5"), Orientation:=xlLeftToRight'
+			].join("\n"),
+			page
+		)
+		expect(page.commands).toMatchObject([
+			{ orientation: "rows", keys: [{ index: 2, descending: true }] },
+			{ orientation: "cols", keys: [{ index: 4, descending: false }] },
+			{ orientation: "cols", keys: [{ index: 4, descending: false }] }
+		])
+		expect(errorOf('Range("B3:D9").Sort Range("A3")').number).toBe(1004)
+	})
+
+	it("knows the constants a recorded Insert, PasteSpecial and Sort name, under Option Explicit", () => {
+		const page = new FakeSheetHost()
+
+		page.set(0, 0, 1)
+
+		const run = (body: string): string[] => {
+			const { result, lines: out } = excelHarness(`Option Explicit\n${main(body)}`, page).run()
+
+			expect(result.outcome).toBe("done")
+
+			return out
+		}
+
+		run(
+			[
+				"Rows(5).Insert Shift:=xlDown, CopyOrigin:=xlFormatFromLeftOrAbove",
+				'Range("A1").Copy',
+				'Range("B1").PasteSpecial Paste:=xlPasteValues, Operation:=xlPasteSpecialOperationNone, SkipBlanks:=False, Transpose:=False',
+				'Range("A1:B9").Sort Key1:=Range("A1"), Header:=xlNo, Orientation:=xlSortColumns, SortMethod:=xlPinYin, DataOption1:=xlSortTextAsNumbers'
+			].join("\n")
+		)
+		expect(page.commands.map(c => c.type)).toEqual(["axis.insert", "clipboard.paste", "sort.apply"])
+		expect(
+			run(
+				[
+					"Debug.Print xlFormatFromRightOrBelow; xlPasteSpecialOperationAdd; xlPasteSpecialOperationSubtract",
+					"Debug.Print xlPasteSpecialOperationMultiply; xlPasteSpecialOperationDivide; xlSortRows; xlStroke",
+					"Debug.Print xlSortValues; xlSortLabels"
+				].join("\n")
+			)
+		).toEqual([" 1  2  3 ", " 4  5  2  2 ", " 1  2 "])
+
+		for (const kind of [
+			"xlPasteAllExceptBorders",
+			"xlPasteAllMergingConditionalFormats",
+			"xlPasteAllUsingSourceTheme",
+			"xlPasteColumnWidths",
+			"xlPasteComments",
+			"xlPasteFormulasAndNumberFormats",
+			"xlPasteValidation",
+			"xlPasteValuesAndNumberFormats"
+		]) {
+			expect(run(`On Error Resume Next\nRange("A1").Copy: Range("B1").PasteSpecial ${kind}\nDebug.Print Err.Number`)).toEqual([
+				" 438 "
+			])
+		}
+	})
+})
+
+describe("excel model: column widths of a workbook whose digit is not 7 px", () => {
+	const init = (digitPx?: number): object => ({
+		sheet: {
+			active: 0,
+			selection: [{ startRow: 0, startCol: 0, endRow: 0, endCol: 0 }],
+			activeCell: { row: 0, col: 0 },
+			...(digitPx === undefined ? {} : { digitPx })
+		}
+	})
+	const sizes = (page: FakeSheetHost): number[] => page.commands.flatMap(c => (c.type === "axis.resize" ? [...c.sizes] : []))
+
+	it("writes and reads ColumnWidth in the workbook's digit, 7 px when the page does not say", () => {
+		const page = new FakeSheetHost()
+
+		page.sheet().colSizes.set(1, 72)
+		expect(lines("Columns(1).ColumnWidth = 20: Debug.Print Columns(2).ColumnWidth; Columns(1).ColumnWidth", page, init(8))).toEqual([
+			" 8.38  20 "
+		])
+		expect(sizes(page)).toEqual([165])
+
+		const seven = new FakeSheetHost()
+
+		expect(lines("Columns(1).ColumnWidth = 20: Debug.Print Columns(2).ColumnWidth", seven, init())).toEqual([" 8.43 "])
+		expect(sizes(seven)).toEqual([145])
+	})
+
+	it("sends no width past the widest column", () => {
+		for (const digit of [7, 8, 9]) {
+			const page = new FakeSheetHost()
+
+			lines("Columns(1).ColumnWidth = 255", page, init(digit))
+			expect(sizes(page)).toEqual([MAX_COL_WIDTH])
+		}
 	})
 })

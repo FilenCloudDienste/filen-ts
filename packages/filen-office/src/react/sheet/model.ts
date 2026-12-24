@@ -1582,13 +1582,14 @@ export class SheetGridModel {
 		} while (last !== this.sent)
 	}
 
-	// Runs a command and applies its change. `report`: a refusal goes to onRefusal.
-	command(command: SheetCommand, report = true): Promise<SheetCommandResult> {
-		return this.track(this.runCommand(command, report))
+	// Runs a command and applies its change. `report`: a refusal goes to onRefusal. `follow`: what it selects (a paste its
+	// cells) is selected and shown; without it the selections and the sheet shown stay the user's.
+	command(command: SheetCommand, report = true, follow = true): Promise<SheetCommandResult> {
+		return this.track(this.runCommand(command, report, follow))
 	}
 
-	private async runCommand(command: SheetCommand, report: boolean): Promise<SheetCommandResult> {
-		const moves = this.moves
+	private async runCommand(command: SheetCommand, report: boolean, follow: boolean): Promise<SheetCommandResult> {
+		const moves = follow ? this.moves : -1
 		const { group, sheet } = this.snapshot
 		// A cell edit of the sheet shown goes to every sheet grouped with it, as one step.
 		const sent: SheetCommand =

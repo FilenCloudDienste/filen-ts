@@ -228,6 +228,21 @@ describe("macro sandbox driver: each host", () => {
 		expect(basic.finish(writerFixture()).result.outcome).toBe("done")
 	})
 
+	it("hands the workbook's digit width to the model, and refuses one no font has", () => {
+		const h = new Harness()
+		const index = procedureOf(h.load("excel", main("Debug.Print Columns(1).ColumnWidth")), "Main")
+		const init = (digitPx: unknown): MacroRunInit =>
+			({ host: "sheet", sheet: { ...SHEET_INIT.sheet!, digitPx } }) as unknown as MacroRunInit
+
+		h.start(index, init(8))
+		expect(h.lines(h.finish(new FakeSheetHost()).result)).toEqual([" 7.38 "])
+
+		for (const digitPx of [0, 7.5, -1, "8", Number.NaN, 100_000]) {
+			h.start(index, init(digitPx))
+			expect(h.finish(undefined).result.termination).toBe("protocol")
+		}
+	})
+
 	it("refuses a Word selection outside its story", () => {
 		const h = new Harness()
 		const index = procedureOf(h.load("word", main("")), "Main")
@@ -557,6 +572,29 @@ describe("macro sandbox driver: limits", () => {
 		expect(page.statuses.at(-1)).toBe("Done")
 		expect(page.statuses.slice(0, -1).every(text => text.startsWith("Row "))).toBe(true)
 		expect(calls).toBeLessThan(page.statuses.length + 5)
+	})
+
+	it.each([
+		{ name: "reads and writes cells", body: "Cells(i, 2).Value = Cells(i, 1).Value * 2" },
+		{ name: "writes formulas", body: 'Cells(i, 2).Formula = "=A" & i' }
+	])("sends the latest StatusBar text a few times a second in a loop that $name", ({ body }) => {
+		const h = new Harness()
+		const page = new FakeSheetHost()
+		const procedures = h.load(
+			"excel",
+			main(`For i = 1 To 500: ${body}: Application.StatusBar = "Row " & i: Next\nApplication.StatusBar = "Done"`)
+		)
+
+		h.tick = MACRO_RUN_LIMITS.heartbeatIntervalMs / 40
+		h.start(procedureOf(procedures, "Main"), SHEET_INIT)
+
+		const { result, calls } = h.finish(page)
+
+		expect(result.outcome).toBe("done")
+		expect(page.statuses.length).toBeGreaterThan(5)
+		expect(page.statuses.length).toBeLessThan(calls / 5)
+		expect(page.statuses.at(-1)).toBe("Done")
+		expect(page.statuses.slice(0, -1).every(text => text.startsWith("Row "))).toBe(true)
 	})
 
 	it("stops a run whose status line the page answers with the run's end", () => {

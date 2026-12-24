@@ -129,8 +129,8 @@ export function rowHeightPixels(points: number): number {
 }
 
 // A ColumnWidth in characters of the default font's widest digit (padding not counted) as pixels: the width the file
-// stores, Truncate((chars × digit + 5) / digit × 256) / 256, then its pixels (ECMA-376 Part 1 §18.3.1.13). The session's default font
-// is Calibri 11's 7 px digit; the sandbox has no font metrics of its own.
+// stores, Truncate((chars × digit + 5) / digit × 256) / 256, then its pixels (ECMA-376 Part 1 §18.3.1.13). `digit` is the
+// session's, which the page sends in the run's init: the sandbox has no font metrics of its own.
 export function columnWidthPixels(chars: number, digit = DEFAULT_DIGIT_PX): number {
 	const stored = Math.trunc(((chars * digit + COLUMN_PADDING_PX) / digit) * 256) / 256
 
@@ -186,6 +186,21 @@ export function refuseMember(ctx: MacroNativeContext, owner: string, name: strin
 	}
 }
 
+// A Let of a member that returned result: value goes to the default member of that object, as in Excel and Word
+// (`ws.Cells(1, 1) = 5` writes the cell's Value). A getter that waits for the page goes on once its reply is there.
+function letDefault(result: MacroNativeResult, value: MacroValue): MacroNativeResult {
+	switch (result.type) {
+		case "object":
+			return { type: "invoke", target: result, name: "", args: [], names: undefined, assign: { value, set: false } }
+		case "suspend":
+			return { type: "suspend", request: result.request, decode: reply => letDefault(result.decode(reply), value) }
+		case "nothing":
+			return raise(91)
+		default:
+			return raise(438)
+	}
+}
+
 // The base of every host proxy: refusals first, then the class's own member switch.
 export abstract class MacroHostObject implements MacroNativeObject {
 	readonly type = "object"
@@ -220,7 +235,13 @@ export abstract class MacroHostObject implements MacroNativeObject {
 			return raise(438)
 		}
 
-		return this.put(ctx, name, args, names, value)
+		return this.returnsRange(name) ? letDefault(this.get(ctx, name, args, names), value) : this.put(ctx, name, args, names, value)
+	}
+
+	// Whether name is a property returning a Range, whose default member a Let of name sets. Named one by one: get()
+	// also runs the class's methods.
+	protected returnsRange(_name: string): boolean {
+		return false
 	}
 
 	protected abstract get(ctx: MacroNativeContext, name: string, args: readonly MacroValue[], names: MacroArgNames): MacroNativeResult

@@ -122,6 +122,7 @@ export function useSheetMacros(options: SheetMacrosOptions): SheetMacros {
 					model,
 					fileName: () => latest.current.fileName,
 					workbookCodeName: handle.info.codeName,
+					digitPx: handle.digitPx,
 					pauseAutosave: () => {
 						run.pause()
 					},

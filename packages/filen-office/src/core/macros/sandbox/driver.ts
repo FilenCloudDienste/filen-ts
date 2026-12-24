@@ -25,6 +25,7 @@ import type { MacroModuleInput } from "../lang/resolve"
 import type { MacroObjectValue } from "../lang/variant"
 import { type MacroNative, type MacroRunResult, type MacroStep, MacroVm, type MacroVmLimits } from "../lang/vm"
 import { MACRO_PROJECT_LIMITS, MACRO_RUN_LIMITS } from "../limits"
+import { MAX_DIGIT_PX } from "../../sheet/sizes/sizes"
 import { HOST_REFUSAL_ERROR } from "../model/common"
 import { createMacroExcelModel } from "../model/excel"
 import { createMacroPowerPointModel } from "../model/powerpoint"
@@ -230,12 +231,14 @@ function readSheet(value: unknown): MacroRunInitSheet | undefined | null {
 	const active = field(value, "active")
 	const selection = field(value, "selection")
 	const activeCell = readCell(field(value, "activeCell"))
+	const digitPx = field(value, "digitPx")
 
 	if (
 		!isCount(active, Number.MAX_SAFE_INTEGER) ||
 		!Array.isArray(selection) ||
 		selection.length > MACRO_RUN_INIT_LIMITS.selectionRanges ||
-		activeCell === undefined
+		activeCell === undefined ||
+		(digitPx !== undefined && !(isCount(digitPx, MAX_DIGIT_PX) && digitPx > 0))
 	) {
 		return null
 	}
@@ -252,7 +255,7 @@ function readSheet(value: unknown): MacroRunInitSheet | undefined | null {
 		ranges.push(range)
 	}
 
-	return { active, selection: ranges, activeCell }
+	return { active, selection: ranges, activeCell, ...(digitPx === undefined ? {} : { digitPx }) }
 }
 
 type MacroRunInitDocx = NonNullable<MacroRunInit["docx"]>
@@ -729,7 +732,7 @@ export class MacroSandboxDriver {
 			}
 			case "host":
 				run.phase = "waiting"
-				this.env.post(run.project.client.send(step.request))
+				this.env.post(run.project.client.send(step.request, this.env.now()))
 
 				return
 			case "done":

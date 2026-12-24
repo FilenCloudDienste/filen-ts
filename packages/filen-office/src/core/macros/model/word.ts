@@ -1546,8 +1546,19 @@ abstract class WordObject extends MacroHostObject {
 
 const RANGE_PARAMS: readonly string[] = ["start", "end"]
 
+// The properties a Let of which replaces the text of the Range they return (`Paragraphs(1).Range = "x"`). A Range's own
+// Start and End are numbers.
+const DOCUMENT_RANGES: ReadonlySet<string> = new Set(["content", "range", "words", "characters"])
+const RANGE_RANGES: ReadonlySet<string> = new Set(["duplicate", "words", "characters"])
+// Of the collections Words and Characters.
+const TEXT_UNIT_RANGES: ReadonlySet<string> = new Set(["", "item", "first", "last"])
+
 class Application extends WordObject {
 	readonly className = "Application"
+
+	protected override returnsRange(name: string): boolean {
+		return name === "selection"
+	}
 
 	protected get(ctx: MacroNativeContext, name: string, args: readonly MacroValue[], names: MacroArgNames): MacroNativeResult {
 		const host = this.host
@@ -1687,6 +1698,10 @@ class Documents extends WordObject {
 class Document extends WordObject {
 	readonly className = "Document"
 
+	protected override returnsRange(name: string): boolean {
+		return DOCUMENT_RANGES.has(name)
+	}
+
 	protected get(ctx: MacroNativeContext, name: string, args: readonly MacroValue[], names: MacroArgNames): MacroNativeResult {
 		const host = this.host
 
@@ -1778,6 +1793,10 @@ class WordRange extends WordObject {
 		this.start = start
 		this.end = end
 		this.synced = this.host.edits
+	}
+
+	protected override returnsRange(name: string): boolean {
+		return RANGE_RANGES.has(name)
 	}
 
 	copy(ctx: MacroNativeContext): WordRange {
@@ -2046,6 +2065,10 @@ class Selection extends WordRange {
 
 	constructor(host: WordHost) {
 		super(host, 0, 0, 0, 0)
+	}
+
+	protected override returnsRange(name: string): boolean {
+		return name === "range" || super.returnsRange(name)
 	}
 
 	restart(epoch: number, start: number, end: number): void {
@@ -2542,6 +2565,10 @@ class Paragraph extends WordObject {
 		fn(this.extent)
 	}
 
+	protected override returnsRange(name: string): boolean {
+		return name === "range"
+	}
+
 	protected get(ctx: MacroNativeContext, name: string, args: readonly MacroValue[], names: MacroArgNames): MacroNativeResult {
 		const host = this.host
 		const extent = this.extent
@@ -2630,6 +2657,10 @@ class Words extends WordObject {
 		fn(this.range)
 	}
 
+	protected override returnsRange(name: string): boolean {
+		return TEXT_UNIT_RANGES.has(name)
+	}
+
 	// fn once the words are those of the range now.
 	private current(ctx: MacroNativeContext, fn: (bounds: Uint32Array) => MacroNativeResult): MacroNativeResult {
 		const host = this.host
@@ -2714,6 +2745,10 @@ class Characters extends WordObject {
 
 	visit(fn: (value: MacroValue) => void): void {
 		fn(this.range)
+	}
+
+	protected override returnsRange(name: string): boolean {
+		return TEXT_UNIT_RANGES.has(name)
 	}
 
 	// The range's characters now: their count, and the range of character k.

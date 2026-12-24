@@ -36,7 +36,10 @@ describe("the workbook's digit width", () => {
 		const calls: string[] = []
 		const result = opened(7, calls)
 
-		expect(await withWorkbookDigit(result, new SheetEventRelay())).toBe(result)
+		const measured = await withWorkbookDigit(result, new SheetEventRelay())
+
+		expect(measured).toBe(result)
+		expect(measured.digitPx).toBeUndefined()
 		expect(calls).toEqual(["digitWidth {}"])
 	})
 
@@ -58,6 +61,7 @@ describe("the workbook's digit width", () => {
 
 		expect(calls).toEqual(["digitWidth {}", "layout 2", "layout 1"])
 		expect(measured.info.activeLayout.cols.defaultSize).toBe(56)
+		expect(measured.digitPx).toBe(6)
 		expect(seen[0]?.type === "sheetReady" ? seen[0].layout.cols.defaultSize : 0).toBe(56)
 	})
 

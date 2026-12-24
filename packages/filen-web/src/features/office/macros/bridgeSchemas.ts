@@ -126,7 +126,8 @@ const SheetCommand = type({
 		orientation: "'rows' | 'cols'",
 		header: "boolean",
 		caseSensitive: "boolean",
-		keys: type({ "+": "reject", index: int(0, SHEET_MAX_COLS - 1), descending: "boolean" })
+		// A column of the sheet, or a row when columns are sorted.
+		keys: type({ "+": "reject", index: int(0, SHEET_MAX_ROWS - 1), descending: "boolean" })
 			.array()
 			.atLeastLength(1)
 			.atMostLength(C.sortKeys)
@@ -248,7 +249,8 @@ export const MacroCallSchema = type({ "+": "reject", op: "'sheet.list'" })
 	.or({ "+": "reject", op: "'sheet.write'", sheet: SHEET, cells: TypedCells })
 	.or({ "+": "reject", op: "'sheet.command'", command: SheetCommand })
 	.or({ "+": "reject", op: "'sheet.query'", query: SheetQuery })
-	.or({ "+": "reject", op: "'ui.select'", sheet: SHEET, ranges: Ranges })
+	// No ranges: the sheet as the grid shows it.
+	.or({ "+": "reject", op: "'ui.select'", sheet: SHEET, ranges: Range.array().atMostLength(C.ranges), "active?": Cell })
 	.or({ "+": "reject", op: "'docx.read'", story: "'main'", from: POSITION, to: POSITION })
 	.or({
 		"+": "reject",
