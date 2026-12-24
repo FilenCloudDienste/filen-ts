@@ -1,4 +1,4 @@
-import { vi, describe, it, expect, beforeEach, afterEach } from "vitest"
+import { vi, describe, it, expect, beforeEach } from "vitest"
 import type { TFunction } from "i18next"
 vi.mock("@/lib/logger", async () => await import("@/tests/mocks/logger"))
 
@@ -6,11 +6,13 @@ vi.mock("expo-localization", () => ({
 	getLocales: () => [{ languageTag: "en-US" }]
 }))
 
-async function loadTime(languageTag: string): Promise<typeof import("@/lib/time")> {
+// Without `getCalendars` the device clock cannot be read, so the locale's own convention applies.
+async function loadTime(languageTag: string, getCalendars?: () => unknown): Promise<typeof import("@/lib/time")> {
 	vi.resetModules()
 
 	vi.doMock("expo-localization", () => ({
-		getLocales: () => [{ languageTag }]
+		getLocales: () => [{ languageTag }],
+		...(getCalendars ? { getCalendars } : {})
 	}))
 
 	return await import("@/lib/time")
@@ -106,14 +108,62 @@ describe("time", () => {
 	it.each([
 		["de-DE", "15.01.2025, 14:30:45", "15.01.2025"],
 		["nb", "15.01.2025, 14:30:45", "15.01.2025"],
-		["en-GB", "15/01/2025, 02:30:45 PM", "15/01/2025"],
+		["fi-FI", "15.01.2025, 14:30:45", "15.01.2025"],
+		["en-GB", "15/01/2025, 14:30:45", "15/01/2025"],
+		["en-IE", "15/01/2025, 14:30:45", "15/01/2025"],
+		["en-ZA", "15/01/2025, 14:30:45", "15/01/2025"],
 		["en-AU", "15/01/2025, 02:30:45 PM", "15/01/2025"],
-		["en-CA", "01/15/2025, 02:30:45 PM", "01/15/2025"]
+		["en-CA", "01/15/2025, 02:30:45 PM", "01/15/2025"],
+		["fil-PH", "01/15/2025, 02:30:45 PM", "01/15/2025"],
+		["tl-PH", "01/15/2025, 02:30:45 PM", "01/15/2025"],
+		// Three-letter codes that merely start with another language's code.
+		["kok-IN", "15/01/2025, 14:30:45", "15/01/2025"],
+		["mni-IN", "15/01/2025, 14:30:45", "15/01/2025"]
 	])("%s formats as %s", async (tag, expectedDateTime, expectedDate) => {
 		const { simpleDate, simpleDateNoTime } = await loadTime(tag)
 
 		expect(simpleDate(sample)).toBe(expectedDateTime)
 		expect(simpleDateNoTime(sample)).toBe(expectedDate)
+	})
+
+	describe("device clock setting", () => {
+		it.each([
+			["en-US", true, "01/15/2025, 14:30:45"],
+			["en-GB", false, "15/01/2025, 02:30:45 PM"],
+			["en-GB", true, "15/01/2025, 14:30:45"],
+			["ko-KR", false, "2025-01-15, 02:30:45 PM"]
+		])("%s with uses24hourClock=%s formats as %s", async (tag, uses24hourClock, expected) => {
+			const { simpleDate } = await loadTime(tag, () => [{ uses24hourClock }])
+
+			expect(simpleDate(sample)).toBe(expected)
+		})
+
+		it.each([
+			["null", () => [{ uses24hourClock: null }]],
+			["no calendar", () => []],
+			[
+				"an error",
+				() => {
+					throw new Error("calendars unavailable")
+				}
+			]
+		])("falls back to the locale's convention on %s", async (_label, getCalendars) => {
+			expect((await loadTime("en-US", getCalendars)).simpleDate(sample)).toBe("01/15/2025, 02:30:45 PM")
+			expect((await loadTime("de-DE", getCalendars)).simpleDate(sample)).toBe("15.01.2025, 14:30:45")
+		})
+
+		it("is read once, not per format call, and again after a language switch", async () => {
+			const getCalendars = vi.fn(() => [{ uses24hourClock: true }])
+			const { simpleDate, setIntlLanguage } = await loadTime("en-US", getCalendars)
+
+			simpleDate(sample)
+			simpleDate(fixedDate)
+			expect(getCalendars).toHaveBeenCalledTimes(1)
+
+			setIntlLanguage("en-CA")
+			simpleDate(sample)
+			expect(getCalendars).toHaveBeenCalledTimes(2)
+		})
 	})
 
 	it("24-hour format: hour 0 → 00:XX:XX (de-DE)", async () => {
@@ -177,6 +227,13 @@ describe("time", () => {
 			const expected = new Date(9999999999 * 1000)
 
 			expect(result).toContain(String(expected.getFullYear()))
+		})
+
+		it.each([
+			["1965", new Date(1965, 5, 1, 12, 0, 0), "06/01/1965, 12:00:00 PM"],
+			["December 1969", new Date(1969, 11, 20, 12, 0, 0), "12/20/1969, 12:00:00 PM"]
+		])("a negative timestamp is milliseconds (%s)", (_label, date, expected) => {
+			expect(simpleDate(date.getTime())).toBe(expected)
 		})
 
 		it("fractional seconds timestamp floors to a valid date (sub-second shift)", () => {
@@ -287,47 +344,44 @@ describe("time", () => {
 		let simpleDate: typeof import("@/lib/time").simpleDate
 
 		beforeEach(async () => {
-			vi.useFakeTimers()
-			vi.setSystemTime(NOW)
-
 			const mod = await loadTime("en-US")
 
 			formatRelativeTime = mod.formatRelativeTime
 			simpleDate = mod.simpleDate
 		})
 
-		afterEach(() => {
-			vi.useRealTimers()
-		})
-
 		it("uses mobile's snake_case keys", () => {
-			expect(formatRelativeTime(NOW, t)).toBe("relative_just_now")
-			expect(formatRelativeTime(NOW - MINUTE, t)).toBe("relative_minutes_ago:1")
-			expect(formatRelativeTime(NOW - HOUR, t)).toBe("relative_hours_ago:1")
-			expect(formatRelativeTime(NOW - DAY, t)).toBe("relative_days_ago:1")
+			expect(formatRelativeTime(NOW, t, NOW)).toBe("relative_just_now")
+			expect(formatRelativeTime(NOW - MINUTE, t, NOW)).toBe("relative_minutes_ago:1")
+			expect(formatRelativeTime(NOW - HOUR, t, NOW)).toBe("relative_hours_ago:1")
+			expect(formatRelativeTime(NOW - DAY, t, NOW)).toBe("relative_days_ago:1")
 		})
 
 		it("falls back to simpleDate past the cutoff by default", () => {
 			const old = NOW - 7 * DAY
 
-			expect(formatRelativeTime(old, t)).toBe(simpleDate(old))
+			expect(formatRelativeTime(old, t, NOW)).toBe(simpleDate(old))
 		})
 
 		it("uses a custom absolute formatter when provided", () => {
 			const old = NOW - 7 * DAY
 			const absolute = vi.fn(() => "custom")
 
-			expect(formatRelativeTime(old, t, { absolute })).toBe("custom")
+			expect(formatRelativeTime(old, t, NOW, { absolute })).toBe("custom")
 			expect(absolute).toHaveBeenCalledWith(old)
 		})
 
+		it("measures against the given time, not the clock", () => {
+			expect(formatRelativeTime(NOW, t, NOW + 5 * MINUTE)).toBe("relative_minutes_ago:5")
+		})
+
 		it("normalizes a seconds-range numeric timestamp the same as milliseconds", () => {
-			expect(formatRelativeTime(NOW / 1000, t)).toBe("relative_just_now")
+			expect(formatRelativeTime(NOW / 1000, t, NOW)).toBe("relative_just_now")
 		})
 
 		it("accepts a Date object, normalized through toDate() like simpleDate", () => {
-			expect(formatRelativeTime(new Date(NOW), t)).toBe("relative_just_now")
-			expect(formatRelativeTime(new Date(NOW - HOUR), t)).toBe("relative_hours_ago:1")
+			expect(formatRelativeTime(new Date(NOW), t, NOW)).toBe("relative_just_now")
+			expect(formatRelativeTime(new Date(NOW - HOUR), t, NOW)).toBe("relative_hours_ago:1")
 		})
 	})
 })

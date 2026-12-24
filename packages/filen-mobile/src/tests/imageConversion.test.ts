@@ -22,7 +22,8 @@ vi.mock("@/lib/secureStore", () => ({
 	}
 }))
 
-vi.mock("@/lib/paths", () => ({
+vi.mock("@/lib/paths", async () => ({
+	...(await import("@/tests/mocks/paths")),
 	normalizeFilePathForExpo: (path: string) => path
 }))
 
@@ -50,6 +51,18 @@ describe("isHeicFile", () => {
 	it("detects the multi-image .heics / .heifs variants", () => {
 		expect(isHeicFile("burst.heics")).toBe(true)
 		expect(isHeicFile("burst.heifs")).toBe(true)
+	})
+
+	it("detects the .hif Sony, Canon and Fujifilm cameras write", () => {
+		expect(isHeicFile("DSC0001.HIF")).toBe(true)
+		expect(isHeicFile("file:///cache/DSC0001.hif")).toBe(true)
+	})
+
+	it("reads '#' and '?' of a plain path as file name characters", () => {
+		expect(isHeicFile("/trip #1/img_0001.heic")).toBe(true)
+		expect(isHeicFile("Photo #3.heic")).toBe(true)
+		expect(isHeicFile("/trip #1/img_0001.jpg")).toBe(false)
+		expect(isHeicFile("/a.heic?/img_0001.jpg")).toBe(false)
 	})
 
 	it("detects HEIC by full file URI too", () => {

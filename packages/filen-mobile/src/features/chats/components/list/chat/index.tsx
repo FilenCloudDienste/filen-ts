@@ -18,7 +18,8 @@ import Ionicons from "@expo/vector-icons/Ionicons"
 import { useResolveClassNames } from "@/hooks/useResolveClassNames"
 import { Checkbox } from "@/components/ui/checkbox"
 import { useTranslation } from "react-i18next"
-import { formatRelativeTime, simpleDateNoTime } from "@/lib/time"
+import { simpleDateNoTime } from "@/lib/time"
+import RelativeTime from "@/components/ui/relativeTime"
 import useBlockedUsers from "@/features/contacts/hooks/useBlockedUsers"
 import { typingLabel, typingNames } from "@/features/chats/utils"
 
@@ -110,9 +111,10 @@ const Chat = ({ info }: { info: ListRenderItemInfo<TChat> }) => {
 										numberOfLines={1}
 										className={cn("text-xs shrink-0", unreadCount > 0 ? "text-foreground" : "text-muted-foreground")}
 									>
-										{formatRelativeTime(Number(info.item.lastMessage.sentTimestamp), t, {
-											absolute: simpleDateNoTime
-										})}
+										<RelativeTime
+											timestamp={Number(info.item.lastMessage.sentTimestamp)}
+											absolute={simpleDateNoTime}
+										/>
 									</Text>
 								)}
 							</View>

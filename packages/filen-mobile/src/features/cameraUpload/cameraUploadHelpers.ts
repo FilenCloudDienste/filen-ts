@@ -1,4 +1,3 @@
-import * as FileSystem from "expo-file-system"
 import { xxHash32 } from "js-xxhash"
 import { type Dir } from "@filen/sdk-rs"
 import { type CameraUploadHashEntry } from "@/features/cameraUpload/cameraUploadState"
@@ -101,7 +100,7 @@ function applyCollisionSuffix({ path, name, suffix, compress }: { path: string; 
 	// from the uploaded `<full-stem>_<suffix>.<uploadExt>` name via dedupTreeKey). Otherwise split
 	// the real trailing extension so the suffix lands before it ("img_0001_<T>.jpg").
 	const ext = compress ? "" : extnameOf(name)
-	const basename = compress ? name : FileSystem.Paths.basename(name, ext)
+	const basename = compress ? name : stripFilenameExtension(name)
 	const slashIndex = path.lastIndexOf("/")
 	const parentDir = slashIndex > 0 ? path.slice(0, slashIndex) : slashIndex === 0 ? "/" : ""
 
@@ -222,7 +221,7 @@ export function albumFolderTitle(title: string): string | null {
 // (source ext) and the remote key (source ext when compression lost, `.jpg` when it won) collapse to
 // the identical stem.
 //
-// convertHeic: the HEIC→JPG option rewrites ONLY `.heic`/`.heif`/`.heics`/`.heifs` → `.jpg`,
+// convertHeic: the HEIC→JPG option rewrites ONLY HEIC files (isHeicFile) → `.jpg`,
 // deterministically (non-HEIC inputs upload unchanged). So the key NORMALIZES to the post-conversion
 // name — a HEIC path maps to its `.jpg` form, everything else is kept verbatim. This is symmetric
 // WITHOUT a side flag: listLocal maps a source `.heic` → `.jpg`; listRemote sees the already-converted

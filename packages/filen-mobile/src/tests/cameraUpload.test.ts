@@ -7147,6 +7147,171 @@ describe("collision-slot ownership", () => {
 
 		expect(uploads().map(upload => upload.name)).toEqual(["image.jpg"])
 	})
+
+	function useConvertHeic(mirror = false) {
+		vi.mocked(secureStore.get).mockImplementation(async (key: string) =>
+			key === CONVERT_HEIC_TO_JPG_ENABLED_SECURE_STORE_KEY || (mirror && key === CAMERA_UPLOAD_REUPLOAD_DELETED_SECURE_STORE_KEY)
+				? (true as any)
+				: (ENABLED_CONFIG as any)
+		)
+	}
+
+	it("uploads a .heic and a .jpg of one stem under two names from an album titled with '#'", async () => {
+		useConvertHeic()
+		addAlbum("album-1", "Trip #1", [
+			{ id: "h", filename: "IMG_0001.HEIC", created: 10000 },
+			{ id: "j", filename: "IMG_0001.JPG", created: 20000 }
+		])
+
+		await cameraUpload.sync()
+
+		expect(
+			uploads()
+				.map(upload => upload.name)
+				.sort()
+		).toEqual(["IMG_0001.jpg", "IMG_0001_20.JPG"])
+	})
+
+	it("finds a converted .heic backed up from an album titled with '#' (mirror on)", async () => {
+		useConvertHeic(true)
+		addAlbum("album-1", "Trip #1", [{ id: "h", filename: "IMG_0001.HEIC", created: 10000 }])
+		setupRemote([{ path: "/Trip #1/IMG_0001.jpg", uuid: "remote-h", created: 10000, modified: 10000 }])
+
+		cameraUploadState.hashes.set("h", {
+			md5: "mock-md5",
+			verifiedModificationTime: 10000,
+			paths: ["/trip #1/img_0001.heic"]
+		})
+
+		await cameraUpload.sync()
+
+		expect(uploads()).toEqual([])
+		expect(cameraUploadState.hashes.has("h")).toBe(true)
+	})
+
+	// Both were uploaded as IMG_0001.jpg, the later one over the first, and each entry records its own name.
+	// The remote file's modified time is the asset's own, or the EXIF one where the photo has it.
+	for (const [times, { gap, libraryLag, viewed }] of Object.entries({
+		"times as uploaded": { gap: 10_000, libraryLag: 0, viewed: 0 },
+		"EXIF modified time": { gap: 10 * 24 * 60 * 60 * 1000, libraryLag: 3000, viewed: 0 },
+		"both viewed since": { gap: 10_000, libraryLag: 0, viewed: 60_000 }
+	})) {
+		for (const [older, newer] of [
+			["h", "j"],
+			["j", "h"]
+		] as const) {
+			for (const kept of ["h", "j"] as const) {
+				it(`uploads the overwritten one of a .heic/.jpg pair again (${times}, older: ${older}, kept: ${kept})`, async () => {
+					const created = { [older]: 10000, [newer]: 10000 + gap } as Record<"h" | "j", number>
+					const lost = kept === "h" ? "j" : "h"
+					const remoteKept = {
+						path: "/Trip #1/IMG_0001.jpg",
+						uuid: "remote",
+						created: created[kept],
+						modified: created[kept]
+					}
+
+					useConvertHeic()
+					addAlbum("album-1", "Trip #1", [
+						{ id: "h", filename: "IMG_0001.HEIC", created: created.h, modified: created.h + libraryLag + viewed },
+						{ id: "j", filename: "IMG_0001.JPG", created: created.j, modified: created.j + libraryLag + viewed }
+					])
+					setupRemote([remoteKept])
+
+					cameraUploadState.hashes.set("h", {
+						md5: "mock-md5",
+						verifiedModificationTime: created.h + libraryLag,
+						paths: ["/trip #1/img_0001.heic"]
+					})
+					cameraUploadState.hashes.set("j", {
+						md5: "mock-md5",
+						verifiedModificationTime: created.j + libraryLag,
+						paths: ["/trip #1/img_0001.jpg"]
+					})
+
+					await cameraUpload.sync()
+
+					expect(uploads()).toEqual([
+						{ name: expect.stringContaining(`IMG_0001_${created[lost] / 1000}.`), created: created[lost] }
+					])
+
+					setupRemote([
+						remoteKept,
+						{ path: `/Trip #1/${uploads()[0]?.name}`, uuid: "remote-2", created: created[lost], modified: created[lost] }
+					])
+					resetSyncInterval()
+					await cameraUpload.sync()
+
+					expect(uploads()).toHaveLength(1)
+				})
+			}
+		}
+	}
+
+	for (const background of [false, true]) {
+		const pass = background ? "background" : "foreground"
+
+		// Backed up unconverted: the destination and the entry hold the original name.
+		it(`a .hif viewed since its unconverted backup is not uploaded again (${pass})`, async () => {
+			useConvertHeic()
+			addAlbum("album-1", "Camera Roll", [{ id: "h", filename: "DSC0001.HIF", created: 10000, modified: 30000 }])
+			setupRemote([{ path: "/Camera Roll/DSC0001.HIF", uuid: "remote-h", created: 10000, modified: 10000 }])
+
+			cameraUploadState.hashes.set("h", {
+				md5: "mock-md5",
+				verifiedModificationTime: 10000,
+				paths: ["/camera roll/dsc0001.hif"]
+			})
+
+			await cameraUpload.sync({ background })
+
+			expect(uploads()).toEqual([])
+		})
+
+		it(`a .hif deleted from the destination stays deleted (mirror off, ${pass})`, async () => {
+			useConvertHeic()
+			addAlbum("album-1", "Camera Roll", [{ id: "h", filename: "DSC0001.HIF", created: 10000 }])
+			setupRemote([])
+
+			cameraUploadState.hashes.set("h", {
+				md5: "mock-md5",
+				verifiedModificationTime: 10000,
+				paths: ["/camera roll/dsc0001.hif"]
+			})
+
+			await cameraUpload.sync({ background })
+
+			expect(uploads()).toEqual([])
+		})
+	}
+
+	it("a .hif and a .jpg of one stem, both backed up under their own names, are not uploaded again", async () => {
+		useConvertHeic()
+		addAlbum("album-1", "Camera Roll", [
+			{ id: "h", filename: "DSC0001.HIF", created: 10000 },
+			{ id: "j", filename: "DSC0001.JPG", created: 20000 }
+		])
+		setupRemote([
+			{ path: "/Camera Roll/DSC0001.HIF", uuid: "remote-h", created: 10000, modified: 10000 },
+			{ path: "/Camera Roll/DSC0001.JPG", uuid: "remote-j", created: 20000, modified: 20000 }
+		])
+
+		cameraUploadState.hashes.set("h", { md5: "mock-md5", verifiedModificationTime: 10000, paths: ["/camera roll/dsc0001.hif"] })
+		cameraUploadState.hashes.set("j", { md5: "mock-md5", verifiedModificationTime: 20000, paths: ["/camera roll/dsc0001.jpg"] })
+
+		await cameraUpload.sync()
+
+		expect(uploads()).toEqual([])
+	})
+
+	it("uploads a new .hif converted", async () => {
+		useConvertHeic()
+		addAlbum("album-1", "Camera Roll", [{ id: "h", filename: "DSC0001.HIF", created: 10000 }])
+
+		await cameraUpload.sync()
+
+		expect(uploads().map(upload => upload.name)).toEqual(["DSC0001.jpg"])
+	})
 })
 
 // ─── Only while charging ─────────────────────────────────────────────────────

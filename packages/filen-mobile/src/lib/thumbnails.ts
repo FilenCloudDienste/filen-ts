@@ -1,6 +1,7 @@
 import * as FileSystem from "expo-file-system"
 import { type DriveItem } from "@/types"
 import { normalizeFilePathForExpo, normalizeFilePathForSdk } from "@/lib/paths"
+import { extnameOf } from "@/lib/previewType"
 import { run, Semaphore, isAbortError, InFlight, type ContentVerdict } from "@filen/shared"
 import { ClearBarrier } from "@/lib/clearBarrier"
 import { resetDirectory, flatDirectoryFileBytes } from "@/lib/fsUtils"
@@ -695,7 +696,7 @@ class Thumbnails {
 						signal: params.signal,
 						message: "generateFromLocalFile failed",
 						context: () => ({
-							ext: FileSystem.Paths.extname(params.name).toLowerCase().trim(),
+							ext: extnameOf(params.name).toLowerCase().trim(),
 							kind
 						})
 					})

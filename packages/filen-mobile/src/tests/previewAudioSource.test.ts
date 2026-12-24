@@ -22,7 +22,8 @@ const {
 	mockPlayer,
 	statusListeners,
 	statusHolder,
-	onlineHolder
+	onlineHolder,
+	nameHolder
 } = vi.hoisted(() => {
 	const listeners = new Set<(status: PlayerStatus) => void>()
 	const player = {
@@ -45,7 +46,8 @@ const {
 		mockPlayer: player,
 		statusListeners: listeners,
 		statusHolder: { status: {} as Record<string, unknown> },
-		onlineHolder: { online: true }
+		onlineHolder: { online: true },
+		nameHolder: { name: "song.mp3" }
 	}
 })
 
@@ -105,7 +107,7 @@ vi.mock("@/queries/useFileUrl.query", () => ({ default: mockUseFileUrlQuery }))
 vi.mock("@/queries/useFileUri.query", () => ({ default: mockUseFileUriQuery }))
 vi.mock("@/components/http", () => ({ ensureHttpProviderHealthy: mockEnsureHttpProviderHealthy }))
 vi.mock("@/hooks/useIsOnline", () => ({ default: () => onlineHolder.online }))
-vi.mock("@/lib/decryption", () => ({ driveItemDisplayName: () => "song.mp3" }))
+vi.mock("@/lib/decryption", () => ({ driveItemDisplayName: () => nameHolder.name }))
 vi.mock("@/components/drivePreview/gallery", () => ({ galleryItemKey: () => "song-uuid" }))
 vi.mock("@/components/drivePreview/unavailableOfflineNotice", async () => ({ default: await passthrough("offline-notice") }))
 vi.mock("@filen/shared", async () => ({
@@ -115,6 +117,7 @@ vi.mock("@filen/shared", async () => ({
 }))
 
 import { AppState } from "react-native"
+import { Paths } from "expo-file-system"
 import PreviewAudio from "@/components/drivePreview/previewAudio"
 import useHttpStore from "@/stores/useHttp.store"
 
@@ -133,6 +136,7 @@ function renderAudio() {
 beforeEach(() => {
 	cleanup()
 	onlineHolder.online = true
+	nameHolder.name = "song.mp3"
 	mockPlayer.currentStatus.playbackState = "ready"
 	statusHolder.status = { isLoaded: true, isBuffering: false, playing: false, currentTime: 0, duration: 10 }
 	mockUseAudioPlayer.mockReset()
@@ -228,6 +232,23 @@ describe("PreviewAudio — labels", () => {
 		const { container } = renderAudio()
 
 		expect(container.textContent).toContain(`${artist}${title}0:00`)
+	})
+
+	it.each([
+		["Sale: 50% off.mp3", "Sale: 50% off"],
+		["Song: #1 hit.mp3", "Song: #1 hit"]
+	])("titles an untagged %s by its whole file name", (name, title) => {
+		nameHolder.name = name
+		mockUseAudioMetadataQuery.mockReturnValue({ status: "success", fetchStatus: "idle", data: null })
+
+		// Parsing a name as a URL drops its "scheme" and throws on a bare percent.
+		const parseSpy = vi.spyOn(Paths, "parse")
+		const { container } = renderAudio()
+
+		expect(container.textContent).toContain(`unknown_artist${title}0:00`)
+		expect(parseSpy).not.toHaveBeenCalled()
+
+		parseSpy.mockRestore()
 	})
 
 	it("names the play button after what it does", () => {

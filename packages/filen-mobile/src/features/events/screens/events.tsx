@@ -10,6 +10,7 @@ import { useResolveClassNames } from "@/hooks/useResolveClassNames"
 import { run } from "@filen/shared"
 import VirtualList from "@/components/ui/virtualList"
 import { formatRelativeTime } from "@/lib/time"
+import useNowMinute from "@/hooks/useNowMinute"
 import alerts from "@/lib/alerts"
 import { UserEventResult_Tags, type UserEvent, type UserEventResult } from "@filen/sdk-rs"
 import { useSafeAreaInsets } from "react-native-safe-area-context"
@@ -111,12 +112,13 @@ async function loadOlderEvents(): Promise<bigint | null> {
 
 const Event = ({ event }: { event: UserEvent }) => {
 	const { t } = useTranslation()
+	const now = useNowMinute()
 
 	return (
 		<ListRow
 			separator={true}
 			title={eventKindToReadable(event.kind)}
-			subtitle={formatRelativeTime(Number(event.timestamp), t)}
+			subtitle={formatRelativeTime(Number(event.timestamp), t, now)}
 			onPress={() => {
 				router.push({
 					pathname: "/eventInfo",

@@ -23,6 +23,7 @@ vi.mock("react-i18next", async () => await import("@/tests/mocks/reactI18next"))
 vi.mock("@tanstack/react-query", () => ({ onlineManager: { isOnline: vi.fn(() => true) } }))
 vi.mock("@filen/shared", () => ({ run: vi.fn() }))
 vi.mock("@/lib/time", () => ({ simpleDate: vi.fn(() => "") }))
+vi.mock("@/hooks/useNowMinute", () => ({ default: () => 0 }))
 vi.mock("@/lib/alerts", () => ({ default: { error: vi.fn() } }))
 vi.mock("@/lib/serializer", () => ({ serializeRouteParam: vi.fn(x => JSON.stringify(x)) }))
 vi.mock("@/features/events/queries/useEvents.query", () => ({

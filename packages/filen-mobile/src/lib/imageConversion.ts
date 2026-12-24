@@ -2,7 +2,7 @@ import * as FileSystem from "expo-file-system"
 import * as ImageManipulator from "expo-image-manipulator"
 import { randomUUID } from "expo-crypto"
 import { newTmpFile } from "@/lib/tmp"
-import { normalizeFilePathForExpo } from "@/lib/paths"
+import { normalizeFilePathForExpo, stripUriFragmentAndQuery } from "@/lib/paths"
 import { renderAndSave } from "@/lib/imageManipulator"
 import { transplantMetadata } from "@/modules/filen-exif"
 import secureStore from "@/lib/secureStore"
@@ -22,15 +22,16 @@ const HEIC_JPG_QUALITY = 1
 export const CONVERT_HEIC_TO_JPG_ENABLED_SECURE_STORE_KEY = "convertHeicToJpgEnabled"
 export const DEFAULT_CONVERT_HEIC_TO_JPG_ENABLED = false
 
-const HEIC_EXTENSIONS: ReadonlySet<string> = new Set(["heic", "heif", "heics", "heifs"])
+const HEIC_EXTENSIONS: ReadonlySet<string> = new Set(["heic", "heif", "hif", "heics", "heifs"])
 
-// Whether a filename or file URI names a HEIC/HEIF image, by its trailing extension.
+// Whether a file name, plain path or file URI names a HEIC/HEIF image, by its trailing extension.
 // Deliberately a PLAIN string check, NOT FileSystem.Paths.extname — the latter
 // decodeURIComponent()s file:// URIs and throws URIError on a literal/malformed '%'
 // in a picked filename (drive DocumentPicker/ImagePicker hand us raw file:// URIs).
-// Any query/fragment is stripped first; .heics/.heifs are the multi-image burst variants.
+// A URI's query/fragment is stripped first; in a name or path "#" and "?" are ordinary characters.
+// .heics/.heifs are the multi-image burst variants, .hif is what Sony, Canon and Fujifilm cameras write.
 export function isHeicFile(nameOrUri: string): boolean {
-	const bareName = (nameOrUri.split(/[?#]/, 1)[0] ?? nameOrUri).toLowerCase()
+	const bareName = stripUriFragmentAndQuery(nameOrUri).toLowerCase()
 
 	return HEIC_EXTENSIONS.has(bareName.slice(bareName.lastIndexOf(".") + 1))
 }

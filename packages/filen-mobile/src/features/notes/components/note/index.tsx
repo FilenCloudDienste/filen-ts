@@ -11,7 +11,7 @@ import useNotesStore from "@/features/notes/store/useNotes.store"
 import { useNoteHasInflight } from "@/features/notes/store/useNotesInflight.store"
 import useNotesOfflineStore from "@/features/notes/store/useNotesOffline.store"
 import { useStringifiedClient } from "@/lib/auth"
-import { formatRelativeTime } from "@/lib/time"
+import RelativeTime from "@/components/ui/relativeTime"
 import Icon from "@/features/notes/components/note/icon"
 import Menu from "@/features/notes/components/note/menu"
 import { cn, fastLocaleCompare, hasNoteWriteAccess } from "@filen/shared"
@@ -231,7 +231,7 @@ const NoteRow = ({ item, nextNote, prevNote }: { item: DataItem; nextNote?: List
 									ellipsizeMode="tail"
 									className="text-muted-foreground text-xs"
 								>
-									{formatRelativeTime(Number(item.editedTimestamp), t)}
+									<RelativeTime timestamp={Number(item.editedTimestamp)} />
 								</Text>
 								{sharedByOwnerEmail && (
 									<Text

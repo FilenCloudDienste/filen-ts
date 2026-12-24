@@ -12,7 +12,7 @@ import { messageSenderLabel, messageSenderName, isTimestampSameMinute } from "@/
 import { startsUnreadMessages } from "@/features/chats/chatSelectors"
 import { extractLinks, safeParseUrl } from "@/lib/linkParser"
 import { Fragment } from "react"
-import { formatRelativeTime } from "@/lib/time"
+import RelativeTime from "@/components/ui/relativeTime"
 import Regexed from "@/features/chats/components/chat/message/regexed"
 import Menu from "@/features/chats/components/chat/message/menu"
 import { messageDisplayBody } from "@/lib/decryption"
@@ -110,7 +110,7 @@ const Message = ({
 						numberOfLines={1}
 						ellipsizeMode="middle"
 					>
-						{formatRelativeTime(Number(info.item.sentTimestamp), t)}
+						<RelativeTime timestamp={Number(info.item.sentTimestamp)} />
 					</Text>
 				</View>
 			)}

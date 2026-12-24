@@ -14,8 +14,8 @@ try {
 	logger.warn("time", "Failed to read device locale", { error: e })
 }
 
-// Keeps date/time formatting aligned with a runtime language switch. Resets the cached
-// locale info so the next format call re-derives MDY/DMY/YMD + 12h/24h from the new language.
+// Keeps date/time formatting aligned with a runtime language switch. Resets the cached locale info so the next
+// format call re-derives MDY/DMY/YMD from the new language and re-reads the device clock setting (12h/24h).
 // Known limitation (Risk 5): already-mounted date displays won't re-render until their next
 // render — they'll keep the old format until then.
 export function setIntlLanguage(lang: string): void {
@@ -58,23 +58,23 @@ function detectLocaleInfo() {
 	const timeSeparator = ":"
 	let use24Hour = true
 	const lang = locale.toLowerCase()
+	// Compared whole: as a prefix, "fi" would also match "fil" and "ko" would match "kok".
+	const language = lang.split("-")[0] ?? lang
 
 	// YMD format (YYYY-MM-DD)
-	if (
-		lang.startsWith("zh") ||
-		lang.startsWith("ja") ||
-		lang.startsWith("ko") ||
-		lang.startsWith("fa") ||
-		lang.startsWith("hu") ||
-		lang.startsWith("lt") ||
-		lang.startsWith("mn") ||
-		lang.startsWith("sv")
-	) {
+	if (["zh", "ja", "ko", "fa", "hu", "lt", "mn", "sv"].includes(language)) {
 		dateFormat = "YMD"
 		dateSeparator = "-"
 	}
 	// MDY format (MM/DD/YYYY) + 12-hour time
-	else if (lang.startsWith("en-us") || lang.startsWith("en-ph") || lang.startsWith("en-ca") || lang.startsWith("es-us")) {
+	else if (
+		lang.startsWith("en-us") ||
+		lang.startsWith("en-ph") ||
+		lang.startsWith("en-ca") ||
+		lang.startsWith("es-us") ||
+		language === "fil" ||
+		language === "tl"
+	) {
 		dateFormat = "MDY"
 		dateSeparator = "/"
 		use24Hour = false
@@ -83,34 +83,23 @@ function detectLocaleInfo() {
 	else {
 		dateFormat = "DMY"
 		// Some locales use dots instead of slashes
-		if (
-			lang.startsWith("de") ||
-			lang.startsWith("da") ||
-			lang.startsWith("no") ||
-			lang.startsWith("nb") ||
-			lang.startsWith("nn") ||
-			lang.startsWith("fi") ||
-			lang.startsWith("ru") ||
-			lang.startsWith("cs") ||
-			lang.startsWith("sk") ||
-			lang.startsWith("sl")
-		) {
+		if (["de", "da", "no", "nb", "nn", "fi", "ru", "cs", "sk", "sl"].includes(language)) {
 			dateSeparator = "."
 		} else {
 			dateSeparator = "/"
 		}
 
-		// English DMY locales still use 12-hour time
-		if (
-			lang.startsWith("en-gb") ||
-			lang.startsWith("en-au") ||
-			lang.startsWith("en-nz") ||
-			lang.startsWith("en-ie") ||
-			lang.startsWith("en-za") ||
-			lang.startsWith("en-in")
-		) {
+		// These English DMY locales still use 12-hour time
+		if (lang.startsWith("en-au") || lang.startsWith("en-nz") || lang.startsWith("en-in")) {
 			use24Hour = false
 		}
+	}
+
+	// The device's own clock setting wins over the locale's convention.
+	try {
+		use24Hour = ExpoLocalization.getCalendars()[0]?.uses24hourClock ?? use24Hour
+	} catch (e) {
+		logger.warn("time", "Failed to read device clock setting", { error: e })
 	}
 
 	cachedLocaleInfo = {
@@ -131,13 +120,14 @@ function pad2(num: number): string {
 	return num < 10 ? "0" + num : "" + num
 }
 
-// Numeric timestamps below 10^10 are seconds (anything before year 2286), otherwise ms.
+// Numeric timestamps from 0 to 10^10 are seconds (anything before year 2286), otherwise ms. Negative ones, before 1970,
+// are always ms.
 function toDate(timestamp: number | Date): Date {
 	if (timestamp instanceof Date) {
 		return timestamp
 	}
 
-	return new Date(timestamp < 10000000000 ? timestamp * 1000 : timestamp)
+	return new Date(timestamp >= 0 && timestamp < 10000000000 ? timestamp * 1000 : timestamp)
 }
 
 /**
@@ -235,14 +225,17 @@ export function simpleDateNoTime(timestamp: number | Date): string {
  *
  * @param timestamp - Unix timestamp (seconds or milliseconds) or Date object
  * @param t - the i18next translation function (component `t` or module-level `i18n.t`)
+ * @param now - the current time in ms. Required: a clock read inside this call is invisible to the React Compiler's
+ *   memo keys, so the label would freeze. Render `<RelativeTime>`, or pass `useNowMinute()`.
  * @param options.absolute - formatter used past the cutoff (default `simpleDate`); pass
  *   `simpleDateNoTime` for compact surfaces such as chat list rows
  */
 export function formatRelativeTime(
 	timestamp: number | Date,
 	t: TFunction,
+	now: number,
 	options?: {
-		absolute?: (timestamp: number | Date) => string
+		absolute?: ((timestamp: number | Date) => string) | undefined
 	}
 ): string {
 	return formatRelativeTimeCore(
@@ -255,6 +248,7 @@ export function formatRelativeTime(
 			hoursAgo: "relative_hours_ago",
 			daysAgo: "relative_days_ago"
 		},
-		options?.absolute ?? simpleDate
+		options?.absolute ?? simpleDate,
+		now
 	)
 }

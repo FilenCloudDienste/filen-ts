@@ -10,6 +10,7 @@ import { useShallow } from "zustand/shallow"
 import useNotesStore from "@/features/notes/store/useNotes.store"
 import useNotesInflightStore, { hasInflightEntries } from "@/features/notes/store/useNotesInflight.store"
 import { formatRelativeTime } from "@/lib/time"
+import useNowMinute from "@/hooks/useNowMinute"
 import Menu from "@/features/notes/components/tag/menu"
 import { cn, tagLastActivity } from "@filen/shared"
 import { PressableScale } from "@/components/ui/pressables"
@@ -18,8 +19,18 @@ import { Checkbox } from "@/components/ui/checkbox"
 import { useTranslation } from "react-i18next"
 import { isUntaggedTagUuid } from "@/features/notes/utils"
 
-const Tag = ({ info, notesForTag }: { info: ListRenderItemInfo<NoteTag>; notesForTag: Note[] }) => {
+// A component of its own so the minute tick re-renders the line alone, not the row around it.
+const CountAndDate = ({ count, timestamp }: { count: number; timestamp: number }) => {
 	const { t } = useTranslation()
+	const now = useNowMinute()
+
+	return t("tag_notes_count_and_date", {
+		count,
+		date: formatRelativeTime(timestamp, t, now)
+	})
+}
+
+const Tag = ({ info, notesForTag }: { info: ListRenderItemInfo<NoteTag>; notesForTag: Note[] }) => {
 	// #84: the virtual "Untagged" row — navigates like a tag but supports no tag operations:
 	// no context menu (rename/delete/favorite are server ops on a real uuid) and no bulk
 	// selection; visually distinct (single-tag outline icon, muted italic label) so a real
@@ -141,10 +152,10 @@ const Tag = ({ info, notesForTag }: { info: ListRenderItemInfo<NoteTag>; notesFo
 									ellipsizeMode="tail"
 									className="text-muted-foreground text-xs"
 								>
-									{t("tag_notes_count_and_date", {
-										count: notesForTag.length,
-										date: formatRelativeTime(displayTimestamp, t)
-									})}
+									<CountAndDate
+										count={notesForTag.length}
+										timestamp={displayTimestamp}
+									/>
 								</Text>
 							</View>
 						</View>

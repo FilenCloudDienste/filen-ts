@@ -12,12 +12,14 @@ import DismissStack from "@/components/dismissStack"
 import { useTranslation } from "react-i18next"
 import DetailRow from "@/components/ui/detailRow"
 import logger from "@/lib/logger"
+import useNowMinute from "@/hooks/useNowMinute"
 
 const EventInfo = () => {
 	const { event: eventSerialized } = useLocalSearchParams<{
 		event?: string
 	}>()
 	const { t } = useTranslation()
+	const now = useNowMinute()
 
 	const event = deserializeRouteParam<UserEvent>(eventSerialized)
 
@@ -27,7 +29,7 @@ const EventInfo = () => {
 		return <DismissStack />
 	}
 
-	const rows = buildEventDetails(event, t)
+	const rows = buildEventDetails(event, t, now)
 
 	return (
 		<Fragment>

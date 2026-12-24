@@ -81,6 +81,8 @@ import type { TFunction } from "i18next"
 // Cast through unknown because eventDetails only uses the (key) => string call shape.
 const echo = ((key: string) => key) as unknown as TFunction
 
+const NOW = new Date(2026, 6, 12, 12, 0, 0).getTime()
+
 // Minimal builders matching the verified generated SDK shapes:
 //   UserEvent          = { id, timestamp (DateTime=bigint), uuid, kind: UserEventKind }
 //   UserEventKind variant = { tag: UserEventKind_Tags.X, inner: [info] }
@@ -141,7 +143,7 @@ describe("buildEventDetails", () => {
 	it("emits the four base rows (type/timestamp/ip/user_agent) for a base-info kind like Login", () => {
 		const event = makeEvent("Login", { ip: "1.2.3.4", userAgent: "agent-x" })
 
-		const rows = buildEventDetails(event, echo)
+		const rows = buildEventDetails(event, echo, NOW)
 
 		expect(rows.map(r => r.title)).toEqual(["event_type", "timestamp", "ip", "user_agent"])
 
@@ -163,7 +165,7 @@ describe("buildEventDetails", () => {
 			metadata: decodedFileMeta("photo.jpg")
 		})
 
-		const rows = buildEventDetails(event, echo)
+		const rows = buildEventDetails(event, echo, NOW)
 
 		expect(rows.map(r => r.title)).toEqual(["event_type", "timestamp", "ip", "user_agent", "name"])
 		expect(rows.find(r => r.title === "name")?.value).toBe("photo.jpg")
@@ -178,7 +180,7 @@ describe("buildEventDetails", () => {
 			oldMetadata: decodedFileMeta("old.txt")
 		})
 
-		const rows = buildEventDetails(event, echo)
+		const rows = buildEventDetails(event, echo, NOW)
 
 		expect(rows.map(r => r.title)).toEqual(["event_type", "timestamp", "ip", "user_agent", "name", "old_name"])
 		expect(rows.find(r => r.title === "name")?.value).toBe("new.txt")
@@ -192,7 +194,7 @@ describe("buildEventDetails", () => {
 			name: decodedDirMeta("Documents")
 		})
 
-		const rows = buildEventDetails(event, echo)
+		const rows = buildEventDetails(event, echo, NOW)
 
 		expect(rows.map(r => r.title)).toEqual(["event_type", "timestamp", "ip", "user_agent", "name"])
 		expect(rows.find(r => r.title === "name")?.value).toBe("Documents")
@@ -206,7 +208,7 @@ describe("buildEventDetails", () => {
 			metadata: { tag: "Encrypted", inner: ["ciphertext"] }
 		})
 
-		const rows = buildEventDetails(event, echo)
+		const rows = buildEventDetails(event, echo, NOW)
 
 		expect(rows.find(r => r.title === "name")?.value).toBe("encrypted")
 	})
@@ -219,7 +221,7 @@ describe("buildEventDetails", () => {
 			value: true
 		})
 
-		const rows = buildEventDetails(event, echo)
+		const rows = buildEventDetails(event, echo, NOW)
 
 		expect(rows.find(r => r.title === "name")?.value).toBe("doc.pdf")
 		expect(rows.find(r => r.title === "favorited")?.value).toBe("yes")
@@ -235,7 +237,7 @@ describe("buildEventDetails", () => {
 			value: true
 		})
 
-		const rows = buildEventDetails(event, echo)
+		const rows = buildEventDetails(event, echo, NOW)
 
 		expect(rows.find(r => r.title === "name")?.value).toBe("My Folder")
 		expect(rows.find(r => r.title === "favorited")?.value).toBe("yes")
@@ -249,7 +251,7 @@ describe("buildEventDetails", () => {
 			value: false
 		})
 
-		const rows = buildEventDetails(event, echo)
+		const rows = buildEventDetails(event, echo, NOW)
 
 		expect(rows.find(r => r.title === "name")?.value).toBe("encrypted")
 	})
@@ -262,7 +264,7 @@ describe("buildEventDetails", () => {
 			value: false
 		})
 
-		const rows = buildEventDetails(event, echo)
+		const rows = buildEventDetails(event, echo, NOW)
 
 		expect(rows.find(r => r.title === "favorited")?.value).toBe("no")
 	})
@@ -275,7 +277,7 @@ describe("buildEventDetails", () => {
 			oldName: decodedDirMeta("OldDocs")
 		})
 
-		const rows = buildEventDetails(event, echo)
+		const rows = buildEventDetails(event, echo, NOW)
 
 		expect(rows.map(r => r.title)).toEqual(["event_type", "timestamp", "ip", "user_agent", "name", "old_name"])
 		expect(rows.find(r => r.title === "name")?.value).toBe("NewDocs")
@@ -291,7 +293,7 @@ describe("buildEventDetails", () => {
 			oldName: decodedDirMeta("OldDir")
 		})
 
-		const rows = buildEventDetails(event, echo)
+		const rows = buildEventDetails(event, echo, NOW)
 
 		expect(rows.map(r => r.title)).toEqual(["event_type", "timestamp", "ip", "user_agent", "name", "old_name"])
 		expect(rows.find(r => r.title === "name")?.value).toBe("Dir")
@@ -306,7 +308,7 @@ describe("buildEventDetails", () => {
 			receiverEmail: "alice@example.com"
 		})
 
-		const rows = buildEventDetails(event, echo)
+		const rows = buildEventDetails(event, echo, NOW)
 
 		expect(rows.map(r => r.title)).toEqual(["event_type", "timestamp", "ip", "user_agent", "name", "receiver_email"])
 		expect(rows.find(r => r.title === "name")?.value).toBe("report.pdf")
@@ -321,7 +323,7 @@ describe("buildEventDetails", () => {
 			receiverEmail: "bob@example.com"
 		})
 
-		const rows = buildEventDetails(event, echo)
+		const rows = buildEventDetails(event, echo, NOW)
 
 		expect(rows.map(r => r.title)).toEqual(["event_type", "timestamp", "ip", "user_agent", "name", "receiver_email"])
 		expect(rows.find(r => r.title === "name")?.value).toBe("SharedDocs")
@@ -335,7 +337,7 @@ describe("buildEventDetails", () => {
 			linkUuid: "link-uuid-abc"
 		})
 
-		const rows = buildEventDetails(event, echo)
+		const rows = buildEventDetails(event, echo, NOW)
 
 		expect(rows.map(r => r.title)).toEqual(["event_type", "timestamp", "ip", "user_agent", "link_uuid"])
 		expect(rows.find(r => r.title === "link_uuid")?.value).toBe("link-uuid-abc")
@@ -349,7 +351,7 @@ describe("buildEventDetails", () => {
 			code: "PROMO2026"
 		})
 
-		const rows = buildEventDetails(event, echo)
+		const rows = buildEventDetails(event, echo, NOW)
 
 		expect(rows.map(r => r.title)).toEqual(["event_type", "timestamp", "ip", "user_agent", "code"])
 		expect(rows.find(r => r.title === "code")?.value).toBe("PROMO2026")
@@ -362,7 +364,7 @@ describe("buildEventDetails", () => {
 			email: "new@example.com"
 		})
 
-		const rows = buildEventDetails(event, echo)
+		const rows = buildEventDetails(event, echo, NOW)
 
 		expect(rows.map(r => r.title)).toEqual(["event_type", "timestamp", "ip", "user_agent", "email"])
 		expect(rows.find(r => r.title === "email")?.value).toBe("new@example.com")
@@ -377,7 +379,7 @@ describe("buildEventDetails", () => {
 			newEmail: "next@example.com"
 		})
 
-		const rows = buildEventDetails(event, echo)
+		const rows = buildEventDetails(event, echo, NOW)
 
 		expect(rows.map(r => r.title)).toEqual(["event_type", "timestamp", "ip", "user_agent", "email", "old_email", "new_email"])
 		expect(rows.find(r => r.title === "email")?.value).toBe("current@example.com")
@@ -393,7 +395,7 @@ describe("buildEventDetails", () => {
 			sharerEmail: "sharer@example.com"
 		})
 
-		const rows = buildEventDetails(event, echo)
+		const rows = buildEventDetails(event, echo, NOW)
 
 		expect(rows.map(r => r.title)).toEqual(["event_type", "timestamp", "ip", "user_agent", "count", "sharer_email"])
 		expect(rows.find(r => r.title === "count")?.value).toBe("42")
@@ -408,7 +410,7 @@ describe("buildEventDetails", () => {
 			receiverEmail: "receiver@example.com"
 		})
 
-		const rows = buildEventDetails(event, echo)
+		const rows = buildEventDetails(event, echo, NOW)
 
 		expect(rows.map(r => r.title)).toEqual(["event_type", "timestamp", "ip", "user_agent", "count", "receiver_email"])
 		expect(rows.find(r => r.title === "count")?.value).toBe("7")
@@ -422,7 +424,7 @@ describe("buildEventDetails", () => {
 			name: { tag: "Encrypted", inner: ["ciphertext"] }
 		})
 
-		const rows = buildEventDetails(event, echo)
+		const rows = buildEventDetails(event, echo, NOW)
 
 		expect(rows.find(r => r.title === "name")?.value).toBe("encrypted")
 	})

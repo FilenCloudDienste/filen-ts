@@ -4,14 +4,13 @@ import { AnyNormalDir } from "@filen/sdk-rs"
 import { onlineManager } from "@tanstack/react-query"
 import * as FileSystem from "expo-file-system"
 import * as MediaLibrary from "expo-media-library/legacy"
-import { run, Semaphore, type Result } from "@filen/shared"
+import { fileStem, run, Semaphore, type Result } from "@filen/shared"
 import auth from "@/lib/auth"
 import cache from "@/lib/cache"
 import alerts from "@/lib/alerts"
 import logger from "@/lib/logger"
 import prompts from "@/lib/prompts"
 import i18n from "@/lib/i18n"
-import { extnameOf } from "@/lib/previewType"
 import { isTrashParent } from "@/lib/sdkUnwrap"
 import { uploadNameOrOwn } from "@/lib/uploadNames"
 import { isConvertHeicToJpgEnabled, convertHeicToJpg, isHeicFile } from "@/lib/imageConversion"
@@ -40,7 +39,7 @@ export type UploadAsset = {
 }
 
 function jpgNameOf(name: string): string {
-	return `${FileSystem.Paths.basename(name, extnameOf(name))}.jpg`
+	return `${fileStem(name)}.jpg`
 }
 
 // Convert a picked HEIC/HEIF asset to JPG when the global option is on, adjusting the

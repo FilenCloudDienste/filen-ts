@@ -316,14 +316,14 @@ describe("getPreviewType — name parse", () => {
 })
 
 describe("extnameOf", () => {
-	it("routes ONLY colon-bearing names through Paths.extname", () => {
+	it("reads any name as plain text, never through Paths.extname", () => {
 		const extnameSpy = vi.spyOn(Paths, "extname")
 
 		expect(extnameOf("photo.jpg")).toBe(".jpg")
-		expect(extnameSpy).not.toHaveBeenCalled()
-
 		expect(extnameOf("12:30 meeting.pdf")).toBe(".pdf")
-		expect(extnameSpy).toHaveBeenCalledWith("12:30 meeting.pdf")
+		expect(extnameOf("Sale: 50% off.mp4")).toBe(".mp4")
+		expect(extnameOf("Song: #1 hit.mp3")).toBe(".mp3")
+		expect(extnameSpy).not.toHaveBeenCalled()
 
 		extnameSpy.mockRestore()
 	})

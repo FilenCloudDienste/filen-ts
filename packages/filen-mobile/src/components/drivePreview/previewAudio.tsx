@@ -33,7 +33,6 @@ import {
 import { useSafeAreaInsets } from "react-native-safe-area-context"
 import { type SharedValue, useSharedValue, useAnimatedStyle, withSpring, useDerivedValue } from "react-native-reanimated"
 import { scheduleOnRN } from "react-native-worklets"
-import { Paths } from "expo-file-system"
 import { type Metadata } from "@/features/audio/audioCache"
 import { type GalleryItemTagged, galleryItemKey } from "@/components/drivePreview/gallery"
 import { driveItemDisplayName } from "@/lib/decryption"
@@ -41,7 +40,7 @@ import { type AudioPlayer, useAudioPlayer, useAudioPlayerStatus } from "expo-aud
 import audio from "@/features/audio/audio"
 import useEffectOnce from "@/hooks/useEffectOnce"
 import logger from "@/lib/logger"
-import { formatSecondsToMediaClock } from "@filen/shared"
+import { fileStem, formatSecondsToMediaClock } from "@filen/shared"
 
 export const FONT_TABULAR_NUMS: TextStyle = {
 	fontVariant: ["tabular-nums"]
@@ -529,7 +528,7 @@ const PreviewAudioInner = ({ item, metadata, fileUrl }: { item: GalleryItemTagge
 				numberOfLines={1}
 				ellipsizeMode="middle"
 			>
-				{metadata?.title || Paths.parse(item.type === "drive" ? driveItemDisplayName(item.data) : item.data.name).name}
+				{metadata?.title || fileStem(item.type === "drive" ? driveItemDisplayName(item.data) : item.data.name)}
 			</Text>
 		</View>
 	)

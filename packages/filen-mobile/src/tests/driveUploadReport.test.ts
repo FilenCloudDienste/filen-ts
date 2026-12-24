@@ -199,7 +199,7 @@ vi.mock("@/stores/useDrivePreview.store", () => ({
 import { type TFunction } from "i18next"
 import { onlineManager } from "@tanstack/react-query"
 import { type Result } from "@filen/shared"
-import { fs } from "@/tests/mocks/expoFileSystem"
+import { fs, Paths } from "@/tests/mocks/expoFileSystem"
 import { summarizeTransferResults, useDriveUpload } from "@/features/drive/hooks/useDriveUpload"
 import { offerLeftoverCaptures } from "@/features/drive/driveUpload"
 import { LEFT_FOREGROUND } from "@/features/transfers/leftForeground"
@@ -746,6 +746,28 @@ describe("useDriveUpload names", () => {
 		await hook().uploadFiles()
 
 		expect(uploadedNames().sort()).toEqual(["IMG_0001 (1).jpg", "IMG_0001.jpg", "IMG_0002.heic", "IMG_0002.jpg"])
+	})
+
+	it("names a converted HEIC by plain text, colon and bare percent included", async () => {
+		const stem = `Sale: 50% ${"x".repeat(250)}`
+		const basenameSpy = vi.spyOn(Paths, "basename")
+
+		pick([`${stem}.heic`])
+		mockIsConvertHeicToJpgEnabled.mockResolvedValue(true)
+		mockConvertHeicToJpg.mockImplementation(async () => {
+			const { File } = await import("@/tests/mocks/expoFileSystem")
+
+			fs.set("file:///cache/converted.jpg", new Uint8Array([1]))
+
+			return new File("file:///cache/converted.jpg")
+		})
+
+		await hook().uploadFiles()
+
+		expect(uploadedNames()).toEqual([`${stem}.jpg`])
+		expect(basenameSpy).not.toHaveBeenCalled()
+
+		basenameSpy.mockRestore()
 	})
 
 	it("asks once, before any transfer, about names the directory holds in any case; Replace uploads onto the file", async () => {

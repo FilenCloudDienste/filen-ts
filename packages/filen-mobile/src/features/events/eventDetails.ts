@@ -98,7 +98,8 @@ function extractDirMetaName(meta: DirMeta, t: TFunction): string {
 
 export function buildEventDetails(
 	event: UserEvent,
-	t: TFunction
+	t: TFunction,
+	now: number
 ): {
 	title: string
 	value: string
@@ -113,7 +114,7 @@ export function buildEventDetails(
 		},
 		{
 			title: t("timestamp"),
-			value: formatRelativeTime(Number(event.timestamp), t)
+			value: formatRelativeTime(Number(event.timestamp), t, now)
 		},
 		{
 			title: t("ip"),

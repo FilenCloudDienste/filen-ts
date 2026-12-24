@@ -8,7 +8,7 @@ vi.mock("@/lib/i18n", async () => await import("@/tests/mocks/i18n"))
 vi.mock("@/constants", () => ({ EXPO_IMAGE_MANIPULATOR_SUPPORTED_EXTENSIONS: new Set([".heic", ".webp"]) }))
 
 import { ImageManipulator } from "expo-image-manipulator"
-import { fs } from "@/tests/mocks/expoFileSystem"
+import { fs, Paths } from "@/tests/mocks/expoFileSystem"
 import { prepareAvatarFileForUpload } from "@/features/settings/avatarUpload"
 
 const RENDERED_URI = "file:///tmp/rendered"
@@ -102,6 +102,18 @@ describe("prepareAvatarFileForUpload", () => {
 
 		expect((await prepareAvatarFileForUpload({ asset: heic, defer: noopDefer })).uri).toBe(RENDERED_URI)
 		await expect(prepareAvatarFileForUpload({ asset: gif, defer: noopDefer })).rejects.toThrow("avatar_unsupported_format")
+	})
+
+	it("reads the extension of a file name with a colon and a bare percent", async () => {
+		fs.set("file:///pick/img", new Uint8Array([1]))
+
+		const extnameSpy = vi.spyOn(Paths, "extname")
+		const asset = makeAsset({ uri: "file:///pick/img", mimeType: "image/webp", fileName: "Sale: 50% off.WEBP" })
+
+		expect((await prepareAvatarFileForUpload({ asset, defer: noopDefer })).uri).toBe(RENDERED_URI)
+		expect(extnameSpy).not.toHaveBeenCalled()
+
+		extnameSpy.mockRestore()
 	})
 
 	it("does not check the extension of a JPEG", async () => {

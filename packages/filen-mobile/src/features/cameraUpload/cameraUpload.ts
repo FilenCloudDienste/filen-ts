@@ -1291,6 +1291,26 @@ class CameraUpload {
 					})
 				} else {
 					let moved = false
+					// Two entries can record one base slot of which the destination holds a single file. The asset
+					// whose times that file carries claims first, so the other uploads. Either time can differ for
+					// the right asset: viewing a photo on iOS changes its local modification time, and the upload
+					// prefers the photo's EXIF times to the library's.
+					const timesAtBase = new Map<number, number>()
+
+					for (const index of indices) {
+						const { basePath, info, sortSec } = itemAt(index)
+						const remoteFile = remoteTree[basePath]
+						const meta = remoteFile === undefined ? undefined : remoteMeta(remoteFile)
+						const createdMatches = meta?.created != null && Math.floor(Number(meta.created) / 1000) === sortSec
+						const modifiedMatches =
+							meta?.modified != null &&
+							normalizeModificationTimestampForComparison(Number(meta.modified)) ===
+								normalizeModificationTimestampForComparison(info.modificationTime ?? effectiveCreationTimestamp(info))
+
+						timesAtBase.set(index, Number(createdMatches) + Number(modifiedMatches))
+					}
+
+					indices.sort((a, b) => (timesAtBase.get(b) ?? 0) - (timesAtBase.get(a) ?? 0))
 
 					for (const index of indices) {
 						const item = itemAt(index)
@@ -2902,7 +2922,7 @@ class CameraUpload {
 						const uploadExt = FileSystem.Paths.extname(uploadFile.uri).toLowerCase()
 						const plainUploadName =
 							uploadExt !== "" && uploadExt !== srcExt
-								? `${FileSystem.Paths.basename(localFile.info.filename, extnameOf(localFile.info.filename))}${uploadExt}`
+								? `${stripFilenameExtension(localFile.info.filename)}${uploadExt}`
 								: localFile.info.filename
 
 						if (transformsUploadBytes) {
@@ -2917,10 +2937,9 @@ class CameraUpload {
 						// FINAL name, AFTER the compress extension rewrite, and adds only
 						// [a-z0-9_-] characters, so it needs no sanitization beyond the
 						// plain name's. Non-colliding assets keep their plain name.
-						const plainUploadExt = extnameOf(plainUploadName)
 						const uploadName =
 							target.suffix.length > 0
-								? `${FileSystem.Paths.basename(plainUploadName, plainUploadExt)}${target.suffix}${plainUploadExt}`
+								? `${stripFilenameExtension(plainUploadName)}${target.suffix}${extnameOf(plainUploadName)}`
 								: plainUploadName
 
 						// The transformed payload only exists now, so this is the earliest the check

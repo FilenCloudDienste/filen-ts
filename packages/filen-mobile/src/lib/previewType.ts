@@ -1,4 +1,3 @@
-import * as FileSystem from "expo-file-system"
 // Metro aliases "path" to path-browserify (metro.config.js); under vitest it resolves to node's
 // built-in. Both are ports of the same algorithm expo-file-system vendors, so extname is identical.
 import pathModule from "path"
@@ -18,23 +17,16 @@ import type { DriveItemFileExtracted } from "@/types"
 export type PreviewType = "image" | "svg" | "rawImage" | "video" | "unknown" | "pdf" | "text" | "code" | "audio" | "docx"
 
 /**
- * `FileSystem.Paths.extname` without the thrown exception.
+ * The extension of a file name or plain path, dot included and case kept; "" when it has none.
  *
- * `Paths.extname` first calls `asUrl(name)`, which runs `new URL(name)` inside a try/catch — and on
- * React Native the global `URL` is Expo's pure-JS `whatwg-url-minimum`, not a native parser. A bare
- * filename has no scheme, so EVERY call constructs a TypeError, throws it through that parser, catches
- * it, and then falls through to the plain path parse it was always going to use. Measured ~36-68x the
- * cost of the parse itself, and this runs inside per-file loops (camera upload, file-cache paths). A
+ * Plain text parsing on purpose, where `FileSystem.Paths.extname` first tries its input as a URL. A name with a
+ * colon can pass for one: "Sale: 50% off.mp4" then throws URIError on the bare "%", and "Song: #1.mp3" loses its
+ * extension to the fragment. A name without a colon costs a TypeError constructed, thrown and caught in Expo's
+ * JS `URL`, ~36-68x the parse itself, and this runs inside per-file loops (camera upload, file-cache paths). A
  * file's TYPE is read by fileTypeExtension instead.
- *
- * The colon guard is what keeps this an optimization rather than an assumption: WHATWG requires a
- * `:`-terminated scheme when there is no base, so a colon-free string provably cannot construct a URL
- * and `Paths.extname` provably reduces to the plain parse. Anything containing a colon keeps the
- * original path untouched — including its latent `URIError` on malformed percent-escapes
- * (`file:///a/b%zz.txt`), which is preserved deliberately rather than silently swallowed.
  */
 export function extnameOf(name: string): string {
-	return name.includes(":") ? FileSystem.Paths.extname(name) : pathModule.posix.extname(name)
+	return pathModule.posix.extname(name)
 }
 
 // RAW camera containers whose embedded JPEG @filen/sdk-rs 0.4.42 can locate (writeEmbeddedPreviewToPath):

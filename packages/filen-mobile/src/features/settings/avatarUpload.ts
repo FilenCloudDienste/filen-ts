@@ -4,7 +4,7 @@ import { type ImagePickerAsset } from "expo-image-picker"
 import { EXPO_IMAGE_MANIPULATOR_SUPPORTED_EXTENSIONS } from "@/constants"
 import i18n from "@/lib/i18n"
 import { renderAndSave } from "@/lib/imageManipulator"
-import { type DeferFn } from "@filen/shared"
+import { type DeferFn, extensionOf } from "@filen/shared"
 
 // The server scales every avatar to cover 128x128 and refuses uploads over about 2.25 MiB.
 const AVATAR_MIN_SHORT_SIDE = 128
@@ -52,7 +52,7 @@ export async function prepareAvatarFileForUpload({ asset, defer }: { asset: Imag
 	if (
 		!isPng &&
 		mimeType !== "image/jpeg" &&
-		!EXPO_IMAGE_MANIPULATOR_SUPPORTED_EXTENSIONS.has(FileSystem.Paths.extname(asset.fileName || asset.uri).toLowerCase())
+		!EXPO_IMAGE_MANIPULATOR_SUPPORTED_EXTENSIONS.has(`.${extensionOf(asset.fileName || asset.uri)}`)
 	) {
 		throw new Error(i18n.t("avatar_unsupported_format"))
 	}

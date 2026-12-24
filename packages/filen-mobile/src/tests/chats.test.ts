@@ -122,7 +122,7 @@ import { makeChat, makeChatMessage, makeParticipant } from "@/tests/fixtures/cha
 import transfers from "@/features/transfers/transfers"
 import drive from "@/features/drive/drive"
 import { makeDriveItemPublicLink, unwrapFileMeta, unwrappedFileIntoDriveItem } from "@/lib/sdkUnwrap"
-import { fs } from "@/tests/mocks/expoFileSystem"
+import { fs, Paths } from "@/tests/mocks/expoFileSystem"
 
 // `inner` overrides REPLACE the inner object here (callers pass `{ inner: { uuid } }` and rely on it).
 function makeMessage(messageText: string | undefined, overrides: Partial<ChatMessageWithInflightId> = {}): ChatMessageWithInflightId {
@@ -1678,6 +1678,25 @@ describe("chats.uploadAssetsAndGenerateLinks", () => {
 			expect.objectContaining({ name: expect.stringMatching(/^a：b\.\d+\.txt$/), thumbnailWidth: 768 })
 		)
 		expect(fs.has(junkUri)).toBe(false)
+	})
+
+	it("uploads a name no encoding fits under its own, colon and bare percent included", async () => {
+		const assetUri = "file:///cache/a.txt"
+		const stem = `Sale: 50% ${"x".repeat(250)}`
+		const parseSpy = vi.spyOn(Paths, "parse")
+
+		fs.set(assetUri, new Uint8Array([1]))
+		vi.spyOn(chats, "getChatUploadsDirectory").mockResolvedValueOnce({ uuid: "uploads-uuid" } as never)
+		vi.mocked(transfers.upload).mockResolvedValueOnce({ files: [] } as never)
+
+		await chats.uploadAssetsAndGenerateLinks([{ uri: assetUri, name: `${stem}.txt` }])
+
+		const name = vi.mocked(transfers.upload).mock.calls[0]?.[0]?.name
+
+		expect(name?.replace(/\.\d+\.txt$/, "")).toBe(stem)
+		expect(parseSpy).not.toHaveBeenCalled()
+
+		parseSpy.mockRestore()
 	})
 
 	it("returns the links of the assets that worked, in picked order, beside the errors", async () => {

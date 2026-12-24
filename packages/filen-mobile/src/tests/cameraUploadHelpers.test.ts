@@ -16,12 +16,11 @@ vi.mock("@/lib/sdkUnwrap", () => ({
 vi.mock("@filen/sdk-rs", () => ({}))
 
 // cameraUploadHelpers imports isHeicFile from @/lib/imageConversion to decide which files the
-// convertHeic option actually rewrites (.heic/.heif → .jpg). Stub it with a faithful, dependency-
+// convertHeic option actually rewrites (.heic/.heif/.hif → .jpg). Stub it with a faithful, dependency-
 // free re-implementation so this light test does not pull imageConversion's heavy graph
 // (expo-image-manipulator / secureStore / tmp). The real isHeicFile has its own coverage.
 vi.mock("@/lib/imageConversion", () => ({
-	isHeicFile: (nameOrUri: string) => {
-		const path = nameOrUri.split(/[?#]/, 1)[0] ?? nameOrUri
+	isHeicFile: (path: string) => {
 		const lastSegment = path.slice(path.lastIndexOf("/") + 1)
 		const dotIndex = lastSegment.lastIndexOf(".")
 
@@ -29,10 +28,11 @@ vi.mock("@/lib/imageConversion", () => ({
 			return false
 		}
 
-		return new Set([".heic", ".heif", ".heics", ".heifs"]).has(lastSegment.slice(dotIndex).toLowerCase())
+		return new Set([".heic", ".heif", ".hif", ".heics", ".heifs"]).has(lastSegment.slice(dotIndex).toLowerCase())
 	}
 }))
 
+import { Paths } from "expo-file-system"
 import {
 	modifyAssetPathOnCollision,
 	resolveCollisionSlot,
@@ -817,6 +817,12 @@ describe("dedupTreeKey", () => {
 		expect(dedupTreeKey({ path: "/camera roll/photo.heic", compress: false, convertHeic: true })).toBe("/camera roll/photo.jpg")
 	})
 
+	it("convertHeic ON: normalizes .hif, and a path with '#' in the album title or the file name", () => {
+		expect(dedupTreeKey({ path: "/camera roll/dsc0001.hif", compress: false, convertHeic: true })).toBe("/camera roll/dsc0001.jpg")
+		expect(dedupTreeKey({ path: "/trip #1/img_0001.heic", compress: false, convertHeic: true })).toBe("/trip #1/img_0001.jpg")
+		expect(dedupTreeKey({ path: "/trip/photo #3.heic", compress: false, convertHeic: true })).toBe("/trip/photo #3.jpg")
+	})
+
 	it("convertHeic ON: local .heic and remote .jpg collapse to one key (HEIC→JPG symmetry)", () => {
 		// listLocal lists the source .heic (→ normalized to .jpg); listRemote lists the already-
 		// converted .jpg (not HEIC → left verbatim). Both land on the identical key or the asset
@@ -1219,6 +1225,23 @@ describe("per-path hash shield helpers", () => {
 		expect(merged).toHaveLength(HASH_ENTRY_MAX_PATHS)
 		expect(merged[0]).toBe("/p1/x.jpg")
 		expect(merged[merged.length - 1]).toBe("/new/x.jpg")
+	})
+})
+
+describe("collision suffix of a name that reads as a URL", () => {
+	it("goes before the extension, by plain text", () => {
+		const basenameSpy = vi.spyOn(Paths, "basename")
+
+		expect(
+			modifyAssetPathOnCollision({
+				iteration: 0,
+				path: "/trip/sale: 50% off.jpg",
+				asset: { name: "Sale: 50% off.jpg", contentHash: "20" }
+			})
+		).toBe("/trip/sale: 50% off_20.jpg")
+		expect(basenameSpy).not.toHaveBeenCalled()
+
+		basenameSpy.mockRestore()
 	})
 })
 
