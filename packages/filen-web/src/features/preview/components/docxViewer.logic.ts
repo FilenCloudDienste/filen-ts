@@ -41,6 +41,7 @@ const FALLBACK_REASONS: ReadonlySet<DocxErrorReason> = new Set<DocxErrorReason>(
 // docx-preview renders the whole document on the main thread at once: past these sizes it freezes the tab
 // for many seconds and takes gigabytes (a 131 MB document.xml: 37 s, 6.6 GB), so the error shows instead.
 // The main part's uncompressed size when the engine read the zip directory, else the file's own size.
+// What the package really inflates to is checked before docx-preview gets it (docxFallbackSize.ts).
 export const FALLBACK_MAX_MAIN_PART_BYTES = 24 * 1024 * 1024
 export const FALLBACK_MAX_FILE_BYTES = 8 * 1024 * 1024
 

@@ -1,6 +1,6 @@
 import { isSafeAbsoluteHref } from "@/lib/safeUrl"
 
-// DOM passes over docx-preview's rendered output (docxViewer.tsx), kept apart from the component so
+// DOM passes over docx-preview's rendered output (docxPreviewFallback.tsx), kept apart from the component so
 // they can be exercised on a plain DOM tree.
 
 function findById(root: HTMLElement, id: string): Element | undefined {

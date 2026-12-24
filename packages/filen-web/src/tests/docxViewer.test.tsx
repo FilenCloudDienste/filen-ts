@@ -18,6 +18,7 @@ import "@/lib/i18n"
 import { registerAllActions } from "@/lib/keymap/actions"
 import type { DriveItem } from "@/features/drive/lib/item"
 import { linkedFileItem } from "@/tests/fixtures/sdk"
+import { barePackage } from "@/tests/fixtures/docxPackage"
 
 // Links open through the trusted-domain query (useTrustedLinkGate).
 function render(ui: ReactElement) {
@@ -27,7 +28,9 @@ function render(ui: ReactElement) {
 // The new viewer: the engine reads ranges of the cached buffer (never a copy of the whole file), docx-preview
 // takes over only when the engine fails, and image object URLs live exactly as long as the document.
 
-const { renderAsync, warn, host, prewarm, kvStore } = vi.hoisted(() => ({
+const { renderAsync, warn, host, prewarm, kvStore, file } = vi.hoisted(() => ({
+	// The opened file; BYTES when null.
+	file: { bytes: null as Uint8Array | null },
 	kvStore: new Map<string, unknown>(),
 	prewarm: vi.fn(),
 	renderAsync: vi.fn<(bytes: Uint8Array, container: HTMLElement) => Promise<void>>(() => Promise.resolve()),
@@ -42,8 +45,10 @@ const { renderAsync, warn, host, prewarm, kvStore } = vi.hoisted(() => ({
 }))
 
 const BYTES = new Uint8Array([80, 75, 3, 4, 9, 9, 9, 9])
+// A real package, for docx-preview: the fallback reads the zip before it starts.
+const PACKAGE = barePackage()
 
-vi.mock("docx-preview", () => ({ renderAsync }))
+vi.mock("@/features/preview/lib/docxPreviewRender", () => ({ renderDocxPreview: renderAsync }))
 // The trusted link domains (useTrustedLinkGate), in memory.
 vi.mock("@/lib/storage/adapter", () => ({
 	kvGetJson: (key: string) => Promise.resolve(kvStore.get(key) ?? null),
@@ -55,7 +60,7 @@ vi.mock("@/lib/storage/adapter", () => ({
 }))
 vi.mock("@/lib/log", () => ({ log: { warn, info: vi.fn(), error: vi.fn(), debug: vi.fn() } }))
 vi.mock("@/features/preview/hooks/usePreviewBytes", () => ({
-	usePreviewBytes: () => ({ status: "success", bytes: BYTES, refetch: () => undefined })
+	usePreviewBytes: () => ({ status: "success", bytes: file.bytes ?? BYTES, refetch: () => undefined })
 }))
 vi.mock("@/features/preview/lib/docxEngine", () => ({
 	prewarmDocxWorker: prewarm,
@@ -232,6 +237,7 @@ const DRAWING: DrawingData = {
 }
 
 beforeEach(() => {
+	file.bytes = null
 	host.listener = null
 	host.source = null
 	host.session = null
@@ -295,6 +301,8 @@ describe("DocxViewer", () => {
 	})
 
 	it("falls back to docx-preview with the same buffer when the engine fails, and logs it", async () => {
+		file.bytes = PACKAGE
+
 		const view = render(
 			<DocxViewer
 				item={item}
@@ -307,12 +315,14 @@ describe("DocxViewer", () => {
 		await waitFor(() => {
 			expect(renderAsync).toHaveBeenCalledTimes(1)
 		})
-		expect(renderAsync.mock.calls[0]?.[0]).toBe(BYTES)
+		expect(renderAsync.mock.calls[0]?.[0]).toBe(PACKAGE)
 		expect(warn).toHaveBeenCalledWith("docx", expect.stringContaining("docx-preview instead"), "failed: boom (main part unknown bytes)")
 		view.unmount()
 	})
 
 	it("confines what docx-preview renders to its host, so a fixed shape cannot cover the app", async () => {
+		file.bytes = PACKAGE
+
 		const view = render(
 			<DocxViewer
 				item={item}
@@ -326,12 +336,14 @@ describe("DocxViewer", () => {
 			expect(renderAsync).toHaveBeenCalledTimes(1)
 		})
 
-		const target = renderAsync.mock.calls[0]?.[1]
+		const root = renderAsync.mock.calls[0]?.[1].getRootNode()
+		// The element around the shadow root's host, which no rule of the document reaches.
+		const target = root instanceof ShadowRoot ? root.host.parentElement : null
 
-		// Layout + paint containment: the host is the containing block of `position: fixed` and clips it.
+		// Layout + paint containment: the element is the containing block of `position: fixed` and clips it.
 		expect(target?.classList.contains("contain-layout")).toBe(true)
 		expect(target?.classList.contains("contain-paint")).toBe(true)
-		// Fit-content wide, never narrower than the scroller: a fixed-width page widens the host so the
+		// Fit-content wide, never narrower than the scroller: a fixed-width page widens it so the
 		// clip never cuts it, and text without a page size still wraps (max-content would unwrap it).
 		expect(target?.classList.contains("w-fit")).toBe(true)
 		expect(target?.classList.contains("w-max")).toBe(false)
