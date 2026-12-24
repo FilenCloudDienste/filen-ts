@@ -151,6 +151,60 @@ describe("TextTap", () => {
 		expect(cues.map(cue => cue.text)).toEqual(["Second &amp; cue"])
 	})
 
+	// FFmpeg's Matroska muxer writes a CRC-32 as the first child of every cluster.
+	describe("clusters with elements before their timestamp", () => {
+		const crc32 = element([0xbf], [1, 2, 3, 4])
+		const led = (leading: Uint8Array[], timestamp: number, cue: string): Uint8Array =>
+			element(
+				[0x1f, 0x43, 0xb6, 0x75],
+				concat([
+					...leading,
+					element([0xe7], [(timestamp >> 8) & 0xff, timestamp & 0xff]),
+					simpleBlock(1, 0, VIDEO_FRAME),
+					simpleBlock(3, 0, text(cue))
+				])
+			)
+
+		it("are walked from the start of the file", async () => {
+			const { instance, cues } = tap([SRT], 128)
+
+			feed(instance, concat([led([crc32], 1000, "First"), led([crc32, element([0xec], [0, 0])], 5000, "Second")]), 128)
+			await settle()
+
+			expect(cues.map(cue => [cue.start, cue.text])).toEqual([
+				[1, "First"],
+				[5, "Second"]
+			])
+		})
+
+		it("are found in a block playback jumped to", async () => {
+			const { instance, cues } = tap([SRT], 512)
+			const first = led([crc32], 1000, "First")
+			const second = led([crc32], 5000, "Second")
+			const file = concat([first, element([0xec], new Uint8Array(512 - first.length - 9)), second])
+
+			feed(instance, file, 512, [1])
+			await settle()
+
+			expect(cues.map(cue => [cue.start, cue.text])).toEqual([[5, "Second"]])
+		})
+
+		it("are not believed with anything else there, or with too many", async () => {
+			for (const leading of [
+				[element([0xbf], [1, 2, 3])],
+				[element([0xa7], [0])],
+				Array.from({ length: 5 }, () => element([0xec], [0]))
+			]) {
+				const { instance, cues } = tap([SRT], 4096)
+
+				feed(instance, led(leading, 1000, "First"), 4096)
+				await settle()
+
+				expect(cues).toEqual([])
+			}
+		})
+	})
+
 	it("inflates zlib-compressed frames and undoes header stripping", async () => {
 		const compressed = new Uint8Array(
 			await new Response(

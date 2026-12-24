@@ -166,6 +166,8 @@ export interface SampleTables {
 	chunkOffsets: ByteRange | null
 	// co64 rather than stco.
 	wideOffsets: boolean
+	// Text tracks only: seconds the edit list moves the samples earlier by (negative: later). Absent when it moves nothing.
+	editOffset?: number
 }
 
 // What a decoder needs to find and decode a picture track's keyframes; only a walk asked for keyframes fills it.

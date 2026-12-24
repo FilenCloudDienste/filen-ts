@@ -20,6 +20,8 @@ const SIMPLE_BLOCK_ID = 0xa3
 const BLOCK_GROUP_ID = 0xa0
 const BLOCK_ID = 0xa1
 const BLOCK_DURATION_ID = 0x9b
+const CRC32_ID = 0xbf
+const VOID_ID = 0xec
 
 // Top-level elements a cluster walk may meet between clusters, skipped by their size.
 const LEVEL_ONE_IDS: ReadonlySet<number> = new Set([
@@ -30,7 +32,7 @@ const LEVEL_ONE_IDS: ReadonlySet<number> = new Set([
 	0x114d9b74, // SeekHead
 	0x1549a966, // Info
 	0x1654ae6b, // Tracks
-	0xec // Void
+	VOID_ID
 ])
 
 // Blocks kept for a cluster walk that stopped at a block boundary; the cache keeps the bytes anyway.
@@ -64,6 +66,9 @@ export function embeddedCueCharge(text: string): number {
 }
 // A cluster found by searching a block is believed only within this size.
 const MAX_FOUND_CLUSTER_BYTES = 1024 * 1024 * 1024
+const CRC32_BYTES = 4
+// CRC-32 and Void elements a found cluster may hold before its Timestamp.
+const MAX_LEADING_ELEMENTS = 4
 
 export interface TextTapTrack {
 	number: number
@@ -332,8 +337,33 @@ export class TextTap {
 		return null
 	}
 
+	// Whether a cluster's children start with a Timestamp, past the CRC-32 FFmpeg writes first in .mkv files and any Void.
+	private startsWithTimestamp(pos: number): boolean {
+		let at = pos
+
+		for (let skipped = 0; skipped <= MAX_LEADING_ELEMENTS; skipped++) {
+			const child = this.header(at)
+
+			if (child === null || child === "invalid") {
+				return false
+			}
+
+			if (child.id === TIMESTAMP_ID) {
+				return true
+			}
+
+			if (child.end === null || (child.id !== VOID_ID && (child.id !== CRC32_ID || child.end - child.dataStart !== CRC32_BYTES))) {
+				return false
+			}
+
+			at = child.end
+		}
+
+		return false
+	}
+
 	// A cluster's start within a freshly landed block nobody walks yet (playback jumped here): its ID followed by a
-	// plausible size and a Timestamp as its first child.
+	// plausible size and a Timestamp at the start of its children.
 	private findCluster(start: number, bytes: Uint8Array): number | null {
 		for (let i = bytes.indexOf(0x1f); i !== -1 && i + 4 < bytes.length; i = bytes.indexOf(0x1f, i + 1)) {
 			if (bytes[i + 1] !== 0x43 || bytes[i + 2] !== 0xb6 || bytes[i + 3] !== 0x75) {
@@ -350,9 +380,7 @@ export class TextTap {
 				continue
 			}
 
-			const child = this.header(header.dataStart)
-
-			if (child !== null && child !== "invalid" && child.id === TIMESTAMP_ID) {
+			if (this.startsWithTimestamp(header.dataStart)) {
 				return start + i
 			}
 		}

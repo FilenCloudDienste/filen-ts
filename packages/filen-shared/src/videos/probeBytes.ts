@@ -67,6 +67,13 @@ export function uint64(bytes: Uint8Array, at: number): number | null {
 	return high >= 0x200000 ? null : high * 0x100000000 + uint32be(bytes, at + 4)
 }
 
+// Two's complement; null past 2^53 either way.
+export function int64(bytes: Uint8Array, at: number): number | null {
+	const high = int32(bytes, at)
+
+	return high >= 0x200000 || high < -0x200000 ? null : high * 0x100000000 + uint32be(bytes, at + 4)
+}
+
 export function ascii(bytes: Uint8Array, start: number, end: number): string {
 	let text = ""
 

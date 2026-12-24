@@ -35,7 +35,7 @@ export function isMp4TextCodec(codecId: string): boolean {
 	return TEXT_CODECS.has(codecId)
 }
 
-// Every sample of a text track: file offset, size, and when it shows, in time order.
+// Every sample of a text track that shows: file offset, size, and when it shows, in time order.
 export interface Mp4TextSamples {
 	offsets: Float64Array
 	sizes: Uint32Array
@@ -75,7 +75,7 @@ async function entries(
 
 // The samples of a text track from its sample tables; null when a table is missing, malformed or past the caps.
 export async function readMp4TextSamples(tables: SampleTables, read: ReadBytes): Promise<Mp4TextSamples | null> {
-	const { stts, stsc, stsz, chunkOffsets, timescale, wideOffsets } = tables
+	const { stts, stsc, stsz, chunkOffsets, timescale, wideOffsets, editOffset = 0 } = tables
 
 	if (stts === null || stsc === null || stsz === null || chunkOffsets === null || timescale <= 0 || stsz.end - stsz.start < 12) {
 		return null
@@ -124,8 +124,8 @@ export async function readMp4TextSamples(tables: SampleTables, read: ReadBytes):
 		const delta = uint32(times, at + 4)
 
 		for (let index = 0; index < run && sample < count; index++) {
-			starts[sample] = ticks / timescale
-			ends[sample] = (ticks + delta) / timescale
+			starts[sample] = Math.max(0, ticks / timescale - editOffset)
+			ends[sample] = Math.max(0, (ticks + delta) / timescale - editOffset)
 			ticks += delta
 			sample++
 		}
@@ -162,12 +162,19 @@ export async function readMp4TextSamples(tables: SampleTables, read: ReadBytes):
 		}
 	}
 
+	let first = 0
+
+	// What ended before the edit list starts the track never shows.
+	while (editOffset > 0 && first < sample && ends[first] === 0) {
+		first++
+	}
+
 	// The sample-to-chunk table may cover fewer samples than the time table: the ones it leaves out have no place.
 	return {
-		offsets: offsets.subarray(0, sample),
-		sizes: sizes.subarray(0, sample),
-		starts: starts.subarray(0, sample),
-		ends: ends.subarray(0, sample)
+		offsets: offsets.subarray(first, sample),
+		sizes: sizes.subarray(first, sample),
+		starts: starts.subarray(first, sample),
+		ends: ends.subarray(first, sample)
 	}
 }
 

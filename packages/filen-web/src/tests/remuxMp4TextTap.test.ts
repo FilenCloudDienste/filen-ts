@@ -184,6 +184,38 @@ describe("readMp4TextSamples", () => {
 		expect(Array.from(read?.ends ?? [])).toEqual([1, 1.5, 3.5])
 	})
 
+	it("times samples from where the track's edit list starts it", async () => {
+		const texts = [tx3g(""), tx3g("Ten"), tx3g("")]
+		const { file, tables } = tablesFile(texts, [10_000, 1000, 2000], [3])
+		const plain = await readMp4TextSamples(tables, readOf(file))
+		const trimmed = await readMp4TextSamples({ ...tables, editOffset: 6 }, readOf(file))
+		const delayed = await readMp4TextSamples({ ...tables, editOffset: -2 }, readOf(file))
+
+		expect(Array.from(plain?.starts ?? [])).toEqual([0, 10, 11])
+		// The first sample began before the edit and still shows in it.
+		expect(Array.from(trimmed?.starts ?? [])).toEqual([0, 4, 5])
+		expect(Array.from(trimmed?.ends ?? [])).toEqual([4, 5, 7])
+		expect(trimmed?.offsets).toEqual(plain?.offsets)
+		expect(Array.from(delayed?.starts ?? [])).toEqual([2, 12, 13])
+		expect(Array.from(delayed?.ends ?? [])).toEqual([12, 13, 15])
+	})
+
+	it("leaves out the samples that end before the edit list starts the track", async () => {
+		const texts = [tx3g("gone"), tx3g("ends on the edit"), tx3g("kept")]
+		const { file, tables } = tablesFile(texts, [1000, 2000, 1000], [2, 1])
+		const read = await readMp4TextSamples({ ...tables, editOffset: 3 }, readOf(file))
+
+		expect(Array.from(read?.offsets ?? [])).toEqual([file.length - (texts[2]?.length ?? 0)])
+		expect(Array.from(read?.sizes ?? [])).toEqual([texts[2]?.length])
+		expect(Array.from(read?.starts ?? [])).toEqual([0])
+		expect(Array.from(read?.ends ?? [])).toEqual([1])
+
+		const past = await readMp4TextSamples({ ...tables, editOffset: 4 }, readOf(file))
+
+		expect(past?.starts).toHaveLength(0)
+		expect(past?.offsets).toHaveLength(0)
+	})
+
 	it("is null without the tables a sample needs, or with an empty track (a fragmented file's moov)", async () => {
 		const { file, tables } = tablesFile([tx3g("one")], [1000], [1])
 

@@ -1191,6 +1191,93 @@ describe("BlockSource reads outside the file", () => {
 	})
 })
 
+// An elst of [segment duration (mvhd ticks), media time (mdhd ticks, -1 for an empty edit), media rate] entries.
+function edts(version: 0 | 1, ...edits: [number, number, number?][]): Uint8Array {
+	const time = (value: number): number[] => (version === 0 ? u32(value) : value < 0 ? [...u32(-1), ...u32(value)] : u64(value))
+
+	return box(
+		"edts",
+		fullBox(
+			"elst",
+			version,
+			0,
+			u32(edits.length),
+			...edits.map(([duration, mediaTime, rate = 1]) => concat(time(duration), time(mediaTime), u16(rate), u16(0)))
+		)
+	)
+}
+
+describe("walkContainer — a text track's edit list", () => {
+	const MOVIE_TIMESCALE = 600
+	const TEXT_TIMESCALE = 1000
+	const TX3G = box("tx3g", zeros(6), u16(1), zeros(30))
+
+	const walk = async (file: Uint8Array, keyframes = true) =>
+		walkContainer(new BlockSource(file.length, (start, end) => Promise.resolve(file.slice(start, end))), "card", { keyframes })
+
+	async function editOffset(edits: Uint8Array | null, timescale = MOVIE_TIMESCALE): Promise<number | undefined> {
+		const track = trak(tkhd({ id: 1 }), [mdhd({ timescale: TEXT_TIMESCALE }), hdlr("sbtl")], TX3G, ...(edits === null ? [] : [edits]))
+		const parsed = await walk(concat(FTYP, box("moov", mvhd({ timescale }), track)))
+		const subtitle = parsed?.tracks[0]
+
+		if (subtitle?.kind !== "subtitle" || subtitle.tables === undefined) {
+			throw new Error("no text track tables")
+		}
+
+		return subtitle.tables.editOffset
+	}
+
+	it.each([0, 1] as const)("reads the first edit's media time and the empty edits before it from a version %i elst", async version => {
+		expect(await editOffset(edts(version, [6000, 6 * TEXT_TIMESCALE]))).toBe(6)
+		expect(await editOffset(edts(version, [2 * MOVIE_TIMESCALE, -1], [6000, 0]))).toBe(-2)
+		expect(await editOffset(edts(version, [1 * MOVIE_TIMESCALE, -1], [2 * MOVIE_TIMESCALE, -1], [6000, 5000], [6000, 9000]))).toBe(2)
+	})
+
+	it("leaves the offset out without an elst, or with one that moves nothing", async () => {
+		expect(await editOffset(null)).toBeUndefined()
+		expect(await editOffset(edts(0, [6000, 0]))).toBeUndefined()
+		expect(await editOffset(edts(0, [2 * MOVIE_TIMESCALE, -1]))).toBeUndefined()
+		// Another speed is not played, so neither is anything before it.
+		expect(await editOffset(edts(0, [2 * MOVIE_TIMESCALE, -1], [6000, 6000, 2]))).toBeUndefined()
+	})
+
+	it("ignores empty edits when the movie states no timescale to count them in", async () => {
+		expect(await editOffset(edts(0, [1200, -1], [6000, 6000]), 0)).toBe(6)
+	})
+
+	it("keeps the track when its elst is cut short, broken or claims more entries than it holds", async () => {
+		const cut = fullBox("elst", 0, 0, u32(0xffffffff), u32(1200), u32(-1))
+
+		expect(await editOffset(box("edts", cut))).toBeUndefined()
+		expect(await editOffset(box("edts", u32(4096), text("elst")))).toBeUndefined()
+		// A media time, then an empty edit's duration, past what a number holds exactly.
+		expect(
+			await editOffset(box("edts", fullBox("elst", 1, 0, u32(1), u64(0), u32(0x7fffffff), u32(0), u16(1), u16(0))))
+		).toBeUndefined()
+		expect(
+			await editOffset(box("edts", fullBox("elst", 1, 0, u32(1), u32(0x7fffffff), u32(0), u32(-1), u32(-1), u16(1), u16(0))))
+		).toBeUndefined()
+	})
+
+	it("reads the first edit of a list far longer than what is read of it", async () => {
+		const edits = Array.from({ length: 5000 }, (_, index): [number, number] => [600, 3000 + index])
+
+		expect(await editOffset(edts(0, ...edits))).toBe(3)
+	})
+
+	it("states no offset for a picture track", async () => {
+		const video = trak(tkhd({ id: 1 }), [mdhd({}), hdlr("vide")], videoEntry("avc1", {}, AVCC), edts(0, [6000, 6000]))
+		const parsed = await walk(concat(FTYP, box("moov", mvhd({}), video)))
+		const picture = parsed?.tracks[0]
+
+		if (picture?.kind !== "video" || picture.decode?.tables == null) {
+			throw new Error("no picture track tables")
+		}
+
+		expect(picture.decode.tables).not.toHaveProperty("editOffset")
+	})
+})
+
 describe("walkContainer — ALAC's decoder configuration", () => {
 	const cookie = Uint8Array.from({ length: 24 }, (_, i) => i + 1)
 

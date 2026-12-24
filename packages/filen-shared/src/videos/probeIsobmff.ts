@@ -21,6 +21,7 @@ import {
 	MalformedError,
 	ascii,
 	int32,
+	int64,
 	parseDolbyVision,
 	raiseBudget,
 	readBytes,
@@ -60,6 +61,8 @@ const MAX_STRING_BYTES = 4096
 const MAX_FTYP_BYTES = 256
 // The head of a picture track's stts read for its frame duration: 511 entries, enough to find the usual one.
 const MAX_STTS_BYTES = 4096
+// The head of a text track's elst: 340 entries of version 0, of which the empty ones and the first other count.
+const MAX_ELST_BYTES = 4096
 
 interface Box {
 	type: string
@@ -696,6 +699,58 @@ function userDataString(bytes: Uint8Array): string | null {
 
 const SUBTITLE_HANDLERS = new Set(["text", "sbtl", "subt"])
 
+// How far a trak's edit list moves its samples, in seconds: from the first edit that is not empty, whose media time shows
+// once the empty edits before it have passed. Later edits are not applied, and an edit at another rate moves nothing: the
+// demuxer that times the picture and sound reads it the same way. 0 without a readable elst.
+async function readEditOffset(walk: Walk, edts: Box, timescale: number): Promise<number> {
+	let offset = 0
+
+	try {
+		await forEachChild(walk, edts, 3, async box => {
+			if (box.type !== "elst") {
+				return true
+			}
+
+			const bytes = await payload(walk, box, MAX_ELST_BYTES)
+			const wide = (bytes[0] ?? 0) === 1
+			const rateAt = wide ? 16 : 8
+			const count = uint32(bytes, 4)
+			let empty = 0
+
+			for (let index = 0, at = 8; index < count && at + rateAt + 4 <= bytes.length; index++, at += rateAt + 4) {
+				const duration = wide ? uint64(bytes, at) : uint32(bytes, at)
+				const mediaTime = wide ? int64(bytes, at + 8) : int32(bytes, at + 4)
+
+				// Past what a number holds exactly: not believed.
+				if (duration === null || mediaTime === null) {
+					break
+				}
+
+				if (mediaTime === -1) {
+					empty += duration
+
+					continue
+				}
+
+				if (uint32(bytes, at + rateAt) === 0x10000) {
+					offset = mediaTime / timescale - (walk.timescale > 0 ? empty / walk.timescale : 0)
+				}
+
+				break
+			}
+
+			return false
+		})
+	} catch (error) {
+		// Costs the offset alone, never the track.
+		if (!(error instanceof MalformedError || error instanceof ReadBudgetError)) {
+			throw error
+		}
+	}
+
+	return offset
+}
+
 interface TrakState {
 	header: TrackHeader
 	handler: string
@@ -704,6 +759,7 @@ interface TrakState {
 	name: string | null
 	timescale: number
 	entry: SampleEntry | null
+	edts: Box | null
 }
 
 async function walkTrak(walk: Walk, trak: Box): Promise<ParsedTrack | null> {
@@ -714,12 +770,15 @@ async function walkTrak(walk: Walk, trak: Box): Promise<ParsedTrack | null> {
 		bcp47: null,
 		name: null,
 		timescale: 0,
-		entry: null
+		entry: null,
+		edts: null
 	}
 
 	await forEachChild(walk, trak, 2, async box => {
 		if (box.type === "tkhd") {
 			state.header = parseTkhd(await payload(walk, box, 104))
+		} else if (box.type === "edts") {
+			state.edts = box
 		} else if (box.type === "tref") {
 			const bytes = await payload(walk, box, MAX_STRING_BYTES)
 
@@ -784,6 +843,11 @@ async function walkTrak(walk: Walk, trak: Box): Promise<ParsedTrack | null> {
 	}
 
 	if (SUBTITLE_HANDLERS.has(handler)) {
+		const editOffset =
+			entry.tables === null || state.edts === null || state.timescale === 0
+				? 0
+				: await readEditOffset(walk, state.edts, state.timescale)
+
 		return {
 			kind: "subtitle",
 			enabled: header.enabled,
@@ -796,7 +860,9 @@ async function walkTrak(walk: Walk, trak: Box): Promise<ParsedTrack | null> {
 				forced: false,
 				hi: false
 			},
-			...(entry.tables === null ? {} : { tables: { ...entry.tables, timescale: state.timescale } })
+			...(entry.tables === null
+				? {}
+				: { tables: { ...entry.tables, timescale: state.timescale, ...(editOffset === 0 ? {} : { editOffset }) } })
 		}
 	}
 
