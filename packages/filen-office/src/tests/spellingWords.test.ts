@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 import type { SpellingChecker } from "../core/spelling/checker"
-import { DictionaryChoice, ParagraphWords, type WordRules, spacesOnly } from "../core/spelling/words"
+import { DictionaryChoice, ParagraphWords, type WordRules, spacesOnly, spellingQuery } from "../core/spelling/words"
 import { wordSegments } from "../core/text/index"
 
 function checker(known: Record<string, boolean>, dictionaryFor: (language: string) => string | undefined = () => "en"): SpellingChecker {
@@ -103,6 +103,21 @@ describe("spelling words", () => {
 		})
 
 		expect(repeated).toEqual(["the@4", "the@19"])
+	})
+
+	it("looks words up without soft hyphens and word joiners", () => {
+		expect(spellingQuery("infor\u00adma\u00adtion")).toBe("information")
+		expect(spellingQuery("infor\u2060mation")).toBe("information")
+		expect(spellingQuery("cafe\u00ad\u0301\u2019s")).toBe("caf\u00e9's")
+	})
+
+	it("finds a word repeated with other soft hyphens, by its plain form", () => {
+		const text = "Pro\u00adgram program pro\u2060gram"
+		const words = new ParagraphWords(text, RULES, checker({}), new Map())
+
+		expect(words.repeats("Pro\u00adgram", 0, 8)).toBeUndefined()
+		expect(words.repeats("program", 9, 16)).toBe("program")
+		expect(words.repeats("pro\u2060gram", 17, 25)).toBe("program")
 	})
 
 	it("counts spaces, no-break spaces and word joiners as spaces", () => {

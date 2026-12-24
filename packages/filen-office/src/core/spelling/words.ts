@@ -8,14 +8,24 @@ import type { SpellingChecker, SpellingKind } from "./checker"
 export const MAX_WORD_LENGTH = 100
 
 const RIGHT_QUOTE = "’"
+const SOFT_HYPHEN = "\u00ad"
+const WORD_JOINER = "\u2060"
+const INVISIBLE = /[\u00ad\u2060]/g
 // Combining diacritical marks: text with them may be decomposed (NFD), while dictionaries and the user's
 // dictionary hold precomposed (NFC) words.
 const COMBINING_MARK = /[̀-ͯ]/
 
-// The form a word is looked up in: NFC, with typographic apostrophes as ASCII ones, which every dictionary
-// lists (some also map U+2019 themselves, others do not). Only words with a combining mark are normalised.
+// A word without its soft hyphens and word joiners: they stand inside words, and no dictionary lists them.
+export function withoutInvisible(word: string): string {
+	return word.includes(SOFT_HYPHEN) || word.includes(WORD_JOINER) ? word.replace(INVISIBLE, "") : word
+}
+
+// The form a word is looked up in: without invisible characters, in NFC, with typographic apostrophes as ASCII ones,
+// which every dictionary lists (some also map U+2019 themselves, others do not). Only words with a combining mark
+// are normalised.
 export function spellingQuery(word: string): string {
-	const composed = COMBINING_MARK.test(word) ? word.normalize("NFC") : word
+	const plain = withoutInvisible(word)
+	const composed = COMBINING_MARK.test(plain) ? plain.normalize("NFC") : plain
 
 	return composed.includes(RIGHT_QUOTE) ? composed.replaceAll(RIGHT_QUOTE, "'") : composed
 }
@@ -185,10 +195,11 @@ export class ParagraphWords {
 		this.previous = undefined
 	}
 
-	// The word at [start, end) in lower case when it repeats the previous word with only spaces between, else
-	// undefined. Every checked word passes through here, in text order, while repeated words are flagged.
+	// The word at [start, end) in lower case and without invisible characters when it repeats the previous word with
+	// only spaces between, else undefined. Every checked word passes through here, in text order, while repeated words
+	// are flagged.
 	repeats(word: string, start: number, end: number): string | undefined {
-		const lower = word.toLowerCase()
+		const lower = withoutInvisible(word).toLowerCase()
 		const repeated = this.previous === lower && spacesOnly(this.text, this.previousEnd, start)
 
 		this.previous = lower

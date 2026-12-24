@@ -254,6 +254,29 @@ describe("TextSpelling", () => {
 		expect(second.spelling.marks()).toEqual([])
 	})
 
+	it("checks words without their soft hyphens and word joiners", async () => {
+		const state = stateOf(para("Hel\u00adlo wor\u2060ld wr\u00adold"))
+		const { spelling, checker } = await open(state)
+
+		expect(checker.checked).toEqual(["Hello", "world", "wrold"])
+		expect(words(spelling, state)).toEqual(["spelling:wr\u00adold"])
+
+		const at = spelling.marks()[0]?.from ?? -1
+
+		expect(await spelling.suggestions(at)).toEqual(["world"])
+		expect(spelling.replaceWord(state, at, "world")?.doc.textContent).toBe("Hel\u00adlo wor\u2060ld world")
+	})
+
+	it("ignores a repeated word with soft hyphens wherever it repeats", async () => {
+		const state = stateOf(para("slide sli\u00adde"), para("sl\u00adide slide"))
+		const { spelling, clock } = await open(state)
+
+		expect(words(spelling, state)).toEqual(["repeated:sli\u00adde", "repeated:slide"])
+		expect(spelling.ignoreAll(spelling.marks()[0]?.from ?? -1)).toBe(true)
+		await clock.advance(0)
+		expect(words(spelling, state)).toEqual([])
+	})
+
 	it("keeps Ignore All for every body of a scope, after the body that ignored closes", async () => {
 		const checker = new FakeChecker()
 		const clock = manualTimers()

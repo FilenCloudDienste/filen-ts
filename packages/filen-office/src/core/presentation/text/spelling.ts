@@ -10,7 +10,8 @@ import {
 	type WordRules,
 	defaultTimers,
 	inWordStyle,
-	spellingQuery
+	spellingQuery,
+	withoutInvisible
 } from "../../spelling/words"
 import { WORD_LETTER, wordSegments } from "../../text/index"
 import type { TextDefaults } from "../edit/commands/text"
@@ -31,7 +32,7 @@ export class TextSpellingScope {
 	private readonly repeats = new Set<string>()
 	private readonly listeners = new Set<() => void>()
 
-	// `key`: a misspelled word's spelling query, a repeated word in lower case.
+	// `key`: a misspelled word's spelling query, a repeated word as ParagraphWords.repeats gives it.
 	ignores(kind: SpellingIssue["kind"], key: string): boolean {
 		return (kind === "repeated" ? this.repeats : this.words).has(key)
 	}
@@ -272,7 +273,7 @@ export class TextSpelling {
 		this.issues = this.issues.filter(other => other.kind !== issue.kind || other.word.toLowerCase() !== issue.word.toLowerCase())
 		this.emit(true)
 		// Every body of the scope hears it and is checked again.
-		this.scope.ignore(issue.kind, issue.kind === "repeated" ? issue.word.toLowerCase() : spellingQuery(issue.word))
+		this.scope.ignore(issue.kind, issue.kind === "repeated" ? withoutInvisible(issue.word).toLowerCase() : spellingQuery(issue.word))
 
 		return true
 	}

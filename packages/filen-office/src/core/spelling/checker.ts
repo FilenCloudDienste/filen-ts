@@ -34,7 +34,7 @@ export interface SpellingMark {
 }
 
 export interface SpellingIssue extends SpellingMark {
-	// The word as checked (soft hyphens removed).
+	// Documents: the word without soft hyphens and word joiners. Slide text: as the text holds it.
 	readonly word: string
 	// The language tag that chose the dictionary.
 	readonly language: string

@@ -105,6 +105,21 @@ describe("cell spelling", () => {
 		])
 	})
 
+	it("checks words without their soft hyphens and word joiners, and gives them as the cell holds them", () => {
+		const checker = fakeChecker()
+		const unknown = new Map<string, Set<string>>()
+		const text = "to\u00adtal pri\u2060ce te\u00adh"
+
+		cellSpellingIssues(text, DICTIONARY, RULES, checker, new SheetSpellingIgnores(), unknown)
+		expect([...(unknown.get(DICTIONARY) ?? [])]).toEqual(["total", "price", "teh"])
+
+		void checker.check(DICTIONARY, unknown.get(DICTIONARY) ?? [])
+
+		expect(cellSpellingIssues(text, DICTIONARY, RULES, checker, new SheetSpellingIgnores(), new Map()).issues).toEqual([
+			{ from: 14, to: 18, kind: "spelling", word: "te\u00adh" }
+		])
+	})
+
 	it("takes the spaces before a repeated word with it", () => {
 		expect(repeatedDeletionStart("sat  sat", 5)).toBe(3)
 		expect(repeatedDeletionStart("sat", 0)).toBe(0)
@@ -320,6 +335,38 @@ describe("a spelling check", () => {
 		expect(await spelling.add()).toBeNull()
 		expect(checker.added).toEqual(["Filen"])
 		expect(await check(session, { row: 0, col: 0 }, checker, ignored).next()).toBeNull()
+	})
+
+	it("changes, ignores and adds words with soft hyphens as their plain forms", async () => {
+		const { session } = await openKeys({
+			sheets: [
+				{
+					name: "One",
+					body: sheetBody([["te\u00adh cat"], ["sat sa\u00adt"], ["Fi\u00adlen"], ["s\u00adat sat"], ["Filen"], ["teh"]])
+				}
+			]
+		})
+		const checker = fakeChecker()
+		const ignored = new SheetSpellingIgnores()
+		const spelling = check(session, { row: 0, col: 0 }, checker, ignored)
+		const issue = await spelling.next()
+
+		expect(where(issue)).toBe("0,0:te\u00adh")
+		expect(issue === null ? [] : await spelling.suggest(issue)).toEqual(["the", "ten"])
+
+		const repeated = await spelling.change("the", true)
+
+		expect(where(repeated)).toBe("1,0:sa\u00adt")
+		expect(repeated?.kind).toBe("repeated")
+		expect(where(await spelling.ignoreAll())).toBe("2,0:Fi\u00adlen")
+		expect(await spelling.add()).toBeNull()
+		expect(checker.added).toEqual(["Filen"])
+		expect(await check(session, { row: 0, col: 0 }, checker, ignored).next()).toBeNull()
+
+		const tile = await firstTile(session, 0)
+
+		expect(tileEntry(tile, 0, 0)?.text).toBe("the cat")
+		expect(tileEntry(tile, 5, 0)?.text).toBe("the")
 	})
 
 	it("fails when a dictionary does not load, flagging nothing as checked", async () => {

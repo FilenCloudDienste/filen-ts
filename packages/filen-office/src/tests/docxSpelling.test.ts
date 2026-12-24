@@ -325,6 +325,13 @@ describe("DocxSpelling", () => {
 		expect(marked(session, spelling.marks())).toEqual([])
 	})
 
+	it("answers for a marked word with word joiners and soft hyphens in its text", async () => {
+		const { session, spelling } = await open({ body: para(run("hello wr\u2060o\u00adld")) })
+
+		expect(marked(session, spelling.marks())).toEqual(["spelling:wr\u2060o\u00adld"])
+		expect(spelling.spellingAt(spelling.marks()[0]?.from ?? -1)?.word).toBe("wrold")
+	})
+
 	it("looks words up with ASCII apostrophes and accepts abbreviations before a period", async () => {
 		const { spelling, checker } = await open({ body: para(run("don’t etc. Mr. hello.")) })
 

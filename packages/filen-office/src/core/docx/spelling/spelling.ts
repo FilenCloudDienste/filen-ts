@@ -7,7 +7,7 @@ import { SetAttrsStep } from "../edit/attrs"
 import { markStepPieces, markStepTypes, markStepsOf } from "../edit/marks"
 import { docxSchema } from "../edit/schema"
 import type { SpellingChecker, SpellingIssue, SpellingMark, SpellingSuggestOptions } from "../../spelling/checker"
-import { type SpellingTimers, defaultTimers, inWordStyle, spellingQuery } from "../../spelling/words"
+import { type SpellingTimers, defaultTimers, inWordStyle, spellingQuery, withoutInvisible } from "../../spelling/words"
 import { ParagraphScanner } from "./scan"
 
 // Spelling of one editing session, headless: the issues of the document (misspelled and repeated words)
@@ -402,7 +402,7 @@ export class DocxSpelling {
 
 		if (issue.to > doc.content.size) return false
 
-		return doc.textBetween(issue.from, issue.to, undefined, "￼").replace(/[­￼]/g, "") === issue.word
+		return withoutInvisible(doc.textBetween(issue.from, issue.to, undefined, "￼")).replaceAll("￼", "") === issue.word
 	}
 
 	private onApplied(transactions: readonly Transaction[], state: EditorState): void {

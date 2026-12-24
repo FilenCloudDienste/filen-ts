@@ -1,6 +1,13 @@
 import type { Mark, Node } from "prosemirror-model"
 import type { SpellingChecker } from "../../spelling/checker"
-import { DictionaryChoice, type ParagraphScan, ParagraphWords, type RelativeIssue, spellingQuery } from "../../spelling/words"
+import {
+	DictionaryChoice,
+	type ParagraphScan,
+	ParagraphWords,
+	type RelativeIssue,
+	spellingQuery,
+	withoutInvisible
+} from "../../spelling/words"
 import { WORD_LETTER, wordSegments } from "../../text/index"
 import type { DocxEditContext } from "../edit/context"
 import { FormatResolver } from "../edit/formats"
@@ -22,7 +29,6 @@ const nodes = docxSchema.nodes
 const ZERO_WIDTH = "⁠"
 const SOFT_HYPHEN = "­"
 const OBJECT = "￼"
-const INVISIBLE = /[⁠­]/g
 
 export interface ScanOptions {
 	// For text whose runs and styles name no language.
@@ -209,10 +215,7 @@ export class ParagraphScanner {
 				return
 			}
 
-			let word = text.slice(start, end)
-
-			if (word.includes(ZERO_WIDTH) || word.includes(SOFT_HYPHEN)) word = word.replace(INVISIBLE, "")
-
+			const word = withoutInvisible(text.slice(start, end))
 			const language = runLanguage(facts, word.codePointAt(0) ?? 0) ?? options.defaultLanguage
 
 			if (options.flagRepeated) {

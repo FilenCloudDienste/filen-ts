@@ -1,5 +1,5 @@
 import type { SpellingChecker, SpellingKind } from "../../spelling/checker"
-import { ParagraphWords, type WordRules, inWordStyle, spellingQuery } from "../../spelling/words"
+import { ParagraphWords, type WordRules, inWordStyle, spellingQuery, withoutInvisible } from "../../spelling/words"
 import { WORD_LETTER, wordSegments } from "../../text/wordBreak"
 import { SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetCommandOf, type SheetQueryRequest, type SheetQueryResult } from "../protocol"
 import type { SheetChangeSink, SheetHandled, SheetReadContext } from "../registry"
@@ -120,7 +120,8 @@ export interface CellSpellingRules extends WordRules {
 	readonly flagRepeated: boolean
 }
 
-// Words a check leaves alone: Ignore All's, by spelling query (misspelled) or in lower case (repeated).
+// Words a check leaves alone: Ignore All's, by spelling query (misspelled) or as ParagraphWords.repeats gives
+// them (repeated).
 export class SheetSpellingIgnores {
 	readonly words = new Set<string>()
 	readonly repeats = new Set<string>()
@@ -140,6 +141,7 @@ export interface CellSpellingIssue {
 	readonly from: number
 	readonly to: number
 	readonly kind: SpellingKind
+	// As the cell holds it: spelling.change compares it with the cell's text.
 	readonly word: string
 }
 
@@ -335,7 +337,10 @@ export class SheetSpellingCheck {
 		const issue = this.current
 
 		if (issue !== null) {
-			this.options.ignored.ignore(issue.kind, issue.kind === "repeated" ? issue.word.toLowerCase() : spellingQuery(issue.word))
+			this.options.ignored.ignore(
+				issue.kind,
+				issue.kind === "repeated" ? withoutInvisible(issue.word).toLowerCase() : spellingQuery(issue.word)
+			)
 			this.offset = issue.to
 		}
 
