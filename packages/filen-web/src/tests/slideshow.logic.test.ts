@@ -149,6 +149,20 @@ describe("slideDue", () => {
 		expect(slideDue({ ...unshown, kind: "video", now: SHOW_TIMEOUT_MS })).toBe(true)
 	})
 
+	it("is due on the very tick its time is up, whatever a difference of the two rounds to", () => {
+		// Clock readings less the show's start, on a 20 us clock: now - start falls just short of the wait.
+		const shownAt = 118_529.18 - 55_343.32
+		const now = 121_529.18 - 55_343.32
+		const mountedAt = 5_000.35
+
+		expect(now).toBeGreaterThanOrEqual(shownAt + 3_000)
+		expect(now - shownAt).toBeLessThan(3_000)
+		expect(slideDue({ ...base, kind: "image", shownAt, intervalMs: 3_000, now })).toBe(true)
+
+		expect(mountedAt + SHOW_TIMEOUT_MS - mountedAt).toBeLessThan(SHOW_TIMEOUT_MS)
+		expect(slideDue({ ...base, kind: "image", shownAt: null, mountedAt, now: mountedAt + SHOW_TIMEOUT_MS })).toBe(true)
+	})
+
 	it("a video that ended before it showed (it failed before playing) is due at once", () => {
 		const unshown = { ...base, shownAt: null }
 

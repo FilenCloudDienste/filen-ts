@@ -3,9 +3,9 @@ import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
 import type { DriveItem } from "@/features/drive/lib/item"
 import type { DriveVariant } from "@/features/drive/lib/preferences"
-import { renameItem, trashItems, deleteItemsPermanently } from "@/features/drive/lib/actions"
+import { renameItem, trashItems, deleteItemsPermanently, disableLinks } from "@/features/drive/lib/actions"
 import { unshareItems } from "@/features/drive/lib/share/actions"
-import { DRIVE_DELETE_PERMANENTLY, DRIVE_TRASH, DRIVE_UNSHARE, driveActivity } from "@/features/drive/lib/activity"
+import { DRIVE_DELETE_PERMANENTLY, DRIVE_DISABLE_LINK, DRIVE_TRASH, DRIVE_UNSHARE, driveActivity } from "@/features/drive/lib/activity"
 import type { ParentNaming } from "@/features/drive/lib/archiveTargets"
 import type { DriveActionDialogKind } from "@/features/drive/lib/selectionActions"
 import { MoveTargetDialog } from "@/features/drive/components/moveTargetDialog"
@@ -31,6 +31,14 @@ async function asOwnRemoval<T>(
 	} finally {
 		remote.forgetOwnChange(uuid)
 	}
+}
+
+interface MenuDialog {
+	kind: DriveActionDialogKind
+	// The frozen uuid of the slot it was opened on.
+	slot: string | undefined
+	// Where its destination picker (move, copy, extract to) opens: the tree menu level whose More… opened it.
+	startPath: readonly string[] | undefined
 }
 
 interface UsePreviewItemMenuParams {
@@ -68,12 +76,11 @@ export function usePreviewItemMenu({
 	// Which secondary dialog the header's item menu currently has open, if any — a single slot
 	// since only ever one item (the currently-viewed one) is ever being acted on from in here, unlike
 	// useDriveDialogHost's own activeDialog which also has to carry a whole bulk-selection items[].
-	// "color" and "openAsText" are part of the shared DriveActionDialogKind union but unreachable here —
-	// driveSelectionActions only ever offers Color for a directory, which never opens this overlay, and Open
-	// as text only to a surface that opens items (this header menu has its item open already).
-	const [menuDialogKind, setMenuDialogKind] = useState<DriveActionDialogKind | null>(null)
-	// Where its destination picker (move, copy, extract to) opens: the tree menu level whose More… opened it.
-	const [menuStartPath, setMenuStartPath] = useState<readonly string[] | undefined>(undefined)
+	// "color", "openAsText" and "restoreSelected" are part of the shared DriveActionDialogKind union but
+	// unreachable here — driveSelectionActions only ever offers Color for a directory, which never opens this
+	// overlay, Open as text only to a surface that opens items (this header menu has its item open already), and
+	// the restore dialog only for several items.
+	const [menuDialog, setMenuDialog] = useState<MenuDialog | null>(null)
 	const [menuPending, setMenuPending] = useState(false)
 	// The header item menu's dropdown. A save closes it and holds it shut (its trigger disabled, as its keys are):
 	// the save writes by the item it read, so a rename, move or trash meanwhile would see the upload re-create the file.
@@ -82,6 +89,20 @@ export function usePreviewItemMenu({
 	if (saving && menuOpen) {
 		setMenuOpen(false)
 	}
+
+	const slot = rawDriveItem?.data.uuid
+
+	// Its slot left the pager (a trash still running as it opened, or a removal elsewhere): it would act on the file now
+	// in its place. A confirmed run settles first and closes its own.
+	if (menuDialog !== null && !menuPending && menuDialog.slot !== slot) {
+		setMenuDialog(null)
+	}
+
+	// The dialog this render shows, never one opened since (a run of a dialog already gone settles late).
+	function closeMenuDialog(): void {
+		setMenuDialog(open => (open === menuDialog ? null : open))
+	}
+
 	// Header item-menu action handlers — every one below only ever runs against `driveItem`/`rawDriveItem`
 	// at the CURRENT slot (the menu is only ever mounted for it, see the header JSX). Rename/favorite
 	// write into the same per-slot `saved` override map performSave already uses, so the header title and
@@ -104,18 +125,19 @@ export function usePreviewItemMenu({
 		}
 
 		commitSaved(rawDriveItem.data.uuid, outcome.item)
-		setMenuDialogKind(null)
+		closeMenuDialog()
 	}
 
-	// The menu's confirm dialog shows the run, so only its result toasts; with no dialog (a trash) the toast shows it.
-	async function runMenuActivity(spec: BulkActivitySpec<DriveItem>, confirmed = true): Promise<void> {
+	// The menu's confirm dialog shows the run, so only its result toasts.
+	async function runMenuActivity(spec: BulkActivitySpec<DriveItem>): Promise<void> {
 		setMenuPending(true)
-		await runBulkActivity(confirmed ? { ...spec, showRunning: false } : spec)
+		await runBulkActivity({ ...spec, showRunning: false })
 		setMenuPending(false)
-		setMenuDialogKind(null)
+		closeMenuDialog()
 	}
 
-	// A trash runs at once, reversible from its toast's Undo; a permanent delete has confirmed first.
+	// A trash runs at once, shown by its toast and reversible from its Undo, and leaves alone whichever dialog opens
+	// meanwhile; a permanent delete has confirmed first.
 	async function removeCurrentItem(remove: BulkActivitySpec<DriveItem>["run"], keys: ActivityKeys, trash = false): Promise<void> {
 		if (driveItem === undefined || rawDriveItem === undefined) {
 			return
@@ -123,22 +145,21 @@ export function usePreviewItemMenu({
 
 		const frozenUuid = rawDriveItem.data.uuid
 
-		await runMenuActivity(
-			driveActivity(
-				[driveItem],
-				keys,
-				(targets, onSettled, report) => asOwnRemoval(remote, driveItem.data.uuid, () => remove(targets, onSettled, report)),
-				{
-					onDone: outcome => {
-						if (outcome.succeeded.length > 0) {
-							onItemRemoved(frozenUuid)
-						}
-					},
-					...(trash ? { undo: undoTrash } : {})
-				}
-			),
-			!trash
+		const spec = driveActivity(
+			[driveItem],
+			keys,
+			(targets, onSettled, report) => asOwnRemoval(remote, driveItem.data.uuid, () => remove(targets, onSettled, report)),
+			{
+				onDone: outcome => {
+					if (outcome.succeeded.length > 0) {
+						onItemRemoved(frozenUuid)
+					}
+				},
+				...(trash ? { undo: undoTrash } : {})
+			}
 		)
+
+		await (trash ? runBulkActivity(spec) : runMenuActivity(spec))
 	}
 
 	// Mirrors new mobile's removeShare/stopSharing dismissOnSuccess: isPreview === true — closes the
@@ -164,6 +185,15 @@ export function usePreviewItemMenu({
 		)
 	}
 
+	// Only the link goes: the file, and any unsaved edits, stay on screen, as when the link dialog disables it.
+	async function handleMenuDisableLink(): Promise<void> {
+		if (driveItem === undefined) {
+			return
+		}
+
+		await runMenuActivity(driveActivity([driveItem], DRIVE_DISABLE_LINK, disableLinks))
+	}
+
 	// "favorite" descriptor's onFavoriteToggled — see itemMenu.tsx's own doc comment on why this extension
 	// point exists only for the preview. Fans out to the optional host-level callback too — see
 	// PreviewOverlayProps' own doc comment on onFavoriteToggled for why a photos-opened overlay needs it
@@ -187,21 +217,19 @@ export function usePreviewItemMenu({
 		onItemRemoved(rawDriveItem.data.uuid)
 	}
 
-	function closeMenuDialog(): void {
-		setMenuDialogKind(null)
-	}
-
 	// The header item-menu's secondary dialog, if any — nested inside the outer DialogPrimitive.Root
 	// exactly like the overlay's unsaved-changes ConfirmDialog (Base UI supports nesting a dialog inside
 	// another normally, see that one's own doc comment). Move/versions/info/link/share are entirely
 	// self-contained dialog components (own state, own action calls) — reused completely unmodified,
 	// mirroring useDriveDialogHost's identical per-kind dispatch for the row-level menu.
 	function renderMenuDialog(): ReactNode {
-		if (menuDialogKind === null || driveItem === undefined) {
+		if (menuDialog === null || driveItem === undefined) {
 			return null
 		}
 
-		switch (menuDialogKind) {
+		const { kind, startPath } = menuDialog
+
+		switch (kind) {
 			case "rename":
 				return (
 					<RenameItemDialog
@@ -217,7 +245,7 @@ export function usePreviewItemMenu({
 				return (
 					<MoveTargetDialog
 						items={[driveItem]}
-						initialPath={menuStartPath}
+						initialPath={startPath}
 						onClose={closeMenuDialog}
 					/>
 				)
@@ -232,9 +260,9 @@ export function usePreviewItemMenu({
 			case "addToNewPlaylist":
 				return (
 					<ItemDialog
-						kind={menuDialogKind}
+						kind={kind}
 						items={[driveItem]}
-						startPath={menuStartPath}
+						startPath={startPath}
 						variant={variant}
 						onClose={closeMenuDialog}
 						onSourcesDisposing={onSourcesDisposing}
@@ -258,6 +286,26 @@ export function usePreviewItemMenu({
 						}}
 						onConfirm={() => {
 							void handleMenuUnshare()
+						}}
+					/>
+				)
+			case "disableLink":
+				return (
+					<ConfirmDialog
+						open
+						pending={menuPending}
+						title={t("drive:driveLinkDisableSelectedConfirmTitle")}
+						body={t("drive:driveLinkDisableSelectedConfirmBodySingle")}
+						confirmLabel={t("drive:driveLinkDisableAction")}
+						cancelLabel={t("common:cancel")}
+						destructive
+						onOpenChange={open => {
+							if (!open) {
+								closeMenuDialog()
+							}
+						}}
+						onConfirm={() => {
+							void handleMenuDisableLink()
 						}}
 					/>
 				)
@@ -286,8 +334,15 @@ export function usePreviewItemMenu({
 				return null
 			case "color":
 			case "openAsText":
-				// Unreachable — see menuDialogKind's own doc comment.
+			case "restoreSelected":
+				// Unreachable — see menuDialog's own doc comment.
 				return null
+			// A kind without an arm would hold the overlay under a dialog nobody sees; adding one fails to compile here.
+			default: {
+				const unhandled: never = kind
+
+				return unhandled
+			}
 		}
 	}
 
@@ -298,12 +353,11 @@ export function usePreviewItemMenu({
 			return
 		}
 
-		setMenuStartPath(startPath)
-		setMenuDialogKind(kind)
+		setMenuDialog({ kind, slot, startPath })
 	}
 
 	return {
-		menuDialogKind,
+		menuDialogKind: menuDialog?.kind ?? null,
 		openMenuDialog,
 		menuOpen,
 		setMenuOpen,

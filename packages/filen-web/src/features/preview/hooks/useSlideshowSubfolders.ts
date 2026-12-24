@@ -76,7 +76,6 @@ export function useSlideshowSubfolders<S, L, T>(host: SlideshowSubfoldersHost<S,
 		}
 
 		const controller = new AbortController()
-		const opening = host.list
 
 		abortRef.current = controller
 		setLoading(true)
@@ -93,8 +92,9 @@ export function useSlideshowSubfolders<S, L, T>(host: SlideshowSubfoldersHost<S,
 				const latest = hostRef.current
 				const next = latest.listOf(tree)
 
+				// The list as it is now: files removed or renamed during the load are not brought back by the end of the show.
 				if (next !== null && latest.replace(next, latest.shown, undefined)) {
-					setSwapped({ opening, tree })
+					setSwapped({ opening: latest.list, tree })
 				}
 			},
 			(error: unknown) => {

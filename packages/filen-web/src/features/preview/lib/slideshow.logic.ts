@@ -114,17 +114,18 @@ export interface SlideDueState {
 
 // An image is due once its interval ran from the moment it showed (and, when animated, its loop ended); a
 // video once it ended, at once when it ended before it showed (it failed before playing). Any other slide that
-// has not shown is due after SHOW_TIMEOUT_MS from its mount.
+// has not shown is due after SHOW_TIMEOUT_MS from its mount. Compared as the clock schedules it, start plus wait: a
+// difference of the two rounds otherwise, and a slide not due once its time is up is never checked again.
 export function slideDue(state: SlideDueState): boolean {
 	if (state.shownAt === null) {
-		return (state.kind === "video" && state.mediaEnded) || state.now - state.mountedAt >= SHOW_TIMEOUT_MS
+		return (state.kind === "video" && state.mediaEnded) || state.now >= state.mountedAt + SHOW_TIMEOUT_MS
 	}
 
 	if (state.kind === "video") {
 		return state.mediaEnded
 	}
 
-	return state.now - state.shownAt >= state.intervalMs && (!state.animating || state.mediaEnded)
+	return state.now >= state.shownAt + state.intervalMs && (!state.animating || state.mediaEnded)
 }
 
 // Whether a list holds at least two slides (a slideshow is offered over it); stops counting at the second.

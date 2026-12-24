@@ -447,6 +447,37 @@ describe("PreviewOverlay slideshow", () => {
 		expect(host.props.onItemsReplaced).toHaveBeenLastCalledWith([A, B], 0)
 	})
 
+	it("a file removed while the tree still loads never comes back with the opening list", async () => {
+		setSlideshowPrefs({ subfolders: true })
+
+		let land: (items: DriveItem[]) => void = () => undefined
+
+		tree.fetch.mockReturnValue(
+			new Promise(resolve => {
+				land = resolve
+			})
+		)
+
+		const host = renderOverlay([A, DOC, B], 0, { slideshowSource: SOURCE })
+
+		withReplace(host)
+		fireEvent.click(await screen.findByRole("button", { name: /^Slideshow/ }))
+
+		// The host's pager follows the removal, as the dialog host's does.
+		host.props = { ...host.props, items: [A, B] }
+		host.rerender()
+
+		await act(async () => {
+			land([SUB, A, B])
+			await Promise.resolve()
+		})
+		expect(host.props.items).toEqual([SUB, A, B])
+
+		fireEvent.click(screen.getByRole("button", { name: "End slideshow" }))
+
+		expect(host.props.onItemsReplaced).toHaveBeenLastCalledWith([A, B], 0)
+	})
+
 	it("no subfolders toggle on photos, recents, a shared root or while searching", async () => {
 		// Photos opens the overlay with no source.
 		renderOverlay([A, B], 0)
