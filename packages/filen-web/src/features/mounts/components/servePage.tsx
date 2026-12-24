@@ -176,7 +176,9 @@ export function ServePage({ protocol }: { protocol: DesktopServeProtocol }) {
 				{available ? null : <DesktopCallout tone="error">{t("unavailable")}</DesktopCallout>}
 				<MountsNoticeBanner scope="serve" />
 				<RoleErrorCallout error={serve.error} />
-				{sendsPlainText(serve) ? <DesktopCallout tone="warning">{t("servePlainText")}</DesktopCallout> : null}
+				{sendsPlainText(serve) ? (
+					<DesktopCallout tone="warning">{t(protocol === "ftp" ? "servePlainTextFtp" : "servePlainText")}</DesktopCallout>
+				) : null}
 				{serve.authenticated ? null : <DesktopCallout tone="info">{t("serveUnauthenticated", { protocol: name })}</DesktopCallout>}
 			</HeroSection>
 			<SettingsGroup title={t("serveGroupServer")}>

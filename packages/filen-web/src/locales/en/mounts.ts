@@ -349,9 +349,7 @@ export const mounts = {
 	tuningDirCacheRange: "A whole number from 1 to 86400.",
 
 	// ── Transfers ───────────────────────────────────────────────────────
-	/** Drive page — transfers group heading */
-	transfersHeading: "Uploading",
-	/** Drive page — transfers group description */
+	/** Drive page — transfers group description, while files upload or wait to */
 	transfersCounts: "{{uploading}} uploading, {{queued}} waiting",
 	/** Drive page — one transfer's progress */
 	transferProgress: "{{bytes}} of {{total}}, {{speed}}",
@@ -391,6 +389,9 @@ export const mounts = {
 	serveHttpsFingerprint: "Certificate fingerprint: {{fingerprint}}",
 	/** Server page — callout: on the network without https */
 	servePlainText: "This server listens on your network without HTTPS, so credentials and files travel in plain text.",
+	/** Server page — callout: an FTP server on the network, which has no encrypted mode; SFTP is another server the app offers */
+	servePlainTextFtp:
+		"FTP isn't encrypted, so credentials and files travel over your network in plain text. Use SFTP for an encrypted connection.",
 	/** Server page — callout: a server without sign-in */
 	serveUnauthenticated: "{{protocol}} has no sign-in. Anyone on this device can use the server while it runs.",
 	/** Server page — read-only switch */

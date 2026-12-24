@@ -156,14 +156,17 @@ export function addressChoices(protocol: DesktopServeProtocol, addresses: readon
 	return protocol === "nfs" ? addresses.filter(address => address.kind === "loopback") : [...addresses]
 }
 
-// Off loopback, an https-capable server without https sends its credentials in plain text. The shell ticks https when
-// a server first leaves loopback; turning it off there needs the user's word.
-export function sendsPlainText(serve: Pick<DesktopServe, "addressKind" | "httpsCapable" | "https" | "authenticated">): boolean {
-	return serve.authenticated && serve.httpsCapable && !serve.https && serve.addressKind !== "loopback"
+// Off loopback, ftp always and an https-capable server without https send their credentials in plain text (sftp, not
+// https-capable either, is encrypted).
+export function sendsPlainText(
+	serve: Pick<DesktopServe, "protocol" | "addressKind" | "httpsCapable" | "https" | "authenticated">
+): boolean {
+	return serve.authenticated && serve.addressKind !== "loopback" && (serve.protocol === "ftp" || (serve.httpsCapable && !serve.https))
 }
 
-export function httpsOffNeedsWarning(serve: Pick<DesktopServe, "addressKind" | "httpsCapable" | "authenticated">): boolean {
-	return sendsPlainText({ ...serve, https: false })
+// The shell ticks https when a server first leaves loopback; turning it off there needs the user's word.
+export function httpsOffNeedsWarning(serve: Pick<DesktopServe, "protocol" | "addressKind" | "httpsCapable" | "authenticated">): boolean {
+	return serve.httpsCapable && sendsPlainText({ ...serve, https: false })
 }
 
 // A server without authentication (nfs) starts only once the user acknowledged that anyone on this device can use it.

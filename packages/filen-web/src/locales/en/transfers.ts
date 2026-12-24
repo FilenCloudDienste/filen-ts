@@ -42,7 +42,7 @@ export const transfers = {
 	// ── Screen ───────────────────────────────────────────────────────────────
 	/** Transfers screen — empty-state body under transfersEmptyTitle (names every kind of transfer since the full page has room to) */
 	transfersScreenEmptyBody: "Uploads, downloads, copies and archive jobs appear here.",
-	/** Transfers screen — heading above the section listing in-flight (uploading/downloading) transfers */
+	/** Transfers screen — heading above the section listing in-flight (uploading/downloading) transfers; also the spoken status of a running desktop transfer whose direction is unknown */
 	transfersScreenSectionActive: "Active",
 	/** Transfers screen — heading above the section listing finished (done/error) transfers */
 	transfersScreenSectionFinished: "Finished",

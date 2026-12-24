@@ -272,6 +272,17 @@ describe("serve", () => {
 		expect(httpsOffNeedsWarning(SERVE)).toBe(false)
 	})
 
+	it("ftp is never encrypted: off loopback it sends plain text, with no https to turn off", () => {
+		const ftp: DesktopServe = { ...SERVE, protocol: "ftp", httpsCapable: false }
+
+		expect(sendsPlainText({ ...ftp, addressKind: "lan" })).toBe(true)
+		expect(sendsPlainText({ ...ftp, addressKind: "all" })).toBe(true)
+		expect(sendsPlainText(ftp)).toBe(false)
+		expect(httpsOffNeedsWarning({ ...ftp, addressKind: "lan" })).toBe(false)
+		// Not https-capable either, but encrypted.
+		expect(sendsPlainText({ ...ftp, protocol: "sftp", addressKind: "lan" })).toBe(false)
+	})
+
 	it("unauthenticated needs the dialog, and stays on this device", () => {
 		expect(enableNeedsAcknowledgement({ authenticated: false })).toBe(true)
 		expect(enableNeedsAcknowledgement({ authenticated: true })).toBe(false)

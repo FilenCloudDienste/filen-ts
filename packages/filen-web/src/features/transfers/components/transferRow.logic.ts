@@ -36,6 +36,7 @@ export type TransfersActiveKey =
 	| "transfersStatusWaitingForSlot"
 	| "transfersStatusRetrying"
 	| "transfersStatusWaitingForNetwork"
+	| "transfersScreenSectionActive"
 
 export type TransfersFinishedKey =
 	| "transfersStatusUploaded"
@@ -50,9 +51,9 @@ export type TransfersFinishedKey =
 // transfer (see Transfer["paused"]) isn't currently moving bytes, so it gets its own label instead of
 // claiming to still be uploading/downloading (mirrors mobile's swap to a pause glyph in place of the
 // live percentage). `waiting` is an archive job queued behind the page's one archive slot. `retry`: where the SDK holds
-// it on the network.
+// it on the network. A null direction is unknown and reads as just active.
 export function activeStatusLabelKey(
-	direction: TransferDirection,
+	direction: TransferDirection | null,
 	paused = false,
 	waiting = false,
 	retry: TransferRetryState | null = null
@@ -80,6 +81,8 @@ export function activeStatusLabelKey(
 			return "transfersStatusCompressing"
 		case "extract":
 			return "transfersStatusExtracting"
+		case null:
+			return "transfersScreenSectionActive"
 	}
 }
 

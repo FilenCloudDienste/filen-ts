@@ -21,7 +21,8 @@ export interface ExternalTransfer {
 	id: string
 	// The file's path in its pair or in the drive.
 	path: string
-	direction: "upload" | "download"
+	// null where rclone lists uploads and reads alike.
+	direction: "upload" | "download" | null
 	bytes: number
 	// 0 while unknown.
 	total: number
@@ -69,6 +70,8 @@ export interface MountsAttribution {
 	transfers: DesktopMountsRole | null
 	// The role the cache's uploads belong to: the one writable role running, as a read-only role writes nothing.
 	uploads: DesktopMountsRole | null
+	// Set while a restic server runs: it writes past the cache, so its uploads are in none of the upload counts.
+	uncountedUploads?: true
 }
 
 // A stopping role still finishes what it moves.
@@ -93,7 +96,8 @@ export function attributeMounts(drive: DesktopDrive | undefined, serves: readonl
 
 	return {
 		transfers: running.length === 1 ? (running[0]?.role ?? null) : null,
-		uploads: writable.length === 1 ? (writable[0]?.role ?? null) : null
+		uploads: writable.length === 1 ? (writable[0]?.role ?? null) : null,
+		...(running.some(entry => entry.role === "restic") ? { uncountedUploads: true } : {})
 	}
 }
 
@@ -102,7 +106,9 @@ export function mountsRunning(drive: DesktopDrive | undefined, serves: readonly 
 	return (drive !== undefined && live(drive.state)) || (serves ?? []).some(serve => live(serve.state))
 }
 
-// rclone's running transfers are the cache's uploads, as the drive page words them; a name rclone lists twice shows once.
+// rclone's running transfers are uploads and reads alike, and its stats do not tell which is which: all are downloads
+// while the cache uploads nothing and no role uploads past it, else the direction is unknown. A name rclone lists twice
+// shows once.
 export function mountsTransferRows(stats: DesktopMountsStats | null, attribution: MountsAttribution): ExternalTransferRow[] {
 	if (stats === null) {
 		return []
@@ -110,6 +116,7 @@ export function mountsTransferRows(stats: DesktopMountsStats | null, attribution
 
 	const rows: ExternalTransferRow[] = []
 	const seen = new Set<string>()
+	const direction = stats.uploadsInProgress === 0 && attribution.uncountedUploads !== true ? "download" : null
 
 	for (const transfer of stats.transfers) {
 		if (seen.has(transfer.name)) {
@@ -121,7 +128,7 @@ export function mountsTransferRows(stats: DesktopMountsStats | null, attribution
 			kind: "transfer",
 			id: `mounts:${transfer.name}`,
 			path: transfer.name,
-			direction: "upload",
+			direction,
 			bytes: transfer.bytes,
 			total: transfer.total,
 			speed: transfer.speed,

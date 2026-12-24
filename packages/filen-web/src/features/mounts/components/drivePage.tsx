@@ -2,7 +2,7 @@ import { useEffect, useId, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
 import { useShallow } from "zustand/shallow"
-import { ArrowUpIcon } from "lucide-react"
+import { ArrowDownUpIcon } from "lucide-react"
 import { formatBytes, formatBytesPerSecond } from "@filen/shared"
 import { Button } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
@@ -224,19 +224,26 @@ function CacheGroup() {
 	)
 }
 
-// What leaves the drive's cache right now. Followed only while the drive is mounted and this page is open.
+// What rclone moves right now, uploads and reads alike: the cache's, and those of a restic server, which goes past the
+// cache and its counts. Followed only while the drive is mounted and this page is open.
 function TransfersGroup({ mounted }: { mounted: boolean }) {
-	const { t } = useTranslation("mounts")
+	const { t } = useTranslation(["mounts", "common"])
 	const stats = useMountsStats(mounted)
 
-	if (stats === null || (stats.transfers.length === 0 && stats.uploadsQueued === 0 && stats.uploadsInProgress === 0)) {
+	if (stats === null) {
+		return null
+	}
+
+	const uploading = stats.uploadsInProgress > 0 || stats.uploadsQueued > 0
+
+	if (stats.transfers.length === 0 && !uploading) {
 		return null
 	}
 
 	return (
 		<SettingsGroup
-			title={t("transfersHeading")}
-			description={t("transfersCounts", { uploading: stats.uploadsInProgress, queued: stats.uploadsQueued })}
+			title={t("common:moduleTransfers")}
+			description={uploading ? t("transfersCounts", { uploading: stats.uploadsInProgress, queued: stats.uploadsQueued }) : undefined}
 		>
 			{stats.transfers.map(transfer => (
 				<EntryRow
@@ -248,7 +255,7 @@ function TransfersGroup({ mounted }: { mounted: boolean }) {
 						speed: formatBytesPerSecond(transfer.speed)
 					})}
 				>
-					<ArrowUpIcon
+					<ArrowDownUpIcon
 						aria-hidden="true"
 						className="size-4 text-muted-foreground"
 					/>
@@ -259,7 +266,7 @@ function TransfersGroup({ mounted }: { mounted: boolean }) {
 }
 
 // The network drive: a hero with its switch, where it mounts with Open and its cache, then where and how it mounts,
-// what it is uploading, and the cache's own settings. Where Filen in Finder is offered, a note says that is the
+// what it is transferring, and the cache's own settings. Where Filen in Finder is offered, a note says that is the
 // recommended way and the drive the advanced one.
 export function DrivePage() {
 	const { t } = useTranslation("mounts")

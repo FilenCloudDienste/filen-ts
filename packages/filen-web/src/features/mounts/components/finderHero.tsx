@@ -46,7 +46,7 @@ function useFileProviderText(): (key: MountsKey) => string {
 export function FinderHero({ overview }: { overview: boolean }) {
 	const { t } = useTranslation("mounts")
 	const text = useFileProviderText()
-	const { status, enabled, locked } = useFileProviderStatus()
+	const { status, enabled, locked, openable } = useFileProviderStatus()
 	const tone = FILE_PROVIDER_STATUS_TONE[status]
 	const statusLabel = t(FILE_PROVIDER_STATUS_KEY[status])
 
@@ -106,7 +106,7 @@ export function FinderHero({ overview }: { overview: boolean }) {
 				label={text("finderOpen")}
 				description={text("finderOpenDescription")}
 				action={t("finderOpenAction")}
-				disabled={status !== "on"}
+				disabled={!openable}
 				icon={<ExternalLinkIcon data-icon="inline-start" />}
 				run={revealFileProvider}
 			/>

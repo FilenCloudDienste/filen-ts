@@ -136,7 +136,7 @@ describe("attributeMounts", () => {
 })
 
 describe("mountsTransferRows", () => {
-	it("lists rclone's transfers once each as uploads, then the waiting uploads as one row", () => {
+	it("lists rclone's transfers once each, then the waiting uploads as one row", () => {
 		const rows = mountsTransferRows(STATS, { transfers: null, uploads: "drive" })
 
 		expect(rows).toEqual([
@@ -144,7 +144,7 @@ describe("mountsTransferRows", () => {
 				kind: "transfer",
 				id: "mounts:Documents/a.pdf",
 				path: "Documents/a.pdf",
-				direction: "upload",
+				direction: null,
 				bytes: 10,
 				total: 40,
 				speed: 5,
@@ -155,7 +155,7 @@ describe("mountsTransferRows", () => {
 				kind: "transfer",
 				id: "mounts:b.bin",
 				path: "b.bin",
-				direction: "upload",
+				direction: null,
 				bytes: 0,
 				total: 0,
 				speed: 0,
@@ -164,6 +164,30 @@ describe("mountsTransferRows", () => {
 			},
 			{ kind: "queued", id: "mounts:queued", count: 3, source: { kind: "mounts", role: "drive" } }
 		])
+	})
+
+	it("reads transfers as downloads while no upload runs, and names no direction once one does", () => {
+		const directions = (uploadsInProgress: number) =>
+			mountsTransferRows({ ...STATS, uploadsInProgress }, { transfers: "drive", uploads: "drive" }).flatMap(row =>
+				row.kind === "transfer" ? [row.direction] : []
+			)
+
+		expect(directions(0)).toEqual(["download", "download"])
+		expect(directions(1)).toEqual([null, null])
+	})
+
+	it("names no direction while a restic server runs, whose uploads the cache does not count", () => {
+		const stats = { ...STATS, uploadsInProgress: 0 }
+		const directions = (drivePatch: Partial<DesktopDrive>, serves: DesktopServe[]) =>
+			mountsTransferRows(stats, attributeMounts(drive(drivePatch), serves)).flatMap(row =>
+				row.kind === "transfer" ? [row.direction] : []
+			)
+
+		expect(directions({ state: "off" }, [serve({ protocol: "restic" })])).toEqual([null, null])
+		expect(directions({ state: "off" }, [serve({ protocol: "restic", state: "stopping" })])).toEqual([null, null])
+		expect(directions({}, [serve({ protocol: "restic" })])).toEqual([null, null])
+		expect(directions({}, [serve({ protocol: "restic", state: "off" })])).toEqual(["download", "download"])
+		expect(directions({}, [serve()])).toEqual(["download", "download"])
 	})
 
 	it("adds no waiting row without waiting uploads, and nothing without stats", () => {

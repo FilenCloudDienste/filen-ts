@@ -12,12 +12,14 @@ const host: {
 	calls: ((result: DesktopFileProviderResult<DesktopFileProviderAbandoned>) => void)[]
 	state: DesktopFileProviderState | null
 	toasts: { kind: string; message: string }[]
+	toastOptions: unknown[]
 } = vi.hoisted(() => ({
 	platform: "win32",
 	// Each abandon call, settled by the test.
 	calls: [],
 	state: null,
-	toasts: []
+	toasts: [],
+	toastOptions: []
 }))
 
 vi.mock("@/lib/desktop", () => ({
@@ -44,14 +46,15 @@ vi.mock("sonner", () => ({
 		error: (message: string) => {
 			host.toasts.push({ kind: "error", message })
 		},
-		success: (message: string) => {
+		success: (message: string, options?: unknown) => {
 			host.toasts.push({ kind: "success", message })
+			host.toastOptions.push(options)
 		}
 	}
 }))
 
 const { FinderCallouts } = await import("@/features/mounts/components/finderHero")
-const { fileProviderAbandonedText, useFileProviderStore } = await import("@/features/mounts/lib/fileProviderStore")
+const { abandonFileProvider, fileProviderAbandonedText, useFileProviderStore } = await import("@/features/mounts/lib/fileProviderStore")
 
 const HELD: DesktopFileProviderState = {
 	supported: true,
@@ -181,6 +184,50 @@ describe("the held Filen directory's callout", () => {
 		show(HELD)
 
 		expect(screen.queryByRole("button", { name: mounts.explorerRemoveAnyway })).toBeNull()
+	})
+})
+
+describe("the toast after removing it anyway", () => {
+	const NOTHING: DesktopFileProviderAbandoned = {
+		keptIn: null,
+		kept: 0,
+		incomplete: null,
+		manifest: null,
+		dropped: 0,
+		pendingOperations: null
+	}
+
+	beforeEach(() => {
+		host.platform = "win32"
+		host.calls = []
+		host.toasts = []
+		host.toastOptions = []
+		host.state = HELD
+	})
+
+	async function optionsFor(value: DesktopFileProviderAbandoned): Promise<unknown> {
+		const done = abandonFileProvider()
+
+		host.calls.at(-1)?.({ ok: true, value })
+		await done
+
+		return host.toastOptions.at(-1)
+	}
+
+	it("stays until dismissed when it tells what was kept or lost", async () => {
+		const stays = { duration: Infinity }
+
+		expect(await optionsFor(ABANDONED)).toEqual(stays)
+		expect(await optionsFor({ ...NOTHING, keptIn: ABANDONED.keptIn, kept: 1 })).toEqual(stays)
+		expect(await optionsFor({ ...NOTHING, incomplete: 1 })).toEqual(stays)
+		expect(await optionsFor({ ...NOTHING, dropped: 1 })).toEqual(stays)
+		expect(await optionsFor({ ...NOTHING, pendingOperations: 1 })).toEqual(stays)
+	})
+
+	it("goes by itself after a plain removal", async () => {
+		expect(await optionsFor(NOTHING)).toBeUndefined()
+		expect(await optionsFor({ ...NOTHING, incomplete: 0, pendingOperations: 0 })).toBeUndefined()
+		expect(host.toasts).toHaveLength(2)
 	})
 })
 

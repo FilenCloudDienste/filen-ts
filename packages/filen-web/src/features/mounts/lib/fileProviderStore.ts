@@ -32,13 +32,15 @@ interface FileProviderStoreState {
 
 export const useFileProviderStore = create<FileProviderStoreState>(() => ({ state: null, pending: null, failure: null }))
 
-// What a card, sidebar row or switch draws: primitives only, so an unrelated change re-renders nothing.
-export function useFileProviderStatus(): { status: FileProviderStatus; enabled: boolean; locked: boolean } {
+// What a card, sidebar row or switch draws: primitives only, so an unrelated change re-renders nothing. `openable` goes by
+// the shell's state alone: after a switch that failed, the directory may still be served.
+export function useFileProviderStatus(): { status: FileProviderStatus; enabled: boolean; locked: boolean; openable: boolean } {
 	return useFileProviderStore(
 		useShallow(({ state, pending, failure }) => ({
 			status: fileProviderStatus(state, pending, failure?.code ?? null),
 			enabled: state?.enabled ?? false,
-			locked: fileProviderSwitchLocked(state, pending)
+			locked: fileProviderSwitchLocked(state, pending),
+			openable: fileProviderStatus(state, pending, null) === "on"
 		}))
 	)
 }
@@ -187,13 +189,19 @@ export function fileProviderAbandonedText(abandoned: DesktopFileProviderAbandone
 	return parts.join(" ")
 }
 
+// Whether the removal kept or lost anything, which its toast then tells.
+function abandonedHasDetails({ kept, incomplete, dropped, pendingOperations }: DesktopFileProviderAbandoned): boolean {
+	return kept > 0 || (incomplete ?? 0) > 0 || dropped > 0 || (pendingOperations ?? 0) > 0
+}
+
 // Whether the shell can remove a held Filen directory anyway (Windows).
 export function fileProviderCanAbandon(): boolean {
 	return fileProviderApi()?.abandon !== undefined
 }
 
 // Removes the Filen directory the shell holds from File Explorer anyway: only on the user's confirmation. What it kept is
-// a toast; a failure is told, and the directory stays held. The state is read again either way. True when it went.
+// a toast, which stays until dismissed as it is told only once; a failure is told, and the directory stays held. The
+// state is read again either way. True when it went.
 export async function abandonFileProvider(): Promise<boolean> {
 	const fileProvider = fileProviderApi()
 
@@ -213,7 +221,7 @@ export async function abandonFileProvider(): Promise<boolean> {
 		return false
 	}
 
-	toast.success(fileProviderAbandonedText(result.value))
+	toast.success(fileProviderAbandonedText(result.value), abandonedHasDetails(result.value) ? { duration: Infinity } : undefined)
 
 	return true
 }

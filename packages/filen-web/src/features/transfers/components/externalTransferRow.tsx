@@ -1,6 +1,6 @@
 import { useTranslation } from "react-i18next"
 import { Link } from "@tanstack/react-router"
-import { ClockIcon, DownloadIcon, FolderSyncIcon, HardDriveIcon, UploadIcon } from "lucide-react"
+import { ArrowDownUpIcon, ClockIcon, DownloadIcon, FolderSyncIcon, HardDriveIcon, UploadIcon } from "lucide-react"
 import { clampedRatio } from "@filen/shared"
 import type { ExternalTransferRow, ExternalTransferSource } from "@/features/transfers/lib/externalTransfers.logic"
 import { ProgressGlyph, TRANSFER_ROW_CLASS } from "@/features/transfers/components/transferRow"
@@ -108,7 +108,7 @@ export function ExternalTransferRowView({ row, group }: { row: ExternalTransferR
 	const name = pathBasename(row.path)
 	const percent = clampedRatio(row.bytes, row.total, 100)
 	const speed = row.speed !== null && row.speed > 0 ? row.speed : null
-	const DirectionIcon = row.direction === "upload" ? UploadIcon : DownloadIcon
+	const DirectionIcon = row.direction === null ? ArrowDownUpIcon : row.direction === "upload" ? UploadIcon : DownloadIcon
 
 	return (
 		<li
