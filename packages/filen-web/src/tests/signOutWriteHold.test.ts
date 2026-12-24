@@ -188,7 +188,7 @@ describe("a page's writes around a sign-out", () => {
 			const listed = new Map([["f", { uuid: "p", name: "Mix", created: 1, updated: 1, files: [] }]])
 
 			records.storePlaylistFiles(listed)
-			records.notePlaylistTracksChecked("f", 1n)
+			records.notePlaylistTracksChecked("p")
 			records.storePlaylistChecks(listed)
 		}
 

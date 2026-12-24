@@ -6,30 +6,30 @@ import { signOutWritesHeld } from "@/lib/signOutPending"
 import { log } from "@/lib/log"
 
 // What a page load leaves for the next one, so it neither downloads an unchanged playlist file again nor asks about
-// every track again. Best-effort: without a row the work is simply done again. Both go by the drive file's uuid,
-// which rotates on every content change.
+// every track again. Best-effort: without a row the work is simply done again.
 //
-// The playlist files as stored (before any prune), one row per file.
+// The playlist files as stored (before any prune), one row per file by its drive uuid, which rotates on every content
+// change.
 const FILE_KV_PREFIX = "audio.v1.playlists.file."
 const CHECKS_KV_KEY = "audio.v1.playlists.checks"
 
-// Expired trash is removed without a drive event, so an unchanged drive vouches for a check this long at most.
-const CHECK_MAX_AGE_MS = 24 * 60 * 60 * 1000
+// How long a playlist's tracks go without another check, whatever changes in the drive or the playlist meanwhile.
+const CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000
 
 // A deleted file's data is removed some time after the file, so data found once is no proof of another account's file.
 // Data found again this long after is.
 const PURGE_WAIT_MS = 24 * 60 * 60 * 1000
 
 const checksSchema = type({
-	// When a playlist file's tracks were all found, and the drive's latest event id from before they were looked up.
-	checked: { "[string]": { event: "bigint", at: "number" } },
+	// By playlist uuid (its drive file's changes on every save): when its tracks were last checked in full.
+	checked: { "[string]": "number" },
 	// Tracks the drive does not list although their data is there: when it was found, and whether it was found again after
 	// PURGE_WAIT_MS.
 	foreign: { "[string]": { at: "number", confirmed: "boolean" } }
 })
 
 const storedFiles = new Set<string>()
-const checked = new Map<string, { event: bigint; at: number }>()
+const checked = new Map<string, number>()
 const foreign = new Map<string, { at: number; confirmed: boolean }>()
 let checksChanged = false
 
@@ -37,8 +37,8 @@ const loadChecks = kvLoadOnce(
 	CHECKS_KV_KEY,
 	checksSchema,
 	stored => {
-		for (const [fileUuid, check] of Object.entries(stored.checked)) {
-			checked.set(fileUuid, check)
+		for (const [playlistUuid, at] of Object.entries(stored.checked)) {
+			checked.set(playlistUuid, at)
 		}
 
 		for (const [uuid, found] of Object.entries(stored.foreign)) {
@@ -105,15 +105,14 @@ function isWithin(at: number, maxAgeMs: number): boolean {
 	return age >= 0 && age < maxAgeMs
 }
 
-// Whether every track of a playlist file was found while the drive stood at `event`, recently enough to trust.
-export function arePlaylistTracksChecked(fileUuid: string, event: bigint): boolean {
-	const check = checked.get(fileUuid)
+export function arePlaylistTracksChecked(playlistUuid: string): boolean {
+	const at = checked.get(playlistUuid)
 
-	return check?.event === event && isWithin(check.at, CHECK_MAX_AGE_MS)
+	return at !== undefined && isWithin(at, CHECK_INTERVAL_MS)
 }
 
-export function notePlaylistTracksChecked(fileUuid: string, event: bigint): void {
-	checked.set(fileUuid, { event, at: Date.now() })
+export function notePlaylistTracksChecked(playlistUuid: string): void {
+	checked.set(playlistUuid, Date.now())
 	checksChanged = true
 }
 
@@ -138,13 +137,15 @@ export function storePlaylistChecks(listed: ReadonlyMap<string, Playlist | null>
 		return
 	}
 
-	const tracks = new Set([...listed.values()].flatMap(playlist => playlist?.files.map(file => file.uuid) ?? []))
+	const playlists = [...listed.values()].filter(playlist => playlist !== null)
+	const playlistUuids = new Set(playlists.map(playlist => playlist.uuid))
+	const tracks = new Set(playlists.flatMap(playlist => playlist.files.map(file => file.uuid)))
 
 	checksChanged = false
 	void kvSetJsonQuiet(
 		CHECKS_KV_KEY,
 		{
-			checked: Object.fromEntries([...checked].filter(([fileUuid]) => listed.has(fileUuid))),
+			checked: Object.fromEntries([...checked].filter(([uuid]) => playlistUuids.has(uuid))),
 			foreign: Object.fromEntries([...foreign].filter(([uuid]) => tracks.has(uuid)))
 		},
 		"audio",

@@ -795,14 +795,14 @@ describe("tracks another account holds", () => {
 
 		const app = await pageLoad()
 
-		sdk.getLastDriveEventId.mockImplementationOnce(() => {
-			const file = saveElsewhere(playlist("p", ["a", "dead", "b"], 2000))
-
-			app.handlePlaylistsDriveEvent({ type: "drive", inner: { type: "fileNew", file }, driveMessageId: 0n })
-
-			return Promise.resolve(driveEventId)
-		})
 		await app.playlistsQueryRead()
+
+		const file = saveElsewhere(playlist("p", ["a", "dead", "b"], 2000))
+
+		app.handlePlaylistsDriveEvent({ type: "drive", inner: { type: "fileNew", file }, driveMessageId: 0n })
+
+		expect(requests().getFile).toBe(0)
+
 		await settle()
 
 		expect(uploads.map(trackUuids)).toEqual([["a", "b"]])
@@ -873,7 +873,13 @@ describe("across page loads", () => {
 		await settle()
 	}
 
-	it("neither downloads an unchanged playlist nor checks its tracks again while nothing in the drive changed", async () => {
+	const DAY_MS = 24 * 60 * 60 * 1000
+
+	function checkedTracks(): string[] {
+		return sdk.getFile.mock.calls.map(call => call[0] as string)
+	}
+
+	it("neither downloads an unchanged playlist nor checks its tracks again", async () => {
 		saveElsewhere(playlist("p", ["a", "b"]))
 
 		await load()
@@ -893,55 +899,98 @@ describe("across page loads", () => {
 		await load()
 		await load()
 
-		expect(sdk.getFile.mock.calls.map(call => call[0] as string)).toEqual(["a", "shared", "slow", "slow"])
+		expect(checkedTracks()).toEqual(["a", "shared", "slow", "slow"])
 		expect(sdk.readFileBytesRange.mock.calls.map(call => (call[0] as { uuid: string }).uuid)).toEqual(["shared", "slow", "slow"])
 	})
 
-	it("checks again after a drive event, without a download", async () => {
+	it("checks a playlist once a day, whatever changes in the drive", async () => {
+		vi.useFakeTimers({ toFake: ["Date"] })
+
+		const start = Date.now()
+
 		saveElsewhere(playlist("p", ["a"]))
 
 		await load()
 		driveEventId++
+		vi.setSystemTime(start + DAY_MS - 1)
+		await load()
+
+		expect(requests()).toMatchObject({ download: 1, getFile: 1 })
+		expect(sdk.getLastDriveEventId).not.toHaveBeenCalled()
+
+		vi.setSystemTime(start + DAY_MS)
 		await load()
 
 		expect(requests()).toMatchObject({ download: 1, getFile: 2 })
 	})
 
-	it("checks again a day later: expired trash leaves without a drive event", async () => {
+	it("does not check a playlist again within the day because it was saved", async () => {
+		saveElsewhere(playlist("p", ["a"]))
+		await load()
+
+		saveElsewhere(playlist("p", ["a", "b"], 2000))
+		await load()
+
+		expect(requests()).toMatchObject({ download: 2, getFile: 1 })
+	})
+
+	it("keeps a time for each playlist", async () => {
+		vi.useFakeTimers({ toFake: ["Date"] })
+
+		const start = Date.now()
+
+		saveElsewhere(playlist("p", ["a"]))
+		await load()
+
+		vi.setSystemTime(start + DAY_MS / 2)
+		saveElsewhere(playlist("q", ["b"]))
+		await load()
+
+		expect(checkedTracks()).toEqual(["a", "b"])
+
+		vi.setSystemTime(start + DAY_MS)
+		await load()
+
+		expect(checkedTracks()).toEqual(["a", "b", "a"])
+
+		vi.setSystemTime(start + (DAY_MS / 2) * 3)
+		await load()
+
+		expect(checkedTracks()).toEqual(["a", "b", "a", "b"])
+	})
+
+	it("checks again when the clock was set back since", async () => {
 		vi.useFakeTimers({ toFake: ["Date"] })
 		saveElsewhere(playlist("p", ["a"]))
 
 		await load()
-		vi.setSystemTime(Date.now() + 25 * 60 * 60 * 1000)
+		vi.setSystemTime(Date.now() - DAY_MS)
 		await load()
 
 		expect(requests().getFile).toBe(2)
 	})
 
-	it("goes by the event from before the checks", async () => {
-		saveElsewhere(playlist("p", ["a"]))
-		sdk.getFile.mockImplementationOnce((uuid: string) => {
-			driveEventId++
-
-			return Promise.resolve({ uuid })
-		})
+	it("counts a check whose cleanup uploaded", async () => {
+		saveElsewhere(playlist("p", ["a", "dead"]))
+		unowned.add("dead")
 
 		await load()
 		await load()
 
-		expect(requests().getFile).toBe(2)
+		expect(uploads.map(trackUuids)).toEqual([["a"]])
+		expect(checkedTracks()).toEqual(["a", "dead"])
 	})
 
-	it("checks only the playlist that is new", async () => {
-		saveElsewhere(playlist("p", ["a"]))
+	it("does not count one that cleaned up but left a track unanswered", async () => {
+		saveElsewhere(playlist("p", ["flaky", "dead"]))
+		unowned.add("dead")
+		sdk.getFile.mockImplementationOnce(() => Promise.reject(new Error("blip")))
+
+		await load()
 		await load()
 
-		// Under the same event id, so only the file's uuid tells.
-		saveElsewhere(playlist("q", ["b"]))
-		driveEventId--
-		await load()
-
-		expect(sdk.getFile.mock.calls.map(call => call[0] as string)).toEqual(["a", "b"])
+		expect(uploads.map(trackUuids)).toEqual([["flaky"]])
+		expect(checkedTracks()).toEqual(["flaky", "dead", "flaky"])
 	})
 
 	it("does not count checks that failed, nor a cleanup that did not upload", async () => {
@@ -954,18 +1003,19 @@ describe("across page loads", () => {
 		await load()
 		await load()
 
-		expect(sdk.getFile.mock.calls.map(call => call[0] as string).sort()).toEqual(["dead", "dead", "flaky", "flaky"])
+		expect(checkedTracks().sort()).toEqual(["dead", "dead", "flaky", "flaky"])
 		expect(uploads.map(trackUuids)).toEqual([[]])
 	})
 
-	it("checks as before when the event id cannot be read", async () => {
+	it("checks again over a row of another shape", async () => {
 		saveElsewhere(playlist("p", ["a"]))
-		sdk.getLastDriveEventId.mockRejectedValue(new Error("blip"))
+		await load()
 
+		kv.store.rows.set("audio.v1.playlists.checks", { checked: { p: { event: 1n, at: Date.now() } }, foreign: {} })
 		await load()
 		await load()
 
-		expect(requests()).toMatchObject({ download: 1, getFile: 2 })
+		expect(requests().getFile).toBe(2)
 	})
 
 	it("drops the rows of a file that left the listing, and downloads a stored one that no longer parses", async () => {

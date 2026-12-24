@@ -13,7 +13,6 @@ const {
 	uploadFileBytes,
 	getFile,
 	readFileBytesRange,
-	getLastDriveEventId,
 	subscribeToSocket,
 	socket
 } = vi.hoisted(() => {
@@ -28,7 +27,6 @@ const {
 		uploadFileBytes: vi.fn(),
 		getFile: vi.fn(),
 		readFileBytesRange: vi.fn(),
-		getLastDriveEventId: vi.fn(),
 		subscribeToSocket: vi.fn((callback: (event: SocketEvent) => void) => {
 			socket.emit = callback
 
@@ -47,7 +45,6 @@ vi.mock("@/lib/sdk/client", () => ({
 		uploadFileBytes,
 		getFile,
 		readFileBytesRange,
-		getLastDriveEventId,
 		subscribeToSocket
 	}
 }))
@@ -160,7 +157,6 @@ beforeEach(() => {
 	getFile.mockImplementation((uuid: string) => Promise.resolve(fakeJsonFile(uuid as UuidStr)))
 	// A file the drive no longer lists has no data left either.
 	readFileBytesRange.mockImplementation(() => Promise.reject(new ErrorWithDTO(sdkErrorDTO("FileChunkNotFound", "404"))))
-	getLastDriveEventId.mockImplementation(() => Promise.resolve(1n))
 
 	// The sync markers and the parsed-playlist memo are module state that outlives a test; each test
 	// starts from none, as a page load does, under a live socket.

@@ -148,10 +148,10 @@ function safeJsonParse(bytes: Uint8Array): unknown {
 }
 
 // Dead-track existence checks + the resulting cleanup persist run AT MOST ONCE per playlist per tab
-// session; a page reload (which a full sign-out already forces — see performLogout) resets this. The next
-// session skips them too while playlistRecords.ts still vouches for the playlist's file: a complete check less
-// than a day old, with no drive event since. A playlist joins only once its checks completed; `pruning` holds
-// the ones whose checks are still out.
+// session; a page reload (which a full sign-out already forces — see performLogout) resets this. Across
+// sessions playlistRecords.ts keeps when each playlist was last checked, and one checked within a day is
+// skipped. A playlist joins only once its checks completed; `pruning` holds the ones whose checks are still
+// out.
 const prunedThisSession = new Set<string>()
 const pruning = new Set<string>()
 
@@ -290,7 +290,8 @@ function checkTrack(file: PlaylistFile, existence: TrackExistence): Promise<Trac
 	return check
 }
 
-// Resolves whether every track was found, so the playlist's file needs no check while the drive stays as it is.
+// Resolves whether the check counts across sessions: every track got an answer, and the dead ones are gone from the
+// playlist's file, as deadByPlaylist ends with the page.
 async function prunePass(playlist: Playlist, existence: TrackExistence): Promise<boolean> {
 	try {
 		const checks = await Promise.all(playlist.files.map(file => checkTrack(file, existence)))
@@ -299,10 +300,12 @@ async function prunePass(playlist: Playlist, existence: TrackExistence): Promise
 			playlist.files.filter((file, index) => checks[index] === "dead" && added?.has(file.uuid) !== true).map(file => file.uuid)
 		)
 
+		const answered = checks.every(check => check !== "unknown")
+
 		prunedThisSession.add(playlist.uuid)
 
 		if (deadUuids.size === 0) {
-			return checks.every(check => check === "alive")
+			return answered
 		}
 
 		deadByPlaylist.set(playlist.uuid, deadUuids)
@@ -311,7 +314,7 @@ async function prunePass(playlist: Playlist, existence: TrackExistence): Promise
 		// since is kept, and a playlist deleted since stays deleted. The dead set is read under the lock, so a
 		// track added back while this waited stays. The listed row is patched before the upload, so a failed
 		// cleanup upload still leaves the dead tracks out of the list; an unfilled cache is left alone.
-		await mutatePlaylist(
+		const cleaned = await mutatePlaylist(
 			playlist.uuid,
 			() => (deletedSinceChecked(playlist.uuid) ? null : (syncedPlaylist(playlist.uuid) ?? storedPlaylist(playlist.uuid))),
 			current => {
@@ -327,40 +330,25 @@ async function prunePass(playlist: Playlist, existence: TrackExistence): Promise
 			},
 			{ patchCache: false }
 		)
+
+		return answered && cleaned !== null
 	} catch (error) {
 		log.warn("audio", "playlist dead-track cleanup persist failed", { uuid: playlist.uuid, error })
+
+		return false
 	} finally {
 		pruning.delete(playlist.uuid)
 		addedDuringPass.delete(playlist.uuid)
 	}
-
-	return false
 }
 
-// The drive's latest event id, or null when it cannot be read: the checks then run and count for this session only.
-async function lastDriveEventId(): Promise<bigint | null> {
-	try {
-		return await sdkApi.getLastDriveEventId()
-	} catch (error) {
-		log.warn("audio", "drive event id read failed", error)
-
-		return null
-	}
-}
-
-async function runPrunePasses(unchecked: readonly (readonly [string, Playlist])[]): Promise<void> {
-	// Read before the checks, so a deletion while they run still moves the drive past it.
-	const event = await lastDriveEventId()
+async function runPrunePasses(unchecked: readonly Playlist[]): Promise<void> {
 	const existence: TrackExistence = new Map()
 
 	await Promise.all(
-		unchecked.map(async ([fileUuid, playlist]) => {
-			if (event !== null && arePlaylistTracksChecked(fileUuid, event)) {
-				prunedThisSession.add(playlist.uuid)
-				pruning.delete(playlist.uuid)
-				addedDuringPass.delete(playlist.uuid)
-			} else if ((await prunePass(playlist, existence)) && event !== null) {
-				notePlaylistTracksChecked(fileUuid, event)
+		unchecked.map(async playlist => {
+			if (await prunePass(playlist, existence)) {
+				notePlaylistTracksChecked(playlist.uuid)
 				storePlaylistChecks(parsedByFileUuid)
 			}
 		})
@@ -371,12 +359,18 @@ async function runPrunePasses(unchecked: readonly (readonly [string, Playlist])[
 // once its rows are in the cache, so the cleanup's cache patch neither cancels that read nor finds an
 // unfilled cache to collapse to one row.
 function startPrunePasses(parsed: ReadonlyMap<string, Playlist | null>): void {
-	const unchecked: (readonly [string, Playlist])[] = []
+	const unchecked: Playlist[] = []
 
-	for (const [fileUuid, playlist] of parsed) {
-		if (playlist !== null && playlist.files.length > 0 && !prunedThisSession.has(playlist.uuid) && !pruning.has(playlist.uuid)) {
+	for (const playlist of parsed.values()) {
+		if (
+			playlist !== null &&
+			playlist.files.length > 0 &&
+			!prunedThisSession.has(playlist.uuid) &&
+			!pruning.has(playlist.uuid) &&
+			!arePlaylistTracksChecked(playlist.uuid)
+		) {
 			pruning.add(playlist.uuid)
-			unchecked.push([fileUuid, playlist])
+			unchecked.push(playlist)
 		}
 	}
 

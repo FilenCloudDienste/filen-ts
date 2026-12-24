@@ -17,7 +17,6 @@ const {
 	uploadFileBytes,
 	getFile,
 	readFileBytesRange,
-	getLastDriveEventId,
 	deleteFilePermanently
 } = vi.hoisted(() => ({
 	createDirectory: vi.fn(),
@@ -27,7 +26,6 @@ const {
 	uploadFileBytes: vi.fn(),
 	getFile: vi.fn(),
 	readFileBytesRange: vi.fn(),
-	getLastDriveEventId: vi.fn(),
 	deleteFilePermanently: vi.fn()
 }))
 
@@ -42,7 +40,6 @@ vi.mock("@/lib/sdk/client", () => ({
 		uploadFileBytes,
 		getFile,
 		readFileBytesRange,
-		getLastDriveEventId,
 		deleteFilePermanently
 	}
 }))
@@ -141,7 +138,6 @@ beforeEach(() => {
 	vi.clearAllMocks()
 	// A file the drive no longer lists has no data left either.
 	readFileBytesRange.mockRejectedValue(sdkErrorDTO("FileChunkNotFound", "404"))
-	getLastDriveEventId.mockResolvedValue(1n)
 })
 
 describe("getPlaylistsDirectoryUuid", () => {
