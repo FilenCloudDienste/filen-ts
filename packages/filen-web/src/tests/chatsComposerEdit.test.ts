@@ -9,7 +9,8 @@ vi.mock("@/lib/sdk/client", () => ({ sdkApi: { editMessage: editMessageOp } }))
 vi.mock("@/queries/client", () => ({ queryClient: new QueryClient() }))
 
 import { useChatComposerStore } from "@/features/chats/store/useChatComposer"
-import { beginMessageEdit, endMessageEdit } from "@/features/chats/lib/composerEdit"
+import { beginMessageEdit, endMessageEdit, settleMessageEdit } from "@/features/chats/lib/composerEdit"
+import type { ChatComposerMode } from "@/features/chats/lib/composer.logic"
 import { editMessage } from "@/features/chats/lib/messageActions"
 import { mockChat, mockChatMessage } from "@/tests/fixtures/sdk"
 
@@ -37,6 +38,16 @@ function entry() {
 beforeEach(() => {
 	useChatComposerStore.setState({ entries: {} })
 })
+
+function openEdit(): Extract<ChatComposerMode, { kind: "edit" }> {
+	const mode = entry()?.mode
+
+	if (mode?.kind !== "edit") {
+		throw new Error("no edit is open")
+	}
+
+	return mode
+}
 
 describe("beginMessageEdit / endMessageEdit", () => {
 	it("restores the typed draft once the edit ends", () => {
@@ -107,22 +118,29 @@ describe("beginMessageEdit / endMessageEdit", () => {
 		useChatComposerStore.getState().setDraft(CHAT, "typed before")
 
 		beginMessageEdit(CHAT, message("edit-1-1-1", "old text"))
+
+		const first = openEdit()
+
 		// Cancelled while the save was in flight, then typing resumed.
 		endMessageEdit(CHAT)
 		useChatComposerStore.getState().setDraft(CHAT, "typed after")
 
-		endMessageEdit(CHAT, "edit-1-1-1")
+		settleMessageEdit(CHAT, first, "old text", "old text")
 
+		expect(entry()?.mode).toEqual({ kind: "new" })
 		expect(entry()?.draft).toBe("typed after")
 
 		// Moved on to another message's edit: the first save must not end it.
 		beginMessageEdit(CHAT, message("edit-2-2-2", "other"))
-		endMessageEdit(CHAT, "edit-1-1-1")
 
-		expect(entry()?.mode.kind).toBe("edit")
+		const second = openEdit()
+
+		settleMessageEdit(CHAT, first, "other", "other")
+
+		expect(entry()?.mode).toBe(second)
 		expect(entry()?.draft).toBe("other")
 
-		endMessageEdit(CHAT, "edit-2-2-2")
+		settleMessageEdit(CHAT, second, "other", "other")
 
 		expect(entry()?.draft).toBe("typed after")
 	})

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { beforeEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { createElement } from "react"
 import { act, fireEvent, render, screen } from "@testing-library/react"
 import { QueryClient } from "@tanstack/react-query"
@@ -21,8 +21,12 @@ const {
 	deleteDraft,
 	saveDraftDebounced,
 	enqueueChatMessage,
+	editMessage,
 	signOut
 } = vi.hoisted(() => ({
+	editMessage: vi.fn<(chat: unknown, message: { uuid: string; message?: string }, text: string) => Promise<{ status: "success" }>>(() =>
+		Promise.resolve({ status: "success" })
+	),
 	enqueueChatMessage: vi.fn(() => Promise.resolve(true)),
 	signOut: { held: false },
 	navigate: vi.fn(),
@@ -32,7 +36,7 @@ const {
 	// the default here is a subscriber whose isPremium is false, as it is for every subscription-only account.
 	state: { isOnline: true, subs: [{ activated: true }] as { activated: boolean }[], isPremium: false },
 	preflightAttachments: vi.fn<(files: File[]) => Promise<File[]>>(files => Promise.resolve(files)),
-	uploadAttachment: vi.fn<(file: File) => Promise<{ status: "success"; url: string }>>(),
+	uploadAttachment: vi.fn<(file: File) => Promise<{ status: "success"; url: string } | { status: "cancelled" }>>(),
 	toastError: vi.fn()
 }))
 
@@ -41,6 +45,7 @@ vi.mock("@/lib/useIsOnline", () => ({ useIsOnline: () => state.isOnline }))
 vi.mock("@/queries/account", () => ({ useAccountQuery: () => ({ data: { isPremium: state.isPremium, subs: state.subs } }) }))
 vi.mock("@/features/chats/lib/attachments", () => ({ preflightAttachments, uploadAttachment }))
 vi.mock("@/features/chats/lib/sync", () => ({ enqueueChatMessage }))
+vi.mock("@/features/chats/lib/messageActions", () => ({ editMessage }))
 vi.mock("@/lib/signOutPending", async importOriginal => ({
 	...(await importOriginal<typeof import("@/lib/signOutPending")>()),
 	signOutWritesHeld: () => signOut.held
@@ -181,6 +186,21 @@ describe("Composer — dropping files", () => {
 
 		expect(toastError).toHaveBeenCalledWith("Couldn't attach clip.mp4", { description: "Network error" })
 	})
+
+	it("says nothing about an upload the user cancelled, and leaves the draft alone", async () => {
+		uploadAttachment.mockImplementationOnce(() => Promise.resolve({ status: "cancelled" }))
+
+		const root = renderComposer()
+
+		act(() => {
+			useChatComposerStore.getState().setDraft(CHAT.uuid, "typed")
+		})
+		await dropFile(root)
+
+		expect(uploadAttachment).toHaveBeenCalledTimes(1)
+		expect(toastError).not.toHaveBeenCalled()
+		expect(useChatComposerStore.getState().entries[CHAT.uuid]?.draft).toBe("typed")
+	})
 })
 
 // Pasting files into the message field attaches them through the drop's gate; a paste with text stays a text paste.
@@ -249,6 +269,123 @@ const EDITED = mockChatMessage({
 	message: "old text"
 })
 
+describe("Composer — an upload that finishes around an edit", () => {
+	function deferredUploads(): ((url: string) => Promise<void>)[] {
+		const settle: ((url: string) => Promise<void>)[] = []
+
+		uploadAttachment.mockImplementation(
+			() =>
+				new Promise(resolve => {
+					settle.push(async url => {
+						await act(async () => {
+							resolve({ status: "success", url })
+							await Promise.resolve()
+						})
+					})
+				})
+		)
+
+		return settle
+	}
+
+	function current() {
+		return useChatComposerStore.getState().entries[CHAT.uuid]
+	}
+
+	function typeDraft(text: string): void {
+		act(() => {
+			useChatComposerStore.getState().reset(CHAT.uuid)
+			useChatComposerStore.getState().setDraft(CHAT.uuid, text)
+		})
+	}
+
+	function startEdit(): void {
+		act(() => {
+			beginMessageEdit(CHAT.uuid, EDITED)
+		})
+	}
+
+	function cancelEdit(): void {
+		fireEvent.click(screen.getByRole("button", { name: "Cancel edit" }))
+	}
+
+	it("adds the links to the draft put aside for the edit, not to the edited message", async () => {
+		const settle = deferredUploads()
+		const root = renderComposer()
+
+		typeDraft("look at this")
+		await act(async () => {
+			fireEvent.drop(root, { dataTransfer: { files: [new File(["x"], "a.mp4"), new File(["y"], "b.mp4")] } })
+			await Promise.resolve()
+		})
+		startEdit()
+		saveDraftDebounced.mockClear()
+		await settle[1]?.("https://filen.io/d/b")
+		await settle[0]?.("https://filen.io/d/a")
+
+		expect(current()?.draft).toBe("old text")
+		// The disk mirror skips an edit, so the put-aside draft is written with its links right away.
+		expect(saveDraftDebounced).toHaveBeenLastCalledWith(CHAT.uuid, "look at this https://filen.io/d/b https://filen.io/d/a")
+
+		cancelEdit()
+
+		expect(current()?.mode.kind).toBe("new")
+		expect(current()?.draft).toBe("look at this https://filen.io/d/b https://filen.io/d/a")
+	})
+
+	it("counts an edit begun during the quota pre-flight as begun after the upload", async () => {
+		let passPreflight: (files: File[]) => void = () => undefined
+
+		preflightAttachments.mockImplementationOnce(
+			() =>
+				new Promise(resolve => {
+					passPreflight = resolve
+				})
+		)
+
+		const settle = deferredUploads()
+		const root = renderComposer()
+
+		typeDraft("")
+		await dropFile(root)
+		startEdit()
+		await act(async () => {
+			passPreflight([new File(["x"], "clip.mp4")])
+			await Promise.resolve()
+		})
+		await settle[0]?.("https://filen.io/d/a")
+
+		expect(current()?.draft).toBe("old text")
+
+		cancelEdit()
+
+		expect(current()?.draft).toBe("https://filen.io/d/a")
+	})
+
+	it("adds the link to the edit the attachment was started in, but not to a later edit of the same message", async () => {
+		const settle = deferredUploads()
+		const root = renderComposer()
+
+		typeDraft("")
+		startEdit()
+		await dropFile(root)
+		await settle[0]?.("https://filen.io/d/a")
+
+		expect(current()?.draft).toBe("old text https://filen.io/d/a")
+
+		await dropFile(root)
+		cancelEdit()
+		startEdit()
+		await settle[1]?.("https://filen.io/d/b")
+
+		expect(current()?.draft).toBe("old text")
+
+		cancelEdit()
+
+		expect(current()?.draft).toBe("https://filen.io/d/b")
+	})
+})
+
 describe("Composer — attach menu on a free account", () => {
 	it("opens with the reason and an Upgrade to the plans instead of the attach entries", async () => {
 		state.subs = []
@@ -309,6 +446,187 @@ describe("Composer — editing", () => {
 		fireEvent.click(screen.getByRole("button", { name: "Cancel edit" }))
 
 		expect(useChatComposerStore.getState().entries[CHAT.uuid]?.draft).toBe("a reply in progress")
+	})
+})
+
+describe("Composer — while an edit is saving", () => {
+	const OTHER_CHAT: Chat = { ...CHAT, uuid: "chat-3333-3333-3333-333333333333" }
+
+	function composerOf(chat: Chat) {
+		return createElement(Composer, { chat, messages: [], nonConfirmedUuids: new Set<string>(), onSent: vi.fn() })
+	}
+
+	function field(): HTMLElement {
+		return screen.getByRole("textbox", { name: "Message" })
+	}
+
+	function type(value: string): void {
+		fireEvent.change(field(), { target: { value } })
+	}
+
+	async function pressEnter(): Promise<void> {
+		await act(async () => {
+			fireEvent.keyDown(field(), { key: "Enter", code: "Enter" })
+			await Promise.resolve()
+		})
+	}
+
+	function deferredEdits(): (() => Promise<void>)[] {
+		const settle: (() => Promise<void>)[] = []
+
+		editMessage.mockImplementation(
+			() =>
+				new Promise(resolve => {
+					settle.push(async () => {
+						await act(async () => {
+							resolve({ status: "success" })
+							await Promise.resolve()
+						})
+					})
+				})
+		)
+
+		return settle
+	}
+
+	function current() {
+		return useChatComposerStore.getState().entries[CHAT.uuid]
+	}
+
+	beforeEach(() => {
+		useChatComposerStore.setState({ entries: {} })
+	})
+
+	afterEach(() => {
+		useChatComposerStore.setState({ entries: {} })
+	})
+
+	it("still sends in the same and in another conversation", async () => {
+		deferredEdits()
+		beginMessageEdit(CHAT.uuid, EDITED)
+
+		const { rerender } = render(composerOf(CHAT))
+
+		type("new text")
+		await pressEnter()
+		expect(editMessage).toHaveBeenCalledTimes(1)
+
+		fireEvent.keyDown(field(), { key: "Escape", code: "Escape" })
+		type("hello")
+		await pressEnter()
+		expect(enqueueChatMessage).toHaveBeenCalledWith(expect.objectContaining({ chat: CHAT, content: "hello" }))
+
+		rerender(composerOf(OTHER_CHAT))
+		type("hello there")
+		await pressEnter()
+		expect(enqueueChatMessage).toHaveBeenCalledWith(expect.objectContaining({ chat: OTHER_CHAT, content: "hello there" }))
+	})
+
+	it("saves a message once per save, without holding up the edit of another", async () => {
+		const settle = deferredEdits()
+		const second = { ...EDITED, uuid: "edit-1111-1111-1111-111111111111" as const, message: "second" }
+
+		beginMessageEdit(CHAT.uuid, EDITED)
+		render(composerOf(CHAT))
+		type("new text")
+		await pressEnter()
+		await pressEnter()
+		expect(editMessage).toHaveBeenCalledTimes(1)
+
+		act(() => {
+			beginMessageEdit(CHAT.uuid, second)
+		})
+		type("second changed")
+		await pressEnter()
+		expect(editMessage).toHaveBeenCalledTimes(2)
+
+		// The first save landing must neither end the second edit nor release its guard.
+		await settle[0]?.()
+		expect(current()?.draft).toBe("second changed")
+		await pressEnter()
+		expect(editMessage).toHaveBeenCalledTimes(2)
+
+		await settle[1]?.()
+		expect(current()?.mode.kind).toBe("new")
+	})
+
+	it("keeps what was typed after the save began, now editing the saved text", async () => {
+		const settle = deferredEdits()
+
+		beginMessageEdit(CHAT.uuid, EDITED)
+		render(composerOf(CHAT))
+		type("new text")
+		await pressEnter()
+		type("new text and more")
+
+		const nonce = current()?.focusNonce
+
+		await settle[0]?.()
+
+		expect(current()?.draft).toBe("new text and more")
+		expect(current()?.mode).toMatchObject({ kind: "edit", message: { uuid: EDITED.uuid, message: "new text" } })
+		// No refocus: it would move the caret to the end.
+		expect(current()?.focusNonce).toBe(nonce)
+
+		// Back to the original wording is a change against the saved text.
+		type("old text")
+		await pressEnter()
+		expect(editMessage).toHaveBeenCalledTimes(2)
+		expect(editMessage.mock.calls[1]?.[1]).toMatchObject({ message: "new text" })
+		await settle[1]?.()
+
+		expect(current()?.mode.kind).toBe("new")
+		expect(current()?.draft).toBe("")
+	})
+
+	it("adds an attachment started in the edit to it after a save kept the edit open", async () => {
+		const settle = deferredEdits()
+		let finishUpload: (outcome: { status: "success"; url: string }) => void = () => undefined
+
+		uploadAttachment.mockImplementationOnce(
+			() =>
+				new Promise(resolve => {
+					finishUpload = resolve
+				})
+		)
+		beginMessageEdit(CHAT.uuid, EDITED)
+
+		const { container } = render(composerOf(CHAT))
+
+		await dropFile(container.firstElementChild as HTMLElement)
+		type("new text")
+		await pressEnter()
+		type("new text and more")
+		await settle[0]?.()
+		await act(async () => {
+			finishUpload({ status: "success", url: "https://filen.io/d/a" })
+			await Promise.resolve()
+		})
+
+		expect(current()?.draft).toBe("new text and more https://filen.io/d/a")
+	})
+
+	it("keeps the same message's edit open when it was cancelled and opened again, now editing the saved text", async () => {
+		const settle = deferredEdits()
+
+		beginMessageEdit(CHAT.uuid, EDITED)
+		render(composerOf(CHAT))
+		type("new text")
+		await pressEnter()
+		fireEvent.keyDown(field(), { key: "Escape", code: "Escape" })
+		act(() => {
+			beginMessageEdit(CHAT.uuid, EDITED)
+		})
+		await settle[0]?.()
+
+		expect(current()?.draft).toBe("old text")
+		expect(current()?.mode).toMatchObject({ kind: "edit", message: { uuid: EDITED.uuid, message: "new text" } })
+
+		// The text it opened with is a change against the saved one.
+		await pressEnter()
+		expect(editMessage).toHaveBeenCalledTimes(2)
+		expect(editMessage.mock.calls[1]?.[1]).toMatchObject({ message: "new text" })
+		expect(editMessage.mock.calls[1]?.[2]).toBe("old text")
 	})
 })
 
@@ -407,6 +725,93 @@ describe("Composer — mention suggestions", () => {
 
 		expect(screen.queryByRole("listbox")).toBeNull()
 		expect(useChatComposerStore.getState().entries[PARTICIPANT_CHAT.uuid]?.draft).toBe("hi @al")
+	})
+
+	function activeOption(input: HTMLElement): number {
+		return screen.getAllByRole("option").findIndex(option => option.id === input.getAttribute("aria-activedescendant"))
+	}
+
+	it("starts every new token on its first option", () => {
+		const input = openMentions()
+
+		fireEvent.keyDown(input, { key: "ArrowDown" })
+		fireEvent.keyDown(input, { key: "Enter" })
+		expect(screen.queryByRole("listbox")).toBeNull()
+
+		fireEvent.change(input, { target: { value: "hi @alfred@filen.io @al" } })
+		expect(activeOption(input)).toBe(0)
+
+		// The very same token again, as after a send: the earlier choice must not come back with it.
+		fireEvent.change(input, { target: { value: "hi @al" } })
+		expect(activeOption(input)).toBe(0)
+
+		fireEvent.keyDown(input, { key: "ArrowDown" })
+		fireEvent.change(input, { target: { value: ":smi" } })
+		expect(activeOption(input)).toBe(0)
+	})
+
+	it("starts on the first option of another conversation's open token", () => {
+		const other: Chat = { ...PARTICIPANT_CHAT, uuid: "chat-4444-4444-4444-444444444444" }
+
+		useChatComposerStore.getState().setDraft(other.uuid, "hi @al")
+
+		const props = { messages: [], nonConfirmedUuids: new Set<string>(), onSent: vi.fn() }
+		const { rerender } = render(createElement(Composer, { ...props, chat: PARTICIPANT_CHAT }))
+		const input = screen.getByRole("textbox", { name: "Message" })
+
+		fireEvent.change(input, { target: { value: "hi @al" } })
+		fireEvent.keyDown(input, { key: "ArrowDown" })
+		expect(activeOption(input)).toBe(1)
+
+		rerender(createElement(Composer, { ...props, chat: other }))
+		expect(activeOption(input)).toBe(0)
+	})
+
+	it("steps from the highlighted row after the list for one token got shorter", () => {
+		const participants = ["ala", "alb", "alc", "ald"].map((name, index) =>
+			mockChatParticipant({ userId: BigInt(index + 2), email: `${name}@filen.io` })
+		)
+		const props = { messages: [], nonConfirmedUuids: new Set<string>(), onSent: vi.fn() }
+		const { rerender } = render(createElement(Composer, { ...props, chat: { ...PARTICIPANT_CHAT, participants } }))
+		const input = screen.getByRole("textbox", { name: "Message" })
+
+		fireEvent.change(input, { target: { value: "@al" } })
+		fireEvent.keyDown(input, { key: "ArrowUp" })
+		expect(activeOption(input)).toBe(3)
+
+		rerender(createElement(Composer, { ...props, chat: { ...PARTICIPANT_CHAT, participants: participants.slice(0, 3) } }))
+		expect(activeOption(input)).toBe(2)
+
+		fireEvent.keyDown(input, { key: "ArrowDown" })
+		expect(activeOption(input)).toBe(0)
+	})
+
+	it("closes while the field is unfocused and opens again with it, unless Escape closed it", () => {
+		const input = openMentions()
+
+		act(() => {
+			input.blur()
+		})
+		expect(screen.queryByRole("listbox")).toBeNull()
+		expect(input.getAttribute("aria-expanded")).toBe("false")
+
+		act(() => {
+			input.focus()
+		})
+		expect(screen.getAllByRole("option")).toHaveLength(2)
+
+		fireEvent.keyDown(input, { key: "Escape" })
+		act(() => {
+			input.blur()
+			input.focus()
+		})
+		expect(screen.queryByRole("listbox")).toBeNull()
+	})
+
+	it("keeps the field focused on a press on the list's own edge", () => {
+		openMentions()
+
+		expect(fireEvent.mouseDown(screen.getByRole("listbox"))).toBe(false)
 	})
 
 	it("completes an option picked with the pointer", () => {

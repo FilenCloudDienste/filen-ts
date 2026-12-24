@@ -106,7 +106,8 @@ export async function preflightAttachments(files: File[]): Promise<File[]> {
 // runUpload's own VoidActionOutcome doesn't carry — a thin sibling rather than a signature change to
 // that shared, separately-tested helper), then a straight link create: the upload is a fresh file under
 // a unique name, so it cannot already carry a link and the status read would be a wasted round trip.
-export async function uploadAttachment(file: File): Promise<AttachmentOutcome> {
+// "cancelled": the user stopped the upload in the transfers panel, which is no failure to report.
+export async function uploadAttachment(file: File): Promise<AttachmentOutcome | { status: "cancelled" }> {
 	const parent = await attemptOp(getDotFilenSubdir(CHAT_UPLOADS_DIR_NAME))
 
 	if (parent.status === "error") {
@@ -140,7 +141,9 @@ export async function uploadAttachment(file: File): Promise<AttachmentOutcome> {
 	} catch (e) {
 		const dto = asErrorDTO(e)
 
-		settleTransferFailure(store, transferId, dto)
+		if (settleTransferFailure(store, transferId, dto)) {
+			return { status: "cancelled" }
+		}
 
 		if (isStorageRefusal(dto)) {
 			reactToStorageRefusal()

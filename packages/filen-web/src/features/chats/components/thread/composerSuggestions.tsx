@@ -52,6 +52,10 @@ export function ComposerSuggestions({
 			ref={listboxRef}
 			id={listboxId}
 			role="listbox"
+			// A press on the padding or the scrollbar must not blur the textarea, which would close the list.
+			onMouseDown={event => {
+				event.preventDefault()
+			}}
 			className={cn(
 				"absolute bottom-full left-0 z-10 mb-2 max-h-64 w-72 max-w-full overflow-y-auto rounded-2xl bg-popover p-1 shadow-lg",
 				SURFACE_RING

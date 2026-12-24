@@ -33,6 +33,7 @@ import {
 	lastEditableOwnMessage,
 	pastedFiles,
 	NEW_MODE,
+	type ChatComposerMode,
 	type ComposerKeys,
 	type TriggerQuery
 } from "@/features/chats/lib/composer.logic"
@@ -42,7 +43,13 @@ import { EmojiPicker } from "@/features/chats/components/thread/emojiPicker"
 import { chatTitle } from "@/features/chats/lib/sort"
 import { useChatComposerEntry, useChatComposerStore } from "@/features/chats/store/useChatComposer"
 import { deleteDraft, loadDraft, saveDraftDebounced } from "@/features/chats/lib/drafts"
-import { beginMessageEdit, endMessageEdit } from "@/features/chats/lib/composerEdit"
+import {
+	appendToPreEditDraft,
+	beginMessageEdit,
+	endMessageEdit,
+	openMessageEdit,
+	settleMessageEdit
+} from "@/features/chats/lib/composerEdit"
 import { AttachDriveDialog } from "@/features/chats/components/thread/attachDriveDialog"
 import { ComposerModeBanner } from "@/features/chats/components/thread/composerModeBanner"
 import { ComposerSuggestions, type ComposerSuggestionList } from "@/features/chats/components/thread/composerSuggestions"
@@ -129,7 +136,8 @@ export function Composer({
 	const textareaRef = useRef<HTMLTextAreaElement | null>(null)
 	const fileInputRef = useRef<HTMLInputElement | null>(null)
 	const [caret, setCaret] = useState(0)
-	const [activeIndex, setActiveIndex] = useState(0)
+	// The row the arrow keys moved to, held with the token it was chosen for: any other token starts on its first row.
+	const [arrowed, setArrowed] = useState<{ key: string; index: number } | null>(null)
 	// Count, not a boolean: file-input/drag-drop can hand over several files at once, each its own
 	// independent upload (mirrors drive's startUploads fan-out — one failing file never blocks the
 	// rest); the attach affordances stay disabled while ANY of them is still in flight.
@@ -138,10 +146,14 @@ export function Composer({
 	// Escape closes an open popover WITHOUT touching the draft; cleared on the next keystroke so a fresh
 	// token re-opens it.
 	const [manualClose, setManualClose] = useState(false)
+	// The popover shows only while the field has focus. Apart from manualClose, so an Escape outlasts a refocus.
+	const [blurred, setBlurred] = useState(false)
 	// Selection to restore after a store-driven value change (mention/emoji insert, a line break, inline code) lands in
 	// the DOM.
 	const pendingSelectionRef = useRef<{ start: number; end: number } | null>(null)
 	const sendingRef = useRef(false)
+	// The messages whose edit is being saved. Apart from sendingRef: a save waits on the network, a send must not.
+	const savingEditsRef = useRef(new Set<string>())
 	// Hold the live chat so the typing "stopped" cleanup keys on chatUuid only — the chat prop's identity
 	// changes on every conversation-list cache patch (a socket update mints a new object), which must NOT
 	// fire a premature "up" mid-typing. Written in an effect (not during render — React Compiler forbids
@@ -152,10 +164,16 @@ export function Composer({
 	const [transform] = useState(textFieldTransform)
 	const [transformRoot, setTransformRoot] = useState<HTMLDivElement | null>(null)
 
+	// A changed draft opens the suggestions afresh: the same token can come back (after a send, or retyped).
+	function resetSuggestions(): void {
+		setManualClose(false)
+		setArrowed(null)
+	}
+
 	useEffect(() => {
 		transform.attach(textareaRef.current, (value, selection) => {
 			pendingSelectionRef.current = selection
-			setManualClose(false)
+			resetSuggestions()
 			setDraft(chatUuid, value)
 		})
 	})
@@ -166,14 +184,19 @@ export function Composer({
 		mention !== null ? filterMentionParticipants(chat.participants, mention.query, sender?.id).slice(0, MENTION_LIMIT) : []
 	const emoji = mention === null ? activeEmojiQuery(draft, caret) : null
 	const emojiItems: EmojiSuggestion[] = emoji !== null ? searchEmoji(emoji.query, EMOJI_LIMIT) : []
-	const suggestList: ComposerSuggestionList | null = manualClose
-		? null
-		: mention !== null && mentionItems.length > 0
-			? { kind: "mention", items: mentionItems }
-			: emoji !== null && emojiItems.length > 0
-				? { kind: "emoji", items: emojiItems }
-				: null
+	const suggestList: ComposerSuggestionList | null =
+		manualClose || blurred
+			? null
+			: mention !== null && mentionItems.length > 0
+				? { kind: "mention", items: mentionItems }
+				: emoji !== null && emojiItems.length > 0
+					? { kind: "emoji", items: emojiItems }
+					: null
 	const suggestCount = suggestList !== null ? suggestList.items.length : 0
+	const trigger = mention ?? emoji
+	const suggestKey =
+		suggestList !== null && trigger !== null ? `${chatUuid}:${suggestList.kind}:${String(trigger.start)}:${trigger.query}` : null
+	const activeIndex = arrowed?.key === suggestKey ? arrowed.index : 0
 	const safeIndex = suggestCount > 0 ? Math.min(activeIndex, suggestCount - 1) : 0
 	const listboxId = useId()
 
@@ -299,7 +322,7 @@ export function Composer({
 	// Emptying the input keeps an edit open (unlike mobile): ending it would put the pre-edit draft back
 	// into the field under the key still deleting, and an empty edit cannot be saved anyway.
 	function onChange(event: React.ChangeEvent<HTMLTextAreaElement>): void {
-		setManualClose(false)
+		resetSuggestions()
 		setDraft(chatUuid, event.target.value)
 		setCaret(event.target.selectionStart)
 
@@ -309,7 +332,7 @@ export function Composer({
 
 	function applyReplacement(next: { value: string; caret: number }): void {
 		pendingSelectionRef.current = { start: next.caret, end: next.caret }
-		setManualClose(false)
+		resetSuggestions()
 		setDraft(chatUuid, next.value)
 	}
 
@@ -336,6 +359,12 @@ export function Composer({
 		applyReplacement(insertEmojiAt(draft, start, end, text))
 	}
 
+	function moveActive(step: 1 | -1): void {
+		if (suggestKey !== null) {
+			setArrowed({ key: suggestKey, index: (safeIndex + step + suggestCount) % suggestCount })
+		}
+	}
+
 	function selectActive(): void {
 		if (suggestList?.kind === "mention" && mention !== null) {
 			const participant = mentionItems[safeIndex]
@@ -359,8 +388,18 @@ export function Composer({
 	// Appends a just-created attachment url to whichever draft is live AT THE TIME it resolves — reads
 	// fresh store state rather than closing over the render's own `draft`, since an upload can easily
 	// outlive several keystrokes (or, for a multi-file drop, several sibling uploads finishing out of
-	// order — each append must stack on the LATEST value, never clobber a concurrent one).
-	function insertAttachmentUrl(url: string): void {
+	// order — each append must stack on the LATEST value, never clobber a concurrent one). An edit begun since the
+	// attachment was started (`startedIn`) holds another message's text: the url goes to the draft put aside for it,
+	// saved here because the disk mirror skips an edit.
+	function insertAttachmentUrl(url: string, startedIn: ChatComposerMode | undefined): void {
+		const putAside = appendToPreEditDraft(chatUuid, url, startedIn)
+
+		if (putAside !== null) {
+			saveDraftDebounced(chatUuid, putAside)
+
+			return
+		}
+
 		const current = useChatComposerStore.getState().entries[chatUuid]?.draft ?? ""
 		setDraft(chatUuid, appendAttachmentUrl(current, url))
 	}
@@ -368,7 +407,7 @@ export function Composer({
 	// One file → one upload → one link → one append. Every step is confirm-then-patch with an
 	// errorLabel toast (attachments.ts's own header comment); a premium-gate rejection that gets past the
 	// isPro pre-gate surfaces the SERVER's own label here, unaltered.
-	async function attachLocalFile(file: File): Promise<void> {
+	async function attachLocalFile(file: File, startedIn: ChatComposerMode | undefined): Promise<void> {
 		setUploadingCount(count => count + 1)
 
 		// .finally() rather than try/finally: the compiler can't compile a try without a catch.
@@ -376,12 +415,16 @@ export function Composer({
 			setUploadingCount(count => count - 1)
 		})
 
+		if (outcome.status === "cancelled") {
+			return
+		}
+
 		if (outcome.status === "error") {
 			toast.error(t("chatComposerAttachFileFailed", { name: file.name }), { description: errorLabel(outcome.dto) })
 			return
 		}
 
-		insertAttachmentUrl(outcome.url)
+		insertAttachmentUrl(outcome.url, startedIn)
 	}
 
 	async function attachLocalFiles(files: FileList | File[]): Promise<void> {
@@ -392,12 +435,15 @@ export function Composer({
 			return
 		}
 
+		// Read before the pre-flight, during which an edit can begin as well.
+		const startedIn = openMessageEdit(chatUuid)
+
 		// The pre-flight's quota read counts as an upload in flight, so a second drop during it is refused
 		// too. Each file's own count is taken before this one is released.
 		setUploadingCount(count => count + 1)
 
 		for (const file of await preflightAttachments(picked)) {
-			void attachLocalFile(file)
+			void attachLocalFile(file, startedIn)
 		}
 
 		setUploadingCount(count => count - 1)
@@ -445,17 +491,25 @@ export function Composer({
 	}
 
 	async function submit(): Promise<void> {
-		if (sendingRef.current || !canSend(draft)) {
+		if (!canSend(draft)) {
 			return
 		}
 
 		const normalized = draft.trim()
 
-		// EDIT — online-best-effort, NOT queued. Keep the text visible while saving; restore on failure.
+		// EDIT — online-best-effort, NOT queued. The text stays in the field while saving, and on failure.
 		if (mode.kind === "edit") {
-			sendingRef.current = true
-			const outcome = await editMessage(chat, mode.message, normalized)
-			sendingRef.current = false
+			const messageUuid = mode.message.uuid
+
+			if (savingEditsRef.current.has(messageUuid)) {
+				return
+			}
+
+			savingEditsRef.current.add(messageUuid)
+
+			const outcome = await editMessage(chat, mode.message, normalized).finally(() => {
+				savingEditsRef.current.delete(messageUuid)
+			})
 
 			if (outcome.status === "error") {
 				toast.error(errorLabel(outcome.dto))
@@ -463,12 +517,12 @@ export function Composer({
 				return
 			}
 
-			endMessageEdit(chatUuid, mode.message.uuid)
+			settleMessageEdit(chatUuid, mode, draft, normalized)
 
 			return
 		}
 
-		if (sender === undefined) {
+		if (sendingRef.current || sender === undefined) {
 			return
 		}
 
@@ -528,14 +582,14 @@ export function Composer({
 		if (suggestCount > 0) {
 			if (event.key === "ArrowDown") {
 				event.preventDefault()
-				setActiveIndex(index => (index + 1) % suggestCount)
+				moveActive(1)
 
 				return
 			}
 
 			if (event.key === "ArrowUp") {
 				event.preventDefault()
-				setActiveIndex(index => (index - 1 + suggestCount) % suggestCount)
+				moveActive(-1)
 
 				return
 			}
@@ -628,7 +682,7 @@ export function Composer({
 		const next = wrapInlineCode(draft, field.selectionStart, field.selectionEnd)
 
 		pendingSelectionRef.current = { start: next.selectionStart, end: next.selectionEnd }
-		setManualClose(false)
+		resetSuggestions()
 		setDraft(chatUuid, next.value)
 	}
 
@@ -792,7 +846,11 @@ export function Composer({
 						onPaste={onPaste}
 						onClick={syncCaret}
 						onSelect={syncCaret}
+						onFocus={() => {
+							setBlurred(false)
+						}}
 						onBlur={() => {
+							setBlurred(true)
 							// Leaving the input ends the typing burst (mobile fires "up" onBlur).
 							signalStopped(chat)
 						}}
@@ -859,7 +917,7 @@ export function Composer({
 						setAttachDriveOpen(false)
 					}}
 					onAttached={url => {
-						insertAttachmentUrl(url)
+						insertAttachmentUrl(url, openMessageEdit(chatUuid))
 						setAttachDriveOpen(false)
 					}}
 				/>

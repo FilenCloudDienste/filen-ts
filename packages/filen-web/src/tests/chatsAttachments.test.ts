@@ -378,6 +378,20 @@ describe("uploadAttachment", () => {
 		expect(getFileLinkStatus).not.toHaveBeenCalled()
 		expect(createFileLink).not.toHaveBeenCalled()
 	})
+
+	it("reports a cancelled upload as cancelled, leaving no transfer row and creating no link", async () => {
+		createDirectory.mockResolvedValueOnce(mockDir("dot-filen")).mockResolvedValueOnce(mockDir("chat-uploads"))
+		uploadFile.mockRejectedValueOnce({
+			species: "sdk",
+			kind: "Cancelled",
+			label: "Operation was cancelled",
+			message: "Operation was cancelled"
+		})
+
+		expect(await uploadAttachment(mockBrowserFile())).toEqual({ status: "cancelled" })
+		expect(useTransfersStore.getState().transfers).toEqual([])
+		expect(createFileLink).not.toHaveBeenCalled()
+	})
 })
 
 describe("attachExistingDriveItem", () => {
