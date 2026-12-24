@@ -64,6 +64,36 @@ describe("sheet session: cells merged", () => {
 		session.close()
 	})
 
+	it("keeps each row's own alignment when it merges across", async () => {
+		const { session, info } = await openFixture({
+			sheets: [
+				{
+					name: "One",
+					body:
+						'<sheetData><row r="1"><c r="A1" s="2"><v>1</v></c></row>' +
+						'<row r="2"><c r="A2"><v>2</v></c><c r="B2" s="2"/></row></sheetData>'
+				}
+			],
+			styles: STYLES.replace('<cellXfs count="2">', '<cellXfs count="3">').replace(
+				"</cellXfs>",
+				'<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment horizontal="left"/></xf></cellXfs>'
+			)
+		})
+		const sheet = info.sheets[0]!.id
+
+		changeOf(await session.command({ type: "merge.cells", sheet, ranges: [range(0, 0, 1, 1)], mode: "across" }))
+
+		const saved = parts(await savedBytes(session))
+		const sheetXml = saved["xl/worksheets/sheet1.xml"] ?? ""
+
+		expect(sheetXml).toContain('<c r="A1" s="2"><v>1</v></c><c r="B1" s="2"/>')
+		expect(sheetXml).toContain('<c r="A2"><v>2</v></c>')
+		expect(sheetXml).not.toContain('r="B2" s=')
+		expect(sheetXml).toContain('<mergeCell ref="A1:B1"/><mergeCell ref="A2:B2"/>')
+		expect(saved["xl/styles.xml"]).not.toContain('horizontal="center"')
+		session.close()
+	})
+
 	it("refuses to cut through a merge, a table or an array formula, and on a protected sheet", async () => {
 		const { session, info } = await openFixture({
 			sheets: [
@@ -138,8 +168,12 @@ describe("sheet session: cells merged at scale", () => {
 		session.close()
 	})
 
-	it("merges a hundred thousand rows across, every cell centred, and undo takes it all back", async () => {
-		const { session, info, bytes } = await openFixture({ sheets: [{ name: "One", body: "<sheetData/>" }] })
+	it("merges a hundred thousand rows across, every cell in its row's first format, and undo takes it all back", async () => {
+		const rows = Array.from({ length: 100_000 }, (_, k) => `<row r="${String(k + 1)}"><c r="A${String(k + 1)}" s="1"/></row>`)
+		const { session, info, bytes } = await openFixture({
+			sheets: [{ name: "One", body: `<sheetData>${rows.join("")}</sheetData>` }],
+			styles: STYLES
+		})
 		const sheet = info.sheets[0]!.id
 		const change = changeOf(await session.command({ type: "merge.cells", sheet, ranges: [range(0, 0, 99_999, 1)], mode: "across" }))
 
@@ -147,7 +181,7 @@ describe("sheet session: cells merged at scale", () => {
 
 		const sheetXml = parts(await savedBytes(session))["xl/worksheets/sheet1.xml"] ?? ""
 
-		expect(sheetXml).toContain('<row r="100000"><c r="A100000" s="2"/><c r="B100000" s="2"/></row>')
+		expect(sheetXml).toContain('<row r="100000"><c r="A100000" s="1"/><c r="B100000" s="1"/></row>')
 		expect(sheetXml).toContain('<mergeCell ref="A100000:B100000"/>')
 
 		changeOf(await session.undo())

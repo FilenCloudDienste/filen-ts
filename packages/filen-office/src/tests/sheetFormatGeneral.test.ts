@@ -1,9 +1,9 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import type { SheetSessionApi, SheetTile } from "../core/sheet/protocol"
 import { defineSheetFeature } from "../core/sheet/registry"
 import type { XlsxDocument } from "../core/xlsx/edit/document"
 import { inThreadSheetHost } from "../dom/sheet/host"
-import { IMMEDIATE, buildFixture, cells } from "./sheetSessionFixtures"
+import { IMMEDIATE, buildFixture, cells, tileTexts } from "./sheetSessionFixtures"
 import { STYLES, type Fixture } from "./xlsxWriteFixtures"
 
 async function open(fixture: Fixture): Promise<{ session: SheetSessionApi; sheet: number }> {
@@ -55,6 +55,49 @@ describe("General values in tiles", () => {
 		expect(values.has("0,2")).toBe(false)
 		expect(values.has("1,1")).toBe(false)
 		expect(tile.layers?.general?.decimal).toBe(".")
+		session.close()
+	})
+
+	it("carries the result shown over a stale stored one, whatever the file stores", async () => {
+		// Volatile formulas and their dependent are calculated again after open: from a number, a text and an error.
+		const { session, sheet } = await open({
+			sheets: [
+				{
+					name: "One",
+					body:
+						'<sheetData><row r="1"><c r="A1"><f>OFFSET(B1,0,0)/3</f><v>0.111111111111111</v></c><c r="B1"><v>2</v></c>' +
+						'<c r="C1"><f>A1*2</f><v>0.222222222222</v></c><c r="D1" t="str"><f>OFFSET(B1,0,0)/3</f><v>old</v></c>' +
+						'<c r="E1" t="e"><f>OFFSET(B1,0,0)/3</f><v>#N/A</v></c><c r="F1"><f>B1/7</f><v>0.5</v></c>' +
+						'<c r="G1"><f>IF(OFFSET(B1,0,0)=2,"two",1)</f><v>1</v></c></row></sheetData>'
+				}
+			]
+		})
+		const shown = async (): Promise<SheetTile> => {
+			const tile = (await session.tiles(sheet, Uint32Array.of(0, 0))).tiles[0] as SheetTile
+
+			expect(tileTexts(tile).get("0,0")).toBe("0.666666667")
+
+			return tile
+		}
+		// Results are kept at 15 digits.
+		const expected = [
+			["0,0", 0.666666666666667],
+			["0,1", 2],
+			["0,2", 1.33333333333333],
+			["0,3", 0.666666666666667],
+			["0,4", 0.666666666666667],
+			// Nothing volatile: the file's result is what shows.
+			["0,5", 0.5]
+		]
+
+		// Calculated once the session has been quiet a moment: asked for less often than that.
+		expect([...generalValues(await vi.waitFor(shown, { timeout: 5_000, interval: 500 }))]).toEqual(expected)
+
+		// An edit elsewhere leaves the results as they show.
+		const result = await session.command({ type: "cells.set", sheet, cells: cells([[9, 0, "x"]]) })
+
+		expect(result.ok).toBe(true)
+		expect([...generalValues(await shown())]).toEqual(expected)
 		session.close()
 	})
 

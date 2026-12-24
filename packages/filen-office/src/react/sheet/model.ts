@@ -504,6 +504,11 @@ export class SheetGridModel {
 		return this.styles[index] ?? this.styles[0] ?? {}
 	}
 
+	// Whether a look the session named (a query's answer carries none) is known here; the default always is.
+	hasStyle(index: number): boolean {
+		return index === 0 || this.styles[index] !== undefined
+	}
+
 	layout(sheet: SheetId): SheetLayout | null {
 		return this.layouts.get(sheet) ?? null
 	}

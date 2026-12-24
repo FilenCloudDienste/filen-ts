@@ -8,13 +8,12 @@ import {
 	type SheetAxisLayout,
 	type SheetChange,
 	type SheetId,
-	type SheetRange,
-	type SheetRenderStyle
+	type SheetRange
 } from "../../core/sheet/protocol"
 // The axis.fit command's type (erased: no core code comes with it).
 import type {} from "../../core/xlsx/edit/formatFeature"
 import type { SheetGridModel } from "./model"
-import type { TextMeasurer } from "./paint/text"
+import { wrapsText, type TextMeasurer } from "./paint/text"
 import { wrappedCellHeight } from "./rowHeight"
 import { settled } from "./settled"
 import { entryText, regionHoldsTile, type GridTile } from "./tiles"
@@ -297,11 +296,6 @@ export class RowFitter {
 				)
 		}
 	}
-}
-
-// Text drawn over more than one line when it is longer than its cell (paint/cells.ts).
-function wrapsText(style: SheetRenderStyle): boolean {
-	return (style.wrap === true || style.align === "justify" || style.align === "distributed") && (style.rotation ?? 0) === 0
 }
 
 interface MeasuredRows {

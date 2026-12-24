@@ -9,6 +9,7 @@ import type { XlsxDocument } from "./document"
 import { clearFormats } from "./format"
 import { applyBorders } from "./formatBorders"
 import { fitRows } from "./formatHeights"
+import { cellKeyOf } from "./history"
 
 // The formatting the toolbar adds beyond format.apply: borders, what the pickers offer from the workbook, and the
 // values of numbers shown in General (their tile layer), so a narrow cell rounds them as Excel does.
@@ -67,23 +68,23 @@ export function generalValues(context: SheetReadContext<XlsxDocument>, tile: She
 	const general = new Map<number, boolean>()
 	const entries: number[] = []
 	const values: number[] = []
-	const shown = document.state.bind(document)
+	const results = document.shownResults.get(tile.sheet)
 
 	store.forEachCell(
 		{ startRow: tile.firstRow, startCol: tile.firstCol, endRow: tile.firstRow + TILE_ROWS - 1, endCol: tile.firstCol + TILE_COLS - 1 },
 		(row, col, slot) => {
 			const kind = store.kind(slot)
 			const formula = store.formula(slot)
+			const result = formula >= 0 ? results?.get(cellKeyOf(row, col)) : undefined
 			let value: number
 
-			if (kind === CellKind.NUMBER) {
-				value = store.value(slot)
-			} else if (kind === CellKind.EMPTY && formula >= 0) {
-				const result = shown(tile.sheet, row, col).shown
-
-				if (result === undefined || result.error || typeof result.value !== "number") return
+			// The result shown in place of the stored one, as the document shows the cell.
+			if (result !== undefined && (kind === CellKind.EMPTY || result.recalculated === true)) {
+				if (result.error || typeof result.value !== "number") return
 
 				value = result.value
+			} else if (kind === CellKind.NUMBER) {
+				value = store.value(slot)
 			} else {
 				return
 			}

@@ -15,12 +15,29 @@ import { RecordingCanvas } from "./sheetGridCanvas"
 const SHEET = 0
 const PLAIN = 0
 const WRAP = 1
-const STYLES: SheetRenderStyle[] = [{}, { wrap: true }]
+const JUSTIFY = 2
+const UP = 3
+const DOWN = 4
+const SLANTED = 5
+const STACKED = 6
+const WRAP_UP = 7
+const STYLES: SheetRenderStyle[] = [
+	{},
+	{ wrap: true },
+	{ align: "justify" },
+	{ rotation: 90 },
+	{ rotation: -90 },
+	{ rotation: 45 },
+	{ rotation: 255 },
+	{ wrap: true, rotation: 90 }
+]
 const DEFAULT_ROW = 20
 
 interface Sample {
 	readonly texts: readonly string[]
 	readonly wraps?: readonly number[]
+	// Each text's style; without, PLAIN or WRAP as `wraps` says.
+	readonly styles?: readonly number[]
 	readonly indices?: readonly number[]
 }
 
@@ -29,8 +46,8 @@ function measured(chars: number): number {
 	return chars * 14.67 * 0.55
 }
 
-// A tile holding one cell, `text` in the wrapping style.
-function heldTile(row: number, col: number, text: string): GridTile {
+// A tile holding one cell, `text` in the wrapping style unless named.
+function heldTile(row: number, col: number, text: string, style = WRAP): GridTile {
 	return {
 		key: tileKey(SHEET, 0, 0),
 		sheet: SHEET,
@@ -41,7 +58,7 @@ function heldTile(row: number, col: number, text: string): GridTile {
 		positions: Uint16Array.of(tilePosition(row, col)),
 		texts: Int32Array.of(0),
 		inputs: Int32Array.of(-1),
-		styles: Uint32Array.of(WRAP),
+		styles: Uint32Array.of(style),
 		flags: new Uint32Array(1),
 		strings: [text]
 	}
@@ -61,7 +78,7 @@ function fakeModel(
 
 		return Promise.resolve({
 			texts,
-			styles: Uint32Array.from(texts, (_, i) => ((sample?.wraps?.[i] ?? 0) !== 0 ? WRAP : PLAIN)),
+			styles: Uint32Array.from(texts, (_, i) => sample?.styles?.[i] ?? ((sample?.wraps?.[i] ?? 0) !== 0 ? WRAP : PLAIN)),
 			wraps: Uint8Array.from(texts, (_, i) => sample?.wraps?.[i] ?? 0),
 			indices: Uint32Array.from(texts, (_, i) => sample?.indices?.[i] ?? 0)
 		})
@@ -70,6 +87,7 @@ function fakeModel(
 		session: { query },
 		tiles: { peek: (key: number) => held.get(key) },
 		style: (index: number) => STYLES[index] ?? STYLES[0],
+		hasStyle: (index: number) => index < STYLES.length,
 		layout: () => ({ rows: { defaultSize: DEFAULT_ROW }, merges: [] }),
 		merges: () => options.merges ?? [],
 		axes: () => ({ cols: { size: () => (options.colWidth ?? 64) * scale }, scale })
@@ -138,6 +156,56 @@ describe("autofitSizes", () => {
 	it("fits no row to a merged cell's wrapped text", async () => {
 		const samples = new Map([[0, { texts: ["a\nb\nc"], wraps: [1], indices: [1] }]])
 		const { model } = fakeModel(samples, { merges: [{ startRow: 0, startCol: 1, endRow: 1, endCol: 2 }] })
+
+		expect(await fit(model, "rows", [0])).toEqual([Number.NaN])
+	})
+
+	it("wraps justified text as the grid draws it, though the sample names no wrap", async () => {
+		const text = "aaaa bbbb cccc dddd"
+		const samples = new Map([[0, { texts: [text], styles: [JUSTIFY] }]])
+		const { model } = fakeModel(samples, { tiles: [heldTile(0, 0, text, JUSTIFY)], colWidth: 100 })
+
+		expect(await fit(model, "rows", [0])).toEqual([2 * 18 + 2])
+	})
+
+	it("fits a row to turned text's height and a column to its width, wrapped or not", async () => {
+		const text = "Quarterly revenue"
+		const samples = new Map([UP, DOWN, WRAP_UP, SLANTED].map((style, k) => [k, { texts: [text], styles: [style] }]))
+		const { model } = fakeModel(samples, { tiles: [heldTile(2, 0, text, WRAP_UP)] })
+		const rows = await fit(model, "rows", [0, 1, 2, 3])
+		const cols = await fit(model, "cols", [0, 1, 2, 3])
+		const upright = Math.ceil(measured(text.length)) + 2 * TEXT_PADDING
+		const slanted = (measured(text.length) + 18) * Math.SQRT1_2
+
+		expect(rows.slice(0, 3)).toEqual([upright, upright, upright])
+
+		// About one line wide.
+		for (const width of cols.slice(0, 3)) {
+			expect(width).toBeGreaterThanOrEqual(18 + 2 * TEXT_PADDING)
+			expect(width).toBeLessThanOrEqual(18 + 2 * TEXT_PADDING + 3)
+		}
+
+		expect(rows[3]).toBe(Math.ceil(slanted) + 2 * TEXT_PADDING)
+		expect(cols[3]).toBe(Math.ceil(slanted) + 2 * TEXT_PADDING + 2)
+	})
+
+	it("draws turned text's line breaks as nothing, so they add no width to its row", async () => {
+		const { model } = fakeModel(new Map([[0, { texts: ["abcdef\nghijkl"], wraps: [1], styles: [WRAP_UP] }]]))
+
+		expect(await fit(model, "rows", [0])).toEqual([Math.ceil(measured(12)) + 2 * TEXT_PADDING])
+	})
+
+	it("fits stacked text to its characters, one per line", async () => {
+		// A line break shows as nothing, and an astral character (two code units) is one. The widest is a column's width.
+		const { model } = fakeModel(new Map([[0, { texts: ["ab\nc\u{1F600}"], styles: [STACKED] }]]))
+
+		expect(await fit(model, "rows", [0])).toEqual([4 * 18 + 2])
+		expect(await fit(model, "cols", [0])).toEqual([Math.ceil(measured(1)) + 2 * TEXT_PADDING + 2])
+	})
+
+	it("fits no row to a merged cell's turned text", async () => {
+		const samples = new Map([[0, { texts: ["Quarterly revenue", "Stacked"], styles: [UP, STACKED], indices: [1, 1] }]])
+		const { model } = fakeModel(samples, { merges: [{ startRow: 0, startCol: 1, endRow: 9, endCol: 1 }] })
 
 		expect(await fit(model, "rows", [0])).toEqual([Number.NaN])
 	})

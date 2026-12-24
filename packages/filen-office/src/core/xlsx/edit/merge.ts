@@ -221,7 +221,7 @@ export async function mergeCells(
 	}
 
 	const log = new CellLog()
-	const centred = mode === "merge" ? null : new XfPatcher(document, { align: "center" })
+	const centred = mode === "center" ? new XfPatcher(document, { align: "center" }) : null
 	// Written to the store in batches, so a block is rebuilt once per batch rather than once per cell it gains. Merges
 	// do not overlap: no cell is named twice, and none read before its write is pending.
 	const pending: { row: number; col: number; state: CellState }[] = []

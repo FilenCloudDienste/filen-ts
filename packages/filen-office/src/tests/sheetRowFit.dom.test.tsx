@@ -72,6 +72,26 @@ const INDENT_STYLES = WRAP_STYLES.replace('<cellXfs count="3">', '<cellXfs count
 	'<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment wrapText="1" indent="1"/></xf></cellXfs>'
 )
 
+// Styles 2 and 3 turn text by 90 and 45 degrees. A1 is turned, with a 20 pt run after 11 pt text; AZ1 and CZ1 (tiles not
+// held) are turned in looks no cell on screen has.
+const TURNED_BODY = '<sheetFormatPr defaultRowHeight="15"/><sheetData><row r="1"><c r="A1" t="s" s="2"><v>0</v></c></row></sheetData>'
+const FAR_BODY =
+	'<sheetFormatPr defaultRowHeight="15"/><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>flat</t></is></c>' +
+	'<c r="AZ1" t="inlineStr" s="2"><is><t>Quarterly revenue total</t></is></c>' +
+	'<c r="CZ1" t="inlineStr" s="3"><is><t>Quarterly revenue total</t></is></c></row></sheetData>'
+const TURNED_STRINGS =
+	'<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="1" uniqueCount="1"><si>' +
+	'<r><t xml:space="preserve">Big </t></r><r><rPr><sz val="20"/></rPr><t>heading text</t></r></si></sst>'
+const TURNED_STYLES = STYLES.replace('<cellXfs count="2">', '<cellXfs count="4">').replace(
+	"</cellXfs>",
+	[90, 45]
+		.map(
+			degrees =>
+				`<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment textRotation="${String(degrees)}"/></xf>`
+		)
+		.join("") + "</cellXfs>"
+)
+
 // Each mounted model's session, which edits and saves go through.
 const sessions = new WeakMap<SheetGridModel, SheetSessionApi>()
 
@@ -200,6 +220,57 @@ describe("rows fitted to wrapped text", () => {
 		expect(Array.from(fitted.sizes.subarray(0, 2))).toEqual(Array.from(measured?.heights ?? []))
 		// The tile of A5001 is not held: its own three lines, 18 px each, and 2 px.
 		expect(fitted.sizes[2]).toBe(56)
+	})
+
+	it("fits a justified cell to the same height after an edit and on an explicit autofit", async () => {
+		const model = await mount()
+		const sheet = model.getSnapshot().sheet
+
+		await model.command({ type: "format.apply", sheet, ranges: cell(0), patch: { align: "justify" } })
+		await settle()
+		expect(height(model, 0)).toBe(56)
+
+		const fitted = await autofitSizes(model, sheet, "rows", [0], new TextMeasurer(new RecordingCanvas()), "sans-serif")
+
+		expect(Array.from(fitted.sizes)).toEqual([56])
+	})
+
+	it("fits a row and a column to turned text on screen with its rich runs, as the grid draws them", async () => {
+		const model = await mount(TURNED_BODY, TURNED_STYLES, TURNED_STRINGS)
+		const sheet = model.getSnapshot().sheet
+		const measurer = new TextMeasurer(new RecordingCanvas())
+		const rows = await autofitSizes(model, sheet, "rows", [0], measurer, "sans-serif")
+		const cols = await autofitSizes(model, sheet, "cols", [0], measurer, "sans-serif")
+
+		// 4 characters at 11 pt and 12 at 20 pt, 0.55 of the font's pixels each; a text padding of 3 px on both sides.
+		expect(Array.from(rows.sizes)).toEqual([Math.ceil(0.55 * (4 * 14.67 + 12 * 26.67)) + 6])
+		// The 20 pt run's line: 32 px, its paddings and the gridline (rounded up).
+		expect(cols.sizes[0]).toBeGreaterThanOrEqual(40)
+		expect(cols.sizes[0]).toBeLessThanOrEqual(41)
+	})
+
+	it("asks once for the looks of turned text never shown, and for none it holds", async () => {
+		const model = await mount(FAR_BODY, TURNED_STYLES)
+		const sheet = model.getSnapshot().sheet
+		const tiles = vi.spyOn(sessionOf(model), "tiles")
+		const measurer = new TextMeasurer(new RecordingCanvas())
+
+		expect([51, 103].map(col => model.tiles.has(tileKey(sheet, 0, Math.floor(col / TILE_COLS))))).toEqual([false, false])
+
+		await autofitSizes(model, sheet, "cols", [0], measurer, "sans-serif")
+		expect(tiles).not.toHaveBeenCalled()
+
+		const fitted = await autofitSizes(model, sheet, "cols", [0, 51, 103], measurer, "sans-serif")
+		const slanted = (23 * 0.55 * 14.67 + 18) * Math.SQRT1_2
+
+		// One 18 px line upright, 194 px were it flat.
+		expect(fitted.sizes[1]).toBeGreaterThanOrEqual(26)
+		expect(fitted.sizes[1]).toBeLessThanOrEqual(27)
+		expect(fitted.sizes[2]).toBe(Math.ceil(slanted) + 8)
+		expect(tiles).toHaveBeenCalledTimes(1)
+
+		await autofitSizes(model, sheet, "cols", [51, 103], measurer, "sans-serif")
+		expect(tiles).toHaveBeenCalledTimes(1)
 	})
 
 	it("leaves no rejection unhandled when the session closes before the fit answers", async () => {

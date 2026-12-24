@@ -50,6 +50,32 @@ export function textFont(
 	return { css: `${slant}${weight}${String(size)}px ${face.family}, ${family}`, px }
 }
 
+// A line of text, as a multiple of its font's size.
+const LINE_HEIGHT = 1.2
+
+export function lineHeight(px: number): number {
+	return Math.round(px * LINE_HEIGHT)
+}
+
+// Text drawn over more than one line when it is longer than its cell. Turned text stays on one line.
+export function wrapsText(style: SheetRenderStyle): boolean {
+	return (style.wrap === true || style.align === "justify" || style.align === "distributed") && (style.rotation ?? 0) === 0
+}
+
+// The box a line takes turned by `degrees`.
+export function turnedBox(width: number, height: number, degrees: number): { readonly width: number; readonly height: number } {
+	const radians = (degrees * Math.PI) / 180
+	const cos = Math.abs(Math.cos(radians))
+	const sin = Math.abs(Math.sin(radians))
+
+	return { width: width * cos + height * sin, height: width * sin + height * cos }
+}
+
+// The characters stacked text (rotation 255) draws, one per line.
+export function stackedChars(text: string): string[] {
+	return [...text.replace(/\r?\n|\r/gu, "")]
+}
+
 const MEASURE_LIMIT = 8192
 // Font tables kept: every zoom step and loaded face names new fonts, so the least recently used one goes past it.
 const MEASURE_FONTS = 32

@@ -20,7 +20,17 @@ import { CARRY_COLUMNS, paneScreen, type GridView } from "../view"
 import { BorderPainter, strongerLine } from "./borders"
 import { rgb, type GridCanvas } from "./canvas"
 import type { PatternCache } from "./patterns"
-import { layoutText, textFont, type TextLine, type TextMeasurer, type TextRun } from "./text"
+import {
+	layoutText,
+	lineHeight,
+	stackedChars,
+	textFont,
+	turnedBox,
+	wrapsText,
+	type TextLine,
+	type TextMeasurer,
+	type TextRun
+} from "./text"
 
 // The cells layer: per pane (frozen corner, frozen rows, frozen columns, body), gridlines, fills (a cell's own
 // style, else its row's or column's), merged blocks, borders and text. Only cells on screen are visited, so a
@@ -36,7 +46,6 @@ import { layoutText, textFont, type TextLine, type TextMeasurer, type TextRun } 
 
 // Text inset from the cell's edges at 100 %, as Excel draws it.
 export const TEXT_PADDING = 3
-const LINE_HEIGHT = 1.2
 const DESCENT = 0.22
 // Text drawn on a fill the file chose: dark unless the cell says otherwise (the file drew it for paper).
 const PAPER_TEXT = "#000000"
@@ -619,6 +628,19 @@ function horizontal(style: SheetRenderStyle, flags: number, pending: boolean, te
 	return side(readsRightToLeft(style, text) ? "right" : "left", mirrored)
 }
 
+// The rich runs of an entry's text, or null.
+export function textRuns(model: SheetGridModel, tile: SheetTile, entry: number): TextRun[] | null {
+	const raw = ((tile.flags[entry] ?? 0) & CellFlag.RICH) !== 0 ? entryRuns(tile, entry) : null
+
+	if (raw === null) return null
+
+	const runs: TextRun[] = []
+
+	for (let i = 0; i + 1 < raw.length; i += 2) runs.push({ start: raw[i] ?? 0, style: model.style(raw[i + 1] ?? 0) })
+
+	return runs
+}
+
 function cellText(scene: CellScene, lookup: Lookup, row: number, col: number): CellText | null {
 	const { model, sheet } = scene
 	const pending = model.pendingText(sheet, row, col)
@@ -676,20 +698,15 @@ function cellText(scene: CellScene, lookup: Lookup, row: number, col: number): C
 	if (text === "") return null
 
 	const flags = found.tile.flags[found.entry] ?? 0
-	const raw = (flags & CellFlag.RICH) !== 0 ? entryRuns(found.tile, found.entry) : null
-	const runs: TextRun[] | null = raw === null ? null : []
-
-	for (let i = 0; raw !== null && runs !== null && i + 1 < raw.length; i += 2)
-		runs.push({ start: raw[i] ?? 0, style: model.style(raw[i + 1] ?? 0) })
 
 	return {
 		text,
-		runs,
+		runs: textRuns(model, found.tile, found.entry),
 		style,
 		flags,
 		repeat: (flags & CellFlag.REPEAT) !== 0 ? entryRepeat(found.tile, found.entry) : null,
 		align: horizontal(style, flags, false, text, scene.layout.rightToLeft),
-		wrap: style.wrap === true || style.align === "justify" || style.align === "distributed",
+		wrap: wrapsText(style),
 		pending: false,
 		tile: found.tile,
 		entry: found.entry,
@@ -888,10 +905,6 @@ function paintText(
 	if (content !== null) drawText(painters, scene, content, box, left, right)
 }
 
-function lineHeight(px: number): number {
-	return Math.round(px * LINE_HEIGHT)
-}
-
 // Draws a cell's text in `box`, clipped to left..right (its run-on) and the box's height.
 // `laid`: the text's one line as the gridline pass laid it out (it runs on, so it neither wraps nor rotates).
 function drawText(
@@ -952,9 +965,7 @@ function drawCellText(
 	if (laid !== undefined && rotation === 0 && !options.wrap && content.repeat === null) {
 		lines = [laid]
 	} else if (rotation === 255) {
-		lines = [...text.replace(/\r?\n|\r/gu, "")].map(
-			char => layoutText(measurer, char, null, style, { ...options, wrap: false })[0] as TextLine
-		)
+		lines = stackedChars(text).map(char => layoutText(measurer, char, null, style, { ...options, wrap: false })[0] as TextLine)
 	} else {
 		lines = layoutText(measurer, text, runs, style, options)
 	}
@@ -1104,22 +1115,20 @@ function drawRotated(
 
 	const { canvas } = painters
 	const radians = (degrees * Math.PI) / 180
-	const height = lineHeight(line.px)
-	const turnedWidth = Math.abs(line.width * Math.cos(radians)) + Math.abs(height * Math.sin(radians))
-	const turnedHeight = Math.abs(line.width * Math.sin(radians)) + Math.abs(height * Math.cos(radians))
+	const turned = turnedBox(line.width, lineHeight(line.px), degrees)
 	const valign = style.valign ?? "bottom"
 	const cx =
 		align === "right"
-			? box.x + box.width - padding - turnedWidth / 2
+			? box.x + box.width - padding - turned.width / 2
 			: align === "center"
 				? box.x + box.width / 2
-				: box.x + padding + turnedWidth / 2
+				: box.x + padding + turned.width / 2
 	const cy =
 		valign === "top"
-			? box.y + padding + turnedHeight / 2
+			? box.y + padding + turned.height / 2
 			: valign === "center"
 				? box.y + box.height / 2
-				: box.y + box.height - padding - turnedHeight / 2
+				: box.y + box.height - padding - turned.height / 2
 
 	canvas.save()
 	canvas.translate(screenX(scene, cx, 0), cy)
