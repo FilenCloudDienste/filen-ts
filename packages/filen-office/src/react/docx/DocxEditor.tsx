@@ -403,7 +403,7 @@ export function DocxEditor(props: DocxEditorProps) {
 		const y = (layout.tops[caret.page] ?? 0) + (caret.top + caret.height / 2) * zoom + dir * step
 		const index = Math.max(0, Math.min(count - 1, pageAt(layout, y)))
 		const goal = editor.goalX() ?? caret.x
-		const hit = editor.hitTest(index, goal, (y - (layout.tops[index] ?? 0)) / zoom)
+		const hit = editor.geometry.hitTest(index, goal, (y - (layout.tops[index] ?? 0)) / zoom, true)
 
 		container.scrollTop = Math.max(0, container.scrollTop + dir * step)
 
@@ -429,7 +429,7 @@ export function DocxEditor(props: DocxEditorProps) {
 			if (container === null || index < 0 || index >= count) return
 			if (editor.activeStory !== editor.body.session.story.story.index) editor.exitStory()
 
-			const hit = editor.hitTest(index, 0, 0)
+			const hit = editor.geometry.hitTest(index, 0, 0, true)
 
 			if (hit !== undefined) editor.moveTo(hit, false, false)
 

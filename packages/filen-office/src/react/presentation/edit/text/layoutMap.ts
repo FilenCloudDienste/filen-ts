@@ -16,6 +16,7 @@ import {
 	MeasureCache,
 	StyleTable,
 	TextLayout,
+	lineEndX,
 	type TextMeasurer
 } from "../../../../core/text/index"
 import {
@@ -421,22 +422,80 @@ export class LayoutMap {
 
 				if (a > b || (a === b && !(p < end.paragraph && line === last - 1))) continue
 
+				// A selected paragraph end shows as a sliver past the line.
+				const past = p < end.paragraph && line === last - 1 ? this.lineFloat(line, LineFloat.HEIGHT) * 0.25 : 0
+
+				if (this.runsBothWays(line)) {
+					this.fragmentBoxes(line, text, a, b, past, out)
+
+					continue
+				}
+
 				const x1 = this.tester.xAtOffset(this.layout, line, text, a)
 				let x2 = this.tester.xAtOffset(this.layout, line, text, b)
 
-				// A selected paragraph end shows as a sliver past the line.
-				if (p < end.paragraph && line === last - 1) x2 = Math.max(x1, x2) + this.lineFloat(line, LineFloat.HEIGHT) * 0.25
+				if (past > 0) x2 = Math.max(x1, x2) + past
 
-				out.push({
-					x: Math.min(x1, x2),
-					top: this.lineFloat(line, LineFloat.TOP),
-					width: Math.abs(x2 - x1),
-					height: this.lineFloat(line, LineFloat.HEIGHT)
-				})
+				this.box(line, x1, x2, out)
 			}
 		}
 
 		return out
+	}
+
+	private box(line: number, x1: number, x2: number, out: SelectionBox[]): void {
+		out.push({
+			x: Math.min(x1, x2),
+			top: this.lineFloat(line, LineFloat.TOP),
+			width: Math.abs(x2 - x1),
+			height: this.lineFloat(line, LineFloat.HEIGHT)
+		})
+	}
+
+	// Whether `line` is right to left or holds right-to-left text.
+	private runsBothWays(line: number): boolean {
+		if ((this.lineInt(line, LineInt.FLAGS) & LineFlag.RTL) !== 0) return true
+
+		const first = this.lineInt(line, LineInt.FIRST_FRAGMENT)
+
+		for (let f = first; f < first + this.lineInt(line, LineInt.FRAGMENT_COUNT); f++)
+			if ((((this.layout.fragmentInts[f * FRAGMENT_INTS + FragmentInt.INFO] ?? 0) >> FRAGMENT_LEVEL_SHIFT) & 1) === 1) return true
+
+		return false
+	}
+
+	// The boxes of text [a, b) of a line whose text runs both ways: one per fragment, one for the spaces hanging past the
+	// last of them, and a sliver `past` wide for the paragraph's end (at the left of a line running right to left).
+	private fragmentBoxes(line: number, text: string, a: number, b: number, past: number, out: SelectionBox[]): void {
+		const first = this.lineInt(line, LineInt.FIRST_FRAGMENT)
+		let drawn = this.lineInt(line, LineInt.TEXT_START)
+
+		for (let f = first; f < first + this.lineInt(line, LineInt.FRAGMENT_COUNT); f++) {
+			const start = this.layout.fragmentInts[f * FRAGMENT_INTS + FragmentInt.TEXT_START] ?? 0
+			const end = this.layout.fragmentInts[f * FRAGMENT_INTS + FragmentInt.TEXT_END] ?? 0
+			const from = Math.max(start, a)
+			const to = Math.min(end, b)
+
+			drawn = Math.max(drawn, end)
+
+			if (to > from)
+				this.box(line, this.tester.xInFragment(this.layout, f, text, from), this.tester.xInFragment(this.layout, f, text, to), out)
+		}
+
+		const hanging = Math.max(a, drawn)
+
+		if (b > hanging) {
+			const x1 = this.tester.xAtOffset(this.layout, line, text, hanging)
+			const x2 = this.tester.xAtOffset(this.layout, line, text, b)
+
+			if (x1 !== x2) this.box(line, x1, x2, out)
+		}
+
+		if (past === 0) return
+
+		const x = lineEndX(this.layout, line)
+
+		this.box(line, x, (this.lineInt(line, LineInt.FLAGS) & LineFlag.RTL) !== 0 ? x - past : x + past, out)
 	}
 
 	// The line nearest (x, y): containing y, then nearest in x among them (columns), else nearest by distance.

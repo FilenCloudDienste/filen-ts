@@ -3,6 +3,7 @@ export { caseRuns, type CaseRun } from "./caseRuns"
 export { BidiClass, EAST_ASIAN_FLAG, LINE_BREAK_CLASS_MASK, LineBreakClass, PICTOGRAPHIC_UNASSIGNED_FLAG } from "./classes"
 export { LOWERCASE_FLAG, PICTOGRAPHIC_FLAG, UPPERCASE_FLAG, WORD_BREAK_CLASS_MASK, WordBreakClass } from "./classes"
 export {
+	BREAK_FLAGS,
 	DECORATION_FLOATS,
 	DECORATION_INTS,
 	DecorationKind,

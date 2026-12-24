@@ -43,7 +43,7 @@ class ItemSpans {
 	rangeStart = 0
 	rangeEnd = 0
 
-	constructor(part: StoryPart, item: number, map: SourceMap, textLength: number) {
+	constructor(part: StoryPart, item: number, map: SourceMap, empty: number) {
 		const end = part.end(item)
 
 		if (map.pool !== undefined) {
@@ -59,7 +59,7 @@ class ItemSpans {
 			}
 		}
 
-		this.contentStart = this.starts[0] ?? textLength
+		this.contentStart = this.starts[0] ?? empty
 	}
 
 	// The entry of `item`, or the last before it (-1 none).
@@ -142,8 +142,8 @@ function inheritsPreserve(part: StoryPart, node: number): boolean {
 }
 
 // Text offsets of the gaps of `paragraph` (built from `part`, so its sources are items of `part`).
-function layoutOffsets(paragraph: Node, part: StoryPart, item: number, map: SourceMap, textLength: number): Int32Array {
-	const spans = new ItemSpans(part, item, map, textLength)
+function layoutOffsets(paragraph: Node, part: StoryPart, item: number, map: SourceMap, empty: number): Int32Array {
+	const spans = new ItemSpans(part, item, map, empty)
 	const out = new Int32Array(paragraph.content.size + 1)
 	const runs = new Map<number, { texts: ReturnType<typeof runTexts>; index: number; used: number }>()
 	let at = spans.contentStart
@@ -298,9 +298,18 @@ function shadowOffsets(node: Node, shadow: Node): Int32Array {
 }
 
 // The maps between `node` and the text `text` its source laid out (`map`: the source's item map), `shadow`
-// being `node` as built from `part` (the part the layout read) and `item` that paragraph's item there.
-export function offsetMap(node: Node, shadow: Node, part: StoryPart, item: number, text: string, map: SourceMap): OffsetMap {
-	const layout = layoutOffsets(shadow, part, item, map, text.length)
+// being `node` as built from `part` (the part the layout read) and `item` that paragraph's item there. `empty`: where
+// the paragraph stands in the text when it laid out nothing.
+export function offsetMap(
+	node: Node,
+	shadow: Node,
+	part: StoryPart,
+	item: number,
+	text: string,
+	map: SourceMap,
+	empty = text.length
+): OffsetMap {
+	const layout = layoutOffsets(shadow, part, item, map, empty)
 	const toShadow = shadowOffsets(node, shadow)
 	const size = node.content.size
 	const toLayout = new Int32Array(size + 1)

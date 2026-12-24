@@ -1,4 +1,5 @@
 import { readdirSync } from "node:fs"
+import { TextSelection } from "prosemirror-state"
 import { describe, expect, it, vi } from "vitest"
 import { RevisionView, type DocumentLayout, type PageDisplayList } from "@filen/office/core/docx"
 import { bytesSource } from "@filen/office/core/opc"
@@ -563,5 +564,86 @@ describe("lookups by position over evicted pages", () => {
 		expect(restore).not.toHaveBeenCalled()
 		expect(peek.mock.calls.length).toBeLessThanOrEqual(Math.ceil(editor.pageCount / 16) + 1)
 		expect(residents(editor, 0, RESIDENT_MARGIN).outside).toEqual([])
+	})
+
+	it("find a position late in a paragraph of many pages without laying out the pages before it", async () => {
+		const LINES = 1500
+		const { editor } = await pagedEditor(
+			buildDocx({
+				body: `<w:p><w:r>${Array.from({ length: LINES }, (_, k) => `<w:t xml:space="preserve">Line ${k} of the text</w:t><w:br/>`).join("")}</w:r></w:p>${p("After")}`
+			})
+		)
+
+		await settleAll(editor)
+
+		const layout = editor.layout
+		const count = editor.pageCount
+		const geometry = editor.geometry
+		const size = editor.state.doc.child(0).nodeSize
+		// Every page laid out: a walk over all of them.
+		const boxes = new Map<number, unknown>()
+		const positions = [1, 2, size - 1, size]
+
+		for (let page = 0; page < count; page++) {
+			const list = editor.page(page) as PageDisplayList
+			const start = geometry.atLine(list, 0, 0)?.pos ?? 0
+
+			positions.push(start - 1, start, start + 5)
+		}
+
+		for (const pos of positions) for (const affinity of [1, -1] as const) boxes.set(pos * affinity, geometry.locate(pos, affinity))
+
+		expect(count).toBeGreaterThan(3 * RESIDENT_MARGIN)
+		editor.setVisible(count - 2, count - 1)
+		await Promise.resolve()
+
+		const session = editor.body.session
+
+		session.dispatch(session.state.tr.setSelection(TextSelection.create(session.state.doc, size - 200)))
+		editor.setVisible(count - 2, count - 1)
+		await Promise.resolve()
+
+		const restore = vi.spyOn(layout, "restore")
+
+		expect(editor.caret()?.page).toBe(count - 1)
+		editor.snapshot()
+		editor.ends()
+		editor.moveVertical(-1, false)
+		editor.caret()
+		expect(restore).not.toHaveBeenCalled()
+
+		// Away from the pages laid out: the same boxes, with the page or two that show the position laid out alone.
+		for (const pos of positions)
+			for (const affinity of [1, -1] as const) {
+				restore.mockClear()
+				expect(geometry.locate(pos, affinity)).toEqual(boxes.get(pos * affinity))
+				expect(restore.mock.calls.length).toBeLessThanOrEqual(2)
+			}
+
+		restore.mockRestore()
+	})
+
+	it("find a repeated header row on its first page", async () => {
+		const { editor } = await pagedEditor(
+			buildDocx({
+				body:
+					'<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="5000"/></w:tblGrid>' +
+					Array.from(
+						{ length: 1200 },
+						(_, row) => `<w:tr>${row === 0 ? "<w:trPr><w:tblHeader/></w:trPr>" : ""}<w:tc>${p(`row ${row}`)}</w:tc></w:tr>`
+					).join("") +
+					"</w:tbl>"
+			})
+		)
+
+		await settleAll(editor)
+
+		const box = editor.geometry.locate(5)
+
+		expect(editor.pageCount).toBeGreaterThan(2 * RESIDENT_MARGIN)
+		editor.setVisible(editor.pageCount - 1, editor.pageCount - 1)
+		await Promise.resolve()
+		expect(editor.geometry.locate(5)).toEqual(box)
+		expect(box?.page).toBe(0)
 	})
 })

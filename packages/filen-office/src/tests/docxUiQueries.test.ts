@@ -9,8 +9,10 @@ import {
 	docxBookmarks,
 	docxLinkAt,
 	formatDatePicture,
+	tableBorderCaret,
 	tableBorderOf,
 	type DocxCurrentPageSetup,
+	type HitResult,
 	type PagedEditor
 } from "@filen/office/core/docx/paged"
 import { saveDocx } from "@filen/office/core/docx/write"
@@ -383,6 +385,60 @@ describe("table border drags", () => {
 
 		throw new Error(`no border of column ${String(column)}`)
 	}
+
+	it("puts the caret in the border's own table, not in one nested beside it", async () => {
+		const grid = (width: number, ...rows: readonly (readonly string[])[]): string =>
+			`<w:tbl><w:tblPr>${sides}</w:tblPr><w:tblGrid>${`<w:gridCol w:w="${String(width)}"/>`.repeat(2)}</w:tblGrid>` +
+			rows.map(cells => `<w:tr>${cells.map(inner => `<w:tc><w:tcPr/>${inner}</w:tc>`).join("")}</w:tr>`).join("") +
+			"</w:tbl>"
+		const outer = grid(4500, [grid(2142, [p("n1"), p("n2")], [p("n3"), p("n4")]) + p("own"), p("o1") + p("o2") + p("o3")])
+		const { editor } = await pagedEditor(buildDocx({ body: p("Before") + outer + p("After") }))
+		const page = editor.page(0)
+		const line = editor.geometry.locate(at(editor, "n1"), 1)
+
+		if (page === undefined || line === undefined) throw new Error("not laid out")
+
+		let press: { x: number; y: number } | undefined
+
+		// The border between the outer columns, a little to its left and level with the nested table's first row.
+		for (let x = line.x; x < 900 && press === undefined; x++) {
+			const hit = editor.hitObject(0, x, line.top + 4)
+
+			if (hit?.kind === "tableBorder" && hit.pos === 8 && hit.part === "column:0") press = { x, y: line.top + 4 }
+		}
+
+		if (press === undefined) throw new Error("no border")
+
+		const hit = editor.hitObject(0, press.x, press.y)
+		const text = editor.hitTest(0, press.x, press.y)
+
+		if (hit === undefined || text === undefined) throw new Error("no hit")
+
+		const caretAt = tableBorderCaret(editor, hit, text)
+
+		expect(editor.session.state.doc.resolve(caretAt?.pos ?? 0).parent.textContent).toBe("own")
+		editor.select(caretAt as HitResult)
+		expect(await run(editor, { type: "table.column.width", index: 0, twips: 3900 })).toBe(true)
+
+		const widths: unknown[] = []
+
+		editor.session.state.doc.descendants(node => {
+			if (node.type === docxSchema.nodes.table) widths.push(node.attrs["grid"])
+		})
+		expect(widths).toEqual([
+			[3900, 5100],
+			[2142, 2142]
+		])
+
+		// In its own text already: there.
+		const own = editor.hitTest(0, line.x, (editor.geometry.locate(at(editor, "own"), 1)?.top ?? 0) + 4) as HitResult
+
+		expect(tableBorderCaret(editor, hit, own)).toBe(own)
+		// Text outside the table: its first cell; no table there: none.
+		expect(tableBorderCaret(editor, hit, { ...own, pos: 1 })?.pos).toBe(caretAt?.pos)
+		expect(tableBorderCaret(editor, { ...hit, pos: 0 }, own)).toBeUndefined()
+		editor.dispose()
+	})
 
 	it("gives a border's column, widths and direction, and a drag the width that moves it the way it went", async () => {
 		for (const rtl of [false, true]) {

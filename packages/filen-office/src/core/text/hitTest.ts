@@ -141,8 +141,9 @@ export class HitTester {
 		return offset
 	}
 
-	// `beyond`: offset may lie past the fragment's end (the spaces hanging after it), measured on.
-	private xInFragment(layout: TextLayout, f: number, text: string, offset: number, beyond = false): number {
+	// x of `offset` in fragment `f`, its end at the fragment's own end edge (where text runs both ways another one's
+	// start may be elsewhere). `beyond`: offset may lie past the fragment's end (the spaces hanging after it), measured on.
+	xInFragment(layout: TextLayout, f: number, text: string, offset: number, beyond = false): number {
 		const fx = layout.fragmentFloats[f * FRAGMENT_FLOATS] ?? 0
 		const fw = layout.fragmentFloats[f * FRAGMENT_FLOATS + 1] ?? 0
 		const start = layout.fragmentInts[f * FRAGMENT_INTS] ?? 0

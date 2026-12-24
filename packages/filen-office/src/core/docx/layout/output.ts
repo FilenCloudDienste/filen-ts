@@ -143,10 +143,11 @@ export function sectionBreakFlags(type: string | null | undefined): number {
 
 // sourceMarks: what formatting marks need of a source, SOURCE_MARK_FLOATS per source. START and END: the edges of the
 // area its lines are laid out in (column, cell or frame), where a break's rule runs to; STYLE: the text style of its
-// paragraph mark (an integer); ROW: for a ROW_END source, the x of its row's trailing edge, else NaN.
-export const SOURCE_MARK_FLOATS = 4
+// paragraph mark (an integer); ROW: for a ROW_END source, the x of its row's trailing edge, else NaN; PUSHED:
+// how far below its paragraph's top its first line starts (text wrapping around drawings), NaN without that line.
+export const SOURCE_MARK_FLOATS = 5
 
-export const SourceMark = { START: 0, END: 1, STYLE: 2, ROW: 3 } as const
+export const SourceMark = { START: 0, END: 1, STYLE: 2, ROW: 3, PUSHED: 4 } as const
 
 // sourceInts: region, story, item (the first paragraph of a joined group), flags. Line SOURCE values index
 // these; the source's text is what the line's text offsets index.
@@ -678,6 +679,11 @@ export class PageOutput {
 		this.sourceMarks[at + SourceMark.END] = end
 		this.sourceMarks[at + SourceMark.STYLE] = style
 		this.sourceMarks[at + SourceMark.ROW] = row
+	}
+
+	// The first line of the paragraph of `source` starts `pushed` below the paragraph's top.
+	markPushed(source: number, pushed: number): void {
+		this.sourceMarks[source * SOURCE_MARK_FLOATS + SourceMark.PUSHED] = pushed
 	}
 
 	addGraphic(kind: PageGraphic, key: number, layer: Layer, x: number, y: number, width: number, height: number): void {
@@ -1542,6 +1548,9 @@ export class PageDisplayList implements OutputView {
 	// (stackObjects), undefined while the body's objects are its first. Kept with the list: a page laid out again
 	// for an evicted one stacks with the header and footer of that layout.
 	readonly bodyObjects: Int32Array | undefined
+	// An evicted page's: per source, the part of its text its lines showed (the first's start and the last's end; an
+	// empty range, start past end, for none). Undefined for a page with its lines.
+	readonly sourceSpans: Int32Array | undefined
 
 	constructor(
 		output: OutputView,
@@ -1560,11 +1569,13 @@ export class PageDisplayList implements OutputView {
 		shared = false,
 		resident = true,
 		content?: object,
-		bodyObjects?: Int32Array
+		bodyObjects?: Int32Array,
+		sourceSpans?: Int32Array
 	) {
 		this.resident = shared && output instanceof PageDisplayList ? output.resident && resident : resident
 		this.content = content ?? (shared && output instanceof PageDisplayList ? output.content : {})
 		this.bodyObjects = bodyObjects ?? (shared && output instanceof PageDisplayList ? output.bodyObjects : undefined)
+		this.sourceSpans = sourceSpans ?? (shared && output instanceof PageDisplayList ? output.sourceSpans : undefined)
 		this.index = info.index
 		this.number = info.number
 		this.numberText = info.numberText
@@ -1646,7 +1657,8 @@ export class PageDisplayList implements OutputView {
 	}
 
 	// The page without what it shows: its place, number, size and which paragraphs of which parts it holds (sources,
-	// without their text), all an index of the pages reads. Nothing else is kept; the page is laid out again to be read.
+	// without their text, and which part of it: sourceSpans), all an index of the pages reads. Nothing else is kept; the
+	// page is laid out again to be read.
 	evicted(): PageDisplayList {
 		if (!this.resident) return this
 
@@ -1673,8 +1685,33 @@ export class PageDisplayList implements OutputView {
 			},
 			true,
 			false,
-			this.content
+			this.content,
+			undefined,
+			this.spans()
 		)
+	}
+
+	private spans(): Int32Array {
+		const out = new Int32Array(this.sourceCount * 2)
+		const { lineCount, lineInts } = this.text
+
+		for (let source = 0; source < this.sourceCount; source++) out[source * 2] = 1
+
+		for (let line = 0; line < lineCount; line++) {
+			const at = line * LINE_INTS
+			const source = lineInts[at + LineInt.SOURCE] ?? -1
+
+			if (source < 0 || source >= this.sourceCount) continue
+
+			const from = lineInts[at + LineInt.TEXT_START] ?? 0
+			const to = lineInts[at + LineInt.TEXT_END] ?? 0
+			const none = (out[source * 2] ?? 0) > (out[source * 2 + 1] ?? 0)
+
+			out[source * 2] = none ? from : Math.min(out[source * 2] ?? 0, from)
+			out[source * 2 + 1] = none ? to : Math.max(out[source * 2 + 1] ?? 0, to)
+		}
+
+		return out
 	}
 
 	// This evicted page under a new content token: it is to be laid out otherwise than the layout it stood for gave.

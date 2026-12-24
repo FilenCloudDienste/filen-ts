@@ -1,6 +1,7 @@
 import { appendAll } from "../../arrays"
 import type { Node } from "prosemirror-model"
 import {
+	BREAK_FLAGS,
 	FRAGMENT_FLOATS,
 	FRAGMENT_INTS,
 	FRAGMENT_LEVEL_SHIFT,
@@ -14,7 +15,18 @@ import {
 	type HitTester,
 	type TextLayout
 } from "../../text/index"
-import { Region, SOURCE_INTS, SourceFlag, SourceInt, type PageDisplayList } from "../layout/index"
+import {
+	CLIP_FLOATS,
+	CLIP_INTS,
+	Region,
+	SOURCE_INTS,
+	SOURCE_MARK_FLOATS,
+	SourceFlag,
+	SourceInt,
+	SourceMark,
+	type PageDisplayList
+} from "../layout/index"
+import { ref, refItem, refPart } from "../layout/edits"
 import {
 	TURN_INTS,
 	TurnInt,
@@ -29,8 +41,12 @@ import {
 	type TurnMatrix,
 	type TurnedRect
 } from "../layout/turns"
-import type { StoryPart } from "../model/index"
-import type { StoryEdits } from "./edits"
+import { docxSchema } from "../edit/index"
+import { tableMap } from "../edit/tables/map"
+import { Item, type StoryPart } from "../model/index"
+import { NO_TEXT, PageCells, UNMERGED, cellBoxes } from "./cells"
+import type { StoryEdits, TopEntry } from "./edits"
+import { JoinedParagraphs, memberAt, memberOf, type Block, type Located } from "./joined"
 import { offsetMap, type OffsetMap } from "./maps"
 import type { PageIndex } from "./pages"
 
@@ -83,6 +99,8 @@ export interface PageSource {
 	// Pages [first, last] with what they show for a reader that keeps none of them: evicted ones laid out again for it
 	// alone (they stay evicted), a run of them at once. Without it, read() reads each page with page().
 	peek?(first: number, last: number): (PageDisplayList | undefined)[]
+	// The cell (a ref) the pages' boxes with `key` are of (LaidTables.cellOf).
+	cell?(key: number): number | undefined
 }
 
 // Evicted pages read() lays out again in one run from the one asked for (those right after it that are evicted too),
@@ -90,11 +108,36 @@ export interface PageSource {
 const READ_RUN = 16
 const READ_KEPT = 2 * READ_RUN
 
-interface Located {
-	readonly pos: number
-	readonly node: Node
-	readonly shadow: Node
-	readonly part: StoryPart
+// The source lines of a paragraph are laid out under: its own, or that of the first of the paragraphs it is joined to.
+interface Held {
+	readonly part: number
+	readonly item: number
+	readonly entry: TopEntry
+}
+
+// Where the story's lines of a page stand among its table cells and text columns.
+interface LinePlaces {
+	readonly cells: PageCells
+	// Per line: the innermost cell it is in, -1 for none (and for other stories' lines).
+	readonly homes: Int32Array
+	// Per line: the left and right edge of the column it is laid out in, of a table's line those of the outermost table.
+	readonly spans: Float64Array
+	// The text columns, and per line the one it (or its outermost table) stands in, -1 for none: a frame's lines, and
+	// sideways ones.
+	readonly columns: readonly TextColumn[]
+	readonly inColumns: Int32Array
+	// Per box: its cell (a ref) in the model, -1 for one not known.
+	readonly refs: Float64Array
+	// Per cell: whether lines are in it (or in one inside it).
+	readonly filled: Uint8Array
+	// Per line: the top and bottom of what the rows of exact height around it show, undefined when none cuts a line.
+	readonly cuts: Float64Array | undefined
+}
+
+// A column text is laid out in, as far down the page as the story's lines and tables in it go.
+interface TextColumn extends ColumnBox {
+	top: number
+	bottom: number
 }
 
 // The x extent of the column (or table cell column) a line stands in.
@@ -102,6 +145,8 @@ export interface ColumnBox {
 	readonly left: number
 	readonly right: number
 }
+
+const nodes = docxSchema.nodes
 
 // Room drawn for a selected paragraph mark at a line's end.
 const MARK_WIDTH = 5
@@ -146,7 +191,14 @@ export class MarkBoxes {
 interface LineMemo {
 	readonly identity: Float64Array
 	readonly text: string
-	readonly parts: { readonly from: number; readonly to: number; readonly past: boolean; readonly boxes: Float64Array }[]
+	readonly parts: {
+		readonly from: number
+		readonly to: number
+		readonly past: boolean
+		// Of the paragraph the line ends (it may show others joined to it).
+		readonly last: boolean
+		readonly boxes: Float64Array
+	}[]
 	next: LineMemo | undefined
 }
 
@@ -164,6 +216,10 @@ export class PagedGeometry {
 		{ pool: Int32Array; start: number; end: number; text: string; shadow: Node; result: OffsetMap }
 	>()
 	private readonly columns = new WeakMap<PageDisplayList, { group: Int32Array; boxes: ColumnBox[] }>()
+	private readonly places = new WeakMap<PageDisplayList, LinePlaces>()
+	// Per page: the sources repeating a table's header rows (undefined: none).
+	private readonly repeated = new WeakMap<PageDisplayList, { readonly sources: Uint8Array | undefined }>()
+	private readonly joined: JoinedParagraphs
 	private ranges = new WeakMap<PageDisplayList, { range: { from: number; to: number } | undefined }>()
 	// Each page's sources located in the document as it is (null: none), filled as asked for.
 	private locatedOn = new WeakMap<PageDisplayList, (Located | null)[]>()
@@ -195,6 +251,27 @@ export class PagedGeometry {
 		this.pages = pages
 		this.tester = tester
 		this.region = region
+		this.joined = new JoinedParagraphs(story, (block, part, item) => {
+			const entry = story.entries[story.entryAt(block.pos)]
+
+			return entry !== undefined && this.firstShowing({ part, item, entry }) !== undefined
+		})
+	}
+
+	// Whether the story is drawn whole on each page that shows it: a header, a footer or a text box in one.
+	private get repeats(): boolean {
+		const stories = this.story.edits.model.stories
+		let story = stories[this.story.story.story.index] ?? this.story.story.story
+
+		while (story.kind === "textbox") {
+			const parent = stories[story.parent]
+
+			if (parent === undefined) return false
+
+			story = parent
+		}
+
+		return story.kind === "header" || story.kind === "footer"
 	}
 
 	// Runs `fn`, whose lookups by position (locate, markerText, atomText, pageOf...) may read many pages, keeping none of
@@ -248,23 +325,17 @@ export class PagedGeometry {
 	// on one page alone (no page is laid out again for it); else located.
 	pageOf(pos: number): number | undefined {
 		const block = this.textblock(pos)
+		const held = block === undefined ? undefined : this.heldBy(block)
 
-		if (block === undefined) return undefined
-
-		const key = this.story.keyOf(block.pos, block.node)
-		const entry = this.story.entries[this.story.entryAt(block.pos)]
-
-		if (key === undefined || entry === undefined) return undefined
+		if (held === undefined) return undefined
 
 		let found: number | undefined
-		let count = 0
 
-		for (const index of this.index.pagesOf(entry)) {
-			if (!this.shows(index, key.part, key.item)) continue
+		for (const index of this.index.pagesOf(held.entry)) {
+			if (!this.shows(index, held)) continue
+			if (found !== undefined) return this.locate(pos, 1)?.page
 
-			found ??= index
-
-			if (++count > 1) return this.locate(pos, 1)?.page
+			found = index
 		}
 
 		return found
@@ -395,6 +466,7 @@ export class PagedGeometry {
 		this.locatedOn = new WeakMap()
 	}
 
+	// The paragraph `source` shows, the first of them when they are joined (its `group`).
 	private located(page: PageDisplayList, source: number): Located | undefined {
 		this.current()
 
@@ -409,8 +481,8 @@ export class PagedGeometry {
 
 		if (cached !== undefined) return cached ?? undefined
 
-		const found = this.story.paragraphOf(page.sourceParts[source] ?? -1, page.sourceInts[source * SOURCE_INTS + SourceInt.ITEM] ?? -1)
-		const located = found === undefined ? undefined : { pos: found.pos, node: found.node, shadow: found.shadow, part: found.layoutPart }
+		const found = this.joined.paragraph(page.sourceParts[source] ?? -1, page.sourceInts[source * SOURCE_INTS + SourceInt.ITEM] ?? -1)
+		const located = found === undefined ? undefined : this.joined.with(found, page, source)
 
 		values[source] = located ?? null
 
@@ -437,20 +509,31 @@ export class PagedGeometry {
 			}
 		}
 
-		const item = located.shadow.attrs["src"]
-		const result = offsetMap(located.node, located.shadow, located.part, typeof item === "number" ? item : -1, text, {
-			pool: end > start ? pool : undefined,
-			start,
-			end
-		})
+		const result = offsetMap(
+			located.node,
+			located.shadow,
+			located.part,
+			located.item,
+			text,
+			{ pool: end > start ? pool : undefined, start, end },
+			located.group === undefined ? undefined : located.from
+		)
 
 		this.maps.set(located.node, { pool, start, end, text, shadow: located.shadow, result })
 
 		return result
 	}
 
+	// The position text offset `at` of `source` stands for (`located`: what the source shows); where joined paragraphs
+	// meet, the end of the one before it when `before`, else the start of the one after it.
+	private positionAt(page: PageDisplayList, source: number, located: Located, at: number, before: boolean): number {
+		const member = memberAt(located, at, before)
+
+		return member.pos + 1 + (this.mapOf(page, source, member).toPm[at] ?? 0)
+	}
+
 	// The textblock holding `pos` (its position) in the story's document, or the nearest one after it.
-	private textblock(pos: number): { node: Node; pos: number } | undefined {
+	private textblock(pos: number): Block | undefined {
 		const doc = this.story.document
 		const clamped = Math.max(0, Math.min(pos, doc.content.size))
 		const $pos = doc.resolve(clamped)
@@ -474,27 +557,84 @@ export class PagedGeometry {
 		return found
 	}
 
-	// Whether page `index` has a source of this story's paragraph `item` of `part` in the region, read from its sources.
-	private shows(index: number, part: number, item: number): boolean {
+	// Whether page `index` shows `held`, read from its sources.
+	private shows(index: number, held: Held): boolean {
 		const page = this.pages.info?.(index) ?? this.pageAt(index)
 
 		if (page === undefined) return false
 
-		const story = this.story.story.story.index
+		for (let source = 0; source < page.sourceCount; source++) if (this.isSource(page, source, held)) return true
 
-		for (let source = 0; source < page.sourceCount; source++) {
+		return false
+	}
+
+	// The paragraphs (refs) of this story in the region page `index` has sources of.
+	private sourceKeys(index: number): Set<number> {
+		const page = this.pages.info?.(index) ?? this.pageAt(index)
+		const keys = new Set<number>()
+
+		for (let source = 0; source < (page?.sourceCount ?? 0); source++) {
 			const at = source * SOURCE_INTS
 
 			if (
-				page.sourceParts[source] === part &&
-				page.sourceInts[at + SourceInt.ITEM] === item &&
-				page.sourceInts[at + SourceInt.REGION] === this.region &&
-				page.sourceInts[at + SourceInt.STORY] === story
+				page?.sourceInts[at + SourceInt.REGION] === this.region &&
+				page.sourceInts[at + SourceInt.STORY] === this.story.story.story.index
 			)
-				return true
+				keys.add(ref(page.sourceParts[source] ?? -1, page.sourceInts[at + SourceInt.ITEM] ?? -1))
 		}
 
-		return false
+		return keys
+	}
+
+	// The first page showing `held`, undefined for none.
+	private firstShowing(held: Held): number | undefined {
+		return this.index.pagesOf(held.entry).find(index => this.shows(index, held))
+	}
+
+	// The source `block` is laid out under when it is its own (pages may show none of it).
+	private ownSource(block: Block): Held | undefined {
+		const key = this.story.keyOf(block.pos, block.node)
+		const entry = this.story.entries[this.story.entryAt(block.pos)]
+
+		return key === undefined || entry === undefined ? undefined : { part: key.part, item: key.item, entry }
+	}
+
+	// The source of the paragraphs `block` is joined to (their marks hidden), when no page shows one of its own.
+	private joinedSource(block: Block): Held | undefined {
+		for (let before = this.joined.before(block); before !== undefined; before = this.joined.before(before)) {
+			const held = this.ownSource(before)
+			const pages = held === undefined ? [] : this.index.pagesOf(held.entry).filter(index => this.shows(index, held))
+			const page =
+				pages.length === 0
+					? undefined
+					: this.pageAt(pages.find(index => this.pages.info?.(index)?.resident !== false) ?? pages[0] ?? -1)
+
+			if (held === undefined || page === undefined) continue
+
+			for (let source = 0; source < page.sourceCount; source++) {
+				const found = this.isSource(page, source, held) ? this.located(page, source) : undefined
+
+				if (found !== undefined && memberOf(found, block.pos) !== undefined) return held
+			}
+
+			return undefined
+		}
+
+		return undefined
+	}
+
+	// The source the pages show `block` under, undefined for none.
+	private heldBy(block: Block): Held | undefined {
+		const own = this.ownSource(block)
+
+		return own !== undefined && this.firstShowing(own) !== undefined ? own : this.joinedSource(block)
+	}
+
+	// What `source` of `page` shows of `block`, laid out under it.
+	private member(page: PageDisplayList, source: number, block: Block): Located | undefined {
+		const found = this.located(page, source)
+
+		return found?.group === undefined ? found : memberOf(found, block.pos)
 	}
 
 	// Whether `page` has a source of this story in the region, read from its sources.
@@ -511,38 +651,39 @@ export class PagedGeometry {
 	}
 
 	// A line of the paragraph at `block` on the pages shown: its page, source and located paragraph.
-	private sourceOf(block: { node: Node; pos: number }): { page: PageDisplayList; source: number; located: Located } | undefined {
-		const key = this.story.keyOf(block.pos, block.node)
-		const entry = this.story.entries[this.story.entryAt(block.pos)]
+	private sourceOf(block: Block): { page: PageDisplayList; source: number; located: Located } | undefined {
+		const held = this.heldBy(block)
 
-		if (key === undefined || entry === undefined) return undefined
+		if (held === undefined) return undefined
 
-		for (const index of this.index.pagesOf(entry)) {
+		for (const index of this.index.pagesOf(held.entry)) {
 			// A long block's pages without the paragraph are passed over unread (an evicted one is not laid out again).
-			if (!this.shows(index, key.part, key.item)) continue
+			if (!this.shows(index, held)) continue
 
 			const page = this.pageAt(index)
 
 			if (page === undefined) continue
 
 			for (let source = 0; source < page.sourceCount; source++) {
-				const at = source * SOURCE_INTS
-
-				if (
-					page.sourceParts[source] !== key.part ||
-					page.sourceInts[at + SourceInt.ITEM] !== key.item ||
-					page.sourceInts[at + SourceInt.REGION] !== this.region ||
-					page.sourceInts[at + SourceInt.STORY] !== this.story.story.story.index
-				)
-					continue
-
-				const located = this.located(page, source)
+				const located = this.isSource(page, source, held) ? this.member(page, source, block) : undefined
 
 				if (located !== undefined) return { page, source, located }
 			}
 		}
 
 		return undefined
+	}
+
+	// Whether `source` of `page` is `held` (of this story in the region).
+	private isSource(page: PageDisplayList, source: number, held: Held): boolean {
+		const at = source * SOURCE_INTS
+
+		return (
+			page.sourceParts[source] === held.part &&
+			page.sourceInts[at + SourceInt.ITEM] === held.item &&
+			page.sourceInts[at + SourceInt.REGION] === this.region &&
+			page.sourceInts[at + SourceInt.STORY] === this.story.story.story.index
+		)
 	}
 
 	// The story positions page `pageIndex` shows: from its first paragraph's start to its last's end, or
@@ -574,8 +715,10 @@ export class PagedGeometry {
 
 			if (located === undefined) continue
 
+			const last = located.group?.at(-1) ?? located
+
 			from = Math.min(from, located.pos)
-			to = Math.max(to, located.pos + located.node.nodeSize)
+			to = Math.max(to, last.pos + last.node.nodeSize)
 		}
 
 		const range = from === Infinity ? undefined : { from, to }
@@ -591,7 +734,8 @@ export class PagedGeometry {
 		const block = this.textblock(pos)
 		const found = block === undefined ? undefined : this.sourceOf(block)
 
-		if (found === undefined) return ""
+		// Joined paragraphs share the first one's marker.
+		if (found === undefined || (found.located.group !== undefined && found.located.group[0] !== found.located)) return ""
 
 		const start = this.mapOf(found.page, found.source, found.located).toLayout[0] ?? 0
 
@@ -632,19 +776,28 @@ export class PagedGeometry {
 
 		if (block === undefined) return undefined
 
-		const key = this.story.keyOf(block.pos, block.node)
-		const entry = this.story.entries[this.story.entryAt(block.pos)]
+		const own = this.ownSource(block)
 
-		if (key === undefined || entry === undefined) return undefined
+		const found = own === undefined ? undefined : this.locateUnder(own, block, pos, affinity)
 
+		if (found !== undefined || (own !== undefined && this.firstShowing(own) !== undefined)) return found
+
+		const held = this.joinedSource(block)
+
+		return held === undefined ? undefined : this.locateUnder(held, block, pos, affinity)
+	}
+
+	// locateIn() of `pos`, in `block`, among the lines of source `held`.
+	private locateUnder(held: Held, block: Block, pos: number, affinity: Affinity): CaretBox | undefined {
 		const offset = Math.max(0, Math.min(pos - block.pos - 1, block.node.content.size))
+		const pages = this.index.pagesOf(held.entry)
+		const order = this.preferred >= 0 && pages.includes(this.preferred) ? [this.preferred, ...pages] : pages
+		// Its offset in the source's text, once a page laid out tells it (-1).
+		let known = this.repeats ? -1 : this.residentOffset(order, held, block, offset)
 		let fallback: CaretBox | undefined
 
-		const pages = this.index.pagesOf(entry)
-		const order = this.preferred >= 0 && pages.includes(this.preferred) ? [this.preferred, ...pages] : pages
-
 		for (const index of order) {
-			if (!this.shows(index, key.part, key.item)) continue
+			if (!this.shows(index, held) || (known >= 0 && this.passes(index, held, known))) continue
 
 			const page = this.pageAt(index)
 
@@ -655,18 +808,13 @@ export class PagedGeometry {
 			for (let line = 0; line < text.lineCount; line++) {
 				const source = this.storyLine(page, line)
 
-				if (
-					source < 0 ||
-					page.sourceParts[source] !== key.part ||
-					page.sourceInts[source * SOURCE_INTS + SourceInt.ITEM] !== key.item
-				)
-					continue
+				if (source < 0 || !this.isSource(page, source, held)) continue
 
-				const located = this.located(page, source)
+				const at = this.offsetOn(page, source, block, offset)
 
-				if (located === undefined) continue
+				if (at < 0) continue
+				if (!this.repeats) known = at
 
-				const at = this.mapOf(page, source, located).toLayout[offset] ?? 0
 				const start = text.lineInts[line * LINE_INTS + LineInt.TEXT_START] ?? 0
 				const end = text.lineInts[line * LINE_INTS + LineInt.TEXT_END] ?? 0
 				const flags = text.lineInts[line * LINE_INTS + LineInt.FLAGS] ?? 0
@@ -682,6 +830,54 @@ export class PagedGeometry {
 		}
 
 		return fallback
+	}
+
+	// Offset `offset` of `block` in the text of `source`, -1 when the source does not show the block.
+	private offsetOn(page: PageDisplayList, source: number, block: Block, offset: number): number {
+		const located = this.member(page, source, block)
+
+		return located === undefined ? -1 : (this.mapOf(page, source, located).toLayout[offset] ?? 0)
+	}
+
+	// offsetOn() a page of `order` that needs no laying out, when one is evicted (-1: none is, or all are).
+	private residentOffset(order: readonly number[], held: Held, block: Block, offset: number): number {
+		const evicted = (index: number): boolean => this.pages.info?.(index)?.resident === false
+
+		if (!order.some(evicted)) return -1
+
+		for (const index of order) {
+			const page = evicted(index) || !this.shows(index, held) ? undefined : this.pageAt(index)
+
+			if (page === undefined) continue
+
+			for (let source = 0; source < page.sourceCount; source++) {
+				const at = this.isSource(page, source, held) ? this.offsetOn(page, source, block, offset) : -1
+
+				if (at >= 0) return at
+			}
+		}
+
+		return -1
+	}
+
+	// Whether evicted page `index` shows other parts of `held`'s text than the one offset `at` is in (told from
+	// PageDisplayList.sourceSpans; a text with page numbers may differ from page to page).
+	private passes(index: number, held: Held, at: number): boolean {
+		const page = this.pages.info?.(index)
+		const spans = page?.sourceSpans
+
+		if (page === undefined || spans === undefined) return false
+
+		for (let source = 0; source < page.sourceCount; source++) {
+			if (!this.isSource(page, source, held)) continue
+
+			const flags = page.sourceInts[source * SOURCE_INTS + SourceInt.FLAGS] ?? 0
+
+			if ((flags & (SourceFlag.PAGE_FIELDS | SourceFlag.TOTAL_FIELDS)) !== 0) return false
+			if (at >= (spans[source * 2] ?? 0) && at <= (spans[source * 2 + 1] ?? 0)) return false
+		}
+
+		return true
 	}
 
 	private box(page: PageDisplayList, line: number, at: number): CaretBox {
@@ -700,36 +896,466 @@ export class PagedGeometry {
 
 	// ---- points -> positions ------------------------------------------------------------------------------
 
-	// The position under page point (x, y): on the story's line nearest to it.
-	hitTest(pageIndex: number, x: number, y: number): HitResult | undefined {
+	// The position under page point (x, y): on the story's line nearest to it in the table cell the point is in, or in
+	// the text column it is nearest to where columns stand side by side; on another page for a cell whose text ends or
+	// begins there. `fresh`: on this page, passing over the header rows a table repeats unless it shows nothing else.
+	hitTest(pageIndex: number, x: number, y: number, fresh = false): HitResult | undefined {
 		const page = this.pageAt(pageIndex)
 
 		if (page === undefined) return undefined
 
-		const text = page.text
+		const elsewhere = fresh ? undefined : this.textElsewhere(page, x, y)
+
+		if (elsewhere !== undefined) return elsewhere
+
+		const line = this.lineAt(page, x, y, fresh)
+
+		if (line < 0) return fresh ? this.hitTest(pageIndex, x, y) : undefined
+
+		// A sideways line places the point along it in its frame.
+		const matrix = this.matrixOf(page, this.turnOf(page, line))
+
+		return this.atLine(page, line, matrix === undefined ? x : unturnX(matrix, x, y))
+	}
+
+	private lineAt(page: PageDisplayList, x: number, y: number, fresh: boolean): number {
+		const { cells, homes, spans, columns, inColumns, filled, cuts } = this.placesOf(page)
+		const inner = cells.at(x, y)
+		let own = -1
+
+		for (let cell = inner; cell >= 0 && own < 0; cell = cells.parents[cell] ?? -1) {
+			if (filled[cell] === 1) own = this.nearestLine(page, x, y, fresh, other => cells.within(homes[other] ?? -1, cell))
+
+			// A cell without text here: the lines of its table in the same columns, not of the header rows over them.
+			if (own < 0) own = this.nearestLine(page, x, y, true, other => over(cells, homes[other] ?? -1, cell))
+		}
+
+		if (own >= 0 && this.covers(page, own, x, y, cuts)) return own
+
+		let on = this.nearestLine(page, x, y, fresh || inner >= 0)
+
+		if (on < 0) on = this.nearestLine(page, x, y, fresh)
+
+		// On another cell's text running out of it.
+		if (own >= 0) return this.covers(page, on, x, y, cuts) ? on : own
+		if (on < 0) return on
+
+		const box = this.shownBox(page, on, cuts)
+		const { left, right, top, bottom } = columns[inColumns[on] ?? -1] ?? {
+			left: spans[on * 2] ?? 0,
+			right: spans[on * 2 + 1] ?? 0,
+			top: box.y,
+			bottom: box.y + box.height
+		}
+		// Another column standing beside that line's may be nearer.
+		let distance = Math.max(left - x, x - right, 0)
+		let nearest = -1
+
+		columns.forEach((column, index) => {
+			const beside = (column.left >= right || column.right <= left) && column.top < bottom && column.bottom > top
+			const away = Math.max(column.left - x, x - column.right, 0)
+
+			if (!beside || away >= distance) return
+
+			distance = away
+			nearest = index
+		})
+
+		const line = nearest < 0 ? -1 : this.nearestLine(page, x, y, fresh, other => inColumns[other] === nearest)
+
+		return line < 0 ? on : line
+	}
+
+	// Whether point (x, y) is on what the page shows of `line`.
+	private covers(page: PageDisplayList, line: number, x: number, y: number, cuts: Float64Array | undefined): boolean {
+		const { x: left, y: top, width, height } = this.shownBox(page, line, cuts)
+
+		return this.visible(page, line, cuts) && x >= left && x <= left + width && y >= top && y <= top + height
+	}
+
+	// Of the cell at point (x, y) with no text on the page: the end of its text when its row goes on here from the page
+	// before, or its start when that did not fit the page and begins on a later one.
+	private textElsewhere(page: PageDisplayList, x: number, y: number): HitResult | undefined {
+		const { cells, refs, filled, cuts } = this.placesOf(page)
+		const box = cells.boxAt(x, y)
+
+		if (box < 0 || filled[cells.cells[box] ?? box] === 1) return undefined
+		// On another cell's text running into it.
+		if (this.covers(page, this.nearestLine(page, x, y, false), x, y, cuts)) return undefined
+
+		const text = this.cellText(refs[box] ?? -1)
+
+		if (text === undefined) return undefined
+
+		const last = this.locateIn(text.to, 1)
+
+		if (last === undefined || last.page === page.index) return undefined
+		if (last.page < page.index) return { pos: text.to, affinity: 1, page: last.page, line: last.line, atom: false }
+
+		const first = this.locateIn(text.from, 1)
+
+		return first === undefined || first.page <= page.index
+			? undefined
+			: { pos: text.from, affinity: 1, page: first.page, line: first.line, atom: false }
+	}
+
+	// The start and end of the text of cell `cell` (a ref), of a vertical merge's those of the cell starting it.
+	private cellText(cell: number): { readonly from: number; readonly to: number } | undefined {
+		const part = cell < 0 ? undefined : this.story.edits.model.parts[refPart(cell)]
+
+		if (part === undefined) return undefined
+
+		const end = part.end(refItem(cell))
+		let item = refItem(cell) + 1
+
+		while (item < end && part.kind(item) !== Item.Paragraph) item = part.kind(item) === Item.Table ? part.end(item) : item + 1
+
+		const found = item < end ? this.story.paragraphOf(part.index, item) : undefined
+
+		if (found === undefined) return undefined
+
+		const $pos = this.story.document.resolve(found.pos)
+		let depth = $pos.depth
+
+		while (depth > 0 && $pos.node(depth).type !== nodes.table_cell) depth--
+
+		if (depth === 0) return undefined
+
+		const map = tableMap($pos.node(depth - 2), this.story.part, this.story.context.store)
+		const row = $pos.index(depth - 2)
+		const index = $pos.index(depth - 1)
+		const { top } = map.chain(row, index)
+		const first = top === row ? index : map.cellAt(top, map.row(row).starts[index] ?? -1)
+		const node = map.cell(top, first)
+		let from = map.cellPos($pos.before(depth - 2), top, first) + 1
+		let to = from + node.content.size
+
+		// Into its first and last paragraph.
+		for (let child = node.firstChild; child !== null; child = child.isTextblock ? null : child.firstChild) from++
+		for (let child = node.lastChild; child !== null; child = child.isTextblock ? null : child.lastChild) to--
+
+		return { from, to }
+	}
+
+	// The story's line nearest point (x, y) by what lines show on the page, of those `accept` takes, or -1.
+	private nearestLine(page: PageDisplayList, x: number, y: number, fresh: boolean, accept?: (line: number) => boolean): number {
+		const { cuts } = this.placesOf(page)
 		let best = -1
-		let bestX = x
 		let distance = Infinity
 
-		for (let line = 0; line < text.lineCount; line++) {
-			if (this.storyLine(page, line) < 0) continue
+		for (let line = 0; line < page.text.lineCount; line++) {
+			if (this.storyLine(page, line) < 0 || (accept !== undefined && !accept(line)) || (fresh && this.repeatsHeader(page, line)))
+				continue
 
-			// Lines are near by the boxes they cover on the page; a sideways line places the point along it in its frame.
-			const { x: left, y: top, width, height } = this.pageBox(page, line)
+			const { x: left, y: top, width, height } = this.shownBox(page, line, cuts)
 			const dy = y < top ? top - y : y > top + height ? y - top - height : 0
 			const dx = x < left ? left - x : x > left + width ? x - left - width : 0
 			const d = dy * 1000 + dx
 
 			if (d < distance) {
-				const matrix = this.matrixOf(page, this.turnOf(page, line))
-
 				distance = d
 				best = line
-				bestX = matrix === undefined ? x : unturnX(matrix, x, y)
 			}
 		}
 
-		return best < 0 ? undefined : this.atLine(page, best, bestX)
+		return best
+	}
+
+	// ---- cells and columns --------------------------------------------------------------------------------
+
+	private placesOf(page: PageDisplayList): LinePlaces {
+		const cached = this.places.get(page)
+
+		if (cached !== undefined) return cached
+
+		const { lineCount, lineFloats, lineInts } = page.text
+		const boxes = cellBoxes(page)
+		const homes = new Int32Array(lineCount).fill(-1)
+		const spans = new Float64Array(lineCount * 2)
+		const foreign = new Uint8Array(boxes.count)
+		const texts = new Float64Array(boxes.count).fill(NO_TEXT)
+		const levels = new Uint8Array(boxes.count)
+		const refs = new Float64Array(boxes.count).fill(-1)
+		const columns: TextColumn[] = []
+		const inColumns = new Int32Array(lineCount).fill(-1)
+		const cuts = lineCuts(page)
+		let framed = -1
+
+		for (let box = 0; box < boxes.count; box++) {
+			const cell = this.pages.cell?.(boxes.keys[box] ?? 0) ?? -1
+
+			refs[box] = cell
+			levels[box] = this.levelOf(cell)
+		}
+
+		for (let line = 0; line < lineCount; line++) {
+			const own = this.storyLine(page, line) >= 0
+
+			if (!own && (boxes.count === 0 || !this.inTable(page, line))) continue
+
+			const box = this.shownBox(page, line, cuts)
+			const source = lineInts[line * LINE_INTS + LineInt.SOURCE] ?? -1
+			const start = page.sourceMarks[source * SOURCE_MARK_FLOATS + SourceMark.START] ?? Number.NaN
+			const end = page.sourceMarks[source * SOURCE_MARK_FLOATS + SourceMark.END] ?? Number.NaN
+			const known = page.marked && end > start
+			const matrix = this.matrixOf(page, this.turnOf(page, line))
+			const y = box.y + box.height / 2
+
+			spans[line * 2] = matrix === undefined && known ? start : box.x
+			spans[line * 2 + 1] = matrix === undefined && known ? end : box.x + box.width
+
+			if (!this.inTable(page, line)) {
+				if (matrix !== undefined || !known || source === framed) continue
+
+				let column = columns.findIndex(({ left, right }) => Math.abs(left - start) <= 0.5 && Math.abs(right - end) <= 0.5)
+
+				if (
+					column < 0 &&
+					this.joined.framed(page.sourceParts[source] ?? -1, page.sourceInts[source * SOURCE_INTS + SourceInt.ITEM] ?? -1)
+				) {
+					framed = source
+
+					continue
+				}
+
+				if (column < 0) column = columns.push({ left: start, right: end, top: box.y, bottom: box.y + box.height }) - 1
+
+				inColumns[line] = column
+				extend(columns[column], box.y, box.y + box.height)
+
+				continue
+			}
+
+			if (boxes.count === 0) continue
+
+			let home: number
+
+			if (matrix === undefined) {
+				// The room it is laid out in: its text may be at an edge two cells share.
+				home = known ? boxes.holding(start, end, y) : -1
+
+				if (home < 0) home = boxes.holding(box.x + box.width / 2, box.x + box.width / 2, y)
+			} else {
+				const top = lineFloats[line * LINE_FLOATS + LineFloat.TOP] ?? 0
+				const left = lineFloats[line * LINE_FLOATS + LineFloat.X] ?? 0
+				const along = known ? (start + end) / 2 : left + (lineFloats[line * LINE_FLOATS + LineFloat.WIDTH] ?? 0) / 2
+				const across = top + (lineFloats[line * LINE_FLOATS + LineFloat.HEIGHT] ?? 0) / 2
+				const x = turnX(matrix, along, across)
+
+				home = boxes.holding(x, x, turnY(matrix, along, across))
+			}
+
+			if (home < 0) continue
+
+			if (own) {
+				homes[line] = home
+				foreign[home] = 0
+
+				if (texts[home] === NO_TEXT) this.tellCell(page, source, home, texts, levels)
+			} else if (texts[home] === NO_TEXT) {
+				foreign[home] = 1
+			}
+		}
+
+		const cells = new PageCells(boxes, foreign, texts, levels, (above, box) => this.continues(refs[above] ?? -1, refs[box] ?? -1))
+		const { extents } = cells
+		// The text column each table on the page stands in.
+		const around = Int32Array.from({ length: extents.length / 4 }, (_, table) => {
+			const column = columnAround(columns, extents[table * 4] ?? 0, extents[table * 4 + 2] ?? 0)
+
+			extend(columns[column], extents[table * 4 + 1] ?? 0, extents[table * 4 + 3] ?? 0)
+
+			return column
+		})
+		const filled = new Uint8Array(boxes.count)
+
+		for (let line = 0; line < lineCount; line++) {
+			const box = homes[line] ?? -1
+
+			if (box < 0) continue
+
+			const home = cells.cells[box] ?? box
+			const table = cells.tables[cells.level(home, -1)] ?? -1
+
+			homes[line] = home
+
+			for (let at = home; at >= 0 && filled[at] === 0; at = cells.parents[at] ?? -1) filled[at] = 1
+
+			if (table < 0) continue
+
+			spans[line * 2] = extents[table * 4] ?? 0
+			spans[line * 2 + 1] = extents[table * 4 + 2] ?? 0
+			inColumns[line] = around[table] ?? -1
+		}
+
+		const places = { cells, homes, spans, columns, inColumns, refs, filled, cuts }
+
+		this.places.set(page, places)
+
+		return places
+	}
+
+	// Writes what PageCells is told of box `box`, which source `source` has text in.
+	private tellCell(page: PageDisplayList, source: number, box: number, texts: Float64Array, levels: Uint8Array): void {
+		const cell = this.cellAround(page.sourceParts[source] ?? -1, page.sourceInts[source * SOURCE_INTS + SourceInt.ITEM] ?? -1)
+
+		texts[box] = this.mergeOf(cell) === undefined ? UNMERGED : cell + 1
+		levels[box] = this.levelOf(cell)
+	}
+
+	// How many of the document's cells cell `cell` (a ref) is in, itself included.
+	private levelOf(cell: number): number {
+		let level = 0
+
+		for (let at = cell; at >= 0; at = this.cellAround(refPart(at), refItem(at))) level++
+
+		return level
+	}
+
+	private mergeOf(cell: number): "restart" | "continue" | undefined {
+		const part = cell < 0 ? undefined : this.story.edits.model.parts[refPart(cell)]
+
+		return part === undefined
+			? undefined
+			: this.story.context.store.cellLook(part.document, part.cells.tcPr[part.aux[refItem(cell)] ?? -1] ?? -1).vMerge
+	}
+
+	// Whether cell `cell` (a ref) goes on with the vertical merge of cell `above`, drawn right over it in the same columns;
+	// undefined when the cell is not known.
+	private continues(above: number, cell: number): boolean | undefined {
+		const part = cell < 0 ? undefined : this.story.edits.model.parts[refPart(cell)]
+
+		if (part === undefined) return undefined
+		if (this.mergeOf(cell) !== "continue") return false
+
+		const over = above < 0 ? undefined : this.story.edits.model.parts[refPart(above)]
+
+		if (over === undefined) return true
+		if (this.mergeOf(above) === undefined) return false
+
+		// Under a copy of the table's header rows it goes on from the page before.
+		const row = rowOf(over, refItem(above))
+		const own = rowOf(part, refItem(cell))
+
+		return !this.isHeader(over, row) || this.isHeader(part, own) || (over === part && over.end(row) === own)
+	}
+
+	private isHeader(part: StoryPart, row: number): boolean {
+		return this.story.context.store.rowLook(part.document, part.rows.trPr[part.aux[row] ?? -1] ?? -1).header === true
+	}
+
+	// The cell (a ref) of the story around block or cell `item` of part `index`, -1 for none.
+	private cellAround(index: number, item: number): number {
+		const { model } = this.story.edits
+
+		for (;;) {
+			const part = model.parts[index]
+			// An edited block is laid out from a part of its own (a row standing for its table).
+			const record = this.story.edits.recordAt(index, item)
+			let at = item
+
+			while (part !== undefined && at !== record?.item) {
+				at = part.parent(at)
+
+				if (at < 0 || part.kind(at) < Item.Paragraph) return -1
+				if (part.kind(at) === Item.Cell) return ref(index, at)
+			}
+
+			if (record === undefined || record.base < 0) return -1
+
+			index = refPart(record.base)
+			item = refItem(record.base)
+		}
+	}
+
+	// Whether the rows of exact height around `line` show any of it.
+	private visible(page: PageDisplayList, line: number, cuts: Float64Array | undefined): boolean {
+		if (cuts === undefined) return true
+
+		const { y, height } = this.pageBox(page, line)
+
+		return y < (cuts[line * 2 + 1] ?? Infinity) - 1 && y + height > (cuts[line * 2] ?? -Infinity) + 1
+	}
+
+	// The box `line` covers on the page, as far as the rows of exact height around it show it: a line cut off whole is
+	// 1 px high at the edge (written into the scratch rect, read before the next call).
+	private shownBox(page: PageDisplayList, line: number, cuts: Float64Array | undefined): TurnedRect {
+		const box = this.pageBox(page, line)
+
+		if (cuts === undefined) return box
+
+		const from = cuts[line * 2] ?? -Infinity
+		const to = cuts[line * 2 + 1] ?? Infinity
+		const top = Math.max(from, Math.min(box.y, to - 1))
+
+		box.height = Math.max(top, Math.min(box.y + box.height, to)) - top
+		box.y = top
+
+		return box
+	}
+
+	// Whether `line` is of a header row its table repeats after the first time: its paragraph starts here though an
+	// earlier page or line shows it (one split over pages goes on instead).
+	private repeatsHeader(page: PageDisplayList, line: number): boolean {
+		let repeated = this.repeated.get(page)
+
+		if (repeated === undefined) {
+			repeated = { sources: this.repeatedSources(page) }
+			this.repeated.set(page, repeated)
+		}
+
+		return repeated.sources?.[page.text.lineInts[line * LINE_INTS + LineInt.SOURCE] ?? -1] === 1
+	}
+
+	private repeatedSources(page: PageDisplayList): Uint8Array | undefined {
+		if (this.repeats) return undefined
+
+		const seen = new Set<number>()
+		// What other pages show, by page.
+		const shown = new Map<number, ReadonlySet<number>>()
+		const shows = (index: number, key: number): boolean => {
+			let keys = shown.get(index)
+
+			if (keys === undefined) {
+				keys = this.sourceKeys(index)
+				shown.set(index, keys)
+			}
+
+			return keys.has(key)
+		}
+		let sources: Uint8Array | undefined
+		let previous = -1
+
+		for (let line = 0; line < page.text.lineCount; line++) {
+			const source = this.storyLine(page, line)
+
+			if (source < 0 || source === previous || !this.inTable(page, line)) continue
+
+			previous = source
+
+			if ((page.text.lineInts[line * LINE_INTS + LineInt.TEXT_START] ?? 0) !== 0) continue
+
+			const part = page.sourceParts[source] ?? -1
+			const item = page.sourceInts[source * SOURCE_INTS + SourceInt.ITEM] ?? -1
+			const entry = this.story.entryOf(part, item)
+
+			if (entry === undefined) continue
+
+			const pages = this.index.pagesOf(entry)
+			const first = pages[0] ?? page.index
+			const before = pages[pages.indexOf(page.index) - 1] ?? first
+			const key = ref(part, item)
+
+			// Repeated on every page of the table: the page before shows it, but for one it had no room on.
+			if (seen.has(key) || (first < page.index && (shows(before, key) || shows(first, key)))) {
+				sources ??= new Uint8Array(page.sourceCount)
+				sources[source] = 1
+			}
+
+			seen.add(key)
+		}
+
+		return sources
 	}
 
 	// The position at x on `line` of `page`.
@@ -740,7 +1366,6 @@ export class PagedGeometry {
 
 		const text = page.text
 		const content = page.sourceTexts[source] ?? ""
-		const at = this.tester.offsetAtX(text, line, content, x)
 		const located = this.located(page, source)
 
 		if (located === undefined) {
@@ -752,17 +1377,16 @@ export class PagedGeometry {
 				: { pos: this.story.starts[entry.index] ?? 0, affinity: 1, page: page.index, line, atom: true }
 		}
 
-		const map = this.mapOf(page, source, located)
-		const end = text.lineInts[line * LINE_INTS + LineInt.TEXT_END] ?? 0
-		const flags = text.lineInts[line * LINE_INTS + LineInt.FLAGS] ?? 0
+		return this.at(page, line, source, located, Math.min(this.tester.offsetAtX(text, line, content, x), lastOffset(text, line)))
+	}
 
-		return {
-			pos: located.pos + 1 + (map.toPm[at] ?? 0),
-			affinity: at === end && (flags & LineFlag.LAST) === 0 ? -1 : 1,
-			page: page.index,
-			line,
-			atom: false
-		}
+	// The position at text offset `at` of `line`, at the line's end the end of what is before it.
+	private at(page: PageDisplayList, line: number, source: number, located: Located, at: number): HitResult {
+		const end = page.text.lineInts[line * LINE_INTS + LineInt.TEXT_END] ?? 0
+		const flags = page.text.lineInts[line * LINE_INTS + LineInt.FLAGS] ?? 0
+		const wraps = at === end && (flags & LineFlag.LAST) === 0
+
+		return { pos: this.positionAt(page, source, located, at, wraps), affinity: wraps ? -1 : 1, page: page.index, line, atom: false }
 	}
 
 	// ---- motion -------------------------------------------------------------------------------------------
@@ -783,6 +1407,10 @@ export class PagedGeometry {
 
 		if (next >= 0) return this.atLine(page, next, this.goalOn(page, caret.line, next, goalX, dir))
 
+		if (this.repeats) return undefined
+
+		const upright = this.turnOf(page, caret.line) < 0
+
 		// The first (last) line of the next (previous) page with a line of the story. Pages without a source of the
 		// story in the region are passed over unread (an evicted one is not laid out again).
 		for (;;) {
@@ -797,7 +1425,8 @@ export class PagedGeometry {
 
 			if (page === undefined) return undefined
 
-			const edge = this.edgeLine(page, dir, goalX)
+			const found = this.edgeLine(page, dir, goalX)
+			const edge = upright ? this.enter(page, found, goalX, dir, -Infinity * dir, -1) : found
 
 			if (edge >= 0) return this.atLine(page, edge, this.goalOn(page, -1, edge, goalX, dir))
 		}
@@ -828,9 +1457,15 @@ export class PagedGeometry {
 		return unturnX(matrix, x, dir > 0 ? box.y : box.y + box.height)
 	}
 
-	// The column `line` of `page` stands in (a text column, or a table's column of cells): the x extent of
-	// the story's lines overlapping it, joined with lines beside it unless they stand side by side with it.
+	// The column `line` of `page` stands in: a table cell's room for text (inside its margins), or of a text column the
+	// x extent of the story's lines overlapping it, joined with lines beside it unless they stand side by side with it.
 	columnBox(page: PageDisplayList, line: number): ColumnBox {
+		if (this.inTable(page, line) && this.turnOf(page, line) < 0 && page.marked) {
+			const marks = (page.text.lineInts[line * LINE_INTS + LineInt.SOURCE] ?? -1) * SOURCE_MARK_FLOATS
+
+			return { left: page.sourceMarks[marks + SourceMark.START] ?? 0, right: page.sourceMarks[marks + SourceMark.END] ?? 0 }
+		}
+
 		const columns = this.columnsOf(page)
 		const box = columns.boxes[columns.group[line] ?? -1]
 
@@ -841,9 +1476,9 @@ export class PagedGeometry {
 		return { left: x, right: x + (page.text.lineFloats[line * LINE_FLOATS + LineFloat.WIDTH] ?? 0) }
 	}
 
-	// The story's lines of a page grouped into columns, apart for lines in and out of tables: lines whose x
-	// extents overlap are one column, and neighbouring groups too unless some of their lines are level with
-	// each other (columns stand side by side; a short line alone, centred, is in the column around it).
+	// The story's lines of a page out of tables grouped into columns: lines whose x extents overlap are one column, and
+	// neighbouring groups too unless some of their lines are level with each other (columns stand side by side; a short
+	// line alone, centred, is in the column around it).
 	private columnsOf(page: PageDisplayList): { group: Int32Array; boxes: ColumnBox[] } {
 		const cached = this.columns.get(page)
 
@@ -872,45 +1507,43 @@ export class PagedGeometry {
 			boxes.push({ left: column.left, right: column.right })
 		}
 
-		for (const inTable of [false, true]) {
-			const lines: number[] = []
+		const lines: number[] = []
 
-			for (let line = 0; line < text.lineCount; line++) {
-				// Sideways lines stand in no column of the page's (their x runs along the text).
-				if (this.storyLine(page, line) >= 0 && this.inTable(page, line) === inTable && this.turnOf(page, line) < 0) lines.push(line)
-			}
-
-			lines.sort((a, b) => left(a) - left(b))
-
-			const overlapping: { left: number; right: number; lines: number[] }[] = []
-
-			for (const line of lines) {
-				const last = overlapping[overlapping.length - 1]
-
-				if (last !== undefined && left(line) <= last.right + 1) {
-					last.right = Math.max(last.right, right(line))
-					last.lines.push(line)
-				} else {
-					overlapping.push({ left: left(line), right: right(line), lines: [line] })
-				}
-			}
-
-			let current: { left: number; right: number; lines: number[] } | undefined
-
-			for (const next of overlapping) {
-				if (current === undefined) {
-					current = next
-				} else if (level(current.lines, next.lines)) {
-					close(current)
-					current = next
-				} else {
-					current.right = Math.max(current.right, next.right)
-					appendAll(current.lines, next.lines)
-				}
-			}
-
-			if (current !== undefined) close(current)
+		for (let line = 0; line < text.lineCount; line++) {
+			// Sideways lines stand in no column of the page's (their x runs along the text).
+			if (this.storyLine(page, line) >= 0 && !this.inTable(page, line) && this.turnOf(page, line) < 0) lines.push(line)
 		}
+
+		lines.sort((a, b) => left(a) - left(b))
+
+		const overlapping: { left: number; right: number; lines: number[] }[] = []
+
+		for (const line of lines) {
+			const last = overlapping[overlapping.length - 1]
+
+			if (last !== undefined && left(line) <= last.right + 1) {
+				last.right = Math.max(last.right, right(line))
+				last.lines.push(line)
+			} else {
+				overlapping.push({ left: left(line), right: right(line), lines: [line] })
+			}
+		}
+
+		let current: { left: number; right: number; lines: number[] } | undefined
+
+		for (const next of overlapping) {
+			if (current === undefined) {
+				current = next
+			} else if (level(current.lines, next.lines)) {
+				close(current)
+				current = next
+			} else {
+				current.right = Math.max(current.right, next.right)
+				appendAll(current.lines, next.lines)
+			}
+		}
+
+		if (current !== undefined) close(current)
 
 		const columns = { group, boxes }
 
@@ -926,58 +1559,192 @@ export class PagedGeometry {
 	}
 
 	// The story line below (above) `line` on `page`: the nearest by y in its column (x nearest to goalX
-	// among lines level with each other), else the top (bottom) line of the next (previous) text column.
+	// among lines level with each other), else the top (bottom) line of the next (previous) text column. From a table
+	// cell its own lines come first, then those of its table's cells in the same columns, then what is past the table.
 	private nextLine(page: PageDisplayList, line: number, goalX: number, dir: 1 | -1): number {
 		const turn = this.turnOf(page, line)
 
 		if (turn >= 0) return this.nextTurned(page, line, turn, goalX, dir)
 
-		const text = page.text
-		const top = text.lineFloats[line * LINE_FLOATS + LineFloat.TOP] ?? 0
-		const height = text.lineFloats[line * LINE_FLOATS + LineFloat.HEIGHT] ?? 0
-		const { left, right } = this.columnBox(page, line)
-		const inTable = this.inTable(page, line)
-		let best = -1
-		let bestDy = Infinity
-		let bestDx = Infinity
-		let column = -1
-		let columnScore = Infinity
+		const { cells, homes, spans, cuts } = this.placesOf(page)
+		const { y, height } = this.shownBox(page, line, cuts)
+		// The line itself is never past it, however low; from one its row cuts off, the last it shows is above.
+		const edge = dir > 0 ? y + Math.max(1, height) : this.visible(page, line, cuts) ? y + Math.min(0, height - 1) : y + height
+		let cell = homes[line] ?? -1
 
-		for (let other = 0; other < text.lineCount; other++) {
-			if (other === line || this.storyLine(page, other) < 0) continue
+		if (cell < 0) {
+			const { left, right } = this.columnBox(page, line)
+			const from = spans[line * 2] ?? left
+			const to = spans[line * 2 + 1] ?? right
+			// A table's line in no cell known: the table's rows are on other pages, and no text column is its own.
+			const loose = this.inTable(page, line)
+			const best = this.nearestPast(page, goalX, dir, edge, other => {
+				const table = homes[other] ?? -1
+
+				if (table < 0 && loose) return (spans[other * 2] ?? 0) < to && (spans[other * 2 + 1] ?? 0) > from
+
+				if (table < 0) {
+					const { x, width } = this.pageBox(page, other)
+
+					return x + width >= left - 1 && x <= right + 1
+				}
+
+				// A table under it, wherever the text of its cells stands; not one floating beside it.
+				const extent = cells.tables[cells.level(table, -1)] ?? -1
+
+				return (
+					(spans[other * 2] ?? 0) < to &&
+					(spans[other * 2 + 1] ?? 0) > from &&
+					(dir > 0 ? (cells.extents[extent * 4 + 1] ?? 0) >= edge - 0.5 : (cells.extents[extent * 4 + 3] ?? 0) <= edge + 0.5)
+				)
+			})
+
+			if (best >= 0) return this.enter(page, best, goalX, dir, edge, -1)
+
+			return loose ? -1 : this.enter(page, this.nextColumn(page, left, right, from, to, goalX, dir), goalX, dir, -Infinity * dir, -1)
+		}
+
+		// The cell's own lines, a nested table's among them.
+		let best = this.nearestPast(page, goalX, dir, edge, other => cells.within(homes[other] ?? -1, cell))
+
+		if (best >= 0) return this.enter(page, best, goalX, dir, edge, cell)
+
+		for (;;) {
+			const parent = cells.parents[cell] ?? -1
+			const table = cells.tables[cell] ?? -1
+			const current = cell
+
+			best = this.inColumn(page, goalX, dir, edge, table, parent, current)
+
+			if (best >= 0) return best
+
+			// Past the table: anything in the cell around it, or in its text column.
+			const { left, right } = this.columnAround(page, table)
+			const bound = cells.extents[table * 4 + (dir > 0 ? 3 : 1)] ?? edge
+			const past = dir > 0 ? Math.max(bound, edge) : Math.min(bound, edge)
+
+			best = this.nearestPast(page, goalX, dir, past, other => {
+				const home = homes[other] ?? -1
+
+				if (parent >= 0) return cells.within(home, parent) && cells.tables[cells.level(home, parent)] !== table
+				if (home >= 0 && cells.tables[cells.level(home, -1)] === table) return false
+
+				return sameColumn(spans[other * 2] ?? 0, spans[other * 2 + 1] ?? 0, left, right)
+			})
+
+			if (best >= 0) return this.enter(page, best, goalX, dir, past, parent)
+			if (parent < 0)
+				return this.enter(page, this.nextColumn(page, left, right, left, right, goalX, dir), goalX, dir, -Infinity * dir, -1)
+
+			cell = parent
+		}
+	}
+
+	// The story's line nearest past y `edge` in the direction of motion, of those `accept` takes (x nearest to goalX
+	// among lines level with each other), or -1. What rows of exact height cut off whole is passed over.
+	private nearestPast(page: PageDisplayList, goalX: number, dir: 1 | -1, edge: number, accept: (line: number) => boolean): number {
+		const { cuts } = this.placesOf(page)
+		let best = -1
+		let bestY = Infinity
+		let bestDx = Infinity
+
+		for (let line = 0; line < page.text.lineCount; line++) {
+			if (this.storyLine(page, line) < 0 || this.repeatsHeader(page, line) || !this.visible(page, line, cuts) || !accept(line))
+				continue
 
 			// Sideways lines by the boxes they cover on the page.
-			const box = this.pageBox(page, other)
-			const lineTop = box.y
-			const lineHeight = box.height
-			const x = box.x
-			const end = x + box.width
+			const { x, y: top, width, height } = this.shownBox(page, line, cuts)
 
-			if (end >= left - 1 && x <= right + 1) {
-				const beyond = dir > 0 ? lineTop >= top + height - 0.5 : lineTop + lineHeight <= top + 0.5
+			if (dir > 0 ? top < edge - 0.5 : top + height > edge + 0.5) continue
 
-				if (!beyond) continue
+			const y = dir > 0 ? top : -top
+			const dx = goalX < x ? x - goalX : goalX > x + width ? goalX - x - width : 0
 
-				const dy = dir > 0 ? lineTop - top : top - lineTop
-				const dx = goalX < x ? x - goalX : goalX > end ? goalX - end : 0
-
-				if (dy < bestDy - 0.5 || (dy <= bestDy + 0.5 && dx < bestDx)) {
-					bestDy = dy
-					bestDx = dx
-					best = other
-				}
-			} else if (!inTable && !this.inTable(page, other) && (dir > 0 ? x > right + 1 : end < left - 1)) {
-				// Another text column, in the direction of motion.
-				const score = (dir > 0 ? lineTop : -lineTop) * 1000 + Math.abs(x - goalX)
-
-				if (score < columnScore) {
-					columnScore = score
-					column = other
-				}
+			if (y < bestY - 0.5 || (y <= bestY + 0.5 && dx < bestDx)) {
+				bestY = y
+				bestDx = dx
+				best = line
 			}
 		}
 
-		return best >= 0 ? best : column
+		return best
+	}
+
+	// The nearest line past `edge` in the cells of `table` (directly in cell `parent`) that goalX is over, else in those
+	// over or under cell `cell`; -1 for none.
+	private inColumn(page: PageDisplayList, goalX: number, dir: 1 | -1, edge: number, table: number, parent: number, cell: number): number {
+		const { cells, homes } = this.placesOf(page)
+		const left = cell < 0 ? (cells.extents[table * 4] ?? 0) : cells.boxes.left(cell)
+		const right = cell < 0 ? (cells.extents[table * 4 + 2] ?? 0) : cells.boxes.right(cell)
+		const goal = Math.max(left + 1, Math.min(goalX, right - 1))
+		const under = this.nearestPast(page, goalX, dir, edge, line => {
+			const at = cells.level(homes[line] ?? -1, parent)
+
+			return at >= 0 && at !== cell && cells.tables[at] === table && goal >= cells.boxes.left(at) && goal <= cells.boxes.right(at)
+		})
+
+		return under >= 0 || cell < 0
+			? under
+			: this.nearestPast(page, goalX, dir, edge, line => {
+					const at = homes[line] ?? -1
+
+					return cells.level(at, parent) !== cell && over(cells, at, cell)
+				})
+	}
+
+	// `line`, or when motion enters a table with it (directly in cell `parent`), the table's first (last) line past y
+	// `edge` in the column goalX is over.
+	private enter(page: PageDisplayList, line: number, goalX: number, dir: 1 | -1, edge: number, parent: number): number {
+		if (line < 0) return line
+
+		const { cells, homes } = this.placesOf(page)
+		const table = cells.tables[cells.level(homes[line] ?? -1, parent)] ?? -1
+		const found = table < 0 ? -1 : this.inColumn(page, goalX, dir, edge, table, parent, -1)
+
+		return found < 0 ? line : found
+	}
+
+	// The room of the text column `table` stands in, or the table's own extent.
+	private columnAround(page: PageDisplayList, table: number): ColumnBox {
+		const { cells, columns } = this.placesOf(page)
+		const left = cells.extents[table * 4] ?? 0
+		const right = cells.extents[table * 4 + 2] ?? 0
+
+		return columns[columnAround(columns, left, right)] ?? { left, right }
+	}
+
+	// The top (bottom) line of the next (previous) text column, or -1: of lines out of tables those past the text of
+	// this one ([left, right]), of a table's lines those of a table past its room ([from, to]).
+	private nextColumn(page: PageDisplayList, left: number, right: number, from: number, to: number, goalX: number, dir: 1 | -1): number {
+		const { spans, cuts } = this.placesOf(page)
+		let best = -1
+		let bestScore = Infinity
+
+		for (let line = 0; line < page.text.lineCount; line++) {
+			if (this.storyLine(page, line) < 0 || this.repeatsHeader(page, line) || !this.visible(page, line, cuts)) continue
+
+			const { x, y: top, width } = this.shownBox(page, line, cuts)
+
+			if (
+				this.inTable(page, line)
+					? dir > 0
+						? (spans[line * 2] ?? 0) < to - 1
+						: (spans[line * 2 + 1] ?? 0) > from + 1
+					: dir > 0
+						? x <= right + 1
+						: x + width >= left - 1
+			)
+				continue
+
+			const score = (dir > 0 ? top : -top) * 1000 + Math.abs(x - goalX)
+
+			if (score < bestScore) {
+				bestScore = score
+				best = line
+			}
+		}
+
+		return best
 	}
 
 	// The next line (dir 1) or the one before (-1) across the lines of sideways frame `turn`, in its own frame (x
@@ -995,7 +1762,8 @@ export class PagedGeometry {
 		let bestDx = Infinity
 
 		for (let other = from; other < to; other++) {
-			if (other === line || this.storyLine(page, other) < 0 || this.turnOf(page, other) !== turn) continue
+			if (other === line || this.storyLine(page, other) < 0 || this.turnOf(page, other) !== turn || this.repeatsHeader(page, other))
+				continue
 
 			const lineTop = floats[other * LINE_FLOATS + LineFloat.TOP] ?? 0
 			const lineHeight = floats[other * LINE_FLOATS + LineFloat.HEIGHT] ?? 0
@@ -1019,10 +1787,10 @@ export class PagedGeometry {
 
 		if (dir > 0) {
 			for (let other = to; other < text.lineCount; other++)
-				if (this.storyLine(page, other) >= 0 && this.turnOf(page, other) !== turn) return other
+				if (this.storyLine(page, other) >= 0 && this.turnOf(page, other) !== turn && !this.repeatsHeader(page, other)) return other
 		} else {
 			for (let other = from - 1; other >= 0; other--)
-				if (this.storyLine(page, other) >= 0 && this.turnOf(page, other) !== turn) return other
+				if (this.storyLine(page, other) >= 0 && this.turnOf(page, other) !== turn && !this.repeatsHeader(page, other)) return other
 		}
 
 		return -1
@@ -1030,13 +1798,14 @@ export class PagedGeometry {
 
 	private edgeLine(page: PageDisplayList, dir: 1 | -1, goalX: number): number {
 		const text = page.text
+		const { cuts } = this.placesOf(page)
 		let best = -1
 		let bestScore = Infinity
 
 		for (let line = 0; line < text.lineCount; line++) {
-			if (this.storyLine(page, line) < 0) continue
+			if (this.storyLine(page, line) < 0 || this.repeatsHeader(page, line) || !this.visible(page, line, cuts)) continue
 
-			const { x, y: top, width, height } = this.pageBox(page, line)
+			const { x, y: top, width, height } = this.shownBox(page, line, cuts)
 			const dx = goalX < x ? x - goalX : goalX > x + width ? goalX - x - width : 0
 			// Down: the top line (first column); up: the bottom line (last column).
 			const score = (dir > 0 ? top : -(top + height)) * 1000 + (dir > 0 ? x : -x) * 0.001 + dx * 1e-6
@@ -1064,19 +1833,11 @@ export class PagedGeometry {
 
 		if (located === undefined) return undefined
 
-		const map = this.mapOf(page, source, located)
-		const start = text.lineInts[line * LINE_INTS + LineInt.TEXT_START] ?? 0
-		const end = text.lineInts[line * LINE_INTS + LineInt.TEXT_END] ?? 0
-		const last = ((text.lineInts[line * LINE_INTS + LineInt.FLAGS] ?? 0) & LineFlag.LAST) !== 0
-		const at = dir < 0 ? start : end
+		if (dir > 0) return this.at(page, line, source, located, lastOffset(text, line))
 
-		return {
-			pos: located.pos + 1 + (map.toPm[at] ?? 0),
-			affinity: dir > 0 && !last ? -1 : 1,
-			page: page.index,
-			line,
-			atom: false
-		}
+		const start = text.lineInts[line * LINE_INTS + LineInt.TEXT_START] ?? 0
+
+		return { pos: this.positionAt(page, source, located, start, false), affinity: 1, page: page.index, line, atom: false }
 	}
 
 	// Whether a line wraps at `pos` (it ends one line and starts the next).
@@ -1105,19 +1866,14 @@ export class PagedGeometry {
 
 		if (located === undefined) return undefined
 
-		const map = this.mapOf(page, source, located)
 		const content = page.sourceTexts[source] ?? ""
 		const start = text.lineInts[line * LINE_INTS + LineInt.TEXT_START] ?? 0
-		const end = text.lineInts[line * LINE_INTS + LineInt.TEXT_END] ?? 0
-		const last = ((text.lineInts[line * LINE_INTS + LineInt.FLAGS] ?? 0) & LineFlag.LAST) !== 0
-		const current = pos - located.pos - 1
+		const end = lastOffset(text, line)
 		let best = -1
 		let bestX = dir > 0 ? Infinity : -Infinity
 
 		for (let at = start; at <= end; at = at < end ? nextCluster(content, at, end) : end + 1) {
-			const target = map.toPm[at] ?? 0
-
-			if (target === current) continue
+			if (this.positionAt(page, source, located, at, false) === pos) continue
 
 			const x = this.tester.xAtOffset(text, line, content, at)
 
@@ -1127,15 +1883,7 @@ export class PagedGeometry {
 			}
 		}
 
-		if (best < 0) return undefined
-
-		return {
-			pos: located.pos + 1 + (map.toPm[best] ?? 0),
-			affinity: best === end && !last ? -1 : 1,
-			page: page.index,
-			line,
-			atom: false
-		}
+		return best < 0 ? undefined : this.at(page, line, source, located, best)
 	}
 
 	// ---- selection ----------------------------------------------------------------------------------------
@@ -1154,36 +1902,46 @@ export class PagedGeometry {
 
 			if (source < 0) continue
 
-			const located = this.located(page, source)
+			const shown = this.located(page, source)
+			const count = shown?.group?.length ?? 1
 
-			if (located === undefined) continue
+			for (let k = 0; k < count; k++) {
+				const located = shown?.group === undefined ? shown : shown.group[k]
 
-			const content = located.pos + 1
-			const size = located.node.content.size
+				if (located === undefined) continue
 
-			// Cheap reject before mapping: the paragraph is outside the range.
-			if (content + size < from || content > to) continue
+				const content = located.pos + 1
+				const size = located.node.content.size
 
-			const map = this.mapOf(page, source, located)
-			const start = text.lineInts[line * LINE_INTS + LineInt.TEXT_START] ?? 0
-			const end = text.lineInts[line * LINE_INTS + LineInt.TEXT_END] ?? 0
-			const flags = text.lineInts[line * LINE_INTS + LineInt.FLAGS] ?? 0
-			const last = (flags & LineFlag.LAST) !== 0
-			const lineFrom = content + (map.toPm[start] ?? 0)
-			const lineTo = last ? content + size : content + (map.toPm[end] ?? 0)
+				// Cheap reject before mapping: the paragraph is outside the range, or on other lines.
+				if (content + size < from || content > to) continue
 
-			if (lineTo < from || lineFrom > to || (lineTo === from && from !== to && !last) || (from === to && from !== lineFrom)) continue
+				const start = text.lineInts[line * LINE_INTS + LineInt.TEXT_START] ?? 0
+				const end = text.lineInts[line * LINE_INTS + LineInt.TEXT_END] ?? 0
 
-			const a = Math.max(from, lineFrom)
-			const b = Math.min(to, lineTo)
-			const la = map.toLayout[a - content] ?? start
-			const lb = map.toLayout[b - content] ?? end
-			// The selection continues past this line (its paragraph mark included at a paragraph's end).
-			const past = to > lineTo || (last && to > content + size)
-			const before = out.length
+				if (located.to < start || located.from > end) continue
 
-			this.lineRects(page, line, la, lb, past, last, out)
-			this.rectsOnPage(page, line, out, before)
+				const map = this.mapOf(page, source, located)
+				const flags = text.lineInts[line * LINE_INTS + LineInt.FLAGS] ?? 0
+				// Of joined paragraphs the last one's mark alone is drawn, and the others may end within the line.
+				const last = (flags & LineFlag.LAST) !== 0 && k === count - 1
+				const lineFrom = content + (map.toPm[Math.max(start, located.from)] ?? 0)
+				const lineTo = last || located.to < end ? content + size : content + (map.toPm[end] ?? 0)
+
+				if (lineTo < from || lineFrom > to || (lineTo === from && from !== to && !last) || (from === to && from !== lineFrom))
+					continue
+
+				const a = Math.max(from, lineFrom)
+				const b = Math.min(to, lineTo)
+				const la = map.toLayout[a - content] ?? start
+				const lb = map.toLayout[b - content] ?? end
+				// The selection continues past this line (its paragraph mark included at a paragraph's end).
+				const past = located.to >= end && (to > lineTo || (last && to > content + size))
+				const before = out.length
+
+				this.lineRects(page, line, la, lb, past, last, out)
+				this.rectsOnPage(page, line, out, before)
+			}
 		}
 
 		return out
@@ -1214,91 +1972,112 @@ export class PagedGeometry {
 
 			if (source < 0) continue
 
-			const located = this.located(page, source)
+			const shown = this.located(page, source)
+			const count = shown?.group?.length ?? 1
 
-			if (located === undefined) continue
+			for (let m = 0; m < count; m++) {
+				const located = shown?.group === undefined ? shown : shown.group[m]
 
-			const content = located.pos + 1
-			const size = located.node.content.size
-			let k = firstFrom(ranges, content - longest)
+				if (located !== undefined) this.paragraphBoxes(ranges, longest, page, line, source, located, m === count - 1, out)
+			}
+		}
+	}
 
-			// Cheap reject before mapping: no range reaches the paragraph.
-			if (k >= ranges.length || (ranges[k]?.from ?? 0) > content + size) continue
+	// rangesBoxes() of what `line` shows of paragraph `located`, the only one of its source or the last (`ends`) or not.
+	private paragraphBoxes(
+		ranges: readonly { readonly from: number; readonly to: number }[],
+		longest: number,
+		page: PageDisplayList,
+		line: number,
+		source: number,
+		located: Located,
+		ends: boolean,
+		out: MarkBoxes
+	): void {
+		const text = page.text
+		const content = located.pos + 1
+		const size = located.node.content.size
+		let k = firstFrom(ranges, content - longest)
 
-			const map = this.mapOf(page, source, located)
-			const start = text.lineInts[line * LINE_INTS + LineInt.TEXT_START] ?? 0
-			const end = text.lineInts[line * LINE_INTS + LineInt.TEXT_END] ?? 0
-			const flags = text.lineInts[line * LINE_INTS + LineInt.FLAGS] ?? 0
-			const last = (flags & LineFlag.LAST) !== 0
-			const lineFrom = content + (map.toPm[start] ?? 0)
-			const lineTo = last ? content + size : content + (map.toPm[end] ?? 0)
-			const top = text.lineFloats[line * LINE_FLOATS + LineFloat.TOP] ?? 0
-			const height = text.lineFloats[line * LINE_FLOATS + LineFloat.HEIGHT] ?? 0
-			const matrix = this.matrixOf(page, this.turnOf(page, line))
-			let memo: LineMemo | undefined
+		// Cheap reject before mapping: no range reaches the paragraph.
+		if (k >= ranges.length || (ranges[k]?.from ?? 0) > content + size) return
 
-			for (k = firstFrom(ranges, lineFrom - longest); k < ranges.length; k++) {
-				const range = ranges[k]
+		const start = text.lineInts[line * LINE_INTS + LineInt.TEXT_START] ?? 0
+		const end = text.lineInts[line * LINE_INTS + LineInt.TEXT_END] ?? 0
 
-				if (range === undefined) continue
+		if (located.to < start || located.from > end) return
 
-				const { from, to } = range
+		const map = this.mapOf(page, source, located)
+		const flags = text.lineInts[line * LINE_INTS + LineInt.FLAGS] ?? 0
+		// As in rects().
+		const last = (flags & LineFlag.LAST) !== 0 && ends
+		const lineFrom = content + (map.toPm[Math.max(start, located.from)] ?? 0)
+		const lineTo = last || located.to < end ? content + size : content + (map.toPm[end] ?? 0)
+		const top = text.lineFloats[line * LINE_FLOATS + LineFloat.TOP] ?? 0
+		const height = text.lineFloats[line * LINE_FLOATS + LineFloat.HEIGHT] ?? 0
+		const matrix = this.matrixOf(page, this.turnOf(page, line))
+		let memo: LineMemo | undefined
 
-				if (from > lineTo) break
-				// As rects() decides for one range.
-				if (to < from || content + size < from || content > to) continue
-				if (lineTo < from || lineFrom > to || (lineTo === from && from !== to && !last) || (from === to && from !== lineFrom))
-					continue
+		for (k = firstFrom(ranges, lineFrom - longest); k < ranges.length; k++) {
+			const range = ranges[k]
 
-				const a = Math.max(from, lineFrom)
-				const b = Math.min(to, lineTo)
-				const la = (map.toLayout[a - content] ?? start) - start
-				const lb = (map.toLayout[b - content] ?? end) - start
-				const past = to > lineTo || (last && to > content + size)
+			if (range === undefined) continue
 
-				memo ??= this.lineMemo(page, line)
+			const { from, to } = range
 
-				let boxes: Float64Array | undefined
+			if (from > lineTo) break
+			// As rects() decides for one range.
+			if (to < from || content + size < from || content > to) continue
+			if (lineTo < from || lineFrom > to || (lineTo === from && from !== to && !last) || (from === to && from !== lineFrom)) continue
 
-				for (let p = 0; p < memo.parts.length && boxes === undefined; p++) {
-					const part = memo.parts[p]
+			const a = Math.max(from, lineFrom)
+			const b = Math.min(to, lineTo)
+			const la = (map.toLayout[a - content] ?? start) - start
+			const lb = (map.toLayout[b - content] ?? end) - start
+			const past = located.to >= end && (to > lineTo || (last && to > content + size))
 
-					if (part?.from === la && part.to === lb && part.past === past) boxes = part.boxes
+			memo ??= this.lineMemo(page, line)
+
+			let boxes: Float64Array | undefined
+
+			for (let p = 0; p < memo.parts.length && boxes === undefined; p++) {
+				const part = memo.parts[p]
+
+				if (part?.from === la && part.to === lb && part.past === past && part.last === last) boxes = part.boxes
+			}
+
+			if (boxes === undefined) {
+				const drawn = this.rectsScratch
+
+				drawn.length = 0
+				this.lineRects(page, line, la + start, lb + start, past, last, drawn)
+				boxes = new Float64Array(drawn.length * 2)
+
+				for (let at = 0; at < drawn.length; at++) {
+					boxes[at * 2] = drawn[at]?.x ?? 0
+					boxes[at * 2 + 1] = drawn[at]?.width ?? 0
 				}
 
-				if (boxes === undefined) {
-					const drawn = this.rectsScratch
+				memo.parts.push({ from: la, to: lb, past, last, boxes })
+			}
 
-					drawn.length = 0
-					this.lineRects(page, line, la + start, lb + start, past, last, drawn)
-					boxes = new Float64Array(drawn.length * 2)
+			for (let at = 0; at + 1 < boxes.length; at += 2) {
+				// Written in place: numbers passed to a call would each be allocated.
+				const box = 4 * out.add(k)
+				const values = out.values
 
-					for (let at = 0; at < drawn.length; at++) {
-						boxes[at * 2] = drawn[at]?.x ?? 0
-						boxes[at * 2 + 1] = drawn[at]?.width ?? 0
-					}
+				values[box] = top
+				values[box + 1] = height
+				values[box + 2] = boxes[at] ?? 0
+				values[box + 3] = boxes[at + 1] ?? 0
 
-					memo.parts.push({ from: la, to: lb, past, boxes })
-				}
+				if (matrix !== undefined) {
+					const turned = turnRect(matrix, boxes[at] ?? 0, top, boxes[at + 1] ?? 0, height, this.turnedScratch)
 
-				for (let at = 0; at + 1 < boxes.length; at += 2) {
-					// Written in place: numbers passed to a call would each be allocated.
-					const box = 4 * out.add(k)
-					const values = out.values
-
-					values[box] = top
-					values[box + 1] = height
-					values[box + 2] = boxes[at] ?? 0
-					values[box + 3] = boxes[at + 1] ?? 0
-
-					if (matrix !== undefined) {
-						const turned = turnRect(matrix, boxes[at] ?? 0, top, boxes[at + 1] ?? 0, height, this.turnedScratch)
-
-						values[box] = turned.y
-						values[box + 1] = turned.height
-						values[box + 2] = turned.x
-						values[box + 3] = turned.width
-					}
+					values[box] = turned.y
+					values[box + 1] = turned.height
+					values[box + 2] = turned.x
+					values[box + 3] = turned.width
 				}
 			}
 		}
@@ -1431,7 +2210,7 @@ export class PagedGeometry {
 
 			if (e <= s) continue
 
-			push(this.tester.xAtOffset(text, line, content, s), this.tester.xAtOffset(text, line, content, e))
+			push(this.tester.xInFragment(text, f, content, s), this.tester.xInFragment(text, f, content, e))
 		}
 
 		// Past the end of a right-to-left line: its left edge.
@@ -1516,4 +2295,94 @@ function firstFrom(ranges: readonly { readonly from: number }[], pos: number): n
 	}
 
 	return low
+}
+
+// The offset the caret goes to past the text of `line`: its end, before the break ending it (what is after a break is
+// on the next line or page).
+function lastOffset(text: TextLayout, line: number): number {
+	const end = text.lineInts[line * LINE_INTS + LineInt.TEXT_END] ?? 0
+
+	return ((text.lineInts[line * LINE_INTS + LineInt.FLAGS] ?? 0) & BREAK_FLAGS) === 0 ? end : end - 1
+}
+
+// Whether cell `home` is in one of the cells of `cell`'s table that stand over or under it.
+function over(cells: PageCells, home: number, cell: number): boolean {
+	const at = cells.level(home, cells.parents[cell] ?? -1)
+
+	return (
+		at >= 0 &&
+		cells.tables[at] === cells.tables[cell] &&
+		Math.min(cells.boxes.right(at), cells.boxes.right(cell)) - Math.max(cells.boxes.left(at), cells.boxes.left(cell)) > 0.5
+	)
+}
+
+// The narrowest of `columns` around the middle of [left, right], -1 for none.
+function columnAround(columns: readonly TextColumn[], left: number, right: number): number {
+	const middle = (left + right) / 2
+	let found = -1
+	let width = Infinity
+
+	columns.forEach((column, index) => {
+		if (column.left > middle || column.right < middle || column.right - column.left >= width) return
+
+		found = index
+		width = column.right - column.left
+	})
+
+	return found
+}
+
+function extend(column: TextColumn | undefined, top: number, bottom: number): void {
+	if (column === undefined) return
+
+	column.top = Math.min(column.top, top)
+	column.bottom = Math.max(column.bottom, bottom)
+}
+
+// The row of `part` cell `cell` is in, -1 for none.
+function rowOf(part: StoryPart, cell: number): number {
+	let at = part.parent(cell)
+
+	while (at >= 0 && part.kind(at) !== Item.Row) at = part.parent(at)
+
+	return at
+}
+
+// Whether [from, to] and [left, right] are of one text column: the middle of one is in the other.
+function sameColumn(from: number, to: number, left: number, right: number): boolean {
+	const middle = (from + to) / 2
+	const other = (left + right) / 2
+
+	return (middle >= left && middle <= right) || (other >= from && other <= to)
+}
+
+// Per line of a table the top and bottom of what the rows of exact height it is in show, undefined when no row cuts
+// lines.
+function lineCuts(page: PageDisplayList): Float64Array | undefined {
+	if (page.clipCount === 0) return undefined
+
+	const { lineCount, lineInts } = page.text
+	const cuts = new Float64Array(lineCount * 2)
+
+	for (let line = 0; line < lineCount; line++) {
+		cuts[line * 2] = -Infinity
+		cuts[line * 2 + 1] = Infinity
+	}
+
+	for (let clip = 0; clip < page.clipCount; clip++) {
+		const top = page.clipFloats[clip * CLIP_FLOATS + 1] ?? 0
+		const bottom = top + (page.clipFloats[clip * CLIP_FLOATS + 3] ?? 0)
+
+		for (let line = page.clipInts[clip * CLIP_INTS] ?? 0; line < (page.clipInts[clip * CLIP_INTS + 1] ?? 0); line++) {
+			const source = lineInts[line * LINE_INTS + LineInt.SOURCE] ?? -1
+
+			if (((page.sourceInts[source * SOURCE_INTS + SourceInt.FLAGS] ?? 0) & SourceFlag.IN_TABLE) === 0) continue
+
+			// The inner rows' come first, shown within the outer ones'.
+			cuts[line * 2] = Math.max(top, Math.min(cuts[line * 2] ?? 0, bottom))
+			cuts[line * 2 + 1] = Math.max(top, Math.min(cuts[line * 2 + 1] ?? 0, bottom))
+		}
+	}
+
+	return cuts
 }

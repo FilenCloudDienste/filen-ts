@@ -3,8 +3,8 @@ import { LINE_FLOATS, LINE_INTS, LineFloat, LineInt } from "../../../text/index"
 import { Item, type StoryPart } from "../../model/index"
 import { ref } from "../../layout/edits"
 import { GRAPHIC_FLOATS, GRAPHIC_INTS, PageGraphic, SOURCE_INTS, SourceFlag, SourceInt, type PageDisplayList } from "../../layout/index"
-import { GraphicInt } from "../../layout/output"
 import type { ObjectHit, ObjectHitProvider } from "../../paged/objects"
+import { cellBoxes } from "../../paged/cells"
 import type { PagedEditor } from "../../paged/editor"
 import type { HitResult } from "../../paged/geometry"
 import { DOCX_CELL_EDGES, type DocxCellEdge } from "../commands/tables"
@@ -327,6 +327,33 @@ export function tableBorderOf(editor: PagedEditor, hit: ObjectHit): DocxTableBor
 	}
 }
 
+// The caret that puts the selection in the table of a "tableBorder" hit pressed at text `at`: there, or, as that may be
+// a nested table's, in the table's own cell around it. Undefined when the table is gone.
+export function tableBorderCaret(editor: PagedEditor, hit: ObjectHit, at: HitResult): HitResult | undefined {
+	const doc = editor.session.state.doc
+	const table = doc.nodeAt(hit.pos)
+
+	if (hit.story !== editor.activeStory || table?.type !== nodes.table) return undefined
+
+	const $pos = doc.resolve(at.pos)
+	let inner = $pos.depth
+
+	while (inner > 0 && $pos.node(inner).type !== nodes.table) inner--
+
+	if (inner > 0 && $pos.before(inner) === hit.pos) return at
+
+	let cell: { readonly node: Node; readonly pos: number } | undefined
+
+	for (let depth = inner; depth > 0; depth--)
+		if ($pos.node(depth).type === nodes.table && $pos.before(depth) === hit.pos)
+			cell = { node: $pos.node(depth + 2), pos: $pos.before(depth + 2) }
+
+	// Pressed at text outside it: its first cell.
+	const paragraph = cell === undefined ? ownTextblock(table.child(0), hit.pos + 2) : ownTextblock(cell.node, cell.pos + 1)
+
+	return paragraph === undefined ? undefined : { pos: paragraph.pos + 1, affinity: 1, page: at.page, line: -1, atom: false }
+}
+
 // Cells of the active story's tables, for drawing one edge of one (Word's Border Painter): the cell whose box (an
 // editing layout's PageGraphic.CELL) the point is in, the innermost of nested ones, or else the nearest within
 // TOLERANCE screen px, and the edge of it nearest the point (`part` "edge:<edge>"); `pos` is the cell's.
@@ -335,39 +362,13 @@ function cellAt(editor: PagedEditor, pageIndex: number, x: number, y: number, zo
 
 	if (page === undefined) return undefined
 
-	const floats = page.graphicFloats
-	const ints = page.graphicInts
-	const reach = TOLERANCE / (zoom > 0 ? zoom : 1)
-	let found = -1
-	let distance = Infinity
-	let area = Infinity
-
-	for (let k = 0; k < page.graphicCount; k++) {
-		if (ints[k * GRAPHIC_INTS] !== PageGraphic.CELL) continue
-
-		const left = floats[k * GRAPHIC_FLOATS] ?? 0
-		const top = floats[k * GRAPHIC_FLOATS + 1] ?? 0
-		const width = floats[k * GRAPHIC_FLOATS + 2] ?? 0
-		const height = floats[k * GRAPHIC_FLOATS + 3] ?? 0
-		const away = Math.max(left - x, x - left - width, top - y, y - top - height, 0)
-		const size = width * height
-
-		if (away > reach || away > distance || (away === distance && size >= area)) continue
-
-		found = k
-		distance = away
-		area = size
-	}
+	const boxes = cellBoxes(page)
+	const found = boxes.nearest(x, y, TOLERANCE / (zoom > 0 ? zoom : 1))
 
 	if (found < 0) return undefined
 
-	const box = {
-		x: floats[found * GRAPHIC_FLOATS] ?? 0,
-		y: floats[found * GRAPHIC_FLOATS + 1] ?? 0,
-		width: floats[found * GRAPHIC_FLOATS + 2] ?? 0,
-		height: floats[found * GRAPHIC_FLOATS + 3] ?? 0
-	}
-	const cell = editor.layout.laidTables.cellOf(ints[found * GRAPHIC_INTS + GraphicInt.KEY] ?? 0)
+	const box = { x: boxes.left(found), y: boxes.top(found), width: boxes.width(found), height: boxes.height(found) }
+	const cell = editor.layout.laidTables.cellOf(boxes.keys[found] ?? 0)
 	const pos = cell === undefined ? undefined : cellPosition(editor, pageIndex, box, cell)
 
 	if (pos === undefined) return undefined

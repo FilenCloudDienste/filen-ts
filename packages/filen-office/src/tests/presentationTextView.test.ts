@@ -122,6 +122,50 @@ describe("presentation text editor layout map", () => {
 		expect(map.selection(4, 4)).toEqual([])
 	})
 
+	it("draws the selection of text of the other direction over that text", () => {
+		const right = (text: string, rtl: boolean): TextBody => ({
+			bodyPr: {},
+			paragraphs: [
+				{ pPr: { rtl }, runs: [{ kind: "r", text, rPr: { sz: 1200 } }] },
+				{ pPr: { rtl }, runs: [] },
+				{ pPr: {}, runs: [{ kind: "r", text: "end", rPr: { sz: 1200 } }] }
+			]
+		})
+		const size = 16
+		const map = mapOf(right("aaa \u05d0\u05d1\u05d2 \u05d3\u05d4\u05d5 aaa  ", false))
+		const left = map.caret(1)?.x ?? Number.NaN
+		const word = 3 * 0.5 * size
+		const space = 0.25 * size
+		// On the page: "aaa ", then the two words from right to left, then " aaa".
+		const at = left + word + space
+		const boxes = (from: number, to: number, on = map): { x: number; width: number }[] =>
+			on.selection(from, to).map(({ x, width }) => ({ x, width }))
+		const near = (x: number, width: number): unknown => ({ x: expect.closeTo(x, 3), width: expect.closeTo(width, 3) })
+
+		expect(boxes(1, 5)).toEqual([near(left, word + space)])
+		expect(boxes(5, 8)).toEqual([near(at + word + space, word)])
+		expect(boxes(9, 12)).toEqual([near(at, word)])
+		expect(boxes(6, 8)).toEqual([near(at + word + space, (word * 2) / 3)])
+		// The spaces at the line's end, and a paragraph's end after them.
+		expect(boxes(16, 18).reduce((sum, box) => sum + box.width, 0)).toBeCloseTo(2 * space, 3)
+
+		const height = map.selection(5, 8)[0]?.height ?? 0
+		const all = boxes(1, 20)
+
+		expect(all.reduce((sum, box) => sum + box.width, 0)).toBeCloseTo(4 * word + 5 * space + height * 0.25, 3)
+
+		// Right to left, a paragraph's end is at its left, an empty one's too.
+		const back = mapOf(right("\u05d0\u05d1\u05d2 2024 \u05d3\u05d4\u05d5", true))
+		const start = back.caret(1)?.x ?? Number.NaN
+		const line = 2 * word + 2 * space + 4 * 0.5 * size
+		const empty = back.caret(15)?.x ?? Number.NaN
+
+		expect(boxes(5, 9, back)).toEqual([near(start - word - space - 4 * 0.5 * size, 4 * 0.5 * size)])
+		expect(Math.min(...boxes(1, 15, back).map(box => box.x))).toBeCloseTo(start - line - height * 0.25, 3)
+		expect(boxes(15, 17, back)).toHaveLength(1)
+		expect((boxes(15, 17, back)[0]?.x ?? 0) + (boxes(15, 17, back)[0]?.width ?? 0)).toBeCloseTo(empty, 3)
+	})
+
 	it("keeps the spaces before a line break in reach of carets, clicks, line moves and selections", () => {
 		const broken = (before: string, algn: "l" | "ctr" = "l"): LayoutMap =>
 			mapOf({

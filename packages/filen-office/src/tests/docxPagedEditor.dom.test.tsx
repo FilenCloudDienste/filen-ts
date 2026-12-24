@@ -773,6 +773,43 @@ describe("DocxEditor", () => {
 		expect(editor.state.selection.empty).toBe(true)
 	})
 
+	it("goes to a page in the middle of a table past the header row repeated on it", async () => {
+		const { editor } = await pagedEditor(
+			buildDocx({
+				body:
+					'<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid>' +
+					Array.from(
+						{ length: 200 },
+						(_, k) => `<w:tr>${k === 0 ? "<w:trPr><w:tblHeader/></w:trPr>" : ""}<w:tc>${p(`Row ${k}`)}</w:tc></w:tr>`
+					).join("") +
+					"</w:tbl>"
+			})
+		)
+		const handle = { current: null as DocxEditorHandle | null }
+
+		act(() =>
+			root.render(
+				<DocxEditor
+					ref={value => {
+						handle.current = value
+					}}
+					editor={editor}
+					document={documentOf(editor)}
+					zoom={1}
+					label="Document"
+				/>
+			)
+		)
+		await act(async () => {
+			await frame()
+			handle.current?.goToPage(2)
+			await frame()
+		})
+
+		expect(editor.caret()?.page).toBe(2)
+		expect(editor.state.selection.$head.parent.textContent).not.toBe("Row 0")
+	})
+
 	it("types through the input view and patches the page", async () => {
 		const { editor } = await pagedEditor(LONG)
 		let document = documentOf(editor)
