@@ -153,9 +153,6 @@ export async function loadDxf(viewer: DxfViewer, fonts: readonly string[]): Prom
 	})
 }
 
-// Restored contexts a worker draws into; past it the display is reported failed (a drawing whose draw resets the GPU
-// would reset it again and again, and the browser then blocks WebGL for the whole app).
-export const DXF_MAX_RESTORES = 2
 // Layers listed in the panel at most; the rest are counted.
 export const DXF_MAX_LISTED_LAYERS = 1000
 // Characters of a layer's name sent to the page at most.

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 import { GeoStatsSink, elevationProfile, haversine, pointAtDistance } from "@/features/preview/lib/geo/stats.logic"
-import { buildLod, lodLevel, typicalStep } from "@/features/preview/lib/geo/lod.logic"
+import { buildLod, chunkBoxes, lodLevel, traceTrack, typicalStep, type LodLevel } from "@/features/preview/lib/geo/lod.logic"
 import { fitView, layoutPlot, projection, scaleBar, toCanvas, zoomView, type PlotLayout } from "@/features/preview/lib/geo/project.logic"
 import { loadSource } from "@/features/preview/lib/geo/load"
 import type { GeoSource } from "@/features/preview/lib/geo/extract.logic"
@@ -81,6 +81,91 @@ describe("geo LOD", () => {
 		expect(lodLevel(10)).toBe(0)
 		expect(lodLevel(0.5)).toBe(1)
 		expect(lodLevel(0.001)).toBe(4)
+	})
+})
+
+describe("the track's culling", () => {
+	const WIDTH = 1600
+	const HEIGHT = 900
+
+	// The canvas x ranges drawn between points, each within the canvas, for a level track centred at `x`.
+	function drawn(
+		xs: Float64Array,
+		segments: Uint32Array,
+		lod: LodLevel | null,
+		x: number,
+		scale: number
+	): { ranges: [number, number][]; calls: number } {
+		const ys = new Float64Array(xs.length)
+		const ranges: [number, number][] = []
+		let from = 0
+		let calls = 0
+
+		traceTrack(
+			{
+				moveTo: px => {
+					from = px
+					calls++
+				},
+				lineTo: px => {
+					const start = Math.max(0, Math.min(from, px))
+					const end = Math.min(WIDTH, Math.max(from, px))
+
+					if (end > start) ranges.push([start, end])
+					from = px
+					calls++
+				}
+			},
+			{ x: xs, y: ys, segments, chunks: chunkBoxes(xs, ys) },
+			lod,
+			{ x, y: 0, scale },
+			WIDTH,
+			HEIGHT
+		)
+
+		return { ranges, calls }
+	}
+
+	it("draws the step between any two points across a view inside it", () => {
+		const xs = Float64Array.from({ length: 600 }, (_, i) => i * 1000)
+		const segments = Uint32Array.of(0, xs.length)
+
+		for (let i = 0; i + 1 < xs.length; i++) {
+			// Ten canvases long on screen: both its points are out of view.
+			expect(drawn(xs, segments, null, (i + 0.5) * 1000, (WIDTH * 10) / 1000).ranges, `step ${String(i)}`).toEqual([[0, WIDTH]])
+		}
+	})
+
+	it("draws the step to the next chunk when only one of its ends is in view", () => {
+		const xs = Float64Array.from({ length: 600 }, (_, i) => i * 1000)
+		const segments = Uint32Array.of(0, xs.length)
+		const scale = (WIDTH * 2) / 1000
+
+		for (const at of [255, 256]) {
+			expect(drawn(xs, segments, null, at * 1000, scale).ranges).toEqual([
+				[0, WIDTH / 2],
+				[WIDTH / 2, WIDTH]
+			])
+		}
+	})
+
+	it.each([250, 253, 254, 255, 256, 257, 511, 512])("draws a long gap in a dense track, at every level, after point %i", gap => {
+		const xs = Float64Array.from({ length: 1000 }, (_, i) => i + (i > gap ? 100_000 : 0))
+		// A line of two points first, so the levels' buckets do not start where the chunks do.
+		const segments = Uint32Array.of(0, 2, xs.length)
+
+		for (const lod of [null, ...buildLod(xs, new Float64Array(xs.length), segments)]) {
+			expect(drawn(xs, segments, lod, gap + 50_000, WIDTH / 50_000).ranges).toEqual([[0, WIDTH]])
+		}
+	})
+
+	it("joins no two lines, and skips what is off screen", () => {
+		const xs = Float64Array.from({ length: 10_240 }, (_, i) => i * 1000)
+		const scale = (WIDTH * 10) / 1000
+
+		expect(drawn(xs, Uint32Array.of(0, 256, xs.length), null, 255_500, scale).ranges).toEqual([])
+		// The one chunk in view and a point either side.
+		expect(drawn(xs, Uint32Array.of(0, xs.length), null, 2_700_500, scale).calls).toBeLessThanOrEqual(256 + 2)
 	})
 })
 

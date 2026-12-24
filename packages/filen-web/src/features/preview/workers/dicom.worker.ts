@@ -65,6 +65,8 @@ import {
 const DECODERS: ReadonlySet<DicomDecoder> = new Set(["native", "rle", "jpegBaseline", "jpegLossless", "jpegLs", "jpeg2000", "htj2k"])
 // Playback when the file names no frame time.
 const DEFAULT_FRAME_MS = 100
+// Animation frame timestamps are coarsened: a step this close to due is due.
+const TIMESTAMP_SLACK_MS = 1
 const KEY_ZOOM = 1.25
 const KEY_PAN = 64
 
@@ -176,7 +178,8 @@ function schedule(): void {
 }
 
 // One playback step a frame time after the last: the next frame (looping), then the one after it decoded while this
-// one is on screen, before the step after is timed, so a slow decode slows playback rather than queueing frames.
+// one is on screen, before the step after is timed, so a slow decode slows playback rather than queueing frames. What
+// the display's own frames make a step late by counts toward the next one, so a loop keeps its speed on average.
 function playStep(now: number): void {
 	tick = null
 
@@ -184,13 +187,16 @@ function playStep(now: number): void {
 
 	if (!playing || hidden || state === null) return
 
-	if (now - lastStep < state.info.frameTimeMs) {
+	const { frameTimeMs } = state.info
+	const elapsed = now - lastStep
+
+	if (elapsed < frameTimeMs - TIMESTAMP_SLACK_MS) {
 		tick = requestAnimationFrame(playStep)
 
 		return
 	}
 
-	lastStep = now
+	lastStep = elapsed < 2 * frameTimeMs ? lastStep + frameTimeMs : now
 
 	const next = (current + 1) % state.info.frames
 

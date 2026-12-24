@@ -1,3 +1,5 @@
+import type { GeoView } from "@/features/preview/lib/geo/project.logic"
+
 // The plot's level-of-detail pyramid, built once at load: level k keeps, of every bucket of 4^k consecutive points of a
 // line, its first and last points and the ones at its extremes (min and max x and y), so a zoomed-out frame draws about
 // as many points as it has pixels while keeping every corner a pixel would show. Level 0 is every point.
@@ -116,4 +118,110 @@ export function typicalStep(x: Float64Array, y: Float64Array, segments: Uint32Ar
 	steps.sort((a, b) => a - b)
 
 	return steps[Math.floor(steps.length * SPACING_PERCENTILE)] ?? 0
+}
+
+// Points per culling chunk: a chunk whose box is outside the view is skipped whole.
+const CHUNK = 256
+
+export interface GeoTrack {
+	readonly x: Float64Array
+	readonly y: Float64Array
+	// Line starts (a GeoPoints' `segments`).
+	readonly segments: Uint32Array
+	// chunkBoxes over x and y.
+	readonly chunks: Float64Array
+}
+
+// Per CHUNK points: min x, min y, max x, max y, of its points and the next chunk's first, so the step between the two is
+// in a box.
+export function chunkBoxes(x: Float64Array, y: Float64Array): Float64Array {
+	const count = x.length
+	const boxes = new Float64Array(Math.ceil(count / CHUNK) * 4)
+
+	for (let c = 0; c * CHUNK < count; c++) {
+		let minX = Number.POSITIVE_INFINITY
+		let minY = Number.POSITIVE_INFINITY
+		let maxX = Number.NEGATIVE_INFINITY
+		let maxY = Number.NEGATIVE_INFINITY
+
+		for (let i = c * CHUNK; i < Math.min(count, (c + 1) * CHUNK + 1); i++) {
+			minX = Math.min(minX, x[i] ?? 0)
+			minY = Math.min(minY, y[i] ?? 0)
+			maxX = Math.max(maxX, x[i] ?? 0)
+			maxY = Math.max(maxY, y[i] ?? 0)
+		}
+
+		boxes.set([minX, minY, maxX, maxY], c * 4)
+	}
+
+	return boxes
+}
+
+// Whether a chunk's box meets the view (its edges in projected metres).
+function chunkVisible(chunks: Float64Array, chunk: number, left: number, top: number, right: number, bottom: number): boolean {
+	const at = chunk * 4
+
+	return !((chunks[at + 2] ?? 0) < left || (chunks[at] ?? 0) > right || (chunks[at + 3] ?? 0) < top || (chunks[at + 1] ?? 0) > bottom)
+}
+
+// The track's lines added to `path` in canvas pixels, at `lod` (null: every point), without the chunks `view` does not
+// show.
+export function traceTrack(
+	path: Pick<OffscreenCanvasRenderingContext2D, "moveTo" | "lineTo">,
+	track: GeoTrack,
+	lod: LodLevel | null,
+	view: GeoView,
+	width: number,
+	height: number
+): void {
+	// Room for the line's width.
+	const margin = 4 / view.scale
+	const left = view.x - width / 2 / view.scale - margin
+	const right = view.x + width / 2 / view.scale + margin
+	const top = view.y - height / 2 / view.scale - margin
+	const bottom = view.y + height / 2 / view.scale + margin
+	const segments = lod?.segments ?? track.segments
+
+	for (let s = 0; s + 1 < segments.length; s++) {
+		const first = segments[s] ?? 0
+		const end = segments[s + 1] ?? 0
+		let pen = false
+		let chunk = -1
+		let visible = true
+
+		for (let k = first; k < end; k++) {
+			const i = lod === null ? k : (lod.indices[k] ?? 0)
+			const inChunk = Math.floor(i / CHUNK)
+
+			if (inChunk !== chunk) {
+				chunk = inChunk
+				visible = chunkVisible(track.chunks, chunk, left, top, right, bottom)
+			}
+
+			// A chunk off screen is skipped whole but for the steps into and out of it: a view may show no more than those.
+			// toCanvas is inlined: no object per point.
+			if (visible || pen) {
+				if (!pen && k > first) {
+					const before = lod === null ? k - 1 : (lod.indices[k - 1] ?? 0)
+
+					path.moveTo(
+						((track.x[before] ?? 0) - view.x) * view.scale + width / 2,
+						((track.y[before] ?? 0) - view.y) * view.scale + height / 2
+					)
+					pen = true
+				}
+
+				const px = ((track.x[i] ?? 0) - view.x) * view.scale + width / 2
+				const py = ((track.y[i] ?? 0) - view.y) * view.scale + height / 2
+
+				if (pen) path.lineTo(px, py)
+				else path.moveTo(px, py)
+
+				pen = visible
+			}
+
+			// Every point at level 0: jump to the next chunk.
+			if (!visible && lod === null) k = Math.min(end, (chunk + 1) * CHUNK) - 1
+		}
+	}
 }

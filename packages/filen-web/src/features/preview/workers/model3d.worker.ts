@@ -49,11 +49,17 @@ import {
 	type BoundingSphere,
 	type Orbit
 } from "@/features/preview/lib/model3d/orbit.logic"
-import type { CanvasInput, ShellToWorker, WorkerToShell } from "@/features/preview/components/canvasViewerShell.logic"
+import {
+	MAX_CONTEXT_RESTORES,
+	type CanvasInput,
+	type ShellToWorker,
+	type WorkerToShell
+} from "@/features/preview/components/canvasViewerShell.logic"
 
 // One model, owned by its viewer: parsed into a three scene, drawn into the shell's OffscreenCanvas only when something
 // changed (load, resize, camera, a toggle, a restore). An animation loops only while playing. A lost context is
-// restored by three over the retained scene; a fresh canvas gets a new renderer over the same scene.
+// restored by three over the retained scene, but for the environment, which exists only on the GPU and is generated
+// again; a fresh canvas gets a new renderer over the same scene. Both count toward MAX_CONTEXT_RESTORES.
 
 const FOV = 45
 
@@ -119,6 +125,8 @@ const images = installTextureShim(
 let shell: MessagePort | null = null
 let renderer: WebGLRenderer | null = null
 let canvas: OffscreenCanvas | null = null
+// Contexts restored in place, and fresh canvases.
+let restores = 0
 let width = 1
 let height = 1
 let pixelRatio = 1
@@ -172,21 +180,45 @@ function draw(): void {
 	renderer.render(scene, camera)
 }
 
+// The scene's reflections and ambient light, generated on `target`'s context.
+function light(target: WebGLRenderer): void {
+	const environment = new PMREMGenerator(target)
+
+	scene.environment = environment.fromScene(new RoomEnvironment(), 0.04).texture
+	environment.dispose()
+}
+
 function buildRenderer(next: OffscreenCanvas): WebGLRenderer | null {
 	try {
 		const built = new WebGLRenderer({ canvas: next, antialias: pixelRatio < 2, powerPreference: "low-power" })
 
 		built.setPixelRatio(1)
 		built.setSize(width, height, false)
-
-		const environment = new PMREMGenerator(built)
-
-		scene.environment = environment.fromScene(new RoomEnvironment(), 0.04).texture
-		environment.dispose()
+		light(built)
+		// A replaced canvas's context may still come back, and be lost again: neither is the shell's or the scene's concern.
 		next.addEventListener("webglcontextlost", () => {
-			send({ type: "contextLost" })
+			if (renderer === built) send({ type: "contextLost" })
 		})
+		// After three's own handler, which rebuilt its state.
 		next.addEventListener("webglcontextrestored", () => {
+			if (renderer !== built) return
+
+			restores++
+
+			if (restores > MAX_CONTEXT_RESTORES) {
+				built.dispose()
+				renderer = null
+				send({ type: "contextFailed" })
+
+				return
+			}
+
+			try {
+				light(built)
+			} catch {
+				// Drawn without it: the hemisphere light remains.
+			}
+
 			send({ type: "contextRestored" })
 			schedule()
 		})
@@ -282,11 +314,14 @@ function onShell({ data }: MessageEvent<ShellToWorker>): void {
 			hidden = data.hidden
 			resize(data)
 			renderer?.dispose()
-			renderer = buildRenderer(canvas)
+
+			if (!first) restores++
+
+			renderer = restores > MAX_CONTEXT_RESTORES ? null : buildRenderer(canvas)
 
 			if (first) rendererReady.resolve(renderer)
-			// A fresh canvas after a context that did not come back: no renderer is a failure.
-			else if (renderer === null) send({ type: "contextFailed" })
+			// A fresh canvas after a context that did not come back: the shell waits to hear whether it has a renderer.
+			else send({ type: renderer === null ? "contextFailed" : "contextRestored" })
 
 			schedule()
 

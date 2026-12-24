@@ -6,6 +6,9 @@ export const MAX_PIXEL_RATIO = 2
 export const MAX_BACKING_SIDE = 4096
 // A lost context that has not come back by then gets a fresh canvas.
 export const RESTORE_TIMEOUT_MS = 5000
+// Contexts a WebGL worker draws into after its first one; past it the display is reported failed (a file whose draw
+// resets the GPU would reset it again and again, and the browser then blocks WebGL for the whole app).
+export const MAX_CONTEXT_RESTORES = 2
 
 export interface BackingSize {
 	readonly width: number
@@ -79,8 +82,9 @@ export type ShellToWorker =
 export type WorkerToShell<Status = never, Notice = never> =
 	| { readonly type: "limits"; readonly maxTextureSize: number }
 	| { readonly type: "contextLost" }
+	// Also once a renderer was built on a fresh canvas.
 	| { readonly type: "contextRestored" }
-	// No renderer could be built on a fresh canvas.
+	// No renderer could be built on a fresh canvas, or the context was lost again past MAX_CONTEXT_RESTORES.
 	| { readonly type: "contextFailed" }
 	| { readonly type: "status"; readonly status: Status }
 	| { readonly type: "notice"; readonly notice: Notice }

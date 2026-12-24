@@ -16,7 +16,6 @@ import {
 	DXF_DRAWING_PATH,
 	DXF_FONT_PATH_PREFIX,
 	DXF_FONT_BYTES_PER_WORK,
-	DXF_MAX_RESTORES,
 	createDxfViewer,
 	dxfLayerList,
 	dxfMemoryGuard,
@@ -26,7 +25,12 @@ import {
 	type DxfLayer
 } from "@/features/preview/lib/dxfScene"
 import { IMAGE_WHEEL_SENSITIVITY } from "@/features/preview/components/imageViewer.logic"
-import type { CanvasInput, ShellToWorker, WorkerToShell } from "@/features/preview/components/canvasViewerShell.logic"
+import {
+	MAX_CONTEXT_RESTORES,
+	type CanvasInput,
+	type ShellToWorker,
+	type WorkerToShell
+} from "@/features/preview/components/canvasViewerShell.logic"
 
 // One DXF drawing, owned by its viewer: dxf-viewer parses it and builds its scene in this worker (no worker of its own)
 // and draws into the shell's OffscreenCanvas, only when something changed (load, resize, view, a layer, the
@@ -114,6 +118,8 @@ let pixelRatio = 1
 let dark = false
 let view: DxfView | null = null
 let fitted = 1
+// Whether the view is still the one fit() set.
+let atFit = false
 const pointers = new Map<number, { x: number; y: number; buttons: number }>()
 const rendererReady = Promise.withResolvers<WebGLRenderer | null>()
 
@@ -129,11 +135,11 @@ function buildRenderer(next: OffscreenCanvas): WebGLRenderer | null {
 			send({ type: "contextLost" })
 		})
 		// After three's own handler, which rebuilt its state with the default clear colour. A drawing whose draw loses
-		// the context again is not drawn again past DXF_MAX_RESTORES: the display is reported failed and let go.
+		// the context again is not drawn again past MAX_CONTEXT_RESTORES: the display is reported failed and let go.
 		next.addEventListener("webglcontextrestored", () => {
 			restores++
 
-			if (restores > DXF_MAX_RESTORES) {
+			if (restores > MAX_CONTEXT_RESTORES) {
 				viewer = null
 				send({ type: "contextFailed" })
 
@@ -155,6 +161,7 @@ function showView(next: DxfView): void {
 	if (viewer === null) return
 
 	view = next
+	atFit = false
 	viewer.SetView(new Vector3(next.x, next.y, 0), next.width)
 	viewer.Render()
 }
@@ -171,6 +178,7 @@ function fit(): void {
 
 	view = { x: camera.position.x, y: camera.position.y, width: (camera.right - camera.left) / camera.zoom }
 	fitted = view.width
+	atFit = true
 	viewer.Render()
 }
 
@@ -262,7 +270,10 @@ function onShell({ data }: MessageEvent<ShellToWorker>): void {
 			pixelRatio = data.pixelRatio
 			viewer?.SetSize(data.width, data.height)
 
-			if (viewer !== null) {
+			// A view still at its fit follows the canvas; a panned one keeps its place.
+			if (atFit) {
+				fit()
+			} else if (viewer !== null) {
 				const camera = viewer.GetCamera()
 
 				view = { x: camera.position.x, y: camera.position.y, width: (camera.right - camera.left) / camera.zoom }

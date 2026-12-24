@@ -169,6 +169,134 @@ describe("the DICOM worker", () => {
 		expect(posted.some(status => status.failure !== null)).toBe(false)
 	})
 
+	it.each([
+		[60, 100, 10],
+		[60, 40, 25],
+		[60, 33.33, 30],
+		[60, 25, 40],
+		[60, 20, 50],
+		[120, 33.33, 30],
+		// Faster than the display: a frame of the loop each frame of the display.
+		[60, 10, 60]
+	])("plays a loop at its own speed: on a %i Hz display, %f ms a frame is %i a second", async (hertz, frameTimeMs, expected) => {
+		// What earlier tests left scheduled runs on their clock.
+		await frameTurn()
+
+		const callbacks = new Map<number, (now: number) => void>()
+		let handle = 0
+		let clock = 0
+		let painted = 0
+
+		vi.stubGlobal("requestAnimationFrame", (callback: (now: number) => void) => {
+			callbacks.set(++handle, callback)
+
+			return handle
+		})
+		vi.stubGlobal("cancelAnimationFrame", (cancelled: number) => {
+			callbacks.delete(cancelled)
+		})
+		vi.stubGlobal(
+			"OffscreenCanvas",
+			class extends FakeCanvas {
+				override getContext(): InstanceType<typeof FakeContext> {
+					const context = super.getContext()
+
+					context.putImageData.mockImplementation(() => {
+						painted++
+					})
+
+					return context
+				}
+			}
+		)
+		vi.spyOn(performance, "now").mockImplementation(() => clock)
+
+		const animate = async (index: number): Promise<void> => {
+			const due = [...callbacks.values()]
+
+			callbacks.clear()
+			// Timestamps are coarsened to a tenth of a millisecond.
+			clock = Math.floor((index * 10_000) / hertz) / 10
+			for (const callback of due) callback(clock)
+			await new Promise(resolve => setImmediate(resolve))
+		}
+		const file = dicomFile({
+			transferSyntax: EXPLICIT_LE,
+			elements: [
+				...grayModule({ rows: 2, columns: 2, bitsAllocated: 8, bitsStored: 8, highBit: 7, signed: false, frames: 5 }),
+				text(0x00181063, "DS", String(frameTimeMs))
+			],
+			pixelData: new Uint8Array(20)
+		})
+
+		shellPort()
+		expect(api.open({ kind: "whole", bytes: file }, { decodeBytes: 64 * 1024 * 1024 }).info?.frameTimeMs).toBe(frameTimeMs)
+		expect(await api.show(0)).toBe("ok")
+		await animate(0)
+		painted = 0
+		api.play(true)
+
+		const seconds = 4
+
+		for (let index = 1; index <= seconds * hertz; index++) await animate(index)
+
+		api.play(false)
+
+		const shown = painted
+
+		// What is still scheduled runs on this clock.
+		await animate(seconds * hertz + 1)
+		await animate(seconds * hertz + 2)
+		// A frame on its way out when the time is up is not counted.
+		expect(Math.abs(shown - expected * seconds)).toBeLessThanOrEqual(1)
+	})
+
+	it("lets a slow decode slow playback, with no burst of steps to catch up", async () => {
+		await frameTurn()
+
+		const callbacks: ((now: number) => void)[] = []
+		let clock = 0
+
+		vi.stubGlobal("requestAnimationFrame", (callback: (now: number) => void) => callbacks.push(callback))
+		vi.stubGlobal("cancelAnimationFrame", () => undefined)
+		vi.spyOn(performance, "now").mockImplementation(() => clock)
+
+		const { posted } = shellPort()
+		const animate = async (now: number): Promise<number | undefined> => {
+			clock = now
+			for (const callback of callbacks.splice(0)) callback(now)
+			await new Promise(resolve => setImmediate(resolve))
+			// The status it posts.
+			for (const callback of callbacks.splice(0)) callback(now)
+			await new Promise(resolve => setImmediate(resolve))
+
+			return posted.at(-1)?.frame
+		}
+		const file = dicomFile({
+			transferSyntax: EXPLICIT_LE,
+			elements: [
+				...grayModule({ rows: 2, columns: 2, bitsAllocated: 8, bitsStored: 8, highBit: 7, signed: false, frames: 8 }),
+				text(0x00181063, "DS", "40")
+			],
+			pixelData: new Uint8Array(32)
+		})
+
+		api.open({ kind: "whole", bytes: file }, { decodeBytes: 64 * 1024 * 1024 })
+		expect(await api.show(0)).toBe("ok")
+		api.play(true)
+		// Ten frame times pass before the step can run: one step, and the next a frame time later.
+		await animate(400)
+		await animate(410)
+		expect(posted.at(-1)?.frame).toBe(1)
+		await animate(430)
+		expect(posted.at(-1)?.frame).toBe(1)
+		await animate(440)
+		await animate(450)
+		expect(posted.at(-1)?.frame).toBe(2)
+		api.play(false)
+		await animate(460)
+	})
+
 	it("decodes one frame at a time, a second request waiting for the first to finish", async () => {
 		// Two 2 × 2 grey baseline JPEG frames: SOI, SOF0, SOS, EOI. The browser's decode is held open by the test.
 		const frame = Uint8Array.from([

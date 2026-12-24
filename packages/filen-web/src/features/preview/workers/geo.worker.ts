@@ -3,7 +3,7 @@ import * as Comlink from "comlink"
 import { loadGeo, type GeoFileFormat, type GeoLoaded } from "@/features/preview/lib/geo/load"
 import type { GeoPoints } from "@/features/preview/lib/geo/extract.logic"
 import { elevationProfile, pointAtDistance, type GeoStats } from "@/features/preview/lib/geo/stats.logic"
-import { buildLod, lodLevel, typicalStep, type LodLevel } from "@/features/preview/lib/geo/lod.logic"
+import { buildLod, chunkBoxes, lodLevel, traceTrack, typicalStep, type GeoTrack, type LodLevel } from "@/features/preview/lib/geo/lod.logic"
 import {
 	fitView,
 	layoutPlot,
@@ -25,8 +25,6 @@ import type { CanvasInput, ShellToWorker, WorkerToShell } from "@/features/previ
 
 // Profile samples the page draws under the plot.
 const PROFILE_SAMPLES = 512
-// Points per culling chunk: a chunk whose box is outside the view is skipped whole.
-const CHUNK = 256
 const KEY_ZOOM = 1.5
 const KEY_PAN = 64
 
@@ -51,16 +49,11 @@ export interface GeoSummary {
 	readonly profile: { readonly distance: Float64Array; readonly elevation: Float64Array }
 }
 
-interface Plot {
-	readonly points: GeoPoints
+interface Plot extends GeoTrack {
 	readonly cumulative: Float64Array
-	readonly x: Float64Array
-	readonly y: Float64Array
 	readonly lod: readonly LodLevel[]
 	// Typical projected metres between consecutive points (typicalStep).
 	readonly spacing: number
-	// Per CHUNK points: min x, min y, max x, max y.
-	readonly chunks: Float64Array
 	readonly waypoints: readonly { x: number; y: number }[]
 	readonly fit: (width: number, height: number) => GeoView
 }
@@ -102,32 +95,14 @@ function build(
 		y[i] = projectY(p, points.lat[i] ?? 0)
 	}
 
-	const chunks = new Float64Array(Math.ceil(count / CHUNK) * 4)
-
-	for (let c = 0; c * CHUNK < count; c++) {
-		let minX = Number.POSITIVE_INFINITY
-		let minY = Number.POSITIVE_INFINITY
-		let maxX = Number.NEGATIVE_INFINITY
-		let maxY = Number.NEGATIVE_INFINITY
-
-		for (let i = c * CHUNK; i < Math.min(count, (c + 1) * CHUNK); i++) {
-			minX = Math.min(minX, x[i] ?? 0)
-			minY = Math.min(minY, y[i] ?? 0)
-			maxX = Math.max(maxX, x[i] ?? 0)
-			maxY = Math.max(maxY, y[i] ?? 0)
-		}
-
-		chunks.set([minX, minY, maxX, maxY], c * 4)
-	}
-
 	return {
-		points,
 		cumulative,
 		x,
 		y,
+		segments: points.segments,
+		chunks: chunkBoxes(x, y),
 		lod: buildLod(x, y, points.segments),
 		spacing: typicalStep(x, y, points.segments),
-		chunks,
 		waypoints: waypoints.map(waypoint => ({
 			x: projectX(p, waypoint.lon + (waypoint.lon < 0 ? west : east)),
 			y: projectY(p, waypoint.lat)
@@ -143,65 +118,11 @@ function schedule(): void {
 	})
 }
 
-// Whether a chunk's box meets the view (with a margin for the line width).
-function chunkVisible(current: Plot, chunk: number, left: number, top: number, right: number, bottom: number): boolean {
-	const at = chunk * 4
-
-	return !(
-		(current.chunks[at + 2] ?? 0) < left ||
-		(current.chunks[at] ?? 0) > right ||
-		(current.chunks[at + 3] ?? 0) < top ||
-		(current.chunks[at + 1] ?? 0) > bottom
-	)
-}
-
 function drawTrack(ctx: OffscreenCanvasRenderingContext2D, current: Plot, at: GeoView): void {
-	const margin = 4 / at.scale
-	const left = at.x - width / 2 / at.scale - margin
-	const right = at.x + width / 2 / at.scale + margin
-	const top = at.y - height / 2 / at.scale - margin
-	const bottom = at.y + height / 2 / at.scale + margin
 	const level = lodLevel(current.spacing * at.scale)
-	const lod = level === 0 ? null : (current.lod[level - 1] ?? null)
-	const segments = lod?.segments ?? current.points.segments
 
 	ctx.beginPath()
-
-	for (let s = 0; s + 1 < segments.length; s++) {
-		let pen = false
-		let chunk = -1
-		let visible = true
-
-		for (let k = segments[s] ?? 0; k < (segments[s + 1] ?? 0); k++) {
-			const i = lod === null ? k : (lod.indices[k] ?? 0)
-			const inChunk = Math.floor(i / CHUNK)
-
-			if (inChunk !== chunk) {
-				chunk = inChunk
-				visible = chunkVisible(current, chunk, left, top, right, bottom)
-			}
-
-			// A chunk off screen is skipped whole; the pen lifts across it.
-			if (!visible) {
-				pen = false
-
-				// Every point at level 0: jump to the next chunk.
-				if (lod === null) k = Math.min(segments[s + 1] ?? 0, (chunk + 1) * CHUNK) - 1
-
-				continue
-			}
-
-			// toCanvas, inlined: no object per point.
-			const px = ((current.x[i] ?? 0) - at.x) * at.scale + width / 2
-			const py = ((current.y[i] ?? 0) - at.y) * at.scale + height / 2
-
-			if (pen) ctx.lineTo(px, py)
-			else ctx.moveTo(px, py)
-
-			pen = true
-		}
-	}
-
+	traceTrack(ctx, current, level === 0 ? null : (current.lod[level - 1] ?? null), at, width, height)
 	ctx.stroke()
 }
 
