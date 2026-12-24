@@ -208,7 +208,9 @@ export const FormulaFlag = {
 	TWO_D: 1 << 3,
 	ROW_INPUT: 1 << 4,
 	DELETED_1: 1 << 5,
-	DELETED_2: 1 << 6
+	DELETED_2: 1 << 6,
+	// An OpenDocument matrix whose file does not say whether it is a dynamic array (spill.ts). Never in SpreadsheetML.
+	UNMARKED: 1 << 7
 } as const
 
 export interface XlsxFormula {

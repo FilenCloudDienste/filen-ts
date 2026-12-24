@@ -1,7 +1,8 @@
 import type { SheetRange } from "../../sheet/protocol"
 import { decodeXstring } from "../../xlsx/model/strings"
 import type { SheetStore } from "../../xlsx/model/store"
-import { CellKind, FormulaKind, type XlsxRichRun, type XlsxSharedStrings } from "../../xlsx/model/types"
+import { ODS_DYNAMIC_CM, ODS_UNSETTLED_CM } from "../../xlsx/edit/spill"
+import { CellKind, FormulaFlag, FormulaKind, type XlsxRichRun, type XlsxSharedStrings } from "../../xlsx/model/types"
 import { escapeAttribute, escapeText } from "../../xml/index"
 import { OdfNs } from "../../odf/namespaces"
 import { canonicalFormula, openFormula } from "../formula/toOf"
@@ -22,6 +23,14 @@ export const Value = {
 
 export type Value = (typeof Value)[keyof typeof Value]
 
+export interface CellMatrix {
+	readonly ref: SheetRange
+	// A dynamic array rather than a legacy block; null where nothing decided it (ODS_UNSETTLED_CM).
+	readonly dynamic: boolean | null
+	// The file does not mark which it is, and no edit entered it again.
+	readonly unmarked: boolean
+}
+
 export interface CellValue {
 	readonly value: Value
 	readonly number: number
@@ -30,7 +39,7 @@ export interface CellValue {
 	readonly xf: number
 	readonly formula: string | null
 	// An array formula's range, anchored at this cell.
-	readonly matrix: SheetRange | null
+	readonly matrix: CellMatrix | null
 }
 
 export const EMPTY_CELL: CellValue = { value: Value.EMPTY, number: 0, text: "", runs: null, xf: 0, formula: null, matrix: null }
@@ -48,19 +57,21 @@ function plainRuns(runs: readonly XlsxRichRun[] | null): boolean {
 	return runs === null || runs.every(run => run.font === null)
 }
 
-// The value a store slot holds, with `shown` a result the session shows for a formula the file keeps none of.
+// The value a store slot holds, with `shown` a result the session shows for a formula the file keeps none of. `marks`:
+// the document can mark which matrices are dynamic arrays (CellParts.calcext).
 export function storeValue(
 	store: SheetStore,
 	shared: XlsxSharedStrings,
 	slot: number,
 	xf: number,
-	shown: { readonly value: number | string | boolean | null; readonly error: boolean } | undefined
+	shown: { readonly value: number | string | boolean | null; readonly error: boolean } | undefined,
+	marks = true
 ): CellValue {
 	const kind = store.kind(slot)
 	const raw = store.value(slot)
 	const formulaId = store.formula(slot)
 	let formula: string | null = null
-	let matrix: SheetRange | null = null
+	let matrix: CellMatrix | null = null
 
 	if (formulaId >= 0) {
 		const formulas = store.formulas
@@ -71,7 +82,16 @@ export function storeValue(
 
 		formula = formulas.text(formulaId)
 
-		if (formulaKind === FormulaKind.ARRAY) matrix = formulas.formula(formulaId).ref
+		if (formulaKind === FormulaKind.ARRAY) {
+			const { ref, flags, cellMetadata } = formulas.formula(formulaId)
+
+			if (ref !== null)
+				matrix = {
+					ref,
+					dynamic: cellMetadata === ODS_UNSETTLED_CM ? null : cellMetadata === ODS_DYNAMIC_CM,
+					unmarked: !marks || (flags & FormulaFlag.UNMARKED) !== 0
+				}
+		}
 	}
 
 	if (shown !== undefined && shown.value !== null) {
@@ -128,10 +148,13 @@ function sameRuns(a: readonly XlsxRichRun[] | null, b: readonly XlsxRichRun[] | 
 	return a.every((run, k) => run.text === b[k]?.text && sameFont(run.font, b[k]?.font ?? null))
 }
 
-function sameMatrix(a: SheetRange | null, b: SheetRange | null): boolean {
+function sameMatrix(a: CellMatrix | null, b: CellMatrix | null): boolean {
 	if (a === null || b === null) return a === b
+	if (a.dynamic !== b.dynamic && !(a.unmarked && b.unmarked)) return false
 
-	return a.startRow - a.endRow === b.startRow - b.endRow && a.startCol - a.endCol === b.startCol - b.endCol
+	return (
+		a.ref.startRow - a.ref.endRow === b.ref.startRow - b.ref.endRow && a.ref.startCol - a.ref.endCol === b.ref.startCol - b.ref.endCol
+	)
 }
 
 // What a cell holds, its format aside.
@@ -352,7 +375,7 @@ export interface CellParts {
 	// §2.2.2, foreign attributes §3.17): an error result is marked with calcext:value-type. A conforming one (§2.2.1)
 	// stays conforming: a formula's error result is written as a number with the error's text, which reads back as
 	// the error and is calculated again. In both, an error constant is a formula of that error alone (STRICT_ERRORS),
-	// the errors with no such form refused.
+	// the errors with no such form refused. Only an extended one has its matrices marked with filen:dynamic-array.
 	readonly calcext: boolean
 	// Runs' text styles, by run.
 	readonly runStyles: readonly (string | undefined)[] | null
@@ -400,8 +423,9 @@ export function cellMarkup(cell: CellValue, parts: CellParts): string {
 		attributes += ` table:formula="${escapeAttribute(source)}"`
 
 		if (cell.matrix !== null) {
-			attributes += ` table:number-matrix-columns-spanned="${cell.matrix.endCol - cell.matrix.startCol + 1}"`
-			attributes += ` table:number-matrix-rows-spanned="${cell.matrix.endRow - cell.matrix.startRow + 1}"`
+			attributes += ` table:number-matrix-columns-spanned="${cell.matrix.ref.endCol - cell.matrix.ref.startCol + 1}"`
+			attributes += ` table:number-matrix-rows-spanned="${cell.matrix.ref.endRow - cell.matrix.ref.startRow + 1}"`
+			if (parts.calcext && cell.matrix.dynamic !== null) attributes += ` filen:dynamic-array="${String(cell.matrix.dynamic)}"`
 		}
 	}
 

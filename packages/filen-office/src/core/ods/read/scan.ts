@@ -19,7 +19,7 @@ const QUESTION = 63
 const EQUALS = 61
 const AMP = 38
 
-type Prefix = "office" | "table" | "text" | "calcext" | "loext" | "xlink" | "draw" | "dc" | "style"
+type Prefix = "office" | "table" | "text" | "calcext" | "loext" | "xlink" | "draw" | "dc" | "style" | "filen"
 
 // Element names the reader acts on. Every other one is UNKNOWN (0).
 const ELEMENT_NAMES = [
@@ -131,7 +131,8 @@ const ATTRIBUTE_NAMES = [
 	["loext", "delete-columns"],
 	["loext", "delete-rows"],
 	["table", "select-protected-cells"],
-	["table", "select-unprotected-cells"]
+	["table", "select-unprotected-cells"],
+	["filen", "dynamic-array"]
 ] as const satisfies readonly (readonly [Prefix, string])[]
 
 type QualifiedName<T extends readonly (readonly [string, string])[]> = `${T[number][0]}:${T[number][1]}`
@@ -158,7 +159,8 @@ const URIS: Readonly<Record<Prefix, string>> = {
 	xlink: OdfNs.xlink,
 	draw: OdfNs.draw,
 	dc: OdfNs.dc,
-	style: OdfNs.style
+	style: OdfNs.style,
+	filen: OdfNs.filen
 }
 
 const encoder = new TextEncoder()

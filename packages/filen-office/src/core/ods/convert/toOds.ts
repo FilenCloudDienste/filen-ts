@@ -11,6 +11,7 @@ import { decodeXstring, SheetStrings } from "../../xlsx/model/strings"
 import { openXlsx } from "../../xlsx/package/open"
 import { XlsxReadError } from "../../xlsx/read/errors"
 import { FormulaTable } from "../../xlsx/model/formulas"
+import { ODS_DYNAMIC_CM } from "../../xlsx/edit/spill"
 import { SheetStore, type CellWrite, type RowProperties } from "../../xlsx/model/store"
 import { XlsxSheet } from "../../xlsx/read/index"
 import { Relationships } from "../../opc/relationships"
@@ -36,7 +37,7 @@ import {
 	type XlsxXf
 } from "../../xlsx/model/types"
 import { cellRef, columnName, parseRangeRef } from "../../xlsx/write/text"
-import { SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetProtectedAction, type SheetRange } from "../../sheet/protocol"
+import { SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetRange } from "../../sheet/protocol"
 import { OdfNs } from "../../odf/namespaces"
 import { ofSheetName, openFormula } from "../formula/toOf"
 import { formulaSheets } from "../../sheet/refs/formulaRefs"
@@ -44,7 +45,7 @@ import { openOds } from "../open"
 import { odsSource, setOdsSource, type OdsSource } from "../source"
 import { saveOds } from "../write/save"
 import { linkVisits } from "../write/features"
-import { printRanges } from "../write/content"
+import { printRanges, PROTECTION_ALLOWS } from "../write/content"
 import { filterRange, FilterRefused } from "../write/filters"
 import { NameRefused, namesPlan } from "../write/names"
 import { sheetValidationsSteps, ValidationRefused } from "../write/validations"
@@ -98,15 +99,6 @@ const WRITTEN_SECTIONS: ReadonlySet<string> = new Set([
 	"drawing",
 	// How a calculation goes, not what it gives.
 	"sheetCalcPr"
-])
-// What a protected sheet may still allow in an OpenDocument file (loext:table-protection).
-const PROTECTION_ALLOWS: ReadonlySet<SheetProtectedAction> = new Set<SheetProtectedAction>([
-	"selectLockedCells",
-	"selectUnlockedCells",
-	"insertColumns",
-	"insertRows",
-	"deleteColumns",
-	"deleteRows"
 ])
 // The sections the writer reads markup of (sectionText).
 const READ_SECTIONS: ReadonlySet<string> = new Set(["hyperlinks", "dataValidations", "autoFilter"])
@@ -702,6 +694,19 @@ async function prepareCells(
 	}
 
 	store.setCells(values)
+}
+
+// Array formulas dynamic or not as an OpenDocument session holds them (spill.ts), not by the workbook's metadata part.
+function prepareArrays(document: XlsxDocument, { model }: SheetPrep): void {
+	const formulas = model.store.formulas
+
+	for (let id = 0; id < formulas.length; id++) {
+		if (formulas.kind(id) !== FormulaKind.ARRAY || formulas.cellMetadata(id) < 0) continue
+
+		const formula = formulas.formula(id)
+
+		formulas.set(id, { ...formula, cellMetadata: document.isDynamicArray(formula.cellMetadata) ? ODS_DYNAMIC_CM : -1 })
+	}
 }
 
 // --- Formats ---
@@ -1722,6 +1727,9 @@ export async function xlsxToOds(source: Uint8Array, options: SheetConvertOptions
 	const codes = new Map<string, boolean>()
 	const richStrings = new Map<number, number>()
 	const probe = new XlsxDocument(workbook, new RenderStyleTable(), { kind: "xlsx" })
+
+	await probe.loadDynamicArrays()
+
 	const dateCells = (xf: number): boolean => {
 		let shows = memo.get(xf)
 
@@ -1745,6 +1753,7 @@ export async function xlsxToOds(source: Uint8Array, options: SheetConvertOptions
 
 	for (const prep of sheets) {
 		await prepareCells(workbook, prep, report, clock, dateCells, color => probe.styles.color(color), richStrings, dropped, tables)
+		prepareArrays(probe, prep)
 		await prepareValidations(prep, report, dropped, clock)
 		prepareFilter(prep, report)
 		appendAll(databaseRanges, prepareTables(prep, sheetTables.get(prep.entry.id) ?? [], report))

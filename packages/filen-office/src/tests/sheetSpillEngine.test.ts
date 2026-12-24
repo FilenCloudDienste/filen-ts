@@ -118,6 +118,21 @@ describe("dynamic arrays", () => {
 		}
 	})
 
+	it("spill where another one they block spilled until then", () => {
+		const engine = build([[1], [2], [3], [4]])
+
+		try {
+			set(engine, "B1", "#=A1:A4", { rows: 1, cols: 1 })
+			set(engine, "B3", "#=A1:A2*10", { rows: 1, cols: 1 })
+			expect(["B1", "B2", "B3", "B4"].map(cell => value(engine, cell))).toEqual(["!#SPILL!", null, 10, 20])
+			// The other one again once this one goes.
+			set(engine, "B3", null)
+			expect(["B1", "B2", "B3", "B4"].map(cell => value(engine, cell))).toEqual([1, 2, 3, 4])
+		} finally {
+			engine.destroy()
+		}
+	})
+
 	it("leave the file's spilled values as they are until they calculate, which their dependents read", () => {
 		const engine = build(
 			[

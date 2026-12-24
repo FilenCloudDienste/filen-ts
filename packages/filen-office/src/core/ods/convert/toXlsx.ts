@@ -612,8 +612,8 @@ function excelErrors(model: XlsxSheetModel, sheet: string, report: SheetLossyRep
 	report.note("other", sheet, changed)
 }
 
-// Matrix formulas as array formulas of their own extent: the reader's dynamic-array cm (spill.ts) names a metadata
-// record this package does not hold.
+// Matrix formulas as array formulas of their own extent: the reader's dynamic-array cm and flag (spill.ts) name a
+// metadata record and an attribute this package does not hold.
 function fixedArrays(model: XlsxSheetModel): void {
 	const formulas = model.store.formulas
 
@@ -622,7 +622,7 @@ function fixedArrays(model: XlsxSheetModel): void {
 
 		const formula = formulas.formula(id)
 
-		if (formula.cellMetadata >= 0) formulas.set(id, { ...formula, cellMetadata: -1 })
+		if (formula.cellMetadata >= 0 || formula.flags !== 0) formulas.set(id, { ...formula, flags: 0, cellMetadata: -1 })
 	}
 }
 

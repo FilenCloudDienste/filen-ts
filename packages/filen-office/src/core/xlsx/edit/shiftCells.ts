@@ -1,15 +1,17 @@
 import { SHEET_MAX_COLS, SHEET_MAX_EDIT_CELLS, SHEET_MAX_ROWS, type SheetAxis, type SheetId, type SheetRange } from "../../sheet/protocol"
 import { defineSheetFeature, type SheetChangeSink, type SheetHandled } from "../../sheet/registry"
 import { sliceClock, type SliceClock, type Slicing } from "../../slicing"
+import { appendAll } from "../../arrays"
+import type { RecalculatedCell } from "../../sheet/formula/index"
 import type { CellWrite, SheetStore } from "../model/store"
 import { CellKind, type XlsxDefinedName, type XlsxSourceCell } from "../model/types"
 import type { AxisShift } from "../refs/axis"
 import { planRefEdit } from "../refs/plan"
 import type { XlsxDocument } from "./document"
-import { reportLogged } from "./format"
+import { reportLogged, restoreEngineCells } from "./format"
 import { CellLog, StoreSnapshot, cellKeyOf, type CellState } from "./history"
 import { changedNames, rebuildEngine } from "./sheets"
-import { cellBounds, moveAxis, planBytes, planCellsOf } from "./structure-basic"
+import { cellBounds, moveAxis, planBytes, planCellsOf, spillsInto } from "./structure-basic"
 
 // Excel's Insert and Delete of cells (support.microsoft.com, "Insert or delete cells, rows, and columns"): cells
 // inserted with the cells there shifted down or right, or deleted with the cells after them shifted up or left.
@@ -246,11 +248,13 @@ export async function shiftCells(
 		reportLogged(post, sink, "content")
 		sink.layout(sheet)
 	}
-	// The engine gets every cell the edit moved or whose formula changed, as they now stand.
-	const engineSync = (log: CellLog | null, sink: SheetChangeSink): void => {
+	// The engine gets every cell the edit moved or whose formula changed, as they now stand; undone, the arrays among them
+	// with what they spill over. Redone, what it recalculated is returned.
+	const engineSync = async (log: CellLog | null, sink: SheetChangeSink, undone = false): Promise<RecalculatedCell[]> => {
 		const engine = document.engine
+		const results: RecalculatedCell[] = []
 
-		if (engine === null) return
+		if (engine === null) return results
 
 		for (const [engineSheet, pairs] of engineCells) {
 			const list: { row: number; col: number }[] = []
@@ -263,17 +267,32 @@ export async function shiftCells(
 				continue
 			}
 
+			if (undone) {
+				await restoreEngineCells(
+					document,
+					engineSheet,
+					engineSheet === sheet && region !== null ? [...list, ...spillsInto(document, sheet, region)] : list
+				)
+
+				continue
+			}
+
 			const engineModel = document.model(engineSheet)
 			const index = document.engineIndex(engineSheet)
 
 			if (engineModel !== null && index >= 0)
-				document.guarded(() =>
-					engine.set(
-						index,
-						list.map(cell => document.engineCell(engineModel, cell.row, cell.col))
+				appendAll(
+					results,
+					document.guarded(() =>
+						engine.set(
+							index,
+							list.map(cell => document.engineCell(engineModel, cell.row, cell.col))
+						)
 					)
 				)
 		}
+
+		return results
 	}
 
 	const namesBefore = workbook.definedNames.slice()
@@ -295,7 +314,7 @@ export async function shiftCells(
 
 	await settle(shift)
 	await turn(clockOf())
-	engineSync(post, changes)
+	await engineSync(post, changes)
 
 	if (names.size > 0 && !(document.engine !== null && document.syncEngine(namesBefore, new Map(), post, changes)))
 		await rebuildEngine(document, plan, names, post, changes)
@@ -318,7 +337,7 @@ export async function shiftCells(
 			for (const { row, col, state } of shown) document.write(sheet, row, col, state, true)
 
 			await turn(clockOf())
-			engineSync(null, sink)
+			await engineSync(null, sink, true)
 			syncNames(namesAfter, sink)
 			report(sink)
 		},
@@ -330,8 +349,10 @@ export async function shiftCells(
 			await settle(shift)
 			await turn(clockOf())
 
-			engineSync(null, sink)
+			const results = await engineSync(null, sink)
+
 			post.restore(document.restoreCell, "after")
+			document.restoredResults(results)
 			syncNames(namesBefore, sink)
 			report(sink)
 		}

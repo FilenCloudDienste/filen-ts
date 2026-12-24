@@ -12,23 +12,26 @@ export interface LegacyArray {
 
 // A legacy array over more than one cell: no dynamic-array metadata, a ref past its first cell.
 function isLegacyBlock(formulas: XlsxFormulaTable, id: number): SheetRange | null {
-	if (formulas.kind(id) !== FormulaKind.ARRAY || formulas.cellMetadata(id) >= 0) return null
+	return formulas.cellMetadata(id) >= 0 ? null : blockOf(formulas, id)
+}
 
-	const ref = formulas.ref(id)
+// An array formula's ref past its first cell.
+function blockOf(formulas: XlsxFormulaTable, id: number): SheetRange | null {
+	const ref = formulas.kind(id) === FormulaKind.ARRAY ? formulas.ref(id) : null
 
 	return ref === null || (ref.startRow === ref.endRow && ref.startCol === ref.endCol) ? null : ref
 }
 
-// The legacy block ids of a formula table. The table is append-only (an edit's formula is a new one; a structure edit
-// moves a ref in place and never grows one cell into a block), so only formulas added since are read; each is checked
-// again when asked.
+// The ids of a formula table's arrays over more than one cell. The table is append-only (an edit's formula is a new
+// one; a structure edit moves a ref in place and never grows one cell into a block), so only formulas added since are
+// read; each is checked again when asked (an OpenDocument matrix may be settled as legacy in place).
 const blockIds = new WeakMap<XlsxFormulaTable, { length: number; ids: number[] }>()
 
-function legacyBlocks(formulas: XlsxFormulaTable): readonly number[] {
+function arrayBlocks(formulas: XlsxFormulaTable): readonly number[] {
 	const known = blockIds.get(formulas) ?? { length: 0, ids: [] }
 
 	if (known.length < formulas.length) {
-		for (let id = known.length; id < formulas.length; id++) if (isLegacyBlock(formulas, id) !== null) known.ids.push(id)
+		for (let id = known.length; id < formulas.length; id++) if (blockOf(formulas, id) !== null) known.ids.push(id)
 
 		known.length = formulas.length
 		blockIds.set(formulas, known)
@@ -43,7 +46,7 @@ export function legacyArraysIn(model: XlsxSheetModel, range: SheetRange): Legacy
 	const formulas = store.formulas
 	const found: LegacyArray[] = []
 
-	for (const id of legacyBlocks(formulas)) {
+	for (const id of arrayBlocks(formulas)) {
 		const ref = isLegacyBlock(formulas, id)
 
 		if (

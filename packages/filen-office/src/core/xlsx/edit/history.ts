@@ -106,11 +106,14 @@ export class CellLog {
 		this.before.push(state())
 	}
 
+	// Where a cell is in the log, or -1.
+	indexOf(sheet: SheetId, row: number, col: number): number {
+		return this.keys.get(logKey(sheet, row, col)) ?? -1
+	}
+
 	// Whether the edit wrote the cell itself (not a result it recalculated).
 	isDirect(sheet: SheetId, row: number, col: number): boolean {
-		const index = this.keys.get(logKey(sheet, row, col))
-
-		return index !== undefined && this.direct[index] === true
+		return this.direct[this.indexOf(sheet, row, col)] === true
 	}
 
 	// Records what every touched cell holds once the edit is done; `from` and `to` seal a part of them at a time,

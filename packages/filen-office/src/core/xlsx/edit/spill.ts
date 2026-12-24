@@ -1,7 +1,7 @@
 import { relativeTarget } from "../../opc/partNames"
 import { decodeUtf8, encodeUtf8 } from "../../xml/index"
 import { mayReturnArray } from "../../sheet/refs/formulaRefs"
-import type { XlsxWorkbookModel } from "../model/types"
+import { FormulaFlag, type XlsxFormula, type XlsxWorkbookModel } from "../model/types"
 import { refState } from "../refs/state"
 import { namespacesOf, relationshipType } from "../write/namespaces"
 
@@ -38,10 +38,32 @@ function none(workbook: XlsxWorkbookModel): DynamicArrays {
 }
 
 // OpenDocument has no dynamic-array metadata: a dynamic array is written as a matrix formula over its spill (ODF 1.3
-// Part 3 §19.680-§19.681), read back as one whose formula may give an array (typedSpills). The session marks those
-// with this cm, which no part holds.
+// Part 3 §19.680-§19.681), as a legacy one over its block is, a filen:dynamic-array attribute telling them apart. The
+// session gives the dynamic ones this cm, which no part holds.
 export const ODS_DYNAMIC_CM = 1
-export const ODS_DYNAMIC_ARRAYS: DynamicArrays = { dynamic: new Set([ODS_DYNAMIC_CM]), cm: ODS_DYNAMIC_CM, create: null }
+// A matrix without the attribute (another application's, one written before it, one of a conforming document) whose
+// formula may give an array, taken as a dynamic array until the engine first calculates it (XlsxDocument
+// settleArrays): it is one when what its formula gives fills its range exactly, else a legacy block. Nothing such a
+// file holds tells which application entered a matrix (a save here keeps the source's meta:generator), so another's of
+// exactly its result's size is read as dynamic too, as is a dynamic one whose result has another size at open
+// (a volatile function's) read as a block.
+export const ODS_UNSETTLED_CM = 2
+export const ODS_DYNAMIC_ARRAYS: DynamicArrays = {
+	dynamic: new Set([ODS_DYNAMIC_CM, ODS_UNSETTLED_CM]),
+	cm: ODS_DYNAMIC_CM,
+	create: null
+}
+
+// How the session holds an OpenDocument matrix: `marked` its attribute, undefined for none; `blocked` for one of a
+// single cell holding #SPILL!, which only a dynamic array gives (written before the attribute).
+export function odsArrayKind(formula: string, marked: boolean | undefined, blocked: boolean): Pick<XlsxFormula, "flags" | "cellMetadata"> {
+	if (marked !== undefined) return { flags: 0, cellMetadata: marked ? ODS_DYNAMIC_CM : -1 }
+
+	return {
+		flags: FormulaFlag.UNMARKED,
+		cellMetadata: !typedSpills(formula) ? -1 : blocked ? ODS_DYNAMIC_CM : ODS_UNSETTLED_CM
+	}
+}
 
 function attribute(tag: string, name: string): string | undefined {
 	return new RegExp(`\\s${name}="([^"]*)"`).exec(tag)?.[1]

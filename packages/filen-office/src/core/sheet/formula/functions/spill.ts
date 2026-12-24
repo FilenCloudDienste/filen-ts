@@ -28,9 +28,14 @@ export interface SpillSize {
 export interface SpillHost {
 	// What the formula at `anchor` spills over now (the file's ref, or what it last spilled), and the values it last
 	// spilled there (undefined before it first calculated here: whatever the cells hold then is its).
+	// `unsettled`: the formula may be a legacy block over that size instead (EngineCell.unsettled).
 	owned(
 		anchor: SimpleCellAddress
-	): { readonly size: SpillSize; readonly values: readonly (readonly PluginScalar[])[] | undefined } | undefined
+	):
+		| { readonly size: SpillSize; readonly values: readonly (readonly PluginScalar[])[] | undefined; readonly unsettled: boolean }
+		| undefined
+	// The size of what an unsettled formula at `anchor` gives.
+	measured(anchor: SimpleCellAddress, size: SpillSize): void
 	// The formula at `anchor` calculated: its values, row by row, or (blocked) the size it wanted and #SPILL!.
 	spilled(anchor: SimpleCellAddress, values: readonly (readonly PluginScalar[])[], blocked: boolean): void
 	// Whether the block from `anchor` holds what no dynamic array spills over: a merged cell, or a table
@@ -108,6 +113,14 @@ export class SpillFunctions extends SheetFunctionPlugin {
 
 		const owned = spilling.owned(anchor)
 		const size = owned?.size ?? { rows: 1, cols: 1 }
+
+		if (owned?.unsettled === true) {
+			spilling.measured(anchor, { rows: height, cols: width })
+
+			// Another size than its range: a legacy block, whose first cell takes the array's first value.
+			if (height !== size.rows || width !== size.cols) return rows[0]?.[0] ?? 0
+		}
+
 		// What it reads besides its formula: the cells it would spill over and those it spilled over, so a value
 		// written there, or cleared, calculates it again.
 		const reach = {

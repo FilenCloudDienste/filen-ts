@@ -308,6 +308,49 @@ describe("A function giving a reference", () => {
 	})
 })
 
+describe("a reference made as a formula calculates", () => {
+	// A1:A4 = 2, 3, 1, 4. Both formulas read A1:A3 by the 3 in A2: 6. With a row
+	// inserted before it they read 2, a blank and 3; with the third row deleted, 2, 3 and 4.
+	const rows: Typed[][] = [
+		[2, null, null, null, "=SUM(OFFSET(A1,0,0,A2,1))"],
+		[3, null, null, null, "=SUM(A1:INDEX(A:A,A2))"],
+		[1, null, null, null, "=E1*100"],
+		[4]
+	]
+
+	it("is made again after rows are inserted or deleted, and after that is undone", () => {
+		const engine = build(rows)
+		const shown = (...cells: string[]): unknown[] => cells.map(cell => value(engine, cell))
+
+		try {
+			expect(shown("E1", "E2", "E3")).toEqual([6, 6, 600])
+			engine.insert(0, "rows", 1, 1)
+			expect(shown("E1", "E3", "E4")).toEqual([5, 5, 500])
+			engine.remove(0, "rows", 1, 1, true)
+			expect(shown("E1", "E2", "E3")).toEqual([6, 6, 600])
+			// A cell only the reference made reads.
+			set(engine, "A3", 10)
+			expect(shown("E1", "E2", "E3")).toEqual([15, 15, 1500])
+			engine.remove(0, "rows", 2, 1)
+			expect(shown("E1", "E2")).toEqual([9, 9])
+		} finally {
+			engine.destroy()
+		}
+	})
+
+	it("is followed where a column inserted before its cell moved it", () => {
+		const engine = build(rows)
+
+		try {
+			engine.insert(0, "cols", 1, 1)
+			set(engine, "A3", 10)
+			expect([value(engine, "F1"), value(engine, "F2"), value(engine, "F3")]).toEqual([15, 15, 1500])
+		} finally {
+			engine.destroy()
+		}
+	})
+})
+
 describe("INDIRECT with Calc A1 text", () => {
 	it("follows Sheet.A1 and $Sheet.$A$1 in a workbook from an .ods file", () => {
 		const engine = build(

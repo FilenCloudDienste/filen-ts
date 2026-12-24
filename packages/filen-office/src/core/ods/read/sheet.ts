@@ -4,7 +4,7 @@ import { SheetStore, StoreBuilder } from "../../xlsx/model/store"
 import { SheetStrings } from "../../xlsx/model/strings"
 import { encodeXstring } from "../../xlsx/edit/document"
 import { cellKeyOf } from "../../xlsx/edit/history"
-import { ODS_DYNAMIC_CM, typedSpills } from "../../xlsx/edit/spill"
+import { odsArrayKind } from "../../xlsx/edit/spill"
 import type { SharedStrings } from "../../xlsx/model/sharedStrings"
 import { MAX_SHEET_LINKS } from "../../xlsx/hyperlinks/edit"
 import {
@@ -50,6 +50,8 @@ export interface OdsCellInput {
 	rowSpan: number
 	matrixCols: number
 	matrixRows: number
+	// Whether a matrix is marked a dynamic array (filen:dynamic-array), undefined for one without the mark.
+	dynamicArray: boolean | undefined
 	validation: string | undefined
 	link: string | undefined
 	note: Uint8Array | undefined
@@ -97,6 +99,8 @@ function currencySymbol(code: string): string {
 	}
 }
 
+const NO_ARRAY = { flags: 0, cellMetadata: -1 }
+
 // Field by field: Object.assign takes SpiderMonkey's generic path, several times this per cell.
 function copyInput(cell: OdsCellInput, input: OdsCellInput): void {
 	cell.col = input.col
@@ -111,6 +115,7 @@ function copyInput(cell: OdsCellInput, input: OdsCellInput): void {
 	cell.rowSpan = input.rowSpan
 	cell.matrixCols = input.matrixCols
 	cell.matrixRows = input.matrixRows
+	cell.dynamicArray = input.dynamicArray
 	cell.validation = input.validation
 	cell.link = input.link
 	cell.note = input.note
@@ -651,6 +656,9 @@ export class OdsSheetBuilder {
 		return format
 	}
 
+	// The last row the matrix read last in each column fills, null before the first over more than one cell.
+	private matrixEnds: Int32Array | null = null
+
 	private place(cell: OdsCellInput, row: number, slot: number): void {
 		let xf = cell.style === undefined ? this.columnXf(cell.col) : this.styles.xf(cell.style)
 		let value = cell.number
@@ -671,28 +679,39 @@ export class OdsSheetBuilder {
 		}
 
 		const matrix = cell.formula !== "" && (cell.matrixCols > 0 || cell.matrixRows > 0)
-		// A matrix whose formula may give an array is a dynamic array, as it was typed (spill.ts).
-		const cellMetadata = matrix && typedSpills(cell.formula) ? ODS_DYNAMIC_CM : -1
+		const array = matrix
+			? odsArrayKind(
+					cell.formula,
+					cell.dynamicArray,
+					cell.matrixRows <= 1 && cell.matrixCols <= 1 && cell.kind === CellKind.ERROR && cell.text === "#SPILL!"
+				)
+			: NO_ARRAY
+		// An error alone, as a save writes one that has no formula (cellMarkup): inside a matrix, a result of the matrix.
+		const constant = !matrix && cell.kind === CellKind.ERROR && cell.formula === cell.text
 
 		for (let k = 0; k < cell.repeat; k++) {
 			const col = cell.col + k
 			let formula = -1
 
-			if (cell.formula !== "") {
+			if (cell.formula !== "" && !(constant && row <= (this.matrixEnds?.[col] ?? -1))) {
+				const ref = matrix
+					? {
+							startRow: row,
+							startCol: col,
+							endRow: row + Math.max(1, cell.matrixRows) - 1,
+							endCol: col + Math.max(1, cell.matrixCols) - 1
+						}
+					: null
+
+				if (ref !== null && (ref.endRow > ref.startRow || ref.endCol > ref.startCol))
+					(this.matrixEnds ??= new Int32Array(SHEET_MAX_COLS).fill(-1)).fill(ref.endRow, ref.startCol, ref.endCol + 1)
+
 				formula = this.formulas.add({
 					kind: matrix ? FormulaKind.ARRAY : FormulaKind.NORMAL,
 					text: cell.formula,
 					sharedIndex: -1,
-					ref: matrix
-						? {
-								startRow: row,
-								startCol: col,
-								endRow: row + Math.max(1, cell.matrixRows) - 1,
-								endCol: col + Math.max(1, cell.matrixCols) - 1
-							}
-						: null,
-					flags: 0,
-					cellMetadata
+					ref,
+					...array
 				})
 			}
 

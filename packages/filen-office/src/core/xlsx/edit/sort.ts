@@ -824,9 +824,10 @@ export async function reorderLines(
 		if (shown.size === 0) document.shownResults.delete(sheet)
 		else document.shownResults.set(sheet, new Map(shown))
 	}
-	// The engine takes the moved cells as they now stand; its results are the log's (not read back).
+	// The engine takes the moved cells as they now stand; its results are the log's (not read back, but under manual
+	// calculation: XlsxDocument.restoredResults).
 	const syncEngine = async (): Promise<void> => {
-		if (moves.length > 0 && document.engine !== null) await engineInParts(false)
+		if (moves.length > 0 && document.engine !== null) document.restoredResults(await engineInParts(document.manualCalc))
 	}
 	const report = (sink: SheetChangeSink): void => {
 		if (moves.length > 0) sink.content(sheet, area)

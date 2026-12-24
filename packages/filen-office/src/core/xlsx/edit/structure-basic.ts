@@ -1,6 +1,14 @@
 import { Relationships } from "../../opc/relationships"
 import { sliceClock, type SliceClock, type Slicing } from "../../slicing"
-import { SHEET_MAX_COLS, SHEET_MAX_EDIT_CELLS, SHEET_MAX_ROWS, type SheetAxis, type SheetId, type SheetRefusal } from "../../sheet/protocol"
+import {
+	SHEET_MAX_COLS,
+	SHEET_MAX_EDIT_CELLS,
+	SHEET_MAX_ROWS,
+	type SheetAxis,
+	type SheetId,
+	type SheetRange,
+	type SheetRefusal
+} from "../../sheet/protocol"
 import { defaultColWidth } from "../../sheet/sizes/sizes"
 import type { SheetChangeSink, SheetHandled } from "../../sheet/registry"
 import type { AxisEdit } from "../../sheet/model/edits"
@@ -15,7 +23,7 @@ import { preimage, type AxisShift } from "../refs/axis"
 import { planRefEdit, type RefPlan } from "../refs/plan"
 import { relationshipType } from "../write/index"
 import type { XlsxDocument } from "./document"
-import { StyleLimitError, appendXf, reportLogged } from "./format"
+import { StyleLimitError, appendXf, reportLogged, restoreEngineCells } from "./format"
 import { documentHeadings } from "./structure-view"
 import type { FormulaEngine, RecalculatedCell } from "../../sheet/formula/index"
 import { CellLog, rowState, type CellState } from "./history"
@@ -36,12 +44,40 @@ export function engineSet(document: XlsxDocument, sheet: SheetId, cells: readonl
 
 	if (engine === null || model === null || index < 0 || cells.length === 0) return
 
-	document.guarded(() =>
-		engine.set(
-			index,
-			cells.map(cell => document.engineCell(model, cell.row, cell.col))
+	document.restoredResults(
+		document.guarded(() =>
+			engine.set(
+				index,
+				cells.map(cell => document.engineCell(model, cell.row, cell.col))
+			)
 		)
 	)
+}
+
+// The cells of the arrays running into an area whose cells an undo puts back, by what each spills over in the document or
+// the engine, calculating it again with the area as the edit's inverse left it, has it spill over: those of the document,
+// given to the engine with the area's (restoreEngineCells, which clears the rest), else values in the array's way.
+export function spillsInto(document: XlsxDocument, sheet: SheetId, area: SheetRange): { row: number; col: number }[] {
+	const engine = document.engine
+	const store = document.model(sheet)?.store as SheetStore | undefined
+	const cells: { row: number; col: number }[] = []
+
+	if (engine === null || store === undefined) return cells
+
+	for (const { row, col, size } of engine.spillsOf(document.engineIndex(sheet))) {
+		const formula = store.formula(store.locate(row, col))
+		const ref = formula < 0 ? null : store.formulas.ref(formula)
+		const rows = ref === null ? 1 : ref.endRow - row + 1
+		const cols = ref === null ? 1 : ref.endCol - col + 1
+		const height = Math.max(rows, size.rows)
+		const width = Math.max(cols, size.cols)
+
+		if (row > area.endRow || row + height <= area.startRow || col > area.endCol || col + width <= area.startCol) continue
+
+		for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) cells.push({ row: row + r, col: col + c })
+	}
+
+	return cells
 }
 
 // A sheet's cells whose formula a plan changed, at their positions after it.
@@ -139,16 +175,15 @@ export async function moveAxis(
 	// The cells a deletion takes: given back to the engine on undo.
 	const removed: { row: number; col: number }[] = []
 
-	if (type === "delete") {
-		const range =
-			axis === "rows"
-				? { startRow: at, startCol: 0, endRow: at + count - 1, endCol: SHEET_MAX_COLS - 1 }
-				: { startRow: 0, startCol: at, endRow: SHEET_MAX_ROWS - 1, endCol: at + count - 1 }
+	const range: SheetRange =
+		axis === "rows"
+			? { startRow: at, startCol: 0, endRow: at + count - 1, endCol: SHEET_MAX_COLS - 1 }
+			: { startRow: 0, startCol: at, endRow: SHEET_MAX_ROWS - 1, endCol: at + count - 1 }
 
+	if (type === "delete")
 		store.forEachCell(range, (row, col, slot) => {
 			if (store.formula(slot) >= 0 || store.kind(slot) !== CellKind.EMPTY) removed.push({ row, col })
 		})
-	}
 
 	const post = new CellLog()
 	const inverse: AxisEdit = { type: type === "insert" ? "delete" : "insert", axis, at, count }
@@ -252,15 +287,17 @@ export async function moveAxis(
 			if (clock !== undefined && live !== null) await clock.pause()
 
 			if (live !== null) {
-				await document.guardedSliced(() =>
-					// The edit's undo, so told: a deletion's puts back the defined names it cut.
-					type === "insert"
-						? live.engine.removeSliced(live.index, axis, at, count, clock, true)
-						: live.engine.insertSliced(live.index, axis, at, count, clock, true)
+				document.restoredResults(
+					await document.guardedSliced(() =>
+						// The edit's undo, so told: a deletion's puts back the defined names it cut.
+						type === "insert"
+							? live.engine.removeSliced(live.index, axis, at, count, clock, true)
+							: live.engine.insertSliced(live.index, axis, at, count, clock, true)
+					)
 				)
 
 				if (type === "delete") {
-					engineSet(document, sheet, removed)
+					await restoreEngineCells(document, sheet, [...removed, ...spillsInto(document, sheet, range)], clock)
 
 					// A deletion's #REF! does not come back with the rows: the engine gets the formulas again, where they
 					// were before the edit.
@@ -299,8 +336,11 @@ export async function moveAxis(
 			await inherited?.apply(clock)
 			await document.loadTables()
 			await turnBeforeEngine(clock)
-			await engineForward(clock)
+
+			const results = await engineForward(clock)
+
 			await document.restoreLogSliced(post, "after", clock)
+			document.restoredResults(results)
 			document.positionalCellsMoved(null, sink)
 			report(sink)
 		}

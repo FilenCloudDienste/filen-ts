@@ -140,7 +140,15 @@ import { resolveStructured, tableColumnNames, type SheetTable } from "../../ods/
 import { ENGINE_SLICE } from "./format"
 import { ABSENT, cellKeyOf, cellState, type CellLog, type CellState, type ShownResult } from "./history"
 import { legacyArrayAt, legacyArraysIn, type LegacyArray } from "./legacyArrays"
-import { dynamicArrayCm, ODS_DYNAMIC_ARRAYS, readDynamicArrays, type DynamicArrays, type MadeMetadata } from "./spill"
+import {
+	dynamicArrayCm,
+	ODS_DYNAMIC_ARRAYS,
+	ODS_DYNAMIC_CM,
+	ODS_UNSETTLED_CM,
+	readDynamicArrays,
+	type DynamicArrays,
+	type MadeMetadata
+} from "./spill"
 import { ExternalAreas, externalValuesFormula, type ExternalBookValues } from "../../sheet/formula/externalValues"
 import { readExternalLinks } from "../read/externalLinks"
 
@@ -235,6 +243,9 @@ const WRITE_SLICE = 2048
 
 // Cells an engine build reads between yields to a slice clock.
 const ENGINE_READ_PART = 4096
+// Matrices found to be legacy blocks once calculated (settleArrays) before the engine is built again rather than given
+// them.
+const REBUILD_BLOCKS = 256
 
 // Shown legacy formulas kept by stored text (shownFormulaText).
 const LEGACY_SHOWN = 4096
@@ -685,6 +696,22 @@ export class XlsxDocument {
 			(editing ? this.hasFormulas : !this.viewCalculated && this.hasMissingResults)
 		)
 	}
+
+	// Whether an OpenDocument matrix may be a dynamic array or a legacy block (ODS_UNSETTLED_CM): the engine edits are
+	// calculated with, built once, settles every one (settleArrays).
+	get unsettled(): boolean {
+		if (this.arraysSettled || this.workbook.format !== "ods" || !this.needsPreparing(true)) return false
+
+		return this.workbook.sheets.some(entry => {
+			const formulas = entry.model?.store.formulas
+
+			for (let id = 0; id < (formulas?.length ?? 0); id++) if (formulas?.cellMetadata(id) === ODS_UNSETTLED_CM) return true
+
+			return false
+		})
+	}
+
+	private arraysSettled = false
 
 	// `editing`: the engine is kept for the edits to come; else only the results open shows are calculated. `slicing`:
 	// the build yields to the host between parts.
@@ -2735,8 +2762,12 @@ export class XlsxDocument {
 		const store = model.store as SheetStore
 		const slot = store.locate(result.row, result.col)
 
-		if (slot < 0 || store.formula(slot) < 0) return false
+		return slot >= 0 && store.formula(slot) >= 0 && this.holdsValue(sheet, model, slot, result)
+	}
 
+	// Whether a cell's value is a result's.
+	private holdsValue(sheet: SheetId, model: XlsxSheetModel, slot: number, result: RecalculatedCell): boolean {
+		const store = model.store as SheetStore
 		const value = store.value(slot)
 
 		switch (store.kind(slot)) {
@@ -2765,6 +2796,18 @@ export class XlsxDocument {
 			default:
 				return false
 		}
+	}
+
+	// Whether a formula cell shows this result: the one calculated on open shown over the stored one, else the stored one.
+	// Not one kept as a result this session could not calculate, which it now does.
+	private showsResult(sheet: SheetId, model: XlsxSheetModel, slot: number, result: RecalculatedCell): boolean {
+		const shown = this.shownResults.get(sheet)?.get(cellKeyOf(result.row, result.col))
+
+		if (shown?.edited === true) return false
+
+		return shown === undefined || (model.store as SheetStore).kind(slot) === CellKind.EMPTY
+			? this.holdsValue(sheet, model, slot, result)
+			: shown.value === result.value && shown.error === (result.error === true)
 	}
 
 	// The alone-held results the edit made stale: those reading what it wrote (`written`, the areas of its sheet the
@@ -2908,7 +2951,14 @@ export class XlsxDocument {
 				)
 					return this.held(model, row, col, stored ?? NAME_ERROR, spill)
 
-				return stored === undefined ? { row, col, content, spill } : { row, col, content, fallback: stored, spill }
+				return {
+					row,
+					col,
+					content,
+					spill,
+					...(stored !== undefined && { fallback: stored }),
+					...(array.cellMetadata === ODS_UNSETTLED_CM && { unsettled: true as const })
+				}
 			}
 		}
 
@@ -3694,6 +3744,8 @@ export class XlsxDocument {
 		const fullCalc = this.workbook.calc.fullCalcOnLoad
 		const xlsx = this.workbook.format !== "ods"
 		const again: { sheet: number; row: number; col: number; volatile: boolean }[] = []
+		// Arrays calculated here for the first time as what they are is not known (ODS_UNSETTLED_CM), by engine sheet.
+		const unsettled: { row: number; col: number }[][] = []
 		const sheets: EngineSheet[] = []
 
 		for (let index = 0; index < entries.length; index++) {
@@ -3739,6 +3791,8 @@ export class XlsxDocument {
 
 						if (cell.fallback !== undefined || cell.content instanceof HeldResult || cell.spill !== undefined)
 							formulas.push(cell)
+						if (cell.spill !== undefined && store.formulas.cellMetadata(formula) === ODS_UNSETTLED_CM)
+							(unsettled[index] ??= []).push({ row, col })
 						if (block.kinds[k] === CellKind.EMPTY) missing.push({ sheet: index, row, col })
 						else if (!(cell.content instanceof HeldResult) && cell.spill === undefined) {
 							const volatile =
@@ -3822,6 +3876,16 @@ export class XlsxDocument {
 
 		this.engine = engine
 		this.engineSheets = entries.map(entry => entry.id)
+
+		// An engine built to view is dropped with its results shown: it settles nothing.
+		if (only === undefined) {
+			this.settleArrays(engine, unsettled, changes)
+			this.arraysSettled = true
+		}
+
+		// Dropped, the engine having failed on a block or many being settled as one: every array is settled for the next.
+		if (this.engine !== engine) return yield* this.buildingEngine(changes, only, sliced)
+
 		engine.setManual(this.manualCalc)
 
 		for (const cell of missing) {
@@ -3849,6 +3913,51 @@ export class XlsxDocument {
 		}
 
 		return engine
+	}
+
+	// The OpenDocument matrices not marked dynamic or not (ODS_UNSETTLED_CM), by engine sheet, just calculated from the
+	// cells as they stood: dynamic where the array fills the range exactly, else a legacy block, given to the engine as
+	// one. No edit: the file says the same of either, and no cell shows another value until an edit recalculates it.
+	private settleArrays(
+		engine: FormulaEngine,
+		unsettled: readonly (readonly { row: number; col: number }[])[],
+		changes: SheetChangeSink | undefined
+	): void {
+		const legacy: EngineCell[][] = []
+		let count = 0
+
+		unsettled.forEach((cells, index) => {
+			const sheet = this.engineSheets[index]
+			const model = sheet === undefined ? null : this.model(sheet)
+
+			if (sheet === undefined || model === null) return
+
+			const store = model.store as SheetStore
+			const blocks: EngineCell[] = []
+
+			for (const { row, col } of cells) {
+				const id = store.formula(store.locate(row, col))
+				const formula = store.formulas.formula(id)
+				const dynamic = engine.fillsRange(index, row, col)
+
+				store.formulas.set(id, { ...formula, cellMetadata: dynamic ? ODS_DYNAMIC_CM : -1 })
+
+				if (dynamic) continue
+
+				blocks.push(this.engineCell(model, row, col))
+				if (formula.ref !== null) changes?.content(sheet, formula.ref)
+			}
+
+			legacy[index] = blocks
+			count += blocks.length
+		})
+
+		// Many in one set are one long task: the engine is built again, in slices, with them as they are.
+		if (count >= REBUILD_BLOCKS) this.dropEngine()
+		else
+			legacy.forEach((blocks, index) => {
+				if (blocks.length > 0 && this.engine === engine) this.guarded(() => engine.settleBlocks(index, blocks))
+			})
 	}
 
 	// The value cells of a sheet (no formula) as the engine takes them (engineCell), row by row, read straight from the
@@ -4904,6 +5013,57 @@ export class XlsxDocument {
 		}
 	}
 
+	// Under manual calculation, what the engine recalculated as an undo or redo gave it cells put back, left for Calculate
+	// Now where the cells hold something else: the step's log knows nothing of what Calculate Now stored or took back
+	// since the edit. Automatic, the log has every result.
+	restoredResults(results: readonly RecalculatedCell[]): void {
+		if (!this.manualCalc) return
+
+		for (const result of results) {
+			const sheet = this.engineSheets[result.sheet]
+
+			if (sheet === undefined || result.stale === true) continue
+
+			const key = cellKeyOf(result.row, result.col)
+
+			// Shown already: what an edit since taken back left is no result of the cell any more.
+			if (this.showsRestored(sheet, result)) this.pendingCalc.get(sheet)?.delete(key)
+			else this.holdBack(sheet, key, result)
+		}
+	}
+
+	// Whether a cell put back holds its result, a dynamic array's over the range it spills over. The engine reports the
+	// values it was given too: a cell of one has no result to wait for.
+	private showsRestored(sheet: SheetId, result: RecalculatedCell): boolean {
+		const model = this.model(sheet)
+
+		if (model === null) return false
+
+		const store = model.store as SheetStore
+		const slot = store.locate(result.row, result.col)
+
+		if (result.spilled === true) {
+			// What a spill no longer reaches is empty.
+			if (result.value === null) return slot < 0 || (store.kind(slot) === CellKind.EMPTY && store.formula(slot) < 0)
+
+			return slot >= 0 && this.holdsValue(sheet, model, slot, result)
+		}
+
+		const formula = slot < 0 ? -1 : store.formula(slot)
+
+		if (formula < 0) return true
+
+		const ref = store.formulas.ref(formula)
+
+		return (
+			this.showsResult(sheet, model, slot, result) &&
+			(result.spill === undefined ||
+				(ref !== null &&
+					ref.endRow - ref.startRow + 1 === result.spill.rows &&
+					ref.endCol - ref.startCol + 1 === result.spill.cols))
+		)
+	}
+
 	// A result left for Calculate Now.
 	private holdBack(sheet: SheetId, key: number, result: RecalculatedCell): void {
 		let cells = this.pendingCalc.get(sheet)
@@ -5207,16 +5367,8 @@ export class XlsxDocument {
 				continue
 			}
 
-			// What the cell already shows needs no writing (the engine reports a volatile call's dependents each time):
-			// the result calculated on open shown over the stored one, else the stored one. Unless it was kept as a result
-			// this session could not calculate, which it now does.
-			const shownNow = this.shownResults.get(sheet)?.get(cellKeyOf(result.row, result.col))
-			const showsResult =
-				shownNow === undefined || store.kind(slot) === CellKind.EMPTY
-					? this.holdsResult(sheet, result)
-					: shownNow.value === result.value && shownNow.error === (result.error === true)
-
-			if (showsResult && shownNow?.edited !== true) continue
+			// What the cell already shows needs no writing (the engine reports a volatile call's dependents each time).
+			if (this.showsResult(sheet, model, slot, result)) continue
 
 			const kind = store.kind(slot)
 			const unsupported =

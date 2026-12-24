@@ -6,7 +6,8 @@ import { RowFlag, rowRunAt, type XlsxColRange, type XlsxRowRun, type XlsxSheetMo
 import { colWidthToPx, defaultColPx } from "../../sheet/sizes/sizes"
 import { numFmt } from "../../sheet/numfmt/format"
 import { SectionKind, Tok } from "../../sheet/numfmt/parse"
-import { EMPTY_CELL, storeValue, type CellValue, type NumberKind } from "./cells"
+import { odsSource } from "../source"
+import { declaresCalcext, EMPTY_CELL, storeValue, type CellValue, type NumberKind } from "./cells"
 
 // One sheet as the writer reads the model: cells (stored or formatted in runs), rows' properties, merges, and the
 // rows an edit marked, ascending.
@@ -54,12 +55,18 @@ export class SheetView {
 	private readonly byStart: Merge[]
 	private readonly reach: Int32Array
 	private readonly kinds = new Map<number, NumberKind>()
+	// Whether the document can mark its matrices (storeValue).
+	private readonly marks: boolean
 
 	constructor(document: XlsxDocument, model: XlsxSheetModel) {
 		this.document = document
 		this.model = model
 		this.id = model.id
 		this.store = model.store as SheetStore
+
+		const prefixes = odsSource(document.workbook)?.prefixes
+
+		this.marks = prefixes === undefined || declaresCalcext(prefixes)
 
 		const marked: number[] = []
 
@@ -212,7 +219,8 @@ export class SheetView {
 			this.document.workbook.sharedStrings,
 			slot,
 			this.store.style(slot),
-			shown?.edited === true && shown.value !== null ? { value: shown.value, error: shown.error } : undefined
+			shown?.edited === true && shown.value !== null ? { value: shown.value, error: shown.error } : undefined,
+			this.marks
 		)
 	}
 

@@ -135,6 +135,11 @@ export interface EngineCell {
 	fallback?: RawCellContent
 	// A dynamic-array formula (calculated through SPILL_FUNCTION, or held): what it spills over now.
 	spill?: SpillSize
+	// Whether it is a dynamic array or a legacy one over a block of that size is not known: measured when it first
+	// calculates (FormulaEngine.fillsRange), spilling nothing of another size meanwhile.
+	unsettled?: true
+	// Put back by an undo or redo, the cells `spill` covers with it: what they hold is what it spilled there.
+	restored?: true
 }
 
 export interface EngineSheet {
@@ -246,6 +251,36 @@ interface Spill {
 	values: readonly (readonly PluginScalar[])[]
 	// removed: the formula is gone from its cell, and what it spilled is cleared.
 	next: { readonly values: readonly (readonly PluginScalar[])[]; readonly blocked: boolean; readonly removed?: true } | undefined
+	// Not known to be a dynamic array (EngineCell.unsettled): the size its formula gave (null: not calculated).
+	unsettled?: { size: SpillSize | null } | undefined
+}
+
+// Whether one of the arrays calculated (`pending`) spills over a cell now, by the values each is about to write. Looked
+// up by column, prepared when first asked: most passes clear nothing.
+function spillCover(pending: readonly Spill[]): (at: SimpleCellAddress) => boolean {
+	const areas = pending.flatMap(({ address, next }) =>
+		next === undefined || next.blocked
+			? []
+			: [{ ...address, endRow: address.row + next.values.length - 1, endCol: address.col + (next.values[0]?.length ?? 1) - 1 }]
+	)
+	let columns: Map<string, { readonly row: number; readonly endRow: number }[]> | undefined
+
+	return ({ sheet, row, col }) => {
+		if (columns === undefined) {
+			columns = new Map()
+
+			for (const area of areas)
+				for (let at = area.col; at <= area.endCol; at++) {
+					const key = `${String(area.sheet)}:${String(at)}`
+					const held = columns.get(key)
+
+					if (held === undefined) columns.set(key, [area])
+					else held.push(area)
+				}
+		}
+
+		return columns.get(`${String(sheet)}:${String(col)}`)?.some(area => row >= area.row && row <= area.endRow) === true
+	}
 }
 
 // Whether the value a cell holds is the one spilled there.
@@ -980,7 +1015,18 @@ export class FormulaEngine {
 			const entry = this.spills.get(changeKey(anchor))
 
 			// Before the build has its values, the cells it spills over are its whatever they hold.
-			return entry === undefined ? undefined : { size: entry.size, values: entry.values.length === 0 ? undefined : entry.values }
+			return entry === undefined
+				? undefined
+				: {
+						size: entry.size,
+						values: entry.values.length === 0 ? undefined : entry.values,
+						unsettled: entry.unsettled !== undefined
+					}
+		},
+		measured: (anchor, size) => {
+			const unsettled = this.spills.get(changeKey(anchor))?.unsettled
+
+			if (unsettled !== undefined) unsettled.size = size
 		},
 		spilled: (anchor, values, blocked) => {
 			const key = changeKey(anchor)
@@ -1493,7 +1539,7 @@ export class FormulaEngine {
 			const id = order.indexOf(sheet.name)
 
 			for (const cell of sheet.formulas)
-				if (cell.spill !== undefined) this.ownSpill({ sheet: id, row: cell.row, col: cell.col }, cell.spill)
+				if (cell.spill !== undefined) this.ownSpill({ sheet: id, row: cell.row, col: cell.col }, cell.spill, cell.unsettled)
 		})
 
 		// A circle's formulas start from the results the file stored (read only once the build meets a circle).
@@ -1613,8 +1659,75 @@ export class FormulaEngine {
 
 	// A dynamic-array formula at `address` (engine sheet id) spilling over `size`: its values the cells' as they stand
 	// once the engine has them (snapshotSpills).
-	private ownSpill(address: SimpleCellAddress, size: SpillSize): void {
-		this.spills.set(changeKey(address), { address, size, values: [], next: undefined })
+	private ownSpill(address: SimpleCellAddress, size: SpillSize, unsettled = false): void {
+		this.spills.set(changeKey(address), { address, size, values: [], next: undefined, ...(unsettled && { unsettled: { size: null } }) })
+		this.spillsOwned = true
+	}
+
+	// Whether the formula of a cell given unsettled (EngineCell.unsettled) gave an array of exactly the size it was given
+	// over; from here on it spills as a dynamic array does.
+	fillsRange(sheet: number, row: number, col: number): boolean {
+		const id = this.sheetIds[sheet]
+		const entry = id === undefined ? undefined : this.spills.get(changeKey({ sheet: id, row, col }))
+		const size = entry?.unsettled?.size
+
+		if (entry === undefined) return false
+
+		entry.unsettled = undefined
+
+		return size?.rows === entry.size.rows && size.cols === entry.size.cols
+	}
+
+	// The formulas fillsRange found to be legacy blocks given as such, as the build gives one: the cells of each keep the
+	// results the file stored, and its next calculation reports what differs from them.
+	settleBlocks(sheet: number, cells: readonly EngineCell[]): RecalculatedCell[] {
+		this.spilling = false
+
+		try {
+			return this.set(sheet, cells)
+		} finally {
+			this.spilling = true
+		}
+	}
+
+	// The formulas of a sheet that spill, and what each spills over now, by the cells the engine has.
+	spillsOf(sheet: number): { readonly row: number; readonly col: number; readonly size: SpillSize }[] {
+		const id = this.sheetIds[sheet]
+
+		return [...this.spills.values()].flatMap(({ address, size }) =>
+			address.sheet === id ? [{ row: address.row, col: address.col, size }] : []
+		)
+	}
+
+	// The cells past `size` the array formula of a cell spills over now that still hold what it spilled there.
+	spilledPast(sheet: number, row: number, col: number, size: SpillSize): { row: number; col: number }[] {
+		const id = this.sheetIds[sheet]
+		const entry = id === undefined ? undefined : this.spills.get(changeKey({ sheet: id, row, col }))
+		const cells: { row: number; col: number }[] = []
+
+		if (id === undefined || entry === undefined) return cells
+
+		for (let r = 0; r < entry.size.rows; r++)
+			for (let c = r < size.rows ? size.cols : 0; c < entry.size.cols; c++) {
+				const value = entry.values[r]?.[c]
+
+				if (value !== undefined && this.holdsSpilled({ sheet: id, row: row + r, col: col + c }, value))
+					cells.push({ row: row + r, col: col + c })
+			}
+
+		return cells
+	}
+
+	// Whether a cell still holds a value spilled there (a formula or another value is the user's own).
+	private holdsSpilled(address: SimpleCellAddress, value: PluginScalar): boolean {
+		const graph = this.engine.dependencyGraph
+		const vertex = graph.addressMapping.getCell(address)
+
+		return (
+			vertex !== undefined &&
+			typeof (vertex as { getFormula?: unknown }).getFormula !== "function" &&
+			spilledValue(value, graph.getScalarValue(address))
+		)
 	}
 
 	// The dynamic arrays of a sheet after rows or columns were inserted (count > 0) or deleted (count < 0) at `at`: a
@@ -1702,16 +1815,7 @@ export class FormulaEngine {
 	// Clears the cells orphans name that still hold what was spilled there (a value of the user's own stays), and
 	// adds what that changes to `changes`, the cleared cells as spilled.
 	private *orphanedSpills(orphans: readonly Orphan[], changes: Map<string, RecalculatedCell>): Generator<void, void> {
-		const graph = this.engine.dependencyGraph
-		const cleared = orphans.filter(orphan => {
-			const vertex = graph.addressMapping.getCell(orphan.address)
-
-			return (
-				vertex !== undefined &&
-				typeof (vertex as { getFormula?: unknown }).getFormula !== "function" &&
-				spilledValue(orphan.value, graph.getScalarValue(orphan.address))
-			)
-		})
+		const cleared = orphans.filter(orphan => this.holdsSpilled(orphan.address, orphan.value))
 
 		if (cleared.length === 0) return
 
@@ -1727,8 +1831,16 @@ export class FormulaEngine {
 		for (const [key, cell] of written) changes.set(key, keys.has(key) ? { ...cell, spilled: true } : cell)
 	}
 
-	// The values the dynamic arrays spill over, as the engine holds them: what each spilled.
+	// Whether ownSpill added one since snapshotSpills.
+	private spillsOwned = false
+
+	// The values the dynamic arrays spill over, as the engine holds them once every cell written with them is in: what
+	// each spilled.
 	private snapshotSpills(): void {
+		if (!this.spillsOwned) return
+
+		this.spillsOwned = false
+
 		const graph = this.engine.dependencyGraph
 
 		for (const entry of this.spills.values()) {
@@ -1742,7 +1854,12 @@ export class FormulaEngine {
 				for (let col = 0; col < entry.size.cols; col++) {
 					const at = { sheet: entry.address.sheet, row: entry.address.row + row, col: entry.address.col + col }
 
-					line.push(graph.addressMapping.getCell(at) === undefined ? EmptyValue : graph.getScalarValue(at))
+					const vertex = graph.addressMapping.getCell(at)
+
+					// A formula written since the engine last calculated has no value yet.
+					const computed = (vertex as { isComputed?: () => boolean } | undefined)?.isComputed?.() !== false
+
+					line.push(vertex === undefined || !computed ? EmptyValue : graph.getScalarValue(at))
 				}
 
 				values.push(line)
@@ -1993,38 +2110,6 @@ export class FormulaEngine {
 		return recalculated
 	}
 
-	// The spilling formulas among `exportedChanges` added to `into` (those already in it kept), as collecting reads
-	// them: what holdingUnmodeled checks, without reading back every cell recalculated.
-	private *spillOrigins(exportedChanges: ReturnType<HyperFormula["batch"]>, into: Map<string, RecalculatedCell>): Generator<void, void> {
-		if (this.building !== null || !this.spilling || this.spills.size === 0) return
-
-		let read = 0
-
-		for (const change of exportedChanges) {
-			if (++read % READ_PART === 0) yield
-
-			if (!("address" in change)) continue
-
-			const key = changeKey(change.address)
-
-			if (into.has(key) || !this.spills.has(key)) continue
-
-			const sheet = this.sheetIndex(change.address.sheet)
-
-			if (sheet < 0) continue
-
-			const value: unknown = this.cellValue(this.engine, change.address)
-
-			into.set(key, {
-				sheet,
-				row: change.address.row,
-				col: change.address.col,
-				value: exported(value),
-				...this.errorOf(value, change.address, id => this.sheetIds.indexOf(id))
-			})
-		}
-	}
-
 	private *holdingUnmodeledCells(
 		changes: Map<string, RecalculatedCell>,
 		recalculated: Map<string, RecalculatedCell>
@@ -2218,6 +2303,8 @@ export class FormulaEngine {
 		const graph = this.engine.dependencyGraph
 		const writes: { address: SimpleCellAddress; content: RawCellContent }[] = []
 		const outputs = new Set<string>()
+		const blocked = new Set<Spill>()
+		const covered = spillCover(pending)
 		let visited = 0
 
 		for (const entry of pending) {
@@ -2258,12 +2345,16 @@ export class FormulaEngine {
 						const isFormula = typeof (vertex as { getFormula?: unknown }).getFormula === "function"
 						const last = entry.values[row]?.[col]
 
-						if (!isFormula && last !== undefined && spilledValue(last, held)) writes.push({ address: at, content: null })
+						// One another array spills over now (this one moved there, say) is that array's, the same value or not.
+						if (!isFormula && last !== undefined && spilledValue(last, held) && !covered(at))
+							writes.push({ address: at, content: null })
 					} else continue
 
 					outputs.add(changeKey(at))
 				}
 			}
+
+			if (calculated.blocked) blocked.add(entry)
 
 			entry.size = { rows: height, cols: width }
 			entry.values = calculated.blocked ? [[spillError()]] : (values as PluginScalar[][])
@@ -2323,8 +2414,9 @@ export class FormulaEngine {
 				spill: entry.size
 			})
 
-			// What it spilled is no change it read.
-			const reads = this.indirectReads.get(key)
+			// What it spilled is no change it read. A blocked one spilled nothing: what another left just now may have been in
+			// its way.
+			const reads = blocked.has(entry) ? undefined : this.indirectReads.get(key)
 
 			if (reads !== undefined) reads.run = this.runs
 		}
@@ -3310,19 +3402,20 @@ export class FormulaEngine {
 		if (deferred === null) return []
 
 		this.deferred = null
+		this.snapshotSpills()
 
 		if (!report) {
 			const resumed = this.run(() => this.engine.resumeEvaluation())
+			const changes = new Map<string, RecalculatedCell>()
 
-			yield* this.settling(deferred.pending, new Map())
+			yield* this.settling(deferred.pending, changes)
 
-			// A formula held for giving UNMODELED whose inputs the sets wrote back is tried again, and a dynamic array or
-			// data table they leave giving it held, unreported as the rest: only those, of what was recalculated, read.
-			const restored = this.restoringUnmodeled()
-
-			yield* this.spillOrigins(resumed, restored)
-
-			if (restored.size > 0) yield* this.holdingUnmodeled(restored)
+			// What the dynamic arrays recalculated spill is written, and what INDIRECT reads followed, unreported as the
+			// rest: only then is what was recalculated read back.
+			if (this.spills.size > 0 || this.indirectReads.size > 0) {
+				yield* this.collecting(resumed, changes)
+				yield* this.following(changes)
+			}
 
 			return []
 		}
@@ -3396,10 +3489,8 @@ export class FormulaEngine {
 			const spill = this.spills.get(changeKey(address))
 
 			// A dynamic array written anew, or a cell that held one written over (what it spilled is cleared).
-			if (cell.spill !== undefined && spill === undefined) {
-				this.ownSpill(address, cell.spill)
-				this.snapshotSpills()
-			} else if (cell.spill === undefined && spill !== undefined) spill.next = { values: [], blocked: true, removed: true }
+			if (cell.spill !== undefined && (spill === undefined || cell.restored === true)) this.ownSpill(address, cell.spill)
+			else if (cell.spill === undefined && spill !== undefined) spill.next = { values: [], blocked: true, removed: true }
 
 			// Any cell written, a held one too, can move where whole columns and rows end.
 			if (cell.content !== null && cell.content !== undefined && cell.content !== "") this.whole.written(id, cell.row, cell.col)
@@ -3450,6 +3541,9 @@ export class FormulaEngine {
 				if (stored !== undefined) this.heldBy(address)
 			}
 		}
+
+		// Evaluation held, the rest of what an array put back spilled may come with a later part (releasing).
+		if (this.deferred === null) this.snapshotSpills()
 
 		if (this.newlyCut.length === 0) return
 

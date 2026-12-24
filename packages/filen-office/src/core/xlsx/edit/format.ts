@@ -1,13 +1,14 @@
 import { numFmtProblem, unwritableText } from "../../sheet/numfmt/edit"
 import { SHEET_MAX_EDIT_CELLS, type SheetColorInput, type SheetFormatPatch, type SheetId, type SheetRange } from "../../sheet/protocol"
 import { BLOCK_ROWS, type CellWrite, type SheetStore } from "../model/store"
-import { CellKind, XfApply, type XlsxAlignment, type XlsxColor, type XlsxFont, type XlsxXf } from "../model/types"
+import { CellKind, FormulaKind, XfApply, type XlsxAlignment, type XlsxColor, type XlsxFont, type XlsxXf } from "../model/types"
 import { XlsxReadError } from "../read/index"
 import type { XlsxDocument } from "./document"
 import { runSliced, sliceClock, type SliceClock, type Slicing } from "../../slicing"
 import { AxisChange, partialAxis, restoreAxisChange, wholeAxis, wholeAxisTargets, type PositionedPatch } from "./formatAxes"
-import { CellLog } from "./history"
+import { CellLog, cellKeyOf } from "./history"
 import { fittedRows } from "./formatHeights"
+import type { EngineCell, RecalculatedCell } from "../../sheet/formula/formulaEngine"
 import type { SheetChangeSink, SheetEditStep, SheetHandled } from "../../sheet/registry"
 
 // Cell formats an edit asks for, as appended records: the format a cell had, patched, becomes a new cell format
@@ -267,18 +268,68 @@ export function cellStep(
 	}
 }
 
-// After cells were restored: the engine gets the edited cells as they now stand; their dependents were restored
-// from the log (the engine's own values of them already match what it calculated before). With a clock, in parts of
-// ENGINE_SLICE cells, evaluation held between them, yielding once the slice is up.
-export async function syncEngine(document: XlsxDocument, log: CellLog, clock?: SliceClock): Promise<void> {
-	const engine = document.engine
-
-	if (engine === null) return
-
-	const bySheet = new Map<SheetId, { row: number; col: number }[]>()
+// The entries of a log an undo or redo gives the engine (1): the cells the edit wrote, and each array formula it wrote,
+// blocked or resized with what it spilled before and after, which the engine else takes for values in its way. Outside
+// what an array formula standing now spills over, the engine clears what one spilled itself: a cell there still holding a
+// value holds what an array cleared before left for Calculate Now, no value of the user's.
+function engineEntries(document: XlsxDocument, log: CellLog): Uint8Array {
+	const given = Uint8Array.from(log.direct, direct => (direct ? 1 : 0))
 
 	for (let i = 0; i < log.size; i++) {
-		if (log.direct[i] !== true) continue
+		const before = log.before[i]?.formula ?? -1
+		const after = log.after[i]?.formula ?? -1
+
+		if (before === after) continue
+
+		const sheet = log.sheets[i] ?? 0
+		const store = document.model(sheet)?.store as SheetStore | undefined
+
+		if (store === undefined) continue
+
+		const { formulas } = store
+		const slot = store.locate(log.rows[i] ?? 0, log.cols[i] ?? 0)
+		const now = slot < 0 ? -1 : store.formula(slot)
+		const standing = now >= 0 && formulas.kind(now) === FormulaKind.ARRAY ? formulas.ref(now) : null
+
+		for (const id of [before, after]) {
+			const ref = id >= 0 && formulas.kind(id) === FormulaKind.ARRAY ? formulas.ref(id) : null
+
+			if (ref === null) continue
+
+			given[i] = 1
+
+			for (let row = ref.startRow; row <= ref.endRow; row++)
+				for (let col = ref.startCol; col <= ref.endCol; col++) {
+					const at = log.indexOf(sheet, row, col)
+
+					if (at < 0) continue
+
+					const cell = store.locate(row, col)
+					const inside =
+						standing !== null &&
+						row >= standing.startRow &&
+						row <= standing.endRow &&
+						col >= standing.startCol &&
+						col <= standing.endCol
+
+					if (inside || cell < 0 || store.kind(cell) === CellKind.EMPTY) given[at] = 1
+				}
+		}
+	}
+
+	return given
+}
+
+// After cells were restored: the engine gets the edited cells as they now stand; their dependents were restored
+// from the log (the engine's own values of them already match what it calculated before).
+export async function syncEngine(document: XlsxDocument, log: CellLog, clock?: SliceClock): Promise<void> {
+	if (document.engine === null) return
+
+	const bySheet = new Map<SheetId, { row: number; col: number }[]>()
+	const given = engineEntries(document, log)
+
+	for (let i = 0; i < log.size; i++) {
+		if (given[i] !== 1) continue
 
 		const sheet = log.sheets[i] ?? 0
 		let cells = bySheet.get(sheet)
@@ -291,42 +342,89 @@ export async function syncEngine(document: XlsxDocument, log: CellLog, clock?: S
 		cells.push({ row: log.rows[i] ?? 0, col: log.cols[i] ?? 0 })
 	}
 
-	for (const [sheet, cells] of bySheet) {
-		const model = document.model(sheet)
-		const index = document.engineIndex(sheet)
+	for (const [sheet, cells] of bySheet) await restoreEngineCells(document, sheet, cells, clock)
+}
 
-		if (model === null || index < 0) continue
+// Cells an undo or redo put back, given to the engine as they now stand, an array formula among them with the cells it
+// spills over. With a clock, in parts of ENGINE_SLICE cells, evaluation held between them, yielding once the slice is up.
+export async function restoreEngineCells(
+	document: XlsxDocument,
+	sheet: SheetId,
+	cells: readonly { row: number; col: number }[],
+	clock?: SliceClock
+): Promise<void> {
+	const engine = document.engine
+	const model = document.model(sheet)
+	const index = document.engineIndex(sheet)
 
-		if (clock === undefined) {
-			document.guarded(() =>
-				engine.set(
-					index,
-					cells.map(cell => document.engineCell(model, cell.row, cell.col))
-				)
-			)
+	if (engine === null || model === null || index < 0 || cells.length === 0) return
 
-			continue
+	// What an array put back spilled past the cells it is put back over (its input changed since, left for Calculate
+	// Now): cleared, or it stays as a value in the array's way.
+	const past: { row: number; col: number }[] = []
+	const restored = (cell: { row: number; col: number }): EngineCell => {
+		const own = document.engineCell(model, cell.row, cell.col)
+
+		if (own.spill === undefined) return own
+
+		for (const at of engine.spilledPast(index, cell.row, cell.col, own.spill)) past.push(at)
+
+		return { ...own, restored: true }
+	}
+	// Those of `past` not among the cells put back, cleared.
+	const clearing = (): EngineCell[] => {
+		if (past.length === 0) return []
+
+		const given = new Set(cells.map(cell => cellKeyOf(cell.row, cell.col)))
+
+		return past.filter(cell => !given.has(cellKeyOf(cell.row, cell.col))).map(cell => ({ ...cell, content: null }))
+	}
+	// The results, a cleared cell's as a spill's.
+	const reported = (results: RecalculatedCell[], cleared: readonly EngineCell[]): RecalculatedCell[] => {
+		if (cleared.length === 0) return results
+
+		const keys = new Set(cleared.map(cell => cellKeyOf(cell.row, cell.col)))
+
+		return results.map(result =>
+			result.sheet === index && keys.has(cellKeyOf(result.row, result.col)) ? { ...result, spilled: true as const } : result
+		)
+	}
+
+	if (clock === undefined) {
+		document.restoredResults(
+			document.guarded(() => {
+				const given = cells.map(restored)
+				const cleared = clearing()
+
+				return reported(engine.set(index, cleared.length === 0 ? given : [...given, ...cleared]), cleared)
+			})
+		)
+
+		return
+	}
+
+	// In parts, evaluation held until all are in: what reads them is recalculated once.
+	try {
+		engine.holdEvaluation()
+
+		for (let start = 0; start < cells.length; start += ENGINE_SLICE) {
+			engine.set(index, cells.slice(start, start + ENGINE_SLICE).map(restored))
+
+			if (clock.due) await clock.pause()
 		}
 
-		// In parts, evaluation held until all are in: what reads them is recalculated once.
-		try {
-			engine.holdEvaluation()
+		const cleared = clearing()
 
-			for (let start = 0; start < cells.length; start += ENGINE_SLICE) {
-				engine.set(
-					index,
-					cells.slice(start, start + ENGINE_SLICE).map(cell => document.engineCell(model, cell.row, cell.col))
-				)
+		for (let start = 0; start < cleared.length; start += ENGINE_SLICE) {
+			engine.set(index, cleared.slice(start, start + ENGINE_SLICE))
 
-				if (clock.due) await clock.pause()
-			}
-
-			await engine.releaseEvaluation(false, clock)
-		} catch {
-			document.dropEngine()
-
-			return
+			if (clock.due) await clock.pause()
 		}
+
+		// The step's log has the results already, but under manual calculation (restoredResults).
+		document.restoredResults(reported(await engine.releaseEvaluation(document.manualCalc, clock), cleared))
+	} catch {
+		document.dropEngine()
 	}
 }
 

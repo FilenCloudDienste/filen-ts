@@ -10,7 +10,7 @@ import { movedText, namedBoxes, shifterOf, type OdsUnheld, type Shifter } from "
 import { conditionsRefusal } from "./conditions"
 import { CellRefused, declaresCalcext, paragraphText, STRICT_ERRORS, storeValue, Value } from "./cells"
 import { OdsStyleWriter, StyleRefused } from "./styles"
-import { printRanges } from "./content"
+import { printRanges, PROTECTION_ALLOWS } from "./content"
 import { sheetValidations, ValidationRefused } from "./validations"
 import { currentSection } from "./features"
 import { filterRange, FilterRefused } from "./filters"
@@ -223,10 +223,14 @@ export function odsEditRefusal(
 
 			if (refusal !== null) return refusal
 
-			// Beyond selecting cells, what stays allowed is LibreOffice's own attributes.
-			const extra = [...protection.allows].some(action => action !== "selectLockedCells" && action !== "selectUnlockedCells")
+			// Beyond selecting cells, what stays allowed is LibreOffice's own attributes, which only some actions have.
+			const extra = [...protection.allows].filter(action => action !== "selectLockedCells" && action !== "selectUnlockedCells")
 
-			if (extra && ![...source.prefixes.values()].includes(OdfNs.loext)) return unsupported("protectionAllows")
+			if (
+				extra.some(action => !PROTECTION_ALLOWS.has(action)) ||
+				(extra.length > 0 && ![...source.prefixes.values()].includes(OdfNs.loext))
+			)
+				return unsupported("protectionAllows")
 		}
 	}
 

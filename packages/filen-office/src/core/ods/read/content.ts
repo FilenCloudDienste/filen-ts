@@ -196,6 +196,7 @@ export class ContentReader implements ScanHandler {
 		rowSpan: 1,
 		matrixCols: 0,
 		matrixRows: 0,
+		dynamicArray: undefined,
 		validation: undefined,
 		link: undefined,
 		note: undefined,
@@ -814,6 +815,10 @@ export class ContentReader implements ScanHandler {
 		cell.rowSpan = covered ? 1 : scanner.count(A["table:number-rows-spanned"], 1)
 		cell.matrixCols = scanner.count(A["table:number-matrix-columns-spanned"], 0)
 		cell.matrixRows = scanner.count(A["table:number-matrix-rows-spanned"], 0)
+		cell.dynamicArray =
+			(cell.matrixCols > 0 || cell.matrixRows > 0) && scanner.has(A["filen:dynamic-array"])
+				? scanner.is(A["filen:dynamic-array"], "true")
+				: undefined
 		cell.validation = scanner.symbol(A["table:content-validation-name"])
 		cell.link = undefined
 		cell.note = undefined

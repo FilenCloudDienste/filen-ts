@@ -39,7 +39,9 @@ export const OdfNs = {
 	tableooo: "http://openoffice.org/2009/table",
 	drawooo: "http://openoffice.org/2010/draw",
 	css3t: "http://www.w3.org/TR/css3-text/",
-	rpt: "http://openoffice.org/2005/report"
+	rpt: "http://openoffice.org/2005/report",
+	// Our own, for what an extended document (ODF 1.3 Part 3 §2.2.2) holds beyond the format.
+	filen: "urn:filen:office"
 } as const
 
 export type OdfPrefix = keyof typeof OdfNs

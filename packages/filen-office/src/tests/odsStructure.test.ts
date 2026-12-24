@@ -3,7 +3,7 @@ import { odsProof } from "../core/ods/write/save"
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 import { bytesSource } from "../core/opc/index"
 import { openOds } from "../core/ods/open"
-import type { SheetCommand } from "../core/sheet/protocol"
+import type { SheetCommand, SheetProtectedAction } from "../core/sheet/protocol"
 import type { SheetStore } from "../core/xlsx/model/store"
 import { inThreadSheetHost } from "../dom/sheet/host"
 import { odsBytes, odsContent, odsDocument, shownRows, table, type OdsParts } from "./odsFixtures"
@@ -446,6 +446,36 @@ describe("ODS views, protection and print areas", () => {
 		expect(salted.ok ? null : salted.refusal).toEqual({ reason: "unsupported", detail: "passwordHash" })
 		session.close()
 	})
+
+	const ACTIONS: readonly (readonly [SheetProtectedAction, boolean])[] = [
+		["selectLockedCells", true],
+		["selectUnlockedCells", true],
+		["formatCells", false],
+		["formatColumns", false],
+		["formatRows", false],
+		["insertColumns", true],
+		["insertRows", true],
+		["insertHyperlinks", false],
+		["deleteColumns", true],
+		["deleteRows", true],
+		["sort", false],
+		["autoFilter", false],
+		["pivotTables", false],
+		["objects", false],
+		["scenarios", false]
+	]
+
+	for (const [action, held] of ACTIONS)
+		it(`${held ? "saves" : "refuses"} a protected sheet that allows ${action}`, async () => {
+			const { session, sheets } = await open({ body: table("S", "", GRID) })
+			const sheet = sheets[0] ?? 0
+			const result = await session.command({ type: "sheet.protect", sheet, allows: ["selectLockedCells", action] })
+
+			expect(result.ok ? null : result.refusal).toEqual(held ? null : { reason: "unsupported", detail: "protectionAllows" })
+			await run(session, { type: "sheet.rename", sheet, name: "T" })
+			expect((await session.save()).ok).toBe(true)
+			session.close()
+		})
 })
 
 describe("ODS validations", () => {

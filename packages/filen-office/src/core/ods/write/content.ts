@@ -2,7 +2,7 @@ import { appendAll } from "../../arrays"
 import { OdfNs } from "../../odf/namespaces"
 import { declaresCalcext } from "./cells"
 import { runSliced, type SliceClock } from "../../slicing"
-import { SHEET_MAX_COLS, SHEET_MAX_ROWS } from "../../sheet/protocol"
+import { SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetProtectedAction } from "../../sheet/protocol"
 import type { XlsxDocument } from "../../xlsx/edit/document"
 import {
 	RowFlag,
@@ -107,6 +107,7 @@ const WRITTEN: readonly (readonly [string, string])[] = [
 	["calcext", OdfNs.calcext],
 	["of", OdfNs.of]
 ]
+const FILEN: readonly [string, string] = ["filen", OdfNs.filen]
 
 export interface ContentPlan {
 	readonly source: OdsSource
@@ -140,11 +141,12 @@ export interface ContentPlan {
 	readonly broadStyles?: boolean
 }
 
-// The declarations the root lacks for the prefixes the writer uses; a prefix bound to another namespace refuses.
+// The declarations the root lacks for the prefixes the writer uses; a prefix bound to another namespace refuses. Our own
+// namespace only where the writer uses it (CellParts.calcext).
 export function missingDeclarations(prefixes: ReadonlyMap<string, string>): string {
 	let out = ""
 
-	for (const [prefix, uri] of WRITTEN) {
+	for (const [prefix, uri] of declaresCalcext(prefixes) ? [...WRITTEN, FILEN] : WRITTEN) {
 		const bound = prefixes.get(prefix)
 
 		if (bound === undefined) out += ` xmlns:${prefix}="${escapeAttribute(uri)}"`
@@ -1670,15 +1672,16 @@ function protectedTag(tag: string, protection: XlsxSheetProtection | null): stri
 	)
 }
 
-// LibreOffice's loext:table-protection: what a protected sheet still allows beyond selecting its cells.
-const ALLOWS: readonly (readonly [string, string])[] = [
+// LibreOffice's loext:table-protection: what a protected sheet may still allow in an OpenDocument file, by the
+// attribute saying so. No other action has one.
+export const PROTECTION_ALLOWS: ReadonlyMap<SheetProtectedAction, string> = new Map([
 	["selectLockedCells", "select-protected-cells"],
 	["selectUnlockedCells", "select-unprotected-cells"],
 	["insertColumns", "insert-columns"],
 	["insertRows", "insert-rows"],
 	["deleteColumns", "delete-columns"],
 	["deleteRows", "delete-rows"]
-]
+])
 
 function protectionChild(protection: XlsxSheetProtection | null, prefixes: ReadonlyMap<string, string>): string {
 	if (protection === null) return ""
@@ -1687,8 +1690,9 @@ function protectionChild(protection: XlsxSheetProtection | null, prefixes: Reado
 
 	if (loext === undefined) return ""
 
-	const allows = protection.allows as ReadonlySet<string>
-	const attributes = ALLOWS.map(([action, name]) => ` ${loext}:${name}="${allows.has(action) ? "true" : "false"}"`).join("")
+	const attributes = [...PROTECTION_ALLOWS]
+		.map(([action, name]) => ` ${loext}:${name}="${protection.allows.has(action) ? "true" : "false"}"`)
+		.join("")
 
 	return `<${loext}:table-protection${attributes}/>`
 }

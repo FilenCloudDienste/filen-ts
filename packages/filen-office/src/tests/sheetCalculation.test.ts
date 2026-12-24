@@ -2,8 +2,10 @@ import { describe, expect, it, vi } from "vitest"
 import { FormulaEngine } from "../core/sheet/formula/formulaEngine"
 import { numFmt } from "../core/sheet/numfmt/format"
 import { displayedNumber } from "../core/sheet/numfmt/index"
-import type { SheetCommandResult, SheetDocState, SheetEvent } from "../core/sheet/protocol"
-import { cells, firstTile, openFixture, savedBytes, tileTexts } from "./sheetSessionFixtures"
+import type { SheetCommand, SheetCommandResult, SheetDocState, SheetEvent } from "../core/sheet/protocol"
+import { inThreadSheetHost } from "../dom/sheet/host"
+import { odsBytes, table } from "./odsFixtures"
+import { cells, firstTile, IMMEDIATE, openFixture, savedBytes, tileTexts } from "./sheetSessionFixtures"
 import { parts, STYLES } from "./xlsxWriteFixtures"
 
 // When a workbook calculates (calcPr calcMode): manual calculation holds back what an edit does not write itself until
@@ -511,4 +513,191 @@ describe("precision as displayed", () => {
 		expect(parts(await savedBytes(session))["xl/worksheets/sheet1.xml"] ?? "").toMatch(/<v>1\.234<\/v>/)
 		session.close()
 	})
+})
+
+describe("an undo under manual calculation", () => {
+	// A1:A4 = 2, 3, 1, 4.
+	const NUMBERS = [2, 3, 1, 4]
+	const opened = {
+		xlsx: async () => {
+			const { session, info } = await openFixture({
+				sheets: [
+					{
+						name: "One",
+						body: `<sheetData>${NUMBERS.map((n, i) => `<row r="${i + 1}"><c r="A${i + 1}"><v>${n}</v></c></row>`).join("")}</sheetData>`
+					}
+				]
+			})
+
+			return { session, sheet: info.sheets[0]?.id ?? 0 }
+		},
+		ods: async () => {
+			const rows = NUMBERS.map(
+				n =>
+					`<table:table-row><table:table-cell office:value-type="float" office:value="${n}"><text:p>${n}</text:p></table:table-cell></table:table-row>`
+			)
+			const result = await inThreadSheetHost().open(
+				odsBytes({ body: table("One", rows.join("")) }),
+				{ kind: "ods", slicing: IMMEDIATE },
+				() => undefined
+			)
+
+			if (result.kind !== "opened") throw new Error(result.kind)
+
+			return { session: result.session, sheet: result.info.sheets[0]?.id ?? 0 }
+		}
+	}
+
+	for (const kind of ["xlsx", "ods"] as const) {
+		const start = async () => {
+			const { session, sheet } = await opened[kind]()
+			const pending = (result: SheetCommandResult): boolean | undefined => {
+				expect(result.ok).toBe(true)
+
+				return calculationOf(result)?.pending
+			}
+
+			await session.intent()
+
+			return {
+				session,
+				run: async (command: SheetCommand) => pending(await session.command(command)),
+				undo: async () => pending(await session.undo()),
+				redo: async () => pending(await session.redo()),
+				set: async (...entries: [number, number, string][]) =>
+					pending(await session.command({ type: "cells.set", sheet, cells: cells(entries) })),
+				clear: async (startRow: number, startCol: number, endRow: number, endCol: number) =>
+					pending(
+						await session.command({
+							type: "cells.clear",
+							sheet,
+							ranges: [{ startRow, startCol, endRow, endCol }],
+							what: "contents"
+						})
+					),
+				sheet,
+				shown: async (...keys: string[]) => {
+					const tile = tileTexts(await firstTile(session, sheet))
+
+					return keys.map(key => tile.get(key))
+				}
+			}
+		}
+
+		for (const formula of ["=SUM(OFFSET(A1,0,0,A2,1))", "=SUM(A1:INDEX(A:A,A2))"])
+			for (const between of [false, true])
+				it(`of a row inserted and ${formula} cleared leaves the results right${between ? ", calculated in between" : ""} (${kind})`, async () => {
+					const { session, sheet, run, undo, set, clear, shown } = await start()
+
+					await run({ type: "calc.mode", mode: "manual" })
+					await set([1, 4, formula])
+					await set([0, 5, "=E2*100"])
+					await run({ type: "axis.insert", sheet, axis: "rows", at: 1, count: 1 })
+					await clear(2, 4, 2, 4)
+					await undo()
+
+					if (between) {
+						// Of 2, a blank and 3, as the rows stand.
+						await run({ type: "calc.now" })
+						expect(await shown("2,4", "0,5")).toEqual(["5", "500"])
+					}
+
+					expect(await undo()).toBe(between)
+					expect(await run({ type: "calc.now" })).toBe(false)
+					expect(await shown("1,4", "0,5")).toEqual(["6", "600"])
+					// What reads it calculates with what it shows.
+					await set([4, 5, "=E2+1"])
+					expect(await shown("4,5")).toEqual(["7"])
+					session.close()
+				})
+
+		it(`of a row inserted, redone, waits for Calculate Now again (${kind})`, async () => {
+			const { session, sheet, run, undo, redo, set, shown } = await start()
+
+			await run({ type: "calc.mode", mode: "manual" })
+			await set([0, 4, "=SUM(OFFSET(A1,0,0,A2,1))"])
+			expect(await run({ type: "axis.insert", sheet, axis: "rows", at: 1, count: 1 })).toBe(true)
+			expect(await undo()).toBe(false)
+			expect(await redo()).toBe(true)
+			expect(await run({ type: "calc.now" })).toBe(false)
+			expect(await shown("0,4")).toEqual(["5"])
+			session.close()
+		})
+
+		// With B1 = A1*2 and text in C1, the results current as each edit is made; `redone`: whether something waits once
+		// it is redone.
+		const edits: readonly { readonly label: string; readonly redone: boolean; readonly command: (sheet: number) => SheetCommand }[] = [
+			{
+				label: "their row deleted",
+				redone: false,
+				command: sheet => ({ type: "axis.delete", sheet, axis: "rows", at: 0, count: 1 })
+			},
+			{
+				label: "the rows sorted",
+				redone: false,
+				command: sheet => ({
+					type: "sort.apply",
+					sheet,
+					range: { startRow: 0, startCol: 0, endRow: 1, endCol: 1 },
+					orientation: "rows",
+					header: false,
+					caseSensitive: false,
+					keys: [{ index: 0, descending: true }]
+				})
+			},
+			{
+				// B1 is left =#REF!*2, its result not calculated yet.
+				label: "the cell the formula reads deleted",
+				redone: true,
+				command: sheet => ({
+					type: "cells.shift",
+					sheet,
+					range: { startRow: 0, startCol: 0, endRow: 0, endCol: 0 },
+					edit: "delete",
+					axis: "rows"
+				})
+			},
+			{
+				// Values alone are left for the engine to calculate with, whatever reads them.
+				label: "values and a formula cleared",
+				redone: true,
+				command: sheet => ({
+					type: "cells.clear",
+					sheet,
+					ranges: [{ startRow: 0, startCol: 0, endRow: 0, endCol: 2 }],
+					what: "contents"
+				})
+			}
+		]
+
+		for (const { label, redone, command } of edits)
+			it(`leaves nothing waiting where the results put back are current: ${label} (${kind})`, async () => {
+				const { session, sheet, run, undo, redo, set, shown } = await start()
+
+				await set([0, 1, "=A1*2"], [0, 2, "x"])
+				await run({ type: "calc.mode", mode: "manual" })
+				await run(command(sheet))
+				await run({ type: "calc.now" })
+
+				const calculated = await shown("0,0", "0,1", "1,1", "0,2")
+
+				expect(await undo()).toBe(false)
+				expect(await shown("0,0", "0,1", "0,2")).toEqual(["2", "4", "x"])
+				expect(await redo()).toBe(redone)
+				expect(await run({ type: "calc.now" })).toBe(false)
+				expect(await shown("0,0", "0,1", "1,1", "0,2")).toEqual(calculated)
+				session.close()
+			})
+
+		it(`leaves nothing waiting once values typed with a formula are typed again (${kind})`, async () => {
+			const { session, run, undo, redo, set, shown } = await start()
+
+			await run({ type: "calc.mode", mode: "manual" })
+			expect(await set([5, 0, "4"], [5, 1, "=A6+1"])).toBe(false)
+			await undo()
+			expect(await redo()).toBe(false)
+			expect(await shown("5,0", "5,1")).toEqual(["4", "5"])
+			session.close()
+		})
+	}
 })

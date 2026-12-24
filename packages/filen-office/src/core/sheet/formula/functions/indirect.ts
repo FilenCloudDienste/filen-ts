@@ -375,7 +375,12 @@ const SHIFTS: FunctionArgument[] = [
 	{ argumentType: FunctionArgumentType.NUMBER, optionalArg: true },
 	{ argumentType: FunctionArgumentType.NUMBER, optionalArg: true }
 ]
-const OFFSET_SHIFTS: FunctionMetadata = { method: "offset", parameters: SHIFTS, vectorizationForbidden: true }
+const OFFSET_SHIFTS: FunctionMetadata = {
+	method: "offset",
+	parameters: SHIFTS,
+	vectorizationForbidden: true,
+	isDependentOnSheetStructureChange: true
+}
 
 // A defined name as INDIRECT reads one: letters, digits, "_", "\" and ".", starting with a letter, "_" or "\".
 const NAME = /^(?:(?:'(?:[^']|'')+'|[^!'"]+)!)?[A-Za-z_\\À-￿][\w.\\À-￿]*$/
@@ -393,6 +398,8 @@ function tooMany(block: {
 	return (block.endRow - block.startRow + 1) * (block.endCol - block.startCol + 1) > MAX_RANGE_CELLS
 }
 
+// Moved cells keep neither what these read nor that they read it (IndirectHost.read): each is calculated again at every
+// inserted or deleted row or column.
 export class IndirectFunctions extends SheetFunctionPlugin {
 	static override implementedFunctions: ImplementedFunctions = {
 		INDIRECT: {
@@ -404,7 +411,8 @@ export class IndirectFunctions extends SheetFunctionPlugin {
 		[RANGE_FUNCTION]: {
 			method: "range",
 			parameters: [{ argumentType: FunctionArgumentType.ANY }, { argumentType: FunctionArgumentType.ANY }],
-			vectorizationForbidden: true
+			vectorizationForbidden: true,
+			isDependentOnSheetStructureChange: true
 		}
 	}
 

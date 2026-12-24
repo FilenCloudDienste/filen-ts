@@ -117,6 +117,9 @@ export interface SheetSessionDocument {
 	// stays built (for edits, or for a feature calculating with it); else only what viewing shows is calculated.
 	needsPreparing(keep: boolean): boolean
 	prepare(changes: SheetChangeSink, keep: boolean, slicing?: Slicing): void | Promise<void>
+	// Whether an edit must wait for `prepare`: until the engine has calculated them, the document does not know which of
+	// its cells change only together.
+	readonly unsettled?: boolean
 	// Whether the engine's build, from the cells as they stand (nothing changed meanwhile), is paused between two of
 	// its slices: tiles may be read then.
 	readonly engineBuilding?: boolean
@@ -1412,6 +1415,13 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 		return null
 	}
 
+	// Before a write: what it may not split known (SheetSessionDocument.unsettled), what finding it out shows sent as a
+	// change of its own, as the write may yet be refused.
+	private async settleFor(info: SheetCommandInfo): Promise<void> {
+		// A build that fails settles nothing: an edit calculating with the engine then fails or goes on as it does alone.
+		if (info.write && this.document.unsettled === true) await this.keepEngine().catch(() => undefined)
+	}
+
 	private async run(command: SheetCommand): Promise<SheetCommandResult> {
 		if (command.type === "sheets.group") return this.runGroup(command)
 
@@ -1420,6 +1430,7 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 		if (refusal !== null) return this.refused(refusal)
 
 		const handler = this.registry.command(command.type) as unknown as {
+			info: SheetCommandInfo
 			run(
 				context: SheetCommandContext<D>,
 				command: SheetCommand
@@ -1427,6 +1438,7 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 		}
 		const collector = new ChangeCollector()
 
+		await this.settleFor(handler.info)
 		this.document.beginEdit?.(command)
 
 		const handled = await handler.run({ ...this.readContext(undefined), changes: collector }, command)
@@ -1474,6 +1486,7 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 			return this.refused({ reason: "unsupported", detail: inner.type })
 
 		const handler = this.registry.command(inner.type) as unknown as {
+			info: SheetCommandInfo
 			run(
 				context: SheetCommandContext<D>,
 				command: SheetCommand
@@ -1502,6 +1515,7 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 
 			const own = new ChangeCollector()
 
+			await this.settleFor(handler.info)
 			this.document.beginEdit?.(command)
 
 			const handled = await handler.run({ ...this.readContext(undefined), changes: own }, command)
