@@ -5,12 +5,11 @@ import useNotesStore from "@/features/notes/store/useNotes.store"
 import { useShallow } from "zustand/shallow"
 import { runWithLoading } from "@/components/ui/fullScreenLoadingModal"
 import notes from "@/features/notes/notes"
-import { inputPrompt } from "@/lib/promptFlow"
 import alerts from "@/lib/alerts"
 import { useTranslation } from "react-i18next"
 import logger from "@/lib/logger"
 import { createNoteSubButtons } from "@/features/notes/components/note/menu"
-import { createNoteFlow, deleteTagAction } from "@/features/notes/components/notesActions"
+import { createNoteFlow, deleteTagAction, renameTagAction } from "@/features/notes/components/notesActions"
 
 export type TagMenuOrigin = "tags"
 
@@ -104,37 +103,7 @@ const Menu = ({
 			title: t("rename"),
 			icon: "edit",
 			requiresOnline: true,
-			onPress: async () => {
-				const newName = await inputPrompt(
-					{
-						title: t("rename_tag"),
-						message: t("enter_new_name"),
-						defaultValue: tag.name,
-						cancelText: t("cancel"),
-						okText: t("rename")
-					},
-					{ tag: "notes", message: "rename tag prompt failed", level: "error", context: { tagUuid: tag.uuid } },
-					{ trim: true }
-				)
-
-				if (newName === null) {
-					return
-				}
-
-				const result = await runWithLoading(async () => {
-					await notes.renameTag({
-						tag,
-						newName
-					})
-				})
-
-				if (!result.success) {
-					logger.error("notes", "rename tag failed", { error: result.error, tagUuid: tag.uuid })
-					alerts.error(result.error)
-
-					return
-				}
-			}
+			onPress: renameTagAction({ t, tag })
 		})
 
 		buttons.push(deleteButton)

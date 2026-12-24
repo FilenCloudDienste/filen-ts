@@ -8,7 +8,7 @@ import { runWithLoading } from "@/components/ui/fullScreenLoadingModal"
 import alerts from "@/lib/alerts"
 import { type NoteParticipant } from "@/types"
 import { type MenuButton } from "@/components/ui/menu"
-import { useCachedNote } from "@/features/notes/queries/useNotesQuery"
+import { useCachedNote, notesQueryGet } from "@/features/notes/queries/useNotesQuery"
 import notes from "@/features/notes/notes"
 import { selectContacts } from "@/features/contacts/contactsSelect"
 import DismissStack from "@/components/dismissStack"
@@ -24,6 +24,13 @@ import { buildBlockToggleMenuAction } from "@/features/contacts/contactsActions"
 
 const clearSelectedNoteParticipants = () => useNoteParticipantsStore.getState().clearSelectedNoteParticipants()
 
+// The selection holds the participants as they were when selected: a permission changed since then shows only on the note.
+const selectedOnNote = (selected: readonly NoteParticipant[], participants: readonly NoteParticipant[]): NoteParticipant[] => {
+	const selectedUserIds = new Set(selected.map(participant => participant.userId))
+
+	return participants.filter(participant => selectedUserIds.has(participant.userId))
+}
+
 const NoteParticipants = () => {
 	const { t } = useTranslation()
 	const { uuid } = useLocalSearchParams<{
@@ -38,6 +45,7 @@ const NoteParticipants = () => {
 	const note = useCachedNote(uuid)
 
 	const participants = note ? note.participants.filter(p => p.userId !== stringifiedClient?.userId) : []
+	const selectedParticipants = selectedOnNote(selectedNoteParticipants, participants)
 	const isOwner = note?.ownerId === stringifiedClient?.userId
 
 	// A participant can leave while selected: its own Remove, a bulk removal that failed partway, or another device.
@@ -60,8 +68,8 @@ const NoteParticipants = () => {
 	}
 
 	const toRowProps = (participant: NoteParticipant): ParticipantRowProps => {
-		const isSelected = selectedNoteParticipants.some(p => p.userId === participant.userId)
-		const areOthersSelected = selectedNoteParticipants.length > 0
+		const isSelected = selectedParticipants.some(p => p.userId === participant.userId)
+		const areOthersSelected = selectedParticipants.length > 0
 		const isParticipantBlocked = blocked.userIds.has(participant.userId)
 
 		return {
@@ -171,6 +179,13 @@ const NoteParticipants = () => {
 		}
 	}
 
+	// For the bulk handlers: an open native menu keeps the handlers of the render it opened from.
+	const currentSelection = () =>
+		selectedOnNote(
+			useNoteParticipantsStore.getState().selectedNoteParticipants,
+			notesQueryGet()?.find(n => n.uuid === note.uuid)?.participants ?? []
+		)
+
 	const addParticipants = async () => {
 		const selectContactsResult = await selectContacts({
 			userIdsToExclude: note.participants.map(p => Number(p.userId))
@@ -205,7 +220,7 @@ const NoteParticipants = () => {
 			owner={
 				isOwner
 					? {
-							selectedCount: selectedNoteParticipants.length,
+							selectedCount: selectedParticipants.length,
 							clearSelection: () => useNoteParticipantsStore.getState().clearSelectedNoteParticipants(),
 							selectAll: () => useNoteParticipantsStore.getState().selectAllNoteParticipants(participants),
 							bulkButtons: [
@@ -222,7 +237,7 @@ const NoteParticipants = () => {
 											requiresOnline: true,
 											onPress: async () => {
 												await runBulk({
-													items: selectedNoteParticipants,
+													items: currentSelection(),
 													clearSelection: () => useNoteParticipantsStore.getState().clearSelectedNoteParticipants(),
 													op: participant =>
 														notes.setParticipantPermission({
@@ -240,7 +255,7 @@ const NoteParticipants = () => {
 											requiresOnline: true,
 											onPress: async () => {
 												await runBulk({
-													items: selectedNoteParticipants,
+													items: currentSelection(),
 													clearSelection: () => useNoteParticipantsStore.getState().clearSelectedNoteParticipants(),
 													op: participant =>
 														notes.setParticipantPermission({
@@ -261,7 +276,7 @@ const NoteParticipants = () => {
 									requiresOnline: true,
 									onPress: async () => {
 										await runBulk({
-											items: selectedNoteParticipants,
+											items: currentSelection(),
 											clearSelection: () => useNoteParticipantsStore.getState().clearSelectedNoteParticipants(),
 											confirm: {
 												title: t("remove_selected"),

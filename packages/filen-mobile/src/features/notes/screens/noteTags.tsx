@@ -13,11 +13,10 @@ import { useResolveClassNames } from "@/hooks/useResolveClassNames"
 import { fastLocaleCompare } from "@filen/shared"
 import { runWithLoading } from "@/components/ui/fullScreenLoadingModal"
 import alerts from "@/lib/alerts"
-import { inputPrompt } from "@/lib/promptFlow"
 import Ionicons from "@expo/vector-icons/Ionicons"
 import { type Note, type NoteTag } from "@/types"
 import { tagDisplayName } from "@/lib/decryption"
-import Menu from "@/components/ui/menu"
+import Menu, { type MenuButton } from "@/components/ui/menu"
 import { PressableScale } from "@/components/ui/pressables"
 import useNotesQuery from "@/features/notes/queries/useNotesQuery"
 import notes from "@/features/notes/notes"
@@ -26,7 +25,7 @@ import useNotesTagsQuery, { reuseRecentNotesTagsRead } from "@/features/notes/qu
 import DismissStack from "@/components/dismissStack"
 import { useTranslation } from "react-i18next"
 import { computeTagState } from "@/features/notes/utils"
-import { createTagFlow, deleteTagAction } from "@/features/notes/components/notesActions"
+import { createTagFlow, deleteTagAction, renameTagAction } from "@/features/notes/components/notesActions"
 import useIsOnline from "@/hooks/useIsOnline"
 import logger from "@/lib/logger"
 
@@ -97,43 +96,17 @@ const Tag = ({ tag, targetNotes }: { tag: NoteTag; targetNotes: readonly Note[] 
 						}
 					}
 				},
-				{
-					id: "rename",
-					title: t("rename"),
-					icon: "edit",
-					requiresOnline: true,
-					onPress: async () => {
-						const newName = await inputPrompt(
+				...(tag.undecryptable
+					? []
+					: [
 							{
-								title: t("new_tag_name"),
-								message: t("enter_tag_name"),
-								defaultValue: tag.name,
-								cancelText: t("cancel"),
-								okText: t("save")
-							},
-							{ tag: "notes", message: "rename tag prompt failed", level: "error", context: { tagUuid: tag.uuid } },
-							{ trim: true }
-						)
-
-						if (newName === null) {
-							return
-						}
-
-						const result = await runWithLoading(async () => {
-							await notes.renameTag({
-								tag,
-								newName
-							})
-						})
-
-						if (!result.success) {
-							logger.error("notes", "rename tag failed", { error: result.error, tagUuid: tag.uuid })
-							alerts.error(result.error)
-
-							return
-						}
-					}
-				},
+								id: "rename",
+								title: t("rename"),
+								icon: "edit",
+								requiresOnline: true,
+								onPress: renameTagAction({ t, tag })
+							} satisfies MenuButton
+						]),
 				{
 					id: "delete",
 					title: t("delete"),
@@ -241,7 +214,7 @@ const NoteTags = () => {
 			<ScreenBody>
 				{notesTagsQuery.status === "pending" ? (
 					<LoadingView />
-				) : notesTagsQuery.status === "error" ? (
+				) : notesTagsQuery.status === "error" && tags.length === 0 ? (
 					<LoadErrorEmpty
 						title={t("note_tags_error")}
 						retryLabel={t("reload")}

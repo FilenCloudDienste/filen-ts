@@ -81,8 +81,10 @@ export async function renameTag({ tag, newName, signal }: { tag: NoteTag; newNam
 		)
 	)
 
-	notesTagsQueryUpdate({
-		updater: prev => prev.map(t => (t.uuid === tag.uuid ? tag : t))
+	patchCachedTag(tag.uuid, {
+		name: tag.name,
+		undecryptable: tag.undecryptable,
+		editedTimestamp: tag.editedTimestamp
 	})
 
 	return tag
@@ -99,6 +101,45 @@ export function stripTagFromNotes<T extends { tags: { uuid: string }[] }>(notes:
 	)
 }
 
+// Notes carry their own copy of each tag. A note without this one keeps its reference, so its row does not re-render.
+export function patchTagInNotes<T extends { tags: { uuid: string }[] }>(
+	notes: T[],
+	tagUuid: string,
+	patch: Partial<T["tags"][number]>
+): T[] {
+	return notes.map(n =>
+		n.tags.some(t => t.uuid === tagUuid)
+			? {
+					...n,
+					tags: patchTag(n.tags, tagUuid, patch)
+				}
+			: n
+	)
+}
+
+function patchTag<T extends { uuid: string }>(tags: T[], tagUuid: string, patch: Partial<T>): T[] {
+	return tags.map(t =>
+		t.uuid === tagUuid
+			? {
+					...t,
+					...patch
+				}
+			: t
+	)
+}
+
+// Only the written fields: the SDK answers with the tag it was given, which may be older than the cached one.
+function patchCachedTag(tagUuid: string, patch: Partial<NoteTag>): void {
+	notesTagsQueryUpdate({
+		updater: prev => patchTag(prev, tagUuid, patch)
+	})
+
+	notesQueryUpdate({
+		updater: prev => patchTagInNotes(prev, tagUuid, patch),
+		onlyCached: true
+	})
+}
+
 export async function deleteTag({ tag, signal }: { tag: NoteTag; signal?: AbortSignal }) {
 	const { authedSdkClient } = await auth.getSdkClients()
 
@@ -112,7 +153,8 @@ export async function deleteTag({ tag, signal }: { tag: NoteTag; signal?: AbortS
 	})
 
 	notesQueryUpdate({
-		updater: prev => stripTagFromNotes(prev, tag.uuid)
+		updater: prev => stripTagFromNotes(prev, tag.uuid),
+		onlyCached: true
 	})
 }
 
@@ -131,8 +173,9 @@ export async function favoriteTag({ tag, signal, favorite }: { tag: NoteTag; sig
 		)
 	)
 
-	notesTagsQueryUpdate({
-		updater: prev => prev.map(t => (t.uuid === tag.uuid ? tag : t))
+	patchCachedTag(tag.uuid, {
+		favorite: tag.favorite,
+		editedTimestamp: tag.editedTimestamp
 	})
 
 	return tag

@@ -43,8 +43,14 @@ export function createFixedKeyQuery<T>({
 
 			return query as UseQueryResult<T, Error>
 		},
-		update({ updater }: { updater: QueryUpdater<T> }): void {
+		// `onlyCached` is for a patch that changes nothing in an empty value: written over a read that failed or is still
+		// under way, it would pass as a loaded, empty one. A read under way still gets it.
+		update({ updater, onlyCached = false }: { updater: QueryUpdater<T>; onlyCached?: boolean }): void {
 			readPatches?.record(queryKey, updater)
+
+			if (onlyCached && queryUpdater.get<T>(queryKey) === undefined) {
+				return
+			}
 
 			queryUpdater.set<T>(queryKey, prev => {
 				return typeof updater === "function" ? (updater as (prev: T) => T)(prev ?? empty()) : updater

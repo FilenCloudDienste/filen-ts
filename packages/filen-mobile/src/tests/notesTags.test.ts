@@ -42,7 +42,7 @@ vi.mock("@/features/notes/utils", () => ({
 // Imports (after mocks)
 // ---------------------------------------------------------------------------
 
-import { stripTagFromNotes, deleteTag } from "@/features/notes/notesTags"
+import { stripTagFromNotes, patchTagInNotes, deleteTag, renameTag, favoriteTag } from "@/features/notes/notesTags"
 import { type NoteTag } from "@/types"
 
 // ---------------------------------------------------------------------------
@@ -112,6 +112,83 @@ describe("stripTagFromNotes", () => {
 		stripTagFromNotes(notes, tag)
 
 		expect(notes[0]!.tags).toEqual(originalTags)
+	})
+})
+
+describe("patchTagInNotes", () => {
+	it("patches the tag in place in every note that has it", () => {
+		const renamed = { ...makeTag("tag-a"), name: "renamed" }
+		const result = patchTagInNotes([makeNote("n1", ["tag-a", "tag-b"]), makeNote("n2", ["tag-b", "tag-a"])], "tag-a", { name: "renamed" })
+
+		expect(result[0]!.tags).toEqual([renamed, makeTag("tag-b")])
+		expect(result[1]!.tags).toEqual([makeTag("tag-b"), renamed])
+	})
+
+	it("leaves notes that never had the tag unchanged (same reference)", () => {
+		const notes = [makeNote("n1", ["tag-b"]), makeNote("n2", [])]
+		const result = patchTagInNotes(notes, "tag-a", { name: "renamed" })
+
+		expect(result[0]).toBe(notes[0])
+		expect(result[1]).toBe(notes[1])
+	})
+
+	it("does not mutate the input", () => {
+		const notes = [makeNote("n1", ["tag-a"])]
+
+		patchTagInNotes(notes, "tag-a", { name: "renamed" })
+
+		expect(notes[0]!.tags).toEqual([makeTag("tag-a")])
+	})
+})
+
+// ---------------------------------------------------------------------------
+// Integration: renameTag and favoriteTag also patch the copies embedded in the notes
+// ---------------------------------------------------------------------------
+
+describe.each([
+	{
+		name: "renameTag",
+		changed: { name: "office" },
+		write: async (tag: NoteTag) => await renameTag({ tag, newName: "office" })
+	},
+	{
+		name: "favoriteTag",
+		changed: { favorite: true },
+		write: async (tag: NoteTag) => await favoriteTag({ tag, favorite: true })
+	}
+])("$name", ({ changed, write }) => {
+	const tag = makeTag("tag-a")
+	const answer = vi.fn()
+
+	beforeEach(() => {
+		vi.clearAllMocks()
+		answer.mockResolvedValue({ ...tag, ...changed })
+		mockGetSdkClients.mockResolvedValue({
+			authedSdkClient: {
+				renameNoteTag: answer,
+				setNoteTagFavorited: answer
+			}
+		})
+	})
+
+	it("updates the tag on every note that carries it", async () => {
+		const notes = [makeNote("n1", ["tag-a", "keep"]), makeNote("n2", ["keep"])]
+
+		await write(tag)
+
+		expect(mockNotesWithContentQueryUpdate).toHaveBeenCalledOnce()
+		const { updater } = mockNotesWithContentQueryUpdate.mock.calls[0]![0]
+		const result = updater(notes)
+		expect(result[0].tags).toEqual([{ ...tag, ...changed }, makeTag("keep")])
+		expect(result[1]).toBe(notes[1])
+	})
+
+	it("leaves the notes alone when the server rejects it", async () => {
+		answer.mockRejectedValue(new Error("rejected"))
+
+		await expect(write(tag)).rejects.toThrow("rejected")
+
+		expect(mockNotesWithContentQueryUpdate).not.toHaveBeenCalled()
 	})
 })
 

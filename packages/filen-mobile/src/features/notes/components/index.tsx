@@ -96,15 +96,12 @@ const Notes = () => {
 	// update, which would re-run the purge on unrelated churn.
 	const selectedNoteUuidsKey = useNotesStore(state => state.selectedNotes.map(note => note.uuid).join(","))
 
-	// #84: notes without any tag, blocked-filtered like every other listing. Feeds the virtual
-	// "Untagged" row (count/activity/inflight) and the sentinel-filtered screen.
-	const untaggedNotes = ((): TNote[] => {
-		if (!notesData) {
-			return []
-		}
+	// Every list, count and sort key below reads this one: blocking an owner hides their notes from all of them.
+	const unblockedNotes = notesData ? filterNotesByBlockedOwner(notesData, blocked) : []
 
-		return filterUntaggedNotes(filterNotesByBlockedOwner(notesData, blocked))
-	})()
+	// #84: notes without any tag. Feeds the virtual "Untagged" row (count/activity/inflight) and the
+	// sentinel-filtered screen.
+	const untaggedNotes = filterUntaggedNotes(unblockedNotes)
 
 	// The notes this view is built from, before grouping and search. Membership of THIS set is what
 	// decides whether a note can be selected — search only hides rows, it does not remove them.
@@ -120,7 +117,7 @@ const Notes = () => {
 		}
 
 		return narrowNotesForViewMode({
-			notes: filterNotesByBlockedOwner(notesData, blocked),
+			notes: unblockedNotes,
 			viewMode,
 			markedOffline,
 			userId
@@ -159,7 +156,7 @@ const Notes = () => {
 			index[tag.uuid] = []
 		}
 
-		for (const note of notesData) {
+		for (const note of unblockedNotes) {
 			for (const tag of note.tags) {
 				const tagNotes = index[tag.uuid]
 
@@ -366,7 +363,8 @@ const Notes = () => {
 			<Header
 				setSearchQuery={setSearchQuery}
 				visibleNotes={visibleNotes}
-				visibleTags={notesTags}
+				// Select-all takes these: the untagged row is no tag the server knows.
+				visibleTags={notesTags.filter(noteTag => !isUntaggedTagUuid(noteTag.uuid))}
 			/>
 			<SafeAreaView edges={["left", "right"]}>
 				<LazyWrapper>
