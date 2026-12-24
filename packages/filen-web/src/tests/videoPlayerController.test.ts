@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { PlaybackSnapshot } from "@/lib/media/playback/openPlayback"
 import type { PlaybackTrigger } from "@/lib/media/playback/types"
-import { MAX_SUBTITLE_CUES, type ProbeAudio, type VideoProbe } from "@filen/shared/videos"
+import { MAX_SUBTITLE_CUES, itemKey, type ItemRec, type ProbeAudio, type VideoProbe } from "@filen/shared/videos"
 import type { RemuxTextCue } from "@/lib/media/remuxTypes"
 import type { WatchItemTarget } from "@/features/videos/lib/player/watchTarget.logic"
 
@@ -16,10 +16,12 @@ const mocks = vi.hoisted(() => {
 		onTextCues: ((cues: RemuxTextCue[]) => void) | undefined
 	}[] = []
 	const failure: { trigger: PlaybackTrigger } = { trigger: "network" }
+	const items: Record<string, ItemRec> = {}
 
 	return {
 		playbacks,
 		probe: null as VideoProbe | null,
+		items,
 		failure,
 		onOpen: null as (() => void) | null,
 		openPlayback: vi.fn(),
@@ -43,7 +45,7 @@ vi.mock("@/features/videos/lib/probeService", () => ({
 vi.mock("@/features/videos/lib/watchState", () => ({
 	watchState: {
 		open: mocks.watchOpen,
-		getSnapshot: () => ({ doc: { v: 1, items: {}, series: {} } }),
+		getSnapshot: () => ({ doc: { v: 1, items: mocks.items, series: {} } }),
 		reportProgress: mocks.reportProgress,
 		reportStop: mocks.reportStop,
 		dropPlayback: mocks.dropPlayback,
@@ -183,6 +185,7 @@ let controller: PlayerController
 beforeEach(() => {
 	mocks.playbacks.length = 0
 	mocks.probe = null
+	mocks.items = {}
 	mocks.failure.trigger = "network"
 	mocks.onOpen = null
 	mocks.reachable.mockImplementation(() => Promise.resolve(true))
@@ -345,6 +348,109 @@ describe("PlayerController repeat", () => {
 		video.tick(5)
 
 		expect(mocks.reportProgress).toHaveBeenCalledWith(expect.objectContaining({ pos: 5 }))
+	})
+})
+
+describe("PlayerController starting over", () => {
+	const RESUME_AT = 1800
+
+	beforeEach(() => {
+		mocks.items = {
+			[itemKey("movie")]: { p: { t: 1, d: "device", pos: RESUME_AT, dur: 3600, lp: 1, u: "movie-u", sz: 1000 } }
+		}
+	})
+
+	async function endAt(time: number): Promise<void> {
+		video.paused = true
+		video.ended = true
+		video.currentTime = time
+		video.dispatchEvent(new Event("ended"))
+		await flush()
+	}
+
+	function startTimes(): number[] {
+		return mocks.playbacks.map(playback => playback.startTime)
+	}
+
+	it("retries from the beginning, every time, when starting over failed before it played", async () => {
+		await controller.open({ target: TARGET, start: "start", autoplay: true })
+
+		for (let i = 0; i < 2; i++) {
+			await flush()
+			setStatus(i, "failed")
+			await controller.autoRetry()
+		}
+
+		expect(startTimes()).toEqual([0, 0, 0])
+		expect(controller.getSnapshot().resumedAt).toBeNull()
+
+		await controller.open({ target: TARGET, start: "resume", autoplay: true })
+		expect(startTimes()[3]).toBe(RESUME_AT)
+	})
+
+	it("forgets where the item played before it was started over, and retries where it then got to", async () => {
+		await openPlaying(1200)
+		await controller.open({ target: TARGET, start: "start", autoplay: true })
+		setStatus(1, "failed")
+		await controller.retry()
+		expect(startTimes().slice(1)).toEqual([0, 0])
+
+		video.loaded(40)
+		setStatus(2, "ready")
+		video.tick(40)
+		setStatus(2, "failed")
+		await controller.retry()
+		expect(startTimes()[3]).toBe(40)
+	})
+
+	it("retries a repeat from the beginning, not at the end it came from", async () => {
+		await openPlaying(3599)
+		await endAt(3600)
+		video.seeking = true
+		controller.replay()
+		setStatus(0, "failed")
+		await controller.retry()
+
+		expect(startTimes()[1]).toBe(0)
+	})
+
+	it("records an ended item that plays again by itself as a new session, from where the element is", async () => {
+		await openPlaying(3599)
+		await endAt(3600)
+
+		const { epoch } = controller.getSnapshot()
+
+		mocks.reportProgress.mockClear()
+		video.ended = false
+		video.currentTime = 1000
+		await video.play()
+
+		expect(video.currentTime).toBe(1000)
+		expect(mocks.openPlayback).toHaveBeenCalledTimes(1)
+		expect(controller.getSnapshot().epoch).toBe(epoch + 1)
+		expect(mocks.reportProgress).toHaveBeenLastCalledWith(expect.objectContaining({ pos: 1000, playing: true }))
+
+		video.pause()
+		await video.play()
+		expect(controller.getSnapshot().epoch).toBe(epoch + 1)
+
+		controller.stop()
+		expect(mocks.reportStop).toHaveBeenCalledTimes(2)
+		expect(mocks.reportStop).toHaveBeenLastCalledWith(expect.objectContaining({ pos: 1000 }))
+	})
+
+	it("starts no new session when an item Up Next moved past is paused and played before its end", async () => {
+		await openPlaying(3500)
+		controller.finish()
+		mocks.reportProgress.mockClear()
+
+		const { epoch } = controller.getSnapshot()
+
+		video.pause()
+		await video.play()
+
+		expect(controller.getSnapshot().epoch).toBe(epoch)
+		expect(mocks.reportProgress).not.toHaveBeenCalled()
 	})
 })
 

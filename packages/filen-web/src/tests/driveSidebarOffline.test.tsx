@@ -16,7 +16,7 @@ vi.mock("@/lib/desktop", async importOriginal => ({
 	...(await importOriginal<typeof import("@/lib/desktop")>()),
 	isDesktopApp: () => desktop.present
 }))
-vi.mock("@/features/offline/lib/offlineStore", () => ({ useOfflineStatus: () => status.current }))
+vi.mock("@/features/offline/lib/offlineStore", () => ({ isStoredFile: () => false, useOfflineStatus: () => status.current }))
 vi.mock("@tanstack/react-router", () => ({
 	Link: ({ to, children, className }: { to: string; children: ReactNode; className?: string }) => (
 		<a

@@ -183,4 +183,25 @@ describe("frame worker capture", () => {
 		expect(stubs.decoded).toEqual([videoPacket(0)])
 		expect(GOP_FRAMES).toBe(2 * FPS)
 	})
+
+	it("names the configuration the browser refused", async () => {
+		const isConfigSupported = vi.spyOn(FakeDecoder, "isConfigSupported").mockResolvedValue({ supported: false })
+		const result = await api.capture({
+			port: {} as MessagePort,
+			size: files.bytes.length,
+			maxReads: 8,
+			known: null,
+			par: 1,
+			rotation: 0,
+			box: { width: 320, height: 180 }
+		})
+		const config = (isConfigSupported.mock.calls as unknown[][])[0]?.[0] as VideoDecoderConfig
+
+		expect(result).toMatchObject({
+			type: "miss",
+			reason: "unsupported",
+			decoder: { codec: config.codec, codedWidth: config.codedWidth, codedHeight: config.codedHeight }
+		})
+		expect(stubs.decoded).toEqual([])
+	})
 })

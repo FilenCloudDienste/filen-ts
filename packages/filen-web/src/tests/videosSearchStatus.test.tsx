@@ -2,10 +2,11 @@
 
 import { createElement } from "react"
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest"
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import "@/lib/i18n"
 import type { SearchResult } from "@/workers/videoIndex/catalog.logic"
+import type { VideoCardProps } from "@/features/videos/components/videoCard"
 
 // The Videos search screen speaks only for the query typed: nothing while its first answer is pending, an error with a
 // retry when the lookup fails, and never an earlier query's "no results" for the one typed now.
@@ -27,14 +28,36 @@ vi.mock("@/features/videos/lib/cardObserver", () => ({
 	}
 }))
 
+// A card is its tab stop here: which one holds it, and whether it was mounted anew.
+vi.mock("@/features/videos/components/videoCard", () => ({
+	VideoCard: ({ card, active, registerRef, onFocusCard }: VideoCardProps) =>
+		createElement(
+			"a",
+			{ "data-testid": card.key, href: "#", tabIndex: active ? 0 : -1, ref: registerRef, onFocus: onFocusCard },
+			card.key
+		)
+}))
+
 const { VideosSearchScreen } = await import("@/features/videos/screens/videosSearch")
 const { VIDEOS_ACTIONS } = await import("@/features/videos/lib/keymap")
 const { registerAction } = await import("@/lib/keymap/registry")
+
+const clients: { current: QueryClient | null } = { current: null }
+
+// jsdom has no Element.scrollTo.
+const scrollTo = vi.fn()
+
+function result(keys: readonly string[]): SearchResult {
+	return {
+		groups: [{ kind: "episodes", total: keys.length, cards: keys.map(key => ({ key })) }]
+	} as unknown as SearchResult
+}
 
 function renderScreen() {
 	const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
 
 	render(createElement(QueryClientProvider, { client }, createElement(VideosSearchScreen)))
+	clients.current = client
 
 	return screen.getByRole("searchbox")
 }
@@ -47,6 +70,8 @@ beforeAll(() => {
 	for (const def of VIDEOS_ACTIONS) {
 		registerAction(def)
 	}
+
+	Element.prototype.scrollTo = scrollTo
 })
 
 afterEach(() => {
@@ -106,5 +131,55 @@ describe("VideosSearchScreen status", () => {
 
 		expect(screen.queryByText(/No results/)).toBeNull()
 		expect(screen.getByRole("status").textContent).toBe("")
+	})
+})
+
+describe("VideosSearchScreen position", () => {
+	it("starts another query's results at the top, from the first card", async () => {
+		sdkApi.videoCatalogSearch.mockResolvedValueOnce(result(["a", "b", "c"]))
+
+		const input = renderScreen()
+
+		type(input, "th")
+		fireEvent.focus(await screen.findByTestId("c"))
+		expect(screen.getByTestId("c").tabIndex).toBe(0)
+
+		const kept = screen.getByTestId("b")
+		const answer = Promise.withResolvers<SearchResult>()
+
+		sdkApi.videoCatalogSearch.mockReturnValueOnce(answer.promise)
+		scrollTo.mockClear()
+		type(input, "the")
+
+		await waitFor(() => {
+			expect(sdkApi.videoCatalogSearch).toHaveBeenCalledWith("the")
+		})
+		// The old results stay where they are until the new ones replace them.
+		expect(scrollTo).not.toHaveBeenCalled()
+		expect(screen.getByTestId("c").tabIndex).toBe(0)
+
+		answer.resolve(result(["d", "b", "c"]))
+
+		expect((await screen.findByTestId("d")).tabIndex).toBe(0)
+		expect(screen.getByTestId("c").tabIndex).toBe(-1)
+		expect(screen.getByTestId("b")).toBe(kept)
+		expect(scrollTo).toHaveBeenCalledExactlyOnceWith({ top: 0 })
+	})
+
+	it("keeps its place when the same query is looked up again", async () => {
+		sdkApi.videoCatalogSearch.mockResolvedValueOnce(result(["a", "b"]))
+
+		const input = renderScreen()
+
+		type(input, "th")
+		fireEvent.focus(await screen.findByTestId("b"))
+		scrollTo.mockClear()
+		sdkApi.videoCatalogSearch.mockResolvedValueOnce(result(["a", "b", "c"]))
+
+		await act(() => clients.current?.invalidateQueries())
+
+		await screen.findByTestId("c")
+		expect(screen.getByTestId("b").tabIndex).toBe(0)
+		expect(scrollTo).not.toHaveBeenCalled()
 	})
 })

@@ -38,6 +38,8 @@ const { sdk } = vi.hoisted(() => ({
 	}
 }))
 
+// Every file has a stored copy, which a link's reads never use.
+vi.mock("@/features/offline/lib/offlineStore", () => ({ isStoredFile: () => true }))
 vi.mock("@/lib/sdk/thumbnailSdk", () => ({
 	thumbnailSdk: {
 		makeThumbnail: sdk.makeSdkThumbnail,
@@ -351,6 +353,7 @@ describe("linkThumbnailSource", () => {
 
 		expect(probes?.records).toBe(records.linkProbeRecords)
 		expect(frames?.hints).toBe(records.linkFrameHints)
+		expect(frames?.isStored(item.data.uuid)).toBe(false)
 
 		await probes?.readProbe(item.data, item.data.uuid, "card", "t1")
 		expect(sdk.readLinkedVideoProbeAnon).toHaveBeenCalledWith(item.data, "card", "t1")

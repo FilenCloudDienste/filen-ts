@@ -1,5 +1,5 @@
 import { type } from "arktype"
-import { BLOCK_BYTES, type VideoProbe } from "@filen/shared/videos"
+import { BLOCK_BYTES, type DecoderSetup, type VideoProbe } from "@filen/shared/videos"
 
 // Generated frames: which files may have one, what a session may spend on them, and the per-file hint
 // that makes a regeneration a single read. Plain and DOM-free.
@@ -34,11 +34,23 @@ export const frameKeySchema = type({
 
 export type FrameKey = typeof frameKeySchema.infer
 
+// A decoder configuration as the hints keep it: `description` is base64.
+const frameDecoderSchema = type({
+	codec: "string",
+	codedWidth: "number",
+	codedHeight: "number",
+	description: "string | null"
+})
+
+export type FrameDecoder = typeof frameDecoderSchema.infer
+
 // Per video uuid: the keyframe a frame was made from, or why none could be (null `key`).
 export const frameHintSchema = type({
 	recipe: "number",
 	key: frameKeySchema.or("null"),
 	miss: "'noIndex' | 'unsupported' | 'decode' | 'budget' | null",
+	// With an "unsupported" miss: the configuration the browser refused. Older records lack it.
+	"decoder?": frameDecoderSchema,
 	at: "number"
 })
 
@@ -48,14 +60,15 @@ export type FrameHint = typeof frameHintSchema.infer
 // decoder error) is left alone for the session.
 export const FRAME_FAILURE_LIMIT = 3
 
-// Whether a miss is a lasting verdict about the file: no keyframe index, a codec the browser cannot
-// decode, or the full read allowance spent. A decoder error may be passing, and a budget this session
+// Whether a miss is kept: no keyframe index, a codec the browser cannot decode (until it can), or the full
+// read allowance spent. A decoder error may be passing, and a budget this session
 // had cut short says nothing about the file.
 export function missIsSettled(reason: FrameMiss, maxReads: number): boolean {
 	return reason === "noIndex" || reason === "unsupported" || (reason === "budget" && maxReads >= FRAME_READS_PER_ITEM)
 }
 
-// A hint of this recipe that says no frame can be made.
+// A hint of this recipe that says no frame can be made. An "unsupported" one holds only while the browser still
+// refuses its codec, which FrameGenerator.settledMiss asks.
 export function isSettledMiss(hint: FrameHint | null): boolean {
 	return hint?.recipe === FRAME_RECIPE_VERSION && hint.key === null
 }
@@ -114,6 +127,14 @@ export class FrameSessionBudget {
 		this.frames = 0
 		this.bytes = 0
 	}
+}
+
+export function storedDecoder({ codec, codedWidth, codedHeight, description }: DecoderSetup): FrameDecoder {
+	return { codec, codedWidth, codedHeight, description: description === null ? null : bytesToBase64(description) }
+}
+
+export function decoderSetup({ codec, codedWidth, codedHeight, description }: FrameDecoder): DecoderSetup {
+	return { codec, codedWidth, codedHeight, description: description === null ? null : base64ToBytes(description) }
 }
 
 export function bytesToBase64(bytes: Uint8Array): string {

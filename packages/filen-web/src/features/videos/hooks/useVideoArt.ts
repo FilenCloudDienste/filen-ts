@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react"
+import { onlineManager } from "@tanstack/react-query"
 import { log } from "@/lib/log"
 import type { Rgb } from "@/lib/media/framePick.logic"
 import { videoLibrary, type VideoArtCandidates } from "@/features/videos/lib/index"
@@ -33,8 +34,8 @@ function candidatesFor({ titleId, stableUuid, slot }: Pick<UseVideoArtParams, "t
 }
 
 // A card's artwork: what is stored (or the drive's cached thumbnail) as soon as the card is near; anything that needs
-// a download only once the card has been on screen for the dwell, cancelled when it leaves or unmounts. The image's
-// object URL lives as long as the card shows it.
+// a download only once the card has been on screen for the dwell, cancelled when it leaves or unmounts. A card an outage
+// left without an image loads again on the reconnect. The image's object URL lives as long as the card shows it.
 export function useVideoArt({ titleId, stableUuid, slot, title, near, element }: UseVideoArtParams): VideoArt {
 	const key = `${titleId}:${stableUuid ?? ""}:${slot}`
 	const [state, setState] = useState<{ key: string; art: VideoArt }>({ key: "", art: NONE })
@@ -51,6 +52,7 @@ export function useVideoArt({ titleId, stableUuid, slot, title, near, element }:
 		let visible = false
 		let dwell: ReturnType<typeof setTimeout> | null = null
 		let unobserve: (() => void) | null = null
+		let unwatchReconnect: (() => void) | null = null
 
 		const show = (result: ArtResult): void => {
 			if (aborted()) {
@@ -71,13 +73,30 @@ export function useVideoArt({ titleId, stableUuid, slot, title, near, element }:
 			artLoader
 				.load(request)
 				.then(result => {
-					if (result !== null) {
-						show(result)
+					if (result === null) {
+						return
+					}
+
+					show(result)
+
+					// Offline, a source that needs the network answers as if it had none: asked again on the reconnect.
+					if (result.type !== "image" && !aborted() && !onlineManager.isOnline()) {
+						loadOnReconnect(request)
 					}
 				})
 				.catch((e: unknown) => {
 					log.warn("videos.art", "artwork load failed", e)
 				})
+		}
+
+		const loadOnReconnect = (request: ArtLoadRequest): void => {
+			unwatchReconnect = onlineManager.subscribe(online => {
+				if (online) {
+					unwatchReconnect?.()
+					unwatchReconnect = null
+					loadFull(request)
+				}
+			})
 		}
 
 		// Observed until the card goes: before the dwell, leaving the screen resets it; once loading, it only moves the
@@ -162,6 +181,7 @@ export function useVideoArt({ titleId, stableUuid, slot, title, near, element }:
 			}
 
 			unobserve?.()
+			unwatchReconnect?.()
 
 			if (url !== null) {
 				URL.revokeObjectURL(url)

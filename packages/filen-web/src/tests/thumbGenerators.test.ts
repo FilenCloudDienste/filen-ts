@@ -115,22 +115,25 @@ vi.mock("@/features/preview/lib/previewCache", () => ({ getPreviewBytes: getPrev
 // The keyframe read's services: drive's own probe scheduler and frame generator (each built once, from the
 // Videos classes, over the shared record stores) and the frame hint store. Only the classes are exported, so
 // any use of the Videos singletons would fail here. The frame worker's `?worker` is unresolvable under node.
-const { probeRequestMock, probeResetMock, built, frameGenerateMock, frameResetMock, frameHintGetMock } = vi.hoisted(() => ({
-	probeRequestMock:
-		vi.fn<
-			(
-				target: { uuid: string; file: unknown },
-				tier: ProbeTier,
-				options: { signal?: AbortSignal; rank?: () => number }
-			) => Promise<ProbeRecord | null>
-		>(),
-	probeResetMock: vi.fn(),
-	// Plain arrays, which vi.clearAllMocks leaves alone: each instance is built once per module.
-	built: { probes: [] as ProbeServiceDeps[], frames: [] as FrameGeneratorDeps[] },
-	frameGenerateMock: vi.fn<(request: FrameRequest) => Promise<GeneratedFrame | null>>(),
-	frameResetMock: vi.fn(),
-	frameHintGetMock: vi.fn<(uuid: string) => Promise<FrameHint | null>>()
-}))
+const { probeRequestMock, probeResetMock, built, frameGenerateMock, frameResetMock, frameReconnectMock, frameHintGetMock } = vi.hoisted(
+	() => ({
+		probeRequestMock:
+			vi.fn<
+				(
+					target: { uuid: string; file: unknown },
+					tier: ProbeTier,
+					options: { signal?: AbortSignal; rank?: () => number }
+				) => Promise<ProbeRecord | null>
+			>(),
+		probeResetMock: vi.fn(),
+		// Plain arrays, which vi.clearAllMocks leaves alone: each instance is built once per module.
+		built: { probes: [] as ProbeServiceDeps[], frames: [] as FrameGeneratorDeps[] },
+		frameGenerateMock: vi.fn<(request: FrameRequest) => Promise<GeneratedFrame | null>>(),
+		frameResetMock: vi.fn(),
+		frameReconnectMock: vi.fn(),
+		frameHintGetMock: vi.fn<(uuid: string) => Promise<FrameHint | null>>()
+	})
+)
 
 vi.mock("@/features/videos/lib/probeService", () => ({
 	ProbeService: class {
@@ -147,6 +150,8 @@ vi.mock("@/features/videos/lib/frames", () => ({
 	FrameGenerator: class {
 		public readonly generate = frameGenerateMock
 		public readonly reset = frameResetMock
+		public readonly onReconnect = frameReconnectMock
+		public readonly settledMiss = async (uuid: string) => (await frameHintGetMock(uuid))?.key === null
 
 		public constructor(deps: FrameGeneratorDeps) {
 			built.frames.push(deps)
@@ -206,6 +211,10 @@ const { openOriginRangeSourceMock, rangeReadMock, rangeCloseMock } = vi.hoisted(
 }))
 
 vi.mock("@/features/preview/lib/origin/rangeSource", () => ({ openOriginRangeSource: openOriginRangeSourceMock }))
+
+const { isStoredFileMock } = vi.hoisted(() => ({ isStoredFileMock: vi.fn<(uuid: string) => boolean>(() => false) }))
+
+vi.mock("@/features/offline/lib/offlineStore", () => ({ isStoredFile: isStoredFileMock }))
 
 const { recoverIfNewerBuildMock } = vi.hoisted(() => ({ recoverIfNewerBuildMock: vi.fn() }))
 
@@ -1461,6 +1470,33 @@ describe("generateVideoThumb — drive's own keyframe services", () => {
 		} finally {
 			releasePlayback()
 		}
+	})
+
+	it("tells the frame generator when the connection is gone, and when it is back", async () => {
+		await generateVideoThumb(mkvItem(), live())
+
+		const deps = built.frames[0]
+
+		expect(deps?.isOnline()).toBe(true)
+
+		try {
+			onlineManager.setOnline(false)
+			expect(deps?.isOnline()).toBe(false)
+			expect(frameReconnectMock).not.toHaveBeenCalled()
+		} finally {
+			onlineManager.setOnline(true)
+		}
+
+		expect(frameReconnectMock).toHaveBeenCalledOnce()
+	})
+
+	it("tells the frame generator which files have a stored copy", async () => {
+		await generateVideoThumb(mkvItem(), live())
+
+		isStoredFileMock.mockImplementation(uuid => uuid === "kept")
+
+		expect(built.frames[0]?.isStored("kept")).toBe(true)
+		expect(built.frames[0]?.isStored("other")).toBe(false)
 	})
 
 	it("resets drive's probes and frames on logout, never the Videos singletons", async () => {

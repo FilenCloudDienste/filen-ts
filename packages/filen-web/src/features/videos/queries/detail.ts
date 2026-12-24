@@ -53,6 +53,8 @@ export function useDetailProbeQuery(part: VideoPartView | null): UseQueryResult<
 		},
 		select: detail => detail.probe,
 		enabled: part !== null && !part.unsupported,
+		// Local first, and the probe service asks nothing offline.
+		networkMode: "always",
 		staleTime: query => (query.state.data?.current === false ? 0 : Infinity),
 		persister: noDiskPersister
 	})
@@ -125,6 +127,8 @@ export function useNfoQuery(ref: VideoFileRef | null, enabled = true): UseQueryR
 		queryKey: ["videos", "nfo", ref?.uuid ?? ""] as const,
 		queryFn: () => (ref === null ? null : readNfo(ref)),
 		enabled: enabled && ref !== null,
+		// Local first; readNfo rejects what it can't read offline, so a reconnect asks again.
+		networkMode: "always",
 		staleTime: Infinity,
 		retry: false,
 		persister: noDiskPersister

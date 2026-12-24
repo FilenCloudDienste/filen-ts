@@ -60,9 +60,11 @@ import type { MediaFailureKind } from "@/lib/media/mediaFailure"
 import { previewCacheScope } from "@/features/preview/lib/accessMode"
 import type { PreviewAccess } from "@/features/preview/lib/previewStream"
 import { PROBE_RANK } from "@/features/videos/lib/probeService.logic"
-import { frameEligible, isSettledMiss } from "@/features/videos/lib/frames.logic"
+import { frameEligible } from "@/features/videos/lib/frames.logic"
+import { isStoredFile } from "@/features/offline/lib/offlineStore"
 import { ProbeService } from "@/features/videos/lib/probeService"
 import { FrameGenerator } from "@/features/videos/lib/frames"
+import { decodesFrames } from "@/features/videos/lib/frameDecoder"
 import { frameHints, probeRecords } from "@/features/videos/lib/records"
 import type { RecordStore } from "@/features/videos/lib/recordStore.logic"
 import type { ProbeRecord } from "@/features/videos/lib/probeService.logic"
@@ -626,7 +628,6 @@ interface KeyframeServices {
 	probes: ProbeService
 	frames: FrameGenerator
 	worker: IdleResource<KeyframeWorker>
-	hints: RecordStore<FrameHint>
 }
 
 // One set per client: every reader set of an access reads through that client's same calls.
@@ -726,16 +727,21 @@ function createKeyframeServices(readers: ThumbByteReaders): KeyframeServices {
 		},
 		sleep: () => Promise.resolve(),
 		now: () => Date.now(),
-		supported: () => typeof VideoDecoder !== "undefined"
+		supported: () => typeof VideoDecoder !== "undefined",
+		decodes: decodesFrames,
+		isOnline: () => onlineManager.isOnline(),
+		// The public-link client never reads the stored copies.
+		isStored: uuid => readers.access === "authed" && isStoredFile(uuid)
 	})
 
 	onlineManager.subscribe(online => {
 		if (online) {
 			probes.onReconnect()
+			frames.onReconnect()
 		}
 	})
 
-	return { probes, frames, worker, hints: records.hints }
+	return { probes, frames, worker }
 }
 
 // Logout: drive's probes and frames abort (a public link's too), their session spending and verdicts go, and the
@@ -762,7 +768,7 @@ async function keyframeThumb(readers: ThumbByteReaders, item: BaseFileItem, sign
 
 	// A function, so each check reads the signal anew across the awaits.
 	const stopped = (): boolean => signal.aborted
-	const { probes, frames, hints } = keyframeServicesNow(readers)
+	const { probes, frames } = keyframeServicesNow(readers)
 	const uuid = item.data.uuid
 	const file = narrowToAnyFile(item)
 	const record = await probes.request({ uuid, file }, "card", { signal, rank: keyframeRank })
@@ -799,7 +805,7 @@ async function keyframeThumb(readers: ThumbByteReaders, item: BaseFileItem, sign
 		return { type: "failed" }
 	}
 
-	return isSettledMiss(await hints.get(uuid)) ? { type: "unavailable", reason: "unsupported" } : { type: "failed" }
+	return (await frames.settledMiss(uuid)) ? { type: "unavailable", reason: "unsupported" } : { type: "failed" }
 }
 
 // MEDIA_ERR_SRC_NOT_SUPPORTED on the worker's stream is also what a fetch that failed before the metadata

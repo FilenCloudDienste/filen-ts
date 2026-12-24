@@ -1,4 +1,5 @@
 import * as Comlink from "comlink"
+import { onlineManager } from "@tanstack/react-query"
 import type { AnyFile } from "@filen/sdk-rs"
 import FrameWorker from "@/features/videos/workers/frame.worker.ts?worker"
 import type { FrameCaptureParams, FrameCaptureResult, FrameWorkerApi } from "@/features/videos/workers/frame.worker"
@@ -12,21 +13,23 @@ import { rangeReads, type RangeReadBudget } from "@/lib/media/rangeReads"
 import { onAbort } from "@/lib/abort"
 import { SharedWork } from "@/lib/sharedWork"
 import { SAMPLE_HEIGHT, SAMPLE_WIDTH, fitInBox, isDark, sampleOf, type Rgb, type Size } from "@/lib/media/framePick.logic"
-import type { VideoProbe } from "@filen/shared/videos"
+import type { DecoderSetup, VideoProbe } from "@filen/shared/videos"
 import type { RecordStore } from "@/features/videos/lib/recordStore.logic"
 import type { ArtSlotCode } from "@/features/videos/lib/artStore.logic"
+import { isStoredFile } from "@/features/offline/lib/offlineStore"
 import { artBox } from "@/features/videos/lib/artwork.logic"
 import { frameHints } from "@/features/videos/lib/records"
+import { decodesFrames } from "@/features/videos/lib/frameDecoder"
 import {
 	FRAME_DWELL_MS,
 	FRAME_FAILURE_LIMIT,
 	FRAME_RECIPE_VERSION,
 	FrameSessionBudget,
-	base64ToBytes,
-	bytesToBase64,
+	decoderSetup,
 	frameEligible,
 	isSettledMiss,
 	missIsSettled,
+	storedDecoder,
 	usableKey,
 	type FrameHint
 } from "@/features/videos/lib/frames.logic"
@@ -73,6 +76,11 @@ export interface FrameGeneratorDeps {
 	// Whether this browser decodes video frames (WebCodecs' VideoDecoder): without it nothing is attempted and no
 	// verdict is kept, so a browser that gains it later starts making frames.
 	supported: () => boolean
+	// Whether this browser decodes that configuration now, asked without a read.
+	decodes: (decoder: DecoderSetup) => Promise<boolean>
+	isOnline: () => boolean
+	// Whether the file's bytes are on this device (the desktop app's offline copy), so it reads without a network.
+	isStored: (uuid: string) => boolean
 }
 
 // Whether this browser has WebCodecs' VideoDecoder, which the frame worker decodes keyframes with.
@@ -96,11 +104,20 @@ export class FrameGenerator {
 	// Whether the file's hint says no frame can be made (a local read, no capture): a settled miss the artwork loader
 	// passes over without waiting for a generation.
 	public async settledMiss(uuid: string): Promise<boolean> {
-		return isSettledMiss(await this.deps.hints.get(uuid))
+		return this.settled(await this.deps.hints.get(uuid))
+	}
+
+	// A codec the browser refused once may have gained a decoder since; a record that does not name it is tried again.
+	private async settled(hint: FrameHint | null): Promise<boolean> {
+		if (!isSettledMiss(hint)) {
+			return false
+		}
+
+		return hint?.miss !== "unsupported" || (hint.decoder !== undefined && !(await this.deps.decodes(decoderSetup(hint.decoder))))
 	}
 
 	// One frame of the file at `box`, or null: no frame decoding in this browser, not eligible, a known miss, past the file's failure limit,
-	// the session's budget spent, dropped once every requester gave up, or a failed download. Requests for
+	// offline without a stored copy, the session's budget spent, dropped once every requester gave up, or a failed download. Requests for
 	// the same file and size share one capture.
 	public generate(request: FrameRequest): Promise<GeneratedFrame | null> {
 		const { target, box } = request
@@ -116,15 +133,15 @@ export class FrameGenerator {
 		const { target, probe } = request
 		const epoch = this.epoch
 		// A function, so each check reads the signal and the epoch anew across the awaits.
-		const dropped = (): boolean => signal.aborted || epoch !== this.epoch
+		const dropped = (): boolean => signal.aborted || epoch !== this.epoch || !this.readable(target.uuid)
 
-		if (!this.deps.supported() || !frameEligible(probe) || (this.failures.get(target.uuid) ?? 0) >= FRAME_FAILURE_LIMIT) {
+		if (dropped() || !this.deps.supported() || !frameEligible(probe) || (this.failures.get(target.uuid) ?? 0) >= FRAME_FAILURE_LIMIT) {
 			return null
 		}
 
 		const hint = await this.deps.hints.get(target.uuid)
 
-		if (dropped() || isSettledMiss(hint) || this.budget.readsAvailable() === 0) {
+		if (dropped() || this.budget.readsAvailable() === 0 || (await this.settled(hint))) {
 			return null
 		}
 
@@ -159,6 +176,11 @@ export class FrameGenerator {
 		}
 	}
 
+	// Offline, the SDK holds a range read until the network returns: the capture would only run into its timeout.
+	private readable(uuid: string): boolean {
+		return this.deps.isOnline() || this.deps.isStored(uuid)
+	}
+
 	private strike(uuid: string): void {
 		this.failures.set(uuid, (this.failures.get(uuid) ?? 0) + 1)
 	}
@@ -190,12 +212,7 @@ export class FrameGenerator {
 								offset: known.offset,
 								size: known.size,
 								timeSec: known.timeSec,
-								decoder: {
-									codec: known.codec,
-									codedWidth: known.codedWidth,
-									codedHeight: known.codedHeight,
-									description: known.description === null ? null : base64ToBytes(known.description)
-								}
+								decoder: decoderSetup(known)
 							},
 				par: probe.video?.par ?? 1,
 				rotation: probe.video?.rotation ?? 0,
@@ -211,7 +228,13 @@ export class FrameGenerator {
 			if (result.type === "miss") {
 				// A good hint stays when its keyframe failed to decode this time.
 				if (missIsSettled(result.reason, maxReads)) {
-					this.deps.hints.put(target.uuid, { recipe: FRAME_RECIPE_VERSION, key: null, miss: result.reason, at: this.deps.now() })
+					this.deps.hints.put(target.uuid, {
+						recipe: FRAME_RECIPE_VERSION,
+						key: null,
+						miss: result.reason,
+						...(result.decoder === undefined ? {} : { decoder: storedDecoder(result.decoder) }),
+						at: this.deps.now()
+					})
 				} else {
 					this.strike(target.uuid)
 				}
@@ -227,10 +250,7 @@ export class FrameGenerator {
 					offset: key.offset,
 					size: key.size,
 					timeSec: key.timeSec,
-					codec: key.decoder.codec,
-					codedWidth: key.decoder.codedWidth,
-					codedHeight: key.decoder.codedHeight,
-					description: key.decoder.description === null ? null : bytesToBase64(key.decoder.description)
+					...storedDecoder(key.decoder)
 				},
 				miss: null,
 				at: this.deps.now()
@@ -238,9 +258,13 @@ export class FrameGenerator {
 
 			return { bytes: result.bytes, width: result.width, height: result.height, dominant: result.dominant }
 		} catch (error) {
-			// The served port is released either way; what was read is unknown, so the whole allowance counts.
+			// The served port is released either way; what was read is unknown, so the whole allowance counts,
+			// except offline, where nothing was downloaded.
 			this.deps.cancel(token)
-			this.budget.spend(maxReads)
+
+			if (this.deps.isOnline()) {
+				this.budget.spend(maxReads)
+			}
 
 			if (!signal.aborted && epoch === this.epoch) {
 				log.warn("videos", "frame capture failed", target.uuid, error)
@@ -251,6 +275,11 @@ export class FrameGenerator {
 		} finally {
 			unsubscribe()
 		}
+	}
+
+	// Coming back online gives every file that failed its attempts back; what the session spent stays spent.
+	public onReconnect(): void {
+		this.failures.clear()
 	}
 
 	// Logout: forget the session's spending, failures and any hint held in memory.
@@ -347,7 +376,17 @@ export const frameGenerator = new FrameGenerator({
 	reads: rangeReads,
 	sleep,
 	now: () => Date.now(),
-	supported: webCodecsVideo
+	supported: webCodecsVideo,
+	decodes: decodesFrames,
+	isOnline: () => onlineManager.isOnline(),
+	isStored: isStoredFile
+})
+
+// Module scope and without React, like the probe service's: it lives as long as the tab.
+onlineManager.subscribe(online => {
+	if (online) {
+		frameGenerator.onReconnect()
+	}
 })
 
 // Zero-read capture: the frame a paused or stopped player shows, drawn at the slot's size for Continue

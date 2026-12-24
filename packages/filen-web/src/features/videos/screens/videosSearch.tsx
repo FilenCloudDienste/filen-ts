@@ -1,4 +1,4 @@
-import { useDeferredValue, useEffect, useId, useMemo, useState, type KeyboardEvent } from "react"
+import { useDeferredValue, useEffect, useId, useLayoutEffect, useMemo, useState, type KeyboardEvent } from "react"
 import { useTranslation } from "react-i18next"
 import { SearchIcon, SearchXIcon } from "lucide-react"
 import { useElementSize } from "@/lib/useElementSize"
@@ -34,21 +34,30 @@ const GROUP_LABEL_KEYS = {
 interface ResultGroupProps {
 	group: { kind: SearchGroupKind; total: number }
 	cards: readonly VideoCardModel[]
+	// The query these cards answer.
+	query: string
 	width: number
 	observer: CardObserver | null
 	onAction: (action: VideoCardAction, card: VideoCardModel) => void
 }
 
 // One group of results: a labelled grid with its own roving tab stop.
-function ResultGroup({ group, cards, width, observer, onAction }: ResultGroupProps) {
+function ResultGroup({ group, cards, query, width, observer, onAction }: ResultGroupProps) {
 	const { t } = useTranslation("videos")
 	const headingId = useId()
 	const combos = useBindings()
 	const [active, setActive] = useState(0)
+	const [activeQuery, setActiveQuery] = useState(query)
 	const cardFocus = useCardFocus<number>()
 	const landscape = group.kind === "episodes" || group.kind === "other"
 	const columns = columnsForWidth(width, landscape ? LANDSCAPE_MIN : POSTER_MIN, GAP)
 	const activeIndex = Math.min(active, Math.max(0, cards.length - 1))
+
+	// Another query's results start from their first card; the same query looked up again keeps its place.
+	if (activeQuery !== query) {
+		setActiveQuery(query)
+		setActive(0)
+	}
 
 	function handleKeyDown(event: KeyboardEvent<HTMLDivElement>): void {
 		const target = event.target
@@ -183,10 +192,18 @@ export function VideosSearchScreen() {
 	const results = useDeferredValue(searchQuery.data)
 	// A result kept from an earlier query still shows its cards while the next one is pending, but its count and its
 	// "no results" are not this query's.
-	const current = results?.query === trimmed
+	const shownQuery = results?.query
+	const current = shownQuery === trimmed
 	const groups = trimmed.length === 0 ? [] : (results?.groups ?? [])
 	const total = groups.reduce((sum, group) => sum + group.total, 0)
 	const failed = trimmed.length > 0 && searchQuery.status === "error"
+
+	// Another query's results are read from their top: the scroller stays mounted across them, its offset with it.
+	useLayoutEffect(() => {
+		if (shownQuery !== undefined) {
+			scrollElement?.scrollTo({ top: 0 })
+		}
+	}, [scrollElement, shownQuery])
 
 	return (
 		<div className="flex min-h-0 flex-1 flex-col overflow-hidden">
@@ -241,6 +258,7 @@ export function VideosSearchScreen() {
 							key={group.kind}
 							group={group}
 							cards={group.cards}
+							query={results.query}
 							width={width}
 							observer={observer}
 							onAction={onAction}

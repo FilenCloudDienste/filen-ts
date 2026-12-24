@@ -112,8 +112,12 @@ export class PlayerController {
 	private lastReported: { item: WatchItem; pos: number; dur: number } | null = null
 	// Where the element last really was (part, seconds), for a retry; null before the first position.
 	private lastPosition: { key: string; part: number; time: number } | null = null
+	// How the open item was asked to start, for a retry before its first position.
+	private startRequest: StartRequest = "resume"
 	// The item was already reported as finished (Up Next advanced past its credits).
 	private finished = false
+	// The element played this item to its end and has not started again since.
+	private atEnd = false
 	// Embedded text cues of the open file, by track number, as the remux has read them.
 	private readonly embedded = new EmbeddedCues()
 	// Text tracks the open part's probe offers: cues of any other track are not kept.
@@ -167,6 +171,12 @@ export class PlayerController {
 		})
 		listen("play", () => {
 			this.playIntent = true
+
+			// Played again without a replay() (a key, the media session): it goes on from where the element is.
+			if (this.atEnd) {
+				this.restartSession()
+			}
+
 			this.report(true)
 			this.captureDone = false
 
@@ -197,6 +207,14 @@ export class PlayerController {
 		const generation = ++this.generation
 
 		this.stopCurrent()
+
+		if (partOverride === undefined) {
+			this.startRequest = request.start
+
+			if (request.start === "start") {
+				this.lastPosition = null
+			}
+		}
 
 		const { target } = request
 		const keepTarget = this.snapshot.target?.key === target.key
@@ -275,7 +293,7 @@ export class PlayerController {
 	}
 
 	// Plays the same item again from where it last really was (after a failure, a long stall, a failed probe), else
-	// from its resume point. The element itself is no witness: a failed or restarting element reads 0.
+	// as it was asked to start. The element itself is no witness: a failed or restarting element reads 0.
 	public async retry(): Promise<void> {
 		await this.reopen(true)
 	}
@@ -290,7 +308,7 @@ export class PlayerController {
 		const last = this.lastPosition?.key === target.key ? this.lastPosition : null
 
 		await (last === null
-			? this.open({ target, start: "resume", autoplay })
+			? this.open({ target, start: this.startRequest, autoplay })
 			: this.open({ target, start: "resume", autoplay }, { part: last.part, position: last.time }))
 	}
 
@@ -423,12 +441,21 @@ export class PlayerController {
 			return
 		}
 
-		this.finished = false
-		this.lastReported = null
 		this.playIntent = true
-		this.update({ resumedAt: null, epoch: this.snapshot.epoch + 1 })
+		this.restartSession()
 		video.currentTime = playback.firstTime()
 		this.playWhenReady(this.generation)
+	}
+
+	// The ended item plays again: what it reports from now on is another viewing, and a retry before its first position
+	// goes back to the start, not to the end it left.
+	private restartSession(): void {
+		this.atEnd = false
+		this.finished = false
+		this.lastReported = null
+		this.lastPosition = null
+		this.startRequest = "start"
+		this.update({ resumedAt: null, epoch: this.snapshot.epoch + 1 })
 	}
 
 	public async selectAudio(index: number): Promise<void> {
@@ -806,6 +833,7 @@ export class PlayerController {
 		}
 
 		this.lastReported = null
+		this.atEnd = true
 		this.onEnded?.()
 	}
 
@@ -852,6 +880,7 @@ export class PlayerController {
 
 		this.lastReported = null
 		this.finished = false
+		this.atEnd = false
 		this.unsubscribePlayback?.()
 		this.unsubscribePlayback = null
 		this.playback?.dispose()

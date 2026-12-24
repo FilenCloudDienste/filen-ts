@@ -3,7 +3,7 @@ import type { AnyFile, File as SdkFile } from "@filen/sdk-rs"
 import { narrowItem, type BaseFileItem } from "@/features/drive/lib/item"
 import type { FrameCaptureParams, FrameCaptureResult } from "@/features/videos/workers/frame.worker"
 import type { VideoProbe } from "@filen/shared/videos"
-import { FRAME_SESSION_MAX_FRAMES } from "@/features/videos/lib/frames.logic"
+import { FRAME_RECIPE_VERSION, FRAME_SESSION_MAX_FRAMES } from "@/features/videos/lib/frames.logic"
 import { testUuid } from "@/tests/support/uuid"
 
 // Drive's keyframe read over the REAL Videos probe scheduler and frame generator classes, against the real
@@ -78,6 +78,7 @@ vi.mock("pdfjs-dist", () => ({
 import { generateVideoThumb, resetDriveKeyframes } from "@/features/drive/lib/thumbGenerators"
 import { probeService } from "@/features/videos/lib/probeService"
 import { frameGenerator } from "@/features/videos/lib/frames"
+import { frameHints } from "@/features/videos/lib/records"
 
 let uuidCounter = 0
 
@@ -202,6 +203,35 @@ describe("drive keyframe thumbnails — budgets of their own", () => {
 		expect(captureMock).not.toHaveBeenCalled()
 		expect(openRangePortMock).not.toHaveBeenCalled()
 		expect(await frameGenerator.settledMiss(item.data.uuid)).toBe(false)
+	})
+
+	it("settles a refused codec only while the browser still refuses it, as Videos does", async () => {
+		const decoder = { codedWidth: 1280, codedHeight: 720, description: null }
+
+		vi.stubGlobal("VideoDecoder", {
+			isConfigSupported: ({ codec }: VideoDecoderConfig) => Promise.resolve({ supported: codec === "gained" })
+		})
+		resetDriveKeyframes()
+
+		const refused = mkvItem()
+
+		captureMock.mockResolvedValueOnce({ type: "miss", reason: "unsupported", reads: 1, decoder: { ...decoder, codec: "refused" } })
+		await expect(generateVideoThumb(refused, live())).resolves.toEqual({ type: "unavailable", reason: "unsupported" })
+		await expect(generateVideoThumb(refused, live())).resolves.toEqual({ type: "unavailable", reason: "unsupported" })
+		expect(captureMock).toHaveBeenCalledTimes(1)
+		expect(await frameGenerator.settledMiss(refused.data.uuid)).toBe(true)
+
+		const gained = mkvItem()
+
+		frameHints.put(gained.data.uuid, {
+			recipe: FRAME_RECIPE_VERSION,
+			key: null,
+			miss: "unsupported",
+			decoder: { ...decoder, codec: "gained" },
+			at: 1
+		})
+		expect(await frameGenerator.settledMiss(gained.data.uuid)).toBe(false)
+		await expect(generateVideoThumb(gained, live())).resolves.toEqual({ type: "bytes", bytes: FRAME.bytes })
 	})
 
 	it("starts drive's session over on logout, while a drive probe record stays shared with Videos", async () => {

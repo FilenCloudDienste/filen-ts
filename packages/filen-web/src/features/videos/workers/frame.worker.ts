@@ -26,6 +26,7 @@ import {
 	type Size
 } from "@/lib/media/framePick.logic"
 import { encodeCanvasThumb } from "@/features/drive/lib/thumbGenerators.logic"
+import { decoderConfig } from "@/features/videos/lib/frameDecoder"
 
 // Makes one still of a video from a single keyframe: the probe's walkers find the keyframe (reading only
 // index bytes), one packet is decoded with a flush, and the picture is drawn at the art size. Its own small
@@ -57,7 +58,8 @@ export type FrameCaptureResult =
 			key: KeyframeRef & { decoder: DecoderSetup }
 			reads: number
 	  }
-	| { type: "miss"; reason: FrameMissReason; reads: number }
+	// `decoder`: the configuration an "unsupported" miss was refused.
+	| { type: "miss"; reason: FrameMissReason; reads: number; decoder?: DecoderSetup }
 
 class DecodeFailedError extends Error {
 	public constructor(cause: unknown) {
@@ -66,13 +68,13 @@ class DecodeFailedError extends Error {
 	}
 }
 
-function chunkConfig(setup: DecoderSetup): VideoDecoderConfig {
-	return {
-		codec: setup.codec,
-		codedWidth: setup.codedWidth,
-		codedHeight: setup.codedHeight,
-		optimizeForLatency: true,
-		...(setup.description === null ? {} : { description: setup.description })
+class UnsupportedCodecError extends Error {
+	public readonly decoder: DecoderSetup
+
+	public constructor(decoder: DecoderSetup) {
+		super(`no decoder for ${decoder.codec}`)
+		this.name = "UnsupportedCodecError"
+		this.decoder = decoder
 	}
 }
 
@@ -163,10 +165,10 @@ async function pick(source: BlockSource): Promise<Candidate | FrameMissReason> {
 		return "noIndex"
 	}
 
-	const support = await VideoDecoder.isConfigSupported(chunkConfig(index.decoder)).catch(() => null)
+	const support = await VideoDecoder.isConfigSupported(decoderConfig(index.decoder)).catch(() => null)
 
 	if (support?.supported !== true) {
-		return "unsupported"
+		throw new UnsupportedCodecError(index.decoder)
 	}
 
 	const tried = new Set<number>()
@@ -235,7 +237,7 @@ class KeyframeDecoder {
 		})
 
 		try {
-			this.decoder.configure(chunkConfig(setup))
+			this.decoder.configure(decoderConfig(setup))
 		} catch (error) {
 			// Surfaces from the first decode, as a DecodeFailedError.
 			this.failure = error
@@ -301,6 +303,10 @@ const api = {
 				rendered.bytes.buffer
 			])
 		} catch (error) {
+			if (error instanceof UnsupportedCodecError) {
+				return { type: "miss", reason: "unsupported", reads, decoder: error.decoder }
+			}
+
 			if (error instanceof ReadBudgetError) {
 				return { type: "miss", reason: "budget", reads }
 			}

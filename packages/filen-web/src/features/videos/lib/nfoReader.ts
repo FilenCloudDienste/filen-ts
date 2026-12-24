@@ -1,11 +1,15 @@
 import { type } from "arktype"
+import { onlineManager } from "@tanstack/react-query"
 import { MAX_NFO_CHARS, parseNfo } from "@filen/shared/videos"
 import { sdkApi } from "@/lib/sdk/client"
 import { runOp } from "@/lib/actions/outcome"
+import { ErrorWithDTO } from "@/lib/sdk/errors"
+import { OFFLINE_QUERY_ERROR } from "@/queries/queryNow"
 import { log } from "@/lib/log"
 import { kvDelete, kvEntriesJson, kvGetJson, kvKeys, kvSetJson } from "@/lib/storage/adapter"
 import { RecordStore } from "@/features/videos/lib/recordStore.logic"
 import { NFO_KV_PREFIX } from "@/features/videos/lib/cacheKeys.logic"
+import { isStoredFile } from "@/features/offline/lib/offlineStore"
 import { videoLibrary } from "@/features/videos/lib/index"
 import type { VideoFileRef } from "@/workers/videoIndex/view.logic"
 
@@ -88,11 +92,17 @@ async function download(ref: VideoFileRef): Promise<NfoSummary | null> {
 
 // The NFO's summary: from kv when read before, else one download (shared by every caller meanwhile). null for a file
 // that isn't an NFO the parser knows, or one that is gone; a failed read is tried again next time.
+// Offline, one never read before and without a stored copy rejects at once: nothing is downloaded, and a null would
+// stand for good.
 export async function readNfo(ref: VideoFileRef): Promise<NfoSummary | null> {
 	const known = await nfoRecords.get(ref.uuid)
 
 	if (known !== null) {
 		return known.nfo
+	}
+
+	if (!onlineManager.isOnline() && !isStoredFile(ref.uuid)) {
+		throw new ErrorWithDTO(OFFLINE_QUERY_ERROR)
 	}
 
 	let read = reads.get(ref.uuid)

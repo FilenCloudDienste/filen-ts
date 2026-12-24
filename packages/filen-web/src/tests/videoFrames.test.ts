@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest"
 import type { AnyFile } from "@filen/sdk-rs"
-import { type VideoProbe, BLOCK_BYTES } from "@filen/shared/videos"
+import { type DecoderSetup, type VideoProbe, BLOCK_BYTES } from "@filen/shared/videos"
 
 vi.mock("@/lib/sdk/client", () => ({ sdkApi: {} }))
 vi.mock("@/lib/storage/adapter", () => ({
@@ -13,6 +13,7 @@ vi.mock("@/lib/storage/adapter", () => ({
 vi.mock("@/features/videos/workers/frame.worker.ts?worker", () => ({ default: vi.fn() }))
 
 import { FrameGenerator, type FrameGeneratorDeps } from "@/features/videos/lib/frames"
+import { decodesFrames } from "@/features/videos/lib/frameDecoder"
 import {
 	FRAME_DWELL_MS,
 	FRAME_FAILURE_LIMIT,
@@ -126,8 +127,9 @@ const KEY = {
 	decoder: { codec: "avc1.64001f", codedWidth: 1280, codedHeight: 720, description: Uint8Array.from([1, 100, 0, 31]) }
 }
 
-function generator(results: FrameCaptureResult[], supported: () => boolean = () => true) {
-	const { kv, rows } = memoryKv()
+const HEVC: DecoderSetup = { codec: "hvc1.1.6.L93.B0", codedWidth: 1920, codedHeight: 1080, description: Uint8Array.from([1, 2, 3]) }
+
+function generator(results: FrameCaptureResult[], supported: () => boolean = () => true, { kv, rows } = memoryKv()) {
 	const hints = new RecordStore<FrameHint>({
 		prefix: "videos.v1.frame.",
 		schema: frameHintSchema,
@@ -155,7 +157,10 @@ function generator(results: FrameCaptureResult[], supported: () => boolean = () 
 			signal?.aborted === true ? Promise.reject(new DOMException("aborted", "AbortError")) : Promise.resolve()
 		),
 		now: () => 7,
-		supported
+		supported,
+		decodes: vi.fn(() => Promise.resolve(false)),
+		isOnline: vi.fn(() => true),
+		isStored: vi.fn(() => false)
 	}
 
 	return { frames: new FrameGenerator(deps), deps, captures, rows, hints }
@@ -167,6 +172,31 @@ const BOX = { width: 480, height: 270 }
 function frame(reads: number): FrameCaptureResult {
 	return { type: "frame", bytes: new Uint8Array([1]), width: 152, height: 270, dominant: [1, 2, 3], key: KEY, reads }
 }
+
+describe("decodesFrames", () => {
+	it("asks the browser once per configuration, and takes a refusal to answer as a no", async () => {
+		const isConfigSupported = vi.fn((config: VideoDecoderConfig) =>
+			config.codec === "bad"
+				? Promise.reject(new TypeError("bad config"))
+				: Promise.resolve({ supported: config.codec === HEVC.codec })
+		)
+
+		vi.stubGlobal("VideoDecoder", { isConfigSupported })
+
+		expect(await decodesFrames(HEVC)).toBe(true)
+		expect(await decodesFrames({ ...HEVC })).toBe(true)
+		expect(isConfigSupported).toHaveBeenCalledTimes(1)
+		expect(isConfigSupported).toHaveBeenCalledWith({
+			codec: HEVC.codec,
+			codedWidth: 1920,
+			codedHeight: 1080,
+			optimizeForLatency: true,
+			description: HEVC.description
+		})
+		expect(await decodesFrames({ ...HEVC, codec: "av01.0.08M.08", description: null })).toBe(false)
+		expect(await decodesFrames({ ...HEVC, codec: "bad" })).toBe(false)
+	})
+})
 
 describe("FrameGenerator", () => {
 	it("dwells, waits out playback, then captures once and leaves a hint for a one-read regeneration", async () => {
@@ -244,13 +274,65 @@ describe("FrameGenerator", () => {
 	})
 
 	it("remembers a miss and never asks again for that file", async () => {
-		const { frames, deps, rows } = generator([{ type: "miss", reason: "unsupported", reads: 2 }])
+		const { frames, deps, rows } = generator([{ type: "miss", reason: "unsupported", reads: 2, decoder: HEVC }])
 
 		expect(await frames.generate({ target: TARGET, probe: probe(), box: BOX })).toBeNull()
 		expect(await frames.generate({ target: TARGET, probe: probe(), box: BOX })).toBeNull()
 		expect(deps.capture).toHaveBeenCalledTimes(1)
 		await Promise.resolve()
 		expect(rows.get("videos.v1.frame.video")).toMatchObject({ key: null, miss: "unsupported" })
+	})
+
+	it("asks the browser about a refused codec in a later session, and makes the frame once it decodes it", async () => {
+		const store = memoryKv()
+		const first = generator([{ type: "miss", reason: "unsupported", reads: 2, decoder: HEVC }], undefined, store)
+
+		await first.frames.generate({ target: TARGET, probe: probe(), box: BOX })
+		await Promise.resolve()
+
+		const later = generator([frame(3)], undefined, store)
+
+		expect(await later.frames.settledMiss("video")).toBe(true)
+		expect(await later.frames.generate({ target: TARGET, probe: probe(), box: BOX })).toBeNull()
+		expect(later.deps.decodes).toHaveBeenCalledWith(HEVC)
+		expect(later.deps.openPort).not.toHaveBeenCalled()
+
+		const updated = generator([frame(3)], undefined, store)
+
+		vi.mocked(updated.deps.decodes).mockResolvedValue(true)
+
+		expect(await updated.frames.settledMiss("video")).toBe(false)
+		expect(await updated.frames.generate({ target: TARGET, probe: probe(), box: BOX })).not.toBeNull()
+		await Promise.resolve()
+		expect(store.rows.get("videos.v1.frame.video")).toMatchObject({ miss: null, key: { offset: KEY.offset } })
+	})
+
+	it("tries a refused codec's record from before it named the codec once more", async () => {
+		const store = memoryKv()
+
+		store.rows.set("videos.v1.frame.video", { recipe: FRAME_RECIPE_VERSION, key: null, miss: "unsupported", at: 1 })
+
+		const { frames, deps } = generator([{ type: "miss", reason: "unsupported", reads: 2, decoder: HEVC }], undefined, store)
+
+		expect(await frames.settledMiss("video")).toBe(false)
+		expect(await frames.generate({ target: TARGET, probe: probe(), box: BOX })).toBeNull()
+		expect(await frames.settledMiss("video")).toBe(true)
+		expect(await frames.generate({ target: TARGET, probe: probe(), box: BOX })).toBeNull()
+		expect(deps.capture).toHaveBeenCalledTimes(1)
+	})
+
+	it.each(["noIndex", "budget"] as const)("keeps a %s verdict whatever the browser decodes", async miss => {
+		const store = memoryKv()
+
+		store.rows.set("videos.v1.frame.video", { recipe: FRAME_RECIPE_VERSION, key: null, miss, at: 1 })
+
+		const { frames, deps } = generator([frame(1)], undefined, store)
+
+		vi.mocked(deps.decodes).mockResolvedValue(true)
+
+		expect(await frames.settledMiss("video")).toBe(true)
+		expect(await frames.generate({ target: TARGET, probe: probe(), box: BOX })).toBeNull()
+		expect(deps.capture).not.toHaveBeenCalled()
 	})
 
 	it("does not remember a budget miss the session's own budget caused", async () => {
@@ -301,6 +383,87 @@ describe("FrameGenerator", () => {
 		}
 
 		expect(deps.capture).toHaveBeenCalledTimes(attempts)
+	})
+
+	it("answers at once offline for a file without a stored copy, and makes its frame once back online", async () => {
+		const { frames, deps } = generator([frame(1)])
+
+		vi.mocked(deps.isOnline).mockReturnValue(false)
+
+		expect(await frames.generate({ target: TARGET, probe: probe(), box: BOX })).toBeNull()
+		expect(deps.sleep).not.toHaveBeenCalled()
+		expect(deps.capture).not.toHaveBeenCalled()
+
+		vi.mocked(deps.isOnline).mockReturnValue(true)
+
+		expect(await frames.generate({ target: TARGET, probe: probe(), box: BOX })).not.toBeNull()
+	})
+
+	it("lets go of a file queued when the connection drops", async () => {
+		const { frames, deps } = generator([frame(1)])
+
+		vi.mocked(deps.sleep).mockImplementation(() => {
+			vi.mocked(deps.isOnline).mockReturnValue(false)
+
+			return Promise.resolve()
+		})
+
+		expect(await frames.generate({ target: TARGET, probe: probe(), box: BOX })).toBeNull()
+		expect(deps.openPort).not.toHaveBeenCalled()
+	})
+
+	it("reads a stored copy offline", async () => {
+		const { frames, deps } = generator([frame(1)])
+
+		vi.mocked(deps.isOnline).mockReturnValue(false)
+		vi.mocked(deps.isStored).mockImplementation(uuid => uuid === TARGET.uuid)
+
+		expect(await frames.generate({ target: TARGET, probe: probe(), box: BOX })).not.toBeNull()
+	})
+
+	it("gives up on a stored copy that keeps failing until the reconnect, and charges the session nothing", async () => {
+		const { frames, deps } = generator([])
+		const files = FRAME_SESSION_MAX_FRAMES + 1
+
+		vi.mocked(deps.capture).mockRejectedValue(new Error("timed out"))
+		vi.mocked(deps.isOnline).mockReturnValue(false)
+		vi.mocked(deps.isStored).mockReturnValue(true)
+
+		for (let file = 0; file < files; file++) {
+			for (let i = 0; i <= FRAME_FAILURE_LIMIT; i++) {
+				await frames.generate({ target: { ...TARGET, uuid: `v${String(file)}` }, probe: probe(), box: BOX })
+			}
+		}
+
+		expect(deps.capture).toHaveBeenCalledTimes(files * FRAME_FAILURE_LIMIT)
+
+		vi.mocked(deps.isOnline).mockReturnValue(true)
+		vi.mocked(deps.capture).mockResolvedValue(frame(1))
+		frames.onReconnect()
+
+		expect(await frames.generate({ target: { ...TARGET, uuid: "v0" }, probe: probe(), box: BOX })).not.toBeNull()
+		expect(deps.capture).toHaveBeenLastCalledWith(expect.objectContaining({ maxReads: FRAME_READS_PER_ITEM }))
+	})
+
+	it("tries a file given up on again after a reconnect, on what the session has left", async () => {
+		const { frames, deps } = generator([])
+
+		vi.mocked(deps.capture).mockRejectedValue(new Error("worker died"))
+
+		for (let i = 0; i <= FRAME_FAILURE_LIMIT; i++) {
+			await frames.generate({ target: TARGET, probe: probe(), box: BOX })
+		}
+
+		expect(deps.capture).toHaveBeenCalledTimes(FRAME_FAILURE_LIMIT)
+		frames.onReconnect()
+
+		const left = FRAME_SESSION_MAX_BYTES / BLOCK_BYTES / FRAME_READS_PER_ITEM - FRAME_FAILURE_LIMIT
+
+		for (let i = 0; i <= left; i++) {
+			await frames.generate({ target: { ...TARGET, uuid: `v${String(i)}` }, probe: probe(), box: BOX })
+		}
+
+		expect(deps.capture).toHaveBeenCalledTimes(FRAME_FAILURE_LIMIT + left)
 	})
 
 	it("keeps a good hint when its keyframe fails to decode this time", async () => {
