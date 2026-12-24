@@ -17,15 +17,20 @@ export const MAX_TEXT_CHARS = 1_048_576
 // An image's base64 text, about 6 MiB decoded.
 export const MAX_IMAGE_BASE64_CHARS = MAX_TEXT_CHARS * 8
 
+// A figure its writer marked as drawn for a dark background (light text, no background of its own); absent otherwise.
+interface FigurePaper {
+	readonly darkPaper?: true
+}
+
 export type NotebookOutput =
 	| { readonly kind: "stream"; readonly text: string; readonly error: boolean; readonly truncated: boolean }
 	| { readonly kind: "error"; readonly name: string; readonly value: string; readonly traceback: string; readonly truncated: boolean }
 	| { readonly kind: "text"; readonly text: string; readonly truncated: boolean }
 	| { readonly kind: "markdown"; readonly text: string; readonly truncated: boolean }
 	| { readonly kind: "html"; readonly html: string }
-	| { readonly kind: "image"; readonly blob: Blob; readonly width: number; readonly height: number }
+	| ({ readonly kind: "image"; readonly blob: Blob; readonly width: number; readonly height: number } & FigurePaper)
 	// SVG text, shown as an image (a data: URL, never a blob URL that could be opened as a document).
-	| { readonly kind: "svg"; readonly svg: string }
+	| ({ readonly kind: "svg"; readonly svg: string } & FigurePaper)
 	// Past a bound: an HTML or SVG output past MAX_TEXT_CHARS, an image past MAX_IMAGE_BASE64_CHARS or the pixel budget.
 	| { readonly kind: "tooLarge" }
 
@@ -75,10 +80,14 @@ const outputShape = type({
 	"name?": "string",
 	"text?": text,
 	"data?": "Record<string, unknown>",
+	// Read by darkPaperMetadata alone: an output with odd metadata still shows.
+	"metadata?": "unknown",
 	"ename?": "string",
 	"evalue?": "string",
 	"traceback?": "string[]"
 })
+// Matplotlib's inline backend writes this for a figure without a background and with light labels.
+const darkPaperMetadata = type({ needs_background: "'dark'" })
 
 // CSI and OSC sequences, and any other lone escape (built from the characters: a regex literal may not hold them).
 const ESC = String.fromCharCode(0x1b)
@@ -234,8 +243,13 @@ function output(value: unknown, pixels: PixelBudget): NotebookOutput | null {
 			}
 		}
 		case "execute_result":
-		case "display_data":
-			return shape.data === undefined ? null : displayData(shape.data, pixels)
+		case "display_data": {
+			const shown = shape.data === undefined ? null : displayData(shape.data, pixels)
+
+			return (shown?.kind === "image" || shown?.kind === "svg") && darkPaperMetadata.allows(shape.metadata)
+				? { ...shown, darkPaper: true }
+				: shown
+		}
 		default:
 			return null
 	}

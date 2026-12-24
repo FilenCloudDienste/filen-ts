@@ -116,6 +116,40 @@ describe("readNotebook", () => {
 		)
 	})
 
+	it("marks a figure drawn for a dark background, whatever else its metadata holds", () => {
+		const svg = "<svg xmlns='http://www.w3.org/2000/svg'/>"
+		const figure = (mime: string, data: string, metadata: unknown) => ({
+			output_type: "display_data",
+			data: { [mime]: data },
+			metadata
+		})
+		const reading = readNotebook(
+			notebook([
+				code([
+					figure("image/png", PNG, { needs_background: "dark", "image/png": { width: 10 } }),
+					figure("image/svg+xml", svg, { needs_background: "dark" }),
+					figure("image/png", PNG, { needs_background: "light" }),
+					figure("image/png", PNG, { needs_background: 1 }),
+					figure("image/svg+xml", svg, "malformed"),
+					figure("image/svg+xml", svg, null),
+					figure("text/plain", "x", { needs_background: "dark" })
+				])
+			]),
+			1_000_000
+		)
+		const outputs = reading.status === "ok" && reading.cells[0]?.kind === "code" ? reading.cells[0].outputs : []
+
+		expect(outputs.map(output => [output.kind, "darkPaper" in output])).toEqual([
+			["image", true],
+			["svg", true],
+			["image", false],
+			["image", false],
+			["svg", false],
+			["svg", false],
+			["text", false]
+		])
+	})
+
 	it("cuts long text, counts outputs past the limit, skips cells of an unknown shape", () => {
 		const outputs = Array.from({ length: MAX_OUTPUTS + 5 }, () => ({ output_type: "stream", name: "stdout", text: "x" }))
 		const reading = readNotebook(

@@ -108,7 +108,12 @@ function MetadataTable({ table }: { table: MetadataTableData }) {
 				<div
 					role="row"
 					aria-rowindex={1}
-					className="grid gap-x-4 border-b border-border/50 px-3.5 py-2 text-xs font-medium text-muted-foreground"
+					// Past VISIBLE_ROWS the rows' scrollbar takes its room from them; the header's empty track takes the same
+					// (WebKit reserves nothing for a stable gutter).
+					className={cn(
+						"grid gap-x-4 border-b border-border/50 px-3.5 py-2 text-xs font-medium text-muted-foreground",
+						table.rows.length > VISIBLE_ROWS && "overflow-y-scroll"
+					)}
 					style={{ gridTemplateColumns }}
 				>
 					{table.columns.map((column, index) => (

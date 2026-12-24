@@ -124,6 +124,49 @@ describe("NotebookViewer", () => {
 		expect(await screen.findByText(/"nbformat": 4|"nbformat":4/)).toBeTruthy()
 	})
 
+	it("puts figures on white paper, and one drawn for a dark background on dark, in either theme", async () => {
+		const svg = "<svg xmlns='http://www.w3.org/2000/svg'/>"
+		const figure = (mime: string, data: string, metadata: unknown) => ({
+			output_type: "display_data",
+			data: { [mime]: data },
+			metadata
+		})
+
+		notebook.current = JSON.stringify({
+			nbformat: 4,
+			nbformat_minor: 5,
+			metadata: {},
+			cells: [
+				{
+					cell_type: "code",
+					source: "plot()",
+					execution_count: 1,
+					metadata: {},
+					outputs: [
+						figure("image/png", PNG, { needs_background: "light" }),
+						figure("image/svg+xml", svg, {}),
+						figure("image/png", PNG, { needs_background: "dark" }),
+						figure("image/svg+xml", svg, { needs_background: "dark" })
+					]
+				}
+			]
+		})
+
+		const { container } = render(
+			<NotebookViewer
+				item={ITEM}
+				alt="analysis.ipynb"
+			/>,
+			{ wrapper: queryClientWrapper(createTestQueryClient()) }
+		)
+
+		await screen.findByText("In [1]:")
+
+		const papers = [...container.querySelectorAll("img")].map(img => [...img.classList].filter(name => name.startsWith("bg-")))
+
+		expect(papers).toEqual([["bg-white"], ["bg-white"], ["bg-neutral-950"], ["bg-neutral-950"]])
+	})
+
 	it("counts its markdown cells' diagrams as one document's: the 51st waits to be asked", async () => {
 		globalThis.IntersectionObserver = class {
 			observe(): void {

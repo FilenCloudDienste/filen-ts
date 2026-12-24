@@ -94,6 +94,32 @@ describe("the preview's markdown", () => {
 		expect([...container.querySelectorAll("img")].map(img => img.getAttribute("src"))).toEqual(["data:image/png;base64,iVBORw0KGgo="])
 	})
 
+	it("keeps an ordered list's first number, zero included", () => {
+		const { container } = render(
+			<MarkdownRenderer
+				text={"1. Install\n\n```\nx\n```\n\n2. Configure\n\nThen:\n\n0. Zero"}
+				alt="note"
+			/>,
+			{ wrapper: queryClientWrapper(createTestQueryClient()) }
+		)
+
+		expect([...container.querySelectorAll("ol")].map(list => list.start)).toEqual([1, 2, 0])
+	})
+
+	it("keeps a table's column alignment", () => {
+		const { container } = render(
+			<MarkdownRenderer
+				text={"| a | b | c |\n| --- | --: | :-: |\n| 1 | 2 | 3 |"}
+				alt="note"
+			/>,
+			{ wrapper: queryClientWrapper(createTestQueryClient()) }
+		)
+		const aligns = (selector: string) => [...container.querySelectorAll<HTMLElement>(selector)].map(cell => cell.style.textAlign)
+
+		expect(aligns("th")).toEqual(["", "right", "center"])
+		expect(aligns("td")).toEqual(["", "right", "center"])
+	})
+
 	it("leaves the shared surface (notes, assistant) without math", () => {
 		render(
 			<MarkdownRenderer

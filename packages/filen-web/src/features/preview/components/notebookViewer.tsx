@@ -171,6 +171,12 @@ function HtmlOutput({ html }: { html: string }) {
 	)
 }
 
+// Paper behind a figure that may have no background of its own: white unless marked, whatever the app's theme. Not
+// stretched by the cell's column, which would blow a small SVG (no width attribute) and its paper up to the full width.
+function figureClass(output: Extract<NotebookOutput, { kind: "image" | "svg" }>): string {
+	return cn("h-auto max-w-full self-start", output.darkPaper === true ? "bg-neutral-950" : "bg-white")
+}
+
 function Output({ output, urls }: { output: NotebookOutput; urls: ReadonlyMap<Blob, string> }) {
 	const { t } = useTranslation("preview")
 
@@ -219,7 +225,7 @@ function Output({ output, urls }: { output: NotebookOutput; urls: ReadonlyMap<Bl
 					alt=""
 					loading="lazy"
 					decoding="async"
-					className="h-auto max-w-full"
+					className={figureClass(output)}
 				/>
 			)
 		case "svg":
@@ -229,7 +235,7 @@ function Output({ output, urls }: { output: NotebookOutput; urls: ReadonlyMap<Bl
 					alt=""
 					loading="lazy"
 					decoding="async"
-					className="h-auto max-w-full"
+					className={figureClass(output)}
 				/>
 			)
 		case "tooLarge":

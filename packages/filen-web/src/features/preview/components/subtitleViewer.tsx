@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react"
 import { useTranslation } from "react-i18next"
+import { cn } from "@filen/shared"
 import { useVirtualList } from "@/lib/virtualList"
 import { asDirectoryOrFile } from "@/features/drive/lib/item"
 import { SUBTITLE_TABLE_MAX_BYTES, codeMirrorLanguageFor, itemTypeExtension } from "@/features/drive/lib/preview.logic"
@@ -49,7 +50,10 @@ function useSubtitleReading(text: string, extension: string): ReadingState {
 
 const ROW_ESTIMATE = 36
 const OVERSCAN = 12
-const COLUMNS = "4rem 7.5rem 7.5rem 4.5rem minmax(0, 1fr)"
+// The header's and rows' shared grid. A narrow table (its container's width: the assistant pane narrows it too) keeps
+// the number, start and text; the end and duration (WIDE_ONLY) come with the room.
+const COLUMNS = "grid grid-cols-[3rem_6.5rem_minmax(0,1fr)] gap-x-3 @2xl:grid-cols-[4rem_7.5rem_7.5rem_4.5rem_minmax(0,1fr)] @2xl:gap-x-4"
+const WIDE_ONLY = "@max-2xl:hidden"
 
 function CueRows({ cues, matches }: { cues: SubtitleCues; matches: Int32Array | null }) {
 	const { t } = useTranslation("preview")
@@ -74,19 +78,18 @@ function CueRows({ cues, matches }: { cues: SubtitleCues; matches: Int32Array | 
 			role="table"
 			aria-label={t("previewSubtitlesTable")}
 			aria-rowcount={count + 1}
-			className="flex min-h-0 flex-1 flex-col text-sm"
+			className="@container flex min-h-0 flex-1 flex-col text-sm"
 		>
 			<div
 				role="row"
 				aria-rowindex={1}
-				className="grid gap-x-4 border-b border-border/50 px-4 py-2 text-xs font-medium text-muted-foreground"
-				style={{ gridTemplateColumns: COLUMNS }}
+				className={cn(COLUMNS, "border-b border-border/50 px-4 py-2 text-xs font-medium text-muted-foreground")}
 			>
 				{headers.map((header, index) => (
 					<span
 						key={index}
 						role="columnheader"
-						className={index === 0 || index === 3 ? "text-end" : "text-start"}
+						className={cn(index === 0 || index === 3 ? "text-end" : "text-start", (index === 2 || index === 3) && WIDE_ONLY)}
 					>
 						{header}
 					</span>
@@ -114,8 +117,8 @@ function CueRows({ cues, matches }: { cues: SubtitleCues; matches: Int32Array | 
 								data-index={virtualRow.index}
 								role="row"
 								aria-rowindex={virtualRow.index + 2}
-								className="absolute top-0 left-0 grid w-full gap-x-4 border-b border-border/30 px-4 py-2 select-text"
-								style={{ gridTemplateColumns: COLUMNS, transform: `translateY(${String(virtualRow.start)}px)` }}
+								className={cn(COLUMNS, "absolute top-0 left-0 w-full border-b border-border/30 px-4 py-2 select-text")}
+								style={{ transform: `translateY(${String(virtualRow.start)}px)` }}
 							>
 								<span
 									role="cell"
@@ -131,13 +134,13 @@ function CueRows({ cues, matches }: { cues: SubtitleCues; matches: Int32Array | 
 								</span>
 								<span
 									role="cell"
-									className="font-mono text-xs leading-5 tabular-nums"
+									className={cn("font-mono text-xs leading-5 tabular-nums", WIDE_ONLY)}
 								>
 									{formatCueTime(end)}
 								</span>
 								<span
 									role="cell"
-									className="text-end text-muted-foreground tabular-nums"
+									className={cn("text-end text-muted-foreground tabular-nums", WIDE_ONLY)}
 								>
 									{t("previewSubtitlesSeconds", { seconds: (end - start).toFixed(1) })}
 								</span>

@@ -114,6 +114,22 @@ describe("MetadataCard", () => {
 		expect(within(table).getByText("0 KB").className).toContain("text-end")
 	})
 
+	it("reserves the scrollbar's room in the header only while the rows scroll, so its columns stay over theirs", () => {
+		const headerScrolls = (rows: number): boolean => {
+			renderCard({ table: { ...TABLE, rows: TABLE.rows.slice(0, rows) } })
+
+			const header = screen.getAllByRole("row")[0]
+			const scrolls = header?.classList.contains("overflow-y-scroll") === true
+
+			cleanup()
+
+			return scrolls
+		}
+
+		expect(headerScrolls(12)).toBe(false)
+		expect(headerScrolls(13)).toBe(true)
+	})
+
 	it("lets the keyboard reach the table's scroller", () => {
 		renderCard({ table: TABLE })
 

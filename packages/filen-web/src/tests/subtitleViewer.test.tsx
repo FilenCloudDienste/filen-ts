@@ -1,11 +1,12 @@
 // @vitest-environment jsdom
 
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { cleanup, fireEvent, render, screen } from "@testing-library/react"
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react"
 import type { File, UuidStr } from "@filen/sdk-rs"
 import "@/lib/i18n"
 import { narrowItem } from "@/features/drive/lib/item"
 import { registerAllActions } from "@/lib/keymap/actions"
+import { mockViewportHeight } from "@/tests/support/viewport"
 import { createTestQueryClient, queryClientWrapper } from "@/tests/testQueryClient"
 import { readSubtitleText, type SubtitleReading } from "@/features/preview/lib/subtitleCues.logic"
 
@@ -85,6 +86,25 @@ describe("SubtitleViewer", () => {
 		fireEvent.click(screen.getByRole("button", { name: "Source" }))
 
 		expect(await screen.findByText("Hello there.")).toBeTruthy()
+	})
+
+	it("lays its header and rows out on one template, and drops the end and duration from both where narrow", async () => {
+		mockViewportHeight(element => element.getAttribute("role") === "rowgroup", 320)
+		mount("movie.srt", 100n)
+
+		const table = await screen.findByRole("table", { name: "Cues" })
+		const [header, row] = within(table).getAllByRole("row")
+		const templates = (element: HTMLElement | undefined) =>
+			[...(element?.classList ?? [])].filter(name => name.includes("grid-cols-") || name.includes("gap-x-"))
+		const hidden = (element: HTMLElement | undefined) =>
+			[...(element?.children ?? [])].map(cell => [...cell.classList].some(name => /^@max-.+:hidden$/.test(name)))
+
+		expect(table.classList.contains("@container")).toBe(true)
+		expect(templates(header)).toHaveLength(4)
+		expect(templates(row)).toEqual(templates(header))
+		expect(row?.style.gridTemplateColumns).toBe("")
+		expect(hidden(header)).toEqual([false, false, true, true, false])
+		expect(hidden(row)).toEqual([false, false, true, true, false])
 	})
 
 	it("says when no cues could be read, or the read failed", async () => {

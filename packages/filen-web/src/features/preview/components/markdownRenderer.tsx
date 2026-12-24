@@ -51,15 +51,37 @@ const MARKDOWN_COMPONENTS: MarkdownComponents = {
 	h6: ({ children }) => <h6 className="mt-3 mb-1.5 text-base font-semibold first:mt-0">{children}</h6>,
 	p: ({ children }) => <p className="mb-3 text-sm leading-6">{children}</p>,
 	ul: ({ children }) => <ul className="mb-3 list-disc space-y-1 pl-5 text-sm">{children}</ul>,
-	ol: ({ children }) => <ol className="mb-3 list-decimal space-y-1 pl-5 text-sm">{children}</ol>,
+	ol: ({ children, start }) => (
+		<ol
+			start={start}
+			className="mb-3 list-decimal space-y-1 pl-5 text-sm"
+		>
+			{children}
+		</ol>
+	),
 	li: ({ children }) => <li className="leading-6">{children}</li>,
 	blockquote: ({ children }) => (
 		<blockquote className="mb-3 border-l-2 border-border pl-3 text-muted-foreground italic">{children}</blockquote>
 	),
 	hr: () => <hr className="my-4 border-border" />,
 	table: ({ children }) => <table className="mb-3 w-full border-collapse text-sm">{children}</table>,
-	th: ({ children }) => <th className="border border-border bg-muted px-2 py-1 text-left font-medium">{children}</th>,
-	td: ({ children }) => <td className="border border-border px-2 py-1">{children}</td>,
+	// `style` holds the column's alignment, the only style the parser sets.
+	th: ({ children, style }) => (
+		<th
+			style={style}
+			className="border border-border bg-muted px-2 py-1 text-left font-medium"
+		>
+			{children}
+		</th>
+	),
+	td: ({ children, style }) => (
+		<td
+			style={style}
+			className="border border-border px-2 py-1"
+		>
+			{children}
+		</td>
+	),
 	img: ({ src, alt: imgAlt }) => (
 		<img
 			src={src}
