@@ -10,8 +10,17 @@ import type { XlsxDocument } from "../../xlsx/edit/document"
 import type { XlsxBorderEdge, XlsxColor, XlsxDxf, XlsxWorkbookModel, XlsxSheetModel } from "../../xlsx/model/types"
 import { parseSqref } from "../../xlsx/refs/sqref"
 import { encodeUtf8, escapeAttribute, Namespaces, parseXml, type XmlDocument } from "../../xml/index"
-import { barHalves, ConditionStyles, conditionMarkup, conditionTarget, halfId, type BarHalves } from "../convert/conditional"
+import {
+	barHalves,
+	ConditionStyles,
+	conditionMarkup,
+	conditionTarget,
+	halfId,
+	sectionsDocument,
+	type BarHalves
+} from "../convert/conditional"
 import { conditionalMarkup, conditionalSections } from "../features"
+import { canonicalFormula } from "../formula/toOf"
 import { OdsIssues } from "../issues"
 import type { OdsSource, OdsTableSource } from "../source"
 import { OdsCellStyles } from "../styles/cell"
@@ -26,7 +35,9 @@ import { currentSection, sectionText } from "./features"
 // cannot show). Where the model's conditional formatting is otherwise (rules added, edited, deleted or moved apart
 // from LibreOffice's way), the table's formats are written anew from it: a rule that reads as a source rule does keeps
 // that rule's element, the others converted, their looks the styles they were read from or common styles added to
-// styles.xml. An edit is taken only where what is written, read back, is the model's conditional formatting.
+// styles.xml; a rule the model cannot show keeps its element, moved (a reference to deleted cells as #REF!), beside
+// its neighbours (withUnread). An edit is taken only where what is written, read back, is the model's conditional
+// formatting.
 
 // A format's target range list moved: the list now and its first cell, "gone" when every range was deleted, null
 // where a range cannot be moved for sure.
@@ -145,6 +156,23 @@ function movedElement(element: OdfElement, target: { target: string; corner: str
 	return attributes === null && children === null
 		? element
 		: { ...element, attributes: attributes ?? element.attributes, children: children ?? element.children }
+}
+
+// A string, or a bracketed reference (its body captured), of an OpenFormula expression.
+const STRING_OR_REFERENCE = /"(?:[^"]|"")*"|\[((?:'(?:[^']|'')*'(?!')|[^[\]'])*)\]/g
+
+// An element with its references to deleted cells as #REF!, as LibreOffice leaves them.
+function withoutDeleted(element: OdfElement, shifter: Shifter, own: string): OdfElement {
+	const value = element.attributes.get("calcext:value")
+	const left = value?.replace(STRING_OR_REFERENCE, (whole, reference: string | undefined) =>
+		reference !== undefined && deleted(reference, shifter, own) ? "#REF!" : whole
+	)
+
+	return {
+		...element,
+		attributes: left === undefined ? element.attributes : new Map(element.attributes).set("calcext:value", left),
+		children: element.children.map(child => withoutDeleted(child, shifter, own))
+	}
 }
 
 // calcext:conditional-formats elements moved, null where one cannot be for sure.
@@ -333,8 +361,9 @@ function barKey(document: XmlDocument, bar: number): unknown[] {
 }
 
 // The rules of conditional formatting sections (parsed under one root) in the order they apply: by priority, ties as
-// written. A rule's key holds its ranges, its attributes but its priority (a dxf by its look) and its children, a
-// formula implied by its type left out, a data bar's Excel 2010 half by what LibreOffice holds of it.
+// written. A rule's key holds its ranges, its attributes but its priority (a dxf by its look) and its children, formulas
+// as canonicalFormula has them, one implied by its type left out, a data bar's Excel 2010 half by what LibreOffice holds
+// of it.
 function ruleEntries(document: XmlDocument, dxfs: readonly XlsxDxf[]): RuleEntries {
 	const halves = barHalves(document)
 	const linked = new Set<string>()
@@ -355,7 +384,14 @@ function ruleEntries(document: XmlDocument, dxfs: readonly XlsxDxf[]): RuleEntri
 		for (const { name, value } of document.attributes(node)) {
 			if (name === "priority" || name === "xmlns" || name.startsWith("xmlns:")) continue
 
-			attributes.push([name, name === "dxfId" ? look(Number(value)) : value])
+			attributes.push([
+				name,
+				name === "dxfId"
+					? look(Number(value))
+					: name === "val" && document.localName(node) === "cfvo" && document.attribute(node, "type") === "formula"
+						? canonicalFormula(value)
+						: value
+			])
 		}
 
 		attributes.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
@@ -384,7 +420,13 @@ function ruleEntries(document: XmlDocument, dxfs: readonly XlsxDxf[]): RuleEntri
 		}
 
 		// An element of no children left: its text (none where its children were left out).
-		return [document.localName(node), attributes, children.length > 0 ? children : first < 0 ? document.textContent(node) : ""]
+		const text = children.length === 0 && first < 0 ? document.textContent(node) : ""
+
+		return [
+			document.localName(node),
+			attributes,
+			children.length > 0 ? children : document.localName(node) === "formula" ? canonicalFormula(text) : text
+		]
 	}
 	const found: { entry: RuleEntry; priority: number }[] = []
 	const root = document.documentElement()
@@ -426,10 +468,6 @@ function ruleEntries(document: XmlDocument, dxfs: readonly XlsxDxf[]): RuleEntri
 	for (const [id, bar] of halves.bars) if (!linked.has(id)) stray.push(JSON.stringify(elementKey(document, document.parent(bar))))
 
 	return { entries: found.sort((a, b) => a.priority - b.priority).map(item => item.entry), halves, stray }
-}
-
-function sectionsDocument(markup: string): XmlDocument {
-	return parseXml(encodeUtf8(`<r>${markup}</r>`))
 }
 
 // Conditional formatting sections as they decide what cells show: their rules in the order they apply, each by its
@@ -501,68 +539,195 @@ function addressFree(element: OdfElement): boolean {
 	)
 }
 
-// A source table's rules, moved as the sheets were, by what each reads as on its own: its element as written (a format
-// that cannot be moved, or whose cells are all gone, gives none). `anywhere`: only rules naming no cell, for another
-// sheet (a copy's).
+// A rule of a source table, moved as the sheets were: its element as markup, and whether it is one the model cannot
+// show (it reads as no rule).
+interface SourceRule {
+	readonly markup: string
+	readonly unread: boolean
+}
+
+// A source format with the rules of it that are kept: its ranges moved, as an address list and (from a rule that
+// reads) as a sqref.
+interface SourceFormat {
+	readonly target: string
+	readonly sqref: string | null
+	readonly rules: readonly SourceRule[]
+}
+
+interface SourceRules {
+	readonly formats: SourceFormat[]
+	// Those that read, by what each reads as on its own.
+	readonly pool: Map<string, SourceRule[]>
+}
+
+// A source table's rules, moved as the sheets were, added to `into` (a rule that reads and cannot be moved or written
+// as it was, or whose cells are all gone, gives none); null where one the model cannot show cannot be. `anywhere`:
+// only rules that read and name no cell, for another sheet (a copy's).
 function sourceRules(
 	table: OdsTableSource,
 	shifter: Shifter | null,
 	styles: OdsCellStyles,
 	anywhere: boolean,
-	pool: Map<string, string[]> = new Map()
-): Map<string, string[]> {
+	into: SourceRules = { formats: [], pool: new Map() }
+): SourceRules | null {
+	const entriesOf = (container: OdfElement): readonly RuleEntry[] =>
+		ruleEntries(
+			sectionsDocument(conditionalMarkup(conditionalSections([container], table.name, styles, new OdsIssues()))),
+			styles.table.dxfs
+		).entries
+
 	for (const container of table.conditionalFormats) {
 		for (const format of container.children) {
 			if (format.name !== "calcext:conditional-format") continue
 
-			const single: OdfElement = { ...container, children: [format] }
-			const kept = (shifter === null ? [single] : movedFormats([single], shifter, table.name))?.[0]?.children[0]
+			const rules: SourceRule[] = []
+			let target = ""
+			let sqref: string | null = null
 
-			if (kept === undefined) continue
-
-			for (const rule of kept.children) {
+			for (const rule of format.children) {
 				if (anywhere && !addressFree(rule)) continue
 
-				const markup = serialized(rule)
+				const single: OdfElement = { ...container, children: [{ ...format, children: [rule] }] }
+				let moved = shifter === null ? single : (movedFormats([single], shifter, table.name)?.[0] ?? null)
 
-				if (markup === null) continue
+				if (moved === null && shifter !== null && !anywhere && entriesOf(single).length === 0)
+					moved = movedFormats([withoutDeleted(single, shifter, table.name)], shifter, table.name)?.[0] ?? null
 
-				const read = conditionalSections(
-					[{ ...container, children: [{ ...kept, children: [rule] }] }],
-					table.name,
-					styles,
-					new OdsIssues()
-				)
-				const { entries } = ruleEntries(sectionsDocument(conditionalMarkup(read)), styles.table.dxfs)
-				const key = entries[0]?.key
+				const kept = moved?.children[0]
 
-				if (entries.length !== 1 || key === undefined) continue
+				// Its cells are all gone.
+				if (moved !== null && kept === undefined) continue
 
-				const list = pool.get(key)
+				const element = kept?.children[0]
+				const markup = element === undefined ? null : serialized(element)
+				const entry = moved === null ? undefined : entriesOf(moved)[0]
+				// As the source has it: one an edit left unreadable was read, and is the model's.
+				const unread = entry === undefined && entriesOf(single).length === 0
 
-				if (list === undefined) pool.set(key, [markup])
-				else list.push(markup)
+				if (unread && markup === null && !anywhere) return null
+				if (markup === null || (entry === undefined && !unread)) continue
+
+				const source: SourceRule = { markup, unread }
+
+				rules.push(source)
+				target = kept?.attributes.get("calcext:target-range-address") ?? ""
+
+				if (entry === undefined) continue
+
+				sqref = entry.sqref
+
+				const list = into.pool.get(entry.key)
+
+				if (list === undefined) into.pool.set(entry.key, [source])
+				else list.push(source)
 			}
+
+			into.formats.push({ target, sqref, rules })
 		}
 	}
 
-	return pool
+	return into
+}
+
+// A format written anew: its rules, each with the unread rules beside it, and the formats of unread rules alone
+// before and after it.
+interface WrittenFormat {
+	readonly sqref: string
+	readonly target: string
+	readonly base: string
+	readonly rules: { markup: string }[]
+	before: string
+	after: string
+}
+
+function formatMarkup(target: string, rules: string): string {
+	return `<calcext:conditional-format calcext:target-range-address="${escapeAttribute(target)}">${rules}</calcext:conditional-format>`
+}
+
+// Puts the source's unread rules among the formats written, `homes` where its rules that read are: each beside its
+// neighbours in its format, or in a format of the same ranges, or in one of its own between those it stood between.
+// Gives the formats that stand after every other.
+function withUnread(
+	source: readonly SourceFormat[],
+	formats: readonly WrittenFormat[],
+	homes: ReadonlyMap<SourceRule, { readonly format: WrittenFormat; readonly rule: { markup: string } }>
+): string {
+	const byRanges = new Map<string, WrittenFormat>()
+	let previous: WrittenFormat | null = null
+	let waiting = ""
+
+	for (const format of formats) byRanges.set(sqrefKey(format.sqref), format)
+
+	for (const { target, sqref, rules } of source) {
+		let home: WrittenFormat | null = null
+		let last: { markup: string } | null = null
+		// Unread rules before the first neighbour still there: those that stood first in the format, and the others.
+		let head = ""
+		let rest = ""
+		let read = false
+
+		for (const rule of rules) {
+			const placed = homes.get(rule)
+
+			if (rule.unread) {
+				if (last !== null) last.markup += rule.markup
+				else if (read) rest += rule.markup
+				else head += rule.markup
+
+				continue
+			}
+
+			read = true
+
+			if (placed === undefined) continue
+			if (last === null) placed.rule.markup = head + rest + placed.rule.markup
+
+			last = placed.rule
+			home = placed.format
+		}
+
+		if (home === null) {
+			if (head === "" && rest === "") continue
+
+			home = sqref === null ? null : (byRanges.get(sqrefKey(sqref)) ?? null)
+
+			const top = home?.rules[0]
+			const bottom = home?.rules[home.rules.length - 1]
+
+			if (home === null || top === undefined || bottom === undefined) {
+				const alone = formatMarkup(target, head + rest)
+
+				if (previous === null) waiting += alone
+				else previous.after += alone
+
+				continue
+			}
+
+			top.markup = head + top.markup
+			bottom.markup += rest
+		}
+
+		home.before += waiting
+		waiting = ""
+		previous = home
+	}
+
+	return waiting
 }
 
 // A sheet's conditional formatting as calcext:conditional-formats ("" for none), its rules in the order they apply
-// and those of the same ranges in one format (as LibreOffice reads a SpreadsheetML block); null where a rule has no
-// LibreOffice form.
+// and those of the same ranges in one format (as LibreOffice reads a SpreadsheetML block), with the source's rules
+// the model cannot show; null where a rule has no LibreOffice form.
 function writtenSheet(
 	current: string,
 	dxfs: readonly XlsxDxf[],
 	sheet: string,
-	pool: Map<string, string[]>,
+	{ formats: source, pool }: SourceRules,
 	styles: ConditionStyles
 ): string | null {
-	if (current.trim() === "") return ""
-
 	const document = sectionsDocument(current)
-	const formats: { sqref: string; target: string; base: string; rules: string[] }[] = []
+	const formats: WrittenFormat[] = []
+	const homes = new Map<SourceRule, { readonly format: WrittenFormat; readonly rule: { markup: string } }>()
 	const { entries, halves, stray } = ruleEntries(document, dxfs)
 
 	if (stray.length > 0) return null
@@ -575,25 +740,28 @@ function writtenSheet(
 
 			if (place === null) return null
 
-			format = { sqref: entry.sqref, target: place.target, base: place.base, rules: [] }
+			format = { sqref: entry.sqref, target: place.target, base: place.base, rules: [], before: "", after: "" }
 			formats.push(format)
 		}
 
-		const markup = pool.get(entry.key)?.shift() ?? conditionMarkup(document, entry.rule, format.base, styles, halves)
+		const kept = pool.get(entry.key)?.shift()
+		const markup = kept?.markup ?? conditionMarkup(document, entry.rule, format.base, styles, halves)
 
 		if (markup === null) return null
 
-		format.rules.push(markup)
+		const rule = { markup }
+
+		format.rules.push(rule)
+
+		if (kept !== undefined) homes.set(kept, { format, rule })
 	}
 
-	return formats.length === 0
-		? ""
-		: `<calcext:conditional-formats>${formats
-				.map(
-					format =>
-						`<calcext:conditional-format calcext:target-range-address="${escapeAttribute(format.target)}">${format.rules.join("")}</calcext:conditional-format>`
-				)
-				.join("")}</calcext:conditional-formats>`
+	const last = withUnread(source, formats, homes)
+	const written = formats
+		.map(format => `${format.before}${formatMarkup(format.target, format.rules.map(rule => rule.markup).join(""))}${format.after}`)
+		.join("")
+
+	return written === "" && last === "" ? "" : `<calcext:conditional-formats>${written}${last}</calcext:conditional-formats>`
 }
 
 // The sheets whose conditional formats are written anew, by id: calcext:conditional-formats ("" for none). `styles`:
@@ -604,7 +772,8 @@ export interface ConditionsPlan {
 }
 
 // The formats a save writes anew: of each source table whose formats, moved as the sheets were, are not the model's,
-// and of each new table holding some (but a conversion's, written with the table); null where a rule cannot be.
+// and of each new table holding some (but a conversion's, written with the table); null where a rule cannot be. A new
+// table (a copy) holds the model's rules only.
 export function conditionsPlan(
 	document: XlsxDocument,
 	source: OdsSource,
@@ -620,7 +789,7 @@ export function conditionsPlan(
 	})
 	const sheets = new Map<number, string>()
 	// Rules naming no cell of every source table, for new tables (copies), built once one needs them.
-	let anywhere: Map<string, string[]> | null = null
+	let anywhere: SourceRules | null = null
 
 	for (const entry of workbook.sheets) {
 		const model = entry.model
@@ -639,18 +808,16 @@ export function conditionsPlan(
 		}
 
 		if (own === null && anywhere === null) {
-			const pool = new Map<string, string[]>()
+			anywhere = { formats: [], pool: new Map() }
 
-			for (const table of source.tables) sourceRules(table, shifter, source.styles, true, pool)
-
-			anywhere = pool
+			for (const table of source.tables) sourceRules(table, shifter, source.styles, true, anywhere)
 		}
 
-		const pool =
+		const rules =
 			own === null
-				? new Map([...(anywhere ?? [])].map(([key, list]) => [key, [...list]]))
+				? { formats: [], pool: new Map([...(anywhere?.pool ?? [])].map(([key, list]) => [key, [...list]])) }
 				: sourceRules(own, shifter, source.styles, false)
-		const markup = writtenSheet(current, dxfs, entry.name, pool, styles)
+		const markup = rules === null ? null : writtenSheet(current, dxfs, entry.name, rules, styles)
 
 		if (markup === null) return null
 

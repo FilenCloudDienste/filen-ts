@@ -941,6 +941,23 @@ export function formulaSheets(formula: string): string[] {
 	return sheets
 }
 
+// Every word of a formula (without its "=") that may name a defined name of this workbook, upper case, with the sheet
+// qualifying it (Sheet!Name; null for none): those replaceNameWords gives, a called one where no worksheet function
+// has its name (a name holding a LAMBDA).
+export function formulaNames(formula: string): { readonly name: string; readonly sheet: string | null }[] {
+	const names: { readonly name: string; readonly sheet: string | null }[] = []
+
+	replaceNameWords(formula, false, (word, sheet, called) => {
+		const name = word.toUpperCase()
+
+		if (!called || sheetFunction(name) === undefined) names.push({ name, sheet })
+
+		return undefined
+	})
+
+	return names
+}
+
 function spansOf(formula: string, spanning: boolean): SheetSpanReference[] {
 	const spans: SheetSpanReference[] = []
 	let offset = 0

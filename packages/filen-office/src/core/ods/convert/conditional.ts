@@ -4,6 +4,7 @@ import type { XlsxBorderEdge, XlsxColor, XlsxDxf, XlsxStyleTable } from "../../x
 import { parseRangeRef } from "../../xlsx/write/text"
 import { CF_EXT, DATA_BAR_EXT } from "../../sheet/cf/rules"
 import { columnName } from "../../sheet/refs/cellRef"
+import { booleanAttribute } from "../../xlsx/read/styleRecords"
 import { encodeUtf8, escapeAttribute, parseXml, type XmlDocument } from "../../xml/index"
 import { DATES } from "../features"
 import { ofSheetName, openFormula } from "../formula/toOf"
@@ -40,8 +41,14 @@ function children(document: XmlDocument, node: number, local: string): number[] 
 	return out
 }
 
-// A formula as calcext:value's expression: OpenFormula without its "of:=".
-function expression(formula: string): string | null {
+// Whether a formula names what the document written does not hold (a name or a sheet left out).
+export type NamesLeftOut = (formula: string) => boolean
+
+// A formula as calcext:value's expression: OpenFormula without its "of:="; null for one it cannot say or that names
+// what is left out.
+function expression(formula: string, leftOut: NamesLeftOut | null): string | null {
+	if (leftOut?.(formula) === true) return null
+
 	const written = openFormula(formula)
 
 	return "refused" in written ? null : written.text.replace(/^of:=/, "")
@@ -94,7 +101,10 @@ export class ConditionStyles {
 		return this.elements.join("")
 	}
 
+	// A rule read from a package's condition naming no style is written without one again.
 	name(dxf: number): string | undefined {
+		if (dxf < 0) return this.package === undefined ? undefined : ""
+
 		let name = this.names.get(dxf) ?? this.package?.read.get(dxf)
 
 		if (name !== undefined) return name
@@ -156,8 +166,16 @@ export class ConditionStyles {
 }
 
 // A cfvo (§18.3.1.11) as a calcext entry's type and value; `automatic`: a data bar end its Excel 2010 half has
-// Excel work out ([MS-XLSX] §2.6.75 autoMin, autoMax).
-function entry(document: XmlDocument, node: number, element: string, color?: string, automatic = false): string | null {
+// Excel work out ([MS-XLSX] §2.6.75 autoMin, autoMax). In a conversion (`leftOut` given), a number Excel reads from a
+// reference or a name is a formula entry, null for a percent or percentile so (LibreOffice reads those as 0).
+function entry(
+	document: XmlDocument,
+	node: number,
+	element: string,
+	leftOut: NamesLeftOut | null,
+	color?: string,
+	automatic = false
+): string | null {
 	const type = document.attribute(node, "type") ?? "num"
 	const value = document.attribute(node, "val") ?? "0"
 	const types: Readonly<Record<string, string>> = {
@@ -167,8 +185,14 @@ function entry(document: XmlDocument, node: number, element: string, color?: str
 		percent: "percent",
 		num: "number"
 	}
-	const said = type === "formula" ? expression(value) : value
-	const kind = type === "formula" ? "formula" : types[type]
+	const valued = type === "num" || type === "percent" || type === "percentile"
+	const read = leftOut !== null && valued && !Number.isFinite(Number(value))
+
+	if (read && type !== "num") return null
+
+	const formula = read || type === "formula"
+	const said = formula ? expression(value, leftOut) : value
+	const kind = formula ? "formula" : types[type]
 
 	if (said === null || kind === undefined) return null
 
@@ -183,7 +207,12 @@ export interface BarHalves {
 	readonly others: readonly number[]
 }
 
-export const NO_HALVES: BarHalves = { bars: new Map(), others: [] }
+const NO_HALVES: BarHalves = { bars: new Map(), others: [] }
+
+// Conditional formatting sections and their extLst as one document, for barHalves to find each rule's half.
+export function sectionsDocument(markup: string): XmlDocument {
+	return parseXml(encodeUtf8(`<r>${markup}</r>`))
+}
 
 export function barHalves(document: XmlDocument): BarHalves {
 	const bars = new Map<string, number>()
@@ -242,7 +271,13 @@ export function halfId(document: XmlDocument, rule: number): string | null {
 
 // A colour scale, data bar or icon set (§18.3.1.16, §18.3.1.28, §18.3.1.49) as LibreOffice's; undefined for any other
 // rule, null for one it cannot say.
-function scaleMarkup(document: XmlDocument, rule: number, styles: ConditionStyles, halves: BarHalves): string | null | undefined {
+function scaleMarkup(
+	document: XmlDocument,
+	rule: number,
+	styles: ConditionStyles,
+	halves: BarHalves,
+	leftOut: NamesLeftOut | null
+): string | null | undefined {
 	const type = document.attribute(rule, "type")
 	const colorOf = (node: number | undefined): string | null => {
 		if (node === undefined) return null
@@ -274,7 +309,7 @@ function scaleMarkup(document: XmlDocument, rule: number, styles: ConditionStyle
 		const entries = values.map((node, k) => {
 			const color = colorOf(colors[k])
 
-			return color === null ? null : entry(document, node, "color-scale-entry", color)
+			return color === null ? null : entry(document, node, "color-scale-entry", leftOut, color)
 		})
 
 		return entries.some(item => item === null) ? null : `<calcext:color-scale>${entries.join("")}</calcext:color-scale>`
@@ -292,7 +327,7 @@ function scaleMarkup(document: XmlDocument, rule: number, styles: ConditionStyle
 				? []
 				: children(document, half, "cfvo").map(node => /^auto(?:Min|Max)$/.test(document.attribute(node, "type") ?? ""))
 		const values = children(document, bar, "cfvo").map((node, k) =>
-			entry(document, node, "formatting-entry", undefined, automatic[k] === true)
+			entry(document, node, "formatting-entry", leftOut, undefined, automatic[k] === true)
 		)
 		const color = colorOf(children(document, bar, "color")[0])
 
@@ -302,19 +337,20 @@ function scaleMarkup(document: XmlDocument, rule: number, styles: ConditionStyle
 
 		if (extended === null) return null
 
-		return `<calcext:data-bar calcext:positive-color="${color}"${extended}${document.attribute(bar, "showValue") === "0" ? ' calcext:show-value="false"' : ""}>${values.join("")}</calcext:data-bar>`
+		return `<calcext:data-bar calcext:positive-color="${color}"${extended}${booleanAttribute(document, bar, "showValue", true) ? "" : ' calcext:show-value="false"'}>${values.join("")}</calcext:data-bar>`
 	}
 
 	if (type === "iconSet") {
 		const set = children(document, rule, "iconSet")[0]
 
-		if (set === undefined || document.attribute(set, "reverse") === "1" || document.attribute(set, "custom") === "1") return null
+		if (set === undefined || booleanAttribute(document, set, "reverse", false) || booleanAttribute(document, set, "custom", false))
+			return null
 
-		const values = children(document, set, "cfvo").map(node => entry(document, node, "formatting-entry"))
+		const values = children(document, set, "cfvo").map(node => entry(document, node, "formatting-entry", leftOut))
 
 		if (values.some(item => item === null)) return null
 
-		return `<calcext:icon-set calcext:icon-set-type="${escapeAttribute(document.attribute(set, "iconSet") ?? "3TrafficLights1")}"${document.attribute(set, "showValue") === "0" ? ' calcext:show-value="false"' : ""}>${values.join("")}</calcext:icon-set>`
+		return `<calcext:icon-set calcext:icon-set-type="${escapeAttribute(document.attribute(set, "iconSet") ?? "3TrafficLights1")}"${booleanAttribute(document, set, "showValue", true) ? "" : ' calcext:show-value="false"'}>${values.join("")}</calcext:icon-set>`
 	}
 
 	return undefined
@@ -329,13 +365,9 @@ function barAttributes(document: XmlDocument, bar: number, colorOf: (node: numbe
 
 	const out: string[] = []
 
-	if (document.attribute(bar, "gradient") === "0" || document.attribute(bar, "gradient") === "false")
-		out.push(' calcext:gradient="false"')
+	if (!booleanAttribute(document, bar, "gradient", true)) out.push(' calcext:gradient="false"')
 
-	if (
-		document.attribute(bar, "negativeBarColorSameAsPositive") !== "1" &&
-		document.attribute(bar, "negativeBarColorSameAsPositive") !== "true"
-	) {
+	if (!booleanAttribute(document, bar, "negativeBarColorSameAsPositive", false)) {
 		const node = children(document, bar, "negativeFillColor")[0]
 		const negative = node === undefined ? "#ff0000" : colorOf(node)
 
@@ -370,7 +402,7 @@ function barAttributes(document: XmlDocument, bar: number, colorOf: (node: numbe
 }
 
 // One rule's calcext:condition value, null for a rule it has no form for.
-function conditionValue(document: XmlDocument, rule: number): string | null {
+function conditionValue(document: XmlDocument, rule: number, leftOut: NamesLeftOut | null): string | null {
 	const type = document.attribute(rule, "type") ?? ""
 	const formulas = children(document, rule, "formula").map(node => document.textContent(node))
 	const quoted = (text: string): string => `"${text.replaceAll('"', '""')}"`
@@ -381,19 +413,19 @@ function conditionValue(document: XmlDocument, rule: number): string | null {
 			const [first = "", second = ""] = formulas
 
 			if (operator === "between" || operator === "notBetween") {
-				const low = expression(first)
-				const high = expression(second)
+				const low = expression(first, leftOut)
+				const high = expression(second, leftOut)
 
 				return low === null || high === null ? null : `${operator === "notBetween" ? "not-" : ""}between(${low},${high})`
 			}
 
-			const value = expression(first)
+			const value = expression(first, leftOut)
 			const symbol = OPERATORS[operator]
 
 			return value === null || symbol === undefined ? null : `${symbol}${value}`
 		}
 		case "expression": {
-			const value = expression(formulas[0] ?? "")
+			const value = expression(formulas[0] ?? "", leftOut)
 
 			return value === null ? null : `formula-is(${value})`
 		}
@@ -413,8 +445,8 @@ function conditionValue(document: XmlDocument, rule: number): string | null {
 		}
 		case "top10": {
 			const rank = document.attribute(rule, "rank") ?? "10"
-			const bottom = document.attribute(rule, "bottom") === "1"
-			const percent = document.attribute(rule, "percent") === "1"
+			const bottom = booleanAttribute(document, rule, "bottom", false)
+			const percent = booleanAttribute(document, rule, "percent", false)
 
 			return `${bottom ? "bottom" : "top"}-${percent ? "percent" : "elements"}(${rank})`
 		}
@@ -423,8 +455,8 @@ function conditionValue(document: XmlDocument, rule: number): string | null {
 		case "uniqueValues":
 			return "unique"
 		case "aboveAverage": {
-			const above = document.attribute(rule, "aboveAverage") !== "0"
-			const equal = document.attribute(rule, "equalAverage") === "1"
+			const above = booleanAttribute(document, rule, "aboveAverage", true)
+			const equal = booleanAttribute(document, rule, "equalAverage", false)
 
 			if (document.attribute(rule, "stdDev") !== undefined) return null
 
@@ -463,20 +495,22 @@ export function conditionTarget(sqref: string, sheet: string): { readonly target
 }
 
 // One cfRule as a calcext condition, colour scale, data bar, icon set or date condition, its formulas for `base`;
-// null for a rule LibreOffice has no form for.
+// null for a rule LibreOffice has no form for, or one written with a formula naming what is left out (`leftOut`, a
+// conversion's; null for an .ods's own rules, whose thresholds stay as they were read).
 export function conditionMarkup(
 	document: XmlDocument,
 	rule: number,
 	base: string,
 	styles: ConditionStyles,
-	halves: BarHalves = NO_HALVES
+	halves: BarHalves,
+	leftOut: NamesLeftOut | null = null
 ): string | null {
-	const scale = scaleMarkup(document, rule, styles, halves)
+	const scale = scaleMarkup(document, rule, styles, halves, leftOut)
 
 	if (scale !== undefined) return scale
 
 	const dxf = Number(document.attribute(rule, "dxfId") ?? "-1")
-	const style = dxf >= 0 ? styles.name(dxf) : undefined
+	const style = styles.name(dxf)
 
 	// A Date Occurring (§18.3.1.10 @timePeriod): calcext:date-is, which has no value or base cell.
 	if (document.attribute(rule, "type") === "timePeriod") {
@@ -487,46 +521,72 @@ export function conditionMarkup(
 			: `<calcext:date-is calcext:date="${date}" calcext:style="${escapeAttribute(style)}"/>`
 	}
 
-	const value = conditionValue(document, rule)
+	const value = conditionValue(document, rule, leftOut)
 
 	if (value === null || style === undefined) return null
 
 	return `<calcext:condition calcext:apply-style-name="${escapeAttribute(style)}" calcext:value="${escapeAttribute(value)}" calcext:base-cell-address="${escapeAttribute(base)}"/>`
 }
 
-// A sheet's conditional formatting sections as calcext:conditional-formats.
-export function sheetConditions(sections: readonly string[], sheet: string, styles: ConditionStyles): SheetConditions {
+// The Excel 2010 rules LibreOffice has no form for: x14 rules of their own, and halves no 2007 rule names (`named`).
+function strayRules(document: XmlDocument, halves: BarHalves, named: ReadonlySet<string>): number {
+	let stray = halves.others.filter(
+		node => document.localName(node) === "cfRule" || children(document, node, "conditionalFormattings").length > 0
+	).length
+
+	for (const id of halves.bars.keys()) if (!named.has(id)) stray++
+
+	return stray
+}
+
+// A sheet's conditional formatting sections, with the extLst holding its Excel 2010 rules, as
+// calcext:conditional-formats.
+export function sheetConditions(
+	sections: readonly string[],
+	sheet: string,
+	styles: ConditionStyles,
+	leftOut: NamesLeftOut
+): SheetConditions {
+	if (sections.length === 0) return { markup: "", lost: 0 }
+
+	const document = sectionsDocument(sections.join(""))
+	const halves = barHalves(document)
+	const named = new Set<string>()
 	const formats: string[] = []
 	let lost = 0
 
-	for (const markup of sections) {
-		const document = parseXml(encodeUtf8(markup))
-		const root = document.documentElement()
-		const place = conditionTarget(document.attribute(root, "sqref") ?? "", sheet)
-
-		if (place === null) {
-			lost += children(document, root, "cfRule").length
-
-			continue
-		}
-
-		const rules = children(document, root, "cfRule").sort(
+	for (const section of children(document, document.documentElement(), "conditionalFormatting")) {
+		const place = conditionTarget(document.attribute(section, "sqref") ?? "", sheet)
+		const rules = children(document, section, "cfRule").sort(
 			(a, b) => Number(document.attribute(a, "priority") ?? "0") - Number(document.attribute(b, "priority") ?? "0")
 		)
 		const conditions: string[] = []
 
 		for (const rule of rules) {
-			const condition = conditionMarkup(document, rule, place.base, styles)
+			const id = halfId(document, rule)
+			const half = id === null ? undefined : halves.bars.get(id)
 
-			if (condition === null) lost++
-			else conditions.push(condition)
+			if (id !== null) named.add(id)
+
+			let condition = place === null ? null : conditionMarkup(document, rule, place.base, styles, halves, leftOut)
+
+			// A bar's border has no form.
+			if (condition === null || (half !== undefined && booleanAttribute(document, half, "border", false))) lost++
+			// A bar whose half has none is written without it.
+			if (condition === null && half !== undefined && place !== null)
+				condition = conditionMarkup(document, rule, place.base, styles, NO_HALVES, leftOut)
+
+			if (condition !== null) conditions.push(condition)
 		}
 
-		if (conditions.length > 0)
+		if (place !== null && conditions.length > 0)
 			formats.push(
 				`<calcext:conditional-format calcext:target-range-address="${escapeAttribute(place.target)}">${conditions.join("")}</calcext:conditional-format>`
 			)
 	}
 
-	return { markup: formats.length === 0 ? "" : `<calcext:conditional-formats>${formats.join("")}</calcext:conditional-formats>`, lost }
+	return {
+		markup: formats.length === 0 ? "" : `<calcext:conditional-formats>${formats.join("")}</calcext:conditional-formats>`,
+		lost: lost + strayRules(document, halves, named)
+	}
 }

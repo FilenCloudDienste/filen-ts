@@ -81,9 +81,11 @@ export function namesPlan(
 	return plans
 }
 
-// The sheet a scope's relative references are relative to: its own, the first for the workbook's.
+// The sheet a scope's relative references are relative to: its own, the first written (a worksheet) for the workbook's.
 export function scopeSheetName(document: {
-	readonly workbook: { readonly sheets: readonly { readonly id: number; readonly name: string }[] }
+	readonly workbook: { readonly sheets: readonly { readonly id: number; readonly name: string; readonly kind: string }[] }
 }): (sheet: number | null) => string {
-	return sheet => (document.workbook.sheets.find(entry => entry.id === sheet) ?? document.workbook.sheets[0])?.name ?? ""
+	const { sheets } = document.workbook
+
+	return sheet => (sheets.find(entry => entry.id === sheet) ?? sheets.find(entry => entry.kind === "worksheet"))?.name ?? ""
 }

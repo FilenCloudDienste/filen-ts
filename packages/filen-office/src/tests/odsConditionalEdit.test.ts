@@ -186,6 +186,53 @@ describe("ODS conditional formats edited", () => {
 		session.close()
 	})
 
+	it("lets rows and columns go in and out and cells move once the cells of a sheet's only rule are deleted", async () => {
+		const one = FORMATS.replace(
+			/<calcext:conditional-format calcext:target-range-address="S\.B1:S\.B6">.*?<\/calcext:conditional-format>/s,
+			""
+		)
+
+		for (const axis of ["rows", "cols"] as const) {
+			const { session, sheet } = await open({ styles: STYLES, body: table("S", ROWS + one, COLUMNS) })
+
+			await ok(session, { type: "axis.delete", sheet, axis: "cols", at: 0, count: 1 })
+			await ok(session, { type: "axis.insert", sheet, axis, at: 1, count: 1 })
+			await ok(session, { type: "axis.delete", sheet, axis, at: 2, count: 1 })
+			await ok(session, {
+				type: "cells.move",
+				sheet,
+				range: { startRow: 0, startCol: 0, endRow: 0, endCol: 0 },
+				to: { row: 8, col: 3 },
+				copy: false
+			})
+
+			expect((await saved(session)).content).not.toContain("<calcext:conditional-format ")
+			session.close()
+		}
+	})
+
+	it("takes a formula however its functions and constants are spelled", async () => {
+		for (const [formula, written] of [
+			["=IF(A1>0,TRUE(),FALSE())", "formula-is(IF([.A1]>0;TRUE();FALSE()))"],
+			["=A1=true", "formula-is([.A1]=TRUE())"],
+			["=isnumber(A1)", "formula-is(ISNUMBER([.A1]))"]
+		] as const) {
+			const { session, sheet } = await open(PLAIN)
+
+			await ok(session, add(sheet, [A], { kind: "expression", formula, format: LOOK }))
+			expect(formats((await saved(session)).content)).toContain(written)
+			session.close()
+		}
+
+		const { session, sheet } = await open(PLAIN)
+		const min = { kind: "formula", value: "=sum($A$1:$A$2)", gte: true } as const
+		const max = { kind: "max", value: "", gte: true } as const
+
+		await ok(session, add(sheet, [A], { kind: "dataBar", color: 0x638ec6, gradient: true, min, max, showValue: true }))
+		expect((await session.save()).ok).toBe(true)
+		session.close()
+	})
+
 	it("writes the source's bytes again once the edit is undone", async () => {
 		const { session, sheet } = await open(FORMATTED)
 
@@ -389,6 +436,76 @@ describe("ODS conditional formats edited", () => {
 			})
 		).toEqual(unsupported)
 		expect(formats((await saved(session)).content)).toBe(FORMATS.replaceAll("&gt;", ">"))
+		session.close()
+	})
+})
+
+describe("ODS rules the model cannot show, beside edits", () => {
+	const YEAR = '<calcext:date-is calcext:date="this-year" calcext:style="Bad"/>'
+	const STARS =
+		'<calcext:icon-set calcext:icon-set-type="3Stars"><calcext:formatting-entry calcext:value="0" calcext:type="percent"/><calcext:formatting-entry calcext:value="33" calcext:type="percent"/><calcext:formatting-entry calcext:value="67" calcext:type="percent"/></calcext:icon-set>'
+	const over = (value: number, column = "A"): string =>
+		`<calcext:condition calcext:apply-style-name="Bad" calcext:value=">${value}" calcext:base-cell-address="S.${column}1"/>`
+	const format = (column: string, rules: string): string =>
+		`<calcext:conditional-format calcext:target-range-address="S.${column}1:S.${column}6">${rules}</calcext:conditional-format>`
+	const all = (...list: string[]): string => `<calcext:conditional-formats>${list.join("")}</calcext:conditional-formats>`
+	const parts = (written: string): OdsParts => ({ styles: STYLES, body: table("S", ROWS + written, COLUMNS) })
+	const unique = { kind: "duplicates", unique: true, format: { ...CF_NO_FORMAT, bold: true } } as const
+	const UNIQUE = '<calcext:condition calcext:apply-style-name="Bad" calcext:value="unique" calcext:base-cell-address="S.C1"/>'
+
+	it("stay in their format, between the rules they stand between, when a rule is added elsewhere", async () => {
+		const mixed = format("A", STARS + over(3) + YEAR + over(1))
+		const { session, sheet } = await open(parts(all(mixed)))
+
+		await ok(session, add(sheet, [C], unique))
+
+		expect(formats((await saved(session)).content)).toBe(all(format("C", UNIQUE), mixed))
+		session.close()
+	})
+
+	it("keep formats of their own where they stood among the others", async () => {
+		const { session, sheet } = await open(parts(all(format("A", STARS), format("B", over(2, "B")), format("A", YEAR))))
+
+		await ok(session, add(sheet, [C], unique))
+
+		expect(formats((await saved(session)).content)).toBe(
+			all(format("C", UNIQUE), format("A", STARS), format("B", over(2, "B")), format("A", YEAR))
+		)
+		session.close()
+	})
+
+	it("stay in their format when the rule beside them is edited, and when it is deleted", async () => {
+		const { session, sheet } = await open(parts(all(format("A", YEAR + over(3) + STARS))))
+		const manage = async (value: string | null): Promise<string> => {
+			const listed = (await session.query("conditionalFormat.rules", { sheet }))?.rules ?? []
+
+			await ok(session, {
+				type: "conditionalFormat.manage",
+				sheet,
+				rules:
+					value === null
+						? []
+						: listed.map(entry => {
+								if (entry.rule?.kind !== "cellIs") throw new Error("no comparison")
+
+								return { id: entry.id, ranges: entry.ranges, stopIfTrue: false, rule: { ...entry.rule, value1: value } }
+							})
+			})
+
+			return formats((await saved(session)).content)
+		}
+
+		expect(await manage("4")).toBe(all(format("A", YEAR + over(4) + STARS)))
+		expect(await manage(null)).toBe(all(format("A", YEAR + STARS)))
+		session.close()
+	})
+
+	it("refuse the edit where one holds what cannot be written again", async () => {
+		const foreign = YEAR.replace("/>", ' table:name="x"/>')
+		const { session, sheet } = await open(parts(all(format("A", foreign))))
+
+		expect(await refusal(session, add(sheet, [C], unique))).toEqual({ reason: "unsupported", detail: "conditionalFormatting" })
+		expect(formats((await saved(session)).content)).toBe(all(format("A", foreign)))
 		session.close()
 	})
 })

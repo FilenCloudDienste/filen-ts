@@ -1902,3 +1902,331 @@ describe("converting 3-D references", () => {
 		expect(result.lossy.some(entry => entry.kind === "definedName")).toBe(true)
 	})
 })
+
+describe("what an ods copy leaves out", () => {
+	const lossOf = (result: Extract<SheetConversion, { ok: true }>, kind: string): number =>
+		result.lossy.find(entry => entry.kind === kind)?.count ?? 0
+	const contentOf = (result: Extract<SheetConversion, { ok: true }>): string =>
+		strFromU8(unzipSync(result.bytes)["content.xml"] ?? new Uint8Array(0))
+	const names = (list: Readonly<Record<string, string>>): string =>
+		`<definedNames>${Object.entries(list)
+			.map(([name, formula]) => `<definedName name="${name}">${formula}</definedName>`)
+			.join("")}</definedNames>`
+	const formulas = (list: readonly string[]): string =>
+		`<sheetData><row r="1">${list.map((formula, k) => `<c r="${cellRef(0, k)}"><f>${formula}</f><v>5</v></c>`).join("")}</row></sheetData>`
+
+	it("writes formulas naming a dropped name of any letters as their values, and reports each", async () => {
+		const source = buildWorkbook({
+			sheets: [{ name: "S", body: formulas(["SUM(Größe)", "SUM(Size)", "Übersicht*2", "Prix_été(1)", "Zweimal+1"]) }],
+			workbookTail: names({
+				Größe: "[1]X!$A$1:$A$3",
+				Size: "[1]X!$A$1:$A$3",
+				Übersicht: "Missing!$A$1",
+				Prix_été: "[1]X!$A$1",
+				// Kept but for the dropped name it reads, two names down.
+				Zweimal: "Doppelt*2",
+				Doppelt: "Größe*2"
+			})
+		})
+		const result = converted(await convertSheet(source, "xlsx", "ods"))
+		const back = await readOds(result.bytes)
+
+		for (let col = 0; col < 5; col++) expect(formulaAt(back, 0, 0, col)).toBeNull()
+
+		expect(shownRows(back, 0)).toEqual([["5", "5", "5", "5", "5"]])
+		expect(back.workbook.definedNames).toEqual([])
+		expect(lossOf(result, "formula")).toBe(5)
+		expect(lossOf(result, "definedName")).toBe(3)
+	})
+
+	it("keeps formulas whose strings, sheets, functions or cells only spell a dropped name", async () => {
+		const source = buildWorkbook({
+			sheets: [
+				{
+					name: "S",
+					body: formulas(["IF(A2=&quot;Total&quot;,Data!A1,0)", "Data!A1+1", "'Data'!A1+2", "MAX(1,2)", "SUM(Data)"])
+				},
+				{ name: "Data", body: "<sheetData/>" }
+			],
+			workbookTail: names({ Total: "[1]X!$A$1", Data: "[1]X!$A$1", MAX: "[1]X!$A$1" })
+		})
+		const result = converted(await convertSheet(source, "xlsx", "ods"))
+		const back = await readOds(result.bytes)
+
+		expect([0, 1, 2, 3, 4].map(col => formulaAt(back, 0, 0, col))).toEqual([
+			'IF(A2="Total",Data!A1,0)',
+			"Data!A1+1",
+			"Data!A1+2",
+			"MAX(1,2)",
+			null
+		])
+	})
+
+	it("takes a name for the one of its own sheet, else the workbook's, beside a dropped one of its spelling", async () => {
+		const convert = async (
+			sheets: Readonly<Record<string, readonly string[]>>,
+			list: readonly (readonly [name: string, sheet: number | null, formula: string])[]
+		): Promise<{ names: string[]; formulas: (string | null)[][]; lost: number[] }> => {
+			const entries = Object.entries(sheets)
+			const result = converted(
+				await convertSheet(
+					buildWorkbook({
+						sheets: entries.map(([name, cells]) => ({ name, body: formulas(cells) })),
+						workbookTail: `<definedNames>${list
+							.map(
+								([name, sheet, formula]) =>
+									`<definedName name="${name}"${sheet === null ? "" : ` localSheetId="${sheet}"`}>${formula}</definedName>`
+							)
+							.join("")}</definedNames>`
+					}),
+					"xlsx",
+					"ods"
+				)
+			)
+			const back = await readOds(result.bytes)
+
+			return {
+				names: back.workbook.definedNames.map(name => `${name.sheet === null ? "" : "own "}${name.name}`).sort(),
+				formulas: entries.map(([, cells], sheet) => cells.map((_, col) => formulaAt(back, sheet, 0, col))),
+				lost: [lossOf(result, "formula"), lossOf(result, "definedName"), lossOf(result, "externalLink")]
+			}
+		}
+
+		// A copied sheet's broken own name beside the workbook's, which others read.
+		for (const broken of ["Copy!#REF!", "[1]X!$A$1"]) {
+			const out = await convert({ S: ["Rate*2", "Twice+1", "Thrice+2"], Copy: ["Rate*2", "Twice+1", "Own+1"] }, [
+				["Rate", null, "S!$J$1"],
+				["Rate", 1, broken],
+				["Twice", null, "Rate*2"],
+				["Thrice", null, "Twice*1.5"],
+				["Own", 1, "Rate*3"]
+			])
+
+			expect(out.names).toEqual(["Rate", "Thrice", "Twice"])
+			expect(out.formulas).toEqual([
+				["Rate*2", "Twice+1", "Thrice+2"],
+				[null, "Twice+1", null]
+			])
+			expect(out.lost).toEqual(broken.startsWith("[") ? [2, 1, 1] : [2, 2, 0])
+		}
+
+		// The other way round: the workbook's dropped, one sheet's own kept.
+		const out = await convert({ S: ["Rate*2", "Twice+1"], Other: ["Rate*2", "Twice+1"] }, [
+			["Rate", null, "[1]X!$A$1"],
+			["Rate", 1, "Other!$J$1"],
+			["Twice", 1, "Rate*2"],
+			["Twice", null, "Rate*4"]
+		])
+
+		expect(out.names).toEqual(["own Rate", "own Twice"])
+		expect(out.formulas).toEqual([
+			[null, null],
+			["Rate*2", "Twice+1"]
+		])
+		expect(out.lost).toEqual([2, 1, 1])
+	})
+
+	it("leaves out validations naming a dropped name, not those whose text spells it", async () => {
+		const rule = (cell: string, formula: string): string =>
+			`<dataValidation type="list" allowBlank="1" sqref="${cell}"><formula1>${formula}</formula1></dataValidation>`
+		const source = buildWorkbook({
+			sheets: [
+				{
+					name: "S",
+					body: `<sheetData/><dataValidations count="3">${rule("A1", "Größe")}${rule("A2", "&quot;Size,amp&quot;")}${rule("A3", "Size")}</dataValidations>`
+				}
+			],
+			workbookTail: names({ Größe: "[1]X!$A$1:$A$3", Size: "[1]X!$A$1:$A$3", amp: "[1]X!$A$1" })
+		})
+		const result = converted(await convertSheet(source, "xlsx", "ods"))
+
+		expect(lossOf(result, "dataValidation")).toBe(2)
+		expect(contentOf(result)).toContain("Size")
+		expect(contentOf(result)).not.toContain("Größe")
+	})
+
+	it("leaves out conditional formats reading a dropped name, not those whose text or unwritten formula names it", async () => {
+		const threshold = (value: string): string =>
+			`<cfRule type="colorScale" priority="5"><colorScale><cfvo type="formula" val="${value}"/><cfvo type="max"/><color rgb="FFFF0000"/><color rgb="FF00FF00"/></colorScale></cfRule>`
+		const source = buildWorkbook({
+			sheets: [
+				{
+					name: "S",
+					body:
+						"<sheetData/>" +
+						'<conditionalFormatting sqref="A1:A3"><cfRule type="expression" dxfId="0" priority="1"><formula>A1&gt;Lim</formula></cfRule><cfRule type="cellIs" operator="greaterThan" dxfId="0" priority="2"><formula>Lim</formula></cfRule></conditionalFormatting>' +
+						`<conditionalFormatting sqref="B1:B3">${threshold("Lim")}</conditionalFormatting>` +
+						'<conditionalFormatting sqref="C1:C3"><cfRule type="expression" dxfId="0" priority="3"><formula>C1="Lim"</formula></cfRule><cfRule type="containsText" operator="containsText" text="x" dxfId="0" priority="4"><formula>NOT(ISERROR(SEARCH(Lim,C1)))</formula></cfRule></conditionalFormatting>' +
+						`<conditionalFormatting sqref="D1:D3">${threshold("Kept")}</conditionalFormatting>`
+				}
+			],
+			workbookTail: names({ Lim: "[1]X!$A$1", Kept: "S!$A$1" })
+		})
+		const result = converted(await convertSheet(source, "xlsx", "ods"))
+		const content = contentOf(result)
+
+		expect(lossOf(result, "conditionalFormat")).toBe(3)
+		expect(content.match(/<calcext:condition /g)).toHaveLength(2)
+		expect(content).toContain("contains-text(")
+		expect(content.match(/<calcext:color-scale>/g)).toHaveLength(1)
+		expect(content).toContain('calcext:value="Kept"')
+	})
+
+	it("writes a number threshold of a reference or name as a formula, and leaves out what LibreOffice has no form for", async () => {
+		const threshold = (cell: string, type: string, value: string): string =>
+			`<conditionalFormatting sqref="${cell}"><cfRule type="colorScale" priority="1"><colorScale><cfvo type="${type}" val="${value}"/><cfvo type="max"/><color rgb="FFFF0000"/><color rgb="FF00FF00"/></colorScale></cfRule></conditionalFormatting>`
+		const source = buildWorkbook({
+			sheets: [
+				{
+					name: "S",
+					body:
+						"<sheetData/>" +
+						threshold("A1:A3", "num", "Lim") +
+						threshold("B1:B3", "num", "$C$1") +
+						threshold("D1:D3", "num", "-1.5E3") +
+						threshold("E1:E3", "percent", "$C$1") +
+						threshold("F1:F3", "percentile", "20")
+				}
+			],
+			workbookTail: names({ Lim: "[1]X!$A$1" })
+		})
+		const result = converted(await convertSheet(source, "xlsx", "ods"))
+
+		expect(lossOf(result, "conditionalFormat")).toBe(2)
+		expect(
+			[...contentOf(result).matchAll(/<calcext:color-scale-entry calcext:value="([^"]*)" calcext:type="(?!max)([^"]*)"/g)].map(
+				([, value, type]) => [value, type]
+			)
+		).toEqual([
+			["[.$C$1]", "formula"],
+			["-1.5E3", "number"],
+			["20", "percentile"]
+		])
+	})
+
+	for (const type of ["xlMacrosheet", "dialogsheet"])
+		it(`converts a workbook whose names, formulas, validations and formats name a sheet left out (${type})`, async () => {
+			const root = type === "dialogsheet" ? "dialogsheet" : "xm:macrosheet"
+			const source = buildWorkbook({
+				sheets: [
+					{
+						name: "Mac",
+						type,
+						xml: `<${root} xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"><sheetData/></${root}>`
+					},
+					{
+						name: "Data",
+						body:
+							formulas(["Mac!A1+1", "SUM(Into)", "Rate*2", "Mac!Rate"]) +
+							'<conditionalFormatting sqref="A1"><cfRule type="expression" dxfId="0" priority="1"><formula>A1&gt;Mac!$A$1</formula></cfRule></conditionalFormatting>' +
+							'<dataValidations count="1"><dataValidation type="list" sqref="B1"><formula1>Mac!$A$1:$A$3</formula1></dataValidation></dataValidations>'
+					}
+				],
+				workbookTail:
+					"<definedNames>" +
+					'<definedName name="_xlnm.Print_Titles" localSheetId="0">Mac!$1:$1</definedName>' +
+					'<definedName name="Into">Mac!$A$1</definedName>' +
+					'<definedName name="Rate" localSheetId="0">Data!$A$1</definedName>' +
+					'<definedName name="Rate">Data!$A$2</definedName>' +
+					"</definedNames>"
+			})
+			const result = converted(await convertSheet(source, "xlsx", "ods"))
+			const back = await readOds(result.bytes)
+
+			expect(back.workbook.definedNames.map(name => [name.name, name.sheet, name.formula])).toEqual([["Rate", null, "Data!$A$2"]])
+			expect([0, 1, 2, 3].map(col => formulaAt(back, 0, 0, col))).toEqual([null, null, "Rate*2", null])
+			expect(lossOf(result, "formula")).toBe(3)
+			expect(lossOf(result, "definedName")).toBe(2)
+			expect(lossOf(result, "conditionalFormat")).toBe(1)
+			expect(lossOf(result, "dataValidation")).toBe(1)
+			expect(contentOf(result)).not.toContain("Mac")
+		})
+
+	it("writes an ISO 8601 cell of no full date as the text it shows, its formula kept", async () => {
+		const source = buildWorkbook({
+			sheets: [
+				{
+					name: "S",
+					body:
+						'<sheetData><row r="1"><c r="A1" t="d"><v>12:30:00</v></c><c r="B1" t="d"><f>A1</f><v>PT5H_x0001_</v></c>' +
+						'<c r="C1" t="d"><v>2024-05-06T12:00:00</v></c><c r="D1"><v>1</v></c></row></sheetData>'
+				}
+			]
+		})
+		const result = converted(await convertSheet(source, "xlsx", "ods"))
+		const back = await readOds(result.bytes)
+
+		expect(shownRows(back, 0)).toEqual([["12:30:00", "PT5H", "45418.5", "1"]])
+		expect(formulaAt(back, 0, 0, 1)).toBe("A1")
+		expect(result.lossy).toEqual([{ kind: "other", count: 2, sheets: ["S"] }])
+	})
+})
+
+describe("converting Excel 2010 data bars and rules", () => {
+	const ID = "{00000000-0000-4000-8000-00000000000A}"
+	const X14 = 'xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"'
+	const XM = 'xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"'
+	const CF = "{78C0D931-6437-407d-A8EE-F0AAD7539E65}"
+	const bar = (id: string): string =>
+		`<conditionalFormatting sqref="A1:A3"><cfRule type="dataBar" priority="1"><dataBar><cfvo type="min"/><cfvo type="max"/><color rgb="FF638EC6"/></dataBar><extLst><ext uri="{B025F937-C7B1-47D3-B67F-A62EFF666E3E}" ${X14}><x14:id>${id}</x14:id></ext></extLst></cfRule></conditionalFormatting>`
+	const half = (attributes: string): string =>
+		`<x14:conditionalFormatting><x14:cfRule type="dataBar" id="${ID}"><x14:dataBar minLength="0" maxLength="100"${attributes}><x14:cfvo type="autoMin"/><x14:cfvo type="autoMax"/><x14:negativeFillColor rgb="FFFF0000"/><x14:axisColor rgb="FF000000"/></x14:dataBar></x14:cfRule><xm:sqref>A1:A3</xm:sqref></x14:conditionalFormatting>`
+	const icons =
+		'<x14:conditionalFormatting><x14:cfRule type="iconSet" priority="2" id="{0000000B-0000-4000-8000-00000000000B}"><x14:iconSet iconSet="3Stars"><x14:cfvo type="percent"><xm:f>0</xm:f></x14:cfvo></x14:iconSet></x14:cfRule><xm:sqref>B1:B3</xm:sqref></x14:conditionalFormatting>'
+	const sparklines = `<ext uri="{05C60535-1F16-4fd2-B633-F4F36F0B64E0}" ${X14}><x14:sparklineGroups><x14:sparklineGroup><x14:colorSeries rgb="FF376092"/><x14:sparklines><x14:sparkline><xm:f>S!A1:A3</xm:f><xm:sqref>C1</xm:sqref></x14:sparkline></x14:sparklines></x14:sparklineGroup></x14:sparklineGroups></ext>`
+	const convert = async (sections: string, halves: string, other = ""): Promise<{ content: string; lost: number; kinds: string[] }> => {
+		const xml =
+			`<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" ${XM}><sheetData><row r="1"><c r="A1"><v>50</v></c></row></sheetData>` +
+			`${sections}<extLst>${halves === "" ? "" : `<ext uri="${CF}" ${X14}><x14:conditionalFormattings>${halves}</x14:conditionalFormattings></ext>`}${other}</extLst></worksheet>`
+		const result = converted(await convertSheet(buildWorkbook({ sheets: [{ name: "S", xml }] }), "xlsx", "ods"))
+
+		return {
+			content: strFromU8(unzipSync(result.bytes)["content.xml"] ?? new Uint8Array(0)),
+			lost: result.lossy.find(entry => entry.kind === "conditionalFormat")?.count ?? 0,
+			kinds: result.lossy.map(entry => entry.kind)
+		}
+	}
+
+	it("writes a solid bar of automatic ends as LibreOffice's, nothing lost, sparklines beside it", async () => {
+		const { content, kinds } = await convert(bar(ID), half(' gradient="0"'), sparklines)
+
+		expect(content).toContain(
+			'<calcext:data-bar calcext:positive-color="#638ec6" calcext:gradient="false" calcext:negative-color="#ff0000" calcext:axis-color="#000000"><calcext:formatting-entry calcext:value="0" calcext:type="auto-minimum"/><calcext:formatting-entry calcext:value="0" calcext:type="auto-maximum"/></calcext:data-bar>'
+		)
+		expect(content).toContain("calcext:sparkline-group")
+		expect(kinds).toEqual([])
+	})
+
+	it("counts Excel 2010 rules of their own, halves no rule names and bar borders", async () => {
+		expect((await convert(bar(ID), half("") + icons)).lost).toBe(1)
+		expect((await convert("", half("") + icons)).lost).toBe(2)
+		expect((await convert(bar(ID), half(' border="1"'))).lost).toBe(1)
+		expect((await convert(bar(ID), half(' border="0"'))).lost).toBe(0)
+	})
+
+	it("writes the plain bar, one loss, where LibreOffice cannot say its half", async () => {
+		const { content, lost } = await convert(bar(ID), half(' direction="rightToLeft" border="1"'))
+
+		expect(content).toContain(
+			'<calcext:data-bar calcext:positive-color="#638ec6"><calcext:formatting-entry calcext:value="0" calcext:type="minimum"/>'
+		)
+		expect(lost).toBe(1)
+	})
+
+	it("reads booleans spelled as words as their digits", async () => {
+		const rules = (on: string, off: string): string =>
+			`<conditionalFormatting sqref="A1:A3"><cfRule type="iconSet" priority="1"><iconSet iconSet="3Arrows" reverse="${on}"><cfvo type="percent" val="0"/><cfvo type="percent" val="33"/><cfvo type="percent" val="67"/></iconSet></cfRule>` +
+			`<cfRule type="iconSet" priority="2"><iconSet iconSet="3Arrows" showValue="${off}"><cfvo type="percent" val="0"/><cfvo type="percent" val="33"/><cfvo type="percent" val="67"/></iconSet></cfRule>` +
+			`<cfRule type="dataBar" priority="3"><dataBar showValue="${off}"><cfvo type="min"/><cfvo type="max"/><color rgb="FF638EC6"/></dataBar></cfRule>` +
+			`<cfRule type="top10" dxfId="0" priority="4" bottom="${on}" percent="${on}" rank="5"/>` +
+			`<cfRule type="aboveAverage" dxfId="0" priority="5" aboveAverage="${off}" equalAverage="${on}"/></conditionalFormatting>`
+		const words = await convert(rules("true", "false"), "")
+		const digits = await convert(rules("1", "0"), "")
+
+		expect(words.lost).toBe(1)
+		expect(words.content.match(/calcext:show-value="false"/g)).toHaveLength(2)
+		expect(words.content).toContain('calcext:value="bottom-percent(5)"')
+		expect(words.content).toContain('calcext:value="below-equal-average"')
+		expect(words.content).toBe(digits.content)
+	})
+})

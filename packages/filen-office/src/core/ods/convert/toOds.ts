@@ -4,9 +4,10 @@ import { runSliced, type SliceClock } from "../../slicing"
 import { RenderStyleTable } from "../../sheet/session"
 import type { SheetStyles } from "../../sheet/style/resolve"
 import { isAutomaticBackground } from "../../sheet/style/palette"
-import { dateSerial, type DateBase } from "../../sheet/numfmt/date"
-import { decodeCharacterData, decodeUtf8, encodeUtf8, escapeAttribute } from "../../xml/index"
+import { isoSerial, type DateBase } from "../../sheet/numfmt/date"
+import { decodeCharacterData, decodeUtf8, encodeUtf8, escapeAttribute, escapeText } from "../../xml/index"
 import { encodeXstring, XlsxDocument } from "../../xlsx/edit/document"
+import { paragraphRuns } from "../../xlsx/edit/formatRuns"
 import { decodeXstring, SheetStrings } from "../../xlsx/model/strings"
 import { openXlsx } from "../../xlsx/package/open"
 import { XlsxReadError } from "../../xlsx/read/errors"
@@ -40,14 +41,14 @@ import { cellRef, columnName, parseRangeRef } from "../../xlsx/write/text"
 import { SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetRange } from "../../sheet/protocol"
 import { OdfNs } from "../../odf/namespaces"
 import { ofSheetName, openFormula } from "../formula/toOf"
-import { formulaSheets } from "../../sheet/refs/formulaRefs"
+import { formulaNames, formulaSheets } from "../../sheet/refs/formulaRefs"
 import { openOds } from "../open"
 import { odsSource, setOdsSource, type OdsSource } from "../source"
 import { saveOds } from "../write/save"
 import { linkVisits } from "../write/features"
 import { printRanges, PROTECTION_ALLOWS } from "../write/content"
 import { filterRange, FilterRefused } from "../write/filters"
-import { NameRefused, namesPlan } from "../write/names"
+import { NameRefused, namesPlan, scopeSheetName } from "../write/names"
 import { sheetValidationsSteps, ValidationRefused } from "../write/validations"
 import { dataStyles, sameShown } from "../write/dataStyle"
 import { cellStyleProperties } from "../write/styles"
@@ -55,7 +56,7 @@ import { paragraphText, STRICT_ERRORS } from "../write/cells"
 import { tagParts, templateLocale } from "../../templates/locale"
 import { SheetLossyReport, type SheetLossyKind } from "./report"
 import { readSheetTable, resolveStructured, sheetErrorsAsErrors, type SheetTable } from "./structured"
-import { ConditionStyles, sheetConditions } from "./conditional"
+import { ConditionStyles, sheetConditions, type NamesLeftOut } from "./conditional"
 import { PageStyles, type SheetPageMarkup } from "./page"
 import { sheetRef } from "../formula/toXlsx"
 import { DrawingRefused, PackageFiles, sheetFrames } from "./drawings"
@@ -235,6 +236,13 @@ async function prepareSections(
 
 	pages.set(entry.id, page)
 
+	const conditional = (markup: string): void => {
+		const list = conditions.get(entry.id)
+
+		if (list === undefined) conditions.set(entry.id, [declared(markup, root)])
+		else list.push(declared(markup, root))
+	}
+
 	for (const section of model.sections) {
 		const bytes = section.bytes ?? part.subarray(section.start, section.end)
 		const markup = decodeUtf8(bytes)
@@ -278,10 +286,7 @@ async function prepareSections(
 		}
 
 		if (section.name === "conditionalFormatting") {
-			const list = conditions.get(entry.id)
-
-			if (list === undefined) conditions.set(entry.id, [declared(markup, root)])
-			else list.push(declared(markup, root))
+			conditional(markup)
 
 			continue
 		}
@@ -289,13 +294,16 @@ async function prepareSections(
 		// Each table a database range (sheetTables).
 		if (section.name === "tableParts") continue
 
-		// Sparkline groups as calcext:sparkline-groups (sparklines.ts).
+		// Sparkline groups as calcext:sparkline-groups (sparklines.ts), Excel 2010's conditional formats with the others.
 		if (section.name === "extLst") {
 			const groups = readSparklineGroups(markup)
 
 			if (groups.length > 0) sparklines.set(entry.id, [...(sparklines.get(entry.id) ?? []), ...groups])
 
-			for (const kind of extensionKinds(markup)) if (kind !== "sparkline" || groups.length === 0) report.note(kind, entry.name)
+			for (const kind of extensionKinds(markup)) {
+				if (kind === "conditionalFormat") conditional(markup)
+				else if (kind !== "sparkline" || groups.length === 0) report.note(kind, entry.name)
+			}
 
 			continue
 		}
@@ -428,48 +436,6 @@ function decodeEntities(markup: string): string {
 	return decodeCharacterData(bytes, 0, bytes.length, false)
 }
 
-// Runs as paragraphs hold them: a line end is where one paragraph ends and the next begins, which carries no look of
-// its own (text:p, ODF 1.3 Part 3 §5.1.3), so the line ends a run starts with go to the run before it (those before any text
-// to the cell's own, no span's); runs alike are one span.
-function paragraphRuns(runs: readonly XlsxRichRun[]): XlsxRichRun[] {
-	const out: XlsxRichRun[] = []
-
-	for (const run of runs) {
-		const previous = out[out.length - 1]
-		const breaks = /^\n*/.exec(run.text)?.[0].length ?? 0
-
-		// A run of no text shows nothing.
-		if (run.text === "") continue
-
-		if (previous !== undefined && JSON.stringify(previous.font) === JSON.stringify(run.font)) {
-			out[out.length - 1] = { text: previous.text + run.text, font: previous.font }
-
-			continue
-		}
-
-		// Empty paragraphs before the first text are the cell's own, not a span's.
-		if (previous === undefined && breaks > 0 && run.font !== null) {
-			out.push({ text: run.text.slice(0, breaks), font: null })
-
-			if (breaks < run.text.length) out.push({ text: run.text.slice(breaks), font: run.font })
-
-			continue
-		}
-
-		if (previous === undefined || breaks === 0) {
-			out.push(run)
-
-			continue
-		}
-
-		out[out.length - 1] = { text: previous.text + run.text.slice(0, breaks), font: previous.font }
-
-		if (breaks < run.text.length) out.push({ text: run.text.slice(breaks), font: run.font })
-	}
-
-	return out
-}
-
 // A cell's text (as the store holds it, with Excel's _xHHHH_ escapes) as a paragraph can hold it: a character XML 1.0
 // cannot hold (§2.2) is left out, and so is a carriage return, which a paragraph's white space collapses (ODF 1.3
 // Part 3 §6.1.2; before a line feed the line still ends there). Either is reported (`lost`).
@@ -498,32 +464,35 @@ function xmlCharacter(code: number): boolean {
 	return (code >= 0x20 || code === 0x09 || code === 0x0a) && code !== 0xfffe && code !== 0xffff
 }
 
-// A run's font as a span's text style holds it and the reader takes it back (styles/cell.ts textFont): what it shows
-// only, colours as RGB. Outline, shadow, condensed and extended text are left out (reported).
+// A run's font as a span's text style holds it and the reader takes it back (styles/cell.ts textFont): whole
+// (what it does not show is off), colours as RGB. Outline, shadow, condensed and extended text are left out (reported).
 function runFont(font: XlsxFont, colorOf: (color: NonNullable<XlsxFont["color"]>) => number, lost: { value: boolean }): XlsxFont {
 	const out: { -readonly [K in keyof XlsxFont]: XlsxFont[K] } = {}
 
 	if (font.name !== undefined) out.name = font.name
 	if (font.size !== undefined) out.size = font.size
-	if (font.bold === true) out.bold = true
-	if (font.italic === true) out.italic = true
-	if (font.underline !== undefined && font.underline !== "none") out.underline = font.underline.startsWith("double") ? "double" : "single"
-	if (font.strike === true) out.strike = true
+
+	// In the order textFont sets them: runs are compared as JSON.
+	out.bold = font.bold === true
+	out.italic = font.italic === true
+	out.underline =
+		font.underline === undefined || font.underline === "none" ? "none" : font.underline.startsWith("double") ? "double" : "single"
+	out.strike = font.strike === true
 
 	const color = font.color === undefined || font.color.auto === true ? -1 : colorOf(font.color)
 
-	if (color >= 0) out.color = { argb: (0xff000000 | color) >>> 0 }
-	if (font.vertAlign === "superscript" || font.vertAlign === "subscript") out.vertAlign = font.vertAlign
+	out.color = color >= 0 ? { argb: (0xff000000 | color) >>> 0 } : { auto: true }
+	out.vertAlign = font.vertAlign === "superscript" || font.vertAlign === "subscript" ? font.vertAlign : "baseline"
+
 	if (font.outline === true || font.shadow === true || font.condense === true || font.extend === true) lost.value = true
 
 	return out
 }
 
-const DATE_TEXT = /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2}(?:\.\d+)?))?)?/
-
 // Every formula as OpenFormula can say it: shared ones written out at each cell, those it cannot say (and data
-// tables) left as their cached results and reported; t="d" dates as serials; dates before 1900-03-01 a day on (the
-// 1900 date system counts a 1900-02-29, ECMA-376 Part 1 §18.17.4.1; OpenDocument does not).
+// tables) left as their cached results and reported; t="d" dates as serials (one of no full date as its text,
+// reported); dates before 1900-03-01 a day on (the 1900 date system counts a 1900-02-29, ECMA-376 Part 1
+// §18.17.4.1; OpenDocument does not).
 async function prepareCells(
 	workbook: XlsxWorkbook,
 	prep: SheetPrep,
@@ -532,7 +501,7 @@ async function prepareCells(
 	dateCells: (xf: number) => boolean,
 	colorOf: (color: NonNullable<XlsxFont["color"]>) => number,
 	richStrings: Map<number, number>,
-	dropped: ReadonlySet<string>,
+	leftOut: NamesLeftOut,
 	tables: ReadonlyMap<string, SheetTable>
 ): Promise<void> {
 	const { entry, model } = prep
@@ -603,19 +572,18 @@ async function prepareCells(
 				}
 
 				if (kind === CellKind.DATE) {
-					const match = DATE_TEXT.exec(store.strings.text(value))
+					const text = store.strings.text(value)
+					const serial = isoSerial(text, base)
 
-					if (match === null) {
+					if (Number.isNaN(serial)) {
+						value = store.strings.intern(xmlText(text, { value: false }))
+						cellKind = CellKind.INLINE_STRING
 						report.note("other", entry.name)
-
-						continue
+					} else {
+						value = serial
+						cellKind = CellKind.NUMBER
 					}
 
-					const day = dateSerial(Number(match[1] ?? 0), Number(match[2] ?? 1), Number(match[3] ?? 1), base)
-					const seconds = Number(match[4] ?? "0") * 3600 + Number(match[5] ?? "0") * 60 + Number(match[6] ?? "0")
-
-					value = day + seconds / 86400
-					cellKind = CellKind.NUMBER
 					changed = true
 				}
 
@@ -636,16 +604,16 @@ async function prepareCells(
 					let written =
 						formulaKind === FormulaKind.DATA_TABLE
 							? { refused: "data table" }
-							: namesAny(text, dropped)
-								? { refused: "a name not written" }
+							: leftOut(text)
+								? { refused: "a name or sheet not written" }
 								: openFormula(text)
 
 					// What OpenFormula has no form for but names the same cells: a structured reference as its range, a
 					// sheet's #REF! as #REF! (as LibreOffice reads them).
-					if ("refused" in written && formulaKind !== FormulaKind.DATA_TABLE && !namesAny(text, dropped)) {
+					if ("refused" in written && formulaKind !== FormulaKind.DATA_TABLE) {
 						const plain = sheetErrorsAsErrors(text)
 						const resolved = resolveStructured(plain, tables, { sheet: entry.name, row, col }) ?? plain
-						const again = resolved === text ? written : openFormula(resolved)
+						const again = resolved === text || leftOut(resolved) ? written : openFormula(resolved)
 
 						if (!("refused" in again)) {
 							said = resolved
@@ -973,17 +941,28 @@ function blankPadding(code: string): string {
 // --- Names ---
 
 // The defined names OpenDocument holds: a print area on its table, a filter's with its database range, any other
-// as a named range or expression; print titles and the rest Excel defines for itself are reported.
-function prepareNames(workbook: XlsxWorkbook, report: SheetLossyReport, titles: Map<number, string>): Set<string> {
+// as a named range or expression; print titles and the rest Excel defines for itself are reported. Gives what tells
+// a formula of a sheet that names a name dropped here, or a sheet left out.
+function prepareNames(workbook: XlsxWorkbook, report: SheetLossyReport, titles: Map<number, string>): (sheet: number) => NamesLeftOut {
 	const names = workbook.definedNames
-	const sheetName = (sheet: number | null): string =>
-		(workbook.sheets.find(entry => entry.id === sheet) ?? workbook.sheets[0])?.name ?? ""
+	const sheetName = scopeSheetName({ workbook })
 	const kept: XlsxDefinedName[] = []
-	const sheets = new Set(workbook.sheets.map(entry => entry.name.toUpperCase()))
+	const written = workbook.sheets.filter(entry => entry.kind === "worksheet")
+	const ids = new Set(written.map(entry => entry.id))
+	const sheets = new Set(written.map(entry => entry.name.toUpperCase()))
+	const dropped = new Set<XlsxDefinedName>()
 
 	for (const name of names) {
 		const upper = name.name.toUpperCase()
 		const scope = name.sheet === null ? undefined : sheetName(name.sheet)
+
+		// A name of a sheet left out goes with it. Without its sheet, a formula elsewhere means another name by it: it is
+		// none of those dropped.
+		if (name.sheet !== null && !ids.has(name.sheet)) {
+			if (!upper.startsWith("_XLNM.")) report.note("definedName", scope)
+
+			continue
+		}
 
 		if (upper === "_XLNM._FILTERDATABASE") {
 			kept.push(name)
@@ -993,7 +972,10 @@ function prepareNames(workbook: XlsxWorkbook, report: SheetLossyReport, titles: 
 
 		if (upper === "_XLNM.PRINT_AREA") {
 			if (name.sheet !== null && printRanges(name.formula, sheetName(name.sheet)) !== undefined) kept.push(name)
-			else report.note("pageSetup", scope)
+			else {
+				report.note("pageSetup", scope)
+				dropped.add(name)
+			}
 
 			continue
 		}
@@ -1008,6 +990,7 @@ function prepareNames(workbook: XlsxWorkbook, report: SheetLossyReport, titles: 
 
 		if (upper.startsWith("_XLNM.")) {
 			report.note(upper === "_XLNM.PRINT_TITLES" ? "pageSetup" : "definedName", scope)
+			dropped.add(name)
 
 			continue
 		}
@@ -1016,6 +999,7 @@ function prepareNames(workbook: XlsxWorkbook, report: SheetLossyReport, titles: 
 		// here: OpenDocument would take it for a sheet of this one. A 3-D span (Jan:Dec!A1) names both its ends.
 		if (/\[\d+\]/.test(name.formula) || !formulaSheets(name.formula).every(end => sheets.has(end.toUpperCase()))) {
 			report.note(/\[\d+\]/.test(name.formula) ? "externalLink" : "definedName", scope)
+			dropped.add(name)
 
 			continue
 		}
@@ -1023,44 +1007,106 @@ function prepareNames(workbook: XlsxWorkbook, report: SheetLossyReport, titles: 
 		try {
 			namesPlan([name], [], sheetName)
 
-			// ODF 1.3 has no hidden name (table:named-range, ODF 1.3 Part 3 §9.4.12): written shown.
-			if (name.hidden) report.note("definedName", scope)
-
-			kept.push(name.hidden ? { ...name, hidden: false } : name)
+			kept.push(name)
 		} catch (error) {
 			if (!(error instanceof NameRefused)) throw error
 
 			report.note("definedName", scope)
+			dropped.add(name)
 		}
 	}
 
-	const keptNames = new Set(kept.map(name => `${name.sheet ?? ""}\u0000${name.name.toUpperCase()}`))
-	const dropped = new Set(
-		names.filter(name => !keptNames.has(`${name.sheet ?? ""}\u0000${name.name.toUpperCase()}`)).map(name => name.name.toUpperCase())
-	)
+	const meant = namesMeant(workbook, ids)
 
-	spliceAll(names, 0, names.length, kept)
+	for (const name of namesReading(kept, dropped, meant))
+		report.note("definedName", name.sheet === null ? undefined : sheetName(name.sheet))
 
-	return dropped
+	const shown = kept.flatMap(name => {
+		if (dropped.has(name)) return []
+		if (!name.hidden || /^_xlnm\./i.test(name.name)) return [name]
+
+		// ODF 1.3 has no hidden name (table:named-range, ODF 1.3 Part 3 §9.4.12): written shown.
+		report.note("definedName", name.sheet === null ? undefined : sheetName(name.sheet))
+
+		return [{ ...name, hidden: false }]
+	})
+
+	spliceAll(names, 0, names.length, shown)
+
+	const leftOut = new Set(workbook.sheets.flatMap(entry => (entry.kind === "worksheet" ? [] : [entry.name.toUpperCase()])))
+
+	return sheet => formula =>
+		(dropped.size > 0 && meant(formula, sheet).some(name => dropped.has(name))) ||
+		(leftOut.size > 0 && formulaSheets(formula).some(named => leftOut.has(named.toUpperCase())))
+}
+
+// The defined names a formula of a sheet (null for a workbook's name) reads, of the workbook's and those of `sheets`:
+// by each word the name of the sheet it names, else of its own, before the workbook's.
+function namesMeant(workbook: XlsxWorkbook, sheets: ReadonlySet<number>): (formula: string, sheet: number | null) => XlsxDefinedName[] {
+	const scoped = new Map<number | null, Map<string, XlsxDefinedName>>()
+	const ids = new Map(workbook.sheets.map(entry => [entry.name.toUpperCase(), entry.id]))
+
+	for (const name of workbook.definedNames) {
+		if (name.sheet !== null && !sheets.has(name.sheet)) continue
+
+		const own = scoped.get(name.sheet)
+
+		if (own === undefined) scoped.set(name.sheet, new Map([[name.name.toUpperCase(), name]]))
+		else own.set(name.name.toUpperCase(), name)
+	}
+
+	return (formula, sheet) =>
+		formulaNames(formula).flatMap(word => {
+			const scope = word.sheet === null ? sheet : ids.get(word.sheet.toUpperCase())
+			const name = (scope === undefined ? undefined : scoped.get(scope)?.get(word.name)) ?? scoped.get(null)?.get(word.name)
+
+			return name === undefined ? [] : [name]
+		})
+}
+
+// The names of `kept` whose formulas read a name dropped, directly or through one another; added to `dropped`.
+function namesReading(
+	kept: readonly XlsxDefinedName[],
+	dropped: Set<XlsxDefinedName>,
+	meant: (formula: string, sheet: number | null) => XlsxDefinedName[]
+): XlsxDefinedName[] {
+	const reading: XlsxDefinedName[] = []
+
+	if (dropped.size === 0) return reading
+
+	const readers = new Map<XlsxDefinedName, XlsxDefinedName[]>()
+
+	for (const name of kept) {
+		if (/^_xlnm\./i.test(name.name)) continue
+
+		for (const read of meant(name.formula, name.sheet)) {
+			const list = readers.get(read)
+
+			if (list === undefined) readers.set(read, [name])
+			else list.push(name)
+		}
+	}
+
+	// A set visits what is added to it on the way.
+	for (const gone of dropped)
+		for (const name of readers.get(gone) ?? []) {
+			if (dropped.has(name)) continue
+
+			dropped.add(name)
+			reading.push(name)
+		}
+
+	return reading
 }
 
 // --- Validations and filters ---
 
-// Whether a formula names one of `names` (upper case).
-function namesAny(formula: string, names: ReadonlySet<string>): boolean {
-	if (names.size === 0) return false
-
-	for (const match of formula.matchAll(/[A-Za-z_\\][\w.]*/g)) if (names.has(match[0].toUpperCase())) return true
-
-	return false
-}
-
-// Validations as table:content-validation can say them: those it cannot, and those naming a name not written, are
-// left out and reported.
+// Validations as table:content-validation can say them: those it cannot, and those naming a name or sheet not written,
+// are left out and reported.
 async function prepareValidations(
 	prep: SheetPrep,
 	report: SheetLossyReport,
-	dropped: ReadonlySet<string>,
+	leftOut: NamesLeftOut,
 	clock: SliceClock | undefined
 ): Promise<void> {
 	const { entry, model } = prep
@@ -1085,18 +1131,23 @@ async function prepareValidations(
 		}
 	}
 
-	const formulas = (rule: string): string =>
-		[...rule.matchAll(/<(?:\w+:)?formula[12]>([\s\S]*?)<\/(?:\w+:)?formula[12]>/g)].map(match => match[1] ?? "").join(" ")
+	const namesLeftOut = (rule: string): boolean =>
+		[...rule.matchAll(/<(?:\w+:)?formula[12]>([\s\S]*?)<\/(?:\w+:)?formula[12]>/g)].some(match =>
+			leftOut(decodeEntities(match[1] ?? ""))
+		)
 	const open = /^\s*<[^>]*>/.exec(markup)?.[0] ?? ""
 	const close = markup.slice(markup.lastIndexOf("</"))
 	const rules = [...markup.matchAll(/<(?:\w+:)?dataValidation\b(?:[^>]*\/>|[\s\S]*?<\/(?:\w+:)?dataValidation>)/g)].map(match =>
-		// Attribute values as the reader writes them (escapeAttribute), which the rules are compared by.
-		match[0].replace(/^<[^>]*>/, tag =>
-			tag.replace(
-				/(\s[\w:.-]+=)"([^"]*)"/g,
-				(_all, name: string, value: string) => `${name}"${escapeAttribute(attributeValue(value))}"`
+		// Attribute values and formulas as the reader writes them (escapeAttribute, escapeText), which the rules are
+		// compared by.
+		match[0]
+			.replace(/^<[^>]*>/, tag =>
+				tag.replace(
+					/(\s[\w:.-]+=)"([^"]*)"/g,
+					(_all, name: string, value: string) => `${name}"${escapeAttribute(attributeValue(value))}"`
+				)
 			)
-		)
+			.replace(/(<(?:\w+:)?formula[12]>)([^<]*)/g, (_all, tag: string, text: string) => `${tag}${escapeText(decodeEntities(text))}`)
 	)
 	// No rule (a self-closed or empty element, or one holding only extLst): nothing to write or prove.
 	if (rules.length === 0) {
@@ -1145,7 +1196,7 @@ async function prepareValidations(
 					? written
 					: written.replace(/\ssqref="[^"]*"/, ` sqref="${ranges.map(item => item.text).join(" ")}"`)
 
-			if (namesAny(formulas(rule), dropped) || (one && !(await tries(`${open}${rule}${close}`)))) continue
+			if (namesLeftOut(rule) || (one && !(await tries(`${open}${rule}${close}`)))) continue
 
 			for (const item of ranges) held.add(item.range)
 			keep.push(rule)
@@ -1374,9 +1425,9 @@ function prepareFilter(prep: SheetPrep, report: SheetLossyReport): void {
 	if (section?.bytes === null || section?.bytes === undefined) return
 
 	const markup = decodeUtf8(section.bytes)
-	const tries = (text: string): boolean => {
+	const tries = (text: string, exact = false): boolean => {
 		try {
-			filterRange(text, entry.name, "check")
+			filterRange(text, entry.name, "check", exact)
 
 			return true
 		} catch (error) {
@@ -1386,9 +1437,9 @@ function prepareFilter(prep: SheetPrep, report: SheetLossyReport): void {
 		}
 	}
 
+	// A pattern no operator says is written as it is, and reported.
+	if (!tries(markup, true)) report.note("filter", entry.name)
 	if (tries(markup)) return
-
-	report.note("filter", entry.name)
 
 	// The range alone: its buttons stay, its criteria go.
 	const open = /^\s*<[^>]*?(\/?)>/.exec(markup)
@@ -1428,9 +1479,9 @@ function prepareTables(prep: SheetPrep, parts: readonly SheetTablePart[], report
 		if (filter !== null && !filtered) {
 			filtered = true
 
-			const tries = (text: string): boolean => {
+			const tries = (text: string, exact = false): boolean => {
 				try {
-					filterRange(text, entry.name, "check")
+					filterRange(text, entry.name, "check", exact)
 
 					return true
 				} catch (error) {
@@ -1443,7 +1494,7 @@ function prepareTables(prep: SheetPrep, parts: readonly SheetTablePart[], report
 			const bare = open === null ? "" : `${open[0].replace(/\/?>$/, "")}/>`
 			const held = tries(filter) ? filter : bare !== "" && tries(bare) ? bare : null
 
-			if (held !== filter) report.note("filter", entry.name)
+			if (held !== filter || !tries(filter, true)) report.note("filter", entry.name)
 			if (table.totalsRows > 0) report.note("table", entry.name)
 
 			if (held !== null) {
@@ -1739,7 +1790,7 @@ export async function xlsxToOds(source: Uint8Array, options: SheetConvertOptions
 	}
 
 	const titles = new Map<number, string>()
-	const dropped = prepareNames(workbook, report, titles)
+	const leftOut = prepareNames(workbook, report, titles)
 	const tables = new Map<string, SheetTable>()
 	const conditions = new Map<number, string[]>()
 	const pageMarkup = new Map<number, SheetPageMarkup>()
@@ -1752,9 +1803,19 @@ export async function xlsxToOds(source: Uint8Array, options: SheetConvertOptions
 		await prepareSections(workbook, prep, report, comments, tables, conditions, pageMarkup, sheetTables, drawings, pivots, sparklines)
 
 	for (const prep of sheets) {
-		await prepareCells(workbook, prep, report, clock, dateCells, color => probe.styles.color(color), richStrings, dropped, tables)
+		await prepareCells(
+			workbook,
+			prep,
+			report,
+			clock,
+			dateCells,
+			color => probe.styles.color(color),
+			richStrings,
+			leftOut(prep.entry.id),
+			tables
+		)
 		prepareArrays(probe, prep)
-		await prepareValidations(prep, report, dropped, clock)
+		await prepareValidations(prep, report, leftOut(prep.entry.id), clock)
 		prepareFilter(prep, report)
 		appendAll(databaseRanges, prepareTables(prep, sheetTables.get(prep.entry.id) ?? [], report))
 
@@ -1861,7 +1922,7 @@ export async function xlsxToOds(source: Uint8Array, options: SheetConvertOptions
 
 	for (const prep of sheets) {
 		const { entry, model } = prep
-		const written = sheetConditions(conditions.get(entry.id) ?? [], entry.name, conditionStyles)
+		const written = sheetConditions(conditions.get(entry.id) ?? [], entry.name, conditionStyles, leftOut(entry.id))
 		const page = pageStyles.sheet(pageMarkup.get(entry.id) ?? NO_PAGE, titles.get(entry.id) ?? null)
 		const view = new SheetView(probe, model)
 		// Print titles are rows (columns) of one outline level, as table:table-header-rows hold no group.

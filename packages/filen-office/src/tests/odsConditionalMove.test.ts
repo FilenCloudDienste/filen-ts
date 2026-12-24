@@ -282,6 +282,67 @@ describe("ODS conditional formats moved with the cells", () => {
 		session.close()
 	})
 
+	it("moves a rule the model cannot show with its cells when other rules are written anew", async () => {
+		const year = '<calcext:date-is calcext:date="this-year" calcext:style="Bad"/>'
+		const unknown =
+			'<calcext:condition calcext:apply-style-name="Good" calcext:value="formula-is(ORG.LIBREOFFICE.FOO([.C3]))" calcext:base-cell-address="S.C1"/>'
+		const { session, sheet } = await open({
+			styles: STYLES,
+			body: table(
+				"S",
+				ROWS + FORMATS.replace("</calcext:conditional-format>", `${year}${unknown}</calcext:conditional-format>`),
+				COLUMNS
+			)
+		})
+
+		await ok(session, { type: "axis.insert", sheet, axis: "rows", at: 0, count: 1 })
+		await ok(session, {
+			type: "conditionalFormat.clear",
+			sheet,
+			ranges: [{ startRow: 1, startCol: 0, endRow: 6, endCol: 0 }]
+		})
+
+		const written = formats(await saved(session))
+
+		expect(written).not.toContain("icon-set")
+		expect(written).toMatch(
+			/target-range-address="S\.C2:S\.C7">(?:<calcext:condition [^>]*(?:>3"|>[^>]*)[^>]*\/>){2}<calcext:date-is calcext:date="this-year" calcext:style="Bad"\/><calcext:condition calcext:apply-style-name="Good" calcext:value="formula-is\(ORG\.LIBREOFFICE\.FOO\(\[\.C4\]\)\)" calcext:base-cell-address="S\.C2"\/><\/calcext:conditional-format>/
+		)
+
+		// Deleted with every cell of its format.
+		await ok(session, { type: "axis.delete", sheet, axis: "cols", at: 2, count: 1 })
+
+		expect(formats(await saved(session))).not.toContain("this-year")
+		session.close()
+	})
+
+	it("deletes the cells and sheets a rule the model cannot show names, its references to them #REF!", async () => {
+		const rules = (first: string, other: string, last: string): string =>
+			`<calcext:condition calcext:apply-style-name="Bad" calcext:value="begins-with(${first}&amp;&quot;[.$B$1]&quot;&amp;${other}&amp;${last})" calcext:base-cell-address="S.A1"/>` +
+			'<calcext:condition calcext:apply-style-name="Good" calcext:value="&gt;3" calcext:base-cell-address="S.A1"/>' +
+			`<calcext:icon-set calcext:icon-set-type="3Stars"><calcext:formatting-entry calcext:value="0" calcext:type="percent"/><calcext:formatting-entry calcext:value="${first}" calcext:type="formula"/><calcext:formatting-entry calcext:value="${last}" calcext:type="formula"/></calcext:icon-set>`
+		const format = (cells: string, content: string): string =>
+			`<calcext:conditional-formats><calcext:conditional-format calcext:target-range-address="${cells}">${content}</calcext:conditional-format></calcext:conditional-formats>`
+		const other = "[$'It''s ]'.A1]"
+		const { session, sheet } = await open({
+			styles: STYLES,
+			body: table("S", ROWS + format("S.A1:S.A6", rules("[.$B$1]", other, "[.$B$5]")), COLUMNS) + table("It's ]", ROWS)
+		})
+
+		await ok(session, { type: "axis.delete", sheet, axis: "rows", at: 0, count: 2 })
+
+		expect(formats(await saved(session))).toBe(decoded(format("S.A1:S.A4", rules("#REF!", other, "[.$B$3]"))))
+
+		await ok(session, { type: "axis.delete", sheet, axis: "cols", at: 1, count: 1 })
+
+		expect(formats(await saved(session))).toBe(decoded(format("S.A1:S.A4", rules("#REF!", other, "#REF!"))))
+
+		await ok(session, { type: "sheet.delete", sheet: sheet + 1 })
+
+		expect(formats(await saved(session))).toBe(decoded(format("S.A1:S.A4", rules("#REF!", "#REF!", "#REF!"))))
+		session.close()
+	})
+
 	it("decides a row insert on a sheet of many formats within budget", async () => {
 		const many = Array.from(
 			{ length: 400 },
