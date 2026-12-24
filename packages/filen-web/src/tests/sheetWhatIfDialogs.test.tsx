@@ -280,6 +280,78 @@ describe("a scenario's form", () => {
 		expect("refused" in state ? null : state.scenarios[0]?.cells.map(cell => cell.value)).toEqual(["Rate", "7"])
 	})
 
+	it("shows and keeps the line breaks of a comment", async () => {
+		const opened = await open()
+
+		await opened.model.command({
+			type: "scenario.set",
+			sheet: opened.sheet,
+			index: null,
+			scenario: {
+				name: "Best case",
+				comment: "Created by Ann\nModified by Ann",
+				locked: false,
+				hidden: false,
+				cells: [{ row: 0, col: 1 }],
+				values: ["7"]
+			}
+		})
+		opened.start("scenarios")
+		fireEvent.click(await screen.findByRole("option", { name: "Best case" }))
+		press(preview.previewSheetScenarioEdit)
+		await screen.findByText(preview.previewSheetScenarioEditTitle)
+		expect(value(preview.previewSheetScenarioComment)).toBe("Created by Ann\nModified by Ann")
+		type(preview.previewSheetScenarioComment, "Created by Ann\nModified by Bob")
+		await next()
+		press(preview.previewSheetScenarioSave)
+		await screen.findByRole("option", { name: "Best case" })
+
+		const state = await opened.model.session.query("scenario.list", { sheet: opened.sheet })
+
+		expect("refused" in state ? null : state.scenarios[0]?.comment).toBe("Created by Ann\nModified by Bob")
+	})
+
+	it("shows and keeps the line breaks of a value", async () => {
+		const opened = await open()
+
+		await opened.model.command({
+			type: "scenario.set",
+			sheet: opened.sheet,
+			index: null,
+			scenario: {
+				name: "Best case",
+				comment: "",
+				locked: false,
+				hidden: false,
+				cells: [
+					{ row: 0, col: 0 },
+					{ row: 0, col: 1 }
+				],
+				values: ["Rate\nper year", "7"]
+			}
+		})
+		opened.start("scenarios")
+		fireEvent.click(await screen.findByRole("option", { name: "Best case" }))
+		press(preview.previewSheetScenarioEdit)
+		await screen.findByText(preview.previewSheetScenarioEditTitle)
+		await next()
+		expect(value("A1")).toBe("Rate\nper year")
+		expect(screen.getByLabelText("B1").tagName).toBe("INPUT")
+
+		// The field stays the same one while its text has no line break.
+		const field = screen.getByLabelText("A1")
+
+		type("A1", "Rate")
+		expect(screen.getByLabelText("A1")).toBe(field)
+		type("A1", "Rate\nper month")
+		press(preview.previewSheetScenarioSave)
+		await screen.findByRole("option", { name: "Best case" })
+
+		const state = await opened.model.session.query("scenario.list", { sheet: opened.sheet })
+
+		expect("refused" in state ? null : state.scenarios[0]?.cells.map(cell => cell.value)).toEqual(["Rate\nper month", "7"])
+	})
+
 	it("stays on the values step on a refused value", async () => {
 		const opened = await open()
 

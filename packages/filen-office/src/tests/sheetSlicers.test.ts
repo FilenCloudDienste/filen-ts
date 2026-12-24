@@ -633,6 +633,120 @@ describe("inserting slicers and timelines", () => {
 	})
 })
 
+describe("tables a slicer reads", () => {
+	const toRange = (sheet: number) => ({ type: "table.toRange" as const, sheet, row: 1, col: 0 })
+	const resize = (sheet: number, startCol: number, endCol: number) => ({
+		type: "table.resize" as const,
+		sheet,
+		row: 1,
+		col: 0,
+		range: { startRow: 0, startCol, endRow: 4, endCol }
+	})
+	const locked = { ok: false, refusal: { reason: "structureLocked", detail: "slicerSources" } }
+
+	async function removeSlicer(session: SheetSessionApi, sheet: number): Promise<void> {
+		const object = (await session.layout(sheet)).extensions?.drawings?.objects.find(candidate => candidate.kind === "slicer")
+
+		if (object === undefined) throw new Error("no slicer")
+
+		changeOf(await session.command({ type: "drawing.delete", sheet, objects: [{ key: object.key, stamp: object.stamp }] }))
+	}
+
+	// The slicer's table on "Data", its frame and slicers part on a second sheet.
+	function apart(): Uint8Array {
+		return buildFixture({
+			sheets: [
+				{
+					name: "Data",
+					body: TABLE_BODY.replace('<drawing r:id="rId2"/>', ""),
+					rels: relationship("rId1", "table", "../tables/table1.xml")
+				},
+				{
+					name: "Board",
+					body: '<sheetData/><drawing r:id="rId2"/>',
+					rels:
+						relationship("rId2", "drawing", "../drawings/drawing1.xml") +
+						`<Relationship Id="rId3" Type="${MS_RELS}/slicer" Target="../slicers/slicer1.xml"/>`
+				}
+			],
+			parts: {
+				"xl/tables/table1.xml": { text: tablePart(""), type: TYPES.table },
+				"xl/drawings/drawing1.xml": { text: drawing(SLICER_FRAME("Region", 0)), type: TYPES.drawing },
+				"xl/slicers/slicer1.xml": { text: slicersPart("Region", "Slicer_Region"), type: "application/vnd.ms-excel.slicer+xml" },
+				"xl/slicerCaches/slicerCache1.xml": { text: TABLE_SLICER_CACHE, type: TYPES.slicerCache }
+			}
+		})
+	}
+
+	it("keeps the table and the slicer's column while the slicer is shown, on its sheet or another", async () => {
+		for (const [book, board] of [
+			[tableSlicerBook(), 0],
+			[apart(), 1]
+		] as const) {
+			const opened = await openFixture(book)
+			const { session } = opened
+			const sheet = opened.info.sheets[0]?.id ?? 0
+			const before = unzipSync(await savedBytes(session))
+
+			expect(await session.command(toRange(sheet))).toMatchObject(locked)
+			expect(await session.command(resize(sheet, 1, 1))).toMatchObject(locked)
+			expect(text(unzipSync(await savedBytes(session)), "xl/tables/table1.xml")).toBe(text(before, "xl/tables/table1.xml"))
+
+			// The slicer deleted leaves its parts: they no longer hold the table.
+			await removeSlicer(session, opened.info.sheets[board]?.id ?? 0)
+			changeOf(await session.command(toRange(sheet)))
+			session.close()
+		}
+	})
+
+	it("leaves out a column no slicer filters by", async () => {
+		const { session, sheet } = await open(tableSlicerBook())
+
+		changeOf(await session.command(resize(sheet, 0, 0)))
+		expect((await session.query("slicer.get", { sheet, name: "Region" }))?.refusal).toBeNull()
+		session.close()
+	})
+
+	it("counts an inserted slicer until its insert is undone, and none of another table's", async () => {
+		const { session, sheet } = await open(plainTableBook())
+
+		changeOf(await session.command({ type: "slicer.insert", sheet, row: 2, col: 0, fields: ["Region"], from: FROM }))
+		expect(await session.command(toRange(sheet))).toMatchObject(locked)
+		expect(await session.command(resize(sheet, 1, 1))).toMatchObject(locked)
+		await session.undo()
+		changeOf(await session.command(toRange(sheet)))
+		session.close()
+
+		const files: Record<string, Uint8Array> = unzipSync(tableSlicerBook())
+
+		files["xl/slicerCaches/slicerCache1.xml"] = encodeUtf8(TABLE_SLICER_CACHE.replace('tableId="3"', 'tableId="4"'))
+
+		const others = await open(zipSync(files))
+
+		changeOf(await others.session.command(toRange(others.sheet)))
+		others.session.close()
+	})
+
+	it("counts a slicer shown inside a group", async () => {
+		const files: Record<string, Uint8Array> = unzipSync(tableSlicerBook())
+		const group =
+			"<xdr:twoCellAnchor><xdr:from><xdr:col>8</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>0</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>" +
+			"<xdr:to><xdr:col>11</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>9</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>" +
+			'<xdr:grpSp><xdr:nvGrpSpPr><xdr:cNvPr id="2" name="Group"/><xdr:cNvGrpSpPr/></xdr:nvGrpSpPr><xdr:grpSpPr/>' +
+			'<xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="3" name="Region"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr>' +
+			'<xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/drawing/2010/slicer">' +
+			'<sle:slicer xmlns:sle="http://schemas.microsoft.com/office/drawing/2010/slicer" name="Region"/></a:graphicData></a:graphic></xdr:graphicFrame>' +
+			"</xdr:grpSp><xdr:clientData/></xdr:twoCellAnchor>"
+
+		files["xl/drawings/drawing1.xml"] = encodeUtf8(drawing(group))
+
+		const { session, sheet } = await open(zipSync(files))
+
+		expect(await session.command(toRange(sheet))).toMatchObject(locked)
+		session.close()
+	})
+})
+
 // --- Reading ---
 
 describe("slicer lists", () => {

@@ -1,6 +1,7 @@
 import { decodeUtf8, encodeUtf8, escapeAttribute, parseXml, type XmlDocument } from "../../xml/index"
+import { isoSerial } from "../../sheet/numfmt/date"
+import { decodeXstring } from "../model/strings"
 import { childByLocal, childElements } from "../refs/markup"
-import { isoSerial } from "../pivot/parts"
 
 // Slicers and timelines as SpreadsheetML 2010 and 2013 write them ([MS-XLSX] 2.6.x): a sheet's slicers part lists
 // the slicers it shows (CT_Slicer: name, cache, caption, columns), its timelines part its timelines (CT_Timeline); a
@@ -87,6 +88,13 @@ function attribute(document: XmlDocument, node: number, name: string): string | 
 	return node < 0 ? undefined : document.attribute(node, name)
 }
 
+// An ST_Xstring attribute as the text it stands for.
+function textAttribute(document: XmlDocument, node: number, name: string): string | undefined {
+	const value = attribute(document, node, name)
+
+	return value === undefined ? undefined : decodeXstring(value)
+}
+
 function integer(value: string | undefined, fallback: number): number {
 	return value !== undefined && /^\s*-?\d+\s*$/.test(value) ? Number(value) : fallback
 }
@@ -120,7 +128,7 @@ export function readSlicers(bytes: Uint8Array): SlicerView[] {
 	const { document, root } = read
 
 	return named(document, root, "slicer").flatMap(node => {
-		const name = attribute(document, node, "name")
+		const name = textAttribute(document, node, "name")
 		const cache = attribute(document, node, "cache")
 
 		if (name === undefined || cache === undefined) return []
@@ -129,7 +137,7 @@ export function readSlicers(bytes: Uint8Array): SlicerView[] {
 			{
 				name,
 				cache,
-				caption: attribute(document, node, "caption") ?? name,
+				caption: textAttribute(document, node, "caption") ?? name,
 				showCaption: flag(attribute(document, node, "showCaption"), true),
 				columns: Math.max(1, Math.min(20_000, integer(attribute(document, node, "columnCount"), 1))),
 				rowHeight: Math.max(0, integer(attribute(document, node, "rowHeight"), 241_300)),
@@ -148,7 +156,7 @@ export function readTimelines(bytes: Uint8Array): TimelineView[] {
 	const { document, root } = read
 
 	return named(document, root, "timeline").flatMap(node => {
-		const name = attribute(document, node, "name")
+		const name = textAttribute(document, node, "name")
 		const cache = attribute(document, node, "cache")
 
 		if (name === undefined || cache === undefined) return []
@@ -159,7 +167,7 @@ export function readTimelines(bytes: Uint8Array): TimelineView[] {
 			{
 				name,
 				cache,
-				caption: attribute(document, node, "caption") ?? name,
+				caption: textAttribute(document, node, "caption") ?? name,
 				level: (level >= 0 && level <= 3 ? level : 2) as TimelineLevel,
 				showHeader: flag(attribute(document, node, "showHeader"), true),
 				showSelectionLabel: flag(attribute(document, node, "showSelectionLabel"), true),
@@ -168,6 +176,12 @@ export function readTimelines(bytes: Uint8Array): TimelineView[] {
 			}
 		]
 	})
+}
+
+// The slicer or timeline a drawing's frame shows. The frame holds the name as plain text (a line break is one, not
+// _x000a_); a frame earlier versions wrote may hold it escaped as the part does.
+export function viewNamed<T extends { readonly name: string }>(views: readonly T[], shown: string): T | undefined {
+	return views.find(view => view.name === shown) ?? views.find(view => view.name === decodeXstring(shown))
 }
 
 function pivotTables(document: XmlDocument, root: number): SlicerPivotTable[] {
@@ -195,7 +209,7 @@ export function readSlicerCache(part: string, bytes: Uint8Array): SlicerCacheRec
 
 	const { document, root } = read
 	const name = attribute(document, root, "name")
-	const sourceName = attribute(document, root, "sourceName")
+	const sourceName = textAttribute(document, root, "sourceName")
 
 	if (name === undefined || sourceName === undefined) return null
 
@@ -262,7 +276,7 @@ export function readTimelineCache(part: string, bytes: Uint8Array, date1904: boo
 
 	const { document, root } = read
 	const name = attribute(document, root, "name")
-	const sourceName = attribute(document, root, "sourceName")
+	const sourceName = textAttribute(document, root, "sourceName")
 
 	if (name === undefined || sourceName === undefined) return null
 

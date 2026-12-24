@@ -1,4 +1,4 @@
-import { relativeTarget } from "../../opc/partNames"
+import { partKey, relativeTarget } from "../../opc/partNames"
 import { joinBytes } from "../../opc/pieces"
 import { SHEET_MAX_ROWS, type SheetCommandMap, type SheetId, type SheetRange, type SheetRefusal } from "../../sheet/protocol"
 import {
@@ -13,23 +13,28 @@ import { inGrid } from "../../sheet/data/tools"
 import type { AutoFilterColumn } from "../../sheet/filter/autoFilter"
 import { parseCellInput } from "../../sheet/input/cellInput"
 import { builtInTableStyle, type SheetTableLayout, type SheetTablesLayout } from "../../sheet/tables"
+import { formulaTranslator, rewriteFormula } from "../../sheet/refs/formulaRefs"
 import { isNameChar } from "../../sheet/refs/scan"
 import { type Slicing } from "../../slicing"
 import { XmlEditor, XmlError, decodeUtf8, encodeUtf8, escapeAttribute, parseXml, type XmlDocument } from "../../xml/index"
 import { resolveStructured, type SheetTable } from "../../ods/convert/structured"
 import { AnnotationWrites, DECLARATION, freePartName, partFolder } from "../comments/parts"
 import type { SheetStore } from "../model/store"
-import { decodeXstring } from "../model/strings"
+import { decodeXstring, xstringAttribute } from "../model/strings"
 import { CellKind, FormulaKind, type XlsxSheetModel } from "../model/types"
 import { RefRefused } from "../refs/catalogue"
 import { childByLocal, childElements, editMarkup } from "../refs/markup"
 import { intersects } from "../refs/moveRefs"
+import { slicerSource } from "../refs/parts"
 import { formatRef, parseRef } from "../refs/sqref"
 import { refState } from "../refs/state"
+import { rewriteStructured } from "../refs/structured"
 import { tablePart, withoutTableParts, type TableInfo } from "../refs/tables"
+import { drawnSlicerCaches, partsOfType } from "../slicers/drawn"
+import { SLICER_CACHE_TYPE } from "../slicers/parts"
 import { namespacesOf, relationshipType } from "../write/namespaces"
 import { setCells } from "./cells"
-import { encodeXstring, type XlsxDocument } from "./document"
+import type { XlsxDocument } from "./document"
 import { filterOff, loadTables, sheetFilterRange, sheetTables, type FilterTable } from "./filter"
 import { usedIds } from "./sheetCopy"
 import { shiftCells } from "./shiftCells"
@@ -44,8 +49,9 @@ import { meetsPivot } from "./sort"
 // above the cells (the cells below shift down). A table cannot overlap another table, merged cells, a multi-cell
 // array formula or a pivot table; the sheet's own autofilter over it is turned off first. Converting a table back
 // makes its cells plain: its filter is turned off, the part goes, and structured references to it in cell formulas
-// become the cell references they name; one named elsewhere (a defined name, a conditional format, a validation, a
-// pivot table's source) is refused.
+// become the cell references they name, in other tables' column and totals formulas too (one that names a row of it is
+// taken out); one named elsewhere (a defined name, a conditional format, a validation, a pivot table's source) or read
+// by a slicer still shown is refused.
 
 const TABLE_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml"
 // Excel's default for a new table.
@@ -182,14 +188,9 @@ function headerNames(
 	return { names, writes }
 }
 
-// A column name as the table part holds it: _xHHHH_ escapes for what XML cannot (a line break among them).
-function columnNameMarkup(name: string): string {
-	return escapeAttribute(encodeXstring(name).replace(/\n/g, "_x000a_"))
-}
-
 function tableMarkup(main: string, id: number, name: string, ref: SheetRange, columns: readonly string[]): string {
 	const range = formatRef(ref)
-	const items = columns.map((column, k) => `<tableColumn id="${String(k + 1)}" name="${columnNameMarkup(column)}"/>`).join("")
+	const items = columns.map((column, k) => `<tableColumn id="${String(k + 1)}" name="${xstringAttribute(column)}"/>`).join("")
 
 	return (
 		`${DECLARATION}<table xmlns="${main}" id="${String(id)}" name="${escapeAttribute(name)}" displayName="${escapeAttribute(name)}" ` +
@@ -398,12 +399,15 @@ function namesTable(text: string, upper: string): boolean {
 	return false
 }
 
-// Whether a pivot cache reads the table by name (worksheetSource name).
+// Whether a pivot cache reads the table by name (worksheetSource name, a consolidation's rangeSet name).
 async function pivotReads(document: XlsxDocument, upper: string): Promise<boolean> {
 	const workbook = document.workbook
 	const reads = (bytes: Uint8Array): boolean => {
-		for (const match of decodeUtf8(bytes).matchAll(/<(?:\w+:)?worksheetSource\b[^>]*\sname="([^"]*)"/g))
-			if (decodeXstring(match[1] ?? "").toUpperCase() === upper) return true
+		for (const match of decodeUtf8(bytes).matchAll(/<(?:\w+:)?(worksheetSource|rangeSet)\b[^>]*\sname="([^"]*)"[^>]*>/g)) {
+			// A range of another workbook (r:id) names nothing here.
+			if (match[1] === "rangeSet" && /\s\w+:id="/.test(match[0])) continue
+			if (decodeXstring(match[2] ?? "").toUpperCase() === upper) return true
+		}
 
 		return false
 	}
@@ -444,6 +448,62 @@ async function boundTable(document: XlsxDocument, info: TableInfo): Promise<bool
 	return (type !== undefined && type !== "worksheet") || (await ownsParts(document, info))
 }
 
+// Whether a slicer some sheet still shows filters the table, by one of `columns` (their ids; null: by any).
+async function slicerReads(document: XlsxDocument, table: TableInfo, columns: ReadonlySet<number> | null): Promise<boolean> {
+	const state = refState(document.workbook)
+	const caches: string[] = []
+
+	for (const part of partsOfType(document, SLICER_CACHE_TYPE)) {
+		const bytes = await state.partBytes(part)
+		const source = bytes === null ? null : slicerSource(bytes, part).table
+
+		if (source !== null && source.id === table.id && (columns === null || columns.has(source.column))) caches.push(partKey(part))
+	}
+
+	if (caches.length === 0) return false
+
+	const drawn = await drawnSlicerCaches(document)
+
+	return caches.some(cache => drawn.has(cache))
+}
+
+// Another table's part (on the sheet named `sheet`) with its column and totals formulas naming the converted table as
+// cell references: null when none names it. A formula for a whole column cannot say "this row" of cells that are no
+// table's: that one is taken out, as is a custom total that cannot be said.
+function withoutTableNamed(other: FilterTable, sheet: string, map: ReadonlyMap<string, SheetTable>, upper: string): Uint8Array | null {
+	const { xml, editor, root } = partEdit(other)
+	const { ref, totalsRows } = other.info
+	const gone = new Map([[upper, { deleted: true } as const]])
+
+	columnNodes(xml, root).forEach((node, k) => {
+		for (const [local, row] of [
+			["calculatedColumnFormula", -1],
+			["totalsRowFormula", totalsRows > 0 ? ref.endRow : -1]
+		] as const) {
+			const formula = childByLocal(xml, node, local)
+			const text = formula < 0 ? "" : xml.textContent(formula)
+
+			// resolveStructured gives null for a formula that does not name the table, too.
+			if (!namesTable(text, upper) || rewriteStructured(text, null, gone) === text) continue
+
+			const resolved = resolveStructured(text, map, { sheet, row, col: ref.startCol + k }, upper)
+
+			if (resolved !== null) {
+				editor.setText(formula, resolved)
+
+				continue
+			}
+
+			editor.remove(formula)
+
+			if (local === "totalsRowFormula" && xml.attribute(node, "totalsRowFunction") === "custom")
+				editor.removeAttribute(node, "totalsRowFunction")
+		}
+	})
+
+	return editor.changed ? editor.serialize() : null
+}
+
 export async function tableToRange(
 	document: XlsxDocument,
 	sheet: SheetId,
@@ -480,6 +540,7 @@ export async function tableToRange(
 
 		if (workbook.definedNames.some(defined => namesTable(defined.formula, upper))) return refused("structureLocked", "definedNames")
 		if (await pivotReads(document, upper)) return refused("pivot")
+		if (await slicerReads(document, info, null)) return refused("structureLocked", "slicerSources")
 
 		const state = refState(workbook)
 
@@ -497,11 +558,19 @@ export async function tableToRange(
 		const map = new Map([[upper, sheetTable]])
 		// The cells whose formulas name it, per sheet, with their formulas as cell references.
 		const rewrites = new Map<SheetId, { rows: number[]; cols: number[]; inputs: string[] }>()
+		// The other tables whose stored formulas name it, their parts rewritten.
+		const tableParts: { readonly info: TableInfo; readonly bytes: Uint8Array }[] = []
 
 		for (const entry of workbook.sheets) {
 			const other = entry.model
 
 			if (other === null || entry.kind !== "worksheet") continue
+
+			for (const candidate of await loadTables(document, other)) {
+				const bytes = candidate.info.part === info.part ? null : withoutTableNamed(candidate, entry.name, map, upper)
+
+				if (bytes !== null) tableParts.push({ info: candidate.info, bytes })
+			}
 
 			for (const name of ["conditionalFormatting", "dataValidations", "extLst"])
 				if (state.sectionMarkup(other, name).some(markup => namesTable(markup, upper))) return refused("structureLocked", name)
@@ -563,6 +632,8 @@ export async function tableToRange(
 		)
 		parts.removePart(info.part, info.contentType)
 
+		for (const other of tableParts) parts.setPart(other.info.part, other.info.contentType, other.bytes)
+
 		const report = (sink: SheetChangeSink): void => {
 			document.structureChanged()
 			sink.layout(sheet)
@@ -610,14 +681,15 @@ export async function tableToRange(
 // As Excel's Table Design tab (support.microsoft.com, "Resize a table by adding or removing rows and columns", "Total
 // the data in an Excel table", "Format an Excel table"). Resizing keeps the table's first row and must overlap it;
 // columns it gains take their header cells' texts as names (made unique, a blank one "ColumnN") and those it loses
-// go only when no formula names them. Rows it gains below take the calculated columns' formulas. A table showing a
-// totals row keeps its rows: the totals row is turned off first. The totals row, turned on, takes the row below
-// (the cells there shift down when any holds something) and shows each column's remembered total (totalsRowLabel,
-// totalsRowFunction as SUBTOTAL over the column, totalsRowFormula), else "Total" in the first column and a sum (a
-// count for a column of no numbers) in the last; turned off, its cells are cleared and the totals are remembered.
-// The header row, turned off, is cleared and its filter buttons go; turned on, it takes the row above (the table
-// shifts down when that row is not free) and shows the column names with filter buttons. A table bound to a query or
-// an XML map is neither resized nor given or rid of its header row. A filter is kept through a resize.
+// go only when no formula names them and no slicer still shown filters by them. Rows it gains below take the
+// calculated columns' formulas. A table showing a totals row keeps its rows: the totals row is turned off first. The
+// totals row, turned on, takes the row below (the cells there shift down when any holds something) and shows each
+// column's remembered total (totalsRowLabel, totalsRowFunction as SUBTOTAL over the column, totalsRowFormula), else
+// "Total" in the first column and a sum (a count for a column of no numbers) in the last; turned off, its cells are
+// cleared and the totals are remembered. The header row, turned off, is cleared and its filter buttons go; turned
+// on, it takes the row above (the table shifts down when that row is not free) and shows the column names with
+// filter buttons. A table bound to a query or an XML map is neither resized nor given or rid of its header row. A
+// filter is kept through a resize.
 
 // SUBTOTAL's function numbers leaving hidden rows out, by totalsRowFunction (§18.18.86 ST_TotalsRowFunction).
 const SUBTOTAL: Readonly<Record<string, number>> = {
@@ -1213,6 +1285,78 @@ function resizeSort(xml: XmlDocument, editor: XmlEditor, parent: number, body: S
 	else editor.setAttribute(sort, "ref", formatRef(body))
 }
 
+// The rows of a column looked at, from each end, to find the row its stored formula reads from.
+const BASE_ROWS = 500
+
+// A formula with its references' row numbers left out: what a column's cells share whichever row each reads from.
+function withoutRows(formula: string): string {
+	return formula.replace(/([A-Z]\$?)\d+/gi, "$1")
+}
+
+// A formula with every reference lost, as deleting the cells it reads leaves it: what a stored formula that lost some
+// of its references still shares with the column's cells.
+function withoutReferences(formula: string): string {
+	return rewriteFormula(formula, ref => (ref.area === null ? undefined : null))
+}
+
+// A calculated column's formula with the row its relative references read from, `rows` its data rows as they are: the
+// first data row (as Excel stores it), unless its cells say otherwise. Files saved after rows were inserted or deleted
+// at the first data row may hold the formula as a later row's cell had it, or with the deleted row's references as
+// #REF!: then the last two cells of that formula that agree say it, or else the last one of the stored formula's shape
+// (for lost references: one that still has them and is the stored formula otherwise, before one that lost them too).
+function columnFormula(
+	document: XlsxDocument,
+	model: XlsxSheetModel,
+	rows: { readonly start: number; readonly end: number },
+	col: number,
+	formula: string
+): { readonly formula: string; readonly row: number } {
+	const stored = { formula, row: rows.start }
+	const lost = formula.includes("#REF!")
+	const translate = formulaTranslator(formula)
+
+	// Without relative rows it reads the same from every row.
+	if (!lost && translate(1, 0) === formula) return stored
+
+	const store = model.store as SheetStore
+	const textAt = (row: number): string | null => {
+		const slot = store.locate(row, col)
+		const id = slot < 0 ? -1 : store.formula(slot)
+
+		return id < 0 ? null : document.formulaText(model, id, row, col)
+	}
+
+	if (!lost)
+		for (let row = rows.start; row <= Math.min(rows.end, rows.start + BASE_ROWS - 1); row++) {
+			const text = textAt(row)
+
+			if (text !== null && text === translate(row - rows.start, 0)) return stored
+		}
+
+	const shape = withoutRows(formula)
+	const remnant = lost ? withoutReferences(formula) : null
+	let intact: typeof stored | null = null
+	let last: typeof stored | null = null
+	let below: typeof stored | null = null
+
+	for (let row = rows.end; row >= Math.max(rows.start, rows.end - BASE_ROWS + 1); row--) {
+		const text = textAt(row)
+
+		if (text === null) continue
+
+		const same = withoutRows(text) === shape
+
+		if (same) last ??= { formula: text, row }
+		if (lost ? text.includes("#REF!") : !same) continue
+		if (below !== null && formulaTranslator(text)(below.row - row, 0) === below.formula) return below
+		if (intact === null && remnant !== null && withoutReferences(text) === remnant) intact = { formula: text, row }
+
+		below = { formula: text, row }
+	}
+
+	return intact ?? last ?? stored
+}
+
 export function resizeTable(
 	document: XlsxDocument,
 	command: SheetCommandMap["table.resize"],
@@ -1254,6 +1398,8 @@ export function resizeTable(
 			)
 
 			if (named !== null) return named
+			if (await slicerReads(document, found.info, new Set(removed.map(column => column.id))))
+				return { reason: "structureLocked", detail: "slicerSources" }
 		}
 
 		const own = sheetFilterRange(document, model)
@@ -1354,7 +1500,7 @@ export function resizeTable(
 		const keptNodes = nodes.filter(node => !removedIds.has(Number(xml.attribute(node, "id") ?? "0")))
 		let next = table.info.columns.reduce((highest, column) => Math.max(highest, column.id), 0)
 		const columnMarkup = (names: readonly string[]): string =>
-			names.map(name => `<${p}tableColumn id="${String(++next)}" name="${columnNameMarkup(name)}"/>`).join("")
+			names.map(name => `<${p}tableColumn id="${String(++next)}" name="${xstringAttribute(name)}"/>`).join("")
 
 		for (const node of nodes) if (!keptNodes.includes(node)) editor.remove(node)
 
@@ -1395,11 +1541,17 @@ export function resizeTable(
 		const store = model.store as SheetStore
 		const writes: CellWrite[] = []
 
-		for (const { col, formula } of fills)
-			for (let row = gained.start; row <= gained.end; row++) {
-				const slot = store.locate(row, col)
+		if (gained.start <= gained.end)
+			for (const fill of fills) {
+				const rows = { start: old.startRow + table.info.headerRows, end: gained.start - 1 }
+				const { formula, row: base } = columnFormula(document, model, rows, fill.col, fill.formula)
+				const translate = formulaTranslator(formula)
 
-				if (slot < 0 || !filled(store, slot)) writes.push({ row, col, input: `=${formula}` })
+				for (let row = gained.start; row <= gained.end; row++) {
+					const slot = store.locate(row, fill.col)
+
+					if (slot < 0 || !filled(store, slot)) writes.push({ row, col: fill.col, input: `=${translate(row - base, 0)}` })
+				}
 			}
 
 		return writeCells(document, sheet, writes, steps, changes, slicing)

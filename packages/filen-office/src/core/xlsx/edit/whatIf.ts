@@ -25,6 +25,7 @@ import { defineSheetFeature, type SheetChangeSink, type SheetHandled, type Sheet
 import type { Slicing } from "../../slicing"
 import { encodeUtf8, escapeAttribute, parseXml } from "../../xml/index"
 import type { SheetStore } from "../model/store"
+import { decodeXstring, xstringAttribute } from "../model/strings"
 import { CellKind, FormulaFlag, FormulaKind, type XlsxSheetModel } from "../model/types"
 import { childElements } from "../read/styleRecords"
 import { RefRefused } from "../refs/catalogue"
@@ -274,13 +275,13 @@ function readScenarios(markup: string): ScenarioSection {
 				})
 				.join("")
 
-			cells.push({ row: at.row, col: at.col, value: document.attribute(input, "val") ?? "", rest })
+			cells.push({ row: at.row, col: at.col, value: decodeXstring(document.attribute(input, "val") ?? ""), rest })
 		}
 
 		scenarios.push({
-			name: document.attribute(node, "name") ?? "",
-			comment: document.attribute(node, "comment") ?? "",
-			user: document.attribute(node, "user") ?? "",
+			name: decodeXstring(document.attribute(node, "name") ?? ""),
+			comment: decodeXstring(document.attribute(node, "comment") ?? ""),
+			user: decodeXstring(document.attribute(node, "user") ?? ""),
 			locked: flag(document.attribute(node, "locked")),
 			hidden: flag(document.attribute(node, "hidden")),
 			cells
@@ -301,6 +302,7 @@ function scenariosMarkup(section: ScenarioSection, prefix: string): string {
 
 	const tag = (name: string): string => (prefix === "" ? name : `${prefix}:${name}`)
 	const attribute = (name: string, value: string): string => ` ${name}="${escapeAttribute(value)}"`
+	const text = (name: string, value: string): string => ` ${name}="${xstringAttribute(value)}"`
 	let markup = `<${tag("scenarios")}`
 
 	if (section.current >= 0 && section.current < section.scenarios.length) markup += attribute("current", String(section.current))
@@ -310,20 +312,20 @@ function scenariosMarkup(section: ScenarioSection, prefix: string): string {
 	markup += ">"
 
 	for (const scenario of section.scenarios) {
-		markup += `<${tag("scenario")}${attribute("name", scenario.name)}`
+		markup += `<${tag("scenario")}${text("name", scenario.name)}`
 
 		if (scenario.locked) markup += attribute("locked", "1")
 		if (scenario.hidden) markup += attribute("hidden", "1")
 
 		markup += attribute("count", String(scenario.cells.length))
 
-		if (scenario.user !== "") markup += attribute("user", scenario.user)
-		if (scenario.comment !== "") markup += attribute("comment", scenario.comment)
+		if (scenario.user !== "") markup += text("user", scenario.user)
+		if (scenario.comment !== "") markup += text("comment", scenario.comment)
 
 		markup += ">"
 
 		for (const cell of scenario.cells)
-			markup += `<${tag("inputCells")}${attribute("r", cellName(cell.row, cell.col))}${cell.rest}${attribute("val", cell.value)}/>`
+			markup += `<${tag("inputCells")}${attribute("r", cellName(cell.row, cell.col))}${cell.rest}${text("val", cell.value)}/>`
 
 		markup += `</${tag("scenario")}>`
 	}

@@ -1,5 +1,6 @@
 import { escapeAttribute, decodeUtf8, encodeUtf8, parseXml, XmlError, type XmlDocument } from "../../xml/index"
 import type { SheetId, SheetRange } from "../../sheet/protocol"
+import { formulaTranslator } from "../../sheet/refs/formulaRefs"
 import { inBand, shiftRange, straddles, type AxisShift } from "./axis"
 import { refuse } from "./catalogue"
 import { childByLocal, childElements, editMarkup, type RefJob } from "./markup"
@@ -193,6 +194,13 @@ export function rewriteTable(table: TableInfo, shift: TableShift | null, job: Re
 	const { document, editor } = edited
 	const root = document.documentElement()
 
+	const moved = shift?.ref ?? null
+	// Rows gained or lost inside the table: how far its first data row moved.
+	const firstRow =
+		moved !== null && moved.endRow - moved.startRow !== table.ref.endRow - table.ref.startRow
+			? moved.startRow - table.ref.startRow
+			: null
+
 	if (shift !== null && shift.ref !== null && shift.ref !== table.ref) {
 		job.touch("tables")
 		editor.setAttribute(root, "ref", formatRef(shift.ref))
@@ -222,7 +230,9 @@ export function rewriteTable(table: TableInfo, shift: TableShift | null, job: Re
 			for (const formula of childElements(document, column)) {
 				const name = document.localName(formula)
 
-				if (name === "calculatedColumnFormula" || name === "totalsRowFormula") shiftTableFormula(edited, formula, job, table.name)
+				if (name === "calculatedColumnFormula" && firstRow !== null) shiftColumnFormula(edited, formula, job, firstRow)
+				else if (name === "calculatedColumnFormula" || name === "totalsRowFormula")
+					shiftTableFormula(edited, formula, job, table.name)
 			}
 		}
 
@@ -252,12 +262,25 @@ export function rewriteTable(table: TableInfo, shift: TableShift | null, job: Re
 
 function shiftTableFormula(edited: ReturnType<typeof editMarkup>, node: number, job: RefJob, table: string): void {
 	const text = edited.document.textContent(node)
-	const next = job.formulas.shift(text, job.own, table)
 
-	if (next !== text) {
-		job.touch("tableColumns")
-		edited.editor.setText(node, next)
-	}
+	setTableFormula(edited, node, job, text, job.formulas.shift(text, job.own, table))
+}
+
+// A calculated column's formula reads from the table's first data row, whichever that is once rows were inserted or
+// deleted among the table's own: its relative references stay as far from it as they were (from every row's cell they
+// move with the cell), its absolute ones follow the edit. `rows`: how far the first data row moved.
+function shiftColumnFormula(edited: ReturnType<typeof editMarkup>, node: number, job: RefJob, rows: number): void {
+	const text = edited.document.textContent(node)
+	const next = job.formulas.shiftName(text, job.own)
+
+	setTableFormula(edited, node, job, text, rows === 0 ? next : formulaTranslator(next)(rows, 0))
+}
+
+function setTableFormula(edited: ReturnType<typeof editMarkup>, node: number, job: RefJob, text: string, next: string): void {
+	if (next === text) return
+
+	job.touch("tableColumns")
+	edited.editor.setText(node, next)
 }
 
 // The tableParts section without the relationships `ids` ("" when none is left).

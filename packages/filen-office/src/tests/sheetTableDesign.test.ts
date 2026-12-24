@@ -388,6 +388,215 @@ describe("table.resize", () => {
 		opened.session.close()
 	})
 
+	// Amount, a running Balance and Next, their column formulas written with plain cell references; its last row `end`.
+	const running = (balance = "SUM($A$2:A2)", next = "A2*2", formulaRows: readonly number[] = [2, 3, 4], end = 4): Fixture => {
+		const row = (n: number): string =>
+			`<row r="${String(n)}"><c r="A${String(n)}"><v>${String(n * 10)}</v></c>` +
+			(formulaRows.includes(n)
+				? `<c r="B${String(n)}"><f>SUM($A$2:A${String(n)})</f><v>0</v></c><c r="C${String(n)}"><f>A${String(n)}*2</f><v>0</v></c>`
+				: "") +
+			"</row>"
+
+		return {
+			sheets: [
+				{
+					name: "One",
+					body:
+						`<sheetData><row r="1">${inline("A1", "Amount")}${inline("B1", "Balance")}${inline("C1", "Next")}</row>` +
+						`${Array.from({ length: end - 1 }, (_, k) => row(k + 2)).join("")}</sheetData><tableParts count="1"><tablePart r:id="rId1"/></tableParts>`,
+					rels: relationship("rId1", "table", "../tables/table1.xml")
+				}
+			],
+			parts: {
+				"xl/tables/table1.xml": {
+					type: TYPES.table,
+					text:
+						`<table xmlns="${MAIN}" id="1" name="Rates" displayName="Rates" ref="A1:C${String(end)}"><tableColumns count="3">` +
+						`<tableColumn id="1" name="Amount"/><tableColumn id="2" name="Balance"><calculatedColumnFormula>${balance}</calculatedColumnFormula></tableColumn>` +
+						`<tableColumn id="3" name="Next"><calculatedColumnFormula>${next}</calculatedColumnFormula></tableColumn></tableColumns></table>`
+				}
+			}
+		}
+	}
+	const formulas = async (opened: SheetOpened): Promise<Record<string, string>> =>
+		Object.fromEntries(
+			[
+				...(parts(await savedBytes(opened.session))["xl/worksheets/sheet1.xml"] ?? "").matchAll(
+					/<c r="([A-Z]+\d+)"[^>]*><f>([^<]*)<\/f>/g
+				)
+			].map(match => [match[1] ?? "", match[2] ?? ""])
+		)
+	const columnFormulas = async (opened: SheetOpened): Promise<string[]> =>
+		[...(await savedTable(opened)).matchAll(/<calculatedColumnFormula>([^<]*)</g)].map(match => match[1] ?? "")
+	const grownTo = (opened: { sheet: number }, endRow: number) => resize(opened, { startRow: 0, startCol: 0, endRow, endCol: 2 })
+
+	it("moves a column formula's relative references to each row gained", async () => {
+		const opened = await open(running())
+
+		ok(await opened.session.command(grownTo(opened, 5)))
+		expect(await formulas(opened)).toMatchObject({ B5: "SUM($A$2:A5)", C5: "A5*2", B6: "SUM($A$2:A6)", C6: "A6*2" })
+		opened.session.close()
+	})
+
+	it("keeps a column formula at the first data row through a row inserted under the header", async () => {
+		const opened = await open(running())
+
+		ok(await opened.session.command({ type: "axis.insert", sheet: opened.sheet, axis: "rows", at: 1, count: 1 }))
+		expect(await columnFormulas(opened)).toEqual(["SUM($A$3:A2)", "A2*2"])
+		ok(await opened.session.command(grownTo(opened, 5)))
+		expect(await formulas(opened)).toMatchObject({ B5: "SUM($A$3:A5)", C5: "A5*2", B6: "SUM($A$3:A6)", C6: "A6*2" })
+		opened.session.close()
+	})
+
+	it("keeps a column formula through the first data row deleted, and through rows inserted above the table", async () => {
+		const opened = await open(running())
+
+		ok(await opened.session.command({ type: "axis.delete", sheet: opened.sheet, axis: "rows", at: 1, count: 1 }))
+		expect(await columnFormulas(opened)).toEqual(["SUM($A$2:A2)", "A2*2"])
+		ok(await opened.session.command(grownTo(opened, 4)))
+		expect(await formulas(opened)).toMatchObject({ B4: "SUM($A$2:A4)", C4: "A4*2", B5: "SUM($A$2:A5)", C5: "A5*2" })
+
+		ok(await opened.session.command({ type: "axis.insert", sheet: opened.sheet, axis: "rows", at: 0, count: 2 }))
+		expect(await columnFormulas(opened)).toEqual(["SUM($A$4:A4)", "A4*2"])
+
+		for (let step = 0; step < 3; step++) ok(await opened.session.undo())
+
+		expect(await columnFormulas(opened)).toEqual(["SUM($A$2:A2)", "A2*2"])
+		opened.session.close()
+	})
+
+	it("keeps a headerless table's column formula through rows deleted above and at its first row", async () => {
+		const source = running()
+		const table = source.parts?.["xl/tables/table1.xml"]
+		const opened = await open({
+			...source,
+			parts: {
+				"xl/tables/table1.xml": {
+					type: TYPES.table,
+					text: (table?.text ?? "").replace('ref="A1:C4"', 'ref="A2:C4" headerRowCount="0"')
+				}
+			}
+		})
+
+		ok(await opened.session.command({ type: "axis.delete", sheet: opened.sheet, axis: "rows", at: 0, count: 2 }))
+		expect(await savedTable(opened)).toContain('ref="A1:C2"')
+		expect(await columnFormulas(opened)).toEqual(["SUM($A$1:A1)", "A1*2"])
+		opened.session.close()
+	})
+
+	it("reads a stored column formula another row's cell holds, or with its references lost, by the column's cells", async () => {
+		// A row inserted under the header, the stored formulas left at the row below it.
+		const shifted = await open(running("SUM($A$2:A3)", "A3*2", [3, 4]))
+
+		ok(await shifted.session.command(grownTo(shifted, 4)))
+		expect(await formulas(shifted)).toMatchObject({ B5: "SUM($A$2:A5)", C5: "A5*2" })
+		shifted.session.close()
+
+		const lost = await open(running("SUM(#REF!)", "#REF!*2"))
+
+		ok(await lost.session.command(grownTo(lost, 4)))
+		expect(await formulas(lost)).toMatchObject({ B5: "SUM($A$2:A5)", C5: "A5*2" })
+		lost.session.close()
+
+		// No cell holds the stored text any more: the cells left agree, next to each other or not.
+		for (const [stored, formulaRows] of [
+			["A2*2", [3, 5]],
+			["A3*2", [4, 5]],
+			["A3*2", [3, 5]],
+			["A3*2", [5]]
+		] as const) {
+			const cleared = await open(running(undefined, stored, formulaRows, 5))
+
+			ok(await cleared.session.command(grownTo(cleared, 5)))
+			expect(await formulas(cleared), `${stored} in ${formulaRows.join()}`).toMatchObject({ C6: "A6*2" })
+			cleared.session.close()
+		}
+
+		// Rows added on top, filled down since: many cells above the one that holds the stored text.
+		const filled = await open(
+			running(
+				undefined,
+				"A702*2",
+				Array.from({ length: 710 }, (_, k) => k + 2),
+				711
+			)
+		)
+
+		ok(await filled.session.command(grownTo(filled, 711)))
+		expect(await formulas(filled)).toMatchObject({ C711: "A711*2", C712: "A712*2" })
+		filled.session.close()
+
+		// A cell of its own at the end is not the column's formula.
+		const exception = running()
+		const sheet = exception.sheets[0]
+		const own = await open({
+			...exception,
+			sheets: [{ ...sheet, name: "One", body: (sheet?.body ?? "").replace("<f>A4*2</f>", "<f>A4*7</f>") }]
+		})
+
+		ok(await own.session.command(grownTo(own, 4)))
+		expect(await formulas(own)).toMatchObject({ C4: "A4*7", C5: "A5*2" })
+		own.session.close()
+	})
+
+	it("reads a stored running balance by the cells that agree, not by the one whose text it is", async () => {
+		// Saved after a row was inserted under the header: the cell below it still reads the balance above the insert.
+		const source = running(undefined, "SUM(C1,A3)", [3, 4, 5], 5)
+		const sheet = source.sheets[0]
+		const body = (sheet?.body ?? "")
+			.replace("<f>A3*2</f>", "<f>SUM(C1,A3)</f>")
+			.replace("<f>A4*2</f>", "<f>SUM(C3,A4)</f>")
+			.replace("<f>A5*2</f>", "<f>SUM(C4,A5)</f>")
+		const opened = await open({ ...source, sheets: [{ ...sheet, name: "One", body }] })
+
+		ok(await opened.session.command(grownTo(opened, 6)))
+		expect(await formulas(opened)).toMatchObject({ C5: "SUM(C4,A5)", C6: "SUM(C5,A6)", C7: "SUM(C6,A7)" })
+		opened.session.close()
+	})
+
+	it("reads a stored column formula whose references are lost by the one cell left with it", async () => {
+		// The first of two data rows deleted, or the other cells cleared since.
+		for (const [formulaRows, end] of [
+			[[2], 2],
+			[[3], 4]
+		] as const) {
+			const opened = await open(running("SUM(#REF!)", "#REF!*2", formulaRows, end))
+
+			ok(await opened.session.command(grownTo(opened, end)))
+			expect(await formulas(opened), String(end)).toMatchObject({
+				[`B${String(end + 1)}`]: `SUM($A$2:A${String(end + 1)})`,
+				[`C${String(end + 1)}`]: `A${String(end + 1)}*2`
+			})
+			opened.session.close()
+		}
+
+		// A reference kept beside the lost one, and one cell alone that holds another formula.
+		for (const [stored, expected] of [
+			["SUM(A1,#REF!)", "SUM(A2,A3)"],
+			["#REF!*7", "#REF!*7"]
+		] as const) {
+			const source = running(undefined, stored, [2], 2)
+			const sheet = source.sheets[0]
+			const body = (sheet?.body ?? "").replace("<f>A2*2</f>", "<f>SUM(A1,A2)</f>")
+			const opened = await open({ ...source, sheets: [{ ...sheet, name: "One", body }] })
+
+			ok(await opened.session.command(grownTo(opened, 2)))
+			expect(await formulas(opened), stored).toMatchObject({ C3: expected })
+			opened.session.close()
+		}
+	})
+
+	it("keeps the stored column formula where the cells left hold another one", async () => {
+		const source = running()
+		const sheet = source.sheets[0]
+		const body = (sheet?.body ?? "").replace(/<f>A(\d)\*2<\/f>/g, "<f>A$1*7</f>")
+		const opened = await open({ ...source, sheets: [{ ...sheet, name: "One", body }] })
+
+		ok(await opened.session.command(grownTo(opened, 4)))
+		expect(await formulas(opened)).toMatchObject({ C4: "A4*7", C5: "A5*2" })
+		opened.session.close()
+	})
+
 	it("drops a column no formula names, and refuses one a formula names", async () => {
 		const opened = await open(fixture())
 

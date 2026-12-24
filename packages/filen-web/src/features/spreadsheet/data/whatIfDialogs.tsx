@@ -1,5 +1,6 @@
 import { useId, useState } from "react"
 import { useTranslation } from "react-i18next"
+import { cn } from "@filen/shared"
 import {
 	cellName,
 	type SheetCellAt,
@@ -17,11 +18,14 @@ import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
+import { FIELD_CONTROL_CLASS } from "@/components/ui/surface"
 import { Check } from "@/features/spreadsheet/data/dataToolsDialogs"
 import { cellsText, scenarioNameTaken, shownNumber, typedCell, typedCells, typedNumber } from "@/features/spreadsheet/data/whatIf.logic"
 
 // Excel's What-If Analysis dialogs (Data tab): Goal Seek and its status, Data Table, and the Scenario Manager with its
 // Add / Edit Scenario and Scenario Values steps.
+
+const TEXTAREA_CLASS = cn("w-full resize-y px-2.5 py-1.5 text-base leading-5 md:text-sm", FIELD_CONTROL_CLASS)
 
 function CellField({
 	id,
@@ -451,8 +455,10 @@ export function ScenarioEditDialog({
 	if (step !== null) {
 		const entries = step.cells.map((cell, index) => {
 			const key = cellName(cell.row, cell.col)
+			const seeded = step.values[index] ?? ""
 
-			return { key, value: typed[key] ?? step.values[index] ?? "" }
+			// By the seeded value, so the field is not swapped while its text is typed.
+			return { key, value: typed[key] ?? seeded, multiline: /[\r\n]/.test(seeded) }
 		})
 
 		return (
@@ -485,20 +491,32 @@ export function ScenarioEditDialog({
 				}}
 			>
 				<div className="flex max-h-[50dvh] flex-col gap-2 overflow-y-auto">
-					{entries.map(({ key, value }, index) => (
+					{entries.map(({ key, value, multiline }, index) => (
 						<div
 							key={key}
 							className="grid grid-cols-[4rem_1fr] items-center gap-2"
 						>
 							<Label htmlFor={`${id}-value-${String(index)}`}>{key}</Label>
-							<Input
-								id={`${id}-value-${String(index)}`}
-								className="leading-5"
-								value={value}
-								onChange={event => {
-									setTyped({ ...typed, [key]: event.target.value })
-								}}
-							/>
+							{multiline ? (
+								<textarea
+									id={`${id}-value-${String(index)}`}
+									value={value}
+									rows={2}
+									className={TEXTAREA_CLASS}
+									onChange={event => {
+										setTyped({ ...typed, [key]: event.target.value })
+									}}
+								/>
+							) : (
+								<Input
+									id={`${id}-value-${String(index)}`}
+									className="leading-5"
+									value={value}
+									onChange={event => {
+										setTyped({ ...typed, [key]: event.target.value })
+									}}
+								/>
+							)}
 						</div>
 					))}
 				</div>
@@ -559,13 +577,18 @@ export function ScenarioEditDialog({
 				{cellsInput.trim() !== "" && cells === null ? (
 					<p className="text-sm text-destructive">{t("previewSheetScenarioCellsInvalid")}</p>
 				) : null}
-				<CellField
-					id={`${id}-comment`}
-					label={t("previewSheetScenarioComment")}
-					value={comment}
-					invalid={false}
-					onChange={setComment}
-				/>
+				<div className="flex flex-col gap-2">
+					<Label htmlFor={`${id}-comment`}>{t("previewSheetScenarioComment")}</Label>
+					<textarea
+						id={`${id}-comment`}
+						value={comment}
+						rows={3}
+						className={TEXTAREA_CLASS}
+						onChange={event => {
+							setComment(event.target.value)
+						}}
+					/>
+				</div>
 				<div
 					role="group"
 					aria-label={t("previewSheetScenarioProtection")}

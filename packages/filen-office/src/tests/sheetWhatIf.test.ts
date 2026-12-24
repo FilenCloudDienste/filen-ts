@@ -393,6 +393,55 @@ describe("Scenarios", () => {
 		session.close()
 	})
 
+	it("reads and writes the escapes of a scenario's texts, a comment's line break among them", async () => {
+		const escaped =
+			'<scenarios><scenario name="Best_x000a_case" count="2" user="Ann_x0009_B" comment="Created by Ann_x000a_Modified by _x005F_x0041_">' +
+			'<inputCells r="A1" val="a_x000a_b" numFmtId="1"/><inputCells r="B1" val="20"/></scenario></scenarios>'
+		const { session, sheet } = await open(CELLS + escaped)
+		const read = async () => {
+			const list = await session.query("scenario.list", { sheet })
+
+			return "refused" in list ? [] : list.scenarios
+		}
+		const [first] = await read()
+
+		expect([first?.name, first?.user, first?.comment, first?.cells[0]?.value]).toEqual([
+			"Best\ncase",
+			"Ann\tB",
+			"Created by Ann\nModified by _x0041_",
+			"a\nb"
+		])
+
+		ok(await session.command({ type: "scenario.show", sheet, index: 0 }))
+		expect(await texts(session, sheet, ["A1"])).toEqual(["a\nb"])
+
+		ok(
+			await session.command({
+				type: "scenario.set",
+				sheet,
+				index: null,
+				scenario: {
+					name: "Plan",
+					comment: "one\ntwo _x0042_",
+					locked: false,
+					hidden: false,
+					cells: [{ row: 0, col: 0 }],
+					values: ["c\nd"]
+				}
+			})
+		)
+		expect((await read())[1]?.comment).toBe("one\ntwo _x0042_")
+
+		const saved = await savedSheet(session)
+
+		expect(saved).toContain(
+			'comment="Created by Ann_x000a_Modified by _x005F_x0041_"><inputCells r="A1" numFmtId="1" val="a_x000a_b"/>'
+		)
+		expect(saved).toContain(
+			'<scenario name="Plan" count="1" comment="one_x000a_two _x005F_x0042_"><inputCells r="A1" val="c_x000a_d"/></scenario>'
+		)
+	})
+
 	it("moves a scenario's changing cells with the rows inserted above them", async () => {
 		const { session, sheet } = await open(CELLS + SCENARIOS)
 

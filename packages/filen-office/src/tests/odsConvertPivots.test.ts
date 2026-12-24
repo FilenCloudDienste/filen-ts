@@ -116,6 +116,20 @@ describe("xlsx to ods: pivot tables", () => {
 		await reopens(result.bytes)
 	})
 
+	it("names a field and a hidden item holding a line break as their cells do", async () => {
+		const cache = cacheOf(RANGE_SOURCE)
+			.replace('name="Region"', 'name="Sales_x000a_region"')
+			.replace('<s v="West"/>', '<s v="We_x000a_st"/>')
+		const table = byRegion({ regionItems: '<item x="0"/><item h="1" x="1"/>' })
+		const result = converted(await convertSheet(workbook(table, RANGE_SOURCE, "", cache), "xlsx", "ods"))
+		const text = content(result)
+
+		expect(text).toContain('table:source-field-name="Sales&#10;region"')
+		expect(text).toContain('<table:data-pilot-member table:name="We&#10;st" table:display="false"/>')
+		expect(pivotLoss(result)).toEqual([])
+		await reopens(result.bytes)
+	})
+
 	it("converts a pivot table over a sheet named as a new spreadsheet's first sheet", async () => {
 		const bytes = buildFixture({
 			sheets: [

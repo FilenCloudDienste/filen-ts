@@ -15,6 +15,7 @@ import { elementPrefix } from "../edit/dv"
 import { loadTables } from "../edit/filter"
 import { addWorkbookNames } from "../edit/names"
 import { wrappedText } from "../edit/sparklines"
+import { decodeXstring, xstringAttribute } from "../model/strings"
 import type { XlsxWorkbookModel } from "../model/types"
 import { keptCacheKeys, keptPivot, keptRead, partBytes, relationshipsOf, sheetTables, type OpenPivot } from "../pivot/open"
 import { PIVOT_CACHE_TYPE, PIVOT_RECORDS_TYPE, cacheFieldDates, readPivotHead, relativePath, takenCacheIds } from "../pivot/parts"
@@ -214,7 +215,14 @@ async function sourceAt(document: XlsxDocument, sheet: SheetId, row: number, col
 
 	return table === undefined
 		? null
-		: { kind: "table", sheet, id: table.info.id, name: table.info.name, range: table.info.ref, columns: table.info.columns }
+		: {
+				kind: "table",
+				sheet,
+				id: table.info.id,
+				name: table.info.name,
+				range: table.info.ref,
+				columns: table.info.columns.map(column => ({ id: column.id, name: decodeXstring(column.name) }))
+			}
 }
 
 function fieldDates(document: XlsxDocument, open: OpenPivot & { readonly cache: string; readonly cacheBytes: Uint8Array }) {
@@ -285,11 +293,13 @@ function cacheName(prefix: string, field: string, taken: Set<string>): string {
 	return name
 }
 
-// A view's name: the field's, "Region 1" and on when taken.
+// A view's name: the field's on one line without characters XML cannot hold (the drawing takes it unescaped),
+// "Region 1" and on when taken.
 function viewName(field: string, taken: Set<string>): string {
-	let name = field
+	const base = field.replace(/\s*[\p{Cc}\p{Cs}\uFFFE\uFFFF]+\s*/gu, " ")
+	let name = base
 
-	for (let n = 1; taken.has(name.toUpperCase()); n++) name = `${field} ${String(n)}`
+	for (let n = 1; taken.has(name.toUpperCase()); n++) name = `${base} ${String(n)}`
 
 	taken.add(name.toUpperCase())
 
@@ -761,7 +771,7 @@ async function insertSlicers(
 
 		for (const { field, index, cache } of caches) {
 			const part = freePartName(workbook, n => `${folder}slicerCaches/slicerCache${String(n)}.xml`)
-			const head = `${DECLARATION}<slicerCacheDefinition xmlns="${X14_NS}" xmlns:mc="${MC_NS}" mc:Ignorable="x" xmlns:x="${namespacesOf(context.strict).main}" name="${escapeAttribute(cache)}" sourceName="${escapeAttribute(field)}">`
+			const head = `${DECLARATION}<slicerCacheDefinition xmlns="${X14_NS}" xmlns:mc="${MC_NS}" mc:Ignorable="x" xmlns:x="${namespacesOf(context.strict).main}" name="${escapeAttribute(cache)}" sourceName="${xstringAttribute(field)}">`
 			let body: string
 
 			if (source.kind === "table") {
@@ -805,7 +815,7 @@ async function insertSlicers(
 		const slicers = caches
 			.map(
 				({ field, cache, view }) =>
-					`<slicer name="${escapeAttribute(view)}" cache="${escapeAttribute(cache)}" caption="${escapeAttribute(field)}" rowHeight="${String(ROW_HEIGHT)}"/>`
+					`<slicer name="${xstringAttribute(view)}" cache="${escapeAttribute(cache)}" caption="${xstringAttribute(field)}" rowHeight="${String(ROW_HEIGHT)}"/>`
 			)
 			.join("")
 		const viewsPart = freePartName(workbook, n => `${folder}slicers/slicer${String(n)}.xml`)
@@ -993,7 +1003,7 @@ async function insertTimeline(
 
 		const part = freePartName(workbook, n => `${folder}timelineCaches/timelineCache${String(n)}.xml`)
 		const cacheMarkup =
-			`${DECLARATION}<timelineCacheDefinition xmlns="${X15_NS}" xmlns:mc="${MC_NS}" mc:Ignorable="x" xmlns:x="${main}" name="${escapeAttribute(cache)}" sourceName="${escapeAttribute(field)}">` +
+			`${DECLARATION}<timelineCacheDefinition xmlns="${X15_NS}" xmlns:mc="${MC_NS}" mc:Ignorable="x" xmlns:x="${main}" name="${escapeAttribute(cache)}" sourceName="${xstringAttribute(field)}">` +
 			`<pivotTables><pivotTable tabId="${String(source.table.tabId)}" name="${escapeAttribute(source.table.name)}"/></pivotTables>` +
 			`<state minimalRefreshVersion="6" lastRefreshVersion="6" pivotCacheId="${String(given.id)}" filterType="unknown">` +
 			`<bounds startDate="${serialIso(first.start, document.date1904)}" endDate="${serialIso(last.end, document.date1904)}"/></state></timelineCacheDefinition>`
@@ -1012,7 +1022,7 @@ async function insertTimeline(
 				TIMELINE_TYPE,
 				`${RELATIONSHIPS_2011}/timeline`,
 				`${DECLARATION}<timelines xmlns="${X15_NS}" xmlns:mc="${MC_NS}" mc:Ignorable="x" xmlns:x="${main}">` +
-					`<timeline name="${escapeAttribute(view)}" cache="${escapeAttribute(cache)}" caption="${escapeAttribute(field)}" level="2" selectionLevel="2" scrollPosition="${serialIso(first.start, document.date1904)}"/></timelines>`,
+					`<timeline name="${xstringAttribute(view)}" cache="${escapeAttribute(cache)}" caption="${xstringAttribute(field)}" level="2" selectionLevel="2" scrollPosition="${serialIso(first.start, document.date1904)}"/></timelines>`,
 				{ uri: SHEET_EXTS.timelineRefs, declarations: X15, list: "x15:timelineRefs", entry: "x15:timelineRef" }
 			)
 

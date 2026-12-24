@@ -11,17 +11,15 @@ import { filterValues, loadTables, setColumn } from "../edit/filter"
 import { filterPivot } from "../pivot/feature"
 import { keptCacheKeys, keptPivot, keptRead, partBytes, sheetTables } from "../pivot/open"
 import { cacheFieldCells, readPivotHead } from "../pivot/parts"
-import { lastSegment } from "../refs/plan"
-import { liveRelationships } from "../refs/state"
+import { listedViews, parsedPart, partsOfType } from "./drawn"
 import {
 	SLICER_CACHE_TYPE,
 	TIMELINE_CACHE_TYPE,
 	readSlicerCache,
-	readSlicers,
 	readTimelineCache,
-	readTimelines,
 	slicerCacheWithItems,
 	timelineCacheWithSelection,
+	viewNamed,
 	type DateRange,
 	type SlicerCacheRecord,
 	type SlicerPivotTable,
@@ -30,6 +28,8 @@ import {
 	type TimelineLevel,
 	type TimelineView
 } from "./parts"
+
+export { partsOfType }
 
 // Slicers and timelines ([MS-XLSX] slicers, timelines): read from a sheet's slicers and timelines parts and the
 // workbook's caches, listed for the frames that show them (drawings' "slicer" and "timeline" objects, by name), and
@@ -129,37 +129,16 @@ function lookOf(document: XlsxDocument, style: string): SheetSlicerLook {
 	return { color: color < 0 ? 0x4472c4 : color, dark: kind === "Dark" }
 }
 
-// A part parsed once per version of its bytes (`kind` names the reader).
-async function parsedPart<T>(document: XlsxDocument, kind: string, part: string, read: (bytes: Uint8Array) => T): Promise<T | null> {
-	const bytes = await partBytes(document.workbook, part)
-
-	return bytes === null ? null : keptRead(document, `${kind}\n${partKey(part)}`, [bytes], () => read(bytes))
-}
-
 // The slicers and timelines a sheet shows.
 async function sheetViews(
 	document: XlsxDocument,
 	sheet: SheetId
 ): Promise<{ readonly slicers: SlicerView[]; readonly timelines: TimelineView[] }> {
 	const entry = document.entry(sheet)
-	const slicers: SlicerView[] = []
-	const timelines: TimelineView[] = []
 
-	if (entry === undefined || entry.kind !== "worksheet" || document.workbook.format === "ods") return { slicers, timelines }
+	if (entry === undefined || entry.kind !== "worksheet" || document.workbook.format === "ods") return { slicers: [], timelines: [] }
 
-	const model = entry.model ?? (await document.ready(sheet))
-
-	for (const relationship of liveRelationships(document.workbook, entry.part, model.relationships.all)) {
-		if (relationship.external || relationship.partName === undefined) continue
-
-		const kind = lastSegment(relationship.type)
-
-		if (kind === "slicer") slicers.push(...((await parsedPart(document, "slicers", relationship.partName, readSlicers)) ?? []))
-		else if (kind === "timeline")
-			timelines.push(...((await parsedPart(document, "timelines", relationship.partName, readTimelines)) ?? []))
-	}
-
-	return { slicers, timelines }
+	return listedViews(document, entry)
 }
 
 async function cacheNamed<T extends { readonly name: string }>(
@@ -175,18 +154,6 @@ async function cacheNamed<T extends { readonly name: string }>(
 	}
 
 	return null
-}
-
-// The package's parts of a content type, those edits added included (one an edit removed reads as null).
-export function partsOfType(document: XlsxDocument, contentType: string): string[] {
-	const found = new Map<string, string>()
-
-	for (const part of document.workbook.parts.parts()) if (part.contentType === contentType) found.set(partKey(part.name), part.name)
-
-	for (const [name, write] of document.workbook.changes.parts)
-		if (write !== null && write.contentType === contentType) found.set(partKey(name), name)
-
-	return [...found.values()]
 }
 
 // A pivot table a cache names: its sheet and part.
@@ -368,7 +335,7 @@ async function pivotItems(
 }
 
 async function slicerOf(document: XlsxDocument, sheet: SheetId, name: string): Promise<SheetSlicer | null> {
-	const view = (await sheetViews(document, sheet)).slicers.find(entry => entry.name === name)
+	const view = viewNamed((await sheetViews(document, sheet)).slicers, name)
 
 	if (view === undefined) return null
 
@@ -397,7 +364,7 @@ async function slicerOf(document: XlsxDocument, sheet: SheetId, name: string): P
 }
 
 async function timelineOf(document: XlsxDocument, sheet: SheetId, name: string): Promise<SheetTimeline | null> {
-	const view = (await sheetViews(document, sheet)).timelines.find(entry => entry.name === name)
+	const view = viewNamed((await sheetViews(document, sheet)).timelines, name)
 
 	if (view === undefined) return null
 
@@ -474,7 +441,7 @@ async function selectSlicer(
 	slicing: Slicing | undefined
 ): Promise<SheetHandled> {
 	const { sheet } = command
-	const view = (await sheetViews(document, sheet)).slicers.find(entry => entry.name === command.name)
+	const view = viewNamed((await sheetViews(document, sheet)).slicers, command.name)
 
 	if (view === undefined) return { refused: unavailable("slicer") }
 
@@ -552,7 +519,7 @@ async function selectTimeline(
 	slicing: Slicing | undefined
 ): Promise<SheetHandled> {
 	const { sheet, range } = command
-	const view = (await sheetViews(document, sheet)).timelines.find(entry => entry.name === command.name)
+	const view = viewNamed((await sheetViews(document, sheet)).timelines, command.name)
 
 	if (view === undefined) return { refused: unavailable("timeline") }
 	if (range !== null && (!Number.isFinite(range.start) || !Number.isFinite(range.end) || range.end < range.start))

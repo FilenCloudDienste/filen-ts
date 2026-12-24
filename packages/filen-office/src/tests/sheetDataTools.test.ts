@@ -585,6 +585,103 @@ describe("table.create and table.toRange", () => {
 		expect(notTable.ok ? null : notTable.refusal.reason).toBe("unsupported")
 		opened.session.close()
 	})
+
+	it("rewrites the formulas other tables keep for their columns and totals, leaving tables that do not name it", async () => {
+		const MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+		const t = (ref: string, text: string): string => `<c r="${ref}" t="inlineStr"><is><t>${text}</t></is></c>`
+		const f = (ref: string, formula: string): string => `<c r="${ref}"><f>${formula}</f><v>0</v></c>`
+		const part = (id: number, name: string, ref: string, columns: string) => ({
+			type: TYPES.table,
+			text:
+				`<table xmlns="${MAIN}" id="${String(id)}" name="${name}" displayName="${name}" ref="${ref}">` +
+				`<tableColumns count="${String(columns.split("<tableColumn ").length - 1)}">${columns}</tableColumns></table>`
+		})
+		const share = "SUM(Prices[Price])*Orders[[#This Row],[Id]]"
+		const opened = await openFixture({
+			sheets: [
+				{
+					name: "Data",
+					body:
+						`<sheetData><row r="1">${t("A1", "Price")}${t("C1", "Id")}${t("D1", "Share")}${t("E1", "Same")}</row>` +
+						`<row r="2">${n("A2", 10)}${n("C2", 1)}${f("D2", share)}${f("E2", "Prices[[#This Row],[Price]]")}</row>` +
+						`<row r="3">${n("A3", 20)}${n("C3", 2)}${f("D3", share)}${f("E3", "Prices[[#This Row],[Price]]")}</row></sheetData>` +
+						'<tableParts count="2"><tablePart r:id="rId1"/><tablePart r:id="rId2"/></tableParts>',
+					rels: relationship("rId1", "table", "../tables/table1.xml") + relationship("rId2", "table", "../tables/table2.xml")
+				},
+				{
+					name: "Other",
+					body:
+						`<sheetData><row r="1">${t("A1", "Kg")}${t("C1", "Kg")}</row><row r="2">${n("A2", 3)}${n("C2", 3)}</row></sheetData>` +
+						'<tableParts count="2"><tablePart r:id="rId1"/><tablePart r:id="rId2"/></tableParts>',
+					rels: relationship("rId1", "table", "../tables/table3.xml") + relationship("rId2", "table", "../tables/table4.xml")
+				}
+			],
+			parts: {
+				"xl/tables/table1.xml": part(1, "Prices", "A1:A3", '<tableColumn id="1" name="Price"/>'),
+				"xl/tables/table2.xml": part(
+					2,
+					"Orders",
+					"C1:E3",
+					'<tableColumn id="1" name="Id"/>' +
+						`<tableColumn id="2" name="Share"><calculatedColumnFormula>${share}</calculatedColumnFormula></tableColumn>` +
+						'<tableColumn id="3" name="Same" totalsRowFunction="custom"><calculatedColumnFormula>Prices[[#This Row],[Price]]</calculatedColumnFormula><totalsRowFormula>Prices[[#Totals],[Price]]</totalsRowFormula></tableColumn>'
+				),
+				"xl/tables/table3.xml": part(
+					3,
+					"Weights",
+					"A1:A2",
+					'<tableColumn id="1" name="Kg" totalsRowFunction="custom"><totalsRowFormula>MAX(Prices[Price])</totalsRowFormula></tableColumn>'
+				),
+				"xl/tables/table4.xml": part(
+					4,
+					"MyPrices",
+					"C1:C2",
+					'<tableColumn id="1" name="Kg"><calculatedColumnFormula>MyPrices[[#This Row],[Kg]]&amp;"Prices[Price]"</calculatedColumnFormula></tableColumn>'
+				)
+			}
+		})
+		const [sheet, other] = opened.info.sheets.map(entry => entry.id) as [number, number]
+		const before = parts(opened.bytes)
+
+		await opened.session.intent()
+		ok(await opened.session.command({ type: "table.toRange", sheet, row: 1, col: 0 }))
+
+		const saved = parts(await savedBytes(opened.session))
+
+		expect(saved["xl/tables/table1.xml"]).toBeUndefined()
+		expect(saved["xl/tables/table2.xml"]).toContain(
+			"<calculatedColumnFormula>SUM($A$2:$A$3)*Orders[[#This Row],[Id]]</calculatedColumnFormula>"
+		)
+		// A row of the range cannot be said for a whole column, nor the totals row it does not have.
+		expect(saved["xl/tables/table2.xml"]).toMatch(/<tableColumn id="3" name="Same"\s*(?:\/>|><\/tableColumn>)/)
+		expect(saved["xl/tables/table3.xml"]).toContain("<totalsRowFormula>MAX(Data!$A$2:$A$3)</totalsRowFormula>")
+		expect(saved["xl/tables/table4.xml"]).toBe(before["xl/tables/table4.xml"])
+
+		ok(
+			await opened.session.command({
+				type: "table.resize",
+				sheet,
+				row: 1,
+				col: 2,
+				range: { startRow: 0, startCol: 2, endRow: 3, endCol: 4 }
+			})
+		)
+		ok(await opened.session.command({ type: "table.totals", sheet: other, row: 1, col: 0, show: true }))
+		expect((await texts(opened)).get("3,3")).toBe("0")
+		expect((await texts(opened)).get("3,4") ?? "").toBe("")
+		expect((await texts(opened, other)).get("2,0")).toBe("20")
+
+		for (let step = 0; step < 3; step++) ok(await opened.session.undo())
+
+		const undone = parts(await savedBytes(opened.session))
+
+		for (const name of ["table1", "table2", "table3", "table4"])
+			expect(undone[`xl/tables/${name}.xml`]).toBe(before[`xl/tables/${name}.xml`])
+
+		ok(await opened.session.redo())
+		expect(parts(await savedBytes(opened.session))["xl/tables/table2.xml"]).toBe(saved["xl/tables/table2.xml"])
+		opened.session.close()
+	})
 })
 
 describe("data tools over a text file", () => {

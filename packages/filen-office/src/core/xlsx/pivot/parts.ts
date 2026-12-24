@@ -1,3 +1,4 @@
+import { ISO_1900, isoSerial } from "../../sheet/numfmt/date"
 import { SHEET_MAX_COLS, type SheetRange } from "../../sheet/protocol"
 import { columnName } from "../../sheet/refs/cellRef"
 import {
@@ -13,7 +14,8 @@ import {
 	type PivotLayout,
 	type PivotTable
 } from "../../sheet/pivot/compute"
-import { decodeUtf8, encodeUtf8, escapeAttribute, parseXml, type XmlDocument } from "../../xml/index"
+import { XmlEditor, decodeUtf8, encodeUtf8, escapeAttribute, parseXml, type XmlDocument } from "../../xml/index"
+import { decodeXstring, xstringAttribute } from "../model/strings"
 import { childByLocal, childElements } from "../refs/markup"
 import { parseRef } from "../refs/sqref"
 import { namespacesOf } from "../write/namespaces"
@@ -125,6 +127,8 @@ export interface PivotDefinition {
 	readonly refreshOnLoad: boolean
 	// Date range filters (a timeline's), by field.
 	readonly dateFilters: ReadonlyMap<number, PivotDateFilter>
+	// Whether each field shows items its source gains while others are hidden (includeNewItemsInFilter), by field.
+	readonly newItemsShown: readonly boolean[]
 	// The text of the text items by key (itemKey) of each field hiding items or with a report filter item chosen; read
 	// only when asked for (memberTexts), empty otherwise.
 	readonly memberTexts: ReadonlyMap<number, ReadonlyMap<string, string>>
@@ -285,6 +289,13 @@ function attr(document: XmlDocument, node: number, name: string): string | undef
 	return document.attribute(node, name)
 }
 
+// An ST_Xstring attribute as the text it stands for.
+function textAttr(document: XmlDocument, node: number, name: string): string | undefined {
+	const value = document.attribute(node, name)
+
+	return value === undefined ? undefined : decodeXstring(value)
+}
+
 function int(value: string | undefined, fallback: number): number {
 	if (value === undefined || !/^-?\d+$/.test(value.trim())) return fallback
 
@@ -299,20 +310,10 @@ function bool(value: string | undefined, fallback: boolean): boolean {
 	return text === "1" || text === "true" ? true : text === "0" || text === "false" ? false : fallback
 }
 
-// Days from the epoch to an ISO 8601 date-time (a cache's d item), as a serial in the workbook's date system.
-export function isoSerial(text: string, date1904: boolean): number {
-	const match = /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2}):(\d{2}(?:\.\d+)?))?/.exec(text)
-
-	if (match === null) return Number.NaN
-
-	const time = Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]), Number(match[4] ?? 0), Number(match[5] ?? 0), 0)
-	const seconds = Number(match[6] ?? 0)
-	const days = (time + seconds * 1000) / 86_400_000
-	// 1899-12-30 for the 1900 system (Excel's day 60, 1900-02-29, never existed: later days count it), 1904-01-01.
-	const epoch = date1904 ? Date.UTC(1904, 0, 1) / 86_400_000 : Date.UTC(1899, 11, 30) / 86_400_000
-	const serial = days - epoch
-
-	return !date1904 && serial < 61 ? serial - 1 : serial
+// A cache's d item (an ISO 8601 date-time) as the serial its cell holds. In the 1900 system a cache counts days plainly
+// from 1899-12-30: serial 1.5 is 1899-12-31T12:00, not the 1900-01-01 the cell shows.
+function cacheSerial(text: string, date1904: boolean): number {
+	return isoSerial(text, date1904 ? true : ISO_1900)
 }
 
 function cacheFieldNodes(document: XmlDocument): number[] {
@@ -354,7 +355,7 @@ export function cacheFieldDates(cache: Uint8Array, date1904: boolean): ({ readon
 			for (const node of shared < 0 ? [] : childElements(document, shared)) {
 				if (document.localName(node) !== "d") continue
 
-				const serial = Math.floor(isoSerial(attr(document, node, "v") ?? "", date1904))
+				const serial = Math.floor(cacheSerial(attr(document, node, "v") ?? "", date1904))
 
 				if (!Number.isFinite(serial)) continue
 
@@ -364,8 +365,8 @@ export function cacheFieldDates(cache: Uint8Array, date1904: boolean): ({ readon
 
 			// A field without its items listed: the range its sharedItems give (minDate, maxDate).
 			if (start > end && shared >= 0) {
-				start = Math.floor(isoSerial(attr(document, shared, "minDate") ?? "", date1904))
-				end = Math.floor(isoSerial(attr(document, shared, "maxDate") ?? "", date1904))
+				start = Math.floor(cacheSerial(attr(document, shared, "minDate") ?? "", date1904))
+				end = Math.floor(cacheSerial(attr(document, shared, "maxDate") ?? "", date1904))
 			}
 
 			return Number.isFinite(start) && Number.isFinite(end) && start <= end ? { start, end } : null
@@ -382,7 +383,7 @@ export function cacheFieldKeys(cache: Uint8Array, date1904: boolean): { readonly
 	for (const field of fields < 0 ? [] : childElements(document, fields)) {
 		if (document.localName(field) !== "cacheField") continue
 
-		names.push(attr(document, field, "name") ?? "")
+		names.push(textAttr(document, field, "name") ?? "")
 		keys.push(sharedKeys(document, field, date1904))
 	}
 
@@ -404,11 +405,11 @@ function sharedKeys(document: XmlDocument, field: number, date1904: boolean): st
 			case "b":
 				return bool(value, false) ? "b1" : "b0"
 			case "e":
-				return `e${value}`
+				return `e${decodeXstring(value)}`
 			case "d":
-				return `n${String(isoSerial(value, date1904))}`
+				return `n${String(cacheSerial(value, date1904))}`
 			case "s":
-				return itemKey({ kind: "text", number: Number.NaN, text: value, format: "General" })
+				return itemKey({ kind: "text", number: Number.NaN, text: decodeXstring(value), format: "General" })
 			default:
 				return ""
 		}
@@ -482,13 +483,13 @@ export function readPivotDefinition(
 
 	if (pageWrap > 0 || overThenDown) rewrite("report filter arrangement")
 
-	const errorCaption = bool(attr(document, root, "showError"), false) ? (attr(document, root, "errorCaption") ?? "") : undefined
-	const missingCaption = bool(attr(document, root, "showMissing"), true) ? attr(document, root, "missingCaption") : undefined
-	const grandTotalCaption = attr(document, root, "grandTotalCaption")
-	const rowHeaderCaption = attr(document, root, "rowHeaderCaption")
-	const colHeaderCaption = attr(document, root, "colHeaderCaption")
+	const errorCaption = bool(attr(document, root, "showError"), false) ? (textAttr(document, root, "errorCaption") ?? "") : undefined
+	const missingCaption = bool(attr(document, root, "showMissing"), true) ? textAttr(document, root, "missingCaption") : undefined
+	const grandTotalCaption = textAttr(document, root, "grandTotalCaption")
+	const rowHeaderCaption = textAttr(document, root, "rowHeaderCaption")
+	const colHeaderCaption = textAttr(document, root, "colHeaderCaption")
 	const captions: PivotCaptions = {
-		values: attr(document, root, "dataCaption") ?? "Values",
+		values: textAttr(document, root, "dataCaption") ?? "Values",
 		...(grandTotalCaption !== undefined && { grandTotal: grandTotalCaption }),
 		...(rowHeaderCaption !== undefined && { rowHeader: rowHeaderCaption }),
 		...(colHeaderCaption !== undefined && { colHeader: colHeaderCaption }),
@@ -539,7 +540,7 @@ export function readPivotDefinition(
 		for (const field of fields < 0 ? [] : childElements(cacheDocument, fields)) {
 			if (cacheDocument.localName(field) !== "cacheField") continue
 
-			fieldNames.push(attr(cacheDocument, field, "name") ?? "")
+			fieldNames.push(textAttr(cacheDocument, field, "name") ?? "")
 			keys.push(sharedKeys(cacheDocument, field, date1904))
 			cacheFields.push(field)
 
@@ -557,6 +558,7 @@ export function readPivotDefinition(
 	// Each field's layout form: compact, outline (compact="0") or tabular (outline="0").
 	const forms: ("compact" | "outline" | "tabular")[] = []
 	const subtotalsBelow = new Set<number>()
+	const newItemsShown: boolean[] = []
 
 	const rowFieldIds = (name: string): number[] => {
 		const list = childByLocal(document, root, name)
@@ -581,7 +583,9 @@ export function readPivotDefinition(
 			!bool(attr(document, node, "outline"), true) ? "tabular" : bool(attr(document, node, "compact"), true) ? "compact" : "outline"
 		)
 
-		const caption = attr(document, node, "name")
+		newItemsShown.push(bool(attr(document, node, "includeNewItemsInFilter"), false))
+
+		const caption = textAttr(document, node, "name")
 
 		if (caption !== undefined) fieldCaptions.set(index, caption)
 		if (!bool(attr(document, node, "subtotalTop"), true)) {
@@ -720,7 +724,7 @@ export function readPivotDefinition(
 		dataValues.push({
 			field,
 			fn: FUNCTIONS.has(fn) ? (fn as PivotFunction) : "sum",
-			name: attr(document, node, "name") ?? fieldNames[field] ?? ""
+			name: textAttr(document, node, "name") ?? fieldNames[field] ?? ""
 		})
 		dataFormats.push(numFmt === undefined ? undefined : int(numFmt, 0))
 	}
@@ -752,7 +756,7 @@ export function readPivotDefinition(
 			const byKey = new Map<string, string>()
 
 			for (const item of shared < 0 ? [] : childElements(cacheDocument, shared)) {
-				const text = cacheDocument.localName(item) === "s" ? (attr(cacheDocument, item, "v") ?? "") : ""
+				const text = cacheDocument.localName(item) === "s" ? (textAttr(cacheDocument, item, "v") ?? "") : ""
 
 				if (text !== "") byKey.set(itemKey({ kind: "text", number: Number.NaN, text, format: "General" }), text)
 			}
@@ -783,7 +787,7 @@ export function readPivotDefinition(
 		dataFormats,
 		styleInfo: rawOf(document, childByLocal(document, root, "pivotTableStyleInfo")),
 		extLst: rawOf(document, childByLocal(document, root, "extLst")),
-		dataCaption: attr(document, root, "dataCaption") ?? "Values",
+		dataCaption: textAttr(document, root, "dataCaption") ?? "Values",
 		attributes: { other, form },
 		rewriteRefusal,
 		refreshRefusal,
@@ -791,6 +795,7 @@ export function readPivotDefinition(
 		valuesField,
 		refreshOnLoad: cacheDocument !== null && cacheRoot >= 0 && bool(attr(cacheDocument, cacheRoot, "refreshOnLoad"), false),
 		dateFilters: dateFilters ?? new Map(),
+		newItemsShown,
 		memberTexts
 	}
 }
@@ -833,14 +838,14 @@ function cacheCell(document: XmlDocument, node: number, date1904: boolean): Pivo
 		case "b":
 			return { kind: "boolean", number: bool(value, false) ? 1 : 0, text: "", format: "General" }
 		case "e":
-			return { kind: "error", number: Number.NaN, text: value, format: "General" }
+			return { kind: "error", number: Number.NaN, text: decodeXstring(value), format: "General" }
 		case "d": {
-			const serial = isoSerial(value, date1904)
+			const serial = cacheSerial(value, date1904)
 
 			return Number.isNaN(serial) ? EMPTY_CELL : { kind: "number", number: serial, text: "", format: "General" }
 		}
 		case "s":
-			return value === "" ? EMPTY_CELL : { kind: "text", number: Number.NaN, text: value, format: "General" }
+			return value === "" ? EMPTY_CELL : { kind: "text", number: Number.NaN, text: decodeXstring(value), format: "General" }
 		default:
 			return EMPTY_CELL
 	}
@@ -967,7 +972,7 @@ function sharedItems(items: readonly PivotItem[] | null): string {
 				case "error":
 					others++
 
-					return `<e v="${escapeAttribute(item.label)}"/>`
+					return `<e v="${xstringAttribute(item.label)}"/>`
 				case "blank":
 					blank = true
 
@@ -976,7 +981,7 @@ function sharedItems(items: readonly PivotItem[] | null): string {
 					others++
 					if (item.label.length > 255) long = true
 
-					return `<s v="${escapeAttribute(item.label)}"/>`
+					return `<s v="${xstringAttribute(item.label)}"/>`
 			}
 		})
 		.join("")
@@ -1009,7 +1014,7 @@ export function cachePart(options: {
 			? `<worksheetSource name="${escapeAttribute(source.name)}"/>`
 			: `<worksheetSource ref="${source.ref === null ? "A1" : rangeText(source.ref)}" sheet="${escapeAttribute(source.sheet ?? "")}"/>`
 	const fields = options.fields
-		.map(field => `<cacheField name="${escapeAttribute(field.name)}" numFmtId="0">${sharedItems(field.items)}</cacheField>`)
+		.map(field => `<cacheField name="${xstringAttribute(field.name)}" numFmtId="0">${sharedItems(field.items)}</cacheField>`)
 		.join("")
 
 	return encodeUtf8(
@@ -1072,7 +1077,7 @@ export function tablePart(options: {
 		.map((field, index) => {
 			const axis = axes.get(index)
 			const caption = layout.fieldCaptions?.get(index)
-			const head = `<pivotField${caption === undefined ? "" : ` name="${escapeAttribute(caption)}"`}${axis === undefined ? "" : ` axis="${axis}"`}${data.has(index) ? ' dataField="1"' : ""}${form} showAll="0"${layout.noSubtotals.has(index) ? ' defaultSubtotal="0"' : ""}`
+			const head = `<pivotField${caption === undefined ? "" : ` name="${xstringAttribute(caption)}"`}${axis === undefined ? "" : ` axis="${axis}"`}${data.has(index) ? ' dataField="1"' : ""}${form} showAll="0"${layout.noSubtotals.has(index) ? ' defaultSubtotal="0"' : ""}`
 			const single = axis === "axisPage" && pageItem(index) !== ""
 			const hidden = single ? undefined : layout.hidden.get(index)
 			const multiple = axis === "axisPage" && hidden !== undefined && hidden.size > 0 ? ' multipleItemSelectionAllowed="1"' : ""
@@ -1102,7 +1107,7 @@ export function tablePart(options: {
 					.map((value, index) => {
 						const format = options.dataFormats[index]
 
-						return `<dataField name="${escapeAttribute(value.name)}" fld="${String(value.field)}"${value.fn === "sum" ? "" : ` subtotal="${value.fn}"`} baseField="0" baseItem="0"${format === undefined ? "" : ` numFmtId="${String(format)}"`}/>`
+						return `<dataField name="${xstringAttribute(value.name)}" fld="${String(value.field)}"${value.fn === "sum" ? "" : ` subtotal="${value.fn}"`} baseField="0" baseItem="0"${format === undefined ? "" : ` numFmtId="${String(format)}"`}/>`
 					})
 					.join("")}</dataFields>`
 	const totals = `${layout.rowGrandTotals ? "" : ' rowGrandTotals="0"'}${layout.colGrandTotals ? "" : ' colGrandTotals="0"'}`
@@ -1114,7 +1119,7 @@ export function tablePart(options: {
 			: kept.other
 
 	return encodeUtf8(
-		`${DECLARATION}<pivotTableDefinition xmlns="${ns.main}" name="${escapeAttribute(options.name)}" cacheId="${String(options.cacheId)}" dataCaption="${escapeAttribute(options.dataCaption)}"${totals}${settings}${tableForm}>` +
+		`${DECLARATION}<pivotTableDefinition xmlns="${ns.main}" name="${escapeAttribute(options.name)}" cacheId="${String(options.cacheId)}" dataCaption="${xstringAttribute(options.dataCaption)}"${totals}${settings}${tableForm}>` +
 			locationMarkup(options.location) +
 			`<pivotFields count="${String(options.fields.length)}">${pivotFields}</pivotFields>` +
 			list("rowFields", layout.rows) +
@@ -1339,6 +1344,14 @@ export function refreshingCache(cache: Uint8Array): Uint8Array {
 	const root = document.documentElement()
 
 	if (bool(attr(document, root, "refreshOnLoad"), false)) return cache
+
+	if (attr(document, root, "refreshOnLoad") !== undefined) {
+		const editor = new XmlEditor(document)
+
+		editor.setAttribute(root, "refreshOnLoad", "1")
+
+		return editor.serialize()
+	}
 
 	// The attribute goes right after the root's name: no other attribute's bytes move.
 	const start = document.start(root) + 1 + document.name(root).length
