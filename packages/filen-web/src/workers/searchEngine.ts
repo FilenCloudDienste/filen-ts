@@ -110,6 +110,9 @@ const CACHE_PATH = "filen-web-cache"
 // window's listener too, not just an open still in flight.
 interface OpenToken {
 	cancelled: boolean
+	// The search delivered `live: false`: the SDK dropped its registration, and only a new search is live
+	// again. This one still takes a refilter, over an index that no longer syncs.
+	ended?: boolean
 	// Rejects an open() still waiting on its window's first delivery, which a silenced listener never makes.
 	abandon?: () => void
 }
@@ -525,6 +528,10 @@ export function createSearchEngine() {
 
 			seq++
 
+			if (!snapshot.live) {
+				token.ended = true
+			}
+
 			const dto: SequencedSnapshotDTO = { ...toSnapshotDTO(snapshot), seq }
 			const resolveFirst = firstSnapshotResolve
 
@@ -585,6 +592,10 @@ export function createSearchEngine() {
 		const eager = searchWindow.initialSnapshot()
 
 		if (eager !== undefined) {
+			if (!eager.live) {
+				token.ended = true
+			}
+
 			resyncGate.snapshot(eager.total)
 
 			return { ...toSnapshotDTO(eager), seq: 0 }
@@ -694,8 +705,8 @@ export function createSearchEngine() {
 					return nothing
 				}
 
-				// Covered only by a user's search on this very root, or maybe by one still opening.
-				const uncovered = currentToken === null && (active === null || activeRootUuid !== root)
+				// Covered only by a user's live search on this very root, or maybe by one still opening.
+				const uncovered = currentToken === null && (active === null || active.token.ended === true || activeRootUuid !== root)
 				const epoch = resyncEpoch
 				const search = await client.createSearch(root, buildConfig(first, itemType))
 
@@ -773,6 +784,13 @@ export function createSearchEngine() {
 					(seen.settled && seen.snapshot.total > 0n && (best.snapshot.total === 0n || seen.snapshot.total < best.snapshot.total))
 				) {
 					best = { snapshot: toSnapshotDTO(seen.snapshot), settled: seen.settled, name }
+				}
+
+				// An ended handle never syncs again: the next query opens a new one.
+				if (!seen.snapshot.live) {
+					closeShared()
+
+					break
 				}
 			}
 
@@ -856,9 +874,9 @@ export function createSearchEngine() {
 						return
 					}
 
-					// Not live is terminal: nothing changes any more.
+					// Not live is terminal: nothing changes any more, and the index may be behind the drive.
 					if (latest !== null && !latest.live) {
-						finish(true)
+						finish(false)
 
 						return
 					}
@@ -937,7 +955,7 @@ export function createSearchEngine() {
 				settled = (await still()) && (await agrees())
 			}
 
-			return latest === null ? null : { snapshot: latest, settled: settled && resyncEndedAt === readAt }
+			return latest === null ? null : { snapshot: latest, settled: settled && latest.live && resyncEndedAt === readAt }
 		} finally {
 			open = false
 			freeWindow(searchWindow)
@@ -945,9 +963,9 @@ export function createSearchEngine() {
 	}
 
 	// Engine-local refilter (setConfig — no network, no re-registration). `false` means there is no
-	// live search to refilter (closed, or never opened this session) — the caller reopens instead.
+	// live search to refilter (closed, ended, or never opened this session) — the caller reopens instead.
 	async function setName(name: string): Promise<boolean> {
-		if (active === null) {
+		if (active === null || active.token.ended === true) {
 			return false
 		}
 

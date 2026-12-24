@@ -2,6 +2,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { act, cleanup, renderHook } from "@testing-library/react"
+import type { CacheSearchSnapshot, Client } from "@filen/sdk-rs"
 
 // Deferred-promise engine fakes: searchOpen resolves only when the test releases it, which is the
 // whole point — the regression under pin lives in what happens to keystrokes typed while the FIRST
@@ -15,6 +16,7 @@ const { searchOpen, searchSetName, searchClose } = vi.hoisted(() => ({
 vi.mock("@/lib/sdk/client", () => ({ sdkApi: { searchOpen, searchSetName, searchClose } }))
 
 import { useDriveSearch } from "@/features/drive/hooks/useDriveSearch"
+import { createSearchEngine, type SearchPush } from "@/workers/searchEngine"
 
 const EMPTY_SNAPSHOT = { hits: [], total: 0n, live: true, seq: 0 }
 
@@ -297,5 +299,60 @@ describe("useDriveSearch — navigating while a worker round trip is in flight",
 			["B", "x"]
 		])
 		expect(searchSetName.mock.calls.map(call => call[0])).toEqual(["ab"])
+	})
+})
+
+describe("useDriveSearch — a search that ended", () => {
+	it("reads terminal, and the next keystroke reopens it once", async () => {
+		const live: CacheSearchSnapshot = { results: [], total: 0n, totalIsLowerBound: false, live: true }
+		const listeners: ((snapshot: CacheSearchSnapshot) => void)[] = []
+		const createSearch = vi.fn(() =>
+			Promise.resolve({
+				close: () => Promise.resolve(undefined),
+				free: () => undefined,
+				setConfig: () => Promise.resolve(undefined),
+				total: () => Promise.resolve(0n),
+				getRange: (_start: bigint, _end: bigint, listener: (snapshot: CacheSearchSnapshot) => void) => {
+					listeners.push(listener)
+
+					return Promise.resolve({ free: () => undefined, initialSnapshot: () => live })
+				}
+			})
+		)
+		const client = {
+			configureCache: () => Promise.resolve(undefined),
+			createSearch,
+			root: () => ({ uuid: "root" })
+		} as unknown as Client
+		const engine = createSearchEngine()
+
+		searchOpen.mockImplementation((params, onPush) => engine.open(client, params, onPush as (push: SearchPush) => void))
+		searchSetName.mockImplementation(name => engine.setName(name))
+		searchClose.mockImplementation(() => engine.close())
+
+		const { result } = renderHook(() => useDriveSearch("dir", true))
+		const type = async (value: string) => {
+			await act(async () => {
+				result.current.setInput(value)
+				await vi.advanceTimersByTimeAsync(1_000)
+			})
+		}
+
+		await type("a")
+		expect(result.current.status).toBe("settled")
+
+		act(() => {
+			listeners[0]?.({ ...live, live: false })
+		})
+		expect(result.current.status).toBe("terminal")
+
+		await type("ab")
+		expect(result.current.status).toBe("settled")
+		expect(createSearch).toHaveBeenCalledTimes(2)
+
+		// The reopened search is live: typing on refilters it.
+		await type("abc")
+		expect(result.current.status).toBe("settled")
+		expect(createSearch).toHaveBeenCalledTimes(2)
 	})
 })

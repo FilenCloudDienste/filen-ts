@@ -656,6 +656,43 @@ describe("createSearchEngine — setName", () => {
 
 		await expect(engine.setName("x")).resolves.toBe(false)
 	})
+
+	it("returns false once the installed search has ended, and the reopen creates a new one", async () => {
+		let listenerA: SnapshotListener | undefined
+		const searchA = fakeSearchResolving(makeFakeWindow(snapshot()), listener => {
+			listenerA = listener
+		})
+		const searchB = fakeSearchResolving(makeFakeWindow(snapshot()))
+		const createSearch = vi.fn().mockResolvedValueOnce(searchA).mockResolvedValueOnce(searchB)
+		const { client } = makeFakeClient(createSearch)
+		const engine = createSearchEngine()
+		const { push, pushes } = collectPushes()
+
+		await engine.open(client, { rootUuid: null, name: "a" }, push)
+
+		// The registration ended: the engine still accepts a refilter, but it never turns live again.
+		listenerA?.(snapshot({ live: false }))
+		expect(pushes).toMatchObject([{ type: "snapshot", live: false }])
+
+		await expect(engine.setName("ab")).resolves.toBe(false)
+		expect(searchA.setConfig).not.toHaveBeenCalled()
+
+		await expect(engine.open(client, { rootUuid: null, name: "ab" }, push)).resolves.toMatchObject({ live: true })
+		expect(createSearch).toHaveBeenCalledTimes(2)
+		expect(searchA.close).toHaveBeenCalledTimes(1)
+		await expect(engine.setName("abc")).resolves.toBe(true)
+		expect(searchB.setConfig).toHaveBeenCalledTimes(1)
+	})
+
+	it("returns false for a search that had already ended when its window opened", async () => {
+		const search = fakeSearchResolving(makeFakeWindow(snapshot({ live: false })))
+		const { client } = makeFakeClient(vi.fn(() => Promise.resolve(search)))
+		const engine = createSearchEngine()
+		const { push } = collectPushes()
+
+		await expect(engine.open(client, { rootUuid: null, name: "a" }, push)).resolves.toMatchObject({ live: false })
+		await expect(engine.setName("ab")).resolves.toBe(false)
+	})
 })
 
 describe("createSearchEngine — close", () => {

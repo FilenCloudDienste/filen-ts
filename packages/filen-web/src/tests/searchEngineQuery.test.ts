@@ -607,6 +607,75 @@ describe("createSearchEngine — query", () => {
 		expect(createSearch).toHaveBeenCalledTimes(2)
 	})
 
+	it("leaves a query unconfirmed when its handle ends, and the next query creates a new one", async () => {
+		const ended = fakeHandle(one)
+		const fresh = fakeHandle(one)
+		const user = fakeHandle()
+		const { client, createSearch } = fakeClient([user, ended, fresh])
+		const engine = createSearchEngine()
+
+		await engine.open(client, { rootUuid: null, name: "" }, () => undefined)
+
+		const first = engine.query(client, { rootUuid: null, names: ["a"] }, OPTIONS)
+
+		await vi.advanceTimersByTimeAsync(50)
+		ended.deliver(snapshot({ results: [hit], total: 1n, live: false }))
+
+		await expect(first).resolves.toMatchObject({ settled: false, snapshot: { total: 1n, live: false } })
+		expect(ended.search.close).toHaveBeenCalledTimes(1)
+
+		const second = engine.query(client, { rootUuid: null, names: ["b"] }, OPTIONS)
+
+		await vi.advanceTimersByTimeAsync(100)
+
+		await expect(second).resolves.toMatchObject({ settled: true, name: "b", snapshot: { live: true } })
+		expect(createSearch).toHaveBeenCalledTimes(3)
+		expect(ended.search.setConfig).not.toHaveBeenCalled()
+	})
+
+	it("keeps an earlier word's confirmed hits when the handle ends on a later word, and tries no further word", async () => {
+		const totals: Record<string, bigint> = { report: 5_000n, "2024": 1_200n, q3: 3n }
+		const own = fakeHandle(name => snapshot({ results: [hit], total: totals[name] ?? 0n }))
+		const { client } = fakeClient([fakeHandle(), own])
+		const engine = createSearchEngine()
+
+		await engine.open(client, { rootUuid: null, name: "" }, () => undefined)
+
+		const result = engine.query(client, { rootUuid: null, names: ["report", "2024", "q3"] }, OPTIONS)
+
+		await vi.advanceTimersByTimeAsync(150)
+		own.deliver(snapshot({ results: [hit], total: 1_200n, live: false }))
+
+		await expect(result).resolves.toMatchObject({ settled: true, name: "report", snapshot: { total: 5_000n } })
+		expect(own.search.setConfig).toHaveBeenCalledTimes(1)
+		expect(own.search.close).toHaveBeenCalledTimes(1)
+	})
+
+	it("does not count the user's ended search as covering the drive", async () => {
+		const user = fakeHandle()
+		const own = fakeHandle(one)
+		const { client, resync } = fakeClient([user, own])
+		const engine = createSearchEngine()
+		let settled: boolean | null = null
+
+		await engine.open(client, { rootUuid: null, name: "" }, () => undefined)
+		user.deliver(snapshot({ live: false }))
+
+		const result = engine.query(client, { rootUuid: null, names: ["x"] }, OPTIONS)
+
+		void result.then(r => {
+			settled = r.settled
+		})
+		// The query's handle registers the root itself, so its resync is still due.
+		await vi.advanceTimersByTimeAsync(1_000)
+		expect(settled).toBeNull()
+		resync({ type: "started", roots: [ROOT] })
+		resync({ type: "finished", converged: true })
+		await vi.advanceTimersByTimeAsync(100)
+
+		await expect(result).resolves.toMatchObject({ settled: true })
+	})
+
 	it("stops every query and closes every handle on shutdown", async () => {
 		const own = fakeHandle()
 		const user = fakeHandle()
