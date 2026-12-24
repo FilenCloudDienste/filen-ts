@@ -180,6 +180,9 @@ export interface MacroRef {
 	readonly desc: MacroTypeDesc
 	// A temporary cell holding an expression passed ByRef: released with the callee's frame.
 	readonly cell?: true
+	// The array or Type value store belongs to, for an element or a field: the reference keeps all of it alive, so the
+	// heap ledger's recount counts it even when its variable has been given another value.
+	readonly owner?: MacroArray | MacroUdtValue
 }
 
 // A For Each enumerator, kept in a temporary slot.
@@ -187,6 +190,9 @@ export interface MacroEnumState {
 	readonly type: "enumerator"
 	readonly array: MacroArray | undefined
 	readonly native: MacroEnumerator | undefined
+	// The elements at the start of a loop over an array that nothing else may hold (a function's result), retained for
+	// the loop: the loop itself reads the live array, whose elements its body may replace.
+	readonly kept: MacroArray | undefined
 	index: number
 	readonly end: number
 }
@@ -226,13 +232,13 @@ export function stringValue(value: string): MacroScalar {
 	return value.length === 0 ? EMPTY_STRING : { type: "string", value }
 }
 
-// text as a string that holds only its own characters. An engine may represent a slice or a concatenation as
-// a view that keeps the whole parent alive (V8 for slices of 13 or more characters; JavaScriptCore for substrings,
-// even through a concatenate-and-cut), while the ledger charges and recounts only the result's length: a short slice
-// kept from a 16M-character string would hold all of it. So the code units are copied into a buffer and a new string
-// is built from them with String.fromCharCode, which every engine materializes as fresh storage; lone surrogates
-// survive because nothing decodes. Chunked to stay well under engines' argument-count limits; the parts are joined
-// into one flat string. O(text.length): callers charge that work.
+// text as a string that holds only its own characters. An engine may represent a slice or a concatenation as a view
+// that keeps the whole parent alive (V8 for slices of 13 or more characters; JavaScriptCore for substrings, even
+// through a concatenate-and-cut, and even of one character past U+00FF), while the ledger charges and recounts only the
+// result's length: a short slice kept from a 16M-character string would hold all of it. So the code units are copied
+// into a buffer and a new string is built from them with String.fromCharCode, which every engine materializes as fresh
+// storage; lone surrogates survive because nothing decodes. Chunked to stay well under engines' argument-count limits;
+// the parts are joined into one flat string. O(text.length): callers charge that work.
 const DETACH_CHUNK = 8192
 
 // Reused across calls (the VM is single-threaded); holds at most DETACH_CHUNK small integers.
@@ -241,8 +247,12 @@ const detachCodes: number[] = []
 export function detachText(text: string): string {
 	const length = text.length
 
-	if (length < 2) {
+	if (length === 0) {
 		return text
+	}
+
+	if (length === 1) {
+		return String.fromCharCode(text.charCodeAt(0))
 	}
 
 	const parts: string[] = []

@@ -227,16 +227,23 @@ const PHISH_MODULE = lines(
 // Resource exhaustion: every sample must end the run, never the tab. Cuts keeps short cuts (Mid, a fixed-length
 // string, LSet, RSet) of large strings in module state, which outlives the run while the workbook is open: were a cut
 // a view of its parent, each run would leave CUT_PARENTS × CUT_PARENT_CHARS characters behind in the worker. Each
-// parent is built and read once, which is most of what one run's instruction budget allows.
+// parent is built and read once, which is most of what one run's instruction budget allows. Chars does the same with
+// cuts of one character past U+00FF, which JavaScriptCore keeps as views where it shares the ones below: its parents are
+// joined from one text and flattened by a read, and no cut is longer, so the longer ones cannot hide a leak of these.
 export const CUT_PARENTS = 11
 export const CUT_PARENT_CHARS = 8_000_000
 export const CUT_RUNS = 12
+export const CHAR_PARENTS = 12
+export const CHAR_PARENT_CHARS = 4_000_000
+const KEPT_CHAR = "\u4E20"
 
 const RESOURCE_MODULE = lines(
 	'Attribute VB_Name = "Resource"',
 	"Option Explicit",
 	"Dim Kept() As String",
 	"Dim KeptCount As Long",
+	"Dim KeptChars() As String",
+	"Dim KeptCharsCount As Long",
 	"Sub Spin()",
 	"    Do: Loop",
 	"End Sub",
@@ -349,6 +356,21 @@ const RESOURCE_MODULE = lines(
 	"End Sub",
 	"Sub CutsCount()",
 	'    Range("L8").Value = KeptCount & ":" & Kept(1) & Kept(KeptCount)',
+	"End Sub",
+	"Sub Chars()",
+	"    Dim text As String, big As String, tail As String, i As Long, n As Long",
+	"    n = KeptCharsCount",
+	`    ReDim Preserve KeptChars(1 To n + ${String(CHAR_PARENTS)})`,
+	`    text = String(${String(CHAR_PARENT_CHARS)}, ChrW(${String(KEPT_CHAR.charCodeAt(0))}))`,
+	`    For i = 1 To ${String(CHAR_PARENTS)}`,
+	"        big = text & ChrW(20001) & ChrW(20002)",
+	"        tail = Mid(big, Len(big) - 2, 3)",
+	"        KeptChars(n + i) = Mid(big, 5, 1)",
+	"    Next",
+	`    KeptCharsCount = n + ${String(CHAR_PARENTS)}`,
+	"End Sub",
+	"Sub CharsCount()",
+	'    Range("L9").Value = KeptCharsCount & ":" & KeptChars(1) & KeptChars(KeptCharsCount)',
 	"End Sub"
 )
 
@@ -607,6 +629,16 @@ export function hostileCutsCount(runs: number): HostileRun {
 		outcome: FINISHED,
 		changes: true,
 		probes: [probe("short cuts of large strings kept", "L8", `${String(CUT_PARENTS * runs)}:BBBBBBBBLLLLLLLL`)]
+	}
+}
+
+// The same for Chars and CharsCount.
+export function hostileCharsCount(runs: number): HostileRun {
+	return {
+		procedure: "CharsCount",
+		outcome: FINISHED,
+		changes: true,
+		probes: [probe("one-character cuts of large strings kept", "L9", `${String(CHAR_PARENTS * runs)}:${KEPT_CHAR}${KEPT_CHAR}`)]
 	}
 }
 

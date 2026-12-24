@@ -1146,6 +1146,7 @@ describe("compile errors per module", () => {
 	it("reports structural errors", () => {
 		expect(errorOf(sub("    Exit For")).message).toBe("Exit For not within For...Next")
 		expect(errorOf(sub("    Do\n    Exit For\n    Loop")).message).toBe("Exit For not within For...Next")
+		expect(errorOf(sub("    While a\n    Exit Do\n    Wend")).message).toBe("Exit Do not within Do...Loop")
 		expect(errorOf("Function F()\n    Exit Sub\nEnd Function").message).toBe("Exit Sub not allowed here")
 		expect(errorOf(sub("a:\na:")).message).toBe("Duplicate label")
 		expect(errorOf(sub("    For i = 1 To 2\n    Next j")).message).toBe("Invalid Next control variable reference")
@@ -1300,6 +1301,67 @@ describe("read and write targets", () => {
 		expect(code.filter(line => line === "CALL G 0 0")).toHaveLength(2)
 		expect(code.filter(line => line === "CALL_GLOBAL application 0 -1 0")).toHaveLength(4)
 		expect(code.filter(line => line.startsWith("CLEAR_LOCAL"))).toHaveLength(6)
+	})
+})
+
+describe("Enums named like a host global", () => {
+	const globals = new Set([...GLOBALS, "month", "columns"])
+	const uses = sub("    a = Month.Jan\n    b = Columns.colName\n    c = Columns.Count\n    d = Columns(1)\n    e = Month(2)")
+	const enums = "Enum Month\n    Jan = 1\nEnd Enum\nEnum Columns\n    colName = 3\nEnd Enum"
+	const late = ["CALL_GLOBAL columns 0 -1 0", "MEMBER_GET count 0 -1 0", "CALL_GLOBAL columns 1 -1 0", "CALL_GLOBAL month 1 -1 0"]
+	const reads = (program: MacroProgram): string[] => listing(program, "T").filter(line => /^(CALL_GLOBAL|MEMBER_GET)/.test(line))
+
+	it("take the members they declare, in their module and, when public, in the others", () => {
+		const own = ok(enums + uses, { globals })
+		const shared = ok(
+			[
+				{ name: "Module1", source: uses },
+				{ name: "Module2", source: enums.replaceAll("Enum M", "Public Enum M").replaceAll("Enum C", "Public Enum C") }
+			],
+			{ globals }
+		)
+
+		for (const program of [own, shared]) {
+			expect(listing(program, "T")).toEqual(expect.arrayContaining(["CONST 1:long", "CONST 3:long"]))
+			expect(reads(program)).toEqual(late)
+		}
+	})
+
+	it("leave everything else to the global: other members, a hidden Enum, one of two of the name", () => {
+		const both = ["CALL_GLOBAL month 0 -1 0", "MEMBER_GET jan 0 -1 0", "CALL_GLOBAL columns 0 -1 0", "MEMBER_GET colname 0 -1 0"]
+		const hidden = enums.replaceAll("Enum M", "Private Enum M").replaceAll("Enum C", "Private Enum C")
+		const main = { name: "Module1", source: uses }
+
+		expect(reads(ok(uses, { globals }))).toEqual([...both, ...late])
+		expect(reads(ok([main, { name: "Module2", source: hidden }], { globals }))).toEqual([...both, ...late])
+		expect(reads(ok([main, { name: "Module2", source: enums }, { name: "Module3", source: enums }], { globals }))).toEqual([
+			...both,
+			...late
+		])
+	})
+})
+
+describe("members passed ByRef and ReDim of a member", () => {
+	it("decide at run time what the member is, with its arguments in one instruction", () => {
+		const program = ok(
+			"Sub Inc(n)\nEnd Sub\n" + sub("    Inc Application.x\n    Inc Application.Item(1, b:=2)\n    Application.F Application.y")
+		)
+
+		expect(listing(program, "T").filter(line => /MEMBER/.test(line))).toEqual([
+			"REF_MEMBER x 0 -1",
+			"REF_MEMBER item 2 0",
+			"REF_MEMBER y 0 -1",
+			"MEMBER_GET f 1 -1 1"
+		])
+	})
+
+	it("names the member for the element type unless one is written", () => {
+		const program = ok(sub("    ReDim Application.a(2)\n    ReDim Preserve Application.a(2)\n    ReDim Application.a(2) As Long"))
+		const name = program.names.indexOf("a")
+		const redims = listing(program, "T").filter(line => line.startsWith("REDIM"))
+
+		expect(redims.slice(0, 2)).toEqual([`REDIM 1 2 ${name}`, `REDIM 1 3 ${name}`])
+		expect(redims[2]).toMatch(/^REDIM 1 0 /)
 	})
 })
 

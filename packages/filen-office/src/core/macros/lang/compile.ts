@@ -14,6 +14,7 @@ import type {
 } from "./ast"
 import {
 	CALL_DISCARD,
+	indexesResult,
 	type MacroConstValue,
 	type MacroMember,
 	type MacroModuleCode,
@@ -29,6 +30,7 @@ import {
 	OP_OPERANDS,
 	PRINT_COMMA,
 	PRINT_SEMICOLON,
+	REDIM_MEMBER,
 	REDIM_PRESERVE,
 	RESUME_LABEL,
 	RESUME_NEXT,
@@ -51,6 +53,7 @@ import {
 	type ResolvedProject,
 	resolveProject,
 	suffixType,
+	type TypeSymbol,
 	type ValueSymbol
 } from "./resolve"
 
@@ -227,6 +230,8 @@ class ProcedureCompiler {
 	// Subexpressions already evaluated into a temporary, loaded from it instead of evaluated again (the object and
 	// arguments of a target a statement both reads and writes).
 	private readonly stashed = new Map<Expr, number>()
+	// Names written before a dot: looked up with lookupQualifier wherever they are bound.
+	private readonly qualifiers = new Set<Position>()
 
 	constructor(project: ResolvedProject, module: ResolvedModule, proc: ProcSym) {
 		this.project = project
@@ -389,8 +394,9 @@ class ProcedureCompiler {
 		this.freeTemps.push(slot)
 	}
 
-	// A temporary owned by one block for the whole procedure: a GoTo can leave the block without its cleanup, or
-	// enter its body without its header, so a reused slot could hold another block's state there.
+	// A temporary owned by one block for the whole procedure: a GoTo or an error handler can leave the block without its
+	// cleanup, and a GoTo or Resume enter its body without its header, so a reused slot could hold another block's state
+	// there.
 	private blockTemp(): number {
 		return this.addSlot("", "", "temp", this.project.scalarType("variant"), false)
 	}
@@ -424,7 +430,9 @@ class ProcedureCompiler {
 			return local.kind === "var" ? local : { kind: "constant", value: local.value }
 		}
 
-		const symbol = this.project.lookupValue(this.module, key, at)
+		const symbol = this.qualifiers.has(at)
+			? this.project.lookupQualifier(this.module, key, at)
+			: this.project.lookupValue(this.module, key, at)
 
 		if (symbol !== undefined) {
 			return this.symbolBinding(symbol, at)
@@ -467,13 +475,15 @@ class ProcedureCompiler {
 		}
 	}
 
-	// `Module1.Foo`, `MyEnum.Member`, `VBA.Len`: a member access resolved at compile time, or undefined.
+	// `Module1.Foo`, `MyEnum.Member`, `VBA.Len`, `VBA.vbCrLf`: a member access resolved at compile time, or undefined.
 	private qualified(m: MemberExpr): Binding | undefined {
 		const object = m.object
 
 		if (object?.type !== "ident") {
 			return undefined
 		}
+
+		this.qualifiers.add(object)
 
 		const binding = this.resolveName(object.key, object)
 
@@ -488,20 +498,38 @@ class ProcedureCompiler {
 		}
 
 		if (binding.kind === "none" || binding.kind === "global") {
+			// A project Type or Enum named VBA hides the library's constants.
+			const intrinsic =
+				object.key === "vba" && this.project.lookupType(this.module, object.key, object) === undefined
+					? this.project.intrinsic(m.key)
+					: undefined
+
+			if (intrinsic !== undefined) {
+				return { kind: "constant", value: intrinsic }
+			}
+
 			if (object.key === "vba" && this.project.isGlobal(m.key)) {
 				return { kind: "global", key: m.key }
 			}
 
-			if (binding.kind === "none") {
-				const type = this.project.lookupType(this.module, object.key, object)
+			// An Enum named like a host global takes the members it declares; any other member stays the global's.
+			const type =
+				binding.kind === "none" ? this.project.lookupType(this.module, object.key, object) : this.enumDeclaring(object.key, m.key)
 
-				if (type?.kind === "enum") {
-					return { kind: "constant", value: this.project.qualifiedConstant(object.key, m.key, this.module, m) }
-				}
+			if (type?.kind === "enum") {
+				return { kind: "constant", value: this.project.qualifiedConstant(object.key, m.key, this.module, m) }
 			}
 		}
 
 		return undefined
+	}
+
+	// The one Enum called key this module sees, when it declares member.
+	private enumDeclaring(key: string, member: string): TypeSymbol | undefined {
+		const shared = this.project.projectTypes.get(key)
+		const type = this.module.types.get(key) ?? (shared?.length === 1 ? shared[0] : undefined)
+
+		return type?.kind === "enum" && type.state.decl.members.some(m => m.key === member) ? type : undefined
 	}
 
 	// Declares an undeclared name as a local Variant (or its type character's or DefType's type), as VBA does
@@ -546,6 +574,19 @@ class ProcedureCompiler {
 	// names); with arguments, or as a call statement, it is a recursive call.
 	private isReturnName(key: string): boolean {
 		return this.returnSlot >= 0 && key === this.proc.decl.key
+	}
+
+	// The name before an argument list. Inside a Function or Property Get without parameters its own name is the result
+	// variable there too: the arguments index the result.
+	private resolveIndexed(id: Identifier, args: readonly Argument[]): Binding {
+		return args.length > 0 && this.isReturnName(id.key) && this.takesIndexes(this.proc)
+			? { kind: "var", ...this.returnVariable() }
+			: this.resolveName(id.key, id)
+	}
+
+	// Whether the arguments written after a call of proc go to its result.
+	private takesIndexes(proc: ProcSym): boolean {
+		return proc.resolved && indexesResult(proc.decl.kind, proc.params, this.project.types[proc.returnType])
 	}
 
 	private returnVariable(): { access: Access; type: number } {
@@ -624,8 +665,8 @@ class ProcedureCompiler {
 	// -----------------------------------------------------------------------------------------------------------
 	// Arguments
 
-	// One argument: a ByRef reference when byRef and the expression is a variable or an element of one, else its
-	// value.
+	// One argument: a ByRef reference when byRef and the expression is a variable, an element of one or a Type's field,
+	// else its value.
 	private argument(value: Expr, byRef: boolean): void {
 		const stashed = this.stashed.size > 0 ? this.stashed.get(value) : undefined
 
@@ -656,30 +697,70 @@ class ProcedureCompiler {
 
 					return
 				}
-			} else if (
-				value.type === "index" &&
-				value.target.type === "ident" &&
-				value.args.every(a => a.name === undefined && a.value !== undefined)
-			) {
-				const binding = this.resolveName(value.target.key, value.target)
+			} else {
+				const target = value.type === "index" ? value.target : value
+				const args = value.type === "index" ? value.args : []
 
-				if (binding.kind === "var") {
-					this.load(binding.access)
+				if (target.type === "ident" && this.elementRef(this.resolveIndexed(target, args), args)) {
+					return
+				}
 
-					for (const arg of value.args) {
-						if (arg.value !== undefined) {
-							this.expr(arg.value)
-						}
-					}
-
-					this.emit(OP.REF_INDEX, value.args.length)
-
+				if (target.type === "member" && this.memberRef(target, args)) {
 					return
 				}
 			}
 		}
 
 		this.expr(value)
+	}
+
+	// Pushes a reference to a variable (args empty: `a()` is all of it) or to an element of it; false when binding is not
+	// a variable or args are not plain indexes.
+	private elementRef(binding: Binding, args: readonly Argument[]): boolean {
+		if (binding.kind !== "var" || args.some(a => a.name !== undefined || a.value === undefined)) {
+			return false
+		}
+
+		if (args.length === 0) {
+			this.ref(binding.access)
+
+			return true
+		}
+
+		this.load(binding.access)
+
+		for (const arg of args) {
+			if (arg.value !== undefined) {
+				this.expr(arg.value)
+			}
+		}
+
+		this.emit(OP.REF_INDEX, args.length)
+
+		return true
+	}
+
+	// elementRef for `Module1.v` and `Module1.v(1)`; a member of a value is told apart at run time (REF_MEMBER).
+	private memberRef(m: MemberExpr, args: readonly Argument[]): boolean {
+		const binding = this.qualified(m)
+
+		if (binding !== undefined) {
+			return this.elementRef(binding, args)
+		}
+
+		this.budget.enter(m)
+
+		try {
+			this.objectOf(m.object, m)
+
+			const { argc, names } = this.lateArgs(args, true)
+
+			this.emit(OP.REF_MEMBER, this.project.name(m.key), argc, names)
+		} finally {
+			this.budget.leave()
+		}
+
+		return true
 	}
 
 	// Arguments of a late-bound call: positional, then named. refs passes variables ByRef (member calls may reach a
@@ -831,6 +912,16 @@ class ProcedureCompiler {
 
 		if (!discard && proc.decl.kind === "sub") {
 			this.fail("Expected Function or variable", at)
+		}
+
+		if (!discard && args.length > 0 && this.takesIndexes(proc)) {
+			this.staticCall(proc, [], undefined, 0, at)
+
+			const { argc, names } = this.lateArgs(args, false)
+
+			this.emit(OP.INDEX_GET, argc, names, 0)
+
+			return
 		}
 
 		this.staticCall(proc, args, undefined, flags, at)
@@ -1162,7 +1253,7 @@ class ProcedureCompiler {
 	// target(args): an array element, a call or a default member.
 	private index(target: Expr, args: readonly Argument[], flags: number): void {
 		if (target.type === "ident") {
-			this.bindingCall(this.resolveName(target.key, target), args, target, flags)
+			this.bindingCall(this.resolveIndexed(target, args), args, target, flags)
 
 			return
 		}
@@ -1371,14 +1462,33 @@ class ProcedureCompiler {
 			case "procedures": {
 				const group = binding.group
 				const setter = this.visible(mode === STORE_SET ? group.set : group.let)
+				const getter = this.visible(group.get ?? (group.callable?.decl.kind === "function" ? group.callable : undefined))
+				const indexed = args !== undefined && args.length > 0 && getter !== undefined && this.takesIndexes(getter)
 
-				if (setter !== undefined) {
+				// A setter that takes only the value leaves the arguments to what the getter returns.
+				if (setter !== undefined && !(indexed && setter.resolved && setter.params.length === 1)) {
 					this.staticCall(setter, args ?? [], value, CALL_DISCARD, at)
 
 					return
 				}
 
-				const getter = this.visible(group.get ?? (group.callable?.decl.kind === "function" ? group.callable : undefined))
+				if (indexed) {
+					// The temporary holds a returned array while an element of it is replaced.
+					const slot = this.allocTemp()
+
+					this.staticCall(getter, [], undefined, 0, at)
+					this.emit(OP.STORE_LOCAL, slot, STORE_RAW)
+					this.emit(OP.LOAD_LOCAL, slot)
+
+					const { argc, names } = this.lateArgs(args, false)
+
+					value()
+					this.emit(OP.INDEX_STORE, argc, names, mode)
+					this.emit(OP.CLEAR_LOCAL, slot)
+					this.freeTemp(slot)
+
+					return
+				}
 
 				if (getter === undefined || args === undefined) {
 					this.fail("Function call on left-hand side of assignment must return Variant or Object", at)
@@ -1620,7 +1730,8 @@ class ProcedureCompiler {
 				this.doStatement(s)
 				break
 			case "while":
-				this.loop(s.line, { kind: "while", position: "pre", expr: s.cond }, s.body)
+				// Not a Do loop: Exit Do inside it leaves the Do around it.
+				this.loop(s.line, { kind: "while", position: "pre", expr: s.cond }, s.body, false)
 				break
 			case "with": {
 				const slot = this.blockTemp()
@@ -1811,7 +1922,7 @@ class ProcedureCompiler {
 	}
 
 	private selectStatement(s: Extract<Statement, { type: "select" }>): void {
-		const subject = this.allocTemp()
+		const subject = this.blockTemp()
 		const end = this.newLabel()
 
 		this.region(s.line, () => {
@@ -1842,7 +1953,6 @@ class ProcedureCompiler {
 
 		this.place(end)
 		this.emit(OP.CLEAR_LOCAL, subject)
-		this.freeTemp(subject)
 	}
 
 	private caseTest(subject: number, test: CaseTest, body: Label): void {
@@ -1963,13 +2073,14 @@ class ProcedureCompiler {
 	}
 
 	private doStatement(s: Extract<Statement, { type: "do" }>): void {
-		this.loop(s.line, s.condition, s.body)
+		this.loop(s.line, s.condition, s.body, true)
 	}
 
 	private loop(
 		line: number,
 		condition: { readonly kind: "while" | "until"; readonly position: "pre" | "post"; readonly expr: Expr } | undefined,
-		body: readonly Statement[]
+		body: readonly Statement[],
+		exitDo: boolean
 	): void {
 		const top = this.newLabel()
 		const exit = this.newLabel()
@@ -1983,9 +2094,13 @@ class ProcedureCompiler {
 			})
 		}
 
-		this.loops.push({ kind: "do", exit })
-		this.statements(body)
-		this.loops.pop()
+		if (exitDo) {
+			this.loops.push({ kind: "do", exit })
+			this.statements(body)
+			this.loops.pop()
+		} else {
+			this.statements(body)
+		}
 
 		if (condition?.position === "post") {
 			this.region(condition.expr.line, () => {
@@ -2047,9 +2162,9 @@ class ProcedureCompiler {
 				this.expr(bound.upper)
 			}
 		}
-		const elementType = (fallback: number): number =>
+		const written =
 			asType === undefined
-				? fallback
+				? undefined
 				: this.project.declaredType(
 						this.module,
 						{ asType, suffix: undefined, key: "", bounds: undefined, dynamicArray: false, isNew: false },
@@ -2091,11 +2206,11 @@ class ProcedureCompiler {
 				this.fail("Array already dimensioned", target)
 			}
 
-			const element = elementType(
-				desc === undefined
+			const element =
+				written ??
+				(desc === undefined
 					? this.project.scalarType("variant")
-					: this.project.type({ ...desc, array: "none", bounds: [], autoNew: desc.autoNew }, target, this.module)
-			)
+					: this.project.type({ ...desc, array: "none", bounds: [], autoNew: desc.autoNew }, target, this.module))
 
 			if (preserve) {
 				this.load(binding.access)
@@ -2125,7 +2240,7 @@ class ProcedureCompiler {
 		}
 
 		pushBounds()
-		this.emit(OP.REDIM, bounds.length, flags, elementType(this.project.scalarType("variant")))
+		this.emit(OP.REDIM, bounds.length, written === undefined ? flags | REDIM_MEMBER : flags, written ?? name)
 		this.emit(OP.MEMBER_STORE, name, 0, -1, STORE_RAW)
 		this.unstash(stash)
 	}

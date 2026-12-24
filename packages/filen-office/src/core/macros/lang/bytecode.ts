@@ -11,6 +11,8 @@ import type { NumberType, ProcedureKind } from "./ast"
 // - Loads never copy: loading an array or a user-defined Type pushes the value itself, so an element or field
 //   store through it (INDEX_STORE, MEMBER_STORE) changes the variable in place. Copies happen when a value is
 //   stored with STORE_LET into a variable, a field or an element, and when a ByVal parameter is bound.
+// - A variable, an array element or a Type's field passed ByRef is pushed as a reference (REF_*). A member can only be
+//   told apart at run time, so REF_MEMBER decides there; the properties and fields of an object are passed as copies.
 // - A ByRef parameter slot holds a reference cell. LOAD_BYREF and STORE_BYREF go through it; REF_LOCAL on such a
 //   slot pushes the reference it holds.
 // - Arguments of CALL are already in parameter order: omitted optionals are MISSING, and every argument past the
@@ -55,6 +57,9 @@ export const PRINT_COMMA = 1
 
 // REDIM flags.
 export const REDIM_PRESERVE = 1
+// The array is a member of the object below the bounds (and the old array when preserving): the last operand is the
+// member's name, and the element type is the one its field is declared with.
+export const REDIM_MEMBER = 2
 
 // Opcodes. Operands are listed after the name; "pops" and "pushes" describe the stack.
 export const OP = Object.freeze({
@@ -177,8 +182,8 @@ export const OP = Object.freeze({
 	PRINT_VALUE: 66,
 	PRINT_SEP: 67,
 	PRINT_END: 68,
-	// dims, flags, type: pops [the old array when preserving] then lower and upper per dimension; pushes the new
-	// array of element type `type`.
+	// dims, flags, type (a name with REDIM_MEMBER): pops [the old array when preserving] then lower and upper per
+	// dimension; pushes the new array of element type `type`.
 	REDIM: 69,
 	// Pops an array, pushes it erased (a fixed array reset in place, a dynamic one deallocated).
 	ERASE: 70,
@@ -199,12 +204,15 @@ export const OP = Object.freeze({
 	ADD_VARIANT: 76,
 	SUB_VARIANT: 77,
 	MUL_VARIANT: 78,
-	NEG_VARIANT: 79
+	NEG_VARIANT: 79,
+	// name, argc, argNames: a member passed ByRef. For a field of a Type value (or, with arguments, an element of its
+	// array) pushes a reference to it; anything else is MEMBER_GET.
+	REF_MEMBER: 80
 })
 
 export type OpCode = (typeof OP)[keyof typeof OP]
 
-export const OP_COUNT = 80
+export const OP_COUNT = 81
 
 // Operand count per opcode.
 export const OP_OPERANDS: Uint8Array = (() => {
@@ -221,7 +229,7 @@ export const OP_OPERANDS: Uint8Array = (() => {
 	set(1, OP.PRINT_SEP, OP.PRINT_END, OP.MID_ASSIGN)
 	set(2, OP.STORE_LOCAL, OP.STORE_BYREF, OP.LOAD_MODULE, OP.REF_MODULE, OP.STORE_FIELD, OP.FOREACH_NEXT, OP.ON_ERROR, OP.RESUME)
 	set(2, OP.FOR_INIT, OP.FOR_CHECK)
-	set(3, OP.STORE_MODULE, OP.CALL, OP.INDEX_GET, OP.INDEX_STORE, OP.REDIM)
+	set(3, OP.STORE_MODULE, OP.CALL, OP.INDEX_GET, OP.INDEX_STORE, OP.REDIM, OP.REF_MEMBER)
 	set(4, OP.CALL_GLOBAL, OP.MEMBER_GET, OP.STORE_GLOBAL, OP.MEMBER_STORE)
 
 	return counts
@@ -477,6 +485,18 @@ export function callTargetError(program: MacroProgram, index: number): MacroComp
 	return procedure === undefined ? undefined : program.modules[procedure.module]?.error
 }
 
+// Whether arguments written after a procedure without parameters go to its result: a Function or Property Get is then
+// called without them, and they index the array or the object it returns. A result of a declared scalar, Type or array
+// type takes none.
+export function indexesResult(kind: ProcedureKind, params: readonly MacroParam[], result: MacroTypeDesc | undefined): boolean {
+	return (
+		(kind === "function" || kind === "propertyGet") &&
+		params.length === 0 &&
+		result?.array === "none" &&
+		(result.base === "variant" || result.base === "object" || result.base === "class")
+	)
+}
+
 // The statement region index containing pc, or -1.
 export function statementAt(statements: Int32Array, pc: number): number {
 	let lo = 0
@@ -613,6 +633,7 @@ function checkOperands(program: MacroProgram, procedure: MacroProcedure, op: num
 				return a >= 0 && a < program.procedures.length && b >= 0
 			case OP.CALL_GLOBAL:
 			case OP.MEMBER_GET:
+			case OP.REF_MEMBER:
 			case OP.STORE_GLOBAL:
 			case OP.MEMBER_STORE:
 				return nameOk(a) && b >= 0 && argNamesOk(c)
@@ -624,7 +645,7 @@ function checkOperands(program: MacroProgram, procedure: MacroProcedure, op: num
 			case OP.TYPEOF_NAME:
 				return nameOk(a)
 			case OP.REDIM:
-				return a >= 1 && c >= 0 && c < program.types.length
+				return a >= 1 && ((b & REDIM_MEMBER) !== 0 ? nameOk(c) : c >= 0 && c < program.types.length)
 			case OP.FOR_INIT:
 				return a >= 0 && a < program.types.length && (b === 0 || b === 1)
 			default:
@@ -655,6 +676,7 @@ export function disassemble(program: MacroProgram, procedure: MacroProcedure): s
 				i === 1 &&
 				(op === OP.CALL_GLOBAL ||
 					op === OP.MEMBER_GET ||
+					op === OP.REF_MEMBER ||
 					op === OP.STORE_GLOBAL ||
 					op === OP.MEMBER_STORE ||
 					op === OP.NEW_OBJECT ||

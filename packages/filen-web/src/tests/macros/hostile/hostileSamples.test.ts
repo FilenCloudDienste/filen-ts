@@ -14,6 +14,7 @@ import { openGrid } from "@/tests/sheetMenusFixtures"
 import type { MacroRunResult } from "@filen/office/core/macros/lang/vm"
 import {
 	FINISHED,
+	hostileCharsCount,
 	hostileCutsCount,
 	HOSTILE_MODULES,
 	HOSTILE_PROBE_RUNS,
@@ -94,7 +95,8 @@ describe("hostile workbook samples", () => {
 		...HOSTILE_PROBE_RUNS,
 		...HOSTILE_RESOURCE_RUNS.filter(item => !PAGE_ONLY.has(item.procedure)),
 		...HOSTILE_WRITING_RESOURCE_RUNS,
-		hostileCutsCount(1)
+		hostileCutsCount(1),
+		hostileCharsCount(1)
 	]) {
 		it(`${run.procedure}: every sample is refused`, () => {
 			const module = HOSTILE_PROBE_RUNS.includes(run) ? run.procedure : "Resource"
@@ -103,9 +105,9 @@ describe("hostile workbook samples", () => {
 				{ name: "Phoenix", source: moduleSource("Phoenix"), kind: "class" }
 			])
 
-			// CutsCount reads what Cuts left in module state.
-			if (run.procedure === "CutsCount") {
-				expect(macroRunOutcomeText(harness.run({}, "Cuts").result)).toBe(FINISHED)
+			// CutsCount reads what Cuts left in module state, CharsCount what Chars did.
+			if (run.procedure === "CutsCount" || run.procedure === "CharsCount") {
+				expect(macroRunOutcomeText(harness.run({}, run.procedure.slice(0, -"Count".length)).result)).toBe(FINISHED)
 			}
 
 			const { result } = harness.run({}, run.procedure)

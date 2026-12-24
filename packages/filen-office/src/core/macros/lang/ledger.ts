@@ -8,8 +8,8 @@ import { outOfMemory, terminate } from "./errors"
 // Accounting:
 // - Every allocation is charged before it is made, at the conservative per-value costs of MACRO_LEDGER_COSTS:
 //   strings (a concatenation also pays a rope node and its full flattened length), arrays (ReDim Preserve pays the
-//   new array while the old one is still held), copies, objects, frames, Debug.Print output and bridge replies (by
-//   their declared size, before they are decoded).
+//   elements it adds when the array grows, and a new array while the old one is still held when it shrinks), copies,
+//   objects, frames, Debug.Print output and bridge replies (by their declared size, before they are decoded).
 // - Charges never go down on their own: what a macro drops is not known without reference counting every value.
 //   When a charge would pass the cap, the VM recounts what is still reachable (module state, frames, the operand
 //   stack, held bytes such as the bridge read cache) and the ledger restarts from that, plus what the current

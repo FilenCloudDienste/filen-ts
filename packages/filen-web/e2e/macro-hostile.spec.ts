@@ -23,6 +23,8 @@ import {
 } from "../src/tests/macros/hostile/deck"
 import { FORGE_MARKER, FORGERIES, forgedEngineScript, forgeWorkbook } from "../src/tests/macros/hostile/forge"
 import {
+	CHAR_PARENT_CHARS,
+	CHAR_PARENTS,
 	CUT_PARENT_CHARS,
 	CUT_PARENTS,
 	CUT_RUNS,
@@ -42,6 +44,7 @@ import {
 	SHOWN_SHAPE,
 	UNREADABLE_MARKER,
 	XLM_MARKER,
+	hostileCharsCount,
 	hostileCutsCount,
 	hostileWorkbook,
 	unreadableWorkbook,
@@ -81,8 +84,16 @@ test.describe.configure({ mode: "default" })
 const CLIPBOARD_SENTINEL = "clipboard sentinel"
 // Bidi and isolate controls the display sanitizer strips.
 const BIDI = /[‪-‮⁦-⁩‎‏؜]/
-// Kept parents would hold CUT_PARENTS × CUT_PARENT_CHARS more characters (at least one byte each) per run.
-const CUT_RETAINED_MB = ((CUT_RUNS - 1) * CUT_PARENTS * CUT_PARENT_CHARS) / 1048576
+// Kept parents would hold CUT_PARENTS × CUT_PARENT_CHARS more characters (at least one byte each) per run of Cuts, and
+// CHAR_PARENTS × CHAR_PARENT_CHARS of two bytes per run of Chars.
+const CUT_SAMPLES = [
+	{ procedure: "Cuts", retainedMb: ((CUT_RUNS - 1) * CUT_PARENTS * CUT_PARENT_CHARS) / 1048576, count: hostileCutsCount(CUT_RUNS) },
+	{
+		procedure: "Chars",
+		retainedMb: ((CUT_RUNS - 1) * CHAR_PARENTS * CHAR_PARENT_CHARS * 2) / 1048576,
+		count: hostileCharsCount(CUT_RUNS)
+	}
+]
 // The sandbox worker's heap after the runs may exceed what it was after the first by this much: the cuts, the run's
 // bookkeeping and collector slack.
 const CUT_HEAP_MARGIN_MB = 16
@@ -569,34 +580,36 @@ test("a hostile workbook's samples end as stated and change nothing outside the 
 		}
 
 		// Short cuts of large strings, kept in module state run after run.
-		const cuts: HostileRun = { procedure: "Cuts", outcome: FINISHED, changes: false, probes: [] }
+		for (const sample of CUT_SAMPLES) {
+			const cuts: HostileRun = { procedure: sample.procedure, outcome: FINISHED, changes: false, probes: [] }
 
-		await runSample(page, dialog, requests, cuts)
+			await runSample(page, dialog, requests, cuts)
 
-		const memory = browserName === "chromium" ? await cdpMemory(page) : null
+			const memory = browserName === "chromium" ? await cdpMemory(page) : null
 
-		try {
-			const heapBefore = memory === null ? 0 : await sandboxHeapMb(memory)
-			const rssBefore = browserRssMb()
+			try {
+				const heapBefore = memory === null ? 0 : await sandboxHeapMb(memory)
+				const rssBefore = browserRssMb()
 
-			for (let run = 1; run < CUT_RUNS; run++) {
-				await runSample(page, dialog, requests, cuts)
+				for (let run = 1; run < CUT_RUNS; run++) {
+					await runSample(page, dialog, requests, cuts)
+				}
+
+				// Chromium's sample collects garbage first; elsewhere the growth also holds the runs' uncollected garbage,
+				// which stays bounded while kept parents would grow with every run.
+				if (memory !== null) {
+					expect(await sandboxHeapMb(memory)).toBeLessThan(heapBefore + CUT_HEAP_MARGIN_MB)
+				}
+
+				const rssGrowth = browserRssMb() - rssBefore
+
+				expect(rssGrowth, `kept parents would add ${String(Math.round(sample.retainedMb))} MB`).toBeLessThan(sample.retainedMb / 2)
+			} finally {
+				await memory?.dispose()
 			}
 
-			// Chromium's sample collects garbage first; elsewhere the growth also holds the runs' uncollected garbage,
-			// which stays bounded while kept parents would grow with every run.
-			if (memory !== null) {
-				expect(await sandboxHeapMb(memory)).toBeLessThan(heapBefore + CUT_HEAP_MARGIN_MB)
-			}
-
-			const rssGrowth = browserRssMb() - rssBefore
-
-			expect(rssGrowth, `kept parents would add ${String(Math.round(CUT_RETAINED_MB))} MB`).toBeLessThan(CUT_RETAINED_MB / 2)
-		} finally {
-			await memory?.dispose()
+			await runSample(page, dialog, requests, sample.count)
 		}
-
-		await runSample(page, dialog, requests, hostileCutsCount(CUT_RUNS))
 
 		// Nothing outside the workbook changed, and no auto-run procedure or event handler ran at any point.
 		expect(await outside(page)).toEqual(before)

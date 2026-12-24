@@ -3,7 +3,17 @@ import { runInNewContext } from "node:vm"
 import { describe, expect, it } from "vitest"
 import { errorMessage, MacroTermination, type MacroTerminationReason, raise, terminate } from "../../core/macros/lang/errors"
 import { arrayCost, ropeCost } from "../../core/macros/lang/ledger"
-import { detachText, numberValue, sliceText, stringValue } from "../../core/macros/lang/variant"
+import {
+	detachText,
+	EMPTY,
+	type MacroNativeContext,
+	type MacroNativeObject,
+	type MacroNativeResult,
+	NOTHING,
+	numberValue,
+	sliceText,
+	stringValue
+} from "../../core/macros/lang/variant"
 import { type MacroNative, type MacroRunResult, type MacroStep, MacroVm, type MacroVmOptions } from "../../core/macros/lang/vm"
 import { MACRO_HEAP_LIMITS, MACRO_LEDGER_COSTS, MACRO_RUN_LIMITS, MACRO_UTF16_UNIT_BYTES } from "../../core/macros/limits"
 import { splitAttributes } from "../../core/macros/ovba/modules"
@@ -65,6 +75,49 @@ Loop Until s > 100
 Debug.Print s`)
 
 		expect(output(source)).toBe(" 30 \n-5 \n 10  6  2 \nlow\n 0 \n")
+	})
+
+	it("leaves the Do loop around a While...Wend with Exit Do", () => {
+		const source = main(`Dim n As Long, i As Long
+Do
+    n = n + 1
+    i = 0
+    While i < 3
+        i = i + 1
+        If i = 2 Then Exit Do
+    Wend
+    Debug.Print "after Wend"
+Loop While n < 3
+Debug.Print n; i
+For n = 1 To 3
+    While True
+        Exit For
+    Wend
+Next
+Debug.Print n`)
+
+		expect(output(source)).toBe(" 1  2 \n 1 \n")
+	})
+
+	it("keeps the subject of a Select Case whose test is retried after an error handler with its own Select Case", () => {
+		const source = (cases: string, handler: string): string =>
+			main(`Dim x As Long, d As Long
+x = 5
+On Error GoTo h
+Select Case x
+    ${cases}
+    Case Else: Debug.Print "else"
+End Select
+Exit Sub
+h:
+${handler}`)
+		const inside = "Select Case Err.Number\n    Case 11: d = 2: Resume\nEnd Select"
+		const after = "Select Case Err.Number\n    Case 11: d = 2\nEnd Select\nResume"
+
+		for (const handler of [inside, after]) {
+			expect(output(source('Case 10 / d: Debug.Print "matched"', handler))).toBe("matched\n")
+			expect(output(source('Case 22 / d: Debug.Print "wrong"\n    Case 5: Debug.Print "matched"', handler))).toBe("matched\n")
+		}
 	})
 
 	it("calls procedures with ByRef and ByVal, Optional defaults, named arguments and ParamArray", () => {
@@ -758,23 +811,65 @@ describe("macro VM: heap ledger", () => {
 		expect(eight.ledgerPeak - one.ledgerPeak).toBe(arrayCost(1, 8) - arrayCost(1))
 	})
 
-	it("charges ReDim Preserve for the old and the new array together", () => {
+	it("charges ReDim Preserve for the elements it adds, and for both arrays when it shrinks", () => {
 		const cap = 6 * 1024 * 1024
 		const options: MacroVmOptions = { limits: { ledgerBytes: cap } }
-		const grow = (to: number): MacroRunResult =>
-			runProc(makeVm(main(`Dim a()\nReDim a(1 To 20000)\nReDim Preserve a(1 To ${to})`), options))
-		const fits = grow(22_000)
+		const resize = (from: number, to: number): MacroRunResult =>
+			runProc(makeVm(main(`Dim a()\nReDim a(1 To ${from})\nReDim Preserve a(1 To ${to})`), options))
+		const grown = resize(20_000, 40_000)
 
-		expect(fits.outcome).toBe("done")
-		expect(fits.ledgerPeak).toBeGreaterThanOrEqual(arrayCost(20_000) + arrayCost(22_000))
+		expect(grown.outcome).toBe("done")
+		expect(grown.ledgerPeak).toBeGreaterThanOrEqual(arrayCost(40_000))
+		expect(grown.ledgerPeak).toBeLessThan(arrayCost(20_000) + arrayCost(40_000))
 
-		// The new array alone fits; with the old one still held, it does not.
-		const tooBig = grow(40_000)
+		// The elements added do not fit beside the ones held.
+		expect(resize(20_000, 60_000).termination).toBe("memory")
+		expect(arrayCost(60_000)).toBeGreaterThan(cap)
 
-		expect(tooBig.outcome).toBe("terminated")
-		expect(tooBig.termination).toBe("memory")
-		expect(arrayCost(40_000)).toBeLessThan(cap)
-		expect(arrayCost(20_000) + arrayCost(40_000)).toBeGreaterThan(cap)
+		const shrunk = resize(22_000, 20_000)
+
+		expect(shrunk.outcome).toBe("done")
+		expect(shrunk.ledgerPeak).toBeGreaterThanOrEqual(arrayCost(20_000) + arrayCost(22_000))
+		expect(resize(40_000, 30_000).termination).toBe("memory")
+	})
+
+	// A reference to an element keeps its whole array alive, also one that ReDim replaced in its variable.
+	it("counts an array that only a reference to one of its elements still holds", () => {
+		const source = `Private hh() As Variant
+Private Type Rec
+    x As Long
+    big(1 To 500) As Variant
+End Type
+Private rr() As Rec, rec As Rec, blank As Rec
+Sub Take(ByRef x, ByVal depth As Long)
+    ReDim hh(500)
+    If depth > 0 Then Take hh(0), depth - 1
+End Sub
+Sub TakeField(ByRef x, ByVal depth As Long)
+    ReDim rr(0)
+    If depth > 0 Then TakeField rr(0).x, depth - 1
+End Sub
+Sub Elements()
+    ReDim hh(500)
+    Take hh(0), 100
+End Sub
+Sub Fields()
+    ReDim rr(0)
+    TakeField rr(0).x, 100
+End Sub
+Sub Plain()
+    Dim i As Long
+    For i = 1 To 100
+        ReDim hh(500)
+        rec = blank
+    Next
+End Sub`
+		const options: MacroVmOptions = { limits: { ledgerBytes: 2 * 1024 * 1024 } }
+
+		expect(arrayCost(500) * 100).toBeGreaterThan(2 * 1024 * 1024)
+		expect(runProc(makeVm(source, options), "Elements").termination).toBe("memory")
+		expect(runProc(makeVm(source, options), "Fields").termination).toBe("memory")
+		expect(runProc(makeVm(source, options), "Plain").outcome).toBe("done")
 	})
 
 	it("charges a concatenation as a rope of its flattened length", () => {
@@ -936,6 +1031,8 @@ End Sub`
 
 		expect(detachText("")).toBe("")
 		expect(detachText("x")).toBe("x")
+		expect(detachText("\u4E00")).toBe("\u4E00")
+		expect(detachText("\uD800")).toBe("\uD800")
 		expect(detachText(long)).toBe(long)
 		expect(detachText(long.slice(3, 8195))).toBe(long.slice(3, 8195))
 		expect(detachText(long.slice(5, 16_389))).toBe(long.slice(5, 16_389))
@@ -1023,6 +1120,695 @@ End Sub`
 		expect(step.kind === "done" && step.result.output).toBe("True\n")
 		// Each comparison reads 2 × 1M characters: two slices of 1M instructions.
 		expect(yields).toBeGreaterThanOrEqual(5)
+	})
+})
+
+describe("macro VM: ReDim Preserve", () => {
+	it("grows an array one element at a time for work that follows the elements added", () => {
+		for (const type of ["", " As Long"]) {
+			const source = `Private Type R
+    a()${type}
+End Type
+Sub Main()
+    Dim a()${type}, r As R, i As Long
+    For i = 1 To 20000
+        ReDim Preserve a(1 To i)
+        a(i) = i
+        ReDim Preserve r.a(1 To i)
+        r.a(i) = i
+    Next
+    Debug.Print UBound(a); a(1); a(20000); UBound(r.a); r.a(20000)
+End Sub`
+
+			const result = runProc(makeVm(source, { natives: allBuiltins(), limits: { instructions: 2_000_000 } }))
+
+			expect(result.termination).toBeUndefined()
+			expect(result.output).toBe(" 20000  1  20000  20000  20000 \n")
+		}
+	})
+
+	it("keeps references to elements and a running For Each valid when the array grows or shrinks", () => {
+		const source = `Private a() As Long
+Sub Shrink(x As Long)
+    ReDim Preserve a(1 To 1)
+    x = x + 1
+    Debug.Print x
+End Sub
+Sub Grow(x As Long)
+    ReDim Preserve a(1 To 50)
+    x = x + 1
+End Sub
+Sub Main()
+    Dim v, w()
+    ReDim a(1 To 3)
+    a(3) = 8
+    Grow a(3)
+    Debug.Print a(3); UBound(a)
+    Shrink a(3)
+    Debug.Print UBound(a)
+    ReDim w(1 To 3)
+    w(1) = 1: w(2) = 2: w(3) = 3
+    For Each v In w
+        Debug.Print v;
+        If v = 1 Then ReDim Preserve w(1 To 5)
+        If v = 2 Then ReDim Preserve w(1 To 2)
+    Next
+    Dim g()
+    ReDim g(1 To 2, 1 To 2)
+    g(2, 1) = "k": g(1, 2) = "l"
+    ReDim Preserve g(1 To 2, 1 To 3)
+    Debug.Print g(2, 1); g(1, 2); UBound(g, 2); IsEmpty(g(2, 3))
+End Sub`
+
+		expect(output(source, { natives: allBuiltins() })).toBe(" 9  50 \n 10 \n 1 \n 1  2  3 kl 3 True\n")
+	})
+
+	it("terminates an instance cut off by a shrink once, and none when the array grows", () => {
+		const source = main(`Dim a(), i As Long
+ReDim a(1 To 1)
+Set a(1) = New Tracked
+ReDim Preserve a(1 To 4)
+Set a(4) = New Tracked
+Debug.Print "grown"
+ReDim Preserve a(1 To 3)
+Debug.Print "shrunk"
+Set a(1) = Nothing
+Debug.Print "end"`)
+
+		expect(output([{ name: "Module1", source }, TRACKED])).toBe("grown\nterminate\nshrunk\nterminate\nend\n")
+	})
+})
+
+describe("macro VM: copies of a user-defined Type", () => {
+	const RECORD = `Private Type Inner
+    y(1 To 2) As Long
+End Type
+Private Type Rec
+    x(1 To 3) As Long
+    i As Inner
+    v As Variant
+End Type
+Private Function Make() As Rec
+    Make.x(1) = 9
+End Function
+Sub Main()
+    Dim a As Rec, b As Rec, rs(1 To 2) As Rec, v`
+
+	it("keeps their fixed-size arrays fixed", () => {
+		expect(
+			output(
+				`${RECORD}
+    a.x(1) = 5: a.i.y(2) = 6
+    b = a
+    Erase b.x: Erase b.i.y
+    Debug.Print b.x(1); b.i.y(2); a.x(1); a.i.y(2)
+    rs(1) = a
+    b = rs(1)
+    Erase b.x
+    Debug.Print b.x(3); rs(1).x(1)
+    b = Make()
+    Debug.Print b.x(1);
+    Erase b.x
+    Debug.Print b.x(1)
+    v = b.x
+    ReDim Preserve v(1 To 9)
+    b.v = a.x
+    ReDim Preserve b.v(1 To 7)
+    a = b
+    Erase a.v
+    Debug.Print UBound(v); UBound(b.v)
+End Sub`,
+				{ natives: allBuiltins() }
+			)
+		).toBe(" 0  0  5  6 \n 0  5 \n 9  0 \n 9  7 \n")
+	})
+})
+
+// ---------------------------------------------------------------------------------------------------------------
+// When instances end
+
+describe("macro VM: instances nothing counts yet", () => {
+	const CHILD: VmModule = {
+		name: "Child",
+		kind: "class",
+		source: `Public Name As String
+Private Sub Class_Terminate()
+    Debug.Print "terminate " & Name
+End Sub`
+	}
+	// No Class_Terminate of its own.
+	const PARENT: VmModule = {
+		name: "Parent",
+		kind: "class",
+		source: `Public C As Child
+Private Sub Class_Initialize()
+    Set C = New Child
+    C.Name = "c"
+End Sub`
+	}
+	const printed = (source: string): string[] =>
+		output([{ name: "Module1", source }, CHILD, PARENT], { natives: allBuiltins() })
+			.split("\n")
+			.slice(0, -1)
+
+	it("keeps what a new or returned object holds until the object goes", () => {
+		const source = `Function Make() As Parent
+    Set Make = New Parent
+End Function
+Function Both() As Variant
+    Dim p As New Parent
+    p.C.Name = "in array"
+    Both = Array(p)
+End Function
+Sub Main()
+    Dim p As Parent, v
+    Set p = New Parent
+    Debug.Print "alive " & p.C.Name
+    Set p = Nothing
+    Debug.Print "1"
+    Set p = Make()
+    Debug.Print "alive " & p.C.Name
+    Set p = Nothing
+    Debug.Print "2"
+    v = Both()
+    Debug.Print "alive " & v(0).C.Name
+    v = Empty
+    Debug.Print "3"
+    With New Parent
+        Debug.Print "with " & .C.Name
+    End With
+    Debug.Print "4"
+    Make
+    Debug.Print "5"
+End Sub`
+
+		expect(printed(source)).toEqual([
+			"alive c",
+			"terminate c",
+			"1",
+			"alive c",
+			"terminate c",
+			"2",
+			"alive in array",
+			"terminate in array",
+			"3",
+			"with c",
+			"terminate c",
+			"4",
+			"terminate c",
+			"5"
+		])
+	})
+
+	it("keeps an instance that waits on a caller's operand stack, also inside an array or a Type", () => {
+		const source = `Private Type R
+    p As Parent
+End Type
+Private Function Other() As Long
+    Dim i As Long, t As Parent
+    For i = 1 To 3
+        Set t = New Parent
+        t.C.Name = "other " & i
+        Set t = Nothing
+        Inner
+    Next
+    Debug.Print "other"
+End Function
+Private Sub Inner()
+    Debug.Print "inner"
+End Sub
+Private Function Arr() As Variant
+    Arr = Array(New Parent)
+End Function
+Private Function Rec() As R
+    Set Rec.p = New Parent
+End Function
+Private Sub Use(ByVal p As Variant, ByVal n As Long)
+    If IsObject(p) Then Debug.Print "use " & p.C.Name Else Debug.Print "use " & p(0).C.Name
+End Sub
+Private Sub UseRec(r As R, ByVal n As Long)
+    Debug.Print "use " & r.p.C.Name
+End Sub
+Sub Main()
+    Use New Parent, Other()
+    Debug.Print "1"
+    Use Arr(), Other()
+    Debug.Print "2"
+    UseRec Rec(), Other()
+    Debug.Print "3"
+End Sub`
+		const other = ["terminate other 1", "inner", "terminate other 2", "inner", "terminate other 3", "inner", "other"]
+		const round = [...other, "use c", "terminate c"]
+
+		expect(printed(source)).toEqual([...round, "1", ...round, "2", ...round, "3"])
+	})
+
+	const RECORD = `Private Type Inner
+    o As Child
+End Type
+Private Type Rec
+    o As Child
+    v As Variant
+    i As Inner
+    a(1) As Child
+End Type
+Private Function Named(ByVal n As String) As Child
+    Set Named = New Child
+    Named.Name = n
+End Function
+Private Function Mk() As Rec
+    Set Mk.o = Named("o")
+    Set Mk.v = Named("v")
+    Set Mk.i.o = Named("i")
+    Set Mk.a(1) = Named("a")
+End Function
+Private Function Other() As Long
+    Debug.Print "other"
+    Debug.Print "done"
+End Function`
+
+	it("keeps an object of a returned Type for the procedure it is passed to", () => {
+		const uses = (field: string, declared: string, name: string): string[] =>
+			printed(`${RECORD}
+Private Sub Use(x${declared}, ByVal n As Long)
+    Debug.Print "in"
+    Debug.Print "use " & x.Name
+End Sub
+Sub Main()
+    Use ${field}, 1
+    Debug.Print "1"
+    Use ${field}, Other()
+    Debug.Print "2"
+End Sub`).filter(line => !line.startsWith("terminate ") || line === `terminate ${name}`)
+
+		for (const [field, name] of [
+			["Mk().o", "o"],
+			["Mk.o", "o"],
+			["Mk().a(1)", "a"],
+			["Mk().i.o", "i"]
+		] as const) {
+			for (const declared of ["", " As Child"]) {
+				expect(uses(field, declared, name), field + declared).toEqual([
+					"in",
+					`use ${name}`,
+					`terminate ${name}`,
+					"1",
+					"other",
+					"done",
+					"in",
+					`use ${name}`,
+					`terminate ${name}`,
+					"2"
+				])
+			}
+		}
+	})
+
+	it("counts what is assigned to a field of a returned Type or of a With block's Type once", () => {
+		const source = `${RECORD}
+Private Function None() As Rec
+End Function
+Private Sub Change(x As Child, ByVal n As String)
+    Set x = Named(n)
+End Sub
+Sub Main()
+    Dim r As Rec
+    Change None().o, "lost"
+    Debug.Print "1"
+    With r
+        Set .o = Named("old")
+        Set .o = Named("set")
+        Change .i.o, "passed"
+    End With
+    Debug.Print "2"
+    Debug.Print r.o.Name & " " & r.i.o.Name
+    Set r.o = Nothing
+    Set r.i.o = Nothing
+    Debug.Print "3"
+    With None()
+        Change .o, "with"
+        Debug.Print .o.Name
+    End With
+    Debug.Print "4"
+End Sub`
+
+		expect(printed(source)).toEqual([
+			"terminate lost",
+			"1",
+			"terminate old",
+			"2",
+			"set passed",
+			"terminate set",
+			"terminate passed",
+			"3",
+			"with",
+			"terminate with",
+			"4"
+		])
+	})
+
+	it("keeps the objects of a Type assigned whole, and ends those it held, inside a With block over it", () => {
+		const source = `${RECORD}
+Sub Main()
+    Dim r As Rec, s As Rec
+    Set r.o = Named("a"): Set r.i.o = Named("b")
+    Set s.o = r.i.o: Set s.i.o = Named("c")
+    With r
+        r = s
+        Debug.Print "1"
+        r = r
+        Debug.Print .o.Name & " " & .i.o.Name
+        Set .o = Nothing
+        Set s.o = Nothing
+    End With
+    Debug.Print "2"
+End Sub`
+
+		expect(printed(source)).toEqual(["terminate a", "1", "b c", "terminate b", "2", "terminate c"])
+	})
+
+	it("keeps what an array inside a returned array, or in a field of a returned object, holds", () => {
+		const holder: VmModule = { name: "Holder", kind: "class", source: "Public Items As Variant" }
+		const source = `${RECORD}
+Private Function Nested() As Variant
+    Nested = Array(Array(Named("n")))
+End Function
+Private Function Held() As Holder
+    Set Held = New Holder
+    Held.Items = Array(Named("h"))
+End Function
+Private Sub Use(x, ByVal n As Long)
+    Debug.Print "use " & x(0).Name
+End Sub
+Sub Main()
+    Use Nested()(0), Other()
+    Debug.Print "1"
+    Use Nested(0), Other()
+    Debug.Print "2"
+    Use Held().Items, Other()
+    Debug.Print "3"
+End Sub`
+		const round = (name: string): string[] => ["other", "done", `use ${name}`, `terminate ${name}`]
+
+		expect(
+			output([{ name: "Module1", source }, CHILD, holder], { natives: allBuiltins() })
+				.split("\n")
+				.slice(0, -1)
+		).toEqual([...round("n"), "1", ...round("n"), "2", ...round("h"), "3"])
+	})
+
+	it("keeps the object of an expression that a ByRef parameter passes on, and ends one only a member is read of", () => {
+		const source = `${RECORD}
+Private Sub Outer(x As Child)
+    Inner x
+    Debug.Print "back"
+    Debug.Print x.Name
+End Sub
+Private Sub Inner(x As Child)
+    Debug.Print "inner " & x.Name
+End Sub
+Sub Main()
+    Outer Named("c")
+    Debug.Print "1"
+    Debug.Print Len(Named("d").Name)
+    Debug.Print "2"
+End Sub`
+
+		expect(printed(source).filter(line => line !== "")).toEqual([
+			"inner c",
+			"back",
+			"c",
+			"terminate c",
+			"1",
+			expect.stringMatching(/^ 1 /),
+			"2"
+		])
+	})
+
+	it("looks at the operand stack of the calling procedures once for a loop deep in a recursion", () => {
+		const node: VmModule = { name: "Node", kind: "class", source: "Public Link As Node" }
+		const source = `Private Function Make() As Long
+    Dim t As Node
+    Set t = New Node
+    Set t.Link = New Node
+End Function
+Private Function Down(ByVal d As Long) As Long
+    Dim i As Long, t As Node
+    If d > 0 Then
+        Down = 1 + Down(d - 1)
+    Else
+        For i = 1 To 5000
+            Set t = New Node
+            Set t.Link = New Node
+            Down = 0 + Make()
+        Next
+    End If
+End Function
+Sub Main()
+    Debug.Print Down(400)
+End Sub`
+
+		expect(runProc(makeVm([{ name: "Module1", source }, node], { limits: { instructions: 500_000 } })).output).toBe(" 400 \n")
+	})
+
+	it("looks again at what an operand stack keeps only when its own procedure runs on", () => {
+		const row: VmModule = {
+			name: "Row",
+			kind: "class",
+			source: `Public Parts As Variant
+Private Sub Class_Initialize()
+    Dim p(1) As Long
+    Parts = p
+End Sub`
+		}
+		const lists = `Private Function Fields(ByVal i As Long) As Variant
+    Dim p(1) As Long
+    p(1) = i
+    Fields = p
+End Function
+Private Function Fill(ByVal r As Row, ByVal parts As Variant) As Row
+    r.Parts = parts
+    Set Fill = r
+End Function
+Private Function LoadRows(ByVal n As Long) As Variant
+    Dim v() As Row, i As Long
+    ReDim v(1 To n)
+    For i = 1 To n
+        Set v(i) = Fill(New Row, Fields(i))
+    Next
+    LoadRows = v
+End Function
+Private Function Diff(a, b) As Long
+    Diff = a(2).Parts(1) + b(3).Parts(1)
+End Function
+Sub Main()
+    Debug.Print Diff(LoadRows(3000), LoadRows(3000))
+End Sub`
+		const siblings = `Private Function Many(ByVal n As Long) As Variant
+    Dim v() As Row, i As Long
+    ReDim v(1 To n)
+    For i = 1 To n
+        Set v(i) = New Row
+    Next
+    Many = v
+End Function
+Private Function One() As Row
+    Set One = New Row
+End Function
+Private Function Zero() As Long
+    Dim r As Row
+    Set r = New Row
+End Function
+Private Function Two(ByVal r As Row, ByVal n As Long) As Long
+    Two = r.Parts(1) + n
+End Function
+Private Function Count() As Long
+    Dim i As Long
+    For i = 1 To 2000
+        Count = Count + Two(One(), Zero()) + 2
+    Next
+End Function
+Private Function Report(a, ByVal n As Long) As Long
+    Report = a(1).Parts(1) + n
+End Function
+Sub Main()
+    Debug.Print Report(Many(2000), Count())
+End Sub`
+		const run = (source: string): string =>
+			runProc(makeVm([{ name: "Module1", source }, row], { limits: { instructions: 1_500_000 } })).output
+
+		expect(run(lists)).toBe(" 5 \n")
+		expect(run(siblings)).toBe(" 4000 \n")
+	})
+
+	it("does not walk a variable's array again for every call made while it is on the operand stack", () => {
+		const source = `Private Function Make(ByVal i As Long) As Long
+    Dim t As Parent
+    Set t = New Parent
+    t.C.Name = ""
+    Set t = Nothing
+    Make = i
+End Function
+Sub Main()
+    Dim v(), i As Long
+    ReDim v(1 To 50000)
+    For i = 1 To 200
+        v(i) = Make(i)
+    Next
+    Debug.Print v(200)
+End Sub`
+		const silent: VmModule = { ...CHILD, source: "Public Name As String" }
+		const result = runProc(makeVm([{ name: "Module1", source }, silent, PARENT], { limits: { instructions: 1_000_000 } }))
+
+		expect(result.output).toBe(" 200 \n")
+	})
+
+	it("ends a long chain of objects without Class_Terminate, and what hangs at its end", () => {
+		const node: VmModule = { name: "Node", kind: "class", source: "Public Link As Node, Tail As Child" }
+		const source = main(`Dim first As Node, n As Node, i As Long
+For i = 1 To 5000
+    Set n = New Node
+    If i = 1 Then
+        Set n.Tail = New Child
+        n.Tail.Name = "tail"
+    End If
+    Set n.Link = first
+    Set first = n
+Next
+Set n = Nothing
+Debug.Print "built"
+Set first = Nothing
+Debug.Print "end"`)
+
+		expect(output([{ name: "Module1", source }, node, CHILD])).toBe("built\nterminate tail\nend\n")
+	})
+
+	const LOOP = `Private Function Mk() As Variant
+    Dim a As New Child, b As New Child
+    a.Name = "a": b.Name = "b"
+    Mk = Array(a, b)
+End Function
+Private Sub Leave()
+    Dim x
+    For Each x In Mk()
+        Exit Sub
+    Next
+End Sub
+Private Sub Fail()
+    Dim x
+    For Each x In Mk()
+        Err.Raise 5
+    Next
+End Sub`
+
+	it("keeps the elements of a returned array for the whole loop over it", () => {
+		const body = `Sub Main()
+    Dim x
+    For Each x In Mk()
+        Debug.Print "body " & x.Name
+    Next
+    Debug.Print "after"
+    Set x = Nothing
+    For Each x In Mk()
+        Exit For
+    Next
+    Debug.Print "exit"
+    Set x = Nothing
+    Leave
+    Debug.Print "left"
+    On Error Resume Next
+    Fail
+    Debug.Print "failed"
+End Sub`
+
+		expect(printed(`${LOOP}\n${body}`)).toEqual([
+			"body a",
+			"body b",
+			"terminate a",
+			"after",
+			"terminate b",
+			"terminate b",
+			"exit",
+			"terminate a",
+			"terminate a",
+			"terminate b",
+			"left",
+			"terminate a",
+			"terminate b",
+			"failed"
+		])
+	})
+
+	it("keeps them when the loop drops what else holds them", () => {
+		const list: VmModule = {
+			name: "List",
+			kind: "class",
+			source: `Private items As Variant
+Public Property Get All() As Variant
+    All = items
+End Property
+Public Sub Init(v)
+    items = v
+End Sub
+Public Sub Clear()
+    items = Empty
+End Sub`
+		}
+		const source = `Private Function Mk() As Variant
+    Dim a As New Child, b As New Child
+    a.Name = "a": b.Name = "b"
+    Mk = Array(a, b)
+End Function
+Sub Main()
+    Dim x, l As New List
+    l.Init Mk()
+    For Each x In l.All
+        l.Clear
+        Debug.Print "body " & x.Name
+    Next
+    Set x = Nothing
+    Debug.Print "end"
+End Sub`
+
+		expect(
+			output([{ name: "Module1", source }, CHILD, list], { natives: allBuiltins() })
+				.split("\n")
+				.slice(0, -1)
+		).toEqual(["body a", "body b", "terminate a", "terminate b", "end"])
+	})
+
+	it("counts the elements of a variable's array right when the loop replaces them", () => {
+		const source = `Sub Main()
+    Dim v(1 To 2), x, i As Long, gone As Child
+    Set gone = New Child
+    gone.Name = "gone"
+    For i = 1 To 2
+        Set v(i) = New Child
+        v(i).Name = "old " & i
+    Next
+    Set gone = Nothing: For Each x In v
+        i = i + 1
+        Set v(i - 3) = New Child
+        v(i - 3).Name = "new " & (i - 3)
+    Next
+    Set x = Nothing
+    Debug.Print "loop"
+    Debug.Print v(1).Name; v(2).Name
+    Set v(1) = Nothing
+    Set v(2) = Nothing
+    Debug.Print "end"
+End Sub`
+
+		expect(printed(source)).toEqual([
+			"terminate gone",
+			"terminate old 1",
+			"terminate old 2",
+			"loop",
+			"new 1new 2",
+			"terminate new 1",
+			"terminate new 2",
+			"end"
+		])
 	})
 })
 
@@ -1117,5 +1903,59 @@ describe("macro VM: host calls", () => {
 
 		expect(failing.start(procedureIndex(failing, "Main")).kind).toBe("host")
 		expect(finish(failing, failing.resume(0, undefined)).output).toBe("after 1004 The sheet is protected\n")
+	})
+
+	it("gets the object a global stands for, through host calls and member calls, before the assignment to its default", () => {
+		const stored: string[] = []
+		const seen: string[] = []
+		const target = (name: string, result: (ctx: MacroNativeContext) => MacroNativeResult): MacroNativeObject => ({
+			type: "object",
+			kind: "native",
+			className: name,
+			isType: () => false,
+			member: (ctx, member) => {
+				seen.push(`${name}.${member}`)
+
+				return result(ctx)
+			},
+			assign: (_ctx, member, _args, _names, value, set) => {
+				stored.push(`${name}.${member}=${value.type === "string" ? value.value.length : value.type}${set ? " set" : ""}`)
+
+				return EMPTY
+			},
+			bytes: () => 64
+		})
+		const range = target("range", () => EMPTY)
+		const sheet = target("sheet", ctx => ctx.suspend("names", () => range))
+		const invoke: MacroNativeResult = { type: "invoke", target: sheet, name: "range", args: [], names: undefined, assign: undefined }
+		const natives = new Map<string, MacroNative>([
+			["cells", { call: ctx => ctx.suspend("sheets", () => invoke), objects: true }],
+			["empties", { call: ctx => ctx.suspend("sheets", () => EMPTY) }],
+			["nothings", { call: ctx => ctx.suspend("sheets", () => NOTHING) }]
+		])
+		const drive = (body: string, limits = {}): MacroRunResult => {
+			const vm = makeVm(main(body), { natives, clock: stoppedClock, limits })
+			let step = vm.start(procedureIndex(vm, "Main"))
+
+			while (step.kind === "host") {
+				step = vm.resume(1000, undefined)
+			}
+
+			return finish(vm, step)
+		}
+
+		expect(drive('Cells(1, 1) = "abc"\nSet Cells(1, 1) = Cells(1, 1)\nDebug.Print "after"').output).toBe("after\n")
+		expect(stored).toEqual(["range.=3", "range.=object set"])
+		expect(seen).toEqual(["sheet.range", "sheet.range", "sheet.range"])
+		expect(drive("empties(1) = 5").error?.number).toBe(438)
+		expect(drive("nothings(1) = 5").error?.number).toBe(91)
+
+		// The value stays charged while the host calls are outstanding.
+		const text = drive('Dim s As String, i As Long\ns = "x"\nFor i = 1 To 16\ns = s & s\nNext\nCells(1, 1) = s & "y"', {
+			ledgerBytes: 1024 * 1024
+		})
+
+		expect(text.outcome).toBe("done")
+		expect(stored[2]).toBe("range.=65537")
 	})
 })
