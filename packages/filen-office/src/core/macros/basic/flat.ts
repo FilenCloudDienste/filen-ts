@@ -10,7 +10,9 @@ import { Namespaces, escapeAttribute, escapeText, encodeUtf8, type XmlDocument }
 //
 // Every byte is attacker data. Nothing is checked here beyond what a path needs: a library or module whose name is no
 // safe path segment, or a second one under the same name, is still listed in its index, so the reader refuses the
-// project (unreadable, never "none") instead of this quietly dropping it.
+// project (unreadable, never "none") instead of this quietly dropping it. The one case with no parts at all is a
+// document whose libraries are all embedded, safely named and without a single child element: LibreOffice writes its
+// default library so into documents that never held a macro, and writes no Basic/ entries for them in a package.
 
 const LIBRARY_NS = "http://openoffice.org/2000/library"
 const MODULE_NS = "http://openoffice.org/2000/script"
@@ -56,11 +58,13 @@ function isBasic(namespaces: Namespaces, script: number): boolean {
 	return uri === OdfNs.ooo || (uri === undefined && prefix === "ooo")
 }
 
-// The Basic/ parts of the office:scripts element `scripts`, in document order; empty when it holds no Basic library.
+// The Basic/ parts of the office:scripts element `scripts`, in document order; empty when it holds no Basic library,
+// or only empty embedded ones.
 export function flatBasicParts(document: XmlDocument, scripts: number, namespaces = new Namespaces(document)): FlatBasicPart[] {
 	const parts: FlatBasicPart[] = []
 	const paths = new Set<string>()
 	let index = ""
+	let content = false
 
 	const add = (path: string, xml: string): void => {
 		// Paths compare as the reader's names do; a second library or module of one name is refused by its index.
@@ -94,8 +98,12 @@ export function flatBasicParts(document: XmlDocument, scripts: number, namespace
 				index += ` <library:library library:name="${escapeAttribute(name)}" library:link="${embedded ? "false" : "true"}"/>\n`
 
 				if (!embedded || !safeSegment(name)) {
+					content = true
+
 					continue
 				}
+
+				content ||= document.firstChildElement(library) >= 0
 
 				const readOnly = namespaces.attribute(library, OdfNs.ooo, "readonly") ?? "false"
 				let elements = ""
@@ -135,8 +143,8 @@ export function flatBasicParts(document: XmlDocument, scripts: number, namespace
 		}
 	}
 
-	if (index === "") {
-		return parts
+	if (!content) {
+		return []
 	}
 
 	add("Basic/script-lc.xml", `<library:libraries xmlns:library="${LIBRARY_NS}">\n${index}</library:libraries>`)

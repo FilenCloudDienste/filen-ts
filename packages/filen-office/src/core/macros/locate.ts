@@ -4,6 +4,7 @@ import { upperName } from "../cfb/reader"
 import { OpcError, OpcPackage, ZipArchive, ZipError, bytesSource, type ByteSource, type ZipEntry } from "../opc"
 import { OdfNs } from "../odf/namespaces"
 import { FLAT_MAX_BYTES, isFlatOdf } from "../odp/flat"
+import { endsInSyncFlush } from "../ppt/records"
 import { Namespaces, XmlError, parseXml } from "../xml"
 import { FLAT_BASIC_MARKERS, flatBasicParts } from "./basic/flat"
 import { MACRO_PROJECT_LIMITS, MACRO_SIGNATURE_LIMITS } from "./limits"
@@ -629,12 +630,15 @@ function adler32(bytes: Uint8Array, adler: number): number {
 
 // Inflates zlib data (RFC 1950), stopping as soon as the output passes `limit`: the output grows chunk by chunk and is
 // never allocated from a declared size. The Adler-32 trailer is checked (the streaming inflater does not), so cut or
-// damaged data is refused rather than read short. Undefined for output past the limit or damaged data.
-export function inflateBounded(body: Uint8Array, limit: number): Uint8Array | undefined {
+// damaged data is refused rather than read short. A stream ended by a sync flush has no trailer (endsInSyncFlush): it
+// is taken only when its output is exactly `declared` bytes, and refused when no size was declared. Undefined for
+// output past the limit or damaged data.
+export function inflateBounded(body: Uint8Array, limit: number, declared?: number): Uint8Array | undefined {
 	if (body.length < 6) {
 		return undefined
 	}
 
+	const flushed = declared !== undefined && endsInSyncFlush(body)
 	const chunks: Uint8Array[] = []
 	let total = 0
 	let adler = 1
@@ -648,7 +652,10 @@ export function inflateBounded(body: Uint8Array, limit: number): Uint8Array | un
 			return
 		}
 
-		adler = adler32(chunk, adler)
+		if (!flushed) {
+			adler = adler32(chunk, adler)
+		}
+
 		chunks.push(chunk)
 	})
 
@@ -656,7 +663,7 @@ export function inflateBounded(body: Uint8Array, limit: number): Uint8Array | un
 		for (let at = 0; at < body.length && !over; at += INFLATE_STEP) {
 			const end = Math.min(body.length, at + INFLATE_STEP)
 
-			inflater.push(body.subarray(at, end), end === body.length)
+			inflater.push(body.subarray(at, end), end === body.length && !flushed)
 		}
 	} catch {
 		return undefined
@@ -665,7 +672,7 @@ export function inflateBounded(body: Uint8Array, limit: number): Uint8Array | un
 	const tail = body.length - 4
 	const expected = ((body[tail]! << 24) | (body[tail + 1]! << 16) | (body[tail + 2]! << 8) | body[tail + 3]!) >>> 0
 
-	if (over || adler !== expected) {
+	if (over || (flushed ? total !== declared : adler !== expected)) {
 		return undefined
 	}
 
@@ -704,7 +711,8 @@ async function pptStorage(stream: PptStream, record: PptRecordHeader): Promise<U
 	const declared = (await stream.u32s(record, 1)).getUint32(0, true)
 	const inflated = inflateBounded(
 		await stream.bytes(record.start + 4, length - 4),
-		Math.min(declared, MACRO_PROJECT_LIMITS.pptInflateOutput)
+		Math.min(declared, MACRO_PROJECT_LIMITS.pptInflateOutput),
+		declared
 	)
 
 	if (inflated === undefined) {

@@ -277,3 +277,12 @@ export function utf16Text(data: Uint8Array, start: number, end: number, whole = 
 
 	return parts.join("")
 }
+
+// Whether the zlib body of an ExOleObjStgCompressedAtom (§2.10.36) ends in a sync flush, as PowerPoint 2016 and later
+// write it: no final block and no Adler-32, so an inflater must not be told it is complete, and only the stated size
+// tells whether it is whole. Never a finished stream: neither half of an Adler-32 reaches 0xFFFF (both are below 65521).
+export function endsInSyncFlush(body: Uint8Array): boolean {
+	const at = body.length - 4
+
+	return at >= 0 && body[at] === 0 && body[at + 1] === 0 && body[at + 2] === 0xff && body[at + 3] === 0xff
+}

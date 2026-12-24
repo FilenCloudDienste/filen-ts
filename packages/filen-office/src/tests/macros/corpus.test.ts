@@ -28,6 +28,10 @@ const STATES: ReadonlySet<MacroSignatureState> = new Set([
 	"notVerified"
 ])
 
+// Projects PowerPoint 2016 and later stored as a zlib stream ended by a sync flush. The catalogue does not list them
+// with macros.
+const SYNC_FLUSHED = ["ppt/poi__59302.ppt", "ppt/tika__testPPT_macros.ppt"]
+
 const catalogue = JSON.parse(readFileSync(join(import.meta.dirname, "..", "..", "..", "corpus", "catalogue.json"), "utf8")) as {
 	files: { path: string }[]
 }
@@ -109,6 +113,20 @@ describe.skipIf(present(MACRO_FILES).length === 0)("corpus files with macros", (
 		expect(problems).toEqual([])
 		expect(modules).toBeGreaterThan(0)
 		expect(slowest).toBeLessThan(budget(MACRO_INSPECTION_KILL_MS))
+	})
+})
+
+describe.skipIf(present(SYNC_FLUSHED).length === 0)("corpus presentations with a sync-flushed macro project", () => {
+	it("read to a project with its modules", async () => {
+		for (const path of present(SYNC_FLUSHED)) {
+			const inspection = await inspectMacros(new Uint8Array(readFileSync(join(CORPUS_DIR, path))), OPTIONS)
+
+			expect(inspection.kind, path).toBe("project")
+
+			if (inspection.kind === "project") {
+				expect(inspection.project.readable && inspection.project.modules.map(module => module.name), path).toContain("Module1")
+			}
+		}
 	})
 })
 

@@ -1,4 +1,4 @@
-import { deflateSync } from "node:zlib"
+import { constants, deflateSync } from "node:zlib"
 import { describe, expect, it } from "vitest"
 import { CommentAuthors, commentsXml, slideComments } from "../core/ppt/comments"
 import type { PptFile } from "../core/ppt/document"
@@ -226,6 +226,35 @@ describe("ppt embedded objects", () => {
 		expect(bytes?.length).toBe(storage.length)
 		expect(bytes?.subarray(-100).every(byte => byte === 0)).toBe(true)
 		expect(report.losses()).toEqual([{ kind: "oleObject", count: 2, slides: [2, 5] }])
+	})
+
+	it("reads a storage ended by a sync flush whole, and as damaged when it holds less than it states", async () => {
+		// PowerPoint 2016 and later end the zlib stream so: no final block, no Adler-32.
+		const body = new Uint8Array(deflateSync(storage, { finishFlush: constants.Z_SYNC_FLUSH }))
+		const flushed = record(0x1011, concat(u32(storage.length), body), 1)
+		const short = record(0x1011, concat(u32(storage.length + 1), body), 1)
+		const at = new Map([
+			[10, list.length],
+			[11, list.length + flushed.length]
+		])
+		const report = new PptReport()
+		const ole = new PptOle(fileOf(concat(list, flushed, short), at), documentOf(list), report)
+		const parts = new Map<string, Uint8Array | { size: number; read(): Promise<Uint8Array> }>()
+
+		ole.frameXml(1, frame, () => "rId1", 1)
+		ole.frameXml(2, frame, () => "rId2", 2)
+		ole.finish(parts, new Map(), new Map())
+
+		const read = async (name: string): Promise<Uint8Array | undefined> => {
+			const part = parts.get(name)
+
+			return part === undefined || part instanceof Uint8Array ? undefined : part.read()
+		}
+
+		expect(await read("ppt/embeddings/oleObject1.bin")).toEqual(storage)
+		expect(report.losses()).toEqual([])
+		expect(await read("ppt/embeddings/oleObject2.bin")).toEqual(concat(storage, Uint8Array.of(0)))
+		expect(report.losses()).toEqual([{ kind: "oleObject", count: 1, slides: [2] }])
 	})
 
 	it("keeps a VBA project's storage as ppt/vbaProject.bin, and none whose compressed storage is damaged", async () => {

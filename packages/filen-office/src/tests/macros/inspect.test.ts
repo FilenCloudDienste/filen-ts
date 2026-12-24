@@ -364,6 +364,29 @@ describe("inspectMacros", () => {
 		})
 	})
 
+	it("reports a flat document whose libraries are all empty as no macros, unless one is linked or holds anything", async () => {
+		const inspect = (libraries: string): Promise<MacroInspection> =>
+			inspectMacros(
+				flatOdf(`<office:script script:language="ooo:Basic"><ooo:libraries>${libraries}</ooo:libraries></office:script>`, ""),
+				OPTIONS
+			)
+		const empty = '<ooo:library-embedded ooo:name="Standard"/>'
+		const none = { kind: "none", xlm: { kind: "none" } }
+
+		expect(await inspect(empty)).toEqual(none)
+		expect(await inspect(`${empty}<ooo:library-embedded ooo:name="Tools">\n</ooo:library-embedded>`)).toEqual(none)
+		expect((await inspect(`${empty}<ooo:library-linked ooo:name="Tools"/>`)).kind).toBe("project")
+		expect((await inspect(`${empty}<ooo:library-embedded ooo:name="Tools"><ooo:other/></ooo:library-embedded>`)).kind).toBe("project")
+
+		const beside = projectOf(
+			await inspect(
+				`${empty}<ooo:library-embedded ooo:name="Tools"><ooo:module ooo:name="Module1"><ooo:source-code>Sub Main\nEnd Sub\n</ooo:source-code></ooo:module></ooo:library-embedded>`
+			)
+		)
+
+		expect(readable(beside.project).modules.map(module => [module.library, module.name])).toEqual([["Tools", "Module1"]])
+	})
+
 	it("shows an ODF macro signature as present, not verified", async () => {
 		const bytes = odt(odfContent(""), { "META-INF/macrosignatures.xml": strToU8("<document-signatures/>") })
 

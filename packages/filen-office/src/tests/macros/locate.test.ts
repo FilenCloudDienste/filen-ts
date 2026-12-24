@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto"
 import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
+import { constants, deflateSync } from "node:zlib"
 import { Zlib, zipSync, zlibSync } from "fflate"
 import { describe, expect, it } from "vitest"
 import { CfbFile, cfbBytes, type CfbWriteEntry } from "../../core/cfb"
@@ -370,6 +371,11 @@ async function pptFile(options: PptOptions = {}): Promise<Uint8Array> {
 	])
 }
 
+// A zlib stream as PowerPoint 2016 and later leave it: ended by a sync flush, without a final block or an Adler-32.
+function syncFlushed(data: Uint8Array): Uint8Array {
+	return new Uint8Array(deflateSync(data, { finishFlush: constants.Z_SYNC_FLUSH }))
+}
+
 function zlibOfZeros(bytes: number): Uint8Array {
 	const out: Uint8Array[] = []
 	const deflater = new Zlib({ level: 1 }, chunk => out.push(chunk))
@@ -399,6 +405,27 @@ describe("locateCfb: .ppt", () => {
 
 		expect(source.projectDigest).toBe(sha256(bin))
 		await expectReadable(source)
+	})
+
+	it("locates a project whose zlib stream ends in a sync flush, at exactly its declared size", async () => {
+		const bin = await vbaProjectBin(STREAMS)
+		const body = syncFlushed(bin)
+		const locate = async (declared: number, bytes: Uint8Array): Promise<MacroLocation> =>
+			locateBytes(await pptFile({ storage: atom(0x1011, concat(u32(declared), bytes), 1) }))
+		const source = located(await locate(bin.length, body))
+
+		expect(source.projectDigest).toBe(sha256(bin))
+		await expectReadable(source)
+
+		for (const [declared, bytes] of [
+			[bin.length + 1, body],
+			[bin.length - 1, body],
+			[bin.length, body.subarray(0, body.length - 1)],
+			// Cut inside, the marker kept.
+			[bin.length, concat(body.subarray(0, body.length >> 1), body.subarray(body.length - 4))]
+		] as const) {
+			expect(await locate(declared, bytes)).toMatchObject({ kind: "unreadable", container: "ppt" })
+		}
 	})
 
 	it("finds no project without a VBAInfoAtom or with persistIdRef 0", async () => {
@@ -479,6 +506,16 @@ describe("inflateBounded", () => {
 		expect(inflateBounded(zlibOfZeros(MACRO_PROJECT_LIMITS.pptInflateOutput), MACRO_PROJECT_LIMITS.pptInflateOutput)?.length).toBe(
 			MACRO_PROJECT_LIMITS.pptInflateOutput
 		)
+	})
+
+	it("takes a stream ended by a sync flush only at its declared size", () => {
+		const data = Uint8Array.from({ length: 10_000 }, (_, k) => k % 251)
+		const compressed = syncFlushed(data)
+
+		expect(inflateBounded(compressed, 20_000, data.length)).toEqual(data)
+		expect(inflateBounded(compressed, 20_000)).toBeUndefined()
+		expect(inflateBounded(compressed, 20_000, data.length + 1)).toBeUndefined()
+		expect(inflateBounded(compressed, data.length - 1, data.length)).toBeUndefined()
 	})
 
 	it("refuses damaged data", () => {

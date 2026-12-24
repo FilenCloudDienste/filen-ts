@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process"
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { deflateSync } from "node:zlib"
+import { constants, deflateSync } from "node:zlib"
 import { describe, expect, it } from "vitest"
 import { bytesSource, memorySink } from "../core/opc/index"
 import { pptToPptx } from "../core/ppt/toPptx"
@@ -453,7 +453,11 @@ describe("ppt Download as .pptx of a deck with macros", () => {
 
 	it.each([
 		["stored", record(0x1011, STORAGE, 0)],
-		["compressed", record(0x1011, concat(u32(STORAGE.length), new Uint8Array(deflateSync(STORAGE))), 1)]
+		["compressed", record(0x1011, concat(u32(STORAGE.length), new Uint8Array(deflateSync(STORAGE))), 1)],
+		[
+			"sync-flushed",
+			record(0x1011, concat(u32(STORAGE.length), new Uint8Array(deflateSync(STORAGE, { finishFlush: constants.Z_SYNC_FLUSH }))), 1)
+		]
 	])("keeps a %s VBA project inert as a macro-enabled package's vbaProject.bin", async (_, storage) => {
 		const { source, losses } = await converted(storage)
 

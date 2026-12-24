@@ -3,7 +3,7 @@ import type { LinkedPart } from "../opc/package"
 import type { ByteChunks } from "../opc/pieces"
 import { PresentationError } from "../presentation/model"
 import { persistRecord, type PptFile } from "./document"
-import { children, RT, u32, utf16Text, type PptRecord } from "./records"
+import { children, endsInSyncFlush, RT, u32, utf16Text, type PptRecord } from "./records"
 import type { PptReport } from "./report"
 import { escapeAttribute } from "../xml/entities"
 import { withoutControls } from "./text"
@@ -87,6 +87,7 @@ class CompressedStorage implements LinkedPart, ByteChunks {
 		let given = 0
 		let pending: Uint8Array[] = []
 		let broken = false
+		const flushed = endsInSyncFlush(body)
 		const stream = new Unzlib(chunk => {
 			if (given + chunk.length > size) {
 				broken = true
@@ -102,7 +103,7 @@ class CompressedStorage implements LinkedPart, ByteChunks {
 			const end = Math.min(body.length, at + INFLATE_STEP)
 
 			try {
-				stream.push(body.subarray(at, end), end === body.length)
+				stream.push(body.subarray(at, end), end === body.length && !flushed)
 			} catch {
 				broken = true
 			}

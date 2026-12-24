@@ -158,6 +158,42 @@ describe("flat ODF presentations", () => {
 		expect(flat).not.toContain("script-lc")
 	})
 
+	it("reads LibreOffice's empty default library as no macros, and lists it beside a library with a module", async () => {
+		const libraries = (list: string): string =>
+			`<office:script script:language="ooo:Basic"><ooo:libraries xmlns:ooo="http://openoffice.org/2004/office">${list}</ooo:libraries></office:script>`
+		const empty = '<ooo:library-embedded ooo:name="Standard"/>'
+		const zip = await unflattenOdp(flatDeck({ scripts: libraries(empty) }))
+		const parts = await entries(zip)
+
+		expect([...parts.keys()].filter(name => name.startsWith("Basic/"))).toEqual([])
+
+		const opened = await openOdp(bytesSource(zip))
+
+		if (opened.kind !== "opened") throw new Error(opened.reason)
+
+		expect(opened.deck.opaque).toEqual([])
+		// The element itself stays in the document.
+		expect(decodeUtf8(await flattenOdp(zip))).toContain('<ooo:library-embedded ooo:name="Standard"/>')
+
+		const both = await entries(
+			await unflattenOdp(
+				flatDeck({
+					scripts: libraries(
+						`${empty}<ooo:library-embedded ooo:name="Tools"><ooo:module ooo:name="Module1"><ooo:source-code>Sub Main\nEnd Sub\n</ooo:source-code></ooo:module></ooo:library-embedded>`
+					)
+				})
+			)
+		)
+
+		expect([...both.keys()].filter(name => name.startsWith("Basic/")).sort()).toEqual([
+			"Basic/Standard/script-lb.xml",
+			"Basic/Tools/Module1.xml",
+			"Basic/Tools/script-lb.xml",
+			"Basic/script-lc.xml"
+		])
+		expect(both.get("Basic/script-lc.xml")).toContain('library:name="Standard" library:link="false"')
+	})
+
 	it("splits an embedded object into its own directory and inlines it again when written flat", async () => {
 		const zip = await unflattenOdp(flatDeck({ object: CHART_OBJECT + OLE_OBJECT }))
 		const parts = await entries(zip)
