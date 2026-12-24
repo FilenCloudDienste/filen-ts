@@ -1,16 +1,19 @@
 import { useEffect, useEffectEvent, useState, type KeyboardEvent, type PointerEvent } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
+import { cn } from "@filen/shared"
 import type { PdfVisualSignature } from "@filen/office/core/pdfedit/visualSignature"
 import type { PdfSignFieldArgs } from "@filen/office/dom/pdfedit"
 import { placementPosition, useKeyboardPlacement, type PlacementRect } from "@filen/office/react/pdfedit"
 import { CertificateSigningDialog } from "@/features/pdf/signing/certificateSigningDialog"
-import { signatureStampLines, signerDisplayName, type PdfCertificateSigning } from "@/features/pdf/signing/signing.logic"
+import { phaseState, SIGN_CERTIFICATE_TOOL_ID, signingIn, type SignPhase } from "@/features/pdf/signing/signPhase"
+import { signatureStampLines, signerDisplayName } from "@/features/pdf/signing/signing.logic"
 import { SignatureDialog } from "@/features/pdf/fillSign/signatureDialog"
 import { loadSavedSignatures, savedVisualSignature, useSavedSignatures } from "@/features/pdf/fillSign/savedSignatures"
 import { displayToSurface, surfaceToDisplay } from "@/features/pdf/textEdit/textEdit.logic"
+import { focusPdfPages } from "@/features/pdf/lib/toolKeys"
 import { withPdfSession, type PdfToolContext, type PdfToolOverlayProps, type PdfToolPanelProps } from "@/features/pdf/tools/registry"
-import { pdfToolState, usePdfToolState } from "@/features/pdf/tools/toolState"
+import { usePdfToolState } from "@/features/pdf/tools/toolState"
 import { formatShortDate } from "@/lib/formatDate"
 import { useAnnouncement } from "@/features/pdf/tools/liveRegion"
 import { log } from "@/lib/log"
@@ -32,15 +35,6 @@ const DRAG_MIN = 6
 // Pen colour of a drawn visual signature (as Fill & Sign draws it) and its line width per unit of the drawing.
 const INK: readonly [number, number, number] = [0.05, 0.1, 0.35]
 const LINE_WIDTH = 0.012
-
-type SignPhase =
-	| { readonly kind: "dialog" }
-	// The visual signature is drawn first ("My signature" without a saved one).
-	| { readonly kind: "drawing"; readonly signing: PdfCertificateSigning }
-	| { readonly kind: "placing"; readonly signing: PdfCertificateSigning; readonly visual: PdfVisualSignature | null }
-	| { readonly kind: "signing" }
-
-const phaseState = pdfToolState<SignPhase>({ kind: "dialog" })
 
 interface StampWords {
 	readonly signedBy: (name: string) => string
@@ -69,18 +63,24 @@ function visualInput(visual: PdfVisualSignature): PdfSignFieldArgs["visual"] {
 	}
 }
 
-// Signs at `placement` and ends the tool: the signer is terminated by the signing whatever happens.
+// The page's placement target: it stays while the signature is written, so the focus does.
+const PLACEMENT_SLOT = "pdf-sign-placement"
+
+// Signs at `placement` on `page` and then ends the tool, also when its panel went meanwhile (another tool picked is not
+// this one's to end). The signer is terminated by the signing whatever happens.
 function sign(
 	context: PdfToolContext,
 	placing: Extract<SignPhase, { kind: "placing" }>,
+	page: number,
 	placement: PdfSignFieldArgs["placement"],
 	words: StampWords,
 	done: string
 ): void {
 	const { signing, visual } = placing
 	const { summary, options } = signing
+	const running: SignPhase = { kind: "signing", swap: context.swap, page }
 
-	phaseState.set({ kind: "signing" })
+	phaseState.set(running)
 	void context
 		.sign({
 			signer: signing.signer,
@@ -98,7 +98,14 @@ function sign(
 		.then(signed => {
 			if (signed) toast.success(done)
 
-			context.finish()
+			// The placement target goes with the tool: the pages take over its focus.
+			const target = document.activeElement?.closest(`[data-slot="${PLACEMENT_SLOT}"]`) ?? null
+			const surface = target?.closest("[data-preview-surface]") ?? null
+
+			if (surface !== null) focusPdfPages(surface)
+			if (phaseState.get() === running) phaseState.set({ kind: "ended" })
+
+			context.finish(SIGN_CERTIFICATE_TOOL_ID)
 		})
 }
 
@@ -119,6 +126,8 @@ export function SignPanel({ context }: PdfToolPanelProps) {
 	const [canCertify, setCanCertify] = useState<boolean | null>(null)
 
 	const start = useEffectEvent(() => {
+		if (signingIn(phaseState.get(), context.swap)) return
+
 		phaseState.set({ kind: "dialog" })
 		loadSavedSignatures().catch((error: unknown) => {
 			log.warn("pdf", "saved signatures not loaded", { error })
@@ -128,12 +137,15 @@ export function SignPanel({ context }: PdfToolPanelProps) {
 			setCanCertify,
 			(error: unknown) => {
 				log.warn("pdf", "the editor did not open for signing", { error })
-				context.finish()
+				// It can come after the tool was left: another one picked meanwhile stays.
+				context.finish(SIGN_CERTIFICATE_TOOL_ID)
 			}
 		)
 	})
 	const end = useEffectEvent(() => {
 		const current = phaseState.get()
+
+		if (current.kind === "signing") return
 
 		// Cancelled before signing: the key goes now.
 		if (current.kind === "drawing" || current.kind === "placing") current.signing.signer.terminate()
@@ -149,11 +161,9 @@ export function SignPanel({ context }: PdfToolPanelProps) {
 		}
 	}, [])
 
-	if (canCertify === null) return null
-
 	switch (phase.kind) {
 		case "dialog":
-			return (
+			return canCertify === null ? null : (
 				<CertificateSigningDialog
 					canCertify={canCertify}
 					hasVisual
@@ -213,6 +223,8 @@ export function SignPanel({ context }: PdfToolPanelProps) {
 					<p className="min-w-0 flex-1">{t("previewPdfSigningSaving")}</p>
 				</div>
 			)
+		case "ended":
+			return null
 	}
 }
 
@@ -241,9 +253,10 @@ export function SignOverlay({ context, page, viewport, widgets, editing }: PdfTo
 	const size = { width: x1 - x0, height: y1 - y0 }
 	const done = t("previewPdfSigningSigned")
 	const placing = phase.kind === "placing" && editing ? phase : null
+	const busy = signingIn(phase, context.swap) && phase.page === page
 
 	const placeAt = (rect: readonly [number, number, number, number]): void => {
-		if (placing !== null) sign(context, placing, { kind: "rect", page, rect: [rect[0], rect[1], rect[2], rect[3]] }, words, done)
+		if (placing !== null) sign(context, placing, page, { kind: "rect", page, rect: [rect[0], rect[1], rect[2], rect[3]] }, words, done)
 	}
 	const keyboard = useKeyboardPlacement({
 		page: size,
@@ -259,7 +272,7 @@ export function SignOverlay({ context, page, viewport, widgets, editing }: PdfTo
 		placing === null || keyboard.rect === null ? null : t("previewPdfPlacementPosition", placementPosition(keyboard.rect, size))
 	)
 
-	if (placing === null) return null
+	if (placing === null && !busy) return null
 
 	const point = (event: PointerEvent<HTMLDivElement>): [number, number] => {
 		const box = event.currentTarget.getBoundingClientRect()
@@ -267,11 +280,12 @@ export function SignOverlay({ context, page, viewport, widgets, editing }: PdfTo
 		return [event.clientX - box.left, event.clientY - box.top]
 	}
 
-	const emptyFields = (widgets ?? []).filter(widget => widget.type === "signature" && widget.value === "" && !widget.readOnly)
+	const emptyFields =
+		placing === null ? [] : (widgets ?? []).filter(widget => widget.type === "signature" && widget.value === "" && !widget.readOnly)
 	const indicator =
 		drag !== null
 			? surfaceBox(viewport, displayRect(viewport, drag.from, drag.to))
-			: keyboard.rect === null
+			: placing === null || keyboard.rect === null
 				? null
 				: surfaceBox(viewport, [
 						keyboard.rect.x,
@@ -282,12 +296,18 @@ export function SignOverlay({ context, page, viewport, widgets, editing }: PdfTo
 
 	return (
 		<div
-			data-slot="pdf-sign-placement"
+			data-slot={PLACEMENT_SLOT}
 			role="application"
 			aria-label={t("previewPdfSigningPlaceOnPage", { page: page + 1 })}
+			aria-busy={busy}
 			tabIndex={0}
-			className="pointer-events-auto absolute inset-0 cursor-crosshair outline-none focus-visible:ring-2 focus-visible:ring-primary"
+			className={cn(
+				"absolute inset-0 outline-none focus-visible:ring-2 focus-visible:ring-primary",
+				busy ? "pointer-events-none" : "pointer-events-auto cursor-crosshair"
+			)}
 			onKeyDown={(event: KeyboardEvent<HTMLDivElement>) => {
+				if (placing === null) return
+
 				if (keyboard.rect === null && event.key === "Enter" && event.target === event.currentTarget) {
 					event.preventDefault()
 					keyboard.start()
@@ -340,8 +360,11 @@ export function SignOverlay({ context, page, viewport, widgets, editing }: PdfTo
 						onPointerDown={event => {
 							event.stopPropagation()
 						}}
-						onClick={() => {
-							sign(context, placing, { kind: "field", name: widget.field }, words, done)
+						onClick={event => {
+							if (placing === null) return
+
+							event.currentTarget.parentElement?.focus({ preventScroll: true })
+							sign(context, placing, page, { kind: "field", name: widget.field }, words, done)
 						}}
 					>
 						{t("previewPdfSigningSignHere")}

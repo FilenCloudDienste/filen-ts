@@ -67,7 +67,7 @@ function setup(
 	})
 	const Overlay = mode === "add" ? AddTextOverlay : EditTextOverlay
 
-	render(
+	const { unmount } = render(
 		<div>
 			<PdfLiveRegion owner={context.swap} />
 			<TextToolPanel
@@ -88,7 +88,7 @@ function setup(
 		</div>
 	)
 
-	return { calls, notices }
+	return { calls, notices, unmount }
 }
 
 const noticeKinds = (notices: readonly ReactNode[]): unknown[] =>
@@ -308,5 +308,60 @@ describe("the page under the text editor", () => {
 
 		expect(field.className).toContain("bg-background/80")
 		expect(document.querySelector("[data-slot=pdf-text-patch]")).toBeNull()
+	})
+
+	it("drops an answer that comes once the tool ended, with its drawing", async () => {
+		vi.stubGlobal("ImageBitmap", FakeBitmap)
+
+		const bitmap = new FakeBitmap()
+		let answer: (preview: unknown) => void = () => undefined
+		const { calls, notices, unmount } = openEditor(
+			() =>
+				new Promise(resolve => {
+					answer = resolve
+				})
+		)
+
+		await waitFor(() => {
+			expect(calls.some(call => (call as unknown[])[0] === "textPreview")).toBe(true)
+		})
+		unmount()
+
+		const told = notices.length
+
+		answer({ status: "clean", bitmap, tile: [140, 218, 204, 250], scale: 2 })
+		await waitFor(() => {
+			expect(bitmap.close).toHaveBeenCalledTimes(1)
+		})
+		expect(notices).toHaveLength(told)
+
+		// The tool chosen again starts without an editor.
+		setup("edit", () => Promise.resolve({ kind: "none" }))
+		expect(screen.queryByRole("textbox", { name: "previewPdfTextEditField" })).toBeNull()
+		vi.unstubAllGlobals()
+	})
+
+	it.each([
+		["a refusal", () => Promise.resolve({ kind: "refused" })],
+		["a failure", () => Promise.reject(new Error("engine trap"))]
+	])("tells nothing of %s that comes once the tool ended", async (_name, hit) => {
+		toastError.mockClear()
+
+		let answer: () => void = () => undefined
+		const { notices, unmount } = setup("edit", () =>
+			new Promise<void>(resolve => {
+				answer = resolve
+			}).then(hit)
+		)
+		const page = screen.getByRole("application")
+
+		fireEvent.keyDown(page, { key: "Enter" })
+		fireEvent.keyDown(page, { key: "Enter" })
+		unmount()
+		answer()
+		await new Promise(resolve => setTimeout(resolve, 0))
+
+		expect(noticeKinds(notices)).toEqual([])
+		expect(toastError).not.toHaveBeenCalled()
 	})
 })

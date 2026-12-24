@@ -62,3 +62,31 @@ export function typesInPdfField(event: {
 export function pdfToolLetterAllowed(target: EventTarget | null, surface: Element): boolean {
 	return target instanceof Element && surface.contains(target) && !inPdfField(target)
 }
+
+// What answers Enter, Space, Delete and the arrows itself: a button or link, the ARIA controls the components render, a
+// list's or tree's items (the pages rail, the outline).
+const PDF_CONTROL_SELECTOR =
+	'button, a[href], [role="button"], [role="link"], [role="switch"], [role="checkbox"], [role="radio"], [role="slider"], [role="tab"], [role="option"], [role="listbox"], [role="treeitem"], [role="tree"]'
+
+// Whether `target` is a control beside the pages (a tool's bar or panel, the rail, the outline) or inside one. Those on
+// a page (a form field's outline, an annotation) belong to the tool there.
+export function inPdfPanelControl(target: EventTarget | null): boolean {
+	return target instanceof Element && target.closest("[data-page]") === null && target.closest(PDF_CONTROL_SELECTOR) !== null
+}
+
+// Whether `target` is a field of a tool's bar or panel in `surface`: not one on a page, in a pane (onRibbonEscape
+// answers its Escape) or with its list open, which take their own Escape.
+export function inPdfPanelField(target: EventTarget | null, surface: Element): boolean {
+	return (
+		target instanceof Element &&
+		surface.contains(target) &&
+		inPdfField(target) &&
+		target.getAttribute("aria-expanded") !== "true" &&
+		target.closest("[data-page], [data-office-pane]") === null
+	)
+}
+
+// Gives the pages in `surface` the focus: the viewer's keys act there.
+export function focusPdfPages(surface: Element): void {
+	surface.querySelector<HTMLElement>(".fo-pdf-scroller")?.focus({ preventScroll: true })
+}

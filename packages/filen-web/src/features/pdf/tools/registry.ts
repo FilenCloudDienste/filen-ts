@@ -47,8 +47,8 @@ export type PdfToolVerdict = { readonly enabled: true } | { readonly enabled: fa
 export interface PdfToolContext {
 	// `dropped` runs instead when the change never will (the editor did not start, was poisoned or closed).
 	edit(change: (session: PdfEditSessionModel) => Promise<unknown>, dropped?: () => void): void
-	// Ends the active mode tool (back to selection).
-	finish(): void
+	// Ends the active mode tool (back to selection); with `tool`, only while that one is active.
+	finish(tool?: string): void
 	// Makes `tool` the active mode tool, with `variant` (one of its variants' ids) when it has variants.
 	activate(tool: string, variant?: string): void
 	// The active mode tool, null while the idle one is in effect.

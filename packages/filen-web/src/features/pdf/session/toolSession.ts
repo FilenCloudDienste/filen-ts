@@ -1,6 +1,6 @@
 import type { PdfEditSessionModel } from "@filen/office/react/pdfedit"
 import { isImeKeydown } from "@filen/shared/keymap"
-import { pdfToolLetterAllowed } from "@/features/pdf/lib/toolKeys"
+import { focusPdfPages, inPdfPanelControl, inPdfPanelField, pdfToolLetterAllowed } from "@/features/pdf/lib/toolKeys"
 import { toolInEffect, type PdfPolicyState, type PdfTool, type PdfToolContext } from "@/features/pdf/tools/registry"
 import { pdfSurfaceKey } from "@/features/pdf/tools/toolKeys.logic"
 import { OPEN_OVERLAY_SELECTOR } from "@/lib/keymap/dialogGuard"
@@ -50,12 +50,18 @@ export function overlayOverSurface(surface: Element): boolean {
 	return false
 }
 
-// A keydown or keyup on the viewer: a tool letter picks its tool (an action tool runs), and Enter, Escape, Delete, the
-// arrows and Space go to the tool in effect, for the focused page (else `page`, the page in view). Only keys pressed on the page surface outside its fields, never while a
-// dialog or menu is open over it, an input method composes or a shortcut is being recorded. True when a tool took the key.
+// A keydown or keyup on the viewer. A tool letter picks its tool (an action tool runs). Enter, Escape, Delete, the
+// arrows and Space go to the tool in effect, for the focused page (else `page`, the page in view). A control beside the
+// pages keeps these keys, except Escape. An Escape that the active tool does not take ends that tool. Fields keep every
+// key; only Escape in a field of the active tool's bar or panel still goes to the tool. Nothing is taken off the page
+// surface, while a dialog or menu is open over it, an input method composes or a shortcut is being recorded. True when
+// a tool took the key.
 export function pdfToolSurfaceKey(event: KeyboardEvent, surface: Element, page: number, deps: PdfSurfaceKeyDeps): boolean {
 	if (event.defaultPrevented || isImeKeydown(event) || isRecordingCombo() || overlayOverSurface(surface)) return false
-	if (!pdfToolLetterAllowed(event.target, surface)) return false
+
+	const escapesField = event.key === "Escape" && deps.activeTool !== null && inPdfPanelField(event.target, surface)
+
+	if (!escapesField && !pdfToolLetterAllowed(event.target, surface)) return false
 
 	const key = pdfSurfaceKey(event, deps.tools, deps.combos, MAC)
 
@@ -76,18 +82,38 @@ export function pdfToolSurfaceKey(event: KeyboardEvent, surface: Element, page: 
 		return true
 	}
 
-	// A held key repeats: Space stays held, an arrow nudges again.
+	// A held key repeats: Space stays held, Enter acts once, an arrow nudges again.
 	if (key.key !== "Space" && up) return false
-	if (key.key === "Space" && event.repeat) return deps.activeTool !== null
+
+	const control = key.key !== "Escape" && inPdfPanelControl(event.target)
+
+	if (control && !up) return false
+	if ((key.key === "Space" || key.key === "Enter") && event.repeat) return deps.activeTool !== null
 
 	const tool = toolInEffect(deps.tools, deps.activeTool)
-
-	return (
+	const took =
 		tool?.onKey?.(
 			{ kind: up ? "up" : "down", key: key.key, shift: event.shiftKey, alt: event.altKey, page: focusedPage(event.target) ?? page },
 			deps.context
 		) ?? false
-	)
+
+	// Space let go on a control ends a hand held since the pages, and is still the control's: its release presses a button.
+	if (control) return false
+	if (key.key !== "Escape" || deps.activeTool === null) return took
+	if (!took) deps.context.finish()
+
+	keepPageFocus(event.target, surface)
+
+	return true
+}
+
+// An Escape that ends a tool takes down what the tool showed, the focused element with it: the pages get the focus
+// then, once that is rendered, so the next keys still act on them (not on the overlay, whose arrows page files).
+function keepPageFocus(focused: EventTarget | null, surface: Element): void {
+	requestAnimationFrame(() => {
+		if (focused instanceof Element && !focused.isConnected && !surface.contains(surface.ownerDocument.activeElement))
+			focusPdfPages(surface)
+	})
 }
 
 // The 0-based page holding `target` (a page's tool layer focused from the keyboard), or null outside the pages.

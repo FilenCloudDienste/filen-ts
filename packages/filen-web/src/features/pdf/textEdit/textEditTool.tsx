@@ -61,6 +61,8 @@ interface TextPatch {
 const PATCH_SETTLE_MS = 200
 
 const editorState = pdfToolState<OpenEditor | null>(null)
+// Goes up as a text tool ends: an answer asked for before then comes too late.
+let ended = 0
 // The tagged notice is said once while the tool is chosen.
 let taggedTold = false
 
@@ -307,6 +309,7 @@ function TextOverlay({ context, page, viewport, editing, mode }: PdfToolOverlayP
 	// saying why there is none (text Done would refuse to replace is refused here).
 	const editAt = (point: readonly [number, number]): void => {
 		const asked = patchScale(viewport.scale)
+		const during = ended
 
 		void withPdfSession(context, async session => {
 			const hit = await session.engine.call("textHit", { page, point: [point[0], point[1]] })
@@ -323,6 +326,12 @@ function TextOverlay({ context, page, viewport, editing, mode }: PdfToolOverlayP
 			return { hit, patch }
 		}).then(
 			({ hit, patch }) => {
+				if (during !== ended) {
+					if (patch !== null && patch !== "unsafe") patch.bitmap.close()
+
+					return
+				}
+
 				if (hit.kind === "refused") notifyTextNotice(context, "cantEdit")
 				else if (hit.kind === "none") notifyTextNotice(context, "noText")
 				else if (patch === "unsafe") notifyTextNotice(context, "unsafe")
@@ -333,7 +342,8 @@ function TextOverlay({ context, page, viewport, editing, mode }: PdfToolOverlayP
 			},
 			(error: unknown) => {
 				log.error("pdf", "text hit-test failed", { error })
-				toast.error(t("previewPdfTextEditHitFailed"))
+
+				if (during === ended) toast.error(t("previewPdfTextEditHitFailed"))
 			}
 		)
 	}
@@ -459,6 +469,7 @@ export function TextToolPanel({ context }: PdfToolPanelProps) {
 		context.edit(() => Promise.resolve())
 	})
 	const end = useEffectEvent(() => {
+		ended++
 		editorState.set(null)
 		taggedTold = false
 		context.notify(null)
