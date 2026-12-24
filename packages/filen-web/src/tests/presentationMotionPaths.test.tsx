@@ -125,6 +125,7 @@ function mount(options: {
 	readonly selected: readonly number[]
 	readonly locked?: boolean
 	readonly path?: string
+	readonly format?: OpenInfo["format"]
 }): PresentationRibbonEditor {
 	const selection = createShapeSelection()
 
@@ -137,7 +138,7 @@ function mount(options: {
 		geometry: new Float64Array(0)
 	}
 	const editor: PresentationRibbonEditor = {
-		info: INFO,
+		info: options.format === undefined ? INFO : { ...INFO, format: options.format },
 		render: renderOf(options.animated),
 		selection,
 		session: { timegraph: () => Promise.resolve({ source }) } as unknown as PresentationSessionApi,
@@ -176,6 +177,7 @@ afterEach(() => {
 	cleanup()
 	act(() => {
 		motionPaths.reset()
+		animationPane.setOpen(false)
 		animationPane.select([])
 	})
 	vi.restoreAllMocks()
@@ -311,6 +313,60 @@ describe("presentation motion paths", () => {
 		expect(ops).toEqual([
 			{ family: "motionPath", kind: "setPath", slide: ref, node: 11, path: "M 0 0 L 0.1 0 E", ptsTypes: "AA", pathEditMode: "fixed" }
 		])
+	})
+
+	it("offers no lock in an OpenDocument deck, whose file has no place for it", async () => {
+		mount({ animated: true, selected: [2], format: "odp" })
+		await waitFor(() => {
+			expect(within(commands()).getByRole("button", { name: "Path" })).toHaveProperty("disabled", false)
+		})
+		fireEvent.click(within(commands()).getByRole("button", { name: "Path" }))
+		expect((await screen.findAllByRole("menuitemradio")).map(item => item.textContent)).toEqual(["Open Path", "Close Path"])
+		expect(screen.queryByRole("separator")).toBeNull()
+	})
+
+	it("selects the object of a path clicked on the slide, so its effect is all the commands act on", async () => {
+		const editor = mount({ animated: true, selected: [3] })
+
+		act(() => {
+			animationPane.setOpen(true)
+		})
+
+		const path = await waitFor(() => {
+			const element = document.querySelector("[data-fo-motion-path]")
+
+			if (element === null) throw new Error("no path")
+
+			return element
+		})
+
+		fireEvent.pointerDown(path)
+		expect(editor.selection.getSnapshot().ids).toEqual([2])
+		expect(animationPane.getSnapshot().selected).toEqual([10])
+		act(() => {
+			editor.selection.set([3])
+		})
+		expect(animationPane.getSnapshot().selected).toEqual([])
+	})
+
+	it("gives focus back to where it was after a Path menu choice", async () => {
+		mount({ animated: true, selected: [2] })
+
+		const trigger = within(commands()).getByRole("button", { name: "Path" })
+		const canvas = document.createElement("div")
+
+		canvas.tabIndex = 0
+		document.body.append(canvas)
+		await waitFor(() => {
+			expect(trigger).toHaveProperty("disabled", false)
+		})
+		canvas.focus()
+		fireEvent.click(trigger)
+		fireEvent.click(await screen.findByRole("menuitemradio", { name: "Locked" }))
+		await waitFor(() => {
+			expect(document.activeElement).toBe(canvas)
+		})
+		canvas.remove()
 	})
 
 	it("closes the Path menu after a choice, giving focus back to its trigger", async () => {

@@ -17,7 +17,9 @@ import {
 import type { DeckOp } from "../core/presentation/edit/ops"
 import { DEFAULT_PRESENTATION_BUDGETS } from "../core/presentation/budget"
 import type { SlideNode } from "../core/presentation/model"
+import { filterFrame } from "../react/presentation/show/filters"
 import { authoringHarness, canonicalIds, stateOf, stepEnds } from "./animAuthoringFixtures"
+import { body, buildPptx, para, sp, xfrm } from "./pptxFixtures"
 import { openDeck, partsOf, saveEdits, slideNode, text } from "./pptxWriteFixtures"
 import type { EditHarness } from "./presentationEditFixtures"
 
@@ -65,6 +67,18 @@ async function added(h: EditHarness, presetClass: string, id: number, shapes: re
 			start
 		)
 	)
+}
+
+function allIds(slide: SlideNode): number[] {
+	const out: number[] = []
+	const stack = slide.timing === undefined ? [] : [slide.timing.root]
+
+	for (let node = stack.pop(); node !== undefined; node = stack.pop()) {
+		out.push(node.ctn.id)
+		stack.push(...node.ctn.children)
+	}
+
+	return out
 }
 
 function shapesOf(effect: TimeNode): number[] {
@@ -156,6 +170,29 @@ describe("effect presets", () => {
 			expect(effect.ctn.children.length).toBeGreaterThan(0)
 			// Appear and Disappear are a single 1 ms set.
 			if (p.durationMs > 1) expect(Math.abs(longest - 1500), p.name).toBeLessThanOrEqual(1)
+		}
+	})
+})
+
+describe("Peek Out", () => {
+	it("leaves through the side its subtype names, as Fly Out does", () => {
+		// ECMA direction bits: top 1, right 2, bottom 4, left 8.
+		const sides = { 1: [0, -1], 2: [1, 0], 4: [0, 1], 8: [-1, 0] } as const
+
+		for (const [subtype, [dx, dy]] of Object.entries(sides)) {
+			const effect = presetEffect({
+				preset: preset("exit", 12),
+				target: { kind: "shape", shape: 4 },
+				start: "click",
+				subtype: Number(subtype)
+			})
+			const behavior = effect.ctn.children.flatMap(node => (node.kind === "behavior" ? [node.behavior] : []))[0]
+
+			if (behavior?.type !== "animEffect" || behavior.filter === undefined) throw new Error("no filter")
+
+			const frame = filterFrame(behavior.filter, 0.5, behavior.transition === "out")
+
+			expect([Math.sign(frame.dx), Math.sign(frame.dy)], subtype).toEqual([dx, dy])
 		}
 	})
 })
@@ -367,6 +404,149 @@ describe("effect ops", () => {
 			[10, 0, "click"],
 			[22, 8, "after"]
 		])
+		h.close()
+	})
+
+	it("keeps an effect's id through a replacement, with ids numbered in document order", async () => {
+		const h = await authoringHarness()
+
+		await added(h, "entr", 2, [4])
+
+		const both = await added(h, "exit", 2, [4])
+		const ids = new Map<number, number>()
+		const number = (node: TimeNode): void => {
+			ids.set(node.ctn.id, ids.size + 1)
+
+			for (const child of node.ctn.children) number(child)
+		}
+
+		if (both.timing === undefined) throw new Error("no timing")
+
+		number(both.timing.root)
+
+		const timing = JSON.parse(
+			JSON.stringify(both.timing, (key, value: unknown) =>
+				(key === "id" || key === "tn") && typeof value === "number" ? ids.get(value) : value
+			)
+		) as typeof both.timing
+		const slide = await run(h, { family: "timing", kind: "setTiming", slide: both.ref, timing })
+		const [entrance, exit] = rowsOf(slide) as [EffectRow, EffectRow]
+		const replaced = await run(
+			h,
+			replaceEffectOp(slide.ref, rowsOf(slide), exit, { preset: preset("exit", 2), subtype: 8, aspect: ASPECT })
+		)
+
+		expect(rowsOf(replaced).map(row => [row.id, row.presetClass, row.presetSubtype])).toEqual([
+			[entrance.id, "entr", 4],
+			[exit.id, "exit", 8]
+		])
+
+		const used = allIds(replaced)
+
+		expect(new Set(used).size).toBe(used.length)
+		h.close()
+	})
+
+	it("keeps every id of a by-paragraph effect, its first through a change of its paragraphs", async () => {
+		const h = await authoringHarness()
+		const before = await h.slide(0)
+		const choice = { preset: preset("entr", 2), byParagraph: true, aspect: ASPECT }
+		const slide = await run(h, addEffectsOp(before.ref, [], [{ id: 3, paragraphs: 2 }], choice))
+		const rows = rowsOf(slide)
+		const first = rows[0] as EffectRow
+		const again = await run(h, replaceEffectOp(slide.ref, rows, first, { ...choice, preset: preset("exit", 15) }))
+
+		expect(rowsOf(again).map(row => [row.id, row.paragraph, row.step])).toEqual(rows.map(row => [row.id, row.paragraph, row.step]))
+
+		const one = await run(h, replaceEffectOp(again.ref, rowsOf(again), first, { ...choice, byParagraph: false }))
+
+		expect(rowsOf(one).map(row => [row.id, row.paragraph])).toEqual([[first.id, undefined]])
+
+		const back = await run(h, replaceEffectOp(one.ref, rowsOf(one), rowsOf(one)[0] as EffectRow, choice, 2))
+
+		expect(rowsOf(back).map(row => row.paragraph)).toEqual([0, 1])
+		expect(rowsOf(back)[0]?.id).toBe(first.id)
+
+		const used = allIds(back)
+
+		expect(new Set(used).size).toBe(used.length)
+		h.close()
+	})
+
+	it("makes a by-paragraph effect again on its own paragraphs, ranges kept and each target once", async () => {
+		const bytes = buildPptx({
+			slides: [
+				{
+					shapes: sp(
+						3,
+						"Body 2",
+						'idx="1"',
+						xfrm(457200, 1600200, 8229600, 4525963),
+						body(["One", "", "Two", "Three"].map(each => para(each)).join(""))
+					)
+				}
+			]
+		})
+		const h = await authoringHarness(bytes)
+		const before = await h.slide(0)
+		const targets = [
+			{ start: 0, end: 0 },
+			{ start: 2, end: 3 }
+		]
+		const choice = { preset: preset("entr", 10), byParagraph: true, aspect: ASPECT }
+		const slide = await run(h, addEffectsOp(before.ref, [], [{ id: 3, paragraphs: targets }], choice))
+		const seen = (node: SlideNode) => rowsOf(node).map(row => [row.paragraph, row.paragraphEnd])
+
+		expect(seen(slide)).toEqual([
+			[0, undefined],
+			[2, 3]
+		])
+
+		const rows = rowsOf(slide)
+		const wiped = await run(h, replaceEffectOp(slide.ref, rows, rows[0] as EffectRow, { ...choice, preset: preset("entr", 22) }))
+
+		expect(seen(wiped)).toEqual(seen(slide))
+
+		// A second effect on a paragraph of the same group makes one again, not two.
+		const doubled = [...rowsOf(wiped), { ...(rowsOf(wiped)[1] as EffectRow), id: 999, index: 2 }]
+		const op = replaceEffectOp(slide.ref, doubled, doubled[0] as EffectRow, choice)
+		const made = op?.family === "batch" ? op.ops.filter(each => each.family === "timing" && each.kind === "addEffect") : []
+
+		expect(made).toHaveLength(2)
+		expect(
+			replaceEffectOp(slide.ref, rowsOf(wiped), rowsOf(wiped)[0] as EffectRow, { ...choice, byParagraph: true }, [])
+		).toMatchObject({ ops: expect.arrayContaining([expect.objectContaining({ kind: "addEffect" })]) as unknown })
+		expect(
+			rowsOf(await run(h, replaceEffectOp(slide.ref, rowsOf(wiped), rowsOf(wiped)[0] as EffectRow, choice, []))).map(
+				row => row.paragraph
+			)
+		).toEqual([undefined])
+		h.close()
+	})
+
+	it("reads the colour of a colour emphasis, and of no other effect", async () => {
+		const h = await authoringHarness()
+		const slide = await h.slide(0)
+		const colors: (string | undefined)[] = []
+
+		for (const [id, color] of [
+			[1, { kind: "scheme", slot: "accent5" }],
+			[28, { kind: "srgb", rgb: "123456" }],
+			[21, undefined],
+			[8, undefined]
+		] as const) {
+			const op = addEffectsOp(slide.ref, [], [{ id: 4 }], {
+				preset: preset("emph", id),
+				aspect: ASPECT,
+				...(color === undefined ? {} : { color })
+			})
+
+			await run(h, op)
+		}
+
+		for (const row of rowsOf(await h.slide(0))) colors.push(row.color === undefined ? undefined : JSON.stringify(row.color))
+
+		expect(colors).toEqual(['{"kind":"scheme","slot":"accent5"}', '{"kind":"srgb","rgb":"123456"}', undefined, undefined])
 		h.close()
 	})
 

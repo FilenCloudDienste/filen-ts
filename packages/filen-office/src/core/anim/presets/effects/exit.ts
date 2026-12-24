@@ -1,6 +1,6 @@
 import type { TimeNode } from "../../model"
 import { anim, filter, hide, scale, slide } from "./build"
-import { DIRECTIONS_4, DIRECTIONS_8, moves, offSlide, SIDE_FILTER, SPLITS, STRIPS, WHEELS } from "./entrance"
+import { DIRECTIONS_4, DIRECTIONS_8, moves, offSlide, SIDE_FILTER, SLIDE_FROM, SPLITS, STRIPS, WHEELS } from "./entrance"
 import type { EffectPreset, PresetBuild } from "./types"
 
 // Exit presets (presetClass "exit"): each takes its target out, then hides it at its end (style.visibility).
@@ -9,13 +9,6 @@ const IN_OUT = [16, 32] as const
 
 // The wipe that takes a shape away towards `side` (the reverse of the entrance's).
 const WIPE_OUT: Readonly<Record<number, string>> = { 1: "up", 2: "right", 4: "down", 8: "left" }
-
-const SLIDE_TO: Readonly<Record<number, string>> = {
-	1: "slide(fromBottom)",
-	2: "slide(fromLeft)",
-	4: "slide(fromTop)",
-	8: "slide(fromRight)"
-}
 
 function out(names: Readonly<Record<number, string>>) {
 	return ({ target, subtype, durationMs }: PresetBuild): TimeNode[] => [
@@ -163,7 +156,8 @@ export const EXIT_PRESETS: readonly EffectPreset[] = [
 	},
 	{ presetClass: "exit", id: 9, name: "DissolveOut", group: "basic", subtypes: [], durationMs: 500, build: out({ 0: "dissolve" }) },
 	{ presetClass: "exit", id: 10, name: "Fade", group: "subtle", subtypes: [], durationMs: 500, build: out({ 0: "fade" }) },
-	{ presetClass: "exit", id: 12, name: "PeekOut", group: "basic", subtypes: DIRECTIONS_4, durationMs: 500, build: out(SLIDE_TO) },
+	// The entrance's filter played out leaves through the side it came from.
+	{ presetClass: "exit", id: 12, name: "PeekOut", group: "basic", subtypes: DIRECTIONS_4, durationMs: 500, build: out(SLIDE_FROM) },
 	{
 		presetClass: "exit",
 		id: 13,

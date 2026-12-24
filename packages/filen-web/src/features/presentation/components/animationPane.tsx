@@ -10,6 +10,7 @@ import { TooltipIconButton } from "@/components/ui/tooltipIconButton"
 import { focusLost } from "@/features/office/components/commentThreads.logic"
 import {
 	animationPane,
+	chooseEffect,
 	ClassIcon,
 	classLabel,
 	CLASS_ORDER,
@@ -299,7 +300,10 @@ export function AnimationPane({
 			const to = rows.indexOf(row)
 			const [a, b] = from <= to ? [from, to] : [to, from]
 
-			animationPane.select(rows.slice(Math.max(0, a), b + 1).map(other => other.id))
+			animationPane.select(
+				rows.slice(Math.max(0, a), b + 1).map(other => other.id),
+				editor.selection
+			)
 
 			return
 		}
@@ -307,15 +311,15 @@ export function AnimationPane({
 		anchor.current = row.id
 
 		if (event.metaKey || event.ctrlKey) {
-			animationPane.select(chosen.has(row.id) ? state.pane.selected.filter(id => id !== row.id) : [...state.pane.selected, row.id])
+			animationPane.select(
+				chosen.has(row.id) ? state.pane.selected.filter(id => id !== row.id) : [...state.pane.selected, row.id],
+				editor.selection
+			)
 
 			return
 		}
 
-		animationPane.select([row.id])
-
-		// The effect's object is selected on the slide too, as PowerPoint does.
-		if (row.shape !== undefined) editor.selection.set([row.shape])
+		chooseEffect(editor, row)
 	}
 	// Announced and refocused only for a move that was made (not past either end, nor onto itself).
 	const move = (row: EffectRow, to: number): void => {

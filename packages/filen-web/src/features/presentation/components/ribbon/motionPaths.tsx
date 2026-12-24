@@ -47,7 +47,7 @@ import {
 } from "@/components/ui/dropdown-menu"
 import { RibbonButton, RibbonMenuTrigger } from "@/features/office/components/ribbon/ribbonControls"
 import { useCommandMenuFocus } from "@/features/preview/components/docxInsert.logic"
-import { animationPane, useSlideAnimations, type SlideAnimations } from "@/features/presentation/components/ribbon/animations"
+import { chooseEffect, useSlideAnimations, type SlideAnimations } from "@/features/presentation/components/ribbon/animations"
 import type { PresentationGroups, PresentationRibbonEditor } from "@/features/presentation/components/ribbon/tabs"
 import { claimSlideDrawing } from "@/features/presentation/components/ribbon/slideDrawing"
 import type { PreviewKey } from "@/lib/i18n"
@@ -254,7 +254,9 @@ export function PresentationMotionPaths({ editor, scale }: { editor: Presentatio
 			{...(state.point === undefined ? {} : { point: state.point })}
 			labels={motionPathLabels(t)}
 			onSelect={effect => {
-				animationPane.select([effect])
+				const row = animations.rows.find(candidate => candidate.id === effect)
+
+				if (row !== undefined) chooseEffect(editor, row)
 			}}
 			onDrawn={path => {
 				const target = state.shape
@@ -373,6 +375,7 @@ function PathMenu({
 					onValueChange={value => {
 						if (slide === undefined || view === undefined || path === undefined) return
 
+						focus.kept()
 						run(editor, pathOp(slide, view, setClosed(path, value === "closed")))
 					}}
 				>
@@ -391,36 +394,42 @@ function PathMenu({
 						{t("previewPptxMotionClose")}
 					</DropdownMenuRadioItem>
 				</DropdownMenuRadioGroup>
-				<DropdownMenuSeparator />
-				<DropdownMenuRadioGroup
-					value={locked ? "fixed" : "relative"}
-					onValueChange={value => {
-						if (slide === undefined || view === undefined) return
+				{/* An OpenDocument file has no place for the lock. */}
+				{editor.info.format === "odp" ? null : (
+					<>
+						<DropdownMenuSeparator />
+						<DropdownMenuRadioGroup
+							value={locked ? "fixed" : "relative"}
+							onValueChange={value => {
+								if (slide === undefined || view === undefined) return
 
-						run(editor, {
-							family: "motionPath",
-							kind: "setPath",
-							slide,
-							node: view.node,
-							path: view.path,
-							...(view.ptsTypes === undefined ? {} : { ptsTypes: view.ptsTypes }),
-							pathEditMode: value === "fixed" ? "fixed" : "relative"
-						})
-					}}
-				>
-					<DropdownMenuRadioItem
-						value="relative"
-						closeOnClick
-					>
-						{t("previewPptxMotionUnlocked")}
-					</DropdownMenuRadioItem>
-					<DropdownMenuRadioItem
-						value="fixed"
-						closeOnClick
-					>
-						{t("previewPptxMotionLocked")}
-					</DropdownMenuRadioItem>
-				</DropdownMenuRadioGroup>
+								focus.kept()
+								run(editor, {
+									family: "motionPath",
+									kind: "setPath",
+									slide,
+									node: view.node,
+									path: view.path,
+									...(view.ptsTypes === undefined ? {} : { ptsTypes: view.ptsTypes }),
+									pathEditMode: value === "fixed" ? "fixed" : "relative"
+								})
+							}}
+						>
+							<DropdownMenuRadioItem
+								value="relative"
+								closeOnClick
+							>
+								{t("previewPptxMotionUnlocked")}
+							</DropdownMenuRadioItem>
+							<DropdownMenuRadioItem
+								value="fixed"
+								closeOnClick
+							>
+								{t("previewPptxMotionLocked")}
+							</DropdownMenuRadioItem>
+						</DropdownMenuRadioGroup>
+					</>
+				)}
 			</DropdownMenuContent>
 		</DropdownMenu>
 	)
@@ -463,6 +472,7 @@ function PointMenu({
 						onValueChange={value => {
 							if (path === undefined) return
 
+							focus.kept()
 							run(editor, pathOp(slide, view, setPointKind(path, point, value as PointKind)))
 						}}
 					>
@@ -485,6 +495,7 @@ function PointMenu({
 						onValueChange={value => {
 							if (path === undefined || !hasSegment) return
 
+							focus.kept()
 							run(editor, pathOp(slide, view, setSegmentType(path, point, value === "curve" ? "curve" : "line")))
 						}}
 					>
@@ -512,7 +523,7 @@ function PointMenu({
 
 						const next = deletePoint(path, point)
 
-						focus.ran()
+						focus.kept()
 						motionPaths.point(Math.min(point, next.xs.length - 1))
 						run(editor, pathOp(slide, view, next))
 					}}

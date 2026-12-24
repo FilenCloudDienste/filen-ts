@@ -52,8 +52,10 @@ export interface EffectRow {
 	// Ours, when the effect is one of our presets' (by class and id).
 	readonly preset?: EffectPreset
 	readonly shape?: number
-	// The paragraph a by-paragraph effect animates.
+	// The paragraph a by-paragraph effect animates (the first of a range).
 	readonly paragraph?: number
+	// The last paragraph of a range (absent: `paragraph` alone).
+	readonly paragraphEnd?: number
 	readonly grpId: number
 	readonly delayMs: number
 	readonly durationMs: number
@@ -63,6 +65,8 @@ export interface EffectRow {
 	readonly rewind: boolean
 	readonly autoReverse: boolean
 	readonly iterate?: "wd" | "lt"
+	// What a colour emphasis turns its target to (Effect Options' colour).
+	readonly color?: ColorModel
 }
 
 export type SlideEffects =
@@ -80,6 +84,19 @@ function targetOf(node: TimeNode): AnimTarget | undefined {
 		const target = targetOf(child)
 
 		if (target !== undefined) return target
+	}
+
+	return undefined
+}
+
+// The colour an effect's first colour behaviour turns to.
+function colorOf(node: TimeNode): ColorModel | undefined {
+	if (node.kind === "behavior") return node.behavior.type === "animClr" ? node.behavior.to : undefined
+
+	for (const child of node.ctn.children) {
+		const color = colorOf(child)
+
+		if (color !== undefined) return color
 	}
 
 	return undefined
@@ -124,6 +141,8 @@ export function slideEffects(timing: TimingTree | undefined): SlideEffects {
 					const entry = sequence.effects[index]
 					const target = targetOf(effect)
 					const ctn = effect.ctn
+					const preset = effectPreset(ctn.presetClass, ctn.presetID)
+					const color = preset?.colored === true ? colorOf(effect) : undefined
 
 					rows.push({
 						id: ctn.id,
@@ -136,9 +155,11 @@ export function slideEffects(timing: TimingTree | undefined): SlideEffects {
 						...(ctn.presetClass === undefined ? {} : { presetClass: ctn.presetClass }),
 						...(ctn.presetID === undefined ? {} : { presetID: ctn.presetID }),
 						...(ctn.presetSubtype === undefined ? {} : { presetSubtype: ctn.presetSubtype }),
-						...(p => (p === undefined ? {} : { preset: p }))(effectPreset(ctn.presetClass, ctn.presetID)),
+						...(preset === undefined ? {} : { preset }),
 						...(target === undefined || target.kind === "slide" || target.kind === "sound" ? {} : { shape: target.shape }),
-						...(target?.kind === "text" && target.unit === "para" ? { paragraph: target.start } : {}),
+						...(target?.kind === "text" && target.unit === "para"
+							? { paragraph: target.start, ...(target.end > target.start ? { paragraphEnd: target.end } : {}) }
+							: {}),
 						grpId: ctn.grpId ?? 0,
 						delayMs: delayOf(effect),
 						durationMs: effectDuration(effect),
@@ -146,7 +167,8 @@ export function slideEffects(timing: TimingTree | undefined): SlideEffects {
 						repeat: repeatOf(effect),
 						rewind: ctn.fill === "remove",
 						autoReverse: ctn.autoRev === true,
-						...(ctn.iterate !== undefined && ctn.iterate.type !== "el" ? { iterate: ctn.iterate.type } : {})
+						...(ctn.iterate !== undefined && ctn.iterate.type !== "el" ? { iterate: ctn.iterate.type } : {}),
+						...(color === undefined ? {} : { color })
 					})
 					index++
 				}
@@ -178,10 +200,17 @@ export function stepDurations(rows: readonly EffectRow[]): number[] {
 
 // --- Ops ---
 
+// Paragraphs `start` to `end` of a text body, by their index in it (blank paragraphs count).
+export interface ParagraphRange {
+	readonly start: number
+	readonly end: number
+}
+
 export interface EffectTargetShape {
 	readonly id: number
-	// Paragraphs of its text (a by-paragraph effect makes one effect each); 0 or absent: animated as one object.
-	readonly paragraphs?: number
+	// The paragraphs of its text a by-paragraph effect animates, one effect each (n: the first n); none: animated as one
+	// object.
+	readonly paragraphs?: number | readonly ParagraphRange[]
 }
 
 export interface EffectChoice {
@@ -210,9 +239,10 @@ function effectsFor(
 	timing: EffectTimingChange | undefined
 ): TimeNode[] {
 	const paragraphs = choice.byParagraph === true ? (shape.paragraphs ?? 0) : 0
+	const ranges = typeof paragraphs === "number" ? Array.from({ length: paragraphs }, (_, p) => ({ start: p, end: p })) : paragraphs
 	const targets: AnimTarget[] =
-		paragraphs > 0
-			? Array.from({ length: paragraphs }, (_, p) => ({ kind: "text", shape: shape.id, unit: "para", start: p, end: p }) as const)
+		ranges.length > 0
+			? ranges.map(({ start, end }) => ({ kind: "text", shape: shape.id, unit: "para", start, end }) as const)
 			: [{ kind: "shape", shape: shape.id }]
 	const { durationMs, ...rest } = timing ?? {}
 
@@ -274,14 +304,25 @@ function timingOf(row: EffectRow): EffectTimingChange {
 	return { start: row.start, delayMs: row.delayMs, repeat: row.repeat, rewind: row.rewind, autoReverse: row.autoReverse }
 }
 
-// Effect Options, or another preset picked for a selected effect: the effect (with its paragraphs) made again from
-// `choice` where it was, with its start, delay, repeat and rewind (and its duration while the preset is the same).
+// The paragraphs a group's effects animate, in order, each once.
+function paragraphsOf(members: readonly EffectRow[]): ParagraphRange[] {
+	const out = new Map<string, ParagraphRange>()
+
+	for (const { paragraph: start, paragraphEnd: end = start } of members)
+		if (start !== undefined && end !== undefined) out.set(`${String(start)}:${String(end)}`, { start, end })
+
+	return [...out.values()]
+}
+
+// Effect Options, or another preset picked for a selected effect: the effect (with its paragraphs, or `paragraphs`)
+// made again from `choice` where it was, with its start, delay, repeat and rewind (and its duration while the preset is
+// the same). Each new effect takes the id of the one it replaces, so what names it (the pane's choice) still does.
 export function replaceEffectOp(
 	slide: SlideRef,
 	rows: readonly EffectRow[],
 	row: EffectRow,
 	choice: EffectChoice,
-	paragraphs?: number
+	paragraphs?: EffectTargetShape["paragraphs"]
 ): DeckOp | undefined {
 	const members = effectGroup(rows, row)
 	const first = members[0] ?? row
@@ -292,7 +333,7 @@ export function replaceEffectOp(
 	const timing: EffectTimingChange = { ...timingOf(first), ...(samePreset ? { durationMs: first.durationMs } : {}) }
 	const effects = effectsFor(
 		choice,
-		{ id: first.shape, paragraphs: paragraphs ?? (first.paragraph === undefined ? 0 : members.length) },
+		{ id: first.shape, paragraphs: paragraphs ?? paragraphsOf(members) },
 		first.grpId,
 		{ first: first.start, rest: members[1]?.start ?? first.start },
 		timing
@@ -303,14 +344,20 @@ export function replaceEffectOp(
 			: first.bookmark === undefined
 				? ({ kind: "shapeClick", shape: first.trigger } as const)
 				: ({ kind: "bookmark", shape: first.trigger, bookmark: first.bookmark } as const)
-	const ops: DeckOp[] = members.map(member => ({ family: "timing", kind: "removeEffect", slide, node: member.id }))
+	const remove = (member: EffectRow): DeckOp => ({ family: "timing", kind: "removeEffect", slide, node: member.id })
+	const ops: DeckOp[] = members.slice(effects.length).map(remove)
 
+	// One at a time: an id stays taken until its own replacement, so no node of an effect before it is given it.
 	for (const [e, effect] of effects.entries()) {
+		const member = members[e]
+
+		if (member !== undefined) ops.push(remove(member))
+
 		ops.push({
 			family: "timing",
 			kind: "addEffect",
 			slide,
-			effect,
+			effect: member === undefined ? effect : ({ ...effect, ctn: { ...effect.ctn, id: member.id } } as TimeNode),
 			at: first.index + e,
 			...(trigger === undefined ? {} : { trigger })
 		})

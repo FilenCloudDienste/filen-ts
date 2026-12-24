@@ -39,7 +39,7 @@ const IN_OUT = [16, 32] as const
 
 export const SIDE_FILTER: Readonly<Record<number, string>> = { 1: "down", 2: "left", 4: "up", 8: "right" }
 
-const SLIDE_FROM: Readonly<Record<number, string>> = {
+export const SLIDE_FROM: Readonly<Record<number, string>> = {
 	1: "slide(fromTop)",
 	2: "slide(fromRight)",
 	4: "slide(fromBottom)",

@@ -4,7 +4,8 @@ import "@/tests/support/officeKeys"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import i18n from "i18next"
-import { addEffectsOp, EFFECT_PRESETS, slideRef, type DeckOp } from "@filen/office/core/presentation"
+import type { TimingTree } from "@filen/office/core/anim"
+import { addEffectsOp, EFFECT_PRESETS, slideEffects, slideRef, type DeckOp, type EffectChoice } from "@filen/office/core/presentation"
 import type { CommandResult, OpenInfo, PresentationSessionApi, SlideLayer, SlideRender } from "@filen/office/dom/presentation"
 import type * as OfficePresentation from "@filen/office/react/presentation"
 import { createShapeSelection } from "@filen/office/react/presentation"
@@ -15,6 +16,7 @@ import {
 	animationsGroups,
 	parseSeconds,
 	presetLabel,
+	stableEffects,
 	subtypeLabel
 } from "@/features/presentation/components/ribbon/animations"
 import type { PresentationRibbonContext, PresentationRibbonEditor } from "@/features/presentation/components/ribbon/tabs"
@@ -118,6 +120,65 @@ function effectOf(presetClass: "entr" | "exit" | "emph", presetId: number, id: n
 	return { ...op.effect, ctn: { ...op.effect.ctn, id } }
 }
 
+// A preset's effects on shape 2 made with `choice`, one per paragraph range when it has some, their node ids `ids`.
+function madeEffects(
+	presetClass: "entr" | "exit" | "emph",
+	presetId: number,
+	ids: readonly number[],
+	choice: Partial<EffectChoice> = {},
+	paragraphs: readonly { readonly start: number; readonly end: number }[] = []
+): unknown[] {
+	const preset = EFFECT_PRESETS.find(p => p.presetClass === presetClass && p.id === presetId)
+	const op =
+		preset === undefined
+			? undefined
+			: addEffectsOp(ref, [], [{ id: 2, paragraphs }], {
+					preset,
+					aspect: 16 / 9,
+					byParagraph: paragraphs.length > 0,
+					...choice
+				})
+
+	return addedOf(op).map((effect, index) => ({ ...effect, ctn: { ...effect.ctn, id: ids[index] } }))
+}
+
+function steps(op: DeckOp | undefined): readonly DeckOp[] {
+	return op === undefined ? [] : op.family === "batch" ? op.ops : [op]
+}
+
+// The effects an op adds.
+function addedOf(op: DeckOp | undefined) {
+	return steps(op).flatMap(each => (each.family === "timing" && each.kind === "addEffect" ? [each.effect] : []))
+}
+
+// The nodes an op removes.
+function removedOf(op: DeckOp | undefined): number[] {
+	return steps(op).flatMap(each => (each.family === "timing" && each.kind === "removeEffect" ? [each.node] : []))
+}
+
+// The paragraph range each effect an op adds animates (null: the shape).
+function rangesOf(op: DeckOp | undefined): ([number, number] | null)[] {
+	return addedOf(op).map(effect => {
+		const first = effect.ctn.children[0]
+		const target = first?.kind === "behavior" && "common" in first.behavior ? first.behavior.common.target : undefined
+
+		return target?.kind === "text" ? [target.start, target.end] : null
+	})
+}
+
+async function menuPick(menu: string, role: "menuitem" | "menuitemradio", item: string): Promise<void> {
+	fireEvent.click(within(commands()).getByRole("button", { name: menu }))
+	fireEvent.click(at(await screen.findAllByRole(role, { name: item }), 0))
+}
+
+async function openPane(): Promise<HTMLElement[]> {
+	act(() => {
+		animationPane.setOpen(true)
+	})
+
+	return screen.findAllByRole("option")
+}
+
 let answer: (() => unknown) | undefined
 
 // `tree` with every timed behaviour lasting `ms` and effect `node` starting `delay` ms late (as a file may write them,
@@ -203,7 +264,11 @@ function mount(animated: boolean, selected: readonly number[], phone = false): P
 		info: INFO,
 		render: renderOf(animated),
 		selection,
-		session: { timegraph: () => Promise.resolve({ source: { timing: timing() } }) } as unknown as PresentationSessionApi,
+		session: {
+			timegraph: () => Promise.resolve({ source: { timing: timing() } }),
+			// Text, a blank paragraph, text.
+			textSeed: () => Promise.resolve({ body: { paragraphs: [{ runs: [{}] }, { runs: [] }, { runs: [{}] }] } })
+		} as unknown as PresentationSessionApi,
 		command: (op: DeckOp): Promise<CommandResult> => {
 			ops.push(op)
 
@@ -365,6 +430,213 @@ describe("presentation Animations tab", () => {
 		fireEvent.change(delay, { target: { value: "1.5" } })
 		fireEvent.keyDown(delay, { key: "Enter" })
 		expect(ops).toEqual([{ family: "timing", kind: "setEffectTiming", slide: ref, node: 20, timing: { delayMs: 1500 } }])
+	})
+})
+
+describe("the effects chosen in the pane", () => {
+	for (const closed of [false, true])
+		it(`are let go of once another object is selected${closed ? ", the pane closed" : ""}`, async () => {
+			const editor = mount(true, [])
+
+			fireEvent.click(at(await openPane(), 0))
+			expect(editor.selection.getSnapshot().ids).toEqual([2])
+			expect(animationPane.getSnapshot().selected).toEqual([10])
+
+			if (closed) fireEvent.click(screen.getByRole("button", { name: "Close the Animation Pane" }))
+
+			act(() => {
+				editor.selection.set([3])
+			})
+			expect(animationPane.getSnapshot().selected).toEqual([])
+
+			await menuPick("Effects", "menuitem", "None")
+			expect(ops.flatMap(removedOf)).toEqual([20])
+		})
+
+	it("are let go of as the pane closes", async () => {
+		mount(true, [])
+		fireEvent.click(at(await openPane(), 1))
+		act(() => {
+			animationPane.setOpen(false)
+		})
+		expect(animationPane.getSnapshot().selected).toEqual([])
+	})
+
+	it("stay through a Ctrl or Shift pick, and while the same objects are selected", async () => {
+		const editor = mount(true, [])
+		const rows = await openPane()
+
+		fireEvent.click(at(rows, 0))
+		fireEvent.click(at(rows, 1), { ctrlKey: true })
+		expect(animationPane.getSnapshot().selected).toEqual([10, 20])
+		fireEvent.click(at(rows, 0))
+		fireEvent.click(at(rows, 1), { shiftKey: true })
+		expect(animationPane.getSnapshot().selected).toEqual([10, 20])
+		act(() => {
+			editor.selection.selectNew(ref, [2, 3])
+		})
+		expect(editor.selection.getSnapshot().pending).toBeDefined()
+		expect(animationPane.getSnapshot().selected).toEqual([10, 20])
+		act(() => {
+			editor.selection.clear()
+		})
+		expect(animationPane.getSnapshot().selected).toEqual([])
+	})
+
+	it("are all a gallery pick changes, also when another object is still selected", async () => {
+		mount(true, [])
+
+		const rows = await openPane()
+
+		// Object 2's effect, object 3's with it, then object 2's out again: object 2 stays selected.
+		fireEvent.click(at(rows, 0))
+		fireEvent.click(at(rows, 1), { ctrlKey: true })
+		fireEvent.click(at(rows, 0), { ctrlKey: true })
+		await menuPick("Effects", "menuitem", "Fade")
+
+		expect(removedOf(ops[0])).toEqual([20])
+		expect(addedOf(ops[0])).toHaveLength(1)
+	})
+
+	it("become the whole effect once its number of paragraphs changes", async () => {
+		answer = () => clicksTiming([...madeEffects("entr", 10, [10]), effectOf("exit", 10, 20)])
+
+		const editor = mount(true, [])
+
+		fireEvent.click(at(await openPane(), 0))
+		await menuPick("Effect Options", "menuitemradio", "By Paragraph")
+		await waitFor(() => {
+			expect(ops).toHaveLength(1)
+		})
+		expect(rangesOf(ops[0])).toEqual([
+			[0, 0],
+			[2, 2]
+		])
+
+		answer = () =>
+			clicksTiming([
+				...madeEffects("entr", 10, [10, 31], {}, [
+					{ start: 0, end: 0 },
+					{ start: 2, end: 2 }
+				]),
+				effectOf("exit", 10, 20)
+			])
+		await act(async () => {
+			animationPane.request(editor.session, ref, revision++, true)
+			await new Promise(resolve => setTimeout(resolve, 0))
+		})
+		expect(animationPane.getSnapshot().selected).toEqual([10, 31])
+
+		const delay = within(commands()).getByLabelText("Delay")
+
+		fireEvent.change(delay, { target: { value: "1" } })
+		fireEvent.keyDown(delay, { key: "Enter" })
+		expect(steps(ops[1])).toEqual([10, 31].map(node => expect.objectContaining({ kind: "setEffectTiming", node }) as unknown))
+	})
+})
+
+describe("an effect made again", () => {
+	const ranges = [
+		{ start: 0, end: 0 },
+		{ start: 2, end: 3 }
+	]
+
+	it("keeps its paragraphs, its text setting and its id with another preset from the gallery", async () => {
+		answer = () => clicksTiming(madeEffects("entr", 2, [10, 20], { iterate: { type: "wd", pct: 10_000 } }, ranges))
+		mount(true, [2])
+		await openPane()
+		await menuPick("Effects", "menuitem", "Fade")
+
+		expect(rangesOf(ops[0])).toEqual([
+			[0, 0],
+			[2, 3]
+		])
+		expect(addedOf(ops[0]).map(effect => [effect.ctn.id, effect.ctn.presetID, effect.ctn.iterate?.type])).toEqual([
+			[10, 10, "wd"],
+			[20, 10, "wd"]
+		])
+	})
+
+	it("becomes one plain effect as a motion path", async () => {
+		answer = () => clicksTiming(madeEffects("entr", 2, [10, 20], { iterate: { type: "wd", pct: 10_000 } }, ranges))
+		mount(true, [2])
+		await openPane()
+		await menuPick("Effects", "menuitem", "Diamond")
+
+		// Diamond is an entrance, an exit and a path: the first is the entrance.
+		expect(rangesOf(ops[0])).toHaveLength(2)
+		fireEvent.click(within(commands()).getByRole("button", { name: "Effects" }))
+		fireEvent.click(at((await screen.findAllByRole("menuitem", { name: "Diamond" })).slice(-1), 0))
+
+		expect(rangesOf(ops[1])).toEqual([null])
+		expect(addedOf(ops[1])[0]?.ctn.iterate).toBeUndefined()
+	})
+
+	it("keeps its paragraphs when an option changes", async () => {
+		answer = () => clicksTiming(madeEffects("entr", 2, [10, 20], {}, ranges))
+		mount(true, [2])
+		await openPane()
+		await menuPick("Effect Options", "menuitemradio", "From Left")
+		await waitFor(() => {
+			expect(ops).toHaveLength(1)
+		})
+		expect(rangesOf(ops[0])).toEqual([
+			[0, 0],
+			[2, 3]
+		])
+	})
+
+	it("keeps its colour when another option changes", async () => {
+		for (const color of [
+			{ kind: "scheme", slot: "accent5" },
+			{ kind: "srgb", rgb: "123456" }
+		] as const) {
+			answer = () => clicksTiming(madeEffects("emph", 3, [10], { color }))
+			mount(true, [2])
+			await openPane()
+			await menuPick("Effect Options", "menuitemradio", "By Word")
+			await waitFor(() => {
+				expect(ops).toHaveLength(1)
+			})
+			expect(JSON.stringify(ops[0])).toContain(JSON.stringify(color))
+			cleanup()
+			animationPane.setOpen(false)
+		}
+	})
+})
+
+it("keeps the object of a colour effect whose colour did not change", () => {
+	const rows = (slot: "accent5" | "accent6") =>
+		slideEffects(clicksTiming(madeEffects("emph", 3, [10], { color: { kind: "scheme", slot } })) as TimingTree)
+	const first = rows("accent5")
+
+	expect(stableEffects(first, rows("accent5"))).toBe(first)
+	expect(stableEffects(first, rows("accent6"))).not.toBe(first)
+})
+
+describe("a command from an Animations menu", () => {
+	it("gives focus back to where it was", async () => {
+		mount(true, [2])
+		await openPane()
+
+		const canvas = document.createElement("div")
+
+		canvas.tabIndex = 0
+		document.body.append(canvas)
+
+		for (const [menu, role, item] of [
+			["Effects", "menuitem", "Fade"],
+			["Effects", "menuitem", "None"]
+		] as const) {
+			canvas.focus()
+			await menuPick(menu, role, item)
+			await waitFor(() => {
+				expect(screen.queryByRole("menuitem", { name: item })).toBeNull()
+				expect(document.activeElement).toBe(canvas)
+			})
+		}
+
+		canvas.remove()
 	})
 })
 
@@ -722,6 +994,32 @@ describe("animation names", () => {
 			for (const subtype of preset.subtypes)
 				expect(subtypeLabel(t, preset, subtype), `${preset.name} ${String(subtype)}`).not.toMatch(/previewPptx/u)
 		}
+	})
+
+	it("names the side an exit leaves to, and the side any other effect comes from", () => {
+		const t = i18n.getFixedT(null, "preview")
+		const names = (presetClass: string, id: number): string[] => {
+			const preset = EFFECT_PRESETS.find(each => each.presetClass === presetClass && each.id === id)
+
+			return preset === undefined ? [] : [...preset.subtypes].sort((a, b) => a - b).map(subtype => subtypeLabel(t, preset, subtype))
+		}
+
+		expect(names("exit", 2)).toEqual([
+			"To Top",
+			"To Right",
+			"To Top-Right",
+			"To Bottom",
+			"To Bottom-Right",
+			"To Left",
+			"To Top-Left",
+			"To Bottom-Left"
+		])
+		expect(names("exit", 7)).toEqual(["To Top", "To Right", "To Bottom", "To Left"])
+		expect(names("exit", 12)).toEqual(["To Top", "To Right", "To Bottom", "To Left"])
+		expect(names("exit", 17)).toEqual(["To Top", "To Right", "To Bottom", "To Left", "Across"])
+		// An exit Wipe erases starting at that side.
+		expect(names("exit", 22)).toEqual(["From Top", "From Right", "From Bottom", "From Left"])
+		expect(names("entr", 12)).toEqual(["From Top", "From Right", "From Bottom", "From Left"])
 	})
 
 	it("reads seconds as typed, and refuses what is out of range", () => {

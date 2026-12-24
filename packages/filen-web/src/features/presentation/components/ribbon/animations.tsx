@@ -107,7 +107,8 @@ export interface AnimationPaneState {
 	// canvas); undefined while read and for an unanimated slide.
 	readonly source?: Awaited<ReturnType<PresentationSessionApi["timegraph"]>>["source"]
 	readonly failed: boolean
-	// Effect ids chosen in the pane.
+	// Effect ids chosen in the pane (or by a click on a motion path), until other objects are selected on the slide or the
+	// pane closes.
 	readonly selected: readonly number[]
 	readonly preview: AnimationPreviewRequest | undefined
 }
@@ -117,7 +118,10 @@ const NO_EFFECTS: SlideEffects = { kind: "effects", rows: [] }
 function sameRow(a: EffectRow, b: EffectRow): boolean {
 	const keys = Object.keys(a) as (keyof EffectRow)[]
 
-	return keys.length === Object.keys(b).length && keys.every(key => a[key] === b[key])
+	return (
+		keys.length === Object.keys(b).length &&
+		keys.every(key => a[key] === b[key] || (key === "color" && JSON.stringify(a.color) === JSON.stringify(b.color)))
+	)
 }
 
 // The new answer with every row that did not change kept as the object it was: the pane draws again only the rows
@@ -139,6 +143,12 @@ export function stableEffects(previous: SlideEffects | undefined, next: SlideEff
 	return same ? previous : { kind: "effects", rows }
 }
 
+function sameIds(a: readonly number[], b: readonly number[]): boolean {
+	return a.length === b.length && a.every((id, index) => id === b[index])
+}
+
+type Selection = PresentationRibbonEditor["selection"]
+
 function createAnimationPane() {
 	let state: AnimationPaneState = {
 		open: false,
@@ -159,6 +169,40 @@ function createAnimationPane() {
 
 		for (const listener of listeners) listener()
 	}
+	// The effects whose whole group is the choice (selectWhole).
+	let whole: readonly number[] | undefined
+	let unfollow: (() => void) | undefined
+	const release = (): void => {
+		unfollow?.()
+		unfollow = undefined
+		whole = undefined
+	}
+	const clear = (): void => {
+		release()
+
+		if (state.selected.length > 0) set({ selected: [] })
+	}
+	// The choice goes once other objects are selected on the slide (or another slide is shown).
+	const follow = (selection: Selection | undefined): void => {
+		if (selection === undefined) return
+
+		const { slide, ids } = selection.getSnapshot()
+
+		unfollow = selection.subscribe(() => {
+			const now = selection.getSnapshot()
+
+			if (now.slide !== slide || !sameIds(now.ids, ids)) clear()
+		})
+	}
+	const wholeIn = (effects: SlideEffects | undefined): readonly number[] => {
+		if (whole === undefined || effects?.kind !== "effects") return state.selected
+
+		const { rows } = effects
+		const firsts = new Set(whole)
+		const ids = rows.filter(row => firsts.has(row.id)).flatMap(row => effectGroup(rows, row).map(member => member.id))
+
+		return sameIds(ids, state.selected) ? state.selected : ids
+	}
 
 	return {
 		subscribe: (listener: () => void): (() => void) => {
@@ -170,10 +214,26 @@ function createAnimationPane() {
 		},
 		getSnapshot: (): AnimationPaneState => state,
 		setOpen: (open: boolean): void => {
-			if (state.open !== open) set({ open })
+			if (state.open === open) return
+
+			// A choice only the pane shows goes with it.
+			if (!open) clear()
+
+			set({ open })
 		},
-		select: (ids: readonly number[]): void => {
+		// `selection`: the objects selected on the slide with the choice, which ends once others are.
+		select: (ids: readonly number[], selection?: Selection): void => {
+			release()
+			follow(selection)
 			set({ selected: ids })
+		},
+		// Chooses the effects `ids` with every effect of their groups, as the slide's effects list them now and in each
+		// answer after.
+		selectWhole: (ids: readonly number[], selection: Selection): void => {
+			release()
+			whole = ids
+			follow(selection)
+			set({ selected: wholeIn(state.effects) })
 		},
 		// The slide's effects for `revision` of its render (an unanimated slide needs no answer from the worker).
 		request: (session: Pick<PresentationSessionApi, "timegraph">, slide: SlideRef, revision: number, animated: boolean): void => {
@@ -182,6 +242,8 @@ function createAnimationPane() {
 			const other = state.slide !== slide || asked?.session !== session
 
 			asked = { session, slide, revision }
+
+			if (other) release()
 
 			const mine = ++token
 
@@ -202,7 +264,7 @@ function createAnimationPane() {
 
 					const effects = stableEffects(state.effects, slideEffects(graph.source?.timing))
 
-					set({ revision, effects, source: graph.source, failed: false })
+					set({ revision, effects, source: graph.source, failed: false, selected: wholeIn(effects) })
 				},
 				() => {
 					if (mine === token) set({ revision, failed: true, effects: undefined, source: undefined })
@@ -336,6 +398,21 @@ export function presetLabel(t: TFunction<"preview">, preset: EffectPreset | unde
 	return preset === undefined ? t("previewPptxAnimUnknownEffect") : t(`previewPptxAnimPreset${preset.name}` as PreviewKey)
 }
 
+// The exits that leave through the side their subtype names (Fly Out, Crawl Out, Peek Out, Collapse); an exit Wipe starts
+// there instead.
+const LEAVING: ReadonlySet<number> = new Set([2, 7, 12, 17])
+
+const DIRECTIONS_TO: Readonly<Record<number, PreviewKey>> = {
+	1: "previewPptxAnimDirToTop",
+	2: "previewPptxAnimDirToRight",
+	3: "previewPptxAnimDirToTopRight",
+	4: "previewPptxAnimDirToBottom",
+	6: "previewPptxAnimDirToBottomRight",
+	8: "previewPptxAnimDirToLeft",
+	9: "previewPptxAnimDirToTopLeft",
+	12: "previewPptxAnimDirToBottomLeft"
+}
+
 const DIRECTIONS: Readonly<Record<number, PreviewKey>> = {
 	1: "previewPptxAnimDirFromTop",
 	2: "previewPptxAnimDirFromRight",
@@ -371,7 +448,9 @@ export function subtypeLabel(t: TFunction<"preview">, preset: EffectPreset, subt
 	if (subtype === 5)
 		return t(preset.id === 3 || preset.id === 14 || preset.id === 19 ? "previewPptxAnimDirVertical" : "previewPptxAnimDirDown")
 
-	return t(DIRECTIONS[subtype] ?? "previewPptxAnimDirIn")
+	const to = preset.presetClass === "exit" && LEAVING.has(preset.id) ? DIRECTIONS_TO[subtype] : undefined
+
+	return t(to ?? DIRECTIONS[subtype] ?? "previewPptxAnimDirIn")
 }
 
 export const START_KEYS: Readonly<Record<EffectStart, PreviewKey>> = {
@@ -454,14 +533,75 @@ function groupsOf(rows: readonly EffectRow[], active: readonly EffectRow[]): Eff
 	return firsts.sort((a, b) => b.sequence - a.sequence || b.index - a.index)
 }
 
-async function paragraphsOf(editor: PresentationRibbonEditor, slide: SlideRef, id: number): Promise<number> {
+// The paragraphs of a shape that hold text, by their index in it.
+async function paragraphsOf(
+	editor: PresentationRibbonEditor,
+	slide: SlideRef,
+	id: number
+): Promise<{ readonly start: number; readonly end: number }[]> {
 	try {
 		const seed = await editor.session.textSeed({ slide, id })
 
-		return seed.body.paragraphs.filter(paragraph => paragraph.runs.length > 0).length
+		return seed.body.paragraphs.flatMap((paragraph, index) => (paragraph.runs.length > 0 ? [{ start: index, end: index }] : []))
 	} catch {
-		return 0
+		return []
 	}
+}
+
+// How an effect animates its text, for one made again from it.
+function textSettings(row: EffectRow): Pick<EffectChoice, "byParagraph" | "iterate"> {
+	return {
+		byParagraph: row.paragraph !== undefined,
+		...(row.iterate === undefined ? {} : { iterate: { type: row.iterate, pct: 10_000 } })
+	}
+}
+
+interface Replacement {
+	// The first of the effect's group: its id stays.
+	readonly first: EffectRow
+	readonly op: DeckOp | undefined
+}
+
+// Whether an effect is made again as more or fewer than it was (one object, or one per paragraph).
+function resized({ op }: Replacement): boolean {
+	const ops = op?.family === "batch" ? op.ops : []
+	const count = (kind: "addEffect" | "removeEffect"): number => ops.filter(each => each.family === "timing" && each.kind === kind).length
+
+	return count("addEffect") !== count("removeEffect")
+}
+
+// Makes effects again (and `fresh` with them) as one op. Their ids stay, so a choice of the pane does; where one becomes
+// more or fewer effects, the choice becomes all of what was made again.
+async function replaceEffects(
+	editor: PresentationRibbonEditor,
+	state: SlideAnimations,
+	replaced: readonly Replacement[],
+	fresh?: DeckOp
+): Promise<void> {
+	const op = flat([...replaced.map(each => each.op), fresh])
+
+	if (op === undefined) return
+
+	const chosen = state.pane.selected
+	const result = await editor.command(op)
+
+	if (
+		result.ok &&
+		animationPane.getSnapshot().selected === chosen &&
+		state.active.some(row => chosen.includes(row.id)) &&
+		replaced.some(resized)
+	)
+		animationPane.selectWhole(
+			replaced.map(each => each.first.id),
+			editor.selection
+		)
+}
+
+// Chooses one effect; its object is selected on the slide too, as PowerPoint does.
+export function chooseEffect(editor: PresentationRibbonEditor, row: EffectRow): void {
+	if (row.shape !== undefined) editor.selection.set([row.shape])
+
+	animationPane.select([row.id], editor.selection)
 }
 
 function hasText(editor: PresentationRibbonEditor, shape: SlideShape): boolean {
@@ -470,7 +610,8 @@ function hasText(editor: PresentationRibbonEditor, shape: SlideShape): boolean {
 	})
 }
 
-// A gallery pick: replaces the effects acted on (each where it is), and adds it to the selected shapes with none.
+// A gallery pick: replaces the effects acted on (each where it is, its text animated as it was; a motion path moves the
+// whole object), and adds it to the selected shapes with none, unless effects of other shapes were chosen in the pane.
 export function pickEffect(editor: PresentationRibbonEditor, state: SlideAnimations, preset: EffectPreset, add: boolean): void {
 	const slide = state.slide
 
@@ -478,11 +619,20 @@ export function pickEffect(editor: PresentationRibbonEditor, state: SlideAnimati
 
 	const choice: EffectChoice = { preset, aspect: aspectOf(editor) }
 	const animated = new Set(state.active.map(row => row.shape))
-	const replaced = add ? [] : groupsOf(state.rows, state.active).map(row => replaceEffectOp(slide, state.rows, row, choice))
-	const fresh = state.shapes.filter(shape => add || !animated.has(shape.id)).map(shape => ({ id: shape.id }))
-	const op = flat([...replaced, fresh.length === 0 ? undefined : addEffectsOp(slide, state.rows, fresh, choice)])
+	const selected = new Set(state.shapes.map(shape => shape.id))
+	const elsewhere = state.active.some(row => row.shape !== undefined && !selected.has(row.shape))
+	const replaced = add
+		? []
+		: groupsOf(state.rows, state.active).map(first => ({
+				first,
+				op: replaceEffectOp(slide, state.rows, first, {
+					...choice,
+					...(preset.presetClass === "path" ? {} : textSettings(first))
+				})
+			}))
+	const fresh = state.shapes.filter(shape => add || (!elsewhere && !animated.has(shape.id))).map(shape => ({ id: shape.id }))
 
-	if (op !== undefined) void editor.command(op)
+	void replaceEffects(editor, state, replaced, fresh.length === 0 ? undefined : addEffectsOp(slide, state.rows, fresh, choice))
 }
 
 export function removeEffects(editor: PresentationRibbonEditor, state: SlideAnimations, rows: readonly EffectRow[]): void {
@@ -538,35 +688,32 @@ async function changeOptions(
 
 	if (slide === undefined) return
 
-	const ops: (DeckOp | undefined)[] = []
+	const replaced: Replacement[] = []
 
 	for (const row of groupsOf(state.rows, state.active)) {
 		const preset = row.preset
 
 		if (preset === undefined || row.shape === undefined) continue
 
-		const byParagraph = change.byParagraph ?? row.paragraph !== undefined
-		const members = effectGroup(state.rows, row)
-		const paragraphs = byParagraph ? (row.paragraph === undefined ? await paragraphsOf(editor, slide, row.shape) : members.length) : 0
-		const iterate =
-			change.allText === true
-				? undefined
-				: (change.iterate ?? (row.iterate === undefined ? undefined : { type: row.iterate, pct: 10_000 }))
+		const text = textSettings(row)
+		const byParagraph = change.byParagraph ?? text.byParagraph === true
+		// Those it has, unless it is one object so far.
+		const paragraphs = byParagraph && row.paragraph === undefined ? await paragraphsOf(editor, slide, row.shape) : undefined
+		const iterate = change.allText === true ? undefined : (change.iterate ?? text.iterate)
+		const color = change.color ?? row.color
 		const choice: EffectChoice = {
 			preset,
 			aspect: aspectOf(editor),
 			subtype: change.subtype !== undefined && preset.subtypes.includes(change.subtype) ? change.subtype : (row.presetSubtype ?? 0),
-			byParagraph: paragraphs > 0,
-			...(change.color === undefined ? {} : { color: change.color }),
+			byParagraph,
+			...(color === undefined ? {} : { color }),
 			...(iterate === undefined ? {} : { iterate })
 		}
 
-		ops.push(replaceEffectOp(slide, state.rows, row, choice, paragraphs))
+		replaced.push({ first: row, op: replaceEffectOp(slide, state.rows, row, choice, paragraphs) })
 	}
 
-	const op = flat(ops)
-
-	if (op !== undefined) await editor.command(op)
+	await replaceEffects(editor, state, replaced)
 }
 
 // Plays the slide's animations in the canvas from the click `from` (0: all of them).
@@ -631,7 +778,7 @@ function EffectGallery({
 					<DropdownMenuGroup>
 						<DropdownMenuItem
 							onClick={() => {
-								focus.ran()
+								focus.kept()
 								removeEffects(editor, state, state.active)
 							}}
 						>
@@ -656,7 +803,7 @@ function EffectGallery({
 										className={cn("min-w-0 gap-1.5 text-xs", chosen && "bg-accent")}
 										onMouseDown={keepFocus}
 										onClick={() => {
-											focus.ran()
+											focus.kept()
 											pickEffect(editor, state, preset, add)
 										}}
 									>
@@ -683,7 +830,7 @@ function EffectOptions({ editor, state }: { editor: PresentationRibbonEditor; st
 	const textual = row?.shape !== undefined && state.shapes.length <= 1 && row.presetClass !== "path"
 	const disabled = !editor.info.editable || preset === undefined
 	const run = (change: Parameters<typeof changeOptions>[2]): void => {
-		focus.ran()
+		focus.kept()
 		void changeOptions(editor, state, change)
 	}
 
@@ -725,7 +872,7 @@ function EffectOptions({ editor, state }: { editor: PresentationRibbonEditor; st
 						{preset.colored === true ? (
 							<DropdownMenuGroup>
 								<DropdownMenuLabel>{t("previewPptxAnimColor")}</DropdownMenuLabel>
-								{/* Plain items: the effect's colour is not known here, so no choice can show as checked. */}
+								{/* Plain items: an effect's colour may be none of these. */}
 								{ACCENTS.map((slot, index) => (
 									<DropdownMenuItem
 										key={slot}
@@ -812,7 +959,7 @@ function TriggerMenu({ editor, state }: { editor: PresentationRibbonEditor; stat
 								: bookmarkTriggerValue(row.trigger, row.bookmark)
 					}
 					onValueChange={value => {
-						focus.ran()
+						focus.kept()
 						timeEffects(editor, state, {
 							trigger:
 								value === "sequence"
@@ -980,6 +1127,8 @@ function TimingControls({ editor, state }: { editor: PresentationRibbonEditor; s
 				onOpenChange={focus.opened}
 				onOpenChangeComplete={focus.settled}
 				onValueChange={value => {
+					focus.kept()
+
 					if (value === "click" || value === "with" || value === "after") timeEffects(editor, state, { start: value })
 				}}
 			>
@@ -1033,7 +1182,7 @@ function TimingControls({ editor, state }: { editor: PresentationRibbonEditor; s
 					<DropdownMenuRadioGroup
 						value={repeatValue(row?.repeat)}
 						onValueChange={value => {
-							focus.ran()
+							focus.kept()
 
 							const item = REPEATS.find(candidate => candidate.value === value)
 
@@ -1053,7 +1202,7 @@ function TimingControls({ editor, state }: { editor: PresentationRibbonEditor; s
 					<DropdownMenuCheckboxItem
 						checked={row?.rewind === true}
 						onCheckedChange={checked => {
-							focus.ran()
+							focus.kept()
 							timeEffects(editor, state, { rewind: checked })
 						}}
 					>

@@ -139,6 +139,22 @@ export const previewPptxAnimations = {
 	previewPptxAnimDirFromBottomLeft: "From Bottom-Left",
 	/** Presentation editor, Animations tab — Effect Options direction */
 	previewPptxAnimDirFromTopLeft: "From Top-Left",
+	/** Presentation editor, Animations tab — Effect Options direction of an exit effect: the side of the slide the object leaves through */
+	previewPptxAnimDirToTop: "To Top",
+	/** Presentation editor, Animations tab — Effect Options direction of an exit effect: the side of the slide the object leaves through */
+	previewPptxAnimDirToRight: "To Right",
+	/** Presentation editor, Animations tab — Effect Options direction of an exit effect: the side of the slide the object leaves through */
+	previewPptxAnimDirToBottom: "To Bottom",
+	/** Presentation editor, Animations tab — Effect Options direction of an exit effect: the side of the slide the object leaves through */
+	previewPptxAnimDirToLeft: "To Left",
+	/** Presentation editor, Animations tab — Effect Options direction of an exit effect: the side of the slide the object leaves through */
+	previewPptxAnimDirToTopRight: "To Top-Right",
+	/** Presentation editor, Animations tab — Effect Options direction of an exit effect: the side of the slide the object leaves through */
+	previewPptxAnimDirToBottomRight: "To Bottom-Right",
+	/** Presentation editor, Animations tab — Effect Options direction of an exit effect: the side of the slide the object leaves through */
+	previewPptxAnimDirToBottomLeft: "To Bottom-Left",
+	/** Presentation editor, Animations tab — Effect Options direction of an exit effect: the side of the slide the object leaves through */
+	previewPptxAnimDirToTopLeft: "To Top-Left",
 	/** Presentation editor, Animations tab — Effect Options direction */
 	previewPptxAnimDirHorizontal: "Horizontal",
 	/** Presentation editor, Animations tab — Effect Options direction */
