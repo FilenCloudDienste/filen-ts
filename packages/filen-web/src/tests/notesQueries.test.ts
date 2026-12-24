@@ -44,10 +44,13 @@ import {
 	fetchNotes,
 	NOTES_QUERY_KEY,
 	notesQueryGet,
+	notesQueryMerge,
+	notesQueryNoteAnnounced,
 	notesQueryRefetch,
 	notesQueryRemove,
 	notesQueryUpdate,
 	notesQueryUpsert,
+	runOwnNoteCreate,
 	useLiveNote,
 	useNotes
 } from "@/features/notes/queries/notes"
@@ -369,6 +372,139 @@ describe("notesQueryUpsert", () => {
 		notesQueryUpsert(updatedFirst)
 
 		expect(notesQueryGet()).toEqual([updatedFirst, second])
+	})
+})
+
+describe("notesQueryMerge", () => {
+	it("applies the merge to the live row in place and returns it", () => {
+		const live = mockNote({ uuid: testUuid("a"), title: "live" })
+		const other = mockNote({ uuid: testUuid("b") })
+		testQueryClient.setQueryData(NOTES_QUERY_KEY, [live, other])
+
+		const merged = notesQueryMerge(mockNote({ uuid: testUuid("a"), title: "stale", pinned: true }), row => ({ ...row, pinned: true }))
+
+		expect(merged).toEqual({ ...live, pinned: true })
+		expect(notesQueryGet()).toEqual([merged, other])
+	})
+
+	it("appends the returned note when the row is missing", () => {
+		const returned = mockNote()
+		const merge = vi.fn()
+
+		expect(notesQueryMerge(returned, merge)).toBe(returned)
+		expect(merge).not.toHaveBeenCalled()
+		expect(notesQueryGet()).toEqual([returned])
+	})
+})
+
+describe("notesQueryNoteAnnounced", () => {
+	const own = mockNote({ uuid: testUuid("own") })
+	const foreign = mockNote({ uuid: testUuid("foreign") })
+
+	it("reads the list again when no create of this tab runs", () => {
+		listNotes.mockResolvedValue([])
+		testQueryClient.setQueryData(NOTES_QUERY_KEY, [])
+		mountList()
+
+		notesQueryNoteAnnounced(foreign.uuid)
+
+		expect(listNotes).toHaveBeenCalledTimes(1)
+	})
+
+	it("reads nothing for creates listed by the time the last one settles", async () => {
+		testQueryClient.setQueryData(NOTES_QUERY_KEY, [])
+		mountList()
+		const gates = Array.from({ length: 20 }, () => Promise.withResolvers<undefined>())
+		const running = gates.map((gate, i) =>
+			runOwnNoteCreate(async () => {
+				const note = mockNote({ uuid: testUuid(`own${String(i)}`) })
+				notesQueryNoteAnnounced(note.uuid)
+				await gate.promise
+				notesQueryUpsert(note)
+			})
+		)
+
+		for (const gate of gates) {
+			gate.resolve(undefined)
+		}
+
+		await Promise.all(running)
+		await settle()
+
+		expect(notesQueryGet()).toHaveLength(20)
+		expect(listNotes).not.toHaveBeenCalled()
+	})
+
+	it("reads once, after the last create, for a note announced meanwhile that is still not listed", async () => {
+		listNotes.mockResolvedValue([own, foreign])
+		testQueryClient.setQueryData(NOTES_QUERY_KEY, [])
+		mountList()
+		const gate = Promise.withResolvers<undefined>()
+		const running = runOwnNoteCreate(async () => {
+			notesQueryNoteAnnounced(own.uuid)
+			notesQueryNoteAnnounced(foreign.uuid)
+			await gate.promise
+			notesQueryUpsert(own)
+		})
+
+		await runOwnNoteCreate(() => Promise.resolve())
+		expect(listNotes).not.toHaveBeenCalled()
+
+		gate.resolve(undefined)
+		await running
+		await settle()
+
+		expect(listNotes).toHaveBeenCalledTimes(1)
+		expect(notesQueryGet()).toEqual([own, foreign])
+	})
+
+	it("reads for a note a failed create left on the server, and rejects as the create did", async () => {
+		listNotes.mockResolvedValue([own])
+		testQueryClient.setQueryData(NOTES_QUERY_KEY, [])
+		mountList()
+
+		await expect(
+			runOwnNoteCreate(() => {
+				notesQueryNoteAnnounced(own.uuid)
+
+				return Promise.reject(new Error("retype failed"))
+			})
+		).rejects.toThrow("retype failed")
+
+		expect(listNotes).toHaveBeenCalledTimes(1)
+
+		// The counter came down with it.
+		notesQueryNoteAnnounced(foreign.uuid)
+
+		expect(listNotes).toHaveBeenCalledTimes(2)
+	})
+
+	it("forgets an announced note removed again before the create settles", async () => {
+		testQueryClient.setQueryData(NOTES_QUERY_KEY, [])
+		mountList()
+
+		await runOwnNoteCreate(() => {
+			notesQueryNoteAnnounced(own.uuid)
+			notesQueryRemove(own.uuid)
+
+			return Promise.resolve()
+		})
+
+		expect(listNotes).not.toHaveBeenCalled()
+	})
+
+	it("reads at once for a listed note announced again: its row is the leftover of an earlier share", async () => {
+		listNotes.mockResolvedValue([foreign])
+		testQueryClient.setQueryData(NOTES_QUERY_KEY, [foreign])
+		mountList()
+
+		await runOwnNoteCreate(() => {
+			notesQueryNoteAnnounced(foreign.uuid)
+
+			return Promise.resolve()
+		})
+
+		expect(listNotes).toHaveBeenCalledTimes(1)
 	})
 })
 

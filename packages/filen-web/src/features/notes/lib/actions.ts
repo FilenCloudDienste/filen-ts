@@ -2,14 +2,13 @@ import type { Note, NoteType } from "@filen/sdk-rs"
 import { sdkApi } from "@/lib/sdk/client"
 import { i18n } from "@/lib/i18n"
 import { queryClient } from "@/queries/client"
-import { removeQueriesAndPersisted } from "@/queries/persist"
 import { accountQueryGet } from "@/queries/account"
-import { notesQueryUpsert, notesQueryRemove } from "@/features/notes/queries/notes"
-import { noteContentQueryKey } from "@/features/notes/queries/noteContent"
+import { notesQueryFind, notesQueryMerge, notesQueryRemove, notesQueryUpsert, runOwnNoteCreate } from "@/features/notes/queries/notes"
+import { currentNoteContent, noteContentQueryKey } from "@/features/notes/queries/noteContent"
 import { resolveLocalFirstContent, noteUndecryptableError } from "@/features/notes/lib/localContent"
 import { recordNotePush } from "@/features/notes/lib/pushEchoes"
 import { isNoteOwner } from "@/features/notes/lib/sort"
-import { asErrorDTO, plainErrorDTO } from "@/lib/sdk/errors"
+import { plainErrorDTO } from "@/lib/sdk/errors"
 import { attemptOp, runOp, type ActionOutcome, type VoidActionOutcome } from "@/lib/actions/outcome"
 import { getDefaultNoteType } from "@/features/notes/lib/preferences"
 import { log } from "@/lib/log"
@@ -26,15 +25,40 @@ function ownerGateError(): ActionOutcome<Note> {
 	return { status: "error", dto: plainErrorDTO(i18n.t("notes:noteOwnerOnlyError")) }
 }
 
+// The row takes only the fields the action changed (notesQueryMerge), and the outcome carries that row.
+function mergeOutcome(outcome: ActionOutcome<Note>, merge: (current: Note, returned: Note) => Note): ActionOutcome<Note> {
+	if (outcome.status !== "success") {
+		return outcome
+	}
+
+	const returned = outcome.item
+
+	return { status: "success", item: notesQueryMerge(returned, current => merge(current, returned)) }
+}
+
+// Archive, trash and restore each set both flags.
+function withDisposition(current: Note, returned: Note): Note {
+	return { ...current, archive: returned.archive, trash: returned.trash }
+}
+
 // ── Create ───────────────────────────────────────────────────────────────
 
-// The SDK creates a "text" note with its own default title — no type-picker dialog on create, matching
-// both mobile and old-web. A different default type (Appearance → Notes) retypes it right away; when that retype
-// fails the text note stands (it exists either way) and the user can change its type from the note.
-export async function createNote(): Promise<ActionOutcome<Note>> {
+// The SDK creates a "text" note — no type-picker dialog on create, matching both mobile and old-web. A
+// different default type (Appearance → Notes) retypes it right away; when that retype fails the text note
+// stands (it exists either way) and the user can change its type from the note.
+export function createNote(): Promise<ActionOutcome<Note>> {
+	return runOwnNoteCreate(createDefaultNote)
+}
+
+// "Wed Dec 23 2026 08:00:00". The SDK's own default title has this form too, but in UTC.
+function defaultNoteTitle(): string {
+	return new Date().toString().split(" ").slice(0, 5).join(" ")
+}
+
+async function createDefaultNote(): Promise<ActionOutcome<Note>> {
 	// Read before the round trip: the type the user had chosen when they asked for the note.
 	const noteType = getDefaultNoteType()
-	const outcome = await attemptOp(sdkApi.createNote())
+	const outcome = await attemptOp(sdkApi.createNote(defaultNoteTitle()))
 
 	if (outcome.status !== "success") {
 		return outcome
@@ -89,55 +113,34 @@ export async function resolveNoteContent(note: Note): Promise<string> {
 
 // ── Duplicate ────────────────────────────────────────────────────────────
 
-// Mobile semantics: the duplicate's content is copied into the cache for BOTH the
-// original and the new row, so an already-open original's editor and a freshly-opened duplicate both
-// see content immediately instead of each issuing its own getNoteContent round trip. The original's
-// content is read from cache first (already loaded, the common case — the user just duplicated a note
-// they have open) and only fetched when that cache is cold. That seeding is best-effort: the duplicate
-// exists once the SDK call resolves, so a failed read leaves the caches cold instead of failing it.
-export async function duplicateNote(note: Note): Promise<ActionOutcome<Note>> {
-	const outcome = await attemptOp(sdkApi.duplicateNote(note))
+export function duplicateNote(note: Note): Promise<ActionOutcome<Note>> {
+	return runOwnNoteCreate(async () => {
+		const outcome = await attemptOp(sdkApi.duplicateNote(note))
 
-	if (outcome.status !== "success") {
-		return outcome
-	}
-
-	const { original, duplicated } = outcome.item
-
-	notesQueryUpsert(original)
-	notesQueryUpsert(duplicated)
-
-	await seedDuplicateContent(original, duplicated)
-
-	return { status: "success", item: duplicated }
-}
-
-async function seedDuplicateContent(original: Note, duplicated: Note): Promise<void> {
-	const cachedContent = queryClient.getQueryData<string | undefined>(noteContentQueryKey(original.uuid))
-	let content = cachedContent
-
-	if (content === undefined) {
-		try {
-			content = await runOp(sdkApi.getNoteContent(original))
-		} catch (e) {
-			log.warn("notes", "duplicate content not seeded", asErrorDTO(e).message)
-
-			return
+		if (outcome.status !== "success") {
+			return outcome
 		}
-	}
 
-	// Undecryptable content resolves undefined: nothing to seed.
-	if (content === undefined) {
-		return
-	}
+		const { original, duplicated } = outcome.item
 
-	// A warm cache already holds exactly this value, and rewriting it would still move dataUpdatedAt,
-	// which remounts the original's open editor (caret, scroll and undo lost).
-	if (cachedContent === undefined) {
-		queryClient.setQueryData(noteContentQueryKey(original.uuid), content)
-	}
+		// The original is not changed: its returned snapshot must not replace a listed row.
+		if (notesQueryFind(original.uuid) === undefined) {
+			notesQueryUpsert(original)
+		}
 
-	queryClient.setQueryData(noteContentQueryKey(duplicated.uuid), content)
+		notesQueryUpsert(duplicated)
+
+		// The copy, once opened, shows this text while its own read runs. A body this tab does not hold is not
+		// fetched for it (that read would save none), and the original's entry is never written: moving its
+		// dataUpdatedAt remounts an open editor (caret, scroll and undo lost).
+		const content = queryClient.getQueryData<string>(noteContentQueryKey(original.uuid))
+
+		if (content !== undefined) {
+			queryClient.setQueryData(noteContentQueryKey(duplicated.uuid), content)
+		}
+
+		return { status: "success", item: duplicated }
+	})
 }
 
 // ── Pin / favorite ───────────────────────────────────────────────────────
@@ -153,11 +156,7 @@ export async function setNotePinned(note: Note, pinned: boolean): Promise<Action
 
 	const outcome = await attemptOp(sdkApi.setNotePinned(note, pinned))
 
-	if (outcome.status === "success") {
-		notesQueryUpsert(outcome.item)
-	}
-
-	return outcome
+	return mergeOutcome(outcome, current => ({ ...current, pinned }))
 }
 
 export async function togglePinned(note: Note): Promise<ActionOutcome<Note>> {
@@ -171,11 +170,7 @@ export async function setNoteFavorited(note: Note, favorited: boolean): Promise<
 
 	const outcome = await attemptOp(sdkApi.setNoteFavorited(note, favorited))
 
-	if (outcome.status === "success") {
-		notesQueryUpsert(outcome.item)
-	}
-
-	return outcome
+	return mergeOutcome(outcome, current => ({ ...current, favorite: favorited }))
 }
 
 export async function toggleFavorited(note: Note): Promise<ActionOutcome<Note>> {
@@ -198,11 +193,7 @@ export async function archiveNote(note: Note): Promise<ActionOutcome<Note>> {
 
 	const outcome = await attemptOp(sdkApi.archiveNote(note))
 
-	if (outcome.status === "success") {
-		notesQueryUpsert(outcome.item)
-	}
-
-	return outcome
+	return mergeOutcome(outcome, withDisposition)
 }
 
 export async function restoreNote(note: Note): Promise<ActionOutcome<Note>> {
@@ -212,11 +203,7 @@ export async function restoreNote(note: Note): Promise<ActionOutcome<Note>> {
 
 	const outcome = await attemptOp(sdkApi.restoreNote(note))
 
-	if (outcome.status === "success") {
-		notesQueryUpsert(outcome.item)
-	}
-
-	return outcome
+	return mergeOutcome(outcome, withDisposition)
 }
 
 // Out of the archive only. restoreNote also brings a note back from the trash, so a caller that may only
@@ -238,13 +225,9 @@ export async function trashNote(note: Note): Promise<ActionOutcome<Note>> {
 	const outcome = await attemptOp(sdkApi.trashNote(note))
 
 	// Trashed notes stay IN the flat list (sort.ts's noteBucket sorts them to the bottom tier) — there is
-	// no separate notes-trash view (the sidebar only has the notes/tags views) — so this is a plain
-	// upsert, never a removal.
-	if (outcome.status === "success") {
-		notesQueryUpsert(outcome.item)
-	}
-
-	return outcome
+	// no separate notes-trash view (the sidebar only has the notes/tags views) — so the row is patched,
+	// never removed.
+	return mergeOutcome(outcome, withDisposition)
 }
 
 export interface DeleteNoteOptions {
@@ -272,7 +255,6 @@ export async function deleteNote(note: Note, opts?: DeleteNoteOptions): Promise<
 
 	opts?.beforeCacheRemoval?.()
 	notesQueryRemove(note.uuid)
-	removeQueriesAndPersisted(queryClient, noteContentQueryKey(note.uuid))
 
 	return { status: "success" }
 }
@@ -294,7 +276,6 @@ export async function leaveNote(note: Note, opts?: DeleteNoteOptions): Promise<V
 
 	opts?.beforeCacheRemoval?.()
 	notesQueryRemove(note.uuid)
-	removeQueriesAndPersisted(queryClient, noteContentQueryKey(note.uuid))
 
 	return { status: "success" }
 }
@@ -312,22 +293,18 @@ export async function setNoteTitle(note: Note, title: string): Promise<ActionOut
 
 	const outcome = await attemptOp(sdkApi.setNoteTitle(note, trimmed))
 
-	if (outcome.status === "success") {
-		notesQueryUpsert(outcome.item)
-	}
-
-	return outcome
+	return mergeOutcome(outcome, current => ({ ...current, title: trimmed }))
 }
 
-// Passes the current content as `knownContent` when it's already cached (mirrors mobile's setType)
-// — the SDK reinterprets it under the new type instead of a redundant fetch. A cold
-// cache (content never loaded in this session) passes undefined; the SDK fetches it itself.
+// The retype writes the content back as the newest version, so the cached body is passed as `knownContent` only while
+// a read confirms it current: restored from disk, or edited elsewhere since, it would revert that edit. Otherwise the
+// SDK reads the content itself, under its lock. That read is never made here: it would remount an open editor.
 export async function setNoteType(note: Note, noteType: NoteType): Promise<ActionOutcome<Note>> {
 	if (note.noteType === noteType) {
 		return { status: "success", item: note }
 	}
 
-	const knownContent = queryClient.getQueryData<string | undefined>(noteContentQueryKey(note.uuid))
+	const knownContent = currentNoteContent(note.uuid)
 
 	// The retype writes the content again; its echo is this browser's own write. Content the SDK reads
 	// itself is not known here.
@@ -340,7 +317,20 @@ export async function setNoteType(note: Note, noteType: NoteType): Promise<Actio
 		return outcome
 	}
 
-	notesQueryUpsert(outcome.item)
+	return mergeOutcome(outcome, (current, returned) => {
+		// Only forward in time, type included: the server orders a note's retypes and content edits, and refuses an edit
+		// under another type, so a row edited later already has the newer type.
+		if (returned.editedTimestamp < current.editedTimestamp) {
+			return current
+		}
 
-	return outcome
+		return {
+			...current,
+			noteType: returned.noteType,
+			editedTimestamp: returned.editedTimestamp,
+			lastEditorId: returned.lastEditorId,
+			// The SDK's preview is newer than the row's only when it read the content itself.
+			...(knownContent === undefined && returned.preview !== undefined ? { preview: returned.preview } : {})
+		}
+	})
 }

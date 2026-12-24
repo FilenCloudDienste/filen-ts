@@ -43,11 +43,12 @@ const { enqueueMock, executeNowMock } = vi.hoisted(() => ({
 vi.mock("@/features/notes/lib/sync", () => ({ sync: { enqueue: enqueueMock, executeNow: executeNowMock } }))
 
 import { queryClient as testQueryClient } from "@/queries/client"
-import { NOTES_QUERY_KEY, notesQueryGet } from "@/features/notes/queries/notes"
+import { NOTES_QUERY_KEY, notesQueryGet, notesQueryNoteAnnounced } from "@/features/notes/queries/notes"
 import { noteContentQueryKey } from "@/features/notes/queries/noteContent"
 import { importNoteFromFile } from "@/features/notes/lib/import"
 import { MAX_NOTE_SIZE } from "@/features/notes/hooks/useNoteEditor.logic"
 import { runPreviewDisposers } from "@/lib/workers/previewDisposers"
+import { testUuid } from "@/tests/support/uuid"
 
 beforeEach(() => {
 	vi.clearAllMocks()
@@ -146,6 +147,21 @@ describe("importNoteFromFile", () => {
 		await importNoteFromFile(mockFile("plain.txt", "hello"))
 
 		expect(notesQueryGet()).toEqual([created])
+	})
+
+	it("does not re-read the list for its own announcement, which arrives before the note is listed", async () => {
+		const created = mockNote({ uuid: testUuid("new") })
+		createNoteOp.mockImplementationOnce(() => {
+			notesQueryNoteAnnounced(created.uuid)
+
+			return Promise.resolve(created)
+		})
+		testQueryClient.setQueryData(NOTES_QUERY_KEY, [])
+
+		await importNoteFromFile(mockFile("plain.txt", "hello"))
+
+		expect(notesQueryGet()).toEqual([created])
+		expect(testQueryClient.getQueryState(NOTES_QUERY_KEY)?.isInvalidated).toBe(false)
 	})
 
 	it("returns an error outcome (no cache mutation) when the file read itself rejects", async () => {

@@ -9,7 +9,6 @@ const {
 	setNotePinnedOp,
 	setNoteFavoritedOp,
 	duplicateNoteOp,
-	getNoteContent,
 	setNoteTypeOp,
 	archiveNoteOp,
 	restoreNoteOp,
@@ -22,7 +21,6 @@ const {
 	setNotePinnedOp: vi.fn(),
 	setNoteFavoritedOp: vi.fn(),
 	duplicateNoteOp: vi.fn(),
-	getNoteContent: vi.fn(),
 	setNoteTypeOp: vi.fn(),
 	archiveNoteOp: vi.fn(),
 	restoreNoteOp: vi.fn(),
@@ -38,7 +36,6 @@ vi.mock("@/lib/sdk/client", () => ({
 		setNotePinned: setNotePinnedOp,
 		setNoteFavorited: setNoteFavoritedOp,
 		duplicateNote: duplicateNoteOp,
-		getNoteContent,
 		setNoteType: setNoteTypeOp,
 		archiveNote: archiveNoteOp,
 		restoreNote: restoreNoteOp,
@@ -54,7 +51,7 @@ vi.mock("@/queries/client", () => ({ queryClient: new QueryClient() }))
 
 import { queryClient as testQueryClient } from "@/queries/client"
 import { ACCOUNT_QUERY_KEY } from "@/queries/account"
-import { notesQueryGet } from "@/features/notes/queries/notes"
+import { NOTES_QUERY_KEY, notesQueryGet } from "@/features/notes/queries/notes"
 import {
 	setPinnedNotes,
 	setFavoritedNotes,
@@ -116,7 +113,6 @@ describe("duplicateNotes / setTypeNotes", () => {
 	it("duplicateNotes reuses duplicateNote per selected note and upserts the duplicate into the cache", async () => {
 		const original = mockNote({ uuid: testUuid("orig") })
 		const duplicated = mockNote({ uuid: testUuid("dup") })
-		getNoteContent.mockResolvedValueOnce("content")
 		duplicateNoteOp.mockResolvedValueOnce({ original, duplicated })
 
 		const outcome = await duplicateNotes([original])
@@ -198,6 +194,16 @@ describe("revertNoteDispositions — a trash or archive's Undo", () => {
 		expect(restoreNoteOp).toHaveBeenCalledTimes(2)
 		expect(archiveNoteOp).toHaveBeenCalledExactlyOnceWith({ ...archived, trash: false, archive: false })
 		expect(notesQueryGet()).toEqual(expect.arrayContaining([plain, archived]))
+	})
+
+	it("keeps what changed on the row since the action it reverts", async () => {
+		const before = mockNote({ title: "before" })
+		testQueryClient.setQueryData(NOTES_QUERY_KEY, [{ ...before, trash: true, title: "renamed since" }])
+		restoreNoteOp.mockImplementationOnce((note: Note) => Promise.resolve({ ...note, trash: false, archive: false }))
+
+		await revertNoteDispositions([before])
+
+		expect(notesQueryGet()).toEqual([{ ...before, title: "renamed since" }])
 	})
 
 	it("fails a note whose restore failed, without re-archiving it", async () => {

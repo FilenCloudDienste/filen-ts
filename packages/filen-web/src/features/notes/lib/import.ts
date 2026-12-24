@@ -3,7 +3,7 @@ import { sdkApi } from "@/lib/sdk/client"
 import { i18n } from "@/lib/i18n"
 import { plainErrorDTO } from "@/lib/sdk/errors"
 import { queryClient } from "@/queries/client"
-import { notesQueryUpsert } from "@/features/notes/queries/notes"
+import { notesQueryUpsert, runOwnNoteCreate } from "@/features/notes/queries/notes"
 import { noteContentQueryKey } from "@/features/notes/queries/noteContent"
 import { sync } from "@/features/notes/lib/sync"
 import { retypeNewNote } from "@/features/notes/lib/actions"
@@ -61,6 +61,27 @@ export async function importNoteFromFile(file: File): Promise<ActionOutcome<Note
 // durably queues and eventually pushes exactly like a typed edit would. `content` is already in the type's stored
 // form and within the size cap.
 export async function createNoteWithContent(title: string, noteType: NoteType, content: string): Promise<ActionOutcome<Note>> {
+	const created = await runOwnNoteCreate(() => createTypedNote(title, noteType))
+
+	if (created.status === "error") {
+		return created
+	}
+
+	const note = created.item
+
+	// Durable enqueue + an immediate flush attempt (best-effort — the outbox itself guarantees eventual
+	// delivery even if this particular flush loses to a dropped connection). The content cache is seeded
+	// synchronously right after so the editor opened next shows the text at once, without waiting on the
+	// outbox round trip.
+	await sync.enqueue(note, content)
+	sync.executeNow()
+	queryClient.setQueryData(noteContentQueryKey(note.uuid), content)
+
+	return created
+}
+
+// The empty note, in its type and listed.
+async function createTypedNote(title: string, noteType: NoteType): Promise<ActionOutcome<Note>> {
 	const created = await attemptOp(sdkApi.createNote(title))
 
 	if (created.status === "error") {
@@ -84,14 +105,6 @@ export async function createNoteWithContent(title: string, noteType: NoteType, c
 	}
 
 	notesQueryUpsert(note)
-
-	// Durable enqueue + an immediate flush attempt (best-effort — the outbox itself guarantees eventual
-	// delivery even if this particular flush loses to a dropped connection). The content cache is seeded
-	// synchronously right after so the editor opened next shows the text at once, without waiting on the
-	// outbox round trip.
-	await sync.enqueue(note, content)
-	sync.executeNow()
-	queryClient.setQueryData(noteContentQueryKey(note.uuid), content)
 
 	return { status: "success", item: note }
 }

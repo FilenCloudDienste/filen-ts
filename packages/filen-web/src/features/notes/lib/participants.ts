@@ -1,6 +1,7 @@
 import type { Contact, Note, NoteParticipant } from "@filen/sdk-rs"
 import { sdkApi } from "@/lib/sdk/client"
-import { notesQueryUpsert, notesQueryUpdate, notesQueryFind } from "@/features/notes/queries/notes"
+import { replaceOrAppend } from "@/queries/patch"
+import { notesQueryMerge, notesQueryUpdate, notesQueryFind } from "@/features/notes/queries/notes"
 import { attemptOp, type ActionOutcome } from "@/lib/actions/outcome"
 import { contactsNotIn } from "@/features/contacts/components/contactsList.logic"
 
@@ -30,7 +31,7 @@ export async function addNoteParticipants(note: Note, contacts: readonly Contact
 		if (outcome.status === "error") {
 			// Keep the participants already added; a retry then skips them.
 			if (updated !== note) {
-				notesQueryUpsert(updated)
+				mergeAddedParticipants(note, updated)
 			}
 
 			return outcome
@@ -39,9 +40,20 @@ export async function addNoteParticipants(note: Note, contacts: readonly Contact
 		updated = outcome.item
 	}
 
-	notesQueryUpsert(updated)
+	return { status: "success", item: mergeAddedParticipants(note, updated) }
+}
 
-	return { status: "success", item: updated }
+// Only the participants `updated` has over the caller's `note`: the live row may have gained or lost others since.
+function mergeAddedParticipants(note: Note, updated: Note): Note {
+	const added = updated.participants.filter(p => !note.participants.some(before => before.userId === p.userId))
+
+	return notesQueryMerge(updated, current => ({
+		...current,
+		participants: added.reduce<NoteParticipant[]>(
+			(participants, participant) => replaceOrAppend(participants, participant, p => p.userId === participant.userId),
+			current.participants
+		)
+	}))
 }
 
 // Mobile's removeParticipant (owner removing someone else — self-removal stays the separate leaveNote
@@ -53,11 +65,17 @@ export async function removeNoteParticipant(note: Note, participant: NotePartici
 
 	const outcome = await attemptOp(sdkApi.removeNoteParticipant(note, participant.userId))
 
-	if (outcome.status === "success") {
-		notesQueryUpsert(outcome.item)
+	if (outcome.status === "error") {
+		return outcome
 	}
 
-	return outcome
+	return {
+		status: "success",
+		item: notesQueryMerge(outcome.item, current => ({
+			...current,
+			participants: current.participants.filter(p => p.userId !== participant.userId)
+		}))
+	}
 }
 
 // Mobile's setParticipantPermission. The SDK returns only the updated NoteParticipant (not the whole

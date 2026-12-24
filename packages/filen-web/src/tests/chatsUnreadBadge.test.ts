@@ -654,7 +654,7 @@ describe("signing out", () => {
 		await settle()
 
 		expect(chatsQueryGet()).toEqual([])
-		expect(chatMessagesQueryGet(testUuid("a"))).toEqual([])
+		expect(chatMessagesQueryGet(testUuid("a"))).toBeUndefined()
 		expectRailUntouched()
 
 		unmount()

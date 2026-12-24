@@ -132,6 +132,41 @@ describe("removeNoteParticipant", () => {
 	})
 })
 
+describe("add / remove — a row that changed while the request ran", () => {
+	const present = mockNoteParticipant({ userId: 5n })
+	const added = mockNoteParticipant({ userId: 10n })
+	const elsewhere = mockNoteParticipant({ userId: 7n })
+
+	it("adds only the new participant, on success and on a partial failure", async () => {
+		const note = mockNote({ participants: [present] })
+		const live = { ...note, pinned: true, participants: [present, elsewhere] }
+		const expected = [{ ...live, participants: [present, elsewhere, added] }]
+		const contact = mockPlainContact({ userId: 10n })
+		addNoteParticipantOp.mockResolvedValueOnce({ ...note, participants: [present, added] })
+		testQueryClient.setQueryData(NOTES_QUERY_KEY, [live])
+
+		await expect(addNoteParticipants(note, [contact])).resolves.toEqual({ status: "success", item: expected[0] })
+		expect(notesQueryGet()).toEqual(expected)
+
+		addNoteParticipantOp.mockResolvedValueOnce({ ...note, participants: [present, added] })
+		addNoteParticipantOp.mockRejectedValueOnce(new Error("fail"))
+		testQueryClient.setQueryData(NOTES_QUERY_KEY, [live])
+
+		expect((await addNoteParticipants(note, [contact, mockPlainContact({ userId: 20n })])).status).toBe("error")
+		expect(notesQueryGet()).toEqual(expected)
+	})
+
+	it("removes only the one participant", async () => {
+		const note = mockNote({ participants: [present, added] })
+		testQueryClient.setQueryData(NOTES_QUERY_KEY, [{ ...note, pinned: true, participants: [present, added, elsewhere] }])
+		removeNoteParticipantOp.mockResolvedValueOnce({ ...note, participants: [present] })
+
+		await removeNoteParticipant(note, added)
+
+		expect(notesQueryGet()).toEqual([{ ...note, pinned: true, participants: [present, elsewhere] }])
+	})
+})
+
 describe("setNoteParticipantPermission — patches the LIVE cache row, not a stale snapshot", () => {
 	it("no-ops when the requested permission already matches", async () => {
 		const participant = mockNoteParticipant({ userId: 2n, permissionsWrite: true })

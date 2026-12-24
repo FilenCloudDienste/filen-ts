@@ -93,6 +93,23 @@ function noteContentIsCurrent(uuid: string, cached: string | undefined): boolean
 	return read !== undefined && socketLiveSince(read.epoch) && cached === read.content
 }
 
+// Drops the copies of gone notes' text kept beside the content query: each one's last read, and its indexed text.
+export function forgetNoteText(uuids: string[]): void {
+	for (const uuid of uuids) {
+		contentReads.delete(uuid)
+	}
+
+	noteSearchIndex.remove(uuids)
+}
+
+// The cached body while a read confirms it current. Only that may be written back to the server: anything else could
+// revert an edit made elsewhere.
+export function currentNoteContent(uuid: string): string | undefined {
+	const cached = queryClient.getQueryData<string>(noteContentQueryKey(uuid))
+
+	return noteContentIsCurrent(uuid, cached) ? cached : undefined
+}
+
 // Whether `content`, a note's text as this tab holds it, is the cached body with no read confirming it
 // current since (the persister restored it, or the socket could have missed an edit). Unsynced local
 // text is never stale: it is newer than the cloud's.

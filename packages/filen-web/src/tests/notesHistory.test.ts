@@ -78,6 +78,19 @@ describe("restoreNoteFromHistory", () => {
 		expect(callOrder).toEqual(["dropEntry", "clearRejections", "flushToDisk"])
 	})
 
+	it("applies only what a restore changes to the row, its edited time going back included", async () => {
+		const note = mockNote({ title: "before", editedTimestamp: 9n })
+		const restored = { noteType: "md" as const, preview: "old preview", editedTimestamp: 3n, lastEditorId: 4n }
+		const live = { ...note, title: "renamed", pinned: true }
+		testQueryClient.setQueryData(NOTES_QUERY_KEY, [live])
+		restoreNoteFromHistoryOp.mockResolvedValueOnce({ ...note, ...restored })
+
+		const outcome = await restoreNoteFromHistory(note, mockNoteHistory({ content: "restored" }))
+
+		expect(notesQueryGet()).toEqual([{ ...live, ...restored }])
+		expect(outcome).toEqual({ status: "success", item: { ...live, ...restored } })
+	})
+
 	it("records the restored content as this browser's own write before sending it, so its echo is no remote edit", async () => {
 		const note = mockNote()
 		const recordedBeforeSend: boolean[] = []

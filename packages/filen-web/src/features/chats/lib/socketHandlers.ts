@@ -5,11 +5,14 @@ import { accountQueryGet } from "@/queries/account"
 import { log } from "@/lib/log"
 import { withoutKey } from "@/lib/utils"
 import { sdkApi } from "@/lib/sdk/client"
-import { chatsQueryUpdate, chatsQueryUpsert, chatsQueryGet, markChatsListUnsynced } from "@/features/chats/queries/chats"
+import { queryClient } from "@/queries/client"
+import { removeQueriesAndPersisted } from "@/queries/persist"
+import { chatsQueryUpdate, chatsQueryUpsert, chatsQueryGet, chatsQueryRemove, markChatsListUnsynced } from "@/features/chats/queries/chats"
 import {
 	chatMessagesQueryUpdate,
 	chatMessagesQueryAppend,
 	chatMessagesQueryGet,
+	chatMessagesQueryKey,
 	markChatMessagesUnsynced
 } from "@/features/chats/queries/chatMessages"
 import { refetchChatsAndMessages } from "@/features/chats/lib/refetchChatsAndMessages"
@@ -394,11 +397,11 @@ export async function handleConversationDeleted(uuid: string): Promise<void> {
 
 	// Cache removal — the open thread route resolves the chat from the list cache, so removing it here
 	// re-renders that route to the select-a-conversation placeholder (the web nav-away: no imperative
-	// navigation needed, unlike mobile's stack redirect). One notify batch, so the open thread never
-	// renders emptied before the route drops it.
+	// navigation needed, unlike mobile's stack redirect). The messages go from memory and disk, after the row
+	// and in the same notify batch, so the open thread never reads or renders them gone before the route drops it.
 	notifyManager.batch(() => {
-		chatMessagesQueryUpdate(uuid, () => [])
-		chatsQueryUpdate(prev => prev.filter(c => c.uuid !== uuid))
+		chatsQueryRemove(uuid)
+		removeQueriesAndPersisted(queryClient, chatMessagesQueryKey(uuid))
 	})
 
 	if (getFocusedChat() === uuid) {

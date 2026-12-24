@@ -1,10 +1,14 @@
-import { CancelledError, focusManager, hashKey, useQuery, type UseQueryResult } from "@tanstack/react-query"
+import { CancelledError, focusManager, useQuery, type UseQueryResult } from "@tanstack/react-query"
 import { sdkApi } from "@/lib/sdk/client"
 import { currentSocketEpoch, socketLiveSince } from "@/lib/sdk/socketSession"
 import { queryClient } from "@/queries/client"
 import { queryNow } from "@/queries/queryNow"
+import { dropUnlistedContent, onReadLanded } from "@/queries/listReads"
 import { patchQuery, replaceOrAppend } from "@/queries/patch"
 import type { Chat } from "@filen/sdk-rs"
+import type { chatMessagesQueryKey } from "@/features/chats/queries/chatMessages"
+import { getFocusedChat } from "@/features/chats/lib/focusedChat"
+import { useChatsInflightStore } from "@/features/chats/store/useChatsInflight"
 
 // One global list query, mirroring mobile's useChatsQuery / this app's own notes/queries/notes.ts
 // — exactly one conversation list per session, no per-filter key. listChats() has no pagination
@@ -25,10 +29,8 @@ let listFetchCancels = 0
 // lands (below), not when listChats returns: until query-core writes it, the cache still holds what came before.
 let cleanReadCancels: number | null = null
 
-const CHATS_QUERY_HASH = hashKey(CHATS_QUERY_KEY)
-
-// The clean read whose list is about to land: what cleanReadCancels takes once it does.
-let pendingCleanRead: number | null = null
+// The clean read whose list is about to land: when it began, and what cleanReadCancels takes once it does.
+let pendingCleanRead: { cancels: number; at: number } | null = null
 
 let landingWatched = false
 
@@ -40,21 +42,30 @@ function watchLanding(): void {
 
 	landingWatched = true
 
-	queryClient.getQueryCache().subscribe(event => {
-		// A fetch's own write; a patch (setQueryData) is a manual one.
-		if (
-			pendingCleanRead === null ||
-			event.type !== "updated" ||
-			event.action.type !== "success" ||
-			event.action.manual === true ||
-			event.query.queryHash !== CHATS_QUERY_HASH
-		) {
+	onReadLanded(CHATS_QUERY_KEY, () => {
+		const read = pendingCleanRead
+
+		if (read === null) {
 			return
 		}
 
-		cleanReadCancels = pendingCleanRead
+		cleanReadCancels = read.cancels
 		pendingCleanRead = null
+		dropGoneChatMessages(read.at)
 	})
+}
+
+// Kept: the open thread, and a chat with queued sends. The list rows' unread badges observe their chat's messages with
+// a disabled query, so observers alone do not count.
+function dropGoneChatMessages(readBeganAt: number): void {
+	dropUnlistedContent(
+		["chats", "messages"],
+		query => (query.queryKey as ReturnType<typeof chatMessagesQueryKey>)[2].chatUuid,
+		chatsQueryGet() ?? [],
+		readBeganAt,
+		(uuid, query) =>
+			query.isActive() || getFocusedChat() === uuid || useChatsInflightStore.getState().inflightMessages[uuid] !== undefined
+	)
 }
 
 export function markChatsListUnsynced(): void {
@@ -119,7 +130,7 @@ export async function fetchChats(): Promise<Chat[]> {
 	// reaches the cache and the read can't count as its latest.
 	if (listFetchCancels === cancels) {
 		listRead = epoch !== null && socketLiveSince(epoch) ? { epoch, at } : null
-		pendingCleanRead = cancels
+		pendingCleanRead = { cancels, at }
 	}
 
 	return chats

@@ -2,7 +2,8 @@ import type { Note, NoteTag } from "@filen/sdk-rs"
 import { sdkApi } from "@/lib/sdk/client"
 import { i18n } from "@/lib/i18n"
 import { plainErrorDTO } from "@/lib/sdk/errors"
-import { notesQueryUpdate, notesQueryUpsert } from "@/features/notes/queries/notes"
+import { notesQueryMerge, notesQueryUpdate } from "@/features/notes/queries/notes"
+import { replaceOrAppend } from "@/queries/patch"
 import { noteTagsQueryUpsert, noteTagsQueryRemove } from "@/features/notes/queries/noteTags"
 import { attemptOp, type ActionOutcome, type VoidActionOutcome } from "@/lib/actions/outcome"
 
@@ -112,10 +113,15 @@ export async function addTagToNote(note: Note, tag: NoteTag): Promise<ActionOutc
 		return outcome
 	}
 
-	notesQueryUpsert(outcome.item.note)
-	noteTagsQueryUpsert(outcome.item.tag)
+	const { note: returned, tag: added } = outcome.item
+	const item = notesQueryMerge(returned, current => ({
+		...current,
+		tags: replaceOrAppend(current.tags, added, t => t.uuid === added.uuid)
+	}))
 
-	return { status: "success", item: outcome.item.note }
+	noteTagsQueryUpsert(added)
+
+	return { status: "success", item }
 }
 
 export async function removeTagFromNote(note: Note, tag: NoteTag): Promise<ActionOutcome<Note>> {
@@ -125,9 +131,12 @@ export async function removeTagFromNote(note: Note, tag: NoteTag): Promise<Actio
 
 	const outcome = await attemptOp(sdkApi.removeTagFromNote(note, tag))
 
-	if (outcome.status === "success") {
-		notesQueryUpsert(outcome.item)
+	if (outcome.status === "error") {
+		return outcome
 	}
 
-	return outcome
+	return {
+		status: "success",
+		item: notesQueryMerge(outcome.item, current => ({ ...current, tags: current.tags.filter(t => t.uuid !== tag.uuid) }))
+	}
 }

@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { QueryClient } from "@tanstack/react-query"
+import type { Note, NoteTag } from "@filen/sdk-rs"
 import { mockNote, mockNoteTag } from "@/tests/fixtures/notes"
 
 const { createNoteTagOp, renameNoteTagOp, deleteNoteTagOp, setNoteTagFavoritedOp, addTagToNoteOp, removeTagFromNoteOp } = vi.hoisted(
@@ -212,6 +213,50 @@ describe("removeTagFromNote — idempotent", () => {
 		expect(removeTagFromNoteOp).toHaveBeenCalledExactlyOnceWith(note, tag)
 		expect(outcome).toEqual({ status: "success", item: updated })
 		expect(notesQueryGet()).toEqual([updated])
+	})
+})
+
+describe("overlapping tag changes on one note", () => {
+	const work = mockNoteTag({ uuid: testUuid("work"), name: "Work" })
+	const home = mockNoteTag({ uuid: testUuid("home"), name: "Home" })
+	const urgent = mockNoteTag({ uuid: testUuid("urgent"), name: "Urgent" })
+
+	// The SDK answers with the snapshot it was handed plus or minus the one tag.
+	beforeEach(() => {
+		addTagToNoteOp.mockImplementation((n: Note, tag: NoteTag) => Promise.resolve({ note: { ...n, tags: [...n.tags, tag] }, tag }))
+		removeTagFromNoteOp.mockImplementation((n: Note, tag: NoteTag) =>
+			Promise.resolve({ ...n, tags: n.tags.filter(t => t.uuid !== tag.uuid) })
+		)
+	})
+
+	it("keeps every added tag, and a title renamed meanwhile", async () => {
+		const note = mockNote({ title: "before" })
+		testQueryClient.setQueryData(NOTES_QUERY_KEY, [{ ...note, title: "renamed" }])
+
+		const outcomes = await Promise.all([addTagToNote(note, work), addTagToNote(note, home), addTagToNote(note, urgent)])
+
+		expect(notesQueryGet()).toEqual([{ ...note, title: "renamed", tags: [work, home, urgent] }])
+		expect(outcomes[2]).toEqual({ status: "success", item: { ...note, title: "renamed", tags: [work, home, urgent] } })
+	})
+
+	it("keeps every removal", async () => {
+		const note = mockNote({ tags: [work, home, urgent] })
+		testQueryClient.setQueryData(NOTES_QUERY_KEY, [note])
+
+		await Promise.all([removeTagFromNote(note, work), removeTagFromNote(note, urgent)])
+
+		expect(notesQueryGet()).toEqual([{ ...note, tags: [home] }])
+	})
+
+	it("replaces a tag the row already carries in place", async () => {
+		const note = mockNote({ tags: [] })
+		const updated = { ...work, editedTimestamp: work.editedTimestamp + 1n }
+		testQueryClient.setQueryData(NOTES_QUERY_KEY, [{ ...note, tags: [work, home] }])
+		addTagToNoteOp.mockResolvedValueOnce({ note: { ...note, tags: [updated] }, tag: updated })
+
+		await addTagToNote(note, work)
+
+		expect(notesQueryGet()).toEqual([{ ...note, tags: [updated, home] }])
 	})
 })
 

@@ -1,6 +1,6 @@
-import { beforeEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { QueryClient } from "@tanstack/react-query"
-import type { UserInfo } from "@filen/sdk-rs"
+import type { Note, UserInfo } from "@filen/sdk-rs"
 import { hashNoteContent } from "@filen/shared"
 import { mockNote } from "@/tests/fixtures/notes"
 
@@ -55,8 +55,8 @@ vi.mock("@/queries/client", () => ({ queryClient: new QueryClient() }))
 
 import { queryClient as testQueryClient } from "@/queries/client"
 import { ACCOUNT_QUERY_KEY } from "@/queries/account"
-import { NOTES_QUERY_KEY, notesQueryGet } from "@/features/notes/queries/notes"
-import { noteContentQueryKey } from "@/features/notes/queries/noteContent"
+import { NOTES_QUERY_KEY, notesQueryGet, notesQueryNoteAnnounced, notesQueryUpdate } from "@/features/notes/queries/notes"
+import { fetchTrackedNoteContent, markNoteContentUnsynced, noteContentQueryKey } from "@/features/notes/queries/noteContent"
 import { isOwnNotePush } from "@/features/notes/lib/pushEchoes"
 import { useNotesInflightStore } from "@/features/notes/store/useNotesInflight"
 import {
@@ -74,27 +74,42 @@ import {
 	setNoteTitle,
 	setNoteType
 } from "@/features/notes/lib/actions"
+import { socketAuthenticated, socketDropped } from "@/lib/sdk/socketSession"
 import { testUuid } from "@/tests/support/uuid"
 
 beforeEach(() => {
 	vi.clearAllMocks()
 	testQueryClient.clear()
 	useNotesInflightStore.setState({ inflightContent: {} })
+	// A fresh epoch retires every read an earlier test recorded.
+	socketAuthenticated()
 })
+
+afterEach(() => {
+	vi.useRealTimers()
+})
+
+// The note's body as a read confirmed it: cached, and current while the socket stays up.
+async function readBody(note: Note, body: string): Promise<void> {
+	getNoteContent.mockResolvedValueOnce(body)
+	testQueryClient.setQueryData(noteContentQueryKey(note.uuid), await fetchTrackedNoteContent(note))
+	getNoteContent.mockClear()
+}
 
 function setCurrentUser(id: bigint): void {
 	testQueryClient.setQueryData<UserInfo>(ACCOUNT_QUERY_KEY, { id } as UserInfo)
 }
 
 describe("createNote", () => {
-	it("creates as text and upserts into the cache", async () => {
+	it("creates as text, titled with the local time, and upserts into the cache", async () => {
+		vi.useFakeTimers({ toFake: ["Date"], now: new Date(2026, 11, 23, 8, 0, 0) })
 		const note = mockNote()
 		createNote.mockResolvedValueOnce(note)
 
 		const outcome = await createNoteAction()
 
 		expect(outcome).toEqual({ status: "success", item: note })
-		expect(createNote).toHaveBeenCalledExactlyOnceWith()
+		expect(createNote).toHaveBeenCalledExactlyOnceWith("Wed Dec 23 2026 08:00:00")
 		expect(setNoteTypeOp).not.toHaveBeenCalled()
 		expect(notesQueryGet()).toEqual([note])
 	})
@@ -106,6 +121,21 @@ describe("createNote", () => {
 
 		expect(outcome.status).toBe("error")
 		expect(notesQueryGet()).toBeUndefined()
+	})
+
+	it("does not re-read the list for its own announcement, which arrives before the note is listed", async () => {
+		const note = mockNote({ uuid: testUuid("new") })
+		testQueryClient.setQueryData(NOTES_QUERY_KEY, [])
+		createNote.mockImplementationOnce(() => {
+			notesQueryNoteAnnounced(note.uuid)
+
+			return Promise.resolve(note)
+		})
+
+		await createNoteAction()
+
+		expect(notesQueryGet()).toEqual([note])
+		expect(testQueryClient.getQueryState(NOTES_QUERY_KEY)?.isInvalidated).toBe(false)
 	})
 })
 
@@ -158,31 +188,50 @@ describe("duplicateNote", () => {
 		expect(testQueryClient.getQueryState(noteContentQueryKey(original.uuid))?.dataUpdatedAt).toBe(1)
 	})
 
-	it("fetches content when the original's cache is cold", async () => {
+	it("reads nothing when the original's cache is cold: the copy's own open does", async () => {
 		const original = mockNote({ uuid: testUuid("orig") })
 		const duplicated = mockNote({ uuid: testUuid("dup") })
 		duplicateNoteOp.mockResolvedValueOnce({ original, duplicated })
-		getNoteContent.mockResolvedValueOnce("fetched content")
-
-		await duplicateNote(original)
-
-		expect(getNoteContent).toHaveBeenCalledExactlyOnceWith(original)
-		expect(testQueryClient.getQueryData(noteContentQueryKey(original.uuid))).toBe("fetched content")
-		expect(testQueryClient.getQueryData(noteContentQueryKey(duplicated.uuid))).toBe("fetched content")
-	})
-
-	it("succeeds and upserts both notes when only the cold-cache content read fails", async () => {
-		const original = mockNote({ uuid: testUuid("orig") })
-		const duplicated = mockNote({ uuid: testUuid("dup") })
-		duplicateNoteOp.mockResolvedValueOnce({ original, duplicated })
-		getNoteContent.mockRejectedValueOnce(new Error("network"))
 
 		const outcome = await duplicateNote(original)
 
 		expect(outcome).toEqual({ status: "success", item: duplicated })
-		expect(notesQueryGet()).toEqual(expect.arrayContaining([original, duplicated]))
+		expect(getNoteContent).not.toHaveBeenCalled()
+		expect(notesQueryGet()).toEqual([original, duplicated])
 		expect(testQueryClient.getQueryState(noteContentQueryKey(original.uuid))).toBeUndefined()
 		expect(testQueryClient.getQueryState(noteContentQueryKey(duplicated.uuid))).toBeUndefined()
+	})
+
+	it("leaves the original's listed row alone, which may have changed while the copy was made", async () => {
+		const original = mockNote({ uuid: testUuid("orig") })
+		const live = { ...original, title: "renamed meanwhile" }
+		const duplicated = mockNote({ uuid: testUuid("dup") })
+		testQueryClient.setQueryData(NOTES_QUERY_KEY, [live])
+		duplicateNoteOp.mockResolvedValueOnce({ original, duplicated })
+
+		await duplicateNote(original)
+
+		expect(notesQueryGet()).toEqual([live, duplicated])
+	})
+
+	it("does not re-read the list for the copies it announces itself", async () => {
+		const original = mockNote({ uuid: testUuid("orig") })
+		testQueryClient.setQueryData(NOTES_QUERY_KEY, [original])
+		const copies = [mockNote({ uuid: testUuid("dup1") }), mockNote({ uuid: testUuid("dup2") })]
+
+		for (const duplicated of copies) {
+			duplicateNoteOp.mockImplementationOnce(async () => {
+				notesQueryNoteAnnounced(duplicated.uuid)
+				await Promise.resolve()
+
+				return { original, duplicated }
+			})
+		}
+
+		await Promise.all(copies.map(() => duplicateNote(original)))
+
+		expect(notesQueryGet()).toEqual([original, ...copies])
+		expect(testQueryClient.getQueryState(NOTES_QUERY_KEY)?.isInvalidated).toBe(false)
 	})
 
 	it("returns an error outcome on rejection", async () => {
@@ -197,7 +246,7 @@ describe("duplicateNote", () => {
 describe("resolveNoteContent — copy content", () => {
 	it("returns cached content without ever calling the SDK", async () => {
 		const note = mockNote()
-		testQueryClient.setQueryData(noteContentQueryKey(note.uuid), "cached body")
+		await readBody(note, "cached body")
 
 		const content = await resolveNoteContent(note)
 
@@ -479,9 +528,9 @@ describe("setNoteType", () => {
 		expect(setNoteTypeOp).not.toHaveBeenCalled()
 	})
 
-	it("passes cached content as knownContent when present", async () => {
+	it("passes cached content as knownContent when a read confirmed it current", async () => {
 		const note = mockNote({ noteType: "text" })
-		testQueryClient.setQueryData(noteContentQueryKey(note.uuid), "cached body")
+		await readBody(note, "cached body")
 		const updated = { ...note, noteType: "md" as const }
 		setNoteTypeOp.mockResolvedValueOnce(updated)
 
@@ -493,7 +542,7 @@ describe("setNoteType", () => {
 
 	it("records the known content as this browser's own write, so the retype's echo is no remote edit", async () => {
 		const note = mockNote({ noteType: "text" })
-		testQueryClient.setQueryData(noteContentQueryKey(note.uuid), "retyped body")
+		await readBody(note, "retyped body")
 		setNoteTypeOp.mockResolvedValueOnce({ ...note, noteType: "md" as const })
 
 		await setNoteType(note, "md")
@@ -508,5 +557,107 @@ describe("setNoteType", () => {
 		await setNoteType(note, "code")
 
 		expect(setNoteTypeOp).toHaveBeenCalledExactlyOnceWith(note, "code", undefined)
+	})
+
+	it("never writes back a cached body nothing confirmed: restored from disk, edited elsewhere, or a dropped socket", async () => {
+		const note = mockNote({ noteType: "text" })
+		setNoteTypeOp.mockResolvedValue({ ...note, noteType: "md" as const })
+
+		testQueryClient.setQueryData(noteContentQueryKey(note.uuid), "restored body")
+		await setNoteType(note, "md")
+		expect(setNoteTypeOp).toHaveBeenLastCalledWith(note, "md", undefined)
+		expect(isOwnNotePush(note.uuid, hashNoteContent("restored body"))).toBe(false)
+
+		await readBody(note, "read body")
+		markNoteContentUnsynced(note.uuid)
+		await setNoteType(note, "md")
+		expect(setNoteTypeOp).toHaveBeenLastCalledWith(note, "md", undefined)
+
+		await readBody(note, "read body")
+		socketDropped()
+		await setNoteType(note, "md")
+		expect(setNoteTypeOp).toHaveBeenLastCalledWith(note, "md", undefined)
+		expect(getNoteContent).not.toHaveBeenCalled()
+	})
+
+	it("takes the preview the SDK read with the content, but keeps the row's when it was handed the content", async () => {
+		const note = mockNote({ noteType: "text", preview: "stale" })
+		const returned = { ...note, noteType: "md" as const, preview: "from the server", editedTimestamp: note.editedTimestamp + 1n }
+		setNoteTypeOp.mockResolvedValue(returned)
+		testQueryClient.setQueryData(NOTES_QUERY_KEY, [note])
+
+		await setNoteType(note, "md")
+		expect(notesQueryGet()).toEqual([returned])
+
+		testQueryClient.setQueryData(NOTES_QUERY_KEY, [{ ...note, preview: "live" }])
+		await readBody(note, "body")
+		await setNoteType(note, "md")
+		expect(notesQueryGet()).toEqual([{ ...returned, preview: "live" }])
+	})
+
+	it("leaves a row a newer edit already moved on: that edit carries the newer type", async () => {
+		const note = mockNote({ noteType: "text", editedTimestamp: 1n, lastEditorId: 1n })
+		const live = { ...note, noteType: "code" as const, editedTimestamp: 9n, lastEditorId: 2n, preview: "newer" }
+		testQueryClient.setQueryData(NOTES_QUERY_KEY, [live])
+		setNoteTypeOp.mockResolvedValueOnce({ ...note, noteType: "md" as const, editedTimestamp: 5n, preview: "older" })
+
+		const outcome = await setNoteType(note, "md")
+
+		expect(notesQueryGet()).toEqual([live])
+		expect(outcome).toEqual({ status: "success", item: live })
+	})
+})
+
+describe("overlapping actions on one note", () => {
+	// Each op answers with the snapshot it was handed plus its own change, as the SDK does.
+	it.each([
+		["the first answers first", 0, 1],
+		["the first answers last", 1, 0]
+	])("keeps both changes when %s", async (_, first, second) => {
+		const note = mockNote({ editedTimestamp: 1n })
+		testQueryClient.setQueryData(NOTES_QUERY_KEY, [note])
+		const pin = Promise.withResolvers<Note>()
+		const favorite = Promise.withResolvers<Note>()
+		setNotePinned.mockReturnValueOnce(pin.promise)
+		setNoteFavorited.mockReturnValueOnce(favorite.promise)
+		const answers = [
+			() => {
+				pin.resolve({ ...note, pinned: true })
+			},
+			() => {
+				favorite.resolve({ ...note, favorite: true })
+			}
+		]
+		const running = [togglePinned(note), toggleFavorited(note)]
+
+		answers[first]?.()
+		await running[first]
+		answers[second]?.()
+		const last = await running[second]
+
+		expect(notesQueryGet()).toEqual([{ ...note, pinned: true, favorite: true }])
+		expect(last).toEqual({ status: "success", item: { ...note, pinned: true, favorite: true } })
+	})
+
+	it.each([
+		["archive", () => archiveNoteOp, archiveNote, { archive: true, trash: false }, {}],
+		["restore", () => restoreNoteOp, restoreNote, { archive: false, trash: false }, { archive: true }],
+		["trash", () => trashNoteOp, trashNote, { archive: false, trash: true }, { archive: true }],
+		["rename", () => setNoteTitleOp, (n: Note) => setNoteTitle(n, "Renamed"), { title: "Renamed" }, {}],
+		["retype", () => setNoteTypeOp, (n: Note) => setNoteType(n, "md"), { noteType: "md" as const }, {}]
+	])("%s keeps what changed on the row meanwhile", async (_, op, action, change, before) => {
+		setCurrentUser(1n)
+		const note = mockNote({ ownerId: 1n, ...before })
+		testQueryClient.setQueryData(NOTES_QUERY_KEY, [note])
+		op().mockImplementationOnce(() => {
+			notesQueryUpdate(prev => prev.map(n => ({ ...n, pinned: true })))
+
+			return Promise.resolve({ ...note, ...change })
+		})
+
+		const outcome = await action(note)
+
+		expect(notesQueryGet()).toEqual([{ ...note, ...change, pinned: true }])
+		expect(outcome).toEqual({ status: "success", item: { ...note, ...change, pinned: true } })
 	})
 })

@@ -3,7 +3,7 @@ import { sdkApi } from "@/lib/sdk/client"
 import { queryClient } from "@/queries/client"
 import { invalidateCached } from "@/queries/patch"
 import { log } from "@/lib/log"
-import { notesQueryUpsert } from "@/features/notes/queries/notes"
+import { notesQueryMerge } from "@/features/notes/queries/notes"
 import { noteContentQueryKey } from "@/features/notes/queries/noteContent"
 import { useNotesInflightStore, endEditingSession } from "@/features/notes/store/useNotesInflight"
 import { sync } from "@/features/notes/lib/sync"
@@ -28,9 +28,24 @@ export async function restoreNoteFromHistory(note: Note, history: NoteHistory): 
 		return outcome
 	}
 
-	const updated = outcome.item
+	const returned = outcome.item
+	// Everything a restore changes. The edited time is the version's own, so it may go back.
+	const updated = notesQueryMerge(returned, current => {
+		const next: Note = {
+			...current,
+			noteType: returned.noteType,
+			editedTimestamp: returned.editedTimestamp,
+			lastEditorId: returned.lastEditorId
+		}
 
-	notesQueryUpsert(updated)
+		if (returned.preview === undefined) {
+			delete next.preview
+		} else {
+			next.preview = returned.preview
+		}
+
+		return next
+	})
 
 	// Drop any unsynced local content for this note BEFORE touching the content cache below — the
 	// content query is disabled while the user is editing (enabled: !editing), so dropping the entry AND
@@ -59,5 +74,5 @@ export async function restoreNoteFromHistory(note: Note, history: NoteHistory): 
 		invalidateCached(contentKey)
 	}
 
-	return outcome
+	return { status: "success", item: updated }
 }
