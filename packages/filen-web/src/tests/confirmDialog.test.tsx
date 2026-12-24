@@ -110,6 +110,80 @@ describe("ConfirmDialog", () => {
 			/>
 		)
 
-		expect(screen.getByRole<HTMLButtonElement>("button", { name: /Delete/ }).disabled).toBe(true)
+		expect(screen.getByRole("button", { name: /Delete/ }).getAttribute("aria-disabled")).toBe("true")
+	})
+
+	it("keeps the pressed confirm button focusable while pending, and confirms once", () => {
+		const onConfirm = vi.fn()
+		const { rerender } = render(
+			<ConfirmDialog
+				{...OPEN}
+				onConfirm={onConfirm}
+			/>
+		)
+		const confirm = screen.getByRole("button", { name: "Delete" })
+
+		confirm.focus()
+		fireEvent.click(confirm)
+		expect(onConfirm).toHaveBeenCalledOnce()
+
+		rerender(
+			<ConfirmDialog
+				{...OPEN}
+				onConfirm={onConfirm}
+				pending
+			/>
+		)
+		expect(confirm.getAttribute("aria-disabled")).toBe("true")
+		expect(confirm.hasAttribute("disabled")).toBe(false)
+
+		fireEvent.click(confirm)
+		expect(onConfirm).toHaveBeenCalledOnce()
+
+		rerender(
+			<ConfirmDialog
+				{...OPEN}
+				onConfirm={onConfirm}
+			/>
+		)
+		expect(confirm.getAttribute("aria-disabled")).not.toBe("true")
+		expect(document.activeElement).toBe(confirm)
+	})
+	it("does not confirm again while it closes", () => {
+		const onConfirm = vi.fn()
+		const { rerender } = render(
+			<ConfirmDialog
+				{...OPEN}
+				onConfirm={onConfirm}
+			/>
+		)
+		const confirm = screen.getByRole("button", { name: "Delete" })
+
+		fireEvent.click(confirm)
+		expect(onConfirm).toHaveBeenCalledOnce()
+
+		rerender(
+			<ConfirmDialog
+				{...OPEN}
+				open={false}
+				onConfirm={onConfirm}
+			/>
+		)
+		expect(confirm.isConnected).toBe(true)
+
+		fireEvent.click(confirm)
+		expect(onConfirm).toHaveBeenCalledOnce()
+	})
+
+	it("takes a new Enter press, not a held one", () => {
+		render(<ConfirmDialog {...OPEN} />)
+
+		// False: the key's default action, the click, is cancelled.
+		for (const name of ["Delete", "Cancel"]) {
+			const button = screen.getByRole("button", { name })
+
+			expect(fireEvent.keyDown(button, { key: "Enter" })).toBe(true)
+			expect(fireEvent.keyDown(button, { key: "Enter", repeat: true })).toBe(false)
+		}
 	})
 })

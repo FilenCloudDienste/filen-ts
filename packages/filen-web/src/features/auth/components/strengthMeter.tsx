@@ -37,27 +37,41 @@ const STRENGTH_LABEL_KEY = {
 	best: "passwordStrengthBest"
 } as const satisfies Record<PasswordStrength, string>
 
-// Live strength feedback shared by the register and reset forms. Width steps in quarters rather
-// than a continuous scale, per a simple width-stepped bar. Both consuming forms gate their submit
-// on isPasswordStrongEnough (weak is the only blocked tier), so the weak tier also renders the
-// minimum-requirement helper here — the gate's explanation lives in one place and the
-// two forms cannot diverge.
-function StrengthMeter({ tier }: { tier: PasswordStrength }) {
+// Live strength feedback shared by the register, reset and change-password forms. Width steps in quarters
+// rather than a continuous scale, per a simple width-stepped bar. The forms gate their submit on
+// isPasswordStrongEnough (weak is the only blocked tier), so the weak tier also renders the
+// minimum-requirement helper here — the gate's explanation lives in one place and the forms cannot diverge.
+//
+// Rendered unconditionally, with a null tier while the password is empty: the first character already rates
+// weak, and a live region inserted together with its text is commonly missed by screen readers. While empty it
+// is zero-height but still a flex item, so the enclosing Field's gap-3 is cancelled.
+function StrengthMeter({
+	tier,
+	requirementId
+}: {
+	tier: PasswordStrength | null
+	// The id the requirement carries, for the input's aria-describedby; it exists only while the tier is weak.
+	requirementId?: string
+}) {
 	const { t } = useTranslation("auth")
 
 	return (
-		<div className="flex flex-col gap-1">
-			<div className="h-1 w-full overflow-hidden rounded-full bg-muted">
-				<div
-					className={cn("h-full rounded-full transition-all", STRENGTH_FILL_CLASS[tier])}
-					style={{ width: `${String((STRENGTH_STEP[tier] / 4) * 100)}%` }}
-				/>
-			</div>
-			<p className={cn("text-xs font-medium", STRENGTH_TEXT_CLASS[tier])}>{t(STRENGTH_LABEL_KEY[tier])}</p>
-			{/* Always mounted so the requirement is announced when it appears, not skipped as initial content. */}
+		<div className={cn("flex flex-col gap-1", tier === null && "-mt-3")}>
+			{tier !== null && (
+				<div className="h-1 w-full overflow-hidden rounded-full bg-muted">
+					<div
+						className={cn("h-full rounded-full transition-all", STRENGTH_FILL_CLASS[tier])}
+						style={{ width: `${String((STRENGTH_STEP[tier] / 4) * 100)}%` }}
+					/>
+				</div>
+			)}
+			{tier !== null && <p className={cn("text-xs font-medium", STRENGTH_TEXT_CLASS[tier])}>{t(STRENGTH_LABEL_KEY[tier])}</p>}
 			<div aria-live="polite">
 				{tier === "weak" && (
-					<p className="text-xs text-destructive">
+					<p
+						id={requirementId}
+						className="text-xs text-destructive"
+					>
 						{t("passwordStrengthTooWeak", { min: PASSWORD_MIN_LENGTH, long: PASSWORD_LONG_LENGTH })}
 					</p>
 				)}

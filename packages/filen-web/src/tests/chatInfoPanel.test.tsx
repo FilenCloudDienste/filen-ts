@@ -375,7 +375,11 @@ describe("chat info panel — participant actions", () => {
 		expect(confirmButton.disabled).toBe(false)
 		fireEvent.click(confirmButton)
 		await vi.waitFor(() => {
-			expect(within(confirm).getByRole<HTMLButtonElement>("button", { name: /Remove/ }).disabled).toBe(true)
+			expect(
+				within(confirm)
+					.getByRole("button", { name: /Remove/ })
+					.getAttribute("aria-disabled")
+			).toBe("true")
 		})
 
 		// The unblock settling leaves the removal running: its confirm stays pending and open.
@@ -388,7 +392,11 @@ describe("chat info panel — participant actions", () => {
 			expect(within(panel).getByRole("button", { name: "Actions for Carol", hidden: true })).toBeTruthy()
 		})
 		expect(screen.getByRole("alertdialog")).toBeTruthy()
-		expect(within(screen.getByRole("alertdialog")).getByRole<HTMLButtonElement>("button", { name: /Remove/ }).disabled).toBe(true)
+		expect(
+			within(screen.getByRole("alertdialog"))
+				.getByRole("button", { name: /Remove/ })
+				.getAttribute("aria-disabled")
+		).toBe("true")
 		expect(within(panel).queryByRole("button", { name: "Actions for Bob", hidden: true })).toBeNull()
 
 		await act(async () => {

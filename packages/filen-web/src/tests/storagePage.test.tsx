@@ -242,7 +242,11 @@ describe("Local data and caches", () => {
 		await waitFor(() => {
 			expect(mocks.finishWithReload).toHaveBeenCalledWith([{ kind: "success", message: "Videos library cleared" }])
 		})
-		expect(within(screen.getByRole("alertdialog")).getByRole<HTMLButtonElement>("button", { name: /Clear$/ }).disabled).toBe(true)
+		expect(
+			within(screen.getByRole("alertdialog"))
+				.getByRole("button", { name: /Clear$/ })
+				.getAttribute("aria-disabled")
+		).toBe("true")
 	})
 
 	it("lists what Clear all takes, leaves the model out and ends with the reload", async () => {

@@ -419,6 +419,21 @@ describe("two-factor authentication offline", () => {
 })
 
 describe("changing the password", () => {
+	it("announces the requirement from a live region that is there before the first character", async () => {
+		render(createElement(ChangePasswordRow))
+		fireEvent.click(screen.getByRole("button", { name: EN_AUTH.changePasswordTitle }))
+		const password = await screen.findByLabelText(EN_AUTH.changePasswordNew)
+		const region = screen.getByRole("dialog").querySelector("form [aria-live]")
+
+		expect(region?.textContent).toBe("")
+
+		fireEvent.change(password, { target: { value: "a" } })
+
+		expect(region?.isConnected).toBe(true)
+		expect(region?.textContent).toContain("Use at least 10 characters")
+		expect(region?.contains(document.getElementById(password.getAttribute("aria-describedby") ?? ""))).toBe(true)
+	})
+
 	it("brings the master-keys reminders back without reading the account now", async () => {
 		renderRow(() => createElement(ChangePasswordRow))
 		await drain()
@@ -435,6 +450,28 @@ describe("changing the password", () => {
 		expect(cached()?.didExportMasterKeys).toBe(false)
 		expect(queryClient.getQueryState(ACCOUNT_QUERY_KEY)?.isInvalidated).toBe(true)
 		expect(getUserInfo).toHaveBeenCalledOnce()
+	})
+
+	it("gives the focus back to the field that submitted once a refusal enables it again", async () => {
+		changePassword.mockRejectedValue({ species: "plain", message: "boom", label: "boom" })
+		render(createElement(ChangePasswordRow))
+		fireEvent.click(screen.getByRole("button", { name: EN_AUTH.changePasswordTitle }))
+		const dialog = await screen.findByRole("dialog")
+		const confirm = within(dialog).getByLabelText(EN_AUTH.changePasswordConfirm)
+		fireEvent.change(within(dialog).getByLabelText(EN_AUTH.changePasswordCurrent), { target: { value: "wrong password" } })
+		fireEvent.change(within(dialog).getByLabelText(EN_AUTH.changePasswordNew), { target: { value: "Tr0ub4dor&3-horse-staple" } })
+		fireEvent.change(confirm, { target: { value: "Tr0ub4dor&3-horse-staple" } })
+		confirm.focus()
+		fireEvent.submit(confirm)
+		// Browsers drop the focus to the page when the focused field is disabled; jsdom keeps it.
+		expect(confirm.hasAttribute("disabled")).toBe(true)
+		confirm.blur()
+
+		await waitFor(() => {
+			expect(toastError).toHaveBeenCalledExactlyOnceWith("boom")
+		})
+		expect(confirm.hasAttribute("disabled")).toBe(false)
+		expect(document.activeElement).toBe(confirm)
 	})
 })
 

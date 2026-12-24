@@ -9,8 +9,10 @@ import {
 	AlertDialogHeader,
 	AlertDialogTitle
 } from "@/components/ui/alert-dialog"
+import { EXPLAINED_DISABLED_CLASS } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
 import { pendingGuardedOpenChange } from "@/components/dialogs/dismissal.logic"
+import { ignoreHeldEnter } from "@/components/dialogs/heldEnter.logic"
 
 interface ConfirmDialogProps {
 	open: boolean
@@ -37,11 +39,12 @@ interface ConfirmDialogProps {
 // outside-press, and the cancel button is disabled) funnels through onOpenChange, and a `false`
 // while the operation runs is a no-op, so the dialog stays open until it settles — rationale in
 // dismissal.logic.ts. No text input here, so (unlike its siblings) there is no `<form>`: both buttons
-// are plain native buttons — Enter activates whichever one is focused, and `disabled` while pending
-// blocks both the click and the Enter key natively, no bespoke listener needed. A non-destructive
-// confirm (reversible: trash, restore, archive) opens with Confirm focused, so Enter is the fast path.
-// A destructive one focuses Cancel, so a blind Enter (a stray or held key, a Delete-key bulk action
-// landing on a freshly-opened prompt) can never fire an irreversible action.
+// are plain native buttons — Enter activates whichever one is focused. While pending, Cancel is natively
+// disabled and Confirm is aria-disabled, so it keeps the focus while its click and Enter key are blocked. A
+// non-destructive confirm (reversible: trash, restore, archive) opens with Confirm focused, so Enter is the
+// fast path. A destructive one focuses Cancel, so a blind Enter (a stray or held key, a Delete-key bulk
+// action landing on a freshly-opened prompt) can never fire an irreversible action. A held Enter presses
+// neither button (heldEnter.logic.ts).
 function ConfirmDialog({
 	open,
 	pending,
@@ -78,7 +81,10 @@ function ConfirmDialog({
 			open={open}
 			onOpenChange={handleOpenChange}
 		>
-			<AlertDialogContent finalFocus={finalFocus}>
+			<AlertDialogContent
+				finalFocus={finalFocus}
+				onKeyDown={ignoreHeldEnter}
+			>
 				<AlertDialogHeader>
 					<AlertDialogTitle>{view.title}</AlertDialogTitle>
 					<AlertDialogDescription>{view.body}</AlertDialogDescription>
@@ -94,8 +100,12 @@ function ConfirmDialog({
 						autoFocus={!view.destructive}
 						variant={view.destructive ? "destructive" : "default"}
 						disabled={pending}
+						// Natively disabled it would drop the focus, and a failed confirm would not give it back.
+						focusableWhenDisabled={pending}
+						className={EXPLAINED_DISABLED_CLASS}
 						onClick={() => {
-							if (pending) {
+							// Closed, the button is still there, focused, until the exit animation ends.
+							if (pending || !open) {
 								return
 							}
 							onConfirm()

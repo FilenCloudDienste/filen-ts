@@ -1,15 +1,15 @@
-import { useState, type SubmitEvent } from "react"
+import { useEffect, useRef, useState, type SubmitEvent } from "react"
 import { useTranslation } from "react-i18next"
 import { useNavigate } from "@tanstack/react-router"
 import { toast } from "sonner"
-import { isPasswordStrongEnough, isValidEmail, ratePasswordStrength } from "@filen/shared"
+import { cn, isPasswordStrongEnough, isValidEmail, ratePasswordStrength } from "@filen/shared"
 import { sdkApi } from "@/lib/sdk/client"
 import { persistSession, broadcastAuth } from "@/lib/sdk/session"
 import { errorLabel } from "@/lib/i18n/errorLabel"
 import { runResetAttempt } from "@/features/auth/lib/resetAttempt"
 import { navigateAfterSignIn } from "@/features/auth/lib/guard"
 import { useIsOnline } from "@/lib/useIsOnline"
-import { Button } from "@/components/ui/button"
+import { Button, EXPLAINED_DISABLED_CLASS } from "@/components/ui/button"
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { Spinner } from "@/components/ui/spinner"
@@ -66,6 +66,14 @@ function ResetForm({ token }: ResetFormProps) {
 	// Set once a two-factor account blocked the automatic sign-in — terminal, never a resubmit (the
 	// token is already spent).
 	const [signInRequired, setSignInRequired] = useState(false)
+	const signInRequiredRef = useRef<HTMLDivElement>(null)
+
+	// The panel replaces the form, and the focus in it or in the ceremony's dialog; focused, it is read out.
+	useEffect(() => {
+		if (signInRequired) {
+			signInRequiredRef.current?.focus()
+		}
+	}, [signInRequired])
 
 	const trimmedEmail = email.trim()
 	const passwordStrength = password.length > 0 ? ratePasswordStrength(password) : null
@@ -156,7 +164,8 @@ function ResetForm({ token }: ResetFormProps) {
 
 	function handleSubmit(e: SubmitEvent): void {
 		e.preventDefault()
-		if (!canSubmit) {
+		// The fields stay editable while a reset runs, so Enter in one can still submit.
+		if (!canSubmit || pending) {
 			return
 		}
 		if (masterKeysFileText !== undefined) {
@@ -171,8 +180,14 @@ function ResetForm({ token }: ResetFormProps) {
 	if (signInRequired) {
 		return (
 			<div className="flex flex-col gap-4 text-center">
-				<p className="text-sm font-medium">{t("resetTwoFactorSignInTitle")}</p>
-				<p className="text-sm text-muted-foreground">{t("resetTwoFactorSignInBody")}</p>
+				<div
+					ref={signInRequiredRef}
+					tabIndex={-1}
+					className="flex flex-col gap-4 outline-none"
+				>
+					<p className="text-sm font-medium">{t("resetTwoFactorSignInTitle")}</p>
+					<p className="text-sm text-muted-foreground">{t("resetTwoFactorSignInBody")}</p>
+				</div>
 				<Button
 					type="button"
 					className="w-full"
@@ -209,13 +224,17 @@ function ResetForm({ token }: ResetFormProps) {
 						<FieldLabel htmlFor="reset-new-password">{t("resetNewPassword")}</FieldLabel>
 						<PasswordInput
 							id="reset-new-password"
+							aria-describedby={passwordStrength === "weak" ? "reset-new-password-requirement" : undefined}
 							autoComplete="new-password"
 							value={password}
 							onChange={e => {
 								setPassword(e.target.value)
 							}}
 						>
-							{passwordStrength && <StrengthMeter tier={passwordStrength} />}
+							<StrengthMeter
+								tier={passwordStrength}
+								requirementId="reset-new-password-requirement"
+							/>
 						</PasswordInput>
 					</Field>
 					<Field>
@@ -237,8 +256,10 @@ function ResetForm({ token }: ResetFormProps) {
 				</FieldGroup>
 				<Button
 					type="submit"
-					className="w-full"
+					className={cn("w-full", EXPLAINED_DISABLED_CLASS)}
 					disabled={!canSubmit || pending}
+					// Natively disabled it would drop the focus while the reset runs, and a refusal would not give it back.
+					focusableWhenDisabled={pending || !isOnline}
 					title={!isOnline ? t("common:offlineActionDisabled") : undefined}
 				>
 					{pending && <Spinner data-icon="inline-start" />}

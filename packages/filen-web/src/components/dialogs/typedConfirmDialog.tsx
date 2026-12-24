@@ -9,10 +9,12 @@ import {
 	AlertDialogHeader,
 	AlertDialogTitle
 } from "@/components/ui/alert-dialog"
+import { EXPLAINED_DISABLED_CLASS } from "@/components/ui/button"
 import { Field, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { Spinner } from "@/components/ui/spinner"
 import { pendingGuardedOpenChange } from "@/components/dialogs/dismissal.logic"
+import { ignoreHeldEnter } from "@/components/dialogs/heldEnter.logic"
 import { useSeededOnOpen } from "@/lib/useSeededOnOpen"
 
 interface TypedConfirmDialogProps {
@@ -80,8 +82,8 @@ function TypedConfirmDialog({
 		e.preventDefault()
 		// Guards a disabled-but-still-submittable form (Enter fires onSubmit regardless of the
 		// button's own `disabled` state) — the button's `disabled` is a visual/AT affordance, this is
-		// the actual gate.
-		if (pending || !armed) {
+		// the actual gate. Closed, the form stays, focused, until the exit animation ends.
+		if (pending || !open || !armed) {
 			return
 		}
 		onConfirm()
@@ -95,6 +97,7 @@ function TypedConfirmDialog({
 			<AlertDialogContent>
 				<form
 					onSubmit={handleSubmit}
+					onKeyDown={ignoreHeldEnter}
 					aria-busy={pending}
 					className="flex flex-col gap-6"
 				>
@@ -132,6 +135,9 @@ function TypedConfirmDialog({
 							type="submit"
 							variant="destructive"
 							disabled={pending || !armed}
+							// Natively disabled it would drop the focus, and a failed confirm would not give it back.
+							focusableWhenDisabled={pending}
+							className={EXPLAINED_DISABLED_CLASS}
 						>
 							{pending && <Spinner data-icon="inline-start" />}
 							{confirmLabel}

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
-import { describe, expect, it, vi } from "vitest"
-import { fireEvent, render, screen } from "@testing-library/react"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { InputDialog, type InputDialogProps } from "@/components/dialogs/inputDialog"
 import { TypedConfirmDialog, type TypedConfirmDialogProps } from "@/components/dialogs/typedConfirmDialog"
 
@@ -87,6 +87,31 @@ describe("InputDialog selection", () => {
 })
 
 describe("InputDialog pending", () => {
+	it("keeps the pressed submit button focusable while pending, and submits once", async () => {
+		const props = inputDialogProps()
+		const { rerender } = render(<InputDialog {...props} />)
+
+		await screen.findByRole("dialog")
+
+		const button = screen.getByRole("button", { name: "Rename" })
+
+		button.focus()
+		rerender(
+			<InputDialog
+				{...props}
+				pending={true}
+			/>
+		)
+
+		expect(button).toHaveProperty("disabled", false)
+		expect(button.getAttribute("aria-disabled")).toBe("true")
+		expect(document.activeElement).toBe(button)
+
+		fireEvent.click(button)
+
+		expect(props.onSubmit).not.toHaveBeenCalled()
+	})
+
 	it("keeps the field focused and read-only while pending, editable after", async () => {
 		const props = inputDialogProps({ selectBaseName: false })
 		const { rerender } = render(<InputDialog {...props} />)
@@ -145,5 +170,113 @@ describe("TypedConfirmDialog pending", () => {
 		rerender(<TypedConfirmDialog {...props} />)
 		expect(input.readOnly).toBe(false)
 		expect(document.activeElement).toBe(input)
+	})
+
+	it("keeps the pressed confirm button focusable while pending, and confirms once", async () => {
+		const props = typedConfirmProps()
+		const { rerender } = render(<TypedConfirmDialog {...props} />)
+
+		await screen.findByRole("alertdialog")
+
+		const confirm = screen.getByRole("button", { name: "Empty" })
+
+		expect(confirm.hasAttribute("disabled")).toBe(true)
+
+		fireEvent.change(field("typed-confirm-value"), { target: { value: "EMPTY" } })
+		confirm.focus()
+		fireEvent.click(confirm)
+		expect(props.onConfirm).toHaveBeenCalledTimes(1)
+
+		rerender(
+			<TypedConfirmDialog
+				{...props}
+				pending
+			/>
+		)
+		expect(confirm.getAttribute("aria-disabled")).toBe("true")
+		expect(confirm.hasAttribute("disabled")).toBe(false)
+
+		fireEvent.click(confirm)
+		expect(props.onConfirm).toHaveBeenCalledTimes(1)
+
+		rerender(<TypedConfirmDialog {...props} />)
+		expect(confirm.getAttribute("aria-disabled")).not.toBe("true")
+		expect(document.activeElement).toBe(confirm)
+	})
+})
+
+describe("InputDialog and TypedConfirmDialog submits", () => {
+	beforeEach(() => {
+		// An exit animation that never ends holds the closing dialog on screen.
+		const never = new Promise<never>(() => undefined)
+
+		Object.defineProperty(Element.prototype, "getAnimations", {
+			configurable: true,
+			value: () => [{ finished: never, pending: false, playState: "running" }]
+		})
+	})
+
+	afterEach(() => {
+		cleanup()
+		Reflect.deleteProperty(Element.prototype, "getAnimations")
+	})
+
+	it("submits an InputDialog once, not again while it closes", async () => {
+		const props = inputDialogProps()
+		const { rerender } = render(<InputDialog {...props} />)
+
+		await screen.findByRole("dialog")
+
+		const input = field("input-dialog-value")
+
+		fireEvent.submit(input)
+		rerender(
+			<InputDialog
+				{...props}
+				open={false}
+			/>
+		)
+		expect(input.isConnected).toBe(true)
+		fireEvent.submit(input)
+
+		expect(props.onSubmit).toHaveBeenCalledTimes(1)
+	})
+
+	it("submits a TypedConfirmDialog once, not again while it closes", async () => {
+		const props = typedConfirmProps()
+		const { rerender } = render(<TypedConfirmDialog {...props} />)
+
+		await screen.findByRole("alertdialog")
+
+		const input = field("typed-confirm-value")
+
+		fireEvent.change(input, { target: { value: "EMPTY" } })
+		fireEvent.submit(input)
+		rerender(
+			<TypedConfirmDialog
+				{...props}
+				open={false}
+			/>
+		)
+		expect(input.isConnected).toBe(true)
+		fireEvent.submit(input)
+
+		expect(props.onConfirm).toHaveBeenCalledTimes(1)
+	})
+
+	it("takes a new Enter press in the field, not a held one", async () => {
+		render(<InputDialog {...inputDialogProps()} />)
+		await screen.findByRole("dialog")
+
+		// False: the key's default action, the submit, is cancelled.
+		expect(fireEvent.keyDown(field("input-dialog-value"), { key: "Enter" })).toBe(true)
+		expect(fireEvent.keyDown(field("input-dialog-value"), { key: "Enter", repeat: true })).toBe(false)
+		cleanup()
+
+		render(<TypedConfirmDialog {...typedConfirmProps()} />)
+		await screen.findByRole("alertdialog")
+
+		expect(fireEvent.keyDown(field("typed-confirm-value"), { key: "Enter" })).toBe(true)
+		expect(fireEvent.keyDown(field("typed-confirm-value"), { key: "Enter", repeat: true })).toBe(false)
 	})
 })

@@ -148,7 +148,8 @@ describe("the held Filen directory's callout", () => {
 		expect(buttons).toHaveLength(2)
 
 		for (const button of buttons) {
-			expect((button as HTMLButtonElement).disabled).toBe(true)
+			// The dialog's keeps the focus, so it is not natively disabled.
+			expect((button as HTMLButtonElement).disabled || button.getAttribute("aria-disabled") === "true").toBe(true)
 			fireEvent.click(button)
 		}
 

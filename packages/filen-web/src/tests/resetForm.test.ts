@@ -45,6 +45,22 @@ afterEach(() => {
 	cleanup()
 })
 
+describe("ResetForm — password requirement", () => {
+	it("announces it from a live region that is there before the first character", () => {
+		const { container } = render(createElement(ResetForm, { token: "reset-token" }))
+		const password = screen.getByLabelText("New password")
+		const region = container.querySelector("[aria-live]")
+
+		expect(region?.textContent).toBe("")
+
+		fireEvent.change(password, { target: { value: "a" } })
+
+		expect(region?.isConnected).toBe(true)
+		expect(region?.textContent).toContain("Use at least 10 characters")
+		expect(region?.contains(document.getElementById(password.getAttribute("aria-describedby") ?? ""))).toBe(true)
+	})
+})
+
 describe("ResetForm — terminal sign-in-required panel", () => {
 	async function submitAndRejectWith(kind: string): Promise<void> {
 		completePasswordReset.mockRejectedValue(sdkDto(kind))
@@ -60,6 +76,13 @@ describe("ResetForm — terminal sign-in-required panel", () => {
 		await waitFor(() => {
 			expect(screen.getByText("Password reset submitted — sign in to continue")).toBeTruthy()
 		})
+	}
+
+	// The focused element holds both paragraphs, so a screen reader reads the outcome and the next step.
+	function expectFocusOnOutcome(): void {
+		expect(document.activeElement).not.toBe(document.body)
+		expect(document.activeElement?.contains(screen.getByText("Password reset submitted — sign in to continue"))).toBe(true)
+		expect(document.activeElement?.contains(screen.getByText(/could not sign you in automatically/))).toBe(true)
 	}
 
 	it("offers no code field: the SDK has no param to forward one under", () => {
@@ -83,12 +106,100 @@ describe("ResetForm — terminal sign-in-required panel", () => {
 		expect(screen.queryByRole("button", { name: "Reset password" })).toBeNull()
 	})
 
+	it("moves the focus to what became of the reset", async () => {
+		await submitAndRejectWith("Enter2fa")
+
+		expectFocusOnOutcome()
+	})
+
+	it("moves the focus there from the ceremony's last dialog too", async () => {
+		completePasswordReset.mockRejectedValue(sdkDto("Enter2fa"))
+		render(createElement(ResetForm, { token: "reset-token" }))
+		fireEvent.change(screen.getByLabelText("Email"), { target: { value: "user@example.com" } })
+		fireEvent.change(screen.getByLabelText("New password"), { target: { value: STRONG_ENOUGH_PASSWORD } })
+		fireEvent.change(screen.getByLabelText("Confirm new password"), { target: { value: STRONG_ENOUGH_PASSWORD } })
+
+		const submit = screen.getByRole("button", { name: "Reset password" })
+		submit.focus()
+		fireEvent.click(submit)
+		for (const name of ["Continue", "Yes, I'm sure", "I understand"]) {
+			fireEvent.click(await screen.findByRole("button", { name }))
+		}
+		const phrase = await screen.findByRole("textbox")
+		fireEvent.change(phrase, { target: { value: "DELETE ALL MY DATA" } })
+		fireEvent.click(screen.getByRole("button", { name: "Reset password and delete my data" }))
+
+		await screen.findByText("Password reset submitted — sign in to continue")
+		// Past the closing dialog's own focus return, which runs in a later task.
+		await new Promise(resolve => setTimeout(resolve, 50))
+
+		expectFocusOnOutcome()
+	})
+
 	it("sends the user to sign in with their new password", async () => {
 		await submitAndRejectWith("Enter2fa")
 
 		fireEvent.click(screen.getByRole("button", { name: "Go to sign in" }))
 
 		expect(navigate).toHaveBeenCalledWith({ to: "/login" })
+	})
+})
+
+// A refused reset only shows a toast, so the button that was pressed has to keep the focus for the retry.
+describe("ResetForm — while the reset runs", () => {
+	async function submitWithKeysFile(): Promise<HTMLElement> {
+		render(createElement(ResetForm, { token: "reset-token" }))
+
+		fillForm()
+		await screen.findByText("Master keys imported (k.txt)")
+		const submit = screen.getByRole("button", { name: "Reset password" })
+		submit.focus()
+		fireEvent.click(submit)
+
+		return submit
+	}
+
+	it("keeps the submit button focusable, and usable again after a refusal", async () => {
+		let refuse: (reason: unknown) => void = () => undefined
+		completePasswordReset.mockImplementationOnce(
+			() =>
+				new Promise((_, reject) => {
+					refuse = reject
+				})
+		)
+		const submit = await submitWithKeysFile()
+
+		expect(submit.getAttribute("aria-disabled")).toBe("true")
+		expect(submit.hasAttribute("disabled")).toBe(false)
+
+		refuse(sdkDto("Server"))
+		await waitFor(() => {
+			expect(submit.getAttribute("aria-disabled")).not.toBe("true")
+		})
+
+		expect(submit.isConnected).toBe(true)
+		expect(submit.hasAttribute("disabled")).toBe(false)
+		expect(document.activeElement).toBe(submit)
+
+		fireEvent.click(submit)
+
+		expect(completePasswordReset).toHaveBeenCalledTimes(2)
+	})
+
+	it("starts no second attempt from the button or from Enter in a field", async () => {
+		const submit = await submitWithKeysFile()
+
+		fireEvent.click(submit)
+		// What Enter in a field ends in when the submit button is not natively disabled.
+		fireEvent.submit(screen.getByLabelText("Email"))
+
+		expect(completePasswordReset).toHaveBeenCalledTimes(1)
+	})
+
+	it("stays natively disabled while the form is incomplete", () => {
+		render(createElement(ResetForm, { token: "reset-token" }))
+
+		expect(screen.getByRole("button", { name: "Reset password" }).hasAttribute("disabled")).toBe(true)
 	})
 })
 

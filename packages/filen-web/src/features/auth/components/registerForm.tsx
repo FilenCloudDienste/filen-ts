@@ -1,13 +1,13 @@
-import { useState, type SubmitEvent } from "react"
+import { useEffect, useRef, useState, type SubmitEvent } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
-import { isPasswordStrongEnough, isValidEmail, ratePasswordStrength } from "@filen/shared"
+import { cn, isPasswordStrongEnough, isValidEmail, ratePasswordStrength } from "@filen/shared"
 import { sdkApi } from "@/lib/sdk/client"
 import { errorLabel } from "@/lib/i18n/errorLabel"
 import { getReferral } from "@/features/auth/lib/referral"
 import { useRegisterCheckQuery } from "@/features/auth/queries/registerCheck"
 import { useIsOnline } from "@/lib/useIsOnline"
-import { Button } from "@/components/ui/button"
+import { Button, EXPLAINED_DISABLED_CLASS } from "@/components/ui/button"
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { Spinner } from "@/components/ui/spinner"
@@ -52,6 +52,24 @@ function RegisterForm() {
 	const [pending, setPending] = useState(false)
 	const [resendPending, setResendPending] = useState(false)
 	const [registered, setRegistered] = useState(false)
+	const [failedAttempts, setFailedAttempts] = useState(0)
+	const emailRef = useRef<HTMLInputElement>(null)
+	const registeredRef = useRef<HTMLParagraphElement>(null)
+
+	// Disabling the form while a submit runs drops the focus to the page. After a failure, once the fields are enabled
+	// again, it goes to the email (a refusal is mostly about the address), unless the user moved it elsewhere meanwhile.
+	useEffect(() => {
+		if (failedAttempts > 0 && (document.activeElement === null || document.activeElement === document.body)) {
+			emailRef.current?.focus()
+		}
+	}, [failedAttempts])
+
+	// The message replaces the form and names the next step; focused, it is read out.
+	useEffect(() => {
+		if (registered) {
+			registeredRef.current?.focus()
+		}
+	}, [registered])
 
 	const emailValid = isValidEmail(email)
 	const passwordStrength = password.length > 0 ? ratePasswordStrength(password) : null
@@ -81,6 +99,7 @@ function RegisterForm() {
 			})
 			setRegistered(true)
 		} catch (err) {
+			setFailedAttempts(prev => prev + 1)
 			toast.error(errorLabel(err))
 		} finally {
 			setPending(false)
@@ -106,12 +125,20 @@ function RegisterForm() {
 	if (registered) {
 		return (
 			<div className="flex flex-col items-center gap-4 text-center">
-				<p className="text-sm text-muted-foreground">{t("accountCreatedCheckEmail")}</p>
+				<p
+					ref={registeredRef}
+					tabIndex={-1}
+					className="text-sm text-muted-foreground outline-none"
+				>
+					{t("accountCreatedCheckEmail")}
+				</p>
 				<Button
 					type="button"
 					variant="outline"
-					className="w-full"
+					className={cn("w-full", EXPLAINED_DISABLED_CLASS)}
 					disabled={resendPending}
+					// Natively disabled it would drop the focus while it sends.
+					focusableWhenDisabled
 					onClick={() => {
 						void handleResend()
 					}}
@@ -136,6 +163,7 @@ function RegisterForm() {
 						<FieldLabel htmlFor="register-email">{t("registerEmail")}</FieldLabel>
 						<Input
 							id="register-email"
+							ref={emailRef}
 							type="email"
 							autoComplete="email"
 							placeholder={t("registerEmailPlaceholder")}
@@ -150,6 +178,7 @@ function RegisterForm() {
 						<FieldLabel htmlFor="register-password">{t("registerPassword")}</FieldLabel>
 						<PasswordInput
 							id="register-password"
+							aria-describedby={passwordStrength === "weak" ? "register-password-requirement" : undefined}
 							autoComplete="new-password"
 							value={password}
 							disabled={pending}
@@ -157,7 +186,10 @@ function RegisterForm() {
 								setPassword(e.target.value)
 							}}
 						>
-							{passwordStrength && <StrengthMeter tier={passwordStrength} />}
+							<StrengthMeter
+								tier={passwordStrength}
+								requirementId="register-password-requirement"
+							/>
 						</PasswordInput>
 						<p className="text-xs text-muted-foreground">{t("registerPasswordWarning")}</p>
 					</Field>

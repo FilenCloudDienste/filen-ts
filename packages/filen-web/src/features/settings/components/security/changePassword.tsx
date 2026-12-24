@@ -143,6 +143,7 @@ function ChangePasswordRow() {
 						<FieldLabel htmlFor="new-password">{t("changePasswordNew")}</FieldLabel>
 						<PasswordInput
 							id="new-password"
+							aria-describedby={passwordStrength === "weak" ? "new-password-requirement" : undefined}
 							autoComplete="new-password"
 							value={newPassword}
 							disabled={pending}
@@ -150,7 +151,10 @@ function ChangePasswordRow() {
 								setNewPassword(e.target.value)
 							}}
 						>
-							{passwordStrength && <StrengthMeter tier={passwordStrength} />}
+							<StrengthMeter
+								tier={passwordStrength}
+								requirementId="new-password-requirement"
+							/>
 						</PasswordInput>
 					</Field>
 					<Field>

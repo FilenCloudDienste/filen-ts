@@ -30,6 +30,14 @@ describe("StrengthMeter", () => {
 		expect(container.querySelector("[aria-live]")?.textContent).toBe("")
 	})
 
+	it("renders nothing but the empty live region without a password", () => {
+		const { container } = render(<StrengthMeter tier={null} />)
+
+		expect(container.textContent).toBe("")
+		expect(container.querySelector("div[style]")).toBeNull()
+		expect(container.querySelectorAll("[aria-live]")).toHaveLength(1)
+	})
+
 	it("matches the rule the rating enforces", () => {
 		const twoClasses = "a".repeat(PASSWORD_MIN_LENGTH - 1) + "1"
 

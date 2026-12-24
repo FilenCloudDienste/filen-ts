@@ -1,8 +1,9 @@
-import type { ReactNode, SubmitEvent } from "react"
+import { useEffect, useRef, type ReactNode, type SubmitEvent } from "react"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Button } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
 import { pendingGuardedOpenChange } from "@/components/dialogs/dismissal.logic"
+import { ignoreHeldEnter } from "@/components/dialogs/heldEnter.logic"
 
 interface FormDialogProps {
 	open: boolean
@@ -44,6 +45,33 @@ function FormDialog({
 	children
 }: FormDialogProps) {
 	const handleOpenChange = pendingGuardedOpenChange(pending, onOpenChange)
+	const submittedFromRef = useRef<Element | null>(null)
+
+	// While `pending`, the submit button and usually the fields are disabled, which drops the focus to the page. When a
+	// refused submit enables them again, it goes back to the control that had it, unless it was moved meanwhile.
+	useEffect(() => {
+		if (pending) {
+			return
+		}
+
+		const submittedFrom = submittedFromRef.current
+		submittedFromRef.current = null
+
+		if (open && submittedFrom instanceof HTMLElement && document.activeElement === document.body) {
+			submittedFrom.focus()
+		}
+	}, [open, pending])
+
+	function handleSubmit(e: SubmitEvent): void {
+		// Closed, the form stays until the exit animation ends.
+		if (!open) {
+			e.preventDefault()
+			return
+		}
+
+		submittedFromRef.current = document.activeElement
+		onSubmit(e)
+	}
 
 	return (
 		<Dialog
@@ -60,7 +88,8 @@ function FormDialog({
 				className={wide === true ? "sm:max-w-lg" : undefined}
 			>
 				<form
-					onSubmit={onSubmit}
+					onSubmit={handleSubmit}
+					onKeyDown={ignoreHeldEnter}
 					className="flex flex-col gap-6"
 				>
 					<DialogHeader>

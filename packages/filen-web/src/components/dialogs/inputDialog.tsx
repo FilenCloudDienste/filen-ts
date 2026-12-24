@@ -3,9 +3,10 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Field, FieldDescription, FieldError, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { SecretInput } from "@/components/ui/secretInput"
-import { Button } from "@/components/ui/button"
+import { Button, EXPLAINED_DISABLED_CLASS } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
 import { pendingGuardedOpenChange } from "@/components/dialogs/dismissal.logic"
+import { ignoreHeldEnter } from "@/components/dialogs/heldEnter.logic"
 import { useSeededOnOpen } from "@/lib/useSeededOnOpen"
 
 interface InputDialogProps {
@@ -105,7 +106,8 @@ function InputDialog({
 
 	function handleSubmit(e: SubmitEvent): void {
 		e.preventDefault()
-		if (pending || !valid) {
+		// Closed, the form stays, focused, until the exit animation ends.
+		if (pending || !open || !valid) {
 			return
 		}
 		onSubmit(value)
@@ -156,6 +158,7 @@ function InputDialog({
 			<DialogContent closeButtonDisabled={pending}>
 				<form
 					onSubmit={handleSubmit}
+					onKeyDown={ignoreHeldEnter}
 					aria-busy={pending}
 					className="flex flex-col gap-6"
 				>
@@ -193,6 +196,9 @@ function InputDialog({
 						<Button
 							type="submit"
 							disabled={pending || !valid}
+							// Natively disabled it would drop the focus, and a refused submit would not give it back.
+							focusableWhenDisabled={pending}
+							className={EXPLAINED_DISABLED_CLASS}
 						>
 							{pending && <Spinner data-icon="inline-start" />}
 							{submitLabel}
