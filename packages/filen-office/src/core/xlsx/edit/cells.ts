@@ -41,7 +41,7 @@ import { joinedRuns, paragraphRuns } from "./formatRuns"
 import { sliceClock, type SliceClock, type Slicing } from "../../slicing"
 import { ABSENT, CellLog, type CellState } from "./history"
 import { typedSpills } from "./spill"
-import { legacyArrayAt } from "./legacyArrays"
+import { ArrayResults, legacyArrayAt } from "./legacyArrays"
 
 // Cell entries (cells.set) and clearing (cells.clear): what is typed, read as Excel reads it in that cell, written
 // into the store with its formula and its implied format, then recalculated. Undo writes the cells back as they were.
@@ -656,8 +656,8 @@ export async function spliceText(
 
 	const view = document.cellView(sheet, row, col)
 
-	// A spill or an array formula's result is no constant.
-	if ((view.flags & (CellFlag.SPILL | CellFlag.SPILL_ANCHOR | CellFlag.FORMULA_HIDDEN)) !== 0) return null
+	// What an array formula or a data table gives is no constant.
+	if ((view.flags & CellFlag.FORMULA_HIDDEN) !== 0 || new ArrayResults(model).holds(row, col, -1)) return null
 
 	const text = document.stringOf(model, existing.kind, existing.value)
 	const typed = view.input ?? text
@@ -670,7 +670,6 @@ export async function spliceText(
 	if (next === text) return null
 	if (document.locked(sheet, row, col)) return { refused: { reason: "protectedSheet" } }
 	if (next.length > SHEET_MAX_CELL_TEXT) return { refused: { reason: "tooLarge", detail: "text" } }
-	if (splitsArray(model, [row], [col])) return { refused: { reason: "arrayFormula" } }
 	if (await changesTableHeader(document, sheet, model, [row], [col], () => next)) return { refused: { reason: "tableHeader" } }
 
 	const clock = slicing === undefined ? undefined : sliceClock(slicing)

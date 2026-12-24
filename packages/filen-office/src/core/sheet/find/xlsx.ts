@@ -2,6 +2,7 @@ import type { SheetStore } from "../../xlsx/model/store"
 import { CellFlag, SHEET_MAX_COLS, type SheetId, type SheetRange } from "../protocol"
 import { setCells, spliceText } from "../../xlsx/edit/cells"
 import type { XlsxDocument } from "../../xlsx/edit/document"
+import { ArrayResults } from "../../xlsx/edit/legacyArrays"
 import { CellKind, SLOT_BLOCK, type XlsxSheetModel } from "../../xlsx/model/types"
 import { defineSheetFeature, type SheetReadContext } from "../registry"
 import { annotationStore } from "../../xlsx/comments/store"
@@ -26,6 +27,7 @@ class XlsxFindSheet implements FindSheet {
 	private view: { readonly text: string; readonly input: string | null; readonly flags: number } = { text: "", input: null, flags: 0 }
 	// Format keys by cell format.
 	private readonly formats = new Map<number, string>()
+	private results: ArrayResults | null = null
 
 	constructor(document: XlsxDocument, sheet: SheetId, model: XlsxSheetModel) {
 		this.document = document
@@ -89,6 +91,16 @@ class XlsxFindSheet implements FindSheet {
 		return this.read(row, col).text
 	}
 
+	private slotOf(row: number, col: number): number {
+		return row === this.row && col === this.col ? this.slot : this.store.locate(row, col)
+	}
+
+	filled(row: number, col: number): boolean {
+		this.results ??= new ArrayResults(this.model)
+
+		return this.results.holds(row, col, this.store.formula(this.slotOf(row, col)))
+	}
+
 	typed(row: number, col: number): string | null {
 		const view = this.read(row, col)
 
@@ -98,13 +110,14 @@ class XlsxFindSheet implements FindSheet {
 	}
 
 	text(row: number, col: number): string | null {
-		const slot = row === this.row && col === this.col ? this.slot : this.store.locate(row, col)
+		const slot = this.slotOf(row, col)
 
 		if (slot < 0 || this.store.formula(slot) >= 0) return null
 
 		const kind = this.store.kind(slot)
 
 		if (kind !== CellKind.SHARED_STRING && kind !== CellKind.INLINE_STRING) return null
+		if (this.filled(row, col)) return null
 
 		const view = this.read(row, col)
 
@@ -114,7 +127,7 @@ class XlsxFindSheet implements FindSheet {
 	}
 
 	format(row: number, col: number): string {
-		const slot = row === this.row && col === this.col ? this.slot : this.store.locate(row, col)
+		const slot = this.slotOf(row, col)
 		const xf = slot >= 0 ? this.store.style(slot) : this.document.startingStyle(this.model, row, col)
 		let key = this.formats.get(xf)
 

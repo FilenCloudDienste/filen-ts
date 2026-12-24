@@ -70,11 +70,14 @@ export interface FindSheet {
 	// What editing the cell starts from; null when that is hidden (a protected sheet's hidden formula): such a cell
 	// is matched by its value, and never replaced.
 	typed(row: number, col: number): string | null
+	// Whether an array formula or a data table fills the cell: it is found as any other, and never replaced alone.
+	filled(row: number, col: number): boolean
 	// The cell's format as a key: cells that look alike (font, fill, borders, alignment, number format) have equal keys.
 	format(row: number, col: number): string
 	// The sheet's notes or threaded comments; null for none (or when they do not read).
 	annotations(kind: "notes" | "comments"): Promise<FindAnnotations | null>
-	// The cell's text constant as typed (a quote prefix kept); null for a formula, a number, a hidden or an empty cell.
+	// The cell's text constant as typed (a quote prefix kept); null for a formula or its array's results, a
+	// number, a hidden or an empty cell.
 	text(row: number, col: number): string | null
 }
 
@@ -198,8 +201,8 @@ export interface WalkOptions {
 	readonly source: "cells" | "notes" | "comments"
 	readonly formatted: boolean
 	readonly byColumns: boolean
-	// By columns, the most passing cells of one range a walk can take before it stops (its first ones), or with
-	// `last`, the ones it keeps (its last ones): only those are held and ordered.
+	// By columns, how many passing cells of one range are held and ordered: its first ones, or with `last` its last
+	// ones. One more than the caller lists, for it to tell there are more.
 	readonly keep: number
 	readonly last: boolean
 }
@@ -480,8 +483,8 @@ export async function findCells(
 		// A format alone finds the cells kept only for their format too, as Excel's does.
 		formatted: matcher === null,
 		byColumns,
-		// "before" keeps the last `limit`; otherwise one past them tells there are more.
-		keep: start === "before" ? limit : limit + 1,
+		// One past the limit, listed by neither direction, tells there are more.
+		keep: limit + 1,
 		last: start === "before"
 	}
 	const test = cellTest(matcher, request.lookIn, format)
@@ -588,6 +591,17 @@ export async function replaceCells(
 	const bySheet = new Map<SheetId, Replaced>()
 	let count = 0
 	let tooMany = false
+	// Whether a cell the replacement would change was left to the array formula or data table filling it.
+	let left = false
+	const inputFor = (cells: FindSheet, row: number, col: number): string | null => {
+		const next = replaced(matcher, cells, row, col, command.replacement)
+
+		if (next === null || !cells.filled(row, col)) return next
+
+		left = true
+
+		return null
+	}
 	const take = (sheet: SheetId, row: number, col: number, input: string): void => {
 		let entry = bySheet.get(sheet)
 
@@ -606,6 +620,7 @@ export async function replaceCells(
 
 	if (command.cells !== undefined) {
 		const scoped = command.scope === "workbook" ? new Set(document.searched()) : new Set([command.scope.sheet])
+		const read = new Map<SheetId, FindSheet | null>()
 
 		for (let i = 0; i + 2 < command.cells.length; i += 3) {
 			const sheet = command.cells[i] ?? 0
@@ -615,7 +630,12 @@ export async function replaceCells(
 			if (!scoped.has(sheet) || row >= SHEET_MAX_ROWS || col >= SHEET_MAX_COLS) continue
 			if (held !== null && !inside(held, row, col)) continue
 
-			const cells = await document.sheet(sheet, context)
+			let cells = read.get(sheet)
+
+			if (cells === undefined) {
+				cells = await document.sheet(sheet, context)
+				read.set(sheet, cells)
+			}
 
 			if (cells === null) continue
 
@@ -631,10 +651,7 @@ export async function replaceCells(
 				matcher === null
 			)
 
-			const next =
-				holds && (format === null || cells.format(row, col) === format)
-					? replaced(matcher, cells, row, col, command.replacement)
-					: null
+			const next = holds && (format === null || cells.format(row, col) === format) ? inputFor(cells, row, col) : null
 
 			if (next !== null) take(sheet, row, col, next)
 		}
@@ -645,7 +662,7 @@ export async function replaceCells(
 			context,
 			cell => format === null || cell.cells.format(cell.row, cell.col) === format,
 			cell => {
-				const next = replaced(matcher, cell.cells, cell.row, cell.col, command.replacement)
+				const next = inputFor(cell.cells, cell.row, cell.col)
 
 				if (next === null) return false
 
@@ -664,6 +681,8 @@ export async function replaceCells(
 	}
 
 	if (tooMany) return { refused: { reason: "tooLarge" } }
+	// Nothing else to replace in: said, rather than done without a word.
+	if (count === 0 && left) return { refused: { reason: "arrayFormula" } }
 
 	const steps: SheetEditStep[] = []
 	let written = 0

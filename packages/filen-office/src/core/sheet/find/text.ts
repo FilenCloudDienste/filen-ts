@@ -38,6 +38,10 @@ class TextFindSheet implements FindSheet {
 		return this.document.text(row, col)
 	}
 
+	filled(): boolean {
+		return false
+	}
+
 	text(row: number, col: number): string | null {
 		const text = this.document.text(row, col)
 

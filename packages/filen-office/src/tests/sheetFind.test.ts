@@ -1,12 +1,19 @@
 import { strFromU8, strToU8, unzipSync, zipSync } from "fflate"
 import { describe, expect, it } from "vitest"
 import { findMatcher, foldText } from "../core/sheet/find/match"
-import { CellFlag, type SheetQueryResult, type SheetSessionApi } from "../core/sheet/protocol"
+import { CellFlag, type SheetQueryResult, type SheetRange, type SheetSessionApi } from "../core/sheet/protocol"
+import { ArrayResults } from "../core/xlsx/edit/legacyArrays"
+import { FormulaTable } from "../core/xlsx/model/formulas"
+import { SheetStore } from "../core/xlsx/model/store"
+import { SheetStrings } from "../core/xlsx/model/strings"
+import { CellKind, FormulaKind, type XlsxSheetModel } from "../core/xlsx/model/types"
 import { rng } from "./mulberry32"
-import { buildFixture, firstTile, tileEntry } from "./sheetSessionFixtures"
+import { odsBytes, table } from "./odsFixtures"
+import { buildFixture, cells, changeOf, firstTile, tileEntry, tileTexts } from "./sheetSessionFixtures"
 import { openKeys, sheetBody } from "./sheetKeysFixtures"
 import { openAnnotated } from "./sheetNotesFixtures"
 import { budget } from "./timing"
+import { STYLES } from "./xlsxWriteFixtures"
 
 function triples(result: SheetQueryResult<"find">): number[][] {
 	const out: number[][] = []
@@ -420,6 +427,32 @@ describe("the find query", () => {
 		expect(last.more).toBe(true)
 	})
 
+	it("says there are more before `from` when one column holds more than the limit", async () => {
+		const { session } = await openKeys({ sheets: [{ name: "One", body: sheetBody([["x"], ["x"], ["x"], ["x"], ["x"]]) }] })
+
+		// From a cell right of them, and from the first match itself.
+		for (const from of [
+			{ sheet: 0, row: 0, col: 4 },
+			{ sheet: 0, row: 0, col: 0 }
+		]) {
+			const last = await find(session, { text: "x", from, byColumns: true, start: "before", limit: 3 })
+
+			expect(triples(last)).toEqual([
+				[0, 2, 0],
+				[0, 3, 0],
+				[0, 4, 0]
+			])
+			expect(last.more).toBe(true)
+
+			const all = await find(session, { text: "x", from, byColumns: true, start: "before", limit: 5 })
+
+			expect(triples(all)).toHaveLength(5)
+			expect(all.more).toBe(false)
+		}
+
+		session.close()
+	})
+
 	it("looks in notes and in threaded comments, any comment of a thread", async () => {
 		const { session, sheets } = await openAnnotated(BOOK)
 		const sheet = sheets[0] ?? 0
@@ -796,5 +829,186 @@ describe("find.replace", () => {
 		await session.undo()
 
 		expect(tileEntry(await firstTile(session, 0), 1, 1)?.text).toBe("apple pie")
+	})
+
+	const replaceAll = (session: SheetSessionApi, text: string, replacement: string, more: object = {}) =>
+		session.command({ type: "find.replace", scope: "workbook", text, replacement, matchCase: false, wholeCell: false, ...more })
+	const LIST = { sheets: [{ name: "One", body: sheetBody([["Paris"], ["Paris"], ["Rome"], ["Berlin"]]) }] }
+
+	it("leaves what a dynamic array spills to the array, and replaces in its formula", async () => {
+		const { session } = await openKeys(LIST)
+
+		changeOf(await session.command({ type: "cells.set", sheet: 0, cells: cells([[0, 2, '=UNIQUE(A1:A4&"")']]) }))
+
+		const spilled = async (): Promise<(string | undefined)[]> => {
+			const texts = tileTexts(await firstTile(session, 0))
+
+			return ["0,2", "1,2", "2,2", "3,2"].map(key => texts.get(key))
+		}
+
+		expect(await spilled()).toEqual(["Paris", "Rome", "Berlin", undefined])
+		// Found by its value, never typed over: alone or with every match.
+		expect(triples(await find(session, { text: "Rome" }))).toEqual([
+			[0, 1, 2],
+			[0, 2, 0]
+		])
+		expect(await replaceAll(session, "Rome", "Oslo", { cells: Uint32Array.of(0, 1, 2) })).toMatchObject({
+			ok: false,
+			refusal: { reason: "arrayFormula" }
+		})
+		expect(await spilled()).toEqual(["Paris", "Rome", "Berlin", undefined])
+		expect(await replaceAll(session, "Rome", "Oslo")).toMatchObject({ ok: true, replaced: 1 })
+		expect(await spilled()).toEqual(["Paris", "Oslo", "Berlin", undefined])
+		// The first cell's own formula is typed.
+		expect(await replaceAll(session, "A1:A4", "A1:A3")).toMatchObject({ ok: true, replaced: 1 })
+		expect(await spilled()).toEqual(["Paris", "Oslo", undefined, undefined])
+		session.close()
+	})
+
+	it("types over what blocks a dynamic array's spill, and over no spilled cell of a format", async () => {
+		const { session } = await openKeys(LIST)
+
+		changeOf(await session.command({ type: "cells.set", sheet: 0, cells: cells([[1, 2, "wall"]]) }))
+		changeOf(await session.command({ type: "cells.set", sheet: 0, cells: cells([[0, 2, "=UNIQUE(A1:A4)"]]) }))
+		expect(tileEntry(await firstTile(session, 0), 0, 2)?.text).toBe("#SPILL!")
+		expect(await replaceAll(session, "wall", "")).toMatchObject({ ok: true, replaced: 1 })
+		expect(tileEntry(await firstTile(session, 0), 1, 2)?.text).toBe("Rome")
+
+		const format = await session.query("find.format", { sheet: 0, row: 0, col: 0 })
+
+		// Of the column, only the array's own cell is typed.
+		expect(
+			await replaceAll(session, "", "x", {
+				scope: { sheet: 0 },
+				format,
+				within: [{ startRow: 0, startCol: 2, endRow: 3, endCol: 2 }]
+			})
+		).toMatchObject({ ok: true, replaced: 1 })
+
+		const texts = tileTexts(await firstTile(session, 0))
+
+		expect(["0,2", "1,2", "2,2"].map(key => texts.get(key))).toEqual(["x", undefined, undefined])
+		session.close()
+	})
+
+	it("replaces beside a legacy array and a data table, leaving their cells", async () => {
+		const { session } = await openKeys({
+			sheets: [
+				{
+					name: "One",
+					body:
+						'<sheetData><row r="1"><c r="A1"><v>14</v></c><c r="B1"><f>A3*2</f><v>2</v></c>' +
+						'<c r="D1"><f t="array" ref="D1:E2">A1:A2+14</f><v>28</v></c><c r="E1"><v>28</v></c></row>' +
+						'<row r="2"><c r="A2"><v>0</v></c><c r="D2"><v>14</v></c><c r="E2"><v>14</v></c></row>' +
+						'<row r="3"><c r="A3"><v>1</v></c></row>' +
+						'<row r="4"><c r="A4"><v>7</v></c><c r="B4"><f t="dataTable" ref="B4:B5" dt2D="0" dtr="0" r1="A3"/><v>14</v></c></row>' +
+						'<row r="5"><c r="A5"><v>7</v></c><c r="B5"><v>14</v></c></row>' +
+						'<row r="6"><c r="A6"><v>14</v></c></row></sheetData>'
+				}
+			]
+		})
+
+		expect(await replaceAll(session, "14", "15")).toMatchObject({ ok: true, replaced: 2 })
+
+		const texts = tileTexts(await firstTile(session, 0))
+
+		expect(["0,0", "5,0"].map(key => texts.get(key))).toEqual(["15", "15"])
+		expect(["0,3", "0,4", "1,3", "1,4"].map(key => texts.get(key))).toEqual(["29", "29", "14", "14"])
+		expect(["3,1", "4,1"].map(key => texts.get(key))).toEqual(["14", "14"])
+
+		// With no other cell to replace in, the replace is refused; with none it would change, it is not.
+		const refused = { ok: false, refusal: { reason: "arrayFormula" } }
+
+		expect(await replaceAll(session, "29", "30")).toMatchObject(refused)
+		expect(await replaceAll(session, "14", "15")).toMatchObject(refused)
+		expect(await replaceAll(session, "14", "15", { cells: Uint32Array.of(0, 4, 1) })).toMatchObject(refused)
+		expect(await replaceAll(session, "29", "29")).toMatchObject({ ok: true })
+		expect(await replaceAll(session, "99", "30")).toMatchObject({ ok: true })
+		session.close()
+	})
+
+	it("finds the formula of a legacy array and the value of its cells, and types over neither", async () => {
+		const { session } = await openKeys({
+			sheets: [
+				{
+					name: "One",
+					body:
+						'<sheetData><row r="1"><c r="A1"><v>1</v></c><c r="B1"><f>SUM(A1:A2)</f><v>1234.5</v></c>' +
+						'<c r="D1" s="1"><f t="array" ref="D1:D2">SUM(A1:A2)*A1:A2</f><v>1234.5</v></c></row>' +
+						'<row r="2"><c r="A2"><v>1233.5</v></c><c r="D2" s="1"><v>1522755.75</v></c></row></sheetData>'
+				}
+			],
+			// #,##0.00.
+			styles: STYLES.replace('numFmtId="14"', 'numFmtId="4"')
+		})
+		const formulas = (text: string) => find(session, { text, lookIn: "formulas" })
+
+		expect(tileEntry(await firstTile(session, 0), 1, 3)?.text).toBe("1,522,755.75")
+		expect(triples(await formulas("SUM("))).toEqual([
+			[0, 0, 1],
+			[0, 0, 3]
+		])
+		// As the formula bar has it, without the format's separators.
+		expect(triples(await formulas("1522755.75"))).toEqual([[0, 1, 3]])
+		expect(await replaceAll(session, "SUM(", "MAX(")).toMatchObject({ ok: true, replaced: 1 })
+		expect(triples(await formulas("SUM("))).toEqual([[0, 0, 3]])
+		expect(triples(await formulas("MAX("))).toEqual([[0, 0, 1]])
+		session.close()
+	})
+
+	it("leaves what a dynamic array spills in an OpenDocument spreadsheet", async () => {
+		const row = (text: string): string =>
+			`<table:table-row><table:table-cell office:value-type="string"><text:p>${text}</text:p></table:table-cell></table:table-row>`
+		const { session } = await openKeys(odsBytes({ body: table("One", ["Paris", "Paris", "Rome"].map(row).join("")) }), { kind: "ods" })
+
+		changeOf(await session.command({ type: "cells.set", sheet: 0, cells: cells([[0, 2, "=UNIQUE(A1:A3)"]]) }))
+		expect(await replaceAll(session, "Rome", "Oslo")).toMatchObject({ ok: true, replaced: 1 })
+
+		const texts = tileTexts(await firstTile(session, 0))
+
+		expect(["2,0", "0,2", "1,2"].map(key => texts.get(key))).toEqual(["Oslo", "Paris", "Oslo"])
+		session.close()
+	})
+})
+
+describe("the cells an array's results fill", () => {
+	it("are told from the cells around them, whatever order they are asked in", () => {
+		const draw = rng(11)
+		const random = (n: number): number => Math.floor(draw() * n)
+
+		for (let round = 0; round < 40; round++) {
+			const store = new SheetStore([], new SheetStrings(), new FormulaTable())
+			const refs: SheetRange[] = []
+
+			// Overlapping ones too: a file may hold them.
+			for (let n = 0; n < 12; n++) {
+				const startRow = random(20)
+				const startCol = random(12)
+				const ref = { startRow, startCol, endRow: startRow + random(6), endCol: startCol + random(4) }
+				const kind = n % 4 === 0 ? FormulaKind.DATA_TABLE : FormulaKind.ARRAY
+				const id = store.formulas.add({ kind, text: "A1", sharedIndex: -1, ref, flags: 0, cellMetadata: n % 4 === 1 ? 1 : -1 })
+
+				// Every third one no longer stands in its first cell.
+				if (n % 3 !== 0) store.setCell(startRow, startCol, CellKind.EMPTY, 0, 0, id)
+
+				refs.push(ref)
+			}
+
+			const live = refs.filter(
+				(ref, id) =>
+					store.formula(store.locate(ref.startRow, ref.startCol)) === id &&
+					(ref.endRow > ref.startRow || ref.endCol > ref.startCol)
+			)
+			const results = new ArrayResults({ store } as unknown as XlsxSheetModel)
+
+			for (let n = 0; n < 400; n++) {
+				const row = n < 200 ? Math.floor(n / 8) : random(30)
+				const col = random(18)
+
+				expect(results.holds(row, col, -1)).toBe(
+					live.some(ref => row >= ref.startRow && row <= ref.endRow && col >= ref.startCol && col <= ref.endCol)
+				)
+			}
+		}
 	})
 })

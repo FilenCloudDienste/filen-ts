@@ -1,6 +1,7 @@
 import type { XlsxDocument } from "../../xlsx/edit/document"
+import { cellKeyOf, cellState, type ShownResult } from "../../xlsx/edit/history"
 import { CellKind, type XlsxSheetStore } from "../../xlsx/model/types"
-import type { SheetId } from "../protocol"
+import { SHEET_MAX_COLS, type SheetId } from "../protocol"
 import { defineSheetFeature } from "../registry"
 
 // Formula auditing (Excel's Formulas ▸ Trace Precedents, Trace Dependents and Error Checking, Calc's Detective): one
@@ -51,18 +52,28 @@ export const xlsxAuditFeature = defineSheetFeature<XlsxDocument>({
 
 				const model = await context.doc.ready(request.sheet, context.slicing, context.signal)
 
-				return nextErrorCell(model.store, request.row, request.col)
+				return nextErrorCell(model.store, context.doc.shownResults.get(request.sheet), request.row, request.col)
 			}
 		}
 	}
 })
 
-// The first error cell after (row, col) in reading order, else the first of the sheet (which may be that cell).
-export function nextErrorCell(store: Pick<XlsxSheetStore, "blocks">, row: number, col: number): { row: number; col: number } | null {
+// The first cell showing an error after (row, col) in reading order, else the first of the sheet (which may be that
+// cell). `shown`: the results the session shows for cells that store none, or in place of the stored one.
+export function nextErrorCell(
+	store: XlsxSheetStore,
+	shown: ReadonlyMap<number, ShownResult> | undefined,
+	row: number,
+	col: number
+): { row: number; col: number } | null {
 	let after: { row: number; col: number } | null = null
 	let first: { row: number; col: number } | null = null
 	const before = (a: number, b: number, than: { row: number; col: number } | null): boolean =>
 		than === null || a < than.row || (a === than.row && b < than.col)
+	const take = (r: number, c: number): void => {
+		if (before(r, c, first)) first = { row: r, col: c }
+		if ((r > row || (r === row && c > col)) && before(r, c, after)) after = { row: r, col: c }
+	}
 
 	for (const block of store.blocks) {
 		for (let r = 0; r < block.rowCount; r++) {
@@ -73,11 +84,22 @@ export function nextErrorCell(store: Pick<XlsxSheetStore, "blocks">, row: number
 				if (block.kinds[i] !== CellKind.ERROR) continue
 
 				const c = block.cols[i] ?? 0
+				const result = (block.formulas?.[i] ?? -1) < 0 ? undefined : shown?.get(cellKeyOf(at, c))
 
-				if (before(at, c, first)) first = { row: at, col: c }
-				if ((at > row || (at === row && c > col)) && before(at, c, after)) after = { row: at, col: c }
+				if (result?.recalculated !== true || result.error) take(at, c)
 			}
 		}
+	}
+
+	for (const [key, result] of shown ?? []) {
+		if (!result.error) continue
+
+		const r = Math.floor(key / SHEET_MAX_COLS)
+		const c = key % SHEET_MAX_COLS
+		const cell = cellState(store, r, c, result)
+
+		// As the cell shows it: a result stands in for a stored one only when recalculated.
+		if (cell.formula >= 0 && (cell.kind === CellKind.EMPTY || result.recalculated === true)) take(r, c)
 	}
 
 	return after ?? first

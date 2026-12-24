@@ -10,7 +10,7 @@ import {
 } from "../core/sheet"
 import { CellFlag, type SheetQueryResult, type SheetSessionApi } from "../core/sheet/protocol"
 import type { SpellingChecker } from "../core/spelling/checker"
-import { SML, firstTile, tileEntry } from "./sheetSessionFixtures"
+import { SML, cells, changeOf, firstTile, tileEntry } from "./sheetSessionFixtures"
 import { openKeys, sheetBody } from "./sheetKeysFixtures"
 
 const DICTIONARY = "en"
@@ -221,6 +221,26 @@ describe("spelling.change", () => {
 
 		expect(result.ok && result.change.state.canUndo).toBe(false)
 		expect(tileEntry(await firstTile(session, 0), 0, 0)?.text).toBe("the cat")
+	})
+
+	it("lists no cell an array fills, and changes none", async () => {
+		const { session } = await openKeys({ sheets: [{ name: "One", body: sheetBody([["the cat"], ["teh dog"]]) }] })
+
+		changeOf(await session.command({ type: "cells.set", sheet: 0, cells: cells([[0, 2, '=SORT(A1:A2&"")']]) }))
+		expect(tileEntry(await firstTile(session, 0), 0, 2)?.text).toBe("teh dog")
+		expect(tileEntry(await firstTile(session, 0), 1, 2)?.text).toBe("the cat")
+
+		const listed = await session.query("spelling.cells", { sheet: 0, from: { row: 0, col: 0 }, start: "at", limit: 10 })
+
+		expect(pairs(listed)).toEqual([
+			[0, 0],
+			[1, 0]
+		])
+
+		await session.command({ type: "spelling.change", sheet: 0, row: 1, col: 2, from: 0, to: 3, word: "the", replacement: "a" })
+		expect(tileEntry(await firstTile(session, 0), 0, 2)?.text).toBe("teh dog")
+		expect(tileEntry(await firstTile(session, 0), 1, 2)?.text).toBe("the cat")
+		session.close()
 	})
 
 	it("keeps the cell text when the new text would read as a value typed", async () => {

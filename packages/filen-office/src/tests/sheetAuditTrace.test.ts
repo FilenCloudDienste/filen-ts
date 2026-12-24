@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { openFixture } from "./sheetSessionFixtures"
+import { firstTile, openFixture, tileEntry } from "./sheetSessionFixtures"
 
 // Trace Precedents and Dependents: one level of what a formula reads and of what reads a cell, across sheets.
 
@@ -87,6 +87,39 @@ describe("sheet session: error checking", () => {
 		})
 
 		expect(await session.query("audit.nextError", { sheet: info.sheets[0]!.id, row: 0, col: 0 })).toBeNull()
+		session.close()
+	})
+
+	// B1 beside A1 (0), which shows `text` once the workbook opened is calculated.
+	async function calculated(b1: string, text: string, workbookTail = "") {
+		const { session, info } = await openFixture({
+			sheets: [{ name: "One", body: `<sheetData><row r="1"><c r="A1"><v>0</v></c>${b1}</row></sheetData>` }],
+			workbookTail
+		})
+		const sheet = info.sheets[0]!.id
+
+		await session.intent()
+		expect(tileEntry(await firstTile(session, sheet), 0, 1)?.text).toBe(text)
+
+		return { session, sheet }
+	}
+
+	it.each([
+		["the file keeps no result for", '<c r="B1"><f>1/A1</f></c>', ""],
+		["kept stale under fullCalcOnLoad", '<c r="B1"><f>1/A1</f><v>0</v></c>', '<calcPr calcId="1" fullCalcOnLoad="1"/>'],
+		["of a volatile formula", '<c r="B1"><f>1/OFFSET(A1,0,0)</f><v>4</v></c>', ""]
+	])("finds an error calculated here %s", async (_, b1, workbookTail) => {
+		const { session, sheet } = await calculated(b1, "#DIV/0!", workbookTail)
+
+		expect(await session.query("audit.nextError", { sheet, row: 0, col: 0 })).toEqual({ row: 0, col: 1 })
+		expect(await session.query("audit.nextError", { sheet, row: 5, col: 5 })).toEqual({ row: 0, col: 1 })
+		session.close()
+	})
+
+	it("passes over a stored error whose formula gives none now", async () => {
+		const { session, sheet } = await calculated('<c r="B1" t="e"><f>OFFSET(A1,0,0)+1</f><v>#DIV/0!</v></c>', "1")
+
+		expect(await session.query("audit.nextError", { sheet, row: 0, col: 0 })).toBeNull()
 		session.close()
 	})
 })
