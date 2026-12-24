@@ -6,14 +6,16 @@ import { QueryClient } from "@tanstack/react-query"
 import type { File, FileMeta, SharingRole } from "@filen/sdk-rs"
 import type { DriveVariant } from "@/features/drive/lib/preferences"
 import { testUuid } from "@/tests/support/uuid"
+import { mockSharedFile, receiverRole, sharerRole } from "@/tests/fixtures/sdk"
 import type { PresentationSaveEdits } from "@/features/drive/lib/previewSave.logic"
 import type { TextBuffer } from "@/features/preview/lib/textFile"
 
-const { toast, runPreviewSave, nameExistsInDirectory, listings, cachedListings, logError } = vi.hoisted(() => ({
+const { toast, runPreviewSave, nameExistsInDirectory, getFileByStableUuid, listings, cachedListings, logError } = vi.hoisted(() => ({
 	logError: vi.fn(),
 	toast: Object.assign(vi.fn(), { success: vi.fn(), error: vi.fn() }),
 	runPreviewSave: vi.fn(),
 	nameExistsInDirectory: vi.fn(() => Promise.resolve(false)),
+	getFileByStableUuid: vi.fn<(stableUuid: string) => Promise<unknown>>(() => Promise.resolve(undefined)),
 	// Whether the listings were read this session (else restored from disk).
 	listings: { current: true },
 	// The cached listings, by `${variant}:${uuid}`.
@@ -31,7 +33,7 @@ vi.mock("react-i18next", () => ({
 }))
 vi.mock("@/lib/i18n", () => ({ i18n: { t: (key: string) => key } }))
 vi.mock("@/queries/client", () => ({ queryClient: new QueryClient() }))
-vi.mock("@/lib/sdk/client", () => ({ sdkApi: { nameExistsInDirectory, uploadFileBytes: vi.fn() } }))
+vi.mock("@/lib/sdk/client", () => ({ sdkApi: { nameExistsInDirectory, getFileByStableUuid, uploadFileBytes: vi.fn() } }))
 vi.mock("@/features/drive/lib/previewSave.logic", async () => {
 	const actual = await vi.importActual<typeof import("@/features/drive/lib/previewSave.logic")>("@/features/drive/lib/previewSave.logic")
 
@@ -65,15 +67,38 @@ function meta(name: string): FileMeta {
 	return { type: "decoded", data: { name, mime: "text/plain", modified: 0n, size: 1n, key: "k", version: 2 } }
 }
 
-// A file of a shared directory, as the shared listings hold it.
-function sharedFile(label: string, overrides: Partial<File> = {}): DriveItem {
-	const owned = file(label, overrides)
+const RECEIVER = receiverRole(7, "friend@filen.io")
+
+// A file of a shared directory, as the SDK lists it: without a stable id. By default one the user shares.
+function sharedFile(label: string, overrides: Partial<File> = {}, sharingRole: SharingRole = RECEIVER): DriveItem {
+	const owned = file(label, { stableUUID: undefined, ...overrides })
 
 	if (owned.type !== "file") {
 		throw new Error("not a file")
 	}
 
-	return narrowItem({ ...owned.data, sharingRole: { type: "sharer" } as unknown as SharingRole })
+	return narrowItem({ ...owned.data, sharingRole })
+}
+
+// A file shared on its own, as the Shared by me root lists it.
+function sharedRootFile(label: string): DriveItem {
+	const item = narrowItem(mockSharedFile({ uuid: testUuid(label), meta: meta("notes.txt"), sharingRole: RECEIVER }))
+
+	if (item.type !== "sharedRootFile") {
+		throw new Error("not a shared root file")
+	}
+
+	return item
+}
+
+// The socket's two events of a content save elsewhere, `item` replacing `retired`, in either order.
+function saveElsewhere(item: DriveItem, retired: string, successorFirst = false): void {
+	if (successorFirst) {
+		emitPreviewFileRevised({ item })
+		emitPreviewFileRevised({ item, retiredUuid: testUuid(retired), repeat: true })
+	} else {
+		emitPreviewFileRevised({ item, retiredUuid: testUuid(retired) })
+	}
 }
 
 function file(label: string, overrides: Partial<File> = {}): DriveItem {
@@ -101,7 +126,9 @@ function setup(
 	items = [file("a"), file("b", { stableUUID: "other" as File["stableUUID"] })],
 	index = 0,
 	readEdits?: () => Promise<Uint8Array | PresentationSaveEdits | null>,
-	variant: DriveVariant = "drive"
+	variant: DriveVariant = "drive",
+	keepsMoved = false,
+	savesUnder: (item: DriveItem) => boolean = () => true
 ) {
 	const savedRef = { current: new Map<string, DriveItem>() as ReadonlyMap<string, DriveItem> }
 	const commitSaved = vi.fn((frozenUuid: string, item: DriveItem) => {
@@ -119,6 +146,7 @@ function setup(
 		(props: { items: DriveItem[]; index: number }) =>
 			usePreviewRemoteChanges({
 				variant,
+				keepsMoved,
 				items: props.items,
 				index: props.index,
 				savedRef,
@@ -131,6 +159,7 @@ function setup(
 
 						return Promise.resolve(text === undefined ? null : new TextEncoder().encode(text))
 					}),
+				savesUnder,
 				onItemRemoved
 			}),
 		{ initialProps: { items, index } }
@@ -963,15 +992,17 @@ describe("usePreviewRemoteChanges", () => {
 	it("looks up a file shared on its own in the restored shared root listing", async () => {
 		setPreviewDirty(false)
 		listings.current = false
-		cachedListings.set("sharedIn:", [sharedFile("a", { meta: meta("old.txt") })])
+		const sharer = sharerRole(7, "friend@filen.io")
+
+		cachedListings.set("sharedIn:", [sharedFile("a", { meta: meta("old.txt") }, sharer)])
 
 		const events: string[] = []
 		const unsubscribe = subscribePreviewReconcile(event => {
 			events.push(event.type)
 		})
-		const listing = serveListing([sharedFile("a")])
+		const listing = serveListing([sharedFile("a", {}, sharer)])
 
-		setup([sharedFile("a", { meta: meta("old.txt") })], 0, undefined, "sharedIn")
+		setup([sharedFile("a", { meta: meta("old.txt") }, sharer)], 0, undefined, "sharedIn")
 
 		await flush()
 
@@ -1255,7 +1286,11 @@ describe("usePreviewRemoteChanges", () => {
 			emitPreviewItemMoved(file("a1", { parent: testUuid("elsewhere"), meta: meta("renamed.txt") }))
 		})
 
-		expect(commitSaved).not.toHaveBeenCalled()
+		// Still the file the edits are made on, which a save now writes over that version.
+		expect(commitSaved.mock.calls).toEqual([
+			[testUuid("a"), file("a", { meta: meta("renamed.txt") })],
+			[testUuid("a"), file("a", { parent: testUuid("elsewhere"), meta: meta("renamed.txt") })]
+		])
 
 		act(() => {
 			setPreviewDirty(false)
@@ -1505,5 +1540,685 @@ describe("usePreviewRemoteChanges", () => {
 			hook.rerender({ items: [file("a"), file("b", { stableUUID: "other" as File["stableUUID"] })], index: 1 })
 		})
 		expect(onItemRemoved).toHaveBeenCalledExactlyOnceWith(testUuid("a"))
+	})
+})
+
+// A Shared by me row carries no stable id: a version saved elsewhere finds its slot by the uuid it retires.
+describe("a Shared by me file saved elsewhere", () => {
+	const SHAPES = [
+		["nested", sharedFile],
+		["shared on its own", sharedRootFile]
+	] as const
+	const ORDERS = [
+		["its fileNew last", false],
+		["its fileNew first", true]
+	] as const
+	const CASES = SHAPES.flatMap(([shape, make]) =>
+		ORDERS.map(([order, successorFirst]) => [`${shape}, ${order}`, make, successorFirst] as const)
+	)
+
+	it.each(CASES)("asks over unsaved edits (%s)", (_name, make, successorFirst) => {
+		const { hook, commitSaved } = setup([make("a")], 0, undefined, "sharedOut")
+
+		act(() => {
+			saveElsewhere(file("a1"), "a", successorFirst)
+		})
+
+		expect(hook.result.current.prompt).toMatchObject({ kind: "revised", theirs: { data: { uuid: testUuid("a1") } } })
+		expect(commitSaved).not.toHaveBeenCalled()
+	})
+
+	it.each(CASES)("is shown in a clean preview, on screen or not (%s)", (_name, make, successorFirst) => {
+		setPreviewDirty(false)
+
+		const { savedRef } = setup([make("a"), make("b")], 0, undefined, "sharedOut")
+
+		act(() => {
+			saveElsewhere(file("theirs"), "a", successorFirst)
+			saveElsewhere(file("theirs-b", { stableUUID: "other" as File["stableUUID"] }), "b", successorFirst)
+		})
+
+		expect(savedRef.current.get(testUuid("a"))?.data.uuid).toBe(testUuid("theirs"))
+		expect(savedRef.current.get(testUuid("b"))?.data.uuid).toBe(testUuid("theirs-b"))
+		expect(toast).toHaveBeenCalledTimes(1)
+		expect(toast).toHaveBeenCalledWith("preview:previewUpdatedElsewhere")
+	})
+
+	it.each(CASES)("is told when a save here went over it (%s)", (_name, make, successorFirst) => {
+		const { hook, commitSaved } = setup([make("a")], 0, undefined, "sharedOut")
+		const saved = file("mine")
+
+		hook.result.current.saveStarted()
+
+		act(() => {
+			saveElsewhere(file("a1"), "a", successorFirst)
+			saveElsewhere(saved, "a1", successorFirst)
+		})
+
+		expect(hook.result.current.prompt).toBeNull()
+
+		act(() => {
+			commitSaved(testUuid("a"), saved)
+			setPreviewDirty(false)
+			hook.result.current.saveSettled(saved)
+		})
+
+		expect(toast).toHaveBeenCalledTimes(1)
+		expect(toast).toHaveBeenCalledWith("previewSaveReplacedNewer")
+	})
+
+	it.each(CASES)("asks about it once a save here failed (%s)", (_name, make, successorFirst) => {
+		const { hook } = setup([make("a")], 0, undefined, "sharedOut")
+
+		hook.result.current.saveStarted()
+
+		act(() => {
+			saveElsewhere(file("a1"), "a", successorFirst)
+			hook.result.current.saveSettled(null)
+		})
+
+		expect(hook.result.current.prompt).toMatchObject({ kind: "revised", theirs: { data: { uuid: testUuid("a1") } } })
+	})
+
+	it.each(CASES)("asks again about the next version after edits were kept over one (%s)", (_name, make, successorFirst) => {
+		const { hook } = setup([make("a")], 0, undefined, "sharedOut")
+
+		act(() => {
+			saveElsewhere(file("a1"), "a", successorFirst)
+		})
+
+		act(() => {
+			hook.result.current.keepMine()
+		})
+
+		expect(hook.result.current.prompt).toBeNull()
+
+		act(() => {
+			saveElsewhere(file("a2"), "a1", successorFirst)
+		})
+
+		expect(hook.result.current.prompt).toMatchObject({ kind: "revised", theirs: { data: { uuid: testUuid("a2") } } })
+	})
+
+	it.each(CASES)("asks after a save here already showed its own version, never about that one (%s)", (_name, make, successorFirst) => {
+		const { hook, commitSaved } = setup([make("a")], 0, undefined, "sharedOut")
+		const saved = file("mine")
+
+		hook.result.current.saveStarted()
+
+		act(() => {
+			commitSaved(testUuid("a"), saved)
+			hook.result.current.saveSettled(saved)
+			saveElsewhere(saved, "a", successorFirst)
+		})
+
+		expect(hook.result.current.prompt).toBeNull()
+
+		act(() => {
+			saveElsewhere(file("a2"), "mine", successorFirst)
+		})
+
+		expect(hook.result.current.prompt).toMatchObject({ kind: "revised", theirs: { data: { uuid: testUuid("a2") } } })
+	})
+
+	it("asks over unsaved edits in a file the root lists once per receiver, whichever of its rows is on screen", () => {
+		for (const index of [0, 1]) {
+			const { hook, commitSaved, onItemRemoved } = setup([sharedRootFile("a"), sharedRootFile("a")], index, undefined, "sharedOut")
+
+			act(() => {
+				saveElsewhere(file("a1"), "a")
+			})
+
+			expect(hook.result.current.prompt).toMatchObject({ kind: "revised", theirs: { data: { uuid: testUuid("a1") } } })
+			expect(commitSaved).not.toHaveBeenCalled()
+
+			act(() => {
+				hook.result.current.keepMine()
+				emitPreviewItemRemoved(testUuid("a"))
+			})
+
+			expect(hook.result.current.prompt).toEqual({ kind: "deleted", frozenUuid: testUuid("a") })
+			expect(onItemRemoved).not.toHaveBeenCalled()
+			hook.unmount()
+		}
+	})
+
+	// Its row names no directory, and a drive without versioning deletes the version it shows within seconds.
+	it("saves edits kept over it into its directory, without looking the replaced version up", () => {
+		const { hook, savedRef } = setup([sharedRootFile("a")], 0, undefined, "sharedOut")
+
+		act(() => {
+			saveElsewhere(file("a1"), "a")
+		})
+
+		act(() => {
+			hook.result.current.keepMine()
+		})
+
+		const kept = savedRef.current.get(testUuid("a"))
+
+		expect(kept).toMatchObject({ type: "file", data: { uuid: testUuid("a"), parent: testUuid("parent"), meta: meta("notes.txt") } })
+		expect(kept?.data).not.toHaveProperty("sharingRole")
+	})
+
+	it("saves edits kept over a version of a shared directory's file into the directory that one is moved to", () => {
+		const { hook, savedRef, commitSaved } = setup([sharedFile("a")], 0, undefined, "sharedOut")
+
+		act(() => {
+			saveElsewhere(file("a1"), "a")
+		})
+		act(() => {
+			hook.result.current.keepMine()
+		})
+
+		expect(commitSaved).not.toHaveBeenCalled()
+
+		act(() => {
+			emitPreviewItemMoved(file("a1", { parent: testUuid("elsewhere") }))
+		})
+
+		expect(savedRef.current.get(testUuid("a"))).toMatchObject({
+			type: "file",
+			data: { uuid: testUuid("a"), parent: testUuid("elsewhere"), meta: meta("notes.txt") }
+		})
+	})
+
+	it("follows a version the question is about to the directory it is moved to", () => {
+		const { hook, savedRef } = setup()
+
+		act(() => {
+			emitPreviewFileRevised({ item: file("a1") })
+		})
+		act(() => {
+			emitPreviewItemMoved(file("a1", { parent: testUuid("elsewhere") }))
+		})
+		act(() => {
+			hook.result.current.keepMine()
+		})
+
+		expect(savedRef.current.get(testUuid("a"))).toEqual(file("a", { parent: testUuid("elsewhere") }))
+	})
+
+	it("saves edits kept over a version of a shared directory's file under the name that one is given", () => {
+		const { hook, savedRef } = setup([sharedFile("a")], 0, undefined, "sharedOut")
+
+		act(() => {
+			saveElsewhere(file("a1"), "a")
+		})
+		act(() => {
+			hook.result.current.keepMine()
+		})
+		act(() => {
+			emitPreviewFileMetaChanged(testUuid("a1"), meta("renamed.txt"))
+		})
+
+		expect(savedRef.current.get(testUuid("a"))).toMatchObject({
+			type: "file",
+			data: { uuid: testUuid("a"), parent: testUuid("parent"), meta: meta("renamed.txt") }
+		})
+	})
+
+	it("shows a version renamed while the question was about it under its new name, or saves the edits under that", () => {
+		for (const keep of [true, false]) {
+			setPreviewDirty(true)
+
+			const { hook, savedRef } = setup()
+
+			act(() => {
+				emitPreviewFileRevised({ item: file("a1") })
+			})
+			act(() => {
+				emitPreviewFileMetaChanged(testUuid("a1"), meta("renamed.txt"))
+			})
+			act(() => {
+				if (keep) hook.result.current.keepMine()
+				else hook.result.current.loadTheirs()
+			})
+
+			expect(savedRef.current.get(testUuid("a"))).toEqual(file(keep ? "a" : "a1", { meta: meta("renamed.txt") }))
+			hook.unmount()
+		}
+	})
+
+	it("follows a version moved and renamed while a save here held the question about it", () => {
+		const { hook, savedRef } = setup()
+
+		hook.result.current.saveStarted()
+
+		act(() => {
+			emitPreviewFileRevised({ item: file("a1") })
+			emitPreviewFileMetaChanged(testUuid("a1"), meta("renamed.txt"))
+			emitPreviewItemMoved(file("a1", { parent: testUuid("elsewhere"), meta: meta("renamed.txt") }))
+			hook.result.current.saveSettled(null)
+		})
+		act(() => {
+			hook.result.current.keepMine()
+		})
+
+		expect(savedRef.current.get(testUuid("a"))).toEqual(file("a", { parent: testUuid("elsewhere"), meta: meta("renamed.txt") }))
+	})
+
+	it("keeps the edits' own name where they could not be saved under the newer version's, and takes its directory", () => {
+		for (const renamedAfter of [false, true]) {
+			setPreviewDirty(true)
+
+			const { hook, savedRef } = setup(undefined, 0, undefined, "drive", false, item => nameOf(item)?.endsWith(".txt") === true)
+			const theirs = file("a1", { parent: testUuid("elsewhere"), meta: meta(renamedAfter ? "renamed.txt" : "notes.csv") })
+
+			act(() => {
+				emitPreviewFileRevised({ item: theirs })
+			})
+			act(() => {
+				hook.result.current.keepMine()
+			})
+
+			if (renamedAfter) {
+				act(() => {
+					emitPreviewFileMetaChanged(testUuid("a1"), meta("notes.csv"))
+				})
+			}
+
+			expect(savedRef.current.get(testUuid("a"))).toEqual(
+				file("a", { parent: testUuid("elsewhere"), meta: meta(renamedAfter ? "renamed.txt" : "notes.txt") })
+			)
+			hook.unmount()
+		}
+	})
+
+	it("keeps the edits' own size, type and times under the newer version's name", () => {
+		const { hook, savedRef } = setup()
+		const theirs: FileMeta = {
+			type: "decoded",
+			data: { name: "renamed.txt", mime: "text/x-other", modified: 9n, size: 99n, key: "other", version: 2 }
+		}
+
+		act(() => {
+			emitPreviewFileRevised({ item: file("a1", { size: 99n, meta: theirs }) })
+		})
+		act(() => {
+			hook.result.current.keepMine()
+		})
+
+		expect(savedRef.current.get(testUuid("a"))).toEqual(file("a", { meta: meta("renamed.txt") }))
+	})
+
+	it("writes edits as a new file into its directory, without looking the replaced version up", async () => {
+		const { hook, commitSaved } = setup([sharedRootFile("a")], 0, undefined, "sharedOut")
+
+		runPreviewSave.mockResolvedValueOnce({ status: "success", item: file("copy", { stableUUID: "copy" as File["stableUUID"] }) })
+
+		act(() => {
+			saveElsewhere(file("a1"), "a")
+		})
+
+		await act(async () => {
+			await hook.result.current.saveMineAsNewFile()
+		})
+
+		expect(runPreviewSave.mock.lastCall?.[1]).toMatchObject({
+			item: { type: "file", data: { parent: testUuid("parent") } },
+			asNewFile: expect.stringContaining("notes (conflicted copy ") as unknown
+		})
+		expect(commitSaved.mock.lastCall?.[1].data.uuid).toBe(testUuid("a1"))
+	})
+
+	it.each(
+		ORDERS.flatMap(([order, successorFirst]) => [
+			[`edits kept over it, ${order}`, true, successorFirst] as const,
+			[`the question still open, ${order}`, false, successorFirst] as const
+		])
+	)("asks about the version after one its restored listing told (%s)", async (_name, keep, successorFirst) => {
+		listings.current = false
+		cachedListings.set(`sharedOut:${testUuid("parent")}`, [sharedFile("a")])
+		serveListing([sharedFile("a1")])
+
+		const { hook } = setup([sharedFile("a")], 0, undefined, "sharedOut")
+
+		await flush()
+
+		expect(hook.result.current.prompt).toMatchObject({ kind: "revised", theirs: { data: { uuid: testUuid("a1") } } })
+
+		if (keep) {
+			act(() => {
+				hook.result.current.keepMine()
+			})
+		}
+
+		act(() => {
+			saveElsewhere(file("c1"), "c", successorFirst)
+			saveElsewhere(file("a2"), "a1", successorFirst)
+		})
+
+		expect(hook.result.current.prompt).toMatchObject({ kind: "revised", theirs: { data: { uuid: testUuid("a2") } } })
+
+		act(() => {
+			hook.result.current.keepMine()
+			saveElsewhere(file("a3"), "a2", successorFirst)
+		})
+
+		expect(hook.result.current.prompt).toMatchObject({ kind: "revised", theirs: { data: { uuid: testUuid("a3") } } })
+	})
+
+	it.each([
+		["one told by its restored listing", sharedFile("a1"), true],
+		["never its own version found there", sharedFile("mine"), false]
+	])("tells when a save here went over a newer version, %s", async (_name, listed, told) => {
+		listings.current = false
+		cachedListings.set(`sharedOut:${testUuid("parent")}`, [sharedFile("a")])
+		serveListing([listed])
+
+		const { hook, commitSaved } = setup([sharedFile("a")], 0, undefined, "sharedOut")
+		const saved = file("mine")
+
+		hook.result.current.saveStarted()
+		await flush()
+
+		act(() => {
+			commitSaved(testUuid("a"), saved)
+			setPreviewDirty(false)
+			hook.result.current.saveSettled(saved)
+		})
+
+		expect(toast.mock.calls).toEqual(told ? [["previewSaveReplacedNewer"]] : [])
+		expect(hook.result.current.prompt).toBeNull()
+		expect(commitSaved.mock.lastCall?.[1]).toBe(saved)
+	})
+
+	it("never asks about the version on screen when it is restored over one its restored listing told", async () => {
+		listings.current = false
+		cachedListings.set(`sharedOut:${testUuid("parent")}`, [sharedFile("a")])
+		serveListing([sharedFile("a1")])
+
+		const { hook, commitSaved } = setup([sharedFile("a")], 0, undefined, "sharedOut")
+
+		await flush()
+
+		act(() => {
+			hook.result.current.keepMine()
+		})
+		commitSaved.mockClear()
+
+		act(() => {
+			emitPreviewFileRevised({ item: file("a"), previousUuid: testUuid("a1") })
+		})
+
+		expect(hook.result.current.prompt).toBeNull()
+		expect(commitSaved).not.toHaveBeenCalled()
+
+		act(() => {
+			saveElsewhere(file("a2"), "a")
+		})
+
+		expect(hook.result.current.prompt).toMatchObject({ kind: "revised", theirs: { data: { uuid: testUuid("a2") } } })
+	})
+
+	it.each([
+		["listed without a stable id", sharedFile("a"), "sharedOut"],
+		["the user's own", file("a"), "drive"]
+	] as const)("withdraws the question once the version on screen is restored over the newer one (%s)", async (_name, shown, variant) => {
+		listings.current = false
+		cachedListings.set(`sharedOut:${testUuid("parent")}`, [sharedFile("a")])
+		serveListing([variant === "drive" ? file("a1") : sharedFile("a1")])
+
+		const { hook } = setup([shown], 0, undefined, variant)
+
+		await flush()
+
+		expect(hook.result.current.prompt).toMatchObject({ kind: "revised", theirs: { data: { uuid: testUuid("a1") } } })
+
+		act(() => {
+			emitPreviewFileRevised({ item: file("a"), previousUuid: testUuid("a1") })
+		})
+
+		expect(hook.result.current.prompt).toBeNull()
+	})
+
+	it("asks about a version restored elsewhere", () => {
+		const { hook } = setup([sharedFile("a")], 0, undefined, "sharedOut")
+
+		act(() => {
+			emitPreviewFileRevised({ item: file("a0"), previousUuid: testUuid("a") })
+		})
+
+		expect(hook.result.current.prompt).toMatchObject({ kind: "revised", theirs: { data: { uuid: testUuid("a0") } } })
+	})
+
+	it("leaves another file's slot, and a file shared with the user, alone", () => {
+		setPreviewDirty(false)
+
+		const sharedIn = sharedFile("b", {}, sharerRole(7, "friend@filen.io"))
+		const { commitSaved } = setup([sharedFile("a"), sharedIn], 0, undefined, "sharedOut")
+
+		act(() => {
+			saveElsewhere(file("c1"), "c")
+			saveElsewhere(file("b1"), "b")
+		})
+
+		expect(commitSaved).not.toHaveBeenCalled()
+	})
+
+	it("never holds an owned file's version twice when its two events arrive the other way round", () => {
+		const { hook, commitSaved } = setup()
+		const saved = file("mine")
+
+		hook.result.current.saveStarted()
+
+		act(() => {
+			emitPreviewFileRevised({ item: saved })
+			emitPreviewFileRevised({ item: file("a2") })
+			emitPreviewFileRevised({ item: saved, retiredUuid: testUuid("a"), repeat: true })
+			emitPreviewFileRevised({ item: file("a2"), retiredUuid: testUuid("mine"), repeat: true })
+		})
+
+		act(() => {
+			commitSaved(testUuid("a"), saved)
+			hook.result.current.saveSettled(saved)
+		})
+
+		expect(toast).not.toHaveBeenCalled()
+		expect(hook.result.current.prompt).toMatchObject({ kind: "revised", theirs: { data: { uuid: testUuid("a2") } } })
+	})
+})
+
+// A favorite, a recent or a photo stays listed when it moves, so its slot stays too.
+describe("a move under a listing that keeps the row", () => {
+	const moved = (label: string) => file(label, { parent: testUuid("elsewhere"), meta: meta("as-moved.txt") })
+
+	it("leaves a slot the pager patches itself alone", () => {
+		setPreviewDirty(false)
+
+		const { commitSaved, onItemRemoved } = setup(undefined, undefined, undefined, "favorites", true)
+
+		act(() => {
+			emitPreviewItemMoved(moved("a"))
+		})
+
+		expect(commitSaved).not.toHaveBeenCalled()
+		expect(onItemRemoved).not.toHaveBeenCalled()
+	})
+
+	it.each([
+		["a toggle here left under the same uuid", "a"],
+		["a save here gave a new uuid", "a1"]
+	])("gives the new directory to a slot shown through an override %s, on screen or not", (_name, shown) => {
+		setPreviewDirty(false)
+
+		for (const index of [0, 1]) {
+			const { hook, savedRef, commitSaved, onItemRemoved } = setup(undefined, index, undefined, "favorites", true)
+
+			commitSaved(testUuid("a"), file(shown, { favorited: true }))
+
+			act(() => {
+				emitPreviewItemMoved(moved(shown))
+			})
+
+			const item = savedRef.current.get(testUuid("a"))
+
+			expect(item?.data).toMatchObject({ uuid: testUuid(shown), parent: testUuid("elsewhere"), favorited: true })
+			expect(nameOf(item)).toBe("notes.txt")
+			expect(onItemRemoved).not.toHaveBeenCalled()
+			expect(toast).not.toHaveBeenCalled()
+			hook.unmount()
+		}
+	})
+
+	it("keeps a slot moved during a save that failed after its editor closed, in its new directory", () => {
+		const { hook, savedRef, onItemRemoved } = setup(undefined, undefined, undefined, "drive", true)
+
+		hook.result.current.saveStarted()
+
+		act(() => {
+			emitPreviewItemMoved(moved("a"))
+			setPreviewDirty(false)
+			hook.result.current.editsGone()
+			hook.result.current.saveSettled(null)
+		})
+
+		expect(savedRef.current.get(testUuid("a"))?.data).toMatchObject({ parent: testUuid("elsewhere") })
+		expect(onItemRemoved).not.toHaveBeenCalled()
+	})
+
+	describe("missed during a socket drop", () => {
+		async function reconnected(head: DriveItem | undefined, dirty: boolean) {
+			setPreviewDirty(dirty)
+			serveListing([])
+			getFileByStableUuid.mockResolvedValueOnce(head?.data)
+
+			const setupResult = setup(undefined, undefined, undefined, "drive", true)
+
+			act(() => {
+				emitPreviewResync()
+			})
+			await flush()
+
+			expect(getFileByStableUuid.mock.calls).toEqual([["lineage"]])
+
+			return setupResult
+		}
+
+		it.each([true, false])("gives the slot its new directory (unsaved edits: %s)", async dirty => {
+			const events: string[] = []
+			const unsubscribe = subscribePreviewReconcile(event => {
+				events.push(event.type)
+			})
+			const { hook, savedRef, onItemRemoved } = await reconnected(moved("a"), dirty)
+
+			unsubscribe()
+
+			const item = savedRef.current.get(testUuid("a"))
+
+			expect(item?.data).toMatchObject({ uuid: testUuid("a"), parent: testUuid("elsewhere") })
+			// Renamed meanwhile too.
+			expect(nameOf(item)).toBe("as-moved.txt")
+			expect(events).toContain("fileMeta")
+			expect(hook.result.current.prompt).toBeNull()
+			expect(onItemRemoved).not.toHaveBeenCalled()
+			expect(toast.mock.calls).toEqual(dirty ? [["preview:previewMovedElsewhere"]] : [])
+		})
+
+		it("shows a version saved in its new directory", async () => {
+			const { savedRef, onItemRemoved } = await reconnected(moved("a1"), false)
+
+			expect(savedRef.current.get(testUuid("a"))?.data).toMatchObject({ uuid: testUuid("a1"), parent: testUuid("elsewhere") })
+			expect(onItemRemoved).not.toHaveBeenCalled()
+		})
+
+		it("saves edits kept over a version saved in its new directory there", async () => {
+			const { hook, savedRef } = await reconnected(moved("a1"), true)
+
+			expect(hook.result.current.prompt?.kind).toBe("revised")
+
+			act(() => {
+				hook.result.current.keepMine()
+			})
+
+			expect(savedRef.current.get(testUuid("a"))).toEqual(file("a", { parent: testUuid("elsewhere"), meta: meta("as-moved.txt") }))
+		})
+
+		it("saves edits kept over a version before the drop where that one is by now", async () => {
+			const { hook, savedRef } = setup(undefined, undefined, undefined, "drive", true)
+
+			act(() => {
+				emitPreviewFileRevised({ item: file("a1") })
+			})
+			act(() => {
+				hook.result.current.keepMine()
+			})
+			getFileByStableUuid.mockResolvedValueOnce(moved("a1").data)
+			act(() => {
+				emitPreviewResync()
+			})
+			await flush()
+
+			expect(hook.result.current.prompt).toBeNull()
+			expect(savedRef.current.get(testUuid("a"))).toEqual(file("a", { parent: testUuid("elsewhere"), meta: meta("as-moved.txt") }))
+		})
+
+		it("writes edits as a new file beside a version saved in its new directory", async () => {
+			const { hook } = await reconnected(moved("a1"), true)
+
+			runPreviewSave.mockResolvedValueOnce({ status: "success", item: file("copy", { stableUUID: "copy" as File["stableUUID"] }) })
+
+			await act(async () => {
+				await hook.result.current.saveMineAsNewFile()
+			})
+
+			expect(runPreviewSave.mock.lastCall?.[1]).toMatchObject({ item: { data: { parent: testUuid("elsewhere") } } })
+		})
+
+		it.each([
+			["trashed", file("a", { parent: "trash" })],
+			["deleted", undefined]
+		])("drops a file %s instead", async (_name, head) => {
+			const { onItemRemoved } = await reconnected(head, false)
+
+			expect(onItemRemoved).toHaveBeenCalledWith(testUuid("a"))
+		})
+
+		it("keeps the slot when the file cannot be looked up", async () => {
+			setPreviewDirty(false)
+			serveListing([])
+			getFileByStableUuid.mockRejectedValueOnce(new Error("offline"))
+
+			const { commitSaved, onItemRemoved } = setup(undefined, undefined, undefined, "drive", true)
+
+			act(() => {
+				emitPreviewResync()
+			})
+			await flush()
+
+			expect(commitSaved).not.toHaveBeenCalled()
+			expect(onItemRemoved).not.toHaveBeenCalled()
+		})
+
+		it("tells a move once when its event arrives while the listing is read", async () => {
+			serveListing([])
+			getFileByStableUuid.mockResolvedValueOnce(moved("a").data)
+
+			const { hook } = setup(undefined, undefined, undefined, "drive", true)
+
+			act(() => {
+				emitPreviewResync()
+				emitPreviewItemMoved(moved("a"))
+			})
+			await flush()
+
+			expect(hook.result.current.prompt).toBeNull()
+			expect(toast.mock.calls).toEqual([["preview:previewMovedElsewhere"]])
+		})
+	})
+
+	it("still drops a saved slot from a directory's preview", () => {
+		setPreviewDirty(false)
+
+		const { commitSaved, onItemRemoved } = setup()
+
+		commitSaved(testUuid("a"), file("a1"))
+
+		act(() => {
+			emitPreviewItemMoved(moved("a1"))
+		})
+
+		expect(onItemRemoved).toHaveBeenCalledWith(testUuid("a"))
 	})
 })

@@ -408,7 +408,15 @@ export async function withOwnDirectory(
 
 	const found = await (getFile === undefined ? sdkApi.getFile(item.data.uuid) : getFile(item.data.uuid))
 
-	return found === undefined ? undefined : narrowItem(found)
+	return found === undefined ? undefined : narrowItem(outOfTrash(found))
+}
+
+// `file` in the directory it was in before it was trashed: deleted elsewhere, or replaced by a save elsewhere on a drive
+// without versioning. The trash takes no upload.
+export function outOfTrash(file: SdkFile): SdkFile {
+	const { trashedFrom, ...rest } = file
+
+	return file.parent === "trash" && trashedFrom !== undefined ? { ...rest, parent: trashedFrom } : file
 }
 
 // A file gone before its save found its directory: the unresolvable-parent class (isUnresolvableParentError), so the

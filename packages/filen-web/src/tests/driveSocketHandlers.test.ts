@@ -1777,6 +1777,35 @@ describe("drive socket handlers — open-preview reconcile signals", () => {
 		])
 	})
 
+	// The successor's fileNew carries no uuid it replaced: a slot without a stable id is found by the one its other event names.
+	it("a content save names the uuid it retired, with or without versioning, whichever of its two events lands first", () => {
+		const cases = [
+			["fileArchived", STABLE_FILE],
+			["fileTrash", RETIRED_STABLE]
+		] as const
+
+		for (const [type, stableUUID] of cases) {
+			const successor = testUuid(`${type}-next`)
+			const later = testUuid(`${type}-later`)
+			const revisions = (inner: Extract<SocketEvent, { type: "drive" }>["inner"]) =>
+				captureReconcile(inner).map(event =>
+					event.type === "revised"
+						? [event.revision.item.data.uuid, event.revision.retiredUuid, event.revision.previousUuid, event.revision.repeat]
+						: event.type
+				)
+
+			expect(revisions({ type, uuid: testUuid("file"), stableUUID, newUUID: successor })).toEqual([])
+			expect(revisions({ type: "fileNew", file: mockFile({ uuid: successor }) })).toEqual([
+				[successor, testUuid("file"), undefined, undefined]
+			])
+
+			expect(revisions({ type: "fileNew", file: mockFile({ uuid: later }) })).toEqual([[later, undefined, undefined, undefined]])
+			expect(revisions({ type, uuid: successor, stableUUID, newUUID: later })).toEqual([[later, successor, undefined, true]])
+			// Paired once.
+			expect(revisions({ type, uuid: successor, stableUUID, newUUID: later })).toEqual([])
+		}
+	})
+
 	it("fileRestore emits a restored signal (the item leaves the trash preview)", () => {
 		expect(captureReconcile({ type: "fileRestore", file: mockFile() })).toEqual([{ type: "restored", uuid: testUuid("file") }])
 	})

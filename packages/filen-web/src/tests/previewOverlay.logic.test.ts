@@ -19,6 +19,7 @@ import {
 	editedCopySuffix,
 	imageSaveLabelKey,
 	saveFormat,
+	savesUnderPin,
 	slotEditable,
 	slotPin,
 	isTextEditingTarget,
@@ -318,6 +319,20 @@ describe("slot pin, body key and save format", () => {
 			editable: true
 		})
 		expect(slotPin(named("sheet.xlsx"), "drive", true, 0)).toEqual({ category: "text", format: "", editable: false })
+	})
+
+	it("saves edits under another name of the same format only, and never one the editor does not write", () => {
+		const saves = (from: string, to: string): boolean =>
+			savesUnderPin(slotPin(named(from), "drive", false, 4_000), named(to), "drive", 4_000)
+
+		expect(saves("log.txt", "other.txt")).toBe(true)
+		expect(saves("log.txt", "log.md")).toBe(true)
+		expect(saves("log.txt", "log.csv")).toBe(false)
+		expect(saves("budget.xlsx", "budget.csv")).toBe(false)
+		expect(saves("report.pdf", "report.ai")).toBe(false)
+		// Edited into copies either way.
+		expect(saves("clip.mkv", "other.mkv")).toBe(true)
+		expect(saves("clip.mp4", "clip.mkv")).toBe(false)
 	})
 
 	it("keys a spreadsheet, and an editable document, deck or PDF by its document; anything else by the version shown", () => {

@@ -4,7 +4,7 @@ import type { TFunction } from "i18next"
 import { toast } from "sonner"
 import { conflictCopyName, decideRevision, driveItemName, fileStem, nameCollisionKey } from "@filen/shared"
 import { abortSavePort } from "@filen/shared/savePort"
-import { asDirectoryOrFile, narrowItem, withFavorited, type DriveItem } from "@/features/drive/lib/item"
+import { asDirectoryOrFile, isSharedOutFile, narrowItem, withFavorited, type DriveItem } from "@/features/drive/lib/item"
 import { type DriveVariant } from "@/features/drive/lib/preferences"
 import {
 	editedSaveTimes,
@@ -29,10 +29,11 @@ import {
 	emitPreviewFileMetaChanged,
 	replayUnlandedPreviewEvents,
 	subscribePreviewReconcile,
+	withMovedParent,
 	type PreviewReconcileEvent
 } from "@/features/preview/lib/previewReconcile"
 import type { FileMeta } from "@filen/sdk-rs"
-import { isRevisionOf, settleHeldAcrossSaves, type PreviewRevision } from "@/features/preview/lib/remoteChange.logic"
+import { isRevisionOf, lineageIdOf, settleHeldAcrossSaves, type PreviewRevision } from "@/features/preview/lib/remoteChange.logic"
 import { usePreviewCacheScope } from "@/features/preview/lib/accessMode"
 import { loadPreviewBytes } from "@/features/preview/lib/previewCache"
 import { isOwnSave, recordOwnSave } from "@/features/preview/lib/ownSaves"
@@ -60,6 +61,8 @@ export type RemoteChangePrompt =
 
 interface UsePreviewRemoteChangesParams {
 	variant: DriveVariant
+	// PreviewOverlayProps' own: a moved file's slot stays.
+	keepsMoved: boolean
 	items: DriveItem[]
 	index: number
 	// The overlay's per-slot overrides (keyed by each slot's frozen uuid), read and written synchronously:
@@ -69,6 +72,8 @@ interface UsePreviewRemoteChangesParams {
 	contentRef: RefObject<TextBuffer | null>
 	// The unsaved edits as they stand: encoded, a deck's save its session streams to an upload, or an edited image.
 	readEdits: () => Promise<PreviewEdits | null>
+	// Whether the edits on screen would still save if their file were `item`, whose name may say another format.
+	savesUnder: (item: DriveItem) => boolean
 	onItemRemoved: (frozenUuid: string) => void
 }
 
@@ -78,9 +83,11 @@ function isDirty(): boolean {
 
 interface OverlaySnapshot {
 	variant: DriveVariant
+	keepsMoved: boolean
 	items: DriveItem[]
 	index: number
 	commitSaved: (frozenUuid: string, item: DriveItem) => void
+	savesUnder: (item: DriveItem) => boolean
 	onItemRemoved: (frozenUuid: string) => void
 }
 
@@ -128,6 +135,11 @@ interface RemoteChangeContext {
 	latest: RefObject<OverlaySnapshot>
 	savedRef: RefObject<ReadonlyMap<string, DriveItem>>
 	slots: RefObject<SlotIndex | null>
+	// Per slot (frozen uuid), the lineage id of a Shared by me file listed without one, once a newer version told it.
+	lineages: RefObject<Map<string, string>>
+	// Versions of such a file told without a lineage id either (sharedFileNamed), by uuid, with the slot's frozen uuid: the
+	// next version may retire one the slot never showed.
+	toldVersions: RefObject<Map<string, string>>
 	// Per slot (frozen uuid), what the user kept their edits over, so it is not asked about twice, and is applied once the
 	// edits are gone (answerKept).
 	kept: RefObject<Map<string, KeptMine>>
@@ -159,6 +171,56 @@ function displayedUuid(ctx: RemoteChangeContext, frozenUuid: string): string {
 	return ctx.savedRef.current.get(frozenUuid)?.data.uuid ?? frozenUuid
 }
 
+// The lineage id of the file `displayed` in the slot, as listed or learned since.
+function slotLineage(ctx: RemoteChangeContext, frozenUuid: string, displayed: DriveItem): string | undefined {
+	return lineageIdOf(displayed) ?? (isSharedOutFile(displayed) ? ctx.lineages.current.get(frozenUuid) : undefined)
+}
+
+// `revision` is a version of the slot's file. One listed without a stable id is followed by the revision's from here on,
+// or by its uuid where that has none either: the uuid the next version retires need not be the one the slot shows (edits
+// kept over this one).
+function learnLineage(ctx: RemoteChangeContext, slot: { frozenUuid: string; displayed: DriveItem }, revision: PreviewRevision): void {
+	const lineage = lineageIdOf(revision.item)
+
+	if (!isSharedOutFile(slot.displayed) || slotLineage(ctx, slot.frozenUuid, slot.displayed) !== undefined) {
+		return
+	}
+
+	if (lineage === undefined) {
+		ctx.toldVersions.current.set(revision.item.data.uuid, slot.frozenUuid)
+	} else {
+		ctx.lineages.current.set(slot.frozenUuid, lineage)
+		ctx.slots.current = null
+	}
+}
+
+// The slot of the file `revision` replaced a version of, by toldVersions, while its lineage id is still unknown. Not when
+// it shows that very version already (restored elsewhere).
+function toldSlot(ctx: RemoteChangeContext, revision: PreviewRevision): number | undefined {
+	const replaced = revision.previousUuid ?? revision.retiredUuid
+	const frozenUuid = replaced === undefined ? undefined : ctx.toldVersions.current.get(replaced)
+
+	if (frozenUuid === undefined) {
+		return undefined
+	}
+
+	const { items } = ctx.latest.current
+	const sourceIndex = items.findIndex(item => item.data.uuid === frozenUuid)
+	const slot = displayedOf(ctx, items[sourceIndex])
+
+	return slot !== null &&
+		isSharedOutFile(slot.displayed) &&
+		slot.displayed.data.uuid !== revision.item.data.uuid &&
+		slotLineage(ctx, frozenUuid, slot.displayed) === undefined
+		? sourceIndex
+		: undefined
+}
+
+// By uuid, never by position: the Shared by me root lists a file once per receiver, each row a slot of the same file.
+function isOnScreen({ items, index }: OverlaySnapshot, frozenUuid: string): boolean {
+	return items[index]?.data.uuid === frozenUuid
+}
+
 function slotIndex(ctx: RemoteChangeContext): SlotIndex {
 	const items = ctx.latest.current.items
 	const saved = ctx.savedRef.current
@@ -176,8 +238,10 @@ function slotIndex(ctx: RemoteChangeContext): SlotIndex {
 
 		byUuid.set(displayed.data.uuid, sourceIndex)
 
-		if (displayed.type === "file" && displayed.data.stableUUID !== undefined) {
-			byStable.set(displayed.data.stableUUID, sourceIndex)
+		const lineage = slotLineage(ctx, item.data.uuid, displayed)
+
+		if (lineage !== undefined) {
+			byStable.set(lineage, sourceIndex)
 		}
 	})
 
@@ -198,20 +262,23 @@ function takeOwnChange(ctx: RemoteChangeContext, uuid: string, kind: OwnChangeKi
 	return true
 }
 
-// The slot `revision` is a newer version of: by lineage id, or by the uuid a version restore replaced.
+// The slot `revision` is a newer version of: by lineage id, or by the uuid it replaced.
 function revisedSlot(ctx: RemoteChangeContext, revision: PreviewRevision): number | undefined {
 	const slots = slotIndex(ctx)
-	const stableUuid = revision.item.type === "file" ? revision.item.data.stableUUID : undefined
+	const stableUuid = lineageIdOf(revision.item)
 	const candidates = [
 		stableUuid === undefined ? undefined : slots.byStable.get(stableUuid),
-		revision.previousUuid === undefined ? undefined : slots.byUuid.get(revision.previousUuid)
+		revision.previousUuid === undefined ? undefined : slots.byUuid.get(revision.previousUuid),
+		revision.retiredUuid === undefined ? undefined : slots.byUuid.get(revision.retiredUuid)
 	]
 
-	return candidates.find(sourceIndex => {
+	const matched = candidates.find(sourceIndex => {
 		const slot = sourceIndex === undefined ? null : displayedOf(ctx, slots.items[sourceIndex])
 
-		return slot !== null && isRevisionOf(slot.displayed, revision)
+		return slot !== null && isRevisionOf(slot.displayed, revision, slotLineage(ctx, slot.frozenUuid, slot.displayed))
 	})
+
+	return matched ?? toldSlot(ctx, revision)
 }
 
 // The version `uuid` is current: what the user kept their edits over it for is not, any more. A version restore puts the
@@ -237,16 +304,29 @@ function handleRevision(
 	// Also when no slot takes it: the one showing that version already needs no telling.
 	forgetKeptOver(ctx, revision.item.data.uuid)
 
+	// The version on screen was restored over the one being asked about, which is no longer newer.
+	if (revision.previousUuid !== undefined) {
+		ctx.setPrompt(prev =>
+			prev?.kind === "revised" &&
+			prev.theirs.data.uuid === revision.previousUuid &&
+			displayedUuid(ctx, prev.frozenUuid) === revision.item.data.uuid
+				? null
+				: prev
+		)
+	}
+
 	if (slot === null) {
 		return
 	}
+
+	learnLineage(ctx, slot, revision)
 
 	const saves = ctx.saves.current.get(slot.frozenUuid)
 	// A version the user restored here is shown unannounced; over unsaved edits it still asks, as
 	// taking it would drop them.
 	const ownRestore = revision.previousUuid !== undefined && takeOwnChange(ctx, revision.previousUuid, "restore")
 	const decision = decideRevision({
-		current: sourceIndex === latest.index,
+		current: isOnScreen(latest, slot.frozenUuid),
 		dirty: isDirty(),
 		saving: saves !== undefined,
 		keptOver: ctx.kept.current.get(slot.frozenUuid)?.theirs?.data.uuid,
@@ -257,7 +337,8 @@ function handleRevision(
 		case "ignore":
 			return
 		case "hold":
-			saves?.held.push(revision)
+			// Matched already: once judged again, the lineage it told finds the slot.
+			saves?.held.push({ ...revision, repeat: false })
 
 			return
 		case "ask":
@@ -276,10 +357,10 @@ function handleRevision(
 	}
 }
 
-// A trash, delete or move of a file the preview shows. The pager drops such a slot itself, except the one
-// holding unsaved edits (previewProtectedUuid), and a slot whose uuid a save here rotated, which it knows
-// by its frozen uuid only; `hostKnows` false (found gone after a reconnect, or held during a save) means it
-// dropped nothing. `editorOpen`: the slot's editor still holds what it held, even if that reads clean (undone,
+// A trash, delete or move of a file the preview shows. The pager drops such a slot itself (or, where the listing keeps
+// a moved file's row, gives it the new directory), except the one holding unsaved edits (previewProtectedUuid), and a
+// slot whose uuid a save here rotated, which it knows by its frozen uuid only; `hostKnows` false (found gone after a
+// reconnect, or held during a save) means it dropped nothing. `editorOpen`: the slot's editor still holds what it held, even if that reads clean (undone,
 // or a cell entry on its way into the session), so the slot is not dropped while on screen.
 function handleLeaving(ctx: RemoteChangeContext, uuid: string, moved: DriveItem | null, hostKnows: boolean, editorOpen = false): void {
 	const latest = ctx.latest.current
@@ -291,7 +372,7 @@ function handleLeaving(ctx: RemoteChangeContext, uuid: string, moved: DriveItem 
 	}
 
 	const dirty = isDirty()
-	const edited = sourceIndex === latest.index && (dirty || editorOpen)
+	const edited = isOnScreen(latest, slot.frozenUuid) && (dirty || editorOpen)
 	const saves = ctx.saves.current.get(slot.frozenUuid)
 
 	// Judged once the save settles: a save that lands made a new file there, and one that failed still
@@ -324,6 +405,17 @@ function handleLeaving(ctx: RemoteChangeContext, uuid: string, moved: DriveItem 
 		return
 	}
 
+	if (moved !== null && latest.keepsMoved) {
+		// The slot's own override would hide the pager's patch, and a later save would go to the old directory.
+		const next = !hostKnows || ctx.savedRef.current.has(slot.frozenUuid) ? withMovedParent(slot.displayed, moved) : null
+
+		if (next !== null) {
+			latest.commitSaved(slot.frozenUuid, next)
+		}
+
+		return
+	}
+
 	if (!hostKnows || slot.frozenUuid !== uuid) {
 		latest.onItemRemoved(slot.frozenUuid)
 	}
@@ -351,7 +443,7 @@ function showAsked(ctx: RemoteChangeContext, asked: RemoteChangePrompt): void {
 function answerKept(ctx: RemoteChangeContext, frozenUuid: string): void {
 	const latest = ctx.latest.current
 	const kept = ctx.kept.current.get(frozenUuid)
-	const onScreen = latest.items[latest.index]?.data.uuid === frozenUuid
+	const onScreen = isOnScreen(latest, frozenUuid)
 
 	if (kept === undefined || (onScreen && isDirty())) {
 		return
@@ -383,6 +475,35 @@ function updateKept(ctx: RemoteChangeContext, uuid: string, update: (theirs: Dri
 	}
 }
 
+// `uuid`, a version the user is asked about, kept their edits over, or will be told of once a save settles, changed
+// (moved, renamed): it is asked about and shown as it stands now, and edits kept over it go where it is (ownFileBeside).
+function changeTheirs(ctx: RemoteChangeContext, uuid: string, change: (theirs: DriveItem) => DriveItem): void {
+	ctx.setPrompt(prev => (prev?.kind === "revised" && prev.theirs.data.uuid === uuid ? { ...prev, theirs: change(prev.theirs) } : prev))
+
+	for (const saves of ctx.saves.current.values()) {
+		saves.held = saves.held.map(held => (held.item.data.uuid === uuid ? { ...held, item: change(held.item) } : held))
+	}
+
+	updateKept(ctx, uuid, theirs => ({ theirs: change(theirs) }))
+
+	for (const [frozenUuid, kept] of ctx.kept.current) {
+		if (kept.theirs?.data.uuid !== uuid || displayedUuid(ctx, frozenUuid) !== kept.over) {
+			continue
+		}
+
+		const mine = displayedOf(
+			ctx,
+			ctx.latest.current.items.find(item => item.data.uuid === frozenUuid)
+		)?.displayed
+		const own = mine === undefined ? undefined : ownFileBeside(mine, kept.theirs, ctx.latest.current.savesUnder)
+
+		// Same uuid, so the editor stays mounted.
+		if (own !== undefined && own !== mine) {
+			ctx.latest.current.commitSaved(frozenUuid, own)
+		}
+	}
+}
+
 // A rename reaches the pager's frozen items (reconcilePreviewSources), but a slot a save or a newer
 // version re-pointed shows its override, which is patched here, or a later save would upload under the
 // old name as a new file. The owned-file arm only, like the pager's own patch.
@@ -393,7 +514,7 @@ function handleFileMeta(ctx: RemoteChangeContext, uuid: string, meta: FileMeta):
 		}
 	}
 
-	updateKept(ctx, uuid, theirs => (theirs.type === "file" ? { theirs: narrowItem({ ...theirs.data, meta }) } : {}))
+	changeTheirs(ctx, uuid, theirs => (theirs.type === "file" ? narrowItem({ ...theirs.data, meta }) : theirs))
 }
 
 // The same for a favorite toggled elsewhere: a slot's own override (a save, a toggle here) would hide the pager's patch.
@@ -404,7 +525,7 @@ function handleFavorited(ctx: RemoteChangeContext, uuid: string, favorited: bool
 		}
 	}
 
-	updateKept(ctx, uuid, theirs => ({ theirs: withFavorited(theirs, favorited) }))
+	changeTheirs(ctx, uuid, theirs => withFavorited(theirs, favorited))
 }
 
 // Where a slot's file is looked up, if anywhere. In My Drive: its directory's listing, after each reconnect
@@ -441,13 +562,78 @@ function lookupListing(
 	return null
 }
 
+// The file with edits kept over `theirs`, a newer version of it, in that version's directory and under its name: a save
+// goes over the file of that name there, so one under the old name would make a second file, or go over another file that
+// has that name in the new directory. Its own name stays where the edits could not be saved under the other (`savesUnder`:
+// a rename to another format), which would leave them read-only. One shared on its own as the user's own file (its row
+// names no directory, and without versioning the server deletes the version it shows within seconds, so a save could not
+// look the directory up, withOwnDirectory), as is one of a shared directory it left or was renamed in.
+function ownFileBeside(item: DriveItem, theirs: DriveItem, savesUnder: (item: DriveItem) => boolean): DriveItem {
+	if (item.type !== "file" && !isSharedOutFile(item)) {
+		return item
+	}
+
+	const named = namedAs(item.data.meta, theirs)
+	const meta = named === item.data.meta || savesUnder(narrowItem({ ...item.data, meta: named })) ? named : item.data.meta
+
+	// Where it is already.
+	if (item.type !== "sharedRootFile" && item.data.parent === theirs.data.parent && meta === item.data.meta) {
+		return item
+	}
+
+	if (item.type === "file") {
+		return narrowItem({ ...item.data, parent: theirs.data.parent, meta })
+	}
+
+	if (theirs.type !== "file") {
+		return item
+	}
+
+	const { uuid, size, region, bucket, timestamp, chunks, canMakeThumbnail } = item.data
+	const { stableUUID, parent, favorited } = theirs.data
+
+	return narrowItem({ uuid, size, region, bucket, timestamp, chunks, meta, canMakeThumbnail, stableUUID, parent, favorited })
+}
+
+// `meta` under the name `theirs` has; the same object where that is its name, or either name is unknown.
+function namedAs(meta: FileMeta, theirs: DriveItem): FileMeta {
+	const base = asDirectoryOrFile(theirs)
+
+	if (
+		meta.type !== "decoded" ||
+		base.type !== "file" ||
+		base.data.meta.type !== "decoded" ||
+		base.data.meta.data.name === meta.data.name
+	) {
+		return meta
+	}
+
+	return { ...meta, data: { ...meta.data, name: base.data.meta.data.name } }
+}
+
+// A shared directory lists its files without stable ids: the file there under the name of one no longer listed is its
+// newer version, names being unique in a directory and a save going by that name.
+function sharedFileNamed(listing: readonly DriveItem[], name: string): DriveItem | undefined {
+	const key = nameCollisionKey(name)
+
+	return listing.find(item => item.type === "sharedFile" && nameCollisionKey(driveItemName(item)) === key)
+}
+
+// The user's own file as it stands now, wherever it is; undefined once trashed or deleted.
+async function currentFile(displayed: DriveItem): Promise<DriveItem | undefined> {
+	const lineage = lineageIdOf(displayed)
+	const file = await (lineage === undefined ? sdkApi.getFile(displayed.data.uuid) : sdkApi.getFileByStableUuid(lineage))
+
+	return file === undefined || file.parent === "trash" ? undefined : narrowItem(file)
+}
+
 // The file on screen is looked up in the listing it came from when that listing's rows are not yet
 // verified (restored from disk at boot, not read since): its row may name a version since replaced, which
 // the preview would show, and an edit overwrite. In My Drive it is also looked up after a socket drop, once
 // per reconnect: a newer version, a rename, or its absence (trashed or moved away meanwhile) is answered as
-// the missed event would have been. A slot off screen is looked up when it comes on screen. The lookup joins
+// the missed event would have been; where a moved file keeps its slot, one request for the file tells which. A slot off screen is looked up when it comes on screen. The lookup joins
 // the read under way (the listing's mount read, a reconnect's re-read) or reuses its result. Elsewhere a
-// row's absence proves nothing (a recent ages out, a shared file's new version is another file), and a
+// row's absence proves nothing (a recent ages out, a file shared on its own is no longer shared), and a
 // listing that rereads on every mount and focus needs no lookup once read.
 async function checkCurrentSlot(ctx: RemoteChangeContext): Promise<void> {
 	const latest = ctx.latest.current
@@ -490,11 +676,36 @@ async function checkCurrentSlot(ctx: RemoteChangeContext): Promise<void> {
 		return
 	}
 
-	const found = listing.find(
-		item =>
-			item.data.uuid === uuid ||
-			(stableUuid !== undefined && (item.type === "file" || item.type === "sharedFile") && item.data.stableUUID === stableUuid)
-	)
+	let found =
+		listing.find(
+			item =>
+				item.data.uuid === uuid ||
+				(stableUuid !== undefined && (item.type === "file" || item.type === "sharedFile") && item.data.stableUUID === stableUuid)
+		) ?? (displayed.type === "sharedFile" && source.uuid !== null ? sharedFileNamed(listing, driveItemName(displayed)) : undefined)
+
+	let movedAway = false
+
+	if (found === undefined && myDrive && latest.keepsMoved) {
+		try {
+			found = await currentFile(displayed)
+		} catch (e) {
+			log.warn("preview", "looking up where the file on screen went failed", e)
+
+			return
+		}
+
+		const shown = displayedOf(
+			ctx,
+			ctx.latest.current.items.find(item => item.data.uuid === slot.frozenUuid)
+		)
+
+		if (shown?.displayed.data.uuid !== uuid) {
+			return
+		}
+
+		// Not when its event arrived meanwhile.
+		movedAway = found !== undefined && found.data.parent !== shown.displayed.data.parent
+	}
 
 	if (found === undefined) {
 		if (myDrive) {
@@ -507,12 +718,23 @@ async function checkCurrentSlot(ctx: RemoteChangeContext): Promise<void> {
 	const foundFile = asDirectoryOrFile(found)
 
 	if (found.data.uuid !== uuid) {
-		handleRevision(ctx, { item: found }, false, slotIndex(ctx).byUuid.get(uuid))
+		const current = found
+
+		// One the edits were kept over already, moved or renamed meanwhile.
+		if (current.type === "file") {
+			changeTheirs(ctx, current.data.uuid, () => current)
+		}
+
+		handleRevision(ctx, { item: found, retiredUuid: uuid }, false, slotIndex(ctx).byUuid.get(uuid))
 
 		return
 	}
 
 	forgetKeptOver(ctx, uuid)
+
+	if (movedAway) {
+		handleLeaving(ctx, uuid, found, false)
+	}
 
 	if (foundFile.type === "file" && driveItemName(found) !== driveItemName(displayed)) {
 		// Reaches the pager and this overlay's overrides alike.
@@ -533,7 +755,7 @@ function handleEvent(ctx: RemoteChangeContext, event: PreviewReconcileEvent): vo
 			break
 		case "moved":
 			handleLeaving(ctx, event.item.data.uuid, event.item, true)
-			updateKept(ctx, event.item.data.uuid, () => ({ theirs: event.item }))
+			changeTheirs(ctx, event.item.data.uuid, () => event.item)
 
 			break
 		case "restored":
@@ -605,6 +827,7 @@ async function writeAsNewFile(
 	asked: RemoteChangePrompt,
 	item: DriveItem,
 	readEdits: () => Promise<PreviewEdits | null>,
+	savesUnder: (item: DriveItem) => boolean,
 	t: TFunction<"preview">
 ): Promise<{ item: DriveItem; name: string; bytes: Uint8Array | null } | null> {
 	const content = await readEdits()
@@ -632,7 +855,12 @@ async function writeAsNewFile(
 
 	// A deck's session already writes: a failed read releases it before the failure is told.
 	try {
-		const beside = await freeNameBeside(item, original, asked.kind === "deleted", t)
+		const beside = await freeNameBeside(
+			asked.kind === "revised" ? ownFileBeside(item, asked.theirs, savesUnder) : item,
+			original,
+			asked.kind === "deleted",
+			t
+		)
 
 		own = beside.item
 		name = beside.name
@@ -753,12 +981,14 @@ async function uploadDeckCopy(item: DriveItem, edits: PresentationSaveEdits, nam
 // saveSettled), so a save from this editor never reads as someone else's.
 export function usePreviewRemoteChanges({
 	variant,
+	keepsMoved,
 	items,
 	index,
 	savedRef,
 	commitSaved,
 	contentRef,
 	readEdits,
+	savesUnder,
 	onItemRemoved
 }: UsePreviewRemoteChangesParams) {
 	const { t } = useTranslation("preview")
@@ -776,13 +1006,17 @@ export function usePreviewRemoteChanges({
 	const savingSlot = useRef<string | null>(null)
 	const ownChanges = useRef(new Map<string, OwnChangeKind>())
 	const slots = useRef<SlotIndex | null>(null)
+	const lineages = useRef(new Map<string, string>())
+	const toldVersions = useRef(new Map<string, string>())
 	const reconnects = useRef(0)
 	const checkedAt = useRef(new Map<string, number>())
-	const latest = useRef<OverlaySnapshot>({ variant, items, index, commitSaved, onItemRemoved })
+	const latest = useRef<OverlaySnapshot>({ variant, keepsMoved, items, index, commitSaved, savesUnder, onItemRemoved })
 	const [ctx] = useState<RemoteChangeContext>(() => ({
 		latest,
 		savedRef,
 		slots,
+		lineages,
+		toldVersions,
 		kept,
 		saves,
 		ownChanges,
@@ -799,7 +1033,7 @@ export function usePreviewRemoteChanges({
 	const setPrompt = ctx.setPrompt
 
 	useEffect(() => {
-		latest.current = { variant, items, index, commitSaved, onItemRemoved }
+		latest.current = { variant, keepsMoved, items, index, commitSaved, savesUnder, onItemRemoved }
 	})
 
 	// A prompt belongs to the slot it asks about. One left behind when that slot went (the user's own
@@ -976,6 +1210,14 @@ export function usePreviewRemoteChanges({
 				theirs: asked.kind === "revised" ? asked.theirs : null,
 				gone: asked.kind === "deleted"
 			})
+
+			const mine = slotItem(asked.frozenUuid)
+			const own = mine === undefined || asked.kind === "deleted" ? mine : ownFileBeside(mine, asked.theirs, savesUnder)
+
+			// Same uuid, so the editor stays mounted.
+			if (own !== undefined && own !== mine) {
+				commitSaved(asked.frozenUuid, own)
+			}
 		}
 
 		setPrompt(null)
@@ -1035,7 +1277,7 @@ export function usePreviewRemoteChanges({
 		pendingRef.current = true
 		setPending(true)
 
-		const outcome = await writeAsNewFile(asked, item, readEdits, t).catch((e: unknown) => {
+		const outcome = await writeAsNewFile(asked, item, readEdits, savesUnder, t).catch((e: unknown) => {
 			// An editor refused to write its edits (text its encoding cannot hold): its reason, not a failure.
 			if (e instanceof SaveRefusedError) {
 				if (!e.silent) {

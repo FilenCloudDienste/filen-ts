@@ -26,14 +26,16 @@ export interface PreviewDialogState {
 // the socket handler's listing-cache patch can't reach, so the drive socket handler emits reconcile
 // events instead, folded in here; at most one host is mounted at a time and the bus tolerates several
 // subscribers anyway. setActiveDialog is a stable setState, so the subscription is set up once.
+// `keepsMoved`: the listing the pager opens from keeps a moved file's row (PreviewOverlayProps).
 export function usePreviewDialogState<D extends PreviewDialogFields>(
-	setActiveDialog: Dispatch<SetStateAction<D | null>>
+	setActiveDialog: Dispatch<SetStateAction<D | null>>,
+	keepsMoved = false
 ): PreviewDialogState {
 	useEffect(() => {
 		return subscribePreviewReconcile(event => {
-			setActiveDialog(prev => reconcilePreviewDialog(prev, event))
+			setActiveDialog(prev => reconcilePreviewDialog(prev, event, keepsMoved))
 		})
-	}, [setActiveDialog])
+	}, [setActiveDialog, keepsMoved])
 
 	function stepPreview(delta: number): void {
 		setActiveDialog(prev => stepPreviewDialog(prev, delta))

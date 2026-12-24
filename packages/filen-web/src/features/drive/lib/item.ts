@@ -14,7 +14,7 @@ import type {
 	AnyFile,
 	LinkedFile
 } from "@filen/sdk-rs"
-import { type ExtraData, type ShareIdentity, shareIdentityFromRole } from "@filen/shared"
+import { type ExtraData, type ShareIdentity, shareIdentityFromRole, shareRoleKind } from "@filen/shared"
 
 // The four shared arms carry a Dir|File-shaped `data` (the underlying item flattened out of its
 // SharedDir/SharedRootDir/SharedFile wrapper) PLUS the sharing metadata — so a consumer that only
@@ -283,6 +283,11 @@ export type SharedRootDriveItem = Extract<DriveItem, { type: "sharedRootDirector
 
 export function isSharedRootDriveItem(item: DriveItem): item is SharedRootDriveItem {
 	return item.type === "sharedRootDirectory" || item.type === "sharedRootFile"
+}
+
+// A file of a Shared by me listing, at its root or nested: the user's own, but listed without its stable id.
+export function isSharedOutFile(item: DriveItem): item is Extract<DriveItem, { type: "sharedFile" | "sharedRootFile" }> {
+	return (item.type === "sharedFile" || item.type === "sharedRootFile") && shareRoleKind(item.data.sharingRole) === "receiver"
 }
 
 // Collapses any of the six arms onto the base directory|file projection: the base arms pass through

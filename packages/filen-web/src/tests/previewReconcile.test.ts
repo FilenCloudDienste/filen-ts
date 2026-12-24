@@ -10,7 +10,7 @@ import {
 } from "@/features/preview/lib/previewReconcile"
 import { setPreviewDirty } from "@/features/preview/store/usePreviewUnsavedGuard"
 import { testUuid } from "@/tests/support/uuid"
-import { mockDir } from "@/tests/fixtures/sdk"
+import { mockDir, receiverRow } from "@/tests/fixtures/sdk"
 
 function mockFile(overrides: Partial<File> = {}): File {
 	return {
@@ -104,6 +104,32 @@ describe("reconcilePreviewSources — moved, revised, resync", () => {
 		const next = reconcilePreviewSources({ items, index: 0 }, { type: "moved", item: moved })
 
 		expect(next?.items.map(item => item.data.uuid)).toEqual([testUuid("b")])
+	})
+
+	it("keeps a moved file, in its new directory, where the listing keeps its row", () => {
+		const items = [fileAt("a"), fileAt("b")]
+		const moved = narrowItem(mockFile({ uuid: testUuid("a"), parent: testUuid("elsewhere") }))
+		const state = { items, index: 0 }
+		const next = reconcilePreviewSources(state, { type: "moved", item: moved }, null, true)
+
+		expect(next?.index).toBe(0)
+		expect(next?.items.map(item => item.data.uuid)).toEqual([testUuid("a"), testUuid("b")])
+		expect(next?.items[0]?.data.parent).toBe(testUuid("elsewhere"))
+		expect(next?.items[1]).toBe(items[1])
+		// The echo again, or a file the pager does not hold.
+		expect(next === null ? null : reconcilePreviewSources(next, { type: "moved", item: moved }, null, true)).toBe(next)
+		expect(reconcilePreviewSources(state, { type: "moved", item: narrowItem(mockFile({ uuid: testUuid("z") })) }, null, true)).toBe(
+			state
+		)
+		expect(reconcilePreviewSources({ items: [fileAt("a")], index: 0 }, { type: "moved", item: moved }, null, true)).not.toBeNull()
+	})
+
+	it("keeps a moved shared row as it is", () => {
+		const state = { items: [receiverRow(7)], index: 0 }
+		const uuid = state.items[0]?.data.uuid ?? testUuid("none")
+		const moved = narrowItem(mockFile({ uuid, parent: testUuid("elsewhere") }))
+
+		expect(reconcilePreviewSources(state, { type: "moved", item: moved }, null, true)).toBe(state)
 	})
 
 	it("keeps the protected slot through a removal, a move or a restore", () => {
@@ -228,6 +254,13 @@ describe("preview dialog updaters", () => {
 		expect(removePreviewDialogItem(dialog, testUuid("a"))?.items.map(item => item.data.uuid)).toEqual([testUuid("b")])
 
 		setPreviewDirty(false)
+	})
+
+	it("keep a moved file only where the listing keeps its row", () => {
+		const moved = narrowItem(mockFile({ uuid: testUuid("a"), parent: testUuid("elsewhere") }))
+
+		expect(reconcilePreviewDialog(previewDialog(["a"], 0), { type: "moved", item: moved })).toBeNull()
+		expect(reconcilePreviewDialog(previewDialog(["a"], 0), { type: "moved", item: moved }, true)?.items).toHaveLength(1)
 	})
 
 	it("step by one sibling without wrapping", () => {

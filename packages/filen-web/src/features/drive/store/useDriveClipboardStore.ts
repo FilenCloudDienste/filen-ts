@@ -1,7 +1,6 @@
 import { create } from "zustand"
-import { shareRoleKind } from "@filen/shared"
 import { currentSocketEpoch, socketLiveSince } from "@/lib/sdk/socketSession"
-import { asDirectoryOrFile, type DriveItem } from "@/features/drive/lib/item"
+import { asDirectoryOrFile, isSharedOutFile, type DriveItem } from "@/features/drive/lib/item"
 
 // Drive's own clipboard: items marked to be copied or moved by a later paste. In memory and per tab; the system
 // clipboard only takes the items' names (clipboard.ts), never the items.
@@ -100,16 +99,8 @@ export function stableUuidOf(item: DriveItem): string | undefined {
 // A Shared by me file: its owner's events reach this tab, but it carries no stable id, so its content
 // saves are followed by uuid (clipboardSync.ts).
 export function lacksStableId(item: DriveItem): boolean {
-	return (
-		(item.type === "sharedFile" || item.type === "sharedRootFile") &&
-		item.data.stableUUID === undefined &&
-		shareRoleKind(item.data.sharingRole) === "receiver"
-	)
+	return isSharedOutFile(item) && item.data.stableUUID === undefined
 }
-
-// Whether a file that lacks a stable id is held, as of when heldKeys was built; a followed item may only
-// set it.
-let fileLackingStableIdHeld = false
 
 function addKeys(keys: Set<string>, item: DriveItem): void {
 	keys.add(item.data.uuid)
@@ -118,8 +109,6 @@ function addKeys(keys: Set<string>, item: DriveItem): void {
 
 	if (stableUuid !== undefined) {
 		keys.add(stableUuid)
-	} else if (lacksStableId(item)) {
-		fileLackingStableIdHeld = true
 	}
 }
 
@@ -134,8 +123,6 @@ function currentHeldKeys(entry: DriveClipboardEntry | null): Set<string> {
 	}
 
 	const keys = new Set<string>()
-
-	fileLackingStableIdHeld = false
 
 	for (const item of entry?.items ?? []) {
 		addKeys(keys, item)
@@ -307,10 +294,3 @@ export const useDriveClipboardStore = create<DriveClipboardState>((set, get) => 
 		set(withEntry({ mode: "cut", items }))
 	}
 }))
-
-// Whether a held file lacks a stable id (see lacksStableId).
-export function holdsFileLackingStableId(): boolean {
-	currentHeldKeys(useDriveClipboardStore.getState().entry)
-
-	return fileLackingStableIdHeld
-}

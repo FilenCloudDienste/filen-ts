@@ -23,7 +23,8 @@ const {
 	virtualizerItems,
 	useDriveDirectorySizes,
 	EmptyState,
-	useDirectoryRoute
+	useDirectoryRoute,
+	dialogHostParams
 } = vi.hoisted(() => ({
 	navigate: vi.fn(),
 	// What the My Drive route names; null (nothing to report) unless a test sets it.
@@ -32,6 +33,8 @@ const {
 	EmptyState: vi.fn((_props: { action?: ReactNode }) => null),
 	useAction: vi.fn<(...args: unknown[]) => () => void>(() => () => undefined),
 	handleDialogAction: vi.fn(),
+	// What the listing asked of its dialog host.
+	dialogHostParams: vi.fn(),
 	// Every items array the listing hands its virtualizer, in render order.
 	virtualizerItems: [] as unknown[],
 	useBlockedUsers: vi.fn(),
@@ -67,13 +70,17 @@ vi.mock("@/features/drive/hooks/useMarqueeSelection", () => ({
 	useMarqueeSelection: () => ({ rectStore: { get: () => null, subscribe: () => () => undefined }, onPointerDown: vi.fn() })
 }))
 vi.mock("@/features/drive/hooks/useDriveDialogHost", () => ({
-	useDriveDialogHost: () => ({
-		isDialogOpen: false,
-		handleDialogAction,
-		handleEmptyTrash: vi.fn(),
-		openPreview: vi.fn(),
-		renderActiveDialog: () => null
-	})
+	useDriveDialogHost: (params: unknown) => {
+		dialogHostParams(params)
+
+		return {
+			isDialogOpen: false,
+			handleDialogAction,
+			handleEmptyTrash: vi.fn(),
+			openPreview: vi.fn(),
+			renderActiveDialog: () => null
+		}
+	}
 }))
 
 // jsdom measures every element at 0px, so the real virtualizer would render no rows at all. This stub
@@ -525,6 +532,31 @@ describe("DirectoryListing — write gate", () => {
 
 			cleanup()
 		}
+	})
+
+	it("keeps a preview's moved files exactly where the listing keeps their rows", () => {
+		const cases: [DriveVariant, string, boolean][] = [
+			["recents", "", true],
+			["favorites", "", true],
+			["links", "", true],
+			["sharedOut", "", true],
+			["sharedOut", testUuid("nested"), false],
+			["drive", "", false],
+			["trash", "", false]
+		]
+
+		for (const [variant, splat, keepsMoved] of cases) {
+			renderListing({ variant, splat })
+
+			expect(dialogHostParams).toHaveBeenLastCalledWith(expect.objectContaining({ variant, keepsMoved }))
+
+			cleanup()
+		}
+
+		searchState.current = { ...searchState.current, active: true }
+		renderListing()
+
+		expect(dialogHostParams).toHaveBeenLastCalledWith(expect.objectContaining({ variant: "drive", keepsMoved: true }))
 	})
 
 	it("wraps the empty-directory placeholder too, under the same gate", () => {

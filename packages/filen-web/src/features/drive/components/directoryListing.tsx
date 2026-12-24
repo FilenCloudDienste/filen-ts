@@ -26,6 +26,7 @@ import {
 import { dotFilenFilterAppliesTo, hiddenFilterAppliesTo } from "@/features/drive/lib/hiddenItems"
 import { isDotFilenSystemDir } from "@/lib/dotFilen"
 import { isRootDotFilenItem } from "@/features/drive/lib/dotFilenGuard"
+import { movedRowChange } from "@/features/drive/lib/actions"
 import { DRIVE_SORT_PARTS, nextSortOrder, type DriveSortBy } from "@/features/drive/lib/sort"
 import { driveRouteIdFor, resolveDriveNavigationTarget, splatToUuids } from "@/features/drive/lib/navigate"
 import { listboxKeyTargetIsInteractive, openOptionContextMenu } from "@/features/drive/lib/listbox"
@@ -476,7 +477,8 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 	const { isDialogOpen, handleDialogAction, handleEmptyTrash, openPreview, renderActiveDialog } = useDriveDialogHost({
 		variant,
 		hiddenNoticeApplies: hideHidden,
-		infoOpensDetails: true
+		infoOpensDetails: true,
+		keepsMoved: search.active || movedRowChange({ variant, uuid }) !== "remove"
 	})
 
 	// What the empty-space menu and every directory row's New submenu create or upload into. Only offline

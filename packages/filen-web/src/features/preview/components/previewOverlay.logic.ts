@@ -344,6 +344,12 @@ export function slotPin(item: DriveItem, variant: DriveVariant, asText: boolean,
 	return { category: previewType(item), format: saveFormat(item), editable: slotEditable(item, variant, pdfEditMaxBytes) }
 }
 
+// Whether a slot pinned as `pin` would still save its edits if its file were `item`, one given another name: that name
+// must say the format they are written in, and one the editor writes where the slot is edited in place.
+export function savesUnderPin(pin: SlotPin, item: DriveItem, variant: DriveVariant, pdfEditMaxBytes: number): boolean {
+	return saveFormat(item) === pin.format && (!pin.editable || slotEditable(item, variant, pdfEditMaxBytes))
+}
+
 // Whether preview.save saves the file on screen: one edited in the viewer itself. A picture or a video is only viewed
 // there; its editor saves it.
 export function savesInViewer(editable: boolean, category: PreviewCategory | undefined): boolean {

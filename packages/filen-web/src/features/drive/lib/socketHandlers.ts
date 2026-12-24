@@ -26,6 +26,7 @@ import {
 	patchRestoredItem
 } from "@/features/drive/lib/actions"
 import { followDriveEventOnClipboard } from "@/features/drive/lib/clipboardSync"
+import { pairContentSuccession } from "@/features/drive/lib/contentSuccession"
 import {
 	invalidatePhotosListing,
 	markPhotosListingStale,
@@ -351,8 +352,15 @@ function applyDriveEvent(event: DriveSocketEvent): void {
 		markAccountStale()
 	}
 
+	const succession = pairContentSuccession(inner)
+
 	// The clipboard follows its items, and a trashed or deleted item leaves it.
-	followDriveEventOnClipboard(event)
+	followDriveEventOnClipboard(event, succession)
+
+	// Its fileNew was announced below as it came, without the uuid it retired.
+	if (succession?.successorFirst === true) {
+		emitPreviewFileRevised({ item: narrowItem(succession.file), retiredUuid: succession.retiredUuid, repeat: true })
+	}
 
 	switch (inner.type) {
 		case "fileNew": {
@@ -371,7 +379,7 @@ function applyDriveEvent(event: DriveSocketEvent): void {
 			rejoinFavorites(item, true)
 			// A save anywhere, this editor's own included, lands as a new file of the same lineage: an open
 			// preview of that lineage decides what to do with it.
-			emitPreviewFileRevised({ item })
+			emitPreviewFileRevised({ item, ...(succession === null ? {} : { retiredUuid: succession.retiredUuid }) })
 
 			break
 		}
@@ -436,8 +444,8 @@ function applyDriveEvent(event: DriveSocketEvent): void {
 			// The File carries its NEW parent; web keeps no item cache to look up the OLD parent, so the patch
 			// fans out to wherever the row was cached.
 			patchMovedItem(item, rootUuid)
-			// The item left this listing for another directory — a preview open on it advances or closes, or
-			// follows it there while it holds unsaved edits.
+			// A preview open on it follows it there, or, opened from a directory's listing, which the item left,
+			// advances or closes unless it holds unsaved edits.
 			emitPreviewItemMoved(item)
 
 			break

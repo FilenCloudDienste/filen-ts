@@ -78,6 +78,7 @@ import {
 	editedCopySuffix,
 	imageSaveLabelKey,
 	saveFormat,
+	savesUnderPin,
 	savesInViewer,
 	slotEditable,
 	slotPin,
@@ -152,6 +153,9 @@ export interface PreviewOverlayProps {
 	// pager's whole candidate list, not just the opened item.
 	items: DriveItem[]
 	index: number
+	// The listing `items` are from keeps a file's row when the file moves (recents, favorites, links, the shared roots,
+	// photos, search results), so its slot stays too. A directory's own listing loses it. Off when omitted.
+	keepsMoved?: boolean | undefined
 	onStep: (delta: number) => void
 	onClose: () => void
 	// Trash/delete-permanently/restore-from-trash on the CURRENTLY VIEWED item, run from the header's own
@@ -203,6 +207,7 @@ export function PreviewOverlay({
 	variant,
 	items,
 	index,
+	keepsMoved: keepsMovedProp,
 	onStep,
 	onClose,
 	onItemRemoved,
@@ -218,6 +223,7 @@ export function PreviewOverlay({
 	// Not a parameter default: the React Compiler skips a component that has one.
 	const downloadable = downloadableProp !== false
 	const asText = asTextProp === true
+	const keepsMoved = keepsMovedProp === true
 	// The assistant panel moves into the previews assistantSeesPreview allows, which cover the shell's
 	// (PreviewAssistantPane). Public-link pages have no overlay. A pager list is never mixed, so its first item tells.
 	const firstItem = items[0]
@@ -497,7 +503,18 @@ export function PreviewOverlay({
 
 	// Newer versions of the pager's files saved elsewhere, and a trash, delete or move of the file on
 	// screen while it holds unsaved edits: shown in place, or asked about (RemoteChangeDialog below).
-	const remote = usePreviewRemoteChanges({ variant, items, index, savedRef, commitSaved, contentRef, readEdits, onItemRemoved })
+	const remote = usePreviewRemoteChanges({
+		variant,
+		keepsMoved,
+		items,
+		index,
+		savedRef,
+		commitSaved,
+		contentRef,
+		readEdits,
+		savesUnder: item => pin !== null && savesUnderPin(pin, item, variant, pdfEditMaxBytes),
+		onItemRemoved
+	})
 	// The header's item menu: its dropdown, the dialog an entry opened, and what each entry runs on the slot on screen.
 	const { menuDialogKind, openMenuDialog, menuOpen, setMenuOpen, handleMenuFavoriteToggled, handleMenuRestored, renderMenuDialog } =
 		usePreviewItemMenu({
@@ -579,7 +596,7 @@ export function PreviewOverlay({
 
 	const followOpening = useEffectEvent((event: PreviewReconcileEvent) => {
 		subfolders.updateOpening(held => {
-			const next = reconcilePreviewSources({ items: held, index: 0 }, event)
+			const next = reconcilePreviewSources({ items: held, index: 0 }, event, null, keepsMoved)
 
 			return next === null ? [] : next.items
 		})
@@ -1893,9 +1910,15 @@ export function PreviewOverlay({
 							onSaveMineAsNew={
 								videoEditing !== null
 									? () => {
-											// The editor's own copy export (an export runs in it, never bytes read here).
+											// The editor's own copy export (an export runs in it, never bytes read here), of the file as
+											// keepMine just placed it: beside the newer version. The editor renders with it only later.
 											remote.keepMine()
-											videoCommandsRef.current?.saveCopy()
+
+											if (rawDriveItem !== undefined) {
+												videoCommandsRef.current?.saveCopy(
+													savedRef.current.get(rawDriveItem.data.uuid) ?? rawDriveItem
+												)
+											}
 										}
 									: editable || editing !== null
 										? () => {

@@ -640,6 +640,26 @@ describe("runPreviewSave of a file shared out on its own", () => {
 		expect(h.uploadFileBytes).toHaveBeenCalledWith(null, expect.any(Uint8Array), "notes.txt", "text/plain", expect.any(Object))
 	})
 
+	// A drive without versioning trashes the version a save elsewhere replaced; a file deleted elsewhere is trashed too.
+	it.each([
+		["a save", undefined, "notes.txt"],
+		["a new file", "notes (conflicted copy).txt", "notes (conflicted copy).txt"]
+	])("uploads %s of a trashed file into the directory it was in", async (_name, asNewFile, name) => {
+		const h = makeHarness()
+		const getFile = vi.fn<NonNullable<PreviewSaveDeps["getFile"]>>(() =>
+			Promise.resolve(mockFile({ uuid: testUuid("shared-root"), parent: "trash", trashedFrom: OWN_PARENT_UUID }))
+		)
+		h.uploadFileBytes.mockResolvedValue(mockFile({ uuid: testUuid("new"), parent: OWN_PARENT_UUID }))
+
+		const outcome = await runPreviewSave(
+			{ ...h.deps, getFile },
+			{ item: sharedRootFile(), content: "edited", ...(asNewFile === undefined ? {} : { asNewFile }) }
+		)
+
+		expect(h.uploadFileBytes).toHaveBeenCalledWith(OWN_PARENT_UUID, expect.any(Uint8Array), name, "text/plain", expect.any(Object))
+		expect(outcome.status).toBe("success")
+	})
+
 	it("uploads nothing when the file is gone, as an unresolvable parent the editor goes read-only on", async () => {
 		const h = makeHarness()
 		const getFile = vi.fn<NonNullable<PreviewSaveDeps["getFile"]>>(() => Promise.resolve(undefined))

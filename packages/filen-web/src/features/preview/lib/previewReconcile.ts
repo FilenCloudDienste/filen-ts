@@ -15,9 +15,10 @@ import { createListenerSet } from "@/lib/listenerSet"
 
 // Removed: the item left this listing (trash / move-out / permanent-delete) — drop
 // it from the pager (advance to a neighbour, or close once it was the only slot). Moved: a file left for
-// another directory; the same, except that the overlay keeps a file with unsaved edits open on its new
-// location. Restored: an item came back out of the trash, which the trash's own pager drops like a
-// removal. FileMeta / FolderMeta: a rename (or other metadata change) — merge the new meta into the
+// another directory; the same for a directory's listing, except that the overlay keeps a file with unsaved
+// edits open on its new location, while a listing that keeps the row (recents, favorites, links, the shared
+// roots, photos, search results) keeps the slot, in the new directory. Restored: an item came back out of the
+// trash, which the trash's own pager drops like a removal. FileMeta / FolderMeta: a rename (or other metadata change) — merge the new meta into the
 // frozen item so the header title updates in place. The two meta arms stay split because FileMeta and
 // DirMeta are indistinguishable at runtime (same `{ type: "decoded", … }` wrapper) — the emitter knows
 // which family fired. Revised (a newer version of a file, saved elsewhere or restored) and resync (the
@@ -154,6 +155,12 @@ function patchMeta(state: PreviewPagerState, uuid: string, patch: (item: DriveIt
 	return { items: state.items.with(matched, next), index: state.index }
 }
 
+// `item` in the directory `moved` is in now, changed in nothing else. Null when it is there already, or for any but the
+// owned-file arm (patchMeta): a shared root row's parent is not its directory.
+export function withMovedParent(item: DriveItem, moved: DriveItem): DriveItem | null {
+	return item.type === "file" && item.data.parent !== moved.data.parent ? narrowItem({ ...item.data, parent: moved.data.parent }) : null
+}
+
 // The uuid of the slot on screen while it holds unsaved edits. A removal of that slot is the overlay's to
 // answer (it asks what to do with the edits, or follows a moved file), so the pager keeps it meanwhile.
 export function previewProtectedUuid(state: PreviewPagerState): string | null {
@@ -165,18 +172,26 @@ export function previewProtectedUuid(state: PreviewPagerState): string | null {
 // Pure fold of one reconcile event into the pager state — the dialog host runs this inside its
 // setActiveDialog updater, with previewProtectedUuid's answer. Returns null only when a removal emptied
 // the pager (close the preview); otherwise the next state, which is `state` itself when the event
-// changes nothing here (most events are about files the pager does not hold).
+// changes nothing here (most events are about files the pager does not hold). `keepsMoved`: the listing the
+// pager was opened from keeps a moved file's row (movedRowChange), so the slot stays.
 export function reconcilePreviewSources(
 	state: PreviewPagerState,
 	event: PreviewReconcileEvent,
-	protectedUuid: string | null = null
+	protectedUuid: string | null = null,
+	keepsMoved = false
 ): PreviewPagerState | null {
 	switch (event.type) {
 		case "removed":
 		case "restored":
 			return event.uuid === protectedUuid ? state : removeItem(state, event.uuid)
 		case "moved":
-			return event.item.data.uuid === protectedUuid ? state : removeItem(state, event.item.data.uuid)
+			if (event.item.data.uuid === protectedUuid) {
+				return state
+			}
+
+			return keepsMoved
+				? patchMeta(state, event.item.data.uuid, item => withMovedParent(item, event.item))
+				: removeItem(state, event.item.data.uuid)
 		case "revised":
 		case "resync":
 			return state
@@ -203,13 +218,18 @@ export interface PreviewDialogFields {
 
 // Folds one event into an open preview dialog, returning `prev` itself when nothing changed so the host
 // skips its re-render. A no-op on any other dialog.
-function foldPreviewDialog<D extends PreviewDialogFields>(prev: D | null, event: PreviewReconcileEvent, guardUnsaved: boolean): D | null {
+function foldPreviewDialog<D extends PreviewDialogFields>(
+	prev: D | null,
+	event: PreviewReconcileEvent,
+	guardUnsaved: boolean,
+	keepsMoved: boolean
+): D | null {
 	if (prev?.kind !== "preview" || prev.index === undefined) {
 		return prev
 	}
 
 	const state = { items: prev.items, index: prev.index }
-	const next = reconcilePreviewSources(state, event, guardUnsaved ? previewProtectedUuid(state) : null)
+	const next = reconcilePreviewSources(state, event, guardUnsaved ? previewProtectedUuid(state) : null, keepsMoved)
 
 	if (next === null) {
 		return null
@@ -222,11 +242,15 @@ function foldPreviewDialog<D extends PreviewDialogFields>(prev: D | null, event:
 	return { ...prev, items: next.items, index: next.index }
 }
 
-// A remote mutation from the reconcile bus: a trash/move/delete advances the pager (or closes it once the
-// last slot goes) unless the slot on screen holds unsaved edits, which the overlay answers itself, and a
+// A remote mutation from the reconcile bus: a trash/delete, or a move out of the listing, advances the pager
+// (or closes it once the last slot goes) unless the slot on screen holds unsaved edits, which the overlay answers itself, and a
 // rename re-derives the header title.
-export function reconcilePreviewDialog<D extends PreviewDialogFields>(prev: D | null, event: PreviewReconcileEvent): D | null {
-	return foldPreviewDialog(prev, event, true)
+export function reconcilePreviewDialog<D extends PreviewDialogFields>(
+	prev: D | null,
+	event: PreviewReconcileEvent,
+	keepsMoved = false
+): D | null {
+	return foldPreviewDialog(prev, event, true, keepsMoved)
 }
 
 // Drops the slot the overlay's own item menu just trashed, deleted or restored: the same position then
@@ -235,7 +259,7 @@ export function reconcilePreviewDialog<D extends PreviewDialogFields>(prev: D | 
 // local call, and removing by uuid makes whichever runs second find nothing, where removing by index
 // would drop the neighbour's slot instead.
 export function removePreviewDialogItem<D extends PreviewDialogFields>(prev: D | null, uuid: string): D | null {
-	return foldPreviewDialog(prev, { type: "removed", uuid }, false)
+	return foldPreviewDialog(prev, { type: "removed", uuid }, false, false)
 }
 
 // Steps the open preview by one sibling, without wrapping.

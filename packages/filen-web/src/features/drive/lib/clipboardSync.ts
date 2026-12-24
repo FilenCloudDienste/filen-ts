@@ -1,11 +1,7 @@
-import type { File, SocketEvent } from "@filen/sdk-rs"
+import type { SocketEvent } from "@filen/sdk-rs"
+import type { ContentSuccession } from "@/features/drive/lib/contentSuccession"
 import { asDirectoryOrFile, narrowItem, type DriveItem } from "@/features/drive/lib/item"
-import {
-	holdsFileLackingStableId,
-	lacksStableId,
-	stableUuidOf,
-	useDriveClipboardStore
-} from "@/features/drive/store/useDriveClipboardStore"
+import { lacksStableId, stableUuidOf, useDriveClipboardStore } from "@/features/drive/store/useDriveClipboardStore"
 
 // Keeps the clipboard on its items as they now are, the same way the selection is kept. Copies and cuts
 // alike follow their items through renames, moves, color changes and content saves: a paste copies the
@@ -15,41 +11,6 @@ import {
 // saves are matched by uuid. Shared-in items get no owner events, so they stay as they are.
 
 type DriveSocketEvent = Extract<SocketEvent, { type: "drive" }>
-
-// A content save retires a file's uuid in a fileArchived (or, without versioning, a fileTrash) naming its
-// successor, whose fileNew may land first or second. For a held file lacking a stable id the two are
-// paired here: whichever comes first waits for the other, a few at most, and only while such a file is
-// held.
-const MAX_WAITING = 8
-// Successor uuid → the held uuid it replaces.
-const retiredBy = new Map<string, string>()
-// Successor uuid → its file, until the uuid it replaces is named.
-const successors = new Map<string, File>()
-
-function wait<T>(waiting: Map<string, T>, successorUuid: string, value: T): void {
-	waiting.delete(successorUuid)
-	waiting.set(successorUuid, value)
-
-	if (waiting.size > MAX_WAITING) {
-		const oldest = waiting.keys().next()
-
-		if (oldest.done !== true) {
-			waiting.delete(oldest.value)
-		}
-	}
-}
-
-// Whether a held file lacks a stable id; drops what waits once none does.
-function pairingByUuid(): boolean {
-	if (holdsFileLackingStableId()) {
-		return true
-	}
-
-	retiredBy.clear()
-	successors.clear()
-
-	return false
-}
 
 // The item that is `uuid`, as `rebuild` makes it.
 function followUuid(uuid: string, rebuild: (item: DriveItem) => DriveItem): void {
@@ -78,48 +39,18 @@ export function dropFromClipboard(gone: DriveItem): void {
 	dropGone(gone.data.uuid, stableUuidOf(gone))
 }
 
-// A content save retired `uuid` for `successorUuid`. A held file with a stable id follows the successor's
-// fileNew by that id instead.
-function followRetired(uuid: string, successorUuid: string): void {
-	if (!pairingByUuid()) {
-		return
-	}
-
-	const successor = successors.get(successorUuid)
-	const next = successor === undefined ? undefined : narrowItem(successor)
-	// Held files it retires whose successor hasn't arrived yet.
-	const waiting: DriveItem[] = []
-
-	useDriveClipboardStore.getState().follow({
-		keys: [uuid],
-		update: item => {
-			if (item.data.uuid !== uuid || !lacksStableId(item)) {
-				return item
-			}
-
-			if (next === undefined) {
-				waiting.push(item)
-
-				return item
-			}
-
-			return next
-		}
-	})
-
-	successors.delete(successorUuid)
-
-	if (waiting.length > 0) {
-		wait(retiredBy, successorUuid, uuid)
-	}
+// A held file lacking a stable id follows a content save by the uuid it retired; one with a stable id follows the
+// successor's fileNew by that id instead.
+function followSuccession({ retiredUuid, file }: ContentSuccession): void {
+	followUuid(retiredUuid, item => (lacksStableId(item) ? narrowItem(file) : item))
 }
 
-export function followDriveEventOnClipboard(event: DriveSocketEvent): void {
+// `succession`: the content save this event completes (contentSuccession.ts), if any.
+export function followDriveEventOnClipboard(event: DriveSocketEvent, succession: ContentSuccession | null): void {
 	const inner = event.inner
 
 	switch (inner.type) {
-		// A content save's successor carries the lineage's stable id; the uuid it supersedes arrives as a
-		// fileArchived (or, without versioning, a fileTrash) carrying newUUID, in either order.
+		// A content save's successor carries the lineage's stable id.
 		case "fileNew": {
 			const file = inner.file
 			const stableUuid = file.stableUUID
@@ -129,17 +60,6 @@ export function followDriveEventOnClipboard(event: DriveSocketEvent): void {
 					keys: [stableUuid],
 					update: item => (stableUuidOf(item) === stableUuid ? narrowItem(file) : item)
 				})
-			}
-
-			if (pairingByUuid()) {
-				const retired = retiredBy.get(file.uuid)
-
-				if (retired === undefined) {
-					wait(successors, file.uuid, file)
-				} else {
-					retiredBy.delete(file.uuid)
-					followUuid(retired, () => narrowItem(file))
-				}
 			}
 
 			break
@@ -222,14 +142,12 @@ export function followDriveEventOnClipboard(event: DriveSocketEvent): void {
 		}
 
 		// With newUUID it's a content save (a trash on accounts without versioning), so the clipboard follows the
-		// successor; the stable id this carries is then freshly minted, so it pairs by uuid alone. Without it the
-		// file was trashed, or a moved file replaced it, and its lineage is gone.
+		// successor (followSuccession, or its fileNew). Without it the file was trashed, or a moved file replaced it,
+		// and its lineage is gone.
 		case "fileTrash":
 		case "fileArchived": {
 			if (inner.newUUID === undefined) {
 				dropGone(inner.uuid, inner.stableUUID)
-			} else {
-				followRetired(inner.uuid, inner.newUUID)
 			}
 
 			break
@@ -260,5 +178,9 @@ export function followDriveEventOnClipboard(event: DriveSocketEvent): void {
 
 		default:
 			break
+	}
+
+	if (succession !== null) {
+		followSuccession(succession)
 	}
 }

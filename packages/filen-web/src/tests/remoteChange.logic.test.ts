@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest"
 import type { File, SharingRole, StableUuid, UuidStr } from "@filen/sdk-rs"
 import { narrowItem, type DriveItem } from "@/features/drive/lib/item"
+import { receiverRole, sharerRole } from "@/tests/fixtures/sdk"
 import { isRevisionOf, settleHeldRevisions } from "@/features/preview/lib/remoteChange.logic"
 
 function testUuid(label: string): UuidStr {
@@ -70,6 +71,35 @@ describe("isRevisionOf", () => {
 			expect(isRevisionOf(shown, { item: file("v2"), previousUuid: testUuid("other") })).toBe(false)
 			expect(isRevisionOf(shown, { item: file("v2") })).toBe(false)
 		}
+	})
+})
+
+describe("isRevisionOf a Shared by me file", () => {
+	const shared = (label: string, role = receiverRole(7, "friend@filen.io"), stableUUID?: StableUuid) => {
+		const owned = file(label, stableUUID ?? null)
+
+		return owned.type === "file" ? narrowItem({ ...owned.data, sharingRole: role }) : owned
+	}
+
+	it("matches by the uuid the revision retired or restored over", () => {
+		expect(isRevisionOf(shared("v1"), { item: file("v2"), retiredUuid: testUuid("v1") })).toBe(true)
+		expect(isRevisionOf(shared("v1"), { item: file("v2"), retiredUuid: testUuid("v1"), repeat: true })).toBe(true)
+		expect(isRevisionOf(shared("v1"), { item: file("v2"), previousUuid: testUuid("v1") })).toBe(true)
+		expect(isRevisionOf(shared("v1"), { item: file("v2"), retiredUuid: testUuid("other") })).toBe(false)
+		expect(isRevisionOf(shared("v1"), { item: file("v2") })).toBe(false)
+	})
+
+	it("matches by its lineage where that is known, and takes no repeat then", () => {
+		expect(isRevisionOf(shared("v1", undefined, LINEAGE), { item: file("v2") })).toBe(true)
+		expect(isRevisionOf(shared("v1"), { item: file("v3") }, LINEAGE)).toBe(true)
+		expect(isRevisionOf(shared("v1"), { item: file("v2"), retiredUuid: testUuid("v1"), repeat: true }, LINEAGE)).toBe(false)
+	})
+
+	it("never matches a file shared with the user, nor an owned one by the retired uuid", () => {
+		const sharedIn = shared("v1", sharerRole(7, "friend@filen.io"))
+
+		expect(isRevisionOf(sharedIn, { item: file("v2"), retiredUuid: testUuid("v1"), previousUuid: testUuid("v1") })).toBe(false)
+		expect(isRevisionOf(file("v1", null), { item: file("v2"), retiredUuid: testUuid("v1") })).toBe(false)
 	})
 })
 

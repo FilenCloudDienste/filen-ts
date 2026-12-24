@@ -59,8 +59,9 @@ export function usePhotosDialogHost({ rootUuids, selectedItems }: UsePhotosDialo
 
 	// A removal from the preview patches no photos listing: a remote move can keep the photo under the
 	// root, while the server's echo of a trash or delete drops it from the listing without a walk
-	// (invalidatePhotosListing). Only the open pager itself converges here.
-	const { stepPreview, removeCurrentPreviewItem } = usePreviewDialogState(setActiveDialog)
+	// (invalidatePhotosListing). Only the open pager itself converges here. A moved photo keeps its slot: one that
+	// left the root still exists, and leaves the grid behind the viewer with its next walk.
+	const { stepPreview, removeCurrentPreviewItem } = usePreviewDialogState(setActiveDialog, true)
 
 	// Opens the preview overlay for a frozen item snapshot at the given position — called from the
 	// grid's own tile click handler with the whole sorted media set, never
@@ -181,6 +182,7 @@ export function usePhotosDialogHost({ rootUuids, selectedItems }: UsePhotosDialo
 						variant="drive"
 						items={activeDialog.items}
 						index={activeDialog.index}
+						keepsMoved
 						onStep={stepPreview}
 						onClose={closeActiveDialog}
 						onItemRemoved={removeCurrentPreviewItem}

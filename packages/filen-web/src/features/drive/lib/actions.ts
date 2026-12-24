@@ -222,7 +222,8 @@ export async function moveItems(
 	return outcome
 }
 
-function movedRowChange({ variant, uuid }: DriveListingParams): "replace" | "remove" | undefined {
+// What a move does to the row in a cached listing, undefined leaving it as it is.
+export function movedRowChange({ variant, uuid }: DriveListingParams): "replace" | "remove" | undefined {
 	switch (variant) {
 		case "recents":
 		case "favorites":

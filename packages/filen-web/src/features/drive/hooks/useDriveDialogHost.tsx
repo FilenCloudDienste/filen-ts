@@ -70,6 +70,8 @@ interface UseDriveDialogHostParams {
 	hiddenNoticeApplies: boolean
 	// The listing: its details panel is where Info goes, the dialog only elsewhere (the sidebar tree's menu).
 	infoOpensDetails?: boolean
+	// The rows on screen stay listed when their items move, so a preview of them keeps its slots (PreviewOverlayProps).
+	keepsMoved?: boolean
 }
 
 // One instance of whichever dialog activeDialog.kind names is rendered at a time (renderActiveDialog),
@@ -77,12 +79,17 @@ interface UseDriveDialogHostParams {
 // (rename/trash/delete/emptyTrash/restoreSelected) — the move/color/versions/info dialogs run their own
 // async calls internally and track their own pending state, since each needs more than one shared
 // boolean can express (e.g. versions has an independent restore vs. delete-confirm flow).
-export function useDriveDialogHost({ variant, hiddenNoticeApplies, infoOpensDetails = false }: UseDriveDialogHostParams): DriveDialogHost {
+export function useDriveDialogHost({
+	variant,
+	hiddenNoticeApplies,
+	infoOpensDetails = false,
+	keepsMoved = false
+}: UseDriveDialogHostParams): DriveDialogHost {
 	const { t } = useTranslation(["drive", "common"])
 	const { activeDialog, setActiveDialog, dialogPending, isDialogOpen, closeActiveDialog, runDialogOutcome, runBulkDialogActivity } =
 		useDialogHost<ActiveDialog>({ keepOpenOnNavigate: keepPreviewOpenOnNavigate })
 
-	const { stepPreview, removeCurrentPreviewItem } = usePreviewDialogState(setActiveDialog)
+	const { stepPreview, removeCurrentPreviewItem } = usePreviewDialogState(setActiveDialog, keepsMoved)
 
 	// Opens the preview overlay for a frozen item snapshot at the given position.
 	function openPreview(items: DriveItem[], index: number, slideshowSource?: SlideshowSource): void {
@@ -431,6 +438,7 @@ export function useDriveDialogHost({ variant, hiddenNoticeApplies, infoOpensDeta
 						variant={variant}
 						items={activeDialog.items}
 						index={previewIndex}
+						keepsMoved={keepsMoved}
 						onStep={stepPreview}
 						onClose={closeActiveDialog}
 						onItemRemoved={removeCurrentPreviewItem}
