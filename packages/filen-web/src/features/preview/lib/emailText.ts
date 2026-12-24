@@ -1,3 +1,5 @@
+import { withoutFormatControls } from "@filen/shared/formatControls"
+import { decodeHtmlEntities } from "@filen/shared/htmlEntities"
 import type { EmailNames } from "@/features/preview/lib/emailReading"
 
 // A message as plain text for a reader that takes text (the assistant): its headers, its text body (or its HTML's
@@ -30,20 +32,12 @@ const BREAKS: ReadonlySet<string> = new Set([
 	"header",
 	"footer"
 ])
-const NAMED: Readonly<Record<string, string>> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " " }
+// Never seen, but a mark and no format control: the combining grapheme joiner.
+const GRAPHEME_JOINER = /\u034f/g
+// ZWNJ and ZWJ as padding: next to white space or several in a row. A single one inside a word (Persian, Indic scripts)
+// or an emoji is part of it.
+const JOINER_PADDING = /(^|\s)[\u200c\u200d]+|[\u200c\u200d]+(?=\s|$)|[\u200c\u200d]{2,}/g
 const TAG = /^<\/?([a-zA-Z][a-zA-Z0-9-]*)/
-
-function decodeEntities(text: string): string {
-	return text.replace(/&(#\d{1,7}|#x[\da-f]{1,6}|[a-z]+);/gi, (reference, body: string) => {
-		if (body.startsWith("#")) {
-			const code = body[1] === "x" || body[1] === "X" ? Number.parseInt(body.slice(2), 16) : Number.parseInt(body.slice(1), 10)
-
-			return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : reference
-		}
-
-		return NAMED[body.toLowerCase()] ?? reference
-	})
-}
 
 // Where the tag that starts before `from` ends: its first ">" outside a quoted attribute value; -1 for none.
 function tagEnd(html: string, from: number): number {
@@ -65,34 +59,56 @@ function tagEnd(html: string, from: number): number {
 }
 
 // Inline data (a data: URI, a long base64-looking run) never reaches the reader: no tag scan is the only guard.
+// Bodies are megabytes: a run is tried at its start only, and its padding goes separately, because a pattern that goes on
+// after an open-ended run overflows the stack on a run of millions.
 function withoutInlineData(text: string): string {
-	return text.replace(/data:[^\s"'<>]+/gi, "[data]").replace(/[A-Za-z0-9+/]{100,}={0,2}/g, "[data]")
+	return text
+		.replace(/data:[^\s"'<>]+/gi, "[data]")
+		.replace(/(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{100}[A-Za-z0-9+/]*/g, "[data]")
+		.replace(/\[data\]={1,2}/g, "[data]")
 }
 
-// The text of an HTML body, read until `limit` characters: one pass of indexOf over the markup.
+// The text of an HTML body, read until it is longer than `limit` characters: one pass of indexOf over the markup.
 export function htmlText(html: string, limit: number): string {
 	const lower = html.toLowerCase()
 	const out: string[] = []
-	// Its length, and whether it ends a line (white space aside): an element's start and end make one break, not two.
+	// The text since the last white space: tags can divide a word, its padding or its inline data.
+	let word: string[] = []
+	// Its length without white space (how much of that stays is only known at the end), and whether it ends a line (white
+	// space aside): an element's start and end make one break, not two.
 	const read = { length: 0, lineEnded: true }
 	let at = 0
 
-	const push = (text: string): void => {
-		out.push(text)
-		read.length += text.length
+	const settle = (text: string): void => {
+		const settled = withoutInlineData(text.replace(JOINER_PADDING, "$1"))
 
-		if (/\S/.test(text)) read.lineEnded = false
+		out.push(settled)
+		read.length += settled.replace(/\s+/g, "").length
+	}
+
+	const push = (text: string): void => {
+		const shown = withoutFormatControls(text).replace(GRAPHEME_JOINER, "")
+		const wordStart = shown.search(/\s\S*$/)
+
+		if (wordStart < 0) {
+			word.push(shown)
+		} else {
+			settle(word.join("") + shown.slice(0, wordStart))
+			word = [shown.slice(wordStart)]
+		}
+
+		if (/[^\s\u200c\u200d]/.test(shown)) read.lineEnded = false
 	}
 
 	while (at < html.length && read.length <= limit) {
 		const open = html.indexOf("<", at)
 
 		if (open < 0) {
-			push(decodeEntities(html.slice(at)))
+			push(decodeHtmlEntities(html.slice(at)))
 			break
 		}
 
-		push(decodeEntities(html.slice(at, open)))
+		push(decodeHtmlEntities(html.slice(at, open)))
 
 		if (html.startsWith("<!--", open)) {
 			const end = html.indexOf("-->", open + 4)
@@ -133,9 +149,11 @@ export function htmlText(html: string, limit: number): string {
 		}
 	}
 
+	settle(word.join(""))
+
 	return out
 		.join("")
-		.replace(/[ \t\f\v\u00a0]+/g, " ")
+		.replace(/[^\S\n]+/g, " ")
 		.replace(/ *\n */g, "\n")
 		.replace(/\n{3,}/g, "\n\n")
 		.trim()
@@ -186,17 +204,18 @@ export function emailText(message: EmailNames, limit: number): string {
 		message.attachments.map(attachment => attachment.name)
 	)
 
-	const head = `${lines.join("\n").slice(0, HEADER_CHARS)}\n\n`
+	// Inline data is replaced before the body is cut, so a cut body always makes the text longer than `limit`.
+	const head = `${withoutInlineData(lines.join("\n")).slice(0, HEADER_CHARS)}\n\n`
 	const room = Math.max(0, limit + 1 - head.length)
 	const text = message.text?.trim() ?? ""
 	const body =
 		text !== ""
-			? text.slice(0, room)
+			? withoutInlineData(text).slice(0, room)
 			: message.html !== null
 				? htmlText(message.html, room).slice(0, room)
 				: message.htmlTooLarge
 					? "(The message's HTML body is too large to read.)"
 					: ""
 
-	return withoutInlineData(`${head}${body}`).slice(0, limit + 1)
+	return `${head}${body}`.slice(0, limit + 1)
 }

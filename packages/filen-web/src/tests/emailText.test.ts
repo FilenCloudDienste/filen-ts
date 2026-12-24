@@ -40,6 +40,51 @@ describe("htmlText", () => {
 	})
 })
 
+describe("htmlText's references", () => {
+	it("decodes every named and numeric reference, and never reads one as markup", () => {
+		expect(htmlText("<p>It&rsquo;s here &ndash; Gr&uuml;&szlig;e &euro;5 &#252;</p>", 1000)).toBe(
+			"It\u2019s here \u2013 Gr\u00fc\u00dfe \u20ac5 \u00fc"
+		)
+		expect(htmlText("<p>&lt;b&gt;x&lt;/b&gt; &amp;lt;</p>", 1000)).toBe("<b>x</b> &lt;")
+	})
+
+	it("drops zero-width padding, within one element and across several", () => {
+		const padding = "&nbsp;&zwnj;&#8203;&zwj;&lrm;&rlm;&#8288;&#847;&#8199;&shy;&#65279;"
+
+		expect(htmlText(`Hi${padding.repeat(150)}there`, 1000)).toBe("Hi there")
+		expect(htmlText(`<div>${"<span>&zwnj;</span><span>&nbsp;</span>".repeat(150)}</div><p>Body</p>`, 1000)).toBe("Body")
+		expect(htmlText(`Hi${"&zwnj;".repeat(150)}there`, 1000)).toBe("Hithere")
+	})
+
+	it("keeps a joiner inside a word or an emoji", () => {
+		expect(htmlText("<p>\u0645\u06cc&zwnj;\u062e\u0648 \u{1f469}&zwj;\u{1f4bb}</p>", 1000)).toBe(
+			"\u0645\u06cc\u200c\u062e\u0648 \u{1f469}\u200d\u{1f4bb}"
+		)
+		expect(htmlText("\u0645\u06cc<b>&zwnj;\u062e\u0648</b>", 1000)).toBe("\u0645\u06cc\u200c\u062e\u0648")
+	})
+})
+
+describe("htmlText's limit", () => {
+	// A table with `indent` before every tag, one item a row.
+	const table = (rows: number, indent: string): string =>
+		`${`${indent}<tr>${indent}<td>Item</td>${indent}</tr>`.repeat(rows)}${indent}<p>Total</p>`
+
+	it("counts no white space that is not in the text", () => {
+		for (const indent of [`\n${" ".repeat(200)}`, `\r\n${"\t".repeat(40)}\r\n`, "&zwnj;&nbsp;".repeat(100)]) {
+			const read = htmlText(table(60, indent), 1000)
+
+			expect(read.split(/\s+/u)).toEqual([...Array.from({ length: 60 }, () => "Item"), "Total"])
+			expect(read).not.toMatch(/\r|\n{3}/u)
+			expect(htmlText(table(600, indent), 1000).length).toBeGreaterThan(1000)
+		}
+	})
+
+	it("counts inline data as what replaces it, also when tags divide it", () => {
+		expect(htmlText(`<p>${"QUJD".repeat(1250)}</p><p>end</p>`, 1000)).toBe("[data]\nend")
+		expect(htmlText(`<p>${"<b>QUJD</b>".repeat(1250)}</p><p>end</p>`, 1000)).toBe("[data]\nend")
+	})
+})
+
 describe("htmlText's tags", () => {
 	it("ends a tag at a > outside its quoted values, and keeps a bare < as text", () => {
 		expect(htmlText('<img alt="a>b" src="data:image/png;base64,iVBORw0KGgo"><p title=\'x>y\'>shown</p>1 < 2', 1000)).toBe(
@@ -59,6 +104,25 @@ describe("emailText", () => {
 		).toBe(true)
 	})
 
+	it("reads past inline data millions of characters long", () => {
+		const run = "A".repeat(8_000_000)
+
+		expect(emailText({ ...MESSAGE, text: `Hi ${run}== end` }, 1000).endsWith("\n\nHi [data] end")).toBe(true)
+		expect(emailText({ ...MESSAGE, text: null, html: `<p>Hi</p><p>${run}</p>end` }, 1000).endsWith("\n\nHi\n[data]\nend")).toBe(true)
+	})
+
+	it("is one past its limit whenever text was left out, inline data or not", () => {
+		const base64 = "QUJD".repeat(750)
+		const words = "word ".repeat(1000)
+
+		expect(emailText({ ...MESSAGE, text: `${base64} ${words}` }, 4000)).toHaveLength(4001)
+		expect(emailText({ ...MESSAGE, subject: base64, text: words }, 4000)).toHaveLength(4001)
+		expect(emailText({ ...MESSAGE, text: null, html: `<p>${base64}</p>${"<p>\n          word</p>".repeat(1000)}` }, 4000)).toHaveLength(
+			4001
+		)
+		expect(emailText({ ...MESSAGE, text: `${base64} the end` }, 1000).endsWith("\n\n[data] the end")).toBe(true)
+	})
+
 	it("gives the headers, the text body and the attachment names", () => {
 		const attachment = {
 			name: "report.pdf",
@@ -76,7 +140,7 @@ describe("emailText", () => {
 
 	it("reads the HTML's text when there is no text body, and is at most one past its limit", () => {
 		expect(emailText({ ...MESSAGE, text: null, html: "<p>Only <b>HTML</b></p>" }, 1000).endsWith("\n\nOnly HTML")).toBe(true)
-		expect(emailText({ ...MESSAGE, text: "z".repeat(10_000) }, 200)).toHaveLength(201)
+		expect(emailText({ ...MESSAGE, text: "z ".repeat(5000) }, 200)).toHaveLength(201)
 	})
 
 	it("keeps the headers to their share, lists cut and counted, so the body is always read", () => {
