@@ -40,6 +40,7 @@ import { DEFAULT_SLIDE_SIZE } from "@/features/presentation/components/deckChrom
 import { InkToolbar } from "@/features/presentation/components/presenter/inkToolbar"
 import { PRESENTER_START, presenterReduce, type PresenterPosition } from "@/features/presentation/components/presenter/presenter.logic"
 import { PresenterSameWindowLayer, PresenterView } from "@/features/presentation/components/presenter/presenterView"
+import { ShowFocus } from "@/features/presentation/components/presenter/showFocus"
 import { usePresentationShowBindings } from "@/features/presentation/lib/keymap/show"
 import { isMacPlatform } from "@/lib/keymap/kbd.logic"
 import { createScreenWakeLock } from "@/lib/media/wakeLock"
@@ -88,6 +89,8 @@ export interface PresenterOptions {
 	readonly fullscreen: (options?: FullscreenOptions) => Promise<boolean>
 	// The stage is in full screen (Start slideshow is no longer needed).
 	readonly fullscreenActive: boolean
+	// Whether the browser has full screen at all (without it Start slideshow is not offered); it does by default.
+	readonly canFullscreen?: boolean
 	// Where focus goes back to once "Keep ink annotations?" is answered (the slide the show started from).
 	readonly returnFocus?: () => HTMLElement | null
 }
@@ -153,7 +156,19 @@ class PresenterLive {
 	}
 }
 
-export function usePresenter({ deck, options, editable, fullscreen, fullscreenActive, returnFocus }: PresenterOptions): PresenterSession {
+// The controls over the stage undo its scale where the slide is shown smaller than its own size (a phone), which would
+// leave them too small to press.
+const OWN_SIZE = "scale-[calc(1/min(1,var(--fo-show-scale,1)))]"
+
+export function usePresenter({
+	deck,
+	options,
+	editable,
+	fullscreen,
+	fullscreenActive,
+	canFullscreen,
+	returnFocus
+}: PresenterOptions): PresenterSession {
 	const { t } = useTranslation("preview")
 	const [ink] = useState(createInkStore)
 	const [position, setPosition] = useState<PresenterPosition>(PRESENTER_START)
@@ -162,6 +177,8 @@ export function usePresenter({ deck, options, editable, fullscreen, fullscreenAc
 	// Same window: the presenter view, or the slideshow under it.
 	const [audienceShown, setAudienceShown] = useState(false)
 	const [startHint, setStartHint] = useState(false)
+	// The stage's own Start was refused: the show runs in the page.
+	const [startRefused, setStartRefused] = useState(false)
 	const [keepPrompt, setKeepPrompt] = useState(false)
 	const [, setPortalVersion] = useState(0)
 	const bindings = usePresentationShowBindings()
@@ -243,6 +260,7 @@ export function usePresenter({ deck, options, editable, fullscreen, fullscreenAc
 		setMode("off")
 		setAudienceShown(false)
 		setStartHint(false)
+		setStartRefused(false)
 
 		if (ink.getSnapshot().inked && editable && live.deck.session !== undefined) setKeepPrompt(true)
 		else ink.reset()
@@ -279,6 +297,8 @@ export function usePresenter({ deck, options, editable, fullscreen, fullscreenAc
 	const openPresenter = (): "window" | "sameWindow" => {
 		const opened = portal.open()
 
+		setStartRefused(false)
+
 		if (opened.kind === "opened") {
 			setMode("window")
 
@@ -295,7 +315,11 @@ export function usePresenter({ deck, options, editable, fullscreen, fullscreenAc
 
 	const startFullscreen = (fromPresenter: boolean): void => {
 		void fullscreen(placement.fullscreenOptions()).then(done => {
-			if (!done && fromPresenter) setStartHint(true)
+			if (done) return
+
+			// A refusal in the presenter's window leaves the stage's Start, which the hint points at.
+			if (fromPresenter) setStartHint(true)
+			else setStartRefused(true)
 		})
 	}
 
@@ -343,7 +367,7 @@ export function usePresenter({ deck, options, editable, fullscreen, fullscreenAc
 		else toast.error(t("previewPptxInkKeepPartial", { count: failed }))
 	}
 
-	const awaitingStart = mode === "window" && !fullscreenActive && !position.ended
+	const awaitingStart = mode === "window" && canFullscreen !== false && !startRefused && !fullscreenActive && !position.ended
 
 	const view = (sameWindow: boolean): ReactNode => (
 		<PresenterView
@@ -417,13 +441,13 @@ export function usePresenter({ deck, options, editable, fullscreen, fullscreenAc
 					ink={ink}
 					slide={position.slide}
 					variant="stage"
-					className="pointer-events-auto absolute bottom-2 left-2 opacity-40 transition-opacity focus-within:opacity-100 hover:opacity-100"
+					className={`pointer-events-auto absolute bottom-2 left-2 max-w-[calc((100%-1rem)*min(1,var(--fo-show-scale,1)))] origin-bottom-left opacity-40 transition-opacity focus-within:opacity-100 hover:opacity-100 ${OWN_SIZE}`}
 				/>
 				{awaitingStart ? (
 					<div className="absolute inset-0 flex items-center justify-center">
 						<Button
 							size="lg"
-							className="pointer-events-auto"
+							className={`pointer-events-auto ${OWN_SIZE}`}
 							autoFocus
 							onClick={event => {
 								event.stopPropagation()
@@ -439,7 +463,7 @@ export function usePresenter({ deck, options, editable, fullscreen, fullscreenAc
 					<Button
 						variant="secondary"
 						size="sm"
-						className="pointer-events-auto absolute top-2 right-2 opacity-40 hover:opacity-100 focus-visible:opacity-100"
+						className={`pointer-events-auto absolute top-2 right-2 origin-top-right opacity-40 hover:opacity-100 focus-visible:opacity-100 ${OWN_SIZE}`}
 						onClick={event => {
 							event.stopPropagation()
 							setAudienceShown(false)
@@ -456,6 +480,12 @@ export function usePresenter({ deck, options, editable, fullscreen, fullscreenAc
 				{mode === "sameWindow" && !audienceShown && !position.ended ? (
 					<PresenterSameWindowLayer>{view(true)}</PresenterSameWindowLayer>
 				) : null}
+				<ShowFocus
+					live={live}
+					ink={ink}
+					awaitingStart={awaitingStart}
+					audienceShown={audienceShown}
+				/>
 				<AlertDialog
 					open={keepPrompt}
 					onOpenChange={open => {

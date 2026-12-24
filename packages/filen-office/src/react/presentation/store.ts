@@ -16,9 +16,10 @@ import type {
 import { releaseSlidePictures } from "./paint/slide"
 
 // The page's side of an open deck: what the worker said about it, the renders of the slides around the one shown
-// (and of the layout or master the Slide Master view shows) and the rail's thumbnails. Memory is bounded whatever the deck's size: renders are kept only inside a window
-// around the current slide, thumbnails in a byte-bounded LRU whose evicted bitmaps are closed. Snapshots are
-// immutable per change, for useSyncExternalStore.
+// (of the layout or master the Slide Master view shows, and of one slide pinned outside them) and the rail's
+// thumbnails. Memory is bounded whatever the deck's size: renders are kept only inside a window around the current
+// slide, thumbnails in a byte-bounded LRU whose evicted bitmaps are closed. Snapshots are immutable per change, for
+// useSyncExternalStore.
 //
 // Worker time goes to what is on screen first. The open window streams in ("slides", the shown slide first); after
 // it, the rest of the render window is asked for one slide at a time, nearest first, and a move of the window stops
@@ -92,6 +93,9 @@ export interface PresentationStore {
 	setWindow(index: number): void
 	// The layout or master the Slide Master view shows; undefined when it closes.
 	setLevel(ref: SlideRef | undefined): void
+	// One slide rendered and kept wherever the window is (the presenter's next slide, which a custom show or a loop may
+	// take from anywhere in the deck); undefined: none.
+	setPinned(ref: SlideRef | undefined): void
 	requestThumbnails(refs: readonly SlideRef[], widthPx: number): void
 	unlock(password: string): void
 	// Aborts a call the page made through the snapshot's session (it rejects as aborted).
@@ -184,6 +188,8 @@ class Store implements PresentationStore {
 	private batch: ThumbBatch | undefined = undefined
 	// The width each pending thumbnail was asked at.
 	private readonly widths = new Map<SlideRef, number>()
+	// The slide kept beside the window (setPinned).
+	private pinned: SlideRef | undefined = undefined
 	// Deck index per slide ref, for the current slide list.
 	private indices = new Map<SlideRef, number>()
 	// The deck's layouts and masters (OpenInfo): what the Slide Master view renders and asks thumbnails of.
@@ -255,7 +261,7 @@ class Store implements PresentationStore {
 
 		const index = this.indices.get(ref)
 
-		return index !== undefined && Math.abs(index - center) <= this.radius
+		return index !== undefined && (ref === this.pinned || Math.abs(index - center) <= this.radius)
 	}
 
 	private receive(event: PresentationEvent): void {
@@ -392,11 +398,12 @@ class Store implements PresentationStore {
 	}
 
 	// The window's slides not rendered or asked for yet: the Slide Master view's layout or master first, then the
-	// current slide, then by distance from it.
+	// current slide, then the pinned one, then by distance from the current one.
 	private wantedRefs(center: number): SlideRef[] {
 		const slides = this.snapshot.slides
 		const out: SlideRef[] = []
 		const level = this.snapshot.level
+		const pinned = this.pinned
 
 		if (level !== undefined && this.levels.has(level) && this.wanted(level)) out.push(level)
 
@@ -406,6 +413,8 @@ class Store implements PresentationStore {
 
 				if (ref !== undefined && this.wanted(ref)) out.push(ref)
 			}
+
+			if (distance === 0 && pinned !== undefined && this.indices.has(pinned) && this.wanted(pinned)) out.push(pinned)
 		}
 
 		return out
@@ -502,6 +511,30 @@ class Store implements PresentationStore {
 
 		this.set(dropped ? { level: ref, renders: new Map(this.renders) } : { level: ref })
 		this.fetchWindow()
+	}
+
+	setPinned = (ref: SlideRef | undefined): void => {
+		const previous = this.pinned
+
+		if (ref === previous) return
+
+		this.pinned = ref
+
+		// Nothing else holds the slide let go of: its render goes, and the call for it is no longer worth the worker's time.
+		if (previous !== undefined && !this.inWindow(previous)) {
+			const flying = this.inFlight
+
+			if (flying?.ref === previous) {
+				this.inFlight = undefined
+				this.connection?.abort?.(flying.call)
+			}
+
+			this.staleRenders.delete(previous)
+
+			if (this.renders.delete(previous)) this.set({ renders: new Map(this.renders) })
+		}
+
+		if (ref !== undefined && this.indices.has(ref) && this.wanted(ref)) this.fetchWindow()
 	}
 
 	private changed(event: Extract<PresentationEvent, { type: "changed" }>): void {

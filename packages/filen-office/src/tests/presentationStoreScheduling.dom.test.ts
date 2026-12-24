@@ -85,7 +85,7 @@ function fake() {
 
 		const rejects = [...renders, ...thumbs].filter(entry => entry.call.promise === call).map(entry => entry.call.reject)
 
-		for (const reject of rejects) reject(new Error("aborted"))
+		for (const reject of rejects) reject(Object.assign(new Error("aborted"), { reason: "aborted" }))
 	}
 	const host: PresentationHost = (_source, onEvent) => {
 		listener = onEvent
@@ -233,6 +233,93 @@ describe("presentation store scheduling", () => {
 		expect(asked()).toEqual([0, 1, 0, 2, 0])
 		await answer(false)
 		expect(asked()).toEqual([0, 1, 0, 2, 0])
+		store.dispose()
+	})
+
+	// Answers every render call in order; the slides asked for, by deck index.
+	const answerAll = async (host: ReturnType<typeof fake>): Promise<number[]> => {
+		for (let at = 0; at < host.renders.length; at++) {
+			const entry = host.renders[at]
+
+			entry?.call.resolve(entry.refs.map(render))
+			await settle()
+		}
+
+		return host.renders.map(entry => Number(entry.refs[0]) - 10)
+	}
+	const held = (store: ReturnType<typeof open>["store"]): number[] =>
+		[...store.getSnapshot().renders.keys()].map(ref => Number(ref) - 10).sort((a, b) => a - b)
+
+	it("renders and keeps a pinned slide outside the window, right after the slide in view", async () => {
+		const { host, store } = open(undefined, 1)
+
+		host.emit({ type: "opened", info: info(60) })
+		await settle()
+		store.setPinned(slideRef(50))
+
+		expect(await answerAll(host)).toEqual([0, 40, 1])
+		expect(held(store)).toEqual([0, 1, 40])
+
+		// A moved window keeps it, a change renders it again.
+		store.setWindow(5)
+		await answerAll(host)
+		expect(held(store)).toEqual([4, 5, 6, 40])
+
+		const asked = host.renders.length
+
+		host.emit({ type: "changed", revision: 2, dirty: true, slides: [slideRef(50)] })
+		await settle()
+		expect((await answerAll(host)).slice(asked)).toEqual([40])
+		store.dispose()
+	})
+
+	it("lets go of a pinned slide once it is replaced or cleared, unless the window holds it", async () => {
+		const { host, store } = open(undefined, 1)
+
+		host.emit({ type: "opened", info: info(60) })
+		await settle()
+		store.setPinned(slideRef(50))
+		await answerAll(host)
+		store.setPinned(slideRef(40))
+		await answerAll(host)
+		expect(held(store)).toEqual([0, 1, 30])
+
+		// The show goes to the pinned slide: the window holds it now.
+		store.setWindow(30)
+		store.setPinned(undefined)
+		await answerAll(host)
+		expect(held(store)).toEqual([29, 30, 31])
+
+		store.setPinned(slideRef(10))
+		await answerAll(host)
+		expect(held(store)).toEqual([0, 29, 30, 31])
+		store.setPinned(undefined)
+		expect(held(store)).toEqual([29, 30, 31])
+		store.dispose()
+	})
+
+	it("aborts a pinned slide's render nobody waits for any more, and never asks for one the deck lost", async () => {
+		const { host, store } = open(undefined, 0)
+
+		host.emit({ type: "opened", info: info(60) })
+		await settle()
+		await answerAll(host)
+		store.setPinned(slideRef(50))
+		await settle()
+		store.setPinned(undefined)
+		await settle()
+		expect(host.aborted).toEqual([host.renders[1]?.call.promise])
+
+		store.setPinned(slideRef(50))
+		await answerAll(host)
+		expect(held(store)).toEqual([0, 40])
+
+		const asked = host.renders.length
+
+		host.emit({ type: "changed", revision: 2, dirty: true, slides: [], info: { slides: info(20).slides } })
+		await settle()
+		expect(held(store)).toEqual([0])
+		expect(host.renders).toHaveLength(asked)
 		store.dispose()
 	})
 

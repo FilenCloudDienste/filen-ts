@@ -41,7 +41,9 @@ import {
 	presenterNext,
 	type PresenterPosition
 } from "@/features/presentation/components/presenter/presenter.logic"
+import { reclaimFocus } from "@/features/presentation/components/presenter/reclaimFocus"
 import { cn } from "@filen/shared"
+import { formatClockTime } from "@/lib/formatDate"
 import type { WindowLayerSurface } from "@/lib/desktop"
 import { useWindowLayer } from "@/lib/useWindowLayer"
 
@@ -123,7 +125,7 @@ function FitSlide({ deck, index, label, className }: { deck: PresentationDocumen
 
 // The time presenting and the time of day, read once a second (only this part renders on the tick).
 function Clocks({ timer, setTimer }: { timer: ShowTimer; setTimer: (timer: ShowTimer) => void }) {
-	const { t, i18n } = useTranslation("preview")
+	const { t } = useTranslation("preview")
 	// The clock's two readings: performance time for the timer, wall time for the time of day.
 	const [now, setNow] = useState(() => ({ at: performance.now(), wall: Date.now() }))
 	const running = timer.since !== undefined
@@ -137,8 +139,6 @@ function Clocks({ timer, setTimer }: { timer: ShowTimer; setTimer: (timer: ShowT
 			clearInterval(id)
 		}
 	}, [])
-
-	const clock = new Intl.DateTimeFormat(i18n.language, { hour: "numeric", minute: "2-digit" }).format(now.wall)
 
 	return (
 		<div className="flex items-center gap-1">
@@ -181,7 +181,7 @@ function Clocks({ timer, setTimer }: { timer: ShowTimer; setTimer: (timer: ShowT
 				aria-label={t("previewPptxPresenterClock")}
 				className="ml-2 text-sm text-muted-foreground tabular-nums"
 			>
-				{clock}
+				{formatClockTime(now.wall)}
 			</span>
 		</div>
 	)
@@ -278,9 +278,15 @@ export function PresenterView({
 		}
 	}, [popup])
 
+	// A notes size button disables itself at either end.
+	useEffect(() => {
+		reclaimFocus(rootRef.current)
+	}, [notesSize])
+
 	return (
 		<div
 			ref={rootRef}
+			data-slot="presenter-view"
 			role="region"
 			aria-label={t("previewPptxPresenterLabel")}
 			tabIndex={-1}

@@ -2,7 +2,7 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { act, cleanup, render } from "@testing-library/react"
-import { useImperativeHandle, useState, type Ref } from "react"
+import { useImperativeHandle, useRef, useState, type Ref } from "react"
 import { slideRef } from "@filen/office/core/presentation"
 import {
 	DEFAULT_SHOW_OPTIONS,
@@ -22,6 +22,11 @@ vi.mock("@/lib/storage/adapter", () => ({
 	kvSetJson: () => Promise.resolve(),
 	kvDelete: () => Promise.resolve()
 }))
+vi.mock("@/lib/trustedLinks/trustedDomainsQuery", () => ({
+	useTrustedDomainsQuery: () => ({ data: new Set<string>(), refetch: () => Promise.resolve() })
+}))
+vi.mock("@/features/presentation/components/slideshow/setUpHost", () => ({ SetUpShowHost: () => null }))
+vi.mock("@/features/presentation/components/slideshow/customShowsHost", () => ({ CustomShowsHost: () => null }))
 
 const listeners = vi.hoisted(() => new Map<string, Set<(event: unknown) => void>>())
 // The stage copies the player made for the presenter's current slide, and those still held.
@@ -65,6 +70,9 @@ vi.mock("@filen/office/react/presentation", async importOriginal => {
 
 const { usePresenter } = await import("@/features/presentation/components/presenter/usePresenter")
 const { DeckSlideShow } = await import("@/features/presentation/components/slideshow/deckSlideShow")
+
+const { useDeckPresentation } = await import("@/features/presentation/hooks/useDeckPresentation")
+type DeckPresentation = ReturnType<typeof useDeckPresentation>
 
 const deck: PresentationDocument = {
 	...IDLE_PRESENTATION,
@@ -235,5 +243,90 @@ describe("presenter wiring through the deck's stage", () => {
 		})
 		expect(close).toHaveBeenCalled()
 		expect(listeners.get("slide")?.size ?? 0).toBe(0)
+	})
+})
+
+describe("the presenter's next slide in the store", () => {
+	const slides = Array.from({ length: 60 }, (_, index) => ({ ref: slideRef(100 + index), hidden: false }))
+	const setPinned = vi.fn<(ref: unknown) => void>()
+
+	function Page({ onShow }: { onShow: (show: DeckPresentation) => void }) {
+		const focusSlide = useRef<HTMLElement | null>(null)
+		const show = useDeckPresentation({
+			store: { setWindow: () => undefined, setPinned } as unknown as PresentationStore,
+			deck: { ...IDLE_PRESENTATION, status: "ready", slides },
+			index: 0,
+			go: () => undefined,
+			focusSlide
+		})
+
+		onShow(show)
+
+		return <>{show.layer}</>
+	}
+
+	function emit(event: ShowEvent): void {
+		act(() => {
+			for (const listener of [...(listeners.get(event.type) ?? [])]) listener(event)
+		})
+	}
+
+	function mountShow(): () => DeckPresentation {
+		let show: DeckPresentation | undefined
+
+		setPinned.mockClear()
+		render(
+			<Page
+				onShow={value => {
+					show = value
+				}}
+			/>
+		)
+
+		return () => {
+			if (show === undefined) throw new Error("no show")
+
+			return show
+		}
+	}
+
+	const slideEvent = (index: number, next: number | null, steps = 0): ShowEvent => ({
+		type: "slide",
+		index,
+		slide: slideRef(100 + index),
+		step: 0,
+		steps,
+		next
+	})
+
+	it("is kept while the presenter view shows, also while the slide still has animations, and let go when the show ends", () => {
+		vi.spyOn(window, "open").mockReturnValue(null)
+
+		const show = mountShow()
+
+		act(() => {
+			show().startPresenter({ index: 0 })
+		})
+		expect(setPinned).not.toHaveBeenCalled()
+		emit(slideEvent(0, 39, 2))
+		expect(setPinned).toHaveBeenLastCalledWith(slideRef(139))
+		emit(slideEvent(39, 4))
+		expect(setPinned).toHaveBeenLastCalledWith(slideRef(104))
+		emit(slideEvent(4, null))
+		expect(setPinned).toHaveBeenLastCalledWith(undefined)
+		emit(slideEvent(39, 4))
+		expect(setPinned).toHaveBeenLastCalledWith(slideRef(104))
+		emit({ type: "ended" })
+		expect(setPinned).toHaveBeenLastCalledWith(undefined)
+	})
+
+	it("is not asked for by a show without the presenter view", () => {
+		const show = mountShow()
+
+		act(() => {
+			show().startShow()
+		})
+		emit(slideEvent(0, 39))
+		expect(setPinned).not.toHaveBeenCalled()
 	})
 })

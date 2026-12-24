@@ -299,8 +299,23 @@ export function useDeckPresentation({
 		editable,
 		fullscreen,
 		fullscreenActive,
+		canFullscreen: fullscreenSupported(),
 		returnFocus: () => endFocus(origin, focusSlide)
 	})
+	// The presenter view previews the show's next slide, which a custom show, a loop or hidden slides may take from
+	// outside the render window (asked for while the slide still has animations, to be there when they end).
+	const upcoming = presenter.active && typeof presenter.position.next === "number" ? deck.slides[presenter.position.next]?.ref : undefined
+
+	useEffect(() => {
+		if (upcoming === undefined) return
+
+		store.setPinned(upcoming)
+
+		return () => {
+			store.setPinned(undefined)
+		}
+	}, [store, upcoming])
+
 	const rehearsal = useRehearsal({ deck, editable, returnFocus: () => endFocus(origin, focusSlide) })
 	// The rehearsal as of the last render, for the full-screen listener.
 	const finishRehearsal = useRef(rehearsal.finish)

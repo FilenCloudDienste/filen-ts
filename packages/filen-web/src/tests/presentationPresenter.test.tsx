@@ -2,7 +2,7 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react"
-import { useState, type ReactNode } from "react"
+import type { ComponentProps, ReactNode } from "react"
 import { slideRef, type DeckOp, type NotesParagraph, type SlideRender } from "@filen/office/core/presentation"
 import type { CommandResult, PresentationSessionApi } from "@filen/office/dom/presentation"
 import {
@@ -20,7 +20,8 @@ import { usePresenter, type PresenterSession } from "@/features/presentation/com
 import { PRESENTATION_SHOW_ACTIONS, presentationShowBindings } from "@/features/presentation/lib/keymap/show"
 import { toast } from "sonner"
 import { useWindowLayer } from "@/lib/useWindowLayer"
-import "@/lib/i18n"
+import { formatClockTime } from "@/lib/formatDate"
+import { i18n } from "@/lib/i18n"
 
 // The presenter side of the slideshow: its key table, where the show is from the controller's events, the
 // presenter view in its popup or (blocked) in this window, keys from either window, and "Keep ink annotations?".
@@ -162,16 +163,28 @@ function deckOf(session?: PresentationSessionApi): PresentationDocument {
 function Host({
 	deck,
 	options = DEFAULT_SHOW_OPTIONS,
+	fullscreen = () => Promise.resolve(false),
+	fullscreenActive = false,
+	canFullscreen,
 	onSession,
 	children
 }: {
 	deck: PresentationDocument
 	options?: ShowOptions
+	fullscreen?: () => Promise<boolean>
+	fullscreenActive?: boolean
+	canFullscreen?: boolean
 	onSession: (session: PresenterSession) => void
 	children?: ReactNode
 }) {
-	const [fullscreenActive] = useState(false)
-	const presenter = usePresenter({ deck, options, editable: true, fullscreen: () => Promise.resolve(false), fullscreenActive })
+	const presenter = usePresenter({
+		deck,
+		options,
+		editable: true,
+		fullscreen,
+		fullscreenActive,
+		...(canFullscreen === undefined ? {} : { canFullscreen })
+	})
 
 	onSession(presenter)
 
@@ -707,5 +720,270 @@ describe("presenter notes", () => {
 		expect(numbered?.style.textAlign).toBe("center")
 		expect(numbered?.style.paddingInlineStart).toBe("3em")
 		expect(numbered?.style.textIndent).toBe("-1.5em")
+	})
+})
+
+// The presenter's popup, as window.open gives it.
+function popupWindow(): Document {
+	const popupDocument = document.implementation.createHTMLDocument("")
+
+	vi.spyOn(window, "open").mockReturnValue({
+		document: popupDocument,
+		closed: false,
+		focus: vi.fn(),
+		close: vi.fn(),
+		addEventListener: vi.fn(),
+		removeEventListener: vi.fn()
+	} as unknown as Window)
+
+	return popupDocument
+}
+
+// A running show with the presenter view asked for, inside a focusable dialog as the preview's.
+function startPresenting(props: Partial<ComponentProps<typeof Host>> = {}) {
+	const { controller, emit } = testController()
+	let session: PresenterSession | undefined
+	const page = (extra: Partial<ComponentProps<typeof Host>>): ReactNode => (
+		<div
+			role="dialog"
+			tabIndex={-1}
+		>
+			<Host
+				deck={deckOf()}
+				{...props}
+				{...extra}
+				onSession={value => {
+					session = value
+				}}
+			/>
+		</div>
+	)
+	const { rerender } = render(page({}))
+
+	act(() => {
+		session?.openPresenter()
+		session?.attach(controller)
+		emit({ type: "slide", index: 0, slide: slideRef(10), step: 0, steps: 0 })
+	})
+
+	return {
+		emit,
+		session: (): PresenterSession => {
+			if (session === undefined) throw new Error("no session")
+
+			return session
+		},
+		update: (extra: Partial<ComponentProps<typeof Host>>) => {
+			rerender(page(extra))
+		}
+	}
+}
+
+function focusAndClick(button: HTMLElement): void {
+	button.focus()
+	expect(document.activeElement).toBe(button)
+	fireEvent.click(button)
+}
+
+describe("presenter clock", () => {
+	it("shows the time of day as the browser's region writes it, whatever the app's language", async () => {
+		const at = new Date(2026, 0, 5, 15, 5).getTime()
+		const other = ["de", "en"].find(
+			language => new Intl.DateTimeFormat(language, { timeStyle: "short" }).format(at) !== formatClockTime(at)
+		)
+
+		if (other === undefined) throw new Error("no language with another clock")
+
+		vi.spyOn(window, "open").mockReturnValue(null)
+		vi.spyOn(Date, "now").mockReturnValue(at)
+		await i18n.changeLanguage(other)
+
+		try {
+			startPresenting()
+			expect(screen.getByLabelText(i18n.t("previewPptxPresenterClock", { ns: "preview" })).textContent).toBe(formatClockTime(at))
+		} finally {
+			await i18n.changeLanguage("en")
+		}
+	})
+})
+
+describe("Start slide show on the stage", () => {
+	const startButton = () => screen.queryByRole("button", { name: "Start slide show" })
+
+	it("goes once its own click could not put the stage in full screen, and comes back for the next show", async () => {
+		const popupDocument = popupWindow()
+		const show = startPresenting()
+
+		expect(popupDocument.body.textContent).toContain("Start slide show")
+		await act(async () => {
+			focusAndClick(screen.getByRole("button", { name: "Start slide show" }))
+			await Promise.resolve()
+		})
+		expect(startButton()).toBeNull()
+		expect(popupDocument.body.textContent).not.toContain("Start slide show")
+		// The show runs in the page with the keys on the stage.
+		expect(document.activeElement).toBe(screen.getByTestId("stage"))
+
+		act(() => {
+			show.session().openPresenter()
+		})
+		expect(startButton()).not.toBeNull()
+	})
+
+	it("stays when only the presenter's own Start was refused, whose hint points at it", async () => {
+		const popupDocument = popupWindow()
+
+		startPresenting()
+
+		const start = Array.from(popupDocument.querySelectorAll("button")).find(button => button.textContent === "Start slide show")
+
+		await act(async () => {
+			start?.dispatchEvent(new MouseEvent("click", { bubbles: true }))
+			await Promise.resolve()
+		})
+		expect(popupDocument.querySelector("p[role='status']")).not.toBeNull()
+		expect(startButton()).not.toBeNull()
+	})
+
+	it("comes back when full screen it reached is left while the show goes on", async () => {
+		popupWindow()
+
+		const show = startPresenting({ fullscreen: () => Promise.resolve(true) })
+
+		await act(async () => {
+			fireEvent.click(screen.getByRole("button", { name: "Start slide show" }))
+			await Promise.resolve()
+		})
+		show.update({ fullscreenActive: true })
+		expect(startButton()).toBeNull()
+		show.update({ fullscreenActive: false })
+		expect(startButton()).not.toBeNull()
+	})
+
+	it("is offered nowhere where the browser has no full screen", () => {
+		const popupDocument = popupWindow()
+
+		startPresenting({ canFullscreen: false })
+		expect(startButton()).toBeNull()
+		expect(popupDocument.body.textContent).not.toContain("Start slide show")
+	})
+})
+
+describe("the show's keys once a control goes away", () => {
+	it("go back to the stage from Start slide show once in full screen", () => {
+		popupWindow()
+
+		const show = startPresenting({ fullscreen: () => Promise.resolve(true) })
+
+		focusAndClick(screen.getByRole("button", { name: "Start slide show" }))
+		show.update({ fullscreenActive: true })
+		expect(document.activeElement).toBe(screen.getByTestId("stage"))
+	})
+
+	it("go back to the stage from Show slide show, and to the presenter view from its button", () => {
+		vi.spyOn(window, "open").mockReturnValue(null)
+		startPresenting()
+
+		focusAndClick(screen.getByRole("button", { name: "Show slide show" }))
+		expect(document.activeElement).toBe(screen.getByTestId("stage"))
+
+		focusAndClick(screen.getByRole("button", { name: "Show presenter view" }))
+		expect(document.activeElement).toBe(screen.getByRole("region", { name: "Presenter view" }))
+	})
+
+	const ink = (session: PresenterSession): void => {
+		act(() => {
+			session.ink.setTool("pen")
+			session.ink.begin(slideRef(10), 0, 0)
+			session.ink.extend([1000, 1000])
+			session.ink.end()
+		})
+	}
+
+	it("go back to the stage from a pen colour once the pen is put down, and from Erase all", () => {
+		const { controller, emit } = testController()
+		let session: PresenterSession | undefined
+
+		render(
+			<Host
+				deck={deckOf()}
+				onSession={value => {
+					session = value
+				}}
+			/>
+		)
+		act(() => {
+			session?.attach(controller)
+			emit({ type: "slide", index: 0, slide: slideRef(10), step: 0, steps: 0 })
+		})
+
+		if (session === undefined) throw new Error("no session")
+
+		const { ink: pen } = session
+
+		ink(session)
+		focusAndClick(screen.getByRole("button", { name: "Blue" }))
+		act(() => {
+			pen.setTool("none")
+		})
+		expect(document.activeElement).toBe(screen.getByTestId("stage"))
+
+		focusAndClick(screen.getByRole("button", { name: "Erase all ink on slide" }))
+		expect(document.activeElement).toBe(screen.getByTestId("stage"))
+	})
+
+	it("go back to the presenter view while it covers the stage", () => {
+		vi.spyOn(window, "open").mockReturnValue(null)
+
+		const show = startPresenting()
+		const view = screen.getByRole("region", { name: "Presenter view" })
+
+		ink(show.session())
+		focusAndClick(within(view).getByRole("button", { name: "Blue" }))
+		act(() => {
+			show.session().ink.setTool("none")
+		})
+		expect(document.activeElement).toBe(view)
+
+		focusAndClick(within(view).getByRole("button", { name: "Erase all ink on slide" }))
+		expect(document.activeElement).toBe(view)
+
+		// The notes' size buttons disable themselves at either end.
+		const smaller = within(view).getByRole("button", { name: "Smaller notes text" })
+
+		smaller.focus()
+
+		for (let k = 0; k < 10; k++) fireEvent.click(smaller)
+
+		expect(document.activeElement).toBe(view)
+	})
+
+	it("stay with a menu or a confirmation open over the show", () => {
+		popupWindow()
+
+		const show = startPresenting({ children: <button type="button">Elsewhere</button> })
+		const elsewhere = screen.getByRole("button", { name: "Elsewhere" })
+
+		elsewhere.focus()
+		show.update({ fullscreenActive: true, children: <button type="button">Elsewhere</button> })
+		ink(show.session())
+		expect(document.activeElement).toBe(elsewhere)
+	})
+})
+
+describe("controls over the stage", () => {
+	it("keep their own size however small the slide is shown, the toolbar inside the slide", () => {
+		vi.spyOn(window, "open").mockReturnValue(null)
+		startPresenting()
+		fireEvent.click(screen.getByRole("button", { name: "Show slide show" }))
+
+		const counterScale = "scale-[calc(1/min(1,var(--fo-show-scale,1)))]"
+		const toolbar = within(screen.getByTestId("stage")).getByRole("toolbar").className.split(" ")
+		const presenter = screen.getByRole("button", { name: "Show presenter view" }).className.split(" ")
+
+		expect(toolbar).toEqual(
+			expect.arrayContaining([counterScale, "origin-bottom-left", "max-w-[calc((100%-1rem)*min(1,var(--fo-show-scale,1)))]"])
+		)
+		expect(presenter).toEqual(expect.arrayContaining([counterScale, "origin-top-right"]))
 	})
 })

@@ -4,6 +4,7 @@ import {
 	useLayoutEffect,
 	useRef,
 	useState,
+	type CSSProperties,
 	type KeyboardEvent,
 	type PointerEvent,
 	type ReactNode,
@@ -64,7 +65,8 @@ export interface SlideShowProps {
 	readonly actions?: PresentationActionActivator
 	readonly media?: ShowMediaMount
 	// Drawn over the slide at slide px (pen and laser). Pointer events pass through it to the slide; a control in it
-	// takes them with pointer-events: auto.
+	// takes them with pointer-events: auto. --fo-show-scale is the scale the slide is shown at (1 while it is not shown),
+	// for a control that keeps its own size.
 	readonly overlay?: ReactNode
 	// Called first for every key, and for every pointer down, up and cancel on the stage; true: consumed (a consumed
 	// pointer up also keeps the click after it from advancing).
@@ -346,12 +348,15 @@ export function SlideShow(props: SlideShowProps) {
 					// Clicks go through to the slide's targets; the overlay's own controls take theirs (pointer-events: auto).
 					<div
 						className="fo-show-overlay"
-						style={{
-							width: slideWidth,
-							height: slideHeight,
-							transform: `scale(${String(fit.scale)})`,
-							pointerEvents: "none"
-						}}
+						style={
+							{
+								width: slideWidth,
+								height: slideHeight,
+								transform: `scale(${String(fit.scale)})`,
+								pointerEvents: "none",
+								"--fo-show-scale": fit.scale > 0 ? fit.scale : 1
+							} as CSSProperties
+						}
 					>
 						{overlay}
 					</div>

@@ -902,6 +902,25 @@ describe("SlideView in the editor", () => {
 		expect(show.onSlide).toHaveBeenLastCalledWith(0)
 	})
 
+	it("tells its overlay's controls the scale the slide is shown at, and 1 while the stage has no size", async () => {
+		const scale = (): string | undefined =>
+			host.querySelector<HTMLElement>(".fo-show-overlay")?.style.getPropertyValue("--fo-show-scale")
+
+		await mount(new Map(), { overlay: <div /> })
+		expect(scale()).toBe("1")
+		act(() => root.unmount())
+		root = createRoot(host)
+
+		// A phone in portrait: a 1280 px slide on a 390 px stage.
+		const width = vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(390)
+		const height = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(844)
+
+		await mount(new Map(), { overlay: <div /> })
+		expect(Number(scale())).toBeCloseTo(390 / 1280)
+		width.mockRestore()
+		height.mockRestore()
+	})
+
 	// A user's rebind moves the command: the old key no longer runs it, on the stage as in the presenter view.
 	it("runs the show's commands on the keys bound to them, and no longer on a key moved off", async () => {
 		const show = await mount(new Map(), { bindings: { ...DEFAULT_SHOW_BINDINGS, next: "arrowright", end: "q" } })
