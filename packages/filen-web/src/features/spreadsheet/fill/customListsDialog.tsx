@@ -1,4 +1,4 @@
-import { useId, useState } from "react"
+import { useEffect, useId, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { cn } from "@filen/shared"
 import { FormDialog } from "@/components/dialogs/formDialog"
@@ -7,7 +7,7 @@ import { Field, FieldDescription, FieldError, FieldLabel } from "@/components/ui
 import { FIELD_CONTROL_CLASS, INVALID_RING_CLASS } from "@/components/ui/surface"
 import type { PreviewKey } from "@/lib/i18n"
 import { MAX_LISTS, listProblem, listText, parseListEntries, type CustomLists } from "@/features/spreadsheet/fill/customLists.logic"
-import { saveCustomLists, useCustomLists } from "@/features/spreadsheet/fill/customLists"
+import { loadCustomLists, saveCustomLists, useCustomLists } from "@/features/spreadsheet/fill/customLists"
 
 const PROBLEMS: Readonly<Record<"tooFew" | "tooLong" | "tooMany", PreviewKey>> = {
 	tooFew: "previewSheetCustomListsTooFew",
@@ -16,6 +16,8 @@ const PROBLEMS: Readonly<Record<"tooFew" | "tooLong" | "tooMany", PreviewKey>> =
 }
 
 interface Draft {
+	// The lists the draft began with.
+	readonly start: CustomLists
 	readonly lists: CustomLists
 	// The list being edited, null for a new one.
 	readonly selected: number | null
@@ -41,7 +43,13 @@ export function SheetCustomListsDialog({ open, onClose }: { open: boolean; onClo
 	const id = useId()
 	const stored = useCustomLists(state => state.lists)
 	const [edited, setEdited] = useState<Draft | null>(null)
-	const draft = edited ?? { lists: stored, selected: null, text: "", dirty: false }
+	const draft = edited ?? { start: stored, lists: stored, selected: null, text: "", dirty: false }
+
+	// Another tab may have changed the stored lists. A started draft keeps the ones it began with.
+	useEffect(() => {
+		if (open) void loadCustomLists()
+	}, [open])
+
 	const entries = parseListEntries(draft.text)
 	const problem = draft.text.trim() === "" ? null : listProblem(entries)
 	const kept = withEntries(draft)
@@ -70,7 +78,7 @@ export function SheetCustomListsDialog({ open, onClose }: { open: boolean; onClo
 			}}
 			onSubmit={event => {
 				event.preventDefault()
-				saveCustomLists(draft.dirty && kept !== null ? kept : draft.lists)
+				saveCustomLists(draft.start, draft.dirty && kept !== null ? kept : draft.lists)
 				close()
 			}}
 		>
@@ -142,6 +150,7 @@ export function SheetCustomListsDialog({ open, onClose }: { open: boolean; onClo
 					disabled={draft.selected === null}
 					onClick={() => {
 						setEdited({
+							start: draft.start,
 							lists: draft.lists.filter((_, index) => index !== draft.selected),
 							selected: null,
 							text: "",
@@ -157,7 +166,7 @@ export function SheetCustomListsDialog({ open, onClose }: { open: boolean; onClo
 					disabled={kept === null || !draft.dirty}
 					onClick={() => {
 						if (kept !== null) {
-							setEdited({ lists: kept, selected: draft.selected ?? kept.length - 1, text: draft.text, dirty: false })
+							setEdited({ ...draft, lists: kept, selected: draft.selected ?? kept.length - 1, dirty: false })
 						}
 					}}
 				>

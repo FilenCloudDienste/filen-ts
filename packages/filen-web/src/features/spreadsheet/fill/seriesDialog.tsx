@@ -13,7 +13,10 @@ import {
 	seriesCommand,
 	seriesDefaults,
 	seriesStep,
+	seriesStepUsed,
+	seriesStopUsed,
 	seriesStopValid,
+	seriesTrend,
 	seriesTrendOffered,
 	type SeriesForm
 } from "@/features/spreadsheet/fill/seriesDialog.logic"
@@ -119,8 +122,8 @@ export function SheetSeriesDialog({
 	}
 	// The locale the session reads entries in (useSheetFormula configures it from the same language).
 	const locale = sheetLocaleOf(useRegionalLanguage())
-	const stepInvalid = form !== null && seriesStep(form.step, locale) === null
-	const stopInvalid = form !== null && !seriesStopValid(form.stop, locale)
+	const stepInvalid = form !== null && seriesStepUsed(form) && seriesStep(form.step, locale) === null
+	const stopInvalid = form !== null && seriesStopUsed(form) && !seriesStopValid(form.stop, locale)
 	const command = form === null || range === undefined ? null : seriesCommand(form, grid.sheet, range, locale)
 
 	return (
@@ -184,7 +187,7 @@ export function SheetSeriesDialog({
 							inputMode="decimal"
 							autoComplete="off"
 							value={form.step}
-							disabled={form.type === "autoFill" || (form.trend && seriesTrendOffered(form))}
+							disabled={!seriesStepUsed(form)}
 							aria-invalid={stepInvalid}
 							onChange={event => {
 								change({ step: event.target.value })
@@ -199,7 +202,7 @@ export function SheetSeriesDialog({
 							autoComplete="off"
 							placeholder={t("previewSheetSeriesStopPlaceholder")}
 							value={form.stop}
-							disabled={form.type === "autoFill"}
+							disabled={!seriesStopUsed(form)}
 							aria-invalid={stopInvalid}
 							onChange={event => {
 								change({ stop: event.target.value })
@@ -210,7 +213,7 @@ export function SheetSeriesDialog({
 					<Field orientation="horizontal">
 						<Switch
 							id={`${id}-trend`}
-							checked={form.trend && seriesTrendOffered(form)}
+							checked={seriesTrend(form)}
 							disabled={!seriesTrendOffered(form)}
 							onCheckedChange={trend => {
 								change({ trend })

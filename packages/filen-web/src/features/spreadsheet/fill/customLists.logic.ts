@@ -42,3 +42,55 @@ export function keptLists(lists: CustomLists): CustomLists {
 		)
 		.filter(list => list.length >= 2)
 }
+
+export function sameLists(a: CustomLists, b: CustomLists): boolean {
+	return a === b || (a.length === b.length && a.every((list, index) => listText(list) === listText(b[index] ?? [])))
+}
+
+// The edit from `base` to `edited` applied to `current`, which may have changed since `base` was read: lists are told
+// apart by their entries. A list edited in place keeps its place, or is added when `current` no longer has it.
+export function mergeLists(current: CustomLists, base: CustomLists, edited: CustomLists): CustomLists {
+	if (sameLists(current, base)) return edited
+
+	const before = base.map(listText)
+	const after = new Set(edited.map(listText))
+	const replaced = new Map<string, readonly string[]>()
+	const added: (readonly string[])[] = []
+	let next = 0
+
+	for (const list of edited) {
+		const at = before.indexOf(listText(list), next)
+		const old = before[next]
+
+		if (at !== -1) {
+			next = at + 1
+		} else if (old !== undefined && !after.has(old)) {
+			replaced.set(old, list)
+			next++
+		} else {
+			added.push(list)
+		}
+	}
+
+	const removed = new Set(before.filter(text => !after.has(text)))
+	const merged = new Map<string, readonly string[]>()
+	const keep = (list: readonly string[]): void => {
+		if (!merged.has(listText(list))) merged.set(listText(list), list)
+	}
+
+	for (const list of current) {
+		const text = listText(list)
+		const replacement = replaced.get(text)
+
+		if (replacement !== undefined) {
+			keep(replacement)
+			replaced.delete(text)
+		} else if (!removed.has(text)) {
+			keep(list)
+		}
+	}
+
+	for (const list of [...replaced.values(), ...added]) keep(list)
+
+	return [...merged.values()]
+}

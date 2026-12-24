@@ -51,10 +51,27 @@ export function seriesTrendOffered(form: SeriesForm): boolean {
 	return form.type === "linear" || form.type === "growth"
 }
 
-export function seriesCommand(form: SeriesForm, sheet: number, range: SheetRange, locale: SheetLocale): SheetCommand | null {
-	const step = seriesStep(form.step, locale)
+// Whether the trend is on for a type that offers it.
+export function seriesTrend(form: SeriesForm): boolean {
+	return form.trend && seriesTrendOffered(form)
+}
 
-	if (step === null || !seriesStopValid(form.stop, locale)) {
+// Whether the step field counts: AutoFill and a trend take theirs from the cells.
+export function seriesStepUsed(form: SeriesForm): boolean {
+	return form.type !== "autoFill" && !seriesTrend(form)
+}
+
+// Whether the stop field counts: AutoFill fills the whole selection.
+export function seriesStopUsed(form: SeriesForm): boolean {
+	return form.type !== "autoFill"
+}
+
+export function seriesCommand(form: SeriesForm, sheet: number, range: SheetRange, locale: SheetLocale): SheetCommand | null {
+	// A readable step is sent even when the field is off: a line too short for a trend steps by it.
+	const step = seriesStep(form.step, locale) ?? (seriesStepUsed(form) ? null : 1)
+	const stop = seriesStopUsed(form) ? form.stop.trim() : ""
+
+	if (step === null || !seriesStopValid(stop, locale)) {
 		return null
 	}
 
@@ -67,8 +84,8 @@ export function seriesCommand(form: SeriesForm, sheet: number, range: SheetRange
 			type: form.type,
 			dateUnit: form.dateUnit,
 			step,
-			stop: form.stop.trim() === "" ? null : form.stop.trim(),
-			trend: form.trend && seriesTrendOffered(form)
+			stop: stop === "" ? null : stop,
+			trend: seriesTrend(form)
 		}
 	}
 }

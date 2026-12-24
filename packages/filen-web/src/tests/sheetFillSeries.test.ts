@@ -72,4 +72,18 @@ describe("the Series dialog", () => {
 		expect(seriesCommand({ ...form, step: "x" }, 1, COLUMN, EN)).toBeNull()
 		expect(seriesCommand({ ...form, stop: "never" }, 1, COLUMN, EN)).toBeNull()
 	})
+
+	it("checks only the fields the type uses", () => {
+		const form = seriesDefaults(COLUMN)
+
+		expect(seriesCommand({ ...form, type: "autoFill", step: "", stop: "soon" }, 1, COLUMN, EN)).toMatchObject({
+			options: { type: "autoFill", step: 1, stop: null }
+		})
+		expect(seriesCommand({ ...form, trend: true, step: "" }, 1, COLUMN, EN)).toMatchObject({ options: { trend: true, step: 1 } })
+		// A line with fewer than two leading numbers has no trend and steps.
+		expect(seriesCommand({ ...form, trend: true, step: "5" }, 1, COLUMN, EN)).toMatchObject({ options: { trend: true, step: 5 } })
+		expect(seriesCommand({ ...form, trend: true, stop: "soon" }, 1, COLUMN, EN)).toBeNull()
+		// The trend of another type is not in effect.
+		expect(seriesCommand({ ...form, type: "date", trend: true, step: "" }, 1, COLUMN, EN)).toBeNull()
+	})
 })
