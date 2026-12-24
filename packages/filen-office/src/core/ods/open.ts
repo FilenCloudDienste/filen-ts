@@ -343,6 +343,7 @@ async function open(source: ByteSource, options: OdsOpenOptions, encryption?: Od
 				rows: table.built.rowCount,
 				columns: table.built.columnCount,
 				rowProps: table.built.rowProps,
+				colBreaks: table.built.colBreaks,
 				validationNames: built.validationNames[index] ?? new Map(),
 				conditionalFormats: table.conditionalFormats
 			}

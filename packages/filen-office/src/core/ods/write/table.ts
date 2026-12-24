@@ -1,3 +1,4 @@
+import { readTitles } from "../../sheet/print/setup"
 import { SHEET_MAX_COLS, SHEET_MAX_ROWS } from "../../sheet/protocol"
 import { ColFlag, RowFlag, rowRunAt, type XlsxColRange, type XlsxSheetEntry, type XlsxSheetModel } from "../../xlsx/model/types"
 import { decodeUtf8, escapeAttribute } from "../../xml/index"
@@ -9,7 +10,7 @@ import { decodeRows, type DecodedRows } from "./decode"
 import type { SheetView } from "./sheet"
 import type { OdsStyleWriter } from "./styles"
 import { annotationMarkup, NO_FEATURES, type SheetFeatures } from "./features"
-import { tagAttribute, tagAttributes } from "./stream"
+import { isSpace, replaceAttribute, tagAttribute, tagAttributes } from "./stream"
 import { DEFAULT_ROW_PT } from "../read/sheet"
 import { patchAttributes, type Shifter } from "../unheld"
 import { OdsSheet } from "../workbook"
@@ -106,16 +107,6 @@ interface SourceCell {
 	readonly repeat: number
 	readonly covered: boolean
 	readonly empty: boolean
-}
-
-function setAttribute(tag: string, name: string, value: string | undefined): string {
-	const pattern = new RegExp(`\\s${name.replace(".", "\\.")}="[^"]*"`)
-	const close = tag.endsWith("/>") ? "/>" : ">"
-	const without = tag.replace(pattern, "")
-
-	if (value === undefined) return without
-
-	return `${without.slice(0, without.length - close.length)} ${name}="${escapeAttribute(value)}"${close}`
 }
 
 // The start tag of an element's bytes, and where it ends.
@@ -242,10 +233,22 @@ function scanCells(row: Uint8Array, cellName: Uint8Array, coveredName: Uint8Arra
 	return { cells: out, bound }
 }
 
-const REPEATED = new TextEncoder().encode("table:number-columns-repeated=")
-const FORMULA = new TextEncoder().encode(":formula=")
-const SPANNED = new TextEncoder().encode("-spanned=")
-const VALIDATION = new TextEncoder().encode(":content-validation-name=")
+const REPEATED = new TextEncoder().encode("table:number-columns-repeated")
+const FORMULA = new TextEncoder().encode(":formula")
+const SPANNED = new TextEncoder().encode("-spanned")
+const VALIDATION = new TextEncoder().encode(":content-validation-name")
+
+// Past the "=" after `name` (an attribute name, or its end) where it stands at `at`, white space allowed before the
+// sign; -1 where it does not.
+function assigned(tag: Uint8Array, at: number, name: Uint8Array): number {
+	if (!startsAt(tag, at, name)) return -1
+
+	let k = at + name.length
+
+	while (isSpace(tag[k])) k++
+
+	return tag[k] === 61 ? k + 1 : -1
+}
 
 // A cell's start tag: its number-columns-repeated (1 without one), and whether it names a formula, a span or a
 // validation. Read from its bytes alone.
@@ -256,17 +259,30 @@ function cellTag(tag: Uint8Array): { repeat: number; bound: boolean } {
 	for (let at = 0; at < tag.length; at++) {
 		const byte = tag[at]
 
-		if ((byte === 32 || byte === 9 || byte === 10 || byte === 13) && startsAt(tag, at + 1, REPEATED)) {
+		if (byte === 34 || byte === 39) {
+			// Past an attribute's value.
+			const close = tag.indexOf(byte, at + 1)
+
+			if (close < 0) break
+
+			at = close
+		} else if (isSpace(byte)) {
+			let k = assigned(tag, at + 1, REPEATED)
+
+			if (k < 0) continue
+
+			while (isSpace(tag[k])) k++
+
 			let value = 0
-			let k = at + 1 + REPEATED.length + 1
 
 			// Clamped at the grid's width: a repeat past it reaches no column more.
-			for (; tag[k] !== undefined && (tag[k] ?? 0) >= 48 && (tag[k] ?? 0) <= 57; k++)
+			for (k++; tag[k] !== undefined && (tag[k] ?? 0) >= 48 && (tag[k] ?? 0) <= 57; k++)
 				value = Math.min(value * 10 + (tag[k] ?? 0) - 48, SHEET_MAX_COLS)
 
 			repeat = Math.max(1, value)
-		} else if (byte === 58 && (startsAt(tag, at, FORMULA) || startsAt(tag, at, VALIDATION))) bound = true
-		else if (byte === 45 && startsAt(tag, at, SPANNED)) bound = true
+		} else if (byte === 58) {
+			if (assigned(tag, at, FORMULA) >= 0 || assigned(tag, at, VALIDATION) >= 0) bound = true
+		} else if (byte === 45 && assigned(tag, at, SPANNED) >= 0) bound = true
 	}
 
 	return { repeat, bound }
@@ -349,25 +365,36 @@ const ROWS_PER_PIECE = 512
 
 const ROW_GROUP_END = "</table:table-row-group>"
 
+interface CollapsedRowGroups {
+	// Each group's start * 16 + level.
+	readonly collapsed: ReadonlySet<number>
+	// Rows no group of the level given, or a deeper one, goes on into from the row before: where a collapsed group touches
+	// another of its level, which the rows' levels alone do not tell apart.
+	readonly bounds: ReadonlyMap<number, number>
+}
+
 // Row groups opened and closed as rows go out, from each row's outline level (table:table-row-group, ODF 1.3 Part 3
-// §9.1.9); a group collapsed in the model written table:display="false" (§19.614). `collapsed` as collapsedRowGroups.
+// §9.1.9); a group collapsed in the model written table:display="false" (§19.614). `collapsed` and `bounds` as collapsedRowGroups.
 class RowGroups {
 	private readonly collapsed: ReadonlySet<number>
+	private readonly bounds: ReadonlyMap<number, number>
 	// Per level, the row its group started at; `open` of them are open now.
 	private readonly starts: number[] = []
 	private open = 0
 
-	constructor(collapsed: ReadonlySet<number>) {
+	constructor({ collapsed, bounds }: CollapsedRowGroups) {
 		this.collapsed = collapsed
+		this.bounds = bounds
 	}
 
 	// Markup taking the groups to `level` before row `row`.
 	to(level: number, row: number): string {
+		const kept = Math.min(level, (this.bounds.get(row) ?? level + 1) - 1)
 		let out = ""
 
-		for (; this.open > level; this.open--) out += ROW_GROUP_END
+		for (; this.open > kept; this.open--) out += ROW_GROUP_END
 
-		if (this.starts.length > level) this.starts.length = level
+		if (this.starts.length > kept) this.starts.length = kept
 
 		while (this.starts.length < level) this.starts.push(row)
 
@@ -436,7 +463,8 @@ export class TableWriter {
 	// Its output is under way (rowEnd), and shapes placed anew in it are held out of it (shapesOf), by cell.
 	private holding = false
 	private readonly held = new Map<string, string>()
-	// The source's row groups left out and written from the rows' outline levels: an outline edit regrouped rows.
+	// The source's row groups left out and written from the rows' outline levels: an outline edit regrouped rows, or
+	// rows were inserted whose level is not that of their place among them (insertedOffLevel).
 	readonly regroup: boolean
 	private groups: RowGroups | null = null
 	// The row groups to write before the row element just started, when it is copied whole.
@@ -466,10 +494,34 @@ export class TableWriter {
 		this.colAxis = sheet === null ? SourceAxis.identity(0) : sheet.colAxis
 		this.columnsMoved = !this.colAxis.identity
 		this.movedFrom = model instanceof OdsSheet ? model.movedFrom : SHEET_MAX_ROWS
-		this.regroup = source !== null && model.rowGroupsEdited === true
+		this.regroup = source !== null && (model.rowGroupsEdited === true || this.insertedOffLevel(source))
 
 		// Rows read back alone carry no group: the whole file's proof compares their levels.
 		if (this.regroup) this.spanRows = null
+
+		// The styles its columns written again start pages with, while styles may still be added.
+		if (source !== null && source.colBreaks.length > 0 && this.columnsChanged)
+			for (const col of this.colBreaks)
+				context.styles.column(view.columnPx(model.cols.find(range => col >= range.first && col <= range.last)), true)
+	}
+
+	// Whether a row was inserted of another level than the next source row, before whose element (after the last one, in no
+	// group) it is written. Only one among a run of rows without cells takes a level, theirs.
+	private insertedOffLevel(source: OdsTableSource): boolean {
+		let next = 0
+		let found = false
+
+		this.rowAxis.forEach((target, first, length) => {
+			if (!found && target > next) {
+				const level = first < source.rows ? (source.rowProps.at(first)?.outline ?? 0) : 0
+
+				found = this.levelPoints(next, target).some(row => this.levelOf(row) !== level)
+			}
+
+			next = target + length
+		})
+
+		return found
 	}
 
 	// --- Columns ---
@@ -479,6 +531,24 @@ export class TableWriter {
 		if (this.source === null || this.columnsMoved) return true
 
 		return !sameCols(this.model.cols, this.source.cols)
+	}
+
+	// The columns starting a printed page, ascending: a new table's, else the source's, moved as the columns were.
+	get colBreaks(): readonly number[] {
+		if (this.source === null) return [...(this.fresh.colBreaks ?? [])].sort((a, b) => a - b)
+
+		return this.source.colBreaks.map(col => this.colAxis.target(col)).filter(col => col > 0)
+	}
+
+	// The columns repeated on every printed page: a new table's, else those the sheet's _xlnm.Print_Titles names.
+	get titleCols(): TitleSpan | null {
+		if (this.source === null) return this.fresh.titleCols ?? null
+
+		const titles = this.view.document.workbook.definedNames.find(
+			name => name.sheet === this.entry.id && name.name.toUpperCase() === "_XLNM.PRINT_TITLES"
+		)
+
+		return titles === undefined ? null : readTitles(titles.formula).cols
 	}
 
 	// The table's columns from the model, wide enough for every column the source declared and every cell, and at
@@ -495,7 +565,18 @@ export class TableWriter {
 		// Columns in groups as deep as their outline levels (table:table-column-group, ODF 1.3 Part 3 §9.1.10).
 		let level = 0
 		const collapsed = collapsedColumnGroups(ranges)
+		// The print titles' wrapper (table:table-header-columns holds columns alone, ODF 1.3 schema): closed before a
+		// group starts or ends inside them, and opened again after.
+		const titles = this.titleCols
+		let titled = false
+		const title = (on: boolean): void => {
+			if (on !== titled) parts.push(on ? "<table:table-header-columns>" : "</table:table-header-columns>")
+
+			titled = on
+		}
 		const nest = (to: number, from: number): void => {
+			if (level !== to) title(false)
+
 			for (; level < to; level++)
 				parts.push(
 					collapsed.has(from * 16 + level + 1) ? '<table:table-column-group table:display="false">' : "<table:table-column-group>"
@@ -503,13 +584,12 @@ export class TableWriter {
 			for (; level > to; level--) parts.push("</table:table-column-group>")
 		}
 
-		// A new table's page breaks start a run of their own, its print titles are a run of their own.
-		const breaks = [...(this.fresh.colBreaks ?? [])].sort((a, b) => a - b)
-		const titles = this.fresh.titleCols ?? null
+		// Columns starting a page are runs of their own, and so are the print titles.
+		const breaks = this.colBreaks
 		let nextBreak = 0
-		const write = (from: number, count: number, range: XlsxColRange | undefined): void => {
+		const write = (count: number, range: XlsxColRange | undefined, paged: boolean): void => {
 			const px = this.view.columnPx(range)
-			const style = this.context.styles.column(px, breaks[nextBreak] === from)
+			const style = this.context.styles.column(px, paged)
 			const hidden = range !== undefined && (range.flags & ColFlag.HIDDEN) !== 0
 			const cellStyle = range === undefined || range.style <= 0 ? this.context.styles.cell(0) : this.context.styles.cell(range.style)
 			let tag = `<table:table-column table:style-name="${escapeAttribute(style)}"`
@@ -530,16 +610,17 @@ export class TableWriter {
 			for (let at = from; at < end;) {
 				let stop = end
 
-				// A column starting a page alone: every column of a repeated one would.
 				while (nextBreak < breaks.length && (breaks[nextBreak] ?? 0) < at) nextBreak++
-				if (breaks[nextBreak] === at) stop = at + 1
-				else if (nextBreak < breaks.length) stop = Math.min(stop, breaks[nextBreak] ?? stop)
+
+				const paged = breaks[nextBreak] === at
+
+				// Every column of a repeated one starts a page: it holds only those that do, as many as follow each other.
+				if (paged) for (stop = at + 1; stop < end && breaks[nextBreak + stop - at] === stop;) stop++
+				else stop = Math.min(stop, breaks[nextBreak] ?? stop)
 				if (titles !== null) stop = Math.min(stop, at < titles.first ? titles.first : at <= titles.last ? titles.last + 1 : stop)
-				if (titles !== null && at === titles.first) parts.push("<table:table-header-columns>")
 
-				write(at, stop - at, range)
-
-				if (titles !== null && stop === titles.last + 1) parts.push("</table:table-header-columns>")
+				title(titles !== null && at >= titles.first && at <= titles.last)
+				write(stop - at, range, paged)
 
 				at = stop
 			}
@@ -554,6 +635,7 @@ export class TableWriter {
 		}
 
 		emit(col, total - col, undefined)
+		title(false)
 		nest(0, total)
 
 		return parts.join("")
@@ -913,6 +995,23 @@ export class TableWriter {
 		return rowOutline(this.view.rowProps(row).flags)
 	}
 
+	// The rows in [from, to) from which on the level may be another, ascending, `from` first.
+	private levelPoints(from: number, to: number): number[] {
+		const points = new Set<number>([from])
+
+		for (const stored of this.view.storeRowsIn(from, to)) {
+			points.add(stored)
+			if (stored + 1 < to) points.add(stored + 1)
+		}
+
+		for (const run of this.view.runsIn(from, to)) {
+			points.add(Math.max(from, run.first))
+			if (run.last + 1 < to) points.add(run.last + 1)
+		}
+
+		return [...points].sort((a, b) => a - b)
+	}
+
 	// `decisions`, the first going to target row `from`, each with the row groups to write before it; fresh rows split
 	// where their level changes (the others are alike throughout, levels changing only where a row's properties do).
 	private nested(decisions: readonly Decision[], from: number): Decision[] {
@@ -923,23 +1022,10 @@ export class TableWriter {
 		for (const decision of decisions) {
 			switch (decision.kind) {
 				case "fresh": {
-					const points = new Set<number>([decision.from])
-
-					for (const stored of this.view.storeRowsIn(decision.from, decision.to)) {
-						points.add(stored)
-						if (stored + 1 < decision.to) points.add(stored + 1)
-					}
-
-					for (const run of this.view.runsIn(decision.from, decision.to)) {
-						points.add(Math.max(decision.from, run.first))
-						if (run.last + 1 < decision.to) points.add(run.last + 1)
-					}
-
-					const starts = [...points].sort((a, b) => a - b)
 					let start = decision.from
 					let level = this.levelOf(start)
 
-					for (const point of starts) {
+					for (const point of this.levelPoints(decision.from, decision.to)) {
 						const next = this.levelOf(point)
 
 						if (point === start || next === level) continue
@@ -1020,7 +1106,7 @@ export class TableWriter {
 		const element = captured.slice()
 		const { tag, end } = startTag(element)
 		const selfClosing = tag.endsWith("/>")
-		const open = encoder.encode(setAttribute(tag, "table:number-rows-repeated", undefined))
+		const open = encoder.encode(replaceAttribute(tag, "table:number-rows-repeated", undefined))
 		const closeAt = selfClosing ? element.length : element.length - closeLength(element)
 		const close = element.subarray(closeAt)
 		const body = element.subarray(selfClosing ? element.length : end, closeAt)
@@ -1117,14 +1203,14 @@ export class TableWriter {
 		const close = selfClosing ? "" : closeOf(tag)
 		const out: string[] = []
 		const open = (count: number, patch?: { heightPt: number; flags: number }, first = 0): string => {
-			let next = setAttribute(tag, "table:number-rows-repeated", count > 1 ? String(count) : undefined)
+			let next = replaceAttribute(tag, "table:number-rows-repeated", count > 1 ? String(count) : undefined)
 
 			if (patch !== undefined) {
 				const custom = (patch.flags & RowFlag.CUSTOM_HEIGHT) !== 0
 				const style = this.context.styles.row(this.view.height(patch), custom, props?.pageBreak === true)
 
-				next = setAttribute(next, "table:style-name", style)
-				next = setAttribute(next, "table:visibility", this.view.visibility(first, patch.flags))
+				next = replaceAttribute(next, "table:style-name", style)
+				next = replaceAttribute(next, "table:visibility", this.view.visibility(first, patch.flags))
 			}
 
 			return next
@@ -1176,10 +1262,32 @@ export class TableWriter {
 		else this.spanRows.push({ target, count, markup })
 	}
 
-	// Row groups shown collapsed, as start * 16 + level: Excel marks the summary row after a collapsed group
+	// Row groups shown collapsed: Excel marks the summary row after a collapsed group
 	// (row@collapsed, ECMA-376 Part 1 §18.3.1.73), ODF the group itself (table:display, ODF 1.3 Part 3 §19.614).
-	private collapsedRowGroups(): Set<number> {
+	private collapsedRowGroups(): CollapsedRowGroups {
 		const groups = new Set<number>()
+		const bounds = new Map<number, number>()
+
+		// No outline edited: the source's own, each part rows inserted into it left.
+		if (this.source !== null && this.model.rowGroupsEdited !== true) {
+			for (const { first, end, level } of this.source.rowProps.collapsedGroups) {
+				const start = this.rowAxis.nextKept(first)
+
+				if (start < 0 || start >= end) continue
+
+				for (let at = start; at >= 0 && at < end; at = this.rowAxis.nextKept(at + this.rowAxis.runFrom(at)))
+					groups.add(this.rowAxis.target(at) * 16 + level)
+
+				for (const at of [start, this.rowAxis.nextKept(end)]) {
+					const row = at < 0 ? -1 : this.rowAxis.target(at)
+
+					if (row >= 0) bounds.set(row, Math.min(level, bounds.get(row) ?? level))
+				}
+			}
+
+			return { collapsed: groups, bounds }
+		}
+
 		const runs = this.model.rowRuns
 		const summaries: number[] = []
 
@@ -1212,7 +1320,7 @@ export class TableWriter {
 			if (start < row) groups.add(start * 16 + level)
 		}
 
-		return groups
+		return { collapsed: groups, bounds }
 	}
 
 	private spanFresh(from: number, to: number, out: string[]): number {
@@ -1289,6 +1397,8 @@ export class TableWriter {
 				)
 			else if (this.model.format.defaultRowHeight === DEFAULT_ROW_PT)
 				out.push(`<table:table-row table:number-rows-repeated="${count}">${cells}`)
+			// Rows deleted, moved or inserted: the head holds a style of that height (plainFresh in content.ts).
+			else if (!this.rowAxis.identity) out.push(`${this.rowOpen({ heightPt: Number.NaN, flags: 0 }, count, this.nextTarget)}${cells}`)
 			else this.spanRows = null
 
 			if (out.length > 0) this.span(this.nextTarget, count, out[out.length - 1] ?? "")
@@ -1352,9 +1462,9 @@ export class TableWriter {
 		if (cells.length === 0 && !styled && inside && !featured(from) && this.view.rowStyle(from) < 0 && breaks?.has(from) !== true) {
 			// Empty rows alike: up to the next row with anything of its own.
 			let next = from + 1
-			const store = this.view.storeRowsIn(from + 1, to)[0] ?? to
+			const store = this.view.nextStoreRow(from + 1, to)
 
-			while (next < Math.min(to, store)) {
+			while (next < store) {
 				const other = this.view.rowProps(next)
 				let otherStyled = false
 
@@ -1758,7 +1868,7 @@ export class TableWriter {
 		)
 			return { open: tag, rowXf: -1 }
 
-		let open = setAttribute(tag, "table:number-rows-repeated", undefined)
+		let open = replaceAttribute(tag, "table:number-rows-repeated", undefined)
 
 		if (!this.sameProps(pendingProps ?? { heightPt: Number.NaN, custom: false, pageBreak: false, hidden: false, outline: 0 }, target)) {
 			const style = this.context.styles.row(
@@ -1767,8 +1877,8 @@ export class TableWriter {
 				pendingProps?.pageBreak === true
 			)
 
-			open = setAttribute(open, "table:style-name", style)
-			open = setAttribute(open, "table:visibility", this.view.visibility(target, props.flags))
+			open = replaceAttribute(open, "table:style-name", style)
+			open = replaceAttribute(open, "table:visibility", this.view.visibility(target, props.flags))
 		}
 
 		const rowDefault = tagAttribute(encoder.encode(open), "table:default-cell-style-name")
@@ -1779,7 +1889,7 @@ export class TableWriter {
 
 			// Named on the row too (§19.616), but LibreOffice 7.5 reads no row's default cell style: each cell names
 			// the style itself, as LibreOffice writes a formatted row.
-			open = setAttribute(open, "table:default-cell-style-name", name)
+			open = replaceAttribute(open, "table:default-cell-style-name", name)
 			rowXf = -1
 		}
 
@@ -1928,7 +2038,7 @@ export class TableWriter {
 		if (repeat === cell.repeat) return bytes
 
 		const open = decoder.decode(row.subarray(cell.start, cell.openEnd))
-		const patched = setAttribute(open, "table:number-columns-repeated", repeat > 1 ? String(repeat) : undefined)
+		const patched = replaceAttribute(open, "table:number-columns-repeated", repeat > 1 ? String(repeat) : undefined)
 
 		return patched + bytes.slice(open.length)
 	}
@@ -1945,7 +2055,7 @@ function startsAt(bytes: Uint8Array, at: number, text: Uint8Array): boolean {
 // A source cell's bytes with `repeat` as its number-columns-repeated.
 function repeated(row: Uint8Array, cell: SourceCell, repeat: number): Uint8Array {
 	const open = encoder.encode(
-		setAttribute(
+		replaceAttribute(
 			decoder.decode(row.subarray(cell.start, cell.openEnd)),
 			"table:number-columns-repeated",
 			repeat > 1 ? String(repeat) : undefined
@@ -1985,13 +2095,16 @@ function joined(parts: readonly Uint8Array[]): Uint8Array {
 function rowsIn(markup: string): number {
 	let rows = 0
 
-	for (const match of markup.matchAll(/<table:table-row\b([^>]*)>/gu)) {
-		const repeat = /table:number-rows-repeated="(\d+)"/u.exec(match[1] ?? "")?.[1]
-
-		rows += repeat === undefined ? 1 : Number(repeat)
-	}
+	for (const [tag] of markup.matchAll(/<table:table-row\b[^>]*>/gu)) rows += rowsOf(tag)
 
 	return rows
+}
+
+// The rows a row element stands for: its number-rows-repeated (either quote, space around "="), 1 without one.
+export function rowsOf(markup: string): number {
+	const repeat = /^<table:table-row\b[^>]*?\stable:number-rows-repeated\s*=\s*["'](\d+)["']/u.exec(markup)?.[1]
+
+	return repeat === undefined ? 1 : Number(repeat)
 }
 
 // Past this many row elements written, the save is proved by reading it all back.

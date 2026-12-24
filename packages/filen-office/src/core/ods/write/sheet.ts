@@ -1,7 +1,7 @@
 import { SHEET_MAX_COLS, type SheetId } from "../../sheet/protocol"
 import type { XlsxDocument } from "../../xlsx/edit/document"
 import { cellKeyOf } from "../../xlsx/edit/history"
-import type { SheetStore } from "../../xlsx/model/store"
+import type { RowBlock, SheetStore } from "../../xlsx/model/store"
 import { RowFlag, rowRunAt, type XlsxColRange, type XlsxRowRun, type XlsxSheetModel } from "../../xlsx/model/types"
 import { colWidthToPx, defaultColPx } from "../../sheet/sizes/sizes"
 import { numFmt } from "../../sheet/numfmt/format"
@@ -39,6 +39,21 @@ export function hasMarkedRows(model: XlsxSheetModel): boolean {
 		for (let i = 0; i < block.rowCount; i++) if (edited(block.rowFlags[i] ?? 0)) return true
 
 	return false
+}
+
+// The index of a block's first row at `from` or after (its row count for none): rows ascend within a block.
+function rowIndexFrom(block: RowBlock, from: number): number {
+	let low = 0
+	let high = block.rowCount
+
+	while (low < high) {
+		const mid = (low + high) >>> 1
+
+		if (block.firstRow + (block.rows[mid] ?? 0) < from) low = mid + 1
+		else high = mid
+	}
+
+	return low
 }
 
 export class SheetView {
@@ -155,18 +170,7 @@ export class SheetView {
 
 			if (block === undefined || block.firstRow >= to) break
 
-			// Rows ascend within a block: from the first at `from` or after.
-			let low = 0
-			let high = block.rowCount
-
-			while (low < high) {
-				const mid = (low + high) >>> 1
-
-				if (block.firstRow + (block.rows[mid] ?? 0) < from) low = mid + 1
-				else high = mid
-			}
-
-			for (let i = low; i < block.rowCount; i++) {
+			for (let i = rowIndexFrom(block, from); i < block.rowCount; i++) {
 				const row = block.firstRow + (block.rows[i] ?? 0)
 
 				if (row >= to) break
@@ -176,6 +180,23 @@ export class SheetView {
 		}
 
 		return out
+	}
+
+	// The first store row in [from, to), `to` for none.
+	nextStoreRow(from: number, to: number): number {
+		const blocks = this.store.blocks
+
+		for (let b = Math.max(0, this.store.blockOf(from)); b < blocks.length; b++) {
+			const block = blocks[b]
+
+			if (block === undefined || block.firstRow >= to) break
+
+			const index = rowIndexFrom(block, from)
+
+			if (index < block.rowCount) return Math.min(to, block.firstRow + (block.rows[index] ?? 0))
+		}
+
+		return to
 	}
 
 	// The properties a row has: its store row's, else its run's, else none.
@@ -202,9 +223,24 @@ export class SheetView {
 		return block.rowStyles[index] ?? -1
 	}
 
-	// Runs of rows the model holds without the store, overlapping [from, to).
+	// Runs of rows the model holds without the store, overlapping [from, to): they ascend, none over another.
 	runsIn(from: number, to: number): XlsxRowRun[] {
-		return (this.model.rowRuns ?? []).filter(run => run.last >= from && run.first < to)
+		const runs = this.model.rowRuns ?? []
+		let low = 0
+		let high = runs.length
+
+		while (low < high) {
+			const mid = (low + high) >>> 1
+
+			if ((runs[mid]?.last ?? 0) < from) low = mid + 1
+			else high = mid
+		}
+
+		let end = low
+
+		while (end < runs.length && (runs[end]?.first ?? to) < to) end++
+
+		return runs.slice(low, end)
 	}
 
 	cell(row: number, col: number): CellValue {

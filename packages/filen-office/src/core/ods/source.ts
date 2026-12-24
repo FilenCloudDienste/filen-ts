@@ -30,12 +30,22 @@ export interface OdsSourceRowProps {
 	readonly defaultCellStyle: string | undefined
 }
 
+// Rows [first, end) of the source in a group of outline level `level` shown collapsed (table:display="false", ODF 1.3
+// Part 3 §19.614).
+export interface OdsCollapsedGroup {
+	readonly first: number
+	readonly end: number
+	readonly level: number
+}
+
 // The source rows' properties as runs of alike rows: what lets a save tell, before it writes, which rows keep their
 // tag and so which row styles it needs.
 export class OdsSourceRows {
 	private readonly firsts: number[] = []
 	private readonly props: OdsSourceRowProps[] = []
 	private readonly interned = new Map<string, OdsSourceRowProps>()
+	// In the order they end.
+	readonly collapsedGroups: OdsCollapsedGroup[] = []
 
 	add(first: number, props: OdsSourceRowProps): void {
 		const key = `${String(props.heightPt)}|${String(props.custom)}|${String(props.pageBreak)}|${String(props.hidden)}|${String(props.outline)}|${props.defaultCellStyle === undefined ? "" : `=${props.defaultCellStyle}`}`
@@ -105,6 +115,8 @@ export interface OdsTableSource {
 	readonly rows: number
 	readonly columns: number
 	readonly rowProps: OdsSourceRows
+	// The columns starting a printed page (fo:break-before of their style), ascending.
+	readonly colBreaks: readonly number[]
 	// Its validations' rules (dataValidation without sqref) to the table:content-validation names they came from.
 	readonly validationNames: ReadonlyMap<string, string>
 	// Its calcext:conditional-formats as read (moved with the cells and written back as they were otherwise).

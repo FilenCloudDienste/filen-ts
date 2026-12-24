@@ -17,7 +17,8 @@ import { sameContent } from "./cells"
 import { decodeRows, type DecodedRows } from "./decode"
 import { currentLinks, currentNotes } from "./features"
 import { SheetView } from "./sheet"
-import type { SpanRow, TableWriter } from "./table"
+import { replaceAttribute } from "./stream"
+import { rowsOf, type SpanRow, type TableWriter } from "./table"
 import { column, Styles } from "../verify"
 import { colWidthToPx } from "../../sheet/sizes/sizes"
 
@@ -60,7 +61,7 @@ export async function proveSpan(
 	const styles = new OdsCellStyles(sheet, new OdfStyleResolver(sheet), new OdsIssues())
 	const reads: { view: SheetView; rows: readonly SpanRow[]; decoded: DecodedRows[]; model: XlsxSheetModel }[] = []
 
-	const columnReads: { view: SheetView; read: DecodedRows }[] = []
+	const columnReads: { writer: TableWriter; view: SheetView; read: DecodedRows }[] = []
 
 	for (const [id, writer] of writers) {
 		const rows = writer.spanRows
@@ -71,6 +72,7 @@ export async function proveSpan(
 		// Columns written anew: read back on their own, compared with the model's below.
 		if (writer.writtenColumns !== null)
 			columnReads.push({
+				writer,
 				view: new SheetView(document, model),
 				read: decodeRows(styles, prefixes, encodeUtf8(writer.writtenColumns), [])
 			})
@@ -98,7 +100,8 @@ export async function proveSpan(
 	// Read back first: their styles are in the table once every row is.
 	const compare = new Styles(document.styles, new SheetStyles(styles.table, null))
 
-	for (const { view, read } of columnReads) if (!sameColumns(view, read, compare, document.digitPx)) return false
+	for (const { writer, view, read } of columnReads)
+		if (!samePages(writer, read) || !sameColumns(view, read, compare, document.digitPx)) return false
 
 	for (const { view, rows, decoded, model } of reads) {
 		const notes = await currentNotes(document.workbook, source, model)
@@ -154,14 +157,24 @@ function sameColumns(view: SheetView, read: DecodedRows, styles: Styles, digitPx
 	return true
 }
 
-function withoutRepeat(markup: string): string {
-	return markup.replace(/^(<table:table-row\b[^>]*?)\s+table:number-rows-repeated="\d+"/u, "$1")
+// Whether the columns repeated on every printed page and those starting one read back as they are.
+function samePages(writer: TableWriter, read: DecodedRows): boolean {
+	const titles = writer.titleCols
+	const [first, last] = read.built.headerCols ?? []
+	const breaks = writer.colBreaks
+
+	return (
+		titles?.first === first &&
+		titles?.last === last &&
+		breaks.length === read.built.colBreaks.length &&
+		breaks.every((col, k) => col === read.built.colBreaks[k])
+	)
 }
 
-function rowsOf(markup: string): number {
-	const repeat = /^<table:table-row\b[^>]*?\stable:number-rows-repeated="(\d+)"/u.exec(markup)?.[1]
+function withoutRepeat(markup: string): string {
+	const end = markup.indexOf(">") + 1
 
-	return repeat === undefined ? 1 : Number(repeat)
+	return replaceAttribute(markup.slice(0, end), "table:number-rows-repeated", undefined) + markup.slice(end)
 }
 
 // The model rows an element stands for that can differ: each one of a short run, else the first and the rows where

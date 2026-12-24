@@ -1,5 +1,5 @@
 import { fromCharCodes } from "../../arrays"
-import { decodeCharacterData } from "../../xml/entities"
+import { decodeCharacterData, escapeAttribute } from "../../xml/entities"
 
 // A one-pass tag scanner over content.xml as it inflates, for the writer: start, end and empty tags come out with
 // their absolute offsets in the stream and the id of their name among the ones asked for (0 for any other). Text,
@@ -34,7 +34,7 @@ export interface StreamHandler {
 
 export class StreamError extends Error {}
 
-function isSpace(b: number | undefined): boolean {
+export function isSpace(b: number | undefined): boolean {
 	return b === SPACE || b === TAB || b === LF || b === CR
 }
 
@@ -362,4 +362,46 @@ export function tagAttributes(tag: Uint8Array): Map<string, string> {
 	}
 
 	return out
+}
+
+// A start tag with attribute `name` set to `value` (undefined: removed), every other byte as it was. The tag's
+// attributes are scanned (either quote, space around "=") so a value holding the name or a ">" is never taken for it.
+export function replaceAttribute(tag: string, name: string, value: string | undefined): string {
+	const close = tag.endsWith("/>") ? "/>" : ">"
+	let without = tag
+	let i = 1
+
+	while (i < tag.length && !isSpace(tag.charCodeAt(i)) && tag[i] !== "/" && tag[i] !== ">") i++
+
+	while (i < tag.length) {
+		const spaceStart = i
+
+		while (i < tag.length && isSpace(tag.charCodeAt(i))) i++
+
+		if (i >= tag.length || tag[i] === "/" || tag[i] === ">") break
+
+		const nameStart = i
+
+		while (i < tag.length && tag[i] !== "=" && !isSpace(tag.charCodeAt(i))) i++
+
+		const same = i - nameStart === name.length && tag.startsWith(name, nameStart)
+
+		while (i < tag.length && tag[i] !== '"' && tag[i] !== "'") i++
+
+		const valueEnd = i < tag.length ? tag.indexOf(tag.charAt(i), i + 1) : -1
+
+		if (valueEnd < 0) break
+
+		i = valueEnd + 1
+
+		if (same) {
+			without = `${tag.slice(0, spaceStart)}${tag.slice(i)}`
+
+			break
+		}
+	}
+
+	if (value === undefined) return without
+
+	return `${without.slice(0, without.length - close.length)} ${name}="${escapeAttribute(value)}"${close}`
 }

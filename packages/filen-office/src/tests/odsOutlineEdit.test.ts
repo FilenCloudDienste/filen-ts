@@ -259,6 +259,223 @@ describe("ODS outline edits", () => {
 		expect(rowLevel(back, 5)).toBe(1)
 	})
 
+	const insertRow = (sheet: number, at: number): SheetCommand => ({ type: "axis.insert", sheet, axis: "rows", at, count: 1 })
+	const levels = (sheet: XlsxSheetModel, count: number): number[] => Array.from({ length: count }, (_, r) => rowLevel(sheet, r))
+	const COLLAPSED_GROUP = '<table:table-row-group table:display="false">'
+
+	it("writes a group rows alone were inserted into, no outline edited", async () => {
+		const group = `<table:table-row-group>${row(2)}${row(3)}${row(4)}</table:table-row-group>`
+		const repeated = `<table:table-row-group>${row(2, ' table:number-rows-repeated="3"')}</table:table-row-group>`
+
+		for (const inner of [group, repeated])
+			for (const [at, expected] of [
+				[0, [0, 0, 1, 1, 1, 0]],
+				[1, [0, 0, 1, 1, 1, 0]],
+				[2, [0, 1, 0, 1, 1, 0]],
+				[3, [0, 1, 1, 0, 1, 0]],
+				[4, [0, 1, 1, 1, 0, 0]],
+				[5, [0, 1, 1, 1, 0, 0]]
+			] as const) {
+				const { session, sheet } = await open({ body: table("S", row(1) + inner + row(5), COLUMNS) })
+
+				await run(session, insertRow(sheet, at))
+
+				const bytes = await saved(session)
+				const content = odsContent(bytes)
+
+				expect(levels(await model(bytes), 6), `at ${String(at)}`).toEqual(expected)
+				expect(groupOpens(content)).toBe(groupCloses(content))
+				session.close()
+			}
+	})
+
+	it("keeps rows inserted between a group's blank rows in it once the rows below them are deleted", async () => {
+		const blank = (attributes = ""): string =>
+			`<table:table-row${attributes}><table:table-cell table:number-columns-repeated="4"/></table:table-row>`
+		const single = blank() + blank()
+		const repeated = blank(' table:number-rows-repeated="2"')
+
+		for (const [inner, tail, start] of [
+			[single, row(99), "<table:table-row-group>"],
+			[repeated, row(99), "<table:table-row-group>"],
+			[single, "", "<table:table-row-group>"],
+			[single.replaceAll("<table:table-row", '<table:table-row table:visibility="collapse"'), row(99), COLLAPSED_GROUP]
+		] as const) {
+			const { session, sheet } = await open({ body: table("S", `${row(2)}${start}${inner}</table:table-row-group>${tail}`, COLUMNS) })
+
+			await run(session, insertRow(sheet, 2))
+			await run(session, { type: "axis.delete", sheet, axis: "rows", at: 3, count: 1 })
+
+			const bytes = await saved(session)
+			const content = odsContent(bytes)
+
+			expect(levels(await model(bytes), 4)).toEqual([0, 1, 1, 0])
+			expect(content.split(start)).toHaveLength(2)
+			expect(groupCloses(content)).toBe(1)
+			session.close()
+		}
+	})
+
+	it("leaves the source's groups as written where rows inserted have their level", async () => {
+		const blank =
+			'<table:table-row table:number-rows-repeated="3"><table:table-cell table:number-columns-repeated="4"/></table:table-row>'
+		const group = (inner: string): string => `<table:table-row-group>${inner}</table:table-row-group>`
+		const { session, sheet } = await open({ body: table("S", group(blank) + group(row(4)) + row(5), COLUMNS) })
+
+		await run(session, insertRow(sheet, 1))
+
+		const bytes = await saved(session)
+
+		expect(levels(await model(bytes), 6)).toEqual([1, 1, 1, 1, 1, 0])
+		expect(groupOpens(odsContent(bytes))).toBe(2)
+		session.close()
+	})
+
+	it("writes nested groups rows alone were inserted into", async () => {
+		const rows =
+			row(1) +
+			`<table:table-row-group>${row(2)}<table:table-row-group>${row(3)}${row(4)}</table:table-row-group>${row(5)}</table:table-row-group>` +
+			row(6)
+
+		for (const [at, expected] of [
+			[1, [0, 0, 1, 2, 2, 1, 0]],
+			[2, [0, 1, 0, 2, 2, 1, 0]],
+			[3, [0, 1, 2, 0, 2, 1, 0]],
+			[4, [0, 1, 2, 2, 0, 1, 0]],
+			[5, [0, 1, 2, 2, 1, 0, 0]]
+		] as const) {
+			const { session, sheet } = await open({ body: table("S", rows, COLUMNS) })
+
+			await run(session, insertRow(sheet, at))
+			expect(levels(await model(await saved(session)), 7), `at ${String(at)}`).toEqual(expected)
+			session.close()
+		}
+	})
+
+	it("keeps a collapsed group collapsed on both sides of rows inserted into it", async () => {
+		const collapsed = `${COLLAPSED_GROUP}${hiddenRow(2)}${hiddenRow(3)}${hiddenRow(4)}</table:table-row-group>`
+		const displays = (content: string): number => content.split(COLLAPSED_GROUP).length - 1
+
+		for (const [tail, at, groups] of [
+			[row(5), 1, 1],
+			[row(5), 2, 2],
+			[row(5), 3, 2],
+			// The group ends the table: no row of it is its summary.
+			["", 2, 2]
+		] as const) {
+			const { session, sheet } = await open({ body: table("S", row(1) + collapsed + tail, COLUMNS) })
+
+			await run(session, insertRow(sheet, at))
+
+			const bytes = await saved(session)
+			const back = await model(bytes)
+
+			expect(displays(odsContent(bytes)), `at ${String(at)}`).toBe(groups)
+			expect(groupOpens(odsContent(bytes))).toBe(groups)
+			expect([0, 1, 2, 3, 4].map(r => rowHidden(back, r))).toEqual([0, 1, 2, 3, 4].map(r => r !== 0 && r !== at))
+			session.close()
+		}
+	})
+
+	it("keeps the inner of two groups ending together the collapsed one", async () => {
+		const rows = `${row(1)}<table:table-row-group>${row(2)}${COLLAPSED_GROUP}${hiddenRow(3)}${hiddenRow(4)}</table:table-row-group></table:table-row-group>${row(5)}`
+		const { session, sheet } = await open({ body: table("S", rows, COLUMNS) })
+
+		await run(session, insertRow(sheet, 2))
+
+		const bytes = await saved(session)
+
+		expect(levels(await model(bytes), 6)).toEqual([0, 1, 0, 2, 2, 0])
+		expect(odsContent(bytes)).toContain(`<table:table-row-group>${COLLAPSED_GROUP}${hiddenRow(3)}`)
+		expect(odsContent(bytes).split(COLLAPSED_GROUP)).toHaveLength(2)
+	})
+
+	it("keeps nested and touching groups' display when rows go into another group", async () => {
+		const open1 = `<table:table-row-group>${row(1)}${row(2)}</table:table-row-group>`
+		const end = "</table:table-row-group>"
+		const shown = "<table:table-row-group>"
+
+		for (const [groups, expected] of [
+			// Two ending on the same row: both collapsed, the outer or the inner alone.
+			[COLLAPSED_GROUP + hiddenRow(4) + COLLAPSED_GROUP + hiddenRow(5) + end + end, [1, 2]],
+			[COLLAPSED_GROUP + hiddenRow(4) + shown + hiddenRow(5) + end + end, [1, 2]],
+			[shown + hiddenRow(4) + COLLAPSED_GROUP + hiddenRow(5) + end + end, [1, 2]],
+			// Two starting on the same row.
+			[COLLAPSED_GROUP + COLLAPSED_GROUP + hiddenRow(4) + end + hiddenRow(5) + end, [2, 1]],
+			// Next to each other with no row between them.
+			[COLLAPSED_GROUP + hiddenRow(4) + end + shown + row(5) + end, [1, 1]],
+			[shown + row(4) + end + COLLAPSED_GROUP + hiddenRow(5) + end, [1, 1]],
+			[COLLAPSED_GROUP + hiddenRow(4) + end + COLLAPSED_GROUP + hiddenRow(5) + end, [1, 1]]
+		] as const) {
+			const { session, sheet } = await open({ body: table("S", open1 + row(3) + groups + row(6), COLUMNS) })
+
+			await run(session, insertRow(sheet, 1))
+
+			const bytes = await saved(session)
+
+			expect(levels(await model(bytes), 7)).toEqual([1, 0, 1, 0, ...expected, 0])
+			expect(odsContent(bytes)).toContain(row(3) + groups + row(6))
+			session.close()
+		}
+	})
+
+	it("keeps a collapsed group apart from the one after it, rows inserted or deleted in them", async () => {
+		const collapsed = `${COLLAPSED_GROUP}${hiddenRow(1)}${hiddenRow(2)}${hiddenRow(3)}</table:table-row-group>`
+		const next = `<table:table-row-group>${row(4)}${row(5)}</table:table-row-group>`
+		const { session, sheet } = await open({ body: table("S", collapsed + next + row(6), COLUMNS) })
+
+		await run(session, { type: "axis.delete", sheet, axis: "rows", at: 1, count: 1 })
+		await run(session, insertRow(sheet, 3))
+
+		const content = odsContent(await saved(session))
+
+		expect(content).toContain(
+			`${COLLAPSED_GROUP}${hiddenRow(1)}${hiddenRow(3)}</table:table-row-group><table:table-row-group>${row(4)}</table:table-row-group>`
+		)
+		expect(groupOpens(content)).toBe(3)
+		expect(content.split(COLLAPSED_GROUP)).toHaveLength(2)
+	})
+
+	it("leaves a collapsed group as written when rows go in or out next to it", async () => {
+		const collapsed = `${COLLAPSED_GROUP}${hiddenRow(2)}${hiddenRow(3)}</table:table-row-group>`
+		const edits: SheetCommand["type"][] = ["axis.insert", "axis.delete"]
+
+		for (const type of edits) {
+			const { session, sheet } = await open({ body: table("S", row(1) + collapsed + row(4) + row(5), COLUMNS) })
+
+			await run(session, { type, sheet, axis: "rows", at: 3, count: 1 } as SheetCommand)
+			expect(odsContent(await saved(session))).toContain(collapsed)
+			session.close()
+		}
+	})
+
+	it("keeps another group collapsed when rows go into one and right after the other", async () => {
+		const rows =
+			`<table:table-row-group>${row(1)}${row(2)}</table:table-row-group>${row(3)}` +
+			`${COLLAPSED_GROUP}${hiddenRow(4)}${hiddenRow(5)}</table:table-row-group>${row(6)}`
+		const { session, sheet } = await open({ body: table("S", rows, COLUMNS) })
+
+		await run(session, insertRow(sheet, 5))
+		await run(session, insertRow(sheet, 1))
+
+		const bytes = await saved(session)
+
+		expect(levels(await model(bytes), 8)).toEqual([1, 0, 1, 0, 1, 1, 0, 0])
+		expect(odsContent(bytes).split(COLLAPSED_GROUP)).toHaveLength(2)
+	})
+
+	it("writes a group rows were inserted into below its header rows", async () => {
+		const rows = `<table:table-row-group><table:table-header-rows>${row(1)}</table:table-header-rows>${row(2)}${row(3)}</table:table-row-group>${row(4)}`
+		const { session, sheet } = await open({ body: table("S", rows, COLUMNS) })
+
+		await run(session, insertRow(sheet, 2))
+
+		const bytes = await saved(session)
+
+		expect(levels(await model(bytes), 5)).toEqual([1, 1, 0, 1, 0])
+		expect(headerRows(odsContent(bytes))).toContain("<text:p>1</text:p>")
+	})
+
 	it("groups and collapses columns, written as a table:table-column-group", async () => {
 		const { session, sheet } = await open({ body: table("S", row(1) + row(2), COLUMNS) })
 

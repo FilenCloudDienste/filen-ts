@@ -248,6 +248,8 @@ export class OdsSheetBuilder {
 	private readonly setHeights = new Map<number, number>()
 	private readonly rowBreaks: number[] = []
 	private readonly rowProps = new OdsSourceRows()
+	// Per open table:table-row-group, its first row, -1 for one not collapsed.
+	private readonly rowGroups: number[] = []
 	private readonly colBreaks: number[] = []
 	headerRows: [number, number] | null = null
 	headerCols: [number, number] | null = null
@@ -279,7 +281,8 @@ export class OdsSheetBuilder {
 	// An edit cell's text as a shared string with runs (each the span's font, none for the cell's).
 	private richString(cell: OdsCellInput): number {
 		const text = xstring(cell.text)
-		const runs: XlsxRichRun[] = []
+		// Neighbours of styles the model holds as one font are one run: they are written with one style.
+		const spans: { readonly start: number; end: number; readonly font: XlsxRichRun["font"] }[] = []
 		const given = cell.runs ?? [{ start: 0, style: undefined }]
 		const first = given[0]
 		// Text before the first mark (empty paragraphs' line ends) is the cell's own: the first run starts at 0.
@@ -297,11 +300,14 @@ export class OdsSheetBuilder {
 
 			if (end <= start) continue
 
-			runs.push({
-				text: xstring(cell.text.slice(start, end)),
-				font: mark?.style === undefined ? null : this.styles.textFont(mark.style)
-			})
+			const font = mark?.style === undefined ? null : this.styles.textFont(mark.style)
+			const last = spans.at(-1)
+
+			if (last !== undefined && (last.font === font || JSON.stringify(last.font) === JSON.stringify(font))) last.end = end
+			else spans.push({ start, end, font })
 		}
+
+		const runs = spans.map(({ start, end, font }): XlsxRichRun => ({ text: xstring(cell.text.slice(start, end)), font }))
 
 		return this.sharedStrings.append(text, runs.length > 0 ? runs : [{ text, font: null }])
 	}
@@ -343,7 +349,8 @@ export class OdsSheetBuilder {
 		this.nextColumn = end
 
 		if (header) this.headerCols = this.headerCols === null ? [first, end - 1] : [this.headerCols[0], end - 1]
-		if (this.styles.column(style).pageBreak && first > 0) this.colBreaks.push(first)
+		// Every column of a repeated one starts a page (the sheet's first one does anyway).
+		if (this.styles.column(style).pageBreak) for (let col = Math.max(1, first); col < end; col++) this.colBreaks.push(col)
 	}
 
 	// The column run holding `col` (its index), -1 past the declared columns.
@@ -565,6 +572,22 @@ export class OdsSheetBuilder {
 
 			this.builder.endRow(row, NO_SPAN, NO_SPAN, r === 0 ? firstFlags : flags, height, -1)
 		}
+	}
+
+	rowGroupStart(collapsed: boolean): void {
+		this.rowGroups.push(collapsed ? this.row : -1)
+	}
+
+	// Whether the group ended was collapsed.
+	rowGroupEnd(): boolean {
+		const level = this.rowGroups.length
+		const first = this.rowGroups.pop() ?? -1
+
+		if (first < 0) return false
+		// Deeper levels than the model's are not written again.
+		if (first < this.row && level <= 7) this.rowProps.collapsedGroups.push({ first, end: this.row, level })
+
+		return true
 	}
 
 	// The summary row of a collapsed group that ends the table's rows: a row of its own past them.
