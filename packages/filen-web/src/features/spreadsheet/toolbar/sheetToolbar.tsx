@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react"
+import { useEffect, useState, useSyncExternalStore, type ReactNode } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
 import {
@@ -214,15 +214,19 @@ interface ActiveCell {
 }
 
 // The active cell's format, asked of the session when the active cell or what it shows changes. The last cell's
-// stays until this one's arrives, so the controls do not flicker while the arrows move on.
+// stays until this one's arrives, so the controls do not flicker while the arrows move on. A cell whose tile is not
+// held is asked for once the tile is: the answer names its style, and the tile brings that style and the text shown.
+// On a sheet that could not be read no tile comes, so the query goes out at once and its refusal ends the wait.
 function useActiveCell(grid: GridFields<"sheet" | "selection" | "state">, wanted: boolean): ActiveCell | undefined {
 	const { model, sheet, selection, state } = grid
 	const { row, col } = selection.active
 	const [cell, setCell] = useState<ActiveCell | undefined>(undefined)
 	const key = `${String(sheet)}:${String(row)}:${String(col)}:${String(state.version)}`
+	const canAsk = (): boolean => model.tileHeld(sheet, row, col) || model.getSnapshot().sheetError?.sheet === sheet
+	const askable = useSyncExternalStore(model.subscribe, canAsk, canAsk)
 
 	useEffect(() => {
-		if (!wanted) {
+		if (!wanted || !askable) {
 			return undefined
 		}
 
@@ -257,7 +261,7 @@ function useActiveCell(grid: GridFields<"sheet" | "selection" | "state">, wanted
 		return () => {
 			live = false
 		}
-	}, [model, sheet, row, col, key, wanted])
+	}, [model, sheet, row, col, key, wanted, askable])
 
 	return wanted ? cell : undefined
 }
@@ -663,10 +667,15 @@ export function SheetToolbar({ model, disabled, formats, onFormat, actions, pain
 	function ribbonKey(shortcut: SheetShortcut): boolean {
 		switch (shortcut) {
 			case "zoomIn":
-			case "zoomOut":
-				zoomTo(zoomStep(percent, shortcut === "zoomIn" ? 1 : -1))
+			case "zoomOut": {
+				const step = zoomStep(percent, shortcut === "zoomIn" ? 1 : -1)
+
+				if (step !== percent) {
+					zoomTo(step)
+				}
 
 				return true
+			}
 			case "zoomReset":
 				zoomTo(100)
 

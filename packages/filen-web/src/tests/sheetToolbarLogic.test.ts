@@ -129,6 +129,12 @@ describe("spreadsheet toolbar", () => {
 		expect(zoomStep(25, -1)).toBe(25)
 	})
 
+	it("never zooms in when zooming out below the first step", () => {
+		expect(zoomStep(24, -1)).toBe(24)
+		expect(zoomStep(10, -1)).toBe(10)
+		expect(zoomStep(10, 1)).toBe(25)
+	})
+
 	it("steps the font size through the list, as Excel's Increase and Decrease Font Size do", () => {
 		expect(fontStep(11, 1)).toBe(12)
 		expect(fontStep(11, -1)).toBe(10)

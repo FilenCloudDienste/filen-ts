@@ -4,7 +4,7 @@ import "@/tests/support/officeKeys"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { useState } from "react"
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
-import { writeXlsx } from "hucre/xlsx"
+import { writeXlsx, type WriteSheet } from "hucre/xlsx"
 import { inThreadSheetHost } from "@filen/office/dom/sheet"
 import { AxisFlag, type SheetOpened, type SheetRenderStyle } from "@filen/office/core/sheet"
 import { createSheetGrid, useSheetGrid, type SheetGridModel } from "@filen/office/react/sheet"
@@ -13,6 +13,7 @@ import type { SheetRibbonCommands } from "@/features/spreadsheet/components/shee
 import { workbookStructureLocks } from "@/features/spreadsheet/lib/modelStore"
 import { borderShortcut, setFormatCellsOpen } from "@/features/spreadsheet/toolbar/formatCellsState"
 import type { SheetRibbonActions } from "@/features/spreadsheet/toolbar/sheetToolbar"
+import { runRibbonKey } from "@/features/spreadsheet/toolbar/ribbonKeys"
 import { ribbonActions } from "@/tests/sheetMenusFixtures"
 import { setFormulaBarShown, useFormulaBarShown } from "@/features/spreadsheet/components/formulaBarShown"
 
@@ -56,18 +57,16 @@ afterEach(() => {
 	vi.restoreAllMocks()
 })
 
-async function opened(): Promise<SheetOpened> {
-	const bytes = await writeXlsx({
-		sheets: [
-			{
-				name: "Sheet1",
-				rows: [
-					[3.14159, "text"],
-					[2, 3]
-				]
-			}
-		]
-	})
+const SHEET: WriteSheet = {
+	name: "Sheet1",
+	rows: [
+		[3.14159, "text"],
+		[2, 3]
+	]
+}
+
+async function opened(sheets: WriteSheet[] = [SHEET]): Promise<SheetOpened> {
+	const bytes = await writeXlsx({ sheets })
 	const result = await inThreadSheetHost().open(bytes, { kind: "xlsx" }, () => undefined)
 
 	if (result.kind !== "opened") {
@@ -117,7 +116,10 @@ function Harness({
 	)
 }
 
-async function mounted(commands: SheetRibbonCommands = {}): Promise<{
+async function mounted(
+	commands: SheetRibbonCommands = {},
+	sheets?: WriteSheet[]
+): Promise<{
 	model: SheetGridModel
 	open: SheetOpened
 	actions: SheetRibbonActions
@@ -125,7 +127,7 @@ async function mounted(commands: SheetRibbonCommands = {}): Promise<{
 	numFmt: () => Promise<string>
 	text: (row: number, col: number) => Promise<string>
 }> {
-	const open = await opened()
+	const open = await opened(sheets)
 	const actions = { ...ribbonActions(), commands }
 	let model: SheetGridModel | null = null
 
@@ -403,6 +405,60 @@ describe("spreadsheet ribbon", () => {
 		expect(screen.queryByRole("dialog", { name: "Format cells" })).toBeNull()
 	})
 
+	it("shows the active cell's format on a sheet shown before its layout is held", async () => {
+		const { model, open } = await mounted({}, [
+			SHEET,
+			{ name: "Sheet2", rows: [[2.5]], cells: new Map([["0,0", { value: 2.5, style: { font: { bold: true, size: 20 } } }]]) }
+		])
+		const second = open.info.sheets[1]?.id ?? -1
+		const query = vi.spyOn(open.session, "query")
+		const bold = (): string | null => screen.getByRole("button", { name: "Bold" }).getAttribute("aria-pressed")
+
+		expect(model.layout(second)).toBeNull()
+		expect(bold()).toBe("false")
+		act(() => {
+			model.setSheet(second)
+		})
+		await waitFor(() => {
+			expect(model.tileHeld(second, 0, 0)).toBe(true)
+		})
+		await waitFor(() => {
+			expect(bold()).toBe("true")
+		})
+		expect(query.mock.calls.filter(([type]) => type === "cell")).toEqual([["cell", { sheet: second, row: 0, col: 0 }]])
+
+		// An empty cell of a tile not held yet has a format too.
+		const cell = { row: 500, col: 0 }
+
+		expect(model.tileHeld(second, cell.row, cell.col)).toBe(false)
+		act(() => {
+			model.select({ active: cell, anchor: cell, focus: cell, ranges: [{ startRow: 500, startCol: 0, endRow: 500, endCol: 0 }] })
+		})
+		await waitFor(() => {
+			expect(bold()).toBe("false")
+		})
+		expect(model.entry(second, cell.row, cell.col)).toBeNull()
+	})
+
+	it("does not keep Ctrl+1 waiting on a sheet that cannot be read", async () => {
+		const { model, open } = await mounted({}, [SHEET, { name: "Sheet2", rows: [["b"]] }])
+		const second = open.info.sheets[1]?.id ?? -1
+
+		vi.spyOn(open.session, "layout").mockRejectedValue(new Error("unreadable"))
+		vi.spyOn(open.session, "query").mockRejectedValue(new Error("unreadable"))
+		act(() => {
+			model.setSheet(second)
+			setFormatCellsOpen(model, true)
+		})
+		expect(screen.getByRole("dialog", { name: "Format cells" })).toBeTruthy()
+		await waitFor(() => {
+			expect(model.getSnapshot().sheetError?.sheet).toBe(second)
+		})
+		await waitFor(() => {
+			expect(screen.queryByRole("dialog", { name: "Format cells" })).toBeNull()
+		})
+	})
+
 	it("inserts and deletes whole rows and columns, and asks the view for the cell dialogs and the sheet's name", async () => {
 		const { actions, text } = await mounted()
 
@@ -585,6 +641,20 @@ describe("spreadsheet ribbon", () => {
 			expect(model.getSnapshot().showFormulas).toBe(true)
 		})
 		expect(screen.getByRole("button", { name: "Show formulas" }).getAttribute("aria-pressed")).toBe("true")
+	})
+
+	it("leaves the zoom alone at the last step for a shortcut, the sheet's own zoom still its own", async () => {
+		const { model } = await mounted({}, [{ ...SHEET, view: { zoomScale: 20 } }])
+
+		expect(screen.getByRole("button", { name: "Zoom 20%, back to 100%" })).toBeTruthy()
+		act(() => {
+			expect(runRibbonKey(model, "zoomOut")).toBe(true)
+		})
+		expect(model.getSnapshot().zoom).toBeNull()
+		act(() => {
+			expect(runRibbonKey(model, "zoomIn")).toBe(true)
+		})
+		expect(model.getSnapshot().zoom).toBe(25)
 	})
 
 	it("turns the sheet's gridlines and headings and the formula bar on and off from the View tab", async () => {

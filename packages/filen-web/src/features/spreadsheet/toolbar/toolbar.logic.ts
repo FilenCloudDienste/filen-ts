@@ -457,13 +457,13 @@ export const COMMA_PATCH: SheetFormatPatch = { numFmt: COMMA_STYLE }
 // The View tab's zoom steps (%), within the grid's 10-400.
 const ZOOM_STEPS: readonly number[] = [25, 50, 75, 100, 125, 150, 200, 300, 400]
 
-// The next step above (1) or below (-1) `percent`, held at the ends.
+// The next step above (1) or below (-1) `percent`; `percent` itself when there is none that way.
 export function zoomStep(percent: number, direction: 1 | -1): number {
 	if (direction > 0) {
-		return ZOOM_STEPS.find(step => step > percent) ?? ZOOM_STEPS[ZOOM_STEPS.length - 1] ?? percent
+		return ZOOM_STEPS.find(step => step > percent) ?? percent
 	}
 
-	return ZOOM_STEPS.findLast(step => step < percent) ?? ZOOM_STEPS[0] ?? percent
+	return ZOOM_STEPS.findLast(step => step < percent) ?? percent
 }
 
 // --- Font ---
