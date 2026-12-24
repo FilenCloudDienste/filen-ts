@@ -117,7 +117,7 @@ interface GridControlsProps {
 	prefs: GridPrefs
 	rootOptions: readonly { uuid: string; name: string }[]
 	showQuality: boolean
-	onChange: (prefs: GridPrefs) => void
+	onChange: (change: Partial<GridPrefs>) => void
 }
 
 // Sort, the watch-state chips and the resolution and directory selects: inline on wide panels, in a popover on phones.
@@ -134,7 +134,7 @@ function GridControls({ prefs, rootOptions, showQuality, onChange }: GridControl
 				value={prefs.sort}
 				onValueChange={sort => {
 					if (sort !== null) {
-						onChange({ ...prefs, sort })
+						onChange({ sort })
 					}
 				}}
 			>
@@ -171,7 +171,7 @@ function GridControls({ prefs, rootOptions, showQuality, onChange }: GridControl
 						className="rounded-full"
 						aria-pressed={prefs.watch === chip.value}
 						onClick={() => {
-							onChange({ ...prefs, watch: chip.value })
+							onChange({ watch: chip.value })
 						}}
 					>
 						{t(chip.key)}
@@ -184,7 +184,7 @@ function GridControls({ prefs, rootOptions, showQuality, onChange }: GridControl
 					value={prefs.quality}
 					onValueChange={quality => {
 						if (quality !== null) {
-							onChange({ ...prefs, quality })
+							onChange({ quality })
 						}
 					}}
 				>
@@ -208,13 +208,13 @@ function GridControls({ prefs, rootOptions, showQuality, onChange }: GridControl
 					</SelectContent>
 				</Select>
 			) : null}
-			{rootOptions.length > 1 ? (
+			{rootOptions.length > (prefs.root === "" ? 1 : 0) ? (
 				<Select
 					items={rootItems}
 					value={prefs.root}
 					onValueChange={root => {
 						if (root !== null) {
-							onChange({ ...prefs, root })
+							onChange({ root })
 						}
 					}}
 				>
@@ -262,6 +262,8 @@ export interface VideoGridProps {
 	name: string
 	// Library directories by uuid, for the directory select.
 	rootNames: ReadonlyMap<string, string>
+	// The library directories turned on: a remembered directory filter applies only while it is one of them.
+	enabledRoots: readonly string[]
 }
 
 // A library view: the Photos-style toolbar (search, sort, watch chips, resolution and directory, count, a coverage
@@ -269,11 +271,12 @@ export interface VideoGridProps {
 // remembered per view.
 const IS_MAC = isMacPlatform()
 
-export function VideoGrid({ source, name, rootNames }: VideoGridProps) {
+export function VideoGrid({ source, name, rootNames, enabledRoots }: VideoGridProps) {
 	const { t } = useTranslation("videos")
 	const prefsQuery = useGridPrefsQuery(source)
 	const densityQuery = useVideosGridDensityQuery()
-	const prefs = prefsQuery.data ?? DEFAULT_GRID_PREFS
+	const stored = prefsQuery.data ?? DEFAULT_GRID_PREFS
+	const prefs = stored.root === "" || enabledRoots.includes(stored.root) ? stored : { ...stored, root: "" }
 	const factsQuery = useProbeFactsQuery(needsProbeFacts(prefs))
 	const [query, setQuery] = useState("")
 	// Typing asks for the grid's order once it pauses; clearing the box at once.
@@ -304,6 +307,8 @@ export function VideoGrid({ source, name, rootNames }: VideoGridProps) {
 	const historyKey = useHistoryEntryKey()
 	const scrollKey = `${historyKey}:grid:${gridPrefsKey(source)}`
 	const [restoreOffset] = useState(() => recallScroll(scrollKey))
+	// Outlives the rows, which unmount while nothing matches.
+	const restored = useRef(false)
 	const selection = useVideoGridSelection({ gridQuery, total })
 
 	// Cards within half a screen of the visible part may read and decode art; the overscan rows beyond wait.
@@ -328,20 +333,27 @@ export function VideoGrid({ source, name, rootNames }: VideoGridProps) {
 	const rowCount = columns > 0 ? Math.ceil(total / columns) : 0
 	const activeIndex = Math.max(0, Math.min(activeState, total - 1))
 	const focusedIndex = Math.max(0, Math.min(focusedState, total - 1))
-	const rootOptions = (head?.rootOptions ?? []).map(uuid => ({ uuid, name: rootNames.get(uuid) ?? "" }))
+	const listedRoots = head?.rootOptions ?? []
+	// The filtered directory stays an option when no title here comes from it any more.
+	const rootOptions = (
+		head === undefined || prefs.root === "" || listedRoots.includes(prefs.root) ? listedRoots : [...listedRoots, prefs.root]
+	).map(uuid => ({ uuid, name: rootNames.get(uuid) ?? "" }))
 	const showQuality = source.kind !== "shows"
 	const filtersActive = prefs.watch !== "all" || prefs.quality !== "all" || prefs.root !== "" || query.length > 0
 
-	// A new order or query starts from its first card: the scroller stays mounted across them, its offset with it.
+	// A new order or query starts from its first card: the scroller stays mounted across them, its offset with it, and
+	// the offset Back brought no longer applies.
 	function resetView(): void {
 		pendingFocus.current = null
+		restored.current = true
 		selection.clear()
 		setActiveIndex(0)
 		scrollElement?.scrollTo({ top: 0 })
 	}
 
-	function updatePrefs(next: GridPrefs): void {
-		setGridPrefs(source, next)
+	// Onto the stored preferences, so a directory filter that doesn't apply now is kept for when it does again.
+	function updatePrefs(change: Partial<GridPrefs>): void {
+		setGridPrefs(source, { ...stored, ...change })
 		resetView()
 	}
 
@@ -462,7 +474,7 @@ export function VideoGrid({ source, name, rootNames }: VideoGridProps) {
 						variant="outline"
 						onClick={() => {
 							setQuery("")
-							updatePrefs({ ...prefs, watch: "all", quality: "all", root: "" })
+							updatePrefs({ watch: "all", quality: "all", root: "" })
 						}}
 					>
 						{t("videosGridClearFilters")}
@@ -551,6 +563,7 @@ export function VideoGrid({ source, name, rootNames }: VideoGridProps) {
 							focusedIndex={focusedIndex}
 							nearObserver={nearObserver}
 							restoreOffset={restoreOffset}
+							restoredRef={restored}
 							registerCard={cardFocus.register}
 							virtualizerRef={rowScroller.ref}
 							onFocusCard={index => {
@@ -643,6 +656,8 @@ interface VideoGridRowsProps {
 	nearObserver: CardObserver | null
 	// Where Back left the list, applied once the rows are laid out.
 	restoreOffset: number | undefined
+	// Whether that was done, or no longer applies.
+	restoredRef: RefObject<boolean>
 	registerCard: (index: number, element: HTMLAnchorElement | null) => void
 	virtualizerRef: RefObject<Virtualizer<HTMLDivElement, Element> | null>
 	onFocusCard: (index: number) => void
@@ -669,6 +684,7 @@ function VideoGridRows({
 	focusedIndex,
 	nearObserver,
 	restoreOffset,
+	restoredRef,
 	registerCard,
 	virtualizerRef,
 	onFocusCard,
@@ -690,7 +706,6 @@ function VideoGridRows({
 		getItemKey: index => `${String(columns)}:${String(rowHeight)}:${String(index)}`,
 		rangeExtractor: range => withActiveRow(withActiveRow(defaultRangeExtractor(range), activeRow, range.count), focusedRow, range.count)
 	})
-	const restored = useRef(false)
 
 	useLayoutEffect(() => {
 		virtualizerRef.current = list.handle
@@ -710,13 +725,13 @@ function VideoGridRows({
 	const pages = useDeferredValue(fetched, NO_PAGES)
 
 	useLayoutEffect(() => {
-		if (restored.current || restoreOffset === undefined || scrollElement === null || totalSize === 0) {
+		if (restoredRef.current || restoreOffset === undefined || scrollElement === null || totalSize === 0) {
 			return
 		}
 
-		restored.current = true
+		restoredRef.current = true
 		scrollElement.scrollTo({ top: restoreOffset })
-	}, [restoreOffset, scrollElement, totalSize])
+	}, [restoreOffset, restoredRef, scrollElement, totalSize])
 
 	return (
 		<div style={{ position: "relative", width: "100%", height: totalSize }}>

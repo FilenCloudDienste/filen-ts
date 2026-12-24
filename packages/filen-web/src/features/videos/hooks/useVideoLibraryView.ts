@@ -34,13 +34,14 @@ function knownName(name: string | undefined): name is string {
 }
 
 // Whether a directory's name has to come from its chain (which takes the drive lock): the index has none for it. A
-// directory the index is still loading gets its name from its snapshot, so its chain isn't resolved meanwhile.
+// directory the index is still loading gets its name from its snapshot, so its chain isn't resolved meanwhile; one
+// walked while loading has no snapshot.
 function needsChain(root: VideoLibraryRootView | undefined): boolean {
 	if (root === undefined) {
 		return true
 	}
 
-	if (root.enabled && (root.status === undefined || root.status.state === "loading")) {
+	if (root.enabled && (root.status === undefined || (root.status.state === "loading" && !root.status.walking))) {
 		return false
 	}
 
@@ -57,12 +58,13 @@ export function useVideoRootName(uuid: string, root: VideoLibraryRootView | unde
 	return knownName(indexName) ? indexName : chainName(chainQuery.data, t("driveMyDrive"))
 }
 
-// useVideoRootName for several directories at once, by uuid.
+// useVideoRootName for several directories at once, by uuid. As there, a chain already held names a directory whose
+// chain isn't resolved.
 export function useVideoRootNames(roots: readonly VideoLibraryRootView[]): Map<string, string> {
 	const { t } = useTranslation("drive")
-	const unnamed = roots.filter(needsChain)
+	const unnamed = roots.filter(root => !knownName(root.status?.name))
 	const chains = useQueries({
-		queries: unnamed.map(root => directoryRootChainQueryOptions(root.uuid))
+		queries: unnamed.map(root => ({ ...directoryRootChainQueryOptions(root.uuid), enabled: needsChain(root) }))
 	})
 	const names = new Map<string, string>()
 

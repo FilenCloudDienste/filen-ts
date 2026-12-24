@@ -136,20 +136,27 @@ export function busyRoots(roots: readonly VideoLibraryRootView[]): VideoLibraryR
 	return roots.filter(root => root.enabled && isRootBusy(root.phase))
 }
 
+// The directories a scan is under way for; one waiting for its first scan isn't (it may only be loading).
+export function scanningRoots(roots: readonly VideoLibraryRootView[]): VideoLibraryRootView[] {
+	return roots.filter(root => root.enabled && root.phase === "scanning")
+}
+
 // Directories that were scanning before and have now finished with a complete scan (a stopped or failed one
 // isn't "scanned").
 export function finishedScans(previouslyScanning: readonly string[], roots: readonly VideoLibraryRootView[]): VideoLibraryRootView[] {
 	return roots.filter(root => previouslyScanning.includes(root.uuid) && (root.phase === "ready" || root.phase === "empty"))
 }
 
-// What changed in the scan line since it named `previouslyBusy`: scans that completed, and the first newly started.
+// What changed since `previouslyScanning` were scanned: scans that completed, and the first started one not in
+// `skipped`.
 export function scanTransition(
-	previouslyBusy: readonly string[],
-	roots: readonly VideoLibraryRootView[]
+	previouslyScanning: readonly string[],
+	roots: readonly VideoLibraryRootView[],
+	skipped: readonly string[] = previouslyScanning
 ): { done: VideoLibraryRootView[]; started: VideoLibraryRootView | undefined } {
 	return {
-		done: finishedScans(previouslyBusy, roots),
-		started: busyRoots(roots).find(root => !previouslyBusy.includes(root.uuid))
+		done: finishedScans(previouslyScanning, roots),
+		started: scanningRoots(roots).find(root => !skipped.includes(root.uuid))
 	}
 }
 

@@ -31,7 +31,8 @@ const { state } = vi.hoisted(() => ({
 	state: {
 		title: null as unknown as FakeQuery,
 		detail: null as unknown as FakeQuery,
-		config: null as unknown as FakeQuery
+		config: null as unknown as FakeQuery,
+		roots: [] as { uuid: string; enabled: boolean }[]
 	}
 }))
 
@@ -55,11 +56,13 @@ vi.mock("@/features/videos/queries/detail", () => ({ useStoredProbesQuery: () =>
 vi.mock("@/features/videos/hooks/useFollowMovedTitle", () => ({ useFollowMovedTitle: () => vi.fn() }))
 vi.mock("@/features/videos/hooks/useHistoryEntryKey", () => ({ useHistoryEntryKey: () => "entry" }))
 vi.mock("@/features/videos/hooks/useVideoLibraryView", () => ({
-	useVideoLibraryView: () => ({ configQuery: state.config, snapshot: { summary: { titleCount: 0 } }, roots: [] }),
+	useVideoLibraryView: () => ({ configQuery: state.config, snapshot: { summary: { titleCount: 0 } }, roots: state.roots }),
 	useVideoRootNames: () => new Map<string, string>(),
 	useVideoRootName: () => ""
 }))
-vi.mock("@/features/videos/components/videoGrid", () => ({ VideoGrid: () => <div data-testid="video-grid" /> }))
+vi.mock("@/features/videos/components/videoGrid", () => ({
+	VideoGrid: ({ enabledRoots }: { enabledRoots: readonly string[] }) => <div data-testid="video-grid">{enabledRoots.join(",")}</div>
+}))
 vi.mock("@/features/videos/components/homeRows", () => ({ VideosHomeRows: () => null }))
 vi.mock("@/features/videos/components/detail/movieDetail", () => ({ MovieDetail: () => <div data-testid="movie-detail" /> }))
 vi.mock("@/features/videos/components/detail/seriesDetail", () => ({ SeriesDetail: () => null }))
@@ -73,6 +76,7 @@ const movie = { id: "movie", kind: "movie", primary: null, backdrop: null, conta
 
 afterEach(() => {
 	cleanup()
+	state.roots = []
 })
 
 describe("title page read failures", () => {
@@ -134,5 +138,19 @@ describe("library view configuration failure", () => {
 		fireEvent.click(screen.getByRole("button", { name: "Try again" }))
 
 		expect(state.config.refetch).toHaveBeenCalledTimes(1)
+	})
+})
+
+describe("library view directories", () => {
+	it("gives the grid only the directories that are turned on to filter by", () => {
+		state.config = query("success", {})
+		state.roots = [
+			{ uuid: "on", enabled: true },
+			{ uuid: "off", enabled: false }
+		]
+
+		render(<VideosSectionScreen />)
+
+		expect(screen.getByTestId("video-grid").textContent).toBe("on")
 	})
 })

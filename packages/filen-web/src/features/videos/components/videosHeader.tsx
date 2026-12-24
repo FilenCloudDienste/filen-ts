@@ -5,7 +5,14 @@ import { SearchIcon, Settings2Icon } from "lucide-react"
 import { log } from "@/lib/log"
 import { videoLibrary } from "@/features/videos/lib/index"
 import { useVideoRootNames } from "@/features/videos/hooks/useVideoLibraryView"
-import { busyRoots, scanTransition, type VideoLibraryRootView, type VideosSection } from "@/features/videos/lib/libraryView.logic"
+import { useVideoLibrarySettled } from "@/features/videos/queries/library"
+import {
+	busyRoots,
+	scanningRoots,
+	scanTransition,
+	type VideoLibraryRootView,
+	type VideosSection
+} from "@/features/videos/lib/libraryView.logic"
 import { VIDEOS_HEADING_ID } from "@/features/videos/lib/focusTargets"
 import { setVideosLibrariesOpen } from "@/features/videos/store/useVideosDialogStore"
 import { VideosDensityControls } from "@/features/videos/components/videosDensityControls"
@@ -27,7 +34,7 @@ const SECTION_KEY = {
 // itself can't be aborted. Directories whose scan never started get Retry instead.
 function ScanLine({ busy, names }: { busy: readonly VideoLibraryRootView[]; names: ReadonlyMap<string, string> }) {
 	const { t } = useTranslation("videos")
-	const walking = busy.filter(root => root.phase === "scanning")
+	const walking = scanningRoots(busy)
 	const name = names.get(busy[0]?.uuid ?? "") ?? ""
 
 	return (
@@ -76,29 +83,39 @@ function ScanLine({ busy, names }: { busy: readonly VideoLibraryRootView[]; name
 }
 
 // The Videos screens' shared header: "Videos · <section>", search and the Libraries button once there is a
-// library, and the scan line while a directory is scanned. Scans starting and finishing are announced through
-// one polite live region that is mounted empty.
+// library, and the scan line while a directory is scanned (or, once opening the library is over, still waits for a scan
+// that never started). Scans starting and finishing are announced through one polite live region that is mounted empty.
 export function VideosHeader({ section, roots }: { section: VideosSection; roots: readonly VideoLibraryRootView[] }) {
 	const { t } = useTranslation(["videos", "common", "drive"])
 	const names = useVideoRootNames(roots)
-	const busy = busyRoots(roots)
-	const busyKey = busy.map(root => root.uuid).join(",")
-	const [tracked, setTracked] = useState({ key: busyKey, uuids: busy.map(root => root.uuid) })
+	const settled = useVideoLibrarySettled()
+	const scanning = scanningRoots(roots)
+	const busy = settled ? busyRoots(roots) : scanning
+	const scanningUuids = scanning.map(root => root.uuid)
+	const unnamed = scanningUuids.filter(uuid => (names.get(uuid) ?? "").length === 0)
+	const scanningKey = `${scanningUuids.join(",")}|${unnamed.join(",")}`
+	// `announced`: the scans whose start needs no announcement any more. One without a name yet stays out until its
+	// name arrives; scans already running when the header appears are in from the start.
+	const [tracked, setTracked] = useState({ key: scanningKey, uuids: scanningUuids, announced: scanningUuids })
 	// `n` alternates a trailing no-break space, so an announcement equal to the previous one is still a change.
 	const [announcement, setAnnouncement] = useState({ text: "", n: 0 })
 
-	// Adjusted during render rather than in an effect: what started or finished is known the render the line changes.
-	if (tracked.key !== busyKey) {
-		const { done, started } = scanTransition(tracked.uuids, roots)
-		const startedName = started === undefined ? "" : (names.get(started.uuid) ?? "")
+	// Adjusted during render rather than in an effect: what started or finished is known the render it changes.
+	if (tracked.key !== scanningKey) {
+		const { done, started } = scanTransition(tracked.uuids, roots, [...tracked.announced, ...unnamed])
 		const text =
 			done.length > 0
 				? done.map(root => t("videosScanDone", { name: names.get(root.uuid) ?? "", count: root.status?.videos ?? 0 })).join(". ")
-				: startedName.length > 0
-					? t("videosScanning", { name: startedName })
+				: started !== undefined
+					? t("videosScanning", { name: names.get(started.uuid) ?? "" })
 					: ""
 
-		setTracked({ key: busyKey, uuids: busy.map(root => root.uuid) })
+		// One announcement stands for every scan running with it.
+		setTracked({
+			key: scanningKey,
+			uuids: scanningUuids,
+			announced: started === undefined ? tracked.announced.filter(uuid => scanningUuids.includes(uuid)) : scanningUuids
+		})
 
 		if (text.length > 0) {
 			setAnnouncement(previous => ({ text, n: previous.n + 1 }))

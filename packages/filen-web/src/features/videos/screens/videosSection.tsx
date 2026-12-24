@@ -65,6 +65,7 @@ export function VideosSectionScreen() {
 			source={source}
 			name={name}
 			rootNames={names}
+			enabledRoots={roots.filter(root => root.enabled).map(root => root.uuid)}
 		/>
 	)
 }

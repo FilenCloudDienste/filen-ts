@@ -226,6 +226,12 @@ describe("scanTransition", () => {
 		expect(done.map(view => view.uuid)).toEqual(["a"])
 		expect(started?.uuid).toBe("b")
 	})
+
+	it("doesn't take a directory waiting for the index as a started scan", () => {
+		const roots = libraryRootViews([root("a"), root("b")], [status("b", { state: "loading" })])
+
+		expect(scanTransition([], roots)).toEqual({ done: [], started: undefined })
+	})
 })
 
 describe("videos copy", () => {
