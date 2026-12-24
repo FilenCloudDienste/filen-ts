@@ -70,7 +70,7 @@ vi.mock("@/lib/router", () => ({ router: { push: h.push } }))
 vi.mock("@/lib/auth", () => ({ default: { getSdkClients: async () => ({ authedSdkClient: h.sdk }) } }))
 vi.mock("@/lib/prompts", () => ({ default: { input: vi.fn() } }))
 vi.mock("@/lib/sdkErrors", () => ({ unwrapSdkError: () => null }))
-vi.mock("@/lib/serializer", () => ({ serialize: (value: unknown) => JSON.stringify(value) }))
+vi.mock("@/lib/serializer", () => ({ serializeRouteParam: (value: unknown) => JSON.stringify(value) }))
 vi.mock("@/components/ui/fullScreenLoadingModal", async () => {
 	const { run } = await import("@/tests/mocks/filenShared")
 

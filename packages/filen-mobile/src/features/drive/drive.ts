@@ -8,7 +8,7 @@ import { inputPrompt } from "@/lib/promptFlow"
 import { runWithLoading } from "@/components/ui/fullScreenLoadingModal"
 import alerts from "@/lib/alerts"
 import { router } from "@/lib/router"
-import { serialize } from "@/lib/serializer"
+import { serializeRouteParam } from "@/lib/serializer"
 import type { Linked } from "@/hooks/useDrivePath"
 import i18n from "@/lib/i18n"
 import { enablePublicLink, disablePublicLink, updatePublicLink } from "@/features/drive/drivePublicLink"
@@ -148,7 +148,7 @@ const drive = {
 		router.push({
 			pathname: "/linkedDir/[uuid]",
 			params: {
-				linked: serialize(linked)
+				linked: serializeRouteParam(linked)
 			}
 		})
 	},
@@ -182,7 +182,7 @@ const drive = {
 		router.push({
 			pathname: "/linkedFile",
 			params: {
-				item: serialize(linkedFileIntoDriveItem(result.data))
+				item: serializeRouteParam(linkedFileIntoDriveItem(result.data))
 			}
 		})
 	},

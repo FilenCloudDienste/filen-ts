@@ -36,7 +36,7 @@ vi.mock("@/lib/auth", () => ({
 }))
 vi.mock("@/lib/cache", () => ({ default: { fileUuidToNormalFile: new Map([["f1", {}]]) } }))
 vi.mock("@/lib/serializer", () => ({
-	serialize: JSON.stringify,
+	serializeRouteParam: JSON.stringify,
 	deserializeRouteParam: (param?: string) => (param ? JSON.parse(param) : null)
 }))
 vi.mock("@/lib/router", () => ({ router: { push: vi.fn() } }))

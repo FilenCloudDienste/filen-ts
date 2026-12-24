@@ -2,7 +2,7 @@ import EllipsisMenuTrigger from "@/components/ui/ellipsisMenuTrigger"
 import { useLocalSearchParams } from "expo-router"
 import useDismissStack from "@/hooks/useDismissStack"
 import { router } from "@/lib/router"
-import { serialize } from "@/lib/serializer"
+import { serializeRouteParam } from "@/lib/serializer"
 import View from "@/components/ui/view"
 import { ScreenBody } from "@/components/ui/safeAreaView"
 import ListEmpty, { LoadErrorEmpty } from "@/components/ui/listEmpty"
@@ -60,7 +60,7 @@ const History = ({ history, note }: { history: TNoteHistory; note: Note }) => {
 									pathname: "/note/[uuid]",
 									params: {
 										uuid: note.uuid,
-										history: serialize(history)
+										history: serializeRouteParam(history)
 									}
 								})
 							}

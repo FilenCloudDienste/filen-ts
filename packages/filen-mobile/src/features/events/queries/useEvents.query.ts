@@ -22,5 +22,6 @@ const eventsQuery = createFixedKeyQuery({
 
 export const useEventsQuery = eventsQuery.useQuery
 export const eventsQueryUpdate = eventsQuery.update
+export const eventsQueryGet = eventsQuery.get
 
 export default useEventsQuery

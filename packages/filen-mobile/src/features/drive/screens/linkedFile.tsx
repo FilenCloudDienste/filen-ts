@@ -20,7 +20,6 @@ import type { DrivePath } from "@/hooks/useDrivePath"
 import useLinkSaveable from "@/features/drive/hooks/useLinkSaveable"
 import { linkSaveTarget } from "@/features/drive/linkedSave"
 import { ITEM_DETAIL_CONTENT_CLASS } from "@/features/drive/components/itemDetailLayout"
-import useDriveStore from "@/features/drive/store/useDrive.store"
 
 // A standalone file link: a link view with no directory behind it.
 const LINKED_FILE_PATH: DrivePath = {
@@ -38,7 +37,6 @@ const LinkedFile = () => {
 
 	const item = deserializeRouteParam<Extract<DriveItem, { type: "file" }>>(itemSerialized)
 	const linkSaveable = useLinkSaveable(item?.type === "file" ? linkSaveTarget(LINKED_FILE_PATH, item) : null)
-	const isSelected = useDriveStore(state => (item ? state.selectedItems.some(i => i.data.uuid === item.data.uuid) : false))
 
 	if (!item || item.type !== "file") {
 		return <DismissStack />
@@ -48,27 +46,24 @@ const LinkedFile = () => {
 		return <CannotDecryptScreen uuid={item.data.uuid} />
 	}
 
+	const menuButtons = getFileUrl
+		? createMenuButtons({
+				item,
+				drivePath: LINKED_FILE_PATH,
+				isStoredOffline: false,
+				linkSaveable,
+				selectable: false,
+				t
+			})
+		: []
+
 	return (
 		<Fragment>
 			<SettingsHeader
 				title={driveItemDisplayName(item)}
 				icon="close"
 				onDismiss={dismiss}
-				rightItems={[
-					{
-						type: "ellipsisMenu",
-						buttons: getFileUrl
-							? createMenuButtons({
-									item,
-									drivePath: LINKED_FILE_PATH,
-									isStoredOffline: false,
-									linkSaveable,
-									isSelected,
-									t
-								})
-							: []
-					}
-				]}
+				rightItems={menuButtons.length > 0 ? [{ type: "ellipsisMenu", buttons: menuButtons }] : undefined}
 			/>
 			<ScreenBody>
 				<ScrollView

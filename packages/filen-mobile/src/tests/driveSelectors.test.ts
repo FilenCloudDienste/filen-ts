@@ -13,7 +13,7 @@ vi.mock("@/constants", () => ({
 // which would otherwise pull in uniffi-bindgen-react-native. Stub it with a
 // deterministic, inspectable serialization for the navigation-target assertions.
 vi.mock("@/lib/serializer", () => ({
-	serialize: (value: unknown) => `serialized:${JSON.stringify(value)}`
+	serializeRouteParam: (value: unknown) => `serialized:${JSON.stringify(value)}`
 }))
 
 import {

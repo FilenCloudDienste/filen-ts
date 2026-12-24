@@ -158,7 +158,7 @@ vi.mock("@/constants", () => ({
 
 // @/lib/serializer is pulled in transitively.
 vi.mock("@/lib/serializer", () => ({
-	serialize: (x: unknown) => JSON.stringify(x),
+	serializeRouteParam: (x: unknown) => JSON.stringify(x),
 	deserialize: (x: string) => JSON.parse(x)
 }))
 

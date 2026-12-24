@@ -21,7 +21,7 @@ vi.mock("@/features/drive/queries/useDriveItemPublicLinkStatus.query", () => ({
 	fetchData: vi.fn(),
 	publicLinkUrlFromStatus: vi.fn()
 }))
-vi.mock("@/lib/serializer", () => ({ serialize: vi.fn((x: unknown) => JSON.stringify(x)) }))
+vi.mock("@/lib/serializer", () => ({ serializeRouteParam: vi.fn((x: unknown) => JSON.stringify(x)) }))
 vi.mock("@filen/sdk-rs", () => ({ AnyNormalDir_Tags: { Dir: "Dir", Root: "Root" } }))
 vi.mock("@/lib/cache", () => ({
 	default: {

@@ -98,7 +98,7 @@ vi.mock("@filen/shared", async () => ({
 }))
 
 vi.mock("@/lib/serializer", () => ({
-	serialize: vi.fn(x => JSON.stringify(x))
+	serializeRouteParam: vi.fn(x => JSON.stringify(x))
 }))
 
 vi.mock("@/components/ui/fullScreenLoadingModal", () => ({

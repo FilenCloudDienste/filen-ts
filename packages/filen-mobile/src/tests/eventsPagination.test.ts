@@ -24,7 +24,7 @@ vi.mock("@tanstack/react-query", () => ({ onlineManager: { isOnline: vi.fn(() =>
 vi.mock("@filen/shared", () => ({ run: vi.fn() }))
 vi.mock("@/lib/time", () => ({ simpleDate: vi.fn(() => "") }))
 vi.mock("@/lib/alerts", () => ({ default: { error: vi.fn() } }))
-vi.mock("@/lib/serializer", () => ({ serialize: vi.fn(x => JSON.stringify(x)) }))
+vi.mock("@/lib/serializer", () => ({ serializeRouteParam: vi.fn(x => JSON.stringify(x)) }))
 vi.mock("@/features/events/queries/useEvents.query", () => ({
 	default: vi.fn(),
 	fetchData: vi.fn(),

@@ -8,7 +8,7 @@ vi.mock("@/constants", () => ({
 
 // driveSelectors pulls in the serializer, which would otherwise load uniffi-bindgen-react-native.
 vi.mock("@/lib/serializer", () => ({
-	serialize: (value: unknown) => JSON.stringify(value)
+	serializeRouteParam: (value: unknown) => JSON.stringify(value)
 }))
 
 import { holdsAnyOf, isPhotoGridItem } from "@/features/photos/utils"

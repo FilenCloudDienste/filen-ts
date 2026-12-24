@@ -1,7 +1,7 @@
 import { useLocalSearchParams } from "expo-router"
 import { router } from "@/lib/router"
 import { awaitPickerEvent } from "@/lib/awaitPickerEvent"
-import { serialize, deserializeRouteParam } from "@/lib/serializer"
+import { serializeRouteParam, deserializeRouteParam } from "@/lib/serializer"
 import type { PlaylistWithItems } from "@/features/audio/audio"
 
 export type SelectOptions = {
@@ -24,7 +24,7 @@ export async function selectPlaylists(options: Omit<SelectOptions, "id">): Promi
 			router.push({
 				pathname: "/selectPlaylists",
 				params: {
-					selectOptions: serialize({
+					selectOptions: serializeRouteParam({
 						...options,
 						id
 					} satisfies SelectOptions)

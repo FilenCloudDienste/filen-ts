@@ -14,9 +14,9 @@ import alerts from "@/lib/alerts"
 import { UserEventResult_Tags, type UserEvent, type UserEventResult } from "@filen/sdk-rs"
 import { useSafeAreaInsets } from "react-native-safe-area-context"
 import ListRow from "@/components/ui/listRow"
-import useEventsQuery, { fetchData, eventsQueryUpdate } from "@/features/events/queries/useEvents.query"
+import useEventsQuery, { fetchData, eventsQueryGet, eventsQueryUpdate } from "@/features/events/queries/useEvents.query"
 import { eventKindToReadable } from "@/features/events/eventDetails"
-import { serialize } from "@/lib/serializer"
+import { serializeRouteParam } from "@/lib/serializer"
 import { onlineManager } from "@tanstack/react-query"
 import { useTranslation } from "react-i18next"
 import logger from "@/lib/logger"
@@ -40,6 +40,75 @@ export function computeNextPage(existingOkIds: Set<bigint>, next: UserEventResul
 	return { newOk, terminate: newOk.length === 0 }
 }
 
+// The cursor of the next older page. The cached list is not kept in order and may hold undecryptable entries.
+function oldestOkTimestamp(events: UserEventResult[]): bigint | null {
+	let oldest: bigint | null = null
+
+	for (const event of events) {
+		if (event.tag === UserEventResult_Tags.Ok && (oldest === null || event.inner[0].timestamp < oldest)) {
+			oldest = event.inner[0].timestamp
+		}
+	}
+
+	return oldest
+}
+
+/**
+ * Appends the next older page to the cached list. Returns the cursor it read from when nothing older is left, null
+ * otherwise.
+ *
+ * A first-page refresh landing meanwhile replaces that list. The page then neither continues the new list nor marks
+ * its end, so the page that does is read instead (once), in the same call: the list only asks again after its data
+ * changed or it was scrolled away from the end and back.
+ */
+async function loadOlderEvents(): Promise<bigint | null> {
+	let cursor = oldestOkTimestamp(eventsQueryGet() ?? [])
+
+	for (let attempt = 0; attempt < 2 && cursor !== null; attempt++) {
+		const next = await fetchData({ timestamp: cursor })
+		const cached = eventsQueryGet() ?? []
+		const oldest = oldestOkTimestamp(cached)
+
+		if (oldest !== cursor) {
+			cursor = oldest
+
+			continue
+		}
+
+		const existingOkIds = new Set<bigint>()
+
+		for (const event of cached) {
+			if (event.tag === UserEventResult_Tags.Ok) {
+				existingOkIds.add(event.inner[0].id)
+			}
+		}
+
+		const { newOk, terminate } = computeNextPage(existingOkIds, next)
+
+		if (terminate) {
+			if (next.length > 0) {
+				logger.warn("events", "pagination page had no new decryptable events — terminating", {
+					pageSize: next.length,
+					errCount: next.filter(e => e.tag !== UserEventResult_Tags.Ok).length,
+					existingOkCount: existingOkIds.size
+				})
+			}
+
+			return cursor
+		}
+
+		// Only persist Ok items — Err entries have no stable id, cannot
+		// be deduped, and would cause unbounded cache growth.
+		eventsQueryUpdate({
+			updater: prev => [...prev, ...newOk]
+		})
+
+		return null
+	}
+
+	return null
+}
+
 const Event = ({ event }: { event: UserEvent }) => {
 	const { t } = useTranslation()
 
@@ -52,7 +121,7 @@ const Event = ({ event }: { event: UserEvent }) => {
 				router.push({
 					pathname: "/eventInfo",
 					params: {
-						event: serialize(event)
+						event: serializeRouteParam(event)
 					}
 				})
 			}}
@@ -66,7 +135,9 @@ const Events = () => {
 
 	const eventsQuery = useEventsQuery()
 	const [loadingMore, setLoadingMore] = useState<boolean>(false)
-	const [hasMore, setHasMore] = useState<boolean>(true)
+	// The oldest event's time at which the history ended, rather than a flag: a refresh replaces the list with the
+	// newest page, whose own older pages are then still to be read.
+	const [endedAt, setEndedAt] = useState<bigint | null>(null)
 	const inflightRef = useRef<boolean>(false)
 	const dismiss = useDismissStack()
 	const { t } = useTranslation()
@@ -79,6 +150,7 @@ const Events = () => {
 					.filter(event => event.tag === UserEventResult_Tags.Ok)
 					.sort((a, b) => Number(b.inner[0].timestamp) - Number(a.inner[0].timestamp))
 			: []
+	const oldest = events.at(-1)
 
 	// When the first page came back but every result was undecryptable, show a
 	// distinct subtitle so the user knows events exist but couldn't be read —
@@ -105,7 +177,7 @@ const Events = () => {
 					requiresOnline={true}
 					onRefresh={async () => {
 						const result = await run(async () => {
-							setHasMore(true)
+							setEndedAt(null)
 
 							return await eventsQuery.refetch()
 						})
@@ -116,22 +188,16 @@ const Events = () => {
 						}
 					}}
 					onEndReached={async () => {
-						if (inflightRef.current || !hasMore || !eventsQuery.data) {
+						if (inflightRef.current || !oldest || oldest.inner[0].timestamp === endedAt) {
 							return
 						}
 
 						// Pagination calls fetchData → authedSdkClient.getUserEvents
 						// outside TanStack, so offline it would throw a network
 						// error and the existing alerts.error result handler would
-						// banner. Return silently; hasMore stays true so once
+						// banner. Return silently; paging has not ended, so once
 						// connectivity returns, scrolling triggers the next page.
 						if (!onlineManager.isOnline()) {
-							return
-						}
-
-						const oldest = events.at(-1)
-
-						if (!oldest) {
 							return
 						}
 
@@ -148,43 +214,15 @@ const Events = () => {
 								setLoadingMore(false)
 							})
 
-							const next = await fetchData({
-								timestamp: oldest.inner[0].timestamp
-							})
+							const end = await loadOlderEvents()
 
-							if (next.length === 0) {
-								setHasMore(false)
-
-								return
+							if (end !== null) {
+								setEndedAt(end)
 							}
-
-							// Build the existing-id set from the already-Ok-filtered events
-							// computed outside the updater, so Err items can never satisfy
-							// a dedup check and cannot prevent termination.
-							const existingOkIds = new Set<bigint>()
-
-							for (const e of events) {
-								existingOkIds.add(e.inner[0].id)
-							}
-
-							const { newOk, terminate } = computeNextPage(existingOkIds, next)
-
-							if (terminate) {
-								logger.warn("events", "pagination page had no new decryptable events — terminating", { pageSize: next.length, errCount: next.filter(e => e.tag !== UserEventResult_Tags.Ok).length, existingOkCount: existingOkIds.size })
-								setHasMore(false)
-
-								return
-							}
-
-							// Only persist Ok items — Err entries have no stable id, cannot
-							// be deduped, and would cause unbounded cache growth.
-							eventsQueryUpdate({
-								updater: prev => [...prev, ...newOk]
-							})
 						})
 
 						if (!result.success) {
-							logger.error("events", "pagination fetch failed", { timestamp: oldest.inner[0].timestamp?.toString(), error: result.error })
+							logger.error("events", "pagination fetch failed", { timestamp: oldest.inner[0].timestamp.toString(), error: result.error })
 							alerts.error(result.error)
 						}
 					}}

@@ -29,7 +29,7 @@ vi.mock("expo-router", () => ({ router: { push: vi.fn() } }))
 
 vi.mock("@/lib/alerts", () => ({ default: { error: vi.fn() } }))
 vi.mock("@/lib/sort", () => ({}))
-vi.mock("@/lib/serializer", () => ({ serialize: vi.fn(x => JSON.stringify(x)) }))
+vi.mock("@/lib/serializer", () => ({ serializeRouteParam: vi.fn(x => JSON.stringify(x)) }))
 vi.mock("@/lib/bulkOps", () => ({ runBulk: vi.fn() }))
 vi.mock("@/lib/tmp", () => ({ newTmpDir: vi.fn() }))
 vi.mock("@/lib/sdkUnwrap", () => ({ getRealDriveItemParent: vi.fn() }))

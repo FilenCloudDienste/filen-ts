@@ -3,7 +3,7 @@ import type { DriveItem, DriveItemFileExtracted, DriveItemDirectoryExtracted } f
 import type { DrivePath, DrivePathType, SharedNavContext } from "@/hooks/useDrivePath"
 import type { PreviewType } from "@/lib/previewType"
 import { EXPO_IMAGE_SUPPORTED_EXTENSIONS, EXPO_VIDEO_SUPPORTED_EXTENSIONS } from "@/constants"
-import { serialize } from "@/lib/serializer"
+import { serializeRouteParam } from "@/lib/serializer"
 import { serializeSelectOptions } from "@/features/drive/driveSelectParams"
 
 // Saving to the iOS photo library decodes the image first, and iOS has no SVG decoder. Android stores the file as it is.
@@ -346,7 +346,7 @@ export function resolveDriveNavigationTarget({ item, drivePath }: { item: DriveI
 			pathname: `/${drivePath.type}/[uuid]` as const,
 			params: {
 				uuid: item.data.uuid,
-				...(sharedNavContext ? { shared: serialize(sharedNavContext) } : {})
+				...(sharedNavContext ? { shared: serializeRouteParam(sharedNavContext) } : {})
 			}
 		}
 	}
@@ -371,7 +371,7 @@ export function resolveDriveNavigationTarget({ item, drivePath }: { item: DriveI
 			pathname: "/linkedDir/[uuid]" as const,
 			params: {
 				uuid: item.data.uuid,
-				linked: serialize(drivePath.linked)
+				linked: serializeRouteParam(drivePath.linked)
 			}
 		}
 	}

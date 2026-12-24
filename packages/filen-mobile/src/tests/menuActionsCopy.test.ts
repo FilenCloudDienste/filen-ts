@@ -19,7 +19,7 @@ vi.mock("@/features/drive/queries/useDriveItemPublicLinkStatus.query", () => ({
 	fetchData: vi.fn(),
 	publicLinkUrlFromStatus: vi.fn()
 }))
-vi.mock("@/lib/serializer", () => ({ serialize: vi.fn((x: unknown) => JSON.stringify(x)) }))
+vi.mock("@/lib/serializer", () => ({ serializeRouteParam: vi.fn((x: unknown) => JSON.stringify(x)) }))
 vi.mock("@/lib/previewType", () => ({
 	getPreviewType: vi.fn(() => "other"),
 	getDriveItemFileKind: vi.fn(() => ({ kind: "other", extension: "", source: "extension", ambiguous: false, sniffable: false }))
@@ -527,5 +527,18 @@ describe("select button", () => {
 
 		expect(ids).not.toContain("select")
 		expect(ids).not.toContain("deselect")
+	})
+
+	it("is left out of a menu with no list behind it, and kept for the rows of a directory link", () => {
+		for (const isSelected of [false, true]) {
+			const linked = (selectable?: boolean) =>
+				flatIds(
+					createMenuButtons({ item: makeItem("file"), drivePath: makeDrivePath("linked"), isStoredOffline: false, isSelected, selectable, t })
+				)
+			const id = isSelected ? "deselect" : "select"
+
+			expect(linked()).toContain(id)
+			expect(linked(false)).toEqual(linked().filter(other => other !== id))
+		}
 	})
 })

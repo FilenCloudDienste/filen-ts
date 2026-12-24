@@ -431,6 +431,13 @@ export function serialize(value: unknown): string {
 	return JSON.stringify(encodeValue(value))
 }
 
+// For a value read back through deserializeRouteParam. expo-router decodes a param once more than it encodes it, so
+// a percent escape in the text would arrive decoded, or break the JSON. A "%" only occurs inside JSON strings, where
+// its unicode escape reads back the same.
+export function serializeRouteParam(value: unknown): string {
+	return serialize(value).replaceAll("%", "\\u0025")
+}
+
 // Structural "would serialize to equal content" check WITHOUT building either string — used by
 // hot fixed-point detection (e.g. offline reconcile no-op passes over 100k-entry metas). It can
 // early-exit on the first difference and allocates nothing.

@@ -1,7 +1,7 @@
 import { useLocalSearchParams } from "expo-router"
 import { router } from "@/lib/router"
 import { awaitPickerEvent } from "@/lib/awaitPickerEvent"
-import { serialize, deserializeRouteParam } from "@/lib/serializer"
+import { serializeRouteParam, deserializeRouteParam } from "@/lib/serializer"
 import type { Contact as TContact } from "@filen/sdk-rs"
 import useContactsStore from "@/features/contacts/store/useContacts.store"
 
@@ -32,7 +32,7 @@ export async function selectContacts(options?: Omit<SelectOptions, "id">): Promi
 			router.push({
 				pathname: "/contacts",
 				params: {
-					selectOptions: serialize({
+					selectOptions: serializeRouteParam({
 						...options,
 						id
 					} satisfies SelectOptions)

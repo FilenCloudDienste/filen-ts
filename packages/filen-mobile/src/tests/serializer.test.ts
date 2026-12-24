@@ -5,7 +5,7 @@ vi.mock("@/lib/logger", async () => await import("@/tests/mocks/logger"))
 // in Node, since they require native Rust modules at the top level.
 
 // Must import after vi.mock so the mock is active when serializer.ts loads
-import { serialize, deserialize, deserializeRouteParam, freezeForLog } from "@/lib/serializer"
+import { serialize, serializeRouteParam, deserialize, deserializeRouteParam, freezeForLog } from "@/lib/serializer"
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function roundtrip(value: unknown): any {
@@ -1171,6 +1171,45 @@ describe("serializer", () => {
 
 		it("returns null for random garbage string without throwing", () => {
 			expect(deserializeRouteParam("zzz###garbage")).toBeNull()
+		})
+	})
+
+	describe("serializeRouteParam", () => {
+		// expo-router encodes a param once and decodes it twice: when it parses the href, then in useLocalSearchParams.
+		function throughRouter(param: string): string {
+			const [parsed = ""] = new URLSearchParams(`param=${encodeURIComponent(param)}`).getAll("param")
+
+			try {
+				return decodeURIComponent(parsed)
+			} catch {
+				return parsed
+			}
+		}
+
+		it.each([
+			"https://x.com/a%20b.pdf",
+			"https://x.com/search?q=%22filen%22",
+			"log%0Aline",
+			"a%2Bb+c",
+			"%25",
+			"%5C%22",
+			"100%",
+			"see %22a%22, 100% sure",
+			"a\\%20b",
+			"\"quoted\"\n%22",
+			"\\u0025"
+		])("round-trips %j through the router", text => {
+			const value = { content: text, id: 5n, [text]: [text] }
+
+			expect(deserializeRouteParam(throughRouter(serializeRouteParam(value)))).toEqual(value)
+		})
+
+		it("reads back without the router too", () => {
+			expect(deserializeRouteParam(serializeRouteParam({ name: "a%20b" }))).toEqual({ name: "a%20b" })
+		})
+
+		it("leaves serialize() output alone, which keys queries and persisted rows", () => {
+			expect(serialize({ name: "a%20b" })).toBe('{"name":"a%20b"}')
 		})
 	})
 

@@ -3,6 +3,7 @@ import SafeAreaView from "@/components/ui/safeAreaView"
 import StackHeader from "@/components/ui/header"
 import { useLocalSearchParams } from "expo-router"
 import useDismissStack from "@/hooks/useDismissStack"
+import useIsOnline from "@/hooks/useIsOnline"
 import { useCachedNote } from "@/features/notes/queries/useNotesQuery"
 import { type Note as TNote, type NoteHistory } from "@/types"
 import { noteDisplayTitle } from "@/lib/decryption"
@@ -61,6 +62,7 @@ const ReadOnlyTitle = ({ title }: { title: string }) => {
 
 const Header = ({ note, history }: { note: TNote; history?: NoteHistory | null }) => {
 	const { t } = useTranslation()
+	const isOnline = useIsOnline()
 	const isInflight = useNoteHasInflight(note.uuid)
 	const isAvailableOffline = useNotesOfflineStore(state => state.marked[note.uuid] === true)
 	const textForeground = useResolveClassNames("text-foreground")
@@ -128,6 +130,8 @@ const Header = ({ note, history }: { note: TNote; history?: NoteHistory | null }
 							type: "button",
 							props: {
 								accessibilityLabel: t("restore_note"),
+								enabled: isOnline,
+								style: !isOnline ? { opacity: 0.5 } : undefined,
 								onPress: confirmedAction({
 									promptTitle: t("restore_note"),
 									promptMessage: t("are_you_sure_restore_note"),
@@ -187,7 +191,8 @@ const Note = () => {
 
 	const history = deserializeRouteParam<NoteHistory>(historySerialized)
 
-	if (!note) {
+	// A version that cannot be read must not fall through to the live, editable note.
+	if (!note || (historySerialized !== undefined && !history)) {
 		return <DismissStack />
 	}
 

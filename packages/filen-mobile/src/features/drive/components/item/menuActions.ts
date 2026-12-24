@@ -34,7 +34,7 @@ import useDrivePreviewStore from "@/stores/useDrivePreview.store"
 import { MAX_TEXT_BYTES } from "@/components/textEditor/constants"
 import type { DrivePath } from "@/hooks/useDrivePath"
 import { openDriveSelect } from "@/features/drive/driveSelectSession"
-import { serialize } from "@/lib/serializer"
+import { serializeRouteParam } from "@/lib/serializer"
 import { selectContacts } from "@/features/contacts/contactsSelect"
 import useDriveStore from "@/features/drive/store/useDrive.store"
 import { type TFunction } from "i18next"
@@ -73,6 +73,7 @@ export function createMenuButtons({
 	clipboard,
 	linkSaveable,
 	isSelected,
+	selectable = true,
 	verdict,
 	t
 }: {
@@ -89,6 +90,8 @@ export function createMenuButtons({
 	linkSaveable?: boolean
 	// Passed in rather than read from the store so it is part of the callers' compiler memo key.
 	isSelected?: boolean
+	// False for a single item shown without a list, where a selection could neither be seen nor used.
+	selectable?: boolean
 	// The file's content verdict (useFileKindVerdict); the store's when absent.
 	verdict?: ContentVerdict | null
 	t: TFunction
@@ -112,8 +115,8 @@ export function createMenuButtons({
 	// so we can't add an onLongPress to the inner Pressable. The Menu's
 	// "Select" item is the entry point — matches the pattern in notes / chats
 	// / file versions / contacts. Suppress in picker mode (driveSelect uses a
-	// different store) and in the preview (nothing to select there).
-	if (!isPreview && !drivePath.selectOptions) {
+	// different store), in the preview and for a lone item (nothing to select there).
+	if (selectable && !isPreview && !drivePath.selectOptions) {
 		menuButtons.push({
 			id: isSelected ? "deselect" : "select",
 			title: isSelected ? t("deselect") : t("select"),
@@ -256,7 +259,7 @@ export function createMenuButtons({
 				router.push({
 					pathname: "/driveItemInfo",
 					params: {
-						item: serialize(item),
+						item: serializeRouteParam(item),
 						// Carry the originating variant so the info sheet derives the
 						// directory-size query mode (sharedIn/out, offline, …) correctly.
 						drivePathType: drivePath.type ?? undefined
@@ -277,7 +280,7 @@ export function createMenuButtons({
 					router.push({
 						pathname: "/fileVersions",
 						params: {
-							item: serialize(item)
+							item: serializeRouteParam(item)
 						}
 					})
 				}
@@ -297,7 +300,7 @@ export function createMenuButtons({
 				router.push({
 					pathname: "/changeDirectoryColor",
 					params: {
-						item: serialize(item),
+						item: serializeRouteParam(item),
 						// Carry the originating variant so the embedded info rows derive the
 						// directory-size query mode (sharedOut, …) correctly.
 						drivePathType: drivePath.type ?? undefined
@@ -468,7 +471,7 @@ export function createMenuButtons({
 						router.push({
 							pathname: "/publicLink",
 							params: {
-								item: serialize(item)
+								item: serializeRouteParam(item)
 							}
 						})
 					}
@@ -524,7 +527,7 @@ export function createMenuButtons({
 				router.push({
 					pathname: "/publicLink",
 					params: {
-						item: serialize(item)
+						item: serializeRouteParam(item)
 					}
 				})
 			}

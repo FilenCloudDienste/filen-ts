@@ -13,7 +13,7 @@ import { clearClipboardAfterDeleteAll } from "@/features/drive/clipboardFollow"
 import { clearDotFilenDirectoryMemo } from "@/lib/dotFilenDirectory"
 import { forgetFoundTracks } from "@/features/audio/checkedTracks"
 import { router } from "@/lib/router"
-import { serialize } from "@/lib/serializer"
+import { serializeRouteParam } from "@/lib/serializer"
 import { shareTmpFile } from "@/lib/share"
 import { writeTmpFile } from "@/lib/tmp"
 import { convertBigInts } from "@/lib/utils"
@@ -387,7 +387,7 @@ export function buildProfileButtons({
 				router.push({
 					pathname: "/account/personal",
 					params: {
-						personal: serialize(accountQuery.data.personal)
+						personal: serializeRouteParam(accountQuery.data.personal)
 					}
 				})
 			}

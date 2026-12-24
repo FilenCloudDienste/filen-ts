@@ -10,7 +10,7 @@ const h = vi.hoisted(() => ({
 vi.mock("@/lib/logger", async () => await import("@/tests/mocks/logger"))
 vi.mock("@filen/sdk-rs", () => ({ AnyNormalDir_Tags: { Dir: "Dir", Root: "Root" } }))
 vi.mock("@/lib/router", () => ({ router: { push: h.push } }))
-vi.mock("@/lib/serializer", () => ({ serialize: (value: unknown) => JSON.stringify(value) }))
+vi.mock("@/lib/serializer", () => ({ serializeRouteParam: (value: unknown) => JSON.stringify(value) }))
 vi.mock("expo-crypto", () => ({ randomUUID: () => "session-1" }))
 vi.mock("@/lib/cache", () => ({ default: { rootUuid: "root-uuid", uuidToAnyDriveItem: h.cacheItems } }))
 vi.mock("@/lib/i18n", async () => await import("@/tests/mocks/i18n"))
