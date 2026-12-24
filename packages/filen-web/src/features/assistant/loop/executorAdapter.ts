@@ -174,8 +174,8 @@ export function turnExecutor({
 
 			supports: supportedTools(executor),
 
-			// Raced against the turn like execute: resolving a path reads listings, which wait while offline, and
-			// a check that never settles would keep the turn's hold on the model after Stop.
+			// Raced against the turn like execute: resolving a path reads listings, which can take long, and a check
+			// that never settles would keep the turn's hold on the model after Stop.
 			check: async call => {
 				let checked: Awaited<ReturnType<ToolExecutor["check"]>>
 

@@ -437,7 +437,7 @@ export const organizeByDateTool: ToolAdapter = async (input, scope) => {
 
 	throwIfStopped(scope)
 
-	// One toast for the card: the subdirectories, the renames that avoid a clash, then one move per subdirectory.
+	// One toast for the card: the subdirectories, then one move per subdirectory with the renames that avoid a clash.
 	const run = async (targets: DriveItem[], onSettled: (settled: number, total: number) => void): Promise<BulkOutcome<DriveItem>> => {
 		let settled = 0
 		const tick = () => {
@@ -445,51 +445,35 @@ export const organizeByDateTool: ToolAdapter = async (input, scope) => {
 			onSettled(settled, targets.length)
 		}
 		const outcome: BulkOutcome<DriveItem> = { succeeded: [], failed: [] }
-		// A Try again finds the renames that went through done already.
-		const renames = new Map(
-			targets.flatMap(item => {
-				const to = destinations.get(item.data.uuid)?.to
-				const live = findOwnedListingItem(item.data.uuid)?.item ?? item
-
-				return to === undefined || driveItemName(live) === to ? [] : [[item.data.uuid, to] as const]
-			})
-		)
-		const renamed =
-			renames.size === 0
-				? { succeeded: [], failed: [] }
-				: await renameItems(
-						targets.filter(item => renames.has(item.data.uuid)),
-						renames
-					)
-
-		for (const failure of renamed.failed) {
-			outcome.failed.push(failure)
-			tick()
-		}
-
-		const failedRenames = new Set(renamed.failed.map(failure => failure.item.data.uuid))
-		const byGroup = new Map<string, DriveItem[]>()
+		// Each group with its own renames, which its move makes and takes back should it fail.
+		const byGroup = new Map<string, { moving: DriveItem[]; renames: Map<string, string> }>()
 
 		for (const item of targets) {
-			const group = destinations.get(item.data.uuid)?.group
+			const destination = destinations.get(item.data.uuid)
 
-			if (group === undefined || failedRenames.has(item.data.uuid)) {
+			if (destination === undefined) {
 				continue
 			}
 
-			let moving = byGroup.get(group)
+			let group = byGroup.get(destination.group)
 
-			if (moving === undefined) {
-				moving = []
-				byGroup.set(group, moving)
+			if (group === undefined) {
+				group = { moving: [], renames: new Map() }
+				byGroup.set(destination.group, group)
 			}
 
-			// After its rename, as the listing now holds it.
-			moving.push(findOwnedListingItem(item.data.uuid)?.item ?? item)
+			// As the listing holds it now: a Try again may find it under its new name already.
+			const live = findOwnedListingItem(item.data.uuid)?.item ?? item
+
+			group.moving.push(live)
+
+			if (destination.to !== undefined && driveItemName(live) !== destination.to) {
+				group.renames.set(item.data.uuid, destination.to)
+			}
 		}
 
 		await Promise.all(
-			[...byGroup].map(async ([group, moving]) => {
+			[...byGroup].map(async ([group, { moving, renames }]) => {
 				let uuid: string
 
 				try {
@@ -503,7 +487,7 @@ export const organizeByDateTool: ToolAdapter = async (input, scope) => {
 					return
 				}
 
-				const moved = await moveItems(moving, uuid, tick)
+				const moved = await moveItems(moving, uuid, tick, renames)
 
 				outcome.succeeded.push(...moved.succeeded)
 				outcome.failed.push(...moved.failed)

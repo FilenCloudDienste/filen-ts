@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
-import { beforeEach, describe, expect, it, vi } from "vitest"
-import { QueryClient } from "@tanstack/react-query"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { onlineManager, QueryClient } from "@tanstack/react-query"
 import type { Dir, File, UserInfo } from "@filen/sdk-rs"
 import { assistantToolByName, parseToolInput, type AssistantToolFailure } from "@filen/shared/assistant"
 import { testUuid } from "@/tests/support/uuid"
@@ -25,7 +25,7 @@ vi.mock("sonner", () => ({ toast: Object.assign(vi.fn(), { success: vi.fn(), err
 import { queryClient } from "@/queries/client"
 import { ACCOUNT_QUERY_KEY } from "@/queries/account"
 import { CONTACTS_QUERY_KEY } from "@/features/contacts/queries/contacts"
-import { driveListingQueryKey, driveListingQueryOptions } from "@/features/drive/queries/drive"
+import { driveListingQueryKey, driveListingQueryOptions, findOwnedListingItem } from "@/features/drive/queries/drive"
 import { socketAuthenticated, socketDropped } from "@/lib/sdk/socketSession"
 import { narrowItem, type DriveItem } from "@/features/drive/lib/item"
 import { useDriveStore } from "@/features/drive/store/useDriveStore"
@@ -306,6 +306,43 @@ describe("listing reads", () => {
 	})
 })
 
+describe("a listing read that fails during the check", () => {
+	const calls: [string, Record<string, unknown>][] = [
+		["rename_by_pattern", { scope: "d1", kind: "image", scheme: "date_prefix" }],
+		["get_item_info", { handle: "/Photos/beach.jpg" }]
+	]
+
+	beforeEach(() => {
+		queryClient.removeQueries({ queryKey: driveListingQueryKey({ variant: "drive", uuid: PHOTOS }) })
+	})
+
+	afterEach(() => {
+		onlineManager.setOnline(true)
+	})
+
+	it.each(calls)("fails %s as a result while offline with nothing held", async (name, args) => {
+		sdk.listDirectory.mockClear()
+		onlineManager.setOnline(false)
+
+		const { checked } = await run(name, args)
+
+		expect(checked).toMatchObject({
+			ok: false,
+			invalid: false,
+			error: "Network error. Please check your connection and try again."
+		})
+		expect(sdk.listDirectory).not.toHaveBeenCalled()
+	})
+
+	it.each(calls)("fails %s as a result when the read is refused", async (name, args) => {
+		sdk.listDirectory.mockRejectedValue(new Error("directory gone"))
+
+		const { checked } = await run(name, args)
+
+		expect(checked).toMatchObject({ ok: false, invalid: false })
+	})
+})
+
 describe("organize_by_date", () => {
 	it("reuses an existing subdirectory, creates the missing one, and renames a move that would clash", async () => {
 		const call = await run("organize_by_date", { scope: "d1", by: "year", kind: "any" })
@@ -329,6 +366,28 @@ describe("organize_by_date", () => {
 		expect(sdk.renameFile).toHaveBeenCalledWith(expect.objectContaining({ uuid: beachRaw.uuid }), "beach (2).jpg")
 		expect(sdk.moveFile).toHaveBeenCalledWith(expect.objectContaining({ uuid: beachRaw.uuid }), OLD)
 		expect(sdk.moveFile).toHaveBeenCalledWith(expect.objectContaining({ uuid: hikeRaw.uuid }), testUuid("new-2024"))
+	})
+
+	it("names a file back when its move fails after the rename that avoids a clash", async () => {
+		sdk.moveFile.mockImplementation((item: File, parent: string) =>
+			item.uuid === beachRaw.uuid ? Promise.reject(new Error("refused")) : Promise.resolve({ ...item, parent })
+		)
+
+		const call = await run("organize_by_date", { scope: "d1", by: "year", kind: "any" })
+
+		expect(await call.execute()).toMatchObject({ ok: true, result: { moved: 2, created: 1, failed: [{ name: "beach.jpg" }] } })
+		expect(sdk.renameFile.mock.calls.map(([, name]) => name as string)).toEqual(["beach (2).jpg", "beach.jpg"])
+		expect(findOwnedListingItem(beachRaw.uuid)?.item.data).toMatchObject({ parent: PHOTOS, decryptedMeta: { name: "beach.jpg" } })
+	})
+
+	it("reads the breadcrumb names again once, for the only subdirectory with a rename", async () => {
+		const call = await run("organize_by_date", { scope: "d1", by: "year", kind: "any" })
+		const invalidate = vi.spyOn(queryClient, "invalidateQueries")
+
+		await call.execute()
+
+		expect(invalidate.mock.calls.filter(([filters]) => filters?.queryKey?.[1] === "names")).toHaveLength(1)
+		invalidate.mockRestore()
 	})
 
 	it("leaves a file where it is when the SDK refuses the name it would move under", async () => {

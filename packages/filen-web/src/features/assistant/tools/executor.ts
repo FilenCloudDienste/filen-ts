@@ -392,6 +392,17 @@ function failureOf(error: AssistantToolError): AssistantToolFailure {
 	}
 }
 
+// What a check or a run threw, as the call's result: a failed read or request must not end the whole turn.
+function failureFrom(error: unknown, what: string): AssistantToolFailure {
+	if (error instanceof AssistantToolError) {
+		return failureOf(error)
+	}
+
+	log.warn("assistant", `${what} failed`, error)
+
+	return failureOf(new AssistantToolError(errorLabel(error)))
+}
+
 function isBlank(value: unknown): boolean {
 	return (typeof value === "string" && value.trim().length === 0) || (Array.isArray(value) && value.length === 0)
 }
@@ -601,11 +612,7 @@ export function createAssistantToolExecutor(): ToolExecutor {
 
 				return problem === undefined || problem === null ? { ok: true, args: resolved } : failureOf(new AssistantToolError(problem))
 			} catch (e) {
-				if (e instanceof AssistantToolError) {
-					return failureOf(e)
-				}
-
-				throw e
+				return failureFrom(e, `check of ${tool.name}`)
 			}
 		},
 
@@ -673,13 +680,7 @@ export function createAssistantToolExecutor(): ToolExecutor {
 					returned: [...shown.values()]
 				}
 			} catch (e) {
-				if (e instanceof AssistantToolError) {
-					return failureOf(e)
-				}
-
-				log.warn("assistant", `tool ${tool.name} failed`, e)
-
-				return failureOf(new AssistantToolError(errorLabel(e)))
+				return failureFrom(e, `tool ${tool.name}`)
 			}
 		},
 
