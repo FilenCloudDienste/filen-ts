@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { afterEach, describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import { act, useState, type RefObject } from "react"
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import "@/lib/i18n"
@@ -17,6 +17,9 @@ import { selectedObjectKey } from "@/features/spreadsheet/objects/objectSelectio
 // the selected cells, selects it and opens its editor, and an edit made there reaches the chart and comes back into
 // the panel; undoing the insert closes the editor.
 
+// A chartsheet's chart is drawn once its area has a size.
+vi.mock("@/lib/useElementSize", () => ({ useElementSize: () => ({ width: 800, height: 600 }) }))
+
 afterEach(() => {
 	cleanup()
 })
@@ -32,7 +35,8 @@ async function opened(): Promise<SheetOpened> {
 					["Pear", 5, 2],
 					["Plum", 7, 4]
 				]
-			}
+			},
+			{ name: "Notes", rows: [["Text"]] }
 		]
 	})
 	const result = await inThreadSheetHost().open(bytes, { kind: "xlsx" }, () => undefined)
@@ -44,7 +48,16 @@ async function opened(): Promise<SheetOpened> {
 	return result
 }
 
-function Harness({ open, onModel }: { open: SheetOpened; onModel: (model: SheetGridModel) => void }) {
+// `chartsheet`: the sheets are shown as chartsheets.
+function Harness({
+	open,
+	onModel,
+	chartsheet = false
+}: {
+	open: SheetOpened
+	onModel: (model: SheetGridModel) => void
+	chartsheet?: boolean
+}) {
 	const [model] = useState(() => {
 		const created = createSheetGrid(open)
 
@@ -63,7 +76,7 @@ function Harness({ open, onModel }: { open: SheetOpened; onModel: (model: SheetG
 	}))
 
 	const charts = useSheetCharts({
-		grid,
+		grid: chartsheet ? { ...grid, sheets: grid.sheets.map(sheet => ({ ...sheet, kind: "chartsheet" as const })) } : grid,
 		gridRef,
 		handle: { ...open, events: undefined } as unknown as SheetHandle,
 		canEdit: true,
@@ -76,6 +89,7 @@ function Harness({ open, onModel }: { open: SheetOpened; onModel: (model: SheetG
 				id="grid"
 				tabIndex={0}
 			/>
+			{charts.extension.overlay}
 			{charts.panel}
 		</div>
 	)
@@ -184,6 +198,166 @@ describe("charts in the sheet view", () => {
 		await waitFor(() => {
 			expect(document.activeElement?.id).toBe("grid")
 		})
+		open.session.close()
+	})
+
+	// The harness with a chart of the first sheet inserted, its editor open and the focus back in the grid.
+	async function editing(): Promise<{ open: SheetOpened; grid: SheetGridModel; sheet: number }> {
+		const open = await opened()
+		let model: SheetGridModel | null = null
+
+		render(
+			<Harness
+				open={open}
+				onModel={created => {
+					model = created
+				}}
+			/>
+		)
+
+		const grid = model as unknown as SheetGridModel
+
+		act(() => {
+			grid.select({
+				active: { row: 0, col: 0 },
+				anchor: { row: 0, col: 0 },
+				focus: { row: 3, col: 2 },
+				ranges: [{ startRow: 0, startCol: 0, endRow: 3, endCol: 2 }]
+			})
+			requestChart(grid, "column")
+		})
+		await screen.findByLabelText("Colors")
+		act(() => {
+			document.getElementById("grid")?.focus()
+		})
+
+		return { open, grid, sheet: open.info.activeSheet }
+	}
+
+	function editor(): HTMLElement | null {
+		return screen.queryByRole("complementary", { name: "Chart" })
+	}
+
+	it("stays closed when the sheet's only chart comes back", async () => {
+		const { open, grid, sheet } = await editing()
+
+		await act(async () => {
+			await grid.undo()
+		})
+		expect(grid.layout(sheet)?.extensions?.drawings).toBeUndefined()
+		expect(editor()).toBeNull()
+		await act(async () => {
+			await grid.redo()
+		})
+		expect(grid.layout(sheet)?.extensions?.drawings?.objects.length).toBe(1)
+		expect(editor()).toBeNull()
+		expect(document.activeElement?.id).toBe("grid")
+		open.session.close()
+	})
+
+	it("closes for a sheet without drawings, reads its chart no more, and stays closed on the way back", async () => {
+		const { open, grid, sheet } = await editing()
+		const other = open.info.sheets[1]?.id ?? -1
+		const query = vi.spyOn(open.session, "query")
+
+		await act(async () => {
+			await grid.showSheet(other)
+		})
+		await waitFor(() => {
+			expect(editor()).toBeNull()
+		})
+		await act(async () => {
+			await grid.command({
+				type: "cells.set",
+				sheet: other,
+				cells: { rows: Uint32Array.of(0), cols: Uint16Array.of(0), inputs: ["x"] }
+			})
+		})
+		expect(query.mock.calls.filter(([name]) => name === "chart.get")).toEqual([])
+		await act(async () => {
+			await grid.showSheet(sheet)
+		})
+		expect(grid.getSnapshot().sheet).toBe(sheet)
+		expect(editor()).toBeNull()
+		expect(document.activeElement?.id).toBe("grid")
+		open.session.close()
+	})
+
+	it("shows a refused bound's old value, and applies the same text once it can", async () => {
+		const { open, grid } = await editing()
+		const field = (name: string): HTMLInputElement => screen.getByLabelText<HTMLInputElement>(name)
+		const enter = (name: string, text: string): void => {
+			fireEvent.change(field(name), { target: { value: text } })
+			fireEvent.keyDown(field(name), { key: "Enter" })
+		}
+		const refusals: string[] = []
+
+		grid.setRefusalHandler(refusal => {
+			refusals.push(refusal.reason)
+		})
+		enter("Maximum", "100")
+		await waitFor(async () => {
+			const got = await open.session.query("chart.get", { sheet: open.info.activeSheet, part: "xl/charts/chart1.xml" })
+
+			expect(got?.info.axes.some(axis => axis.max === 100)).toBe(true)
+		})
+		enter("Minimum", "200")
+		await waitFor(() => {
+			expect(field("Minimum").value).toBe("")
+		})
+		expect(refusals).toEqual(["chartValue"])
+		enter("Maximum", "300")
+		enter("Minimum", "200")
+		await waitFor(async () => {
+			const got = await open.session.query("chart.get", { sheet: open.info.activeSheet, part: "xl/charts/chart1.xml" })
+
+			expect(got?.info.axes.some(axis => axis.min === 200 && axis.max === 300)).toBe(true)
+		})
+		open.session.close()
+	})
+
+	it("restores a field whose edit failed", async () => {
+		const { open, grid } = await editing()
+		const maximum = screen.getByLabelText<HTMLInputElement>("Maximum")
+
+		vi.spyOn(grid, "command").mockRejectedValueOnce(new Error("worker gone"))
+		fireEvent.change(maximum, { target: { value: "100" } })
+		fireEvent.keyDown(maximum, { key: "Enter" })
+		await waitFor(() => {
+			expect(maximum.value).toBe("")
+		})
+		open.session.close()
+	})
+
+	it("edits a chartsheet's chart, with no selection to add a series from", async () => {
+		const open = await opened()
+		const sheet = open.info.activeSheet
+		const inserted = await open.session.command({
+			type: "chart.insert",
+			sheet,
+			range: { startRow: 0, startCol: 0, endRow: 3, endCol: 2 },
+			chart: "column",
+			placement: { from: { row: 0, col: 4, rowOff: 0, colOff: 0 } }
+		})
+
+		expect(inserted.ok).toBe(true)
+
+		const query = open.session.query.bind(open.session)
+
+		vi.spyOn(open.session, "query").mockImplementation(((name: "chart.get", request: never) =>
+			(name as string) === "chart.sheet"
+				? Promise.resolve({ part: "xl/charts/chart1.xml", width: 5_486_400, height: 3_657_600 })
+				: query(name, request)) as typeof open.session.query)
+		render(
+			<Harness
+				open={open}
+				onModel={() => undefined}
+				chartsheet
+			/>
+		)
+		fireEvent.doubleClick(await screen.findByRole("button", { name: "Edit chart…" }))
+		await screen.findByLabelText("Colors")
+		expect(screen.getByRole<HTMLButtonElement>("button", { name: "Add series from selection" }).disabled).toBe(true)
 		open.session.close()
 	})
 })

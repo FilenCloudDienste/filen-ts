@@ -132,9 +132,12 @@ function ChartFormatDialog({ editor, target, onClose }: { editor: PresentationRi
 					state={{ status: "ready", info, readOnly: false }}
 					canEdit
 					selection={undefined}
-					onEdit={edit => {
-						void editor.command(chartEditOp(target, edit))
-					}}
+					onEdit={edit =>
+						editor.command(chartEditOp(target, edit)).then(
+							result => result.ok,
+							() => false
+						)
+					}
 					onClose={onClose}
 				/>
 			</DialogContent>

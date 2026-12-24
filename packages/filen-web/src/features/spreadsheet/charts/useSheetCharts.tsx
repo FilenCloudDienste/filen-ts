@@ -108,7 +108,7 @@ export function useSheetCharts({ grid, gridRef, handle, canEdit, text }: SheetCh
 	}, [session, chartsheet, grid.sheet])
 
 	// The chart left the sheet on show (deleted, undone, another sheet): its editor closes.
-	if (open !== null && drawings !== undefined && shownPart === null) setOpen(null)
+	if (open !== null && grid.layout !== null && shownPart === null) setOpen(null)
 
 	// Where the editor was opened from (a chartsheet's chart), and each time it closed.
 	const opener = useRef<HTMLElement | null>(null)
@@ -205,11 +205,16 @@ export function useSheetCharts({ grid, gridRef, handle, canEdit, text }: SheetCh
 		[model]
 	)
 
-	const edit = (change: SheetChartEdit): void => {
-		if (open === null) return
+	// Whether the edit was made (a refusal is told by the model's onRefusal).
+	const edit = (change: SheetChartEdit): Promise<boolean> => {
+		if (open === null) return Promise.resolve(false)
 
 		void model.intent()
-		void model.command({ type: "chart.edit", sheet: open.sheet, part: open.part, edit: change })
+
+		return model.command({ type: "chart.edit", sheet: open.sheet, part: open.part, edit: change }).then(
+			result => result.ok,
+			() => false
+		)
 	}
 
 	const renderChart = (object: SheetDrawingObject, width: number, height: number, scale = 1): ReactNode =>
@@ -296,7 +301,7 @@ export function useSheetCharts({ grid, gridRef, handle, canEdit, text }: SheetCh
 					part={open.part}
 					state={panelState}
 					canEdit={canEdit}
-					selection={grid.selection.ranges[0]}
+					selection={chartsheet ? undefined : grid.selection.ranges[0]}
 					onEdit={edit}
 					onClose={() => {
 						setOpen(null)

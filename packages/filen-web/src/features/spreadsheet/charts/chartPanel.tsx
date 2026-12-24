@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react"
+import { useEffect, useRef, useState, type ChangeEvent, type KeyboardEvent, type ReactNode } from "react"
 import { useTranslation } from "react-i18next"
 import { ArrowDownIcon, ArrowUpIcon, ChevronDownIcon, PlusIcon, Trash2Icon, XIcon } from "lucide-react"
 import type { SheetId, SheetRange } from "@filen/office/core/sheet"
@@ -13,12 +13,15 @@ import type {
 	ChartSeriesInfo,
 	SheetChartEdit
 } from "@filen/office/react/sheet/charts"
+import { cn } from "@filen/shared"
+import { isImeKeydown } from "@filen/shared/keymap"
 import { Button } from "@/components/ui/button"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import { Field, FieldDescription, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { FIELD_CONTROL_CLASS } from "@/components/ui/surface"
 import { Switch } from "@/components/ui/switch"
 import { TooltipIconButton } from "@/components/ui/tooltipIconButton"
 import { DocxColorGrid } from "@/features/office/components/officeColorGrid"
@@ -51,15 +54,19 @@ import { STANDARD_SHEET_SWATCHES } from "@/features/spreadsheet/toolbar/toolbar.
 
 // The chart editor beside the grid: the chart's type, its series and the cells they read, its axes,
 // and its title, legend and data labels. Every change is one edit the grid's chart shows at once and one undo step;
-// text fields apply on Enter or when they lose focus. A chart holding what the editor cannot change shows read-only.
-// Series edits name their series by its id (c:idx), so a click sent before the panel read the chart again acts on the
-// series it was meant for. Opened, the panel takes focus at its heading.
+// text fields apply on Enter or when they lose focus, and show the chart's value again when an edit is refused. A chart
+// holding what the editor cannot change shows read-only. Series edits name their series by its id (c:idx), so a click
+// sent before the panel read the chart again acts on the series it was meant for. Opened, the panel takes focus at its
+// heading.
 
 export type ChartPanelState =
 	| { readonly status: "loading" }
 	| { readonly status: "gone" }
 	// `lookFixed`: the file cannot hold an edit of the series' look or the chart style (its controls are not shown).
 	| { readonly status: "ready"; readonly info: ChartInfo; readonly readOnly: boolean; readonly lookFixed?: boolean }
+
+// Sends an edit. Its answer, when it has one, resolves to false for an edit refused or failed, and never rejects.
+type EditHandler = ((edit: SheetChartEdit) => void) | ((edit: SheetChartEdit) => Promise<boolean>)
 
 export interface ChartPanelProps {
 	readonly sheet: SheetId
@@ -68,7 +75,7 @@ export interface ChartPanelProps {
 	readonly canEdit: boolean
 	// The grid's selected range (a new series' values).
 	readonly selection: SheetRange | undefined
-	readonly onEdit: (edit: SheetChartEdit) => void
+	readonly onEdit: EditHandler
 	readonly onClose: () => void
 }
 
@@ -170,6 +177,7 @@ function TextField({
 	placeholder,
 	hint,
 	mono,
+	multiline,
 	disabled,
 	onCommit
 }: {
@@ -179,70 +187,93 @@ function TextField({
 	placeholder?: string
 	hint?: string
 	mono?: boolean
+	// Text of several lines: Shift+Enter adds one.
+	multiline?: boolean
 	disabled: boolean
-	onCommit: (text: string) => void
+	onCommit: (text: string) => ReturnType<EditHandler>
 }) {
-	const [draft, setDraft] = useState(value)
+	// What was typed; null shows the chart's value.
+	const [draft, setDraft] = useState<string | null>(null)
 	const [shown, setShown] = useState(value)
 	// What was last sent and has not come back as the chart's value yet: Enter then blur sends it once.
 	const [sent, setSent] = useState<string | null>(null)
+	const text = draft ?? value
 
 	// The chart's value changed (this edit landed, an undo, another field): the field shows it.
 	if (shown !== value) {
 		setShown(value)
-		setDraft(value)
+		setDraft(null)
 		setSent(null)
 	}
 
 	const commit = (): void => {
-		if (draft === value || draft === sent) return
+		if (text === value || text === sent) return
 
-		setSent(draft)
-		onCommit(draft)
+		setSent(text)
+
+		void Promise.resolve(onCommit(text)).then(ok => {
+			if (ok !== false) return
+
+			// Refused: the chart's value again, unless something else was typed or sent since.
+			setDraft(current => (current === text ? null : current))
+			setSent(current => (current === text ? null : current))
+		})
+	}
+
+	const control = {
+		id,
+		value: text,
+		disabled,
+		placeholder,
+		spellCheck: false,
+		autoComplete: "off",
+		onChange: (event: ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+			setDraft(event.target.value)
+		},
+		onBlur: commit,
+		onKeyDown: (event: KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+			if (isImeKeydown(event.nativeEvent)) {
+				// The input method's own key: it neither applies the field nor closes the panel.
+				event.stopPropagation()
+			} else if (event.key === "Enter" && !(multiline === true && event.shiftKey)) {
+				event.preventDefault()
+				commit()
+			} else if (event.key === "Escape" && text !== value) {
+				event.preventDefault()
+				event.stopPropagation()
+				setDraft(null)
+				setSent(null)
+			}
+		}
 	}
 
 	return (
 		<Field>
 			<FieldLabel htmlFor={id}>{label}</FieldLabel>
-			<Input
-				id={id}
-				value={draft}
-				disabled={disabled}
-				placeholder={placeholder}
-				spellCheck={false}
-				autoComplete="off"
-				className={mono === true ? "font-mono" : undefined}
-				onChange={event => {
-					setDraft(event.target.value)
-				}}
-				onBlur={commit}
-				onKeyDown={(event: KeyboardEvent<HTMLInputElement>) => {
-					if (event.key === "Enter") {
-						event.preventDefault()
-						commit()
-					} else if (event.key === "Escape" && draft !== value) {
-						event.preventDefault()
-						event.stopPropagation()
-						setDraft(value)
-					}
-				}}
-			/>
+			{multiline === true ? (
+				<textarea
+					{...control}
+					rows={text.split("\n").length}
+					className={cn(
+						"field-sizing-content min-h-8 w-full resize-none px-2.5 py-1 text-base leading-5.5 placeholder:text-muted-foreground disabled:pointer-events-none md:text-sm",
+						FIELD_CONTROL_CLASS
+					)}
+				/>
+			) : (
+				<Input
+					{...control}
+					className={mono === true ? "font-mono" : undefined}
+				/>
+			)}
 			{hint === undefined ? null : <FieldDescription>{hint}</FieldDescription>}
 		</Field>
 	)
 }
 
-function PlotFields({
-	plot,
-	combo,
-	disabled,
-	onEdit
-}: {
-	plot: ChartPlotInfo
-	combo: boolean
-	disabled: boolean
-	onEdit: (edit: SheetChartEdit) => void
-}) {
+// The layout of a 3-D column or bar chart whose series stand in depth: shown as such, not offered to other charts.
+const STANDARD_GROUPING = { value: "standard", key: "previewSheetChartGroupingStandard" } as const
+
+function PlotFields({ plot, combo, disabled, onEdit }: { plot: ChartPlotInfo; combo: boolean; disabled: boolean; onEdit: EditHandler }) {
 	const { t } = useTranslation("preview")
 	const types = combo ? SHEET_CHART_TYPES.filter(entry => COMBO_TYPES.has(entry.value)) : SHEET_CHART_TYPES
 	const groupings = groupingOptions(plot.type)
@@ -263,7 +294,7 @@ function PlotFields({
 				options={types}
 				disabled={disabled}
 				onChange={type => {
-					onEdit({ kind: "type", plot: plot.index, type })
+					void onEdit({ kind: "type", plot: plot.index, type })
 				}}
 			/>
 			{groupings.length === 0 || plot.grouping === null ? null : (
@@ -271,10 +302,14 @@ function PlotFields({
 					id={`${id}-grouping`}
 					label={t("previewSheetChartGrouping")}
 					value={plot.grouping}
-					options={groupings}
+					options={
+						plot.grouping === "standard" && !groupings.some(option => option.value === "standard")
+							? [...groupings, STANDARD_GROUPING]
+							: groupings
+					}
 					disabled={disabled}
 					onChange={grouping => {
-						if (sheetEditableType(plot.type)) onEdit({ kind: "type", plot: plot.index, type: plot.type, grouping })
+						if (sheetEditableType(plot.type)) void onEdit({ kind: "type", plot: plot.index, type: plot.type, grouping })
 					}}
 				/>
 			)}
@@ -298,7 +333,7 @@ function SeriesFields({
 	count: number
 	disabled: boolean
 	lookFixed: boolean
-	onEdit: (edit: SheetChartEdit) => void
+	onEdit: EditHandler
 	onRemove: () => void
 }) {
 	const { t } = useTranslation("preview")
@@ -323,7 +358,7 @@ function SeriesFields({
 						label={t("previewSheetChartSeriesUp")}
 						disabled={disabled || position === 0}
 						onClick={() => {
-							onEdit({ kind: "series.move", series: series.index, id: series.idx, to: position - 1 })
+							void onEdit({ kind: "series.move", series: series.index, id: series.idx, to: position - 1 })
 						}}
 					>
 						<ArrowUpIcon />
@@ -332,7 +367,7 @@ function SeriesFields({
 						label={t("previewSheetChartSeriesDown")}
 						disabled={disabled || position === count - 1}
 						onClick={() => {
-							onEdit({ kind: "series.move", series: series.index, id: series.idx, to: position + 1 })
+							void onEdit({ kind: "series.move", series: series.index, id: series.idx, to: position + 1 })
 						}}
 					>
 						<ArrowDownIcon />
@@ -352,7 +387,7 @@ function SeriesFields({
 				value={series.nameRef === null ? series.name : `=${series.nameRef}`}
 				disabled={disabled}
 				onCommit={text => {
-					onEdit({ kind: "series.set", series: series.index, id: series.idx, name: text === "" ? null : text })
+					return onEdit({ kind: "series.set", series: series.index, id: series.idx, name: text === "" ? null : text })
 				}}
 			/>
 			<TextField
@@ -362,7 +397,7 @@ function SeriesFields({
 				mono
 				disabled={disabled}
 				onCommit={text => {
-					onEdit({ kind: "series.set", series: series.index, id: series.idx, values: text })
+					return onEdit({ kind: "series.set", series: series.index, id: series.idx, values: text })
 				}}
 			/>
 			<TextField
@@ -373,7 +408,12 @@ function SeriesFields({
 				mono
 				disabled={disabled}
 				onCommit={text => {
-					onEdit({ kind: "series.set", series: series.index, id: series.idx, categories: text.trim() === "" ? null : text })
+					return onEdit({
+						kind: "series.set",
+						series: series.index,
+						id: series.idx,
+						categories: text.trim() === "" ? null : text
+					})
 				}}
 			/>
 			{lookFixed ? null : (
@@ -478,7 +518,7 @@ function SeriesLook({
 	series: ChartSeriesInfo
 	plot: ChartPlotInfo
 	disabled: boolean
-	onEdit: (edit: SheetChartEdit) => void
+	onEdit: EditHandler
 }) {
 	const { t } = useTranslation("preview")
 	const look = seriesLook(plot)
@@ -486,8 +526,8 @@ function SeriesLook({
 	const { format } = series
 	const trendline = series.trendlines[0] ?? null
 	const errorBars = valueErrorBars(series, plot)
-	const formatEdit = (patch: ChartSeriesFormatPatch): void => {
-		onEdit({ kind: "series.format", series: series.index, id: series.idx, format: patch })
+	const formatEdit = (patch: ChartSeriesFormatPatch): ReturnType<EditHandler> => {
+		return onEdit({ kind: "series.format", series: series.index, id: series.idx, format: patch })
 	}
 
 	if (!look.color && !look.line && !look.trendline && !look.errorBars) return null
@@ -505,7 +545,7 @@ function SeriesLook({
 						color={format.color}
 						disabled={disabled}
 						onPick={color => {
-							formatEdit({ color })
+							void formatEdit({ color })
 						}}
 					/>
 				) : null}
@@ -518,7 +558,7 @@ function SeriesLook({
 							options={DASH_OPTIONS}
 							disabled={disabled}
 							onChange={dash => {
-								formatEdit({ dash: dash === "auto" ? null : dash })
+								void formatEdit({ dash: dash === "auto" ? null : dash })
 							}}
 						/>
 						<TextField
@@ -528,7 +568,7 @@ function SeriesLook({
 							placeholder={t("previewSheetChartAuto")}
 							disabled={disabled}
 							onCommit={text => {
-								formatEdit({ width: numberEdit(text) })
+								return formatEdit({ width: numberEdit(text) })
 							}}
 						/>
 					</div>
@@ -542,7 +582,7 @@ function SeriesLook({
 							options={MARKER_OPTIONS}
 							disabled={disabled}
 							onChange={marker => {
-								formatEdit({ marker: marker === "auto" ? null : marker })
+								void formatEdit({ marker: marker === "auto" ? null : marker })
 							}}
 						/>
 						<TextField
@@ -552,7 +592,7 @@ function SeriesLook({
 							placeholder={t("previewSheetChartAuto")}
 							disabled={disabled}
 							onCommit={text => {
-								formatEdit({ markerSize: numberEdit(text) })
+								return formatEdit({ markerSize: numberEdit(text) })
 							}}
 						/>
 					</div>
@@ -566,7 +606,7 @@ function SeriesLook({
 							options={TRENDLINE_OPTIONS}
 							disabled={disabled}
 							onChange={type => {
-								onEdit({
+								void onEdit({
 									kind: "series.trendline",
 									series: series.index,
 									id: series.idx,
@@ -586,7 +626,7 @@ function SeriesLook({
 								onCommit={text => {
 									const value = numberEdit(text) ?? 2
 
-									onEdit({
+									return onEdit({
 										kind: "series.trendline",
 										series: series.index,
 										id: series.idx,
@@ -613,7 +653,7 @@ function SeriesLook({
 										placeholder="0"
 										disabled={disabled}
 										onCommit={text => {
-											onEdit({
+											return onEdit({
 												kind: "series.trendline",
 												series: series.index,
 												id: series.idx,
@@ -643,7 +683,7 @@ function SeriesLook({
 							onChange={valueType => {
 								if (valueType === "cust") return
 
-								onEdit({
+								void onEdit({
 									kind: "series.errorBars",
 									series: series.index,
 									id: series.idx,
@@ -664,7 +704,7 @@ function SeriesLook({
 										options={ERROR_DIRECTION_OPTIONS}
 										disabled={disabled}
 										onChange={type => {
-											onEdit({
+											void onEdit({
 												kind: "series.errorBars",
 												series: series.index,
 												id: series.idx,
@@ -686,7 +726,7 @@ function SeriesLook({
 											onCommit={text => {
 												const value = numberEdit(text)
 
-												onEdit({
+												return onEdit({
 													kind: "series.errorBars",
 													series: series.index,
 													id: series.idx,
@@ -707,7 +747,7 @@ function SeriesLook({
 									checked={errorBars.endCap}
 									disabled={disabled}
 									onChange={endCap => {
-										onEdit({
+										void onEdit({
 											kind: "series.errorBars",
 											series: series.index,
 											id: series.idx,
@@ -738,19 +778,19 @@ function AxisFields({
 	axis: ChartAxisInfo
 	axes: readonly ChartAxisInfo[]
 	disabled: boolean
-	onEdit: (edit: SheetChartEdit) => void
+	onEdit: EditHandler
 }) {
 	const { t } = useTranslation("preview")
 	const id = `chart-axis-${String(axis.id)}`
 	const scaled = axis.kind === "val" || axis.kind === "date"
-	const patch = (value: ChartAxisPatch): void => {
-		onEdit({ kind: "axis", axis: axis.id, patch: value })
+	const patch = (value: ChartAxisPatch): ReturnType<EditHandler> => {
+		return onEdit({ kind: "axis", axis: axis.id, patch: value })
 	}
 	const bound = (key: "min" | "max" | "major") => (text: string) => {
 		const value = numberField(text)
 
 		// Text that is no number is refused by the session, as Excel's own field refuses it.
-		patch({ [key]: value === undefined ? Number.NaN : value })
+		return patch({ [key]: value === undefined ? Number.NaN : value })
 	}
 
 	return (
@@ -762,16 +802,17 @@ function AxisFields({
 				checked={axis.visible}
 				disabled={disabled}
 				onChange={visible => {
-					patch({ visible })
+					void patch({ visible })
 				}}
 			/>
 			<TextField
 				id={`${id}-title`}
 				label={t("previewSheetChartAxisTitle")}
 				value={axis.title ?? ""}
+				multiline
 				disabled={disabled}
 				onCommit={text => {
-					patch({ title: text === "" ? null : text })
+					return patch({ title: text === "" ? null : text })
 				}}
 			/>
 			{scaled ? (
@@ -810,7 +851,7 @@ function AxisFields({
 				mono
 				disabled={disabled}
 				onCommit={text => {
-					patch({ format: text === "" ? null : text })
+					return patch({ format: text === "" ? null : text })
 				}}
 			/>
 			<Toggle
@@ -819,7 +860,7 @@ function AxisFields({
 				checked={axis.majorGridlines}
 				disabled={disabled}
 				onChange={gridlines => {
-					patch({ gridlines })
+					void patch({ gridlines })
 				}}
 			/>
 		</fieldset>
@@ -828,15 +869,7 @@ function AxisFields({
 
 const NO_LABELS: ChartLabels = { value: false, category: false, series: false, percent: false, position: null }
 
-function LabelFields({
-	plots,
-	disabled,
-	onEdit
-}: {
-	plots: readonly ChartPlotInfo[]
-	disabled: boolean
-	onEdit: (edit: SheetChartEdit) => void
-}) {
+function LabelFields({ plots, disabled, onEdit }: { plots: readonly ChartPlotInfo[]; disabled: boolean; onEdit: EditHandler }) {
 	const { t } = useTranslation("preview")
 	const first = plots.flatMap(plot => plot.series.map(series => series.labels ?? plot.labels)).find(labels => labels !== null) ?? null
 	const labels = first ?? NO_LABELS
@@ -845,7 +878,7 @@ function LabelFields({
 	const set = (next: ChartLabels): void => {
 		const shown = next.value || next.category || next.series || next.percent
 
-		onEdit({ kind: "labels", plot: null, labels: shown ? next : null })
+		void onEdit({ kind: "labels", plot: null, labels: shown ? next : null })
 	}
 	const flags: readonly { readonly key: "value" | "category" | "series" | "percent"; readonly label: PreviewKey }[] = [
 		{ key: "value", label: "previewSheetChartLabelValue" },
@@ -954,7 +987,7 @@ export function ChartPanel(props: ChartPanelProps) {
 								options={COLOR_SCHEMES}
 								disabled={disabled}
 								onChange={column => {
-									onEdit({ kind: "style", style: styleWithColumn(info.style, column) })
+									void onEdit({ kind: "style", style: styleWithColumn(info.style, column) })
 								}}
 							/>
 							<p className="text-xs text-muted-foreground">{t("previewSheetChartColorsHint")}</p>
@@ -977,7 +1010,7 @@ export function ChartPanel(props: ChartPanelProps) {
 								if (removed.current.ids.has(entry.idx)) return
 
 								removed.current.ids.add(entry.idx)
-								onEdit({ kind: "series.remove", series: entry.index, id: entry.idx })
+								void onEdit({ kind: "series.remove", series: entry.index, id: entry.idx })
 							}}
 						/>
 					))}
@@ -985,7 +1018,7 @@ export function ChartPanel(props: ChartPanelProps) {
 						variant="outline"
 						disabled={disabled || addTo < 0 || values === null}
 						onClick={() => {
-							if (values !== null) onEdit({ kind: "series.add", plot: addTo, name: null, categories: null, values })
+							if (values !== null) void onEdit({ kind: "series.add", plot: addTo, name: null, categories: null, values })
 						}}
 					>
 						<PlusIcon data-icon="inline-start" />
@@ -1012,7 +1045,7 @@ export function ChartPanel(props: ChartPanelProps) {
 						checked={info.title !== null}
 						disabled={disabled}
 						onChange={show => {
-							onEdit({ kind: "title", text: show ? "" : null })
+							void onEdit({ kind: "title", text: show ? "" : null })
 						}}
 					/>
 					{info.title === null ? null : (
@@ -1021,9 +1054,10 @@ export function ChartPanel(props: ChartPanelProps) {
 							label={t("previewSheetChartTitle")}
 							value={info.title}
 							placeholder={t("previewSheetChartTitleAuto")}
+							multiline
 							disabled={disabled}
 							onCommit={text => {
-								onEdit({ kind: "title", text })
+								return onEdit({ kind: "title", text })
 							}}
 						/>
 					)}
@@ -1034,7 +1068,7 @@ export function ChartPanel(props: ChartPanelProps) {
 						options={LEGEND_OPTIONS}
 						disabled={disabled}
 						onChange={position => {
-							onEdit({ kind: "legend", position: position === "none" ? null : position })
+							void onEdit({ kind: "legend", position: position === "none" ? null : position })
 						}}
 					/>
 					<LabelFields

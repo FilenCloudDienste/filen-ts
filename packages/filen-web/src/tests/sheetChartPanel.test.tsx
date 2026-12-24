@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react"
 import "@/lib/i18n"
 import type { ChartInfo, SheetChartEdit } from "@filen/office/react/sheet/charts"
 import { ChartPanel } from "@/features/spreadsheet/charts/chartPanel"
@@ -305,7 +305,216 @@ describe("chart editor panel", () => {
 	})
 })
 
+// The panel with each edit's answer given by the test (false: refused).
+function answered(info: ChartInfo = INFO) {
+	const edits: SheetChartEdit[] = []
+	const answers: ((ok: boolean) => void)[] = []
+	const onClose = vi.fn()
+	const view = (shown: ChartInfo) => (
+		<ChartPanel
+			sheet={1}
+			part="xl/charts/chart1.xml"
+			state={{ status: "ready", info: shown, readOnly: false }}
+			canEdit
+			selection={undefined}
+			onEdit={edit => {
+				edits.push(edit)
+
+				return new Promise<boolean>(resolve => {
+					answers.push(resolve)
+				})
+			}}
+			onClose={onClose}
+		/>
+	)
+	const { rerender } = render(view(info))
+
+	return {
+		edits,
+		onClose,
+		show: (shown: ChartInfo) => {
+			rerender(view(shown))
+		},
+		answer: async (at: number, ok: boolean) => {
+			await act(async () => {
+				answers[at]?.(ok)
+				await Promise.resolve()
+			})
+		}
+	}
+}
+
+function send(field: HTMLElement, text: string): void {
+	fireEvent.change(field, { target: { value: text } })
+	fireEvent.keyDown(field, { key: "Enter" })
+	fireEvent.blur(field)
+}
+
+describe("chart editor refusals", () => {
+	it("shows the chart's value again after a refusal, and sends the same text when it is entered again", async () => {
+		const { edits, answer } = answered()
+		const minimum = screen.getByLabelText<HTMLInputElement>("Minimum")
+
+		send(minimum, "200")
+		expect(edits.length).toBe(1)
+		expect(minimum.value).toBe("200")
+		await answer(0, false)
+		expect(minimum.value).toBe("0")
+		fireEvent.blur(minimum)
+		expect(edits.length).toBe(1)
+		send(minimum, "200")
+		expect(edits).toEqual([
+			{ kind: "axis", axis: 222, patch: { min: 200 } },
+			{ kind: "axis", axis: 222, patch: { min: 200 } }
+		])
+	})
+
+	it("restores every text field a refused edit came from", async () => {
+		const [plot] = INFO.plots
+		const [sold, kept] = plot?.series ?? []
+
+		if (plot === undefined || sold === undefined || kept === undefined) throw new Error("no series")
+
+		// A polynomial trendline and error amounts on a line series: every kind of text field is shown.
+		const line = { ...plot, element: "lineChart", type: "line", grouping: "standard", filled: false, series: [kept] } as const
+		const { edits, answer } = answered({ ...INFO, plots: [line] })
+
+		fireEvent.click(screen.getByRole("button", { name: "Format" }))
+
+		const fields = [...document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("aside input[id], aside textarea[id]")].filter(
+			field => field.id.startsWith("chart-") && !field.id.endsWith("-hidden-input") && field.type !== "checkbox"
+		)
+
+		// Name, values, categories, width, marker size, order, forward, backward, amount; two axes' title and format, the
+		// value axis' three bounds; the chart title.
+		expect(fields.length).toBe(17)
+
+		for (const [index, field] of fields.entries()) {
+			const before = field.value
+
+			send(field, "7")
+			expect(edits.length).toBe(index + 1)
+			await answer(index, false)
+			expect(field.value).toBe(before)
+		}
+	})
+
+	it("keeps text typed while a refused edit was on its way", async () => {
+		const { edits, answer } = answered()
+		const minimum = screen.getByLabelText<HTMLInputElement>("Minimum")
+
+		send(minimum, "200")
+		fireEvent.change(minimum, { target: { value: "20" } })
+		await answer(0, false)
+		expect(minimum.value).toBe("20")
+		fireEvent.blur(minimum)
+		expect(edits.at(-1)).toEqual({ kind: "axis", axis: 222, patch: { min: 20 } })
+	})
+
+	it("shows the chart's value of now, not the one the refused edit started from", async () => {
+		const { answer, show } = answered()
+		const minimum = screen.getByLabelText<HTMLInputElement>("Minimum")
+
+		send(minimum, "200")
+		show({ ...INFO, axes: INFO.axes.map(axis => (axis.id === 222 ? { ...axis, min: 5 } : axis)) })
+		fireEvent.change(minimum, { target: { value: "200" } })
+		await answer(0, false)
+		expect(minimum.value).toBe("5")
+	})
+
+	it("sends a text entered again after Escape took it back", () => {
+		const { edits } = answered()
+		const minimum = screen.getByLabelText<HTMLInputElement>("Minimum")
+
+		send(minimum, "200")
+		fireEvent.keyDown(minimum, { key: "Escape" })
+		expect(minimum.value).toBe("0")
+		send(minimum, "200")
+		expect(edits.length).toBe(2)
+	})
+})
+
+describe("chart editor titles", () => {
+	const lines: ChartInfo = {
+		...INFO,
+		title: "Sales\n2024",
+		axes: INFO.axes.map(axis => (axis.id === 222 ? { ...axis, title: "Count\nper year" } : axis))
+	}
+
+	it("keeps the line breaks of the chart title and the axis titles", () => {
+		const { edits } = panel(false, lines)
+		const title = screen.getByLabelText<HTMLTextAreaElement>("Chart title")
+		const axis = within(screen.getByRole("group", { name: "Vertical axis" })).getByLabelText<HTMLTextAreaElement>("Axis title")
+
+		expect(title.value).toBe("Sales\n2024")
+		expect(title.rows).toBe(2)
+		expect(axis.value).toBe("Count\nper year")
+		send(title, title.value.replace("2024", "2025"))
+		send(axis, axis.value.replace("year", "month"))
+		expect(edits).toEqual([
+			{ kind: "title", text: "Sales\n2025" },
+			{ kind: "axis", axis: 222, patch: { title: "Count\nper month" } }
+		])
+	})
+
+	it("adds a line on Shift+Enter rather than applying the title", () => {
+		const { edits } = panel()
+		const title = screen.getByLabelText<HTMLTextAreaElement>("Chart title")
+
+		expect(title.tagName).toBe("TEXTAREA")
+		expect(title.rows).toBe(1)
+		fireEvent.change(title, { target: { value: "Fruit sold" } })
+		// Not prevented: the field adds the line.
+		expect(fireEvent.keyDown(title, { key: "Enter", shiftKey: true })).toBe(true)
+		expect(edits).toEqual([])
+		expect(fireEvent.keyDown(title, { key: "Enter" })).toBe(false)
+		expect(edits).toEqual([{ kind: "title", text: "Fruit sold" }])
+	})
+
+	it("leaves an input method's keys to it, in every text field", () => {
+		const { edits, onClose } = panel()
+
+		for (const field of [
+			screen.getByLabelText<HTMLTextAreaElement>("Chart title"),
+			screen.getByLabelText<HTMLInputElement>("Minimum")
+		]) {
+			fireEvent.change(field, { target: { value: "12" } })
+			fireEvent.keyDown(field, { key: "Enter", isComposing: true })
+			// Safari's Enter confirming the composition.
+			fireEvent.keyDown(field, { key: "Enter", keyCode: 229 })
+			fireEvent.keyDown(field, { key: "Escape", isComposing: true })
+			expect(field.value).toBe("12")
+		}
+
+		expect(edits).toEqual([])
+		expect(onClose).not.toHaveBeenCalled()
+	})
+})
+
 describe("chart editor choices", () => {
+	it("names the layout of a 3-D column chart whose series stand in depth, and offers it only there", () => {
+		const [plot] = INFO.plots
+
+		if (plot === undefined) throw new Error("no plot")
+
+		panel(false, { ...INFO, plots: [{ ...plot, element: "bar3DChart", threeD: true, grouping: "standard" }] })
+
+		const layout = screen.getByLabelText("Layout")
+
+		expect(within(layout).getByText("Standard")).toBeTruthy()
+		fireEvent.click(layout)
+		expect(screen.getAllByRole("option").map(option => [option.textContent, option.getAttribute("aria-selected")])).toEqual([
+			["Clustered", "false"],
+			["Stacked", "false"],
+			["100% stacked", "false"],
+			["Standard", "true"]
+		])
+		cleanup()
+		panel()
+		fireEvent.click(screen.getByLabelText("Layout"))
+		expect(screen.getAllByRole("option").map(option => option.textContent)).toEqual(["Clustered", "Stacked", "100% stacked"])
+	})
+
 	it("offers the layouts and label positions each type allows", () => {
 		expect(groupingOptions("bar").map(option => option.value)).toEqual(["clustered", "stacked", "percentStacked"])
 		expect(groupingOptions("pie")).toEqual([])
