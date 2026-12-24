@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest"
 import {
 	HLC_SPAN,
 	buildContinueWatchingRow,
+	classifyVideoLibrary,
 	itemKey,
 	selectContinueWatching,
 	selectLatestEpisodes,
@@ -28,7 +29,8 @@ import {
 	decodeCatalog,
 	encodeCatalog
 } from "@/workers/videoIndex/catalogFile.logic"
-import type { VideoHomeItem, VideoTitleView } from "@/workers/videoIndex/view.logic"
+import type { IndexFile } from "@/workers/videoIndex/rootIndex.logic"
+import { LibraryFiles, buildTitlesSteps, type VideoHomeItem, type VideoTitleView } from "@/workers/videoIndex/view.logic"
 import {
 	HOME_ROOT_ROW_CARDS,
 	HOME_ROW_MAX_CARDS,
@@ -375,6 +377,100 @@ describe("library catalog", () => {
 
 		expect(catalog.diff(library.titles, rotated, NO_ART)).toEqual({ changed: true, titles: [] })
 		expect(catalog.diff(library.titles.slice(1), items, NO_ART).titles).toEqual([library.titles[0]?.id])
+	})
+
+	it("names a title whose nfo was saved again, not one whose video, subtitle or show nfo was", () => {
+		const dirs = [
+			{ uuid: "heat", parent: "root", name: "Heat (1995)" },
+			{ uuid: "lost", parent: "root", name: "Lost" },
+			{ uuid: "s1", parent: "lost", name: "Season 1" }
+		]
+		const names: [parent: string, name: string][] = [
+			["heat", "Heat (1995).mkv"],
+			["heat", "Heat (1995).en.srt"],
+			["heat", "movie.nfo"],
+			["lost", "tvshow.nfo"],
+			["s1", "Lost S01E01.mkv"],
+			["s1", "Lost S01E01.nfo"]
+		]
+		// The library after `saved` got a new version: a new uuid under the same stable uuid.
+		const titlesAfter = (saved: string | null): VideoTitleView[] => {
+			const files = names.map(([parent, name]): IndexFile => ({
+				uuid: name === saved ? `${name}-u2` : `${name}-u1`,
+				stableUuid: name,
+				parent,
+				name,
+				size: 2_000_000_000,
+				metaSize: 2_000_000_000,
+				chunks: 2,
+				timestamp: 1,
+				created: 1,
+				modified: 1,
+				dateAdded: 1,
+				tombstoneAt: 0,
+				tombstoneWalks: 0,
+				key: "",
+				keyVersion: 3,
+				mime: "",
+				region: "",
+				bucket: "",
+				canMakeThumbnail: false,
+				favorited: false
+			}))
+			const library = classifyVideoLibrary({ roots: [{ uuid: "root", name: "Library", type: "auto" }], dirs, files })
+			const steps = buildTitlesSteps(new LibraryFiles({ library, files, rootUuids: ["root"] }))
+
+			for (;;) {
+				const step = steps.next()
+
+				if (step.done === true) {
+					return step.value
+				}
+			}
+		}
+		const before = titlesAfter(null)
+		const catalog = catalogOf({ titles: before, items: [], records: {} })
+		const changedBy = (saved: string): string[] => {
+			// The view's own video refs rotate with a new version of the video: only the hash is compared here.
+			const after = titlesAfter(saved).map((item, index) => ({ ...(before[index] ?? item), detailHash: item.detailHash ?? 0 }))
+
+			return catalog.diff(after, [], NO_ART).titles.map(id => before.find(item => item.id === id)?.title ?? "")
+		}
+
+		expect(before.map(item => item.title)).toEqual(["Heat", "Lost"])
+		expect(changedBy("movie.nfo")).toEqual(["Heat"])
+		expect(changedBy("Lost S01E01.nfo")).toEqual(["Lost"])
+		expect(changedBy("Heat (1995).mkv")).toEqual([])
+		expect(changedBy("Lost S01E01.mkv")).toEqual([])
+		expect(changedBy("Heat (1995).en.srt")).toEqual([])
+		expect(changedBy("tvshow.nfo")).toEqual([])
+	})
+
+	it.each([false, true])("offers after a movie the next one none of whose versions was played (warmed: %s)", warmed => {
+		const second = movieItem("b", { stableUuid: "b-v2", uuid: "b-u2", label: "720p" })
+		const nextAfter = (records: [string, ItemRec][]): string | undefined => {
+			const catalog = catalogOf({
+				titles: [title("a"), title("b", { versionCount: 2 }), title("c")],
+				items: [movieItem("a"), movieItem("b", { label: "1080p" }), second, movieItem("c")],
+				records: Object.fromEntries(records)
+			})
+
+			if (warmed) {
+				Array.from(catalog.nextMovieWarmSteps())
+			}
+
+			return catalog.nextMovie("a")?.id
+		}
+
+		expect(nextAfter([])).toBe("b")
+		expect(nextAfter([watched(movieItem("b"), NOW)])).toBe("c")
+		expect(nextAfter([watched(second, NOW)])).toBe("c")
+		expect(nextAfter([progress(second, { pos: 600, dur: 6000, at: NOW })])).toBe("b")
+
+		// Watched before and being watched again: still played.
+		const [key, rec] = watched(second, NOW - DAY)
+
+		expect(nextAfter([[key, { ...rec, ...progress(second, { pos: 600, dur: 6000, at: NOW })[1] }]])).toBe("c")
 	})
 
 	it.each([1, 2, 3, 4])("groups videos by title in title order, each title's own order kept (seed %i)", seed => {

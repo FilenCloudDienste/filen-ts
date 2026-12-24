@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest"
+import { HLC_SPAN, itemKey, markUnwatched, markWatched, type ItemRec } from "@filen/shared/videos"
 import {
 	HOME_ROOT_ROW_CARDS,
 	HOME_ROW_MAX_CARDS,
@@ -271,6 +272,29 @@ describe("card state", () => {
 		expect(catalog.markTargets("m", null)).toEqual(["m-v", "m-v2"])
 		expect(catalog.markTargets("s", null)).toHaveLength(2)
 		expect(catalog.markTargets("s", episodeItem("s", 1, 2).group)).toEqual(["s-s1e2-v"])
+	})
+
+	it("marks a video in a container the app can't play too: the badge counts it", () => {
+		const e1 = episodeItem("s", 1, 1)
+		const e2 = episodeItem("s", 1, 2, { unsupported: true })
+		const v1 = movieItem("m")
+		const v2 = movieItem("m", { stableUuid: "m-v2", uuid: "m-u2", unsupported: true })
+		const items = [v1, v2, e1, e2]
+		const catalog = homeCatalog({ titles: [title("m"), title("s", { kind: "series", primary: null })], items })
+		const stamp = { t: NOW * HLC_SPAN, d: "dev" }
+		const mark = (titleId: string, change: (key: string) => ItemRec): [string, ItemRec][] =>
+			catalog.markTargets(titleId, null).map(stableUuid => [itemKey(stableUuid), change(itemKey(stableUuid))])
+
+		const series = watchData({ items, records: mark("s", () => markWatched({ rec: undefined, stamp })) })
+
+		expect(cardBadge("series", titleWatchOf(series.watch, "s"))).toEqual({ kind: "watched" })
+
+		const both = Object.fromEntries([watched(v1, NOW - DAY), watched(v2, NOW - DAY)])
+		const unmarked = { ...both, ...Object.fromEntries(mark("m", key => markUnwatched({ rec: both[key], stamp }))) }
+		const movie = watchData({ items, records: Object.entries(unmarked) })
+
+		expect(titleWatchOf(movie.watch, "m").category).toBe("unwatched")
+		expect(catalog.markTargets("s", e2.group)).toEqual([e2.stableUuid])
 	})
 
 	it("says what was added, not what is new to the viewer", () => {

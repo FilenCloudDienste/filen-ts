@@ -1,7 +1,6 @@
 import {
 	buildContinueWatchingRow,
 	buildHomeIndex,
-	deriveWatchState,
 	itemKey,
 	selectContinueWatching,
 	selectLatestEpisodes,
@@ -1181,7 +1180,8 @@ export class VideoCatalog {
 	}
 
 	// The videos a card's Mark watched / unwatched applies to: every version of its episode or movie (`group`), or
-	// every video of the title.
+	// every video of the title. One in a container the app can't play (`unsupported`) counts too, as it does for the
+	// badge.
 	public markTargets(titleId: string, group: string | null): string[] {
 		const index = this.titleIndex(titleId)
 
@@ -1190,8 +1190,25 @@ export class VideoCatalog {
 		}
 
 		return this.itemRange(this.itemStart[index] ?? 0, this.itemEnd[index] ?? 0)
-			.filter(item => (group === null || item.group === group) && !item.unsupported)
+			.filter(item => group === null || item.group === group)
 			.map(item => item.stableUuid)
+	}
+
+	// Whether any video of the title was played: a movie is watched once one of its versions is.
+	private anyPlayed(titleId: string): boolean {
+		const index = this.titleIndex(titleId)
+
+		if (index === undefined) {
+			return false
+		}
+
+		for (let item = this.itemStart[index] ?? 0; item < (this.itemEnd[index] ?? 0); item++) {
+			if (this.watchItems[itemKey(this.content.items.stableUuid(item))]?.w?.pl === true) {
+				return true
+			}
+		}
+
+		return false
 	}
 
 	public nextMovie(titleId: string): { id: string; title: string } | null {
@@ -1199,12 +1216,7 @@ export class VideoCatalog {
 			titles: this.naturalMovies ?? this.shown(),
 			ordered: this.naturalMovies !== null,
 			currentId: titleId,
-			played: title =>
-				title.primary !== null &&
-				deriveWatchState({
-					rec: this.watchItems[itemKey(title.primary.stableUuid)],
-					file: { uuid: title.primary.uuid, size: title.primary.size }
-				}).played
+			played: title => this.anyPlayed(title.id)
 		})
 
 		return movie === null ? null : { id: movie.id, title: movie.title }
@@ -1661,6 +1673,7 @@ export class VideoCatalog {
 			return
 		}
 
+		yield* this.titleIndexSteps()
 		yield* this.builtTitlesSteps()
 
 		// Post-play walks the name order the catalog already holds: the movies picked out of it, no sort of their own.

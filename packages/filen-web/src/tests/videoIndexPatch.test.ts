@@ -3,6 +3,7 @@ import type { DriveEvent, File } from "@filen/sdk-rs"
 import {
 	TOMBSTONE_MS,
 	applyDriveEvent,
+	applyLookedUpFile,
 	applyScopedWalk,
 	applyWalk,
 	emptyRootState,
@@ -45,6 +46,14 @@ function apply(state: RootState, inner: DriveEvent): PatchResult {
 		state,
 		inner,
 		now: NOW + 1
+	})
+}
+
+function rename(state: RootState, uuid: File["uuid"], name: string): PatchResult {
+	return apply(state, {
+		type: "fileMetadataChanged",
+		uuid,
+		metadata: { type: "decoded", data: { name, mime: "", modified: 0n, size: 1n, key: "k", version: 3 } }
 	})
 }
 
@@ -169,6 +178,74 @@ describe("socket patches", () => {
 				metadata: { type: "decoded", data: { name: "report.pdf", mime: "", modified: 0n, size: 1n, key: "k", version: 3 } }
 			}).followUp
 		).toEqual({ type: "none" })
+	})
+
+	it("looks up an unknown file renamed to a name the index keeps, an image only under a fixed artwork name", () => {
+		const { state } = setup()
+		const asks = (name: string): boolean => rename(state, hexUuid(), name).followUp.type === "getFile"
+
+		for (const name of [
+			"Heat (1995).en.srt",
+			"Heat (1995).nfo",
+			"Heat (1995).edl",
+			".ignore",
+			"Old.wmv",
+			"poster.jpg",
+			"Fanart.PNG",
+			"season02-poster.jpg"
+		]) {
+			expect([name, asks(name)]).toEqual([name, true])
+		}
+
+		for (const name of ["report.pdf", "Heat (1995).en.srt.txt", "IMG_1.jpg", "IMG_1.HEIC"]) {
+			expect([name, asks(name)]).toEqual([name, false])
+		}
+	})
+
+	it("places a looked-up sidecar, and ignores one that lies elsewhere", () => {
+		const { state, movies } = setup()
+		const subtitle = driveFile(movies, "Heat (1995).en.srt")
+
+		expect(applyLookedUpFile({ state, file: subtitle, now: NOW + 1 }).changed).toBe(true)
+		expect(applyLookedUpFile({ state, file: driveFile(hexUuid(), "Ronin.en.srt"), now: NOW + 1 }).changed).toBe(false)
+		expect(live(state).sort()).toEqual(["Heat (1995).en.srt", "Heat (1995).mkv"])
+	})
+
+	it("revives a file renamed away and back with its dateAdded, artwork named after its video too", () => {
+		const { drive, state, movies } = setup()
+
+		// Each a later version of its file: the uuid the rename names isn't the stable one.
+		const files = ["Heat (1995).en.srt", "Heat (1995)-poster.jpg"].map(name => {
+			const stableUuid = hexUuid()
+
+			return { name, stableUuid, file: drive.addFile(movies, name, { timestamp: 5_000, stableUuid }) }
+		})
+
+		walked(drive, state, NOW + 10)
+
+		for (const { name, stableUuid, file } of files) {
+			expect(state.files.get(stableUuid)?.dateAdded).toBe(NOW)
+			expect(rename(state, file.uuid, `${name}.bak`)).toMatchObject({ changed: true, followUp: { type: "none" } })
+			expect(live(state)).not.toContain(name)
+			expect(rename(state, file.uuid, name).followUp).toEqual({ type: "getFile", uuid: file.uuid })
+
+			applyLookedUpFile({ state, file, now: NOW + 100 })
+
+			expect(live(state)).toContain(name)
+			expect(state.files.get(stableUuid)).toMatchObject({ tombstoneAt: 0, dateAdded: NOW })
+		}
+
+		// The same name on a file the index never held costs no request.
+		expect(rename(state, hexUuid(), "Heat (1995)-poster.jpg").followUp).toEqual({ type: "none" })
+	})
+
+	it("asks for no image that was moved out of the root and then given another name", () => {
+		const { drive, state, movies } = setup()
+		const photo = drive.addFile(movies, "IMG_1.jpg")
+
+		walked(drive, state, NOW + 10)
+		expect(apply(state, { type: "fileMove", file: driveFile(hexUuid(), "IMG_1.jpg", { uuid: photo.uuid }) }).changed).toBe(true)
+		expect(rename(state, photo.uuid, "Lisbon 1.jpg")).toEqual({ changed: false, dirty: false, followUp: { type: "none" } })
 	})
 
 	it("re-lists a directory moved or restored into the root, and tombstones what moved out", () => {

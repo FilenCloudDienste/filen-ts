@@ -1,4 +1,4 @@
-import { extensionDot, videoFileKind, type VideoFileKind } from "@filen/shared/videos"
+import { directoryArtName, extensionDot, seasonArtName, videoFileKind, type VideoFileKind } from "@filen/shared/videos"
 import type { DirMeta, DirsAndFiles, DriveEvent, File, FileEncryptionVersion, FileMeta } from "@filen/sdk-rs"
 import { DOT_FILEN_DIR_NAME } from "@/lib/dotFilen.logic"
 
@@ -98,8 +98,19 @@ export function indexedKind(name: string, size: number): VideoFileKind | "marker
 	return videoFileKind(name.slice(dot + 1).toLowerCase(), size, name.slice(0, dot).toLowerCase())
 }
 
-function isPlayableKind(kind: VideoFileKind | "marker" | null): boolean {
-	return kind === "video" || kind === "unsupportedVideo"
+// Whether a file the index doesn't hold, renamed to `name`, is worth a request to learn where it lives. An image is
+// worth one only under a fixed artwork name, or when it takes back the name the index last knew it by: bulk photo
+// renames, also of photos moved out of the root, cost no requests.
+function worthLookingUp({ state, uuid, name, size }: { state: RootState; uuid: string; name: string; size: number }): boolean {
+	const kind = indexedKind(name, size)
+
+	if (kind !== "image") {
+		return kind !== null
+	}
+
+	const lowerStem = name.slice(0, extensionDot(name)).toLowerCase()
+
+	return directoryArtName(lowerStem) !== null || seasonArtName(lowerStem) !== null || tombstonedFiles(state).get(uuid)?.name === name
 }
 
 // The indexed fields of a decrypted drive file, or null for one the index doesn't keep (undecryptable or not
@@ -280,6 +291,8 @@ function upsertFile(state: RootState, slim: Omit<IndexFile, "dateAdded" | "tombs
 
 	if (existing?.tombstoneAt === 0) {
 		state.byUuid.delete(existing.uuid)
+	} else if (existing !== undefined) {
+		tombstonedByState.get(state)?.delete(existing.uuid)
 	}
 
 	state.files.set(slim.stableUuid, {
@@ -291,12 +304,35 @@ function upsertFile(state: RootState, slim: Omit<IndexFile, "dateAdded" | "tombs
 	state.byUuid.set(slim.uuid, slim.stableUuid)
 }
 
+// The tombstoned files by head uuid, built when an image rename first asks and then kept current by every patch and
+// walk, so a burst of photo renames costs one pass over the files.
+const tombstonedByState = new WeakMap<RootState, Map<string, IndexFile>>()
+
+function tombstonedFiles(state: RootState): Map<string, IndexFile> {
+	let tombstoned = tombstonedByState.get(state)
+
+	if (tombstoned === undefined) {
+		tombstoned = new Map()
+
+		for (const file of state.files.values()) {
+			if (file.tombstoneAt !== 0) {
+				tombstoned.set(file.uuid, file)
+			}
+		}
+
+		tombstonedByState.set(state, tombstoned)
+	}
+
+	return tombstoned
+}
+
 function tombstone(state: RootState, file: IndexFile, now: number): void {
 	if (file.tombstoneAt !== 0) {
 		return
 	}
 
 	state.byUuid.delete(file.uuid)
+	tombstonedByState.get(state)?.set(file.uuid, file)
 	file.tombstoneAt = now
 	file.tombstoneWalks = 0
 }
@@ -304,6 +340,7 @@ function tombstone(state: RootState, file: IndexFile, now: number): void {
 function removeFile(state: RootState, file: IndexFile): void {
 	treeIndexes.get(state)?.files.get(file.parent)?.delete(file.stableUuid)
 	state.files.delete(file.stableUuid)
+	tombstonedByState.get(state)?.delete(file.uuid)
 
 	if (state.byUuid.get(file.uuid) === file.stableUuid) {
 		state.byUuid.delete(file.uuid)
@@ -678,10 +715,15 @@ export function applyDriveEvent({
 			const head = headOf(state, inner.uuid)
 
 			if (head === undefined) {
-				// A file renamed into a video name may belong to the root; only a lookup tells where it lives.
+				// A file renamed to a name the index keeps may belong to the root; only a lookup tells where it lives.
 				if (
 					inner.metadata.type === "decoded" &&
-					isPlayableKind(indexedKind(inner.metadata.data.name, Number(inner.metadata.data.size)))
+					worthLookingUp({
+						state,
+						uuid: inner.uuid,
+						name: inner.metadata.data.name,
+						size: Number(inner.metadata.data.size)
+					})
 				) {
 					return followUp({
 						type: "getFile",
@@ -872,6 +914,7 @@ export function applyDriveEvent({
 		// The whole drive was emptied: nothing indexed survives, and a walk confirms what (if anything) is there now.
 		case "deleteAll":
 			forgetChildIndex(state)
+			tombstonedByState.delete(state)
 			state.dirs.clear()
 			state.files.clear()
 			state.byUuid.clear()

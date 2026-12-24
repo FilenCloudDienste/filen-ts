@@ -66,8 +66,8 @@ export interface VideoTitleView {
 	hidden?: true
 	// Changes with everything its detail holds that this view doesn't: versions, extras, seasons (and their art and nfo),
 	// episodes, each part's sidecar subtitles, nfo, thumb and edl (files by stable uuid: a new version of a file isn't
-	// a change; subtitles by name too, which tells their language), and its card art's candidates, so a change only they
-	// see still refreshes it (set by buildTitlesSteps).
+	// a change, except of a movie's or a video's nfo, which is read by its uuid; subtitles by name too, which tells their
+	// language), and its card art's candidates, so a change only they see still refreshes it (set by buildTitlesSteps).
 	detailHash?: number
 }
 
@@ -420,7 +420,7 @@ export function* buildTitlesSteps(files: LibraryFiles): Generator<void, VideoTit
 	let built = 0
 
 	for (const movie of library.movies) {
-		hashes.set(movie.id, fold(versionsHash(files, movie.versions, movie.extras, FNV1A_OFFSET_BASIS), fileKey(files, movie.nfo)))
+		hashes.set(movie.id, fold(versionsHash(files, movie.versions, movie.extras, FNV1A_OFFSET_BASIS), versionKey(files, movie.nfo)))
 
 		if (++built % BUILD_STEP === 0) {
 			yield
@@ -501,9 +501,15 @@ function flag(value: boolean): string {
 	return value ? "1" : "0"
 }
 
-// A file by its stable uuid (a new version of it isn't a change), empty for none.
+// A file by its stable uuid, empty for none: a new version of it isn't a change, as whatever reads it resolves the
+// stable uuid (or, for a show's and a season's nfo, nothing reads it).
 function fileKey(files: LibraryFiles, index: number): string {
 	return files.file(index)?.stableUuid ?? ""
+}
+
+// A file by its current uuid, empty for none: a new version of it is a change, as its readers look it up by that uuid.
+function versionKey(files: LibraryFiles, index: number): string {
+	return files.file(index)?.uuid ?? ""
 }
 
 // Everything LibraryFiles.part emits of a video: its file, sidecar subtitles, nfo, thumb and edl.
@@ -529,7 +535,7 @@ function partHash(files: LibraryFiles, video: number, seed: number): number {
 		hash = fold(hash, subtitle.title)
 	}
 
-	hash = fold(hash, fileKey(files, entry.nfo))
+	hash = fold(hash, versionKey(files, entry.nfo))
 	hash = fold(hash, fileKey(files, entry.thumb))
 
 	return fold(hash, fileKey(files, entry.edl))
