@@ -115,33 +115,35 @@ function skipSpace(value: string, at: number): number {
 	return next
 }
 
-// Whether `value` is an SVG document: an XML declaration, comments and a doctype, then an <svg> root. One forward pass
-// (a pattern with a repeated comment group backtracks exponentially on a near miss).
+// Past white space, comments and processing instructions (the XML declaration has their form); an unclosed one ends it.
+function skipMisc(value: string, at: number): number {
+	let next = skipSpace(value, at)
+
+	for (;;) {
+		const close = value.startsWith("<!--", next) ? "-->" : value.startsWith("<?", next) ? "?>" : null
+
+		if (close === null) return next
+
+		const end = value.indexOf(close, next + (close === "-->" ? 4 : 2))
+
+		if (end === -1) return next
+
+		next = skipSpace(value, end + close.length)
+	}
+}
+
+// Whether `value` is an SVG document: an XML declaration and a doctype, comments and processing instructions around
+// them, then an <svg> root. One forward pass (a pattern with a repeated comment group backtracks exponentially on a near
+// miss).
 export function isSvgDocument(value: string): boolean {
-	let at = skipSpace(value, 0)
-
-	if (value.startsWith("<?xml", at)) {
-		const end = value.indexOf("?>", at)
-
-		if (end === -1) return false
-
-		at = skipSpace(value, end + 2)
-	}
-
-	while (value.startsWith("<!--", at)) {
-		const end = value.indexOf("-->", at + 4)
-
-		if (end === -1) return false
-
-		at = skipSpace(value, end + 3)
-	}
+	let at = skipMisc(value, 0)
 
 	if (value.slice(at, at + 9).toUpperCase() === "<!DOCTYPE") {
 		const end = value.indexOf(">", at)
 
 		if (end === -1) return false
 
-		at = skipSpace(value, end + 1)
+		at = skipMisc(value, end + 1)
 	}
 
 	return /^<svg[\s>]/i.test(value.slice(at, at + 5))
@@ -178,7 +180,7 @@ function image(data: Readonly<Record<string, unknown>>, pixels: PixelBudget): No
 		if (encoded.length > MAX_IMAGE_BASE64_CHARS) return { kind: "tooLarge" }
 
 		const bytes = base64Bytes(encoded)
-		const info = bytes === null ? null : sniffImage(bytes.subarray(0, 65_536), bytes.length)
+		const info = bytes === null ? null : sniffImage(bytes, bytes.length)
 
 		if (bytes === null || info === null || !RASTER.some(raster => raster === info.mime)) return null
 		if (info.width * info.height > pixels.left) return { kind: "tooLarge" }

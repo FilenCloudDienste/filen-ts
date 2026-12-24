@@ -17,17 +17,24 @@ const UNCLOSED_DIRECTIVE = /%%\{[\s\S]*$/
 const FRONT_MATTER = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/
 const FRONT_MATTER_TITLE = /^title:[ \t]*[^\r\n{}[\]]*$/m
 
-// Shape and node attributes that load a picture (`@{ img: … }`, `icon: …`, a mindmap's `::icon(…)`), statements that
-// make a node a link or a script call (`click`, a sequence's `link`/`links`, C4's `$link`, `href`, `callback`) and
-// styles that load (`url(…)`, `@import`).
+// Attributes that load a picture (`@{ img: … }`, `@{ icon: … }`, a mindmap's `::icon(…)`), statements that make a node a
+// link or a script call (`click`, a class diagram's `link`/`callback`, a sequence's `link`/`links`, C4's `$link`) and
+// styles that load (`url(…)`, `@import`). Attributes and statements, not words: a label, message, class member or
+// participant may use the words click, link, callback, href, img or icon, except for a line of plain text that reads as
+// `click` and a name, while `::icon(`, `$link`, `url(` and `@import` are refused wherever they stand. A statement after a
+// `;` is let through, as a label's text can look like one.
 const REFUSED = [
-	/\b(?:img|icon)\s*:/i,
+	// Quoted text is skipped whole, as mermaid reads it: it may hold braces, or the words. No other brace in between: a run
+	// of unclosed `@{` stays linear.
+	/@\{(?:[^{}"]|"[^"]*")*\b(?:img|icon)\s*:/i,
 	/::icon\s*\(/i,
 	// Horizontal space only: `\s*` after `^` with the m flag would run across blank lines, quadratic on a run of them.
-	/^[ \t]*(?:click|links?|callback)\b/im,
+	// A name follows the keyword, unlike in `Click --> Buy`, and no colon comes before the first quote, unlike in
+	// `Click Service->>App: hi` or a gantt task. Only `click` works without a quoted text.
+	/^[ \t]*(?:click[ \t]+[`\p{L}\p{N}_][^\r\n:"]*(?:"|$)|(?:link|callback)[ \t]+[`\p{L}\p{N}_][^\r\n:"]*")/imu,
+	// A sequence's `link A: Docs @ url` and `links A: {…}`. Its participants hold no angle bracket, an arrow does.
+	/^[ \t]*links?[ \t][^\r\n:<>]*:[^\r\n]*[@{]/im,
 	/\$link\b/i,
-	/\bhref\b/i,
-	/\bcallback\b/i,
 	/\burl\s*\(/i,
 	/@import\b/i
 ] as const

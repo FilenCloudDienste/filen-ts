@@ -52,6 +52,38 @@ describe("mermaidSourceVerdict", () => {
 		expect(mermaidSourceVerdict(text)).toEqual({ kind: "refused" })
 	})
 
+	it.each([
+		['classDiagram\n  class Shape\n  link Shape "https://example.com"'],
+		['classDiagram\n  class Shape\n  callback Shape "show"'],
+		['flowchart TD\n  A --> B\n\tclick Übersicht "https://example.com"'],
+		["flowchart TD\n  A --> B\n  click A call show()\n  B --> C"],
+		["flowchart TD\n  A --> B\r\n  click A show\r\n  B --> C"],
+		['sequenceDiagram\n  participant A\n  link "A": Docs @ https://example.com'],
+		['flowchart TD\n  A@{\n    shape: circle\n    img : "https://example.com/x.png"\n  }'],
+		['flowchart TD\n  A@{ shape: rect, label: "GET /{id}", img: "https://example.com/x.png" }']
+	])("refuses every statement form that links: %s", text => {
+		expect(mermaidSourceVerdict(text)).toEqual({ kind: "refused" })
+	})
+
+	it.each([
+		["sequenceDiagram\n  Provider->>App: Redirect to callback URL with code"],
+		["sequenceDiagram\n  participant Callback\n  Callback->>App: hi\n  Callback ->> App: hi"],
+		["classDiagram\n  class Item {\n    +icon: string\n    img: string\n    link: string\n    callback()\n  }"],
+		["flowchart TD\n  A[Set the href attribute] --> B"],
+		["flowchart TD\n  Click --> Buy\n  Link[Open] --> Buy"],
+		['flowchart TD\n  A["First; click here"] --> B'],
+		['flowchart TD\n  A@{ shape: rect, label: "Site icon: home" }'],
+		['classDiagram\n  Link "1" --> "*" Page'],
+		["classDiagram\n  Link --> Page : {id}"],
+		["classDiagram\n  class Item {\n    link String\n    callback Handler\n  }"],
+		["sequenceDiagram\n  Callback Handler->>App: hi\n  Click Service->>App: hi"],
+		["gantt\n  Callback endpoint :a1, 2024-01-01, 30d\n  Link building :a2, after a1, 30d"],
+		["journey\n  section Buy\n    Click checkout: 5: Me\n    Link account: 3: Me"],
+		["mindmap\n  root\n    Callback handling\n    Link building"]
+	])("draws a diagram that only uses the words: %s", text => {
+		expect(rendered(text)).toBe(text)
+	})
+
 	it("judges what is left once directives are gone", () => {
 		expect(mermaidSourceVerdict('%%{init: {"themeCSS": "a{background:url(https://x.y/a.png)}"}}%%\npie\n  "a": 1')).toEqual({
 			kind: "render",
@@ -87,6 +119,26 @@ describe("mermaidSourceVerdict", () => {
 		const started = performance.now()
 
 		expect(mermaidSourceVerdict(`graph TD\n${"\n".repeat(49_000)}A --> B`).kind).toBe("render")
+		expect(performance.now() - started).toBeLessThan(200)
+	})
+
+	it.each([
+		["@{"],
+		["@{ img "],
+		["@{ icon".padEnd(24)],
+		['@{"'],
+		['"@{"'],
+		['@{ " '],
+		["click   \n"],
+		[" "],
+		["\nlink a"],
+		["\nlink a:"],
+		[" link a"]
+	])("judges a run of %j in linear time", unit => {
+		const text = `graph TD\n@{${unit.repeat(Math.floor(49_000 / unit.length))}`
+		const started = performance.now()
+
+		expect(mermaidSourceVerdict(text).kind).toBe("render")
 		expect(performance.now() - started).toBeLessThan(200)
 	})
 })
