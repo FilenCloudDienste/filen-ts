@@ -163,7 +163,7 @@ export function NoteEditorPane({ note, loading, loadingFetchStatus }: NoteEditor
 	}
 
 	// A shared note this user may only read. Trashed notes are excluded deliberately: the Trashed bucket
-	// header and the restore/delete-only menu already announce that state.
+	// header and the reduced menu already announce that state.
 	const viewOnly = !undecryptable && !note.trash && !hasNoteWriteAccess(note, accountQuery.data?.id)
 
 	return (

@@ -107,11 +107,11 @@ describe("noteMenuActions — non-owner (participant), normal note", () => {
 })
 
 describe("noteMenuActions — trashed note", () => {
-	it("reduces to exactly restore + deletePermanently, regardless of ownership", () => {
-		const trashed = mockNote({ trash: true, ownerId: 1n })
+	it("reduces to restore + deletePermanently for the owner and to leave for a participant", () => {
+		const trashed = sharedNote(true, { trash: true })
 
 		expect(ids(trashed, 1n)).toEqual(["restore", "deletePermanently"])
-		expect(ids(trashed, 2n)).toEqual(["restore", "deletePermanently"])
+		expect(ids(trashed, 2n)).toEqual(["leave"])
 	})
 
 	it("trash wins over archive when both flags are set", () => {
@@ -134,11 +134,11 @@ describe("noteMenuActions — undecryptable note (no encryptionKey)", () => {
 		expect(ids(undecryptableNote({ ownerId: 1n }), undefined)).toEqual(["leave"])
 	})
 
-	it("trashed wins even when undecryptable — recovery + permanent delete stay by uuid alone", () => {
+	it("trashed wins even when undecryptable — the owner's recovery + permanent delete stay by uuid alone", () => {
 		const trashed = undecryptableNote({ trash: true, ownerId: 1n })
 
 		expect(ids(trashed, 1n)).toEqual(["restore", "deletePermanently"])
-		expect(ids(trashed, 2n)).toEqual(["restore", "deletePermanently"])
+		expect(ids(trashed, 2n)).toEqual(["leave"])
 	})
 })
 
@@ -161,7 +161,7 @@ describe("noteMenuActions — archived (not trashed) note", () => {
 		])
 	})
 
-	it("non-owner: still offers restore (restoring out of archive is not owner-gated), still ends in leave", () => {
+	it("non-owner: offers no restore (owner-only, as archive is), still ends in leave", () => {
 		expect(ids(sharedNote(true, { archive: true }), 2n)).toEqual([
 			"rename",
 			"duplicate",
@@ -174,7 +174,6 @@ describe("noteMenuActions — archived (not trashed) note", () => {
 			"type",
 			"participants",
 			"history",
-			"restore",
 			"leave"
 		])
 	})

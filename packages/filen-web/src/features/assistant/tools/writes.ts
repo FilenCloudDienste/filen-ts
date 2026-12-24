@@ -207,8 +207,8 @@ function noteFlag(note: Note, flag: NoteFlagArg): boolean {
 }
 
 // The note a set_note_flags call names, as it is now, and the flags the call would change on it. Refused as its
-// menu refuses: an undecryptable or trashed note offers none of these, and only the owner can archive (anyone
-// may take a note out of the archive, pin or favorite it: those are their own).
+// menu refuses: an undecryptable or trashed note offers none of these, and only the owner can archive it or
+// take it out of the archive (anyone may pin or favorite it: those are their own).
 async function noteFlagChanges(scope: ToolScope, input: Record<string, unknown>): Promise<{ note: Note; changes: NoteFlagChange[] }> {
 	const entity = await resolveHandle(scope, requiredString(input, "handle"), ["note"])
 
@@ -239,8 +239,8 @@ async function noteFlagChanges(scope: ToolScope, input: Record<string, unknown>)
 
 	const changes = requested.filter(change => noteFlag(note, change.flag) !== change.on)
 
-	if (changes.some(change => change.flag === "archived" && change.on) && !isNoteOwner(note, currentUserId())) {
-		throw new AssistantToolError(`"${title}" is shared with the user; only its owner can archive it`)
+	if (changes.some(change => change.flag === "archived") && !isNoteOwner(note, currentUserId())) {
+		throw new AssistantToolError(`"${title}" is shared with the user; only its owner can archive or unarchive it`)
 	}
 
 	if (changes.length === 0) {

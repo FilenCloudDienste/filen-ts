@@ -8,7 +8,7 @@ export interface ParticipantRowModel {
 	participant: NoteParticipant
 	// The viewer's own row: labelled as theirs and never acted on here (leaving is the note menu's own Leave entry).
 	isSelf: boolean
-	// Owner-only management (permission select + remove) for THIS row: never on the owner's row (an owner can't demote
+	// Owner-only management (permission + remove) for THIS row: never on the owner's row (an owner can't demote
 	// or remove themselves; that would be a transfer-ownership feature) nor on the viewer's own.
 	canManage: boolean
 	// Whether this row's identity is in the viewer's blocked set. NOT owner-gated (mobile parity: block/unblock is

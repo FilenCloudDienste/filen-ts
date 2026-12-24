@@ -1,21 +1,23 @@
 // @vitest-environment jsdom
 
-// The note participants panel: its rows for the owner and for a participant, the permission select, remove and block
-// with their confirms, one operation at a time, offline gating, and the menu entry toggling it beside the note or as a
-// sheet. The writes themselves are stubbed; notesParticipants covers them.
+// The note participants panel: its rows for the owner and for a participant, each row's actions menu (permission,
+// remove and block, the last two with their confirms), one operation at a time, offline gating, and the menu entry
+// toggling it beside the note or as a sheet. The writes themselves are stubbed; notesParticipants covers them.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react"
 import { useState } from "react"
 import type { Note } from "@filen/sdk-rs"
 import { mockNote, mockNoteParticipant } from "@/tests/fixtures/notes"
+import { mockBlockedContact } from "@/tests/support/contactFixtures"
 import { testUuid } from "@/tests/support/uuid"
 import "@/lib/i18n"
 
-const { viewport, online, account, participants, block, toast, navigate, router } = vi.hoisted(() => ({
+const { viewport, online, account, participants, contacts, block, toast, navigate, router } = vi.hoisted(() => ({
 	viewport: { wide: true },
 	online: { current: true },
 	account: { id: 1n },
 	participants: { addNoteParticipants: vi.fn(), removeNoteParticipant: vi.fn(), setNoteParticipantPermission: vi.fn() },
+	contacts: { contacts: [] as unknown[], blocked: [] as unknown[] },
 	block: { toggleParticipantBlocked: vi.fn() },
 	toast: Object.assign(vi.fn(), { error: vi.fn(), success: vi.fn(), dismiss: vi.fn() }),
 	navigate: vi.fn(() => Promise.resolve()),
@@ -37,7 +39,7 @@ vi.mock("@/features/contacts/components/addContactDialog", () => ({ AddContactDi
 vi.mock("@/lib/useIsOnline", () => ({ useIsOnline: () => online.current }))
 vi.mock("@/queries/account", () => ({ useAccountQuery: () => ({ data: { id: account.id } }) }))
 vi.mock("@/features/contacts/queries/contacts", () => ({
-	useContactsQuery: () => ({ status: "success", data: { contacts: [], blocked: [] } })
+	useContactsQuery: () => ({ status: "success", data: contacts })
 }))
 vi.mock("@/features/notes/lib/participants", () => participants)
 vi.mock("@/features/contacts/lib/actions", () => block)
@@ -86,14 +88,6 @@ function openPanel(): HTMLElement {
 	return screen.getByRole("complementary", { name: "Participants (3)" })
 }
 
-function choose(option: HTMLElement): void {
-	fireEvent.pointerDown(option, { pointerType: "mouse", button: 0 })
-	fireEvent.mouseDown(option, { button: 0 })
-	fireEvent.pointerUp(option, { pointerType: "mouse", button: 0 })
-	fireEvent.mouseUp(option, { button: 0 })
-	fireEvent.click(option)
-}
-
 function rowOf(panel: HTMLElement, name: string): HTMLElement {
 	const row = within(panel)
 		.getAllByRole("listitem")
@@ -104,6 +98,21 @@ function rowOf(panel: HTMLElement, name: string): HTMLElement {
 	}
 
 	return row
+}
+
+function menuTrigger(panel: HTMLElement, name: string): HTMLElement {
+	return within(rowOf(panel, name)).getByRole("button", { name: `Actions for ${name}` })
+}
+
+async function openRowMenu(panel: HTMLElement, name: string): Promise<HTMLElement> {
+	fireEvent.click(menuTrigger(panel, name))
+
+	return await screen.findByRole("menu")
+}
+
+// The row's second line: the permission (or Owner) before the email.
+function secondLine(panel: HTMLElement, name: string): string | undefined {
+	return rowOf(panel, name).querySelectorAll("p")[1]?.textContent
 }
 
 function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
@@ -120,6 +129,7 @@ beforeEach(() => {
 	viewport.wide = true
 	online.current = true
 	account.id = 1n
+	contacts.blocked = []
 	router.state.location.pathname = `/notes/${NOTE.uuid}`
 	noteParticipantsPanel.useStore.setState({ panelOpen: false, drawerKey: null, focusRequestedFor: null })
 })
@@ -143,36 +153,64 @@ describe("note participants panel — owner view", () => {
 
 		expect(rows.map(row => row.querySelector("p")?.textContent)).toEqual(["Anna (you)", "Jo", "Tom"])
 		expect(within(rows[0] ?? panel).getByText("Owner")).toBeTruthy()
-		expect(within(rows[0] ?? panel).queryByRole("combobox")).toBeNull()
 		expect(within(rows[0] ?? panel).queryByRole("button")).toBeNull()
 	})
 
-	it("gives every other row a permission select, a remove button and a block button, each named for the person", () => {
+	it("leaves the row to the person: one actions menu, the permission on the second line, full values as titles", () => {
 		renderPane()
 
 		const panel = openPanel()
-		const tom = rowOf(panel, "Tom")
-		const jo = rowOf(panel, "Jo")
 
-		expect(within(tom).getByRole("combobox", { name: "Permission for Tom" }).textContent).toContain("Can edit")
-		expect(within(jo).getByRole("combobox", { name: "Permission for Jo" }).textContent).toContain("Can view")
-		expect(within(tom).getByRole("button", { name: "Remove Tom" })).toBeTruthy()
-		expect(within(jo).getByRole("button", { name: "Block Jo" })).toBeTruthy()
+		for (const name of ["Tom", "Jo"]) {
+			expect(within(rowOf(panel, name)).getAllByRole("button")).toEqual([menuTrigger(panel, name)])
+		}
+
+		expect(secondLine(panel, "Anna")).toBe("Owner · anna@x.io")
+		expect(secondLine(panel, "Tom")).toBe("Can edit · tom@x.io")
+		expect(secondLine(panel, "Jo")).toBe("Can view · jo@x.io")
+		expect(within(rowOf(panel, "Tom")).getByTitle("Tom")).toBeTruthy()
+		expect(within(rowOf(panel, "Tom")).getByTitle("tom@x.io")).toBeTruthy()
 	})
 
-	it("changes the permission through the select, showing the new value until the write settles", async () => {
+	it("offers the permission as a radio choice, then remove and block", async () => {
+		renderPane()
+
+		const menu = await openRowMenu(openPanel(), "Jo")
+		const permission = within(menu).getByRole("group", { name: "Permission for Jo" })
+
+		expect(
+			within(permission)
+				.getAllByRole("menuitemradio")
+				.map(item => [item.textContent, item.getAttribute("aria-checked")])
+		).toEqual([
+			["Can edit", "false"],
+			["Can view", "true"]
+		])
+		expect(
+			within(menu)
+				.getAllByRole("menuitem")
+				.map(item => item.textContent)
+		).toEqual(["Remove", "Block"])
+	})
+
+	it("changes the permission from the menu, showing the new value until the write settles", async () => {
 		const write = deferred<{ status: "success" }>()
 
 		participants.setNoteParticipantPermission.mockReturnValue(write.promise)
 		renderPane()
 
-		const tom = rowOf(openPanel(), "Tom")
+		const panel = openPanel()
 
-		fireEvent.click(within(tom).getByRole("combobox", { name: "Permission for Tom" }))
-		choose(screen.getByRole("option", { name: "Can view" }))
+		fireEvent.click(within(await openRowMenu(panel, "Tom")).getByRole("menuitemradio", { name: "Can view" }))
 
 		expect(participants.setNoteParticipantPermission).toHaveBeenCalledExactlyOnceWith(NOTE, TOM, false)
-		expect(within(tom).getByRole("combobox", { name: "Permission for Tom" }).textContent).toContain("Can view")
+		expect(secondLine(panel, "Tom")).toBe("Can view · tom@x.io")
+		expect(within(menuTrigger(panel, "Tom")).getByRole("status")).toBeTruthy()
+		await vi.waitFor(() => {
+			expect(screen.queryByRole("menu")).toBeNull()
+		})
+		// Disabled for the write, the trigger still takes focus back from its menu.
+		expect(document.activeElement).toBe(menuTrigger(panel, "Tom"))
 
 		await act(async () => {
 			write.resolve({ status: "success" })
@@ -180,44 +218,53 @@ describe("note participants panel — owner view", () => {
 		})
 
 		// The stubbed write patched no cache, so the row shows the note's own value again.
-		expect(within(tom).getByRole("combobox", { name: "Permission for Tom" }).textContent).toContain("Can edit")
+		expect(secondLine(panel, "Tom")).toBe("Can edit · tom@x.io")
 	})
 
-	it("reverts the select and reports a failed permission change", async () => {
+	it("writes nothing when the current permission is chosen again", async () => {
+		renderPane()
+
+		fireEvent.click(within(await openRowMenu(openPanel(), "Tom")).getByRole("menuitemradio", { name: "Can edit" }))
+
+		expect(participants.setNoteParticipantPermission).not.toHaveBeenCalled()
+	})
+
+	it("reverts the permission and reports a failed change", async () => {
 		participants.setNoteParticipantPermission.mockResolvedValue({ status: "error", dto: { kind: "plain", message: "nope" } })
 		renderPane()
 
-		const jo = rowOf(openPanel(), "Jo")
-
-		fireEvent.click(within(jo).getByRole("combobox", { name: "Permission for Jo" }))
+		const panel = openPanel()
+		const menu = await openRowMenu(panel, "Jo")
 
 		await act(async () => {
-			choose(screen.getByRole("option", { name: "Can edit" }))
+			fireEvent.click(within(menu).getByRole("menuitemradio", { name: "Can edit" }))
 			await Promise.resolve()
 		})
 
 		expect(participants.setNoteParticipantPermission).toHaveBeenCalledExactlyOnceWith(NOTE, JO, true)
 		expect(toast.error).toHaveBeenCalledTimes(1)
-		expect(within(jo).getByRole("combobox", { name: "Permission for Jo" }).textContent).toContain("Can view")
+		expect(secondLine(panel, "Jo")).toBe("Can view · jo@x.io")
 	})
 
 	it("removes a participant only once the confirm is accepted", async () => {
 		participants.removeNoteParticipant.mockResolvedValue({ status: "success" })
 		renderPane()
 
-		fireEvent.click(within(rowOf(openPanel(), "Tom")).getByRole("button", { name: "Remove Tom" }))
+		fireEvent.click(within(await openRowMenu(openPanel(), "Tom")).getByRole("menuitem", { name: "Remove" }))
+
+		const confirm = await screen.findByRole("alertdialog")
 
 		expect(participants.removeNoteParticipant).not.toHaveBeenCalled()
 
 		await act(async () => {
-			fireEvent.click(screen.getByRole("button", { name: "Remove" }))
+			fireEvent.click(within(confirm).getByRole("button", { name: "Remove" }))
 			await Promise.resolve()
 		})
 
 		expect(participants.removeNoteParticipant).toHaveBeenCalledExactlyOnceWith(NOTE, TOM)
 	})
 
-	it("locks every row's controls while one participant's change is in flight", async () => {
+	it("locks every row's menu while one participant's change is in flight", async () => {
 		const write = deferred<{ status: "success" }>()
 
 		participants.setNoteParticipantPermission.mockReturnValue(write.promise)
@@ -225,23 +272,28 @@ describe("note participants panel — owner view", () => {
 
 		const panel = openPanel()
 
-		fireEvent.click(within(rowOf(panel, "Tom")).getByRole("combobox", { name: "Permission for Tom" }))
-		choose(screen.getByRole("option", { name: "Can view" }))
+		fireEvent.click(within(await openRowMenu(panel, "Tom")).getByRole("menuitemradio", { name: "Can view" }))
+		await vi.waitFor(() => {
+			expect(screen.queryByRole("menu")).toBeNull()
+		})
 
-		const blockOther: HTMLButtonElement = within(rowOf(panel, "Jo")).getByRole("button", { name: "Block Jo" })
+		const other = menuTrigger(panel, "Jo")
 
-		expect(blockOther.disabled).toBe(true)
+		expect(other.getAttribute("aria-disabled")).toBe("true")
+		// Only the row being written shows the spinner.
+		expect(within(other).queryByRole("status")).toBeNull()
 
-		fireEvent.click(blockOther)
+		fireEvent.click(other)
 
-		expect(block.toggleParticipantBlocked).not.toHaveBeenCalled()
+		expect(screen.queryByRole("menu")).toBeNull()
 
 		await act(async () => {
 			write.resolve({ status: "success" })
 			await write.promise
 		})
 
-		expect(blockOther.disabled).toBe(false)
+		expect(other.getAttribute("aria-disabled")).not.toBe("true")
+		expect(await openRowMenu(panel, "Jo")).toBeTruthy()
 	})
 
 	it("opens a block confirm and blocks nothing until it is confirmed; cancel blocks nothing", async () => {
@@ -250,26 +302,70 @@ describe("note participants panel — owner view", () => {
 
 		const panel = openPanel()
 
-		fireEvent.click(within(rowOf(panel, "Tom")).getByRole("button", { name: "Block Tom" }))
+		fireEvent.click(within(await openRowMenu(panel, "Tom")).getByRole("menuitem", { name: "Block" }))
 
-		expect(screen.getByText("Block contact?")).toBeTruthy()
+		expect(await screen.findByText("Block contact?")).toBeTruthy()
 
 		fireEvent.click(screen.getByRole("button", { name: "Cancel" }))
 
-		expect(screen.queryByText("Block contact?")).toBeNull()
+		await vi.waitFor(() => {
+			expect(screen.queryByText("Block contact?")).toBeNull()
+		})
 		expect(block.toggleParticipantBlocked).not.toHaveBeenCalled()
 
-		fireEvent.click(within(rowOf(panel, "Tom")).getByRole("button", { name: "Block Tom" }))
+		fireEvent.click(within(await openRowMenu(panel, "Tom")).getByRole("menuitem", { name: "Block" }))
+
+		const confirm = await screen.findByRole("alertdialog")
 
 		await act(async () => {
-			fireEvent.click(screen.getByRole("button", { name: "Block" }))
+			fireEvent.click(within(confirm).getByRole("button", { name: "Block" }))
 			await Promise.resolve()
 		})
 
 		expect(block.toggleParticipantBlocked).toHaveBeenCalledExactlyOnceWith(TOM, [], false)
 	})
 
-	it("disables every write offline", () => {
+	it("marks a blocked participant and unblocks at once, with no confirm", async () => {
+		const record = mockBlockedContact({ userId: TOM.userId, email: TOM.email })
+
+		contacts.blocked = [record]
+		block.toggleParticipantBlocked.mockReturnValue(Promise.resolve({ status: "success" }))
+		renderPane()
+
+		const panel = openPanel()
+
+		expect(rowOf(panel, "Tom").querySelector("p")?.textContent).toBe("Tom · Blocked")
+		// A long name is cut before the marker, never the marker with it.
+		expect(within(panel).getByText("Tom").classList.contains("truncate")).toBe(true)
+		expect(
+			within(panel)
+				.getByText(/Blocked/)
+				.closest(".truncate")
+		).toBeNull()
+
+		const menu = await openRowMenu(panel, "Tom")
+
+		await act(async () => {
+			fireEvent.click(within(menu).getByRole("menuitem", { name: "Unblock" }))
+			await Promise.resolve()
+		})
+
+		expect(block.toggleParticipantBlocked).toHaveBeenCalledExactlyOnceWith(TOM, [record], true)
+		expect(screen.queryByRole("alertdialog")).toBeNull()
+	})
+
+	it("keeps the panel open when Escape closes a row's menu", async () => {
+		renderPane()
+
+		fireEvent.keyDown(await openRowMenu(openPanel(), "Tom"), { key: "Escape" })
+
+		await vi.waitFor(() => {
+			expect(screen.queryByRole("menu")).toBeNull()
+		})
+		expect(screen.getByRole("complementary", { name: "Participants (3)" })).toBeTruthy()
+	})
+
+	it("disables every write offline, with the reason on each row's menu", () => {
 		online.current = false
 		renderPane()
 
@@ -281,7 +377,13 @@ describe("note participants panel — owner view", () => {
 			}
 		}
 
-		expect(within(rowOf(panel, "Tom")).getByRole("combobox", { name: "Permission for Tom" }).hasAttribute("data-disabled")).toBe(true)
+		const trigger = menuTrigger(panel, "Tom")
+
+		expect(document.getElementById(trigger.getAttribute("aria-describedby") ?? "")?.textContent).toBe("Unavailable while offline")
+
+		fireEvent.click(trigger)
+
+		expect(screen.queryByRole("menu")).toBeNull()
 	})
 
 	it("switches to the contacts picker and back", () => {
@@ -305,24 +407,34 @@ describe("note participants panel — owner view", () => {
 })
 
 describe("note participants panel — participant view", () => {
-	it("shows read-only rows: permissions as text, no select, no remove, no add", () => {
+	it("shows read-only rows: permissions as text, a menu with block alone, no add", async () => {
 		account.id = 3n
 		renderPane()
 
 		const panel = openPanel()
 
-		expect(within(panel).queryByRole("combobox")).toBeNull()
-		expect(within(panel).queryByRole("button", { name: /^Remove/ })).toBeNull()
 		expect(within(panel).queryByRole("button", { name: "Add participants" })).toBeNull()
 
 		const rows = within(panel).getAllByRole("listitem")
 
 		expect(rows.map(row => row.querySelector("p")?.textContent)).toEqual(["Jo (you)", "Anna", "Tom"])
-		expect(within(rows[0] ?? panel).getByText("Can view")).toBeTruthy()
+		expect(secondLine(panel, "Jo")).toBe("Can view · jo@x.io")
 		expect(within(rows[0] ?? panel).queryByRole("button")).toBeNull()
-		expect(within(rows[1] ?? panel).getByText("Owner")).toBeTruthy()
-		expect(within(rows[1] ?? panel).getByRole("button", { name: "Block Anna" })).toBeTruthy()
-		expect(within(rows[2] ?? panel).getByText("Can edit")).toBeTruthy()
+		expect(secondLine(panel, "Anna")).toBe("Owner · anna@x.io")
+		expect(secondLine(panel, "Tom")).toBe("Can edit · tom@x.io")
+
+		for (const name of ["Anna", "Tom"]) {
+			expect(within(rowOf(panel, name)).getAllByRole("button")).toEqual([menuTrigger(panel, name)])
+		}
+
+		const menu = await openRowMenu(panel, "Tom")
+
+		expect(within(menu).queryByRole("menuitemradio")).toBeNull()
+		expect(
+			within(menu)
+				.getAllByRole("menuitem")
+				.map(item => item.textContent)
+		).toEqual(["Block"])
 	})
 })
 
@@ -407,7 +519,7 @@ describe("note participants panel — header toggle", () => {
 		expect(toggle.getAttribute("aria-expanded")).toBe("false")
 	})
 
-	it("opens the read-only panel for a participant who does not own the note", () => {
+	it("opens the read-only panel for a participant who does not own the note", async () => {
 		account.id = 2n
 		renderPane()
 
@@ -415,8 +527,8 @@ describe("note participants panel — header toggle", () => {
 
 		const panel = screen.getByRole("complementary", { name: "Participants (3)" })
 
-		expect(within(panel).queryByRole("combobox")).toBeNull()
 		expect(within(panel).queryByRole("button", { name: "Add participants" })).toBeNull()
+		expect(within(await openRowMenu(panel, "Jo")).queryByRole("menuitemradio")).toBeNull()
 	})
 
 	it("opens the sheet below the breakpoint", async () => {

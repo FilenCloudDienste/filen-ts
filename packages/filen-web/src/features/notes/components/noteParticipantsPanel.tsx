@@ -1,7 +1,7 @@
-import { useRef, useState } from "react"
+import { useId, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
-import { MinusIcon, PlusIcon, UserCheckIcon, UsersIcon, UserXIcon } from "lucide-react"
+import { MoreHorizontalIcon, PlusIcon, UserCheckIcon, UserMinusIcon, UsersIcon, UserXIcon } from "lucide-react"
 import type { Contact, Note, NoteParticipant } from "@filen/sdk-rs"
 import { contactDisplayName, deriveBlockedUsers } from "@filen/shared"
 import { isNoteOwner } from "@/features/notes/lib/sort"
@@ -27,8 +27,16 @@ import { errorLabel } from "@/lib/i18n/errorLabel"
 import { plainErrorDTO } from "@/lib/sdk/errors"
 import { useIsOnline } from "@/lib/useIsOnline"
 import { ConfirmDialog } from "@/components/dialogs/confirmDialog"
-import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { TooltipIconButton } from "@/components/ui/tooltipIconButton"
+import {
+	DropdownMenu,
+	DropdownMenuContent,
+	DropdownMenuItem,
+	DropdownMenuRadioGroup,
+	DropdownMenuRadioItem,
+	DropdownMenuSeparator,
+	DropdownMenuTrigger
+} from "@/components/ui/dropdown-menu"
+import { DisabledReason, EXPLAINED_DISABLED_CLASS, TooltipIconButton } from "@/components/ui/tooltipIconButton"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { Button } from "@/components/ui/button"
 import { UserAvatar } from "@/components/userAvatar"
@@ -40,18 +48,120 @@ const PERMISSIONS: readonly ParticipantPermission[] = ["edit", "view"]
 
 // The one participant operation in flight. A single slot, so every row's controls lock while it runs: a second
 // operation started meanwhile would share it, and the first to finish would clear it under the other. `write` is a
-// permission change's target, shown in its select until the write settles.
+// permission change's target, shown in its row until the write settles.
 interface PendingOperation {
 	userId: bigint
 	write?: boolean
 }
 
-// Who is on the note and, for its owner, who may edit it: every participant (the viewer's own row first, labelled as
-// theirs), a permission select and a remove button on each row the owner manages, and block/unblock on every row but the
-// viewer's own, whoever views it (mobile parity). Leaving stays the note menu's own entry. Every write is offline-
-// disabled. Remounted per note (keyed by the host), so add mode and pending state never carry over.
+// A row's actions: the permission as a radio choice and Remove where the viewer manages the row, and Block or Unblock.
+// The trigger stays focusable while disabled, so it takes focus back from its menu when a write starts and can say why
+// it is disabled offline.
+function ParticipantRowMenu({
+	row,
+	name,
+	permission,
+	pending,
+	locked,
+	onPermissionChange,
+	onRemove,
+	onToggleBlock
+}: {
+	row: ParticipantRowModel
+	name: string
+	permission: ParticipantPermission
+	pending: boolean
+	locked: boolean
+	onPermissionChange: (permission: ParticipantPermission) => void
+	onRemove: () => void
+	onToggleBlock: () => void
+}) {
+	const { t } = useTranslation(["notes", "common", "contacts", "chats"])
+	const isOnline = useIsOnline()
+	const reasonId = useId()
+	const label = t("chats:chatInfoParticipantMenu", { name })
+	const offlineReason = isOnline ? undefined : t("common:offlineActionDisabled")
+
+	return (
+		<DropdownMenu>
+			<Tooltip>
+				<TooltipTrigger
+					render={
+						<DropdownMenuTrigger
+							disabled={locked}
+							render={
+								<Button
+									variant="ghost"
+									size="icon-sm"
+									disabled={locked}
+									focusableWhenDisabled
+									aria-label={label}
+									aria-describedby={offlineReason === undefined ? undefined : reasonId}
+									className={EXPLAINED_DISABLED_CLASS}
+								>
+									{pending ? <Spinner /> : <MoreHorizontalIcon />}
+									<DisabledReason
+										id={reasonId}
+										reason={offlineReason}
+									/>
+								</Button>
+							}
+						/>
+					}
+				/>
+				<TooltipContent>{offlineReason ?? label}</TooltipContent>
+			</Tooltip>
+			<DropdownMenuContent align="end">
+				{row.canManage ? (
+					<>
+						<DropdownMenuRadioGroup
+							aria-label={t("noteParticipantPermissionLabel", { name })}
+							value={permission}
+							disabled={locked}
+							onValueChange={onPermissionChange}
+						>
+							{PERMISSIONS.map(value => (
+								<DropdownMenuRadioItem
+									key={value}
+									value={value}
+									closeOnClick
+									title={offlineReason}
+								>
+									{t(value === "edit" ? "noteParticipantCanEdit" : "noteParticipantCanView")}
+								</DropdownMenuRadioItem>
+							))}
+						</DropdownMenuRadioGroup>
+						<DropdownMenuSeparator />
+						<DropdownMenuItem
+							variant="destructive"
+							disabled={locked}
+							title={offlineReason}
+							onClick={onRemove}
+						>
+							<UserMinusIcon aria-hidden="true" />
+							{t("common:participantRemoveDialogConfirm")}
+						</DropdownMenuItem>
+					</>
+				) : null}
+				<DropdownMenuItem
+					disabled={locked}
+					title={offlineReason}
+					onClick={onToggleBlock}
+				>
+					{row.blocked ? <UserCheckIcon aria-hidden="true" /> : <UserXIcon aria-hidden="true" />}
+					{t(row.blocked ? "contacts:contactsActionUnblock" : "contacts:contactsActionBlock")}
+				</DropdownMenuItem>
+			</DropdownMenuContent>
+		</DropdownMenu>
+	)
+}
+
+// Who is on the note and who may edit it: every participant with their permission (the viewer's own row first, labelled
+// as theirs), and an actions menu on every row but the viewer's own: block/unblock whoever views it (mobile parity),
+// permission and remove only where the owner manages the row. Leaving stays the note menu's own entry. Every write is
+// offline-disabled. Remounted per note (keyed by the host), so add mode and pending state never carry over.
 function NoteParticipantsSurface({ note, className, ref, onKeyDown, onClose }: { note: Note } & DockedSurfaceProps) {
-	const { t } = useTranslation(["notes", "common", "contacts"])
+	const { t } = useTranslation(["notes", "common", "contacts", "chats"])
 	const isOnline = useIsOnline()
 	const accountQuery = useAccountQuery()
 	const currentUserId = accountQuery.data?.id
@@ -70,6 +180,11 @@ function NoteParticipantsSurface({ note, className, ref, onKeyDown, onClose }: {
 	const rows = participantRows(note, currentUserId, owner, deriveBlockedUsers(contactsQuery.data?.blocked ?? []))
 	const locked = pending !== null || !isOnline
 	const offlineTitle = isOnline ? undefined : t("common:offlineActionDisabled")
+
+	function showList(): void {
+		setMode("list")
+		refocusAddButton.current = true
+	}
 
 	async function handlePermissionChange(participant: NoteParticipant, write: boolean): Promise<void> {
 		setPending({ userId: participant.userId, write })
@@ -123,11 +238,6 @@ function NoteParticipantsSurface({ note, className, ref, onKeyDown, onClose }: {
 		showList()
 	}
 
-	function showList(): void {
-		setMode("list")
-		refocusAddButton.current = true
-	}
-
 	function focusListView(element: HTMLDivElement | null): void {
 		if (element !== null && refocusAddButton.current) {
 			refocusAddButton.current = false
@@ -135,94 +245,71 @@ function NoteParticipantsSurface({ note, className, ref, onKeyDown, onClose }: {
 		}
 	}
 
-	function renderRowControls({ participant, isSelf, canManage, blocked }: ParticipantRowModel, name: string) {
+	function renderRow(row: ParticipantRowModel) {
+		const { participant, isSelf, blocked } = row
+		const name = contactDisplayName(participant)
+		const shownName = isSelf ? t("noteParticipantSelf", { name }) : name
 		// Only picks the row that shows the spinner; every row is locked while anything is pending.
 		const rowPending = pending?.userId === participant.userId
-		const write = rowPending && pending.write !== undefined ? pending.write : participant.permissionsWrite
-		const permissionLabel = t(write ? "noteParticipantCanEdit" : "noteParticipantCanView")
-		const blockButton = isSelf ? null : (
-			<TooltipIconButton
-				label={t(blocked ? "noteParticipantUnblockAction" : "noteParticipantBlockAction", { name })}
-				disabled={locked}
-				title={offlineTitle}
-				onClick={() => {
-					if (blocked) {
-						void handleToggleBlock(participant, true)
-					} else {
-						setBlocking(participant)
-					}
-				}}
-			>
-				{rowPending && !canManage ? <Spinner /> : blocked ? <UserCheckIcon /> : <UserXIcon />}
-			</TooltipIconButton>
-		)
-
-		if (participant.isOwner) {
-			return (
-				<>
-					<span className="shrink-0 px-1 text-xs text-muted-foreground">{t("common:participantOwnerBadge")}</span>
-					{blockButton}
-				</>
-			)
-		}
-
-		if (!canManage) {
-			return (
-				<>
-					<span className="shrink-0 px-1 text-xs text-muted-foreground">{permissionLabel}</span>
-					{blockButton}
-				</>
-			)
-		}
+		const permission = participantPermission(rowPending && pending.write !== undefined ? pending.write : participant.permissionsWrite)
+		const access = participant.isOwner
+			? t("common:participantOwnerBadge")
+			: t(permission === "edit" ? "noteParticipantCanEdit" : "noteParticipantCanView")
 
 		return (
-			<>
-				<Select
-					items={PERMISSIONS.map(value => ({
-						value,
-						label: t(value === "edit" ? "noteParticipantCanEdit" : "noteParticipantCanView")
-					}))}
-					value={participantPermission(write)}
-					disabled={locked}
-					onValueChange={value => {
-						if (value !== null && value !== participantPermission(participant.permissionsWrite)) {
-							void handlePermissionChange(participant, value === "edit")
-						}
-					}}
-				>
-					<SelectTrigger
-						size="sm"
-						aria-label={t("noteParticipantPermissionLabel", { name })}
-						title={offlineTitle}
-						className="shrink-0 px-2 text-xs"
+			<li
+				key={participant.userId.toString()}
+				className="flex h-14 items-center gap-2 rounded-xl px-2 text-sm"
+			>
+				<UserAvatar
+					src={participant.avatar}
+					name={name}
+				/>
+				<div className="ml-1 min-w-0 flex-1">
+					<p
+						title={shownName}
+						className="flex font-medium"
 					>
-						<SelectValue />
-					</SelectTrigger>
-					<SelectContent>
-						<SelectGroup>
-							{PERMISSIONS.map(value => (
-								<SelectItem
-									key={value}
-									value={value}
-								>
-									{t(value === "edit" ? "noteParticipantCanEdit" : "noteParticipantCanView")}
-								</SelectItem>
-							))}
-						</SelectGroup>
-					</SelectContent>
-				</Select>
-				<TooltipIconButton
-					label={t("noteParticipantRemoveAction", { name })}
-					disabled={locked}
-					title={offlineTitle}
-					onClick={() => {
-						setRemoving(participant)
-					}}
-				>
-					{rowPending ? <Spinner /> : <MinusIcon />}
-				</TooltipIconButton>
-				{blockButton}
-			</>
+						<span className="min-w-0 truncate">{shownName}</span>
+						{blocked ? (
+							<span className="shrink-0 font-normal whitespace-pre text-muted-foreground">
+								{" "}
+								· {t("chats:chatParticipantBlockedMarker")}
+							</span>
+						) : null}
+					</p>
+					<p
+						title={participant.email}
+						className="truncate text-xs text-muted-foreground"
+					>
+						<span>{access}</span> · {participant.email}
+					</p>
+				</div>
+				{isSelf ? null : (
+					<ParticipantRowMenu
+						row={row}
+						name={name}
+						permission={permission}
+						pending={rowPending}
+						locked={locked}
+						onPermissionChange={next => {
+							if (next !== permission) {
+								void handlePermissionChange(participant, next === "edit")
+							}
+						}}
+						onRemove={() => {
+							setRemoving(participant)
+						}}
+						onToggleBlock={() => {
+							if (blocked) {
+								void handleToggleBlock(participant, true)
+							} else {
+								setBlocking(participant)
+							}
+						}}
+					/>
+				)}
+			</li>
 		)
 	}
 
@@ -238,26 +325,7 @@ function NoteParticipantsSurface({ note, className, ref, onKeyDown, onClose }: {
 					aria-labelledby={noteParticipantsPanel.titleId}
 					className="flex min-h-0 flex-1 scrollbar-gutter-stable flex-col overflow-y-auto px-3 py-2"
 				>
-					{rows.map(row => {
-						const name = contactDisplayName(row.participant)
-
-						return (
-							<li
-								key={row.participant.userId.toString()}
-								className="flex h-14 items-center gap-2 rounded-xl px-2 text-sm"
-							>
-								<UserAvatar
-									src={row.participant.avatar}
-									name={name}
-								/>
-								<div className="ml-1 min-w-0 flex-1">
-									<p className="truncate font-medium">{row.isSelf ? t("noteParticipantSelf", { name }) : name}</p>
-									<p className="truncate text-xs text-muted-foreground">{row.participant.email}</p>
-								</div>
-								{renderRowControls(row, name)}
-							</li>
-						)
-					})}
+					{rows.map(renderRow)}
 				</ul>
 			</div>
 		)

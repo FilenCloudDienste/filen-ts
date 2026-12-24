@@ -335,6 +335,11 @@ describe("set_note_flags and add_tracks_to_playlist", () => {
 			why: "shared read-only, to archive",
 			extra: { ownerId: 2n, participants: [{ userId: ME, permissionsWrite: false }] },
 			args: { archived: true }
+		},
+		{
+			why: "shared, to take out of the archive",
+			extra: { ownerId: 2n, archive: true, participants: [{ userId: ME, permissionsWrite: true }] },
+			args: { archived: false }
 		}
 	])("refuses a note the menu refuses: $why", async ({ extra, args }) => {
 		sdk.listNotes.mockResolvedValue([note(plan.uuid, "Plan", extra as Partial<Note>)])

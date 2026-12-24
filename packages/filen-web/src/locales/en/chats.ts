@@ -299,9 +299,9 @@ export const chats = {
 	chatInfoTitle: "Chat info",
 	/** Chat info panel — label on the mute switch */
 	chatInfoMute: "Mute notifications",
-	/** Chat info panel — accessible label on a participant row's ⋯ menu (Remove/Block/Unblock); {{name}} = the participant */
+	/** Chat info and note participants panels — accessible label on a participant row's ⋯ menu (Remove/Block/Unblock, a note's permission); {{name}} = the participant */
 	chatInfoParticipantMenu: "Actions for {{name}}",
-	/** Chat info panel — inline marker after a blocked participant's name */
+	/** Chat info and note participants panels — inline marker after a blocked participant's name */
 	chatParticipantBlockedMarker: "Blocked",
 	/** Remove-participant confirm — body copy */
 	chatParticipantRemoveDialogBody: "{{email}} will lose access to this conversation.",

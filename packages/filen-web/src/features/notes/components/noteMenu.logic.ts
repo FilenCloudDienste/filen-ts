@@ -85,10 +85,10 @@ function favoriteDescriptor(note: Note): NoteActionDescriptor {
 export function noteMenuActions(note: Note, currentUserId: bigint | undefined): NoteActionDescriptor[] {
 	const owner = isNoteOwner(note, currentUserId)
 
-	// Trashed is the maximally-reduced set (mirrors drive's own trash-variant menu): only recovery or
-	// permanent removal, nothing else makes sense on a note already on its way out.
+	// Trashed is a reduced set (mirrors drive's own trash-variant menu): recovery or permanent removal for the
+	// owner, the only one the server lets do either; a participant can still leave.
 	if (note.trash) {
-		return [RESTORE, DELETE_PERMANENTLY]
+		return owner ? [RESTORE, DELETE_PERMANENTLY] : [LEAVE]
 	}
 
 	// Undecryptable: the note key never unwrapped for this account, so its metadata + content stay
@@ -116,19 +116,15 @@ export function noteMenuActions(note: Note, currentUserId: bigint | undefined): 
 	]
 
 	// Participants opens the participants panel for anyone on the note: a participant sees who else is on it,
-	// read-only (managing them stays the owner's, inside the panel). History stays open to any participant
-	// (mobile parity — anyone with access can view a note's history; only restoring a version is gated further,
-	// by the restore-from-history dialog itself).
+	// read-only (managing them stays the owner's, inside the panel). History stays open to any participant too:
+	// the server lets everyone on the note read it, and only restoring a version needs write access.
 	actions.push(PARTICIPANTS, HISTORY)
 
 	// Archive/restore are mutually exclusive with each other, not with the rest of the menu — an
 	// archived note keeps rename/duplicate/pin/favorite/tags/type, just swaps Archive for Restore.
-	// Archive itself is owner-gated (mobile and old-web both gate it on ownerId); restoring OUT of archive
-	// is not (mirrors mobile: any participant can restore, only entering archive is owner-only).
-	if (note.archive) {
-		actions.push(RESTORE)
-	} else if (owner) {
-		actions.push(ARCHIVE)
+	// Both are the owner's alone: the server refuses either from a participant.
+	if (owner) {
+		actions.push(note.archive ? RESTORE : ARCHIVE)
 	}
 
 	// Trash (owner) vs. Leave (non-owner self-remove) — the two ways a note can vanish from an owner's
