@@ -99,6 +99,82 @@ describe("terms and presets", () => {
 		expect(foldCase("İıIΣ")).toBe("iiiσ")
 	})
 
+	it("folds final sigma with the other sigmas, so a word matches its capitals", () => {
+		const term = (value: string) => ({ text: value, matchCase: false, wholeWord: false })
+
+		expect(foldCase("οδος")).toBe(foldCase("ΟΔΟΣ"))
+		expect(foldCase("İ οδος ΟΔΟΣ")).toBe("i οδοσ οδοσ")
+		expect(matchTerm("Πελάτης: ΠΑΠΑΔΌΠΟΥΛΟΣ", term("Παπαδόπουλος"))).toEqual([{ start: 9, end: 21 }])
+		expect(matchTerm("Πελάτης: Παπαδόπουλος", term("ΠΑΠΑΔΌΠΟΥΛΟΣ"))).toEqual([{ start: 9, end: 21 }])
+		expect(matchedTerm("ΠΑΠΑΔΌΠΟΥΛΟΣ report", [term("Παπαδόπουλος")])?.text).toBe("Παπαδόπουλος")
+		expect(matchTerm("ΦΩΣ", { text: "φως", matchCase: true, wholeWord: false })).toEqual([])
+	})
+
+	it("does not end a whole word at a combining mark or a letter beyond the basic plane", () => {
+		const whole = (value: string) => ({ text: value, matchCase: false, wholeWord: true })
+
+		expect(matchTerm("रामायण", whole("राम"))).toEqual([])
+		expect(matchTerm("राम आया", whole("राम"))).toEqual([{ start: 0, end: 3 }])
+		expect(matchedTerm("कुमारी", hiddenTerms(["कुमार"]))).toBeNull()
+		expect(matchTerm("a\u{1D400} \u{1D400}a a", whole("a"))).toEqual([{ start: 8, end: 9 }])
+		// Emoji are no part of a word: neither their variation selector nor a keycap hides the name after them.
+		expect(matchTerm("\u2764\uFE0FJohn", whole("john"))).toEqual([{ start: 2, end: 6 }])
+		expect(matchTerm("1\uFE0F\u20E3John", whole("john"))).toEqual([{ start: 3, end: 7 }])
+	})
+
+	it("keeps a whole word next to a variation selector, which only picks a glyph", () => {
+		const whole = { text: "渡\u8FBA", matchCase: false, wholeWord: true }
+
+		expect(matchTerm("氏名: 渡\u8FBA\u{E0100} 様", whole)).toEqual([{ start: 4, end: 6 }])
+		expect(matchedTerm("渡\u8FBA\u{E0100} 様", [whole])).toBe(whole)
+		// The Mongolian selectors are marks of their own block.
+		expect(matchTerm("ᠭ\u180B ᠭ", { ...whole, text: "ᠭ" })).toEqual([
+			{ start: 0, end: 1 },
+			{ start: 3, end: 4 }
+		])
+		expect(matchTerm("渡\u8FBA家", whole)).toEqual([])
+
+		const pattern = compilePattern(whole)
+
+		if (pattern === null) throw new Error("no pattern")
+
+		expect(matchPattern("渡\u8FBA\u{E0100} 様, \u2764\uFE0F渡\u8FBA", pattern)).toEqual([
+			{ start: 0, end: 2 },
+			{ start: 10, end: 12 }
+		])
+		expect(matchPattern("渡\u8FBA家", pattern)).toEqual([])
+	})
+
+	it("reads a word on past a variation selector inside it", () => {
+		for (const [text, value, start] of [
+			["渡\u8FBA\u{E0100}家", "渡\u8FBA", 0],
+			["渡\u8FBA\u{E0100}家", "家", 4],
+			["ᠭ\u180Bᠠ", "ᠭ", 0],
+			["ᠭ\u180Bᠠ", "ᠠ", 2]
+		] as const) {
+			const term = { text: value, matchCase: false, wholeWord: true }
+			const pattern = compilePattern(term)
+			const loose = compilePattern({ ...term, wholeWord: false })
+
+			if (pattern === null || loose === null) throw new Error("no pattern")
+
+			expect(matchTerm(text, term)).toEqual([])
+			expect(matchPattern(text, pattern)).toEqual([])
+			expect(matchPattern(text, loose)).toEqual([{ start, end: start + value.length }])
+		}
+
+		// An emoji ends a word even where its base character is a letter or a number.
+		for (const text of ["\u2139\uFE0FJohn", "\u3299\uFE0FJohn", "a John\u2139\uFE0F", "a John1\uFE0F\u20E3"]) {
+			const pattern = compilePattern({ text: "John", matchCase: false, wholeWord: true })
+			const start = text.lastIndexOf("John")
+
+			if (pattern === null) throw new Error("no pattern")
+
+			expect(matchTerm(text, { text: "john", matchCase: false, wholeWord: true })).toEqual([{ start, end: start + 4 }])
+			expect(matchPattern(text, pattern)).toEqual([{ start, end: start + 4 }])
+		}
+	})
+
 	it("matches across Unicode composition and white space runs, mapping back to whole characters", () => {
 		const term = (value: string, matchCase: boolean, wholeWord: boolean) => ({ text: value, matchCase, wholeWord })
 		const decomposed = "Dear Jose\u0301, from José"
@@ -448,6 +524,25 @@ describe("covered words", () => {
 
 		expect(coveredWords(text, covered)).toEqual(["Mallory", "1,000,000"])
 		expect(coveredWords("été rose", [true, true, true, true, true, true, true, true])).toEqual(["rose"])
+	})
+
+	it("covers a mark with its letter, so the word is still found whole in a tag", () => {
+		// A nonspacing mark is drawn without a width, so its own box never lies under a mark.
+		for (const word of ["สมบัติ", "राजगुरु", "abc𞤀\u{1e944}"]) {
+			const text = `a ${word} b`
+			const covered = Array.from(text, (_, index) => {
+				const at = index - (text.charCodeAt(index) >= 0xdc00 && text.charCodeAt(index) < 0xe000 ? 1 : 0)
+
+				return index >= 2 && index < 2 + word.length && !/\p{Mn}/u.test(String.fromCodePoint(text.codePointAt(at) ?? 0))
+			})
+			const words = coveredWords(text, covered)
+
+			expect(words).toEqual([word])
+			expect(matchedTerm(`Seal of ${word}.`, hiddenTerms(words))?.text).toBe(word)
+		}
+
+		// A mark whose letter is not covered is no part of a covered word.
+		expect(coveredWords("e\u0301 rose", [false, false, false, true, true, true, true])).toEqual(["rose"])
 	})
 
 	it("keeps the longest words as whole-word, case-sensitive terms up to the limit", () => {

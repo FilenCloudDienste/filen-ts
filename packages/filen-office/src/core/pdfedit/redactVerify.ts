@@ -2,7 +2,7 @@
 // was redacted (the manifest), why a check failed, term matching, the find presets, and the geometry both sides agree
 // on. Coordinates are MuPDF page space (points, origin top left, y down), the space annotations and stext use.
 
-import { foldCase, isWordChar } from "../text/caseFold"
+import { foldCase, isWordAfter, isWordBefore, wordEdges } from "../text/caseFold"
 import { nfcWithMap } from "../text/nfc"
 import { invertMatrix, transformPoint, type PdfMatrix } from "./matrix"
 
@@ -377,7 +377,7 @@ function findForm(haystack: string, needle: string, wholeWord: boolean): TextMat
 	for (let at = haystack.indexOf(needle); at >= 0; at = haystack.indexOf(needle, at + 1)) {
 		const end = at + needle.length
 
-		if (wholeWord && (isWordChar(haystack[at - 1]) || isWordChar(haystack[end]))) continue
+		if (wholeWord && (isWordBefore(haystack, at) || isWordAfter(haystack, end))) continue
 
 		matches.push({ start: at, end })
 		at = end - 1
@@ -483,10 +483,12 @@ export const MIN_HIDDEN_WORD = 4
 export const MAX_HIDDEN_TERMS = 1000
 
 const EDGE_PUNCTUATION = /^[\p{P}\p{S}]+|[\p{P}\p{S}]+$/gu
+const COMBINING_MARK = /^\p{M}$/u
 
 // The words of a page's text that its marks covered, read before they were applied: each word (split on white space,
 // edge punctuation trimmed) of every run of covered characters, at least MIN_HIDDEN_WORD long. `covered[i]` tells
-// whether UTF-16 unit `i` of `text` lies under a mark.
+// whether UTF-16 unit `i` of `text` lies under a mark. A combining mark drawn without a width lies under none: it goes
+// with its letter, as in whole-word matching.
 export function coveredWords(text: string, covered: readonly boolean[]): string[] {
 	const words = new Set<string>()
 	let run = ""
@@ -501,8 +503,18 @@ export function coveredWords(text: string, covered: readonly boolean[]): string[
 	}
 
 	for (let index = 0; index < text.length; index++) {
-		if (covered[index] === true) run += text[index]
-		else flush()
+		if (covered[index] === true) {
+			run += text[index]
+
+			continue
+		}
+
+		const character = run === "" ? "" : String.fromCodePoint(text.codePointAt(index) ?? 0)
+
+		if (COMBINING_MARK.test(character)) {
+			run += character
+			index += character.length - 1
+		} else flush()
 	}
 
 	flush()
@@ -781,7 +793,11 @@ export function compilePattern(pattern: RedactionTerm): RegExp | null {
 		if (letters[index] === true && marks[index + 1] !== true) source += "\\p{M}*"
 	}
 
-	if (pattern.wholeWord) source = `(?<![\\p{L}\\p{N}\\p{M}])${source}(?![\\p{L}\\p{N}\\p{M}])`
+	if (pattern.wholeWord) {
+		const { last, first } = wordEdges()
+
+		source = `(?<!${last})${source}(?!${first})`
+	}
 
 	return new RegExp(source, pattern.matchCase ? "gu" : "giu")
 }

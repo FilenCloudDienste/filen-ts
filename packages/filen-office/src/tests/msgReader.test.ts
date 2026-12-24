@@ -231,6 +231,21 @@ describe("readMsg", () => {
 		)
 	})
 
+	it("decodes an HTML body in the message's Internet code page", async () => {
+		const html = async (codepage: bigint, body: readonly number[]) => {
+			const bytes = Uint8Array.from([...ascii("<p>"), ...body, ...ascii("</p>")])
+			const entries = storageEntries([], 32, [[0x3fde, PT_INT32, codepage]], new Map(), new Map([[0x1013, bytes]]))
+
+			return ok(await readMsg(await cfbBytes(entries))).html
+		}
+		const kanji = [0x1b, 0x24, 0x42, 0x46, 0x7c, 0x4b, 0x5c, 0x1b, 0x28, 0x42]
+
+		expect(await html(38598n, [0xf9, 0xec, 0xe5, 0xed])).toBe("<p>שלום</p>")
+		expect(await html(50221n, kanji)).toBe("<p>日本</p>")
+		expect(await html(50222n, kanji)).toBe("<p>日本</p>")
+		expect(await html(51936n, [0xd6, 0xd0, 0xb9, 0xfa])).toBe("<p>中国</p>")
+	})
+
 	it("counts recipients past the limit without reading them", async () => {
 		const many: CfbWriteEntry[] = [...storageEntries([], 32, [])]
 

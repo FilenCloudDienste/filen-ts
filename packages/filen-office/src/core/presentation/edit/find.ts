@@ -1,3 +1,4 @@
+import { isWordAfter, isWordBefore } from "../../text/caseFold"
 import type { Paragraph, Run, TextBody } from "../model"
 
 // Find and replace over DrawingML text bodies. A paragraph's find text is its runs' text in order (a:br as "\n", a
@@ -5,7 +6,7 @@ import type { Paragraph, Run, TextBody } from "../model"
 // Matches lie inside runs of plain text (a:r): a match never takes in a break, a field or kept content, so replacing
 // one never deletes them (PowerPoint's Replace leaves fields alone the same way). Case-insensitive matching folds
 // each UTF-16 unit on its own (lengths never change, so offsets hold), and a whole word is one with no letter,
-// digit or underscore on either side.
+// mark, digit or underscore on either side (text/caseFold.ts).
 
 export interface FindQuery {
 	readonly query: string
@@ -21,8 +22,6 @@ export interface Matcher {
 
 // Matches of one query stop at this many per body (hostile bodies; the deck-wide limit is the caller's).
 export const MAX_BODY_MATCHES = 100_000
-
-const WORD = /[\p{L}\p{N}_]/u
 
 export function matcherOf(query: FindQuery): Matcher | undefined {
 	if (query.query.length === 0) return undefined
@@ -51,18 +50,6 @@ export function fold(text: string): string {
 	return out
 }
 
-function wordAt(text: string, index: number): boolean {
-	if (index < 0 || index >= text.length) return false
-
-	const code = text.charCodeAt(index)
-
-	// A surrogate pair is tested whole.
-	if (code >= 0xdc00 && code <= 0xdfff && index > 0) return WORD.test(text.slice(index - 1, index + 1))
-	if (code >= 0xd800 && code <= 0xdbff) return WORD.test(text.slice(index, index + 2))
-
-	return WORD.test(text[index] ?? "")
-}
-
 // Matches of `matcher` in `text` (non-overlapping, left to right), as [start, end) offsets in `text`.
 export function matchesIn(text: string, matcher: Matcher, visit: (start: number, end: number) => boolean): void {
 	matchesInRange(text, matcher.caseSensitive ? text : fold(text), matcher, 0, text.length, visit)
@@ -87,7 +74,7 @@ function matchesInRange(
 
 		const end = found + length
 
-		if (matcher.wholeWord && ((found > from && wordAt(text, found - 1)) || (end < to && wordAt(text, end)))) {
+		if (matcher.wholeWord && (isWordBefore(text, found, from) || isWordAfter(text, end, to))) {
 			at = found + 1
 			continue
 		}

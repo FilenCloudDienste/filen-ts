@@ -1,36 +1,36 @@
-// Case-insensitive comparison for find: folded text keeps the original's UTF-16 indices.
+// Case-insensitive and whole-word comparison for find: folded text keeps the original's UTF-16 indices.
 
-// Case folding one code point at a time, so indices into the folded text are indices into the original. The Turkish
-// dotted capital I (U+0130, whose lower case is two code units) and dotless small i (U+0131, whose upper case is I)
-// both fold to a plain i, so a case-insensitive "istanbul" finds "İSTANBUL" and "ıstanbul". Whole-string lower casing
-// gives the same result unless the text holds U+0130 or U+03A3 (whose lower case depends on the letters around it).
+// The Turkish dotted capital I (U+0130) and dotless small i (U+0131, whose upper case is I) both fold to a plain i, so
+// a case-insensitive "istanbul" finds "İSTANBUL" and "ıstanbul". Every sigma folds to σ: lower casing gives ς or σ by
+// the letters around it. Only U+0130 changes length when lower cased, so it is replaced before.
 export function foldCase(text: string): string {
-	if (!text.includes("İ") && !text.includes("Σ")) {
-		const lower = text.toLowerCase()
+	let folded = (text.includes("İ") ? text.replaceAll("İ", "i") : text).toLowerCase()
 
-		return lower.includes("ı") ? lower.replaceAll("ı", "i") : lower
-	}
+	if (folded.includes("ı")) folded = folded.replaceAll("ı", "i")
 
-	const chunks: string[] = []
-
-	for (const char of text) {
-		if (char === "İ" || char === "ı") {
-			chunks.push("i")
-
-			continue
-		}
-
-		const lower = char.toLowerCase()
-
-		chunks.push(lower.length === char.length ? lower : char)
-	}
-
-	return chunks.join("")
+	return folded.includes("ς") ? folded.replaceAll("ς", "σ") : folded
 }
 
-const WORD = /[\p{L}\p{N}_]/u
+// Regular expression source (u flag) of a word's last character before a position and its first one after it: a letter,
+// mark or digit, or one of `more`. A variation selector only picks the glyph of the character before it, so it neither
+// carries a word on nor ends it: the character past it decides (a character takes one selector at most). What U+FE0E or
+// U+FE0F turns into an emoji (an ℹ, a keycap's digit) is no word character, nor is the keycap mark.
+export function wordEdges(more = ""): { readonly last: string; readonly first: string } {
+	const word = `(?![\\p{Variation_Selector}\\u20E3])[\\p{L}\\p{M}\\p{N}${more}](?![\\uFE0E\\uFE0F])`
 
-// Whether a character (one code point) is part of a word for whole-word matching.
-export function isWordChar(char: string | undefined): boolean {
-	return char !== undefined && WORD.test(char)
+	return { last: `${word}\\p{Variation_Selector}?`, first: `\\p{Variation_Selector}?${word}` }
+}
+
+const EDGES = wordEdges("_")
+const WORD_BEFORE = new RegExp(`${EDGES.last}$`, "u")
+const WORD_AFTER = new RegExp(`^${EDGES.first}`, "u")
+
+// Whether a word reaches up to a UTF-16 index from before it, or on from it, for whole-word matching (an underscore
+// counts as part of a word). Text outside [from, to) is not looked at. The slices hold all the expressions can read.
+export function isWordBefore(text: string, index: number, from = 0): boolean {
+	return index > from && WORD_BEFORE.test(text.slice(Math.max(from, index - 4), index))
+}
+
+export function isWordAfter(text: string, index: number, to = text.length): boolean {
+	return index < to && WORD_AFTER.test(text.slice(index, Math.min(to, index + 5)))
 }

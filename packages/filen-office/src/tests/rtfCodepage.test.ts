@@ -96,4 +96,19 @@ describe("RTF code pages", () => {
 		expect(decodeCodepage(open, 0, open.length, 50220)).toBe("\u4e00")
 		expect(decodeCodepage(latin1("0l"), 0, 2, 50220)).toBe("0l")
 	})
+
+	it("decodes the Internet code pages of Hebrew, Japanese and Chinese mail", () => {
+		const kanji = hex([0x1b, 0x24, 0x42, 0x30, 0x6c, 0x1b, 0x28, 0x42])
+		const kana = hex([0x1b, 0x28, 0x49, 0x31, 0x1b, 0x28, 0x42])
+
+		for (const codepage of [50221, 50222]) {
+			expect(codepageSupported(codepage)).toBe(true)
+			expect(decodeCodepage(kanji, 0, kanji.length, codepage)).toBe("\u4e00")
+			expect(decodeCodepage(kana, 0, kana.length, codepage)).toBe("\uff71")
+			expect(decodeCodepage(latin1("plain text"), 0, 10, codepage)).toBe("plain text")
+		}
+
+		expect(decodeCodepage(hex([0xf9, 0xec, 0xe5, 0xed]), 0, 4, 38598)).toBe("שלום")
+		expect(decodeCodepage(hex([0xd6, 0xd0, 0xb9, 0xfa]), 0, 4, 51936)).toBe("中国")
+	})
 })

@@ -67,6 +67,11 @@ describe("presentation find matching", () => {
 		// 𝐀 (U+1D400) is a letter: "a𝐀" is not the whole word "a".
 		expect(matches("a\u{1D400} a", { query: "a", wholeWord: true })).toEqual([[4, 5]])
 		expect(matches("\u{1D400}a", { query: "a", wholeWord: true })).toEqual([])
+		// A vowel sign carries the word on; an emoji's variation selector does not.
+		expect(matches("रामायण राम", { query: "राम", wholeWord: true })).toEqual([[7, 10]])
+		expect(matches("\u2764\uFE0Fcat", { query: "cat", wholeWord: true })).toEqual([[2, 5]])
+		// A glyph variant inside a word does not end it.
+		expect(matches("ᠭ\u180Bᠠ ᠭ\u180B", { query: "ᠭ", wholeWord: true })).toEqual([[4, 5]])
 	})
 
 	it("never matches across a line break, a field or content kept as source, but across plain runs", () => {

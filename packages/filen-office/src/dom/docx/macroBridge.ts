@@ -18,7 +18,7 @@ import {
 	type MacroParagraphPatch,
 	type MacroRunPatch
 } from "../../core/macros/bridge/protocol"
-import { foldCase, isWordChar } from "../../core/text/caseFold"
+import { foldCase, isWordAfter, isWordBefore } from "../../core/text/caseFold"
 
 // The page side of a Word macro run on the main story of one document: what answers the docx calls of the macro
 // bridge (core/macros/bridge/protocol.ts) once the page validated them.
@@ -622,7 +622,7 @@ export class MacroDocxBridge {
 		const needle = matchCase ? text : foldCase(text)
 		// Takes a match at [start, end); false once the limit is reached and another was found.
 		const take = (start: number, end: number): boolean => {
-			if (wholeWord && (this.wordCharAt(start - 1) || this.wordCharAt(end))) return true
+			if (wholeWord && (this.wordAt(start, isWordBefore) || this.wordAt(end, isWordAfter))) return true
 
 			if (matches.length / 2 >= limit) {
 				more = true
@@ -808,24 +808,11 @@ export class MacroDocxBridge {
 		return parts.join("")
 	}
 
-	private wordCharAt(position: number): boolean {
-		if (position < 0 || position >= this.length) return false
-
+	// One side of a story position, tested in its paragraph's text: paragraph ends end words.
+	private wordAt(position: number, test: (text: string, index: number) => boolean): boolean {
 		const i = this.paragraphAt(position)
-		const text = textOf(this.nodes[i] as Node).text
-		const offset = position - (this.starts[i] ?? 0)
 
-		if (offset >= text.length) return false
-
-		const code = text.charCodeAt(offset)
-		const pair =
-			(code & 0xfc00) === 0xd800
-				? text.slice(offset, offset + 2)
-				: (code & 0xfc00) === 0xdc00
-					? text.slice(offset - 1, offset + 1)
-					: text.charAt(offset)
-
-		return isWordChar(pair)
+		return test(textOf(this.nodes[i] as Node).text, position - (this.starts[i] ?? 0))
 	}
 
 	// -----------------------------------------------------------------------------------------------------------

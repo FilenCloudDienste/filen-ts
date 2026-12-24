@@ -48,7 +48,8 @@ export function charsetCodepage(charset: number): number | undefined {
 	return CHARSET_CODEPAGES.get(charset)
 }
 
-// Encoding Standard labels (https://encoding.spec.whatwg.org/) for the code pages the specification lists.
+// Encoding Standard labels (https://encoding.spec.whatwg.org/) for the code pages the specification lists and the
+// Internet ones Outlook messages name. 50222's shift bytes (SO/SI) for half-width kana have no decoder there.
 const LABELS: ReadonlyMap<number, string> = new Map([
 	[708, "iso-8859-6"],
 	[819, "windows-1252"],
@@ -88,14 +89,18 @@ const LABELS: ReadonlyMap<number, string> = new Map([
 	[28599, "iso-8859-9"],
 	[28603, "iso-8859-13"],
 	[28605, "iso-8859-15"],
+	[38598, "iso-8859-8-i"],
 	[50220, "iso-2022-jp"],
+	[50221, "iso-2022-jp"],
+	[50222, "iso-2022-jp"],
 	[51932, "euc-jp"],
+	[51936, "gbk"],
 	[51949, "euc-kr"],
 	[54936, "gb18030"],
 	[65001, "utf-8"]
 ])
-// The stateful 7-bit page in LABELS.
-const ISO_2022_JP = 50220
+// The stateful 7-bit pages in LABELS.
+const ISO_2022_JP: ReadonlySet<number> = new Set([50220, 50221, 50222])
 
 // Windows-1252's 0x80..0x9F (the Encoding Standard's index; the five bytes it leaves undefined map to the C1
 // controls of the same value), decoded here because Hermes has no TextDecoder: the rest of its range is Latin-1.
@@ -320,7 +325,7 @@ export function decodeCodepage(bytes: Uint8Array, start: number, end: number, co
 	}
 
 	// ISO-2022-JP is 7-bit: its escape sequences switch character sets, so all-ASCII bytes still need its decoder.
-	let ascii = codepage !== ISO_2022_JP
+	let ascii = !ISO_2022_JP.has(codepage)
 
 	for (let i = start; ascii && i < end; i++) {
 		if ((bytes[i] ?? 0) >= 0x80) {

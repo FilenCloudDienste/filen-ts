@@ -537,6 +537,20 @@ describe("docx macro bridge: find", () => {
 		expect(find("\u{10428}")).toEqual([11, 13])
 		expect(find("\u{10428}", true)).toEqual([11, 13])
 	})
+
+	it("matches a final sigma with its capital, and no whole word that a combining mark carries on", async () => {
+		const { bridge } = await opened({ body: p("φως ΦΩΣ") + p("रामायण राम") + p("ᠭ\u180Bᠠ ᠭ\u180B") })
+		const length = bridge.begin()
+		const find = (text: string, wholeWord = false) => [
+			...ok(bridge.find({ from: 0, to: length, text, matchCase: false, wholeWord, limit: 10 })).matches
+		]
+
+		expect(find("ΦΩΣ")).toEqual([0, 3, 4, 7])
+		expect(find("φως", true)).toEqual([0, 3, 4, 7])
+		expect(find("राम")).toEqual([8, 11, 15, 18])
+		expect(find("राम", true)).toEqual([15, 18])
+		expect(find("ᠭ", true)).toEqual([23, 24])
+	})
 })
 
 describe("docx macro bridge: the Word object model", () => {

@@ -13,6 +13,7 @@ import { compileProject } from "../../../core/macros/lang/compile"
 import { createMacroObjectBuiltins } from "../../../core/macros/lang/builtins/objects"
 import { type MacroRunResult, MacroVm } from "../../../core/macros/lang/vm"
 import { createMacroWordModel, type MacroWordModel, type MacroWordSelection } from "../../../core/macros/model/word"
+import { foldCase, isWordAfter, isWordBefore } from "../../../core/text/caseFold"
 import { allBuiltins } from "../builtinsHarness"
 
 // A fake Word page for the Word object model's tests: the main story as its text projection (paragraph marks "\r",
@@ -28,10 +29,6 @@ export interface FakeFormat {
 }
 
 class Refusal extends Error {}
-
-function isWordChar(char: string): boolean {
-	return /[\p{L}\p{N}_]/u.test(char)
-}
 
 export class FakeDocxHost {
 	text: string
@@ -131,8 +128,8 @@ export class FakeDocxHost {
 			case "docx.find": {
 				this.span(call.from, call.to, false)
 
-				const haystack = call.matchCase ? this.text : this.text.toLowerCase()
-				const needle = call.matchCase ? call.text : call.text.toLowerCase()
+				const haystack = call.matchCase ? this.text : foldCase(this.text)
+				const needle = call.matchCase ? call.text : foldCase(call.text)
 				const matches: number[] = []
 				let at = call.from
 				let more = false
@@ -145,10 +142,7 @@ export class FakeDocxHost {
 					}
 
 					const end = found + needle.length
-					const whole =
-						!call.wholeWord ||
-						((found === 0 || !isWordChar(this.text.charAt(found - 1))) &&
-							(end >= this.text.length || !isWordChar(this.text.charAt(end))))
+					const whole = !call.wholeWord || (!isWordBefore(this.text, found) && !isWordAfter(this.text, end))
 
 					if (whole) {
 						if (matches.length / 2 === call.limit) {
