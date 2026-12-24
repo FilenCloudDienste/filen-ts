@@ -2,7 +2,6 @@ import type * as Mupdf from "mupdf"
 import { concatMatrix, type PdfMatrix } from "../../../core/pdfedit/matrix"
 import {
 	parseContent,
-	sectionEnd,
 	spliceContent,
 	writeOperation,
 	type ContentEdit,
@@ -12,18 +11,24 @@ import {
 import { intersectRects, rectsOverlap, transformRect, type RedactRect } from "../../../core/pdfedit/redactVerify"
 import { TEXT_ALTERNATIVES } from "./structure"
 
-// Content-stream passes MuPDF's redaction does not do: shadings painted under an area mark, the text alternatives of
-// marked content whose drawing a redaction changed, and (sanitize) content in hidden layers. Streams are rewritten by
-// splicing (content.ts in core): what a pass does not change is copied byte for byte.
+// Content-stream passes MuPDF's redaction does not do: shadings painted under an area mark, and the text alternatives of
+// marked content whose drawing a redaction changed (redactedForms.ts: in the forms a page draws). Streams are rewritten
+// by splicing (contentStream.ts in core): what a pass does not change is copied byte for byte.
 
-const MAX_FORM_DEPTH = 12
-const PATH_PAINT = new Set(["n", "f", "F", "f*", "B", "B*", "b", "b*", "S", "s"])
-const PATH_BUILD = new Set(["m", "l", "c", "v", "y", "h", "re"])
-const TEXT_SHOW = new Set(["Tj", "'", '"', "TJ"])
+export const MAX_FORM_DEPTH = 12
+export const PATH_PAINT = new Set(["n", "f", "F", "f*", "B", "B*", "b", "b*", "S", "s"])
+export const PATH_BUILD = new Set(["m", "l", "c", "v", "y", "h", "re"])
+export const TEXT_SHOW = new Set(["Tj", "'", '"', "TJ"])
 const IDENTITY: PdfMatrix = [1, 0, 0, 1, 0, 0]
 
 export function streamBytes(stream: Mupdf.PDFObject): Uint8Array {
-	return stream.readStream().asUint8Array().slice()
+	const buffer = stream.readStream()
+
+	try {
+		return buffer.asUint8Array().slice()
+	} finally {
+		buffer.destroy()
+	}
 }
 
 // A page's content, its streams joined.
@@ -75,7 +80,7 @@ function rectOf(object: Mupdf.PDFObject): RedactRect | null {
 }
 
 // A shallow copy of a dictionary, without the keys given.
-function copyDict(document: Mupdf.PDFDocument, source: Mupdf.PDFObject, without: readonly string[] = []): Mupdf.PDFObject {
+export function copyDict(document: Mupdf.PDFDocument, source: Mupdf.PDFObject, without: readonly string[] = []): Mupdf.PDFObject {
 	const copy = document.newDictionary()
 
 	source.forEach((value, key) => {
@@ -247,7 +252,7 @@ function hexOf(bytes: Uint8Array): string {
 	return out
 }
 
-function propertyDict(resources: Mupdf.PDFObject, operand: PdfOperand | undefined): Mupdf.PDFObject | null {
+export function propertyDict(resources: Mupdf.PDFObject, operand: PdfOperand | undefined): Mupdf.PDFObject | null {
 	if (operand?.kind !== "name") return null
 
 	const dict = resources.get("Properties", operand.value)
@@ -313,14 +318,15 @@ function drawSignature(resources: Mupdf.PDFObject, operation: PdfOperation, dept
 	return `F(${inner})`
 }
 
-// The marked-content sections of a page's content, in order, with what each draws.
-export function markedSections(page: Mupdf.PDFObject): { readonly operations: PdfOperation[]; readonly sections: MarkedSection[] } {
-	const resources = page.getInheritable("Resources")
-	const operations = parseContent(pageContent(page))
+// What a stream's operations draw, as a comparable string.
+export function drawingOf(resources: Mupdf.PDFObject, operations: readonly PdfOperation[]): string {
+	return operations.map(operation => drawSignature(resources, operation, 0, new Set())).join("")
+}
+
+// The marked-content sections of a stream's operations, in order, with what each draws.
+export function sectionsOf(resources: Mupdf.PDFObject, operations: readonly PdfOperation[]): MarkedSection[] {
 	const sections: MarkedSection[] = []
 	const open: { index: number; mcid: number | null; signature: string }[] = []
-
-	if (!resources.isDictionary()) return { operations, sections }
 
 	operations.forEach((operation, index) => {
 		if (operation.operator === "BDC" || operation.operator === "BMC") {
@@ -346,9 +352,15 @@ export function markedSections(page: Mupdf.PDFObject): { readonly operations: Pd
 
 	for (const unclosed of open) sections.push({ open: unclosed.index, mcid: unclosed.mcid, signature: unclosed.signature })
 
-	sections.sort((left, right) => left.open - right.open)
+	return sections.sort((left, right) => left.open - right.open)
+}
 
-	return { operations, sections }
+// The marked-content sections of a page's own content (redactedForms.ts looks into the forms it draws).
+export function markedSections(page: Mupdf.PDFObject): { readonly operations: PdfOperation[]; readonly sections: MarkedSection[] } {
+	const resources = page.getInheritable("Resources")
+	const operations = parseContent(pageContent(page))
+
+	return { operations, sections: resources.isDictionary() ? sectionsOf(resources, operations) : [] }
 }
 
 // The sections whose drawing changed between two snapshots of one page; all of them when the sections no longer
@@ -363,17 +375,21 @@ export function changedSections(before: readonly MarkedSection[], after: readonl
 	})
 }
 
-// Removes the text alternatives of the given sections from their marked-content properties (inline in the stream,
-// or in the page's Properties resources). Returns whether the page changed.
-export function stripSectionText(
-	document: Mupdf.PDFDocument,
-	page: Mupdf.PDFObject,
+// The marked content of a set of sections, by what holds its text alternatives.
+export interface SectionTexts {
+	// The operations that carry them inline, rewritten without.
+	readonly edits: ContentEdit[]
+	// The names of the Properties resources that carry them.
+	readonly properties: ReadonlySet<string>
+}
+
+export function sectionTexts(
+	resources: Mupdf.PDFObject,
 	operations: readonly PdfOperation[],
 	sections: readonly MarkedSection[]
-): boolean {
-	const resources = page.getInheritable("Resources")
+): SectionTexts {
 	const edits: ContentEdit[] = []
-	let changed = false
+	const named = new Set<string>()
 
 	for (const section of sections) {
 		const operation = operations[section.open]
@@ -386,113 +402,32 @@ export function stripSectionText(
 			const entries = new Map([...properties.entries].filter(([key]) => !TEXT_ALTERNATIVES.includes(key)))
 
 			edits.push({ start: operation.start, end: operation.end, replacement: writeOperation("BDC", [tag, { kind: "dict", entries }]) })
-		} else if (resources.isDictionary()) {
+		} else if (properties?.kind === "name" && resources.isDictionary()) {
 			const dict = propertyDict(resources, properties)
 
-			for (const key of TEXT_ALTERNATIVES) {
-				if (dict !== null && !dict.get(key).isNull()) {
-					dict.delete(key)
-					changed = true
-				}
-			}
+			if (dict !== null && TEXT_ALTERNATIVES.some(key => !dict.get(key).isNull())) named.add(properties.value)
 		}
 	}
+
+	return { edits, properties: named }
+}
+
+// Removes the text alternatives of the given sections from their marked-content properties (inline in the stream,
+// or in the page's Properties resources). Returns whether the page changed.
+export function stripSectionText(
+	document: Mupdf.PDFDocument,
+	page: Mupdf.PDFObject,
+	operations: readonly PdfOperation[],
+	sections: readonly MarkedSection[]
+): boolean {
+	const resources = page.getInheritable("Resources")
+	const { edits, properties } = sectionTexts(resources, operations, sections)
+
+	for (const name of properties) for (const key of TEXT_ALTERNATIVES) resources.get("Properties", name).delete(key)
 
 	if (edits.length > 0) setPageContent(document, page, spliceContent(pageContent(page), edits))
 
-	return changed || edits.length > 0
-}
-
-// ——— Hidden layers (sanitize) ———
-
-export type OcVisibility = (properties: Mupdf.PDFObject) => boolean
-
-// Removes, in place, the marked-content sections and XObject draws of a stream whose optional content is hidden.
-// Hidden is a property of the document, not of where a stream is used, so shared streams are rewritten once.
-function removeHiddenIn(
-	document: Mupdf.PDFDocument,
-	stream: Mupdf.PDFObject | null,
-	bytes: Uint8Array,
-	resources: Mupdf.PDFObject,
-	visible: OcVisibility,
-	done: Set<number>,
-	depth: number
-): Uint8Array | null {
-	const operations = parseContent(bytes)
-	const edits: ContentEdit[] = []
-
-	for (let index = 0; index < operations.length; index++) {
-		const operation = operations[index]
-
-		if (operation === undefined) continue
-		if (operation.operator === "BDC" && operation.operands[0]?.kind === "name" && operation.operands[0].value === "OC") {
-			const properties = propertyDict(resources, operation.operands[1])
-
-			if (properties !== null && !visible(properties)) {
-				const end = sectionEnd(operations, index)
-				const last = operations[end]
-
-				edits.push({ start: operation.start, end: last?.end ?? bytes.length })
-
-				if (end < 0) break
-
-				index = end
-
-				continue
-			}
-		}
-		if (operation.operator !== "Do") continue
-
-		const name = operation.operands[0]?.kind === "name" ? operation.operands[0].value : ""
-		const xobject = resources.get("XObject", name)
-
-		if (!xobject.isStream()) continue
-
-		const oc = xobject.get("OC")
-
-		if (oc.isDictionary() && !visible(oc)) {
-			edits.push({ start: operation.start, end: operation.end })
-
-			continue
-		}
-
-		if (xobject.get("Subtype").asName() === "Form" && depth < MAX_FORM_DEPTH)
-			removeHiddenStream(document, xobject, resources, visible, done, depth + 1)
-	}
-
-	// Patterns draw content of their own.
-	resources.get("Pattern").forEach(pattern => {
-		if (pattern.isStream() && depth < MAX_FORM_DEPTH) removeHiddenStream(document, pattern, resources, visible, done, depth + 1)
-	})
-
-	if (edits.length === 0) return null
-
-	const out = spliceContent(bytes, edits)
-
-	if (stream !== null) stream.writeStream(out)
-
-	return out
-}
-
-function removeHiddenStream(
-	document: Mupdf.PDFDocument,
-	stream: Mupdf.PDFObject,
-	parentResources: Mupdf.PDFObject,
-	visible: OcVisibility,
-	done: Set<number>,
-	depth: number
-): void {
-	const number = stream.asIndirect()
-
-	if (number !== 0) {
-		if (done.has(number)) return
-
-		done.add(number)
-	}
-
-	const resources = stream.get("Resources").isDictionary() ? stream.get("Resources") : parentResources
-
-	removeHiddenIn(document, stream, streamBytes(stream), resources, visible, done, depth)
+	return properties.size > 0 || edits.length > 0
 }
 
 // An annotation's appearance streams: each of /N, /D and /R, or each state of one.
@@ -509,41 +444,6 @@ export function appearanceStreams(annotation: Mupdf.PDFObject): Mupdf.PDFObject[
 	})
 
 	return streams
-}
-
-// Removes the page's hidden-layer content, its hidden annotations, and hidden content in its annotations'
-// appearances. Returns whether the page changed.
-export function removeHiddenContent(document: Mupdf.PDFDocument, page: Mupdf.PDFPage, visible: OcVisibility, done: Set<number>): boolean {
-	const object = page.getObject()
-	const resources = object.getInheritable("Resources")
-	let changed = false
-
-	if (resources.isDictionary()) {
-		const out = removeHiddenIn(document, null, pageContent(object), resources, visible, done, 0)
-
-		if (out !== null) {
-			setPageContent(document, object, out)
-			changed = true
-		}
-	}
-
-	// A copy: deleting an annotation splices MuPDF's cached list.
-	for (const annotation of [...page.getAnnotations()]) {
-		const annotObject = annotation.getObject()
-		const oc = annotObject.get("OC")
-
-		if (oc.isDictionary() && !visible(oc)) {
-			page.deleteAnnotation(annotation)
-			changed = true
-
-			continue
-		}
-
-		for (const stream of appearanceStreams(annotObject))
-			removeHiddenStream(document, stream, document.newDictionary(), visible, done, 0)
-	}
-
-	return changed
 }
 
 // Removes thumbnails and the alternate and OPI versions of the page's images and forms (or, with `remove` false,

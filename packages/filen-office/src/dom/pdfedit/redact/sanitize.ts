@@ -1,6 +1,9 @@
 import type * as Mupdf from "mupdf"
 import { referenceAnnotations } from "../annotations/shared"
-import { removeHiddenContent, type OcVisibility } from "./content"
+import { removeXfa } from "../fillSign/forms"
+import { DRAWN_MAPS, hiddenLayers, removeHiddenContent, removeHiddenObjects, type OcVisibility } from "./hiddenLayers"
+import { emptyRemoved } from "./removed"
+import { stripObjectStructText } from "./structure"
 
 // Sanitize, the optional last step of applying redactions (one journal operation): the document information
 // dictionary, every XMP metadata stream (document, pages, images, fonts, anything), attachments, JavaScript and every
@@ -168,12 +171,36 @@ export function forEachDocumentDict(document: Mupdf.PDFDocument, visit: (dict: M
 	})
 }
 
+// The page's annotations and links that are objects of their own, by number.
+function annotationObjects(page: Mupdf.PDFPage): ReadonlyMap<number, Mupdf.PDFObject> {
+	const objects = new Map<number, Mupdf.PDFObject>()
+
+	page.getObject()
+		.get("Annots")
+		.forEach(entry => {
+			if (entry.isIndirect()) objects.set(entry.asIndirect(), entry)
+		})
+
+	return objects
+}
+
+function deleteEntries(dict: Mupdf.PDFObject, gone: (value: Mupdf.PDFObject) => boolean): void {
+	const keys: (string | number)[] = []
+
+	dict.forEach((value, key) => {
+		if (gone(value)) keys.push(key)
+	})
+
+	for (const key of keys) dict.delete(key)
+}
+
 // Sanitizes the document. Returns the pages whose content or annotations changed.
 export function sanitizeForRedaction(document: Mupdf.PDFDocument): number[] {
 	const pages: number[] = []
 	const trailer = document.getTrailer()
 	const root = trailer.get("Root")
-	const visible = ocVisibility(document)
+	// Without the catalog's entry no viewer hides anything.
+	const layers = root.get("OCProperties").isDictionary() ? hiddenLayers(document, ocVisibility(document)) : null
 
 	trailer.delete("Info")
 
@@ -185,22 +212,22 @@ export function sanitizeForRedaction(document: Mupdf.PDFDocument): number[] {
 
 	if (!isNavigation(root.get("OpenAction"))) root.delete("OpenAction")
 
-	const form = root.get("AcroForm")
-
-	if (form.isDictionary()) form.delete("XFA")
+	removeXfa(document)
 
 	// Hidden layers first: they decide which annotations are left to clean.
-	const done = new Set<number>()
+	const removed = new Map<number, Mupdf.PDFObject>()
 
 	for (let index = 0; index < document.countPages(); index++) {
 		referenceAnnotations(document, index)
 
 		const page = document.loadPage(index)
-		let changed = removeHiddenContent(document, page, visible, done)
+		const before = annotationObjects(page)
+		let changed = layers !== null && removeHiddenContent(layers, page)
 
 		// A copy: deleting an annotation splices MuPDF's cached list, which would skip the one after it.
 		for (const annotation of [...page.getAnnotations()]) {
 			if (DROPPED_ANNOTATIONS.has(annotation.getType())) {
+				stripObjectStructText(document, annotation.getObject())
 				page.deleteAnnotation(annotation)
 				changed = true
 			}
@@ -213,16 +240,26 @@ export function sanitizeForRedaction(document: Mupdf.PDFDocument): number[] {
 			}
 		}
 
+		const after = annotationObjects(page)
+
+		for (const [number, object] of before) if (!after.has(number)) removed.set(number, object)
+
 		page.destroy()
 
 		if (changed) pages.push(index)
 	}
+
+	// Once no page lists them: something else (a structure tree, another annotation) can still refer to them.
+	for (const object of removed.values()) emptyRemoved(object)
+
+	const isGone = layers === null ? null : removeHiddenObjects(layers)
 
 	// Then every dictionary anywhere: metadata, page pieces, additional actions, associated files, thumbnails and
 	// every action that is not navigation (JavaScript, launch, submit, URI, named actions, media).
 	forEachDocumentDict(document, (dict, role) => {
 		// The keys of a resources map or name map are names, not the format's keys.
 		if (role === "names") return
+		if (role === "resources" && isGone !== null) for (const map of DRAWN_MAPS) deleteEntries(dict.get(map), isGone)
 
 		for (const key of DROPPED_KEYS) if (!dict.get(key).isNull()) dict.delete(key)
 

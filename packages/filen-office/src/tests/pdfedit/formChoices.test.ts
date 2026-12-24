@@ -481,7 +481,7 @@ describe("a list box's chosen options", () => {
 
 				document.endOperation()
 				document.beginOperation("redact")
-				scrubTermsForRedaction(document, [{ text: "Kowalski", matchCase: true, wholeWord: false }])
+				scrubTermsForRedaction(mupdf, document, [{ text: "Kowalski", matchCase: true, wholeWord: false }])
 				document.endOperation()
 				expect(listed(document), `${above}, ${edit}`).toEqual(["Red", "Łukasz ", "Green"])
 				document.undo()

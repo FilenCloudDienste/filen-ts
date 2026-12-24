@@ -78,8 +78,9 @@ export type RedactionVerdict = { readonly ok: true } | { readonly ok: false; rea
 
 // Write options for a redacted file: a full rewrite without unused objects, so no earlier revision or orphaned
 // original survives; never renumbered (savePlan.ts PDF_FULL_SAVE_OPTIONS: the document goes on after a copy or a
-// failed check). The host adds its encryption option.
-export const REDACTION_SAVE_OPTIONS = "garbage=yes,compress,objstms"
+// failed check). Without object streams: MuPDF packs dictionaries nothing refers to into them too. The host adds its
+// encryption option.
+export const REDACTION_SAVE_OPTIONS = "garbage=yes,compress"
 
 // ——— Geometry ———
 

@@ -67,7 +67,7 @@ function redact(name: string | Uint8Array, options: Redaction): { readonly bytes
 
 	const applied = applyAllRedactions(mupdf, document, { removeAnnotations: options.removeAnnotations ?? true })
 
-	scrubTermsForRedaction(document, terms)
+	scrubTermsForRedaction(mupdf, document, terms)
 
 	if (options.sanitize ?? true) sanitizeForRedaction(document)
 
@@ -475,7 +475,7 @@ describe("encrypted files", () => {
 
 		const applied = applyAllRedactions(mupdf, document, { removeAnnotations: true })
 
-		scrubTermsForRedaction(document, [term])
+		scrubTermsForRedaction(mupdf, document, [term])
 		sanitizeForRedaction(document)
 
 		const bytes = save(document, `${REDACTION_SAVE_OPTIONS},encrypt=keep`)
@@ -556,7 +556,7 @@ describe("scrubbing terms outside the pages", () => {
 
 		custom.put("SecretOwner", document.newString("Secret agency"))
 		custom.put("Plain", document.newName("SecretName"))
-		scrubTermsForRedaction(document, [SECRET_TERM])
+		scrubTermsForRedaction(mupdf, document, [SECRET_TERM])
 
 		const bytes = save(document)
 		const saved = open(bytes)
@@ -580,7 +580,7 @@ describe("scrubbing terms outside the pages", () => {
 		custom.put("XSecret", document.newString("two"))
 		custom.put("Y", document.newString("three"))
 		custom.put("SecretY", document.newString("four"))
-		scrubTermsForRedaction(document, [SECRET_TERM])
+		scrubTermsForRedaction(mupdf, document, [SECRET_TERM])
 
 		const saved = open(save(document))
 		const info = saved.getTrailer().get("Info")
@@ -608,7 +608,7 @@ describe("scrubbing terms outside the pages", () => {
 
 		const applied = applyAllRedactions(mupdf, document, { removeAnnotations: true })
 
-		scrubTermsForRedaction(document, terms)
+		scrubTermsForRedaction(mupdf, document, terms)
 
 		const bytes = save(document)
 		const file = open(bytes)
@@ -623,7 +623,7 @@ describe("scrubbing terms outside the pages", () => {
 	it("clears a button whose appearance state holds the term", () => {
 		const document = open(makeFormPdf())
 
-		scrubTermsForRedaction(document, [term("Yes")])
+		scrubTermsForRedaction(mupdf, document, [term("Yes")])
 
 		const bytes = save(document)
 		const saved = open(bytes)
@@ -662,7 +662,7 @@ describe("scrubbing terms outside the pages", () => {
 		const before = buttons(open(makeFormPdf()))
 		const document = open(makeFormPdf())
 
-		scrubTermsForRedaction(document, terms)
+		scrubTermsForRedaction(mupdf, document, terms)
 
 		const bytes = save(document)
 
@@ -772,7 +772,7 @@ describe("entries of /Annots without an object of their own", () => {
 			])
 		)
 
-		scrubTermsForRedaction(document, [{ text: "secret", matchCase: false, wholeWord: false }])
+		scrubTermsForRedaction(mupdf, document, [{ text: "secret", matchCase: false, wholeWord: false }])
 		expect(contentsOf(open(save(document)))).toEqual(["apart", "indirect"])
 	})
 
@@ -839,7 +839,7 @@ describe("null entries a full save makes of references to missing objects", () =
 		const document = open(fieldPdf())
 
 		expect(fields(document).get(0, "Kids", 0).isNull()).toBe(true)
-		expect(scrubTermsForRedaction(document, [SECRET_TERM])).toEqual([0])
+		expect(scrubTermsForRedaction(mupdf, document, [SECRET_TERM])).toEqual([0])
 
 		const field = fields(open(save(document))).get(0)
 

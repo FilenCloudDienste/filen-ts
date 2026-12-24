@@ -3,6 +3,7 @@ import type { CropMargins } from "../../../core/pdfedit/crop"
 import type { RedactionMark } from "../../../core/pdfedit/redactVerify"
 import { referenceAnnotations } from "../annotations/shared"
 import { cropPages, cropPagesToContent, outsideCropRects } from "../pages/index"
+import { takeIndex } from "../redact/documentIndex"
 import { applyPageRedactions, markArea, markText, pageRedactionMarks, removeRedactionMark } from "../redact/index"
 import { recordRedaction, type RedactedRegions } from "./redact"
 import type { MupdfModule } from "../protocol"
@@ -57,6 +58,7 @@ function removeOutside(
 ): { readonly changed: number[]; readonly redacted: RedactedRegions[] } {
 	const changed = new Set<number>()
 	const redacted: RedactedRegions[] = []
+	const { index: shared, keep } = takeIndex(document)
 
 	for (const [index, rects] of outsideCropRects(document, pages, margins)) {
 		if (rects.length === 0) continue
@@ -71,7 +73,7 @@ function removeOutside(
 
 		page.destroy()
 
-		const applied = applyPageRedactions(mupdf, document, index, { removeAnnotations: true })
+		const applied = applyPageRedactions(mupdf, document, index, { removeAnnotations: true }, shared)
 
 		for (const other of applied.pages) changed.add(other)
 
@@ -87,6 +89,10 @@ function removeOutside(
 		page.destroy()
 		changed.add(index)
 	}
+
+	shared.emptyAllRemoved()
+
+	if (redacted.length > 0) keep()
 
 	return { changed: [...changed], redacted }
 }

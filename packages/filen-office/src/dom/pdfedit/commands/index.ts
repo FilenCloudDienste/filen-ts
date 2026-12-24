@@ -11,6 +11,7 @@ import { PAGE_COMMANDS, type PdfPageCommands } from "./pages"
 import { REDACT_COMMANDS, type PdfRedactCommands } from "./redact"
 import { SIGN_COMMANDS, type PdfSignCommands } from "./sign"
 import { TEXT_EDIT_COMMANDS, type PdfTextEditCommands } from "./textEdit"
+import { forgetIndex } from "../redact/documentIndex"
 import type { PdfCommand } from "./types"
 
 // Every command the editor runs, one table per feature. A feature adds one import and one spread line here, and its
@@ -48,8 +49,28 @@ export const PDF_COMMANDS: { readonly [K in PdfCommandName]: PdfCommand<PdfComma
 	...SIGN_COMMANDS
 }
 
+// The commands that hand what they read of the document on to the next (redact/documentIndex.ts); any other may change
+// it.
+const KEEP_INDEX: ReadonlySet<string> = new Set<PdfCommandName>(["redact.apply", "crop.removeOutside"])
+
+const BY_NAME: ReadonlyMap<string, PdfCommand<unknown>> = new Map(
+	(Object.entries(PDF_COMMANDS) as [string, PdfCommand<unknown>][]).map(([name, command]) => [
+		name,
+		KEEP_INDEX.has(name)
+			? command
+			: {
+					...command,
+					run: (context, args) => {
+						forgetIndex(context.document)
+
+						return command.run(context, args)
+					}
+				}
+	])
+)
+
 export function pdfCommand(name: string): PdfCommand<unknown> | undefined {
-	return Object.hasOwn(PDF_COMMANDS, name) ? (PDF_COMMANDS[name as PdfCommandName] as PdfCommand<unknown>) : undefined
+	return BY_NAME.get(name)
 }
 
 export {

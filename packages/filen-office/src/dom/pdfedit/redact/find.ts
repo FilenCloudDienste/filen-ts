@@ -27,7 +27,11 @@ export interface PageText {
 }
 
 export function pageText(page: Mupdf.PDFPage): PageText {
-	const stext = page.toStructuredText("")
+	return structuredText(page.toStructuredText(""))
+}
+
+// Structured text as pageText gives it. Frees it.
+export function structuredText(stext: Mupdf.StructuredText): PageText {
 	const quads: (RedactQuad | null)[] = []
 	let text = ""
 	let lineStart = true

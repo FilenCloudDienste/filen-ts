@@ -1,6 +1,5 @@
 import type * as Mupdf from "mupdf"
 import { concatMatrix, invertMatrix, type PdfMatrix, transformPoint } from "../../../core/pdfedit/matrix"
-import { contentStrings } from "../../../core/pdfedit/contentStream"
 import {
 	forEachCoveredPixel,
 	glyphCore,
@@ -11,7 +10,6 @@ import {
 	quadOverlapsRect,
 	rectsOverlap,
 	segmentCrossesRect,
-	streamReadings,
 	transformRect,
 	transformRectQuad,
 	type RedactionFailure,
@@ -28,7 +26,17 @@ import type { MupdfModule } from "../protocol"
 import { removeAlternates } from "./content"
 import { pageText } from "./find"
 import { childDictRole, indirectDictRoles, type PdfDictRole } from "./sanitize"
-import { isUserNameValue, userNames } from "./structure"
+import { isUserNameValue, TEXT_ALTERNATIVES, userNames } from "./structure"
+import {
+	HIDDEN_FLAGS,
+	isFormatString,
+	showAllLayers,
+	streamKind,
+	termInAppearances,
+	termInStream,
+	textRoles,
+	type TextRoles
+} from "./termText"
 
 // The redaction verifier, run on the saved file (opened read-only in its own engine, so it may change the open
 // document in memory: it enables every optional content group and unhides every annotation, and never saves). All
@@ -36,10 +44,12 @@ import { isUserNameValue, userNames } from "./structure"
 // - one revision; with sanitize, no metadata, attachments, scripts or page pieces; on redacted pages, no thumbnails
 //   or alternate images;
 // - every page a mark was on is still there (a scrub that broke the page tree must not pass);
-// - no searched term in any page's text (all layers on) nor in any decoded string or non-image stream of any object
-//   (annotations, fields, bookmarks, destinations, URIs, tags, page labels, XMP, attachment names, …), nor in any name
-//   a person chose (structure.ts userNames; the format's own names and keys are not searched);
-// - no word the marks covered in the structure tree (its text alternatives would still spell it out);
+// - no searched term in any page's text (all layers on), in the text an appearance of an annotation or field draws, nor
+//   in any decoded string or non-image stream of any object (annotations, fields, bookmarks, destinations, URIs, tags,
+//   page labels, XMP, attachment names, …), nor in any name a person chose (structure.ts userNames; the format's own
+//   names, keys and strings, and the operators, numbers and glyph codes of drawing streams are not searched:
+//   termText.ts);
+// - no word the marks covered in a text alternative of the structure tree, which would still spell it out;
 // - no glyph (filled, stroked, clipping or invisible; in forms, patterns and annotation appearances) inside a mark;
 // - every pixel of every image drawn over a mark is the redaction fill (white, opaque; unpainted for stencils);
 // - under area and page marks, no drawing or shading that touches the mark.
@@ -75,17 +85,21 @@ const ANNOTATION_TYPES = new Set([
 	"3D",
 	"Projection"
 ])
-const HIDDEN_FLAGS = 1 | 2 | 32
 const SCRIPT_ACTIONS = new Set(["JavaScript", "Launch", "SubmitForm", "ImportData", "ResetForm", "Rendition", "RichMediaExecute"])
 
+// Without searched terms nothing asks for them.
+const NO_ROLES: TextRoles = { contents: new Set(), cmaps: new Set(), format: new Set() }
+
 interface Scan {
+	readonly mupdf: MupdfModule
 	readonly terms: readonly RedactionTerm[]
-	// The terms searched in the structure tree: the terms, and the words the marks covered.
-	readonly tagTerms: readonly RedactionTerm[]
+	// The words the marks covered, searched only in the text alternatives of the structure tree.
+	readonly hidden: readonly RedactionTerm[]
 	readonly sanitized: boolean
 	// Object number of each page's content streams, to name the page a term was found on.
 	readonly contentPages: ReadonlyMap<number, number>
 	readonly infoNumber: number
+	readonly roles: TextRoles
 	readonly fail: Fail
 	failed: () => boolean
 }
@@ -109,51 +123,79 @@ function placeOf(dict: Mupdf.PDFObject, infoNumber: number, number: number): Red
 	return "file"
 }
 
-function scanText(text: string, scan: Scan, place: RedactionPlace): void {
-	const term = matchedTerm(text, scan.terms)
+function scanText(text: string, scan: Scan, place: RedactionPlace, terms = scan.terms): void {
+	const term = matchedTerm(text, terms)
 
 	if (term !== null) scan.fail({ code: "term", term: term.text, place })
 }
 
-// Strings of a direct object tree, and the names in it a person chose (indirect references are scanned as their own
-// objects).
+function scanString(value: Mupdf.PDFObject, scan: Scan, place: RedactionPlace, terms = scan.terms): void {
+	// Each reading on its own: joined, a term could match across the join (white space runs match as one space).
+	const text = value.asString()
+	const bytes = pdfTextString(value.asByteString())
+
+	scanText(text, scan, place, terms)
+
+	if (bytes !== text && !scan.failed()) scanText(bytes, scan, place, terms)
+}
+
+// Strings of a direct object tree but the format's own, and the names in it a person chose (indirect references are
+// scanned as their own objects).
 function scanValue(value: Mupdf.PDFObject, scan: Scan, place: RedactionPlace, depth: number): void {
 	if (scan.failed() || depth > 64 || value.isIndirect()) return
 
 	if (value.isString()) {
-		// Each reading on its own: joined, a term could match across the join (white space runs match as one space).
-		const text = value.asString()
-		const bytes = pdfTextString(value.asByteString())
-
-		scanText(text, scan, place)
-
-		if (bytes !== text && !scan.failed()) scanText(bytes, scan, place)
+		scanString(value, scan, place)
 
 		return
 	}
 
 	if (value.isDictionary() || value.isArray()) {
 		value.forEach((child, key) => {
+			if (child.isString() && isFormatString(value, key)) return
 			if (!child.isName()) scanValue(child, scan, place, depth + 1)
 			else if (!scan.failed() && isUserNameValue(value, key, child.asName())) scanText(child.asName(), scan, place)
 		})
 	}
 }
 
+// The covered words in the text alternatives of a structure element, and of those written inline under it.
+function scanAlternatives(element: Mupdf.PDFObject, scan: Scan, depth: number): void {
+	if (scan.failed() || depth > 64) return
+
+	if (element.isArray()) {
+		element.forEach(kid => {
+			if (!kid.isIndirect()) scanAlternatives(kid, scan, depth + 1)
+		})
+	}
+
+	if (!element.isDictionary()) return
+
+	for (const key of TEXT_ALTERNATIVES) {
+		const text = element.get(key)
+
+		if (text.isString() && !scan.failed()) scanString(text, scan, "tags", scan.hidden)
+	}
+
+	const kids = element.get("K")
+
+	if (!kids.isIndirect()) scanAlternatives(kids, scan, depth + 1)
+}
+
 // The names a person chose that only their place in the document tells (dictionary keys, tags).
-function scanUserNames(document: Mupdf.PDFDocument, scan: Scan, tagScan: Scan): void {
+function scanUserNames(document: Mupdf.PDFDocument, scan: Scan): void {
 	const chosen = userNames(document)
 
 	for (const { dict, fixed, place } of chosen.keys) {
 		dict.forEach((_, key) => {
-			if (typeof key === "string" && !fixed.has(key) && !scan.failed()) scanText(key, place === "tags" ? tagScan : scan, place)
+			if (typeof key === "string" && !fixed.has(key) && !scan.failed()) scanText(key, scan, place)
 		})
 	}
 
 	for (const { holder, key, place } of chosen.values) {
 		const value = holder.get(key)
 
-		if (value.isName() && !scan.failed()) scanText(value.asName(), place === "tags" ? tagScan : scan, place)
+		if (value.isName() && !scan.failed()) scanText(value.asName(), scan, place)
 	}
 }
 
@@ -194,60 +236,16 @@ function scanDicts(value: Mupdf.PDFObject, scan: Scan, depth: number, role: PdfD
 	}
 }
 
-// Streams that hold no text a person wrote: pictures, font programs, colour profiles, sampled functions, and the
-// file's own cross-reference and object streams (whose objects are scanned one by one). Reading their binary as
-// text would only find short terms by chance.
-function isBinaryStream(stream: Mupdf.PDFObject): boolean {
-	const type = stream.get("Type").asName()
-	const subtype = stream.get("Subtype").asName()
-
-	return (
-		subtype === "Image" ||
-		subtype === "Type1C" ||
-		subtype === "CIDFontType0C" ||
-		subtype === "OpenType" ||
-		type === "XRef" ||
-		type === "ObjStm" ||
-		!stream.get("Length1").isNull() ||
-		!stream.get("Length2").isNull() ||
-		!stream.get("FunctionType").isNull() ||
-		(!stream.get("N").isNull() && type === "") ||
-		(!stream.get("Width").isNull() && !stream.get("Height").isNull())
-	)
-}
-
-function scanStream(stream: Mupdf.PDFObject, number: number, scan: Scan, place: RedactionPlace): void {
-	if (scan.terms.length === 0 || isBinaryStream(stream)) return
-
-	let bytes: Uint8Array
-
-	try {
-		bytes = stream.readStream().asUint8Array()
-	} catch {
-		bytes = stream.readRawStream().asUint8Array()
-	}
-
+function scanStream(document: Mupdf.PDFDocument, stream: Mupdf.PDFObject, number: number, scan: Scan, place: RedactionPlace): void {
 	const page = scan.contentPages.get(number)
-	const where: RedactionPlace = page === undefined ? place : "page"
-	const report = (term: RedactionTerm): void => {
-		scan.fail(
-			page === undefined
-				? { code: "term", term: term.text, place: where }
-				: { code: "term", term: term.text, place: where, page: page + 1 }
-		)
-	}
+	const outer = page === undefined ? null : document.findPage(page).getInheritable("Resources")
+	const term = termInStream(scan.mupdf, stream, streamKind(stream, number, scan.roles), scan.terms, outer)
 
-	for (const reading of streamReadings(bytes)) {
-		const term = matchedTerm(reading, scan.terms)
+	if (term === null) return
 
-		if (term !== null) return report(term)
-	}
-
-	for (const string of contentStrings(bytes)) {
-		const term = matchedTerm(pdfTextString(string), scan.terms)
-
-		if (term !== null) return report(term)
-	}
+	scan.fail(
+		page === undefined ? { code: "term", term: term.text, place } : { code: "term", term: term.text, place: "page", page: page + 1 }
+	)
 }
 
 function scanObjects(document: Mupdf.PDFDocument, scan: Scan): void {
@@ -260,8 +258,6 @@ function scanObjects(document: Mupdf.PDFDocument, scan: Scan): void {
 		return
 	}
 
-	// The structure tree is searched for the covered words too.
-	const tagScan: Scan = { ...scan, terms: scan.tagTerms }
 	// The encryption dictionary and the file identifier are binary.
 	const encryption = trailer.get("Encrypt").asIndirect()
 	// Only the sanitized check reads the roles (checkDict).
@@ -279,10 +275,9 @@ function scanObjects(document: Mupdf.PDFDocument, scan: Scan): void {
 
 		scanDicts(object, scan, 0, roles.get(number) ?? null)
 
-		const target = place === "tags" ? tagScan : scan
-
-		if (target.terms.length > 0) scanValue(object, target, place, 0)
-		if (reference.isStream()) scanStream(reference, number, scan, place)
+		if (scan.terms.length > 0 && !scan.roles.format.has(number)) scanValue(object, scan, place, 0)
+		if (scan.hidden.length > 0 && place === "tags") scanAlternatives(object, scan, 0)
+		if (scan.terms.length > 0 && reference.isStream()) scanStream(document, reference, number, scan, place)
 	}
 
 	if (info.isDictionary() && !info.isIndirect()) visit(info, info, 0)
@@ -293,38 +288,10 @@ function scanObjects(document: Mupdf.PDFDocument, scan: Scan): void {
 		visit(reference.resolve(), reference, number)
 	}
 
-	if (!scan.failed() && (scan.terms.length > 0 || tagScan.terms.length > 0)) scanUserNames(document, scan, tagScan)
+	if (!scan.failed() && scan.terms.length > 0) scanUserNames(document, scan)
 }
 
 // ——— Pages ———
-
-function each(object: Mupdf.PDFObject, visit: (value: Mupdf.PDFObject) => void, depth = 0): void {
-	if (depth > 64) return
-
-	visit(object)
-
-	if (object.isDictionary() || object.isArray()) {
-		object.forEach(child => {
-			if (!child.isIndirect()) each(child, visit, depth + 1)
-		})
-	}
-}
-
-// Every optional content group and membership dictionary made into a plain dictionary: MuPDF then treats all
-// optional content as visible (an OCG list can be ON while a membership expression still hides content).
-function enableAllContent(document: Mupdf.PDFDocument): void {
-	const neutralize = (value: Mupdf.PDFObject): void => {
-		if (!value.isDictionary()) return
-
-		const type = value.get("Type").asName()
-
-		if (type === "OCG" || type === "OCMD") value.put("Type", document.newName("Visible"))
-	}
-
-	document.getTrailer().get("Root").delete("OCProperties")
-
-	for (let number = 1; number < document.countObjects(); number++) each(document.newIndirect(number).resolve(), neutralize)
-}
 
 interface Tile {
 	readonly ctm: PdfMatrix
@@ -740,18 +707,20 @@ export function verifyRedactedPdf(mupdf: MupdfModule, document: Mupdf.PDFDocumen
 	}
 
 	scanObjects(document, {
+		mupdf,
 		terms: manifest.terms,
-		tagTerms: [...manifest.terms, ...(manifest.hidden ?? [])],
+		hidden: manifest.hidden ?? [],
 		sanitized: manifest.sanitized,
 		contentPages,
 		infoNumber: document.getTrailer().get("Info").asIndirect(),
+		roles: manifest.terms.length > 0 ? textRoles(document, contentPages.keys()) : NO_ROLES,
 		fail,
 		failed
 	})
 
 	if (failed()) return verdict()
 
-	enableAllContent(document)
+	showAllLayers(document)
 
 	for (let index = 0; index < pageCount && !failed(); index++) {
 		const regions = manifest.regions.filter(region => region.page === index)
@@ -766,7 +735,8 @@ export function verifyRedactedPdf(mupdf: MupdfModule, document: Mupdf.PDFDocumen
 			for (const annotation of [...page.getAnnotations(), ...page.getWidgets()]) {
 				const flags = annotation.getFlags()
 
-				if ((flags & HIDDEN_FLAGS) !== 0) annotation.setFlags(flags & ~HIDDEN_FLAGS)
+				// Not through setFlags: MuPDF would draw a new appearance over the one to check.
+				if ((flags & HIDDEN_FLAGS) !== 0) annotation.getObject().put("F", flags & ~HIDDEN_FLAGS)
 			}
 
 			if (regions.length > 0 && removeAlternates(page.getObject(), false)) fail({ code: "hiddenData" })
@@ -792,6 +762,17 @@ export function verifyRedactedPdf(mupdf: MupdfModule, document: Mupdf.PDFDocumen
 				const term = matchedTerm(pageText(page).text, manifest.terms)
 
 				if (term !== null) fail({ code: "term", term: term.text, place: "page", page: index + 1 })
+
+				const drawn = (annotations: readonly Mupdf.PDFAnnotation[], place: RedactionPlace): void => {
+					for (const annotation of annotations) {
+						const mentioned = failed() ? null : termInAppearances(annotation, manifest.terms)
+
+						if (mentioned !== null) fail({ code: "term", term: mentioned.text, place })
+					}
+				}
+
+				drawn(page.getAnnotations(), "annotation")
+				drawn(page.getWidgets(), "field")
 			}
 
 			page.destroy()

@@ -2,8 +2,11 @@
 // rewrite copies everything it does not change verbatim. Also used to read every string a stream carries (literal and
 // hex, escapes decoded), which is how a check finds text that is not drawn as glyphs (marked-content properties).
 
+import { decodeUtf8, encodeUtf8 } from "../xml/index"
+
 export type PdfOperand =
 	| { readonly kind: "number"; readonly value: number }
+	// Its bytes as nameText reads them.
 	| { readonly kind: "name"; readonly value: string }
 	| { readonly kind: "string"; readonly bytes: Uint8Array }
 	| { readonly kind: "array"; readonly items: readonly PdfOperand[] }
@@ -17,6 +20,8 @@ export interface PdfOperation {
 	// Byte range in the stream, operands included.
 	readonly start: number
 	readonly end: number
+	// An inline image whose end is a guess: what follows it may not be read as it is drawn.
+	readonly unsure?: true
 }
 
 const SPACE = new Uint8Array(256)
@@ -34,6 +39,52 @@ const ESCAPES = new Map([
 	[102, 12]
 ])
 
+// The bytes of a name as text: UTF-8, which is how MuPDF hands out the keys of a dictionary. In a name that is not UTF-8
+// each byte above ASCII becomes a lone surrogate, so no two names read alike and nameBytes gives the bytes back.
+function nameText(bytes: Uint8Array): string {
+	const text = decodeUtf8(bytes)
+	const back = encodeUtf8(text)
+
+	if (back.length === bytes.length && back.every((byte, index) => byte === bytes[index])) return text
+
+	let out = ""
+
+	for (const byte of bytes) out += String.fromCharCode(byte < 0x80 ? byte : 0xdc00 + byte)
+
+	return out
+}
+
+// The bytes of a name operand.
+export function nameBytes(name: string): Uint8Array {
+	const bytes: number[] = []
+
+	for (const char of name) {
+		const code = char.codePointAt(0) ?? 0
+
+		if (code < 0x80) bytes.push(code)
+		else if (code >= 0xdc80 && code <= 0xdcff) bytes.push(code - 0xdc00)
+		else bytes.push(...encodeUtf8(char))
+	}
+
+	return Uint8Array.from(bytes)
+}
+
+const NUMBER = /^[+-]?(?:\d+\.?\d*|\.\d+)$/
+
+// A number as MuPDF reads it: any number of leading "-", and a later "-" ends it. Null for anything else.
+function numberOf(word: string): number | null {
+	// Every operator and number of a stream comes by here.
+	if (NUMBER.test(word)) return Number(word) || 0
+	if (!/^[-+.\d]/.test(word)) return null
+
+	const [, sign, digits = ""] = /^(\+|-*)(\d*\.?\d*)(?:-[-.\d]*)?$/.exec(word) ?? []
+
+	if (sign === undefined || word.indexOf(".") !== word.lastIndexOf(".")) return null
+
+	// Never NaN or -0.
+	return Number(digits) * (sign.startsWith("-") ? -1 : 1) || 0
+}
+
 const isRegular = (code: number): boolean => SPACE[code] !== 1 && DELIMITER[code] !== 1
 const hexValue = (code: number): number =>
 	code >= 48 && code <= 57 ? code - 48 : code >= 65 && code <= 70 ? code - 55 : code >= 97 && code <= 102 ? code - 87 : -1
@@ -44,12 +95,39 @@ type Lexeme =
 	| { readonly kind: "open"; readonly value: "[" | "<<" }
 	| { readonly kind: "close"; readonly value: "]" | ">>" }
 
+// Told of every string and comment the lexer passes, whatever operand or malformed structure it sits in.
+export interface ContentListener {
+	readonly string: (bytes: Uint8Array) => void
+	// Without its "%".
+	readonly comment: (bytes: Uint8Array) => void
+}
+
 class Lexer {
 	position = 0
 	readonly bytes: Uint8Array
+	private readonly listener: ContentListener | undefined
+	private readonly marks = new Map<string, number>()
 
-	constructor(bytes: Uint8Array) {
+	constructor(bytes: Uint8Array, listener?: ContentListener) {
 		this.bytes = bytes
+		this.listener = listener
+	}
+
+	// Where the next `mark` from `from` on ends, null without one. Remembered: images that lack theirs would each search the
+	// rest of the stream.
+	markEnd(mark: ">" | "~>", from: number): number | null {
+		const { bytes, marks } = this
+		const known = marks.get(mark) ?? 0
+
+		if (known >= from + mark.length) return known === Infinity ? null : known
+
+		let at = bytes.indexOf(62, from + mark.length - 1)
+
+		while (mark === "~>" && at >= 0 && bytes[at - 1] !== 126) at = bytes.indexOf(62, at + 1)
+
+		marks.set(mark, at < 0 ? Infinity : at + 1)
+
+		return at < 0 ? null : at + 1
 	}
 
 	skipSpace(): void {
@@ -61,7 +139,11 @@ class Lexer {
 			if (SPACE[code] === 1) {
 				this.position++
 			} else if (code === 37) {
+				const start = this.position + 1
+
 				while (this.position < bytes.length && bytes[this.position] !== 10 && bytes[this.position] !== 13) this.position++
+
+				this.listener?.comment(bytes.subarray(start, this.position))
 			} else {
 				return
 			}
@@ -78,7 +160,7 @@ class Lexer {
 
 		const code = bytes[this.position] ?? 0
 
-		if (code === 40) return { kind: "operand", value: { kind: "string", bytes: this.literal() } }
+		if (code === 40) return { kind: "operand", value: { kind: "string", bytes: this.heard(this.literal()) } }
 		if (code === 60) {
 			if (bytes[this.position + 1] === 60) {
 				this.position += 2
@@ -86,7 +168,7 @@ class Lexer {
 				return { kind: "open", value: "<<" }
 			}
 
-			return { kind: "operand", value: { kind: "string", bytes: this.hex() } }
+			return { kind: "operand", value: { kind: "string", bytes: this.heard(this.hex()) } }
 		}
 		if (code === 62) {
 			this.position += bytes[this.position + 1] === 62 ? 2 : 1
@@ -119,11 +201,19 @@ class Lexer {
 
 		for (let index = start; index < this.position; index++) word += String.fromCharCode(bytes[index] ?? 0)
 
-		if (/^[+-]?(\d+\.?\d*|\.\d+)$/.test(word)) return { kind: "operand", value: { kind: "number", value: Number(word) } }
+		const number = numberOf(word)
+
+		if (number !== null) return { kind: "operand", value: { kind: "number", value: number } }
 		if (word === "true" || word === "false") return { kind: "operand", value: { kind: "bool", value: word === "true" } }
 		if (word === "null") return { kind: "operand", value: { kind: "null" } }
 
 		return { kind: "keyword", value: word }
+	}
+
+	private heard(string: Uint8Array): Uint8Array {
+		this.listener?.string(string)
+
+		return string
 	}
 
 	private literal(): Uint8Array {
@@ -205,29 +295,42 @@ class Lexer {
 	private name(): string {
 		const { bytes } = this
 		let name = ""
+		let ascii = true
 
 		this.position++
 
 		while (this.position < bytes.length && isRegular(bytes[this.position] ?? 0)) {
-			const code = bytes[this.position++] ?? 0
+			let code = bytes[this.position++] ?? 0
 
 			if (code === 35) {
 				const high = hexValue(bytes[this.position] ?? 0)
 				const low = hexValue(bytes[this.position + 1] ?? 0)
 
 				if (high >= 0 && low >= 0) {
-					name += String.fromCharCode(high * 16 + low)
+					code = high * 16 + low
 					this.position += 2
-
-					continue
 				}
 			}
 
+			ascii &&= code < 0x80
 			name += String.fromCharCode(code)
 		}
 
-		return name
+		return ascii ? name : nameText(latin1(name))
 	}
+}
+
+function entriesOf(items: readonly PdfOperand[]): ReadonlyMap<string, PdfOperand> {
+	const entries = new Map<string, PdfOperand>()
+
+	for (let index = 0; index + 1 < items.length; index += 2) {
+		const key = items[index]
+		const value = items[index + 1]
+
+		if (key?.kind === "name" && value !== undefined) entries.set(key.value, value)
+	}
+
+	return entries
 }
 
 // Reads one composite operand after its opening lexeme.
@@ -243,40 +346,177 @@ function composite(lexer: Lexer, open: "[" | "<<"): PdfOperand {
 		// A keyword inside an array or dictionary is malformed; it is dropped.
 	}
 
-	if (open === "[") return { kind: "array", items }
-
-	const entries = new Map<string, PdfOperand>()
-
-	for (let index = 0; index + 1 < items.length; index += 2) {
-		const key = items[index]
-		const value = items[index + 1]
-
-		if (key?.kind === "name" && value !== undefined) entries.set(key.value, value)
-	}
-
-	return { kind: "dict", entries }
+	return open === "[" ? { kind: "array", items } : { kind: "dict", entries: entriesOf(items) }
 }
 
-// The end of an inline image's data: whitespace, "EI", then whitespace, a delimiter or the end.
-function inlineImageEnd(bytes: Uint8Array, from: number): number {
-	for (let index = from; index + 1 < bytes.length; index++) {
-		if (
-			bytes[index] === 69 &&
-			bytes[index + 1] === 73 &&
-			(index === from || SPACE[bytes[index - 1] ?? 0] === 1) &&
-			(index + 2 >= bytes.length || !isRegular(bytes[index + 2] ?? 0))
-		)
-			return index
+const OPERATORS = new Set(
+	(
+		"b B b* B* BDC BI BMC BT BX c cm CS cs d d0 d1 Do DP EMC ET EX f F f* G g gs h i J j K k l m M MP n q Q re RG rg ri s S " +
+		"SC sc SCN scn sh T* Tc Td TD Tf Tj TJ TL Tm Tr Ts Tw Tz v w W W* y ' \""
+	).split(" ")
+)
+// How far past an "EI" is read to tell whether it ends the image: this far, on to the first operator, but no further than
+// the limit. And how many are tried before the first is taken.
+const LOOK_AHEAD = 64
+const LOOK_LIMIT = 4096
+const MAX_ENDS = 32
+const NOT_PRINTABLE = /[^!-~]/
+
+// What the bytes after an "EI" are: "content", known operators or nothing at all; "data", more of the image; or
+// "unclear", what is neither.
+function readAfterEnd(bytes: Uint8Array, from: number): "content" | "data" | "unclear" {
+	const to = Math.min(bytes.length, from + LOOK_LIMIT)
+	const lexer = new Lexer(bytes.subarray(from, to))
+	let depth = 0
+	let empty = true
+	let known = false
+	let unknown = false
+	// Between BX and EX any operator may stand.
+	let lenient = false
+
+	while (lexer.position < LOOK_AHEAD || !(known || unknown)) {
+		const lexeme = lexer.next()
+
+		if (lexeme === null) {
+			if (empty && to === bytes.length) return "content"
+
+			break
+		}
+
+		empty = false
+
+		if (lexeme.kind === "open") depth++
+		else if (lexeme.kind === "close") depth--
+		// No operator that can come first takes a string.
+		else if (lexeme.kind === "operand" && lexeme.value.kind === "string" && depth <= 0 && !known) return "data"
+
+		if (lexeme.kind !== "keyword") continue
+		// An "EI" without its BI: that of this image.
+		if (lexeme.value === "EI" || NOT_PRINTABLE.test(lexeme.value)) return "data"
+		if (OPERATORS.has(lexeme.value)) known = true
+		else if (!lenient) unknown = true
+		if (lexeme.value === "BX" || lexeme.value === "EX") lenient = lexeme.value === "BX"
+		// Binary data again.
+		if (lexeme.value === "BI") break
 	}
 
-	return bytes.length
+	return known && !unknown ? "content" : "unclear"
+}
+
+const COMPONENTS = new Map([
+	["G", 1],
+	["DeviceGray", 1],
+	["CalGray", 1],
+	["I", 1],
+	["Indexed", 1],
+	["RGB", 3],
+	["DeviceRGB", 3],
+	["CalRGB", 3],
+	["CMYK", 4],
+	["DeviceCMYK", 4]
+])
+
+// Where an inline image's data ends by its dictionary: raw samples by their size, ASCII filters at their end mark. Null
+// where that takes decoding or the page's resources.
+function inlineDataEnd(lexer: Lexer, from: number, entries: ReadonlyMap<string, PdfOperand>): number | null {
+	const entry = (short: string, long: string): PdfOperand | undefined => entries.get(short) ?? entries.get(long)
+	const first = (operand: PdfOperand | undefined): string | null => {
+		const name = operand?.kind === "array" ? operand.items[0] : operand
+
+		return name?.kind === "name" ? name.value : null
+	}
+	const number = (short: string, long: string): number => {
+		const operand = entry(short, long)
+
+		return operand?.kind === "number" ? operand.value : Number.NaN
+	}
+	const filter = first(entry("F", "Filter"))
+
+	if (filter === "AHx" || filter === "ASCIIHexDecode") return lexer.markEnd(">", from)
+	if (filter === "A85" || filter === "ASCII85Decode") return lexer.markEnd("~>", from)
+	if (filter !== null) return null
+
+	const mask = entry("IM", "ImageMask")
+	const bits =
+		mask?.kind === "bool" && mask.value
+			? 1
+			: (COMPONENTS.get(first(entry("CS", "ColorSpace")) ?? "") ?? Number.NaN) * number("BPC", "BitsPerComponent")
+	const size = Math.ceil((number("W", "Width") * bits) / 8) * number("H", "Height")
+
+	return size >= 0 ? from + size : null
+}
+
+// The end of an inline image's data: the "EI" where its dictionary puts it, else the first one that no more data follows.
+function inlineImageEnd(
+	lexer: Lexer,
+	from: number,
+	entries: ReadonlyMap<string, PdfOperand>
+): { readonly end: number; readonly unsure: boolean } {
+	const { bytes } = lexer
+	const isEnd = (at: number): boolean =>
+		bytes[at] === 69 && bytes[at + 1] === 73 && (at + 2 >= bytes.length || !isRegular(bytes[at + 2] ?? 0))
+	const dataEnd = inlineDataEnd(lexer, from, entries)
+
+	if (dataEnd !== null) {
+		let at = dataEnd
+
+		while (SPACE[bytes[at] ?? 0] === 1 && at < bytes.length) at++
+
+		if (isEnd(at)) return { end: at, unsure: false }
+	}
+
+	let guess = bytes.length
+	let tried = 0
+
+	for (let at = bytes.indexOf(69, from); at >= 0 && tried < MAX_ENDS; at = bytes.indexOf(69, at + 1)) {
+		if (!isEnd(at)) continue
+
+		const after = readAfterEnd(bytes, at + 2)
+
+		if (after !== "data") return { end: at, unsure: after === "unclear" || (dataEnd !== null && at < dataEnd) }
+		if (tried++ === 0) guess = at
+	}
+
+	return { end: guess, unsure: true }
+}
+
+// Reads the rest of an inline image after its BI: the dictionary, ID, the data and EI.
+function inlineImage(lexer: Lexer): { readonly entries: ReadonlyMap<string, PdfOperand>; readonly unsure: boolean } {
+	const { bytes } = lexer
+	const pairs: PdfOperand[] = []
+
+	for (;;) {
+		const item = lexer.next()
+
+		if (item === null || (item.kind === "keyword" && item.value === "ID")) break
+		if (item.kind === "open") pairs.push(composite(lexer, item.value))
+		else if (item.kind === "operand") pairs.push(item.value)
+	}
+
+	const entries = entriesOf(pairs)
+	// One whitespace byte separates ID from the data, or one line end.
+	const start = lexer.position + (bytes[lexer.position] === 13 && bytes[lexer.position + 1] === 10 ? 2 : 1)
+	const { end, unsure } = inlineImageEnd(lexer, start, entries)
+
+	lexer.position = Math.min(bytes.length, end + 2)
+
+	return { entries, unsure }
 }
 
 // Every operation in the stream. An inline image (BI … ID data EI) is one operation "BI" whose operands are its
 // dictionary; its data stays inside the byte range.
 export function parseContent(bytes: Uint8Array): PdfOperation[] {
-	const lexer = new Lexer(bytes)
 	const operations: PdfOperation[] = []
+
+	for (const operation of contentOperations(bytes)) if (operation.operator !== "") operations.push(operation)
+
+	return operations
+}
+
+// The operations of parseContent one at a time, and last, under the operator "", any operands left without one (a page's
+// content may be split between them). `listener` hears an operation's strings and comments before it is yielded.
+export function* contentOperations(bytes: Uint8Array, listener?: ContentListener): Generator<PdfOperation, void, undefined> {
+	const lexer = new Lexer(bytes, listener)
 	let operands: PdfOperand[] = []
 	let start = -1
 
@@ -300,41 +540,24 @@ export function parseContent(bytes: Uint8Array): PdfOperation[] {
 		}
 		if (lexeme.kind === "close") continue
 		if (lexeme.value === "BI") {
-			const pairs: PdfOperand[] = []
+			const { entries, unsure } = inlineImage(lexer)
 
-			for (;;) {
-				const item = lexer.next()
-
-				if (item === null || (item.kind === "keyword" && item.value === "ID")) break
-				if (item.kind === "open") pairs.push(composite(lexer, item.value))
-				else if (item.kind === "operand") pairs.push(item.value)
+			yield {
+				operator: "BI",
+				operands: [{ kind: "dict", entries }],
+				start,
+				end: lexer.position,
+				...(unsure ? { unsure } : {})
 			}
-
-			// One whitespace byte separates ID from the data.
-			const dataStart = lexer.position + 1
-			const end = inlineImageEnd(bytes, dataStart)
-
-			lexer.position = Math.min(bytes.length, end + 2)
-
-			const entries = new Map<string, PdfOperand>()
-
-			for (let index = 0; index + 1 < pairs.length; index += 2) {
-				const key = pairs[index]
-				const value = pairs[index + 1]
-
-				if (key?.kind === "name" && value !== undefined) entries.set(key.value, value)
-			}
-
-			operations.push({ operator: "BI", operands: [{ kind: "dict", entries }], start, end: lexer.position })
 		} else {
-			operations.push({ operator: lexeme.value, operands, start, end: lexer.position })
+			yield { operator: lexeme.value, operands, start, end: lexer.position }
 		}
 
 		operands = []
 		start = -1
 	}
 
-	return operations
+	if (start >= 0) yield { operator: "", operands, start, end: lexer.position }
 }
 
 // Every string and name in the bytes, decoded from PDF escapes, hex or #xx, wherever it sits (operands, arrays,
@@ -348,17 +571,9 @@ export function contentStrings(bytes: Uint8Array): Uint8Array[] {
 
 		if (lexeme === null) break
 		if (lexeme.kind === "operand" && lexeme.value.kind === "string") strings.push(lexeme.value.bytes)
-		if (lexeme.kind === "operand" && lexeme.value.kind === "name") strings.push(latin1(lexeme.value.value))
-		if (lexeme.kind === "keyword" && lexeme.value === "BI") {
-			// Skip the inline image's data, which is binary.
-			while (lexer.position < bytes.length) {
-				const item = lexer.next()
-
-				if (item === null || (item.kind === "keyword" && item.value === "ID")) break
-			}
-
-			lexer.position = Math.min(bytes.length, inlineImageEnd(bytes, lexer.position + 1) + 2)
-		}
+		if (lexeme.kind === "operand" && lexeme.value.kind === "name") strings.push(nameBytes(lexeme.value.value))
+		// Skipped: its data is binary.
+		if (lexeme.kind === "keyword" && lexeme.value === "BI") inlineImage(lexer)
 	}
 
 	return strings
@@ -373,10 +588,11 @@ function writeOperand(operand: PdfOperand): string {
 		case "name": {
 			let out = "/"
 
-			for (const char of operand.value) {
-				const code = char.charCodeAt(0)
-
-				out += code < 33 || code > 126 || !isRegular(code) || code === 35 ? `#${code.toString(16).padStart(2, "0")}` : char
+			for (const code of nameBytes(operand.value)) {
+				out +=
+					code < 33 || code > 126 || !isRegular(code) || code === 35
+						? `#${code.toString(16).padStart(2, "0")}`
+						: String.fromCharCode(code)
 			}
 
 			return out

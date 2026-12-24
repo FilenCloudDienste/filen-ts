@@ -13,6 +13,7 @@ import {
 import { PdfEngineRefusal } from "../context"
 import type { LoggedStep } from "../editSession"
 import { applyPageRedactions } from "../redact/apply"
+import { takeIndex } from "../redact/documentIndex"
 import { markArea, markPage, markText, removeRedactionMark } from "../redact/marks"
 import { sanitizeForRedaction } from "../redact/sanitize"
 import { scrubTermsForRedaction } from "../redact/scrub"
@@ -169,9 +170,15 @@ const APPLY: PdfCommand<PdfRedactCommands["redact.apply"]> = {
 	run: (context, args) => {
 		requirePage(context, args.page)
 
-		const result = applyPageRedactions(context.mupdf, context.document, args.page, { removeAnnotations: args.removeAnnotations })
+		const { index, keep } = takeIndex(context.document)
+		const result = applyPageRedactions(context.mupdf, context.document, args.page, { removeAnnotations: args.removeAnnotations }, index)
+
+		index.emptyAllRemoved()
 
 		recordRedaction(context.document, args, [{ page: args.page, regions: result.regions, hidden: result.hidden }])
+
+		// Without marks it changed nothing, and stays no step of the history.
+		if (result.regions.length > 0) keep()
 
 		return result.pages
 	}
@@ -263,7 +270,7 @@ export const REDACT_COMMANDS: PdfCommandTable<PdfRedactCommands> = {
 		tool: "content",
 		removesContent: true,
 		parse: args => (isRecord(args) && isRedactionTerms(args["terms"]) ? { terms: args["terms"] } : null),
-		run: (context, args) => scrubTermsForRedaction(context.document, args.terms)
+		run: (context, args) => scrubTermsForRedaction(context.mupdf, context.document, args.terms)
 	},
 	"redact.sanitize": {
 		tool: "content",

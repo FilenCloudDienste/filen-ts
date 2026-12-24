@@ -823,7 +823,8 @@ function dropButtonOption(document: PDFDocument, field: PDFObject, index: number
 	)
 }
 
-function removeReference(list: PDFObject, number: number): void {
+// Removes every reference to object `number` from an array; anything else is left as it is.
+export function removeReference(list: PDFObject, number: number): void {
 	const array = deref(list)
 
 	if (!array.isArray()) return

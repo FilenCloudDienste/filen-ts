@@ -1,17 +1,32 @@
 import type * as Mupdf from "mupdf"
-import { coveredWords, quadBounds, rectsOverlap, type RedactionRegion, type RedactRect } from "../../../core/pdfedit/redactVerify"
-import { referenceAnnotations } from "../annotations/shared"
-import { lazyPages } from "../fields"
+import {
+	coveredWords,
+	hiddenTerms,
+	quadBounds,
+	rectsOverlap,
+	type RedactionRegion,
+	type RedactRect
+} from "../../../core/pdfedit/redactVerify"
+import { popupsOf, referenceAnnotations, removeFromAnnots } from "../annotations/shared"
+import { MAX_FIELD_DEPTH } from "../fields"
+import { fieldOf } from "../fillSign/fields"
+import { removeXfa } from "../fillSign/forms"
+import { removeReference } from "../formDesign"
 import type { MupdfModule } from "../protocol"
-import { changedSections, markedSections, removeAlternates, removeShadings, stripSectionText } from "./content"
+import { appearanceStreams, removeAlternates, removeShadings } from "./content"
+import { RedactionIndex } from "./documentIndex"
 import { pageText } from "./find"
 import { isRedaction, markOf } from "./marks"
+import { dropUnusedPatterns, pageDrawing, stripRedrawn } from "./redactedForms"
+import { GONE, retagRedacted, retagUndrawn, termsNotSpelled } from "./redactedTags"
 import { stripObjectStructText, stripPageStructText } from "./structure"
 
 // Applying a page's redaction marks (one journal operation). Text marks remove the text under their quads, image
 // pixels under them, and drawings they fully cover; area and page marks remove every drawing they touch. Links and
 // form fields over any mark go with their values; other annotations over a mark go when asked (the default). Text
-// alternatives of redacted tagged content, thumbnails and alternate images go too. The marks are consumed.
+// alternatives of redacted tagged content, thumbnails and alternate images go too, and a form's XFA packet, which may
+// repeat anything the pages show. What is removed is emptied, not only taken off the page: a structure tree, a
+// calculation order or resources other pages have too may still refer to it. The marks are consumed.
 
 export interface ApplyRedactionOptions {
 	// Remove annotations and comments over a mark (links and form fields over a mark always go).
@@ -23,7 +38,8 @@ export interface AppliedRedactions {
 	readonly regions: readonly RedactionRegion[]
 	// Pages that changed: the page, and pages showing another widget of a form field whose value was removed.
 	readonly pages: readonly number[]
-	// The words of the page's text the marks covered (coveredWords), for the verifier's manifest.
+	// The words of the page's text the marks covered (coveredWords), for the verifier's manifest: without those a text
+	// alternative keeps that describes none of the redacted content.
 	readonly hidden: readonly string[]
 }
 
@@ -31,37 +47,96 @@ function overlapsAny(rect: RedactRect, regions: readonly RedactionRegion[]): boo
 	return regions.some(region => rectsOverlap(rect, region.rect))
 }
 
-// Removes a form field's value (V, DV up its parent chain) and the appearances of its other widgets, which still
-// show it. Returns the pages of those widgets.
-export function clearField(document: Mupdf.PDFDocument, widget: Mupdf.PDFObject): number[] {
+// What a field holds of its value. A rich text value (RV) and a choice's selected indices (I) repeat /V.
+const VALUE_KEYS: readonly string[] = ["V", "DV", "RV", "I"]
+
+function dropValues(node: Mupdf.PDFObject): void {
+	for (const key of VALUE_KEYS) if (!node.get(key).isNull()) node.delete(key)
+}
+
+// Removes a form field's value (in every field of its name, and up their parent chains), and the appearances and button
+// states that still show it: those of all the field's widgets, and of the fields that inherited a value from a field above
+// it. The tags of those widgets lose their text alternatives and let go of the appearances. Returns the pages of those
+// widgets.
+export function clearField(document: Mupdf.PDFDocument, widget: Mupdf.PDFObject, index: RedactionIndex): number[] {
 	const pages = new Set<number>()
-	const pageIndex = lazyPages(document)
-	let field = widget
+	const field = fieldOf(widget)
+	const tagged = document.getTrailer().get("Root", "StructTreeRoot").isDictionary()
+	// By object number.
+	const widgets = new Set<number>()
+	const appearances = new Set<number>()
+	const undraw = (node: Mupdf.PDFObject): void => {
+		const state = node.get("AS")
+		const on = state.isName() && state.asName() !== "Off"
 
-	for (let depth = 0; depth < 32 && field.isDictionary(); depth++) {
-		field.delete("V")
-		field.delete("DV")
+		if (!on && node.get("AP").isNull()) return
+		if (on) node.put("AS", document.newName("Off"))
+		if (tagged) {
+			widgets.add(node.asIndirect())
 
-		const kids = field.get("Kids")
+			for (const stream of appearanceStreams(node)) appearances.add(stream.asIndirect())
 
-		if (kids.isArray()) {
-			for (let index = 0; index < kids.length; index++) {
-				const kid = kids.get(index)
-
-				// A null entry answers no read.
-				if (!kid.isDictionary() || kid.asIndirect() === widget.asIndirect() || kid.get("AP").isNull()) continue
-
-				kid.delete("AP")
-
-				const page = kid.get("P")
-				const at = page.isIndirect() ? pageIndex().get(page.asIndirect()) : undefined
-
-				if (at !== undefined) pages.add(at)
-			}
+			stripObjectStructText(document, node)
 		}
 
-		field = field.get("Parent")
+		node.delete("AP")
+
+		const page = node.get("P")
+		const at = page.isIndirect() ? index.pages().get(page.asIndirect()) : undefined
+
+		if (at !== undefined) pages.add(at)
 	}
+	// The widgets below a node whose value went. A named kid is a field of its own, showing that value only when it
+	// inherited it; `own`: a nameless one is part of the field.
+	const undrawBelow = (node: Mupdf.PDFObject, inherited: boolean, own: boolean, depth: number): void => {
+		const kids = node.get("Kids")
+
+		if (depth > MAX_FIELD_DEPTH) return
+		if (!kids.isArray()) {
+			undraw(node)
+
+			return
+		}
+
+		kids.forEach(kid => {
+			// A null entry answers no read.
+			if (!kid.isDictionary()) return
+
+			const part = own && kid.get("T").isNull()
+
+			if (part) dropValues(kid)
+			else if (!inherited || !kid.get("V").isNull()) return
+
+			undrawBelow(kid, inherited, part, depth + 1)
+		})
+	}
+
+	// Unless it was with another of its widgets.
+	const terminals = index.cleared.has(field.asIndirect())
+		? []
+		: [field, ...index.sameNamed(field).filter(other => other.asIndirect() !== field.asIndirect())]
+
+	for (const terminal of terminals) {
+		let node = terminal
+
+		if (terminal.isIndirect()) index.cleared.add(terminal.asIndirect())
+
+		for (let depth = 0; depth < MAX_FIELD_DEPTH && node.isDictionary(); depth++) {
+			const held = !node.get("V").isNull() || !node.get("DV").isNull()
+
+			dropValues(node)
+
+			if (depth === 0 || held) undrawBelow(node, held, depth === 0, 0)
+
+			node = node.get("Parent")
+		}
+	}
+
+	// A field may not list it.
+	dropValues(widget)
+	undraw(widget)
+
+	if (widgets.size > 0) for (const element of retagUndrawn(document, index.tags, widgets, appearances)) index.undrawn.add(element)
 
 	const form = document.getTrailer().get("Root", "AcroForm")
 
@@ -70,15 +145,20 @@ export function clearField(document: Mupdf.PDFDocument, widget: Mupdf.PDFObject)
 	return [...pages]
 }
 
-// Removes the widget from its field's Kids or the form's Fields, and a field left without widgets with it.
-function detachWidget(document: Mupdf.PDFDocument, widget: Mupdf.PDFObject): void {
+// Removes the widget from its field's Kids or the form's Fields and from the calculation order, and a field left
+// without widgets with it, to be emptied.
+function detachWidget(document: Mupdf.PDFDocument, widget: Mupdf.PDFObject, index: RedactionIndex): void {
 	const number = widget.asIndirect()
+	const form = document.getTrailer().get("Root", "AcroForm")
+
+	if (form.isDictionary() && number !== 0) removeReference(form.get("CO"), number)
+
 	const remove = (list: Mupdf.PDFObject, target: number): boolean => {
 		if (!list.isArray()) return false
 
-		for (let index = 0; index < list.length; index++) {
-			if (list.get(index).asIndirect() === target) {
-				list.delete(index)
+		for (let at = 0; at < list.length; at++) {
+			if (list.get(at).asIndirect() === target) {
+				list.delete(at)
 
 				return true
 			}
@@ -95,19 +175,39 @@ function detachWidget(document: Mupdf.PDFDocument, widget: Mupdf.PDFObject): voi
 			if (kid.isDictionary()) left = true
 		})
 
-		if (!left) detachWidget(document, parent)
+		if (!left) {
+			detachWidget(document, parent, index)
+			index.removed.push(parent)
+		}
 
 		return
 	}
 
-	remove(document.getTrailer().get("Root", "AcroForm", "Fields"), number)
+	if (form.isDictionary()) remove(form.get("Fields"), number)
+}
+
+// Annotations emptied whatever page lists them: a field goes with its value, and a mark is on the page it was applied to.
+const OWN_PAGE_ONLY: ReadonlySet<string> = new Set(["Widget", "Redact"])
+
+// Has an annotation taken off `page` emptied, and its popup; one another page lists as well is still shown there.
+function discard(document: Mupdf.PDFDocument, page: Mupdf.PDFPage, object: Mupdf.PDFObject, index: RedactionIndex): void {
+	const popup = object.get("Popup")
+
+	stripObjectStructText(document, object)
+
+	if (!OWN_PAGE_ONLY.has(object.get("Subtype").asName()) && index.isListedElsewhere(page.getObject(), object.asIndirect())) return
+
+	if (popup.isDictionary() && popup.get("Subtype").asName() === "Popup") index.removed.push(popup)
+
+	index.removed.push(object)
 }
 
 // Removes an annotation of the page's list with its popup and replies (and theirs). Returns the annotations removed.
 export function removeAnnotationTree(
 	document: Mupdf.PDFDocument,
 	page: Mupdf.PDFPage,
-	root: Mupdf.PDFAnnotation
+	root: Mupdf.PDFAnnotation,
+	index: RedactionIndex
 ): ReadonlySet<Mupdf.PDFAnnotation> {
 	// A copy: deleting an annotation splices MuPDF's cached list.
 	const annotations = [...page.getAnnotations()]
@@ -140,12 +240,15 @@ export function removeAnnotationTree(
 		}
 	}
 
-	for (const annotation of annotations) {
-		if (!doomed.has(annotation)) continue
+	// A popup its annotation does not name back stays listed.
+	const popups = popupsOf(page, numbers)
 
-		stripObjectStructText(document, annotation.getObject())
-		page.deleteAnnotation(annotation)
-	}
+	for (const annotation of annotations) if (doomed.has(annotation)) page.deleteAnnotation(annotation)
+
+	removeFromAnnots(page, popups)
+
+	for (const annotation of doomed) discard(document, page, annotation.getObject(), index)
+	for (const popup of popups) index.removed.push(document.newIndirect(popup))
 
 	return doomed
 }
@@ -155,7 +258,8 @@ function removeOverlying(
 	document: Mupdf.PDFDocument,
 	page: Mupdf.PDFPage,
 	regions: readonly RedactionRegion[],
-	options: ApplyRedactionOptions
+	options: ApplyRedactionOptions,
+	index: RedactionIndex
 ): number[] {
 	const pages: number[] = []
 
@@ -168,10 +272,10 @@ function removeOverlying(
 
 		const object = widget.getObject()
 
-		pages.push(...clearField(document, object))
-		detachWidget(document, object)
-		stripObjectStructText(document, object)
+		pages.push(...clearField(document, object, index))
+		detachWidget(document, object, index)
 		page.deleteAnnotation(widget)
+		discard(document, page, object, index)
 	}
 
 	if (options.removeAnnotations) {
@@ -187,21 +291,44 @@ function removeOverlying(
 			if (type === "Redact" || type === "Popup") continue
 			if (!overlapsAny(annotation.getBounds(), regions)) continue
 
-			for (const other of removeAnnotationTree(document, page, annotation)) removed.add(other)
+			for (const other of removeAnnotationTree(document, page, annotation, index)) removed.add(other)
 		}
 	}
 
 	return pages
 }
 
+// The page's annotations with an object of their own, by its number.
+function listedAnnotations(page: Mupdf.PDFObject): Map<number, Mupdf.PDFObject> {
+	const listed = new Map<number, Mupdf.PDFObject>()
+
+	page.get("Annots").forEach(entry => {
+		if (entry.isIndirect() && entry.isDictionary()) listed.set(entry.asIndirect(), entry)
+	})
+
+	return listed
+}
+
+// The appearance streams of annotations, by object number.
+function appearancesOf(annotations: Iterable<Mupdf.PDFObject>): Map<number, Mupdf.PDFObject> {
+	const streams = new Map<number, Mupdf.PDFObject>()
+
+	for (const annotation of annotations) for (const stream of appearanceStreams(annotation)) streams.set(stream.asIndirect(), stream)
+
+	return streams
+}
+
 // Applies the marks on `pageIndex`. Returns the redacted regions and the pages that changed (none when the page has
-// no marks).
+// no marks). `shared`: the index of a redaction of many pages, which its owner has empty what was removed at the end.
 export function applyPageRedactions(
 	mupdf: MupdfModule,
 	document: Mupdf.PDFDocument,
 	pageIndex: number,
-	options: ApplyRedactionOptions
+	options: ApplyRedactionOptions,
+	shared?: RedactionIndex
 ): AppliedRedactions {
+	const index = shared ?? new RedactionIndex(document)
+
 	referenceAnnotations(document, pageIndex)
 
 	const page = document.loadPage(pageIndex)
@@ -230,14 +357,26 @@ export function applyPageRedactions(
 		}
 	}
 
+	removeXfa(document)
+
 	const text = pageText(page)
-	const hidden = coveredWords(
+	const covered = coveredWords(
 		text.text,
 		text.quads.map(quad => quad !== null && overlapsAny(quadBounds(quad), regions))
 	)
 	const pageObject = page.getObject()
-	const before = markedSections(pageObject).sections
-	const others = removeOverlying(document, page, regions, options)
+	const listed = listedAnnotations(pageObject)
+	// Read before what is removed is emptied, and only where tags may refer to them.
+	const appearances = document.getTrailer().get("Root", "StructTreeRoot").isDictionary()
+		? appearancesOf(listed.values())
+		: new Map<number, Mupdf.PDFObject>()
+	const before = pageDrawing(pageObject)
+	const emptyOriginals = index.originals.watch(pageObject)
+	const others = removeOverlying(document, page, regions, options, index)
+
+	// Pages showing another widget of a field that lost its appearances.
+	for (const other of others) index.originals.changed(document.findPage(other))
+
 	const { PDFPage } = mupdf
 
 	if (areaMarks.length > 0) {
@@ -260,24 +399,49 @@ export function applyPageRedactions(
 		regions.filter(region => region.kind !== "text").map(region => region.rect)
 	)
 
-	const after = markedSections(pageObject)
-	const changed = changedSections(before, after.sections)
+	const { mcids, redrawn } = stripRedrawn(document, pageObject, before)
 
-	if (changed.length > 0) {
-		stripSectionText(document, pageObject, after.operations, changed)
-		stripPageStructText(
-			document,
-			pageObject,
-			changed.length === after.sections.length && before.length !== after.sections.length
-				? "all"
-				: new Set(changed.flatMap(section => (section.mcid === null ? [] : [section.mcid])))
-		)
+	dropUnusedPatterns(document, pageObject)
+
+	// What left the list: links and what MuPDF deletes itself (free text under a mark, the marks) are not empty yet.
+	const left = listedAnnotations(pageObject)
+
+	for (const number of left.keys()) listed.delete(number)
+	for (const object of listed.values()) discard(document, page, object, index)
+
+	if (appearances.size > 0) for (const number of appearancesOf(left.values()).keys()) appearances.delete(number)
+
+	// Appearances the page no longer shows.
+	for (const [number, stream] of appearances) {
+		if (redrawn.has(number)) continue
+
+		stripPageStructText(document, stream, "all")
+		redrawn.set(number, GONE)
 	}
 
+	const owners = retagRedacted(document, index.tags, {
+		page: pageObject.asIndirect(),
+		mcids,
+		removed: new Set(listed.keys()),
+		redrawn
+	})
+
+	for (const element of index.undrawn) owners.add(element)
+
+	const hidden = covered.length === 0 ? [] : termsNotSpelled(document, index.tags, owners, hiddenTerms(covered))
+
 	removeAlternates(pageObject)
+	emptyOriginals()
+
+	if (shared === undefined) index.emptyAllRemoved()
+
 	page.destroy()
 
-	return { regions, pages: [...new Set([pageIndex, ...others])].sort((left, right) => left - right), hidden }
+	return {
+		regions,
+		pages: [...new Set([pageIndex, ...others])].sort((left, right) => left - right),
+		hidden: hidden.map(term => term.text)
+	}
 }
 
 // Applies the marks of every page that has some; one operation per page in a session, this loop for a batch.
@@ -285,15 +449,18 @@ export function applyAllRedactions(mupdf: MupdfModule, document: Mupdf.PDFDocume
 	const regions: RedactionRegion[] = []
 	const pages = new Set<number>()
 	const hidden = new Set<string>()
+	const index = new RedactionIndex(document)
 
-	for (let index = 0; index < document.countPages(); index++) {
-		const applied = applyPageRedactions(mupdf, document, index, options)
+	for (let page = 0; page < document.countPages(); page++) {
+		const applied = applyPageRedactions(mupdf, document, page, options, index)
 
 		regions.push(...applied.regions)
 
-		for (const page of applied.pages) pages.add(page)
+		for (const changed of applied.pages) pages.add(changed)
 		for (const word of applied.hidden) hidden.add(word)
 	}
+
+	index.emptyAllRemoved()
 
 	return { regions, pages: [...pages].sort((left, right) => left - right), hidden: [...hidden] }
 }
