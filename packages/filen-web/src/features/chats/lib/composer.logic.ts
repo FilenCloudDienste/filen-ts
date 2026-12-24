@@ -1,6 +1,6 @@
 import type { ChatMessage, ChatMessagePartial, ChatParticipant } from "@filen/sdk-rs"
 import { matchesCombo, type ChordEvent } from "@filen/shared/keymap"
-import { nameSearchKey, replaceTextRange } from "@filen/shared"
+import { MAX_CHAT_MESSAGE_LENGTH, chatMessageRoom, nameSearchKey, replaceTextRange } from "@filen/shared"
 import { matchesContactSearch, sortContactsByDisplayName } from "@/features/contacts/components/contactsList.logic"
 import { isOwnMessage } from "@/features/chats/lib/sender"
 
@@ -8,23 +8,33 @@ import { isOwnMessage } from "@/features/chats/lib/sender"
 // (features/chats/components/chat/input/*). No React/store/IO here; composer.tsx is the thin shell that
 // wires these to a <textarea>, the composer store and the send outbox.
 
-// MAX_CHAT_SIZE is 1024*64 = 65536; the client caps a message body 64 chars below that (old-web's
-// MAX_CHAT_SIZE-64), leaving headroom the SDK also enforces server-side. Sends over the cap are BLOCKED
-// (button disabled + a near-limit counter), never truncated.
-export const MAX_CHAT_MESSAGE_LENGTH = 65472
+// The server limits the ENCRYPTED message and the SDK checks nothing, so @filen/shared's chatMessageLimit measures
+// what is sent. Sends over the cap are BLOCKED (button disabled + a near-limit counter), never truncated.
+export { MAX_CHAT_MESSAGE_LENGTH }
 // Surface the remaining-char counter once within this many chars of the cap (quiet until it matters).
 export const CHAR_COUNTER_THRESHOLD = 512
 
+// The last draft measured: a render asks for its limit, its counter and its remaining count.
+let measured = { value: "", room: MAX_CHAT_MESSAGE_LENGTH }
+
 export function isOverLimit(value: string): boolean {
-	return value.length > MAX_CHAT_MESSAGE_LENGTH
+	return remainingChars(value) < 0
 }
 
+// How many plain characters still fit, or, negative, how many at the end do not.
 export function remainingChars(value: string): number {
-	return MAX_CHAT_MESSAGE_LENGTH - value.length
+	if (value !== measured.value) {
+		measured = { value, room: chatMessageRoom(value) }
+	}
+
+	return measured.room
 }
 
+// Non-ASCII text takes several bytes a character, so while it fits no count of remaining characters is right.
 export function shouldShowCounter(value: string): boolean {
-	return value.length >= MAX_CHAT_MESSAGE_LENGTH - CHAR_COUNTER_THRESHOLD
+	const remaining = remainingChars(value)
+
+	return remaining < 0 || (remaining <= CHAR_COUNTER_THRESHOLD && !/[\u0080-\uffff]/.test(value))
 }
 
 // Send is allowed on any non-blank, within-limit body. NOT gated on connectivity — an offline send is
@@ -210,6 +220,11 @@ export function activeEmojiQuery(value: string, caret: number): TriggerQuery | n
 	const found = activeTrigger(value, caret, ":")
 
 	if (found === null || found.query.length < EMOJI_MIN_QUERY) {
+		return null
+	}
+
+	// A text smiley (":-D"), which the search would match to hyphens inside shortcodes. Only "-1" starts with one.
+	if (found.query.startsWith("-") && found.query !== "-1") {
 		return null
 	}
 

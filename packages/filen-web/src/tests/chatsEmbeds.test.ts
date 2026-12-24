@@ -102,6 +102,10 @@ describe("linksFromSegments", () => {
 		expect(extractLinks("```https://inside-code.example.com```")).toEqual([])
 	})
 
+	it("gives a public link inside inline code no card", () => {
+		expect(embedCandidatesForLinks(extractLinks(`see \`${newFileLinkUrl()}\` now`))).toEqual([])
+	})
+
 	// A closing quote kept in the href lands in the key fragment, and the public link no longer parses.
 	it("leaves a closing quote or angle bracket out of the href, so a quoted public link keeps its card", () => {
 		const url = newFileLinkUrl()

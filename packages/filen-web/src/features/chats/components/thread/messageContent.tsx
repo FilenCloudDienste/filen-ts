@@ -103,6 +103,19 @@ export function MessageContent({
 							</code>
 						)
 
+					case "inlineCode":
+						return (
+							<code
+								key={index}
+								className="rounded bg-chat-other box-decoration-clone px-1 py-0.5 font-mono text-xs"
+							>
+								<Highlighted
+									text={segment.code}
+									needle={highlight}
+								/>
+							</code>
+						)
+
 					case "link": {
 						// Harden the raw match once, here — the segment itself carries only the unvalidated
 						// string. A rejected href (non-http(s), unparseable) falls back to plain inert text,

@@ -523,6 +523,38 @@ describe("replying to a message", () => {
 	})
 })
 
+describe("a message the server would refuse as too long", () => {
+	const tooLong = "\u6f22".repeat(16_400)
+
+	it("is not sent: the text and the reply stay, and an alert says why", async () => {
+		open()
+		await press(theirs, "reply")
+		await type(tooLong)
+		await send()
+
+		expect(alerts.error).toHaveBeenCalledExactlyOnceWith("message_too_long")
+		expect(useChatsStore.getState().inflightMessages).toEqual({})
+		await expectField(tooLong)
+		expect(replyTarget()).toBe("theirs")
+
+		await type("short")
+		await send()
+		expect(useChatsStore.getState().inflightMessages["chat-1"]?.messages.map(m => m.inner.message)).toEqual(["short"])
+	})
+
+	it("is not saved as an edit, which stays open", async () => {
+		open()
+		await press(first, "edit")
+		await type(tooLong)
+		await send()
+
+		expect(alerts.error).toHaveBeenCalledExactlyOnceWith("message_too_long")
+		expect(mockEditMessage).not.toHaveBeenCalled()
+		expect(editTarget()).toBe("first")
+		await expectField(tooLong)
+	})
+})
+
 describe("suggestions", () => {
 	it("a picked mention keeps the text after the cursor", async () => {
 		open()

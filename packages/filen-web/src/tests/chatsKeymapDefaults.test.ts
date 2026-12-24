@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import { beforeEach, describe, expect, it, vi } from "vitest"
+import { segmentMessage } from "@filen/shared"
 import { CHATS_ACTIONS } from "@/features/chats/lib/keymap"
 import {
 	adjacentChatUuid,
@@ -215,6 +216,84 @@ describe("composer edits", () => {
 
 	it("inserts an empty pair with the caret between when nothing is selected", () => {
 		expect(wrapInlineCode("ab", 1, 1)).toEqual({ value: "a``b", selectionStart: 2, selectionEnd: 2 })
+	})
+
+	it("takes the backticks off a selection already wrapped", () => {
+		expect(wrapInlineCode("say `hello` now", 5, 10)).toEqual({ value: "say hello now", selectionStart: 4, selectionEnd: 9 })
+		expect(wrapInlineCode("a``b", 2, 2)).toEqual({ value: "ab", selectionStart: 1, selectionEnd: 1 })
+	})
+
+	it("takes the backticks off when the selection includes them", () => {
+		expect(wrapInlineCode("say `npm` now", 4, 9)).toEqual({ value: "say npm now", selectionStart: 4, selectionEnd: 7 })
+	})
+
+	it("sets its own backticks apart from those of a span next to the selection", () => {
+		expect(wrapInlineCode("`a` b `c`", 3, 6)).toEqual({ value: "`a` ` b ` `c`", selectionStart: 5, selectionEnd: 8 })
+		expect(wrapInlineCode("`a`", 3, 3)).toEqual({ value: "`a` ``", selectionStart: 5, selectionEnd: 5 })
+	})
+
+	it("fences a selection inside a word, where backticks are apostrophes", () => {
+		const next = wrapInlineCode("foobarbaz", 3, 6)
+
+		expect(next.value.slice(next.selectionStart, next.selectionEnd)).toBe("bar")
+		expect(segmentMessage(next.value)).toEqual([
+			{ kind: "text", value: "foo" },
+			{ kind: "code", code: "bar" },
+			{ kind: "text", value: "baz" }
+		])
+	})
+
+	it.each([
+		["a line break", "a\nb", "a\nb"],
+		["a backtick", "a`b", "a`b"],
+		["a backtick at its end", "a`", "a`"],
+		["a fence", "a\n```b```", "a\nb"]
+	])("fences a selection inline code cannot hold: %s", (_name, selected, code) => {
+		const next = wrapInlineCode(`x ${selected} y`, 2, 2 + selected.length)
+
+		expect(next.value.slice(next.selectionStart, next.selectionEnd)).toBe(code)
+		expect(segmentMessage(next.value)).toEqual([
+			{ kind: "text", value: "x " },
+			{ kind: "code", code },
+			{ kind: "text", value: " y" }
+		])
+	})
+
+	it.each([
+		["a selection with a line break", "x a\nb y", 2, 5],
+		["a selection inside a word", "foobarbaz", 3, 6],
+		["one line", "say hello now", 4, 9],
+		["a line between two fences", "```\na\n```\nfoo\nbar\n```\nb\n```", 10, 17]
+	])("gives the text back when pressed twice on %s", (_name, value, start, end) => {
+		const once = wrapInlineCode(value, start, end)
+
+		expect(once.value).not.toBe(value)
+		expect(wrapInlineCode(once.value, once.selectionStart, once.selectionEnd)).toEqual({
+			value,
+			selectionStart: start,
+			selectionEnd: end
+		})
+	})
+
+	it("takes the backticks off the code a part of which is selected or holds the caret", () => {
+		expect(wrapInlineCode("run `npm test` now", 9, 13)).toEqual({ value: "run npm test now", selectionStart: 8, selectionEnd: 12 })
+		expect(wrapInlineCode("run `npm test` now", 9, 9)).toEqual({ value: "run npm test now", selectionStart: 8, selectionEnd: 8 })
+		expect(wrapInlineCode("```\na\nb\n```", 6, 7)).toEqual({ value: "a\nb", selectionStart: 2, selectionEnd: 3 })
+		expect(wrapInlineCode("```\na\nb\n```", 0, 11)).toEqual({ value: "a\nb", selectionStart: 0, selectionEnd: 3 })
+		expect(wrapInlineCode("x ```a b``` y", 5, 8)).toEqual({ value: "x a b y", selectionStart: 2, selectionEnd: 5 })
+	})
+
+	it.each([
+		["right before the selection", "`npm test", 1, "` "],
+		["earlier on the line", "press ` then npm test", 13, "press ` then "]
+	])("fences a selection when an unpaired backtick stands %s", (_name, value, start, before) => {
+		const next = wrapInlineCode(value, start, value.length)
+
+		expect(next.value.slice(next.selectionStart, next.selectionEnd)).toBe("npm test")
+		expect(segmentMessage(next.value)).toEqual([
+			{ kind: "text", value: before },
+			{ kind: "code", code: "npm test" }
+		])
 	})
 
 	it("inserts a line break over the selection", () => {

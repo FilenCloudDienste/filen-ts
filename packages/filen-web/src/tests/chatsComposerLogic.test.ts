@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest"
 import type { ChatMessage, ChatParticipant } from "@filen/sdk-rs"
 import {
+	CHAR_COUNTER_THRESHOLD,
 	MAX_CHAT_MESSAGE_LENGTH,
 	canSend,
 	isAttachDisabled,
@@ -81,6 +82,21 @@ describe("character-limit gating", () => {
 		expect(canSend(overLimit)).toBe(false)
 	})
 
+	it.each([
+		["Chinese", "\u6f22", 3],
+		["line breaks inside the text", "a\n", 3],
+		["quotes", '"', 2]
+	])("counts the bytes the server does: %s", (_name, unit, bytes) => {
+		const fitting = `${unit.repeat(Math.floor((MAX_CHAT_MESSAGE_LENGTH - 1) / bytes))}x`
+
+		expect(canSend(fitting)).toBe(true)
+		expect(canSend(`${fitting}${unit}x`)).toBe(false)
+	})
+
+	it("measures the trimmed body, which is what is sent", () => {
+		expect(canSend(`${"x".repeat(MAX_CHAT_MESSAGE_LENGTH)}\n\n`)).toBe(true)
+	})
+
 	it("does not allow sending a blank / whitespace-only body", () => {
 		expect(canSend("")).toBe(false)
 		expect(canSend("   \n\t ")).toBe(false)
@@ -90,6 +106,21 @@ describe("character-limit gating", () => {
 	it("only surfaces the counter within the threshold of the cap", () => {
 		expect(shouldShowCounter("short")).toBe(false)
 		expect(shouldShowCounter("x".repeat(MAX_CHAT_MESSAGE_LENGTH - 10))).toBe(true)
+		expect(shouldShowCounter("x".repeat(MAX_CHAT_MESSAGE_LENGTH - CHAR_COUNTER_THRESHOLD))).toBe(true)
+		expect(shouldShowCounter("x".repeat(MAX_CHAT_MESSAGE_LENGTH - CHAR_COUNTER_THRESHOLD - 1))).toBe(false)
+	})
+
+	// 21 more bytes are 7 Chinese characters, and how many characters that is depends on what is typed next.
+	it("counts no remaining characters for text of several bytes a character, but every character over the cap", () => {
+		const fits = "\u6f22".repeat(MAX_CHAT_MESSAGE_LENGTH / 3 - 7)
+
+		expect(isOverLimit(fits)).toBe(false)
+		expect(shouldShowCounter(fits)).toBe(false)
+
+		const over = `${fits}${"\u6f22".repeat(11)}`
+
+		expect(shouldShowCounter(over)).toBe(true)
+		expect(remainingChars(over)).toBe(-4)
 	})
 
 	// Send and attach deliberately DISAGREE on offline behavior — send queues through the
@@ -200,6 +231,15 @@ describe("activeEmojiQuery + emoji application", () => {
 
 	it("does not activate on a glued colon (e.g. a url scheme)", () => {
 		expect(activeEmojiQuery("http:smi", 8)).toBeNull()
+	})
+
+	it.each([":-D", ":-P", ":-p", ":-O", ":-S", ":-x", ":-)", ":-1x"])("does not activate on the text smiley or other text %s", text => {
+		expect(activeEmojiQuery(`haha ${text}`, 5 + text.length)).toBeNull()
+	})
+
+	it("activates on the shortcodes that start with a sign", () => {
+		expect(activeEmojiQuery(":-1", 3)).toEqual({ start: 0, query: "-1" })
+		expect(activeEmojiQuery(":+1", 3)).toEqual({ start: 0, query: "+1" })
 	})
 
 	it("filters known shortcodes and inserts the unicode glyph", () => {

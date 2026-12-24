@@ -1,3 +1,5 @@
+import { messageCodeAround } from "@filen/shared"
+
 // Pure targeting for the chats keyboard commands (keymap.ts), testable without rendering the list.
 
 // The conversation `step` rows from the open one (1: below, -1: above), or null at either end. With no conversation
@@ -71,12 +73,52 @@ export function chatCommandTargets<T>(selected: readonly T[], open: T | undefine
 }
 
 // The text and caret after wrapping [start, end) in backticks: around a selection, or an empty pair with the caret
-// between when nothing is selected.
+// between when nothing is selected. Inside inline code, a fence or an empty pair, the backticks come off instead. A
+// space keeps new ones apart from a backtick next to the selection. Where inline code would not render, with a line
+// break or a backtick in the selection, inside a word or after an unpaired backtick, the selection gets a fence, which
+// holds no other fence.
 export function wrapInlineCode(value: string, start: number, end: number): { value: string; selectionStart: number; selectionEnd: number } {
+	const before = value.slice(0, start)
+	const after = value.slice(end)
+	const selected = value.slice(start, end)
+	const around = messageCodeAround(value, start, end)
+
+	if (around !== null) {
+		const text = value.slice(around.start, around.end)
+		// A fence made here has its backticks on lines of their own, whose line breaks come off with them.
+		const edge = around.inline ? 1 : text.startsWith("```\n") && text.endsWith("\n```") ? 4 : 3
+		const code = text.slice(edge, -edge)
+		const codeEnd = around.start + code.length
+
+		return {
+			value: `${value.slice(0, around.start)}${code}${value.slice(around.end)}`,
+			selectionStart: Math.min(Math.max(start - edge, around.start), codeEnd),
+			selectionEnd: Math.min(Math.max(end - edge, around.start), codeEnd)
+		}
+	}
+
+	if (start === end && /(?<!`)`$/.test(before) && /^`(?!`)/.test(after)) {
+		return { value: `${before.slice(0, -1)}${after.slice(1)}`, selectionStart: start - 1, selectionEnd: end - 1 }
+	}
+
+	const lead = before.endsWith("`") ? " " : ""
+	const trail = after.startsWith("`") ? " " : ""
+	const inline = `${before}${lead}\`${selected}\`${trail}${after}`
+	const spanStart = start + lead.length
+	const spanEnd = spanStart + selected.length + 2
+	const span = messageCodeAround(inline, spanStart, spanEnd)
+
+	if (selected.length === 0 || (span?.inline === true && span.start === spanStart && span.end === spanEnd)) {
+		return { value: inline, selectionStart: spanStart + 1, selectionEnd: spanEnd - 1 }
+	}
+
+	const code = selected.replace(/`{3,}/g, "")
+	const selectionStart = spanStart + 4
+
 	return {
-		value: `${value.slice(0, start)}\`${value.slice(start, end)}\`${value.slice(end)}`,
-		selectionStart: start + 1,
-		selectionEnd: end + 1
+		value: `${before}${lead}\`\`\`\n${code}\n\`\`\`${trail}${after}`,
+		selectionStart,
+		selectionEnd: selectionStart + code.length
 	}
 }
 

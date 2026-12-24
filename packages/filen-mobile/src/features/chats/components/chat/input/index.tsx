@@ -15,7 +15,7 @@ import { useShallow } from "zustand/shallow"
 import { useSecureStore } from "@/lib/secureStore"
 import { chatInputValueKey, chatReplyToKey, chatEditMessageKey } from "@/features/chats/chatDrafts"
 import { endSavedMessageEdit, restorePreEditDraft, setInputCaret } from "@/features/chats/messageEdit"
-import { cn, run, runOrThrow, runEffect } from "@filen/shared"
+import { cn, exceedsChatMessageLimit, run, runOrThrow, runEffect } from "@filen/shared"
 import { useStringifiedClient } from "@/lib/auth"
 import useEffectOnce from "@/hooks/useEffectOnce"
 import { randomUUID } from "expo-crypto"
@@ -260,6 +260,13 @@ const Input = ({ chat }: { chat: Chat }) => {
 		const normalizedMessage = chatInputValue.trim()
 
 		if (normalizedMessage.length === 0) {
+			return
+		}
+
+		// Before the field is cleared: the server refuses it for good, so queued it could only fail.
+		if (exceedsChatMessageLimit(normalizedMessage)) {
+			alerts.error(t("message_too_long"))
+
 			return
 		}
 

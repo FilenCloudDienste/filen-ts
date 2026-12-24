@@ -1,6 +1,6 @@
 // Message-text segmentation — splits raw chat-message text into an ordered sequence of typed
-// segments via one left-to-right pass over a fixed, priority-ordered alternation (emoji | code | url |
-// mention | linebreak). The alternation ORDER is load-bearing: whichever alternative matches earliest
+// segments via one left-to-right pass over a fixed, priority-ordered alternation (emoji | code | inline code |
+// url | mention | linebreak). The alternation ORDER is load-bearing: whichever alternative matches earliest
 // at a scan position wins, so a code fence swallows any url/mention inside it, and so on.
 //
 // Segments are DATA ONLY. A "link" segment carries the raw matched string, not a validated URL — link
@@ -17,20 +17,30 @@ const CODE_SOURCE = "```[\\s\\S]*?```"
 // surrogates of U+1F000-U+1FBFF). They are also the letters of the scripts that write no apostrophe inside a word and
 // often follow a closing quote with no space, with a Korean particle or the next word of a script written without
 // spaces: Thai, Lao, Tibetan, Myanmar, Khmer, Hangul, kana, Bopomofo and Han, whose supplementary planes are the high
-// surrogates of U+20000-U+33FFF.
+// surrogates of U+20000-U+33FFF. The variation selectors and low surrogates are for a check of the character before,
+// where an emoji ends in one of them.
 const NOT_LETTER =
 	"\\s\\u00a1-\\u00bf\\u00d7\\u00f7" +
 	"\\u037e\\u0387\\u055a-\\u055f\\u0589\\u058a\\u05be\\u05c0\\u05c3\\u05c6\\u05f3\\u05f4\\u0609\\u060a\\u060c\\u060d" +
 	"\\u061b\\u061d-\\u061f\\u066a-\\u066d\\u06d4\\u0964\\u0965\\u0970\\u0e00-\\u109f\\u1100-\\u11ff\\u1360-\\u1368" +
 	"\\u1780-\\u17ff\\u2000-\\u2bff\\u2e00-\\u9fff\\ua960-\\ua97f\\uac00-\\ud7ff\\uf900-\\ufaff\\ufe10-\\ufe1f" +
-	"\\ufe30-\\ufe6f\\uff01-\\uff0f\\uff1a-\\uff20\\uff3b-\\uff40\\uff5b-\\uffff\\ud83c-\\ud83e\\ud840-\\ud88f"
+	"\\ufe30-\\ufe6f\\uff01-\\uff0f\\uff1a-\\uff20\\uff3b-\\uff40\\uff5b-\\uffff\\ud83c-\\ud83e\\ud840-\\ud88f" +
+	"\\udc00-\\udfff\\ufe00-\\ufe0f"
+// A letter or digit of a script that writes an apostrophe inside a word.
+const WORD_CHARACTER = "(?![" + NOT_LETTER + "])[\\dA-Za-z\\u0080-\\uffff]"
+// Text on one line between two single backticks. A backtick with another one next to it neither opens nor closes it, so
+// a broken fence ("```foo`") stays text. A backtick after a letter or digit can be an apostrophe or an accent typed as
+// one: "geht`s, ich hab`s", "la citta` e` bella". It opens code only when neither a space nor closing punctuation and a
+// space follow it, and when the closing backtick has no letter or digit after it and no space, opening bracket or
+// opening quote before it, where the next code would open: "geht`s mit (`a`)".
+const INLINE_CODE_SOURCE =
+	"`(?<!``)(?:(?<!" + WORD_CHARACTER + "`)[^`\\n]+`|(?![.,;:!?)\\]}\"']*\\s)[^`\\n]+`(?<![\\s([{][\"']?`)(?!" + WORD_CHARACTER + "))(?!`)"
 // Bare http(s) URL — only http(s) auto-links; other schemes stay plain text. It ends before `<>"` and the
 // backtick, which a URL never holds unencoded, so a quoted or bracketed link leaves the closing character
 // out. An apostrophe ends it in the host, and in the path when what follows is no letter or digit, or one
 // of the letters NOT_LETTER holds: a closing quote. So "Hitchhiker's_Guide" stays whole, and a closing quote
 // before "를" or "を" ends the link. Punctuation and brackets at the end are cut afterwards, see linkEnd.
-const URL_SOURCE =
-	"https?://[^\\s<>\"'`/?#]*(?:[/?#][^\\s<>\"'`]*(?:'(?=[\\dA-Za-z\\u0080-\\uffff])(?![" + NOT_LETTER + "])[^\\s<>\"'`]*)*)?"
+const URL_SOURCE = "https?://[^\\s<>\"'`/?#]*(?:[/?#][^\\s<>\"'`]*(?:'(?=" + WORD_CHARACTER + ")[^\\s<>\"'`]*)*)?"
 // Sentence punctuation, ASCII and CJK, that is no part of the link it follows.
 const SENTENCE_PUNCTUATION = ".,;:!?\u2026\u3001\u3002\uff01\uff0c\uff0e\uff1a\uff1b\uff1f\uff61\uff64"
 // Bracket pairs, ASCII and CJK: the closer of an opener has the same index.
@@ -41,14 +51,20 @@ const CLOSING_BRACKETS = ")]}\uff09\uff3d\uff5d\u3009\u300b\u300d\u300f\u3011"
 const EMOJI_SOURCE = ":[\\d+_a-z-]+(?:::skin-tone-\\d+)?:"
 const LINE_BREAK_SOURCE = "\\n"
 
-// Order — emoji | code | url | mention | linebreak. `g` so every match can be walked; the alternation
+// Order — emoji | code | inline code | url | mention | linebreak. `g` so every match can be walked; the alternation
 // gives priority when two alternatives could start at the same index.
-const COMBINED = new RegExp(`${EMOJI_SOURCE}|${CODE_SOURCE}|${URL_SOURCE}|${MENTION_SOURCE}|${LINE_BREAK_SOURCE}`, "g")
+const COMBINED = new RegExp(
+	`${EMOJI_SOURCE}|${CODE_SOURCE}|${INLINE_CODE_SOURCE}|${URL_SOURCE}|${MENTION_SOURCE}|${LINE_BREAK_SOURCE}`,
+	"g"
+)
+// No other alternative can hold a backtick, so these are the code segments of the full pass.
+const ANY_CODE = new RegExp(`${CODE_SOURCE}|${INLINE_CODE_SOURCE}`, "g")
 
 export type MessageSegment =
 	| { kind: "text"; value: string }
 	| { kind: "linebreak" }
 	| { kind: "code"; code: string }
+	| { kind: "inlineCode"; code: string }
 	| { kind: "link"; raw: string }
 	| { kind: "mention"; everyone: boolean; email: string | null }
 	// `raw` is the matched text: an unresolved shortcode renders it as sent, since `shortcode` drops
@@ -131,6 +147,10 @@ function classify(match: string): MessageSegment {
 		return { kind: "code", code: extractCode(match) }
 	}
 
+	if (match.startsWith("`")) {
+		return { kind: "inlineCode", code: match.slice(1, -1) }
+	}
+
 	// URL — raw and unvalidated; the caller applies its own link policy before treating this as a
 	// clickable link.
 	if (match.startsWith("http")) {
@@ -185,6 +205,29 @@ export function segmentMessage(text: string | undefined): MessageSegment[] {
 	}
 
 	return segments
+}
+
+// The message text with its fences and inline code taken out, for a scan of its own for links.
+export function stripMessageCode(text: string): string {
+	return text.replace(ANY_CODE, " ")
+}
+
+// The inline code or fence of the message text that holds [start, end), its backticks included, or null. A caret (start
+// equals end) at the outer edge of one is not in it.
+export function messageCodeAround(text: string, start: number, end: number): { start: number; end: number; inline: boolean } | null {
+	for (const match of text.matchAll(ANY_CODE)) {
+		const matchEnd = match.index + match[0].length
+
+		if (match.index >= end) {
+			break
+		}
+
+		if (match.index <= start && (start === end ? end < matchEnd : end <= matchEnd)) {
+			return { start: match.index, end: matchEnd, inline: !match[0].startsWith("```") }
+		}
+	}
+
+	return null
 }
 
 // A message is "emoji-only" (jumbo-sizing candidate) when, once blank text and line breaks at either

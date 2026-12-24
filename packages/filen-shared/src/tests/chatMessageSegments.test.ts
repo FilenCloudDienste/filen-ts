@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { segmentMessage, isEmojiOnly, type MessageSegment } from "@filen/shared"
+import { segmentMessage, isEmojiOnly, messageCodeAround, stripMessageCode, type MessageSegment } from "@filen/shared"
 
 // The segmentation pipeline is pure — assert the SEGMENT output directly (each app's render is a thin
 // map over these). Link hardening and mention-label resolution are app-owned and tested there, not here.
@@ -94,12 +94,183 @@ describe("segmentMessage", () => {
 	})
 })
 
+describe("segmentMessage — inline code", () => {
+	it("takes the text between single backticks as it is", () => {
+		expect(segmentMessage("run `npm test` now")).toEqual([
+			{ kind: "text", value: "run " },
+			{ kind: "inlineCode", code: "npm test" },
+			{ kind: "text", value: " now" }
+		])
+		expect(segmentMessage("``a`` `b`")).toEqual([
+			{ kind: "text", value: "``a`` " },
+			{ kind: "inlineCode", code: "b" }
+		])
+	})
+
+	it.each(["https://example.com/path", "@everyone", "@user@host.com", ":smile:"])("keeps %s inside it plain", code => {
+		expect(segmentMessage(`see \`${code}\` now`)).toEqual([
+			{ kind: "text", value: "see " },
+			{ kind: "inlineCode", code },
+			{ kind: "text", value: " now" }
+		])
+	})
+
+	it("lets a fence win, with single backticks inside it or next to it", () => {
+		expect(segmentMessage("```a `b` c```")).toEqual([{ kind: "code", code: "a `b` c" }])
+		expect(segmentMessage("`a` ```b```")).toEqual([
+			{ kind: "inlineCode", code: "a" },
+			{ kind: "text", value: " " },
+			{ kind: "code", code: "b" }
+		])
+	})
+
+	it.each(["```foo`", "`foo```", "``foo``", "`a``b`", "``", "`", "it's 6` tall"])("leaves %s as text", text => {
+		expect(segmentMessage(text)).toEqual([{ kind: "text", value: text }])
+	})
+
+	it.each([
+		"п`ять книг, ім`я",
+		"Wie geht`s? Ich hab`s",
+		"rock`n`roll",
+		"l`été à l`île",
+		"la citta` e` bella",
+		"Non so perche`, ma e` vero",
+		"(cosi`) non e` vero",
+		"6` tall and 5` wide"
+	])("leaves backticks typed as apostrophes or accents in %s as text", text => {
+		expect(segmentMessage(text)).toEqual([{ kind: "text", value: text }])
+	})
+
+	it("keeps a link and a mention between two such words", () => {
+		const text = "Wie geht`s? https://filen.io @everyone Ich hab`s"
+
+		expect(segmentMessage(text)).toEqual([
+			{ kind: "text", value: "Wie geht`s? " },
+			{ kind: "link", raw: "https://filen.io" },
+			{ kind: "text", value: " " },
+			{ kind: "mention", everyone: true, email: null },
+			{ kind: "text", value: " Ich hab`s" }
+		])
+		expect(stripMessageCode(text)).toBe(text)
+	})
+
+	it("keeps a link between two words that end in a backtick", () => {
+		expect(segmentMessage("Non so perche` https://app.filen.io/x ma e` vero")).toEqual([
+			{ kind: "text", value: "Non so perche` " },
+			{ kind: "link", raw: "https://app.filen.io/x" },
+			{ kind: "text", value: " ma e` vero" }
+		])
+	})
+
+	it.each([
+		["(", ")"],
+		['"', '"'],
+		["[", "]"]
+	])("takes code in %s%s after such a word as code", (opening, closing) => {
+		expect(segmentMessage(`geht\`s mit ${opening}\`--force\`${closing}?`)).toEqual([
+			{ kind: "text", value: `geht\`s mit ${opening}` },
+			{ kind: "inlineCode", code: "--force" },
+			{ kind: "text", value: `${closing}?` }
+		])
+	})
+
+	it.each([".env", "f(x)", 'echo "a"', "(a b)"])("takes %s right after a word as code", code => {
+		expect(segmentMessage(`run\`${code}\` now`)).toEqual([
+			{ kind: "text", value: "run" },
+			{ kind: "inlineCode", code },
+			{ kind: "text", value: " now" }
+		])
+	})
+
+	it.each(["npm test", "--force"])("takes %s after such a word as code", code => {
+		expect(segmentMessage(`geht\`s mit \`${code}\`?`)).toEqual([
+			{ kind: "text", value: "geht`s mit " },
+			{ kind: "inlineCode", code },
+			{ kind: "text", value: "?" }
+		])
+	})
+
+	it.each([
+		["a word before it", "run", " now"],
+		["a word after it", "the ", "s"],
+		["Chinese on both sides", "\u8fd0\u884c", "\u547d\u4ee4"],
+		["Korean on both sides", "\ud55c\uad6d", "\ub97c"],
+		["an emoji before it and a word after it", "\ud83d\ude00", "now"],
+		["an emoji with a variation selector before it and a word after it", "\u2764\ufe0f", "now"]
+	])("takes a span with no space next to it: %s", (_name, before, after) => {
+		expect(segmentMessage(`${before}\`npm test\`${after}`)).toEqual([
+			{ kind: "text", value: before },
+			{ kind: "inlineCode", code: "npm test" },
+			{ kind: "text", value: after }
+		])
+	})
+
+	it("does not cross a line break", () => {
+		expect(segmentMessage("`a\nb`")).toEqual([{ kind: "text", value: "`a" }, { kind: "linebreak" }, { kind: "text", value: "b`" }])
+	})
+
+	it("segments a link that follows a closing backtick", () => {
+		expect(segmentMessage("`a`https://example.com")).toEqual([
+			{ kind: "inlineCode", code: "a" },
+			{ kind: "link", raw: "https://example.com" }
+		])
+	})
+
+	it.each([
+		["one unclosed backtick", "`" + "a".repeat(65_000)],
+		["pairs next to another backtick", "`a``".repeat(16_000)],
+		["double backticks", "``a".repeat(21_000)],
+		["unclosed backticks over many lines", "`a\n".repeat(21_000)],
+		["apostrophes in words", "a`a".repeat(21_000)],
+		["a long run of spaces between two words", `a\`${" ".repeat(65_000)}\``],
+		["a long run of punctuation after a word", `a\`${".".repeat(65_000)} `],
+		["words that end in a backtick", "a`. ".repeat(16_000)],
+		["a long span next to another backtick", `\`${"a".repeat(65_000)}\`\``]
+	])("stays linear on a message-length run: %s", (_name, text) => {
+		const start = performance.now()
+		const segments = segmentMessage(text)
+		const elapsed = performance.now() - start
+
+		expect(segments.some(segment => segment.kind === "inlineCode")).toBe(false)
+		expect(elapsed).toBeLessThan(500)
+	})
+})
+
+describe("stripMessageCode", () => {
+	it("replaces fences and inline code with a space and keeps every other text", () => {
+		expect(stripMessageCode("a ```https://b.example``` c `https://d.example` e")).toBe("a   c   e")
+		expect(stripMessageCode("no code, 6` tall")).toBe("no code, 6` tall")
+	})
+})
+
+describe("messageCodeAround", () => {
+	it("finds the span or fence that holds the range, its backticks included", () => {
+		const text = "`ab` b ```\n`c`\n```"
+
+		expect(messageCodeAround(text, 0, 4)).toEqual({ start: 0, end: 4, inline: true })
+		expect(messageCodeAround(text, 2, 3)).toEqual({ start: 0, end: 4, inline: true })
+		expect(messageCodeAround(text, 2, 2)).toEqual({ start: 0, end: 4, inline: true })
+		expect(messageCodeAround(text, 11, 14)).toEqual({ start: 7, end: 18, inline: false })
+	})
+
+	it("finds none for a range between two spans, across an edge or with the caret at one", () => {
+		const text = "`a` b `c`"
+
+		expect(messageCodeAround(text, 4, 5)).toBeNull()
+		expect(messageCodeAround(text, 2, 7)).toBeNull()
+		expect(messageCodeAround(text, 0, 9)).toBeNull()
+		expect(messageCodeAround(text, 3, 3)).toBeNull()
+		expect(messageCodeAround(text, 6, 6)).toBeNull()
+		expect(messageCodeAround("", 0, 0)).toBeNull()
+	})
+})
+
 describe("segmentMessage — where a link ends", () => {
 	// Both apps open a link segment's raw string, so a closing character left in it corrupts the URL.
 	it.each([
 		['"https://example.com/path"', '"', "https://example.com/path", '"'],
 		["'https://example.com'", "'", "https://example.com", "'"],
-		["`https://example.com`", "`", "https://example.com", "`"],
+		["`https://example.com/path", "`", "https://example.com/path", ""],
 		["<https://example.com/path>", "<", "https://example.com/path", ">"],
 		["('https://example.com/path'),", "('", "https://example.com/path", "'),"]
 	])("leaves the closing character of %s out of the link", (wrapped, before, url, after) => {
@@ -315,6 +486,7 @@ describe("isEmojiOnly", () => {
 	it("is false when any non-emoji text remains, or there is no emoji at all", () => {
 		expect(emojiOnly(":smile: hi")).toBe(false)
 		expect(emojiOnly("```:smile:```")).toBe(false)
+		expect(emojiOnly("`:smile:`")).toBe(false)
 		expect(emojiOnly("hello")).toBe(false)
 		expect(emojiOnly("  \n ")).toBe(false)
 		expect(emojiOnly("")).toBe(false)

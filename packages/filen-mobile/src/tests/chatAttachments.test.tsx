@@ -93,6 +93,12 @@ describe("Attachments", () => {
 		expect(options).toEqual({ enabled: true })
 	})
 
+	it.each([`\`${FILEN_LINK}\``, `\`\`\`${FILEN_LINK}\`\`\``])("queries no link shown as code: %s", text => {
+		renderAttachments(`see ${text} now`, false)
+
+		expect(mocks.linksQuery).toHaveBeenCalledWith({ urls: [] }, { enabled: false })
+	})
+
 	it("keys the query by URL alone, so the same link at different offsets shares an entry", () => {
 		renderAttachments(`see ${FILEN_LINK}`, false)
 

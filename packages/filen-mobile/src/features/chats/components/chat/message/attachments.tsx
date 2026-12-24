@@ -12,7 +12,7 @@ import ImageAttachment from "@/features/chats/components/chat/message/imageAttac
 import InternalAttachment from "@/features/chats/components/chat/message/internalAttachment"
 import { rendersLinkMedia, resolveLinkMedia, type SuccessfulLink } from "@/features/chats/utils"
 import { type AnyFile } from "@filen/sdk-rs"
-import { parseFilenPublicLink } from "@filen/shared"
+import { parseFilenPublicLink, stripMessageCode } from "@filen/shared"
 import useFileKindVerdict from "@/hooks/useFileKindVerdict"
 
 type LinkMediaProps = {
@@ -88,11 +88,12 @@ export const Attachments = ({
 	const [singleAttachmentLoadFailed, setSingleAttachmentLoadFailed] = useRecyclingState<boolean>(false, [message.inner.uuid])
 
 	// Only Filen public links can resolve to a preview; external URLs are never fetched (see fetchData),
-	// so querying them would only persist a constant failure. A sender can turn a message's previews off.
+	// so querying them would only persist a constant failure. A sender can turn a message's previews off, and a link
+	// shown as code is plain text.
 	const urls =
 		message.undecryptable || message.embedDisabled
 			? []
-			: extractLinks(message.inner.message ?? "")
+			: extractLinks(stripMessageCode(message.inner.message ?? ""))
 					.map(link => link.url)
 					.filter(url => parseFilenPublicLink(url) !== null)
 

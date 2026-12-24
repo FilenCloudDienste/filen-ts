@@ -162,8 +162,8 @@ export const chats = {
 	chatComposerCancelReply: "Cancel reply",
 	/** Composer — accessible label on the button that cancels an in-progress edit */
 	chatComposerCancelEdit: "Cancel edit",
-	/** Composer — shown under the input when the message exceeds the maximum length */
-	chatComposerOverLimit: "Message is too long (max {{max}} characters)",
+	/** Composer — shown under the input when the message exceeds the maximum length, which is in bytes: no character count */
+	chatComposerOverLimit: "Message is too long",
 	/** Composer — accessible label on the near-limit character counter (singular) */
 	chatComposerCharsRemaining_one: "{{count}} character remaining",
 	/** Composer — accessible label on the near-limit character counter (plural) */
@@ -262,7 +262,7 @@ export const chats = {
 	chatsCommandEditLast: "Edit your last message",
 	/** Keymap — stops replying to or editing a message */
 	chatsCommandCancelMode: "Cancel reply or edit",
-	/** Keymap — wraps the selected text in the message field as inline code (backticks) */
+	/** Keymap — wraps the selected text in the message field as inline code (backticks), or unwraps it */
 	chatsCommandInlineCode: "Inline code",
 	/** Keyboard shortcuts — where a shortcut works: with focus in the conversation list */
 	chatsKeyHintList: "In the conversation list",

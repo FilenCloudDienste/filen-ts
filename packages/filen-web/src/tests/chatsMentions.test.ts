@@ -51,6 +51,10 @@ describe("messageAddressing", () => {
 		expect(addressing("```@me@filen.io```")).toBeNull()
 	})
 
+	it("ignores a mention inside inline code", () => {
+		expect(addressing("type `@me@filen.io` or `@everyone`")).toBeNull()
+	})
+
 	it("flags a reply to one of the reader's messages", () => {
 		const replyTo = { uuid: testUuid("r"), senderId: Number(ME), senderEmail: "me@filen.io", senderNickName: undefined, message: "q" }
 

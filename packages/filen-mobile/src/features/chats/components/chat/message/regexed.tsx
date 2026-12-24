@@ -30,17 +30,19 @@ const Mention = ({ name, fromSelf }: { name: string; fromSelf: boolean }) => {
 	return <Text className={cn("text-sm shrink-0", fromSelf ? "text-white" : "text-foreground")}>@{name}</Text>
 }
 
+const CODE_FONT = {
+	fontFamily: Platform.select({
+		ios: "Menlo",
+		android: "monospace"
+	})
+}
+
 const CodeBlock = ({ code, fromSelf }: { code: string; fromSelf: boolean }) => {
 	return (
 		<View className={cn("flex-1 rounded-lg basis-full p-2 shrink-0", fromSelf ? "bg-blue-600" : "bg-background-tertiary")}>
 			<Text
 				className={cn("text-xs", fromSelf ? "text-white" : "text-muted-foreground")}
-				style={{
-					fontFamily: Platform.select({
-						ios: "Menlo",
-						android: "monospace"
-					})
-				}}
+				style={CODE_FONT}
 			>
 				{code}
 			</Text>
@@ -129,6 +131,17 @@ const Regexed = ({ chat, message, fromSelf }: { chat: Chat; message: ChatMessage
 								code={segment.code}
 								fromSelf={fromSelf}
 							/>
+						)
+
+					case "inlineCode":
+						return (
+							<Text
+								key={index}
+								className={cn(plainTextClassName, "rounded px-1", fromSelf ? "bg-blue-600" : "bg-background-tertiary")}
+								style={CODE_FONT}
+							>
+								{segment.code}
+							</Text>
 						)
 
 					case "link": {

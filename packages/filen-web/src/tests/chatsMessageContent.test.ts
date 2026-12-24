@@ -20,11 +20,11 @@ function mockChat(overrides: Partial<Chat> = {}): Chat {
 }
 
 // External links read their domain trust through a query.
-function content(chat: Chat, text: string) {
+function content(chat: Chat, text: string, highlight?: string) {
 	return createElement(
 		QueryClientProvider,
 		{ client: new QueryClient() },
-		createElement(MessageContent, { participants: chat.participants, segments: segmentMessage(text) })
+		createElement(MessageContent, { participants: chat.participants, segments: segmentMessage(text), highlight })
 	)
 }
 
@@ -118,6 +118,30 @@ describe("MessageContent — mentions", () => {
 
 		expect(container.textContent).toContain("@gone@example.com")
 		expect(container.textContent).not.toContain("unknown")
+	})
+})
+
+describe("MessageContent — inline code", () => {
+	it("renders single-backtick text as code in the line of the text", () => {
+		const { container } = render(content(mockChat(), "run `npm test` now"))
+		const code = container.querySelector("code")
+
+		expect(container.textContent).toBe("run npm test now")
+		expect(code?.textContent).toBe("npm test")
+		expect(code?.classList.contains("block")).toBe(false)
+	})
+
+	it("renders a link inside it as plain text", () => {
+		const { container } = render(content(mockChat(), "see `https://example.com`"))
+
+		expect(container.querySelector("code")?.textContent).toBe("https://example.com")
+		expect(container.querySelector("a")).toBeNull()
+	})
+
+	it("marks the thread search's match in it", () => {
+		const { container } = render(content(mockChat(), "run `npm test` now", "test"))
+
+		expect(container.querySelector("code mark")?.textContent).toBe("test")
 	})
 })
 

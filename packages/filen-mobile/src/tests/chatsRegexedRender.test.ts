@@ -143,6 +143,27 @@ describe("Regexed — segment mapping", () => {
 		expect(container.querySelector("button")).toBeNull()
 	})
 
+	it.each([true, false])("renders inline code as text in the row, readable on its bubble (fromSelf: %s)", fromSelf => {
+		const { container } = render(createElement(Regexed, { chat: mockChat(), message: mockMessage("run `npm test` now"), fromSelf }))
+		const code = [...container.querySelectorAll("span")].find(span => span.textContent === "npm test")
+		const classes = code?.className.split(" ") ?? []
+
+		expect(container.textContent).toBe("run npm test now")
+		expect(classes).toEqual(
+			expect.arrayContaining(fromSelf ? ["text-white", "bg-blue-600"] : ["text-foreground", "bg-background-tertiary"])
+		)
+		expect(classes).not.toContain("basis-full")
+	})
+
+	it("renders a link and a mention inside inline code as plain text", () => {
+		const { container } = render(
+			createElement(Regexed, { chat: mockChat(), message: mockMessage("`https://example.com @everyone`"), fromSelf: false })
+		)
+
+		expect([...container.querySelectorAll("span")].map(span => span.textContent)).toEqual(["https://example.com @everyone"])
+		expect(container.querySelector("button")).toBeNull()
+	})
+
 	it("renders an eligible https link (mobile's own funnel: https-only, one sub-link, safe host) as a pressable link", () => {
 		const { container } = render(
 			createElement(Regexed, { chat: mockChat(), message: mockMessage("see https://example.com now"), fromSelf: false })
@@ -258,12 +279,11 @@ describe("Regexed — where a link ends", () => {
 		return render(createElement(Regexed, { chat: mockChat(), message: mockMessage(text), fromSelf: false })).container
 	}
 
-	// A URL ends before a closing quote, backtick or angle bracket: the link must show and open the clean
+	// A URL ends before a closing quote or angle bracket: the link must show and open the clean
 	// URL, with the delimiters left as plain text around it.
 	it.each([
 		["\"https://example.com/path\"", "https://example.com/path"],
 		["'https://example.com'", "https://example.com"],
-		["`https://example.com`", "https://example.com"],
 		["<https://example.com>", "https://example.com"],
 		["<https://example.com/path>", "https://example.com/path"],
 		["('https://example.com/path'),", "https://example.com/path"]

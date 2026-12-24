@@ -110,6 +110,8 @@ export const chats = {
 	// ── Chat input ────────────────────────────────────────────────────────────
 	/** TextInput placeholder shown in the chat message input when it is empty */
 	type_a_message: "Type a message",
+	/** Error banner when a message (new or edited) is too long to be sent; its text stays in the input */
+	message_too_long: "This message is too long. Shorten it and try again.",
 	/** Title of the bar above the chat message input while a sent message is being edited; its original text is below it */
 	editing_message: "Editing message",
 	/** Attachment-picker menu item: choose photos or videos from the device gallery */

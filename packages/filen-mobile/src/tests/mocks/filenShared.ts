@@ -76,6 +76,8 @@ export const {
 	sdkNetworkOnline,
 	shareIdentityFromRole,
 	segmentMessage,
+	stripMessageCode,
+	exceedsChatMessageLimit,
 	isEmojiOnly,
 	upsertItems,
 	createMinuteTick,
