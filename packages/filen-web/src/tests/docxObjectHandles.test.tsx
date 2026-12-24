@@ -2,7 +2,7 @@
 
 import "@/tests/support/officeKeys"
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import {
 	DOCX_EDITOR_COMMANDS,
 	NO_REVIEW,
@@ -81,6 +81,12 @@ function fakeEditor(): { editor: PagedEditor; select: ReturnType<typeof vi.fn> }
 		activeStory: 0,
 		body: { session: { story: { story: { index: 0 } } } },
 		state: { doc: { nodeAt: () => ({ isTextblock: false, isInline: true }) } },
+		// Nothing laid out: a picture keeps the box its press found.
+		settled: false,
+		page: () => undefined,
+		edits: { model: { parts: [] } },
+		layout: { objects: {} },
+		geometry: { locate: () => undefined },
 		subscribe: (listener: (event: PagedEditorEvent) => void) => {
 			listeners.add(listener)
 
@@ -509,7 +515,7 @@ describe("DocxDrawingMenu and DocxPictureCrop", () => {
 describe("DocxFieldChip", () => {
 	const field: DocxFieldContext = { type: "PAGE", updatable: true, toc: false, instruction: " PAGE ", refusal: null }
 
-	function renderChip(enabled: Partial<DocxEditorSnapshot["enabled"]>, kind: "field" | "noteRef" = "field", clicks = 1) {
+	function renderChip(enabled: Partial<DocxEditorSnapshot["enabled"]>, kind: "field" | "noteRef" = "field", clicks = 1, part?: "toc") {
 		const { editor, select } = fakeEditor()
 		const execute = vi.fn()
 		const onPressDone = vi.fn()
@@ -517,13 +523,13 @@ describe("DocxFieldChip", () => {
 		render(
 			<DocxFieldChip
 				editor={editor}
-				snapshot={snapshot(null, enabled, field)}
+				snapshot={snapshot(null, enabled, { ...field, toc: part === "toc" })}
 				surface="pages"
 				container={document.body as HTMLDivElement}
 				zoom={1}
 				readOnly={false}
 				execute={execute}
-				press={press(kind, { clicks })}
+				press={press(kind, { clicks }, part)}
 				onPressDone={onPressDone}
 				inputRequest={null}
 				requestInput={vi.fn()}
@@ -607,6 +613,46 @@ describe("DocxFieldChip", () => {
 
 		expect([chip().style.left, chip().style.top]).toEqual(["260px", "154px"])
 		container.remove()
+	})
+
+	const escape = (target: Element): KeyboardEvent => {
+		const event = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })
+
+		act(() => {
+			target.dispatchEvent(event)
+		})
+
+		return event
+	}
+
+	it("takes the Escape that dismisses it, never one with no chip shown", () => {
+		const shown = renderChip({})
+		const heard = vi.fn()
+
+		document.addEventListener("keydown", heard)
+		expect(escape(document.body).defaultPrevented).toBe(true)
+		expect(heard).not.toHaveBeenCalled()
+		expect(shown.onPressDone).toHaveBeenCalledTimes(1)
+		cleanup()
+
+		const hidden = renderChip({ "field.update": false })
+
+		expect(escape(document.body).defaultPrevented).toBe(false)
+		expect(heard).toHaveBeenCalledTimes(1)
+		expect(hidden.onPressDone).toHaveBeenCalledTimes(1)
+		document.removeEventListener("keydown", heard)
+	})
+
+	it("leaves an Escape in its menu to the menu", async () => {
+		const { onPressDone } = renderChip({}, "field", 1, "toc")
+
+		fireEvent.click(screen.getByRole("button", { name: "Update table" }))
+		escape(await screen.findByRole("menuitem", { name: "Update page numbers only" }))
+		expect(onPressDone).not.toHaveBeenCalled()
+		await waitFor(() => {
+			expect(screen.queryByRole("menu")).toBeNull()
+		})
+		expect(screen.getByRole("toolbar", { name: "Field actions" })).toBeTruthy()
 	})
 
 	it("is not shown while updating is off (layout resting)", () => {

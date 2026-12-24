@@ -331,6 +331,34 @@ for (const surface of SURFACES) {
 	})
 }
 
+// WebKit sends the keys a focused control leaves unhandled to the editing host the selection is in.
+describe("Input while a control outside the document has focus", () => {
+	for (const surface of SURFACES) {
+		it(`changes nothing in ${surface.name}, and is taken again with the focus`, async () => {
+			const { editor, view } = await open(surface, false)
+			const start = startOf(editor.body.session.state.doc, "Targeted FSM")
+			const field = document.createElement("input")
+
+			document.body.appendChild(field)
+			cleanups.push(() => {
+				field.remove()
+			})
+			select(editor, start, start + "Targeted FSM: f".length)
+			view.focus()
+			field.focus()
+
+			for (const type of ["insertText", "insertParagraph", "deleteContentBackward"])
+				expect(input(view, type, type === "insertText" ? "X" : null).defaultPrevented, type).toBe(true)
+
+			expect(marked(editor.body.session.state.doc)).toBe("Targeted FSM: for households|BP15 Directions")
+
+			view.focus()
+			input(view, "insertText", "X")
+			expect(marked(editor.body.session.state.doc)).toBe("Xor households|BP15 Directions")
+		})
+	}
+})
+
 describe("Focus across a switch of views", () => {
 	it("goes on in Mobile view when the pages' input view is taken out with it", async () => {
 		const { editor } = await pagedEditor(DOC)

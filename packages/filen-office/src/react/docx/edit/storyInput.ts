@@ -24,6 +24,7 @@ import {
 	composedFormatting,
 	deleteBeforeComposition,
 	deleteSelectionKey,
+	focusedOutside,
 	inputTransaction,
 	selectionFormatting,
 	spaceEndsAddress,
@@ -257,9 +258,18 @@ export class StoryInput {
 	}
 
 	// beforeinput: undo and redo from outside the keyboard (Edit menu, shake, a soft keyboard's key), in the
-	// editor's order across stories; typing over a selection and word or line deletions as transactions.
+	// editor's order across stories; nothing for a key pressed outside the view; typing over a selection and word
+	// or line deletions as transactions.
 	beforeInput(view: EditorView, event: InputEvent): boolean {
-		return this.historyInput(event) || this.editInput(view, event)
+		if (this.historyInput(event)) return true
+
+		if (focusedOutside(view, event)) {
+			event.preventDefault()
+
+			return true
+		}
+
+		return this.editInput(view, event)
 	}
 
 	// Composed over a selection: the selection goes first, as a transaction.

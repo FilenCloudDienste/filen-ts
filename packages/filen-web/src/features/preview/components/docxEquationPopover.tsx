@@ -204,7 +204,10 @@ export function DocxEquationPopover(props: DocxObjectControlProps) {
 	if (equation !== taken.equation) {
 		setTaken(previous => ({ ...previous, equation }))
 
-		if (equation !== null && !editable && opened === null) {
+		// Another equation's LaTeX shown already gives way to it.
+		const free = opened === null || (asked.form === null && opened.mode === "view" && opened.pos !== equation?.pos)
+
+		if (equation !== null && !editable && free) {
 			open({
 				mode: "view",
 				...at(selectionPoint(props)),
@@ -272,7 +275,8 @@ export function DocxEquationPopover(props: DocxObjectControlProps) {
 		if (asked.form !== null && askedNonce !== undefined) {
 			onInputDone(askedNonce)
 		} else {
-			setOwn(null)
+			// One opened since for another equation stays.
+			setOwn(previous => (previous?.opened === opened ? null : previous))
 		}
 	}
 	const view = opened.mode === "view"
@@ -316,7 +320,10 @@ export function DocxEquationPopover(props: DocxObjectControlProps) {
 		opened.mode === "insert" ? "previewDocxEquationInsertTitle" : view ? "previewDocxEquationViewTitle" : "previewDocxEquationEdit"
 
 	return (
+		// One popover per equation: the click that ends the press on another one would dismiss a popover open since
+		// before it.
 		<Popover
+			key={`${opened.mode}:${String(opened.pos)}`}
 			open
 			onOpenChange={next => {
 				if (!next) {

@@ -92,9 +92,22 @@ export function DocxFieldChip({ editor, snapshot, container, readOnly, execute, 
 			}
 		}
 		const onKey = (event: KeyboardEvent): void => {
-			if (event.key === "Escape" && !isImeKeydown(event)) {
-				onPressDone()
+			if (event.key !== "Escape" || isImeKeydown(event)) {
+				return
 			}
+
+			// The chip's menu closes itself first.
+			if (event.target instanceof Element && event.target.closest("[data-docx-field-chip-menu]") !== null) {
+				return
+			}
+
+			// Dismissing the chip is all the key does; with no chip shown it is the document's.
+			if (chipRef.current !== null) {
+				event.preventDefault()
+				event.stopPropagation()
+			}
+
+			onPressDone()
 		}
 
 		// Added once the press that opened it was dispatched: only later presses reach it.

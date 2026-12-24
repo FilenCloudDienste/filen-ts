@@ -46,6 +46,7 @@
 		"./testing/encryption": "./src/tests/encryption/testing.ts",
 		"./testing/ocr": "./src/tests/pdfedit/ocrFixtures.ts",
 		"./testing/msg": "./src/tests/msg/testing.ts",
+		"./testing/docx": "./src/tests/docxSynthetic.ts",
 		"./testing/macroDocm": "./src/tests/macros/fixtures/docm.ts",
 		"./testing/selectionChange": "./src/tests/queuedSelectionChange.dom.ts",
 		"./testing/macroDeck": "./src/tests/macros/fixtures/pptm.ts",

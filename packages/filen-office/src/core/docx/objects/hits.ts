@@ -213,23 +213,26 @@ function drawingHit(editor: PagedEditor, pageIndex: number, x: number, y: number
 export const DRAWING_HITS: readonly ObjectHitProvider[] = [{ kind: "drawing", hit: drawingHit }]
 
 // The page boxes of the floating drawings at `positions` of the story being edited, looked for on the page each
-// anchor is on and the pages beside it; a drawing not laid out is missing.
+// anchor is on and the pages beside it; a drawing not laid out is missing. With `onPage` that page alone is looked
+// at (a drawing in a header is on every page showing it), for VML shapes too.
 export function drawingPageBoxes(
 	editor: PagedEditor,
-	positions: readonly number[]
+	positions: readonly number[],
+	onPage?: number
 ): Map<number, { readonly page: number; readonly box: PageBox }> {
 	const out = new Map<number, { readonly page: number; readonly box: PageBox }>()
 	const wanted = new Set(positions)
-	const pages = new Set<number>()
+	const pages = new Set<number>(onPage === undefined ? [] : [onPage])
 	const story = editor.story
 	const parts = editor.edits.model.parts
 	const objects = editor.layout.objects
 
-	for (const pos of positions) {
-		const page = editor.geometry.locate(pos)?.page
+	if (onPage === undefined)
+		for (const pos of positions) {
+			const page = editor.geometry.locate(pos)?.page
 
-		if (page !== undefined) for (const near of [page, page - 1, page + 1]) if (near >= 0) pages.add(near)
-	}
+			if (page !== undefined) for (const near of [page, page - 1, page + 1]) if (near >= 0) pages.add(near)
+		}
 
 	for (const index of [...pages].sort((a, b) => a - b)) {
 		const page = editor.page(index)
@@ -237,7 +240,9 @@ export function drawingPageBoxes(
 		if (page === undefined) continue
 
 		for (const { id, box } of placedObjects(page, objects)) {
-			if (objects.kinds[id] !== ObjectKind.DRAWING) continue
+			const kind = objects.kinds[id]
+
+			if (kind !== ObjectKind.DRAWING && (onPage === undefined || kind !== ObjectKind.VML)) continue
 
 			const part = parts[objects.parts[id] ?? -1]
 			const item = objects.items[id] ?? -1

@@ -104,6 +104,14 @@ function targetRange(view: EditorView, event: InputEvent, doc: Node): { readonly
 	}
 }
 
+// Whether a control outside the view has focus: WebKit gives a key it leaves unhandled (a letter in a date field,
+// Enter on a button) to the editing host the selection is still in.
+export function focusedOutside(view: EditorView, event: InputEvent): boolean {
+	const active = view.dom.ownerDocument.activeElement
+
+	return active !== null && !view.dom.contains(active) && !active.contains(event.target as globalThis.Node | null)
+}
+
 function insertedText(event: InputEvent): string {
 	return event.data ?? event.dataTransfer?.getData("text/plain") ?? ""
 }

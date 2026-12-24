@@ -1,7 +1,7 @@
 import { isImeKeydown } from "@filen/shared/keymap"
 import { useEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react"
 import type { DocxDrawingContext, DocxEditorCommand } from "@filen/office/core/docx/edit"
-import { drawingPageBoxes, hitObject, type PagedEditor } from "@filen/office/core/docx/paged"
+import { drawingPageBoxes, type PagedEditor } from "@filen/office/core/docx/paged"
 import {
 	CropDrag,
 	DRAWING_HANDLES,
@@ -34,12 +34,6 @@ function pressHandle(part: string | undefined): DrawingHandle | undefined {
 	return DRAWING_HANDLES.find(handle => handle === name)
 }
 
-interface Frame {
-	readonly story: number
-	readonly pos: number
-	readonly box: PageBox
-}
-
 // A drag under way: the box shown meanwhile, the whole picture's while cropping.
 interface Preview {
 	readonly box: PageBox
@@ -55,9 +49,8 @@ function follow(
 	start: { clientX: number; clientY: number; pointerId: number },
 	zoom: number,
 	onMove: (preview: Preview) => void,
-	onEnd: (command: DocxEditorCommand | undefined, box: PageBox) => void
+	onEnd: (command: DocxEditorCommand | undefined) => void
 ): void {
-	let box = drag.from
 	const move = (event: PointerEvent): void => {
 		if (event.pointerId !== start.pointerId) {
 			return
@@ -66,8 +59,7 @@ function follow(
 		const dx = (event.clientX - start.clientX) / zoom
 		const dy = (event.clientY - start.clientY) / zoom
 
-		box = drag instanceof CropDrag ? drag.move(dx, dy) : drag.move(dx, dy, event.shiftKey)
-		onMove(drag instanceof CropDrag ? { box, picture: drag.picture } : { box })
+		onMove(drag instanceof CropDrag ? { box: drag.move(dx, dy), picture: drag.picture } : { box: drag.move(dx, dy, event.shiftKey) })
 	}
 	const finish = (command: DocxEditorCommand | undefined): void => {
 		window.removeEventListener("pointermove", move)
@@ -75,7 +67,7 @@ function follow(
 		window.removeEventListener("pointercancel", cancel)
 		window.removeEventListener("keydown", key, true)
 		window.removeEventListener("pointerdown", down, true)
-		onEnd(command, box)
+		onEnd(command)
 	}
 	const up = (event: PointerEvent): void => {
 		if (event.pointerId === start.pointerId) {
@@ -106,11 +98,105 @@ function follow(
 	window.addEventListener("keydown", key, true)
 }
 
-// The frame a press on a picture on page `page` shows.
-function pressedFrame(press: DocxObjectPress | null, page: number): Frame | null {
-	return press?.hit.kind === "drawing" && press.page === page && press.hit.box !== undefined
-		? { story: press.hit.story, pos: press.hit.pos, box: press.hit.box }
-		: null
+// The boxes a page frames, by the drawings' positions in the story they are in.
+interface Frames {
+	readonly story: number
+	readonly boxes: ReadonlyMap<number, PageBox>
+}
+
+const NO_FRAMES: Frames = { story: -1, boxes: new Map() }
+
+function sameFrames(a: Frames, b: Frames): boolean {
+	return (
+		a === b ||
+		(a.story === b.story &&
+			a.boxes.size === b.boxes.size &&
+			[...a.boxes].every(([pos, box]) => {
+				const other = b.boxes.get(pos)
+
+				return (
+					other !== undefined &&
+					box.x === other.x &&
+					box.y === other.y &&
+					box.width === other.width &&
+					box.height === other.height
+				)
+			}))
+	)
+}
+
+// Whether the drawing at `pos`, which page `page` shows, is framed there: one shown on several pages (in a header, in
+// a table's repeated row) is framed where it was pressed, else where its position is.
+function framedOn(editor: PagedEditor, page: number, pos: number, pressed: number | undefined): boolean {
+	const elsewhere = (other: number): boolean =>
+		editor.pageInfo(other)?.resident === true && drawingPageBoxes(editor, [pos], other).has(pos)
+
+	if (pressed === page) {
+		return true
+	}
+
+	if (pressed !== undefined && elsewhere(pressed)) {
+		return false
+	}
+
+	const home = editor.geometry.pageOf(pos)
+
+	return home === undefined || home === page || !elsewhere(home)
+}
+
+// The frames page `page` shows of the drawings at `positions`, where the page as laid out has them. One layout has not
+// placed yet keeps its box from before (`previous`), or the one its press found.
+function framesOn(
+	editor: PagedEditor,
+	page: number,
+	positions: readonly number[],
+	press: DocxObjectPress | null,
+	previous: Frames
+): Frames {
+	const story = editor.activeStory
+	const hit = press?.hit.kind === "drawing" && press.hit.story === story ? press.hit : undefined
+	const found = drawingPageBoxes(editor, positions, page)
+	const boxes = new Map<number, PageBox>()
+
+	for (const pos of positions) {
+		const pressed = hit?.pos === pos ? press?.page : undefined
+		const box = found.get(pos)?.box
+
+		if (box !== undefined) {
+			if (framedOn(editor, page, pos, pressed)) {
+				boxes.set(pos, box)
+			}
+
+			continue
+		}
+
+		const kept = (previous.story === story ? previous.boxes.get(pos) : undefined) ?? (pressed === page ? hit?.box : undefined)
+
+		if (kept !== undefined && !editor.settled && !drawingPageBoxes(editor, [pos]).has(pos)) {
+			boxes.set(pos, kept)
+		}
+	}
+
+	return boxes.size === 0 ? NO_FRAMES : { story, boxes }
+}
+
+// framesOn() following the editor's layout; `positions` null: nothing is selected, nothing is followed.
+function useFrames(editor: PagedEditor, page: number, positions: readonly number[] | null, press: DocxObjectPress | null): Frames {
+	// The frames last read: the same object while they are equal.
+	const last = useRef(NO_FRAMES)
+
+	return useSyncExternalStore(
+		listener => (positions === null ? () => undefined : editor.subscribe(listener)),
+		() => {
+			const next = positions === null ? NO_FRAMES : framesOn(editor, page, positions, press, last.current)
+
+			if (!sameFrames(last.current, next)) {
+				last.current = next
+			}
+
+			return last.current
+		}
+	)
 }
 
 interface DragTarget {
@@ -124,8 +210,6 @@ interface DragOutput {
 	readonly zoom: number
 	readonly execute: (command: DocxEditorCommand) => void
 	readonly setPreview: (preview: Preview | null) => void
-	// The frame's box once a move or resize is done.
-	readonly setBox: (box: PageBox) => void
 }
 
 // Drags `target` from the press `start`, when it can be dragged so.
@@ -138,17 +222,11 @@ function startDrag(target: DragTarget, start: { clientX: number; clientY: number
 		return
 	}
 
-	follow(drag, start, output.zoom, output.setPreview, (command, end) => {
+	follow(drag, start, output.zoom, output.setPreview, command => {
 		output.setPreview(null)
 
-		if (command === undefined) {
-			return
-		}
-
-		output.execute(command)
-
-		if (!target.crop) {
-			output.setBox(end)
+		if (command !== undefined) {
+			output.execute(command)
 		}
 	})
 }
@@ -167,32 +245,12 @@ export function DocxObjectHandles({ page, editor, press, readOnly, execute }: Do
 		() => editor.snapshot().context.drawings
 	)
 	const crop = useDrawingCrop(execute)
-	const [frame, setFrame] = useState(() => pressedFrame(press, page.index))
 	const [preview, setPreview] = useState<Preview | null>(null)
-	const [seenPress, setSeenPress] = useState(press)
-
-	// A press on a picture on this page puts the frame where the press found it.
-	if (press !== seenPress) {
-		setSeenPress(press)
-
-		const pressed = pressedFrame(press, page.index)
-
-		if (pressed !== null) {
-			setFrame(pressed)
-		}
-	}
-
-	const shown = frame !== null && drawing !== null && drawing.pos === frame.pos && editor.activeStory === frame.story ? frame : null
+	const { boxes } = useFrames(editor, page.index, several ?? (drawing === null ? null : [drawing.pos]), press)
+	const shown = several !== null || drawing === null ? undefined : boxes.get(drawing.pos)
 	// The press last acted on: each is acted on once, whatever else the effect below sees change.
 	const handledRef = useRef<DocxObjectPress | null>(null)
-	const output: DragOutput = {
-		zoom: page.zoom,
-		execute,
-		setPreview,
-		setBox: box => {
-			setFrame(previous => (previous === null ? null : { ...previous, box }))
-		}
-	}
+	const output: DragOutput = { zoom: page.zoom, execute, setPreview }
 
 	// The press selects the picture; a press on a handle, or on the body of the picture already selected, drags.
 	useEffect(() => {
@@ -239,70 +297,34 @@ export function DocxObjectHandles({ page, editor, press, readOnly, execute }: Do
 		startDrag({ drawing: current, box: hit.box, handle, crop: drawingCrop(execute) === hit.pos }, press, {
 			zoom: page.zoom,
 			execute,
-			setPreview,
-			setBox: box => {
-				setFrame(previous => (previous === null ? null : { ...previous, box }))
-			}
+			setPreview
 		})
 	}, [press, page.index, page.zoom, editor, readOnly, execute])
 
-	// The frame follows layout (a resize, an edit before an inline picture): found again at its middle.
-	useEffect(() => {
-		if (shown === null) {
-			return
-		}
-
-		return editor.subscribe(event => {
-			if (event.type !== "pages" || !event.changed.includes(page.index)) {
-				return
-			}
-
-			setFrame(previous => {
-				if (previous === null) {
-					return null
-				}
-
-				const hit = hitObject(
-					editor,
-					page.index,
-					previous.box.x + previous.box.width / 2,
-					previous.box.y + previous.box.height / 2,
-					page.zoom
-				)
-
-				return hit?.kind === "drawing" && hit.pos === previous.pos && hit.box !== undefined
-					? { ...previous, box: hit.box }
-					: previous
-			})
-		})
-	}, [shown, editor, page.index, page.zoom])
-
 	if (several !== null) {
-		const frames = [...drawingPageBoxes(editor, several)].filter(([, found]) => found.page === page.index)
-
-		return frames.length === 0 ? null : (
+		return boxes.size === 0 ? null : (
 			<div
 				data-docx-object-handles
 				style={{ "--fo-object-frame": "var(--primary)" } as CSSProperties}
 			>
-				{frames.map(([pos, found]) => (
+				{[...boxes].map(([pos, box]) => (
 					<div
 						key={pos}
 						data-fo-object-frame
-						style={{ left: found.box.x, top: found.box.y, width: found.box.width, height: found.box.height }}
+						style={{ left: box.x, top: box.y, width: box.width, height: box.height }}
 					/>
 				))}
 			</div>
 		)
 	}
 
-	if (shown === null || drawing === null) {
+	if (shown === undefined || drawing === null) {
 		return null
 	}
 
 	const cropMode = crop === drawing.pos && drawing.croppable && !readOnly
-	const box = preview?.box ?? shown.box
-	const picture = cropMode ? (preview?.picture ?? new CropDrag(drawing, shown.box, undefined).picture) : undefined
+	const box = preview?.box ?? shown
+	const picture = cropMode ? (preview?.picture ?? new CropDrag(drawing, shown, undefined).picture) : undefined
 	const handles = !readOnly && (cropMode || drawing.resizable) ? handlePoints(box) : []
 	const style = {
 		"--fo-object-frame": "var(--primary)",
@@ -320,7 +342,7 @@ export function DocxObjectHandles({ page, editor, press, readOnly, execute }: Do
 
 		event.preventDefault()
 		event.stopPropagation()
-		startDrag({ drawing, box: shown.box, handle, crop: cropMode }, event, output)
+		startDrag({ drawing, box: shown, handle, crop: cropMode }, event, output)
 	}
 
 	return (

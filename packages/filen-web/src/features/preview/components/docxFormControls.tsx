@@ -19,6 +19,7 @@ import { TooltipIconButton } from "@/components/ui/tooltipIconButton"
 import { Field, FieldError, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
+import { isWebKitEngine } from "@/lib/appleMobile"
 import { useLatestRef } from "@/lib/useLatestRef"
 
 // What the components acting on objects in the document get (form controls, equations, fields and notes,
@@ -52,6 +53,8 @@ function placeCaret(editor: PagedEditor, press: DocxObjectPress): void {
 }
 
 const TODAY_ISO_LENGTH = 10
+// A year of more digits is no date the control takes.
+const MAX_DATE = "9999-12-31"
 
 function today(): string {
 	const now = new Date()
@@ -94,7 +97,9 @@ export function DocxFormControls({ editor, snapshot, readOnly, execute, press, o
 	const shown = press !== null && closed !== press ? press : null
 	const open = shown !== null && control !== null && (shown.hit.part !== "checkbox" || why !== null)
 	const enabled = snapshot?.enabled
-	const date = typed?.press === press ? typed.date : ""
+	// "": what is typed is no date yet.
+	const date = typed?.press === press ? typed.date : (control?.date ?? today())
+	const dateSettable = why === null && date !== "" && enabled?.["control.date"] === true
 	const close = (): void => {
 		setClosed(press)
 		onPressDone()
@@ -108,7 +113,10 @@ export function DocxFormControls({ editor, snapshot, readOnly, execute, press, o
 	return (
 		<>
 			{open ? (
+				// One popover per control: the click that ends the press on another one would dismiss a popover open since
+				// before it.
 				<Popover
+					key={`${String(shown.hit.story)}:${String(shown.hit.pos)}`}
 					open
 					onOpenChange={next => {
 						if (!next) {
@@ -193,27 +201,39 @@ export function DocxFormControls({ editor, snapshot, readOnly, execute, press, o
 								onSubmit={event => {
 									event.preventDefault()
 
-									const iso = date === "" ? (control.date ?? today()) : date
-
-									run({ type: "control.date", iso })
+									if (dateSettable) {
+										run({ type: "control.date", iso: date })
+									}
 								}}
 							>
 								<Field>
 									<FieldLabel htmlFor="docx-control-date">{t("previewDocxControlDateLabel")}</FieldLabel>
 									<Input
+										// Uncontrolled: a value written back while a date is typed (none until it is complete)
+										// clears the parts typed.
+										key={control.date ?? ""}
 										id="docx-control-date"
 										type="date"
+										max={MAX_DATE}
 										disabled={why !== null}
-										value={date === "" ? (control.date ?? today()) : date}
+										defaultValue={control.date ?? today()}
 										onChange={event => {
 											setTyped({ press: shown, date: event.target.value })
+										}}
+										// WebKit gives Enter to the document, where the selection still is, and does not submit. Elsewhere the
+										// field submits by itself, and Enter on its calendar button opens the picker.
+										onKeyDown={event => {
+											if (event.key === "Enter" && isWebKitEngine()) {
+												event.preventDefault()
+												event.currentTarget.form?.requestSubmit()
+											}
 										}}
 									/>
 								</Field>
 								<Button
 									type="submit"
 									size="sm"
-									disabled={why !== null || enabled?.["control.date"] !== true}
+									disabled={!dateSettable}
 								>
 									{t("previewDocxControlDateSet")}
 								</Button>

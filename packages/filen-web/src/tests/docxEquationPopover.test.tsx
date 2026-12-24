@@ -4,11 +4,12 @@ import "@/tests/support/officeKeys"
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
 import { useCallback, useState } from "react"
+import { TextSelection } from "prosemirror-state"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { bytesSource } from "@filen/office/core/opc"
 import { buildDocxModel, openDocxPackage } from "@filen/office/core/docx"
-import { DocxEditorSession, docxSchema, openDocxEditContext, selectEquation } from "@filen/office/core/docx/edit"
+import { DocxEditorSession, docxSchema, equationLatex, openDocxEditContext, selectEquation } from "@filen/office/core/docx/edit"
 import type { PagedEditor } from "@filen/office/core/docx/paged"
 import type { DocxObjectPress } from "@filen/office/react/docx/editor"
 import type { DocxInputRequest } from "@/features/preview/components/docxEditor.logic"
@@ -118,11 +119,30 @@ function renderPopover(
 		execute,
 		onPressDone,
 		onInputDone,
+		again: () => <Host />,
 		result,
 		press: (press: DocxObjectPress) => {
 			act(() => {
 				pressOn(press)
 			})
+		},
+		// A click on an equation as the editor takes it: the press on pointerdown, then the document has the focus.
+		click: (press: DocxObjectPress) => {
+			const target = document.createElement("div")
+			const sink = document.createElement("textarea")
+			const at = { button: 0, pointerId: 1, pointerType: "mouse", detail: 1 }
+
+			target.addEventListener("pointerdown", event => {
+				event.preventDefault()
+				pressOn(press)
+				sink.focus()
+			})
+			document.body.append(target, sink)
+			fireEvent.pointerDown(target, at)
+			fireEvent.mouseDown(target, at)
+			fireEvent.pointerUp(target, at)
+			fireEvent.mouseUp(target, at)
+			fireEvent.click(target, at)
 		}
 	}
 }
@@ -192,6 +212,66 @@ describe("DocxEquationPopover", () => {
 		})
 		expect(screen.getByRole("dialog", { name: "Edit equation" })).toBeTruthy()
 		expect(field().value).toBe("x^2")
+	})
+
+	it("opens the equation clicked while another's popover is open, to change it or to read it", async () => {
+		const editing = await session()
+
+		editing.execute({ type: "equation.insert", latex: "x^2", display: false })
+		editing.execute({ type: "equation.insert", latex: "y^3", display: false })
+
+		const positions: number[] = []
+
+		editing.state.doc.descendants((node, pos) => {
+			if (node.type === docxSchema.nodes.math) {
+				positions.push(pos)
+			}
+		})
+
+		const [first = -1, second = -1] = positions
+		const latex = (pos: number): string => equationLatex(editing, pos)?.latex ?? ""
+
+		expect(positions).toHaveLength(2)
+
+		for (const readOnly of [false, true]) {
+			// No equation selected: nothing is shown before a click.
+			editing.dispatch(editing.state.tr.setSelection(TextSelection.atEnd(editing.state.doc)))
+
+			const { click } = renderPopover(editing, { readOnly })
+			const name = readOnly ? "Equation" : "Edit equation"
+
+			for (const pos of [first, second, first]) {
+				click(pressOn(pos))
+				await act(() => new Promise(resolve => setTimeout(resolve, 20)))
+				expect(screen.getByRole("dialog", { name })).toBeTruthy()
+				expect(field().value).toBe(latex(pos))
+			}
+
+			// On the one shown: closed.
+			click(pressOn(first))
+			await waitFor(() => {
+				expect(screen.queryByRole("dialog")).toBeNull()
+			})
+			cleanup()
+		}
+	})
+
+	it("shows the LaTeX of the equation selected next where none can change", async () => {
+		const editing = await session()
+
+		editing.execute({ type: "equation.insert", latex: "x^2", display: false })
+		editing.execute({ type: "equation.insert", latex: "y^3", display: false })
+
+		const first = equationAt(editing)
+
+		selectEquation(editing, first)
+
+		const { result, again } = renderPopover(editing, { readOnly: true })
+
+		expect(field().value).toBe("x^2")
+		selectEquation(editing, first + 1)
+		result.rerender(again())
+		expect(field().value).toBe("y^3")
 	})
 
 	it("says what is wrong with the LaTeX, where, and inserts nothing", async () => {
