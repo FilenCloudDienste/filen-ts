@@ -12,15 +12,18 @@ type SdkCopyItems = (
 	onEvent: (event: CopyJobEvent) => void
 ) => Promise<CopyReportDTO>
 
-const { copyItems, copyItemsTo, cancelTransfer, releaseJob, getUserInfo } = vi.hoisted(() => ({
+const { copyItems, copyItemsTo, cancelTransfer, openTransferRun, releaseJob, getUserInfo } = vi.hoisted(() => ({
 	copyItems: vi.fn<SdkCopyItems>(),
 	copyItemsTo: vi.fn<(id: string, entries: unknown, maxBytes: number | undefined, onEvent: unknown) => Promise<CopyReportDTO>>(),
 	cancelTransfer: vi.fn<(id: string) => void>(),
+	openTransferRun: vi.fn<(id: string) => void>(),
 	releaseJob: vi.fn<(id: string) => void>(),
 	getUserInfo: vi.fn<() => Promise<UserInfo>>()
 }))
 
-vi.mock("@/lib/sdk/client", () => ({ sdkApi: { copyItems, copyItemsTo, cancelTransfer, releaseJob, getUserInfo } }))
+vi.mock("@/lib/sdk/client", () => ({
+	sdkApi: { copyItems, copyItemsTo, cancelTransfer, openTransferRun, releaseJob, getUserInfo }
+}))
 
 vi.mock("@/queries/client", () => ({ queryClient: new QueryClient() }))
 
@@ -124,6 +127,7 @@ function makeDeps() {
 	return {
 		copyItems: vi.fn<RunCopyDeps["copyItems"]>(),
 		copyItemsTo: vi.fn<RunCopyDeps["copyItemsTo"]>(),
+		open: vi.fn<RunCopyDeps["open"]>(),
 		release: vi.fn<RunCopyDeps["release"]>(),
 		transfers: useTransfersStore.getState(),
 		jobs: jobsAccess("copy"),
@@ -478,6 +482,42 @@ describe("runCopyJob quota", () => {
 		await runCopyJob({ ...deps, account }, request())
 
 		expect(deps.copyItems.mock.calls[0]?.[3]).toBe(750)
+	})
+
+	it("never starts a copy stopped during the up-front read, whether that read succeeds or not", async () => {
+		for (const read of [() => Promise.resolve({ maxStorage: 1_000n, storageUsed: 0n }), () => Promise.reject(new Error("offline"))]) {
+			useDriveJobsStore.setState({ jobs: {} })
+
+			const deps = makeDeps()
+			const account = { ...deps.account, isCachedFresh: () => false }
+
+			deps.account.fetchFresh.mockImplementation(() => {
+				requestJobCancel("job", "trash")
+
+				return read()
+			})
+			deps.copyItems.mockResolvedValue(copyReport())
+
+			const job = await runCopyJob({ ...deps, account }, request())
+
+			expect(deps.copyItems).not.toHaveBeenCalled()
+			expect(job?.outcome).toEqual({ status: "cancelled" })
+			expect(row()).toBeUndefined()
+			expect(deps.release).toHaveBeenCalledExactlyOnceWith("job")
+		}
+	})
+
+	it("opens the job's stop and pause in the worker before the up-front read", async () => {
+		const deps = makeDeps()
+		const account = { ...deps.account, isCachedFresh: () => false }
+
+		deps.account.fetchFresh.mockResolvedValue({ maxStorage: 1_000n, storageUsed: 0n })
+		deps.copyItems.mockResolvedValue(copyReport())
+
+		await runCopyJob({ ...deps, account }, request())
+
+		expect(deps.open).toHaveBeenCalledExactlyOnceWith("job")
+		expect(deps.open.mock.invocationCallOrder[0]).toBeLessThan(deps.account.fetchFresh.mock.invocationCallOrder[0] ?? 0)
 	})
 
 	it("reports the fresh free storage when the fresh read frees nothing more, without running again", async () => {

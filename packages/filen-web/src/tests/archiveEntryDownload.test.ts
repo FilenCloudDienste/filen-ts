@@ -299,7 +299,15 @@ describe("an entry saved through the service worker", () => {
 		void sdk.write([1, 2])
 
 		await vi.waitFor(() => {
-			expect(triggerSwStreamDownload).toHaveBeenCalledWith(SW_SAVE, "t-1", expect.any(ReadableStream), 3, expect.any(Function))
+			expect(triggerSwStreamDownload).toHaveBeenCalledWith(
+				SW_SAVE,
+				"t-1",
+				expect.any(ReadableStream),
+				3,
+				expect.any(Function),
+				undefined,
+				expect.any(AbortSignal)
+			)
 		})
 
 		void sdk.write([3])

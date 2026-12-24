@@ -1,6 +1,7 @@
 import type { AnyFile, AnyItemWithContext } from "@filen/sdk-rs"
 import { isAbortError } from "@filen/shared"
 import { transferById, useTransfersStore } from "@/features/transfers/store/useTransfersStore"
+import { onSessionEpoch } from "@/lib/sdk/sessionEpoch"
 import { sessionHandoff } from "@/lib/sdk/sessionHandoff"
 import { sdkApi } from "@/lib/sdk/client"
 import {
@@ -167,6 +168,10 @@ function cancelledError(): ErrorWithDTO {
 	return new ErrorWithDTO(plainErrorDTO("cancelled", "Cancelled"))
 }
 
+function stalledError(): ErrorWithDTO {
+	return new ErrorWithDTO(plainErrorDTO("the download stopped responding", DOWNLOAD_STALLED))
+}
+
 // Runs `write` into the picked file, discarding the file if it fails. A file that changed on disk since the write
 // began (InvalidStateError, mostly at the commit) is written once more into a fresh writable of the same handle, with
 // no picker: `onRetry` runs first, so the caller restarts its progress. `write` must settle only once whatever
@@ -296,8 +301,8 @@ export async function activeServiceWorker(): Promise<ServiceWorker> {
 }
 
 // Hands the current session's StringifiedClient to the SW so it can reconstruct its own trimmed
-// Client (sw.ts's adoptSwClient) — memoized for the tab's lifetime so a batch of downloads only
-// pays for one handoff. A failed attempt clears the memo so the next call retries instead of
+// Client (sw.ts's adoptSwClient) — memoized until the session or its transfer preset changes, so a batch of
+// downloads only pays for one handoff. A failed attempt clears the memo so the next call retries instead of
 // permanently wedging every future download behind one transient failure.
 let swClientReady: Promise<void> | null = null
 
@@ -330,11 +335,14 @@ export function ensureSwClientReady(): Promise<void> {
 	return swClientReady
 }
 
-// The transfer preset changed: the next download hands the session over again, so the service worker's
-// client is built with the new one (handoffs read it when they send). Downloads running keep their client.
+// The transfer preset or the session (a password change's new API key) changed: the next download hands the session
+// over again, so the service worker's client is built with the new one (handoffs read it when they send). Downloads
+// running keep their client.
 export function forgetSwClientHandoff(): void {
 	swClientReady = null
 }
+
+onSessionEpoch(forgetSwClientHandoff)
 
 // The single registration seam for every SW-served route (download, zip, preview). It also heals the
 // one failure the page cannot otherwise see: a service worker is terminated whenever it goes idle and
@@ -381,7 +389,7 @@ export async function registerWithSw(type: string, payload: Record<string, unkno
 }
 
 // Tells the controlling service worker to drop this session's decrypted key material (its
-// reconstructed Client + every pending download) at logout, and forgets the tab-lifetime handoff memo
+// reconstructed Client + every pending download) at logout, and forgets the handoff memo
 // so a later sign-in re-inits a fresh client. Targets `controller` (never `navigator.serviceWorker.ready`,
 // which blocks forever when no worker controls the page — e.g. dev, or before the first activation)
 // and never lets a dead-but-registered worker's missing or failed ack wedge sign-out: the imminent
@@ -560,42 +568,137 @@ export function assertSwStreamable(): Promise<void> {
 	})
 }
 
+// Until a download's first byte has reached the browser, the page's next navigation cancels it, so the downloads
+// navigate one after another. How long a navigated download that has no byte yet (a large zip being prepared, a chunk
+// the SDK retries) may hold up the next one: past it, the next one's navigation may end it, which then reads as a failure.
+export const SW_DOWNLOAD_TURN_MS = 60_000
+
+let lastTurn: Promise<void> = Promise.resolve()
+// Counts the download navigations, so a download can tell that a later one followed its own.
+let navigations = 0
+
+interface DownloadTurn {
+	granted: Promise<void>
+	// Lets the next one go once this one's turn came; safe to call before that, and more than once.
+	pass: () => void
+}
+
+function takeDownloadTurn(): DownloadTurn {
+	const granted = lastTurn
+	const { promise: passed, resolve: pass } = Promise.withResolvers<undefined>()
+
+	lastTurn = granted.then(() => passed)
+
+	return {
+		granted,
+		pass: () => {
+			pass(undefined)
+		}
+	}
+}
+
+interface SwDownloadRun {
+	save: SwSaveTarget
+	transferId: string
+	// Makes the download known to the worker, once its turn has come: a worker stopped while it waited has lost
+	// everything registered before.
+	register: () => Promise<void>
+	onProgress: (bytes: number, total: number | null) => void
+	// Also stops what produces the bytes, when the page does.
+	onCancel?: (() => void) | undefined
+	// The browser reads the download (a stream download's `reading` report).
+	onReading?: (() => void) | undefined
+	// Aborted once nothing produces the bytes any more: a download not yet navigated to is dropped, with its reason.
+	signal?: AbortSignal | undefined
+}
+
+// Registers a download at its turn, navigates to it and settles as it ends. The row's Cancel works throughout: before
+// the navigation it ends this at once and nothing navigates (a session handover under way still completes, for the
+// others waiting on it), after it the worker stops the stream and reports the end. The worker is kept alive
+// (SW_MSG_KEEPALIVE) meanwhile.
+async function runSwDownload(run: SwDownloadRun): Promise<void> {
+	const { save, transferId, signal } = run
+	const releaseWorker = holdWorkerAlive(navigator.serviceWorker.controller)
+	const turn = takeDownloadTurn()
+	const dropped = new AbortController()
+	const drop = (reason: unknown): void => {
+		dropped.abort(reason)
+	}
+	const whenDropped = new Promise<never>((_resolve, reject) => {
+		dropped.signal.addEventListener("abort", () => {
+			reject(dropped.signal.reason as Error)
+		})
+	})
+	const navigated: { target: ServiceWorker | null } = { target: null }
+	const cancel = (): void => {
+		drop(cancelledError())
+		turn.pass()
+		navigated.target?.postMessage({ type: SW_MSG_CANCEL_DOWNLOAD, id: save.id })
+		run.onCancel?.()
+	}
+	const onAbort = (): void => {
+		drop(signal?.reason)
+	}
+
+	swDownloadCancels.set(transferId, cancel)
+	signal?.addEventListener("abort", onAbort)
+
+	if (signal?.aborted === true) {
+		onAbort()
+	}
+
+	try {
+		await Promise.race([turn.granted, whenDropped])
+		await Promise.race([run.register(), whenDropped])
+		assertSwControlled()
+
+		const target = await Promise.race([activeServiceWorker(), whenDropped])
+
+		// A drop since that settled.
+		dropped.signal.throwIfAborted()
+		// From here the stream's own end tells how a producer that gave up ended it.
+		signal?.removeEventListener("abort", onAbort)
+		navigated.target = target
+		await navigateAndWatch(run, target, turn, dropped.signal)
+	} finally {
+		signal?.removeEventListener("abort", onAbort)
+		turn.pass()
+		releaseWorker()
+
+		if (swDownloadCancels.get(transferId) === cancel) {
+			swDownloadCancels.delete(transferId)
+		}
+	}
+}
+
 // Starts a registered download and settles when the service worker reports how it ended: the browser's
 // download manager owns the save from the navigation on, so without this a failed or cancelled download
 // would read as finished. Rejects with the reported ErrorDTO (kind "Cancelled" for a cancel from the row
 // or from the browser's own download UI), or once the worker has been silent for SW_DOWNLOAD_STALL_MS — it
-// repeats its progress while streaming, so silence means the browser terminated it. While it streams, the
-// page keeps the worker alive (SW_MSG_KEEPALIVE).
-async function startWatchedSwDownload(
-	save: SwSaveTarget,
-	transferId: string,
-	onProgress: (bytes: number, total: number | null) => void,
-	// Also stops what produces the bytes, when the page does.
-	onCancel?: () => void,
-	// The browser reads the download (a stream download's `reading` report).
-	onReading?: () => void
-): Promise<void> {
-	assertSwControlled()
-
-	const target = await activeServiceWorker()
+// repeats its progress while streaming, so silence means the browser terminated it.
+function navigateAndWatch(run: SwDownloadRun, target: ServiceWorker, turn: DownloadTurn, dropped: AbortSignal): Promise<void> {
+	const { save, transferId } = run
 	const channel = new MessageChannel()
-	const releaseWorker = holdWorkerAlive(target)
+	const navigation = ++navigations
 
 	const outcome = new Promise<void>((resolve, reject) => {
+		const turnEnd = setTimeout(turn.pass, SW_DOWNLOAD_TURN_MS)
+		// Whether the browser has bytes of it, so that no later navigation cancels it.
+		let saving = false
 		let stall: ReturnType<typeof setTimeout> | undefined
 
 		function finish(): void {
+			clearTimeout(turnEnd)
 			clearTimeout(stall)
-			releaseWorker()
 			channel.port1.close()
-			swDownloadCancels.delete(transferId)
 		}
 
 		function armStall(): void {
 			clearTimeout(stall)
 			stall = setTimeout(() => {
 				finish()
-				reject(new ErrorWithDTO(plainErrorDTO("the download stopped responding", DOWNLOAD_STALLED)))
+				// Cancelled before the browser ever asked the worker for it, there is nothing left to report the end.
+				reject(dropped.aborted ? cancelledError() : stalledError())
 			}, SW_DOWNLOAD_STALL_MS)
 		}
 
@@ -604,7 +707,13 @@ async function startWatchedSwDownload(
 
 			if (status.type === "progress") {
 				armStall()
-				onProgress(status.bytes, status.total)
+
+				if (!saving && status.saving === true) {
+					saving = true
+					turn.pass()
+				}
+
+				run.onProgress(status.bytes, status.total)
 
 				const next = status.retry ?? null
 				const store = useTransfersStore.getState()
@@ -619,7 +728,7 @@ async function startWatchedSwDownload(
 
 			if (status.type === "reading") {
 				armStall()
-				onReading?.()
+				run.onReading?.()
 
 				return
 			}
@@ -628,15 +737,14 @@ async function startWatchedSwDownload(
 
 			if (status.type === "done") {
 				resolve()
+			} else if (status.error.kind === "Cancelled" && !dropped.aborted && !saving && navigations !== navigation) {
+				// A later download's navigation ended it, not the user.
+				reject(stalledError())
 			} else {
 				reject(new ErrorWithDTO(status.error))
 			}
 		}
 
-		swDownloadCancels.set(transferId, () => {
-			target.postMessage({ type: SW_MSG_CANCEL_DOWNLOAD, id: save.id })
-			onCancel?.()
-		})
 		armStall()
 	})
 
@@ -646,7 +754,7 @@ async function startWatchedSwDownload(
 	allowNextUnload()
 	window.location.href = save.url
 
-	await outcome
+	return outcome
 }
 
 // Finalizes a "sw" SaveTarget once the concrete file is known: registers it against the token
@@ -662,9 +770,13 @@ export async function triggerSwDownload(
 	onProgress: (bytes: number) => void
 ): Promise<void> {
 	await withSwFailureLog("file", async () => {
-		await registerWithSw(SW_MSG_REGISTER_DOWNLOAD, { id: save.id, file, name: save.name, size: Number(file.size) })
-		await startWatchedSwDownload(save, transferId, bytes => {
-			onProgress(bytes)
+		await runSwDownload({
+			save,
+			transferId,
+			register: () => registerWithSw(SW_MSG_REGISTER_DOWNLOAD, { id: save.id, file, name: save.name, size: Number(file.size) }),
+			onProgress: bytes => {
+				onProgress(bytes)
+			}
 		})
 	})
 }
@@ -678,31 +790,46 @@ export async function triggerSwZipDownload(
 	onProgress: (bytesWritten: number, totalBytes: number | null) => void
 ): Promise<void> {
 	await withSwFailureLog("zip", async () => {
-		await registerWithSw(SW_MSG_REGISTER_ZIP_DOWNLOAD, { id: save.id, items, name: save.name })
-		await startWatchedSwDownload(save, transferId, onProgress)
+		await runSwDownload({
+			save,
+			transferId,
+			register: () => registerWithSw(SW_MSG_REGISTER_ZIP_DOWNLOAD, { id: save.id, items, name: save.name }),
+			onProgress
+		})
 	})
 }
 
 // The page's own bytes (an archive entry the page's SDK reads, an archive the page writes) saved through the
 // service worker: `readable` moves to the worker, which only pipes it into the navigation's response,
 // Content-Length `size` (none when null: bytes made as they stream). Settles as the worker reports the download;
-// `onCancel` is the row's Cancel for the producer. `onStarted` runs once the browser reads the download.
+// `onCancel` is the row's Cancel for the producer. `onStarted` runs once the browser reads the download. A `signal`
+// aborted while the download still waits for its turn drops it: its producer gave up.
 export async function triggerSwStreamDownload(
 	save: SwSaveTarget,
 	transferId: string,
 	readable: ReadableStream<Uint8Array>,
 	size: number | null,
 	onCancel: () => void,
-	onStarted?: () => void
+	onStarted?: () => void,
+	signal?: AbortSignal
 ): Promise<void> {
 	await withSwFailureLog("stream", async () => {
-		await assertSwStreamable()
-		await sendToSw(
-			await activeServiceWorker(),
-			SW_MSG_REGISTER_STREAM_DOWNLOAD,
-			{ id: save.id, name: save.name, size, stream: readable },
-			[readable]
-		)
-		await startWatchedSwDownload(save, transferId, () => undefined, onCancel, onStarted)
+		await runSwDownload({
+			save,
+			transferId,
+			register: async () => {
+				await assertSwStreamable()
+				await sendToSw(
+					await activeServiceWorker(),
+					SW_MSG_REGISTER_STREAM_DOWNLOAD,
+					{ id: save.id, name: save.name, size, stream: readable },
+					[readable]
+				)
+			},
+			onProgress: () => undefined,
+			onCancel,
+			onReading: onStarted,
+			signal
+		})
 	})
 }

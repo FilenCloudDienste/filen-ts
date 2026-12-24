@@ -38,14 +38,15 @@ import { errors } from "@/locales/en/errors"
 // tests dynamically re-import after vi.resetModules() instead of relying on a single static import
 // (same freshModule() pattern as lib/sw/register.test.ts). sdkApi is mocked module-wide up front;
 // vi.mock is hoisted above imports regardless of where it's written.
-const { toStringified, pauseTransfer, controllerIsCurrent, awaitTakeover } = vi.hoisted(() => ({
+const { toStringified, pauseTransfer, cancelTransfer, controllerIsCurrent, awaitTakeover } = vi.hoisted(() => ({
 	toStringified: vi.fn(),
 	pauseTransfer: vi.fn(),
+	cancelTransfer: vi.fn(),
 	controllerIsCurrent: vi.fn(() => Promise.resolve(true)),
 	awaitTakeover: vi.fn((_ms: number) => Promise.resolve())
 }))
 
-vi.mock("@/lib/sdk/client", () => ({ sdkApi: { toStringified, pauseTransfer } }))
+vi.mock("@/lib/sdk/client", () => ({ sdkApi: { toStringified, pauseTransfer, cancelTransfer } }))
 // The controlling worker is this build's unless a test says otherwise.
 vi.mock("@/lib/sw/register", async importOriginal => ({
 	...(await importOriginal<typeof import("@/lib/sw/register")>()),
@@ -327,6 +328,32 @@ describe("saveDownload — sw branch (no FSA)", () => {
 
 		expect(toStringified).toHaveBeenCalledTimes(1)
 		expect(sw.calls).toHaveLength(1)
+	})
+
+	it("hands the session over again once a session call changed it, while it ran included", async () => {
+		stubWindow()
+		const sw = fakeServiceWorker(() => ({ ok: true }))
+		stubServiceWorkerReady(sw)
+
+		const { saveDownload } = await freshModule()
+		// The same module graph's, whose listeners saveDownload.ts is among.
+		const { trackSessionEpoch } = await import("@/lib/sdk/sessionEpoch")
+		const change = Promise.withResolvers<undefined>()
+		const session = trackSessionEpoch({ changePassword: () => change.promise })
+		const handed = () => sw.calls.filter(call => call.type === SW_MSG_INIT_CLIENT).map(call => call.payload["blob"])
+
+		await saveDownload("a.txt")
+
+		const changing = session.changePassword()
+
+		await saveDownload("b.txt")
+		change.resolve(undefined)
+		await changing
+		toStringified.mockResolvedValue({ email: "user@filen.io", apiKey: "rotated" })
+		await saveDownload("c.txt")
+		await saveDownload("d.txt")
+
+		expect(handed()).toEqual([{ email: "user@filen.io" }, { email: "user@filen.io" }, { email: "user@filen.io", apiKey: "rotated" }])
 	})
 
 	it("mints a distinct id per call", async () => {
@@ -892,6 +919,367 @@ describe("registration against a restarted worker", () => {
 
 		expect(sw.calls.filter(call => call.type === SW_MSG_INIT_CLIENT)).toHaveLength(1)
 		expect(sw.calls.filter(call => call.type === SW_MSG_REGISTER_DOWNLOAD)).toHaveLength(1)
+	})
+})
+
+describe("a Cancel before the download reached the browser", () => {
+	const triggers = [
+		{
+			what: "file",
+			run: (module: Awaited<ReturnType<typeof freshModule>>, save: SwSaveTarget) =>
+				module.triggerSwDownload(testFile(), save, "transfer-1", () => undefined)
+		},
+		{
+			what: "zip",
+			run: (module: Awaited<ReturnType<typeof freshModule>>, save: SwSaveTarget) =>
+				module.triggerSwZipDownload([testFile()], save, "transfer-1", () => undefined)
+		}
+	]
+
+	it.each(triggers)("ends a $what download at once while the session is handed over again, never navigating", async ({ run }) => {
+		const location = stubWindow()
+		let handovers = 0
+		// The worker was stopped since the first handover, and never answers the second one here.
+		const sw = fakeServiceWorker(type => {
+			if (type === SW_MSG_INIT_CLIENT) {
+				return ++handovers === 1 ? { ok: true } : null
+			}
+
+			return handovers > 2 ? { ok: true } : { ok: false, error: SW_ERROR_NO_CLIENT }
+		})
+		stubServiceWorkerReady(sw)
+
+		const module = await freshModule()
+		const save = await module.saveDownload("report.pdf")
+
+		if (save.kind !== "sw") {
+			throw new Error("expected a sw target")
+		}
+
+		const running = run(module, save)
+		const outcome = running.then(
+			() => null,
+			(e: unknown) => asErrorDTO(e).kind
+		)
+
+		await vi.waitFor(() => {
+			expect(handovers).toBe(2)
+		})
+		expect(module.cancelSwDownload("transfer-1")).toBe(true)
+		await expect(outcome).resolves.toBe("Cancelled")
+		expect(module.cancelSwDownload("transfer-1")).toBe(false)
+
+		// The handover other downloads may wait on still completes; its registration no longer navigates.
+		handovers = 3
+		openChannels.at(-1)?.port2.postMessage({ ok: true })
+		await new Promise(resolve => setTimeout(resolve, 10))
+
+		expect(sw.watches).toEqual([])
+		expect(location.href).toBe("")
+	})
+
+	it("heeds a Cancel arriving as the registration lands", async () => {
+		const location = stubWindow()
+		const { cancelSwDownload, triggerSwDownload } = await freshModule()
+		const sw = fakeServiceWorker(type => {
+			if (type === SW_MSG_REGISTER_DOWNLOAD) {
+				queueMicrotask(() => {
+					cancelSwDownload("transfer-1")
+				})
+			}
+
+			return { ok: true }
+		})
+		stubServiceWorkerReady(sw)
+
+		const save: SwSaveTarget = { kind: "sw", id: "abc-123", url: `${SW_DOWNLOAD_PREFIX}abc-123`, name: "report.pdf" }
+
+		await expect(triggerSwDownload(testFile(), save, "transfer-1", () => undefined)).rejects.toMatchObject({
+			dto: { kind: "Cancelled" }
+		})
+		expect(sw.watches).toEqual([])
+		expect(location.href).toBe("")
+	})
+})
+
+// A navigation cancels one whose download has not reached the browser yet, so downloads started together navigate
+// one after another.
+describe("several downloads started together", () => {
+	function target(id: string): SwSaveTarget {
+		return { kind: "sw", id, url: `${SW_DOWNLOAD_PREFIX}${id}`, name: `${id}.bin` }
+	}
+
+	async function harness() {
+		const location = stubWindow()
+		const reports = new Map<string, (status: SwDownloadStatus) => void>()
+		const sw = fakeServiceWorker(
+			() => ({ ok: true }),
+			(send, id) => {
+				reports.set(id, send)
+			}
+		)
+
+		stubServiceWorkerReady(sw)
+
+		const module = await freshModule()
+
+		return {
+			...module,
+			sw,
+			location,
+			report: (id: string, status: SwDownloadStatus) => {
+				reports.get(id)?.(status)
+			},
+			start: (id: string) =>
+				module
+					.triggerSwDownload(testFile(), target(id), id, () => undefined)
+					.then(
+						() => "done",
+						(e: unknown) => asErrorDTO(e).kind
+					),
+			watched: (...ids: string[]) =>
+				vi.waitFor(() => {
+					expect(sw.watches).toEqual(ids)
+				}),
+			settle: () => new Promise(resolve => setTimeout(resolve, 10))
+		}
+	}
+
+	it("navigates to the next one only once the one before has bytes in the browser", async () => {
+		const { start, report, watched, settle, location, sw } = await harness()
+		const a = start("a")
+		const b = start("b")
+
+		await watched("a")
+		// The browser asks for the body and the SDK counts bytes it still buffers: neither has made it a download yet.
+		report("a", { type: "progress", bytes: 0, total: null })
+		report("a", { type: "reading" })
+		report("a", { type: "progress", bytes: 512, total: 1_024 })
+		await settle()
+
+		expect(sw.watches).toEqual(["a"])
+		expect(location.href).toBe(`${SW_DOWNLOAD_PREFIX}a`)
+		// Registered only at its turn: the worker may be stopped, or crowd it out, while it waits.
+		expect(sw.calls.filter(call => call.type === SW_MSG_REGISTER_DOWNLOAD).map(call => call.payload["id"])).toEqual(["a"])
+
+		report("a", { type: "progress", bytes: 1, total: 1_024, saving: true })
+		await watched("a", "b")
+
+		expect(location.href).toBe(`${SW_DOWNLOAD_PREFIX}b`)
+
+		report("a", { type: "done" })
+		report("b", { type: "done" })
+
+		await expect(Promise.all([a, b])).resolves.toEqual(["done", "done"])
+	})
+
+	it.each([
+		{ how: "finishes (an empty file)", status: { type: "done" } as SwDownloadStatus },
+		{ how: "fails", status: { type: "failed", error: plainErrorDTO("boom") } as SwDownloadStatus }
+	])("moves on when the one before $how", async ({ status }) => {
+		const { start, report, watched } = await harness()
+
+		void start("a")
+		void start("b")
+		await watched("a")
+		report("a", status)
+		await watched("a", "b")
+	})
+
+	it("moves on when a registration fails", async () => {
+		const location = stubWindow()
+		const sw = fakeServiceWorker((type, payload) =>
+			type === SW_MSG_REGISTER_DOWNLOAD && payload["id"] === "a" ? { ok: false, error: "no room" } : { ok: true }
+		)
+
+		stubServiceWorkerReady(sw)
+
+		const { triggerSwDownload } = await freshModule()
+		const a = triggerSwDownload(testFile(), target("a"), "a", () => undefined)
+		const b = triggerSwDownload(testFile(), target("b"), "b", () => undefined)
+
+		await expect(a).rejects.toThrow("no room")
+		await b
+
+		expect(location.href).toBe(`${SW_DOWNLOAD_PREFIX}b`)
+	})
+
+	it("moves on at the row's Cancel of the one before", async () => {
+		const { start, report, watched, cancelSwDownload, sw } = await harness()
+		const a = start("a")
+
+		void start("b")
+		await watched("a")
+		expect(cancelSwDownload("a")).toBe(true)
+		expect(sw.cancels).toEqual(["a"])
+		await watched("a", "b")
+		report("a", { type: "failed", error: plainErrorDTO("download cancelled", "Cancelled") })
+
+		await expect(a).resolves.toBe("Cancelled")
+	})
+
+	it("drops a waiting one at its row's Cancel, before anything is registered for it", async () => {
+		const { start, report, watched, settle, cancelSwDownload, sw } = await harness()
+
+		void start("a")
+
+		const b = start("b")
+
+		void start("c")
+		await watched("a")
+		expect(cancelSwDownload("b")).toBe(true)
+		await expect(b).resolves.toBe("Cancelled")
+		await settle()
+		expect(sw.watches).toEqual(["a"])
+
+		report("a", { type: "progress", bytes: 1, total: 1_024, saving: true })
+		await watched("a", "c")
+		expect(sw.calls.map(call => call.payload["id"])).not.toContain("b")
+	})
+
+	it("stops a waiting stream's producer at the row's Cancel, and drops one whose producer gave up", async () => {
+		const { start, report, watched, settle, cancelSwDownload, triggerSwStreamDownload, sw } = await harness()
+		const stream = (id: string, onCancel: () => void, signal?: AbortSignal) =>
+			triggerSwStreamDownload(target(id), id, new ReadableStream<Uint8Array>(), 1, onCancel, undefined, signal)
+
+		void start("a")
+		await watched("a")
+
+		const onCancel = vi.fn()
+		const cancelled = stream("b", onCancel)
+		const producer = new AbortController()
+		const onGivenUp = vi.fn()
+		const givenUp = stream("c", onGivenUp, producer.signal)
+
+		expect(cancelSwDownload("b")).toBe(true)
+		await expect(cancelled).rejects.toMatchObject({ dto: { kind: "Cancelled" } })
+		expect(onCancel).toHaveBeenCalledOnce()
+
+		producer.abort(new Error("gave up"))
+		await expect(givenUp).rejects.toThrow("gave up")
+		expect(onGivenUp).not.toHaveBeenCalled()
+
+		report("a", { type: "done" })
+		await settle()
+		expect(sw.watches).toEqual(["a"])
+	})
+
+	it("ends a waiting stream at once when the SDK call writing it fails, never navigating to it", async () => {
+		const { start, report, watched, settle, sw } = await harness()
+		const { streamProducerToSw } = await import("@/features/drive/lib/swStreamProducer")
+
+		void start("a")
+		await watched("a")
+
+		const failure = new Error("damaged")
+		const sdk = Promise.withResolvers<undefined>()
+		const waiting = streamProducerToSw(target("b"), "b", 8, async writable => {
+			await writable.getWriter().write(new Uint8Array([1]))
+
+			return sdk.promise
+		})
+
+		// Its first byte is written: it waits for its turn.
+		await settle()
+		sdk.reject(failure)
+		await expect(waiting).rejects.toBe(failure)
+
+		report("a", { type: "done" })
+		await settle()
+		expect(sw.calls.map(call => call.payload["id"])).not.toContain("b")
+		expect(sw.watches).toEqual(["a"])
+	})
+
+	it("never reads a producer that gave up after the navigation as a cancel", async () => {
+		vi.useFakeTimers()
+
+		try {
+			const { watched, triggerSwStreamDownload } = await harness()
+			const producer = new AbortController()
+			const running = triggerSwStreamDownload(
+				target("a"),
+				"a",
+				new ReadableStream<Uint8Array>(),
+				1,
+				vi.fn(),
+				undefined,
+				producer.signal
+			).catch((e: unknown) => asErrorDTO(e).kind)
+
+			await watched("a")
+			producer.abort(new Error("gave up"))
+			await vi.advanceTimersByTimeAsync(SW_DOWNLOAD_STALL_MS)
+			await expect(running).resolves.toBe(DOWNLOAD_STALLED)
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+
+	it("counts a waiting one as stalled only from its own navigation, and holds nothing up for ever", async () => {
+		vi.useFakeTimers()
+
+		try {
+			const { start, report, watched, location, SW_DOWNLOAD_TURN_MS } = await harness()
+			const a = start("a")
+			const b = start("b")
+
+			await watched("a")
+
+			// Alive but without a byte (a zip still being prepared): the next one goes once the bound passed.
+			const beats = Math.floor((SW_DOWNLOAD_TURN_MS - 1) / 5_000)
+
+			for (let beat = 0; beat < beats; beat++) {
+				await vi.advanceTimersByTimeAsync(5_000)
+				report("a", { type: "progress", bytes: 0, total: null })
+			}
+
+			expect(location.href).toBe(`${SW_DOWNLOAD_PREFIX}a`)
+			await vi.advanceTimersByTimeAsync(5_000)
+			await watched("a", "b")
+
+			// The navigation made the browser drop it: said as a failure, never as the user's own cancel.
+			report("a", { type: "failed", error: plainErrorDTO("download cancelled", "Cancelled") })
+			await expect(a).resolves.toBe(DOWNLOAD_STALLED)
+
+			report("b", { type: "progress", bytes: 1, total: 1_024, saving: true })
+			report("b", { type: "failed", error: plainErrorDTO("download cancelled", "Cancelled") })
+			await expect(b).resolves.toBe("Cancelled")
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+
+	it("still reads a cancel in the browser's own download UI as one when nothing navigated after it", async () => {
+		const { start, report, watched } = await harness()
+		const a = start("a")
+
+		await watched("a")
+		report("a", { type: "failed", error: plainErrorDTO("download cancelled", "Cancelled") })
+
+		await expect(a).resolves.toBe("Cancelled")
+	})
+
+	it("keeps the worker alive while a download waits, and stops after", async () => {
+		vi.useFakeTimers()
+
+		try {
+			const { start, report, watched, cancelSwDownload, sw } = await harness()
+			const keepAlives = () => sw.postMessage.mock.calls.filter(([msg]) => msg.type === SW_MSG_KEEPALIVE).length
+			const a = start("a")
+			const b = start("b")
+
+			await watched("a")
+			await vi.advanceTimersByTimeAsync(SW_KEEPALIVE_MS)
+			expect(keepAlives()).toBe(1)
+
+			cancelSwDownload("b")
+			report("a", { type: "done" })
+			await Promise.all([a, b])
+			await vi.advanceTimersByTimeAsync(SW_KEEPALIVE_MS * 2)
+			expect(keepAlives()).toBe(1)
+		} finally {
+			vi.useRealTimers()
+		}
 	})
 })
 

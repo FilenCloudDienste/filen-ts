@@ -19,10 +19,12 @@ export interface HeldBackBody {
 }
 
 // `onRead` runs at the browser's first read of the body: it is read only as the browser reads it (no high-water
-// mark), so the navigation has become the download by then.
-export function heldBackBody(source: ReadableStream<Uint8Array>, onRead?: () => void): HeldBackBody {
+// mark), so the browser has taken the response by then. `onBytes` runs once, as the first bytes are handed on with more
+// to come: before them a later navigation of the page still cancels the download.
+export function heldBackBody(source: ReadableStream<Uint8Array>, onRead?: () => void, onBytes?: () => void): HeldBackBody {
 	const reader = source.getReader()
 	let read = false
+	let handedOn = false
 	let held: Uint8Array | null = null
 	let control: ReadableStreamDefaultController<Uint8Array> | null = null
 	let settled = false
@@ -72,6 +74,11 @@ export function heldBackBody(source: ReadableStream<Uint8Array>, onRead?: () => 
 
 						if (out !== null) {
 							controller.enqueue(out)
+
+							if (!handedOn) {
+								handedOn = true
+								onBytes?.()
+							}
 
 							return
 						}

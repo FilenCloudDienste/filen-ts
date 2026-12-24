@@ -4,25 +4,28 @@ import type { CompressCounts, Dir, File, ItemCounts, UserInfo, UuidStr } from "@
 import type { CompressReportDTO, ExtractReportDTO } from "@/lib/sdk/jobErrors"
 import type { CompressJobEvent, CompressJobUpdate, ExtractJobEvent, ExtractJobUpdate } from "@/workers/sdk.worker"
 
-const { compressItems, extractArchive, extractArchiveEntries, releaseJob, cancelTransfer, resumeTransfer } = vi.hoisted(() => ({
-	compressItems: vi.fn<(id: string, params: unknown, password: string | undefined, onEvent: unknown) => Promise<CompressReportDTO>>(),
-	extractArchive: vi.fn<(id: string, params: unknown, password: string | undefined, onEvent: unknown) => Promise<ExtractReportDTO>>(),
-	extractArchiveEntries:
-		vi.fn<
-			(
-				id: string,
-				params: { entries: unknown },
-				password: string | undefined,
-				onEvent: (event: ExtractJobEvent) => void
-			) => Promise<ExtractReportDTO>
-		>(),
-	releaseJob: vi.fn<(id: string) => void>(),
-	cancelTransfer: vi.fn<(id: string) => void>(),
-	resumeTransfer: vi.fn<(id: string) => void>()
-}))
+const { compressItems, extractArchive, extractArchiveEntries, openTransferRun, releaseJob, cancelTransfer, resumeTransfer } = vi.hoisted(
+	() => ({
+		compressItems: vi.fn<(id: string, params: unknown, password: string | undefined, onEvent: unknown) => Promise<CompressReportDTO>>(),
+		extractArchive: vi.fn<(id: string, params: unknown, password: string | undefined, onEvent: unknown) => Promise<ExtractReportDTO>>(),
+		extractArchiveEntries:
+			vi.fn<
+				(
+					id: string,
+					params: { entries: unknown },
+					password: string | undefined,
+					onEvent: (event: ExtractJobEvent) => void
+				) => Promise<ExtractReportDTO>
+			>(),
+		openTransferRun: vi.fn<(id: string) => void>(),
+		releaseJob: vi.fn<(id: string) => void>(),
+		cancelTransfer: vi.fn<(id: string) => void>(),
+		resumeTransfer: vi.fn<(id: string) => void>()
+	})
+)
 
 vi.mock("@/lib/sdk/client", () => ({
-	sdkApi: { compressItems, extractArchive, extractArchiveEntries, releaseJob, cancelTransfer, resumeTransfer }
+	sdkApi: { compressItems, extractArchive, extractArchiveEntries, openTransferRun, releaseJob, cancelTransfer, resumeTransfer }
 }))
 
 vi.mock("@/queries/client", () => ({ queryClient: new QueryClient() }))
@@ -42,6 +45,7 @@ import {
 } from "@/features/drive/lib/archiveJobs"
 import { afterDriveJobSettled, liesWithin } from "@/features/drive/lib/driveJobs"
 import { forgetJobPassword, holdJobPassword, jobPassword } from "@/features/drive/lib/jobSecrets"
+import { requestJobCancel } from "@/features/transfers/lib/control"
 import { useTransfersStore } from "@/features/transfers/store/useTransfersStore"
 import { getJobOf, jobsAccess, useDriveJobsStore } from "@/features/transfers/store/useDriveJobsStore"
 import { queryClient } from "@/queries/client"
@@ -227,6 +231,7 @@ function makeDeps() {
 		compressItems: vi.fn<RunArchiveDeps["compressItems"]>(),
 		extractArchive: vi.fn<RunArchiveDeps["extractArchive"]>(),
 		extractArchiveEntries: vi.fn<RunArchiveDeps["extractArchiveEntries"]>(),
+		open: vi.fn<RunArchiveDeps["open"]>(),
 		release: vi.fn<RunArchiveDeps["release"]>(),
 		transfers: useTransfersStore.getState(),
 		compressJobs: jobsAccess("compress"),
@@ -287,7 +292,15 @@ beforeEach(() => {
 	discardListingPatches()
 	forgetJobPassword("job")
 
-	for (const mock of [compressItems, extractArchive, extractArchiveEntries, releaseJob, cancelTransfer, resumeTransfer]) {
+	for (const mock of [
+		compressItems,
+		extractArchive,
+		extractArchiveEntries,
+		openTransferRun,
+		releaseJob,
+		cancelTransfer,
+		resumeTransfer
+	]) {
 		mock.mockReset()
 	}
 })
@@ -418,6 +431,38 @@ describe("runCompressJob", () => {
 
 		expect(getJobOf("compress", "job")).toMatchObject({ lateArchive: true, archive: { data: { uuid: archive.uuid } } })
 		expect(deps.patchCreated).toHaveBeenCalledTimes(1)
+	})
+
+	it("never starts a compress stopped during the up-front read, so nothing is removed", async () => {
+		const deps = makeDeps()
+		const account = { ...deps.account, isCachedFresh: () => false }
+
+		deps.account.fetchFresh.mockImplementation(() => {
+			requestJobCancel("job", "keep")
+
+			return Promise.resolve({ maxStorage: 1_000n, storageUsed: 0n })
+		})
+		deps.compressItems.mockResolvedValue(compressReport())
+
+		const job = await runCompressJob({ ...deps, account }, compressRequest())
+
+		expect(deps.compressItems).not.toHaveBeenCalled()
+		expect(job?.outcome).toEqual({ status: "cancelled" })
+		expect(row()).toBeUndefined()
+		expect(deps.release).toHaveBeenCalledExactlyOnceWith("job")
+	})
+
+	it("opens the job's stop and pause in the worker before the up-front read", async () => {
+		const deps = makeDeps()
+		const account = { ...deps.account, isCachedFresh: () => false }
+
+		deps.account.fetchFresh.mockResolvedValue({ maxStorage: 1_000n, storageUsed: 0n })
+		deps.compressItems.mockResolvedValue(compressReport())
+
+		await runCompressJob({ ...deps, account }, compressRequest())
+
+		expect(deps.open).toHaveBeenCalledExactlyOnceWith("job")
+		expect(deps.open.mock.invocationCallOrder[0]).toBeLessThan(deps.account.fetchFresh.mock.invocationCallOrder[0] ?? 0)
 	})
 
 	describe("a bare tar refused up front for storage", () => {
@@ -661,6 +706,19 @@ describe("runExtractJob", () => {
 			{ jobs: 1, transfers: 0 },
 			{ jobs: 1, transfers: 2 }
 		])
+	})
+
+	it("opens the job's stop and pause in the worker before the up-front read", async () => {
+		const deps = makeDeps()
+		const account = { ...deps.account, isCachedFresh: () => false }
+
+		deps.account.fetchFresh.mockResolvedValue({ maxStorage: 1_000n, storageUsed: 0n })
+		deps.extractArchive.mockResolvedValue(extractReport())
+
+		await runExtractJob({ ...deps, account }, extractRequest())
+
+		expect(deps.open).toHaveBeenCalledExactlyOnceWith("job")
+		expect(deps.open.mock.invocationCallOrder[0]).toBeLessThan(deps.account.fetchFresh.mock.invocationCallOrder[0] ?? 0)
 	})
 
 	describe("a zip refused up front for storage", () => {
@@ -936,7 +994,7 @@ describe("afterDriveJobSettled", () => {
 		queryClient.setQueryData(driveListingQueryKey({ variant: "drive", uuid: null }), [narrowItem(mockDir("parent"))])
 
 		for (const uuid of [parent, child, written, unrelated, ROOT]) {
-			queryClient.setQueryData(directorySizeQueryKey(uuid), { size: 1n, files: 1n, dirs: 0n })
+			queryClient.setQueryData(directorySizeQueryKey(uuid), { size: 1n, files: 1n, dirs: 0n }, { updatedAt: 0 })
 		}
 
 		afterDriveJobSettled({
@@ -1006,6 +1064,8 @@ describe("entry points", () => {
 
 		expect(extractArchive.mock.calls[1]?.[0]).toBe(id)
 		expect(extractArchive.mock.calls[1]?.[2]).toBe("hunter2")
+		// The first run's end freed the worker's stop and pause for the id.
+		expect(openTransferRun.mock.calls).toEqual([[id], [id]])
 		expect(useTransfersStore.getState().transfers.filter(transfer => transfer.id === id)).toHaveLength(1)
 
 		const replacer = (_key: string, value: unknown) => (typeof value === "bigint" ? value.toString() : value)

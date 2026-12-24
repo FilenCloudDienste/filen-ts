@@ -21,7 +21,7 @@ const { listDirectory, copyItems, getUserInfo } = vi.hoisted(() => ({
 	getUserInfo: vi.fn<() => Promise<UserInfo>>()
 }))
 
-vi.mock("@/lib/sdk/client", () => ({ sdkApi: { listDirectory, copyItems, getUserInfo, releaseJob: vi.fn() } }))
+vi.mock("@/lib/sdk/client", () => ({ sdkApi: { listDirectory, copyItems, getUserInfo, openTransferRun: vi.fn(), releaseJob: vi.fn() } }))
 
 vi.mock("@/queries/client", async () => ({ queryClient: (await import("@/tests/testQueryClient")).createTestQueryClient() }))
 

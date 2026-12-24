@@ -164,8 +164,11 @@ export const SW_MSG_CANCEL_DOWNLOAD = "FILEN_SW_CANCEL_DOWNLOAD"
 // SDK walks its items). A cancel, from the page or the browser's own download UI, is a failure of kind
 // "Cancelled".
 // `retry`: where the SDK holds the download on the network; absent while it moves.
+// `saving`: the browser was handed the first bytes, so the navigation has become a download that a later one leaves
+// alone. Neither the byte count (the SDK counts what it still buffers) nor `reading` says so. An older worker leaves it
+// out, and the page then waits longer before its next download, so it needs no protocol bump.
 export type SwDownloadStatus =
-	| { type: "progress"; bytes: number; total: number | null; retry?: TransferRetryState }
+	| { type: "progress"; bytes: number; total: number | null; retry?: TransferRetryState; saving?: true }
 	| { type: "reading" }
 	| { type: "done" }
 	| { type: "failed"; error: ErrorDTO }

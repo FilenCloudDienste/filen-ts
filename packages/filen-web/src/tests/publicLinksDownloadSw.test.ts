@@ -105,7 +105,9 @@ describe("public link downloads through the service worker", () => {
 			expect.any(String),
 			expect.any(ReadableStream),
 			Number(size),
-			expect.any(Function)
+			expect.any(Function),
+			undefined,
+			expect.any(AbortSignal)
 		)
 		expect(await received[0]).toEqual([1, 2, 3])
 		expect(onProgress).toHaveBeenCalledWith(3, Number(size))
@@ -148,7 +150,9 @@ describe("public link downloads through the service worker", () => {
 			expect.any(String),
 			expect.any(ReadableStream),
 			null,
-			expect.any(Function)
+			expect.any(Function),
+			undefined,
+			expect.any(AbortSignal)
 		)
 	})
 })

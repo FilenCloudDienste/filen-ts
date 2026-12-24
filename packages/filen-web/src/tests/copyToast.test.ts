@@ -8,7 +8,7 @@ const { toastCustom, copyItems } = vi.hoisted(() => ({
 }))
 
 vi.mock("sonner", () => ({ toast: { custom: toastCustom, dismiss: vi.fn(), success: vi.fn(), error: vi.fn() } }))
-vi.mock("@/lib/sdk/client", () => ({ sdkApi: { copyItems } }))
+vi.mock("@/lib/sdk/client", () => ({ sdkApi: { copyItems, openTransferRun: vi.fn(), releaseJob: vi.fn() } }))
 vi.mock("@/queries/client", () => ({ queryClient: new QueryClient() }))
 
 import { startCopyWithCard } from "@/features/transfers/lib/copyToast"

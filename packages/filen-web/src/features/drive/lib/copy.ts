@@ -76,7 +76,9 @@ export interface RunCopyDeps {
 		onEvent: OnCopyEvent
 	) => Promise<CopyReportDTO>
 	copyItemsTo: (id: string, entries: CopyEntry[], maxBytes: number | undefined, onEvent: OnCopyEvent) => Promise<CopyReportDTO>
-	// Frees the worker's stop and pause for the job, which span its calls.
+	// Opens the worker's stop and pause for the job, so one made before its first call holds.
+	open: (id: string) => void
+	// Frees them once the job ended; they span its calls.
 	release: (id: string) => void
 	transfers: Pick<TransfersStore, "add" | "setProgress" | "setSize" | "setPaused" | "settle" | "remove">
 	jobs: JobsAccess<CopyJob>
@@ -210,6 +212,7 @@ export async function runCopyJob(deps: RunCopyDeps, request: CopyJobRequest): Pr
 	}
 
 	deps.jobs.put(createCopyJob(id, destination, itemCount, glyph, carried))
+	deps.open(id)
 	deps.transfers.add(row)
 
 	let rowSize = 0
@@ -388,6 +391,9 @@ export const defaultCopyDeps: RunCopyDeps = {
 	copyItems: (id, items, destinationUuid, maxBytes, onEvent) =>
 		sdkApi.copyItems(id, items, destinationUuid, maxBytes, Comlink.proxy(onEvent)),
 	copyItemsTo: (id, entries, maxBytes, onEvent) => sdkApi.copyItemsTo(id, entries, maxBytes, Comlink.proxy(onEvent)),
+	open: id => {
+		void sdkApi.openTransferRun(id)
+	},
 	release: id => {
 		void sdkApi.releaseJob(id)
 	},

@@ -110,7 +110,9 @@ export interface RunArchiveDeps {
 		password: string | undefined,
 		onEvent: OnExtractEvent
 	) => Promise<ExtractReportDTO>
-	// Frees the worker's stop and pause for the job, which span its calls.
+	// Opens the worker's stop and pause for the job, so one made before its first call holds.
+	open: (id: string) => void
+	// Frees them once the job ended; they span its calls.
 	release: (id: string) => void
 	transfers: Pick<TransfersStore, "add" | "setProgress" | "setSize" | "setPaused" | "settle" | "remove" | "setItem">
 	compressJobs: JobsAccess<CompressJob>
@@ -367,6 +369,7 @@ export async function runCompressJob(deps: RunArchiveDeps, request: CompressJobR
 	const { id } = request
 
 	deps.compressJobs.put(createWebCompressJob(request))
+	deps.open(id)
 	deps.transfers.add(jobRow(id, "compress", request.name, request.destination.uuid))
 
 	const writeRowFigures = rowFiguresWriter(deps.transfers, id)
@@ -638,6 +641,7 @@ export async function runExtractJob(deps: RunArchiveDeps, request: ExtractRunReq
 
 	// A rerun under the same id keeps the card where it is.
 	deps.extractJobs.put({ ...createWebExtractJob(request), cardVisible: deps.extractJobs.get(id)?.cardVisible ?? false })
+	deps.open(id)
 	deps.transfers.add(row)
 
 	const writeRowFigures = rowFiguresWriter(deps.transfers, id)
@@ -922,6 +926,9 @@ export const defaultArchiveDeps: RunArchiveDeps = {
 	compressItems: (id, params, password, onEvent) => sdkApi.compressItems(id, params, password, Comlink.proxy(onEvent)),
 	extractArchive: (id, params, password, onEvent) => sdkApi.extractArchive(id, params, password, Comlink.proxy(onEvent)),
 	extractArchiveEntries: (id, params, password, onEvent) => sdkApi.extractArchiveEntries(id, params, password, Comlink.proxy(onEvent)),
+	open: id => {
+		void sdkApi.openTransferRun(id)
+	},
 	release: id => {
 		void sdkApi.releaseJob(id)
 	},

@@ -383,14 +383,19 @@ async function adoptSwClient(blob: SwStringifiedClient, config: SwClientConfig |
 
 // A watched download's Response body: the TransformStream's readable, passed through so the worker sees
 // the browser cancel it (the user aborting in the browser's download UI), and can fail it at once when
-// the page cancels instead of waiting for the SDK's next write to notice.
-function watchedBody(readable: ReadableStream<Uint8Array>): {
+// the page cancels instead of waiting for the SDK's next write to notice. `onBytes` runs once, as the
+// browser is handed the first bytes.
+function watchedBody(
+	readable: ReadableStream<Uint8Array>,
+	onBytes?: () => void
+): {
 	body: ReadableStream<Uint8Array>
 	cancelledByBrowser: () => boolean
 	fail: (reason: unknown) => void
 } {
 	const reader = readable.getReader()
 	let cancelled = false
+	let handedOn = false
 	let control: ReadableStreamDefaultController<Uint8Array> | null = null
 
 	const body = new ReadableStream<Uint8Array>(
@@ -405,6 +410,11 @@ function watchedBody(readable: ReadableStream<Uint8Array>): {
 					controller.close()
 				} else {
 					controller.enqueue(value)
+
+					if (!handedOn) {
+						handedOn = true
+						onBytes?.()
+					}
 				}
 			},
 			cancel(reason) {
@@ -481,7 +491,10 @@ function pumpToResponse(
 // either). Otherwise mirrors the file branch's streaming/failure contract exactly.
 function handleZipDownload(event: FetchEvent, id: string, pending: PendingZipDownload, client: SwClient): Response {
 	const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>()
-	const watched = watchedBody(readable)
+	// Nothing reads the body before the response below is handed to the browser, which `stream` precedes.
+	const watched = watchedBody(readable, () => {
+		stream.saving()
+	})
 
 	// Built BEFORE pumpToResponse counts the stream (see there).
 	const response = new Response(watched.body, {
@@ -557,7 +570,12 @@ function streamFileRange(
 
 	const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>()
 	// Only the whole file is the download; a ranged request is a probe or a seek.
-	const watched = reported && start === 0 && end === total - 1 ? watchedBody(readable) : null
+	const watched =
+		reported && start === 0 && end === total - 1
+			? watchedBody(readable, () => {
+					stream?.saving()
+				})
+			: null
 	// Any other body is passed through too, so a failure log can tell the browser's cancel (a seek) from a failure.
 	const passed = watched ?? watchedBody(readable)
 	const body = headers.disposition === null ? withHead(event, id, passed.body, served, total, headers.contentType) : passed.body
@@ -1058,12 +1076,18 @@ function handleStreamDownload(event: FetchEvent, id: string, pending: PendingStr
 
 	pending.taken = true
 
-	// No progress of its own: the page counts what its SDK writes, and the reporter's heartbeat tells it
-	// the worker still streams. The browser's first read is reported (`reading`).
+	// No running progress: the page counts what its SDK writes, and the reporter's heartbeat tells it the worker
+	// still streams. The browser's first read is reported (`reading`), and its first bytes (`saving`).
 	const stream = reporter.begin(id)
-	const held = heldBackBody(pending.stream, () => {
-		stream.reading()
-	})
+	const held = heldBackBody(
+		pending.stream,
+		() => {
+			stream.reading()
+		},
+		() => {
+			stream.saving()
+		}
+	)
 
 	// Built BEFORE the stream is counted (see pumpToResponse).
 	const response = new Response(held.body, {

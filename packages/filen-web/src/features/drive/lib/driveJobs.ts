@@ -53,6 +53,12 @@ export async function attemptWithQuotaRetry<R extends { error?: ErrorDTO | undef
 ): Promise<QuotaSettlement<R>> {
 	const cachedFresh = run.account.isCachedFresh?.() ?? true
 	let maxBytes = copyMaxBytes(cachedFresh ? run.account.cached() : await readStartingAccount(run.account))
+
+	// Stopped during that read: nothing was started.
+	if (run.cancelRequested()) {
+		return { error: STOPPED }
+	}
+
 	let settlement = await run.attempt(maxBytes)
 
 	if (

@@ -106,7 +106,8 @@ function fsaDelivery(save: FsaSaveTarget): ZipDelivery {
 // The service worker pipes the stream into the browser's download (no length: the archive is made as it streams).
 // The download starts with the archive's first bytes, or once ready() asks. A write waits for the browser to read; the run's Cancel
 // (`signal`) or the download ending first (`onEnded`: failed, stalled, or the browser's own Cancel) stops the pipe,
-// and every write waiting then rejects, so the run always ends.
+// and every write waiting then rejects, so the run always ends. Whatever stops the pipe also drops a download still
+// waiting to navigate.
 function swDelivery(save: SwSaveTarget, signal: AbortSignal, onEnded: (error: unknown) => void): ZipDelivery {
 	// Room for one chunk.
 	const pipe = new TransformStream<Uint8Array, Uint8Array>(undefined, undefined, { highWaterMark: 1 })
@@ -119,8 +120,10 @@ function swDelivery(save: SwSaveTarget, signal: AbortSignal, onEnded: (error: un
 
 	stopped.catch(() => undefined)
 
+	const halted = new AbortController()
 	const halt = (reason: unknown): void => {
 		stop(reason)
+		halted.abort(reason)
 		void writer.abort(reason).catch(() => undefined)
 	}
 	const onAbort = (): void => {
@@ -146,7 +149,8 @@ function swDelivery(save: SwSaveTarget, signal: AbortSignal, onEnded: (error: un
 			() => {
 				onEnded(new DOMException("Cancelled", "AbortError"))
 			},
-			markStarted
+			markStarted,
+			halted.signal
 		)
 		delivered.then(
 			() => {
@@ -154,8 +158,12 @@ function swDelivery(save: SwSaveTarget, signal: AbortSignal, onEnded: (error: un
 			},
 			(error: unknown) => {
 				signal.removeEventListener("abort", onAbort)
-				onEnded(error)
-				halt(error)
+
+				// Else the run ended it, and knows why.
+				if (!halted.signal.aborted) {
+					onEnded(error)
+					halt(error)
+				}
 			}
 		)
 	}

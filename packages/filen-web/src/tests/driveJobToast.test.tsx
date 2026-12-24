@@ -13,7 +13,9 @@ const { pauseTransfer, resumeTransfer, copyItemsTo, rerunCompress, retryFailedEx
 	retryFailedExtract: vi.fn<(jobId: string) => string | null>()
 }))
 
-vi.mock("@/lib/sdk/client", () => ({ sdkApi: { pauseTransfer, resumeTransfer, copyItemsTo } }))
+vi.mock("@/lib/sdk/client", () => ({
+	sdkApi: { pauseTransfer, resumeTransfer, copyItemsTo, openTransferRun: vi.fn(), releaseJob: vi.fn() }
+}))
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn(), custom: vi.fn(), dismiss: vi.fn() } }))
 vi.mock("@/features/drive/lib/archiveJobs", () => ({ rerunCompress, retryFailedExtract }))
 

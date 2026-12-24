@@ -25,6 +25,8 @@ interface Entry {
 	reading: boolean
 	// Where the SDK holds the download on the network, carried by its progress statuses; the SDK's resume clears it.
 	retry: TransferRetryState | null
+	// The browser was handed the first bytes, carried by every progress status from then on.
+	saving: boolean
 }
 
 export interface ReportedStream {
@@ -33,6 +35,8 @@ export interface ReportedStream {
 	network(retry: TransferRetryState | null): void
 	// The browser reads the body.
 	reading(): void
+	// The browser was handed the body's first bytes.
+	saving(): void
 	// `abort` cuts this stream off; called when the page cancels the download.
 	onCancelRequest(abort: () => void): void
 	// Whether the page asked for the cancel, so a failure that follows reports as a cancel.
@@ -40,8 +44,14 @@ export interface ReportedStream {
 	end(outcome: { type: "done" } | { type: "failed"; error: ErrorDTO }): void
 }
 
-function progressStatus(bytes: number, total: number | null, retry: TransferRetryState | null): SwDownloadStatus {
-	return retry === null ? { type: "progress", bytes, total } : { type: "progress", bytes, total, retry }
+function progressStatus(entry: Entry, bytes: number, total: number | null, retry: TransferRetryState | null): SwDownloadStatus {
+	return {
+		type: "progress",
+		bytes,
+		total,
+		...(retry === null ? {} : { retry }),
+		...(entry.saving ? { saving: true } : {})
+	}
 }
 
 export class DownloadReporter {
@@ -65,7 +75,8 @@ export class DownloadReporter {
 				aborts: new Set(),
 				heartbeat: null,
 				reading: false,
-				retry: null
+				retry: null,
+				saving: false
 			}
 			this.entries.set(id, entry)
 			this.evict()
@@ -168,12 +179,12 @@ export class DownloadReporter {
 				entry.port?.postMessage(entry.last)
 			}
 		}, SW_DOWNLOAD_HEARTBEAT_MS)
-		this.post(id, entry, { type: "progress", bytes: 0, total: null })
+		this.post(id, entry, progressStatus(entry, 0, null, null))
 
 		// The SDK reports every 64 KiB written; each report is a message the page handles on its main thread.
 		const progress = throttle((bytes: number, total: number | null) => {
 			if (!ended) {
-				this.post(id, entry, progressStatus(bytes, total, retry))
+				this.post(id, entry, progressStatus(entry, bytes, total, retry))
 			}
 		}, PROGRESS_THROTTLE_MS)
 
@@ -190,13 +201,25 @@ export class DownloadReporter {
 				// Said at once, with the figures last posted (none yet: nothing moved).
 				const last = entry.last?.type === "progress" ? entry.last : null
 
-				this.post(id, entry, progressStatus(last?.bytes ?? 0, last?.total ?? null, next))
+				this.post(id, entry, progressStatus(entry, last?.bytes ?? 0, last?.total ?? null, next))
 			},
 			reading: () => {
 				if (!entry.reading) {
 					entry.reading = true
 					entry.port?.postMessage({ type: "reading" } satisfies SwDownloadStatus)
 				}
+			},
+			saving: () => {
+				if (ended || entry.saving) {
+					return
+				}
+
+				entry.saving = true
+
+				// Said at once, with the figures last posted.
+				const last = entry.last?.type === "progress" ? entry.last : null
+
+				this.post(id, entry, progressStatus(entry, last?.bytes ?? 0, last?.total ?? null, last?.retry ?? null))
 			},
 			onCancelRequest: fn => {
 				abort = fn
@@ -237,7 +260,7 @@ export class DownloadReporter {
 
 				if (entry.streams > 0) {
 					if (held && entry.last?.type === "progress") {
-						this.post(id, entry, progressStatus(entry.last.bytes, entry.last.total, null))
+						this.post(id, entry, progressStatus(entry, entry.last.bytes, entry.last.total, null))
 					}
 
 					return

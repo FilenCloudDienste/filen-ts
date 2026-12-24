@@ -56,6 +56,28 @@ async function readAll(body: ReadableStream<Uint8Array>): Promise<{ chunks: numb
 }
 
 describe("heldBackBody", () => {
+	it("says once that the browser was handed bytes, not at its first read", async () => {
+		const { source, control } = controlled()
+		const onRead = vi.fn()
+		const onBytes = vi.fn()
+		const { body } = heldBackBody(source, onRead, onBytes)
+		const reading = readAll(body)
+
+		control.enqueue(bytes(1, 2, 3))
+		await tick()
+		expect(onRead).toHaveBeenCalledOnce()
+		expect(onBytes).not.toHaveBeenCalled()
+
+		control.enqueue(bytes(4))
+		await tick()
+		expect(onBytes).toHaveBeenCalledOnce()
+
+		control.enqueue(bytes(5))
+		control.close()
+		await reading
+		expect(onBytes).toHaveBeenCalledOnce()
+	})
+
 	it("passes every chunk through once the source closes", async () => {
 		const { source, control } = controlled()
 		const held = heldBackBody(source)

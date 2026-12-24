@@ -108,6 +108,28 @@ describe("DownloadReporter", () => {
 		expect(late.received).toEqual([{ type: "reading" }, { type: "progress", bytes: 0, total: null }])
 	})
 
+	it("says at once that the browser holds the first bytes, and on every progress after", () => {
+		const reporter = new DownloadReporter(8)
+		const watcher = fakePort()
+
+		reporter.attach("a", watcher.port, true)
+
+		const stream = reporter.begin("a")
+
+		stream.network("retrying")
+		stream.saving()
+		stream.saving()
+		expect(watcher.received.slice(2)).toEqual([{ type: "progress", bytes: 0, total: null, retry: "retrying", saving: true }])
+
+		stream.network(null)
+		expect(watcher.received.at(-1)).toEqual({ type: "progress", bytes: 0, total: null, saving: true })
+
+		const late = fakePort()
+
+		reporter.attach("a", late.port, true)
+		expect(late.received).toEqual([{ type: "progress", bytes: 0, total: null, saving: true }])
+	})
+
 	it("fails a watch for a download the restarted worker no longer knows", () => {
 		const reporter = new DownloadReporter(8)
 		const watcher = fakePort()

@@ -2,6 +2,25 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import { streamsSafely, zipDelivery } from "@/features/drive/lib/downloadAsZip"
 import { asErrorDTO } from "@/lib/sdk/errors"
 
+const { triggerSwStreamDownload } = vi.hoisted(() => ({
+	triggerSwStreamDownload: vi.fn<typeof import("@/features/drive/lib/saveDownload").triggerSwStreamDownload>()
+}))
+
+// A page without a save picker streams through the service worker; the one of the picked file is real.
+vi.mock("@/features/drive/lib/saveDownload", async importOriginal => {
+	const actual = await importOriginal<typeof import("@/features/drive/lib/saveDownload")>()
+
+	return {
+		...actual,
+		canTransferStreams: () => true,
+		assertSwControlled: vi.fn(),
+		activeServiceWorker: () => Promise.resolve({}),
+		saveStreamDownload: (name: string) =>
+			actual.isFsaAvailable() ? actual.saveStreamDownload(name) : Promise.resolve(actual.swTarget(name)),
+		triggerSwStreamDownload
+	}
+})
+
 // A bulk Download as streams its archive through the service worker everywhere but Linux WebKit, which stops the
 // page's requests while the download starts at a point the page cannot wait for.
 describe("streamsSafely", () => {
@@ -69,5 +88,55 @@ describe("the picked file of a bulk Download as", () => {
 		const { delivery } = await pickedDelivery({}, () => Promise.reject(abort))
 
 		await expect(delivery.sink.write(new Uint8Array([1]))).rejects.toBe(abort)
+	})
+})
+
+// Through the service worker the archive may wait for its turn behind another download.
+describe("the streamed download of a bulk Download as", () => {
+	afterEach(() => {
+		vi.unstubAllGlobals()
+	})
+
+	async function waitingDelivery(signal: AbortSignal) {
+		vi.stubGlobal("window", {})
+		vi.stubGlobal("navigator", { userAgent: "Firefox/150.0" })
+		// Waits until it is dropped, as one still behind another download does.
+		triggerSwStreamDownload.mockImplementation(
+			(_save, _id, _readable, _size, _onCancel, _onStarted, dropped) =>
+				new Promise((_resolve, reject) => {
+					dropped?.addEventListener("abort", () => {
+						reject(dropped.reason as Error)
+					})
+				})
+		)
+
+		const onEnded = vi.fn()
+		const delivery = await zipDelivery("a.zip", signal, onEnded, vi.fn())
+
+		await delivery.sink.write(new Uint8Array([1]))
+
+		return { delivery, onEnded, dropped: triggerSwStreamDownload.mock.lastCall?.[6] }
+	}
+
+	it("is dropped when the archive cannot be finished, without ending the run a second time", async () => {
+		const failure = new Error("no more pages")
+		const { delivery, onEnded, dropped } = await waitingDelivery(new AbortController().signal)
+
+		expect(dropped?.aborted).toBe(false)
+		await delivery.fail(failure)
+		await expect(delivery.saved()).rejects.toBe(failure)
+		await new Promise(resolve => setTimeout(resolve, 0))
+
+		expect(dropped?.reason).toBe(failure)
+		expect(onEnded).not.toHaveBeenCalled()
+	})
+
+	it("is dropped at the run's Cancel", async () => {
+		const run = new AbortController()
+		const { dropped } = await waitingDelivery(run.signal)
+
+		run.abort()
+
+		expect(dropped?.aborted).toBe(true)
 	})
 })

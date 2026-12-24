@@ -1,6 +1,7 @@
 // A counter of the SDK worker's session changes, for whatever holds a copy of the session elsewhere (the thumbnail
-// SDK, lib/sdk/thumbnailSdk.ts): a copy taken at one epoch is stale at any other. Kept free of imports, like
-// sessionHealth.ts: lib/sdk/client.ts wraps every call with it.
+// SDK, lib/sdk/thumbnailSdk.ts, and the service worker's client, features/drive/lib/saveDownload.ts): a copy taken at
+// one epoch is stale at any other. Kept free of imports, like sessionHealth.ts: lib/sdk/client.ts wraps every call
+// with it.
 
 // The SDK worker calls that replace, re-key or drop its client.
 const SESSION_CALLS: ReadonlySet<string> = new Set(["login", "completePasswordReset", "injectClient", "changePassword", "logout"])
