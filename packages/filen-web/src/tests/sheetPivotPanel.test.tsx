@@ -3,21 +3,22 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { cleanup, render, screen } from "@testing-library/react"
 import "@/lib/i18n"
-import { PivotPanel } from "@/features/spreadsheet/pivot/pivotPanel"
+import { PivotPanel, type PivotPanelState } from "@/features/spreadsheet/pivot/pivotPanel"
 import { preview } from "@/locales/en/preview"
 
 // The PivotTable Fields pane takes focus only when it was opened on purpose: arriving in a table with the active
-// cell leaves the keyboard in the grid.
+// cell leaves the keyboard in the grid. The report layout shows by its name.
 
 afterEach(() => {
 	cleanup()
 })
 
-function pane(focus: boolean, onFocused: () => void) {
+function pane(focus: boolean, onFocused: () => void, state: PivotPanelState = { status: "loading" }) {
 	return (
 		<PivotPanel
-			state={{ status: "loading" }}
+			state={state}
 			canEdit
+			sourceChanging={false}
 			onLayout={() => undefined}
 			onSource={() => undefined}
 			onRefresh={() => undefined}
@@ -46,5 +47,28 @@ describe("pivot field list pane focus", () => {
 		expect(document.activeElement).toBe(screen.getByRole("heading", { name: preview.previewSheetPivotPanel }))
 		expect(onFocused).toHaveBeenCalledTimes(1)
 		grid.remove()
+	})
+})
+
+describe("pivot report layout", () => {
+	it.each([
+		[true, preview.previewSheetPivotLayoutCompact],
+		[false, preview.previewSheetPivotLayoutTabular]
+	])("shows the chosen form's name (compact: %s)", (compact, name) => {
+		render(
+			pane(false, () => undefined, {
+				status: "ready",
+				info: {
+					name: "PivotTable1",
+					source: "Data!$A$1:$B$3",
+					fields: [],
+					layout: { rows: [], cols: [], filters: [], values: [], hidden: [], compact },
+					rewriteRefusal: null,
+					refreshRefusal: null
+				}
+			})
+		)
+
+		expect(screen.getByRole("combobox", { name: preview.previewSheetPivotLayout }).textContent).toContain(name)
 	})
 })

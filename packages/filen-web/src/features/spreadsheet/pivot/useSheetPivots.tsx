@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useId, useState, type ReactNode } from "react"
+import { useEffect, useEffectEvent, useId, useRef, useState, type ReactNode } from "react"
 import { useTranslation } from "react-i18next"
 import { referenceText, type SheetPivotLayout, type SheetRange } from "@filen/office/core/sheet"
 import type { SheetGridState } from "@filen/office/react/sheet"
@@ -10,7 +10,15 @@ import { Label } from "@/components/ui/label"
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
 import type { SheetBodyExtension } from "@/features/spreadsheet/components/sheetExtension"
 import type { SheetHandle } from "@/features/spreadsheet/hooks/useSheetSession"
-import { parseRange, pivotAt } from "@/features/spreadsheet/pivot/pivot.logic"
+import {
+	parseRange,
+	pivotAt,
+	sendEdit,
+	settleEdit,
+	undoneEdits,
+	unreadEdits,
+	type PivotEdits
+} from "@/features/spreadsheet/pivot/pivot.logic"
 import { PivotPanel, type PivotPanelState } from "@/features/spreadsheet/pivot/pivotPanel"
 import { registerPivotInsert } from "@/features/spreadsheet/pivot/pivotRequests"
 
@@ -63,7 +71,11 @@ export function useSheetPivots({ grid, handle, canEdit, text }: SheetPivotsOptio
 	const here = pivotAt(pivots, active.row, active.col)
 	// The table whose pane the user closed (by part), until it is asked for again.
 	const [closed, setClosed] = useState<string | null>(null)
-	const [read, setRead] = useState<{ readonly part: string; readonly state: PivotPanelState } | null>(null)
+	// The table last read, and the session's version it was read at.
+	const [read, setRead] = useState<{ readonly part: string; readonly version: number; readonly state: PivotPanelState } | null>(null)
+	// The edits sent and not read back yet: the ref for the next edit to build on, the state for the pane.
+	const edits = useRef<PivotEdits | null>(null)
+	const [sentEdits, setSentEdits] = useState<PivotEdits | null>(null)
 	const [dialog, setDialog] = useState<DialogState | null>(null)
 	const [invalid, setInvalid] = useState(false)
 	// The pane to focus once shown: the one of `part` (Show Field List), or the next one other than `part` (a new table).
@@ -76,8 +88,20 @@ export function useSheetPivots({ grid, handle, canEdit, text }: SheetPivotsOptio
 		focusRequest !== null &&
 		(focusRequest.same ? shown.part === focusRequest.part : shown.part !== focusRequest.part)
 	const part = shown?.part ?? null
-	// What the pane shows: the table it last read, while that is the one shown.
-	const panelState: PivotPanelState = (read?.part === part ? read.state : undefined) ?? { status: "loading" }
+	const readVersion = read?.part === part ? read.version : -1
+	const unread = unreadEdits(sentEdits, part, readVersion)
+	const readState: PivotPanelState = (read?.part === part ? read.state : undefined) ?? { status: "loading" }
+	// What the pane shows: the table it last read, while that is the one shown, laid out as last asked for.
+	const panelState: PivotPanelState =
+		readState.status === "ready" && unread !== null
+			? {
+					status: "ready",
+					info: {
+						...readState.info,
+						layout: { ...unread.layout, compact: unread.layout.compact ?? readState.info.layout.compact }
+					}
+				}
+			: readState
 	const sheetName = (id: number): string => grid.sheets.find(entry => entry.id === id)?.name ?? ""
 
 	// The pane reads the table again after every change the session reports (an edit here, undo, data).
@@ -88,10 +112,10 @@ export function useSheetPivots({ grid, handle, canEdit, text }: SheetPivotsOptio
 
 		session.query("pivot.get", { sheet, part }).then(
 			info => {
-				if (!cancelled) setRead({ part, state: info === null ? { status: "gone" } : { status: "ready", info } })
+				if (!cancelled) setRead({ part, version, state: info === null ? { status: "gone" } : { status: "ready", info } })
 			},
 			() => {
-				if (!cancelled) setRead({ part, state: { status: "gone" } })
+				if (!cancelled) setRead({ part, version, state: { status: "gone" } })
 			}
 		)
 
@@ -99,6 +123,26 @@ export function useSheetPivots({ grid, handle, canEdit, text }: SheetPivotsOptio
 			cancelled = true
 		}
 	}, [session, sheet, part, version])
+
+	const changeEdits = (next: PivotEdits | null): void => {
+		if (next === edits.current) return
+
+		edits.current = next
+		setSentEdits(next)
+	}
+
+	// A step to redo appears with an undo, and an edit that goes through leaves none.
+	const onModel = useEffectEvent(() => {
+		if (edits.current !== null && model.getSnapshot().state.canRedo) changeEdits(undoneEdits(edits.current))
+	})
+
+	useEffect(
+		() =>
+			model.subscribe(() => {
+				onModel()
+			}),
+		[model]
+	)
 
 	const openDialog = async (): Promise<void> => {
 		const { sheet: current, selection } = model.getSnapshot()
@@ -165,20 +209,37 @@ export function useSheetPivots({ grid, handle, canEdit, text }: SheetPivotsOptio
 		else setFocusRequest(null)
 	}
 
-	const update = (change: { readonly layout?: SheetPivotLayout; readonly source?: string } | null): void => {
-		if (part === null || panelState.status !== "ready") return
+	const refresh = (): void => {
+		if (part === null || readState.status !== "ready") return
 
 		void model.intent()
+		void model.command({ type: "pivot.refresh", sheet, part })
+	}
 
-		if (change === null) void model.command({ type: "pivot.refresh", sheet, part })
-		else
-			void model.command({
-				type: "pivot.update",
-				sheet,
-				part,
-				layout: change.layout ?? panelState.info.layout,
-				...(change.source !== undefined && { source: change.source })
-			})
+	// One edit of the table's layout, on top of those before it, or its source changed.
+	const update = (edit: (layout: SheetPivotLayout) => SheetPivotLayout, source?: string): void => {
+		if (part === null || readState.status !== "ready") return
+
+		const before = unreadEdits(edits.current, part, readVersion)
+
+		// The new source's fields are not known yet.
+		if (before?.source === true) return
+
+		const layout = edit(before?.layout ?? readState.info.layout)
+		const sent = sendEdit(before, part, layout, source !== undefined)
+
+		changeEdits(sent)
+		void model.intent()
+		void model.command({ type: "pivot.update", sheet, part, layout, ...(source !== undefined && { source }) }).then(
+			result => {
+				changeEdits(settleEdit(edits.current, sent, result.ok ? result.change.state.version : null))
+			},
+			(error: unknown) => {
+				changeEdits(settleEdit(edits.current, sent, null))
+
+				throw error
+			}
+		)
 	}
 
 	const dialogs = (
@@ -304,15 +365,14 @@ export function useSheetPivots({ grid, handle, canEdit, text }: SheetPivotsOptio
 					key={shown.part}
 					state={panelState}
 					canEdit={canEdit}
-					onLayout={layout => {
-						update({ layout })
+					sourceChanging={unread?.source === true}
+					onLayout={edit => {
+						update(edit)
 					}}
 					onSource={source => {
-						update({ source })
+						update(layout => layout, source)
 					}}
-					onRefresh={() => {
-						update(null)
-					}}
+					onRefresh={refresh}
 					onClose={() => {
 						setClosed(shown.part)
 					}}

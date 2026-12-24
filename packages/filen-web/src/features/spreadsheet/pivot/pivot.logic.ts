@@ -70,8 +70,15 @@ export function removeField(layout: SheetPivotLayout, field: number): SheetPivot
 }
 
 // An entry of an area (by its place) moved to another area, at its end. A field moves out of the axis area it was
-// in (a field is in one of them at most); one moved into Values is summed, as Excel adds it.
-export function moveEntry(layout: SheetPivotLayout, from: PivotAreaName, index: number, to: PivotAreaName): SheetPivotLayout {
+// in (a field is in one of them at most); one moved into Values is summed when numeric and counted otherwise, as Excel
+// adds it. `fields`: the source's fields, by their index.
+export function moveEntry(
+	layout: SheetPivotLayout,
+	from: PivotAreaName,
+	index: number,
+	to: PivotAreaName,
+	fields: readonly { readonly numeric: boolean }[]
+): SheetPivotLayout {
 	const field = from === "values" ? layout.values[index]?.field : layout[from][index]
 
 	if (field === undefined || from === to) return layout
@@ -81,7 +88,11 @@ export function moveEntry(layout: SheetPivotLayout, from: PivotAreaName, index: 
 	if (to === "values") {
 		next = from === "values" ? next : withoutField(next, field)
 
-		return { ...next, values: [...next.values, { field, fn: "sum" }], hidden: next.hidden.filter(entry => entry.field !== field) }
+		return {
+			...next,
+			values: [...next.values, { field, fn: fields[field]?.numeric === true ? "sum" : "count" }],
+			hidden: next.hidden.filter(entry => entry.field !== field)
+		}
 	}
 
 	next = withoutField(next, field)
@@ -135,6 +146,53 @@ export function setHidden(layout: SheetPivotLayout, field: number, keys: Readonl
 	const rest = layout.hidden.filter(entry => entry.field !== field)
 
 	return { ...layout, hidden: keys.size === 0 ? rest : [...rest, { field, keys: [...keys] }] }
+}
+
+// Layout edits of the table `part` sent and not read back yet.
+export interface PivotEdits {
+	readonly part: string
+	// The last layout sent: what the next edit builds on, and what the pane shows.
+	readonly layout: SheetPivotLayout
+	// It came with another source: its fields are the old source's by their index, so nothing may build on it.
+	readonly source: boolean
+	// Commands not answered yet.
+	readonly inFlight: number
+	// The last layout the session took, and the version it then had.
+	readonly landed: { readonly layout: SheetPivotLayout; readonly version: number } | null
+}
+
+// An edit sent on top of `before`, the table's edits not read back yet.
+export function sendEdit(before: PivotEdits | null, part: string, layout: SheetPivotLayout, source: boolean): PivotEdits {
+	return { part, layout, source, inFlight: (before?.inFlight ?? 0) + 1, landed: before?.landed ?? null }
+}
+
+// An edit answered: `version` the session's after it, null when it was refused or failed. Once the last one is
+// answered, what the session took last stands until the table is read again.
+export function settleEdit(edits: PivotEdits | null, sent: PivotEdits, version: number | null): PivotEdits | null {
+	if (edits?.part !== sent.part) return edits
+
+	const landed = version === null ? edits.landed : { layout: sent.layout, version }
+	const inFlight = edits.inFlight - 1
+
+	if (inFlight > 0) return { ...edits, inFlight, landed }
+
+	return landed === null
+		? null
+		: { part: edits.part, layout: landed.layout, source: version !== null && sent.source, inFlight: 0, landed }
+}
+
+// An undo went through: what the session took before it stands no longer, what is still on its way does.
+export function undoneEdits(edits: PivotEdits | null): PivotEdits | null {
+	if (!edits?.landed) return edits
+
+	return edits.inFlight === 0 ? null : { ...edits, landed: null }
+}
+
+// The edits of `part` that a read of it at `version` does not hold yet, null when it holds them all.
+export function unreadEdits(edits: PivotEdits | null, part: string | null, version: number): PivotEdits | null {
+	if (edits === null || edits.part !== part) return null
+
+	return edits.inFlight === 0 && edits.landed !== null && version >= edits.landed.version ? null : edits
 }
 
 // The pivot table covering a cell of the sheet's.

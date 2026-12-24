@@ -33,19 +33,21 @@ describe("pivot field list", () => {
 
 	it("moves a field between areas, out of the axis area it was in", () => {
 		const layout: SheetPivotLayout = { ...EMPTY, rows: [0, 1], values: [{ field: 2, fn: "sum" }] }
+		const fields = [{ numeric: false }, { numeric: true }, { numeric: true }]
 
-		expect(moveEntry(layout, "rows", 1, "cols")).toEqual({ ...layout, rows: [0], cols: [1] })
-		expect(moveEntry(layout, "values", 0, "filters")).toEqual({ ...layout, filters: [2], values: [] })
-		expect(moveEntry(layout, "rows", 0, "values")).toEqual({
-			...layout,
-			rows: [1],
-			values: [
-				{ field: 2, fn: "sum" },
-				{ field: 0, fn: "sum" }
-			]
-		})
+		expect(moveEntry(layout, "rows", 1, "cols", fields)).toEqual({ ...layout, rows: [0], cols: [1] })
+		expect(moveEntry(layout, "values", 0, "filters", fields)).toEqual({ ...layout, filters: [2], values: [] })
+		expect(moveEntry(layout, "values", 0, "values", fields)).toBe(layout)
 		expect(reorderEntry(layout, "rows", 0, 1).rows).toEqual([1, 0])
 		expect(reorderEntry(layout, "rows", 0, -1)).toBe(layout)
+	})
+
+	it("counts a text field moved to Values and sums a numeric one, by the field and not its place in the area", () => {
+		const layout: SheetPivotLayout = { ...EMPTY, rows: [3, 2] }
+		const fields = [{ numeric: true }, { numeric: false }, { numeric: true }, { numeric: false }]
+
+		expect(moveEntry(layout, "rows", 0, "values", fields)).toEqual({ ...layout, rows: [2], values: [{ field: 3, fn: "count" }] })
+		expect(moveEntry(layout, "rows", 1, "values", fields)).toEqual({ ...layout, rows: [3], values: [{ field: 2, fn: "sum" }] })
 	})
 
 	it("drops a field's filter with it, and names a value anew when its function changes", () => {

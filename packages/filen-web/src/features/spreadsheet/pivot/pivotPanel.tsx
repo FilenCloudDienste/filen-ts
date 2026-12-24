@@ -49,7 +49,10 @@ export type PivotPanelState =
 export interface PivotPanelProps {
 	readonly state: PivotPanelState
 	readonly canEdit: boolean
-	readonly onLayout: (layout: SheetPivotLayout) => void
+	// Another source was asked for and its fields are not read yet: the layout cannot be changed meanwhile.
+	readonly sourceChanging: boolean
+	// An edit of the layout, given the one it goes on top of.
+	readonly onLayout: (edit: (layout: SheetPivotLayout) => SheetPivotLayout) => void
 	readonly onSource: (source: string) => void
 	readonly onRefresh: () => void
 	readonly onClose: () => void
@@ -263,7 +266,17 @@ function AreaEntry({
 	)
 }
 
-function SourceField({ source, disabled, onSource }: { source: string; disabled: boolean; onSource: (source: string) => void }) {
+function SourceField({
+	source,
+	disabled,
+	changing,
+	onSource
+}: {
+	source: string
+	disabled: boolean
+	changing: boolean
+	onSource: (source: string) => void
+}) {
 	const { t } = useTranslation("preview")
 	const [draft, setDraft] = useState(source)
 	const [shown, setShown] = useState(source)
@@ -283,16 +296,18 @@ function SourceField({ source, disabled, onSource }: { source: string; disabled:
 					className="font-mono leading-5"
 					value={draft}
 					disabled={disabled}
+					// Not disabled: that would drop the focus of who pressed Enter here.
+					readOnly={changing}
 					onChange={event => {
 						setDraft(event.target.value)
 					}}
 					onKeyDown={event => {
-						if (event.key === "Enter" && draft.trim() !== "" && draft !== source) onSource(draft)
+						if (event.key === "Enter" && !changing && draft.trim() !== "" && draft !== source) onSource(draft)
 					}}
 				/>
 				<Button
 					variant="outline"
-					disabled={disabled || draft.trim() === "" || draft === source}
+					disabled={disabled || changing || draft.trim() === "" || draft === source}
 					onClick={() => {
 						onSource(draft)
 					}}
@@ -326,7 +341,12 @@ export function PivotPanel(props: PivotPanelProps) {
 
 		const { info } = state
 		const layout = info.layout
-		const disabled = !props.canEdit || info.rewriteRefusal !== null
+		const readOnly = !props.canEdit || info.rewriteRefusal !== null
+		const disabled = readOnly || props.sourceChanging
+		const layoutItems = [
+			{ value: "compact", label: t("previewSheetPivotLayoutCompact") },
+			{ value: "tabular", label: t("previewSheetPivotLayoutTabular") }
+		]
 		const name = (field: number): string => info.fields[field]?.name ?? ""
 
 		return (
@@ -363,8 +383,10 @@ export function PivotPanel(props: PivotPanelProps) {
 										checked={fieldUsed(layout, index)}
 										disabled={disabled}
 										onChange={event => {
-											onLayout(
-												event.target.checked ? addField(layout, index, field.numeric) : removeField(layout, index)
+											const checked = event.target.checked
+
+											onLayout(before =>
+												checked ? addField(before, index, field.numeric) : removeField(before, index)
 											)
 										}}
 									/>
@@ -376,7 +398,7 @@ export function PivotPanel(props: PivotPanelProps) {
 										hidden={hiddenKeys(layout, index)}
 										disabled={disabled}
 										onApply={hidden => {
-											onLayout(setHidden(layout, index, hidden))
+											onLayout(before => setHidden(before, index, hidden))
 										}}
 									/>
 								)}
@@ -416,16 +438,16 @@ export function PivotPanel(props: PivotPanelProps) {
 												onChange={change => {
 													switch (change.kind) {
 														case "move":
-															onLayout(moveEntry(layout, area, index, change.to))
+															onLayout(before => moveEntry(before, area, index, change.to, info.fields))
 															break
 														case "order":
-															onLayout(reorderEntry(layout, area, index, change.offset))
+															onLayout(before => reorderEntry(before, area, index, change.offset))
 															break
 														case "remove":
-															onLayout(removeEntry(layout, area, index))
+															onLayout(before => removeEntry(before, area, index))
 															break
 														case "fn":
-															onLayout(setFunction(layout, index, change.fn))
+															onLayout(before => setFunction(before, index, change.fn))
 															break
 													}
 												}}
@@ -440,10 +462,11 @@ export function PivotPanel(props: PivotPanelProps) {
 				<Field>
 					<FieldLabel htmlFor="pivot-layout">{t("previewSheetPivotLayout")}</FieldLabel>
 					<Select
+						items={layoutItems}
 						value={layout.compact ? "compact" : "tabular"}
 						disabled={disabled}
 						onValueChange={value => {
-							onLayout({ ...layout, compact: value === "compact" })
+							onLayout(before => ({ ...before, compact: value === "compact" }))
 						}}
 					>
 						<SelectTrigger id="pivot-layout">
@@ -451,15 +474,22 @@ export function PivotPanel(props: PivotPanelProps) {
 						</SelectTrigger>
 						<SelectContent data-preview-surface>
 							<SelectGroup>
-								<SelectItem value="compact">{t("previewSheetPivotLayoutCompact")}</SelectItem>
-								<SelectItem value="tabular">{t("previewSheetPivotLayoutTabular")}</SelectItem>
+								{layoutItems.map(item => (
+									<SelectItem
+										key={item.value}
+										value={item.value}
+									>
+										{item.label}
+									</SelectItem>
+								))}
 							</SelectGroup>
 						</SelectContent>
 					</Select>
 				</Field>
 				<SourceField
 					source={info.source}
-					disabled={disabled}
+					disabled={readOnly}
+					changing={props.sourceChanging}
 					onSource={props.onSource}
 				/>
 			</div>
