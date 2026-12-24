@@ -508,7 +508,7 @@ export class AssistantRuntime implements AssistantModel {
 
 		this.touch()
 
-		// The first check asks the lock itself; a later opening only re-asks whether another tab took the model.
+		// The first check asks the lock itself; a later opening only re-asks what another tab did since.
 		if (this.ready === null) {
 			void this.init()
 		} else {
@@ -517,8 +517,14 @@ export class AssistantRuntime implements AssistantModel {
 	}
 
 	// A model on disk reads as loadable only while no other tab runs it: the startup check saw the lock once,
-	// and another tab may have loaded the model since.
+	// and another tab may have loaded the model since. One that is not on disk may be another tab's download by now.
 	private async checkElsewhere(): Promise<void> {
+		if (this.state.kind === "not-downloaded") {
+			await this.checkDownloadedElsewhere(this.state)
+
+			return
+		}
+
 		if (!this.idleOnDisk()) {
 			return
 		}
@@ -528,14 +534,48 @@ export class AssistantRuntime implements AssistantModel {
 		}
 	}
 
+	// The lock and the sizes on disk only, never the server. Whatever starts or settles here in between wins.
+	private async checkDownloadedElsewhere(state: Extract<AssistantModelState, { kind: "not-downloaded" }>): Promise<void> {
+		const current = () => this.state === state && this.idle() && !this.shutDown
+
+		if (!current()) {
+			return
+		}
+
+		const elsewhere = await this.lockHeldElsewhere()
+
+		if (!current()) {
+			return
+		}
+
+		if (elsewhere) {
+			this.inUseElsewhere()
+
+			return
+		}
+
+		// An unreadable disk says nothing new.
+		const inspection = await inspectModel(this.manifest).catch(() => null)
+
+		if (inspection === null || !current()) {
+			return
+		}
+
+		if (inspection.complete) {
+			this.settleDownloaded()
+		} else if (inspection.presentBytes !== (state.partialBytes ?? 0)) {
+			// As at the startup check, `staleBytes` is only reported while none of this build's model is on disk.
+			this.settleNotDownloaded(inspection.presentBytes)
+		}
+	}
+
 	private idleOnDisk(): boolean {
-		return (
-			this.state.kind === "downloaded" &&
-			this.releaseLock === null &&
-			this.loading === null &&
-			this.unloading === null &&
-			this.downloading === null
-		)
+		return this.state.kind === "downloaded" && this.idle()
+	}
+
+	// No download, load, unload or removal runs here.
+	private idle(): boolean {
+		return this.releaseLock === null && this.loading === null && this.unloading === null && this.downloading === null
 	}
 
 	// The user is doing something with the assistant (typing). Called per keystroke, so it only moves the
@@ -589,7 +629,7 @@ export class AssistantRuntime implements AssistantModel {
 
 	// Hidden tabs fire timers late (at most once a minute in Chrome) and a sleeping machine not at all, so the
 	// timer only prompts a check of the wall-clock deadline, and a visibility change (waking, switching back)
-	// checks it too. Coming back to an open panel also re-checks whether another tab took the model meanwhile.
+	// checks it too. Coming back to an open panel also re-checks what another tab did with the model meanwhile.
 	private readonly onVisibilityChange = () => {
 		this.armIdle()
 
@@ -879,7 +919,11 @@ export class AssistantRuntime implements AssistantModel {
 
 	private async loadIn(recommendation: Extract<RuntimeRecommendation, { supported: true }>): Promise<readonly string[]> {
 		const handle = this.worker()
-		const { specialTokens, promptBatchMs = 0 } = await untilClosed(
+		const {
+			specialTokens,
+			promptBatchMs = 0,
+			backend = recommendation.backend
+		} = await untilClosed(
 			handle,
 			handle.remote.load(
 				this.manifest,
@@ -897,7 +941,7 @@ export class AssistantRuntime implements AssistantModel {
 			)
 		)
 
-		this.backend = recommendation.backend
+		this.backend = backend
 		// A turn's first batch is never timed (a gap needs two updates), and the first turn after a load reads
 		// a long prompt: without the priming's pace a slower GPU would wait only the floor there.
 		this.slowestBatchMs = promptBatchMs

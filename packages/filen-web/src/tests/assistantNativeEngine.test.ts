@@ -128,7 +128,11 @@ describe("native engine", () => {
 
 			return Promise.resolve({ ok: true, value: { specialTokens: ["<|im_end|>"], backend: "cuda", promptBatchMs: 120 } })
 		})
-		expect(await handle.remote.load(QWEN35_4B, LOAD_OPTIONS, verifying)).toEqual({ specialTokens: ["<|im_end|>"], promptBatchMs: 120 })
+		expect(await handle.remote.load(QWEN35_4B, LOAD_OPTIONS, verifying)).toEqual({
+			specialTokens: ["<|im_end|>"],
+			promptBatchMs: 120,
+			backend: "webgpu"
+		})
 		expect(assistant.load).toHaveBeenCalledWith(QWEN35_4B, { sequenceTokens: 8192, primeSystem: "route" })
 		expect(verifying).toHaveBeenCalledOnce()
 

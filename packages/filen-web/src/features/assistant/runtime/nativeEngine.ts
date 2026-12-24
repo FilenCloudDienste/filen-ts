@@ -226,6 +226,8 @@ export function createNativeEngine(bridge: DesktopAssistant, onLost: () => void)
 
 				return {
 					specialTokens: loaded.specialTokens,
+					// Every backend but the CPU is a GPU's, which the page knows as "webgpu".
+					backend: loaded.backend === "cpu" ? "cpu" : "webgpu",
 					...(loaded.promptBatchMs === undefined ? {} : { promptBatchMs: loaded.promptBatchMs })
 				}
 			} finally {

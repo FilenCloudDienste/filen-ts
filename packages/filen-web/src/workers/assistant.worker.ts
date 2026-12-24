@@ -50,6 +50,8 @@ export interface AssistantLoadResult {
 	// How long one full prompt batch took while priming, so the page's Stop watchdog knows this engine's pace
 	// before a turn has shown it. Absent when nothing was primed or the engine gave no timings.
 	promptBatchMs?: number
+	// What the model runs on, when the engine chose it itself (the desktop app's); absent, it is the one asked for.
+	backend?: AssistantBackend
 }
 
 // Errors cross Comlink as { name, message }; the client reads the kind from the name.

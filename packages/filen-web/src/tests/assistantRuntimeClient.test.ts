@@ -22,8 +22,8 @@ const { remote, inspections, releaseProxy, workers, locks, prune, device, storag
 			(id: number, request: unknown, onUpdate?: (update: GenerationUpdate) => void) => Promise<{ content: string; toolCalls: [] }>
 		>(() => Promise.resolve({ content: "", toolCalls: [] }))
 	},
-	// An Error fails that inspection.
-	inspections: [] as (ModelInspection | Error)[],
+	// An Error fails that inspection; a promise holds it open.
+	inspections: [] as (ModelInspection | Error | Promise<ModelInspection>)[],
 	workers: [] as { terminate: Mock<() => void>; released: Mock<() => void>; fire: (type: string) => void }[],
 	// Model locks currently held by this "tab", how often it was granted one, and whether another tab holds it;
 	// `queued` lets the requests waiting behind that tab through once it lets go; `gate` holds a grant back.
@@ -560,6 +560,109 @@ describe("AssistantRuntime explicit load", () => {
 		await settled(runtime, "unavailable")
 
 		expect(runtime.getState()).toMatchObject({ reason: "in-use-elsewhere" })
+	})
+
+	it("reads as downloaded once the panel opens after another tab downloaded the model", async () => {
+		const runtime = new AssistantRuntime()
+
+		await runtime.init()
+
+		expect(runtime.getState().kind).toBe("not-downloaded")
+
+		inspections.push(COMPLETE)
+		runtime.setPanelOpen(true)
+		await settled(runtime, "downloaded")
+
+		expect(remote.load).not.toHaveBeenCalled()
+		expect(workers).toHaveLength(0)
+		expect(locks.held).toBe(0)
+	})
+
+	it("reads as in use elsewhere while another tab downloads the model, and as downloaded once it let go", async () => {
+		const page = Object.assign(new EventTarget(), { visibilityState: "visible" })
+
+		vi.stubGlobal("document", page)
+
+		const runtime = new AssistantRuntime()
+
+		runtime.setPanelOpen(true)
+		await settled(runtime, "not-downloaded")
+		locks.elsewhere = true
+		page.dispatchEvent(new Event("visibilitychange"))
+		await settled(runtime, "unavailable")
+
+		expect(runtime.getState()).toMatchObject({ reason: "in-use-elsewhere" })
+
+		locks.elsewhere = false
+		inspections.push(COMPLETE)
+
+		for (const release of locks.queued.splice(0)) {
+			release()
+		}
+
+		await settled(runtime, "downloaded")
+	})
+
+	it("follows what another tab's stopped download left, and says nothing when the disk is unchanged or unreadable", async () => {
+		const partial = { presentBytes: 1000, verifiedBytes: 0, complete: false }
+		const states: AssistantModelState[] = []
+
+		deployment("deployed")
+		stale.bytes = 500
+
+		const runtime = new AssistantRuntime()
+
+		await runtime.init()
+
+		expect(runtime.getState()).toMatchObject({ kind: "not-downloaded", staleBytes: 500 })
+
+		const asked = appUpdate.probes
+
+		runtime.subscribe(state => states.push(state))
+
+		stale.bytes = 0
+		inspections.push(partial)
+		runtime.setPanelOpen(true)
+		await vi.waitFor(() => {
+			expect(runtime.getState()).toMatchObject({ kind: "not-downloaded", partialBytes: 1000 })
+		})
+		// That tab's download freed the earlier version before it fetched anything.
+		expect(runtime.getState()).not.toHaveProperty("staleBytes")
+
+		inspections.push(partial)
+		runtime.setPanelOpen(true)
+		await new Promise(resolve => setTimeout(resolve, 10))
+		inspections.push(new Error("storage unavailable"))
+		runtime.setPanelOpen(true)
+		await new Promise(resolve => setTimeout(resolve, 10))
+
+		expect(inspections).toHaveLength(0)
+		expect(states).toHaveLength(1)
+		// Reads only sizes: the server is not asked again.
+		expect(appUpdate.probes).toBe(asked)
+	})
+
+	it.each(["download", "shutdown"] as const)("leaves the state alone when a %s came during the re-check", async action => {
+		const states: AssistantModelState["kind"][] = []
+		const answer = gate()
+
+		remote.download.mockReturnValue(new Promise(() => undefined))
+
+		const runtime = new AssistantRuntime()
+
+		await runtime.init()
+		runtime.subscribe(state => states.push(state.kind))
+		inspections.push(answer.promise.then(() => COMPLETE))
+		runtime.setPanelOpen(true)
+		await vi.waitFor(() => {
+			expect(inspections).toHaveLength(0)
+		})
+		runtime[action]()
+		answer.open()
+		await new Promise(resolve => setTimeout(resolve, 10))
+
+		expect(states).not.toContain("downloaded")
+		expect(runtime.getState().kind).toBe(action === "download" ? "downloading" : "not-downloaded")
 	})
 
 	it("loads nothing before the model is on disk, and claims nothing before its check answered", async () => {

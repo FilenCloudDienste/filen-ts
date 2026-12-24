@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
+import { EXTRACTION_CPU_MAX_CHUNKS, EXTRACTION_MAX_CHUNKS } from "@filen/shared/assistant"
 import type { DesktopAssistant, DesktopAssistantEvent } from "@filen/shared/desktop"
 import type { ModelInspection } from "@/features/assistant/runtime/modelStore"
 
@@ -6,11 +7,13 @@ import type { ModelInspection } from "@/features/assistant/runtime/modelStore"
 // its OPFS copy) only when the native one runs on no backend here; that switch happens within the load that found
 // it, and the model loads from the page's copy when there is one.
 
-const { remote, opfs, bridge, listeners } = vi.hoisted(() => {
+const { remote, opfs, bridge, listeners, device } = vi.hoisted(() => {
 	const listeners = new Set<(event: DesktopAssistantEvent) => void>()
 
 	return {
 		listeners,
+		// Whether the page's own probe offers WebGPU.
+		device: { gpu: true },
 		remote: {
 			load: vi.fn(() => Promise.resolve({ specialTokens: ["<|worker|>"] })),
 			unload: vi.fn(() => Promise.resolve()),
@@ -70,7 +73,7 @@ vi.mock("@/queries/client", () => ({ queryClient: { query: () => Promise.reject(
 vi.mock("@/features/assistant/runtime/deviceCheck", () => ({
 	probeDevice: ({ gpu }: { gpu: boolean }) => Promise.resolve({ gpu }),
 	recommendRuntime: ({ gpu }: { gpu: boolean }) =>
-		gpu
+		gpu && device.gpu
 			? { supported: true, backend: "webgpu", threads: 4, estimatedSpeed: "fast" }
 			: { supported: true, backend: "cpu", threads: 4, estimatedSpeed: "moderate" }
 }))
@@ -103,6 +106,7 @@ beforeEach(() => {
 	vi.resetModules()
 	stubBrowser()
 	opfs.inspection = null
+	device.gpu = true
 	listeners.clear()
 	bridge.load.mockClear()
 	bridge.release.mockClear()
@@ -127,6 +131,22 @@ describe("assistant runtime in the desktop app", () => {
 		expect(assistant.specialTokens).toEqual(["<|native|>"])
 		expect(bridge.load).toHaveBeenCalledOnce()
 		expect(remote.load).not.toHaveBeenCalled()
+	})
+
+	it.each([
+		{ backend: "cpu", gpu: true, chunks: EXTRACTION_CPU_MAX_CHUNKS },
+		{ backend: "vulkan", gpu: false, chunks: EXTRACTION_MAX_CHUNKS }
+	] as const)("caps a long read by the native engine's $backend backend, not the page's probe", async ({ backend, gpu, chunks }) => {
+		device.gpu = gpu
+		bridge.load.mockResolvedValueOnce({ ok: true, value: { specialTokens: [], backend } })
+
+		const assistant = await runtime()
+
+		await assistant.init()
+		await assistant.load()
+
+		expect(assistant.getState().kind).toBe("ready")
+		expect(assistant.extractionChunkCap).toBe(chunks)
 	})
 
 	it("falls back to the page's own engine and its copy of the model when no native backend runs", async () => {
