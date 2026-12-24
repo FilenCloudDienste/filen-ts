@@ -1,7 +1,7 @@
 import { useTranslation } from "react-i18next"
 import { formatBytes } from "@filen/shared"
 import { sdkApi } from "@/lib/sdk/client"
-import type { AccountQuerySuccess } from "@/queries/account"
+import { accountQueryUpdate, type AccountQuerySuccess } from "@/queries/account"
 import { invalidateDriveListings } from "@/features/drive/queries/drive"
 import { invalidatePhotosListing } from "@/features/photos/queries/photos"
 import { TypedDeleteRow } from "@/features/settings/components/account/typedDeleteRow"
@@ -37,7 +37,18 @@ function DeleteAllItemsRow({ accountQuery }: DeleteAllItemsRowProps) {
 				invalidatePhotosListing(null)
 			}}
 			onDeleted={() => {
-				void accountQuery.refetch()
+				// The server only queues the deletion: reading back now would return the old figures.
+				accountQueryUpdate(
+					prev => ({
+						...prev,
+						storageUsed: 0n,
+						versionedFiles: 0n,
+						versionedStorage: 0n,
+						unfinishedFiles: 0n,
+						unfinishedStorage: 0n
+					}),
+					{ readNow: false }
+				)
 			}}
 		/>
 	)

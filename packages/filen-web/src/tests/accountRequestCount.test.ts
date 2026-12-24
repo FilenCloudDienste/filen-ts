@@ -6,17 +6,37 @@ import { act, fireEvent, render, renderHook, screen, waitFor, within } from "@te
 import { focusManager, onlineManager } from "@tanstack/react-query"
 import type { File, FileMeta, SocketEvent, UserInfo, UserPersonalUpdateInfo, UuidStr } from "@filen/sdk-rs"
 
-const { getUserInfo, setNickname, updatePersonalInfo, setVersioningEnabled, setLoginAlertsEnabled, exportMasterKeys } = vi.hoisted(() => ({
+const {
+	getUserInfo,
+	setNickname,
+	updatePersonalInfo,
+	setVersioningEnabled,
+	setLoginAlertsEnabled,
+	exportMasterKeys,
+	deleteAllVersions,
+	deleteAllItems
+} = vi.hoisted(() => ({
 	getUserInfo: vi.fn<() => Promise<UserInfo>>(),
 	setNickname: vi.fn<(nickname?: string | null) => Promise<void>>(),
 	updatePersonalInfo: vi.fn<(info: UserPersonalUpdateInfo) => Promise<void>>(),
 	setVersioningEnabled: vi.fn<(enabled: boolean) => Promise<void>>(),
 	setLoginAlertsEnabled: vi.fn<(enabled: boolean) => Promise<void>>(),
-	exportMasterKeys: vi.fn<() => Promise<string>>()
+	exportMasterKeys: vi.fn<() => Promise<string>>(),
+	deleteAllVersions: vi.fn<() => Promise<void>>(),
+	deleteAllItems: vi.fn<() => Promise<void>>()
 }))
 
 vi.mock("@/lib/sdk/client", () => ({
-	sdkApi: { getUserInfo, setNickname, updatePersonalInfo, setVersioningEnabled, setLoginAlertsEnabled, exportMasterKeys }
+	sdkApi: {
+		getUserInfo,
+		setNickname,
+		updatePersonalInfo,
+		setVersioningEnabled,
+		setLoginAlertsEnabled,
+		exportMasterKeys,
+		deleteAllVersions,
+		deleteAllItems
+	}
 }))
 
 vi.mock("@/queries/client", async () => ({ queryClient: (await import("@/tests/testQueryClient")).createTestQueryClient() }))
@@ -43,6 +63,8 @@ import {
 import { NicknameRow } from "@/features/settings/components/account/nicknameRow"
 import { PersonalInfoRow } from "@/features/settings/components/account/personalInfoRow"
 import { AccountPreferencesRows } from "@/features/settings/components/account/accountPreferencesRows"
+import { DeleteAllVersionsRow } from "@/features/settings/components/account/deleteAllVersionsRow"
+import { DeleteAllItemsRow } from "@/features/settings/components/account/deleteAllItemsRow"
 import { ExportMasterKeysRow } from "@/features/settings/components/security/exportMasterKeys"
 import { handleDriveEvent } from "@/features/drive/lib/socketHandlers"
 import { addAccountStorageUsed } from "@/features/drive/lib/quota"
@@ -150,6 +172,8 @@ beforeEach(() => {
 	setVersioningEnabled.mockResolvedValue(undefined)
 	setLoginAlertsEnabled.mockResolvedValue(undefined)
 	exportMasterKeys.mockResolvedValue("keys")
+	deleteAllVersions.mockResolvedValue(undefined)
+	deleteAllItems.mockResolvedValue(undefined)
 })
 
 afterEach(() => {
@@ -349,6 +373,80 @@ describe("account writes patch instead of reading back", () => {
 		await drain()
 
 		expect(cached()?.nickName).toBe("old")
+		expect(reads()).toBe(1)
+	})
+
+	it("an untouched nickname field follows a refetch, with Save off", async () => {
+		renderRow(NicknameRow)
+		await drain()
+
+		getUserInfo.mockImplementation(() => Promise.resolve({ ...ACCOUNT, nickName: "newer" }))
+		markAccountStale()
+		focus()
+		await drain()
+
+		expect(cached()?.nickName).toBe("newer")
+		expect(screen.getByLabelText<HTMLInputElement>(EN_SETTINGS.settingsNicknameTitle).value).toBe("newer")
+		expect(screen.getByRole("button", { name: EN_SETTINGS.settingsNicknameSave })).toHaveProperty("disabled", true)
+	})
+
+	it.each(["draft", ""])("a nickname edited to %j survives a refetch", async draft => {
+		renderRow(NicknameRow)
+		await drain()
+
+		fireEvent.change(screen.getByLabelText(EN_SETTINGS.settingsNicknameTitle), { target: { value: draft } })
+		getUserInfo.mockImplementation(() => Promise.resolve({ ...ACCOUNT, nickName: "newer" }))
+		markAccountStale()
+		focus()
+		await drain()
+
+		expect(cached()?.nickName).toBe("newer")
+		expect(screen.getByLabelText<HTMLInputElement>(EN_SETTINGS.settingsNicknameTitle).value).toBe(draft)
+		expect(screen.getByRole("button", { name: EN_SETTINGS.settingsNicknameSave })).toHaveProperty("disabled", false)
+	})
+
+	// The server only queues these deletions, so its figures stay the old ones for a while.
+	it("deleting all versions patches their storage out without a read", async () => {
+		getUserInfo.mockImplementation(() => Promise.resolve({ ...ACCOUNT, versionedFiles: 4n, versionedStorage: 3n }))
+		renderRow(DeleteAllVersionsRow)
+		await drain()
+
+		fireEvent.click(screen.getByRole("button", { name: EN_SETTINGS.settingsDeleteAllVersionsSubmit }))
+		const dialog = await screen.findByRole("alertdialog")
+		fireEvent.change(within(dialog).getByLabelText(EN_COMMON.confirmationPhrase), {
+			target: { value: EN_SETTINGS.settingsDeleteAllVersionsTypedConfirmPhrase }
+		})
+		fireEvent.click(within(dialog).getByRole("button", { name: EN_SETTINGS.settingsDeleteAllVersionsSubmit }))
+		await drain()
+
+		expect(deleteAllVersions).toHaveBeenCalledOnce()
+		expect(cached()).toMatchObject({ storageUsed: 7n, versionedFiles: 0n, versionedStorage: 0n })
+		expect(reads()).toBe(1)
+	})
+
+	it("deleting everything patches all usage to zero without a read", async () => {
+		getUserInfo.mockImplementation(() =>
+			Promise.resolve({ ...ACCOUNT, versionedFiles: 4n, versionedStorage: 3n, unfinishedFiles: 2n, unfinishedStorage: 1n })
+		)
+		renderRow(DeleteAllItemsRow)
+		await drain()
+
+		fireEvent.click(screen.getByRole("button", { name: EN_SETTINGS.settingsDeleteAllItemsSubmit }))
+		const dialog = await screen.findByRole("alertdialog")
+		fireEvent.change(within(dialog).getByLabelText(EN_COMMON.confirmationPhrase), {
+			target: { value: EN_SETTINGS.settingsDeleteAllItemsTypedConfirmPhrase }
+		})
+		fireEvent.click(within(dialog).getByRole("button", { name: EN_SETTINGS.settingsDeleteAllItemsSubmit }))
+		await drain()
+
+		expect(deleteAllItems).toHaveBeenCalledOnce()
+		expect(cached()).toMatchObject({
+			storageUsed: 0n,
+			versionedFiles: 0n,
+			versionedStorage: 0n,
+			unfinishedFiles: 0n,
+			unfinishedStorage: 0n
+		})
 		expect(reads()).toBe(1)
 	})
 

@@ -1,7 +1,7 @@
 import { useTranslation } from "react-i18next"
 import { formatBytes } from "@filen/shared"
 import { sdkApi } from "@/lib/sdk/client"
-import type { AccountQuerySuccess } from "@/queries/account"
+import { accountQueryUpdate, type AccountQuerySuccess } from "@/queries/account"
 import { TypedDeleteRow } from "@/features/settings/components/account/typedDeleteRow"
 
 interface DeleteAllVersionsRowProps {
@@ -32,7 +32,16 @@ function DeleteAllVersionsRow({ accountQuery }: DeleteAllVersionsRowProps) {
 			successMessage={t("settingsDeleteAllVersionsSuccess")}
 			run={() => sdkApi.deleteAllVersions()}
 			onDeleted={() => {
-				void accountQuery.refetch()
+				// The server only queues the deletion: reading back now would return the old figures.
+				accountQueryUpdate(
+					prev => ({
+						...prev,
+						storageUsed: prev.storageUsed > prev.versionedStorage ? prev.storageUsed - prev.versionedStorage : 0n,
+						versionedFiles: 0n,
+						versionedStorage: 0n
+					}),
+					{ readNow: false }
+				)
 			}}
 		/>
 	)

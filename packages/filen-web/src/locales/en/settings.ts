@@ -68,6 +68,8 @@ export const settings = {
 	settingsAvatarInvalidType: "Please choose a JPEG or PNG image.",
 	/** Avatar upload — rejected file size; {{max}} is a pre-formatted byte size (e.g. "2 MB") */
 	settingsAvatarTooLarge: "Images must be smaller than {{max}}.",
+	/** Avatar upload — rejected pixel dimensions: too many pixels, or one side more than 100 times the other */
+	settingsAvatarInvalidDimensions: "This image has more than 16 megapixels or is extremely long and thin. Please choose another one.",
 
 	// ── Account: email ───────────────────────────────────────────────────────
 	settingsEmailTitle: "Email address",

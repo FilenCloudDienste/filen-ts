@@ -24,12 +24,23 @@ interface NicknameRowProps {
 function NicknameRow({ accountQuery }: NicknameRowProps) {
 	const { t } = useTranslation(["settings", "common"])
 	const isOnline = useIsOnline()
-	const { nickName } = accountQuery.data
-	const [value, setValue] = useState(nickName ?? "")
+	const serverName = accountQuery.data.nickName ?? ""
+	const [seed, setSeed] = useState(serverName)
+	const [value, setValue] = useState(serverName)
 	const [pending, setPending] = useState(false)
 
+	// The account can change under the mounted row (the read after a restored cache, a focus read): an
+	// untouched field follows it, an edit stays.
+	if (serverName !== seed) {
+		setSeed(serverName)
+
+		if (value.trim() === seed.trim()) {
+			setValue(serverName)
+		}
+	}
+
 	const trimmed = value.trim()
-	const dirty = trimmed !== (nickName ?? "")
+	const dirty = trimmed !== serverName
 	const invalid = dirty && !isValidNickname(trimmed)
 
 	async function handleSave(): Promise<void> {

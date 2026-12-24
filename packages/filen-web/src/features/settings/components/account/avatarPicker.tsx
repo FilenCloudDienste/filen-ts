@@ -5,7 +5,7 @@ import { CameraIcon } from "lucide-react"
 import { formatBytes } from "@filen/shared"
 import { sdkApi } from "@/lib/sdk/client"
 import { errorLabel } from "@/lib/i18n/errorLabel"
-import { validateAvatarFile, AVATAR_MAX_BYTES } from "@/features/settings/components/account/avatarCard.logic"
+import { hasAcceptedAvatarDimensions, validateAvatarFile, AVATAR_MAX_BYTES } from "@/features/settings/components/account/avatarCard.logic"
 import { useIsOnline } from "@/lib/useIsOnline"
 import type { AccountQuerySuccess } from "@/queries/account"
 import { UserAvatar } from "@/components/userAvatar"
@@ -49,6 +49,10 @@ function AvatarPicker({ accountQuery }: AvatarPickerProps) {
 
 			setPending(true)
 			const buffer = new Uint8Array(await file.arrayBuffer())
+			if (!hasAcceptedAvatarDimensions(buffer)) {
+				toast.error(t("settingsAvatarInvalidDimensions"))
+				return
+			}
 			await sdkApi.uploadAvatar(buffer)
 			toast.success(t("settingsAvatarUploadSuccess"))
 			void accountQuery.refetch()
