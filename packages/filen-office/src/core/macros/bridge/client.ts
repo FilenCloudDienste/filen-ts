@@ -52,7 +52,10 @@ import {
 //   tile, on every sheet: a write can change a formula's result anywhere, and a dynamic array's spill can grow into,
 //   shrink out of or break over cells that hold no formula (the cells a spill covers hold none). It keeps only the
 //   "formats" tiles its writes do not overlap. A call that changes the document some other way drops all of it, and so
-//   do the start and end of every run (the user may have edited the document between runs).
+//   do the start and end of every run (the user may have edited the document between runs). A tile dropped after
+//   too few reads to be worth its fetch is not fetched whole again until enough reads of it came since the last
+//   change, each fetching its own range: a loop that reads a few cells and then changes the document would otherwise
+//   fetch the whole tile every iteration.
 // - Ledger charges. Every reply is held on the ledger by its declared size as it arrives, before the next message of
 //   its ticket is sent, so a multi-message read stops at the first reply that does not fit; decode turns those holds
 //   into charges (the VM charges the last reply itself). A reply larger than its declared size is a protocol
@@ -60,15 +63,13 @@ import {
 // - Early budget checks. Calls, cells read, cells written, `find` limits and dialogs are counted before anything is
 //   sent; the page counts and enforces the same budgets, this only stops a run sooner.
 // - The status line. Application.StatusBar keeps only its latest text here and never suspends the VM: the text rides
-//   at the front of the next document call or dialog, goes alone when the driver yields and a heartbeat interval has
-//   passed since the last one it sent, and with the run-end flush of a run that was not terminated. A loop that sets
-//   it every iteration then costs a few calls a second, not a round trip and a call of the budget per iteration. Only
-//   the status calls sent count.
+//   at the front of the next document call or dialog, goes in front of a cell read or a write's flush, or alone when
+//   the driver yields, once a heartbeat interval has passed since the last one sent these ways, and goes with the
+//   run-end flush of a run that was not terminated. A loop that sets it every iteration then costs a few calls a
+//   second, not a round trip and a call of the budget per iteration. Only the status calls sent count.
 //
 // Which reads flush pending writes: every "values", "formulas" and "text" read while any write is pending (the same
-// reasons), and a "formats" read of an area a pending write touches. A read that flushes fetches only its own range,
-// not the whole tile, when this flush drops the tile or a flush dropped it before (the next flush would drop it
-// again).
+// reasons), and a "formats" read of an area a pending write touches.
 //
 // Refused writes (a deviation from VBA, a cost of coalescing). VBA raises 1004 at the statement that writes a
 // protected cell. Here a non-formula write is refused when it is flushed, so the error is raised at the statement that
@@ -138,7 +139,11 @@ const FORMATS_CELL_BYTES = 4
 
 // Sheets with pending writes at once; a write to one more seals the oldest buffer, which flushes at the statement end.
 const MAX_BUFFERS = 16
-// Tiles remembered as not worth fetching whole before a flush; the set is a hint and starts over when full.
+const TILE_CELLS = TILE_ROWS * TILE_COLS
+// The cells one call is worth: what a run may read for each call it may make. A read of its own range costs this and
+// its cells, a whole tile about 50 reads of a cell.
+const CALL_CELLS = MACRO_BRIDGE_LIMITS.cellsReadPerRun / MACRO_BRIDGE_LIMITS.callsPerRun
+// Tiles of a kind remembered as not worth fetching whole; they are hints and start over when full.
 const MAX_NO_TILE_HINTS = 4096
 
 const CELL_VALUE_KINDS = MACRO_CELL.DATE
@@ -171,9 +176,20 @@ interface Rect {
 }
 
 interface Tile {
+	readonly what: MacroReadWhat
+	readonly key: number
 	readonly sheet: SheetId
 	readonly rect: Rect
 	readonly bytes: number
+	// What the reads it served would have cost on their own.
+	spared: number
+}
+
+// A tile dropped before it spared what it cost: what its reads cost since the last change of the document (the
+// revision they were made at).
+interface NoTileHint {
+	revision: number
+	spent: number
 }
 
 interface DirtyArea {
@@ -514,7 +530,7 @@ class WriteBuffer {
 // A host call: its messages, sent one at a time, and the replies so far. "created" when the VM suspends with it,
 // "sent" while a reply is awaited, "answered" once the VM may resume (until decode runs).
 class Ticket {
-	readonly steps: readonly Step[]
+	steps: readonly Step[]
 	readonly received: Received[] = []
 	// undefined for the run-end flush.
 	readonly finish: ((results: readonly unknown[], bytes: readonly number[]) => MacroNativeResult) | undefined
@@ -565,27 +581,31 @@ export class MacroBridgeClient {
 	// The page ended the run on a host budget, so it takes no run-end flush.
 	private pageBudget = false
 
-	// The read cache, one map of tiles per kind of read, and the order tiles came in.
+	// The read cache, one map of tiles per kind of read, and the tiles of all kinds in the order they came in.
 	private readonly cache = new Map<MacroReadWhat, Map<number, Tile>>([
 		["values", new Map()],
 		["formulas", new Map()],
 		["text", new Map()],
 		["formats", new Map()]
 	])
-	private order: { readonly what: MacroReadWhat; readonly key: number; readonly tile: Tile }[] = []
-	private orderHead = 0
+	private readonly tiles = new Set<Tile>()
 	private cacheBytes = 0
-	private cacheTiles = 0
-	// Tiles a flush dropped: a read that flushes fetches only its own range there, since the next flush would likely
-	// drop the tile again.
-	private readonly noTile = new Set<number>()
+	// Tiles whose reads fetch only their own range, by kind of read, and the document's revision: it moves with every
+	// change, which starts every hint's count over.
+	private readonly noTile = new Map<MacroReadWhat, Map<number, NoTileHint>>([
+		["values", new Map()],
+		["formulas", new Map()],
+		["text", new Map()],
+		["formats", new Map()]
+	])
+	private revision = 0
 
 	// Per run.
 	private calls = 0
 	private cellsWritten = 0
 	private cellsRead = 0
 	private dialogs = 0
-	// The status line: the latest text not yet sent, the last one sent, and when the driver last sent one alone.
+	// The status line: the latest text not yet sent, the last one sent, and when one last went by the driver's clock.
 	private statusText: string | undefined
 	private statusShown: string | undefined
 	private statusSentAt = -Infinity
@@ -608,8 +628,11 @@ export class MacroBridgeClient {
 		this.statusShown = undefined
 		this.statusSentAt = -Infinity
 		this.refusing.clear()
-		this.noTile.clear()
 		this.pageBudget = false
+
+		for (const hints of this.noTile.values()) {
+			hints.clear()
+		}
 	}
 
 	// After the VM is done: the flush of pending writes, when the run kept its changes and there are any (its reply
@@ -707,18 +730,26 @@ export class MacroBridgeClient {
 	}
 
 	get cachedTiles(): number {
-		return this.cacheTiles
+		return this.tiles.size
 	}
 
 	// -----------------------------------------------------------------------------------------------------------
 	// Driver
 
-	// The first message of the ticket the VM suspended with (step.kind "host").
-	send(request: unknown): MacroSandboxMessage {
+	// The first message of the ticket the VM suspended with (step.kind "host"): with now, the driver's clock, the
+	// status line in front when it is due and the ticket does not carry one.
+	send(request: unknown, now?: number): MacroSandboxMessage {
 		const ticket = this.ticket
 
 		if (!(request instanceof Ticket) || request !== ticket || ticket.state !== "created") {
 			throw new Error("Not the bridge call the VM is waiting for")
+		}
+
+		const status = now === undefined || ticket.leading !== 0 ? undefined : this.dueStatus(now)
+
+		if (status !== undefined) {
+			ticket.steps = [status, ...ticket.steps]
+			ticket.leading = 1
 		}
 
 		ticket.state = "sent"
@@ -991,7 +1022,7 @@ export class MacroBridgeClient {
 			if (step.batch !== undefined) {
 				this.invalidate(step.batch.area)
 			} else if (MUTATING.has(step.call.op)) {
-				this.dropCache()
+				this.invalidate(undefined)
 			}
 
 			const answer = received.reply
@@ -1223,34 +1254,38 @@ export class MacroBridgeClient {
 		return this.sealed.some(batch => overlaps(batch.area, sheet, range.startRow, range.startCol, range.endRow, range.endCol))
 	}
 
-	// After a sheet.write: drops the tiles it can have changed (every "values", "formulas" and "text" tile, since a
-	// formula's result or a spill can change anywhere, and the "formats" tiles it overlaps) and remembers them as not
-	// worth fetching whole before a flush.
-	private invalidate(area: DirtyArea): void {
-		if (this.cacheTiles === 0) {
-			return
-		}
+	// After a change of the document: drops the tiles it can have changed, and remembers those that did not spare what
+	// they cost as not worth fetching whole. A sheet.write (area) can change every "values", "formulas" and "text"
+	// tile, since a formula's result or a spill can change anywhere, and the "formats" tiles it overlaps; any other
+	// change every tile.
+	private invalidate(area: DirtyArea | undefined): void {
+		this.revision++
 
-		for (const [what, tiles] of this.cache) {
-			for (const [key, tile] of tiles) {
-				const rect = tile.rect
+		for (const tile of this.tiles) {
+			const { what, key, sheet, rect } = tile
 
-				if (
-					what !== "formats" ||
-					overlaps(area, tile.sheet, rect.row0, rect.col0, rect.row0 + rect.rows - 1, rect.col0 + rect.cols - 1)
-				) {
-					tiles.delete(key)
-					this.cacheTiles--
-					this.cacheBytes -= tile.bytes
-					this.ledger?.drop(tile.bytes)
-
-					if (this.noTile.size >= MAX_NO_TILE_HINTS) {
-						this.noTile.clear()
-					}
-
-					this.noTile.add(key)
-				}
+			if (
+				area !== undefined &&
+				what === "formats" &&
+				!overlaps(area, sheet, rect.row0, rect.col0, rect.row0 + rect.rows - 1, rect.col0 + rect.cols - 1)
+			) {
+				continue
 			}
+
+			this.dropTile(tile)
+
+			const hints = this.noTile.get(what)
+
+			if (tile.spared >= TILE_CELLS) {
+				hints?.delete(key)
+				continue
+			}
+
+			if (hints !== undefined && hints.size >= MAX_NO_TILE_HINTS) {
+				hints.clear()
+			}
+
+			hints?.set(key, { revision: this.revision, spent: 0 })
 		}
 	}
 
@@ -1259,8 +1294,8 @@ export class MacroBridgeClient {
 
 	// Reads a range: from the cache when every tile it covers is there and no pending write could change it, else from
 	// the page (after a flush when one is needed). A read inside one tile fetches and caches the tile (only the range
-	// when it flushes and the tile is not worth keeping); a larger one fetches the range in bands of whole rows within
-	// the per-read cap. decode gets the cells.
+	// while the tile is not worth it); a larger one fetches the range in bands of whole rows within the per-read cap.
+	// decode gets the cells.
 	read(
 		ctx: MacroNativeContext,
 		sheet: SheetId,
@@ -1291,9 +1326,13 @@ export class MacroBridgeClient {
 			stepCols: TILE_COLS,
 			cols: tileCols
 		}
+		const rows = range.endRow - range.startRow + 1
+		const cols = range.endCol - range.startCol + 1
+		// What the read costs when it fetches only its range.
+		const cost = rows * cols + CALL_CELLS
 
 		if (!flush) {
-			const cached = this.cachedRects(sheet, what, tileRow0, tileCol0, tileRows, tileCols)
+			const cached = this.cachedRects(sheet, what, tileRow0, tileCol0, tileRows, tileCols, cost)
 
 			if (cached !== undefined) {
 				return decode(new GridView(range, tileGrid, cached))
@@ -1302,12 +1341,9 @@ export class MacroBridgeClient {
 
 		const first = flush ? this.flushCalls() : 0
 		const key = tileRows === 1 && tileCols === 1 ? tileKey(sheet, tileRow0, tileCol0) : undefined
-		// A tile cached now is one this flush drops.
-		const single = key !== undefined && !(flush && (this.noTile.has(key) || this.cache.get(what)?.has(key) === true))
-		const rows = range.endRow - range.startRow + 1
-		const cols = range.endCol - range.startCol + 1
+		const single = key !== undefined && this.worthTile(what, key, flush, cost)
 		const bandRows = single ? TILE_ROWS : Math.max(1, Math.floor(MACRO_BRIDGE_LIMITS.cellsPerRead / cols))
-		const fetched = single ? TILE_ROWS * TILE_COLS : rows * cols
+		const fetched = single ? TILE_CELLS : rows * cols
 
 		if (this.cellsRead + fetched > MACRO_BRIDGE_LIMITS.cellsReadPerRun) {
 			terminate("hostBudget", BUDGET_MESSAGE)
@@ -1357,9 +1393,10 @@ export class MacroBridgeClient {
 		return this.suspend(ctx, steps, (results, sizes) => {
 			const rects = parts.map(part => readRect(part, what, results[part.step]))
 			const tile = parts[0]?.tile
+			const spent = key === undefined ? cost : this.spend(what, key, cost)
 
 			if (tile !== undefined) {
-				this.cacheTile(sheet, what, tile, rects[0] ?? protocolError("Missing read"), sizes[first] ?? 0)
+				this.cacheTile(sheet, what, tile, rects[0] ?? protocolError("Missing read"), sizes[first] ?? 0, spent)
 
 				return decode(new GridView(range, tileGrid, rects))
 			}
@@ -1370,17 +1407,50 @@ export class MacroBridgeClient {
 		})
 	}
 
+	// Whether a read inside a tile that is not served from the cache fetches the whole tile: unless the tile was dropped
+	// before it spared what it cost, or this read's flush drops it so, and its reads since the last change (this one
+	// included) do not cost as much yet.
+	private worthTile(what: MacroReadWhat, key: number, flush: boolean, cost: number): boolean {
+		// Cached still: this read flushes, and the flush drops it.
+		const tile = this.cache.get(what)?.get(key)
+		const hint = this.noTile.get(what)?.get(key)
+
+		if (tile === undefined ? hint === undefined : tile.spared >= TILE_CELLS) {
+			return true
+		}
+
+		return (flush || hint?.revision !== this.revision ? 0 : hint.spent) + cost >= TILE_CELLS
+	}
+
+	// Counts a read that went to the page against its tile's hint, if it has one; what the tile's reads cost since the
+	// last change.
+	private spend(what: MacroReadWhat, key: number, cost: number): number {
+		const hint = this.noTile.get(what)?.get(key)
+
+		if (hint === undefined) {
+			return cost
+		}
+
+		hint.spent = hint.revision === this.revision ? hint.spent + cost : cost
+		hint.revision = this.revision
+
+		return hint.spent
+	}
+
+	// The rects of the tiles covering a range when all are cached: cost, what the read would cost on its own, is spared.
 	private cachedRects(
 		sheet: SheetId,
 		what: MacroReadWhat,
 		tileRow0: number,
 		tileCol0: number,
 		tileRows: number,
-		tileCols: number
+		tileCols: number,
+		cost: number
 	): Rect[] | undefined {
 		const tiles = this.cache.get(what)
+		const count = tileRows * tileCols
 
-		if (tiles === undefined || tiles.size === 0 || tileRows * tileCols > tiles.size) {
+		if (tiles === undefined || tiles.size === 0 || count > tiles.size) {
 			return undefined
 		}
 
@@ -1394,6 +1464,7 @@ export class MacroBridgeClient {
 					return undefined
 				}
 
+				tile.spared += cost / count
 				rects.push(tile.rect)
 			}
 		}
@@ -1401,9 +1472,8 @@ export class MacroBridgeClient {
 		return rects
 	}
 
-	private cacheTile(sheet: SheetId, what: MacroReadWhat, key: number, rect: Rect, bytes: number): void {
+	private cacheTile(sheet: SheetId, what: MacroReadWhat, key: number, rect: Rect, bytes: number, spared: number): void {
 		const tiles = this.cache.get(what)
-		const ledger = this.requireLedger()
 
 		if (tiles === undefined || bytes > CACHE_BYTES) {
 			return
@@ -1412,61 +1482,41 @@ export class MacroBridgeClient {
 		const previous = tiles.get(key)
 
 		if (previous !== undefined) {
-			tiles.delete(key)
-			this.cacheTiles--
-			this.cacheBytes -= previous.bytes
-			ledger.drop(previous.bytes)
+			this.dropTile(previous)
 		}
 
-		while (this.cacheTiles >= CACHE_TILES || this.cacheBytes + bytes > CACHE_BYTES) {
-			const oldest = this.order[this.orderHead]
-
-			if (oldest === undefined) {
+		for (const oldest of this.tiles) {
+			if (this.tiles.size < CACHE_TILES && this.cacheBytes + bytes <= CACHE_BYTES) {
 				break
 			}
 
-			this.orderHead++
-
-			const map = this.cache.get(oldest.what)
-
-			if (map?.get(oldest.key) === oldest.tile) {
-				map.delete(oldest.key)
-				this.cacheTiles--
-				this.cacheBytes -= oldest.tile.bytes
-				ledger.drop(oldest.tile.bytes)
-			}
+			this.dropTile(oldest)
 		}
 
-		// Entries of tiles a flush dropped stay in the order until they are passed: compact it before it outgrows the
-		// cache.
-		if (this.orderHead > CACHE_TILES || this.order.length - this.orderHead > 2 * CACHE_TILES) {
-			this.order = this.order.slice(this.orderHead).filter(entry => this.cache.get(entry.what)?.get(entry.key) === entry.tile)
-			this.orderHead = 0
-		}
+		this.requireLedger().hold(bytes)
 
-		ledger.hold(bytes)
-
-		const tile: Tile = { sheet, rect, bytes }
+		const tile: Tile = { what, key, sheet, rect, bytes, spared }
 
 		tiles.set(key, tile)
-		this.order.push({ what, key, tile })
-		this.cacheTiles++
+		this.tiles.add(tile)
 		this.cacheBytes += bytes
 	}
 
-	private dropCache(): void {
-		if (this.cacheTiles !== 0) {
-			for (const tiles of this.cache.values()) {
-				tiles.clear()
-			}
+	private dropTile(tile: Tile): void {
+		this.cache.get(tile.what)?.delete(tile.key)
+		this.tiles.delete(tile)
+		this.cacheBytes -= tile.bytes
+		this.ledger?.drop(tile.bytes)
+	}
 
-			this.ledger?.drop(this.cacheBytes)
+	private dropCache(): void {
+		for (const tiles of this.cache.values()) {
+			tiles.clear()
 		}
 
-		this.order = []
-		this.orderHead = 0
+		this.tiles.clear()
+		this.ledger?.drop(this.cacheBytes)
 		this.cacheBytes = 0
-		this.cacheTiles = 0
 	}
 
 	// -----------------------------------------------------------------------------------------------------------
@@ -1483,14 +1533,14 @@ export class MacroBridgeClient {
 	}
 
 	// Between VM slices: the status line as a call of its own, when one is waiting, nothing is outstanding, a
-	// heartbeat interval has passed since the last one sent this way (now, the driver's clock) and the budget allows.
+	// heartbeat interval has passed since the last one sent by the clock (now, the driver's) and the budget allows.
 	// Its reply goes to receive, which answers "continue".
 	statusMessage(now: number): MacroSandboxMessage | undefined {
-		if (this.statusText === undefined || this.ticket !== undefined || now - this.statusSentAt < MACRO_RUN_LIMITS.heartbeatIntervalMs) {
+		if (this.ticket !== undefined) {
 			return undefined
 		}
 
-		const status = this.takeStatus()
+		const status = this.dueStatus(now)
 
 		if (status === undefined) {
 			return undefined
@@ -1502,9 +1552,23 @@ export class MacroBridgeClient {
 		ticket.background = true
 		ticket.state = "sent"
 		this.ticket = ticket
-		this.statusSentAt = now
 
 		return this.post(ticket)
+	}
+
+	// The waiting status line as a step (takeStatus) once a heartbeat interval has passed since the last one.
+	private dueStatus(now: number): Step | undefined {
+		if (now - this.statusSentAt < MACRO_RUN_LIMITS.heartbeatIntervalMs) {
+			return undefined
+		}
+
+		const status = this.takeStatus()
+
+		if (status !== undefined) {
+			this.statusSentAt = now
+		}
+
+		return status
 	}
 
 	// The waiting status line as a step, counted, when the budget has room for it; it is then no longer waiting.

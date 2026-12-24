@@ -14,6 +14,8 @@ import {
 import { EMPTY, type MacroValue, numberValue, stringValue } from "../../core/macros/lang/variant"
 import type { MacroNative, MacroRunResult, MacroVm } from "../../core/macros/lang/vm"
 import { MACRO_BRIDGE_LIMITS, MACRO_RUN_LIMITS } from "../../core/macros/limits"
+import { liveHeap } from "../liveHeap"
+import { expectCollected } from "../retained"
 import { makeVm, procedureIndex } from "./vmHarness"
 
 const main = (body: string): string => `Sub Main()\n${body}\nEnd Sub`
@@ -143,7 +145,8 @@ interface Harness {
 	readonly vm: MacroVm
 	readonly client: MacroBridgeClient
 	readonly page: FakePage
-	run(name?: string): { result: MacroRunResult; end: MacroBridgeEnd }
+	// now: the driver's clock, when the test gives the client one.
+	run(name?: string, now?: () => number): { result: MacroRunResult; end: MacroBridgeEnd }
 }
 
 function harness(source: string, ledgerBytes?: number): Harness {
@@ -252,6 +255,31 @@ function harness(source: string, ledgerBytes?: number): Harness {
 			{ call: ctx => client.call(ctx, { op: "sheet.command", command: { type: "sheet.rename", sheet: 0, name: "x" } }, () => EMPTY) }
 		],
 		[
+			"paint",
+			{
+				call: (ctx, args) =>
+					client.call(
+						ctx,
+						{ op: "sheet.command", command: { type: "format.apply", sheet: 0, ranges: [cell(args)], patch: { bold: true } } },
+						() => EMPTY
+					)
+			}
+		],
+		[
+			"deleterow",
+			{
+				call: (ctx, args) =>
+					client.call(
+						ctx,
+						{
+							op: "sheet.command",
+							command: { type: "axis.delete", sheet: 0, axis: "rows", spans: [{ at: num(args[0]), count: 1 }] }
+						},
+						() => EMPTY
+					)
+			}
+		],
+		[
 			"findit",
 			{
 				call: (ctx, args) =>
@@ -276,7 +304,7 @@ function harness(source: string, ledgerBytes?: number): Harness {
 	])
 	const vm = makeVm(source, { natives, limits: ledgerBytes === undefined ? {} : { ledgerBytes } })
 
-	const run = (name = "Main"): { result: MacroRunResult; end: MacroBridgeEnd } => {
+	const run = (name = "Main", now?: () => number): { result: MacroRunResult; end: MacroBridgeEnd } => {
 		client.beginRun(vm.ledger)
 
 		let step = vm.start(procedureIndex(vm, name))
@@ -285,7 +313,7 @@ function harness(source: string, ledgerBytes?: number): Harness {
 			if (step.kind === "yield") {
 				step = vm.step()
 			} else if (step.kind === "host") {
-				let message = client.send(step.request)
+				let message = client.send(step.request, now?.())
 
 				for (;;) {
 					const next = client.receive(page.answer(message))
@@ -323,6 +351,52 @@ function harness(source: string, ledgerBytes?: number): Harness {
 	}
 
 	return { vm, client, page, run }
+}
+
+// Runs Main up to the dialog it shows and leaves the run waiting there: a WeakRef to every read reply it got.
+function runToDialog(h: Harness): WeakRef<object>[] {
+	const replies: WeakRef<object>[] = []
+
+	h.client.beginRun(h.vm.ledger)
+
+	let step = h.vm.start(procedureIndex(h.vm, "Main"))
+
+	while (step.kind !== "done") {
+		if (step.kind === "yield") {
+			step = h.vm.step()
+			continue
+		}
+
+		let message = h.client.send(step.request)
+
+		while (true) {
+			if (message.type === "call" && message.call.op === "dialog.msgbox") {
+				return replies
+			}
+
+			const answer = h.page.answer(message)
+
+			if (message.type === "call" && message.call.op === "sheet.read" && answer.reply.outcome === "ok") {
+				replies.push(new WeakRef(answer.reply.result as object))
+			}
+
+			const next = h.client.receive(answer)
+
+			if (next.kind === "send") {
+				message = next.message
+				continue
+			}
+
+			if (next.kind !== "resume") {
+				throw new Error(`unexpected ${next.kind}`)
+			}
+
+			step = h.vm.resume(next.bytes, next.reply)
+			break
+		}
+	}
+
+	throw new Error("the run ended before its dialog")
 }
 
 const ops = (page: FakePage): string[] => page.log.map(call => call.op)
@@ -802,15 +876,16 @@ describe("macro bridge client: read cache", () => {
 		)
 
 		h.run()
-		// The read after the write flushes, which drops the tile, so it reads the cell only; the next fetches the tile
-		// again and the one after that is served from it.
+		// The read after the write flushes, which drops the tile, so it reads the cell only, as do the next few reads of
+		// the tile and those after the command.
 		expect(h.page.log.map(call => (call.op === "sheet.read" ? call.range.endRow - call.range.startRow + 1 : call.op))).toEqual([
 			64,
 			"sheet.write",
 			1,
-			64,
+			1,
+			1,
 			"sheet.command",
-			64
+			1
 		])
 	})
 
@@ -828,7 +903,7 @@ describe("macro bridge client: read cache", () => {
 		expect(result.output).toBe(" 0  0 \n 9 \n 8 \n 0  0 \n")
 		// cellget(2, 2): a flush, which drops the cached tile, so the cell only. cellget(3, 3): a flush; a flush dropped
 		// the tile before, so the cell only. cellget(4, 4) and cellget(200, 40): nothing pending, but the first flush
-		// dropped both tiles.
+		// dropped both tiles, so the cells only.
 		expect(h.page.log.map(call => (call.op === "sheet.read" ? call.range : call.op))).toEqual([
 			{ startRow: 0, startCol: 0, endRow: 63, endCol: 31 },
 			{ startRow: 192, startCol: 32, endRow: 255, endCol: 63 },
@@ -836,8 +911,8 @@ describe("macro bridge client: read cache", () => {
 			{ startRow: 2, startCol: 2, endRow: 2, endCol: 2 },
 			"sheet.write",
 			{ startRow: 3, startCol: 3, endRow: 3, endCol: 3 },
-			{ startRow: 0, startCol: 0, endRow: 63, endCol: 31 },
-			{ startRow: 192, startCol: 32, endRow: 255, endCol: 63 }
+			{ startRow: 4, startCol: 4, endRow: 4, endCol: 4 },
+			{ startRow: 200, startCol: 40, endRow: 200, endCol: 40 }
 		])
 		expect(h.vm.ledger.held).toBe(0)
 	})
@@ -901,6 +976,129 @@ describe("macro bridge client: read cache", () => {
 		expect(h.client.stats.cellsRead).toBeLessThanOrEqual(2 * 64 * 32 + 100)
 	})
 
+	// Loops that change the document every iteration, by the kinds of read and the cells they read per iteration.
+	it.each([
+		{ name: "two reads and a write", body: "cellset i, 2, cellget(i, 0) + cellget(i, 1)", kinds: 1, reads: 2 },
+		{ name: "a read and a format command", body: "x = cellget(i, 0)\npaint i, 0", kinds: 1, reads: 1 },
+		{ name: "a read and a formula", body: 'x = cellget(i, 0)\ncellentry i, 1, "=1"', kinds: 1, reads: 1 },
+		{
+			name: "twelve reads and a write",
+			body: "x = 0\nFor c = 0 To 11\nx = x + cellget(i, c)\nNext\ncellset i, 12, x",
+			kinds: 1,
+			reads: 12
+		},
+		{
+			name: "value, formula and format reads and a format command",
+			body: "x = cellget(i, 0)\ns = formulaget(i, 0)\nz = fontsize(i, 0)\npaint i, 0",
+			kinds: 3,
+			reads: 3
+		},
+		{ name: "a read and a row deletion from the bottom", body: "x = cellget(2999 - i, 0)\ndeleterow 2999 - i", kinds: 1, reads: 1 }
+	])("fetches each tile whole once in a loop of $name", ({ body, kinds, reads }) => {
+		const n = 3000
+		const h = harness(main(`Dim i As Long, c As Long, x, s, z\nFor i = 0 To ${n - 1}\n${body}\nNext`))
+		const { result } = h.run()
+
+		expect(result.outcome).toBe("done")
+		expect(h.client.stats.cellsRead).toBeLessThanOrEqual(kinds * Math.ceil(n / 64) * 64 * 32 + reads * n)
+		// A call per read at most, and one per change.
+		expect(h.client.stats.calls).toBeLessThanOrEqual((reads + 1) * n)
+	})
+
+	it("goes back to whole tiles once enough cells of a dropped tile were read without a change", () => {
+		const tiles = 10
+		const h = harness(
+			main(
+				`Dim i As Long, x\nFor i = 0 To ${tiles - 1}\nx = cellget(i * 64, 0)\nNext\ncellset 0, 5, 1\nmsg "x"\nFor i = 0 To ${tiles * 64 - 1}\nx = cellget(i, 0)\nNext`
+			)
+		)
+
+		h.run()
+
+		const after = h.page.log.slice(ops(h.page).indexOf("dialog.msgbox") + 1)
+		const cells = after.map(call => (call.op === "sheet.read" ? call.range.endRow - call.range.startRow + 1 : 0))
+
+		expect(cells.filter(rows => rows === 64)).toHaveLength(tiles)
+		expect(cells.length / tiles).toBeGreaterThanOrEqual(48)
+		expect(cells.length / tiles).toBeLessThanOrEqual(64)
+	})
+
+	it("counts the reads of a dropped tile per kind", () => {
+		const h = harness(
+			main(
+				"Dim i As Long, x\nx = cellget(0, 0)\nx = fontsize(0, 0)\nrename\nFor i = 0 To 39\nx = cellget(i, 0)\nx = fontsize(i, 0)\nNext"
+			)
+		)
+
+		h.run()
+		expect(h.client.stats.cellsRead).toBe(2 * 64 * 32 + 2 * 40)
+	})
+
+	it("keeps fetching whole tiles in a loop that reads a table over for every write", () => {
+		const outer = 150
+		const rows = 640
+		const h = harness(
+			main(
+				`Dim i As Long, j As Long, s\nFor i = 1 To ${outer}\ns = 0\nFor j = 0 To ${rows - 1}\ns = s + cellget(j, 0)\nNext\ncellset i, 40, s\nNext`
+			)
+		)
+
+		h.page.fill = (_sheet, _row, col) => (col === 0 ? { kind: MACRO_CELL.NUMBER, number: 1, text: "" } : undefined)
+
+		const { result } = h.run()
+
+		expect(result.outcome).toBe("done")
+		expect(h.page.cells.get(`0:${outer}:40`)?.number).toBe(rows)
+		expect(h.client.stats.calls).toBeLessThanOrEqual(outer * (rows / 64 + 1))
+	})
+
+	it("reads the written cells in a loop that fetches cells and tiles in turns", () => {
+		const h = harness(
+			main(
+				"Dim i As Long, k As Long, bad As Long\nFor k = 1 To 30\nFor i = 0 To 2 * k\nIf cellget(i, 0) <> k - 1 Then bad = bad + 1\nNext\nFor i = 0 To 63\ncellset i, 0, k\nNext\nNext\nDebug.Print bad"
+			)
+		)
+
+		expect(h.run().result.output).toBe(" 0 \n")
+	})
+
+	it("lets go of the tiles it evicts", async () => {
+		const h = harness(main('Dim i As Long, x\nFor i = 0 To 11\nx = cellget(i * 64, 0)\nNext\nmsg "x"'))
+		const text = "x".repeat(300)
+
+		h.page.fill = () => ({ kind: MACRO_CELL.STRING, number: 0, text })
+
+		const replies = runToDialog(h)
+		const kept = h.client.cachedTiles
+
+		expect(replies).toHaveLength(12)
+		expect(kept).toBeGreaterThan(0)
+		expect(kept).toBeLessThan(12)
+		await liveHeap()
+
+		for (const reply of replies.slice(0, -kept)) {
+			expectCollected(reply)
+		}
+
+		// The newest tiles are the ones kept.
+		expect(replies.slice(-kept).every(reply => reply.deref() !== undefined)).toBe(true)
+		h.client.discard()
+		expect(h.vm.ledger.held).toBe(0)
+	})
+
+	it("lets go of the tiles a write drops", async () => {
+		const h = harness(main('Dim i As Long, x\nFor i = 0 To 11\nx = cellget(i * 64, 0)\ncellentry i, 1, "=1"\nNext\nmsg "x"'))
+		const replies = runToDialog(h)
+
+		expect(replies).toHaveLength(12)
+		expect(h.client.cachedTiles).toBe(0)
+		await liveHeap()
+
+		for (const reply of replies) {
+			expectCollected(reply)
+		}
+	})
+
 	it("drops the cache per run", () => {
 		const h = harness(main("Debug.Print cellget(1, 1); cellget(2, 2)"))
 
@@ -926,6 +1124,81 @@ describe("macro bridge client: read cache", () => {
 			{ startRow: 0, startCol: 0, endRow: 639, endCol: 99 },
 			{ startRow: 640, startCol: 0, endRow: 999, endCol: 99 }
 		])
+	})
+})
+
+describe("macro bridge client: status line", () => {
+	const texts = (page: FakePage): string[] => page.log.flatMap(call => (call.op === "status" ? [call.text] : []))
+
+	it.each([
+		{ name: "reads and writes cells", body: "cellset i, 1, cellget(i, 0) * 2" },
+		{ name: "writes formulas", body: 'cellentry i, 1, "=1"' }
+	])("sends the latest text a few times a second with the calls of a loop that $name", ({ body }) => {
+		const n = 400
+		const source = main(`Dim i As Long\nFor i = 1 To ${n}\n${body}\nstatusline "Row " & i\nNext\nstatusline "Done"`)
+		const h = harness(source)
+		let now = 0
+
+		// 10 ms a round trip.
+		const { result } = h.run("Main", () => (now += 10))
+		const sent = texts(h.page)
+
+		expect(result.outcome).toBe("done")
+		expect(sent.length).toBeGreaterThan(5)
+		expect(sent.length).toBeLessThanOrEqual((2 * n * 10) / MACRO_RUN_LIMITS.heartbeatIntervalMs + 2)
+		expect(sent.at(-1)).toBe("Done")
+		expect(sent.slice(0, -1).every(text => text.startsWith("Row "))).toBe(true)
+		expect(h.client.stats.calls).toBe(h.page.log.length)
+		expect(h.vm.ledger.held).toBe(0)
+
+		if (body.includes("cellget")) {
+			expect(h.page.cells.get(`0:${n}:1`)?.number).toBe(0)
+		}
+
+		// Without a clock the text waits for a document call, a yield or the run's end.
+		const plain = harness(source)
+
+		plain.run()
+		expect(texts(plain.page)).toEqual(["Done"])
+	})
+
+	it("shares its interval with the text sent between slices, and sends one text per call at most", () => {
+		const h = harness(main('statusline "a"\nx = cellget(0, 0)\nstatusline "b"\nx = cellget(64, 0)\nstatusline "c"\nstat "d"'))
+		const interval = MACRO_RUN_LIMITS.heartbeatIntervalMs
+		const clock = [interval, 2 * interval - 1, 4 * interval]
+
+		h.run("Main", () => clock.shift() ?? 0)
+		expect(h.page.log.map(call => (call.op === "status" ? call.text : call.op))).toEqual(["a", "sheet.read", "sheet.read", "d"])
+
+		h.client.beginRun(h.vm.ledger)
+		h.client.setStatus("e")
+
+		const message = h.client.statusMessage(interval)
+
+		expect(message?.type === "call" && message.call.op).toBe("status")
+	})
+
+	it("raises a refusal of the call behind the text, not of the text", () => {
+		const h = harness(main('On Error Resume Next\nstatusline "a"\nx = cellget(0, 0)\nDebug.Print Err.Number'))
+
+		h.page.refuse = call => (call.op === "status" ? "no" : undefined)
+		expect(h.run("Main", () => 0).result.output).toBe(" 0 \n")
+
+		h.page.refuse = call => (call.op === "sheet.read" ? "no" : undefined)
+		expect(h.run("Main", () => 0).result.output).toBe(" 1004 \n")
+	})
+
+	it("skips the text when the call budget has no room for it", () => {
+		const limit = MACRO_BRIDGE_LIMITS.callsPerRun
+		const h = harness(
+			main(`Dim i As Long\nFor i = 1 To ${limit - 1}\ncellentry 0, 0, "=1"\nNext\nstatusline "a"\ncellentry 0, 0, "=2"`)
+		)
+		const { result, end } = h.run("Main", () => 0)
+
+		expect(result.outcome).toBe("done")
+		expect(end).toEqual({})
+		expect(h.client.stats.calls).toBe(limit)
+		expect(texts(h.page)).toEqual([])
 	})
 })
 
