@@ -30,6 +30,9 @@ const CSMAGIC_EMBEDDED_SIGNATURE = 0xfade0cc0
 const CSMAGIC_BLOBWRAPPER = 0xfade0b01
 const CSSLOT_SIGNATURESLOT = 0x10000
 
+// The CPU type's flag for a 64-bit ABI (ARM64_32 has another).
+const CPU_ARCH_ABI64 = 0x01000000
+
 const CPUS: ReadonlyMap<number, string> = new Map([
 	[7, "x86"],
 	[0x01000007, "x86-64"],
@@ -59,6 +62,10 @@ const VERSION_MIN_PLATFORMS: ReadonlyMap<number, string> = new Map([
 	[LC_VERSION_MIN_TVOS, "tvOS"],
 	[LC_VERSION_MIN_WATCHOS, "watchOS"]
 ])
+
+function cpuName(cpu: number): string {
+	return CPUS.get(cpu) ?? `#${String(cpu)}`
+}
 
 function kindOf(fileType: number): MachOInfo["kind"] {
 	switch (fileType) {
@@ -130,8 +137,8 @@ interface Slice {
 	readonly signature: BinarySignature
 }
 
-// `withSignature`: the slice shown, whose first LC_CODE_SIGNATURE (and only that) is read.
-async function readSlice(source: BinarySource, start: number, withSignature: boolean, signal?: AbortSignal): Promise<Slice | null> {
+// Only the first LC_CODE_SIGNATURE is read.
+async function readSlice(source: BinarySource, start: number, signal?: AbortSignal): Promise<Slice | null> {
 	const header = await source.read(start, 32, signal)
 	const magic = u32(header, 0, false)
 
@@ -164,9 +171,7 @@ async function readSlice(source: BinarySource, start: number, withSignature: boo
 			minimumOs = version(u32(table, at + 8, little))
 		} else if (command === LC_CODE_SIGNATURE && !signed) {
 			signed = true
-			signature = withSignature
-				? await codeSignature(source, start + u32(table, at + 8, little), u32(table, at + 12, little), signal)
-				: { state: "present", der: null }
+			signature = await codeSignature(source, start + u32(table, at + 8, little), u32(table, at + 12, little), signal)
 		}
 
 		if (size < 8) break
@@ -175,7 +180,7 @@ async function readSlice(source: BinarySource, start: number, withSignature: boo
 	}
 
 	return {
-		slice: { cpu: CPUS.get(cpu) ?? `#${String(cpu)}`, bits: wide ? 64 : 32 },
+		slice: { cpu: cpuName(cpu), bits: wide ? 64 : 32 },
 		kind: kindOf(fileType),
 		platform,
 		minimumOs,
@@ -188,7 +193,7 @@ export async function readMachO(source: BinarySource, head: Uint8Array, signal?:
 	const magic = u32(head, 0, false)
 
 	if (isThin(magic)) {
-		const slice = await readSlice(source, 0, true, signal)
+		const slice = await readSlice(source, 0, signal)
 
 		return slice === null
 			? null
@@ -214,33 +219,39 @@ export async function readMachO(source: BinarySource, head: Uint8Array, signal?:
 
 	const wideFat = magic === FAT_MAGIC_64
 	const entries = await source.read(8, count * (wideFat ? 32 : 20), signal)
-	const slices: Slice[] = []
+	const slices: MachOSlice[] = []
+	let shown: Slice | null = null
 	const offsets = new Set<number>()
 
 	for (let index = 0; index < count; index++) {
 		const at = index * (wideFat ? 32 : 20)
 		const offset = wideFat ? u32(entries, at + 8, false) * 0x100000000 + u32(entries, at + 12, false) : u32(entries, at + 8, false)
 
-		// The same slice twice is read once.
+		// The same slice twice is listed once.
 		if (offset >= source.size || offsets.has(offset)) continue
 
 		offsets.add(offset)
 
-		const slice = await readSlice(source, offset, slices.length === 0, signal)
+		// The first slice that is a Mach-O gives the file's facts; the others are listed as the table declares them, unread.
+		if (shown === null) {
+			shown = await readSlice(source, offset, signal)
 
-		if (slice !== null) slices.push(slice)
+			if (shown !== null) slices.push(shown.slice)
+		} else {
+			const cpu = u32(entries, at, false)
+
+			slices.push({ cpu: cpuName(cpu), bits: (cpu & CPU_ARCH_ABI64) !== 0 ? 64 : 32 })
+		}
 	}
 
-	const first = slices[0]
-
-	return first === undefined
+	return shown === null
 		? null
 		: {
 				format: "macho",
-				slices: slices.map(slice => slice.slice),
-				kind: first.kind,
-				platform: first.platform,
-				minimumOs: first.minimumOs,
-				signature: first.signature
+				slices,
+				kind: shown.kind,
+				platform: shown.platform,
+				minimumOs: shown.minimumOs,
+				signature: shown.signature
 			}
 }

@@ -79,7 +79,8 @@ function jolietField(descriptor: Uint8Array, start: number, end: number): string
 }
 
 // The volume descriptor set from sector 16: its primary descriptor (or a Joliet one's longer names), an El Torito boot
-// record, UDF's descriptors. Null when it has none of them.
+// record, UDF's descriptors, which follow the ISO 9660 set's terminator on a bridge image. It ends at the first sector that
+// is no descriptor. Null when it has none of them.
 export async function readIso(source: BinarySource, signal?: AbortSignal): Promise<IsoInfo | null> {
 	if (source.size < FIRST_DESCRIPTOR + SECTOR) {
 		return null
@@ -101,7 +102,6 @@ export async function readIso(source: BinarySource, signal?: AbortSignal): Promi
 			if (type === 0 && asciiField(descriptor, 7, 39)?.startsWith("EL TORITO") === true) bootable = true
 			else if (type === 1) primary ??= descriptor
 			else if (type === 2 && isJoliet(descriptor)) joliet ??= descriptor
-			else if (type === 255) break
 		} else if (id === "NSR02" || id === "NSR03") {
 			udf = true
 		} else if (id !== "BEA01" && id !== "TEA01" && id !== "BOOT2" && id !== "CDW02") {

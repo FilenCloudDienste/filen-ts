@@ -327,6 +327,42 @@ describe("readBinaryInfo", () => {
 		})
 	})
 
+	// A bridge image (Windows install media, DVD-Video): UDF's descriptors follow the ISO 9660 set's terminator.
+	it("finds UDF behind an ISO's set terminator, and none in a path table there", async () => {
+		const image = (after: (file: Bytes, at: (index: number) => number) => void): Uint8Array => {
+			const file = new Bytes(32768 + 7 * 2048)
+			const at = (index: number): number => 32768 + index * 2048
+
+			file.u8(at(0), 1)
+				.ascii(at(0) + 1, "CD001")
+				.ascii(at(0) + 40, "CCCOMA_X64")
+			file.u8(at(1), 0)
+				.ascii(at(1) + 1, "CD001")
+				.ascii(at(1) + 7, "EL TORITO SPECIFICATION")
+			file.u8(at(2), 255).ascii(at(2) + 1, "CD001")
+			after(file, at)
+
+			return file.bytes
+		}
+		const bridge = image((file, at) => {
+			for (const [index, id] of ["BEA01", "NSR02", "TEA01"].entries()) file.ascii(at(3 + index) + 1, id)
+		})
+		// A path table: its root record, then a directory's. The identifier two sectors on is file data, not a descriptor.
+		const plain = image((file, at) => {
+			file.u8(at(3), 1)
+				.u32(at(3) + 2, 20)
+				.u16(at(3) + 6, 1)
+				.u8(at(3) + 10, 4)
+				.u32(at(3) + 12, 21)
+				.u16(at(3) + 16, 1)
+				.ascii(at(3) + 18, "BOOT")
+			file.ascii(at(5) + 1, "NSR02")
+		})
+
+		expect(await readBinaryInfo(sourceOf(bridge), "windows.iso")).toMatchObject({ volume: "CCCOMA_X64", bootable: true, udf: true })
+		expect(await readBinaryInfo(sourceOf(plain), "data.iso")).toMatchObject({ volume: "CCCOMA_X64", bootable: true, udf: false })
+	})
+
 	it("reads nothing from truncated, renamed or hostile input, without throwing", async () => {
 		const pe = peFile()
 		const hostile = new Bytes(0x200).ascii(0, "MZ").u32(0x3c, 0xffffff00).bytes
@@ -379,6 +415,48 @@ describe("the read budget", () => {
 		expect((await source.read(2 * MIB, 100)).length).toBe(100)
 		expect((await source.read(6 * MIB, 100)).length).toBe(0)
 		expect((await source.read(3 * MIB + 10, 2 * MIB)).length).toBe(MIB - 10)
+	})
+
+	it("lists every architecture of a universal Mach-O whose slices lie past the budget", async () => {
+		const cpus = [0x0200000c, 12, 0x0100000c, 0x01000007]
+		const file = new Bytes(0x4000 + cpus.length * 3 * MIB)
+
+		file.u32(0, 0xcafebabe, false).u32(4, cpus.length, false)
+
+		for (const [index, cpu] of cpus.entries()) {
+			const at = 0x4000 + index * 3 * MIB
+
+			file.u32(8 + index * 20, cpu, false)
+				.u32(16 + index * 20, at, false)
+				.u32(20 + index * 20, 3 * MIB, false)
+			machOSlice(file, at, cpu, 2 * MIB, null)
+		}
+
+		const { info } = await readBinaryReading(sourceOf(file.bytes), "app", () => null)
+
+		expect(info).toMatchObject({
+			format: "macho",
+			slices: [{ cpu: "ARM64_32" }, { cpu: "ARM", bits: 32 }, { cpu: "ARM64", bits: 64 }, { cpu: "x86-64", bits: 64 }],
+			kind: "executable",
+			platform: "macOS",
+			signature: { state: "present" }
+		})
+	})
+
+	it("takes a universal Mach-O's facts from the first slice that is one, and nothing when none is", async () => {
+		const bytes = universalFile()
+
+		bytes.fill(0, 0x1000, 0x2000)
+		expect(await readBinaryInfo(sourceOf(bytes), "app")).toMatchObject({
+			slices: [{ cpu: "x86-64", bits: 64 }],
+			kind: "executable",
+			platform: "macOS",
+			signature: { state: "present", der: DER }
+		})
+
+		// A universal static library: its slices are ar archives.
+		bytes.fill(0, 0x2000)
+		expect(await readBinaryInfo(sourceOf(bytes), "lib.dylib")).toBeNull()
 	})
 
 	// 32 slices at one offset, each with 1024 code signature commands of 4 MiB at an unaligned offset.

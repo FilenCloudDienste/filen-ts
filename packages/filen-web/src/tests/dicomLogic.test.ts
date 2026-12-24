@@ -602,6 +602,32 @@ describe("Specific Character Set", () => {
 		expect(dicomText("ISO 2022 IR 100").decode(bytes("M", [0xfc], "ller"), "PN")).toBe("Müller")
 	})
 
+	it("returns to the first sets only where the value representation has a delimiter (PS3.5 6.1.2.5.3)", () => {
+		const hangul = [0xc8, 0xe4, 0xba, 0xce]
+		const korean = (separator: string, ...again: number[]) =>
+			bytes([ESC, 0x24, 0x29, 0x43, ...hangul], separator, [...again, ...hangul])
+		const text = dicomText("\\ISO 2022 IR 149")
+
+		// A person name's delimiters are plain characters in any other text.
+		for (const vr of ["SH", "LO", "ST", "LT", "UC", "UT"]) {
+			for (const plain of ["=", "^", " "]) expect(text.decode(korean(plain), vr)).toBe(`흉부${plain}흉부`)
+		}
+
+		// A backslash separates values, except in text of one value.
+		for (const vr of ["ST", "LT", "UT"]) expect(text.decode(korean("\\"), vr)).toBe("흉부\\흉부")
+
+		for (const vr of ["SH", "LO", "UC", "PN"]) {
+			expect(text.decode(korean("\\"), vr)).toBe("흉부\\ÈäºÎ")
+			expect(text.decode(korean("\\", ESC, 0x24, 0x29, 0x43), vr)).toBe("흉부\\흉부")
+		}
+
+		for (const vr of ["LO", "LT", "PN"]) {
+			for (const delimiter of ["\r", "\n", "\f", "\t"]) expect(text.decode(korean(delimiter), vr)).toBe(`흉부${delimiter}ÈäºÎ`)
+		}
+
+		for (const delimiter of ["^", "="]) expect(text.decode(korean(delimiter), "PN")).toBe(`흉부${delimiter}ÈäºÎ`)
+	})
+
 	it("reads one set for the whole value without extensions, and Latin-1 only when nothing else reads it", () => {
 		expect(dicomText("ISO_IR 144").decode(bytes([0xbf, 0xe0, 0xd8, 0xd2, 0xd5, 0xe2]), "LO")).toBe("Привет")
 		expect(dicomText("ISO_IR 192").decode(bytes("Zoë"), "PN")).toBe("Zoë")

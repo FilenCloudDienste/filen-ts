@@ -1,7 +1,8 @@
 // Text values as Specific Character Set (0008,0005) declares them (PS3.3 C.12.1.1.2, PS3.5 6.1): one character set for
 // the whole value, or ISO 2022 code extensions, whose escape sequences switch the sets G0 and G1 within a value and
-// which return to the first value's sets at each delimiter. Every set is decoded by the platform's own decoders (the
-// WHATWG encodings); Latin-1 is read only when nothing declared can be, and a value that is valid UTF-8 has failed first.
+// which return to the first value's sets at each delimiter its value representation has. Every set is decoded by the
+// platform's own decoders (the WHATWG encodings); Latin-1 is read only when nothing declared can be, and a value that is
+// valid UTF-8 has failed first.
 
 const NO_EXTENSIONS: Readonly<Record<string, string>> = {
 	"ISO_IR 100": "iso-8859-1",
@@ -65,8 +66,17 @@ function initialSets(first: string): Sets {
 }
 
 const ESC = 0x1b
-// CR, LF, FF, TAB, backslash (between values), and a person name's ^ and = (its components and groups).
-const DELIMITERS = new Set([0x0d, 0x0a, 0x0c, 0x09, 0x5c, 0x5e, 0x3d])
+// Where a value returns to its first sets (PS3.5 6.1.2.5.3): CR, LF, FF and TAB in any text; a backslash where it separates
+// values, so not in text of one value (ST, LT, UT); a person name's ^ and = (its components and groups).
+const LINE_DELIMITERS = new Set([0x0d, 0x0a, 0x0c, 0x09])
+const VALUE_DELIMITERS = new Set([...LINE_DELIMITERS, 0x5c])
+const NAME_DELIMITERS = new Set([...VALUE_DELIMITERS, 0x5e, 0x3d])
+
+function delimitersOf(vr: string): ReadonlySet<number> {
+	if (vr === "PN") return NAME_DELIMITERS
+
+	return vr === "ST" || vr === "LT" || vr === "UT" ? LINE_DELIMITERS : VALUE_DELIMITERS
+}
 
 // The set an escape sequence at `at` designates, and how many bytes it takes; null for one this reader does not know
 // (its ESC is then read as a character).
@@ -133,7 +143,7 @@ function decodeRun(set: CodeSet, run: number[]): string {
 	}
 }
 
-function decodeExtended(bytes: Uint8Array, initial: Sets): string {
+function decodeExtended(bytes: Uint8Array, initial: Sets, delimiters: ReadonlySet<number>): string {
 	let { g0, g1 } = initial
 	let text = ""
 	let run: number[] = []
@@ -176,7 +186,7 @@ function decodeExtended(bytes: Uint8Array, initial: Sets): string {
 			// A single-byte G0 reads as ASCII; a delimiter returns both sets to the value's first.
 			push(ASCII, byte)
 
-			if (DELIMITERS.has(byte)) {
+			if (delimiters.has(byte)) {
 				g0 = initial.g0
 				g1 = initial.g1
 			}
@@ -221,7 +231,7 @@ export function dicomText(declared: string | undefined): DicomText {
 	return {
 		decode: (bytes, vr) => {
 			if (!EXTENDED_VRS.has(vr)) return latin1(bytes)
-			if (extended) return decodeExtended(bytes, initial)
+			if (extended) return decodeExtended(bytes, initial, delimitersOf(vr))
 			if (whole !== undefined && whole !== null && !declaredNothing) return decoderFor(whole)?.decode(bytes) ?? latin1(bytes)
 
 			// Nothing declared, or nothing declared that this platform reads: UTF-8 when the value is valid UTF-8, else

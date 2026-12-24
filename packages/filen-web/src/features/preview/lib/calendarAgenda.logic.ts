@@ -108,6 +108,8 @@ const DAY_MS = 86_400_000
 const WEEKDAYS: Readonly<Record<string, number>> = { SU: 0, MO: 1, TU: 2, WE: 3, TH: 4, FR: 5, SA: 6 }
 // Fixed onsets (DTSTARTs and RDATEs) kept per zone: real zones list a handful.
 const MAX_ZONE_ONSETS = 256
+// Occurrences tried back from a time for a rule's last onset: a fifth weekday or 29 February is missing from some years.
+const MAX_ONSET_YEARS = 8
 
 // A yearly observance rule this reads: a month and either its nth weekday, the first of some month days that is a given
 // weekday (BYDAY=SU;BYMONTHDAY=8,…,14), or one fixed day; every `interval` years from the onset's, `count` times at most,
@@ -124,6 +126,8 @@ interface CompiledRule {
 	readonly count: number | null
 	readonly until: number | null
 	readonly startYear: number
+	// The last year COUNT and UNTIL let it reach; Infinity for a rule without an end.
+	readonly lastYear: number
 }
 
 interface CompiledObservance {
@@ -185,13 +189,20 @@ function compileRule(observance: CalendarObservance): CompiledRule | null | unde
 		return undefined
 	}
 
+	const startYear = Number(observance.onset.date.slice(0, 4))
+	const until = rule.until === null ? null : wallMs(rule.until)
+
 	return {
 		month,
 		day,
 		interval: rule.interval,
 		count: rule.count,
-		until: rule.until === null ? null : wallMs(rule.until),
-		startYear: Number(observance.onset.date.slice(0, 4))
+		until,
+		startYear,
+		lastYear: Math.min(
+			rule.count === null ? Infinity : startYear + (rule.count - 1) * rule.interval,
+			until === null ? Infinity : new Date(until + DAY_MS).getUTCFullYear()
+		)
 	}
 }
 
@@ -298,12 +309,25 @@ function latestAtOrBefore(sorted: readonly number[], value: number): number | nu
 }
 
 // An observance's latest onset at or before `wall` (a time in its offset before the onset), `year` being that time's; null
-// when it has none.
+// when it has none. Its rule is tried from its last occurrence by that year backwards, so one that ended counts for every
+// later year.
 function latestOnset(observance: CompiledObservance, wall: number, year: number): number | null {
-	let latest = latestAtOrBefore(observance.fixed, wall)
+	const latest = latestAtOrBefore(observance.fixed, wall)
+	const rule = observance.rule
 
-	for (const at of [yearlyOnset(observance, year), yearlyOnset(observance, year - 1)]) {
-		if (at !== null && at <= wall && (latest === null || at > latest)) latest = at
+	if (rule === null) {
+		return latest
+	}
+
+	const reached = Math.min(year, rule.lastYear)
+	let occurrence = reached - ((reached - rule.startYear) % rule.interval)
+
+	for (let tries = 0; tries < MAX_ONSET_YEARS && occurrence >= rule.startYear; tries++, occurrence -= rule.interval) {
+		const at = yearlyOnset(observance, occurrence)
+
+		if (at !== null && at <= wall) {
+			return latest === null ? at : Math.max(latest, at)
+		}
 	}
 
 	return latest
@@ -312,7 +336,7 @@ function latestOnset(observance: CompiledObservance, wall: number, year: number)
 // The offset (seconds) a file's own zone gives a wall time: the observance whose latest onset is at or before it; before
 // every onset, the earliest observance's offset before it. Onsets are local times in the offset before them, so a time
 // repeated when clocks go back reads as its first occurrence; a time skipped when they go forward reads in the offset
-// before the gap (RFC 5545 §3.3.5). Each observance costs a binary search and two memoised years.
+// before the gap (RFC 5545 §3.3.5). Each observance costs a binary search and a few memoised years.
 export function definedOffset(zone: CompiledZone, wall: number): number | null {
 	const year = new Date(wall).getUTCFullYear()
 	let latest = -Infinity
@@ -477,7 +501,7 @@ export interface AgendaTime {
 	readonly yourMs: number | null
 	// `zone` is one neither the file nor the platform knows: the time is shown as written, not converted.
 	readonly unconverted: boolean
-	// For ordering.
+	// For ordering: the instant, a time without one read on the viewer's own clock; a whole day's as wallMs.
 	readonly sortMs: number
 }
 
@@ -485,6 +509,17 @@ function localDay(instant: number): string {
 	const date = new Date(instant)
 
 	return `${String(date.getFullYear()).padStart(4, "0")}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`
+}
+
+// The instant at which the viewer's own clock reads a wall time (epoch ms read as UTC), years 0-99 included.
+function localInstant(wall: number): number {
+	const fields = new Date(wall)
+	const date = new Date(0)
+
+	date.setFullYear(fields.getUTCFullYear(), fields.getUTCMonth(), fields.getUTCDate())
+	date.setHours(fields.getUTCHours(), fields.getUTCMinutes(), fields.getUTCSeconds(), 0)
+
+	return date.getTime()
 }
 
 // The local wall fields of an instant, as epoch ms read as UTC.
@@ -513,7 +548,7 @@ export function agendaTime(time: CalendarTime, zones: ZoneTable = NO_ZONES): Age
 		zone: differs || unconverted ? time.tzid : null,
 		yourMs: differs ? instant : null,
 		unconverted,
-		sortMs: instant ?? wall
+		sortMs: instant ?? localInstant(wall)
 	}
 }
 

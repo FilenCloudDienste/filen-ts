@@ -163,6 +163,10 @@ describe("agendaTime", () => {
 })
 
 describe("agendaDays", () => {
+	afterEach(() => {
+		vi.unstubAllEnvs()
+	})
+
 	it("orders days, whole days first within one, undated last", () => {
 		const days = agendaDays([
 			entry("undated", null),
@@ -177,6 +181,33 @@ describe("agendaDays", () => {
 			["2024-03-05", ["allday", "morning", "late"]],
 			["", ["undated"]]
 		])
+	})
+
+	it.each(["America/Los_Angeles", "Asia/Tokyo"])(
+		"orders floating, zoned and UTC times of a day by the clock of a viewer in %s",
+		viewer => {
+			vi.stubEnv("TZ", viewer)
+
+			const at0830 = new Date(2024, 6, 15, 8, 30).toISOString()
+			const days = agendaDays([
+				entry("floating 09:00", time("2024-07-15", "09:00:00")),
+				entry("unknown zone 08:15", time("2024-07-15", "08:15:00", { tzid: "Nowhere/Unknown" })),
+				entry("floating 07:00", time("2024-07-15", "07:00:00")),
+				entry("utc 08:30", time(at0830.slice(0, 10), at0830.slice(11, 19), { utc: true })),
+				entry("zoned 08:00", time("2024-07-15", "08:00:00", { tzid: viewer }))
+			])
+
+			expect(days.map(day => [day.day, day.items.map(item => item.entry.summary)])).toEqual([
+				["2024-07-15", ["floating 07:00", "zoned 08:00", "unknown zone 08:15", "utc 08:30", "floating 09:00"]]
+			])
+			expect(days[0]?.items[4]?.time?.shownMs).toBe(Date.UTC(2024, 6, 15, 9))
+		}
+	)
+
+	it("orders floating times of years 0-99 as written", () => {
+		vi.stubEnv("TZ", "America/Los_Angeles")
+
+		expect(new Date(agendaTime(time("0050-03-01", "12:00:00")).sortMs).getFullYear()).toBe(50)
 	})
 })
 
@@ -407,6 +438,123 @@ describe("zones a file defines, compiled", () => {
 
 		// 2020 and 2022 only: every second year, twice.
 		expect(["2020-07-01", "2021-07-01", "2022-07-01", "2024-07-01"].map(offset)).toEqual([1, 0, 1, 0])
+	})
+
+	const offsets = (table: ReturnType<typeof zoneTable>, tzid: string, dates: string[]) =>
+		dates.map(date => (wallMs(time(date, "10:00:00")) - (instantOf(time(date, "10:00:00", { tzid }), table) ?? 0)) / 3_600_000)
+
+	it("keeps an ended rule's last onset for every later year", () => {
+		// The published zone: daylight time from 1948 to 1951 only.
+		const tokyo = zones([
+			"BEGIN:VTIMEZONE",
+			"TZID:Asia/Tokyo",
+			"BEGIN:STANDARD",
+			"TZOFFSETFROM:+091859",
+			"TZOFFSETTO:+0900",
+			"DTSTART:18880101T001859",
+			"END:STANDARD",
+			"BEGIN:DAYLIGHT",
+			"TZOFFSETFROM:+0900",
+			"TZOFFSETTO:+1000",
+			"DTSTART:19480502T000000",
+			"RDATE:19490403T000000",
+			"END:DAYLIGHT",
+			"BEGIN:STANDARD",
+			"TZOFFSETFROM:+1000",
+			"TZOFFSETTO:+0900",
+			"DTSTART:19480912T010000",
+			"RRULE:FREQ=YEARLY;BYMONTH=9;BYMONTHDAY=9,10,11,12,13,14,15;BYDAY=SU;UNTIL=19510908T150000Z",
+			"END:STANDARD",
+			"BEGIN:DAYLIGHT",
+			"TZOFFSETFROM:+0900",
+			"TZOFFSETTO:+1000",
+			"DTSTART:19500507T000000",
+			"RRULE:FREQ=YEARLY;BYMONTH=5;BYMONTHDAY=2,3,4,5,6,7,8;BYDAY=SU;UNTIL=19510505T150000Z",
+			"END:DAYLIGHT",
+			"END:VTIMEZONE"
+		])
+
+		expect(offsets(tokyo, "Asia/Tokyo", ["1950-07-01", "1950-12-01", "1951-07-01", "1951-12-01", "1954-07-01", "2026-12-24"])).toEqual([
+			10, 9, 10, 9, 9, 9
+		])
+
+		const saoPaulo = zones([
+			"BEGIN:VTIMEZONE",
+			"TZID:America/Sao_Paulo",
+			"BEGIN:DAYLIGHT",
+			"DTSTART:20081019T000000",
+			"TZOFFSETFROM:-0300",
+			"TZOFFSETTO:-0200",
+			"RRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=3SU;UNTIL=20171015T030000Z",
+			"END:DAYLIGHT",
+			"BEGIN:STANDARD",
+			"DTSTART:20160221T000000",
+			"TZOFFSETFROM:-0200",
+			"TZOFFSETTO:-0300",
+			"RRULE:FREQ=YEARLY;BYMONTH=2;BYDAY=3SU;UNTIL=20190217T020000Z",
+			"END:STANDARD",
+			"BEGIN:DAYLIGHT",
+			"DTSTART:20181104T000000",
+			"TZOFFSETFROM:-0300",
+			"TZOFFSETTO:-0200",
+			"END:DAYLIGHT",
+			"END:VTIMEZONE"
+		])
+
+		expect(
+			offsets(saoPaulo, "America/Sao_Paulo", ["2017-12-01", "2018-12-01", "2019-06-01", "2020-06-01", "2021-06-01", "2026-12-23"])
+		).toEqual([-2, -2, -3, -3, -3, -3])
+	})
+
+	it("keeps the last onset of a counted rule, of one every few years and of one some years skip", () => {
+		const table = zones([
+			"BEGIN:VTIMEZONE",
+			"TZID:Counted Out",
+			"BEGIN:DAYLIGHT",
+			"DTSTART:20000601T000000",
+			"TZOFFSETFROM:+0000",
+			"TZOFFSETTO:+0100",
+			"RRULE:FREQ=YEARLY;BYMONTH=6;BYMONTHDAY=1;COUNT=5",
+			"END:DAYLIGHT",
+			"BEGIN:STANDARD",
+			"DTSTART:20021001T000000",
+			"TZOFFSETFROM:+0100",
+			"TZOFFSETTO:+0000",
+			"END:STANDARD",
+			"END:VTIMEZONE",
+			"BEGIN:VTIMEZONE",
+			"TZID:Every Fourth",
+			"BEGIN:DAYLIGHT",
+			"DTSTART:20000601T000000",
+			"TZOFFSETFROM:+0000",
+			"TZOFFSETTO:+0100",
+			"RRULE:FREQ=YEARLY;INTERVAL=4;BYMONTH=6;BYMONTHDAY=1",
+			"END:DAYLIGHT",
+			"BEGIN:STANDARD",
+			"DTSTART:20021001T000000",
+			"TZOFFSETFROM:+0100",
+			"TZOFFSETTO:+0000",
+			"END:STANDARD",
+			"END:VTIMEZONE",
+			"BEGIN:VTIMEZONE",
+			"TZID:Leap Day",
+			"BEGIN:DAYLIGHT",
+			"DTSTART:20000229T000000",
+			"TZOFFSETFROM:+0000",
+			"TZOFFSETTO:+0100",
+			"RRULE:FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=29",
+			"END:DAYLIGHT",
+			"BEGIN:STANDARD",
+			"DTSTART:20021001T000000",
+			"TZOFFSETFROM:+0100",
+			"TZOFFSETTO:+0000",
+			"END:STANDARD",
+			"END:VTIMEZONE"
+		])
+
+		expect(offsets(table, "Counted Out", ["2002-12-01", "2003-07-01", "2020-07-01"])).toEqual([0, 1, 1])
+		expect(offsets(table, "Every Fourth", ["2002-12-01", "2003-12-01", "2004-07-01", "2007-07-01"])).toEqual([0, 0, 1, 1])
+		expect(offsets(table, "Leap Day", ["2003-12-01", "2004-07-01", "2007-07-01"])).toEqual([0, 1, 1])
 	})
 
 	it("gives way to the platform's zone when a rule cannot be read, and converts nothing when neither can", () => {
