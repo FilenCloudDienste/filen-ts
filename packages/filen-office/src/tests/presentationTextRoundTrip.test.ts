@@ -14,7 +14,7 @@ import { pptxParts } from "../dom/presentation/engine/open/pptx"
 import type { CorpusManifest } from "../scripts/corpusManifest"
 import { CORPUS_DIR } from "./corpusDir"
 import { body, buildPptx, para, sp, xfrm } from "./pptxFixtures"
-import { Changes, differingParts, openDeck, rebaseSession, saveEdits, slideNode, type OpenedDeck } from "./pptxWriteFixtures"
+import { Changes, differingParts, openDeck, previewParts, rebaseSession, saveEdits, slideNode, type OpenedDeck } from "./pptxWriteFixtures"
 import { editHarness, type EditHarness } from "./presentationEditFixtures"
 import { budget } from "./timing"
 
@@ -392,7 +392,8 @@ describe.skipIf(PRESENT.length === 0)("the text edit set over the corpus", () =>
 					}
 
 					const saved = await saveEdits(h, revision)
-					const changed = (await differingParts(bytes, saved)).filter(name => !name.startsWith("docProps/"))
+					const preview = await previewParts(bytes)
+					const changed = (await differingParts(bytes, saved)).filter(name => !name.startsWith("docProps/") && !preview.has(name))
 
 					if (changed.some(name => !touched.has(name)))
 						failures.push(`${path}: changed ${changed.join(", ")} for ${[...touched].join(", ")}`)

@@ -80,6 +80,22 @@ describe("pptx fresh writer", () => {
 		expect(text(parts.get("ppt/notesSlides/_rels/notesSlide1.xml.rels"))).toContain("../slides/slide1.xml")
 	})
 
+	it("leaves out the source's preview picture, which may show the deck before an edit", async () => {
+		const opened = await openDeck(
+			buildPptx({
+				slides: [{ shapes: sp(2, "Title 1", 'type="title"', "", body(para("Hello"))) }],
+				parts: { "docProps/thumbnail.jpeg": { data: new Uint8Array([0xff, 0xd8, 0xff, 0xd9]), type: "image/jpeg" } },
+				packageRels: [
+					["rId4", "http://schemas.openxmlformats.org/package/2006/relationships/metadata/thumbnail", "docProps/thumbnail.jpeg"]
+				]
+			})
+		)
+		const parts = await partsOf(await fresh(opened.deck, opened.source))
+
+		expect([...parts.keys()].filter(name => /\.jpe?g$/u.test(name))).toEqual([])
+		expect(text(parts.get("_rels/.rels"))).not.toContain("thumbnail")
+	})
+
 	it("is deterministic: the same deck gives the same bytes", async () => {
 		const opened = await openDeck(buildPptx({ slides: [{ shapes: sp(2, "Title 1", 'type="title"', "", body(para("Same"))) }] }))
 

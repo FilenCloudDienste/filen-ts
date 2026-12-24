@@ -79,7 +79,8 @@ export function declareEmbeddedFonts(session: EngineSession, fonts: FontManager,
 				}
 			}
 
-			fonts.embed(family, bold, italic, reader)
+			// Its bytes kept: the page and the jobs worker register the same face (embeddedFaceBytes).
+			fonts.embed(family, bold, italic, reader, true)
 			held.styles.push({ family, bold, italic, slot: "ascii" })
 		}
 	}

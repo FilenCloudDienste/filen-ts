@@ -1,4 +1,13 @@
-import { bytesSource, memorySink, OpcPackage, partKey, PRESENTATION_ZIP_LIMITS, ZipArchive } from "@filen/office/core/opc"
+import { strToU8, unzipSync, zipSync } from "fflate"
+import {
+	bytesSource,
+	memorySink,
+	OpcPackage,
+	partKey,
+	PRESENTATION_ZIP_LIMITS,
+	THUMBNAIL_RELATIONSHIP,
+	ZipArchive
+} from "@filen/office/core/opc"
 import { sameBytes } from "../core/docx/write/bytes"
 import { openPptx, type PptxParts } from "../core/pptx/package"
 import type { DeckChanges, Dirt, PartChanges, Touch } from "../core/presentation/edit/apply"
@@ -418,6 +427,36 @@ export async function differingParts(before: Uint8Array, after: Uint8Array): Pro
 	for (const name of a.keys()) if (!b.has(name)) out.push(name)
 
 	return out
+}
+
+// A deck without its preview picture, which the first edited save drops and no undo gives back: a source an undone deck
+// can be compared with part by part.
+export function withoutPreview(bytes: Uint8Array): Uint8Array {
+	const files = unzipSync(bytes)
+	const rels = text(files["_rels/.rels"])
+	const preview = [...rels.matchAll(/<Relationship\b[^>]*>/gu)].find(([element]) => element.includes(THUMBNAIL_RELATIONSHIP))?.[0]
+
+	if (preview === undefined) return bytes
+
+	const part = (/\bTarget="([^"]*)"/u.exec(preview)?.[1] ?? "").replace(/^\//u, "")
+	const override = new RegExp(`<Override\\b[^>]*"/${part.replaceAll(".", "\\.")}"[^>]*>`, "u")
+
+	files["_rels/.rels"] = strToU8(rels.replace(preview, ""))
+	files["[Content_Types].xml"] = strToU8(text(files["[Content_Types].xml"]).replace(override, ""))
+
+	return zipSync(Object.fromEntries(Object.entries(files).filter(([name]) => name !== part)))
+}
+
+// The entries every edited save of a package with a preview picture changes: the picture, no longer that of the deck, and
+// what names it. None for a package without one.
+export async function previewParts(bytes: Uint8Array): Promise<ReadonlySet<string>> {
+	const previews = (await (await opcOf(bytes)).relationships("")).byType(THUMBNAIL_RELATIONSHIP)
+
+	return new Set(
+		previews.length === 0
+			? []
+			: ["_rels/.rels", "[Content_Types].xml", ...previews.flatMap(({ partName }) => (partName === undefined ? [] : [partName]))]
+	)
 }
 
 // Part names added or changed (as decoded text) between two packages, for rebaseSession, which rebinds only those.

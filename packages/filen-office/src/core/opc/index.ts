@@ -25,8 +25,10 @@ export { isValidPartName, partKey, partNameUri, relationshipsPartName, relativeT
 export {
 	RELATIONSHIPS_NAMESPACE,
 	Relationships,
+	THUMBNAIL_RELATIONSHIP,
 	addRelationships,
 	parseRelationships,
+	removablePreviews,
 	type NewRelationship,
 	type Relationship
 } from "./relationships"

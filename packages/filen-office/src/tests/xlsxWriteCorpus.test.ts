@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
-import { OpcPackage, bytesSource, relationshipsPartName } from "../core/opc/index"
+import { OpcPackage, THUMBNAIL_RELATIONSHIP, bytesSource, relationshipsPartName } from "../core/opc/index"
 import { openXlsx, type XlsxWorkbook } from "../core/xlsx/read/index"
 import { CellKind, type XlsxSheetModel } from "../core/xlsx/model/types"
 import { SIGNATURE_ORIGIN } from "../core/xlsx/write/namespaces"
@@ -11,8 +11,8 @@ import { changedEntries, equalBytes } from "./xlsxWriteFixtures"
 
 // The splice writer over every openable OOXML spreadsheet in the corpus: an unedited save is the source byte for
 // byte; a one-cell edit changes that cell's row alone (every other byte of the sheet part, and every other entry's
-// compressed bytes, as in the source), and either drops a signed package's signature parts with the package relationship and
-// content types naming them; an appended row with a new shared string changes the sheet's tail and the
+// compressed bytes, as in the source), and either drops a package's preview picture and signature parts with the package
+// relationships and content types naming them; an appended row with a new shared string changes the sheet's tail and the
 // shared strings' root tag and end alone. Each edited save reopens with the session's cells.
 
 const KINDS = ["xlsx", "xlsm", "xltx", "xltm"]
@@ -44,8 +44,9 @@ function differing(before: Uint8Array, after: Uint8Array): { from: number; to: n
 	return { from: head, to: before.length - tail }
 }
 
-// The entries of a package's signatures: the origin, every part it reaches and their relationship parts.
-async function signatureEntries(opc: OpcPackage): Promise<string[]> {
+// The entries an edit drops: the package's preview pictures, and its signatures (the origin, every part it reaches and
+// their relationship parts).
+async function droppedEntries(opc: OpcPackage): Promise<string[]> {
 	const entries = new Set<string>()
 	const visit = async (part: string): Promise<void> => {
 		if (entries.has(entryKey(part)) || !opc.has(part)) return
@@ -63,8 +64,10 @@ async function signatureEntries(opc: OpcPackage): Promise<string[]> {
 		}
 	}
 
-	for (const origin of (await opc.relationships("")).byType(SIGNATURE_ORIGIN)) {
-		if (!origin.external && origin.partName !== undefined) await visit(origin.partName)
+	const all = await opc.relationships("")
+
+	for (const { external, partName } of [...all.byType(SIGNATURE_ORIGIN), ...all.byType(THUMBNAIL_RELATIONSHIP)]) {
+		if (!external && partName !== undefined) await visit(partName)
 	}
 
 	return [...entries].sort()
@@ -207,17 +210,22 @@ describe.skipIf(FILES.length === 0)("xlsx splice writer over the corpus", () => 
 			const output = result.bytes as Uint8Array
 			const entries = await changedEntries(bytes, output)
 
-			const signatures = await signatureEntries(workbook.opc)
+			const dropped = await droppedEntries(workbook.opc)
 
-			if (signatures.length === 0) expect(entries, file).toEqual({ changed: [entry.part], added: [], removed: [] })
+			if (dropped.length === 0) expect(entries, file).toEqual({ changed: [entry.part], added: [], removed: [] })
 			else {
 				expect(
 					{ changed: entries.changed.map(entryKey).sort(), added: entries.added, removed: entries.removed.map(entryKey).sort() },
 					file
 				).toEqual({
-					changed: [entryKey(entry.part), "[content_types].xml", "_rels/.rels"].sort(),
+					changed: [
+						entryKey(entry.part),
+						// A preview picture typed by its extension alone has no override to take out.
+						...(entries.changed.some(name => entryKey(name) === "[content_types].xml") ? ["[content_types].xml"] : []),
+						"_rels/.rels"
+					].sort(),
 					added: [],
-					removed: signatures
+					removed: dropped
 				})
 			}
 
@@ -281,7 +289,7 @@ describe.skipIf(FILES.length === 0)("xlsx splice writer over the corpus", () => 
 					written,
 					relationshipsPartName(second.workbookPart),
 					"[Content_Types].xml",
-					...(signatures.length === 0 ? [] : ["_rels/.rels"])
+					...(dropped.length === 0 ? [] : ["_rels/.rels"])
 				]
 					.filter(part => part !== undefined)
 					.map(entryKey)
@@ -291,7 +299,7 @@ describe.skipIf(FILES.length === 0)("xlsx splice writer over the corpus", () => 
 				appendedEntries.changed.filter(name => !allowed.has(entryKey(name))),
 				`${file}: entries changed beyond an appended row`
 			).toEqual([])
-			expect(appendedEntries.removed.map(entryKey).sort(), `${file}: entries removed`).toEqual(signatures)
+			expect(appendedEntries.removed.map(entryKey).sort(), `${file}: entries removed`).toEqual(dropped)
 			expect(appendedEntries.added.map(entryKey), `${file}: entries added`).toEqual(
 				strings === undefined && written !== undefined ? [entryKey(written)] : []
 			)

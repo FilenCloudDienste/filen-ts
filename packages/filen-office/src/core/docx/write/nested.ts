@@ -418,6 +418,8 @@ export interface NestedPlan {
 	inner(index: number): boolean
 	record(index: number, draft: StoryDraft): void
 	readonly nested: NestedStories
+	// The text boxes rewritten so far (`used` goes on counting as the stories holding them are written).
+	readonly written: readonly NestedTextbox[]
 }
 
 // A rewritten text box as a save spliced it: its part, and what each of its container (the branch the model
@@ -431,21 +433,12 @@ export interface NestedTextbox {
 	used: number
 }
 
-// The text boxes the last save writing a part rewrote in it (for gate 2's text box checks).
-const lastWritten = new WeakMap<StoryPart, NestedTextbox[]>()
-
-export function writtenTextboxes(part: StoryPart): readonly NestedTextbox[] {
-	return lastWritten.get(part) ?? []
-}
-
 // Text boxes written with the stories holding them: each text box session is written first, and its draft
 // takes the place of its container, and of the container's copies in the other branches of the
 // mc:AlternateContent around it, wherever the story holding it copies those bytes. A changed text box whose
 // story this save does not write cannot be written (its copies would stay as they were): the save is refused.
 export function planNested(stories: readonly StoryDoc[], ids?: NestedIds): NestedPlan | undefined {
 	const byStory = new Map<number, number>()
-
-	for (const story of stories) lastWritten.delete(story.part)
 
 	stories.forEach((story, index) => byStory.set(story.story.index, index))
 
@@ -484,6 +477,7 @@ export function planNested(stories: readonly StoryDoc[], ids?: NestedIds): Neste
 
 	return {
 		order,
+		written,
 		inner: index => inner.has(index),
 		record(index, draft) {
 			const story = stories[index]
@@ -506,7 +500,8 @@ export function planNested(stories: readonly StoryDoc[], ids?: NestedIds): Neste
 				throw new DocxWriteError("unsupported", `A text box of ${part.name} cannot be written (${copies})`)
 
 			const bytes = draft.out.finish()
-			const textbox: NestedTextbox = {
+
+			written.push({
 				part,
 				splices: [
 					{ from, to, bytes },
@@ -518,13 +513,7 @@ export function planNested(stories: readonly StoryDoc[], ids?: NestedIds): Neste
 				].sort((a, b) => a.from - b.from),
 				bytes,
 				used: 0
-			}
-			const list = lastWritten.get(part)
-
-			written.push(textbox)
-
-			if (list === undefined) lastWritten.set(part, [textbox])
-			else list.push(textbox)
+			})
 		},
 		nested(part, from, to) {
 			let out: NestedSplice[] | undefined

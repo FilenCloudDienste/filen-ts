@@ -1,8 +1,9 @@
 // Text fields (a:fld, ECMA-376 §21.1.2.2.4) as PowerPoint shows them: slidenum is the slide's number, datetime and
 // datetime1–datetime13 the current date and time in the thirteen formats PowerPoint's Date and Time dialog lists,
 // in the order, punctuation and names of the field's language when the host can format it (Intl), else as US English
-// writes them. Every other field type (header and footer text, custom fields, unknown types) shows the text the file
-// stores, as it was last shown.
+// writes them; datetimeFigureOut, the date of PowerPoint's own layouts, is datetime1 ([MS-OI29500] 2.1.1385). Every
+// other field type (header and footer text, custom fields, unknown types) shows the text the file stores, as it was
+// last shown.
 
 export interface FieldContext {
 	// The number the slide shows (the deck's firstSlideNumber counted in).
@@ -97,7 +98,7 @@ function clock24(date: Date, seconds: boolean): string {
 export function fieldText(type: string, stored: string, context: FieldContext, locale = context.locale): string {
 	if (type === "slidenum") return context.slideNumber === undefined ? stored : String(context.slideNumber)
 
-	const match = /^datetime(1[0-3]|[1-9])?$/.exec(type)
+	const match = /^datetime(1[0-3]|[1-9]|FigureOut)?$/.exec(type)
 
 	if (match === null) return stored
 
@@ -105,7 +106,7 @@ export function fieldText(type: string, stored: string, context: FieldContext, l
 
 	if (date === undefined || Number.isNaN(date.getTime())) return stored
 
-	const n = match[1] === undefined ? 1 : Number(match[1])
+	const n = match[1] === undefined || match[1] === "FigureOut" ? 1 : Number(match[1])
 	// US English (and a run with no language) keeps the patterns as ECMA-376 lists them; en-GB and the like go
 	// through Intl for their day-first order.
 	const format = locale === undefined || /^en(?:-US)?$/i.test(locale) ? undefined : formatOf(locale, n)

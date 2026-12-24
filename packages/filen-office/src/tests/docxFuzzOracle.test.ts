@@ -109,6 +109,46 @@ describe("the damage fuzz's independent reader on parts a save leaves out", () =
 		).toEqual(new Set())
 	})
 
+	it("lets the package's preview picture go with its relationship, and nothing else the package relates to", () => {
+		const packageRels = (...relationships: [id: string, type: string, target: string][]): string =>
+			`<Relationships>${relationships.map(([id, type, target]) => `<Relationship Id="${id}" Type="${type}" Target="${target}"/>`).join("")}</Relationships>`
+		const main: [string, string, string] = ["rId1", `${TYPES}/officeDocument`, "word/document.xml"]
+		const preview: [string, string, string] = [
+			"rId2",
+			"http://schemas.openxmlformats.org/package/2006/relationships/metadata/thumbnail",
+			"docProps/thumbnail.emf"
+		]
+		const custom: [string, string, string] = ["rId3", `${TYPES}/custom-properties`, "docProps/custom.xml"]
+		const { "word/media/image1.png": _image, ...withoutImage } = source
+		const packed = {
+			...source,
+			"_rels/.rels": packageRels(main, preview, custom),
+			"docProps/thumbnail.emf": "emf",
+			"docProps/custom.xml": "<Properties/>"
+		}
+
+		expect(droppedParts(view(packed), view({ ...source, "_rels/.rels": packageRels(main) }))).toEqual(
+			new Set(["docProps/thumbnail.emf"])
+		)
+		// The relationship stayed, or the relationships part went.
+		expect(droppedParts(view(packed), view({ ...source, "_rels/.rels": packageRels(main, preview, custom) }))).toEqual(new Set())
+		expect(droppedParts(view(packed), view(source))).toEqual(new Set())
+		// The document shows the picture too.
+		expect(
+			droppedParts(
+				view({
+					...packed,
+					"word/_rels/document.xml.rels": rels(["rId1", "styles", "styles.xml"], ["rId5", "image", "../docProps/thumbnail.emf"])
+				}),
+				view({
+					...withoutImage,
+					"_rels/.rels": packageRels(main, custom),
+					"word/_rels/document.xml.rels": rels(["rId1", "styles", "styles.xml"])
+				})
+			).has("docProps/thumbnail.emf")
+		).toBe(false)
+	})
+
 	it("keeps a part markup still uses, one a relationship still targets, and one nothing pointed at", () => {
 		const { "word/media/image1.png": _image, ...withoutImage } = source
 

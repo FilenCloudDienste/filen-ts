@@ -1,14 +1,10 @@
 import type { Node } from "prosemirror-model"
 import { describe, expect, it } from "vitest"
 import { TextSelection } from "prosemirror-state"
-import {
-	blockPositions,
-	findUnsavableBlocks,
-	revertFeatureUnits,
-	withRevertedUnits,
-	type DocxEditorSession
-} from "@filen/office/core/docx/edit"
-import { nodeText, sessionOf } from "./docxEditFixtures"
+import { blockPositions, findUnsavableBlocks, revertFeatureUnits, withRevertedUnits, DocxEditorSession } from "@filen/office/core/docx/edit"
+import { prepareDocxSave } from "@filen/office/core/docx/write"
+import { joinBytes } from "@filen/office/core/opc"
+import { nodeText, openSpec, sessionOf } from "./docxEditFixtures"
 import { p } from "./docxSynthetic"
 
 const cell = (text: string): string => `<w:tc><w:tcPr><w:tcW w:w="2000" w:type="dxa"/></w:tcPr>${p(text)}</w:tc>`
@@ -236,5 +232,43 @@ describe("edited blocks at save time", () => {
 		expect(await writes([session])).toBe(false)
 		expect(revertFeatureUnits(session, entry.units)).toBe(1)
 		expect(await writes([session])).toBe(true)
+	})
+})
+
+describe("edits made while a save is written", () => {
+	it("defines the styles of the document the save started with, whatever an undo in a pause leaves of them", async () => {
+		const { pkg, context } = await openSpec({ body: BODY })
+		const session = new DocxEditorSession(context)
+
+		session.dispatch(session.state.tr.setSelection(TextSelection.create(session.state.doc, 2)))
+		expect(session.execute({ type: "style.set", style: "heading1" })).toBe(true)
+
+		let pauses = 0
+		const saved = await prepareDocxSave(
+			{ pkg, context, sessions: [session] },
+			{
+				slicing: {
+					now: () => 0,
+					sliceMs: 0,
+					pause: () => {
+						if (++pauses === 1) expect(session.execute({ type: "history.undo" })).toBe(true)
+
+						return Promise.resolve()
+					}
+				}
+			}
+		)
+		const part = async (name: string): Promise<string> => {
+			const change = [...saved.replace, ...saved.add].find(entry => entry.name === name)
+
+			return change === undefined ? "" : new TextDecoder().decode(await joinBytes(change.bytes))
+		}
+
+		expect(pauses).toBeGreaterThan(0)
+		expect(session.missingStyles.size).toBe(0)
+
+		const id = /<w:pStyle w:val="([^"]+)"\/>/.exec(await part("word/document.xml"))?.[1] ?? "none"
+
+		expect(await part("word/styles.xml")).toContain(`w:styleId="${id}"`)
 	})
 })

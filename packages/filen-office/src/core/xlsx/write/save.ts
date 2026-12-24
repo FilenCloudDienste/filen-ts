@@ -7,6 +7,7 @@ import {
 	ZipError,
 	editContentTypes,
 	partKey,
+	removablePreviews,
 	relationshipsPartName,
 	relativeTarget,
 	type ByteSink,
@@ -301,7 +302,10 @@ export async function writeXlsx(input: XlsxSaveInput, slicing?: Slicing): Promis
 		plan.remove.size > 0 ||
 		[...relationshipChanges.values()].some(edit => edit.added.length > 0 || edit.removed.size > 0)
 
-	if (changing) await dropSignatures(opc, plan.remove, () => relationshipEdit("").removed)
+	if (changing) {
+		await dropSignatures(opc, plan.remove, () => relationshipEdit("").removed)
+		await dropThumbnails(opc, plan.remove, () => relationshipEdit("").removed)
+	}
 
 	// The relationships of removed parts go with them, a part added since open and removed again too (a copied sheet
 	// deleted, whose relationships the change log alone holds).
@@ -407,6 +411,42 @@ async function dropSignatures(opc: OpcPackage, remove: Set<string>, packageRemov
 			for (const certificate of await targets(signature, SIGNATURE_CERTIFICATE)) remove.add(certificate)
 		}
 	}
+}
+
+// Removes the package's preview pictures: each is of the workbook before the edit, and the writer cannot draw another.
+// A picture anything else relates to stays, as does one when some relationships cannot be read.
+async function dropThumbnails(opc: OpcPackage, remove: Set<string>, packageRemoved: () => Set<string>): Promise<void> {
+	const relationships = await opc.relationships("")
+	const previews = new Set(removablePreviews(relationships))
+	const parts = new Map<string, string>()
+
+	for (const { id, external, partName } of previews) {
+		packageRemoved().add(id)
+
+		if (!external && partName !== undefined && opc.has(partName)) parts.set(partKey(partName), partName)
+	}
+
+	if (parts.size === 0) return
+
+	for (const relationship of relationships.all)
+		if (!previews.has(relationship) && relationship.partName !== undefined) parts.delete(partKey(relationship.partName))
+
+	for (const { name } of opc.entries()) {
+		const match = /^(.*\/)?_rels\/([^/]+)\.rels$/iu.exec(name)
+
+		if (match === null) continue
+
+		try {
+			for (const { partName } of (await opc.relationships(`${match[1] ?? ""}${match[2] ?? ""}`)).all)
+				if (partName !== undefined) parts.delete(partKey(partName))
+		} catch (error) {
+			if (error instanceof OpcError || error instanceof XmlError || error instanceof ZipError) return
+
+			throw error
+		}
+	}
+
+	for (const part of parts.values()) remove.add(part)
 }
 
 // One past the highest appended shared string and cell format the written sheets' rewritten rows and columns refer

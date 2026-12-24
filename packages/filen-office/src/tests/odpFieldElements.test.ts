@@ -42,7 +42,7 @@ async function content(types: readonly string[]): Promise<string> {
 describe("ODP date and time fields", () => {
 	it("writes the time formats as text:time and the date formats as text:date", async () => {
 		const times = ["datetime10", "datetime11", "datetime12", "datetime13"]
-		const dates = ["datetime", "datetime1", "datetime8", "datetime9"]
+		const dates = ["datetime", "datetime1", "datetime8", "datetime9", "datetimeFigureOut"]
 		const xml = await content([...dates, ...times])
 
 		for (const type of times) expect(xml).toContain(`<text:time>${type}</text:time>`)

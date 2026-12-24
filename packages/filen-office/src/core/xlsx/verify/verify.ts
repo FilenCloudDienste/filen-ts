@@ -1436,31 +1436,28 @@ async function checkStylesPart(
 async function checkRelationships(draft: XlsxDraft, outcome: Outcome): Promise<void> {
 	for (const [name, bytes] of draft.relationships) {
 		const document = parseChecked(name, bytes)
-		const seen = new Set<string>()
+		const source = name.replace(/(^|\/)_rels\/([^/]*)\.rels$/, "$1$2")
+		const opc = draft.input.opc
+		// An id the source part already repeated, and a relationship it had to a part its package lacked, are the
+		// source's, kept as written.
+		const before = opc.has(name) ? await opc.relationships(source) : undefined
+		const seen = new Map<string, number>()
 
 		for (let node = document.firstChildElement(document.documentElement()); node >= 0; node = document.nextSiblingElement(node)) {
 			const id = document.attribute(node, "Id") ?? ""
+			const count = (seen.get(id) ?? 0) + 1
 
-			if (seen.has(id)) fail("relationship", `${name}: relationship ${id} twice`)
+			if (count > 1 && count > (before?.all.filter(was => was.id === id).length ?? 0))
+				fail("relationship", `${name}: relationship ${id} twice`)
 
-			seen.add(id)
+			seen.set(id, count)
 		}
 
-		const source = name.replace(/(^|\/)_rels\/([^/]*)\.rels$/, "$1$2")
-		const opc = draft.input.opc
-		// A relationship the source part already had to a part its package lacked is the source's, kept as written.
-		const before = opc.has(name) ? await opc.relationships(source) : undefined
-		const inherited = (id: string, part: string): boolean => {
-			const was = before?.byId(id)
-
-			return (
-				was !== undefined &&
-				!was.external &&
-				was.partName !== undefined &&
-				partKey(was.partName) === partKey(part) &&
-				!opc.has(part)
-			)
-		}
+		const inherited = (id: string, part: string): boolean =>
+			!opc.has(part) &&
+			before?.all.some(
+				was => was.id === id && !was.external && was.partName !== undefined && partKey(was.partName) === partKey(part)
+			) === true
 
 		for (const relationship of parseRelationships(bytes, source).all) {
 			if (

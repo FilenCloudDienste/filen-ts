@@ -12,7 +12,7 @@ import type { SmartArtInfo } from "../core/smartart/edit"
 import { CORPUS_DIR } from "./corpusDir"
 import { modelVsFile, reopened } from "./modelVsFile"
 import { body, buildPptx, para, sp, xfrm } from "./pptxFixtures"
-import { danglingReferences, differingParts } from "./pptxWriteFixtures"
+import { danglingReferences, differingParts, withoutPreview } from "./pptxWriteFixtures"
 import { image } from "./presentationObjectsFixtures"
 
 // Undo across saves that left a slide's parts out (its slide deleted and saved): every save after it is written, and
@@ -389,7 +389,7 @@ describe("undo across a save is byte for byte", () => {
 		it.skipIf(path !== undefined && !existsSync(path))(
 			`pptx ${deck}: ${name}, saved and undone: the next save writes the source's bytes`,
 			async () => {
-				const source = path === undefined ? spaced() : new Uint8Array(readFileSync(path))
+				const source = path === undefined ? spaced() : withoutPreview(new Uint8Array(readFileSync(path)))
 				const d = await reopened(source, "pptx")
 
 				await review(d.context, d.session.deck.slides[0] as SlideRef)

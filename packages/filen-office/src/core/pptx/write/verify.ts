@@ -304,7 +304,7 @@ export class FinalPackage {
 
 		if (!this.has(rels)) return new Relationships([])
 		// An unchanged relationships part is the base's (parsed once there).
-		if (!this.changed.has(partKey(rels)) && this.base.has(source)) return this.base.relationships(source)
+		if (!this.changed.has(partKey(rels)) && this.isSource(source)) return this.base.relationships(source)
 
 		return parseRelationships(await this.read(rels), source)
 	}
@@ -332,7 +332,12 @@ export class FinalPackage {
 	}
 
 	baseRelationships(source: string): Promise<Relationships> {
-		return this.base.has(source) ? this.base.relationships(source) : Promise.resolve(new Relationships([]))
+		return this.isSource(source) ? this.base.relationships(source) : Promise.resolve(new Relationships([]))
+	}
+
+	// The base has the part, or it is the package itself (""), which is no part.
+	private isSource(source: string): boolean {
+		return source === "" || this.base.has(source)
 	}
 
 	changedNames(): string[] {

@@ -3,6 +3,7 @@ import { XmlError } from "../../xml/errors"
 import {
 	BytePieces,
 	OpcPackage,
+	THUMBNAIL_RELATIONSHIP,
 	partKey,
 	writeZip,
 	type ByteSink,
@@ -511,7 +512,7 @@ function withNamespaces(root: string): string {
 }
 
 // Relationships the fresh writer makes itself (between nodes, to themes and properties) or never carries (a signature
-// is void once the package is written anew).
+// is void once the package is written anew, a preview picture may show the deck before an edit).
 const NODE_KINDS: ReadonlySet<string> = new Set([
 	"slideLayout",
 	"slideMaster",
@@ -527,7 +528,8 @@ const PACKAGE_KINDS: ReadonlySet<string> = new Set([
 	"extended-properties",
 	"extendedProperties",
 	"http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties",
-	"http://schemas.openxmlformats.org/package/2006/relationships/digital-signature/origin"
+	"http://schemas.openxmlformats.org/package/2006/relationships/digital-signature/origin",
+	THUMBNAIL_RELATIONSHIP
 ])
 
 // --- The writer ---
@@ -1235,7 +1237,7 @@ class Fresh {
 		const sourceMain = await this.mainOfSource()
 
 		// What the source's presentation and package relate to that no markup names (comment authors, macros, custom
-		// XML, the thumbnail, custom properties).
+		// XML, custom properties).
 		if (sourceMain !== undefined)
 			await this.carryImplicit(sourceMain, main, await this.source?.package.xml(sourceMain), PRESENTATION_KINDS)
 		if (this.source !== undefined) await this.carryImplicit("", "", undefined, PACKAGE_KINDS)

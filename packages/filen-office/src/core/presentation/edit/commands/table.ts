@@ -56,9 +56,12 @@ export function columnsBox(shape: LayerEdges, col: number, cols: number): { read
 	return { x: shape.flags?.rtl === true ? physicalX(shape, start + width) : start, width }
 }
 
-// The cell under a point of the table (px in the layer's space), as its merged area's origin.
+// The cell under a point of the table (px in the layer's space), as its merged area's origin; undefined outside it.
 export function cellAt(shape: LayerEdges, areas: readonly CellArea[], x: number, y: number): CellRange | undefined {
 	const offset = physicalX(shape, x)
+
+	if (offset < 0 || y < 0) return undefined
+
 	const col = shape.columnEdges.findIndex((edge, k) => k > 0 && offset < edge) - 1
 	const row = shape.rowEdges.findIndex((edge, k) => k > 0 && y < edge) - 1
 

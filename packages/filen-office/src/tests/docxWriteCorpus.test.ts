@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs"
 import { describe, expect, it } from "vitest"
-import { bytesSource, OpcPackage } from "@filen/office/core/opc"
+import { bytesSource, OpcPackage, THUMBNAIL_RELATIONSHIP } from "@filen/office/core/opc"
 import { parseXml } from "@filen/office/core/xml"
 import { buildDocxModel, openDocxPackage } from "@filen/office/core/docx"
 import { DocxEditorSession, openDocxEditContext } from "@filen/office/core/docx/edit"
@@ -151,7 +151,18 @@ describe.skipIf(!existsSync(CORPUS))("docx writer over the real-world corpus", (
 				)
 
 				if (unexpected.length > 0) failures.push(`${name}: unexpected changed parts ${unexpected.join(", ")}`)
-				if (written.zip.entries.length < opened.pkg.opc.zip.entries.length) failures.push(`${name}: entries lost`)
+
+				// The package's preview picture goes with every save that changes the document.
+				const previews = (await opened.pkg.relationships("")).all.flatMap(relationship =>
+					relationship.type === THUMBNAIL_RELATIONSHIP &&
+					relationship.partName !== undefined &&
+					opened?.pkg.has(relationship.partName) === true
+						? [relationship.partName]
+						: []
+				)
+
+				if (result.changedParts.length > 0 && previews.some(preview => written.has(preview))) failures.push(`${name}: preview kept`)
+				if (written.zip.entries.length + previews.length < opened.pkg.opc.zip.entries.length) failures.push(`${name}: entries lost`)
 
 				// Only the edited blocks are new bytes: every other top-level block is one of the source's.
 				const changedBlocks = newBlocks(await opened.pkg.opc.read(opened.pkg.mainPart), await written.read(opened.pkg.mainPart))

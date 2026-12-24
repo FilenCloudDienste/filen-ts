@@ -1,11 +1,12 @@
 import { TextSelection } from "prosemirror-state"
-import { strFromU8, unzipSync } from "fflate"
+import { strFromU8, strToU8, unzipSync, zipSync } from "fflate"
 import { describe, expect, it, vi } from "vitest"
 import type { DocxEditorCommand } from "@filen/office/core/docx/edit"
 import type { PagedEditor } from "@filen/office/core/docx/paged"
 import { saveDocx } from "@filen/office/core/docx/write"
+import { THUMBNAIL_RELATIONSHIP } from "@filen/office/core/opc"
 import { orphanedNotes } from "../core/docx/write/parts/notes"
-import { buildDocx, p, type ExtraPart } from "./docxSynthetic"
+import { buildDocx, p, type ExtraPart, type ExtraRelationship } from "./docxSynthetic"
 import { pagedEditor, settleAll } from "./pagedFixtures"
 
 // What a save leaves out once nothing uses it: the parts of deleted pictures, charts and objects, and of a
@@ -405,5 +406,98 @@ describe("docx save drops a note whose every reference went", () => {
 		expect(text(saved, "word/footnotes.xml")).toContain("note 1<")
 		expect(text(saved, "word/footnotes.xml")).not.toContain("note 2<")
 		editor.dispose()
+	})
+})
+
+describe("docx save drops the package's stale preview picture", () => {
+	const EMF = { name: "docProps/thumbnail.emf", contentType: "image/x-emf", data: new Uint8Array([1, 0, 0, 0, 5]) }
+	const previewed = (thumbnail: ExtraPart, relationships: readonly ExtraRelationship[] = []): Uint8Array =>
+		buildDocx({
+			body: p("Secret") + SECTION(""),
+			settings: "<w:savePreviewPicture/>",
+			parts: [thumbnail],
+			packageRelationships: [{ id: "rIdT", type: THUMBNAIL_RELATIONSHIP, target: thumbnail.name }, ...relationships]
+		})
+
+	it("goes with its relationship and override when the document changed", async () => {
+		const opened = await pagedEditor(previewed(EMF))
+		const session = opened.editor.session
+
+		session.dispatch(session.state.tr.insertText("Public", 1, 7))
+
+		const entries = await save(opened)
+
+		expect(Object.keys(entries)).not.toContain(EMF.name)
+		expect(text(entries, "_rels/.rels")).not.toContain("rIdT")
+		expect(text(entries, "_rels/.rels")).toContain('Id="rId1"')
+		expect(text(entries, "[Content_Types].xml")).not.toContain("thumbnail")
+		expect(text(entries, "word/settings.xml")).toContain("savePreviewPicture")
+		opened.editor.dispose()
+	})
+
+	it("leaves a Default content type, and a picture something else relates to", async () => {
+		const shared = await pagedEditor(
+			previewed({ name: "docProps/preview.png", data: png(8, 8) }, [
+				{ id: "rIdOther", type: "http://example.com/relationships/cover", target: "docProps/preview.png" }
+			])
+		)
+
+		shared.editor.session.dispatch(shared.editor.session.state.tr.insertText("Public", 1, 7))
+
+		const entries = await save(shared)
+
+		expect(Object.keys(entries)).toContain("docProps/preview.png")
+		expect(text(entries, "_rels/.rels")).not.toContain("rIdT")
+		expect(text(entries, "_rels/.rels")).toContain('Id="rIdOther"')
+		expect(text(entries, "[Content_Types].xml")).toContain('<Default Extension="png"')
+		shared.editor.dispose()
+	})
+
+	it("does not keep a file with a part of unreadable relationships from saving", async () => {
+		const opened = await pagedEditor(
+			buildDocx({
+				body: p("Secret") + SECTION(""),
+				parts: [EMF, { name: "customXml/item1.xml", data: "<a/>" }, { name: "customXml/_rels/item1.xml.rels", data: "<broken" }],
+				packageRelationships: [{ id: "rIdT", type: THUMBNAIL_RELATIONSHIP, target: EMF.name }]
+			})
+		)
+
+		opened.editor.session.dispatch(opened.editor.session.state.tr.insertText("Public", 1, 7))
+		expect(text(await save(opened), "word/document.xml")).toContain("Public")
+		opened.editor.dispose()
+	})
+
+	it("stays, as the main part does, when both have one relationship id", async () => {
+		for (const first of [true, false]) {
+			const files = unzipSync(previewed(EMF))
+			const rels = strFromU8(files["_rels/.rels"] ?? new Uint8Array()).replace("rIdT", "rId1")
+			const [main = "", preview = ""] = rels.match(/<Relationship [^>]*>/g) ?? []
+
+			files["_rels/.rels"] = strToU8(first ? rels : rels.replace(main + preview, preview + main))
+
+			const opened = await pagedEditor(zipSync(files))
+
+			opened.editor.session.dispatch(opened.editor.session.state.tr.insertText("Public", 1, 7))
+
+			const entries = await save(opened)
+
+			expect(text(entries, "word/document.xml")).toContain("Public")
+			expect(entries["_rels/.rels"]).toEqual(files["_rels/.rels"])
+			expect(Object.keys(entries)).toContain(EMF.name)
+			opened.editor.dispose()
+		}
+	})
+
+	it("stays in a save that changes nothing", async () => {
+		const bytes = previewed(EMF)
+		const opened = await pagedEditor(bytes)
+
+		await settleAll(opened.editor)
+
+		const result = await saveDocx({ pkg: opened.pkg, context: opened.context, sessions: opened.editor.sessions })
+
+		expect(result.changedParts).toEqual([])
+		expect(result.bytes).toEqual(bytes)
+		opened.editor.dispose()
 	})
 })

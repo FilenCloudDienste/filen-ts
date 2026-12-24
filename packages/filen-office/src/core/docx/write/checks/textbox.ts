@@ -5,7 +5,6 @@ import { partReader, type PartReader } from "../../model/reader"
 import { Ns } from "../../model/namespaces"
 import { canonicalElement } from "../canonical"
 import { DocxVerifyError } from "../failure"
-import { writtenTextboxes } from "../nested"
 import type { CheckInput, CheckedPart, DocxCheck } from "./index"
 
 // Text boxes and mc:AlternateContent. A save never leaves an mc:AlternateContent without the mc:Fallback its
@@ -126,7 +125,8 @@ async function checkFallbacks(input: CheckInput, checked: CheckedPart, part: Sto
 			for (let k = 0; k < trusted.length; k += 4) allowed -= countIn(source, trusted[k + 2] ?? 0, trusted[k + 3] ?? 0)
 		}
 	} else {
-		allowed = input.original.has(checked.name) ? source.length : 0
+		// A part the save creates as a copy of another holds that one's markup.
+		allowed = source.length
 	}
 
 	if (countWritten(written) > allowed)
@@ -192,29 +192,15 @@ function branchBoxes(reader: PartReader, alternate: number): Box[][] {
 	return out
 }
 
-// Each text box the save rewrote stands in every branch it was written into, as written there, and reads the
-// same text in each.
-function checkTextboxes(checked: CheckedPart, part: StoryPart, reader: PartReader): void {
-	const written = writtenTextboxes(part)
+// A text box of an mc:AlternateContent: its version in each branch.
+interface Versions {
+	readonly versions: readonly Box[]
+	// Whether every branch holds one, all with the same text.
+	readonly alike: boolean
+}
 
-	if (written.length === 0) return
-
-	const document = checked.document
-	// Canonical form of each version -> the text box it belongs to.
-	const owner = new Map<string, number>()
-	const found = written.map(() => 0)
-
-	written.forEach((textbox, index) => {
-		for (const splice of textbox.splices) {
-			const box = parsedBox(part, splice.bytes)
-
-			if (box === undefined) throw new DocxVerifyError("malformedPart", `${checked.name}: a rewritten text box does not parse`)
-
-			owner.set(box.canonical, index)
-		}
-	})
-
-	for (let node = 0; node < document.count; node++) {
+function* textboxVersions(reader: PartReader): Generator<Versions> {
+	for (let node = 0; node < reader.document.count; node++) {
 		if (!isMc(reader, node, "AlternateContent")) continue
 
 		// A branch with no text box at all (a picture of the shape) holds no copy of the text.
@@ -222,27 +208,71 @@ function checkTextboxes(checked: CheckedPart, part: StoryPart, reader: PartReade
 		const width = Math.max(0, ...branches.map(boxes => boxes.length))
 
 		for (let k = 0; k < width; k++) {
-			const versions = branches.map(boxes => boxes[k])
-			const index = versions
-				.map(version => (version === undefined ? undefined : owner.get(version.canonical)))
-				.find(entry => entry !== undefined)
+			const versions = branches.flatMap(boxes => boxes[k] ?? [])
 
-			if (index === undefined) continue
-			if (
-				versions.some(
-					version => version === undefined || owner.get(version.canonical) !== index || version.text !== versions[0]?.text
-				)
-			)
-				throw new DocxVerifyError("content", `${checked.name}: a rewritten text box reads differently in its mc:Fallback`)
-
-			found[index] = (found[index] ?? 0) + versions.length
+			yield { versions, alike: versions.length === branches.length && versions.every(version => version.text === versions[0]?.text) }
 		}
 	}
+}
 
-	written.forEach((textbox, index) => {
-		if (textbox.used > 0 && (found[index] ?? 0) < textbox.splices.length && textbox.splices.length > 1)
+// What a text box is known by: its versions' canonical forms together.
+function together(versions: readonly Box[]): string {
+	return versions.map(version => version.canonical).join("\0")
+}
+
+// Each text box the save rewrote stands in every branch it was written into, as written there, and reads the
+// same text in each. Text boxes can read alike, in every branch or only in the fallback (whose copies have no
+// paragraph ids), one the save did not rewrite among them (its branches may differ, when the source's did): one is
+// known by its versions in all branches together.
+function checkTextboxes(input: CheckInput, checked: CheckedPart, part: StoryPart, reader: PartReader): void {
+	const written = (input.changes.textboxes ?? []).filter(textbox => textbox.part === part)
+
+	if (written.length === 0) return
+
+	// Canonical forms of the versions of any of them.
+	const forms = new Set<string>()
+	// A text box's versions together -> how many text boxes the part must hold with them, and holds.
+	const expected = new Map<string, number>()
+	const found = new Map<string, number>()
+
+	for (const textbox of written) {
+		const versions = textbox.splices.map(splice => {
+			const box = parsedBox(part, splice.bytes)
+
+			if (box === undefined) throw new DocxVerifyError("malformedPart", `${checked.name}: a rewritten text box does not parse`)
+
+			forms.add(box.canonical)
+
+			return box
+		})
+
+		if (textbox.used > 0 && versions.length > 1) expected.set(together(versions), (expected.get(together(versions)) ?? 0) + 1)
+	}
+
+	// The source's text boxes whose branches differ, read only once one of the output's does.
+	let unlike: Set<string> | undefined
+
+	for (const { versions, alike } of textboxVersions(reader)) {
+		if (!versions.some(version => forms.has(version.canonical))) continue
+
+		const key = together(versions)
+
+		if (alike) {
+			found.set(key, (found.get(key) ?? 0) + 1)
+
+			continue
+		}
+
+		unlike ??= new Set([...textboxVersions(part.reader)].flatMap(box => (box.alike ? [] : [together(box.versions)])))
+
+		if (!unlike.has(key))
+			throw new DocxVerifyError("content", `${checked.name}: a rewritten text box reads differently in its mc:Fallback`)
+	}
+
+	for (const [key, count] of expected) {
+		if ((found.get(key) ?? 0) < count)
 			throw new DocxVerifyError("content", `${checked.name}: a rewritten text box is missing from a branch`)
-	})
+	}
 }
 
 export const textboxChecks: readonly DocxCheck[] = [
@@ -255,7 +285,7 @@ export const textboxChecks: readonly DocxCheck[] = [
 			const reader = partReader(checked.document)
 
 			await checkFallbacks(input, checked, part, reader)
-			checkTextboxes(checked, part, reader)
+			checkTextboxes(input, checked, part, reader)
 		}
 	}
 ]

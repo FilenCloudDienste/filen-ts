@@ -291,6 +291,103 @@ describe("presentation text commands", () => {
 		expect(body(removed).paragraphs[0]?.runs[0]).toEqual({ kind: "r", text: "Hello world", rPr: { lang: "en-GB" } })
 	})
 
+	it("a caret in a link changes or removes the whole link, whatever its runs' formatting", () => {
+		const url = (href: string) => ({ kind: "url" as const, href })
+		const old = url("https://filen.io")
+		const source: TextBody = {
+			bodyPr: {},
+			paragraphs: [
+				{
+					pPr: {},
+					runs: [
+						{ kind: "r", text: "See ", rPr: {} },
+						{ kind: "r", text: "our ", rPr: { hlinkClick: old } },
+						{ kind: "r", text: "new", rPr: { b: true, hlinkClick: { ...old } } },
+						{ kind: "br", rPr: { hlinkClick: old } },
+						{ kind: "r", text: " site", rPr: { hlinkClick: old } },
+						{ kind: "r", text: "other", rPr: { hlinkClick: url("https://example.com") } }
+					]
+				}
+			]
+		}
+		const links = (next: EditorState): unknown[] =>
+			(body(next, source).paragraphs[0]?.runs ?? []).map(each => [
+				each.kind === "r" ? each.text : each.kind,
+				each.kind !== "opaque" && each.rPr.hlinkClick?.kind === "url" ? each.rPr.hlinkClick.href : undefined
+			])
+		const other = ["other", "https://example.com"]
+
+		// Mid-word, between two words of the link, and at its end (after " site").
+		for (const caret of [7, 9, 18]) {
+			const start = state(source, caret)
+			const changed = run(setHyperlink(url("https://filen.io/new")), start)
+
+			expect(links(changed), String(caret)).toEqual([
+				["See ", undefined],
+				["our ", "https://filen.io/new"],
+				["new", "https://filen.io/new"],
+				["br", "https://filen.io/new"],
+				[" site", "https://filen.io/new"],
+				other
+			])
+			expect(changed.selection.from).toBe(caret)
+			expect(links(run(setHyperlink(undefined), start)), String(caret)).toEqual([
+				["See our ", undefined],
+				["new", undefined],
+				["br", undefined],
+				[" site", undefined],
+				other
+			])
+		}
+
+		// At the link's start the caret has no link, as the dialog shows it, and touches no whole word.
+		expect(setHyperlink(undefined)(state(source, 5))).toBe(false)
+	})
+
+	it("a link with a recoloured word is one link, and the word keeps its colour when the address changes", () => {
+		const old = { kind: "url" as const, href: "https://filen.io" }
+		const source: TextBody = {
+			bodyPr: {},
+			paragraphs: [
+				{
+					pPr: {},
+					runs: [
+						{ kind: "r", text: "Visit ", rPr: { hlinkClick: old } },
+						{ kind: "r", text: "our", rPr: { hlinkClick: { ...old, color: "tx" } } },
+						{ kind: "r", text: " website", rPr: { hlinkClick: old } }
+					]
+				}
+			]
+		}
+		const address = { kind: "url" as const, href: "https://filen.io/new" }
+
+		// In "Visit" and in the recoloured "our".
+		for (const caret of [3, 8]) {
+			const start = state(source, caret)
+
+			expect(body(run(setHyperlink(undefined), start), source).paragraphs[0]?.runs, String(caret)).toEqual([
+				{ kind: "r", text: "Visit our website", rPr: {} }
+			])
+			expect(body(run(setHyperlink(address), start), source).paragraphs[0]?.runs, String(caret)).toEqual([
+				{ kind: "r", text: "Visit ", rPr: { hlinkClick: address } },
+				{ kind: "r", text: "our", rPr: { hlinkClick: { ...address, color: "tx" } } },
+				{ kind: "r", text: " website", rPr: { hlinkClick: address } }
+			])
+		}
+	})
+
+	it("a link only the caret's stored formatting holds is set on the word", () => {
+		const start = state(BODY, 3)
+		const stored = start.apply(
+			start.tr.setStoredMarks([
+				presentationTextSchema.marks["run"]!.create({ rPr: { hlinkClick: { kind: "url", href: "https://filen.io" } } })
+			])
+		)
+		const linked = run(setHyperlink({ kind: "url", href: "https://example.com" }), stored)
+
+		expect(body(linked).paragraphs[0]?.runs.map(each => (each.kind === "r" ? each.text : each.kind))).toEqual(["Hello", " world"])
+	})
+
 	it("reads the selection's shown format where the runs agree", () => {
 		expect(selectionRunProps(state(BODY, 1, 6), BOLD_TITLE)).toMatchObject({ b: true, sz: 4400, lang: "en-GB" })
 		expect(selectionRunProps(state(BODY, 1, 20), BOLD_TITLE)).not.toHaveProperty("sz")

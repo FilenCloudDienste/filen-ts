@@ -193,15 +193,25 @@ export function mapRunProps(defaults: TextDefaults, map: RunMap): TextCommand {
 			to = word.to
 		}
 
-		if (dispatch !== undefined) {
-			const tr = state.tr
-
-			mapRuns(tr, from, to, defaults, map)
-			dispatch(tr.setSelection(selection.map(tr.doc, tr.mapping)))
-		}
+		if (dispatch !== undefined) dispatchRuns(state, dispatch, from, to, defaults, map)
 
 		return true
 	}
+}
+
+// mapRuns over [from, to), the selection kept.
+function dispatchRuns(
+	state: EditorState,
+	dispatch: (tr: Transaction) => void,
+	from: number,
+	to: number,
+	defaults: TextDefaults,
+	map: RunMap
+): void {
+	const tr = state.tr
+
+	mapRuns(tr, from, to, defaults, map)
+	dispatch(tr.setSelection(state.selection.map(tr.doc, tr.mapping)))
 }
 
 export function setRunProps(patch: RunPatch, defaults: TextDefaults = NO_DEFAULTS): TextCommand {
@@ -384,21 +394,74 @@ export function clearFormatting(defaults: TextDefaults = NO_DEFAULTS): TextComma
 	}))
 }
 
-// A link on the selected text: a URL (http, https or mailto; stored as the save proof's classifier reads it,
-// presentationHref) or a slide; undefined removes it.
+// What a run, line break or field links to.
+function linkOf(node: Node | null | undefined): Action | undefined {
+	const rPr = (node?.isText === true ? node.marks.find(mark => mark.type === RUN_MARK)?.attrs["rPr"] : node?.attrs["rPr"]) as
+		| RunProps
+		| null
+		| undefined
+
+	return rPr?.hlinkClick
+}
+
+// The same link, whichever of the two its runs are drawn in: the theme's link colour or their own (Action.color).
+function sameLink(a: Action | undefined, b: Action): boolean {
+	return a !== undefined && sameDigest({ ...a, color: undefined }, { ...b, color: undefined })
+}
+
+// The extent of `link` around a caret: the adjacent runs of the paragraph with the same link, whatever else they are
+// formatted as; undefined when neither side of the caret has it.
+function linkAround($pos: ResolvedPos, link: Action): { readonly from: number; readonly to: number } | undefined {
+	const paragraph = $pos.parent
+	const holds = (index: number): boolean => index >= 0 && index < paragraph.childCount && sameLink(linkOf(paragraph.child(index)), link)
+	const at = $pos.index()
+	// The run the caret is in or before, else the one that ends at it.
+	const inside = holds(at) ? at : $pos.textOffset === 0 && holds(at - 1) ? at - 1 : -1
+
+	if (inside < 0) return undefined
+
+	let first = inside
+	let last = inside
+
+	while (holds(first - 1)) first--
+	while (holds(last + 1)) last++
+
+	return { from: $pos.posAtIndex(first), to: $pos.posAtIndex(last + 1) }
+}
+
+// A link on the selected text (the whole link a caret is in, as caretRunProps shows it; else the word around it): a URL
+// (http, https or mailto; stored as the save proof's classifier reads it, presentationHref) or a slide; undefined
+// removes it. A run whose link is drawn in its own colour keeps that.
 export function setHyperlink(link: Action | undefined, defaults: TextDefaults = NO_DEFAULTS): TextCommand {
 	const action = link === undefined ? undefined : linkable(link)
 
 	if (action === null) return () => false
 
+	const map: RunMap = local => {
+		const { hlinkClick: old, ...rest } = local
+
+		if (action === undefined) return rest
+
+		return { ...rest, hlinkClick: old?.color === undefined ? action : { ...action, color: old.color } }
+	}
+
 	return (state, dispatch) => {
-		if (state.selection.empty && wordAround(state.selection.$from) === undefined) return false
+		const { empty, $from } = state.selection
 
-		return mapRunProps(defaults, local => {
-			const { hlinkClick: _old, ...rest } = local
+		if (empty) {
+			const current = caretRunProps(state).hlinkClick
+			const range = current === undefined ? undefined : linkAround($from, current)
 
-			return action === undefined ? rest : { ...rest, hlinkClick: action }
-		})(state, dispatch)
+			if (range !== undefined) {
+				if (dispatch !== undefined) dispatchRuns(state, dispatch, range.from, range.to, defaults, map)
+
+				return true
+			}
+
+			if (wordAround($from) === undefined) return false
+		}
+
+		return mapRunProps(defaults, map)(state, dispatch)
 	}
 }
 

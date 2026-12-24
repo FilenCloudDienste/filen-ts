@@ -52,6 +52,22 @@ function part(node: SlideNode): string {
 	return node.part
 }
 
+const THUMBNAIL = "http://schemas.openxmlformats.org/package/2006/relationships/metadata/thumbnail"
+
+// A deck with a preview picture of its first slide, which slide 1 shows too when `shared`.
+function previewedDeck(shared = false): Uint8Array {
+	return buildPptx({
+		slides: [
+			{
+				shapes: sp(5, "Box", undefined, xfrm(100, 200, 300, 400), body(para("Box text"))),
+				...(shared ? { rels: [["rId9", "image", "../../docProps/thumbnail.jpeg"]] as const } : {})
+			}
+		],
+		parts: { "docProps/thumbnail.jpeg": { data: new Uint8Array([0xff, 0xd8, 0xff, 0xd9]), type: "image/jpeg" } },
+		packageRels: [["rId4", THUMBNAIL, "docProps/thumbnail.jpeg"]]
+	})
+}
+
 describe("pptx splice writer", () => {
 	it("saves an untouched deck as unchanged, and writes it back byte for byte when forced", async () => {
 		const deck = await opened()
@@ -113,6 +129,94 @@ describe("pptx splice writer", () => {
 		const again = await openDeck(bytes)
 
 		expect((await save(again, new Changes().build())).outcome).toEqual({ kind: "unchanged" })
+	})
+
+	it("drops the preview picture of the deck before the edit, with its relationship and content type", async () => {
+		const deck = await openDeck(previewedDeck())
+		const node = slideNode(deck, 0)
+
+		shapeOf(node, 5).xfrm = { x: 111, y: 222, cx: 333, cy: 444, rot: 0, flipH: false, flipV: false }
+
+		const { outcome, bytes } = await save(deck, new Changes().shape(part(node), 5, { kind: "xfrm" }).build())
+
+		if (outcome.kind !== "written") throw new Error(JSON.stringify(outcome))
+
+		const before = await partsOf(deck.bytes)
+		const after = await partsOf(bytes)
+
+		expect([...before.keys()].filter(name => !after.has(name))).toEqual(["docProps/thumbnail.jpeg"])
+		expect(
+			[...after]
+				.filter(([name, data]) => text(before.get(name)) !== text(data))
+				.map(([name]) => name)
+				.sort()
+		).toEqual(["[Content_Types].xml", "_rels/.rels", "ppt/slides/slide1.xml"])
+		expect(text(after.get("_rels/.rels"))).not.toContain("thumbnail")
+		expect(text(after.get("[Content_Types].xml"))).not.toContain("thumbnail")
+		expect((await openDeck(bytes)).deck.slides).toHaveLength(1)
+	})
+
+	it("keeps a preview picture a slide shows too, no longer the package's preview", async () => {
+		const deck = await openDeck(previewedDeck(true))
+		const node = slideNode(deck, 0)
+
+		shapeOf(node, 5).xfrm = { x: 111, y: 222, cx: 333, cy: 444, rot: 0, flipH: false, flipV: false }
+
+		const { outcome, bytes } = await save(deck, new Changes().shape(part(node), 5, { kind: "xfrm" }).build())
+
+		if (outcome.kind !== "written") throw new Error(JSON.stringify(outcome))
+
+		const after = await partsOf(bytes)
+
+		expect(after.get("docProps/thumbnail.jpeg")).toBeDefined()
+		expect(text(after.get("_rels/.rels"))).not.toContain("thumbnail")
+		expect(text(after.get("[Content_Types].xml"))).toContain("/docProps/thumbnail.jpeg")
+	})
+
+	it("edits a deck whose package relates to parts it lacks, the preview picture among them", async () => {
+		const deck = await openDeck(
+			buildPptx({
+				slides: [{ shapes: sp(5, "Box", undefined, xfrm(100, 200, 300, 400), body(para("Box text"))) }],
+				packageRels: [
+					["rId4", THUMBNAIL, "docProps/thumbnail.jpeg"],
+					["rId5", "custom-properties", "docProps/custom.xml"]
+				]
+			})
+		)
+		const node = slideNode(deck, 0)
+
+		shapeOf(node, 5).xfrm = { x: 111, y: 222, cx: 333, cy: 444, rot: 0, flipH: false, flipV: false }
+
+		const { outcome, bytes } = await save(deck, new Changes().shape(part(node), 5, { kind: "xfrm" }).build())
+
+		if (outcome.kind !== "written") throw new Error(JSON.stringify(outcome))
+
+		const rels = text((await partsOf(bytes)).get("_rels/.rels"))
+
+		expect(rels).not.toContain("thumbnail")
+		expect(rels).toContain("docProps/custom.xml")
+	})
+
+	it("keeps the preview picture when nothing changed, byte for byte", async () => {
+		const deck = await openDeck(previewedDeck())
+		const node = slideNode(deck, 0)
+		const { outcome } = await save(deck, new Changes().shape(part(node), 5, { kind: "node" }).build())
+
+		expect(outcome).toEqual({ kind: "unchanged" })
+
+		const snapshot = await spliceSnapshot({
+			deck: deck.deck,
+			source: deck.source,
+			changes: new Changes().shape(part(node), 5, { kind: "node" }).build(),
+			revision: 1
+		})
+
+		if (snapshot.kind === "refused") throw new Error(snapshot.detail)
+
+		const sink = memorySink()
+
+		await writeSnapshot(snapshot, sink)
+		expect(sink.bytes()).toEqual(deck.bytes)
 	})
 
 	it("replaces exactly the fill group of an edited shape, keeping geometry, line and text by span", async () => {

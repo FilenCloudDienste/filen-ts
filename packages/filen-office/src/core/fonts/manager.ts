@@ -156,13 +156,14 @@ interface EmbeddedFace {
 	readonly metrics: VerticalMetrics
 	// OS/2 fsType: restricted fonts may be drawn but never embedded again.
 	readonly fsType: number
-	// The font data the platform holds, for the realms that draw the same face (counted in the embedded budget).
-	readonly data: Uint8Array
+	// The font data the platform holds, kept only for a face embed() was told to keep it for.
+	readonly data?: Uint8Array
 }
 
 interface EmbeddedSource {
 	readonly key: number
 	readonly read: EmbeddedFontReader
+	readonly keepData: boolean
 	state: "pending" | "loaded" | "failed"
 	load: Promise<void> | null
 }
@@ -338,8 +339,9 @@ export class FontManager {
 	}
 
 	// Declares a face the document embeds for `family`, in the style the document declares it for. It is
-	// read only when prepare() meets text that needs it. A second face for the same style is ignored.
-	embed(family: string, bold: boolean, italic: boolean, read: EmbeddedFontReader): void {
+	// read only when prepare() meets text that needs it. A second face for the same style is ignored. `keepData` holds
+	// its bytes beside the platform's own, for another realm to register it too (embeddedData).
+	embed(family: string, bold: boolean, italic: boolean, read: EmbeddedFontReader, keepData = false): void {
 		this.assertLive()
 
 		const lower = family.toLowerCase()
@@ -358,7 +360,7 @@ export class FontManager {
 			return
 		}
 
-		entry.sources.set(key, { key, read, state: "pending", load: null })
+		entry.sources.set(key, { key, read, keepData, state: "pending", load: null })
 	}
 
 	// Embedded faces that could not be used, with why, in the order they failed (logEmbeddedFontFailures).
@@ -485,7 +487,7 @@ export class FontManager {
 	}
 
 	// The font data of an embedded face this manager registered (the bytes the platform loaded), for another realm to
-	// register the same face; undefined for any other registration.
+	// register the same face; undefined for a face embedded without keepData and for any other registration.
 	embeddedData(registration: FaceRegistration): Uint8Array | undefined {
 		if (registration.source !== "embedded") return undefined
 
@@ -590,7 +592,13 @@ export class FontManager {
 
 			// Counted once the platform holds the face; the queue keeps the next read waiting until then.
 			this.embeddedBytes += data.length
-			entry.faces.push({ weight: bold ? 700 : 400, italic, metrics: font.metrics, fsType: font.fsType, data })
+			entry.faces.push({
+				weight: bold ? 700 : 400,
+				italic,
+				metrics: font.metrics,
+				fsType: font.fsType,
+				...(source.keepData ? { data } : {})
+			})
 			this.registered.push({ ...descriptor, source: "embedded", declaredFamily: entry.name })
 			this.resolved.clear()
 			source.state = "loaded"

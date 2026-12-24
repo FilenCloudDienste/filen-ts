@@ -145,6 +145,11 @@ describe("right-to-left tables", () => {
 		// Past the table's end (its left in a right-to-left table) is no cell, as past a left-to-right table's right.
 		expect(cellAt(shape, areas, -5, 5)).toBeUndefined()
 		expect(cellAt(ltr, areas, 45, 5)).toBeUndefined()
+		// So is before its start and above it.
+		expect(cellAt(ltr, areas, -5, 5)).toBeUndefined()
+		expect(cellAt(ltr, areas, 5, -5)).toBeUndefined()
+		expect(cellAt(shape, areas, 45, 5)).toBeUndefined()
+		expect(cellAt(ltr, areas, 0, 0)?.col).toBe(0)
 		expect(columnsBox(shape, 0, 1)).toEqual({ x: 30, width: 10 })
 		expect(columnsBox(shape, 0, 2)).toEqual({ x: 0, width: 40 })
 		expect(columnsBox(ltr, 1, 1)).toEqual({ x: 10, width: 30 })

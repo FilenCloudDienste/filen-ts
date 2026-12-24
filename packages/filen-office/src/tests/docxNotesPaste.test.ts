@@ -5,10 +5,11 @@ import type { DocxPackage } from "@filen/office/core/docx"
 import { describe, expect, it } from "vitest"
 import { docxSchema, freshSlice, type DocxEditContext } from "@filen/office/core/docx/edit"
 import type { PagedEditor } from "@filen/office/core/docx/paged"
-import { saveDocx, serializeDocx, verifyDocxParts } from "@filen/office/core/docx/write"
+import { saveDocx, serializeDocx, verifyDocxParts, type CheckInput } from "@filen/office/core/docx/write"
 import { sourceCopies } from "../core/docx/edit/session"
 import { storyReviewIndex } from "../core/docx/review/accept"
 import { docxNotes } from "../core/docx/stories/notes"
+import { noteChecks } from "../core/docx/write/checks/notes"
 import { buildDocx, p, type SyntheticDocx } from "./docxSynthetic"
 import { pngHeader } from "./fuzz/ops/drawings"
 import { pageDigest, pagedEditor, savedDigest, settleAll } from "./pagedFixtures"
@@ -150,11 +151,16 @@ describe("pasted note references", () => {
 	}
 })
 
-// A paste of the first paragraph (its note reference) at the end of the body, as the clipboard makes it.
-function pasteFirst(editor: PagedEditor, context: DocxEditContext): boolean {
+// A paste of the first paragraph (its note reference; or the paragraph `index`) at the end of the body, as the
+// clipboard makes it.
+function pasteFirst(editor: PagedEditor, context: DocxEditContext, index = 0): boolean {
 	const body = editor.body.session
 	const doc = body.state.doc
-	const copied = doc.slice(1, doc.child(0).nodeSize - 1)
+	let start = 1
+
+	for (let k = 0; k < index; k++) start += doc.child(k).nodeSize
+
+	const copied = doc.slice(start, start + doc.child(index).nodeSize - 2)
 	const at = doc.content.size - 1
 	const slice = freshSlice(copied, sourceCopies(context), body.story.part.index, body.story.part.index, true)
 	const tr = body.state.tr.replaceRange(at, at, slice).setMeta("uiEvent", "paste")
@@ -381,5 +387,74 @@ describe("pasted and converted notes keep what they hold", () => {
 		expect(await editor.execute({ type: "note.convert" })).toBe(false)
 		expect(body.state.doc).toBe(before)
 		editor.dispose()
+	})
+})
+
+// Producers other than Word write notes parts without separators before the first note, or number real notes
+// from 0 and the separators high.
+describe("notes parts that do not start with Word's separators", () => {
+	const note = (kind: string, id: number, text: string): string =>
+		`<w:${kind} w:id="${id}"><w:p><w:r><w:t>${text}</w:t></w:r></w:p></w:${kind}>`
+	const spec = (kind: "footnote" | "endnote", first: number, before = ""): SyntheticDocx => ({
+		body:
+			[first, first + 1]
+				.map(id => `<w:p><w:r><w:t>Text ${id}</w:t></w:r><w:r><w:${kind}Reference w:id="${id}"/></w:r></w:p>`)
+				.join("") + p("Last"),
+		[`${kind}s`]: before + note(kind, first, "First") + note(kind, first + 1, "Second")
+	})
+	const highSeparators = (kind: string): string =>
+		SEPARATORS.replace(/footnote/g, kind)
+			.replace('"-1"', '"188"')
+			.replace('"0"', '"189"')
+	const saved = async (
+		opened: Awaited<ReturnType<typeof pagedEditor>>,
+		kind: string
+	): Promise<{ notes: string[]; dangling: string[] }> => {
+		const read = await savedParts(opened)
+		const xml = read(`word/${kind}s.xml`)
+		const notes = [...xml.matchAll(new RegExp(`<w:${kind}(?: w:type="[^"]*")? w:id="(-?\\d+)".*?</w:${kind}>`, "g"))]
+		const ids = new Set(notes.map(match => match[1]))
+		const references = [...read("word/document.xml").matchAll(new RegExp(`<w:${kind}Reference w:id="(-?\\d+)"`, "g"))]
+
+		return {
+			notes: notes.map(match => match[0].replace(/<[^>]*>/g, "")).filter(text => text !== ""),
+			dangling: references.map(match => match[1] ?? "").filter(id => !ids.has(id))
+		}
+	}
+
+	for (const kind of ["footnote", "endnote"] as const) {
+		for (const first of [1, 0]) {
+			for (const copied of [0, 1]) {
+				it(`keeps a pasted copy of ${kind} ${first + copied} when the part's first note, ${first}, goes`, async () => {
+					const opened = await pagedEditor(buildDocx(spec(kind, first)))
+					const { editor, context } = opened
+					const body = editor.body.session
+
+					expect(pasteFirst(editor, context, copied)).toBe(true)
+					expect(body.dispatch(body.state.tr.delete(0, body.state.doc.child(0).nodeSize))).toBe(true)
+					expect(await saved(opened, kind)).toEqual({ notes: ["Second", copied === 0 ? "First" : "Second"], dangling: [] })
+					editor.dispose()
+				})
+			}
+		}
+
+		it(`deletes a real ${kind} of id 0, its separators numbered high`, async () => {
+			const opened = await pagedEditor(buildDocx(spec(kind, 0, highSeparators(kind))))
+			const body = opened.editor.body.session
+
+			expect(body.dispatch(body.state.tr.delete(0, body.state.doc.child(0).nodeSize))).toBe(true)
+			expect(await saved(opened, kind)).toEqual({ notes: ["Second"], dangling: [] })
+			opened.editor.dispose()
+		})
+	}
+
+	it("still refuses a save that removes a separator", () => {
+		const input = {
+			ids: (key: string) => (key === "footnote:-1" ? 1 : 0),
+			source: (key: string) => (key === "footnote:-1" || key === "footnote:0" ? 1 : 0),
+			added: () => []
+		} as unknown as CheckInput
+
+		expect(() => noteChecks[0]?.done?.(input)).toThrow(/removed footnote separator 0/)
 	})
 })

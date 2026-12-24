@@ -2,10 +2,10 @@ import { gunzipSync } from "fflate"
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
-import { FontManager } from "../core/fonts/index"
+import { DEFAULT_FONT_LIMITS, FontManager } from "../core/fonts/index"
 import type { Deck } from "../core/presentation/model"
 import type { EngineSession } from "../dom/presentation/engine"
-import { declareEmbeddedFonts, embeddedFontRefusals, loadEmbeddedFaces } from "../dom/presentation/engine/fonts"
+import { declareEmbeddedFonts, embeddedFaceBytes, embeddedFontRefusals, loadEmbeddedFaces } from "../dom/presentation/engine/fonts"
 import { nodeFontAssets } from "./layoutFixtures"
 import { liveHeap } from "./liveHeap"
 
@@ -42,6 +42,50 @@ async function retained(part: (limit: number) => Uint8Array): Promise<{ held: nu
 
 	return { held, refusals }
 }
+
+describe("used embedded fonts", () => {
+	const paddedFont = (): Uint8Array => {
+		const bytes = new Uint8Array(SIZE)
+
+		bytes.set(ARIMO)
+
+		return bytes
+	}
+	const host = { addBytes: () => Promise.resolve(true), addLocal: () => Promise.resolve(false), remove: () => undefined }
+
+	it("are held by the platform alone, still counted in the budget", { timeout: 60_000 }, async () => {
+		const manager = new FontManager(host, nodeFontAssets, { ...DEFAULT_FONT_LIMITS, maxEmbeddedBytes: 3 * SIZE }, "test")
+		const requests = ["One", "Two", "Three", "Four"].map(family => ({ family, bold: false, italic: false, slot: "ascii" as const }))
+		const before = await liveHeap()
+
+		for (const { family } of requests) manager.embed(family, false, false, () => Promise.resolve(paddedFont()))
+
+		await manager.prepare(requests)
+
+		expect((await liveHeap()) - before).toBeLessThan(8 * MiB)
+
+		const embedded = manager.registrations().filter(face => face.source === "embedded")
+
+		expect(embedded.map(face => manager.embeddedData(face))).toEqual([undefined, undefined, undefined])
+		expect(manager.failures()).toMatchObject([{ family: "Four", code: "tooLarge" }])
+		manager.dispose()
+	})
+
+	it("of a deck stay readable for the realms that draw them", async () => {
+		const manager = new FontManager(host, nodeFontAssets, undefined, "test")
+		const engine = {
+			s: 1,
+			deck: { embeddedFonts: [{ typeface: "Deck", regular: "/ppt/fonts/font1.fntdata" }] } as unknown as Deck,
+			onClose: () => undefined
+		} as unknown as EngineSession
+
+		declareEmbeddedFonts(engine, manager, () => Promise.resolve(ARIMO))
+		await loadEmbeddedFaces(engine)
+
+		expect(manager.registrations().map(face => embeddedFaceBytes(engine, face)?.length)).toEqual([ARIMO.length])
+		manager.dispose()
+	})
+})
 
 describe("refused embedded fonts", () => {
 	it("are let go when the platform rejects them", { timeout: 60_000 }, async () => {

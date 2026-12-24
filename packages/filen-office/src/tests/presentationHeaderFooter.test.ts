@@ -297,13 +297,14 @@ describe("Header and Footer", () => {
 			dateFieldPreview("datetime4", new Date(), "fr-FR")
 		])
 		expect(dateFieldFormat("datetime")).toBe("datetime1")
+		expect(dateFieldFormat("datetimeFigureOut")).toBe("datetime1")
 		expect(dateFieldFormat("datetime13")).toBe("datetime13")
 		expect(dateFieldFormat("slidenum")).toBeUndefined()
 		h.close()
 	})
 
-	it("leaves a datetime field as it is when asked for datetime1, the format it shows", async () => {
-		const h = await editHarness(deck(dateField("datetime", "en-GB")), EDIT)
+	it.each(["datetime", "datetimeFigureOut"])("leaves a %s field as it is when asked for datetime1, the format it shows", async type => {
+		const h = await editHarness(deck(dateField(type, "en-GB")), EDIT)
 		const [, , third] = (await slides(h)) as [SlideRef, SlideRef, SlideRef]
 		const revision = sessionEdits(h.session).history.revision
 
@@ -312,7 +313,7 @@ describe("Header and Footer", () => {
 
 		const run = footersOf(h, third)[0]?.text?.paragraphs[0]?.runs[0]
 
-		expect(run?.kind === "fld" ? [run.type, run.text] : undefined).toEqual(["datetime", "x"])
+		expect(run?.kind === "fld" ? [run.type, run.text] : undefined).toEqual([type, "x"])
 		h.close()
 	})
 

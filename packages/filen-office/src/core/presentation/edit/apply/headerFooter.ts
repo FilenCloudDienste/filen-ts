@@ -31,11 +31,14 @@ export const FOOTER_PLACEHOLDERS: readonly FooterPlaceholderType[] = ["dt", "ftr
 
 export const DATE_FIELD = /^datetime(?:1[0-3]|[1-9])?$/
 
-// The Date and Time list's format a date field of `type` shows ("datetime" is "datetime1"); undefined for any other
-// field.
+// The Date and Time list's format a date field of `type` shows ("datetime" and "datetimeFigureOut" are "datetime1");
+// undefined for any other field.
 export function dateFieldFormat(type: string): string | undefined {
-	return DATE_FIELD.test(type) ? (type === "datetime" ? "datetime1" : type) : undefined
+	if (type === "datetime" || type === "datetimeFigureOut") return "datetime1"
+
+	return DATE_FIELD.test(type) ? type : undefined
 }
+
 export const TITLE_LAYOUT = "title"
 
 // A sub-op applied: its inverse and the op as applied. The families its op or its inverse belongs to: a delete's inverse
@@ -141,7 +144,7 @@ function plainText(body: TextBody | undefined): string {
 }
 
 // Whether `body` already shows what `runs` would: a slide number field (any id), a date field of the same format
-// ("datetime" is "datetime1"; in the language asked, when one is), the same text.
+// (dateFieldFormat; in the language asked, when one is), the same text.
 function shows(body: TextBody | undefined, type: FooterPlaceholderType, runs: readonly Run[]): boolean {
 	const all = (body?.paragraphs ?? []).flatMap(paragraph => paragraph.runs)
 

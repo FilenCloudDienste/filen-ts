@@ -8,7 +8,7 @@ import { review } from "../dom/presentation/engine/review"
 import { CORPUS_DIR } from "./corpusDir"
 import { driveSession } from "./odpWriteDrive"
 import { buildPptx } from "./pptxFixtures"
-import { differingParts } from "./pptxWriteFixtures"
+import { differingParts, withoutPreview } from "./pptxWriteFixtures"
 
 // A body set, saved and undone on a deck PowerPoint wrote (self-closed `<a:lstStyle />`, dirty="0" run properties):
 // the next save gives every part back byte for byte, slide text and speaker notes alike.
@@ -47,7 +47,7 @@ describe("undo after a save on PowerPoint-serialised markup", () => {
 
 describe.skipIf(!existsSync(DECK))("undo after a save on a PowerPoint-written deck (corpus)", () => {
 	it("puts a slide shape's text back byte for byte", { timeout: 120_000 }, async () => {
-		const original = new Uint8Array(readFileSync(DECK))
+		const original = withoutPreview(new Uint8Array(readFileSync(DECK)))
 		const s = await driveSession(original, "pptx")
 		let target: { slide: SlideRef; shape: ShapeNode } | undefined
 
@@ -74,7 +74,7 @@ describe.skipIf(!existsSync(DECK))("undo after a save on a PowerPoint-written de
 	})
 
 	it("puts a slide's speaker notes back byte for byte", { timeout: 120_000 }, async () => {
-		const original = new Uint8Array(readFileSync(DECK))
+		const original = withoutPreview(new Uint8Array(readFileSync(DECK)))
 		const s = await driveSession(original, "pptx")
 		let slide: SlideRef | undefined
 

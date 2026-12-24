@@ -111,8 +111,10 @@ export const noteChecks: readonly DocxCheck[] = [
 
 				for (const separator of ["-1", "0"]) {
 					const key = `${kind}:${separator}`
+					// Other producers number a normal note 0: it may go.
+					const normal = `${kind}Normal:${separator}`
 
-					if (input.ids(key) < Math.min(1, input.source(key)))
+					if (input.ids(key) - input.ids(normal) < Math.min(1, input.source(key) - input.source(normal)))
 						throw new DocxVerifyError("content", `The save removed ${kind} separator ${separator}`)
 				}
 			}

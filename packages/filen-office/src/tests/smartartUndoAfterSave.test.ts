@@ -7,6 +7,7 @@ import { review } from "../dom/presentation/engine/review"
 import { CORPUS_DIR } from "./corpusDir"
 import { driveSession } from "./odpWriteDrive"
 import { body, buildPptx, para, sp, xfrm } from "./pptxFixtures"
+import { withoutPreview } from "./pptxWriteFixtures"
 import { diagramRenderer, differingBytes, frameIn, written } from "./smartartDriveFixtures"
 
 // A diagram's layout, style or colours changed and saved (its data and drawing rewritten in their parts), then undone:
@@ -160,7 +161,7 @@ describe("a diagram's layout, style or colours undone after a save", () => {
 
 		for (const kind of Object.keys(CHANGES) as Change[])
 			it.skipIf(!existsSync(path))(`${kind}: ${file} is written back byte for byte`, { timeout: 120_000 }, async () => {
-				const source = new Uint8Array(readFileSync(path))
+				const source = withoutPreview(new Uint8Array(readFileSync(path)))
 				const d = await driveSession(source, "pptx")
 
 				render(d)
@@ -178,7 +179,7 @@ describe("a diagram's layout, style or colours undone after a save", () => {
 				timeout: 120_000
 			},
 			async () => {
-				const source = new Uint8Array(readFileSync(path))
+				const source = withoutPreview(new Uint8Array(readFileSync(path)))
 				const d = await driveSession(source, "pptx")
 
 				render(d)

@@ -1037,12 +1037,16 @@ interface Inbound {
 	readonly owner: string
 	readonly rels: string
 	readonly id: string
+	readonly type: string
 }
+
+const PREVIEW = "http://schemas.openxmlformats.org/package/2006/relationships/metadata/thumbnail"
 
 // The source entries a save may leave out: parts every source relationship to which the save dropped once
 // nothing in its part used it (Word drops such relationships and the parts only they point at), and the
-// relationships parts of parts left out that way, transitively. A part no source relationship targets, or one a
-// relationship of the output still targets, is never among them.
+// relationships parts of parts left out that way, transitively. The package's preview picture goes with its
+// relationship alone: it shows the document as it was before the edit. A part no source relationship targets, or one
+// a relationship of the output still targets, is never among them.
 export function droppedParts(source: PackageView, output: PackageView): Set<string> {
 	const outputNames = new Set(output.names)
 	const inbound = new Map<string, Inbound[]>()
@@ -1060,7 +1064,7 @@ export function droppedParts(source: PackageView, output: PackageView): Set<stri
 			if (view === output) outputIds.set(rels, new Set(relationships.keys()))
 
 			for (const [id, relationship] of relationships)
-				if (!relationship.external) onEdge(targetEntry(owner, relationship.target), { owner, rels, id })
+				if (!relationship.external) onEdge(targetEntry(owner, relationship.target), { owner, rels, id, type: relationship.type })
 		}
 	}
 
@@ -1089,6 +1093,7 @@ export function droppedParts(source: PackageView, output: PackageView): Set<stri
 	// Whether the save dropped `edge` once nothing in its part used it, or left out the part it belongs to.
 	const unused = (edge: Inbound): boolean => {
 		if (allowed.has(edge.owner)) return true
+		if (edge.owner === "" && edge.type === PREVIEW) return outputIds.get(edge.rels)?.has(edge.id) === false
 		if (!outputNames.has(edge.owner) || outputIds.get(edge.rels)?.has(edge.id) === true) return false
 
 		return used(source, edge.owner).has(edge.id) && !used(output, edge.owner).has(edge.id)

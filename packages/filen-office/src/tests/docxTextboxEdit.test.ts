@@ -3,7 +3,8 @@ import { NodeSelection, TextSelection } from "prosemirror-state"
 import { describe, expect, it } from "vitest"
 import { DocxEditorSession, docxSchema } from "@filen/office/core/docx/edit"
 import type { PagedEditor } from "@filen/office/core/docx/paged"
-import { DocxVerifyError, saveDocx, type CheckInput } from "@filen/office/core/docx/write"
+import { DocxVerifyError, prepareDocxSave, saveDocx, serializeDocx, type CheckInput } from "@filen/office/core/docx/write"
+import { joinBytes } from "@filen/office/core/opc"
 import { parseXml } from "@filen/office/core/xml"
 import { textboxChecks } from "../core/docx/write/checks/textbox"
 import { textboxCopies } from "../core/docx/write/nested"
@@ -18,12 +19,15 @@ const FIXTURES = new URL("./fixtures/", import.meta.url).pathname
 
 // ---- documents -------------------------------------------------------------------------------------------
 
-function content(text: string): string {
-	return `<w:txbxContent><w:p><w:r><w:t>${text}</w:t></w:r></w:p></w:txbxContent>`
+function content(text: string, paraId?: string): string {
+	return `<w:txbxContent><w:p${paraId === undefined ? "" : ` w14:paraId="${paraId}"`}><w:r><w:t>${text}</w:t></w:r></w:p></w:txbxContent>`
 }
 
 // A text box as Word 16 writes one: a wps shape in mc:Choice, the same content in the VML of mc:Fallback.
-function textbox(text: string, options: { fallbackText?: string; linkedId?: string; fallback?: boolean } = {}): string {
+function textbox(
+	text: string,
+	options: { fallbackText?: string; linkedId?: string; fallback?: boolean; paraId?: string | undefined } = {}
+): string {
 	const choice =
 		'<w:drawing><wp:anchor distT="0" distB="0" distL="114300" distR="114300" simplePos="0" relativeHeight="251659264" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1">' +
 		'<wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="column"><wp:posOffset>0</wp:posOffset></wp:positionH>' +
@@ -32,13 +36,13 @@ function textbox(text: string, options: { fallbackText?: string; linkedId?: stri
 		'<wp:docPr id="3" name="Text Box 3"/><wp:cNvGraphicFramePr/>' +
 		'<a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvSpPr txBox="1"/>' +
 		'<wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="2743200" cy="914400"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></wps:spPr>' +
-		`<wps:txbx${options.linkedId === undefined ? "" : ` id="${options.linkedId}"`}>${content(text)}</wps:txbx><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing>`
+		`<wps:txbx${options.linkedId === undefined ? "" : ` id="${options.linkedId}"`}>${content(text, options.paraId)}</wps:txbx><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing>`
 
 	if (options.fallback === false) return `<w:r>${choice}</w:r>`
 
 	const fallback =
 		'<w:pict><v:shape id="Text Box 3" o:spid="_x0000_s1026" type="#_x0000_t202" style="position:absolute;margin-left:0;margin-top:0;width:216pt;height:72pt;z-index:251659264">' +
-		`<v:textbox>${content(options.fallbackText ?? text)}</v:textbox><w10:wrap type="square"/></v:shape></w:pict>`
+		`<v:textbox>${content(options.fallbackText ?? text, options.paraId)}</v:textbox><w10:wrap type="square"/></v:shape></w:pict>`
 
 	return `<w:r><mc:AlternateContent><mc:Choice Requires="wps">${choice}</mc:Choice><mc:Fallback>${fallback}</mc:Fallback></mc:AlternateContent></w:r>`
 }
@@ -302,7 +306,194 @@ describe("docx text box content controls", () => {
 	})
 })
 
+// The text of the only paragraph of the text box `index` replaced ("" empties it).
+function setBox(editor: PagedEditor, index: number, text: string): void {
+	enterBox(editor, index)
+
+	const { tr, doc } = editor.session.state
+
+	editor.dispatch(text === "" ? tr.delete(1, doc.content.size - 1) : tr.insertText(text, 1, doc.content.size - 1))
+	editor.exitStory()
+}
+
+describe("docx text boxes that read alike", () => {
+	const PARA_IDS = ["1A2B3C01", "1A2B3C02"]
+	const cases = [true, false].flatMap(ids => [true, false].map(together => ({ ids, together })))
+	const twoBoxes = (ids: boolean, together: boolean): Uint8Array => {
+		const [one, two] = PARA_IDS.map((paraId, index) => textbox(`Box ${index}`, { paraId: ids ? paraId : undefined }))
+
+		return docx(
+			together
+				? `<w:p>${one ?? ""}${two ?? ""}<w:r><w:t>Body</w:t></w:r></w:p>`
+				: `<w:p>${one ?? ""}<w:r><w:t>Body</w:t></w:r></w:p><w:p>${two ?? ""}<w:r><w:t>Body</w:t></w:r></w:p>`
+		)
+	}
+	const texts = (xml: string): string[] => boxes(xml).map(box => box.replace(/<[^>]*>/g, ""))
+
+	for (const { ids, together } of cases) {
+		const where = `${ids ? "with" : "without"} paragraph ids, in ${together ? "one paragraph" : "two paragraphs"}`
+
+		for (const text of ["Yes", ""]) {
+			it(`saves two boxes ${text === "" ? "emptied" : "given one text"}, ${where}`, async () => {
+				const { editor, pkg } = await pagedEditor(twoBoxes(ids, together))
+
+				setBox(editor, 0, text)
+				setBox(editor, 1, text)
+				expect(texts(await documentXml(await save(editor, pkg)))).toEqual([text, text, text, text])
+				editor.dispose()
+			})
+		}
+
+		it(`saves a box made to read like one an earlier save wrote, ${where}`, async () => {
+			const first = await pagedEditor(twoBoxes(ids, together))
+
+			setBox(first.editor, 0, "Yes")
+
+			const saved = await save(first.editor, first.pkg)
+
+			first.editor.dispose()
+
+			const { editor, pkg } = await pagedEditor(saved)
+
+			setBox(editor, 1, "Yes")
+			expect(texts(await documentXml(await save(editor, pkg)))).toEqual(["Yes", "Yes", "Yes", "Yes"])
+			editor.dispose()
+		})
+	}
+
+	it("tells a box whose branches are alike from one that only its fallback reads like", async () => {
+		// The second box has a paragraph id, the first none: the first's branches are both the second's fallback.
+		const { editor, pkg } = await pagedEditor(docx(`<w:p>${textbox("Box 0", { paraId: "1A2B3C01" })}${textbox("Box 1")}</w:p>`))
+
+		setBox(editor, 0, "Yes")
+		setBox(editor, 1, "Yes")
+		expect(texts(await documentXml(await save(editor, pkg)))).toEqual(["Yes", "Yes", "Yes", "Yes"])
+		editor.dispose()
+	})
+
+	for (const text of ["Yes", ""]) {
+		it(`saves a box ${text === "" ? "emptied" : "given text"} that one branch of an untouched box already holds`, async () => {
+			// As a program leaves a box it filled in one branch only.
+			for (const branches of [
+				[text, "{{answer}}"],
+				["{{answer}}", text]
+			] as const) {
+				const untouched = textbox(branches[0], { fallbackText: branches[1] }).replace("<w:r><w:t></w:t></w:r>", "")
+				const { editor, pkg } = await pagedEditor(docx(`<w:p>${untouched}${textbox("Box 1")}<w:r><w:t>Body</w:t></w:r></w:p>`))
+
+				setBox(editor, 1, text)
+
+				const saved = await documentXml(await save(editor, pkg))
+
+				expect(saved).toContain(untouched)
+				expect(texts(saved).slice(2)).toEqual([text, text])
+				editor.dispose()
+			}
+		})
+	}
+})
+
+describe("overlapping writes of an edited text box", () => {
+	for (const typed of [false, true]) {
+		it(`writes both${typed ? ", with typing in the box between their starts" : ""}`, async () => {
+			const written = async (prepared: ReturnType<typeof prepareDocxSave>): Promise<string[]> => {
+				const part = (await prepared).replace.find(change => change.name === "word/document.xml")
+
+				return part === undefined ? [] : boxes(decoder.decode(await joinBytes(part.bytes))).map(box => box.replace(/<[^>]*>/g, ""))
+			}
+
+			// The second write runs whole in the first's first pause, then in its second, and so on.
+			for (let at = 1; ; at++) {
+				const { editor, pkg } = await pagedEditor(BOXED)
+				let second: ReturnType<typeof prepareDocxSave> | undefined
+				let pauses = 0
+
+				setBox(editor, 0, "One")
+				await settleAll(editor)
+
+				const input = { pkg, context: editor.body.session.context, sessions: editor.sessions }
+				const pause = async (): Promise<void> => {
+					if (++pauses !== at) return
+					if (typed) setBox(editor, 0, "Two")
+
+					second = prepareDocxSave(input)
+					await second.catch(() => undefined)
+				}
+
+				expect(await written(prepareDocxSave(input, { slicing: { now: () => 0, sliceMs: 0, pause } }))).toEqual(["One", "One"])
+
+				if (second !== undefined) expect(await written(second)).toEqual(typed ? ["Two", "Two"] : ["One", "One"])
+
+				editor.dispose()
+
+				if (second === undefined) {
+					expect(at).toBeGreaterThan(2)
+
+					break
+				}
+			}
+		})
+	}
+})
+
 describe("docx text box checks", () => {
+	it("lets a part the save creates keep what the markup it was copied from lacks, and no more", async () => {
+		const bare = '<w:p><w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:t>x</w:t></mc:Choice></mc:AlternateContent></w:r></w:p>'
+		const source = await openBytes(docx(bare))
+		const part = source.model.parts[0]
+
+		if (part === undefined) throw new Error("no part")
+
+		const check = async (body: string): Promise<void> => {
+			await textboxChecks[0]?.part?.({ original: source.pkg, context: source.context, changes: {} } as unknown as CheckInput, {
+				name: "word/header9.xml",
+				part,
+				document: parseXml(new TextEncoder().encode(`<w:document ${NS}><w:body>${body}</w:body></w:document>`)),
+				skeleton: false
+			})
+		}
+
+		await expect(check(bare)).resolves.toBeUndefined()
+		await expect(check(bare + bare)).rejects.toThrow(/lost its mc:Fallback/)
+	})
+
+	it("refuses a rewritten text box that reads differently in its fallback, or is missing from a branch", async () => {
+		const { editor, pkg } = await pagedEditor(BOXED)
+
+		setBox(editor, 0, "Yes")
+		await settleAll(editor)
+
+		const context = editor.body.session.context
+		const changes = await serializeDocx({ pkg, context, sessions: editor.sessions })
+		const change = changes.replace.find(entry => entry.name === "word/document.xml")
+		const part = context.model.parts[0]
+
+		if (change === undefined || part === undefined) throw new Error("no document")
+
+		const xml = decoder.decode(await joinBytes(change.bytes))
+		const check = async (text: string): Promise<void> => {
+			await textboxChecks[0]?.part?.({ original: pkg, context, changes } as unknown as CheckInput, {
+				name: part.name,
+				part,
+				document: parseXml(new TextEncoder().encode(text)),
+				skeleton: false
+			})
+		}
+		const inFallback = (from: string, to: string): string => {
+			const at = xml.lastIndexOf(from)
+
+			return xml.slice(0, at) + to + xml.slice(at + from.length)
+		}
+
+		await expect(check(xml)).resolves.toBeUndefined()
+		await expect(check(inFallback("<w:t>Yes</w:t>", "<w:t>No</w:t>"))).rejects.toThrow(/reads differently in its mc:Fallback/)
+		await expect(check(inFallback("<w:p><w:r><w:t>Yes", '<w:p w:rsidR="00AB12CD"><w:r><w:t>Yes'))).rejects.toThrow(
+			/missing from a branch/
+		)
+		await expect(check(xml.replace(/<mc:AlternateContent>.*<\/mc:AlternateContent>/, ""))).rejects.toThrow(/missing from a branch/)
+		editor.dispose()
+	})
+
 	it("refuses a rewritten mc:AlternateContent that lost its fallback", async () => {
 		const source = await openBytes(BOXED)
 		const part = source.model.parts[0]

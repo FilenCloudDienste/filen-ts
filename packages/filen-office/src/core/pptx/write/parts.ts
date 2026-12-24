@@ -2,6 +2,9 @@ import { relationshipKind } from "../../docx/index"
 import {
 	CONTENT_TYPES_PART,
 	ContentTypes,
+	OpcError,
+	removablePreviews,
+	ZipError,
 	editContentTypes,
 	joinBytes,
 	partKey,
@@ -17,7 +20,7 @@ import { DEFLATE_HELD, storedByType } from "../../opc/mediaPolicy"
 import { formerName, issuedNames, noteFormerName, noteIssuedNames } from "../../presentation/issuedNames"
 import { PresentationError } from "../../presentation/model"
 import { noteRestoredMedia } from "../../presentation/restoredMedia"
-import { XmlEditor, decodeUtf8, encodeUtf8, escapeAttribute, parseXml, type XmlDocument } from "../../xml/index"
+import { XmlEditor, XmlError, decodeUtf8, encodeUtf8, escapeAttribute, parseXml, type XmlDocument } from "../../xml/index"
 import type { PartsApi, PptxPartKind } from "./types"
 
 // The package as a save edits it: names for new parts, relationships with their ids, content types, and the
@@ -942,7 +945,8 @@ export class PackageWriter {
 		let edit = this.relationshipEdits.get(key)
 
 		if (edit === undefined) {
-			const base = this.added.has(key) || !this.opc.has(source) ? [] : (await this.opc.relationships(source)).all
+			// "" is the package itself, which is no part.
+			const base = this.added.has(key) || (source !== "" && !this.opc.has(source)) ? [] : (await this.opc.relationships(source)).all
 
 			edit = new RelationshipsEdit(
 				this.opc.entry(source)?.name ?? source,
@@ -1649,6 +1653,36 @@ export class PackageWriter {
 		this.patches.clear()
 	}
 
+	// The base package's preview pictures go with a save that changes anything: each is of the deck before the edit, and
+	// the writer cannot draw another. A picture another part relates to stays, as does one the history names and one when
+	// some relationships cannot be read. Returns the package's relationships without them (undefined: it has none).
+	private async dropThumbnails(): Promise<RelationshipsEdit | undefined> {
+		const thumbnails = removablePreviews(await this.opc.relationships(""))
+
+		if (thumbnails.length === 0) return undefined
+
+		const edit = await this.loadRelationships("")
+
+		for (const thumbnail of thumbnails) edit.remove(thumbnail.id)
+
+		const parts = thumbnails.flatMap(({ external, partName }) => (external || partName === undefined ? [] : [partName]))
+
+		try {
+			const live = [...this.liveRelationships(await this.everyRelationship()).values()].flatMap(({ all }) => all)
+
+			for (const part of parts) {
+				const key = partKey(part)
+
+				if (this.kept.has(key) || this.held.has(key)) continue
+				if (!live.some(relationship => !relationship.external && partKey(relationship.target) === key)) this.remove(part)
+			}
+		} catch (error) {
+			if (!(error instanceof OpcError || error instanceof XmlError || error instanceof ZipError)) throw error
+		}
+
+		return edit
+	}
+
 	// The zip changes of everything edited: spliced and replaced parts, relationships, content types.
 	async changes(): Promise<{ readonly changes: ZipChanges; readonly copies: number }> {
 		await this.applyPatches()
@@ -1708,6 +1742,14 @@ export class PackageWriter {
 			if (!edit.changed) continue
 
 			await replaceIfChanged(partKey(relsEntry.name), edit.serialize(await this.opc.read(relsEntry.name)))
+		}
+
+		if (replace.length > 0 || add.length > 0 || this.removed.size > 0) {
+			const edit = await this.dropThumbnails()
+			const entry = this.opc.entry(relationshipsPartName(""))
+
+			if (edit !== undefined && entry !== undefined)
+				await replaceIfChanged(partKey(entry.name), edit.serialize(await this.opc.read(entry.name)))
 		}
 
 		for (const key of this.removed) {

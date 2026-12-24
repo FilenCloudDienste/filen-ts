@@ -17,6 +17,7 @@ import {
 	danglingReferences,
 	openDeck,
 	partsOf,
+	previewParts,
 	rebaseSession,
 	save,
 	saveEdits,
@@ -27,7 +28,8 @@ import {
 import { editHarness, type EditHarness } from "./presentationEditFixtures"
 
 // The splice writer over every unencrypted OOXML presentation of the frozen corpus: an untouched save is unchanged,
-// a forced rewrite with no ops is byte-identical, a one-shape edit changes only its slide part, and the shape and slide edit set
+// a forced rewrite with no ops is byte-identical, a one-shape edit changes only its slide part (and drops the package's
+// preview picture, with its relationship and content type), and the shape and slide edit set
 // passes gate 2 with its edits read back and a second save identical; through the edit session, a slide duplicated
 // and its original deleted leaves no dangling reference, and slides added and duplicated by a save are edited and
 // saved again after its rebase. With FILEN_OFFICE_PPTX_WRITE_OUT set, every output is written there for the Open XML
@@ -127,7 +129,7 @@ describe.skipIf(PRESENT.length === 0)("pptx splice writer over the corpus", () =
 		}
 	)
 
-	it("changes only the slide part of a one-shape edit (copies = n − 1)", { timeout: budget(300_000) }, async ({ task }) => {
+	it("changes only the slide part of a one-shape edit, less a stale preview picture", { timeout: budget(300_000) }, async ({ task }) => {
 		const failures: string[] = []
 		let edited = 0
 		let skipped = 0
@@ -173,9 +175,18 @@ describe.skipIf(PRESENT.length === 0)("pptx splice writer over the corpus", () =
 			const before = await partsOf(opened.bytes)
 			const after = await partsOf(bytes)
 			const changed = [...after].filter(([name, data]) => text(before.get(name)) !== text(data)).map(([name]) => name)
+			const removed = [...before.keys()].filter(name => !after.has(name))
+			const preview = await previewParts(opened.bytes)
+			const own = changed.filter(name => !preview.has(name))
 
-			if (changed.length !== 1 || changed[0] !== target.node.part.slice(1) || after.size !== before.size)
-				failures.push(`${path}: changed ${changed.join(", ")}`)
+			if (
+				own.length !== 1 ||
+				own[0] !== target.node.part.slice(1) ||
+				removed.some(name => !preview.has(name)) ||
+				after.size !== before.size - removed.length ||
+				(await previewParts(bytes)).size > 0
+			)
+				failures.push(`${path}: changed ${changed.join(", ")}, removed ${removed.join(", ")}`)
 			else edited++
 		})
 

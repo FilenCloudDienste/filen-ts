@@ -696,6 +696,8 @@ describe("text fields", () => {
 		expect(fieldText("slidenum", "‹#›", { slideNumber: 7 })).toBe("7")
 		expect(fieldText("slidenum", "‹#›", {})).toBe("‹#›")
 		expect(fieldText("datetime1", "x", { now })).toBe("10/26/2026")
+		expect(fieldText("datetimeFigureOut", "1/2/2020", { now })).toBe("10/26/2026")
+		expect(fieldText("datetimeFigureOut", "stored", {})).toBe("stored")
 		expect(fieldText("datetime2", "x", { now })).toBe("Monday, October 26, 2026")
 		expect(fieldText("datetime5", "x", { now })).toBe("26-Oct-26")
 		expect(fieldText("datetime8", "x", { now })).toBe("10/26/2026 2:05 PM")

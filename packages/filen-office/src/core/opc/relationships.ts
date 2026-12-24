@@ -3,6 +3,8 @@ import { OpcError } from "./errors"
 import { resolvePartName } from "./partNames"
 
 export const RELATIONSHIPS_NAMESPACE = "http://schemas.openxmlformats.org/package/2006/relationships"
+// The package's preview picture, of the document as its writer last drew it (ECMA-376 Part 2, Thumbnails).
+export const THUMBNAIL_RELATIONSHIP = `${RELATIONSHIPS_NAMESPACE}/metadata/thumbnail`
 
 export interface Relationship {
 	readonly id: string
@@ -35,6 +37,14 @@ export class Relationships {
 	byType(type: string): Relationship[] {
 		return this.all.filter(relationship => relationship.type === type)
 	}
+}
+
+// The package's relationships to preview pictures that a save can drop: removing one by its id takes every relationship
+// with that id, so one that shares it (invalid, but read) stays.
+export function removablePreviews({ all }: Relationships): Relationship[] {
+	return all.filter(
+		preview => preview.type === THUMBNAIL_RELATIONSHIP && all.every(other => other === preview || other.id !== preview.id)
+	)
 }
 
 // Relationships of `sourcePart` ("" for the package) from its .rels part.

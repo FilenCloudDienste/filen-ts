@@ -103,6 +103,81 @@ describe("xlsx splice writer", () => {
 		expect(equalBytes(await saved(workbook), source)).toBe(true)
 	})
 
+	it("drops the preview picture of the workbook before the edit, and keeps it when nothing changed", async () => {
+		const type = "http://schemas.openxmlformats.org/package/2006/relationships/metadata/thumbnail"
+		const previewed = (shared = false): Uint8Array =>
+			buildFixture({
+				sheets: [
+					{ name: "One", body: '<sheetData><row r="1"><c r="B1"><v>1.5</v></c></row></sheetData>' },
+					{
+						name: "Two",
+						...(shared ? { rels: `<Relationship Id="rId1" Type="${R}/image" Target="../../docProps/thumbnail.wmf"/>` } : {})
+					}
+				],
+				parts: { "docProps/thumbnail.wmf": { text: "picture", type: "image/x-wmf" } },
+				packageRelationships: `<Relationship Id="rIdT" Type="${type}" Target="docProps/thumbnail.wmf"/>`
+			})
+		const edited = async (source: Uint8Array, values: readonly number[]): Promise<Uint8Array> => {
+			const workbook = await openWorkbook(source)
+			const sheet = await workbook.load(0)
+
+			for (const value of values) sheet.store.setCell(0, 1, CellKind.NUMBER, value, value === 1.5 ? 0 : 1, -1)
+
+			workbook.changes.sheetRows(0)
+
+			return saved(workbook)
+		}
+		const source = previewed()
+		const output = await edited(source, [9])
+		const entries = await changedEntries(source, output)
+
+		expect(entries.removed).toEqual(["docProps/thumbnail.wmf"])
+		expect([...entries.changed].sort()).toEqual(["[Content_Types].xml", "_rels/.rels", "xl/worksheets/sheet1.xml"])
+		expect(parts(output)["_rels/.rels"]).not.toContain("thumbnail")
+		expect(parts(output)["[Content_Types].xml"]).not.toContain("thumbnail")
+
+		// An edit and its undo.
+		expect(equalBytes(await edited(source, [9, 1.5]), source)).toBe(true)
+
+		// A picture a sheet relates to stays, no longer the package's preview.
+		const kept = await edited(previewed(true), [9])
+
+		expect(Object.keys(unzipSync(kept))).toContain("docProps/thumbnail.wmf")
+		expect(parts(kept)["_rels/.rels"]).not.toContain("thumbnail")
+		expect(parts(kept)["[Content_Types].xml"]).toContain("/docProps/thumbnail.wmf")
+	})
+
+	it("keeps a preview picture whose relationship shares its id, as removing it would take the workbook's too", async () => {
+		const type = "http://schemas.openxmlformats.org/package/2006/relationships/metadata/thumbnail"
+		const picture = (id: string): string => `<Relationship Id="${id}" Type="${type}" Target="docProps/thumbnail.wmf"/>`
+
+		// The fixture's workbook is rId1. A second relationship to the same picture, with an id of its own, goes: the ids
+		// the source repeats are no reason to refuse the save.
+		for (const own of ["", picture("rIdT")]) {
+			const workbook = await openWorkbook(
+				buildFixture({
+					sheets: [{ name: "One", body: '<sheetData><row r="1"><c r="B1"><v>1.5</v></c></row></sheetData>' }],
+					parts: { "docProps/thumbnail.wmf": { text: "picture", type: "image/x-wmf" } },
+					packageRelationships: `${own}${picture("rId1")}`
+				})
+			)
+			const sheet = await workbook.load(0)
+
+			sheet.store.setCell(0, 1, CellKind.NUMBER, 9, 1, -1)
+			workbook.changes.sheetRows(0)
+
+			const output = await saved(workbook)
+			const rels = parts(output)["_rels/.rels"] ?? ""
+
+			expect((await openWorkbook(output)).sheets.map(({ name }) => name)).toEqual(["One"])
+			expect(rels.match(/Id="[^"]*"/gu)).toEqual(['Id="rId1"', 'Id="rId1"'])
+			expect(rels).toContain("officeDocument")
+			expect(rels).toContain(picture("rId1"))
+			expect(parts(output)["docProps/thumbnail.wmf"]).toBe("picture")
+			expect(parts(output)["[Content_Types].xml"]).toContain("/docProps/thumbnail.wmf")
+		}
+	})
+
 	it("saves the same in slices", async () => {
 		const source = basic()
 		const workbook = await openWorkbook(source)

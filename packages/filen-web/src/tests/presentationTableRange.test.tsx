@@ -8,7 +8,7 @@ import type { CommandResult, OpenInfo, SlideLayer, SlideRender } from "@filen/of
 import { createShapeSelection, createTextEditing, type TextEditController } from "@filen/office/react/presentation"
 import { Schema } from "prosemirror-model"
 import { EditorState, TextSelection } from "prosemirror-state"
-import { PresentationTableRange, rangeStoreOf, tableGroups } from "@/features/presentation/components/ribbon/table"
+import { PresentationTableRange, rangeStoreOf, tableCellAt, tableGroups } from "@/features/presentation/components/ribbon/table"
 import type { PresentationRibbonEditor } from "@/features/presentation/components/ribbon/tabs"
 import { previewPptxObjects } from "@/locales/en/previewPptx/objects"
 import "@/lib/i18n"
@@ -30,13 +30,13 @@ const INFO = {
 	editable: true
 } as unknown as OpenInfo
 
-// A 2 × 3 table of 100 × 100 px cells at the slide's corner; `areas` row, col, rows, cols per origin cell.
-function renderOf(areas: readonly number[], rtl = false): SlideRender {
+// A 2 × 3 table of 100 × 100 px cells with its corner at `at`; `areas` row, col, rows, cols per origin cell.
+function renderOf(areas: readonly number[], rtl = false, at = { x: 0, y: 0 }): SlideRender {
 	const layer = {
 		shape: { slide: ref, id: 4 },
 		role: "table",
 		drawing: {},
-		matrix: [1, 0, 0, 1, 0, 0],
+		matrix: [1, 0, 0, 1, at.x, at.y],
 		box: { id: 4, xfrm: FRAME },
 		table: {
 			columnEdges: [0, 100, 200, 300],
@@ -77,7 +77,7 @@ function openCell(caret: number, { rtl = false, col = 0 }: { rtl?: boolean; col?
 	} as unknown as TextEditController
 }
 
-function mount(areas: readonly number[], open?: TextEditController, rtl = false) {
+function mount(areas: readonly number[], open?: TextEditController, rtl = false, at?: { x: number; y: number }) {
 	const selection = createShapeSelection()
 	const text = createTextEditing()
 	const ops: DeckOp[] = []
@@ -89,7 +89,7 @@ function mount(areas: readonly number[], open?: TextEditController, rtl = false)
 
 	const editor: PresentationRibbonEditor = {
 		info: INFO,
-		render: renderOf(areas, rtl),
+		render: renderOf(areas, rtl, at),
 		selection,
 		text,
 		session: {} as never,
@@ -149,6 +149,58 @@ describe("presentation table cell ranges", () => {
 		})
 
 		expect(screen.queryByText("2 × 2 cells selected")).toBeNull()
+	})
+
+	it("leaves Shift+press above or left of the table to the shapes there", () => {
+		const { slide, selection } = mount(PLAIN, undefined, false, { x: 200, y: 150 })
+		const store = rangeStoreOf(selection)
+
+		for (const at of [
+			{ clientX: 250, clientY: 50 },
+			{ clientX: 100, clientY: 200 },
+			{ clientX: 190, clientY: 140 }
+		]) {
+			let left = false
+
+			act(() => {
+				left = fireEvent.pointerDown(slide, { ...at, shiftKey: true, pointerId: 1, button: 0 })
+			})
+
+			expect(left).toBe(true)
+			expect(store.get()).toBeUndefined()
+		}
+	})
+
+	it("follows a range drag past the table's edges along the cells there", () => {
+		const { slide, selection } = mount(PLAIN, undefined, false, { x: 200, y: 150 })
+		const store = rangeStoreOf(selection)
+		const drag = (clientX: number, clientY: number): unknown => {
+			act(() => {
+				fireEvent.pointerMove(slide, { clientX, clientY, pointerId: 1 })
+			})
+
+			return store.get()?.range
+		}
+
+		act(() => {
+			fireEvent.pointerDown(slide, { clientX: 350, clientY: 200, shiftKey: true, pointerId: 1, button: 0 })
+		})
+
+		expect(drag(350, 900)).toEqual({ row: 0, col: 1, rows: 2, cols: 1 })
+		expect(drag(900, 200)).toEqual({ row: 0, col: 1, rows: 1, cols: 2 })
+		expect(drag(0, 0)).toEqual({ row: 0, col: 0, rows: 1, cols: 2 })
+	})
+
+	it.each([false, true])("enters the nearest cell on a press just outside the table (right to left: %s)", rtl => {
+		const shown = renderOf(PLAIN, rtl, { x: 200, y: 150 })
+		const cell = (x: number, y: number) => tableCellAt(shown, { slide: ref, id: 4 }, { x, y }).cell
+		const [left, right] = rtl ? [2, 0] : [0, 2]
+
+		expect(cell(198, 200)).toEqual({ row: 0, col: left })
+		expect(cell(502, 200)).toEqual({ row: 0, col: right })
+		expect(cell(350, 148)).toEqual({ row: 0, col: 1 })
+		expect(cell(350, 352)).toEqual({ row: 1, col: 1 })
+		expect(cell(200, 150)).toEqual({ row: 0, col: left })
 	})
 
 	it("notifies the range's subscribers only when a drag reaches another cell", () => {

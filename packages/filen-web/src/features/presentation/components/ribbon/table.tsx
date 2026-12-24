@@ -284,6 +284,21 @@ function layerPoint(layer: SlideLayer, at: { readonly x: number; readonly y: num
 	return { x: (d * (at.x - e) - c * (at.y - f)) / determinant, y: (-b * (at.x - e) + a * (at.y - f)) / determinant }
 }
 
+// The point of the table nearest to `point` (both in its layer's px), inside its edges: what lies just past one is no cell.
+function pointInTable(
+	table: NonNullable<SlideLayer["table"]>,
+	point: { readonly x: number; readonly y: number }
+): { x: number; y: number } {
+	const inside = (value: number, edges: readonly number[]): number => {
+		const end = edges[edges.length - 1] ?? 0
+		const inset = Math.min(end / 2, 0.01)
+
+		return Math.min(Math.max(value, inset), end - inset)
+	}
+
+	return { x: inside(point.x, table.columnEdges), y: inside(point.y, table.rowEdges) }
+}
+
 // The cell range layer over the slide in view (SlideView's overlay slot, beside the selection layer): with a table
 // selected alone, Shift+press on a cell selects the cells from the caret's cell (or the range's first cell) to it,
 // and dragging on extends it; a plain press clears the range and does what it always does (select, move, enter a
@@ -320,7 +335,8 @@ export function PresentationTableRange({ editor, scale }: { editor: Presentation
 
 		let dragging: number | undefined
 
-		const cellUnder = (event: PointerEvent): CellRange | undefined => {
+		// `nearest`: past the table's edge, the cell there.
+		const cellUnder = (event: PointerEvent, nearest = false): CellRange | undefined => {
 			const { table: selected, scale: k } = latest.current
 			const rect = rootRef.current?.getBoundingClientRect()
 
@@ -328,7 +344,11 @@ export function PresentationTableRange({ editor, scale }: { editor: Presentation
 
 			const point = layerPoint(selected.layer, { x: (event.clientX - rect.left) / k, y: (event.clientY - rect.top) / k })
 
-			return point === undefined ? undefined : cellAt(selected.layer.table, selected.shape.areas, point.x, point.y)
+			if (point === undefined) return undefined
+
+			const { x, y } = nearest ? pointInTable(selected.layer.table, point) : point
+
+			return cellAt(selected.layer.table, selected.shape.areas, x, y)
 		}
 
 		const extend = (cell: CellRange, anchor: CellRange): void => {
@@ -375,7 +395,8 @@ export function PresentationTableRange({ editor, scale }: { editor: Presentation
 
 			event.stopPropagation()
 
-			const cell = cellUnder(event)
+			// Past an edge of the table, the range follows the pointer along it.
+			const cell = cellUnder(event, true)
 			const held = store.get()
 
 			if (cell !== undefined && held !== undefined) extend(cell, held.anchor)
@@ -505,8 +526,8 @@ export function PresentationTableRange({ editor, scale }: { editor: Presentation
 	)
 }
 
-// The cell of a table frame under a point of the slide (slide px), for entering a cell's text: undefined for a shape
-// that is not a table. The frame's matrix places the table's px on the slide.
+// The cell of a table frame under a point of the slide (slide px; just outside the table, its nearest cell), for entering
+// a cell's text: undefined for a shape that is not a table. The frame's matrix places the table's px on the slide.
 export function tableCellAt(
 	render: SlideRender | undefined,
 	shape: ShapeRef,
@@ -522,7 +543,8 @@ export function tableCellAt(
 
 	if (point === undefined) return first === undefined ? shape : { ...shape, cell: { row: first.r, col: first.c } }
 
-	const cell = cellAt(layer.table, areas, point.x, point.y)
+	const { x, y } = pointInTable(layer.table, point)
+	const cell = cellAt(layer.table, areas, x, y)
 
 	return cell === undefined ? shape : { ...shape, cell: { row: cell.row, col: cell.col } }
 }

@@ -6,7 +6,7 @@ import type { ShapeNode, SlideNode, SlideRef } from "../core/presentation/model"
 import { review } from "../dom/presentation/engine/review"
 import { CORPUS_DIR } from "./corpusDir"
 import { driveSession } from "./odpWriteDrive"
-import { partsOf } from "./pptxWriteFixtures"
+import { partsOf, withoutPreview } from "./pptxWriteFixtures"
 import { differingBytes, frameIn, openedDiagram, written } from "./smartartDriveFixtures"
 
 // Diagram parts more than one frame names (a duplicated slide's copy, a file whose slides share them): an edit of one
@@ -17,7 +17,7 @@ const PIE = join(CORPUS_DIR, "pptx", "lo__tdf149551_SmartArt_Pie.pptx")
 
 // The Pie deck with a second slide relating the first's diagram parts (data, layout, style, colours and drawing).
 function sharedPie(path: string = PIE): Uint8Array {
-	const files = unzipSync(new Uint8Array(readFileSync(path)))
+	const files = unzipSync(withoutPreview(new Uint8Array(readFileSync(path))))
 	const text = (name: string): string => new TextDecoder().decode(files[name])
 
 	files["ppt/slides/slide2.xml"] = files["ppt/slides/slide1.xml"] ?? new Uint8Array(0)

@@ -9,6 +9,7 @@ import {
 	relativeTarget,
 	sliceClock,
 	RELATIONSHIPS_NAMESPACE,
+	removablePreviews,
 	crc32,
 	BytePieces,
 	type SliceClock,
@@ -39,7 +40,7 @@ import { mergeSavedDoc } from "../fields/merge"
 import type { StoryPart } from "../model/index"
 import type { DocxPackage } from "../package"
 import { DocxSaveError, DocxVerifyError } from "./failure"
-import { planNested } from "./nested"
+import { planNested, type NestedTextbox } from "./nested"
 import {
 	NEW_STORY_PARTS,
 	WRITTEN_REFERENCES,
@@ -120,6 +121,8 @@ export interface DocxChanges extends DocxPartChanges {
 	// Children of story parts' roots that are no stories, written anew (RootChild): the source bytes each takes the
 	// place of (none, inserted) and its new bytes (none, taken out).
 	readonly children?: readonly RootChildChange[]
+	// Text boxes rewritten inside the stories holding them (NestedPlan.written), when there are any.
+	readonly textboxes?: readonly NestedTextbox[]
 }
 
 export interface RootChildChange {
@@ -255,6 +258,32 @@ function writtenPart(part: StoryPart): StoryPart {
 	return noteCopyTarget(part) ?? part
 }
 
+// Name of a relationships part: the folder and the name of its source part.
+const RELATIONSHIPS_PART = /^(.*?)_rels\/([^/]*)\.rels$/
+
+// The package's relationships to preview pictures, for a save to drop: they show the first page as it was, which
+// an edit may have changed and the writer cannot draw. None while some part's relationships cannot be read:
+// whether the picture is still related to is then unknown, and gate 2 reads them all once a part goes.
+async function stalePreviews(pkg: DocxPackage): Promise<string[]> {
+	const previews = removablePreviews(await pkg.relationships(""))
+
+	if (previews.length === 0) return []
+
+	try {
+		for (const { name } of pkg.opc.zip.entries) {
+			const match = RELATIONSHIPS_PART.exec(name)
+
+			if (match !== null) await pkg.relationships(`${match[1] ?? ""}${match[2] ?? ""}`)
+		}
+	} catch (error) {
+		if (error instanceof OpcError || error instanceof XmlError || error instanceof ZipError) return []
+
+		throw error
+	}
+
+	return previews.map(relationship => relationship.id)
+}
+
 // Package parts left with no relationship pointing at them once `dropped` (part keys, targets of relationships
 // the save removes) lose theirs: each with its relationships part, and what only those pointed at. Word drops
 // such parts on save. A part the save writes stays, unless it is one of `discardable` (story parts and parts the
@@ -279,7 +308,7 @@ async function unreferencedParts(
 	for (const change of changes) names.add(change.name)
 
 	for (const name of names) {
-		const match = /^(.*?)_rels\/([^/]*)\.rels$/.exec(name)
+		const match = RELATIONSHIPS_PART.exec(name)
 
 		if (match === null) continue
 
@@ -476,6 +505,8 @@ export async function serializeDocx(input: DocxSaveInput, options: DocxPrepareOp
 
 	for (const session of sessions) for (const [id, list] of session.newLists) lists.set(id, list)
 
+	const lackedStyles = new Map(sessions.map(session => [session, session.missingStyles]))
+
 	const numberingPart = pkg.part("numbering")
 	// The part new lists' picture bullets are related from: numbering.xml, or the one the save creates.
 	let numberingName = numberingPart
@@ -637,7 +668,7 @@ export async function serializeDocx(input: DocxSaveInput, options: DocxPrepareOp
 			replaced.push(entry.from, entry.to)
 
 			// A note that lost every reference goes with what it uses.
-			if (gone.has(entry.session.story.story.item)) continue
+			if (entry.session.story.part === into && gone.has(entry.session.story.story.item)) continue
 
 			let uses = draftUses.get(entry.draft)
 
@@ -1104,7 +1135,8 @@ export async function serializeDocx(input: DocxSaveInput, options: DocxPrepareOp
 				if (stories !== undefined) {
 					drafted.set(
 						part,
-						stories.filter(entry => entry.session.story.story.item !== item)
+						// A copied note's item is one of a part of its own.
+						stories.filter(entry => entry.session.story.part !== part || entry.session.story.story.item !== item)
 					)
 				}
 			}
@@ -1203,7 +1235,7 @@ export async function serializeDocx(input: DocxSaveInput, options: DocxPrepareOp
 	// Styles the written stories use (an added story the save leaves out asks for none).
 	const missingStyles = new Map<string, string>()
 
-	for (const session of kept) for (const [id, name] of session.missingStyles) missingStyles.set(id, name)
+	for (const session of kept) for (const [id, name] of lackedStyles.get(session) ?? []) missingStyles.set(id, name)
 
 	const stylesPart = pkg.part("styles")
 	const bodyIndex = kept.findIndex(session => session.story.story === model.body)
@@ -1241,6 +1273,14 @@ export async function serializeDocx(input: DocxSaveInput, options: DocxPrepareOp
 		await contributor.contribute(parts, { sessions: kept, docs: keptDocs, stories })
 
 		if (clock?.due === true) await clock.pause()
+	}
+
+	const previews = written.size === 0 ? [] : await stalePreviews(pkg)
+
+	if (previews.length > 0) {
+		const plan = await relationshipsOf("")
+
+		for (const id of previews) plan.removals.add(id)
 	}
 
 	const types = await pkg.opc.contentTypes()
@@ -1334,7 +1374,8 @@ export async function serializeDocx(input: DocxSaveInput, options: DocxPrepareOp
 		stories: discarded.size === 0 ? stories : stories.filter(story => stays(story.part.name)),
 		removed: discarded.size === 0 ? removed : removed.filter(cut => stays(cut.part.name)),
 		roots: discarded.size === 0 ? roots : new Map([...roots].filter(([part]) => stays(part.name))),
-		...(children.length === 0 ? {} : { children: discarded.size === 0 ? children : children.filter(child => stays(child.part.name)) })
+		...(children.length === 0 ? {} : { children: discarded.size === 0 ? children : children.filter(child => stays(child.part.name)) }),
+		...(nested === undefined || nested.written.length === 0 ? {} : { textboxes: nested.written })
 	}
 }
 
