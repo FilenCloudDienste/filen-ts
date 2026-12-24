@@ -6,6 +6,7 @@ import { cn } from "@filen/shared"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
+import { Spinner } from "@/components/ui/spinner"
 import { MacroQualifiedName, MacroText } from "@/features/office/macros/macroBanner"
 import { isMacroEventProcedure, macroEventKeys } from "@/features/office/macros/macroUi.logic"
 import type { PreviewKey } from "@/lib/i18n"
@@ -61,8 +62,8 @@ function rowsOf(
 export interface RunMacroDialogProps {
 	open: boolean
 	onOpenChange: (open: boolean) => void
-	// From the sandbox (sandboxHost procedures()).
-	procedures: readonly MacroProcedureInfo[]
+	// From the sandbox (sandboxHost procedures()); undefined while it loads the project.
+	procedures: readonly MacroProcedureInfo[] | undefined
 	// From the inspection, for each procedure's module kind.
 	modules: readonly MacroModule[]
 	// ODF event bindings: a procedure bound to a document or control event (load, hover…) is an event procedure too;
@@ -75,17 +76,19 @@ export interface RunMacroDialogProps {
 
 export function RunMacroDialog({ open, onOpenChange, procedures, modules, events, blockedReason, onRun }: RunMacroDialogProps) {
 	const { t } = useTranslation("preview")
+	const { t: tCommon } = useTranslation("common")
 	const [selected, setSelected] = useState<number | null>(null)
 	const [filter, setFilter] = useState("")
 	// The event procedure waiting for its confirm.
 	const [confirming, setConfirming] = useState<Row | null>(null)
-	const rows = rowsOf(procedures, modules, events)
+	const rows = procedures === undefined ? [] : rowsOf(procedures, modules, events)
 	const needle = filter.trim().toLowerCase()
 	const matching = needle === "" ? rows : rows.filter(row => row.label.toLowerCase().includes(needle))
 	const visible = matching.slice(0, RUN_MACRO_VISIBLE_ROWS)
 	const regular = visible.filter(row => !row.event)
 	const eventRows = visible.filter(row => row.event)
-	const selectedRow = rows.find(row => row.procedure.index === selected)
+	// Only a row that is shown runs: the filter may have hidden the selected one.
+	const selectedRow = visible.find(row => row.procedure.index === selected)
 	const runnable = selectedRow !== undefined && selectedRow.procedure.notRunnable === undefined && blockedReason === undefined
 
 	const close = (): void => {
@@ -198,6 +201,15 @@ export function RunMacroDialog({ open, onOpenChange, procedures, modules, events
 								setFilter(event.target.value)
 							}}
 						/>
+						{procedures === undefined && (
+							<p
+								role="status"
+								className="flex items-center gap-2 text-muted-foreground"
+							>
+								<Spinner aria-hidden />
+								{tCommon("loading")}
+							</p>
+						)}
 						<div
 							role="listbox"
 							aria-label={t("previewOfficeMacroBannerLabel")}
@@ -205,7 +217,7 @@ export function RunMacroDialog({ open, onOpenChange, procedures, modules, events
 						>
 							{regular.length > 0 && renderGroup(t("previewOfficeMacroBannerLabel"), regular)}
 							{eventRows.length > 0 && renderGroup(t("previewOfficeMacroRunListEvents"), eventRows)}
-							{visible.length === 0 && (
+							{procedures !== undefined && visible.length === 0 && (
 								<p className="px-2 py-1 text-muted-foreground">{t("previewOfficeMacroRunListEmpty")}</p>
 							)}
 							{matching.length > visible.length && (

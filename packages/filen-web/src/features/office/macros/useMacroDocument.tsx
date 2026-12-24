@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } fro
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
 import { MACRO_ENGINE_SCRIPT, MACRO_FRAME_SCRIPT } from "virtual:macro-frame"
+import { isAbortError } from "@filen/shared"
 import { basicTriggerListed } from "@filen/office/core/macros/basic/odf"
 import { macroHostLanguageFits, type MacroProcedureInfo, type MacroProjectHost } from "@filen/office/core/macros/bridge/protocol"
 import type { MacroFinding } from "@filen/office/core/macros/lang/bytecode"
@@ -14,8 +15,8 @@ import { MacroBanner } from "@/features/office/macros/macroBanner"
 import { MacroCodeViewer } from "@/features/office/macros/macroCodeViewer"
 import { MacroConsentDialog } from "@/features/office/macros/macroConsentDialog"
 import { MacroRunningOverlay } from "@/features/office/macros/macroRunOverlay"
-import { MacroRunPrompt } from "@/features/office/macros/macroRunPrompt"
-import { macroBannerModel, macroRunOutcomeText, type MacroBannerConsent } from "@/features/office/macros/macroUi.logic"
+import { MacroRunOutcome, MacroRunPrompt } from "@/features/office/macros/macroRunPrompt"
+import { macroBannerModel, macroRefusalSummary, type MacroBannerConsent } from "@/features/office/macros/macroUi.logic"
 import {
 	followMacroConsent,
 	MACRO_TOO_LARGE_MESSAGE,
@@ -33,6 +34,7 @@ import { MacroSandboxHost } from "@/features/office/macros/sandboxHost"
 import { TriggerConfirmDialog } from "@/features/office/macros/triggerConfirmDialog"
 import { i18n, type PreviewKey } from "@/lib/i18n"
 import { log } from "@/lib/log"
+import { RESULT_TOAST_WITH_PROBLEMS_MS } from "@/lib/toastDurations"
 import { useLatestRef } from "@/lib/useLatestRef"
 
 // A document's macros, for the editor hosting it: the inspection of its project (in the throwaway inspection worker),
@@ -97,7 +99,6 @@ interface Opened {
 }
 
 const IDLE: MacroRunState = Object.freeze({ phase: "idle" })
-const NO_PROCEDURES: readonly MacroProcedureInfo[] = Object.freeze([])
 const NO_MODULES: readonly MacroModule[] = Object.freeze([])
 const NO_EVENTS: readonly MacroEventBinding[] = Object.freeze([])
 
@@ -119,11 +120,29 @@ function notice(notice: MacroRunNotice): void {
 		return
 	}
 
-	toast(notice.tooLarge ? t(MACRO_TOO_LARGE_MESSAGE) : macroRunOutcomeText(t, notice.result))
+	if (notice.tooLarge) {
+		toast(t(MACRO_TOO_LARGE_MESSAGE))
+
+		return
+	}
+
+	const blocked = macroRefusalSummary(t, notice.result.refusals)
+
+	toast(<MacroRunOutcome result={notice.result} />, {
+		...(blocked !== null && { description: blocked }),
+		...((blocked !== null || notice.result.outcome === "error") && { duration: RESULT_TOAST_WITH_PROBLEMS_MS })
+	})
 }
 
+// Null when the document cannot be read. Rejects with an AbortError only when `signal` aborts or the session signs out.
 async function inspect(read: () => Promise<MacroDocumentRead | null>, signal: AbortSignal): Promise<MacroInspection | null> {
-	const document = await read()
+	const document = await read().catch((e: unknown) => {
+		if (!signal.aborted) {
+			log.warn("macros", "the document could not be read for its macros", e)
+		}
+
+		return null
+	})
 
 	if (document === null) {
 		return null
@@ -153,6 +172,72 @@ export function listedTriggers(
 
 function digestOf(inspection: MacroInspection | null | undefined): string | null {
 	return inspection?.kind === "project" ? inspection.projectDigest : null
+}
+
+// Whether a file known to hold a project could not be read again (a failed or timed out read, a broken worker): that
+// says nothing about the project it holds now.
+function rereadFailed(fresh: MacroInspection | null): fresh is null | Extract<MacroInspection, { kind: "unreadable" }> {
+	return fresh === null || fresh.kind === "unreadable"
+}
+
+// Reads the project of a saved file and moves the consent to its uuid, or turns it off: another project, none, or one
+// that could not be read. Undefined when `signal` aborted (nothing moves then).
+async function followSave(
+	consent: MacroConsent,
+	fileUuid: string | null,
+	read: () => Promise<MacroDocumentRead | null>,
+	signal: AbortSignal
+): Promise<MacroInspection | null | undefined> {
+	// Read after each await: a newer save or a closed editor may have ended this one meanwhile.
+	const stopped = (): boolean => signal.aborted
+	let fresh: MacroInspection | null = null
+
+	consent.saving(fileUuid)
+
+	try {
+		fresh = await inspect(read, signal)
+	} catch (e) {
+		if (stopped()) {
+			return undefined
+		}
+
+		if (isAbortError(e)) {
+			// Signed out: no kv row is touched once the wipe ran.
+			consent.abandonSave()
+			consent.revokeInMemory()
+
+			return null
+		}
+
+		log.warn("macros", "the saved file's macros could not be inspected", e)
+	}
+
+	if (stopped()) {
+		return undefined
+	}
+
+	await consent.saved(fileUuid, digestOf(fresh))
+
+	return stopped() ? undefined : fresh
+}
+
+// Runs `action` once the controller has no run and no prompt open: at once, or when it gets there. Returns what calls a
+// waiting one off, as disposing the controller does.
+function whenIdle(controller: MacroRunController | undefined, action: () => void): () => void {
+	if (controller === undefined || controller.getSnapshot().phase === "idle") {
+		action()
+
+		return () => undefined
+	}
+
+	const unsubscribe = controller.subscribe(() => {
+		if (controller.getSnapshot().phase === "idle") {
+			unsubscribe()
+			action()
+		}
+	})
+
+	return unsubscribe
 }
 
 // The consent, sandbox and controller of an inspected project. The sandbox frame is made at the first run.
@@ -205,12 +290,21 @@ export function useMacroDocument(options: MacroDocumentOptions): MacroDocument {
 	const [viewing, setViewing] = useState(false)
 	const [consenting, setConsenting] = useState(false)
 	const [enabling, setEnabling] = useState(false)
+	// An Enable is reading a saved file's project again: the banner's Enable waits for it.
+	const [rereading, setRereading] = useState(false)
 	const [findings, setFindings] = useState<readonly MacroFinding[] | null | undefined>(undefined)
+	// The project the findings are of, and the one last asked about: a late result for another is dropped.
+	const [checked, setChecked] = useState<Opened | undefined>(undefined)
+	const checking = useRef<Opened | undefined>(undefined)
 	const [listing, setListing] = useState(false)
-	const [procedures, setProcedures] = useState<readonly MacroProcedureInfo[]>(NO_PROCEDURES)
+	const [procedures, setProcedures] = useState<readonly MacroProcedureInfo[] | undefined>(undefined)
 	// The file's uuid the consent is bound to, and whether a save moved the file since its project was last read.
 	const boundUuid = useRef(options.fileUuid)
 	const stale = useRef(false)
+	// Ends the last save's own read of the project, once a newer read has answered.
+	const savedRead = useRef<AbortController | null>(null)
+	// Calls off another project's takeover that waits for the current one's run or prompt.
+	const cancelTakeover = useRef<(() => void) | null>(null)
 	// Aborted when the host unmounts: an Enable's inspection then stops, and nothing is opened for a gone editor.
 	const mounted = useRef<AbortController | null>(null)
 
@@ -236,7 +330,8 @@ export function useMacroDocument(options: MacroDocumentOptions): MacroDocument {
 				}
 
 				setInspection(result)
-				setOpened(open(result, latest.current))
+				// Bound to the file as it was opened: a save that landed meanwhile is followed below.
+				setOpened(open(result, { ...latest.current, fileUuid: boundUuid.current }))
 			},
 			(e: unknown) => {
 				if (!abort.signal.aborted) {
@@ -270,52 +365,82 @@ export function useMacroDocument(options: MacroDocumentOptions): MacroDocument {
 	}, [opened])
 
 	// A save gave the file a new uuid. Enabled macros stay enabled only when the saved file still carries the same
-	// project; otherwise the project is read again before macros are next enabled.
+	// project; otherwise the project is read again before macros are next enabled. A consent that turns on only after the
+	// save (its dialog was open, or its remembered row still loading) follows it then. When the host unmounts first, the
+	// inspection goes on only to move a remembered consent to the saved file.
 	useEffect(() => {
 		const uuid = options.fileUuid
+		const life = mounted.current
 
-		if (boundUuid.current === uuid || opened === undefined) {
+		if (boundUuid.current === uuid || opened === undefined || life === null) {
 			return undefined
 		}
 
 		boundUuid.current = uuid
+		stale.current = true
 
-		if (!opened.consent.enabled) {
-			stale.current = true
+		const consent = opened.consent
+		const abort = new AbortController()
+		let following = false
 
-			return undefined
+		const follow = (): void => {
+			following = true
+			savedRead.current = abort
+
+			followSave(consent, uuid, () => latest.current.read(), abort.signal).then(
+				fresh => {
+					if (fresh === undefined || life.signal.aborted || rereadFailed(fresh)) {
+						return
+					}
+
+					if (digestOf(fresh) === digestOf(opened.inspection)) {
+						stale.current = false
+
+						return
+					}
+
+					// Another project (or none) in the saved file: it is shown and asked about anew.
+					cancelTakeover.current?.()
+					cancelTakeover.current = whenIdle(opened.controller, () => {
+						stale.current = latest.current.fileUuid !== uuid
+						setInspection(fresh)
+						setOpened(open(fresh, latest.current))
+					})
+				},
+				(e: unknown) => {
+					log.warn("macros", "a macro consent could not follow the saved file", e)
+				}
+			)
 		}
 
-		const abort = new AbortController()
-		// Read after each await: the effect may have been cleaned up meanwhile.
-		const stopped = (): boolean => abort.signal.aborted
+		let unsubscribe: (() => void) | undefined
 
-		inspect(() => latest.current.read(), abort.signal).then(
-			async fresh => {
-				if (stopped()) {
+		if (consent.enabled) {
+			follow()
+		} else {
+			unsubscribe = consent.subscribe(() => {
+				if (!consent.enabled) {
 					return
 				}
 
-				const before = opened.consent.projectDigest
+				unsubscribe?.()
 
-				await opened.consent.saved(uuid, digestOf(fresh))
-
-				// Another project (or none) in the saved file: it is shown and asked about anew.
-				if (!stopped() && fresh !== null && digestOf(fresh) !== before) {
-					setInspection(fresh)
-					setOpened(open(fresh, latest.current))
+				// An Enable that read the saved project itself has nothing left to follow.
+				if (stale.current) {
+					follow()
 				}
-			},
-			(e: unknown) => {
-				if (!abort.signal.aborted) {
-					log.warn("macros", "the saved file's macros could not be inspected", e)
-					void opened.consent.saved(uuid, null)
-				}
-			}
-		)
+			})
+		}
 
 		return () => {
+			unsubscribe?.()
+
+			if (!following || (life.signal.aborted && consent.awaitsSaved)) {
+				return
+			}
+
 			abort.abort()
+			consent.abandonSave()
 		}
 	}, [options.fileUuid, opened, latest])
 
@@ -350,6 +475,9 @@ export function useMacroDocument(options: MacroDocumentOptions): MacroDocument {
 		}
 
 		if (stale.current) {
+			setRereading(true)
+
+			const uuid = latest.current.fileUuid
 			const fresh = await inspect(() => latest.current.read(), life.signal).catch((e: unknown) => {
 				if (!stopped()) {
 					log.warn("macros", "the saved file's macros could not be inspected", e)
@@ -358,40 +486,59 @@ export function useMacroDocument(options: MacroDocumentOptions): MacroDocument {
 				return null
 			})
 
+			setRereading(false)
+
 			if (stopped()) {
 				return
 			}
 
-			if (fresh === null) {
+			if (rereadFailed(fresh)) {
 				// Still stale: the next Enable reads the project again.
 				toast.error(t(MACRO_REREAD_FAILED_MESSAGE))
 
 				return
 			}
 
-			stale.current = false
+			// The save's own read, still running, must not undo what this newer one answers.
+			savedRead.current?.abort()
+			cancelTakeover.current?.()
 
-			if (digestOf(fresh) !== current.consent.projectDigest) {
+			if (digestOf(fresh) !== digestOf(current.inspection)) {
+				if (current.controller?.awaitingAnswer === true) {
+					toast.error(t(MACRO_TRIGGER_MESSAGES.prompt))
+				}
+
 				// Another project (or none): it is shown and asked about anew.
-				setInspection(fresh)
-				setOpened(open(fresh, latest.current))
+				cancelTakeover.current = whenIdle(current.controller, () => {
+					stale.current = latest.current.fileUuid !== uuid
+					setInspection(fresh)
+					setOpened(open(fresh, latest.current))
+				})
 
 				return
 			}
 
-			await current.consent.saved(latest.current.fileUuid, digestOf(fresh))
+			// A save during the read is followed once the consent is on.
+			stale.current = latest.current.fileUuid !== uuid
+			await current.consent.saved(uuid, digestOf(fresh))
 
 			if (stopped()) {
 				return
 			}
 		}
 
+		checking.current = current
 		setFindings(undefined)
 		setConsenting(true)
 
 		const found = await findMacroRefusals({ language: current.language, modules: macroModuleInputs(current.modules) }).catch(() => null)
 
+		if (checking.current !== current) {
+			return
+		}
+
 		setFindings(found)
+		setChecked(current)
 	}
 
 	const openRunList = async (): Promise<void> => {
@@ -401,7 +548,7 @@ export function useMacroDocument(options: MacroDocumentOptions): MacroDocument {
 			return
 		}
 
-		setProcedures(NO_PROCEDURES)
+		setProcedures(undefined)
 		setListing(true)
 
 		// The sandbox lists what the project offers once it is loaded into its frame (nothing runs).
@@ -424,6 +571,7 @@ export function useMacroDocument(options: MacroDocumentOptions): MacroDocument {
 				consent={consentState}
 				runnable={controller !== undefined}
 				busy={state.phase !== "idle"}
+				enablePending={rereading}
 				onViewCode={() => {
 					setViewing(true)
 				}}
@@ -447,7 +595,7 @@ export function useMacroDocument(options: MacroDocumentOptions): MacroDocument {
 					onOpenChange={setViewing}
 					fileName={fileName}
 					inspection={inspection}
-					{...(findings === undefined || findings === null ? {} : { findings })}
+					{...(findings === undefined || findings === null || checked !== opened ? {} : { findings })}
 				/>
 				{opened === undefined ? null : (
 					<MacroConsentDialog

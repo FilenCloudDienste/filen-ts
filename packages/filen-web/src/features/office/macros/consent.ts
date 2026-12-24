@@ -11,7 +11,8 @@ import { log } from "@/lib/log"
 // - A file without a uuid (a local desktop file, another user's public-link file) can never be remembered: its consent
 //   lasts for this open of the document only, and no kv row is written. Keying by digest alone is rejected, since one
 //   approval would then trust every file carrying the same project.
-// - After an app save the uuid rotates; consent moves to the new uuid only when the saved project's digest matches.
+// - After an app save the uuid rotates; consent moves to the new uuid only when the saved project's digest matches. A
+//   remembered consent still moves when the document closes before that digest is known.
 // - Consent enables, it never runs: this module only answers whether the document's macros may be offered.
 //
 // Every open document holds one MacroConsent. Revocation (the banner's [Disable], the settings page's Clear all) turns
@@ -119,8 +120,8 @@ function post(message: ChannelMessage): void {
 	}
 }
 
-// The open documents' consents in this tab, and closed ones whose remembering write is still in flight (so a revocation
-// or a forget still reaches that write).
+// The open documents' consents in this tab, and closed ones whose remembering write is still in flight or whose move to a
+// saved file is pending (so a revocation or a forget still reaches it).
 const open = new Set<MacroConsent>()
 
 // Turns off every open consent for the file (every one with null), memory only. Returns the uuids of those that were
@@ -129,11 +130,11 @@ function revokeOpen(fileUuid: string | null): Set<string> {
 	const persisted = new Set<string>()
 
 	for (const consent of open) {
-		const uuid = consent.fileUuid
-
-		if (fileUuid === null || uuid === fileUuid) {
-			if (uuid !== null && (consent.remembered || consent.persisting)) {
-				persisted.add(uuid)
+		if (fileUuid === null || consent.concerns(fileUuid)) {
+			if (consent.remembered || consent.persisting) {
+				for (const uuid of consent.uuids()) {
+					persisted.add(uuid)
+				}
 			}
 
 			consent.revokeInMemory()
@@ -147,7 +148,7 @@ function revokeOpen(fileUuid: string | null): Set<string> {
 // remembering write of theirs in flight deletes its row once it lands.
 function forgetOpen(fileUuid: string, except?: MacroConsent): void {
 	for (const consent of open) {
-		if (consent !== except && consent.fileUuid === fileUuid) {
+		if (consent !== except && consent.concerns(fileUuid)) {
 			consent.forgotten()
 		}
 	}
@@ -165,6 +166,12 @@ export class MacroConsent {
 	// a consent the user asked to remember stays remembered when the document closes mid-write.
 	private generation = 0
 	private closed = false
+	// The uuid a save gave the file, while its saved project is not known yet.
+	private movingTo: string | null = null
+	// The uuid the consent is leaving, while its row is written under the new one.
+	private movingFrom: string | null = null
+	// Closed while it was on, remembered and moving: saved() still carries it over. Any revocation or forget ends it.
+	private carrying = false
 	private readonly listeners = new Set<() => void>()
 
 	constructor(fileUuid: string | null | undefined, projectDigest: string | null | undefined) {
@@ -190,9 +197,24 @@ export class MacroConsent {
 		return this.stored
 	}
 
-	// Whether a remembering kv write is in flight.
+	// Whether a remembering kv write is in flight, or follows once a closed document's saved project is known.
 	get persisting(): boolean {
-		return this.writes > 0
+		return this.writes > 0 || this.carrying
+	}
+
+	// Whether the document closed with its remembered consent still to be moved to the saved file: saved() or
+	// abandonSave() must follow.
+	get awaitsSaved(): boolean {
+		return this.carrying
+	}
+
+	// The file's uuid, and the other one of a move from or to it.
+	uuids(): string[] {
+		return [this.uuid, this.movingTo, this.movingFrom].filter(uuid => uuid !== null)
+	}
+
+	concerns(fileUuid: string): boolean {
+		return this.uuids().includes(fileUuid)
 	}
 
 	// Whether the consent dialog may offer "remember for this file": only with a uuid and a digest to bind to.
@@ -214,13 +236,17 @@ export class MacroConsent {
 		return !this.closed && open.has(this)
 	}
 
-	// A remembering write finished: a closed consent leaves the open set once none is in flight.
-	private settled(): void {
-		this.writes--
-
-		if (this.closed && this.writes === 0) {
+	// A closed consent leaves the open set once no remembering write is in flight or still to come.
+	private release(): void {
+		if (this.closed && !this.persisting) {
 			open.delete(this)
 		}
+	}
+
+	// A remembering write finished.
+	private settled(): void {
+		this.writes--
+		this.release()
 	}
 
 	private set(on: boolean, stored: boolean): void {
@@ -334,30 +360,52 @@ export class MacroConsent {
 
 	revokeInMemory(): void {
 		this.generation++
+		this.carrying = false
+		this.release()
 		this.set(false, false)
 	}
 
 	forgotten(): void {
 		this.generation++
+		this.carrying = false
+		this.release()
 		this.set(this.on, false)
+	}
+
+	// An app save gave the file `fileUuid`, and its saved project is being read: saved() follows, or abandonSave().
+	// Until then a revocation or a forget of either uuid reaches the consent, also once the document has closed.
+	saving(fileUuid: string | null | undefined): void {
+		this.movingTo = consentUuid(fileUuid)
+	}
+
+	// saved() will not follow (a newer save, another project, sign-out): nothing moves and no row is touched.
+	abandonSave(): void {
+		this.movingTo = null
+		this.carrying = false
+		this.release()
 	}
 
 	// After an app save: the file now has `fileUuid`, and its saved bytes carry a project with `projectDigest` (null when
 	// they carry none, or it could not be read). Consent moves to the new uuid only on a digest match; otherwise it is
 	// turned off and nothing carries over. The old uuid's entry is removed either way. Resolves whether macros stay
-	// enabled.
+	// enabled. A document that closed meanwhile moves its remembered row all the same, and stays off.
 	async saved(fileUuid: string | null | undefined, projectDigest: string | null | undefined): Promise<boolean> {
 		const oldUuid = this.uuid
 		const oldDigest = this.digest
 		const newUuid = consentUuid(fileUuid)
 		const newDigest = consentDigest(projectDigest)
-		const wasOn = this.on
+		const wasOn = this.on || this.carrying
 		// A remembering write still in flight counts: the user asked to remember, and that write's own row is now stale.
-		const wasStored = this.stored || this.writes > 0
+		const wasStored = this.stored || this.persisting
 		const matches = newDigest !== null && newDigest === oldDigest
+
+		this.movingTo = null
+		this.carrying = false
 
 		if (matches && newUuid === oldUuid) {
 			// Nothing changed: the remembered row (or the write in flight) is still this file's and this project's.
+			this.release()
+
 			return this.on
 		}
 
@@ -370,14 +418,15 @@ export class MacroConsent {
 		if (!matches) {
 			this.set(false, false)
 		} else if (newUuid === null) {
-			this.set(wasOn, false)
+			this.set(this.on, false)
 		}
 
 		const oldKey = oldUuid === null ? null : macroConsentKey(oldUuid)
 		const newKey = newUuid === null ? null : macroConsentKey(newUuid)
 
-		if (matches && wasOn && wasStored && newKey !== null && this.isLive()) {
+		if (matches && wasOn && wasStored && newKey !== null) {
 			this.writes++
+			this.movingFrom = oldUuid
 
 			let written = false
 
@@ -391,6 +440,10 @@ export class MacroConsent {
 					this.set(this.on, false)
 				}
 			} finally {
+				if (this.movingFrom === oldUuid) {
+					this.movingFrom = null
+				}
+
 				this.settled()
 			}
 
@@ -399,6 +452,8 @@ export class MacroConsent {
 			} else if (written && !this.closed) {
 				this.set(this.on, true)
 			}
+		} else {
+			this.release()
 		}
 
 		// On a mismatch the old row goes even when the uuid did not change: its digest no longer matches the file.
@@ -412,14 +467,12 @@ export class MacroConsent {
 	}
 
 	// The document closed: its in-memory consent ends with it. A remembering write in flight still lands (the user asked
-	// to remember), and the consent stays reachable by a revocation or a forget until it has.
+	// to remember), as does the row of a remembered consent whose saved project is still being read; the consent stays
+	// reachable by a revocation or a forget until then.
 	dispose(): void {
+		this.carrying = this.movingTo !== null && this.on && (this.stored || this.writes > 0)
 		this.closed = true
-
-		if (this.writes === 0) {
-			open.delete(this)
-		}
-
+		this.release()
 		this.set(false, false)
 		this.listeners.clear()
 	}

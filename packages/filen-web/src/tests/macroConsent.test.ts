@@ -84,6 +84,27 @@ function holdWrites(): () => void {
 	return land
 }
 
+// Posts a message as another tab would, resolving once every channel here has had it.
+function fromOtherTab(message: unknown): Promise<void> {
+	const tab = new BroadcastChannel("filen-macro-consent")
+	const listener = new BroadcastChannel("filen-macro-consent")
+	const delivered = new Promise<void>(resolve => {
+		listener.addEventListener("message", () => {
+			resolve()
+		})
+	})
+
+	tab.postMessage(message)
+
+	// One more task, so every other channel of this process has had the message too.
+	return delivered
+		.then(() => new Promise<void>(resolve => setTimeout(resolve, 0)))
+		.then(() => {
+			tab.close()
+			listener.close()
+		})
+}
+
 function store(uuid: string, projectDigest: string): void {
 	fakeStore.set(macroConsentKey(uuid), stringifyEnvelope({ projectDigest, granted: 1 }))
 }
@@ -419,26 +440,6 @@ describe("macro consent: revocation", () => {
 })
 
 describe("macro consent: other tabs", () => {
-	function fromOtherTab(message: unknown): Promise<void> {
-		const tab = new BroadcastChannel("filen-macro-consent")
-		const listener = new BroadcastChannel("filen-macro-consent")
-		const delivered = new Promise<void>(resolve => {
-			listener.addEventListener("message", () => {
-				resolve()
-			})
-		})
-
-		tab.postMessage(message)
-
-		// One more task, so every other channel of this process has had the message too.
-		return delivered
-			.then(() => new Promise<void>(resolve => setTimeout(resolve, 0)))
-			.then(() => {
-				tab.close()
-				listener.close()
-			})
-	}
-
 	it("applies a revocation and a Clear all from another tab; ignores anything malformed", async () => {
 		const a = openMacroConsent(UUID_A, DIGEST_1)
 		const b = openMacroConsent(UUID_B, DIGEST_1)
@@ -520,6 +521,115 @@ describe("macro consent: other tabs", () => {
 		expect(fakeStore.has(macroConsentKey(UUID_A))).toBe(false)
 		await expect(countMacroConsents()).resolves.toBe(0)
 		consent.dispose()
+	})
+})
+
+describe("macro consent: a document closed before its saved project is known", () => {
+	async function closedMidMove() {
+		const consent = openMacroConsent(UUID_A, DIGEST_1)
+
+		await consent.enable(true)
+		consent.saving(UUID_B)
+		consent.dispose()
+		expect(consent.enabled).toBe(false)
+		expect(consent.awaitsSaved).toBe(true)
+
+		return consent
+	}
+
+	it("moves the row on a digest match and stays off", async () => {
+		const consent = await closedMidMove()
+
+		await expect(consent.saved(UUID_B, DIGEST_1)).resolves.toBe(false)
+		expect(consent.enabled).toBe(false)
+		expect(consent.awaitsSaved).toBe(false)
+		expect(consent.persisting).toBe(false)
+		expect(fakeStore.has(macroConsentKey(UUID_A))).toBe(false)
+		expect(stored(UUID_B)).toEqual({ projectDigest: DIGEST_1, granted: expect.any(Number) as number })
+	})
+
+	it.each([DIGEST_2, null])("deletes the old row and writes none for %s", async digest => {
+		const consent = await closedMidMove()
+
+		await consent.saved(UUID_B, digest)
+		expect(fakeStore.size).toBe(0)
+		expect(consent.persisting).toBe(false)
+	})
+
+	it.each([UUID_A, UUID_B])("a [Disable] of either uuid wins (%s)", async uuid => {
+		const consent = await closedMidMove()
+		const reopened = openMacroConsent(uuid, DIGEST_1)
+
+		await reopened.disable()
+		expect(consent.awaitsSaved).toBe(false)
+		await consent.saved(UUID_B, DIGEST_1)
+		expect(fakeStore.size).toBe(0)
+		reopened.dispose()
+	})
+
+	it.each([UUID_A, UUID_B])("a revocation or a forget from another tab wins (%s)", async uuid => {
+		for (const kind of ["revoke", "forget"]) {
+			const consent = await closedMidMove()
+
+			await fromOtherTab({ kind, fileUuid: uuid })
+			expect(consent.awaitsSaved).toBe(false)
+			await consent.saved(UUID_B, DIGEST_1)
+			expect(fakeStore.size).toBe(0)
+		}
+	})
+
+	it("Clear all wins, also while the new row is being written", async () => {
+		const before = await closedMidMove()
+
+		await clearAllMacroConsents()
+		await before.saved(UUID_B, DIGEST_1)
+		expect(fakeStore.size).toBe(0)
+
+		const during = await closedMidMove()
+		const land = holdWrites()
+		const saving = during.saved(UUID_B, DIGEST_1)
+
+		await clearAllMacroConsents()
+		land()
+		await saving
+		expect(fakeStore.size).toBe(0)
+	})
+
+	it("a revocation of the uuid being left wins while the new row is being written", async () => {
+		const consent = await closedMidMove()
+		const land = holdWrites()
+		const saving = consent.saved(UUID_B, DIGEST_1)
+
+		await fromOtherTab({ kind: "revoke", fileUuid: UUID_A })
+		land()
+		await saving
+		expect(fakeStore.size).toBe(0)
+	})
+
+	it("abandoned, it touches no row", async () => {
+		const consent = await closedMidMove()
+
+		consent.abandonSave()
+		expect(consent.awaitsSaved).toBe(false)
+		expect([...fakeStore.keys()]).toEqual([macroConsentKey(UUID_A)])
+	})
+
+	it("keeps nothing pending for a consent that was off, not remembered or not moving", async () => {
+		const off = openMacroConsent(UUID_A, DIGEST_1)
+		const session = openMacroConsent(UUID_A, DIGEST_1)
+		const still = openMacroConsent(UUID_A, DIGEST_1)
+
+		off.saving(UUID_B)
+		off.dispose()
+		await session.enable(false)
+		session.saving(UUID_B)
+		session.dispose()
+		await still.enable(true)
+		still.dispose()
+
+		for (const consent of [off, session, still]) {
+			expect(consent.awaitsSaved).toBe(false)
+		}
 	})
 })
 

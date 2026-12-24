@@ -2,9 +2,11 @@
 import { isValidElement, type ReactNode } from "react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react"
+import type { MacroFinding } from "@filen/office/core/macros/lang/bytecode"
 import type { MacroEventBinding } from "@filen/office/core/macros/types"
 import type { MacroInspection } from "@filen/office/dom/macros/inspect"
 import type { MacroBannerProps } from "@/features/office/macros/macroBanner"
+import { MacroCodeViewer, type MacroCodeViewerProps } from "@/features/office/macros/macroCodeViewer"
 import {
 	MACRO_REREAD_FAILED_MESSAGE,
 	listedTriggers,
@@ -172,6 +174,41 @@ describe("Enable after a save moved the file", () => {
 	})
 })
 
+describe("Enable while the saved file is read again", () => {
+	it("is pending, so one click reads the file once and asks once", async () => {
+		mocks.inspect.mockResolvedValue(PROJECT)
+
+		const read = vi.fn((): Promise<MacroDocumentRead | null> => Promise.resolve(BYTES))
+		const { result, rerender } = renderHook(({ uuid }: { readonly uuid: string }) => useMacroDocument(options(read, uuid)), {
+			initialProps: { uuid: "first" }
+		})
+
+		await inspected(result)
+		rerender({ uuid: "second" })
+
+		const slow = Promise.withResolvers<MacroInspection>()
+
+		mocks.inspect.mockImplementationOnce(() => slow.promise)
+		read.mockClear()
+		expect(bannerProps(result.current.banner).enablePending).toBe(false)
+		await act(async () => {
+			bannerProps(result.current.banner).onEnable()
+			await Promise.resolve()
+		})
+		expect(bannerProps(result.current.banner).enablePending).toBe(true)
+
+		await act(async () => {
+			slow.resolve(PROJECT)
+			await Promise.resolve()
+		})
+		await waitFor(() => {
+			expect(mocks.findRefusals).toHaveBeenCalledTimes(1)
+		})
+		expect(bannerProps(result.current.banner).enablePending).toBe(false)
+		expect(read).toHaveBeenCalledTimes(1)
+	})
+})
+
 describe("Enable after a save, when the editor closes meanwhile", () => {
 	it("stops the inspection and opens nothing for the closed editor", async () => {
 		mocks.inspect.mockResolvedValue(PROJECT)
@@ -212,6 +249,93 @@ describe("Enable after a save, when the editor closes meanwhile", () => {
 		})
 		expect(mocks.opened).toHaveBeenCalledTimes(1)
 		expect(mocks.findRefusals).not.toHaveBeenCalled()
+	})
+})
+
+describe("the refused code shown once another project took over the document", () => {
+	const OTHER = { ...PROJECT, projectDigest: "b".repeat(64) } as MacroInspection
+	const OLD = [{ module: "Module1", line: 1 }] as unknown as readonly MacroFinding[]
+	const NEW = [{ module: "Module1", line: 2 }] as unknown as readonly MacroFinding[]
+
+	function viewCodeFindings(dialogs: ReactNode): readonly MacroFinding[] | undefined {
+		if (!isValidElement<{ children: ReactNode }>(dialogs)) throw new Error("no dialogs")
+
+		const viewer = ([] as ReactNode[])
+			.concat(dialogs.props.children)
+			.find(child => isValidElement(child) && child.type === MacroCodeViewer)
+
+		if (!isValidElement<MacroCodeViewerProps>(viewer)) throw new Error("no View code")
+
+		return viewer.props.findings
+	}
+
+	async function enable(result: { readonly current: MacroDocument }): Promise<void> {
+		await act(async () => {
+			bannerProps(result.current.banner).onEnable()
+			await Promise.resolve()
+		})
+	}
+
+	it("is the new project's own, never the old one's, nor a late result for it", async () => {
+		mocks.inspect.mockResolvedValue(PROJECT)
+		mocks.findRefusals.mockResolvedValueOnce(OLD)
+
+		const { result, rerender } = renderHook(
+			({ uuid }: { readonly uuid: string }) => useMacroDocument(options(() => Promise.resolve(BYTES), uuid)),
+			{ initialProps: { uuid: "first" } }
+		)
+
+		await inspected(result)
+		await enable(result)
+		await waitFor(() => {
+			expect(viewCodeFindings(result.current.dialogs)).toBe(OLD)
+		})
+
+		const late = Promise.withResolvers<readonly MacroFinding[]>()
+
+		mocks.findRefusals.mockReturnValueOnce(late.promise)
+		await enable(result)
+		mocks.inspect.mockResolvedValue(OTHER)
+		rerender({ uuid: "second" })
+		await enable(result)
+		await waitFor(() => {
+			expect(mocks.opened).toHaveBeenLastCalledWith("b".repeat(64))
+		})
+		expect(viewCodeFindings(result.current.dialogs)).toBeUndefined()
+
+		mocks.findRefusals.mockResolvedValueOnce(NEW)
+		await enable(result)
+		await waitFor(() => {
+			expect(viewCodeFindings(result.current.dialogs)).toBe(NEW)
+		})
+		await act(async () => {
+			late.resolve(OLD)
+			await late.promise
+		})
+		expect(viewCodeFindings(result.current.dialogs)).toBe(NEW)
+	})
+
+	it("is hidden while only the old project's was found", async () => {
+		mocks.inspect.mockResolvedValue(PROJECT)
+		mocks.findRefusals.mockResolvedValueOnce(OLD)
+
+		const { result, rerender } = renderHook(
+			({ uuid }: { readonly uuid: string }) => useMacroDocument(options(() => Promise.resolve(BYTES), uuid)),
+			{ initialProps: { uuid: "first" } }
+		)
+
+		await inspected(result)
+		await enable(result)
+		await waitFor(() => {
+			expect(viewCodeFindings(result.current.dialogs)).toBe(OLD)
+		})
+		mocks.inspect.mockResolvedValue(OTHER)
+		rerender({ uuid: "second" })
+		await enable(result)
+		await waitFor(() => {
+			expect(mocks.opened).toHaveBeenLastCalledWith("b".repeat(64))
+		})
+		expect(viewCodeFindings(result.current.dialogs)).toBeUndefined()
 	})
 })
 
