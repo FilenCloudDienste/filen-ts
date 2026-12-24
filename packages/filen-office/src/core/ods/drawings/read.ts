@@ -3,7 +3,7 @@ import type { OdfStyleResolver } from "../../odf/resolve"
 import { childNamed, type OdfElement } from "../../odf/tree"
 import { decompose, transformMatrix } from "../../odf/transform"
 import { parseLength } from "../../odf/units"
-import { presetOfOdfType } from "../../odf/presetShapes"
+import { cornerRadiusGuides, presetOfOdfType } from "../../odf/presetShapes"
 import { CONTENT_TYPES } from "../../xlsx/drawings/mediaTypes"
 import { escapeAttribute, escapeText } from "../../xml/index"
 import { EMU_PER_PT } from "../convert/shapes"
@@ -357,8 +357,8 @@ function frame(element: OdfElement, resolver: OdfStyleResolver | undefined, has:
 	}
 }
 
-function modifiersOf(geometry: OdfElement): number[] {
-	return (geometry.attributes.get("draw:modifiers") ?? "")
+export function modifiersOf(modifiers: string | undefined): number[] {
+	return (modifiers ?? "")
 		.trim()
 		.split(/[\s,]+/u)
 		.filter(item => item !== "")
@@ -371,19 +371,27 @@ function shape(element: OdfElement, resolver: OdfStyleResolver | undefined): Ods
 	let guides: readonly { readonly name: string; readonly formula: string }[] = []
 	let flipH = false
 	let flipV = false
+	const w = length(element, "svg:width") ?? 0
+	const h = length(element, "svg:height") ?? 0
 
 	if (element.name === "draw:ellipse" || element.name === "draw:circle") {
 		if (element.attributes.has("draw:kind") && element.attributes.get("draw:kind") !== "full") return { kind: "none", why: "arc" }
 
 		name = "ellipse"
 	} else if (element.name === "draw:rect") {
-		name = element.attributes.has("draw:corner-radius") ? "roundRect" : "rect"
+		const radius = length(element, "draw:corner-radius") ?? 0
+
+		if (radius > 0) {
+			name = "roundRect"
+			guides = cornerRadiusGuides(radius, w, h)
+		}
 	} else {
 		const geometry = childNamed(element, "draw:enhanced-geometry")
 		const type = geometry?.attributes.get("draw:type")
-		const w = length(element, "svg:width") ?? 0
-		const h = length(element, "svg:height") ?? 0
-		const found = geometry === undefined || type === undefined ? undefined : presetOfOdfType(type, modifiersOf(geometry), w, h)
+		const found =
+			geometry === undefined || type === undefined
+				? undefined
+				: presetOfOdfType(type, modifiersOf(geometry.attributes.get("draw:modifiers")), w, h)
 
 		if (found === undefined || geometry === undefined) return { kind: "none", why: `shape ${type ?? "outline"}` }
 

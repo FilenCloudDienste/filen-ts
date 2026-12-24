@@ -1,4 +1,6 @@
+import { resizedCornerRadius } from "../../../odf/presetShapes"
 import { parseLength } from "../../../odf/units"
+import type { ShapeNode } from "../../../presentation/model"
 import { EMU_PER_PT } from "../../read/fills"
 import type { AttributeChange } from "./shape"
 
@@ -38,4 +40,19 @@ export function changedLengths(changes: readonly AttributeChange[], attributes: 
 
 		return written === undefined || written !== emuOf(change.value)
 	})
+}
+
+// The draw:corner-radius a draw:rect takes on a new box (its sides as written), undefined when it stays: ODF holds a
+// length, DrawingML a share of the shorter side, which the shape keeps.
+export function cornerRadiusOn(
+	shape: ShapeNode,
+	radius: string | undefined,
+	width: string | undefined,
+	height: string | undefined
+): string | undefined {
+	const geometry = shape.props?.geometry
+
+	return radius === undefined || geometry?.kind !== "preset" || geometry.preset !== "roundRect"
+		? undefined
+		: resizedCornerRadius(radius, geometry.guides, parseLength(width) ?? 0, parseLength(height) ?? 0)
 }

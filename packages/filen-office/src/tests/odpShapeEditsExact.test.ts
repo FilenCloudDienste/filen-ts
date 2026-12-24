@@ -99,7 +99,8 @@ describe("a custom outline in an ODP grouped, resized with its group and ungroup
 		const markup = await content(ungrouped.bytes)
 
 		expect(element(markup, "custom")).toContain(CUSTOM)
-		expect(element(markup, "hexagon")).toContain('draw:type="hexagon" draw:modifiers="3000"')
+		// Its corners' depth, a share of the shorter side, on the new width: 3000 / 1.2.
+		expect(element(markup, "hexagon")).toContain('draw:type="hexagon" draw:modifiers="2500"')
 
 		for (let k = 0; k < 3; k++) expect((await d.undo()).ok).toBe(true)
 

@@ -8,6 +8,7 @@ import { filenTheme } from "../core/templates/themes/catalog"
 import { themeName } from "../core/templates/themes/model"
 import { odpGalleryMaster } from "../core/templates/themes/odp"
 import { designDeck, designDeckParts, designOdp } from "./presentationDesignFixtures"
+import { DEFAULT_MASTER, odpBytes } from "./odpFixtures"
 import { driveSession } from "./odpWriteDrive"
 import { entriesOf, openOdpDeck } from "./odpWriteFixtures"
 import { editHarness } from "./presentationEditFixtures"
@@ -314,6 +315,31 @@ describe("a scaled slide size change", () => {
 })
 
 describe("a scaled slide size change on an ODP deck", () => {
+	it("scales the corner radius of rectangles on pages and master pages", async () => {
+		const rect = (name: string, place: string): string =>
+			`<draw:rect draw:name="${name}" svg:width="6cm" svg:height="3cm" ${place} draw:corner-radius="0.6cm"/>`
+		const at = 'svg:x="2cm" svg:y="2cm"'
+		const turned = 'draw:transform="rotate (0.5) translate (4cm 8cm)"'
+		const d = await driveSession(
+			odpBytes({
+				body: `<draw:page draw:name="One" draw:master-page-name="M">${rect("Page", at)}</draw:page>`,
+				masters: DEFAULT_MASTER.replace(
+					"</style:master-page>",
+					`${rect("Master", at)}${rect("Turned", turned)}</style:master-page>`
+				)
+			})
+		)
+		const { cx, cy } = d.session.deck.size
+
+		expect((await d.command({ family: "design", kind: "setSize", cx: cx / 2, cy: cy / 2, scale: "ensureFit" })).ok).toBe(true)
+
+		const entries = await entriesOf((await d.save()).bytes ?? new Uint8Array())
+		const markup = `${text(entries.get("content.xml"))}${text(entries.get("styles.xml"))}`
+
+		for (const name of ["Page", "Master", "Turned"])
+			expect(new RegExp(`<draw:rect draw:name="${name}"[^>]*>`, "u").exec(markup)?.[0]).toContain('draw:corner-radius="0.3cm"')
+	})
+
 	it("scales the pages' text and the font sizes of styles.xml, and an undo after the save scales them back", async () => {
 		const bytes = await designOdp(2)
 		const d = await driveSession(bytes)

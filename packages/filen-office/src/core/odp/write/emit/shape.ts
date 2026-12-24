@@ -35,11 +35,17 @@ import {
 	styleChanges,
 	type StyleChanges
 } from "../styles"
-import { odfCustomAttributes, odfPresetAttributes, odfPresetGeometry, presetDependsOnSize } from "../../../odf/presetShapes"
+import {
+	odfCustomAttributes,
+	odfPresetAttributes,
+	odfPresetGeometry,
+	presetDependsOnSize,
+	resizedTypeModifiers
+} from "../../../odf/presetShapes"
 import { canonicalName, parseLength } from "../../../odf/index"
 import { transformMatrix, xfrmOf } from "../../read/shapes"
 import { resourceFillChanges, resourceLineChanges } from "../resources"
-import { BOXED, LENGTHS, LINES, changedLengths, emuOf } from "./box"
+import { BOXED, LENGTHS, LINES, changedLengths, cornerRadiusOn, emuOf } from "./box"
 import { textScaleOf } from "../../../presentation/edit/apply/design"
 import { keptTextNames, odpKeptTextMarkup, odpResourceFill, odpResourceLine, odpScaledTextChanges, type KeptTextNames } from "./design"
 import { isRefused } from "../../../presentation/refusal"
@@ -624,7 +630,11 @@ export class OdpShapeWriter {
 		if (isRefused(style)) return style
 		if (style !== undefined) changes.push(style)
 
-		const outline = aspects.geometry === true && !route ? "rewrite" : this.boxOutline(shape, node, name, aspects, box)
+		// The sides as the element will hold them (rounded, or the source's spelling), which is what a reader measures on.
+		const side = (attribute: "svg:width" | "svg:height"): string | undefined =>
+			changes.find(change => change.name === attribute)?.value ?? fragment.attributes(node).get(attribute)
+		const size = { w: side("svg:width"), h: side("svg:height") }
+		const outline = aspects.geometry === true && !route ? "rewrite" : this.boxOutline(shape, node, name, aspects, box, size)
 		let mirrors: AttributeChange[] | undefined
 
 		if (outline === "rewrite") {
@@ -635,6 +645,12 @@ export class OdpShapeWriter {
 			appendAll(changes, geometry.attributes)
 			if (geometry.enhanced !== undefined) replaced.set("draw:enhanced-geometry", geometry.enhanced)
 		} else mirrors = outline
+
+		if (name === "draw:rect" && aspects.xfrm === true) {
+			const radius = cornerRadiusOn(shape, fragment.attributes(node).get("draw:corner-radius"), size.w, size.h)
+
+			if (radius !== undefined) changes.push({ name: "draw:corner-radius", value: radius })
+		}
 
 		// A formula frame's text is its object: a new one for a changed equation, its stale replacement picture gone;
 		// text that is no longer one equation alone turns it into a text frame.
@@ -1332,14 +1348,15 @@ export class OdpShapeWriter {
 
 	// What a custom shape's new box does to its draw:enhanced-geometry: an outline evaluated for the box (ooxml-*, a
 	// preset written from DrawingML) is written again when the size or a flip changes; any other (an ODF type with its
-	// modifiers, a path with its formulas and handles) is kept, its mirrors turned as the flips changed (and a
-	// trapezoid's inset kept on its new width).
+	// modifiers, a path with its formulas and handles) is kept, its mirrors turned as the flips changed (and an
+	// adjustment ODF measures on the width or height, a trapezoid's inset or an arrow's head, kept on its new box).
 	private boxOutline(
 		shape: ShapeNode,
 		node: number,
 		name: string,
 		aspects: Aspects,
-		after: Xfrm | undefined
+		after: Xfrm | undefined,
+		size: { readonly w: string | undefined; readonly h: string | undefined }
 	): "rewrite" | AttributeChange[] | undefined {
 		const before = aspects.pristine?.xfrm
 
@@ -1396,6 +1413,19 @@ export class OdpShapeWriter {
 			// An adjustment the type cannot hold on the new box is written as the evaluated outline.
 			if (outline.find(([key]) => key === "draw:type")?.[1] !== "trapezoid") return "rewrite"
 			if (modifier !== undefined) changes.push({ name: "draw:modifiers", value: modifier })
+		} else if (resized && geometry?.kind === "preset" && (attributes.get("draw:enhanced-path") ?? "") === "") {
+			// So does an arrow's head, and any other modifier ODF measures on one side.
+			const modifiers = (attributes.get("draw:modifiers") ?? "").split(/\s+/u).filter(item => item !== "")
+			const kept = resizedTypeModifiers(
+				attributes.get("draw:type") ?? "",
+				modifiers.map(item => Number(item) || 0),
+				geometry.guides,
+				parseLength(size.w) ?? after.cx,
+				parseLength(size.h) ?? after.cy
+			)
+
+			if (kept?.exact === false) return "rewrite"
+			if (kept !== undefined) changes.push({ name: "draw:modifiers", value: kept.modifiers })
 		}
 
 		return changes

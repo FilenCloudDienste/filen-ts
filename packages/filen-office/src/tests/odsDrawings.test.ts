@@ -397,6 +397,67 @@ async function reopened(bytes: Uint8Array, name: string): Promise<SheetDrawings[
 	return found
 }
 
+describe("ODS shapes resized", () => {
+	const typed = (type: string, modifiers: string): string =>
+		`<draw:custom-shape draw:name="Sized" svg:width="6cm" svg:height="3cm" svg:x="1cm" svg:y="1cm"><draw:enhanced-geometry svg:viewBox="0 0 21600 21600" draw:type="${type}" draw:modifiers="${modifiers}" draw:enhanced-path="M 0 0 L $0 21600 N"/></draw:custom-shape>`
+	const rounded = '<draw:rect draw:name="Sized" svg:width="6cm" svg:height="3cm" svg:x="1cm" svg:y="1cm" draw:corner-radius="0.6cm"/>'
+	const CM = 360_000
+
+	async function guidesOf(bytes: Uint8Array): Promise<string | undefined> {
+		const result = await odsToXlsx(bytes)
+
+		if (!result.ok) throw new Error(result.message)
+
+		const drawing = strFromU8(unzipSync(result.bytes)["xl/drawings/drawing1.xml"] ?? new Uint8Array(0))
+
+		return /<a:avLst>(.*?)<\/a:avLst>/u.exec(drawing)?.[1]
+	}
+
+	async function placed(source: Uint8Array, box: { x: number; y: number; cx: number; cy: number }): Promise<Uint8Array> {
+		const { session, sheet } = await open(source)
+		const shape = await objectNamed(session, sheet, "Sized")
+		const anchor = { mode: "absolute" as const, ...box }
+
+		expect((await session.command({ type: "drawing.move", sheet, key: shape.key, stamp: shape.stamp, anchor })).ok).toBe(true)
+
+		const bytes = await saved(session)
+
+		session.close()
+
+		return bytes
+	}
+
+	// 6 × 3 cm to 12 × 3 cm: what ODF measures on the width halves; to 6 × 1.5 cm: the shorter side does.
+	it.each([
+		["right-arrow", typed("right-arrow", "16200 5400"), { cx: 12 * CM, cy: 3 * CM }, 'draw:modifiers="18900 5400"'],
+		["left-arrow", typed("left-arrow", "5400 7000"), { cx: 12 * CM, cy: 3 * CM }, 'draw:modifiers="2700 7000"'],
+		["up-arrow", typed("up-arrow", "5400 7000"), { cx: 12 * CM, cy: 3 * CM }, 'draw:modifiers="5400 7000"'],
+		["trapezoid", typed("trapezoid", "4000"), { cx: 12 * CM, cy: 3 * CM }, 'draw:modifiers="2000"'],
+		["rounded rectangle", rounded, { cx: 6 * CM, cy: 1.5 * CM }, 'draw:corner-radius="0.3cm"']
+	] as const)("keeps the adjustments of a %s it writes", async (_, markup, size, written) => {
+		const source = workbook(markup)
+		const bytes = await placed(source, { x: CM, y: CM, ...size })
+
+		expect(entry(bytes, "content.xml")).toContain(written)
+		expect(await guidesOf(bytes)).toBe(await guidesOf(source))
+	})
+
+	it("writes the nearest adjustment the type holds, as deep as the box", async () => {
+		const bytes = await placed(workbook(typed("left-arrow", "21600 5400")), { x: CM, y: CM, cx: 3 * CM, cy: 3 * CM })
+
+		expect(entry(bytes, "content.xml")).toContain('draw:modifiers="21600 5400"')
+		expect(
+			entry(await placed(workbook(typed("left-arrow", "16000 5400")), { x: CM, y: CM, cx: 3 * CM, cy: 3 * CM }), "content.xml")
+		).toContain('draw:modifiers="21600 5400"')
+	})
+
+	it("leaves a shape that only moves as written", async () => {
+		const bytes = await placed(workbook(typed("right-arrow", "12345.6 5000")), { x: 0, y: 0, cx: 6 * CM, cy: 3 * CM })
+
+		expect(entry(bytes, "content.xml")).toContain('draw:modifiers="12345.6 5000"')
+	})
+})
+
 describe("ODS objects in cells edited", () => {
 	it("deletes an object anchored to a cell from its cell, the cell kept", async () => {
 		const { session, sheet } = await open(grid(IMAGE_FRAME, 1, 1))
@@ -871,6 +932,35 @@ describe("ODS pictures and shapes converted", () => {
 		expect(drawing).toContain('<a:solidFill><a:srgbClr val="ff0000"></a:srgbClr></a:solidFill><a:ln><a:noFill/></a:ln>')
 		expect(drawing).toContain("<a:t>Heading</a:t>")
 		expect(drawing).toContain("<a:t>Deep</a:t>")
+	})
+
+	it("carries the adjustments of shapes and the radius of rounded corners", async () => {
+		const adjusted = (name: string, type: string, modifiers: string): string =>
+			`<draw:custom-shape draw:name="${name}" svg:width="6cm" svg:height="3cm" svg:x="1cm" svg:y="1cm"><draw:enhanced-geometry svg:viewBox="0 0 21600 21600" draw:type="${type}"${modifiers} draw:enhanced-path="M 0 0 L 21600 21600 N"/></draw:custom-shape>`
+		const rounded = (radius: string): string =>
+			`<draw:rect draw:name="Rect" svg:width="6cm" svg:height="3cm" svg:x="1cm" svg:y="1cm" draw:corner-radius="${radius}"/>`
+		const bytes = workbook(
+			adjusted("Arrow", "right-arrow", ' draw:modifiers="5000 9000"') +
+				adjusted("Pill", "round-rectangle", ' draw:modifiers="10800"') +
+				adjusted("Plain", "right-arrow", ' draw:modifiers="16200 5400"') +
+				rounded("0.6cm") +
+				rounded("0cm")
+		)
+		const result = await odsToXlsx(bytes)
+
+		if (!result.ok) throw new Error(result.message)
+
+		const drawing = strFromU8(unzipSync(result.bytes)["xl/drawings/drawing1.xml"] ?? new Uint8Array(0))
+
+		expect(
+			[...drawing.matchAll(/<a:prstGeom prst="(\w+)"><a:avLst>(.*?)<\/a:avLst>/gu)].map(([, preset, guides]) => [preset, guides])
+		).toEqual([
+			["rightArrow", '<a:gd name="adj1" fmla="val 16667"/><a:gd name="adj2" fmla="val 153704"/>'],
+			["roundRect", '<a:gd name="adj" fmla="val 50000"/>'],
+			["rightArrow", ""],
+			["roundRect", '<a:gd name="adj" fmla="val 20000"/>'],
+			["rect", ""]
+		])
 	})
 
 	it("names a picture's cropping, and the objects past the limit", async () => {

@@ -336,3 +336,43 @@ describe("tracked changes in headers and footers", () => {
 		expect(region(styles, "header")).toMatch(/^<text:tracked-changes><text:changed-region/u)
 	})
 })
+
+describe("a first page's header and footer LibreOffice wrote as loext", () => {
+	const FIRST =
+		'<style:master-page style:name="Standard" style:page-layout-name="pm1"><style:header><text:p>Running head</text:p></style:header><loext:header-first><text:p>Letterhead</text:p></loext:header-first><style:footer><text:p>Running foot</text:p></style:footer><loext:footer-first><text:p/></loext:footer-first></style:master-page>'
+	const enter = (e: OdtEditing, words: string): void => {
+		for (let nth = 0; ; nth++) {
+			enterStory(e, "header", nth)
+			if (e.editor.state.doc.textContent === words) return
+			e.editor.exitStory()
+		}
+	}
+
+	it("keeps its element's name through an edit", async () => {
+		const e = await editOdt(document({}, { masters: FIRST }))
+
+		enter(e, "Letterhead")
+		select(e, 0)
+		e.editor.dispatch(e.editor.state.tr.insertText("New "))
+		e.editor.exitStory()
+
+		const { styles } = await written(e)
+
+		expect(styles).toMatch(/<loext:header-first><text:p[^>]*>New Letterhead<\/text:p><\/loext:header-first>/u)
+		expect(styles).toContain("<style:header><text:p>Running head</text:p></style:header>")
+		expect(styles).not.toContain("<style:header-first")
+	})
+
+	it("takes the spacing paragraph a page set up anew puts in each header and footer", async () => {
+		const e = await editOdt(document({}, { masters: FIRST }))
+
+		await execute(e, { type: "page.setup", margins: { top: 1134, footer: 1000, bottom: 1100 } } as DocxEditorCommand)
+
+		const { styles } = await written(e)
+
+		expect(styles).toMatch(/<style:header><text:p>Running head<\/text:p><text:p text:style-name="P\d+"\/><\/style:header>/u)
+		expect(styles).toMatch(/<loext:header-first><text:p>Letterhead<\/text:p><text:p text:style-name="P\d+"\/><\/loext:header-first>/u)
+		expect(styles).toMatch(/<style:footer><text:p text:style-name="P\d+"\/><text:p>Running foot<\/text:p><\/style:footer>/u)
+		expect(styles).toMatch(/<loext:footer-first><text:p text:style-name="P\d+"\/><text:p\/><\/loext:footer-first>/u)
+	})
+})

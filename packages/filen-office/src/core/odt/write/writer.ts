@@ -1,6 +1,7 @@
 import { appendAll, minOf } from "../../arrays"
 import { BytePieces, crc32 } from "../../opc/index"
 import { OdfNs, OdfPackage, OdfStyleResolver, elementName, parseLength, parseRelativeLength, type StyleScope } from "../../odf/index"
+import { masterRegionKind } from "../../odf/styles"
 import { RtfAborted, jobOf, turn, type RtfJob, type RtfTurns } from "../../rtf/turns"
 import type { RtfLockedBlock } from "../../rtf/write/proof"
 import { Namespaces, NodeKind, decodeUtf8, encodeUtf8, parseXml, type XmlDocument } from "../../xml/index"
@@ -2552,9 +2553,9 @@ class OdtWrite {
 					if (attributeOf(styles, namespaces, master, "style:page-layout-name") !== spacer.layout) continue
 
 					for (let region = styles.firstChildElement(master); region >= 0; region = styles.nextSiblingElement(region)) {
-						const element = elementName(styles, namespaces, region)
+						const kind = masterRegionKind(elementName(styles, namespaces, region))
 
-						if (!element.startsWith(`style:${spacer.kind}`)) continue
+						if (kind === undefined || !kind.startsWith(spacer.kind)) continue
 						if (attributeOf(styles, namespaces, region, "style:display") === "false") continue
 
 						const header = spacer.kind === "header"
@@ -7488,7 +7489,7 @@ function regionPlace(styles: XmlDocument, namespaces: Namespaces, master: number
 	let at = styles.isSelfClosing(master) ? styles.end(master) : styles.contentStart(master)
 
 	for (const child of elementsOf(styles, master)) {
-		const own = REGIONS.indexOf(elementName(styles, namespaces, child).replace(/^style:/u, ""))
+		const own = REGIONS.indexOf(masterRegionKind(elementName(styles, namespaces, child)) ?? "")
 
 		if (own >= 0 && own < rank) at = styles.end(child)
 	}

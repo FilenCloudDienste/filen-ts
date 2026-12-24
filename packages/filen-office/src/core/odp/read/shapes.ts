@@ -38,7 +38,7 @@ import {
 } from "../../presentation/model"
 import { NodeKind } from "../../xml/index"
 import { equationText } from "../../presentation/math"
-import { presetOfOdfType } from "../../odf/presetShapes"
+import { cornerRadiusGuides, presetOfOdfType } from "../../odf/presetShapes"
 import { canonicalEventName } from "../../odf/tree"
 import { decompose, transformMatrix, type Matrix } from "../../odf/transform"
 import { readScene } from "../../metafile/dr3d"
@@ -1221,15 +1221,8 @@ function readShape(context: OdpContext, scope: ShapeScope, node: number, depth: 
 			case "draw:rect": {
 				const radius = parseLength(attributes.get("draw:corner-radius"))
 
-				if (radius !== undefined && radius > 0) {
-					const short = Math.max(Math.min(box.w, box.h), 1e-6)
-
-					geometry = {
-						kind: "preset",
-						preset: "roundRect",
-						guides: [{ name: "adj", formula: `val ${String(Math.round(Math.min(50_000, (radius / short) * 100_000)))}` }]
-					}
-				}
+				if (radius !== undefined && radius > 0)
+					geometry = { kind: "preset", preset: "roundRect", guides: cornerRadiusGuides(radius, box.w, box.h) }
 
 				break
 			}

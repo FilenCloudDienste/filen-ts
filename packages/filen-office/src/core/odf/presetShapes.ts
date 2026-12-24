@@ -12,6 +12,7 @@ import { BUILTIN_COUNT, PathFill } from "../drawingml/geometry/program"
 import { EMU_PER_PX } from "../drawingml/reader"
 import { PATH_ARC, PATH_CLOSE, PATH_CUBIC, PATH_LINE, PATH_MOVE, PATH_QUAD, type CustomPath } from "../presentation/model"
 import { own } from "../tables"
+import { parseLength } from "./units"
 
 // A custom outline's text rectangle (a:rect), its sides numbers of EMU or guide names.
 export interface CustomTextRect {
@@ -75,6 +76,54 @@ const OOXML_PREFIX = "ooxml-"
 // (default 5400); DrawingML's is adj 100000ths of the shorter side (default 25000, at most half the width).
 const TRAPEZOID_DEFAULT = 25000
 const VIEW = 21600
+
+// One DrawingML guide of an ODF type's draw:modifiers: (modifier - from) × scale, in 21600ths of `side`, as 100000ths of
+// the shorter side ("ss": of what DrawingML measures it on too).
+interface TypeAdjust {
+	readonly guide: string
+	readonly index: number
+	// The modifier LibreOffice takes when the file gives none.
+	readonly absent: number
+	readonly from: number
+	readonly scale: number
+	readonly side: "w" | "h" | "ss"
+	// What the guide may be, 100000ths of `side`.
+	readonly min: number
+	readonly max: number
+}
+
+function measured(guide: string, side: TypeAdjust["side"], absent: number, max: number, more: Partial<TypeAdjust> = {}): TypeAdjust {
+	return { guide, index: 0, absent, from: 0, scale: 1, side, min: 0, max, ...more }
+}
+
+// An arrow's shaft: its second modifier the shaft's inset from both edges.
+const SHAFT = measured("adj1", "ss", 5400, 100000, { index: 1, from: VIEW / 2, scale: -2 })
+
+// The guides of LibreOffice's types by the preset they read as (the trapezoid's is below). Its ring insets the hole on
+// both sides of a box, DrawingML's donut on the shorter one: they agree on a square.
+const TYPE_ADJUSTS: Readonly<Record<string, readonly TypeAdjust[]>> = {
+	roundRect: [measured("adj", "ss", 3600, 50000)],
+	octagon: [measured("adj", "ss", 6326, 50000)],
+	plus: [measured("adj", "ss", 5400, 50000)],
+	frame: [measured("adj1", "ss", 2700, 50000)],
+	donut: [measured("adj", "ss", 5400, 50000)],
+	triangle: [measured("adj", "ss", 10800, 100000)],
+	hexagon: [measured("adj", "w", 5400, 50000)],
+	parallelogram: [measured("adj", "w", 5400, 100000)],
+	// The mouth's ends, level at 16515 (DrawingML's smile goes no deeper than its default).
+	smileyFace: [measured("adj", "ss", 17520, 4653, { from: 16515, min: -4653 })],
+	rightArrow: [SHAFT, measured("adj2", "w", 16200, 100000, { from: VIEW, scale: -1 })],
+	leftArrow: [SHAFT, measured("adj2", "w", 5400, 100000)],
+	downArrow: [SHAFT, measured("adj2", "h", 16200, 100000, { from: VIEW, scale: -1 })],
+	upArrow: [SHAFT, measured("adj2", "h", 5400, 100000)]
+}
+
+// The trapezoid's inset, at most half the width (its own reading is in presetOfOdfType).
+const TRAPEZOID_ADJUSTS: readonly TypeAdjust[] = [measured("adj", "w", 5400, 50000)]
+
+// A guide this near its preset's default is it: LibreOffice writes its default modifiers whole (its octagon's 6326 is
+// 29287, DrawingML's 29289).
+const WHOLE_MODIFIER = 100000 / VIEW / 2
 
 // EMU per 1/100 mm, the unit of an evaluated outline's view box.
 const EMU_PER_HMM = 360
@@ -451,6 +500,115 @@ export function odfPresetGeometry(preset: string, guides: readonly PresetGuide[]
 		: `<draw:enhanced-geometry${attributes.map(([name, value]) => ` ${name}="${value}"`).join("")}/>`
 }
 
+// `side` of a box over its shorter one.
+function sideRatio(side: TypeAdjust["side"], w: number, h: number): number {
+	return side === "ss" ? 1 : (side === "w" ? w : h) / Math.min(w, h)
+}
+
+function typeGuides(preset: string, modifiers: readonly number[], w: number, h: number): PresetGuide[] {
+	const guides: PresetGuide[] = []
+	const program = presetProgram(preset)
+
+	if (program === undefined || !(Math.min(w, h) > 0)) return guides
+
+	for (const { guide, index, absent, from, scale, side, min, max } of own(TYPE_ADJUSTS, preset) ?? []) {
+		const written = modifiers[index]
+		const modifier = written !== undefined && Number.isFinite(written) ? written : absent
+		const share = Math.min(max, Math.max(min, ((modifier - from) * scale * 100000) / VIEW))
+		const value = Math.round(share * sideRatio(side, w, h))
+
+		if (Math.abs(value - (program.adjustDefaults[program.adjustNames.indexOf(guide)] ?? 0)) > WHOLE_MODIFIER)
+			guides.push({ name: guide, formula: `val ${value}` })
+	}
+
+	return guides
+}
+
+function sameGuides(a: readonly PresetGuide[] | undefined, b: readonly PresetGuide[]): boolean {
+	return a?.length === b.length && a.every(({ name, formula }, k) => name === b[k]?.name && formula === b[k].formula)
+}
+
+// The draw:modifiers of an ODF type (`modifiers` those it has) with which it reads as its preset with `guides` on a
+// `w` × `h` box, its sides as the file holds them: ODF measures some on the width or height, DrawingML on the shorter
+// side. `exact` is false where the type cannot hold them there (the nearest it holds); undefined when nothing changes.
+export function resizedTypeModifiers(
+	type: string,
+	modifiers: readonly number[],
+	guides: readonly PresetGuide[],
+	w: number,
+	h: number
+): { readonly modifiers: string; readonly exact: boolean } | undefined {
+	const preset = PRESETS.get(type)
+	const program = preset === undefined ? undefined : presetProgram(preset)
+	const reads = (candidate: readonly number[]): boolean => sameGuides(presetOfOdfType(type, candidate, w, h)?.guides, guides)
+
+	if (preset === undefined || program === undefined || reads(modifiers)) return undefined
+
+	const adjusts = preset === "trapezoid" ? TRAPEZOID_ADJUSTS : (own(TYPE_ADJUSTS, preset) ?? [])
+	const out = [...modifiers]
+
+	for (const { index, absent } of adjusts) if (!Number.isFinite(out[index])) out[index] = absent
+
+	const text = (): string => out.map(value => (Number.isFinite(value) ? value : 0)).join(" ")
+
+	if (!(Math.min(w, h) > 0)) return { modifiers: text(), exact: false }
+
+	// The shortest that reads as those guides: resized back, a shape has the modifiers it had.
+	for (let digits = 0; digits <= 3; digits++) {
+		for (const { guide, index, from, scale, side, min, max } of adjusts) {
+			if (side === "ss") continue
+
+			const formula = guides.find(({ name }) => name === guide)?.formula
+			const value =
+				formula === undefined ? program.adjustDefaults[program.adjustNames.indexOf(guide)] : Number(formula.slice("val ".length))
+			const share = Math.min(max, Math.max(min, (value ?? 0) / sideRatio(side, w, h)))
+
+			out[index] = Number((from + (share * VIEW) / (100000 * scale)).toFixed(digits))
+		}
+
+		if (reads(out)) return { modifiers: text(), exact: true }
+	}
+
+	return { modifiers: text(), exact: false }
+}
+
+// The shorter side a corner radius is a share of, in points: a flat box's counts as next to nothing, not 0, so its
+// radius still says a share.
+function cornerSide(w: number, h: number): number {
+	return Math.max(Math.min(w, h), 1e-6)
+}
+
+// The roundRect guides of a draw:rect's draw:corner-radius (points, as its `w` × `h`).
+export function cornerRadiusGuides(radius: number, w: number, h: number): PresetGuide[] {
+	const adj = Math.round(Math.min(50000, (radius / cornerSide(w, h)) * 100000))
+
+	return adj === presetProgram("roundRect")?.adjustDefaults[0] ? [] : [{ name: "adj", formula: `val ${adj}` }]
+}
+
+// The draw:corner-radius with which a draw:rect (`radius` the one it has) reads as a roundRect with `guides` on a
+// `w` × `h` box (points, as the file holds them): the shortest in cm, so resized back, it is the one it was (toFixed: a
+// length in ODF has no exponent). Undefined when it stays.
+export function resizedCornerRadius(radius: string, guides: readonly PresetGuide[], w: number, h: number): string | undefined {
+	const reads = (candidate: string): boolean => sameGuides(cornerRadiusGuides(parseLength(candidate) ?? 0, w, h), guides)
+
+	if (reads(radius)) return undefined
+
+	const formula = guides.find(({ name }) => name === "adj")?.formula
+	const adj = formula === undefined ? (presetProgram("roundRect")?.adjustDefaults[0] ?? 0) : Number(formula.slice("val ".length))
+
+	// (A radius that rounds to no share stays one: without it the element is a plain rectangle.)
+	const value = ((Math.max(adj, 0.25) / 100000) * cornerSide(w, h) * 2.54) / 72
+
+	// 15: the smallest share of a flat box.
+	for (let digits = 0; digits <= 15; digits++) {
+		const text = value.toFixed(digits)
+
+		if (Number(text) > 0 && reads(`${text}cm`)) return `${text}cm`
+	}
+
+	return undefined
+}
+
 // The preset an ODF draw:type names (with its draw:modifiers for a `w` × `h` shape, any unit), and whether its
 // draw:mirror-vertical reads inverted; undefined for a type that is none.
 export function presetOfOdfType(
@@ -480,7 +638,7 @@ export function presetOfOdfType(
 	const preset = PRESETS.get(type)
 
 	if (preset === undefined) return undefined
-	if (preset !== "trapezoid") return { preset, guides: [], invertsV: false }
+	if (preset !== "trapezoid") return { preset, guides: typeGuides(preset, modifiers, w, h), invertsV: false }
 
 	const ss = Math.min(w, h)
 	const modifier = modifiers[0] ?? VIEW / 4

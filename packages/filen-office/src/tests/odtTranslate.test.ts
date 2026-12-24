@@ -101,6 +101,26 @@ describe("ODT text and paragraphs", () => {
 		expect(partText(translation, `word/${target(plain, "first")}`)).toContain(`Page ${plain}`)
 	})
 
+	it.each(["header", "footer"] as const)("shows a first-page %s LibreOffice wrote as loext, unless it is hidden", async tag => {
+		const first = (display: string) =>
+			translated({
+				masters: `<style:master-page style:name="Standard"><style:${tag}><text:p>Running</text:p></style:${tag}><loext:${tag}-first${display}><text:p>Letterhead</text:p></loext:${tag}-first></style:master-page>`,
+				body: "<text:p>x</text:p>"
+			})
+		const translation = await first("")
+		const xml = partText(translation, "word/document.xml")
+		const id = new RegExp(`<w:${tag}Reference w:type="first" r:id="([^"]+)"`).exec(xml)?.[1] ?? ""
+		const target = new RegExp(`Id="${id}"[^>]*Target="([^"]+)"`).exec(partText(translation, "word/_rels/document.xml.rels"))?.[1] ?? ""
+
+		expect(xml).toContain("<w:titlePg/>")
+		expect(partText(translation, `word/${target}`)).toContain("Letterhead")
+
+		const hidden = partText(await first(' style:display="false"'), "word/document.xml")
+
+		expect(hidden).not.toContain("<w:titlePg/>")
+		expect(hidden).not.toContain('w:type="first"')
+	})
+
 	it("turns notes into footnotes and endnotes with their references", async () => {
 		const translation = await translated({
 			body: '<text:p>a<text:note text:note-class="footnote"><text:note-citation>1</text:note-citation><text:note-body><text:p>foot</text:p></text:note-body></text:note>b<text:note text:note-class="endnote"><text:note-citation text:label="*">*</text:note-citation><text:note-body><text:p>end</text:p></text:note-body></text:note></text:p>'

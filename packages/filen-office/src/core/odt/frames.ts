@@ -2,7 +2,7 @@ import { maxOf, minOf } from "../arrays"
 import { parseLength, parsePercent, type OdfProperties } from "../odf/index"
 import { customGeometry, enhancedPath, Evaluator, GeometryError, pointsPath, svgPath, type SubPath } from "./geometry"
 import type { Translator } from "./translator"
-import { presetOfOdfType } from "../odf/presetShapes"
+import { cornerRadiusGuides, presetOfOdfType, type PresetGuide } from "../odf/presetShapes"
 import { color } from "./props"
 import { decompose, transformMatrix } from "../odf/transform"
 import { MAX_IMAGE_BYTES, sniffImage } from "../docx/objects/images"
@@ -1047,20 +1047,19 @@ export class Frames {
 
 					if (preset === undefined) translator.lossy("shapeApproximated")
 
-					const avLst = (preset?.guides ?? [])
-						.map(guide => `<a:gd name="${esc(guide.name)}" fmla="${esc(guide.formula)}"/>`)
-						.join("")
-
-					geometry = `<a:prstGeom prst="${esc(preset?.preset ?? "rect")}"><a:avLst>${avLst}</a:avLst></a:prstGeom>`
+					geometry = presetGeometry(preset?.preset ?? "rect", preset?.guides ?? [])
 					flips = { h: mirrorX, v: preset?.invertsV === true ? !mirrorY : mirrorY }
 				}
 
 				break
 			}
-			case "draw:rect":
-				if (parseLength(attributes.get("draw:corner-radius")) !== undefined)
-					geometry = '<a:prstGeom prst="roundRect"><a:avLst/></a:prstGeom>'
+			case "draw:rect": {
+				const radius = parseLength(attributes.get("draw:corner-radius")) ?? 0
+
+				if (radius > 0) geometry = presetGeometry("roundRect", cornerRadiusGuides(radius, placement.width, placement.height))
+
 				break
+			}
 			case "draw:ellipse":
 			case "draw:circle":
 				geometry = '<a:prstGeom prst="ellipse"><a:avLst/></a:prstGeom>'
@@ -1304,6 +1303,12 @@ function groupMember(graphic: string, x: number, y: number, link: string): strin
 	return link === ""
 		? placed
 		: placed.replace(MEMBER_NAME, (tag: string) => `${tag.slice(0, -2)}>${link}</${tag.slice(1, tag.indexOf(" "))}>`)
+}
+
+function presetGeometry(preset: string, guides: readonly PresetGuide[]): string {
+	const avLst = guides.map(guide => `<a:gd name="${esc(guide.name)}" fmla="${esc(guide.formula)}"/>`).join("")
+
+	return `<a:prstGeom prst="${esc(preset)}"><a:avLst>${avLst}</a:avLst></a:prstGeom>`
 }
 
 function viewBoxOf(value: string | undefined, placement: Placement): { left: number; top: number; width: number; height: number } {

@@ -17,7 +17,8 @@ import {
 	type LineProps,
 	type Refused,
 	type ShapeNode,
-	type SlideRef
+	type SlideRef,
+	type Xfrm
 } from "../../../presentation/model"
 import { formerName, isIssuedName, noteFormerName } from "../../../presentation/issuedNames"
 import { filenTheme } from "../../../templates/themes/catalog"
@@ -42,7 +43,7 @@ import {
 	type StyleChanges
 } from "../styles"
 import { EMU_PER_PT } from "../../read/fills"
-import { BOXED, LINES } from "./box"
+import { BOXED, LINES, cornerRadiusOn } from "./box"
 import { pictureFillEntry } from "./picture"
 import { IDENTITY, compose, groupAffine, lineEnds, placed, type Affine } from "./shape"
 import { isRefused } from "../../../presentation/refusal"
@@ -697,6 +698,12 @@ function moveShapes(
 		const name = fragment.name(src.node)
 		const attributes = fragment.attributes(src.node)
 		const transform = attributes.get("draw:transform")
+		const keepCorners = (box: Xfrm): void => {
+			const radius =
+				name === "draw:rect" ? cornerRadiusOn(shape, attributes.get("draw:corner-radius"), cm(box.cx), cm(box.cy)) : undefined
+
+			if (radius !== undefined) set(src.node, "draw:corner-radius", radius)
+		}
 
 		if (name === "draw:g") {
 			const group = groupAffine(xfrm)
@@ -720,6 +727,7 @@ function moveShapes(
 
 				set(src.node, "svg:width", cm(box.cx))
 				set(src.node, "svg:height", cm(box.cy))
+				keepCorners(box)
 				set(
 					src.node,
 					"draw:transform",
@@ -754,6 +762,8 @@ function moveShapes(
 		if (box.rot !== 0) return refused("unsupported", "a master page shape turned by its group, resized with the slide")
 
 		for (const [index, each] of names.entries()) set(src.node, each, wanted[index] as string)
+
+		keepCorners(box)
 	}
 
 	return undefined

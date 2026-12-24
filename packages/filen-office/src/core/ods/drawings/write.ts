@@ -14,6 +14,8 @@ import type { XlsxSheetEntry } from "../../xlsx/model/types"
 import { XmlEditor, decodeUtf8, encodeUtf8, escapeAttribute, escapeText, parseXml, type XmlDocument } from "../../xml/index"
 import type { OdsChartSource, OdsDrawingSource } from "../charts/read"
 import { copiedObject } from "../charts/write"
+import { cornerRadiusGuides, presetOfOdfType, resizedCornerRadius, resizedTypeModifiers } from "../../odf/presetShapes"
+import { parseLength } from "../../odf/units"
 import { chartObject } from "../convert/chart"
 import { EMU_PER_PT } from "../convert/shapes"
 import { ofSheetName } from "../formula/toOf"
@@ -24,6 +26,7 @@ import { OdsSheet, sourceTableOf } from "../workbook"
 import type { SourceAxis } from "../write/axis"
 import type { CellShapeEdit } from "../write/features"
 import { BLIP_EMBED, frameMarkup, imageMarkup, objectMarkup, type FrameBox } from "./frame"
+import { modifiersOf } from "./read"
 
 // What a save writes of a sheet's drawing an edit changed. Each object read from the file stays its element as
 // written, changed where the drawing now differs: one moved, resized, renamed or given other alternative text where
@@ -372,6 +375,7 @@ function edit(editor: XmlEditor, node: number, from: SourceObject, sheet: string
 			editor.setAttribute(node, "svg:y1", points(from.flipV ? box.y + box.cy : box.y))
 			editor.setAttribute(node, "svg:y2", points(from.flipV ? box.y : box.y + box.cy))
 		} else {
+			keepAdjustments(editor, node, points(box.cx), points(box.cy))
 			editor.setAttribute(node, "svg:x", points(box.x))
 			editor.setAttribute(node, "svg:y", points(box.y))
 			editor.setAttribute(node, "svg:width", points(box.cx))
@@ -382,6 +386,44 @@ function edit(editor: XmlEditor, node: number, from: SourceObject, sheet: string
 	}
 
 	if (named !== null) describe(editor, node, named)
+}
+
+// A shape's adjustments, which DrawingML measures on the shorter side, kept on the box it is about to take: ODF holds
+// a rectangle's corner radius as a length and some of a type's modifiers in shares of the width or height.
+function keepAdjustments(editor: XmlEditor, node: number, width: string, height: string): void {
+	const { document } = editor
+	const local = document.localName(node)
+	const sides = [document.attribute(node, "svg:width"), document.attribute(node, "svg:height"), width, height].map(parseLength)
+	const [wasW = 0, wasH = 0, w = 0, h = 0] = sides
+
+	// (Moved only: its length may be spelled otherwise.)
+	if (Math.round((w - wasW) * EMU_PER_PT) === 0 && Math.round((h - wasH) * EMU_PER_PT) === 0) return
+
+	if (local === "rect") {
+		const radius = document.attribute(node, "draw:corner-radius")
+		const length = parseLength(radius) ?? 0
+		const kept =
+			radius === undefined || length <= 0 ? undefined : resizedCornerRadius(radius, cornerRadiusGuides(length, wasW, wasH), w, h)
+
+		if (kept !== undefined) editor.setAttribute(node, "draw:corner-radius", kept)
+
+		return
+	}
+
+	if (local !== "custom-shape") return
+
+	for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child)) {
+		if (document.localName(child) !== "enhanced-geometry") continue
+
+		const type = document.attribute(child, "draw:type") ?? ""
+		const modifiers = modifiersOf(document.attribute(child, "draw:modifiers"))
+		const guides = presetOfOdfType(type, modifiers, wasW, wasH)?.guides
+		const kept = guides === undefined ? undefined : resizedTypeModifiers(type, modifiers, guides, w, h)
+
+		if (kept !== undefined) editor.setAttribute(child, "draw:modifiers", kept.modifiers)
+
+		return
+	}
 }
 
 // An element's end cell written (null: none).

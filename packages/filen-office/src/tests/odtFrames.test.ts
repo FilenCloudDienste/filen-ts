@@ -104,6 +104,18 @@ describe("a custom shape its type draws", () => {
 		expect(shapes[1]).toMatch(/<a:xfrm><.*<a:prstGeom prst="trapezoid">/u)
 		expect(shapes[2]).toMatch(/<a:xfrm flipH="1">.*<a:prstGeom prst="rightArrow">/u)
 	})
+
+	it("carries its type's modifiers and a rectangle's corner radius as the preset's adjustments", async () => {
+		const xml = await documentXml({
+			body: '<text:p><draw:custom-shape text:anchor-type="paragraph" svg:width="4cm" svg:height="2cm"><draw:enhanced-geometry svg:viewBox="0 0 21600 21600" draw:type="round-rectangle" draw:modifiers="10800"/></draw:custom-shape><draw:rect text:anchor-type="paragraph" svg:width="4cm" svg:height="2cm" draw:corner-radius="0.4cm"/><draw:rect text:anchor-type="paragraph" svg:width="4cm" svg:height="2cm" draw:corner-radius="0cm"/></text:p>'
+		})
+
+		expect(xml.match(/<a:prstGeom .*?<\/a:prstGeom>/gu)).toEqual([
+			'<a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val 50000"/></a:avLst></a:prstGeom>',
+			'<a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val 20000"/></a:avLst></a:prstGeom>',
+			'<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>'
+		])
+	})
 })
 
 describe("Fontwork", () => {

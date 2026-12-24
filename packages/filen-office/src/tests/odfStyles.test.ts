@@ -202,6 +202,27 @@ describe("ODF style sheet", () => {
 		expect(styles.masterPages.get("Landscape")?.displayName).toBe("Landscape page")
 	})
 
+	it("reads a first page's header and footer as LibreOffice names them before ODF 1.3, and no other loext region", () => {
+		const styles = new OdfStyleSheet(
+			parseXml(
+				text(
+					STYLES.replace(
+						"<style:header-first><text:p/></style:header-first>",
+						'<loext:header-first><text:p/></loext:header-first><loext:footer-first style:display="false"><text:p/></loext:footer-first><loext:header-left><text:p/></loext:header-left>'
+					)
+				)
+			),
+			readContentPrologue(text(CONTENT))
+		)
+
+		expect(styles.masterPages.get("Standard")?.regions.map(region => [region.kind, region.display])).toEqual([
+			["header", true],
+			["footer", false],
+			["header-first", true],
+			["footer-first", false]
+		])
+	})
+
 	it("reads list styles, the outline style and their levels", () => {
 		const styles = sheet()
 		const bullets = styles.listStyle("Bullets", "content")

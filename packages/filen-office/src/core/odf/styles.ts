@@ -147,7 +147,22 @@ const LIST_LEVEL_KINDS: Readonly<Record<string, ListLevelKind>> = {
 	"text:list-level-style-image": "image"
 }
 
-const REGION_KINDS: ReadonlySet<string> = new Set(["header", "header-left", "header-first", "footer", "footer-left", "footer-first"])
+// The header and footer elements of a master page, the first page's also as LibreOffice names them before ODF 1.3.
+const REGION_KINDS: ReadonlyMap<string, MasterRegionKind> = new Map([
+	["style:header", "header"],
+	["style:header-left", "header-left"],
+	["style:header-first", "header-first"],
+	["loext:header-first", "header-first"],
+	["style:footer", "footer"],
+	["style:footer-left", "footer-left"],
+	["style:footer-first", "footer-first"],
+	["loext:footer-first", "footer-first"]
+])
+
+// The header or footer a master page's child element (by canonical name) is; undefined for any other.
+export function masterRegionKind(element: string): MasterRegionKind | undefined {
+	return REGION_KINDS.get(element)
+}
 
 // Shorthand attributes and the per-side attributes they stand for. A side given explicitly in the same element
 // wins over the shorthand; the shorthand is then dropped, so a child's shorthand overrides all its parent's sides.
@@ -686,16 +701,12 @@ export class OdfStyleSheet {
 			const regions: OdfMasterRegion[] = []
 
 			for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child)) {
-				const childName = elementName(document, namespaces, child)
+				const kind = masterRegionKind(elementName(document, namespaces, child))
 
-				if (!childName.startsWith("style:")) continue
-
-				const kind = childName.slice("style:".length)
-
-				if (!REGION_KINDS.has(kind)) continue
+				if (kind === undefined) continue
 
 				regions.push({
-					kind: kind as MasterRegionKind,
+					kind,
 					display: canonicalAttributes(document, namespaces, child).get("style:display") !== "false",
 					node: child
 				})

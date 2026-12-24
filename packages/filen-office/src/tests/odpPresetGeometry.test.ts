@@ -91,6 +91,66 @@ describe("a trapezoid on ODP", () => {
 	})
 })
 
+describe("an ODF type's modifiers as its preset's adjustments", () => {
+	const guidesOf = (type: string, modifiers: number[], w: number, h: number): Record<string, number> =>
+		Object.fromEntries(
+			(presetOfOdfType(type, modifiers, w, h)?.guides ?? []).map(guide => [guide.name, Number(guide.formula.replace("val ", ""))])
+		)
+
+	// The corners LibreOffice draws: the right arrow's head starts at 5000 of 21600 across, its shaft 9000 down.
+	it.each([
+		["right-arrow", [5000, 9000], 200, 100, { adj1: 16667, adj2: 153704 }],
+		["left-arrow", [16600, 9000], 200, 100, { adj1: 16667, adj2: 153704 }],
+		["up-arrow", [16600, 9000], 100, 200, { adj1: 16667, adj2: 153704 }],
+		["down-arrow", [5000, 9000], 100, 200, { adj1: 16667, adj2: 153704 }],
+		// Beyond the box: as deep as it.
+		["right-arrow", [-5000, 5400], 200, 100, { adj2: 200000 }],
+		["round-rectangle", [10800], 400, 100, { adj: 50000 }],
+		["round-rectangle", [0], 400, 100, { adj: 0 }],
+		["round-rectangle", [20000], 400, 100, { adj: 50000 }],
+		["octagon", [3000], 400, 100, { adj: 13889 }],
+		["cross", [2700], 400, 100, { adj: 12500 }],
+		["frame", [2000], 400, 100, { adj1: 9259 }],
+		["ring", [6000], 100, 100, { adj: 27778 }],
+		["isosceles-triangle", [0], 400, 100, { adj: 0 }],
+		["hexagon", [2500], 200, 100, { adj: 23148 }],
+		["parallelogram", [10800], 200, 100, { adj: 100000 }],
+		["smiley", [16515], 100, 100, { adj: 0 }],
+		["smiley", [15510], 100, 100, { adj: -4653 }]
+	] as const)("reads %s %j on a box %i by %i", (type, modifiers, w, h, guides) => {
+		expect(guidesOf(type, [...modifiers], w, h)).toEqual(guides)
+	})
+
+	it.each([
+		// Heads and corners a quarter of the width (or height), where DrawingML's are of the shorter side.
+		["right-arrow", { adj2: 25000 }, { adj2: 100000 }],
+		["left-arrow", { adj2: 25000 }, { adj2: 100000 }],
+		["up-arrow", { adj2: 25000 }, { adj2: 25000 }],
+		["hexagon", {}, { adj: 100000 }],
+		["parallelogram", {}, { adj: 100000 }],
+		["round-rectangle", {}, {}],
+		["octagon", {}, {}],
+		["cross", {}, {}],
+		["frame", {}, {}],
+		["ring", {}, {}],
+		["isosceles-triangle", {}, {}],
+		["smiley", {}, {}],
+		["ellipse", {}, {}]
+	])("draws %s without modifiers as LibreOffice does by default, on a square and on a wide box", (type, square, wide) => {
+		expect(guidesOf(type, [], 100, 100)).toEqual(square)
+		expect(guidesOf(type, [], 400, 100)).toEqual(wide)
+		expect(guidesOf(type, [Number.NaN], 400, 100)).toEqual(wide)
+	})
+
+	it("leaves out LibreOffice's written defaults", () => {
+		expect(guidesOf("octagon", [6326], 400, 100)).toEqual({})
+		expect(guidesOf("round-rectangle", [3600], 400, 100)).toEqual({})
+		expect(guidesOf("smiley", [18520], 100, 100)).toEqual({})
+		expect(guidesOf("right-arrow", [16200, 5400], 200, 100)).toEqual({})
+		expect(guidesOf("right-arrow", [16200, 5400], 0, 100)).toEqual({})
+	})
+})
+
 describe("presets without an ODF type, or adjusted, on ODP", () => {
 	it("writes flowChartManualOperation as ODF's manual operation", async () => {
 		const { back, geometryOf } = await convert([shape(53, "Manual", preset("flowChartManualOperation"))])
@@ -154,16 +214,17 @@ describe("presets without an ODF type, or adjusted, on ODP", () => {
 })
 
 describe("a preset shape in an ODP moved, resized or turned over", () => {
+	// "Rounded" is an outline this writer evaluated, as Save as ODP writes it.
 	const SHAPES =
 		'<draw:custom-shape draw:name="Trap" svg:x="2cm" svg:y="2cm" svg:width="10cm" svg:height="5cm"><draw:enhanced-geometry svg:viewBox="0 0 21600 21600" draw:type="trapezoid" draw:modifiers="2700" draw:mirror-vertical="true"/></draw:custom-shape>' +
 		'<draw:custom-shape draw:name="Hex" svg:x="2cm" svg:y="9cm" svg:width="6cm" svg:height="3cm"><draw:enhanced-geometry svg:viewBox="0 0 21600 21600" draw:type="hexagon" draw:modifiers="3000" draw:mirror-horizontal="true"/></draw:custom-shape>' +
 		'<draw:custom-shape draw:name="Arrow" svg:x="12cm" svg:y="2cm" svg:width="6cm" svg:height="3cm"><draw:enhanced-geometry svg:viewBox="0 0 21600 21600" draw:type="right-arrow" draw:modifiers="16000 3000"/></draw:custom-shape>' +
-		// An outline this writer evaluated, as Save as ODP writes it.
+		'<draw:custom-shape draw:name="Long" svg:x="2cm" svg:y="14cm" svg:width="6cm" svg:height="3cm"><draw:enhanced-geometry svg:viewBox="0 0 21600 21600" draw:type="left-arrow" draw:modifiers="21600 5400"/></draw:custom-shape>' +
 		`<draw:custom-shape draw:name="Rounded" svg:x="12cm" svg:y="9cm" svg:width="6cm" svg:height="3cm">${odfPresetGeometry("roundRect", [{ name: "adj", formula: "val 40000" }], { cx: 2_160_000, cy: 1_080_000, flipH: false, flipV: false }) ?? ""}</draw:custom-shape>`
 	const geometry = (content: string, name: string): string =>
 		new RegExp(`draw:name="${name}"[\\s\\S]*?(<draw:enhanced-geometry [^>]*>)`, "u").exec(content)?.[1] ?? ""
 
-	it("keeps an ODF type's own modifiers and turns only its mirrors; writes an evaluated outline again; undoes to the source", async () => {
+	it("keeps an ODF type and its adjustment and turns only its mirrors; writes an evaluated outline again; undoes to the source", async () => {
 		const source = odpBytes({ body: `<draw:page draw:name="One" draw:master-page-name="M">${SHAPES}</draw:page>` })
 		const d = await driveSession(source)
 		const slide = d.session.deck.slides[0] as SlideRef
@@ -189,6 +250,7 @@ describe("a preset shape in an ODP moved, resized or turned over", () => {
 		await set("Trap", { cx: 1_800_000 })
 		await set("Arrow", { cx: 3_000_000, cy: 2_000_000 })
 		await set("Hex", { flipH: false, flipV: true })
+		await set("Long", { cx: 2_160_000 / 4 })
 		await set("Rounded", { cx: 3_600_000 })
 
 		const savedOnce = await d.save()
@@ -197,7 +259,12 @@ describe("a preset shape in an ODP moved, resized or turned over", () => {
 
 		const after = await content(savedOnce.bytes)
 
-		expect(geometry(after, "Arrow")).toBe(geometry(before, "Arrow"))
+		// The head keeps its length on the shorter side (51852 of it), which the type measures on the new width.
+		expect(geometry(after, "Arrow")).toBe(
+			geometry(before, "Arrow").replace('draw:modifiers="16000 3000"', 'draw:modifiers="14133.3 3000"')
+		)
+		// A head longer than the new width, which the type cannot hold: the outline evaluated.
+		expect(geometry(after, "Long")).toContain('draw:type="ooxml-leftArrow" draw:modifiers="50000 200000"')
 		// Square now: the trapezoid keeps its adjustment (25000 of the side), 5400 of 21600 across.
 		expect(geometry(after, "Trap")).toBe(geometry(before, "Trap").replace('draw:modifiers="2700"', 'draw:modifiers="5400"'))
 		expect(geometry(after, "Hex")).toBe(
@@ -208,11 +275,79 @@ describe("a preset shape in an ODP moved, resized or turned over", () => {
 			/svg:viewBox="0 0 10000 3000" [^>]*draw:type="ooxml-roundRect" draw:modifiers="40000"[^>]*draw:enhanced-path="M 0 1200 C/u
 		)
 
-		for (let k = 0; k < 4; k++) expect((await d.undo()).ok).toBe(true)
+		for (let k = 0; k < 5; k++) expect((await d.undo()).ok).toBe(true)
 
 		const undone = await content((await d.save()).bytes)
 
+		// (An outline saved evaluated stays one.)
 		for (const name of ["Trap", "Hex", "Arrow", "Rounded"]) expect(geometry(undone, name), name).toBe(geometry(before, name))
+	})
+})
+
+describe("the adjustments of a resized shape in an ODP", () => {
+	const typed = (box: string, type: string, modifiers: string): string =>
+		`<draw:custom-shape draw:name="Shape" svg:x="2cm" svg:y="2cm" ${box}><draw:enhanced-geometry svg:viewBox="0 0 21600 21600" draw:type="${type}" draw:modifiers="${modifiers}"/></draw:custom-shape>`
+	const rounded = (radius: string): string =>
+		`<draw:rect draw:name="Shape" svg:x="2cm" svg:y="2cm" svg:width="6cm" svg:height="3cm" draw:corner-radius="${radius}"/>`
+	const resized = async (markup: string, change: Partial<Xfrm>) => {
+		const d = await driveSession(odpBytes({ body: `<draw:page draw:name="One" draw:master-page-name="M">${markup}</draw:page>` }))
+		const slide = d.session.deck.slides[0] as SlideRef
+		const shapeOf = async (): Promise<ShapeNode | undefined> =>
+			(await odpParts(d.session.deck)?.slide(slide))?.shapes.find(each => each.name === "Shape")
+		const shape = await shapeOf()
+		const xfrm = { ...(shape?.xfrm as Xfrm), ...change }
+
+		expect((await d.command({ family: "shape", kind: "setXfrm", target: { slide, id: shape?.id as number }, xfrm })).ok).toBe(true)
+
+		const saved = await d.save()
+
+		expect(saved.result.kind).toBe("written")
+
+		const { deck, parts } = await openOdpDeck(saved.bytes as Uint8Array)
+
+		await parts.parseAll()
+
+		const back = deck.nodes.get(deck.slides[0] as SlideRef)?.shapes.find(each => each.name === "Shape")
+
+		expect(back?.props?.geometry).toEqual(shape?.props?.geometry)
+
+		return { d, content: text((await entriesOf(saved.bytes as Uint8Array)).get("content.xml")) }
+	}
+
+	// Adjustments at the edge of a rounding step on the exact box, past it on the lengths the file holds.
+	it.each([
+		["parallelogram", "12649", 'svg:width="1.119cm" svg:height="1.031cm"', { cx: 394_869, cy: 363_816 }],
+		["down-arrow", "10457 3450", 'svg:width="3.213cm" svg:height="9.436cm"', { cx: 2_836_748, cy: 8_331_015 }],
+		// Flat: no adjustment shows on it.
+		["right-arrow", "16000 3000", 'svg:width="6cm" svg:height="3cm"', { cy: 0 }]
+	] as const)("saves a resized %s %s with the adjustments it had", async (type, modifiers, box, change) => {
+		await resized(typed(box, type, modifiers), change)
+	})
+
+	it("writes the corner radius of a rectangle for its new shorter side, and the source's again once undone", async () => {
+		const { d, content } = await resized(rounded("0.5cm"), { cx: 3_000_000, cy: 1_100_000 })
+
+		// A sixth of 3.055556 cm.
+		expect(content).toMatch(/draw:name="Shape"[^>]*draw:corner-radius="0\.50927cm"/u)
+		expect((await d.undo()).ok).toBe(true)
+		expect(text((await entriesOf((await d.save()).bytes as Uint8Array)).get("content.xml"))).toContain('draw:corner-radius="0.5cm"')
+	})
+
+	it("keeps the corner radius of a rectangle whose shorter side stays, and of one rounded whole", async () => {
+		expect((await resized(rounded("0.5cm"), { cx: 3_000_000 })).content).toContain('draw:corner-radius="0.5cm"')
+		expect((await resized(rounded("9cm"), { cy: 720_000 })).content).toContain('draw:corner-radius="9cm"')
+	})
+
+	it("keeps the share of a corner radius on a rectangle resized flat, a plain decimal, and the source's radius once undone", async () => {
+		const { d, content } = await resized(rounded("0.5cm"), { cy: 0 })
+
+		expect(content).toMatch(/draw:name="Shape"[^>]*draw:corner-radius="0\.0000000\d+cm"/u)
+		expect((await d.undo()).ok).toBe(true)
+		expect(text((await entriesOf((await d.save()).bytes as Uint8Array)).get("content.xml"))).toContain('draw:corner-radius="0.5cm"')
+		await resized(rounded("0.5cm"), { cx: 0 })
+		await resized(rounded("0.5cm"), { cx: 0, cy: 0 })
+		// A radius too small for the share to count one.
+		await resized(rounded("0.00001cm"), { cy: 0 })
 	})
 })
 
