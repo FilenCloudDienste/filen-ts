@@ -611,6 +611,28 @@ describe("what a formatting change changed, value by value", () => {
 		])
 	})
 
+	it("compares the space around a paragraph as its lines give it", async () => {
+		const styles =
+			'<w:style w:type="paragraph" w:styleId="Lined"><w:name w:val="Lined"/><w:pPr><w:spacing w:before="156" w:beforeLines="50" w:after="156" w:afterLines="50"/></w:pPr></w:style>'
+		const paragraph = (now: string, before: string): string =>
+			`<w:p><w:pPr><w:pStyle w:val="Lined"/>${now}<w:pPrChange ${EVE}><w:pPr><w:pStyle w:val="Lined"/>${before}</w:pPr></w:pPrChange></w:pPr><w:r><w:t>x</w:t></w:r></w:p>`
+
+		// From half a line of 12 points to the amount the style writes beside it.
+		expect(
+			await formatOf(paragraph('<w:spacing w:before="156" w:beforeLines="0" w:after="156" w:afterLines="0"/>', ""), undefined, styles)
+		).toEqual([
+			{ kind: "space", side: "before", points: 7.8 },
+			{ kind: "space", side: "after", points: 7.8 }
+		])
+		// An amount the style's lines beat changes nothing.
+		expect(await formatOf(paragraph('<w:jc w:val="center"/><w:spacing w:before="480"/>', ""), undefined, styles)).toEqual([
+			{ kind: "align", value: "center" }
+		])
+		expect(await formatOf(paragraph('<w:spacing w:afterLines="100"/>', ""), undefined, styles)).toEqual([
+			{ kind: "space", side: "after", points: 12 }
+		])
+	})
+
 	it("describes a change made and undone by the formatting the paragraph has", async () => {
 		const format = await formatOf(p("Hello"), async editor => {
 			editor.session.context.review.tracking = true

@@ -13,7 +13,7 @@ import type { DocxSettings } from "../model/settings"
 import type { ResolvedBorder, ResolvedParagraphProps, ResolvedSectionProps } from "../props/types"
 import { PAGE_MIN_TWIPS } from "../styles/resolve"
 import { borderWidth } from "./styles"
-import { points, twips } from "./units"
+import { points, spacingTwips, twips } from "./units"
 
 // Paragraph and page geometry in px from resolved properties.
 
@@ -292,25 +292,20 @@ export interface AutoSpacing {
 
 export const FIXED_AUTO_SPACING: AutoSpacing = { before: points(5), after: points(10) }
 
-// w:beforeLines / w:afterLines count hundredths of a 12 pt line.
-const LINE_UNIT = points(12)
-
 export function spaceBefore(props: ResolvedParagraphProps, auto: AutoSpacing): number {
 	const spacing = props.spacing
 
 	if (spacing.beforeAutospacing) return auto.before
-	if (spacing.beforeLines !== undefined && spacing.beforeLines > 0) return (spacing.beforeLines / 100) * LINE_UNIT
 
-	return twips(Math.max(0, spacing.before))
+	return twips(Math.max(0, spacingTwips(spacing.before, spacing.beforeLines)))
 }
 
 export function spaceAfter(props: ResolvedParagraphProps, auto: AutoSpacing): number {
 	const spacing = props.spacing
 
 	if (spacing.afterAutospacing) return auto.after
-	if (spacing.afterLines !== undefined && spacing.afterLines > 0) return (spacing.afterLines / 100) * LINE_UNIT
 
-	return twips(Math.max(0, spacing.after))
+	return twips(Math.max(0, spacingTwips(spacing.after, spacing.afterLines)))
 }
 
 // A page of a section in px.

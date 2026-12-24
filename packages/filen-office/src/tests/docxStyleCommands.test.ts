@@ -254,6 +254,96 @@ describe("docx style commands: modifying definitions", () => {
 		editor.dispose()
 	})
 
+	it("turns off lines a base style spaces with when a style sets its space in twips", async () => {
+		const spaced = (id: string, basedOn: string, pPr: string): string =>
+			`<w:style w:type="paragraph" w:customStyle="1" w:styleId="${id}"><w:name w:val="${id}"/><w:basedOn w:val="${basedOn}"/><w:qFormat/>${pPr}</w:style>`
+		const styles = STYLES_XML.replace(
+			"</w:styles>",
+			spaced("Lined", "Normal", '<w:pPr><w:spacing w:before="156" w:beforeLines="50" w:after="156" w:afterLines="50"/></w:pPr>') +
+				spaced("Middle", "Lined", "") +
+				spaced("Leaf", "Middle", '<w:pPr><w:spacing w:beforeLines="100"/></w:pPr>') +
+				"</w:styles>"
+		)
+		const opened = await open(p("One", '<w:pStyle w:val="Leaf"/>'), undefined, styles)
+		const { editor } = opened
+		const spacing = async (id: string): Promise<string | undefined> =>
+			/<w:spacing [^>]*>/u.exec(styleXml(await part(await saved(opened), "word/styles.xml"), id) ?? "")?.[0]
+		const modify = (styleId: string, definition: object) => run(editor, { type: "style.modify", styleId, definition })
+
+		expect(docxStyleValues(editor, "Leaf")).toMatchObject({ spaceBefore: 240, spaceAfter: 120 })
+		expect(await modify("Leaf", { spaceBefore: 0 })).toBe(true)
+		expect(docxStyleValues(editor, "Leaf")).toMatchObject({ spaceBefore: 0, spaceAfter: 120 })
+		expect(await spacing("Leaf")).toBe('<w:spacing w:before="0" w:beforeLines="0"/>')
+		expect(pageDigest(editor.layout)).toEqual(await savedDigest(await saved(opened)))
+
+		// The style that has the lines loses them, nothing to turn off above it.
+		expect(await modify("Lined", { spaceAfter: 40 })).toBe(true)
+		expect(await spacing("Lined")).toBe('<w:spacing w:before="156" w:beforeLines="50" w:after="40"/>')
+		expect(docxStyleValues(editor, "Leaf")).toMatchObject({ spaceBefore: 0, spaceAfter: 40 })
+		expect(await modify("Leaf", { spaceAfter: 80 })).toBe(true)
+		expect(await spacing("Leaf")).toBe('<w:spacing w:before="0" w:beforeLines="0" w:after="80"/>')
+
+		// A base style changed since counts as changed.
+		expect(await modify("Leaf", { basedOn: "Normal" })).toBe(true)
+		expect(await spacing("Leaf")).toBe('<w:spacing w:before="0" w:after="80"/>')
+
+		// A new style based on it.
+		expect(
+			await run(editor, {
+				type: "style.create",
+				kind: "paragraph",
+				name: "Fresh",
+				definition: { basedOn: "Middle", spaceBefore: 60 }
+			})
+		).toBe(true)
+		expect(await spacing("Fresh")).toBe('<w:spacing w:before="60" w:beforeLines="0"/>')
+		expect(docxStyleValues(editor, "Fresh")).toMatchObject({ spaceBefore: 60, spaceAfter: 40 })
+		editor.dispose()
+	})
+
+	it("turns off lines a table style spaces with when a style sets its space in twips", async () => {
+		const styles = STYLES_XML.replace(
+			"</w:styles>",
+			'<w:style w:type="table" w:styleId="Grid"><w:name w:val="Grid"/><w:pPr><w:spacing w:before="156" w:beforeLines="50"/></w:pPr></w:style></w:styles>'
+		)
+		const opened = await open(p("One"), undefined, styles)
+
+		expect(
+			await run(opened.editor, { type: "style.modify", styleId: "Normal", definition: { spaceBefore: 960, spaceAfter: 40 } })
+		).toBe(true)
+		expect(styleXml(await part(await saved(opened), "word/styles.xml"), "Normal")).toContain(
+			' w:before="960" w:beforeLines="0" w:after="40"/>'
+		)
+		opened.editor.dispose()
+	})
+
+	it("turns off automatic spacing a base style gives when a style sets its space in twips", async () => {
+		const styles = STYLES_XML.replace(
+			"</w:styles>",
+			'<w:style w:type="paragraph" w:styleId="Web"><w:name w:val="Normal (Web)"/><w:basedOn w:val="Normal"/>' +
+				'<w:pPr><w:spacing w:before="100" w:beforeAutospacing="1" w:after="100" w:afterAutospacing="1"/></w:pPr></w:style>' +
+				'<w:style w:type="paragraph" w:customStyle="1" w:styleId="Leaf"><w:name w:val="Leaf"/><w:basedOn w:val="Web"/></w:style></w:styles>'
+		)
+		const opened = await open(p("One") + p("Two", '<w:pStyle w:val="Leaf"/>'), undefined, styles)
+		const { editor } = opened
+		const spacing = async (id: string): Promise<string | undefined> =>
+			/<w:spacing [^>]*>/u.exec(styleXml(await part(await saved(opened), "word/styles.xml"), id) ?? "")?.[0]
+		const modify = (styleId: string, definition: object) => run(editor, { type: "style.modify", styleId, definition })
+		const before = pageDigest(editor.layout)
+
+		expect(await modify("Leaf", { spaceBefore: 480 })).toBe(true)
+		expect(await spacing("Leaf")).toBe('<w:spacing w:before="480" w:beforeAutospacing="0"/>')
+		expect(pageDigest(editor.layout)).not.toEqual(before)
+		expect(pageDigest(editor.layout)).toEqual(await savedDigest(await saved(opened)))
+
+		// Nothing above the style that has it, and nothing to turn off below it then.
+		expect(await modify("Web", { spaceAfter: 40 })).toBe(true)
+		expect(await spacing("Web")).toBe('<w:spacing w:before="100" w:beforeAutospacing="1" w:after="40"/>')
+		expect(await modify("Leaf", { spaceAfter: 80 })).toBe(true)
+		expect(await spacing("Leaf")).toBe('<w:spacing w:before="480" w:beforeAutospacing="0" w:after="80"/>')
+		editor.dispose()
+	})
+
 	it("undoes a definition change as one edit, and saves the file's definition then", async () => {
 		const opened = await open()
 		const { editor } = opened

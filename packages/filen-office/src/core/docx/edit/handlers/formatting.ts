@@ -1111,6 +1111,7 @@ function spacing(context: StoryCommandContext, command: Cmd<"paragraph.spacing">
 	}
 
 	const formats = context.session.formats
+	const styles = context.context.styles
 	const amounts = (["before", "after"] as const).flatMap(edge => {
 		const amount = command[edge]
 
@@ -1122,20 +1123,28 @@ function spacing(context: StoryCommandContext, command: Cmd<"paragraph.spacing">
 		"spacing",
 		(current, at) => {
 			let out: Record<string, unknown> = { ...current }
+			const { styleId, numId, ilvl } = at.node.attrs
+			// Automatic spacing and lines the styles or the list level give would still win over the amount, in a table
+			// also those of its style, which the resolver does not see.
+			const styled = (
+				numId === null && ilvl === null
+					? formats.styleParagraph(styleId as string | null)
+					: formats.paragraphWith(at.node, { spacing: null })
+			).props.spacing
 
 			for (const { edge, amount, lines, auto } of amounts) {
 				out = without(out, [lines, auto])
 				out[edge] = amount
 
-				// Automatic spacing a style gives would still win over the amount.
-				if (formats.styleParagraph(at.node.attrs["styleId"] as string | null).props.spacing[auto]) out[auto] = false
+				if (styled[auto] || (at.cell && styles.tableStylesSpace(auto))) out[auto] = false
+				if ((styled[lines] ?? 0) !== 0 || (at.cell && styles.tableStylesSpace(lines))) out[lines] = 0
 			}
 
 			return out as SpacingValue
 		},
 		amounts.map(({ edge, amount, lines, auto }) => ({
 			drop: [edge, lines, auto],
-			holds: f => f.props.spacing[edge] === amount && f.props.spacing[lines] === undefined && !f.props.spacing[auto]
+			holds: f => f.props.spacing[edge] === amount && (f.props.spacing[lines] ?? 0) === 0 && !f.props.spacing[auto]
 		}))
 	)
 }

@@ -64,38 +64,52 @@ export interface CellPosition {
 	readonly gridColumn: number
 	readonly gridSpan: number
 	readonly gridColumnCount: number
+	// The leading rows that repeat as header rows (w:tblHeader), 0 when not given: formatted as the first row.
+	readonly headerRows?: number
 }
 
-// The conditions applying to one cell as a bit mask over CONDITION_ORDER.
-export function cellConditions(look: TableLook, position: CellPosition, rowBandSize: number, colBandSize: number): number {
+const ALL_CONDITIONS = (1 << CONDITION_ORDER.length) - 1
+
+// The conditions applying to one cell as a bit mask over CONDITION_ORDER. `defined`: those the table style (or one it
+// is based on) defines. An edge row or column the look turns on but the style does not define is a plain one, banded
+// and counted as the others (as Word's own w:cnfStyle has it).
+export function cellConditions(
+	look: TableLook,
+	position: CellPosition,
+	rowBandSize: number,
+	colBandSize: number,
+	defined: number = ALL_CONDITIONS
+): number {
+	const { rowIndex, rowCount, gridColumn, gridColumnCount } = position
+	const top = look.firstRow && rowIndex === 0
+	const bottom = look.lastRow && rowCount > 0 && rowIndex === rowCount - 1
+	const left = look.firstColumn && gridColumn === 0
+	const right = look.lastColumn && gridColumnCount > 0 && gridColumn + Math.max(1, position.gridSpan) >= gridColumnCount
+	// The rows and columns banding starts after. A first row or column is no last one (MS-DOC §2.4.6.6).
+	const headRows = look.firstRow && (defined & BIT_FIRST_ROW) !== 0 ? Math.max(1, position.headerRows ?? 0) : 0
+	const headColumns = look.firstColumn && (defined & BIT_FIRST_COL) !== 0 ? 1 : 0
+	const firstRow = rowIndex < headRows
+	const firstColumn = gridColumn < headColumns
+	const lastRow = bottom && !firstRow && (defined & BIT_LAST_ROW) !== 0
+	const lastColumn = right && !firstColumn && (defined & BIT_LAST_COL) !== 0
 	let mask = BIT_WHOLE
-	const rowBand = rowBandSize > 0 ? rowBandSize : 1
-	const colBand = colBandSize > 0 ? colBandSize : 1
-	const columnStart = position.gridColumn
-	const columnEnd = columnStart + (position.gridSpan > 0 ? position.gridSpan : 1)
-	const columnCount = position.gridColumnCount
-	// Banding skips the header row and first column when those are styled.
-	const bandRow = Math.max(0, position.rowIndex - (look.firstRow ? 1 : 0))
-	const bandColumn = Math.max(0, columnStart - (look.firstColumn ? 1 : 0))
 
-	if (!look.noHBand) mask |= Math.floor(bandRow / rowBand) % 2 === 0 ? BIT_BAND1_HORZ : BIT_BAND2_HORZ
-	if (!look.noVBand) mask |= Math.floor(bandColumn / colBand) % 2 === 0 ? BIT_BAND1_VERT : BIT_BAND2_VERT
-
-	const firstRow = look.firstRow && position.rowIndex === 0
-	const lastRow = look.lastRow && position.rowCount > 0 && position.rowIndex === position.rowCount - 1
-	const firstColumn = look.firstColumn && columnStart === 0
-	const lastColumn = look.lastColumn && columnCount > 0 && columnEnd >= columnCount
+	// Bands leave out the edge rows and columns; a band size of 0 is no banding (MS-OI29500 §2.1.253).
+	if (!look.noHBand && rowBandSize > 0 && !firstRow && !lastRow)
+		mask |= Math.floor((rowIndex - headRows) / rowBandSize) % 2 === 0 ? BIT_BAND1_HORZ : BIT_BAND2_HORZ
+	if (!look.noVBand && colBandSize > 0 && !firstColumn && !lastColumn)
+		mask |= Math.floor((gridColumn - headColumns) / colBandSize) % 2 === 0 ? BIT_BAND1_VERT : BIT_BAND2_VERT
 
 	if (firstRow) mask |= BIT_FIRST_ROW
 	if (lastRow) mask |= BIT_LAST_ROW
 	if (firstColumn) mask |= BIT_FIRST_COL
 	if (lastColumn) mask |= BIT_LAST_COL
 
-	// Corners need both their row and column flags (MS-OI29500).
-	if (firstRow && firstColumn) mask |= BIT_NW
-	if (firstRow && lastColumn) mask |= BIT_NE
-	if (lastRow && firstColumn) mask |= BIT_SW
-	if (lastRow && lastColumn) mask |= BIT_SE
+	// Corners need both their row and column flags (MS-OI29500); a cell in several takes the first of these.
+	if (top && left) mask |= BIT_NW
+	else if (top && right) mask |= BIT_NE
+	else if (bottom && !firstRow && left) mask |= BIT_SW
+	else if (bottom && !firstRow && right) mask |= BIT_SE
 
 	return mask
 }

@@ -1,10 +1,13 @@
 import { describe, expect, it } from "vitest"
 import { bytesSource } from "@filen/office/core/opc"
 import { DocError } from "@filen/office/core/doc"
-import { decodeUtf8, parseXml } from "@filen/office/core/xml"
+import { decodeUtf8, encodeUtf8, parseXml } from "@filen/office/core/xml"
 import { convertDocToDocx, docxPackage, type DocConversionResult } from "../core/doc/toDocx/index"
 import { CfbFile } from "../core/cfb/index"
+import { parseNumbering } from "../core/docx/numbering/index"
 import { openDocxPackage } from "../core/docx/package"
+import { PropsStore } from "../core/docx/props/index"
+import { parseStyles, PropertyResolver } from "../core/docx/styles/index"
 import { legacyPasswordVerifier, readProtectionHash } from "../core/docx/protection/hash"
 import { hashLegacyProtectionKey, verifyProtectionPassword } from "../dom/protection"
 import { compatElements, settingsPart } from "../core/doc/toDocx/settings"
@@ -138,6 +141,45 @@ describe("Word binary to WordprocessingML", () => {
 
 		expect(styles).toMatch(/w:styleId="heading1">.*?<w:numPr><w:ilvl w:val="0"\/><w:numId w:val="1"\/><\/w:numPr>/u)
 		expect(styles).toMatch(/w:styleId="Heading1Unnumbered">.*?<w:numPr><w:ilvl w:val="0"\/><w:numId w:val="0"\/><\/w:numPr>/u)
+	})
+
+	it("leaves the indent of a style that names a list to its level, also over a base style's own indent", async () => {
+		const level = Uint8Array.from([...prl.u16(0x845e, 432), ...prl.u16(0x8460, 0x10000 - 432)])
+		const { plfLst, lstLength, plfLfo } = lists([{ nfc: 0, text: "\u0000.", papx: level }])
+		const result = await convert({
+			pieces: [{ text: "one\rtwo\r" }],
+			paragraphs: [
+				{ end: 4, istd: 1 },
+				{ end: 8, istd: 3 }
+			],
+			structures: {
+				plfLst,
+				plfLfo,
+				stshf: stsh([
+					{ name: "Normal", stk: 1 },
+					{ name: "heading 1", stk: 1, base: 0, papx: prl.u16(0x460b, 1) },
+					{ name: "Indented", stk: 1, base: 0, papx: prl.u16(0x845e, 1440) },
+					{ name: "Indented List", stk: 1, base: 2, papx: prl.u16(0x460b, 1) }
+				])
+			},
+			lengths: { plfLst: lstLength }
+		})
+		const styles = part(result, "word/styles.xml")
+		const pPr = (id: string): string | undefined => new RegExp(`w:styleId="${id}">.*?<w:pPr>(.*?)</w:pPr>`, "u").exec(styles)?.[1]
+		const numPr = '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>'
+
+		expect(pPr("heading1")).toBe(numPr)
+		expect(pPr("Indented")).toBe('<w:ind w:left="1440" w:right="0" w:firstLine="0"/>')
+		expect(pPr("IndentedList")).toBe(numPr)
+
+		// A paragraph the styles are applied to later takes the level's indent, as the document's own do.
+		const store = new PropsStore()
+		const parsed = parseStyles(parseXml(encodeUtf8(styles)), store)
+		const numbering = parseNumbering(parseXml(encodeUtf8(part(result, "word/numbering.xml"))), store, parsed)
+		const resolver = new PropertyResolver({ styles: parsed, numbering })
+
+		for (const id of ["heading1", "IndentedList"])
+			expect(resolver.paragraph({ styleId: id }).props.indent, id).toMatchObject({ start: 432, firstLine: -432 })
 	})
 
 	it("lays the document out as Word 97–2003 with the compatibility options its Dop sets", async () => {

@@ -391,6 +391,7 @@ export interface LevelSpec {
 	readonly text: string
 	readonly start?: number
 	readonly follow?: number
+	readonly papx?: Uint8Array
 }
 
 // PlfLst with one nine-level list (lsid 1) whose levels are given (missing ones are decimal "n."), and PlfLfo
@@ -423,9 +424,10 @@ export function lists(
 			.u32(0)
 			.u32(0)
 			.u8(0)
+			.u8(level.papx?.length ?? 0)
 			.u8(0)
 			.u8(0)
-			.u8(0)
+			.raw(level.papx ?? [])
 		lst.u16(level.text.length)
 
 		for (let n = 0; n < level.text.length; n++) lst.u16(level.text.charCodeAt(n))

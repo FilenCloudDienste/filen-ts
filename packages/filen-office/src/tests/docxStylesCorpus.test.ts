@@ -95,8 +95,8 @@ describe("real documents", () => {
 
 		// firstColumn on, firstRow off, lastRow on, horizontal bands off, vertical bands on.
 		expect(firstTable.every(cell => cell.cell?.props.shading?.fill !== "FFC000")).toBe(true)
-		expect(firstTable[1]?.cell?.props.shading?.fill).toBe("D9F2D0")
-		expect(firstTable[2]?.cell?.props.shading).toBeUndefined()
+		// The style defines no first column, so it is banded too: odd bands as Word's own w:cnfStyle marks them.
+		expect(firstTable.slice(0, 4).map(cell => cell.cell?.props.shading?.fill)).toEqual(["D9F2D0", undefined, "D9F2D0", undefined])
 		expect(cells.slice(8).every(cell => cell.cell?.props.shading?.fill === "C1E4F5")).toBe(true)
 		// The table style's paragraph properties reach paragraphs in the default style.
 		expect(firstTable[0]?.props.spacing).toMatchObject({ after: 0, line: 240 })

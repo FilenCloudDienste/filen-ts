@@ -3,6 +3,7 @@ import type { DocxEditContext } from "../edit/context"
 import { newListKind } from "../edit/formats"
 import { runPropsOf } from "../edit/formatting"
 import { PARAGRAPH_FLAGS, docxSchema, type ParagraphFlag } from "../edit/schema"
+import { spacingTwips } from "../layout/units"
 import type { StoryPart } from "../model/index"
 import {
 	MAX_TEXT_SCALE,
@@ -520,9 +521,9 @@ function effective(context: DocxEditContext, props: ParagraphFormat): Effective 
 		start: indent?.start ?? style.indent.start,
 		end: indent?.end ?? style.indent.end,
 		firstLine,
-		before: spacing?.before ?? style.spacing.before,
+		before: Math.round(spacingTwips(spacing?.before ?? style.spacing.before, spacing?.beforeLines ?? style.spacing.beforeLines)),
 		beforeAuto: spacing?.beforeAutospacing ?? style.spacing.beforeAutospacing,
-		after: spacing?.after ?? style.spacing.after,
+		after: Math.round(spacingTwips(spacing?.after ?? style.spacing.after, spacing?.afterLines ?? style.spacing.afterLines)),
 		afterAuto: spacing?.afterAutospacing ?? style.spacing.afterAutospacing,
 		line: spacing?.line ?? style.spacing.line,
 		lineRule: spacing?.lineRule ?? style.spacing.lineRule,

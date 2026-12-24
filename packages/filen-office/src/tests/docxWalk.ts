@@ -130,6 +130,10 @@ export function walkBody(opened: OpenedDocx, visit: (paragraph: WalkedParagraph)
 			if (r.local(child) === "tr") rows.push(child)
 		}
 
+		let headerRows = 0
+
+		while (headerRows < rows.length && store.row(document, r.child(rows[headerRows] ?? -1, "trPr")).header === true) headerRows++
+
 		rows.forEach((row, rowIndex) => {
 			const rowProps = store.row(document, r.child(row, "trPr"))
 			const exceptions = r.child(row, "tblPrEx")
@@ -139,14 +143,15 @@ export function walkBody(opened: OpenedDocx, visit: (paragraph: WalkedParagraph)
 					: resolver.table(store.table(document, r.child(node, "tblPr")), store.table(document, exceptions))
 			let gridColumn = rowProps.gridBefore ?? 0
 
-			resolver.row(rowTable, rowProps, { rowIndex, rowCount: rows.length })
+			resolver.row(rowTable, rowProps, { rowIndex, rowCount: rows.length, headerRows })
 
 			for (let child = document.firstChildElement(row); child >= 0; child = document.nextSiblingElement(child)) {
 				if (r.local(child) !== "tc") continue
 
 				const cellProps = store.cell(document, r.child(child, "tcPr"))
 				const gridSpan = cellProps.gridSpan ?? 1
-				const cell = resolver.cell(rowTable, cellProps, { rowIndex, rowCount: rows.length, gridColumn, gridSpan, gridColumnCount })
+				const position = { rowIndex, rowCount: rows.length, headerRows, gridColumn, gridSpan, gridColumnCount }
+				const cell = resolver.cell(rowTable, cellProps, position)
 
 				gridColumn += gridSpan
 				blocks(child, cell)

@@ -266,6 +266,34 @@ export function rowFormat(
 	return { table: format, props: resolver.row(format, store.rowLook(document, rowPart.rows.trPr[rowRow] ?? -1), position) }
 }
 
+// The leading rows of `rows` (the table's shown, `partAt` their parts) that repeat as header rows, which its style's
+// first-row formatting covers: the first by its resolved flag (its style may set it), the others by their own, as
+// their formatting depends on this.
+export function leadingHeaderRows(
+	resolver: PropertyResolver,
+	store: PropsStore,
+	part: StoryPart,
+	table: number,
+	direct: TableFormat,
+	rows: readonly number[],
+	partAt: (index: number) => StoryPart
+): number {
+	const first = rows[0]
+
+	if (first === undefined) return 0
+	if (!rowFormat(resolver, store, part, table, first, direct, { rowIndex: 0, rowCount: rows.length }, partAt(0)).props.header) return 0
+
+	let count = 1
+
+	for (let row = rows[count]; row !== undefined; row = rows[++count]) {
+		const from = partAt(count)
+
+		if (store.rowLook(from.document, from.rows.trPr[from.aux[row] ?? -1] ?? -1).header !== true) break
+	}
+
+	return count
+}
+
 // A cell's format in its row (`own` its w:tcPr) from grid column `column` of `columns`, and the columns it spans
 // (`span`: its own w:gridSpan unless given).
 export function cellFormat(
@@ -866,6 +894,8 @@ export class TableLayout {
 	private tableX = 0
 	private tableWidth = 0
 	private headerRows = 0
+	// See leadingHeaderRows; counted when the first row is formatted.
+	private headRows: number | undefined = undefined
 	// Areas in a row where no row went (none placed, none split): after two, the next row goes in however it
 	// fits. Header rows repeated in an area that then left no room for a body row are not repeated in the next
 	// one, where the row goes in at the top; the areas after it repeat them again (Word decides per page). So a
@@ -1112,7 +1142,16 @@ export class TableLayout {
 		if (item === undefined) return undefined
 
 		const engine = this.engine
-		const position = { rowIndex: index, rowCount: this.rows.length }
+		const headerRows = (this.headRows ??= leadingHeaderRows(
+			engine.resolver,
+			engine.store,
+			this.part,
+			this.item,
+			this.direct,
+			this.rows,
+			row => this.laid.partAt(row)
+		))
+		const position = { rowIndex: index, rowCount: this.rows.length, headerRows }
 		const from = this.laid.partAt(index)
 		const { table, props } = rowFormat(engine.resolver, engine.store, this.part, this.item, item, this.direct, position, from)
 		const slots: Slot[] = []

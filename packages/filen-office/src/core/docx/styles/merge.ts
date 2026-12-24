@@ -135,14 +135,10 @@ export function mergeRun(target: Mutable<RunProps>, source: RunProps, defaults?:
 	}
 }
 
+// Attribute by attribute: a line-based value from below still wins over a twips value set above, unless it is set to
+// 0 there (MS-OI29500 §2.1.60).
 function mergeSpacing(target: SpacingProps | undefined, source: SpacingProps): SpacingProps {
-	const out: Mutable<SpacingProps> = { ...target, ...source }
-
-	// A plain twips value set above replaces a line-based value from below: *Lines would otherwise win.
-	if (source.before !== undefined && source.beforeLines === undefined) delete out.beforeLines
-	if (source.after !== undefined && source.afterLines === undefined) delete out.afterLines
-
-	return out
+	return { ...target, ...source }
 }
 
 export function mergeIndent(target: Mutable<IndentProps>, source: IndentProps): void {

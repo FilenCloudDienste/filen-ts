@@ -41,11 +41,11 @@ import type {
 import { HIGHLIGHT_COLORS, applyColorTransforms, applyThemeShade, applyThemeTint, type ValuedColorTransformKind } from "../theme/color"
 import type { Theme } from "../theme/theme"
 import { resolveCellMargins } from "./cellMargins"
-import { mergeCell, mergeIndent, mergeParagraph, mergeRow, mergeRun, mergeTable, type Mutable } from "./merge"
+import { mergeCell, mergeParagraph, mergeRow, mergeRun, mergeTable, type Mutable } from "./merge"
 import { DEFAULT_STYLE_SETTINGS, type StyleSettings } from "./settings"
 import { eastAsiaUsesAscii } from "../../fonts/slots"
 import { DocxStyles, type StyleDef } from "./styles"
-import { CONDITION_ORDER, DEFAULT_TABLE_LOOK, ROW_CONDITIONS, cellConditions, type CellPosition } from "./tableStyle"
+import { CONDITION_ORDER, DEFAULT_TABLE_LOOK, ROW_CONDITIONS, cellConditions, conditionBit, type CellPosition } from "./tableStyle"
 
 // Word's font when nothing in the hierarchy names one.
 export const DEFAULT_FONT = "Times New Roman"
@@ -86,6 +86,8 @@ export interface CellFormat {
 export interface RowPosition {
 	readonly rowIndex: number
 	readonly rowCount: number
+	// As CellPosition's.
+	readonly headerRows?: number
 }
 
 interface ParagraphFormatInternal extends ParagraphFormat {
@@ -98,6 +100,8 @@ interface TableFormatInternal extends TableFormat {
 	readonly styleTable: TableProps
 	readonly direct: TableProps
 	readonly exceptions: TableProps
+	// The conditions the style's chain defines (bits over CONDITION_ORDER).
+	readonly defined: number
 	readonly cells: Map<number, Map<TableCellProps, CellFormatInternal>>
 	readonly rows: Map<number, Map<TableRowProps, ResolvedTableRowProps>>
 }
@@ -113,6 +117,14 @@ interface TableContext {
 	readonly run: RunProps
 	readonly cell: TableCellProps
 	readonly row: TableRowProps
+}
+
+// A style chain's indents around the list level it numbers through (only the indent is set).
+interface SplitIndent {
+	// Of the styles above the one naming the list: under the level's.
+	readonly under: ParagraphProps
+	// Of that style and those based on it: over the level's.
+	readonly over: ParagraphProps
 }
 
 const NO_CONTEXT = -1
@@ -150,6 +162,10 @@ class Interner<T> {
 
 		return created
 	}
+}
+
+function mergeStyleIndent(target: Mutable<ParagraphProps>, source: ParagraphProps): void {
+	if (source.indent !== undefined) mergeParagraph(target, { indent: source.indent }, true)
 }
 
 function physicalParagraphAlignment(alignment: string, bidi: boolean): PhysicalAlignment {
@@ -215,6 +231,7 @@ export class PropertyResolver {
 	private defaultTableStyle: StyleDef | undefined
 	// Per style index: the chain's own properties merged root to leaf.
 	private readonly flatParagraph: (ParagraphProps | undefined)[] = []
+	private readonly splitIndents: (SplitIndent | undefined)[] = []
 	private readonly flatRun: (RunProps | undefined)[] = []
 	private readonly flatTable: (TableProps | undefined)[] = []
 	private readonly contexts = new Map<number, TableContext>()
@@ -271,6 +288,7 @@ export class PropertyResolver {
 		this.defaultCharacterStyle = styles.defaultOf("character")
 		this.defaultTableStyle = styles.defaultOf("table")
 		this.flatParagraph.length = 0
+		this.splitIndents.length = 0
 		this.flatRun.length = 0
 		this.flatTable.length = 0
 		this.contexts.clear()
@@ -344,6 +362,24 @@ export class PropertyResolver {
 		}
 
 		return flat
+	}
+
+	private splitIndent(style: StyleDef): SplitIndent {
+		let split = this.splitIndents[style.index]
+
+		if (split === undefined) {
+			const chain = this.styles.chain(style)
+			const listed = chain.findLastIndex(link => link.paragraph.numbering?.numId !== undefined)
+			const under: Mutable<ParagraphProps> = {}
+			const over: Mutable<ParagraphProps> = {}
+
+			for (const [k, link] of chain.entries()) mergeStyleIndent(k < listed ? under : over, link.paragraph)
+
+			split = { under, over }
+			this.splitIndents[style.index] = split
+		}
+
+		return split
 	}
 
 	private styleRun(style: StyleDef | undefined): RunProps {
@@ -678,7 +714,8 @@ export class PropertyResolver {
 	// Order (§17.7.2): document defaults, table style, numbering level, paragraph style, direct formatting.
 	// Word lets a table style override the default paragraph style, so for paragraphs in that style the
 	// style comes before the table. A list level's indent beats the paragraph style's when the numbering is
-	// direct formatting; numbering inherited from a style loses to that style's own indent.
+	// direct formatting; numbering a style gives beats the indents that style inherits and loses to its own and
+	// those of the styles based on it.
 	paragraph(direct: ParagraphProps, cell?: CellFormat): ParagraphFormat {
 		const contextKey = cell === undefined ? NO_CONTEXT : (cell as CellFormatInternal).contextKey
 		let byContext = this.paragraphs.get(contextKey)
@@ -750,21 +787,24 @@ export class PropertyResolver {
 		}
 
 		const acc: Mutable<ParagraphProps> = {}
-		// Numbering given directly: the level's indent goes over the paragraph style's.
-		const levelIndent = level !== undefined && direct.numbering?.numId !== undefined
+		// The style's indents under and over the list level's: all under one given directly.
+		const split: SplitIndent | undefined =
+			level === undefined
+				? undefined
+				: style === undefined || direct.numbering?.numId !== undefined
+					? { under: styleProps, over: EMPTY_PARAGRAPH }
+					: this.splitIndent(style)
 
 		mergeParagraph(acc, this.styles.defaultParagraph, true)
 		mergeParagraph(acc, tableParagraph, true)
 
-		if (levelIndent && paragraphLevel.indent !== undefined) {
-			const indent: Mutable<IndentProps> = { ...acc.indent }
-
-			mergeIndent(indent, paragraphLevel.indent)
-			acc.indent = indent
-		}
+		if (split !== undefined) mergeStyleIndent(acc, split.under)
 
 		mergeParagraph(acc, level?.level.paragraph ?? EMPTY_PARAGRAPH, true)
-		mergeParagraph(acc, paragraphLevel, !levelIndent)
+		mergeParagraph(acc, paragraphLevel, split === undefined)
+
+		if (split !== undefined) mergeStyleIndent(acc, split.over)
+
 		mergeParagraph(acc, direct, true)
 
 		const defaults = this.styles.defaultRun
@@ -1024,11 +1064,16 @@ export class PropertyResolver {
 			bidiVisual: bidi,
 			overlap: acc.overlap ?? "overlap",
 			position: acc.position,
-			rowBandSize: acc.rowBandSize ?? 1,
-			colBandSize: acc.colBandSize ?? 1,
+			// Word's defaults, not the standard's 1 (MS-OI29500 §2.1.251, §2.1.253).
+			rowBandSize: acc.rowBandSize ?? 0,
+			colBandSize: acc.colBandSize ?? 0,
 			caption: acc.caption,
 			description: acc.description
 		}
+		let defined = 0
+
+		if (style !== undefined)
+			for (const link of this.styles.chain(style)) for (const type of link.conditions.keys()) defined |= conditionBit(type)
 
 		return {
 			props: this.tableInterner.internWithId(value, id => ({ id, ...value })),
@@ -1036,6 +1081,7 @@ export class PropertyResolver {
 			styleTable,
 			direct,
 			exceptions,
+			defined,
 			cells: new Map(),
 			rows: new Map()
 		}
@@ -1047,15 +1093,10 @@ export class PropertyResolver {
 		const conditions =
 			cellConditions(
 				look,
-				{
-					rowIndex: position.rowIndex,
-					rowCount: position.rowCount,
-					gridColumn: 0,
-					gridSpan: 1,
-					gridColumnCount: 0
-				},
+				{ ...position, gridColumn: 0, gridSpan: 1, gridColumnCount: 0 },
 				table.props.rowBandSize,
-				table.props.colBandSize
+				table.props.colBandSize,
+				internal.defined
 			) & ROW_CONDITIONS
 		let byDirect = internal.rows.get(conditions)
 
@@ -1097,7 +1138,7 @@ export class PropertyResolver {
 	// the style's, the table's and the row exceptions' defaults under the cell's own.
 	cell(table: TableFormat, direct: TableCellProps, position: CellPosition): CellFormat {
 		const internal = table as TableFormatInternal
-		const conditions = cellConditions(table.props.look, position, table.props.rowBandSize, table.props.colBandSize)
+		const conditions = cellConditions(table.props.look, position, table.props.rowBandSize, table.props.colBandSize, internal.defined)
 		let byDirect = internal.cells.get(conditions)
 
 		if (byDirect === undefined) {

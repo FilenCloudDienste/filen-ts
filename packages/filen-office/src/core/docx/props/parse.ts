@@ -1074,14 +1074,14 @@ export function parseTableProps(r: PropsReader, node: number): TableProps {
 			case "tblStyleRowBandSize": {
 				const value = r.integer(c, "val")
 
-				if (value !== undefined && value > 0) out.rowBandSize = value
+				if (value !== undefined && value >= 0) out.rowBandSize = value
 
 				break
 			}
 			case "tblStyleColBandSize": {
 				const value = r.integer(c, "val")
 
-				if (value !== undefined && value > 0) out.colBandSize = value
+				if (value !== undefined && value >= 0) out.colBandSize = value
 
 				break
 			}

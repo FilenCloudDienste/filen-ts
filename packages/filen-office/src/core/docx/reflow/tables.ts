@@ -1,6 +1,17 @@
 import { Mark, type Node } from "prosemirror-model"
 import { refItem, refPart } from "../layout/edits"
-import { bottomEdge, cellFill, cellFormat, cellItems, endEdge, rowFormat, startEdge, tableRows, topEdge } from "../layout/table"
+import {
+	bottomEdge,
+	cellFill,
+	cellFormat,
+	cellItems,
+	endEdge,
+	leadingHeaderRows,
+	rowFormat,
+	startEdge,
+	tableRows,
+	topEdge
+} from "../layout/table"
 import type { DocxModel } from "../model/index"
 import { Item, RevisionView } from "../model/kinds"
 import type { StoryPart } from "../model/part"
@@ -136,13 +147,23 @@ export function tableLook(
 
 	const partAt = (index: number): StoryPart => rowParts[index] ?? part
 	const hidden = (index: number, at: number): boolean => view !== RevisionView.Markup && partAt(index).hidden(at, view)
-	const rowCount = view === RevisionView.Markup ? rows.length : rows.filter((row, index) => !hidden(index, row)).length
+	const shownRows = rows.flatMap((row, index) => (hidden(index, row) ? [] : [{ row, from: partAt(index) }]))
+	const rowCount = shownRows.length
+	const headerRows = leadingHeaderRows(
+		resolver,
+		store,
+		part,
+		item,
+		direct,
+		shownRows.map(shown => shown.row),
+		index => shownRows[index]?.from ?? part
+	)
 	// The index among the rows shown of each row (a hidden row takes the next shown row's).
 	let shownIndex = 0
 	const infos: { table: TableFormat; slots: Slot[]; shown: boolean }[] = rows.map((row, index) => {
 		const from = partAt(index)
 		const shown = !hidden(index, row)
-		const position = { rowIndex: Math.min(shownIndex, Math.max(0, rowCount - 1)), rowCount: Math.max(1, rowCount) }
+		const position = { rowIndex: Math.min(shownIndex, Math.max(0, rowCount - 1)), rowCount: Math.max(1, rowCount), headerRows }
 		const { table, props } = rowFormat(resolver, store, part, item, row, direct, position, from)
 		let column = props.gridBefore
 

@@ -490,6 +490,93 @@ describe("paragraph formatting", () => {
 	})
 })
 
+describe("spacing in lines a style gives", () => {
+	const LINED = STYLES_PART(
+		'<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>' +
+			'<w:style w:type="paragraph" w:styleId="Lined"><w:name w:val="Lined"/><w:pPr><w:spacing w:before="156" w:beforeLines="50" w:after="60" w:afterLines="0"/></w:pPr></w:style>'
+	)
+
+	async function openLined(spacing = ""): Promise<Doc> {
+		const bytes = buildDocx({
+			body: p("One", `<w:pStyle w:val="Lined"/>${spacing}`),
+			parts: [LINED],
+			relationships: [{ id: "rIdS", type: "styles", target: "styles.xml" }]
+		})
+		const opened = await openBytes(bytes)
+		const session = new DocxEditorSession(opened.context, { proof: writerProof(opened.context) })
+
+		select(session, 2)
+
+		return { ...opened, bytes, session }
+	}
+
+	it("shows the space the lines give and turns them off for one set in twips", async () => {
+		const doc = await openLined()
+		const session = doc.session
+
+		// Half a line of 12 points.
+		expect(values(session).spacing).toEqual({ before: 120, after: 60 })
+
+		for (const before of [0, 480, 156]) {
+			run(session, { type: "paragraph.spacing", before })
+			expect(session.state.doc.child(0).attrs["spacing"]).toEqual({ before, beforeLines: 0 })
+			expect(values(session).spacing).toEqual({ before, after: 60 })
+			expect(body(await saved(doc))).toContain(`<w:spacing w:before="${before}" w:beforeLines="0"/>`)
+		}
+
+		// Lines of 0 are none: a value the style gives is still left to it.
+		run(session, { type: "paragraph.spacing", after: 90 })
+		expect(session.state.doc.child(0).attrs["spacing"]).toEqual({ before: 156, beforeLines: 0, after: 90 })
+		run(session, { type: "paragraph.spacing", after: 60 })
+		expect(session.state.doc.child(0).attrs["spacing"]).toEqual({ before: 156, beforeLines: 0 })
+	})
+
+	it("shows a paragraph's own space in twips as the style's lines beat it, and replaces it", async () => {
+		const { session } = await openLined('<w:spacing w:before="0"/>')
+
+		expect(values(session).spacing).toEqual({ before: 120, after: 60 })
+		run(session, { type: "paragraph.spacing", before: 0 })
+		expect(session.state.doc.child(0).attrs["spacing"]).toEqual({ before: 0, beforeLines: 0 })
+		expect(values(session).spacing).toEqual({ before: 0, after: 60 })
+	})
+
+	it("turns off in a table's cells what a table style gives, and only there", async () => {
+		const cell = '<w:tbl><w:tblPr><w:tblStyle w:val="Grid"/></w:tblPr><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc>'
+		const openTable = async (pPr: string): Promise<Doc> => {
+			const bytes = buildDocx({
+				body: `${cell}${p("One")}</w:tc></w:tr></w:tbl>${p("Two")}`,
+				parts: [
+					STYLES_PART(
+						`<w:style w:type="table" w:styleId="Grid"><w:name w:val="Grid"/>${pPr}<w:tblStylePr w:type="firstRow"><w:pPr><w:spacing w:afterLines="100"/></w:pPr></w:tblStylePr></w:style>`
+					)
+				],
+				relationships: [{ id: "rIdS", type: "styles", target: "styles.xml" }]
+			})
+			const opened = await openBytes(bytes)
+			const session = new DocxEditorSession(opened.context, { proof: writerProof(opened.context) })
+
+			session.dispatch(session.state.tr.setSelection(new AllSelection(session.state.doc)))
+
+			return { ...opened, bytes, session }
+		}
+
+		for (const [pPr, off] of [
+			['<w:pPr><w:spacing w:before="156" w:beforeLines="50"/></w:pPr>', ' w:beforeLines="0"'],
+			['<w:pPr><w:spacing w:before="100" w:beforeAutospacing="1"/></w:pPr>', ' w:beforeAutospacing="0"'],
+			['<w:pPr><w:spacing w:before="100" w:beforeLines="0"/></w:pPr>', ""]
+		] as const) {
+			const doc = await openTable(pPr)
+
+			run(doc.session, { type: "paragraph.spacing", before: 960, after: 40 })
+
+			expect([...body(await saved(doc)).matchAll(/<w:spacing [^>]*>/gu)].map(match => match[0])).toEqual([
+				`<w:spacing w:before="960"${off} w:after="40" w:afterLines="0"/>`,
+				'<w:spacing w:before="960" w:after="40"/>'
+			])
+		}
+	})
+})
+
 describe("selection values", () => {
 	it("keeps the values object while typing and moving within the same formatting", async () => {
 		const doc = await open(p("Hello world") + '<w:p><w:r><w:rPr><w:sz w:val="40"/></w:rPr><w:t>Big</w:t></w:r></w:p>')

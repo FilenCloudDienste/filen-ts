@@ -1,11 +1,12 @@
 import { describe, expect, it } from "vitest"
 import { docxSchema, type DocxEditorSession } from "@filen/office/core/docx/edit"
 import { TextSelection } from "prosemirror-state"
+import { saveDocx } from "@filen/office/core/docx/write"
 import { laidTable, tableLook } from "../core/docx/reflow/tables"
 import { Item, RevisionView } from "../core/docx/model/kinds"
 import { buildDocx } from "./docxSynthetic"
 import { loadDocx } from "./layoutFixtures"
-import { editedLayout } from "./pagedFixtures"
+import { editedLayout, pageDigest, pagedEditor, savedDigest, settleAll } from "./pagedFixtures"
 
 // Mobile view draws a table's borders and shading from the table the pages lay out: with rows an edit wrote
 // again alone (LayoutEdits.rows), as the saved file draws them.
@@ -89,5 +90,104 @@ describe("Mobile view's table look with rows an edit wrote again", () => {
 
 			expect(shown.cells).toEqual(saved.cells)
 		}
+	})
+})
+
+describe("repeated header rows in a banded table style", () => {
+	// Rows `headers` marked as header rows; the first row's style bold, odd bands' italic and shaded.
+	function headed(rowCount: number, headers: readonly number[], rowPr: (r: number) => string = () => ""): Uint8Array {
+		const rows = Array.from(
+			{ length: rowCount },
+			(_, r) =>
+				`<w:tr><w:trPr>${headers.includes(r) ? "<w:tblHeader/>" : ""}${rowPr(r)}</w:trPr>${cell(`row ${r}.`)}${cell(`b ${r}.`)}</w:tr>`
+		).join("")
+		const fill = (value: string): string => `<w:tcPr><w:shd w:val="clear" w:color="auto" w:fill="${value}"/></w:tcPr>`
+
+		return buildDocx({
+			body:
+				`<w:tbl><w:tblPr><w:tblStyle w:val="Banded"/><w:tblW w:w="5000" w:type="pct"/><w:tblLook w:firstRow="1" w:noHBand="0"/></w:tblPr><w:tblGrid><w:gridCol w:w="4500"/><w:gridCol w:w="4500"/></w:tblGrid>${rows}</w:tbl>` +
+				'<w:p/><w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr>',
+			parts: [
+				{
+					name: "word/styles.xml",
+					contentType: "application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml",
+					data:
+						'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">' +
+						'<w:style w:type="table" w:styleId="Banded"><w:name w:val="Banded"/><w:tblPr><w:tblStyleRowBandSize w:val="1"/></w:tblPr>' +
+						`<w:tblStylePr w:type="band1Horz"><w:rPr><w:i/></w:rPr>${fill("DDEEFF")}</w:tblStylePr><w:tblStylePr w:type="firstRow"><w:rPr><w:b/></w:rPr>${fill("333333")}</w:tblStylePr></w:style></w:styles>`
+				}
+			],
+			relationships: [{ id: "rIdS", type: "styles", target: "styles.xml" }]
+		})
+	}
+
+	async function fills(bytes: Uint8Array, view: RevisionView): Promise<(string | undefined)[]> {
+		const loaded = await loadDocx(bytes)
+		const body = loaded.model.parts[loaded.model.body?.part ?? -1]
+
+		if (body === undefined) throw new Error("no body")
+
+		const look = tableLook(body, body.kinds.indexOf(Item.Table), 2, loaded.resolver, loaded.store, view)
+
+		return look.cells.map(row => /background-color: #?(\w+)/u.exec(row[0] ?? "")?.[1]?.toUpperCase())
+	}
+
+	it("draws them all as the first row in Mobile view, counting the rows the view shows", async () => {
+		const head = "333333"
+		const band = "DDEEFF"
+
+		expect(await fills(headed(6, [0, 1]), RevisionView.Markup)).toEqual([head, head, band, undefined, band, undefined])
+		// Only the rows before the first that is none.
+		expect(await fills(headed(5, [0, 2]), RevisionView.Markup)).toEqual([head, band, undefined, band, undefined])
+		expect(await fills(headed(4, [1]), RevisionView.Markup)).toEqual([head, band, undefined, band])
+
+		const deleted = headed(6, [0, 1], r => (r === 1 ? '<w:del w:id="1" w:author="A" w:date="2024-01-01T00:00:00Z"/>' : ""))
+
+		expect((await fills(deleted, RevisionView.Final)).filter((_, r) => r !== 1)).toEqual([head, band, undefined, band, undefined])
+	})
+
+	it("lays out every page after a header row is toggled as the saved file does", async () => {
+		const opened = await pagedEditor(headed(160, [0]))
+		const { editor } = opened
+		const lines = (): string[] => pageDigest(editor.layout).flatMap(page => page.split("\n"))
+		const look = (text: string): string | undefined => {
+			const line = lines().find(candidate => candidate.includes(`"${text}`))
+
+			return line === undefined ? undefined : `${/:(\d+):/u.exec(line)?.[1] ?? ""} ${/:(true|false)\//u.exec(line)?.[1] ?? ""}`
+		}
+		const check = async (): Promise<void> => {
+			await settleAll(editor)
+
+			const result = await saveDocx({ pkg: opened.pkg, context: opened.context, sessions: editor.sessions })
+
+			if (result.bytes === undefined) throw new Error("no bytes")
+
+			expect(pageDigest(editor.layout)).toEqual(await savedDigest(result.bytes))
+		}
+
+		await settleAll(editor)
+		expect(pageDigest(editor.layout).length).toBeGreaterThan(2)
+		expect(look("row 1.")).toBe("400 true")
+		expect(look("row 2.")).toBe("400 false")
+		expect(look("row 151.")).toBe("400 true")
+
+		let at = -1
+
+		editor.state.doc.descendants((node, pos) => {
+			if (at < 0 && node.type === docxSchema.nodes.paragraph && node.textContent === "row 1.") at = pos + 1
+
+			return at < 0
+		})
+		editor.dispatch(editor.state.tr.setSelection(TextSelection.create(editor.state.doc, at)))
+		expect(await editor.execute({ type: "table.row.header" })).toBe(true)
+		await check()
+		expect(look("row 1.")).toBe("700 false")
+		expect(look("row 2.")).toBe("400 true")
+		expect(look("row 151.")).toBe("400 false")
+
+		expect(await editor.execute({ type: "history.undo" })).toBe(true)
+		await check()
+		expect(look("row 1.")).toBe("400 true")
+		editor.dispose()
 	})
 })

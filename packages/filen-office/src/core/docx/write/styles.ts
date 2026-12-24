@@ -3,6 +3,7 @@ import type { DocxStyleDefinition } from "../edit/commands/styles"
 import { builtInStyleType } from "../edit/formats"
 import type { DocxStyleChange, DocxStyleChanges } from "../edit/styleChanges"
 import type { DocxStyles } from "../styles/index"
+import type { SpacingOverride } from "../styles/styles"
 import { Ns } from "../model/namespaces"
 import { partReader, type PartReader } from "../model/reader"
 import { Names, Out, freshContainer, spliceChildren } from "./markup"
@@ -220,17 +221,18 @@ export function stylesWithDefinitions(
 	if (missing.size === 0 && changed.length === 0) return null
 
 	const based = { paragraph: styles.defaultOf("paragraph")?.id, character: styles.defaultOf("character")?.id }
+	const above: OverrideAbove = (id, property) => overrideAbove(styles, changes, id, property)
 	const created = (names: Names): string =>
 		changed
 			.filter(([, change]) => change.created)
-			.map(([id, change]) => createdDefinition(names, id, change))
+			.map(([id, change]) => createdDefinition(names, id, change, above))
 			.join("")
 	// A built-in style a command added that an edit changed since: its definition as changed.
 	const builtIn = (names: Names, id: string, name: string): string => {
 		const markup = styleDefinition(names, id, name, based, widths?.get(id))
 		const change = changes?.[id]
 
-		return change === undefined || change.created ? markup : changedMarkup(names, markup, change)
+		return change === undefined || change.created ? markup : changedMarkup(names, markup, id, change, above)
 	}
 	const added = (names: Names): string => [...missing].map(([id, name]) => builtIn(names, id, name)).join("") + created(names)
 
@@ -257,7 +259,7 @@ export function stylesWithDefinitions(
 			const change = id === undefined || seen.has(id) ? undefined : modified.get(id)
 
 			if (id !== undefined) seen.add(id)
-			if (change !== undefined) editor.replace(child, modifiedDefinition(reader, names, child, change))
+			if (id !== undefined && change !== undefined) editor.replace(child, modifiedDefinition(reader, names, child, id, change, above))
 		}
 	}
 
@@ -383,8 +385,49 @@ function runChanges(reader: PartReader | undefined, rPr: number, names: Names, d
 
 const JC = { start: "left", center: "center", end: "right", justify: "both" } as const
 
-// The w:pPr children a definition sets.
-function paragraphChanges(reader: PartReader | undefined, pPr: number, names: Names, definition: DocxStyleDefinition): Map<string, string> {
+// Whether the styles style `id` is based on, the document defaults or a table style space with `property`, which would
+// win over the style's own amount in twips.
+type OverrideAbove = (id: string, property: SpacingOverride) => boolean
+
+// OverrideAbove over the file's styles as `changes` redefine them. A style neither defines is a built-in one being added,
+// based on the default paragraph style.
+function overrideAbove(styles: DocxStyles, changes: DocxStyleChanges | undefined, id: string, property: SpacingOverride): boolean {
+	const key = property === "beforeLines" || property === "beforeAutospacing" ? "spaceBefore" : "spaceAfter"
+	const seen = new Set<string>()
+	const baseOf = (of: string): string | undefined => {
+		const style = styles.byId(of)
+		const base = changes?.[of]?.definition.basedOn
+
+		if (base !== undefined) return base ?? undefined
+
+		return style === undefined ? styles.defaultOf("paragraph")?.id : style.basedOn
+	}
+
+	for (let base = baseOf(id); base !== undefined && !seen.has(base); base = baseOf(base)) {
+		seen.add(base)
+
+		const set = changes?.[base]?.definition[key]
+
+		// Set in twips, both are off.
+		if (typeof set === "number") return false
+
+		const value = set === null ? undefined : styles.byId(base)?.paragraph.spacing?.[property]
+
+		if (value !== undefined) return Boolean(value)
+	}
+
+	return Boolean(styles.defaultParagraph.spacing?.[property]) || styles.tableStylesSpace(property)
+}
+
+// The w:pPr children a definition of style `id` sets.
+function paragraphChanges(
+	reader: PartReader | undefined,
+	pPr: number,
+	names: Names,
+	id: string,
+	definition: DocxStyleDefinition,
+	above: OverrideAbove
+): Map<string, string> {
 	const changes = new Map<string, string>()
 
 	if (definition.align !== undefined) changes.set("jc", definition.align === null ? "" : names.val("jc", JC[definition.align]))
@@ -399,10 +442,17 @@ function paragraphChanges(reader: PartReader | undefined, pPr: number, names: Na
 		const edge = (side: "before" | "after", value: number | null | undefined): void => {
 			if (value === undefined) return
 
-			// Lines and auto spacing win over twips (§17.3.1.33): a set value replaces them.
-			for (const local of [side, `${side}Lines`, `${side}Autospacing`]) spacing.delete(local)
+			// Lines and auto spacing win over twips (§17.3.1.33): a set value replaces them, and turns off those from
+			// a base style (MS-OI29500 §2.1.60).
+			const overrides = [`${side}Lines`, `${side}Autospacing`] as const
 
-			if (value !== null) spacing.set(side, String(value))
+			for (const local of [side, ...overrides]) spacing.delete(local)
+
+			if (value === null) return
+
+			spacing.set(side, String(value))
+
+			for (const local of overrides) if (above(id, local)) spacing.set(local, "0")
 		}
 
 		edge("before", spaceBefore)
@@ -447,7 +497,14 @@ function container(
 }
 
 // A style the file defines, as `change` redefines it: everything else in its w:style stays as written.
-function modifiedDefinition(reader: PartReader, names: Names, style: number, change: DocxStyleChange): string {
+function modifiedDefinition(
+	reader: PartReader,
+	names: Names,
+	style: number,
+	id: string,
+	change: DocxStyleChange,
+	above: OverrideAbove
+): string {
 	const definition = change.definition
 	const changes = new Map<string, string>()
 
@@ -459,7 +516,7 @@ function modifiedDefinition(reader: PartReader, names: Names, style: number, cha
 
 	const pPr = reader.child(style, Ns.W, "pPr")
 	const rPr = reader.child(style, Ns.W, "rPr")
-	const paragraph = change.kind === "paragraph" ? paragraphChanges(reader, pPr, names, definition) : new Map<string, string>()
+	const paragraph = change.kind === "paragraph" ? paragraphChanges(reader, pPr, names, id, definition, above) : new Map<string, string>()
 	const run = runChanges(reader, rPr, names, definition)
 
 	if (paragraph.size > 0) changes.set("pPr", container(reader, style, names, "pPr", paragraph, PARAGRAPH_PROPERTIES))
@@ -469,19 +526,21 @@ function modifiedDefinition(reader: PartReader, names: Names, style: number, cha
 }
 
 // A w:style written here (`markup`, in `names`' prefix) as `change` redefines it.
-function changedMarkup(names: Names, markup: string, change: DocxStyleChange): string {
+function changedMarkup(names: Names, markup: string, id: string, change: DocxStyleChange, above: OverrideAbove): string {
 	const declaration = names.w === "" ? `xmlns="${W_NAMESPACE}"` : `xmlns:${names.w}="${W_NAMESPACE}"`
 	const document = parseXml(encodeUtf8(`<${names.el("styles")} ${declaration}>${markup}</${names.el("styles")}>`))
 	const style = document.firstChildElement(document.documentElement())
 
-	return style < 0 ? markup : modifiedDefinition(partReader(document), names, style, change)
+	return style < 0 ? markup : modifiedDefinition(partReader(document), names, style, id, change, above)
 }
 
 // A style an edit created: a custom quick style (w:customStyle, w:qFormat) with what it defines.
-function createdDefinition(names: Names, id: string, change: DocxStyleChange): string {
+function createdDefinition(names: Names, id: string, change: DocxStyleChange, above: OverrideAbove): string {
 	const definition = change.definition
 	const paragraph = change.kind === "paragraph"
-	const pPr = paragraph ? freshContainer(names, "pPr", paragraphChanges(undefined, -1, names, definition), PARAGRAPH_PROPERTIES) : ""
+	const pPr = paragraph
+		? freshContainer(names, "pPr", paragraphChanges(undefined, -1, names, id, definition, above), PARAGRAPH_PROPERTIES)
+		: ""
 	const rPr = freshContainer(names, "rPr", runChanges(undefined, -1, names, definition), RUN_PROPERTIES)
 
 	return (

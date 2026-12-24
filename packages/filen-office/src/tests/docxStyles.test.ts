@@ -333,7 +333,8 @@ describe("paragraph resolution", () => {
 
 		expect(props.spacing).toEqual({
 			before: 0,
-			beforeLines: undefined,
+			// Inherited lines win over a later value in twips (MS-OI29500 §2.1.60).
+			beforeLines: 50,
 			beforeAutospacing: false,
 			after: 160,
 			afterLines: undefined,
@@ -478,17 +479,51 @@ describe("numbering in the cascade", () => {
 		expect(item(1)).toMatchObject({ start: 1440, firstLine: -360 })
 	})
 
-	it("lets the paragraph style's indents, inherited ones included, beat the level it numbers through", () => {
+	it("puts a style's list level over the indents that style inherits and under its own", () => {
 		const f = fixture(STYLES, "", NUMBERING)
+		const indent = (inner: string) => f.resolver.paragraph(f.paragraph(inner)).props.indent
 
-		expect(f.resolver.paragraph(f.paragraph('<w:pStyle w:val="ListNumber"/>')).props.indent).toMatchObject({
+		expect(indent('<w:pStyle w:val="ListNumber"/>')).toMatchObject({ start: 720, firstLine: -360 })
+		expect(indent('<w:pStyle w:val="ListNumberOwn"/>')).toMatchObject({ start: 100, firstLine: -360 })
+	})
+
+	it("splits a style chain's indents at the nearest style that names a list, attribute by attribute", () => {
+		const style = (id: string, basedOn: string, pPr: string): string =>
+			`<w:style w:type="paragraph" w:styleId="${id}"><w:basedOn w:val="${basedOn}"/><w:pPr>${pPr}</w:pPr></w:style>`
+		const f = fixture(
+			NORMAL +
+				style("Base", "Normal", '<w:spacing w:after="60"/><w:ind w:left="2880" w:right="794"/>') +
+				style("Listed", "Base", '<w:numPr><w:numId w:val="1"/></w:numPr>') +
+				style("Derived", "Listed", "<w:keepNext/>") +
+				style("DerivedOwn", "Listed", '<w:ind w:left="500"/>') +
+				style("DerivedLevel", "Listed", '<w:numPr><w:ilvl w:val="1"/></w:numPr>') +
+				style("DerivedOff", "Listed", '<w:numPr><w:numId w:val="0"/></w:numPr>'),
+			"",
+			'<w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/><w:pPr><w:spacing w:after="40"/><w:ind w:left="720" w:hanging="360"/></w:pPr></w:lvl>' +
+				'<w:lvl w:ilvl="1"><w:numFmt w:val="decimal"/><w:lvlText w:val="%2."/><w:pPr><w:ind w:left="1440" w:hanging="360"/></w:pPr></w:lvl>' +
+				'<w:lvl w:ilvl="2"><w:numFmt w:val="decimal"/><w:lvlText w:val="%3."/></w:lvl></w:abstractNum>' +
+				'<w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>'
+		)
+		const props = (inner: string) => f.resolver.paragraph(f.paragraph(inner)).props
+
+		// Only the indent moves: the level's other properties still give way to the style's.
+		expect(props('<w:pStyle w:val="Listed"/>')).toMatchObject({
+			indent: { start: 720, end: 794, firstLine: -360 },
+			spacing: { after: 60 }
+		})
+		expect(props('<w:pStyle w:val="Derived"/>').indent).toMatchObject({ start: 720, end: 794, firstLine: -360 })
+		expect(props('<w:pStyle w:val="DerivedOwn"/>').indent).toMatchObject({ start: 500, end: 794, firstLine: -360 })
+		expect(props('<w:pStyle w:val="DerivedLevel"/>').indent).toMatchObject({ start: 1440, firstLine: -360 })
+		// A direct level alone keeps the style's list; a level without an indent leaves the inherited one.
+		expect(props('<w:pStyle w:val="DerivedOwn"/><w:numPr><w:ilvl w:val="1"/></w:numPr>').indent.start).toBe(500)
+		expect(props('<w:pStyle w:val="Listed"/><w:numPr><w:ilvl w:val="1"/></w:numPr>').indent.start).toBe(1440)
+		expect(props('<w:pStyle w:val="Listed"/><w:numPr><w:ilvl w:val="2"/></w:numPr>').indent).toMatchObject({
 			start: 2880,
-			firstLine: -360
+			firstLine: 0
 		})
-		expect(f.resolver.paragraph(f.paragraph('<w:pStyle w:val="ListNumberOwn"/>')).props.indent).toMatchObject({
-			start: 100,
-			firstLine: -360
-		})
+		expect(props('<w:pStyle w:val="Listed"/><w:ind w:left="10"/>').indent).toMatchObject({ start: 10, end: 794, firstLine: -360 })
+		// No list: the chain's indents as they are.
+		expect(props('<w:pStyle w:val="DerivedOff"/>').indent).toMatchObject({ start: 2880, end: 794, firstLine: 0 })
 	})
 
 	it("removes style numbering with numId 0 and ignores unknown nums", () => {
@@ -539,7 +574,6 @@ describe("table styles", () => {
 
 		expect(names(cellConditions(look, { rowIndex: 0, rowCount: 3, gridColumn: 0, gridSpan: 1, gridColumnCount: 3 }, 1, 1))).toEqual([
 			"wholeTable",
-			"band1Horz",
 			"firstCol",
 			"firstRow",
 			"nwCell"
@@ -557,7 +591,6 @@ describe("table styles", () => {
 
 		expect(names(cellConditions(all, { rowIndex: 2, rowCount: 3, gridColumn: 1, gridSpan: 2, gridColumnCount: 3 }, 1, 2))).toEqual([
 			"wholeTable",
-			"band1Vert",
 			"lastCol",
 			"lastRow",
 			"seCell"
@@ -573,6 +606,100 @@ describe("table styles", () => {
 				)
 			)
 		).toEqual(["wholeTable", "band1Vert"])
+	})
+
+	it("keeps bands off edge rows and columns, each axis on its own", () => {
+		const look = { firstRow: true, lastRow: true, firstColumn: true, lastColumn: true, noHBand: false, noVBand: false }
+		const names = (rowIndex: number, gridColumn: number, rowCount = 4, gridSpan = 1): string[] => {
+			const mask = cellConditions(look, { rowIndex, rowCount, gridColumn, gridSpan, gridColumnCount: 4 }, 1, 1)
+
+			return CONDITION_ORDER.filter(type => type !== "wholeTable" && (mask & conditionBit(type)) !== 0)
+		}
+
+		expect(names(0, 1)).toEqual(["band1Vert", "firstRow"])
+		expect(names(3, 2)).toEqual(["band2Vert", "lastRow"])
+		expect(names(1, 0)).toEqual(["band1Horz", "firstCol"])
+		expect(names(2, 3)).toEqual(["band2Horz", "lastCol"])
+		expect(names(3, 0)).toEqual(["firstCol", "lastRow", "swCell"])
+		// The only row is the first one, a cell across the table in the first column.
+		expect(names(0, 0, 1, 4)).toEqual(["firstCol", "firstRow", "nwCell"])
+	})
+
+	it("bands an edge row or column the look turns on when the style does not define it", () => {
+		const f = fixture(
+			NORMAL +
+				'<w:style w:type="table" w:styleId="Rows"><w:tblPr><w:tblStyleRowBandSize w:val="1"/><w:tblStyleColBandSize w:val="1"/></w:tblPr>' +
+				'<w:tblStylePr w:type="firstRow"><w:rPr><w:b/></w:rPr></w:tblStylePr>' +
+				'<w:tblStylePr w:type="band1Horz"><w:tcPr><w:shd w:val="clear" w:fill="F2F2F2"/></w:tcPr></w:tblStylePr>' +
+				'<w:tblStylePr w:type="band2Horz"><w:tcPr><w:shd w:val="clear" w:fill="A0A0A0"/></w:tcPr></w:tblStylePr></w:style>' +
+				'<w:style w:type="table" w:styleId="Columns"><w:tblPr><w:tblStyleColBandSize w:val="1"/></w:tblPr>' +
+				'<w:tblStylePr w:type="band1Vert"><w:tcPr><w:shd w:val="clear" w:fill="D9F2D0"/></w:tcPr></w:tblStylePr></w:style>' +
+				'<w:style w:type="table" w:styleId="Total"><w:basedOn w:val="Rows"/><w:tblStylePr w:type="lastRow"><w:rPr><w:b/></w:rPr></w:tblStylePr></w:style>'
+		)
+		const fills = (style: string, look: string, at: (k: number) => [row: number, column: number]): (string | undefined)[] => {
+			const table = f.resolver.table(f.table(`<w:tblStyle w:val="${style}"/><w:tblLook w:val="${look}"/>`))
+
+			return [0, 1, 2, 3].map(k => {
+				const [rowIndex, gridColumn] = at(k)
+
+				return f.resolver.cell(table, f.cell(""), { rowIndex, rowCount: 4, gridColumn, gridSpan: 1, gridColumnCount: 4 }).props
+					.shading?.fill
+			})
+		}
+
+		// First and total row on: only the first is defined, then (inherited) the total row too.
+		expect(fills("Rows", "0460", k => [k, 1])).toEqual([undefined, "F2F2F2", "A0A0A0", "F2F2F2"])
+		expect(fills("Total", "0460", k => [k, 1])).toEqual([undefined, "F2F2F2", "A0A0A0", undefined])
+		// First column on, undefined: banded like the others, from the first.
+		expect(fills("Columns", "0280", k => [1, k])).toEqual(["D9F2D0", undefined, "D9F2D0", undefined])
+	})
+
+	it("formats every repeated header row as the first row and bands from the row after them", () => {
+		const look = DEFAULT_TABLE_LOOK
+		const names = (rowIndex: number, headerRows: number, on = look, gridColumn = 0): string[] => {
+			const mask = cellConditions(on, { rowIndex, rowCount: 5, headerRows, gridColumn, gridSpan: 1, gridColumnCount: 3 }, 1, 1)
+
+			return CONDITION_ORDER.filter(type => type !== "wholeTable" && (mask & conditionBit(type)) !== 0)
+		}
+
+		expect(names(0, 2)).toEqual(["firstCol", "firstRow", "nwCell"])
+		// The corner is the top row's alone.
+		expect(names(1, 2)).toEqual(["firstCol", "firstRow"])
+		expect(names(2, 2)).toEqual(["band1Horz", "firstCol"])
+		expect(names(3, 2)).toEqual(["band2Horz", "firstCol"])
+		// Not repeated, the first row is still the only one.
+		expect(names(1, 0)).toEqual(["band1Horz", "firstCol"])
+		// Without the first row's formatting, header rows are banded as any others.
+		expect(names(1, 2, { ...look, firstRow: false })).toEqual(["band2Horz", "firstCol"])
+		// A header row at the end is no total row.
+		expect(names(4, 5, { ...look, lastRow: true })).toEqual(["firstCol", "firstRow"])
+	})
+
+	it("bands only with a band size, a derived style's 0 over an inherited 1", () => {
+		const banded = (id: string, extra: string, tblPr: string): string =>
+			`<w:style w:type="table" w:styleId="${id}">${extra}<w:tblPr>${tblPr}</w:tblPr>` +
+			'<w:tblStylePr w:type="band1Horz"><w:tcPr><w:shd w:val="clear" w:fill="DDDDDD"/></w:tcPr></w:tblStylePr>' +
+			'<w:tblStylePr w:type="band1Vert"><w:rPr><w:b/></w:rPr></w:tblStylePr></w:style>'
+		const f = fixture(
+			NORMAL +
+				banded("None", "", "") +
+				banded("Zero", "", '<w:tblStyleRowBandSize w:val="0"/><w:tblStyleColBandSize w:val="0"/>') +
+				banded("Both", "", '<w:tblStyleRowBandSize w:val="1"/><w:tblStyleColBandSize w:val="1"/>') +
+				'<w:style w:type="table" w:styleId="Inherits"><w:basedOn w:val="Both"/></w:style>' +
+				'<w:style w:type="table" w:styleId="Off"><w:basedOn w:val="Both"/><w:tblPr><w:tblStyleRowBandSize w:val="0"/></w:tblPr></w:style>'
+		)
+		const looks = (style: string): [string | undefined, boolean] => {
+			const table = f.resolver.table(f.table(`<w:tblStyle w:val="${style}"/><w:tblLook w:val="0000"/>`))
+			const cell = f.resolver.cell(table, f.cell(""), { rowIndex: 0, rowCount: 3, gridColumn: 0, gridSpan: 1, gridColumnCount: 3 })
+
+			return [cell.props.shading?.fill, f.resolver.run(f.resolver.paragraph(f.paragraph(""), cell), f.run("")).bold]
+		}
+
+		expect(looks("None")).toEqual([undefined, false])
+		expect(looks("Zero")).toEqual([undefined, false])
+		expect(looks("Both")).toEqual(["DDDDDD", true])
+		expect(looks("Inherits")).toEqual(["DDDDDD", true])
+		expect(looks("Off")).toEqual([undefined, true])
 	})
 
 	it("applies conditional cell formatting, the style's base cell properties and direct w:tcPr", () => {

@@ -1,3 +1,4 @@
+import { spacingTwips } from "../../docx/layout/units"
 import type { DocxPackage } from "../../docx/package"
 import { NumberingCounters } from "../../docx/numbering/counter"
 import { Numbering, parseNumbering } from "../../docx/numbering/numbering"
@@ -405,8 +406,8 @@ class FlatReader {
 			start: props.indent.start,
 			end: props.indent.end,
 			firstLine: props.indent.firstLine,
-			before: props.spacing.before,
-			after: props.spacing.after,
+			before: Math.round(spacingTwips(props.spacing.before, props.spacing.beforeLines)),
+			after: Math.round(spacingTwips(props.spacing.after, props.spacing.afterLines)),
 			pageBreakBefore: props.pageBreakBefore,
 			marker: counted === undefined || markerText === "" ? undefined : { text: markerText, suffix: counted.suffix, look: markLook },
 			inlines: state.out

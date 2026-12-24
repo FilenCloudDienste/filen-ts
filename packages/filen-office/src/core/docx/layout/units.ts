@@ -22,3 +22,9 @@ export function eighthPoints(value: number): number {
 }
 
 export const EPSILON = 1e-6
+
+// The twips of space before or after a paragraph: hundredths of a 12 pt line (w:beforeLines, w:afterLines) unless 0
+// win over the amount.
+export function spacingTwips(amount: number, lines: number | undefined): number {
+	return lines !== undefined && lines > 0 ? (lines * 240) / 100 : amount
+}

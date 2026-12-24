@@ -1,6 +1,7 @@
 import type { Mark, Node } from "prosemirror-model"
 import type { EditorState } from "prosemirror-state"
 import type { ParagraphFormat } from "../../styles/index"
+import { spacingTwips } from "../../layout/units"
 import { TAB_LEADERS, writtenTabAlignment } from "../../props/index"
 import {
 	DOCX_TAB_ALIGNMENTS,
@@ -278,7 +279,10 @@ function paragraphValues(state: ProviderState, paragraph: Node): ParagraphValues
 
 		values = {
 			lineSpacing: intern(state, { rule: spacing.lineRule, value: spacing.line }),
-			spacing: intern(state, { before: spacing.before, after: spacing.after }),
+			spacing: intern(state, {
+				before: Math.round(spacingTwips(spacing.before, spacing.beforeLines)),
+				after: Math.round(spacingTwips(spacing.after, spacing.afterLines))
+			}),
 			indent: intern(state, {
 				start: indent.start,
 				end: indent.end,

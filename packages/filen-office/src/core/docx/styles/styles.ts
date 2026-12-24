@@ -100,6 +100,11 @@ export interface LatentStyles {
 	readonly exceptions: ReadonlyMap<string, LatentStyle>
 }
 
+// The spacing properties that win over an amount in twips (§17.3.1.33).
+export type SpacingOverride = "beforeLines" | "beforeAutospacing" | "afterLines" | "afterAutospacing"
+
+const SPACING_OVERRIDES: readonly SpacingOverride[] = ["beforeLines", "beforeAutospacing", "afterLines", "afterAutospacing"]
+
 const EMPTY_LATENT: LatentStyles = {
 	defaultLocked: false,
 	defaultUiPriority: undefined,
@@ -148,6 +153,7 @@ export class DocxStyles {
 	private readonly defaults: ReadonlyMap<StyleType, StyleDef>
 	private parents: Int32Array | null = null
 	private reverseLinks: Map<number, StyleDef> | null = null
+	private tableSpacing: Set<SpacingOverride> | null = null
 
 	constructor(
 		defaultRun: RunProps,
@@ -269,6 +275,22 @@ export class DocxStyles {
 		}
 
 		return this.reverseLinks.get(style.index)
+	}
+
+	// Whether any table style spaces paragraphs with `property`.
+	tableStylesSpace(property: SpacingOverride): boolean {
+		if (this.tableSpacing === null) {
+			this.tableSpacing = new Set()
+
+			for (const style of this.styles) {
+				if (style.type !== "table") continue
+
+				for (const { paragraph } of [style, ...style.conditions.values()])
+					for (const key of SPACING_OVERRIDES) if (paragraph.spacing?.[key]) this.tableSpacing.add(key)
+			}
+		}
+
+		return this.tableSpacing.has(property)
 	}
 
 	private linkParents(): Int32Array {

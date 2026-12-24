@@ -5,6 +5,7 @@ import { definitionKept, documentStyles, nameFree } from "../edit/handlers/style
 import { formattingRestricted, styleLocked } from "../edit/protection"
 import { docStyleChanges } from "../edit/styleChanges"
 import type { DocxEditContext } from "../edit/context"
+import { spacingTwips } from "../layout/units"
 import { EMPTY_PARAGRAPH, EMPTY_RUN } from "../props/parse"
 import { PropertyResolver, type ParagraphFormat } from "../styles/index"
 import { canonicalStyleName, DocxStyles, parseStyles, type StyleDef } from "../styles/styles"
@@ -272,8 +273,8 @@ function formatValuesOf(
 		strike: run.strike,
 		color: colorOf(run.color),
 		align: style?.type !== "character" && align !== "other" ? align : null,
-		spaceBefore: props.spacing.before,
-		spaceAfter: props.spacing.after,
+		spaceBefore: Math.round(spacingTwips(props.spacing.before, props.spacing.beforeLines)),
+		spaceAfter: Math.round(spacingTwips(props.spacing.after, props.spacing.afterLines)),
 		lineSpacing: { rule: props.spacing.lineRule, value: props.spacing.line }
 	}
 }

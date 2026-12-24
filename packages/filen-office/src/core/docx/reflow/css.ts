@@ -1,6 +1,6 @@
 import { runEffect, runEffectCss, runEmphasis } from "../layout/effects"
 import { borderWidth } from "../layout/styles"
-import { twips } from "../layout/units"
+import { spacingTwips, twips } from "../layout/units"
 import type { ResolvedBorder, ResolvedRunProps, ResolvedShading, ResolvedTextEffects, ResolvedTextFill } from "../props/index"
 import type { ParagraphFormat } from "../styles/index"
 import { shadingColor } from "../theme/color"
@@ -113,8 +113,8 @@ export function paragraphCss(format: ParagraphFormat): string {
 
 	const spacing = props.spacing
 	// Word adds the space after a paragraph to the space before the next (no collapsing): padding, not margins.
-	const before = spacing.beforeAutospacing ? AUTO_SPACING_PX : twips(spacing.before)
-	const after = spacing.afterAutospacing ? AUTO_SPACING_PX : twips(spacing.after)
+	const before = spacing.beforeAutospacing ? AUTO_SPACING_PX : twips(spacingTwips(spacing.before, spacing.beforeLines))
+	const after = spacing.afterAutospacing ? AUTO_SPACING_PX : twips(spacingTwips(spacing.after, spacing.afterLines))
 
 	if (before > 0) out.push(`padding-top: ${px(before)}`)
 	if (after > 0) out.push(`padding-bottom: ${px(after)}`)

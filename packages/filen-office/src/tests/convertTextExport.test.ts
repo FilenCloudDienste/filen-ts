@@ -142,6 +142,21 @@ describe("convertText docx → txt, html, rtf", () => {
 		])
 	})
 
+	it("saves a style's line-based paragraph spacing, which a direct 0 leaves in force", async () => {
+		const styled = STYLES.replace(
+			"</w:styles>",
+			'<w:style w:type="paragraph" w:styleId="Spaced"><w:name w:val="Spaced"/><w:pPr><w:spacing w:before="156" w:beforeLines="50" w:after="156" w:afterLines="100"/></w:pPr></w:style></w:styles>'
+		)
+		const base = spec('<w:p><w:pPr><w:pStyle w:val="Spaced"/><w:spacing w:before="0"/></w:pPr><w:r><w:t>Text</w:t></w:r></w:p>')
+		const source = {
+			...base,
+			parts: (base.parts ?? []).map(part => (part.name === "word/styles.xml" ? { ...part, data: styled } : part))
+		}
+
+		expect((await exported(source, "rtf")).text).toContain("\\sb120\\sa240")
+		expect((await exported(source, "html")).text).toContain("margin-top:6pt;margin-bottom:12pt;")
+	})
+
 	it("keeps a font name that would end its CSS declaration out of the page", async () => {
 		const { text } = await exported(
 			spec('<w:p><w:r><w:rPr><w:rFonts w:ascii="x\';background:url(https://e.test/)" /></w:rPr><w:t>t</w:t></w:r></w:p>'),
