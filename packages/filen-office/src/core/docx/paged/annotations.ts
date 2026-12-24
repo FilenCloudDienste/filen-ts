@@ -17,6 +17,7 @@ import {
 	lastTextEnd,
 	markStamp,
 	sourceStamp,
+	stampedAuthors,
 	type Stamp
 } from "../review/stamps"
 import { docxSchema } from "../edit/schema"
@@ -192,7 +193,9 @@ export class EditAnnotations {
 	private readonly pageVersions: number[] = []
 	private readonly boxes = new MarkBoxes()
 	// Reviewers numbered as the layout numbers them (one colour per author in the text and the margin).
-	private readonly authors: RevisionAuthors
+	private readonly numbered: RevisionAuthors
+	// Each story's review index as readAuthors last read it (ReviewIndex.version).
+	private readonly authorVersions = new WeakMap<DocxEditorSession, number>()
 	private readonly pageStories = new WeakMap<object, readonly number[]>()
 	private readonly sourceStories = new Map<number, boolean>()
 	private readonly commentBases = new WeakMap<StoreComment, Pick<EditAnnotationComment, "initials" | "date" | "paragraphs">>()
@@ -212,6 +215,8 @@ export class EditAnnotations {
 	}
 	private readonly formats = new WeakMap<Node, { readonly style: string | undefined; readonly format: readonly EditFormatItem[] }>()
 	private global = 0
+	// The comments changed while pages are still to be laid out again (see the constructor).
+	private held = false
 	private reads = 0
 	private queued = false
 	private disposed = false
@@ -219,11 +224,16 @@ export class EditAnnotations {
 	constructor(editor: PagedEditor) {
 		this.editor = editor
 		this.store = docxComments(editor)
-		this.authors = modelAuthors(editor.edits.model)
+		this.numbered = modelAuthors(editor.edits.model)
 		this.stops.push(
 			editor.subscribe(event => {
 				if (event.type === "pages") {
 					for (const page of event.changed) this.pageVersions[page] = (this.pageVersions[page] ?? 0) + 1
+
+					if (this.held && editor.settled) {
+						this.held = false
+						this.global++
+					}
 
 					this.notify()
 				} else if (event.type === "story") {
@@ -232,7 +242,11 @@ export class EditAnnotations {
 				}
 			}),
 			this.store.subscribe(() => {
-				this.global++
+				// Text an edit changed has no boxes until its page is laid out again: the pages are read again then, as
+				// each is and all of them once layout has caught up. The comments themselves are told at once.
+				if (editor.settled || editor.suspended) this.global++
+				else this.held = true
+
 				this.notify()
 			})
 		)
@@ -241,6 +255,30 @@ export class EditAnnotations {
 	// Changes whenever what page `page` shows of the annotations changes (an edit, a relayout of the page).
 	pageVersion(page: number): number {
 		return this.global + (this.pageVersions[page] ?? 0)
+	}
+
+	// The reviewers met so far by colour index (the one list, appended to in place), and whether a comment or change
+	// without an author was met.
+	get authors(): Pick<RevisionAuthors, "names" | "unnamed"> {
+		return this.numbered
+	}
+
+	// Numbers who commented and who recorded changes in the session where no page does (Mobile view lays none out). A
+	// story's changes are read again only after its entries changed. Nothing while pages are laid out: reading them does.
+	readAuthors(): void {
+		if (!this.editor.suspended) return
+
+		for (const comment of this.flatComments().list) this.numbered.index(comment.author)
+
+		for (const session of this.editor.sessions) {
+			const index = this.index(session)
+
+			if (index === undefined || index.revisionCount === 0 || this.authorVersions.get(session) === index.version) continue
+
+			this.authorVersions.set(session, index.version)
+
+			for (const author of stampedAuthors(session)) this.numbered.index(author)
+		}
 	}
 
 	// The annotations now, with boxes on pages `pages` (the ones mounted) only. `changes: false` reads no tracked
@@ -289,7 +327,7 @@ export class EditAnnotations {
 
 		const rectPages: number[] = []
 		const rectFloats: number[] = []
-		const authors = this.authors
+		const authors = this.numbered
 		const comments = this.commentsOf(flat, order, commentBoxes, rectPages, rectFloats)
 		const revisions: EditAnnotationRevision[] = []
 		const owned: number[][] = [[]]
@@ -383,10 +421,10 @@ export class EditAnnotations {
 		const rectFloats: number[] = []
 
 		return {
-			authors: this.authors.names,
+			authors: this.numbered.names,
 			comments: this.commentsOf(flat, order, starts, rectPages, rectFloats),
 			// After the comments: one without an author is met there.
-			unnamed: this.authors.unnamed,
+			unnamed: this.numbered.unnamed,
 			revisions: [],
 			rectPages: Int32Array.from(rectPages),
 			rectFloats: Float32Array.from(rectFloats)
@@ -444,7 +482,7 @@ export class EditAnnotations {
 		rectPages: number[],
 		rectFloats: number[]
 	): EditAnnotationComment[] {
-		const authors = this.authors
+		const authors = this.numbered
 
 		return flat.map((comment, k): EditAnnotationComment => {
 			const first = rectPages.length

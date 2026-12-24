@@ -6,6 +6,7 @@ import {
 	useSyncExternalStore,
 	type KeyboardEvent,
 	type ReactNode,
+	type RefObject,
 	type WheelEvent
 } from "react"
 import { useTranslation } from "react-i18next"
@@ -36,6 +37,16 @@ import {
 	type ReviewPage,
 	type ReviewView
 } from "@/features/preview/components/docxReview.logic"
+import { restoreCommentAnchor } from "@/features/preview/components/docxReviewAnchor.logic"
+import { caretAnchor, placeChangeCard, type CardAnchor } from "@/features/preview/components/docxReviewCard.logic"
+import {
+	composeDraft,
+	dropOrphanedDrafts,
+	editDraft,
+	replyDraft,
+	reviewDrafts,
+	type ReviewDrafts
+} from "@/features/preview/components/docxReviewDrafts.logic"
 import { Button } from "@/components/ui/button"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
@@ -112,14 +123,27 @@ function fieldKeys(event: KeyboardEvent<HTMLTextAreaElement>, submit: () => void
 	}
 }
 
-// A comment field with its buttons: a new comment, a reply, or a comment's text being edited.
+// Whether a wheel over a comment field scrolls the field itself (its text is longer than it and it is not at that
+// end yet).
+function fieldScrolls(target: Node, deltaY: number): boolean {
+	return (
+		target instanceof HTMLTextAreaElement &&
+		(deltaY < 0 ? target.scrollTop > 0 : deltaY > 0 && target.scrollTop + target.clientHeight < target.scrollHeight - 1)
+	)
+}
+
+// A comment field with its buttons: a new comment, a reply, or a comment's text being edited. With `drafts`, what
+// is typed is kept there under `draftKey` until the field is cancelled here or its opener drops it (once sent), and
+// a field opened again from there leaves the focus where it is.
 export function CommentField({
 	initial,
 	placeholder,
 	submitLabel,
 	onSubmit,
 	onCancel,
-	autoFocus
+	autoFocus,
+	drafts,
+	draftKey
 }: {
 	initial: string
 	placeholder: string
@@ -127,15 +151,27 @@ export function CommentField({
 	onSubmit: (text: string) => void
 	onCancel: () => void
 	autoFocus: boolean
+	drafts?: ReviewDrafts | undefined
+	draftKey?: string
 }) {
 	const { t } = useTranslation("preview")
-	const [text, setText] = useState(initial)
+	const key = draftKey ?? ""
+	const [draft] = useState(() => drafts?.get(key))
+	const [text, setText] = useState(draft ?? initial)
 	const empty = text.trim().length === 0
 	const submit = (): void => {
 		if (!empty) {
 			onSubmit(text.replace(/\r\n?/g, "\n"))
 		}
 	}
+	const cancel = (): void => {
+		drafts?.delete(key)
+		onCancel()
+	}
+
+	useEffect(() => {
+		drafts?.set(key, text)
+	}, [drafts, key, text])
 
 	return (
 		<div
@@ -147,14 +183,14 @@ export function CommentField({
 				aria-label={placeholder}
 				placeholder={placeholder}
 				// The editor's own field had focus: the comment field takes it once shown.
-				autoFocus={autoFocus}
+				autoFocus={autoFocus && draft === undefined}
 				rows={2}
 				className={COMMENT_FIELD_CLASS}
 				onChange={event => {
 					setText(event.target.value)
 				}}
 				onKeyDown={event => {
-					fieldKeys(event, submit, onCancel)
+					fieldKeys(event, submit, cancel)
 				}}
 			/>
 			<div className="flex justify-end gap-1">
@@ -162,7 +198,7 @@ export function CommentField({
 					type="button"
 					variant="ghost"
 					size="xs"
-					onClick={onCancel}
+					onClick={cancel}
 				>
 					{t("previewDocxCommentCancel")}
 				</Button>
@@ -254,7 +290,8 @@ function ThreadComment({
 	readOnly,
 	expanded,
 	execute,
-	withAuthor
+	withAuthor,
+	drafts
 }: {
 	comment: LiveComment
 	thread: DocxCommentThread
@@ -263,9 +300,10 @@ function ThreadComment({
 	expanded: boolean
 	execute: (command: DocxEditorCommand) => void
 	withAuthor: DocxAuthorGate
+	drafts: ReviewDrafts | undefined
 }) {
 	const { t } = useTranslation("preview")
-	const [editing, setEditing] = useState(false)
+	const [editing, setEditing] = useState(() => drafts?.has(editDraft(comment.id)) === true)
 
 	return (
 		<div className="flex flex-col gap-1">
@@ -296,12 +334,15 @@ function ThreadComment({
 					placeholder={t("previewDocxCommentPlaceholder")}
 					submitLabel={t("previewDocxCommentSave")}
 					autoFocus
+					drafts={drafts}
+					draftKey={editDraft(comment.id)}
 					onCancel={() => {
 						setEditing(false)
 					}}
 					// The field stays (with what was typed) until there is a name to edit with.
 					onSubmit={text => {
 						withAuthor(() => {
+							drafts?.delete(editDraft(comment.id))
 							setEditing(false)
 							execute({ type: "comment.edit", id: comment.id, text })
 						})
@@ -315,14 +356,15 @@ function ThreadComment({
 }
 
 // A comment thread: its first comment, the replies, and (expanded) the reply field. Shared by the margin
-// balloons and the popover.
+// balloons and the popover. `drafts`: keeps the text of its open fields while they are not drawn.
 export function CommentThreadCard({
 	thread,
 	authors,
 	readOnly,
 	expanded,
 	execute,
-	withAuthor
+	withAuthor,
+	drafts
 }: {
 	thread: DocxCommentThread
 	authors: readonly string[]
@@ -330,9 +372,10 @@ export function CommentThreadCard({
 	expanded: boolean
 	execute: (command: DocxEditorCommand) => void
 	withAuthor: DocxAuthorGate
+	drafts?: ReviewDrafts
 }) {
 	const { t } = useTranslation("preview")
-	const [replying, setReplying] = useState(false)
+	const [replying, setReplying] = useState(() => drafts?.has(replyDraft(thread.id)) === true)
 
 	return (
 		<div className={cn("flex flex-col gap-2", thread.done && !expanded && "opacity-70")}>
@@ -349,6 +392,7 @@ export function CommentThreadCard({
 						expanded={expanded}
 						execute={execute}
 						withAuthor={withAuthor}
+						drafts={drafts}
 					/>
 				</div>
 			))}
@@ -359,11 +403,14 @@ export function CommentThreadCard({
 						placeholder={t("previewDocxReplyPlaceholder")}
 						submitLabel={t("previewDocxCommentReply")}
 						autoFocus
+						drafts={drafts}
+						draftKey={replyDraft(thread.id)}
 						onCancel={() => {
 							setReplying(false)
 						}}
 						onSubmit={text => {
 							withAuthor(() => {
+								drafts?.delete(replyDraft(thread.id))
 								setReplying(false)
 								execute({ type: "comment.reply", id: thread.id, text })
 							})
@@ -544,17 +591,28 @@ function PageMarks({ page, markup, active }: { page: ReviewPage; markup: DocxMar
 }
 
 interface Compose {
+	// The input request it is for.
+	readonly nonce: number
 	readonly page: number
 	readonly x: number
 	readonly y: number
 	readonly height: number
 }
 
-interface Card {
+// Where the selection ends, undefined while its page is not laid out yet. A selection no page of a finished layout shows
+// gets the first page in view, without a line to it.
+function composePlace(editor: PagedEditor, view: ReviewView, final: boolean): Omit<Compose, "nonce"> | undefined {
+	const end = editor.ends().end
+
+	if (end !== undefined) {
+		return { page: end.page, x: end.x, y: end.top, height: end.height }
+	}
+
+	return final ? { page: view.layout().frames[0]?.index ?? 0, x: -1, y: 0, height: 0 } : undefined
+}
+
+interface Card extends CardAnchor {
 	readonly id: string
-	// Content px.
-	readonly x: number
-	readonly y: number
 	readonly source: "hover" | "caret"
 }
 
@@ -569,6 +627,7 @@ interface ColumnProps {
 	readOnly: boolean
 	execute: (command: DocxEditorCommand) => void
 	withAuthor: DocxAuthorGate
+	drafts: ReviewDrafts
 	register: (element: HTMLElement | null) => (() => void) | undefined
 	onActivate: (key: string | null) => void
 	onComposed: (text: string | null) => void
@@ -594,6 +653,7 @@ export function DocxReviewLayer({
 }: DocxReviewLayerProps) {
 	const { t } = useTranslation("preview")
 	const view = reviewView(editor)
+	const drafts = reviewDrafts(editor)
 	const layout = useSyncExternalStore(view.subscribe, view.layout)
 	const scroller = layout.scroller
 	const innerRef = useRef<HTMLDivElement | null>(null)
@@ -641,7 +701,14 @@ export function DocxReviewLayer({
 	// The request a balloon composes for, until it is done with (posted or dropped).
 	const composingRef = useRef<number | null>(null)
 	const onInputDoneRef = useLatestRef(onInputDone)
+	const readOnlyRef = useLatestRef(readOnly)
+	const editorRef = useLatestRef(editor)
 	const [onComposed] = useState(() => (text: string | null): void => {
+		// No comment can be added any more: the field stays, with what was typed.
+		if (text !== null && (readOnlyRef.current || !restoreCommentAnchor(editorRef.current))) {
+			return
+		}
+
 		const nonce = composingRef.current
 
 		if (nonce !== null) {
@@ -693,30 +760,67 @@ export function DocxReviewLayer({
 		}
 	}, [scroller])
 
+	useEffect(
+		() =>
+			view.subscribe(() => {
+				dropOrphanedDrafts(drafts, id => view.comments.comment(id) !== undefined)
+			}),
+		[view, drafts]
+	)
+
 	// A new comment is composed in a balloon beside the selection's end when there is room (else the popover takes
-	// the request), the request held while it is.
-	const composing = useInputForm<Compose>(
+	// the request), the request held while it is. "placing": its balloon waits for the selection's page to be laid out
+	// (just back from Mobile view).
+	const composing = useInputForm<Compose | "placing">(
 		inputRequest,
 		request => request.type === "comment.add" && aside,
-		() => {
-			const end = editor.ends().end
+		request => {
+			// One already composed in the popover is kept wherever the caret is now.
+			if ((readOnly || !editor.canExecute("comment.add")) && !drafts.has(composeDraft(request.nonce))) {
+				return null
+			}
 
-			return readOnly || end === undefined || !editor.canExecute("comment.add")
-				? null
-				: { page: end.page, x: end.x, y: end.top, height: end.height }
+			const place = composePlace(editor, view, editor.settled)
+
+			return place === undefined ? "placing" : { nonce: request.nonce, ...place }
 		}
 	)
-	const compose = composing.form
+	const { form, setForm } = composing
+	const placing = form === "placing"
+	const compose = form === "placing" ? null : form
 	const composingNonce = composing.request?.nonce ?? null
+
+	useLayoutEffect(() => {
+		if (!placing || composingNonce === null) {
+			return
+		}
+
+		const settle = (final: boolean): void => {
+			const place = composePlace(editor, view, final)
+
+			if (place !== undefined) {
+				setForm(previous => (previous === "placing" ? { nonce: composingNonce, ...place } : previous))
+			}
+		}
+
+		// Laid out while the popover had the comment: no event tells of it any more.
+		settle(editor.settled)
+
+		return editor.subscribe(event => {
+			if (event.type === "pages") {
+				settle(event.final)
+			}
+		})
+	}, [editor, view, placing, composingNonce, setForm])
 
 	useEffect(() => {
 		composingRef.current = composingNonce
 
 		// Asked where no comment can be added: done at once.
-		if (composingNonce !== null && compose === null) {
+		if (composingNonce !== null && form === null) {
 			onInputDone(composingNonce)
 		}
-	}, [composingNonce, compose, onInputDone])
+	}, [composingNonce, form, onInputDone])
 
 	// A press on a comment's marker activates its thread. Taken while rendering, told done after.
 	const [taken, setTaken] = useState<DocxObjectPress | null>(null)
@@ -742,6 +846,7 @@ export function DocxReviewLayer({
 	// The tracked change under a resting pointer shows its card (pages in view only, once a frame).
 	const hoverable = layout.revisions && (markupInfo(markup).view === "markup" || markupInfo(markup).changeBars)
 	const hoverTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+	const cardRef = useRef<HTMLDivElement | null>(null)
 
 	useEffect(() => {
 		if (scroller === null || !hoverable) {
@@ -750,7 +855,11 @@ export function DocxReviewLayer({
 
 		let frame = 0
 		let point = { x: 0, y: 0 }
-		let shown: string | null = null
+		// The change probed last (null: none there), undefined before the pointer came in.
+		let shown: string | null | undefined = undefined
+		const hide = (): void => {
+			setCard(previous => (previous?.source === "hover" ? null : previous))
+		}
 		const probe = (): void => {
 			frame = 0
 
@@ -778,14 +887,12 @@ export function DocxReviewLayer({
 
 			shown = id
 			clearTimeout(hoverTimer.current)
-			hoverTimer.current = setTimeout(
-				() => {
-					setCard(previous =>
-						id === null ? (previous?.source === "hover" ? null : previous) : { id, x: x + 8, y: y + 12, source: "hover" }
-					)
-				},
-				id === null ? HOVER_HIDE_MS : HOVER_SHOW_MS
-			)
+			hoverTimer.current =
+				id === null
+					? setTimeout(hide, HOVER_HIDE_MS)
+					: setTimeout(() => {
+							setCard({ id, x: x + 8, top: y - 6, height: 12, source: "hover" })
+						}, HOVER_SHOW_MS)
 		}
 		const onMove = (event: PointerEvent): void => {
 			if (event.pointerType !== "mouse") {
@@ -799,77 +906,127 @@ export function DocxReviewLayer({
 			}
 		}
 
+		const onLeave = (event: PointerEvent): void => {
+			if (event.pointerType !== "mouse") {
+				return
+			}
+
+			cancelAnimationFrame(frame)
+			frame = 0
+			shown = undefined
+			clearTimeout(hoverTimer.current)
+
+			// Into the card: it stays while the pointer is on it. Asked here, as React tells the card of the pointer
+			// (onPointerEnter) before this event.
+			if (!(event.relatedTarget instanceof Node && cardRef.current?.contains(event.relatedTarget) === true)) {
+				hoverTimer.current = setTimeout(hide, HOVER_HIDE_MS)
+			}
+		}
+
 		scroller.addEventListener("pointermove", onMove, { passive: true })
+		scroller.addEventListener("pointerleave", onLeave, { passive: true })
 
 		return () => {
 			scroller.removeEventListener("pointermove", onMove)
+			scroller.removeEventListener("pointerleave", onLeave)
 			cancelAnimationFrame(frame)
 			clearTimeout(hoverTimer.current)
 		}
 	}, [scroller, hoverable, view, editor, zoom])
 
-	// The change the caret reached by moving (a click, Previous/Next change, the keyboard) shows its card; an edit
-	// hides it.
+	// The change the caret reached by moving (a click, Previous/Next change, the keyboard) shows its card, once its
+	// page is in view; an edit hides it.
 	const currentChange = useSyncExternalStore(
 		sessionSubscriber(editor),
 		() => editor.snapshot().review.current,
 		() => null
 	)
-	const caretCard = useRef<{ doc: unknown; shown: boolean }>({ doc: null, shown: false })
+	// `change`: the one the caret was in last (undefined before the first look: the document opened there); `pending`:
+	// the one waiting for its page.
+	const caretCard = useRef<{ doc: unknown; change: string | null | undefined; shown: boolean; pending: string | null }>({
+		doc: null,
+		change: undefined,
+		shown: false,
+		pending: null
+	})
 
 	useEffect(() => {
 		const seen = caretCard.current
 
-		seen.doc = editor.state.doc
-
-		return editor.subscribeSession(() => {
-			const doc = editor.state.doc
-
-			if (doc === seen.doc) {
-				return
-			}
-
-			seen.doc = doc
+		const forget = (): void => {
+			seen.doc = editor.state.doc
+			seen.pending = null
 
 			if (seen.shown) {
 				seen.shown = false
 				setCard(previous => (previous?.source === "caret" ? null : previous))
 			}
+		}
+
+		seen.doc = editor.state.doc
+		seen.change = undefined
+		seen.pending = null
+
+		// Another story's document is no edit. Told as the story is entered, before anything is done in it.
+		const stopStory = editor.subscribe(event => {
+			if (event.type === "story") {
+				forget()
+			}
 		})
+		const stopSession = editor.subscribeSession(() => {
+			if (editor.state.doc !== seen.doc) {
+				forget()
+			}
+		})
+
+		return () => {
+			stopStory()
+			stopSession()
+		}
 	}, [editor])
 
 	useEffect(() => {
 		const seen = caretCard.current
-		const caret = currentChange === null ? undefined : editor.caret()
-		const frame = caret === undefined ? undefined : view.layout().frames.find(candidate => candidate.index === caret.page)
+		const moved = seen.change !== undefined && seen.change !== currentChange
+		// Reached by typing (the document changed with it): no card. Zoomed: only the card not closed since.
+		const due = currentChange !== null && seen.doc === editor.state.doc && (moved || seen.shown || seen.pending !== null)
+		const anchor = due ? caretAnchor(editor, view.layout(), zoom) : undefined
 
-		// Reached by typing (the document changed with it): no card.
-		if (currentChange === null || caret === undefined || frame === undefined || seen.doc !== editor.state.doc) {
-			seen.shown = false
+		seen.change = currentChange
+		seen.shown = anchor !== undefined
+		seen.pending = due && anchor === undefined ? currentChange : null
+
+		if (currentChange === null || anchor === undefined) {
 			setCard(previous => (previous?.source === "caret" ? null : previous))
+		} else {
+			setCard({ id: currentChange, ...anchor, source: "caret" })
+		}
+	}, [currentChange, editor, view, zoom])
 
+	useEffect(() => {
+		const seen = caretCard.current
+		const anchor = seen.pending === null ? undefined : caretAnchor(editor, layout, zoom)
+
+		if (seen.pending === null || anchor === undefined) {
 			return
 		}
 
+		setCard({ id: seen.pending, ...anchor, source: "caret" })
 		seen.shown = true
-		setCard({
-			id: currentChange,
-			x: frame.left + caret.x * zoom,
-			y: frame.top + (caret.top + caret.height) * zoom + 6,
-			source: "caret"
-		})
-	}, [currentChange, editor, view, zoom])
+		seen.pending = null
+	}, [layout, editor, zoom])
 
 	const columnProps: ColumnProps = {
 		view,
 		zoom,
 		markup,
 		width: balloonWidth,
-		activeKey: activeKey ?? (compose === null ? null : "new"),
+		activeKey,
 		heights,
 		readOnly,
 		execute,
 		withAuthor,
+		drafts,
 		register,
 		onActivate,
 		onComposed
@@ -882,7 +1039,14 @@ export function DocxReviewLayer({
 			className="pointer-events-none absolute top-0 left-0 overflow-hidden"
 			style={{ width: layout.width, height: layout.height }}
 			onWheel={(event: WheelEvent) => {
-				if (!event.ctrlKey && !event.metaKey) {
+				// One in a popup portaled from here (a marker's threads) is not over the pages.
+				if (
+					!event.ctrlKey &&
+					!event.metaKey &&
+					event.target instanceof Node &&
+					event.currentTarget.contains(event.target) &&
+					!fieldScrolls(event.target, event.deltaY)
+				) {
 					scroller?.scrollBy({ left: event.deltaX, top: event.deltaY })
 				}
 			}}
@@ -912,11 +1076,14 @@ export function DocxReviewLayer({
 					<ChangePopup
 						view={view}
 						card={card}
+						popupRef={cardRef}
 						readOnly={readOnly}
 						onEnter={() => {
 							clearTimeout(hoverTimer.current)
 						}}
 						onClose={() => {
+							caretCard.current.shown = false
+							caretCard.current.pending = null
 							setCard(null)
 						}}
 						execute={execute}
@@ -931,6 +1098,7 @@ export function DocxReviewLayer({
 function ChangePopup({
 	view,
 	card,
+	popupRef,
 	readOnly,
 	onEnter,
 	onClose,
@@ -938,6 +1106,7 @@ function ChangePopup({
 }: {
 	view: ReviewView
 	card: Card
+	popupRef: RefObject<HTMLDivElement | null>
 	readOnly: boolean
 	onEnter: () => void
 	onClose: () => void
@@ -946,6 +1115,26 @@ function ChangePopup({
 	const { t } = useTranslation("preview")
 	const revision = useSyncExternalStore(view.subscribe, () => view.revision(card.id))
 	const authors = useSyncExternalStore(view.subscribe, view.authors)
+	const present = revision !== undefined
+
+	// Placed when it shows, not again as the pages scroll (it moves with them).
+	useLayoutEffect(() => {
+		const popup = popupRef.current
+
+		if (popup === null || !present) {
+			return
+		}
+
+		const { scroller, width, height } = view.layout()
+		const place = placeChangeCard(
+			card,
+			{ width: popup.offsetWidth, height: popup.offsetHeight },
+			{ left: scroller?.scrollLeft ?? 0, top: scroller?.scrollTop ?? 0, width, height }
+		)
+
+		popup.style.left = `${String(place.left)}px`
+		popup.style.top = `${String(place.top)}px`
+	}, [view, card, popupRef, present])
 
 	if (revision === undefined) {
 		return null
@@ -953,10 +1142,11 @@ function ChangePopup({
 
 	return (
 		<div
+			ref={popupRef}
 			role="dialog"
 			aria-label={t("previewDocxChangeCard", { author: authors[revision.author] ?? t("previewDocxUnknownAuthor") })}
 			className="pointer-events-auto absolute z-20 w-64 rounded-xl border border-border bg-popover p-2.5 text-xs text-popover-foreground shadow-md"
-			style={{ left: card.x, top: card.y, borderLeftColor: revisionColor(revision.author) }}
+			style={{ borderLeftColor: revisionColor(revision.author) }}
 			onPointerEnter={onEnter}
 			onPointerLeave={() => {
 				if (card.source === "hover") {
@@ -996,6 +1186,7 @@ function PageColumn({
 	readOnly,
 	execute,
 	withAuthor,
+	drafts,
 	register,
 	onActivate,
 	onComposed
@@ -1018,7 +1209,8 @@ function PageColumn({
 	if (balloons.length === 0) {
 		return null
 	}
-	const placed = placeColumn(balloons, frame, zoom, heights, activeKey, SIZES)
+	// The comment being composed keeps its place before an active thread.
+	const placed = placeColumn(balloons, frame, zoom, heights, compose === null ? activeKey : "new", SIZES)
 	const left = frame.left + frame.width + COLUMN_GAP
 	const { shown, hidden } = splitBalloons(balloons, placed)
 
@@ -1066,6 +1258,8 @@ function PageColumn({
 					readOnly={readOnly}
 					execute={execute}
 					withAuthor={withAuthor}
+					drafts={drafts}
+					composeNonce={compose?.nonce}
 					register={register}
 					onActivate={onActivate}
 					onComposed={onComposed}
@@ -1094,6 +1288,8 @@ function PageColumn({
 								expanded
 								execute={execute}
 								withAuthor={withAuthor}
+								drafts={drafts}
+								composeNonce={compose?.nonce}
 								onComposed={onComposed}
 							/>
 						))}
@@ -1112,6 +1308,8 @@ function BalloonBody({
 	expanded,
 	execute,
 	withAuthor,
+	drafts,
+	composeNonce,
 	onComposed
 }: {
 	balloon: ReviewBalloon
@@ -1121,6 +1319,8 @@ function BalloonBody({
 	expanded: boolean
 	execute: (command: DocxEditorCommand) => void
 	withAuthor: DocxAuthorGate
+	drafts: ReviewDrafts
+	composeNonce: number | undefined
 	onComposed: (text: string | null) => void
 }) {
 	const { t } = useTranslation("preview")
@@ -1128,10 +1328,14 @@ function BalloonBody({
 	if (balloon.kind === "compose") {
 		return (
 			<CommentField
+				// A field for each new comment: what was typed for the one before is not for this selection.
+				key={composeNonce}
 				initial=""
 				placeholder={t("previewDocxCommentPlaceholder")}
 				submitLabel={t("previewDocxCommentPost")}
 				autoFocus
+				drafts={drafts}
+				draftKey={composeDraft(composeNonce ?? 0)}
 				onCancel={() => {
 					onComposed(null)
 				}}
@@ -1164,6 +1368,7 @@ function BalloonBody({
 			expanded={expanded}
 			execute={execute}
 			withAuthor={withAuthor}
+			drafts={drafts}
 		/>
 	)
 }
@@ -1179,6 +1384,8 @@ function Balloon({
 	readOnly,
 	execute,
 	withAuthor,
+	drafts,
+	composeNonce,
 	register,
 	onActivate,
 	onComposed
@@ -1193,6 +1400,8 @@ function Balloon({
 	readOnly: boolean
 	execute: (command: DocxEditorCommand) => void
 	withAuthor: DocxAuthorGate
+	drafts: ReviewDrafts
+	composeNonce: number | undefined
 	register: (element: HTMLElement | null) => (() => void) | undefined
 	onActivate: (key: string | null) => void
 	onComposed: (text: string | null) => void
@@ -1240,6 +1449,8 @@ function Balloon({
 				expanded={active}
 				execute={execute}
 				withAuthor={withAuthor}
+				drafts={drafts}
+				composeNonce={composeNonce}
 				onComposed={onComposed}
 			/>
 		</article>
@@ -1248,7 +1459,7 @@ function Balloon({
 
 // Without room for balloons: a marker at a page's right edge per group of nearby threads, the threads in a
 // popover.
-function PageMarkers({ view, index, zoom, markup, readOnly, execute, withAuthor }: ColumnProps & { index: number }) {
+function PageMarkers({ view, index, zoom, markup, readOnly, execute, withAuthor, drafts }: ColumnProps & { index: number }) {
 	const { t } = useTranslation("preview")
 	// What the markers read of the page, each kept while unchanged: not drawn again for a change typed there.
 	const frame = useSyncExternalStore(view.subscribe, () => view.page(index)?.frame)
@@ -1307,6 +1518,7 @@ function PageMarkers({ view, index, zoom, markup, readOnly, execute, withAuthor 
 								expanded
 								execute={execute}
 								withAuthor={withAuthor}
+								drafts={drafts}
 							/>
 						)
 					})}

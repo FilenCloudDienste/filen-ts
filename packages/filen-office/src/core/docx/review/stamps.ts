@@ -1,5 +1,5 @@
 import type { Mark, Node } from "prosemirror-model"
-import { equationChangeOf } from "../math/edit"
+import { equationChangeOf, equationChanges } from "../math/edit"
 import { RevisionFlag } from "../model/index"
 import { docxSchema } from "../edit/schema"
 import type { DocxEditorSession } from "../edit/session"
@@ -17,7 +17,12 @@ export const TEXT_KINDS: Readonly<Partial<Record<number, { readonly kind: EditAn
 	[ReviewKind.MOVE_TO]: { kind: "moveTo", mark: marks.move_to },
 	[ReviewKind.FORMAT]: { kind: "formatting", mark: marks.format_change }
 }
+const TEXT_MARKS: ReadonlySet<unknown> = new Set(Object.values(TEXT_KINDS).map(text => text?.mark))
 const STAMPED_MARKS = [marks.paragraph_change, marks.section_change, marks.row_props, marks.cell_props]
+// Where a block's recorded value holds its stamps: of its properties, of its insertion or deletion.
+const PROPERTY_STAMPS = ["props", "change", "gridChange"]
+const REVISION_STAMPS = ["inserted", "deleted", "ins", "del"]
+const BLOCK_STAMPS = [...PROPERTY_STAMPS, ...REVISION_STAMPS]
 
 export interface Stamp {
 	readonly author: string | undefined
@@ -59,7 +64,7 @@ function changeIdOf(value: unknown): number | undefined {
 // `id` (a review entry's), the stamp of that change when the block holds several (a paragraph with a source
 // property change and a recorded section change): a stamp of another id is never taken for it.
 export function blockStamp(node: Node, kind: ReviewKind, source: (src: number) => Stamp, id?: string): Stamp {
-	const keys = kind === ReviewKind.PROPERTIES ? ["props", "change", "gridChange"] : ["inserted", "deleted", "ins", "del"]
+	const keys = kind === ReviewKind.PROPERTIES ? PROPERTY_STAMPS : REVISION_STAMPS
 	const values: unknown[] = STAMPED_MARKS.map(type => type.isInSet(node.marks)?.attrs["value"])
 	// A recorded change without an id is listed under its block's id, a section change under the anonymous one.
 	const anonymous = id !== undefined && anonymousChangeId(id)
@@ -195,4 +200,34 @@ export function reviewEntryFilter(
 		formatting: blockKind(block.node, entry.kind).kind === "formatting",
 		author: blockStamp(block.node, entry.kind, src => sourceStamp(session, src), entry.id).author
 	}
+}
+
+// The authors stamped on a story's tracked changes, in document order: every one who recorded a change in the
+// session (a block's source change carries no stamp; modelAuthors() numbers the file's own). One pass over the
+// document, no look-up per change.
+export function stampedAuthors(session: DocxEditorSession): ReadonlySet<string> {
+	const doc = session.state.doc
+	const part = session.story.part
+	const authors = new Set<string>()
+	const add = (author: string | undefined): void => {
+		if (author !== undefined) authors.add(author)
+	}
+	const addRecorded = (value: unknown): void => {
+		if (typeof value !== "object" || value === null) return
+
+		for (const key of BLOCK_STAMPS) add(stampOf((value as Readonly<Record<string, unknown>>)[key])?.author)
+	}
+
+	doc.descendants(node => {
+		for (const mark of node.marks) {
+			if (TEXT_MARKS.has(mark.type)) add(markStamp(mark).author)
+			else if (STAMPED_MARKS.includes(mark.type)) addRecorded(mark.attrs["value"])
+		}
+
+		if (node.type === docxSchema.nodes.table) addRecorded(node.attrs["props"])
+		else if (node.type === docxSchema.nodes.math) for (const change of equationChanges(node, part)) add(change.author)
+	})
+	add(finalSectionStamp(session).author)
+
+	return authors
 }

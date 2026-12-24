@@ -260,6 +260,7 @@ export class ReviewView {
 		this.editor = editor
 		this.annotations = new EditAnnotations(editor)
 		this.comments = docxComments(editor)
+		this.takeAuthors()
 		this.annotations.subscribe(() => {
 			this.schedule()
 		})
@@ -378,6 +379,19 @@ export class ReviewView {
 		}
 	}
 
+	// The reviewers numbered by now, copied only when one joined (the list is appended to in place). True when that
+	// changed.
+	private takeAuthors(): boolean {
+		const { names, unnamed } = this.annotations.authors
+
+		if (names.length === this.authorsValue.length && unnamed === this.unnamedValue) return false
+
+		this.authorsValue = [...names]
+		this.unnamedValue = unnamed
+
+		return true
+	}
+
 	private notify(): void {
 		for (const listener of [...this.listeners]) listener()
 	}
@@ -422,11 +436,7 @@ export class ReviewView {
 			const filter = markupFilterAll(this.filterValue) ? undefined : this.filterValue
 			const index = indexAnnotations(data, filter)
 
-			if (data.authors.length !== this.authorsValue.length || data.unnamed !== this.unnamedValue) {
-				this.authorsValue = [...data.authors]
-				this.unnamedValue = data.unnamed
-				changed = true
-			}
+			if (this.takeAuthors()) changed = true
 
 			frames.forEach((frame, k) => {
 				const key = keys[k] ?? ""
@@ -443,6 +453,10 @@ export class ReviewView {
 				})
 				changed ||= !keep
 			})
+		} else if (frames.length === 0) {
+			this.annotations.readAuthors()
+
+			if (this.takeAuthors()) changed = true
 		}
 
 		for (const index of this.pages.keys()) {

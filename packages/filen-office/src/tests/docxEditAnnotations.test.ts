@@ -229,6 +229,158 @@ describe("live annotations (EditAnnotations)", () => {
 		expect(annotations.read([0]).comments.map(candidate => candidate.id)).toEqual(["1"])
 		annotations.dispose()
 	})
+
+	it("numbers who joins the session where no page is laid out, by a tracked change alone or a comment", async () => {
+		const { editor, context } = await open(ANNOTATED)
+
+		await settleAll(editor)
+		editor.suspend()
+
+		const annotations = new EditAnnotations(editor)
+		const names = [...annotations.authors.names]
+
+		expect([...names].sort()).toEqual(["Bo", "Bob", "Cy"])
+		annotations.readAuthors()
+		expect(annotations.authors).toEqual(expect.objectContaining({ names, unnamed: false }))
+
+		await editor.execute({ type: "review.track", on: true })
+		select(editor, 3)
+		editor.session.dispatch(editor.session.state.tr.insertText("x"))
+		annotations.readAuthors()
+		expect(annotations.authors.names).toEqual([...names, "Ann Lee"])
+
+		context.identity.author = "Dee"
+		await editor.execute({ type: "comment.reply", id: "1", text: "Yes" })
+		annotations.readAuthors()
+		expect(annotations.authors.names).toEqual([...names, "Ann Lee", "Dee"])
+		expect(annotations.authors.unnamed).toBe(false)
+
+		// Read again only once a change's entry changed.
+		const walked = vi.spyOn(editor.session.state.doc, "descendants")
+
+		annotations.readAuthors()
+		expect(walked).not.toHaveBeenCalled()
+		select(editor, 3)
+		editor.session.dispatch(editor.session.state.tr.insertText("y"))
+
+		const again = vi.spyOn(editor.session.state.doc, "descendants")
+
+		annotations.readAuthors()
+		expect(again).toHaveBeenCalledTimes(1)
+		annotations.dispose()
+	})
+
+	it("numbers who joins by a tracked row, paragraph format, paragraph mark or section change alone", async () => {
+		const { editor, context } = await open(
+			buildDocx({
+				body:
+					`${p("First")}<w:tbl><w:tr><w:tc>${p("Cell")}</w:tc></w:tr></w:tbl>${p("Last")}` +
+					'<w:sectPr><w:pgSz w:w="12240" w:h="15840"/></w:sectPr>'
+			})
+		)
+
+		await settleAll(editor)
+		editor.suspend()
+
+		const annotations = new EditAnnotations(editor)
+		const joins = async (author: string, text: string, record: () => unknown): Promise<void> => {
+			let at = -1
+
+			editor.session.state.doc.descendants((node, pos) => {
+				if (node.text === text) at = pos
+			})
+			context.identity.author = author
+			select(editor, at)
+			await record()
+			annotations.readAuthors()
+			expect(annotations.authors.names[annotations.authors.names.length - 1]).toBe(author)
+		}
+
+		await editor.execute({ type: "review.track", on: true })
+		await joins("Row", "Cell", () => editor.execute({ type: "table.row.insertBelow" }))
+		await joins("Format", "First", () => editor.execute({ type: "paragraph.spacing", before: 240 }))
+		await joins("Mark", "Last", () => editor.session.dispatch(editor.session.state.tr.split(editor.session.state.selection.from + 2)))
+		await joins("Section", "First", () => editor.execute({ type: "page.setup", orientation: "landscape" }))
+		expect(annotations.authors.names).toEqual(["Row", "Format", "Mark", "Section"])
+		annotations.dispose()
+	})
+
+	it("reads the authors of many tracked changes in one pass over the document", async () => {
+		const { editor } = await open(
+			buildDocx({
+				body: Array.from(
+					{ length: 5000 },
+					(_, k) =>
+						`<w:p><w:ins w:id="${String(k * 2 + 10)}" w:author="Bob" w:date="2024-01-02T03:04:05Z"><w:r><w:t>in</w:t></w:r></w:ins>` +
+						`<w:del w:id="${String(k * 2 + 11)}" w:author="Cy" w:date="2024-01-02T03:04:05Z"><w:r><w:delText>out</w:delText></w:r></w:del></w:p>`
+				).join("")
+			})
+		)
+
+		editor.suspend()
+
+		const annotations = new EditAnnotations(editor)
+		const reads: number[] = []
+
+		await editor.execute({ type: "review.track", on: true })
+		select(editor, 2)
+
+		for (let k = 0; k < 6; k++) {
+			editor.session.dispatch(editor.session.state.tr.insertText("a"))
+
+			const start = cpuMs()
+
+			annotations.readAuthors()
+			reads.push(cpuMs() - start)
+		}
+
+		process.stderr.write(`authors read (CPU): ${reads.map(value => value.toFixed(3)).join(", ")} ms\n`)
+		expect(annotations.authors.names).toContain("Ann Lee")
+		expect(Math.min(...reads)).toBeLessThan(budget(15))
+		annotations.dispose()
+	})
+
+	it("has a page read again for a reply only once it is laid out again, and for a comment's text at once", async () => {
+		const opened = await pagedEditor(ANNOTATED, -1e9)
+		const { editor, context } = opened
+
+		context.identity.author = "Ann Lee"
+		await settleAll(editor)
+
+		const annotations = new EditAnnotations(editor)
+		let version = annotations.pageVersion(0)
+		const told: string[] = []
+
+		// As a view does: the page is read when its version changed.
+		annotations.subscribe(() => {
+			const now = annotations.pageVersion(0)
+
+			told.push(
+				now === version
+					? "same"
+					: annotations
+							.read([0])
+							.comments.map(comment => (comment.rectCount > 0 ? "boxed" : "unboxed"))
+							.join()
+			)
+			version = now
+		})
+
+		expect(await editor.execute({ type: "comment.reply", id: "1", text: "Yes" })).toBe(true)
+		expect(editor.settled).toBe(false)
+		await settleAll(editor)
+		await Promise.resolve()
+		expect(told[0]).toBe("same")
+		expect(told.filter(entry => entry !== "same")).not.toHaveLength(0)
+		expect(told.filter(entry => entry !== "same").every(entry => entry === "boxed,boxed")).toBe(true)
+
+		told.length = 0
+		expect(await editor.execute({ type: "comment.edit", id: "1", text: "Changed" })).toBe(true)
+		await Promise.resolve()
+		await Promise.resolve()
+		expect(told).toEqual(["boxed,boxed"])
+		annotations.dispose()
+	})
 })
 
 describe("revision marks in the editor (Show Markup)", () => {

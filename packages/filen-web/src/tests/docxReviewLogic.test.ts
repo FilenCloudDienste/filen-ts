@@ -21,6 +21,8 @@ import { languageName } from "@/lib/i18n/languageNames"
 import { preview } from "@/locales/en/preview"
 import { fakeInstance } from "@/tests/support/fakeInstance"
 
+const reviewers = vi.hoisted(() => ({ names: [] as string[], unnamed: false, joining: [] as string[] }))
+
 // The view's annotation and comment stores, without a document: no comments, no tracked changes.
 vi.mock("@filen/office/core/docx/paged", async () => {
 	const actual = await vi.importActual<typeof import("@filen/office/core/docx/paged")>("@filen/office/core/docx/paged")
@@ -28,6 +30,12 @@ vi.mock("@filen/office/core/docx/paged", async () => {
 	return {
 		...actual,
 		EditAnnotations: class {
+			readonly authors = reviewers
+
+			readAuthors(): void {
+				for (const name of reviewers.joining.splice(0)) reviewers.names.push(name)
+			}
+
 			subscribe(): () => void {
 				return () => undefined
 			}
@@ -307,6 +315,37 @@ describe("formatting changes in Word's words", () => {
 describe("review view", () => {
 	afterEach(() => {
 		vi.unstubAllGlobals()
+	})
+
+	it("knows the reviewers without a page, listing them anew only when one joins", () => {
+		const frames: (() => void)[] = []
+
+		vi.stubGlobal("requestAnimationFrame", (callback: () => void) => frames.push(callback))
+		vi.stubGlobal("cancelAnimationFrame", vi.fn())
+		reviewers.names = ["Alice", "Bob"]
+
+		const view = new ReviewView(fakeInstance<PagedEditor>({}))
+		const seeded = view.authors()
+		const heard = vi.fn()
+		const update = (): void => {
+			view.subscribe(vi.fn())
+			for (const callback of frames.splice(0)) callback()
+		}
+
+		expect(seeded).toEqual(["Alice", "Bob"])
+		view.subscribe(heard)
+		update()
+		heard.mockClear()
+		update()
+		expect(view.authors()).toBe(seeded)
+		expect(heard).not.toHaveBeenCalled()
+
+		reviewers.joining.push("Cy")
+		update()
+		expect(view.authors()).toEqual(["Alice", "Bob", "Cy"])
+		expect(seeded).toEqual(["Alice", "Bob"])
+		expect(heard).toHaveBeenCalledOnce()
+		reviewers.names = []
 	})
 
 	it("lets the scroller's observer go with the last listener and observes it again on the next", () => {

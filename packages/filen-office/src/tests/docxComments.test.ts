@@ -227,6 +227,7 @@ describe("comments: adding", () => {
 		const store = docxComments(editor)
 
 		select(editor, 6)
+		expect(editor.body.session.state.doc.textBetween(store.newAnchor()?.from ?? 0, store.newAnchor()?.to ?? 0)).toBe("two")
 		expect(await editor.execute({ type: "comment.add", text: "word" })).toBe(true)
 		expect(textOf(editor, store.anchor("0"))).toBe("two")
 
@@ -716,6 +717,30 @@ describe("comments: the selection and stepping", () => {
 		await Promise.resolve()
 		await Promise.resolve()
 		expect(heard).toBe(1)
+	})
+	it("hears a change something else read already in the same task", async () => {
+		const { editor } = await open(W2013)
+		const store = docxComments(editor)
+		let heard = 0
+
+		store.subscribe(() => heard++)
+		editor.execute({ type: "comment.resolve", id: "0" })
+		expect(store.threads().find(thread => thread.id === "0")?.done).toBe(true)
+		await Promise.resolve()
+		await Promise.resolve()
+		expect(heard).toBe(1)
+	})
+	it("hears the first edit of a comment's text, which makes the session of its story", async () => {
+		const { editor } = await open(W2013)
+		const store = docxComments(editor)
+		let heard = 0
+
+		store.subscribe(() => heard++)
+		expect(editor.execute({ type: "comment.edit", id: "0", text: "Changed" })).toBe(true)
+		await Promise.resolve()
+		await Promise.resolve()
+		expect(heard).toBe(1)
+		expect(store.comment("0")?.text).toBe("Changed")
 	})
 	it("does not read the comments again for typing while tracking, which changes tracked changes only", async () => {
 		const opened = await open({

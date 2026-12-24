@@ -771,6 +771,8 @@ export class DocxComments {
 	private byId = new Map<string, DocxComment>()
 	private live = new Map<string, Live>()
 	private versionValue = 0
+	// The version the listeners know: a change something else read first is still told.
+	private toldVersion = 0
 	private notifying = false
 
 	constructor(host: CommentHost) {
@@ -810,8 +812,11 @@ export class DocxComments {
 
 	// Hears (a microtask after) every change of the threads.
 	subscribe(listener: () => void): () => void {
-		this.listeners.add(listener)
 		this.refresh()
+
+		if (this.listeners.size === 0) this.toldVersion = this.versionValue
+
+		this.listeners.add(listener)
 
 		return () => {
 			this.listeners.delete(listener)
@@ -845,7 +850,7 @@ export class DocxComments {
 
 		if (comment === undefined) return undefined
 
-		const session = this.host.storySession(comment.story)
+		const session = this.storySession(comment.story)
 		const found = session === undefined ? undefined : anchorsOf(session.reviewIndex, id)
 
 		if (found === undefined) return undefined
@@ -870,6 +875,11 @@ export class DocxComments {
 			!this.host.body.session.readOnly &&
 			session.story.story.kind === "body"
 		)
+	}
+
+	// The text of the body a comment added now would be on.
+	newAnchor(): { from: number; to: number } | undefined {
+		return anchorRange(this.host.body.session.state)
 	}
 
 	// A new comment on the selection (or the word at the caret) of the story being edited.
@@ -909,7 +919,7 @@ export class DocxComments {
 
 		if (author === undefined || root === undefined || !root.canReply) return false
 
-		const session = this.host.storySession(root.story)
+		const session = this.storySession(root.story)
 
 		if (session === undefined || session.readOnly) return false
 
@@ -1027,7 +1037,7 @@ export class DocxComments {
 
 		if (thread === undefined || !thread.comment.canResolve) return false
 
-		const session = this.host.storySession(thread.comment.story)
+		const session = this.storySession(thread.comment.story)
 
 		if (session === undefined || session.readOnly) return false
 
@@ -1062,7 +1072,7 @@ export class DocxComments {
 
 		if (members.some(member => member.story !== comment.story)) return false
 
-		const session = this.host.storySession(comment.story)
+		const session = this.storySession(comment.story)
 
 		if (session === undefined || session.readOnly) return false
 
@@ -1130,7 +1140,7 @@ export class DocxComments {
 
 		if (active?.story.story.index !== anchor.story && this.host.enterStory?.(anchor.story, -1) !== true) return false
 
-		const session = this.host.storySession(anchor.story)
+		const session = this.storySession(anchor.story)
 
 		if (session === undefined) return false
 
@@ -1157,7 +1167,7 @@ export class DocxComments {
 	private withSession(id: string): void {
 		const comment = this.comment(id)
 
-		if (comment !== undefined && this.live.get(id)?.session === undefined) this.host.storySession(comment.story)
+		if (comment !== undefined && this.live.get(id)?.session === undefined) this.storySession(comment.story)
 	}
 
 	private active(): DocxEditorSession | undefined {
@@ -1245,14 +1255,23 @@ export class DocxComments {
 		return this.context.ids.paraId(id => hasSorted(taken, id))
 	}
 
+	// The session of story `story` (made on first use), its edits heard from the first one.
+	private storySession(story: number): DocxEditorSession | undefined {
+		const session = this.host.storySession(story)
+
+		if (session !== undefined) this.watch(session)
+
+		return session
+	}
+
 	// The session of comment `id`'s own story (made on first use).
 	private commentSession(id: string): DocxEditorSession | undefined {
 		const source = this.sources.get(id)
 
-		if (source !== undefined) return this.host.storySession(source.story.index)
+		if (source !== undefined) return this.storySession(source.story.index)
 
 		for (const [story, made] of this.context.newStories)
-			if (made.kind === "comment" && made.id === id) return this.host.storySession(story.index)
+			if (made.kind === "comment" && made.id === id) return this.storySession(story.index)
 
 		return undefined
 	}
@@ -1356,11 +1375,13 @@ export class DocxComments {
 		void Promise.resolve().then(() => {
 			this.notifying = false
 
-			const before = this.versionValue
-
 			this.refresh()
 
-			if (this.versionValue !== before) for (const listener of this.listeners) listener()
+			if (this.versionValue === this.toldVersion) return
+
+			this.toldVersion = this.versionValue
+
+			for (const listener of this.listeners) listener()
 		})
 	}
 
@@ -1377,7 +1398,7 @@ export class DocxComments {
 		// The body's comments are its session's; a comment in another story (a note, a header) is listed as the
 		// file has it until that story gets its session (shown on the pages, entered, or a command needs it): a
 		// document with comments in many notes makes none of their sessions to open.
-		this.host.storySession(this.host.body.session.story.story.index)
+		this.storySession(this.host.body.session.story.story.index)
 
 		for (const session of this.host.sessions) {
 			sessions.set(session.story.story.index, session)
