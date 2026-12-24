@@ -5,7 +5,7 @@ import type { FetchStatus } from "@tanstack/react-query"
 import { FileWarningIcon, RotateCwIcon } from "lucide-react"
 import { PendingState } from "@/components/pendingState"
 import { Button } from "@/components/ui/button"
-import { desktopPlatform } from "@/lib/desktop"
+import { withTooLargeAdvice } from "@/features/publicLinks/lib/downloadFailure"
 
 // The shell's `main` is a flex column; every terminal state (loading / invalid / error) centers itself
 // in that space. Kept as a plain wrapper so each state reads as a small centered card in the app's
@@ -89,12 +89,11 @@ export function PublicLinkError({ onRetry }: { onRetry: () => void }) {
 	)
 }
 
-// The file or directory zip cannot be held in memory. The way out (another browser or the desktop app) is
-// advice for a browser only. `compact`: one truncating line, the whole text in its title (a slim bar). Mounted with its
-// text, so an alert, which is announced on mount.
+// The file or directory zip cannot be held in memory. `compact`: one truncating line, the whole text in its title (a
+// slim bar). Mounted with its text, so an alert, which is announced on mount.
 export function DownloadTooLargeNote({ message, compact = false }: { message: string; compact?: boolean }) {
 	const { t } = useTranslation("publicLinks")
-	const text = desktopPlatform() === undefined ? `${message} ${t("downloadTooLargeAdvice")}` : message
+	const text = withTooLargeAdvice(message, t("downloadTooLargeAdvice"))
 
 	return compact ? (
 		<span

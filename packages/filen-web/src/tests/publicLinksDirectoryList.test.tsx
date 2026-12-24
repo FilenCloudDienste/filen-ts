@@ -3,6 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { createElement } from "react"
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
+import { toast } from "sonner"
 import type { DirPublicInfo, DirPublicLink, File as SdkFile, LinkedDir } from "@filen/sdk-rs"
 import type { AnonDownloadOutcome } from "@/features/publicLinks/lib/download"
 import type { SaveToDriveDialogProps } from "@/features/publicLinks/components/saveToDrive"
@@ -24,6 +25,14 @@ const { startAnonDirZipDownload, startAnonFileDownload, startAnonItemsZipDownloa
 }))
 
 vi.mock("@/features/publicLinks/lib/download", () => ({ startAnonDirZipDownload, startAnonFileDownload, startAnonItemsZipDownload }))
+// Counted: the listing is narrowed and sorted once, not per render.
+vi.mock("@/features/publicLinks/lib/browse.logic", async () => {
+	const actual = await vi.importActual<typeof import("@/features/publicLinks/lib/browse.logic")>(
+		"@/features/publicLinks/lib/browse.logic"
+	)
+
+	return { ...actual, sortEntries: vi.fn(actual.sortEntries) }
+})
 // A search's results: c.txt, in the level itself.
 vi.mock("@/lib/sdk/client", () => ({
 	sdkApi: {
@@ -55,6 +64,7 @@ vi.mock("@/features/publicLinks/components/saveToDrive", () => ({
 }))
 
 import { DirectoryBrowser } from "@/features/publicLinks/components/directoryBrowser"
+import { sortEntries } from "@/features/publicLinks/lib/browse.logic"
 import { registerAllActions } from "@/lib/keymap/actions"
 
 registerAllActions()
@@ -269,6 +279,27 @@ describe("DirectoryBrowser — the list", () => {
 		expect(selectedNames()).toEqual(["Sub", "a.txt", "b.txt", "c.txt"])
 	})
 
+	it("sorts the listing for a sort alone, never again for a selection or a download", async () => {
+		startAnonFileDownload.mockResolvedValueOnce({ status: "too-large" })
+		renderBrowser()
+
+		expect(sortEntries).toHaveBeenCalledTimes(1)
+
+		fireEvent.click(option("a.txt"), { detail: 1 })
+		await act(async () => {
+			fireEvent.click(barButton("Download") ?? document.body)
+			await Promise.resolve()
+		})
+		fireEvent.click(option("b.txt"), { detail: 1, ctrlKey: true })
+
+		expect(selectedNames()).toEqual(["a.txt", "b.txt"])
+		expect(sortEntries).toHaveBeenCalledTimes(1)
+
+		fireEvent.click(screen.getByRole("button", { name: /^Name/ }))
+
+		expect(sortEntries).toHaveBeenCalledTimes(2)
+	})
+
 	it("deselects the sole selected row on a second plain click", () => {
 		renderBrowser()
 
@@ -479,6 +510,55 @@ describe("DirectoryBrowser — the list", () => {
 
 		expect(startAnonFileDownload).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ file: A_TXT, name: "a.txt", size: 1024n }))
 		expect(screen.getByText(/^This file is too large to download here/)).toBeDefined()
+	})
+
+	it("shows a zip that failed under an opened file once the file is left, without a toast", async () => {
+		const toastError = vi.spyOn(toast, "error")
+		let finish!: (outcome: AnonDownloadOutcome) => void
+
+		startAnonDirZipDownload.mockReturnValueOnce(
+			new Promise(resolve => {
+				finish = resolve
+			})
+		)
+		renderBrowser()
+		fireEvent.click(screen.getByRole("button", { name: "Download all" }))
+		fireEvent.doubleClick(option("a.txt"))
+
+		await act(async () => {
+			finish({ status: "too-large" })
+			await Promise.resolve()
+		})
+
+		expect(toastError).not.toHaveBeenCalled()
+
+		fireEvent.click(screen.getByRole("button", { name: "file hero" }))
+
+		expect(screen.getByText(/^This directory is too large to download here/)).toBeDefined()
+	})
+
+	it("names a row's own item in the toast of a download that failed after its level was left", async () => {
+		const toastError = vi.spyOn(toast, "error")
+		let finish!: (outcome: AnonDownloadOutcome) => void
+
+		startAnonFileDownload.mockReturnValueOnce(
+			new Promise(resolve => {
+				finish = resolve
+			})
+		)
+		renderBrowser()
+		fireEvent.click(option("a.txt"), { detail: 1 })
+		fireEvent.click(barButton("Download") ?? document.body)
+		fireEvent.doubleClick(option("Sub"))
+
+		await act(async () => {
+			finish({ status: "too-large" })
+			await Promise.resolve()
+		})
+
+		expect(toastError).toHaveBeenCalledExactlyOnceWith("Couldn't download a.txt", {
+			description: expect.stringMatching(/^This file is too large to download here/) as string
+		})
 	})
 
 	it("downloads a subdirectory as a zip from its menu", async () => {

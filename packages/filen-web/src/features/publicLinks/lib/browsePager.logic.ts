@@ -1,3 +1,4 @@
+import type { LinkedDir } from "@filen/sdk-rs"
 import { asDirectoryOrFile, type DriveItem } from "@/features/drive/lib/item"
 import { hasTwoSlides } from "@/features/preview/lib/slideshow.logic"
 import { CATEGORY_POLICY, needsContentSniff, previewType } from "@/features/drive/lib/preview.logic"
@@ -67,15 +68,35 @@ export function treeEntries(items: readonly DriveItem[]): FileEntry[] {
 }
 
 // The pager's list as held while a file is open: its entries and their items, built once, so the slideshow over the
-// items sees one list until it is replaced; `twoSlides` is whether a slideshow is offered over it.
+// items sees one list until it is replaced; `twoSlides` is whether a slideshow is offered over it. `dirs`: the directories
+// below the level by uuid, for a slideshow's subdirectories' list, whose entries carry no trail.
 export interface BrowsePagerList {
 	readonly entries: readonly FileEntry[]
 	readonly items: readonly DriveItem[]
 	readonly twoSlides: boolean
+	readonly dirs: ReadonlyMap<string, LinkedDir> | null
 }
 
-export function browsePagerList(entries: readonly FileEntry[]): BrowsePagerList {
+export function browsePagerList(entries: readonly FileEntry[], dirs: ReadonlyMap<string, LinkedDir> | null = null): BrowsePagerList {
 	const items = entries.map(entry => entry.item)
 
-	return { entries, items, twoSlides: hasTwoSlides(items) }
+	return { entries, items, twoSlides: hasTwoSlides(items), dirs }
+}
+
+// The directories from the level on screen (not included) down to an opened file's own: a search result's trail, else its
+// parents in the pager's directories. Empty for a file of the level itself.
+export function openedTrail(entry: FileEntry, pager: BrowsePagerList): readonly LinkedDir[] {
+	if (entry.trail !== undefined) {
+		return entry.trail
+	}
+
+	const trail: LinkedDir[] = []
+	let dir = pager.dirs?.get(entry.file.parent)
+
+	while (dir !== undefined) {
+		trail.push(dir)
+		dir = pager.dirs?.get(dir.inner.parent)
+	}
+
+	return trail.reverse()
 }

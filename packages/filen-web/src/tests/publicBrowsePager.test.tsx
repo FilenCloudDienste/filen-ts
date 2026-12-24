@@ -1,10 +1,13 @@
 // @vitest-environment jsdom
 
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { createElement, useContext, useEffect, type ReactNode } from "react"
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest"
+import { createElement, StrictMode, useContext, useEffect, type ReactNode, type RefObject } from "react"
 import { act, cleanup, fireEvent, render, renderHook, screen } from "@testing-library/react"
+import { toast } from "sonner"
 import type { DirPublicInfo, DirPublicLink, File as SdkFile, LinkedDir, LinkedDirsAndFiles, LinkedFile } from "@filen/sdk-rs"
 import type { DriveItem } from "@/features/drive/lib/item"
+import type { AnonDownloadOutcome } from "@/features/publicLinks/lib/download"
+import type { ReportSubject } from "@/features/publicLinks/lib/report.logic"
 
 // A directory link's opened file pages through the level's files (‹ › and the arrows) and runs a slideshow over them,
 // with the link's subdirectories on request. A single file's link has no pager.
@@ -64,8 +67,8 @@ vi.mock("@/features/drive/lib/thumbnails", async () => ({
 vi.mock("@/features/preview/lib/slideshowTree", () => ({ fetchLinkedSlideshowTree: tree.fetch }))
 vi.mock("@/features/preview/components/contentSniffGate", () => ({ ContentSniffGate: ({ render }: { render: () => unknown }) => render() }))
 
-// The viewer: its file's name, the files beside it, a video element, and a zoom that takes the arrows first as
-// ZoomableImage does.
+// The viewer: its file's name, the files beside it, a video element, a zoom that takes the arrows first as
+// ZoomableImage does, and a command bar's control that takes Escape as a document viewer's does.
 vi.mock("@/features/preview/components/readOnlyPreviewBody", () => ({
 	ReadOnlyPreviewBody: ({ alt }: { alt: string }) =>
 		createElement(
@@ -84,6 +87,18 @@ vi.mock("@/features/preview/components/readOnlyPreviewBody", () => ({
 					}
 				},
 				"zoom in"
+			),
+			createElement(
+				"button",
+				{
+					type: "button",
+					onKeyDown: (event: { key: string; preventDefault: () => void }) => {
+						if (event.key === "Escape") {
+							event.preventDefault()
+						}
+					}
+				},
+				"command"
 			)
 		)
 }))
@@ -93,6 +108,8 @@ import { registerAllActions } from "@/lib/keymap/actions"
 import { narrowItem } from "@/features/drive/lib/item"
 import { DirectoryBrowser } from "@/features/publicLinks/components/directoryBrowser"
 import { FileLinkView } from "@/features/publicLinks/components/fileLinkView"
+import { startAnonFileDownload } from "@/features/publicLinks/lib/download"
+import { EMPTY_REPORT_SUBJECT, ReportSubjectContext } from "@/features/publicLinks/lib/reportSubject"
 import { setSlideshowPrefs } from "@/features/preview/lib/slideshowPrefs"
 import { PreviewAccessModeProvider, PreviewSiblingsProvider, usePreviewSiblings } from "@/features/preview/lib/accessMode"
 import { ImageShownContext } from "@/features/preview/lib/imageDisplay"
@@ -419,6 +436,50 @@ describe("a public directory link's pager", () => {
 		expect(screen.getByRole("button", { name: /^End slideshow/ })).toBeDefined()
 	})
 
+	it("tells an abuse report where below the level a slideshow's file is", async () => {
+		const subject: RefObject<ReportSubject> = { current: EMPTY_REPORT_SUBJECT }
+		const inner: LinkedDir = {
+			inner: {
+				...SUB_DIR.inner,
+				uuid: testUuid("inner"),
+				parent: SUB_DIR.inner.uuid,
+				meta: { type: "decoded", data: { name: "Inner" } }
+			},
+			linkedTag: true
+		}
+		const deepest = narrowItem(makeFile("deepest.jpg", "image/jpeg", inner.inner.uuid))
+
+		tree.fetch.mockResolvedValue({
+			items: [A_JPG, deepest],
+			dirs: new Map([
+				[SUB_DIR.inner.uuid, SUB_DIR],
+				[inner.inner.uuid, inner]
+			])
+		})
+		render(createElement(ReportSubjectContext, { value: subject }, createElement(DirectoryBrowser, { info: INFO, link: LINK })))
+		fireEvent.doubleClick(screen.getByRole("option", { name: /^a\.jpg/ }))
+		fireEvent.click(screen.getByRole("button", { name: /^Slideshow/ }))
+		fireEvent.click(screen.getByRole("button", { name: /^Include subdirectories/ }))
+		await flush()
+
+		expect(subject.current.viewing).toEqual(["Photos", "a.jpg"])
+
+		key(document.body, { key: "ArrowRight" })
+
+		expect(viewer()).toBe("viewer deepest.jpg")
+		expect(subject.current.viewing).toEqual(["Photos", "Sub", "Inner", "deepest.jpg"])
+	})
+
+	it("an Escape the viewer took keeps the file open", () => {
+		openFile("doc.pdf")
+
+		key(screen.getByRole("button", { name: "command" }), { key: "Escape" })
+		expect(viewer()).toBe("viewer doc.pdf")
+
+		key(document.body, { key: "Escape" })
+		expect(screen.queryByText(/^viewer /)).toBeNull()
+	})
+
 	it("a subdirectories list that lands mid-show keeps the file on screen", async () => {
 		const pending = deferredTree()
 
@@ -559,5 +620,116 @@ describe("a public directory link's pager", () => {
 		rerender()
 
 		expect(result.current.options.map(option => option.id)).toEqual([`s:${testUuid("deepsrt")}`])
+	})
+})
+
+describe("an opened file's download that ends out of sight", () => {
+	const TOO_LARGE = /^This file is too large to download here/
+	let toastError: MockInstance<typeof toast.error>
+
+	function startDownload(): (outcome: AnonDownloadOutcome) => Promise<void> {
+		let finish: (outcome: AnonDownloadOutcome) => void = () => undefined
+
+		vi.mocked(startAnonFileDownload).mockReturnValueOnce(
+			new Promise(resolve => {
+				finish = resolve
+			})
+		)
+		fireEvent.click(screen.getByRole("button", { name: "Download" }))
+
+		return outcome =>
+			act(async () => {
+				finish(outcome)
+				await Promise.resolve()
+			})
+	}
+
+	function expectToast(name: string): void {
+		expect(toastError).toHaveBeenCalledExactlyOnceWith(`Couldn't download ${name}`, {
+			description: expect.stringMatching(TOO_LARGE) as string
+		})
+	}
+
+	beforeEach(() => {
+		toastError = vi.spyOn(toast, "error")
+	})
+
+	it("is toasted after Back, unless it was cancelled or finished", async () => {
+		openFile("a.jpg")
+
+		const finishes = [startDownload()]
+
+		fireEvent.click(screen.getByRole("button", { name: /^Next file/ }))
+		finishes.push(startDownload())
+		fireEvent.click(screen.getByRole("button", { name: /^Next file/ }))
+		finishes.push(startDownload())
+		key(document.body, { key: "Escape" })
+		await finishes[0]?.({ status: "cancelled" })
+		await finishes[1]?.({ status: "success" })
+
+		expect(toastError).not.toHaveBeenCalled()
+
+		await finishes[2]?.({ status: "too-large" })
+
+		expectToast("doc.pdf")
+	})
+
+	it("is toasted on another file, and not shown again on its own", async () => {
+		openFile("a.jpg")
+
+		const finish = startDownload()
+
+		fireEvent.click(screen.getByRole("button", { name: /^Next file/ }))
+		await finish({ status: "too-large" })
+
+		expectToast("a.jpg")
+
+		fireEvent.click(screen.getByRole("button", { name: /^Previous file/ }))
+
+		expect(screen.queryByRole("alert")).toBeNull()
+		expect(screen.getByRole("button", { name: "Download" }).hasAttribute("disabled")).toBe(false)
+	})
+
+	it("is toasted where another file's download took its place, whose own is left alone", async () => {
+		openFile("a.jpg")
+
+		const finish = startDownload()
+
+		fireEvent.click(screen.getByRole("button", { name: /^Next file/ }))
+
+		const finishOther = startDownload()
+
+		fireEvent.click(screen.getByRole("button", { name: /^Previous file/ }))
+		await finish({ status: "too-large" })
+
+		expectToast("a.jpg")
+
+		fireEvent.click(screen.getByRole("button", { name: /^Next file/ }))
+		expect(screen.getByRole("button", { name: "Downloading…" })).toBeDefined()
+
+		await finishOther({ status: "too-large" })
+
+		expect(screen.getByRole("alert").textContent).toMatch(TOO_LARGE)
+		expect(toastError).toHaveBeenCalledTimes(1)
+	})
+
+	it("is toasted under a running slideshow, which shows no notice of it", async () => {
+		openFile("a.jpg")
+
+		const finish = startDownload()
+
+		fireEvent.click(screen.getByRole("button", { name: /^Slideshow/ }))
+		await finish({ status: "too-large" })
+
+		expectToast("a.jpg")
+	})
+
+	it("shows its notice alone where its file is still on screen", async () => {
+		linkedFile.current = mockLinkedFile()
+		render(createElement(StrictMode, null, createElement(FileLinkView, { uuid: testUuid("link"), linkKey: "key" })))
+		await startDownload()({ status: "too-large" })
+
+		expect(screen.getByRole("alert").textContent).toMatch(TOO_LARGE)
+		expect(toastError).not.toHaveBeenCalled()
 	})
 })

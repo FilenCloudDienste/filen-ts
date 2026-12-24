@@ -1,4 +1,4 @@
-import { useRef, useState } from "react"
+import { useMemo, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { driveItemName, formatBytes, nameSearchKey, type CopyJobGlyph } from "@filen/shared"
 import { ChevronRightIcon, DownloadIcon, FolderXIcon } from "lucide-react"
@@ -28,6 +28,7 @@ import {
 	sortEntries,
 	entryKey,
 	entryName,
+	linkedItemName,
 	selectedEntries,
 	selectionBytes,
 	withoutNestedPicks,
@@ -53,11 +54,19 @@ import {
 	type AnonDownloadOutcome,
 	type AnonDownloadProgress
 } from "@/features/publicLinks/lib/download"
+import { toastAnonDownloadFailed, TOO_LARGE_KEYS, type DownloadSubject } from "@/features/publicLinks/lib/downloadFailure"
+import { useShownRef } from "@/features/publicLinks/hooks/useShownRef"
 import { asErrorDTO, isDirectoryGoneError, type ErrorDTO } from "@/lib/sdk/errors"
 import { errorLabel } from "@/lib/i18n/errorLabel"
 import { linkFingerprint } from "@/features/publicLinks/lib/queryKey.logic"
 import { PagedFileHero } from "@/features/publicLinks/components/pagedFileHero"
-import { browsePagerList, pagerEntries, type BrowsePagerList, type FileEntry } from "@/features/publicLinks/lib/browsePager.logic"
+import {
+	browsePagerList,
+	openedTrail,
+	pagerEntries,
+	type BrowsePagerList,
+	type FileEntry
+} from "@/features/publicLinks/lib/browsePager.logic"
 import { linkReferences } from "@/features/publicLinks/lib/linkReferences"
 import { SaveToDriveButton, SaveToDriveDialog } from "@/features/publicLinks/components/saveToDrive"
 import { SaveAsArchiveButton } from "@/features/publicLinks/components/publicArchive"
@@ -80,12 +89,10 @@ import type { LinkSearchScope } from "@/features/publicLinks/lib/linkSearch"
 type DownloadUiState =
 	| { status: "idle" }
 	| { status: "running"; kind: "zip" | "item"; loaded: number; total: number | null }
-	// `forUuid`: the level the download was started on, so an outcome landing after navigation stays off another
-	// directory's header. `subject`: what the too-large note names.
+	// `forUuid`: the level the download was started on, the only one whose header shows the notice. `subject`: what the
+	// too-large note names.
 	| { status: "too-large"; forUuid: string; subject: DownloadSubject }
 	| { status: "error"; dto: ErrorDTO; forUuid: string }
-
-type DownloadSubject = "file" | "directory" | "selection"
 
 // Room between the list's last row and the floating bar's top.
 const BAR_CLEARANCE_GAP = 8
@@ -128,6 +135,7 @@ export function DirectoryBrowser({ info, link }: { info: DirPublicInfo; link: Di
 	// Asked once for the whole link: its subdirectories and files belong to whoever owns its root. A link
 	// with downloads disabled offers no way to take its content, a copy included, so nothing is asked.
 	const saveable = useLinkSaveable("directory", link.enableDownload ? info.root.inner.uuid : null)
+	const levelRef = useShownRef(current.uuid)
 	const listing = usePublicDirListing({ levelUuid: current.uuid, dir: current.dir, link })
 	const sizeInfo = usePublicDirSize({ levelUuid: current.uuid, dir: current.dir, link })
 	// Archive actions ask nothing of the link's owner: signed in with downloads allowed is enough.
@@ -141,10 +149,18 @@ export function DirectoryBrowser({ info, link }: { info: DirPublicInfo; link: Di
 
 	// An abuse report names where in the link the visitor is.
 	useReportViewing(
-		selected === null ? stack.map(crumb => crumb.name) : [...stack.map(crumb => crumb.name), driveItemName(selected.entry.item)]
+		selected === null
+			? stack.map(crumb => crumb.name)
+			: [
+					...stack.map(crumb => crumb.name),
+					...openedTrail(selected.entry, selected.pager).map(linkedItemName),
+					driveItemName(selected.entry.item)
+				]
 	)
 
-	const sorted = listing.data === undefined ? [] : sortEntries(toBrowseEntries(listing.data), sort)
+	// Memoized by hand: the compiler puts it in one scope with what is derived from it below, which would narrow and sort
+	// the level again on every change of the selection, the search or the download.
+	const sorted = useMemo(() => (listing.data === undefined ? [] : sortEntries(toBrowseEntries(listing.data), sort)), [listing.data, sort])
 	// A query's matches come sorted from the worker.
 	const visible = searching ? (search.status === "results" ? search.entries : []) : sorted
 	const selectedPicks = selectedEntries(visible, selection)
@@ -221,9 +237,12 @@ export function DirectoryBrowser({ info, link }: { info: DirPublicInfo; link: Di
 		dropDownloadNotice()
 	}
 
+	// `name`: what is being saved, for the toast of a failure that lands with its level no longer on screen. Under a file
+	// opened over the level the notice waits for Back.
 	function runDownload(
 		kind: "zip" | "item",
 		subject: DownloadSubject,
+		name: string,
 		start: (onProgress: AnonDownloadProgress) => Promise<AnonDownloadOutcome>
 	): void {
 		const forUuid = current.uuid
@@ -233,18 +252,21 @@ export function DirectoryBrowser({ info, link }: { info: DirPublicInfo; link: Di
 		void start((loaded, total) => {
 			setDownload(prev => (prev.status === "running" ? { ...prev, loaded, total } : prev))
 		}).then(outcome => {
-			setDownload(
-				outcome.status === "error"
-					? { status: "error", dto: outcome.dto, forUuid }
-					: outcome.status === "too-large"
-						? { status: "too-large", forUuid, subject }
-						: { status: "idle" }
-			)
+			if (outcome.status !== "too-large" && outcome.status !== "error") {
+				setDownload({ status: "idle" })
+			} else if (levelRef.current !== forUuid) {
+				toastAnonDownloadFailed(name, outcome, subject)
+				setDownload({ status: "idle" })
+			} else {
+				setDownload(
+					outcome.status === "error" ? { status: "error", dto: outcome.dto, forUuid } : { status: "too-large", forUuid, subject }
+				)
+			}
 		})
 	}
 
 	function handleZip(): void {
-		runDownload("zip", "directory", onProgress =>
+		runDownload("zip", "directory", current.name, onProgress =>
 			startAnonDirZipDownload({ dir: { dir: current.dir, link }, name: current.name, onProgress })
 		)
 	}
@@ -265,13 +287,13 @@ export function DirectoryBrowser({ info, link }: { info: DirPublicInfo; link: Di
 		} else if (descriptor.id === "saveToDrive") {
 			setSaveTarget({ items: browseSaveItems(entries, link), name: entryName(only), glyph: browseSaveGlyph(entries) })
 		} else if (entries.length > 1) {
-			runDownload("item", "selection", onProgress =>
+			runDownload("item", "selection", current.name, onProgress =>
 				startAnonItemsZipDownload({ items: browseZipItems(entries), link, name: current.name, onProgress })
 			)
 		} else {
 			const name = entryName(only)
 
-			runDownload("item", only.kind === "file" ? "file" : "directory", onProgress =>
+			runDownload("item", only.kind === "file" ? "file" : "directory", name, onProgress =>
 				only.kind === "file"
 					? startAnonFileDownload({ file: only.file, name, size: only.file.size, linkScope, onProgress })
 					: startAnonDirZipDownload({ dir: { dir: only.dir, link }, name, onProgress })
@@ -489,17 +511,7 @@ export function DirectoryBrowser({ info, link }: { info: DirPublicInfo; link: Di
 					value={download.total !== null && download.total > 0 ? Math.round((download.loaded / download.total) * 100) : null}
 				/>
 			)}
-			{downloadNotice?.status === "too-large" && (
-				<DownloadTooLargeNote
-					message={
-						downloadNotice.subject === "file"
-							? t("downloadTooLarge")
-							: downloadNotice.subject === "directory"
-								? t("downloadDirectoryTooLarge")
-								: t("downloadSelectionTooLarge")
-					}
-				/>
-			)}
+			{downloadNotice?.status === "too-large" && <DownloadTooLargeNote message={t(TOO_LARGE_KEYS[downloadNotice.subject])} />}
 			{downloadNotice?.status === "error" && (
 				<p
 					role="alert"

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { createElement } from "react"
+import { createElement, type RefObject } from "react"
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react"
 import type { DirPublicInfo, DirPublicLink, File as SdkFile, LinkedDir, ParentUuid } from "@filen/sdk-rs"
 import { driveItemName } from "@filen/shared"
@@ -90,6 +90,8 @@ vi.mock("@/features/publicLinks/components/fileHero", () => ({
 
 import { DirectoryBrowser } from "@/features/publicLinks/components/directoryBrowser"
 import { registerAllActions } from "@/lib/keymap/actions"
+import { EMPTY_REPORT_SUBJECT, ReportSubjectContext } from "@/features/publicLinks/lib/reportSubject"
+import type { ReportSubject } from "@/features/publicLinks/lib/report.logic"
 
 registerAllActions()
 
@@ -319,6 +321,25 @@ describe("DirectoryBrowser — the search", () => {
 		fireEvent.click(screen.getByRole("button", { name: "back" }))
 
 		expect(rowNames()).toEqual(["Trip", "beach-2.jpg", "beach.jpg"])
+	})
+
+	it("tells an abuse report the whole path of an opened result", async () => {
+		const subject: RefObject<ReportSubject> = { current: EMPTY_REPORT_SUBJECT }
+
+		render(createElement(ReportSubjectContext, { value: subject }, createElement(DirectoryBrowser, { info: INFO, link: LINK })))
+		type("b")
+		await settle()
+		fireEvent.doubleClick(option("beach-2.jpg"))
+
+		expect(subject.current.viewing).toEqual(["Public", "Photos", "beach-2.jpg"])
+
+		fireEvent.click(screen.getByRole("button", { name: "next" }))
+
+		expect(subject.current.viewing).toEqual(["Public", "Photos", "Trip", "beach.jpg"])
+
+		fireEvent.click(screen.getByRole("button", { name: "back" }))
+
+		expect(subject.current.viewing).toEqual(["Public"])
 	})
 
 	it("opens a result directory down its trail, which ends the search", async () => {

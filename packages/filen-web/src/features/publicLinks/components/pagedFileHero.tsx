@@ -18,11 +18,16 @@ import { MENU_ESCAPE_MS } from "@/lib/media/menuEscape"
 import { isRecordingCombo, useBindings } from "@/lib/keymap/registry"
 import { isAnyOverlayOpen } from "@/lib/keymap/dialogGuard"
 import { isMacPlatform } from "@/lib/keymap/kbd.logic"
-import { OUTSIDE_OVERLAYS, useAction } from "@/lib/keymap/useAction"
+import { ignoredUnderOverlays, OUTSIDE_OVERLAYS, useAction } from "@/lib/keymap/useAction"
 
 const IS_MAC = isMacPlatform()
 
 const NO_SIBLINGS: readonly DriveItem[] = []
+
+// A key the viewer took is cancelled by then: a document's command bar gives focus back to the document on Escape.
+function keyTakenOrIgnored(event: Parameters<typeof ignoredUnderOverlays>[0] & Pick<KeyboardEvent, "defaultPrevented">): boolean {
+	return event.defaultPrevented || ignoredUnderOverlays(event)
+}
 
 type LinkedSource = Extract<SlideshowSource, { kind: "linked" }>
 
@@ -118,7 +123,7 @@ export function PagedFileHero({
 
 			return fetchLinkedSlideshowTree(linked, signal)
 		},
-		listOf: tree => (hasTwoSlides(tree.items) ? browsePagerList(treeEntries(tree.items)) : null),
+		listOf: tree => (hasTwoSlides(tree.items) ? browsePagerList(treeEntries(tree.items), tree.dirs) : null),
 		replace: (next, on, fallbackUuid) => replacePager(next, on.shown, fallbackUuid),
 		logScope: "publicLinks",
 		onRunningChange: running => {
@@ -157,7 +162,7 @@ export function PagedFileHero({
 				onBack()
 			}
 		},
-		OUTSIDE_OVERLAYS
+		{ ...OUTSIDE_OVERLAYS, ignoreEventWhen: keyTakenOrIgnored }
 	)
 
 	// The preview overlay's own pager and slideshow keys, under the same guards. A key something took already (a

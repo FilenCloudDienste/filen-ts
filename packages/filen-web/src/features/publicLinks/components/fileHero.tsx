@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { formatBytes, driveItemName } from "@filen/shared"
 import { ArrowLeftIcon, ChevronLeftIcon, ChevronRightIcon, DownloadIcon, EyeIcon, EyeOffIcon, PlayIcon } from "lucide-react"
@@ -16,6 +16,8 @@ import { anonPreviewability } from "@/features/publicLinks/lib/download.logic"
 import { useDeviceProfile } from "@/lib/useDeviceProfile"
 import { useFileKindVerdict } from "@/features/drive/hooks/useFileKindVerdict"
 import { startAnonFileDownload } from "@/features/publicLinks/lib/download"
+import { toastAnonDownloadFailed } from "@/features/publicLinks/lib/downloadFailure"
+import { useShownRef } from "@/features/publicLinks/hooks/useShownRef"
 import { linkedArchiveSource } from "@/features/archive/lib/archiveSource"
 import { PublicPreview } from "@/features/publicLinks/components/publicPreview"
 import type { ReferenceSourceFactory } from "@/features/preview/lib/referenceResolver"
@@ -104,6 +106,10 @@ export function FileHero({
 	const showContents = contentsOf === uuid
 	const download = downloadOf?.uuid === uuid ? downloadOf.ui : IDLE
 	const running = pager?.slideshow.running === true
+	// The file whose notice has its place on screen (none under a running slideshow), and the one whose download is on
+	// record.
+	const shownRef = useShownRef(running ? null : uuid)
+	const recordRef = useRef<string | null>(null)
 	const archiveSource =
 		(previewability === "archive" || previewability === "comic") && archiveFile !== undefined
 			? linkedArchiveSource(item, archiveFile)
@@ -132,6 +138,7 @@ export function FileHero({
 	function handleDownload(): void {
 		const forUuid = uuid
 
+		recordRef.current = forUuid
 		setDownloadOf({ uuid: forUuid, ui: { status: "running", loaded: 0, total: null } })
 
 		void startAnonFileDownload({
@@ -143,14 +150,13 @@ export function FileHero({
 				settle(forUuid, prev => (prev.status === "running" ? { status: "running", loaded, total } : prev))
 			}
 		}).then(outcome => {
-			if (outcome.status === "too-large") {
-				settle(forUuid, () => ({ status: "too-large" }))
-			} else if (outcome.status === "error") {
-				const { dto } = outcome
-
-				settle(forUuid, () => ({ status: "error", dto }))
-			} else {
+			if (outcome.status !== "too-large" && outcome.status !== "error") {
 				// success OR a picker cancel — both return to the resting state (a cancel is a clean no-op).
+				settle(forUuid, () => IDLE)
+			} else if (shownRef.current === forUuid && recordRef.current === forUuid) {
+				settle(forUuid, () => outcome)
+			} else {
+				toastAnonDownloadFailed(name, outcome, "file")
 				settle(forUuid, () => IDLE)
 			}
 		})
