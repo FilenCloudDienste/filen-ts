@@ -119,6 +119,19 @@ export function isTokenTag(tag: MathTag): boolean {
 	return TOKEN_TAGS.has(tag)
 }
 
+// An element's children as they are set: an operator that is itself an accent's mark takes no operator spacing, which
+// is for the operators of a row.
+export function spacedChildren(node: MathElement): readonly MathNode[] {
+	if (node.attributes?.accent !== true) return node.children
+
+	const at = node.tag === "mover" ? 1 : node.tag === "munderover" ? 2 : -1
+	const mark = node.children[at]
+
+	if (typeof mark !== "object" || mark.tag !== "mo") return node.children
+
+	return node.children.map((child, k) => (k === at ? { ...mark, attributes: { lspace: 0, rspace: 0, ...mark.attributes } } : child))
+}
+
 export class MathTreeError extends Error {
 	override readonly name = "MathTreeError"
 }

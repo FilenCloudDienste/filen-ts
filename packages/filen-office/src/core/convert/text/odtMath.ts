@@ -1,4 +1,4 @@
-import { mathLayout } from "../../docx/layout/math"
+import { mathInk, mathLayout } from "../../docx/layout/math"
 import { MathFrame, isTokenTag, type MathAttributes, type MathElement } from "../../math/index"
 import { escapeAttribute, escapeText } from "../../xml/index"
 
@@ -132,7 +132,8 @@ function number(value: number): string {
 export function formulaDrawing(tree: MathElement, size: number | undefined): FormulaDrawing {
 	const points = size ?? DEFAULT_SIZE
 	const layout = mathLayout(tree, points, tree.attributes?.display === "block", (text, at) => [...text].length * at * AVERAGE_ADVANCE)
-	const box = layout.box
+	// The frame covers all that is drawn: a reader shows no more of the replacement than its box.
+	const box = mathInk(layout)
 	const width = Number.isFinite(box.width) && box.width > 0 ? box.width : points
 	const measured = Number.isFinite(box.ascent + box.descent)
 	const natural = measured ? box.ascent + box.descent : points * 1.5
@@ -142,6 +143,8 @@ export function formulaDrawing(tree: MathElement, size: number | undefined): For
 	let items = ""
 
 	for (const item of layout.items) {
+		const fill = item.color === undefined ? "" : ` fill="#${item.color}"`
+
 		if (item.kind === "text") {
 			const style = item.italic ? ' font-style="italic"' : ""
 			const fit = item.width > 0 ? ` textLength="${number(item.width)}" lengthAdjust="spacingAndGlyphs"` : ""
@@ -150,16 +153,16 @@ export function formulaDrawing(tree: MathElement, size: number | undefined): For
 				? ` transform="translate(${number(item.x)} ${number(baseline + item.y)}) scale(${number(item.scaleX ?? 1)} ${number(item.scaleY ?? 1)})"`
 				: ` x="${number(item.x)}" y="${number(baseline + item.y)}"`
 
-			items += `<text${at} font-size="${number(item.size)}"${style}${fit}>${escapeText(item.text)}</text>`
+			items += `<text${at} font-size="${number(item.size)}"${style}${fit}${fill}>${escapeText(item.text)}</text>`
 		} else if (item.kind === "rule") {
-			items += `<rect x="${number(item.x)}" y="${number(baseline + item.y)}" width="${number(item.width)}" height="${number(item.height)}"/>`
+			items += `<rect x="${number(item.x)}" y="${number(baseline + item.y)}" width="${number(item.width)}" height="${number(item.height)}"${fill}/>`
 		} else {
 			let path = ""
 
 			for (let k = 0; k + 1 < item.points.length; k += 2)
 				path += `${k === 0 ? "" : " "}${number(item.points[k] ?? 0)},${number(baseline + (item.points[k + 1] ?? 0))}`
 
-			items += `<polyline points="${path}" fill="none" stroke="#000" stroke-width="${number(item.width)}"/>`
+			items += `<polyline points="${path}" fill="none" stroke="#${item.color ?? "000"}" stroke-width="${number(item.width)}"/>`
 		}
 	}
 

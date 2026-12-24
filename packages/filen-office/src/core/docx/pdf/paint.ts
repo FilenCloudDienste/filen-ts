@@ -58,6 +58,7 @@ import {
 	PDF_LINK_INTS,
 	type DocxPdfColumn,
 	type DocxPdfDocument,
+	type DocxPdfObject,
 	type DocxPdfPage,
 	type DocxPdfRole,
 	type DocxPdfStyle
@@ -252,6 +253,16 @@ function refuse(context: PagePaintContext, kind: DocxPdfRefusal): void {
 // A 0xRRGGBB colour as RGBA; black when absent.
 function rgbColor(color: number | undefined): number {
 	return color === undefined ? BLACK : ((color & 0xffffff) * 256 + 255) >>> 0
+}
+
+// Whether an object's box has room to draw it in: both sides, but a line drawn flat has one only (its drawing has no
+// other either), and an equation may take none and still draw (a phantom of zero extents).
+function drawable(entry: DocxPdfObject, width: number, height: number): boolean {
+	if (width > 0 && height > 0) return true
+	if (entry.kind === "math") return width >= 0 && height >= 0
+	if (entry.kind !== "drawing") return false
+
+	return (width > 0 && !(entry.drawing.height > 0)) || (height > 0 && !(entry.drawing.width > 0))
 }
 
 function hexColor(color: string | undefined): number | undefined {
@@ -1587,7 +1598,7 @@ export class DocxPagePainter {
 		const entry = context.doc.objects.get(id)
 		const clip = object < this.clips.objects.length ? (this.clips.objects[object] ?? -1) : -1
 
-		if (entry === undefined || !(width > 0) || !(height > 0)) {
+		if (entry === undefined || !drawable(entry, width, height)) {
 			await this.paintBoxText(id)
 
 			return
@@ -1708,8 +1719,8 @@ export class DocxPagePainter {
 	}
 
 	// An equation laid out by the layout's own math rules (core/docx/layout/math.ts): the box it reserved filled
-	// with the tokens, fraction bars and radicals that layout places, the tokens measured in the face drawn, all in
-	// `color` (RGBA).
+	// with the tokens, fraction bars and radicals that layout places, the tokens measured in the face drawn, each in
+	// its run's colour or `color` (RGBA).
 	private async paintMath(
 		tree: MathElement,
 		fontSize: number,
@@ -1752,6 +1763,8 @@ export class DocxPagePainter {
 		page.concat([sx, 0, 0, sy, x, y + box.ascent * sy])
 
 		for (const item of layout.items) {
+			const ink = hexColor(item.color) ?? color
+
 			if (item.kind === "text") {
 				const runs = shape(item.text, item.italic).runs
 				const scaleX = item.scaleX ?? 1
@@ -1768,16 +1781,16 @@ export class DocxPagePainter {
 					x: item.x,
 					y: item.y,
 					size: item.size,
-					color,
+					color: ink,
 					text: item.text,
 					width: item.width
 				})
 
 				if (scaled) page.restoreState()
 			} else if (item.kind === "rule") {
-				page.fillColor(color).rect(item.x, item.y, item.width, item.height).fill()
+				page.fillColor(ink).rect(item.x, item.y, item.width, item.height).fill()
 			} else if (item.points.length >= 4) {
-				page.strokeColor(color).lineWidth(item.width).lineJoin("round").lineCap("round")
+				page.strokeColor(ink).lineWidth(item.width).lineJoin("round").lineCap("round")
 				page.moveTo(item.points[0] ?? 0, item.points[1] ?? 0)
 
 				for (let k = 2; k + 1 < item.points.length; k += 2) page.lineTo(item.points[k] ?? 0, item.points[k + 1] ?? 0)

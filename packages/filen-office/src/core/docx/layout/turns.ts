@@ -10,7 +10,7 @@ import {
 	LineFloat,
 	LineInt
 } from "../../text/index"
-import type { ObjectTable } from "./objects"
+import { ObjectKind, type ObjectTable } from "./objects"
 import { Layer, OBJECT_FLOATS, OBJECT_INTS, type PageDisplayList } from "./output"
 
 // Text turned sideways in a box of the page: a table cell's w:textDirection (ECMA-376 §17.4.72, ST_TextDirection
@@ -312,7 +312,8 @@ export function pageObjects(page: PageDisplayList, table: ObjectTable | undefine
 			const id = text.fragmentInts[k * FRAGMENT_INTS + FragmentInt.AUX] ?? -1
 			const height = table?.heights[id] ?? 0
 
-			if (id < 0 || !(height > 0)) continue
+			// Without a height only a line drawn flat shows, and an equation (a phantom of zero extents).
+			if (id < 0 || !(height > 0 || (table?.widths[id] ?? 0) > 0 || table?.kinds[id] === ObjectKind.MATH)) continue
 
 			const turn = lineTurns?.[line] ?? -1
 

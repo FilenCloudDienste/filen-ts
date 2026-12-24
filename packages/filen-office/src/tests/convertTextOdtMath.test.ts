@@ -172,6 +172,28 @@ describe("DOCX → ODT Office Math", () => {
 		expect(lossy.find(feature => feature.kind === "math")).toBeUndefined()
 	})
 
+	it("draws the replacement in the runs' colours, and all of what a phantom leaves outside its box", async () => {
+		const colored = '<w:rPr><w:color w:val="ff0000"/></w:rPr>'
+		const { files } = await converted(
+			`<w:p><m:oMath><m:f><m:num>${run("a", colored)}</m:num><m:den>${run("b")}</m:den></m:f></m:oMath></w:p>` +
+				`<w:p><m:oMath>${run("Z")}<m:phant><m:phantPr><m:zeroWid m:val="1"/></m:phantPr><m:e>${run("abcdefgh")}</m:e></m:phant></m:oMath></w:p>`
+		)
+		const fraction = replacement(files, "Object 1")
+		const overhung = replacement(files, "Object 2")
+
+		expect(fraction).toMatch(/<text [^>]*fill="#FF0000"[^>]*>a<\/text>/u)
+		expect(fraction).toMatch(/<text (?![^>]*fill=)[^>]*>b<\/text>/u)
+		expect(fraction).not.toMatch(/<rect [^>]*fill=/u)
+
+		const width = Number(/viewBox="0 0 ([\d.]+) /u.exec(overhung)?.[1])
+		const ends = [...overhung.matchAll(/<text x="([\d.]+)"[^>]* textLength="([\d.]+)"/gu)].map(
+			match => Number(match[1]) + Number(match[2])
+		)
+
+		expect(ends.length).toBeGreaterThan(1)
+		expect(width).toBeGreaterThanOrEqual(Math.max(...ends) - 0.01)
+	})
+
 	it("sets the equation at the size its runs state", async () => {
 		const sized = `<w:p><m:oMath>${run("a+b", '<w:rPr><w:sz w:val="28"/></w:rPr>')}</m:oMath></w:p>`
 		const { files } = await converted(sized)

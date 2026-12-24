@@ -50,6 +50,43 @@ async function bytesOf(blob: { arrayBuffer(): Promise<ArrayBuffer> }): Promise<U
 	return new Uint8Array(await blob.arrayBuffer())
 }
 
+interface Mark {
+	readonly kind: "text" | "path"
+	readonly text?: string
+	readonly color: string | undefined
+}
+
+// What the first page of a document holding `body` paints, in order: texts and paths with their colour (a stroked
+// path's own).
+async function painted(body: string): Promise<Mark[]> {
+	const exported = await exportDocxPdf(buildDocx({ body }), services(), pdfAssets, {
+		options: { title: "Report", deterministic: true },
+		signal: { aborted: false }
+	})
+	const { fnArray, argsArray } = await (await (await openPdf(await bytesOf(exported.blob))).getPage(1)).getOperatorList()
+	const marks: Mark[] = []
+	let fill = "#000000"
+	let stroke = "#000000"
+
+	fnArray.forEach((op, k) => {
+		const args = argsArray[k] as readonly unknown[] | null
+
+		if (op === pdfjsOps.setFillRGBColor) fill = String(args?.[0])
+		else if (op === pdfjsOps.setStrokeRGBColor) stroke = String(args?.[0])
+		else if (op === pdfjsOps.constructPath) marks.push({ kind: "path", color: args?.[0] === pdfjsOps.stroke ? stroke : fill })
+		else if (op === pdfjsOps.showText)
+			marks.push({
+				kind: "text",
+				text: (args?.[0] as ({ unicode?: string } | number)[])
+					.map(glyph => (typeof glyph === "number" ? "" : glyph.unicode))
+					.join(""),
+				color: fill
+			})
+	})
+
+	return marks
+}
+
 describe("PDF export of a document", () => {
 	it("opens, lays out and paints a document given as bytes, laying out before the pages are counted", async () => {
 		const phases: string[] = []
@@ -219,6 +256,42 @@ describe("PDF export of a document", () => {
 		expect(exported.report.missing.size).toBe(0)
 
 		for (const char of ["∀", "∈", "∃", "⊂", "⇒"]) expect(text).toContain(char)
+	})
+
+	it("draws an equation's coloured runs in their colour, its other parts in black", async () => {
+		const run = (text: string, color = ""): string => `<m:r>${color}<m:t>${text}</m:t></m:r>`
+		const red = '<w:rPr><w:color w:val="FF0000"/></w:rPr>'
+		const marks = await painted(`<w:p><m:oMath><m:f><m:num>${run("a", red)}</m:num><m:den>${run("b")}</m:den></m:f></m:oMath></w:p>`)
+
+		expect(marks.filter(mark => mark.kind === "text")).toEqual([
+			{ kind: "text", text: "a", color: "#ff0000" },
+			{ kind: "text", text: "b", color: "#000000" }
+		])
+		// The fraction bar.
+		expect(marks.filter(mark => mark.kind === "path").map(mark => mark.color)).toEqual(["#000000"])
+	})
+
+	it("draws an equation whose box a phantom leaves without a size", async () => {
+		const flags = '<m:zeroWid m:val="1"/><m:zeroAsc m:val="1"/><m:zeroDesc m:val="1"/>'
+		const marks = await painted(
+			`<w:p><m:oMath><m:phant><m:phantPr>${flags}</m:phantPr><m:e><m:r><m:t>q</m:t></m:r></m:e></m:phant></m:oMath></w:p>`
+		)
+
+		expect(marks.filter(mark => mark.kind === "text").map(mark => mark.text)).toEqual(["q"])
+	})
+
+	it("strokes a horizontal and a vertical line, whose boxes have one side only", async () => {
+		const line = (id: number, cx: number, cy: number): string =>
+			`<w:p><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="${String(cx)}" cy="${String(cy)}"/><wp:docPr id="${String(id)}" name="Line"/>` +
+			'<a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvCnPr/><wps:spPr>' +
+			`<a:xfrm><a:off x="0" y="0"/><a:ext cx="${String(cx)}" cy="${String(cy)}"/></a:xfrm><a:prstGeom prst="line"><a:avLst/></a:prstGeom>` +
+			'<a:ln w="12700"><a:solidFill><a:srgbClr val="00AA00"/></a:solidFill></a:ln></wps:spPr><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>'
+		const strokes = async (cx: number, cy: number): Promise<(string | undefined)[]> =>
+			(await painted(line(1, cx, cy))).filter(mark => mark.kind === "path").map(mark => mark.color)
+
+		expect(await strokes(1_828_800, 0)).toEqual(["#00aa00"])
+		expect(await strokes(0, 914_400)).toEqual(["#00aa00"])
+		expect(await strokes(0, 0)).toEqual([])
 	})
 
 	it("exports the Final view of a document shown with its markup, laid out again apart", async () => {

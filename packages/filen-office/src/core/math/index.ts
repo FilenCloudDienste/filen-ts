@@ -10,6 +10,7 @@ export {
 	assertMathTree,
 	isMathTag,
 	isTokenTag,
+	spacedChildren,
 	type MathAlign,
 	type MathAttributes,
 	type MathColumnAlign,

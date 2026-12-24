@@ -533,12 +533,15 @@ function paintEquations(ctx: Canvas2DLike<RasterImage>, text: TextPage, matrix: 
 			ctx.setTransform(ia, ib, ic, id, ie, iff)
 		}
 
-		ctx.fillStyle = color
-		ctx.strokeStyle = color
 		ctx.textAlign = "left"
 		ctx.textBaseline = "alphabetic"
 
 		for (const item of layout.items) {
+			const ink = item.color === undefined ? color : `#${item.color}`
+
+			ctx.fillStyle = ink
+			ctx.strokeStyle = ink
+
 			if (item.kind === "text") {
 				const scaleX = item.scaleX ?? 1
 				const scaleY = item.scaleY ?? 1

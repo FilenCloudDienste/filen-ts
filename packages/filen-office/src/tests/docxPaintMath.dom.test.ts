@@ -144,6 +144,50 @@ describe("paintMath", () => {
 		expect(styleOf(rows[2])).toEqual({})
 	})
 
+	it("aligns table cells by text-align too", () => {
+		const cell = (columnalign?: "left" | "right"): MathElement => ({
+			tag: "mtd",
+			...(columnalign === undefined ? {} : { attributes: { columnalign } }),
+			children: [{ tag: "mi", children: ["a"] }]
+		})
+		const math = paintMath(
+			{ tag: "math", children: [{ tag: "mtable", children: [{ tag: "mtr", children: [cell("right"), cell("left"), cell()] }] }] },
+			document
+		)
+		const cells = Array.from(math.querySelectorAll("mtd"))
+
+		expect(cells.map(element => element.getAttribute("columnalign"))).toEqual(["right", "left", null])
+		expect(cells.map(element => styleOf(element)["textAlign"])).toEqual(["right", "left", undefined])
+	})
+
+	it("takes the operator spacing off an accent, not off its base or a row over it", () => {
+		const mark: MathElement = { tag: "mo", children: ["→"] }
+		const base: MathElement = { tag: "mo", children: ["="] }
+		const over = (accent: boolean, child: MathElement): MathElement => ({
+			tag: "mover",
+			...(accent ? { attributes: { accent: true } } : {}),
+			children: [base, child]
+		})
+		const math = paintMath(
+			{ tag: "math", children: [over(true, mark), over(false, mark), over(true, { tag: "mrow", children: [mark] })] },
+			document
+		)
+		const spaces = Array.from(math.querySelectorAll("mo")).map(element => [
+			element.textContent,
+			element.getAttribute("lspace"),
+			element.getAttribute("rspace")
+		])
+
+		expect(spaces).toEqual([
+			["=", null, null],
+			["→", "0em", "0em"],
+			["=", null, null],
+			["→", null, null],
+			["=", null, null],
+			["→", null, null]
+		])
+	})
+
 	it("refuses trees the converter could not have produced", () => {
 		const bad =
 			(tree: unknown): (() => Element) =>

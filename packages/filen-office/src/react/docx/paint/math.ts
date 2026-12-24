@@ -1,4 +1,13 @@
-import { MathFrame, MathRevision, assertMathTree, isTokenTag, type MathAttributes, type MathElement } from "../../../core/math/index"
+import {
+	MathFrame,
+	MathRevision,
+	assertMathTree,
+	isTokenTag,
+	spacedChildren,
+	type MathAttributes,
+	type MathColumnAlign,
+	type MathElement
+} from "../../../core/math/index"
 
 // Builds MathML from a validated math tree: tags and attribute values come from the tree's allowlists and
 // are serialised here; document text reaches the DOM only as token textContent.
@@ -81,6 +90,13 @@ function applyFrame(element: MathMLElement, frame: number): void {
 	style.padding = "0.15em"
 }
 
+// The columnalign attribute is not in MathML Core: engines that leave it out (Chromium) align a cell by its CSS.
+function applyColumnAlign(element: MathMLElement, align: MathColumnAlign): void {
+	const style: CSSStyleDeclaration | undefined = element.style
+
+	if (style !== undefined) style.textAlign = align
+}
+
 function applyAttributes(element: MathMLElement, attributes: MathAttributes): void {
 	for (const name of BOOLEAN_ATTRIBUTES) {
 		const value = attributes[name]
@@ -107,6 +123,7 @@ function applyAttributes(element: MathMLElement, attributes: MathAttributes): vo
 	// Not MathML: the caller positions a display equation's block.
 	if (attributes.align !== undefined) element.setAttribute("data-fo-align", attributes.align)
 	if (attributes.color !== undefined) element.setAttribute("mathcolor", `#${attributes.color}`)
+	if (attributes.columnalign !== undefined) applyColumnAlign(element, attributes.columnalign)
 	if (attributes.frame !== undefined) applyFrame(element, attributes.frame)
 	if (attributes.revision !== undefined) applyRevision(element, attributes.revision)
 }
@@ -154,7 +171,7 @@ export function paintMath(tree: MathElement, document: Document): Element {
 			continue
 		}
 
-		for (const child of node.children) {
+		for (const child of spacedChildren(node)) {
 			if (typeof child === "string") continue
 
 			const childElement = document.createElementNS(MATHML_NS, child.tag)

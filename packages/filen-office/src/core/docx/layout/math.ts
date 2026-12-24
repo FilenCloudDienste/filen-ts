@@ -1,4 +1,4 @@
-import { MathFrame, type MathElement, type MathNode } from "../../math/index"
+import { MathFrame, spacedChildren, type MathColumnAlign, type MathElement, type MathNode } from "../../math/index"
 
 // An equation laid out from its MathML tree with TeX's layout rules in simplified form (script sizes and
 // shifts, fraction and radical clearances, n-ary operators, tables, stretchy operators, m:borderBox frames),
@@ -18,7 +18,8 @@ export type MathMeasure = (text: string, size: number) => number
 
 // What to draw, in px from the box's left edge on its baseline, y down. Text runs have the width measured for
 // them (a stretched glyph is drawn scaled by scaleX and scaleY about its origin); rules are filled rectangles;
-// strokes are open polylines (x, y pairs) of a line `width` thick.
+// strokes are open polylines (x, y pairs) of a line `width` thick. `color` (six hex digits) is what a coloured run
+// draws in; absent for the equation's own colour.
 export type MathItem =
 	| {
 			readonly kind: "text"
@@ -30,9 +31,17 @@ export type MathItem =
 			readonly italic: boolean
 			readonly scaleX?: number
 			readonly scaleY?: number
+			readonly color?: string
 	  }
-	| { readonly kind: "rule"; readonly x: number; readonly y: number; readonly width: number; readonly height: number }
-	| { readonly kind: "stroke"; readonly points: readonly number[]; readonly width: number }
+	| {
+			readonly kind: "rule"
+			readonly x: number
+			readonly y: number
+			readonly width: number
+			readonly height: number
+			readonly color?: string
+	  }
+	| { readonly kind: "stroke"; readonly points: readonly number[]; readonly width: number; readonly color?: string }
 
 export interface MathLayout {
 	readonly box: MathBox
@@ -256,11 +265,18 @@ function token(value: string, style: Style, measure: MathMeasure, italic: boolea
 	}
 }
 
+// A token's items in its run's colour.
+function colored(items: readonly MathItem[], color: string | undefined): readonly MathItem[] {
+	return color === undefined ? items : items.map(item => ({ ...item, color }))
+}
+
 // mi: a single letter is italic unless it says otherwise (MathML Core §3.2.1).
 function identifier(node: MathElement, style: Style, measure: MathMeasure): MathLayout {
 	const value = text(node)
+	const italic = node.tag === "mi" && [...value].length === 1 && node.attributes?.mathvariant !== "normal"
+	const own = token(value, style, measure, italic)
 
-	return token(value, style, measure, node.tag === "mi" && [...value].length === 1 && node.attributes?.mathvariant !== "normal")
+	return { box: own.box, items: colored(own.items, node.attributes?.color) }
 }
 
 // `shape` (SHAPES) as strokes over the box x, y (its top), width by height; `turned` for a horizontal one.
@@ -358,39 +374,34 @@ function operator(node: MathElement, style: Style, measure: MathMeasure, stretch
 	const right = attributes?.rspace ?? space
 	const items: MathItem[] = []
 
-	moved(own.items, left * em, 0, items)
+	moved(colored(own.items, attributes?.color), left * em, 0, items)
 
 	return { box: { width: own.box.width + (left + right) * em, ascent: own.box.ascent, descent: own.box.descent }, items }
 }
 
-// Base with scripts after it (subscript, superscript, or both).
-function scripts(base: MathLayout, sub: MathLayout | undefined, sup: MathLayout | undefined, style: Style): MathLayout {
+// Base with scripts after it (subscript, superscript, or both), or `before` it, against it.
+function scripts(base: MathLayout, sub: MathLayout | undefined, sup: MathLayout | undefined, style: Style, before = false): MathLayout {
 	const em = style.size
+	const column = Math.max(sub?.box.width ?? 0, sup?.box.width ?? 0)
+	const taken = column + (sub !== undefined || sup !== undefined ? SCRIPT_SPACE * em : 0)
+	const at = (script: MathLayout): number => (before ? column - script.box.width : base.box.width)
 	let ascent = base.box.ascent
 	let descent = base.box.descent
-	const items: MathItem[] = [...base.items]
+	const items: MathItem[] = []
+
+	moved(base.items, before ? taken : 0, 0, items)
 
 	if (sup !== undefined) {
 		ascent = Math.max(ascent, SUPERSCRIPT_SHIFT * em + sup.box.ascent + sup.box.descent * 0.5)
-		moved(sup.items, base.box.width, -(SUPERSCRIPT_SHIFT * em + sup.box.descent * 0.5), items)
+		moved(sup.items, at(sup), -(SUPERSCRIPT_SHIFT * em + sup.box.descent * 0.5), items)
 	}
 
 	if (sub !== undefined) {
 		descent = Math.max(descent, SUBSCRIPT_SHIFT * em + sub.box.descent + sub.box.ascent * 0.5)
-		moved(sub.items, base.box.width, SUBSCRIPT_SHIFT * em + sub.box.ascent * 0.5, items)
+		moved(sub.items, at(sub), SUBSCRIPT_SHIFT * em + sub.box.ascent * 0.5, items)
 	}
 
-	return {
-		box: {
-			width:
-				base.box.width +
-				Math.max(sub?.box.width ?? 0, sup?.box.width ?? 0) +
-				(sub !== undefined || sup !== undefined ? SCRIPT_SPACE * em : 0),
-			ascent,
-			descent
-		},
-		items
-	}
+	return { box: { width: base.box.width + taken, ascent, descent }, items }
 }
 
 // Base with limits above and below it, each centred on it.
@@ -422,7 +433,7 @@ function limits(base: MathLayout, under: MathLayout | undefined, over: MathLayou
 
 function table(node: MathElement, style: Style, measure: MathMeasure, depth: number): MathLayout {
 	const widths: number[] = []
-	const rows: { cells: MathLayout[]; ascent: number; descent: number }[] = []
+	const rows: { cells: { own: MathLayout; align: MathColumnAlign }[]; ascent: number; descent: number }[] = []
 	let height = 0
 
 	for (const child of node.children) {
@@ -432,12 +443,12 @@ function table(node: MathElement, style: Style, measure: MathMeasure, depth: num
 
 		let ascent = 0
 		let descent = 0
-		const cells: MathLayout[] = []
+		const cells: { own: MathLayout; align: MathColumnAlign }[] = []
 
 		tr.children.forEach((cell, column) => {
 			const own = typeof cell === "string" ? token(cell, style, measure, false) : laid(cell, style, measure, depth + 1)
 
-			cells.push(own)
+			cells.push({ own, align: element(cell)?.attributes?.columnalign ?? "center" })
 			widths[column] = Math.max(widths[column] ?? 0, own.box.width)
 			ascent = Math.max(ascent, own.box.ascent)
 			descent = Math.max(descent, own.box.descent)
@@ -458,10 +469,11 @@ function table(node: MathElement, style: Style, measure: MathMeasure, depth: num
 	for (const tr of rows) {
 		let x = 0
 
-		tr.cells.forEach((cell, column) => {
+		tr.cells.forEach(({ own, align }, column) => {
 			const width = widths[column] ?? 0
+			const slack = width - own.box.width
 
-			moved(cell.items, x + (width - cell.box.width) / 2, top + tr.ascent, items)
+			moved(own.items, x + (align === "left" ? 0 : align === "right" ? slack : slack / 2), top + tr.ascent, items)
 			x += width + COLUMN_GAP * em
 		})
 
@@ -554,7 +566,7 @@ function content(node: MathElement, style: Style, measure: MathMeasure, depth: n
 
 	const attributes = node.attributes
 	const em = style.size
-	const children = node.children
+	const children = spacedChildren(node)
 	const at = (k: number, along?: Stretch): MathLayout => {
 		const child = children[k]
 
@@ -714,45 +726,43 @@ function content(node: MathElement, style: Style, measure: MathMeasure, depth: n
 			return limits(own, under, over, accent, style)
 		}
 		case "mmultiscripts": {
-			let width = 0
-			let ascent = 0
-			let descent = 0
-			const base = at(0, stretch)
-			const items: MathItem[] = [...base.items]
-			let x = base.box.width
+			// The base, pairs of a subscript and a superscript after it, then those before it; both run from left to right.
+			const mark = children.findIndex(child => element(child)?.tag === "mprescripts")
+			const end = mark < 0 ? children.length : mark
+			let own = at(0, stretch)
 
-			for (let k = 1; k < children.length; k++) {
-				const child = element(children[k])
+			for (let k = 1; k < end; k += 2) own = scripts(own, scriptAt(k), k + 1 < end ? scriptAt(k + 1) : undefined, style)
 
-				if (child?.tag === "mprescripts") continue
+			if (mark >= 0) {
+				const pairs = Math.ceil((children.length - mark - 1) / 2)
 
-				const own = scriptAt(k) ?? NOTHING
+				for (let pair = pairs - 1; pair >= 0; pair--) {
+					const k = mark + 1 + pair * 2
 
-				// Odd positions are subscripts (they set the column), even ones the superscripts over them.
-				moved(own.items, x - (k % 2 === 0 ? own.box.width : 0), k % 2 === 1 ? SUBSCRIPT_SHIFT * em : -SUPERSCRIPT_SHIFT * em, items)
-
-				if (k % 2 === 1) x += own.box.width
-
-				width += k % 2 === 1 ? own.box.width : 0
-				ascent = Math.max(ascent, SUPERSCRIPT_SHIFT * em + own.box.ascent)
-				descent = Math.max(descent, SUBSCRIPT_SHIFT * em + own.box.descent)
+					own = scripts(own, scriptAt(k), scriptAt(k + 1), style, true)
+				}
 			}
 
-			return {
-				box: {
-					width: base.box.width + width + SCRIPT_SPACE * em,
-					ascent: Math.max(base.box.ascent, ascent),
-					descent: Math.max(base.box.descent, descent)
-				},
-				items
-			}
+			return own
 		}
 		case "mtable":
 			return table(node, style, measure, depth)
 		case "mphantom":
 			// Takes its room, shows nothing.
 			return { box: row(children, style, measure, depth).box, items: [] }
-		case "mpadded":
+		case "mpadded": {
+			// Its content, taking the extents stated in place of its own.
+			const { box, items } = row(children, style, measure, depth)
+
+			return {
+				box: {
+					width: attributes?.width === undefined ? box.width : attributes.width * em,
+					ascent: attributes?.height === undefined ? box.ascent : attributes.height * em,
+					descent: attributes?.depth === undefined ? box.descent : attributes.depth * em
+				},
+				items
+			}
+		}
 		case "mrow":
 		case "mtr":
 		case "mtd":
@@ -764,6 +774,35 @@ function content(node: MathElement, style: Style, measure: MathMeasure, depth: n
 // An equation set at `size` px; `display` for equations on a line of their own (m:oMathPara).
 export function mathLayout(tree: MathElement, size: number, display: boolean, measure: MathMeasure): MathLayout {
 	return laid(tree, { size, level: 0, display }, measure, 0)
+}
+
+// The box covering all a layout draws, its own at least: a phantom's zero extents (mpadded) leave its content
+// outside the box it takes.
+export function mathInk({ box, items }: MathLayout): MathBox {
+	let { width, ascent, descent } = box
+	const cover = (right: number, top: number, bottom: number): void => {
+		width = Math.max(width, right)
+		ascent = Math.max(ascent, -top)
+		descent = Math.max(descent, bottom)
+	}
+
+	for (const item of items) {
+		if (item.kind === "text") {
+			const size = item.size * (item.scaleY ?? 1)
+
+			cover(item.x + item.width * (item.scaleX ?? 1), item.y - ASCENT * size, item.y + DESCENT * size)
+		} else if (item.kind === "rule") {
+			cover(item.x + item.width, item.y, item.y + item.height)
+		} else {
+			for (let k = 0; k + 1 < item.points.length; k += 2) {
+				const y = item.points[k + 1] ?? 0
+
+				cover(item.points[k] ?? 0, y, y)
+			}
+		}
+	}
+
+	return { width, ascent, descent }
 }
 
 // The box of an equation (mathLayout's).
