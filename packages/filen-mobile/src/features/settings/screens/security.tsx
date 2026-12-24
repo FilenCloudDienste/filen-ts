@@ -16,6 +16,7 @@ import { writeTmpFile } from "@/lib/tmp"
 import { shareTmpFile } from "@/lib/share"
 import { usePrivacyScreenEnabled } from "@/features/settings/privacyScreen"
 import { useTranslation } from "react-i18next"
+import { isPasswordStrongEnough, ratePasswordStrength } from "@filen/shared"
 import logger from "@/lib/logger"
 
 function Security() {
@@ -34,13 +35,16 @@ function Security() {
 				onDismiss={dismiss}
 			/>
 			<ScreenBody>
-				{accountQuery.status === "pending" ? (
-					<LoadingView />
-				) : accountQuery.status === "error" ? (
-					<LoadErrorEmpty
-						title={t("could_not_load_account")}
-						onRetry={() => accountQuery.refetch()}
-					/>
+				{/* Read off the data: a failed (offline) refetch keeps it, with status "error". */}
+				{!accountQuery.data ? (
+					accountQuery.status === "error" ? (
+						<LoadErrorEmpty
+							title={t("could_not_load_account")}
+							onRetry={() => accountQuery.refetch()}
+						/>
+					) : (
+						<LoadingView />
+					)
 				) : (
 					<SettingsScrollView>
 						<Group
@@ -63,6 +67,12 @@ function Security() {
 										)
 
 										if (newPassword === null) {
+											return
+										}
+
+										if (!isPasswordStrongEnough(ratePasswordStrength(newPassword))) {
+											alerts.error(t("password_too_weak_to_register"))
+
 											return
 										}
 
@@ -116,6 +126,11 @@ function Security() {
 											return
 										}
 
+										// The server resets the flag: the keys must be exported again after every password change.
+										accountQueryPatch({
+											didExportMasterKeys: false
+										})
+
 										alerts.normal(t("password_changed_successfully"))
 									}
 								},
@@ -152,6 +167,7 @@ function Security() {
 									subTitleClassName: accountQuery.data.didExportMasterKeys ? undefined : "text-red-500",
 									badge: accountQuery.data.didExportMasterKeys ? undefined : "!",
 									badgeColor: accountQuery.data.didExportMasterKeys ? undefined : (textRed500.color as string),
+									requiresOnline: true,
 									onPress: async () => {
 										const confirmed = await confirmPrompt(
 											{

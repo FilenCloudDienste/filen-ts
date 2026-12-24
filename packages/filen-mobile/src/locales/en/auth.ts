@@ -46,7 +46,7 @@ export const auth = {
 	password_strength_strong: "Strong",
 	/** Password-strength rating: strongest tier */
 	password_strength_best: "Very strong",
-	/** Registration form — helper line shown under the strength meter when the entered password is below the minimum required strength */
+	/** Shown when a new password is below the minimum required strength: helper line under the registration form's strength meter, and error alert when changing the password */
 	password_too_weak_to_register: "Choose a stronger password to continue",
 	// passwords_do_not_match lives in common.ts.
 	/** Registration screen — primary submit button that creates the account */

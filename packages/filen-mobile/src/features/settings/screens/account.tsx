@@ -48,13 +48,16 @@ function Account() {
 				onDismiss={dismiss}
 			/>
 			<ScreenBody>
-				{accountQuery.status === "pending" ? (
-					<LoadingView />
-				) : accountQuery.status === "error" ? (
-					<LoadErrorEmpty
-						title={t("could_not_load_account")}
-						onRetry={() => accountQuery.refetch()}
-					/>
+				{/* Read off the data: a failed (offline) refetch keeps it, with status "error". */}
+				{!accountQuery.data ? (
+					accountQuery.status === "error" ? (
+						<LoadErrorEmpty
+							title={t("could_not_load_account")}
+							onRetry={() => accountQuery.refetch()}
+						/>
+					) : (
+						<LoadingView />
+					)
 				) : (
 					<SettingsScrollView>
 						<PressableScale

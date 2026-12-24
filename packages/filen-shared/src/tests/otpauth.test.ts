@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { buildOtpauthUri } from "@/features/settings/components/security/twoFactor.logic"
+import { buildOtpauthUri } from "@filen/shared"
 
 describe("buildOtpauthUri", () => {
 	it("percent-encodes the Filen:<email> label and the secret into a scannable otpauth URI", () => {

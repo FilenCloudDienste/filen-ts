@@ -13,6 +13,7 @@ import QRCode from "react-qr-code"
 import Button from "@/components/ui/button"
 import { copyToClipboard } from "@/lib/clipboard"
 import { useTranslation } from "react-i18next"
+import { buildOtpauthUri } from "@filen/shared"
 
 function TwoFactor() {
 	const { t } = useTranslation()
@@ -27,13 +28,16 @@ function TwoFactor() {
 				onDismiss={goBackIfPossible}
 			/>
 			<ScreenBody>
-				{accountQuery.status === "pending" ? (
-					<LoadingView />
-				) : accountQuery.status === "error" ? (
-					<LoadErrorEmpty
-						title={t("could_not_load_account")}
-						onRetry={() => accountQuery.refetch()}
-					/>
+				{/* Read off the data: a failed (offline) refetch keeps it, with status "error". */}
+				{!accountQuery.data ? (
+					accountQuery.status === "error" ? (
+						<LoadErrorEmpty
+							title={t("could_not_load_account")}
+							onRetry={() => accountQuery.refetch()}
+						/>
+					) : (
+						<LoadingView />
+					)
 				) : (
 					<SettingsScrollView>
 						<Group buttons={buildTwoFactorButtons({ t, accountQuery })} />
@@ -49,7 +53,7 @@ function TwoFactor() {
 										}}
 									>
 										<QRCode
-											value={accountQuery.data.twoFactorKey}
+											value={buildOtpauthUri(accountQuery.data.email, accountQuery.data.twoFactorKey)}
 											size={256}
 											style={{
 												height: "auto",
