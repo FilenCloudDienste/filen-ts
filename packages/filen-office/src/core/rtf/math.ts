@@ -115,11 +115,30 @@ const KEPT: ReadonlySet<string> = new Set(CHARACTERS)
 const FLAGS: ReadonlySet<string> = new Set(ON_OFF)
 const COUNTS: ReadonlySet<string> = new Set(NUMBERS)
 
-// A word's parameter as a property's m:val; undefined where the specification's numbering of a named value is not
-// the OOXML name (left at its default).
+// \\mstyN and \\mscrN by number.
+const STYLES = ["p", "b", "i", "bi"]
+const SCRIPTS = ["roman", "script", "fraktur", "double-struck", "sans-serif", "monospace"]
+
+// A run's m:rPr children in the schema's order, with the value each has when absent.
+const RUN_PROPERTIES: ReadonlyMap<string, string> = new Map([
+	["lit", "off"],
+	["nor", "off"],
+	["scr", "roman"],
+	["sty", "i"],
+	["brk", "off"],
+	["aln", "off"]
+])
+
+// The highest m:alnAt.
+const MAX_ALIGN_AT = 255
+
+// A word's parameter as a property's m:val; undefined (the property is left at its default) for a named value other
+// than sty and scr, whose numbers have no known OOXML name here, and for a sty or scr number out of range.
 function parameterValue(name: string, param: number): string | undefined {
 	if (FLAGS.has(name)) return param === 0 ? "off" : "on"
 	if (COUNTS.has(name)) return String(param)
+	if (name === "sty") return STYLES[param]
+	if (name === "scr") return SCRIPTS[param]
 
 	return undefined
 }
@@ -135,6 +154,10 @@ interface Open {
 	readonly param: string | undefined
 	// A run's w:rPr (its first text's; "" once written).
 	props: string | undefined
+	// A run's own properties (RUN_PROPERTIES), "" a value left out; those at their default are not kept.
+	math: Map<string, string> | undefined
+	// Whether a run's m:rPr is written, or its place passed.
+	begun: boolean
 }
 
 // Builds the Office Math of one \\mmath group as it is read.
@@ -151,9 +174,15 @@ export class OmmlBuilder {
 	begin(name: string, owner: object, param: number | undefined): void {
 		const kind = KINDS.get(name) ?? CONTAINER
 
-		if (this.open.length === 0 && name !== "oMath" && name !== "oMathPara") this.implicitMath()
+		const top = this.open.at(-1)
 
-		this.beforeChild()
+		if (top === undefined && name !== "oMath" && name !== "oMathPara") this.implicitMath()
+
+		// A run's m:rPr group stands for its property words.
+		if (top?.kind === RUN && name === "rPr") top.begun = true
+
+		// A run's property is written with its others.
+		if (top?.kind !== RUN || kind !== VALUE || !RUN_PROPERTIES.has(name)) this.beforeChild()
 
 		if (kind !== VALUE) this.out += this.open.length === 0 ? `<m:${name} xmlns:m="${OMML}">` : `<m:${name}>`
 
@@ -163,7 +192,9 @@ export class OmmlBuilder {
 			kind,
 			text: "",
 			param: param === undefined ? undefined : parameterValue(name, param),
-			props: undefined
+			props: undefined,
+			math: undefined,
+			begun: false
 		})
 	}
 
@@ -177,13 +208,31 @@ export class OmmlBuilder {
 		this.close(top)
 	}
 
-	// A property word inside another element's group (\\mdegHide1 after \\mradPr): an empty element with its value.
+	// A property word inside another element's group (\\mdegHide1 after \\mradPr): an empty element with its value; a
+	// run's own (\\mnor after \\mr) go to its m:rPr.
 	property(name: string, param: number, hasParam: boolean): void {
+		const top = this.open.at(-1)
+
+		if (name === "brk" && top?.kind === RUN) {
+			setRunProperty(top, name, hasParam && param > 0 && param <= MAX_ALIGN_AT ? String(param) : "")
+
+			return
+		}
+
 		if (KINDS.get(name) !== VALUE) return
 
 		const value = hasParam ? parameterValue(name, param) : undefined
 
 		if (hasParam && value === undefined) return
+
+		if (top?.kind === RUN && RUN_PROPERTIES.has(name)) {
+			if (value !== undefined || FLAGS.has(name)) setRunProperty(top, name, value ?? "")
+
+			return
+		}
+
+		// The schema allows these only in a run's m:rPr.
+		if ((name === "sty" || name === "scr") && top?.name !== "rPr") return
 
 		this.beforeChild()
 		this.out += value === undefined ? `<m:${name}/>` : `<m:${name} m:val="${escapeAttribute(value)}"/>`
@@ -218,16 +267,25 @@ export class OmmlBuilder {
 
 	private implicitMath(): void {
 		this.out += `<m:oMath xmlns:m="${OMML}">`
-		this.open.push({ owner: undefined, name: "oMath", kind: CONTAINER, text: "", param: undefined, props: undefined })
+		this.open.push({
+			owner: undefined,
+			name: "oMath",
+			kind: CONTAINER,
+			text: "",
+			param: undefined,
+			props: undefined,
+			math: undefined,
+			begun: false
+		})
 	}
 
-	// A run's text so far is written before an element inside it.
+	// A run's properties and text so far are written before an element inside it.
 	private beforeChild(): void {
 		const top = this.open.at(-1)
 
-		if (top?.kind !== RUN || top.text === "") return
+		if (top?.kind !== RUN) return
 
-		this.out += runText(top)
+		this.out += runContent(top)
 		top.text = ""
 	}
 
@@ -235,6 +293,13 @@ export class OmmlBuilder {
 		switch (element.kind) {
 			case VALUE: {
 				const value = element.param ?? (KEPT.has(element.name) ? element.text : element.text.trim())
+				const parent = this.open.at(-1)
+
+				if (parent?.kind === RUN && RUN_PROPERTIES.has(element.name)) {
+					setRunProperty(parent, element.name, value)
+
+					break
+				}
 
 				this.out +=
 					value === "" && !KEPT.has(element.name)
@@ -243,7 +308,7 @@ export class OmmlBuilder {
 				break
 			}
 			case RUN:
-				this.out += `${element.text === "" ? "" : runText(element)}</m:r>`
+				this.out += `${runContent(element)}</m:r>`
 				break
 			default:
 				this.out += `</m:${element.name}>`
@@ -251,10 +316,38 @@ export class OmmlBuilder {
 	}
 }
 
-function runText(run: Open): string {
+// The last of a property's values counts.
+function setRunProperty(run: Open, name: string, value: string): void {
+	if (value === RUN_PROPERTIES.get(name)) run.math?.delete(name)
+	else (run.math ??= new Map()).set(name, value)
+}
+
+function runContent(run: Open): string {
+	const properties = run.begun ? "" : runProperties(run.math)
+
+	run.begun = true
+	if (run.text === "") return properties
+
 	const props = run.props ?? ""
 
 	run.props = ""
 
-	return `${props}<m:t xml:space="preserve">${escapeText(run.text)}</m:t>`
+	return `${properties}${props}<m:t xml:space="preserve">${escapeText(run.text)}</m:t>`
+}
+
+function runProperties(math: ReadonlyMap<string, string> | undefined): string {
+	if (math === undefined || math.size === 0) return ""
+
+	let out = ""
+
+	for (const name of RUN_PROPERTIES.keys()) {
+		const value = math.get(name)
+
+		// Normal text has no script or style (a choice in the schema).
+		if (value === undefined || ((name === "scr" || name === "sty") && math.has("nor"))) continue
+
+		out += value === "" ? `<m:${name}/>` : `<m:${name} m:${name === "brk" ? "alnAt" : "val"}="${escapeAttribute(value)}"/>`
+	}
+
+	return `<m:rPr>${out}</m:rPr>`
 }

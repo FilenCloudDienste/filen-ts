@@ -89,6 +89,65 @@ describe("RTF equations", () => {
 		expect(equations(xml)).toEqual(["\\sum^n k", "\\frac{1}{2}"])
 	})
 
+	it("reads a run's own property words as its m:rPr, first in the run", async () => {
+		const cases: readonly (readonly [run: string, latex: string, properties: string])[] = [
+			["{\\mr \\mnor if x}", "\\text{if x}", "<m:nor/>"],
+			["{\\f34 {\\mr\\mscr0\\msty0 kg}}", "\\mathrm{kg}", '<m:sty m:val="p"/>'],
+			["{\\mr\\mscr0\\msty1\\b v}", "\\mathbf{v}", '<m:sty m:val="b"/>'],
+			["{\\mr\\mscr1\\msty2 R}", "\\mathcal{R}", '<m:scr m:val="script"/>'],
+			["{\\mr\\mscr2\\msty2 R}", "\\mathfrak{R}", '<m:scr m:val="fraktur"/>'],
+			["{\\mr\\mscr3\\msty2 R}", "\\mathbb{R}", '<m:scr m:val="double-struck"/>'],
+			["{\\mr\\mscr4\\msty0 R}", "\\mathsf{R}", '<m:scr m:val="sans-serif"/><m:sty m:val="p"/>'],
+			["{\\mr\\mscr5\\msty0 R}", "\\mathtt{R}", '<m:scr m:val="monospace"/><m:sty m:val="p"/>']
+		]
+		const xml = documentXml(await read(`${HEADER}${cases.map(([run]) => `\\pard {\\mmath{\\*\\moMath${run}}}\\par`).join("")}}`))
+
+		expect(equations(xml)).toEqual(cases.map(([, latex]) => latex))
+		expect([...xml.matchAll(/<m:r><m:rPr>(.*?)<\/m:rPr>(?:<w:rPr>.*?<\/w:rPr>)?<m:t /gu)].map(match => match[1])).toEqual(
+			cases.map(([, , properties]) => properties)
+		)
+	})
+
+	it("writes a run's properties in the schema's order, once, and none for the defaults", async () => {
+		const run = async (rtf: string): Promise<string> => {
+			const xml = documentXml(await read(`${HEADER}\\pard {\\mmath{\\*\\moMath${rtf}}}\\par}`))
+
+			return /<m:r>.*<\/m:r>/u.exec(xml)?.[0].replace(/<w:rPr>.*?<\/w:rPr>/gu, "") ?? ""
+		}
+		const x = '<m:t xml:space="preserve">x</m:t></m:r>'
+
+		expect(await run("{\\mr\\mscr0\\msty2 x}")).toBe(`<m:r>${x}`)
+		expect(await run("{\\mr\\mnor0\\mlit0\\maln0 x}")).toBe(`<m:r>${x}`)
+		expect(await run("{\\mr\\mscr0\\msty3 x}")).toBe(`<m:r><m:rPr><m:sty m:val="bi"/></m:rPr>${x}`)
+		expect(await run("{\\mr\\msty9\\mscr9 x}")).toBe(`<m:r>${x}`)
+		expect(await run("{\\mr\\maln\\mbrk2\\msty1\\mscr3\\mlit x}")).toBe(
+			`<m:r><m:rPr><m:lit/><m:scr m:val="double-struck"/><m:sty m:val="b"/><m:brk m:alnAt="2"/><m:aln/></m:rPr>${x}`
+		)
+		expect(await run("{\\mr\\mbrk0\\msty0\\mnor x}")).toBe(`<m:r><m:rPr><m:nor/><m:brk/></m:rPr>${x}`)
+		// A property as a group of its own.
+		expect(await run("{\\mr\\mscr3{\\mlit on}x}")).toBe(`<m:r><m:rPr><m:lit m:val="on"/><m:scr m:val="double-struck"/></m:rPr>${x}`)
+		// The run's m:rPr group is the only one.
+		expect(await run("{\\mr{\\*\\mrPr{\\mscr fraktur}{\\msty0}}\\mnor x}")).toBe(
+			`<m:r><m:rPr><m:scr m:val="fraktur"/><m:sty m:val="p"/></m:rPr>${x}`
+		)
+		expect(await run("{\\mr\\mnor{\\*\\mrPr{\\msty p}}x}")).toBe(`<m:r><m:rPr><m:sty m:val="p"/></m:rPr>${x}`)
+	})
+
+	it("writes a style or script only among a run's properties", async () => {
+		const xml = documentXml(
+			await read(
+				`${HEADER}\\pard {\\mmath{\\*\\moMath{\\f34\\mr\\mscr0\\msty2 x}{\\*\\mf{\\*\\mnum\\mscr3\\msty0{\\mr 1}}{\\*\\mden{\\mr 2}}}}}\\par}`
+			)
+		)
+
+		expect(xml).not.toMatch(/<m:(?:scr|sty)\b/u)
+		expect(equations(xml)).toEqual(["x\\frac{1}{2}"])
+		// As words of the run's own m:rPr group.
+		expect(documentXml(await read(`${HEADER}\\pard {\\mmath{\\*\\moMath{\\mr{\\*\\mrPr\\mscr3\\msty0}R}}}\\par}`))).toContain(
+			'<m:r><m:rPr><m:scr m:val="double-struck"/><m:sty m:val="p"/></m:rPr>'
+		)
+	})
+
 	it("skips a fallback picture and unknown groups inside an equation", async () => {
 		const result = await read(
 			`${HEADER}\\pard {\\mmath{\\*\\mmathPict{\\pict\\pngblip 00}}{\\*\\moMath{\\*\\mmystery{\\mr q}}{\\mr\\i w}}}\\par}`
