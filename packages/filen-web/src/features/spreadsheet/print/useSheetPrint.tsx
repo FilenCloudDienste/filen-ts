@@ -13,9 +13,9 @@ import { SheetPrintDialog } from "@/features/spreadsheet/print/printDialog"
 import { sheetSettings } from "@/features/spreadsheet/print/printSettings"
 import { isTextSheetKind } from "@/features/spreadsheet/lib/sheetKind"
 import { useLatestRef } from "@/lib/useLatestRef"
-import { pageBreakLines, paintPageBreaks } from "@/features/spreadsheet/print/pageBreaks"
+import { paintPageBreaks } from "@/features/spreadsheet/print/pageBreaks"
 import { SheetPageSetupDialog, type PageSetupTab } from "@/features/spreadsheet/print/pageSetupDialog"
-import { usePageSetup } from "@/features/spreadsheet/print/usePageSetup"
+import { usePageBreaks } from "@/features/spreadsheet/print/usePageBreaks"
 import { log } from "@/lib/log"
 
 // What the Page Layout tab runs on the sheet shown.
@@ -40,7 +40,7 @@ export interface SheetPrint {
 // Printing: Mod+P and the file menu open the print dialog over the sheet on show, its settings read first (an open
 // entry committed before), so the dialog opens with the pages as they print. A print is an export: never of a file
 // that may not be downloaded, where Mod+P is taken and does nothing. Page layout: the Page Layout tab's commands and
-// its Page Setup dialog, and Page Break Preview's lines on the grid (drawn only while on; the setup is read then).
+// its Page Setup dialog, and Page Break Preview's lines on the grid (read and drawn only while on).
 export function useSheetPrint({
 	grid,
 	model,
@@ -77,11 +77,7 @@ export function useSheetPrint({
 		readonly tab: PageSetupTab
 		readonly count: number
 	} | null>(null)
-	const breakSetup = usePageSetup(model, grid.sheet, grid.layout, breaksShown && !text)
-	const lines =
-		breaksShown && !text && breakSetup !== undefined && breakSetup !== null && grid.layout !== null && grid.layout.sheet === grid.sheet
-			? pageBreakLines(grid.sheet, grid.layout, breakSetup)
-			: null
+	const lines = usePageBreaks(model, grid.sheet, grid.layout, grid.edits, breaksShown && !text && sheet?.kind === "worksheet")
 	// The layer reads the lines laid out last; the grid draws again when they change.
 	const linesRef = useLatestRef(lines)
 	const [gridExtension] = useState<SheetGridExtension>(() => ({
@@ -214,7 +210,7 @@ export function useSheetPrint({
 							model={model}
 							kind={kind}
 							name={name}
-							canSave={canEdit}
+							canSave={canEdit && writesPageSetup(kind) && opened.active.sheet.kind === "worksheet"}
 							run={run}
 							onSavePdf={onSavePdf}
 							onClose={() => {

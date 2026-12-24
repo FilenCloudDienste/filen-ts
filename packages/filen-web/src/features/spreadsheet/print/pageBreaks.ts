@@ -1,7 +1,7 @@
 import type { SheetId, SheetLayout, SheetRange } from "@filen/office/core/sheet"
-import type { SheetPageSetup } from "@filen/office/core/sheet/print"
+import type { SheetPageSetup, SheetPrintRows } from "@filen/office/core/sheet/print"
 import type { GridCanvas, GridPaintScene } from "@filen/office/react/sheet"
-import { clampRanges, printSheet } from "@filen/office/react/sheet/print"
+import { printSheet } from "@filen/office/react/sheet/print"
 
 // Page breaks on the grid, as Excel's Page Break Preview draws them: the edges of the pages the sheet prints on, a
 // manual break as a solid line, a break the pagination placed as a dashed one, and the printed ranges outlined.
@@ -24,17 +24,18 @@ export interface PageBreakLines {
 // Pages laid out at most for the lines: past this the edges stop (a whole empty grid at 10 %).
 const MAX_PREVIEW_PAGES = 2000
 
-// The page edges of a sheet: its print area's ranges, else what the layout uses, cut as they print.
-export function pageBreakLines(sheet: SheetId, layout: SheetLayout, setup: SheetPageSetup): PageBreakLines {
-	const used: SheetRange | null =
-		layout.rowCount > 0 && layout.colCount > 0
-			? { startRow: 0, startCol: 0, endRow: layout.rowCount - 1, endCol: layout.colCount - 1 }
-			: null
-	const ranges = setup.printArea === null ? (used === null ? [] : [used]) : clampRanges(setup.printArea, used)
-
+// The page edges of a sheet, cut as a print of `ranges` (printRanges) is, with the rows at the heights the file stores
+// (print.rows).
+export function pageBreakLines(
+	sheet: SheetId,
+	layout: SheetLayout,
+	setup: SheetPageSetup,
+	ranges: readonly SheetRange[],
+	rows: SheetPrintRows | null
+): PageBreakLines {
 	if (ranges.length === 0) return { sheet, edges: [] }
 
-	const printed = printSheet(sheet, "", layout, setup, ranges, MAX_PREVIEW_PAGES)
+	const printed = printSheet(sheet, "", layout, setup, ranges, MAX_PREVIEW_PAGES, rows)
 	const edges: PageEdge[] = []
 	const seen = new Set<string>()
 	const manualRows = new Set(setup.rowBreaks)

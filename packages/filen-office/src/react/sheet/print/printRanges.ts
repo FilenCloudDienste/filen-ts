@@ -1,4 +1,5 @@
 import { SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetAxisLayout, type SheetLayout, type SheetRange } from "../../../core/sheet/protocol"
+import type { SheetPageSetup } from "../../../core/sheet/print/setup"
 import type { SheetPrintNote } from "../../../core/sheet/print/xlsx"
 import type { SheetDrawingObject } from "../../../core/xlsx/drawings/feature"
 import type { GridAxis } from "../axis"
@@ -42,6 +43,16 @@ function noteBox(note: SheetPrintNote, axes: { rows: GridAxis; cols: GridAxis })
 	const y = rows.offset(topRow) + topOff
 
 	return { x, y, width: Math.max(8, cols.offset(rightCol) + rightOff - x), height: Math.max(8, rows.offset(bottomRow) + bottomOff - y) }
+}
+
+// The objects a sheet prints over its cells: none hidden, and none at all in draft quality, which prints no graphics.
+export function printedObjects(layout: SheetLayout, setup: SheetPageSetup): readonly SheetDrawingObject[] {
+	return setup.draft ? [] : (layout.extensions?.drawings?.objects.filter(object => !object.hidden) ?? [])
+}
+
+// The notes a sheet prints where they stand: those shown all the time, when it prints notes as displayed.
+export function printedNotes(notes: readonly SheetPrintNote[], setup: SheetPageSetup): readonly SheetPrintNote[] {
+	return setup.cellComments === "asDisplayed" ? notes.filter(note => note.shown) : []
 }
 
 // The used range grown over the sheet's objects and shown notes (Excel prints them past the last cell with content).

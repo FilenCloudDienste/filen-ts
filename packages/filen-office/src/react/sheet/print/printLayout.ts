@@ -10,7 +10,7 @@ import type { SheetBox } from "../drawings/geometry"
 import type { SheetGridModel } from "../model"
 import type { GridView } from "../view"
 import { printAxis, printSheet, type PrintedSheet } from "./printPage"
-import { printRanges, wholeAxes } from "./printRanges"
+import { printedNotes, printedObjects, printRanges, wholeAxes } from "./printRanges"
 
 // A print laid out without drawing anything: the sheets cut into pages, the notes listed after them, and the looks
 // a page prints its tiles with. Free of the DOM, so the PDF export runs it in a worker; the SVG print draws from it.
@@ -334,10 +334,9 @@ export async function layOutPrint(
 		}
 
 		const { setup } = request
-		// Draft quality prints no graphics.
-		const objects = setup.draft ? [] : (layout.extensions?.drawings?.objects.filter(object => !object.hidden) ?? [])
+		const objects = printedObjects(layout, setup)
 		const notes = xlsx && setup.cellComments !== "none" ? await model.session.query("print.notes", { sheet: request.sheet }) : []
-		const shownNotes = setup.cellComments === "asDisplayed" ? notes.filter(note => note.shown) : []
+		const shownNotes = printedNotes(notes, setup)
 		const ranges = printRanges(request.ranges, request.used, objects, shownNotes, layout)
 		const headerImages =
 			xlsx && !setup.draft && picturesUsed(setup) ? await model.session.query("print.headerImages", { sheet: request.sheet }) : []

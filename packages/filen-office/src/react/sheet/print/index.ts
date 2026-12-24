@@ -14,7 +14,6 @@ export {
 } from "./printLayout"
 export { renderPrintPage, type PrintRenderOptions } from "./printJob"
 export {
-	clampRanges,
 	framePage,
 	pageTiles,
 	pageView,
@@ -26,6 +25,7 @@ export {
 	type PrintPageOptions,
 	type PrintedSheet
 } from "./printPage"
+export { printedNotes, printedObjects, printRanges } from "./printRanges"
 export { SvgCanvas } from "./svgCanvas"
 export {
 	SHEET_PDF_JOB,

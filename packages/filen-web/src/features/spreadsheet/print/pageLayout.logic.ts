@@ -273,6 +273,18 @@ export function headerFooterReadsBack(parts: HeaderFooterParts): boolean {
 	return read.left === parts.left && read.center === parts.center && read.right === parts.right
 }
 
+const SECTION_SIDES: readonly (keyof HeaderFooterParts)[] = ["left", "center", "right"]
+
+// The sections to mark in a header or footer that cannot be written: those that do not read back on their own, else
+// all of them (the length counts them together, and some codes spill only into the next section's).
+export function headerFooterFaults(parts: HeaderFooterParts): readonly (keyof HeaderFooterParts)[] {
+	const alone = headerFooterTooLong(parts)
+		? []
+		: SECTION_SIDES.filter(side => !headerFooterReadsBack({ left: "", center: "", right: "", [side]: parts[side] }))
+
+	return alone.length === 0 ? SECTION_SIDES : alone
+}
+
 // The Page Setup dialog's fields as typed: margins in inches, the odd pages' header and footer by section, the print
 // area and the titles as references.
 export interface PageSetupForm {

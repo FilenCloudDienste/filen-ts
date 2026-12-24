@@ -9,7 +9,9 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import type { PreviewKey } from "@/lib/i18n"
 import {
 	MARGIN_SIDES,
+	headerFooterFaults,
 	headerFooterTooLong,
+	marginOf,
 	pageSetupFormOf,
 	pageSetupPatch,
 	pageSetupProblems,
@@ -60,34 +62,42 @@ export function SheetPageSetupDialog({
 	const change = (patch: Partial<PageSetupForm>): void => {
 		setForm({ ...form, ...patch })
 	}
-	const sectionFields = (which: "header" | "footer") => (
-		<fieldset className="flex flex-col gap-3">
-			<legend className="mb-2 text-sm font-medium">
-				{t(which === "header" ? "previewSheetPageSetupHeader" : "previewSheetPageSetupFooter")}
-			</legend>
-			<div className="grid gap-3 sm:grid-cols-3">
-				{SECTIONS.map(section => (
-					<Field key={section.side}>
-						<FieldLabel htmlFor={`${id}-${which}-${section.side}`}>{t(section.key)}</FieldLabel>
-						<Input
-							id={`${id}-${which}-${section.side}`}
-							autoComplete="off"
-							spellCheck={false}
-							value={form[which][section.side]}
-							onChange={event => {
-								change({ [which]: { ...form[which], [section.side]: event.target.value } })
-							}}
-						/>
-					</Field>
-				))}
-			</div>
-			{problems.has(which) ? (
-				<FieldError>
-					{t(headerFooterTooLong(form[which]) ? "previewSheetPageSetupTooLong" : "previewSheetPageSetupStrayCode")}
-				</FieldError>
-			) : null}
-		</fieldset>
-	)
+	const sectionFields = (which: "header" | "footer") => {
+		const faults = problems.has(which) ? headerFooterFaults(form[which]) : []
+
+		return (
+			<fieldset className="flex flex-col gap-3">
+				<legend className="mb-2 text-sm font-medium">
+					{t(which === "header" ? "previewSheetPageSetupHeader" : "previewSheetPageSetupFooter")}
+				</legend>
+				<div className="grid gap-3 sm:grid-cols-3">
+					{SECTIONS.map(section => (
+						<Field
+							key={section.side}
+							data-invalid={faults.includes(section.side)}
+						>
+							<FieldLabel htmlFor={`${id}-${which}-${section.side}`}>{t(section.key)}</FieldLabel>
+							<Input
+								id={`${id}-${which}-${section.side}`}
+								autoComplete="off"
+								spellCheck={false}
+								value={form[which][section.side]}
+								aria-invalid={faults.includes(section.side)}
+								onChange={event => {
+									change({ [which]: { ...form[which], [section.side]: event.target.value } })
+								}}
+							/>
+						</Field>
+					))}
+				</div>
+				{problems.has(which) ? (
+					<FieldError>
+						{t(headerFooterTooLong(form[which]) ? "previewSheetPageSetupTooLong" : "previewSheetPageSetupStrayCode")}
+					</FieldError>
+				) : null}
+			</fieldset>
+		)
+	}
 	const reference = (field: "printArea" | "titleRows" | "titleCols", label: PreviewKey, hint: PreviewKey) => (
 		<Field data-invalid={problems.has(field)}>
 			<FieldLabel htmlFor={`${id}-${field}`}>{t(label)}</FieldLabel>
@@ -149,7 +159,7 @@ export function SheetPageSetupDialog({
 						{MARGIN_SIDES.map(side => (
 							<Field
 								key={side}
-								data-invalid={problems.has("margin")}
+								data-invalid={marginOf(form.margins[side]) === null}
 							>
 								<FieldLabel htmlFor={`${id}-margin-${side}`}>{t(MARGIN_KEYS[side])}</FieldLabel>
 								<Input
@@ -157,6 +167,7 @@ export function SheetPageSetupDialog({
 									inputMode="decimal"
 									autoComplete="off"
 									value={form.margins[side]}
+									aria-invalid={marginOf(form.margins[side]) === null}
 									onChange={event => {
 										change({ margins: { ...form.margins, [side]: event.target.value } })
 									}}
