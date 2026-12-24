@@ -52,6 +52,7 @@ type Direction = (typeof DIRECTIONS)[number]["value"]
 type Pattern = (typeof BACKGROUND_PATTERNS)[number]
 
 // `hideGraphics`: set once the user switches it (undefined: the slide's own state, which is not sent).
+// `fillTouched`: a fill control was used, even to pick what it already shows.
 interface Draft {
 	readonly kind: Kind
 	readonly color: PickedColor
@@ -63,6 +64,7 @@ interface Draft {
 	readonly back: PickedColor
 	readonly picture: { readonly image: InsertedImage; readonly name: string } | undefined
 	readonly hideGraphics: boolean | undefined
+	readonly fillTouched: boolean
 }
 
 function backgroundFill(draft: Draft): FillProps | undefined {
@@ -87,13 +89,15 @@ function backgroundFill(draft: Draft): FillProps | undefined {
 
 // A colour: a button showing it, opening the theme's and the standard swatches (the editors' picker), and any other
 // through the system picker beside it. `rows`: the theme's rows when they are more than its colours (their tones).
+// `onSystemPicker`: the system picker was opened (it reports no change when the same colour is chosen).
 export function ColorField({
 	id,
 	label,
 	value,
 	theme,
 	rows,
-	onChange
+	onChange,
+	onSystemPicker
 }: {
 	id: string
 	label: string
@@ -101,6 +105,7 @@ export function ColorField({
 	theme: readonly PresentationSwatch[]
 	rows?: readonly (readonly PresentationSwatch[])[]
 	onChange: (color: PickedColor) => void
+	onSystemPicker?: () => void
 }) {
 	const { t } = useTranslation("preview")
 	const [open, setOpen] = useState(false)
@@ -163,6 +168,7 @@ export function ColorField({
 					title={t("previewPptxDesignBackgroundMoreColors")}
 					value={`#${value.rgb.toLowerCase()}`}
 					className="h-8 w-10 shrink-0 cursor-pointer rounded-md border border-border bg-transparent"
+					onClick={onSystemPicker}
 					onChange={event => {
 						onChange(customColor(event.target.value.slice(1)))
 					}}
@@ -192,7 +198,8 @@ export function BackgroundDialog({ open, onOpenChange }: { open: boolean; onOpen
 			foreground: text ?? customColor("000000"),
 			back: background ?? customColor("FFFFFF"),
 			picture: undefined,
-			hideGraphics: undefined
+			hideGraphics: undefined,
+			fillTouched: false
 		}
 	})
 	const [pending, setPending] = useState(false)
@@ -200,18 +207,24 @@ export function BackgroundDialog({ open, onOpenChange }: { open: boolean; onOpen
 	const set = (patch: Partial<Draft>): void => {
 		setDraft(previous => ({ ...previous, ...patch }))
 	}
+	const setFill = (patch: Partial<Draft>): void => {
+		set({ ...patch, fillTouched: true })
+	}
 	const fill = backgroundFill(draft)
 	const editable = editor?.editable === true
 	const apply = (slides: readonly SlideRef[], reset: boolean): void => {
 		if (editor === undefined || slides.length === 0) return
 
 		const graphics = draft.hideGraphics === undefined ? {} : { hideGraphics: draft.hideGraphics }
-		const op = reset
-			? backgroundOp(slides, undefined, graphics)
-			: backgroundOp(slides, fill, {
-					...graphics,
-					...(draft.kind === "picture" && draft.picture !== undefined ? { image: draft.picture.image } : {})
-				})
+		// The switch alone was changed: each slide keeps its own background.
+		const keep = !reset && draft.hideGraphics !== undefined && !draft.fillTouched
+		const op =
+			reset || keep
+				? backgroundOp(slides, undefined, { ...graphics, keepBackground: keep })
+				: backgroundOp(slides, fill, {
+						...graphics,
+						...(draft.kind === "picture" && draft.picture !== undefined ? { image: draft.picture.image } : {})
+					})
 
 		setPending(true)
 		void editor.command(op).then(result => {
@@ -254,13 +267,17 @@ export function BackgroundDialog({ open, onOpenChange }: { open: boolean; onOpen
 								onValueChange={value => {
 									const kind = KINDS.find(entry => entry.value === value)?.value
 
-									if (kind !== undefined) set({ kind })
+									if (kind !== undefined) setFill({ kind })
 								}}
 							>
 								{KINDS.map(entry => (
 									<label
 										key={entry.value}
 										className="flex items-center gap-2 text-sm"
+										// The chosen kind picked again changes no value.
+										onClick={() => {
+											setFill({})
+										}}
 									>
 										<RadioGroupItem value={entry.value} />
 										{t(entry.label)}
@@ -275,7 +292,10 @@ export function BackgroundDialog({ open, onOpenChange }: { open: boolean; onOpen
 								value={draft.color}
 								theme={themeColors}
 								onChange={color => {
-									set({ color })
+									setFill({ color })
+								}}
+								onSystemPicker={() => {
+									setFill({})
 								}}
 							/>
 						) : null}

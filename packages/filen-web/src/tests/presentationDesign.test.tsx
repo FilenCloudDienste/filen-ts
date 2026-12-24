@@ -495,6 +495,82 @@ describe("Design tab", () => {
 		})
 	})
 
+	it("keeps each slide's own background when only the graphics switch changed", async () => {
+		const { ops } = mount()
+
+		for (const [index, name] of ["Apply", "Apply to all"].entries()) {
+			fireEvent.click(screen.getByRole("button", { name: "Format background" }))
+
+			const dialog = await screen.findByRole("dialog", { name: "Format background" })
+
+			fireEvent.click(within(dialog).getByText("Hide background graphics"))
+			fireEvent.click(within(dialog).getByRole("button", { name }))
+			await waitFor(() => {
+				expect(ops).toHaveLength(index + 1)
+			})
+			expect(ops[index]).toEqual({
+				family: "design",
+				kind: "setBackground",
+				slides: index === 0 ? [SLIDES[1]?.ref] : SLIDES.map(slide => slide.ref),
+				background: undefined,
+				hideGraphics: true,
+				keepBackground: true
+			})
+			await waitFor(() => {
+				expect(screen.queryByRole("dialog", { name: "Format background" })).toBeNull()
+			})
+		}
+	})
+
+	it.each<[string, (dialog: HTMLElement) => Promise<void> | void]>([
+		[
+			"the fill kind's label",
+			dialog => {
+				fireEvent.click(within(dialog).getByText("Solid"))
+			}
+		],
+		[
+			"the fill kind's button",
+			dialog => {
+				fireEvent.click(within(dialog).getByRole("radio", { name: "Solid" }))
+			}
+		],
+		[
+			"the same swatch",
+			async dialog => {
+				fireEvent.click(within(dialog).getByRole("button", { name: "Color: Background 1" }))
+				fireEvent.click(await screen.findByRole("button", { name: "Background 1" }))
+			}
+		],
+		[
+			"the system color picker",
+			dialog => {
+				fireEvent.click(within(dialog).getByLabelText("Color: More colors"))
+			}
+		]
+	])("applies the shown fill with the switch once %s was clicked, though it changed nothing", async (_, touch) => {
+		const { ops } = mount()
+
+		fireEvent.click(screen.getByRole("button", { name: "Format background" }))
+
+		const dialog = await screen.findByRole("dialog", { name: "Format background" })
+
+		await touch(dialog)
+		fireEvent.click(within(dialog).getByText("Hide background graphics"))
+		fireEvent.click(within(dialog).getByRole("button", { name: "Apply" }))
+		await waitFor(() => {
+			expect(ops).toEqual([
+				{
+					family: "design",
+					kind: "setBackground",
+					slides: [SLIDES[1]?.ref],
+					background: { kind: "fill", fill: { kind: "solid", color: { kind: "scheme", slot: "bg1" } } },
+					hideGraphics: true
+				}
+			])
+		})
+	})
+
 	it("names the theme's colors and writes sRGB in an OpenDocument presentation", async () => {
 		const { ops } = mount("odp")
 

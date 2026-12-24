@@ -110,10 +110,11 @@ export function masterOfLayout(
 export type BackgroundFillKind = "solid" | "gradient" | "picture" | "pattern"
 
 // A slide background (Format Background): a fill over the slides, or none (Reset: back to the layout's).
+// `keepBackground`: each slide's own stays, only hideGraphics applies.
 export function backgroundOp(
 	slides: readonly SlideRef[],
 	fill: FillProps | undefined,
-	options: { readonly hideGraphics?: boolean; readonly image?: InsertedImage } = {}
+	options: { readonly hideGraphics?: boolean; readonly keepBackground?: boolean; readonly image?: InsertedImage } = {}
 ): DesignOp {
 	const background: Background | undefined = fill === undefined ? undefined : { kind: "fill", fill }
 
@@ -123,6 +124,7 @@ export function backgroundOp(
 		slides: [...slides],
 		background,
 		...(options.hideGraphics === undefined ? {} : { hideGraphics: options.hideGraphics }),
+		...(options.keepBackground === true ? { keepBackground: true } : {}),
 		...(options.image === undefined ? {} : { image: options.image })
 	} as DesignOp
 }

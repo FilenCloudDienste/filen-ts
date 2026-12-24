@@ -1608,7 +1608,8 @@ function setBackground(deck: Deck, op: SetBackground, context: ApplyContext): Ap
 
 	if (isRefused(nodes)) return nodes
 
-	let given = op.background
+	const keep = op.keepBackground === true
+	let given = keep ? undefined : op.background
 	const image = imageOf(op)
 
 	// A gradient, pattern or picture is a drawing resource of styles.xml.
@@ -1634,7 +1635,7 @@ function setBackground(deck: Deck, op: SetBackground, context: ApplyContext): Ap
 	let bytes = 0
 
 	for (const node of nodes) {
-		const prior = node.background
+		const prior = keep ? undefined : node.background
 		let raw = prior === undefined ? undefined : BACKGROUND_RAWS.get(prior)
 
 		if (raw === undefined && prior?.src !== undefined) {
@@ -1651,6 +1652,7 @@ function setBackground(deck: Deck, op: SetBackground, context: ApplyContext): Ap
 			slides: [node.ref],
 			background: prior,
 			...(op.hideGraphics === undefined ? {} : { hideGraphics: !node.showMasterShapes }),
+			...(keep ? { keepBackground: true } : {}),
 			...(raw === undefined ? {} : { raws: [raw] })
 		})
 		bytes += 64 + (raw?.length ?? 0)
@@ -1659,7 +1661,9 @@ function setBackground(deck: Deck, op: SetBackground, context: ApplyContext): Ap
 	nodes.forEach((node, index) => {
 		const raw = op.raws?.[index]
 
-		if (given === undefined) {
+		if (keep) {
+			// The slide's own stays.
+		} else if (given === undefined) {
 			delete node.background
 		} else if (raw !== undefined) {
 			node.background = given
@@ -1686,7 +1690,7 @@ function backgroundTouches(op: SetBackground): Touch[] {
 	return op.slides === "all"
 		? []
 		: op.slides.flatMap(slide => [
-				slideTouch(slide, { kind: "slidePart", part: "background" }),
+				...(op.keepBackground === true ? [] : [slideTouch(slide, { kind: "slidePart", part: "background" })]),
 				...(op.hideGraphics === undefined ? [] : [slideTouch(slide, { kind: "slidePart", part: "attributes" })])
 			])
 }

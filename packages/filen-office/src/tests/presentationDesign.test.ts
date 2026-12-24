@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest"
 import { openPptx } from "../core/pptx/package"
 import { bytesSource } from "../core/opc/index"
 import type { DeckOp } from "../core/presentation/edit/ops"
-import type { SlideNode, Xfrm } from "../core/presentation/model"
+import type { Background, SlideNode, Xfrm } from "../core/presentation/model"
 import { editHarness, type EditHarness } from "./presentationEditFixtures"
 import { danglingReferences, partsOf, rebaseSession, saveEdits, text } from "./pptxWriteFixtures"
 import { designDeck, designOdp } from "./presentationDesignFixtures"
@@ -10,7 +10,8 @@ import { driveSession } from "./odpWriteDrive"
 import { entriesOf, openOdpDeck, slideAt, type OpenedOdp } from "./odpWriteFixtures"
 import { viewCapability } from "../dom/presentation/engine/view"
 import { pptxParts } from "../dom/presentation/engine/open/pptx"
-import { designInfo } from "../core/presentation/edit/apply/design"
+import { applyDesign, designInfo } from "../core/presentation/edit/apply/design"
+import { backgroundOp } from "../core/presentation/edit/commands/design"
 import { sessionEdits } from "../dom/presentation/engine/edit"
 
 // The design family on a pptx session: a gallery theme applied (a new master with its layouts, every slide moved by
@@ -36,6 +37,18 @@ function masterName(h: EditHarness, slide: SlideNode): string | undefined {
 }
 
 const SLIDE_PART = /^ppt\/slides\/slide\d+\.xml$/u
+
+const GRADIENT: Background = {
+	kind: "fill",
+	fill: {
+		kind: "gradient",
+		stops: [
+			{ pos: 0, color: { kind: "srgb", rgb: "112233" } },
+			{ pos: 100_000, color: { kind: "srgb", rgb: "AABBCC" } }
+		],
+		linear: { angle: 5_400_000, scaled: false }
+	}
+}
 
 describe("a gallery theme on a pptx deck", () => {
 	it("adds its master and eleven layouts, moves each slide onto the layout of its type and keeps the file's own master", async () => {
@@ -409,6 +422,67 @@ describe("slide size and backgrounds on a pptx deck", () => {
 		const back = await saveEdits(h, undone.revision)
 
 		expect((await partsOf(back)).get("ppt/slides/slide2.xml")).toEqual((await partsOf(bytes)).get("ppt/slides/slide2.xml"))
+		h.close()
+	})
+
+	it("hides the background graphics alone, each slide's own background staying as it is through undo and redo", async () => {
+		const first = await editHarness(await designDeck(["title", "obj"]))
+		const revision = await run(first, { family: "design", kind: "setBackground", slides: "all", background: GRADIENT })
+		const bytes = await saveEdits(first, revision)
+
+		first.close()
+
+		const source = await partsOf(bytes)
+		const own = [1, 2].map(n => /<p:bg>.*<\/p:bg>/u.exec(text(source.get(`ppt/slides/slide${String(n)}.xml`)))?.[0] ?? "")
+		const h = await editHarness(bytes)
+		const slides = [...h.session.deck.slides]
+		const backgrounds = [(await h.slide(0)).background, (await h.slide(1)).background]
+		const same = async (hidden: boolean): Promise<void> => {
+			for (const [index, background] of backgrounds.entries()) {
+				const slide = await h.slide(index)
+
+				expect(slide.background).toBe(background)
+				expect(slide.showMasterShapes).toBe(!hidden)
+			}
+		}
+		const op = backgroundOp(slides, undefined, { hideGraphics: true, keepBackground: true })
+
+		expect(own[0]).toContain("<a:gradFill")
+		expect(applyDesign.touches(op)).toEqual(
+			slides.map(slide => ({ kind: "slide", slide, dirt: { kind: "slidePart", part: "attributes" } }))
+		)
+
+		await run(h, op)
+		await same(true)
+		expect((await h.undo()).ok).toBe(true)
+		await same(false)
+
+		const redone = await h.redo()
+
+		if (!redone.ok) throw new Error("redo")
+
+		await same(true)
+
+		const saved = await saveEdits(h, redone.revision)
+		const hidden = await partsOf(saved)
+
+		for (const [index, markup] of own.entries()) {
+			const part = text(hidden.get(`ppt/slides/slide${String(index + 1)}.xml`))
+
+			expect(part).toContain('showMasterSp="0"')
+			expect(part).toContain(markup)
+		}
+
+		await rebaseSession(h, bytes, saved)
+
+		const undone = await h.undo()
+
+		if (!undone.ok) throw new Error("undo")
+
+		const back = await partsOf(await saveEdits(h, undone.revision))
+
+		for (const name of ["ppt/slides/slide1.xml", "ppt/slides/slide2.xml"]) expect(back.get(name), name).toEqual(source.get(name))
+
 		h.close()
 	})
 })

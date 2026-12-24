@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest"
 import { encodePng } from "../core/metafile/dib"
 import { bytesSource } from "../core/opc/index"
 import { openOdp } from "../core/odp/read/document"
+import { backgroundOp } from "../core/presentation/edit/commands/design"
 import type { DeckOp } from "../core/presentation/edit/ops"
 import type { Background, Deck, SlideNode } from "../core/presentation/model"
 import { zipParts, type TemplatePart } from "../core/templates/zip"
@@ -187,6 +188,34 @@ describe("a gradient, pattern or picture background on an ODP deck", () => {
 		const read = await reopen(await saved(d))
 
 		for (const slide of read.slides) expect(slide.background).toBeUndefined()
+	})
+
+	it("hides the background objects alone, the page's own gradient staying, and shows them again on undo", async () => {
+		const first = await driveSession(await designOdp(2))
+
+		await run(first, { family: "design", kind: "setBackground", slides: "all", background: GRADIENT })
+
+		const bytes = await saved(first)
+		const source = await reopen(bytes)
+		const d = await driveSession(bytes)
+
+		await run(d, backgroundOp(d.session.deck.slides, undefined, { hideGraphics: true, keepBackground: true }))
+
+		const hidden = await reopen(await saved(d))
+
+		expect(source.slides[0]?.background).toMatchObject({ kind: "fill", fill: { kind: "gradient" } })
+
+		for (const [index, slide] of hidden.slides.entries()) {
+			expect(slide.background).toEqual(source.slides[index]?.background)
+			expect(slide.showMasterShapes).toBe(false)
+		}
+
+		expect((await d.undo()).ok).toBe(true)
+
+		const back = await entriesOf(await saved(d))
+		const before = await entriesOf(bytes)
+
+		for (const name of ["content.xml", "styles.xml"]) expect(text(back.get(name)), name).toBe(text(before.get(name)))
 	})
 
 	it("refuses a gradient ODF holds only nearly (more than two stops), never writing it changed", async () => {

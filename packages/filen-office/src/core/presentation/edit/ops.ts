@@ -897,6 +897,8 @@ export type DesignOp =
 			readonly slides: readonly SlideRef[] | "all"
 			readonly background: Background | undefined
 			readonly hideGraphics?: boolean
+			// Each slide's own background stays as it is (`background` is not read): only hideGraphics applies.
+			readonly keepBackground?: boolean
 			// Per slide of `slides` (a list), its p:bg as it was.
 			readonly raws?: readonly (Uint8Array | undefined)[]
 			// The picture a picture fill shows (its `inserted` id is assigned at apply).
