@@ -1,10 +1,19 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import type { RefObject } from "react"
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import type { SheetGridHandle } from "@filen/office/react/sheet"
 import "@/lib/i18n"
-import type { SqliteCellValue, SqliteCheck, SqliteSchema } from "@/features/preview/lib/sqliteBrowser"
+import {
+	SqliteDamaged,
+	type SqliteCellValue,
+	type SqliteCheck,
+	type SqliteSchema,
+	type SqliteTile
+} from "@/features/preview/lib/sqliteBrowser"
 import type { SqliteDatabase, SqliteOpenOutcome } from "@/features/preview/lib/sqliteDatabase"
+import { SQLITE_WINDOW_ROWS, type SqliteTableReads } from "@/features/preview/lib/sqliteSource"
 import { linkedFileItem } from "@/tests/fixtures/sdk"
 import { SQLITE_COUNT_CHUNK, SQLITE_FIRST_COUNT_CHUNK, SQLITE_TILE_ROWS } from "@/features/preview/lib/sqliteBrowse.logic"
 
@@ -13,7 +22,13 @@ import { SQLITE_COUNT_CHUNK, SQLITE_FIRST_COUNT_CHUNK, SQLITE_TILE_ROWS } from "
 // the grid with the card.
 
 const { outcome, checks, worker, grid, fullText } = vi.hoisted(() => ({
-	grid: { reportsActive: false, renders: 0, report: null as ((row: number, col: number) => void) | null },
+	grid: {
+		reportsActive: false,
+		renders: 0,
+		report: null as ((row: number, col: number) => void) | null,
+		reads: null as SqliteTableReads | null,
+		wentTo: [] as { row: number; col: number }[]
+	},
 	fullText: { calls: 0 },
 	worker: { status: "ready", owned: {}, generation: 1 },
 	outcome: { next: null as SqliteOpenOutcome | null },
@@ -53,19 +68,46 @@ vi.mock("@/features/preview/lib/sqliteBrowse.logic", async importOriginal => {
 	}
 })
 vi.mock("@/features/preview/components/sqliteTableGrid", async () => {
-	const { useEffect } = await import("react")
+	const { useEffect, useImperativeHandle, useRef } = await import("react")
 
 	// A grid that reports its active cell whenever its callback changes, as an uncompiled parent hands it a new one each
 	// render.
-	function SqliteTableGrid({ name, rows, onActive }: { name: string; rows: number; onActive: (row: number, col: number) => void }) {
+	function SqliteTableGrid({
+		name,
+		rows,
+		base,
+		reads,
+		gridRef,
+		onActive
+	}: {
+		name: string
+		rows: number
+		base: number
+		reads: SqliteTableReads
+		gridRef: RefObject<Pick<SheetGridHandle, "focus" | "goTo"> | null>
+		onActive: (row: number, col: number) => void
+	}) {
+		const scroller = useRef<HTMLParagraphElement | null>(null)
+
 		grid.renders++
 		grid.report = onActive
+		grid.reads = reads
+		useImperativeHandle(gridRef, () => ({
+			focus: () => scroller.current?.focus(),
+			goTo: point => {
+				grid.wentTo.push(point)
+			}
+		}))
 		useEffect(() => {
 			if (grid.reportsActive) onActive(1, 0)
 		}, [onActive])
 
 		return (
-			<p>
+			<p
+				ref={scroller}
+				tabIndex={0}
+				data-base={base}
+			>
 				grid of {name}: {rows}
 			</p>
 		)
@@ -109,6 +151,7 @@ function database(overrides: Partial<SqliteDatabase> = {}): SqliteDatabase {
 			cell: () => Promise.resolve({ type: "null", bytes: 0, value: null })
 		}),
 		count: () => Promise.resolve({ rows: 2, exact: true }),
+		counted: () => null,
 		stopCount: () => undefined,
 		reach: () => 0,
 		onReach: () => () => undefined,
@@ -122,6 +165,8 @@ beforeEach(() => {
 	grid.reportsActive = false
 	grid.renders = 0
 	grid.report = null
+	grid.reads = null
+	grid.wentTo = []
 	fullText.calls = 0
 	checks.results = []
 	checks.runs = 0
@@ -138,7 +183,8 @@ async function renderViewer(): Promise<void> {
 	render(<SqliteViewer item={linkedFileItem("app.sqlite")} />)
 }
 
-describe("SqliteViewer", () => {
+// The first test loads the whole viewer, which takes seconds on a busy machine.
+describe("SqliteViewer", { timeout: 30_000 }, () => {
 	it("says a file that is no database is none, with the card", async () => {
 		outcome.next = { ok: false, reason: "notSqlite" }
 		await renderViewer()
@@ -345,6 +391,163 @@ describe("SqliteViewer", () => {
 		expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy()
 	})
 
+	it("says a table is damaged above the rows it still reads, the other tables browsable", async () => {
+		outcome.next = {
+			ok: true,
+			database: database({
+				autoCheck: false,
+				count: table => (table === 0 ? Promise.reject(new SqliteDamaged("malformed")) : Promise.resolve({ rows: 5, exact: true }))
+			})
+		}
+		await renderViewer()
+
+		expect(await screen.findByText("The database is damaged.")).toBeTruthy()
+		// Rows of the first count step before the damage: its grid reads them, though none is counted.
+		expect(screen.getByText(`grid of users: ${String(SQLITE_TILE_ROWS)}`)).toBeTruthy()
+		expect(screen.queryByText(/≥/)).toBeNull()
+
+		fireEvent.click(screen.getByRole("button", { name: "notes_content" }))
+
+		expect(await screen.findByText("grid of notes_content: 5")).toBeTruthy()
+		expect(screen.queryByText("The database is damaged.")).toBeNull()
+	})
+
+	it("says a table could not be read when the engine refused it for another reason", async () => {
+		outcome.next = {
+			ok: true,
+			database: database({ autoCheck: false, count: () => Promise.reject(new Error("no such collation sequence: X")) })
+		}
+		await renderViewer()
+
+		expect(await screen.findByText("Couldn't read the database.")).toBeTruthy()
+		expect(screen.queryByText("The database is damaged.")).toBeNull()
+		expect(screen.getByRole("button", { name: "notes_content" })).toBeTruthy()
+	})
+
+	it("counts the rows before the damage a count meets, then ends", async () => {
+		const readable = 40_000
+		const chunks: number[] = []
+		let rows = 0
+
+		outcome.next = {
+			ok: true,
+			database: database({
+				autoCheck: false,
+				count: (_table, chunk) => {
+					const next = rows === 0 ? SQLITE_FIRST_COUNT_CHUNK : rows + chunk
+
+					chunks.push(chunk)
+
+					if (next > readable) return Promise.reject(new SqliteDamaged("malformed"))
+
+					rows = next
+
+					return Promise.resolve({ rows, exact: false })
+				}
+			})
+		}
+		await renderViewer()
+		fireEvent.click(await screen.findByRole("button", { name: "Count" }))
+
+		expect(await screen.findByText("The database is damaged.")).toBeTruthy()
+		expect(screen.queryByText("Counting…")).toBeNull()
+		expect(screen.queryByRole("button", { name: "Count" })).toBeNull()
+		// Within a tile of the damage, in steps halved on the way.
+		expect(rows).toBeGreaterThan(readable - SQLITE_TILE_ROWS)
+		expect(screen.getByText(`grid of users: ${String(rows + SQLITE_TILE_ROWS)}`)).toBeTruthy()
+		expect(chunks.length).toBeLessThan(25)
+	})
+
+	it("says so above the rows when a tile cannot be read, and not when only a cell cannot", async () => {
+		grid.reportsActive = true
+		outcome.next = {
+			ok: true,
+			database: database({
+				autoCheck: false,
+				reads: () => ({
+					tiles: () => Promise.reject(new SqliteDamaged("malformed")),
+					cell: () => Promise.reject(new Error("string or blob too big"))
+				})
+			})
+		}
+		await renderViewer()
+
+		expect(await screen.findByText("users.id, row 1")).toBeTruthy()
+		await new Promise(resolve => setTimeout(resolve, 20))
+		expect(screen.queryByText("Couldn't read the database.")).toBeNull()
+
+		await act(async () => {
+			await grid.reads?.tiles(0, Uint32Array.of(0, 0)).catch(() => undefined)
+		})
+
+		expect(screen.getByText("The database is damaged.")).toBeTruthy()
+		expect(screen.getByText("grid of users: 2")).toBeTruthy()
+	})
+
+	it("says so above the rows when only a tile's own rows are damaged", async () => {
+		const tile: SqliteTile = {
+			sheet: 0,
+			tileRow: 1,
+			tileCol: 0,
+			version: 0,
+			count: 0,
+			positions: new Uint16Array(0),
+			texts: new Int32Array(0),
+			inputs: new Int32Array(0),
+			styles: new Uint32Array(0),
+			flags: new Uint32Array(0),
+			strings: []
+		}
+		const answers: SqliteTile[][] = [[tile], [tile, { ...tile, tileRow: 2, damaged: true }]]
+
+		outcome.next = {
+			ok: true,
+			database: database({
+				autoCheck: false,
+				reads: () => ({
+					tiles: () => Promise.resolve(answers.shift() ?? []),
+					cell: () => Promise.reject(new Error("not asked"))
+				})
+			})
+		}
+		await renderViewer()
+		await screen.findByText("grid of users: 2")
+
+		await act(async () => {
+			expect(await grid.reads?.tiles(0, Uint32Array.of(1, 0))).toHaveLength(1)
+		})
+		expect(screen.queryByText("The database is damaged.")).toBeNull()
+
+		await act(async () => {
+			expect(await grid.reads?.tiles(0, Uint32Array.of(1, 0, 2, 0))).toHaveLength(2)
+		})
+		expect(screen.getByText("The database is damaged.")).toBeTruthy()
+		expect(screen.getByText("grid of users: 2")).toBeTruthy()
+	})
+
+	it("shows a table again at once, without counting past what the grid read", async () => {
+		const count = vi.fn(() => Promise.resolve({ rows: 5, exact: true }))
+
+		outcome.next = {
+			ok: true,
+			database: database({
+				count,
+				counted: table => (table === 0 ? { rows: 20_031, exact: false } : null),
+				reach: table => (table === 0 ? 20_031 : 0)
+			})
+		}
+		await renderViewer()
+
+		expect(await screen.findByText(`grid of users: ${String(20_031 + SQLITE_TILE_ROWS)}`)).toBeTruthy()
+
+		fireEvent.click(screen.getByRole("button", { name: "notes_content" }))
+		await screen.findByText("grid of notes_content: 5")
+		fireEvent.click(screen.getByRole("button", { name: "users" }))
+
+		expect(screen.getByText(`grid of users: ${String(20_031 + SQLITE_TILE_ROWS)}`)).toBeTruthy()
+		expect(count.mock.calls).toEqual([[2, expect.any(Number)]])
+	})
+
 	it("settles when the grid reports the same active cell again", async () => {
 		grid.reportsActive = true
 		outcome.next = { ok: true, database: database() }
@@ -431,6 +634,42 @@ describe("SqliteViewer", () => {
 		// fireEvent returns false when the event was default-prevented.
 		expect(fireEvent.keyDown(field, { key: "Escape" })).toBe(false)
 		expect(screen.queryByRole("textbox", { name: "Row number" })).toBeNull()
+		expect(document.activeElement).toBe(screen.getByRole("button", { name: "Go to row" }))
+	})
+
+	it("gives the grid the keyboard after Go to row, within its window and in a new one", async () => {
+		outcome.next = { ok: true, database: database({ count: () => Promise.resolve({ rows: 3_000_000, exact: true }) }) }
+		await renderViewer()
+		await screen.findByText(/grid of users/)
+
+		const go = (row: number): void => {
+			fireEvent.click(screen.getByRole("button", { name: "Go to row" }))
+			fireEvent.change(screen.getByRole("textbox", { name: "Row number" }), { target: { value: String(row) } })
+			fireEvent.click(screen.getByRole("button", { name: "Go" }))
+		}
+
+		go(500)
+
+		expect(grid.wentTo).toEqual([{ row: 500, col: 0 }])
+		expect(screen.queryByRole("textbox", { name: "Row number" })).toBeNull()
+		expect(document.activeElement).toBe(screen.getByText(/grid of users/))
+
+		go(SQLITE_WINDOW_ROWS + 500)
+
+		const moved = screen.getByText(/grid of users/)
+
+		expect(moved.dataset["base"]).toBe(String(SQLITE_WINDOW_ROWS + 499))
+		expect(document.activeElement).toBe(moved)
+	})
+
+	it("returns to the Go to row button when no grid is shown yet", async () => {
+		outcome.next = { ok: true, database: database({ count: () => new Promise(() => undefined) }) }
+		await renderViewer()
+
+		fireEvent.click(await screen.findByRole("button", { name: "Go to row" }))
+		fireEvent.change(screen.getByRole("textbox", { name: "Row number" }), { target: { value: "5" } })
+		fireEvent.click(screen.getByRole("button", { name: "Go" }))
+
 		expect(document.activeElement).toBe(screen.getByRole("button", { name: "Go to row" }))
 	})
 })

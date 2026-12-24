@@ -2,14 +2,15 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
-import { afterAll, beforeAll, describe, expect, it } from "vitest"
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
 import sqlite3InitModule, { type Sqlite3Static } from "@sqlite.org/sqlite-wasm"
 import { formatBytes } from "@filen/shared"
-import { tileKeyRow, type SheetTile } from "@filen/office/core/sheet"
+import { tileKey, tileKeyRow, type SheetTile } from "@filen/office/core/sheet"
 import {
 	SCHEMA_LIMITS,
 	SqliteBrowser,
 	SqliteOpenError,
+	isSqliteDamaged,
 	isSqliteInterrupted,
 	isSqliteUnreadable,
 	sqliteApiConfig,
@@ -17,6 +18,7 @@ import {
 	type SqliteSource
 } from "@/features/preview/lib/sqliteBrowser"
 import type { SyncByteReader } from "@/features/preview/lib/sqliteRangeVfs"
+import { sqliteTableModel } from "@/features/preview/lib/sqliteSource"
 import {
 	INTERRUPT_CHECK,
 	INTERRUPT_COUNT,
@@ -97,6 +99,16 @@ function only<T>(value: T | undefined): T {
 	if (value === undefined) throw new Error("missing")
 
 	return value
+}
+
+function failureOf(run: () => unknown): unknown {
+	try {
+		run()
+	} catch (error) {
+		return error
+	}
+
+	return undefined
 }
 
 // A tile's texts by grid row and column.
@@ -475,6 +487,217 @@ describe("SqliteBrowser", () => {
 		})()
 
 		expect(isSqliteUnreadable(failure)).toBe(true)
+		browser.close()
+	})
+
+	it("names a table's damaged pages as damage, and no other error of the engine", async () => {
+		const bytes = database(db => {
+			db.exec("CREATE TABLE fine (v TEXT); CREATE TABLE broken (v TEXT); CREATE TABLE large (v BLOB)")
+			db.exec("INSERT INTO fine VALUES ('a'); INSERT INTO broken VALUES ('b')")
+			// Longer than the browser reads a value.
+			db.exec("INSERT INTO large VALUES (zeroblob(70000000))")
+		})
+		const pageSize = (bytes[16] ?? 0) * 256 + (bytes[17] ?? 0)
+
+		// The second table's root page (the third page) is overwritten with garbage.
+		bytes.fill(0xff, pageSize * 2, pageSize * 3)
+
+		const browser = await open({ kind: "ranged", reader: memoryReader(bytes) })
+		const index = (name: string): number => browser.schema.tables.findIndex(table => table.name === name)
+
+		expect(browser.countStep(index("fine"), 1)).toEqual({ rows: 1, exact: true })
+		expect(isSqliteDamaged(failureOf(() => browser.countStep(index("broken"), 2)))).toBe(true)
+
+		const [tile] = browser.tiles(index("broken"), 0, Uint32Array.of(0, 0), 3)
+
+		expect(only(tile).damaged).toBe(true)
+		expect([...texts(only(tile))]).toEqual([["0:0", "v"]])
+
+		const tooLarge = failureOf(() => browser.cell(index("large"), 0, 1, 0, 4))
+
+		expect(tooLarge).toBeInstanceOf(Error)
+		expect(isSqliteDamaged(tooLarge)).toBe(false)
+		expect(isSqliteUnreadable(tooLarge)).toBe(false)
+		browser.close()
+	})
+
+	it("counts on in smaller steps after one that met damage", async () => {
+		const total = 20_000
+		const bytes = database(db => {
+			db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); BEGIN")
+
+			const insert = db.prepare("INSERT INTO t (v) VALUES (?)")
+
+			for (let i = 0; i < total; i++) insert.run(`row ${String(i)}`)
+
+			db.exec("COMMIT")
+		})
+		const pageSize = (bytes[16] ?? 0) * 256 + (bytes[17] ?? 0)
+		const middle = Math.floor(bytes.length / pageSize / 2) * pageSize
+
+		// A leaf page halfway through the table is overwritten with garbage.
+		bytes.fill(0xff, middle, middle + pageSize)
+
+		const browser = await open({ kind: "ranged", reader: memoryReader(bytes) })
+
+		expect(browser.countStep(0, 1).rows).toBe(SQLITE_FIRST_COUNT_CHUNK)
+		expect(isSqliteDamaged(failureOf(() => browser.countStep(0, 2, total)))).toBe(true)
+		expect(browser.countStep(0, 3, 5000)).toEqual({ rows: SQLITE_FIRST_COUNT_CHUNK + 5000, exact: false })
+		expect(browser.tiles(0, 0, Uint32Array.of(70, 0), 4)).toHaveLength(1)
+		browser.close()
+	})
+
+	it("shows the rows before damage in the first ones counted", async () => {
+		const bytes = database(db => {
+			db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v BLOB); BEGIN")
+
+			// About a row per page.
+			for (let i = 0; i < 100; i++) db.exec("INSERT INTO t (v) VALUES (zeroblob(3000))")
+
+			db.exec("COMMIT")
+		})
+		const pageSize = (bytes[16] ?? 0) * 256 + (bytes[17] ?? 0)
+
+		bytes.fill(0xff, pageSize * 32, pageSize * 33)
+
+		const browser = await open({ kind: "ranged", reader: memoryReader(bytes) })
+
+		expect(isSqliteDamaged(failureOf(() => browser.countStep(0, 1)))).toBe(true)
+
+		const tile = only(browser.tiles(0, 0, Uint32Array.of(0, 0), 2)[0])
+
+		expect(tile.damaged).toBe(true)
+		expect(texts(tile).size).toBeGreaterThan(2 * 20)
+		browser.close()
+	})
+
+	it("walks to damage once, not again for every tile and cell past it", async () => {
+		const total = 200_000
+		const bytes = database(db => {
+			db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); BEGIN")
+
+			const insert = db.prepare("INSERT INTO t (v) VALUES (?)")
+
+			for (let i = 0; i < total; i++) insert.run(`row ${String(i)} ${"x".repeat(90)}`)
+
+			db.exec("COMMIT")
+		})
+		const pageSize = (bytes[16] ?? 0) * 256 + (bytes[17] ?? 0)
+		const middle = Math.floor(bytes.length / pageSize / 2) * pageSize
+
+		bytes.fill(0xff, middle, middle + pageSize)
+
+		// More than the engine's page cache lies before the damage, so a walk repeated reads the file again.
+		expect(middle).toBeGreaterThan(8 * 1024 * 1024)
+
+		const reader = memoryReader(bytes)
+		const browser = await open({ kind: "ranged", reader })
+		const base = 150_000
+
+		browser.countStep(0, 1)
+
+		const [first] = browser.tiles(0, base, Uint32Array.of(1, 0), 2)
+		const walked = reader.reads
+
+		expect(only(first).damaged).toBe(true)
+
+		// Below, above and beside the first one, all past the damage.
+		for (const tile of browser.tiles(0, base - 640, Uint32Array.of(1, 0, 5, 0, 20, 0), 3)) expect(tile.damaged).toBe(true)
+
+		expect(isSqliteDamaged(failureOf(() => browser.cell(0, base, 1, 0, 4)))).toBe(true)
+		expect(reader.reads).toBe(walked)
+
+		// The rows right before it still read.
+		const near = browser.tiles(0, 0, Uint32Array.of(1000, 0), 5)
+
+		expect(only(near[0]).damaged).toBeUndefined()
+		expect(texts(only(near[0])).size).toBe(128)
+		browser.close()
+	})
+
+	it("reads the rows after one whose value alone is damaged", async () => {
+		const bytes = database(db => {
+			db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); BEGIN")
+
+			const insert = db.prepare("INSERT INTO t (v) VALUES (?)")
+
+			// Row 200's value goes on over pages of its own.
+			for (let i = 0; i < 400; i++) insert.run(i === 199 ? "y".repeat(40_000) : `row ${String(i)}`)
+
+			db.exec("COMMIT")
+		})
+		const pageSize = (bytes[16] ?? 0) * 256 + (bytes[17] ?? 0)
+		let overflow = 1
+
+		// An overflow page: the next one's number, then the value's bytes. The next number points past the end.
+		while (bytes[overflow * pageSize + 4] !== 0x79 || bytes[overflow * pageSize + 100] !== 0x79) overflow++
+		bytes.fill(0xff, overflow * pageSize, overflow * pageSize + 4)
+
+		const browser = await open({ kind: "ranged", reader: memoryReader(bytes) })
+		const [bad] = browser.tiles(0, 199, Uint32Array.of(0, 0), 1)
+		const [after] = browser.tiles(0, 199, Uint32Array.of(1, 0), 2)
+
+		expect(only(bad).damaged).toBe(true)
+		expect(only(after).damaged).toBeUndefined()
+		expect(texts(only(after)).get("64:1")).toBe("row 262")
+		browser.close()
+	})
+
+	it("reads the tiles around one that meets damage, which keeps its rows before it and is not asked for again", async () => {
+		const total = 20_000
+		const bytes = database(db => {
+			db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); BEGIN")
+
+			const insert = db.prepare("INSERT INTO t (v) VALUES (?)")
+
+			for (let i = 0; i < total; i++) insert.run(`row ${String(i)}`)
+
+			db.exec("COMMIT")
+		})
+		const pageSize = (bytes[16] ?? 0) * 256 + (bytes[17] ?? 0)
+		const middle = Math.floor(bytes.length / pageSize / 2) * pageSize
+
+		// A leaf page halfway through the table is overwritten with garbage.
+		bytes.fill(0xff, middle, middle + pageSize)
+
+		const browser = await open({ kind: "ranged", reader: memoryReader(bytes) })
+		let first = 0
+
+		while (only(browser.tiles(0, 0, Uint32Array.of(first, 0), 1)[0]).damaged !== true) first++
+
+		const asked = vi.fn((base: number, coordinates: Uint32Array) => Promise.resolve(browser.tiles(0, base, coordinates, 1)))
+		const { model } = sqliteTableModel(
+			{ tiles: asked, cell: () => Promise.reject(new Error("not asked")) },
+			"t",
+			only(browser.schema.tables[0]).columns,
+			total,
+			0
+		)
+		const held = (tileRow: number): Map<string, string> => texts(only(model.tiles.peek(tileKey(0, tileRow, 0))))
+		const need = async (...rows: number[]): Promise<void> => {
+			model.need(
+				0,
+				rows.flatMap(row => [row, 0])
+			)
+			await new Promise(resolve => setTimeout(resolve, 0))
+		}
+
+		await need(0, first - 1, first, first + 1)
+
+		// Grid row g holds data row g - 1.
+		expect(held(first - 1).size).toBe(128)
+		expect(held(first).size).toBeGreaterThan(0)
+		expect(held(first).get(`${String(first * 64)}:1`)).toBe(`row ${String(first * 64 - 1)}`)
+		expect(held(first).get(`${String(first * 64 + 63)}:1`)).toBeUndefined()
+		expect(held(first + 1).size).toBe(0)
+
+		// Back up: rows the grid never held.
+		asked.mockClear()
+		await need(20, first, first + 1)
+
+		expect(asked.mock.calls).toEqual([[0, Uint32Array.of(20, 0)]])
+		expect(held(20).get(`${String(20 * 64)}:1`)).toBe(`row ${String(20 * 64 - 1)}`)
+		model.dispose()
 		browser.close()
 	})
 

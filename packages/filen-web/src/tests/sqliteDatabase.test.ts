@@ -2,9 +2,10 @@ import { describe, expect, it, vi } from "vitest"
 import type * as Comlink from "comlink"
 import type { AnyFile } from "@filen/sdk-rs"
 import type { SqliteBrowseWorkerApi } from "@/features/preview/workers/sqliteBrowse.worker"
-import { SqliteUnreadable } from "@/features/preview/lib/sqliteBrowser"
+import { SqliteInterrupted, SqliteUnreadable } from "@/features/preview/lib/sqliteBrowser"
 import { INTERRUPT_COUNT, INTERRUPT_TILES, SQLITE_INTERRUPT_SLOTS, SQLITE_TILE_ROWS } from "@/features/preview/lib/sqliteBrowse.logic"
 import { readsInRanges, sqliteReads } from "@/features/preview/lib/sqliteDatabase"
+import { sqliteTableModel } from "@/features/preview/lib/sqliteSource"
 
 vi.mock("@/features/preview/workers/sqliteBrowse.worker.ts?worker", () => ({ default: vi.fn() }))
 
@@ -66,6 +67,55 @@ describe("sqlite grid reads", () => {
 		expect(reads.reach(3)).toBe(1000 + 3 * SQLITE_TILE_ROWS - 1)
 		expect(reached).toEqual([[3, 1000 + 3 * SQLITE_TILE_ROWS - 1]])
 		pendingCount.resolve(null)
+	})
+
+	it("keeps each table's last count, also past a step that was stopped", async () => {
+		const count = vi
+			.fn()
+			.mockResolvedValueOnce({ rows: 63, exact: false })
+			.mockResolvedValueOnce(null)
+			.mockResolvedValueOnce({ rows: 500, exact: false })
+		const reads = sqliteReads(worker({ count }), slots())
+
+		expect(reads.counted(2)).toBeNull()
+
+		await reads.count(2, 63)
+		await reads.count(2, 437)
+		expect(reads.counted(2)).toEqual({ rows: 63, exact: false })
+
+		await reads.count(2, 437)
+		expect(reads.counted(2)).toEqual({ rows: 500, exact: false })
+		expect(reads.counted(0)).toBeNull()
+	})
+
+	it("has the grid ask again for tiles a newer request stopped, once that one landed", async () => {
+		const answers: PromiseWithResolvers<never[]>[] = []
+		const tiles = vi.fn(() => {
+			const answer = Promise.withResolvers<never[]>()
+
+			answers.push(answer)
+
+			return answer.promise
+		})
+		const reads = sqliteReads(worker({ tiles }), slots())
+		const { model } = sqliteTableModel(reads.reads(0), "users", [{ name: "id", type: "INTEGER", pk: 1 }], 10_000, 0)
+
+		// The active cell's tile is the first one.
+		model.need(0, [0, 0])
+		model.need(0, [0, 0, 5, 0])
+		answers[0]?.reject(new SqliteInterrupted())
+		await new Promise(resolve => setTimeout(resolve, 0))
+		// Not before the newer one landed: asking at once would stop that one.
+		model.need(0, [0, 0, 5, 0])
+		expect(tiles).toHaveBeenCalledTimes(2)
+
+		answers[1]?.resolve([])
+		await new Promise(resolve => setTimeout(resolve, 0))
+		expect(model.getSnapshot().sheetError).toBeNull()
+
+		model.need(0, [0, 0])
+		expect(tiles).toHaveBeenCalledTimes(3)
+		model.dispose()
 	})
 
 	it("reads one cell once for both its readers, and asks again after a failure", async () => {

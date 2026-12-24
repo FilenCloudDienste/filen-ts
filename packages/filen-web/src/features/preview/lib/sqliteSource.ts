@@ -7,11 +7,10 @@ import {
 	type SheetQueryResult,
 	type SheetReadSource,
 	type SheetRenderStyle,
-	type SheetTile,
 	type SheetWorkbookInfo
 } from "@filen/office/core/sheet"
 import { SheetGridModel } from "@filen/office/react/sheet"
-import type { SqliteCellValue } from "@/features/preview/lib/sqliteBrowser"
+import type { SqliteCellValue, SqliteTile } from "@/features/preview/lib/sqliteBrowser"
 import type { TableColumn } from "@/features/preview/lib/sqliteBrowse.logic"
 
 // A database table as the read-only grid's source (@filen/office's SheetReadSource): one sheet whose first row is the
@@ -20,7 +19,7 @@ import type { TableColumn } from "@/features/preview/lib/sqliteBrowse.logic"
 
 // What the source asks its worker (sqliteDatabase.ts names each request for the interrupt flag).
 export interface SqliteTableReads {
-	tiles(base: number, coordinates: Uint32Array): Promise<SheetTile[]>
+	tiles(base: number, coordinates: Uint32Array): Promise<SqliteTile[]>
 	cell(base: number, row: number, col: number): Promise<SqliteCellValue>
 }
 

@@ -3,7 +3,6 @@ import * as Comlink from "comlink"
 import sqlite3InitModule, { type Sqlite3Static } from "@sqlite.org/sqlite-wasm"
 import { BLOCK_BYTES } from "@filen/shared/videos"
 import { SyncRangeReader, type PdfByteChannel } from "@filen/office/dom/pdfedit"
-import type { SheetTile } from "@filen/office/core/sheet"
 import { RANGE_READ_TIMEOUT_MS, rangePortReader } from "@/lib/media/rangePort"
 import {
 	SqliteBrowser,
@@ -15,7 +14,8 @@ import {
 	type SqliteCount,
 	type SqliteLabels,
 	type SqliteSchema,
-	type SqliteSource
+	type SqliteSource,
+	type SqliteTile
 } from "@/features/preview/lib/sqliteBrowser"
 
 // One SQLite database, browsed read-only (lib/sqliteBrowser.ts): owned by its viewer, terminated with it. A drive or
@@ -109,7 +109,7 @@ const api = {
 			throw error
 		}
 	},
-	tiles: (table: number, base: number, coordinates: Uint32Array, id: number): SheetTile[] => {
+	tiles: (table: number, base: number, coordinates: Uint32Array, id: number): SqliteTile[] => {
 		const tiles = opened().tiles(table, base, coordinates, id)
 
 		return Comlink.transfer(

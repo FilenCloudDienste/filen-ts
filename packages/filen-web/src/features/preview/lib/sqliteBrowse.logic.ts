@@ -183,6 +183,13 @@ export function chunkEndSql(table: string, key: readonly string[], anchored: boo
 	return `SELECT ${keyList(key)} FROM ${quoteIdent(table)}${where} ORDER BY ${keyList(key)} LIMIT 1 OFFSET ${String(chunk - 1)}`
 }
 
+// The keys of the `rows` rows past an anchor (or the start), in order: a walk that meets no value but the keys.
+export function walkSql(table: string, key: readonly string[], anchored: boolean, rows: number): string {
+	const where = anchored ? ` WHERE ${after(key)}` : ""
+
+	return `SELECT ${keyList(key)} FROM ${quoteIdent(table)}${where} ORDER BY ${keyList(key)} LIMIT ${String(rows)}`
+}
+
 // How many rows remain after an anchor (or in all), the last chunk: fewer than SQLITE_COUNT_CHUNK.
 export function chunkRestSql(table: string, key: readonly string[], anchored: boolean, chunk: number = SQLITE_COUNT_CHUNK): string {
 	const where = anchored ? ` WHERE ${after(key)}` : ""

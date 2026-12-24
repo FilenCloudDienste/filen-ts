@@ -7,6 +7,7 @@ import type { SqliteBrowseWorkerApi, SqliteOpenResult } from "@/features/preview
 import { openOriginSyncSource } from "@/features/preview/lib/origin/syncSource"
 import { openOriginRangeSource } from "@/features/preview/lib/origin/rangeSource"
 import {
+	isSqliteInterrupted,
 	isSqliteUnreadable,
 	type SqliteCellValue,
 	type SqliteCheck,
@@ -53,6 +54,8 @@ export interface SqliteDatabase {
 	reads(table: number): SqliteTableReads
 	// Counts `chunk` more rows. Null when a grid read went ahead of the step, or stopCount stopped it: count on later.
 	count(table: number, chunk: number): Promise<SqliteCount | null>
+	// The last count of `table` a step found, null before the first; it outlives the view of the table.
+	counted(table: number): SqliteCount | null
 	// Stops the count step in flight (Cancel).
 	stopCount(): void
 	// The furthest row of `table` the grid has asked for (base plus the tiles' rows), and a listener told each time it
@@ -145,12 +148,15 @@ export async function openSqliteDatabase(owned: SqliteWorker, origin: ByteOrigin
 	return { ok: true, database }
 }
 
-export type SqliteReads = Pick<SqliteDatabase, "lastRead" | "reads" | "count" | "stopCount" | "reach" | "onReach" | "onUnreadable">
+export type SqliteReads = Pick<
+	SqliteDatabase,
+	"lastRead" | "reads" | "count" | "counted" | "stopCount" | "reach" | "onReach" | "onUnreadable"
+>
 
 // The grid's reads of an open database, each named for the interrupt flag: a tile request makes every earlier one
-// stale (the grid asks again for what it still shows once the newer lands), and any grid read stops the count step in
-// flight, so tiles never wait on a chunk. A cell is read once for both of its readers (the grid's own query for a
-// clipped value, the selection bar). A read that failed reaches every onUnreadable listener.
+// stale (answered with no tiles once the newer landed, so the grid asks again for what it still shows), and any grid
+// read stops the count step in flight, so tiles never wait on a chunk. A cell is read once for both of its readers (the
+// grid's own query for a clipped value, the selection bar). A read that failed reaches every onUnreadable listener.
 export function sqliteReads(owned: Pick<SqliteWorker, "run">, interrupt: Int32Array): SqliteReads {
 	let ids = 0
 	let lastRead = 0
@@ -159,8 +165,11 @@ export function sqliteReads(owned: Pick<SqliteWorker, "run">, interrupt: Int32Ar
 	const nextId = (): number => ++ids
 	const unreadable = new Set<() => void>()
 	const reached = new Map<number, number>()
+	const counts = new Map<number, SqliteCount>()
 	const reachListeners = new Set<(table: number, row: number) => void>()
 	const tables = new Map<number, SqliteTableReads>()
+	// Resolves once the newest tile request of any table settled.
+	let newestTiles = Promise.resolve()
 	const watch = <T>(read: Promise<T>): Promise<T> =>
 		read.catch((error: unknown) => {
 			if (isSqliteUnreadable(error)) {
@@ -195,10 +204,24 @@ export function sqliteReads(owned: Pick<SqliteWorker, "run">, interrupt: Int32Ar
 					for (const listener of reachListeners) listener(table, base + furthest)
 				}
 
-				// Every earlier tile request is stale: the grid asks again for what it still shows once this one lands.
+				// Every earlier tile request is stale.
 				Atomics.store(interrupt, INTERRUPT_TILES, id - 1)
 
-				return watch(owned.run(remote => remote.tiles(table, base, coordinates, id)))
+				const answer = watch(owned.run(remote => remote.tiles(table, base, coordinates, id))).catch(async (error: unknown) => {
+					if (!isSqliteInterrupted(error)) throw error
+
+					// Only once the newer request settled: the grid asks again at once, which would stop that one in turn.
+					await newestTiles
+
+					return []
+				})
+
+				newestTiles = answer.then(
+					() => undefined,
+					() => undefined
+				)
+
+				return answer
 			},
 			cell: (base, row, col) => {
 				const key = `${String(base)}:${String(row)}:${String(col)}`
@@ -239,10 +262,17 @@ export function sqliteReads(owned: Pick<SqliteWorker, "run">, interrupt: Int32Ar
 
 			counting = id
 
-			return watch(owned.run(remote => remote.count(table, id, chunk))).finally(() => {
-				if (counting === id) counting = 0
-			})
+			return watch(owned.run(remote => remote.count(table, id, chunk)))
+				.then(count => {
+					if (count !== null) counts.set(table, count)
+
+					return count
+				})
+				.finally(() => {
+					if (counting === id) counting = 0
+				})
 		},
+		counted: table => counts.get(table) ?? null,
 		stopCount: () => {
 			if (counting !== 0) Atomics.store(interrupt, INTERRUPT_COUNT, counting)
 		},

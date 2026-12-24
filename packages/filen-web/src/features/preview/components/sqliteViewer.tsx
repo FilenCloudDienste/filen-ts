@@ -14,11 +14,13 @@ import { sdkApi } from "@/lib/sdk/client"
 import { useOwnedWorker } from "@/lib/workers/ownedWorker"
 import { usePreviewAccessMode, usePreviewOrigin, usePreviewSiblings } from "@/features/preview/lib/accessMode"
 import { cachedSiblings } from "@/features/preview/lib/previewSubtitles"
-import { PreviewLoading, PreviewUnsupportedState } from "@/features/preview/components/previewErrorState"
+import { PreviewErrorState, PreviewLoading, PreviewUnsupportedState } from "@/features/preview/components/previewErrorState"
 import { SqliteTableGrid } from "@/features/preview/components/sqliteTableGrid"
 import type { SqliteBrowseWorkerApi } from "@/features/preview/workers/sqliteBrowse.worker"
-import type { SqliteCellValue, SqliteLabels, SqliteTableInfo } from "@/features/preview/lib/sqliteBrowser"
+import { isSqliteDamaged, type SqliteCellValue, type SqliteLabels, type SqliteTableInfo } from "@/features/preview/lib/sqliteBrowser"
 import {
+	SQLITE_COUNT_CHUNK,
+	SQLITE_GROW_CHUNK,
 	SQLITE_HEX_DUMP_BYTES,
 	SQLITE_INTERRUPT_SLOTS,
 	countChunk,
@@ -27,7 +29,7 @@ import {
 	goToRow,
 	hexDump
 } from "@/features/preview/lib/sqliteBrowse.logic"
-import { SQLITE_WINDOW_ROWS } from "@/features/preview/lib/sqliteSource"
+import { SQLITE_WINDOW_ROWS, type SqliteTableReads } from "@/features/preview/lib/sqliteSource"
 import {
 	SQLITE_COUNT_IDLE_MS,
 	createSqliteWorker,
@@ -53,6 +55,13 @@ type CheckState =
 interface Counted {
 	readonly rows: number
 	readonly exact: boolean
+}
+
+// Why one table's rows, or some of them, cannot be shown.
+type TableFailure = "damaged" | "unreadable"
+
+function tableFailure(error: unknown): TableFailure {
+	return isSqliteDamaged(error) ? "damaged" : "unreadable"
 }
 
 // Opens the database in the viewer's worker once it is up; the bridge and its downloads end with the viewer. `retry`
@@ -122,9 +131,11 @@ function useSqliteOpen(
 
 interface RowCount {
 	readonly counted: Counted | null
+	// Why a step failed: counting ends there.
+	readonly failure: TableFailure | null
 	// Counting every row, as asked (Count).
 	readonly counting: boolean
-	// Null where counting runs by itself to the end (a database read whole) or is done.
+	// Null where counting runs by itself to the end (a database read whole), is done or failed.
 	readonly count: (() => void) | null
 	readonly cancel: () => void
 }
@@ -132,14 +143,22 @@ interface RowCount {
 // The rows of `table`, counted in chunks while the grid is idle; the first (small) chunk at once. A database read whole
 // is counted to the end by itself. One read in ranges is counted only as far as the grid has read (the furthest tile it
 // asked for, or the window it was sent to): its grid grows as it scrolls (gridRows), and its exact count is taken when
-// asked. A step a grid read went ahead of is taken again once the grid is idle.
+// asked. A step a grid read went ahead of is taken again once the grid is idle. A table shown again starts from its last
+// count: the worker counts on from there. A step that meets damage is halved, so the rows before it are still counted.
 function useRowCount(database: SqliteDatabase, table: number | null, base: number): RowCount {
-	const [counts, setCounts] = useState<ReadonlyMap<number, Counted>>(new Map())
+	const [counts, setCounts] = useState<ReadonlyMap<number, Counted>>(() => {
+		const last = table === null ? null : database.counted(table)
+
+		return new Map(table === null || last === null ? [] : [[table, last]])
+	})
+	const [failure, setFailure] = useState<TableFailure | null>(null)
 	const [all, setAll] = useState(false)
 	const [reach, setReach] = useState(() => (table === null ? 0 : database.reach(table)))
-	// The rows counted so far, for the next step's size; -1 before the first.
-	const countedRows = useRef(-1)
 	const known = table === null ? undefined : counts.get(table)
+	// The rows counted so far, for the next step's size; -1 before the first.
+	const countedRows = useRef(known?.rows ?? -1)
+	// The most rows a step covers.
+	const limit = useRef(SQLITE_COUNT_CHUNK)
 	const exact = known?.exact === true
 	const target = !database.ranged || all ? Number.POSITIVE_INFINITY : Math.max(reach, base > 0 ? base + 1 : 0)
 
@@ -154,7 +173,7 @@ function useRowCount(database: SqliteDatabase, table: number | null, base: numbe
 	}, [database, table])
 
 	useEffect(() => {
-		if (table === null || exact) {
+		if (table === null || exact || failure !== null) {
 			return
 		}
 
@@ -162,7 +181,7 @@ function useRowCount(database: SqliteDatabase, table: number | null, base: numbe
 		let timer: ReturnType<typeof setTimeout> | undefined
 		const step = (): void => {
 			const first = countedRows.current < 0
-			const chunk = countChunk(Math.max(0, countedRows.current), target)
+			const chunk = Math.min(limit.current, countChunk(Math.max(0, countedRows.current), target))
 			const idle = performance.now() - database.lastRead()
 
 			if (!first && chunk === 0) return
@@ -188,8 +207,23 @@ function useRowCount(database: SqliteDatabase, table: number | null, base: numbe
 
 					if (!counted.exact) timer = setTimeout(step, 0)
 				},
-				// A failed read reaches the viewer through onUnreadable.
-				() => undefined
+				// A failed read of the file reaches the viewer through onUnreadable too.
+				(error: unknown) => {
+					if (!live) return
+
+					// The first step covers the first tile's rows whatever its chunk.
+					if (first || chunk <= SQLITE_GROW_CHUNK || !isSqliteDamaged(error)) {
+						// The grid still shows the rows its first tile reads before the damage.
+						if (first && isSqliteDamaged(error)) setCounts(previous => new Map(previous).set(table, { rows: 0, exact: false }))
+
+						setFailure(tableFailure(error))
+
+						return
+					}
+
+					limit.current = Math.max(SQLITE_GROW_CHUNK, Math.floor(chunk / 2))
+					timer = setTimeout(step, 0)
+				}
 			)
 		}
 
@@ -199,13 +233,14 @@ function useRowCount(database: SqliteDatabase, table: number | null, base: numbe
 			live = false
 			clearTimeout(timer)
 		}
-	}, [database, table, exact, target])
+	}, [database, table, exact, failure, target])
 
 	return {
 		counted: known ?? null,
-		counting: all && !exact,
+		failure,
+		counting: all && !exact && failure === null,
 		count:
-			database.ranged && !exact && !all
+			database.ranged && !exact && !all && failure === null
 				? () => {
 						setAll(true)
 					}
@@ -370,7 +405,8 @@ function CheckProgress({ check, total }: { check: Extract<CheckState, { status: 
 	)
 }
 
-function GoToRow({ onGo }: { onGo: (row: number) => void }) {
+// `focusGrid` gives the grid the keyboard, and answers whether one was there to take it.
+function GoToRow({ onGo, focusGrid }: { onGo: (row: number) => void; focusGrid: () => boolean }) {
 	const { t } = useTranslation("preview")
 	const [open, setOpen] = useState(false)
 	const [value, setValue] = useState("")
@@ -401,9 +437,15 @@ function GoToRow({ onGo }: { onGo: (row: number) => void }) {
 				const row = Number.parseInt(value, 10)
 
 				if (Number.isSafeInteger(row) && row >= 1) {
-					onGo(row)
-					setOpen(false)
-					setInvalid(false)
+					// The form (with the focus in it) is gone, and the grid of a new window mounted, before the focus moves:
+					// left to the overlay, the arrow keys would turn to the next file.
+					flushSync(() => {
+						onGo(row)
+						setOpen(false)
+						setInvalid(false)
+					})
+
+					if (!focusGrid()) buttonRef.current?.focus()
 				} else {
 					setInvalid(true)
 				}
@@ -533,7 +575,31 @@ function TableView({
 	const browsable = table.kind === "table" && table.columns.length > 0
 	const rowCount = useRowCount(database, browsable ? index : null, base)
 	const counted = rowCount.counted
-	const [reads] = useState(() => database.reads(index))
+	const [tilesFailure, setTilesFailure] = useState<TableFailure | null>(null)
+	const [reads] = useState<SqliteTableReads>(() => {
+		const all = database.reads(index)
+
+		return {
+			// A damaged tile is held as it is, and the grid goes on asking for others; after a request that failed it
+			// asks for none.
+			tiles: (tilesBase, coordinates) =>
+				all.tiles(tilesBase, coordinates).then(
+					tiles => {
+						if (tiles.some(tile => tile.damaged === true)) setTilesFailure("damaged")
+
+						return tiles
+					},
+					(error: unknown) => {
+						setTilesFailure(tableFailure(error))
+
+						throw error
+					}
+				),
+			cell: (cellBase, row, col) => all.cell(cellBase, row, col)
+		}
+	})
+	const failure = rowCount.failure ?? tilesFailure
+	const failureText = failure === null ? null : t(failure === "damaged" ? "previewSqliteDamaged" : "previewSqliteUnreadable")
 	const column = table.columns[active.col]
 
 	useEffect(() => {
@@ -567,6 +633,12 @@ function TableView({
 		else setBase(target.base)
 	}
 
+	const focusGrid = (): boolean => {
+		gridRef.current?.focus()
+
+		return gridRef.current !== null
+	}
+
 	return (
 		<Tabs
 			value={tab}
@@ -587,7 +659,7 @@ function TableView({
 				</TabsList>
 				<span className="min-w-0 truncate text-sm">
 					<span className="font-medium">{table.name}</span>
-					{browsable && counted !== null ? (
+					{browsable && counted !== null && (counted.exact || counted.rows > 0) ? (
 						<span className="text-muted-foreground">
 							{" · "}
 							{counted.exact
@@ -610,7 +682,12 @@ function TableView({
 							onCheck={onCheck}
 						/>
 					)}
-					{browsable && tab === "data" ? <GoToRow onGo={goTo} /> : null}
+					{browsable && tab === "data" && (counted !== null || failure === null) ? (
+						<GoToRow
+							onGo={goTo}
+							focusGrid={focusGrid}
+						/>
+					) : null}
 				</span>
 			</div>
 			<TabsContent
@@ -619,6 +696,14 @@ function TableView({
 			>
 				{browsable && counted !== null ? (
 					<>
+						{failureText !== null ? (
+							<p
+								role="status"
+								className="border-b border-border/50 px-3 py-1.5 text-xs text-destructive"
+							>
+								{failureText}
+							</p>
+						) : null}
 						<SqliteTableGrid
 							key={`${String(index)}:${String(base)}`}
 							name={table.name}
@@ -641,7 +726,11 @@ function TableView({
 						) : null}
 					</>
 				) : browsable ? (
-					<PreviewLoading />
+					failureText !== null ? (
+						<PreviewErrorState message={failureText} />
+					) : (
+						<PreviewLoading />
+					)
 				) : null}
 			</TabsContent>
 			<TabsContent

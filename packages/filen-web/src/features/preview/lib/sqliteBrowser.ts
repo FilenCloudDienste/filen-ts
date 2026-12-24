@@ -22,7 +22,9 @@ import {
 	rowidPaging,
 	schemaKind,
 	tileSql,
+	walkSql,
 	type CellRead,
+	type RowAnchor,
 	type SchemaKind,
 	type SqlKeyValue,
 	type TableColumn,
@@ -62,6 +64,11 @@ export interface SqliteSchema {
 export interface SqliteCount {
 	readonly rows: number
 	readonly exact: boolean
+}
+
+// `damaged`: the tile met damage, and holds only its rows read before it.
+export interface SqliteTile extends SheetTile {
+	readonly damaged?: true
 }
 
 export type SqliteCheck = "ok" | "damaged" | "cancelled"
@@ -104,6 +111,8 @@ interface TableState {
 	counted: number
 	next: readonly SqlKeyValue[] | null
 	done: boolean
+	// The first row no walk reaches, for the damage before it; Infinity while none is known.
+	unreachable: number
 }
 
 // How the database reaches sqlite: ranged through the VFS, or whole in sqlite's own memory.
@@ -150,12 +159,25 @@ export class SqliteUnreadable extends Error {
 	}
 }
 
+// The file's own pages are damaged: sqlite met it while reading one table, so the others may still read.
+export class SqliteDamaged extends Error {
+	constructor(message: string) {
+		super(message)
+
+		this.name = "SqliteDamaged"
+	}
+}
+
 export function isSqliteInterrupted(error: unknown): boolean {
 	return error instanceof Error && error.name === "SqliteInterrupted"
 }
 
 export function isSqliteUnreadable(error: unknown): boolean {
 	return error instanceof Error && error.name === "SqliteUnreadable"
+}
+
+export function isSqliteDamaged(error: unknown): boolean {
+	return error instanceof Error && error.name === "SqliteDamaged"
 }
 
 type RequestKind = "tiles" | "count" | "cell"
@@ -381,7 +403,15 @@ export class SqliteBrowser {
 							}
 						: rowidPaging(columns)
 
-			tables.push({ info: { name, kind, sql, columns }, paging, anchors: new AnchorIndex(), counted: 0, next: null, done: false })
+			tables.push({
+				info: { name, kind, sql, columns },
+				paging,
+				anchors: new AnchorIndex(),
+				counted: 0,
+				next: null,
+				done: false,
+				unreachable: Infinity
+			})
 		}
 
 		return tables
@@ -407,7 +437,8 @@ export class SqliteBrowser {
 	}
 
 	// Runs `run` as request `id` of `kind`. A request the flag marks stale (before or while it runs) rejects with
-	// SqliteInterrupted; one a failed read of the file stopped, with SqliteUnreadable.
+	// SqliteInterrupted; one a failed read of the file stopped, with SqliteUnreadable; one that met damage, with
+	// SqliteDamaged. Any other error of the engine (a value too large, a collation it lacks) is its own.
 	private request<T>(kind: RequestKind, id: number, run: () => T): T {
 		if (this.isStale(kind, id)) throw new SqliteInterrupted()
 
@@ -422,11 +453,24 @@ export class SqliteBrowser {
 			// The progress handler set it meanwhile.
 			if (this.wasStopped()) throw new SqliteInterrupted()
 			if (this.file?.failed === true) throw new SqliteUnreadable(sqlError(error))
+			if (this.isDamage(error)) throw new SqliteDamaged(sqlError(error))
 
 			throw error
 		} finally {
 			this.current = null
 		}
+	}
+
+	private isDamage(error: unknown): boolean {
+		const { capi, SQLite3Error } = this.sqlite3
+
+		// A failed read of the file is never its damage.
+		if (this.file?.failed === true || !(error instanceof SQLite3Error)) return false
+
+		// The low byte is the primary result code.
+		const code = error.resultCode & 0xff
+
+		return code === capi.SQLITE_CORRUPT || code === capi.SQLITE_NOTADB
 	}
 
 	private statement<T>(sql: string, bind: readonly SqlValue[], read: (statement: PreparedStatement) => T): T {
@@ -485,12 +529,13 @@ export class SqliteBrowser {
 		})
 	}
 
-	// Tiles of a table's grid, its first row the column names; grid row g ≥ 1 is data row `base + g - 1`.
-	tiles(index: number, base: number, coordinates: Uint32Array, id: number): SheetTile[] {
+	// Tiles of a table's grid, its first row the column names; grid row g ≥ 1 is data row `base + g - 1`. Damage is
+	// named per tile, so the readable tiles asked for with it still arrive.
+	tiles(index: number, base: number, coordinates: Uint32Array, id: number): SqliteTile[] {
 		const table = this.table(index)
 
 		return this.request("tiles", id, () => {
-			const tiles: SheetTile[] = []
+			const tiles: SqliteTile[] = []
 
 			for (let at = 0; at + 1 < coordinates.length; at += 2) {
 				tiles.push(this.tile(table, base, coordinates[at] ?? 0, coordinates[at + 1] ?? 0))
@@ -500,7 +545,7 @@ export class SqliteBrowser {
 		})
 	}
 
-	private tile(table: TableState, base: number, tileRow: number, tileCol: number): SheetTile {
+	private tile(table: TableState, base: number, tileRow: number, tileCol: number): SqliteTile {
 		const { info, paging } = table
 		const firstCol = tileCol * SQLITE_TILE_COLS
 		const columns = info.columns.slice(firstCol, firstCol + SQLITE_TILE_COLS).map(column => column.name)
@@ -517,8 +562,9 @@ export class SqliteBrowser {
 
 		const firstData = base + gridRow - 1
 		const count = firstGridRow + SQLITE_TILE_ROWS - gridRow
+		let damaged = firstData >= table.unreachable
 
-		if (columns.length > 0) {
+		if (columns.length > 0 && !damaged) {
 			const anchor = paging.kind === "keyset" ? table.anchors.before(firstData) : null
 			const skip = firstData - (anchor?.index ?? 0)
 			const sql = tileSql(info.name, paging, columns, anchor !== null, skip, count)
@@ -526,34 +572,72 @@ export class SqliteBrowser {
 			let fetched = 0
 			const last: { key: SqlKeyValue[] | null } = { key: null }
 
-			this.statement(sql, anchor?.key ?? [], statement => {
-				while (statement.step()) {
-					const row = gridRow + fetched
+			try {
+				this.statement(sql, anchor?.key ?? [], statement => {
+					while (statement.step()) {
+						const row = gridRow + fetched
 
-					for (let c = 0; c < columns.length; c++) {
-						this.addCell(builder, row, c, {
-							type: sqlText(statement.get(c * 3)),
-							bytes: Number(statement.get(c * 3 + 1) ?? 0),
-							value: keyValue(statement.get(c * 3 + 2))
-						})
+						for (let c = 0; c < columns.length; c++) {
+							this.addCell(builder, row, c, {
+								type: sqlText(statement.get(c * 3)),
+								bytes: Number(statement.get(c * 3 + 1) ?? 0),
+								value: keyValue(statement.get(c * 3 + 2))
+							})
+						}
+
+						if (keyCount > 0) {
+							const key: SqlKeyValue[] = []
+
+							for (let k = 0; k < keyCount; k++) key.push(keyValue(statement.get(columns.length * 3 + k)))
+
+							last.key = key
+						}
+
+						fetched++
 					}
+				})
+			} catch (error) {
+				// Any other failure is the whole request's.
+				if (!this.isDamage(error)) throw error
 
-					if (keyCount > 0) {
-						const key: SqlKeyValue[] = []
+				damaged = true
 
-						for (let k = 0; k < keyCount; k++) key.push(keyValue(statement.get(columns.length * 3 + k)))
-
-						last.key = key
-					}
-
-					fetched++
-				}
-			})
+				if (fetched === 0 && skip > 0 && paging.kind === "keyset") this.walk(table, paging.key, anchor, firstData)
+			}
 
 			if (last.key !== null) table.anchors.add({ index: firstData + fetched, key: last.key })
 		}
 
-		return builder.build(0, tileRow, tileCol)
+		const tile = builder.build(0, tileRow, tileCol)
+
+		return damaged ? { ...tile, damaged } : tile
+	}
+
+	// Walks from `anchor` to row `end` by the keys alone, after a tile there met damage before its first row: either the
+	// walk itself meets it, and no row from there on is asked for again, or it leaves an anchor at `end`. So the way there
+	// is never read once per tile.
+	private walk(table: TableState, key: readonly string[], anchor: RowAnchor | null, end: number): void {
+		const start = anchor?.index ?? 0
+		const last: { anchor: RowAnchor | null } = { anchor: null }
+		let read = 0
+
+		try {
+			this.statement(walkSql(table.info.name, key, anchor !== null, end - start), anchor?.key ?? [], statement => {
+				while (statement.step()) {
+					read++
+
+					if (read % SQLITE_TILE_ROWS === 0 || start + read === end) {
+						last.anchor = { index: start + read, key: key.map((_, k) => keyValue(statement.get(k))) }
+					}
+				}
+			})
+		} catch (error) {
+			if (!this.isDamage(error)) throw error
+
+			table.unreachable = start + read
+		}
+
+		if (last.anchor !== null) table.anchors.add(last.anchor)
 	}
 
 	private addCell(builder: TileBuilder, row: number, col: number, cell: CellRead): void {
@@ -588,6 +672,9 @@ export class SqliteBrowser {
 
 		return this.request("cell", id, () => {
 			const dataRow = base + gridRow - 1
+
+			if (dataRow >= table.unreachable) throw new SqliteDamaged("past the damage")
+
 			const anchor = table.paging.kind === "keyset" ? table.anchors.before(dataRow) : null
 			const skip = dataRow - (anchor?.index ?? 0)
 
