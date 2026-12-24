@@ -12,6 +12,7 @@ import type { SheetGridModel } from "@filen/office/react/sheet"
 import { DocxStylesPane, StylePreviewLabel } from "@/features/preview/components/docxStyles"
 import { CellStylesPane } from "@/features/spreadsheet/toolbar/cellStyles"
 import { ribbonSnapshot } from "@/tests/docxRibbonHarness"
+import { stubElementSize } from "@/tests/stubElementSize"
 
 // The Styles pane and its dialog over a document's own style definitions (an editing session without pages: the pane
 // reads definitions only), and the spreadsheet's pane where they share their rows' look.
@@ -214,6 +215,7 @@ describe("the spreadsheet styles pane", () => {
 			subscribe: () => () => undefined,
 			session: { query: () => Promise.resolve({ styles, current: null }) }
 		} as unknown as SheetGridModel
+		const restore = stubElementSize({ clientHeight: 400, clientWidth: 300 })
 
 		render(
 			<CellStylesPane
@@ -225,6 +227,7 @@ describe("the spreadsheet styles pane", () => {
 
 		const button = await screen.findByRole("button", { name: "Mine actions" })
 
+		restore()
 		expect(button.className).toContain("pointer-coarse:opacity-100")
 	})
 })

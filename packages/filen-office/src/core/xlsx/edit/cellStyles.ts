@@ -1,5 +1,13 @@
 import { cellStyleNameProblem, type SheetCellStyleEntry, type SheetCellStyleGroup } from "../../sheet/style/cellStyles"
-import { SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetCell, type SheetId, type SheetRange, type SheetRefusal } from "../../sheet/protocol"
+import {
+	SHEET_MAX_COLS,
+	SHEET_MAX_ROWS,
+	type SheetCell,
+	type SheetId,
+	type SheetQueryMap,
+	type SheetRange,
+	type SheetRefusal
+} from "../../sheet/protocol"
 import { defineSheetFeature, type SheetChangeSink, type SheetEditStep, type SheetHandled } from "../../sheet/registry"
 import { SheetStyles } from "../../sheet/style/resolve"
 import type { Slicing } from "../../slicing"
@@ -264,32 +272,46 @@ interface Built {
 	readonly cellStyles: readonly XlsxCellStyle[]
 	readonly records: number
 	readonly entries: readonly SheetCellStyleEntry[]
+	readonly unlisted: readonly string[]
+	readonly revision: number
 }
 
 const built = new WeakMap<XlsxDocument, Built>()
+// Counted over every document, so no two lists share one.
+let revisions = 0
+
+function builtList(document: XlsxDocument): Built {
+	const styles = document.workbook.styles
+	const held = built.get(document)
+
+	if (held !== undefined && held.cellStyles === styles.cellStyles && held.records === styles.cellStyleXfs.length) return held
+
+	const next = {
+		cellStyles: styles.cellStyles,
+		records: styles.cellStyleXfs.length,
+		...buildList(document),
+		revision: ++revisions
+	}
+
+	built.set(document, next)
+
+	return next
+}
 
 // cellStyle.list: Normal, the built-in styles (the workbook's definition of one it holds), then its own.
 export function listCellStyles(
 	document: XlsxDocument,
-	cell: SheetCell
-): {
-	readonly styles: readonly SheetCellStyleEntry[]
-	readonly current: string | null
-} {
-	const styles = document.workbook.styles
-	const held = built.get(document)
+	request: SheetQueryMap["cellStyle.list"]["request"]
+): SheetQueryMap["cellStyle.list"]["result"] {
+	const { entries, unlisted, revision } = builtList(document)
+	const current = currentStyle(document, request)
 
-	if (held !== undefined && held.cellStyles === styles.cellStyles && held.records === styles.cellStyleXfs.length)
-		return { styles: held.entries, current: currentStyle(document, cell) }
-
-	const entries = buildList(document)
-
-	built.set(document, { cellStyles: styles.cellStyles, records: styles.cellStyleXfs.length, entries })
-
-	return { styles: entries, current: currentStyle(document, cell) }
+	return request.revision === revision
+		? { styles: [], unlisted: [], current, revision }
+		: { styles: entries, unlisted, current, revision }
 }
 
-function buildList(document: XlsxDocument): SheetCellStyleEntry[] {
+function buildList(document: XlsxDocument): Pick<Built, "entries" | "unlisted"> {
 	const styles = document.workbook.styles
 	const normal = normalOf(styles)
 	// Scratch records the looks resolve through: the workbook's, then those of built-in styles it lacks.
@@ -300,11 +322,16 @@ function buildList(document: XlsxDocument): SheetCellStyleEntry[] {
 	const rows: { name: string; builtinId?: number; group: SheetCellStyleGroup; numFmt: string; defined: boolean }[] = []
 	const push = <T>(list: T[], record: T): number => list.push(record) - 1
 	const listed = new Set<XlsxCellStyle>()
+	const unlisted: string[] = []
 	const codeOf = (xf: XlsxXf): string => styles.numberFormat(xf.numFmtId) ?? "General"
 
 	const normalStyle = normal.index < 0 ? undefined : styles.cellStyles[normal.index]
 
-	if (normalStyle !== undefined) listed.add(normalStyle)
+	if (normalStyle !== undefined) {
+		listed.add(normalStyle)
+
+		if (nameKey(normalStyle.name) !== "normal") unlisted.push("Normal")
+	}
 
 	xfs.push(normal.xf)
 	rows.push({ name: normalStyle?.name ?? "Normal", builtinId: 0, group: "goodBadNeutral", numFmt: codeOf(normal.xf), defined: true })
@@ -315,6 +342,9 @@ function buildList(document: XlsxDocument): SheetCellStyleEntry[] {
 
 		if (defined !== undefined && xf !== undefined) {
 			listed.add(defined)
+
+			if (nameKey(defined.name) !== nameKey(builtin.name)) unlisted.push(builtin.name)
+
 			xfs.push(xf)
 			rows.push({ name: defined.name, builtinId: builtin.builtinId, group: builtin.group, numFmt: codeOf(xf), defined: true })
 			continue
@@ -340,9 +370,13 @@ function buildList(document: XlsxDocument): SheetCellStyleEntry[] {
 	for (const style of styles.cellStyles) {
 		const xf = styles.cellStyleXfs[style.xfId]
 
+		if (listed.has(style)) continue
+
 		// Built-in styles the gallery does not offer (outline levels, hyperlinks, emphasis) stay out, as Excel's does.
-		if (listed.has(style) || xf === undefined || style.hidden === true) continue
-		if (style.builtinId !== undefined && !BUILTIN_IDS.has(style.builtinId)) continue
+		if (xf === undefined || style.hidden === true || (style.builtinId !== undefined && !BUILTIN_IDS.has(style.builtinId))) {
+			unlisted.push(style.name)
+			continue
+		}
 
 		xfs.push(xf)
 		rows.push({ name: style.name, group: "custom", numFmt: codeOf(xf), defined: true })
@@ -352,7 +386,8 @@ function buildList(document: XlsxDocument): SheetCellStyleEntry[] {
 		{ numFmts: styles.numFmts, fonts, fills, borders, cellStyleXfs: [], cellXfs: xfs, indexedColors: styles.indexedColors },
 		document.workbook.theme
 	)
-	return rows.map((row, k) => ({ ...row, look: looks.renderStyle(k) }))
+
+	return { entries: rows.map((row, k) => ({ ...row, look: looks.renderStyle(k) })), unlisted }
 }
 
 // The named style of a cell's format.

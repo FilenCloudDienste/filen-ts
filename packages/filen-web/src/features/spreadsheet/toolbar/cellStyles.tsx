@@ -1,5 +1,6 @@
-import { useEffect, useState, type SubmitEvent } from "react"
+import { useEffect, useLayoutEffect, useRef, useState, type SubmitEvent } from "react"
 import { useTranslation } from "react-i18next"
+import { defaultRangeExtractor } from "@tanstack/virtual-core"
 import { EllipsisIcon, PaletteIcon, PlusIcon, SearchIcon, XIcon } from "lucide-react"
 import type { SheetCellStyleEntry } from "@filen/office/core/sheet"
 import type { SheetGridModel } from "@filen/office/react/sheet"
@@ -31,6 +32,7 @@ import {
 	styleSwatchCss
 } from "@/features/spreadsheet/toolbar/cellStyles.logic"
 import { setCellStylesPaneOpen, useCellStylesPaneOpen } from "@/features/spreadsheet/toolbar/cellStylesState"
+import { useVirtualList, withActiveRow } from "@/lib/virtualList"
 
 // Excel's Home > Cell Styles gallery and Calc's Styles sidebar: the workbook's named styles and Excel's built-in ones,
 // each shown in its own look; a press applies one to the selection, New cell style makes one from the active cell,
@@ -38,18 +40,31 @@ import { setCellStylesPaneOpen, useCellStylesPaneOpen } from "@/features/spreads
 
 const LIST_FIELDS = ["sheet", "selection", "state"] as const
 
+// Fits the tallest swatch (its 20px line and padding, 3px borders above and below) in its button.
+const ROW_HEIGHT = 38
+const OVERSCAN = 8
+
 interface StyleList {
 	readonly styles: readonly SheetCellStyleEntry[]
-	readonly current: string | null
+	// The names a new style cannot take that no entry has.
+	readonly unlisted: readonly string[]
 }
 
-// The styles and the active cell's, asked while `wanted` and again when the active cell or the workbook changes.
-function useCellStyleList(model: SheetGridModel, wanted: boolean): StyleList | undefined {
+const NO_LIST: StyleList = { styles: [], unlisted: [] }
+
+// The styles (undefined until read) and the active cell's, asked while `wanted` and again when the active cell or the
+// workbook changes. The list stays the same object until its styles change.
+function useCellStyleList(
+	model: SheetGridModel,
+	wanted: boolean
+): { readonly list: StyleList | undefined; readonly current: string | null } {
 	const grid = useGridFields(model, LIST_FIELDS)
 	const { sheet } = grid
 	const { row, col } = grid.selection.active
 	const version = grid.state.version
 	const [list, setList] = useState<StyleList | undefined>(undefined)
+	const [current, setCurrent] = useState<string | null>(null)
+	const heldRef = useRef<{ readonly model: SheetGridModel; readonly revision: number } | null>(null)
 
 	useEffect(() => {
 		if (!wanted) {
@@ -57,12 +72,20 @@ function useCellStyleList(model: SheetGridModel, wanted: boolean): StyleList | u
 		}
 
 		let live = true
+		const held = heldRef.current?.model === model ? heldRef.current.revision : null
 
-		model.session.query("cellStyle.list", { sheet, row, col }).then(
+		model.session.query("cellStyle.list", { sheet, row, col, ...(held !== null && { revision: held }) }).then(
 			result => {
-				if (live) {
-					setList(result)
+				if (!live) {
+					return
 				}
+
+				if (result.revision !== held) {
+					heldRef.current = { model, revision: result.revision }
+					setList({ styles: result.styles, unlisted: result.unlisted })
+				}
+
+				setCurrent(result.current)
 			},
 			() => undefined
 		)
@@ -72,7 +95,7 @@ function useCellStyleList(model: SheetGridModel, wanted: boolean): StyleList | u
 		}
 	}, [model, sheet, row, col, version, wanted])
 
-	return wanted ? list : undefined
+	return { list: wanted ? list : undefined, current }
 }
 
 function applyStyle(model: SheetGridModel, name: string): void {
@@ -106,7 +129,7 @@ export function CellStylesMenu({ model, disabled }: { model: SheetGridModel; dis
 	const { t } = useTranslation("preview")
 	const [open, setOpen] = useState(false)
 	const [creating, setCreating] = useState(false)
-	const list = useCellStyleList(model, (open || creating) && !disabled)
+	const { list, current } = useCellStyleList(model, (open || creating) && !disabled)
 	const paneOpen = useCellStylesPaneOpen(model)
 
 	return (
@@ -133,7 +156,7 @@ export function CellStylesMenu({ model, disabled }: { model: SheetGridModel; dis
 									<DropdownMenuItem
 										key={`${style.name}:${String(index)}`}
 										title={style.name}
-										className={cn("min-w-0 p-0.5", list?.current === style.name && "ring-2 ring-ring")}
+										className={cn("min-w-0 p-0.5", current === style.name && "ring-2 ring-ring")}
 										onClick={() => {
 											applyStyle(model, style.name)
 										}}
@@ -170,7 +193,7 @@ export function CellStylesMenu({ model, disabled }: { model: SheetGridModel; dis
 			</DropdownMenu>
 			<NewCellStyleDialog
 				open={creating && list !== undefined}
-				styles={list?.styles ?? []}
+				list={list ?? NO_LIST}
 				onClose={() => {
 					setCreating(false)
 				}}
@@ -186,12 +209,12 @@ export function CellStylesMenu({ model, disabled }: { model: SheetGridModel; dis
 // Excel's Style dialog for a new style by example: its name (a style's own refused).
 function NewCellStyleDialog({
 	open,
-	styles,
+	list,
 	onClose,
 	onCreate
 }: {
 	open: boolean
-	styles: readonly SheetCellStyleEntry[]
+	list: StyleList
 	onClose: () => void
 	onCreate: (name: string) => void
 }) {
@@ -216,21 +239,23 @@ function NewCellStyleDialog({
 
 				const name = new FormData(event.currentTarget as HTMLFormElement).get("name")
 
-				if (typeof name === "string" && styleNameProblem(name, styles) === null) {
+				if (typeof name === "string" && styleNameProblem(name, list.styles, list.unlisted) === null) {
 					onCreate(name.trim())
 				}
 			}}
 		>
-			{open ? <NewStyleName styles={styles} /> : null}
+			{open ? <NewStyleName list={list} /> : null}
 		</FormDialog>
 	)
 }
 
 // Mounted per opening, so it starts from the suggested name each time.
-function NewStyleName({ styles }: { styles: readonly SheetCellStyleEntry[] }) {
+function NewStyleName({ list }: { list: StyleList }) {
 	const { t } = useTranslation("preview")
-	const [name, setName] = useState(() => newStyleName(styles, number => t("previewSheetCellStyleNameDefault", { number })))
-	const problem = styleNameProblem(name, styles)
+	const [name, setName] = useState(() =>
+		newStyleName(list.styles, number => t("previewSheetCellStyleNameDefault", { number }), list.unlisted)
+	)
+	const problem = styleNameProblem(name, list.styles, list.unlisted)
 
 	return (
 		<FieldGroup>
@@ -258,11 +283,9 @@ function NewStyleName({ styles }: { styles: readonly SheetCellStyleEntry[] }) {
 // The Styles pane beside the grid: every style filtered by name, the active cell's marked.
 export function CellStylesPane({ model, canEdit, onClose }: { model: SheetGridModel; canEdit: boolean; onClose: () => void }) {
 	const { t } = useTranslation("preview")
-	const list = useCellStyleList(model, true)
+	const { list, current } = useCellStyleList(model, true)
 	const [query, setQuery] = useState("")
 	const [creating, setCreating] = useState(false)
-	const styles = list?.styles ?? []
-	const shown = filterStyles(styles, query)
 
 	return (
 		<aside
@@ -295,28 +318,13 @@ export function CellStylesPane({ model, canEdit, onClose }: { model: SheetGridMo
 					}}
 				/>
 			</div>
-			<ul
-				aria-label={t("previewSheetCellStyles")}
-				className="min-h-0 flex-1 overflow-y-auto px-1.5 pb-2"
-			>
-				{list !== undefined && shown.length === 0 ? (
-					<li className="px-2 py-1.5 text-sm text-muted-foreground">{t("previewSheetCellStylesNone")}</li>
-				) : null}
-				{shown.map((style, index) => (
-					<CellStyleRow
-						key={`${style.name}:${String(index)}`}
-						style={style}
-						current={list?.current === style.name}
-						canEdit={canEdit}
-						onApply={() => {
-							applyStyle(model, style.name)
-						}}
-						onUpdate={() => {
-							defineStyle(model, style.name)
-						}}
-					/>
-				))}
-			</ul>
+			<StyleRows
+				model={model}
+				styles={list?.styles}
+				current={current}
+				query={query}
+				canEdit={canEdit}
+			/>
 			<div className="shrink-0 border-t px-3 py-2">
 				<Button
 					variant="outline"
@@ -333,7 +341,7 @@ export function CellStylesPane({ model, canEdit, onClose }: { model: SheetGridMo
 			</div>
 			<NewCellStyleDialog
 				open={creating}
-				styles={styles}
+				list={list ?? NO_LIST}
 				onClose={() => {
 					setCreating(false)
 				}}
@@ -346,29 +354,114 @@ export function CellStylesPane({ model, canEdit, onClose }: { model: SheetGridMo
 	)
 }
 
+// The styles the filter keeps as a window over fixed-height rows: a workbook that collected styles from others holds
+// thousands. The row last focused stays mounted, so its menu stays open as the list scrolls.
+function StyleRows({
+	model,
+	styles,
+	current,
+	query,
+	canEdit
+}: {
+	model: SheetGridModel
+	// undefined while the styles are being read.
+	styles: readonly SheetCellStyleEntry[] | undefined
+	current: string | null
+	query: string
+	canEdit: boolean
+}) {
+	const { t } = useTranslation("preview")
+	const scrollRef = useRef<HTMLDivElement>(null)
+	const [focusedIndex, setFocusedIndex] = useState(-1)
+	const shown = filterStyles(styles ?? NO_LIST.styles, query)
+	const list = useVirtualList({
+		count: shown.length,
+		getScrollElement: () => scrollRef.current,
+		estimateSize: () => ROW_HEIGHT,
+		overscan: OVERSCAN,
+		getItemKey: index => `${shown[index]?.name ?? ""}:${String(index)}`,
+		rangeExtractor: range => withActiveRow(defaultRangeExtractor(range), focusedIndex, range.count)
+	})
+
+	// The matches start at the top of the list.
+	useLayoutEffect(() => {
+		if (scrollRef.current !== null) scrollRef.current.scrollTop = 0
+	}, [query])
+
+	return (
+		<div
+			ref={scrollRef}
+			className="min-h-0 flex-1 overflow-y-auto px-1.5 pb-2"
+		>
+			<ul
+				aria-label={t("previewSheetCellStyles")}
+				className="relative"
+				style={shown.length === 0 ? undefined : { height: list.totalSize }}
+			>
+				{styles !== undefined && shown.length === 0 ? (
+					<li className="px-2 py-1.5 text-sm text-muted-foreground">{t("previewSheetCellStylesNone")}</li>
+				) : null}
+				{list.virtualItems.map(item => {
+					const style = shown[item.index]
+
+					return style === undefined ? null : (
+						<CellStyleRow
+							key={item.key}
+							model={model}
+							style={style}
+							current={current === style.name}
+							canEdit={canEdit}
+							index={item.index}
+							count={shown.length}
+							top={item.start}
+							onFocus={setFocusedIndex}
+						/>
+					)
+				})}
+			</ul>
+		</div>
+	)
+}
+
 function CellStyleRow({
+	model,
 	style,
 	current,
 	canEdit,
-	onApply,
-	onUpdate
+	index,
+	count,
+	top,
+	onFocus
 }: {
+	model: SheetGridModel
 	style: SheetCellStyleEntry
 	current: boolean
 	canEdit: boolean
-	onApply: () => void
-	onUpdate: () => void
+	index: number
+	count: number
+	top: number
+	onFocus: (index: number) => void
 }) {
 	const { t } = useTranslation("preview")
 
 	return (
-		<li className={cn("group flex items-center gap-1 rounded-md", current && "bg-accent")}>
+		<li
+			aria-posinset={index + 1}
+			aria-setsize={count}
+			className={cn("group absolute inset-x-0 flex items-center gap-1 rounded-md", current && "bg-accent")}
+			style={{ top, height: ROW_HEIGHT }}
+			onFocus={() => {
+				onFocus(index)
+			}}
+		>
 			<button
 				type="button"
 				aria-current={current ? "true" : undefined}
 				disabled={!canEdit}
-				className="flex min-w-0 flex-1 items-center rounded-md px-1 py-1 text-left text-sm hover:bg-muted disabled:opacity-50"
-				onClick={onApply}
+				className="flex min-w-0 flex-1 items-center self-stretch rounded-md px-1 text-left text-sm hover:bg-muted disabled:opacity-50"
+				onClick={() => {
+					applyStyle(model, style.name)
+				}}
 			>
 				<StyleSwatch style={style} />
 			</button>
@@ -388,7 +481,13 @@ function CellStyleRow({
 						<EllipsisIcon />
 					</DropdownMenuTrigger>
 					<DropdownMenuContent data-preview-surface>
-						<DropdownMenuItem onClick={onUpdate}>{t("previewSheetCellStyleUpdate")}</DropdownMenuItem>
+						<DropdownMenuItem
+							onClick={() => {
+								defineStyle(model, style.name)
+							}}
+						>
+							{t("previewSheetCellStyleUpdate")}
+						</DropdownMenuItem>
 					</DropdownMenuContent>
 				</DropdownMenu>
 			) : null}

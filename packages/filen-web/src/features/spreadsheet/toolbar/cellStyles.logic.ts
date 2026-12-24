@@ -38,7 +38,8 @@ export function filterStyles(styles: readonly SheetCellStyleEntry[], query: stri
 	return wanted === "" ? styles : styles.filter(style => style.name.toLowerCase().includes(wanted))
 }
 
-function borderCss(line: SheetBorderLine | undefined): string | undefined {
+// An automatic (black) line follows the grid's: the app's text colour, black on a fill.
+function borderCss(line: SheetBorderLine | undefined, filled: boolean): string | undefined {
 	if (line === undefined) {
 		return undefined
 	}
@@ -46,7 +47,7 @@ function borderCss(line: SheetBorderLine | undefined): string | undefined {
 	const width = line.style === "thick" ? 3 : line.style === "medium" || line.style === "double" ? 2 : 1
 	const kind = line.style === "double" ? "double" : line.style.includes("dash") ? "dashed" : line.style === "dotted" ? "dotted" : "solid"
 
-	return `${String(line.style === "double" ? 3 : width)}px ${kind} ${cssColor(line.color)}`
+	return `${String(line.style === "double" ? 3 : width)}px ${kind} ${line.color === 0 && !filled ? "var(--foreground)" : cssColor(line.color)}`
 }
 
 // How a swatch shows a style: its font's weight, slant, lines and colour, its fill and borders, its size bounded
@@ -64,10 +65,10 @@ export function styleSwatchCss(look: SheetRenderStyle): CSSProperties {
 		...(filled ? { color: cssColor(look.color ?? 0) } : look.color !== undefined && { color: legibleColor(cssColor(look.color)) }),
 		...(look.fill !== undefined && { backgroundColor: cssColor(look.fill) }),
 		...(look.pattern !== undefined && { backgroundColor: cssColor(look.pattern.background) }),
-		...(look.top !== undefined && { borderTop: borderCss(look.top) }),
-		...(look.right !== undefined && { borderRight: borderCss(look.right) }),
-		...(look.bottom !== undefined && { borderBottom: borderCss(look.bottom) }),
-		...(look.left !== undefined && { borderLeft: borderCss(look.left) })
+		...(look.top !== undefined && { borderTop: borderCss(look.top, filled) }),
+		...(look.right !== undefined && { borderRight: borderCss(look.right, filled) }),
+		...(look.bottom !== undefined && { borderBottom: borderCss(look.bottom, filled) }),
+		...(look.left !== undefined && { borderLeft: borderCss(look.left, filled) })
 	}
 }
 
@@ -76,10 +77,11 @@ function nameKey(name: string): string {
 }
 
 // Why a new style may not take the name (null when it may): what the workbook refuses (none, too long, a character
-// it cannot hold), or another style's.
+// it cannot hold), or another style's, `unlisted` being the names the list leaves out.
 export function styleNameProblem(
 	name: string,
-	styles: readonly SheetCellStyleEntry[]
+	styles: readonly SheetCellStyleEntry[],
+	unlisted: readonly string[] = []
 ): "empty" | "tooLong" | "unwritable" | "taken" | null {
 	const problem = cellStyleNameProblem(name)
 
@@ -89,15 +91,19 @@ export function styleNameProblem(
 
 	const key = nameKey(name)
 
-	return styles.some(style => nameKey(style.name) === key) ? "taken" : null
+	return styles.some(style => nameKey(style.name) === key) || unlisted.some(other => nameKey(other) === key) ? "taken" : null
 }
 
 // Excel's suggestion for a new style: "Style 1", the first number no style has.
-export function newStyleName(styles: readonly SheetCellStyleEntry[], label: (number: number) => string): string {
+export function newStyleName(
+	styles: readonly SheetCellStyleEntry[],
+	label: (number: number) => string,
+	unlisted: readonly string[] = []
+): string {
 	for (let number = 1; ; number++) {
 		const name = label(number)
 
-		if (styleNameProblem(name, styles) === null) {
+		if (styleNameProblem(name, styles, unlisted) === null) {
 			return name
 		}
 	}

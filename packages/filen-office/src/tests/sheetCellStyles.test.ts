@@ -78,6 +78,49 @@ describe("the cell styles list", () => {
 		expect((await list(session, 0, 1)).current).toBe("Normal")
 		session.close()
 	})
+
+	it("leaves the styles out for a caller holding their revision, and sends them once they change", async () => {
+		const { session } = await openFixture(BOOK)
+		const held = await list(session)
+		const ask = (revision: number, col = 0) => session.query("cellStyle.list", { sheet: 0, row: 0, col, revision })
+
+		expect(await ask(held.revision, 2)).toEqual({ styles: [], unlisted: [], current: "Mine", revision: held.revision })
+
+		changeOf(await session.command({ type: "cellStyle.define", sheet: 0, row: 1, col: 0, name: "Mine" }))
+
+		const redefined = await ask(held.revision)
+
+		expect(redefined.revision).not.toBe(held.revision)
+		expect(redefined.styles.find(style => style.name === "Mine")?.look.fill).toBe(0xff0000)
+
+		changeOf(await session.undo())
+
+		const undone = await ask(redefined.revision)
+
+		expect(undone.styles).toEqual(held.styles)
+		expect((await ask(undone.revision)).styles).toEqual([])
+		session.close()
+	})
+
+	it("names the workbook's styles it does not offer, and built-in ones the file calls otherwise", async () => {
+		const { session } = await openFixture({
+			...BOOK,
+			styles: BOOK.styles.replace(
+				/<cellStyles.*<\/cellStyles>/u,
+				'<cellStyles count="5"><cellStyle name="Standard" xfId="0" builtinId="0"/><cellStyle name="Link" xfId="1" builtinId="8"/>' +
+					'<cellStyle name="Secret" xfId="1" hidden="1"/><cellStyle name="Gut" xfId="1" builtinId="26"/>' +
+					'<cellStyle name="percent" xfId="1" builtinId="5"/></cellStyles>'
+			)
+		})
+		const { styles, unlisted } = await list(session)
+		const names = styles.map(style => style.name)
+
+		expect(names).toEqual(expect.arrayContaining(["Standard", "Gut", "percent"]))
+		expect(names).not.toEqual(expect.arrayContaining(["Link"]))
+		expect(names).not.toEqual(expect.arrayContaining(["Secret"]))
+		expect([...unlisted].sort()).toEqual(["Good", "Link", "Normal", "Secret"])
+		session.close()
+	})
 })
 
 describe("applying a cell style", () => {

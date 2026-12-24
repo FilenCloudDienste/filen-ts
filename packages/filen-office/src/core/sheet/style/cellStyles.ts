@@ -48,10 +48,17 @@ declare module "../protocol" {
 
 	interface SheetQueryMap {
 		// Every style the gallery offers, in its order, and the style of the cell at row/col (null when it has none
-		// the workbook names).
+		// the workbook names). `unlisted` are the names a new style cannot take although no entry has them: the
+		// workbook's styles the gallery leaves out, and a built-in style's own name where the file calls it otherwise.
+		// A caller holding `revision` gets both lists empty while they are as it has them.
 		"cellStyle.list": {
-			request: { readonly sheet: SheetId; readonly row: number; readonly col: number }
-			result: { readonly styles: readonly SheetCellStyleEntry[]; readonly current: string | null }
+			request: { readonly sheet: SheetId; readonly row: number; readonly col: number; readonly revision?: number }
+			result: {
+				readonly styles: readonly SheetCellStyleEntry[]
+				readonly unlisted: readonly string[]
+				readonly current: string | null
+				readonly revision: number
+			}
 		}
 	}
 }
