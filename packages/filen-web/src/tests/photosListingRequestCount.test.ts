@@ -687,6 +687,26 @@ describe("photos listing socket scoping", () => {
 		expect(walks()).toBe(3)
 	})
 
+	it("an event during the first walk, after Photos was left, walks again on the next mount", async () => {
+		const pending = Promise.withResolvers<NormalDirsAndFiles>()
+
+		listPhotosRecursive.mockImplementationOnce(() => pending.promise)
+		mountListing().unmount()
+		handleDriveEvent(driveEvent({ type: "fileMove", file: mockFile(UNLISTED, B) }))
+		pending.resolve({ dirs: [], files: [mockFile(PHOTO, B)] })
+		await drain()
+
+		expect(walks()).toBe(1)
+		expect(isInvalidated()).toBe(true)
+
+		listPhotosRecursive.mockImplementation(() => Promise.resolve({ dirs: [], files: [mockFile(PHOTO, B), mockFile(UNLISTED, B)] }))
+		mountListing()
+		await drain()
+
+		expect(walks()).toBe(2)
+		expect(listed()).toContain(UNLISTED)
+	})
+
 	it("a burst of events during a walk queues one more walk, not one per event", async () => {
 		await mountRead()
 

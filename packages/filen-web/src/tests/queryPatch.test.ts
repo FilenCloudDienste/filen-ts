@@ -1,12 +1,20 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { QueryClient, QueryObserver } from "@tanstack/react-query"
+import { onlineManager, QueryClient, QueryObserver } from "@tanstack/react-query"
 
 // A bare client: the helper only needs real cache and observer mechanics, never the production
 // client's persistence.
 vi.mock("@/queries/client", () => ({ queryClient: new QueryClient() }))
 
 import { queryClient } from "@/queries/client"
-import { cancelCached, invalidateCached, patchQuery, replaceOrAppend } from "@/queries/patch"
+import {
+	cachedQuery,
+	cancelCached,
+	invalidateCached,
+	invalidateJoiningInFlight,
+	isReadAgainQueued,
+	patchQuery,
+	replaceOrAppend
+} from "@/queries/patch"
 
 const KEY = ["test", "list"] as const
 
@@ -29,6 +37,7 @@ beforeEach(() => {
 
 afterEach(() => {
 	queryClient.clear()
+	onlineManager.setOnline(true)
 })
 
 describe("patchQuery", () => {
@@ -195,6 +204,117 @@ describe("invalidateCached", () => {
 
 		expect(queryClient.getQueryState(KEY)).toBeUndefined()
 		expect(scan).not.toHaveBeenCalled()
+	})
+})
+
+describe("invalidateJoiningInFlight", () => {
+	function invalidate(): void {
+		const query = cachedQuery(KEY)
+
+		if (query === undefined) {
+			throw new Error("no query for the key")
+		}
+
+		invalidateJoiningInFlight(query)
+	}
+
+	it("keeps the mark for the next mount when the first read lands after its observer left", async () => {
+		const first = Promise.withResolvers<string[]>()
+		const read = vi.fn<() => Promise<string[]>>().mockReturnValueOnce(first.promise).mockResolvedValue(["a", "b"])
+		mount(read)()
+
+		invalidate()
+		await settle()
+		first.resolve(["a"])
+		await settle()
+
+		expect(read).toHaveBeenCalledTimes(1)
+		expect(queryClient.getQueryData(KEY)).toEqual(["a"])
+		expect(queryClient.getQueryState(KEY)?.isInvalidated).toBe(true)
+
+		const unmount = mount(read)
+		await settle()
+
+		expect(read).toHaveBeenCalledTimes(2)
+		expect(queryClient.getQueryData(KEY)).toEqual(["a", "b"])
+		unmount()
+	})
+
+	it("reads a mounted query once more after its first read, however many events arrive meanwhile", async () => {
+		const first = Promise.withResolvers<string[]>()
+		const read = vi.fn<() => Promise<string[]>>().mockReturnValueOnce(first.promise).mockResolvedValue(["a", "b"])
+		const unmount = mount(read)
+
+		invalidate()
+		invalidate()
+		await settle()
+
+		expect(read).toHaveBeenCalledTimes(1)
+
+		first.resolve(["a"])
+		await settle()
+
+		expect(read).toHaveBeenCalledTimes(2)
+		expect(queryClient.getQueryData(KEY)).toEqual(["a", "b"])
+		unmount()
+	})
+
+	it("reads again after a read that failed", async () => {
+		const failing = Promise.withResolvers<string[]>()
+		const read = vi.fn<() => Promise<string[]>>().mockReturnValueOnce(failing.promise).mockResolvedValue(["a"])
+		const observer = new QueryObserver(queryClient, { queryKey: KEY, queryFn: read, staleTime: Infinity, retry: false })
+		const unmount = observer.subscribe(() => undefined)
+
+		invalidate()
+		failing.reject(new Error("read failed"))
+		await settle()
+
+		expect(read).toHaveBeenCalledTimes(2)
+		expect(queryClient.getQueryData(KEY)).toEqual(["a"])
+		unmount()
+	})
+
+	it("never reads a query that was removed during its read", async () => {
+		const read = vi
+			.fn<() => Promise<string[]>>()
+			.mockReturnValueOnce(Promise.withResolvers<string[]>().promise)
+			.mockResolvedValue(["a"])
+		mount(read)()
+		const removed = cachedQuery<string[]>(KEY)
+
+		if (removed === undefined) {
+			throw new Error("no query for the key")
+		}
+
+		queryClient.removeQueries({ queryKey: KEY })
+		invalidateJoiningInFlight(removed)
+		await settle()
+
+		expect(read).toHaveBeenCalledTimes(1)
+		expect(removed.state.data).toBeUndefined()
+		expect(isReadAgainQueued(removed)).toBe(false)
+		expect(cachedQuery(KEY)).toBeUndefined()
+	})
+
+	it("reads a query paused offline once when it reconnects: that read starts after the event", async () => {
+		const read = vi.fn(() => Promise.resolve(["a"]))
+		// Mounted, the client continues paused reads on reconnect.
+		queryClient.mount()
+		onlineManager.setOnline(false)
+		const unmount = mount(read)
+
+		invalidate()
+		await settle()
+
+		expect(read).not.toHaveBeenCalled()
+
+		onlineManager.setOnline(true)
+		await settle()
+
+		expect(read).toHaveBeenCalledTimes(1)
+		expect(queryClient.getQueryState(KEY)?.isInvalidated).toBe(false)
+		unmount()
+		queryClient.unmount()
 	})
 })
 

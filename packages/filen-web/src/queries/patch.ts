@@ -85,7 +85,7 @@ export function invalidateJoiningInFlight<T>(query: Query<T>): void {
 	const queryKey = query.queryKey
 
 	if (query.state.fetchStatus !== "idle") {
-		readAgainAfterCurrentRead(query.queryHash, queryKey)
+		readAgainAfterCurrentRead(query)
 	} else if (query.isActive()) {
 		void queryClient.invalidateQueries({ queryKey, exact: true })
 	} else {
@@ -100,14 +100,25 @@ export function isReadAgainQueued<T>(query: Query<T>): boolean {
 	return readAgainQueued.has(query.queryHash)
 }
 
-function readAgainAfterCurrentRead(queryHash: string, queryKey: QueryKey): void {
+// Joins the read on the query itself: refetchQueries skips one with no observers that was never fetched, so
+// the mark would land early and the read would drop it. A paused read has yet to start, so it is not awaited.
+// Looked up again, as a query removed mid-read stays "fetching" with no read to join: fetch would start one.
+function readAgainAfterCurrentRead<T>(query: Query<T>): void {
+	const { queryHash, queryKey } = query
+
 	if (readAgainQueued.has(queryHash)) {
 		return
 	}
 
 	readAgainQueued.add(queryHash)
 
-	void queryClient.refetchQueries({ queryKey, exact: true }, { cancelRefetch: false }).finally(() => {
+	const current = cachedQuery(queryKey)
+	const currentRead: Promise<unknown> =
+		current?.state.fetchStatus === "fetching"
+			? current.fetch(undefined, { cancelRefetch: false }).catch(() => undefined)
+			: Promise.resolve()
+
+	void currentRead.finally(() => {
 		readAgainQueued.delete(queryHash)
 
 		void queryClient.invalidateQueries({ queryKey, exact: true })
