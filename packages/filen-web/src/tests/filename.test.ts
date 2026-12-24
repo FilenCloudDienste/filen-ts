@@ -39,6 +39,16 @@ describe("contentDispositionAttachment", () => {
 		expect(contentDispositionAttachment("my report.pdf")).toBe('attachment; filename="my report.pdf"')
 	})
 
+	// Chromium percent-decodes the plain filename= value ("report final.pdf") and reads "=?…?=" in it as an encoded word.
+	it("adds a filename* for an ASCII name the plain form would not keep", () => {
+		expect(contentDispositionAttachment("report%20final.pdf")).toBe(
+			`attachment; filename="report%20final.pdf"; filename*=UTF-8''report%2520final.pdf`
+		)
+		expect(contentDispositionAttachment("=?UTF-8?B?w6Q=?=.txt")).toBe(
+			`attachment; filename="=?UTF-8?B?w6Q=?=.txt"; filename*=UTF-8''%3D%3FUTF-8%3FB%3Fw6Q%3D%3F%3D.txt`
+		)
+	})
+
 	// The headline bug: a CJK name above U+00FF made `new Response` throw synchronously. The old
 	// `attachment; filename="文档.pdf"` was NOT a legal ByteString.
 	it("percent-encodes a CJK name into a byte-safe filename* with an ASCII fallback", () => {

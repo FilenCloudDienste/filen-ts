@@ -36,14 +36,15 @@ function encodeRfc5987(value: string): string {
 // Build a byte-safe `Content-Disposition: attachment` header value for an arbitrary user filename.
 // HTTP header values are WHATWG ByteStrings (every code point ≤ 255), so a raw `filename="文档.pdf"`
 // makes `new Response(..., { headers })` throw — the returned string is always pure ASCII. The quoted
-// `filename=` carries an ASCII-folded fallback for legacy clients; when the name has characters that
-// fold can't represent, an RFC 6266 `filename*=UTF-8''…` carrying the exact percent-encoded name is
-// appended for clients that support it (all current browsers), which then take precedence.
+// `filename=` carries an ASCII-folded fallback for legacy clients. An RFC 6266 `filename*=UTF-8''…`
+// with the percent-encoded name, which takes precedence in all current browsers, is appended for a name
+// the quoted form would change: one with characters the fold can't represent, and, as Chromium decodes
+// that form, one with a percent escape ("a%20b" is saved as "a b") or an RFC 2047 word (`=?…?=`).
 export function contentDispositionAttachment(name: string): string {
 	const safe = sanitizeFilename(name)
 	const asciiFallback = safe.replace(/[^\x20-\x7e]/g, "_")
 
-	if (safe === asciiFallback) {
+	if (safe === asciiFallback && !/%|=\?/.test(safe)) {
 		return `attachment; filename="${asciiFallback}"`
 	}
 

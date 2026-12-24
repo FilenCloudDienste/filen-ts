@@ -1,3 +1,5 @@
+import { asErrorDTO, errorLogText, isSdkError, redactLogText } from "@/lib/sdk/errors"
+
 export type LogLevel = "debug" | "info" | "warn" | "error"
 
 export interface LogEntry {
@@ -11,17 +13,56 @@ export interface LogEntry {
 export const LOG_RING_MAX = 500
 const ring: LogEntry[] = []
 
+// Fields a typed refusal carries its cause in; its message is often only the name of the call.
+const REFUSAL_FIELDS = ["reason", "code", "failure"] as const
+
+function refusalOf(error: Error): string | undefined {
+	const fields = error as Partial<Record<(typeof REFUSAL_FIELDS)[number], unknown>>
+
+	for (const field of REFUSAL_FIELDS) {
+		const value = fields[field]
+
+		if (typeof value === "string" && value !== "") {
+			return redactLogText(value)
+		}
+
+		// An own number only: DOMException inherits a legacy one that says less than its name.
+		if (typeof value === "number" && Object.hasOwn(error, field)) {
+			return `${field} ${value.toString()}`
+		}
+	}
+
+	return undefined
+}
+
+// JSON.stringify drops an Error's name and message and keeps only the wasm pointer of a live SDK error, so both go in
+// as the redacted line of errorLogText, with an Error's refusal unless the line names it. Undefined for any other value.
+function errorText(v: unknown): string | undefined {
+	try {
+		if (!(v instanceof Error) && !isSdkError(v)) {
+			return undefined
+		}
+
+		const text = errorLogText(asErrorDTO(v))
+		const refusal = v instanceof Error ? refusalOf(v) : undefined
+
+		return refusal === undefined || text.includes(refusal) ? text : `${text} [${refusal}]`
+	} catch {
+		return "unreadable error"
+	}
+}
+
 // lib.es5's JSON.stringify signature always claims `string`, but it genuinely returns
 // `undefined` at runtime for top-level undefined/functions/symbols — a named helper with
 // an explicit wider return type makes that honest at the call site, unlike a local `const`
 // annotation (which strict-type-checked lint still narrows back to the literal call type).
 function stringifyBigintSafe(v: unknown): string | undefined {
-	return JSON.stringify(v, (_k, x: unknown) => (typeof x === "bigint" ? `${x.toString()}n` : x))
+	return JSON.stringify(v, (_k, x: unknown) => (typeof x === "bigint" ? `${x.toString()}n` : (errorText(x) ?? x)))
 }
 
 function safeInspect(v: unknown): string {
 	try {
-		return stringifyBigintSafe(v) ?? String(v)
+		return errorText(v) ?? stringifyBigintSafe(v) ?? String(v)
 	} catch {
 		return String(v)
 	}

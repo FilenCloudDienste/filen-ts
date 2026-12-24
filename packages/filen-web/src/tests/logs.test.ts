@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest"
 import { LOG_RING_MAX, consoleOnly, log, type LogEntry } from "@/lib/log"
+import { ErrorWithDTO, plainErrorDTO } from "@/lib/sdk/errors"
 import {
 	collectLogs,
 	formatLogEntry,
@@ -199,5 +200,101 @@ describe("consoleOnly", () => {
 
 		expect(log.dump().at(-1)).toMatchObject({ scope: "console-only-test", msg: "uploadFile Reqwest: failed" })
 		expect(consoleError).toHaveBeenCalledWith("[console-only-test]", "uploadFile", "Reqwest: failed", error)
+	})
+})
+
+describe("errors in the ring", () => {
+	function logged(...args: unknown[]): string | undefined {
+		const spy = vi.spyOn(console, "warn").mockImplementation(() => undefined)
+
+		try {
+			log.warn("errors-test", ...args)
+
+			expect(spy).toHaveBeenCalledWith("[errors-test]", ...args)
+		} finally {
+			spy.mockRestore()
+		}
+
+		return log.dump().at(-1)?.msg
+	}
+
+	// The wasm surface the SDK's error has: not an Error, its data behind accessors of the prototype.
+	const sdkErrorPrototype = {
+		get kind() {
+			return "Reqwest"
+		},
+		get message() {
+			return "request failed"
+		},
+		server_message: () => undefined
+	}
+
+	function liveSdkError(): object {
+		return Object.assign(Object.create(sdkErrorPrototype) as object, { __wbg_ptr: 1234 })
+	}
+
+	it("keep their name and message", () => {
+		expect(logged("failed", new TypeError("boom"))).toBe("failed TypeError: boom")
+		expect(logged("failed", new Error("boom"))).toBe("failed plain: boom")
+		expect(logged("failed", new DOMException("full", "QuotaExceededError"))).toBe("failed QuotaExceededError: full")
+	})
+
+	it("keep them inside a logged object", () => {
+		expect(logged("failed", { key: "a", error: new TypeError("boom") })).toBe('failed {"key":"a","error":"TypeError: boom"}')
+	})
+
+	it("read the DTO an Error carries", () => {
+		expect(logged(new ErrorWithDTO({ ...plainErrorDTO("gone", "DownloadGone"), serverCode: "file_not_found" }))).toBe(
+			"DownloadGone: gone [server file_not_found]"
+		)
+	})
+
+	it("keep the refusal an Error carries beside its message", () => {
+		const refused = (message: string, fields: object): Error => Object.assign(new Error(message), fields)
+
+		expect(logged({ error: refused("slide", { reason: "notFound" }) })).toBe('{"error":"plain: slide [notFound]"}')
+		expect(logged(refused("not a zip", { code: "truncated" }))).toBe("plain: not a zip [truncated]")
+		expect(logged(refused("engine call", { failure: "password" }))).toBe("plain: engine call [password]")
+		expect(logged(refused("closed", { reason: "closed" }))).toBe("plain: closed")
+		expect(logged(refused("boom", { reason: { name: "a.pdf" } }))).toBe("plain: boom")
+		expect(logged(refused("boom", { reason: "/Users/someone/taxes.pdf" }))).toBe("plain: boom [[path]]")
+	})
+
+	it("keep an Error's own numeric code, but not the legacy number of a DOMException", () => {
+		const coded = (message: string, code: number | undefined): Error => Object.assign(new Error(message), { code })
+
+		expect(logged(coded("video element errored", 2))).toBe("plain: video element errored [code 2]")
+		expect(logged({ error: coded("2 of 3 failed", 2) })).toBe('{"error":"plain: 2 of 3 failed [code 2]"}')
+		expect(logged(coded("boom", undefined))).toBe("plain: boom")
+		expect(new DOMException("stopped", "AbortError")).toHaveProperty("code", 20)
+		expect(logged(new DOMException("stopped", "AbortError"))).toBe("AbortError: stopped")
+	})
+
+	it("read a live SDK error, which is no Error", () => {
+		expect(logged(liveSdkError())).toBe("Reqwest: request failed")
+		expect(logged({ error: liveSdkError() })).toBe('{"error":"Reqwest: request failed"}')
+	})
+
+	it("are redacted", () => {
+		expect(logged(new Error("cannot open /Users/someone/taxes.pdf"))).toBe("plain: cannot open [path]")
+	})
+
+	it("leave a plain DTO and other values as they were", () => {
+		const dto = plainErrorDTO("boom", "TypeError")
+
+		expect(logged(dto, { size: 1n }, undefined)).toBe(`${JSON.stringify(dto)} {"size":"1n"} undefined`)
+	})
+
+	it("never make logging throw", () => {
+		const error = new Error("boom")
+
+		Object.defineProperty(error, "message", {
+			get: () => {
+				throw new Error("unreadable")
+			}
+		})
+
+		expect(() => logged({ error })).not.toThrow()
+		expect(() => logged(error)).not.toThrow()
 	})
 })

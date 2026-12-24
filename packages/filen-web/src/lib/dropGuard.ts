@@ -1,14 +1,38 @@
 // A drop no handler takes makes the browser open what was dropped — a file or a link replaces the app.
-// Cancelled page-wide, after every drop zone has had its turn, except over a text field or editor, where
-// dropping text is the native behaviour.
-const DROP_EDITABLE = "input, textarea, [contenteditable]:not([contenteditable='false']), .cm-editor"
+// Cancelled page-wide, after every drop zone has had its turn, except where the browser or an editor takes it.
+const FILE_INPUT = "input[type='file']"
+const TEXT_FIELD = "input, textarea"
 
-function isDropEditable(target: EventTarget | null): boolean {
-	return target instanceof Element && target.closest(DROP_EDITABLE) !== null
+// A part that is not editable, inside an editor (a code editor's line numbers) or not (a read-only one), takes nothing.
+function inEditor(target: Element): boolean {
+	const host = target.closest("[contenteditable]")
+
+	return host !== null && host.getAttribute("contenteditable") !== "false"
+}
+
+function isNativeDrop(event: DragEvent): boolean {
+	if (!(event.target instanceof Element)) {
+		return false
+	}
+
+	const inField = event.target.closest(TEXT_FIELD) !== null
+
+	// Dropping text or a link into a field or an editor is the native behaviour.
+	if (event.dataTransfer?.types.includes("Files") !== true) {
+		return inField || inEditor(event.target)
+	}
+
+	if (event.target.closest(FILE_INPUT) !== null) {
+		return true
+	}
+
+	// A text field takes no files. An editor may, in its own drop handler, which a cancelled dragover would keep from
+	// running; a drop it did not take is cancelled like any other.
+	return event.type === "dragover" && !inField && inEditor(event.target)
 }
 
 function cancelStrayDrop(event: DragEvent): void {
-	if (event.defaultPrevented || isDropEditable(event.target)) {
+	if (event.defaultPrevented || isNativeDrop(event)) {
 		return
 	}
 

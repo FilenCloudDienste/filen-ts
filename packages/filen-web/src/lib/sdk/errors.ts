@@ -65,7 +65,7 @@ export function redactLogText(text: string): string {
 }
 
 // One compact, redacted line for the logs: kind, message, the inner detail and the server's code (its message only
-// when it has none). A raw SDK error stringifies to its wasm pointer, a plain Error to "{}", so log this instead.
+// when it has none). log.ts writes an Error and a live SDK error this way by itself, a plain DTO as JSON.
 export function errorLogText(dto: ErrorDTO): string {
 	let text = `${dto.kind ?? dto.species}: ${redactLogText(dto.message)}`
 
@@ -107,7 +107,7 @@ function readAccessor(o: object, m: string): string | undefined {
 // Comlink) has lost its prototype methods entirely, so it fails the method probe and correctly falls
 // through to the "plain" branch; that loss is precisely what makes this check safe. The method probe
 // runs first (a cheap lookup) so the `kind` getter is only ever invoked on a genuine SDK error.
-function isSdkError(e: unknown): e is { kind: string; server_message: () => unknown } {
+export function isSdkError(e: unknown): e is { kind: string; server_message: () => unknown } {
 	return (
 		typeof e === "object" &&
 		e !== null &&
