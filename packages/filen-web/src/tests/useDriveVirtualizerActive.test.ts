@@ -9,7 +9,7 @@ vi.mock("@/features/drive/lib/thumbnails", () => ({ setThumbnailViewport: vi.fn(
 
 import { narrowItem, type DriveItem } from "@/features/drive/lib/item"
 import { useDriveVirtualizer } from "@/features/drive/hooks/useDriveVirtualizer"
-import { ROW_HEIGHT } from "@/features/drive/lib/gridLayout"
+import { ROW_HEIGHT, TILE_ROW_HEIGHT } from "@/features/drive/lib/gridLayout"
 import { testUuid } from "@/tests/support/uuid"
 import type { DriveViewMode } from "@/features/drive/lib/preferences"
 
@@ -56,7 +56,7 @@ describe("useDriveVirtualizer active instance", () => {
 	})
 
 	it("attaches only the active virtualizer to the scroll element", () => {
-		const { result, rerender } = renderHook(({ mode }: { mode: DriveViewMode }) => useDriveVirtualizer(items, mode, 0), {
+		const { result, rerender } = renderHook(({ mode }: { mode: DriveViewMode }) => useDriveVirtualizer(items, mode, 0, 50), {
 			initialProps: { mode: "grid" }
 		})
 		const element = scrollContainer(0)
@@ -77,7 +77,7 @@ describe("useDriveVirtualizer active instance", () => {
 	// A re-enabled instance reads no offset when it attaches, so it must start from where the shared element
 	// was scrolled while it was inactive.
 	it("starts a re-enabled virtualizer from the element's current scroll position", () => {
-		const { result, rerender } = renderHook(({ mode }: { mode: DriveViewMode }) => useDriveVirtualizer(items, mode, 0), {
+		const { result, rerender } = renderHook(({ mode }: { mode: DriveViewMode }) => useDriveVirtualizer(items, mode, 0, 50), {
 			initialProps: { mode: "grid" }
 		})
 		const element = scrollContainer(0)
@@ -97,5 +97,48 @@ describe("useDriveVirtualizer active instance", () => {
 		expect(result.current.list.handle.scrollOffset).toBe(ROW_HEIGHT * 50)
 		expect(result.current.list.virtualItems.some(row => row.index === 50)).toBe(true)
 		expect(result.current.list.virtualItems.some(row => row.index === 0)).toBe(false)
+	})
+
+	// The cursor's row is the listbox's only tab stop, and holds the focus the arrow keys start from.
+	it("keeps the cursor's row rendered when it is scrolled out of view", () => {
+		const { result, rerender } = renderHook(({ mode }: { mode: DriveViewMode }) => useDriveVirtualizer(items, mode, 0, 5), {
+			initialProps: { mode: "list" }
+		})
+		const element = scrollContainer(0)
+
+		act(() => {
+			result.current.setScrollElement(element)
+		})
+
+		element.scrollTop = ROW_HEIGHT * 100
+
+		act(() => {
+			element.dispatchEvent(new Event("scroll"))
+		})
+
+		const rendered = result.current.list.virtualItems.map(row => row.index)
+
+		expect(rendered[0]).toBe(5)
+		expect(rendered[1]).toBeGreaterThan(80)
+		expect(rendered).toContain(100)
+
+		element.scrollTop = TILE_ROW_HEIGHT * 20
+		rerender({ mode: "grid" })
+
+		const cursorRow = Math.floor(5 / result.current.columns)
+		const renderedRows = result.current.grid.virtualItems.map(row => row.index)
+
+		expect(renderedRows[0]).toBe(cursorRow)
+		expect(renderedRows[1]).toBeGreaterThan(10)
+	})
+
+	it("pins no row of an empty listing", () => {
+		const { result } = renderHook(() => useDriveVirtualizer([], "list", 0, 0))
+
+		act(() => {
+			result.current.setScrollElement(scrollContainer(0))
+		})
+
+		expect(result.current.list.virtualItems).toEqual([])
 	})
 })

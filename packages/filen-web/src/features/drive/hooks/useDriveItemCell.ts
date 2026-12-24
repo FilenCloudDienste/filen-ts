@@ -38,7 +38,7 @@ export interface DriveItemCellProps {
 	// toggles instead of selecting.
 	onPointerSelect: (index: number, event: MouseEvent<HTMLDivElement>, pointerType: string) => void
 	// Moves the roving cursor + range anchor to a cell (useDriveListboxNav's setCursor) — the retarget
-	// half of a right-click or a touch long-press, neither of which reaches onPointerSelect.
+	// half of a right-click, a drag or a touch long-press, none of which reaches onPointerSelect.
 	onCursorMove: (index: number) => void
 	onOpen: (index: number) => void
 	// Every dialog entry of the cell's menus, on the items it acts on (the cell, or the selection it is in).
@@ -82,7 +82,9 @@ export function useDriveItemCell({
 	// Drag-to-move: a move-capable cell is a drag source; a directory cell is also a drop target for a
 	// move (self/descendant/same-parent guarded via its own ancestry). The accessible move route stays
 	// the item menu's "Move" action — this is a pointer-only enhancement.
-	const dragSource = buildDragSourceProps(item, variant, selectedItems)
+	const dragSource = buildDragSourceProps(item, variant, selectedItems, () => {
+		onCursorMove(index)
+	})
 	// A cross-directory search hit is the only case "Open containing directory" has somewhere to go —
 	// searchParentPath is "" for a direct child of the search root and undefined outside a search.
 	const searchHit = searchParentPath !== undefined && searchParentPath.length > 0

@@ -112,6 +112,7 @@ import { isSearchConverging } from "@/features/drive/lib/searchStatus.logic"
 import { useDriveVirtualizer } from "@/features/drive/hooks/useDriveVirtualizer"
 import { ThumbnailRankContext } from "@/features/drive/lib/thumbnailRank"
 import { useDriveDirectorySizes } from "@/features/drive/hooks/useDriveDirectorySizes"
+import { useDriveListboxCursor } from "@/features/drive/hooks/useDriveListboxCursor"
 import { useDriveListboxNav } from "@/features/drive/hooks/useDriveListboxNav"
 import { useMarqueeSelection } from "@/features/drive/hooks/useMarqueeSelection"
 import { MarqueeRect } from "@/features/drive/components/marqueeRect"
@@ -488,8 +489,9 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 		testIdPrefix: "drive-listing-upload"
 	})
 
+	const cursor = useDriveListboxCursor({ items: sortedItems, variant, splat })
 	const { setScrollElement, scrollElement, columns, pendingHeight, list, grid, active, rankThumbnail, registerRef, itemRefs } =
-		useDriveVirtualizer(sortedItems, effectiveViewMode, pendingRows)
+		useDriveVirtualizer(sortedItems, effectiveViewMode, pendingRows, cursor.activeIndex)
 	// Scrolled away, the pending rows show as one bar pinned over the listing's top.
 	const pendingScrolledAway = useScrolledAway(pendingBlock, scrollElement)
 
@@ -545,10 +547,12 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 		slideshowSource
 	})
 
-	const { safeActiveIndex, handleKeyDown, handlePointerSelect, setCursor, focusCursor } = useDriveListboxNav({
+	const { safeActiveIndex, handleKeyDown, handlePointerSelect, handleFocus, handleBlur, setCursor, focusCursor } = useDriveListboxNav({
 		items: sortedItems,
+		cursor,
 		viewMode: effectiveViewMode,
 		columns,
+		viewportHeight: () => scrollElement?.clientHeight ?? 0,
 		virtualizer: active.handle,
 		itemRefs,
 		variant,
@@ -637,7 +641,7 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 	// own onKeyDown consumes Escape locally to clear the query, so drive.clearSelection never reaches
 	// the store either). Mirrors the sharedIn purge above. `sortedItems` is memoized above, so this
 	// re-runs when a push, the sort, a size or the hide filter changes it, never on an unrelated
-	// re-render. The normal listing's own rarer refetch-drop case stays out of scope.
+	// re-render. The normal listing's rows are the next effect's.
 	useEffect(() => {
 		if (!search.active) {
 			return
@@ -647,6 +651,21 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 
 		useDriveStore.getState().pruneSelection(item => live.has(item.data.uuid))
 	}, [search.active, sortedItems])
+
+	// The same outside a search: a selected row that left the listing (restored, moved, archived or emptied elsewhere, or
+	// dropped by a refetch) leaves the selection, whose actions run by uuid wherever the item is by then. Against the
+	// loaded rows, not the displayed ones: the local filter deselects nothing.
+	const loadedItems = listingQuery.data
+
+	useEffect(() => {
+		if (search.active || loadedItems === undefined || useDriveStore.getState().selectedItems.length === 0) {
+			return
+		}
+
+		const live = new Set(loadedItems.map(driveRowKey))
+
+		useDriveStore.getState().pruneSelection(item => live.has(driveRowKey(item)))
+	}, [search.active, loadedItems])
 
 	// Hidden-selection purge: a row the display filter removed must not stay selected, or the floating
 	// bulk bar keeps offering Trash/Move/Delete over rows the user can neither see nor verify (its
@@ -970,7 +989,7 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 
 			const parentSplat = pathUuids.slice(0, -1).join("/")
 
-			useDriveStore.getState().requestReveal({ uuid: current, splat: parentSplat })
+			useDriveStore.getState().requestReveal({ uuid: current, variant, splat: parentSplat })
 			void navigate({ to: driveRouteIdFor(variant), params: { _splat: parentSplat } })
 		},
 		OUTSIDE_OVERLAYS,
@@ -1316,6 +1335,8 @@ export function DirectoryListing({ variant, splat }: DirectoryListingProps) {
 								aria-label={t("driveListLabel")}
 								tabIndex={-1}
 								onKeyDown={handleKeyDown}
+								onFocus={handleFocus}
+								onBlur={handleBlur}
 								className={offlineSearch ? "shrink-0 outline-none" : "flex-1 outline-none"}
 							>
 								{/* Generic layout wrappers between the listbox and its options: role="presentation" keeps

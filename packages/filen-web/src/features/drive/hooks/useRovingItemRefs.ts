@@ -1,4 +1,5 @@
 import { useRef } from "react"
+import { isAnyOverlayOpen } from "@/lib/keymap/dialogGuard"
 
 // Bounds the rAF poll focusItem() uses to focus a target that scrollToIndex just brought into range
 // but that hasn't mounted (and registered its ref) yet.
@@ -6,7 +7,9 @@ const FOCUS_RETRY_FRAMES = 10
 
 export interface RovingItemRefs {
 	registerRef: (index: number, el: HTMLDivElement | null) => void
-	focusItem: (index: number) => void
+	// `onlyFromPage`: only while nothing has focus and no menu or dialog is open, checked as it would move, so it is never
+	// taken from a control nor moved behind a layer whose own focus fell to the page.
+	focusItem: (index: number, options?: { onlyFromPage?: boolean }) => void
 }
 
 // The per-index DOM ref map a virtualized roving-tabindex listbox focuses into. Focus is imperative by
@@ -26,11 +29,14 @@ export function useRovingItemRefs(): RovingItemRefs {
 		}
 	}
 
-	function focusItem(index: number): void {
+	function focusItem(index: number, options?: { onlyFromPage?: boolean }): void {
 		focusRequestRef.current = index
 
 		const attemptFocus = (attemptsLeft: number) => {
-			if (focusRequestRef.current !== index) {
+			if (
+				focusRequestRef.current !== index ||
+				(options?.onlyFromPage === true && (document.activeElement !== document.body || isAnyOverlayOpen()))
+			) {
 				return
 			}
 

@@ -27,7 +27,7 @@ function directoryItem(label: string): DriveItem {
 
 describe("useDriveVirtualizer list keys", () => {
 	it("gives each receiver's row of one shared item its own key", () => {
-		const { result } = renderHook(() => useDriveVirtualizer([receiverRow(1), receiverRow(2)], "list", 0))
+		const { result } = renderHook(() => useDriveVirtualizer([receiverRow(1), receiverRow(2)], "list", 0, 0))
 		const { getItemKey } = result.current.list.handle.options
 
 		expect(getItemKey(0)).not.toBe(getItemKey(1))
@@ -35,13 +35,13 @@ describe("useDriveVirtualizer list keys", () => {
 
 	it("keys every other row by its uuid", () => {
 		const item = directoryItem("a")
-		const { result } = renderHook(() => useDriveVirtualizer([item], "list", 0))
+		const { result } = renderHook(() => useDriveVirtualizer([item], "list", 0, 0))
 
 		expect(result.current.list.handle.options.getItemKey(0)).toBe(item.data.uuid)
 	})
 
 	it("keys the grid's rows by index", () => {
-		const { result } = renderHook(() => useDriveVirtualizer([directoryItem("a")], "grid", 0))
+		const { result } = renderHook(() => useDriveVirtualizer([directoryItem("a")], "grid", 0, 0))
 
 		expect(result.current.grid.handle.options.getItemKey(3)).toBe(3)
 	})

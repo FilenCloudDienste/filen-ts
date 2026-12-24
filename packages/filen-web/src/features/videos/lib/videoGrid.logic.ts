@@ -337,13 +337,3 @@ export function rowsKeyAction({
 			return { kind: "none" }
 	}
 }
-
-// The rows a virtualizer renders, plus the one holding the cursor when it scrolled out of range: focus never lands on
-// an unmounted card.
-export function withActiveRow(indexes: number[], activeRow: number, count: number): number[] {
-	if (activeRow < 0 || activeRow >= count || indexes.includes(activeRow)) {
-		return indexes
-	}
-
-	return [...indexes, activeRow].sort((a, b) => a - b)
-}

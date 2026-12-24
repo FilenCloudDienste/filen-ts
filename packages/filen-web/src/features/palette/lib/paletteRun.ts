@@ -47,7 +47,7 @@ export function runPaletteTarget(target: PaletteTarget, router: Router, focus: E
 			break
 		case "file":
 			// The destination listing selects, scrolls to and focuses the row (useDriveListboxNav).
-			useDriveStore.getState().requestReveal({ uuid: target.uuid, splat: target.splat })
+			useDriveStore.getState().requestReveal({ uuid: target.uuid, variant: "drive", splat: target.splat })
 			void router.navigate({ to: "/drive/$", params: { _splat: target.splat } })
 			break
 		case "note":

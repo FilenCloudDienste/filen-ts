@@ -11,6 +11,7 @@ vi.mock("@/queries/client", () => ({ queryClient: new QueryClient() }))
 
 import { narrowItem, type DriveItem } from "@/features/drive/lib/item"
 import { useDriveStore } from "@/features/drive/store/useDriveStore"
+import { useDriveListboxCursor } from "@/features/drive/hooks/useDriveListboxCursor"
 import { useDriveListboxNav } from "@/features/drive/hooks/useDriveListboxNav"
 import type { DriveVirtualizer } from "@/features/drive/hooks/useDriveVirtualizer"
 import { receiverRow } from "@/tests/fixtures/sdk"
@@ -49,6 +50,8 @@ function renderNav(listItems: DriveItem[] = items, onOpen: (index: number) => vo
 	return renderHook(() =>
 		useDriveListboxNav({
 			items: listItems,
+			cursor: useDriveListboxCursor({ items: listItems, variant: "drive", splat: "" }),
+			viewportHeight: () => 0,
 			viewMode: "list",
 			columns: 1,
 			virtualizer,

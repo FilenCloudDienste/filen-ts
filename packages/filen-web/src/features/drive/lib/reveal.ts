@@ -71,7 +71,7 @@ export async function runOpenContainingDirectory(
 	}
 
 	// Armed only on the success arm — the destination listing consumes it once and reveals the row.
-	useDriveStore.getState().requestReveal({ uuid: item.data.uuid, splat: outcome.target.params._splat })
+	useDriveStore.getState().requestReveal({ uuid: item.data.uuid, variant: "drive", splat: outcome.target.params._splat })
 	navigate(outcome.target)
 
 	return outcome.target

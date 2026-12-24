@@ -147,14 +147,21 @@ describe("React Compiler coverage", () => {
 
 	// A new key function makes the engine lay out every row again: the list's is kept until the items change, and the
 	// thumbnail ranker (read as a slot frees) keeps its identity across scrolls.
-	it("compiles useDriveVirtualizer, keeping its key function and thumbnail ranker across renders", () => {
+	it("compiles useDriveVirtualizer, keeping its key function, range extractor and thumbnail ranker across renders", () => {
 		const { events, code } = compileWithCode("src/features/drive/hooks/useDriveVirtualizer.ts")
 
 		expect(events.filter(event => event.kind !== "CompileSuccess")).toEqual([])
-		expect(unguardedCalls(code, "useDriveVirtualizer", ["driveRowKey(", "rowRank("])).toEqual([])
+		expect(unguardedCalls(code, "useDriveVirtualizer", ["driveRowKey(", "withActiveRow(", "rowRank("])).toEqual([])
 	})
 
-	it("compiles useDriveListboxNav, so a listing render reuses its row keys and hands rows stable handlers", () => {
+	it("compiles useDriveListboxCursor, so a listing render reuses its row keys", () => {
+		const { events, code } = compileWithCode("src/features/drive/hooks/useDriveListboxCursor.ts")
+
+		expect(events.filter(event => event.kind !== "CompileSuccess")).toEqual([])
+		expect(unguardedCalls(code, "useDriveListboxCursor", ["items.map(driveRowKey)"])).toEqual([])
+	})
+
+	it("compiles useDriveListboxNav, so a listing render hands rows stable handlers", () => {
 		const { events, code } = compileWithCode("src/features/drive/hooks/useDriveListboxNav.ts")
 
 		expect(events.filter(event => event.kind !== "CompileSuccess")).toEqual([])
@@ -162,12 +169,7 @@ describe("React Compiler coverage", () => {
 			events.some(event => event.kind === "CompileSuccess" && event.fnName === "useDriveListboxNav" && (event.memoSlots ?? 0) > 0)
 		).toBe(true)
 		expect(
-			unguardedCalls(code, "useDriveListboxNav", [
-				"items.map(driveRowKey)",
-				"function handlePointerSelect(",
-				"function handleKeyDown(",
-				"function setCursor("
-			])
+			unguardedCalls(code, "useDriveListboxNav", ["function handlePointerSelect(", "function handleKeyDown(", "function setCursor("])
 		).toEqual([])
 	})
 

@@ -142,7 +142,7 @@ describe("runOpenContainingDirectory", () => {
 		)
 
 		expect(target).toEqual({ to: "/drive/$", params: { _splat: "a/b" } })
-		expect(useDriveStore.getState().pendingReveal).toEqual({ uuid: item.data.uuid, splat: "a/b" })
+		expect(useDriveStore.getState().pendingReveal).toEqual({ variant: "drive", uuid: item.data.uuid, splat: "a/b" })
 		expect(navigate).toHaveBeenCalledExactlyOnceWith({ to: "/drive/$", params: { _splat: "a/b" } })
 		expect(toastError).not.toHaveBeenCalled()
 	})

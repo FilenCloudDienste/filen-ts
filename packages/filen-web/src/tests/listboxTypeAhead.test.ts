@@ -19,6 +19,7 @@ import {
 } from "@/features/drive/lib/listbox"
 import { narrowItem, type DriveItem } from "@/features/drive/lib/item"
 import { useDriveStore } from "@/features/drive/store/useDriveStore"
+import { useDriveListboxCursor } from "@/features/drive/hooks/useDriveListboxCursor"
 import { useDriveListboxNav } from "@/features/drive/hooks/useDriveListboxNav"
 import type { DriveVirtualizer } from "@/features/drive/hooks/useDriveVirtualizer"
 import { type PhotoItem } from "@/features/photos/lib/captureSort"
@@ -150,7 +151,18 @@ describe("useDriveListboxNav — type-ahead", () => {
 		const itemRefs: DriveVirtualizer["itemRefs"] = { registerRef: vi.fn(), focusItem: vi.fn() }
 
 		return renderHook(() =>
-			useDriveListboxNav({ items, viewMode: "list", columns: 1, virtualizer, itemRefs, variant: "drive", splat: "", onOpen: vi.fn() })
+			useDriveListboxNav({
+				items,
+				cursor: useDriveListboxCursor({ items, variant: "drive", splat: "" }),
+				viewMode: "list",
+				columns: 1,
+				viewportHeight: () => 0,
+				virtualizer,
+				itemRefs,
+				variant: "drive",
+				splat: "",
+				onOpen: vi.fn()
+			})
 		).result
 	}
 

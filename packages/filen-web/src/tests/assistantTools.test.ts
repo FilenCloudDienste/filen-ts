@@ -1187,7 +1187,7 @@ describe("reveal_item", () => {
 		const result = await call("reveal_item", { handle: "f1" })
 
 		expect(router.navigate).toHaveBeenCalledWith({ to: "/drive/$", params: { _splat: docs.data.uuid } })
-		expect(useDriveStore.getState().pendingReveal).toEqual({ uuid: invoice.data.uuid, splat: docs.data.uuid })
+		expect(useDriveStore.getState().pendingReveal).toEqual({ variant: "drive", uuid: invoice.data.uuid, splat: docs.data.uuid })
 		expect(result).toMatchObject({ ok: true, result: { shown: "Invoice_2024.pdf" } })
 	})
 })

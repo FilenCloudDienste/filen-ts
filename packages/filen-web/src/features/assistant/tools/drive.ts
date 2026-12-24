@@ -831,7 +831,7 @@ export const revealItemTool: ToolAdapter = async (input, scope) => {
 	const pathname = target.to.replace("$", splat)
 
 	if (!into) {
-		useDriveStore.getState().requestReveal({ uuid: item.data.uuid, splat })
+		useDriveStore.getState().requestReveal({ uuid: item.data.uuid, variant: "drive", splat })
 	}
 
 	await navigateChecked({

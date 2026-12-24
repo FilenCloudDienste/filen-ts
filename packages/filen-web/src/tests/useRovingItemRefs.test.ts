@@ -55,6 +55,41 @@ describe("useRovingItemRefs", () => {
 		expect(frames).toHaveLength(0)
 	})
 
+	it("onlyFromPage leaves focus where something took it before the frame", () => {
+		const { result } = renderHook(() => useRovingItemRefs())
+		const el = tile()
+		const other = tile()
+
+		result.current.registerRef(0, el)
+		result.current.focusItem(0, { onlyFromPage: true })
+		other.focus()
+		flushFrame()
+
+		expect(document.activeElement).toBe(other)
+		expect(frames).toHaveLength(0)
+
+		other.blur()
+		result.current.focusItem(0, { onlyFromPage: true })
+		flushFrame()
+
+		expect(document.activeElement).toBe(el)
+	})
+
+	it("onlyFromPage moves no focus behind an open dialog", () => {
+		const { result } = renderHook(() => useRovingItemRefs())
+		const dialog = document.createElement("div")
+
+		dialog.setAttribute("role", "dialog")
+		dialog.setAttribute("data-open", "")
+		result.current.registerRef(0, tile())
+		result.current.focusItem(0, { onlyFromPage: true })
+		document.body.appendChild(dialog)
+		flushFrame()
+
+		expect(document.activeElement).toBe(document.body)
+		expect(frames).toHaveLength(0)
+	})
+
 	it("polls until the item mounts", () => {
 		const { result } = renderHook(() => useRovingItemRefs())
 		const el = tile()

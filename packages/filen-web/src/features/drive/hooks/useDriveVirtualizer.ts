@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react"
-import { useVirtualList } from "@/lib/virtualList"
+import { defaultRangeExtractor } from "@tanstack/virtual-core"
+import { useVirtualList, withActiveRow, type Range } from "@/lib/virtualList"
 import { useElementSize } from "@/lib/useElementSize"
 import { type DriveItem } from "@/features/drive/lib/item"
 import { type DriveViewMode } from "@/features/drive/lib/preferences"
@@ -16,8 +17,9 @@ const GRID_OVERSCAN = 3
 // The listbox's layout/scroll layer: the list + grid virtualized lists, the scroll container ref, the
 // responsive column math, and the per-index DOM ref map the keyboard nav focuses into. Kept separate
 // from the roving-cursor navigation (useDriveListboxNav) that sits on top of it. `pendingRows` pending
-// transfer rows sit above the items in the scrolled layer, so the items start below them.
-export function useDriveVirtualizer(items: DriveItem[], viewMode: DriveViewMode, pendingRows: number) {
+// transfer rows sit above the items in the scrolled layer, so the items start below them. The row holding `activeIndex`,
+// the cursor, stays mounted wherever the window is: it is the listbox's only tab stop, and the focus its keys start from.
+export function useDriveVirtualizer(items: DriveItem[], viewMode: DriveViewMode, pendingRows: number, activeIndex: number) {
 	// State (not `useRef`) so it's settable from a callback ref below — the pending/error/empty
 	// branches render a ref-less div, so a cold mount whose first render is "pending" would, with a
 	// `useRef` + `[]`-dep effect, never attach an observer for the component's whole lifetime, and a
@@ -37,6 +39,8 @@ export function useDriveVirtualizer(items: DriveItem[], viewMode: DriveViewMode,
 
 	const columns = columnsForWidth(containerWidth, TILE_WIDTH)
 	const rowCount = Math.ceil(items.length / columns)
+	const activeRow = viewMode === "grid" ? Math.floor(activeIndex / columns) : activeIndex
+	const extractRange = (range: Range) => withActiveRow(defaultRangeExtractor(range), activeRow, range.count)
 	const pendingHeight = pendingBlockHeight(pendingRows, viewMode, columns)
 
 	// Only the active list listens to the shared scroll element: an enabled inactive one would still
@@ -53,6 +57,7 @@ export function useDriveVirtualizer(items: DriveItem[], viewMode: DriveViewMode,
 		estimateSize: () => ROW_HEIGHT,
 		paddingStart: pendingHeight,
 		overscan: LIST_OVERSCAN,
+		rangeExtractor: extractRange,
 		// By row, not uuid: the Shared by me root lists one item once per receiver. The compiler keeps this function
 		// until the items change; a new one makes the engine lay out every row again.
 		getItemKey: index => {
@@ -71,6 +76,7 @@ export function useDriveVirtualizer(items: DriveItem[], viewMode: DriveViewMode,
 		estimateSize: () => TILE_ROW_HEIGHT,
 		paddingStart: pendingHeight,
 		overscan: GRID_OVERSCAN,
+		rangeExtractor: extractRange,
 		// The listbox's CSS padding shifts every row down by GRID_INSET, which the virtualizer's offsets
 		// do not know about: scrolling a row into view at the bottom has to clear that shift plus the
 		// bottom inset, or the row lands half-hidden.

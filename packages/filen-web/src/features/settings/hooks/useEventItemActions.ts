@@ -37,14 +37,16 @@ export function useEventItemActions({ item, rootUuid }: { item: EventItemRef | u
 		switch (destination.type) {
 			case "listing":
 				if (destination.reveal !== undefined) {
-					useDriveStore.getState().requestReveal({ uuid: destination.reveal, splat: destination.target.params._splat })
+					useDriveStore
+						.getState()
+						.requestReveal({ uuid: destination.reveal, variant: "drive", splat: destination.target.params._splat })
 				}
 
 				void navigate(destination.target)
 				break
 
 			case "trash":
-				useDriveStore.getState().requestReveal({ uuid: destination.reveal, splat: "" })
+				useDriveStore.getState().requestReveal({ uuid: destination.reveal, variant: "trash", splat: "" })
 				void navigate({ to: "/trash" })
 				break
 

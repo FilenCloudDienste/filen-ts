@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type KeyboardEvent } from "react"
 import { useTranslation } from "react-i18next"
 import type { TFunction } from "i18next"
 import { defaultRangeExtractor } from "@tanstack/virtual-core"
-import { useVirtualList } from "@/lib/virtualList"
+import { useVirtualList, withActiveRow } from "@/lib/virtualList"
 import { cn } from "@filen/shared"
 import type { Contact, ContactFile, ContactValue } from "@filen/shared/contactFile"
 import { codeMirrorLanguageFor, itemTypeExtension } from "@/features/drive/lib/preview.logic"
@@ -14,7 +14,6 @@ import type { MetadataField, MetadataSectionData } from "@/features/preview/lib/
 import { readContactFile } from "@/features/preview/lib/textFamilyClient"
 import { useTextFamilyReading } from "@/features/preview/hooks/useTextFamilyReading"
 import { clampListboxIndex, listboxKeyTarget, listboxPageStep } from "@/features/drive/lib/listbox"
-import { withActiveRow } from "@/features/videos/lib/videoGrid.logic"
 
 function typed(t: TFunction<"preview">, label: string, value: ContactValue): string {
 	return value.types.length === 0 ? label : t("previewContactsTyped", { label, types: value.types.join(", ") })

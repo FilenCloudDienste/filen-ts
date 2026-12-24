@@ -7,7 +7,6 @@ import {
 	gridPrefsSchema,
 	gridView,
 	needsProbeFacts,
-	withActiveRow,
 	qualityOf,
 	inGridSource,
 	type GridPrefs,
@@ -20,6 +19,7 @@ import {
 	searchVideos,
 	titleSearchTokens
 } from "@/features/videos/lib/search.logic"
+import { withActiveRow } from "@/lib/virtualList"
 import { episodeItem, homeCatalog, movieItem, progress, title, watched } from "@/tests/support/videoHome"
 import type { GridQuery } from "@/workers/videoIndex/catalog.logic"
 

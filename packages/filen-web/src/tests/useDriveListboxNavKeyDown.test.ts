@@ -10,7 +10,9 @@ vi.mock("@/queries/client", () => ({ queryClient: new QueryClient() }))
 
 import { narrowItem, type DriveItem } from "@/features/drive/lib/item"
 import { useDriveStore } from "@/features/drive/store/useDriveStore"
+import { useDriveListboxCursor } from "@/features/drive/hooks/useDriveListboxCursor"
 import { useDriveListboxNav } from "@/features/drive/hooks/useDriveListboxNav"
+import { ROW_HEIGHT } from "@/features/drive/lib/gridLayout"
 import type { DriveVirtualizer } from "@/features/drive/hooks/useDriveVirtualizer"
 
 function item(label: string): DriveItem {
@@ -28,12 +30,23 @@ function item(label: string): DriveItem {
 
 const items = [item("a"), item("b")]
 
-function renderNav() {
+function renderNav(listItems = items, viewportHeight = 0) {
 	const onOpen = vi.fn()
 	const virtualizer = { scrollToIndex: vi.fn() } as unknown as DriveVirtualizer["active"]["handle"]
 	const itemRefs: DriveVirtualizer["itemRefs"] = { registerRef: vi.fn(), focusItem: vi.fn() }
 	const { result } = renderHook(() =>
-		useDriveListboxNav({ items, viewMode: "list", columns: 1, virtualizer, itemRefs, variant: "drive", splat: "", onOpen })
+		useDriveListboxNav({
+			items: listItems,
+			cursor: useDriveListboxCursor({ items: listItems, variant: "drive", splat: "" }),
+			viewMode: "list",
+			columns: 1,
+			viewportHeight: () => viewportHeight,
+			virtualizer,
+			itemRefs,
+			variant: "drive",
+			splat: "",
+			onOpen
+		})
 	)
 
 	return { result, onOpen }
@@ -85,6 +98,29 @@ describe("useDriveListboxNav — key presses", () => {
 		})
 
 		expect(result.current.safeActiveIndex).toBe(0)
+	})
+
+	// The listbox is as tall as its rows; only its scroller has the height of what is on screen.
+	it("PageDown moves by what the scroller shows, and Shift+PageDown selects no more than that", () => {
+		const many = Array.from({ length: 100 }, (_, index) => item(String(index)))
+		const { result } = renderNav(many, ROW_HEIGHT * 10)
+		const listbox = document.createElement("div")
+		const row = listbox.appendChild(document.createElement("div"))
+
+		Object.defineProperty(listbox, "clientHeight", { value: 20_000 })
+
+		act(() => {
+			result.current.handleKeyDown(keyDown("PageDown", listbox, row))
+		})
+
+		expect(result.current.safeActiveIndex).toBe(10)
+
+		act(() => {
+			result.current.handleKeyDown({ ...keyDown("PageDown", listbox, row), shiftKey: true })
+		})
+
+		expect(result.current.safeActiveIndex).toBe(20)
+		expect(useDriveStore.getState().selectedItems).toEqual(many.slice(10, 21))
 	})
 
 	// A row's ⋯ menu is portaled out of the listbox yet still bubbles through it in the React tree.

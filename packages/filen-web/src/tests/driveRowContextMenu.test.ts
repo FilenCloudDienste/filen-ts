@@ -45,6 +45,7 @@ import { DriveRow, type DriveRowProps } from "@/features/drive/components/driveR
 import { DriveTile } from "@/features/drive/components/driveTile"
 import { testUuid } from "@/tests/support/uuid"
 import { touchLongPress, touchTap } from "@/tests/support/touch"
+import { endDrag, FAKE_FRAMES, moveOver, pressOn, stubHitTest } from "@/tests/support/pointerDrag"
 
 // Rows and tiles read the offline badge's query.
 function render(ui: ReactElement) {
@@ -177,6 +178,51 @@ describe("right-click retarget", () => {
 		rightClick(container)
 
 		expect(useDriveStore.getState().selectedItems).toEqual([])
+		expect(onCursorMove).not.toHaveBeenCalled()
+	})
+})
+
+describe("drag retarget", () => {
+	beforeEach(() => {
+		vi.useFakeTimers({ toFake: [...FAKE_FRAMES] })
+		// jsdom has no 2D canvas; the chip is drawn only where there is one.
+		vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null)
+		stubHitTest()
+	})
+
+	afterEach(() => {
+		endDrag()
+		vi.useRealTimers()
+	})
+
+	it.each([
+		["row", renderRow],
+		["tile", renderTile]
+	])("dragging an unselected %s moves the selection and the roving cursor/anchor to it", (_, renderCell) => {
+		const item = dirItem("target")
+		const onCursorMove = vi.fn()
+
+		useDriveStore.setState({ selectedItems: [dirItem("other")] })
+		renderCell(item, false, onCursorMove)
+		pressOn(screen.getByRole("option"))
+
+		expect(onCursorMove).not.toHaveBeenCalled()
+
+		moveOver(null)
+
+		expect(useDriveStore.getState().selectedItems).toEqual([item])
+		expect(onCursorMove).toHaveBeenCalledExactlyOnceWith(ROW_INDEX)
+	})
+
+	it("dragging a selected row leaves the cursor alone", () => {
+		const item = dirItem("target")
+		const onCursorMove = vi.fn()
+
+		useDriveStore.setState({ selectedItems: [item, dirItem("other")] })
+		renderRow(item, true, onCursorMove)
+		pressOn(screen.getByRole("option"))
+		moveOver(null)
+
 		expect(onCursorMove).not.toHaveBeenCalled()
 	})
 })

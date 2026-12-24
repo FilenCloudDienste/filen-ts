@@ -657,6 +657,60 @@ describe("DirectoryListing — selection reconcile", () => {
 		}
 	})
 
+	// Restored, moved, archived or emptied elsewhere, or dropped by a refetch: "Delete permanently" acts by uuid
+	// wherever the item now is.
+	it("drops a selected item its listing no longer holds, keeping the rest", () => {
+		for (const variant of ["trash", "drive", "recents"] as const) {
+			const left = narrowItem(mockFile("left.pdf"))
+			const stays = narrowItem(mockFile("stays.pdf"))
+			const { select, refresh } = renderListing({ variant, items: [left, stays] })
+
+			select([left, stays])
+			listingQuery.current = { ...listingQuery.current, data: [stays] }
+			refresh()
+
+			expect(useDriveStore.getState().selectedItems).toEqual([stays])
+
+			listingQuery.current = { ...listingQuery.current, data: [] }
+			refresh()
+
+			expect(useDriveStore.getState().selectedItems).toEqual([])
+
+			cleanup()
+		}
+	})
+
+	it("keeps a selected item the local filter hides, and the whole selection while no rows are loaded", () => {
+		const selected = [narrowItem(mockFile("report.pdf")), narrowItem(mockFile("notes.pdf"))]
+		const { select, refresh } = renderListing({ variant: "trash", items: selected })
+
+		select(selected)
+		fireEvent.change(screen.getByTestId("search-input"), { target: { value: "report" } })
+		listingQuery.current = { ...listingQuery.current, data: [...selected] }
+		refresh()
+
+		expect(renderedNames()).toEqual(["report.pdf"])
+		expect(useDriveStore.getState().selectedItems).toEqual(selected)
+
+		listingQuery.current = { ...listingQuery.current, data: undefined, status: "pending" }
+		refresh()
+
+		expect(useDriveStore.getState().selectedItems).toEqual(selected)
+	})
+
+	it("drops only the Shared by me row whose receiver lost the item", () => {
+		const row = (id: number, email: string) => narrowItem(mockSharedFile("Report", receiverRole(id, email)))
+		const bob = row(1, "bob@x.com")
+		const carol = row(2, "carol@x.com")
+		const { select, refresh } = renderListing({ variant: "sharedOut", items: [bob, carol] })
+
+		select([bob, carol])
+		listingQuery.current = { ...listingQuery.current, data: [bob] }
+		refresh()
+
+		expect(useDriveStore.getState().selectedItems).toEqual([bob])
+	})
+
 	// The Shared by me root lists an item once per receiver, and each row unshares only its own receiver.
 	it("hands the bulk bar the Shared by me root row that was selected, not another receiver's", () => {
 		const row = (id: number, email: string) => narrowItem(mockSharedFile("Report", receiverRole(id, email)))
@@ -708,6 +762,18 @@ describe("DirectoryListing — search-driven selection reconcile", () => {
 		renderListing({ variant: "drive" })
 
 		expect(useDriveDirectorySizes).toHaveBeenLastCalledWith(expect.objectContaining({ items: [fresh], prefetch: false }))
+	})
+
+	it("keeps a selected hit from below the directory while its listing changes", () => {
+		activateSearch([fresh])
+
+		const { select, refresh } = renderListing({ variant: "drive", items: [dropped] })
+
+		select([fresh])
+		listingQuery.current = { ...listingQuery.current, data: [] }
+		refresh()
+
+		expect(useDriveStore.getState().selectedItems).toEqual([fresh])
 	})
 
 	it("drops a selected hit that a push removed from the result set", () => {

@@ -28,6 +28,7 @@ import { ConfirmDialog } from "@/components/dialogs/confirmDialog"
 import { TypedConfirmDialog } from "@/components/dialogs/typedConfirmDialog"
 import { DotFilenConfirmDialog } from "@/features/drive/components/dotFilenConfirmDialog"
 import { includesRootDotFilen } from "@/features/drive/lib/dotFilenGuard"
+import { stillInTrash } from "@/features/drive/lib/stillInTrash"
 import { cachedListing } from "@/features/drive/queries/drive"
 import { openDriveDetails } from "@/features/drive/store/useDriveDetailsPanel"
 import { DOT_FILEN_DIR_NAME } from "@filen/shared"
@@ -141,7 +142,15 @@ export function useDriveDialogHost({ variant, hiddenNoticeApplies, infoOpensDeta
 	}
 
 	async function handleDeleteConfirm(items: DriveItem[]): Promise<void> {
-		await runBulkDialogActivity(driveActivity(items, DRIVE_DELETE_PERMANENTLY, deleteItemsPermanently))
+		const targets = stillInTrash(items, variant)
+
+		if (targets.length === 0) {
+			closeActiveDialog()
+
+			return
+		}
+
+		await runBulkDialogActivity(driveActivity(targets, DRIVE_DELETE_PERMANENTLY, deleteItemsPermanently))
 	}
 
 	// A selection's restore CONFIRMS (one item restores directly — see selectionActions.ts's trash entries and

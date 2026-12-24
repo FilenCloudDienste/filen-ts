@@ -8,6 +8,7 @@ import type { Dir } from "@filen/sdk-rs"
 vi.mock("@/queries/client", () => ({ queryClient: new QueryClient() }))
 
 import { narrowItem, type DriveItem } from "@/features/drive/lib/item"
+import { useDriveListboxCursor } from "@/features/drive/hooks/useDriveListboxCursor"
 import { useDriveListboxNav } from "@/features/drive/hooks/useDriveListboxNav"
 import type { DriveViewMode } from "@/features/drive/lib/preferences"
 import type { DriveVirtualizer } from "@/features/drive/hooks/useDriveVirtualizer"
@@ -46,6 +47,8 @@ describe("useDriveListboxNav — focusCursor", () => {
 			(props: { viewMode: DriveViewMode; columns: number; virtualizer: DriveVirtualizer["active"]["handle"] }) =>
 				useDriveListboxNav({
 					items,
+					cursor: useDriveListboxCursor({ items, variant: "drive", splat: "a" }),
+					viewportHeight: () => 0,
 					viewMode: props.viewMode,
 					columns: props.columns,
 					virtualizer: props.virtualizer,

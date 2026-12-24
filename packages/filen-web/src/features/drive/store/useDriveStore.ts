@@ -1,16 +1,19 @@
 import { create } from "zustand"
 import { toggleInArray, removeSelectedIds, pruneSelection } from "@filen/shared"
 import { type DriveItem } from "@/features/drive/lib/item"
+import { type DriveVariant } from "@/features/drive/lib/preferences"
 import { driveRowKey } from "@/features/drive/lib/rowKey"
 
 const driveItemId = (item: DriveItem): string => item.data.uuid
 
 // Set by the "Open containing directory" action just before it navigates; consumed exactly once by
 // the DESTINATION listing (hooks/useDriveListboxNav.ts), which selects, scrolls to and focuses the
-// row. Carries the destination splat too, so it can only ever fire on the listing it was meant for —
-// and so an unrelated navigation can drop it instead of hijacking a later listing's cursor.
+// row. Carries the destination listing too (the flat ones share the drive root's empty splat), so it can only ever fire
+// on the listing it was meant for — and so an unrelated navigation can drop it instead of hijacking a later listing's
+// cursor.
 export interface PendingReveal {
 	uuid: string
+	variant: DriveVariant
 	splat: string
 }
 

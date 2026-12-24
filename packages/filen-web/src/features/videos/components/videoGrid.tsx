@@ -12,7 +12,7 @@ import {
 import { useTranslation } from "react-i18next"
 import { useRouter } from "@tanstack/react-router"
 import { defaultRangeExtractor } from "@tanstack/virtual-core"
-import { useVirtualList, type Virtualizer } from "@/lib/virtualList"
+import { useVirtualList, withActiveRow, type Virtualizer } from "@/lib/virtualList"
 import { SearchXIcon, SlidersHorizontalIcon, ClapperboardIcon } from "lucide-react"
 import { useElementSize } from "@/lib/useElementSize"
 import { SearchInput } from "@/features/drive/components/searchInput"
@@ -47,7 +47,6 @@ import {
 	GRID_SORTS,
 	gridKeyAction,
 	gridPrefsKey,
-	withActiveRow,
 	needsProbeFacts,
 	type GridPrefs,
 	type GridQuality,

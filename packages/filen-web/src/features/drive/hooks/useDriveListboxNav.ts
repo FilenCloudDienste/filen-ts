@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useState, type KeyboardEvent, type MouseEvent } from "react"
+import { useEffect, useEffectEvent, useRef, type FocusEvent, type KeyboardEvent, type MouseEvent } from "react"
 import { driveItemName } from "@filen/shared"
 import {
 	clampListboxIndex,
@@ -8,25 +8,37 @@ import {
 	listboxKeyTargetIsInteractive,
 	listboxPageStep,
 	listboxRangeItems,
-	resolveCursorIndex,
 	touchTapIntent
 } from "@/features/drive/lib/listbox"
 import { type DriveItem } from "@/features/drive/lib/item"
 import { driveRowKey } from "@/features/drive/lib/rowKey"
 import { type DriveVariant, type DriveViewMode } from "@/features/drive/lib/preferences"
 import { useDriveStore } from "@/features/drive/store/useDriveStore"
+import { hasClosest } from "@/lib/domTarget"
 import { hasCommandModifier, isActivationKey } from "@/lib/rowKeys"
+import { isAnyOverlayOpen } from "@/lib/keymap/dialogGuard"
+import { type DriveListboxCursor } from "@/features/drive/hooks/useDriveListboxCursor"
 import { type DriveVirtualizer } from "@/features/drive/hooks/useDriveVirtualizer"
 import { ROW_HEIGHT, TILE_ROW_HEIGHT } from "@/features/drive/lib/gridLayout"
 import { useListboxTypeAhead } from "@/features/drive/hooks/useListboxTypeAhead"
 
+// Where focus keeps belonging to the row it was on: a row, and the layers that give it back as they close.
+const ROW_FOCUS_SELECTOR = '[role="option"], [role="menu"], [role="dialog"], [role="alertdialog"]'
+
+function keepsRowFocus(target: EventTarget | null): boolean {
+	return hasClosest(target) && target.closest(ROW_FOCUS_SELECTOR) !== null
+}
+
 interface UseDriveListboxNavParams {
 	items: DriveItem[]
+	cursor: DriveListboxCursor
 	viewMode: DriveViewMode
 	columns: number
+	// The height a page of rows fills: the scroller's, as the listbox inside it is as tall as all its rows.
+	viewportHeight: () => number
 	virtualizer: DriveVirtualizer["active"]["handle"]
 	itemRefs: DriveVirtualizer["itemRefs"]
-	// A fresh directory/variant must never inherit the previous one's selection or cursor — keyed on
+	// A fresh directory/variant must never inherit the previous one's selection — keyed on
 	// [variant, splat] so both a remount and an in-place param change (deeper nav within drive.$.tsx)
 	// reset here.
 	variant: DriveVariant
@@ -38,6 +50,9 @@ export interface DriveListboxNav {
 	safeActiveIndex: number
 	handleKeyDown: (event: KeyboardEvent<HTMLDivElement>) => void
 	handlePointerSelect: (index: number, event: MouseEvent<HTMLDivElement>, pointerType: string) => void
+	// Both on the listbox: which row holds DOM focus.
+	handleFocus: (event: FocusEvent<HTMLDivElement>) => void
+	handleBlur: (event: FocusEvent<HTMLDivElement>) => void
 	// Moves the roving cursor + range anchor to `index` without scrolling/focusing — mirrors what a
 	// plain click does (setActive + setAnchor), used by the marquee to land the cursor at drag end.
 	setCursor: (index: number) => void
@@ -45,73 +60,45 @@ export interface DriveListboxNav {
 	focusCursor: () => void
 }
 
-// ARIA listbox roving-cursor navigation on top of the virtualizer: owns the cursor (activeIndex) and
-// range anchor, plain-Arrow/Home/End/PageUp/PageDown movement, type-ahead, Space toggle, Shift+Arrow range extension,
-// and pointer selection. Open, select-all and clear-selection are NOT handled here — they're registered keymap
-// commands (see the drive.* action defs in features/drive/lib/keymap.ts).
+// ARIA listbox roving-cursor navigation on top of the virtualizer: moves the cursor and range anchor
+// (useDriveListboxCursor) by plain-Arrow/Home/End/PageUp/PageDown, type-ahead, Space toggle, Shift+Arrow
+// range extension and pointer selection, and keeps DOM focus on a row when the focused one leaves. Open,
+// select-all and clear-selection are NOT handled here — they're registered keymap commands (see the
+// drive.* action defs in features/drive/lib/keymap.ts).
 export function useDriveListboxNav({
 	items,
+	cursor,
 	viewMode,
 	columns,
+	viewportHeight,
 	virtualizer,
 	itemRefs,
 	variant,
 	splat,
 	onOpen
 }: UseDriveListboxNavParams): DriveListboxNav {
-	// Tracked by row identity (driveRowKey), not position — a positional index alone drifts under a
-	// background reorder (sort-by-size backfilling sizes, a live socket/optimistic patch) with no
-	// navigation, silently retargeting Enter/Shift+Arrow onto the wrong item. Not the bare uuid either:
-	// the Shared by me root lists one item once per receiver, and a uuid would resolve to the first of
-	// them. `null` means "no move has happened yet in this directory/variant", which resolveCursorIndex
-	// falls back to the fallback index below (0 initially), same as the plain positional default this
-	// replaces.
-	const [activeKey, setActiveKey] = useState<string | null>(null)
-	const [anchorKey, setAnchorKey] = useState<string | null>(null)
-	// The last position each cursor actually resolved to — what resolveCursorIndex falls back to once
-	// its row is no longer present in `items` (deleted/filtered/moved out from under the cursor), so
-	// a vanished target lands on its nearest surviving neighbor instead of snapping back to index 0.
-	// Kept as state (not a ref) and adjusted synchronously during render — React's documented pattern
-	// for deriving state from a changed input without an extra effect round trip (see "Adjusting state
-	// when a prop changes" in the React docs); a ref cannot be read during render under React Compiler.
-	const [activeFallback, setActiveFallback] = useState(0)
-	const [anchorFallback, setAnchorFallback] = useState(0)
+	const { keys, activeIndex: safeActiveIndex, anchorIndex: safeAnchorIndex, setActiveKey, setAnchorKey } = cursor
 	const pendingReveal = useDriveStore(state => state.pendingReveal)
 	const typeAhead = useListboxTypeAhead(driveItemName)
 
-	const keys = items.map(driveRowKey)
-	const safeActiveIndex = clampListboxIndex(resolveCursorIndex(activeKey, keys, activeFallback), items.length)
-	const safeAnchorIndex = clampListboxIndex(resolveCursorIndex(anchorKey, keys, anchorFallback), items.length)
+	// The row holding DOM focus, itself or through its ⋯ trigger, by key. Kept while a menu or dialog has the focus, which
+	// comes back to the row as it closes.
+	const focusedKeyRef = useRef<string | null>(null)
 
-	if (activeFallback !== safeActiveIndex) {
-		setActiveFallback(safeActiveIndex)
-	}
-
-	if (anchorFallback !== safeAnchorIndex) {
-		setAnchorFallback(safeAnchorIndex)
-	}
-
-	// A fresh directory/variant must never inherit the previous one's selection or cursor. Routes
-	// that only change `splat` (deeper nav within the same drive.$.tsx route) re-render this
-	// component in place rather than remounting it, so a plain mount effect would miss that case —
-	// keying on [variant, splat] instead covers both a remount and an in-place param change. The
-	// cursor reset is a deliberate navigation-driven reset (fires once per navigation, not a cascade);
-	// keeping it a post-commit effect preserves the exact pre-split behavior (clear selection + reset
-	// cursor together, after the new listing commits).
+	// A fresh directory/variant must never inherit the previous one's selection. Routes that only change
+	// `splat` (deeper nav within the same drive.$.tsx route) re-render this component in place rather than
+	// remounting it, so a plain mount effect would miss that case — keying on [variant, splat] instead
+	// covers both a remount and an in-place param change. The cursor resets with it (useDriveListboxCursor).
 	useEffect(() => {
 		useDriveStore.getState().clearSelectedItems()
-		// eslint-disable-next-line react-hooks-js/set-state-in-effect -- deliberate navigation reset, see above
-		setActiveKey(null)
-		setAnchorKey(null)
-		setActiveFallback(0)
-		setAnchorFallback(0)
+		focusedKeyRef.current = null
 
 		// A reveal armed for a DIFFERENT listing means the user navigated somewhere else instead — drop
 		// it rather than let it hijack this listing's cursor. One armed for THIS listing is left alone;
 		// the effect below is still waiting to consume it.
 		const reveal = useDriveStore.getState().pendingReveal
 
-		if (reveal !== null && reveal.splat !== splat) {
+		if (reveal !== null && (reveal.variant !== variant || reveal.splat !== splat)) {
 			useDriveStore.getState().clearPendingReveal()
 		}
 	}, [variant, splat])
@@ -145,7 +132,8 @@ export function useDriveListboxNav({
 	})
 
 	useEffect(() => {
-		if (pendingReveal?.splat !== splat) {
+		// By variant too: the flat listings share the drive root's empty splat.
+		if (pendingReveal === null || pendingReveal.variant !== variant || pendingReveal.splat !== splat) {
 			return
 		}
 
@@ -155,9 +143,92 @@ export function useDriveListboxNav({
 			return
 		}
 
-		// eslint-disable-next-line react-hooks-js/set-state-in-effect -- one-shot navigation-driven cursor move that clears its own trigger, see above
 		revealAt(index)
-	}, [pendingReveal, items, splat])
+	}, [pendingReveal, items, variant, splat])
+
+	const focusCursorRow = useEffectEvent(() => {
+		const item = items[safeActiveIndex]
+
+		if (item) {
+			// An anchor that left with the row would drift: only its position is held.
+			setAnchorKey(anchor => (anchor !== null && keys.includes(anchor) ? anchor : driveRowKey(item)))
+			// Held from now: this row may leave too before the next frame focuses it.
+			focusedKeyRef.current = driveRowKey(item)
+			itemRefs.focusItem(safeActiveIndex, { onlyFromPage: true })
+		}
+	})
+
+	// The focused row unmounted: it left the listing (trashed, restored, moved, here or elsewhere), or a grid tile was
+	// mounted again in another row as an item before it left. Its focus fell to the page, where the listbox hears no key,
+	// so the cursor's row takes it, unscrolled. Any other row still listed only scrolled out of the window.
+	useEffect(() => {
+		const focusedKey = focusedKeyRef.current
+
+		if (focusedKey === null) {
+			return
+		}
+
+		if (document.activeElement !== document.body) {
+			if (!keepsRowFocus(document.activeElement)) {
+				focusedKeyRef.current = null
+			}
+
+			return
+		}
+
+		// An open dialog drops its focus to the page too, as its focused button is disabled or removed.
+		if (isAnyOverlayOpen()) {
+			return
+		}
+
+		focusedKeyRef.current = null
+
+		const index = keys.indexOf(focusedKey)
+
+		if (pendingReveal === null && (index === -1 || index === safeActiveIndex)) {
+			focusCursorRow()
+		}
+	})
+
+	// The cursor follows the focus: held by its position alone after its row left, it would drift off the focused one.
+	function handleFocus(event: FocusEvent<HTMLDivElement>) {
+		// A row's menus are portaled out of the listbox but stay its React descendants.
+		if (!event.currentTarget.contains(event.target)) {
+			return
+		}
+
+		const option = event.target.closest('[role="option"]')
+		const position = option?.getAttribute("aria-posinset")
+		const item = position == null ? undefined : items[Number(position) - 1]
+
+		if (item === undefined) {
+			focusedKeyRef.current = null
+
+			return
+		}
+
+		const key = driveRowKey(item)
+
+		focusedKeyRef.current = key
+		setActiveKey(key)
+
+		// Another row's ⋯ trigger takes the range anchor along, unless the selection still holds the anchor's row: a range
+		// goes on from there. A press on the row itself leaves it to the click, which may extend the range from it.
+		if (event.target !== option && key !== keys[safeActiveIndex]) {
+			const anchor = keys[safeAnchorIndex]
+
+			if (!useDriveStore.getState().selectedItems.some(selected => driveRowKey(selected) === anchor)) {
+				setAnchorKey(key)
+			}
+		}
+	}
+
+	// Never raised for a row that unmounts. A window losing focus keeps its active element.
+	function handleBlur(event: FocusEvent<HTMLDivElement>) {
+		if (event.currentTarget.contains(event.target) && document.activeElement !== event.target && !keepsRowFocus(event.relatedTarget)) {
+			focusedKeyRef.current = null
+		}
+	}
 
 	function selectRange(anchor: number, active: number) {
 		useDriveStore.getState().setSelectedItems(listboxRangeItems(items, anchor, active))
@@ -264,7 +335,7 @@ export function useDriveListboxNav({
 		}
 
 		// Shift extends a range; with Ctrl, Cmd or Alt the arrow is some shortcut's, not the cursor's. A page is the
-		// rows the listbox shows, read when the key lands.
+		// rows the scroller shows, read when the key lands.
 		const grid = viewMode === "grid"
 		const perRow = grid ? columns : 1
 		const target = hasCommandModifier(event)
@@ -275,7 +346,7 @@ export function useDriveListboxNav({
 					items.length,
 					perRow,
 					grid,
-					listboxPageStep(event.currentTarget.clientHeight, grid ? TILE_ROW_HEIGHT : ROW_HEIGHT, perRow)
+					listboxPageStep(viewportHeight(), grid ? TILE_ROW_HEIGHT : ROW_HEIGHT, perRow)
 				)
 
 		if (target === null) {
@@ -310,5 +381,5 @@ export function useDriveListboxNav({
 		}
 	}
 
-	return { safeActiveIndex, handleKeyDown, handlePointerSelect, setCursor, focusCursor }
+	return { safeActiveIndex, handleKeyDown, handlePointerSelect, handleFocus, handleBlur, setCursor, focusCursor }
 }

@@ -27,9 +27,9 @@ beforeEach(() => {
 
 describe("pending reveal", () => {
 	it("round-trips a request and clears it again", () => {
-		useDriveStore.getState().requestReveal({ uuid: testUuid("a"), splat: "a/b" })
+		useDriveStore.getState().requestReveal({ variant: "drive", uuid: testUuid("a"), splat: "a/b" })
 
-		expect(useDriveStore.getState().pendingReveal).toEqual({ uuid: testUuid("a"), splat: "a/b" })
+		expect(useDriveStore.getState().pendingReveal).toEqual({ variant: "drive", uuid: testUuid("a"), splat: "a/b" })
 
 		useDriveStore.getState().clearPendingReveal()
 
@@ -37,10 +37,10 @@ describe("pending reveal", () => {
 	})
 
 	it("a second request replaces the first — only the latest reveal can ever fire", () => {
-		useDriveStore.getState().requestReveal({ uuid: testUuid("a"), splat: "a" })
-		useDriveStore.getState().requestReveal({ uuid: testUuid("b"), splat: "b" })
+		useDriveStore.getState().requestReveal({ variant: "drive", uuid: testUuid("a"), splat: "a" })
+		useDriveStore.getState().requestReveal({ variant: "drive", uuid: testUuid("b"), splat: "b" })
 
-		expect(useDriveStore.getState().pendingReveal).toEqual({ uuid: testUuid("b"), splat: "b" })
+		expect(useDriveStore.getState().pendingReveal).toEqual({ variant: "drive", uuid: testUuid("b"), splat: "b" })
 	})
 })
 
