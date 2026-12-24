@@ -1827,6 +1827,280 @@ describe("Sync (Notes)", () => {
 		})
 	})
 
+	describe("a push that reached the server but lost its answer", () => {
+		const base = hashNoteContent("base")
+		const lostAnswer = () => asSdkError(new Error("network down"), ErrorKind.Reqwest)
+		const refusal = () => asSdkError(new Error("rejected"), ErrorKind.Server, "invalid_params")
+		const handedOver = vi.fn()
+		let cloud = "base"
+		let sync: Sync
+		let unsubscribe: () => void = () => undefined
+
+		const type = (timestamp: number, content: string, baseContentHash = base) => {
+			notesState.inflightContent = { "note-1": [{ timestamp, content, note: mockNote("note-1"), baseContentHash }] }
+		}
+		const pass = async () => {
+			sync.executeNow()
+
+			await new Promise(resolve => setTimeout(resolve, 0))
+		}
+		// The next push reaches the cloud, and its answer is lost on the way back.
+		const loseNextAnswer = () => {
+			mockNotesSetContent.mockImplementationOnce(async ({ content }: { content: string }) => {
+				cloud = content
+
+				throw lostAnswer()
+			})
+		}
+
+		beforeEach(async () => {
+			cloud = "base"
+			handedOver.mockClear()
+			mockNotesGetContent.mockImplementation(async () => cloud)
+			mockNotesSetContent.mockReset()
+			mockNotesSetContent.mockImplementation(async ({ content }: { content: string }) => {
+				cloud = content
+
+				return { editedTimestamp: BigInt(0) }
+			})
+			sync = await createSync()
+
+			const subscription = events.subscribe("noteContentEdited", handedOver)
+
+			unsubscribe = () => subscription.remove()
+		})
+
+		afterEach(() => {
+			unsubscribe()
+			sync.cancel()
+			mockNotesSetContent.mockReset()
+		})
+
+		it("is no edit made elsewhere to what was typed on it: pushed over in silence", async () => {
+			loseNextAnswer()
+			type(1000, "first")
+			await pass()
+
+			expect(notesState.inflightContent["note-1"]).toHaveLength(1)
+
+			type(2000, "first, more")
+			await pass()
+
+			expect(cloud).toBe("first, more")
+			expect(notesState.inflightContent["note-1"]).toBeUndefined()
+			expect(alerts.normal).not.toHaveBeenCalled()
+		})
+
+		it("is not handed to the open editor as someone else's edit", async () => {
+			const detach = sync.attachEditor("note-1")
+
+			loseNextAnswer()
+			type(1000, "first")
+			await pass()
+
+			type(2000, "first, more")
+			await pass()
+
+			expect(handedOver).not.toHaveBeenCalled()
+			expect(cloud).toBe("first, more")
+			expect(alerts.normal).not.toHaveBeenCalled()
+
+			detach()
+		})
+
+		it("is recognised whichever of several such pushes the cloud holds", async () => {
+			loseNextAnswer()
+			type(1000, "first")
+			await pass()
+
+			mockNotesSetContent.mockRejectedValueOnce(lostAnswer())
+			type(2000, "second")
+			await pass()
+
+			expect(cloud).toBe("first")
+
+			type(3000, "third")
+			await pass()
+
+			expect(cloud).toBe("third")
+			expect(alerts.normal).not.toHaveBeenCalled()
+		})
+
+		it("does not hide an edit made elsewhere since", async () => {
+			const detach = sync.attachEditor("note-1")
+
+			loseNextAnswer()
+			type(1000, "first")
+			await pass()
+
+			cloud = "theirs"
+			type(2000, "first, more")
+			await pass()
+
+			expect(handedOver).toHaveBeenCalledExactlyOnceWith({ noteUuid: "note-1", content: "theirs" })
+			expect(cloud).toBe("theirs")
+
+			detach()
+		})
+
+		it("is only known to the edits typed on it, not to ones on another base or older", async () => {
+			const known = (timestamp: number, baseContentHash?: string) =>
+				sync.typedOnPush("note-1", { timestamp, baseContentHash }, hashNoteContent("first"))
+
+			loseNextAnswer()
+			type(1000, "first")
+			await pass()
+
+			expect(known(2000, base)).toBe(true)
+			expect(known(2000, "other")).toBe(false)
+			expect(known(1000, base)).toBe(false)
+			expect(known(2000)).toBe(false)
+		})
+
+		it("a refused push is not one, and leaves an earlier one of the same text known", async () => {
+			const first = hashNoteContent("first")
+
+			mockNotesSetContent.mockRejectedValueOnce(refusal())
+			type(1000, "first")
+			await pass()
+
+			expect(sync.typedOnPush("note-1", { timestamp: 2000, baseContentHash: base }, first)).toBe(false)
+
+			loseNextAnswer()
+			await pass()
+			mockNotesSetContent.mockRejectedValueOnce(refusal())
+			await pass()
+
+			expect(sync.typedOnPush("note-1", { timestamp: 2000, baseContentHash: base }, first)).toBe(true)
+		})
+
+		describe("is forgotten once", () => {
+			const known = () => sync.typedOnPush("note-1", { timestamp: 5000, baseContentHash: base }, hashNoteContent("first"))
+
+			beforeEach(async () => {
+				loseNextAnswer()
+				type(1000, "first")
+				await pass()
+
+				expect(known()).toBe(true)
+			})
+
+			it("a push lands", async () => {
+				type(2000, "second")
+				await pass()
+
+				expect(known()).toBe(false)
+			})
+
+			it("the edits are discarded", async () => {
+				await sync.discardInflight("note-1")
+
+				expect(known()).toBe(false)
+			})
+
+			it("the edits are dropped after repeated rejections", async () => {
+				mockNotesSetContent.mockRejectedValue(refusal())
+
+				for (let attempt = 0; attempt < MAX_NON_RETRYABLE_REJECTIONS; attempt++) {
+					await pass()
+				}
+
+				expect(notesState.inflightContent["note-1"]).toBeUndefined()
+				expect(known()).toBe(false)
+			})
+
+			it("a pass finds the note's outbox empty", async () => {
+				notesState.inflightContent = {}
+				await pass()
+
+				expect(known()).toBe(false)
+			})
+
+			it("the sync is cancelled", () => {
+				sync.cancel()
+
+				expect(known()).toBe(false)
+			})
+		})
+
+		describe("over a newer version from elsewhere", () => {
+			// Nobody has the note open, so the push goes over theirs, and its answer is lost before the user is told.
+			beforeEach(async () => {
+				cloud = "theirs"
+				loseNextAnswer()
+				type(1000, "first")
+				await pass()
+
+				expect(cloud).toBe("first")
+				expect(alerts.normal).not.toHaveBeenCalled()
+			})
+
+			it("tells it once the text typed on it lands, and only then", async () => {
+				type(2000, "first, more")
+				await pass()
+
+				expect(alerts.normal).toHaveBeenCalledExactlyOnceWith("note_overwrote_newer_remote_changes")
+
+				type(3000, "and more", hashNoteContent("first, more"))
+				await pass()
+
+				expect(alerts.normal).toHaveBeenCalledTimes(1)
+			})
+
+			it("tells it when the cloud already holds what is left to push", async () => {
+				await pass()
+
+				expect(alerts.normal).toHaveBeenCalledTimes(1)
+			})
+
+			it("tells it with the note open in an editor, which has nothing to answer", async () => {
+				const detach = sync.attachEditor("note-1")
+
+				type(2000, "first, more")
+				await pass()
+
+				expect(handedOver).not.toHaveBeenCalled()
+				expect(alerts.normal).toHaveBeenCalledTimes(1)
+
+				detach()
+			})
+
+			it("tells it when the peek fails", async () => {
+				mockNotesGetContent.mockRejectedValueOnce(new Error("peek failed"))
+				type(2000, "first, more")
+				await pass()
+
+				expect(cloud).toBe("first, more")
+				expect(alerts.normal).toHaveBeenCalledTimes(1)
+			})
+
+			it("still tells it after further lost answers", async () => {
+				loseNextAnswer()
+				type(2000, "second")
+				await pass()
+
+				expect(alerts.normal).not.toHaveBeenCalled()
+
+				type(3000, "third")
+				await pass()
+
+				expect(cloud).toBe("third")
+				expect(alerts.normal).toHaveBeenCalledTimes(1)
+			})
+
+			it("is not told again after Keep mine, whose edits still know their own push", async () => {
+				const kept = hashNoteContent("theirs, more")
+
+				sync.keptMine("note-1", kept)
+				type(2000, "first, more", kept)
+				await pass()
+
+				expect(cloud).toBe("first, more")
+				expect(alerts.normal).not.toHaveBeenCalled()
+			})
+		})
+	})
+
 	describe("hold (remote-edit prompt open)", () => {
 		it("a pass leaves a held note alone and pushes the others; releasing schedules its push", async () => {
 			const sync = await createSync()

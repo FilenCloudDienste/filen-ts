@@ -210,6 +210,7 @@ export const TextEditor = ({
 	saveHandleRef,
 	onDocumentEditedChange,
 	onDocumentStatus,
+	onReadyChange,
 	onRendererDied,
 	onScrolledChange,
 	paddingTop,
@@ -246,6 +247,8 @@ export const TextEditor = ({
 	saveHandleRef?: { current: (() => Promise<File | null>) | null }
 	onDocumentEditedChange?: (edited: boolean) => void
 	onDocumentStatus?: (status: TextEditorDocumentStatus) => void
+	/** Whether this editor's page has loaded: false from its mount until then. */
+	onReadyChange?: (ready: boolean) => void
 	/**
 	 * The WebView's renderer is gone, and with it every edit not yet reported. It is not revived in place:
 	 * a reload would restart from the document of this mount. The host remounts this component, whole, on
@@ -289,6 +292,9 @@ export const TextEditor = ({
 	const rendererDeadRef = useRef<boolean>(false)
 	// The document turned out not to be writable back as it was read. Only known once it has loaded.
 	const [documentReadOnly, setDocumentReadOnly] = useState<boolean>(false)
+	// This editor's own: another can be mounted at the same time, stacked on this one or below it.
+	const [ready, setReady] = useState<boolean>(false)
+	const onReadyChangeRef = useRef(onReadyChange)
 	const readOnly = hostReadOnly || documentReadOnly
 
 	const markdownPreviewActive = !id ? false : (textEditorMarkdownPreviewActive[id] ?? false)
@@ -306,7 +312,8 @@ export const TextEditor = ({
 				}
 
 				case "ready": {
-					useTextEditorStore.getState().setReady(true)
+					setReady(true)
+					onReadyChangeRef.current?.(true)
 
 					break
 				}
@@ -387,7 +394,8 @@ export const TextEditor = ({
 	})
 
 	useEffect(() => {
-		useTextEditorStore.getState().setReady(false)
+		// A host that remounts its editor still has the last one's.
+		onReadyChangeRef.current?.(false)
 
 		// Clear stale format state from any previous richtext editor instance
 		// (the Zustand store is global so it survives mount/unmount). The new
@@ -563,6 +571,7 @@ export const TextEditor = ({
 	const rendererDiedRef = useRef<(() => void) | null>(null)
 
 	useLayoutEffect(() => {
+		onReadyChangeRef.current = onReadyChange
 		onValueChangeRef.current = onValueChange
 		rendererDiedRef.current = rendererDied
 	})
@@ -641,7 +650,12 @@ export const TextEditor = ({
 					</View>
 				)}
 			</DomKeyboardHost>
-			{type === "markdown" && <MarkdownPreviewButton id={id ?? "textEditor"} />}
+			{type === "markdown" && (
+				<MarkdownPreviewButton
+					id={id ?? "textEditor"}
+					ready={ready}
+				/>
+			)}
 		</Fragment>
 	)
 }

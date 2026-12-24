@@ -8,7 +8,7 @@ import { vi, describe, it, expect, beforeEach, afterEach } from "vitest"
 import { EventEmitter } from "eventemitter3"
 vi.mock("@/lib/logger", async () => await import("@/tests/mocks/logger"))
 
-const { emitter, state, confirm3, refetch, contentUpdate, hold, release, settled, syncDebounced, getContent, editor, attachEditor } =
+const { emitter, state, confirm3, refetch, contentUpdate, hold, release, settled, syncDebounced, getContent, editor, attachEditor, keptMine } =
 	vi.hoisted(() => ({
 		emitter: { current: null as EventEmitter | null },
 		state: {
@@ -16,6 +16,8 @@ const { emitter, state, confirm3, refetch, contentUpdate, hold, release, settled
 			cached: "old" as string | undefined,
 			readSinceGap: false,
 			peekedSinceReconnect: false,
+			// What a push of this device that was never answered left in the cloud.
+			unanswered: undefined as string | undefined,
 			unlocked: Promise.resolve() as Promise<void>
 		},
 		getContent: vi.fn<() => Promise<string | undefined>>(),
@@ -33,7 +35,8 @@ const { emitter, state, confirm3, refetch, contentUpdate, hold, release, settled
 		hold: vi.fn(),
 		release: vi.fn(),
 		settled: { current: Promise.resolve() },
-		syncDebounced: vi.fn()
+		syncDebounced: vi.fn(),
+		keptMine: vi.fn()
 	}))
 
 const { createNote, surfaces } = vi.hoisted(() => ({
@@ -56,7 +59,6 @@ vi.mock("expo-router/react-navigation", () => ({ useHeaderHeight: () => 0 }))
 vi.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) }))
 vi.mock("uniwind", () => ({ useResolveClassNames: () => ({ color: "#000" }) }))
 vi.mock("react-i18next", async () => await import("@/tests/mocks/reactI18next"))
-vi.mock("zustand/shallow", async () => await import("@/tests/mocks/zustandShallow"))
 vi.mock("@/components/ui/view", () => ({ default: ({ children }: { children?: unknown }) => children ?? null }))
 vi.mock("@/components/ui/listEmpty", () => ({
 	default: ({ action, icon }: { action?: unknown; icon: string }) => {
@@ -130,7 +132,9 @@ vi.mock("@/features/notes/components/sync", () => ({
 		syncDebounced,
 		hold,
 		attachEditor,
-		peekedSince: () => state.peekedSinceReconnect
+		peekedSince: () => state.peekedSinceReconnect,
+		typedOnPush: (_uuid: string, _entry: unknown, hash: string) => state.unanswered !== undefined && hash === `h(${state.unanswered})`,
+		keptMine
 	}
 }))
 vi.mock("@/lib/auth", () => ({ useStringifiedClient: () => ({ userId: 1 }) }))
@@ -155,7 +159,6 @@ vi.mock("@/features/notes/store/useNotesInflight.store", async () => {
 vi.mock("@/features/notes/store/useNotesOffline.store", () => ({
 	default: { getState: () => ({ openContentView: () => undefined, closeContentView: () => undefined }) }
 }))
-vi.mock("@/stores/useTextEditor.store", () => ({ default: () => false }))
 vi.mock("@/lib/events", () => ({
 	default: {
 		subscribe: (name: string, listener: (payload: unknown) => void) => {
@@ -223,6 +226,7 @@ beforeEach(() => {
 	state.cached = "old"
 	state.readSinceGap = false
 	state.peekedSinceReconnect = false
+	state.unanswered = undefined
 	state.unlocked = Promise.resolve()
 	editor.seeds = []
 	editor.retry = null
@@ -353,6 +357,7 @@ describe("a note edited elsewhere while open", () => {
 
 		expect(state.inflight["n1"]?.map(entry => entry.baseContentHash)).toEqual(["h(theirs)", "h(theirs)"])
 		expect(state.inflight["n1"]?.map(entry => entry.content)).toEqual(["mine 1", "mine 2"])
+		expect(keptMine).toHaveBeenCalledExactlyOnceWith("n1", "h(theirs)")
 		expect(release).toHaveBeenCalledTimes(1)
 	})
 
@@ -364,6 +369,7 @@ describe("a note edited elsewhere while open", () => {
 		await flush()
 
 		expect(state.inflight["n1"]).toEqual([{ timestamp: 1, content: "mine", note }])
+		expect(keptMine).toHaveBeenCalledExactlyOnceWith("n1", undefined)
 	})
 
 	it("edits already synced leave the editor clean: takes theirs with no prompt", async () => {
@@ -471,6 +477,19 @@ describe("a note edited elsewhere while open", () => {
 		await flush()
 
 		expect(confirm3).not.toHaveBeenCalled()
+	})
+
+	it("after a socket gap, a push of this device that was never answered is not asked about", async () => {
+		state.inflight = { n1: [{ timestamp: 2, content: "mine, more", note, baseContentHash: "h(old)" }] }
+		state.unanswered = "mine"
+		getContent.mockResolvedValue("mine")
+
+		socketReconnected()
+		await flush()
+
+		expect(confirm3).not.toHaveBeenCalled()
+		expect(state.inflight["n1"]?.map(entry => entry.baseContentHash)).toEqual(["h(old)"])
+		expect(release).toHaveBeenCalledTimes(1)
 	})
 
 	it("registers as the note's editor, so a pass hands it an edit found under unsynced edits", () => {

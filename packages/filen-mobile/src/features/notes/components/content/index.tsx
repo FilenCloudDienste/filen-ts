@@ -24,8 +24,6 @@ import useNotesInflightStore, {
 	useNoteHasInflight
 } from "@/features/notes/store/useNotesInflight.store"
 import useNotesOfflineStore from "@/features/notes/store/useNotesOffline.store"
-import useTextEditorStore from "@/stores/useTextEditor.store"
-import { useShallow } from "zustand/shallow"
 import { useEffect, useCallback, useRef, useState } from "react"
 import { run, conflictCopyStamp, hashNoteContent, buildInflightEntries, hasNoteWriteAccess, newestEntry } from "@filen/shared"
 import events from "@/lib/events"
@@ -140,15 +138,12 @@ export async function flushInflightContentWithAlert(): Promise<void> {
 	}
 }
 
-const Loading = ({ children, loading, noteType }: { children: React.ReactNode; loading?: boolean; noteType: NoteType }) => {
+const Loading = ({ children, loading }: { children: React.ReactNode; loading: boolean }) => {
 	const textForeground = useResolveClassNames("text-foreground")
-	const textEditorReady = useTextEditorStore(useShallow(state => state.ready))
-
-	const showLoader = noteType === NoteType.Checklist ? loading : loading || !textEditorReady
 
 	return (
 		<View className="flex-1">
-			{showLoader && (
+			{loading && (
 				<AnimatedView
 					// The loading overlay must never intercept touches. Before, the
 					// absolute inset-0 overlay sat on top of the editor and (in the inflight
@@ -227,6 +222,8 @@ const Content = ({ note, history }: { note: Note; history?: NoteHistory | null }
 	const [hideCompleted] = useChecklistHideCompleted(note.uuid)
 	const { generation: editorGeneration, remount: remountEditor, retry: retryEditor } = useRendererRemount()
 	const [editorFailed, setEditorFailed] = useState<boolean>(false)
+	// Whether the mounted editor's page has loaded.
+	const [editorReady, setEditorReady] = useState<boolean>(false)
 	// "Load theirs" under way, or the dataUpdatedAt its failed read left: only a newer body ends that.
 	const [loadingTheirs, setLoadingTheirs] = useState<"loading" | { failedAt: number } | null>(null)
 	const reloadingRef = useRef<boolean>(false)
@@ -441,9 +438,16 @@ const Content = ({ note, history }: { note: Note; history?: NoteHistory | null }
 				return
 			}
 
-			// Already answered: the unsynced edits were kept over exactly this content.
-			if (content !== undefined && newestEntry(getInflightContentForNote(note.uuid))?.baseContentHash === hashNoteContent(content)) {
-				return
+			const newest = newestEntry(getInflightContentForNote(note.uuid))
+
+			if (content !== undefined && newest !== undefined) {
+				const contentHash = hashNoteContent(content)
+
+				// Already answered: the unsynced edits were kept over exactly this content. Or a push of this device
+				// they were typed on, whose answer was lost.
+				if (newest.baseContentHash === contentHash || sync.typedOnPush(note.uuid, newest, contentHash)) {
+					return
+				}
 			}
 
 			if ((getInflightContentForNote(note.uuid) ?? []).length === 0) {
@@ -508,6 +512,8 @@ const Content = ({ note, history }: { note: Note; history?: NoteHistory | null }
 					// The edits become the newest version, pushed once released, against this version's content
 					// as the base so the push, which the user chose, raises no overwrite warning.
 					const theirsHash = content === undefined ? undefined : hashNoteContent(content)
+
+					sync.keptMine(note.uuid, theirsHash)
 
 					if ((getInflightContentForNote(note.uuid) ?? []).length > 0) {
 						useNotesInflightStore.getState().setInflightContent(prev => {
@@ -722,14 +728,7 @@ const Content = ({ note, history }: { note: Note; history?: NoteHistory | null }
 
 	// Trying again keeps the query's status while an older body is cached, so the error page would not react.
 	if (loadingTheirs === "loading" || (readFailed && noteContentQuery.isFetching)) {
-		return (
-			<Loading
-				loading={true}
-				noteType={noteType}
-			>
-				{null}
-			</Loading>
-		)
+		return <Loading loading={true}>{null}</Loading>
 	}
 
 	if (readFailed) {
@@ -775,10 +774,7 @@ const Content = ({ note, history }: { note: Note; history?: NoteHistory | null }
 	const surface = noteType === NoteType.Checklist ? "checklist" : noteType === NoteType.Rich ? "rich" : "plain"
 
 	return (
-		<Loading
-			loading={loading}
-			noteType={noteType}
-		>
+		<Loading loading={loading || (noteType !== NoteType.Checklist && !editorReady)}>
 			<SeededEditor
 				// The only way new content reaches an editor (neither follows `initialValue` once mounted). Stable
 				// while there are unsynced edits, and across a read that brings what the editor already holds.
@@ -799,6 +795,7 @@ const Content = ({ note, history }: { note: Note; history?: NoteHistory | null }
 					/>
 				) : (
 					<TextEditor
+						onReadyChange={setEditorReady}
 						onRendererDied={() => {
 							if (!remountEditor()) {
 								setEditorFailed(true)

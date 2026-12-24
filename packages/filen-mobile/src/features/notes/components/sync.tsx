@@ -32,6 +32,13 @@ import events from "@/lib/events"
 import { whenUnlockedForeground } from "@/lib/unlockedForeground"
 import { OutboxSync } from "@/lib/outboxSync"
 
+// Per note, how many pushes without an answer are kept.
+const MAX_UNANSWERED_PUSHES = 8
+
+// A push that was never answered, which may have reached the cloud: the hashes it was typed on (`from`) and sent as
+// (`to`), and its entry's stamp. `buried`: it went out over a newer version from elsewhere, and nobody was told.
+type UnansweredPush = { from: string; to: string; upTo: number; buried: boolean }
+
 // The note's newest outbox entry, when it was typed on `base` (none left, or rebased: undefined).
 function newestEntryOnBase(noteUuid: string, base: string | undefined): InflightContent[string][number] | undefined {
 	const newest = newestEntry(useNotesInflightStore.getState().inflightContent[noteUuid])
@@ -55,6 +62,10 @@ export class Sync extends OutboxSync<InflightContent> {
 	private readonly editors: Map<string, number> = new Map<string, number>()
 	// Notes a pass handed an edit made elsewhere to their editor, until a push of them lands.
 	private readonly handedOff: Set<string> = new Set<string>()
+	// Per note, the pushes sent since one last landed, oldest first: what was typed on one still carries the base
+	// from before it, and must not take it for an edit made elsewhere. One that buried a newer version leaves telling
+	// it to the next push that lands. In memory only, and gone with the note's outbox.
+	private readonly unanswered: Map<string, UnansweredPush[]> = new Map<string, UnansweredPush[]>()
 	// When each note's last successful conflict peek began.
 	private readonly peeks: Map<string, number> = new Map<string, number>()
 	// Notes whose last push failed in a way the next attempt can fix (network, session), re-driven on a
@@ -78,6 +89,7 @@ export class Sync extends OutboxSync<InflightContent> {
 		this.syncTimeout = null
 		super.cancel()
 		this.failed.clear()
+		this.unanswered.clear()
 		this.retryStep = 0
 		this.pushLanded = false
 		this.pauseRetry()
@@ -145,8 +157,72 @@ export class Sync extends OutboxSync<InflightContent> {
 		})
 
 		this.nonRetryableRejections.delete(noteUuid)
+		this.unanswered.delete(noteUuid)
 
 		return await this.flushToDisk(useNotesInflightStore.getState().inflightContent)
+	}
+
+	// Whether `entry` was typed on a push hashed `hash` that was never answered: the cloud holding that is no edit
+	// made elsewhere.
+	public typedOnPush(
+		noteUuid: string,
+		entry: Pick<InflightContent[string][number], "baseContentHash" | "timestamp">,
+		hash: string
+	): boolean {
+		return (
+			this.unanswered
+				.get(noteUuid)
+				?.some(sent => sent.to === hash && sent.from === entry.baseContentHash && sent.upTo < entry.timestamp) === true
+		)
+	}
+
+	// The user kept their edits over a version hashed `base` (undefined: unreadable, they are pushed unchecked), which
+	// they build on now, as do their unanswered pushes. What those buried is answered too.
+	public keptMine(noteUuid: string, base: string | undefined): void {
+		const sent = this.unanswered.get(noteUuid)
+
+		if (sent === undefined) {
+			return
+		}
+
+		if (base === undefined) {
+			this.unanswered.delete(noteUuid)
+
+			return
+		}
+
+		this.unanswered.set(
+			noteUuid,
+			sent.map(push => ({ ...push, from: base, buried: false }))
+		)
+	}
+
+	// Before the push goes out, once per entry however often it is sent. One without a base is pushed unchecked, and
+	// so is what is typed on it.
+	private recordUnanswered(noteUuid: string, entry: InflightContent[string][number], hash: string, buried: boolean): void {
+		if (entry.baseContentHash === undefined) {
+			return
+		}
+
+		const sent = this.unanswered.get(noteUuid) ?? []
+		const push = {
+			from: entry.baseContentHash,
+			to: hash,
+			upTo: entry.timestamp,
+			buried: buried || sent.some(earlier => earlier.upTo === entry.timestamp && earlier.buried)
+		}
+
+		this.unanswered.set(noteUuid, [...sent.filter(earlier => earlier.upTo !== entry.timestamp), push].slice(-MAX_UNANSWERED_PUSHES))
+	}
+
+	// The server refused the push recorded last: the pushes unanswered before it are what is left. Nothing when the
+	// edits were discarded meanwhile.
+	private restoreUnanswered(noteUuid: string, before: UnansweredPush[] | undefined): void {
+		if (before === undefined) {
+			this.unanswered.delete(noteUuid)
+		} else if (this.unanswered.has(noteUuid)) {
+			this.unanswered.set(noteUuid, before)
+		}
 	}
 
 	// The note is open in an editor until the returned detach(), which answers edits made elsewhere that a
@@ -351,6 +427,7 @@ export class Sync extends OutboxSync<InflightContent> {
 
 				if (Object.keys(inflightContent).length === 0) {
 					this.nonRetryableRejections.clear()
+					this.unanswered.clear()
 
 					return null
 				}
@@ -362,6 +439,13 @@ export class Sync extends OutboxSync<InflightContent> {
 				for (const trackedUuid of this.nonRetryableRejections.keys()) {
 					if (!hasInflightEntries(inflightContent, trackedUuid)) {
 						this.nonRetryableRejections.delete(trackedUuid)
+					}
+				}
+
+				// Edits queued afresh never saw these.
+				for (const trackedUuid of this.unanswered.keys()) {
+					if (!hasInflightEntries(inflightContent, trackedUuid)) {
+						this.unanswered.delete(trackedUuid)
 					}
 				}
 
@@ -496,7 +580,8 @@ export class Sync extends OutboxSync<InflightContent> {
 		// know history has it") is the failure being prevented. Entries WITHOUT a
 		// base hash (persisted by older app versions) push unchecked — a one-time
 		// grace instead of migration machinery. A failed peek also pushes unchecked:
-		// availability beats the toast.
+		// availability beats the toast. The cloud holding this device's own push whose
+		// answer was lost is no conflict (typedOnPush).
 		let mostRecentContent = snapshot
 		// What the peek read (undecryptable reads as ""), undefined when there was no peek or it failed.
 		let cloudContent: string | undefined
@@ -552,14 +637,21 @@ export class Sync extends OutboxSync<InflightContent> {
 		// rescheduled debounce and is immune to device-clock skew. Captured once the entry to push is
 		// settled: typing during the peek pushes the newest.
 		const syncedUpTo = mostRecentContent.timestamp
+		const cloudContentHash = cloudContent === undefined ? undefined : hashNoteContent(cloudContent)
+		const cloudEditedElsewhere =
+			cloudContentHash !== undefined &&
+			cloudContentHash !== mostRecentContent.baseContentHash &&
+			cloudContent !== mostRecentContent.content &&
+			!(cloudDecrypted && this.typedOnPush(noteUuid, mostRecentContent, cloudContentHash))
+		const unanswered = this.unanswered.get(noteUuid)
+		// Also what an unanswered push already went over: the cloud holds that push, or may, when the peek failed.
 		const overwritesNewerRemoteContent =
-			cloudContent !== undefined &&
-			hashNoteContent(cloudContent) !== mostRecentContent.baseContentHash &&
-			cloudContent !== mostRecentContent.content
+			cloudEditedElsewhere ||
+			unanswered?.some(sent => sent.buried && (cloudContentHash === undefined || sent.to === cloudContentHash)) === true
 
 		// The note is open in an editor: its user decides, as over an edit the socket reported (the socket
 		// was down, say, while the app was in the background). Nothing is pushed until they answer.
-		if (overwritesNewerRemoteContent && cloudDecrypted && cloudContent !== undefined && this.editors.has(noteUuid)) {
+		if (cloudEditedElsewhere && cloudDecrypted && cloudContent !== undefined && this.editors.has(noteUuid)) {
 			this.handedOff.add(noteUuid)
 
 			events.emit("noteContentEdited", {
@@ -572,8 +664,12 @@ export class Sync extends OutboxSync<InflightContent> {
 
 		const pushedContentHash = hashNoteContent(mostRecentContent.content)
 
+		this.recordUnanswered(noteUuid, mostRecentContent, pushedContentHash, overwritesNewerRemoteContent)
+
 		try {
 			if (!(await this.pushContent(liveNote, mostRecentContent, pushedContentHash, signal))) {
+				this.restoreUnanswered(noteUuid, unanswered)
+
 				return
 			}
 		} catch (e) {
@@ -609,6 +705,7 @@ export class Sync extends OutboxSync<InflightContent> {
 
 			// Counted toward the drop bound: never re-driven by the timer, which would only hasten the drop.
 			this.failed.delete(noteUuid)
+			this.restoreUnanswered(noteUuid, unanswered)
 
 			const previousRejections = this.nonRetryableRejections.get(noteUuid) ?? 0
 			const rejections = previousRejections + 1
@@ -627,6 +724,7 @@ export class Sync extends OutboxSync<InflightContent> {
 			}
 
 			this.nonRetryableRejections.delete(noteUuid)
+			this.unanswered.delete(noteUuid)
 
 			useNotesInflightStore.getState().setInflightContent(prev => {
 				const updated = {
@@ -663,6 +761,7 @@ export class Sync extends OutboxSync<InflightContent> {
 
 		// A successful push clears any accumulated rejection count for this note.
 		this.nonRetryableRejections.delete(noteUuid)
+		this.unanswered.delete(noteUuid)
 		this.handedOff.delete(noteUuid)
 		this.failed.delete(noteUuid)
 		this.pushLanded = true

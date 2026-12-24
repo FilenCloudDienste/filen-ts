@@ -59,8 +59,6 @@ vi.mock("uniwind", () => ({
 
 vi.mock("react-i18next", async () => await import("@/tests/mocks/reactI18next"))
 
-vi.mock("zustand/shallow", async () => await import("@/tests/mocks/zustandShallow"))
-
 // Component / store / lib modules that content/index.tsx imports but which the pure helpers
 // never touch. Stubbed so the module graph resolves without dragging in their own heavy deps.
 vi.mock("@/components/ui/view", () => ({ default: () => null }))
@@ -82,7 +80,6 @@ vi.mock("@/features/notes/queries/useNotesQuery", () => ({ notesQueryGet: () => 
 vi.mock("@/features/notes/store/useNotesInflight.store", () => ({
 	default: { getState: () => ({ inflightContent: {} }) }
 }))
-vi.mock("@/stores/useTextEditor.store", () => ({ default: () => false }))
 vi.mock("@/lib/events", () => ({ default: { subscribe: () => ({ remove: () => {} }) } }))
 vi.mock("@/lib/alerts", async () => await import("@/tests/mocks/alerts"))
 vi.mock("@/lib/i18n", async () => await import("@/tests/mocks/i18n"))

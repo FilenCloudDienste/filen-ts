@@ -8,7 +8,7 @@ import { compileFunction } from "node:vm"
 import * as React from "react"
 import * as jsxRuntime from "react/jsx-runtime"
 import * as compilerRuntime from "react/compiler-runtime"
-import { cleanup, render } from "@testing-library/react"
+import { act, cleanup, render } from "@testing-library/react"
 
 vi.mock("expo-crypto", async () => await import("@/tests/mocks/expoCrypto"))
 vi.mock("@/lib/logger", async () => await import("@/tests/mocks/logger"))
@@ -24,7 +24,7 @@ import { compileWithReactCompiler, compilerFailures, requireFromBabelPreset } fr
 type DomProps = {
 	initialValue: string
 	onValueChange: (value: string) => void
-	dom: Record<string, () => void>
+	dom: Record<string, (event?: unknown) => void>
 }
 
 type HostProps = {
@@ -32,6 +32,7 @@ type HostProps = {
 	initialValue: string
 	onValueChange: (value: string) => void
 	onRendererDied: (info: { written: boolean }) => void
+	onReadyChange?: (ready: boolean) => void
 }
 
 const domRender = vi.fn<(props: DomProps) => void>()
@@ -119,6 +120,27 @@ describe("the compiled TextEditor", () => {
 			rerender(fresh())
 		}
 
+		expect(domRender).toHaveBeenCalledOnce()
+	})
+
+	it("reports its page loading and loaded, without sending the seed again", () => {
+		const onReadyChange = vi.fn()
+
+		render(
+			React.createElement(TextEditor, {
+				type: "markdown",
+				initialValue: "# note",
+				onValueChange: () => {},
+				onRendererDied: () => {},
+				onReadyChange
+			})
+		)
+
+		expect(onReadyChange.mock.calls).toEqual([[false]])
+
+		act(() => domRender.mock.calls[0]?.[0].dom["onMessage"]?.({ nativeEvent: { data: JSON.stringify({ type: "ready" }) } }))
+
+		expect(onReadyChange.mock.calls).toEqual([[false], [true]])
 		expect(domRender).toHaveBeenCalledOnce()
 	})
 

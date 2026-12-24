@@ -5,15 +5,12 @@ import FontAwesome6 from "@expo/vector-icons/FontAwesome6"
 import { useSafeAreaInsets } from "react-native-safe-area-context"
 import { useTextEditorMarkdownPreviewActive } from "@/components/textEditor/markdownPreviewPreference"
 import { PressableScale } from "@/components/ui/pressables"
-import { useShallow } from "zustand/shallow"
-import useTextEditorStore from "@/stores/useTextEditor.store"
 
-const MarkdownPreviewButton = ({ id }: { id: string }) => {
+const MarkdownPreviewButton = ({ id, ready }: { id: string; ready: boolean }) => {
 	const keyboardState = useKeyboardState()
 	const textForeground = useResolveClassNames("text-foreground")
 	const insets = useSafeAreaInsets()
 	const [textEditorMarkdownPreviewActive, setTextEditorMarkdownPreviewActive] = useTextEditorMarkdownPreviewActive()
-	const textEditorReady = useTextEditorStore(useShallow(state => state.ready))
 
 	const active = textEditorMarkdownPreviewActive[id] ?? false
 
@@ -28,7 +25,7 @@ const MarkdownPreviewButton = ({ id }: { id: string }) => {
 		}))
 	}
 
-	if (keyboardState.isVisible || !textEditorReady) {
+	if (keyboardState.isVisible || !ready) {
 		return null
 	}
 

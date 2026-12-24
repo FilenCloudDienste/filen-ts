@@ -2,8 +2,6 @@ import { create } from "zustand"
 import type { TextEditorEvents } from "@/components/textEditor"
 
 export type TextEditorStore = {
-	ready: boolean
-	setReady: (ready: boolean) => void
 	/**
 	 * Stable dispatch wrapper installed by the live `<TextEditor>`. The route's
 	 * header reads it to render the rich-text toolbar inside the navigation bar
@@ -18,12 +16,6 @@ export type TextEditorStore = {
 }
 
 export const useTextEditorStore = create<TextEditorStore>(set => ({
-	ready: false,
-	setReady(ready) {
-		set({
-			ready
-		})
-	},
 	dispatch: null,
 	setDispatch(fn) {
 		set({

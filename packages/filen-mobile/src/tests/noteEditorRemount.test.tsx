@@ -128,7 +128,8 @@ vi.mock("@/features/notes/components/sync", async () => {
 			syncDebounced: () => undefined,
 			hold: () => ({ settled: Promise.resolve(), release: () => undefined }),
 			attachEditor: () => () => undefined,
-			peekedSince: () => false
+			peekedSince: () => false,
+			typedOnPush: () => false
 		}
 	}
 })

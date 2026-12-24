@@ -39,7 +39,7 @@ export const richtextStore = {
 }
 
 export const textEditorStore = {
-	default: { getState: () => ({ setReady: vi.fn(), setDispatch: vi.fn() }) }
+	default: { getState: () => ({ setDispatch: vi.fn() }) }
 }
 
 // Keeps the suites off @/lib/prompts -> the native alert module, which has no ESM entry under vitest.
