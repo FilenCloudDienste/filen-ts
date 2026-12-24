@@ -46,6 +46,10 @@ export const transfers = {
 	transfer_completed_with_errors_other: "Completed with {{count}} errors",
 	/** Finished-transfer row outcome label shown when a transfer failed with an error */
 	transfer_failed: "Failed",
+	/** Finished-transfer row outcome label shown when the app itself stopped an upload or download because the user left the app (locked the phone or switched apps) */
+	transfer_interrupted: "Stopped because you left the app",
+	/** Toast shown once when the user returns to the app after leaving it stopped running uploads or downloads; the Transfers list shows which ones */
+	transfers_interrupted_notice: "Transfers stopped because you left the app",
 	/** Finished-transfer row menu action: remove this single finished entry from the transfers list */
 	transfer_remove_from_list: "Remove from list",
 	/** Header menu action: remove all finished (completed/failed) entries from the transfers list */

@@ -1,6 +1,6 @@
 import auth from "@/lib/auth"
 import logger from "@/lib/logger"
-import { run, errorMessage, transferRetryStateOf } from "@filen/shared"
+import { run, transferRetryStateOf } from "@filen/shared"
 import * as FileSystem from "expo-file-system"
 import { getPreviewType } from "@/lib/previewType"
 import {
@@ -18,9 +18,10 @@ import {
 	type FilenSdkErrorInterface,
 	type TransferNetState
 } from "@filen/sdk-rs"
+import { stoppedByLeaving } from "@/features/transfers/leftForeground"
 import useTransfersStore, { type Transfer, type FinishedTransfer } from "@/features/transfers/store/useTransfers.store"
 import { unwrapDirMeta, unwrapFileMeta, unwrapParentUuid } from "@/lib/sdkUnwrap"
-import { isDeviceStorageFullError } from "@/lib/sdkErrors"
+import { errorToMessage, isDeviceStorageFullError } from "@/lib/sdkErrors"
 import { driveItemDisplayName } from "@/lib/decryption"
 import { isDirectoryItem } from "@/features/drive/driveSelectors"
 import { normalizeFilePathForExpo, normalizeFilePathForSdk } from "@/lib/paths"
@@ -31,11 +32,8 @@ import {
 	createCompositeAbortSignal,
 	createCompositePauseSignal
 } from "@/lib/signals"
-import {
-	driveItemsQueryUpsertManyForNormalParent,
-	driveItemsQueryUpsertManyIntoPhotos,
-	driveItemsQueryUpdateForRecents
-} from "@/features/drive/queries/useDriveItems.query"
+import { driveItemsQueryUpsertManyForNormalParent } from "@/features/drive/queries/useDriveItems.query"
+import socketCreateBatcher from "@/features/drive/socketCreateBatcher"
 import { markDirectorySizesStale } from "@/features/drive/queries/useDirectorySize.query"
 import { addAccountStorageUsed } from "@/queries/useAccount.query"
 import type { DriveItem } from "@/types"
@@ -196,23 +194,10 @@ function buildFinishedSnapshot(args: {
 	}
 }
 
-// Unwraps a thrown transfer error into a single diagnostic line for the finished list. Reads the
-// SDK's inner message directly via FilenSdkError (no i18n / human-readable kind localization — the UI
-// alert layer already owns the translated presentation). Falls back to the JS Error message / stringified value.
-function finishedTransferErrorMessage(error: unknown): string | null {
-	if (FilenSdkError.hasInner(error)) {
-		const inner = FilenSdkError.getInner(error)
-
-		return inner.message()
-	}
-
-	return errorMessage(error)
-}
-
 // Removes the transfer entry from the store, optionally waiting for an external completion gate
 // first (e.g. camera upload finishing its own bookkeeping). Shared by the deferred success/abort
 // cleanup and the error-write paths so the removal logic stays in one place. When `outcome` is set
-// (succeeded/errored — never aborted), a finished snapshot is appended in the SAME deferred step,
+// (never for a cancel), a finished snapshot is appended in the SAME deferred step,
 // AFTER the external-completion fence resolves and BEFORE the active entry is filtered out, so the
 // snapshot captures the entry's final state and the fence stays intact.
 function removeSettledTransfer(
@@ -315,7 +300,7 @@ function recordTransferFailure(args: {
 	removeSettledTransfer(id, type, {
 		awaitExternal,
 		outcome: "errored",
-		errorMessage: finishedTransferErrorMessage(error)
+		errorMessage: errorToMessage(error)
 	})
 }
 
@@ -323,21 +308,24 @@ function recordTransferFailure(args: {
 // succeeds or is aborted. The errored case is handled separately in the post-`run` error blocks:
 // the deferred callback runs inside `run`'s `finally` (before `await run(...)` resolves), so at this
 // point the error has not yet been appended to the store entry — removing it here would race the
-// error write and could hide the failure from the transfers screen. The `succeeded` and `aborted`
-// arguments are getter functions so they capture the latest value at cleanup time, not at registration time.
+// error write and could hide the failure from the transfers screen. The `succeeded`, `aborted` and
+// `interrupted` arguments are getter functions so they capture the latest value at cleanup time, not at registration time.
 function registerCompletionCleanup(args: {
 	id: string
 	type: Transfer["type"]
 	succeeded: () => boolean
 	aborted: () => boolean
+	interrupted: () => boolean
 	awaitExternal?: () => Promise<void>
 	defer: (fn: () => void) => void
 }): void {
-	const { id, type, succeeded, aborted, awaitExternal, defer } = args
+	const { id, type, succeeded, aborted, interrupted, awaitExternal, defer } = args
 
 	defer(() => {
 		const didSucceed = succeeded()
-		const wasAborted = aborted()
+		const wasInterrupted = interrupted()
+		// Leaving the app takes nothing back from a transfer that made it.
+		const wasAborted = aborted() && !(didSucceed && wasInterrupted)
 
 		// Settle honesty: a directory transfer resolves Ok even when individual entries failed
 		// (the SDK reports those only via onUploadErrors/onDownloadErrors), so read the LIVE
@@ -353,11 +341,18 @@ function registerCompletionCleanup(args: {
 			return
 		}
 
-		// User-aborted/cancelled transfers are dropped silently — only a genuine settle is kept in
-		// the finished list. (Abort wins over success if both are somehow true.)
+		// User-aborted/cancelled transfers are dropped silently — only a genuine settle, or a stop the user
+		// did not ask for, is kept in the finished list. (A cancel wins over success if both are somehow true.)
 		removeSettledTransfer(id, type, {
 			awaitExternal,
-			outcome: didSucceed && !wasAborted ? (errorCount > 0 ? "completedWithErrors" : "succeeded") : undefined
+			outcome:
+				didSucceed && !wasAborted
+					? errorCount > 0
+						? "completedWithErrors"
+						: "succeeded"
+					: wasInterrupted
+						? "interrupted"
+						: undefined
 		})
 	})
 }
@@ -366,7 +361,11 @@ function registerCompletionCleanup(args: {
 function createTransferSession(
 	globalAbortController: AbortController,
 	globalPauseSignal: PauseSignal,
-	{ signal, awaitExternal }: { signal: AbortSignal | undefined; awaitExternal: (() => Promise<void>) | undefined }
+	{
+		signal,
+		automatic,
+		awaitExternal
+	}: { signal: AbortSignal | undefined; automatic: boolean | undefined; awaitExternal: (() => Promise<void>) | undefined }
 ) {
 	const id = randomUUID()
 	const transferAbortController = new AbortController()
@@ -375,15 +374,17 @@ function createTransferSession(
 	// Its inner SdkPauseSignal is a uniffi (Rust Arc-backed) handle, disposed once the transfer settles.
 	const transferPauseSignal = new PauseSignal()
 	const compositePauseSignal = createCompositePauseSignal(globalPauseSignal, transferPauseSignal)
-	const compositeAbortSignal = createCompositeAbortSignal(
-		globalAbortController.signal,
-		transferAbortController.signal,
-		stopController.signal,
-		...(signal ? [signal] : [])
-	)
+	const abortSignals = [globalAbortController.signal, transferAbortController.signal, ...(signal ? [signal] : [])]
+	const compositeAbortSignal = createCompositeAbortSignal(stopController.signal, ...abortSignals)
 
-	const isAborted = (): boolean =>
-		transferAbortController.signal.aborted || globalAbortController.signal.aborted || (signal?.aborted ?? false)
+	const isAborted = (): boolean => abortSignals.some(({ aborted }) => aborted)
+
+	// Stopped only because the app left the foreground: any cancel beside it wins. The composite carries no reason.
+	const isInterrupted = (): boolean => {
+		const aborted = abortSignals.filter(({ aborted }) => aborted)
+
+		return !automatic && aborted.length > 0 && aborted.every(stoppedByLeaving)
+	}
 
 	return {
 		id,
@@ -433,6 +434,7 @@ function createTransferSession(
 				type,
 				succeeded,
 				aborted: isAborted,
+				interrupted: isInterrupted,
 				awaitExternal,
 				defer
 			})
@@ -447,6 +449,8 @@ export type UploadParams = {
 	// retried; survives an app→background transition via the foreground service). Omitted/false = a manual or
 	// foreground-initiated transfer, cancelled when the app backgrounds without an active foreground service.
 	background?: boolean
+	// Work an engine repeats by itself: one stopped by the app leaving the foreground is not reported to the user.
+	automatic?: boolean
 	awaitExternalCompletionBeforeMarkingAsFinished?: () => Promise<void>
 	signal?: AbortSignal
 	name?: string
@@ -465,6 +469,8 @@ export type DownloadParams = {
 	// retried; survives an app→background transition via the foreground service). Omitted/false = a manual or
 	// foreground-initiated transfer, cancelled when the app backgrounds without an active foreground service.
 	background?: boolean
+	// Work an engine repeats by itself: one stopped by the app leaving the foreground is not reported to the user.
+	automatic?: boolean
 	awaitExternalCompletionBeforeMarkingAsFinished?: () => Promise<void>
 	signal?: AbortSignal
 	// When true, a directory download must NOT pre-delete an existing populated destination before the
@@ -494,6 +500,7 @@ export async function uploadCore(
 	{
 		localFileOrDir,
 		parent,
+		automatic,
 		awaitExternalCompletionBeforeMarkingAsFinished,
 		signal,
 		name,
@@ -517,6 +524,7 @@ export async function uploadCore(
 	const { authedSdkClient } = await auth.getSdkClients()
 	const session = createTransferSession(globalAbortController, globalPauseSignal, {
 		signal,
+		automatic,
 		awaitExternal: awaitExternalCompletionBeforeMarkingAsFinished
 	})
 	const { id, compositePauseSignal, compositeAbortSignal, isAborted } = session
@@ -626,6 +634,18 @@ export async function uploadCore(
 					onUploadUpdate(uploadedDirs, uploadedFiles, uploadedBytes) {
 						patchTransfer(id, "uploadDirectory", t => movedBy(t, uploadedBytes))
 
+						// One write per listing and callback, which can hold many entries of one directory.
+						const uploadedByParent = new Map<string, DriveItem[]>()
+						const listUnderParent = (parentUuid: string, driveItem: DriveItem): void => {
+							const siblings = uploadedByParent.get(parentUuid)
+
+							if (siblings) {
+								siblings.push(driveItem)
+							} else {
+								uploadedByParent.set(parentUuid, [driveItem])
+							}
+						}
+
 						for (const uploadedDir of uploadedDirs) {
 							transferred.directories.push(uploadedDir)
 
@@ -645,11 +665,7 @@ export async function uploadCore(
 
 								cache.cacheNewNormalDir(uploadedDir, driveItem)
 
-								// Cached just above; the listing's other rows were cached when they got there.
-								driveItemsQueryUpsertManyForNormalParent({
-									parentUuid: dirParentUuid,
-									items: [driveItem]
-								})
+								listUnderParent(dirParentUuid, driveItem)
 							}
 						}
 
@@ -670,14 +686,15 @@ export async function uploadCore(
 								}
 
 								cache.cacheNewFile(uploadedFile, driveItem)
-
-								driveItemsQueryUpsertManyForNormalParent({
-									parentUuid: fileParentUuid,
-									items: [driveItem]
-								})
+								listUnderParent(fileParentUuid, driveItem)
 							}
 
 							// TODO: Add thumbnail generation for uploaded files here once sdk exposes different type with path
+						}
+
+						// Cached just above; the listings' other rows were cached when they got there.
+						for (const [parentUuid, items] of uploadedByParent) {
+							driveItemsQueryUpsertManyForNormalParent({ parentUuid, items })
 						}
 
 						if (uploadedDirs.length > 0 || uploadedFiles.length > 0) {
@@ -849,8 +866,7 @@ export async function uploadCore(
 		// does inline on each fetch.
 		cache.cacheNewFile(result.data, driveItem)
 
-		// The upsert helpers leave the listings' other rows uncached again: they were cached when they got
-		// there, and re-caching the whole Photos grid per file multiplies across a camera-upload backfill.
+		// The upsert leaves the listing's other rows uncached again: they were cached when they got there.
 		driveItemsQueryUpsertManyForNormalParent({
 			parentUuid: parent.inner[0].uuid,
 			items: [driveItem]
@@ -859,17 +875,11 @@ export async function uploadCore(
 		// Surface the new file in the two virtual-root queries it can belong to — both SEPARATE from the
 		// parent's `drive` listing. Photos: the recursive camera-upload-root grid, gated by parentUuid so an
 		// upload OUTSIDE that subtree is never wrongly inserted (it would linger until the grid refetches).
-		// Recents: any new file is recent, so it always qualifies. Dedupe by uuid (the flat/recursive lists
-		// can hold the same name twice).
-		driveItemsQueryUpsertManyIntoPhotos([
-			{
-				parentUuid: parent.inner[0].uuid,
-				item: driveItem
-			}
-		])
-
-		driveItemsQueryUpdateForRecents({
-			updater: prev => [...prev.filter(item => item.data.uuid !== result.data.uuid), driveItem]
+		// Recents: any new file is recent, so it always qualifies. Batched: a write per file has the Photos grid
+		// sort and classify the whole library again for each one of a camera-upload backfill.
+		socketCreateBatcher.enqueueUpload({
+			parentUuid: parent.inner[0].uuid,
+			item: driveItem
 		})
 	}
 
@@ -939,6 +949,7 @@ export async function downloadCore(
 	{
 		item,
 		destination,
+		automatic,
 		awaitExternalCompletionBeforeMarkingAsFinished,
 		signal,
 		preserveDestinationOnStart,
@@ -958,6 +969,7 @@ export async function downloadCore(
 	const { authedSdkClient } = await auth.getSdkClients()
 	const session = createTransferSession(globalAbortController, globalPauseSignal, {
 		signal,
+		automatic,
 		awaitExternal: awaitExternalCompletionBeforeMarkingAsFinished
 	})
 	const { id, compositePauseSignal, compositeAbortSignal, isAborted } = session

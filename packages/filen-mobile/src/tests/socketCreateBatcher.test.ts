@@ -28,7 +28,11 @@ vi.mock("@/features/drive/queries/useDriveItems.query", () => ({
 vi.mock("@/lib/sdkUnwrap", () => ({}))
 vi.mock("@/features/drive/queries/useDirectorySize.query", () => ({ markDirectorySizesStale: h.markStale }))
 
-import socketCreateBatcher, { SocketCreateBatcher, SOCKET_CREATE_FLUSH_MS } from "@/features/drive/socketCreateBatcher"
+import socketCreateBatcher, {
+	SocketCreateBatcher,
+	PHOTOS_RECENTS_FLUSH_MS,
+	SOCKET_CREATE_FLUSH_MS
+} from "@/features/drive/socketCreateBatcher"
 import events from "@/lib/events"
 import type { DriveItem } from "@/types"
 
@@ -71,6 +75,42 @@ describe("SocketCreateBatcher", () => {
 		vi.advanceTimersByTime(SOCKET_CREATE_FLUSH_MS)
 
 		expect(h.upsertMany).toHaveBeenCalledExactlyOnceWith({ parentUuid: "dest", items: [file("a"), file("b")] })
+	})
+
+	it("writes Photos and Recents in their own, longer window, without the parent again", () => {
+		const batcher = new SocketCreateBatcher()
+
+		batcher.enqueue({ parentUuid: "dest", item: file("a"), recent: true })
+		vi.advanceTimersByTime(SOCKET_CREATE_FLUSH_MS)
+		batcher.enqueue({ parentUuid: "dest", item: file("b"), recent: true })
+		vi.advanceTimersByTime(PHOTOS_RECENTS_FLUSH_MS - SOCKET_CREATE_FLUSH_MS - 1)
+
+		expect(h.upsertPhotos).not.toHaveBeenCalled()
+		expect(h.updateRecents).not.toHaveBeenCalled()
+
+		vi.advanceTimersByTime(1)
+
+		expect(h.upsertMany.mock.calls.map(([{ items }]) => items)).toEqual([[file("a")], [file("b")]])
+		expect(h.upsertPhotos).toHaveBeenCalledExactlyOnceWith(["a", "b"].map(uuid => ({ parentUuid: "dest", item: file(uuid) })))
+		expect(h.updateRecents).toHaveBeenCalledOnce()
+		expect(vi.getTimerCount()).toBe(0)
+	})
+
+	it("writes all that is queued when flushed, also what still waits for Photos and Recents", () => {
+		for (const flush of ["flushNow", "flushCreates"] as const) {
+			const batcher = new SocketCreateBatcher()
+
+			h.upsertMany.mockClear()
+			h.upsertPhotos.mockClear()
+			batcher.enqueue({ parentUuid: "dest", item: file("a"), recent: true })
+			vi.advanceTimersByTime(SOCKET_CREATE_FLUSH_MS)
+			batcher.enqueue({ parentUuid: "dest", item: file("b"), recent: true })
+			batcher[flush]()
+
+			expect(h.upsertMany).toHaveBeenCalledTimes(2)
+			expect(h.upsertPhotos.mock.calls.map(([entries]) => entries.length)).toEqual([2])
+			expect(vi.getTimerCount()).toBe(0)
+		}
 	})
 
 	it("after discard, neither what was queued nor anything enqueued later is written, however it is flushed", () => {
@@ -155,6 +195,174 @@ describe("SocketCreateBatcher", () => {
 
 		expect(writes()).toBe(0)
 		expect(h.forgetItem).not.toHaveBeenCalled()
+	})
+
+	describe("uploads made here", () => {
+		const favorite = (uuid: string): DriveItem =>
+			({ type: "file", data: { uuid, parent: "dest", favorited: true } }) as unknown as DriveItem
+
+		it("write Photos and Recents once per window, however far apart they finish, and never the parent", () => {
+			const batcher = new SocketCreateBatcher()
+
+			for (const uuid of ["a", "b", "c"]) {
+				batcher.enqueueUpload({ parentUuid: "dest", item: file(uuid) })
+				vi.advanceTimersByTime(300)
+			}
+
+			expect(writes()).toBe(0)
+
+			vi.advanceTimersByTime(PHOTOS_RECENTS_FLUSH_MS - 900)
+
+			expect(h.upsertPhotos).toHaveBeenCalledExactlyOnceWith(["a", "b", "c"].map(uuid => ({ parentUuid: "dest", item: file(uuid) })))
+			expect(h.updateRecents).toHaveBeenCalledOnce()
+			expect(h.updateRecents.mock.lastCall?.[0].updater([file("a"), file("z")])).toEqual(["z", "a", "b", "c"].map(file))
+			expect(h.upsertMany).not.toHaveBeenCalled()
+			expect(h.markStale).not.toHaveBeenCalled()
+		})
+
+		it.each([
+			["after it", ["upload", "echo"]],
+			["before it", ["echo", "upload"]]
+		] as const)("merge with their own echo that comes %s", (_, order) => {
+			const batcher = new SocketCreateBatcher()
+
+			for (const kind of order) {
+				if (kind === "upload") {
+					batcher.enqueueUpload({ parentUuid: "dest", item: file("a") })
+				} else {
+					batcher.enqueue({ parentUuid: "dest", item: file("a"), recent: true })
+				}
+			}
+
+			vi.advanceTimersByTime(PHOTOS_RECENTS_FLUSH_MS * 2)
+
+			expect(h.upsertPhotos).toHaveBeenCalledOnce()
+			expect(h.updateRecents).toHaveBeenCalledOnce()
+			expect(h.upsertMany).not.toHaveBeenCalled()
+		})
+
+		it.each([
+			["60 ms before it", -60],
+			["400 ms before it", -400],
+			["1200 ms before it", -1200],
+			["100 ms after it", 100]
+		])("write Photos about once a second in a backlog whose echoes come %s", (_, echoOffset) => {
+			const batcher = new SocketCreateBatcher()
+			const count = 60
+			const spacing = 300
+			const steps = Array.from({ length: count }, (__, i) => file(`f${i}`)).flatMap((item, i) => [
+				{ at: 2000 + i * spacing, run: () => batcher.enqueueUpload({ parentUuid: "dest", item }) },
+				{ at: 2000 + i * spacing + echoOffset, run: () => batcher.enqueue({ parentUuid: "dest", item, recent: true }) }
+			])
+			let now = 0
+
+			for (const { at, run } of steps.sort((a, b) => a.at - b.at)) {
+				vi.advanceTimersByTime(at - now)
+				now = at
+				run()
+			}
+
+			vi.advanceTimersByTime(PHOTOS_RECENTS_FLUSH_MS * 2)
+
+			expect(h.upsertPhotos.mock.calls.length).toBeLessThanOrEqual(Math.ceil((count * spacing) / PHOTOS_RECENTS_FLUSH_MS) + 1)
+			expect(h.updateRecents).toHaveBeenCalledTimes(h.upsertPhotos.mock.calls.length)
+
+			const uuids = h.upsertPhotos.mock.calls.flatMap(([entries]) => entries.map(({ item }: { item: DriveItem }) => item.data.uuid))
+
+			expect(new Set(uuids).size).toBe(count)
+		})
+
+		it("an echo just after the write neither ends the next window early nor writes the parent", () => {
+			const batcher = new SocketCreateBatcher()
+
+			batcher.enqueueUpload({ parentUuid: "dest", item: file("a") })
+			vi.advanceTimersByTime(PHOTOS_RECENTS_FLUSH_MS)
+			batcher.enqueue({ parentUuid: "dest", item: file("a"), recent: true })
+			batcher.enqueueUpload({ parentUuid: "dest", item: file("b") })
+			vi.advanceTimersByTime(PHOTOS_RECENTS_FLUSH_MS - 1)
+
+			expect(h.upsertPhotos).toHaveBeenCalledTimes(1)
+
+			vi.advanceTimersByTime(1)
+
+			expect(h.upsertPhotos).toHaveBeenCalledTimes(2)
+			expect(h.upsertMany).not.toHaveBeenCalled()
+		})
+
+		it.each([
+			["after it", ["upload", "echo"]],
+			["before it", ["echo", "upload"]]
+		] as const)("take the favourite only their echo knows of to the parent as well, when it comes %s", (_, order) => {
+			const batcher = new SocketCreateBatcher()
+
+			for (const kind of order) {
+				if (kind === "upload") {
+					batcher.enqueueUpload({ parentUuid: "dest", item: file("a") })
+				} else {
+					batcher.enqueue({ parentUuid: "dest", item: favorite("a"), recent: true })
+				}
+			}
+
+			vi.advanceTimersByTime(SOCKET_CREATE_FLUSH_MS)
+
+			expect(h.upsertMany).toHaveBeenCalledExactlyOnceWith({ parentUuid: "dest", items: [favorite("a")] })
+
+			vi.advanceTimersByTime(PHOTOS_RECENTS_FLUSH_MS - SOCKET_CREATE_FLUSH_MS)
+
+			expect(h.upsertPhotos).toHaveBeenCalledExactlyOnceWith([{ parentUuid: "dest", item: favorite("a") }])
+		})
+
+		it.each([
+			["still queued for Photos and Recents", SOCKET_CREATE_FLUSH_MS],
+			["written everywhere", PHOTOS_RECENTS_FLUSH_MS]
+		])("keep the favourite of an echo already %s", (_, wait) => {
+			const batcher = new SocketCreateBatcher()
+
+			batcher.enqueue({ parentUuid: "dest", item: favorite("a"), recent: true })
+			vi.advanceTimersByTime(wait)
+			// Its caller has just written the parent's row without the flag.
+			h.upsertMany.mockClear()
+			batcher.enqueueUpload({ parentUuid: "dest", item: file("a") })
+			vi.advanceTimersByTime(PHOTOS_RECENTS_FLUSH_MS)
+
+			expect(h.upsertMany).toHaveBeenCalledExactlyOnceWith({ parentUuid: "dest", items: [favorite("a")] })
+			expect(h.upsertPhotos.mock.lastCall?.[0]).toEqual([{ parentUuid: "dest", item: favorite("a") }])
+		})
+
+		it("do not hold up the parent's row of another device's file", () => {
+			const batcher = new SocketCreateBatcher()
+
+			batcher.enqueueUpload({ parentUuid: "dest", item: file("a") })
+			batcher.enqueue({ parentUuid: "dest", item: file("theirs"), recent: true })
+			vi.advanceTimersByTime(SOCKET_CREATE_FLUSH_MS)
+
+			expect(h.upsertMany).toHaveBeenCalledExactlyOnceWith({ parentUuid: "dest", items: [file("theirs")] })
+
+			vi.advanceTimersByTime(PHOTOS_RECENTS_FLUSH_MS - SOCKET_CREATE_FLUSH_MS)
+
+			expect(h.upsertPhotos).toHaveBeenCalledOnce()
+			expect(h.upsertPhotos.mock.lastCall?.[0]).toHaveLength(2)
+			expect(vi.getTimerCount()).toBe(0)
+		})
+
+		it("land before a removal of the same file, and never after a logout", () => {
+			const batcher = new SocketCreateBatcher()
+			const order: string[] = []
+
+			h.upsertPhotos.mockImplementationOnce(() => order.push("photos"))
+			h.updateGlobal.mockImplementationOnce(() => order.push("remove"))
+			batcher.enqueueUpload({ parentUuid: "dest", item: file("a") })
+			batcher.remove({ uuid: "a", parentUuid: "dest" })
+
+			expect(order).toEqual(["photos", "remove"])
+
+			batcher.enqueueUpload({ parentUuid: "dest", item: file("b") })
+			batcher.discard()
+			batcher.enqueueUpload({ parentUuid: "dest", item: file("c") })
+			vi.advanceTimersByTime(PHOTOS_RECENTS_FLUSH_MS * 2)
+
+			expect(h.upsertPhotos).toHaveBeenCalledOnce()
+		})
 	})
 
 	it("writes what a bulk action removed as it settles", () => {

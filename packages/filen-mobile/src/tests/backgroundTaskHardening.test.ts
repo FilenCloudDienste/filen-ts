@@ -52,7 +52,8 @@ const {
 			async (): Promise<{ success: boolean; error?: unknown; uploaded?: number; incomplete?: boolean; skipped?: string; stoppedOffPower?: boolean }> => ({
 				success: true
 			})
-		)
+		),
+		getConfig: vi.fn(async () => ({}))
 	}
 
 	const mockOfflineSync = { cancel: vi.fn(), cancelBackground: vi.fn(), sync: vi.fn(async () => undefined) }
@@ -109,6 +110,8 @@ vi.mock("@/queries/client", () => ({
 		flushNow: mockKvFlushNow
 	}
 }))
+
+vi.mock("@/features/drive/socketCreateBatcher", () => ({ default: { flushNow: vi.fn() } }))
 
 vi.mock("@/features/cameraUpload/backgroundRunLog", () => ({
 	default: {

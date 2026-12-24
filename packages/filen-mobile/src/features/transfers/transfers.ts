@@ -1,5 +1,6 @@
 import { PauseSignal } from "@/lib/signals"
 import { uploadCore, downloadCore, type UploadParams, type DownloadParams } from "@/features/transfers/transferCore"
+import { LEFT_FOREGROUND } from "@/features/transfers/leftForeground"
 import useTransfersStore from "@/features/transfers/store/useTransfers.store"
 
 class Transfers {
@@ -11,6 +12,8 @@ class Transfers {
 	// service + SDK TCP keepalive.
 	private foregroundAbortController = new AbortController()
 	private backgroundAbortController = new AbortController()
+	// Aborted by cancelAll() alone, for work still waiting to start its transfer, which leaving the app must not drop.
+	private cancelAllController = new AbortController()
 	private globalPauseSignal = new PauseSignal()
 	// Copies run under the foreground scope (they cancel exactly like manual transfers); their promises
 	// are tracked so logout can wait for them to settle.
@@ -32,6 +35,11 @@ class Transfers {
 	// reset installs a fresh controller.
 	public scopeSignal(background: boolean): AbortSignal {
 		return (background ? this.backgroundAbortController : this.foregroundAbortController).signal
+	}
+
+	// Read before work queues for its transfer: cancelAll() installs a fresh one.
+	public cancelAllSignal(): AbortSignal {
+		return this.cancelAllController.signal
 	}
 
 	// Copies run under the foreground scope.
@@ -70,6 +78,8 @@ class Transfers {
 	// Cancel EVERY in-flight transfer (both scopes) and reset. Used by logout (auth.ts) and the transfers
 	// screen's "Cancel all" button.
 	public cancelAll(): void {
+		this.cancelAllController.abort()
+		this.cancelAllController = new AbortController()
 		this.foregroundAbortController.abort()
 		this.foregroundAbortController = new AbortController()
 		this.backgroundAbortController.abort()
@@ -84,9 +94,9 @@ class Transfers {
 	// Cancel only FOREGROUND-scoped (manual) in-flight transfers and reset that scope. Called from the
 	// app→background lifecycle hook when no Android foreground service is protecting the transfers. The
 	// background scope is left untouched, and the shared pause signal is NOT disposed (background transfers
-	// still in flight reference it).
+	// still in flight reference it). The reason is what keeps a stopped transfer in the finished list.
 	public cancelForegroundTransfers(): void {
-		this.foregroundAbortController.abort()
+		this.foregroundAbortController.abort(LEFT_FOREGROUND)
 		this.foregroundAbortController = new AbortController()
 	}
 

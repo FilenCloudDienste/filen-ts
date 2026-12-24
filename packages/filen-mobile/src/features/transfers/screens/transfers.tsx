@@ -52,7 +52,7 @@ export function sortFinishedTransfers(finishedTransfers: TFinishedTransfer[]): T
 // Pure, unit-testable subtitle for a finished-transfer row. Errored rows prefer the captured
 // error message; completedWithErrors rows (resolved Ok but with per-entry failures) render the
 // localized error count so a partially-failed directory transfer is never presented as a clean
-// success; everything else is a plain "Completed".
+// success; interrupted rows say why the app stopped them; everything else is a plain "Completed".
 export function finishedTransferSubtitle(finished: TFinishedTransfer, t: TFunction): string {
 	if (finished.outcome === "errored") {
 		return finished.errorMessage ?? t("transfer_failed")
@@ -60,6 +60,10 @@ export function finishedTransferSubtitle(finished: TFinishedTransfer, t: TFuncti
 
 	if (finished.outcome === "completedWithErrors") {
 		return t("transfer_completed_with_errors", { count: finished.errorCount })
+	}
+
+	if (finished.outcome === "interrupted") {
+		return t("transfer_interrupted")
 	}
 
 	return t("transfer_completed")

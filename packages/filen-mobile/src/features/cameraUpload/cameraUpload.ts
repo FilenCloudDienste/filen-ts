@@ -2966,7 +2966,8 @@ class CameraUpload {
 							name: uploadName,
 							modified: localFile.info.modificationTime ?? localFile.info.creationTime ?? undefined,
 							created: effectiveCreationTimestamp(localFile.info),
-							background: params?.background ?? false
+							background: params?.background ?? false,
+							automatic: true
 						})
 
 						if (!transferResult) {

@@ -76,7 +76,8 @@ export type Transfer = {
 // user-visible state (succeeded, completed with per-entry errors, or errored).
 // Holds NO closures (no abort/pause/resume) and NO SDK handles, so retaining one
 // is cheap and never leaks a uniffi resource. User-aborted/cancelled transfers are
-// intentionally NOT kept here. "completedWithErrors" covers directory transfers
+// intentionally NOT kept here; "interrupted" is one the app stopped on leaving the
+// foreground. "completedWithErrors" covers directory transfers
 // that resolved Ok while individual entries failed — the SDK surfaces those only
 // via the error callbacks, so resolution alone is not proof of full success.
 export type FinishedTransfer = {
@@ -87,7 +88,7 @@ export type FinishedTransfer = {
 	bytesTransferred: number
 	startedAt: number
 	finishedAt: number
-	outcome: "succeeded" | "completedWithErrors" | "errored"
+	outcome: "succeeded" | "completedWithErrors" | "errored" | "interrupted"
 	errorMessage: string | null
 	// Number of per-entry errors accumulated on the live entry at settle time (all
 	// buckets: upload/download + scan + unknown). 0 for clean successes; drives the
@@ -208,6 +209,18 @@ function updateTransfers({
 		]
 	}
 
+	// Counted on every call, throttled or not: a settled transfer leaves the array and takes its bytes with it,
+	// so they have to be counted while its row is there. Clamping at 0 handles that drop — cumulativeBytes never
+	// decreases, so window deltas are always a meaningful "bytes transferred since N seconds ago".
+	let totalBytesTransferred = 0
+
+	for (const transfer of transfers) {
+		totalBytesTransferred += transfer.bytesTransferred
+	}
+
+	cumulativeBytes += Math.max(0, totalBytesTransferred - lastTotalBytes)
+	lastTotalBytes = totalBytesTransferred
+
 	// Throttle stats updates to a fixed cadence. SDK-driven calls advance the
 	// throttle so a flood of byte events doesn't recompute N times per second;
 	// interval-driven calls don't, so an SDK event can squeeze in if it
@@ -219,27 +232,16 @@ function updateTransfers({
 		}
 	}
 
-	let totalBytesTransferred = 0
 	let totalSize = 0
 	let pausedCount = 0
 
 	for (const transfer of transfers) {
-		totalBytesTransferred += transfer.bytesTransferred
 		totalSize += transfer.size
 
 		if (transfer.paused) {
 			pausedCount++
 		}
 	}
-
-	// Append a cumulative-bytes sample. Clamping at 0 handles the brief moment
-	// when a completed transfer is removed from the array before a new one's
-	// bytes catch up — cumulativeBytes never decreases, so window deltas are
-	// always a meaningful "bytes transferred since N seconds ago".
-	const delta = Math.max(0, totalBytesTransferred - lastTotalBytes)
-
-	cumulativeBytes += delta
-	lastTotalBytes = totalBytesTransferred
 
 	samples.push({
 		time: now,

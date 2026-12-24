@@ -10,7 +10,7 @@ const {
 	mockSetTransfers,
 	mockAddFinishedTransfer,
 	mockDriveItemsQueryUpdate,
-	mockUpsertManyIntoPhotos,
+	mockEnqueueUpload,
 	mockGetSdkClients,
 	mockTransfersState,
 	mockCreateCompositePauseSignal,
@@ -55,7 +55,7 @@ const {
 
 	const mockDriveItemsQueryUpdate = vi.fn()
 
-	const mockUpsertManyIntoPhotos = vi.fn()
+	const mockEnqueueUpload = vi.fn()
 
 	// Tracks every MockPauseSignal instance created via `new PauseSignal()` in the source.
 	// Plain array — not a vi.fn() — so vi.clearAllMocks() does not clear it.
@@ -151,7 +151,7 @@ const {
 		mockSetTransfers,
 		mockAddFinishedTransfer,
 		mockDriveItemsQueryUpdate,
-		mockUpsertManyIntoPhotos,
+		mockEnqueueUpload,
 		mockGetSdkClients,
 		mockTransfersState: state,
 		mockCreateCompositePauseSignal,
@@ -210,9 +210,13 @@ vi.mock("@/features/transfers/store/useTransfers.store", () => ({
 }))
 
 vi.mock("@/features/drive/queries/useDriveItems.query", () => ({
-	driveItemsQueryUpsertManyForNormalParent: mockDriveItemsQueryUpdate,
-	driveItemsQueryUpsertManyIntoPhotos: mockUpsertManyIntoPhotos,
-	driveItemsQueryUpdateForRecents: vi.fn()
+	driveItemsQueryUpsertManyForNormalParent: mockDriveItemsQueryUpdate
+}))
+
+vi.mock("@/features/drive/socketCreateBatcher", () => ({
+	default: {
+		enqueueUpload: mockEnqueueUpload
+	}
 }))
 
 vi.mock("@/lib/cache", () => ({
@@ -281,7 +285,9 @@ vi.mock("@/lib/signals", () => ({
 	createCompositeAbortSignal: mockCreateCompositeAbortSignal
 }))
 
+import { FilenSdkError } from "@filen/sdk-rs"
 import transfers from "@/features/transfers/transfers"
+import { LEFT_FOREGROUND } from "@/features/transfers/leftForeground"
 import { shouldRemoveSettledTransfer } from "@/features/transfers/transferCore"
 import cache from "@/lib/cache"
 import { fs, File as MockFile, Directory as MockDir } from "@/tests/mocks/expoFileSystem"
@@ -406,7 +412,8 @@ describe("Transfers", () => {
 				expect(result!.files).toHaveLength(1)
 				expect(result!.directories).toHaveLength(0)
 
-				// Upserted through the helpers that cache only the new item, not the whole listing again.
+				// Upserted through the helper that caches only the new item, not the whole listing again. Photos and
+				// Recents follow in the batcher's one write for many uploads.
 				const driveItem = {
 					type: "file",
 					data: {
@@ -420,12 +427,10 @@ describe("Transfers", () => {
 					parentUuid: "parent-uuid",
 					items: [driveItem]
 				})
-				expect(mockUpsertManyIntoPhotos).toHaveBeenCalledExactlyOnceWith([
-					{
-						parentUuid: "parent-uuid",
-						item: driveItem
-					}
-				])
+				expect(mockEnqueueUpload).toHaveBeenCalledExactlyOnceWith({
+					parentUuid: "parent-uuid",
+					item: driveItem
+				})
 			})
 
 			it("adds transfer to store", async () => {
@@ -664,7 +669,7 @@ describe("Transfers", () => {
 				})
 
 				expect(mockDriveItemsQueryUpdate).not.toHaveBeenCalled()
-				expect(mockUpsertManyIntoPhotos).not.toHaveBeenCalled()
+				expect(mockEnqueueUpload).not.toHaveBeenCalled()
 			})
 
 			it("writes the error to the store entry then removes the settled (errored) transfer and upload throws a non-abort error", async () => {
@@ -716,6 +721,35 @@ describe("Transfers", () => {
 				const finalEntry = (mockTransfersState.transfers as ErroredEntry[]).find(t => t.type === "uploadFile")
 
 				expect(finalEntry).toBeUndefined()
+			})
+
+			it("keeps the error's translated text for the finished row, not the SDK's own", async () => {
+				const file = new FsFile("file:///document/test.txt")
+
+				fs.set(file.uri, new Uint8Array([1]))
+				vi.mocked(FilenSdkError.hasInner).mockReturnValue(true)
+				vi.mocked(FilenSdkError.getInner).mockReturnValue({
+					kind: () => "Reqwest",
+					message: () => "Error of kind Reqwest: error sending request for url (https://example.com)",
+					serverMessage: () => undefined,
+					innerMessage: () => "error sending request for url (https://example.com)",
+					uniffiDestroy: () => {}
+				} as never)
+				mockUploadFile.mockRejectedValueOnce(new Error("sdk"))
+
+				try {
+					await expect(transfers.upload({ localFileOrDir: file, parent: makeParentDir("parent-uuid") })).rejects.toThrow("sdk")
+					await new Promise(res => setTimeout(res, 0))
+				} finally {
+					vi.mocked(FilenSdkError.hasInner).mockReset().mockReturnValue(false)
+					vi.mocked(FilenSdkError.getInner)
+						.mockReset()
+						.mockImplementation(() => new Error("sdk error") as never)
+				}
+
+				expect(mockAddFinishedTransfer).toHaveBeenCalledExactlyOnceWith(
+					expect.objectContaining({ outcome: "errored", errorMessage: "network_error" })
+				)
 			})
 
 			// The image gate is the uploaded record's own canMakeThumbnail, not an extension list — the
@@ -1243,6 +1277,24 @@ describe("Transfers", () => {
 						}
 					]
 				})
+			})
+
+			it("writes the entries of one callback into their directory at once", async () => {
+				const dir = new FsDirectory("file:///document/testdir")
+
+				fs.set(dir.uri, "dir")
+				mockUploadDirRecursively.mockImplementationOnce(async (_path: string, callbacks: any) => {
+					callbacks.onUploadUpdate(
+						[{ uuid: "sub" }],
+						["a", "b", "c"].map(uuid => ({ uuid, size: 1n })),
+						3n
+					)
+				})
+
+				await transfers.upload({ localFileOrDir: dir, parent: makeParentDir("parent-uuid") })
+
+				expect(mockDriveItemsQueryUpdate).toHaveBeenCalledOnce()
+				expect(mockDriveItemsQueryUpdate.mock.calls[0]?.[0].items).toHaveLength(4)
 			})
 
 			it("skips cache update for shared directories", async () => {
@@ -2515,6 +2567,19 @@ describe("Transfers", () => {
 		expect(transfers.scopeSignal(true).aborted).toBe(false)
 	})
 
+	it("cancelAllSignal answers to Cancel all alone", () => {
+		const signal = transfers.cancelAllSignal()
+
+		transfers.cancelForegroundTransfers()
+
+		expect(signal.aborted).toBe(false)
+
+		transfers.cancelAll()
+
+		expect(signal.aborted).toBe(true)
+		expect(transfers.cancelAllSignal().aborted).toBe(false)
+	})
+
 	describe("copies", () => {
 		it("run under the foreground scope: cancelAll and cancelForegroundTransfers both reach them", () => {
 			const first = transfers.copyScopeSignal()
@@ -2625,6 +2690,128 @@ describe("Transfers", () => {
 			transfers.cancelAll()
 			expect(await bgPromise).toBeNull()
 		})
+	})
+})
+
+describe("a transfer stopped by the app leaving the foreground", () => {
+	const rowAbort = () => (mockTransfersState.transfers as { abort: () => void }[])[0]?.abort()
+	const outcomes = () => mockAddFinishedTransfer.mock.calls.map(([finished]) => finished.outcome)
+	const hang = (_a: unknown, _b: unknown, _c: unknown, _d: unknown, opts: { signal: AbortSignal }) =>
+		new Promise<never>((_resolve, reject) => {
+			if (opts.signal.aborted) {
+				reject(new Error("Aborted"))
+			}
+
+			opts.signal.addEventListener("abort", () => reject(new Error("Aborted")), { once: true })
+		})
+
+	const upload = (params: Partial<Parameters<typeof transfers.upload>[0]> = {}) => {
+		const file = new FsFile("file:///document/test.txt")
+
+		fs.set(file.uri, new Uint8Array([1]))
+
+		return transfers.upload({ localFileOrDir: file, parent: makeParentDir("parent-uuid"), ...params })
+	}
+
+	const tick = () => new Promise(res => setTimeout(res, 0))
+
+	beforeEach(() => {
+		fs.clear()
+		transfers.cancelAll()
+		mockTransfersState.transfers = []
+		vi.clearAllMocks()
+		mockSetTransfers.mockImplementation((fn: any) => {
+			mockTransfersState.transfers = fn(mockTransfersState.transfers)
+		})
+		mockUploadFile.mockReset().mockImplementation(hang)
+		mockDownloadFileToPath.mockReset().mockImplementation(hang)
+		mockFileCacheHas.mockResolvedValue(false)
+	})
+
+	it("stays in the finished list as interrupted, uploads and downloads alike", async () => {
+		const settled = Promise.all([
+			upload(),
+			upload({ signal: transfers.cancelAllSignal() }),
+			// A caller that read the same scope when its work began.
+			upload({ signal: transfers.scopeSignal(false) }),
+			transfers.download({ item: makeFileItem("f"), destination: new FsFile("file:///document/down.txt") })
+		])
+
+		await tick()
+		transfers.cancelForegroundTransfers()
+
+		expect(await settled).toEqual([null, null, null, null])
+
+		await tick()
+
+		expect(outcomes()).toEqual(["interrupted", "interrupted", "interrupted", "interrupted"])
+		expect(mockTransfersState.transfers).toHaveLength(0)
+	})
+
+	it("also when it had not started yet", async () => {
+		const signal = transfers.scopeSignal(false)
+
+		transfers.cancelForegroundTransfers()
+
+		expect(await upload({ signal })).toBeNull()
+
+		await tick()
+
+		expect(outcomes()).toEqual(["interrupted"])
+	})
+
+	it.each([
+		["cancelled in its row first", {}, () => rowAbort()],
+		["cancelled with all others first", {}, () => transfers.cancelAll()],
+		["work an engine repeats", { automatic: true }, () => {}]
+	] as const)("leaves no trace when %s", async (_, params, first) => {
+		const settled = upload(params)
+
+		await tick()
+		first()
+		transfers.cancelForegroundTransfers()
+
+		expect(await settled).toBeNull()
+
+		await tick()
+
+		expect(mockAddFinishedTransfer).not.toHaveBeenCalled()
+		expect(mockTransfersState.transfers).toHaveLength(0)
+	})
+
+	it("leaves no trace when its caller had cancelled it", async () => {
+		const caller = new AbortController()
+		const settled = upload({ signal: caller.signal })
+
+		await tick()
+		caller.abort()
+		transfers.cancelForegroundTransfers()
+		await settled
+		await tick()
+
+		expect(mockAddFinishedTransfer).not.toHaveBeenCalled()
+	})
+
+	it("counts as uploaded when it had made it", async () => {
+		mockUploadFile.mockReset().mockImplementation(async () => {
+			transfers.cancelForegroundTransfers()
+
+			return { uuid: "own", size: 1n, parent: { tag: "Uuid", inner: ["parent-uuid"] } }
+		})
+
+		expect(await upload()).not.toBeNull()
+
+		await tick()
+
+		expect(outcomes()).toEqual(["succeeded"])
+	})
+
+	it("tells listeners of the scope why", () => {
+		const signal = transfers.scopeSignal(false)
+
+		transfers.cancelForegroundTransfers()
+
+		expect(signal.reason).toBe(LEFT_FOREGROUND)
 	})
 })
 

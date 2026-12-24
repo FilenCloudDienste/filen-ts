@@ -243,6 +243,33 @@ describe("useTransfersStore", () => {
 		})
 	})
 
+	it("counts the bytes of files that finish between two stats updates", () => {
+		const { setTransfers } = useTransfersStore.getState()
+		const start = Date.now()
+		const size = 300_000
+		let moved = 0
+
+		setTransfers([makeTransfer("uploadFile", "keepalive", 1, 0)])
+
+		// Each file reports its bytes and leaves within one 100 ms window, as another one joins.
+		for (let i = 0; i < 40; i++) {
+			const id = `file-${i}`
+
+			setTransfers(prev => [...prev, makeTransfer("uploadFile", id, size, 0)])
+			vi.advanceTimersByTime(20)
+			setTransfers(prev => prev.map(t => (t.id === id ? { ...t, bytesTransferred: size } : t)))
+			moved += size
+			vi.advanceTimersByTime(20)
+			setTransfers(prev => prev.filter(t => t.id !== id))
+			vi.advanceTimersByTime(60)
+		}
+
+		const real = (moved * 1000) / (Date.now() - start)
+
+		expect(useTransfersStore.getState().stats.speed / real).toBeGreaterThan(0.95)
+		expect(useTransfersStore.getState().stats.speed / real).toBeLessThan(1.05)
+	})
+
 	describe("throttle guard", () => {
 		it("a second setTransfers within <100ms returns stale stats without recomputing", () => {
 			// First call at t=0: sets up the batch and produces initial stats.

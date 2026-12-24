@@ -17,6 +17,8 @@ const h = vi.hoisted(() => {
 		},
 		listeners,
 		cancelForegroundTransfers: vi.fn(),
+		notice: vi.fn(),
+		persistQueuedCreates: vi.fn(async () => {}),
 		fgsRunning: { value: false }
 	}
 })
@@ -25,8 +27,19 @@ vi.mock("react-native", () => ({ Platform: h.platform, AppState: h.appState }))
 vi.mock("@/features/transfers/transfers", () => ({ default: { cancelForegroundTransfers: h.cancelForegroundTransfers } }))
 vi.mock("@/features/transfers/foregroundService", () => ({ default: { isRunning: () => h.fgsRunning.value } }))
 
+vi.mock("@/features/drive/persistQueuedCreates", () => ({ default: h.persistQueuedCreates }))
+vi.mock("@/lib/alerts", () => ({ default: { normal: h.notice } }))
+vi.mock("@/lib/i18n", async () => await import("@/tests/mocks/i18n"))
+vi.mock("@/stores/useApp.store", async () => {
+	const { create } = await import("zustand")
+
+	return { default: create(() => ({ biometricUnlocked: true })) }
+})
+
 import { render, cleanup, act } from "@testing-library/react"
 import TransferLifecycle from "@/features/transfers/components/transferLifecycle"
+import useTransfersStore, { type FinishedTransfer } from "@/features/transfers/store/useTransfers.store"
+import useAppStore from "@/stores/useApp.store"
 import { RELOCK_SUPPRESSION_GRACE_MS, systemPresentation, useSystemPresentationStore } from "@/lib/systemPresentation"
 
 function setAppState(state: string): void {
@@ -40,6 +53,10 @@ function setAppState(state: string): void {
 beforeEach(() => {
 	vi.useFakeTimers()
 	h.cancelForegroundTransfers.mockReset()
+	h.notice.mockReset()
+	h.persistQueuedCreates.mockClear()
+	useTransfersStore.setState({ finishedTransfers: [] })
+	useAppStore.setState({ biometricUnlocked: true })
 	h.platform.OS = "android"
 	h.appState.currentState = "active"
 	h.fgsRunning.value = false
@@ -134,5 +151,115 @@ describe("TransferLifecycle", () => {
 		act(() => setAppState("background"))
 
 		expect(h.cancelForegroundTransfers).not.toHaveBeenCalled()
+	})
+})
+
+describe("TransferLifecycle persisting", () => {
+	it.each([
+		["iOS", "ios", false],
+		["Android", "android", false],
+		["Android with the foreground service running", "android", true]
+	] as const)("%s: writes finished uploads still queued for Photos and Recents to disk as the app is left", (_, os, fgsRunning) => {
+		h.platform.OS = os
+		h.fgsRunning.value = fgsRunning
+
+		render(<TransferLifecycle />)
+
+		act(() => setAppState("inactive"))
+
+		expect(h.persistQueuedCreates).not.toHaveBeenCalled()
+
+		act(() => setAppState("background"))
+		act(() => setAppState("active"))
+
+		expect(h.persistQueuedCreates).toHaveBeenCalledOnce()
+	})
+})
+
+describe("TransferLifecycle notice", () => {
+	const settle = async (id: string, outcome: FinishedTransfer["outcome"]) => {
+		await act(async () => {
+			useTransfersStore.getState().addFinishedTransfer({
+				id,
+				type: "uploadFile",
+				name: id,
+				size: 1,
+				bytesTransferred: 0,
+				startedAt: 0,
+				finishedAt: 0,
+				outcome,
+				errorMessage: null,
+				errorCount: 0
+			})
+		})
+	}
+
+	const go = async (state: string) => {
+		await act(async () => setAppState(state))
+	}
+
+	beforeEach(() => {
+		h.platform.OS = "ios"
+	})
+
+	it("tells once, on return, about the transfers leaving the app stopped", async () => {
+		render(<TransferLifecycle />)
+
+		await go("background")
+		await settle("a", "interrupted")
+		await settle("b", "interrupted")
+
+		expect(h.notice).not.toHaveBeenCalled()
+
+		await go("active")
+		await settle("c", "interrupted")
+		await act(async () => vi.advanceTimersByTime(60_000))
+
+		expect(h.notice).toHaveBeenCalledExactlyOnceWith("transfers_interrupted_notice")
+
+		await go("background")
+		await settle("d", "interrupted")
+		await go("active")
+		await act(async () => vi.advanceTimersByTime(60_000))
+
+		expect(h.notice).toHaveBeenCalledTimes(2)
+	})
+
+	it("also when the first of them settles only after the return", async () => {
+		render(<TransferLifecycle />)
+
+		await go("background")
+		await go("active")
+
+		expect(h.notice).not.toHaveBeenCalled()
+
+		await settle("a", "interrupted")
+
+		expect(h.notice).toHaveBeenCalledOnce()
+	})
+
+	it("waits for the biometric lock", async () => {
+		render(<TransferLifecycle />)
+
+		await go("background")
+		useAppStore.setState({ biometricUnlocked: false })
+		await settle("a", "interrupted")
+		await go("active")
+
+		expect(h.notice).not.toHaveBeenCalled()
+
+		await act(async () => useAppStore.setState({ biometricUnlocked: true }))
+
+		expect(h.notice).toHaveBeenCalledOnce()
+	})
+
+	it("says nothing when leaving stopped nothing", async () => {
+		render(<TransferLifecycle />)
+
+		await go("background")
+		await settle("a", "succeeded")
+		await go("active")
+
+		expect(h.notice).not.toHaveBeenCalled()
 	})
 })

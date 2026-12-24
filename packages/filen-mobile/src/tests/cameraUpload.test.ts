@@ -516,6 +516,8 @@ describe("background run window", () => {
 
 		expect(transfers.upload).toHaveBeenCalledTimes(8)
 		expect(result.uploaded).toBe(8)
+		// The next pass takes up what leaving the app stops, so none of it is reported.
+		expect(vi.mocked(transfers.upload).mock.calls.every(([params]) => params.automatic === true)).toBe(true)
 	})
 
 	it("still skips abort-blacklisted assets in an uncapped background pass", async () => {

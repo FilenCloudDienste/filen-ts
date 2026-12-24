@@ -118,7 +118,7 @@ import {
 	driveItemsQueryUpdateForRecents,
 	driveItemsQueryUpsertManyForNormalParent
 } from "@/features/drive/queries/useDriveItems.query"
-import socketCreateBatcher, { SOCKET_CREATE_FLUSH_MS } from "@/features/drive/socketCreateBatcher"
+import socketCreateBatcher, { PHOTOS_RECENTS_FLUSH_MS } from "@/features/drive/socketCreateBatcher"
 import copyActivity from "@/features/drive/copyActivity"
 import { handleDriveEvent, type DriveSocketEvent } from "@/features/drive/socketHandlers"
 import type { DriveItem } from "@/types"
@@ -153,9 +153,9 @@ function allWrites(): number {
 	return vi.mocked(queryUpdater.set).mock.calls.length
 }
 
-// Lets the batch timer fire and the one camera-upload config read settle.
+// Lets the batch timers fire and the one camera-upload config read settle.
 async function flushWindow(): Promise<void> {
-	await vi.advanceTimersByTimeAsync(SOCKET_CREATE_FLUSH_MS)
+	await vi.advanceTimersByTimeAsync(PHOTOS_RECENTS_FLUSH_MS)
 	await vi.advanceTimersByTimeAsync(0)
 }
 

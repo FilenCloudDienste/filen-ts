@@ -27,7 +27,12 @@ const { mockTaskManager, mockBackgroundTask, mockRemoveListener, mockSetup, mock
 
 	const mockSetup = { setup: vi.fn().mockResolvedValue({ isAuthed: false }) }
 
-	const mockCameraUpload = { cancel: vi.fn(), cancelBackground: vi.fn(), sync: vi.fn().mockResolvedValue(undefined) }
+	const mockCameraUpload = {
+		cancel: vi.fn(),
+		cancelBackground: vi.fn(),
+		sync: vi.fn().mockResolvedValue(undefined),
+		getConfig: vi.fn(async () => ({}))
+	}
 
 	return { mockTaskManager, mockBackgroundTask, mockRemoveListener, mockSetup, mockCameraUpload, capturedTaskCallback }
 })
@@ -86,6 +91,8 @@ vi.mock("@/queries/client", () => ({
 	}
 }))
 
+vi.mock("@/features/drive/socketCreateBatcher", () => ({ default: { flushNow: vi.fn() } }))
+
 vi.mock("@/features/cameraUpload/backgroundRunLog", () => ({
 	default: {
 		append: vi.fn(async () => undefined)
@@ -103,6 +110,8 @@ import {
 } from "@/features/cameraUpload/backgroundTask"
 import { AppState, Platform } from "react-native"
 import backgroundRunLog from "@/features/cameraUpload/backgroundRunLog"
+import socketCreateBatcher from "@/features/drive/socketCreateBatcher"
+import { queryClientPersisterKv } from "@/queries/client"
 import { enableMediaTrigger, disableMediaTrigger } from "@/modules/filen-media-trigger"
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -513,5 +522,24 @@ describe("background task callback (defineTask body)", () => {
 			expect(mockCameraUpload.cancelBackground).not.toHaveBeenCalled()
 			expect(mockRemoveListener).not.toHaveBeenCalled()
 		})
+	})
+})
+
+describe("persist before suspend", () => {
+	it("writes the uploads still queued for Photos and Recents before the query cache is persisted", async () => {
+		const order: string[] = []
+
+		vi.mocked(socketCreateBatcher.flushNow).mockImplementationOnce(() => {
+			order.push("batch")
+			// As the Photos write: behind a read of the camera-upload config.
+			void mockCameraUpload.getConfig().then(() => order.push("photos"))
+		})
+		vi.mocked(queryClientPersisterKv.flushNow).mockImplementationOnce(async () => {
+			order.push("persist")
+		})
+
+		await runTask()
+
+		expect(order).toEqual(["batch", "photos", "persist"])
 	})
 })

@@ -264,6 +264,12 @@ describe("finishedTransferSubtitle", () => {
 		expect(calls).toEqual([{ key: "transfer_completed_with_errors", params: { count: 3 } }])
 	})
 
+	it("says why the app stopped an interrupted transfer", () => {
+		const { t } = makeT()
+
+		expect(finishedTransferSubtitle(makeFinished("a", 100, { outcome: "interrupted" }), t)).toBe("transfer_interrupted")
+	})
+
 	it("renders transfer_completed for a clean success", () => {
 		const { t } = makeT()
 		const finished = makeFinished("a", 100, { outcome: "succeeded" })

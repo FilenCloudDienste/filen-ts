@@ -1,3 +1,4 @@
+import { AppState } from "react-native"
 import { type TFunction } from "i18next"
 import { AnyNormalDir } from "@filen/sdk-rs"
 import { onlineManager } from "@tanstack/react-query"
@@ -25,6 +26,7 @@ import {
 	type CaptureSession
 } from "@/lib/captures"
 import transfers from "@/features/transfers/transfers"
+import { stoppedByLeaving } from "@/features/transfers/leftForeground"
 import { uploadQuotaRefusal } from "@/features/transfers/quota"
 import { ensureSaveToPhotosPermission } from "@/features/drive/driveDownload"
 import { planUploadNames, type PlannedUploadNames } from "@/features/drive/nameConflicts"
@@ -81,7 +83,7 @@ async function maybeConvertHeicForUpload({
 }
 
 // Pure, unit-testable tally of a settled upload fan-out. `transfers.upload` resolves `null`
-// when the transfer was aborted/cancelled — that is neither a success nor a failure, so
+// when the transfer was cancelled, or stopped by the app leaving the foreground — that is neither a success nor a failure, so
 // aborted entries are excluded from BOTH counts (an all-aborted batch must not produce an
 // "Upload complete" toast, and aborts must not inflate the "{{failed}} failed" suffix).
 export function summarizeTransferResults(results: PromiseSettledResult<Result<unknown>>[]): {
@@ -132,6 +134,8 @@ async function sendAssets({
 	names,
 	convertHeicEnabled,
 	keepUnsent,
+	signal: startSignal,
+	cancelAllSignal,
 	drop,
 	label,
 	t
@@ -141,6 +145,8 @@ async function sendAssets({
 	names: PlannedUploadNames
 	convertHeicEnabled: boolean
 	keepUnsent: boolean
+	signal: AbortSignal
+	cancelAllSignal: AbortSignal
 	drop: (assets: readonly UploadAsset[]) => void
 	label: string
 	t: TFunction
@@ -160,6 +166,11 @@ async function sendAssets({
 
 		return
 	}
+
+	// The app was left and is in use again before anything was sent, e.g. while the names were asked about: that had
+	// nothing to stop.
+	const signal =
+		startSignal.aborted && !cancelAllSignal.aborted && AppState.currentState === "active" ? transfers.scopeSignal(false) : startSignal
 
 	// Android decodes each conversion to a full-resolution bitmap the moment it starts, so an unbounded
 	// fan-out holds one per picked HEIC at once. Non-HEIC assets never wait on it.
@@ -183,12 +194,13 @@ async function sendAssets({
 							throw new Error("Asset file does not exist")
 						}
 
+						// Stopped while it waited for its turn: not worth a conversion.
 						const convert = () =>
 							maybeConvertHeicForUpload({
 								file: assetFile,
 								name,
 								mime: asset.mime,
-								enabled: convertHeicEnabled
+								enabled: convertHeicEnabled && !signal.aborted
 							})
 
 						const converted =
@@ -202,9 +214,16 @@ async function sendAssets({
 							})
 						}
 
+						// Cancelled before it had a row. One the app stopped goes on: its upload settles at once, as a row that
+						// says so.
+						if (signal.aborted && !stoppedByLeaving(signal)) {
+							return null
+						}
+
 						const result = await transfers.upload({
 							localFileOrDir: converted.file,
 							parent,
+							signal,
 							// Settled only now: a failed conversion keeps its extension.
 							name: names.settle(converted.name),
 							mime: converted.mime,
@@ -258,7 +277,7 @@ async function sendAssets({
  * The shared fan-out: names settled (names the directory holds are asked about, before anything starts), quota gate,
  * then each asset uploaded (after optional HEIC conversion). Per-item failures are surfaced, then a success toast
  * summarizes the batch: only when at least one upload ACTUALLY succeeded (an all-failed batch is already fully covered
- * by the error banners, and an all-aborted batch was cancelled by the user, where a "success" toast would be a lie).
+ * by the error banners, and nothing of an all-aborted batch was uploaded, where a "success" toast would be a lie).
  *
  * Each asset's file is deleted whatever the outcome, or with `keepUnsent` only once it is uploaded.
  */
@@ -277,6 +296,11 @@ export async function uploadAssets({
 	label: string
 	t: TFunction
 }): Promise<void> {
+	// Before the first await: each upload reads its scope only as it starts, by which time Cancel all or leaving the
+	// app may have installed a fresh one.
+	const cancelAllSignal = transfers.cancelAllSignal()
+	const signal = transfers.scopeSignal(false)
+
 	const drop = (dropped: readonly UploadAsset[]): void => {
 		if (keepUnsent) {
 			return
@@ -317,7 +341,7 @@ export async function uploadAssets({
 		drop(named.filter((_, index) => names.skipped.has(index)).map(({ asset }) => asset))
 
 		if (sending.length > 0) {
-			await sendAssets({ parent, sending, names, convertHeicEnabled, keepUnsent, drop, label, t })
+			await sendAssets({ parent, sending, names, convertHeicEnabled, keepUnsent, signal, cancelAllSignal, drop, label, t })
 		}
 	} finally {
 		names.release()

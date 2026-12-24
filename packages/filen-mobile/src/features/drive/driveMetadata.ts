@@ -5,12 +5,16 @@ import { unwrapParentUuid } from "@/lib/sdkUnwrap"
 import { driveItemsQueryUpdateRoot } from "@/features/drive/queries/useDriveItems.query"
 import { itemFromModified } from "@/features/drive/driveModified"
 import { replaceChangedItem } from "@/features/drive/driveListingPatches"
+import socketCreateBatcher from "@/features/drive/socketCreateBatcher"
 import events from "@/lib/events"
 import { applyMembershipPatch } from "@filen/shared"
 
 // Replace a modified item in every listing under its parent and re-point an open preview / active search at it.
 function replaceInListings({ previousUuid, item }: { previousUuid: string; item: Extract<DriveItem, { type: "directory" | "file" }> }) {
 	const unwrappedParentUuid = unwrapParentUuid(item.data.parent)
+
+	// A queued create of this item (its upload or that one's echo) must not land after the change below.
+	socketCreateBatcher.flushNow()
 
 	if (unwrappedParentUuid) {
 		replaceChangedItem({
@@ -46,6 +50,9 @@ export async function favorite({ item, favorited }: { item: DriveItem; favorited
 	)
 
 	item = itemFromModified(modifiedItem.inner[0])
+
+	// As in replaceInListings.
+	socketCreateBatcher.flushNow()
 
 	// The replace-only global patch can't add a newly-favorited item to the Favorites root.
 	driveItemsQueryUpdateRoot("favorites", prev => applyMembershipPatch(prev, item, favorited))

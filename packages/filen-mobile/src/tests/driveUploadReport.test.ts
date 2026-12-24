@@ -22,6 +22,7 @@ const {
 	mockSavePermission,
 	mockUnlocked,
 	mockOpenPreview,
+	scopes,
 	account
 } = vi.hoisted(() => ({
 	mockListing: vi.fn(async (_parentUuid: string): Promise<unknown[]> => []),
@@ -35,6 +36,7 @@ const {
 	mockUnlocked: vi.fn(async () => {}),
 	mockOpenPreview: vi.fn(),
 	account: { versioningEnabled: true },
+	scopes: { foreground: new AbortController(), cancelAll: new AbortController() },
 	mockTransfersUpload: vi.fn(),
 	mockAlertsError: vi.fn(),
 	mockAlertsNormal: vi.fn(),
@@ -102,7 +104,9 @@ vi.mock("@/lib/systemPresentation", () => ({
 
 vi.mock("@/features/transfers/transfers", () => ({
 	default: {
-		upload: mockTransfersUpload
+		upload: mockTransfersUpload,
+		scopeSignal: () => scopes.foreground.signal,
+		cancelAllSignal: () => scopes.cancelAll.signal
 	}
 }))
 
@@ -198,6 +202,8 @@ import { type Result } from "@filen/shared"
 import { fs } from "@/tests/mocks/expoFileSystem"
 import { summarizeTransferResults, useDriveUpload } from "@/features/drive/hooks/useDriveUpload"
 import { offerLeftoverCaptures } from "@/features/drive/driveUpload"
+import { LEFT_FOREGROUND } from "@/features/transfers/leftForeground"
+import { AppState } from "react-native"
 import { CAPTURES_DIRECTORY } from "@/lib/storageRoots"
 import type { DrivePath } from "@/hooks/useDrivePath"
 
@@ -543,7 +549,128 @@ describe("useDriveUpload HEIC conversion bound", () => {
 })
 
 // ------------------------------------------------------------------
-// 4. Names: one file per name, in the directory and within the batch
+// 4. Cancel all and leaving the app reach what has not started yet
+// ------------------------------------------------------------------
+
+describe("useDriveUpload stopped before its uploads start", () => {
+	const t = ((key: string) => key) as unknown as TFunction
+	const parent = { tag: "Dir", inner: [{ uuid: "parent-uuid" }] } as never
+	const drivePath = { type: "drive", uuid: null } as unknown as DrivePath
+	const uris = Array.from({ length: 5 }, (_, i) => `file:///document/${i}.heic`)
+	const pending: (() => void)[] = []
+
+	const stop = (kind: "cancelAll" | "leave") => {
+		const { foreground, cancelAll } = scopes
+
+		scopes.foreground = new AbortController()
+
+		if (kind === "leave") {
+			foreground.abort(LEFT_FOREGROUND)
+
+			return
+		}
+
+		scopes.cancelAll = new AbortController()
+		cancelAll.abort()
+		foreground.abort()
+	}
+
+	beforeEach(() => {
+		fs.clear()
+		pending.length = 0
+		scopes.foreground = new AbortController()
+		scopes.cancelAll = new AbortController()
+		AppState.currentState = "active"
+		mockUploadQuotaRefusal.mockReset().mockResolvedValue(null)
+		mockTransfersUpload
+			.mockReset()
+			.mockImplementation(async ({ signal }: { signal: AbortSignal }) => (signal.aborted ? null : uploadOk))
+		mockAlertsError.mockClear()
+		mockAlertsNormal.mockClear()
+		mockListing.mockReset().mockResolvedValue([])
+		mockChoose.mockReset().mockResolvedValue(null)
+		mockIsConvertHeicToJpgEnabled.mockReset().mockResolvedValue(true)
+		mockConvertHeicToJpg.mockReset().mockImplementation(async file => {
+			await new Promise<void>(resolve => pending.push(resolve))
+
+			return file
+		})
+		mockPickDocuments.mockReset().mockResolvedValue({
+			canceled: false,
+			documents: uris.map((uri, i) => ({ uri, name: `${i}.heic`, lastModified: 1000 }))
+		})
+
+		for (const uri of uris) {
+			fs.set(uri, new Uint8Array([1]))
+		}
+	})
+
+	afterEach(() => {
+		AppState.currentState = "active"
+	})
+
+	it.each([
+		// Cancelled: no row ever shows. Stopped by the app: each settles as a row that says so.
+		["cancelAll", 0],
+		["leave", 5]
+	] as const)("%s while photos wait for their conversion: none of them is converted or uploaded", async (kind, uploads) => {
+		const done = useDriveUpload({ parent, drivePath, t }).uploadFiles()
+
+		await vi.waitFor(() => expect(pending).toHaveLength(2))
+		stop(kind)
+		pending.forEach(resolve => resolve())
+		await done
+
+		expect(mockConvertHeicToJpg).toHaveBeenCalledTimes(2)
+		expect(mockTransfersUpload).toHaveBeenCalledTimes(uploads)
+		expect(mockTransfersUpload.mock.calls.every(([params]) => params.signal.aborted)).toBe(true)
+		expect(uris.some(uri => fs.has(uri))).toBe(false)
+		expect(mockAlertsNormal).not.toHaveBeenCalled()
+		expect(mockAlertsError).not.toHaveBeenCalled()
+	})
+
+	it.each([
+		["left and back: uploads", "leave", "active", 5],
+		["still away: nothing starts", "leave", "background", 0],
+		["Cancel all: nothing starts", "cancelAll", "active", 0]
+	] as const)("while a name is asked about, %s", async (_, kind, state, uploaded) => {
+		mockIsConvertHeicToJpgEnabled.mockResolvedValue(false)
+		mockConvertHeicToJpg.mockImplementation(async file => file)
+		mockListing.mockResolvedValue([{ type: "file", data: { uuid: "held", decryptedMeta: { name: "0.heic" } } }])
+		mockChoose.mockImplementation(async () => {
+			stop(kind)
+			AppState.currentState = state
+
+			return "keepBoth"
+		})
+
+		await useDriveUpload({ parent, drivePath, t }).uploadFiles()
+
+		expect(mockTransfersUpload.mock.calls.filter(([params]) => !params.signal.aborted)).toHaveLength(uploaded)
+	})
+
+	it.each([
+		["left and back: uploads", "leave", "active", 5],
+		["still away: nothing starts", "leave", "background", 0],
+		["Cancel all: nothing starts", "cancelAll", "active", 0]
+	] as const)("while the storage is checked, %s", async (_, kind, state, uploaded) => {
+		mockIsConvertHeicToJpgEnabled.mockResolvedValue(false)
+		mockConvertHeicToJpg.mockImplementation(async file => file)
+		mockUploadQuotaRefusal.mockImplementation(async () => {
+			stop(kind)
+			AppState.currentState = state
+
+			return null
+		})
+
+		await useDriveUpload({ parent, drivePath, t }).uploadFiles()
+
+		expect(mockTransfersUpload.mock.calls.filter(([params]) => !params.signal.aborted)).toHaveLength(uploaded)
+	})
+})
+
+// ------------------------------------------------------------------
+// 5. Names: one file per name, in the directory and within the batch
 // ------------------------------------------------------------------
 
 describe("useDriveUpload names", () => {
@@ -831,7 +958,7 @@ describe("useDriveUpload names", () => {
 })
 
 // ------------------------------------------------------------------
-// 5. Camera and scan files are kept until uploaded, saved or discarded
+// 6. Camera and scan files are kept until uploaded, saved or discarded
 // ------------------------------------------------------------------
 
 describe("useDriveUpload captures", () => {

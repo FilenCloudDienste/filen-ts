@@ -9,8 +9,8 @@ import cameraUpload, { type CameraUploadSkipReason } from "@/features/cameraUplo
 import offlineSync from "@/features/offline/offlineSync"
 import notesOffline from "@/features/notes/notesOffline"
 import secureStore from "@/lib/secureStore"
+import persistQueuedCreates from "@/features/drive/persistQueuedCreates"
 import { OFFLINE_BACKGROUND_SYNC_SECURE_STORE_KEY } from "@/features/offline/offlineHelpers"
-import { queryClientPersisterKv } from "@/queries/client"
 import backgroundRunLog, { type BackgroundRunPhase } from "@/features/cameraUpload/backgroundRunLog"
 import {
 	consumeMediaTrigger,
@@ -275,11 +275,9 @@ async function runBackgroundSync(mediaTriggered: boolean): Promise<BackgroundTas
 		// the process the moment this callback returns. The camera-upload ledger now writes through
 		// synchronously (cameraUploadState), so only the query persister needs a flush. Registered
 		// FIRST so the LIFO defer order runs it LAST — after the deadline timer is cleared and the
-		// expiration listener removed. flushNow() never rejects and no-ops when clean, so this
+		// expiration listener removed. It never rejects and writes nothing when clean, so this
 		// covers every exit path (early returns and failures) for free.
-		defer(async () => {
-			await queryClientPersisterKv.flushNow()
-		})
+		defer(persistQueuedCreates)
 
 		// A run that ended before the camera phase reported made no progress. Without this, a headless start
 		// that fails every time would keep the trigger's re-arm at its minimum.

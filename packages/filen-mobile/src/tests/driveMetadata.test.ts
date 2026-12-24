@@ -1,4 +1,6 @@
-import { vi, describe, it, expect } from "vitest"
+import { vi, describe, it, expect, beforeEach } from "vitest"
+
+const h = vi.hoisted(() => ({ order: [] as string[] }))
 
 // ─── Module boundary mocks ───────────────────────────────────────────────────
 //
@@ -6,9 +8,13 @@ import { vi, describe, it, expect } from "vitest"
 // load. Stub those boundaries so the test stays a fast, isolated unit test.
 
 vi.mock("@filen/sdk-rs", () => ({
-	CreatedTime: {},
+	CreatedTime: { Keep: { new: () => ({}) } },
 	DirColor: {},
-	NonRootNormalItem: {},
+	NonRootNormalItem: {
+		File: class {
+			constructor(public readonly data: unknown) {}
+		}
+	},
 	NonRootNormalItem_Tags: {}
 }))
 
@@ -17,7 +23,7 @@ vi.mock("@/lib/auth", () => ({
 }))
 
 vi.mock("@/lib/cache", () => ({
-	default: { cacheNewNormalDir: vi.fn(), cacheNewFile: vi.fn() }
+	default: { cacheNewNormalDir: vi.fn(), cacheNewFile: vi.fn(), cacheDriveItem: vi.fn() }
 }))
 
 vi.mock("@/lib/sdkUnwrap", () => ({
@@ -29,18 +35,56 @@ vi.mock("@/lib/sdkUnwrap", () => ({
 }))
 
 vi.mock("@/features/drive/queries/useDriveItems.query", () => ({
-	driveItemsQueryUpdateRoot: vi.fn(),
-	driveItemsQueryUpdateGlobal: vi.fn()
+	driveItemsQueryUpdateRoot: vi.fn(() => h.order.push("root")),
+	driveItemsQueryUpdateGlobal: vi.fn(() => h.order.push("global"))
 }))
+
+vi.mock("@/features/drive/socketCreateBatcher", () => ({ default: { flushNow: () => h.order.push("flush") } }))
 
 // ─── Actual imports ──────────────────────────────────────────────────────────
 
-import { setDirColor } from "@/features/drive/driveMetadata"
+import { favorite, rename, setDirColor } from "@/features/drive/driveMetadata"
 import auth from "@/lib/auth"
-import { unwrappedDirIntoDriveItem, unwrapParentUuid } from "@/lib/sdkUnwrap"
+import { unwrappedDirIntoDriveItem, unwrappedFileIntoDriveItem, unwrapParentUuid } from "@/lib/sdkUnwrap"
 import events from "@/lib/events"
 import type { DirColor } from "@filen/sdk-rs"
 import type { DriveItem } from "@/types"
+
+// ─── Creates still queued for the listings ───────────────────────────────────
+
+describe("a just uploaded file", () => {
+	const item = { type: "file", data: { uuid: "f", favorited: false, decryptedMeta: { name: "a" } } } as unknown as DriveItem
+
+	beforeEach(() => {
+		vi.mocked(unwrapParentUuid).mockReturnValue("dir")
+		vi.mocked(unwrappedFileIntoDriveItem).mockReturnValue(item)
+		vi.mocked(auth.getSdkClients).mockResolvedValue({
+			authedSdkClient: {
+				// A create can be queued up to the moment the call returns.
+				setFavorite: vi.fn(async () => {
+					h.order = []
+
+					return { inner: [{ region: "r" }] }
+				}),
+				updateFileMetadata: vi.fn(async () => {
+					h.order = []
+
+					return { region: "r" }
+				})
+			}
+		} as never)
+	})
+
+	it.each([
+		["favorite", () => favorite({ item, favorited: true }), ["root", "global"]],
+		["rename", () => rename({ item, newName: "b" }), ["global"]]
+	] as const)("%s lets its queued create land first", async (_, change, writes) => {
+		await change()
+
+		expect(h.order[0]).toBe("flush")
+		expect(h.order.filter(entry => entry !== "flush")).toEqual(writes)
+	})
+})
 
 // ─── setDirColor — search/preview self-heal ──────────────────────────────────
 
