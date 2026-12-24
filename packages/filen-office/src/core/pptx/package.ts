@@ -17,7 +17,7 @@ import {
 import { DeckTally, DEFAULT_PRESENTATION_BUDGETS, type PresentationBudgets } from "../presentation/budget"
 import { classifyHyperlink } from "../presentation/actions"
 import { addGate, gateReasons } from "../presentation/gate"
-import { SlideRefs } from "../presentation/ids"
+import { MAX_SLIDE_ID, MIN_SLIDE_ID, nextSlideId, SlideRefs } from "../presentation/ids"
 import {
 	PresentationError,
 	refused,
@@ -616,6 +616,15 @@ export class PptxParts {
 			this.byPart.set(key, { ...listed, id })
 			this.slideIds.set(listed.ref, id)
 		}
+
+		if (this.assignedSlideIds.size === 0) return
+
+		// An id given out while the save was running, which the save wrote for another slide, is that slide's.
+		const saved = new Set(this.slideIds.values())
+
+		for (const [ref, id] of this.assignedSlideIds) {
+			if (saved.has(id) && this.slideIds.get(ref) !== id) this.assignedSlideIds.delete(ref)
+		}
 	}
 
 	// The parsed document of a part read so far (presentation, masters, layouts, themes, parsed slides), or undefined.
@@ -640,6 +649,26 @@ export class PptxParts {
 		return listed?.id ?? this.slideIds.get(ref)
 	}
 
+	// p:sldId/@id of a slide, one a save has not listed yet (or one listed without a valid id) given the next free id,
+	// which the save writes for a new slide. It stays its own unless a save already running listed another slide under it.
+	// Undefined when no id is free.
+	assignSlideId(ref: SlideRef): number | undefined {
+		const listed = this.slideId(ref)
+
+		if (listed !== undefined && listed >= MIN_SLIDE_ID && listed <= MAX_SLIDE_ID) return listed
+
+		const held = this.assignedSlideIds.get(ref)
+
+		if (held !== undefined) return held
+
+		const id = nextSlideId([...this.slideIds.values(), ...this.assignedSlideIds.values()])
+
+		if (id !== undefined) this.assignedSlideIds.set(ref, id)
+
+		return id
+	}
+
+	readonly assignedSlideIds = new Map<SlideRef, number>()
 	private readonly slideIds = new Map<SlideRef, number>()
 	private readonly slideParts = new Map<SlideRef, string>()
 

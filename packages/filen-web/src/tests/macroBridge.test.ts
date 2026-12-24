@@ -799,6 +799,38 @@ describe("macro bridge: deck ops from primitives", () => {
 		expect(applied).toEqual([{ family: "shape", kind: "setName", target: { slide: SLIDE, id: 2 }, name: "A" }])
 	})
 
+	it("answers with the boxes the ops changed, each shape's as the last op left it", async () => {
+		const box = { slide: 256, shape: 2, x: 0, y: 0, width: 10, height: 20, rotation: 0 }
+		const answers = [
+			{ boxes: [box, { ...box, shape: 3 }] },
+			{},
+			{
+				boxes: [
+					{ ...box, height: 40 },
+					{ ...box, slide: 257 }
+				]
+			}
+		]
+		const bridge = new MacroBridge({
+			kind: "deck",
+			ui: ui(),
+			deck: { view: deckView(), list: () => ({ slides: [] }), apply: () => answers.shift() ?? {} }
+		})
+		const name = (value: string): object => ({ op: "shape.name", slide: 256, shape: 2, name: value })
+
+		expect(await bridge.serve({ op: "deck.apply", ops: [name("A"), name("B"), name("C")] }, SIGNAL)).toEqual({
+			outcome: "ok",
+			result: {
+				boxes: [
+					{ ...box, height: 40 },
+					{ ...box, shape: 3 },
+					{ ...box, slide: 257 }
+				]
+			}
+		})
+		expect(await bridge.serve({ op: "deck.apply", ops: [name("D")] }, SIGNAL)).toEqual({ outcome: "ok", result: {} })
+	})
+
 	it("applies nothing more once the run has ended or the signal has aborted", async () => {
 		const applied: DeckOp[] = []
 		let release: () => void = () => undefined

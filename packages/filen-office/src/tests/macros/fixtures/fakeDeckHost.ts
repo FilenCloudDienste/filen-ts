@@ -1,6 +1,7 @@
 import { MacroBridgeClient, type MacroBridgeEnd, type MacroBridgeNext } from "../../../core/macros/bridge/client"
 import {
 	type MacroCall,
+	type MacroDeckBox,
 	type MacroDeckLayout,
 	type MacroDeckOp,
 	type MacroDeckShape,
@@ -51,11 +52,14 @@ export interface FakeShape {
 	rotation: number
 	visible: boolean
 	text: string | undefined
+	lockAspect?: true
 	format: { bold?: boolean; size?: number; color?: number }
 }
 
 export interface FakeSlide {
 	id: number
+	// The presentation's own id, where the page gives one.
+	slideId?: number
 	name: string
 	layout: number
 	shapes: FakeShape[]
@@ -87,6 +91,8 @@ export class FakeDeckHost {
 	readOnly = false
 	// When set, an addTextbox adds two shapes (the page applying an edit differently).
 	drift = false
+	// What else an op does to the deck, as a boxes field of the reply (a text box that grows with its text).
+	boxes: ((op: MacroDeckOp) => MacroDeckBox[] | undefined) | undefined = undefined
 
 	constructor(slides: FakeSlide[] = defaultDeck()) {
 		this.slides = slides
@@ -135,6 +141,7 @@ export class FakeDeckHost {
 			layouts: this.layouts.map(layout => ({ ...layout })),
 			slides: this.slides.map((s): MacroDeckSlide => ({
 				id: s.id,
+				...(s.slideId === undefined ? {} : { slideId: s.slideId }),
 				name: s.name,
 				shapes: s.shapes.map((sh): MacroDeckShape => ({
 					id: sh.id,
@@ -146,7 +153,8 @@ export class FakeDeckHost {
 					height: sh.height,
 					rotation: sh.rotation,
 					visible: sh.visible,
-					text: sh.text
+					text: sh.text,
+					...(sh.lockAspect === undefined ? {} : { lockAspect: sh.lockAspect })
 				}))
 			}))
 		}
@@ -163,6 +171,8 @@ export class FakeDeckHost {
 					throw new Error("deck.apply carries one op and nothing else")
 				}
 
+				let boxes: MacroDeckBox[] | undefined
+
 				for (const op of call.ops) {
 					checkOp(op)
 
@@ -172,9 +182,10 @@ export class FakeDeckHost {
 
 					this.ops.push(op)
 					this.apply(op)
+					boxes = this.boxes?.(op)
 				}
 
-				return {}
+				return boxes === undefined ? {} : { boxes }
 			}
 			case "dialog.msgbox":
 				this.dialogs.push(call)

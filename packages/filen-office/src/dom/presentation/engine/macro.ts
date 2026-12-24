@@ -91,7 +91,8 @@ function shapeInfo(session: EngineSession, node: SlideNode, shape: ShapeNode): M
 		kind: outlineRole(shape),
 		...(xfrm === undefined ? {} : { xfrm: { ...xfrm } }),
 		hidden: shape.hidden,
-		text: shape.text === undefined ? (hasTextFrame(shape) ? "" : undefined) : macroBodyText(shape.text)
+		text: shape.text === undefined ? (hasTextFrame(shape) ? "" : undefined) : macroBodyText(shape.text),
+		...(shape.locks?.noChangeAspect === true ? { lockAspect: true } : {})
 	}
 }
 
@@ -102,7 +103,8 @@ async function macroDeck(context: CallContext, known?: ReadonlyMap<SlideRef, num
 	const session = context.session
 	const deck = session.deck
 	const parts = viewParts(deck)
-	const releases = pptxParts(deck) !== undefined
+	const pptx = pptxParts(deck)
+	const releases = pptx !== undefined
 	const clock = sliceClock(context.slicing)
 	const out: MacroDeckSlideInfo[] = []
 	const refs = only === undefined ? deck.slides : deck.slides.includes(only) ? [only] : []
@@ -113,9 +115,11 @@ async function macroDeck(context: CallContext, known?: ReadonlyMap<SlideRef, num
 
 		const parsed = deck.nodes.get(ref)
 		const held = known?.get(ref)
+		const slideId = only === undefined ? pptx?.assignSlideId(ref) : undefined
+		const id = slideId === undefined ? {} : { slideId }
 
 		if (held !== undefined && (parsed === undefined ? releases : parsed.revision === held)) {
-			out.push({ ref, revision: held, unchanged: true })
+			out.push({ ref, ...id, revision: held, unchanged: true })
 			continue
 		}
 
@@ -132,7 +136,7 @@ async function macroDeck(context: CallContext, known?: ReadonlyMap<SlideRef, num
 			if (shape.synthetic !== true) shapes.push(shapeInfo(session, node, shape))
 		}
 
-		out.push({ ref, revision: node.revision, name: node.name ?? "", shapes, ids: shapeIds(node.shapes) })
+		out.push({ ref, ...id, revision: node.revision, name: node.name ?? "", shapes, ids: shapeIds(node.shapes) })
 	}
 
 	return out

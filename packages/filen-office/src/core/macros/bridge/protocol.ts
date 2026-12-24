@@ -169,7 +169,8 @@ export interface MacroSheetQueryResults {
 	readonly formulaPreview:
 		| { readonly value: number | string | boolean | null; readonly error: boolean; readonly rows: number; readonly cols: number }
 		| { readonly refused: "formula" | "busy" | "unavailable" }
-	readonly copy: { readonly clip: number } | { readonly refused: "tooLarge" }
+	// `rows`: how many rows the copy holds, when a filter's hidden ones were left out.
+	readonly copy: { readonly clip: number; readonly rows?: number } | { readonly refused: "tooLarge" }
 	// Pixels at 100 %; null when the rows or columns differ (VBA's Null).
 	readonly axisSize: { readonly size: number | null }
 	readonly shapes: { readonly shapes: readonly MacroShapeInfo[] }
@@ -272,12 +273,29 @@ export interface MacroDeckShape {
 	readonly visible: boolean
 	// undefined: no text frame.
 	readonly text: string | undefined
+	// Its file locks its aspect ratio.
+	readonly lockAspect?: true
 }
 
 export interface MacroDeckSlide {
+	// What an op names the slide by, for the session only.
 	readonly id: number
+	// The presentation's own id of it (p:sldId/@id, ECMA-376 §19.2.1.34); absent in a format without one.
+	readonly slideId?: number
+	// "" when the file does not name it.
 	readonly name: string
 	readonly shapes: readonly MacroDeckShape[]
+}
+
+// A shape's box as a deck.apply left it, in MacroDeckShape's units.
+export interface MacroDeckBox {
+	readonly slide: number
+	readonly shape: number
+	readonly x: number
+	readonly y: number
+	readonly width: number
+	readonly height: number
+	readonly rotation: number
 }
 
 // One of the layouts a slide.add's `layout` indexes, in that order. `type` is the layout's ST_SlideLayoutType
@@ -310,7 +328,16 @@ export interface MacroCallMap {
 		result: MacroSheetQueryResults[MacroSheetQueryType]
 	}
 	// Selection and active sheet only.
-	"ui.select": { request: { readonly sheet: SheetId; readonly ranges: readonly SheetRange[] }; result: object }
+	// `active`: the active cell in them, the first range's first cell when absent. Without ranges the sheet is shown as the
+	// grid last had it, and the reply is its selection.
+	"ui.select": {
+		request: {
+			readonly sheet: SheetId
+			readonly ranges: readonly SheetRange[]
+			readonly active?: { readonly row: number; readonly col: number }
+		}
+		result: { readonly ranges?: readonly SheetRange[]; readonly active?: { readonly row: number; readonly col: number } }
+	}
 	// Text and paragraph starts of the main story between from and to (story positions).
 	"docx.read": {
 		request: { readonly story: "main"; readonly from: number; readonly to: number }
@@ -347,7 +374,9 @@ export interface MacroCallMap {
 		request: object
 		result: { readonly slides: readonly MacroDeckSlide[]; readonly layouts: readonly MacroDeckLayout[] }
 	}
-	"deck.apply": { request: { readonly ops: readonly MacroDeckOp[] }; result: object }
+	// `boxes`: those of the listed shapes the ops moved or resized, named by them or not (a text box that grows with its
+	// text, a connector that follows a shape); absent when none did.
+	"deck.apply": { request: { readonly ops: readonly MacroDeckOp[] }; result: { readonly boxes?: readonly MacroDeckBox[] } }
 	// VBA's return value (vbOK 1 … vbNo 7).
 	"dialog.msgbox": {
 		request: { readonly prompt: string; readonly buttons: number; readonly title?: string }
@@ -400,6 +429,8 @@ export interface MacroRunInit {
 		readonly active: SheetId
 		readonly selection: readonly SheetRange[]
 		readonly activeCell: { readonly row: number; readonly col: number }
+		// The pixels of the workbook's widest digit, which column widths count in; absent for the default font's 7.
+		readonly digitPx?: number
 	}
 	// The main story's length and the editor's selection in it, in story positions (docx.read).
 	readonly docx?: {

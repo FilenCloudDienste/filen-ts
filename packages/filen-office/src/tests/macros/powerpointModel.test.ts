@@ -119,6 +119,62 @@ describe("powerpoint model: reading the deck", () => {
 		).toEqual(["-1294967296 Long-1294967295 -1 ", " 3 ", "Slide3", "-1294967296 "])
 	})
 
+	it("reads and finds a slide by the presentation's own id, whatever id the page addresses it by", () => {
+		const page = new FakeDeckHost()
+
+		page.slides.forEach((slide, index) => {
+			slide.id = 255 + index
+			slide.slideId = 256 + index
+		})
+
+		// A damaged deck lists an id twice: the first slide has it.
+		page.slides.push({ id: 900, slideId: 257, name: "Twice", layout: 0, shapes: [] })
+
+		expect(
+			lines(
+				[
+					"Set ss = ActivePresentation.Slides",
+					"Debug.Print ss(1).SlideID; ss(3).SlideID; ss.Range(2).SlideID",
+					"Debug.Print ss.FindBySlideID(257).SlideIndex; ss.FindBySlideID(256).SlideIndex",
+					'ss.FindBySlideID(257).Shapes(1).TextFrame.TextRange.Text = "X"'
+				].join("\n"),
+				page
+			)
+		).toEqual([" 256  258  257 ", " 2  1 "])
+		expect(page.ops).toEqual([{ op: "text.set", slide: 256, shape: 2, text: "X" }])
+		expect(errorOf("Set s = ActivePresentation.Slides.FindBySlideID(255)", page).number).toBe(-2_147_188_160)
+	})
+
+	it("names a slide the file does not name as PowerPoint does, by its id", () => {
+		const page = new FakeDeckHost()
+
+		page.slides.forEach((slide, index) => {
+			slide.slideId = [256, 259, 260][index] ?? 0
+			slide.name = ["", "", "slide5"][index] ?? ""
+		})
+		page.slides.push({ id: 901, slideId: 260, name: "", layout: 0, shapes: [] })
+
+		expect(
+			lines(
+				[
+					"For Each s In ActivePresentation.Slides: Debug.Print s.Name: Next",
+					'Debug.Print ActivePresentation.Slides("slide4").SlideIndex; ActivePresentation.Slides("Slide5").SlideIndex',
+					'Debug.Print ActivePresentation.Slides.Range(Array("Slide1", "Slide4")).Count'
+				].join("\n"),
+				page
+			)
+			// Another slide is named Slide5.
+		).toEqual(["Slide1", "Slide4", "slide5", "Slide5_1", " 2  3 ", " 2 "])
+	})
+
+	it("leaves a slide without a name unnamed where the page gives no presentation id", () => {
+		const page = new FakeDeckHost()
+
+		page.slide(256).name = ""
+
+		expect(lines('Debug.Print "[" & ActivePresentation.Slides(1).Name & "]"', page)).toEqual(["[]"])
+	})
+
 	it("raises PowerPoint's errors for missing items and shapes without text", () => {
 		expect(errorOf("Set s = ActivePresentation.Slides(4)").number).toBe(-2_147_188_160)
 		expect(errorOf('Set s = ActivePresentation.Slides(1).Shapes("Nope")').number).toBe(-2_147_188_160)
@@ -180,6 +236,19 @@ describe("powerpoint model: reading the deck", () => {
 			{ slides: [], layouts: [{ type: "obj" }] },
 			{ slides: [], layouts: [{ type: 1, name: "A" }] },
 			{ slides: [{ id: -1, name: "S", shapes: [] }] },
+			{ slides: [{ id: 1, slideId: "256", name: "S", shapes: [] }], layouts: [] },
+			{
+				slides: [
+					{
+						id: 1,
+						name: "S",
+						shapes: [
+							{ id: 2, name: "A", kind: "sp", x: 0, y: 0, width: 0, height: 0, rotation: 0, visible: true, lockAspect: 1 }
+						]
+					}
+				],
+				layouts: []
+			},
 			{
 				slides: [
 					{ id: 1, name: "S", shapes: [] },
@@ -262,6 +331,137 @@ describe("powerpoint model: changes", () => {
 		expect(page.slide(257).shapes[1]).toMatchObject({ name: "Body", text: "A\rB\rC\vD", visible: false, rotation: 270 })
 		// Changes that name their object are applied to the snapshot, not read again.
 		expect(page.lists()).toBe(1)
+	})
+
+	it("reads the boxes an op changed from its reply, the op's own and other shapes'", () => {
+		const page = new FakeDeckHost()
+		const box = { slide: 257, x: 0, y: 12_700, width: 25_400, rotation: 0 }
+
+		page.boxes = op => {
+			switch (op.op) {
+				case "text.set":
+					return [
+						{ ...box, shape: 3, height: 1_270_000 },
+						{ ...box, shape: 2, height: 38_100, rotation: 90 },
+						{ ...box, shape: 99, height: 1 },
+						{ ...box, slide: 1, shape: 2, height: 1 }
+					]
+				case "text.format":
+					return [{ ...box, shape: 3, height: 2_540_000 }]
+				case "shape.xfrm":
+					return [{ ...box, shape: 3, width: 127_000, height: 254_000 }]
+				default:
+					return undefined
+			}
+		}
+
+		expect(
+			lines(
+				[
+					"Set s = ActivePresentation.Slides(2)",
+					"Set sh = s.Shapes(2)",
+					'sh.TextFrame.TextRange.Text = "long"',
+					"Debug.Print sh.Left; sh.Top; sh.Width; sh.Height; s.Shapes(1).Height; s.Shapes(1).Rotation; sh.TextFrame.TextRange.Text",
+					"sh.TextFrame.TextRange.Font.Size = 40",
+					"Debug.Print sh.Height",
+					"sh.Width = 11",
+					"Debug.Print sh.Width; sh.Height"
+				].join("\n"),
+				page
+			)
+		).toEqual([" 0  1  2  100  3  90 long", " 200 ", " 10  20 "])
+		expect(page.lists()).toBe(1)
+	})
+
+	it("ends the run on boxes that are none", () => {
+		const good = { slide: 256, shape: 2, x: 0, y: 0, width: 0, height: 0, rotation: 0 }
+
+		for (const bad of ["x", [null], [{ ...good, shape: -1 }], [{ ...good, height: Number.NaN }], [{ ...good, x: "1" }]]) {
+			const page = new FakeDeckHost()
+
+			page.boxes = () => bad as never
+
+			const { result } = deckHarness(
+				main('On Error Resume Next\nActivePresentation.Slides(1).Shapes(1).TextFrame.TextRange.Text = "a"'),
+				page
+			).run()
+
+			expect(result.outcome).toBe("terminated")
+			expect(result.termination).toBe("protocol")
+		}
+	})
+
+	it("keeps the aspect of a shape that locks it when one side is set", () => {
+		const page = new FakeDeckHost()
+		const picture = page.slide(256).shapes[1]
+
+		if (picture === undefined) {
+			throw new Error("no shape")
+		}
+
+		picture.lockAspect = true
+		picture.width = 5_080_000
+		picture.height = 3_810_001
+
+		expect(
+			lines(
+				[
+					"Set p = ActivePresentation.Slides(1).Shapes(2)",
+					"p.Width = 200: Debug.Print p.Width; p.Height; p.LockAspectRatio",
+					"p.Height = 300: Debug.Print Round(p.Width, 2); p.Height",
+					"Debug.Print ActivePresentation.Slides(1).Shapes(1).LockAspectRatio"
+				].join("\n"),
+				page
+			)
+		).toEqual([" 200  150.0001 -1 ", " 400  300 ", " 0 "])
+		expect(page.ops).toEqual([
+			{ op: "shape.xfrm", slide: 256, shape: 3, width: 2_540_000, height: 1_905_001 },
+			{ op: "shape.xfrm", slide: 256, shape: 3, width: 5_079_997, height: 3_810_000 }
+		])
+
+		// The side that follows leaves the range: nothing is sent.
+		picture.width = 1
+		page.ops.length = 0
+		expect(errorOf("ActivePresentation.Slides(1).Shapes(2).Width = 200", page).number).toBe(-2_147_024_809)
+		expect(page.ops).toEqual([])
+
+		// A flat one has nothing to scale by.
+		picture.width = 0
+		expect(errorOf("ActivePresentation.Slides(1).Shapes(2).Width = 1", page).number).toBe(0)
+		expect(page.ops).toEqual([{ op: "shape.xfrm", slide: 256, shape: 3, width: 12_700 }])
+	})
+
+	it("sets and lifts the aspect lock for the rest of the run, read again or duplicated", () => {
+		const page = new FakeDeckHost()
+		const picture = page.slide(256).shapes[1]
+
+		if (picture === undefined) {
+			throw new Error("no shape")
+		}
+
+		picture.lockAspect = true
+
+		expect(
+			lines(
+				[
+					"Set p = ActivePresentation.Slides(1).Shapes(2)",
+					"p.LockAspectRatio = msoFalse",
+					"ActivePresentation.Slides(1).Shapes.AddTextbox 1, 0, 0, 10, 10",
+					"p.Width = 200: p.Height = 100",
+					"Debug.Print p.LockAspectRatio; p.Width; p.Height",
+					"Debug.Print ActivePresentation.Slides(1).Duplicate(1).Shapes(2).LockAspectRatio",
+					"p.LockAspectRatio = msoTrue: p.Width = 100: Debug.Print p.Height"
+				].join("\n"),
+				page
+			)
+		).toEqual([" 0  200  100 ", " 0 ", " 50 "])
+		expect(page.ops.filter(op => op.op === "shape.xfrm")).toEqual([
+			{ op: "shape.xfrm", slide: 256, shape: 3, width: 2_540_000 },
+			{ op: "shape.xfrm", slide: 256, shape: 3, height: 1_270_000 },
+			{ op: "shape.xfrm", slide: 256, shape: 3, width: 1_270_000, height: 635_000 }
+		])
+		// Nothing of it is written, so the next run finds the file's lock.
+		expect(lines("Debug.Print ActivePresentation.Slides(1).Shapes(2).LockAspectRatio", page)).toEqual(["-1 "])
 	})
 
 	it("formats the whole text with Bold, Size and Color (BGR to RGB), and never reads formatting", () => {

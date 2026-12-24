@@ -193,6 +193,56 @@ describe("the deck a macro reads", () => {
 		expect(host.view.deck.size).toEqual(SIZE)
 	})
 
+	it("lists the presentation's slide ids as the last whole read gave them, and the shapes that keep their aspect", async () => {
+		const { host, session } = fake([])
+		const info = slideInfo(10)
+
+		session.macroDeck.mockResolvedValueOnce([
+			{ ...info, slideId: 256, shapes: info.shapes?.map(shape => (shape.id === 3 ? { ...shape, lockAspect: true as const } : shape)) }
+		])
+
+		const listed = await host.bridge.list(signal)
+
+		expect(listed).toMatchObject({ slides: [{ id: SLIDE, slideId: 256, shapes: [{ id: 2 }, { id: 3, lockAspect: true }] }] })
+		expect(listed instanceof MacroBridgeRefusal ? undefined : listed.slides[0]?.shapes[0]).not.toHaveProperty("lockAspect")
+
+		// A save in between gives an unchanged slide another.
+		session.macroDeck.mockResolvedValueOnce([{ ref: SLIDE, revision: 10, unchanged: true, slideId: 300 }])
+		expect(await host.bridge.list(signal)).toMatchObject({ slides: [{ id: SLIDE, slideId: 300, shapes: [{ id: 2 }, { id: 3 }] }] })
+	})
+
+	it("answers an op with the boxes it changed on its slide, and none when it changed no box", async () => {
+		const { host, session } = fake([
+			{ ok: true, revision: 11, dirty: true, group: "started" },
+			{ ok: true, revision: 12, dirty: true, group: "joined" },
+			{ ok: true, revision: 13, dirty: true, group: "joined" }
+		])
+		const xfrm = { x: 100, y: 150, cx: 3000, cy: 500, rot: 2_700_000, flipH: false, flipV: false }
+		const info = slideInfo(11)
+
+		await host.bridge.list(signal)
+		host.adapter.beginGroup(() => undefined)
+		session.macroDeck.mockResolvedValueOnce([
+			{
+				...info,
+				// The text box grew, and a shape the sandbox has not read came with it.
+				shapes: [
+					...(info.shapes ?? []).map(shape => (shape.id === 2 ? { ...shape, xfrm } : shape)),
+					{ ...info.shapes?.[1], id: 9, xfrm }
+				]
+			}
+		])
+		expect(await host.bridge.apply(OP, signal)).toEqual({
+			boxes: [{ slide: SLIDE, shape: 2, x: 100, y: 150, width: 3000, height: 500, rotation: 45 }]
+		})
+
+		session.macroDeck.mockResolvedValueOnce([{ ...slideInfo(12, "Other"), shapes: [{ ...info.shapes?.[0], text: "Other", xfrm }] }])
+		expect(await host.bridge.apply(OP, signal)).toEqual({})
+
+		// An op on the slides themselves: the sandbox lists the deck again.
+		expect(await host.bridge.apply({ family: "slide", kind: "duplicate", slide: SLIDE, at: 1 }, signal)).toEqual({})
+	})
+
 	it("reads only the slides an op changed again", async () => {
 		const { host, session } = fake([{ ok: true, revision: 11, dirty: true, group: "started" }])
 

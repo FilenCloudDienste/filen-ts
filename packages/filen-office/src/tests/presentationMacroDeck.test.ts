@@ -1,5 +1,7 @@
+import { strFromU8, strToU8, unzipSync, zipSync } from "fflate"
 import { describe, expect, it, vi } from "vitest"
 import { classifyAction, macroActionTrigger } from "../core/presentation/actions"
+import { emitPptx } from "../core/pptx/write/emit"
 import type { Action, ShapeRef, SlideRef } from "../core/presentation/model"
 import { macroBodyText, macroCapability } from "../dom/presentation/engine/macro"
 import type { SlideLayer } from "../dom/presentation/protocol"
@@ -8,7 +10,9 @@ import { inspectMacros } from "../dom/macros/inspect"
 import { openInfo } from "../dom/presentation/engine"
 import { macroCryptoDeps } from "./macros/fixtures/signature"
 import { macroPptm } from "./macros/fixtures/pptm"
-import { editDeck, editHarness, shapeById } from "./presentationEditFixtures"
+import { buildPptx, sp, xfrm } from "./pptxFixtures"
+import { openDeck, partsOf, rebaseSession, saveEdits, text } from "./pptxWriteFixtures"
+import { editDeck, editDeckOptions, editHarness, shapeById } from "./presentationEditFixtures"
 
 // What a macro run reads of the deck (slides, their own shapes with boxes and text, a shape's body), and how a click
 // action that names a macro reaches the host: only a click, only where the host takes macros.
@@ -48,6 +52,98 @@ describe("the deck as a macro reads it", () => {
 		const again = await macroCapability.macroDeck(h.context, known)
 
 		expect(again.every(slide => slide.unchanged === true && slide.shapes === undefined)).toBe(true)
+	})
+
+	it("gives each slide the presentation's id, one of its own until a save when it has none, which the save writes", async () => {
+		const bytes = editDeck()
+		const h = await editHarness(bytes, { emit: emitPptx })
+		const deck = h.session.deck
+		const ids = async (known?: ReadonlyMap<SlideRef, number>): Promise<(number | undefined)[]> =>
+			(await macroCapability.macroDeck(h.context, known)).map(slide => slide.slideId)
+		const add = async (at: number): Promise<void> => {
+			expect(await h.command({ family: "slide", kind: "add", at, layout: deck.layouts[0] ?? (0 as SlideRef) })).toMatchObject({
+				ok: true
+			})
+		}
+
+		expect(await ids()).toEqual([256, 257, 258, 259])
+
+		await add(4)
+		expect(await ids()).toEqual([256, 257, 258, 259, 260])
+
+		// A slide added before it does not take its id, and an unchanged slide still answers with one.
+		await add(0)
+
+		const read = await macroCapability.macroDeck(h.context)
+
+		expect(await ids(new Map(read.map(slide => [slide.ref, slide.revision])))).toEqual([261, 256, 257, 258, 259, 260])
+
+		// A deleted slide's id is not given again.
+		expect(await h.command({ family: "slide", kind: "delete", slides: [deck.slides[5] ?? (0 as SlideRef)] })).toMatchObject({
+			ok: true
+		})
+		await add(5)
+		expect(await ids()).toEqual([261, 256, 257, 258, 259, 262])
+
+		// A slide no macro read takes none of those.
+		await add(6)
+
+		const saved = await saveEdits(h, 1)
+		const list = text((await partsOf(saved)).get("ppt/presentation.xml"))
+
+		expect([...list.matchAll(/<p:sldId id="(\d+)"/gu)].map(match => Number(match[1]))).toEqual([261, 256, 257, 258, 259, 262, 263])
+
+		await rebaseSession(h, bytes, saved)
+		expect(await ids()).toEqual([261, 256, 257, 258, 259, 262, 263])
+		expect((await openDeck(saved)).deck.slides).toHaveLength(7)
+	})
+
+	it("gives a slide another id when a save that was already running lists its id for another slide", async () => {
+		const bytes = editDeck()
+		const h = await editHarness(bytes, { emit: emitPptx })
+		const deck = h.session.deck
+		const ids = async (): Promise<(number | undefined)[]> => (await macroCapability.macroDeck(h.context)).map(slide => slide.slideId)
+		const add = async (at: number): Promise<void> => {
+			expect(await h.command({ family: "slide", kind: "add", at, layout: deck.layouts[0] ?? (0 as SlideRef) })).toMatchObject({
+				ok: true
+			})
+		}
+
+		await add(4)
+
+		const saved = await saveEdits(h, 1)
+
+		await add(0)
+		expect(await ids()).toEqual([260, 256, 257, 258, 259, 261])
+
+		await rebaseSession(h, bytes, saved)
+		expect(await ids()).toEqual([262, 256, 257, 258, 259, 260])
+
+		const list = text((await partsOf(await saveEdits(h, 2))).get("ppt/presentation.xml"))
+
+		expect([...list.matchAll(/<p:sldId id="(\d+)"/gu)].map(match => Number(match[1]))).toEqual([262, 256, 257, 258, 259, 260])
+	})
+
+	it("gives a slide listed without a valid id one no other slide has", async () => {
+		const parts = unzipSync(editDeck())
+		const list = strFromU8(parts["ppt/presentation.xml"] ?? new Uint8Array())
+		const h = await editHarness(
+			zipSync({ ...parts, "ppt/presentation.xml": strToU8(list.replace('<p:sldId id="257"', '<p:sldId id="7"')) })
+		)
+
+		expect((await macroCapability.macroDeck(h.context)).map(slide => slide.slideId)).toEqual([256, 260, 258, 259])
+	})
+
+	it("says which shapes keep their aspect", async () => {
+		const locked = sp(3, "Box A", undefined, `${xfrm(100, 100, 1000, 500)}<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>`).replace(
+			"<p:cNvSpPr/>",
+			'<p:cNvSpPr><a:spLocks noChangeAspect="1"/></p:cNvSpPr>'
+		)
+		const h = await editHarness(buildPptx({ ...editDeckOptions(), slides: [{ shapes: locked + sp(4, "Box B", undefined, "") }] }))
+		const shapes = (await macroCapability.macroDeck(h.context))[0]?.shapes ?? []
+
+		expect(shapes.map(shape => shape.lockAspect)).toEqual([true, undefined])
+		expect(shapes[1]).not.toHaveProperty("lockAspect")
 	})
 
 	it("reads just the one slide asked for, and none the deck does not have", async () => {

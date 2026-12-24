@@ -1,4 +1,4 @@
-import type { MacroDeckShape, MacroDeckSlide, MacroRunInit } from "@filen/office/core/macros/bridge/protocol"
+import type { MacroCallResult, MacroDeckBox, MacroDeckShape, MacroDeckSlide, MacroRunInit } from "@filen/office/core/macros/bridge/protocol"
 import {
 	ITEM_INTS,
 	ItemFlag,
@@ -101,21 +101,45 @@ function refusalOf(result: Extract<CommandResult, { ok: false }>): MacroBridgeRe
 	return macroRefusal(REFUSALS[result.refusal] ?? "previewOfficeMacroRefusedDeck")
 }
 
-function macroShape(shape: MacroDeckShapeInfo): MacroDeckShape {
-	const xfrm = shape.xfrm
-
+function macroBox({ xfrm }: MacroDeckShapeInfo): Omit<MacroDeckBox, "slide" | "shape"> {
 	return {
-		id: shape.id,
-		name: shape.name,
-		kind: shape.kind,
 		x: xfrm?.x ?? 0,
 		y: xfrm?.y ?? 0,
 		width: xfrm?.cx ?? 0,
 		height: xfrm?.cy ?? 0,
-		rotation: (xfrm?.rot ?? 0) / EMU_PER_DEGREE,
-		visible: !shape.hidden,
-		text: shape.text
+		rotation: (xfrm?.rot ?? 0) / EMU_PER_DEGREE
 	}
+}
+
+function macroShape(shape: MacroDeckShapeInfo): MacroDeckShape {
+	return {
+		id: shape.id,
+		name: shape.name,
+		kind: shape.kind,
+		...macroBox(shape),
+		visible: !shape.hidden,
+		text: shape.text,
+		...(shape.lockAspect === true ? { lockAspect: true } : {})
+	}
+}
+
+// The boxes of `slide`'s shapes that differ between two reads of it; a shape only one of them has is none of them.
+function changedBoxes(slide: SlideRef, before: readonly MacroDeckShapeInfo[], after: readonly MacroDeckShapeInfo[]): MacroDeckBox[] {
+	const held = new Map(before.map(shape => [shape.id, shape.xfrm]))
+	const out: MacroDeckBox[] = []
+
+	for (const shape of after) {
+		if (!held.has(shape.id)) continue
+
+		const old = held.get(shape.id)
+		const now = shape.xfrm
+
+		if (old?.x !== now?.x || old?.y !== now?.y || old?.cx !== now?.cx || old?.cy !== now?.cy || old?.rot !== now?.rot) {
+			out.push({ slide, shape: shape.id, ...macroBox(shape) })
+		}
+	}
+
+	return out
 }
 
 // The one slide an op of a run changes, for the read after it; undefined for an op that changes the slides themselves
@@ -145,6 +169,9 @@ export class DeckMacroHost {
 	private readonly editor: DeckMacroEditor
 	private order: readonly SlideRef[] = []
 	private readonly slides = new Map<SlideRef, IndexedSlide>()
+	// The presentation's own slide ids as the last read of the whole deck gave them: a save can change one and leave the
+	// slide's revision.
+	private slideIds: ReadonlyMap<SlideRef, number> = new Map()
 	// Moved when the model is let go of, so a read in flight then does not fill it again.
 	private generation = 0
 	// The run's history group, while one is open.
@@ -239,12 +266,14 @@ export class DeckMacroHost {
 		}
 
 		this.order = read.map(slide => slide.ref)
+		this.slideIds = new Map(read.flatMap(({ ref, slideId }): [SlideRef, number][] => (slideId === undefined ? [] : [[ref, slideId]])))
 	}
 
 	// The model a run read, let go of when it ends: the next run lists the deck again.
 	private release(): void {
 		this.generation++
 		this.slides.clear()
+		this.slideIds = new Map()
 		this.order = []
 	}
 
@@ -296,8 +325,14 @@ export class DeckMacroHost {
 
 			const slides: MacroDeckSlide[] = this.order.map(ref => {
 				const slide = this.slides.get(ref)
+				const slideId = this.slideIds.get(ref)
 
-				return { id: ref, name: slide?.name ?? "", shapes: (slide?.shapes ?? []).map(macroShape) }
+				return {
+					id: ref,
+					...(slideId === undefined ? {} : { slideId }),
+					name: slide?.name ?? "",
+					shapes: (slide?.shapes ?? []).map(macroShape)
+				}
 			})
 
 			return { slides }
@@ -317,7 +352,7 @@ export class DeckMacroHost {
 		}
 	}
 
-	private async apply(op: DeckOp): Promise<object | MacroBridgeRefusal> {
+	private async apply(op: DeckOp): Promise<MacroCallResult<"deck.apply"> | MacroBridgeRefusal> {
 		if (this.editor.session() === undefined) {
 			return macroRefusal("previewOfficeMacroRefusedDeckClosed")
 		}
@@ -362,10 +397,21 @@ export class DeckMacroHost {
 		// An op on one slide reads that slide again; one that adds, removes or moves slides (or a model never listed)
 		// reads the deck's order too.
 		const slide = this.order.length === 0 ? undefined : opSlide(op)
+		const held = slide === undefined ? undefined : this.slides.get(slide)
 
-		await this.refresh(slide !== undefined && this.slides.has(slide) ? slide : undefined)
+		if (slide === undefined || held === undefined) {
+			await this.refresh()
 
-		return {}
+			return {}
+		}
+
+		await this.refresh(slide)
+
+		// What the op moved or resized on it: also shapes it does not name.
+		const read = this.slides.get(slide)
+		const boxes = read === undefined || read === held ? [] : changedBoxes(slide, held.shapes, read.shapes)
+
+		return boxes.length === 0 ? {} : { boxes }
 	}
 
 	// -----------------------------------------------------------------------------------------------------------

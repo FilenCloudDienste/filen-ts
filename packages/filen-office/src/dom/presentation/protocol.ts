@@ -285,12 +285,17 @@ export interface MacroDeckShapeInfo {
 	readonly xfrm?: Xfrm
 	readonly hidden: boolean
 	readonly text: string | undefined
+	// The file locks its aspect ratio.
+	readonly lockAspect?: true
 }
 
 // A slide as a macro reads it, in the deck's order. `unchanged`: the slide is still at the revision the caller knew,
-// and its name and shapes are left out.
+// and its name and shapes are left out. `slideId`: its p:sldId/@id, or the one the next save gives it; in a read of the
+// whole deck only, unchanged slides included (a save can change it and leave the revision), and absent for a deck that
+// has none (OpenDocument).
 export interface MacroDeckSlideInfo {
 	readonly ref: SlideRef
+	readonly slideId?: number
 	readonly revision: number
 	readonly unchanged?: true
 	readonly name?: string

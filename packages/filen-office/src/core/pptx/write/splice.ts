@@ -1963,7 +1963,9 @@ class Splice {
 		const listChanged =
 			finalOrder.length !== baseOrder.length || finalOrder.some((part, index) => partKey(part) !== partKey(baseOrder[index] ?? ""))
 		const ids = new Map<SlideRef, number>()
-		const used = this.baseSlides.map(slide => slide.id)
+		const listed = new Set(this.baseSlides.map(slide => slide.id))
+		const assigned = this.index.assignedSlideIds
+		const used = [...listed, ...(assigned?.values() ?? [])]
 		const prefix = (uri: string, fallback: string): string => r.namespaces.prefixFor(root, uri) ?? fallback
 		const p = prefix(P_MAIN, "p")
 		const rel = prefix(URIS["r"] ?? "", "r")
@@ -1990,7 +1992,8 @@ class Splice {
 				continue
 			}
 
-			const id = nextSlideId(used)
+			const own = assigned?.get(ref)
+			const id = own !== undefined && !listed.has(own) ? own : nextSlideId(used)
 
 			if (id === undefined) return refused("tooLarge", "No free slide id")
 

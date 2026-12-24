@@ -1,5 +1,5 @@
 import type { MacroBridgeClient } from "../bridge/client"
-import type { MacroDeckLayout, MacroDeckOp, MacroDeckShape, MacroDeckSlide, MacroRunInit } from "../bridge/protocol"
+import type { MacroDeckBox, MacroDeckLayout, MacroDeckOp, MacroDeckShape, MacroDeckSlide, MacroRunInit } from "../bridge/protocol"
 import type { MacroConstValue, MacroModuleCode } from "../lang/bytecode"
 import { bindArgs, longArg, numberArg, required, textArg } from "../lang/builtins/convert"
 import { notSupported, raise } from "../lang/errors"
@@ -46,9 +46,13 @@ import { MACRO_COMMON_INTRINSICS } from "./constants"
 // - It is read at the run's first access to the deck (the user may have edited the deck between runs) and held on the
 //   heap ledger until the run ends.
 // - A change that names what it changes (text, format, position, visibility, name, a delete) is applied to the
-//   snapshot by the model once the page accepted it. A change that makes a slide or a shape (Slides.Add,
-//   Slide.Duplicate, Shapes.AddTextbox) reads the deck again: the new object is the one id the snapshot did not have.
-//   A reply that does not show exactly one new id is a protocol violation.
+//   snapshot by the model once the page accepted it, then the boxes the page answers with: what else the change moved
+//   or resized (a text box grows with its text, a connector follows its shape). A change that makes a slide or a shape
+//   (Slides.Add, Slide.Duplicate, Shapes.AddTextbox) reads the deck again: the new object is the one id the snapshot
+//   did not have. A reply that does not show exactly one new id is a protocol violation.
+// - The id the page names a slide by is the session's own; Slide.SlideID and FindBySlideID use the presentation's
+//   (that one too where the format has none). A slide its file does not name has PowerPoint's automatic name, made
+//   from that id: "Slide1" for 256. It is never sent back.
 // - Proxies hold ids only (slide id; slide and shape id) and look their object up at each use, so a proxy kept in a
 //   module variable from an earlier run still finds its slide or shape when it is there, and raises "Object does not
 //   exist" when it is gone.
@@ -57,7 +61,7 @@ import { MACRO_COMMON_INTRINSICS } from "./constants"
 // rotation in degrees, and a shape's text as PowerPoint's TextRange.Text writes it: paragraphs separated by "\r",
 // a line break as "\v" (Chr(11)). Text a macro writes is normalized the same way (CR LF and LF become "\r").
 //
-// Documented deviations (each raises "Not supported in Filen" rather than doing something else):
+// Documented deviations (each raises "Not supported in Filen" rather than doing something else, but where it says so):
 // - Formatting is written, never read: Font.Bold, Size and Color (and Color.RGB) raise 438 when read, since the bridge
 //   has no formatting read. Font formatting applies to a shape's whole text; Characters, Paragraphs, Words, Runs,
 //   InsertAfter, InsertBefore, Find and Replace of a TextRange are not supported. Italic, Underline, Name and theme
@@ -66,6 +70,7 @@ import { MACRO_COMMON_INTRINSICS } from "./constants"
 //   PpSlideLayout takes the first layout of that type (else of the nearest type the master has; none raises "out of
 //   range", where PowerPoint would add a layout). Slide.CustomLayout and Slide.Layout are not supported.
 // - Slides cannot be renamed; Slide.SlideNumber is the slide's index (the deck's first slide number is not read).
+// - Shape.LockAspectRatio is read from the file and can be set, for the rest of the run only: it is never saved.
 // - Shapes.AddTextbox takes msoTextOrientationHorizontal or msoTextOrientationVertical only; other shapes cannot be
 //   added. Shape.Type, ZOrder, groups, tables, charts, animations, slide shows, windows and selections are not
 //   supported (error 438).
@@ -85,6 +90,7 @@ const GONE_MESSAGE = "Object does not exist"
 const NO_TEXT_MESSAGE = "The specified value is out of range: this shape has no text frame"
 const STALE_MESSAGE = "This collection is from an earlier run of the macro; get it again"
 const LIST_MESSAGE = "Invalid deck list reply"
+const APPLY_MESSAGE = "Invalid deck change reply"
 
 // Positions and sizes the model sends: EMU within a signed 32-bit integer (about ±169,000 points), sizes from 0.
 const EMU_MIN = -2_147_483_648
@@ -98,6 +104,8 @@ const FILE_NAME_CHARS = 255
 // The highest id a reply may carry: DrawingML ids are unsigned 32-bit. A macro reads one as a Long, wrapped to its
 // signed value (idValue), and FindBySlideID unwraps the Long it is given (idArg), so every id round-trips.
 const MAX_ID = 4_294_967_295
+// A slide's automatic name counts from the id before the first a slide can have (p:sldId/@id starts at 256).
+const SLIDE_NAME_BASE = 255
 // PowerPoint keeps a rotation in 60000ths of a degree, from 0 up to a full turn.
 const ROTATION_UNITS = 60_000
 const FULL_TURN = 360 * ROTATION_UNITS
@@ -307,11 +315,14 @@ interface DeckShape {
 	rotation: number
 	visible: boolean
 	text: string | undefined
+	lockAspect: boolean
 }
 
 interface DeckSlide {
 	readonly id: number
-	readonly name: string
+	// The presentation's own id.
+	readonly slideId: number
+	name: string
 	// 0-based position in the deck.
 	index: number
 	readonly shapes: DeckShape[]
@@ -323,6 +334,23 @@ interface Deck {
 	readonly byId: Map<number, DeckSlide>
 	// The master's layouts, in the order slide.add indexes them.
 	readonly layouts: readonly MacroDeckLayout[]
+}
+
+type DeckBoxPatch = Partial<Pick<DeckShape, "x" | "y" | "width" | "height" | "rotation">>
+
+function placeShape(shape: DeckShape, patch: DeckBoxPatch): void {
+	shape.x = patch.x ?? shape.x
+	shape.y = patch.y ?? shape.y
+	shape.width = patch.width ?? shape.width
+	shape.height = patch.height ?? shape.height
+	shape.rotation = patch.rotation ?? shape.rotation
+}
+
+// The aspect locks of `from`'s shapes, as the run left them, on the same shapes of `to`.
+function keepLocks(from: DeckSlide, to: DeckSlide): void {
+	for (const shape of to.shapes) {
+		shape.lockAspect = from.byId.get(shape.id)?.lockAspect ?? shape.lockAspect
+	}
 }
 
 function layoutsBytes(layouts: readonly MacroDeckLayout[]): number {
@@ -337,7 +365,7 @@ function layoutsBytes(layouts: readonly MacroDeckLayout[]): number {
 
 function shapeBytes(shape: DeckShape): number {
 	return (
-		objectCost(10) +
+		objectCost(11) +
 		stringCost(shape.name.length) +
 		stringCost(shape.kind.length) +
 		(shape.text === undefined ? 0 : stringCost(shape.text.length))
@@ -345,7 +373,7 @@ function shapeBytes(shape: DeckShape): number {
 }
 
 function slideBytes(slide: DeckSlide): number {
-	let bytes = objectCost(5) + stringCost(slide.name.length) + arrayCost(slide.shapes.length)
+	let bytes = objectCost(6) + stringCost(slide.name.length) + arrayCost(slide.shapes.length)
 
 	for (const shape of slide.shapes) {
 		bytes += shapeBytes(shape)
@@ -374,7 +402,7 @@ function readShape(value: unknown): DeckShape {
 		return hostProtocolError(LIST_MESSAGE)
 	}
 
-	const { id, name, kind, x, y, width, height, rotation, visible, text } = shape
+	const { id, name, kind, x, y, width, height, rotation, visible, text, lockAspect } = shape
 
 	if (
 		!isId(id) ||
@@ -386,12 +414,63 @@ function readShape(value: unknown): DeckShape {
 		!isNumber(height) ||
 		!isNumber(rotation) ||
 		typeof visible !== "boolean" ||
-		!(text === undefined || isString(text))
+		!(text === undefined || isString(text)) ||
+		!(lockAspect === undefined || typeof lockAspect === "boolean")
 	) {
 		return hostProtocolError(LIST_MESSAGE)
 	}
 
-	return { id, name, kind, x, y, width, height, rotation, visible, text }
+	return { id, name, kind, x, y, width, height, rotation, visible, text, lockAspect: lockAspect === true }
+}
+
+// The boxes a deck.apply reply carries, checked and copied as readShape does.
+function readBoxes(ctx: MacroNativeContext, result: unknown): MacroDeckBox[] {
+	const boxesValue = (result as { readonly boxes?: unknown } | null | undefined)?.boxes
+
+	if (boxesValue === undefined) {
+		return []
+	}
+
+	if (!Array.isArray(boxesValue)) {
+		return hostProtocolError(APPLY_MESSAGE)
+	}
+
+	ctx.chargeSteps(boxesValue.length)
+
+	return (boxesValue as readonly unknown[]).map(value => {
+		const box = value as Partial<Record<keyof MacroDeckBox, unknown>> | null
+
+		if (typeof box !== "object" || box === null) {
+			return hostProtocolError(APPLY_MESSAGE)
+		}
+
+		const { slide, shape, x, y, width, height, rotation } = box
+
+		if (!isId(slide) || !isId(shape) || !isNumber(x) || !isNumber(y) || !isNumber(width) || !isNumber(height) || !isNumber(rotation)) {
+			return hostProtocolError(APPLY_MESSAGE)
+		}
+
+		return { slide, shape, x, y, width, height, rotation }
+	})
+}
+
+// The automatic names of `unnamed`: PowerPoint's, or that with a number after it where another slide is named so.
+function nameSlides(ctx: MacroNativeContext, slides: readonly DeckSlide[], unnamed: readonly DeckSlide[]): void {
+	ctx.chargeSteps(slides.length + unnamed.length)
+
+	const taken = new Set(slides.map(slide => slide.name.toLowerCase()))
+
+	for (const slide of unnamed) {
+		const automatic = `Slide${slide.slideId - SLIDE_NAME_BASE}`
+		let name = automatic
+
+		for (let n = 1; taken.has(name.toLowerCase()); n++) {
+			ctx.chargeSteps(1)
+			name = `${automatic}_${n}`
+		}
+
+		slide.name = name
+	}
 }
 
 function readDeck(ctx: MacroNativeContext, result: unknown): Deck {
@@ -402,6 +481,7 @@ function readDeck(ctx: MacroNativeContext, result: unknown): Deck {
 	}
 
 	const slides: DeckSlide[] = []
+	const unnamed: DeckSlide[] = []
 	const byId = new Map<number, DeckSlide>()
 
 	for (const value of slidesValue as readonly unknown[]) {
@@ -411,9 +491,9 @@ function readDeck(ctx: MacroNativeContext, result: unknown): Deck {
 			return hostProtocolError(LIST_MESSAGE)
 		}
 
-		const { id, name, shapes: shapesValue } = slide
+		const { id, slideId, name, shapes: shapesValue } = slide
 
-		if (!isId(id) || !isString(name) || !Array.isArray(shapesValue) || byId.has(id)) {
+		if (!isId(id) || !(slideId === undefined || isId(slideId)) || !isString(name) || !Array.isArray(shapesValue) || byId.has(id)) {
 			return hostProtocolError(LIST_MESSAGE)
 		}
 
@@ -433,10 +513,18 @@ function readDeck(ctx: MacroNativeContext, result: unknown): Deck {
 			shapesById.set(shape.id, shape)
 		}
 
-		const entry: DeckSlide = { id, name, index: slides.length, shapes, byId: shapesById }
+		const entry: DeckSlide = { id, slideId: slideId ?? id, name, index: slides.length, shapes, byId: shapesById }
 
 		slides.push(entry)
 		byId.set(id, entry)
+
+		if (name === "" && slideId !== undefined && slideId > SLIDE_NAME_BASE) {
+			unnamed.push(entry)
+		}
+	}
+
+	if (unnamed.length > 0) {
+		nameSlides(ctx, slides, unnamed)
 	}
 
 	return { slides, byId, layouts: readLayouts(ctx, result) }
@@ -695,7 +783,13 @@ class DeckHost {
 		let bytes = objectCost(3) + arrayCost(deck.slides.length) + layoutsBytes(deck.layouts)
 
 		for (const slide of deck.slides) {
+			const before = this.deck?.byId.get(slide.id)
+
 			bytes += slideBytes(slide)
+
+			if (before !== undefined) {
+				keepLocks(before, slide)
+			}
 		}
 
 		this.drop(this.held)
@@ -742,9 +836,23 @@ class DeckHost {
 	// Changes
 
 	// Sends one op; once the page accepted it, change applies it to the snapshot (which this run has: every op names
-	// an object the macro found in it).
+	// an object the macro found in it), then the boxes the page read after it do.
 	apply(ctx: MacroNativeContext, op: MacroDeckOp, change: (deck: Deck) => MacroNativeResult): MacroNativeResult {
-		return this.client.call(ctx, { op: "deck.apply", ops: [op] }, () => change(this.loaded))
+		return this.client.call(ctx, { op: "deck.apply", ops: [op] }, result => {
+			const boxes = readBoxes(ctx, result)
+			const deck = this.loaded
+			const value = change(deck)
+
+			for (const box of boxes) {
+				const target = deck.byId.get(box.slide)?.byId.get(box.shape)
+
+				if (target !== undefined) {
+					placeShape(target, box)
+				}
+			}
+
+			return value
+		})
 	}
 
 	// Sends an op that makes a slide or a shape, then reads the deck again: fn gets the new snapshot.
@@ -1156,7 +1264,14 @@ class Slides extends DeckObject {
 			case "findbyslideid": {
 				const id = idArg(ctx, required(bindArgs(args, names, ["slideid"]), 0))
 
-				return host.withDeck(ctx, deck => (deck.byId.has(id) ? host.slide(ctx, id) : notFound()))
+				return host.withDeck(ctx, deck => {
+					ctx.chargeSteps(deck.slides.length)
+
+					// A damaged deck can list an id twice: the first slide has it.
+					const found = deck.slides.find(slide => slide.slideId === id) ?? notFound()
+
+					return host.slide(ctx, found.id)
+				})
 			}
 			case "range":
 				return host.withDeck(ctx, deck => this.range(ctx, deck, bindArgs(args, names, ITEM_PARAMS)[0]))
@@ -1389,7 +1504,7 @@ class Slide extends DeckObject {
 			case "slideid":
 				noArgs(args)
 
-				return host.withSlide(ctx, this.id, slide => idValue(slide.id))
+				return host.withSlide(ctx, this.id, slide => idValue(slide.slideId))
 			case "name":
 				noArgs(args)
 
@@ -1397,8 +1512,11 @@ class Slide extends DeckObject {
 			case "duplicate":
 				return host.withSlide(ctx, this.id, slide =>
 					host.create(ctx, { op: "slide.duplicate", slide: slide.id }, (after, before) => {
-						const id = host.newSlide(after, before).id
-						const range = host.slideRange(ctx, 1, () => [id])
+						const made = host.newSlide(after, before)
+
+						keepLocks(slide, made)
+
+						const range = host.slideRange(ctx, 1, () => [made.id])
 
 						return args.length === 0 ? range : range.member(ctx, "", args, names)
 					})
@@ -1537,6 +1655,22 @@ class Shapes extends DeckObject {
 	}
 }
 
+// One side of a shape set, the other following where the shape keeps its aspect (as the ribbon's size fields do): both
+// go in one op.
+function sizePatch(shape: DeckShape, side: "width" | "height", emu: number): DeckBoxPatch {
+	if (!shape.lockAspect || shape[side] <= 0) {
+		return side === "width" ? { width: emu } : { height: emu }
+	}
+
+	const other = Math.round((shape[side === "width" ? "height" : "width"] * emu) / shape[side])
+
+	if (other > EMU_MAX) {
+		return outOfRange()
+	}
+
+	return side === "width" ? { width: emu, height: other } : { width: other, height: emu }
+}
+
 class Shape extends DeckObject {
 	readonly className = "Shape"
 	readonly slideId: number
@@ -1579,6 +1713,8 @@ class Shape extends DeckObject {
 				return read(shape => numberValue(Math.fround(shape.rotation), "single"))
 			case "visible":
 				return read(shape => stateValue(shape.visible))
+			case "lockaspectratio":
+				return read(shape => stateValue(shape.lockAspect))
 			case "hastextframe":
 				return read(shape => stateValue(shape.text !== undefined))
 			case "textframe":
@@ -1613,33 +1749,12 @@ class Shape extends DeckObject {
 
 		noArgs(args)
 
-		const xfrm = (field: "x" | "y" | "width" | "height", emu: number): MacroNativeResult =>
+		const xfrm = (patchOf: (shape: DeckShape) => DeckBoxPatch): MacroNativeResult =>
 			host.withShape(ctx, this.slideId, this.id, (shape, slide) => {
-				const base = { op: "shape.xfrm", slide: slide.id, shape: shape.id } as const
-				const op: MacroDeckOp =
-					field === "x"
-						? { ...base, x: emu }
-						: field === "y"
-							? { ...base, y: emu }
-							: field === "width"
-								? { ...base, width: emu }
-								: { ...base, height: emu }
+				const patch = patchOf(shape)
 
-				return host.apply(ctx, op, () => {
-					switch (field) {
-						case "x":
-							shape.x = emu
-							break
-						case "y":
-							shape.y = emu
-							break
-						case "width":
-							shape.width = emu
-							break
-						case "height":
-							shape.height = emu
-							break
-					}
+				return host.apply(ctx, { op: "shape.xfrm", slide: slide.id, shape: shape.id, ...patch }, () => {
+					placeShape(shape, patch)
 
 					return EMPTY
 				})
@@ -1651,24 +1766,35 @@ class Shape extends DeckObject {
 
 				return host.withShape(ctx, this.slideId, this.id, (shape, slide) => host.setName(ctx, shape, slide, text))
 			}
-			case "left":
-				return xfrm("x", emuArg(ctx, value, false))
-			case "top":
-				return xfrm("y", emuArg(ctx, value, false))
+			case "left": {
+				const x = emuArg(ctx, value, false)
+
+				return xfrm(() => ({ x }))
+			}
+			case "top": {
+				const y = emuArg(ctx, value, false)
+
+				return xfrm(() => ({ y }))
+			}
 			case "width":
-				return xfrm("width", emuArg(ctx, value, true))
-			case "height":
-				return xfrm("height", emuArg(ctx, value, true))
+			case "height": {
+				const side = emuArg(ctx, value, true)
+
+				return xfrm(shape => sizePatch(shape, name, side))
+			}
 			case "rotation": {
 				const rotation = rotationArg(ctx, value)
 
-				return host.withShape(ctx, this.slideId, this.id, (shape, slide) =>
-					host.apply(ctx, { op: "shape.xfrm", slide: slide.id, shape: shape.id, rotation }, () => {
-						shape.rotation = rotation
+				return xfrm(() => ({ rotation }))
+			}
+			case "lockaspectratio": {
+				const lockAspect = stateArg(ctx, value)
 
-						return EMPTY
-					})
-				)
+				return host.withShape(ctx, this.slideId, this.id, shape => {
+					shape.lockAspect = lockAspect
+
+					return EMPTY
+				})
 			}
 			case "visible": {
 				const visible = stateArg(ctx, value)

@@ -34,6 +34,7 @@ import {
 import {
 	MACRO_CELL,
 	type MacroCallResult,
+	type MacroDeckBox,
 	type MacroFormatPatch,
 	type MacroParagraphPatch,
 	type MacroReadReply,
@@ -132,7 +133,14 @@ export interface MacroSheetBridgeHost {
 	write(request: { readonly sheet: SheetId; readonly cells: MacroTypedCells }, signal: AbortSignal): MacroBridgeAnswer<object>
 	command(command: MacroSheetCommand, signal: AbortSignal): MacroBridgeAnswer<MacroCallResult<"sheet.command">>
 	query(query: MacroSheetQuery, signal: AbortSignal): MacroBridgeAnswer<MacroSheetQueryResults[MacroSheetQueryType]>
-	select(request: { readonly sheet: SheetId; readonly ranges: readonly SheetRange[] }, signal: AbortSignal): MacroBridgeAnswer<object>
+	select(
+		request: {
+			readonly sheet: SheetId
+			readonly ranges: readonly SheetRange[]
+			readonly active?: { readonly row: number; readonly col: number }
+		},
+		signal: AbortSignal
+	): MacroBridgeAnswer<object>
 }
 
 export interface MacroDocxBridgeHost {
@@ -182,7 +190,7 @@ export interface MacroDeckBridgeHost {
 	// The slides; the bridge adds the layouts from the view, so their order is the one slide.add indexes.
 	list(signal: AbortSignal): MacroBridgeAnswer<Omit<MacroCallResult<"deck.list">, "layouts">>
 	// One op, applied before the next is built (the next reads what it changed).
-	apply(op: DeckOp, signal: AbortSignal): MacroBridgeAnswer<object>
+	apply(op: DeckOp, signal: AbortSignal): MacroBridgeAnswer<MacroCallResult<"deck.apply">>
 }
 
 export interface MacroUiBridgeHost {
@@ -1135,7 +1143,16 @@ export class MacroBridge {
 			case "sheet.query":
 				return this.query(call.query, sheet, signal)
 			case "ui.select":
-				return answer(sheet.select({ sheet: call.sheet, ranges: ranges(call.ranges) }, signal))
+				return answer(
+					sheet.select(
+						{
+							sheet: call.sheet,
+							ranges: ranges(call.ranges),
+							...(call.active === undefined ? {} : { active: cell(call.active) })
+						},
+						signal
+					)
+				)
 		}
 	}
 
@@ -1519,6 +1536,8 @@ export class MacroBridge {
 		// Each op built against the deck as the ones before it left it; a refusal stops there (those before stay, as a
 		// VBA statement's earlier effects do).
 		// A run that has ended (another call, the host-time limit or Stop) changes nothing more.
+		const boxes = new Map<string, MacroDeckBox>()
+
 		for (const op of call.ops) {
 			if (this.stopped(signal)) {
 				return STOPPED_REPLY
@@ -1539,9 +1558,13 @@ export class MacroBridge {
 			if (applied instanceof MacroBridgeRefusal) {
 				return refusedReply(applied.reason)
 			}
+
+			for (const box of applied.boxes ?? []) {
+				boxes.set(`${String(box.slide)}:${String(box.shape)}`, box)
+			}
 		}
 
-		return { outcome: "ok", result: {} }
+		return { outcome: "ok", result: boxes.size === 0 ? {} : { boxes: [...boxes.values()] } }
 	}
 }
 
