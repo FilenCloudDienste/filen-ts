@@ -3,6 +3,8 @@ import {
 	TIMELINE_HEADER_HEIGHT,
 	buildPhotosTimeline,
 	gridCellWidth,
+	timelineAnchorAt,
+	timelineAnchorOffset,
 	timelineHeaderAt,
 	timelineIndexAtPoint,
 	timelineKeyTarget,
@@ -119,5 +121,33 @@ describe("scrubber marks", () => {
 		expect(timelineHeaderAt(TIMELINE, (TIMELINE.rowStarts[2] ?? 0) + 5)).toMatchObject({ year: 2023, month: 6 })
 		expect(timelineHeaderAt(TIMELINE, (TIMELINE.rowStarts[4] ?? 0) + 5)).toMatchObject({ year: 2023, month: 5 })
 		expect(timelineHeaderAt(TIMELINE, TIMELINE.totalSize + 100)).toMatchObject({ year: 2022, month: 11 })
+	})
+})
+
+describe("timeline anchor", () => {
+	// The same photos one column wide, cells twice as tall.
+	const relaid = buildPhotosTimeline(dates([2023, 6, 5], [2023, 5, 2], [2022, 11, 1]), 1, CELL * 2, GAP)
+
+	it("finds the row holding the same photo in another layout, as far into it", () => {
+		const anchor = timelineAnchorAt(TIMELINE, (TIMELINE.rowStarts[2] ?? 0) + CELL / 4)
+
+		expect(anchor).toEqual({ item: 3, header: false, fraction: 0.25 })
+		expect(timelineAnchorOffset(relaid, { item: 3, header: false, fraction: 0.25 })).toBe((relaid.rowStarts[4] ?? 0) + CELL / 2)
+	})
+
+	it("keeps a month header at the top", () => {
+		const anchor = timelineAnchorAt(TIMELINE, (TIMELINE.rowStarts[3] ?? 0) + 10)
+
+		expect(anchor).toEqual({ item: 5, header: true, fraction: 10 / TIMELINE_HEADER_HEIGHT })
+		expect(anchor === null ? null : timelineAnchorOffset(relaid, anchor)).toBe((relaid.rowStarts[6] ?? 0) + 10)
+	})
+
+	it("takes the row below a gap, and nothing past the end", () => {
+		expect(timelineAnchorAt(TIMELINE, (TIMELINE.rowStarts[2] ?? 0) - 1)).toEqual({ item: 3, header: false, fraction: 0 })
+		expect(timelineAnchorAt(TIMELINE, TIMELINE.totalSize + 1)).toBeNull()
+	})
+
+	it("has no offset for a photo the layout does not hold", () => {
+		expect(timelineAnchorOffset(relaid, { item: 99, header: false, fraction: 0 })).toBeNull()
 	})
 })

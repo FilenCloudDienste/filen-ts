@@ -35,6 +35,7 @@ import {
 import { usePhotosStore } from "@/features/photos/store/usePhotosStore"
 import { photosPointerSelect, photosToggleSelect } from "@/features/photos/lib/pointerSelect"
 import { usePhotosFilter } from "@/features/photos/hooks/usePhotosFilter"
+import { useTimelineScrollAnchor } from "@/features/photos/hooks/useTimelineScrollAnchor"
 import { usePhotosGridNav } from "@/features/photos/hooks/usePhotosGridNav"
 import { useMarqueeSelection, type MarqueeRectStore } from "@/features/drive/hooks/useMarqueeSelection"
 import { MarqueeRect } from "@/features/drive/components/marqueeRect"
@@ -44,7 +45,7 @@ import { resolveTileClickIntent, previewOpenTarget } from "@/features/photos/com
 import { usePhotosGridDensityQuery } from "@/features/photos/queries/preferences"
 import { DEFAULT_DENSITY_INDEX, tileSizeForDensity } from "@/features/photos/lib/gridDensity"
 import { columnsForWidth } from "@/features/drive/lib/gridLayout"
-import { PhotoTile, type PhotoTileProps } from "@/features/photos/components/photoTile"
+import { PhotoTile, type PhotosBulkMenu, type PhotoTileProps } from "@/features/photos/components/photoTile"
 import { setThumbnailVisibleSlots } from "@/features/drive/lib/thumbnails"
 import { PhotosBulkActionBar } from "@/features/photos/components/bulkActionBar"
 import { TimelineScrubber } from "@/features/photos/components/timelineScrubber"
@@ -109,6 +110,9 @@ export function PhotoGrid({ rootUuids, listing }: PhotoGridProps) {
 		selectedItems
 	})
 
+	const bulkMenu: PhotosBulkMenu | undefined =
+		selectedItems.length > 1 ? { items: selectedItems, onDialogAction: handleBulkDialogAction } : undefined
+
 	// One open path shared by a plain click and Enter.
 	function handleOpenAt(index: number): void {
 		const target = previewOpenTarget(items, index)
@@ -132,6 +136,9 @@ export function PhotoGrid({ rootUuids, listing }: PhotoGridProps) {
 	// The virtualized list lives in PhotoGridRows, whose scroll-driven renders it keeps to itself; keyboard
 	// navigation reaches its engine through this ref, set in a layout effect before any key event can land.
 	const virtualizerRef = useRef<Virtualizer<HTMLDivElement, Element> | null>(null)
+
+	useTimelineScrollAnchor(scrollElement, containerWidth > 0, timeline, items, virtualizerRef)
+
 	// For ThumbnailRankContext: changes only with the timeline, and reads the visible rows when a slot frees.
 	const rankThumbnail = (index: number) => rowRank(timeline.rowOfItem[index] ?? 0, virtualizerRef.current?.range ?? null)
 
@@ -157,6 +164,17 @@ export function PhotoGrid({ rootUuids, listing }: PhotoGridProps) {
 		}
 	}
 
+	// A right-click outside a selection moves it to that photo, as drive's does. With nothing selected it selects
+	// nothing: one selected photo would turn the next click from an open into a select.
+	function handleTileRetarget(index: number): void {
+		const item = items[index]
+
+		if (item && hasSelection) {
+			usePhotosStore.getState().setSelectedItems([item])
+			setCursor(index)
+		}
+	}
+
 	// Plain click opens the viewer (browsing is the grid's whole point); once a selection is active a
 	// plain click instead falls through to photosPointerSelect's own plain-click branch (select just this
 	// item, or deselect it when it is the whole selection), exactly matching drive's plain-click
@@ -167,6 +185,8 @@ export function PhotoGrid({ rootUuids, listing }: PhotoGridProps) {
 		const intent = resolveTileClickIntent(event, hasSelection, pointerType)
 
 		if (intent.kind === "open") {
+			// Before the viewer, which closes back onto this tile: the keys go on from the photo it showed.
+			setCursor(index)
 			handleOpenAt(index)
 
 			return
@@ -576,6 +596,8 @@ export function PhotoGrid({ rootUuids, listing }: PhotoGridProps) {
 								registerRef={registerRef}
 								onTileClick={handleTileClick}
 								onTileToggle={handleTileToggle}
+								onTileRetarget={handleTileRetarget}
+								bulkMenu={bulkMenu}
 								onItemAction={handleItemAction}
 								rectStore={marquee.rectStore}
 								virtualizerRef={virtualizerRef}
@@ -620,6 +642,8 @@ interface PhotoGridRowsProps {
 	registerRef: PhotoTileProps["registerRef"]
 	onTileClick: PhotoTileProps["onTileClick"]
 	onTileToggle: PhotoTileProps["onTileToggle"]
+	onTileRetarget: PhotoTileProps["onTileRetarget"]
+	bulkMenu: PhotosBulkMenu | undefined
 	onItemAction: PhotoTileProps["onItemAction"]
 	rectStore: MarqueeRectStore
 	virtualizerRef: RefObject<Virtualizer<HTMLDivElement, Element> | null>
@@ -639,6 +663,8 @@ function PhotoGridRows({
 	registerRef,
 	onTileClick,
 	onTileToggle,
+	onTileRetarget,
+	bulkMenu,
 	onItemAction,
 	rectStore,
 	virtualizerRef
@@ -727,6 +753,8 @@ function PhotoGridRows({
 									registerRef={registerRef}
 									onTileClick={onTileClick}
 									onTileToggle={onTileToggle}
+									onTileRetarget={onTileRetarget}
+									bulkMenu={selectedUuids.has(item.data.uuid) ? bulkMenu : undefined}
 									onItemAction={onItemAction}
 								/>
 							)

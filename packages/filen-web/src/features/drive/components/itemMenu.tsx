@@ -39,6 +39,8 @@ export interface DriveActionMenuProps {
 	// favorite or restore of one item resolves.
 	onFavoriteToggled?: ((item: DriveItem) => void) | undefined
 	onRestored?: ((item: DriveItem) => void) | undefined
+	// More than one item: a surface's own favorite SET (see DriveActionHandlers).
+	onBulkFavorite?: ((items: DriveItem[]) => void) | undefined
 	// Ids to omit — the preview drops "download" (its header has its own button), photos drops "move".
 	hiddenActionIds?: ReadonlySet<DriveActionId> | undefined
 	// The Compress presets' directory names where a surface knows its own (photos).
@@ -77,6 +79,7 @@ export function DriveActionMenuEntries({
 	onDialogAction,
 	onFavoriteToggled,
 	onRestored,
+	onBulkFavorite,
 	compressParentNaming,
 	onOpen,
 	destination,
@@ -97,6 +100,7 @@ export function DriveActionMenuEntries({
 			onOpen,
 			onFavoriteToggled,
 			onRestored,
+			onBulkFavorite,
 			navigate: target => {
 				void navigate(target)
 			}
@@ -224,17 +228,27 @@ export function DriveActionMenuEntries({
 	)
 }
 
-// Right-click surface — a row's or tile's <ContextMenu> (driveRow.tsx/driveTile.tsx), inside a selection the whole
-// selection's, and the sidebar tree's one menu (directoryTreeMenu.tsx). Content mounts only while open (Base UI portal),
-// so the hooks cost nothing per row.
-export function DriveContextMenuContent(props: DriveActionMenuProps) {
+// Rendered inside the menu's portal, which mounts nothing while closed: every row and tile keeps its menus mounted, so
+// building the entries (over a whole selection, for a selected one) has to wait for the open.
+function DriveMenuBody({ family, ...props }: DriveActionMenuProps & { family: DirectoryTreeMenuFamily }) {
 	const descriptors = useDriveMenuActions(props)
 
 	return (
+		<DriveActionMenuEntries
+			{...props}
+			descriptors={descriptors}
+			family={family}
+		/>
+	)
+}
+
+// Right-click surface — a row's or tile's <ContextMenu> (driveRow.tsx/driveTile.tsx/photoTile.tsx), inside a selection
+// the whole selection's, and the sidebar tree's one menu (directoryTreeMenu.tsx).
+export function DriveContextMenuContent(props: DriveActionMenuProps) {
+	return (
 		<ContextMenuContent>
-			<DriveActionMenuEntries
+			<DriveMenuBody
 				{...props}
-				descriptors={descriptors}
 				family={CONTEXT_TREE_MENU_FAMILY}
 			/>
 		</ContextMenuContent>
@@ -244,13 +258,10 @@ export function DriveContextMenuContent(props: DriveActionMenuProps) {
 // ⋯ trigger surface — a row's or tile's <DropdownMenu> (driveRow.tsx/driveTile.tsx/photoTile.tsx), and the preview
 // header's item menu (previewOverlay.tsx).
 export function DriveDropdownMenuContent(props: DriveActionMenuProps) {
-	const descriptors = useDriveMenuActions(props)
-
 	return (
 		<DropdownMenuContent align="end">
-			<DriveActionMenuEntries
+			<DriveMenuBody
 				{...props}
-				descriptors={descriptors}
 				family={DROPDOWN_TREE_MENU_FAMILY}
 			/>
 		</DropdownMenuContent>

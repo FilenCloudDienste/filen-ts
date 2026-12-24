@@ -390,6 +390,16 @@ describe("runDriveAction", () => {
 		expect(setFavoritedItemsMock).toHaveBeenCalledExactlyOnceWith(items, true, expect.any(Function))
 	})
 
+	it("SETs a selection's favorite through the surface's own handler where it has one", () => {
+		const items = TWO_FILES()
+		const onBulkFavorite = vi.fn()
+
+		runDriveAction(descriptorFor(items, "favorite"), items, handlers({ onBulkFavorite }))
+
+		expect(onBulkFavorite).toHaveBeenCalledExactlyOnceWith(items)
+		expect(setFavoritedItemsMock).not.toHaveBeenCalled()
+	})
+
 	it("runs Open through the surface's own open", () => {
 		const item = dir()
 		const onOpen = vi.fn()

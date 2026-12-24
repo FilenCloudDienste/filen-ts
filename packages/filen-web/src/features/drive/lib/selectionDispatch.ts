@@ -28,6 +28,9 @@ export interface DriveActionHandlers {
 	// instant a favorite or restore of one item resolves.
 	onFavoriteToggled?: ((item: DriveItem) => void) | undefined
 	onRestored?: ((item: DriveItem) => void) | undefined
+	// The surface's own SET for a selection's favorite, in place of runBulkFavorite: photos patches its own listing and
+	// prunes its own selection.
+	onBulkFavorite?: ((items: DriveItem[]) => void) | undefined
 	// Open containing directory's route change.
 	navigate: (target: DriveNavigationTarget) => void
 }
@@ -72,7 +75,14 @@ export function runDriveAction(descriptor: DriveActionDescriptor, items: DriveIt
 
 			return
 		case "favorite":
-			void (single === undefined ? runBulkFavorite(items) : toggleItemFavorite(single, handlers.variant, handlers.onFavoriteToggled))
+			if (single !== undefined) {
+				void toggleItemFavorite(single, handlers.variant, handlers.onFavoriteToggled)
+			} else if (handlers.onBulkFavorite !== undefined) {
+				handlers.onBulkFavorite(items)
+			} else {
+				void runBulkFavorite(items)
+			}
+
 			return
 		case "openContainingDirectory":
 			if (single !== undefined) {

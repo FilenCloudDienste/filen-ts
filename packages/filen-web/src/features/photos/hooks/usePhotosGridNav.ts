@@ -22,9 +22,10 @@ export interface PhotosGridNav {
 	safeActiveIndex: number
 	handleKeyDown: (event: KeyboardEvent<HTMLDivElement>) => void
 	registerRef: (index: number, el: HTMLDivElement | null) => void
-	// Cursor only — what a pointer click moves (the anchor stays owned by photosPointerSelect).
+	// Cursor only — what a click or press that selects moves (the anchor stays owned by photosPointerSelect).
 	setActive: (index: number) => void
-	// Cursor AND anchor — what a marquee drag-end moves, mirroring drive's own setCursor.
+	// Cursor AND anchor — what a marquee drag-end, a click that opens a photo and a right-click outside the selection
+	// move, mirroring drive's own setCursor.
 	setCursor: (index: number) => void
 	// Cursor and anchor, scrolled to and focused — what a keyboard jump (a month) moves.
 	moveTo: (index: number) => void

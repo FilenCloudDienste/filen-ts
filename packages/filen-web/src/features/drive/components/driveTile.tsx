@@ -1,5 +1,5 @@
 import { useTranslation } from "react-i18next"
-import { CheckIcon, HardDriveDownloadIcon, PlayIcon, StarIcon } from "lucide-react"
+import { CheckIcon, PlayIcon, StarIcon } from "lucide-react"
 import { ItemThumbnail } from "@/features/drive/components/itemThumbnail"
 import { DriveDropdownMenuContent } from "@/features/drive/components/itemMenu"
 import { DRIVE_ACTION_SHORTCUTS } from "@/features/drive/lib/selectionActions"
@@ -14,6 +14,7 @@ import { ContextMenu, ContextMenuTrigger } from "@/components/ui/context-menu"
 import { DropdownMenu } from "@/components/ui/dropdown-menu"
 import { RowMenuTrigger } from "@/components/rowMenuTrigger"
 import { ItemLocationLabel } from "@/features/drive/components/itemLocationLabel"
+import { OfflineTileBadge } from "@/features/offline/components/offlineTileBadge"
 import { useIsAvailableOffline } from "@/features/offline/hooks/useIsAvailableOffline"
 
 // Grid tiles are plain CSS-grid children of an already-positioned virtual row (see
@@ -139,17 +140,7 @@ export function DriveTile({
 							) : null}
 							{availableOffline ? (
 								// Bottom-left, the one corner no other badge or the menu trigger takes.
-								<div
-									data-offline-badge=""
-									title={t("driveAvailableOffline")}
-									className="absolute bottom-1 left-1 flex size-6 items-center justify-center rounded-full bg-background/80 shadow-sm"
-								>
-									<HardDriveDownloadIcon
-										aria-hidden="true"
-										className="size-3.5 text-muted-foreground"
-									/>
-									<span className="sr-only">{t("driveAvailableOffline")}</span>
-								</div>
+								<OfflineTileBadge className="absolute bottom-1 left-1" />
 							) : null}
 							{showVideoBadge(item, verdict) ? (
 								// Bottom-right, opposite the top corners both other badges (and the menu trigger)

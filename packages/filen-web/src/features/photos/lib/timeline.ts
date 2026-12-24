@@ -144,6 +144,49 @@ function firstRowEndingAfter(timeline: PhotosTimeline, y: number): number {
 	return low
 }
 
+// What a content offset shows at the top: the tile row by its first photo, or a month header by its month's first, and
+// how far into that row the offset is. The row below for an offset in a gap.
+export interface TimelineAnchor {
+	item: number
+	header: boolean
+	// 0-1 of the row's height.
+	fraction: number
+}
+
+export function timelineAnchorAt(timeline: PhotosTimeline, offset: number): TimelineAnchor | null {
+	const rowIndex = firstRowEndingAfter(timeline, offset)
+	const row = timeline.rows[rowIndex]
+
+	if (row === undefined) {
+		return null
+	}
+
+	const item = (row.kind === "tiles" ? row : nextTileRow(timeline, rowIndex, 1))?.start
+
+	if (item === undefined) {
+		return null
+	}
+
+	const into = Math.max(0, offset - (timeline.rowStarts[rowIndex] ?? 0))
+
+	return { item, header: row.kind === "header", fraction: into / timelineRowSize(timeline, row) }
+}
+
+// The offset showing the same in another layout of the photos, null for a photo it does not hold.
+export function timelineAnchorOffset(timeline: PhotosTimeline, { item, header, fraction }: TimelineAnchor): number | null {
+	const tileRow = timeline.rowOfItem[item]
+
+	if (tileRow === undefined) {
+		return null
+	}
+
+	const rowIndex = header && timeline.rows[tileRow - 1]?.kind === "header" ? tileRow - 1 : tileRow
+	const row = timeline.rows[rowIndex]
+	const start = timeline.rowStarts[rowIndex]
+
+	return row === undefined || start === undefined ? null : start + fraction * timelineRowSize(timeline, row)
+}
+
 // PageUp and PageDown move a screenful of content, `viewportHeight`, in the same column: onto the tile row found there
 // (the one under a month header found there), onto that row's last tile when it is shorter. Within a screenful of
 // either end the cursor lands on the first or last item; a screenful too short to leave the row moves one row, as

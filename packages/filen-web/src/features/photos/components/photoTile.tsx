@@ -6,7 +6,10 @@ import { showVideoBadge } from "@/features/drive/components/driveTile.logic"
 import { useFileKindVerdict } from "@/features/drive/hooks/useFileKindVerdict"
 import { ItemThumbnail } from "@/features/drive/components/itemThumbnail"
 import { DriveContextMenuContent, DriveDropdownMenuContent } from "@/features/drive/components/itemMenu"
+import { OfflineTileBadge } from "@/features/offline/components/offlineTileBadge"
+import { useIsFileAvailableOffline } from "@/features/offline/hooks/useIsAvailableOffline"
 import { patchPhoto } from "@/features/photos/lib/actions"
+import { runPhotosBulkFavorite } from "@/features/photos/lib/bulkFavorite"
 import { PHOTOS_HIDDEN_ACTION_IDS, PHOTOS_ITEM_SHORTCUTS, photosParentNaming } from "@/features/photos/lib/itemActions"
 import { type PhotoItem } from "@/features/photos/lib/captureSort"
 import { cn, driveItemName } from "@filen/shared"
@@ -14,6 +17,12 @@ import { ContextMenu, ContextMenuTrigger } from "@/components/ui/context-menu"
 import { DropdownMenu } from "@/components/ui/dropdown-menu"
 import { RowMenuTrigger } from "@/components/rowMenuTrigger"
 import { useTouchLongPress } from "@/lib/useTouchLongPress"
+
+// A right-click menu over the whole selection.
+export interface PhotosBulkMenu {
+	items: PhotoItem[]
+	onDialogAction: (kind: DriveActionDialogKind, startPath?: readonly string[]) => void
+}
 
 export interface PhotoTileProps {
 	rootUuids: readonly string[]
@@ -34,15 +43,17 @@ export interface PhotoTileProps {
 	onTileClick: (index: number, event: MouseEvent<HTMLDivElement>, pointerType: string) => void
 	// A touch long-press: toggles the tile like a Ctrl/Cmd+click, where a mouse would right-click.
 	onTileToggle: (index: number) => void
+	// A right-click on a tile outside the selection.
+	onTileRetarget: (index: number) => void
+	// For the tiles of a selection of two or more only, so the others keep their props as it changes.
+	bulkMenu: PhotosBulkMenu | undefined
 	onItemAction: (kind: DriveActionDialogKind, item: PhotoItem, startPath?: readonly string[]) => void
 }
 
 // Square media tile — mirrors driveTile.tsx's own face/badge composition (thumbnail-or-icon, a
-// tinted backdrop, opaque-thumbnail-safe selection ring) but with the favorite badge moved to the
-// BOTTOM-left corner (mobile parity — features/photos/components/photoItem.tsx puts favorite
-// bottom-left, offline top-right (no web equivalent), video bottom-right) instead of driveTile's own
-// top-left placement, and no offline badge at all (web has no make-offline concept — see the study's
-// own honest enumeration).
+// tinted backdrop, opaque-thumbnail-safe selection ring) but with the favorite badge in the BOTTOM-left
+// corner (mobile parity) instead of driveTile's own top-left placement, where the select check is, and
+// the offline badge right of it.
 export function PhotoTile({
 	rootUuids,
 	item,
@@ -53,15 +64,23 @@ export function PhotoTile({
 	registerRef,
 	onTileClick,
 	onTileToggle,
+	onTileRetarget,
+	bulkMenu,
 	onItemAction
 }: PhotoTileProps) {
 	const { t } = useTranslation(["drive", "photos", "common"])
 	const verdict = useFileKindVerdict(item.data.uuid)
+	const availableOffline = useIsFileAvailableOffline(item.data.uuid)
 	const name = driveItemName(item)
 	const compressParentNaming = photosParentNaming(rootUuids, t("common:modulePhotos"))
 	const press = useTouchLongPress<HTMLDivElement>({
 		onLongPress: () => {
 			onTileToggle(index)
+		},
+		onContextMenu: () => {
+			if (!selected) {
+				onTileRetarget(index)
+			}
 		}
 	})
 
@@ -87,6 +106,8 @@ export function PhotoTile({
 							onTileClick(index, event, press.pointerType(event))
 						}}
 					>
+						{/* What a screen reader calls the tile: with the badges' text as its content, the title no longer names it. */}
+						<span className="sr-only">{name}</span>
 						<div className="relative flex aspect-square w-full items-center justify-center overflow-hidden bg-muted/40">
 							<ItemThumbnail
 								item={item}
@@ -96,13 +117,18 @@ export function PhotoTile({
 							/>
 							{/* Above the image, so the inset ring stays inside the tile instead of over its neighbors. */}
 							{selected ? <div className="absolute inset-0 bg-background/30 ring-2 ring-ring ring-inset" /> : null}
-							{item.data.favorited ? (
-								<div className="absolute bottom-1 left-1 flex size-6 items-center justify-center rounded-full bg-background/80 shadow-sm">
-									<StarIcon
-										aria-hidden="true"
-										className="size-3.5 fill-amber-500 text-amber-500"
-									/>
-									<span className="sr-only">{t("driveFavorited")}</span>
+							{item.data.favorited || availableOffline ? (
+								<div className="absolute bottom-1 left-1 flex gap-1">
+									{item.data.favorited ? (
+										<div className="flex size-6 items-center justify-center rounded-full bg-background/80 shadow-sm">
+											<StarIcon
+												aria-hidden="true"
+												className="size-3.5 fill-amber-500 text-amber-500"
+											/>
+											<span className="sr-only">{t("driveFavorited")}</span>
+										</div>
+									) : null}
+									{availableOffline ? <OfflineTileBadge /> : null}
 								</div>
 							) : null}
 							{showVideoBadge(item, verdict) ? (
@@ -151,6 +177,7 @@ export function PhotoTile({
 									reveal="tile"
 									tabIndex={active ? 0 : -1}
 								/>
+								{/* The ⋯ dropdown stays single-item — see DriveRow's identical note. */}
 								<DriveDropdownMenuContent
 									items={[item]}
 									variant="drive"
@@ -170,16 +197,25 @@ export function PhotoTile({
 				}
 			/>
 			<DriveContextMenuContent
-				items={[item]}
+				items={bulkMenu?.items ?? [item]}
 				variant="drive"
 				hiddenActionIds={PHOTOS_HIDDEN_ACTION_IDS}
 				shortcuts={PHOTOS_ITEM_SHORTCUTS}
 				compressParentNaming={compressParentNaming}
 				onDialogAction={(kind, _items, startPath) => {
-					onItemAction(kind, item, startPath)
+					if (bulkMenu === undefined) {
+						onItemAction(kind, item, startPath)
+					} else {
+						bulkMenu.onDialogAction(kind, startPath)
+					}
 				}}
 				onFavoriteToggled={updated => {
 					patchPhoto(rootUuids, updated)
+				}}
+				onBulkFavorite={() => {
+					if (bulkMenu !== undefined) {
+						void runPhotosBulkFavorite(rootUuids, bulkMenu.items)
+					}
 				}}
 			/>
 		</ContextMenu>

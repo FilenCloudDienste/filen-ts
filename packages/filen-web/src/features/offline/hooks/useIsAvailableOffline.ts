@@ -19,14 +19,21 @@ function readyUuidsOf(items: readonly DesktopOfflineItem[]): ReadonlySet<string>
 	return ready
 }
 
-// A file counts once its copy is stored. A directory counts only as a marked root whose download finished: one inside
+// A file counts once its copy is stored. Always false in a browser.
+export function useIsFileAvailableOffline(uuid: string): boolean {
+	const stored = useOfflineHas("files", uuid)
+
+	return isDesktopApp() && stored
+}
+
+// A directory counts only as a marked root whose download finished: one inside
 // a marked tree is listed before its files are stored, so it carries no badge (its stored files carry theirs).
 // Always false in a browser.
 export function useIsAvailableOffline(item: DriveItem): boolean {
 	const uuid = item.data.uuid
 	const directory = isDirectoryItem(item)
 	const desktop = isDesktopApp()
-	const stored = useOfflineHas("files", uuid)
+	const stored = useIsFileAvailableOffline(uuid)
 	const root = useOfflineHas("roots", uuid)
 	const readQuery = desktop && directory && root
 	const { data: ready = false } = useQuery({
