@@ -122,6 +122,19 @@ describe("values", () => {
 		expect(formatFieldValue(script("AFSpecial_Format(3);", "F"), "123 45 6789")).toBe("123-45-6789")
 	})
 
+	it("shows a value a special format is not for as it is", () => {
+		for (const [style, value] of [
+			[0, "12345-6789"],
+			[0, "K1A 0B1"],
+			[1, "12345"],
+			[2, "+1 555 123 4567"],
+			[2, "+49 30 12345678"],
+			[2, "555-123-4567 ext. 12"],
+			[3, "12-3456789 A"]
+		] as const)
+			expect(formatFieldValue(script(`AFSpecial_Format(${String(style)});`, "F"), value)).toBe(value)
+	})
+
 	it("reads and writes dates", () => {
 		expect(parseDate("3/15/24", "mm/dd/yyyy")).toEqual({ year: 2024, month: 3, day: 15, hour: 0, minute: 0, second: 0 })
 		expect(parseDate("15.03.1999", "dd.mm.yyyy")).toMatchObject({ year: 1999, month: 3, day: 15 })

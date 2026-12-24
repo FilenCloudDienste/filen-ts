@@ -1,6 +1,7 @@
 import type * as Mupdf from "mupdf"
 import type { MupdfModule, PdfPrintRender, PdfTile } from "./protocol"
 import { PdfEngineRefusal } from "./context"
+import { drawShownPage, withShownPage, type ShownPage } from "./fillSign/shownPage"
 import { drawPendingRedactions } from "./redact/print"
 import { PDF_HEAP_BASELINE } from "../../core/pdfedit/budget"
 
@@ -57,6 +58,11 @@ interface PageList {
 	readonly bounds: Mupdf.Rect
 	readonly text: Mupdf.StructuredText | null
 	readonly largest: ImageExtent | null
+}
+
+interface Drawable {
+	run(device: Mupdf.Device, matrix: Mupdf.Matrix): void
+	toDisplayList(): Mupdf.DisplayList
 }
 
 export interface TileRendererGuard {
@@ -127,6 +133,53 @@ export class TileRenderer {
 		this.guard = guard
 	}
 
+	// Runs `draw` on the page as it is shown, and closes it.
+	private withPage<T>(page: number, draw: (source: Drawable, bounds: Mupdf.Rect) => T): T {
+		if (this.pdf !== null)
+			return withShownPage(this.pdf, page, shown => {
+				const bounds = shown.page.getBounds()
+
+				return draw(this.drawable(shown, bounds), bounds)
+			})
+
+		const loaded = this.document.loadPage(page)
+
+		try {
+			return draw(loaded, loaded.getBounds())
+		} finally {
+			loaded.destroy()
+		}
+	}
+
+	private drawable({ page, copied, runAnnotations }: ShownPage, bounds: Mupdf.Rect): Drawable {
+		if (!copied) return page
+
+		const run = (device: Mupdf.Device, matrix: Mupdf.Matrix): void => {
+			page.runPageContents(device, matrix)
+			runAnnotations(device, matrix)
+		}
+
+		return { run, toDisplayList: () => this.record(bounds, run) }
+	}
+
+	private record(bounds: Mupdf.Rect, run: Drawable["run"]): Mupdf.DisplayList {
+		const list = new this.mupdf.DisplayList(bounds)
+		const device = new this.mupdf.DisplayListDevice(list)
+
+		try {
+			run(device, this.mupdf.Matrix.identity)
+			device.close()
+
+			return list
+		} catch (error) {
+			list.destroy()
+
+			throw error
+		} finally {
+			device.destroy()
+		}
+	}
+
 	private list(page: number): PageList {
 		const cached = this.lists.get(page)
 
@@ -137,16 +190,7 @@ export class TileRenderer {
 			return cached
 		}
 
-		const loaded = this.document.loadPage(page)
-		let bounds: Mupdf.Rect
-		let list: Mupdf.DisplayList
-
-		try {
-			bounds = loaded.getBounds()
-			list = loaded.toDisplayList(true)
-		} finally {
-			loaded.destroy()
-		}
+		const { bounds, list } = this.withPage(page, (source, extent) => ({ bounds: extent, list: source.toDisplayList() }))
 
 		let text: Mupdf.StructuredText | null = null
 		let largest: ImageExtent | null = null
@@ -219,31 +263,19 @@ export class TileRenderer {
 		this.printing = null
 
 		const { mupdf } = this
-		const loaded = pdf.loadPage(page)
-		const bounds = loaded.getBounds()
-		const list = new mupdf.DisplayList(bounds)
-		const device = new mupdf.DisplayListDevice(list)
 
-		try {
-			loaded.runPageContents(device, mupdf.Matrix.identity)
+		this.printing = withShownPage(pdf, page, ({ page: loaded, runAnnotations }) => {
+			const bounds = loaded.getBounds()
+			const list = this.record(bounds, (device, matrix) => {
+				loaded.runPageContents(device, matrix)
 
-			if (print.annotations) {
-				loaded.runPageAnnots(device, mupdf.Matrix.identity)
-				loaded.runPageWidgets(device, mupdf.Matrix.identity)
-			}
+				if (print.annotations) runAnnotations(device, matrix)
 
-			drawPendingRedactions(mupdf, loaded, device, mupdf.Matrix.identity)
-			device.close()
-		} catch (error) {
-			list.destroy()
+				drawPendingRedactions(mupdf, loaded, device, matrix)
+			})
 
-			throw error
-		} finally {
-			device.destroy()
-			loaded.destroy()
-		}
-
-		this.printing = { page, annotations: print.annotations, list, bounds }
+			return { page, annotations: print.annotations, list, bounds }
+		})
 
 		return this.printing
 	}
@@ -283,13 +315,7 @@ export class TileRenderer {
 
 			if (held !== undefined) return this.draw(held.list, held.bounds, scale, rotation, tile)
 
-			const loaded = this.document.loadPage(page)
-
-			try {
-				return this.draw(loaded, loaded.getBounds(), scale, rotation, tile)
-			} finally {
-				loaded.destroy()
-			}
+			return this.withPage(page, (source, bounds) => this.draw(source, bounds, scale, rotation, tile))
 		}
 
 		const { list, bounds } = print === undefined || this.pdf === null ? this.list(page) : this.printList(this.pdf, page, print)
@@ -298,17 +324,15 @@ export class TileRenderer {
 	}
 
 	// A tile of a page the caller loaded (and changed, unrendered elsewhere), unrotated; no list is read or kept.
-	renderLoaded(page: Mupdf.Page, scale: number, tile: PdfTile): RenderedTile {
-		return this.draw(page, page.getBounds(), scale, 0, tile)
+	renderLoaded(page: Mupdf.PDFPage, scale: number, tile: PdfTile): RenderedTile {
+		const bounds = page.getBounds()
+
+		if (this.pdf === null) return this.draw(page, bounds, scale, 0, tile)
+
+		return drawShownPage(this.pdf, page, shown => this.draw(this.drawable(shown, bounds), bounds, scale, 0, tile))
 	}
 
-	private draw(
-		source: { run(device: Mupdf.Device, matrix: Mupdf.Matrix): void },
-		bounds: Mupdf.Rect,
-		scale: number,
-		rotation: PdfRotation,
-		tile: PdfTile
-	): RenderedTile {
+	private draw(source: Pick<Drawable, "run">, bounds: Mupdf.Rect, scale: number, rotation: PdfRotation, tile: PdfTile): RenderedTile {
 		const { mupdf } = this
 		const { ctm, size } = this.transform(bounds, scale, rotation)
 		const x0 = Math.max(0, Math.floor(tile[0]))

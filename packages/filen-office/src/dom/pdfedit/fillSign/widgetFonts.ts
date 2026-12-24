@@ -1,4 +1,4 @@
-import type { PDFDocument, PDFObject, PDFWidget } from "mupdf"
+import type { PDFDocument, PDFObject, PDFPage, PDFWidget } from "mupdf"
 import { at, deref, fieldType, ref } from "../fields"
 import { copyDirect } from "../pages/ownCopies"
 
@@ -7,7 +7,16 @@ import { copyDirect } from "../pages/ownCopies"
 // and every appearance drawn later in that face would show nothing.
 
 // What the drawing of a widget depends on, inheritable from its field.
-const DRAWN_KEYS = ["FT", "Ff", "DA", "Q", "MK", "BS", "Border", "MaxLen", "Opt", "TI", "Rect", "Lang"]
+const DRAWN_KEYS = ["FT", "Ff", "DA", "Q", "MK", "BS", "Border", "MaxLen", "Rect", "Lang"]
+// Of a list box, which shows its options; the options of a combo box only cost their copying.
+const OPTION_KEYS = ["Opt", "TI"]
+const FF_COMBO = 1 << 17
+
+export function isListBox(dict: PDFObject): boolean {
+	const flags = deref(dict.getInheritable("Ff"))
+
+	return fieldType(dict) === "Ch" && ((flags.isNumber() ? flags.asNumber() : 0) & FF_COMBO) === 0
+}
 
 // Whether the objects of an embedded font are all there. A missing one resolves to null.
 function fontIntact(font: PDFObject): boolean {
@@ -34,57 +43,109 @@ function appearanceStream(widget: PDFObject): string | null {
 	return normal.isStream() ? normal.readStream().asString() : null
 }
 
-// The same widget showing `text`, alone in a document of its own (whose font table is empty).
-function copiedWidget(document: PDFDocument, scratch: PDFDocument, widget: PDFObject, text: string): PDFObject | null {
-	const copy = scratch.newDictionary()
+// A widget to copy, and the text its copy shows; null: its field's own value.
+export interface WidgetCopy {
+	readonly widget: PDFObject
+	readonly text: string | null
+}
 
-	copy.put("Type", scratch.newName("Annot"))
-	copy.put("Subtype", scratch.newName("Widget"))
-	copy.put("T", scratch.newString("copy"))
+// What places the annotations of a page on it, inheritable but for /UserUnit.
+const PLACING_KEYS = ["MediaBox", "CropBox", "Rotate"]
 
-	for (const key of DRAWN_KEYS) {
-		const value = deref(widget.getInheritable(key))
+// The widgets copied onto the only page of `scratch`, a new document (whose font table is empty), in their order and
+// drawn there; placed as on `source`, their page, when it is given.
+export function copyWidgets(document: PDFDocument, scratch: PDFDocument, widgets: readonly WidgetCopy[], source?: PDFObject): PDFPage {
+	// One map, so a layer stays the one the document's layer settings name.
+	const grafts = scratch.newGraftMap()
 
-		if (!value.isNull()) copy.put(key, scratch.graftObject(value))
+	try {
+		const root = scratch.getTrailer().get("Root")
+		const form = scratch.newDictionary()
+		const listed = scratch.newArray()
+		let layered = false
+
+		for (const { widget, text } of widgets) {
+			const copy = scratch.newDictionary()
+
+			copy.put("Type", scratch.newName("Annot"))
+			copy.put("Subtype", scratch.newName("Widget"))
+			copy.put("T", scratch.newString("copy"))
+
+			for (const key of [...DRAWN_KEYS, ...(isListBox(deref(widget)) ? OPTION_KEYS : []), ...(text === null ? ["V"] : [])]) {
+				const value = deref(widget.getInheritable(key))
+
+				if (!value.isNull()) copy.put(key, grafts.graftObject(value))
+			}
+
+			// Read from the widget alone.
+			for (const key of ["F", "DS", "OC"]) {
+				const value = ref(deref(widget), key)
+
+				if (value.isNull()) continue
+
+				copy.put(key, grafts.graftObject(value))
+				layered ||= key === "OC"
+			}
+
+			if (text !== null) copy.put("V", scratch.newString(text))
+
+			// One of its own, or loading the page would draw the widget once more than its update below.
+			const appearance = scratch.newDictionary()
+
+			appearance.put("N", scratch.addStream("", { Type: "XObject", Subtype: "Form", BBox: [0, 0, 0, 0] }))
+			copy.put("AP", appearance)
+			listed.push(scratch.addObject(copy))
+		}
+
+		form.put("Fields", listed)
+
+		for (const key of ["DA", "Q"]) {
+			const value = at(document.getTrailer(), "Root", "AcroForm", key)
+
+			if (!value.isNull()) form.put(key, grafts.graftObject(value))
+		}
+
+		root.put("AcroForm", form)
+
+		// Chinese, Japanese and Korean text takes the face of the document's language.
+		for (const key of layered ? ["Lang", "OCProperties"] : ["Lang"]) {
+			const value = at(document.getTrailer(), "Root", key)
+
+			if (!value.isNull()) root.put(key, grafts.graftObject(value))
+		}
+
+		scratch.insertPage(-1, scratch.addPage([0, 0, 612, 792], 0, scratch.newDictionary(), ""))
+
+		const target = scratch.findPage(0)
+
+		target.put("Annots", listed)
+
+		if (source !== undefined) {
+			for (const key of [...PLACING_KEYS, "UserUnit"]) {
+				const value = deref(key === "UserUnit" ? ref(source, key) : source.getInheritable(key))
+
+				if (!value.isNull()) target.put(key, grafts.graftObject(value))
+			}
+		}
+	} finally {
+		// It keeps the scratch document in the heap.
+		grafts.destroy()
 	}
-
-	const listed = scratch.newArray()
-	const form = scratch.newDictionary()
-
-	listed.push(scratch.addObject(copy))
-	form.put("Fields", listed)
-
-	for (const key of ["DA", "Q"]) {
-		const value = at(document.getTrailer(), "Root", "AcroForm", key)
-
-		if (!value.isNull()) form.put(key, scratch.graftObject(value))
-	}
-
-	const root = scratch.getTrailer().get("Root")
-	// Chinese, Japanese and Korean text takes the face of the document's language.
-	const language = at(document.getTrailer(), "Root", "Lang")
-
-	root.put("AcroForm", form)
-
-	if (!language.isNull()) root.put("Lang", scratch.graftObject(language))
-
-	scratch.insertPage(-1, scratch.addPage([0, 0, 612, 792], 0, scratch.newDictionary(), ""))
-	scratch.findPage(0).put("Annots", listed)
 
 	const page = scratch.loadPage(0)
 
 	try {
-		const [drawn] = page.getWidgets()
+		const copies = page.getWidgets()
 
-		if (drawn === undefined) return null
-		if (fieldType(deref(drawn.getObject())) === "Ch") drawn.setChoiceValue(text)
-		else drawn.setTextValue(text)
+		for (const copy of copies) requestDrawing(copy)
 
-		drawn.update()
+		copies[0]?.update()
 
-		return drawn.getObject()
-	} finally {
+		return page
+	} catch (error) {
 		page.destroy()
+
+		throw error
 	}
 }
 
@@ -104,10 +165,13 @@ function mendFonts(document: PDFDocument, widget: PDFObject, text: string): void
 	const scratch = new (document.constructor as new () => PDFDocument)()
 
 	try {
-		const copy = copiedWidget(document, scratch, widget, text)
+		const page = copyWidgets(document, scratch, [{ widget, text }])
+		const copy = page.getWidgets()[0]?.getObject()
+
+		page.destroy()
 
 		// The same drawing names the same fonts in the same places.
-		if (copy === null || appearanceStream(copy) !== appearanceStream(widget)) return
+		if (copy === undefined || appearanceStream(copy) !== appearanceStream(widget)) return
 
 		const found = appearanceFonts(copy)
 

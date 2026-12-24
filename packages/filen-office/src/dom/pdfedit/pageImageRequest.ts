@@ -11,6 +11,7 @@ import {
 } from "../../core/pdfedit/pageImage"
 import { checkPage } from "./commands/types"
 import { PdfEngineRefusal } from "./context"
+import { withShownPage } from "./fillSign/shownPage"
 import { drawPendingRedactions } from "./redact/print"
 import type { PdfRequestHandler } from "./requests"
 
@@ -56,39 +57,39 @@ export const PAGE_IMAGE_REQUESTS: { readonly pageImage: PdfRequestHandler<"pageI
 		)
 			throw new PdfEngineRefusal("badRequest")
 
-		const loaded = document.loadPage(page)
-
 		try {
-			const [x0 = 0, y0 = 0, x1 = 0, y1 = 0] = loaded.getBounds()
-			const scale = pageImageScale(x1 - x0, y1 - y0, dpi, Math.floor(memory.heapBudget / PDF_PAGE_IMAGE_BYTES_PER_PIXEL))
-			const ctm: Mupdf.Matrix = [scale, 0, 0, scale, 0, 0]
-			const pixmap = loaded.toPixmap(ctm, mupdf.ColorSpace.DeviceRGB, false, true)
-
-			try {
-				const device = new mupdf.DrawDevice(mupdf.Matrix.identity, pixmap)
+			return withShownPage(document, page, ({ page: loaded, runAnnotations }) => {
+				const [x0 = 0, y0 = 0, x1 = 0, y1 = 0] = loaded.getBounds()
+				const scale = pageImageScale(x1 - x0, y1 - y0, dpi, Math.floor(memory.heapBudget / PDF_PAGE_IMAGE_BYTES_PER_PIXEL))
+				const ctm: Mupdf.Matrix = [scale, 0, 0, scale, 0, 0]
+				const pixmap = loaded.toPixmap(ctm, mupdf.ColorSpace.DeviceRGB, false, false)
 
 				try {
-					drawPendingRedactions(mupdf, loaded, device, ctm)
-					device.close()
+					const device = new mupdf.DrawDevice(mupdf.Matrix.identity, pixmap)
+
+					try {
+						runAnnotations(device, ctm)
+						drawPendingRedactions(mupdf, loaded, device, ctm)
+						device.close()
+					} finally {
+						device.destroy()
+					}
+
+					const drawn = Math.round(scale * 72)
+
+					pixmap.setResolution(drawn, drawn)
+
+					const bytes = (format === "png" ? pixmap.asPNG() : pixmap.asJPEG(PDF_PAGE_IMAGE_JPEG_QUALITY, false)).slice()
+
+					return {
+						value: { bytes, width: pixmap.getWidth(), height: pixmap.getHeight(), dpi: drawn },
+						transfer: [bytes.buffer]
+					}
 				} finally {
-					device.destroy()
+					pixmap.destroy()
 				}
-
-				const drawn = Math.round(scale * 72)
-
-				pixmap.setResolution(drawn, drawn)
-
-				const bytes = (format === "png" ? pixmap.asPNG() : pixmap.asJPEG(PDF_PAGE_IMAGE_JPEG_QUALITY, false)).slice()
-
-				return {
-					value: { bytes, width: pixmap.getWidth(), height: pixmap.getHeight(), dpi: drawn },
-					transfer: [bytes.buffer]
-				}
-			} finally {
-				pixmap.destroy()
-			}
+			})
 		} finally {
-			loaded.destroy()
 			// The page's decoded images are not needed for the next page.
 			mupdf.shrinkStore(50)
 		}

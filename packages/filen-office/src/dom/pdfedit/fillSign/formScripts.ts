@@ -8,7 +8,7 @@ import {
 	type PdfFieldScript,
 	type PdfScriptTrigger
 } from "../../../core/pdfedit/formScripts"
-import { at, collectFields, deref, fieldType, name, num, ref, text, type FieldRecord } from "../fields"
+import { collectFields, deref, fieldType, name, num, ref, text, type FieldRecord } from "../fields"
 import {
 	fieldOf,
 	findWidget,
@@ -22,7 +22,7 @@ import {
 } from "./fields"
 import { copyDirect } from "../pages/ownCopies"
 import { highlightOptions } from "./listBox"
-import { drawWidget, requestDrawing, withFieldEntries } from "./widgetFonts"
+import { drawWidget, isListBox, requestDrawing, withFieldEntries } from "./widgetFonts"
 
 // A form's field actions that are standard AF helper calls (core/pdfedit/formScripts.ts), done through MuPDF
 // without a script engine: a committed value checked by its keystroke and validate actions, a text field's appearance
@@ -150,11 +150,31 @@ export class FormScripts {
 	}
 }
 
-// The text a text field's widgets show for `value`: its format action's output, else the value.
+const FF_MULTILINE = 1 << 12
+const FF_COMB = 1 << 24
+
+function numberOf(dict: PDFObject, key: string): number {
+	const value = deref(dict.getInheritable(key))
+
+	return value.isNumber() ? value.asNumber() : 0
+}
+
+// Whether a comb field, one cell to a character, has a cell for each of `text`: MuPDF leaves out the others.
+function fitsComb(dict: PDFObject, text: string): boolean {
+	const cells = numberOf(dict, "MaxLen")
+
+	return (numberOf(dict, "Ff") & (FF_COMB | FF_MULTILINE)) !== FF_COMB || cells <= 0 || Array.from(text).length <= cells
+}
+
+// The text a text field's widgets show for `value`: its format action's output, else (none, or it does not fit) the value.
 export function displayText(field: PDFObject, value: string, scripts: FormScripts): string {
 	const format = scripts.get(field, "F")
 
-	return format === null || format === undefined ? value : formatFieldValue(format, value)
+	if (format === null || format === undefined) return value
+
+	const formatted = formatFieldValue(format, value)
+
+	return fitsComb(deref(field), formatted) ? formatted : value
 }
 
 // The value a text field stores when `value` is committed, or null when its keystroke or validate action refuses it.
@@ -298,25 +318,25 @@ export interface FieldDrawing {
 	readonly list: boolean
 }
 
-const FF_COMBO = 1 << 17
-
-function flagsOf(dict: PDFObject): number {
-	const flags = deref(dict.getInheritable("Ff"))
-
-	return flags.isNumber() ? flags.asNumber() : 0
-}
-
 // The label a choice field's /Opt gives for `value`, or null without one.
 function optionLabel(dict: PDFObject, value: string): string | null {
 	const options = deref(dict.getInheritable("Opt"))
 
 	if (!options.isArray()) return null
 
-	for (let index = 0; index < options.length; index++) {
-		const option = at(options, index)
+	const count = options.length
 
-		if (option.isArray() && option.length === 2 && text(ref(option, 0)) === value) return text(ref(option, 1))
-		if (option.isString() && option.asString() === value) return value
+	// One object read per pair: a page's fields may each list hundreds of options.
+	for (let index = 0; index < count; index++) {
+		const exported = ref(options, index, 0)
+
+		if (exported.isNull()) {
+			if (text(ref(options, index)) === value) return value
+		} else if (exported.asString() === value) {
+			const pair = ref(options, index)
+
+			if (pair.length === 2) return text(ref(pair, 1))
+		}
 	}
 
 	return null
@@ -331,7 +351,7 @@ export function fieldDrawing(field: PDFObject, scripts: FormScripts): FieldDrawi
 	if (type === "Tx") return { field, value, text: displayText(field, value, scripts), list: false }
 	if (type !== "Ch") return null
 
-	const list = (flagsOf(dict) & FF_COMBO) === 0
+	const list = isListBox(dict)
 
 	return { field, value, text: list || value === "" ? value : (optionLabel(dict, value) ?? value), list }
 }
@@ -352,7 +372,7 @@ function chosenOptions(widget: PDFWidget, options: readonly PdfFieldOption[]): n
 
 // Highlights a list box's chosen options in its just generated appearance, and has its /I, which other viewers
 // highlight from, name them.
-function drawChosen(document: PDFDocument, widget: PDFWidget): void {
+export function drawChosen(document: PDFDocument, widget: PDFWidget): void {
 	const dict = deref(fieldOf(widget.getObject()))
 	const options = optionsOf(widget)
 	const chosen = chosenOptions(widget, options)

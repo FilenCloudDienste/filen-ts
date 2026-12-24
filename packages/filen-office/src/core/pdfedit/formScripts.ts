@@ -624,28 +624,24 @@ export function formatDate(date: PdfDateParts, format: string): string {
 }
 
 const SPECIAL_MASKS = ["99999", "99999-9999", "999-9999", "999-99-9999"] as const
+const SPECIAL_LENGTHS: readonly (readonly number[])[] = [[5], [9], [7, 10], [9]]
+
+// The digits of a value a special format is for; null for any other, such as a number with a country code.
+function specialDigits(style: number, value: string): string | null {
+	const digits = value.replace(/[\s().-]/gu, "")
+
+	return /^\d+$/u.test(digits) && (SPECIAL_LENGTHS[style] ?? []).includes(digits.length) ? digits : null
+}
 
 function specialMask(style: number, digits: number): string {
 	return style === 2 ? (digits >= 10 ? "(999) 999-9999" : "999-9999") : (SPECIAL_MASKS[style] ?? "99999")
 }
 
-// util.printx for digit masks: each 9 takes the value's next digit, other characters are written as they are; it stops
-// where the digits run out.
+// util.printx for digit masks: each 9 takes the value's next digit, other characters are written as they are.
 function printDigits(mask: string, digits: string): string {
-	let out = ""
 	let used = 0
 
-	for (const char of mask) {
-		if (char === "9") {
-			const digit = digits[used++]
-
-			if (digit === undefined) break
-
-			out += digit
-		} else if (used < digits.length) out += char
-	}
-
-	return out
+	return mask.replace(/9/gu, () => digits[used++] ?? "")
 }
 
 // The text a format action shows for a field's value; a value it cannot read is shown as it is.
@@ -680,16 +676,14 @@ export function formatFieldValue(script: PdfFieldScript, value: string): string 
 			return date === null ? value : formatDate(date, script.format)
 		}
 		case "special": {
-			const digits = value.replace(/\D/gu, "")
+			const digits = specialDigits(script.style, value)
 
-			return digits === "" ? value : printDigits(specialMask(script.style, digits.length), digits)
+			return digits === null ? value : printDigits(specialMask(script.style, digits.length), digits)
 		}
 		default:
 			return value
 	}
 }
-
-const SPECIAL_LENGTHS: readonly (readonly number[])[] = [[5], [9], [7, 10], [9]]
 
 // A number of one point and three digits after it, as a style with "." between thousands writes 1234.
 const POINT_GROUPED = /^[+-]?[1-9]\d{0,2}\.\d{3}$/u
@@ -719,13 +713,10 @@ export function commitFieldValue(keystroke: PdfFieldScript | null, validate: Pdf
 				if (parseDate(trimmed, keystroke.format) === null) return null
 
 				break
-			case "special": {
-				const digits = trimmed.replace(/[\s().-]/gu, "")
-
-				if (!/^\d+$/u.test(digits) || !(SPECIAL_LENGTHS[keystroke.style] ?? []).includes(digits.length)) return null
+			case "special":
+				if (specialDigits(keystroke.style, trimmed) === null) return null
 
 				break
-			}
 			default:
 				break
 		}
