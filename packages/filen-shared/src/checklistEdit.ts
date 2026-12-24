@@ -59,6 +59,25 @@ export function removeChecklistItem(rows: Checklist, itemId: string, newId: stri
 	}
 }
 
+// The row to focus after removeChecklistItem took a row out: its `focusId` (the previous row), unless
+// "hide completed" hides that one. Then the nearest visible row before the removed one, else after it,
+// else null (nothing left visible). `removedIndex` is the row's index before the removal.
+export function backspaceFocusTarget(next: Checklist, removedIndex: number, focusId: string, hideCompleted: boolean): string | null {
+	if (!hideCompleted) {
+		return focusId
+	}
+
+	for (let i = removedIndex - 1; i >= 0; i--) {
+		const row = next[i]
+
+		if (row !== undefined && !row.checked) {
+			return row.id
+		}
+	}
+
+	return next.slice(removedIndex).find(row => !row.checked)?.id ?? null
+}
+
 // Enter on a non-empty row:
 //   - if the next row already exists and is empty, reuse it (focus it) instead of inserting another
 //   - otherwise insert a fresh empty row (`newId`) right after `afterId` and focus it

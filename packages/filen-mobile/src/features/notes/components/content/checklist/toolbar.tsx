@@ -6,8 +6,10 @@ import { useSafeAreaInsets } from "react-native-safe-area-context"
 import { PressableScale } from "@/components/ui/pressables"
 import alerts from "@/lib/alerts"
 import logger from "@/lib/logger"
+import { useTranslation } from "react-i18next"
 
 const Toolbar = () => {
+	const { t } = useTranslation()
 	const keyboardState = useKeyboardState()
 	const textPrimary = useResolveClassNames("text-primary")
 
@@ -42,6 +44,8 @@ const Toolbar = () => {
 						rippleColor="transparent"
 						onPress={onPress}
 						hitSlop={32}
+						accessibilityRole="button"
+						accessibilityLabel={t("hide_keyboard")}
 					>
 						<Ionicons
 							name="checkmark"

@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest"
-import { addChecklistLine, removeChecklistItem, patchChecklistItem, type Checklist } from "@filen/shared"
+import { addChecklistLine, backspaceFocusTarget, removeChecklistItem, patchChecklistItem, type Checklist } from "@filen/shared"
 
 const base: Checklist = [
 	{ id: "a", checked: false, content: "one" },
@@ -48,6 +48,42 @@ describe("removeChecklistItem", () => {
 
 		expect(result.changed).toBe(true)
 		expect(result.next).toEqual([{ id: "fresh", checked: false, content: "" }])
+	})
+})
+
+describe("backspaceFocusTarget", () => {
+	const open: Checklist[number] = { id: "open", checked: false, content: "open" }
+	const done: Checklist[number] = { id: "done", checked: true, content: "done" }
+	const removed: Checklist[number] = { id: "removed", checked: false, content: "" }
+
+	function targetOf(rows: Checklist, hideCompleted: boolean): string | null {
+		const result = removeChecklistItem(rows, "removed", "new")
+
+		if (result.focusId === null) {
+			throw new Error("nothing to focus")
+		}
+
+		return backspaceFocusTarget(result.next, rows.indexOf(removed), result.focusId, hideCompleted)
+	}
+
+	it("is the direct predecessor while completed rows are shown", () => {
+		expect(targetOf([open, done, removed], false)).toBe("done")
+	})
+
+	it("skips hidden rows to the nearest visible one before the removed row", () => {
+		const first: Checklist[number] = { id: "first", checked: false, content: "first" }
+
+		expect(targetOf([first, open, done, removed], true)).toBe("open")
+	})
+
+	it("falls forward to the first visible row after the removed one", () => {
+		const doneAfter: Checklist[number] = { id: "done-after", checked: true, content: "done" }
+
+		expect(targetOf([done, removed, doneAfter, open], true)).toBe("open")
+	})
+
+	it("is null when no visible row is left", () => {
+		expect(targetOf([done, removed], true)).toBeNull()
 	})
 })
 

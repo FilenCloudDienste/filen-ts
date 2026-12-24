@@ -5,6 +5,7 @@
 //   - cannotDecryptScreen.tsx (decryption-failure body copy)
 //   - offlineBanner.tsx     (offline / back-online indicator)
 //   - textEditor/richText/toolbar.tsx (link editor prompts + format menu labels)
+//   - features/notes/components/content/checklist (checklist note editor)
 //   - features/audio/components/passedOverNotice.tsx (tracks the player could not play)
 // Shared keys (cancel, close, open, edit, remove, later, ok) live in common.ts and must not be
 // redefined here.
@@ -91,6 +92,12 @@ export const misc = {
 	format_quote: "Quote",
 	/** Screen reader name of the toolbar button that chooses a list style (numbered, bulleted or checklist) */
 	format_list: "List",
+
+	// ── Checklist note editor (features/notes/components/content/checklist) ───
+	/** Screen reader name of the checkbox of a checklist item that has no text yet */
+	checklist_toggle_item: "Toggle item",
+	/** Screen reader name of the floating checkmark button above the keyboard, which closes the keyboard */
+	hide_keyboard: "Hide keyboard",
 
 	// ── Root-layout setup-failure screen (routes/_layout.tsx) ─────────────────
 	/** Title shown when app initialization fails on launch */

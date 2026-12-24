@@ -1,14 +1,22 @@
 import { useRef, useEffect, useState, useContext } from "react"
 import { useStore } from "zustand"
-import { TextInput, type TextInputInstance, type TextInputKeyPressEvent, type TextInputSubmitEditingEvent } from "react-native"
+import {
+	TextInput,
+	type AccessibilityProps,
+	type TextInputInstance,
+	type TextInputKeyPressEvent,
+	type TextInputSubmitEditingEvent
+} from "react-native"
 import MaterialIcons from "@expo/vector-icons/MaterialIcons"
 import { useResolveClassNames } from "@/hooks/useResolveClassNames"
-import { type ChecklistItem, checklistParser, cn, addChecklistLine, removeChecklistItem } from "@filen/shared"
+import { type ChecklistItem, checklistParser, cn, addChecklistLine, backspaceFocusTarget, removeChecklistItem } from "@filen/shared"
 import { PressableOpacity } from "@/components/ui/pressables"
 import View from "@/components/ui/view"
 import { ChecklistStoreContext } from "@/features/notes/store/useChecklist.store"
 import { useShallow } from "zustand/shallow"
 import { randomUUID } from "expo-crypto"
+import { useTranslation } from "react-i18next"
+import { checklistGhostRowId } from "@/features/notes/checklistView"
 
 function normalizeItemContent(content: string): string {
 	return content.replace(/\r?\n/g, "")
@@ -21,7 +29,9 @@ const Item = ({
 	onCheckedChange,
 	onChange,
 	readOnly,
-	onDidType
+	onDidType,
+	hideCompleted,
+	ghostMountSeed
 }: {
 	id: string
 	// #80 ghost row: render an empty UI-only row for an id that has no store item yet. The first
@@ -33,7 +43,10 @@ const Item = ({
 	onChange?: (value: string) => void
 	readOnly?: boolean
 	onDidType: () => void
+	hideCompleted: boolean
+	ghostMountSeed: string
 }) => {
+	const { t } = useTranslation()
 	const textInputRef = useRef<TextInputInstance>(null)
 	// Dedupes one physical Enter press reaching us twice (native onSubmitEditing + the key event —
 	// platform-dependent which fire). Genuine repeat presses are slower than this window.
@@ -185,11 +198,12 @@ const Item = ({
 
 	const removeItem = (item: ChecklistItem) => {
 		const parsed = store.getState().parsed
+		const index = parsed.findIndex(i => i.id === item.id)
 
 		// Backspace on an UNMATERIALIZED ghost must be a pure no-op: removeChecklistItem's
 		// single-item branch resets `parsed` to one empty row BEFORE checking the id, so passing
 		// a ghost id over a one-checked-item note would destroy the user's completed item.
-		if (!parsed.some(i => i.id === item.id)) {
+		if (index === -1) {
 			return
 		}
 
@@ -209,8 +223,27 @@ const Item = ({
 			onChange(checklistParser.stringify(store.getState().parsed))
 		}
 
-		if (result.focusId) {
-			focusItem(result.focusId)
+		if (!result.focusId) {
+			return
+		}
+
+		const target = backspaceFocusTarget(result.next, index, result.focusId, hideCompleted)
+
+		// Focused before the removed row unmounts, so the keyboard stays up.
+		if (target !== null) {
+			focusItem(target)
+
+			return
+		}
+
+		// Nothing left visible: the ghost row takes over. It mounts with this commit, so focus is deferred
+		// as in addNewLine, unless the removed row was itself a ghost, whose id and focused input it reuses.
+		const ghostId = checklistGhostRowId(ghostMountSeed, result.next)
+
+		if (ghostId !== item.id) {
+			setTimeout(() => {
+				focusItem(ghostId)
+			}, 0)
 		}
 	}
 
@@ -275,6 +308,12 @@ const Item = ({
 		return null
 	}
 
+	const toggleAccessibility = {
+		accessibilityRole: "checkbox",
+		accessibilityLabel: value.trim().length > 0 ? value : t("checklist_toggle_item"),
+		accessibilityState: { checked: item.checked, disabled: readOnly ?? false }
+	} satisfies AccessibilityProps
+
 	return (
 		<View className="flex-row flex-1 items-center gap-2">
 			<View className={cn("flex-row items-center self-start shrink-0", readOnly && "opacity-50")}>
@@ -288,6 +327,7 @@ const Item = ({
 						onPress={toggleChecked}
 						hitSlop={10}
 						enabled={!readOnly}
+						{...toggleAccessibility}
 					>
 						<MaterialIcons
 							name="check"
@@ -302,6 +342,7 @@ const Item = ({
 						onPress={toggleChecked}
 						hitSlop={10}
 						enabled={!readOnly}
+						{...toggleAccessibility}
 					>
 						<View className="rounded-full w-[18.5px] h-[18.5px] bg-background" />
 					</PressableOpacity>

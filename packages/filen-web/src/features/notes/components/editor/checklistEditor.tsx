@@ -1,7 +1,15 @@
 import { useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { CheckIcon } from "lucide-react"
-import { type Checklist, cn, addChecklistLine, removeChecklistItem, patchChecklistItem, parseChecklistOrBlank } from "@filen/shared"
+import {
+	type Checklist,
+	cn,
+	addChecklistLine,
+	backspaceFocusTarget,
+	removeChecklistItem,
+	patchChecklistItem,
+	parseChecklistOrBlank
+} from "@filen/shared"
 import { isImeKeydown } from "@filen/shared/keymap"
 import type { NoteEditorController } from "@/features/notes/hooks/useNoteEditor"
 import { serializeChecklist, visibleChecklistRows } from "@/features/notes/components/editor/checklistEditor.logic"
@@ -156,7 +164,7 @@ export function ChecklistEditor({
 				return
 			}
 
-			const target = backspaceFocusTarget(result.next, rows.indexOf(item), result.focusId)
+			const target = backspaceFocusTarget(result.next, rows.indexOf(item), result.focusId, hideCompleted)
 
 			if (target === null) {
 				// Nothing left visible: the ghost row mounts with this commit, so its input exists next frame.
@@ -169,24 +177,6 @@ export function ChecklistEditor({
 
 			focusRow(target)
 		}
-	}
-
-	// The previous row takes focus after a removal, unless "hide completed" hides it: then the nearest
-	// visible row before the removed one, else after it, else null (the ghost row).
-	function backspaceFocusTarget(next: Checklist, removedIndex: number, focusId: string): string | null {
-		if (!hideCompleted) {
-			return focusId
-		}
-
-		for (let i = removedIndex - 1; i >= 0; i--) {
-			const row = next[i]
-
-			if (row !== undefined && !row.checked) {
-				return row.id
-			}
-		}
-
-		return next.slice(removedIndex).find(row => !row.checked)?.id ?? null
 	}
 
 	const visibleRows = visibleChecklistRows(rows, hideCompleted)

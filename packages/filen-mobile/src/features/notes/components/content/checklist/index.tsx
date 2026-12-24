@@ -124,6 +124,8 @@ const Checklist = ({
 							onChange={onChange}
 							readOnly={readOnly}
 							onDidType={onTyped}
+							hideCompleted={hideCompleted ?? false}
+							ghostMountSeed={ghostMountSeed}
 						/>
 					)
 				})}
