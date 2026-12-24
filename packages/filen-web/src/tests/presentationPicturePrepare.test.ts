@@ -6,8 +6,11 @@ vi.mock("@/features/preview/lib/docxImages", () => ({
 	fileSource: () => undefined
 }))
 
+import i18n, { type TFunction } from "i18next"
 import { preparePresentationPicture } from "@/features/presentation/components/ribbon/insertObjects"
-import type { PictureCodecs } from "@/features/preview/lib/docxImages.logic"
+import { BACKGROUND_PICTURE_TYPES, pictureRefusalText } from "@/features/presentation/components/ribbon/pictureRefusal.logic"
+import type { DocxPictureRefusal, PictureCodecs } from "@/features/preview/lib/docxImages.logic"
+import "@/lib/i18n"
 
 // Pictures prepared for a slide within the presentation's 50-megapixel budget: read once, sized as their EXIF
 // orientation turns them, and WebP made PNG across the whole budget, as under Word's 20 megapixels.
@@ -40,6 +43,30 @@ function webp(width: number, height: number): Uint8Array {
 	)
 
 	return bytes
+}
+
+// A BMP's file header and BITMAPINFOHEADER of width × height.
+function bmp(width: number, height: number): Uint8Array {
+	const bytes = new Uint8Array(58)
+	const view = new DataView(bytes.buffer)
+
+	bytes.set([0x42, 0x4d])
+	view.setUint32(2, 58, true)
+	view.setUint32(10, 54, true)
+	view.setUint32(14, 40, true)
+	view.setInt32(18, width, true)
+	view.setInt32(22, height, true)
+	view.setUint16(26, 1, true)
+	view.setUint16(28, 24, true)
+
+	return bytes
+}
+
+// A little-endian TIFF whose directory holds ImageWidth and ImageLength.
+function tiff(width: number, height: number): Uint8Array {
+	const entry = (tag: number, value: number): number[] => [tag & 0xff, tag >> 8, 3, 0, 1, 0, 0, 0, value & 0xff, value >> 8, 0, 0]
+
+	return new Uint8Array([0x49, 0x49, 42, 0, 8, 0, 0, 0, 2, 0, ...entry(256, width), ...entry(257, height), 0, 0, 0, 0])
 }
 
 // A PNG's IHDR of width × height.
@@ -83,5 +110,46 @@ describe("presentation picture preparation", () => {
 
 		expect(past).toEqual({ ok: false, refusal: "pixels" })
 		expect(webpToPng).toHaveBeenCalledTimes(1)
+	})
+
+	it("refuses by its format what a slide's objects do not take, and leaves a background its BMP", async () => {
+		expect(await preparePresentationPicture(source(bmp(4, 2), "old.bmp"), signal)).toEqual({ ok: false, refusal: "format" })
+		expect(await preparePresentationPicture(source(tiff(4, 2), "scan.tiff"), signal)).toEqual({ ok: false, refusal: "format" })
+
+		const background = await preparePresentationPicture(source(bmp(4, 2), "old.bmp"), signal, undefined, BACKGROUND_PICTURE_TYPES)
+
+		expect(background.ok && background.image.contentType).toBe("image/bmp")
+		expect(await preparePresentationPicture(source(tiff(4, 2), "scan.tiff"), signal, undefined, BACKGROUND_PICTURE_TYPES)).toEqual({
+			ok: false,
+			refusal: "format"
+		})
+	})
+})
+
+describe("what a refused picture's toast says", () => {
+	const t: TFunction<"preview"> = i18n.getFixedT("en", "preview")
+	const REFUSALS: Readonly<Record<DocxPictureRefusal, true>> = {
+		tooLarge: true,
+		pixels: true,
+		format: true,
+		heic: true,
+		avif: true,
+		corrupt: true,
+		full: true,
+		place: true,
+		failed: true
+	}
+
+	it("names presentations and their own pixel limit, never Word's documents", () => {
+		for (const refusal of Object.keys(REFUSALS) as DocxPictureRefusal[]) {
+			const text = pictureRefusalText(refusal, t)
+
+			expect(text).toMatch(/picture/iu)
+			expect(text).not.toMatch(/Word|document|BMP|TIFF/u)
+		}
+
+		expect(pictureRefusalText("pixels", t)).toBe(
+			"This picture has more than 50 megapixels, the most a picture in a presentation can have."
+		)
 	})
 })

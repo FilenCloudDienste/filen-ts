@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { cleanup, fireEvent, render, renderHook, screen, within } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react"
 import i18n from "i18next"
 import { slideRef, type DeckOp } from "@filen/office/core/presentation"
 import type { CommandResult, OpenInfo, PresentationSessionApi, SlideRender } from "@filen/office/dom/presentation"
@@ -77,8 +77,118 @@ describe("insert with nothing selected", () => {
 	})
 })
 
+describe("several pictures at once onto a slide the editor holds a render of", () => {
+	const layer = (id: number) => ({ shape: { slide: ref, id }, role: "shape", box: { id } })
+
+	// Two pictures into a slide of two shapes, `ok` answering each insert.
+	async function takeTwo(ok: (index: number) => boolean) {
+		const selection = createShapeSelection()
+		const sent: DeckOp[] = []
+		const selectNew = vi.spyOn(selection, "selectNew")
+		const renderSlide = vi.fn()
+
+		selection.show(ref)
+
+		const { result } = renderHook(() =>
+			usePresentationPictures({
+				info: INFO,
+				render: { ref, index: 0, revision: 1, layers: [layer(2), layer(3)] } as unknown as SlideRender,
+				selection,
+				session: { render: renderSlide } as unknown as PresentationSessionApi,
+				command: (op: DeckOp): Promise<CommandResult> => {
+					sent.push(op)
+
+					return Promise.resolve(
+						ok(sent.length - 1)
+							? { ok: true, revision: 2, dirty: true }
+							: ({ ok: false, refused: { reason: "stale" } } as unknown as CommandResult)
+					)
+				}
+			})
+		)
+		const bytes = png(200, 100)
+		const source = { size: bytes.length, name: "photo.png", type: "image/png", read: () => Promise.resolve(bytes) }
+
+		await result.current.take([source, source])
+
+		// No render per picture: the ids are carried from one insert to the next.
+		expect(renderSlide).not.toHaveBeenCalled()
+		// Compared with the slide as it was before the first, so every picture ends up selected.
+		expect(selectNew.mock.calls).toEqual([
+			[ref, [2, 3]],
+			[ref, [2, 3]]
+		])
+
+		return sent.map(op => (op as Extract<DeckOp, { family: "picture"; kind: "insert" }>).shape.name)
+	}
+
+	it("gives each its own name", async () => {
+		expect(await takeTwo(() => true)).toEqual(["Picture 3", "Picture 4"])
+	})
+
+	it("takes no number for a picture that did not go in", async () => {
+		expect(await takeTwo(index => index > 0)).toEqual(["Picture 3", "Picture 3"])
+	})
+})
+
 afterEach(() => {
 	cleanup()
+})
+
+// The Insert tab's group `id`, beside a slide that takes focus.
+function insertGroup(id: string): HTMLElement {
+	const selection = createShapeSelection()
+
+	selection.show(ref)
+
+	const group = insertObjectsGroups({
+		editable: true,
+		phone: false,
+		selection: new Set(),
+		t: i18n.t.bind(i18n),
+		editor: {
+			info: INFO,
+			render: { ref, index: 0, revision: 1, layers: [] } as unknown as SlideRender,
+			selection,
+			session: {} as unknown as PresentationSessionApi,
+			command: () => Promise.resolve({ ok: true, revision: 1, dirty: true })
+		}
+	}).find(entry => entry.id === id)
+
+	render(
+		<>
+			<div
+				data-testid="slide"
+				tabIndex={0}
+			/>
+			{group?.content}
+		</>
+	)
+
+	const slide = screen.getByTestId("slide")
+
+	slide.focus()
+
+	return slide
+}
+
+describe("focus after an insert from a menu", () => {
+	it.each([
+		["shapes", "Shapes", "Rectangle"],
+		["table", "Table", "2 × 1 table"]
+	])("goes back to the slide it came from (%s)", async (id, trigger, item) => {
+		const slide = insertGroup(id)
+
+		fireEvent.click(screen.getByRole("button", { name: trigger }))
+		fireEvent.click(await screen.findByRole("menuitem", { name: item }))
+
+		await waitFor(() => {
+			expect(screen.queryByRole("menu")).toBeNull()
+		})
+		await waitFor(() => {
+			expect(document.activeElement).toBe(slide)
+		})
+	})
 })
 
 describe("the Insert ▸ Table size grid", () => {
@@ -129,5 +239,32 @@ describe("the Insert ▸ Table size grid", () => {
 		last.focus()
 		fireEvent.keyDown(last, { key: "ArrowDown" })
 		expect(document.activeElement).toBe(within(menu).getByRole("menuitem", { name: "Insert table…" }))
+	})
+	it("opens with no size lit after one was, however the menu closed", async () => {
+		insertGroup("table")
+
+		const trigger = screen.getByRole("button", { name: "Table" })
+
+		// A pointer's click: no item is focused as the menu opens.
+		fireEvent.click(trigger, { detail: 1 })
+
+		const cell = await screen.findByRole("menuitem", { name: "4 × 3 table" })
+
+		act(() => {
+			cell.focus()
+		})
+		expect(cell.className).toContain("bg-primary/20")
+		fireEvent.keyDown(cell, { key: "Escape" })
+		await waitFor(() => {
+			expect(screen.queryByRole("menu")).toBeNull()
+		})
+
+		fireEvent.click(trigger, { detail: 1 })
+
+		const menu = await screen.findByRole("menu")
+
+		expect(within(menu).queryByText("4 × 3 table")).toBeNull()
+		expect(within(menu).getByText("Table")).toBeTruthy()
+		expect(menu.querySelectorAll('[class*="bg-primary/20"]')).toHaveLength(0)
 	})
 })

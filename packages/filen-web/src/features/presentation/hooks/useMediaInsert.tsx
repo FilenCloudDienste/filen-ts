@@ -326,6 +326,11 @@ async function insertMedia(
 	const hold = (released: Promise<void>): void => {
 		holds.push(released)
 	}
+	const token = crypto.randomUUID()
+	// Ends the worker's read of a drive file, and the port it would go on holding.
+	const cancelRead = (): void => {
+		void sdkApi.cancelPreviewDownload(token)
+	}
 
 	try {
 		let source: MediaInsertSource
@@ -336,16 +341,32 @@ async function insertMedia(
 		} else {
 			const file = narrowToAnyFile(picked.item)
 			const type = anyFileTypeFacts(file)?.mime ?? ""
-			const { port1, port2 } = new MessageChannel()
 
 			url = await previewStreamUrl(file, name, type || `${kind}/mp4`)
-			await sdkApi.openRangePort(Comlink.transfer(port1, [port1]), file, crypto.randomUUID())
+
+			signal.throwIfAborted()
+
+			const { port1, port2 } = new MessageChannel()
+
+			signal.addEventListener("abort", cancelRead, { once: true })
+			await sdkApi.openRangePort(Comlink.transfer(port1, [port1]), file, token)
+
+			if (signal.aborted) {
+				port2.close()
+
+				return
+			}
+
 			source = { kind: "range", port: port2, size: Number(file.size), checked: true, name, type }
 		}
 
 		const [probed, registered] = await Promise.all([probe(url, kind, signal, hold), editor.session.registerMedia(source)])
 
 		if (signal.aborted) return
+
+		// The save reads the medium through its port: a later abort (the dialog closing after the pick) leaves it open.
+		signal.removeEventListener("abort", cancelRead)
+
 		if ("reason" in registered) {
 			toast.error(t(REFUSAL_KEYS[registered.reason]))
 
@@ -373,6 +394,7 @@ async function insertMedia(
 			toast.error(t("previewPptxMediaFailed"))
 		}
 	} finally {
+		signal.removeEventListener("abort", cancelRead)
 		toast.dismiss(reading)
 
 		if (url !== undefined) {

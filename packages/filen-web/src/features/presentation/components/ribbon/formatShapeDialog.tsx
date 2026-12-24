@@ -11,11 +11,11 @@ import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { DocxChoiceField } from "@/features/preview/components/docxFields"
 import { fileSource } from "@/features/preview/lib/docxImages"
-import { pictureRefusalKey } from "@/features/preview/lib/docxImages.logic"
 import { ColorField } from "@/features/presentation/components/design/backgroundDialog"
 import { customColor, themeSwatches, type PickedColor } from "@/features/presentation/components/design/design.logic"
 import { designState } from "@/features/presentation/components/design/designState"
 import { preparePresentationPicture } from "@/features/presentation/components/ribbon/insertObjects"
+import { pictureRefusalText } from "@/features/presentation/components/ribbon/pictureRefusal.logic"
 import {
 	ARROWHEADS,
 	DASHES,
@@ -204,6 +204,7 @@ export function FormatShapeDialog({
 		}))
 	}
 	const fillTransparency = typed(fill.transparency)
+	const fillUsesTransparency = fill.kind === "solid" || fill.kind === "gradient"
 	const lineTransparency = typed(line.transparency)
 	const width = typed(line.width)
 	const rangeError = (valid: boolean, min: number, max: number): string | undefined =>
@@ -236,7 +237,7 @@ export function FormatShapeDialog({
 		slide !== undefined &&
 		ids.length > 0 &&
 		(section === "fill"
-			? fill.changed && written !== undefined && validTransparency(fillTransparency)
+			? fill.changed && written !== undefined && (!fillUsesTransparency || validTransparency(fillTransparency))
 			: drawn !== undefined &&
 				(line.kind === "none" ||
 					((!(line.changed.has("color") || line.changed.has("transparency")) || validTransparency(lineTransparency)) &&
@@ -411,14 +412,14 @@ export function FormatShapeDialog({
 												void preparePresentationPicture(fileSource(file), new AbortController().signal).then(
 													prepared => {
 														if (prepared.ok) patchFill({ picture: { image: prepared.image, name: file.name } })
-														else toast.error(t(pictureRefusalKey(prepared.refusal)))
+														else toast.error(pictureRefusalText(prepared.refusal, t))
 													}
 												)
 											}}
 										/>
 									</Field>
 								) : null}
-								{fill.kind === "solid" || fill.kind === "gradient" ? (
+								{fillUsesTransparency ? (
 									<NumberField
 										label={t("previewPptxShapeTransparency")}
 										value={fill.transparency}

@@ -32,8 +32,8 @@ import { RibbonButton } from "@/features/office/components/ribbon/ribbonControls
 import { keepFocus } from "@/features/office/lib/officeControls"
 import { DocxChoiceField } from "@/features/preview/components/docxFields"
 import { fileSource } from "@/features/preview/lib/docxImages"
-import { pictureRefusalKey } from "@/features/preview/lib/docxImages.logic"
 import { preparePresentationPicture } from "@/features/presentation/components/ribbon/insertObjects"
+import { pictureRefusalText } from "@/features/presentation/components/ribbon/pictureRefusal.logic"
 import { useRibbonDialog } from "@/features/presentation/components/ribbon/ribbonDialogs"
 import { usePresentationEditor } from "@/features/presentation/hooks/usePresentationSession"
 import type { PresentationGroups, PresentationRibbonEditor } from "@/features/presentation/components/ribbon/tabs"
@@ -126,6 +126,10 @@ export interface SmartArtPaneState {
 	readonly info: SmartArtInfo | undefined
 	// The node chosen in the pane (a dgm:pt modelId), for the Design tab.
 	readonly node: string | undefined
+	// While the outline may not list the chosen node yet: "making" until the command that makes it answered, then the
+	// render `revision` was of (or as an existing node was chosen), until an outline of a later one is read: that one
+	// lists the node, or it is gone.
+	readonly chosenAt: number | "making" | undefined
 	// A field to focus once the outline lists it, with the caret there.
 	readonly focus: { readonly node: string; readonly caret: number | "end" } | undefined
 }
@@ -139,6 +143,10 @@ export interface SmartArtPaneStore {
 	readonly setNode: (node: string | undefined) => void
 	readonly focusNode: (node: string, caret: number | "end") => void
 	readonly focused: () => void
+	// A node chosen before the command that makes it answered, and that answer (applied or refused): an outline read in
+	// between is of an earlier command's render, and says nothing of the node.
+	readonly making: (node: string) => void
+	readonly made: (node: string) => void
 	// The focused field (`owner`, its node) registers the op that sends what it holds unsent, how it sends it, and what
 	// it does when a command carrying that op answers (`ok` false: refused or failed, the text counts as unsent again);
 	// leaving, it releases it (`flush`: sending what is unsent, for a field that goes away).
@@ -162,6 +170,7 @@ const INITIAL: SmartArtPaneState = {
 	status: "idle",
 	info: undefined,
 	node: undefined,
+	chosenAt: undefined,
 	focus: undefined
 }
 
@@ -183,6 +192,9 @@ export function createSmartArtPane(): SmartArtPaneStore {
 				readonly settled: ((op: SmartArtOp, ok: boolean) => void) | undefined
 		  }
 		| undefined
+	const unmade = new Set<string>()
+	const chosenAt = (node: string | undefined): SmartArtPaneState["chosenAt"] =>
+		node !== undefined && unmade.has(node) ? "making" : state.revision
 	const listeners = new Set<() => void>()
 	const commit = (next: SmartArtPaneState): void => {
 		state = next
@@ -229,7 +241,11 @@ export function createSmartArtPane(): SmartArtPaneStore {
 
 			void asked.then(
 				info => {
-					if (current()) commit({ ...state, status: "ready", info })
+					if (!current()) return
+
+					const kept = state.chosenAt === "making" || state.chosenAt === revision
+
+					commit({ ...state, status: "ready", info, chosenAt: kept ? state.chosenAt : undefined })
 				},
 				() => {
 					if (current()) commit({ ...state, status: "failed" })
@@ -237,13 +253,19 @@ export function createSmartArtPane(): SmartArtPaneStore {
 			)
 		},
 		setNode: node => {
-			if (state.node !== node) commit({ ...state, node })
+			if (state.node !== node) commit({ ...state, node, chosenAt: chosenAt(node) })
 		},
 		focusNode: (node, caret) => {
-			commit({ ...state, node, focus: { node, caret } })
+			commit({ ...state, node, chosenAt: state.node === node ? state.chosenAt : chosenAt(node), focus: { node, caret } })
 		},
 		focused: () => {
 			if (state.focus !== undefined) commit({ ...state, focus: undefined })
+		},
+		making: node => {
+			unmade.add(node)
+		},
+		made: node => {
+			if (unmade.delete(node) && state.node === node) commit({ ...state, chosenAt: state.revision })
 		},
 		setDraft: (owner, take, send, settled) => {
 			draft = { owner, take, send, settled }
@@ -275,6 +297,7 @@ export function createSmartArtPane(): SmartArtPaneStore {
 		reset: () => {
 			draft = undefined
 			source = undefined
+			unmade.clear()
 			commit(INITIAL)
 		}
 	}
@@ -502,7 +525,7 @@ export function useSmartArtPicture(editor: PresentationRibbonEditor | undefined)
 					void preparePresentationPicture(fileSource(file), controller.signal)
 						.then(prepared => {
 							if (!prepared.ok) {
-								toast.error(t(pictureRefusalKey(prepared.refusal)))
+								toast.error(pictureRefusalText(prepared.refusal, t))
 
 								return
 							}
@@ -513,7 +536,7 @@ export function useSmartArtPicture(editor: PresentationRibbonEditor | undefined)
 							if (controller.signal.aborted) return
 
 							log.warn("pptx", "picture not put in the SmartArt placeholder", { error })
-							toast.error(t(pictureRefusalKey("failed")))
+							toast.error(pictureRefusalText("failed", t))
 						})
 						.finally(() => {
 							running.current.delete(controller)

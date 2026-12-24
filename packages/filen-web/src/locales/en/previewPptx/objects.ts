@@ -31,6 +31,16 @@ export const previewPptxObjects = {
 	previewPptxInsertPictureDriveTitle: "Insert a picture",
 	/** Presentation editor — description of the drive picker for a picture */
 	previewPptxInsertPictureDriveDescription: "Choose a picture from your drive.",
+	/** Presentation editor — error toast: a picture over the 25 MB limit was not taken */
+	previewPptxPictureTooLarge: "This picture is larger than 25 MB, the most a picture in a presentation can be.",
+	/** Presentation editor — error toast: a picture with too many pixels was not taken; {{max}} is the limit in megapixels, e.g. "50" */
+	previewPptxPicturePixels: "This picture has more than {{max}} megapixels, the most a picture in a presentation can have.",
+	/** Presentation editor — error toast: the file is not a picture a presentation can show */
+	previewPptxPictureFormat: "This file isn't a picture presentations can show. Use a PNG, JPEG, GIF, SVG or WebP picture.",
+	/** Presentation editor — error toast: an HEIC/HEIF picture (iPhone photos) was not taken */
+	previewPptxPictureHeic: "HEIC pictures can't be shown in presentations. Convert it to JPEG or PNG first.",
+	/** Presentation editor — error toast: an AVIF picture was not taken */
+	previewPptxPictureAvif: "AVIF pictures can't be shown in presentations. Convert it to JPEG or PNG first.",
 	/** Presentation editor — Insert tab group and menu: insert a shape */
 	previewPptxInsertShapes: "Shapes",
 	/** Presentation editor — Insert tab button: insert an equation typed as LaTeX (PowerPoint's Insert ▸ Equation), or edit the equation selected */

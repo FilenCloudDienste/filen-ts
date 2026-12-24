@@ -5,7 +5,6 @@ import { toast } from "sonner"
 import { ImageIcon, ShapesIcon, SignatureIcon, SplineIcon, TableIcon, TypeIcon, WaypointsIcon, type LucideIcon } from "lucide-react"
 import { imageDimensions } from "@filen/office/core/opc"
 import {
-	DEFAULT_PRESENTATION_BUDGETS,
 	FREEFORM_TOOLS,
 	MAX_INSERT_COLS,
 	MAX_INSERT_ROWS,
@@ -46,12 +45,16 @@ import { useCommandMenuFocus } from "@/features/preview/components/docxInsert.lo
 import { BROWSER_PICTURE_CODECS, driveSource, fileSource } from "@/features/preview/lib/docxImages"
 import {
 	isPictureFile,
-	pictureRefusalKey,
 	preparePicture,
 	type DocxPictureRefusal,
 	type PictureCodecs,
 	type PictureSource
 } from "@/features/preview/lib/docxImages.logic"
+import {
+	PRESENTATION_PIXELS,
+	SLIDE_PICTURE_TYPES,
+	pictureRefusalText
+} from "@/features/presentation/components/ribbon/pictureRefusal.logic"
 import { useRibbonDialog } from "@/features/presentation/components/ribbon/ribbonDialogs"
 import { droppedFileKind, insertMediaFile, type MediaKind } from "@/features/presentation/hooks/useMediaInsert"
 import { shapeDrawing } from "@/features/presentation/components/ribbon/shapeDrawingStore"
@@ -69,8 +72,6 @@ const BUTTON = 30
 const MENU = 44
 const GRID_COLS = 10
 const GRID_ROWS = 8
-// A presentation's picture budget (decoded pixels), above Word's 20 megapixels.
-const PRESENTATION_PIXELS = DEFAULT_PRESENTATION_BUDGETS.decodedPixels
 const PICTURE_ACCEPT = "image/png,image/jpeg,image/gif,image/webp,image/svg+xml,.svg,.webp"
 
 const TOOLS: Readonly<Record<FreeformTool, { readonly label: PreviewKey; readonly icon: LucideIcon }>> = {
@@ -86,27 +87,35 @@ export function useSlideInView(editor: PresentationRibbonEditor): SlideRef | und
 }
 
 // Runs an insert (built with the slide's next shape id) and selects what it made once the slide shows it. The slide's
-// shapes come from the ribbon's render, else from the session's (rendered once for the insert).
+// shapes come from the ribbon's render, else from the session's (rendered once for the insert). A run of inserts, whose
+// render is from before the first, passes the id its last one ended on as `after`; answers the id used, undefined when
+// nothing went in.
 export async function insertObject(
 	editor: PresentationRibbonEditor,
-	build: (slide: SlideRef, id: number) => DeckOp | undefined
-): Promise<void> {
+	build: (slide: SlideRef, id: number) => DeckOp | undefined,
+	after = 0
+): Promise<number | undefined> {
 	const slide = editor.render?.ref ?? editor.selection.getSnapshot().slide
 
-	if (slide === undefined) return
+	if (slide === undefined) return undefined
 
 	const render = editor.render?.ref === slide ? editor.render : (await editor.session.render([slide]))[0]
 
-	if (render === undefined) return
+	if (render === undefined) return undefined
 
 	const order = slideShapes(render).map(shape => shape.id)
-	const op = build(slide, nextShapeIdOf(render.layers.map(layer => layer.shape.id)))
+	const id = Math.max(nextShapeIdOf(render.layers.map(layer => layer.shape.id)), after + 1)
+	const op = build(slide, id)
 
-	if (op === undefined) return
+	if (op === undefined) return undefined
 
 	const withdraw = editor.selection.selectNew(slide, order)
 
-	if (!(await editor.command(op)).ok) withdraw()
+	if ((await editor.command(op)).ok) return id
+
+	withdraw()
+
+	return undefined
 }
 
 // ---- pictures ----------------------------------------------------------------------------------------------------
@@ -114,11 +123,13 @@ export async function insertObject(
 type Prepared = { readonly ok: true; readonly image: InsertedImage } | { readonly ok: false; readonly refusal: DocxPictureRefusal }
 
 // A picture made what a slide holds: the DOCX preparation (read once, sized from its header as its EXIF orientation
-// turns it, WebP made PNG, SVG with its PNG rendition) within a presentation's pixel budget in place of Word's.
+// turns it, WebP made PNG, SVG with its PNG rendition) within a presentation's pixel budget in place of Word's, of one of
+// the `types` where it goes takes.
 export async function preparePresentationPicture(
 	source: PictureSource,
 	signal: AbortSignal,
-	codecs: PictureCodecs = BROWSER_PICTURE_CODECS
+	codecs: PictureCodecs = BROWSER_PICTURE_CODECS,
+	types: ReadonlySet<string> = SLIDE_PICTURE_TYPES
 ): Promise<Prepared> {
 	const prepared = await preparePicture(source, codecs, signal, PRESENTATION_PIXELS)
 
@@ -127,8 +138,11 @@ export async function preparePresentationPicture(
 	const value = prepared.value
 	// An SVG goes in as its PNG rendition (every reader of the deck draws that).
 	const bytes = value.fallback ?? value.bytes
-	const size = value.fallback === undefined ? { width: value.info.width, height: value.info.height } : imageDimensions(bytes)
 	const contentType = value.fallback === undefined ? value.info.contentType : "image/png"
+
+	if (!types.has(contentType)) return { ok: false, refusal: "format" }
+
+	const size = value.fallback === undefined ? { width: value.info.width, height: value.info.height } : imageDimensions(bytes)
 
 	if (size === undefined || size.width < 1 || size.height < 1) return { ok: false, refusal: "corrupt" }
 
@@ -144,12 +158,15 @@ async function takePictures(
 	signal: AbortSignal,
 	t: TFunction<"preview">
 ): Promise<void> {
+	// The id the run's last insert ended on: the slide's render may be from before it.
+	let last = 0
+
 	for (const source of sources) {
 		try {
 			const prepared = await preparePresentationPicture(source, signal)
 
 			if (!prepared.ok) {
-				toast.error(t(pictureRefusalKey(prepared.refusal)))
+				toast.error(pictureRefusalText(prepared.refusal, t))
 
 				continue
 			}
@@ -169,12 +186,12 @@ async function takePictures(
 				// Onto the slide in view, selected or not (insertObject finds it); no alt text until the user writes one.
 				const deck: InsertDeck = { size: editor.info.size, format: editor.info.format }
 
-				await insertObject(editor, (at, id) => insertPictureOp(deck, at, prepared.image, id))
+				last = (await insertObject(editor, (at, id) => insertPictureOp(deck, at, prepared.image, id), last)) ?? last
 			}
 		} catch (error) {
 			if (!signal.aborted) {
 				log.warn("pptx", "picture not inserted", { error })
-				toast.error(t(pictureRefusalKey("failed")))
+				toast.error(pictureRefusalText("failed", t))
 			}
 		}
 	}
@@ -520,6 +537,12 @@ function TableMenu({ editor }: { editor: PresentationRibbonEditor }) {
 	const [hover, setHover] = useState<{ readonly rows: number; readonly cols: number }>({ rows: 0, cols: 0 })
 	const dialog = useRibbonDialog(editor)
 	const focus = useCommandMenuFocus()
+	const opened = (open: boolean): void => {
+		focus.opened(open)
+
+		// The pointer may not have left the grid as the menu closed.
+		if (open) setHover({ rows: 0, cols: 0 })
+	}
 	const insert = (rows: number, cols: number): void => {
 		const deck: InsertDeck = { size: editor.info.size, format: editor.info.format }
 
@@ -528,7 +551,7 @@ function TableMenu({ editor }: { editor: PresentationRibbonEditor }) {
 
 	return (
 		<>
-			<DropdownMenu onOpenChange={focus.opened}>
+			<DropdownMenu onOpenChange={opened}>
 				<RibbonMenuTrigger
 					label={t("previewPptxInsertTable")}
 					icon={<TableIcon />}
@@ -577,7 +600,7 @@ function TableMenu({ editor }: { editor: PresentationRibbonEditor }) {
 											gridKey(event, index)
 										}}
 										onClick={() => {
-											focus.ran()
+											focus.kept()
 											insert(rows, cols)
 										}}
 									/>
@@ -647,7 +670,7 @@ function ShapesMenu({ editor }: { editor: PresentationRibbonEditor }) {
 										title={label}
 										className={cell}
 										onClick={() => {
-											focus.ran()
+											focus.kept()
 											void insertObject(editor, (slide, id) => insertShapeOp(deck, slide, preset, id))
 										}}
 									>

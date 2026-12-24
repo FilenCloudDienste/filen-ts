@@ -13,7 +13,6 @@ import { DocxColorGrid } from "@/features/office/components/officeColorGrid"
 import { RibbonButton } from "@/features/office/components/ribbon/ribbonControls"
 import { DocxChoiceField } from "@/features/preview/components/docxFields"
 import { fileSource } from "@/features/preview/lib/docxImages"
-import { pictureRefusalKey } from "@/features/preview/lib/docxImages.logic"
 import {
 	STANDARD_PRESENTATION_SWATCHES,
 	customColor,
@@ -24,6 +23,7 @@ import {
 } from "@/features/presentation/components/design/design.logic"
 import { designState } from "@/features/presentation/components/design/designState"
 import { preparePresentationPicture } from "@/features/presentation/components/ribbon/insertObjects"
+import { BACKGROUND_PICTURE_TYPES, pictureRefusalText } from "@/features/presentation/components/ribbon/pictureRefusal.logic"
 import { useRibbonDialog } from "@/features/presentation/components/ribbon/ribbonDialogs"
 import type { PresentationRibbonEditor } from "@/features/presentation/components/ribbon/tabs"
 import { usePresentationEditor } from "@/features/presentation/hooks/usePresentationSession"
@@ -391,9 +391,14 @@ export function BackgroundDialog({ open, onOpenChange }: { open: boolean; onOpen
 
 										if (file === undefined) return
 
-										void preparePresentationPicture(fileSource(file), new AbortController().signal).then(prepared => {
+										void preparePresentationPicture(
+											fileSource(file),
+											new AbortController().signal,
+											undefined,
+											BACKGROUND_PICTURE_TYPES
+										).then(prepared => {
 											if (prepared.ok) set({ picture: { image: prepared.image, name: file.name } })
-											else toast.error(t(pictureRefusalKey(prepared.refusal)))
+											else toast.error(pictureRefusalText(prepared.refusal, t))
 										})
 									}}
 								/>
