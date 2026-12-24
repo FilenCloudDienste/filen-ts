@@ -370,19 +370,18 @@ describe("buildEventDetails", () => {
 		expect(rows.find(r => r.title === "email")?.value).toBe("new@example.com")
 	})
 
-	it("appends email + old_email + new_email rows (3 extra) for EmailChangeAttempt", () => {
+	it("appends old_email + new_email rows for EmailChangeAttempt", () => {
 		const event = makeEvent("EmailChangeAttempt", {
 			ip: "1.1.1.1",
 			userAgent: "ua",
-			email: "current@example.com",
+			email: "next@example.com",
 			oldEmail: "prev@example.com",
 			newEmail: "next@example.com"
 		})
 
 		const rows = buildEventDetails(event, echo, NOW)
 
-		expect(rows.map(r => r.title)).toEqual(["event_type", "timestamp", "ip", "user_agent", "email", "old_email", "new_email"])
-		expect(rows.find(r => r.title === "email")?.value).toBe("current@example.com")
+		expect(rows.map(r => r.title)).toEqual(["event_type", "timestamp", "ip", "user_agent", "old_email", "new_email"])
 		expect(rows.find(r => r.title === "old_email")?.value).toBe("prev@example.com")
 		expect(rows.find(r => r.title === "new_email")?.value).toBe("next@example.com")
 	})

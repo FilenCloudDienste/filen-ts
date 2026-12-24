@@ -111,6 +111,8 @@ export const events = {
 	eventsTitleTrashed: "Moved {{name}} to the trash",
 	/** An edit with versioning off replaced the file; {{name}} is a file name */
 	eventsTitleReplaced: "Replaced {{name}} with a new version",
+	/** Another file was moved over one of the same name; {{name}} is a file name */
+	eventsTitleReplacedByOther: "Replaced {{name}} with another file",
 	/** {{name}} is a file name */
 	eventsTitleDeleted: "Deleted {{name}}",
 	/** {{name}} is a file or directory name */

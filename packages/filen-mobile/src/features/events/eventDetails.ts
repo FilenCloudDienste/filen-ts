@@ -246,11 +246,6 @@ export function buildEventDetails(
 
 		case UserEventKind_Tags.EmailChangeAttempt: {
 			rows.push({
-				title: t("email"),
-				value: event.kind.inner[0].email
-			})
-
-			rows.push({
 				title: t("old_email"),
 				value: event.kind.inner[0].oldEmail
 			})

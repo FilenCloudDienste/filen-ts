@@ -97,6 +97,7 @@ const describe_ = (e: EventEntry) => describeEvent(e, ctx)
 const KINDS: readonly (readonly [UserEventKind, string, string, string])[] = [
 	[{ type: "fileUploaded", ...fileInfo() }, "files", "Uploaded report.pdf", "default"],
 	[{ type: "fileVersioned", ...fileInfo({ newUuid: NEXT }) }, "files", "Uploaded a new version of report.pdf", "default"],
+	[{ type: "fileVersioned", ...fileInfo() }, "files", "Replaced report.pdf with another file", "default"],
 	[{ type: "fileRestored", ...fileInfo() }, "files", "Restored report.pdf from the trash", "default"],
 	[{ type: "versionedFileRestored", ...fileInfo() }, "files", "Restored an older version of report.pdf", "default"],
 	[{ type: "fileMoved", ...fileInfo() }, "files", "Moved report.pdf", "default"],
@@ -198,7 +199,7 @@ const KINDS: readonly (readonly [UserEventKind, string, string, string])[] = [
 	[{ type: "codeRedeemed", ...base, code: "WELCOME" }, "account", "Redeemed code WELCOME", "default"],
 	[{ type: "emailChanged", ...base, email: "new@example.com" }, "account", "Changed your email address to new@example.com", "warning"],
 	[
-		{ type: "emailChangeAttempt", ...base, email: "old@example.com", oldEmail: "old@example.com", newEmail: "new@example.com" },
+		{ type: "emailChangeAttempt", ...base, email: "new@example.com", oldEmail: "old@example.com", newEmail: "new@example.com" },
 		"account",
 		"Requested an email change to new@example.com",
 		"warning"
@@ -295,6 +296,34 @@ describe("describeEvent", () => {
 
 	it("points a new version at its successor", () => {
 		expect(describe_(entry({ type: "fileVersioned", ...fileInfo({ newUuid: NEXT }) })).item?.uuid).toBe(NEXT)
+	})
+
+	it("points a file replaced by a move at itself, for want of a successor", () => {
+		expect(describe_(entry({ type: "fileVersioned", ...fileInfo() })).item?.uuid).toBe(FILE)
+	})
+
+	it("leaves the superseded file's size out of an event about its successor", () => {
+		for (const kind of [
+			{ type: "fileVersioned", ...fileInfo({ newUuid: NEXT }) },
+			{ type: "fileVersioned", ...fileInfo() },
+			{ type: "fileTrash", ...fileInfo({ newUuid: NEXT }) }
+		] satisfies UserEventKind[]) {
+			const description = describe_(entry(kind))
+
+			expect(description.secondary).toEqual(["in \u2068Documents\u2069", "Chrome on macOS"])
+			expect(description.meta).toStrictEqual({ name: "report.pdf", mime: "application/pdf" })
+			expect(description.fileIcon).toBe("pdf")
+		}
+
+		expect(describe_(entry({ type: "fileTrash", ...fileInfo() })).secondary).toContain("2.1 MiB")
+	})
+
+	it("reads nothing out of a superseded file's metadata that can't be decrypted", () => {
+		const description = describe_(
+			entry({ type: "fileVersioned", ...fileInfo({ newUuid: NEXT, metadata: { type: "encrypted", data: "x" } }) })
+		)
+
+		expect(description.meta).toStrictEqual({})
 	})
 
 	it("tells a delete of old versions from a delete of the file", () => {
@@ -495,7 +524,7 @@ describe("eventSearchText", () => {
 			ctx
 		)
 		const email = eventSearchText(
-			entry({ type: "emailChangeAttempt", ...base, email: "a@x.io", oldEmail: "a@x.io", newEmail: "b@x.io" }),
+			entry({ type: "emailChangeAttempt", ...base, email: "b@x.io", oldEmail: "a@x.io", newEmail: "b@x.io" }),
 			ctx
 		)
 
@@ -660,6 +689,35 @@ describe("eventDetailSections", () => {
 		])
 		expect(sections.details.map(field => field.labelKey)).toEqual(["eventsFieldEventId", "eventsFieldItemId"])
 		expect(JSON.stringify(sections)).not.toContain(SECRET_KEY)
+	})
+
+	it("lists no size or modified time of the file a new version superseded", () => {
+		const labels = (kind: UserEventKind) => {
+			const fileEntry = entry(kind)
+
+			return eventDetailSections(fileEntry, describe_(fileEntry), ctx).item.map(field => field.labelKey)
+		}
+		const withoutSize = ["eventsFieldName", "eventsFieldType", "eventsFieldLocation"]
+
+		expect(labels({ type: "fileVersioned", ...fileInfo({ newUuid: NEXT }) })).toEqual(withoutSize)
+		expect(labels({ type: "fileVersioned", ...fileInfo() })).toEqual(withoutSize)
+		expect(labels({ type: "fileTrash", ...fileInfo({ newUuid: NEXT }) })).toEqual(withoutSize)
+		expect(labels({ type: "fileTrash", ...fileInfo() })).toEqual([
+			"eventsFieldName",
+			"eventsFieldType",
+			"eventsFieldSize",
+			"eventsFieldModified",
+			"eventsFieldLocation"
+		])
+	})
+
+	it("lists the previous and the new email of an email change request, the new one once", () => {
+		const emailEntry = entry({ type: "emailChangeAttempt", ...base, email: "b@x.io", oldEmail: "a@x.io", newEmail: "b@x.io" })
+
+		expect(eventDetailSections(emailEntry, describe_(emailEntry), ctx).item).toEqual([
+			{ labelKey: "eventsFieldPreviousEmail", value: "a@x.io" },
+			{ labelKey: "eventsFieldNewEmail", value: "b@x.io" }
+		])
 	})
 
 	it("shows colours old and new, an unsent colour as the default", () => {

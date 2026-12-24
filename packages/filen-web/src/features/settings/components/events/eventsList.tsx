@@ -77,7 +77,7 @@ export function EventsList({ eventUuid, onOpenEvent, onCloseEvent, onReplaceEven
 	// The slice's oldest event when a page reported the end. A trim or a replacing first page moves the
 	// oldest event, and paging resumes from there.
 	const [ended, setEnded] = useState<{ oldest: bigint | undefined } | null>(null)
-	// The cursor a page read failed at: filling the panel stops there until the reader scrolls again.
+	// The cursor a page read failed at: filling the panel stops there until the reader scrolls again or asks.
 	const [failedAt, setFailedAt] = useState<bigint | null>(null)
 	const [loadingMore, setLoadingMore] = useState(false)
 	// Pages read to fill the panel since the search or category last changed.
@@ -94,6 +94,8 @@ export function EventsList({ eventUuid, onOpenEvent, onCloseEvent, onReplaceEven
 	const rows = useTimelineRows(entries, filter, describer, startOfToday(now))
 	const newDevices = newDeviceBadgeKeys(entries, !hasMore)
 	const fillCapped = isFillCapped({ filterActive, hasMore, fillPages })
+	// Older pages wait for the reader to ask: rows that leave the panel unfilled can't be scrolled to retry.
+	const waiting = fillCapped || (hasMore && failedAt === oldest)
 	const linkedEntry = findEventEntry(entries, eventUuid)
 
 	useEffect(() => releaseEventsSlice, [])
@@ -118,7 +120,7 @@ export function EventsList({ eventUuid, onOpenEvent, onCloseEvent, onReplaceEven
 		setLoadingMore(false)
 
 		if (result.status === "error") {
-			// Not the end: the next scroll retries.
+			// Not the end: the next scroll or "Search older events" retries.
 			log.error("settings-events", "pagination fetch failed", oldest.toString(), result.dto)
 			toast.error(errorLabel(result.dto))
 			setFailedAt(oldest)
@@ -177,6 +179,7 @@ export function EventsList({ eventUuid, onOpenEvent, onCloseEvent, onReplaceEven
 	// The reader asked: this page, then the panel fills again as far as it did before.
 	function searchOlder(): void {
 		setFillPages(0)
+		setFailedAt(null)
 		void loadOlder("scroll")
 	}
 
@@ -254,7 +257,7 @@ export function EventsList({ eventUuid, onOpenEvent, onCloseEvent, onReplaceEven
 
 	// Filtered down to nothing with no older page left to search, none reachable right now, or none read
 	// without asking.
-	const noResults = filterActive && rows.length === 0 && (!hasMore || !isOnline || failedAt === oldest || fillCapped)
+	const noResults = filterActive && rows.length === 0 && (!hasMore || !isOnline || waiting)
 
 	return (
 		<div className="flex min-h-0 flex-1 flex-col px-4 pt-2 pb-6 sm:px-6">
@@ -277,7 +280,7 @@ export function EventsList({ eventUuid, onOpenEvent, onCloseEvent, onReplaceEven
 						description={t(hasMore ? "eventsNoResultsLoadedDescription" : "eventsNoResultsDescription")}
 					>
 						<div className="flex flex-wrap justify-center gap-2">
-							{fillCapped && isOnline ? searchOlderButton : null}
+							{waiting && isOnline ? searchOlderButton : null}
 							<Button
 								variant="outline"
 								onClick={() => {
@@ -307,7 +310,7 @@ export function EventsList({ eventUuid, onOpenEvent, onCloseEvent, onReplaceEven
 									size="sm"
 									className="h-12 flex-none"
 								/>
-							) : fillCapped && isOnline ? (
+							) : waiting && isOnline ? (
 								<div className="flex justify-center px-2.5 py-3">{searchOlderButton}</div>
 							) : hasMore ? null : (
 								<p className="px-2.5 py-3 text-center text-xs text-muted-foreground">{t("eventsEndOfHistory")}</p>

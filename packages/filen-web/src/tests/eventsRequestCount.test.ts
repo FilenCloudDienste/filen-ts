@@ -375,6 +375,114 @@ describe("account events reads the socket didn't cover", () => {
 		expect(reads()).toBe(2)
 	})
 
+	// Page one after a gap: it shares no event with the loaded pages, so it replaces them.
+	const AFTER_GAP = [ok(100n), ok(99n), ok(98n)]
+
+	it("a new event after a socket drop reads page one instead of hiding the missed events behind it", async () => {
+		mountEvents()
+		await drain()
+		socketDropped()
+		socketAuthenticated()
+		getUserEvent.mockResolvedValue(event(100n))
+		getUserEvents.mockResolvedValue(AFTER_GAP)
+
+		handleGeneralEvent(newEvent())
+		await drain()
+
+		expect(getUserEvent).not.toHaveBeenCalled()
+		expect(reads()).toBe(2)
+		expect(cachedIds()).toEqual([100n, 99n, 98n])
+
+		// That read counts: the next event splices again.
+		getUserEvent.mockResolvedValue(event(101n))
+		handleGeneralEvent(newEvent())
+		await drain()
+
+		expect(reads()).toBe(2)
+		expect(cachedIds()).toEqual([101n, 100n, 99n, 98n])
+	})
+
+	it("a socket drop while a new event is read reads page one instead", async () => {
+		mountEvents()
+		await drain()
+
+		const single = Promise.withResolvers<UserEvent>()
+
+		getUserEvent.mockImplementationOnce(() => single.promise)
+		getUserEvents.mockResolvedValue(AFTER_GAP)
+		handleGeneralEvent(newEvent())
+		socketDropped()
+		socketAuthenticated()
+		single.resolve(event(100n))
+		await drain()
+
+		expect(reads()).toBe(2)
+		expect(cachedIds()).toEqual([100n, 99n, 98n])
+	})
+
+	it("a new event before a restored slice's first read lands waits for page one", async () => {
+		const first = Promise.withResolvers<UserEventResult[]>()
+
+		queryClient.setQueryData(EVENTS_QUERY_KEY, PAGE_ONE, { updatedAt: Date.now() })
+		getUserEvent.mockResolvedValue(event(100n))
+		getUserEvents.mockImplementationOnce(() => first.promise).mockResolvedValue(AFTER_GAP)
+		mountEvents()
+		handleGeneralEvent(newEvent())
+		await act(async () => {
+			await new Promise(resolve => setTimeout(resolve, 0))
+		})
+		first.resolve(AFTER_GAP)
+		await drain()
+
+		expect(cachedIds()).toEqual([100n, 99n, 98n])
+	})
+
+	it("a new event before the read of a list marked stale while closed lands waits for page one", async () => {
+		const view = mountEvents()
+		await drain()
+		view.unmount()
+		handleGeneralEvent(newEvent())
+
+		const reopened = Promise.withResolvers<UserEventResult[]>()
+
+		getUserEvent.mockResolvedValue(event(100n))
+		getUserEvents.mockImplementationOnce(() => reopened.promise).mockResolvedValue(AFTER_GAP)
+		mountEvents()
+		handleGeneralEvent(newEvent())
+		await act(async () => {
+			await new Promise(resolve => setTimeout(resolve, 0))
+		})
+		reopened.resolve(AFTER_GAP)
+		await drain()
+
+		expect(cachedIds()).toEqual([100n, 99n, 98n])
+	})
+
+	it("an older page doesn't pass for the first-page read a list marked stale while closed still misses", async () => {
+		const view = mountEvents()
+		await drain()
+		const readAt = queryClient.getQueryState(EVENTS_QUERY_KEY)?.dataUpdatedAt
+		view.unmount()
+		handleGeneralEvent(newEvent())
+
+		getUserEvents.mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce(PAGE_TWO).mockResolvedValue(AFTER_GAP)
+		getUserEvent.mockResolvedValue(event(100n))
+		mountEvents()
+		await drain()
+		await act(async () => {
+			await loadOlderEvents(28_000n)
+		})
+
+		expect(cachedIds()).toEqual([30n, 29n, 28n, 27n, 26n])
+		expect(queryClient.getQueryState(EVENTS_QUERY_KEY)).toMatchObject({ isInvalidated: true, dataUpdatedAt: readAt })
+
+		handleGeneralEvent(newEvent())
+		await drain()
+
+		expect(getUserEvent).not.toHaveBeenCalled()
+		expect(cachedIds()).toEqual([100n, 99n, 98n])
+	})
+
 	it("a read while the socket is down doesn't count", async () => {
 		socketDropped()
 

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { QueryClient, QueryObserver } from "@tanstack/react-query"
-import type { SocketEvent, UserEvent } from "@filen/sdk-rs"
+import type { SocketEvent, UserEvent, UserEventResult } from "@filen/sdk-rs"
 
 vi.mock("@/queries/client", () => ({ queryClient: new QueryClient() }))
 
@@ -13,7 +13,10 @@ const { performLogout } = vi.hoisted(() => ({
 vi.mock("@/features/shell/lib/performLogout", () => ({ performLogout }))
 
 // A mounted list reads a new event by its uuid; rejected, as for a kind the SDK can't decode, it reads page one.
-const { getUserEvent } = vi.hoisted(() => ({ getUserEvent: vi.fn<(uuid: string) => Promise<UserEvent>>() }))
+const { getUserEvent, getUserEvents } = vi.hoisted(() => ({
+	getUserEvent: vi.fn<(uuid: string) => Promise<UserEvent>>(),
+	getUserEvents: vi.fn<() => Promise<UserEventResult[]>>()
+}))
 
 // The session check's live collaborators: the worker's probe and key, and the saved session.
 const { probeAuthedRead, toStringified, readPersistedSession, resumeSession } = vi.hoisted(() => ({
@@ -23,7 +26,7 @@ const { probeAuthedRead, toStringified, readPersistedSession, resumeSession } = 
 	resumeSession: vi.fn<() => Promise<boolean>>()
 }))
 
-vi.mock("@/lib/sdk/client", () => ({ sdkApi: { getUserEvent, probeAuthedRead, toStringified } }))
+vi.mock("@/lib/sdk/client", () => ({ sdkApi: { getUserEvent, getUserEvents, probeAuthedRead, toStringified } }))
 vi.mock("@/lib/sdk/session", () => ({ readPersistedSession, resumeSession }))
 
 // Real, wrapped so the call is observable.
@@ -38,11 +41,12 @@ const { logError, logWarn } = vi.hoisted(() => ({ logError: vi.fn(), logWarn: vi
 vi.mock("@/lib/log", () => ({ log: { warn: logWarn, error: logError, info: vi.fn(), debug: vi.fn() } }))
 
 import { queryClient as testQueryClient } from "@/queries/client"
-import { EVENTS_QUERY_KEY } from "@/features/settings/queries/events"
+import { EVENTS_QUERY_KEY, fetchEvents } from "@/features/settings/queries/events"
 import { handleGeneralEvent } from "@/features/shell/lib/generalSocketHandlers"
 import { installSessionEndedCheck, SESSION_RECHECK_MS } from "@/features/shell/lib/sessionEnded"
 import { ErrorWithDTO } from "@/lib/sdk/errors"
 import { reportSessionSuspect, withSessionCheckHeld } from "@/lib/sdk/sessionHealth"
+import { socketAuthenticated } from "@/lib/sdk/socketSession"
 import { clearSessionEndedNote, readSessionEndedNote } from "@/lib/sessionEndedNote"
 import { testUuid } from "@/tests/support/uuid"
 
@@ -52,6 +56,13 @@ function generalEvt(inner: Extract<SocketEvent, { type: "general" }>["inner"]): 
 
 function newEvent(): Extract<SocketEvent, { type: "general" }>["inner"] {
 	return { type: "newEvent", uuid: testUuid("evt"), eventType: "fileUploaded", timestamp: 1_700_000_000_000n, info: "{}" }
+}
+
+// Loads an empty page one under a live socket, the only read a new event may splice into.
+async function loadEvents(): Promise<void> {
+	socketAuthenticated()
+	getUserEvents.mockResolvedValueOnce([])
+	testQueryClient.setQueryData(EVENTS_QUERY_KEY, await fetchEvents())
 }
 
 // Mounts the events list the way its screen does, with data fresh so mounting alone reads nothing.
@@ -98,7 +109,7 @@ describe("general socket handlers", () => {
 		}
 
 		getUserEvent.mockResolvedValueOnce(event)
-		testQueryClient.setQueryData(EVENTS_QUERY_KEY, [])
+		await loadEvents()
 		const unsubscribe = mountEvents(queryFn)
 
 		handleGeneralEvent(generalEvt(newEvent()))
@@ -114,7 +125,7 @@ describe("general socket handlers", () => {
 	it("newEvent a mounted list can't read by itself refetches page one", async () => {
 		const queryFn = vi.fn(() => Promise.resolve([]))
 
-		testQueryClient.setQueryData(EVENTS_QUERY_KEY, [])
+		await loadEvents()
 		const unsubscribe = mountEvents(queryFn)
 
 		handleGeneralEvent(generalEvt(newEvent()))
@@ -122,6 +133,7 @@ describe("general socket handlers", () => {
 			expect(testQueryClient.getQueryState(EVENTS_QUERY_KEY)?.fetchStatus).toBe("idle")
 		})
 
+		expect(getUserEvent).toHaveBeenCalledTimes(1)
 		expect(queryFn).toHaveBeenCalledTimes(1)
 		unsubscribe()
 	})
@@ -136,7 +148,7 @@ describe("general socket handlers", () => {
 				})
 		)
 
-		testQueryClient.setQueryData(EVENTS_QUERY_KEY, [])
+		await loadEvents()
 		const unsubscribe = mountEvents(queryFn)
 		const firstRead = testQueryClient.refetchQueries({ queryKey: EVENTS_QUERY_KEY, exact: true })
 

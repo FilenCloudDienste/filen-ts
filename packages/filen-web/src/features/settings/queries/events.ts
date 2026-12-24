@@ -1,4 +1,4 @@
-import { useQuery, type UseQueryResult } from "@tanstack/react-query"
+import { useQuery, type Query, type UseQueryResult } from "@tanstack/react-query"
 import type { UserEventResult } from "@filen/sdk-rs"
 import { sdkApi } from "@/lib/sdk/client"
 import { queryClient } from "@/queries/client"
@@ -92,14 +92,16 @@ let pastSecond: bigint | null = null
 // itself. A first-page refresh in flight is left running: it merges into the slice as it stands when it
 // lands, this page included, and cancelling it would drop the new event that triggered it. A page whose
 // cursor is no longer the slice's end (a trim or a replacing first page landed meanwhile) is dropped:
-// appended, it would leave a gap.
+// appended, it would leave a gap. Keeps the read time and any pending invalidation, so an older page
+// doesn't pass for the first-page read a stale slice still needs (takesSplice).
 export async function loadOlderEvents(oldestTimestamp: bigint): Promise<{ newCount: number; terminate: boolean }> {
 	const second = oldestTimestamp / 1000n
 	const past = pastSecond === second
 	const page = await sdkApi.getUserEvents(undefined, eventsPageCutoff(oldestTimestamp, past))
-	const current = eventsQueryGet() ?? []
+	const query = cachedQuery<UserEventResult[]>(EVENTS_QUERY_KEY)
+	const current = query?.state.data
 
-	if (oldestEventTimestamp(current) !== oldestTimestamp) {
+	if (query === undefined || current === undefined || oldestEventTimestamp(current) !== oldestTimestamp) {
 		return { newCount: 0, terminate: false }
 	}
 
@@ -109,7 +111,7 @@ export async function loadOlderEvents(oldestTimestamp: bigint): Promise<{ newCou
 
 	if (step.fresh.length > 0) {
 		listPaged = true
-		queryClient.setQueryData<UserEventResult[]>(EVENTS_QUERY_KEY, prev => mergeEventResults(prev ?? [], step.fresh))
+		setQueryDataKeepInvalidated(query, mergeEventResults(current, step.fresh), { updatedAt: query.state.dataUpdatedAt })
 	}
 
 	return { newCount: step.fresh.length, terminate: step.terminate }
@@ -120,10 +122,17 @@ const SPLICE_BURST_LIMIT = 3
 
 let splicesInFlight = 0
 
+// Whether nothing newer than the slice can be missing from it: its first-page read counts (see readEpoch) and
+// nothing marked it stale since. Any other slice takes no single event: the next page one would share that
+// event with it and keep it (mergeFirstEventsPage), hiding the events missed between the two.
+function takesSplice(query: Query<UserEventResult[]>): boolean {
+	return socketLiveSince(readEpoch) && !query.state.isInvalidated
+}
+
 // The socket's newEvent for a mounted list: the one event read by its uuid and placed by its time, rather
-// than page one again. Keeps the read time and any pending invalidation, so the splice doesn't pass for a
-// fresh read. A kind the SDK can't decode rejects, and page one is read instead, where it arrives as an
-// undecodable entry.
+// than page one again. Keeps the read time, so the splice doesn't pass for a fresh read. Page one is read
+// instead for a slice that may miss events (takesSplice), and for a kind the SDK can't decode: that rejects
+// here and arrives there as an undecodable entry.
 export async function spliceNewEvent(uuid: string): Promise<void> {
 	const query = cachedQuery<UserEventResult[]>(EVENTS_QUERY_KEY)
 
@@ -131,7 +140,7 @@ export async function spliceNewEvent(uuid: string): Promise<void> {
 		return
 	}
 
-	if (splicesInFlight >= SPLICE_BURST_LIMIT) {
+	if (splicesInFlight >= SPLICE_BURST_LIMIT || !takesSplice(query)) {
 		invalidateJoiningInFlight(query)
 
 		return
@@ -148,10 +157,17 @@ export async function spliceNewEvent(uuid: string): Promise<void> {
 			return
 		}
 
+		// The socket dropped, or a read of page one was asked for, meanwhile.
+		if (!takesSplice(current)) {
+			invalidateJoiningInFlight(current)
+
+			return
+		}
+
 		const next = insertEventResult(slice, { type: "ok", ...event })
 
 		if (next !== slice) {
-			setQueryDataKeepInvalidated(current, next, { updatedAt: current.state.dataUpdatedAt })
+			queryClient.setQueryData<UserEventResult[]>(EVENTS_QUERY_KEY, next, { updatedAt: current.state.dataUpdatedAt })
 		}
 	} catch (e) {
 		log.warn("settings-events", "new event read failed, reading page one", uuid, e)

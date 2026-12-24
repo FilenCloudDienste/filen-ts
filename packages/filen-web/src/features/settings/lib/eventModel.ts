@@ -442,6 +442,21 @@ function fileParts(meta: EventItemMeta, fallback: string): { name: string; meta:
 	}
 }
 
+// For an event about a superseded file: its size and modified time say nothing about the file that stands now.
+function supersededFileParts(meta: EventItemMeta, fallback: string): ReturnType<typeof fileParts> {
+	const kept: EventItemMeta = {}
+
+	if (meta.name !== undefined) {
+		kept.name = meta.name
+	}
+
+	if (meta.mime !== undefined) {
+		kept.mime = meta.mime
+	}
+
+	return fileParts(kept, fallback)
+}
+
 function kindParts(kind: UserEventKind, ctx: EventModelContext): KindParts {
 	const fileFallback = ctx.t("eventsFallbackFile")
 	const directoryFallback = ctx.t("eventsFallbackDirectory")
@@ -474,12 +489,12 @@ function kindParts(kind: UserEventKind, ctx: EventModelContext): KindParts {
 		}
 
 		case "fileVersioned": {
-			const { name, meta, fileIcon } = fileParts(fileMetaFields(kind.metadata), fileFallback)
+			const { name, meta, fileIcon } = supersededFileParts(fileMetaFields(kind.metadata), fileFallback)
 
-			// `uuid` is the superseded file; the successor is current.
+			// `uuid` is the superseded file; the successor is current. Without one, another file was moved over it.
 			return {
 				icon: "version",
-				titleKey: "eventsTitleNewVersion",
+				titleKey: kind.newUuid === undefined ? "eventsTitleReplacedByOther" : "eventsTitleNewVersion",
 				values: { name },
 				item: fileItem(kind.newUuid ?? kind.uuid, kind.stableUuid, kind.parent),
 				meta,
@@ -489,7 +504,8 @@ function kindParts(kind: UserEventKind, ctx: EventModelContext): KindParts {
 		}
 
 		case "fileTrash": {
-			const { name, meta, fileIcon } = fileParts(fileMetaFields(kind.metadata), fileFallback)
+			const toParts = kind.newUuid === undefined ? fileParts : supersededFileParts
+			const { name, meta, fileIcon } = toParts(fileMetaFields(kind.metadata), fileFallback)
 
 			// With versioning off, an edit retires the old file into the trash under `newUuid`'s successor.
 			return kind.newUuid !== undefined
@@ -1138,7 +1154,6 @@ function itemFields(entry: OkEntry, description: EventDescription, ctx: EventMod
 			break
 
 		case "emailChangeAttempt":
-			push("eventsFieldEmail", kind.email)
 			push("eventsFieldPreviousEmail", kind.oldEmail)
 			push("eventsFieldNewEmail", kind.newEmail)
 			break
