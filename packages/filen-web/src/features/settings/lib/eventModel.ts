@@ -531,9 +531,8 @@ function kindParts(kind: UserEventKind, ctx: EventModelContext): KindParts {
 
 		case "deleteFilePermanently": {
 			const { name, meta, fileIcon } = fileParts(fileMetaFields(kind.metadata), fileFallback)
-			// A uuid without a stable id: only archived versions died and the file stands. Legacy events carry
-			// neither.
-			const oldVersionsOnly = kind.uuid !== undefined && kind.stableUuid === undefined
+			// Only an archived version died and the file stands.
+			const oldVersionsOnly = kind.versioned === true
 			const item = fileItem(kind.uuid, kind.stableUuid, kind.parent)
 
 			if (oldVersionsOnly) {

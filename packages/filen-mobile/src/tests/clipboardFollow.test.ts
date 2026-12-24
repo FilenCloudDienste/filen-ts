@@ -340,11 +340,11 @@ describe("remote changes (socket events)", () => {
 
 	it("a permanent delete drops the item, but a deleted old version doesn't", async () => {
 		clipboard().set({ mode: "cut", items: [listedFile("a"), listedDir("d")] })
-		await handleDriveEvent({ event: event("FileDeletedPermanent", { uuid: "a" }) })
+		await handleDriveEvent({ event: event("FileDeletedPermanent", { uuid: "a", stableUuid: "s-a", versioned: true }) })
 
 		expect(uuids()).toEqual(["a", "d"])
 
-		await handleDriveEvent({ event: event("FileDeletedPermanent", { uuid: "a", stableUuid: "s-a" }) })
+		await handleDriveEvent({ event: event("FileDeletedPermanent", { uuid: "a", stableUuid: "s-a", versioned: false }) })
 		await handleDriveEvent({ event: event("FolderDeletedPermanent", { uuid: "d" }) })
 
 		expect(clipboard().entry).toBeNull()

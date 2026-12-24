@@ -63,7 +63,8 @@ function entryAt(index: number): EventEntry {
 				version: 2,
 				favorited: undefined,
 				timestamp: 0n,
-				currentUuid: undefined
+				currentUuid: undefined,
+				versioned: undefined
 			}
 		}
 	}

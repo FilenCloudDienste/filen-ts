@@ -153,9 +153,9 @@ export function followDriveEventOnClipboard(event: DriveSocketEvent, succession:
 			break
 		}
 
-		// Without a stable id it deleted one archived version, and the file lives on.
+		// With `versioned` it deleted one archived version, and the file lives on.
 		case "fileDeletedPermanent": {
-			if (inner.stableUUID !== undefined) {
+			if (!inner.versioned) {
 				dropGone(inner.uuid, inner.stableUUID)
 			}
 

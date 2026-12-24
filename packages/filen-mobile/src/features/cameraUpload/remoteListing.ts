@@ -7,8 +7,7 @@ export const SETTLED_REUSE_MS = 10_000
 
 export type CameraUploadRemoteListing = {
 	listing: DirsAndFilesWithPaths
-	// Entries under an errored subtree are absent from `listing`, and errors can still arrive after
-	// the walk resolved, so consumers must read this array rather than copy it.
+	// Entries under an errored subtree are absent from `listing`.
 	scanErrors: unknown[]
 }
 

@@ -46,6 +46,7 @@ function fileInfo(overrides: Partial<UserEventFileInfo> = {}): UserEventFileInfo
 		favorited: undefined,
 		timestamp: 0n,
 		currentUuid: undefined,
+		versioned: undefined,
 		...overrides
 	}
 }
@@ -255,7 +256,7 @@ describe("eventLocationUuid / eventLookupRef / eventHeroGlyph", () => {
 		expect(eventLookupRef(describeEvent(entry({ type: "login", ...base }), ctx))).toBeUndefined()
 		// A delete of old versions names only the archived version, gone with it.
 		expect(
-			eventLookupRef(describeEvent(entry({ type: "deleteFilePermanently", ...fileInfo({ stableUuid: undefined }) }), ctx))
+			eventLookupRef(describeEvent(entry({ type: "deleteFilePermanently", ...fileInfo({ versioned: true }) }), ctx))
 		).toBeUndefined()
 		expect(eventLookupRef(describeEvent(entry({ type: "deleteFilePermanently", ...fileInfo() }), ctx))).toMatchObject({ uuid: FILE })
 	})

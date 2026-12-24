@@ -156,7 +156,7 @@ class Server {
 		}
 
 		this.dangling = true
-		this.event({ type: "fileDeletedPermanent", uuid: head.file.uuid, stableUUID: head.file.stableUUID })
+		this.event({ type: "fileDeletedPermanent", uuid: head.file.uuid, stableUUID: head.file.stableUUID, versioned: false })
 	}
 
 	public oldUuids(): string[] {
@@ -1488,7 +1488,7 @@ describe("watch-state when another browser deletes versions", () => {
 		server.emit(foreignSaveOver(theirs.stableUuid, (T0 + 6_000) * 1000))
 		server.reset()
 		// Sent for a deleted version just as for a deleted file.
-		server.event({ type: "fileDeletedPermanent", uuid: cached.uuid, stableUUID: cached.stableUUID })
+		server.event({ type: "fileDeletedPermanent", uuid: cached.uuid, stableUUID: cached.stableUUID, versioned: false })
 		await advance(60_000, engine)
 
 		expect(server.requests()).toBe(0)

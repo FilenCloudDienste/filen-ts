@@ -56,6 +56,7 @@ function fileInfo(overrides: Partial<UserEventFileInfo> = {}): UserEventFileInfo
 		favorited: undefined,
 		timestamp: 0n,
 		currentUuid: undefined,
+		versioned: undefined,
 		...overrides
 	}
 }
@@ -327,7 +328,7 @@ describe("describeEvent", () => {
 	})
 
 	it("tells a delete of old versions from a delete of the file", () => {
-		const oldVersions = describe_(entry({ type: "deleteFilePermanently", ...fileInfo({ stableUuid: undefined }) }))
+		const oldVersions = describe_(entry({ type: "deleteFilePermanently", ...fileInfo({ versioned: true }) }))
 
 		expect(oldVersions.title).toBe("Deleted old versions of report.pdf")
 		// Its uuid is the archived version's, gone with it.

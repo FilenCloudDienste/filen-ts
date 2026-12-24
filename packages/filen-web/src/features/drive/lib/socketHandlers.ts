@@ -502,11 +502,11 @@ function applyDriveEvent(event: DriveSocketEvent): void {
 
 		case "fileDeletedPermanent":
 		case "folderDeletedPermanent": {
-			// A fileDeletedPermanent WITHOUT `stableUUID` deleted one archived VERSION, not the file — its
+			// A fileDeletedPermanent with `versioned` deleted one archived VERSION, not the file — its
 			// `uuid` names that version and the live file lives on, so nothing here may fire. Acting on it
 			// would strip a still-existing file from any listing cached under a pre-rotation uuid, and yank
 			// an open preview still holding that frozen slot (see fileArchived).
-			if (inner.type === "fileDeletedPermanent" && inner.stableUUID === undefined) {
+			if (inner.type === "fileDeletedPermanent" && inner.versioned) {
 				break
 			}
 

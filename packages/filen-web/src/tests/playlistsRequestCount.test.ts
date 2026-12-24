@@ -455,7 +455,10 @@ describe("usePlaylistsQuery request counts", () => {
 			name: "trashed",
 			inner: { type: "fileTrash", uuid: FIRST_PLAYLIST_FILE_UUID, stableUUID: testUuid("stable"), newUUID: undefined }
 		},
-		{ name: "deleted", inner: { type: "fileDeletedPermanent", uuid: FIRST_PLAYLIST_FILE_UUID, stableUUID: testUuid("stable") } },
+		{
+			name: "deleted",
+			inner: { type: "fileDeletedPermanent", uuid: FIRST_PLAYLIST_FILE_UUID, stableUUID: testUuid("stable"), versioned: false }
+		},
 		{ name: "moved out", inner: { type: "fileMove", file: fakeJsonFile(FIRST_PLAYLIST_FILE_UUID, testUuid("elsewhere")) } },
 		{ name: "moved in", inner: { type: "fileMove", file: fakeJsonFile(testUuid("incoming")) } },
 		{ name: "restored", inner: { type: "fileRestore", file: fakeJsonFile(testUuid("restored")) } }
@@ -475,7 +478,7 @@ describe("usePlaylistsQuery request counts", () => {
 		},
 		{
 			name: "an old version of a playlist file deleted",
-			inner: { type: "fileDeletedPermanent", uuid: FIRST_PLAYLIST_FILE_UUID, stableUUID: undefined }
+			inner: { type: "fileDeletedPermanent", uuid: FIRST_PLAYLIST_FILE_UUID, stableUUID: testUuid("stable"), versioned: true }
 		},
 		{
 			name: "an edit retiring a playlist file's old version",

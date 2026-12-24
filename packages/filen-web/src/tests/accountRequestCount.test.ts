@@ -597,7 +597,7 @@ const STORAGE_EVENTS: DriveInner[] = [
 	{ type: "fileNew", file: FILE },
 	{ type: "fileArchived", uuid: FILE_UUID, stableUUID: FILE_UUID, newUUID: undefined },
 	{ type: "fileArchiveRestored", currentUuid: FILE_UUID, file: FILE },
-	{ type: "fileDeletedPermanent", uuid: FILE_UUID, stableUUID: undefined },
+	{ type: "fileDeletedPermanent", uuid: FILE_UUID, stableUUID: FILE_UUID, versioned: true },
 	{ type: "folderDeletedPermanent", uuid: PARENT_UUID },
 	{ type: "trashEmpty" },
 	{ type: "deleteAll" },

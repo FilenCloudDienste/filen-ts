@@ -148,7 +148,7 @@ function reportDeleted(app: App, uuid: UuidStr): void {
 	server = server.filter(file => file.uuid !== uuid)
 	app.handlePlaylistsDriveEvent({
 		type: "drive",
-		inner: { type: "fileDeletedPermanent", uuid, stableUUID: testUuid("stable") },
+		inner: { type: "fileDeletedPermanent", uuid, stableUUID: testUuid("stable"), versioned: false },
 		driveMessageId: 0n
 	})
 }

@@ -141,7 +141,7 @@ describe("offline drive events", () => {
 			uuids: ["a"],
 			newName: null
 		})
-		expect(touchOf({ tag: "FileDeletedPermanent", inner: [{ uuid: "a" }] })).toEqual({
+		expect(touchOf({ tag: "FileDeletedPermanent", inner: [{ uuid: "a", versioned: false }] })).toEqual({
 			kind: "items",
 			parents: [],
 			uuids: ["a"],

@@ -515,7 +515,7 @@ export function isPlaylistsDriveEvent(inner: DriveEvent): boolean {
 			return inner.newUUID === undefined && knownPlaylistFileUuids.has(inner.uuid)
 
 		case "fileDeletedPermanent":
-			return inner.stableUUID !== undefined && knownPlaylistFileUuids.has(inner.uuid)
+			return !inner.versioned && knownPlaylistFileUuids.has(inner.uuid)
 
 		case "fileMetadataChanged":
 			return knownPlaylistFileUuids.has(inner.uuid)

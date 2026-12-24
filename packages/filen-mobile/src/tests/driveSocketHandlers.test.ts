@@ -198,7 +198,7 @@ function makeFolderDeletedPermanentEvent(folderUuid: string): DriveSocketEvent {
 }
 
 function makeFileDeletedPermanentEvent(fileUuid: string): DriveSocketEvent {
-	return makeEvent(DriveEvent_Tags.FileDeletedPermanent, { uuid: fileUuid })
+	return makeEvent(DriveEvent_Tags.FileDeletedPermanent, { uuid: fileUuid, versioned: false })
 }
 
 // fileNew / fileRestore / fileArchiveRestored — inner.file is the raw file object

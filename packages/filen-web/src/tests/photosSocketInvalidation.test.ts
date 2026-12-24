@@ -78,7 +78,10 @@ describe("handleDriveEvent — coarse photos invalidation", () => {
 		["folderRestore", () => driveEvt({ type: "folderRestore", dir: mockDir() })],
 		["fileArchived", () => driveEvt({ type: "fileArchived", uuid: testUuid("file"), stableUUID: STABLE_FILE, newUUID: NEW_FILE })],
 		["fileArchiveRestored", () => driveEvt({ type: "fileArchiveRestored", currentUuid: testUuid("old"), file: mockFile() })],
-		["fileDeletedPermanent", () => driveEvt({ type: "fileDeletedPermanent", uuid: testUuid("file"), stableUUID: STABLE_FILE })],
+		[
+			"fileDeletedPermanent",
+			() => driveEvt({ type: "fileDeletedPermanent", uuid: testUuid("file"), stableUUID: STABLE_FILE, versioned: false })
+		],
 		["folderDeletedPermanent", () => driveEvt({ type: "folderDeletedPermanent", uuid: testUuid("dir") })],
 		[
 			"fileMetadataChanged",

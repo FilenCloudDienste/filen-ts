@@ -304,11 +304,11 @@ describe("trashed and deleted items leave the clipboard", () => {
 		const older = narrowItem(rawFile("u0"))
 
 		copyToClipboard([older, DOCS])
-		drive({ type: "fileDeletedPermanent", uuid: testUuid("u0-version"), stableUUID: undefined })
+		drive({ type: "fileDeletedPermanent", uuid: testUuid("u0-version"), stableUUID: testUuid("stable"), versioned: true })
 		expect(uuids()).toEqual([testUuid("u0"), testUuid("docs")])
 
 		// The live head is deleted for good: the version a copy holds goes with its lineage.
-		drive({ type: "fileDeletedPermanent", uuid: testUuid("u1"), stableUUID: STABLE })
+		drive({ type: "fileDeletedPermanent", uuid: testUuid("u1"), stableUUID: STABLE, versioned: false })
 		expect(uuids()).toEqual([testUuid("docs")])
 
 		drive({ type: "folderDeletedPermanent", uuid: testUuid("docs") })

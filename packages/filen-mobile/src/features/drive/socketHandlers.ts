@@ -280,8 +280,8 @@ export async function handleDriveEvent({ event }: { event: DriveSocketEvent }): 
 			})
 			forgetFoundTracks(inner.uuid)
 
-			// Without a stableUuid only an old version went, not the file.
-			if (inner.stableUuid) {
+			// With versioned only an old version went, not the file.
+			if (!inner.versioned) {
 				dropDriveItem(inner.uuid)
 				events.emit("driveFileGone", { uuid: inner.uuid, reason: "deleted", stableUuid: inner.stableUuid })
 			}

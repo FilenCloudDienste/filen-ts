@@ -327,7 +327,7 @@ describe("drive socket handlers — additions", () => {
 
 	it.each([
 		["trashed", { type: "fileTrash", uuid: testUuid("file"), stableUUID: STABLE_FILE, newUUID: undefined }],
-		["deleted", { type: "fileDeletedPermanent", uuid: testUuid("file"), stableUUID: STABLE_FILE }],
+		["deleted", { type: "fileDeletedPermanent", uuid: testUuid("file"), stableUUID: STABLE_FILE, versioned: false }],
 		["moved", { type: "fileMove", file: mockFile({ parent: PARENT_B }) }],
 		[
 			"superseded by a restored version",
@@ -755,20 +755,22 @@ describe("drive socket handlers — removals + selection purge", () => {
 		seedListing(PARENT_A, [item])
 		useDriveStore.setState({ selectedItems: [item] })
 
-		handleDriveEvent(driveEvt({ type: "fileDeletedPermanent", uuid: testUuid("file"), stableUUID: STABLE_FILE }))
+		handleDriveEvent(driveEvt({ type: "fileDeletedPermanent", uuid: testUuid("file"), stableUUID: STABLE_FILE, versioned: false }))
 
 		expect(getListing(PARENT_A)).toEqual([])
 		expect(useDriveStore.getState().selectedItems).toEqual([])
 	})
 
-	it("fileDeletedPermanent WITHOUT stableUUID leaves the live file alone — only an archived version died", () => {
+	it("fileDeletedPermanent of a version leaves the live file alone — only an archived version died", () => {
 		// Its uuid names the deleted VERSION. A listing cached before a content rotation still holds the old
 		// uuid as the live row, so acting on this would make an existing file vanish until the next refetch.
 		const item = narrowItem(mockFile())
 		seedListing(PARENT_A, [item])
 		useDriveStore.setState({ selectedItems: [item] })
 
-		handleDriveEvent(driveEvt({ type: "fileDeletedPermanent", uuid: testUuid("file"), stableUUID: undefined }))
+		handleDriveEvent(
+			driveEvt({ type: "fileDeletedPermanent", uuid: testUuid("file"), stableUUID: testUuid("stable"), versioned: true })
+		)
 
 		expect(getListing(PARENT_A).map(i => i.data.uuid)).toEqual([testUuid("file")])
 		expect(useDriveStore.getState().selectedItems).toHaveLength(1)
@@ -1763,16 +1765,18 @@ describe("drive socket handlers — open-preview reconcile signals", () => {
 	})
 
 	it("fileDeletedPermanent emits a removed signal", () => {
-		expect(captureReconcile({ type: "fileDeletedPermanent", uuid: testUuid("file"), stableUUID: STABLE_FILE })).toEqual([
-			{ type: "removed", uuid: testUuid("file") }
-		])
+		expect(
+			captureReconcile({ type: "fileDeletedPermanent", uuid: testUuid("file"), stableUUID: STABLE_FILE, versioned: false })
+		).toEqual([{ type: "removed", uuid: testUuid("file") }])
 	})
 
-	it("fileDeletedPermanent WITHOUT stableUUID emits nothing — one archived version died, not the file", () => {
+	it("fileDeletedPermanent of a version emits nothing — one archived version died, not the file", () => {
 		// The SDK: "Absent for archived-version-only deletes — never treat the file as gone then." The uuid
 		// names the deleted VERSION; an open preview legitimately still holds a pre-rotation uuid, so a
 		// removal here would close a preview of a file that still exists.
-		expect(captureReconcile({ type: "fileDeletedPermanent", uuid: testUuid("file"), stableUUID: undefined })).toEqual([])
+		expect(
+			captureReconcile({ type: "fileDeletedPermanent", uuid: testUuid("file"), stableUUID: testUuid("stable"), versioned: true })
+		).toEqual([])
 	})
 
 	it("fileArchived emits NO reconcile signal — the file lives on under its version-rotated successor", () => {

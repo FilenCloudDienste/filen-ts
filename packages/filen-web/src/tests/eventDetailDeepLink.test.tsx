@@ -128,7 +128,8 @@ function uploadedEntry(): EventEntry {
 		version: 2,
 		favorited: undefined,
 		timestamp: 0n,
-		currentUuid: undefined
+		currentUuid: undefined,
+		versioned: undefined
 	} as const
 
 	return {

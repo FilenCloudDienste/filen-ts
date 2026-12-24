@@ -190,7 +190,7 @@ describe("the preview's item menu when its file leaves elsewhere", () => {
 		act(() => {
 			handleDriveEvent({
 				type: "drive",
-				inner: { type: "fileDeletedPermanent", uuid: testUuid("a"), stableUUID: testUuid("stable-a") },
+				inner: { type: "fileDeletedPermanent", uuid: testUuid("a"), stableUUID: testUuid("stable-a"), versioned: false },
 				driveMessageId: 0n
 			})
 		})

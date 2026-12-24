@@ -686,7 +686,7 @@ describe("drive listing patches that land during a read", () => {
 
 		listSharedOutRoot.mockImplementationOnce(() => pending.promise)
 		mountFlat("sharedOut")
-		fire({ type: "fileDeletedPermanent", uuid: testUuid("gone"), stableUUID: testUuid("stable-gone") })
+		fire({ type: "fileDeletedPermanent", uuid: testUuid("gone"), stableUUID: testUuid("stable-gone"), versioned: false })
 		pending.resolve({
 			dirs: [],
 			files: [

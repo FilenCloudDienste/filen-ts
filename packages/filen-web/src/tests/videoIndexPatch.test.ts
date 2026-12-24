@@ -122,10 +122,10 @@ describe("socket patches", () => {
 		const { state, heat } = setup()
 
 		// A version-only delete: its uuid is an archived version's, the stable uuid is the lineage's.
-		expect(apply(state, { type: "fileDeletedPermanent", uuid: hexUuid(), stableUUID: heat.uuid }).changed).toBe(false)
+		expect(apply(state, { type: "fileDeletedPermanent", uuid: hexUuid(), stableUUID: heat.uuid, versioned: true }).changed).toBe(false)
 		expect(live(state)).toEqual(["Heat (1995).mkv"])
 
-		expect(apply(state, { type: "fileDeletedPermanent", uuid: heat.uuid, stableUUID: heat.uuid }).changed).toBe(true)
+		expect(apply(state, { type: "fileDeletedPermanent", uuid: heat.uuid, stableUUID: heat.uuid, versioned: false }).changed).toBe(true)
 		expect(state.files.size).toBe(0)
 	})
 
