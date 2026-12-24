@@ -254,6 +254,9 @@ export function jobCardModel(job: DriveJob, context: JobCardContext): JobCardMod
 // re-renders only when one of them changes, not on every progress update.
 export interface JobCancelPrompt {
 	open: boolean
+	// The SDK call has ended, which its last update says while the job still counts as running: the flags
+	// below, read from the phase, no longer tell what the call did. An extract of several calls goes on.
+	ending: boolean
 	kind: DriveJobKind
 	destination: string
 	// A compress whose archive is already saved: stopping now only keeps the originals not yet removed.
@@ -270,6 +273,7 @@ export function jobCancelPrompt(job: DriveJob | undefined): JobCancelPrompt | nu
 
 	return {
 		open: isJobRunning(job) && job.cancelRequest === null,
+		ending: job.phase === "done" || job.phase === "cancelled" || job.phase === "failed",
 		kind: job.kind,
 		destination: job.destination.name,
 		afterArchive: job.kind === "compress" && (job.phase === "verifying" || job.phase === "disposingSources"),

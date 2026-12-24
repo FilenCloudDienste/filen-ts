@@ -1,5 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from "vitest"
-import { QueryClient } from "@tanstack/react-query"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { onlineManager, QueryClient } from "@tanstack/react-query"
 import type { AnyItemWithContext, CopiedTopLevelItem, Dir, File, UserInfo, UuidStr } from "@filen/sdk-rs"
 import type { CopyFailureDTO, CopyReportDTO } from "@/lib/sdk/jobErrors"
 import type { CopyJobEvent } from "@/workers/sdk.worker"
@@ -167,6 +167,10 @@ beforeEach(async () => {
 	useDriveJobsStore.setState({ jobs: {} })
 	queryClient.clear()
 	discardListingPatches()
+})
+
+afterEach(() => {
+	onlineManager.setOnline(true)
 })
 
 describe("runCopyJob", () => {
@@ -1218,6 +1222,30 @@ describe("startCopy and retryFailedCopy", () => {
 		pruneSettledDriveJobs()
 
 		expect(getCopyJob("job")).toBeUndefined()
+	})
+
+	it("starts no retry while offline, keeping the failures and the row for later", async () => {
+		const deps = makeDeps()
+
+		deps.copyItems.mockResolvedValue(copyReport({ failures: [copyFailure("failed")] }))
+		await runCopyJob(deps, request())
+		copyItemsTo.mockReturnValue(new Promise(() => undefined))
+		onlineManager.setOnline(false)
+
+		// Nothing to retry is no reason for the offline toast.
+		expect(retryFailedCopy("unknown")).toBeNull()
+		expect(toastError).not.toHaveBeenCalled()
+
+		expect(retryFailedCopy("job")).toBeNull()
+		expect(toastError).toHaveBeenCalledTimes(1)
+		expect(copyItemsTo).not.toHaveBeenCalled()
+		expect(Object.keys(useDriveJobsStore.getState().jobs)).toEqual(["job"])
+		expect(getCopyJob("job")?.retryable).toHaveLength(1)
+		expect(row()).toBeDefined()
+
+		onlineManager.setOnline(true)
+
+		expect(retryFailedCopy("job")).not.toBeNull()
 	})
 
 	describe("a retry that never gets started", () => {

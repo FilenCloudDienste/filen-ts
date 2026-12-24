@@ -140,7 +140,10 @@ function runningStatus(job: CopyJob): CopyJobStatus {
 
 function cancelledStatus(job: CopyJob): CopyJobStatus {
 	if (job.trashResult === null) {
-		return { kind: "key", key: "transfersCopyCancelledKept" }
+		// The stop asked for the trash but found no new top-level item to move; a file saved as a new version stays.
+		return job.cancelRequest === "trash"
+			? { kind: "key", key: "transfersCopyCancelledTrashed", count: 0 }
+			: { kind: "key", key: "transfersCopyCancelledKept" }
 	}
 
 	if (job.trashResult.failed > 0) {

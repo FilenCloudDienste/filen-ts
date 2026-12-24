@@ -1,5 +1,6 @@
-import { beforeEach, describe, expect, it, vi } from "vitest"
-import { QueryClient } from "@tanstack/react-query"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { onlineManager, QueryClient } from "@tanstack/react-query"
+import { toast } from "sonner"
 import type { CompressCounts, Dir, File, ItemCounts, UserInfo, UuidStr } from "@filen/sdk-rs"
 import type { CompressReportDTO, ExtractReportDTO } from "@/lib/sdk/jobErrors"
 import type { CompressJobEvent, CompressJobUpdate, ExtractJobEvent, ExtractJobUpdate } from "@/workers/sdk.worker"
@@ -303,6 +304,10 @@ beforeEach(() => {
 	]) {
 		mock.mockReset()
 	}
+})
+
+afterEach(() => {
+	onlineManager.setOnline(true)
 })
 
 describe("runCompressJob", () => {
@@ -1247,6 +1252,73 @@ describe("entry points", () => {
 
 			expect(failedEntries(retryId)).toEqual([1, 2, 3])
 		})
+	})
+
+	it("starts no retry of an extract's failures while offline, keeping them, the row and the password for later", async () => {
+		const dir = mockDir("dir-a")
+		const toastError = vi.spyOn(toast, "error")
+
+		extractArchive.mockResolvedValueOnce(
+			extractReport({
+				failures: [
+					{
+						entry: { archive: ARCHIVE.uuid, index: 1 },
+						path: "x/1",
+						destParent: dir.uuid,
+						destName: "1",
+						stage: { type: "upload" },
+						retry: { destination: dir.uuid, destinationDir: dir, base: "x" },
+						error: sdkErrorDTO("Server", "boom")
+					}
+				]
+			})
+		)
+		extractArchiveEntries.mockReturnValue(new Promise(() => undefined))
+
+		const id = startExtract(extractFields(), "pw")
+
+		await vi.waitFor(() => {
+			expect(getJobOf("extract", id)?.outcome.status).toBe("doneWithIssues")
+		})
+
+		onlineManager.setOnline(false)
+
+		expect(retryFailedExtract(id)).toBeNull()
+		expect(toastError).toHaveBeenCalledTimes(1)
+		expect(extractArchiveEntries).not.toHaveBeenCalled()
+		expect(Object.keys(useDriveJobsStore.getState().jobs)).toEqual([id])
+		expect(jobPassword(id)).toBe("pw")
+		expect(row(id)).toBeDefined()
+
+		onlineManager.setOnline(true)
+
+		expect(retryFailedExtract(id)).not.toBeNull()
+	})
+
+	it("reruns no compress while offline, keeping the failed one as it was", async () => {
+		const toastError = vi.spyOn(toast, "error")
+
+		compressItems.mockResolvedValueOnce(compressReport({ archive: undefined, error: sdkErrorDTO("Server", "boom") }))
+
+		const id = startCompress(compressFields({ encrypted: true }), "pw")
+
+		await vi.waitFor(() => {
+			expect(getJobOf("compress", id)?.outcome.status).toBe("failed")
+		})
+
+		compressItems.mockReturnValue(new Promise(() => undefined))
+		onlineManager.setOnline(false)
+
+		expect(rerunCompress(id)).toBeNull()
+		expect(toastError).toHaveBeenCalledTimes(1)
+		expect(compressItems).toHaveBeenCalledTimes(1)
+		expect(Object.keys(useDriveJobsStore.getState().jobs)).toEqual([id])
+		expect(jobPassword(id)).toBe("pw")
+		expect(row(id)).toBeDefined()
+
+		onlineManager.setOnline(true)
+
+		expect(rerunCompress(id)).not.toBeNull()
 	})
 
 	it("reruns a failed compress as a new job with the same request and password", async () => {

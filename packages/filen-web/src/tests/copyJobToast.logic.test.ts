@@ -132,7 +132,11 @@ describe("copyJobStatus", () => {
 			kind: "key",
 			key: "transfersCopyMovingToTrash"
 		})
-		expect(copyJobStatus(job({ ...stopping, created: [] }))).toEqual({ kind: "key", key: "transfersCopyCancelledKept" })
+		expect(copyJobStatus(job({ ...stopping, created: [] }))).toEqual({
+			kind: "key",
+			key: "transfersCopyCancelledTrashed",
+			count: 0
+		})
 		expect(copyJobStatus(job({ ...stopping, created: [], trashResult: { moved: 1, failed: 0 } }))).toEqual({
 			kind: "key",
 			key: "transfersCopyCancelledTrashed",

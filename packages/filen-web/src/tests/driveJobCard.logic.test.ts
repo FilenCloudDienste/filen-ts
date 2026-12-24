@@ -185,6 +185,7 @@ describe("jobCancelPrompt", () => {
 		expect(jobCancelPrompt(undefined)).toBeNull()
 		expect(jobCancelPrompt(copyJob())).toEqual({
 			open: true,
+			ending: false,
 			kind: "copy",
 			destination: "Photos",
 			afterArchive: false,
@@ -192,6 +193,18 @@ describe("jobCancelPrompt", () => {
 		})
 		expect(jobCancelPrompt(extractJob({ cancelRequest: "keep" }))?.open).toBe(false)
 		expect(jobCancelPrompt(compressJob({ outcome: { status: "done" } }))?.open).toBe(false)
+	})
+
+	// The last update carries the phase a call ended in while the job still counts as running.
+	it("tells a job whose current call has ended", () => {
+		for (const phase of ["done", "cancelled", "failed"] as const) {
+			expect(jobCancelPrompt(copyJob({ phase }))).toMatchObject({ open: true, ending: true })
+			expect(jobCancelPrompt(compressJob({ phase }))).toMatchObject({ open: true, ending: true })
+			expect(jobCancelPrompt(extractJob({ phase }))).toMatchObject({ open: true, ending: true })
+		}
+
+		expect(jobCancelPrompt(compressJob({ phase: "disposingSources" }))?.ending).toBe(false)
+		expect(jobCancelPrompt(extractJob({ phase: "disposingSources" }))?.ending).toBe(false)
 	})
 
 	it("tells a compress whose archive is already saved", () => {

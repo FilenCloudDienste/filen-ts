@@ -2,6 +2,7 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
+import { onlineManager } from "@tanstack/react-query"
 import type { CopyFailureDTO, CopyReportDTO } from "@/lib/sdk/jobErrors"
 import "@/lib/i18n"
 
@@ -117,8 +118,72 @@ function renderCard() {
 	return { onDismiss, onHeightChange, onRetried, onShowDirectory }
 }
 
+function failedCopy(failed: CopyFailureDTO[]): Partial<CopyJob> {
+	return {
+		...COPYING,
+		outcome: { status: "doneWithFailures" },
+		retryable: failed,
+		failures: failed.map(({ info }) => ({
+			sourceUuid: info.sourceUuid,
+			sourcePath: info.sourcePath,
+			destName: info.destName,
+			error: info.error
+		}))
+	}
+}
+
 afterEach(() => {
 	cleanup()
+	onlineManager.setOnline(true)
+})
+
+describe("DriveJobToast's retries while offline", () => {
+	it.each([
+		[
+			"a copy's failures",
+			"Retry failed",
+			() => ({ ...createCopyJob("job", { uuid: null, name: "Photos" }, 3), ...failedCopy([failure("a.txt")]) })
+		],
+		[
+			"an extract's failures",
+			"Retry failed",
+			() =>
+				extractJob({
+					outcome: { status: "doneWithIssues" },
+					failures: { items: [extractFailure("dir/a.txt", 0, sdkErrorDTO("Server", "boom"))], omitted: 0 }
+				})
+		],
+		[
+			"a compress that didn't fit",
+			"Try again",
+			() => compressJob({ outcome: { status: "quotaExceeded", neededBytes: null, freeBytes: 0 } })
+		]
+	])("disables the retry of %s, saying why, until back online", (_label, name, job) => {
+		onlineManager.setOnline(false)
+		seedJob(job())
+
+		const { onRetried } = renderCard()
+
+		if (screen.queryByRole("button", { name }) === null) {
+			fireEvent.click(screen.getByRole("button", { name: "Details" }))
+		}
+
+		const retry = screen.getByRole("button", { name })
+
+		expect(retry.getAttribute("aria-disabled")).toBe("true")
+		expect(retry.title).toBe("Unavailable while offline")
+
+		fireEvent.click(retry)
+
+		expect(onRetried).not.toHaveBeenCalled()
+
+		act(() => {
+			onlineManager.setOnline(true)
+		})
+
+		expect(retry.getAttribute("aria-disabled")).toBeNull()
+		expect(retry.title).toBe("")
+	})
 })
 
 describe("DriveJobToast for a copy", () => {
@@ -276,6 +341,23 @@ describe("DriveJobToast for a copy", () => {
 		})
 		expect(onRetried).toHaveBeenCalledTimes(1)
 		expect(onRetried.mock.calls[0]?.[0]).not.toBe("job")
+	})
+
+	it("keeps the file name of a failure deep in the copied directory, and its whole path as the title", () => {
+		const deep = failure("contract-signed.pdf")
+
+		deep.info.sourcePath = "Projects/2026/Customer documents/Contracts/Signed/contract-signed.pdf"
+		seed(failedCopy([deep]))
+		renderCard()
+		fireEvent.click(screen.getByRole("button", { name: "Details" }))
+
+		const path = screen.getByText(/contract-signed\.pdf$/)
+
+		expect(path.textContent.length).toBeLessThan(50)
+		expect(path.textContent).toMatch(/^Projects\/2026/)
+		expect(path.title).toBe(deep.info.sourcePath)
+		// The reason has nowhere else to be read in full.
+		expect(screen.getByText("Upload rejected").className).not.toContain("truncate")
 	})
 
 	// The SDK's message is developer text, in English whatever the language.

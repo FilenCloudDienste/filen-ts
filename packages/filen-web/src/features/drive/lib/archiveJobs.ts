@@ -34,6 +34,7 @@ import type { AnyNormalDir } from "@filen/sdk-rs"
 import { sdkApi } from "@/lib/sdk/client"
 import { i18n } from "@/lib/i18n"
 import { runOp } from "@/lib/actions/outcome"
+import { refuseOffline } from "@/lib/refuseOffline"
 import { asErrorDTO, plainErrorDTO, type ErrorDTO } from "@/lib/sdk/errors"
 import type { CompressReportDTO, ExtractReportDTO } from "@/lib/sdk/jobErrors"
 import type { CompressJobEvent, CompressJobParams, ExtractEntriesJobParams, ExtractJobEvent, ExtractJobParams } from "@/workers/sdk.worker"
@@ -980,6 +981,10 @@ export function retryFailedExtract(jobId: string): string | null {
 		return null
 	}
 
+	if (refuseOffline()) {
+		return null
+	}
+
 	const id = crypto.randomUUID()
 	const { request } = job
 	const streamed = request.formatHint === "tar" || request.formatHint === "single"
@@ -1022,6 +1027,10 @@ export function rerunCompress(jobId: string): string | null {
 	const job = getJobOf("compress", jobId)
 
 	if (job === undefined || isJobRunning(job) || !canRerunCompress(job)) {
+		return null
+	}
+
+	if (refuseOffline()) {
 		return null
 	}
 

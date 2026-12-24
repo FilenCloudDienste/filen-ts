@@ -34,6 +34,7 @@ import { MiddleEllipsis } from "@/components/middleEllipsis"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Button } from "@/components/ui/button"
 import { translatePair } from "@/lib/i18n/translatePair"
+import { useIsOnline } from "@/lib/useIsOnline"
 
 type Line = JobReportLine<ErrorDTO>
 
@@ -315,7 +316,8 @@ function ReportHeading({
 	onToggle: (key: string) => void
 	onRetry: () => void
 }) {
-	const { t } = useTranslation("archive")
+	const { t } = useTranslation(["archive", "common"])
+	const isOnline = useIsOnline()
 
 	return (
 		<div className="flex h-full items-center gap-2">
@@ -339,6 +341,8 @@ function ReportHeading({
 				<Button
 					variant="outline"
 					size="xs"
+					disabled={!isOnline}
+					title={isOnline ? undefined : t("common:offlineActionDisabled")}
 					onClick={onRetry}
 				>
 					<RotateCcwIcon data-icon="inline-start" />

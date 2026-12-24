@@ -12,6 +12,7 @@ import {
 import { sdkApi } from "@/lib/sdk/client"
 import { i18n } from "@/lib/i18n"
 import { runOp } from "@/lib/actions/outcome"
+import { refuseOffline } from "@/lib/refuseOffline"
 import { asErrorDTO, plainErrorDTO, type ErrorDTO } from "@/lib/sdk/errors"
 import type { CopyReportDTO } from "@/lib/sdk/jobErrors"
 import type { CopyJobEvent } from "@/workers/sdk.worker"
@@ -456,6 +457,10 @@ export function retryFailedCopy(jobId: string): string | null {
 	const first = job?.retryable[0]
 
 	if (job === undefined || first === undefined || !canRetryCopy(job)) {
+		return null
+	}
+
+	if (refuseOffline()) {
 		return null
 	}
 

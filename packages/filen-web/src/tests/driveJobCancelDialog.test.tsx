@@ -27,6 +27,20 @@ afterEach(() => {
 	cleanup()
 })
 
+// An exit animation that never ends holds the closing dialog on screen.
+function holdExitAnimation(): () => void {
+	const never = new Promise<never>(() => undefined)
+
+	Object.defineProperty(Element.prototype, "getAnimations", {
+		configurable: true,
+		value: () => [{ finished: never, pending: false, playState: "running" }]
+	})
+
+	return () => {
+		Reflect.deleteProperty(Element.prototype, "getAnimations")
+	}
+}
+
 function ask(): void {
 	act(() => {
 		useDriveJobsStore.getState().setCancelPromptId("job")
@@ -79,6 +93,31 @@ describe("DriveJobCancelDialog for a copy", () => {
 		expect(cancelTransfer).not.toHaveBeenCalled()
 		expect(getDriveJob("job")?.cancelRequest).toBeNull()
 		expect(useDriveJobsStore.getState().cancelPromptId).toBeNull()
+	})
+
+	// The transfers list's row in the Tab order, which the prompt's own default does not come back to.
+	it.each([true, false])("gives focus back to the list when a row's own key opened it, not otherwise (%s)", async fromRow => {
+		render(
+			<>
+				<DriveJobCancelDialog />
+				<div
+					data-transfer-id="job"
+					tabIndex={0}
+				/>
+			</>
+		)
+		act(() => {
+			useDriveJobsStore.getState().setCancelPromptId("job", fromRow)
+		})
+		fireEvent.click(await screen.findByRole("button", { name: "Stop and keep copied items" }))
+		await waitFor(() => {
+			expect(screen.queryByRole("alertdialog")).toBeNull()
+		})
+		await act(async () => {
+			await new Promise(resolve => setTimeout(resolve, 0))
+		})
+
+		expect(document.activeElement?.getAttribute("data-transfer-id") ?? null).toBe(fromRow ? "job" : null)
 	})
 
 	it("never opens for a copy that already ended", () => {
@@ -150,13 +189,7 @@ describe("DriveJobCancelDialog for an extract", () => {
 	})
 
 	it("keeps its own words through the exit animation after a stop, even once the job is gone", async () => {
-		// An exit animation that never ends holds the closing dialog on screen.
-		const never = new Promise<never>(() => undefined)
-
-		Object.defineProperty(Element.prototype, "getAnimations", {
-			configurable: true,
-			value: () => [{ finished: never, pending: false, playState: "running" }]
-		})
+		const release = holdExitAnimation()
 
 		try {
 			seed(extractJob({ phase: "extracting" }))
@@ -171,7 +204,7 @@ describe("DriveJobCancelDialog for an extract", () => {
 			expect(screen.getByText("Stop extracting?")).toBeTruthy()
 			expect(screen.queryByText("Stop copying?")).toBeNull()
 		} finally {
-			Reflect.deleteProperty(Element.prototype, "getAnimations")
+			release()
 		}
 	})
 })
@@ -216,5 +249,83 @@ describe("DriveJobCancelDialog for a compress", () => {
 		})
 
 		expect(screen.queryByRole("alertdialog")).toBeNull()
+	})
+})
+
+describe("DriveJobCancelDialog while its job ends by itself", () => {
+	const SAVED = "The archive is already saved in Photos. Stopping now keeps the originals not yet removed."
+	const NOTHING = "Stopping leaves nothing behind."
+	const REMOVING = "the archive is being removed"
+
+	it.each([
+		["a compress removing its originals", compressJob({ phase: "disposingSources", dispose: "trash" }), SAVED],
+		["a compress keeping its originals", compressJob({ phase: "finishing" }), NOTHING],
+		["an extract removing its archive", extractJob({ phase: "disposingSources", dispose: "trash" }), REMOVING]
+	])("keeps the words and buttons of %s from its last update through the exit animation", async (_label, job, words) => {
+		const release = holdExitAnimation()
+
+		try {
+			seed(job)
+			render(<DriveJobCancelDialog />)
+			ask()
+
+			expect((await screen.findByRole("alertdialog")).textContent).toContain(words)
+
+			const before = document.body.textContent
+
+			act(() => {
+				useDriveJobsStore.setState({ jobs: { job: { ...job, phase: "done" } } })
+			})
+
+			expect(screen.getByRole("alertdialog").textContent).toContain(words)
+			expect(document.body.textContent).toBe(before)
+
+			act(() => {
+				useDriveJobsStore.setState({ jobs: { job: { ...job, phase: "done", outcome: { status: "done" } } } })
+			})
+
+			expect(document.body.textContent).toBe(before)
+		} finally {
+			release()
+		}
+	})
+
+	// An extract of several calls ends one before it starts the next.
+	it("follows the job again once its next call starts", async () => {
+		seed(compressJob({ phase: "finishing" }))
+		render(<DriveJobCancelDialog />)
+		ask()
+
+		const dialog = await screen.findByRole("alertdialog")
+
+		act(() => {
+			useDriveJobsStore.getState().update("compress", "job", job => ({ ...job, phase: "failed" }))
+		})
+
+		expect(dialog.textContent).toContain(NOTHING)
+
+		act(() => {
+			useDriveJobsStore.getState().update("compress", "job", job => ({ ...job, phase: "verifying" }))
+		})
+
+		expect(dialog.textContent).toContain(SAVED)
+	})
+
+	it("opens with the job's own words when it is asked for as a call ends", async () => {
+		seed(extractJob({ phase: "extracting" }))
+		render(<DriveJobCancelDialog />)
+		ask()
+		fireEvent.click(await screen.findByRole("button", { name: "Continue extracting" }))
+
+		await waitFor(() => {
+			expect(screen.queryByRole("alertdialog")).toBeNull()
+		})
+
+		act(() => {
+			useDriveJobsStore.getState().put(compressJob({ phase: "done" }))
+		})
+		ask()
+
+		expect((await screen.findByRole("alertdialog")).textContent).toContain("Stop compressing?")
 	})
 })

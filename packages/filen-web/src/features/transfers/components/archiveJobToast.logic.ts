@@ -252,7 +252,10 @@ function extractTrashedStatus(job: ExtractJob): ArchiveJobKeyStatus | undefined 
 
 function extractCancelledStatus(job: ExtractJob): ArchiveJobKeyStatus {
 	if (job.trashResult === null) {
-		return { kind: "key", key: "transfersExtractCancelledKept" }
+		// The stop asked for the trash but found no new top-level item to move; a file saved as a new version stays.
+		return job.cancelRequest === "trash"
+			? { kind: "key", key: "transfersExtractCancelledTrashed", count: 0 }
+			: { kind: "key", key: "transfersExtractCancelledKept" }
 	}
 
 	if (job.trashResult.failed > 0) {

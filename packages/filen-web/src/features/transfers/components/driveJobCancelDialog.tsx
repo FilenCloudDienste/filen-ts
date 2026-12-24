@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next"
 import { useShallow } from "zustand/shallow"
 import { requestJobCancel, type JobStopMode } from "@/features/transfers/lib/control"
 import { useDriveJobsStore } from "@/features/transfers/store/useDriveJobsStore"
+import { rowPromptFocus } from "@/features/transfers/lib/rowKeys.logic"
 import { jobCancelPrompt, type JobCancelPrompt } from "@/features/transfers/components/driveJobCard.logic"
 import {
 	AlertDialog,
@@ -29,15 +30,17 @@ export function DriveJobCancelDialog() {
 	const prompt = useDriveJobsStore(
 		useShallow(state => jobCancelPrompt(state.cancelPromptId === null ? undefined : state.jobs[state.cancelPromptId]))
 	)
-	// The last prompt shown keeps its words through the exit animation, after a stop clears the id or the
-	// settled job leaves the store. `prompt` is stable while unchanged, so this sets state only on a change.
+	// The last prompt shown keeps its words from the job's last update through the exit animation, whether a
+	// stop clears the id, the job settles or it leaves the store; dropped once that ends. `prompt` is stable
+	// while unchanged, so this sets state only on a change.
 	const [shown, setShown] = useState<JobCancelPrompt | null>(prompt)
+	const live = prompt !== null && prompt.open && !prompt.ending
 
-	if (prompt !== null && prompt !== shown) {
+	if (live && prompt !== shown) {
 		setShown(prompt)
 	}
 
-	const view = prompt ?? shown
+	const view = live ? prompt : (shown ?? prompt)
 	const destination = view?.destination ?? ""
 
 	function close(): void {
@@ -98,13 +101,17 @@ export function DriveJobCancelDialog() {
 				}
 			}}
 			onOpenChangeComplete={opened => {
-				// A job that ended by itself closed the prompt; its id must not reopen it for a rerun.
-				if (!opened && jobId !== null && useDriveJobsStore.getState().cancelPromptId === jobId) {
-					close()
+				if (!opened) {
+					setShown(null)
+
+					// A job that ended by itself closed the prompt; its id must not reopen it for a rerun.
+					if (jobId !== null && useDriveJobsStore.getState().cancelPromptId === jobId) {
+						close()
+					}
 				}
 			}}
 		>
-			<AlertDialogContent>
+			<AlertDialogContent finalFocus={() => rowPromptFocus(useDriveJobsStore.getState().cancelPromptFromRow)}>
 				<AlertDialogHeader>
 					<AlertDialogTitle>{content.title}</AlertDialogTitle>
 					<AlertDialogDescription>{content.body}</AlertDialogDescription>

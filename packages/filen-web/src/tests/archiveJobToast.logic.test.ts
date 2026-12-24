@@ -252,6 +252,18 @@ describe("extractJobStatus", () => {
 		)
 	})
 
+	it("never says a stop that asked for the trash kept something, even before anything was extracted", () => {
+		expect(extractJobStatus(extractJob({ outcome: { status: "cancelled" }, cancelRequest: "trash" }))).toEqual({
+			kind: "key",
+			key: "transfersExtractCancelledTrashed",
+			count: 0
+		})
+		expect(extractJobStatus(extractJob({ outcome: { status: "cancelled" }, cancelRequest: "keep" }))).toEqual({
+			kind: "key",
+			key: "transfersExtractCancelledKept"
+		})
+	})
+
 	it("says the extracted items are moving to the trash until that settles", () => {
 		expect(
 			extractJobStatus(

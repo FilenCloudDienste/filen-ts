@@ -28,6 +28,8 @@ import { errorLabelOr } from "@/lib/i18n/errorLabel"
 import { Button } from "@/components/ui/button"
 import { Progress } from "@/components/ui/progress"
 import { translatePair } from "@/lib/i18n/translatePair"
+import { useIsOnline } from "@/lib/useIsOnline"
+import { MiddleEllipsis } from "@/components/middleEllipsis"
 
 export interface DriveJobToastProps {
 	jobId: string
@@ -319,7 +321,8 @@ function JobResultActions({
 	onRetried: (retryJobId: string) => void
 	onShowDirectory: (item: DriveItem) => void
 }) {
-	const { t } = useTranslation("transfers")
+	const { t } = useTranslation(["transfers", "common"])
+	const isOnline = useIsOnline()
 	const { showDirectory } = actions
 	const jobId = job.id
 
@@ -367,6 +370,8 @@ function JobResultActions({
 				<Button
 					variant="outline"
 					size="xs"
+					disabled={!isOnline}
+					title={isOnline ? undefined : t("common:offlineActionDisabled")}
 					onClick={() => {
 						const retryJobId = rerunCompress(jobId)
 
@@ -383,6 +388,8 @@ function JobResultActions({
 				<Button
 					variant="outline"
 					size="xs"
+					disabled={!isOnline}
+					title={isOnline ? undefined : t("common:offlineActionDisabled")}
 					onClick={() => {
 						const retryJobId = retryFailedExtract(jobId)
 
@@ -400,7 +407,8 @@ function JobResultActions({
 }
 
 function JobDetails({ job, model, onRetried }: { job: DriveJob; model: JobCardModel; onRetried: (retryJobId: string) => void }) {
-	const { t } = useTranslation("transfers")
+	const { t } = useTranslation(["transfers", "common"])
+	const isOnline = useIsOnline()
 	const { active, failures, moreFailures } = model.details
 	const { notes } = model
 
@@ -446,8 +454,14 @@ function JobDetails({ job, model, onRetried }: { job: DriveJob; model: JobCardMo
 								key={failure.key}
 								className="flex flex-col"
 							>
-								<span className="truncate">{failure.path}</span>
-								<span className="truncate text-destructive">
+								{/* The end names the file, so it gets most of what fits the card. */}
+								<MiddleEllipsis
+									value={failure.path}
+									start={14}
+									end={30}
+									className="truncate"
+								/>
+								<span className="wrap-anywhere text-destructive">
 									{errorLabelOr(failure.error, t("transfersCopyErrorGeneric"))}
 								</span>
 							</li>
@@ -461,6 +475,8 @@ function JobDetails({ job, model, onRetried }: { job: DriveJob; model: JobCardMo
 							variant="outline"
 							size="xs"
 							className="self-start"
+							disabled={!isOnline}
+							title={isOnline ? undefined : t("common:offlineActionDisabled")}
 							onClick={() => {
 								const retryJobId = retryFailedCopy(job.id)
 

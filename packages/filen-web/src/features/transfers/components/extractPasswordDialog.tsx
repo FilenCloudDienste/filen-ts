@@ -79,6 +79,7 @@ function ExtractPasswordForm({ prompt, open }: { prompt: PasswordPrompt; open: b
 
 	function close(): void {
 		setPassword("")
+		setRevealed(false)
 		closePasswordPrompt()
 	}
 

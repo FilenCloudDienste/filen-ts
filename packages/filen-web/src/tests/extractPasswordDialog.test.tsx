@@ -115,6 +115,33 @@ describe("ExtractPasswordDialog", () => {
 		expect(screen.getByLabelText<HTMLInputElement>("Password").value).toBe("")
 	})
 
+	it.each([
+		["a wrong password", "Extract"],
+		["a dismissal", "Cancel"]
+	])("masks the password again when it reopens after %s", async (_label, button) => {
+		render(<ExtractPasswordDialog />)
+		waiting("a")
+		await screen.findByRole("dialog")
+		typePassword()
+		fireEvent.click(screen.getByRole("button", { name: "Show password" }))
+
+		expect(screen.getByRole("button", { name: "Hide password" })).toBeTruthy()
+
+		fireEvent.click(screen.getByRole("button", { name: button }))
+		await waitFor(() => {
+			expect(screen.queryByRole("dialog")).toBeNull()
+		})
+
+		act(() => {
+			settle("a", "wrongPassword")
+			promptExtractPassword("a")
+		})
+		await screen.findByRole("dialog")
+
+		expect(screen.getByRole("button", { name: "Show password" })).toBeTruthy()
+		expect(screen.queryByRole("button", { name: "Hide password" })).toBeNull()
+	})
+
 	it("hands the prompt to the next archive waiting once dismissed, leaving the dismissed one as it was", async () => {
 		render(<ExtractPasswordDialog />)
 		waiting("a", "b")

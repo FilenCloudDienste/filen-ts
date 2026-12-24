@@ -3,6 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { mockViewportHeight } from "@/tests/support/viewport"
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
+import { onlineManager } from "@tanstack/react-query"
 import "@/lib/i18n"
 
 const { retryFailedExtract, hideJobToast, showJobToast, navigate } = vi.hoisted(() => ({
@@ -54,6 +55,7 @@ beforeEach(() => {
 
 afterEach(() => {
 	cleanup()
+	onlineManager.setOnline(true)
 })
 
 describe("JobReportDialog", () => {
@@ -114,6 +116,34 @@ describe("JobReportDialog", () => {
 		expect(useDriveJobsStore.getState().reportJobId).toBeNull()
 		expect(hideJobToast).toHaveBeenCalledWith("job")
 		expect(showJobToast).toHaveBeenCalledWith("retry")
+	})
+
+	it("disables the retry while offline, saying why, and leaves the report open", async () => {
+		mockListViewport()
+		onlineManager.setOnline(false)
+		seed(
+			extractJob({
+				outcome: { status: "doneWithIssues" },
+				failures: { items: [extractFailure("a.txt", 0, ERROR)], omitted: 0 }
+			})
+		)
+		render(<JobReportDialog />)
+		open()
+
+		const retry = within(await screen.findByRole("dialog")).getByRole("button", { name: "Retry failed" })
+
+		expect(retry.getAttribute("aria-disabled")).toBe("true")
+		expect(retry.title).toBe("Unavailable while offline")
+
+		fireEvent.click(retry)
+
+		expect(retryFailedExtract).not.toHaveBeenCalled()
+
+		act(() => {
+			onlineManager.setOnline(true)
+		})
+
+		expect(retry.getAttribute("aria-disabled")).toBeNull()
 	})
 
 	it("offers no retry for failures that cannot go anywhere again", async () => {
