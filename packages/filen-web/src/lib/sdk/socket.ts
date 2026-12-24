@@ -126,8 +126,11 @@ export function wakeSocket(reason: SocketReconnectReason): void {
 
 class SocketBridge {
 	private started = false
-	// The Comlink.proxy handed to the worker. Held so it is not GC'd while the worker's ListenerHandle
-	// still references it; a plain wrapping fn, same idiom as the upload/download onProgress proxies.
+	// Between start() and stop(), a failed subscription included: the shell wants the socket.
+	private wanted = false
+	// The Comlink.proxy handed to the worker, one per subscription: only the held one's events and outcome count. Held
+	// so it is not GC'd while the worker's ListenerHandle still references it; a plain wrapping fn, same idiom as the
+	// upload/download onProgress proxies.
 	private proxied: StoredHandler | null = null
 	private readonly startedListeners = new Set<() => void>()
 
@@ -139,18 +142,45 @@ class SocketBridge {
 			return
 		}
 
-		this.started = true
-		this.proxied = Comlink.proxy(dispatch)
-		this.startedChanged()
+		this.wanted = true
+
+		await this.subscribe()
+	}
+
+	// The worker's live client was replaced, which freed the subscription with the old one: subscribes on the new
+	// client. The handlers hear of a drop first, so the authSuccess that follows reads what the gap missed.
+	public async restart(): Promise<void> {
+		if (!this.wanted) {
+			return
+		}
+
+		dispatch({ type: "reconnecting" })
+
+		await this.subscribe()
+	}
+
+	private async subscribe(): Promise<void> {
+		const proxied = Comlink.proxy((event: SocketEvent) => {
+			if (this.proxied === proxied) {
+				dispatch(event)
+			}
+		})
+
+		this.proxied = proxied
+		this.setStarted(true)
 
 		try {
-			await sdkApi.subscribeToSocket(this.proxied)
+			await sdkApi.subscribeToSocket(proxied)
 		} catch (e) {
+			// Replaced or stopped meanwhile.
+			if (this.proxied !== proxied) {
+				return
+			}
+
 			// Roll back so a later start() can retry; the worker frees any half-made handle on the next
 			// subscribe/logout.
-			this.started = false
 			this.proxied = null
-			this.startedChanged()
+			this.setStarted(false)
 
 			log.error("socket", "subscribeToSocket failed", e)
 		}
@@ -160,13 +190,14 @@ class SocketBridge {
 	// then drops the held proxy so it can be collected — the worker has freed its ListenerHandle and will
 	// not invoke the callback again. Safe to call when never started.
 	public async stop(): Promise<void> {
+		this.wanted = false
+
 		if (!this.started) {
 			return
 		}
 
-		this.started = false
 		this.proxied = null
-		this.startedChanged()
+		this.setStarted(false)
 		socketDropped()
 		timeline.reset()
 
@@ -191,7 +222,13 @@ class SocketBridge {
 		}
 	}
 
-	private startedChanged(): void {
+	private setStarted(started: boolean): void {
+		if (this.started === started) {
+			return
+		}
+
+		this.started = started
+
 		for (const listener of this.startedListeners) {
 			listener()
 		}

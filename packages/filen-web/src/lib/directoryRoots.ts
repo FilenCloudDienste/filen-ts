@@ -4,6 +4,7 @@ import type { SocketEvent } from "@filen/sdk-rs"
 import { sdkApi } from "@/lib/sdk/client"
 import { runOp } from "@/lib/actions/outcome"
 import { registerSocketHandler } from "@/lib/sdk/socket"
+import { registerSocketRecovery } from "@/lib/sdk/socketRecovery"
 import { DOT_FILEN_DIR_NAME } from "@/lib/dotFilen"
 import { queryClient } from "@/queries/client"
 import { queryNow } from "@/queries/queryNow"
@@ -16,7 +17,8 @@ export const DIRECTORY_ROOT_CHAIN_KEY_PREFIX = ["drive", "rootChain"] as const
 export type DirectoryRootChain = { uuid: string; name: string }[] | null
 
 // Chains resolved this session. One restored from disk serves at once (offline too) and is resolved again once,
-// as the drive may have changed while the app was closed; after that the socket keeps it current.
+// as the drive may have changed while the app was closed; after that the socket keeps it current, and a gap in its
+// events marks every held chain stale (markDirectoryRootChainsMissed).
 const resolvedThisSession = new Set<string>()
 
 // A directory's chain from the drive root down to itself (names for a path, uuids to open it in the drive); null
@@ -54,9 +56,10 @@ export function useDirectoryRootChains(uuids: readonly string[], enabled: boolea
 	})
 }
 
-// Module-level, so the combined array is only rebuilt when a chain changes.
+// Module-level, so the combined array is only rebuilt when a chain changes. A chain whose re-read failed stays the held
+// one; null only when nothing is held.
 function chainsOf(results: UseQueryResult<DirectoryRootChain>[]): (DirectoryRootChain | undefined)[] {
-	return results.map(result => (result.status === "error" ? null : result.data))
+	return results.map(result => (result.status === "error" && result.data === undefined ? null : result.data))
 }
 
 function rootChain(uuid: string): Promise<DirectoryRootChain> {
@@ -181,7 +184,35 @@ export function forgetDirectoryRootChains(event: DriveSocketEvent): void {
 	}
 }
 
+// A directory event may have gone missing: a chain is read again on its next use.
+function markDirectoryRootChainsMissed(): void {
+	void queryClient.invalidateQueries({
+		queryKey: DIRECTORY_ROOT_CHAIN_KEY_PREFIX,
+		refetchType: "none"
+	})
+}
+
+// A drop ended: the shown chains are read again, unless the network's return has just read them, and the others marked
+// (one may have been read during the drop).
+function rereadDirectoryRootChains(networkReturned: boolean): void {
+	void queryClient.invalidateQueries(
+		networkReturned
+			? { queryKey: DIRECTORY_ROOT_CHAIN_KEY_PREFIX, type: "inactive", refetchType: "none" }
+			: { queryKey: DIRECTORY_ROOT_CHAIN_KEY_PREFIX }
+	)
+}
+
 // Called once by the authed shell's socket host.
 export function registerDirectoryRootSocketHandlers(): () => void {
-	return registerSocketHandler("drive", forgetDirectoryRootChains)
+	const unregister = [
+		registerSocketHandler("drive", forgetDirectoryRootChains),
+		registerSocketHandler("driveMalformed", markDirectoryRootChainsMissed),
+		registerSocketRecovery({ dropped: markDirectoryRootChainsMissed, recovered: rereadDirectoryRootChains })
+	]
+
+	return () => {
+		for (const off of unregister) {
+			off()
+		}
+	}
 }

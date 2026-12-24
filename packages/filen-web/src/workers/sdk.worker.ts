@@ -336,10 +336,14 @@ function jobControls(jobId: string): JobControls {
 // The single realtime socket listener for the app's lifetime — the wasm handle returned by
 // addEventListener, kept module-level like the transfer registries above. The SDK owns the socket's
 // own reconnect (it emits "reconnecting"/"authSuccess" SocketEvents through this same listener; the
-// handle survives those internal reconnects, so there is NO re-subscription machinery here). Tied to
-// the live client: freed in releaseClient/adoptClient so a listener from a torn-down session never
-// dangles. `.free()` is the wasm disposal (ListenerHandle, not the uniffi `.uniffiDestroy()`).
+// handle survives those internal reconnects, so there is NO re-subscription machinery here; once another
+// client is made live, the page subscribes again, SocketBridge.restart). Tied to the live client: freed in
+// releaseClient/adoptClient so a listener from a torn-down session never dangles. `.free()` is the wasm
+// disposal (ListenerHandle, not the uniffi `.uniffiDestroy()`).
 let socketListener: ListenerHandle | null = null
+
+// Counts subscribeToSocket and unsubscribeFromSocket calls: an earlier call's late handle is freed, its events dropped.
+let socketSubscription = 0
 
 // Free the live socket listener, if any. Idempotent. Shared by unsubscribeFromSocket and by the
 // client-lifecycle paths (releaseClient/adoptClient) so a session teardown/swap can never leave a
@@ -1127,6 +1131,12 @@ function requireClient(): Client {
 // guarantees a fresh session never reads a prior account's cached directories/names — including
 // the injectClient case, which can adopt a new client without an explicit logout ever running.
 function adoptClient(next: Client): void {
+	if (socketListener !== null) {
+		// Nothing keeps a walk or the Videos index current until the page subscribes on `next`: a gap like any drop.
+		walkCoordinator.invalidate()
+		videoIndex.onSocketEvent({ type: "reconnecting" })
+	}
+
 	freeSocketListener() // a listener bound to the outgoing client must not outlive it
 	// Archive readers and their leases name the outgoing account's archives.
 	clearEntryReaders()
@@ -3919,7 +3929,8 @@ const api = {
 			return [{ uuid, name: "" }]
 		}
 
-		const dir = await resolveOwnedDir(c, uuid)
+		// Its own name and parent come from this copy: one cached before a gap in the events may be out of date.
+		const dir = await (isNameUnverified(uuid) ? readOwnedDir(c, uuid) : resolveOwnedDir(c, uuid))
 
 		if (dir === undefined || dir.parent === "trash") {
 			return null
@@ -3945,12 +3956,17 @@ const api = {
 	// `{ onEvent }` object + `.uniffiDestroy()` mobile uses — that shape does not exist on wasm.
 	async subscribeToSocket(onEvent: (event: SocketEvent) => void): Promise<void> {
 		const c = requireClient()
+		const subscription = ++socketSubscription
 
 		freeSocketListener()
 
 		let sawReconnecting = false
 
-		socketListener = await c.addEventListener(event => {
+		const listener = await c.addEventListener(event => {
+			if (subscription !== socketSubscription) {
+				return
+			}
+
 			// The worker's own consumers first: a walk begun before a drive event can't be shared after it, and
 			// the Videos index patches itself before the main thread hears of the event.
 			if (
@@ -3981,9 +3997,19 @@ const api = {
 			videoIndex.onSocketEvent(event)
 			onEvent(event)
 		}, null)
+
+		// It resolves only once connected: subscribed again, unsubscribed or on another client by now.
+		if (subscription !== socketSubscription || client !== c) {
+			listener.free()
+
+			return
+		}
+
+		socketListener = listener
 	},
 	// Tears the subscription down (logout, before the client is released). A no-op once already freed.
 	unsubscribeFromSocket(): void {
+		socketSubscription++
 		freeSocketListener()
 	},
 	// Cuts a reconnect backoff pause short. The SDK ignores it while the socket is connected or connecting

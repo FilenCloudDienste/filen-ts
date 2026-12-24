@@ -18,6 +18,7 @@ function harness(overrides: Partial<SessionEndedDeps> = {}) {
 		liveApiKey: vi.fn(() => Promise.resolve<string | null>("key")),
 		persistedApiKey: vi.fn(() => Promise.resolve<string | null>("key")),
 		adoptPersisted: vi.fn(() => Promise.resolve(true)),
+		restartSocket: vi.fn(),
 		wait: vi.fn(() => Promise.resolve()),
 		signOut: vi.fn(() => Promise.resolve()),
 		...overrides
@@ -94,6 +95,56 @@ describe("createSessionEndedCheck", () => {
 		await check()
 
 		expect(deps.adoptPersisted).toHaveBeenCalledTimes(1)
+		expect(deps.signOut).not.toHaveBeenCalled()
+	})
+
+	it("starts the realtime socket again on the session it took, and only then", async () => {
+		const probe = vi.fn<() => Promise<boolean>>().mockRejectedValueOnce(ENDED).mockResolvedValue(true)
+		const adopted = harness({ probe, persistedApiKey: () => Promise.resolve("new-key") })
+
+		await adopted.check()
+
+		expect(adopted.deps.restartSocket).toHaveBeenCalledTimes(1)
+
+		for (const kept of [
+			harness({ probe: () => Promise.resolve(true) }),
+			harness({ persistedApiKey: () => Promise.resolve("new-key") })
+		]) {
+			await kept.check()
+
+			expect(kept.deps.restartSocket).not.toHaveBeenCalled()
+		}
+	})
+
+	it("starts the realtime socket again when the session it took works only at the second try", async () => {
+		let liveKey = "key"
+		const probe = vi.fn<() => Promise<boolean>>().mockRejectedValueOnce(ENDED).mockRejectedValueOnce(ENDED).mockResolvedValue(true)
+		const { deps, check } = harness({
+			probe,
+			liveApiKey: () => Promise.resolve(liveKey),
+			persistedApiKey: () => Promise.resolve("new-key"),
+			adoptPersisted: () => {
+				liveKey = "new-key"
+
+				return Promise.resolve(true)
+			}
+		})
+
+		await check()
+		// A later report finds the session working and the socket already started.
+		await check()
+
+		expect(deps.restartSocket).toHaveBeenCalledTimes(1)
+		expect(deps.signOut).not.toHaveBeenCalled()
+	})
+
+	it("starts the realtime socket again when the network went before the session it took was proven", async () => {
+		const isOnline = vi.fn().mockReturnValueOnce(true).mockReturnValue(false)
+		const { deps, check } = harness({ isOnline, persistedApiKey: () => Promise.resolve("new-key") })
+
+		await check()
+
+		expect(deps.restartSocket).toHaveBeenCalledTimes(1)
 		expect(deps.signOut).not.toHaveBeenCalled()
 	})
 

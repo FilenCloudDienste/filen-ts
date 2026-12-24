@@ -3,6 +3,7 @@ import { asErrorDTO } from "@/lib/sdk/errors"
 import { sdkApi } from "@/lib/sdk/client"
 import { readPersistedSession, resumeSession } from "@/lib/sdk/session"
 import { setSessionSuspectListener } from "@/lib/sdk/sessionHealth"
+import { socketBridge } from "@/lib/sdk/socket"
 import { readSignOutPending } from "@/lib/signOutPending"
 import { writeSessionEndedNote } from "@/lib/sessionEndedNote"
 import { performLogout } from "@/features/shell/lib/performLogout"
@@ -21,6 +22,8 @@ export interface SessionEndedDeps {
 	persistedApiKey: () => Promise<string | null>
 	// Injects the persisted session in place of the live one; false when it could not.
 	adoptPersisted: () => Promise<boolean>
+	// Subscribes the realtime socket on the adopted session. Not waited for: that would last until it is connected.
+	restartSocket: () => void
 	wait: (ms: number) => Promise<void>
 	signOut: () => Promise<void>
 }
@@ -42,17 +45,15 @@ async function probeOutcome(deps: SessionEndedDeps): Promise<ProbeOutcome> {
 async function adoptRotatedKey(deps: SessionEndedDeps): Promise<boolean> {
 	const [persisted, live] = await Promise.all([deps.persistedApiKey(), deps.liveApiKey()])
 
-	if (persisted === null || live === null || persisted === live || !(await deps.adoptPersisted())) {
-		return false
-	}
-
-	return (await probeOutcome(deps)) !== "ended"
+	return persisted !== null && live !== null && persisted !== live && (await deps.adoptPersisted())
 }
 
 export function createSessionEndedCheck(deps: SessionEndedDeps): () => Promise<void> {
 	let running = false
 	let reports = 0
 	let ended = false
+	// A session was adopted, which freed the socket's subscription, and the socket was not started again yet.
+	let socketLost = false
 
 	// True once it signed out.
 	async function checkOnce(): Promise<boolean> {
@@ -65,8 +66,16 @@ export function createSessionEndedCheck(deps: SessionEndedDeps): () => Promise<v
 				await deps.wait(SESSION_RECHECK_MS)
 			}
 
-			if ((await probeOutcome(deps)) !== "ended" || (await adoptRotatedKey(deps))) {
+			if ((await probeOutcome(deps)) !== "ended") {
 				return false
+			}
+
+			if (await adoptRotatedKey(deps)) {
+				socketLost = true
+
+				if ((await probeOutcome(deps)) !== "ended") {
+					return false
+				}
 			}
 		}
 
@@ -100,6 +109,12 @@ export function createSessionEndedCheck(deps: SessionEndedDeps): () => Promise<v
 				seen = reports
 				signedOut = await checkOnce()
 			} while (!signedOut && reports !== seen)
+
+			// Only now: the adopted session may be refused at first and work a moment later.
+			if (!signedOut && socketLost) {
+				socketLost = false
+				deps.restartSocket()
+			}
 		} finally {
 			running = false
 		}
@@ -126,6 +141,9 @@ const liveDeps: SessionEndedDeps = {
 		} catch {
 			return false
 		}
+	},
+	restartSocket: () => {
+		void socketBridge.restart()
 	},
 	wait: ms =>
 		new Promise(resolve => {

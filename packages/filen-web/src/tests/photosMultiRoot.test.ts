@@ -1,16 +1,19 @@
 // @vitest-environment jsdom
 
-import { beforeEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { act, renderHook, waitFor } from "@testing-library/react"
 import { onlineManager, type QueryClient, type QueryKey } from "@tanstack/react-query"
-import type { File, NormalDirsAndFiles, UuidStr } from "@filen/sdk-rs"
+import type { File, NormalDirsAndFiles, SocketEvent, UuidStr } from "@filen/sdk-rs"
 
-const { listPhotosRecursive, directoryRootChain } = vi.hoisted(() => ({
+const { subscribeToSocket, listPhotosRecursive, directoryRootChain } = vi.hoisted(() => ({
+	subscribeToSocket: vi.fn<(onEvent: (event: SocketEvent) => void) => Promise<void>>(() => Promise.resolve()),
 	listPhotosRecursive: vi.fn<(rootUuid: string) => Promise<NormalDirsAndFiles>>(),
 	directoryRootChain: vi.fn<(uuid: string) => Promise<{ uuid: string; name: string }[] | null>>()
 }))
 
-vi.mock("@/lib/sdk/client", () => ({ sdkApi: { listPhotosRecursive, directoryRootChain } }))
+vi.mock("@/lib/sdk/client", () => ({
+	sdkApi: { listPhotosRecursive, directoryRootChain, subscribeToSocket, unsubscribeFromSocket: () => Promise.resolve() }
+}))
 vi.mock("@/queries/client", async () => ({ queryClient: (await import("@/tests/testQueryClient")).createTestQueryClient() }))
 // Disk rows are out of reach here: the removal is recorded, and the memory half done for real.
 const { removedFromDisk } = vi.hoisted(() => ({ removedFromDisk: [] as unknown[] }))
@@ -32,7 +35,8 @@ import {
 	type PhotosListing
 } from "@/features/photos/queries/photos"
 import { DIRECTORY_NOT_FOUND_PREFIX } from "@/lib/sdk/errors"
-import { directoryRootChainQueryOptions } from "@/lib/directoryRoots"
+import { directoryRootChainQueryOptions, registerDirectoryRootSocketHandlers, useDirectoryRootChains } from "@/lib/directoryRoots"
+import { socketBridge } from "@/lib/sdk/socket"
 import { mergePhotosByCaptureDesc, sortPhotosByCaptureDesc, type PhotoItem } from "@/features/photos/lib/captureSort"
 import { narrowItem } from "@/features/drive/lib/item"
 import { testUuid } from "@/tests/support/uuid"
@@ -306,6 +310,142 @@ describe("the photos timeline over several directories", () => {
 		await queryClient.query(directoryRootChainQueryOptions(restored))
 
 		expect(directoryRootChain).toHaveBeenCalledTimes(1)
+	})
+
+	describe("after a gap in the socket's events", () => {
+		// Its parent renamed during the gap.
+		const RENAMED = [
+			{ uuid: DRIVE, name: "" },
+			{ uuid: PICS, name: "Renamed" },
+			{ uuid: INNER, name: "2024" }
+		]
+		let unregister: () => void = () => undefined
+
+		function emit(event: SocketEvent): void {
+			subscribeToSocket.mock.calls.at(-1)?.[0](event)
+		}
+
+		beforeEach(async () => {
+			unregister = registerDirectoryRootSocketHandlers()
+			await socketBridge.start()
+		})
+
+		afterEach(async () => {
+			unregister()
+			await socketBridge.stop()
+		})
+
+		it("reads a chain again on its next use, and nothing before that", async () => {
+			const missed: SocketEvent[] = [
+				{ type: "reconnecting" },
+				{ type: "driveMalformed", driveMessageId: 1n, error: "x" } as Extract<SocketEvent, { type: "driveMalformed" }>
+			]
+
+			await queryClient.query(directoryRootChainQueryOptions(INNER))
+
+			for (const event of missed) {
+				directoryRootChain.mockClear()
+				emit(event)
+
+				expect(directoryRootChain).not.toHaveBeenCalled()
+
+				await queryClient.query(directoryRootChainQueryOptions(INNER))
+				await queryClient.query(directoryRootChainQueryOptions(INNER))
+
+				expect(directoryRootChain).toHaveBeenCalledTimes(1)
+			}
+		})
+
+		it("reads the shown chains again once the drop ends, the others on their next use, and none on a first connect", async () => {
+			const view = renderHook(() => useDirectoryRootChains([INNER], true), { wrapper })
+
+			await waitFor(() => {
+				expect(view.result.current).toEqual([CHAINS[INNER]])
+			})
+			await queryClient.query(directoryRootChainQueryOptions(OTHER))
+
+			directoryRootChain.mockClear()
+			act(() => {
+				emit({ type: "authSuccess" })
+			})
+
+			expect(directoryRootChain).not.toHaveBeenCalled()
+
+			directoryRootChain.mockImplementation(uuid => Promise.resolve(uuid === INNER ? RENAMED : (CHAINS[uuid] ?? null)))
+			act(() => {
+				emit({ type: "reconnecting" })
+			})
+			// Read during the drop: what changed after it was missed too.
+			await queryClient.query(directoryRootChainQueryOptions(OTHER))
+			directoryRootChain.mockClear()
+			act(() => {
+				emit({ type: "authSuccess" })
+			})
+
+			await waitFor(() => {
+				expect(view.result.current).toEqual([RENAMED])
+			})
+			expect(directoryRootChain.mock.calls).toEqual([[INNER]])
+
+			await queryClient.query(directoryRootChainQueryOptions(OTHER))
+
+			expect(directoryRootChain).toHaveBeenCalledTimes(2)
+		})
+
+		it("reads the shown chains once when the network returns just before the socket", async () => {
+			const view = renderHook(() => useDirectoryRootChains([INNER, PICS], true), { wrapper })
+
+			await waitFor(() => {
+				expect(view.result.current).toEqual([CHAINS[INNER], CHAINS[PICS]])
+			})
+			await queryClient.query(directoryRootChainQueryOptions(OTHER))
+
+			act(() => {
+				emit({ type: "reconnecting" })
+				onlineManager.setOnline(false)
+			})
+			directoryRootChain.mockClear()
+			directoryRootChain.mockImplementation(uuid => Promise.resolve(uuid === INNER ? RENAMED : (CHAINS[uuid] ?? null)))
+			act(() => {
+				onlineManager.setOnline(true)
+			})
+			await waitFor(() => {
+				expect(view.result.current).toEqual([RENAMED, CHAINS[PICS]])
+			})
+			// Read during the drop, by nothing shown.
+			await queryClient.query(directoryRootChainQueryOptions(OTHER))
+			act(() => {
+				emit({ type: "authSuccess" })
+			})
+			await waitFor(() => {
+				expect(queryClient.isFetching()).toBe(0)
+			})
+
+			expect(directoryRootChain.mock.calls.map(([uuid]) => uuid)).toEqual([INNER, PICS, OTHER])
+
+			await queryClient.query(directoryRootChainQueryOptions(OTHER))
+
+			expect(directoryRootChain).toHaveBeenCalledTimes(4)
+		})
+
+		it("keeps showing the held chain when the new read fails", async () => {
+			const view = renderHook(() => useDirectoryRootChains([INNER], true), { wrapper })
+
+			await waitFor(() => {
+				expect(view.result.current).toEqual([CHAINS[INNER]])
+			})
+
+			directoryRootChain.mockRejectedValue(new Error("down"))
+			act(() => {
+				emit({ type: "reconnecting" })
+				emit({ type: "authSuccess" })
+			})
+
+			await waitFor(() => {
+				expect(queryClient.getQueryState(directoryRootChainQueryOptions(INNER).queryKey)?.status).toBe("error")
+			})
+			expect(view.result.current).toEqual([CHAINS[INNER]])
+		})
 	})
 
 	it("shows what listed when one directory fails, and errors only when all do", async () => {

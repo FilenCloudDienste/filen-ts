@@ -151,6 +151,121 @@ describe("socket bridge — lifecycle", () => {
 	})
 })
 
+describe("socket bridge — restart", () => {
+	// A subscribe whose outcome the test decides.
+	function deferSubscribe(): { resolve: () => void; reject: (e: unknown) => void } {
+		let settle: { resolve: () => void; reject: (e: unknown) => void } | null = null
+
+		subscribeToSocket.mockImplementationOnce(
+			() =>
+				new Promise<void>((resolve, reject) => {
+					settle = { resolve, reject }
+				})
+		)
+
+		return {
+			resolve: () => settle?.resolve(),
+			reject: e => settle?.reject(e)
+		}
+	}
+
+	it("does nothing before start() or after stop()", async () => {
+		await socketBridge.restart()
+
+		await socketBridge.start()
+		await socketBridge.stop()
+		await socketBridge.restart()
+
+		expect(subscribeToSocket).toHaveBeenCalledTimes(1)
+		expect(socketBridge.isStarted()).toBe(false)
+	})
+
+	it("tells the handlers of a drop before it subscribes, so the authSuccess that follows ends one", async () => {
+		const seen: string[] = []
+		const unregister = [
+			registerSocketHandler("reconnecting", () => seen.push("reconnecting")),
+			registerSocketHandler("authSuccess", () => seen.push("authSuccess"))
+		]
+
+		await socketBridge.start()
+		dispatchFn()({ type: "authSuccess" })
+		subscribeToSocket.mockImplementationOnce(() => {
+			seen.push("subscribe")
+
+			return Promise.resolve()
+		})
+
+		await socketBridge.restart()
+
+		expect(currentSocketEpoch()).toBeNull()
+
+		dispatchFn()({ type: "authSuccess" })
+
+		expect(seen).toEqual(["authSuccess", "reconnecting", "subscribe", "authSuccess"])
+		expect(currentSocketEpoch()).not.toBeNull()
+
+		for (const off of unregister) {
+			off()
+		}
+	})
+
+	it("ignores a late event from the subscription it replaced", async () => {
+		await socketBridge.start()
+
+		const replaced = dispatchFn()
+
+		await socketBridge.restart()
+		dispatchFn()({ type: "authSuccess" })
+
+		const epoch = currentSocketEpoch()
+
+		replaced({ type: "unsubscribed" })
+
+		expect(socketLiveSince(epoch)).toBe(true)
+	})
+
+	it("rolls back when the new subscription fails, so a later start() subscribes again", async () => {
+		await socketBridge.start()
+		subscribeToSocket.mockImplementationOnce(() => Promise.reject(new Error("refused")))
+
+		await socketBridge.restart()
+
+		expect(socketBridge.isStarted()).toBe(false)
+
+		await socketBridge.start()
+
+		expect(subscribeToSocket).toHaveBeenCalledTimes(3)
+		expect(socketBridge.isStarted()).toBe(true)
+	})
+
+	it("a replaced subscription that fails late does not undo the newer one", async () => {
+		const first = deferSubscribe()
+		const started = socketBridge.start()
+
+		await socketBridge.restart()
+		first.reject(new Error("refused"))
+		await started
+
+		expect(socketBridge.isStarted()).toBe(true)
+
+		dispatchFn()({ type: "authSuccess" })
+
+		expect(currentSocketEpoch()).not.toBeNull()
+	})
+
+	it("subscribes again after the first subscription failed: the shell still wants the socket", async () => {
+		subscribeToSocket.mockImplementationOnce(() => Promise.reject(new Error("refused")))
+		await socketBridge.start()
+
+		expect(socketBridge.isStarted()).toBe(false)
+
+		await socketBridge.restart()
+
+		expect(subscribeToSocket).toHaveBeenCalledTimes(2)
+		expect(socketBridge.isStarted()).toBe(true)
+	})
+})
+
 describe("socket bridge — socket session", () => {
 	it("opens an epoch on authSuccess before its handlers run, and closes it on a drop or stop", async () => {
 		let epochSeenByHandler: number | null = null

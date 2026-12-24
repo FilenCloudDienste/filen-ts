@@ -45,6 +45,7 @@ import { EVENTS_QUERY_KEY, fetchEvents } from "@/features/settings/queries/event
 import { handleGeneralEvent } from "@/features/shell/lib/generalSocketHandlers"
 import { installSessionEndedCheck, SESSION_RECHECK_MS } from "@/features/shell/lib/sessionEnded"
 import { ErrorWithDTO } from "@/lib/sdk/errors"
+import { socketBridge } from "@/lib/sdk/socket"
 import { reportSessionSuspect, withSessionCheckHeld } from "@/lib/sdk/sessionHealth"
 import { socketAuthenticated } from "@/lib/sdk/socketSession"
 import { clearSessionEndedNote, readSessionEndedNote } from "@/lib/sessionEndedNote"
@@ -260,6 +261,36 @@ describe("passwordChanged through the session check", () => {
 		expect(liveKey).toBe("new-key")
 		expect(performLogout).not.toHaveBeenCalled()
 		expect(readSessionEndedNote()).toBe(false)
+	})
+
+	it("starts the realtime socket again on the adopted key: the old key's subscription went with its client", async () => {
+		const calls: string[] = []
+		const restart = vi.spyOn(socketBridge, "restart").mockImplementation(() => {
+			calls.push("restart")
+
+			return Promise.resolve()
+		})
+		let liveKey = "old-key"
+
+		toStringified.mockImplementation(() => Promise.resolve({ apiKey: liveKey }))
+		readPersistedSession.mockResolvedValue({ apiKey: "new-key" })
+		resumeSession.mockImplementation(() => {
+			liveKey = "new-key"
+
+			return Promise.resolve(true)
+		})
+		probeAuthedRead.mockImplementation(() => {
+			calls.push("probe")
+
+			return liveKey === "new-key" ? Promise.resolve(true) : Promise.reject(ENDED)
+		})
+
+		handleGeneralEvent(generalEvt({ type: "passwordChanged" }))
+		await vi.runAllTimersAsync()
+
+		// The adopted session is proven first.
+		expect(calls).toEqual(["probe", "probe", "restart"])
+		restart.mockRestore()
 	})
 
 	it("signs out once, with the session-ended notice, when another device changed the password", async () => {

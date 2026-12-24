@@ -40,6 +40,7 @@ import { registerGeneralSocketHandlers, handleGeneralEvent } from "@/features/sh
 import { registerNoteSocketHandlers, handleNoteEvent } from "@/features/notes/lib/socketHandlers"
 import { registerChatSocketHandlers, handleChatEvent, handleReconnecting, handleAuthSuccess } from "@/features/chats/lib/socketHandlers"
 import { registerContactSocketHandlers, handleContactEvent } from "@/features/contacts/lib/socketHandlers"
+import { forgetDirectoryRootChains, registerDirectoryRootSocketHandlers } from "@/lib/directoryRoots"
 
 // The domain that subscribes exactly one category.
 const SINGLE_REGISTRATIONS = [{ category: "general", register: registerGeneralSocketHandlers, handler: handleGeneralEvent }] as const
@@ -117,6 +118,21 @@ describe("socket handler registration", () => {
 
 	it("the drive disposer releases all four of its subscriptions", () => {
 		registerDriveSocketHandlers()()
+
+		expect(unregister).toHaveBeenCalledTimes(4)
+	})
+
+	it("subscribes the root directory chains to drive events and to the gaps that lose them, and releases all four", () => {
+		const off = registerDirectoryRootSocketHandlers()
+
+		expect(registerSocketHandler.mock.calls).toEqual([
+			["drive", forgetDirectoryRootChains],
+			["driveMalformed", expect.any(Function)],
+			["reconnecting", expect.any(Function)],
+			["authSuccess", expect.any(Function)]
+		])
+
+		off()
 
 		expect(unregister).toHaveBeenCalledTimes(4)
 	})
