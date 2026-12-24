@@ -29,7 +29,7 @@ import {
 
 export const CATALOG_MAGIC = 0x54435646 // "FVCT" read as a little-endian u32
 // Bump when the views it stores change shape or meaning (view.logic, catalog.logic's derived selections).
-export const CATALOG_FORMAT_VERSION = 3
+export const CATALOG_FORMAT_VERSION = 4
 export const CATALOG_HEADER_BYTES = 88
 
 // Titles, videos, refs or strings written between yields of encodeCatalogSteps.
@@ -50,6 +50,7 @@ const FLAG_UNSUPPORTED = 4
 const FLAG_DISC = 8
 const FLAG_HIDDEN = 16
 const FLAG_DETAIL_HASH = 32
+const FLAG_STACKED = 64
 
 // FNV-1a over the text from two offsets: a 64-bit key in two halves.
 export function catalogKey(text: string): [number, number] {
@@ -368,7 +369,8 @@ export function* encodeCatalogSteps({
 			],
 			index * ITEM_U32
 		)
-		itemFlags[index] = ITEM_CLASSES.indexOf(item.itemClass) | (item.unsupported ? FLAG_UNSUPPORTED : 0)
+		itemFlags[index] =
+			ITEM_CLASSES.indexOf(item.itemClass) | (item.unsupported ? FLAG_UNSUPPORTED : 0) | (item.stacked === true ? FLAG_STACKED : 0)
 		itemSize[index] = item.size
 		itemDate[index] = item.dateAdded
 
@@ -845,7 +847,8 @@ class FileItems implements CatalogItems {
 				label: text(u32[t + 5]),
 				dateAdded: date[index] ?? 0,
 				unsupported: (flag & FLAG_UNSUPPORTED) !== 0,
-				folder: text(u32[t + 6])
+				folder: text(u32[t + 6]),
+				...((flag & FLAG_STACKED) === 0 ? {} : { stacked: true })
 			}
 			this.built[index] = item
 		}

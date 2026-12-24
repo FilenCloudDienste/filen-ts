@@ -974,7 +974,7 @@ describe("deriveWatchState", () => {
 		size: 1000
 	}
 
-	const derive = (rec: ItemRec | undefined, over: Partial<typeof file & { durationSec: number }> = {}) =>
+	const derive = (rec: ItemRec | undefined, over: Partial<typeof file & { durationSec: number; stacked: boolean }> = {}) =>
 		deriveWatchState({
 			rec,
 			file: {
@@ -1100,6 +1100,38 @@ describe("deriveWatchState", () => {
 	it("prefers the probed duration", () => {
 		expect(derive(progress({ t: 1, pos: 1800, dur: 0 })).resumable).toBe(false)
 		expect(derive(progress({ t: 1, pos: 1800, dur: 0 }), { durationSec: 3600 }).resumable).toBe(true)
+	})
+
+	it("takes a stack's length from its progress, not from its first part's probe", () => {
+		const first = { durationSec: 3720 }
+		const stack = (over: Partial<ItemRec["p"]>) =>
+			({ p: { ...progress({ t: 10, pos: 4800, dur: 7500 }).p, part: 1, ...over } }) as ItemRec
+
+		expect(derive(stack({}), first)).toMatchObject({ inProgress: true, positionSec: 4800, durationSec: 7500 })
+		expect(derive(stack({ pos: 1800, part: 0 }), first)).toMatchObject({ inProgress: true, positionSec: 1800, durationSec: 7500 })
+		// Recorded before every part's length was known.
+		expect(derive(stack({ pos: 1800, dur: 0, part: 0 }), first)).toMatchObject({ inProgress: true, durationSec: 3720 })
+		// The first part replaced by the same file, then by another one.
+		expect(derive(stack({ u: "old" }), first)).toMatchObject({ inProgress: true, positionSec: 4800, durationSec: 7500 })
+		expect(derive(stack({ u: "old" }), { ...first, size: 999 })).toMatchObject({ inProgress: false, durationSec: 3720 })
+	})
+
+	it("reads a stack's progress as its first part's own once that is all that is left", () => {
+		const single = { durationSec: 3720, stacked: false }
+		const record = (pos: number, dur: number, part: number) => ({ p: { ...progress({ t: 10, pos, dur }).p, part } }) as ItemRec
+
+		// A position in a later part, counted over the whole stack or in that part alone.
+		expect(derive(record(4800, 7500, 1), single)).toMatchObject({ inProgress: false, positionSec: 0, durationSec: 3720 })
+		expect(derive(record(4800, 7500, 1), { stacked: false })).toMatchObject({ inProgress: false, positionSec: 0 })
+		expect(derive(record(1800, 3780, 1), single).inProgress).toBe(false)
+		// One in the first part still holds, against that file's length.
+		expect(derive(record(1800, 7500, 0), single)).toMatchObject({ inProgress: true, positionSec: 1800, durationSec: 3720 })
+		expect(derive(record(3600, 7500, 0), single).inProgress).toBe(false)
+		expect(derive(record(4800, 7500, 1), { durationSec: 3720, stacked: true })).toMatchObject({ inProgress: true, durationSec: 7500 })
+	})
+
+	it("keeps the probed duration of a single file over the recorded one", () => {
+		expect(derive(progress({ t: 10, pos: 1800, dur: 3600 }), { durationSec: 3500 }).durationSec).toBe(3500)
 	})
 
 	it("counts a mark-watched as a play time and caps fast clocks", () => {

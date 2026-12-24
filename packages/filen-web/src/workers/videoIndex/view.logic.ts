@@ -202,6 +202,8 @@ export interface VideoHomeItem {
 	unsupported: boolean
 	// The directory the file sits in.
 	folder: string
+	// Set for a version in several parts, whose first one this is.
+	stacked?: boolean
 }
 
 export type VideoIndexUpdate =
@@ -801,7 +803,7 @@ function pushHomeItems({
 	out: VideoHomeItem[]
 	files: LibraryFiles
 	versions: readonly LibraryVersion[]
-	base: Omit<VideoHomeItem, "stableUuid" | "uuid" | "size" | "label" | "unsupported" | "folder">
+	base: Omit<VideoHomeItem, "stableUuid" | "uuid" | "size" | "label" | "unsupported" | "folder" | "stacked">
 	folder: (parent: string) => string
 }): void {
 	for (const version of versions) {
@@ -819,7 +821,8 @@ function pushHomeItems({
 			size: file.size,
 			label: version.label,
 			unsupported: video.unsupported,
-			folder: folder(file.parent)
+			folder: folder(file.parent),
+			...(version.parts.length > 1 ? { stacked: true } : {})
 		})
 	}
 }

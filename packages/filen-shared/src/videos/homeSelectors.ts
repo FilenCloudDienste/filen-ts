@@ -27,6 +27,8 @@ export interface HomeVideo {
 	unsupported?: boolean
 	dateAdded: number
 	durationSec?: number | null
+	// Plays in several parts (WatchedFile)
+	stacked?: boolean
 }
 
 export interface HomeEntry {

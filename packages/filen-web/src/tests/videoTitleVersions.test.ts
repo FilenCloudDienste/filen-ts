@@ -21,6 +21,8 @@ import {
 	type VideoTitleView
 } from "@/workers/videoIndex/view.logic"
 import type { IndexFile } from "@/workers/videoIndex/rootIndex.logic"
+import { allItems, catalogContent } from "@/workers/videoIndex/catalog.logic"
+import { catalogKey, decodeCatalog, encodeCatalog } from "@/workers/videoIndex/catalogFile.logic"
 import { titlePlay } from "@/features/videos/lib/homeRows.logic"
 import { buildVideoSearchIndex, searchVideos } from "@/features/videos/lib/search.logic"
 import { episodeOrder } from "@/features/videos/lib/player/watchTarget.logic"
@@ -316,5 +318,54 @@ describe("a title's detail hash", () => {
 		// Both read as Portuguese with nothing else to tell them apart.
 		expect(hash("Heat (1995).pt-BR.srt")).not.toBe(hash("Heat (1995).pt-PT.srt"))
 		expect(hash("Heat (1995).pt-BR.srt")).toBe(hash("Heat (1995).pt-BR.srt"))
+	})
+})
+
+describe("a movie split into several files", () => {
+	const parts = ["Dune (2021)/Dune (2021) cd1.mkv", "Dune (2021)/Dune (2021) cd2.mkv"]
+
+	it("says so on its item, also in the persisted catalog", () => {
+		const stack = libraryOf(parts, { type: "movies" })
+		const single = libraryOf(parts.slice(0, 1), { type: "movies" })
+
+		expect(stack.items.map(item => item.stacked)).toEqual([true])
+		expect(single.items.map(item => item.stacked)).toEqual([undefined])
+
+		for (const library of [stack, single]) {
+			const key = catalogKey("roots")
+			const content = decodeCatalog(
+				encodeCatalog({ content: catalogContent(library.titles, library.items), key, generation: 1n }),
+				key
+			)
+
+			expect(content === null ? null : allItems(content.items)).toEqual(library.items)
+		}
+	})
+
+	it("drops a resume point in a part that is gone, on its page and at home", () => {
+		const record = (item: VideoHomeItem): [string, ItemRec][] => {
+			const [key, rec] = progress(item, { pos: 4800, dur: 7500, at: NOW })
+
+			return [[key, { ...rec, ...(rec.p === undefined ? {} : { p: { ...rec.p, part: 1 } }) }]]
+		}
+
+		for (const [names, inProgress] of [
+			[parts, true],
+			[parts.slice(0, 1), false]
+		] as const) {
+			const library = libraryOf(names, { type: "movies" })
+			const records = library.items.flatMap(record)
+
+			for (const items of [library.items, titleHomeItems(only(library).detail)]) {
+				const index = buildVideoHomeIndex({
+					items,
+					watchItems: Object.fromEntries(records),
+					lastPlayedCeilingMs: undefined,
+					durationOf: () => 3720
+				})
+
+				expect(index.entries.map(entry => entry.state.inProgress)).toEqual([inProgress])
+			}
+		}
 	})
 })

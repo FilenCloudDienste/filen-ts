@@ -4,6 +4,7 @@ import { toast } from "sonner"
 import { DownloadIcon, EyeIcon, EyeOffIcon, FolderSearchIcon, LayersIcon, MoreHorizontalIcon, PencilIcon, TagIcon } from "lucide-react"
 import { log } from "@/lib/log"
 import { errorLabel } from "@/lib/i18n/errorLabel"
+import { useIsOnline } from "@/lib/useIsOnline"
 import { downloadVideoFile, revealVideoFile } from "@/features/videos/lib/titleActions"
 import { hideEdit, unhideEdit, type CorrectionKind, type CorrectionSubject } from "@/features/videos/lib/corrections.logic"
 import { SetAsEntries } from "@/features/videos/components/setAsMenu"
@@ -30,6 +31,7 @@ export function TitleMenu({
 	title,
 	subject,
 	fileStableUuid,
+	partStableUuids,
 	versions,
 	version,
 	onVersion,
@@ -39,14 +41,18 @@ export function TitleMenu({
 	title: VideoTitleView
 	subject: CorrectionSubject
 	fileStableUuid: string | null
+	// Every part of the chosen file's video, for Download; the file alone when left out.
+	partStableUuids?: readonly string[] | undefined
 	versions: readonly { value: string; label: string }[] | null
 	version: string
 	onVersion: (value: string) => void
 	onEdit: () => void
 	onSetAs?: ((kind: CorrectionKind) => void) | undefined
 }) {
-	const { t } = useTranslation("videos")
+	const { t } = useTranslation(["videos", "common"])
 	const navigate = useNavigate()
+	const isOnline = useIsOnline()
+	const offlineReason = isOnline ? undefined : t("common:offlineActionDisabled")
 	const hidden = title.hidden === true
 
 	function missing(): void {
@@ -121,7 +127,7 @@ export function TitleMenu({
 						</DropdownMenuItem>
 						<DropdownMenuItem
 							onClick={() => {
-								downloadVideoFile(fileStableUuid)
+								downloadVideoFile(partStableUuids ?? [fileStableUuid])
 									.then(found => {
 										if (!found) {
 											missing()
@@ -144,7 +150,10 @@ export function TitleMenu({
 				</DropdownMenuItem>
 				{onSetAs === undefined || title.kind === "series" ? null : (
 					<DropdownMenuSub>
-						<DropdownMenuSubTrigger>
+						<DropdownMenuSubTrigger
+							disabled={!isOnline}
+							title={offlineReason}
+						>
 							<TagIcon />
 							{t("setAsMenu")}
 						</DropdownMenuSubTrigger>
@@ -157,6 +166,8 @@ export function TitleMenu({
 					</DropdownMenuSub>
 				)}
 				<DropdownMenuItem
+					disabled={!isOnline}
+					title={offlineReason}
 					onClick={() => {
 						editLibraryConfig(hidden ? unhideEdit(title.id, subject) : hideEdit(subject, true)).catch((e: unknown) => {
 							log.warn("videos.detail", "hiding failed", e)

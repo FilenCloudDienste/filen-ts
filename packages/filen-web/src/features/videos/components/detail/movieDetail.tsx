@@ -4,6 +4,7 @@ import { useNavigate } from "@tanstack/react-router"
 import { toast } from "sonner"
 import { CheckIcon, PlayIcon, RotateCcwIcon } from "lucide-react"
 import { formatSecondsToMediaClock } from "@filen/shared"
+import { itemKey } from "@filen/shared/videos"
 import { log } from "@/lib/log"
 import { useNowMinute } from "@/lib/useNowMinute"
 import { formatClockTime } from "@/lib/formatDate"
@@ -22,6 +23,7 @@ import {
 	type LadderBadge,
 	type Slot
 } from "@/features/videos/lib/titleDetail.logic"
+import { stackRuntimeSec } from "@/features/videos/lib/stackRuntime.logic"
 import { subtitleTracksOf } from "@/features/videos/lib/player/subtitles.logic"
 import { audioTrackName, subtitleTrackName } from "@/features/videos/lib/player/trackLabels.logic"
 import { useDetailProbeQuery, useLadderBadgesQuery, useNfoQuery, useStoredProbesQuery } from "@/features/videos/queries/detail"
@@ -134,7 +136,7 @@ export function MovieDetail({
 	const navigate = useNavigate()
 	const headingId = useId()
 	const extrasId = useId()
-	const { entries } = useTitleWatch(detail)
+	const { entries, doc } = useTitleWatch(detail)
 	// "Ends at" moves on with the clock while the page stays open.
 	const now = useNowMinute()
 	const title = detail.title
@@ -144,7 +146,8 @@ export function MovieDetail({
 	const [audioPick, setAudioPick] = useState<{ key: string; index: number } | null>(null)
 	const [subPick, setSubPick] = useState<{ key: string; value: string } | null>(null)
 	const selected = Math.min(picked ?? defaultVersion(versions, entries), Math.max(0, versions.length - 1))
-	const part: VideoPartView | null = versions[selected]?.parts[0] ?? null
+	const parts = versions[selected]?.parts ?? []
+	const part: VideoPartView | null = parts[0] ?? null
 	const key = part?.file.stableUuid ?? null
 	const probeQuery = useDetailProbeQuery(part)
 	const nfoRef = detail.kind === "movie" ? (detail.nfo ?? part?.nfo ?? null) : (part?.nfo ?? null)
@@ -155,7 +158,11 @@ export function MovieDetail({
 	const otherUuids = versions.flatMap(version =>
 		version.parts[0] === undefined || version.parts[0] === part ? [] : [version.parts[0].file.uuid]
 	)
-	const stored = useStoredProbesQuery(showsVersionPicker(versions) ? otherUuids : []).data
+	const storedQuery = useStoredProbesQuery([
+		...(showsVersionPicker(versions) ? otherUuids : []),
+		...parts.slice(1).map(({ file }) => file.uuid)
+	])
+	const stored = storedQuery.data
 	const probe = part === null || part.unsupported ? null : probeQuery.isError ? null : probeQuery.data
 	const badgeInputs = versions.flatMap(version => {
 		const first = version.parts[0]
@@ -167,14 +174,38 @@ export function MovieDetail({
 	const entry = key === null ? undefined : entries.get(key)
 	const action = key === null ? null : moviePrimaryAction(key, entry)
 	const resumeSec = action?.kind === "resume" ? action.positionSec : 0
+	const stacked = parts.length > 1
+	const progress = part === null ? undefined : doc.items[itemKey(part.file.stableUuid)]?.p
+	const runtimeSec =
+		part === null || !stacked
+			? null
+			: stackRuntimeSec({
+					durations: parts.map(item => (item === part ? probe : stored?.get(item.file.uuid))?.durationSec ?? null),
+					progress,
+					file: part.file
+				})
 	const slots = detailSlots({
-		probe,
+		// Part 1's own probe, with the length of the whole stack.
+		probe:
+			!stacked || probe === null || probe === undefined
+				? probe
+				: storedQuery.isPending
+					? undefined
+					: { ...probe, durationSec: runtimeSec },
 		part,
 		height: title.height,
-		nfoRuntimeMinutes: nfo?.runtimeMinutes ?? null,
+		nfoRuntimeMinutes: runtimeSec === null ? (nfo?.runtimeMinutes ?? null) : runtimeSec / 60,
 		resumeSec,
 		now
 	})
+	// Past the first part a recorded position can be counted from its own part's start (stackProgress), so what is left
+	// comes from the record, never from the whole length.
+	const endsAtMs: Slot<number> =
+		stacked && action?.kind === "resume" && (progress?.part ?? 0) > 0 && slots.endsAtMs.state !== "pending"
+			? progress !== undefined && progress.dur > 0
+				? { state: "ready", value: now + action.remainingSec * 1000 }
+				: { state: "empty" }
+			: slots.endsAtMs
 	const watched = keys.some(item => entries.get(item)?.state.played === true)
 	const playable = part !== null && !part.unsupported
 	const audioIndex =
@@ -244,7 +275,9 @@ export function MovieDetail({
 	const audioOptions: PickOption[] =
 		probe === null || probe === undefined
 			? []
-			: probe.audio.map((track, index) => ({ value: String(index), label: audioTrackName(track, index, t) }))
+			: probe.audio.length === 0
+				? [{ value: "-1", label: t("playerAudioNone") }]
+				: probe.audio.map((track, index) => ({ value: String(index), label: audioTrackName(track, index, t) }))
 	const subtitleOptions: PickOption[] = [
 		{ value: AUTO, label: t("subtitleAuto") },
 		{ value: "off", label: t("subtitleOff") },
@@ -257,6 +290,7 @@ export function MovieDetail({
 			title={title}
 			subject={titleSubject(detail)}
 			fileStableUuid={key}
+			partStableUuids={parts.map(({ file }) => file.stableUuid)}
 			versions={showsVersionPicker(versions) ? versionOptions : null}
 			version={String(selected)}
 			onVersion={value => {
@@ -319,12 +353,12 @@ export function MovieDetail({
 						</p>
 						<p className="min-h-5 text-sm text-muted-foreground tabular-nums">
 							<SlotFade
-								slot={slots.endsAtMs}
+								slot={endsAtMs}
 								placeholder="Ends at 00:00"
 							>
-								{slots.endsAtMs.state === "ready"
+								{endsAtMs.state === "ready"
 									? t("videosHomeEndsAt", {
-											time: formatClockTime(slots.endsAtMs.value)
+											time: formatClockTime(endsAtMs.value)
 										})
 									: null}
 							</SlotFade>

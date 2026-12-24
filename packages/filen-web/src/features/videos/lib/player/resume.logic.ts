@@ -39,7 +39,7 @@ export function planStart(params: {
 
 	const state = deriveWatchState({
 		rec,
-		file: { uuid: file.uuid, size: file.size, durationSec: partDurations[0] }
+		file: { uuid: file.uuid, size: file.size, durationSec: partDurations[0], stacked: false }
 	})
 
 	return state.inProgress ? { part: 0, position: progress.pos, resumed: progress.pos > 0 } : { part: 0, position: 0, resumed: false }

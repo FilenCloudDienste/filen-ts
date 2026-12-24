@@ -61,7 +61,7 @@ function Notice({ busy, children }: { busy?: boolean; children: string }) {
 
 function RootCard({
 	root,
-	name,
+	name: knownName,
 	counts,
 	pending,
 	onEdit,
@@ -72,7 +72,7 @@ function RootCard({
 	counts: VideoKindCounts | undefined
 	pending: boolean
 	onEdit: (edit: ConfigEdit) => void
-	onRemove: () => void
+	onRemove: (name: string) => void
 }) {
 	const { t } = useTranslation(["videos", "common", "drive"])
 	const { t: tCommon } = useTranslation("common")
@@ -81,6 +81,10 @@ function RootCard({
 	const now = useNowMinute()
 	const chainQuery = useDirectoryRootChainQuery(root.uuid, true)
 	const chain = chainQuery.data ?? null
+	// Resolved, and gone: not the same as still loading or waiting for the network.
+	const gone = chainQuery.data === null
+	const unnamed = gone && knownName.length === 0
+	const name = unnamed ? t("videosRootMissing") : knownName
 	const status = root.status
 	const detected = detectedRootKind(counts)
 	const typeOptions = ROOT_TYPES.map(type => ({
@@ -120,7 +124,7 @@ function RootCard({
 		>
 			<SettingsRow
 				label={name}
-				description={subline}
+				description={unnamed ? undefined : subline}
 			>
 				<Switch
 					checked={root.enabled}
@@ -133,7 +137,7 @@ function RootCard({
 			</SettingsRow>
 			<div className="-mt-1 flex flex-col gap-2 px-5 pb-3.5">
 				{root.enabled && isRootBusy(root.phase) ? <Notice busy>{t("videosLibraryScanning")}</Notice> : null}
-				{root.enabled && root.phase === "missing" ? <Notice>{t("videosLibraryMissing")}</Notice> : null}
+				{(root.enabled ? root.phase === "missing" : gone) ? <Notice>{t("videosLibraryMissing")}</Notice> : null}
 				{root.enabled && root.phase === "incomplete" ? (
 					<Notice>{(status?.completeAt ?? 0) > 0 ? t("videosLibraryIncomplete") : t("videosLibraryIncompleteNoScan")}</Notice>
 				) : null}
@@ -235,7 +239,9 @@ function RootCard({
 							<DropdownMenuItem
 								variant="destructive"
 								disabled={disabled}
-								onClick={onRemove}
+								onClick={() => {
+									onRemove(name)
+								}}
 							>
 								{t("videosRemoveRoot")}
 							</DropdownMenuItem>
@@ -252,10 +258,12 @@ function RootCard({
 function HiddenTitles({
 	titles,
 	pending,
+	isOnline,
 	onUnhide
 }: {
 	titles: readonly VideoTitleView[]
 	pending: ReadonlySet<string>
+	isOnline: boolean
 	onUnhide: (id: string) => void
 }) {
 	const { t } = useTranslation("videos")
@@ -272,7 +280,7 @@ function HiddenTitles({
 						<Button
 							variant="outline"
 							size="sm"
-							disabled={pending.has(title.id)}
+							disabled={!isOnline || pending.has(title.id)}
 							onClick={() => {
 								onUnhide(title.id)
 							}}
@@ -298,8 +306,9 @@ export function LibrariesDialog() {
 	const hiddenQuery = useCatalogHiddenQuery(snapshot.summary.hiddenCount > 0)
 	const hidden = snapshot.summary.hiddenCount > 0 ? (hiddenQuery.data ?? []) : []
 	const [pending, setPending] = useState<ReadonlySet<string>>(new Set())
-	const [removing, setRemoving] = useState<string | null>(null)
-	const removingName = removing === null ? "" : (names.get(removing) ?? "")
+	// The directory whose removal is being confirmed, under the name its row showed.
+	const [removing, setRemoving] = useState<{ uuid: string; name: string } | null>(null)
+	const removingName = removing?.name ?? ""
 	// What focus returns to once a removal took the menu that opened it away.
 	const addRef = useRef<HTMLButtonElement>(null)
 
@@ -391,8 +400,8 @@ export function LibrariesDialog() {
 										onEdit={change => {
 											void edit(root.uuid, change)
 										}}
-										onRemove={() => {
-											setRemoving(root.uuid)
+										onRemove={name => {
+											setRemoving({ uuid: root.uuid, name })
 										}}
 									/>
 								))}
@@ -402,6 +411,7 @@ export function LibrariesDialog() {
 							<HiddenTitles
 								titles={hidden}
 								pending={pending}
+								isOnline={isOnline}
 								onUnhide={unhide}
 							/>
 						)}
@@ -430,7 +440,7 @@ export function LibrariesDialog() {
 			</Dialog>
 			<ConfirmDialog
 				open={removing !== null}
-				pending={removing !== null && pending.has(removing)}
+				pending={removing !== null && pending.has(removing.uuid)}
 				finalFocus={addRef}
 				title={t("videosRemoveConfirmTitle", { name: removingName })}
 				body={t("videosRemoveConfirmBody", { name: removingName })}
@@ -447,13 +457,13 @@ export function LibrariesDialog() {
 						return
 					}
 
-					void edit(removing, (doc, stamp) => withoutLibraryRoot({ doc, dirUuid: removing, stamp, at: Date.now() })).then(
-						done => {
-							if (done) {
-								setRemoving(null)
-							}
+					const { uuid } = removing
+
+					void edit(uuid, (doc, stamp) => withoutLibraryRoot({ doc, dirUuid: uuid, stamp, at: Date.now() })).then(done => {
+						if (done) {
+							setRemoving(null)
 						}
-					)
+					})
 				}}
 			/>
 		</>

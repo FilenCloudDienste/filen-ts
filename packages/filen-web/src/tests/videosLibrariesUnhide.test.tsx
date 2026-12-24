@@ -4,12 +4,19 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { activeLibraryOverrides, emptyLibraryConfig, withLibraryOverride, type LibraryConfigDoc, type Stamp } from "@filen/shared/videos"
 import "@/lib/i18n"
+import type { VideoLibraryRootView } from "@/features/videos/lib/libraryView.logic"
 import type { VideoCorrectionTarget } from "@/workers/videoIndex/view.logic"
 
 // Show again in the Libraries dialog: the title's correction may be stored under another of its files, so where it is
-// comes from the library's worker.
+// comes from the library's worker. And the rows of directories that are gone from the drive.
 
-const { editLibraryConfig, correctionTargets, toastError } = vi.hoisted(() => ({
+const { state, editLibraryConfig, correctionTargets, toastError } = vi.hoisted(() => ({
+	state: {
+		online: true,
+		chain: null as { uuid: string; name: string }[] | null | undefined,
+		roots: [] as unknown[],
+		names: new Map<string, string>()
+	},
 	editLibraryConfig: vi.fn<(edit: (doc: LibraryConfigDoc, stamp: Stamp) => LibraryConfigDoc) => Promise<unknown>>(() =>
 		Promise.resolve({ scanned: Promise.resolve() })
 	),
@@ -19,19 +26,20 @@ const { editLibraryConfig, correctionTargets, toastError } = vi.hoisted(() => ({
 
 vi.mock("@tanstack/react-router", () => ({ useNavigate: () => vi.fn() }))
 vi.mock("sonner", () => ({ toast: { error: toastError } }))
-vi.mock("@/lib/useIsOnline", () => ({ useIsOnline: () => true }))
-vi.mock("@/lib/directoryRoots", () => ({ useDirectoryRootChainQuery: () => ({ data: null }) }))
+vi.mock("@/lib/useIsOnline", () => ({ useIsOnline: () => state.online }))
+vi.mock("@/lib/directoryRoots", () => ({ useDirectoryRootChainQuery: () => ({ data: state.chain }) }))
 vi.mock("@/features/videos/lib/index", () => ({ videoLibrary: { correctionTargets, rescan: vi.fn() } }))
 vi.mock("@/features/videos/queries/library", () => ({ editLibraryConfig }))
 vi.mock("@/features/videos/queries/catalog", () => ({
 	useCatalogHiddenQuery: () => ({ data: [{ id: "new", title: "Arrival", year: 2016 }] })
 }))
 vi.mock("@/features/videos/hooks/useVideoLibraryView", () => ({
-	useVideoLibraryView: () => ({ snapshot: { summary: { byRoot: new Map(), hiddenCount: 1 } }, roots: [] }),
-	useVideoRootNames: () => new Map<string, string>()
+	useVideoLibraryView: () => ({ snapshot: { summary: { byRoot: new Map(), hiddenCount: 1 } }, roots: state.roots }),
+	useVideoRootNames: () => state.names
 }))
 
 const { LibrariesDialog } = await import("@/features/videos/components/librariesDialog")
+const { TooltipProvider } = await import("@/components/ui/tooltip")
 
 const TARGET: VideoCorrectionTarget = {
 	title: {
@@ -68,6 +76,7 @@ function unhide(): HTMLElement {
 afterEach(() => {
 	cleanup()
 	vi.clearAllMocks()
+	Object.assign(state, { online: true, chain: null, roots: [], names: new Map() })
 })
 
 describe("LibrariesDialog hidden titles", () => {
@@ -105,5 +114,52 @@ describe("LibrariesDialog hidden titles", () => {
 		await waitFor(() => {
 			expect(unhide().hasAttribute("disabled")).toBe(false)
 		})
+	})
+	it("offers no change offline", () => {
+		state.online = false
+		render(<LibrariesDialog />)
+
+		expect(unhide().hasAttribute("disabled")).toBe(true)
+	})
+})
+
+describe("LibrariesDialog directories gone from the drive", () => {
+	const GONE = "Not found. It may have been moved to the trash or deleted."
+
+	function show(root: Partial<VideoLibraryRootView>): void {
+		state.roots = [{ uuid: "old", type: "auto", enabled: false, phase: "loading", status: undefined, ...root }]
+		render(
+			<TooltipProvider>
+				<LibrariesDialog />
+			</TooltipProvider>
+		)
+	}
+
+	it("names a turned-off one, says why, and names it in the removal", async () => {
+		show({})
+
+		expect(screen.getByRole("group", { name: "Not found" })).toBeTruthy()
+		expect(screen.getByRole("switch", { name: "Include Not found in Videos" })).toBeTruthy()
+		expect(screen.getByText(GONE)).toBeTruthy()
+
+		fireEvent.click(screen.getByRole("button", { name: /Not found/ }))
+		fireEvent.click(await screen.findByRole("menuitem", { name: "Remove from Videos" }))
+
+		expect(await screen.findByText("Remove Not found?")).toBeTruthy()
+	})
+
+	it("keeps a name the index still has", () => {
+		state.names = new Map([["old", "Old films"]])
+		show({ enabled: true, phase: "missing" })
+
+		expect(screen.getByRole("group", { name: "Old films" })).toBeTruthy()
+		expect(screen.getAllByText(GONE)).toHaveLength(1)
+	})
+
+	it("says nothing while the directory isn't resolved", () => {
+		state.chain = undefined
+		show({})
+
+		expect(screen.queryByText(/Not found/)).toBeNull()
 	})
 })

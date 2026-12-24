@@ -525,9 +525,13 @@ export interface WatchedFile {
 	uuid: string
 	size: number
 	durationSec?: number | null | undefined
+	// Whether the video plays in several parts, this file being the first; left out where not known (a record with a
+	// part is then a stack's)
+	stacked?: boolean | undefined
 }
 
-// Progress recorded against another file of the same lineage stays valid only while size and duration agree.
+// Progress recorded against another file of the same lineage stays valid only while size and duration agree. A stack's
+// covers all of its parts, so the length of the first one, its file, says nothing about it.
 export function progressMatchesFile({ progress, file }: { progress: ProgressRegister; file: WatchedFile }): boolean {
 	if (progress.u === file.uuid) {
 		return true
@@ -535,6 +539,10 @@ export function progressMatchesFile({ progress, file }: { progress: ProgressRegi
 
 	if (progress.sz !== file.size) {
 		return false
+	}
+
+	if (progress.part !== undefined) {
+		return true
 	}
 
 	const probed = file.durationSec
@@ -553,7 +561,7 @@ export interface DerivedWatchState {
 	resumable: boolean
 	// Resume position, 0 unless inProgress
 	positionSec: number
-	// Probed duration, else the recorded one, else 0
+	// Probed duration, else the recorded one, else 0. A stack's recorded one comes first: the probe is its first part's
 	durationSec: number
 	// Wall-clock ms of the last play or mark-watched, 0 if never
 	lastPlayedMs: number
@@ -573,18 +581,24 @@ export function deriveWatchState({
 	const w = rec?.w
 	const h = rec?.h
 	const played = w?.pl === true
-	const probed = file.durationSec
-	const durationSec = probed !== null && probed !== undefined && probed > 0 ? probed : (p?.dur ?? 0)
-	const inProgress =
+	const wasStack = p?.part !== undefined && file.stacked === false
+	const matches =
 		p !== undefined &&
+		// A position in a part the video no longer has.
+		!(wasStack && (p.part ?? 0) > 0) &&
+		progressMatchesFile({
+			progress: p,
+			file
+		})
+	const probed = file.durationSec
+	const stackDur = matches && p.part !== undefined && !wasStack ? p.dur : 0
+	const durationSec = stackDur > 0 ? stackDur : probed !== null && probed !== undefined && probed > 0 ? probed : (p?.dur ?? 0)
+	const inProgress =
+		matches &&
 		(w === undefined || compareStamps(p, w) > 0) &&
 		isResumablePosition({
 			pos: p.pos,
 			dur: durationSec
-		}) &&
-		progressMatchesFile({
-			progress: p,
-			file
 		})
 	const hidden = p !== undefined && h !== undefined && h.v && compareStamps(h, p) > 0
 

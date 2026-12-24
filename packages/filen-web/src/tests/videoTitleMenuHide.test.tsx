@@ -9,11 +9,13 @@ import type { VideoTitleView } from "@/workers/videoIndex/view.logic"
 
 // Hide and Unhide in a title page's More menu.
 
-const { editLibraryConfig } = vi.hoisted(() => ({
+const { online, editLibraryConfig } = vi.hoisted(() => ({
+	online: { value: true },
 	editLibraryConfig: vi.fn<(edit: (doc: LibraryConfigDoc, stamp: Stamp) => LibraryConfigDoc) => Promise<unknown>>(() => Promise.resolve())
 }))
 
 vi.mock("@tanstack/react-router", () => ({ useNavigate: () => vi.fn() }))
+vi.mock("@/lib/useIsOnline", () => ({ useIsOnline: () => online.value }))
 vi.mock("sonner", () => ({ toast: { error: vi.fn() } }))
 vi.mock("@/features/videos/lib/titleActions", () => ({ downloadVideoFile: vi.fn(), revealVideoFile: vi.fn() }))
 vi.mock("@/features/videos/queries/library", () => ({ editLibraryConfig }))
@@ -91,7 +93,10 @@ async function choose({
 	return edited === undefined ? null : activeLibraryOverrides(edited)
 }
 
-afterEach(cleanup)
+afterEach(() => {
+	cleanup()
+	online.value = true
+})
 
 describe("TitleMenu hiding", () => {
 	it("shows a title hidden under two of its files with one edit", async () => {
@@ -119,5 +124,39 @@ describe("TitleMenu hiding", () => {
 			"d:p1": { hidden: true },
 			"d:p2": { hidden: true }
 		})
+	})
+})
+
+describe("TitleMenu offline", () => {
+	it("turns off what changes the library, and keeps Edit details", async () => {
+		online.value = false
+
+		render(
+			<TitleMenu
+				title={TITLE}
+				subject={SUBJECT}
+				fileStableUuid={null}
+				versions={null}
+				version=""
+				onVersion={() => undefined}
+				onEdit={() => undefined}
+				onSetAs={() => undefined}
+			/>
+		)
+		fireEvent.click(screen.getByRole("button"))
+
+		const hide = await screen.findByRole("menuitem", { name: "Hide from Videos" })
+		const setAs = screen.getByRole("menuitem", { name: "Set as" })
+
+		for (const item of [hide, setAs]) {
+			expect(item.getAttribute("aria-disabled")).toBe("true")
+			expect(item.title).toBe("Unavailable while offline")
+		}
+
+		expect(screen.getByRole("menuitem", { name: "Edit details…" }).getAttribute("aria-disabled")).not.toBe("true")
+
+		fireEvent.click(hide)
+
+		expect(editLibraryConfig).not.toHaveBeenCalled()
 	})
 })
