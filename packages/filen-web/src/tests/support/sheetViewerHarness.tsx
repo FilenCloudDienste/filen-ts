@@ -1,4 +1,4 @@
-import { expect, vi } from "vitest"
+import { beforeAll, expect, vi } from "vitest"
 import type { ReactElement } from "react"
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { inThreadSheetHost } from "@filen/office/dom/sheet"
@@ -13,7 +13,7 @@ import { preview } from "@/locales/en/preview"
 //   vi.mock("@/features/spreadsheet/lib/sheetHosts", async importOriginal =>
 //       (await import("@/tests/support/sheetViewerHarness")).sheetHostsMock(await importOriginal<object>()))
 //
-// The viewer itself is imported only once a test opens it, after every mock applies.
+// The viewer itself is imported by a hook and not here, so that every mock applies.
 
 // The bytes the mocked preview hook hands the viewer.
 export const sheetBytes: { current: Uint8Array } = { current: new Uint8Array(0) }
@@ -161,6 +161,11 @@ export function file(name: string): DriveItem {
 }
 
 // Open the viewer, editable, over a workbook's bytes; resolves with the grid once the formula bar is up.
+// Loading the whole viewer takes far longer than a test may on a busy machine, so no test's own time counts it.
+beforeAll(async () => {
+	await import("@/features/spreadsheet/sheetViewer")
+}, 180_000)
+
 export async function openViewer(
 	source: Uint8Array,
 	{

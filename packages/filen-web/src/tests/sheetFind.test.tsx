@@ -186,7 +186,7 @@ async function typeInto(text: string): Promise<void> {
 	})
 }
 
-// The first test loads the whole viewer, which takes seconds among the full suite.
+// A test takes seconds among the full suite.
 describe("the spreadsheet find bar", { timeout: 30_000 }, () => {
 	it("gives the cells focus with Escape on a ribbon control, keeping the key from closing the preview", async () => {
 		await openViewer()
