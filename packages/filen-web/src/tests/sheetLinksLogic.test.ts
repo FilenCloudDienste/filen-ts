@@ -94,6 +94,14 @@ describe("sheet annotations", () => {
 		expect(linkTarget({ ...WEB, kind: "place", reference: "A1:" })).toEqual({ ok: false, field: "reference" })
 	})
 
+	it("takes a defined name in any script, and only what can be one", () => {
+		for (const name of ["Umsätze", "Итого", "売上", "_xlnm.Print_Area"])
+			expect(linkTarget({ ...WEB, kind: "place", reference: name }), name).toEqual({ ok: true, target: { location: name } })
+
+		for (const reference of ["", "A1:", "My Name", "2020", "R1C1"])
+			expect(linkTarget({ ...WEB, kind: "place", reference }), reference).toEqual({ ok: false, field: "reference" })
+	})
+
 	it("puts a card past the cell's trailing edge, on the other side when there is no room, inside the grid", () => {
 		const bounds = { width: 800, height: 600 }
 

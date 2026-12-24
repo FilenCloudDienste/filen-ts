@@ -1,4 +1,11 @@
-import { CellFlag, quotedSheetName, rangeName, type SheetQueryResult, type SheetSummary } from "@filen/office/core/sheet"
+import {
+	CellFlag,
+	definedNameProblem,
+	quotedSheetName,
+	rangeName,
+	type SheetQueryResult,
+	type SheetSummary
+} from "@filen/office/core/sheet"
 import type { GridRect } from "@filen/office/react/sheet"
 import { isSafeAbsoluteHref } from "@/lib/safeUrl"
 
@@ -99,14 +106,27 @@ export type LinkFormResult =
 	| { readonly ok: false; readonly field: "address" | "reference" }
 
 const REFERENCE = /^\$?[A-Za-z]{1,3}\$?\d{1,7}(?::\$?[A-Za-z]{1,3}\$?\d{1,7})?$/
-const NAME = /^[A-Za-z_\\][\w.\\?]*$/
+
+// Whether the dialog takes `reference` as a defined name, a built-in one (_xlnm.Print_Area) included.
+function isName(reference: string): boolean {
+	const problem = definedNameProblem(reference)
+
+	return problem === null || problem === "reserved"
+}
+
+// The defined name a link's location is, null when it is a reference or no name the dialog takes.
+export function locationName(location: string | null): string | null {
+	const name = location?.trim().replace(/^#/, "") ?? ""
+
+	return isName(name) ? name : null
+}
 
 // A web address without its scheme ("filen.io") is taken as https, as Excel takes one; a bare email address as mailto.
 export function linkTarget(form: LinkForm): LinkFormResult {
 	if (form.kind === "place") {
 		const reference = form.reference.trim()
 
-		if (!REFERENCE.test(reference) && !NAME.test(reference)) return { ok: false, field: "reference" }
+		if (!REFERENCE.test(reference) && !isName(reference)) return { ok: false, field: "reference" }
 
 		const sheet = form.sheet.trim()
 

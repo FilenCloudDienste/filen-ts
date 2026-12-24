@@ -1,13 +1,13 @@
 import { useId, useState } from "react"
 import { useTranslation } from "react-i18next"
-import type { SheetSummary } from "@filen/office/core/sheet"
+import { rangeName, type SheetSummary } from "@filen/office/core/sheet"
 import { FormDialog } from "@/components/dialogs/formDialog"
 import { Field, FieldError, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { linkTarget, placeName, type LinkForm, type SheetLink } from "@/features/spreadsheet/comments/annotations.logic"
+import { linkTarget, locationName, placeName, type LinkForm, type SheetLink } from "@/features/spreadsheet/comments/annotations.logic"
 
 // Excel's Insert Hyperlink (Ctrl/Cmd+K): a web, mail or phone address, or a place in this workbook (a sheet and a cell
 // reference, or a defined name); what the cell shows and a ScreenTip. Opened on a linked cell, it edits that link.
@@ -41,7 +41,8 @@ function initialForm({ link, shown, sheets, sheet }: LinkDialogProps): LinkForm 
 			kind: "place",
 			address: "",
 			sheet: place === null ? own : (sheets.find(candidate => candidate.id === place.sheet)?.name ?? own),
-			reference: place === null ? (link?.location ?? "") : name.slice(bang + 1),
+			// A defined name stays one: its cells may change later.
+			reference: locationName(link?.location ?? null) ?? (place === null ? (link?.location ?? "") : name.slice(bang + 1)),
 			text: shown,
 			tooltip: link?.tooltip ?? ""
 		}
@@ -73,6 +74,13 @@ export function LinkDialog(props: LinkDialogProps) {
 	const result = linkTarget(form)
 	const change = (next: Partial<LinkForm>): void => {
 		setForm(current => ({ ...current, ...next }))
+	}
+	// A name goes to its own sheet whatever is chosen here, so another sheet takes the cells of the name the link had.
+	const changeSheet = (next: string): void => {
+		const place = link?.place ?? null
+		const named = place !== null && form.reference === locationName(link?.location ?? null)
+
+		change(named && next !== form.sheet ? { sheet: next, reference: rangeName(place.range) } : { sheet: next })
 	}
 	const sheetItems = sheets.filter(sheet => sheet.kind === "worksheet").map(sheet => ({ value: sheet.name, label: sheet.name }))
 	const title = t(link === null ? "previewSheetLinkInsertTitle" : "previewSheetLinkEditTitle")
@@ -159,7 +167,7 @@ export function LinkDialog(props: LinkDialogProps) {
 								value={form.sheet}
 								onValueChange={(next: string | null) => {
 									if (next !== null) {
-										change({ sheet: next })
+										changeSheet(next)
 									}
 								}}
 							>
