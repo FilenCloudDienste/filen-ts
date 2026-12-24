@@ -1,6 +1,6 @@
 import type { Mark, MarkType, Node } from "prosemirror-model"
 import { redoDepth, undoDepth } from "prosemirror-history"
-import { NodeSelection, TextSelection, type EditorState, type Selection, type Transaction } from "prosemirror-state"
+import { AllSelection, NodeSelection, TextSelection, type EditorState, type Selection, type Transaction } from "prosemirror-state"
 import type { Slicing } from "../../slicing"
 import { HitTester, LINE_FLOATS, LINE_INTS, LineFloat, LineInt, type StyleTable } from "../../text/index"
 import {
@@ -289,7 +289,12 @@ export class PagedEditor {
 			geometry: new PagedGeometry(
 				edits,
 				index,
-				{ page: at => this.page(at), info: at => this.shown[at], peek: (first, last) => this.peekPages(first, last) },
+				{
+					page: at => this.page(at),
+					info: at => this.shown[at],
+					peek: (first, last) => this.peekPages(first, last),
+					cell: key => this.layout.laidTables.cellOf(key)
+				},
 				this.tester,
 				region ?? Region.TEXTBOX
 			),
@@ -2092,7 +2097,9 @@ export class PagedEditor {
 		return this.apply(state.tr.setSelection(textSelection(state.doc, range.from, range.to)), -1, undefined)
 	}
 
-	// The caret one line down or up, keeping the x it started from; false at the document's ends.
+	// The caret one line down or up, keeping the x it started from. False when it did not move: while the body is being
+	// laid out, the line above or below may be on a page that is missing (not laid out yet, or let go), which is not the
+	// document's start or end. The whole document selected has no caret on any page and always goes to its start or end.
 	moveVertical(dir: 1 | -1, extend: boolean): boolean {
 		const state = this.session.state
 		const head = state.selection.head
@@ -2102,6 +2109,10 @@ export class PagedEditor {
 		const hit = this.geometry.verticalMove(head, this.affinityValue, goal, dir)
 
 		if (hit === undefined) {
+			const layingOut = !this.layout.final && this.active === this.body && !(state.selection instanceof AllSelection)
+
+			if (layingOut && (dir > 0 ? !this.onLastLine(caret) : caret?.page !== 0)) return false
+
 			// Past the first or last line: the document's start or end.
 			const pos = dir > 0 ? endOf(state.doc) : startOf(state.doc)
 			const anchor = extend ? state.selection.anchor : pos
@@ -2114,6 +2125,17 @@ export class PagedEditor {
 		const kept = caret?.turn === this.geometry.locate(hit.pos, hit.affinity)?.turn ? goal : undefined
 
 		return this.apply(state.tr.setSelection(textSelection(state.doc, anchor, hit.pos)), hit.affinity, kept)
+	}
+
+	// Whether the caret, drawn at `caret`, is on the document's last line; not known, so no, while it is not drawn.
+	private onLastLine(caret: CaretBox | undefined): boolean {
+		const state = this.session.state
+
+		if (caret === undefined || !inLastTextblock(state)) return false
+
+		const end = this.geometry.locate(endOf(state.doc), 1)
+
+		return caret.page === end?.page && caret.line === end.line
 	}
 
 	// How the caret's line runs: 0 upright, 90 top to bottom, 270 bottom to top (text turned in a table cell); arrow
@@ -2204,6 +2226,11 @@ function textSelection(doc: Node, anchor: number, head: number): Selection {
 	const $head = doc.resolve(Math.max(0, Math.min(head, size)))
 
 	return TextSelection.between($anchor, $head)
+}
+
+// Whether no textblock follows the caret's.
+function inLastTextblock(state: EditorState): boolean {
+	return state.selection.head >= TextSelection.atEnd(state.doc).$head.start()
 }
 
 function startOf(doc: Node): number {

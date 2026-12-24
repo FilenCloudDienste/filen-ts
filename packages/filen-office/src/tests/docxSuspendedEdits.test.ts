@@ -2,6 +2,7 @@ import { TextSelection } from "prosemirror-state"
 import { describe, expect, it, vi } from "vitest"
 import { saveDocx } from "@filen/office/core/docx/write"
 import { paragraphPos } from "../core/docx/paged/editor"
+import { STYLES_PART } from "./docxEditFixtures"
 import { buildDocx, p } from "./docxSynthetic"
 import { readBytes } from "./layoutFixtures"
 import { pageDigest, pagedEditor, savedDigest, settleAll } from "./pagedFixtures"
@@ -37,6 +38,56 @@ describe("edits while the pages rest", () => {
 
 		expect(pageDigest(editor.layout)).toEqual(await savedDigest(saved.bytes as Uint8Array))
 		applied.mockRestore()
+		editor.dispose()
+	})
+
+	it("in a header are laid out to the end on resume, also when taking them restarts the layout", async () => {
+		const heading = (text: string, breakBefore: boolean): string =>
+			`<w:p><w:pPr><w:pStyle w:val="Heading1"/>${breakBefore ? "<w:pageBreakBefore/>" : ""}</w:pPr><w:r><w:t>${text}</w:t></w:r></w:p>`
+		const { editor, pkg, context } = await pagedEditor(
+			buildDocx({
+				body:
+					heading("Alpha", false) +
+					heading("Beta", true) +
+					'<w:sectPr><w:headerReference w:type="default" r:id="rId20"/><w:pgSz w:w="12240" w:h="15840"/></w:sectPr>',
+				headers: { rId20: p("Head") },
+				parts: [
+					STYLES_PART(
+						'<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>' +
+							'<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/></w:style>'
+					)
+				],
+				relationships: [{ id: "rIdS", type: "styles", target: "styles.xml" }]
+			})
+		)
+		const layout = editor.layout
+
+		await settleAll(editor)
+		expect(
+			editor.enterStory(
+				editor.edits.model.stories.findIndex(story => story.kind === "header"),
+				0
+			)
+		).toBe(true)
+		editor.suspend()
+		// A style no header looked for before: every page is laid out again for it.
+		expect(await editor.execute({ type: "insert.field", instruction: ' STYLEREF "Heading 1" ' })).toBe(true)
+		expect(layout.final).toBe(true)
+
+		editor.resume()
+		expect(layout.final).toBe(false)
+		// By the run in the background alone.
+		await editor.whenSettled()
+		expect(layout.final).toBe(true)
+		await settleAll(editor)
+
+		const saved = await saveDocx({ pkg, context, sessions: editor.sessions })
+		const pages = pageDigest(layout)
+
+		expect(pages).toHaveLength(2)
+		expect(pages[0]).toContain('"AlphaHead"')
+		expect(pages[1]).toContain('"BetaHead"')
+		expect(pages).toEqual(await savedDigest(saved.bytes as Uint8Array))
 		editor.dispose()
 	})
 
