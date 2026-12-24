@@ -19,6 +19,7 @@ import { FAKE_PLAN } from "@/tests/support/fakeVideoEditClient"
 class FakeVideo extends EventTarget {
 	paused = true
 	seeking = false
+	ended = false
 	currentTime = 0
 	duration = 100
 	playbackRate = 1
@@ -28,6 +29,7 @@ class FakeVideo extends EventTarget {
 
 	play(): Promise<void> {
 		this.paused = false
+		this.ended = false
 		this.dispatchEvent(new Event("play"))
 
 		return Promise.resolve()
@@ -37,6 +39,31 @@ class FakeVideo extends EventTarget {
 		this.paused = true
 		this.dispatchEvent(new Event("pause"))
 	}
+}
+
+// Chromium keeps currentTime in whole microseconds. Returns the times assigned to the element.
+function truncateTimes(video: FakeVideo): number[] {
+	const assigned: number[] = []
+	let time = video.currentTime
+
+	Object.defineProperty(video, "currentTime", {
+		get: () => time,
+		set: (value: number) => {
+			assigned.push(value)
+			time = Math.trunc(value * 1e6) / 1e6
+		}
+	})
+
+	return assigned
+}
+
+// The element runs out while playing: it pauses itself, then ends.
+function runOut(video: FakeVideo): void {
+	video.currentTime = video.duration
+	video.paused = true
+	video.ended = true
+	video.dispatchEvent(new Event("pause"))
+	video.dispatchEvent(new Event("ended"))
 }
 
 let frames: FrameRequestCallback[] = []
@@ -201,6 +228,209 @@ describe("EditorPlayback", () => {
 		playback.pause()
 
 		expect(settled).toEqual([7])
+	})
+
+	it("seeks once to a kept start the element cannot hold exactly", () => {
+		const { playback, video } = setUp()
+		const assigned = truncateTimes(video)
+		const start = 5 + 1 / 30
+
+		playback.setKeep([
+			{ start, end: 10 },
+			{ start: 20 + 1 / 30, end: 30 }
+		])
+		playback.play()
+		runFrame()
+		runFrame()
+
+		expect(assigned).toEqual([start])
+		expect(playback.time).toBe(start)
+
+		video.currentTime = 10.01
+		assigned.length = 0
+		runFrame()
+		runFrame()
+
+		expect(assigned).toEqual([20 + 1 / 30])
+
+		// The clock running on is read as it is.
+		video.currentTime = 20.05
+		expect(playback.time).toBe(20.05)
+	})
+
+	it("settles a paused step on the time asked for, not on the element's rounding of it", () => {
+		vi.useFakeTimers()
+
+		try {
+			const { playback, video } = setUp()
+			const assigned = truncateTimes(video)
+			const settled: number[] = []
+
+			playback.onSettle(time => {
+				settled.push(time)
+			})
+			playback.seek(1 / 30)
+			vi.advanceTimersByTime(1000)
+			video.dispatchEvent(new Event("seeked"))
+
+			expect(new Set(settled)).toEqual(new Set([1 / 30]))
+			expect(playback.time).toBe(1 / 30)
+
+			// Already there: no second seek.
+			playback.seek(1 / 30)
+			vi.advanceTimersByTime(1000)
+			expect(assigned).toEqual([1 / 30])
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+
+	it("reads a new element's own time", () => {
+		const { playback, video } = setUp()
+		const next = new FakeVideo()
+
+		void video.play()
+		playback.seek(5)
+		next.currentTime = 5.0004
+		playback.attach(next as unknown as HTMLVideoElement)
+
+		expect(playback.time).toBe(5.0004)
+	})
+
+	it("loops a selection that reaches the end of the video, keeping the pace", () => {
+		const { playback, video } = setUp()
+		const settled: number[] = []
+
+		playback.setKeep([{ start: 0, end: 100 }])
+		playback.setLoop({ start: 18, end: 100 })
+		playback.onSettle(time => {
+			settled.push(time)
+		})
+		video.currentTime = 50
+		playback.play()
+		playback.shuttleForward()
+
+		for (let lap = 0; lap < 2; lap++) {
+			runOut(video)
+
+			expect(video.paused).toBe(false)
+			expect(video.currentTime).toBe(18)
+			expect(video.playbackRate).toBe(2)
+
+			// Still ticking.
+			video.currentTime = 30
+			runFrame()
+			expect(playback.time).toBe(30)
+			expect(frames).toHaveLength(1)
+		}
+
+		expect(settled).toEqual([])
+	})
+
+	it("starts the next lap at the first kept part when nothing in the selection is kept", () => {
+		const { playback, video } = setUp()
+
+		playback.setKeep([
+			{ start: 0, end: 30 },
+			{ start: 90, end: 100 }
+		])
+		playback.setLoop({ start: 40, end: 50 })
+		video.currentTime = 95
+		playback.play()
+		runOut(video)
+
+		expect(video.paused).toBe(false)
+		expect(video.currentTime).toBe(0)
+	})
+
+	it("stays at the end when a paused playhead is moved there or a pause was asked for", () => {
+		vi.useFakeTimers()
+
+		try {
+			const { playback, video } = setUp()
+			const settled: number[] = []
+
+			playback.setKeep([{ start: 0, end: 100 }])
+			playback.setLoop({ start: 18, end: 100 })
+			playback.onSettle(time => {
+				settled.push(time)
+			})
+
+			// A paused seek to the end fires `ended` too.
+			playback.seek(100)
+			vi.advanceTimersByTime(1000)
+			video.ended = true
+			video.dispatchEvent(new Event("ended"))
+			expect(video.paused).toBe(true)
+			expect(video.currentTime).toBe(100)
+
+			// A pause held for a seek in flight.
+			playback.play()
+			video.seeking = true
+			playback.pause()
+			runOut(video)
+			expect(video.paused).toBe(true)
+			expect(settled.at(-1)).toBe(100)
+
+			// A pause made on the very last frame.
+			video.seeking = false
+			video.dispatchEvent(new Event("seeked"))
+			playback.play()
+			video.currentTime = 100
+			video.ended = true
+			playback.pause()
+			video.dispatchEvent(new Event("ended"))
+			expect(video.paused).toBe(true)
+			expect(video.currentTime).toBe(100)
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+
+	it("stops at the end without a loop and plays again at the recipe's speed", () => {
+		const { playback, video } = setUp()
+		const settled: number[] = []
+
+		playback.setKeep([{ start: 0, end: 100 }])
+		playback.setSpeed(1.5)
+		playback.onSettle(time => {
+			settled.push(time)
+		})
+		playback.play()
+		playback.shuttleForward()
+		playback.shuttleForward()
+		expect(video.playbackRate).toBe(6)
+
+		runOut(video)
+		expect(video.paused).toBe(true)
+		expect(settled.at(-1)).toBe(100)
+
+		playback.toggle()
+		expect(video.currentTime).toBe(0)
+		expect(video.playbackRate).toBe(1.5)
+	})
+
+	it("goes on when the end is told after a frame already went back", () => {
+		const { playback, video } = setUp()
+
+		playback.play()
+		playback.shuttleForward()
+		video.dispatchEvent(new Event("ended"))
+		video.currentTime = 10.5
+		runFrame()
+
+		expect(video.currentTime).toBe(20)
+		expect(video.playbackRate).toBe(2)
+	})
+
+	it("applies the speed again once the element loaded a source", () => {
+		const { playback, video } = setUp()
+
+		playback.setSpeed(2)
+		video.playbackRate = 1
+		video.dispatchEvent(new Event("loadedmetadata"))
+
+		expect(video.playbackRate).toBe(2)
 	})
 
 	it("previews mute and gain on the element", () => {

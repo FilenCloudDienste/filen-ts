@@ -1,4 +1,4 @@
-import { pauseMedia } from "@filen/shared/heldPause"
+import { hasHeldPause, pauseMedia } from "@filen/shared/heldPause"
 import { playMedia } from "@/lib/media/useMediaState"
 import type { TimeRange } from "@/features/preview/videoEdit/types"
 import { playableTime, previewVolume } from "@/features/preview/videoEdit/lib/recipe"
@@ -7,6 +7,10 @@ import { playableTime, previewVolume } from "@/features/preview/videoEdit/lib/re
 // rests), or at once on play: the paused picture is the client's exact frame, and the element decoding every step too
 // would be a second decoder (iOS runs one at a time).
 const ELEMENT_SEEK_DELAY_MS = 400
+
+// An element this close to the time it was last sent to is there: Chromium keeps currentTime in whole microseconds, and
+// a hair before a kept part's start reads as the removed section or the frame before.
+const ASSIGNED_TIME_TOLERANCE = 0.001
 
 // The editor's playback over the preview's own <video>: plays only what is kept (jumping over removed sections and
 // looping a selection), at the recipe's speed with the pitch kept, and tells the playhead where it is once per
@@ -24,6 +28,10 @@ export class EditorPlayback {
 	private frame = 0
 	// The paused playhead, while the element has not been moved there yet.
 	private pausedAt: number | null = null
+	// The exact time the element was last sent to.
+	private assignedTime: number | null = null
+	// Playback was asked for and not stopped since: the element pausing itself at its end keeps this while a loop is on.
+	private playing = false
 	private seekTimer: ReturnType<typeof setTimeout> | null = null
 	private readonly listeners = new Set<(time: number) => void>()
 	private readonly settleListeners = new Set<(time: number) => void>()
@@ -37,7 +45,9 @@ export class EditorPlayback {
 			return
 		}
 
-		const tick = (): void => {
+		const metadata = (): void => {
+			// Loading a source reset the element's rate.
+			this.applyRate()
 			this.emit()
 		}
 		// The element moved by itself (a restored position) or reached what was asked of it.
@@ -54,32 +64,65 @@ export class EditorPlayback {
 			}
 		}
 		const play = (): void => {
+			this.playing = !video.paused
 			this.startLoop()
 		}
 		const stop = (): void => {
+			this.playing = false
 			this.stopLoop()
+
+			if (video.paused) {
+				this.shuttle = 1
+				this.applyRate()
+			}
+
 			this.emit()
 			this.emitSettle()
 		}
+		const pause = (): void => {
+			// `ended` follows and starts the next lap: nothing came to rest.
+			if (this.playing && video.ended && this.loop !== null) {
+				return
+			}
+
+			stop()
+		}
+		const ended = (): void => {
+			// A frame went back before this was told.
+			if (!video.paused) {
+				return
+			}
+
+			// A paused element moved to its end tells this too, and stays there.
+			if (this.playing && this.loop !== null && !hasHeldPause(video)) {
+				this.assignTime(video, playableTime(this.keep, Infinity, this.loop).time)
+				playMedia(video)
+
+				return
+			}
+
+			stop()
+		}
 
 		video.addEventListener("seeked", seeked)
-		video.addEventListener("loadedmetadata", tick)
+		video.addEventListener("loadedmetadata", metadata)
 		video.addEventListener("loadeddata", loaded)
 		video.addEventListener("play", play)
-		video.addEventListener("pause", stop)
-		video.addEventListener("ended", stop)
+		video.addEventListener("pause", pause)
+		video.addEventListener("ended", ended)
 		this.detachers.push(() => {
 			video.removeEventListener("seeked", seeked)
-			video.removeEventListener("loadedmetadata", tick)
+			video.removeEventListener("loadedmetadata", metadata)
 			video.removeEventListener("loadeddata", loaded)
 			video.removeEventListener("play", play)
-			video.removeEventListener("pause", stop)
-			video.removeEventListener("ended", stop)
+			video.removeEventListener("pause", pause)
+			video.removeEventListener("ended", ended)
 		})
 		this.applyRate()
 		this.applySound()
 
 		if (!video.paused) {
+			this.playing = true
 			this.startLoop()
 		}
 	}
@@ -93,6 +136,8 @@ export class EditorPlayback {
 		}
 
 		this.video = null
+		this.assignedTime = null
+		this.playing = false
 	}
 
 	setKeep(keep: readonly TimeRange[]): void {
@@ -116,7 +161,7 @@ export class EditorPlayback {
 	}
 
 	get time(): number {
-		return this.pausedAt ?? this.video?.currentTime ?? 0
+		return this.pausedAt ?? (this.video === null ? 0 : this.elementTime(this.video))
 	}
 
 	get paused(): boolean {
@@ -159,7 +204,7 @@ export class EditorPlayback {
 		const target = Math.max(0, Math.min(duration, time))
 
 		if (!video.paused) {
-			video.currentTime = target
+			this.assignTime(video, target)
 			this.emit()
 
 			return
@@ -191,17 +236,14 @@ export class EditorPlayback {
 
 		this.flushSeek()
 
-		const at = playableTime(this.keep, video.currentTime, this.loop)
-
-		if (at.jumped) {
-			video.currentTime = at.time
-		}
-
+		this.skipRemoved(video)
+		this.playing = true
 		playMedia(video)
 	}
 
 	pause(): void {
 		if (this.video !== null) {
+			this.playing = false
 			this.shuttle = 1
 			this.applyRate()
 			pauseMedia(this.video)
@@ -241,8 +283,28 @@ export class EditorPlayback {
 
 		this.pausedAt = null
 
-		if (at !== null && this.video !== null && this.video.currentTime !== at) {
-			this.video.currentTime = at
+		if (at !== null && this.video !== null && this.elementTime(this.video) !== at) {
+			this.assignTime(this.video, at)
+		}
+	}
+
+	private assignTime(video: HTMLVideoElement, time: number): void {
+		this.assignedTime = time
+		video.currentTime = time
+	}
+
+	private elementTime(video: HTMLVideoElement): number {
+		const time = video.currentTime
+
+		return this.assignedTime !== null && Math.abs(time - this.assignedTime) < ASSIGNED_TIME_TOLERANCE ? this.assignedTime : time
+	}
+
+	// Moves the element out of a removed section, or back to where the loop starts.
+	private skipRemoved(video: HTMLVideoElement): void {
+		const at = playableTime(this.keep, this.elementTime(video), this.loop)
+
+		if (at.jumped) {
+			this.assignTime(video, at.time)
 		}
 	}
 
@@ -294,12 +356,7 @@ export class EditorPlayback {
 				return
 			}
 
-			const at = playableTime(this.keep, video.currentTime, this.loop)
-
-			if (at.jumped) {
-				video.currentTime = at.time
-			}
-
+			this.skipRemoved(video)
 			this.emit()
 			this.frame = requestAnimationFrame(step)
 		}
