@@ -25,6 +25,11 @@ export function appHelpShownHere(entry: AppHelpEntry): boolean {
 	return entry.platform === undefined || entry.platform === (isDesktopApp() ? "desktop" : "web")
 }
 
+// The description this app's page shows for the row.
+export function appHelpDescriptionKey(entry: AppHelpEntry): string {
+	return isDesktopApp() ? (entry.desktopDescriptionKey ?? entry.descriptionKey) : entry.descriptionKey
+}
+
 // The registry types its keys as plain "namespace:key" strings, which i18n.t takes with a defaultValue; the registry
 // drift test (appHelpRegistry.test.ts) pins that every one exists.
 
@@ -40,5 +45,5 @@ export function appHelpLanguages(language: string): readonly (string | undefined
 
 // A setting's words in each of `languages`, its title's and its description's.
 export function appHelpEntryWords(entry: AppHelpEntry, languages: readonly (string | undefined)[]): AppHelpWords[] {
-	return languages.map(lng => appHelpWords(appHelpSearchText(entry.titleKey, lng), appHelpSearchText(entry.descriptionKey, lng)))
+	return languages.map(lng => appHelpWords(appHelpSearchText(entry.titleKey, lng), appHelpSearchText(appHelpDescriptionKey(entry), lng)))
 }

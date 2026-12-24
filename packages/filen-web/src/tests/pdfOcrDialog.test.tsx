@@ -339,7 +339,11 @@ describe("OcrLanguagesRow", () => {
 		setOcrLanguages(["fra", "eng"])
 		render(<OcrLanguagesRow />)
 
-		expect(screen.getByText("French, English")).toBeTruthy()
+		const shown = screen.getByText("French, English")
+
+		// The row's control side never shrinks beside the label, so a long list needs a width of its own to truncate at.
+		expect(["truncate", "sm:max-w-40", "lg:max-w-64"].every(name => shown.classList.contains(name))).toBe(true)
+		expect(shown.title).toBe("French, English")
 		fireEvent.click(screen.getByText("previewPdfOcrSettingsChange"))
 		fireEvent.click(screen.getByLabelText('previewPdfOcrRemoveLanguage {"language":"French"}'))
 		fireEvent.click(screen.getByText("previewPdfOcrSettingsSave"))

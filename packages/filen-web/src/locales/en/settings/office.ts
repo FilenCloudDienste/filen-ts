@@ -63,6 +63,8 @@ export const settingsOffice = {
 	settingsOfficeProofingLanguageDescription: "For text the document gives no language.",
 	/** Settings > Office — select option: follow the browser's language (proofing language, regional format) */
 	settingsOfficeBrowserLanguage: "Browser language",
+	/** Settings > Office — settingsOfficeBrowserLanguage in the desktop app: follow the operating system's language */
+	settingsOfficeSystemLanguage: "System language",
 	/** Settings > Office — switch: words written all in capitals are not checked */
 	settingsOfficeIgnoreUppercase: "Ignore words in UPPERCASE",
 	/** Settings > Office — ignore uppercase switch description */

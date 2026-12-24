@@ -10,8 +10,12 @@ export const settingsLanguage = {
 	settingsLanguageTitle: "Language",
 	/** Appearance → General — description under the language select; dates and numbers keep the browser's format */
 	settingsLanguageDescription: "The language of the app. Dates and numbers follow your browser's region.",
+	/** Appearance → General — settingsLanguageDescription in the desktop app, where dates and numbers keep the format of the operating system's language */
+	settingsLanguageDescriptionDesktop: "The language of the app. Dates and numbers follow your system's language.",
 	/** Appearance → General — language select option that follows the browser's preferred languages instead of a fixed pick */
 	settingsLanguageSystem: "Browser default",
+	/** Appearance → General — settingsLanguageSystem in the desktop app: follows the operating system's preferred languages */
+	settingsLanguageSystemDesktop: "System default",
 	/** Appearance → General — error toast when the picked language's text could not be downloaded; the app stays in English until a reload */
 	settingsLanguageLoadFailed: "The language couldn't be loaded. Check your connection and reload the page.",
 	/** Appearance — title of the group holding note settings */

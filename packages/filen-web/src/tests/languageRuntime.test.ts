@@ -4,7 +4,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { createElement } from "react"
 import { cleanup, fireEvent, render, screen } from "@testing-library/react"
 
-const { toastError, kv } = vi.hoisted(() => ({ toastError: vi.fn(), kv: new Map<string, unknown>() }))
+const { toastError, kv, desktop } = vi.hoisted(() => ({
+	toastError: vi.fn(),
+	kv: new Map<string, unknown>(),
+	desktop: { on: false }
+}))
+
+vi.mock("@/lib/desktop", async importOriginal => ({
+	...(await importOriginal<typeof import("@/lib/desktop")>()),
+	isDesktopApp: () => desktop.on
+}))
 
 // de, zh and zh-TW ship near-complete catalogs; fr has a partial one.
 vi.mock("@/locales/.catalogs.json", () => ({ default: { languages: { de: 1e9, zh: 1e9, "zh-TW": 1e9, fr: 1 } } }))
@@ -21,16 +30,22 @@ vi.mock("@/lib/storage/adapter", () => ({
 }))
 // The select itself is the shared row's concern; a button per option drives onChange here.
 vi.mock("@/features/settings/components/settingRows", () => ({
-	SettingsSelectRow: (props: { options: readonly { value: string; label: string }[]; onChange: (value: string) => void }) =>
+	SettingsSelectRow: (props: {
+		description: string
+		options: readonly { value: string; label: string }[]
+		onChange: (value: string) => void
+	}) =>
 		createElement(
 			"div",
 			null,
+			props.description,
 			props.options.map(option =>
 				createElement(
 					"button",
 					{
 						key: option.value,
 						type: "button",
+						title: option.label,
 						onClick: () => {
 							props.onChange(option.value)
 						}
@@ -225,6 +240,26 @@ describe("reconcileLanguagePreference", () => {
 })
 
 describe("LanguageRow", () => {
+	afterEach(() => {
+		desktop.on = false
+	})
+
+	it("speaks of the browser on the web and of the system in the desktop app", () => {
+		const { container } = render(createElement(LanguageRow))
+
+		expect(screen.getByRole("button", { name: "system" }).title).toBe("Browser default")
+		expect(container.textContent).toContain("Dates and numbers follow your browser's region.")
+		cleanup()
+
+		desktop.on = true
+
+		const app = render(createElement(LanguageRow))
+
+		expect(screen.getByRole("button", { name: "system" }).title).toBe("System default")
+		expect(app.container.textContent).toContain("Dates and numbers follow your system's language.")
+		expect(app.container.textContent).not.toContain("browser")
+	})
+
 	it("stores the pick and shows an error when its catalog cannot be fetched", async () => {
 		fetchMock.mockImplementationOnce(() => Promise.resolve(new Response(null, { status: 404 })))
 		render(createElement(LanguageRow))

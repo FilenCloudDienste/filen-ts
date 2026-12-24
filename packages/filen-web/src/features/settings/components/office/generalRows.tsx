@@ -43,6 +43,7 @@ export function OfficeGeneralRows() {
 		)
 	}
 
+	const authorName = settings.authorName ?? t("settingsDocumentsAuthorNameUnset")
 	const mode = initialsMode(settings.authorInitials)
 	const modes: readonly { value: InitialsMode; label: string }[] = [
 		{ value: "name", label: t("settingsOfficeAuthorInitialsFromName") },
@@ -76,8 +77,12 @@ export function OfficeGeneralRows() {
 				description={t("settingsDocumentsAuthorNameDescription")}
 			>
 				<div className="flex min-w-0 items-center gap-3">
-					<span className="truncate text-sm text-muted-foreground">
-						{settings.authorName ?? t("settingsDocumentsAuthorNameUnset")}
+					{/* Capped: the row's control side takes its full width beside the label, so truncate alone never applies. */}
+					<span
+						className="truncate text-sm text-muted-foreground sm:max-w-40 lg:max-w-64"
+						title={authorName}
+					>
+						{authorName}
 					</span>
 					<Button
 						type="button"

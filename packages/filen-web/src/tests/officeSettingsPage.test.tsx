@@ -19,7 +19,13 @@ const hooks = vi.hoisted(() => ({
 	settings: noSettings(),
 	save: vi.fn<(key: string, value: unknown) => Promise<void>>(),
 	view: vi.fn<(change: Record<string, unknown>) => void>(),
-	toastError: vi.fn()
+	toastError: vi.fn(),
+	desktop: false
+}))
+
+vi.mock("@/lib/desktop", async importOriginal => ({
+	...(await importOriginal<typeof import("@/lib/desktop")>()),
+	isDesktopApp: () => hooks.desktop
 }))
 
 vi.mock("@/features/office/lib/officeSettings", () => ({
@@ -39,10 +45,12 @@ import "@/lib/i18n"
 import { settings as EN_SETTINGS } from "@/locales/en/settings"
 import { OfficeGeneralRows } from "@/features/settings/components/office/generalRows"
 import { OfficeProofingRows } from "@/features/settings/components/office/proofingRows"
+import { OfficeRegionalRows } from "@/features/settings/components/office/regionalRows"
 import { OfficeLayoutRows } from "@/features/settings/components/office/deviceRows"
 
 beforeEach(() => {
 	hooks.online = true
+	hooks.desktop = false
 	hooks.settings = {}
 	hooks.save.mockResolvedValue(undefined)
 })
@@ -126,6 +134,37 @@ describe("the Office settings", () => {
 		expect(screen.getByRole("switch", { name: EN_SETTINGS.settingsOfficeFlagRepeated }).hasAttribute("data-disabled")).toBe(true)
 		// The dictionary stays reachable: its words are the user's, whatever spelling does now.
 		expect(screen.getByRole("button", { name: EN_SETTINGS.settingsOfficeDictionary }).hasAttribute("disabled")).toBe(false)
+	})
+
+	it("truncates a long author name, with all of it in the title", () => {
+		const authorName = "Dr. Maximilian Mustermann, Kanzlei Mueller & Partner"
+
+		hooks.settings = { authorName }
+		render(createElement(OfficeGeneralRows))
+
+		const value = screen.getByText(authorName)
+
+		// The row's control side never shrinks beside the label, so the value needs a width of its own to truncate at.
+		expect(["truncate", "sm:max-w-40", "lg:max-w-64"].every(name => value.classList.contains(name))).toBe(true)
+		expect(value.title).toBe(authorName)
+	})
+
+	it("names the language that is followed after the browser on the web, after the system in the desktop app", () => {
+		// Each trigger's text, less its arrow.
+		const choices = (): string[] =>
+			[EN_SETTINGS.settingsOfficeProofingLanguage, EN_SETTINGS.settingsOfficeRegionalFormat].map(name =>
+				screen.getByRole("combobox", { name }).textContent.replace(/[^A-Za-z ]/g, "")
+			)
+		const rows = () => createElement("div", null, createElement(OfficeProofingRows), createElement(OfficeRegionalRows))
+		const { unmount } = render(rows())
+
+		expect(choices()).toEqual(["Browser language", "Browser language"])
+		unmount()
+
+		hooks.desktop = true
+		render(rows())
+
+		expect(choices()).toEqual(["System language", "System language"])
 	})
 
 	it("writes the layout to this device, also offline", () => {

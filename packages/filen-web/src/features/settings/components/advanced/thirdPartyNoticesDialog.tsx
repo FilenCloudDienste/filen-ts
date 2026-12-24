@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react"
+import { useMemo, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { useQuery } from "@tanstack/react-query"
 import { useVirtualList } from "@/lib/virtualList"
@@ -64,6 +64,8 @@ export function ThirdPartyNoticesDialog({ open, onOpenChange }: ThirdPartyNotice
 	const [query, setQuery] = useState("")
 	const [selected, setSelected] = useState<ThirdPartyNotice | null>(null)
 	const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null)
+	// Where the list stood when a package was opened, which unmounts it; taken once, by the scroller Back mounts.
+	const pendingScrollTop = useRef<number | null>(null)
 	const payload = useThirdPartyNotices(open)
 	// Memoized by hand: a useVirtualList option captures it, which holds it mutable across the hook call, so the compiler
 	// would rebuild it, and the key function with it (laying out every row again), on every render.
@@ -80,6 +82,16 @@ export function ThirdPartyNoticesDialog({ open, onOpenChange }: ThirdPartyNotice
 			return notice === undefined ? index : `${notice.ecosystem}:${notice.name}@${notice.version}`
 		}
 	})
+
+	const scrollerRef = (element: HTMLDivElement | null) => {
+		// Before the list attaches, which reads the offset as it does: the rows render where they stood.
+		if (element !== null && pendingScrollTop.current !== null) {
+			element.scrollTop = pendingScrollTop.current
+			pendingScrollTop.current = null
+		}
+
+		setScrollElement(element)
+	}
 
 	return (
 		<Dialog
@@ -114,7 +126,7 @@ export function ThirdPartyNoticesDialog({ open, onOpenChange }: ThirdPartyNotice
 							</Empty>
 						) : (
 							<div
-								ref={setScrollElement}
+								ref={scrollerRef}
 								className="h-96 scrollbar-gutter-stable overflow-y-auto"
 							>
 								<div
@@ -138,6 +150,7 @@ export function ThirdPartyNoticesDialog({ open, onOpenChange }: ThirdPartyNotice
 													variant="ghost"
 													className="h-12 w-full justify-start px-3"
 													onClick={() => {
+														pendingScrollTop.current = scrollElement?.scrollTop ?? null
 														setSelected(notice)
 													}}
 												>

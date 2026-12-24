@@ -11,6 +11,7 @@ import { DictionaryDialog } from "@/features/settings/components/office/dictiona
 import { BROWSER_LANGUAGE, languageName } from "@/features/settings/components/office/languageNames"
 import type { SettingsKey } from "@/lib/i18n"
 import { Button } from "@/components/ui/button"
+import { isDesktopApp } from "@/lib/desktop"
 import { useIsOnline } from "@/lib/useIsOnline"
 
 // One per shipped dictionary (a bundled dictionary checks the text; nothing is downloaded for a language without one).
@@ -74,7 +75,10 @@ export function OfficeProofingRows() {
 				description={t("settingsOfficeProofingLanguageDescription")}
 				id="office-proofing-language"
 				options={[
-					{ value: BROWSER_LANGUAGE, label: t("settingsOfficeBrowserLanguage") },
+					{
+						value: BROWSER_LANGUAGE,
+						label: t(isDesktopApp() ? "settingsOfficeSystemLanguage" : "settingsOfficeBrowserLanguage")
+					},
 					...PROOFING_LANGUAGES.map(tag => ({ value: tag, label: languageName(tag, i18n.language) }))
 				]}
 				value={settings.proofingLanguage ?? BROWSER_LANGUAGE}

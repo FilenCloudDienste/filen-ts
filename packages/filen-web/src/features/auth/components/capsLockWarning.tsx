@@ -9,14 +9,15 @@ import { cn } from "@filen/shared"
 // screen readers. While empty it is zero-height but still a flex item, so the enclosing Field's gap-3 is
 // cancelled — otherwise every password field would permanently carry one extra line of space.
 //
-// yellow-500 sits at ~1.9:1 on the light theme's near-white card, so the light shade goes one step darker.
+// yellow-500 sits at ~1.9:1 on the light theme's card and yellow-600 at 2.9:1, so light takes yellow-700 (4.9:1), as the
+// strength meter's label does.
 function CapsLockWarning({ active }: { active: boolean }) {
 	const { t } = useTranslation("auth")
 
 	return (
 		<p
 			role="status"
-			className={cn("text-xs text-yellow-600 dark:text-yellow-500", !active && "-mt-3")}
+			className={cn("text-xs text-yellow-700 dark:text-yellow-500", !active && "-mt-3")}
 		>
 			{active ? t("capsLockOn") : ""}
 		</p>

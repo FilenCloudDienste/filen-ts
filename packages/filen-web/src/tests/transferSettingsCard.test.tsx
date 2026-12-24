@@ -105,21 +105,25 @@ function renderLiveCard(initial: NonNullable<Value>) {
 	return onChange
 }
 
-// A card whose parent saves each change a moment later, as the kv store and desktop prefs do, or fails to (`saves`
-// false: the value stays and the change resolves false).
+// A card whose parent saves each change a moment later, as the kv store and desktop prefs do, disabling it meanwhile, or
+// fails to (`saves` false: the value stays and the change resolves false).
 function renderSavingCard(initial: NonNullable<Value>, saves = true) {
 	const onChange = vi.fn()
 
 	function Saving() {
 		const [value, setValue] = useState(initial)
+		const [saving, setSaving] = useState(false)
 
 		return createElement(TransferSettingsCard, {
 			value,
 			onChange: change => {
 				onChange(change)
+				setSaving(true)
 
 				return new Promise<boolean>(resolve => {
 					setTimeout(() => {
+						setSaving(false)
+
 						if (saves) {
 							setValue(current =>
 								change.kind === "filesAtOnce"
@@ -135,7 +139,7 @@ function renderSavingCard(initial: NonNullable<Value>, saves = true) {
 				})
 			},
 			idPrefix: "saving",
-			disabled: false
+			disabled: saving
 		})
 	}
 
@@ -365,6 +369,10 @@ describe("TransferSettingsCard", () => {
 			expect(screen.getByRole("textbox", { name: EN_SETTINGS.settingsTransferFilesAtOnceCustomField })).toBe(field)
 			expect(document.activeElement).toBe(field)
 			expect(field.value).toBe("42")
+			// A browser blurs a disabled field, which jsdom does not: only locked against typing.
+			expect(field.disabled).toBe(false)
+			expect(field.readOnly).toBe(true)
+			expect(field.getAttribute("aria-disabled")).toBe("true")
 
 			await act(async () => {
 				await vi.advanceTimersByTimeAsync(20)
@@ -373,6 +381,7 @@ describe("TransferSettingsCard", () => {
 			expect(custom.getAttribute("aria-checked")).toBe("true")
 			expect(document.activeElement).toBe(field)
 			expect(field.value).toBe("42")
+			expect(field.readOnly).toBe(false)
 			expect(onChange).toHaveBeenCalledOnce()
 		} finally {
 			vi.useRealTimers()
@@ -397,6 +406,7 @@ describe("TransferSettingsCard", () => {
 			expect(download.value).toBe("custom")
 			expect(document.activeElement).toBe(field)
 			expect(field.value).toBe("2.5")
+			expect(field.disabled).toBe(false)
 
 			await act(async () => {
 				await vi.advanceTimersByTimeAsync(20)
@@ -410,6 +420,70 @@ describe("TransferSettingsCard", () => {
 		}
 	})
 
+	it("stays on Custom when its field is left while the value is saved", async () => {
+		vi.useFakeTimers()
+
+		try {
+			renderSavingCard(BASE)
+
+			const download = screen.getByRole<HTMLSelectElement>("combobox", { name: EN_SETTINGS.settingsTransferDownloadLimit })
+
+			fireEvent.change(download, { target: { value: "custom" } })
+
+			const field = screen.getByRole<HTMLInputElement>("textbox", { name: EN_SETTINGS.settingsTransferDownloadLimitCustomField })
+
+			fireEvent.change(field, { target: { value: "2.5" } })
+			fireEvent.keyDown(field, { key: "Enter" })
+			fireEvent.blur(field)
+
+			expect(download.value).toBe("custom")
+			expect(field.isConnected).toBe(true)
+
+			await act(async () => {
+				await vi.advanceTimersByTimeAsync(20)
+			})
+
+			expect(download.value).toBe("custom")
+			expect(field.value).toBe("2.5")
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+
+	it("keeps a typed custom value on Enter while disabled, and commits it when the field is left", () => {
+		const onChange = vi.fn((_change: TransferSettingsChange) => Promise.resolve(true))
+		const card = (disabled: boolean) =>
+			createElement(TransferSettingsCard, { value: { ...BASE, filesAtOnce: 42 }, onChange, idPrefix: "test", disabled })
+		const { rerender } = render(card(false))
+		const field = screen.getByRole<HTMLInputElement>("textbox", { name: EN_SETTINGS.settingsTransferFilesAtOnceCustomField })
+
+		fireEvent.change(field, { target: { value: "50" } })
+		// The settings are read again in the background.
+		rerender(card(true))
+		fireEvent.keyDown(field, { key: "Enter" })
+
+		expect(onChange).not.toHaveBeenCalled()
+		expect(field.value).toBe("50")
+
+		fireEvent.blur(field)
+
+		expect(onChange).toHaveBeenCalledExactlyOnceWith({ kind: "filesAtOnce", filesAtOnce: 50 })
+	})
+
+	it("closes a Custom left with no number, also while disabled", () => {
+		const onChange = vi.fn((_change: TransferSettingsChange) => Promise.resolve(true))
+		const card = (disabled: boolean) => createElement(TransferSettingsCard, { value: BASE, onChange, idPrefix: "test", disabled })
+		const { rerender } = render(card(false))
+		const download = screen.getByRole<HTMLSelectElement>("combobox", { name: EN_SETTINGS.settingsTransferDownloadLimit })
+
+		fireEvent.change(download, { target: { value: "custom" } })
+		rerender(card(true))
+		fireEvent.blur(screen.getByRole("textbox", { name: EN_SETTINGS.settingsTransferDownloadLimitCustomField }))
+
+		expect(download.value).toBe("0")
+		expect(onChange).not.toHaveBeenCalled()
+	})
+
 	it("goes back to what is stored when a custom value is not saved", async () => {
 		vi.useFakeTimers()
 
@@ -421,6 +495,11 @@ describe("TransferSettingsCard", () => {
 			fireEvent.change(files, { target: { value: "50" } })
 			fireEvent.keyDown(files, { key: "Enter" })
 			expect(files.value).toBe("50")
+
+			// The card takes no second change while it saves the first.
+			await act(async () => {
+				await vi.advanceTimersByTimeAsync(20)
+			})
 
 			const download = screen.getByRole<HTMLSelectElement>("combobox", { name: EN_SETTINGS.settingsTransferDownloadLimit })
 

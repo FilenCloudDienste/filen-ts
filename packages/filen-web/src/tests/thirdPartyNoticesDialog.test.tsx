@@ -94,4 +94,62 @@ describe("ThirdPartyNoticesDialog", () => {
 
 		expect(screen.getAllByRole("button", { name: /react-dom/ }).length).toBeGreaterThan(0)
 	})
+
+	it("goes back from a package to where the list stood, once", () => {
+		// jsdom has no scrollTo, which the virtualizer writes its own offset with.
+		const scrollTo = vi.fn(function (this: Element, options: ScrollToOptions) {
+			this.scrollTop = options.top ?? 0
+		})
+
+		const original = Object.getOwnPropertyDescriptor(Element.prototype, "scrollTo")
+
+		Object.defineProperty(Element.prototype, "scrollTo", { configurable: true, writable: true, value: scrollTo })
+
+		try {
+			render(createElement(ThirdPartyNoticesDialog, { open: true, onOpenChange: () => undefined }), {
+				wrapper: queryClientWrapper(createTestQueryClient())
+			})
+
+			const scroller = (): HTMLElement => {
+				const element = screen.getByRole("dialog").querySelector<HTMLElement>(".overflow-y-auto")
+
+				if (element === null) {
+					throw new Error("the list has no scroller")
+				}
+
+				return element
+			}
+			const rows = (): string[] => [...scroller().querySelectorAll("button")].map(row => row.textContent)
+
+			scroller().scrollTop = 5200
+			fireEvent.scroll(scroller())
+
+			const drawn = rows()
+			const row = scroller().querySelectorAll("button")[12]
+
+			if (row === undefined) {
+				throw new Error("the list drew no rows")
+			}
+
+			fireEvent.click(row)
+			fireEvent.click(screen.getByRole("button", { name: "Back to all packages" }))
+
+			expect(scroller().scrollTop).toBe(5200)
+			expect(rows()).toEqual(drawn)
+
+			// A scroller mounted again by the filter starts at the top.
+			const filter = screen.getByPlaceholderText("Filter packages")
+
+			fireEvent.change(filter, { target: { value: "no package is called this" } })
+			fireEvent.change(filter, { target: { value: "" } })
+
+			expect(scroller().scrollTop).toBe(0)
+		} finally {
+			if (original === undefined) {
+				Reflect.deleteProperty(Element.prototype, "scrollTo")
+			} else {
+				Object.defineProperty(Element.prototype, "scrollTo", original)
+			}
+		}
+	})
 })

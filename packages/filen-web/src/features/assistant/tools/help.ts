@@ -10,7 +10,14 @@ import {
 	type AppHelpWords
 } from "@filen/shared/assistant"
 import { i18n } from "@/lib/i18n"
-import { APP_HELP_SECTION_LABELS, appHelpEntryWords, appHelpLanguages, appHelpSearchText, appHelpShownHere } from "@/lib/appHelp"
+import {
+	APP_HELP_SECTION_LABELS,
+	appHelpDescriptionKey,
+	appHelpEntryWords,
+	appHelpLanguages,
+	appHelpSearchText,
+	appHelpShownHere
+} from "@/lib/appHelp"
 import { LOG_RING_MAX } from "@/lib/log"
 import { accountQueryGet } from "@/queries/account"
 import { parseCombo } from "@filen/shared/keymap"
@@ -94,7 +101,7 @@ function description(entry: AppHelpEntry): string | null {
 	const fill = DESCRIPTION_VALUES[entry.id]
 	const values = fill === undefined ? {} : fill()
 
-	return values === null ? null : i18n.t(entry.descriptionKey, { defaultValue: "", ...values })
+	return values === null ? null : i18n.t(appHelpDescriptionKey(entry), { defaultValue: "", ...values })
 }
 
 // A shortcut's keys in effect now (the user's own binding, less single keys while those are off), as the app shows them

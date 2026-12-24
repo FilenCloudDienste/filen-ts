@@ -122,6 +122,20 @@ describe("app_help", () => {
 		expect((await help("launch at login start minimized tray")).map(result => result.route)).not.toContain("settings_desktop")
 	})
 
+	it("describes the language setting as this app's page does", async () => {
+		const description = async () => (await help("language of the app")).find(result => result.title === "Language")?.description
+
+		expect(await description()).toContain("your browser's region")
+
+		desktop.app = true
+
+		try {
+			expect(await description()).toContain("your system's language")
+		} finally {
+			desktop.app = false
+		}
+	})
+
 	it("fills a description's figures from what the app holds, and leaves it out when it holds none", async () => {
 		const logs = (await help("diagnostic logs")).find(result => result.title === "Diagnostic logs")
 

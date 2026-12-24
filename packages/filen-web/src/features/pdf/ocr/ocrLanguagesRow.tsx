@@ -63,6 +63,7 @@ export function OcrLanguagesRow() {
 	const { t, i18n } = useTranslation("preview")
 	const preference = useOcrLanguagePreference()
 	const languages = pickedOcrLanguages(preference, i18n.language)
+	const languageNames = languages.map(language => ocrLanguageName(language, i18n.language)).join(", ")
 	const [editing, setEditing] = useState(false)
 
 	return (
@@ -71,8 +72,12 @@ export function OcrLanguagesRow() {
 			description={t("previewPdfOcrSettingsDescription")}
 		>
 			<div className="flex min-w-0 items-center gap-3">
-				<span className="truncate text-sm text-muted-foreground">
-					{languages.map(language => ocrLanguageName(language, i18n.language)).join(", ")}
+				{/* Capped: the row's control side takes its full width beside the label, so truncate alone never applies. */}
+				<span
+					className="truncate text-sm text-muted-foreground sm:max-w-40 lg:max-w-64"
+					title={languageNames}
+				>
+					{languageNames}
 				</span>
 				<Button
 					type="button"

@@ -146,4 +146,12 @@ describe("CapsLockWarning", () => {
 		expect(emptyClassName).toContain("-mt-3")
 		expect(active.getByRole("status").className).not.toContain("-mt-3")
 	})
+
+	it("uses a shade per theme that clears 4.5:1 on the card", () => {
+		const { getByRole } = render(createElement(CapsLockWarning, { active: true }))
+		const colours = [...getByRole("status").classList].filter(name => name.includes("yellow"))
+
+		// yellow-600 is only 2.9:1 on the light card.
+		expect(colours).toEqual(["text-yellow-700", "dark:text-yellow-500"])
+	})
 })

@@ -93,7 +93,7 @@ const OVERSCAN = 20
 const LEVEL_CLASS: Record<string, string> = {
 	debug: "text-muted-foreground",
 	info: "text-foreground",
-	warn: "text-yellow-500",
+	warn: "text-warning-foreground",
 	error: "text-destructive"
 }
 

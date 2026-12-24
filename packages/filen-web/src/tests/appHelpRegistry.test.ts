@@ -57,6 +57,11 @@ function bareKey(key: string): string {
 	return key.slice(key.indexOf(":") + 1)
 }
 
+// The desktop app's own wording of a row, where it has one.
+const DESKTOP_DESCRIPTION_KEYS = APP_HELP.flatMap(entry =>
+	entry.desktopDescriptionKey === undefined ? [] : [{ id: entry.id, key: entry.desktopDescriptionKey }]
+)
+
 // Description keys that explain no setting of their own: dialog and empty-state copy, and the descriptions of groups
 // whose every row has its own entry.
 const HELP_EXCLUDED: ReadonlySet<string> = new Set([
@@ -107,6 +112,7 @@ describe("app_help registry drift", () => {
 		expect(
 			APP_HELP.map(entry => bareKey(entry.descriptionKey)).filter(key => !rendered.has(key) && !corpus.includes(`"${key}"`))
 		).toEqual([])
+		expect(DESKTOP_DESCRIPTION_KEYS.filter(({ key }) => !corpus.includes(`"${bareKey(key)}"`))).toEqual([])
 		expect([...HELP_EXCLUDED].filter(key => !rendered.has(key))).toEqual([])
 		expect(APP_HELP.filter(entry => HELP_EXCLUDED.has(bareKey(entry.descriptionKey))).map(entry => entry.id)).toEqual([])
 	})
@@ -114,12 +120,15 @@ describe("app_help registry drift", () => {
 	it("names keys that exist in their English namespaces, as plain or plural keys", () => {
 		const catalogs: Readonly<Record<string, Readonly<Record<string, string>>>> = EN_CATALOGS
 
-		for (const entry of APP_HELP) {
-			for (const key of [entry.titleKey, entry.descriptionKey]) {
-				const [namespace = "", name = ""] = key.split(":")
+		const named = [
+			...APP_HELP.flatMap(entry => [entry.titleKey, entry.descriptionKey].map(key => ({ id: entry.id, key }))),
+			...DESKTOP_DESCRIPTION_KEYS
+		]
 
-				expect(catalogs[namespace]?.[name] ?? catalogs[namespace]?.[`${name}_other`], `${entry.id}: ${key}`).toBeTypeOf("string")
-			}
+		for (const { id, key } of named) {
+			const [namespace = "", name = ""] = key.split(":")
+
+			expect(catalogs[namespace]?.[name] ?? catalogs[namespace]?.[`${name}_other`], `${id}: ${key}`).toBeTypeOf("string")
 		}
 	})
 

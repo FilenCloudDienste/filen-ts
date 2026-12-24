@@ -22,6 +22,8 @@ type AppHelpRow = {
 	readonly section: AppHelpSection
 	readonly titleKey: `${string}:${string}`
 	readonly descriptionKey: `${string}:${string}`
+	// What the desktop app's page says instead, where the wording differs there.
+	readonly desktopDescriptionKey?: `${string}:${string}`
 	// Shown in one app only; the desktop section always is desktop-only.
 	readonly platform?: "desktop" | "web"
 }
@@ -90,7 +92,8 @@ const APP_HELP_ROWS = [
 		id: "language",
 		section: "appearance",
 		titleKey: "settings:settingsLanguageTitle",
-		descriptionKey: "settings:settingsLanguageDescription"
+		descriptionKey: "settings:settingsLanguageDescription",
+		desktopDescriptionKey: "settings:settingsLanguageDescriptionDesktop"
 	},
 	{
 		id: "startScreen",

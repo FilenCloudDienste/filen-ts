@@ -11,7 +11,7 @@ const STRENGTH_STEP: Record<PasswordStrength, number> = {
 // Four distinct hues, one per tier — destructive flags weak (consistent with how destructive
 // already marks invalid state everywhere else in this app), the rest borrow the same default
 // Tailwind palette entries already used for non-semantic accents elsewhere in this app (e.g.
-// driveRow.tsx's amber-500 favorite star, logsCard.tsx's yellow-500 warn level).
+// driveRow.tsx's amber-500 favorite star).
 const STRENGTH_FILL_CLASS: Record<PasswordStrength, string> = {
 	weak: "bg-destructive",
 	normal: "bg-yellow-500",

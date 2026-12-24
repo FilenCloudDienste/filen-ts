@@ -91,7 +91,8 @@ interface CustomNumberFieldProps {
 }
 
 // The inline field a Custom choice reveals. A value is committed on Enter or when the field loses focus, never per
-// keystroke; Escape drops what was typed.
+// keystroke; Escape drops what was typed. Read-only while disabled, as it is while the parent saves: a browser takes the
+// focus off a disabled field.
 function CustomNumberField({
 	label,
 	unit,
@@ -131,16 +132,25 @@ function CustomNumberField({
 				className="w-20 text-right leading-5 tabular-nums"
 				value={draft ?? shown}
 				placeholder={placeholder}
-				disabled={disabled}
+				readOnly={disabled}
+				aria-disabled={disabled}
 				aria-invalid={invalid}
 				onChange={event => {
 					setDraft(event.target.value)
 				}}
-				onBlur={commit}
+				onBlur={() => {
+					// Left while the number it shows is being saved: closing Custom now would show the old choice until then.
+					if (!disabled || draft !== null || shown === "") {
+						commit()
+					}
+				}}
 				onKeyDown={event => {
 					if (event.key === "Enter") {
 						event.preventDefault()
-						commit()
+
+						if (!disabled) {
+							commit()
+						}
 					} else if (event.key === "Escape") {
 						setDraft(null)
 					}

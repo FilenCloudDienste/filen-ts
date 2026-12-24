@@ -45,4 +45,10 @@ describe("LogsList", () => {
 
 		expect(layer instanceof HTMLElement ? layer.style.height : undefined).toBe(`${String(2000 * 16 + 24)}px`)
 	})
+
+	it("colours a warning with the per-theme warning token, which reads on the panel in both themes", () => {
+		const { container } = render(createElement(LogsList, { entries: [{ t: 0, level: "warn", scope: "test", msg: "careful" }] }))
+
+		expect([...(container.querySelector("p")?.classList ?? [])]).toContain("text-warning-foreground")
+	})
 })

@@ -5,6 +5,7 @@ import { useRegionalLanguage } from "@/features/office/lib/regionalFormat"
 import { SettingsSelectRow } from "@/features/settings/components/settingRows"
 import { saveSyncedOfficeSetting } from "@/features/settings/components/office/syncedSetting"
 import { BROWSER_LANGUAGE, languageName } from "@/features/settings/components/office/languageNames"
+import { isDesktopApp } from "@/lib/desktop"
 import { useIsOnline } from "@/lib/useIsOnline"
 
 // The regional formats offered: each a language with its region, as the spreadsheet's number and date entry reads
@@ -80,7 +81,10 @@ export function OfficeRegionalRows() {
 				description={t("settingsOfficeRegionalFormatDescription", { example: formatExample(regional) })}
 				id="office-regional-format"
 				options={[
-					{ value: BROWSER_LANGUAGE, label: t("settingsOfficeBrowserLanguage") },
+					{
+						value: BROWSER_LANGUAGE,
+						label: t(isDesktopApp() ? "settingsOfficeSystemLanguage" : "settingsOfficeBrowserLanguage")
+					},
 					...REGIONAL_FORMATS.map(tag => ({ value: tag, label: languageName(tag, i18n.language) }))
 				]}
 				value={settings.regionalFormat ?? BROWSER_LANGUAGE}
