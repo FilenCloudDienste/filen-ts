@@ -293,6 +293,10 @@ function GeoPlot({ item, bytes, onSource }: { item: DriveItem; bytes: Uint8Array
 	}
 
 	const { summary } = load
+	const notices = [
+		...(summary.waypoints > summary.waypointsDrawn ? [t("previewGeoWaypointsCapped", { count: summary.waypointsDrawn })] : []),
+		...(summary.references > 0 ? [t("previewGeoReferences", { count: summary.references })] : [])
+	]
 	const plotted = !summary.tooMany && summary.stats.points + summary.waypoints > 0
 
 	return (
@@ -314,10 +318,8 @@ function GeoPlot({ item, bytes, onSource }: { item: DriveItem; bytes: Uint8Array
 							setAttempt(previous => previous + 1)
 						}}
 						notice={
-							summary.references > 0 ? (
-								<span className="rounded-md bg-background/80 px-2 py-1 text-muted-foreground">
-									{t("previewGeoReferences", { count: summary.references })}
-								</span>
+							notices.length > 0 ? (
+								<span className="rounded-md bg-background/80 px-2 py-1 text-muted-foreground">{notices.join(" · ")}</span>
 							) : undefined
 						}
 						toolbar={

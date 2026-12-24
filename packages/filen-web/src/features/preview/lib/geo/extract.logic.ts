@@ -7,13 +7,15 @@ import { type } from "arktype"
 
 // Above this many points the file is described (stats from a streaming pass) but not plotted.
 export const GEO_MAX_POINTS = 5_000_000
+// Waypoints kept to draw; the ones past it are counted and widen the bounds.
 export const GEO_MAX_WAYPOINTS = 10_000
 // GeoJSON nesting a reader follows (GeometryCollection in GeometryCollection...).
 const GEO_MAX_DEPTH = 32
 
-// Where extracted points go: counted, filled into arrays, or summed into stats. `segment` starts a new line.
+// Where extracted points go: counted, filled into arrays, or summed into stats. `segment` starts a new line, or the outline of an
+// area (`ring`).
 export interface PointSink {
-	segment(): void
+	segment(ring?: boolean): void
 	point(lon: number, lat: number, ele: number, time: number): void
 }
 
@@ -21,6 +23,17 @@ export interface PointSink {
 export interface GeoWaypoint {
 	readonly lon: number
 	readonly lat: number
+}
+
+// What all the waypoints cover: their box, and the same longitudes read from 0 to 360, which is the narrower range for
+// waypoints on both sides of 180°.
+export interface GeoWaypointBounds {
+	readonly minLon: number
+	readonly minLat: number
+	readonly maxLon: number
+	readonly maxLat: number
+	readonly minEast: number
+	readonly maxEast: number
 }
 
 export interface WaypointSink {
@@ -274,7 +287,7 @@ export function kmlSource(doc: XmlDocument): GeoSource {
 							if (validLonLat(lon, lat)) waypoints.waypoint({ lon, lat })
 						})
 					} else if (owner === "LineString" || owner === "LinearRing") {
-						points.segment()
+						points.segment(owner === "LinearRing")
 						eachTuple(doc, node, (lon, lat, ele) => {
 							if (validLonLat(lon, lat)) points.point(lon, lat, ele, Number.NaN)
 						})
@@ -472,7 +485,8 @@ function countEmitted(emit: GeoSource["emit"]): GeoCount {
 	return { points, waypoints, segments }
 }
 
-// The packed points: one entry per point; `segments` holds each line's first index, then the point count.
+// The packed points: one entry per point; `segments` holds each line's first index, then the point count, and `rings` a 1
+// for each line that outlines an area.
 export interface GeoPoints {
 	readonly lon: Float64Array
 	readonly lat: Float64Array
@@ -481,6 +495,7 @@ export interface GeoPoints {
 	// Milliseconds since the epoch; NaN where unknown.
 	readonly time: Float64Array
 	readonly segments: Uint32Array
+	readonly rings: Uint8Array
 }
 
 // Fills arrays sized by a count pass, which may count more than the points that turn out valid: the arrays returned are
@@ -489,22 +504,32 @@ export interface GeoPoints {
 export function fillSource(
 	source: GeoSource,
 	{ points: count, segments: segmentCount }: GeoCount
-): { points: GeoPoints; waypoints: GeoWaypoint[] } {
+): { points: GeoPoints; waypoints: GeoWaypoint[]; waypointCount: number; waypointBounds: GeoWaypointBounds | null } {
 	const lon = new Float64Array(count)
 	const lat = new Float64Array(count)
 	const ele = new Float64Array(count)
 	const times = new Float64Array(count)
 	// Each counted line, the one points before any line may open, and the end.
 	const starts = new Uint32Array(segmentCount + 2)
+	const rings = new Uint8Array(segmentCount + 1)
 	const waypoints: GeoWaypoint[] = []
+	let waypointCount = 0
+	let minLon = Number.POSITIVE_INFINITY
+	let minLat = Number.POSITIVE_INFINITY
+	let maxLon = Number.NEGATIVE_INFINITY
+	let maxLat = Number.NEGATIVE_INFINITY
+	let minEast = Number.POSITIVE_INFINITY
+	let maxEast = Number.NEGATIVE_INFINITY
 	let at = 0
 	let segments = 0
 	let open = false
+	let ring = false
 
 	source.emit(
 		{
-			segment: () => {
+			segment: outline => {
 				open = false
+				ring = outline === true
 			},
 			point: (x, y, z, t) => {
 				if (at >= count) return
@@ -516,6 +541,7 @@ export function fillSource(
 					if (segments === 0 || (starts[segments - 1] ?? 0) !== at) segments++
 
 					starts[segments - 1] = at
+					rings[segments - 1] = ring ? 1 : 0
 					open = true
 				}
 
@@ -528,6 +554,17 @@ export function fillSource(
 		},
 		{
 			waypoint: waypoint => {
+				const { lon: x, lat: y } = waypoint
+				const east = x < 0 ? x + 360 : x
+
+				waypointCount++
+				minLon = Math.min(minLon, x)
+				minLat = Math.min(minLat, y)
+				maxLon = Math.max(maxLon, x)
+				maxLat = Math.max(maxLat, y)
+				minEast = Math.min(minEast, east)
+				maxEast = Math.max(maxEast, east)
+
 				if (waypoints.length < GEO_MAX_WAYPOINTS) waypoints.push(waypoint)
 			},
 			count: () => undefined
@@ -542,8 +579,11 @@ export function fillSource(
 			lat: lat.subarray(0, at),
 			ele: ele.subarray(0, at),
 			time: times.subarray(0, at),
-			segments: starts.slice(0, segments + 1)
+			segments: starts.slice(0, segments + 1),
+			rings: rings.slice(0, segments)
 		},
-		waypoints
+		waypoints,
+		waypointCount,
+		waypointBounds: waypointCount === 0 ? null : { minLon, minLat, maxLon, maxLat, minEast, maxEast }
 	}
 }

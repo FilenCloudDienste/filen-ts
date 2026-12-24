@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest"
 import { zipSync } from "fflate"
-import { eachCoordinateTuple, GEO_MAX_POINTS, type GeoSource } from "@/features/preview/lib/geo/extract.logic"
+import { eachCoordinateTuple, GEO_MAX_POINTS, GEO_MAX_WAYPOINTS, type GeoSource } from "@/features/preview/lib/geo/extract.logic"
 import { GeoTooLargeError, geoSource, loadGeo, loadSource } from "@/features/preview/lib/geo/load"
 import { pointAtDistance } from "@/features/preview/lib/geo/stats.logic"
 
@@ -144,6 +144,16 @@ describe("geo extraction", () => {
 			loadGeo(encode(JSON.stringify({ type: "FeatureCollection", features: [{ type: "Nope" }] })), "geojson")
 		).rejects.toThrow()
 		await expect(loadGeo(encode("{"), "geojson")).rejects.toThrow()
+	})
+
+	it("counts every valid waypoint and covers them all, though only the first are kept to draw", async () => {
+		const count = 25_000
+		const places = Array.from({ length: count }, (_, i) => `<wpt lat="${String(i / 1000)}" lon="${String(-170 + (i * 340) / count)}"/>`)
+		const loaded = await loadGeo(encode(`<gpx><wpt lat="95" lon="8"/>${places.join("")}<wpt lat="-3" lon="170"/></gpx>`), "gpx")
+
+		expect(loaded.waypointCount).toBe(count + 1)
+		expect(loaded.waypoints).toHaveLength(GEO_MAX_WAYPOINTS)
+		expect(loaded.stats.bounds).toEqual({ minLon: -170, minLat: -3, maxLon: 170, maxLat: 24.999 })
 	})
 
 	it("keeps only the valid points, so the last one, the distances and the profile stay right", async () => {

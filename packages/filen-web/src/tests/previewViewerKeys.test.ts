@@ -3,6 +3,7 @@ import { PDF_BASE_SCALE, type PdfViewerState } from "@filen/office/dom/pdf"
 import { isPdfHostAction, pdfViewerKey, pdfViewerKeyCommand } from "@/features/preview/lib/pdfKeys.logic"
 import { PDF_SCROLL_ROOM_ANY } from "@/features/preview/lib/pdfScrollRoom.logic"
 import { imageKeyTransform, imageViewerKey } from "@/features/preview/lib/imageViewerKeys.logic"
+import { pinchZoom, wheelZoom } from "@/features/preview/components/imageViewer.logic"
 import { codeViewKey, codeViewSettingsChange, stepFontSize } from "@/features/preview/lib/codeViewKeys.logic"
 import { imageEditorKey, imageOverlayKey } from "@/features/preview/imageEdit/lib/keys"
 import { IMAGE_EDITOR_ACTIONS, PREVIEW_ACTIONS } from "@/features/preview/lib/keymap"
@@ -106,6 +107,19 @@ describe("the image viewer's keys", () => {
 			x: 0,
 			y: 0
 		})
+	})
+
+	it("reaches the actual size of an image over 8 times the view, and steps on from there", () => {
+		const view = { width: 1000, height: 900 }
+		const long = { width: 1080, height: 16_000 }
+		const actual = imageKeyTransform("preview.imageActualSize", { scale: 1, x: 0, y: 0 }, view, long)
+
+		expect(actual.scale).toBeCloseTo(16_000 / 900)
+		// A step in stays; a step out, by key, wheel or pinch, starts from there.
+		expect(imageKeyTransform("preview.imageZoomIn", actual, view, long).scale).toBe(actual.scale)
+		expect(imageKeyTransform("preview.imageZoomOut", actual, view, long).scale).toBeCloseTo(actual.scale / 1.25)
+		expect(wheelZoom(actual, 100, { x: 0, y: 0 }, view, long).scale).toBeCloseTo(actual.scale - 0.15)
+		expect(pinchZoom(actual, 100, { x: 0, y: 0 }, 90, { x: 0, y: 0 }, view, long).scale).toBeCloseTo(actual.scale * 0.9)
 	})
 
 	it("scrolls a zoomed image within its edges", () => {

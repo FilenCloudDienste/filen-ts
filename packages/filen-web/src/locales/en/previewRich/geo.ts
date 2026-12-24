@@ -21,6 +21,8 @@ export const previewRichGeo = {
 	/** Track viewer — the summary line's waypoint count */
 	previewGeoWaypoints_one: "{{count, number}} waypoint",
 	previewGeoWaypoints_other: "{{count, number}} waypoints",
+	/** Track viewer — the file holds more waypoints than the plot draws; {{count}} is how many it draws */
+	previewGeoWaypointsCapped: "Showing the first {{count, number}} waypoints",
 	/** Track viewer — a KML names files on the network (linked documents, overlay images); none is loaded */
 	previewGeoReferences_one: "{{count, number}} network reference not loaded",
 	previewGeoReferences_other: "{{count, number}} network references not loaded",

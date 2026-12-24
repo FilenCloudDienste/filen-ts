@@ -61,6 +61,7 @@ function summary(overrides: Partial<GeoSummary> = {}): GeoSummary {
 			bounds: { minLon: 8, minLat: 47, maxLon: 8.1, maxLat: 47.1 }
 		},
 		waypoints: 0,
+		waypointsDrawn: 0,
 		references: 0,
 		tooMany: false,
 		profile: { distance: new Float64Array(0), elevation: new Float64Array(0) },
@@ -91,6 +92,21 @@ describe("GeoViewer", () => {
 		expect(await screen.findByText(/42\.3 km · ↑ 612 m ↓ 598 m · 2:11:04 \(1:58:10 moving\)/)).toBeTruthy()
 		expect(screen.getByText("plot")).toBeTruthy()
 		expect(screen.getByText("2 network references not loaded")).toBeTruthy()
+	})
+
+	it("counts every waypoint and says when only the first are drawn, beside the references", async () => {
+		load.next = () => Promise.resolve(summary({ waypoints: 25_000, waypointsDrawn: 10_000, references: 1 }))
+		await renderViewer("places.kml")
+
+		expect(await screen.findByText(/25,000 waypoints/)).toBeTruthy()
+		expect(screen.getByText("Showing the first 10,000 waypoints · 1 network reference not loaded")).toBeTruthy()
+
+		cleanup()
+		load.next = () => Promise.resolve(summary({ waypoints: 2, waypointsDrawn: 2 }))
+		await renderViewer("places.kml")
+
+		expect(await screen.findByText(/2 waypoints/)).toBeTruthy()
+		expect(screen.queryByText(/Showing the first/)).toBeNull()
 	})
 
 	it("moves the profile's marker by keyboard, sending the map one highlight a frame", async () => {

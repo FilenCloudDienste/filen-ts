@@ -1,11 +1,12 @@
 /// <reference lib="webworker" />
 import * as Comlink from "comlink"
-import { loadGeo, type GeoFileFormat } from "@/features/preview/lib/geo/load"
-import type { GeoPoints, GeoWaypoint } from "@/features/preview/lib/geo/extract.logic"
+import { loadGeo, type GeoFileFormat, type GeoLoaded } from "@/features/preview/lib/geo/load"
+import type { GeoPoints } from "@/features/preview/lib/geo/extract.logic"
 import { elevationProfile, pointAtDistance, type GeoStats } from "@/features/preview/lib/geo/stats.logic"
 import { buildLod, lodLevel, typicalStep, type LodLevel } from "@/features/preview/lib/geo/lod.logic"
 import {
 	fitView,
+	layoutPlot,
 	panView,
 	projectX,
 	projectY,
@@ -41,7 +42,9 @@ export interface GeoColors {
 
 export interface GeoSummary {
 	readonly stats: GeoStats
+	// All of the file's; only the first waypointsDrawn are plotted.
 	readonly waypoints: number
+	readonly waypointsDrawn: number
 	readonly references: number
 	// Too many points to plot: only stats.
 	readonly tooMany: boolean
@@ -54,7 +57,7 @@ interface Plot {
 	readonly x: Float64Array
 	readonly y: Float64Array
 	readonly lod: readonly LodLevel[]
-	// Projected metres between consecutive points, on average.
+	// Typical projected metres between consecutive points (typicalStep).
 	readonly spacing: number
 	// Per CHUNK points: min x, min y, max x, max y.
 	readonly chunks: Float64Array
@@ -83,16 +86,19 @@ function send(message: WorkerToShell<number>): void {
 function build(
 	points: GeoPoints,
 	cumulative: Float64Array,
-	waypoints: readonly GeoWaypoint[],
-	bounds: NonNullable<GeoStats["bounds"]>
+	{ waypoints, waypointBounds }: Pick<GeoLoaded, "waypoints" | "waypointBounds">,
+	fileBounds: NonNullable<GeoStats["bounds"]>,
+	wraps: boolean
 ): Plot {
-	const p = projection(bounds)
 	const count = points.lon.length
+	// Longitudes first, projected in place.
 	const x = new Float64Array(count)
 	const y = new Float64Array(count)
+	const { bounds, west, east } = layoutPlot(points, waypointBounds, fileBounds, wraps, x)
+	const p = projection(bounds)
 
 	for (let i = 0; i < count; i++) {
-		x[i] = projectX(p, points.lon[i] ?? 0)
+		x[i] = projectX(p, x[i] ?? 0)
 		y[i] = projectY(p, points.lat[i] ?? 0)
 	}
 
@@ -122,7 +128,10 @@ function build(
 		lod: buildLod(x, y, points.segments),
 		spacing: typicalStep(x, y, points.segments),
 		chunks,
-		waypoints: waypoints.map(waypoint => ({ x: projectX(p, waypoint.lon), y: projectY(p, waypoint.lat) })),
+		waypoints: waypoints.map(waypoint => ({
+			x: projectX(p, waypoint.lon + (waypoint.lon < 0 ? west : east)),
+			y: projectY(p, waypoint.lat)
+		})),
 		fit: (w, h) => fitView(p, bounds, w, h)
 	}
 }
@@ -408,7 +417,8 @@ const api = {
 		const bounds = loaded.stats.bounds
 
 		if (loaded.points !== null && loaded.cumulative !== null && bounds !== null) {
-			plot = build(loaded.points, loaded.cumulative, loaded.waypoints, bounds)
+			// GeoJSON edges are flat: one wider than half the world is that wide (RFC 7946), not a crossing.
+			plot = build(loaded.points, loaded.cumulative, loaded, bounds, format !== "geojson")
 			schedule()
 		}
 
@@ -420,7 +430,8 @@ const api = {
 		return Comlink.transfer(
 			{
 				stats: loaded.stats,
-				waypoints: loaded.waypoints.length,
+				waypoints: loaded.waypointCount,
+				waypointsDrawn: loaded.waypoints.length,
 				references: loaded.references,
 				tooMany: loaded.points === null,
 				profile

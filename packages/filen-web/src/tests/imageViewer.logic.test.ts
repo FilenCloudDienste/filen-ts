@@ -7,6 +7,7 @@ import {
 	wheelZoom,
 	doubleClickZoom,
 	pinchZoom,
+	maxImageScale,
 	IMAGE_MIN_SCALE,
 	IMAGE_MAX_SCALE,
 	IMAGE_DOUBLE_CLICK_SCALE,
@@ -24,6 +25,22 @@ describe("clampImageScale", () => {
 
 	it("passes through an in-range value", () => {
 		expect(clampImageScale(2)).toBe(2)
+	})
+})
+
+describe("maxImageScale", () => {
+	const container = { width: 1000, height: 900 }
+
+	it("reaches an image's own pixels where they are past the common limit", () => {
+		expect(maxImageScale(container, { width: 1080, height: 16_000 })).toBeCloseTo(16_000 / 900)
+		expect(maxImageScale(container, { width: 4000, height: 3000 })).toBe(IMAGE_MAX_SCALE)
+		expect(maxImageScale(container, { width: 100, height: 100 })).toBe(IMAGE_MAX_SCALE)
+	})
+
+	it("is the common limit without a size to go by", () => {
+		expect(maxImageScale(container, null)).toBe(IMAGE_MAX_SCALE)
+		expect(maxImageScale({ width: 0, height: 0 }, { width: 1080, height: 16_000 })).toBe(IMAGE_MAX_SCALE)
+		expect(maxImageScale({ width: 10, height: 10 }, { width: 1080, height: 0 })).toBe(IMAGE_MAX_SCALE)
 	})
 })
 

@@ -68,7 +68,7 @@ export function buildLod(x: Float64Array, y: Float64Array, segments: Uint32Array
 	return levels
 }
 
-// The level to draw: the coarsest whose buckets still span at most `maxPixels` on screen, given the average distance
+// The level to draw: the coarsest whose buckets still span at most `maxPixels` on screen, given the typical distance
 // between consecutive points in canvas pixels. 0 (every point) when points are already far apart.
 export function lodLevel(pointSpacingPixels: number, maxPixels = 2): number {
 	let level = 0
@@ -80,29 +80,40 @@ export function lodLevel(pointSpacingPixels: number, maxPixels = 2): number {
 	return level
 }
 
-// Steps sampled for the typical one: enough for a stable median, cheap at any point count.
+// Steps sampled for the typical one: enough for a stable percentile, cheap to sort at any point count.
 const SPACING_SAMPLES = 4096
+// High enough that dense stretches (a stop's jitter) do not hide the moving steps, low enough to leave out a few long
+// jumps.
+const SPACING_PERCENTILE = 0.8
 
-// The median distance between consecutive points of a line, from an even sample of the steps: what the level of detail
-// is picked by. A mean would be pulled up by a few long jumps (two dense clusters far apart) and draw every point.
+// Calls `visit` with the index of each point placed elsewhere than the one before it on its line.
+function eachMove(x: Float64Array, y: Float64Array, segments: Uint32Array, visit: (index: number) => void): void {
+	for (let s = 0; s + 1 < segments.length; s++) {
+		for (let i = (segments[s] ?? 0) + 1; i < (segments[s + 1] ?? 0); i++) {
+			if (x[i] !== x[i - 1] || y[i] !== y[i - 1]) visit(i)
+		}
+	}
+}
+
+// The 80th percentile distance between consecutive points of a line, from an even sample of the steps that move: what
+// the level of detail is picked by. A mean would be pulled up by a few long jumps (two dense clusters far apart) and
+// draw every point; repeated points (a parked logger) counted in would pull it down to 0 and never refine.
 export function typicalStep(x: Float64Array, y: Float64Array, segments: Uint32Array): number {
 	const steps: number[] = []
-	const count = x.length
-	const stride = Math.max(1, Math.floor(count / SPACING_SAMPLES))
-	let s = 0
+	let moves = 0
 
-	for (let i = 1; i < count; i += stride) {
-		while (s + 1 < segments.length && (segments[s + 1] ?? 0) <= i) s++
+	eachMove(x, y, segments, () => {
+		moves++
+	})
 
-		// A line's first point has no step before it.
-		if (i === (segments[s] ?? 0)) continue
+	const stride = Math.max(1, Math.floor(moves / SPACING_SAMPLES))
+	let move = 0
 
-		steps.push(Math.hypot((x[i] ?? 0) - (x[i - 1] ?? 0), (y[i] ?? 0) - (y[i - 1] ?? 0)))
-	}
-
-	if (steps.length === 0) return 0
+	eachMove(x, y, segments, i => {
+		if (move++ % stride === 0) steps.push(Math.hypot((x[i] ?? 0) - (x[i - 1] ?? 0), (y[i] ?? 0) - (y[i - 1] ?? 0)))
+	})
 
 	steps.sort((a, b) => a - b)
 
-	return steps[Math.floor(steps.length / 2)] ?? 0
+	return steps[Math.floor(steps.length * SPACING_PERCENTILE)] ?? 0
 }

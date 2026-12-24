@@ -2,7 +2,14 @@ import { matchesCombo, type ChordEvent } from "@filen/shared/keymap"
 import { IMAGE_VIEWER_ACTIONS, type ImageViewerAction } from "@/features/preview/lib/keymap"
 import { browserZoomKey, zoomKeyAction, type BrowserZoomKey } from "@/lib/keymap/browserZoom"
 import { isMacPlatform } from "@/lib/keymap/kbd.logic"
-import { clampImageScale, clampPan, containSize, type Size, type ZoomTransform } from "@/features/preview/components/imageViewer.logic"
+import {
+	clampImageScale,
+	clampPan,
+	containSize,
+	maxImageScale,
+	type Size,
+	type ZoomTransform
+} from "@/features/preview/components/imageViewer.logic"
 
 const ZOOM_ACTIONS: Readonly<Record<BrowserZoomKey, ImageViewerAction>> = {
 	in: "preview.imageZoomIn",
@@ -49,7 +56,7 @@ const AT_FIT: ZoomTransform = { scale: 1, x: 0, y: 0 }
 export function imageKeyTransform(action: ImageViewerAction, current: ZoomTransform, container: Size, natural: Size | null): ZoomTransform {
 	const fitted = natural === null ? container : containSize(container, natural)
 	const rescale = (scale: number): ZoomTransform => {
-		const next = clampImageScale(scale)
+		const next = clampImageScale(scale, maxImageScale(container, natural))
 
 		if (next <= 1) {
 			return { scale: next, x: 0, y: 0 }

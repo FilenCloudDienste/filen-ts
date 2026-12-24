@@ -18,8 +18,12 @@ export interface Size {
 	height: number
 }
 
-export function clampImageScale(scale: number): number {
-	return Math.min(IMAGE_MAX_SCALE, Math.max(IMAGE_MIN_SCALE, scale))
+export function clampImageScale(scale: number, maximum = IMAGE_MAX_SCALE): number {
+	return Math.min(maximum, Math.max(IMAGE_MIN_SCALE, scale))
+}
+
+function hasArea({ width, height }: Size): boolean {
+	return width > 0 && height > 0
 }
 
 // The rendered (unscaled, i.e. at ZoomTransform.scale === 1) box of `natural` inside `container`:
@@ -28,13 +32,23 @@ export function clampImageScale(scale: number): number {
 // input is degenerate (a pre-layout 0×0 rect, or an image whose naturalWidth/Height hasn't resolved
 // yet) rather than dividing by zero.
 export function containSize(container: Size, natural: Size): Size {
-	if (container.width <= 0 || container.height <= 0 || natural.width <= 0 || natural.height <= 0) {
+	if (!hasArea(container) || !hasArea(natural)) {
 		return container
 	}
 
 	const fit = Math.min(1, container.width / natural.width, container.height / natural.height)
 
 	return { width: natural.width * fit, height: natural.height * fit }
+}
+
+// How far `natural` zooms in `container`: IMAGE_MAX_SCALE, or its actual size (one image pixel per CSS pixel) where
+// that is further, as for a long screenshot shrunk to fit.
+export function maxImageScale(container: Size, natural: Size | null): number {
+	if (natural === null || !hasArea(container) || !hasArea(natural)) {
+		return IMAGE_MAX_SCALE
+	}
+
+	return Math.max(IMAGE_MAX_SCALE, natural.width / containSize(container, natural).width)
 }
 
 // Clamps a pan offset so the scaled content can never be dragged far enough to leave a gap between
@@ -88,7 +102,7 @@ export function wheelZoom(
 	container: Size,
 	natural: Size | null
 ): ZoomTransform {
-	const nextScale = clampImageScale(current.scale - deltaY * IMAGE_WHEEL_SENSITIVITY)
+	const nextScale = clampImageScale(current.scale - deltaY * IMAGE_WHEEL_SENSITIVITY, maxImageScale(container, natural))
 
 	if (nextScale <= 1) {
 		return { scale: nextScale, x: 0, y: 0 }
@@ -124,7 +138,7 @@ export function pinchZoom(
 		return start
 	}
 
-	const nextScale = clampImageScale((start.scale * distance) / startDistance)
+	const nextScale = clampImageScale((start.scale * distance) / startDistance, maxImageScale(container, natural))
 
 	if (nextScale <= 1) {
 		return { scale: nextScale, x: 0, y: 0 }

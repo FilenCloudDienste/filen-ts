@@ -11,7 +11,8 @@ import {
 	kmlSource,
 	type GeoPoints,
 	type GeoSource,
-	type GeoWaypoint
+	type GeoWaypoint,
+	type GeoWaypointBounds
 } from "@/features/preview/lib/geo/extract.logic"
 import { GeoStatsSink, pointStats, type GeoStats } from "@/features/preview/lib/geo/stats.logic"
 
@@ -22,7 +23,11 @@ export type { GeoFileFormat }
 
 export interface GeoLoaded {
 	readonly stats: GeoStats
+	// The ones to draw: the first GEO_MAX_WAYPOINTS of waypointCount.
 	readonly waypoints: readonly GeoWaypoint[]
+	readonly waypointCount: number
+	// Of all of them; null without one.
+	readonly waypointBounds: GeoWaypointBounds | null
 	readonly references: number
 	// Null past GEO_MAX_POINTS: the file is described, not plotted.
 	readonly points: GeoPoints | null
@@ -95,15 +100,26 @@ export function loadSource(source: GeoSource): GeoLoaded {
 
 		source.emit(sink, null)
 
-		return { stats: sink.stats(), waypoints: [], references: source.references, points: null, cumulative: null }
+		return {
+			stats: sink.stats(),
+			waypoints: [],
+			waypointCount: 0,
+			waypointBounds: null,
+			references: source.references,
+			points: null,
+			cumulative: null
+		}
 	}
 
-	const { points, waypoints } = fillSource(source, count)
+	const { points, waypoints, waypointCount, waypointBounds } = fillSource(source, count)
 	const { stats, cumulative } = pointStats(points)
 
-	for (const waypoint of waypoints) stats.include(waypoint.lon, waypoint.lat)
+	if (waypointBounds !== null) {
+		stats.include(waypointBounds.minLon, waypointBounds.minLat)
+		stats.include(waypointBounds.maxLon, waypointBounds.maxLat)
+	}
 
-	return { stats: stats.stats(), waypoints, references: source.references, points, cumulative }
+	return { stats: stats.stats(), waypoints, waypointCount, waypointBounds, references: source.references, points, cumulative }
 }
 
 export async function loadGeo(bytes: Uint8Array, format: GeoFileFormat): Promise<GeoLoaded> {

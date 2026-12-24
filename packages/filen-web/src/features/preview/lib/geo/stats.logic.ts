@@ -189,7 +189,7 @@ export function pointAtDistance(cumulative: Float64Array, distance: number): num
 // The elevation profile drawn under the plot: at most `samples` (distance, elevation) pairs, evenly spaced along the
 // track, from the points that have an elevation.
 export function elevationProfile(
-	points: GeoPoints,
+	points: Pick<GeoPoints, "ele">,
 	cumulative: Float64Array,
 	samples: number
 ): { distance: Float64Array; elevation: Float64Array } {
