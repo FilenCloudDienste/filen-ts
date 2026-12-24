@@ -666,6 +666,7 @@ export async function replaceCells(
 	if (tooMany) return { refused: { reason: "tooLarge" } }
 
 	const steps: SheetEditStep[] = []
+	let written = 0
 
 	for (const [sheet, entry] of bySheet) {
 		const handled = await document.write(
@@ -681,10 +682,11 @@ export async function replaceCells(
 			return handled
 		}
 
-		if (handled !== null) steps.push(handled)
+		if (handled !== null) {
+			steps.push(handled)
+			written += entry.inputs.length
+		}
 	}
 
-	if (steps.length === 0) return null
-
-	return steps.length === 1 ? (steps[0] as SheetEditStep) : together(steps)
+	return steps.length === 0 ? null : { ...together(steps), replaced: written }
 }

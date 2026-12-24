@@ -603,7 +603,8 @@ describe("find.replace", () => {
 			wholeCell: false
 		})
 
-		expect(result.ok).toBe(true)
+		// The cells changed, on both sheets.
+		expect(result).toMatchObject({ ok: true, replaced: 4 })
 		expect(tileEntry(await firstTile(session, 0), 0, 0)?.text).toBe("plum")
 		expect(tileEntry(await firstTile(session, 0), 2, 1)?.text).toBe("pineplum")
 		expect(tileEntry(await firstTile(session, 1), 0, 0)?.text).toBe("plum tart")
@@ -707,6 +708,7 @@ describe("find.replace", () => {
 
 		expect(result.ok).toBe(true)
 		expect(result.ok ? result.change.state.canUndo : null).toBe(false)
+		expect(result).not.toHaveProperty("replaced")
 	})
 
 	it("types the replacement over every cell of a format when there is no text to find", async () => {
@@ -778,14 +780,16 @@ describe("find.replace", () => {
 	it("replaces in a text file and undoes", async () => {
 		const { session } = await openKeys("a,b\napple,apple pie\n")
 
-		await session.command({
-			type: "find.replace",
-			scope: "workbook",
-			text: "apple",
-			replacement: "fig",
-			matchCase: false,
-			wholeCell: false
-		})
+		expect(
+			await session.command({
+				type: "find.replace",
+				scope: "workbook",
+				text: "apple",
+				replacement: "fig",
+				matchCase: false,
+				wholeCell: false
+			})
+		).toMatchObject({ ok: true, replaced: 2 })
 
 		const tile = await firstTile(session, 0)
 

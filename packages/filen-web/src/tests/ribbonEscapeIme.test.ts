@@ -35,9 +35,12 @@ describe("Escape on the ribbon while composing", () => {
 
 		expect(onRibbonEscape({ ...event, isComposing: true }, root, focus, "bubble")).toBe(false)
 		expect(onRibbonEscape({ ...event, nativeEvent: { isComposing: true } }, root, focus, "bubble")).toBe(false)
+		// Safari ends the composition first: only the key's legacy code still tells.
+		expect(onRibbonEscape({ ...event, nativeEvent: { isComposing: false, keyCode: 229 } }, root, focus, "bubble")).toBe(false)
+		expect(onRibbonEscape({ ...event, keyCode: 229 }, root, focus, "bubble")).toBe(false)
 		expect([focused, prevented]).toEqual([false, false])
 		// Not composing: the ribbon's Escape.
-		expect(onRibbonEscape(event, root, focus, "bubble")).toBe(true)
+		expect(onRibbonEscape({ ...event, nativeEvent: { isComposing: false, keyCode: 27 } }, root, focus, "bubble")).toBe(true)
 		root.remove()
 	})
 })

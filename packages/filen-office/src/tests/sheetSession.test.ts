@@ -7,6 +7,7 @@ import { XlsxDocument } from "../core/xlsx/edit/document"
 import { bytesSource } from "../core/opc/index"
 import { changedEntries, equalBytes, parts } from "./xlsxWriteFixtures"
 import { BASIC, SML, buildFixture, cells, firstTile, openFixture, savedBytes, tileEntry, tileTexts, changeOf } from "./sheetSessionFixtures"
+import { STYLES_WITH } from "./sheetCfFixtures"
 import { ZIP_ENTRY_TIME } from "./zipTime"
 
 function patched(change: SheetChange, sheet: number): SheetTile {
@@ -78,6 +79,43 @@ describe("sheet session: open and tiles", () => {
 		expect(events.some(event => event.type === "change" && event.change.patches.some(patch => patch.tileRow === 0))).toBe(true)
 		session.close()
 	})
+
+	it("tells of every other sheet once, one that a rule of the active sheet read first included", async () => {
+		const column = (rows: number): string =>
+			`<sheetData>${Array.from({ length: rows }, (_, i) => `<row r="${i + 1}"><c r="A${i + 1}"><v>${i}</v></c></row>`).join("")}</sheetData>`
+		// Turns between slices, as an app's host gives them: the rule's read of Data gets ahead of the background parse.
+		const slicing = { sliceMs: 1, now: () => performance.now(), pause: () => new Promise<void>(resolve => setTimeout(resolve, 0)) }
+		const { session, events } = await openFixture(
+			{
+				sheets: [
+					{
+						name: "Dash",
+						body: `${column(1)}<conditionalFormatting sqref="A1"><cfRule type="expression" dxfId="0" priority="1"><formula>A1&gt;Data!$A$1</formula></cfRule></conditionalFormatting>`
+					},
+					{ name: "Mid", body: column(20_000) },
+					{ name: "Data", body: `${column(1)}<sheetProtection sheet="1"/>` }
+				],
+				styles: STYLES_WITH(["<dxf><font><b/></font></dxf>"])
+			},
+			{ slicing }
+		)
+		const ready = () => events.flatMap(event => (event.type === "sheetReady" && event.sheet.id !== 0 ? [event] : []))
+
+		await vi.waitFor(
+			() => {
+				expect(
+					ready()
+						.map(event => event.sheet.name)
+						.toSorted()
+				).toEqual(["Data", "Mid"])
+			},
+			{ timeout: 5000 }
+		)
+		await new Promise(resolve => setTimeout(resolve, 20))
+		expect(ready()).toHaveLength(2)
+		expect(ready().find(event => event.sheet.name === "Data")).toMatchObject({ sheet: { ready: true }, layout: { protection: {} } })
+		session.close()
+	}, 20_000)
 
 	it("shows rich text with its runs, and sends the first tiles' looks with the open", async () => {
 		const { session, info } = await openFixture({

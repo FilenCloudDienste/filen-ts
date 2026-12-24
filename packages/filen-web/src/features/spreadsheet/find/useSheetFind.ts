@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState, type RefObject } from "react"
+import { useTranslation } from "react-i18next"
+import { toast } from "sonner"
 import type { SheetId, SheetQueryRequest, SheetRange } from "@filen/office/core/sheet"
 import { selectionContains, singleCell, type SheetGridHandle } from "@filen/office/react/sheet"
 import type { GridFields } from "@/features/spreadsheet/hooks/useGridFields"
@@ -11,6 +13,9 @@ import { SHEET_FIND_LIMIT, matchAt, matchNear, walkOrder, type SheetFindCell } f
 // selecting each match's cell. Past the most one find lists, the matches are a window from the cell it stands on:
 // stepping off either end finds the next window from there. The matches are found again when the file changes, the
 // options change or (searching one sheet) the sheet does.
+//
+// The bar shows the search last asked for, answered or not: until its answer comes, another query's matches are not
+// shown (nor stepped through or replaced), while the same query's stay up.
 
 export interface SheetFindOptions {
 	readonly wholeCell: boolean
@@ -23,37 +28,52 @@ export interface SheetFindOptions {
 	readonly format: { readonly cell: SheetFindCell; readonly key: string } | null
 }
 
-interface Found {
-	readonly query: string
-	readonly caseSensitive: boolean
-	readonly cells: Uint32Array
-	readonly more: boolean
-	readonly active: number
-	// The session version the matches reflect.
-	readonly version: number
-	readonly key: string
-	// The selection searched (one of several cells, as Excel searches it), or none: the whole sheet or workbook.
-	readonly within: readonly SheetRange[] | undefined
-	// The sheet shown when it was searched.
-	readonly sheet: SheetId
-}
-
 // Where a find goes from: a cell, and the match to stand on: the first at it or after it, or the last before it.
 interface FindStart {
 	readonly cell: SheetFindCell
 	readonly start: "at" | "after" | "before"
 }
 
-const NONE: Found = {
+// A search asked for. A newer one makes its answer stale.
+interface Search {
+	readonly query: string
+	readonly caseSensitive: boolean
+	// The selection searched (one of several cells, as Excel searches it), or none: the whole sheet or workbook.
+	readonly within: readonly SheetRange[] | undefined
+	// Whether its answer selects the match it stands on, and where it goes from (by default the active cell).
+	readonly jump: boolean
+	readonly from: FindStart | undefined
+	// The sheet shown, what to search, and the version the grid held, when it was sent.
+	readonly sheet: SheetId | null
+	readonly key: string
+	readonly version: number
+}
+
+interface Found {
+	// The search these answer.
+	readonly search: Search
+	readonly cells: Uint32Array
+	readonly more: boolean
+	readonly active: number
+	// The session version the matches reflect.
+	readonly version: number
+}
+
+const NO_SEARCH: Search = {
 	query: "",
 	caseSensitive: false,
-	cells: new Uint32Array(0),
-	more: false,
-	active: -1,
-	version: -1,
-	key: "",
 	within: undefined,
-	sheet: 0
+	jump: false,
+	from: undefined,
+	sheet: null,
+	key: "",
+	version: -1
+}
+
+const NONE: Found = { search: NO_SEARCH, cells: new Uint32Array(0), more: false, active: -1, version: -1 }
+
+function sameText(a: Search, b: Search): boolean {
+	return a.query === b.query && a.caseSensitive === b.caseSensitive
 }
 
 // What finding reads of the grid (the selection at the time of a find, from the model).
@@ -72,12 +92,12 @@ export function useSheetFind({
 	canEdit: boolean
 	options: SheetFindOptions
 }): DocxFindControls {
+	const { t } = useTranslation("preview")
 	const { model } = grid
 	const [found, setFound] = useState<Found>(NONE)
-	// The search in flight: a newer one makes an older answer stale.
-	const asked = useRef(0)
-	// What the last refresh was for (the version and what to search), so one change finds again once.
-	const refreshed = useRef("")
+	const [asked, setAsked] = useState<Search>(NO_SEARCH)
+	// The same, for what runs between renders.
+	const latest = useRef<Search>(NO_SEARCH)
 	const scope: SheetQueryRequest<"find">["scope"] = options.within === "workbook" ? "workbook" : { sheet: grid.sheet }
 	const format = options.format?.key
 	const key = `${options.within}:${options.lookIn}:${String(options.wholeCell)}:${String(options.byColumns)}:${
@@ -115,6 +135,16 @@ export function useSheetFind({
 		})
 	}
 
+	const ask = (search: Search): void => {
+		latest.current = search
+		setAsked(search)
+	}
+
+	const clear = (): void => {
+		ask(NO_SEARCH)
+		setFound(NONE)
+	}
+
 	// Finds `query` from `from` (by default at the active cell), and `jump` selects the match it stands on.
 	const run = (
 		query: string,
@@ -123,16 +153,18 @@ export function useSheetFind({
 		jump: boolean,
 		from?: FindStart
 	): void => {
-		const ticket = ++asked.current
-
 		// A format alone is a search: every cell of that format.
 		if (query === "" && format === undefined) {
-			setFound(NONE)
+			clear()
 
 			return
 		}
 
 		const snapshot = model.getSnapshot()
+		const search: Search = { query, caseSensitive, within, jump, from, sheet: snapshot.sheet, key, version: snapshot.state.version }
+
+		ask(search)
+
 		const { cell, start } = from ?? {
 			cell: { sheet: snapshot.sheet, row: snapshot.selection.active.row, col: snapshot.selection.active.col },
 			start: "at"
@@ -154,7 +186,7 @@ export function useSheetFind({
 			})
 			.then(
 				result => {
-					if (ticket !== asked.current) {
+					if (latest.current !== search) {
 						return
 					}
 
@@ -166,17 +198,7 @@ export function useSheetFind({
 					const cells = whole?.cells ?? result.cells
 					const active = total === 0 ? -1 : whole === null ? at : (at - whole.shift + total) % total
 
-					setFound({
-						query,
-						caseSensitive,
-						cells,
-						more: result.more,
-						active,
-						version: result.version,
-						key,
-						within,
-						sheet: snapshot.sheet
-					})
+					setFound({ search, cells, more: result.more, active, version: result.version })
 
 					const match = matchAt(cells, active)
 
@@ -184,40 +206,48 @@ export function useSheetFind({
 						go(match)
 					}
 				},
-				() => undefined
+				() => {
+					if (latest.current === search) {
+						setFound({ ...NONE, search })
+					}
+				}
 			)
 	}
 
 	// Found again when the file changed under the matches, or what to search did (a format cleared with no text
-	// clears its matches).
-	const stale = (found !== NONE || format !== undefined) && (found.version < grid.state.version || found.key !== key)
-	const refresh = `${String(grid.state.version)}:${key}`
-
+	// clears its matches): the search last asked for, which goes on to its match where it was not answered yet.
 	useEffect(() => {
-		if (stale && refreshed.current !== refresh) {
-			refreshed.current = refresh
+		const search = latest.current
 
-			// Another sheet is searched within its own selection, not the one searched before.
-			const { selection } = model.getSnapshot()
-			const within =
-				found.sheet === grid.sheet
-					? found.within
-					: options.within === "sheet" && !singleCell(selection)
-						? selection.ranges
-						: undefined
-
-			run(found.query, found.caseSensitive, within, false)
+		if (
+			(search === NO_SEARCH && format === undefined) ||
+			(search.key === key && Math.max(search.version, found.version) >= grid.state.version)
+		) {
+			return
 		}
+
+		// Another sheet is searched within its own selection, not the one searched before.
+		const { sheet, selection } = model.getSnapshot()
+		const within =
+			search.sheet === sheet ? search.within : options.within === "sheet" && !singleCell(selection) ? selection.ranges : undefined
+		const unanswered = found.search !== search
+		// Nor is it searched from a cell of that one.
+		const from = unanswered && (options.within === "workbook" || search.from?.cell.sheet === sheet) ? search.from : undefined
+
+		run(search.query, search.caseSensitive, within, unanswered && search.jump, from)
 	})
 
-	const count = Math.floor(found.cells.length / 3)
+	// The matches of another query are not those of the one asked for.
+	const shown = sameText(found.search, asked)
+	const count = shown ? Math.floor(found.cells.length / 3) : 0
 
 	return {
-		query: found.query,
-		caseSensitive: found.caseSensitive,
+		query: asked.query,
+		caseSensitive: asked.caseSensitive,
 		count,
-		capped: found.more,
-		active: found.active,
+		capped: shown && found.more,
+		pending: !shown,
+		active: shown ? found.active : -1,
 		search: (query, caseSensitive) => {
 			const { selection } = model.getSnapshot()
 
@@ -239,7 +269,7 @@ export function useSheetFind({
 			const next = on ? found.active + direction : found.more ? -1 : matchNear(found.cells, order, here, direction, options.byColumns)
 
 			if (found.more && (next < 0 || next >= count)) {
-				run(found.query, found.caseSensitive, found.within, true, { cell: here, start: direction > 0 ? "after" : "before" })
+				run(asked.query, asked.caseSensitive, asked.within, true, { cell: here, start: direction > 0 ? "after" : "before" })
 
 				return
 			}
@@ -254,8 +284,7 @@ export function useSheetFind({
 			}
 		},
 		close: () => {
-			asked.current++
-			setFound(NONE)
+			clear()
 			closeSheetFind(model)
 			gridRef.current?.focus()
 		},
@@ -263,44 +292,61 @@ export function useSheetFind({
 			// Replace rewrites typed cell contents: matches found in notes or comments are not what it would change.
 			disabled: !canEdit || options.lookIn === "notes" || options.lookIn === "comments",
 			one: replacement => {
-				const cell = matchAt(found.cells, found.active)
+				const cell = shown ? matchAt(found.cells, found.active) : null
 
 				if (cell === null) {
 					return
 				}
 
+				const { query, caseSensitive, within } = found.search
+
 				void model.intent()
 				void model
 					.command({
 						type: "find.replace",
 						scope,
-						text: found.query,
+						text: query,
 						replacement,
-						matchCase: found.caseSensitive,
+						matchCase: caseSensitive,
 						wholeCell: options.wholeCell,
 						cells: Uint32Array.of(cell.sheet, cell.row, cell.col),
-						...(found.within !== undefined && { within: found.within }),
+						...(within !== undefined && { within }),
 						...(format !== undefined && { format })
 					})
 					.then(() => {
-						run(found.query, found.caseSensitive, found.within, true, { cell, start: "after" })
+						const search = latest.current
+
+						// On to the next match, unless another search was asked for meanwhile. No key: the effect above sends
+						// it, with the options as they are by then.
+						if (search !== NO_SEARCH && sameText(search, found.search)) {
+							ask({ ...search, jump: true, from: { cell, start: "after" }, key: "" })
+						}
 					})
 			},
 			all: replacement => {
+				if (count === 0) {
+					return
+				}
+
+				const { query, caseSensitive, within } = found.search
+
 				void model.intent()
 				void model
 					.command({
 						type: "find.replace",
 						scope,
-						text: found.query,
+						text: query,
 						replacement,
-						matchCase: found.caseSensitive,
+						matchCase: caseSensitive,
 						wholeCell: options.wholeCell,
-						...(found.within !== undefined && { within: found.within }),
+						...(within !== undefined && { within }),
 						...(format !== undefined && { format })
 					})
-					.then(() => {
-						run(found.query, found.caseSensitive, found.within, false)
+					.then(result => {
+						// A refusal is reported by the grid, and what is left to find is found again with the change.
+						if (result.ok && result.replaced !== undefined) {
+							toast.success(t("previewOfficeReplacedCount", { count: result.replaced }))
+						}
 					})
 			}
 		}

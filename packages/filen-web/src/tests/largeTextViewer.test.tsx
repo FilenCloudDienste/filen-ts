@@ -257,6 +257,27 @@ describe("LargeTextViewer", () => {
 		expect(await screen.findByText("1/4+")).toBeTruthy()
 	})
 
+	it("gives the text the focus on Escape from a control of its bar, and to F6", async () => {
+		await renderViewer()
+
+		const text = await screen.findByRole("document", { name: "server.log" })
+
+		fireEvent.click(screen.getByRole("button", { name: /^Find/ }))
+
+		const next = await screen.findByRole("button", { name: "Next match" })
+
+		next.focus()
+		// Taken, so the preview over it stays open.
+		expect(fireEvent.keyDown(next, { key: "Escape", code: "Escape" })).toBe(false)
+		expect(document.activeElement).toBe(text)
+		// From the text itself it is the preview's.
+		expect(fireEvent.keyDown(text, { key: "Escape", code: "Escape" })).toBe(true)
+
+		next.focus()
+		expect(fireEvent.keyDown(next, { key: "F6", code: "F6" })).toBe(false)
+		expect(document.activeElement).toBe(text)
+	})
+
 	it("ignores a search's progress that arrives after its result", async () => {
 		await renderViewer()
 		await screen.findByText("first line")

@@ -85,6 +85,8 @@ export interface SheetCommandContext<D> extends SheetReadContext<D> {
 export interface SheetEditStep {
 	// What the step retains, estimated.
 	readonly bytes: number
+	// The cells a replace changed (SheetCommandResult.replaced).
+	readonly replaced?: number
 	undo(changes: SheetChangeSink): void | Promise<void>
 	redo(changes: SheetChangeSink): void | Promise<void>
 }

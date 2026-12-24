@@ -1080,7 +1080,8 @@ export interface SheetChange {
 }
 
 export type SheetCommandResult =
-	| { readonly ok: true; readonly change: SheetChange }
+	// `replaced`: the cells a find.replace changed; absent where it changed none, and for every other command.
+	| { readonly ok: true; readonly change: SheetChange; readonly replaced?: number }
 	| { readonly ok: false; readonly refusal: SheetRefusal; readonly state: SheetDocState }
 
 // A history group (SheetEditApi.group): from "begin", every edit joins one undo step, made at "commit" or undone at

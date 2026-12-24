@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button"
 import { InputDialog } from "@/components/dialogs/inputDialog"
 import { OfficeCommandBar, type RibbonGroup } from "@/features/office/components/ribbon/officeRibbon"
 import { RibbonButton } from "@/features/office/components/ribbon/ribbonControls"
+import { onCommandBarF6, onRibbonEscape } from "@/features/office/components/ribbon/ribbonFocus"
 import { type DriveItem } from "@/features/drive/lib/item"
 import { DownloadFile, EncodingMenu } from "@/features/preview/components/codeCommandBar"
 import { FullScreenButton } from "@/features/preview/components/commandBarControls"
@@ -267,6 +268,10 @@ function LargeTextReader({ reading, alt, publishes }: { reading: TextPagerReadin
 		}
 	}
 
+	const focusText = (): void => {
+		rootRef.current?.querySelector<HTMLElement>("[role=document]")?.focus()
+	}
+
 	const openFind = (): void => {
 		setFind(previous => ({ ...previous, open: true, focus: previous.focus + 1 }))
 	}
@@ -382,6 +387,12 @@ function LargeTextReader({ reading, alt, publishes }: { reading: TextPagerReadin
 		<div
 			ref={rootRef}
 			className="flex size-full flex-col"
+			onKeyDownCapture={event => {
+				onRibbonEscape(event, event.currentTarget, focusText, "capture")
+			}}
+			onKeyDown={event => {
+				if (!onRibbonEscape(event, event.currentTarget, focusText, "bubble")) onCommandBarF6(event, event.currentTarget, focusText)
+			}}
 		>
 			<OfficeCommandBar
 				label={t("previewOfficeRibbonCommands")}
@@ -393,9 +404,7 @@ function LargeTextReader({ reading, alt, publishes }: { reading: TextPagerReadin
 							<DocxFindField
 								find={findControls}
 								focus={find.focus}
-								onClosed={() => {
-									rootRef.current?.querySelector<HTMLElement>("[role=document]")?.focus()
-								}}
+								onClosed={focusText}
 							/>
 							{scan?.kind === "search" ? (
 								<span className="flex items-center gap-2 text-xs whitespace-nowrap text-muted-foreground tabular-nums">

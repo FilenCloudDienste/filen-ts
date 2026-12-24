@@ -1144,7 +1144,7 @@ describe("replaceAllToast", () => {
 	it("counts what Replace all replaced and says why it replaced none", () => {
 		const tr = EditorState.create({ schema: TEXT_SCHEMA }).tr
 
-		expect(replaceAllToast({ tr, count: 3 }, true)).toEqual({ key: "previewDocxReplacedCount", count: 3 })
+		expect(replaceAllToast({ tr, count: 3 }, true)).toEqual({ key: "previewOfficeReplacedCount", count: 3 })
 		// Applied, yet nothing changed (protection left the tracked marking nothing to do).
 		expect(replaceAllToast({ tr, count: 3 }, false)).toEqual({ key: "previewDocxReplaceAllUnreplaceable" })
 		expect(replaceAllToast({ refused: "tooLarge" }, false)).toEqual({ key: "previewDocxReplaceAllTooLarge" })
@@ -1161,7 +1161,7 @@ describe("replaceAllToast", () => {
 				{ result: { refused: "unreplaceable" }, changed: false },
 				{ result: { tr, count: 1 }, changed: true }
 			])
-		).toEqual({ key: "previewDocxReplacedCount", count: 3 })
+		).toEqual({ key: "previewOfficeReplacedCount", count: 3 })
 		expect(
 			replaceAllStoriesToast([
 				{ result: { refused: "tooLarge" }, changed: false },

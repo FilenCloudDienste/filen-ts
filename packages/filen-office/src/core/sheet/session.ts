@@ -866,21 +866,25 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 
 				if (!this.closed) void this.enqueue(() => this.previewDone(active)).catch(() => undefined)
 			}
-			await this.document.readyAll(
-				active,
-				this.slicing,
-				sheet => {
-					if (this.closed) return
 
-					// The active sheet's preview gives way to it: tiles shown from it are sent again.
-					if (sheet === active) return
+			// The active sheet came with the open, or follows its preview (previewDone).
+			const announced = new Set([active])
+			const announce = (sheet: SheetId): void => {
+				if (this.closed || announced.has(sheet)) return
 
-					const summary = this.document.sheets().find(entry => entry.id === sheet)
+				const summary = this.document.sheets().find(entry => entry.id === sheet)
 
-					if (summary !== undefined) this.onEvent({ type: "sheetReady", sheet: summary, layout: this.fullLayout(sheet) })
-				},
-				this.loading
-			)
+				if (summary === undefined) return
+
+				announced.add(sheet)
+				this.onEvent({ type: "sheetReady", sheet: summary, layout: this.fullLayout(sheet) })
+			}
+
+			await this.document.readyAll(active, this.slicing, announce, this.loading)
+
+			// readyAll tells only of the sheets it parsed itself: not of one that a feature, a query or an intent had
+			// parsed by then.
+			for (const { id } of this.document.sheets()) if (this.document.isReady(id)) announce(id)
 		} catch {
 			// A sheet that cannot be read stays unparsed: asked for, it fails then.
 			return
@@ -1476,7 +1480,7 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 		await this.document.settle?.(collector)
 		this.rebuildLater()
 
-		return { ok: true, change: this.change(collector) }
+		return { ok: true, change: this.change(collector), ...(handled?.replaced !== undefined && { replaced: handled.replaced }) }
 	}
 
 	// One edit on each sheet of a group: each sheet's edit gated, run and checked as a command of its own, the steps

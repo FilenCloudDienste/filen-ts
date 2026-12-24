@@ -224,10 +224,6 @@ export const previewDocxEditor = {
 	previewDocxAutosave: "Save automatically",
 	/** Docx editor — toolbar button opening find with the replace field */
 	previewDocxFindReplaceAction: "Find and replace",
-	/** Docx editor — toast after Replace all, for one replacement */
-	previewDocxReplacedCount_one: "Replaced {{count}} match",
-	/** Docx editor — as previewDocxReplacedCount_one, for several */
-	previewDocxReplacedCount_other: "Replaced {{count}} matches",
 	/** Docx editor — toast when Replace all finds matches but every one is in locked content or deleted text */
 	previewDocxReplaceAllUnreplaceable: "None of these matches can be replaced: they are in locked content or deleted text.",
 	/** Docx editor — toast when Replace all finds too many matches in content controls to replace them at once */

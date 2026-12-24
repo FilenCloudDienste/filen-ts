@@ -3,6 +3,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { writeXlsx } from "hucre/xlsx"
+import type { SheetCommand, SheetOpenResult, SheetQueryRequest } from "@filen/office/core/sheet"
 import { matchNear, walkOrder } from "@/features/spreadsheet/find/sheetFind.logic"
 import { registerAllActions } from "@/lib/keymap/actions"
 import { preview } from "@/locales/en/preview"
@@ -17,14 +18,83 @@ vi.mock("@/providers/themeProvider", async importOriginal =>
 
 vi.mock("@/features/preview/hooks/usePreviewBytes", async () => (await import("@/tests/support/sheetViewerHarness")).previewBytesMock())
 
-vi.mock("@/features/spreadsheet/lib/sheetHosts", async importOriginal =>
-	(await import("@/tests/support/sheetViewerHarness")).sheetHostsMock(await importOriginal<object>())
-)
+// While `calls` is a list, the session's find answers (or replaces, by `kind`) wait in it until a test lets them go.
+const held = vi.hoisted(() => ({
+	kind: "find",
+	calls: null as (() => void)[] | null,
+	// Every text searched for.
+	asked: [] as string[],
+	failing: false
+}))
+const toasts = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn() }))
+
+vi.mock("sonner", () => ({ toast: toasts }))
+
+vi.mock("@/features/spreadsheet/lib/sheetHosts", async importOriginal => {
+	const hosts = (await import("@/tests/support/sheetViewerHarness")).sheetHostsMock(await importOriginal<object>()) as {
+		openSheet: (...args: unknown[]) => Promise<SheetOpenResult>
+	}
+	const waits = async <T,>(kind: string, answer: Promise<T>): Promise<T> => {
+		const calls = held.kind === kind ? held.calls : null
+
+		if (calls !== null) await new Promise<void>(resolve => calls.push(resolve))
+
+		return await answer
+	}
+
+	return {
+		...hosts,
+		openSheet: async (...args: unknown[]) => {
+			const result = await hosts.openSheet(...args)
+
+			if (result.kind !== "opened") return result
+
+			const { session } = result
+			const query = (name: string, request: { text: string }): Promise<unknown> => {
+				const answer = session.query(name as "find", request as SheetQueryRequest<"find">)
+
+				if (name !== "find") return answer
+
+				held.asked.push(request.text)
+
+				return waits("find", held.failing ? Promise.reject(new Error("unreadable")) : answer)
+			}
+			const command = (sent: SheetCommand): Promise<unknown> => {
+				const answer = session.command(sent)
+
+				return sent.type === "find.replace" ? waits("replace", answer) : answer
+			}
+
+			return { ...result, session: { ...session, query, command } }
+		}
+	}
+})
 
 // The find field is the document editor's, which binds Mod+F through the app's keymap.
 registerAllActions()
 
 beforeEach(stubSheetCanvas)
+
+beforeEach(() => {
+	held.kind = "find"
+	held.calls = null
+	held.asked = []
+	held.failing = false
+	toasts.success.mockClear()
+	toasts.error.mockClear()
+})
+
+// Lets the answers held so far go, oldest first, and holds no more.
+async function letGo(): Promise<void> {
+	const calls = held.calls ?? []
+
+	held.calls = null
+	await act(async () => {
+		for (const call of calls) call()
+
+		await new Promise(resolve => setTimeout(resolve, 0))
+	})
+}
 
 const FRUIT = [
 	["Item", "Note"],
@@ -143,6 +213,37 @@ describe("the spreadsheet find bar", { timeout: 30_000 }, () => {
 		expect(fireEvent.keyDown(tab, { key: "Escape" })).toBe(false)
 		expect(document.activeElement?.closest('[data-sheet-pane="grid"]')).not.toBeNull()
 	})
+
+	it.each([preview.previewDocxFindNext, preview.previewSheetFindOptions])(
+		"gives the cells focus with Escape on the find bar's %s button, keeping the key from closing the preview",
+		async name => {
+			const grid = await openViewer()
+
+			fireEvent.keyDown(grid, { key: "f", code: "KeyF", ctrlKey: true })
+
+			const field = await screen.findByRole("searchbox", { name: preview.previewDocxFindPlaceholder })
+			const button = screen.getByRole("button", { name })
+
+			fireEvent.change(field, { target: { value: "apple" } })
+			await waitFor(() => {
+				expect(nameBox()).toBe("A2")
+			})
+			act(() => {
+				button.focus()
+			})
+
+			// The focus stays on the button through a search that finds nothing.
+			fireEvent.change(field, { target: { value: "nowhere" } })
+			await waitFor(() => {
+				expect(screen.getByRole("button", { name: preview.previewDocxFindNext }).getAttribute("aria-disabled")).toBe("true")
+			})
+			expect(document.activeElement).toBe(button)
+
+			expect(fireEvent.keyDown(button, { key: "Escape" })).toBe(false)
+			expect(document.activeElement?.closest('[data-sheet-pane="grid"]')).not.toBeNull()
+			expect(screen.getByRole("search", { name: preview.previewSheetFindBar })).toBeTruthy()
+		}
+	)
 
 	it("opens with Mod+F, selects the first match and steps with Enter", async () => {
 		const grid = await openViewer()
@@ -374,7 +475,7 @@ describe("the spreadsheet find bar", { timeout: 30_000 }, () => {
 		const replacement = await screen.findByRole<HTMLInputElement>("textbox", { name: preview.previewDocxReplacePlaceholder })
 
 		expect(replacement.disabled).toBe(true)
-		expect(screen.getByRole<HTMLButtonElement>("button", { name: preview.previewDocxReplaceAll }).disabled).toBe(true)
+		expect(screen.getByRole("button", { name: preview.previewDocxReplaceAll }).getAttribute("aria-disabled")).toBe("true")
 
 		await lookIn(preview.previewSheetFindLookInComments)
 		expect(replacement.disabled).toBe(true)
@@ -386,7 +487,7 @@ describe("the spreadsheet find bar", { timeout: 30_000 }, () => {
 		})
 		fireEvent.change(field, { target: { value: "apple" } })
 		await waitFor(() => {
-			expect(screen.getByRole<HTMLButtonElement>("button", { name: preview.previewDocxReplaceAll }).disabled).toBe(false)
+			expect(screen.getByRole("button", { name: preview.previewDocxReplaceAll }).getAttribute("aria-disabled")).toBe("false")
 		})
 	})
 
@@ -466,6 +567,38 @@ describe("the spreadsheet find bar", { timeout: 30_000 }, () => {
 		expect(nameBox()).toBe("B1")
 	})
 
+	it("searches only a selection of several cells for a format alone, on the first sheet as on any other", async () => {
+		const grid = await openViewer()
+
+		await goTo("A1:A3")
+		fireEvent.keyDown(grid, { key: "f", code: "KeyF", ctrlKey: true })
+
+		const field = await screen.findByRole("searchbox", { name: preview.previewDocxFindPlaceholder })
+
+		fireEvent.click(screen.getByRole("button", { name: preview.previewSheetFindOptions }))
+		fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: preview.previewSheetFindFormat }))
+		await screen.findByRole("menuitemcheckbox", { name: "Match format of A1" })
+		fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" })
+		await waitFor(() => {
+			expect(screen.queryByRole("menu")).toBeNull()
+		})
+
+		act(() => {
+			field.focus()
+		})
+
+		// A1 to A3 and round, never B1.
+		for (const cell of ["A2", "A3", "A1"]) {
+			await waitFor(() => {
+				expect(screen.getByRole("button", { name: preview.previewDocxFindNext }).getAttribute("aria-disabled")).toBe("false")
+			})
+			fireEvent.keyDown(field, { key: "Enter" })
+			await waitFor(() => {
+				expect(nameBox()).toBe(cell)
+			})
+		}
+	})
+
 	it("searches only a selection of several cells, moving the active cell inside it", async () => {
 		const grid = await openViewer()
 		const box = screen.getByRole<HTMLInputElement>("textbox", { name: preview.previewSheetNameBox })
@@ -516,6 +649,7 @@ describe("the spreadsheet find bar", { timeout: 30_000 }, () => {
 		await waitFor(() => {
 			expect(screen.getByText(preview.previewDocxFindNoMatches)).toBeTruthy()
 		})
+		expect(toasts.success.mock.calls).toEqual([["Replaced 3 matches"]])
 
 		fireEvent.change(field, { target: { value: "plum" } })
 		await waitFor(() => {
@@ -525,6 +659,212 @@ describe("the spreadsheet find bar", { timeout: 30_000 }, () => {
 		fireEvent.keyDown(grid, { key: "z", code: "KeyZ", ctrlKey: true })
 		await waitFor(() => {
 			expect(screen.getByText(preview.previewDocxFindNoMatches)).toBeTruthy()
+		})
+	})
+
+	it("says how many cells a replace changed, not how many were found, and nothing when it changed none", async () => {
+		// Found by the value shown: A2's formula shows "apple" and does not hold it.
+		const grid = await openViewer([{ name: "Fruit", rows: [["apple"], ["pear"]] }])
+
+		await goTo("A2")
+		await typeInto('=UPPER("ap")&"PLE"')
+		await goTo("A1")
+		fireEvent.keyDown(grid, { key: "f", code: "KeyF", ctrlKey: true })
+
+		const field = await screen.findByRole("searchbox", { name: preview.previewDocxFindPlaceholder })
+
+		fireEvent.change(field, { target: { value: "apple" } })
+		await waitFor(() => {
+			expect(screen.getByText("1/2")).toBeTruthy()
+		})
+		fireEvent.click(screen.getByRole("button", { name: preview.previewDocxShowReplace }))
+		fireEvent.change(await screen.findByRole("textbox", { name: preview.previewDocxReplacePlaceholder }), { target: { value: "plum" } })
+		fireEvent.click(screen.getByRole("button", { name: preview.previewDocxReplaceAll }))
+		await waitFor(() => {
+			expect(toasts.success.mock.calls).toEqual([["Replaced 1 match"]])
+		})
+		await waitFor(() => {
+			expect(screen.getByText("1/1")).toBeTruthy()
+		})
+
+		// The formula alone is left: nothing to replace in what it holds.
+		held.kind = "replace"
+		held.calls = []
+		fireEvent.click(screen.getByRole("button", { name: preview.previewDocxReplaceAll }))
+		await waitFor(() => {
+			expect(held.calls).toHaveLength(1)
+		})
+		await letGo()
+		expect(toasts.success).toHaveBeenCalledTimes(1)
+		expect(toasts.error).not.toHaveBeenCalled()
+	})
+
+	it("keeps what is typed on while a find runs, and shows no count of the search before", async () => {
+		const grid = await openViewer()
+
+		fireEvent.keyDown(grid, { key: "f", code: "KeyF", ctrlKey: true })
+
+		const field = await screen.findByRole<HTMLInputElement>("searchbox", { name: preview.previewDocxFindPlaceholder })
+
+		fireEvent.change(field, { target: { value: "pear" } })
+		await waitFor(() => {
+			expect(nameBox()).toBe("A3")
+		})
+		expect(screen.getByText("1/1")).toBeTruthy()
+
+		held.calls = []
+		fireEvent.change(field, { target: { value: "ap" } })
+		await waitFor(() => {
+			expect(held.calls).toHaveLength(1)
+		})
+		expect(screen.queryByText("1/1")).toBeNull()
+
+		// The search asked for is the one the field's controls act on: Enter neither steps through the matches of
+		// "pear" nor sends it again, and Match case goes with it.
+		fireEvent.keyDown(field, { key: "Enter" })
+		expect(held.asked).toEqual(["pear", "ap"])
+		expect(nameBox()).toBe("A3")
+
+		fireEvent.change(field, { target: { value: "apple" } })
+		await letGo()
+		expect(field.value).toBe("apple")
+		await waitFor(() => {
+			expect(held.asked).toEqual(["pear", "ap", "apple"])
+		})
+		// From A3 (then A4, where "ap" was found) on.
+		await waitFor(() => {
+			expect(screen.getByText("3/3")).toBeTruthy()
+		})
+		expect(nameBox()).toBe("A4")
+	})
+
+	it("turns Match case on and off again while the find runs", async () => {
+		const grid = await openViewer()
+
+		fireEvent.keyDown(grid, { key: "f", code: "KeyF", ctrlKey: true })
+
+		const field = await screen.findByRole("searchbox", { name: preview.previewDocxFindPlaceholder })
+		const matchCase = screen.getByRole("button", { name: preview.previewDocxFindMatchCase })
+
+		fireEvent.change(field, { target: { value: "apple" } })
+		await waitFor(() => {
+			expect(screen.getByText("1/3")).toBeTruthy()
+		})
+
+		held.calls = []
+		fireEvent.click(matchCase)
+		expect(matchCase.getAttribute("aria-pressed")).toBe("true")
+		fireEvent.click(matchCase)
+		expect(matchCase.getAttribute("aria-pressed")).toBe("false")
+		await letGo()
+		await waitFor(() => {
+			expect(screen.getByText("1/3")).toBeTruthy()
+		})
+	})
+
+	it("finds the newer search, and goes to it, when an option changes while it runs", async () => {
+		const grid = await openViewer([{ name: "Fruit", rows: [["Item"], ["apple pie"], ["pear"], ["apple"]] }])
+
+		fireEvent.keyDown(grid, { key: "f", code: "KeyF", ctrlKey: true })
+
+		const field = await screen.findByRole<HTMLInputElement>("searchbox", { name: preview.previewDocxFindPlaceholder })
+
+		fireEvent.change(field, { target: { value: "pear" } })
+		await waitFor(() => {
+			expect(nameBox()).toBe("A3")
+		})
+
+		held.calls = []
+		fireEvent.change(field, { target: { value: "apple" } })
+		await waitFor(() => {
+			expect(held.calls).toHaveLength(1)
+		})
+		fireEvent.click(screen.getByRole("button", { name: preview.previewSheetFindOptions }))
+		fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: preview.previewSheetFindWholeCell }))
+		await waitFor(() => {
+			expect(held.asked).toEqual(["pear", "apple", "apple"])
+		})
+		await letGo()
+
+		await waitFor(() => {
+			expect(nameBox()).toBe("A4")
+		})
+		expect(field.value).toBe("apple")
+		expect(screen.getByText("1/1")).toBeTruthy()
+	})
+
+	it("keeps a search sent while a replace runs", async () => {
+		const grid = await openViewer()
+
+		fireEvent.keyDown(grid, { key: "h", code: "KeyH", ctrlKey: true })
+
+		const field = await screen.findByRole("searchbox", { name: preview.previewDocxFindPlaceholder })
+
+		fireEvent.change(field, { target: { value: "apple" } })
+		await waitFor(() => {
+			expect(nameBox()).toBe("A2")
+		})
+		fireEvent.change(screen.getByRole("textbox", { name: preview.previewDocxReplacePlaceholder }), { target: { value: "plum" } })
+
+		held.kind = "replace"
+		held.calls = []
+		fireEvent.click(screen.getByRole("button", { name: preview.previewDocxReplace }))
+		await waitFor(() => {
+			expect(held.calls).toHaveLength(1)
+		})
+		fireEvent.change(field, { target: { value: "pear" } })
+		await waitFor(() => {
+			expect(nameBox()).toBe("A3")
+		})
+		await letGo()
+
+		await waitFor(() => {
+			expect(screen.getByText("1/1")).toBeTruthy()
+		})
+		expect(nameBox()).toBe("A3")
+		expect(held.asked.filter(text => text === "apple")).toHaveLength(1)
+	})
+
+	it("goes to the next match after replacing one", async () => {
+		const grid = await openViewer()
+
+		fireEvent.keyDown(grid, { key: "h", code: "KeyH", ctrlKey: true })
+
+		const field = await screen.findByRole("searchbox", { name: preview.previewDocxFindPlaceholder })
+
+		fireEvent.change(field, { target: { value: "apple" } })
+		await waitFor(() => {
+			expect(nameBox()).toBe("A2")
+		})
+		fireEvent.change(screen.getByRole("textbox", { name: preview.previewDocxReplacePlaceholder }), { target: { value: "plum" } })
+		fireEvent.click(screen.getByRole("button", { name: preview.previewDocxReplace }))
+		await waitFor(() => {
+			expect(nameBox()).toBe("B2")
+		})
+		expect(screen.getByText("1/2")).toBeTruthy()
+		expect(toasts.success).not.toHaveBeenCalled()
+	})
+
+	it("shows no matches for a find that failed, not those of the search before", async () => {
+		const grid = await openViewer()
+
+		fireEvent.keyDown(grid, { key: "f", code: "KeyF", ctrlKey: true })
+
+		const field = await screen.findByRole("searchbox", { name: preview.previewDocxFindPlaceholder })
+
+		fireEvent.change(field, { target: { value: "apple" } })
+		await waitFor(() => {
+			expect(screen.getByText("1/3")).toBeTruthy()
+		})
+		held.failing = true
+		fireEvent.change(field, { target: { value: "pear" } })
+		await waitFor(() => {
+			expect(screen.getByText(preview.previewDocxFindNoMatches)).toBeTruthy()
+		})
+		held.failing = false
+		fireEvent.change(field, { target: { value: "Apple pie" } })
+		await waitFor(() => {
+			expect(nameBox()).toBe("A4")
 		})
 	})
 })

@@ -97,6 +97,8 @@ function OpenFindBar({
 		<div
 			role="search"
 			aria-label={t("previewSheetFindBar")}
+			// Escape on one of its buttons gives the cells the focus (onRibbonEscape), as in the other editors' ribbons.
+			data-office-pane
 			className="flex shrink-0 items-center justify-end gap-1 overflow-x-auto border-b border-border px-2 py-1"
 		>
 			<DocxFindField

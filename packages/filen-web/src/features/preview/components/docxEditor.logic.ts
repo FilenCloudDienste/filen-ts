@@ -1805,12 +1805,12 @@ export function replaceAllToast(
 	result: ReplaceAllResult | null,
 	changed: boolean
 ):
-	| { readonly key: "previewDocxReplacedCount"; readonly count: number }
+	| { readonly key: "previewOfficeReplacedCount"; readonly count: number }
 	| { readonly key: "previewDocxReplaceAllUnreplaceable" | "previewDocxReplaceAllTooLarge" }
 	| undefined {
 	if (result === null) return undefined
 	if ("tr" in result)
-		return changed ? { key: "previewDocxReplacedCount", count: result.count } : { key: "previewDocxReplaceAllUnreplaceable" }
+		return changed ? { key: "previewOfficeReplacedCount", count: result.count } : { key: "previewDocxReplaceAllUnreplaceable" }
 
 	return { key: result.refused === "tooLarge" ? "previewDocxReplaceAllTooLarge" : "previewDocxReplaceAllUnreplaceable" }
 }
@@ -1826,14 +1826,14 @@ export function replaceAllStoriesToast(
 	for (const { result, changed } of outcomes) {
 		const notice = replaceAllToast(result, changed)
 
-		if (notice?.key === "previewDocxReplacedCount") {
+		if (notice?.key === "previewOfficeReplacedCount") {
 			count += notice.count
 		} else if (notice !== undefined && refused?.key !== "previewDocxReplaceAllTooLarge") {
 			refused = notice
 		}
 	}
 
-	return count > 0 ? { key: "previewDocxReplacedCount", count } : refused
+	return count > 0 ? { key: "previewOfficeReplacedCount", count } : refused
 }
 
 // Why a content control's content cannot be changed, as the control popover and context menu say it.

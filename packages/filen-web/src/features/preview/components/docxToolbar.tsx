@@ -583,7 +583,7 @@ export function DocxFindField({
 			return
 		}
 
-		// No match is left, and Replace all disables itself: focus goes to the find field.
+		// No match is left for Replace all: focus goes to the find field.
 		inputRef.current?.focus()
 		replace.all(replacement)
 	}
@@ -745,10 +745,13 @@ export function DocxFindField({
 							: t(find.capped ? "previewDocxFindStatusCapped" : "previewDocxFindStatus", counts)
 					: null}
 			</span>
+			{/* These and the replace buttons keep the focus when a search leaves them nothing to do. On the overlay, the next
+			Escape would close the preview; on a button it gives the document the focus (onRibbonEscape). */}
 			<TooltipIconButton
 				label={t("previewDocxFindPrevious")}
 				shortcut={<Kbd action="editor.findPrevious" />}
 				disabled={find.count === 0}
+				focusableWhenDisabled
 				onClick={() => {
 					find.step(-1)
 				}}
@@ -759,6 +762,7 @@ export function DocxFindField({
 				label={t("previewDocxFindNext")}
 				shortcut={<Kbd action="editor.findNext" />}
 				disabled={find.count === 0}
+				focusableWhenDisabled
 				onClick={() => {
 					find.step(1)
 				}}
@@ -872,8 +876,9 @@ export function DocxFindField({
 					<TooltipIconButton
 						label={t("previewDocxReplace")}
 						disabled={replace.disabled || find.count === 0 || !searched}
+						focusableWhenDisabled
 						onClick={() => {
-							// The last match replaced disables this button: focus goes to the find field, not the overlay.
+							// No match is left after the last one: focus goes to the find field.
 							if (find.count === 1) inputRef.current?.focus()
 
 							replace.one(replacement)
@@ -885,6 +890,7 @@ export function DocxFindField({
 						label={t("previewDocxReplaceAll")}
 						shortcut={<Kbd action="editor.replaceAll" />}
 						disabled={replace.disabled || find.count === 0 || !searched}
+						focusableWhenDisabled
 						onClick={replaceAll}
 					>
 						<ReplaceAllIcon />

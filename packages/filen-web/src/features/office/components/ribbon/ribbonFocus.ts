@@ -1,3 +1,5 @@
+import { isImeKeydown } from "@filen/shared/keymap"
+
 // Where F6 lands in a ribbon (the Word editor's panes; the spreadsheet's data-sheet-pane cycle finds the same
 // first control): its File menu, as in Office, else its selected tab.
 export function ribbonLanding(root: Element): HTMLElement | null {
@@ -22,7 +24,8 @@ export interface PaneKeyEvent {
 	readonly target: EventTarget | null
 	// An input method's composition the key belongs to (the page's event, or React's through nativeEvent).
 	readonly isComposing?: boolean
-	readonly nativeEvent?: { readonly isComposing: boolean }
+	readonly keyCode?: number
+	readonly nativeEvent?: { readonly isComposing: boolean; readonly keyCode?: number }
 	preventDefault(): void
 }
 
@@ -59,7 +62,7 @@ export function onCommandBarF6(event: PaneKeyEvent, root: Element, focusContent:
 }
 
 // The parts of an editor that are not its document: the ribbon or command bar, and the panes (slide rail, notes,
-// comments, Animation Pane, SmartArt text pane, sheet tabs), marked data-office-pane.
+// comments, Animation Pane, SmartArt text pane, sheet tabs, the spreadsheet's find bar), marked data-office-pane.
 const CHROME = "[data-office-ribbon], [data-office-pane]"
 
 // What answers its own Escape first: a field (an entry to cancel) and a list's or grid's item (a selection to clear).
@@ -81,8 +84,8 @@ export function onRibbonEscape(event: PaneKeyEvent, root: Element, focusDocument
 		event.ctrlKey ||
 		event.metaKey ||
 		event.altKey ||
-		event.isComposing === true ||
-		event.nativeEvent?.isComposing === true
+		isImeKeydown(event) ||
+		(event.nativeEvent !== undefined && isImeKeydown({ key: event.key, ...event.nativeEvent }))
 	) {
 		return false
 	}

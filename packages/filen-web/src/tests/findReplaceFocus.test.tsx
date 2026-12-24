@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 
-import { afterEach, describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import { cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { useState } from "react"
 import { DocxFindField } from "@/features/preview/components/docxToolbar"
@@ -8,8 +8,8 @@ import type { DocxFindControls } from "@/features/preview/components/docxViewer.
 import { registerAllActions } from "@/lib/keymap/actions"
 import "@/lib/i18n"
 
-// The find bar's replace buttons disable themselves once no match is left: focus goes back to the find field, never to
-// the overlay (where the next Escape would close the editor instead of the find bar).
+// The find bar's buttons have nothing to do once no match is left. Focus never goes to the overlay then (where the next
+// Escape would close the editor): after a replace it goes back to the find field.
 
 registerAllActions()
 
@@ -70,6 +70,94 @@ describe("the find bar after a replace", () => {
 		fireEvent.click(replace)
 
 		expect(document.activeElement).toBe(screen.getByRole("searchbox", { name: "Find" }))
+	})
+})
+
+// Another query's search leaves no match until it is answered, and none after when nothing matches: the buttons are
+// blocked meanwhile, not taken out from under the focus.
+describe("the find bar while a search runs", () => {
+	const step = vi.fn()
+	const replace = vi.fn()
+
+	function bar(count: number, pending: boolean, query = "old") {
+		const find: DocxFindControls = {
+			query,
+			caseSensitive: false,
+			count,
+			capped: false,
+			pending,
+			active: count === 0 ? -1 : 0,
+			search: () => undefined,
+			step,
+			close: () => undefined,
+			replace: { disabled: false, one: replace, all: replace }
+		}
+
+		return (
+			<DocxFindField
+				find={find}
+				focus={0}
+				onClosed={() => undefined}
+				replaceOpen
+			/>
+		)
+	}
+
+	it.each([
+		["Previous match", step],
+		["Next match", step],
+		["Replace", replace],
+		["Replace all", replace]
+	])("keeps the focus on %s", (name, action) => {
+		step.mockClear()
+		replace.mockClear()
+
+		const view = render(bar(3, false))
+		const button = screen.getByRole<HTMLButtonElement>("button", { name })
+
+		button.focus()
+		view.rerender(bar(0, true))
+
+		expect(button.disabled).toBe(false)
+		expect(button.getAttribute("aria-disabled")).toBe("true")
+		expect(document.activeElement).toBe(button)
+
+		fireEvent.click(button)
+
+		expect(step).not.toHaveBeenCalled()
+		expect(replace).not.toHaveBeenCalled()
+
+		view.rerender(bar(2, false))
+
+		expect(document.activeElement).toBe(button)
+
+		fireEvent.click(button)
+
+		expect(action).toHaveBeenCalledTimes(1)
+	})
+
+	it.each(["Previous match", "Next match", "Replace", "Replace all"])("keeps the focus on %s when nothing matches", name => {
+		step.mockClear()
+		replace.mockClear()
+
+		const view = render(bar(3, false))
+		const button = screen.getByRole<HTMLButtonElement>("button", { name })
+
+		button.focus()
+
+		// Answered with no match, then the find text cleared.
+		for (const next of [bar(0, true), bar(0, false), bar(0, false, "")]) {
+			view.rerender(next)
+
+			expect(button.disabled).toBe(false)
+			expect(button.getAttribute("aria-disabled")).toBe("true")
+			expect(document.activeElement).toBe(button)
+		}
+
+		fireEvent.click(button)
+
+		expect(step).not.toHaveBeenCalled()
+		expect(replace).not.toHaveBeenCalled()
 	})
 })
 

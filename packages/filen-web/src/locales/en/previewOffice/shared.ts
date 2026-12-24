@@ -159,5 +159,9 @@ export const previewOfficeShared = {
 	/** Office editors — under an embedded file's name in the Embedded files submenu: opening the saved file (a program or script) can run code */
 	previewOfficeEmbeddedFileExecutable: "Program or script: can run code when opened",
 	/** Office editors — error toast when an embedded file could not be saved */
-	previewOfficeEmbeddedFileSaveFailed: "The embedded file could not be saved"
+	previewOfficeEmbeddedFileSaveFailed: "The embedded file could not be saved",
+	/** Office editors — toast after Replace all, for one replacement */
+	previewOfficeReplacedCount_one: "Replaced {{count}} match",
+	/** Office editors — as previewOfficeReplacedCount_one, for several */
+	previewOfficeReplacedCount_other: "Replaced {{count}} matches"
 }
