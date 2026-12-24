@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { HLC_SPAN, itemKey, markUnwatched, markWatched, type ItemRec } from "@filen/shared/videos"
+import { HLC_SPAN, hideFromContinueWatching, itemKey, markUnwatched, markWatched, type ItemRec } from "@filen/shared/videos"
 import {
 	HOME_ROOT_ROW_CARDS,
 	HOME_ROW_MAX_CARDS,
@@ -137,12 +137,14 @@ describe("row shape and peek", () => {
 describe("pickHero", () => {
 	const withBackdrop = (id: string) => title(id, { backdrop: { stableUuid: `${id}-b`, uuid: `${id}-bu`, name: "fanart.jpg", size: 1 } })
 
+	const source = { item: () => undefined, watchData: () => watchData({ items: [] }) }
+
 	it("takes the top Continue Watching card", () => {
 		const heat = title("heat")
 		const item = movieItem("heat")
 		const titles = [heat, withBackdrop("dune")]
 		const rows = homeRows({ titles, items: [item], records: [progress(item, { pos: 600, dur: 6000, at: NOW })] })
-		const hero = pickHero({ rows, candidates: heroCandidates(titles), previousId: null, seed: 0.5 })
+		const hero = pickHero({ source, rows, candidates: heroCandidates(titles), previousId: null, seed: 0.5 })
 
 		expect(hero?.title.id).toBe("heat")
 		expect(hero?.card?.resumeSec).toBe(600)
@@ -153,11 +155,11 @@ describe("pickHero", () => {
 		const rows = homeRows({ titles, items: titles.map(item => movieItem(item.id)) })
 		const candidates = heroCandidates(titles)
 
-		expect(pickHero({ rows, candidates, previousId: null, seed: 0 })?.title.id).toBe("a")
-		expect(pickHero({ rows, candidates, previousId: null, seed: 0.99 })?.title.id).toBe("b")
-		expect(pickHero({ rows, candidates, previousId: "b", seed: 0 })?.title.id).toBe("b")
-		expect(pickHero({ rows, candidates, previousId: "plain", seed: 0 })?.title.id).toBe("a")
-		expect(pickHero({ rows, candidates: heroCandidates([title("plain")]), previousId: null, seed: 0 })).toBeNull()
+		expect(pickHero({ source, rows, candidates, previousId: null, seed: 0 })?.title.id).toBe("a")
+		expect(pickHero({ source, rows, candidates, previousId: null, seed: 0.99 })?.title.id).toBe("b")
+		expect(pickHero({ source, rows, candidates, previousId: "b", seed: 0 })?.title.id).toBe("b")
+		expect(pickHero({ source, rows, candidates, previousId: "plain", seed: 0 })?.title.id).toBe("a")
+		expect(pickHero({ source, rows, candidates: heroCandidates([title("plain")]), previousId: null, seed: 0 })).toBeNull()
 	})
 
 	it("keeps the session's pick while it stays eligible, with its Continue Watching card refreshed", () => {
@@ -166,7 +168,7 @@ describe("pickHero", () => {
 		const titles = [title("heat"), title("dune")]
 		const candidates = heroCandidates(titles)
 		const first = homeRows({ titles, items: [heat, dune], records: [progress(heat, { pos: 600, dur: 6000, at: NOW - DAY })] })
-		const picked = pickHero({ rows: first, candidates, previousId: null, seed: 0 })
+		const picked = pickHero({ source, rows: first, candidates, previousId: null, seed: 0 })
 
 		expect(picked?.title.id).toBe("heat")
 
@@ -176,7 +178,7 @@ describe("pickHero", () => {
 			items: [heat, dune],
 			records: [progress(heat, { pos: 900, dur: 6000, at: NOW - DAY }), progress(dune, { pos: 600, dur: 6000, at: NOW })]
 		})
-		const kept = pickHero({ rows: later, candidates, previousId: picked?.title.id ?? null, seed: 0 })
+		const kept = pickHero({ source, rows: later, candidates, previousId: picked?.title.id ?? null, seed: 0 })
 
 		expect(kept?.title.id).toBe("heat")
 		expect(kept?.card?.resumeSec).toBe(900)
@@ -188,7 +190,60 @@ describe("pickHero", () => {
 			records: [watched(heat, NOW), progress(dune, { pos: 600, dur: 6000, at: NOW })]
 		})
 
-		expect(pickHero({ rows: finished, candidates, previousId: "heat", seed: 0 })?.title.id).toBe("dune")
+		expect(pickHero({ source, rows: finished, candidates, previousId: "heat", seed: 0 })?.title.id).toBe("dune")
+	})
+
+	it("plays what the title's own card does when the title has no Continue Watching card", () => {
+		const lost = title("lost", {
+			kind: "series",
+			primary: { stableUuid: "lost-s1e1-v", uuid: "lost-s1e1-u", name: "lost.mkv", size: 100 },
+			backdrop: withBackdrop("lost").backdrop
+		})
+		const heat = withBackdrop("heat")
+		const episodes = [1, 2, 3, 4].map(n => episodeItem("lost", 1, n))
+		const [e1, e2, e3, e4] = episodes
+		const movie = movieItem("heat")
+
+		if (e1 === undefined || e2 === undefined || e3 === undefined || e4 === undefined) {
+			throw new Error("missing episode")
+		}
+
+		const hidden = ([key, rec]: [string, ItemRec]): [string, ItemRec] => [
+			key,
+			hideFromContinueWatching({ rec, stamp: { t: (NOW + DAY) * HLC_SPAN, d: "dev" } })
+		]
+		const hero = (records: [string, ItemRec][], heroPreviousId: string | null, titles = [lost, heat]) => {
+			const { rows, hero: picked } = homeCatalog({ titles, items: [...episodes, movie], records }).home({
+				roots: ["root"],
+				now: NOW,
+				heroPreviousId,
+				heroSeed: 0
+			})
+			const own = rows.flatMap(row => row.cards).find(card => card.item === null && card.title.id === picked?.title.id)
+
+			expect(rows.some(row => row.kind === "continue")).toBe(false)
+			expect(own).toBeDefined()
+			expect(picked?.card).toMatchObject({ play: own?.play, resumeSec: own?.resumeSec })
+
+			return { id: picked?.title.id, play: picked?.card?.play, file: picked?.card?.item?.uuid, resumeSec: picked?.card?.resumeSec }
+		}
+		const seen = (at: number) => [watched(e1, at), watched(e2, at), watched(e3, at)]
+		const halfway = [...seen(NOW - DAY), hidden(progress(e4, { pos: 600, dur: 6000, at: NOW }))]
+		const fourth = { id: "lost", play: e4.stableUuid, file: e4.uuid }
+
+		// Taken off Continue Watching while it is the session's hero, and picked in a later session.
+		expect(hero(halfway, "lost")).toEqual({ ...fourth, resumeSec: 600 })
+		expect(hero(halfway, null, [lost])).toEqual({ ...fourth, resumeSec: 600 })
+		// Played too long ago for Next Up.
+		expect(hero(seen(NOW - 400 * DAY), "lost")).toEqual({ ...fourth, resumeSec: 0 })
+		expect(hero([hidden(progress(movie, { pos: 1200, dur: 6000, at: NOW }))], "heat")).toEqual({
+			id: "heat",
+			play: movie.stableUuid,
+			file: movie.uuid,
+			resumeSec: 1200
+		})
+		// Nothing played: from the start.
+		expect(hero([], "lost")).toEqual({ id: "lost", play: e1.stableUuid, file: e1.uuid, resumeSec: 0 })
 	})
 })
 
@@ -208,6 +263,20 @@ describe("card state", () => {
 		const all = watchData({ items: [e1, e2], records: [watched(e1, NOW), watched(e2, NOW)] })
 
 		expect(cardBadge("series", titleWatchOf(all.watch, "lost"))).toEqual({ kind: "watched" })
+	})
+
+	it("counts the specials of a series that has nothing else", () => {
+		const first = episodeItem("ova", 0, 1)
+		const second = episodeItem("ova", 0, 2)
+		const state = (records: [string, ItemRec][]) => {
+			const summary = titleWatchOf(watchData({ items: [first, second], records }).watch, "ova")
+
+			return { category: summary.category, badge: cardBadge("series", summary) }
+		}
+
+		expect(state([])).toEqual({ category: "unwatched", badge: { kind: "unwatched", count: 2 } })
+		expect(state([watched(first, NOW)])).toEqual({ category: "inProgress", badge: { kind: "unwatched", count: 1 } })
+		expect(state([watched(first, NOW), watched(second, NOW)])).toEqual({ category: "watched", badge: { kind: "watched" } })
 	})
 
 	it("plays a series' next episode and resumes a started movie", () => {

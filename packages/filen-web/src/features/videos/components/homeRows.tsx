@@ -109,8 +109,57 @@ interface HomeRowProps {
 	onAction: (action: VideoCardAction, card: VideoCardModel) => void
 }
 
+// Above a hovered card's z-10, which would otherwise cover the arrow for a pointer coming from it.
 const CHEVRON_CLASS =
-	"absolute top-1/2 hidden size-8 -translate-y-1/2 items-center justify-center rounded-full bg-background/90 shadow-md ring-1 ring-foreground/10 pointer-fine:group-hover/row:flex group-has-[a:focus-visible]/row:flex"
+	"absolute top-1/2 z-20 hidden size-8 -translate-y-1/2 items-center justify-center rounded-full bg-background/90 shadow-md ring-1 ring-foreground/10 pointer-fine:group-hover/row:flex group-has-[a:focus-visible]/row:flex aria-disabled:opacity-50"
+
+interface RowArrowProps {
+	direction: 1 | -1
+	canScroll: boolean
+	label: string
+	onScrollRow: (direction: 1 | -1) => void
+}
+
+// Shown while the row can scroll its way. One the pointer is on stays, inert, until the pointer leaves it: the next of
+// a series of clicks would otherwise open the card below. The hover is held on a wrapper because the tooltip swaps the
+// button on the first enter.
+function RowArrow({ direction, canScroll, label, onScrollRow }: RowArrowProps) {
+	const [hovered, setHovered] = useState(false)
+
+	if (!canScroll && !hovered) {
+		return null
+	}
+
+	const Icon = direction === 1 ? ChevronRightIcon : ChevronLeftIcon
+
+	return (
+		<span
+			onPointerEnter={() => {
+				setHovered(true)
+			}}
+			onPointerLeave={() => {
+				setHovered(false)
+			}}
+		>
+			<LazyTooltip label={label}>
+				<button
+					type="button"
+					tabIndex={-1}
+					aria-label={label}
+					aria-disabled={canScroll ? undefined : true}
+					className={cn(CHEVRON_CLASS, direction === 1 ? "right-1" : "left-1")}
+					onClick={() => {
+						if (canScroll) {
+							onScrollRow(direction)
+						}
+					}}
+				>
+					<Icon className="size-4" />
+				</button>
+			</LazyTooltip>
+		</span>
+	)
+}
 
 // One horizontal row: a labelled list on native scroll-snap. Its cards mount only while the row is within a viewport
 // of the screen (or holds the cursor), and a card's art is read only within half a viewport and near the row's
@@ -134,6 +183,7 @@ function HomeRow({
 	const [scroller, setScroller] = useState<HTMLDivElement | null>(null)
 	const [near, setNear] = useState(false)
 	const [artNear, setArtNear] = useState(false)
+	const [overflow, setOverflow] = useState({ start: false, end: false })
 	const mounted = near || activeColumn >= 0
 	const rowId = row.id
 	const scrollKey = `${historyKey}:home:${rowId}`
@@ -142,6 +192,7 @@ function HomeRow({
 	const [expandedState, setExpanded] = useState(() => recallScroll(scrollKey) !== undefined)
 	const expanded = expandedState || activeColumn >= initialCards - 1
 	const cards = expanded ? row.cards : row.cards.slice(0, initialCards)
+	const mountedCount = mounted ? cards.length : 0
 
 	function expand(): void {
 		if (!expandedState) {
@@ -150,6 +201,31 @@ function HomeRow({
 			})
 		}
 	}
+
+	function measureOverflow(element: HTMLElement): void {
+		const start = element.scrollLeft > 1
+		const end = element.scrollLeft + element.clientWidth < element.scrollWidth - 1
+
+		setOverflow(previous => (previous.start === start && previous.end === end ? previous : { start, end }))
+	}
+
+	// Measured when the row resizes, and anew when its content does, which the observer doesn't report. Its first
+	// report comes after layout and only once the row is not skipped off screen, so measuring never forces a layout.
+	useEffect(() => {
+		if (scroller === null || mountedCount === 0) {
+			return
+		}
+
+		const observer = new ResizeObserver(() => {
+			measureOverflow(scroller)
+		})
+
+		observer.observe(scroller)
+
+		return () => {
+			observer.disconnect()
+		}
+	}, [scroller, mountedCount, cardWidth])
 
 	// A row coming near mounts its cards at transition priority (in short slices, never one long task).
 	useEffect(() => {
@@ -241,6 +317,12 @@ function HomeRow({
 					className="flex snap-x snap-proximity scroll-px-4 [scrollbar-width:none] overflow-x-auto overscroll-x-contain px-4 [&::-webkit-scrollbar]:hidden"
 					style={{ gap: CARD_GAP, minHeight: rowHeight, paddingBlock: liftPadding }}
 					onScroll={event => {
+						// A row whose cards were dropped is moved to its start by the browser: not a position to keep.
+						if (!mounted) {
+							return
+						}
+
+						measureOverflow(event.currentTarget)
 						rememberScroll(scrollKey, event.currentTarget.scrollLeft)
 						expand()
 					}}
@@ -268,32 +350,18 @@ function HomeRow({
 					aria-hidden="true"
 					className="pointer-events-none absolute inset-y-0 right-0 w-6 bg-linear-to-l from-card to-transparent"
 				/>
-				<LazyTooltip label={t("videosHomeScrollBack")}>
-					<button
-						type="button"
-						tabIndex={-1}
-						aria-label={t("videosHomeScrollBack")}
-						className={cn(CHEVRON_CLASS, "left-1")}
-						onClick={() => {
-							scrollRow(-1)
-						}}
-					>
-						<ChevronLeftIcon className="size-4" />
-					</button>
-				</LazyTooltip>
-				<LazyTooltip label={t("videosHomeScrollForward")}>
-					<button
-						type="button"
-						tabIndex={-1}
-						aria-label={t("videosHomeScrollForward")}
-						className={cn(CHEVRON_CLASS, "right-1")}
-						onClick={() => {
-							scrollRow(1)
-						}}
-					>
-						<ChevronRightIcon className="size-4" />
-					</button>
-				</LazyTooltip>
+				<RowArrow
+					direction={-1}
+					canScroll={overflow.start}
+					label={t("videosHomeScrollBack")}
+					onScrollRow={scrollRow}
+				/>
+				<RowArrow
+					direction={1}
+					canScroll={overflow.end || cards.length < row.cards.length}
+					label={t("videosHomeScrollForward")}
+					onScrollRow={scrollRow}
+				/>
 			</div>
 		</section>
 	)

@@ -69,7 +69,15 @@ export function referenceHome(
 		now: query.now
 	})
 
-	return { rows, hero: pickHero({ rows, titles: data.shown, previousId: query.heroPreviousId, seed: query.heroSeed }) }
+	const hero = pickHero({
+		data: { index: data.index, watch: data.watch, items: library.items },
+		rows,
+		titles: data.shown,
+		previousId: query.heroPreviousId,
+		seed: query.heroSeed
+	})
+
+	return { rows, hero }
 }
 
 export function referenceGrid(

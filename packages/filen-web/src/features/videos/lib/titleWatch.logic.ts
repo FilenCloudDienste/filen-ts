@@ -27,7 +27,8 @@ export function toHomeVideos(items: readonly VideoHomeItem[], durationOf: (uuid:
 		versionLabel: item.label,
 		unsupported: item.unsupported,
 		dateAdded: item.dateAdded,
-		durationSec: durationOf(item.uuid)
+		durationSec: durationOf(item.uuid),
+		stacked: item.stacked === true
 	}))
 }
 
@@ -57,7 +58,7 @@ export interface TitleWatch {
 	progress: number | null
 	// Seconds left of that resume point, when its duration is known.
 	remainingSec: number | null
-	// Series: unplayed episodes outside the specials.
+	// Series: unplayed episodes outside the specials, or unplayed specials when it has nothing else.
 	unwatched: number | null
 	lastPlayedMs: number
 }
@@ -124,12 +125,13 @@ export function buildTitleWatch(index: HomeIndex): Map<string, TitleWatch> {
 	const unwatched = selectUnwatchedCounts(index)
 
 	for (const series of index.series.values()) {
-		const total = unwatched.get(series.id)?.total ?? 0
-		const regular = series.units.filter(unit => unit.season !== 0)
+		const counts = unwatched.get(series.id)
+		const onlySpecials = series.units.every(unit => unit.season === 0)
+		const total = (onlySpecials ? counts?.seasons.get(0) : counts?.total) ?? 0
 		const started = series.units.some(unit => unit.played || unit.resume !== null)
 
 		out.set(series.id, {
-			category: regular.length > 0 && total === 0 ? "watched" : started ? "inProgress" : "unwatched",
+			category: series.units.length > 0 && total === 0 ? "watched" : started ? "inProgress" : "unwatched",
 			progress: null,
 			remainingSec: null,
 			unwatched: total,

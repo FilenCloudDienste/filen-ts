@@ -413,7 +413,7 @@ export function buildHomeRows(source: HomeRowsSource): HomeRowModel[] {
 
 export interface HeroModel {
 	title: VideoTitleView
-	// The Continue Watching card it came from, for its resume point.
+	// What its Play starts: the title's Continue Watching card, else its own card with the video that plays as `item`.
 	card: VideoCardModel | null
 }
 
@@ -422,14 +422,22 @@ export function heroCandidates(titles: readonly VideoTitleView[]): VideoTitleVie
 	return titles.filter(title => title.backdrop !== null && !title.unsupported).sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
 }
 
+function heroOf(source: Pick<HomeRowsSource, "item" | "watchData">, title: VideoTitleView): HeroModel {
+	const card = titleCard({ data: source.watchData(title.id), title, shape: "landscape" })
+
+	return { title, card: { ...card, item: card.play === null ? null : (source.item(card.play) ?? null) } }
+}
+
 // One per session: the previous pick while it is still eligible (its Continue Watching card refreshed), else the top
 // Continue Watching card's title, else one of `candidates` (heroCandidates) picked by `seed` (0-1).
 export function pickHero({
+	source,
 	rows,
 	candidates,
 	previousId,
 	seed
 }: {
+	source: Pick<HomeRowsSource, "item" | "watchData">
 	rows: readonly HomeRowModel[]
 	candidates: readonly VideoTitleView[]
 	previousId: string | null
@@ -447,7 +455,7 @@ export function pickHero({
 		const kept = candidates.find(title => title.id === previousId)
 
 		if (kept !== undefined) {
-			return { title: kept, card: null }
+			return heroOf(source, kept)
 		}
 	}
 
@@ -459,7 +467,7 @@ export function pickHero({
 
 	const picked = candidates[Math.min(candidates.length - 1, Math.floor(seed * candidates.length))]
 
-	return picked === undefined ? null : { title: picked, card: null }
+	return picked === undefined ? null : heroOf(source, picked)
 }
 
 // ── Peek ─────────────────────────────────────────────────────────────────────

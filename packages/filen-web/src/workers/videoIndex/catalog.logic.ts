@@ -1249,7 +1249,7 @@ export class VideoCatalog {
 
 		return {
 			rows,
-			hero: pickHero({ rows, candidates, previousId: query.heroPreviousId, seed: query.heroSeed })
+			hero: pickHero({ source, rows, candidates, previousId: query.heroPreviousId, seed: query.heroSeed })
 		}
 	}
 

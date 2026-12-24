@@ -474,18 +474,20 @@ export function buildHomeRows(data: HomeData): HomeRowModel[] {
 
 export interface HeroModel {
 	title: VideoTitleView
-	// The Continue Watching card it came from, for its resume point.
+	// What its Play starts: the title's Continue Watching card, else its own card with the video that plays as `item`.
 	card: VideoCardModel | null
 }
 
 // One per session: the previous pick while it is still eligible (its Continue Watching card refreshed), else the top
 // Continue Watching card's title, else a title with a backdrop of its own picked by `seed` (0-1).
 export function pickHero({
+	data,
 	rows,
 	titles,
 	previousId,
 	seed
 }: {
+	data: Pick<HomeData, "index" | "watch" | "items">
 	rows: readonly HomeRowModel[]
 	titles: readonly VideoTitleView[]
 	previousId: string | null
@@ -493,6 +495,11 @@ export function pickHero({
 }): HeroModel | null {
 	const continueCards = rows.find(row => row.kind === "continue")?.cards ?? []
 	const eligible = titles.filter(title => title.backdrop !== null && !title.unsupported)
+	const ownCard = (title: VideoTitleView): VideoCardModel => {
+		const card = titleCard({ data, title, shape: "landscape" })
+
+		return { ...card, item: data.items.find(item => item.stableUuid === card.play) ?? null }
+	}
 
 	if (previousId !== null) {
 		const card = continueCards.find(candidate => candidate.title.id === previousId)
@@ -504,7 +511,7 @@ export function pickHero({
 		const kept = eligible.find(title => title.id === previousId)
 
 		if (kept !== undefined) {
-			return { title: kept, card: null }
+			return { title: kept, card: ownCard(kept) }
 		}
 	}
 
@@ -521,7 +528,7 @@ export function pickHero({
 	const sorted = [...eligible].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
 	const picked = sorted[Math.min(sorted.length - 1, Math.floor(seed * sorted.length))]
 
-	return picked === undefined ? null : { title: picked, card: null }
+	return picked === undefined ? null : { title: picked, card: ownCard(picked) }
 }
 
 // ── Peek ─────────────────────────────────────────────────────────────────────
