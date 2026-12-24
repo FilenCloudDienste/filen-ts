@@ -11,7 +11,20 @@ import { ANCHOR_FUNCTION, SPILL_FUNCTION } from "../../functions/engineNames"
 import { MAX_COLUMNS, MAX_ROWS } from "../../model/model"
 import { MAX_ARRAY_CELLS } from "../../refs/formulaRefs"
 import { cellRange, recordRead } from "./indirect"
-import { refError, SheetFunctionPlugin, UNMODELED, type PluginAst, type PluginCall, type PluginScalar, type PluginState } from "./plugin"
+import {
+	holdsUntold,
+	numError,
+	rawNumber,
+	refError,
+	SheetFunctionPlugin,
+	unmodeledError,
+	UNMODELED,
+	type PluginAst,
+	type PluginCall,
+	type PluginScalar,
+	type PluginState
+} from "./plugin"
+import { errorText } from "./text2"
 
 // Dynamic arrays (support.microsoft.com "Dynamic array formulas and spilled array behavior"). A dynamic-array formula
 // reaches the engine as FILEN.SPILL(formula): evaluated as an array, its values are kept for the cells beside and below
@@ -103,10 +116,10 @@ export class SpillFunctions extends SheetFunctionPlugin {
 		// A result the engine cannot tell Excel's for: the formula is held at the file's result (formulaEngine.ts), the
 		// cells it spills over keep theirs.
 		if (value instanceof CellError && value.type === ErrorType.ERROR && value.message === UNMODELED) return value
-		const rows: PluginScalar[][] =
-			value instanceof SimpleRangeValue
-				? value.data.map(row => row.map(cell => (cell === EmptyValue ? 0 : cell)))
-				: [[value === EmptyValue ? 0 : value]]
+		// Nor for one of its positions.
+		if (holdsUntold(value)) return unmodeledError()
+
+		const rows: PluginScalar[][] = value instanceof SimpleRangeValue ? value.data.map(row => row.map(spillable)) : [[spillable(value)]]
 		const height = rows.length
 		const width = rows[0]?.length ?? 0
 
@@ -221,6 +234,22 @@ export class SpillFunctions extends SheetFunctionPlugin {
 	}
 }
 
+// An element of an array as the cell it spills into reads back: an empty one 0, a number past what there is (the
+// engine's own math in an array: SQRT of a negative) #NUM!.
+function spillable(value: PluginScalar): PluginScalar {
+	if (value === EmptyValue) return 0
+
+	const number = rawNumber(value)
+
+	return number === undefined || Number.isFinite(number) ? value : numError()
+}
+
+// Whether an error is the one spilled: a cell is written the error's text, which reads back without what the engine
+// says of its cause.
+export function sameError(spilled: CellError, held: CellError): boolean {
+	return errorText(spilled) === errorText(held)
+}
+
 // Whether a value the cell holds is the one spilled there (a number as the engine rounds it may differ in its last
 // bits from the array's).
 function sameValue(spilled: PluginScalar, held: PluginScalar): boolean {
@@ -230,7 +259,7 @@ function sameValue(spilled: PluginScalar, held: PluginScalar): boolean {
 	const b = typeof held === "object" && held !== null && "val" in held ? held.val : held
 
 	if (typeof a === "number" && typeof b === "number") return a === b || Math.abs(a - b) <= Math.abs(a) * 1e-14
-	if (a instanceof CellError && b instanceof CellError) return a.type === b.type
+	if (a instanceof CellError && b instanceof CellError) return sameError(a, b)
 
 	return a === b
 }

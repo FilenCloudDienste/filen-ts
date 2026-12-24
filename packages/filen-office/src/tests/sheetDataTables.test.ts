@@ -64,6 +64,20 @@ describe("sheet session: a data table", () => {
 		session.close()
 	})
 
+	it("draws other random numbers for each of its values, beside a dynamic array too", async () => {
+		const { session, sheet, texts } = await open(COLUMN_TABLE)
+
+		changeOf(await session.command({ type: "cells.set", sheet, cells: cells([[0, 2, "=RAND()"]]) }))
+		changeOf(await session.command({ type: "cells.set", sheet, cells: cells([[0, 5, "=RANDARRAY(3)"]]) }))
+		changeOf(await session.command({ type: "cells.set", sheet, cells: cells([[0, 2, "=RAND()+0*A1"]]) }))
+
+		const drawn = await texts(["2,1", "3,1", "4,1", "5,1", "0,5", "1,5", "2,5"])
+
+		expect(drawn).not.toContain(undefined)
+		expect(new Set(drawn).size).toBe(7)
+		session.close()
+	})
+
 	it("calculates again when a value of the table changes", async () => {
 		const { session, sheet, texts } = await open(COLUMN_TABLE)
 

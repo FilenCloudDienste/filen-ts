@@ -9,6 +9,7 @@ import { installComplexPrecision } from "./complex"
 import { ConvertFunctions } from "./convert"
 import { CriteriaFunctions } from "./criteria"
 import { DateFunctions } from "./date"
+import { installDraws } from "./draws"
 import { ExternalFunctions } from "./external"
 import { GroupFunctions } from "./groupby"
 import { IndirectFunctions } from "./indirect"
@@ -85,6 +86,7 @@ export function registerSheetFunctions(): void {
 	}
 
 	installExcelArguments()
+	installDraws()
 	installComplexPrecision()
 	installWildcardMatch()
 	installTableLookups()

@@ -62,7 +62,7 @@ interface RichNumber {
 	readonly format?: string
 }
 
-function richNumber(value: unknown): value is RichNumber {
+export function richNumber(value: unknown): value is RichNumber {
 	return typeof value === "object" && value !== null && typeof (value as { val?: unknown }).val === "number"
 }
 

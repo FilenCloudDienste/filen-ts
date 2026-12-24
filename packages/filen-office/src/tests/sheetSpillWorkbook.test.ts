@@ -14,7 +14,7 @@ import { buildXlsx } from "./oracles/sheet/synthetic"
 import { strictOf } from "./sheetDrawingsFixtures"
 import { STYLES_WITH } from "./sheetCfFixtures"
 import { odsBytes, table } from "./odsFixtures"
-import { openFixture, changeOf, IMMEDIATE, refusalOf, tileEntry } from "./sheetSessionFixtures"
+import { cells as cellsOf, openFixture, changeOf, IMMEDIATE, refusalOf, tileEntry } from "./sheetSessionFixtures"
 import type { Fixture } from "./xlsxWriteFixtures"
 import { TYPES, relationship } from "./xlsxRefsFixtures"
 
@@ -169,6 +169,13 @@ describe("dynamic arrays in a workbook", () => {
 	const SPILLING =
 		'<sheetData><row r="1"><c r="A1"><v>1</v></c><c r="B1" cm="1"><f t="array" ref="B1:B3">A1:A3*10</f><v>10</v></c></row>' +
 		'<row r="2"><c r="A2"><v>2</v></c><c r="B2"><v>20</v></c></row><row r="3"><c r="A3"><v>3</v></c><c r="B3"><v>30</v></c></row></sheetData>'
+
+	// B1 spills SEQUENCE(A1) over B1:B3 beside C1, a sum the engine holds, built again, once a cell lies FAR down it.
+	const HELD_BESIDE =
+		'<sheetData><row r="1"><c r="A1"><v>3</v></c><c r="B1" cm="1"><f t="array" ref="B1:B3">_xlfn.SEQUENCE(A1)</f><v>1</v></c>' +
+		'<c r="C1"><f>SUM(D:Z)</f><v>0</v></c></row><row r="2"><c r="B2"><v>2</v></c></row><row r="3"><c r="B3"><v>3</v></c></row></sheetData>'
+	type Cell = readonly [row: number, col: number, input: string]
+	const FAR: Cell = [1_048_575, 25, "1"]
 
 	it("spill again when an input changes, and save the values in their cells", async () => {
 		const { session, sheet } = await open(workbook(SPILLING, METADATA))
@@ -397,6 +404,93 @@ describe("dynamic arrays in a workbook", () => {
 
 		await set(session, sheet, "B1", "")
 		expect(await texts(session, sheet, ["B1", "B2", "B3"])).toEqual(["", "", ""])
+		session.close()
+	})
+
+	it("clear the errors they spilled, and spill there again", async () => {
+		const { session, sheet } = await open(
+			workbook(
+				'<sheetData><row r="1"><c r="A1"><v>1</v></c></row><row r="2"><c r="A2"><v>7</v></c></row><row r="3"><c r="A3"><v>8</v></c></row></sheetData>'
+			)
+		)
+		const read = () => texts(session, sheet, ["B1", "B2", "B3"])
+
+		await set(session, sheet, "B1", "=VLOOKUP(A1:A3,{1,10;2,20},2,FALSE)")
+		expect(await read()).toEqual(["10", "#N/A", "#N/A"])
+		await set(session, sheet, "B1", "")
+		expect(await read()).toEqual(["", "", ""])
+		expect((await saved(session)).sheet).not.toContain("#N/A")
+		await set(session, sheet, "B1", "=A1:A3")
+		expect(await read()).toEqual(["1", "7", "8"])
+		session.close()
+	})
+
+	it("leave a formula typed among the cells they spilled over its result, which is saved", async () => {
+		const { session, sheet } = await open(workbook(SPILLING, METADATA))
+
+		await set(session, sheet, "B3", "=B2+1")
+		expect(await texts(session, sheet, ["B1", "B2", "B3"])).toEqual(["#SPILL!", "", "1"])
+		expect((await saved(session)).sheet).toMatch(/<c r="B3"[^>]*><f>B2\+1<\/f><v>1<\/v><\/c>/)
+		session.close()
+	})
+
+	it("change with an edit that has the engine built again as with any other", async () => {
+		const { session, sheet } = await open(workbook(HELD_BESIDE, METADATA))
+		// With a cell far down a range the engine cannot read whole then.
+		const beside = async (row: number, col: number, input: string, far: number): Promise<void> => {
+			changeOf(
+				await session.command({
+					type: "cells.set",
+					sheet,
+					cells: { rows: Uint32Array.of(row, 1_048_575), cols: Uint16Array.of(col, far), inputs: [input, "1"] }
+				})
+			)
+		}
+
+		await set(session, sheet, "A1", "3")
+		await beside(0, 0, "4", 25)
+		expect(await texts(session, sheet, ["B1", "B2", "B3", "B4"])).toEqual(["1", "2", "3", "4"])
+		expect((await saved(session)).sheet).toContain('<f t="array" ref="B1:B4">_xlfn.SEQUENCE(A1)</f>')
+		changeOf(await session.undo())
+		expect(await texts(session, sheet, ["B1", "B2", "B3", "B4"])).toEqual(["1", "2", "3", ""])
+		await beside(0, 1, "9", 25)
+		expect(await texts(session, sheet, ["B1", "B2", "B3", "B4"])).toEqual(["9", "", "", ""])
+		session.close()
+	})
+
+	// An edit of more cells than the engine is given at once, one of which (far down SUM(D:Z)) has it built again.
+	it.each<[string, readonly Cell[], readonly Cell[], readonly string[]]>([
+		["grown over them", [[0, 0, "5"], FAR], [[3, 1, "mine"]], ["#SPILL!", "", "", "mine", ""]],
+		["grown over them before the engine is built again", [[0, 0, "5"]], [FAR, [3, 1, "mine"]], ["#SPILL!", "", "", "mine", ""]],
+		["grown over one then cleared", [[0, 0, "5"], FAR], [[3, 1, ""]], ["1", "2", "3", "4", "5"]],
+		[
+			"written over with them",
+			[[0, 0, "5"], FAR],
+			[
+				[0, 1, "9"],
+				[1, 1, "b"],
+				[3, 1, "d"],
+				[4, 1, "e"]
+			],
+			["9", "b", "", "d", "e"]
+		],
+		[
+			"shrunk from them",
+			[[0, 0, "1"], FAR],
+			[
+				[1, 1, "b"],
+				[2, 1, "3"]
+			],
+			["1", "b", "3", "", ""]
+		]
+	])("keep the cells written later in an edit that has the engine built again: %s", async (_name, first, last, expected) => {
+		const { session, sheet } = await open(workbook(HELD_BESIDE, METADATA))
+		const filler = Array.from({ length: 8_300 }, (_, row): Cell => [row, 28, "1"])
+
+		changeOf(await session.command({ type: "cells.set", sheet, cells: cellsOf([...first, ...filler, ...last]) }))
+		expect(await texts(session, sheet, ["B1", "B2", "B3", "B4", "B5"])).toEqual(expected)
+		changeOf(await session.undo())
+		expect(await texts(session, sheet, ["B1", "B2", "B3", "B4", "B5"])).toEqual(["1", "2", "3", "", ""])
 		session.close()
 	})
 

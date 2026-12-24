@@ -776,6 +776,14 @@ describe("EXPAND", () => {
 	})
 })
 
+describe("RANDBETWEEN", () => {
+	it("gives whole numbers between its bounds, both included", () => {
+		// "RANDBETWEEN function": "returns a random integer number between the numbers you specify".
+		expect(values("RANDBETWEEN(4,4)", "RANDBETWEEN(1.2,2.8)", "RANDBETWEEN(1.2,1.8)", "RANDBETWEEN(5,1)")).toEqual([4, 2, 2, "!#NUM!"])
+		expect(new Set(values(...Array.from({ length: 200 }, () => "RANDBETWEEN(-1,1)")))).toEqual(new Set([-1, 0, 1]))
+	})
+})
+
 describe("RANDARRAY", () => {
 	it("gives numbers within the bounds, whole when asked", () => {
 		const checks = values(

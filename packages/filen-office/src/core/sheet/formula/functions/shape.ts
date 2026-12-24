@@ -2,6 +2,7 @@ import { CellError, EmptyValue, FunctionArgumentType, SimpleRangeValue, type Imp
 import { MAX_COLUMNS, MAX_ROWS } from "../../model/model"
 import { MAX_ARRAY_CELLS } from "../../refs/formulaRefs"
 import { SortType, fillSortValue, sortOrder, sortValueScratch, textSortKey, type SortValue, type SortValueScratch } from "../../sort/order"
+import { drawing } from "./draws"
 import {
 	ARRAY_ARGUMENTS,
 	calcError,
@@ -375,6 +376,8 @@ export class ShapeFunctions extends SheetFunctionPlugin {
 	// 1 by default), whole numbers when asked. min not below max is #VALUE! ("The minimum number argument must be less
 	// than the maximum number"); a size of 0 is #CALC!, a negative one #VALUE!.
 	randarray(ast: PluginCall, state: PluginState): unknown {
+		const draw = drawing(state.formulaAddress)
+
 		return this.runFunction(
 			ast.args,
 			state,
@@ -401,7 +404,7 @@ export class ShapeFunctions extends SheetFunctionPlugin {
 					const line = new Array<number>(cols)
 
 					for (let col = 0; col < cols; col++)
-						line[col] = whole ? low + Math.floor(Math.random() * (high - low + 1)) : low + Math.random() * (high - low)
+						line[col] = whole ? low + Math.floor(draw() * (high - low + 1)) : low + draw() * (high - low)
 
 					out[row] = line
 				}

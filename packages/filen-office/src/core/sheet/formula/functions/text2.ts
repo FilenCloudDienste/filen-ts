@@ -15,7 +15,7 @@ import {
 
 // Text functions as support.microsoft.com defines them: ARRAYTOTEXT, VALUETOTEXT, BAHTTEXT and ENCODEURL.
 
-function errorText(error: CellError): string {
+export function errorText(error: CellError): string {
 	return genericErrorText(error) ?? ERROR_TEXT[error.type] ?? "#VALUE!"
 }
 
