@@ -1,10 +1,16 @@
 // @vitest-environment jsdom
 
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { cleanup, fireEvent, render, screen } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
+import { toast } from "sonner"
+import type { PdfEditState } from "@filen/office/core/pdfedit"
 import { PDF_PERMISSIONS_ALL, type PdfSecuritySummary } from "@filen/office/core/pdfedit/security"
+import type { PdfDomDocument } from "@filen/office/react/pdf"
+import type { PdfEditSessionModel } from "@filen/office/react/pdfedit"
 import { PdfProtectDialog } from "@/features/pdf/security/protectDialog"
 import { PdfOwnerUnlockDialog } from "@/features/pdf/security/ownerUnlockDialog"
+import { ProtectPanel } from "@/features/pdf/security/protectPanel"
+import type { PdfToolContext } from "@/features/pdf/tools/registry"
 import "@/lib/i18n"
 
 // The Protect document dialog and the owner password prompt: values in, callbacks out.
@@ -23,7 +29,7 @@ function description(overrides: Partial<PdfSecuritySummary>): PdfSecuritySummary
 	}
 }
 
-function protect(current: PdfSecuritySummary) {
+function protect(current: PdfSecuritySummary, planned?: PdfEditState["security"]["pending"]) {
 	const onApply = vi.fn()
 	const onUnlock = vi.fn()
 
@@ -32,6 +38,7 @@ function protect(current: PdfSecuritySummary) {
 			open
 			pending={false}
 			current={current}
+			planned={planned}
 			onOpenChange={() => undefined}
 			onApply={onApply}
 			onUnlock={onUnlock}
@@ -146,6 +153,123 @@ describe("PdfProtectDialog", () => {
 			screen.getByRole("checkbox", { name: "This PDF uses outdated encryption. Upgrade to AES-256 when you save?" })
 		).toHaveProperty("disabled", true)
 		expect(screen.getByText("To upgrade, unlock with the owner password or set new passwords.")).toBeTruthy()
+	})
+
+	it("says a new owner password with a blank password to open drops the current one", () => {
+		const { onApply } = protect(description({ method: "aes-256", openPassword: true, restricted: true }))
+		const keep = "Leave blank to keep the current password."
+
+		expect(screen.getByText(keep)).toBeTruthy()
+
+		type("Owner password", "new")
+		type("Confirm owner password", "new")
+		expect(screen.queryByText(keep)).toBeNull()
+		expect(screen.getByText("This PDF will open without a password unless you enter a new password to open.")).toBeTruthy()
+
+		fireEvent.click(apply())
+		expect(onApply).toHaveBeenCalledWith(expect.objectContaining({ kind: "restrict", openPassword: null }))
+	})
+
+	it("says why a change to the allowed actions alone can't be applied", () => {
+		protect(description({ method: "aes-256", restricted: true }))
+
+		fireEvent.click(screen.getByRole("checkbox", { name: "Copying" }))
+		expect(screen.queryByText("Leave blank to keep the current password.")).toBeNull()
+		expect(screen.getByText("Enter a new owner password to apply this change.")).toBeTruthy()
+		expect(apply().disabled).toBe(true)
+	})
+
+	it("cancels a protection waiting for the save", () => {
+		const waiting = "A protection change is waiting for the next save. Apply replaces it with what's chosen here."
+		const plain = protect(description({}), "open")
+
+		expect(screen.getByText(waiting)).toBeTruthy()
+		expect(apply().disabled).toBe(false)
+		fireEvent.click(apply())
+		expect(plain.onApply).toHaveBeenCalledWith(null)
+		cleanup()
+
+		const removing = protect(description({ method: "aes-256", openPassword: true }), "remove")
+
+		expect(screen.queryByText("Leave blank to keep the current password.")).toBeNull()
+		fireEvent.click(apply())
+		expect(removing.onApply).toHaveBeenCalledWith(null)
+		cleanup()
+
+		// Without owner access too: the upgrade needs none.
+		const locked = protect(
+			description({ method: "rc4-128", rc4: true, restricted: true, ownerAccess: false, upgrade: null }),
+			"upgrade"
+		)
+
+		fireEvent.click(screen.getByRole("checkbox", { name: "This PDF uses outdated encryption. Upgrade to AES-256 when you save?" }))
+		fireEvent.click(apply())
+		expect(locked.onApply).toHaveBeenCalledWith(null)
+	})
+})
+
+describe("ProtectPanel", () => {
+	async function panel(pending: PdfEditState["security"]["pending"]) {
+		const call = vi.fn(() => Promise.resolve({ ok: true, state: {} }))
+		const snapshot = { state: { security: { ...description({}), pending } } }
+		const session = {
+			engine: { call },
+			subscribe: () => () => undefined,
+			getSnapshot: () => snapshot,
+			refresh: () => undefined
+		} as unknown as PdfEditSessionModel
+		const finish = vi.fn()
+		const context = {
+			edit: (change: (current: PdfEditSessionModel) => Promise<unknown>) => void change(session),
+			swap: { subscribe: () => () => undefined, getSnapshot: () => ({ kind: "view" }) },
+			finish
+		} as unknown as PdfToolContext
+
+		await act(async () => {
+			render(
+				<ProtectPanel
+					context={context}
+					document={{} as unknown as PdfDomDocument}
+					active
+					phone={false}
+				/>
+			)
+			await Promise.resolve()
+		})
+
+		return { call, finish }
+	}
+
+	async function submit(): Promise<void> {
+		await act(async () => {
+			fireEvent.click(apply())
+			await Promise.resolve()
+		})
+	}
+
+	it("takes back a waiting protection without saying a new one applies", async () => {
+		const info = vi.spyOn(toast, "info")
+		const { call, finish } = await panel("open")
+
+		await submit()
+		expect(call).toHaveBeenCalledWith("securitySet", { choice: null })
+		expect(finish).toHaveBeenCalled()
+		expect(info).not.toHaveBeenCalled()
+		info.mockRestore()
+	})
+
+	it("says a chosen protection applies on the next save", async () => {
+		const info = vi.spyOn(toast, "info")
+		const { call, finish } = await panel(null)
+
+		fireEvent.click(screen.getByRole("radio", { name: "Password to open" }))
+		type("Password", "pw")
+		type("Confirm password", "pw")
+		await submit()
+		expect(call).toHaveBeenCalledWith("securitySet", { choice: { kind: "open", password: "pw" } })
+		expect(finish).toHaveBeenCalled()
+		expect(info).toHaveBeenCalledWith("The new protection is applied when you save.")
+		info.mockRestore()
 	})
 })
 

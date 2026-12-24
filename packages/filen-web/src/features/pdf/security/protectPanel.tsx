@@ -31,6 +31,7 @@ export function ProtectPanel({ context }: PdfToolPanelProps) {
 				open
 				pending={pending}
 				current={snapshot.state.security}
+				planned={snapshot.state.security.pending}
 				onOpenChange={open => {
 					if (!open) context.finish()
 				}}
@@ -42,7 +43,8 @@ export function ProtectPanel({ context }: PdfToolPanelProps) {
 
 							if (refusal !== null) toast.error(t(refusalKey(refusal)))
 							else {
-								toast.info(t("previewPdfSecurityApplied"))
+								if (choice !== null) toast.info(t("previewPdfSecurityApplied"))
+
 								context.finish()
 							}
 						},

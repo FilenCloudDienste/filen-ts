@@ -14,8 +14,11 @@ import {
 	initialForm,
 	isLocked,
 	protectChoice,
+	protectHint,
 	type PasswordIssue,
+	type PlannedProtection,
 	type ProtectForm,
+	type ProtectHint,
 	type ProtectMode
 } from "@/features/pdf/security/security.logic"
 
@@ -36,14 +39,23 @@ const ISSUE_KEYS: Readonly<Record<PasswordIssue, PreviewKey>> = {
 	refused: "previewPdfSecurityRefused"
 }
 
+const HINT_KEYS: Readonly<Record<ProtectHint, PreviewKey>> = {
+	keep: "previewPdfSecurityKeepHint",
+	opensFreely: "previewPdfSecurityOpensFreely",
+	ownerNeeded: "previewPdfSecurityOwnerNeeded"
+}
+
 export interface PdfProtectDialogProps {
 	open: boolean
 	// The caller is applying a choice; the dialog is held.
 	pending: boolean
 	current: PdfSecuritySummary
+	// The change already waiting for the next save.
+	planned?: PlannedProtection | undefined
 	onOpenChange: (open: boolean) => void
-	// A choice that changes something (never "keep"); the caller plans it in the engine for the next save.
-	onApply: (choice: PdfSecurityChoice) => void
+	// A choice that changes something (never "keep"), which the caller plans in the engine for the next save; null takes
+	// back the planned one.
+	onApply: (choice: PdfSecurityChoice | null) => void
 	// Opens the owner password prompt (shown when the document's restrictions lock its security).
 	onUnlock: () => void
 }
@@ -109,24 +121,24 @@ function PasswordPair({
 // Protect document: no password, a password to open, or restricted editing and printing (an owner password, the
 // allowed actions, an optional password to open). New encryption is AES-256; an RC4 file is offered the upgrade.
 // Without owner access to an encrypted document only the upgrade is possible, with the owner restriction text and an
-// Unlock action. Each opening starts from `current`.
-export function PdfProtectDialog({ open, pending, current, onOpenChange, onApply, onUnlock }: PdfProtectDialogProps) {
+// Unlock action. Each opening starts from `current`; what a planned change holds is not known here, so it is only named.
+export function PdfProtectDialog({ open, pending, current, planned = null, onOpenChange, onApply, onUnlock }: PdfProtectDialogProps) {
 	const { t } = useTranslation(["preview", "common"])
 	const id = useId()
-	const [form, setForm] = useState<ProtectForm>(() => initialForm(current))
-	const [seen, setSeen] = useState({ open, current })
+	const [form, setForm] = useState<ProtectForm>(() => initialForm(current, planned))
+	const [seen, setSeen] = useState({ open, current, planned })
 
-	if (seen.open !== open || seen.current !== current) {
-		setSeen({ open, current })
+	if (seen.open !== open || seen.current !== current || seen.planned !== planned) {
+		setSeen({ open, current, planned })
 
-		if (open) setForm(initialForm(current))
+		if (open) setForm(initialForm(current, planned))
 	}
 
 	const locked = isLocked(current)
 	const mode = currentMode(current)
 	const { choice, errors } = protectChoice(current, form)
 	const busy = pending || locked
-	const keepHint = form.mode === mode && mode !== "none"
+	const hint = protectHint(current, form, planned)
 
 	function update(next: Partial<ProtectForm>): void {
 		setForm({ ...form, ...next })
@@ -140,17 +152,18 @@ export function PdfProtectDialog({ open, pending, current, onOpenChange, onApply
 			description={t("previewPdfSecurityBody")}
 			submitLabel={t("previewPdfSecurityApply")}
 			cancelLabel={t("common:cancel")}
-			canSubmit={changesSomething(choice)}
+			canSubmit={changesSomething(choice, planned)}
 			onOpenChange={onOpenChange}
 			onSubmit={event => {
 				event.preventDefault()
 
-				if (pending || !changesSomething(choice)) return
+				if (pending || !changesSomething(choice, planned)) return
 
-				onApply(choice)
+				onApply(choice.kind === "keep" ? null : choice)
 			}}
 		>
 			<FieldGroup>
+				{planned === null ? null : <FieldDescription>{t("previewPdfSecurityPlanned")}</FieldDescription>}
 				{locked ? (
 					<div className="flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2 text-sm">
 						<span>{t("previewPdfOwnerRestricted")}</span>
@@ -275,7 +288,7 @@ export function PdfProtectDialog({ open, pending, current, onOpenChange, onApply
 						<FieldDescription>{t("previewPdfSecurityAdvisory")}</FieldDescription>
 					</>
 				) : null}
-				{keepHint && !locked ? <FieldDescription>{t("previewPdfSecurityKeepHint")}</FieldDescription> : null}
+				{hint === null ? null : <FieldDescription>{t(HINT_KEYS[hint])}</FieldDescription>}
 				{current.rc4 ? (
 					<Field>
 						<label className="flex items-start gap-2 text-sm">

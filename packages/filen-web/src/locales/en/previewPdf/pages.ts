@@ -336,6 +336,8 @@ export const previewPdfPages = {
 	previewPdfMarksSlotBottomRight: "Footer right",
 	/** PDF header and footer dialog — help under the six text fields; {{page}} and {{pages}} are the literal codes to type (keep them as they are) */
 	previewPdfMarksTokens: "Type {{page}} for the page number and {{pages}} for the last page number.",
+	/** PDF header and footer dialog — the text the Footer center field starts with, written into the document on every page; {{page}} and {{pages}} are the literal codes for the page number and the last page number, both must stay */
+	previewPdfMarksFooterDefault: "Page {{page}} of {{pages}}",
 	/** PDF header and footer dialog — error when every text field is empty */
 	previewPdfMarksSlotsEmpty: "Enter text for at least one position",
 	/** PDF header and footer dialog — label of the number the first page gets */

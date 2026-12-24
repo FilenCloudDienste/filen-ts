@@ -6,7 +6,6 @@ import {
 	PDF_MARK_SIZE_MAX,
 	PDF_MARK_SIZE_MIN,
 	PDF_MARK_SLOTS,
-	PDF_MARK_TOKENS,
 	parsePageMarks,
 	type PdfMarkFace,
 	type PdfMarkSlot,
@@ -60,7 +59,8 @@ const NO_SLOTS: Readonly<Record<PdfMarkSlot, string>> = {
 // Half an inch.
 const MARGIN = "36"
 
-export function defaultPageMarksForm(kind: PdfPageMarksKind): PageMarksForm {
+// `footer`: the text a header and footer start with in the footer's center.
+export function defaultPageMarksForm(kind: PdfPageMarksKind, footer = ""): PageMarksForm {
 	const common = {
 		kind,
 		pages: "all" as const,
@@ -86,7 +86,7 @@ export function defaultPageMarksForm(kind: PdfPageMarksKind): PageMarksForm {
 		case "watermark":
 			return { ...common, size: "72", color: "#808080", bold: true }
 		case "headerFooter":
-			return { ...common, slots: { ...NO_SLOTS, bottomCenter: `Page ${PDF_MARK_TOKENS.page} of ${PDF_MARK_TOKENS.pages}` } }
+			return { ...common, slots: { ...NO_SLOTS, bottomCenter: footer } }
 		case "bates":
 			return common
 	}

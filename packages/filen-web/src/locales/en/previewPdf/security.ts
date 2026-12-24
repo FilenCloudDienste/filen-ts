@@ -19,6 +19,12 @@ export const previewPdfSecurity = {
 	previewPdfSecurityConfirm: "Confirm password",
 	/** Protect document dialog: hint under the password fields when the PDF already has a password of this kind */
 	previewPdfSecurityKeepHint: "Leave blank to keep the current password.",
+	/** Protect document dialog (Restrict editing): shown under the password fields when the PDF has a password to open now and the new choice sets none, so saving removes it; "password to open" is the field previewPdfSecurityOpenPassword */
+	previewPdfSecurityOpensFreely: "This PDF will open without a password unless you enter a new password to open.",
+	/** Protect document dialog (Restrict editing): why Apply is off when only the allowed actions or the password to open were changed */
+	previewPdfSecurityOwnerNeeded: "Enter a new owner password to apply this change.",
+	/** Protect document dialog: shown at the top when a protection chosen earlier is not saved yet; Apply is the button previewPdfSecurityApply */
+	previewPdfSecurityPlanned: "A protection change is waiting for the next save. Apply replaces it with what's chosen here.",
 	/** Protect document dialog (Restrict editing): label of the password that lifts the restrictions */
 	previewPdfSecurityOwnerPassword: "Owner password",
 	/** Protect document dialog (Restrict editing): label of the field repeating the owner password */

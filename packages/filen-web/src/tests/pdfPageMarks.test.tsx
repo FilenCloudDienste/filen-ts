@@ -21,7 +21,7 @@ const PDF_ALL_TOOLS = toolAvailability(PDF_UNSIGNED, PDF_UNRESTRICTED)
 
 describe("page marks form", () => {
 	it("plans a footer with page numbers on every page by default", () => {
-		const { plan, invalid } = checkPageMarks(defaultPageMarksForm("headerFooter"), 3)
+		const { plan, invalid } = checkPageMarks(defaultPageMarksForm("headerFooter", "Page {page} of {pages}"), 3)
 
 		expect(invalid.size).toBe(0)
 		expect(plan).toEqual({
@@ -161,6 +161,28 @@ describe("page marks dialogs", () => {
 
 		expect(screen.getByLabelText<HTMLInputElement>("Prefix").maxLength).toBe(PDF_MARK_TEXT_MAX)
 		expect(screen.getByLabelText<HTMLInputElement>("Suffix").maxLength).toBe(PDF_MARK_TEXT_MAX)
+	})
+
+	it("starts the footer in the app's language, with both codes", async () => {
+		i18n.addResourceBundle("de", "preview", { previewPdfMarksFooterDefault: "Seite {{page}} von {{pages}}" }, true, true)
+		await i18n.changeLanguage("de")
+
+		try {
+			const { container } = render(
+				<PdfPageMarksDialog
+					kind="headerFooter"
+					pageCount={2}
+					online
+					onAdd={vi.fn(() => Promise.resolve(true))}
+					onClose={vi.fn()}
+				/>
+			)
+			const values = Array.from(container.ownerDocument.querySelectorAll("input"), input => input.value)
+
+			expect(values).toContain("Seite {page} von {pages}")
+		} finally {
+			await act(() => i18n.changeLanguage("en"))
+		}
 	})
 
 	it("is not submitted offline", () => {

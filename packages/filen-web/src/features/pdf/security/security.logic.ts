@@ -1,3 +1,4 @@
+import type { PdfEditState } from "@filen/office/core/pdfedit"
 import type { PdfAllowed, PdfSecurityChoice, PdfSecuritySummary } from "@filen/office/core/pdfedit/security"
 import { pdfPasswordAllowed, samePdfPassword } from "@/features/office/lib/pdfPassword"
 
@@ -5,6 +6,9 @@ import { pdfPasswordAllowed, samePdfPassword } from "@/features/office/lib/pdfPa
 // makes. The engine plans the write options from the choice and refuses again what these rules let through.
 
 export type ProtectMode = "none" | "open" | "restrict"
+
+// The kind of protection chosen earlier that the next save writes, or null.
+export type PlannedProtection = PdfEditState["security"]["pending"]
 
 export interface ProtectForm {
 	readonly mode: ProtectMode
@@ -50,7 +54,7 @@ export function isLocked(current: PdfSecuritySummary): boolean {
 	return current.method !== "none" && !current.ownerAccess
 }
 
-export function initialForm(current: PdfSecuritySummary): ProtectForm {
+export function initialForm(current: PdfSecuritySummary, planned: PlannedProtection = null): ProtectForm {
 	return {
 		mode: currentMode(current),
 		password: "",
@@ -60,7 +64,8 @@ export function initialForm(current: PdfSecuritySummary): ProtectForm {
 		openPassword: "",
 		openConfirm: "",
 		allowed: current.allowed,
-		upgrade: current.rc4 && current.upgrade === null
+		// A planned change is never replaced by the upgrade unasked.
+		upgrade: current.rc4 && current.upgrade === null && (planned === null || planned === "upgrade")
 	}
 }
 
@@ -117,7 +122,24 @@ export function protectChoice(current: PdfSecuritySummary, form: ProtectForm): P
 	}
 }
 
-// Whether applying `choice` changes anything.
-export function changesSomething(choice: PdfSecurityChoice | null): choice is PdfSecurityChoice {
-	return choice !== null && choice.kind !== "keep"
+// What the form says about the document's passwords: blank fields keep them, the new protection drops the password to
+// open, or the change needs a new owner password. Null: nothing to say.
+export type ProtectHint = "keep" | "opensFreely" | "ownerNeeded"
+
+export function protectHint(current: PdfSecuritySummary, form: ProtectForm, planned: PlannedProtection = null): ProtectHint | null {
+	if (isLocked(current) || form.mode === "none") return null
+
+	const { choice } = protectChoice(current, form)
+
+	// While other passwords (or none) wait for the save, "current" would be ambiguous.
+	if (choice?.kind === "keep" || choice?.kind === "upgrade") return planned === null || planned === "upgrade" ? "keep" : null
+	if (form.mode !== "restrict") return null
+	if (form.ownerPassword !== "") return current.openPassword && form.openPassword === "" ? "opensFreely" : null
+
+	return currentMode(current) === "restrict" ? "ownerNeeded" : null
+}
+
+// Whether applying `choice` changes anything: keeping the document's protection takes back a planned change.
+export function changesSomething(choice: PdfSecurityChoice | null, planned: PlannedProtection = null): choice is PdfSecurityChoice {
+	return choice !== null && (choice.kind !== "keep" || planned !== null)
 }

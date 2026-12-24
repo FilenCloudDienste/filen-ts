@@ -150,7 +150,9 @@ function Row({ children }: { children: ReactNode }) {
 export function PdfPageMarksDialog({ kind, pageCount, online, onAdd, onClose }: PdfPageMarksDialogProps) {
 	const { t } = useTranslation(["preview", "common"])
 	const id = useId()
-	const [form, setForm] = useState<PageMarksForm>(() => defaultPageMarksForm(kind))
+	const [form, setForm] = useState<PageMarksForm>(() =>
+		defaultPageMarksForm(kind, t("previewPdfMarksFooterDefault", { page: PDF_MARK_TOKENS.page, pages: PDF_MARK_TOKENS.pages }))
+	)
 	const [busy, setBusy] = useState(false)
 	const { plan, invalid } = checkPageMarks(form, pageCount)
 	const change = (patch: Partial<PageMarksForm>): void => {

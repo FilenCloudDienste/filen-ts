@@ -277,6 +277,25 @@ describe("PDF security engine", () => {
 	)
 
 	it(
+		"takes a chosen protection back before the save",
+		async () => {
+			const { client } = await session(makePdf({ pages: 1 }))
+
+			for (const back of [null, { kind: "keep" }] as const) {
+				expect(await client.call("securitySet", { choice: { kind: "open", password: "pw" } })).toMatchObject({
+					ok: true,
+					state: { dirty: true, security: { pending: "open" } }
+				})
+				expect(await client.call("securitySet", { choice: back })).toMatchObject({
+					ok: true,
+					state: { dirty: false, security: { method: "none", pending: null } }
+				})
+			}
+		},
+		TIMEOUT
+	)
+
+	it(
 		"removes encryption only with owner access",
 		async () => {
 			const source = await save(makePdf({ pages: 1 }), undefined, {
