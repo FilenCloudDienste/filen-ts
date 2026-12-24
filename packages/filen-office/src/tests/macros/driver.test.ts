@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest"
-import type { MacroPageMessage, MacroProjectHost, MacroReply, MacroRunInit, MacroSandboxMessage } from "../../core/macros/bridge/protocol"
+import {
+	macroFitRunInit,
+	type MacroPageMessage,
+	type MacroProjectHost,
+	type MacroReply,
+	type MacroRunInit,
+	type MacroSandboxMessage
+} from "../../core/macros/bridge/protocol"
 import type { MacroRunResult, MacroVmLimits } from "../../core/macros/lang/vm"
 import { MACRO_RUN_LIMITS } from "../../core/macros/limits"
 import { MacroSandboxDriver } from "../../core/macros/sandbox/driver"
@@ -194,6 +201,62 @@ describe("macro sandbox driver: each host", () => {
 
 		expect(result.outcome).toBe("done")
 		expect(h.lines(result)).toEqual(["Hello"])
+	})
+
+	it("starts Word's Selection at the page's selection and takes the story's length from it", () => {
+		const h = new Harness()
+		const page = new FakeDocxHost()
+		const procedures = h.load(
+			"word",
+			'Sub Main()\nSelection.TypeText "there"\nEnd Sub\nSub Where()\nDebug.Print Selection.Start; Selection.End\nEnd Sub'
+		)
+
+		h.start(procedureOf(procedures, "Main"), { host: "docx", docx: { length: 29, selection: { from: 6, to: 11 } } })
+		expect(h.finish(page).result.outcome).toBe("done")
+		expect(page.log).toEqual([{ op: "docx.replace", story: "main", from: 6, to: 11, text: "there" }])
+
+		// Without a selection: the start of the story.
+		h.start(procedureOf(procedures, "Where"), { host: "docx", docx: { length: 29 } })
+		expect(h.lines(h.finish(page).result)).toEqual([" 0  0 "])
+		expect(page.reads()).toBe(0)
+
+		// The Basic model on a text document has no use for it.
+		const basic = new Harness()
+		const listed = basic.load("basic", main("Debug.Print TypeName(ThisComponent)"))
+
+		basic.start(procedureOf(listed, "Main"), { host: "docx", docx: { length: 5, selection: { from: 1, to: 2 } } })
+		expect(basic.finish(writerFixture()).result.outcome).toBe("done")
+	})
+
+	it("refuses a Word selection outside its story", () => {
+		const h = new Harness()
+		const index = procedureOf(h.load("word", main("")), "Main")
+
+		for (const docx of [
+			7,
+			{},
+			{ length: -1 },
+			{ length: 1.5 },
+			{ length: 10, selection: 3 },
+			{ length: 10, selection: { from: 0 } },
+			{ length: 10, selection: { from: -1, to: 2 } },
+			{ length: 10, selection: { from: 4, to: 2 } },
+			{ length: 10, selection: { from: 4, to: 11 } },
+			{ length: 10, selection: { from: 0.5, to: 2 } }
+		]) {
+			h.start(index, { host: "docx", docx } as unknown as MacroRunInit)
+			expect(h.finish(undefined).result.termination).toBe("protocol")
+		}
+	})
+
+	it("keeps the document's state in an init with a name cut to its limit", () => {
+		const docx = { length: 10, selection: { from: 2, to: 4 } }
+
+		expect(macroFitRunInit({ host: "docx", workbookName: "n".repeat(5000), docx })).toEqual({
+			host: "docx",
+			workbookName: "n".repeat(4096),
+			docx
+		})
 	})
 
 	it("runs a VBA project with PowerPoint's model", () => {

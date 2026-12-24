@@ -235,6 +235,21 @@ function foldedOf(node: Node): string {
 	return found
 }
 
+// The index of the last of `positions` (ascending) at or before `position`; -1 when every one is after it.
+function lastAtMost(positions: readonly number[], position: number): number {
+	let low = 0
+	let high = positions.length
+
+	while (low < high) {
+		const mid = (low + high) >>> 1
+
+		if ((positions[mid] ?? 0) <= position) low = mid + 1
+		else high = mid
+	}
+
+	return low - 1
+}
+
 // The child slots a step at `pos` copies: the children of every node on its spine.
 function spineSlots(doc: Node, pos: number): number {
 	const $pos = doc.resolve(pos)
@@ -366,6 +381,16 @@ export class MacroDocxBridge {
 		this.build(state.doc)
 
 		return this.length
+	}
+
+	// The session's selection in story positions, before the run's first write. A caret never lies past the final
+	// paragraph mark.
+	selection(): MacroDocxRange {
+		const { from, to } = this.session.state.selection
+		const start = this.storyPosition(from)
+		const end = this.storyPosition(to)
+
+		return start === end ? { from: Math.min(start, this.length - 1), to: Math.min(end, this.length - 1) } : { from: start, to: end }
 	}
 
 	// Ends the run: its edits applied as one undo step, unless it changed nothing, the session refused them, or
@@ -788,18 +813,7 @@ export class MacroDocxBridge {
 
 	// The record holding story position `position` (the last one starting at or before it).
 	private paragraphAt(position: number): number {
-		const starts = this.starts
-		let low = 0
-		let high = starts.length
-
-		while (low < high) {
-			const mid = (low + high) >>> 1
-
-			if ((starts[mid] ?? 0) <= position) low = mid + 1
-			else high = mid
-		}
-
-		return Math.max(0, low - 1)
+		return Math.max(0, lastAtMost(this.starts, position))
 	}
 
 	// The document position of story position `position` (the end of the story: the end of the last paragraph's
@@ -823,6 +837,23 @@ export class MacroDocxBridge {
 		}
 
 		return (this.pos[i] ?? 0) + at
+	}
+
+	// The story position of document position `position` (docPosition's inverse): between two paragraphs, or past a
+	// locked block, where the next one starts.
+	private storyPosition(position: number): number {
+		const i = lastAtMost(this.pos, position)
+
+		if (i < 0) return 0
+
+		const node = this.nodes[i] as Node
+		const { text, zeros = [] } = textOf(node)
+		const start = this.starts[i] ?? 0
+		const at = position - (this.pos[i] ?? 0)
+
+		if (at > (node.type === nodes.paragraph ? node.content.size : 0)) return start + text.length + 1
+
+		return start + at - (lastAtMost(zeros, at - 1) + 1)
 	}
 
 	private storyText(from: number, to: number): string {

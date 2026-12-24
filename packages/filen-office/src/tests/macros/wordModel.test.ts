@@ -328,7 +328,7 @@ describe("word model: paragraphs, words and characters", () => {
 	it("keeps paragraphs exact while a loop edits paragraphs it has not reached", () => {
 		const page = new FakeDocxHost(["a", "b", "c", "d", "e", "f", "g"])
 
-		// Ranges taken before the loop follow every edit the loop makes: each paragraph must land where they do.
+		// Each paragraph must be the whole paragraph the document has there now. The loop joins the fifth and sixth.
 		expect(
 			lines(
 				[
@@ -342,12 +342,78 @@ describe("word model: paragraphs, words and characters", () => {
 					'    If i = 3 Then ActiveDocument.Range(r(7).Start + 1, r(7).Start + 1).InsertBefore "z"',
 					'    p.Range.InsertAfter "!"',
 					'    If i = 4 Then p.Range.Text = "D" & vbCr',
-					"    Debug.Print p.Range.Text; p.Range.Start = r(i).Start; p.Range.End = r(i).End",
+					"    k = i: If i > 5 Then k = i - 1",
+					"    Debug.Print p.Range.Text; p.Range.IsEqual(ActiveDocument.Paragraphs(k).Range)",
 					"Next"
 				].join("\n"),
 				page
 			)
-		).toEqual(["a|TrueTrue", "b|TrueTrue", "c|TrueTrue", "D|TrueTrue", "eTrueTrue", "E|TrueTrue", "gz!|TrueTrue"])
+		).toEqual(["a|True", "!b|True", "!xxc|True", "D|True", "!eE|True", "!eE|True", "!!gz!|True"])
+		expect(page.paragraphs()).toEqual(["a", "!b", "!xxc", "D", "!eE", "!!gz!"])
+	})
+
+	it("keeps text inserted at a paragraph's start in the paragraph", () => {
+		const built = new FakeDocxHost(["Intro"])
+
+		expect(
+			lines(
+				[
+					"Set p = ActiveDocument.Content.Paragraphs.Add",
+					'p.Range.Text = "x"',
+					'p.Range.Text = "Heading 1"',
+					"p.Range.Font.Bold = True",
+					"p.Alignment = wdAlignParagraphCenter",
+					"Debug.Print p.Range.Text; ActiveDocument.Paragraphs.Last.Range.IsEqual(p.Range)",
+					"p.Range.InsertParagraphAfter",
+					"Debug.Print p.Range.Text; p.Next.Range.Text"
+				].join("\n"),
+				built
+			)
+		).toEqual(["Heading 1|True", "Heading 1||"])
+		expect(built.paragraphs()).toEqual(["Intro", "Heading 1", ""])
+		expect(built.formats).toEqual([
+			{ from: 6, to: 16, run: { bold: true } },
+			{ from: 6, to: 16, paragraph: { alignment: "center" } }
+		])
+
+		const looped = new FakeDocxHost(["One", "Two"])
+
+		lines('For Each p In ActiveDocument.Paragraphs: p.Range.InsertBefore "- ": p.Range.Font.Bold = True: Next', looped)
+
+		expect(looped.formats).toEqual([
+			{ from: 0, to: 6, run: { bold: true } },
+			{ from: 6, to: 12, run: { bold: true } }
+		])
+	})
+
+	it("keeps a paragraph through edits made by other objects at its start", () => {
+		const page = new FakeDocxHost(["Intro"])
+
+		expect(
+			lines(
+				[
+					"Set p = ActiveDocument.Content.Paragraphs.Add",
+					// Two edits through one held range, the paragraph not looked at in between.
+					"Set r = p.Range",
+					'r.Text = "Heading"',
+					"r.InsertParagraphAfter",
+					"Debug.Print p.Range.Text",
+					"p.Alignment = wdAlignParagraphCenter",
+					// Text at the start of the last paragraph through the document, then a paragraph after it.
+					"Set q = ActiveDocument.Paragraphs.Last",
+					'ActiveDocument.Content.InsertAfter "tail"',
+					"ActiveDocument.Content.InsertParagraphAfter",
+					"Debug.Print q.Range.Text",
+					// Whole paragraphs put before it leave it as it is.
+					'q.Range.InsertBefore "new" & vbCr',
+					"ActiveDocument.Paragraphs.Add q.Range",
+					"Debug.Print q.Range.Text"
+				].join("\n"),
+				page
+			)
+		).toEqual(["Heading|", "tail|", "tail|"])
+		expect(page.formats).toEqual([{ from: 6, to: 14, paragraph: { alignment: "center" } }])
+		expect(page.paragraphs()).toEqual(["Intro", "Heading", "new", "", "tail", ""])
 	})
 
 	it("splits words as Word does and walks characters", () => {
@@ -367,6 +433,105 @@ describe("word model: paragraphs, words and characters", () => {
 				page
 			)
 		).toEqual([" 7 ", "[Hello]", "[, ]", "[world]", "[. ]", "[It's  ]", "[ok]", "[|]", "worldHello 1 ", " 8 Oh ", "O", "h", " "])
+	})
+
+	it("takes a character of two code units whole", () => {
+		const page = new FakeDocxHost(["a\u{1F600}b", "\u{1F680}"])
+
+		expect(
+			lines(
+				[
+					"Set all = ActiveDocument.Characters",
+					"Debug.Print all.Count; ActiveDocument.Content.End",
+					'For Each c In all: Debug.Print "[" & c.Text & "]";: Next: Debug.Print',
+					's = "": For i = 1 To all.Count: s = s & all(i).Text: Next: Debug.Print s = ActiveDocument.Content.Text',
+					"Debug.Print ActiveDocument.Paragraphs(2).Range.Characters.First.Text; ActiveDocument.Range(4, 7).Characters.Last.Text",
+					// A range ending or starting inside one covers all of it.
+					"Debug.Print ActiveDocument.Range(0, 2).Characters.Count; ActiveDocument.Range(0, 2).Characters.Last.Text; ActiveDocument.Range(2, 4).Characters(1).Text",
+					// The characters follow the edits without another read.
+					'ActiveDocument.Range(0, 0).InsertBefore "\u{1F680}z"',
+					"Debug.Print all.Count; all(1).Text; all(4).Text",
+					"all(4).Delete",
+					"Debug.Print ActiveDocument.Range(0, 0).Delete; all.Count; ActiveDocument.Content.Text",
+					"For i = all.Count To 1 Step -1: all(i).Delete: Next"
+				].join("\n"),
+				page
+			)
+		).toEqual([
+			" 6  8 ",
+			"[a][\u{1F600}][b][|][\u{1F680}][|]",
+			"True",
+			"\u{1F680}\u{1F680}",
+			" 2 \u{1F600}\u{1F600}",
+			" 8 \u{1F680}\u{1F600}",
+			" 1  6 zab|\u{1F680}|"
+		])
+		expect(page.text).toBe("\r")
+	})
+
+	it("walks characters in time linear in the story, a character across two reads whole", () => {
+		const count = 20_000
+		const page = new FakeDocxHost(["x\u{1F600}y".repeat(count / 4)])
+		const { result, lines: out } = wordHarness(
+			main(
+				[
+					"n = ActiveDocument.Characters.Count",
+					'For i = 1 To n: If ActiveDocument.Characters(i).Text = "y" Then k = k + 1',
+					"Next",
+					'For Each c In ActiveDocument.Characters: If c.Text = "y" Then k = k + 1',
+					"Next",
+					"Debug.Print n; k"
+				].join("\n")
+			),
+			page
+		).run()
+
+		expect(result.outcome).toBe("done")
+		expect(out).toEqual([` ${String((count / 4) * 3 + 1)}  ${String(count / 2)} `])
+		expect(result.instructions).toBeLessThan(2_000_000)
+		expect(page.reads()).toBeLessThanOrEqual(2)
+
+		const split = new FakeDocxHost([`${"x".repeat(1_048_575)}\u{1F600}`])
+
+		expect(lines("Debug.Print ActiveDocument.Characters.Count; ActiveDocument.Characters(1048576).Text", split)).toEqual([
+			" 1048577 \u{1F600}"
+		])
+	})
+
+	it("indexes the words of an unchanged story in time linear in the word count", () => {
+		const count = 8000
+		const page = new FakeDocxHost([Array.from({ length: count }, (_, i) => `w${String(i)}`).join(" ")])
+		const h = wordHarness(
+			[
+				"Sub Main()",
+				"For i = 1 To ActiveDocument.Words.Count",
+				'    If ActiveDocument.Words(i).Text = "w9 " Then ActiveDocument.Words(i).Bold = True: n = n + ActiveDocument.Range(0, 5).Words.Count',
+				"    n = n + ActiveDocument.Paragraphs(1).Range.Words.Count - ActiveDocument.Range(0, 5).Words.Count",
+				"Next",
+				"Debug.Print n",
+				"End Sub",
+				"Sub Edited()",
+				"Debug.Print ActiveDocument.Words.Count; ActiveDocument.Words(1).Text",
+				'ActiveDocument.Range(0, 0).InsertBefore "New "',
+				"Debug.Print ActiveDocument.Words.Count; ActiveDocument.Words(1).Text; ActiveDocument.Range(0, 9).Words(2).Text",
+				"End Sub"
+			].join("\n"),
+			page
+		)
+		const { result, lines: out } = h.run()
+
+		expect(result.outcome).toBe("done")
+		expect(out).toEqual([` ${String((count + 1) * (count + 1 - 2) + 2)} `])
+		expect(page.formats).toEqual([{ from: 27, to: 30, run: { bold: true } }])
+		// Splitting the story again for each access would be some 47k steps each time.
+		expect(result.instructions).toBeLessThan(4_000_000)
+
+		const held = h.vm.ledger.held
+
+		// The list is the run's: neither an edit nor the next run reads an old one, and nothing stays held.
+		page.text = "Other text\r"
+		expect(h.run({ name: "Edited" }).lines).toEqual([" 3 Other ", " 4 New Other"])
+		expect(h.vm.ledger.held).toBe(held)
 	})
 })
 
@@ -461,6 +626,175 @@ describe("word model: Find and Replace", () => {
 				{ from: 8, to: 8 }
 			)
 		).toEqual(["False", "False 8 ", "True 0 alpha"])
+	})
+
+	it("replaces every match of the story with a wrapping ReplaceAll", () => {
+		const recorded = (before: string, selection?: MacroWordSelection): string[] => {
+			const page = new FakeDocxHost(["hello one hello two hello"])
+
+			lines(
+				[
+					'With Selection.Find: .Text = "hello": .Replacement.Text = "bye": .Wrap = wdFindContinue: End With',
+					before,
+					"Debug.Print Selection.Find.Execute(Replace:=wdReplaceAll)"
+				].join("\n"),
+				page,
+				selection
+			)
+
+			return page.paragraphs()
+		}
+		const all = ["bye one bye two bye"]
+
+		// The caret inside a match.
+		expect(recorded("", { from: 12, to: 12 })).toEqual(all)
+		// After matches found, also past the wrap.
+		expect(recorded("Selection.Find.Execute")).toEqual(all)
+		expect(recorded("Selection.Find.Execute: Selection.Find.Execute")).toEqual(all)
+		expect(recorded("Selection.Find.Execute: Selection.Find.Execute", { from: 18, to: 18 })).toEqual(all)
+
+		// A range that a match redefined goes on over the story, as its single searches do.
+		const content = new FakeDocxHost(["hello one hello two hello"])
+
+		lines(
+			[
+				"With ActiveDocument.Content.Find",
+				'.Text = "hello": .Replacement.Text = "bye": .Wrap = wdFindContinue: .Execute: .Execute Replace:=wdReplaceAll',
+				"End With"
+			].join("\n"),
+			content
+		)
+		expect(content.paragraphs()).toEqual(all)
+
+		// Text selected at the start does not limit it, nor does the span of a Range.
+		for (const selection of [
+			{ from: 0, to: 5 },
+			{ from: 6, to: 9 },
+			{ from: 10, to: 15 },
+			{ from: 12, to: 22 }
+		]) {
+			expect(recorded("", selection)).toEqual(all)
+		}
+
+		const range = new FakeDocxHost(["hello one hello two hello"])
+
+		lines(
+			'ActiveDocument.Range(6, 9).Find.Execute FindText:="hello", Wrap:=wdFindContinue, ReplaceWith:="bye", Replace:=wdReplaceAll',
+			range
+		)
+		expect(range.paragraphs()).toEqual(all)
+
+		// Without Wrap, it stays inside the selection, or starts at the caret.
+		for (const [selection, result] of [
+			[{ from: 6, to: 16 }, "hello one bye two hello"],
+			[{ from: 6, to: 9 }, "hello one hello two hello"],
+			[{ from: 12, to: 12 }, "hello one hello two bye"]
+		] as const) {
+			const stop = new FakeDocxHost(["hello one hello two hello"])
+
+			lines('Selection.Find.Execute FindText:="hello", Wrap:=wdFindStop, ReplaceWith:="bye", Replace:=wdReplaceAll', stop, selection)
+			expect(stop.paragraphs()).toEqual([result])
+		}
+	})
+
+	it("goes on past the selected text with Wrap, and stops at its end without", () => {
+		const find = (text: string, wrap: string, selection: MacroWordSelection): string[] => {
+			const loop = `Do While Selection.Find.Execute("${text}", Wrap:=${wrap}): Debug.Print Selection.Start: n = n + 1: If n > 9 Then Exit Do`
+
+			return lines(`${loop}\nLoop`, new FakeDocxHost(["hello one hello two hello"]), selection)
+		}
+
+		// Inside the selection first, then after it, then up to its start.
+		expect(find("hello", "wdFindContinue", { from: 6, to: 16 })).toEqual([" 10 ", " 20 ", " 0 "])
+		expect(find("hello", "wdFindContinue", { from: 6, to: 9 })).toEqual([" 10 ", " 20 ", " 0 "])
+		// Matches around the selection's end and its start.
+		expect(find("two", "wdFindContinue", { from: 11, to: 17 })).toEqual([" 16 "])
+		expect(find("one", "wdFindContinue", { from: 7, to: 15 })).toEqual([" 6 "])
+		expect(find("hello", "wdFindContinue", { from: 0, to: 26 })).toEqual([" 0 ", " 10 ", " 20 "])
+
+		expect(find("hello", "wdFindStop", { from: 6, to: 9 })).toEqual([])
+		expect(find("two", "wdFindStop", { from: 11, to: 17 })).toEqual([])
+
+		const page = new FakeDocxHost(["name here", "TITLE"])
+
+		lines('Selection.Find.Execute "TITLE", Wrap:=wdFindContinue\nSelection.TypeText "Report"', page, { from: 0, to: 4 })
+		expect(page.paragraphs()).toEqual(["name here", "Report"])
+	})
+
+	it("finds a match around the insertion point when it wraps, once", () => {
+		const find =
+			'Do While Selection.Find.Execute("hello", Wrap:=wdFindContinue): Debug.Print Selection.Start: n = n + 1: If n > 9 Then Exit Do'
+
+		// The only match, then the second of two past the wrap.
+		expect(
+			lines(
+				'Debug.Print Selection.Find.Execute("hello", Wrap:=wdFindContinue); Selection.Start',
+				new FakeDocxHost(["say hello now"]),
+				{ from: 6, to: 6 }
+			)
+		).toEqual(["True 4 "])
+		expect(lines(`${find}\nLoop`, new FakeDocxHost(["hello one hello two hello"]), { from: 12, to: 12 })).toEqual([
+			" 20 ",
+			" 0 ",
+			" 10 "
+		])
+		// One that starts at the insertion point is found before the wrap only.
+		expect(lines(`${find}\nLoop`, new FakeDocxHost(["hello one hello"]), { from: 10, to: 10 })).toEqual([" 10 ", " 0 "])
+	})
+
+	it("searches the whole story for each text a wrapping search asks for", () => {
+		const story = "bravo alpha caret here zulu yankee"
+		const caret = { from: 14, to: 14 }
+		const finds = (texts: readonly string[], selection: MacroWordSelection): string[] =>
+			lines(
+				texts
+					.map(text => `Debug.Print Selection.Find.Execute("${text}", Wrap:=wdFindContinue); Selection.Start; Selection.Text`)
+					.join("\n"),
+				new FakeDocxHost([story]),
+				selection
+			)
+
+		// The one before the caret, then the one after it; both after it, the later one first; each again after a wrap.
+		expect(finds(["alpha", "zulu"], caret)).toEqual(["True 6 alpha", "True 23 zulu"])
+		expect(finds(["yankee", "zulu", "bravo"], caret)).toEqual(["True 28 yankee", "True 23 zulu", "True 0 bravo"])
+		expect(finds(["alpha", "zulu", "alpha", "zulu"], caret)).toEqual(["True 6 alpha", "True 23 zulu", "True 6 alpha", "True 23 zulu"])
+		// Around and inside the last match.
+		expect(finds(["alpha", "o alpha c"], caret)).toEqual(["True 6 alpha", "True 4 o alpha c"])
+		expect(finds(["alpha", "lph"], caret)).toEqual(["True 6 alpha", "True 7 lph"])
+
+		const formatted = new FakeDocxHost([story])
+		const recorded = (text: string, format: string): string =>
+			[
+				"Selection.Find.ClearFormatting",
+				`With Selection.Find: .Text = "${text}": .Forward = True: .Wrap = wdFindContinue: End With`,
+				"Selection.Find.Execute",
+				`Selection.Font.${format} = True`
+			].join("\n")
+
+		lines([recorded("alpha", "Bold"), recorded("zulu", "Italic")].join("\n"), formatted, caret)
+		expect(formatted.formats).toMatchObject([
+			{ from: 6, to: 11, run: { bold: true } },
+			{ from: 23, to: 27, run: { italic: true } }
+		])
+
+		const replaced = new FakeDocxHost([story])
+		const replaceOne = (text: string): string =>
+			`Debug.Print Selection.Find.Execute(FindText:="${text}", ReplaceWith:="X", Replace:=wdReplaceOne, Wrap:=wdFindContinue)`
+
+		expect(lines(["alpha", "zulu", "bravo"].map(replaceOne).join("\n"), replaced, caret)).toEqual(["True", "True", "True"])
+		expect(replaced.paragraphs()).toEqual(["X X caret here X yankee"])
+
+		// The same text with other options is another search too.
+		expect(
+			lines(
+				[
+					'Debug.Print Selection.Find.Execute("b", Wrap:=wdFindContinue); Selection.Start',
+					'Debug.Print Selection.Find.Execute("b", MatchCase:=True, Wrap:=wdFindContinue); Selection.Start'
+				].join("\n"),
+				new FakeDocxHost(["B here b"]),
+				{ from: 8, to: 8 }
+			)
+		).toEqual(["True 0 ", "True 7 "])
 	})
 
 	it("does not support wildcards, formatting, backward search, empty text or unknown ^ codes", () => {

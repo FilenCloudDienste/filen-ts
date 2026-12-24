@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest"
 import { bytesSource } from "@filen/office/core/opc"
 import { PageGraphic, buildDocxModel, openDocxPackage } from "@filen/office/core/docx"
 import { DocxEditorSession, docxSchema, openDocxEditContext } from "@filen/office/core/docx/edit"
+import { TextSelection } from "prosemirror-state"
 import type { ResolvedRunProps } from "@filen/office/core/docx"
 import type { PagedEditor } from "@filen/office/core/docx/paged"
 import type { DocxObjectPress } from "@filen/office/react/docx/editor"
@@ -44,11 +45,11 @@ function textOf(session: DocxEditorSession): string {
 }
 
 // The parts of a paged editor the host reads.
-function fakeEditor(session: DocxEditorSession): PagedEditor {
+function fakeEditor(session: DocxEditorSession, activeStory = session.story.story.index): PagedEditor {
 	return {
 		body: { session },
 		sessions: [session],
-		activeStory: session.story.story.index,
+		activeStory,
 		state: session.state
 	} as unknown as PagedEditor
 }
@@ -113,6 +114,32 @@ describe("the Word macro host", () => {
 		expect(textOf(session)).toBe(before)
 		// Only once.
 		await expect(adapter.undoRun()).rejects.toThrow()
+	})
+
+	it("gives the run the body's selection and the story's length while it is open", async () => {
+		const session = await openSession()
+		const host = new DocxMacroHost()
+
+		host.connect(hooks())
+		// The caret in another story: the body keeps its own selection.
+		host.attach(fakeEditor(session, 99))
+
+		const { adapter } = host
+
+		if (adapter.kind !== "docx") throw new Error("not the docx adapter")
+
+		session.dispatch(session.state.tr.setSelection(TextSelection.create(session.state.doc, 8, 4)))
+		adapter.beginGroup(() => undefined)
+
+		const { docx } = adapter.init(undefined)
+		const read = await settle(adapter.docx.read({ from: 0, to: 0 }, signal))
+
+		expect(docx).toEqual({ length: (read as { length: number }).length, selection: { from: 3, to: 7 } })
+		// As the run began, whatever it wrote since.
+		await settle(adapter.docx.replace({ from: 0, to: 0, text: "Macro " }, signal))
+		expect(adapter.init(undefined).docx).toEqual(docx)
+		expect(await adapter.endGroup("rollback")).toBe("unchanged")
+		expect(adapter.init(undefined)).toEqual({ host: "docx", workbookName: "report.docm" })
 	})
 
 	it("answers [Undo run] after the editor's own undo, and once more after a refusal", async () => {

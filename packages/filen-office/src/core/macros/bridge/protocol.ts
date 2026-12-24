@@ -386,7 +386,8 @@ export type MacroReply =
 // ---------------------------------------------------------------------------------------------------------------
 // Messages
 
-// What a run starts with: the host and its state at run start (the grid's selection; Application.Caller).
+// What a run starts with: the host and its state at run start (the grid's or the document's selection;
+// Application.Caller).
 export interface MacroRunInit {
 	readonly host: "sheet" | "docx" | "deck"
 	// The clicked shape's name (attacker text) for a trigger.
@@ -399,6 +400,11 @@ export interface MacroRunInit {
 		readonly active: SheetId
 		readonly selection: readonly SheetRange[]
 		readonly activeCell: { readonly row: number; readonly col: number }
+	}
+	// The main story's length and the editor's selection in it, in story positions (docx.read).
+	readonly docx?: {
+		readonly length: number
+		readonly selection?: { readonly from: number; readonly to: number }
 	}
 }
 
@@ -487,7 +493,8 @@ export function macroFitRunInit(init: MacroRunInit): MacroRunInit {
 			? {}
 			: {
 					sheet: selectionFits ? sheet : { ...sheet, selection: sheet.selection.slice(0, MACRO_RUN_INIT_LIMITS.selectionRanges) }
-				})
+				}),
+		...(init.docx === undefined ? {} : { docx: init.docx })
 	}
 }
 

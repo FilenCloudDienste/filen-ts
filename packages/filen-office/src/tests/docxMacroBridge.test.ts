@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs"
 import type { Node } from "prosemirror-model"
 import { describe, expect, it } from "vitest"
-import { TextSelection } from "prosemirror-state"
+import { AllSelection, NodeSelection, type Selection, TextSelection } from "prosemirror-state"
 import { DocxEditorSession, docxSchema, openDocxEditContext, setDocumentProtection } from "@filen/office/core/docx/edit"
 import { buildDocxModel, openDocxPackage } from "@filen/office/core/docx"
 import { saveDocx } from "@filen/office/core/docx/write"
@@ -132,6 +132,65 @@ describe("docx macro bridge: text projection", () => {
 		})
 
 		expect(kinds).toEqual(["bookmarkStart", "bookmarkEnd"])
+	})
+})
+
+describe("docx macro bridge: the editor's selection", () => {
+	// The story position the bridge gives for a caret at each position the document has inside a paragraph.
+	it("is the inverse of the projection for every caret", async () => {
+		const { session, bridge } = await opened({
+			body:
+				`<w:p><w:bookmarkStart w:id="1" w:name="b"/>${run("Hello")}<w:bookmarkEnd w:id="1"/><w:proofErr w:type="spellStart"/>${run(" world")}<w:proofErr w:type="spellEnd"/></w:p>` +
+				`<w:p>${run("a")}<w:r><w:tab/></w:r>${run("b")}</w:p>` +
+				TABLE +
+				p("End")
+		})
+		const { doc } = session.state
+		const texts: (readonly [number, string])[] = []
+
+		doc.descendants((node, pos) => {
+			if (!node.isTextblock) return true
+
+			for (let at = 0; at <= node.content.size; at++) {
+				session.dispatch(session.state.tr.setSelection(TextSelection.create(session.state.doc, pos + 1 + at)))
+
+				const length = bridge.begin()
+				const { from, to } = bridge.selection()
+
+				expect(to).toBe(from)
+				texts.push([from, `${storyText(bridge, length).slice(0, from)}|`])
+			}
+
+			return false
+		})
+
+		const story = "Hello world\ra\tb\rA1\rB1\rEnd\r"
+		const seen = [...new Set(texts.map(([from]) => from))]
+
+		expect(texts.every(([from, text]) => text === `${story.slice(0, from)}|`)).toBe(true)
+		expect(seen).toEqual(Array.from({ length: story.length }, (_, k) => k))
+	})
+
+	it("covers selected text, nodes and the whole document, and never puts a caret past the final mark", async () => {
+		const { session, bridge } = await opened({
+			body: `<w:p>${run("one ")}<w:bookmarkStart w:id="1" w:name="m"/>${run("two")}<w:bookmarkEnd w:id="1"/></w:p>${TABLE}${p("End")}`
+		})
+		const select = (make: (doc: Node) => Selection): readonly [number, string] => {
+			session.dispatch(session.state.tr.setSelection(make(session.state.doc)))
+
+			const length = bridge.begin()
+			const { from, to } = bridge.selection()
+
+			return [from, storyText(bridge, length).slice(from, to)]
+		}
+		const size = session.state.doc.content.size
+		const table = session.state.doc.child(0).nodeSize
+
+		// "one " and "two" with the bookmark between them, picked backward.
+		expect(select(doc => TextSelection.create(doc, 9, 3))).toEqual([2, "e two"])
+		expect(select(doc => NodeSelection.create(doc, table))).toEqual([8, "A1\rB1\r"])
+		expect(select(doc => new AllSelection(doc))).toEqual([0, "one two\rA1\rB1\rEnd\r"])
+		expect(select(doc => TextSelection.create(doc, size - 1))).toEqual([17, ""])
 	})
 })
 
@@ -1021,6 +1080,35 @@ describe("docx macro bridge: the Word object model", () => {
 		expect(textWith(session.state.doc, "bold")).toBe("Hello there")
 		expect(session.execute({ type: "history.undo" })).toBe(true)
 		expect(session.state.doc.eq(before)).toBe(true)
+	})
+
+	it("writes, formats and deletes characters of two code units whole", async () => {
+		const macro = async (text: string, body: string): Promise<DocxEditorSession> => {
+			const { session, bridge } = await opened({ body: p(text) })
+			const page = new BridgePage(bridge)
+
+			page.start()
+
+			const { result } = wordHarness(`Sub Main()\n${body}\nEnd Sub`, page).run()
+
+			expect(result.error?.description).toBeUndefined()
+			expect(result.outcome).toBe("done")
+			expect(bridge.end()).toBe("committed")
+
+			return session
+		}
+		const text = "Party \u{1F600} time"
+		const colors = "For Each c In ActiveDocument.Paragraphs(1).Range.Characters: n = n + 1: c.Font.Color = RGB(n, 0, 0): Next"
+
+		expect(storyOf(await macro(text, colors))).toBe(`${text}\r`)
+		expect(storyOf(await macro(`${text}, everyone is invited to come along today`, colors))).toBe(
+			`${text}, everyone is invited to come along today\r`
+		)
+		expect(storyOf(await macro(text, 'For Each c In ActiveDocument.Characters: c.Text = UCase(c.Text) & ".": Next'))).toBe(
+			"P.A.R.T.Y. .\u{1F600}. .T.I.M.E.\r.\r"
+		)
+		expect(storyOf(await macro(text, "For i = 7 To 1 Step -1: ActiveDocument.Characters(i).Delete: Next"))).toBe(" time\r")
+		expect(storyOf(await macro("\u{1F600}Hello", "ActiveDocument.Range(0, 0).Delete"))).toBe("Hello\r")
 	})
 })
 

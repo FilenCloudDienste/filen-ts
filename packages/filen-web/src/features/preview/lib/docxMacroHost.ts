@@ -82,7 +82,14 @@ export class DocxMacroHost {
 	private hooks: DocxMacroHostHooks = NO_HOOKS
 	private editor: PagedEditor | undefined = undefined
 	// The run's bridge and the editor it was made on.
-	private run: { readonly bridge: MacroDocxBridge; readonly editor: PagedEditor } | undefined = undefined
+	private run:
+		| {
+				readonly bridge: MacroDocxBridge
+				readonly editor: PagedEditor
+				// The body's length and selection as the run began (its own last one while another story is edited).
+				readonly start: NonNullable<MacroRunInit["docx"]>
+		  }
+		| undefined = undefined
 	// The bridge of the last committed run, for [Undo run].
 	private last: MacroDocxBridge | undefined = undefined
 	private overflow: (() => void) | undefined = undefined
@@ -95,7 +102,8 @@ export class DocxMacroHost {
 			init: (caller): MacroRunInit => ({
 				host: "docx",
 				workbookName: this.hooks.fileName(),
-				...(caller === undefined ? {} : { caller })
+				...(caller === undefined ? {} : { caller }),
+				...(this.run === undefined ? {} : { docx: this.run.start })
 			}),
 			pauseAutosave: () => {
 				this.hooks.setAutosavePaused(true)
@@ -161,8 +169,9 @@ export class DocxMacroHost {
 
 		const bridge = new MacroDocxBridge(editor.body.session)
 
-		bridge.begin()
-		this.run = { bridge, editor }
+		const length = bridge.begin()
+
+		this.run = { bridge, editor, start: { length, selection: bridge.selection() } }
 	}
 
 	private end(action: "commit" | "rollback"): MacroGroupEnd {

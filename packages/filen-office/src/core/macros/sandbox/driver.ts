@@ -255,6 +255,38 @@ function readSheet(value: unknown): MacroRunInitSheet | undefined | null {
 	return { active, selection: ranges, activeCell }
 }
 
+type MacroRunInitDocx = NonNullable<MacroRunInit["docx"]>
+
+function readDocx(value: unknown): MacroRunInitDocx | undefined | null {
+	if (value === undefined) {
+		return undefined
+	}
+
+	if (!isFields(value)) {
+		return null
+	}
+
+	const length = field(value, "length")
+	const selection = field(value, "selection")
+
+	if (!isCount(length, Number.MAX_SAFE_INTEGER)) {
+		return null
+	}
+
+	if (selection === undefined) {
+		return { length }
+	}
+
+	if (!isFields(selection)) {
+		return null
+	}
+
+	const from = field(selection, "from")
+	const to = field(selection, "to")
+
+	return isCount(to, length) && isCount(from, to) ? { length, selection: { from, to } } : null
+}
+
 // A fresh copy of a run's init, or undefined when it is not what the protocol says. The models check every value
 // against the document themselves.
 function readInit(value: unknown): MacroRunInit | undefined {
@@ -267,6 +299,7 @@ function readInit(value: unknown): MacroRunInit | undefined {
 	const workbookName = optionalText(field(value, "workbookName"), MACRO_RUN_INIT_LIMITS.nameChars)
 	const workbookCodeName = optionalText(field(value, "workbookCodeName"), MACRO_RUN_INIT_LIMITS.nameChars)
 	const sheet = readSheet(field(value, "sheet"))
+	const docx = readDocx(field(value, "docx"))
 
 	if (
 		typeof host !== "string" ||
@@ -274,7 +307,8 @@ function readInit(value: unknown): MacroRunInit | undefined {
 		caller === null ||
 		workbookName === null ||
 		workbookCodeName === null ||
-		sheet === null
+		sheet === null ||
+		docx === null
 	) {
 		return undefined
 	}
@@ -284,7 +318,8 @@ function readInit(value: unknown): MacroRunInit | undefined {
 		...(caller === undefined ? {} : { caller }),
 		...(workbookName === undefined ? {} : { workbookName }),
 		...(workbookCodeName === undefined ? {} : { workbookCodeName }),
-		...(sheet === undefined ? {} : { sheet })
+		...(sheet === undefined ? {} : { sheet }),
+		...(docx === undefined ? {} : { docx })
 	}
 }
 
@@ -344,7 +379,7 @@ function hostModel(host: MacroProjectHost, client: MacroBridgeClient, common: Re
 				intrinsics: model.intrinsics,
 				documentObject: model.documentObject,
 				begin: init => {
-					model.beginRun(init)
+					model.beginRun(init, init.docx?.selection, init.docx?.length)
 				},
 				end: () => {
 					model.endRun()

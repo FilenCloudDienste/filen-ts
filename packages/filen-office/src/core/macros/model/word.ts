@@ -55,13 +55,15 @@ import { MACRO_COMMON_INTRINSICS } from "./constants"
 //
 // Positions are story positions of the page's text projection: paragraph marks are "\r" and an inline object counts
 // as one character. The story always ends with its final paragraph mark, which no edit removes or passes: an edit is
-// clamped to end before it, as Word keeps that mark.
+// clamped to end before it, as Word keeps that mark. A character of two code units (a surrogate pair) takes two
+// positions, and Len counts two; Characters counts it once and gives it whole, and Delete takes it whole, since the
+// page refuses to change half of one.
 //
 // Ranges are live, as in Word. Every edit the run makes is logged (from, to, inserted length); a Range replays the
-// edits made since it last looked when it is used, so a Range or Paragraph held across edits elsewhere still covers
-// its text. The log, the story length and the paragraph index are per run: the user may edit the document between
-// runs, so a Range kept in a module variable from an earlier run is refused (error 1004) instead of pointing at
-// whatever text is now at its old positions.
+// edits made since it last looked when it is used, so a Range held across edits elsewhere still covers its text. A
+// Paragraph is always the whole paragraph, with text inserted at its start. The log, the story length and the
+// indexes are per run: the user may edit the document between runs, so a Range kept in a module variable from an
+// earlier run is refused (error 1004) instead of pointing at whatever text is now at its old positions.
 //
 // What the model knows about the story, per run, all held on the heap ledger:
 // - its length, from the page at run start (else from the run's first read), then kept by the model's own edits.
@@ -69,6 +71,8 @@ import { MACRO_COMMON_INTRINSICS } from "./constants"
 //   point at the wrong text): the run ends as a protocol violation.
 // - the paragraph index (the start of every paragraph), built from one pass over the story when Paragraphs is first
 //   used and patched by each edit, so a loop that adds paragraphs never reads the story again.
+// - the characters of two code units, kept the same way once Characters or a Delete at an insertion point needs them.
+// - the words of the longest range split since the last edit, so Words(i) does not split the story each time.
 // - a cache of text read, in aligned chunks; an edit drops the cached text from its start on.
 //
 // Documented deviations (each raises "Not supported in Filen" rather than doing something else):
@@ -77,9 +81,9 @@ import { MACRO_COMMON_INTRINSICS } from "./constants"
 //   and single, automatic colour and alignments other than left, centre, right and justify are not supported. A
 //   character format of a collapsed range (formatting for the next typing) does nothing.
 // - Find: wildcards, sounds-like, all word forms, backward search, finding by formatting, empty Find text and the ^
-//   codes other than ^p, ^t, ^l, ^^ (and ^& in the replacement) are not supported. Wrap continues past the story end
-//   only for a search from a collapsed range (as Selection.Find from the caret); wdFindAsk stops. After a ReplaceAll
-//   the Range keeps its text, adjusted by the replacements.
+//   codes other than ^p, ^t, ^l, ^^ (and ^& in the replacement) are not supported. wdFindContinue goes on past
+//   the end of the range or selection and then from the story start, once; wdFindAsk stops. After a ReplaceAll the
+//   Range keeps its text, adjusted by the replacements.
 // - Selection starts where the page says the caret is (the start of the story when it says nothing), and moving it
 //   (Range.Select, TypeText, a Selection.Find) does not move the editor's selection.
 // - Text a macro inserts: CR LF and LF become paragraph marks; other control characters but tab and the manual line
@@ -107,9 +111,11 @@ const FONT_NAME_CHARS = 255
 // A file name and a codeName the page sends; longer ones are ignored.
 const FILE_NAME_CHARS = 255
 
-// Ledger bytes: one edit of the log, a cached chunk's entry, a paragraph start (or word bound) while the index (or
-// word list) is built, a paragraph start in the index and a find match kept for a ReplaceAll.
-const LOG_ENTRY_BYTES = 3 * MACRO_LEDGER_COSTS.variantSlot
+// Numbers per edit in the log: from, to, inserted length, and 1 when the inserted text ends with a paragraph mark.
+const LOG_STRIDE = 4
+// Ledger bytes: one edit of the log, a cached chunk's entry, a position (or word bound) while an index (or the word
+// list) is built, a position in an index and a find match kept for a ReplaceAll.
+const LOG_ENTRY_BYTES = LOG_STRIDE * MACRO_LEDGER_COSTS.variantSlot
 const SPAN_BYTES = MACRO_LEDGER_COSTS.objectEntry
 const BUILD_START_BYTES = 8
 const INDEX_START_BYTES = 4
@@ -305,16 +311,28 @@ function textValue(ctx: MacroNativeContext, source: string, at: number, length: 
 	return stringValue(sliceText(source, at, at + length))
 }
 
-// Every paragraph's start, ascending. An edit that keeps the paragraph count rewrites its own starts in place and
-// moves the starts after it lazily: one pending shift applies to every start from a position on, and the next edit
+// Whether a story position is indexed, by the code units before it: a paragraph start (after a paragraph mark), or
+// the end of a character of two code units.
+type Boundary = (code: number, previous: number) => boolean
+
+function startsParagraph(code: number): boolean {
+	return code === CR
+}
+
+function endsPair(code: number, previous: number): boolean {
+	return (code & 0xfc00) === 0xdc00 && (previous & 0xfc00) === 0xd800
+}
+
+// Every paragraph's start (or every pair's end), ascending. An edit that keeps their count rewrites its own in place
+// and moves the ones after it lazily: one pending shift applies to every start from a position on, and the next edit
 // moves that position by only the distance between the two edits. A loop that edits paragraph after paragraph
 // (forward or backward) then costs O(1) per edit instead of O(paragraphs).
-class ParagraphStarts {
+class StoryIndex {
 	private starts: Uint32Array
 	// starts[from …] are stored without the pending shift by (modulo 2^32, as the array stores them).
 	private from: number
 	private by = 0
-	// A For Each over the paragraphs holds this array as its snapshot: the next edit copies it first.
+	// A For Each holds this array as its snapshot: the next edit copies it first.
 	shared = false
 
 	constructor(starts: Uint32Array) {
@@ -355,7 +373,13 @@ class ParagraphStarts {
 		return low
 	}
 
-	// Sets start k (an edit that keeps the paragraph count; never while shared).
+	has(value: number): boolean {
+		const k = this.upperBound(value) - 1
+
+		return k >= 0 && this.at(k) === value
+	}
+
+	// Sets start k (an edit that keeps the count; never while shared).
 	set(k: number, value: number): void {
 		this.starts[k] = k >= this.from ? value - this.by : value
 	}
@@ -376,11 +400,11 @@ class ParagraphStarts {
 	}
 
 	// A copy no later edit changes, for a For Each: the array itself, copied on the next edit.
-	snapshot(): ParagraphStarts {
+	snapshot(): StoryIndex {
 		this.move(this.starts.length)
 		this.shared = true
 
-		return new ParagraphStarts(this.starts)
+		return new StoryIndex(this.starts)
 	}
 
 	// The pending shift applied to the starts between from and k, so it starts at k.
@@ -433,6 +457,12 @@ function adjusted(start: number, end: number, f: number, t: number, n: number): 
 	}
 
 	return [s, Math.max(s, e)]
+}
+
+// Positions of a paragraph after the same edit: text inserted at its start becomes part of it, unless that text ends
+// with a paragraph mark (whole paragraphs put before it).
+function adjustedParagraph(start: number, end: number, f: number, t: number, n: number, marked: boolean): readonly [number, number] {
+	return f === t && f === start && start < end && !marked ? [start, end + n] : adjusted(start, end, f, t, n)
 }
 
 // Word's word breaks: a run of letters, digits and marks (with apostrophes inside), then the spaces after it; any
@@ -620,6 +650,13 @@ interface Span {
 	readonly text: string
 }
 
+// The words of [start, end), as start, end pairs.
+interface WordList {
+	readonly start: number
+	readonly end: number
+	readonly bounds: Uint32Array
+}
+
 // Bytes one operation holds on the ledger while it runs (WordHost.scoped).
 interface Scratch {
 	bytes: number
@@ -635,9 +672,11 @@ class WordHost {
 	// Per run: what beginRun reset, then what the macro learnt and changed.
 	epoch = 0
 	private length: number | undefined
-	// Edits of this run: from, to and inserted length, three numbers each.
+	// Edits of this run, LOG_STRIDE numbers each.
 	private log: number[] = []
-	private index: ParagraphStarts | undefined
+	private index: StoryIndex | undefined
+	private pairs: StoryIndex | undefined
+	private wordList: WordList | undefined
 	private spans: Span[] = []
 	private spanChars = 0
 	// Find matches the page returned this run, across every Execute and ReplaceAll (capped per run).
@@ -697,16 +736,18 @@ class WordHost {
 		this.length = undefined
 		this.log = []
 		this.index = undefined
+		this.pairs = undefined
+		this.wordList = undefined
 		this.spans = []
 		this.spanChars = 0
 		this.findResults = 0
 	}
 
 	get edits(): number {
-		return this.log.length / 3
+		return this.log.length / LOG_STRIDE
 	}
 
-	// The run's edits: from, to and inserted length, three numbers each (read-only).
+	// The run's edits, LOG_STRIDE numbers each (read-only).
 	get editLog(): readonly number[] {
 		return this.log
 	}
@@ -834,8 +875,14 @@ class WordHost {
 			let start = range.start
 			let end = range.end
 
-			for (let i = range.synced * 3; i < log.length; i += 3) {
-				;[start, end] = adjusted(start, end, log[i] ?? 0, log[i + 1] ?? 0, log[i + 2] ?? 0)
+			for (let i = range.synced * LOG_STRIDE; i < log.length; i += LOG_STRIDE) {
+				const f = log[i] ?? 0
+				const t = log[i + 1] ?? 0
+				const n = log[i + 2] ?? 0
+
+				;[start, end] = range.wholeParagraph
+					? adjustedParagraph(start, end, f, t, n, log[i + 3] === 1)
+					: adjusted(start, end, f, t, n)
 			}
 
 			range.start = start
@@ -845,6 +892,11 @@ class WordHost {
 
 		range.start = Math.min(range.start, length)
 		range.end = Math.min(Math.max(range.end, range.start), length)
+
+		// Edits may have joined or split the paragraph; one deleted whole stays collapsed. Its run built the index.
+		if (range.wholeParagraph && range.start < range.end && this.index !== undefined) {
+			;[range.start, range.end] = this.paragraphBounds(this.index, this.paragraphAt(this.index, range.start), length)
+		}
 	}
 
 	// fn with the story's length: at once when this run knows it (from the page at run start, or a read), else after
@@ -864,19 +916,49 @@ class WordHost {
 	}
 
 	// fn with the paragraph index (every paragraph's start), built in one pass over the story the first time.
-	withIndex(ctx: MacroNativeContext, fn: (index: ParagraphStarts) => MacroNativeResult): MacroNativeResult {
+	withIndex(ctx: MacroNativeContext, fn: (index: StoryIndex) => MacroNativeResult): MacroNativeResult {
 		const index = this.index
 
 		if (index !== undefined) {
 			return fn(index)
 		}
 
-		return this.scoped(scratch => this.buildIndex(ctx, scratch, fn))
+		return this.scoped(scratch =>
+			this.buildIndex(ctx, scratch, [0], startsParagraph, built => {
+				this.index = built
+
+				return fn(built)
+			})
+		)
 	}
 
-	private buildIndex(ctx: MacroNativeContext, scratch: Scratch, fn: (index: ParagraphStarts) => MacroNativeResult): MacroNativeResult {
+	// fn with the ends of the characters of two code units, built like the paragraph index.
+	withPairs(ctx: MacroNativeContext, fn: (pairs: StoryIndex) => MacroNativeResult): MacroNativeResult {
+		const pairs = this.pairs
+
+		if (pairs !== undefined) {
+			return fn(pairs)
+		}
+
+		return this.scoped(scratch =>
+			this.buildIndex(ctx, scratch, [], endsPair, built => {
+				this.pairs = built
+
+				return fn(built)
+			})
+		)
+	}
+
+	// The positions after which a boundary lies, added to starts in one pass over the story, held on the ledger.
+	private buildIndex(
+		ctx: MacroNativeContext,
+		scratch: Scratch,
+		starts: number[],
+		boundary: Boundary,
+		fn: (index: StoryIndex) => MacroNativeResult
+	): MacroNativeResult {
 		return this.withLength(ctx, length => {
-			const starts: number[] = [0]
+			let previous = 0
 
 			const consume = (source: string, at: number, from: number, to: number): void => {
 				const before = starts.length
@@ -885,10 +967,13 @@ class WordHost {
 
 				for (let i = 0; i < to - from; i++) {
 					const position = from + i + 1
+					const code = source.charCodeAt(at + i)
 
-					if (source.charCodeAt(at + i) === CR && position < length) {
+					if (boundary(code, previous) && position < length) {
 						starts.push(position)
 					}
+
+					previous = code
 				}
 
 				this.holdScratch(ctx, scratch, (starts.length - before) * BUILD_START_BYTES)
@@ -899,10 +984,9 @@ class WordHost {
 
 				this.hold(ctx, bytes)
 
-				const built = new ParagraphStarts(Uint32Array.from(starts))
+				const built = new StoryIndex(Uint32Array.from(starts))
 
 				this.releaseScratch(scratch)
-				this.index = built
 
 				return fn(built)
 			}
@@ -935,17 +1019,27 @@ class WordHost {
 	}
 
 	// The index of the paragraph that holds position.
-	paragraphAt(index: ParagraphStarts, position: number): number {
+	paragraphAt(index: StoryIndex, position: number): number {
 		return Math.max(0, index.upperBound(position) - 1)
 	}
 
-	paragraphBounds(index: ParagraphStarts, k: number, length: number): readonly [number, number] {
+	paragraphBounds(index: StoryIndex, k: number, length: number): readonly [number, number] {
 		return [index.at(k), k + 1 < index.length ? index.at(k + 1) : length]
 	}
 
 	// The paragraph index as it is now, for a For Each (later edits do not change it), when this run built it.
-	paragraphSnapshot(): ParagraphStarts | undefined {
+	paragraphSnapshot(): StoryIndex | undefined {
 		return this.index?.snapshot()
+	}
+
+	// The same for the characters of two code units.
+	pairSnapshot(): StoryIndex | undefined {
+		return this.pairs?.snapshot()
+	}
+
+	// [start, end) with a character of two code units it holds half of taken whole.
+	wholeCharacters(pairs: StoryIndex, start: number, end: number): readonly [number, number] {
+		return start === end ? [start, end] : [pairs.has(start + 1) ? start - 1 : start, pairs.has(end + 1) ? end + 1 : end]
 	}
 
 	// -----------------------------------------------------------------------------------------------------------
@@ -1069,6 +1163,38 @@ class WordHost {
 		return this.scoped(scratch => this.readPieces(ctx, scratch, from, to, fn))
 	}
 
+	// fn with the words of [from, to), as start, end pairs: at once for the list held, else split from its text.
+	words(ctx: MacroNativeContext, from: number, to: number, fn: (bounds: Uint32Array) => MacroNativeResult): MacroNativeResult {
+		const list = this.wordList
+
+		if (list !== undefined && list.start === from && list.end === to) {
+			return fn(list.bounds)
+		}
+
+		return this.read(ctx, from, to, (source, at) => {
+			const bounds = segmentWords(ctx, source, at, to - from, from)
+			const held = this.wordList
+
+			ctx.ledger.charge(bounds.byteLength)
+
+			// The longest range's, so a loop over the story's words that looks at the words of a part keeps them.
+			if (held === undefined || to - from >= held.end - held.start) {
+				this.dropWords()
+				this.hold(ctx, MACRO_LEDGER_COSTS.arrayBase + bounds.byteLength)
+				this.wordList = { start: from, end: to, bounds }
+			}
+
+			return fn(bounds)
+		})
+	}
+
+	private dropWords(): void {
+		if (this.wordList !== undefined) {
+			this.drop(MACRO_LEDGER_COSTS.arrayBase + this.wordList.bounds.byteLength)
+			this.wordList = undefined
+		}
+	}
+
 	// read of text longer than one read: in pieces, held as scratch until joined.
 	private readPieces(
 		ctx: MacroNativeContext,
@@ -1142,13 +1268,13 @@ class WordHost {
 		})
 	}
 
-	// After the page applied an edit: the length, the log, the paragraph index and the cache follow it.
+	// After the page applied an edit: the length, the log, the indexes and the cache follow it, and the words go.
 	private edited(ctx: MacroNativeContext, f: number, t: number, text: string): void {
 		const n = text.length
 		const delta = n - (t - f)
 
 		this.hold(ctx, LOG_ENTRY_BYTES)
-		this.log.push(f, t, n)
+		this.log.push(f, t, n, text.charCodeAt(n - 1) === CR ? 1 : 0)
 		this.length = this.requireLength() + delta
 
 		for (const span of this.spans) {
@@ -1159,18 +1285,22 @@ class WordHost {
 
 		this.spans = this.spans.filter(span => span.from + span.text.length <= f)
 
-		const index = this.index
+		this.dropWords()
+		this.index = this.index === undefined ? undefined : this.patched(ctx, this.index, startsParagraph, f, t, text)
+		this.pairs = this.pairs === undefined ? undefined : this.patched(ctx, this.pairs, endsPair, f, t, text)
+	}
 
-		if (index === undefined) {
-			return
-		}
+	// index after an edit replaced [f, t) with text: itself, or a new one when the count changes or a loop holds it.
+	private patched(ctx: MacroNativeContext, index: StoryIndex, boundary: Boundary, f: number, t: number, text: string): StoryIndex {
+		const n = text.length
+		const delta = n - (t - f)
 
 		ctx.chargeSteps(n)
 
 		let marks = 0
 
 		for (let i = 0; i < n; i++) {
-			if (text.charCodeAt(i) === CR) {
+			if (boundary(text.charCodeAt(i), text.charCodeAt(i - 1))) {
 				marks++
 			}
 		}
@@ -1178,21 +1308,21 @@ class WordHost {
 		const low = index.upperBound(f)
 		const high = index.upperBound(t)
 
-		// The usual edit keeps the paragraph count: its own starts are rewritten and the later ones shift lazily.
+		// The usual edit keeps the count: its own positions are rewritten and the later ones shift lazily.
 		if (marks === high - low && !index.shared) {
 			ctx.chargeSteps(marks + index.shiftCost(high))
 
 			let k = low
 
 			for (let i = 0; i < n; i++) {
-				if (text.charCodeAt(i) === CR) {
+				if (boundary(text.charCodeAt(i), text.charCodeAt(i - 1))) {
 					index.set(k++, f + i + 1)
 				}
 			}
 
 			index.shift(high, delta)
 
-			return
+			return index
 		}
 
 		const size = low + marks + (index.length - high)
@@ -1212,7 +1342,7 @@ class WordHost {
 		let k = low
 
 		for (let i = 0; i < n; i++) {
-			if (text.charCodeAt(i) === CR) {
+			if (boundary(text.charCodeAt(i), text.charCodeAt(i - 1))) {
 				next[k++] = f + i + 1
 			}
 		}
@@ -1222,7 +1352,8 @@ class WordHost {
 		}
 
 		this.drop(MACRO_LEDGER_COSTS.arrayBase + INDEX_START_BYTES * index.length)
-		this.index = new ParagraphStarts(next)
+
+		return new StoryIndex(next)
 	}
 
 	// Applies run and paragraph formatting to [from, to); text is unchanged. A character format of an empty span does
@@ -1394,6 +1525,10 @@ interface FindQuery {
 	readonly text: string
 	readonly matchCase: boolean
 	readonly wholeWord: boolean
+}
+
+function sameQuery(a: FindQuery, b: FindQuery | undefined): boolean {
+	return a.text === b?.text && a.matchCase === b.matchCase && a.wholeWord === b.wholeWord
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1608,6 +1743,8 @@ class WordRange extends WordObject {
 	synced: number
 	// Always the whole story (a collection of the document), never a span of it.
 	wholeStory = false
+	// Always the whole paragraph its start is in (a Paragraph's extent).
+	wholeParagraph = false
 	private findObject: Find | undefined
 
 	constructor(host: WordHost, start: number, end: number, epoch: number, synced: number) {
@@ -1708,7 +1845,8 @@ class WordRange extends WordObject {
 					return args.length === 0 ? paragraphs : paragraphs.member(ctx, "", args, names)
 				})
 			case "characters":
-				return this.ready(ctx, () => {
+				return host.withPairs(ctx, () => {
+					host.sync(ctx, this)
 					ctx.ledger.charge(objectCost(1))
 
 					const characters = new Characters(host, this.copy(ctx))
@@ -1883,15 +2021,22 @@ class WordRange extends WordObject {
 			return notSupported("Delete with a unit or count")
 		}
 
-		return this.ready(ctx, () => {
-			const [from, to] = this.host.clampEdit(this.start, this.start === this.end ? this.start + 1 : this.end)
+		const host = this.host
+		const remove = (start: number, end: number): MacroNativeResult => {
+			const [from, to] = host.clampEdit(start, end)
 
-			return this.host.replace(ctx, from, to, "", start => {
-				this.moveTo(start, start)
+			return host.replace(ctx, from, to, "", at => {
+				this.moveTo(at, at)
 
 				return numberValue(to > from ? 1 : 0, "long")
 			})
-		})
+		}
+
+		return this.ready(ctx, () =>
+			this.start === this.end
+				? host.withPairs(ctx, pairs => remove(...host.wholeCharacters(pairs, this.start, this.start + 1)))
+				: remove(this.start, this.end)
+		)
 	}
 }
 
@@ -2169,10 +2314,7 @@ class Paragraphs extends WordObject {
 	}
 
 	// The first and last paragraph index, with the index.
-	private span(
-		ctx: MacroNativeContext,
-		fn: (index: ParagraphStarts, first: number, last: number) => MacroNativeResult
-	): MacroNativeResult {
+	private span(ctx: MacroNativeContext, fn: (index: StoryIndex, first: number, last: number) => MacroNativeResult): MacroNativeResult {
 		const host = this.host
 
 		return host.withIndex(ctx, index => {
@@ -2282,7 +2424,7 @@ class Paragraphs extends WordObject {
 // once the loop has passed every such edit.
 class ParagraphCursor {
 	private readonly host: WordHost
-	private readonly index: ParagraphStarts
+	private readonly index: StoryIndex
 	private readonly epoch: number
 	// The story's length when the loop began, the last paragraph and the end of the loop's paragraphs, all then.
 	private readonly length: number
@@ -2295,7 +2437,7 @@ class ParagraphCursor {
 	private pos: number
 	private seen: number
 
-	constructor(host: WordHost, index: ParagraphStarts, start: number, end: number) {
+	constructor(host: WordHost, index: StoryIndex, start: number, end: number) {
 		this.host = host
 		this.index = index
 		this.epoch = host.epoch
@@ -2339,9 +2481,9 @@ class ParagraphCursor {
 		const log = this.host.editLog
 		let pos = start - this.base + this.pos
 		let end = this.regionEnd - this.base + this.pos
-		let i = this.seen * 3
+		let i = this.seen * LOG_STRIDE
 
-		for (; i < log.length; i += 3) {
+		for (; i < log.length; i += LOG_STRIDE) {
 			const f = log[i] ?? 0
 			const t = log[i + 1] ?? 0
 			const delta = (log[i + 2] ?? 0) - (t - f)
@@ -2358,10 +2500,12 @@ class ParagraphCursor {
 			// Otherwise wholly past the loop's last paragraph, which ends at or before f: nothing moves.
 		}
 
-		ctx.chargeSteps(i / 3 - this.seen + 1)
+		const seen = i / LOG_STRIDE
+
+		ctx.chargeSteps(seen - this.seen + 1)
 		this.base = start
 		this.pos = pos
-		this.seen = i / 3
+		this.seen = seen
 
 		return this.seen
 	}
@@ -2372,13 +2516,14 @@ function paragraph(ctx: MacroNativeContext, host: WordHost, start: number, end: 
 	const extent = host.range(ctx, start, end)
 
 	extent.synced = synced
+	extent.wholeParagraph = true
 	ctx.ledger.charge(objectCost(1))
 
 	return new Paragraph(host, extent)
 }
 
 // Paragraph k of the index as it is now.
-function currentParagraph(ctx: MacroNativeContext, host: WordHost, index: ParagraphStarts, k: number): Paragraph {
+function currentParagraph(ctx: MacroNativeContext, host: WordHost, index: StoryIndex, k: number): Paragraph {
 	const [start, end] = host.paragraphBounds(index, k, host.requireLength())
 
 	return paragraph(ctx, host, start, end, host.edits)
@@ -2470,10 +2615,8 @@ class Words extends WordObject {
 	}
 
 	static of(ctx: MacroNativeContext, host: WordHost, range: WordRange, fn: (words: Words) => MacroNativeResult): MacroNativeResult {
-		return host.read(ctx, range.start, range.end, (source, at) => {
-			const bounds = segmentWords(ctx, source, at, range.end - range.start, range.start)
-
-			ctx.ledger.charge(objectCost(1) + bounds.byteLength)
+		return host.words(ctx, range.start, range.end, bounds => {
+			ctx.ledger.charge(objectCost(1))
 
 			return fn(new Words(host, range, bounds, host.edits))
 		})
@@ -2497,10 +2640,7 @@ class Words extends WordObject {
 				return fn(this.bounds)
 			}
 
-			return host.read(ctx, range.start, range.end, (source, at) => {
-				const bounds = segmentWords(ctx, source, at, range.end - range.start, range.start)
-
-				ctx.ledger.charge(bounds.byteLength)
+			return host.words(ctx, range.start, range.end, bounds => {
 				this.bounds = bounds
 				this.at = host.edits
 
@@ -2561,7 +2701,8 @@ class Words extends WordObject {
 	}
 }
 
-// One range per character of a range.
+// One range per character of a range, a character of two code units (a surrogate pair) being one: Count and Item count
+// them as For Each walks them.
 class Characters extends WordObject {
 	readonly className = "Characters"
 	private readonly range: WordRange
@@ -2575,35 +2716,58 @@ class Characters extends WordObject {
 		fn(this.range)
 	}
 
+	// The range's characters now: their count, and the range of character k.
+	private span(ctx: MacroNativeContext, fn: (count: number, item: (k: number) => WordRange) => MacroNativeResult): MacroNativeResult {
+		const host = this.host
+
+		return host.withPairs(ctx, pairs => {
+			host.sync(ctx, this.range)
+
+			const [start, end] = host.wholeCharacters(pairs, this.range.start, this.range.end)
+			const first = pairs.upperBound(start)
+			const last = pairs.upperBound(end)
+
+			return fn(end - start - (last - first), k => {
+				let low = first
+				let high = last
+
+				// The first pair that is not wholly before character k: the pairs before it take one position more each.
+				while (low < high) {
+					const middle = (low + high) >>> 1
+
+					if (pairs.at(middle) - 2 - start - (middle - first) < k) {
+						low = middle + 1
+					} else {
+						high = middle
+					}
+				}
+
+				const at = start + k + (low - first)
+
+				return host.range(ctx, at, low < last && pairs.at(low) === at + 2 ? at + 2 : at + 1)
+			})
+		})
+	}
+
 	protected get(ctx: MacroNativeContext, name: string, args: readonly MacroValue[], names: MacroArgNames): MacroNativeResult {
 		const host = this.host
-		const range = this.range
 
 		switch (name) {
 			case "count":
 				noArgs(args)
 
-				return range.ready(ctx, () => numberValue(range.end - range.start, "long"))
+				return this.span(ctx, count => numberValue(count, "long"))
 			case "":
 			case "item":
-				return range.ready(ctx, () => {
-					const k = range.start + itemIndex(ctx, args, names, range.end - range.start)
-
-					return host.range(ctx, k, k + 1)
-				})
+				return this.span(ctx, (count, item) => item(itemIndex(ctx, args, names, count)))
 			case "first":
+				noArgs(args)
+
+				return this.span(ctx, (count, item) => (count === 0 ? NOTHING : item(0)))
 			case "last":
 				noArgs(args)
 
-				return range.ready(ctx, () => {
-					if (range.end === range.start) {
-						return NOTHING
-					}
-
-					const k = name === "first" ? range.start : range.end - 1
-
-					return host.range(ctx, k, k + 1)
-				})
+				return this.span(ctx, (count, item) => (count === 0 ? NOTHING : item(count - 1)))
 			case "application":
 				return host.application
 			case "parent":
@@ -2619,9 +2783,16 @@ class Characters extends WordObject {
 
 		host.sync(ctx, range)
 
-		const end = range.end
+		const pairs = host.pairSnapshot()
+
+		if (pairs === undefined) {
+			return hostError(STALE_MESSAGE)
+		}
+
+		const [start, end] = host.wholeCharacters(pairs, range.start, range.end)
 		const synced = host.edits
-		let k = range.start
+		let k = start
+		let pair = pairs.upperBound(start)
 
 		return {
 			next: () => {
@@ -2629,10 +2800,15 @@ class Characters extends WordObject {
 					return undefined
 				}
 
-				const character = host.range(ctx, k, k + 1)
+				const whole = pairs.at(pair) === k + 2
+				const character = host.range(ctx, k, whole ? k + 2 : k + 1)
 
 				character.synced = synced
-				k++
+				k = character.end
+
+				if (whole) {
+					pair++
+				}
 
 				return character
 			},
@@ -2747,10 +2923,11 @@ class Find extends WordObject {
 	private wrap: number = WD.findStop
 	private format = false
 	private found = false
-	// The search under way: the last match (a following Execute on the range continues after it), where it stops
-	// (undefined: the story end), where it began (Wrap goes back to there) and whether it wrapped already.
+	// The search under way: what it looks for, the last match (a following Execute on the range continues after it),
+	// where it began (Wrap goes back to there) and whether it wrapped already. An Execute for anything else begins a
+	// new search after the last match.
+	private query: FindQuery | undefined
 	private last: WordRange | undefined
-	private scope: WordRange | undefined
 	private origin: WordRange | undefined
 	private wrapped = false
 
@@ -2761,7 +2938,7 @@ class Find extends WordObject {
 	}
 
 	override bytes(): number {
-		return Find.BYTES + stringCost(this.text.length) + 3 * objectCost(4)
+		return Find.BYTES + stringCost(this.text.length) + stringCost(this.query?.text.length ?? 0) + 2 * objectCost(4)
 	}
 
 	visit(fn: (value: MacroValue) => void): void {
@@ -2906,39 +3083,37 @@ class Find extends WordObject {
 				continuing = last.start === range.start && last.end === range.end
 			}
 
-			if (!continuing) {
+			let origin = this.origin
+
+			if (!continuing || origin === undefined) {
+				origin = range.copy(ctx)
+				this.origin = origin
 				this.wrapped = false
-
-				if (range.start === range.end) {
-					this.scope = undefined
-					this.origin = range.copy(ctx)
-				} else {
-					this.scope = range.copy(ctx)
-					this.origin = undefined
-				}
+			} else if (!sameQuery(query, this.query)) {
+				origin = host.range(ctx, range.end, range.end)
+				this.origin = origin
+				this.wrapped = false
 			}
 
-			const scope = this.scope
-			const origin = this.origin
+			this.query = query
+			host.sync(ctx, origin)
 
-			if (scope !== undefined && !continuing) {
-				host.sync(ctx, scope)
-			}
-
-			if (origin !== undefined) {
-				host.sync(ctx, origin)
+			if (mode === WD.replaceAll && replacement !== undefined && wrap === WD.findContinue) {
+				return this.replaceAll(ctx, query, replacement, 0, length)
 			}
 
 			const from = continuing ? range.end : range.start
-			// A search of a range stays inside it; once a match has redefined the range, the next Execute goes on
-			// toward the story end, as in Word (so a loop checks InRange against the original range).
-			const to = this.wrapped ? Math.max(from, origin?.start ?? from) : continuing || scope === undefined ? length : scope.end
-			// Wrap continues from the story start to where the search began, once, for a search from the insertion point.
-			const wrapTo =
-				scope === undefined && !this.wrapped && wrap === WD.findContinue && origin !== undefined ? origin.start : undefined
+			// A search of a range stays inside it, unless it wraps; once a match has redefined the range, the next Execute
+			// goes on toward the story end, as in Word (so a loop checks InRange against the original range).
+			const inside = !continuing && wrap !== WD.findContinue && range.start < range.end
+			// Wrap continues from the story start to where the search began, once: up to a match that starts before that
+			// point and ends after it.
+			const wrapEnd = Math.min(length, origin.start + query.text.length - 1)
+			const to = this.wrapped ? Math.max(from, wrapEnd) : inside ? range.end : length
+			const wraps = wrap === WD.findContinue && !this.wrapped && origin.start > 0
 
 			if (mode === WD.replaceAll && replacement !== undefined) {
-				return this.replaceAll(ctx, query, replacement, from, to, wrapTo)
+				return this.replaceAll(ctx, query, replacement, from, to)
 			}
 
 			return host.find(ctx, query, from, to, 1, matches => {
@@ -2946,13 +3121,13 @@ class Find extends WordObject {
 					return this.matched(ctx, matches[0] ?? 0, matches[1] ?? 0, replacement)
 				}
 
-				if (wrapTo === undefined) {
+				if (!wraps) {
 					this.found = false
 
 					return FALSE
 				}
 
-				return host.find(ctx, query, 0, Math.min(wrapTo, from), 1, wrappedMatches => {
+				return host.find(ctx, query, 0, wrapEnd, 1, wrappedMatches => {
 					if (wrappedMatches.length === 0) {
 						this.found = false
 
@@ -3036,17 +3211,10 @@ class Find extends WordObject {
 		})
 	}
 
-	// ReplaceAll: every match in [from, to) (and, wrapping, in [0, wrapTo)), replaced from the last to the first so
-	// the positions of the others stay; True when there was any.
-	private replaceAll(
-		ctx: MacroNativeContext,
-		query: FindQuery,
-		replacement: Replacement,
-		from: number,
-		to: number,
-		wrapTo: number | undefined
-	): MacroNativeResult {
-		return this.host.scoped(scratch => this.replaceAllIn(ctx, scratch, query, replacement, from, to, wrapTo))
+	// ReplaceAll: every match in [from, to), replaced from the last to the first so the positions of the others stay;
+	// True when there was any.
+	private replaceAll(ctx: MacroNativeContext, query: FindQuery, replacement: Replacement, from: number, to: number): MacroNativeResult {
+		return this.host.scoped(scratch => this.replaceAllIn(ctx, scratch, query, replacement, from, to))
 	}
 
 	private replaceAllIn(
@@ -3055,8 +3223,7 @@ class Find extends WordObject {
 		query: FindQuery,
 		replacement: Replacement,
 		from: number,
-		to: number,
-		wrapTo: number | undefined
+		to: number
 	): MacroNativeResult {
 		const host = this.host
 		const matches: number[] = []
@@ -3084,26 +3251,15 @@ class Find extends WordObject {
 			return booleanValue(any)
 		}
 
-		const main = (): MacroNativeResult =>
-			host.findAll(ctx, query, from, to, matches, scratch, () => replaceFrom(matches.length / 2 - 1))
-
-		if (wrapTo === undefined) {
-			return main()
-		}
-
-		// The wrapped part lies before the main one: found first, so the list stays in story order.
-		return host.findAll(ctx, query, 0, Math.min(wrapTo, from), matches, scratch, main)
+		return host.findAll(ctx, query, from, to, matches, scratch, () => replaceFrom(matches.length / 2 - 1))
 	}
 }
 
 // ---------------------------------------------------------------------------------------------------------------
 // The model
 
-// Where the editor's selection is at run start, in story positions (the run's init carries no Word state).
-export interface MacroWordSelection {
-	readonly from: number
-	readonly to: number
-}
+// Where the editor's selection is at run start, in story positions.
+export type MacroWordSelection = NonNullable<NonNullable<MacroRunInit["docx"]>["selection"]>
 
 export interface MacroWordModel {
 	// Host globals and built-ins of the Word host, by lower-case name (MacroVmOptions.natives).
