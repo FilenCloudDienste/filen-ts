@@ -25,7 +25,12 @@ function ChatDetailPage() {
 	}, [resolvedUuid])
 
 	if (chat === undefined) {
-		return <ChatsPlaceholder loading={chatsQuery.isPending} />
+		return (
+			<ChatsPlaceholder
+				loading={chatsQuery.isPending}
+				loadingFetchStatus={chatsQuery.fetchStatus}
+			/>
+		)
 	}
 
 	return <MessageThread chat={chat} />

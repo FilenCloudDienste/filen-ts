@@ -1,9 +1,20 @@
-import { Fragment, useEffect, useId, useRef, useState, type CSSProperties, type ReactNode } from "react"
+import {
+	Fragment,
+	useEffect,
+	useEffectEvent,
+	useId,
+	useLayoutEffect,
+	useRef,
+	useState,
+	type CSSProperties,
+	type ReactNode,
+	type RefObject
+} from "react"
 import { useTranslation } from "react-i18next"
 import { useNavigate, useRouterState } from "@tanstack/react-router"
 import type { Options } from "react-hotkeys-hook"
 import { defaultRangeExtractor } from "@tanstack/virtual-core"
-import { useVirtualList, type VirtualItem } from "@/lib/virtualList"
+import { useVirtualList, type VirtualItem, type Virtualizer } from "@/lib/virtualList"
 import { useShallow } from "zustand/shallow"
 import { SearchIcon, MessagesSquareIcon, SquarePenIcon, ChevronDownIcon } from "lucide-react"
 import type { Chat } from "@filen/sdk-rs"
@@ -93,6 +104,8 @@ export function ChatsSidebar() {
 	const [search, setSearch] = useState("")
 	const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null)
 	const headerRef = useRef<HTMLDivElement | null>(null)
+	const virtualizerRef = useRef<Virtualizer<HTMLDivElement, Element> | null>(null)
+	const openUuidRef = useRef(selectedUuid)
 
 	const allChats = chatsQuery.data ?? []
 	// A 1:1 whose sole other participant is blocked drops out of the list entirely (mobile parity); the
@@ -154,6 +167,26 @@ export function ChatsSidebar() {
 			useChatsSelectionStore.getState().removeFromSelection(toRemove)
 		}
 	}, [selectableChatUuidsSignature])
+
+	// A plain click stores its conversation as the selection before it navigates. A conversation opened any other way (a
+	// key, a new chat, browser history) takes that selection over from the one it replaces, or every command would still
+	// act on the old one. Several selected, or one that was not open, were picked on purpose and stay.
+	const moveSelectionToOpenChat = useEffectEvent(() => {
+		const previousUuid = openUuidRef.current
+
+		openUuidRef.current = selectedUuid
+
+		const { selectedChats, setSelectedChats } = useChatsSelectionStore.getState()
+
+		if (previousUuid !== selectedUuid && selectedChats.length === 1 && selectedChats[0]?.uuid === previousUuid) {
+			setSelectedChats(listChats.filter(chat => chat.uuid === selectedUuid))
+		}
+	})
+
+	// Before paint, so the old row never shows the multi-selection ring.
+	useLayoutEffect(() => {
+		moveSelectionToOpenChat()
+	}, [selectedUuid])
 
 	// Def in features/chats/lib/keymap.ts. Browser default for mod+a is "select all page text" — must
 	// preventDefault or the native selection would visibly compete with the row selection. Scoped to the
@@ -247,10 +280,20 @@ export function ChatsSidebar() {
 		}
 	}
 
+	// Focus stays where it is, so the row a key opens is scrolled to by hand (not in a closed drawer, which has no size).
 	function openAdjacent(uuid: string | null): void {
-		if (uuid !== null) {
-			void navigate({ to: "/chats/$uuid", params: { uuid } })
+		if (uuid === null) {
+			return
 		}
+
+		if (panelVisible) {
+			virtualizerRef.current?.scrollToIndex(
+				list.items.findIndex(item => item.key === uuid),
+				{ align: "auto" }
+			)
+		}
+
+		void navigate({ to: "/chats/$uuid", params: { uuid } })
 	}
 
 	function hasUnread(chat: Chat): boolean {
@@ -491,6 +534,7 @@ export function ChatsSidebar() {
 						onAction={dialogHost.openChatDialog}
 						onPointerSelect={selection.handlePointerSelect}
 						onToggleSelect={selection.toggleAt}
+						virtualizerRef={virtualizerRef}
 					/>
 				</div>
 				{/* Bottom-anchored floating selection bar — overlays the scroll container, replacing
@@ -530,6 +574,8 @@ export interface ChatsVirtualListProps {
 	onAction: (kind: ChatActionDialogKind, chat: Chat) => void
 	onPointerSelect: ListPointerSelection["handlePointerSelect"]
 	onToggleSelect: ListPointerSelection["toggleAt"]
+	// Filled with the list's engine, to scroll to an index of `items`.
+	virtualizerRef?: RefObject<Virtualizer<HTMLDivElement, Element> | null>
 }
 
 // A section's disclosure: a plain <button> with its own aria-expanded, controlling the section's listbox while
@@ -596,7 +642,8 @@ export function ChatsVirtualList({
 	blocked,
 	onAction,
 	onPointerSelect,
-	onToggleSelect
+	onToggleSelect,
+	virtualizerRef
 }: ChatsVirtualListProps) {
 	const baseId = useId()
 	const rowHandlers = useListRowHandlers({
@@ -624,6 +671,18 @@ export function ChatsVirtualList({
 			return missing.length === 0 ? indexes : [...missing, ...indexes].sort((a, b) => a - b)
 		}
 	})
+
+	useLayoutEffect(() => {
+		if (virtualizerRef === undefined) {
+			return
+		}
+
+		virtualizerRef.current = list.handle
+
+		return () => {
+			virtualizerRef.current = null
+		}
+	}, [list.handle, virtualizerRef])
 
 	if (fallback !== null) {
 		return fallback

@@ -25,12 +25,12 @@ function ChatsIndexPage() {
 	const chatsQuery = useChats()
 	const accountQuery = useAccountQuery()
 	// Same query the sidebar enables, so no extra request; waited on so a blocked 1:1 is never reopened.
-	const contactsPending = useContactsQuery({ enabled: true }).isPending
+	const contactsQuery = useContactsQuery({ enabled: true })
 	const blocked = useBlockedUsers(true)
 	const target = chatsIndexRedirectTarget({
 		storedUuid,
 		chats: chatsQuery.data,
-		pending: chatsQuery.isPending || accountQuery.isPending || contactsPending,
+		pending: chatsQuery.isPending || accountQuery.isPending || contactsQuery.isPending,
 		currentUserId: accountQuery.data?.id,
 		blocked
 	})
@@ -41,5 +41,13 @@ function ChatsIndexPage() {
 		}
 	}, [target, navigate])
 
-	return <ChatsPlaceholder loading={target !== null} />
+	// Only a query without data waits for the connection; a held one refetching is paused offline too.
+	const paused = [chatsQuery, accountQuery, contactsQuery].some(query => query.isPending && query.fetchStatus === "paused")
+
+	return (
+		<ChatsPlaceholder
+			loading={target !== null}
+			loadingFetchStatus={paused ? "paused" : "idle"}
+		/>
+	)
 }
