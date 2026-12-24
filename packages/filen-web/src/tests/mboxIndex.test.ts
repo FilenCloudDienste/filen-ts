@@ -75,6 +75,14 @@ describe("isSeparator", () => {
 		expect(isSeparator(encode("From the start of a line"))).toBe(false)
 		expect(isSeparator(encode("From: a@x Mon Nov 16 09:14:00 2026"))).toBe(false)
 	})
+
+	it("takes an obscured address, a second zone word and an empty sender", () => {
+		expect(isSeparator(encode("From guido at python.org  Mon Jan  1 10:00:00 2024"))).toBe(true)
+		expect(isSeparator(encode("From x@y.fr Wed Aug  2 00:39:12 MET DST 1995"))).toBe(true)
+		expect(isSeparator(encode("From  Tue Nov 06 12:30:00 1967"))).toBe(true)
+		expect(isSeparator(encode("From me at home, on Monday"))).toBe(false)
+		expect(isSeparator(encode("From "))).toBe(false)
+	})
 })
 
 describe("MboxScanner", () => {
@@ -108,6 +116,67 @@ describe("MboxScanner", () => {
 		expect(scanner.span(1)?.start).toBe(text.indexOf(SEP("b")))
 		expect(reader.reads.every(([start]) => start % SCAN_BYTES === 0)).toBe(true)
 		expect(new Set(reader.reads.map(([start]) => start)).size).toBe(reader.reads.length)
+	})
+
+	const bare = (subject: string): string => `From \r\nSubject: ${subject}\r\n\r\nbody\r\n\r\n`
+
+	it("starts a message at a bare From line a header field follows, whose field is captured", async () => {
+		const text = `${bare("one")}${SEP("a@x")}\r\nSubject: two\r\n\r\nbody\r\n\r\n${bare("three")}${bare("four")}`
+		const scanner = await scanAll(encode(text))
+
+		expect(scanner.state()).toMatchObject({ count: 4, complete: true })
+		expect([0, 1, 2, 3].map(index => scanner.span(index)?.start)).toEqual([
+			0,
+			text.indexOf("From a@x"),
+			text.indexOf("From \r\nSubject: three"),
+			text.indexOf("From \r\nSubject: four")
+		])
+		expect(scanner.takeCaptured().map(({ block }) => decode(block))).toEqual([
+			"Subject: one\r\n",
+			"Subject: two\r\n",
+			"Subject: three\r\n",
+			"Subject: four\r\n"
+		])
+	})
+
+	it("keeps a bare From line as body text before prose, a blank line or the file's end", async () => {
+		const head = `${SEP("a@x")}\nSubject: one\n\nbody\n\n`
+
+		for (const tail of ["From \nthe start: of a line\n", "From \n\nSubject: quoted\n", "From \n", "From ", "From \r"]) {
+			const bytes = encode(head + tail)
+			const scanner = await scanAll(bytes)
+
+			expect(scanner.state()).toMatchObject({ count: 1, complete: true })
+			expect(scanner.span(0)).toEqual({ start: 0, end: bytes.length })
+		}
+	})
+
+	it("holds a bare From line wherever a stretch ends", () => {
+		const text = `${bare("one")}${bare("two")}`
+		const bytes = encode(text)
+		const second = text.lastIndexOf("From ")
+
+		for (let cut = second; cut <= second + bare("two").length; cut++) {
+			const scanner = new MboxScanner(bytes.length)
+
+			scanner.feed(bytes.subarray(0, cut), 0)
+			scanner.feed(bytes.subarray(cut), cut)
+
+			expect(scanner.state()).toMatchObject({ count: 2, complete: true })
+			expect(scanner.span(1)).toEqual({ start: second, end: bytes.length })
+			expect(scanner.takeCaptured().map(({ block }) => decode(block))).toEqual(["Subject: one\r\n", "Subject: two\r\n"])
+		}
+	})
+
+	it("ends the last kept message at the bare From line past the cap", () => {
+		const one = "From \nA: b\n\n"
+		const bytes = encode(one.repeat(MAX_MESSAGES + 5))
+		const scanner = new MboxScanner(bytes.length)
+
+		scanner.feed(bytes, 0)
+
+		expect(scanner.state()).toMatchObject({ count: MAX_MESSAGES, capped: true, complete: false })
+		expect(scanner.span(MAX_MESSAGES - 1)?.end).toBe(MAX_MESSAGES * one.length)
 	})
 
 	it("scans only as far as asked", async () => {

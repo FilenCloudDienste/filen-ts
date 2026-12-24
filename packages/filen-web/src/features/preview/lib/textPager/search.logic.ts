@@ -289,18 +289,6 @@ class UnitWalker {
 	}
 }
 
-function countChar(text: string, char: string, from: number, to: number): number {
-	let count = 0
-	let at = text.indexOf(char, from)
-
-	while (at !== -1 && at < to) {
-		count++
-		at = text.indexOf(char, at + 1)
-	}
-
-	return count
-}
-
 export function searchPattern(query: string, caseSensitive: boolean): RegExp {
 	return new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), caseSensitive ? "gu" : "giu")
 }
@@ -352,12 +340,19 @@ export async function searchText(options: SearchOptions): Promise<SearchEnd> {
 		const walker = new UnitWalker([kept, { base, bytes }], encoding)
 		// Units before `text`: the carry's.
 		const offset = carry.length
-		let counted = 0
 		let breaks = lines
+		// The first line break of `text` not counted yet, else -1: each is looked for once, whatever the matches.
+		let nextBreak = text.indexOf(newline)
+
+		const countBreaks = (to: number): void => {
+			while (nextBreak !== -1 && nextBreak < to) {
+				breaks++
+				nextBreak = text.indexOf(newline, nextBreak + 1)
+			}
+		}
 
 		const take = (index: number): boolean => {
-			breaks += countChar(text, newline, counted, Math.max(counted, index - offset))
-			counted = Math.max(counted, index - offset)
+			countBreaks(index - offset)
 
 			return matches.push(walker.to(index), breaks + 1)
 		}
@@ -379,7 +374,8 @@ export async function searchText(options: SearchOptions): Promise<SearchEnd> {
 			}
 		}
 
-		lines = breaks + countChar(text, newline, counted, text.length)
+		countBreaks(text.length)
+		lines = breaks
 
 		if (signal.aborted) {
 			return "stopped"

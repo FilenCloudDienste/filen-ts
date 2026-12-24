@@ -17,8 +17,11 @@ const MAILBOX = new TextEncoder().encode(
 )
 type Progress = (searched: number, found: readonly number[]) => void
 
-const { opened, failed, broken, restart, view, searching, rowsOf } = vi.hoisted(() => ({
+const { opened, reads, gate, failed, broken, restart, view, searching, rowsOf } = vi.hoisted(() => ({
 	opened: { current: [] as string[] },
+	// The messages asked for, and what the session's reads wait for (each still stopped by its signal).
+	reads: { current: [] as number[] },
+	gate: { current: null as Promise<null> | null },
 	failed: { current: [] as unknown[] },
 	broken: { current: false },
 	restart: { current: false },
@@ -45,8 +48,21 @@ vi.mock("@/features/preview/hooks/useTextPagerSession", async () => {
 			cached: { size: MAILBOX.length, read },
 			scan: {
 				size: MAILBOX.length,
-				scan: (start: number, end: number) =>
-					broken.current ? Promise.reject(new RangeError("port lost")) : Promise.resolve(read(start, end))
+				scan: (start: number, end: number, signal: AbortSignal) => {
+					if (broken.current) return Promise.reject(new RangeError("port lost"))
+					if (gate.current === null) return Promise.resolve(read(start, end))
+
+					const open = gate.current
+
+					return new Promise<Uint8Array<ArrayBuffer>>((resolve, reject) => {
+						signal.addEventListener("abort", () => {
+							reject(new DOMException("stopped", "AbortError"))
+						})
+						void open.then(() => {
+							resolve(read(start, end))
+						})
+					})
+				}
 			},
 			parse: readHeaderSummary
 		})
@@ -74,7 +90,11 @@ vi.mock("@/features/preview/hooks/useTextPagerSession", async () => {
 		},
 		mboxStopSearch: () => undefined,
 		mboxStop: () => undefined,
-		mboxMessage: (at: number) => session.message(at)
+		mboxMessage: (at: number) => {
+			reads.current.push(at)
+
+			return session.message(at)
+		}
 	}
 
 	return {
@@ -126,6 +146,8 @@ const { MailboxViewer } = await import("@/features/preview/components/mailboxVie
 afterEach(() => {
 	cleanup()
 	broken.current = false
+	gate.current = null
+	reads.current = []
 	failed.current = []
 	view.current = Number.POSITIVE_INFINITY
 	searching.current = null
@@ -315,6 +337,99 @@ describe("MailboxViewer", () => {
 		row.focus()
 
 		expect(document.activeElement).toBe(row)
+	})
+
+	const FAILED = "The message could not be read."
+	// Holds the message reads until released.
+	const hold = (): (() => Promise<void>) => {
+		const held = Promise.withResolvers<null>()
+
+		gate.current = held.promise
+
+		return async () => {
+			await act(async () => {
+				held.resolve(null)
+				await new Promise(resolve => setTimeout(resolve, 0))
+			})
+		}
+	}
+	// Lets every reply that is not held arrive.
+	const settle = async (): Promise<void> => {
+		await act(async () => {
+			await new Promise(resolve => setTimeout(resolve, 0))
+		})
+	}
+
+	it("reads a message once however often its row is clicked, while it loads and once it shows", async () => {
+		mount()
+
+		const row = await screen.findByText("One")
+		const release = hold()
+
+		fireEvent.click(row)
+		fireEvent.click(row)
+		await settle()
+
+		expect(screen.queryByText(FAILED)).toBeNull()
+		expect(reads.current).toEqual([0])
+
+		await release()
+		expect(screen.getByText(`message ${ITEM.data.uuid}#msg0`)).toBeTruthy()
+
+		fireEvent.click(row)
+		await settle()
+
+		expect(screen.getByText(`message ${ITEM.data.uuid}#msg0`)).toBeTruthy()
+		expect(reads.current).toEqual([0])
+	})
+
+	it("ignores a replaced open's reply when its message is opened again after going back", async () => {
+		mount()
+
+		const row = await screen.findByText("One")
+		const release = hold()
+
+		fireEvent.click(row)
+		fireEvent.click(screen.getByRole("button", { name: "Back to the messages" }))
+		fireEvent.click(row)
+		await settle()
+
+		expect(screen.queryByText(FAILED)).toBeNull()
+
+		await release()
+		expect(screen.getByText(`message ${ITEM.data.uuid}#msg0`)).toBeTruthy()
+	})
+
+	it("ignores a replaced open's reply when its message is opened again after another", async () => {
+		mount()
+
+		const row = await screen.findByText("One")
+		const release = hold()
+
+		fireEvent.click(row)
+		fireEvent.click(screen.getByText("Two"))
+		fireEvent.click(row)
+		await settle()
+
+		expect(screen.queryByText(FAILED)).toBeNull()
+
+		await release()
+		expect(screen.getByText(`message ${ITEM.data.uuid}#msg0`)).toBeTruthy()
+	})
+
+	it("reads a message that failed again when its row is clicked again", async () => {
+		mount()
+
+		const row = await screen.findByText("One")
+
+		broken.current = true
+		fireEvent.click(row)
+		expect(await screen.findByText(FAILED)).toBeTruthy()
+
+		broken.current = false
+		fireEvent.click(row)
+		expect(await screen.findByText(`message ${ITEM.data.uuid}#msg0`)).toBeTruthy()
+		expect(reads.current).toEqual([0, 0])
 	})
 
 	it("hands a failed read to the error state", async () => {

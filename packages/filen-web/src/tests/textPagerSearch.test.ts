@@ -144,6 +144,25 @@ describe("textPager search", () => {
 		expect(last.matches.at(0)?.line).toBe(300_000)
 	})
 
+	it("looks for a stretch's line breaks once, whatever the number of matches", async () => {
+		const bytes = utf8(`ab\n${"ab ".repeat(MATCH_CAP - 2)}\nab`)
+		const indexOf = vi.spyOn(String.prototype, "indexOf")
+		let lookups: number
+		let found: { end: SearchEnd; matches: MatchList }
+
+		try {
+			found = await search(bytes, "ab")
+			lookups = indexOf.mock.calls.filter(([char]) => char === "\n").length
+		} finally {
+			indexOf.mockRestore()
+		}
+
+		// One a break, and one that finds no more.
+		expect(lookups).toBe(3)
+		expect(found.end).toBe("done")
+		expect([0, 1, MATCH_CAP - 2, MATCH_CAP - 1].map(index => found.matches.at(index)?.line)).toEqual([1, 2, 2, 3])
+	})
+
 	it("searches UTF-16 with exact offsets", async () => {
 		const text = "x\nfind 😀 find"
 		const bytes = new Uint8Array(2 + text.length * 2)

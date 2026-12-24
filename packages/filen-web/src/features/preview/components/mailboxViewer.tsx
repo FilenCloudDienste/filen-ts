@@ -356,13 +356,19 @@ function MailboxReader({ item, pager, fail }: { item: DriveItem; pager: TextPage
 	}, [back])
 
 	const open = (index: number): void => {
-		setOpened({ status: "pending", index })
+		// Already loading or shown: nothing to read. One that failed is read again.
+		if (opened?.index === index && opened.status !== "failed") return
+
+		const mine: Opened = { status: "pending", index }
+
+		setOpened(mine)
 		pager
 			.run(async (remote): Promise<MboxMessage> => await remote.mboxMessage(index))
 			.then(
 				message => {
+					// By request, not index: a replaced open of the same message answers "missing".
 					setOpened(current =>
-						current?.index !== index
+						current !== mine
 							? current
 							: message.status === "ok"
 								? { status: "ok", index, blob: new Blob([message.bytes], { type: "message/rfc822" }) }
@@ -371,7 +377,7 @@ function MailboxReader({ item, pager, fail }: { item: DriveItem; pager: TextPage
 				},
 				(e: unknown) => {
 					log.error("preview", "reading a mailbox message failed", e)
-					setOpened(current => (current?.index === index ? { status: "failed", index } : current))
+					setOpened(current => (current === mine ? { status: "failed", index } : current))
 				}
 			)
 	}

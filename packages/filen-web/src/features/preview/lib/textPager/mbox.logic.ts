@@ -5,7 +5,8 @@ import { readStretches, type PagerScanSource } from "@/features/preview/lib/text
 // viewer.
 //
 // A message starts at a "From " line at the file's start or after a blank line, whose shape is a separator's (a sender,
-// then an asctime date, as mutt checks: a body line "From …" a writer did not quote stays body text). Content-Length is
+// then an asctime date, much as mutt checks: a body line "From …" a writer did not quote stays body text). Some
+// Thunderbird versions wrote "From " alone: that is a separator only when a header field follows it. Content-Length is
 // never honoured: a sender can set it to swallow the messages after it.
 //
 // Bounds: starts are kept 8 bytes a message, at most MAX_MESSAGES (then the count is "capped" and the last message ends
@@ -25,9 +26,10 @@ const CR = 0x0d
 const FROM = [0x46, 0x72, 0x6f, 0x6d, 0x20] // "From "
 // The part of a "From " line its shape is judged on.
 const SEPARATOR_PROBE = 1024
-// "From <sender> [Www[,]] Mmm dd hh:mm[:ss] [zone] yyyy", the sender plain or quoted. Linear: no nested repeats.
+// "From <sender> [Www[,]] Mmm dd hh:mm[:ss] [zone [zone]] yyyy", the sender plain, quoted, obscured ("user at host") or
+// left out. Linear: no nested repeats.
 const SEPARATOR =
-	/^From (?:"[^"]*"\S*|\S+)[ \t]+(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun),?[ \t]+)?(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[ \t]+\d{1,2}[ \t]+\d{1,2}:\d{2}(?::\d{2})?[ \t]+(?:(?:[A-Z]{1,5}|[+-]\d{4})[ \t]+)?\d{4}/
+	/^From (?:(?:"[^"]*"\S*|\S+)(?: at \S+)?)?[ \t]+(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun),?[ \t]+)?(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[ \t]+\d{1,2}[ \t]+\d{1,2}:\d{2}(?::\d{2})?[ \t]+(?:(?:[A-Z]{1,5}|[+-]\d{4})[ \t]+(?:[A-Z]{1,5}[ \t]+)?)?\d{4}/
 
 export interface MboxCount {
 	readonly count: number
@@ -60,6 +62,18 @@ export function isSeparator(line: Uint8Array): boolean {
 	return SEPARATOR.test(text)
 }
 
+// Whether a line is "From " alone: `bytes` its first bytes, `length` its whole length.
+function isBareFrom(bytes: Uint8Array, length: number): boolean {
+	return startsFrom(bytes, 0) && (length === FROM.length || (length === FROM.length + 1 && bytes[FROM.length] === CR))
+}
+
+// Whether a line starts with a header field's name and its colon.
+function isField(line: Uint8Array): boolean {
+	const colon = line.findIndex(byte => byte === 0x3a || byte <= 0x20 || byte >= 0x7f)
+
+	return colon > 0 && line[colon] === 0x3a
+}
+
 // A header line naming a field a list row shows.
 function isRowField(line: Uint8Array): boolean {
 	let name = ""
@@ -87,6 +101,8 @@ export class MboxScanner {
 	private frontier = 0
 	// Whether the line before the frontier was blank (true at the file's start).
 	private blank = true
+	// Where the line before the frontier starts, when it could be a bare separator: the next line settles it.
+	private bare: number | null = null
 	private ended = false
 	private full = false
 	// Where the message after the last kept one starts, once the cap is reached.
@@ -165,15 +181,25 @@ export class MboxScanner {
 		this.starts[this.found++] = offset
 	}
 
+	// A message starts at `offset`: its header block is captured from the next line on.
+	private begin(offset: number): void {
+		this.finishHeader()
+		this.record(offset)
+
+		if (!this.ended) this.header = { index: this.found - 1, parts: [], length: 0, seen: 0, keeping: false }
+	}
+
 	// One line: `bytes` its first bytes (up to HEADER_BYTES, no line break), `length` its whole length.
 	private line(bytes: Uint8Array, start: number, length: number): void {
 		const empty = length === 0 || (length === 1 && bytes[0] === CR)
 
-		if (this.blank && startsFrom(bytes, 0) && isSeparator(bytes)) {
-			this.finishHeader()
-			this.record(start)
+		// The bare "From " line before this one starts a message whose first header line this is.
+		if (this.bare !== null && isField(bytes)) this.begin(this.bare)
 
-			if (!this.ended) this.header = { index: this.found - 1, parts: [], length: 0, seen: 0, keeping: false }
+		this.bare = this.blank && isBareFrom(bytes, length) ? start : null
+
+		if (this.blank && startsFrom(bytes, 0) && isSeparator(bytes)) {
+			this.begin(start)
 		} else if (this.header !== null) {
 			const header = this.header
 
