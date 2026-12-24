@@ -7,13 +7,10 @@ import secureStore from "@/lib/secureStore"
 import { setIntlLanguage } from "@/lib/time"
 import { SUPPORTED_LANGUAGES } from "@/locales/languages"
 import { DEFAULT_LANGUAGE, LANGUAGE_SECURE_STORE_KEY, type Language } from "@/lib/language"
+import { isSupportedLanguage, resolveLanguage } from "@filen/shared/languages"
 
 import { en } from "@/locales/en"
 import { CATALOG_LOADERS } from "@/locales/catalogs"
-
-function isSupportedLanguage(value: string | null | undefined): value is Language {
-	return value !== null && value !== undefined && (SUPPORTED_LANGUAGES as readonly string[]).includes(value)
-}
 
 // Catalogs i18next resolves `lang` through besides `en`: itself plus its supported base language
 // (zh-TW → zh), mirroring toResolveHierarchy under the unchanged supportedLngs.
@@ -86,7 +83,9 @@ export async function getInitialLanguage(): Promise<Language> {
 		return "pt-BR"
 	}
 
-	return DEFAULT_LANGUAGE
+	// The shared resolver reads the tag's own subtags: Norwegian arrives as nb/nn for the "no" catalog, and
+	// Android before 15 reports Indonesian as languageCode "in" next to the tag "id-ID".
+	return (deviceTag ? resolveLanguage([deviceTag], SUPPORTED_LANGUAGES) : null) ?? DEFAULT_LANGUAGE
 }
 
 export async function initI18n(): Promise<void> {

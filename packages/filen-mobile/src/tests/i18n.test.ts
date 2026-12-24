@@ -238,6 +238,22 @@ describe("getInitialLanguage", () => {
 		expect(result).toBe("pt-BR")
 	})
 
+	it.each([
+		["Norwegian Bokmål", { languageCode: "nb", languageTag: "nb-NO" }, "no"],
+		["Norwegian Nynorsk", { languageCode: "nn", languageTag: "nn-NO" }, "no"],
+		["generic Norwegian reported as Bokmål", { languageCode: "nb", languageTag: "no-NO" }, "no"],
+		["Indonesian under its obsolete ISO code", { languageCode: "in", languageTag: "id-ID" }, "id"],
+		["unsupported Arabic", { languageCode: "ar", languageTag: "ar" }, "en"],
+		["unsupported regional Arabic", { languageCode: "ar", languageTag: "ar-SA" }, "en"]
+	])("resolves %s from the language tag when the bare code has no catalog", async (_label, locale, expected) => {
+		mockSecureStoreGet.mockResolvedValue(null)
+		mockGetLocales.mockReturnValue([locale])
+
+		const result = await getInitialLanguage()
+
+		expect(result).toBe(expected)
+	})
+
 	it("does not regress bare-code languages — a de-DE device still resolves to de", async () => {
 		mockSecureStoreGet.mockResolvedValue(null)
 		mockGetLocales.mockReturnValue([{ languageCode: "de", languageTag: "de-DE" }])
