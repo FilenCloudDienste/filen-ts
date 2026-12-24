@@ -119,7 +119,8 @@ const ESTIMATE_SECONDS = 4
 const FIRST_PACKET_BYTES = 16 * 1024 * 1024
 // How far before a dropped packet's unit it is read again from where the unit alone does not give it.
 const REREAD_BACKOFF_BYTES = 1024 * 1024
-// How far before a target the key search first looks, doubled while no key is found.
+// How far before a target the key search first looks, doubled while no key is found; also how far back the index is
+// asked where the track has nothing at or before the target from the position it gave.
 const KEY_BACKOFF_SECONDS = 2
 
 interface Run {
@@ -199,6 +200,8 @@ export class PacketDemuxer implements Demuxer {
 	private readonly mimeType: string
 	private readonly runs: Run[] = []
 	private readonly mutex = new Mutex()
+	// Per track, a position from which on the file holds none of its packets, once a read reached the file's end without one.
+	private readonly ends = new Map<number, number>()
 	private clock = 0
 	private offset: number | null = null
 	// The header's duration, else the estimate; undefined until known.
@@ -568,6 +571,10 @@ export class PacketDemuxer implements Demuxer {
 	// read on from where it held a packet at or before the target, so when more than the kept budget lies before the
 	// margin past it, its packets at or before the target were dropped on the way and offered to the search's watch.
 	private async covering(reader: ContainerReader, track: number, target: number): Promise<Run> {
+		// Reading from here on gives nothing of `track` at or before the target. Kept beside the runs, since eviction may
+		// drop the start of the run that showed it.
+		let late = this.ends.get(track) ?? Infinity
+
 		for (let jumps = 0; ;) {
 			// Out of jumps with nothing at or before the target: read forward from the data's start.
 			const best = this.bestRun(track, target) ?? (jumps >= MAX_JUMPS ? this.runAt(reader.dataStart) : null)
@@ -575,7 +582,7 @@ export class PacketDemuxer implements Demuxer {
 			if (best !== null) {
 				const span = PacketDemuxer.span(best, track)
 
-				if (best.done || (span !== null && span.last > target + REORDER_MARGIN_SECONDS)) {
+				if (this.exhausted(best, track) || (span !== null && span.last > target + REORDER_MARGIN_SECONDS)) {
 					return best
 				}
 
@@ -590,20 +597,45 @@ export class PacketDemuxer implements Demuxer {
 
 			jumps++
 
-			const position = await this.locate(reader, track, target)
+			const position = await this.locate(reader, track, target, late)
 			const run = this.runAt(position)
 
-			while (!run.done && PacketDemuxer.span(run, track) === null) {
+			while (
+				!this.exhausted(run, track) &&
+				(run.next < late || position <= reader.dataStart) &&
+				PacketDemuxer.span(run, track) === null
+			) {
 				await this.advance(reader, run)
 			}
 
 			const span = PacketDemuxer.span(run, track)
 
+			if (span !== null && span.first <= target) {
+				continue
+			}
+
+			const from = Math.min(position, run.start)
+
+			late = Math.min(late, from)
+
+			// Without a packet of any track, the position is as likely a wrong one as the end of the data: it says nothing about
+			// the track, and a later run must not take the stretch over as read.
+			if (run.packets.length === 0 && position > reader.dataStart) {
+				this.runs.splice(this.runs.indexOf(run), 1)
+			} else if (span === null && this.exhausted(run, track)) {
+				this.ends.set(track, Math.min(from, this.ends.get(track) ?? Infinity))
+			}
+
 			// The data's start is already past the target: nothing earlier exists.
-			if ((span === null || span.first > target) && position <= reader.dataStart) {
+			if (position <= reader.dataStart) {
 				return run
 			}
 		}
+	}
+
+	// Whether reading `run` on gives no more packets of `track`.
+	private exhausted(run: Run, track: number): boolean {
+		return run.done || run.next >= (this.ends.get(track) ?? Infinity)
 	}
 
 	// The run with the latest first packet of `track` at or before `target`.
@@ -649,16 +681,31 @@ export class PacketDemuxer implements Demuxer {
 		return duration === null || duration <= 0 || size === null ? null : (size - reader.dataStart) / duration
 	}
 
+	// The index's position for `target`, or an earlier entry's where that is not before `late` (an index names key pictures,
+	// and the sound at one's time may lie before it in the file, or have ended).
+	private async indexed(reader: ContainerReader, target: number, late: number, offset: number): Promise<number | null> {
+		// Counted back from the file's end where the target lies past it (the last packet is asked for at Infinity).
+		const from = Math.min(target, offset + (this.knownDuration ?? 0))
+		let position = (await reader.indexedPosition?.(target)) ?? null
+
+		for (let back = KEY_BACKOFF_SECONDS; position !== null && position > reader.dataStart && position >= late; back *= 2) {
+			position = from - back > offset ? ((await reader.indexedPosition?.(from - back)) ?? null) : reader.dataStart
+		}
+
+		return position
+	}
+
 	// Where to start reading for `target`: the index's position, else an interpolation between the nearest known
-	// positions around it (the data's start and end, and every run read so far), resynced to a unit boundary.
-	private async locate(reader: ContainerReader, track: number, target: number): Promise<number> {
-		const indexed = (await reader.indexedPosition?.(target)) ?? null
+	// positions around it (the data's start and end, and every run read so far), resynced to a unit boundary. Before
+	// `late`, unless that is where the data or the nearest run before the target starts.
+	private async locate(reader: ContainerReader, track: number, target: number, late: number): Promise<number> {
+		const offset = await this.timeOffset(reader)
+		const indexed = await this.indexed(reader, target, late, offset)
 
 		if (indexed !== null) {
 			return indexed
 		}
 
-		const offset = await this.timeOffset(reader)
 		const size = this.input._reader.fileSize ?? reader.dataStart
 		let low = { pos: reader.dataStart, pts: offset }
 		let high = { pos: size, pts: offset + (this.knownDuration ?? 0) }
@@ -681,10 +728,10 @@ export class PacketDemuxer implements Demuxer {
 			return low.pos
 		}
 
-		const estimate = Math.floor(low.pos + ((target - low.pts) / (high.pts - low.pts)) * (high.pos - low.pos))
+		const estimate = Math.floor(low.pos + Math.min(1, (target - low.pts) / (high.pts - low.pts)) * (high.pos - low.pos))
 
 		// A little before the estimate, so a unit boundary found after it still comes before the target; further back
-		// while the boundary found is the known point after the target.
+		// while the boundary found is not before the known point after the target.
 		for (let back = SEEK_BACKOFF_BYTES; ; back *= 4) {
 			const guess = estimate - back
 
@@ -694,7 +741,7 @@ export class PacketDemuxer implements Demuxer {
 
 			const synced = await reader.resync(guess)
 
-			if (synced !== null && synced < high.pos) {
+			if (synced !== null && synced < Math.min(high.pos, late)) {
 				return synced
 			}
 		}
@@ -848,9 +895,9 @@ export class PacketDemuxer implements Demuxer {
 		return PacketDemuxer.later(watch.found, PacketDemuxer.latest(whole, track, target, true))
 	}
 
-	// Reads `run` on until it holds a packet of `track` past `limit` or reaches the end of the file.
+	// Reads `run` on until it holds a packet of `track` past `limit` or no more of them follow.
 	private async readPast(reader: ContainerReader, run: Run, track: number, limit: number): Promise<void> {
-		while (!run.done && (PacketDemuxer.span(run, track)?.last ?? -Infinity) <= limit) {
+		while (!this.exhausted(run, track) && (PacketDemuxer.span(run, track)?.last ?? -Infinity) <= limit) {
 			await this.advance(reader, run)
 		}
 	}

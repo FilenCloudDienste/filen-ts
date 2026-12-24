@@ -176,6 +176,113 @@ function inputOver(reader: ContainerReader, size: number): Input {
 	return new Input({ formats: [new FakeFormat(reader)], source: new BufferSource(new Uint8Array(size)) })
 }
 
+describe("PacketDemuxer index", () => {
+	it("starts at an earlier entry where the track comes after the target at the indexed one", async () => {
+		const UNITS = 100_000
+		const KEY_UNITS = 500
+
+		// The second track's packets lie `lag` units before the first's of the same time.
+		for (const lag of [1, 700]) {
+			const reads: number[] = []
+			const shared = sharedUnits(UNITS, [1, 2])
+			const input = inputOver(
+				{
+					...shared,
+					readPackets: async pos => {
+						reads.push(pos)
+
+						const read = await shared.readPackets(pos)
+
+						return read === null
+							? null
+							: {
+									...read,
+									packets: read.packets.map(packet =>
+										packet.track === 2 ? { ...packet, pts: packet.pts + lag * 0.01 } : packet
+									)
+								}
+					},
+					// No position but the index's can be read from.
+					resync: () => Promise.resolve(null),
+					indexedPosition: t => Promise.resolve(Math.floor(Math.round(t * 100) / KEY_UNITS) * KEY_UNITS * SMALL_UNIT)
+				},
+				// Large enough that a far target is not read up to from the start.
+				64 * 1024 * 1024
+			)
+			const [first, second] = await input.getAudioTracks()
+			const pictures = new EncodedPacketSink(first ?? expect.unreachable())
+			const sound = new EncodedPacketSink(second ?? expect.unreachable())
+
+			await pictures.getFirstPacket()
+			expect((await pictures.getPacket(900))?.timestamp).toBeCloseTo(900, 6)
+			reads.length = 0
+
+			expect((await sound.getPacket(900))?.timestamp, String(lag)).toBeCloseTo(900, 6)
+			expect(reads.length, String(lag)).toBeLessThan(50)
+		}
+	})
+
+	it("finds the last packet of a track that ends before the target, reading little beyond the stretch after it", async () => {
+		const UNITS = 100_000
+		const KEY_UNITS = 500
+		// Bytes per unit, for a file large enough that a far target is not read up to from the start.
+		const STRIDE = 640
+
+		// How many units before the file's end the second track ends: within what the kept runs hold, and far beyond it.
+		for (const [tail, indexed] of [
+			[1000, true],
+			[20_000, true],
+			[1000, false],
+			[20_000, false]
+		] as const) {
+			const label = `${String(tail)} ${String(indexed)}`
+			const last = UNITS - tail - 1
+			const shared = sharedUnits(UNITS, [1, 2])
+			let reads = 0
+			const reader: ContainerReader = {
+				...shared,
+				readPackets: async pos => {
+					reads++
+
+					const read = await shared.readPackets((pos / STRIDE) * SMALL_UNIT)
+
+					return read === null
+						? null
+						: {
+								packets: read.packets
+									.filter(({ track, pts }) => track === 1 || pts < (last + 0.5) * 0.01)
+									.map(packet => ({ ...packet, unit: (packet.unit / SMALL_UNIT) * STRIDE })),
+								next: (read.next / SMALL_UNIT) * STRIDE
+							}
+				},
+				resync: pos => Promise.resolve(!indexed && pos < UNITS * STRIDE ? Math.ceil(pos / STRIDE) * STRIDE : null)
+			}
+			const input = inputOver(
+				indexed
+					? {
+							...reader,
+							indexedPosition: t =>
+								Promise.resolve(Math.floor(Math.min(UNITS - 1, Math.round(t * 100)) / KEY_UNITS) * KEY_UNITS * STRIDE)
+						}
+					: reader,
+				UNITS * STRIDE
+			)
+			const [, second] = await input.getAudioTracks()
+			const sound = new EncodedPacketSink(second ?? expect.unreachable())
+
+			await sound.getFirstPacket()
+			reads = 0
+
+			for (const time of [(UNITS - tail / 2) * 0.01, Infinity]) {
+				expect((await sound.getPacket(time))?.timestamp, label).toBeCloseTo(last * 0.01, 6)
+			}
+
+			// The stretch after the last packet takes tail / WINDOW_UNITS reads.
+			expect(reads, label).toBeLessThan((4 * tail) / WINDOW_UNITS + 50)
+		}
+	})
+})
+
 describe("PacketDemuxer eviction", () => {
 	it("never ends a track mid-way when the run it reads from is cut, however far one track lags the other", async () => {
 		const UNITS = 6000

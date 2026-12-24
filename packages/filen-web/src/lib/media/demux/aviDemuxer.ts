@@ -215,6 +215,8 @@ class AviReader implements ContainerReader {
 	// handed out, and where each read stopped.
 	private readonly checkpoints = new Map<number, AviState>()
 	private readonly checkpointOrder: number[] = []
+	// Those an index named that no read has started at yet: the index may be wrong.
+	private readonly unproven = new Set<number>()
 	private readonly initial: AviState
 	private keyIndex: KeyIndex | null | undefined
 
@@ -243,6 +245,7 @@ class AviReader implements ContainerReader {
 		}
 
 		this.checkpoints.set(pos, cloneState(state))
+		this.unproven.delete(pos)
 
 		if (this.checkpointOrder.length > MAX_CHECKPOINTS) {
 			// Every other one goes; the data's start and the one just kept stay.
@@ -256,6 +259,22 @@ class AviReader implements ContainerReader {
 
 			this.checkpointOrder.splice(0, this.checkpointOrder.length, ...kept)
 		}
+	}
+
+	// A position an index names, and the state it implies there.
+	private rememberIndexed(pos: number, state: AviState): void {
+		const proven = this.checkpoints.has(pos) && !this.unproven.has(pos)
+
+		this.remember(pos, state)
+
+		if (!proven) {
+			this.unproven.add(pos)
+		}
+	}
+
+	private forget(pos: number): void {
+		this.checkpoints.delete(pos)
+		this.checkpointOrder.splice(this.checkpointOrder.indexOf(pos), 1)
 	}
 
 	// Index in checkpointOrder of the latest position at or before `pos`, -1 for none.
@@ -409,6 +428,13 @@ class AviReader implements ContainerReader {
 
 			const index = chunkStream(id)
 			const track = index === null ? undefined : this.streams[index]
+
+			// No chunk where an index named one: whatever stands there would be read as a chunk's size.
+			if (at === checkpoint.pos && this.unproven.delete(at) && index === null) {
+				this.forget(at)
+
+				return at === pos ? null : this.readPackets(pos)
+			}
 
 			if (track !== undefined) {
 				const dataEnd = offset + 8 + size
@@ -756,7 +782,7 @@ class AviReader implements ContainerReader {
 			return this.dataStart
 		}
 
-		this.remember(position, {
+		this.rememberIndexed(position, {
 			ticks: Array.from(index.ticks.subarray(high * streams, (high + 1) * streams)),
 			timeline: freshTimeline(),
 			carry: new Map()
@@ -867,7 +893,7 @@ class AviReader implements ContainerReader {
 			ticks[track.index] = track === video ? key.tick : await this.ticksBefore(track, key.position, this.seconds(video, key.tick))
 		}
 
-		this.remember(key.position, { ticks, timeline: freshTimeline(), carry: new Map() })
+		this.rememberIndexed(key.position, { ticks, timeline: freshTimeline(), carry: new Map() })
 
 		return key.position
 	}

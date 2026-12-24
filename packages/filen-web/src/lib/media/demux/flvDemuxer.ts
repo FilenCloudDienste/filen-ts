@@ -57,18 +57,25 @@ function timestamp(bytes: Uint8Array, at: number): number {
 	return uint24(bytes, at + 4) + (bytes[at + 7] ?? 0) * 0x1000000
 }
 
-// The tag at `at` in `bytes` lines up: a known type, stream id 0, and (where it lies within `bytes`) a following
-// PreviousTagSize that names it.
-function plausibleTag(bytes: Uint8Array, at: number): boolean {
+// A known type and stream id 0 at `at`.
+function tagHeader(bytes: Uint8Array, at: number): boolean {
 	const type = bytes[at] ?? 0
-	const size = uint24(bytes, at + 1)
-	const end = at + TAG_HEADER_BYTES + size
 
-	if ((type !== 8 && type !== 9 && type !== 18) || uint24(bytes, at + 8) !== 0) {
+	return (type === 8 || type === 9 || type === 18) && uint24(bytes, at + 8) === 0
+}
+
+// The tag at `at` in `bytes` lines up: its header does, and a following PreviousTagSize names it. Where that lies past
+// `bytes`, no tag starts within the next 3 bytes: `at` would be in the PreviousTagSize before that one, whose zero
+// stream id reads as this one's. In a real tag, its own first data byte, not zero, is in their stream id.
+function plausibleTag(bytes: Uint8Array, at: number): boolean {
+	const size = TAG_HEADER_BYTES + uint24(bytes, at + 1)
+	const end = at + size
+
+	if (!tagHeader(bytes, at)) {
 		return false
 	}
 
-	return end + 4 > bytes.length || uint32(bytes, end) === TAG_HEADER_BYTES + size
+	return end + 4 > bytes.length ? ![1, 2, 3].some(ahead => tagHeader(bytes, at + ahead)) : uint32(bytes, end) === size
 }
 
 interface Head {

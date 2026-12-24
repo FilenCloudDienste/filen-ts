@@ -78,8 +78,9 @@ function metaData(duration: number, keyframes: { times: number[]; positions: num
 
 // An FLV of `frames` H.264 pictures (a key one every second, `pictureBytes` each) and an AAC frame per 1024 samples
 // at 48 kHz; with onMetaData's keyframe list when `indexed`. Without `timed`, neither onMetaData nor the closing
-// PreviousTagSize says how long it lasts (a crashed recording's).
-function flv(frames: number, pictureBytes: number, indexed: boolean, timed = true): Uint8Array {
+// PreviousTagSize says how long it lasts (a crashed recording's). With `soundFirst`, tags come in time order: the sound
+// up to a picture's time before it, so the first after it is later.
+function flv(frames: number, pictureBytes: number, indexed: boolean, timed = true, soundFirst = false): Uint8Array {
 	const header = [...text("FLV"), 1, 0x05, ...be(9, 4), 0, 0, 0, 0]
 	const body: number[][] = [tag(9, 0, [0x17, 0, 0, 0, 0, ...AVCC]), tag(8, 0, [0xaf, 0, 0x11, 0x90])]
 	const keys: { times: number[]; positions: number[] } = { times: [], positions: [] }
@@ -89,18 +90,23 @@ function flv(frames: number, pictureBytes: number, indexed: boolean, timed = tru
 		const ms = (frame * 1000) / FPS
 		const key = frame % KEY_EVERY === 0
 		const nal = [key ? 0x65 : 0x41, frame & 0xff, ...new Array<number>(pictureBytes).fill(frame & 0x7f)]
+		const sound: number[][] = []
+
+		while (audioMs <= ms) {
+			sound.push(tag(8, Math.round(audioMs), [0xaf, 1, 0x21, 0x10, 0x04]))
+			audioMs += (1024 * 1000) / 48000
+		}
+
+		if (soundFirst) {
+			body.push(...sound.splice(0))
+		}
 
 		if (key) {
 			keys.times.push(ms / 1000)
 			keys.positions.push(body.reduce((sum, part) => sum + part.length, 0))
 		}
 
-		body.push(tag(9, Math.round(ms), [key ? 0x17 : 0x27, 1, 0, 0, 0, ...be(nal.length, 4), ...nal]))
-
-		while (audioMs <= ms) {
-			body.push(tag(8, Math.round(audioMs), [0xaf, 1, 0x21, 0x10, 0x04]))
-			audioMs += (1024 * 1000) / 48000
-		}
+		body.push(tag(9, Math.round(ms), [key ? 0x17 : 0x27, 1, 0, 0, 0, ...be(nal.length, 4), ...nal]), ...sound)
 	}
 
 	const duration = timed ? frames / FPS : 0
@@ -286,6 +292,60 @@ describe("FLV demuxer", () => {
 
 		expect((await sink.getKeyPacket(55.9))?.timestamp).toBeCloseTo(55, 6)
 		expect(reads.reduce((sum, [start, end]) => sum + end - start, 0)).toBeLessThan(bytes.length / 4)
+	})
+
+	it("finds the sound at an indexed key picture's time without reading up to it from the start", async () => {
+		const bytes = flv(1500, 8 * 1024, true, true, true)
+		const reads: [number, number][] = []
+		const input = inputOf(bytes, reads)
+		const video = await sinkOf(input.getPrimaryVideoTrack())
+		const audio = await sinkOf(input.getPrimaryAudioTrack())
+
+		await video.getFirstPacket()
+		await audio.getFirstPacket()
+
+		for (const [seek, sound] of [
+			[55.9, 54.997],
+			[31.3, 30.997],
+			[43.5, 42.987]
+		] as const) {
+			const key = defined(await video.getKeyPacket(seek))
+
+			reads.length = 0
+
+			// The last sound tag at or before the key, just ahead of it in the file.
+			const packet = defined(await audio.getPacket(key.timestamp))
+			const next = defined(await audio.getNextPacket(packet))
+
+			expect(key.timestamp).toBe(Math.floor(seek))
+			expect(packet.timestamp).toBe(sound)
+			expect(next.timestamp).toBeGreaterThan(key.timestamp)
+			expect(
+				reads.reduce((sum, [start, end]) => sum + end - start, 0),
+				String(seek)
+			).toBeLessThan(1536 * 1024)
+		}
+	})
+
+	it("starts at no byte of a PreviousTagSize that reads like a tag's type", async () => {
+		// Pictures whose tags are 0x2009, 0x2008 and 0x2012 bytes, the types' own values: a tag starting at that last byte
+		// would have the next tag's zero stream id for its own and end past what a resync reads.
+		for (const low of [0x09, 0x08, 0x12]) {
+			const reads: [number, number][] = []
+			const sink = await sinkOf(inputOf(flv(1500, 0x2000 + low - 22, false), reads).getPrimaryVideoTrack())
+
+			await sink.getFirstPacket()
+			reads.length = 0
+
+			const key = defined(await sink.getKeyPacket(41.3))
+
+			expect([low, key.timestamp, key.type]).toEqual([low, 41, "key"])
+			expect((await sink.getNextPacket(key))?.timestamp).toBeCloseTo(41.04, 6)
+			expect(
+				reads.reduce((sum, [start, end]) => sum + end - start, 0),
+				String(low)
+			).toBeLessThan(1536 * 1024)
+		}
 	})
 
 	it("cuts PCM and Flash ADPCM sound into packets", async () => {

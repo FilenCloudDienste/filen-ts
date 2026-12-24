@@ -1078,3 +1078,64 @@ describe("AVI demuxer over several segments", () => {
 		expect(pictures.length).toBeLessThan(FRAME_COUNT)
 	})
 })
+
+describe("AVI demuxer over an idx1 with wrong positions", () => {
+	// A minute of 25 fps pictures, one in fifty marked a key picture, each with its sound after it: far more bytes than are
+	// read forward rather than jumped over. idx1 names each chunk `shift(entry)` bytes off.
+	const COUNT = 60 * 25
+	const KEY_FRAMES = 50
+
+	function shifted(shift: (entry: number) => number): Uint8Array {
+		const chunks = Array.from({ length: COUNT * 2 }, (_, i) => ({
+			id: i % 2 === 0 ? "00dc" : "01wb",
+			data: new Uint8Array(i % 2 === 0 ? 8192 : 64).fill(1 + ((i >> 1) % 250))
+		}))
+		let offset = 4
+		const idx1 = chunk(
+			"idx1",
+			chunks.flatMap(({ id, data }, i) => {
+				const at = offset + shift(i)
+
+				offset += 8 + data.length
+
+				return [...encoder.encode(id), ...le(i % (2 * KEY_FRAMES) === 0 ? 0x10 : 0, 4), ...le(at, 4), ...le(data.length, 4)]
+			})
+		)
+
+		return segment("AVI ", headerList(videoStrl(COUNT), audioStrl(1, 1, 25, 0)), chunks, idx1).bytes
+	}
+
+	it.each([
+		["every one", () => 4],
+		["one key picture's", (entry: number) => (entry === 2 * 30 * 25 ? 1000 : 0)],
+		["a stretch of them", (entry: number) => (entry >= 2 * 20 * 25 && entry < 2 * 40 * 25 ? 1000 : 0)]
+	])("finds the picture and its sound with %s wrong, in any order of seeks", async (_, shift) => {
+		const bytes = shifted(shift)
+
+		for (const seconds of [
+			[30.5, 40.5, 50.5],
+			[50.5, 30.5, 44.5, 58.5],
+			[34.5, 30.5, 30.5, 58.5, 10.5]
+		]) {
+			const input = inputOf(bytes)
+			const video = await sinkOf(input.getPrimaryVideoTrack())
+			const audio = await sinkOf(input.getPrimaryAudioTrack())
+
+			for (const second of seconds) {
+				const label = `${String(second)} of ${seconds.join(", ")}`
+				const key = defined(await video.getKeyPacket(second))
+
+				expect(key.timestamp, label).toBeCloseTo(second - 0.02, 6)
+				expect((await audio.getPacket(key.timestamp))?.timestamp, label).toBeCloseTo(key.timestamp, 6)
+
+				// The packets read on from there leave none out.
+				let packet = key
+
+				for (let i = 1; i <= 100 && Math.round(key.timestamp * 25) + i < COUNT; i++) {
+					packet = defined(await video.getNextPacket(packet))
+					expect(packet.timestamp, label).toBeCloseTo(key.timestamp + i / 25, 6)
+				}
+			}
+		}
+	})
+})
