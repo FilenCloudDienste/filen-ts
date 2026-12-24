@@ -219,6 +219,24 @@ describe("dynamic arrays in a workbook", () => {
 		session.close()
 	})
 
+	it("give a formula reading one its #SPILL!, whatever result it had", async () => {
+		const { session, sheet } = await open(workbook('<sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData>'))
+		const read = () => texts(session, sheet, ["B1", "D1"])
+
+		await set(session, sheet, "D1", "=SUM(B1:B9)")
+		await set(session, sheet, "B1", "=SEQUENCE(3)")
+		expect(await read()).toEqual(["1", "6"])
+		await set(session, sheet, "B2", "5")
+		expect(await read()).toEqual(["#SPILL!", "#SPILL!"])
+		await set(session, sheet, "B2", "")
+		expect(await read()).toEqual(["1", "6"])
+		await session.undo()
+		expect(await read()).toEqual(["#SPILL!", "#SPILL!"])
+		await session.undo()
+		expect(await read()).toEqual(["1", "6"])
+		session.close()
+	})
+
 	it("store a typed formula that gives an array as a dynamic array, with the metadata part made for it", async () => {
 		const { session, sheet } = await open(workbook('<sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData>'))
 
@@ -462,6 +480,37 @@ describe("dynamic arrays in a workbook", () => {
 })
 
 describe("a large spill", () => {
+	it("written over with the values it spilled keeps every one, entered, undone and redone", async () => {
+		const { session, sheet } = await open(workbook("<sheetData/>"))
+		const count = 9000
+		const total = String((count * (count + 1)) / 2)
+
+		await set(session, sheet, "A1", `=SEQUENCE(${String(count)})`)
+		await set(session, sheet, "B1", `=SUM(A1:A${String(count)})`)
+		await set(session, sheet, "C1", `=A${String(count)}+D1`)
+		expect(await texts(session, sheet, ["B1", "C1"])).toEqual([total, String(count)])
+		changeOf(
+			await session.command({
+				type: "cells.set",
+				sheet,
+				cells: {
+					rows: Uint32Array.from({ length: count }, (_, row) => row),
+					cols: new Uint16Array(count),
+					inputs: Array.from({ length: count }, (_, row) => String(row + 1))
+				}
+			})
+		)
+		expect(await texts(session, sheet, ["B1", "C1"])).toEqual([total, String(count)])
+		expect((await session.undo()).ok).toBe(true)
+		expect(await texts(session, sheet, ["B1", "C1"])).toEqual([total, String(count)])
+		expect((await session.redo()).ok).toBe(true)
+
+		// What reads the last value next has it.
+		await set(session, sheet, "D1", "1")
+		expect(await texts(session, sheet, ["B1", "C1"])).toEqual([total, String(count + 1)])
+		session.close()
+	})
+
 	it("moves its rows and columns in one task and recalculates what the move changed in another", async () => {
 		// Each is one engine call that cannot be cut; apart, no task holds both.
 		const order: string[] = []

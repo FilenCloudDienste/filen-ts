@@ -1,8 +1,9 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import type { SheetCommandResult, SheetRange, SheetSessionApi } from "../core/sheet/protocol"
 import { openTextSession } from "../core/sheet/text"
+import { SheetStore } from "../core/xlsx/model/store"
 import { parts, type Fixture } from "./xlsxWriteFixtures"
-import { firstTile, openFixture, savedBytes, tileEntry } from "./sheetSessionFixtures"
+import { cells, changeOf, firstTile, openFixture, savedBytes, tileEntry } from "./sheetSessionFixtures"
 import { TYPES, relationship } from "./xlsxRefsFixtures"
 
 // Cells inserted and deleted (Excel's Insert and Delete of cells): the cells after them in the band move, and what
@@ -433,6 +434,535 @@ describe("cells shifted, undone and redone", () => {
 
 		expect(result.ok).toBe(true)
 		expect(cellsOf(sheetXml(await savedBytes(opened.session)))).toEqual(expect.arrayContaining(["A3=5", "C3=7", "A11==SUM(B1:B6)"]))
+	})
+})
+
+// Array formulas in the band: their results are theirs to spill again, never constants in their way or left behind.
+describe("cells shifted that formulas of two sheets read in turn", () => {
+	// One's value goes to Two and back: Two calculated with only one of the sheets moved, they would read each other.
+	const chain = (input: number, reader: number): Fixture => ({
+		sheets: [
+			{
+				name: "One",
+				body: `<sheetData>${[1, 2, 3, 4, 5]
+					.map(row => {
+						const first =
+							row === input
+								? `<c r="A${String(row)}"><v>5</v></c>`
+								: row === reader
+									? `<c r="A${String(row)}"><f>Two!A1+1</f><v>11</v></c>`
+									: ""
+
+						return `<row r="${String(row)}">${first}${row === 1 ? `<c r="D1"><f>A${String(reader)}*2</f><v>22</v></c>` : ""}</row>`
+					})
+					.join("")}</sheetData>`
+			},
+			{ name: "Two", body: `<sheetData><row r="1"><c r="A1"><f>One!A${String(input)}*2</f><v>10</v></c></row></sheetData>` }
+		]
+	})
+
+	it.each([
+		["insert", 1, 2],
+		["insert", 3, 2],
+		["delete", 4, 5],
+		["delete", 5, 4]
+	] as const)("%s, the input in row %i and its reader in row %i", async (edit, input, reader) => {
+		const { session, info } = await openFixture(chain(input, reader))
+		const [one = 0, two = 0] = info.sheets.map(({ id }) => id)
+		const by = edit === "insert" ? 1 : -1
+		// What a new input at `row` gives; undone again.
+		const follows = async (row: number, moved: number): Promise<void> => {
+			changeOf(await session.command({ type: "cells.set", sheet: one, cells: cells([[row - 1, 0, "100"]]) }))
+
+			const tile = await firstTile(session, one)
+
+			expect([
+				tileEntry(await firstTile(session, two), 0, 0)?.text,
+				tileEntry(tile, reader + moved - 1, 0)?.text,
+				tileEntry(tile, 0, 3)?.text
+			]).toEqual(["200", "201", "402"])
+			changeOf(await session.undo())
+		}
+
+		await session.intent()
+		await follows(input, 0)
+		changeOf(await session.command({ type: "cells.shift", sheet: one, range: range("A1"), edit, axis: "rows" }))
+		await follows(input + by, by)
+		changeOf(await session.undo())
+		await follows(input, 0)
+		changeOf(await session.command({ type: "cells.shift", sheet: one, range: range("A1"), edit, axis: "rows" }))
+		changeOf(await session.undo())
+		changeOf(await session.redo())
+		await follows(input + by, by)
+		session.close()
+	})
+})
+
+describe("cells shifted with array formulas", () => {
+	type Edit = readonly [a1: string, edit: "insert" | "delete", axis: "rows" | "cols"]
+
+	async function shownColumn(session: SheetSessionApi, sheet: number, col: number, rows: number): Promise<string> {
+		const tile = await firstTile(session, sheet)
+
+		return Array.from({ length: rows }, (_, row) => tileEntry(tile, row, col)?.text ?? "").join("|")
+	}
+
+	// A column after the edit, after its undo and redo, and after an input changed (`late`) behind each of the three.
+	async function steps(
+		opened: { readonly session: SheetSessionApi; readonly sheet: number },
+		[a1, edit, axis]: Edit,
+		late: readonly [number, number, string],
+		col: number,
+		rows: number
+	): Promise<Record<"done" | "undone" | "redone" | "doneLate" | "undoneLate" | "redoneLate", string>> {
+		const { session, sheet } = opened
+		const shown = () => shownColumn(session, sheet, col, rows)
+		const changed = async () => {
+			changeOf(await session.command({ type: "cells.set", sheet, cells: cells([late]) }))
+
+			const text = await shown()
+
+			await session.undo()
+
+			return text
+		}
+
+		changeOf(await session.command({ type: "cells.shift", sheet, range: range(a1), edit, axis }))
+
+		const done = await shown()
+		const doneLate = await changed()
+
+		await session.undo()
+
+		const undone = await shown()
+		const undoneLate = await changed()
+
+		// The change made after the undo left no edit to redo: the shift is made and undone once more.
+		changeOf(await session.command({ type: "cells.shift", sheet, range: range(a1), edit, axis }))
+		await session.undo()
+		await session.redo()
+
+		const redone = await shown()
+
+		return { done, doneLate, undone, undoneLate, redone, redoneLate: await changed() }
+	}
+
+	async function typed(entries: readonly (readonly [number, number, string])[]) {
+		const { session, info } = await openFixture({ sheets: [{ name: "One", body: "<sheetData/>" }] })
+		const sheet = info.sheets[0]!.id
+
+		changeOf(await session.command({ type: "cells.set", sheet, cells: cells(entries) }))
+
+		return { session, sheet }
+	}
+
+	async function read(sheetData: string) {
+		const { session, info } = await openFixture({ sheets: [{ name: "One", body: `<sheetData>${sheetData}</sheetData>` }] })
+
+		return { session, sheet: info.sheets[0]!.id }
+	}
+
+	// A1 x, A2:A5 spilled over by F1's count, A8 below.
+	const spilled = () =>
+		typed([
+			[0, 0, "x"],
+			[1, 0, "=SEQUENCE(F1)"],
+			[0, 5, "4"],
+			[7, 0, "tail"]
+		])
+
+	it.each<[string, Edit, string, string]>([
+		["above", ["A1", "insert", "rows"], "|x|1|2|3|4|||tail", "|x|1|2|3||||tail"],
+		["an insert through its middle", ["A4", "insert", "rows"], "x|1|2|3|4||||tail", "x|1|2|3|||||tail"],
+		["a delete through its middle", ["A4", "delete", "rows"], "x|1|2|3|4||tail||", "x|1|2|3|||tail||"],
+		["a delete of its last cell", ["A5", "delete", "rows"], "x|1|2|3|4||tail||", "x|1|2|3|||tail||"],
+		["a delete of its own cell", ["A2", "delete", "rows"], "x||||||tail||", "x||||||tail||"]
+	])("spills a dynamic array again: %s", async (_name, edit, done, late) => {
+		const opened = await spilled()
+
+		expect(await steps(opened, edit, [0, 5, "3"], 0, 9)).toEqual({
+			done,
+			doneLate: late,
+			undone: "x|1|2|3|4|||tail|",
+			undoneLate: "x|1|2|3||||tail|",
+			redone: done,
+			redoneLate: late
+		})
+	})
+
+	it("saves a dynamic array cut through whole, its results' formats moved with their cells", async () => {
+		const opened = await spilled()
+
+		changeOf(
+			await opened.session.command({
+				type: "format.apply",
+				sheet: opened.sheet,
+				ranges: [range("A5")],
+				patch: { bold: true }
+			})
+		)
+		changeOf(
+			await opened.session.command({ type: "cells.shift", sheet: opened.sheet, range: range("A4"), edit: "insert", axis: "rows" })
+		)
+
+		const xml = sheetXml(await savedBytes(opened.session))
+
+		expect(xml).toMatch(/<c r="A2" cm="1"><f t="array" ref="A2:A5">_xlfn\.SEQUENCE\(F1\)<\/f><v>1<\/v><\/c>/)
+		expect(xml).toMatch(/<c r="A5"><v>4<\/v><\/c>/)
+		expect(xml).toMatch(/<c r="A6" s="\d+"\/>/)
+	})
+
+	it("spills a block again that the band cuts across", async () => {
+		const block: readonly (readonly [number, number, string])[] = [[1, 0, "=SEQUENCE(4,2)"]]
+
+		for (const [edit, first, second] of [
+			[["A1", "insert", "rows"], "||1|3|5|7|", "||2|4|6|8|"],
+			[["A4", "insert", "rows"], "|1|3|5|7||", "|2|4|6|8||"],
+			[["B3", "delete", "cols"], "|1|3|5|7||", "|2|4|6|8||"],
+			[["A2", "delete", "rows"], "||||||", "||||||"]
+		] as const) {
+			const { session, sheet } = await typed(block)
+
+			changeOf(await session.command({ type: "cells.shift", sheet, range: range(edit[0]), edit: edit[1], axis: edit[2] }))
+
+			expect(await shownColumn(session, sheet, 0, 7), edit.join(" ")).toBe(first)
+			expect(await shownColumn(session, sheet, 1, 7), edit.join(" ")).toBe(second)
+		}
+	})
+
+	it("moves arrays onto the cells of others", async () => {
+		const stacked = () =>
+			typed([
+				[0, 0, "=SEQUENCE(2)"],
+				[2, 0, "=SEQUENCE(F1)*10"],
+				[0, 5, "3"]
+			])
+
+		expect(await steps(await stacked(), ["A1:A2", "insert", "rows"], [0, 5, "2"], 0, 8)).toEqual({
+			done: "||1|2|10|20|30|",
+			doneLate: "||1|2|10|20||",
+			undone: "1|2|10|20|30|||",
+			undoneLate: "1|2|10|20||||",
+			redone: "||1|2|10|20|30|",
+			redoneLate: "||1|2|10|20||"
+		})
+		expect(await steps(await stacked(), ["A1:A2", "delete", "rows"], [0, 5, "2"], 0, 8)).toEqual({
+			done: "10|20|30|||||",
+			doneLate: "10|20||||||",
+			undone: "1|2|10|20|30|||",
+			undoneLate: "1|2|10|20||||",
+			redone: "10|20|30|||||",
+			redoneLate: "10|20||||||"
+		})
+	})
+
+	it("keeps values beside an array that equal what it spilled where they land", async () => {
+		const { session, sheet } = await typed([
+			[2, 0, "=SEQUENCE(3)"],
+			[5, 0, "9"],
+			[6, 0, "3"]
+		])
+
+		// A7's 3 lands on A5, where the array spilled its 3.
+		changeOf(await session.command({ type: "cells.shift", sheet, range: range("A1:A2"), edit: "delete", axis: "rows" }))
+
+		expect(await shownColumn(session, sheet, 0, 7)).toBe("1|2|3|9|3||")
+
+		await session.undo()
+		await session.redo()
+
+		expect(await shownColumn(session, sheet, 0, 7)).toBe("1|2|3|9|3||")
+	})
+
+	it("keeps a value that lands where another array spilled the same", async () => {
+		// A3's one-cell array lands on A1, which spilled 1 and 2; A4's 2 lands on A2.
+		const { session, sheet } = await typed([
+			[0, 0, "=SEQUENCE(2)"],
+			[2, 0, "=SEQUENCE(F1)"],
+			[3, 0, "2"],
+			[0, 5, "1"]
+		])
+
+		changeOf(await session.command({ type: "cells.shift", sheet, range: range("A1:A2"), edit: "delete", axis: "rows" }))
+
+		expect(await shownColumn(session, sheet, 0, 4)).toBe("1|2||")
+
+		changeOf(await session.command({ type: "cells.set", sheet, cells: cells([[0, 5, "2"]]) }))
+
+		expect(await shownColumn(session, sheet, 0, 4)).toBe("#SPILL!|2||")
+	})
+
+	it("keeps a value that lands in the range of an array cut through", async () => {
+		// B2:B5 of A2:B5 is in the band: B6 moves to B5.
+		for (const value of ["keep", "8"]) {
+			const { session, sheet } = await typed([
+				[1, 0, "=SEQUENCE(4,2)"],
+				[5, 1, value]
+			])
+
+			changeOf(await session.command({ type: "cells.shift", sheet, range: range("B3"), edit: "delete", axis: "rows" }))
+
+			expect(await shownColumn(session, sheet, 0, 6)).toBe("|#SPILL!||||")
+			expect(await shownColumn(session, sheet, 1, 6)).toBe(`||||${value}|`)
+
+			await session.undo()
+
+			expect(await shownColumn(session, sheet, 0, 6)).toBe("|1|3|5|7|")
+			expect(await shownColumn(session, sheet, 1, 6)).toBe(`|2|4|6|8|${value}`)
+
+			await session.redo()
+
+			expect(await shownColumn(session, sheet, 1, 6)).toBe(`||||${value}|`)
+		}
+	})
+
+	it.each(["copied", "cut"])("spills a dynamic array %s and pasted onto itself", async how => {
+		const { session, sheet } = await spilled()
+		const clip = await session.query("copy", { sheet, range: range("A1:A5"), cut: how === "cut" })
+
+		if ("refused" in clip) throw new Error("copy refused")
+
+		changeOf(await session.command({ type: "clipboard.paste", sheet, at: { row: 0, col: 0 }, text: clip.text, clip: clip.clip }))
+
+		expect(await shownColumn(session, sheet, 0, 8)).toBe("x|1|2|3|4|||tail")
+		expect(sheetXml(await savedBytes(session))).toContain('<f t="array" ref="A2:A5">_xlfn.SEQUENCE(F1)</f><v>1</v>')
+
+		changeOf(await session.command({ type: "cells.set", sheet, cells: cells([[0, 5, "6"]]) }))
+
+		expect(await shownColumn(session, sheet, 0, 8)).toBe("x|1|2|3|4|5|6|tail")
+	})
+
+	it("keeps the values in the way of an array showing #SPILL!", async () => {
+		const blocked = () =>
+			typed([
+				[1, 0, "=SEQUENCE(4)"],
+				[3, 0, "keep"],
+				[4, 0, "4"]
+			])
+		const cut = await blocked()
+
+		changeOf(await cut.session.command({ type: "cells.shift", sheet: cut.sheet, range: range("A3"), edit: "insert", axis: "rows" }))
+
+		expect(await shownColumn(cut.session, cut.sheet, 0, 7)).toBe("|#SPILL!|||keep|4|")
+
+		const deleted = await blocked()
+
+		changeOf(
+			await deleted.session.command({ type: "cells.shift", sheet: deleted.sheet, range: range("A2"), edit: "delete", axis: "rows" })
+		)
+
+		expect(await shownColumn(deleted.session, deleted.sheet, 0, 7)).toBe("||keep|4|||")
+	})
+
+	it("stores what a dynamic array cut through spills under manual calculation", async () => {
+		const { session, info } = await openFixture({
+			sheets: [{ name: "One", body: "<sheetData/>" }],
+			workbookTail: '<calcPr calcMode="manual"/>'
+		})
+		const sheet = info.sheets[0]!.id
+
+		changeOf(await session.command({ type: "cells.set", sheet, cells: cells([[1, 0, "=SEQUENCE(4)"]]) }))
+		changeOf(await session.command({ type: "cells.shift", sheet, range: range("A4"), edit: "insert", axis: "rows" }))
+
+		expect(await shownColumn(session, sheet, 0, 7)).toBe("|1|2|3|4||")
+	})
+
+	it("empties the results the engine alone holds of an array cut through under manual calculation", async () => {
+		const { session, info } = await openFixture({
+			sheets: [
+				{
+					name: "One",
+					body:
+						"<sheetData>" +
+						[100, 111, 121, 131]
+							.map((value, row) => `<row r="${String(row + 1)}"><c r="B${String(row + 1)}"><v>${String(value)}</v></c></row>`)
+							.join("") +
+						"</sheetData>"
+				}
+			],
+			workbookTail: '<calcPr calcMode="manual"/>'
+		})
+		const sheet = info.sheets[0]!.id
+		const after = "|222|242|0|0|262||"
+
+		changeOf(await session.command({ type: "cells.set", sheet, cells: cells([[1, 4, "=B2:B4*2"]]) }))
+		// Spills over E2:E6 now, E4:E5 left for Calculate Now.
+		changeOf(await session.command({ type: "axis.insert", sheet, axis: "rows", at: 3, count: 2 }))
+		changeOf(await session.command({ type: "cells.shift", sheet, range: range("E4:F6"), edit: "insert", axis: "rows" }))
+		expect(await shownColumn(session, sheet, 4, 8)).toBe(after)
+		await session.command({ type: "calc.now" })
+		expect(await shownColumn(session, sheet, 4, 8)).toBe(after)
+		await session.undo()
+		await session.redo()
+		expect(await shownColumn(session, sheet, 4, 8)).toBe(after)
+		expect(sheetXml(await savedBytes(session))).toContain('ref="E2:E6"')
+		session.close()
+	})
+
+	// Of two arrays in each other's way one alone spills, the other shows #SPILL!; both columns of each case, A and B.
+	it.each<[string, readonly (readonly [number, number, string])[], Edit | null, [string, string], string[]]>([
+		[
+			"the one that spilled keeps its cells",
+			[
+				[3, 0, "=SEQUENCE(1,3,7)"],
+				[1, 1, "=SEQUENCE(4)"]
+			],
+			["B1", "insert", "rows"],
+			["|||7|||", "||#SPILL!|8|||"],
+			["B3", "A4:C4"]
+		],
+		[
+			"the topmost of two that spilled",
+			[
+				[0, 1, "=SEQUENCE(4)"],
+				[6, 0, "=SEQUENCE(1,3,7)"]
+			],
+			["A4:B6", "delete", "rows"],
+			["|||#SPILL!|||", "1|2|3|4|||"],
+			["B1:B4", "A4"]
+		],
+		[
+			"one moved whole before one cut through",
+			[
+				[0, 1, "=SEQUENCE(6)"],
+				[8, 0, "=SEQUENCE(1,3,7)"]
+			],
+			["A4:C8", "delete", "rows"],
+			["|||7|||", "#SPILL!|||8|||"],
+			["B1", "A4:C4"]
+		],
+		[
+			"the topmost of two set at once",
+			[
+				[0, 1, "=SEQUENCE(4)"],
+				[3, 0, "=SEQUENCE(1,3,7)"]
+			],
+			null,
+			["|||#SPILL!|||", "1|2|3|4|||"],
+			["B1:B4", "A4"]
+		]
+	])("lets one alone of two arrays that meet spill: %s", async (_name, entries, edit, after, refs) => {
+		const { session, info } = await openFixture({ sheets: [{ name: "One", body: "<sheetData/>" }] })
+		const sheet = info.sheets[0]!.id
+		const shown = async () => [await shownColumn(session, sheet, 0, 7), await shownColumn(session, sheet, 1, 7)]
+		const total = async () => tileEntry(await firstTile(session, sheet), 0, 5)?.text
+
+		changeOf(await session.command({ type: "cells.set", sheet, cells: cells([[0, 5, "=SUM(B1:B10)"]]) }))
+
+		if (edit === null) changeOf(await session.command({ type: "cells.set", sheet, cells: cells(entries) }))
+		else for (const entry of entries) changeOf(await session.command({ type: "cells.set", sheet, cells: cells([entry]) }))
+
+		const before = await shown()
+
+		if (edit !== null)
+			changeOf(await session.command({ type: "cells.shift", sheet, range: range(edit[0]), edit: edit[1], axis: edit[2] }))
+
+		const check = async () => {
+			expect(await shown()).toEqual(after)
+			expect(await total()).toBe(after[1].includes("#SPILL!") ? "#SPILL!" : "10")
+
+			const saved = [...sheetXml(await savedBytes(session)).matchAll(/<f t="array" ref="([^"]*)"/g)].map(match => match[1])
+
+			expect(saved).toEqual(refs)
+		}
+
+		await check()
+		await session.undo()
+		expect(await shown()).toEqual(edit === null ? ["||||||", "||||||"] : before)
+		await session.redo()
+		await check()
+		session.close()
+	})
+
+	it("puts back the results of a long array cut through a block of rows at a time, not one cell at a time", async () => {
+		const { session, sheet } = await typed([[0, 0, "=SEQUENCE(6000)"]])
+
+		changeOf(await session.command({ type: "cells.shift", sheet, range: range("A3000"), edit: "insert", axis: "rows" }))
+
+		const saved = sheetXml(await savedBytes(session))
+		// A cell added through setCell copies its block's arrays.
+		const single = vi.spyOn(SheetStore.prototype, "setCell")
+
+		try {
+			changeOf(await session.undo())
+			expect(single.mock.calls.length).toBeLessThan(100)
+
+			changeOf(await session.redo())
+			expect(single.mock.calls.length).toBeLessThan(100)
+		} finally {
+			single.mockRestore()
+		}
+
+		expect(sheetXml(await savedBytes(session))).toBe(saved)
+		expect(saved).toContain('<c r="A6000"><v>6000</v></c>')
+	})
+
+	it("keeps the file's results of a dynamic array it cannot calculate", async () => {
+		const { session, info } = await openFixture({
+			sheets: [
+				{
+					name: "One",
+					body:
+						'<sheetData><row r="1"><c r="A1" cm="1"><f t="array" ref="A1:A3">_xlfn.NOSUCHFN(3)</f><v>1</v></c></row>' +
+						'<row r="2"><c r="A2"><v>2</v></c></row><row r="3"><c r="A3"><v>3</v></c></row></sheetData>'
+				}
+			],
+			parts: {
+				"xl/metadata.xml": {
+					text:
+						`${DECLARATION}<metadata xmlns="${MAIN}" xmlns:xda="http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray">` +
+						'<metadataTypes count="1"><metadataType name="XLDAPR" minSupportedVersion="120000"/></metadataTypes>' +
+						'<futureMetadata name="XLDAPR" count="1"><bk><extLst><ext uri="{bdbb8cdc-fa1e-496e-a857-3c3f30c029c3}">' +
+						'<xda:dynamicArrayProperties fDynamic="1" fCollapsed="0"/></ext></extLst></bk></futureMetadata>' +
+						'<cellMetadata count="1"><bk><rc t="1" v="0"/></bk></cellMetadata></metadata>',
+					type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml"
+				}
+			},
+			workbookRelationships: relationship("rIdMeta", "sheetMetadata", "metadata.xml")
+		})
+		const sheet = info.sheets[0]!.id
+
+		changeOf(await session.command({ type: "cells.shift", sheet, range: range("A2"), edit: "insert", axis: "rows" }))
+
+		expect(await shownColumn(session, sheet, 0, 5)).toBe("1||2|3|")
+	})
+
+	const LEGACY =
+		'<row r="1"><c r="A1"><v>1</v></c></row><row r="2"><c r="A2"><v>2</v></c><c r="B2"><f t="array" ref="B2:B4">A1:A3*2</f><v>2</v></c></row>' +
+		'<row r="3"><c r="A3"><v>3</v></c><c r="B3"><v>4</v></c></row><row r="4"><c r="B4"><v>6</v></c></row>'
+	const TABLE =
+		'<row r="1"><c r="A1"><v>3</v></c><c r="B1"><f>A1*2</f><v>6</v></c></row>' +
+		'<row r="2"><c r="A2"><v>5</v></c><c r="B2"><f t="dataTable" ref="B2:B3" dt2D="0" dtr="0" r1="A1"/><v>10</v></c></row>' +
+		'<row r="3"><c r="A3"><v>6</v></c><c r="B3"><v>12</v></c></row>'
+	// A function the engine lacks: it holds the file's results.
+	const HELD = LEGACY.replace("A1:A3*2", "NOSUCHFN(A1:A3)")
+
+	it.each([
+		["legacy array", LEGACY, "|2|4|6|", "||||", "||2|4|6"],
+		["data table", TABLE, "6|10|12||", "6||||", ""],
+		["held at the file's results", HELD, "|2|4|6|", "||||", "||2|4|6"]
+	])("deletes the results of an array with its own cell, and moves it whole: %s", async (_name, sheetData, before, deleted, inserted) => {
+		const { session, sheet } = await read(sheetData)
+
+		changeOf(await session.command({ type: "cells.shift", sheet, range: range("B2"), edit: "delete", axis: "rows" }))
+
+		expect(await shownColumn(session, sheet, 1, 5)).toBe(deleted)
+		expect(cellsOf(sheetXml(await savedBytes(session))).filter(cell => /^B[2-9]=./.test(cell))).toEqual([])
+
+		await session.undo()
+
+		expect(await shownColumn(session, sheet, 1, 5)).toBe(before)
+
+		await session.redo()
+
+		expect(await shownColumn(session, sheet, 1, 5)).toBe(deleted)
+
+		if (inserted === "") return
+
+		await session.undo()
+		changeOf(await session.command({ type: "cells.shift", sheet, range: range("B1"), edit: "insert", axis: "rows" }))
+
+		expect(await shownColumn(session, sheet, 1, 5)).toBe(inserted)
 	})
 })
 

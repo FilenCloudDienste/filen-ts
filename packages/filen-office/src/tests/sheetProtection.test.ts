@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vitest"
+import { StyleRunsBuilder } from "../core/ods/read/runs"
+import type { SheetSession } from "../core/sheet/session"
+import type { XlsxDocument } from "../core/xlsx/edit/document"
+import { holdsLockedCell } from "../core/xlsx/edit/lockedCells"
 import { legacySheetPassword, sheetPasswordCheck } from "../core/xlsx/edit/protection"
 import { hashProtectionPassword, verifyProtectionPassword } from "../dom/protection"
-import { cells, openFixture, savedBytes, changeOf } from "./sheetSessionFixtures"
+import { cells, firstTile, openFixture, savedBytes, changeOf } from "./sheetSessionFixtures"
 import { parts } from "./xlsxWriteFixtures"
 import { budget } from "./timing"
 
@@ -126,6 +130,160 @@ describe("sheet session: sheet protection", () => {
 
 		expect(parts(await savedBytes(session))["xl/worksheets/sheet1.xml"]).toBe(parts(bytes)["xl/worksheets/sheet1.xml"])
 		session.close()
+	})
+})
+
+describe("sheet session: rows and columns deleted on a protected sheet that allows it", () => {
+	// Formats 1 and 2 are the locked and the unlocked one.
+	const LOCKS =
+		'<fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts>' +
+		'<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>' +
+		'<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>' +
+		'<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>' +
+		'<cellXfs count="3"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="14" fontId="0" fillId="0" borderId="0" xfId="0"/>' +
+		'<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyProtection="1"><protection locked="0"/></xf></cellXfs>' +
+		'<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>'
+	const PROTECTED = '<sheetProtection sheet="1" deleteRows="0" deleteColumns="0"/>'
+
+	for (const { name, body, axis, refused } of [
+		{
+			name: "a row whose cells are locked",
+			axis: "rows",
+			refused: true,
+			body: '<sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData>'
+		},
+		{
+			name: "a column whose cells are locked",
+			axis: "cols",
+			refused: true,
+			body: '<sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData>'
+		},
+		{
+			name: "a row whose cells but the blank ones are unlocked",
+			axis: "rows",
+			refused: true,
+			body: '<sheetData><row r="1"><c r="A1" s="2"><v>1</v></c></row></sheetData>'
+		},
+		{
+			name: "a column whose cells but the blank ones are unlocked",
+			axis: "cols",
+			refused: true,
+			body: '<sheetData><row r="1"><c r="A1" s="2"><v>1</v></c></row></sheetData>'
+		},
+		{
+			name: "a row formatted unlocked as a whole",
+			axis: "rows",
+			refused: false,
+			body: '<sheetData><row r="1" s="2" customFormat="1"><c r="A1" s="2"><v>1</v></c></row></sheetData>'
+		},
+		{
+			name: "a row formatted unlocked as a whole but for one cell",
+			axis: "rows",
+			refused: true,
+			body: '<sheetData><row r="1" s="2" customFormat="1"><c r="C1"><v>1</v></c></row></sheetData>'
+		},
+		{
+			name: "a row of unlocked columns",
+			axis: "rows",
+			refused: false,
+			body: '<cols><col min="1" max="16384" width="9" style="2"/></cols><sheetData><row r="1"><c r="A1" s="2"><v>1</v></c></row></sheetData>'
+		},
+		{
+			name: "an unlocked column",
+			axis: "cols",
+			refused: false,
+			body: '<cols><col min="1" max="1" width="9" style="2"/></cols><sheetData><row r="1"><c r="A1" s="2"><v>1</v></c><c r="B1"><v>1</v></c></row></sheetData>'
+		},
+		{
+			name: "an unlocked column a locked row crosses",
+			axis: "cols",
+			refused: true,
+			body: '<cols><col min="1" max="1" width="9" style="2"/></cols><sheetData><row r="9" s="1" customFormat="1"/></sheetData>'
+		}
+	] as const)
+		it(`${refused ? "refuses" : "deletes"} ${name}`, async () => {
+			const { session, info, bytes } = await openFixture({ sheets: [{ name: "One", body: `${body}${PROTECTED}` }], styles: LOCKS })
+			const sheet = info.sheets[0]!.id
+			const result = await session.command({ type: "axis.delete", sheet, axis, at: 0, count: 1 })
+
+			expect(result.ok ? null : result.refusal).toEqual(
+				refused ? { reason: "protectedSheet", detail: axis === "rows" ? "deleteRows" : "deleteColumns" } : null
+			)
+
+			if (result.ok) changeOf(await session.undo())
+
+			expect(await savedBytes(session)).toEqual(bytes)
+			session.close()
+		})
+
+	it("finds the locked cells a look at every cell finds, blank ones in format runs too", async () => {
+		let seed = 7
+		const random = (below: number): number => {
+			seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+
+			return (seed >>> 8) % below
+		}
+		const col = (index: number): string => String.fromCharCode(65 + index)
+		let found = 0
+
+		for (let round = 0; round < 60; round++) {
+			// Mostly unlocked, so that a locked cell is one among many.
+			const style = (): number => (random(12) === 0 ? random(2) : 2)
+			const rows = Array.from({ length: 6 }, (_, r) => {
+				if (random(3) === 0) return ""
+
+				const own = random(2) === 0 ? ` s="${String(style())}" customFormat="1"` : ""
+				const held = Array.from({ length: 5 }, (_, c) =>
+					random(2) === 0 ? `<c r="${col(c)}${String(r + 1)}" s="${String(style())}"/>` : ""
+				)
+
+				return `<row r="${String(r + 1)}"${own}>${held.join("")}</row>`
+			})
+			const split = 1 + random(4)
+			const cols =
+				`<cols><col min="1" max="${String(split)}" width="9" style="${String(style())}"/>` +
+				`${random(4) === 0 ? "" : `<col min="${String(split + 1)}" max="5" width="9" style="${String(style())}"/>`}</cols>`
+			const { session, info } = await openFixture({
+				sheets: [{ name: "One", body: `${cols}<sheetData>${rows.join("")}</sheetData>${PROTECTED}` }],
+				styles: LOCKS
+			})
+			const sheet = info.sheets[0]!.id
+			const document = (session as unknown as SheetSession<XlsxDocument>).document
+			const runs = new StyleRunsBuilder()
+
+			await firstTile(session, sheet)
+
+			for (let row = 0; row < 6; row += 2) {
+				const start = random(5)
+
+				if (random(2) === 0) runs.add(start, start + 1 + random(5 - start), style())
+
+				runs.endRows(row, row + 2)
+			}
+
+			const model = document.model(sheet)!
+
+			if (random(2) === 0) model.styleRuns = runs.finish()!
+
+			for (let k = 0; k < 40; k++) {
+				const startRow = random(6)
+				const startCol = random(5)
+				const range = { startRow, startCol, endRow: startRow + random(6 - startRow), endCol: startCol + random(5 - startCol) }
+				let expected = false
+
+				for (let r = range.startRow; r <= range.endRow; r++)
+					for (let c = range.startCol; c <= range.endCol; c++) expected ||= document.locked(sheet, r, c)
+
+				expect(holdsLockedCell(document, sheet, range), JSON.stringify({ round, range })).toBe(expected)
+
+				if (expected) found++
+			}
+
+			session.close()
+		}
+
+		expect(found).toBeGreaterThan(200)
+		expect(found).toBeLessThan(2200)
 	})
 })
 

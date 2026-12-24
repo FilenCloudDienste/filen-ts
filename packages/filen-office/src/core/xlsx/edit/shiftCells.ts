@@ -2,16 +2,16 @@ import { SHEET_MAX_COLS, SHEET_MAX_EDIT_CELLS, SHEET_MAX_ROWS, type SheetAxis, t
 import { defineSheetFeature, type SheetChangeSink, type SheetHandled } from "../../sheet/registry"
 import { sliceClock, type SliceClock, type Slicing } from "../../slicing"
 import { appendAll } from "../../arrays"
-import type { RecalculatedCell } from "../../sheet/formula/index"
+import type { EngineCell, RecalculatedCell } from "../../sheet/formula/index"
 import type { CellWrite, SheetStore } from "../model/store"
-import { CellKind, type XlsxDefinedName, type XlsxSourceCell } from "../model/types"
-import type { AxisShift } from "../refs/axis"
+import { CellKind, type XlsxDefinedName, type XlsxSheetModel, type XlsxSourceCell } from "../model/types"
+import { inBand, meetsMoved, shiftCell, splits, type AxisShift } from "../refs/axis"
 import { planRefEdit } from "../refs/plan"
 import type { XlsxDocument } from "./document"
-import { reportLogged, restoreEngineCells } from "./format"
+import { reportLogged, restoreEngineCells, restoringEngine } from "./format"
 import { CellLog, StoreSnapshot, cellKeyOf, type CellState } from "./history"
 import { changedNames, rebuildEngine } from "./sheets"
-import { cellBounds, moveAxis, planBytes, planCellsOf, spillsInto } from "./structure-basic"
+import { cellBounds, moveAxis, planCellsOf, spillsInto } from "./structure-basic"
 
 // Excel's Insert and Delete of cells (support.microsoft.com, "Insert or delete cells, rows, and columns"): cells
 // inserted with the cells there shifted down or right, or deleted with the cells after them shifted up or left.
@@ -23,6 +23,48 @@ import { cellBounds, moveAxis, planBytes, planCellsOf, spillsInto } from "./stru
 
 // What a step holds beyond its plan, logs and snapshots.
 const STEP_BYTES = 512
+
+// The array formulas a shift moves or cuts through.
+interface ShiftedArrays {
+	// The cells of those moved and those cut through, by cellKeyOf of where they lie after the shift; `emptied`: one cut
+	// through that spilled over more than its own cell.
+	readonly anchors: ReadonlyMap<number, { readonly row: number; readonly col: number; readonly cut: boolean; readonly emptied: boolean }>
+	// What those not moved whole spilled, where it lies before the shift, to be emptied.
+	readonly results: readonly { readonly row: number; readonly col: number }[]
+}
+
+// What the deletion of an array's own cell leaves of its results goes with it, as deleting its row takes it; a dynamic
+// array cut through spills again from its own cell, none of its old results in its way. One the engine holds at the
+// file's results keeps them.
+function shiftedArrays(document: XlsxDocument, sheet: SheetId, shift: AxisShift): ShiftedArrays {
+	const anchors = new Map<number, { row: number; col: number; cut: boolean; emptied: boolean }>()
+	const results: { row: number; col: number }[] = []
+	const engine = document.engine
+	const index = document.engineIndex(sheet)
+
+	if (engine === null || index < 0) return { anchors, results }
+
+	for (const { row, col, size } of engine.spillsOf(index)) {
+		const range = { startRow: row, startCol: col, endRow: row + size.rows - 1, endCol: col + size.cols - 1 }
+
+		if (!meetsMoved(range, shift)) continue
+
+		const anchor = shiftCell(row, col, shift)
+
+		if (anchor !== null) {
+			const split = shift.axis === "rows" ? splits(row, range.endRow, shift) : splits(col, range.endCol, shift)
+			const cut = (split || !inBand(range, shift)) && !engine.heldAt(index, row, col)
+
+			if (cut || anchor.row !== row || anchor.col !== col)
+				anchors.set(cellKeyOf(anchor.row, anchor.col), { ...anchor, cut, emptied: cut && size.rows * size.cols > 1 })
+			if (!cut) continue
+		}
+
+		appendAll(results, engine.spilledPast(index, row, col, { rows: 1, cols: 1 }))
+	}
+
+	return { anchors, results }
+}
 
 export async function shiftCells(
 	document: XlsxDocument,
@@ -156,6 +198,34 @@ export async function shiftCells(
 	for (const { write, source } of moved)
 		writes.set(cellKeyOf(write.row, write.col), source === null ? write : { ...write, origin: store.carry(source) })
 
+	const arrays = shiftedArrays(document, sheet, shift)
+	// Results the engine alone holds (left for Calculate Now under manual calculation): emptied there, where they lie
+	// and where the shift puts them, or they stay in the way of their own array.
+	const pending: { readonly row: number; readonly col: number }[] = []
+
+	for (const { row, col } of arrays.results) {
+		const slot = store.locate(row, col)
+		const at = shiftCell(row, col, shift)
+
+		if (slot < 0) {
+			pending.push({ row, col })
+
+			if (at !== null) pending.push(at)
+		}
+
+		if (slot < 0 || at === null) continue
+		if (store.kind(slot) === CellKind.SHARED_STRING) deletedStrings++
+
+		writes.set(cellKeyOf(at.row, at.col), {
+			...at,
+			kind: CellKind.EMPTY,
+			value: 0,
+			style: store.style(slot),
+			formula: -1,
+			origin: -1
+		})
+	}
+
 	for (const header of plan.headers) {
 		const source = store.locate(header.row, header.styleFrom)
 		let index = shared.find(header.name)
@@ -180,6 +250,7 @@ export async function shiftCells(
 	// changed (on the edited sheet, those not written already).
 	const engineCells = new Map<SheetId, Uint32Array>()
 	const written = new Uint32Array(cells.length * 2)
+	const extra: number[] = []
 
 	cells.forEach((cell, k) => {
 		written[k * 2] = cell.row
@@ -188,20 +259,24 @@ export async function shiftCells(
 
 	for (const [formulaSheet, pairs] of plan.formulaCells) {
 		if (formulaSheet !== sheet) {
-			engineCells.set(formulaSheet, Uint32Array.from(pairs))
+			engineCells.set(formulaSheet, pairs)
 
 			continue
 		}
 
-		const extra: number[] = []
+		for (let k = 0; k + 1 < pairs.length; k += 2) {
+			const key = cellKeyOf(pairs[k] ?? 0, pairs[k + 1] ?? 0)
 
-		for (let k = 0; k + 1 < pairs.length; k += 2)
-			if (!writes.has(cellKeyOf(pairs[k] ?? 0, pairs[k + 1] ?? 0))) extra.push(pairs[k] ?? 0, pairs[k + 1] ?? 0)
-
-		engineCells.set(sheet, extra.length === 0 ? written : Uint32Array.from([...written, ...extra]))
+			if (!writes.has(key) && arrays.anchors.get(key)?.cut !== true) extra.push(pairs[k] ?? 0, pairs[k + 1] ?? 0)
+		}
 	}
 
-	if (!engineCells.has(sheet)) engineCells.set(sheet, written)
+	for (const { row, col } of pending) if (!writes.has(cellKeyOf(row, col))) extra.push(row, col)
+
+	// An array cut through calculates again, whether its formula changed or not.
+	for (const [key, { row, col, cut }] of arrays.anchors) if (cut && !writes.has(key)) extra.push(row, col)
+
+	engineCells.set(sheet, extra.length === 0 ? written : Uint32Array.from([...written, ...extra]))
 
 	const inverse: AxisShift = { ...shift, type: type === "insert" ? "delete" : "insert" }
 	// What the engine recalculated beyond the moved cells, given back on undo.
@@ -209,6 +284,7 @@ export async function shiftCells(
 	// The store as it was and as the edit leaves it, columns too: a later insert of columns shifts a block's columns
 	// in place, and the undo of that insert need not shift them back.
 	const before = new StoreSnapshot(store, true)
+	const calculations = document.calculations
 	const counted = (sign: number): void => {
 		if (references === 0) return
 
@@ -248,49 +324,74 @@ export async function shiftCells(
 		reportLogged(post, sink, "content")
 		sink.layout(sheet)
 	}
-	// The engine gets every cell the edit moved or whose formula changed, as they now stand; undone, the arrays among them
-	// with what they spill over. Redone, what it recalculated is returned.
+	// A cell as the engine gets it: an array moved holds what lies over its range, one cut through nothing but its own
+	// cell (its results are emptied, and what lies there now is in its way).
+	const engineCell = (model: XlsxSheetModel, row: number, col: number): EngineCell => {
+		const cell = document.engineCell(model, row, col)
+		const array = model.id === sheet && cell.spill !== undefined ? arrays.anchors.get(cellKeyOf(row, col)) : undefined
+
+		if (array === undefined) return cell
+
+		return {
+			...cell,
+			restored: true,
+			...(array.cut && { spill: { rows: 1, cols: 1 } }),
+			...(array.emptied && { emptied: true as const })
+		}
+	}
+	// The engine gets every cell the edit moved or whose formula changed, as they now stand, evaluation held until it has
+	// those of every sheet: calculated before, a formula moved already would read cells not moved yet. Undone, the arrays
+	// among them come with what they spill over. Redone, what it recalculated is returned.
 	const engineSync = async (log: CellLog | null, sink: SheetChangeSink, undone = false): Promise<RecalculatedCell[]> => {
 		const engine = document.engine
-		const results: RecalculatedCell[] = []
 
-		if (engine === null) return results
+		if (engine === null) return []
 
-		for (const [engineSheet, pairs] of engineCells) {
+		const lists = [...engineCells].map(([engineSheet, pairs]) => {
 			const list: { row: number; col: number }[] = []
 
 			for (let k = 0; k + 1 < pairs.length; k += 2) list.push({ row: pairs[k] ?? 0, col: pairs[k + 1] ?? 0 })
 
-			if (log !== null) {
-				document.recalculate(engineSheet, list, log, sink)
+			return [engineSheet, list] as const
+		})
 
-				continue
-			}
-
-			if (undone) {
-				await restoreEngineCells(
-					document,
-					engineSheet,
-					engineSheet === sheet && region !== null ? [...list, ...spillsInto(document, sheet, region)] : list
-				)
-
-				continue
-			}
-
-			const engineModel = document.model(engineSheet)
-			const index = document.engineIndex(engineSheet)
-
-			if (engineModel !== null && index >= 0)
-				appendAll(
-					results,
-					document.guarded(() =>
-						engine.set(
-							index,
-							list.map(cell => document.engineCell(engineModel, cell.row, cell.col))
-						)
+		if (undone) {
+			await restoringEngine(document, clockOf(), async cleared => {
+				for (const [engineSheet, list] of lists)
+					await restoreEngineCells(
+						document,
+						engineSheet,
+						engineSheet === sheet && region !== null ? [...list, ...spillsInto(document, sheet, region)] : list,
+						undefined,
+						cleared
 					)
-				)
+			})
+
+			return []
 		}
+
+		const results = await document.guardedSliced(async () => {
+			engine.holdEvaluation()
+
+			for (const [engineSheet, list] of lists) {
+				const engineModel = document.model(engineSheet)
+				const index = document.engineIndex(engineSheet)
+
+				if (engineModel === null || index < 0) continue
+
+				engine.set(
+					index,
+					list.map(({ row, col }) => engineCell(engineModel, row, col))
+				)
+			}
+
+			// Redone, the log has the results, but under manual calculation (restoredResults).
+			return await engine.releaseEvaluation(log !== null || document.manualCalc, clockOf())
+		})
+
+		if (log !== null)
+			for (const [k, [engineSheet, list]] of lists.entries())
+				await document.applyRecalculatedSliced(engineSheet, list, k === 0 ? results : [], log, sink, clockOf())
 
 		return results
 	}
@@ -314,6 +415,11 @@ export async function shiftCells(
 
 	await settle(shift)
 	await turn(clockOf())
+
+	// The edit's own under manual calculation: what they spill is stored now.
+	for (const { row, col, cut } of arrays.anchors.values())
+		if (cut) post.touch(sheet, row, col, () => document.state(sheet, row, col), true)
+
 	await engineSync(post, changes)
 
 	if (names.size > 0 && !(document.engine !== null && document.syncEngine(namesBefore, new Map(), post, changes)))
@@ -325,9 +431,9 @@ export async function shiftCells(
 	report(changes)
 
 	return {
-		bytes: planBytes(plan) + post.bytes + before.bytes + after.bytes + written.byteLength + STEP_BYTES,
+		bytes: plan.bytes + post.bytes + before.bytes + after.bytes + (engineCells.get(sheet)?.byteLength ?? 0) + STEP_BYTES,
 		undo: async sink => {
-			post.restore(document.restoreCell, "before")
+			await document.restoreLogSliced(post, "before", clockOf())
 			plan.revert()
 			before.restore(store)
 			workbook.changes.sheetRows(sheet)
@@ -339,6 +445,7 @@ export async function shiftCells(
 			await turn(clockOf())
 			await engineSync(null, sink, true)
 			syncNames(namesAfter, sink)
+			document.snapshotRestored(sheet, calculations)
 			report(sink)
 		},
 		redo: async sink => {
@@ -351,9 +458,10 @@ export async function shiftCells(
 
 			const results = await engineSync(null, sink)
 
-			post.restore(document.restoreCell, "after")
+			await document.restoreLogSliced(post, "after", clockOf())
 			document.restoredResults(results)
 			syncNames(namesBefore, sink)
+			document.snapshotRestored(sheet, calculations)
 			report(sink)
 		}
 	}

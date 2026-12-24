@@ -25,15 +25,16 @@ export interface SpillSize {
 	readonly cols: number
 }
 
+// The values a formula last spilled, row by row; undefined where the cell was since given a value of its own.
+export type SpilledValues = readonly (readonly (PluginScalar | undefined)[])[]
+
 export interface SpillHost {
 	// What the formula at `anchor` spills over now (the file's ref, or what it last spilled), and the values it last
 	// spilled there (undefined before it first calculated here: whatever the cells hold then is its).
 	// `unsettled`: the formula may be a legacy block over that size instead (EngineCell.unsettled).
 	owned(
 		anchor: SimpleCellAddress
-	):
-		| { readonly size: SpillSize; readonly values: readonly (readonly PluginScalar[])[] | undefined; readonly unsettled: boolean }
-		| undefined
+	): { readonly size: SpillSize; readonly values: SpilledValues | undefined; readonly unsettled: boolean } | undefined
 	// The size of what an unsettled formula at `anchor` gives.
 	measured(anchor: SimpleCellAddress, size: SpillSize): void
 	// The formula at `anchor` calculated: its values, row by row, or (blocked) the size it wanted and #SPILL!.
@@ -152,7 +153,7 @@ export class SpillFunctions extends SheetFunctionPlugin {
 		height: number,
 		width: number,
 		owned: SpillSize,
-		values: readonly (readonly PluginScalar[])[] | undefined
+		values: SpilledValues | undefined
 	): boolean {
 		const graph = this.dependencyGraph
 

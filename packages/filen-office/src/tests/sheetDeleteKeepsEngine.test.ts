@@ -1,9 +1,11 @@
-import { describe, expect, it } from "vitest"
+import { HyperFormula } from "hyperformula"
+import { describe, expect, it, vi } from "vitest"
+import { FormulaEngine } from "../core/sheet/formula/index"
 import type { SheetCommandResult, SheetSessionApi } from "../core/sheet/protocol"
 import type { SheetSession } from "../core/sheet/session"
 import type { XlsxDocument } from "../core/xlsx/edit/document"
 import { buildXlsx } from "./oracles/sheet/synthetic"
-import { cells, firstTile, openFixture, tileTexts } from "./sheetSessionFixtures"
+import { cells, firstTile, openFixture, savedBytes, tileTexts } from "./sheetSessionFixtures"
 
 // sheet.delete of a sheet nothing calculated reads takes it out of the live engine in place: the next entry never
 // waits for the whole workbook's engine to be built again.
@@ -12,14 +14,20 @@ function ok(result: SheetCommandResult): void {
 	if (!result.ok) throw new Error(`refused: ${result.refusal.reason}`)
 }
 
-async function open(sheets: { name: string; body: string }[]): Promise<{
+async function open(
+	sheets: { name: string; body: string }[],
+	definedNames = ""
+): Promise<{
 	session: SheetSessionApi
 	document: XlsxDocument
 	sheet: number
 	ids: number[]
 }> {
-	const bytes = buildXlsx({ sheets, application: { name: "Microsoft Excel", version: "16.0300" }, calcPr: 'calcId="191029"' })
-	const { session, info } = await openFixture(bytes)
+	const { session, info } = await openFixture(
+		definedNames === ""
+			? buildXlsx({ sheets, application: { name: "Microsoft Excel", version: "16.0300" }, calcPr: 'calcId="191029"' })
+			: { sheets, workbookTail: `<definedNames>${definedNames}</definedNames><calcPr calcId="191029"/>` }
+	)
 	const document = (session as unknown as SheetSession<XlsxDocument>).document
 
 	const sheet = info.sheets[0]?.id ?? 0
@@ -292,4 +300,152 @@ describe("sheet.delete keeps the engine", () => {
 		expect(document.engine).not.toBeNull()
 		session.close()
 	})
+})
+
+describe("a deletion of rows undone gives the engine its cells back", () => {
+	const row = (r: number, body: string): string => `<row r="${String(r)}">${body}</row>`
+	const formula = (at: string, text: string, value: number): string => `<c r="${at}"><f>${text}</f><v>${String(value)}</v></c>`
+	// A1:A8 1 to 8, A6 what `sixth` says; D1 reads A6 by name, E1 D1, F1 the whole range; T!A1 A6 itself, T!B1 a name of it.
+	const sheets = (sixth: string): { name: string; body: string }[] => [
+		{
+			name: "S",
+			body: `<sheetData>${Array.from({ length: 8 }, (_, r) =>
+				row(
+					r + 1,
+					(r === 5 ? sixth : `<c r="A${String(r + 1)}"><v>${String(r + 1)}</v></c>`) +
+						(r === 0 ? formula("D1", 'INDIRECT("A6")', 6) + formula("E1", "D1+C1", 6) + formula("F1", "SUM(A1:A8)+C1", 36) : "")
+				)
+			).join("")}</sheetData>`
+		},
+		{ name: "T", body: `<sheetData>${row(1, formula("A1", "S!A6*2", 12) + formula("B1", "Six+1", 7))}</sheetData>` }
+	]
+	for (const [kind, sixth] of [
+		["a value", '<c r="A6"><v>6</v></c>'],
+		["a formula", '<c r="A6"><f>A5+1</f><v>6</v></c>']
+	] as const)
+		for (const manual of [false, true])
+			it(`${kind} read by reference, name and INDIRECT, in one evaluation (${manual ? "manual" : "automatic"})`, async () => {
+				const { session, document, sheet, ids } = await open(sheets(sixth), '<definedName name="Six">S!$A$6</definedName>')
+				const other = ids[1] ?? 0
+				const engine = document.engine
+				const results = async (): Promise<string[]> => [
+					...(await shown(session, sheet, ["0,3", "0,4", "0,5"])),
+					...(await shown(session, other, ["0,0", "0,1"]))
+				]
+				const held = (): unknown[] =>
+					[
+						[0, 3],
+						[0, 4],
+						[0, 5]
+					]
+						.map(([r = 0, c = 0]) => document.engine?.result(0, r, c).value)
+						.concat([document.engine?.result(1, 0, 0).value, document.engine?.result(1, 0, 1).value])
+
+				expect(engine).not.toBeNull()
+				expect(await results()).toEqual(["6", "6", "36", "12", "7"])
+
+				if (manual) ok(await session.command({ type: "calc.mode", mode: "manual" }))
+
+				ok(await session.command({ type: "axis.delete", sheet, axis: "rows", at: 5, count: 1 }))
+
+				const evaluated = vi.spyOn(HyperFormula.prototype, "resumeEvaluation")
+				const inserted = vi.spyOn(FormulaEngine.prototype, "insertSliced")
+				const released = vi.spyOn(FormulaEngine.prototype, "releaseEvaluation")
+
+				try {
+					ok(await session.undo())
+					expect(inserted).toHaveBeenCalledTimes(1)
+					expect(released).toHaveBeenCalledTimes(1)
+					// The insert, the cells given back, and what INDIRECT reads followed after each.
+					expect(evaluated.mock.calls.length).toBeLessThanOrEqual(4)
+				} finally {
+					evaluated.mockRestore()
+					inserted.mockRestore()
+					released.mockRestore()
+				}
+
+				expect(document.engine).toBe(engine)
+				expect(await results()).toEqual(["6", "6", "36", "12", "7"])
+				expect(held()).toEqual([6, 6, 36, 12, 7])
+
+				// What reads them next is calculated from the values put back.
+				ok(await typed(session, sheet, 0, 2, "1"))
+
+				if (manual) ok(await session.command({ type: "calc.now" }))
+
+				expect(document.engine).toBe(engine)
+				expect(await results()).toEqual(["6", "7", "37", "12", "7"])
+				session.close()
+			})
+
+	it("recalculates what reads the rows once for the insert and once for the cells", async () => {
+		const { session, sheet } = await open([
+			{
+				name: "S",
+				body: `<sheetData>${Array.from({ length: 20 }, (_, r) =>
+					row(r + 1, `<c r="A${String(r + 1)}"><v>${String(r + 1)}</v></c>${formula(`B${String(r + 1)}`, "SUM(A1:A20)", 210)}`)
+				).join("")}</sheetData>`
+			}
+		])
+
+		ok(await session.command({ type: "axis.delete", sheet, axis: "rows", at: 5, count: 1 }))
+
+		const evaluated = vi.spyOn(HyperFormula.prototype, "resumeEvaluation")
+
+		try {
+			ok(await session.undo())
+			expect(evaluated).toHaveBeenCalledTimes(2)
+		} finally {
+			evaluated.mockRestore()
+		}
+
+		expect(await shown(session, sheet, ["0,1", "5,0", "5,1"])).toEqual(["210", "6", "210"])
+		session.close()
+	})
+
+	// Which of two dynamic arrays spills, each in the other's way, is what the edit left.
+	for (const [inTheWay, blocked, third] of [
+		["=SEQUENCE(3)", "=A8:B8*2", "3"],
+		["=SORT(A1:A8)", "=TRANSPOSE(A6:A8)", "2"]
+	] as const)
+		it(`leaves an array blocked by another blocked: ${blocked} by ${inTheWay}`, async () => {
+			const numbers = [3, 1, 4, 1, 5, 2, 3, 6]
+			const { session, document, sheet } = await open([
+				{
+					name: "S",
+					body: `<sheetData>${numbers
+						.map((value, r) =>
+							row(
+								r + 1,
+								`<c r="A${String(r + 1)}"><v>${String(value)}</v></c><c r="B${String(r + 1)}"><v>${String(r + 1)}</v></c>`
+							)
+						)
+						.join("")}</sheetData>`
+				}
+			])
+			const keys = ["2,4", "3,3", "4,4", "0,7"]
+
+			// E3 spills through E4, where D4 would spill; H1 reads D4.
+			ok(await typed(session, sheet, 2, 4, inTheWay))
+			ok(await typed(session, sheet, 3, 3, blocked))
+			ok(await typed(session, sheet, 0, 7, "=D4+B1"))
+
+			const before = await shown(session, sheet, keys)
+
+			expect(before).toEqual(["1", "#SPILL!", third, "#SPILL!"])
+			ok(await session.command({ type: "axis.delete", sheet, axis: "rows", at: 2, count: 1 }))
+			ok(await session.undo())
+			expect(await shown(session, sheet, keys)).toEqual(before)
+			expect(document.engine?.result(0, 3, 3).value).toBe("#SPILL!")
+
+			// What reads it next is calculated from that.
+			ok(await typed(session, sheet, 0, 1, "100"))
+			expect(await shown(session, sheet, keys)).toEqual(before)
+
+			const { session: again, info } = await openFixture(await savedBytes(session))
+
+			expect(await shown(again, info.sheets[0]?.id ?? 0, keys)).toEqual(before)
+			again.close()
+			session.close()
+		})
 })

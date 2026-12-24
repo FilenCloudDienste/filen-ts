@@ -5,7 +5,7 @@ import { displayedNumber } from "../core/sheet/numfmt/index"
 import type { SheetCommand, SheetCommandResult, SheetDocState, SheetEvent } from "../core/sheet/protocol"
 import { inThreadSheetHost } from "../dom/sheet/host"
 import { odsBytes, table } from "./odsFixtures"
-import { cells, firstTile, IMMEDIATE, openFixture, savedBytes, tileTexts } from "./sheetSessionFixtures"
+import { cells, changeOf, firstTile, IMMEDIATE, openFixture, savedBytes, tileTexts } from "./sheetSessionFixtures"
 import { parts, STYLES } from "./xlsxWriteFixtures"
 
 // When a workbook calculates (calcPr calcMode): manual calculation holds back what an edit does not write itself until
@@ -480,6 +480,136 @@ describe("precision as displayed", () => {
 		session.close()
 	})
 
+	it("puts back what reads a reformatted cell on its own sheet, reported, through undo and redo", async () => {
+		// One!B5 and Two!B5 share an address; One!A2000 reads A1 from another tile.
+		const { session, info, bytes } = await openFixture({
+			sheets: [
+				{
+					name: "One",
+					body:
+						'<sheetData><row r="1"><c r="A1"><v>1.234</v></c><c r="C1"><f>1+1</f><v>2</v></c></row>' +
+						'<row r="5"><c r="B5"><v>777</v></c></row><row r="2000"><c r="A2000"><f>A1*10</f><v>12.34</v></c></row></sheetData>'
+				},
+				{ name: "Two", body: '<sheetData><row r="5"><c r="B5"><f>One!A1*1000</f><v>1234</v></c></row></sheetData>' }
+			],
+			workbookTail: '<calcPr fullPrecision="0"/>'
+		})
+		const [one = 0, two = 0] = info.sheets.map(sheet => sheet.id)
+		const far = Uint32Array.of(1999 >> 6, 0)
+		const shown = async (): Promise<(string | undefined)[]> => {
+			const near = tileTexts(await firstTile(session, one))
+			const [tile] = (await session.tiles(one, far)).tiles
+
+			return [
+				near.get("0,0"),
+				near.get("4,1"),
+				tile === undefined ? undefined : tileTexts(tile).get("1999,0"),
+				tileTexts(await firstTile(session, two)).get("4,1")
+			]
+		}
+		// The cells a call's patches bring, by sheet.
+		const patched = (result: SheetCommandResult): Record<string, string | undefined> => {
+			const texts: Record<string, string | undefined> = {}
+
+			for (const tile of changeOf(result).patches)
+				for (const [key, text] of tileTexts(tile)) texts[`${tile.sheet === one ? "One" : "Two"}!${key}`] = text
+
+			return { far: texts["One!1999,0"], other: texts["Two!4,1"] }
+		}
+
+		await session.intent()
+		await shown()
+		changeOf(
+			await session.command({
+				type: "format.apply",
+				sheet: one,
+				ranges: [{ startRow: 0, startCol: 0, endRow: 0, endCol: 0 }],
+				patch: { numFmt: "0.0" }
+			})
+		)
+		expect(await shown()).toEqual(["1.2", "777", "12", "1200"])
+
+		const formatted = parts(await savedBytes(session))
+
+		expect(patched(await session.undo())).toEqual({ far: "12.34", other: "1234" })
+		expect(await shown()).toEqual(["1.234", "777", "12.34", "1234"])
+		expect(await savedBytes(session)).toEqual(bytes)
+
+		expect(patched(await session.redo())).toEqual({ far: "12", other: "1200" })
+		expect(await shown()).toEqual(["1.2", "777", "12", "1200"])
+		expect(parts(await savedBytes(session))).toEqual(formatted)
+		session.close()
+	})
+
+	it("calculates again what reads a cell given another number format right after opening, and after its undo", async () => {
+		const { session, info, bytes } = await openFixture({
+			sheets: [
+				{
+					name: "One",
+					body: '<sheetData><row r="1"><c r="A1"><v>1.234</v></c><c r="B1"><f>A1*1000</f><v>1234</v></c></row></sheetData>'
+				},
+				{ name: "Two", body: '<sheetData><row r="1"><c r="A1"><f>One!A1*1000</f><v>1234</v></c></row></sheetData>' }
+			],
+			workbookTail: '<calcPr fullPrecision="0"/>'
+		})
+		const [one = 0, two = 0] = info.sheets.map(sheet => sheet.id)
+		const shown = async (): Promise<(string | undefined)[]> => {
+			const tile = tileTexts(await firstTile(session, one))
+
+			return [tile.get("0,0"), tile.get("0,1"), tileTexts(await firstTile(session, two)).get("0,0")]
+		}
+
+		changeOf(
+			await session.command({
+				type: "format.apply",
+				sheet: one,
+				ranges: [{ startRow: 0, startCol: 0, endRow: 0, endCol: 0 }],
+				patch: { numFmt: "0.0" }
+			})
+		)
+		expect(await shown()).toEqual(["1.2", "1200", "1200"])
+
+		changeOf(await session.undo())
+		expect(await shown()).toEqual(["1.234", "1234", "1234"])
+		expect(await savedBytes(session)).toEqual(bytes)
+
+		changeOf(await session.redo())
+		expect(await shown()).toEqual(["1.2", "1200", "1200"])
+
+		changeOf(await session.undo())
+		changeOf(await session.command({ type: "cells.set", sheet: one, cells: cells([[0, 2, "=A1*1000"]]) }))
+		expect(tileTexts(await firstTile(session, one)).get("0,2")).toBe("1234")
+		session.close()
+	})
+
+	it("calculates with a number as shown after the undo of a format given before the workbook had a formula", async () => {
+		const { session, info } = await openFixture({
+			sheets: [{ name: "One", body: '<sheetData><row r="1"><c r="A1"><v>1.234</v></c></row></sheetData>' }],
+			workbookTail: '<calcPr fullPrecision="0"/>'
+		})
+		const sheet = info.sheets[0]?.id ?? 0
+		const typed = async (): Promise<string | undefined> => {
+			changeOf(await session.command({ type: "cells.set", sheet, cells: cells([[0, 1, "=A1*1000"]]) }))
+
+			return tileTexts(await firstTile(session, sheet)).get("0,1")
+		}
+
+		changeOf(
+			await session.command({
+				type: "format.apply",
+				sheet,
+				ranges: [{ startRow: 0, startCol: 0, endRow: 0, endCol: 0 }],
+				patch: { numFmt: "0.0" }
+			})
+		)
+		expect(await typed()).toBe("1200")
+
+		changeOf(await session.undo())
+		changeOf(await session.undo())
+		expect(await typed()).toBe("1234")
+		session.close()
+	})
+
 	it("is switched as an edit: the numbers the cells hold rounded for good, every formula calculated again", async () => {
 		const { session, info } = await openFixture({
 			sheets: [
@@ -516,6 +646,223 @@ describe("precision as displayed", () => {
 })
 
 describe("an undo under manual calculation", () => {
+	it.each<[string, SheetCommand]>([
+		[
+			"cells shifted",
+			{
+				type: "cells.shift",
+				sheet: 0,
+				range: { startRow: 3, startCol: 5, endRow: 3, endCol: 5 },
+				edit: "insert",
+				axis: "rows"
+			}
+		],
+		["a row deleted", { type: "axis.delete", sheet: 0, axis: "rows", at: 2, count: 1 }],
+		[
+			"rows sorted",
+			{
+				type: "sort.apply",
+				sheet: 0,
+				range: { startRow: 3, startCol: 5, endRow: 4, endCol: 5 },
+				orientation: "rows",
+				header: false,
+				caseSensitive: false,
+				keys: [{ index: 5, descending: false }]
+			}
+		]
+	])("leaves results calculated since the edit to wait again: %s", async (_, command) => {
+		const { session, info } = await openFixture({
+			sheets: [
+				{
+					name: "One",
+					body:
+						'<sheetData><row r="1"><c r="A1"><v>1</v></c><c r="B1"><f>A1*2</f><v>2</v></c></row><row r="3"><c r="A3"><v>9</v></c></row>' +
+						'<row r="4"><c r="F4"><v>7</v></c></row><row r="5"><c r="F5"><v>3</v></c></row></sheetData>'
+				}
+			],
+			workbookTail: '<calcPr calcId="191029" calcMode="manual" calcOnSave="0"/>'
+		})
+		const sheet = info.sheets[0]?.id ?? 0
+		const calculated = async (): Promise<string | undefined> => {
+			changeOf(await session.command({ type: "calc.now" }))
+
+			return tileTexts(await firstTile(session, sheet)).get("0,1")
+		}
+
+		changeOf(await session.command({ type: "cells.set", sheet, cells: cells([[0, 0, "5"]]) }))
+		changeOf(await session.command({ ...command, sheet } as SheetCommand))
+		expect(await calculated()).toBe("10")
+		expect(calculationOf(await session.undo())?.pending).toBe(true)
+		expect(await calculated()).toBe("10")
+		await session.redo()
+		expect(await calculated()).toBe("10")
+		session.close()
+	})
+
+	it("puts back an array's result typed over, which goes with the array's cell", async () => {
+		const { session, info } = await openFixture({
+			sheets: [{ name: "One", body: "<sheetData/>" }],
+			workbookTail: '<calcPr calcId="191029" calcMode="manual"/>'
+		})
+		const sheet = info.sheets[0]?.id ?? 0
+		const set = async (row: number, col: number, input: string): Promise<void> => {
+			changeOf(await session.command({ type: "cells.set", sheet, cells: cells([[row, col, input]]) }))
+		}
+		const shown = async (): Promise<(string | undefined)[]> => {
+			const texts = tileTexts(await firstTile(session, sheet))
+
+			return ["0,0", "1,0", "2,0", "3,0", "0,3"].map(key => texts.get(key))
+		}
+
+		await set(0, 0, "=SEQUENCE(4)")
+		await set(0, 3, "=SUM(A1:A9)")
+		changeOf(await session.command({ type: "calc.now" }))
+		expect(await shown()).toEqual(["1", "2", "3", "4", "10"])
+
+		await set(1, 0, "x")
+		changeOf(await session.undo())
+		changeOf(
+			await session.command({
+				type: "cells.clear",
+				sheet,
+				ranges: [{ startRow: 0, startCol: 0, endRow: 0, endCol: 0 }],
+				what: "contents"
+			})
+		)
+		changeOf(await session.command({ type: "calc.now" }))
+		expect(await shown()).toEqual([undefined, undefined, undefined, undefined, "0"])
+		expect(parts(await savedBytes(session))["xl/worksheets/sheet1.xml"] ?? "").not.toContain('r="A2"')
+		session.close()
+	})
+
+	it.each([
+		["a sheet duplicated", { type: "sheet.duplicate", sheet: 1 }],
+		["a sheet deleted", { type: "sheet.delete", sheet: 1 }],
+		["a sheet added", { type: "sheet.add" }],
+		["a sheet moved", { type: "sheet.move", sheet: 1, to: 2 }],
+		["a sheet renamed", { type: "sheet.rename", sheet: 1, name: "V" }]
+	] as const)("saves what cells give without the edit where a save calculated them with it: %s", async (_, command) => {
+		const value = (cell = ""): string => `<sheetData><row r="1"><c r="A1"><v>1</v></c>${cell}</row></sheetData>`
+		const { session, info } = await openFixture({
+			sheets: [
+				{
+					name: "Main",
+					body:
+						'<sheetData><row r="1"><c r="A1"><f>SHEETS()</f><v>4</v></c><c r="B1"><f>SUM(S:U!A1)</f><v>2</v></c>' +
+						'<c r="C1"><f>IFERROR(INDIRECT("T!A1"),-1)</f><v>1</v></c><c r="D1"><f>SUM(T:U!A1)</f><v>3</v></c>' +
+						'<c r="E1"><f>Rate+F6</f><v>1</v></c><c r="F1"><f>F6+T!A1</f><v>1</v></c><c r="G1"><f>T!C1+1</f><v>3</v></c></row></sheetData>'
+				},
+				// A copy or an undone deletion gives the engine a formula after the sheet, still empty, went in.
+				{ name: "T", body: value('<c r="C1"><f>A1*2</f><v>2</v></c>') },
+				{ name: "S", body: value() },
+				{ name: "U", body: value() }
+			],
+			workbookTail:
+				'<definedNames><definedName name="Rate">T!$A$1</definedName></definedNames><calcPr calcId="191029" calcMode="manual"/>'
+		})
+		const ids = info.sheets.map(({ id }) => id)
+		const main = ids[0] ?? 0
+		const saved = async (): Promise<string[]> => {
+			const sheet = parts(await savedBytes(session))["xl/worksheets/sheet1.xml"] ?? ""
+
+			return Array.from(sheet.matchAll(/<c r="[A-G]1"[^>]*><f>[^<]*<\/f><v>([^<]*)<\/v>/g), match => match[1] ?? "")
+		}
+		const type = async (input: string): Promise<void> => {
+			changeOf(await session.command({ type: "cells.set", sheet: main, cells: cells([[5, 5, input]]) }))
+		}
+		const run = async (): Promise<void> => {
+			changeOf(await session.command("sheet" in command ? { ...command, sheet: ids[command.sheet] ?? 0 } : command))
+		}
+		const undo = async (): Promise<void> => {
+			changeOf(await session.undo())
+		}
+		const redo = async (): Promise<void> => {
+			changeOf(await session.redo())
+		}
+
+		await type("0")
+
+		const before = ["4", "2", "1", "3", "1", "1", "3"]
+
+		expect(await saved()).toEqual(before)
+		await run()
+
+		const after = await saved()
+
+		expect(after).not.toEqual(before)
+
+		// What waits is what the undo or redo itself leaves, no edit after it.
+		await undo()
+		expect(await saved()).toEqual(before)
+		await redo()
+		expect(await saved()).toEqual(after)
+		await undo()
+		await redo()
+		expect(await saved()).toEqual(after)
+		await undo()
+
+		// An input typed and left waiting: calculated with the edit, then without it.
+		await type("20")
+		await run()
+		await saved()
+		await undo()
+		expect(await saved()).toEqual(["4", "2", "1", "3", "21", "21", "3"])
+		session.close()
+	})
+
+	it("puts back what reads a defined name that was deleted", async () => {
+		const { session, info } = await openFixture({
+			sheets: [
+				{
+					name: "One",
+					body: '<sheetData><row r="1"><c r="A1"><v>10</v></c><c r="B1"><f>Rate+A1</f><v>20</v></c><c r="C1"><f>B1+1</f><v>21</v></c></row></sheetData>'
+				}
+			],
+			workbookTail:
+				'<definedNames><definedName name="Rate">One!$A$1</definedName></definedNames><calcPr calcId="191029" calcMode="manual"/>'
+		})
+		const sheet = info.sheets[0]?.id ?? 0
+		const shown = async (): Promise<(string | undefined)[]> => {
+			const texts = tileTexts(await firstTile(session, sheet))
+
+			return [texts.get("0,1"), texts.get("0,2")]
+		}
+
+		changeOf(await session.command({ type: "cells.set", sheet, cells: cells([[0, 0, "20"]]) }))
+		changeOf(await session.command({ type: "names.delete", names: [{ name: "Rate", scope: null }] }))
+		changeOf(await session.command({ type: "calc.now" }))
+		expect(await shown()).toEqual(["#NAME?", "#NAME?"])
+
+		expect(calculationOf(await session.undo())?.pending).toBe(true)
+		changeOf(await session.command({ type: "calc.now" }))
+		expect(await shown()).toEqual(["40", "41"])
+		session.close()
+	})
+
+	it("keeps what waits for Calculate Now when a deleted sheet makes a name one the engine can hold", async () => {
+		const value = (n: number): string => `<sheetData><row r="1"><c r="A1"><v>${String(n)}</v></c></row></sheetData>`
+		const { session, info } = await openFixture({
+			sheets: [
+				{
+					name: "Main",
+					body: '<sheetData><row r="1"><c r="A1"><v>8</v></c><c r="B1"><f>A1*10</f><v>80</v></c></row></sheetData>'
+				},
+				{ name: "S", body: value(1) },
+				{ name: "T", body: value(2) }
+			],
+			workbookTail:
+				'<definedNames><definedName name="Tot">_xlfn.LAMBDA(_xlpm.x,_xlpm.x+SUM(S:T!$A$1))</definedName></definedNames>' +
+				'<calcPr calcId="191029" calcMode="manual"/>'
+		})
+		const [main = 0, first = 0] = info.sheets.map(({ id }) => id)
+
+		changeOf(await session.command({ type: "cells.set", sheet: main, cells: cells([[0, 0, "50"]]) }))
+		changeOf(await session.command({ type: "sheet.delete", sheet: first }))
+		changeOf(await session.command({ type: "calc.now" }))
+		expect(tileTexts(await firstTile(session, main)).get("0,1")).toBe("500")
+		session.close()
+	})
+
 	// A1:A4 = 2, 3, 1, 4.
 	const NUMBERS = [2, 3, 1, 4]
 	const opened = {

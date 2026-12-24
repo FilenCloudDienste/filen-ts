@@ -9,7 +9,7 @@ import { AxisChange, partialAxis, restoreAxisChange, wholeAxis, wholeAxisTargets
 import { CellLog, cellKeyOf } from "./history"
 import { fittedRows } from "./formatHeights"
 import { patchedParts, RunPatcher } from "./formatRuns"
-import type { EngineCell, RecalculatedCell } from "../../sheet/formula/formulaEngine"
+import type { EngineCell } from "../../sheet/formula/formulaEngine"
 import type { SheetChangeSink, SheetEditStep, SheetHandled } from "../../sheet/registry"
 
 // Cell formats an edit asks for, as appended records: the format a cell had, patched, becomes a new cell format
@@ -346,19 +346,64 @@ export async function syncEngine(document: XlsxDocument, log: CellLog, clock?: S
 	for (const [sheet, cells] of bySheet) await restoreEngineCells(document, sheet, cells, clock)
 }
 
+// A cell cleared as an undo or redo gives the engine cells back, by engine sheet index.
+function clearedKey(sheet: number, row: number, col: number): string {
+	return `${String(sheet)},${String(cellKeyOf(row, col))}`
+}
+
+// Runs `give`, which gives the engine cells put back (restoreEngineCells, engine sets) with evaluation held: what reads
+// any of them is recalculated once. It adds the cells it clears besides (clearedKey) to the set it is given. The step's
+// log has the results already, but under manual calculation (restoredResults).
+export async function restoringEngine(
+	document: XlsxDocument,
+	clock: SliceClock | undefined,
+	give: (cleared: Set<string>) => Promise<void>
+): Promise<void> {
+	const engine = document.engine
+
+	if (engine === null) return
+
+	const cleared = new Set<string>()
+
+	try {
+		engine.holdEvaluation()
+		await give(cleared)
+
+		// It failed on what it was given: gone, and what it held with it.
+		if (document.engine !== engine) return
+
+		const results = await engine.releaseEvaluation(document.manualCalc, clock)
+
+		// A cleared cell's result is a spill's.
+		document.restoredResults(
+			cleared.size === 0
+				? results
+				: results.map(result =>
+						cleared.has(clearedKey(result.sheet, result.row, result.col)) ? { ...result, spilled: true as const } : result
+					)
+		)
+	} catch {
+		document.dropEngine()
+	}
+}
+
 // Cells an undo or redo put back, given to the engine as they now stand, an array formula among them with the cells it
 // spills over. With a clock, in parts of ENGINE_SLICE cells, evaluation held between them, yielding once the slice is up.
+// With `cleared` the caller holds evaluation (restoringEngine).
 export async function restoreEngineCells(
 	document: XlsxDocument,
 	sheet: SheetId,
 	cells: readonly { row: number; col: number }[],
-	clock?: SliceClock
+	clock?: SliceClock,
+	cleared?: Set<string>
 ): Promise<void> {
 	const engine = document.engine
 	const model = document.model(sheet)
 	const index = document.engineIndex(sheet)
 
 	if (engine === null || model === null || index < 0 || cells.length === 0) return
+
+	if (cleared === undefined) return restoringEngine(document, clock, held => restoreEngineCells(document, sheet, cells, clock, held))
 
 	// What an array put back spilled past the cells it is put back over (its input changed since, left for Calculate
 	// Now): cleared, or it stays as a value in the array's way.
@@ -372,61 +417,25 @@ export async function restoreEngineCells(
 
 		return { ...own, restored: true }
 	}
+	const give = async (count: number, part: (start: number, end: number) => EngineCell[]): Promise<void> => {
+		for (let start = 0; start < count; start += ENGINE_SLICE) {
+			engine.set(index, part(start, start + ENGINE_SLICE))
+
+			if (clock?.due === true) await clock.pause()
+		}
+	}
+
+	await give(cells.length, (start, end) => cells.slice(start, end).map(restored))
+
+	if (past.length === 0) return
+
 	// Those of `past` not among the cells put back, cleared.
-	const clearing = (): EngineCell[] => {
-		if (past.length === 0) return []
+	const given = new Set(cells.map(cell => cellKeyOf(cell.row, cell.col)))
+	const clearing = past.filter(cell => !given.has(cellKeyOf(cell.row, cell.col))).map(cell => ({ ...cell, content: null }))
 
-		const given = new Set(cells.map(cell => cellKeyOf(cell.row, cell.col)))
+	for (const cell of clearing) cleared.add(clearedKey(index, cell.row, cell.col))
 
-		return past.filter(cell => !given.has(cellKeyOf(cell.row, cell.col))).map(cell => ({ ...cell, content: null }))
-	}
-	// The results, a cleared cell's as a spill's.
-	const reported = (results: RecalculatedCell[], cleared: readonly EngineCell[]): RecalculatedCell[] => {
-		if (cleared.length === 0) return results
-
-		const keys = new Set(cleared.map(cell => cellKeyOf(cell.row, cell.col)))
-
-		return results.map(result =>
-			result.sheet === index && keys.has(cellKeyOf(result.row, result.col)) ? { ...result, spilled: true as const } : result
-		)
-	}
-
-	if (clock === undefined) {
-		document.restoredResults(
-			document.guarded(() => {
-				const given = cells.map(restored)
-				const cleared = clearing()
-
-				return reported(engine.set(index, cleared.length === 0 ? given : [...given, ...cleared]), cleared)
-			})
-		)
-
-		return
-	}
-
-	// In parts, evaluation held until all are in: what reads them is recalculated once.
-	try {
-		engine.holdEvaluation()
-
-		for (let start = 0; start < cells.length; start += ENGINE_SLICE) {
-			engine.set(index, cells.slice(start, start + ENGINE_SLICE).map(restored))
-
-			if (clock.due) await clock.pause()
-		}
-
-		const cleared = clearing()
-
-		for (let start = 0; start < cleared.length; start += ENGINE_SLICE) {
-			engine.set(index, cleared.slice(start, start + ENGINE_SLICE))
-
-			if (clock.due) await clock.pause()
-		}
-
-		// The step's log has the results already, but under manual calculation (restoredResults).
-		document.restoredResults(reported(await engine.releaseEvaluation(document.manualCalc, clock), cleared))
-	} catch {
-		document.dropEngine()
-	}
+	await give(clearing.length, (start, end) => clearing.slice(start, end))
 }
 
 // Every logged cell reported, as one range per sheet.
@@ -510,7 +519,7 @@ export interface FormatPlanEntry {
 // workbook's style limit.
 // `fitRows`: the edit may change font sizes, so the rows it touched fit their fonts again (formatHeights.ts). `runs`:
 // what the fonts of rich text take besides what changes of their cell's (formatRuns.ts).
-export function formatPlan(
+export async function formatPlan(
 	document: XlsxDocument,
 	sheet: SheetId,
 	entries: readonly FormatPlanEntry[],
@@ -519,6 +528,12 @@ export function formatPlan(
 	fitRows = false,
 	runs = new RunPatcher(document, new Set())
 ): Promise<SheetHandled> {
+	// Under precision as displayed a number format changes results: the engine is built from the cells as they stand.
+	if (document.displayedPrecision && document.engine === null) {
+		await document.readyAllSheets(slicing)
+		await document.engineBeforeRows(changes)
+	}
+
 	return runSliced(planSteps(document, sheet, entries, changes, fitRows, runs), slicing === undefined ? undefined : sliceClock(slicing))
 }
 
@@ -751,11 +766,17 @@ function* planSteps(
 		for (const range of looked) sink.look(sheet, range)
 	}
 	const replay = (which: "before" | "after", sink: SheetChangeSink): void => {
-		restoreStyles(store, log, which)
+		// What was recalculated is logged too: results, on any sheet, which only the document's own writer puts back.
+		if (reformatted.length > 0) document.restoreLog(log, which)
+		else restoreStyles(store, log, which)
+
 		document.workbook.changes.sheetRows(sheet)
 		restoreAxisChange(document, axes, which, sink)
 
-		if (reformatted.length > 0) document.recalculate(sheet, reformatted, null, sink)
+		if (reformatted.length > 0) {
+			reportLogged(log, sink, "content")
+			document.recalculate(sheet, reformatted, null, sink)
+		}
 
 		report(sink)
 	}
@@ -772,9 +793,9 @@ function* planSteps(
 }
 
 // The cells a format edit gave another number format that hold a number or a formula, where precision as displayed
-// makes the format what they calculate with (none otherwise).
+// makes the format what they calculate with (none otherwise). Without an engine too: an undo may find one built since.
 function reformattedCells(document: XlsxDocument, sheet: SheetId, log: CellLog): { row: number; col: number }[] {
-	if (!document.displayedPrecision || document.engine === null) return []
+	if (!document.displayedPrecision) return []
 
 	const styles = document.styles
 	const cells: { row: number; col: number }[] = []

@@ -1972,6 +1972,66 @@ describe("INDIRECT in a workbook", () => {
 		session.close()
 	})
 
+	describe("shows what INDIRECT reads through undo and redo of an edit made before the engine is built", () => {
+		const open = async (formula: string, result: string): Promise<{ session: SheetSessionApi; sheet: number; data: number }> => {
+			const bytes = buildXlsx({
+				sheets: [
+					{ name: "Main", body: `<sheetData><row r="1"><c r="A1"><f>${formula}</f><v>${result}</v></c></row></sheetData>` },
+					{ name: "Data", body: '<sheetData><row r="1"><c r="A1"><v>42</v></c></row></sheetData>' }
+				],
+				application: { name: "Microsoft Excel", version: "16.0300" },
+				calcPr: 'calcId="191029"'
+			})
+			const opened = await inThreadSheetHost().open(bytes, { kind: "xlsx", slicing: IMMEDIATE }, () => undefined)
+
+			if (opened.kind !== "opened") throw new Error(`expected an open, got ${opened.kind}`)
+
+			return { session: opened.session, sheet: opened.info.sheets[0]?.id ?? 0, data: opened.info.sheets[1]?.id ?? 0 }
+		}
+		// What A1 shows once the engine is built from the cells as they stand.
+		const shown = async (session: SheetSessionApi, sheet: number): Promise<string> => {
+			await session.intent()
+
+			return (await texts(session, sheet, ["A1"]))[0] ?? ""
+		}
+
+		for (const { edit, formula, before, after } of [
+			{ edit: "rename", formula: 'INDIRECT("Data!A1")', before: "42", after: "#REF!" },
+			{ edit: "add", formula: 'IFERROR(INDIRECT("Extra!A1")+5,-1)', before: "-1", after: "5" },
+			{ edit: "delete", formula: 'IFERROR(INDIRECT("Data!A1")+5,-1)', before: "47", after: "-1" }
+		] as const)
+			it(`sheet.${edit}`, async () => {
+				const { session, sheet, data } = await open(formula, before)
+				const source = await session.save()
+
+				// Right after the open: no engine is live yet.
+				ok(
+					await session.command(
+						edit === "rename"
+							? { type: "sheet.rename", sheet: data, name: "New" }
+							: edit === "add"
+								? { type: "sheet.add", name: "Extra" }
+								: { type: "sheet.delete", sheet: data }
+					)
+				)
+				expect(await shown(session, sheet)).toBe(after)
+
+				ok(await session.undo())
+				expect(await shown(session, sheet)).toBe(before)
+
+				const undone = await session.save()
+
+				if (!source.ok || !undone.ok) throw new Error("save refused")
+				expect(undone.bytes).toEqual(source.bytes)
+
+				ok(await session.redo())
+				expect(await shown(session, sheet)).toBe(after)
+				ok(await session.undo())
+				expect(await shown(session, sheet)).toBe(before)
+				session.close()
+			})
+	})
+
 	it("is taken back whole by undo after a sheet is added or renamed: undone, the save is the source", async () => {
 		// B1 reads A1, whose function the app does not calculate (#NAME?): what INDIRECT gives is not stored as a value.
 		const bytes = buildXlsx({

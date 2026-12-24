@@ -36,6 +36,24 @@ describe("sheet session: circular references", () => {
 		session.close()
 	})
 
+	it.each([
+		["a column", { axis: "cols", at: 4 }],
+		["a row", { axis: "rows", at: 3 }]
+	] as const)("lets go of a circle deleted with %s of the range its formula reads", async (_, place) => {
+		const { session, info, events } = await openFixture({ sheets: [{ name: "Data", body: ROW }] })
+		const sheet = info.sheets[0]?.id ?? 0
+
+		await firstTile(session, sheet)
+		await session.intent()
+		changeOf(await session.command({ type: "cells.set", sheet, cells: cells([[3, 4, "=SUM(D1:G8)"]]) }))
+		expect(circular(events).at(-1)?.cells).toEqual([{ sheet, row: 3, col: 4 }])
+		changeOf(await session.command({ type: "axis.delete", sheet, ...place, count: 1 }))
+		expect(circular(events).at(-1)?.cells).toEqual([])
+		changeOf(await session.undo())
+		expect(circular(events).at(-1)?.cells).toEqual([{ sheet, row: 3, col: 4 }])
+		session.close()
+	})
+
 	it("iterates under calcPr iterate, and reports no circle", async () => {
 		const { session, info, events } = await openFixture({
 			sheets: [{ name: "Data", body: '<sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData>' }],

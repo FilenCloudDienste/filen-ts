@@ -1,9 +1,11 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import { unzipSync, zipSync } from "fflate"
+import { CellFlag } from "../core/sheet/protocol"
+import { XlsxDocument } from "../core/xlsx/edit/document"
 import { encodeUtf8 } from "../core/xml/index"
 import { buildFixture, parts, type Fixture } from "./xlsxWriteFixtures"
 import { ZIP_ENTRY_TIME } from "./zipTime"
-import { firstTile, openFixture, savedBytes, tileEntry, changeOf } from "./sheetSessionFixtures"
+import { cells, firstTile, openFixture, savedBytes, tileEntry, tileTexts, changeOf } from "./sheetSessionFixtures"
 
 // Sheets deleted, moved, hidden and shown, and tab colours: what the saved workbook holds, and that an undo gives
 // the source back.
@@ -88,6 +90,242 @@ describe("sheet session: sheets moved", () => {
 		expect(parts(await savedBytes(session))["xl/workbook.xml"]).toBe(parts(bytes)["xl/workbook.xml"])
 		session.close()
 	})
+})
+
+// Right after the open, before the engine is built: SUM over One:Six, the place of Six and the count of the sheets.
+describe("sheet session: what reads the sheets' order when they change first", () => {
+	const value = (n: number): string => `<sheetData><row r="1"><c r="A1"><v>${String(n)}</v></c></row></sheetData>`
+	const source = {
+		sheets: [
+			{
+				name: "Main",
+				body:
+					'<sheetData><row r="1"><c r="A1"><f>SUM(One:Six!A1)</f><v>111</v></c><c r="B1"><f>SHEET("Six")</f><v>4</v></c>' +
+					'<c r="C1"><f>SHEETS()</f><v>5</v></c></row></sheetData>'
+			},
+			{ name: "One", body: value(1) },
+			{ name: "Two", body: value(10) },
+			{ name: "Six", body: value(100) },
+			{ name: "Ten", body: value(1000) }
+		]
+	}
+
+	it.each([
+		["a sheet deleted", { type: "sheet.delete", sheet: 2 }, ["101", "3", "4"]],
+		["a sheet moved", { type: "sheet.move", sheet: 2, to: 4 }, ["101", "3", "5"]],
+		["a sheet added last", { type: "sheet.add" }, ["111", "4", "6"]],
+		["a sheet added between", { type: "sheet.add", index: 1 }, ["111", "5", "6"]],
+		["a sheet duplicated", { type: "sheet.duplicate", sheet: 2 }, ["121", "5", "6"]]
+	] as const)("%s", async (_, command, after) => {
+		const { session, info, bytes } = await openFixture(source)
+		const ids = info.sheets.map(({ id }) => id)
+		const results = async (): Promise<{ shown: (string | undefined)[]; saved: string[] }> => {
+			const texts = tileTexts(await firstTile(session, ids[0] ?? 0))
+			const saved = parts(await savedBytes(session))["xl/worksheets/sheet1.xml"] ?? ""
+
+			return {
+				shown: ["0,0", "0,1", "0,2"].map(key => texts.get(key)),
+				saved: Array.from(saved.matchAll(/<\/f><v>([^<]*)<\/v>/g), match => match[1] ?? "")
+			}
+		}
+
+		changeOf(await session.command("sheet" in command ? { ...command, sheet: ids[command.sheet] ?? 0 } : command))
+		expect(await results()).toEqual({ shown: after, saved: after })
+		changeOf(await session.undo())
+		expect(await savedBytes(session)).toEqual(bytes)
+		changeOf(await session.redo())
+		expect(await results()).toEqual({ shown: after, saved: after })
+		session.close()
+	})
+})
+
+describe("sheet session: a defined name over a 3-D span", () => {
+	const value = (n: number): string => `<sheetData><row r="1"><c r="A1"><v>${String(n)}</v></c></row></sheetData>`
+	// Names over the span itself, over a sum of it and over that name; a formula of the last sheet reading one.
+	const source = {
+		sheets: [
+			{
+				name: "Main",
+				body:
+					'<sheetData><row r="1"><c r="A1"><f>YearTotal</f><v>111</v></c><c r="B1"><f>A1*2</f><v>222</v></c>' +
+					'<c r="C1"><f>SUM(Span)+1</f><v>112</v></c><c r="D1"><f>Twice</f><v>222</v></c></row></sheetData>'
+			},
+			{ name: "Jan", body: value(1) },
+			{ name: "Feb", body: value(10) },
+			{
+				name: "Mar",
+				body: '<sheetData><row r="1"><c r="A1"><v>100</v></c><c r="B1"><f>YearTotal</f><v>111</v></c></row></sheetData>'
+			}
+		],
+		workbookTail:
+			'<definedNames><definedName name="Span">Jan:Mar!$A$1</definedName><definedName name="Twice">YearTotal*2</definedName>' +
+			'<definedName name="YearTotal">SUM(Jan:Mar!$A$1)</definedName></definedNames>'
+	}
+	const read = async (session: Awaited<ReturnType<typeof openFixture>>["session"], sheet: number) => {
+		const texts = tileTexts(await firstTile(session, sheet))
+		const saved = parts(await savedBytes(session))["xl/worksheets/sheet1.xml"] ?? ""
+
+		return {
+			shown: ["0,0", "0,1", "0,2", "0,3"].map(key => texts.get(key)),
+			saved: Array.from(saved.matchAll(/<\/f><v>([^<]*)<\/v>/g), match => match[1] ?? "")
+		}
+	}
+
+	it.each([
+		["a sheet added last", { type: "sheet.add" }, 111],
+		["a sheet added between", { type: "sheet.add", index: 2 }, 111],
+		["a sheet of the span duplicated", { type: "sheet.duplicate", sheet: 2 }, 121],
+		["a sheet within the span deleted", { type: "sheet.delete", sheet: 2 }, 101],
+		["the span's last sheet deleted", { type: "sheet.delete", sheet: 3 }, 11],
+		["a sheet moved out of the span", { type: "sheet.move", sheet: 2, to: 0 }, 101]
+	] as const)("is calculated through %s, first of all edits, its undo and redo", async (_, command, total) => {
+		const { session, info, bytes } = await openFixture(source)
+		const ids = info.sheets.map(({ id }) => id)
+		const main = ids[0] ?? 0
+		const after = [total, total * 2, total + 1, total * 2].map(String)
+
+		changeOf(await session.command("sheet" in command ? { ...command, sheet: ids[command.sheet] ?? 0 } : command))
+		expect(await read(session, main)).toEqual({ shown: after, saved: after })
+		changeOf(await session.undo())
+		expect(await savedBytes(session)).toEqual(bytes)
+		changeOf(await session.redo())
+		expect(await read(session, main)).toEqual({ shown: after, saved: after })
+		session.close()
+	})
+
+	it("follows its cells: a value typed, a row inserted into one of its sheets", async () => {
+		const { session, info } = await openFixture(source)
+		const [main = 0, jan = 0, feb = 0] = info.sheets.map(({ id }) => id)
+
+		changeOf(await session.command({ type: "cells.set", sheet: jan, cells: cells([[0, 0, "5"]]) }))
+		expect((await read(session, main)).shown).toEqual(["115", "230", "116", "230"])
+		changeOf(await session.command({ type: "axis.insert", sheet: feb, axis: "rows", at: 0, count: 1 }))
+		expect((await read(session, main)).shown).toEqual(["105", "210", "106", "210"])
+		changeOf(await session.undo())
+		expect((await read(session, main)).shown).toEqual(["115", "230", "116", "230"])
+		session.close()
+	})
+
+	it("is given to the engine again only where the edited sheet is one the name reads", async () => {
+		const { session, info } = await openFixture({
+			...source,
+			workbookTail:
+				'<definedNames><definedName name="Mixed">SUM(Jan:Feb!$A$1)+Mar!$A$1</definedName>' +
+				'<definedName name="Span">Jan:Mar!$A$1</definedName><definedName name="Twice">Mixed*2</definedName>' +
+				'<definedName name="YearTotal">SUM(Jan:Mar!$A$1)</definedName></definedNames>'
+		})
+		const [main = 0, , feb = 0, mar = 0] = info.sheets.map(({ id }) => id)
+		const given: number[] = []
+		const recalculate = vi.spyOn(XlsxDocument.prototype, "recalculate")
+		const count = async (edit: () => Promise<unknown>): Promise<void> => {
+			recalculate.mockClear()
+			await edit()
+			given.push(recalculate.mock.calls.reduce((sum, [, cells]) => sum + cells.length, 0))
+		}
+
+		try {
+			// A first edit builds the engine.
+			changeOf(await session.command({ type: "cells.set", sheet: feb, cells: cells([[0, 0, "20"]]) }))
+
+			const before = ["121", "242", "122", "242"]
+
+			expect((await read(session, main)).shown).toEqual(before)
+			await count(async () => changeOf(await session.command({ type: "axis.insert", sheet: main, axis: "rows", at: 3, count: 1 })))
+			await count(async () => changeOf(await session.undo()))
+			expect(given).toEqual([0, 0])
+			expect((await read(session, main)).shown).toEqual(before)
+
+			// The cell Mixed names on its own goes with its row, and is back with it.
+			await count(async () => changeOf(await session.command({ type: "axis.delete", sheet: mar, axis: "rows", at: 0, count: 1 })))
+			expect((await read(session, main)).shown).toEqual(["21", "42", "22", "#REF!"])
+			await count(async () => changeOf(await session.undo()))
+			expect((await read(session, main)).shown).toEqual(before)
+			expect(given.slice(2).every(cells => cells > 0)).toBe(true)
+		} finally {
+			recalculate.mockRestore()
+		}
+
+		session.close()
+	})
+
+	it("reads a span that ends at a sheet's copy, its name in quotes with parentheses", async () => {
+		const { session, info } = await openFixture(source)
+		const mar = info.sheets[3]?.id ?? 0
+
+		// The copy gets a name of its own: SUM('Jan:Mar (2)'!$A$1).
+		const change = changeOf(await session.command({ type: "sheet.duplicate", sheet: mar }))
+		const copy = change.sheets?.at(-1)?.id ?? 0
+
+		expect(tileEntry(await firstTile(session, copy), 0, 1)?.text).toBe("211")
+		changeOf(
+			await session.command({
+				type: "cells.set",
+				sheet: copy,
+				cells: cells([
+					[0, 0, "300"],
+					[0, 2, "=SUM('Jan:Mar (2)'!A1)"]
+				])
+			})
+		)
+
+		const tile = await firstTile(session, copy)
+
+		expect([tileEntry(tile, 0, 1)?.text, tileEntry(tile, 0, 2)?.text]).toEqual(["411", "411"])
+		session.close()
+	})
+})
+
+it("calculates a formula naming a deleted sheet again once that is undone, held no longer", async () => {
+	const { session, info } = await openFixture({
+		sheets: [
+			{
+				name: "Main",
+				body: '<sheetData><row r="1"><c r="A1"><v>1</v></c><c r="B1"><f>A1+Two!A1</f><v>3</v></c></row></sheetData>'
+			},
+			{ name: "Two", body: '<sheetData><row r="1"><c r="A1"><v>2</v></c></row></sheetData>' }
+		]
+	})
+	const [main = 0, two = 0] = info.sheets.map(({ id }) => id)
+
+	await session.intent()
+	changeOf(await session.command({ type: "sheet.delete", sheet: two }))
+	changeOf(await session.undo())
+	changeOf(await session.command({ type: "cells.set", sheet: main, cells: cells([[0, 0, "5"]]) }))
+
+	const entry = tileEntry(await firstTile(session, main), 0, 1)
+
+	expect(entry?.text).toBe("7")
+	expect((entry?.flags ?? 0) & CellFlag.CACHED).toBe(0)
+	expect(parts(await savedBytes(session))["xl/workbook.xml"]).not.toContain("fullCalcOnLoad")
+	session.close()
+})
+
+it("shows what a 3-D span reads through undo and redo of a move made before the engine is built", async () => {
+	const value = (n: number): string => `<sheetData><row r="1"><c r="A1"><v>${String(n)}</v></c></row></sheetData>`
+	const { session, info } = await openFixture({
+		sheets: [
+			{ name: "Main", body: '<sheetData><row r="1"><c r="A1"><f>SUM(One:Three!A1)</f><v>7</v></c></row></sheetData>' },
+			{ name: "One", body: value(1) },
+			{ name: "Two", body: value(2) },
+			{ name: "Three", body: value(4) }
+		]
+	})
+	const [main = 0, , two = 0] = info.sheets.map(({ id }) => id)
+	const shown = async (): Promise<string | undefined> => {
+		await session.intent()
+
+		return tileTexts(await firstTile(session, main)).get("0,0")
+	}
+
+	changeOf(await session.command({ type: "sheet.move", sheet: two, to: 3 }))
+	expect(await shown()).toBe("5")
+	changeOf(await session.undo())
+	expect(await shown()).toBe("7")
+	changeOf(await session.redo())
+	expect(await shown()).toBe("5")
+	changeOf(await session.undo())
+	expect(await shown()).toBe("7")
+	session.close()
 })
 
 // A filled-down formula is one shared master and children whose stored text is empty, each reading a name over a
@@ -187,13 +425,32 @@ describe("sheet session: shared formulas reading a name a sheet edit changed", (
 
 		changeOf(await session.command({ type: "sheet.move", sheet: two!, to: 2 }))
 
-		// The engine takes no 3-D span in a name: every cell as the master, none keeping the stale 99.
-		expect(await spannedResults(session, one!)).toEqual({
-			shown: ["#REF!", "#REF!", "#REF!"],
-			saved: ["#REF!", "#REF!", "#REF!"]
-		})
+		expect(await spannedResults(session, one!)).toEqual({ shown: ["5", "10", "15"], saved: ["5", "10", "15"] })
 		session.close()
 	})
+})
+
+it("duplicates a sheet without a view of its own that a deletion, undone, made the active one", async () => {
+	const { session, info } = await openFixture({
+		sheets: [
+			{ name: "One", body: "<sheetData/>" },
+			{ name: "Two", body: '<sheetData><row r="1"><c r="A1"><v>7</v></c></row></sheetData>' }
+		]
+	})
+	const [one = 0, two = 0] = info.sheets.map(({ id }) => id)
+
+	changeOf(await session.command({ type: "sheet.delete", sheet: one }))
+	changeOf(await session.undo())
+
+	const copy = changeOf(await session.command({ type: "sheet.duplicate", sheet: two })).sheets?.at(-1)?.id ?? 0
+
+	expect(tileTexts(await firstTile(session, copy)).get("0,0")).toBe("7")
+
+	const reopened = await openFixture(await savedBytes(session))
+
+	expect(reopened.info.sheets.map(({ name }) => name)).toEqual(["One", "Two", "Two (2)"])
+	reopened.session.close()
+	session.close()
 })
 
 describe("sheet session: sheets hidden and shown", () => {
@@ -291,4 +548,53 @@ describe("sheet session: the sheet list after an undo", () => {
 		expect(parts(await savedBytes(session))["xl/workbook.xml"]).toBe(parts(bytes)["xl/workbook.xml"])
 		session.close()
 	})
+})
+
+describe("sheet session: a sheet added after one the session added was deleted", () => {
+	const ONE = { sheets: [{ name: "One", body: '<sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData>' }] }
+	const SEQUENCES: readonly (readonly ["add" | "duplicate", "add" | "duplicate", boolean])[] = [
+		["add", "add", false],
+		["add", "duplicate", false],
+		["duplicate", "add", false],
+		["duplicate", "duplicate", false],
+		["add", "add", true],
+		["duplicate", "duplicate", true]
+	]
+
+	for (const [first, second, saves] of SEQUENCES)
+		it(`saves ${first}, delete, ${second}${saves ? ", saved in between" : ""}, and undoes to the source`, async () => {
+			const { session, info, bytes } = await openFixture(ONE)
+			const one = info.sheets[0]!.id
+			const make = async (kind: "add" | "duplicate"): Promise<number> => {
+				const change = changeOf(
+					await session.command(kind === "add" ? { type: "sheet.add" } : { type: "sheet.duplicate", sheet: one })
+				)
+
+				return change.sheets!.find(sheet => sheet.id !== one)!.id
+			}
+			const added = await make(first)
+
+			if (saves) await savedBytes(session)
+
+			changeOf(await session.command({ type: "sheet.delete", sheet: added }))
+
+			if (saves) await savedBytes(session)
+
+			await make(second)
+
+			const saved = await savedBytes(session)
+			const reopened = await openFixture(saved)
+
+			expect(reopened.info.sheets).toHaveLength(2)
+			reopened.session.close()
+
+			for (let k = 0; k < 3; k++) changeOf(await session.undo())
+
+			expect(await savedBytes(session)).toEqual(bytes)
+
+			for (let k = 0; k < 3; k++) changeOf(await session.redo())
+
+			expect(parts(await savedBytes(session))).toEqual(parts(saved))
+			session.close()
+		})
 })

@@ -99,6 +99,27 @@ describe("the formulaPreview query", () => {
 	})
 })
 
+it("previews a 3-D reference, and a defined name over one", async () => {
+	const value = (n: number): string => sheetBody([[n]])
+	const { session } = await openKeys({
+		sheets: [
+			{ name: "Jan", body: value(1) },
+			{ name: "Feb", body: value(10) }
+		],
+		workbookTail: '<definedNames><definedName name="Total">SUM(Jan:Feb!$A$1)</definedName></definedNames>'
+	})
+
+	await session.intent()
+
+	for (const [formula, result] of [
+		["=SUM(Jan:Feb!A1)*2", 22],
+		["=Total+1", 12]
+	] as const)
+		expect(await session.query("formulaPreview", { sheet: 0, formula })).toEqual({ value: result, error: false, rows: 1, cols: 1 })
+
+	session.close()
+})
+
 describe("checkWrittenFormula", () => {
 	it("checks first, then reads the engine's value, #NAME? as a refusal", async () => {
 		const engine = new FormulaEngine(

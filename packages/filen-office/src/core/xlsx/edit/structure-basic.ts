@@ -1,3 +1,4 @@
+import { partKey } from "../../opc/partNames"
 import { Relationships } from "../../opc/relationships"
 import { sliceClock, type SliceClock, type Slicing } from "../../slicing"
 import {
@@ -17,13 +18,14 @@ import { ChangeLog } from "../model/changes"
 import { FormulaTable } from "../model/formulas"
 import { BLOCK_ROWS, SheetStore, type CellWrite, type RowProperties } from "../model/store"
 import { SheetStrings } from "../model/strings"
-import { CellKind, RowFlag, type XlsxSheetEntry, type XlsxSheetModel } from "../model/types"
+import { CellKind, FormulaKind, RowFlag, type XlsxSheetEntry, type XlsxSheetModel } from "../model/types"
 import { XlsxSheet } from "../read/index"
 import { preimage, type AxisShift } from "../refs/axis"
 import { planRefEdit, type RefPlan } from "../refs/plan"
 import { relationshipType } from "../write/index"
 import type { XlsxDocument } from "./document"
-import { StyleLimitError, appendXf, reportLogged, restoreEngineCells } from "./format"
+import { StyleLimitError, appendXf, reportLogged, restoreEngineCells, restoringEngine } from "./format"
+import { holdsLockedCell } from "./lockedCells"
 import { documentHeadings } from "./structure-view"
 import type { FormulaEngine, RecalculatedCell } from "../../sheet/formula/index"
 import { CellLog, rowState, type CellState } from "./history"
@@ -112,12 +114,11 @@ export function cellBounds(
 	return endRow < 0 ? null : { startRow, startCol, endRow, endCol }
 }
 
-export function planBytes(plan: RefPlan): number {
-	let cells = 0
-
-	for (const pairs of plan.formulaCells.values()) cells += pairs.length
-
-	return 1024 + cells * 48
+// Whole rows or columns.
+function linesOf(axis: SheetAxis, at: number, count: number): SheetRange {
+	return axis === "rows"
+		? { startRow: at, startCol: 0, endRow: at + count - 1, endCol: SHEET_MAX_COLS - 1 }
+		: { startRow: 0, startCol: at, endRow: SHEET_MAX_ROWS - 1, endCol: at + count - 1 }
 }
 
 // axis.insert and axis.delete.
@@ -147,6 +148,10 @@ export async function moveAxis(
 
 	if (!document.allReady) return locked("unreadSheet")
 
+	// Whatever a protected sheet allows, only lines whose every cell is unlocked are deleted, as in Excel.
+	if (type === "delete" && holdsLockedCell(document, sheet, linesOf(axis, at, count)))
+		return { refused: { reason: "protectedSheet", detail: action } }
+
 	// An engine an earlier edit dropped (a moved defined name, a failed recalculation) is built from the cells as
 	// they stand, so this edit is what it recalculates.
 	await document.engineBeforeRows(changes)
@@ -171,18 +176,28 @@ export async function moveAxis(
 	if (!planned.ok) return { refused: planned.refusal }
 
 	const plan = planned.plan
+	const calculations = document.calculations
 
 	// The cells a deletion takes: given back to the engine on undo.
 	const removed: { row: number; col: number }[] = []
+	// Whether an array formula or a data table is among them.
+	let removedArray = false
 
-	const range: SheetRange =
-		axis === "rows"
-			? { startRow: at, startCol: 0, endRow: at + count - 1, endCol: SHEET_MAX_COLS - 1 }
-			: { startRow: 0, startCol: at, endRow: SHEET_MAX_ROWS - 1, endCol: at + count - 1 }
+	const range = linesOf(axis, at, count)
 
 	if (type === "delete")
 		store.forEachCell(range, (row, col, slot) => {
-			if (store.formula(slot) >= 0 || store.kind(slot) !== CellKind.EMPTY) removed.push({ row, col })
+			const formula = store.formula(slot)
+
+			if (formula < 0 && store.kind(slot) === CellKind.EMPTY) return
+
+			removed.push({ row, col })
+
+			if (formula < 0) return
+
+			const kind = store.formulas.kind(formula)
+
+			if (kind === FormulaKind.ARRAY || kind === FormulaKind.DATA_TABLE) removedArray = true
 		})
 
 	const post = new CellLog()
@@ -263,12 +278,12 @@ export async function moveAxis(
 	await document.loadTables()
 	await turnBeforeEngine(clock)
 	await document.applySliced(await engineForward(clock), post, changes, clock)
-	document.positionalCellsMoved(post, changes)
+	document.positionalCellsMoved(sheet, post, changes)
 	await sealSliced(document, post, clock)
 	report(changes)
 
 	return {
-		bytes: planBytes(plan) + post.bytes + removed.length * 16 + (inherited?.bytes ?? 0),
+		bytes: plan.bytes + post.bytes + removed.length * 16 + (inherited?.bytes ?? 0),
 		undo: async sink => {
 			const clock = clockOf()
 
@@ -297,33 +312,46 @@ export async function moveAxis(
 				)
 
 				if (type === "delete") {
-					await restoreEngineCells(document, sheet, [...removed, ...spillsInto(document, sheet, range)], clock)
+					const restored = [...removed, ...spillsInto(document, sheet, range)]
+					// With `cleared`, evaluation is held (restoringEngine).
+					const give = async (cleared?: Set<string>): Promise<void> => {
+						await restoreEngineCells(document, sheet, restored, clock, cleared)
 
-					// A deletion's #REF! does not come back with the rows: the engine gets the formulas again, where they
-					// were before the edit.
-					for (const [formulaSheet] of plan.formulaCells) {
-						const cells = planCellsOf(plan, formulaSheet)
+						// A deletion's #REF! does not come back with the rows: the engine gets those formulas again, where
+						// they were before the edit.
+						for (const [formulaSheet] of plan.lostFormulas) {
+							const cells = planCellsOf({ formulaCells: plan.lostFormulas }, formulaSheet)
 
-						engineSet(
-							document,
-							formulaSheet,
-							formulaSheet === sheet
-								? cells.map(cell =>
-										axis === "rows"
-											? { row: preimage(cell.row, edit), col: cell.col }
-											: { row: cell.row, col: preimage(cell.col, edit) }
-									)
-								: cells
-						)
+							engineSet(
+								document,
+								formulaSheet,
+								formulaSheet === sheet
+									? cells.map(cell =>
+											axis === "rows"
+												? { row: preimage(cell.row, edit), col: cell.col }
+												: { row: cell.row, col: preimage(cell.col, edit) }
+										)
+									: cells
+							)
+						}
+
+						// The cells, the names and the results shown are back: each formula reading a cut name of one cell
+						// reads that cell again (nameCellsMoved spelled it so).
+						for (const [formulaSheet, cells] of document.cellsNaming(document.namesReading(cutCellNames)))
+							engineSet(document, formulaSheet, cells)
 					}
 
-					// The cells, the names and the results shown are back: each formula reading a cut name of one cell
-					// reads that cell again (nameCellsMoved spelled it so).
-					for (const [formulaSheet, cells] of document.cellsNaming(document.namesReading(cutCellNames)))
-						engineSet(document, formulaSheet, cells)
+					// Of two dynamic arrays in each other's way the one calculated first spills: with any, each part is calculated
+					// before the next, so one put back takes its cells again first. Else what reads them is recalculated once.
+					if (removedArray || document.engine?.hasSpills === true) await give()
+					else if (restored.length > 0 || plan.lostFormulas.size > 0 || cutCellNames.size > 0)
+						await restoringEngine(document, clock, give)
 				}
 
-				document.positionalCellsMoved(null, sink)
+				document.positionalCellsMoved(sheet, null, sink)
+
+				// Undoing a deletion puts the sheet's cells back as they were.
+				if (type === "delete") document.snapshotRestored(sheet, calculations)
 			}
 
 			report(sink)
@@ -341,7 +369,7 @@ export async function moveAxis(
 
 			await document.restoreLogSliced(post, "after", clock)
 			document.restoredResults(results)
-			document.positionalCellsMoved(null, sink)
+			document.positionalCellsMoved(sheet, null, sink)
 			report(sink)
 		}
 	}
@@ -533,8 +561,9 @@ export function sheetNameRefusal(document: XlsxDocument, name: string, except: S
 }
 
 export function newSheetPart(document: XlsxDocument): string {
-	const taken = new Set(document.workbook.sheets.map(entry => entry.part.toLowerCase()))
 	const changes = document.workbook.changes
+	// A deleted sheet's part too: the change log holds it as removed.
+	const taken = new Set([...document.workbook.sheets.map(entry => entry.part), ...changes.parts.keys()].map(partKey))
 
 	for (let n = 1; ; n++) {
 		const name = `xl/worksheets/sheet${String(n)}.xml`
@@ -548,6 +577,34 @@ export function relativeTarget(from: string, part: string): string {
 	const directory = from.slice(0, from.lastIndexOf("/") + 1)
 
 	return part.startsWith(directory) ? part.slice(directory.length) : `/${part}`
+}
+
+// A call of SHEET or SHEETS, or a 3-D span (Jan:Mar!A1, 'Jan:My Mar'!A1). Text, not tokens: a needless match costs a
+// build, never a result.
+const READS_SHEET_ORDER = /\bSHEETS?\s*\(|:[\p{L}\p{N}_.\u0080-\uffff]+!|'(?:[^':]|'')+:(?:[^':]|'')+'!/iu
+
+// Whether a formula may read the sheets by their order or count, which a sheet added, copied, moved or deleted changes.
+function readsSheetOrder(document: XlsxDocument): boolean {
+	const workbook = document.workbook
+
+	if (workbook.definedNames.some(defined => READS_SHEET_ORDER.test(defined.formula))) return true
+
+	for (const entry of workbook.sheets) {
+		const formulas = entry.model?.store.formulas
+
+		if (formulas === undefined) continue
+
+		// A shared formula's text is its master's.
+		for (let id = 0; id < formulas.length; id++) if (READS_SHEET_ORDER.test(formulas.text(id))) return true
+	}
+
+	return false
+}
+
+// Before an edit of the sheets' order or count: the engine built from the cells as they stand when none is live, only
+// where a formula reads that order. One built after the edit keeps those formulas' stored results.
+export async function engineBeforeOrder(document: XlsxDocument, changes: SheetChangeSink): Promise<void> {
+	if (document.engine === null && readsSheetOrder(document)) await document.engineBeforeRows(changes)
 }
 
 // sheet.add: an empty worksheet at `index` (after the last by default), named as asked or "SheetN".
@@ -588,6 +645,8 @@ export async function addSheet(
 		if (lock !== null) return { refused: lock }
 	}
 
+	await document.readyAllSheets()
+	await engineBeforeOrder(document, changes)
 	await workbook.parts.relationships(workbook.workbookPart)
 
 	const part = newSheetPart(document)
@@ -625,7 +684,8 @@ export async function addSheet(
 	}
 	const activeBefore = workbook.activeTab
 	const activeAfter = at <= activeBefore && at < sheets.length ? activeBefore + 1 : activeBefore
-	// What INDIRECT recalculates, naming the new sheet by name: its results (logged), taken back by the undo.
+	// What INDIRECT recalculates, naming the new sheet by name: its results (logged), taken back by the undo. An add
+	// made without an engine logs nothing: undone under one built since, what that recalculates is stored.
 	const log = new CellLog()
 	let logged = false
 	const added = async (sink: SheetChangeSink): Promise<void> => {
@@ -638,10 +698,12 @@ export async function addSheet(
 		// Into the live engine where the workbook's order has it (3-D spans across it read it).
 		if (document.engine !== null) {
 			const clock = clockOf()
-			const results = (await document.insertEngineSheet(id, clock)) ?? []
+			const results = await document.insertEngineSheet(id, clock)
 
-			if (logged) await document.restoreLogSliced(log, "after", clock)
-			else {
+			if (logged) {
+				await document.restoreLogSliced(log, "after", clock)
+				document.restoredResults(results ?? [])
+			} else if (results !== null) {
 				await document.applySliced(results, log, sink, clock)
 				await sealSliced(document, log, clock)
 				logged = true
@@ -669,8 +731,13 @@ export async function addSheet(
 
 			// Out of the live engine in place, wherever it holds it (one built since the sheet was added too); what that
 			// recalculates is the log's to give back.
-			await document.removeEngineSheet(id, clock)
-			await document.restoreLogSliced(log, "before", clock)
+			const results = await document.removeEngineSheet(id, clock)
+
+			if (logged) {
+				await document.restoreLogSliced(log, "before", clock)
+				document.restoredResults(results ?? [])
+			} else await document.applySliced(results ?? [], null, sink, clock)
+
 			reportLogged(log, sink, "content")
 			sink.sheets()
 		},
@@ -725,7 +792,8 @@ export async function renameSheet(
 	const plan = planned.plan
 	const workbook = document.workbook
 	const from = target.name
-	// What INDIRECT recalculates, naming sheets by name: its results (logged), put back by undo and redo.
+	// What INDIRECT recalculates, naming sheets by name: its results (logged), put back by undo and redo. A rename made
+	// without an engine logs nothing: undone under one built since, what that recalculates is stored, a redo logs it.
 	const log = new CellLog()
 	let logged = false
 	const apply = async (which: "before" | "after", sink: SheetChangeSink): Promise<void> => {
@@ -746,16 +814,20 @@ export async function renameSheet(
 		if (engine !== null && index >= 0) {
 			const results = await document.guardedSliced(() => engine.renameSheetSliced(index, target.name, clock))
 
-			if (!logged) {
-				await document.applySliced(results, log, sink, clock)
-				await sealSliced(document, log, clock)
-				logged = true
+			if (!logged && document.engine === engine) {
+				await document.applySliced(results, which === "after" ? log : null, sink, clock)
+
+				if (which === "after") {
+					await sealSliced(document, log, clock)
+					logged = true
+				}
 
 				return finish(sink)
 			}
-		}
 
-		if (logged) await document.restoreLogSliced(log, which, clock)
+			await document.restoreLogSliced(log, which, clock)
+			document.restoredResults(results)
+		} else if (logged) await document.restoreLogSliced(log, which, clock)
 
 		finish(sink)
 	}
@@ -775,5 +847,5 @@ export async function renameSheet(
 
 	await apply("after", changes)
 
-	return { bytes: planBytes(plan), undo: sink => apply("before", sink), redo: sink => apply("after", sink) }
+	return { bytes: plan.bytes, undo: sink => apply("before", sink), redo: sink => apply("after", sink) }
 }
