@@ -1,5 +1,6 @@
 import type { Node } from "prosemirror-model"
 import { parseFraction } from "../../../drawingml/reader"
+import { VML_RELATIVE_FROM_H, VML_RELATIVE_FROM_V } from "../../../vml/index"
 import { NodeKind, decodeUtf8, escapeAttribute, type XmlDocument } from "../../../xml/index"
 import type { DocxEditContext } from "../../edit/context"
 import { NO_SOURCE, PICTURE_WATERMARK_ID, TEXT_WATERMARK_ID, docxSchema } from "../../edit/schema"
@@ -80,26 +81,8 @@ const FLOAT_DISTANCE = 114300
 const INLINE_CHILDREN = new Set(["extent", "effectExtent", "docPr", "cNvGraphicFramePr", "graphic"])
 const WRAP_ELEMENTS = new Set(["wrapNone", "wrapSquare", "wrapTight", "wrapThrough", "wrapTopAndBottom"])
 // ST_RelFromH / ST_RelFromV as VML's mso-position-*-relative names them.
-const VML_RELATIVE_H: Readonly<Record<string, string>> = {
-	column: "text",
-	margin: "margin",
-	page: "page",
-	character: "char",
-	leftMargin: "left-margin-area",
-	rightMargin: "right-margin-area",
-	insideMargin: "inner-margin-area",
-	outsideMargin: "outer-margin-area"
-}
-const VML_RELATIVE_V: Readonly<Record<string, string>> = {
-	paragraph: "text",
-	margin: "margin",
-	page: "page",
-	line: "line",
-	topMargin: "top-margin-area",
-	bottomMargin: "bottom-margin-area",
-	insideMargin: "inner-margin-area",
-	outsideMargin: "outer-margin-area"
-}
+const VML_RELATIVE_H: ReadonlyMap<string, string> = new Map([...VML_RELATIVE_FROM_H].map(([vml, from]) => [from, vml]))
+const VML_RELATIVE_V: ReadonlyMap<string, string> = new Map([...VML_RELATIVE_FROM_V].map(([vml, from]) => [from, vml]))
 
 // A VML position in percent, which goes before margin-left / margin-top.
 const VML_PERCENT_POSITION = ["mso-left-percent", "mso-top-percent"]
@@ -670,9 +653,9 @@ function fallbackEdits(
 		changes.set("margin-left", points(state.posX ?? 0))
 		changes.set("margin-top", points(state.posY ?? 0))
 		changes.set("mso-position-horizontal", "absolute")
-		changes.set("mso-position-horizontal-relative", VML_RELATIVE_H[state.relH] ?? "text")
+		changes.set("mso-position-horizontal-relative", VML_RELATIVE_H.get(state.relH) ?? "text")
 		changes.set("mso-position-vertical", "absolute")
-		changes.set("mso-position-vertical-relative", VML_RELATIVE_V[state.relV] ?? "text")
+		changes.set("mso-position-vertical-relative", VML_RELATIVE_V.get(state.relV) ?? "text")
 
 		for (const key of VML_PERCENT_POSITION) changes.set(key, null)
 	}

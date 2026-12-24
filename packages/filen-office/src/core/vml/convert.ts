@@ -27,6 +27,7 @@ import { NodeKind, type XmlDocument } from "../xml/index"
 import { parseVmlColor } from "./color"
 import { emitVmlPath, ellipseArc, evaluateFormulas, type CoordinateMap, type VmlSegment } from "./path"
 import {
+	isTrue,
 	lengthPx,
 	parseAngleValue,
 	parseFractionValue,
@@ -193,14 +194,6 @@ class ShapeProps {
 	childAttrNs(local: string, group: D, name: string): string | undefined {
 		return this.reader.attrNs(this.own(local), group, name) ?? this.reader.attrNs(this.typeChild(local), group, name)
 	}
-}
-
-function isTrue(text: string | undefined, fallback: boolean): boolean {
-	if (text === undefined) return fallback
-
-	const value = text.trim().toLowerCase()
-
-	return value === "t" || value === "true" || value === "1" || value === "on"
 }
 
 interface Transform {
@@ -374,19 +367,7 @@ class VmlWalker {
 
 		if (points.length < 2) return
 
-		let minX = Infinity
-		let minY = Infinity
-		let maxX = -Infinity
-		let maxY = -Infinity
-
-		for (const [x, y] of points) {
-			minX = Math.min(minX, x)
-			minY = Math.min(minY, y)
-			maxX = Math.max(maxX, x)
-			maxY = Math.max(maxY, y)
-		}
-
-		const box: Box = { x: minX, y: minY, w: maxX - minX, h: maxY - minY }
+		const box = boundsOf(points)
 		const matrix = multiply(parent.matrix, boxMatrix(box.x, box.y, box.w, box.h, transform.rotation, transform.flipH, transform.flipV))
 		const paint = this.painter(props, box, matrix, hidden)
 		const list = this.list
@@ -395,7 +376,7 @@ class VmlWalker {
 		const at = (index: number): readonly [number, number] => {
 			const point = points[index] ?? [0, 0]
 
-			return [point[0] - minX, point[1] - minY]
+			return [point[0] - box.x, point[1] - box.y]
 		}
 		const [sx, sy] = at(0)
 
@@ -887,21 +868,11 @@ class VmlWalker {
 
 		if (content < 0) return
 
-		const insets = (reader.attr(textbox, "inset") ?? "").split(",")
-		const inset = (index: number, fallback: number): number => {
-			const part = insets[index]
-
-			return part === undefined || part.trim() === "" ? fallback : lengthPx(part, fallback)
-		}
-		const boxStyle = parseStyle(reader.attr(textbox, "style"))
-		const flow = (boxStyle.get("layout-flow") ?? "").toLowerCase()
-		const flowAlt = (boxStyle.get("mso-layout-flow-alt") ?? "").toLowerCase()
-		const vertical: TextVertical =
-			flowAlt === "bottom-to-top" ? "vert270" : flow === "vertical" || flow === "vertical-ideographic" ? "vert" : "horz"
+		const { insets, vertical, style: boxStyle } = vmlTextFlow(reader, textbox)
 		const anchor = (style.get("v-text-anchor") ?? "top").toLowerCase()
 		const rect = this.textRect(props, box)
 		const body: TextBodyProps = {
-			insets: { left: inset(0, 9.6), top: inset(1, 4.8), right: inset(2, 9.6), bottom: inset(3, 4.8) },
+			insets,
 			anchor: anchor.startsWith("middle") ? "ctr" : anchor.startsWith("bottom") ? "b" : "t",
 			anchorCenter: anchor.includes("center"),
 			vertical,
@@ -991,6 +962,52 @@ function arrow(props: ShapeProps, end: "start" | "end"): LineEnd | undefined {
 		width: ARROW_WIDTHS.get((props.childAttr("stroke", `${end}arrowwidth`) ?? "medium").toLowerCase()) ?? 3,
 		length: ARROW_LENGTHS.get((props.childAttr("stroke", `${end}arrowlength`) ?? "medium").toLowerCase()) ?? 3
 	}
+}
+
+// How the text of v:textbox `textbox` sits in its shape: its insets in px (an empty entry keeps its default) and the
+// way it runs, with the text box's own style.
+export function vmlTextFlow(
+	reader: DrawingReader,
+	textbox: number
+): { readonly insets: Inset; readonly vertical: TextVertical; readonly style: ReadonlyMap<string, string> } {
+	const insets = (reader.attr(textbox, "inset") ?? "").split(",")
+	const inset = (index: number, fallback: number): number => lengthPx(insets[index], fallback)
+	const style = parseStyle(reader.attr(textbox, "style"))
+	const flow = (style.get("layout-flow") ?? "").toLowerCase()
+	const flowAlt = (style.get("mso-layout-flow-alt") ?? "").toLowerCase()
+
+	return {
+		insets: { left: inset(0, 9.6), top: inset(1, 4.8), right: inset(2, 9.6), bottom: inset(3, 4.8) },
+		vertical: flowAlt === "bottom-to-top" ? "vert270" : flow === "vertical" || flow === "vertical-ideographic" ? "vert" : "horz",
+		style
+	}
+}
+
+// The bounding box of at least one point. A loop, not Math.min(...points): a long polyline would overflow the argument
+// stack.
+function boundsOf(points: readonly (readonly [number, number])[]): Box {
+	let minX = Infinity
+	let minY = Infinity
+	let maxX = -Infinity
+	let maxY = -Infinity
+
+	for (const [x, y] of points) {
+		if (x < minX) minX = x
+		if (y < minY) minY = y
+		if (x > maxX) maxX = x
+		if (y > maxY) maxY = y
+	}
+
+	return { x: minX, y: minY, w: maxX - minX, h: maxY - minY }
+}
+
+// The frame (px) of top-level shape `shape` with style `style`, from where its margins place it: its style's size, or
+// the bounding box of a line, polyline or curve, which has its geometry in its points.
+export function vmlFrame(reader: DrawingReader, shape: number, style: ReadonlyMap<string, string>): Box {
+	const local = reader.local(shape)
+	const points = LINE_LIKE.has(local) ? linePoints(new ShapeProps(reader, shape), local) : []
+
+	return points.length > 0 ? boundsOf(points) : { x: 0, y: 0, w: lengthPx(style.get("width"), 0), h: lengthPx(style.get("height"), 0) }
 }
 
 // Points of a line-like element in its parent's coordinates.
@@ -1140,42 +1157,11 @@ export function convertVml(context: VmlContext, document: XmlDocument, node: num
 
 	if (shape < 0) return undefined
 
-	const local = reader.local(shape)
 	const style = parseStyle(reader.attr(shape, "style"))
-	const props = new ShapeProps(reader, shape)
-	let width = lengthPx(style.get("width"), 0)
-	let height = lengthPx(style.get("height"), 0)
-	let originX = 0
-	let originY = 0
-
-	if (LINE_LIKE.has(local)) {
-		const points = linePoints(props, local)
-
-		if (points.length > 0) {
-			// A loop, not Math.min(...points): a long polyline would overflow the argument stack.
-			let maxX = -Infinity
-			let maxY = -Infinity
-
-			originX = Infinity
-			originY = Infinity
-
-			for (const [x, y] of points) {
-				if (x < originX) originX = x
-				if (y < originY) originY = y
-				if (x > maxX) maxX = x
-				if (y > maxY) maxY = y
-			}
-
-			width = maxX - originX
-			height = maxY - originY
-		}
-	}
-
+	const { x: originX, y: originY, w: width, h: height } = vmlFrame(reader, shape, style)
 	const allowInCell = isTrue(reader.attrNs(shape, D.O, "allowincell"), true)
 	const base = readPlacement(style, wrapOf(reader, shape), allowInCell, { width, height })
-	const placement: VmlPlacement = LINE_LIKE.has(local)
-		? { ...base, marginLeft: base.marginLeft + originX, marginTop: base.marginTop + originY }
-		: base
+	const placement: VmlPlacement = { ...base, marginLeft: base.marginLeft + originX, marginTop: base.marginTop + originY }
 	const list = new DrawingList()
 
 	list.width = width

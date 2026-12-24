@@ -256,7 +256,11 @@ class Painter {
 		const width = clamp(data.width, 0, MAX_COORD, 0)
 		const height = clamp(data.height, 0, MAX_COORD, 0)
 
+		// A flat drawing (a straight line) gets no viewBox, so nothing scales, and a side of 1px: an svg without area is not
+		// drawn.
 		if (width > 0 && height > 0) root.setAttribute("viewBox", `0 0 ${fmt(width)} ${fmt(height)}`)
+		else if (width > 0) root.style.setProperty("min-height", "1px")
+		else if (height > 0) root.style.setProperty("min-width", "1px")
 
 		root.setAttribute("preserveAspectRatio", "none")
 		root.setAttribute("overflow", "visible")

@@ -70,6 +70,15 @@ export function parseStyle(style: string | undefined): Map<string, string> {
 	return out
 }
 
+// A VML boolean ("t", "true", "1", "on"); any other text is false.
+export function isTrue(text: string | undefined, fallback: boolean): boolean {
+	if (text === undefined) return fallback
+
+	const value = text.trim().toLowerCase()
+
+	return value === "t" || value === "true" || value === "1" || value === "on"
+}
+
 // VML fractions: "0.5", ".5", "50%", or fixed point "32768f" (1/65536 units).
 export function parseFractionValue(text: string | undefined, fallback: number): number {
 	if (text === undefined) return fallback
@@ -157,6 +166,29 @@ export type VerticalRelative =
 	| "bottom-margin-area"
 	| "inner-margin-area"
 	| "outer-margin-area"
+
+// What DrawingML calls each frame VML positions against (mso-position-*-relative as ST_RelFromH / ST_RelFromV).
+export const VML_RELATIVE_FROM_H: ReadonlyMap<string, string> = new Map<HorizontalRelative, string>([
+	["text", "column"],
+	["margin", "margin"],
+	["page", "page"],
+	["char", "character"],
+	["left-margin-area", "leftMargin"],
+	["right-margin-area", "rightMargin"],
+	["inner-margin-area", "insideMargin"],
+	["outer-margin-area", "outsideMargin"]
+])
+export const VML_RELATIVE_FROM_V: ReadonlyMap<string, string> = new Map<VerticalRelative, string>([
+	["text", "paragraph"],
+	["margin", "margin"],
+	["page", "page"],
+	["line", "line"],
+	["top-margin-area", "topMargin"],
+	["bottom-margin-area", "bottomMargin"],
+	["inner-margin-area", "insideMargin"],
+	["outer-margin-area", "outsideMargin"]
+])
+
 export type VmlWrapType = "square" | "tight" | "through" | "topAndBottom" | "none"
 export type VmlWrapSide = "both" | "left" | "right" | "largest"
 export type VmlTextAnchor =

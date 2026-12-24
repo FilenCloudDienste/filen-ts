@@ -222,6 +222,20 @@ describe("paintDrawing", () => {
 		expect(svg.childNodes.length).toBe(0)
 	})
 
+	it("gives the root svg of a flat drawing area, unscaled", () => {
+		const minimum = (width: number, height: number): string[] => {
+			const { style } = paintDrawing(data(list(width, height)), context())
+
+			return [style.getPropertyValue("min-width"), style.getPropertyValue("min-height")]
+		}
+
+		expect(paintDrawing(data(list(120, 0)), context()).hasAttribute("viewBox")).toBe(false)
+		expect(minimum(120, 0)).toEqual(["", "1px"])
+		expect(minimum(0, 80)).toEqual(["1px", ""])
+		expect(minimum(120, 80)).toEqual(["", ""])
+		expect(minimum(0, 0)).toEqual(["", ""])
+	})
+
 	it("writes every path command", () => {
 		const target = list()
 		const fill = target.paint({ kind: "solid", color: rgba("FF0000") })

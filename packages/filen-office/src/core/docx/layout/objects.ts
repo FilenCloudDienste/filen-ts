@@ -7,6 +7,16 @@ import { Item, RevisionView } from "../model/kinds"
 import { Ns } from "../model/namespaces"
 import type { StoryPart } from "../model/part"
 import type { PictureBullet } from "../numbering/numbering"
+import {
+	VML_RELATIVE_FROM_H,
+	VML_RELATIVE_FROM_V,
+	isTrue,
+	lengthPx,
+	parseStyle,
+	vmlFrame,
+	vmlTextFlow,
+	type VmlWrapSide
+} from "../../vml/index"
 import { ommlToMathTree, type MathElement, type OmmlRevisionView } from "../../math/index"
 import { ref } from "./edits"
 import { ALL_REVISION_MARKS, revisionMarked, sameRevisionMarks, type RevisionMarks } from "./styles"
@@ -102,6 +112,8 @@ export class ObjectTable {
 	readonly warps: (TextWarp | undefined)[] = []
 	// Equations measured while a font was still loading: measured again once fonts are in.
 	readonly provisional = new Set<number>()
+	// What each equation was measured with: its font size, and the width of MATH_PROBE in its font.
+	private readonly measured = new Map<number, { readonly fontSize: number; readonly probe: number }>()
 	private readonly byItem = new Map<number, number>()
 	// Ids by part, in order, until the part is released.
 	private readonly byPart = new Map<number, number[]>()
@@ -171,12 +183,24 @@ export class ObjectTable {
 		return this.byMarkup.get(ref(part, item))?.find(id => sameRevisionMarks(this.equationMarks(id), marks)) ?? -1
 	}
 
+	// Whether equation `id` was measured in the font asked for now. While fonts load only the size is compared: the
+	// widths of stand-ins say nothing.
+	measuredIn(id: number, fontSize: number, probe: number): boolean {
+		const measured = this.measured.get(id)
+
+		return measured?.fontSize === fontSize && (measured.probe === probe || this.provisional.has(id))
+	}
+
+	setMeasured(id: number, fontSize: number, probe: number): void {
+		this.measured.set(id, { fontSize, probe })
+	}
+
 	// The changes equation `id` marks (in the Markup view).
 	equationMarks(id: number): RevisionMarks {
 		return this.markups.get(id) ?? ALL_REVISION_MARKS
 	}
 
-	// Equation `id` is the Markup view of its item with `marks`.
+	// Equation `id` is the Markup view of its item with `marks`, in place of the one there was.
 	setEquationMarks(id: number, marks: RevisionMarks): void {
 		if (sameRevisionMarks(marks, ALL_REVISION_MARKS)) this.markups.delete(id)
 		else this.markups.set(id, marks)
@@ -184,8 +208,16 @@ export class ObjectTable {
 		const key = ref(this.parts[id] ?? -1, this.items[id] ?? -1)
 		const ids = this.byMarkup.get(key)
 
-		if (ids === undefined) this.byMarkup.set(key, [id])
-		else if (!ids.includes(id)) ids.push(id)
+		if (ids === undefined) {
+			this.byMarkup.set(key, [id])
+
+			return
+		}
+
+		const before = ids.findIndex(other => sameRevisionMarks(this.equationMarks(other), marks))
+
+		if (before < 0) ids.push(id)
+		else ids[before] = id
 	}
 
 	add(
@@ -249,6 +281,7 @@ export class ObjectTable {
 				this.warps[id] = undefined
 				this.provisional.delete(id)
 				this.markups.delete(id)
+				this.measured.delete(id)
 			}
 
 			this.byPart.delete(part)
@@ -360,57 +393,40 @@ function drawingFloat(drawing: DrawingInfo, part: StoryPart): FloatSpec | undefi
 	}
 }
 
-// CSS-like lengths in VML style attributes.
-function vmlLength(value: string | undefined): number | undefined {
-	if (value === undefined) return undefined
-
-	const match = /^\s*(-?[\d.]+)\s*(pt|in|cm|mm|px|pc|emu)?\s*$/.exec(value)
-
-	if (match === null) return undefined
-
-	const n = Number(match[1])
-
-	if (!Number.isFinite(n)) return undefined
-
-	switch (match[2]) {
-		case "in":
-			return n * 96
-		case "cm":
-			return (n * 96) / 2.54
-		case "mm":
-			return (n * 96) / 25.4
-		case "pc":
-			return n * 16
-		case "pt":
-			return points(n)
-		case "emu":
-			return emu(n)
-		default:
-			// Unitless VML lengths are EMU-free pixels in Word's output.
-			return n
-	}
-}
-
-function vmlStyle(style: string | undefined): Map<string, string> {
-	const out = new Map<string, string>()
-
-	if (style === undefined) return out
-
-	for (const declaration of style.split(";")) {
-		const colon = declaration.indexOf(":")
-
-		if (colon > 0) out.set(declaration.slice(0, colon).trim().toLowerCase(), declaration.slice(colon + 1).trim())
-	}
-
-	return out
-}
-
 const VML_WRAPS: Readonly<Record<string, WrapType>> = {
 	square: "square",
 	tight: "tight",
 	through: "through",
 	topAndBottom: "topAndBottom",
 	none: "none"
+}
+
+// w10:wrap@side as wp:anchor wrapping names it.
+const VML_WRAP_SIDES: ReadonlyMap<string, string> = new Map<VmlWrapSide, string>([
+	["both", "bothSides"],
+	["left", "left"],
+	["right", "right"],
+	["largest", "largest"]
+])
+
+function vmlStyle(part: StoryPart, vml: VmlInfo): ReadonlyMap<string, string> {
+	return parseStyle(vml.shape < 0 ? undefined : part.reader.attr(vml.shape, Ns.None, "style"))
+}
+
+// How the text of the first text box in the VML at `item` sits in its shape: insets as ObjectTable holds them, and the
+// way it runs, undefined for horizontal text.
+function vmlTextbox(part: StoryPart, item: number): { readonly insets: number[]; readonly vertical: string | undefined } {
+	let box = item + 1
+
+	while (box < part.end(item) && part.kinds[box] !== Item.Textbox) box = part.end(box)
+
+	const textbox = box < part.end(item) ? part.document.parent(part.node(box)) : -1
+	const { insets, vertical } = vmlTextFlow(drawingReader(part.document, part.reader.namespaces), textbox)
+
+	return {
+		insets: [insets.left, insets.top, insets.right, insets.bottom],
+		vertical: vertical === "horz" ? undefined : vertical
+	}
 }
 
 export function textboxStories(model: DocxModel, part: StoryPart, item: number): number[] | undefined {
@@ -602,12 +618,15 @@ export function inlineObjectWidth(model: DocxModel, part: StoryPart, item: numbe
 
 	if (vml === undefined) return 0
 
-	const style = vmlStyle(vml.shape < 0 ? undefined : part.reader.attr(vml.shape, Ns.None, "style"))
+	const style = vmlStyle(part, vml)
 
 	if (style.get("visibility") === "hidden" || style.get("display") === "none" || style.get("position") === "absolute") return 0
 
-	return vmlLength(style.get("width")) ?? 0
+	return vml.shape < 0 ? 0 : vmlFrame(drawingReader(part.document, part.reader.namespaces), vml.shape, style).w
 }
+
+// Text whose width tells the fonts equations are measured in apart (family, weight, scaling).
+const MATH_PROBE = "Mix=0"
 
 export interface PlacedObject {
 	readonly id: number
@@ -620,7 +639,8 @@ export interface PlacedObject {
 // Registers (once) and sizes the drawing, VML or equation at `item`. `fontsMissing`: fonts are still loading,
 // so an equation measured now is measured again later. An equation holding tracked changes is an object per
 // revision view `view` (each shows it otherwise; the object's index is the view), and in the Markup view one per
-// set of `marks` it shows (a set shown before: that set's object again).
+// set of `marks` it shows (a set shown before: that set's object again). An equation whose font changed since (a style
+// was modified) becomes a new object: renderers keep content by id.
 export function objectAt(
 	model: DocxModel,
 	table: ObjectTable,
@@ -634,13 +654,16 @@ export function objectAt(
 	marks: RevisionMarks = ALL_REVISION_MARKS
 ): PlacedObject | undefined {
 	const kind = part.kinds[item]
-	const tracked = (kind === Item.Math || kind === Item.MathParagraph) && equationTracked(part, item)
+	const equation = kind === Item.Math || kind === Item.MathParagraph
+	const tracked = equation && equationTracked(part, item)
 	const markup = tracked && view === RevisionView.Markup
-	const existing = markup
+	const known = markup
 		? table.markupIdOf(part.index, item, marks)
 		: tracked
 			? table.viewIdOf(part.index, item, view)
 			: table.idOf(part.index, item)
+	const probe = equation ? measureText(MATH_PROBE) : 0
+	const existing = equation && known >= 0 && !table.measuredIn(known, fontSize, probe) ? -1 : known
 
 	if (existing >= 0 && (fontsMissing || !table.provisional.has(existing))) {
 		return {
@@ -688,41 +711,44 @@ export function objectAt(
 		if (vml === undefined) return undefined
 
 		const reader = part.reader
-		const style = vmlStyle(vml.shape < 0 ? undefined : reader.attr(vml.shape, Ns.None, "style"))
+		const style = vmlStyle(part, vml)
 
 		if (style.get("visibility") === "hidden" || style.get("display") === "none") return undefined
 
 		const custom = sizer?.size({ kind: ObjectKind.VML, part, item, drawing: undefined, vml, fontSize })
-		const width = custom?.width ?? vmlLength(style.get("width")) ?? 0
-		const height = custom?.height ?? vmlLength(style.get("height")) ?? 0
+		const frame = vml.shape < 0 ? undefined : vmlFrame(drawingReader(part.document, reader.namespaces), vml.shape, style)
+		const width = custom?.width ?? frame?.w ?? 0
+		const height = custom?.height ?? frame?.h ?? 0
 		let float: FloatSpec | undefined
 
 		if (style.get("position") === "absolute") {
 			const wrapNode = vml.shape < 0 ? -1 : reader.child(vml.shape, Ns.W10, "wrap")
 			const wrapType = wrapNode < 0 ? undefined : reader.attr(wrapNode, Ns.None, "type")
+			const wrapSide = wrapNode < 0 ? undefined : reader.attr(wrapNode, Ns.None, "side")
 			const z = Number(style.get("z-index") ?? "0")
 
 			float = {
-				horizontalFrom: style.get("mso-position-horizontal-relative") ?? "column",
+				horizontalFrom: VML_RELATIVE_FROM_H.get(style.get("mso-position-horizontal-relative") ?? "") ?? "column",
 				horizontalAlign: style.get("mso-position-horizontal"),
-				horizontalOffset: vmlLength(style.get("margin-left") ?? style.get("left")) ?? 0,
-				verticalFrom: style.get("mso-position-vertical-relative") ?? "paragraph",
+				horizontalOffset: lengthPx(style.get("margin-left") ?? style.get("left"), 0) + (frame?.x ?? 0),
+				verticalFrom: VML_RELATIVE_FROM_V.get(style.get("mso-position-vertical-relative") ?? "") ?? "paragraph",
 				verticalAlign: style.get("mso-position-vertical"),
-				verticalOffset: vmlLength(style.get("margin-top") ?? style.get("top")) ?? 0,
+				verticalOffset: lengthPx(style.get("margin-top") ?? style.get("top"), 0) + (frame?.y ?? 0),
 				wrap: wrapType === undefined ? "none" : (VML_WRAPS[wrapType] ?? "square"),
-				wrapText: "bothSides",
+				wrapText: VML_WRAP_SIDES.get(wrapSide ?? "") ?? "bothSides",
 				behindDoc: Number.isFinite(z) && z < 0,
 				allowOverlap: true,
-				layoutInCell: true,
-				distTop: 0,
-				distBottom: 0,
-				distLeft: points(9),
-				distRight: points(9),
+				layoutInCell: vml.shape < 0 || isTrue(reader.attr(vml.shape, Ns.O, "allowincell"), true),
+				distTop: lengthPx(style.get("mso-wrap-distance-top"), 0),
+				distBottom: lengthPx(style.get("mso-wrap-distance-bottom"), 0),
+				distLeft: lengthPx(style.get("mso-wrap-distance-left"), points(9)),
+				distRight: lengthPx(style.get("mso-wrap-distance-right"), points(9)),
 				zOrder: Number.isFinite(z) ? z : 0
 			}
 		}
 
 		const textboxes = vml.textboxes > 0 ? textboxStories(model, part, item) : undefined
+		const text = textboxes === undefined ? undefined : vmlTextbox(part, item)
 		const id = table.add(
 			ObjectKind.VML,
 			part.index,
@@ -733,13 +759,14 @@ export function objectAt(
 			custom?.ascent ?? height,
 			float,
 			textboxes,
-			textboxes === undefined ? undefined : [9.6, 4.8, 9.6, 4.8]
+			text?.insets,
+			text?.vertical
 		)
 
 		return { id, width, height, ascent: custom?.ascent ?? height, anchored: float !== undefined }
 	}
 
-	if (kind === Item.Math || kind === Item.MathParagraph) {
+	if (equation) {
 		const custom = sizer?.size({ kind: ObjectKind.MATH, part, item, drawing: undefined, vml: undefined, fontSize })
 		const estimated =
 			custom === undefined
@@ -761,6 +788,7 @@ export function objectAt(
 			table.heights[existing] = height
 			table.ascents[existing] = ascent
 			table.provisional.delete(existing)
+			table.setMeasured(existing, fontSize, probe)
 
 			return { id: existing, width, height, ascent, anchored: false }
 		}
@@ -770,6 +798,8 @@ export function objectAt(
 		if (tracked) table.setViewId(part.index, item, view, id)
 		if (markup) table.setEquationMarks(id, marks)
 		if (fontsMissing) table.provisional.add(id)
+
+		table.setMeasured(id, fontSize, probe)
 
 		return { id, width, height, ascent, anchored: false }
 	}
