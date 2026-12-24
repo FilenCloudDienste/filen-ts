@@ -107,16 +107,15 @@ export const GRAPHIC_URIS: ReadonlyMap<string, GraphicKind> = new Map<string, Gr
 export type GraphicKind = "picture" | "shape" | "group" | "canvas" | "chart" | "chartEx" | "smartArt" | "ink" | "lockedCanvas" | "unknown"
 
 // mc:Choice branches are taken only when every required namespace is one the model reads; anything else
-// (ink, 3D models; chartex unless its chart draws, understandsChoiceWithChartex) falls back to the producer's own
-// fallback, usually a picture.
+// (ink, 3D models, w16se:symEx emoji; chartex unless its chart draws, understandsChoiceWithChartex) falls back to
+// the producer's own fallback, usually a picture.
 const UNDERSTOOD_CHOICE_URIS = new Set<string>([
 	...(URIS_OF_GROUP[Ns.Wps] ?? []),
 	...(URIS_OF_GROUP[Ns.Wpg] ?? []),
 	...(URIS_OF_GROUP[Ns.W14] ?? []),
 	...(URIS_OF_GROUP[Ns.W15] ?? []),
 	...(URIS_OF_GROUP[Ns.M] ?? []),
-	"http://schemas.microsoft.com/office/drawing/2010/main",
-	"http://schemas.microsoft.com/office/word/2015/wordml/symex"
+	"http://schemas.microsoft.com/office/drawing/2010/main"
 ])
 
 export function understandsChoice(uri: string): boolean {
@@ -130,6 +129,30 @@ const CHARTEX_REQUIRES = /^http:\/\/schemas\.microsoft\.com\/office\/drawing\/\d
 export function understandsChoiceWithChartex(uri: string): boolean {
 	return UNDERSTOOD_CHOICE_URIS.has(uri) || CHARTEX_REQUIRES.test(uri)
 }
+
+// The w: elements recording a tracked change, their w:id in one space: the model counts them among the ids used, gate 2
+// as revision:<id> (verify.ts, a range's end shares its start's id), and a new one must have an author and a date
+// (checks/revisions.ts).
+export const REVISION_ELEMENTS: ReadonlySet<string> = new Set([
+	"ins",
+	"del",
+	"moveFrom",
+	"moveTo",
+	"rPrChange",
+	"pPrChange",
+	"sectPrChange",
+	"tblPrChange",
+	"trPrChange",
+	"tcPrChange",
+	"tblGridChange",
+	"tblPrExChange",
+	"numberingChange",
+	"cellIns",
+	"cellDel",
+	"cellMerge",
+	"moveFromRangeStart",
+	"moveToRangeStart"
+])
 
 // Element codes. Only the names the model branches on get one; everything else is El.Unknown.
 export const El = {

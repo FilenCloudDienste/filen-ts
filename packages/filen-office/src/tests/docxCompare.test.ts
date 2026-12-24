@@ -306,6 +306,92 @@ describe("review.compare", () => {
 		expect(finalText(doc)).toEqual(["See page  later"])
 	})
 
+	describe("content kept as its bytes", () => {
+		const text = (value: string) => `<w:r><w:t xml:space="preserve">${value}</w:t></w:r>`
+		const ruby =
+			"<w:r><w:ruby><w:rubyPr/><w:rt><w:r><w:t>かんじ</w:t></w:r></w:rt><w:rubyBase><w:r><w:t>漢字</w:t></w:r></w:rubyBase></w:ruby></w:r>"
+		const emoji =
+			'<w:r><mc:AlternateContent><mc:Choice Requires="w16se"><w16se:symEx w16se:font="Segoe UI Emoji" w16se:char="1F60A"/></mc:Choice><mc:Fallback><w:t>\u{1F60A}</w:t></mc:Fallback></mc:AlternateContent></w:r>'
+		const spec = (content: string): SyntheticDocx => ({
+			body: `<w:p xmlns:w16se="http://schemas.microsoft.com/office/word/2015/wordml/symex">${content}</w:p>`
+		})
+		// The text kept, what stays as its bytes in brackets.
+		const kept = (doc: ProseMirrorNode): string => {
+			let out = ""
+
+			doc.descendants(node => {
+				if (isDeleted(node)) return
+				if (node.isText) out += node.text ?? ""
+				else if (node.type === nodes.run_object) out += `[${node.attrs["text"] as string}]`
+			})
+
+			return out
+		}
+
+		it("compares as the text it shows", async () => {
+			for (const [content, shown] of [
+				[`${text("Read ")}${ruby}${text(" now")}`, "Read 漢字 now"],
+				[`${text("Hi ")}${emoji}${text(" there")}`, "Hi \u{1F60A} there"],
+				[
+					`${text("Left")}<w:r><w:ptab w:relativeTo="margin" w:alignment="right" w:leader="none"/></w:r>${text("right")}`,
+					"Left\tright"
+				],
+				[
+					`${text("See ")}<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> REF here </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>${ruby}<w:r><w:fldChar w:fldCharType="end"/></w:r>${text(" now")}`,
+					"See 漢字 now"
+				],
+				[
+					`${text("See ")}<w:fldSimple w:instr=" REF here ">${text("a ")}${ruby}${text(" b")}</w:fldSimple>${text(" now")}`,
+					"See a 漢字 b now"
+				]
+			] as const) {
+				const { editor } = await open(spec(content))
+				const before = editor.body.session.state.doc
+
+				expect(await compareParagraphs(buildDocx(spec(content)))).toEqual([shown])
+				expect(compareOutcome(editor.body.session, [shown])).toBe("same")
+				expect(await run(editor, [shown])).toBe(true)
+				expect(editor.body.session.state.doc).toBe(before)
+			}
+		})
+
+		it("is one place, kept whole while the text around it changes", async () => {
+			const { editor } = await open(spec(`${text("Read ")}${ruby}${text(" now and then")}`))
+
+			expect(await run(editor, ["Read 漢字 later and then"])).toBe(true)
+			expect(kept(editor.body.session.state.doc)).toBe("Read [漢字] later and then")
+
+			const gone = await open(spec(`${text("One ")}${ruby}${text(" two")}`))
+
+			expect(await run(gone.editor, ["One two"])).toBe(true)
+			// Its characters are no text a deletion takes.
+			expect(kept(gone.editor.body.session.state.doc)).toBe("One [漢字]two")
+		})
+
+		it("does not hold the text it is written together with", async () => {
+			const { editor } = await open(spec(`${text("これは")}${ruby}${text("です。はい。")}`))
+
+			expect(await run(editor, ["それは漢字だ。はい。"])).toBe(true)
+			expect(kept(editor.body.session.state.doc)).toBe("[漢字]それは漢字だ。はい。")
+			expect(await editor.execute({ type: "review.rejectAll" })).toBe(true)
+			expect(kept(editor.body.session.state.doc)).toBe("これは[漢字]です。はい。")
+		})
+
+		it("keeps the bytes of an emoji on a save of an edit beside it", async () => {
+			const opened = await open(spec(`${text("Hi ")}${emoji}${text(" there")}`))
+			const session = opened.editor.body.session
+
+			opened.editor.dispatch(session.state.tr.insertText("Oh ", 1))
+
+			const saved = await saveDocx({ pkg: opened.pkg, context: opened.context, sessions: opened.editor.sessions })
+			const pkg = await OpcPackage.open(bytesSource(saved.bytes as Uint8Array))
+			const xml = new TextDecoder().decode(await pkg.read("word/document.xml"))
+
+			expect(xml).toContain("Oh Hi ")
+			expect(xml).toContain(emoji)
+		})
+	})
+
 	it("leaves an identical document unchanged", async () => {
 		const { editor } = await open(ORIGINAL)
 		const before = editor.body.session.state.doc

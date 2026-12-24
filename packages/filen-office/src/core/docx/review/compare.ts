@@ -14,8 +14,8 @@ import type { Slicing } from "../../slicing"
 // Compare Documents (Word's Review > Compare, Writer's Edit > Track Changes > Compare Document): the body of the
 // open document (the original) becomes the revised version's, every difference recorded as a tracked change of
 // the author's, in one undo step. Documents are compared as text, paragraph by paragraph and then word by word
-// inside the paragraphs that differ; what has no text (pictures, notes, fields' codes, bookmarks) is kept as it
-// is, and inserted text takes the formatting where it goes. The revised version is a list of paragraphs (tabs as
+// inside the paragraphs that differ; what is no text of its own (pictures, notes, fields, rubies, bookmarks) is kept
+// as it is, and inserted text takes the formatting where it goes. The revised version is a list of paragraphs (tabs as
 // "\t", line breaks as "\n", page and column breaks as "\f"), as compareParagraphs reads them from a .docx.
 // Tables keep their cells (a cell ends in a paragraph, and the revised version has no cells to add): a row whose
 // text all goes is deleted whole, paragraphs after a table ending the body go after it, and paragraphs a cell
@@ -150,7 +150,8 @@ function paragraphShownText(node: Node): string {
 	return out
 }
 
-// What an inline node shows as compared text: text not deleted, tabs, breaks, hyphens, symbols, field results.
+// What an inline node shows as compared text: text not deleted, tabs, breaks, hyphens, symbols, field results, the
+// text of what is kept as its bytes.
 function shownText(child: Node): string {
 	if (isDeleted(child)) return ""
 	if (child.isText) return child.text ?? ""
@@ -169,6 +170,9 @@ function shownText(child: Node): string {
 		}
 		case nodes.field:
 			return comparable(child.attrs["result"] as string)
+		case nodes.run_object:
+		case nodes.opaque_inline:
+			return comparable(child.attrs["text"] as string)
 		default:
 			return ""
 	}
@@ -452,6 +456,8 @@ interface Token {
 	readonly from: number
 	readonly to: number
 	readonly deletable: boolean
+	// The text a deletion may take of a token that is not all such text: [from, to] pairs.
+	readonly parts?: readonly number[]
 	// A paragraph end: the group it ends.
 	readonly group?: number
 	// A locked block's text (`to` is the block's end): what follows it goes in paragraphs of its own.
@@ -495,14 +501,14 @@ function groupTokens(doc: Node, groups: readonly Group[], index: number, interne
 
 			if (shown === "") return
 
-			const field = child.type === nodes.field
+			const atom = child.type === nodes.field || child.type === nodes.run_object || child.type === nodes.opaque_inline
 
 			for (let k = 0; k < shown.length; k++) {
 				text += shown.charAt(k)
-				// A field's characters are one place: text goes before or after it.
-				from.push(field ? at : at + k)
-				to.push(field ? (k === shown.length - 1 ? at + 1 : at) : at + k + 1)
-				editable.push(!field)
+				// A field's characters (or those of content kept as its bytes) are one place: text goes before or after it.
+				from.push(atom ? at : at + k)
+				to.push(atom ? (k === shown.length - 1 ? at + 1 : at) : at + k + 1)
+				editable.push(!atom)
 			}
 		})
 	}
@@ -548,9 +554,29 @@ function pushToken(
 
 		for (let q = first; q < k; q++) if (editable[q] !== true) deletable = false
 
-		out.push({ id: interner.id(text.slice(first, k)), from: from[first] ?? 0, to: to[k - 1] ?? 0, deletable })
+		const token = { id: interner.id(text.slice(first, k)), from: from[first] ?? 0, to: to[k - 1] ?? 0, deletable }
+
+		out.push(deletable ? token : { ...token, parts: editableParts(first, k, from, to, editable) })
 		first = k
 	}
+}
+
+function editableParts(
+	start: number,
+	end: number,
+	from: readonly number[],
+	to: readonly number[],
+	editable: readonly boolean[]
+): readonly number[] {
+	const out: number[] = []
+
+	for (let q = start; q < end; q++) {
+		if (editable[q] !== true) continue
+		if (q > start && editable[q - 1] === true) out[out.length - 1] = to[q] ?? 0
+		else out.push(from[q] ?? 0, to[q] ?? 0)
+	}
+
+	return out
 }
 
 // ---- applying -----------------------------------------------------------------------------------------------
@@ -770,6 +796,9 @@ function textEdits(work: Work, g0: number, g1: number, p0: number, p1: number): 
 					edits.push({ pos: token.whole, to: token.to, pieces: [] })
 				}
 			} else if (token.deletable && token.to > token.from) edits.push({ pos: token.from, to: token.to, pieces: [] })
+			else if (token.parts !== undefined)
+				for (let k = 0; k < token.parts.length; k += 2)
+					edits.push({ pos: token.parts[k] ?? 0, to: token.parts[k + 1] ?? 0, pieces: [] })
 
 			pass(token)
 		}

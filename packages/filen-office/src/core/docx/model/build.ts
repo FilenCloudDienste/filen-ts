@@ -3,7 +3,7 @@ import { NodeKind, sliceClock, type Slicing } from "../../xml/index"
 import { Column, StringTable } from "./columns"
 import { readDrawing, readVml, type DrawingInfo, type VmlInfo, type VmlKind } from "./drawings"
 import { FieldCharType, Item, Revision, RevisionFlag, SdtLevel } from "./kinds"
-import { El, Ns, understandsChoice, understandsChoiceWithChartex } from "./namespaces"
+import { El, Ns, REVISION_ELEMENTS, understandsChoice, understandsChoiceWithChartex } from "./namespaces"
 import { StoryPart, type PartItems, type PartTables } from "./part"
 import { afterSubtree, type PartReader } from "./reader"
 import { noteType, type Story, type StoryKind } from "./story"
@@ -24,9 +24,6 @@ export interface SectionSeed {
 	readonly item: number
 	readonly node: number
 }
-
-// Tracked changes inside equations (see mathRevisionIds).
-const MATH_CHANGES: ReadonlySet<string> = new Set(["ins", "del", "moveFrom", "moveTo"])
 
 export interface MaxIds {
 	docPr: number
@@ -378,6 +375,9 @@ class PartBuilder {
 	}
 
 	private leaf(kind: Item, node: number, parent: number, aux: number): number {
+		// A field's character may hold a tracked change of its number (w:numberingChange).
+		if (kind === Item.Opaque || kind === Item.FieldChar) this.unreadIds(node)
+
 		return this.open(kind, node, parent, aux)
 	}
 
@@ -524,12 +524,12 @@ class PartBuilder {
 				return
 			case El.OMathPara:
 				this.leaf(Item.MathParagraph, node, parent, 0)
-				this.mathRevisionIds(node)
+				this.unreadIds(node)
 
 				return
 			case El.OMath:
 				this.leaf(Item.Math, node, parent, 0)
-				this.mathRevisionIds(node)
+				this.unreadIds(node)
 
 				return
 		}
@@ -964,21 +964,40 @@ class PartBuilder {
 		return this.reader.malformedNodes.has(node) ? -1 : this.shared.strings.intern(this.reader.attr(node, Ns.W, "val"))
 	}
 
-	// An equation is one item: the ids of the tracked changes inside it (w:ins / w:del around its runs, in its
-	// objects' m:ctrlPr) count among the document's revision ids all the same, so new ones never repeat them.
-	private mathRevisionIds(node: number): void {
+	// Markup kept without items of its own (an equation, the branches of an mc:AlternateContent not read, an element
+	// not modelled): the ids in it count among the document's all the same, so new ones never repeat them.
+	private unreadIds(node: number): void {
 		const reader = this.reader
-		const document = reader.document
-		// Iterative: an equation may nest deeper than the stack goes.
-		const stack = [node]
+		const document = this.document
+		const max = this.shared.maxIds
+		const end = document.end(node)
 
-		for (let next = stack.pop(); next !== undefined; next = stack.pop()) {
-			for (let child = document.firstChildElement(next); child >= 0; child = document.nextSiblingElement(child)) {
-				if (reader.group(child) === Ns.W && MATH_CHANGES.has(document.localName(child)))
-					this.shared.maxIds.revision = Math.max(this.shared.maxIds.revision, reader.int(child, Ns.W, "id", -1))
+		for (let at = node; at < document.count && document.start(at) < end; at++) {
+			const group = reader.group(at)
 
-				stack.push(child)
+			if (group === Ns.WP) {
+				if (document.localName(at) === "docPr") max.docPr = Math.max(max.docPr, reader.int(at, Ns.None, "id", 0))
+			} else if (group === Ns.W) {
+				const code = reader.code(at)
+				const space =
+					code === El.BookmarkStart || code === El.BookmarkEnd
+						? "bookmark"
+						: code === El.PermStart || code === El.PermEnd
+							? "permission"
+							: REVISION_ELEMENTS.has(document.localName(at))
+								? "revision"
+								: undefined
+
+				if (space !== undefined) max[space] = Math.max(max[space], reader.int(at, Ns.W, "id", -1))
 			}
+		}
+	}
+
+	private unreadBranches(alternate: number, selected: number): void {
+		const document = this.document
+
+		for (let child = document.firstChildElement(alternate); child >= 0; child = document.nextSiblingElement(child)) {
+			if (child !== selected) this.unreadIds(child)
 		}
 	}
 
@@ -996,6 +1015,12 @@ class PartBuilder {
 		revisions.author.push(strings.intern(reader.attr(node, Ns.W, "author")))
 
 		return revisions.date.push(strings.intern(reader.attr(node, Ns.W, "date")))
+	}
+
+	// A tracked change of properties: those before it stay unread, a tracked change among them too.
+	private propertyChange(kind: Revision, item: number, node: number): void {
+		this.addRevision(kind, item, node)
+		this.unreadIds(node)
 	}
 
 	private revisionWrapper(kind: Item, revision: Revision, node: number, parent: number, depth: number, ctx: Ctx, top: boolean): void {
@@ -1053,6 +1078,7 @@ class PartBuilder {
 
 		if (selected >= 0) this.children(selected, item, depth + 1, ctx, top)
 
+		this.unreadBranches(node, selected)
 		this.close(item)
 	}
 
@@ -1078,8 +1104,10 @@ class PartBuilder {
 
 			if (code === El.SdtPr && sdtPr < 0) {
 				sdtPr = child
+				this.unreadIds(child)
 			} else if (code === El.SdtEndPr && sdtEndPr < 0) {
 				sdtEndPr = child
+				this.unreadIds(child)
 			} else if (code === El.SdtContent && content < 0) {
 				content = child
 				this.children(child, item, depth + 1, contentCtx, top)
@@ -1131,6 +1159,8 @@ class PartBuilder {
 						case El.NumPr:
 							numPr = property
 							this.childRevision(property, El.NumberingChange, Revision.Numbering, item)
+							// Its w:ins (a tracked numbering) is no revision of the model's.
+							this.unreadIds(property)
 
 							break
 						case El.SectPr:
@@ -1145,7 +1175,7 @@ class PartBuilder {
 							break
 						case El.PPrChange:
 							change = property
-							this.addRevision(Revision.ParagraphProperties, item, property)
+							this.propertyChange(Revision.ParagraphProperties, item, property)
 
 							break
 					}
@@ -1189,7 +1219,7 @@ class PartBuilder {
 		const document = this.document
 
 		for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child)) {
-			if (this.reader.code(child) === code) this.addRevision(kind, item, child)
+			if (this.reader.code(child) === code) this.propertyChange(kind, item, child)
 		}
 	}
 
@@ -1201,7 +1231,7 @@ class PartBuilder {
 			const code = this.reader.code(child)
 
 			if (code === El.RPrChange) {
-				this.addRevision(Revision.RunProperties, item, child)
+				this.propertyChange(Revision.RunProperties, item, child)
 
 				continue
 			}
@@ -1246,7 +1276,7 @@ class PartBuilder {
 						style = this.styleId(property)
 					} else if (propertyCode === El.RPrChange) {
 						change = property
-						this.addRevision(Revision.RunProperties, item, property)
+						this.propertyChange(Revision.RunProperties, item, property)
 					}
 				}
 
@@ -1301,7 +1331,7 @@ class PartBuilder {
 					const propertyCode = reader.code(property)
 
 					if (propertyCode === El.TblStyle) style = this.styleId(property)
-					else if (propertyCode === El.TblPrChange) this.addRevision(Revision.TableProperties, item, property)
+					else if (propertyCode === El.TblPrChange) this.propertyChange(Revision.TableProperties, item, property)
 				}
 			} else if (code === El.TblGrid && tblGrid < 0) {
 				tblGrid = child
@@ -1352,7 +1382,7 @@ class PartBuilder {
 
 							break
 						case El.TrPrChange:
-							this.addRevision(Revision.RowProperties, item, property)
+							this.propertyChange(Revision.RowProperties, item, property)
 
 							break
 					}
@@ -1402,7 +1432,7 @@ class PartBuilder {
 
 							break
 						case El.TcPrChange:
-							this.addRevision(Revision.CellProperties, item, property)
+							this.propertyChange(Revision.CellProperties, item, property)
 
 							break
 					}
@@ -1535,6 +1565,7 @@ class PartBuilder {
 			if (code === El.TxbxContent) {
 				if (depth > MAX_DEPTH) {
 					this.shared.counts.depthLimited++
+					this.unreadIds(node)
 				} else {
 					this.storyContainer(node, parent, Item.Textbox, "textbox", undefined, depth + 1)
 					found++
@@ -1544,16 +1575,23 @@ class PartBuilder {
 			} else if (code === El.AlternateContent) {
 				if (depth > MAX_DEPTH) {
 					this.shared.counts.depthLimited++
+					this.unreadIds(node)
 				} else {
 					const selected = this.branch(node)
 
 					if (selected >= 0) found += this.nestedStories(selected, parent, depth + 1, drawings)
+
+					this.unreadBranches(node, selected)
 				}
 
 				node = afterSubtree(this.document, node, root)
 			} else if (drawings && code === El.Drawing) {
-				if (depth > MAX_DEPTH) this.shared.counts.depthLimited++
-				else this.drawing(node, parent, depth + 1)
+				if (depth > MAX_DEPTH) {
+					this.shared.counts.depthLimited++
+					this.unreadIds(node)
+				} else {
+					this.drawing(node, parent, depth + 1)
+				}
 
 				node = afterSubtree(this.document, node, root)
 			} else {

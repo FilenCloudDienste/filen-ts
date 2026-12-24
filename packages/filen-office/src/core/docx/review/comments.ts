@@ -137,7 +137,8 @@ const HIDDEN_TEXT: ReadonlySet<unknown> = new Set([marks.deletion, marks.move_fr
 export const LINE_BREAK = "\u2028"
 
 function inlineText(node: Node): string {
-	if (node.isText) return node.marks.some(mark => HIDDEN_TEXT.has(mark.type)) ? "" : (node.text ?? "")
+	if (node.marks.some(mark => HIDDEN_TEXT.has(mark.type))) return ""
+	if (node.isText) return node.text ?? ""
 
 	switch (node.type) {
 		case nodes.tab:
@@ -154,6 +155,9 @@ function inlineText(node: Node): string {
 
 			return char > 0 && char <= 0x10ffff ? String.fromCodePoint(char) : ""
 		}
+		case nodes.run_object:
+		case nodes.opaque_inline:
+			return node.attrs["text"] as string
 		default:
 			return ""
 	}

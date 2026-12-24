@@ -1,7 +1,7 @@
 import { BreakType, FieldCharType, Item, RevisionView, TRANSPARENT, type StoryPart } from "../model/index"
 
 // What source items [first, last) of `part` read as in the final view, as rangeText reads the document (content
-// kept as its bytes: a locked block).
+// kept as its bytes: a locked block); a ruby as its base text.
 export function sourceText(part: StoryPart, first: number, last: number): string {
 	let out = ""
 	// From inside a paragraph, the next one starts a new line.
@@ -69,7 +69,13 @@ export function sourceText(part: StoryPart, first: number, last: number): string
 		}
 
 		item =
-			TRANSPARENT[kind] === 1 || kind === Item.Paragraph || kind === Item.Table || kind === Item.Row || kind === Item.Cell
+			TRANSPARENT[kind] === 1 ||
+			kind === Item.Paragraph ||
+			kind === Item.Table ||
+			kind === Item.Row ||
+			kind === Item.Cell ||
+			kind === Item.Ruby ||
+			kind === Item.RubyBase
 				? item + 1
 				: part.end(item)
 	}

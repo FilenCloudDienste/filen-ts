@@ -1,8 +1,12 @@
 import { describe, expect, it } from "vitest"
-import { Region, type DocumentLayout } from "@filen/office/core/docx"
+import { Item, Region, type DocumentLayout } from "@filen/office/core/docx"
+import { docxSpokenParagraphs } from "../core/docx/paged/speech"
+import { countSession, docxOutline } from "../core/docx/paged/queries"
 import { FRAGMENT_FLOATS, FRAGMENT_INTS, LINE_FLOATS, LINE_INTS, LineInt } from "../core/text/index"
-import { buildDocx } from "./docxSynthetic"
+import { STYLES_PART, bodyOf, structureProblems } from "./docxEditFixtures"
+import { buildDocx, modelOf, p } from "./docxSynthetic"
 import { layOut } from "./layoutFixtures"
+import { pagedEditor, settleAll } from "./pagedFixtures"
 
 const SECTION =
 	'<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr>'
@@ -229,5 +233,98 @@ describe("docx ruby (phonetic guides)", () => {
 
 		expect(lines.map(line => line.text)).toEqual(["A XYZW"])
 		expect(lines.some(line => line.region === Region.GENERATED)).toBe(false)
+	})
+})
+
+describe("the text of a docx ruby", () => {
+	const RUBY = `<w:p>${run("A ")}${ruby("漢字", "かんじ")}${run(" B")}</w:p>`
+
+	it("is its base text, without the annotation", async () => {
+		const model = await modelOf({ body: RUBY })
+		const part = model.partOf(model.body ?? (undefined as never))
+		const paragraph = part.kinds.indexOf(Item.Paragraph)
+		const offsets = new Int32Array(part.end(paragraph) - paragraph + 1)
+
+		expect(part.paragraphText(paragraph, undefined, offsets)).toBe("A 漢字 B")
+		expect(offsets.every((offset, k) => k === 0 || offset >= (offsets[k - 1] ?? 0))).toBe(true)
+		expect(offsets[part.kinds.indexOf(Item.Ruby) - paragraph]).toBe(2)
+		expect(offsets[part.end(part.kinds.indexOf(Item.Ruby)) - paragraph]).toBe(4)
+		expect(offsets.at(-1)).toBe(6)
+		expect(part.paragraphText(part.kinds.indexOf(Item.Ruby))).toBe("漢字")
+		expect(structureProblems(await bodyOf({ body: RUBY }))).toEqual([])
+	})
+
+	it("counts, names a heading and is read aloud as the same text without the ruby", async () => {
+		const styles = STYLES_PART(
+			'<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:style>'
+		)
+		const heading = (content: string) => `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr>${content}</w:p>`
+		const read = async (word: string) => {
+			const { editor } = await pagedEditor(
+				buildDocx({
+					body: heading(`${run("A ")}${word}${run(" B")}`) + heading(word) + SECTION,
+					parts: [styles],
+					relationships: [{ id: "rIdS", type: "styles", target: "styles.xml" }]
+				})
+			)
+
+			await settleAll(editor)
+
+			const session = editor.body.session
+
+			return {
+				count: await countSession(session),
+				outline: docxOutline(editor).entries.map(entry => entry.text),
+				spoken: [...docxSpokenParagraphs(session, 0, session.state.doc.content.size)].map(paragraph => paragraph.text)
+			}
+		}
+		const shown = await read(ruby("漢字", "かんじ"))
+
+		expect(shown.outline).toEqual(["A 漢字 B", "漢字"])
+		expect(shown).toEqual(await read(run("漢字")))
+	})
+
+	it("is what a header's STYLEREF field and a reference to a paragraph kept as its bytes show", async () => {
+		const styles = STYLES_PART(
+			'<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/></w:style>' +
+				'<w:style w:type="character" w:styleId="Entry"><w:name w:val="Entry"/></w:style>'
+		)
+		const field = (code: string) =>
+			`<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> ${code} </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>${run("Stored")}<w:r><w:fldChar w:fldCharType="end"/></w:r>`
+		// A field character sharing a run with text: a paragraph kept as its bytes.
+		const kept = `<w:p><w:bookmarkStart w:id="7" w:name="Target"/>${run("A ")}${ruby("漢字", "かんじ")}<w:r><w:t xml:space="preserve"> B</w:t><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:bookmarkEnd w:id="7"/></w:p>`
+		const { editor } = await pagedEditor(
+			buildDocx({
+				body:
+					`<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr>${run("A ")}${ruby("漢字", "かんじ")}${run(" B")}</w:p>` +
+					`<w:p>${ruby("東京", "とうきょう").replace("<w:r>", '<w:r><w:rPr><w:rStyle w:val="Entry"/></w:rPr>')}</w:p>` +
+					kept +
+					`<w:p>${field("REF Target \\h")}</w:p>` +
+					SECTION.replace("<w:sectPr>", '<w:sectPr><w:headerReference w:type="default" r:id="rId20"/>'),
+				headers: { rId20: `<w:p>${field('STYLEREF "Heading 1"')}${run(" | ")}${field("STYLEREF Entry")}</w:p>` },
+				parts: [styles],
+				relationships: [{ id: "rIdS", type: "styles", target: "styles.xml" }]
+			})
+		)
+
+		await settleAll(editor)
+
+		expect(
+			linesOf(editor.layout)
+				.filter(line => line.region === Region.HEADER)
+				.map(line => line.text)
+		).toEqual(["A 漢字 B | 東京"])
+		expect(editor.session.state.doc.child(2).type.name).toBe("locked_block")
+		expect(await editor.execute({ type: "field.updateAll" })).toBe(true)
+		expect(editor.session.state.doc.child(3).firstChild?.attrs["result"]).toBe("A 漢字 B")
+	})
+
+	it("sizes a table's columns to it", async () => {
+		const table = (word: string) =>
+			`<w:tbl><w:tblPr><w:tblLayout w:type="autofit"/></w:tblPr><w:tr><w:tc><w:p>${word}</w:p></w:tc><w:tc>${p("other cell")}</w:tc></w:tr></w:tbl><w:p/>`
+		const cells = async (word: string) =>
+			(await layoutOf(table(word))).filter(line => line.region === Region.BODY).map(line => [line.text, line.x])
+
+		expect(await cells(ruby("WWWWWWWWWW", "abc"))).toEqual(await cells(run("WWWWWWWWWW")))
 	})
 })

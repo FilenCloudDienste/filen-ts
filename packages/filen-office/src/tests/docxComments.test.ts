@@ -446,6 +446,19 @@ describe("comments: threads, resolving and deleting", () => {
 		expect((await reopenComments(bytes)).map(comment => comment.done)).toEqual([true, false])
 	})
 
+	it("still shows the emoji of a comment once resolving it gave it a paragraph id", async () => {
+		const { editor } = await open({
+			body: '<w:p><w:commentRangeStart w:id="3"/><w:r><w:t>text</w:t></w:r><w:commentRangeEnd w:id="3"/><w:r><w:commentReference w:id="3"/></w:r></w:p>',
+			comments:
+				'<w:comment w:id="3" w:author="Bo"><w:p><w:r><w:t xml:space="preserve">Nice </w:t></w:r><w:r><w:ruby><w:rubyPr/><w:rt><w:r><w:t>かんじ</w:t></w:r></w:rt><w:rubyBase><w:r><w:t>漢字</w:t></w:r></w:rubyBase></w:ruby></w:r><w:r><mc:AlternateContent><mc:Choice Requires="w16se"><w16se:symEx w16se:font="Segoe UI Emoji" w16se:char="1F60A"/></mc:Choice><mc:Fallback><w:t>\u{1F60A}</w:t></mc:Fallback></mc:AlternateContent></w:r></w:p></w:comment>'
+		})
+		const text = () => docxComments(editor).threads()[0]?.comment.text
+
+		expect(text()).toBe("Nice 漢字\u{1F60A}")
+		expect(await editor.execute({ type: "comment.resolve", id: "3" })).toBe(true)
+		expect(text()).toBe("Nice 漢字\u{1F60A}")
+	})
+
 	it("gives a source comment without a paragraph id one to resolve it", async () => {
 		const opened = await open({
 			body: '<w:p><w:commentRangeStart w:id="3"/><w:r><w:t>text</w:t></w:r><w:commentRangeEnd w:id="3"/><w:r><w:commentReference w:id="3"/></w:r></w:p>',

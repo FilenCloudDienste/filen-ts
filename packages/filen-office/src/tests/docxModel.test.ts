@@ -595,6 +595,118 @@ describe("drawings", () => {
 		expect(part.paragraphText(model.body?.item ?? -1)).toBe("ink fallback\nchoice")
 	})
 
+	it("counts the ids in markup it keeps unread among the largest used", async () => {
+		const stamp = 'w:author="Ada" w:date="2026-01-01T10:00:00Z"'
+		const bookmark = (id: number) => `<w:bookmarkStart w:id="${id}" w:name="b${id}"/><w:bookmarkEnd w:id="${id}"/>`
+		const ins = (id: number) => `<w:ins w:id="${id}" ${stamp}><w:r><w:t>x</w:t></w:r></w:ins>`
+		const box = (inner: string) => `<w:txbxContent><w:p>${inner}</w:p></w:txbxContent>`
+		const drawing = (id: number, inner: string) =>
+			`<w:drawing><wp:inline><wp:extent cx="1" cy="1"/><wp:docPr id="${id}" name="a"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:spPr/><wps:txbx>${box(inner)}</wps:txbx><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing>`
+		const pict = (inner: string) => `<w:pict><v:rect><v:textbox>${box(inner)}</v:textbox></v:rect></w:pict>`
+		const alternate = (branches: string) => `<w:r><mc:AlternateContent>${branches}</mc:AlternateContent></w:r>`
+		const cases: readonly (readonly [string, readonly [docPr: number, bookmark: number, revision: number, permission: number]])[] = [
+			// The Fallback of a text box read from its Choice.
+			[
+				alternate(
+					`<mc:Choice Requires="wps">${drawing(3, bookmark(5) + ins(7))}</mc:Choice>` +
+						`<mc:Fallback>${pict(`${bookmark(6)}${ins(8)}<w:permStart w:id="4"/><w:permEnd w:id="4"/>`)}</mc:Fallback>`
+				),
+				[3, 6, 8, 4]
+			],
+			// A Choice not understood, before the Fallback read.
+			[
+				alternate(
+					`<mc:Choice Requires="wpi">${drawing(9, bookmark(2))}</mc:Choice><mc:Fallback>${drawing(1, ins(0))}</mc:Fallback>`
+				),
+				[9, 2, 0, -1]
+			],
+			// No branch to read.
+			[alternate(`<mc:Choice Requires="wpi">${drawing(9, bookmark(2) + ins(3))}</mc:Choice>`), [9, 2, 3, -1]],
+			// Branches inside VML.
+			[
+				`<w:r><w:pict><mc:AlternateContent><mc:Choice Requires="wpi"><v:rect><v:textbox>${box(bookmark(4) + ins(6))}</v:textbox></v:rect></mc:Choice>` +
+					`<mc:Fallback><v:rect><v:textbox>${box(ins(1))}</v:textbox></v:rect></mc:Fallback></mc:AlternateContent></w:pict></w:r>`,
+				[0, 4, 6, -1]
+			],
+			// Inside an equation.
+			[
+				`<m:oMath>${bookmark(2)}<m:r><w:rPr><w:b/><w:rPrChange w:id="5" ${stamp}><w:rPr/></w:rPrChange></w:rPr><m:t>a</m:t></m:r></m:oMath>`,
+				[0, 2, 5, -1]
+			],
+			// The properties of a content control.
+			[
+				`<w:sdt><w:sdtPr><w:rPr><w:rPrChange w:id="4" ${stamp}><w:rPr/></w:rPrChange></w:rPr></w:sdtPr><w:sdtContent/></w:sdt>`,
+				[0, -1, 4, -1]
+			],
+			// A field's character: a tracked change of a LISTNUM field's number.
+			[
+				`<w:r><w:fldChar w:fldCharType="begin"><w:numberingChange w:id="7" ${stamp} w:original="1."/></w:fldChar></w:r>`,
+				[0, -1, 7, -1]
+			],
+			// Where the model reads no bookmark.
+			[`<w:r>${bookmark(3)}<w:t>x</w:t></w:r>`, [0, 3, -1, -1]]
+		]
+
+		for (const [inner, expected] of cases) {
+			const { maxIds } = await modelOf({ body: `<w:p>${inner}</w:p>` })
+
+			expect([maxIds.docPr, maxIds.bookmark, maxIds.revision, maxIds.permission]).toEqual(expected)
+		}
+
+		const change = (name: string, inner: string) =>
+			`<w:${name}Change w:id="1" ${stamp}><w:${name}>${inner}</w:${name}></w:${name}Change>`
+		const mark = (name: string) => `<w:${name} w:id="6" ${stamp}/>`
+		const row = (trPr: string, tcPr: string) =>
+			`<w:tbl><w:tr><w:trPr>${trPr}</w:trPr><w:tc><w:tcPr>${tcPr}</w:tcPr><w:p/></w:tc></w:tr></w:tbl><w:p/>`
+
+		for (const properties of [
+			`<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/>${mark("ins")}</w:numPr></w:pPr></w:p>`,
+			// In the properties before a tracked change of them.
+			`<w:p><w:pPr>${change("pPr", `<w:numPr>${mark("ins")}</w:numPr>`)}</w:pPr></w:p>`,
+			`<w:p><w:pPr><w:rPr>${change("rPr", mark("ins"))}</w:rPr></w:pPr></w:p>`,
+			`<w:p><w:r><w:rPr>${change("rPr", mark("del"))}</w:rPr><w:t>x</w:t></w:r></w:p>`,
+			row(change("trPr", mark("ins")), ""),
+			row("", change("tcPr", mark("cellIns")))
+		]) {
+			expect((await modelOf({ body: properties })).maxIds.revision, properties).toBe(6)
+		}
+	})
+
+	it("counts the ids of deeply nested markup it keeps unread", async () => {
+		const depth = 5000
+		const model = await modelOf({
+			body:
+				'<w:p><w:r><mc:AlternateContent><mc:Choice Requires="w14"><w:t>x</w:t></mc:Choice><mc:Fallback>' +
+				`${"<v:group>".repeat(depth)}<w:bookmarkStart w:id="11" w:name="b"/>${"</v:group>".repeat(depth)}` +
+				"</mc:Fallback></mc:AlternateContent></w:r></w:p>"
+		})
+
+		expect(model.maxIds.bookmark).toBe(11)
+	})
+
+	it("counts the id of a drawing past the nesting limit", async () => {
+		for (let depth = 170; depth < 200; depth++) {
+			const nested =
+				"<mc:AlternateContent><mc:Fallback>".repeat(depth) +
+				'<w:drawing><wp:inline><wp:docPr id="7" name="a"/></wp:inline></w:drawing>' +
+				"</mc:Fallback></mc:AlternateContent>".repeat(depth)
+
+			expect((await modelOf({ body: `<w:p><w:r><w:object>${nested}</w:object></w:r></w:p>` })).maxIds.docPr, String(depth)).toBe(7)
+		}
+	})
+
+	it("reads the text Word gives as the fallback of an emoji", async () => {
+		const model = await sound({
+			body:
+				'<w:p xmlns:w16se="http://schemas.microsoft.com/office/word/2015/wordml/symex"><w:r><w:t xml:space="preserve">Hi </w:t></w:r>' +
+				'<w:r><mc:AlternateContent><mc:Choice Requires="w16se"><w16se:symEx w16se:font="Segoe UI Emoji" w16se:char="1F60A"/></mc:Choice>' +
+				'<mc:Fallback><w:t>\u{1F60A}</w:t></mc:Fallback></mc:AlternateContent></w:r><w:r><w:t xml:space="preserve"> there</w:t></w:r></w:p>'
+		})
+		const part = body(model)
+
+		expect(part.paragraphText(first(part, Item.Paragraph))).toBe("Hi \u{1F60A} there")
+	})
+
 	it("reads VML pictures, text boxes, watermarks and OLE objects", async () => {
 		const model = await sound({
 			body:

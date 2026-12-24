@@ -514,10 +514,10 @@ export class StoryPart implements PartItems, PartTables {
 
 	// Plain text of a paragraph (or any container) for search and tests: tabs as "\t", breaks as "\n",
 	// non-breaking hyphens as U+2011, soft hyphens as U+00AD, symbols as their code point (as the editing
-	// document holds them); field codes and nested text boxes left out, field results kept, a MACROBUTTON without a
-	// result as its display text. `offsets`, when given (length end(item) - item + 1), receives the text's
-	// length before each item (index item - `item`; a field's display text counts before the item after the
-	// field) and its whole length last.
+	// document holds them); field codes, nested text boxes and the annotation of a ruby left out, field results
+	// kept, a MACROBUTTON without a result as its display text. `offsets`, when given (length end(item) - item + 1),
+	// receives the text's length before each item (index item - `item`; a field's display text counts before the
+	// item after the field) and its whole length last.
 	paragraphText(item: number, view: RevisionView = RevisionView.Final, offsets?: Int32Array): string {
 		let out = ""
 		const end = this.end(item)
@@ -634,7 +634,13 @@ export class StoryPart implements PartItems, PartTables {
 			}
 
 			i =
-				TRANSPARENT[kind] === 1 || kind === Item.Paragraph || kind === Item.Table || kind === Item.Row || kind === Item.Cell
+				TRANSPARENT[kind] === 1 ||
+				kind === Item.Paragraph ||
+				kind === Item.Table ||
+				kind === Item.Row ||
+				kind === Item.Cell ||
+				kind === Item.Ruby ||
+				kind === Item.RubyBase
 					? i + 1
 					: this.end(i)
 		}

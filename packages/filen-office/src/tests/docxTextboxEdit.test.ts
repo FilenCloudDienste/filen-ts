@@ -212,6 +212,56 @@ describe("docx text box editing", () => {
 		expect(new Set(ids).size).toBe(ids.length)
 	})
 
+	it("saves what is numbered after a save gave a text box's fallback the highest ids", async () => {
+		// At the start of the text box entered, else at the end of the body.
+		const place = (editor: PagedEditor): number => (editor.session === editor.body.session ? editor.state.doc.content.size - 1 : 1)
+		const tracked = async (editor: PagedEditor): Promise<void> => {
+			editor.body.session.context.identity.author = "Author"
+			expect(await editor.execute({ type: "review.track", on: true })).toBe(true)
+			editor.dispatch(editor.session.state.tr.insertText("New ", place(editor)))
+		}
+		const picture = async (editor: PagedEditor): Promise<void> => {
+			const { doc, tr } = editor.session.state
+
+			editor.dispatch(tr.setSelection(TextSelection.create(doc, place(editor))))
+			expect(await editor.execute({ type: "image.insert", media: editor.addMedia(pngHeader(96, 48)) as number })).toBe(true)
+		}
+
+		for (const edit of [tracked, picture]) {
+			const first = await pagedEditor(BOXED)
+
+			enterBox(first.editor)
+			await edit(first.editor)
+
+			const again = await pagedEditor(await save(first.editor, first.pkg))
+
+			await edit(again.editor)
+
+			const xml = await documentXml(await save(again.editor, again.pkg))
+
+			for (const ids of [/<w:ins w:id="(\d+)"/g, /<wp:docPr id="(\d+)"/g]) {
+				const found = [...xml.matchAll(ids)].map(match => match[1])
+
+				expect(new Set(found).size).toBe(found.length)
+			}
+
+			expect(xml.match(edit === tracked ? /<w:ins / : /<pic:pic/g)?.length).toBeGreaterThan(0)
+		}
+	})
+
+	it("saves a bookmark added beside a text box whose fallback holds the highest bookmark id", async () => {
+		const marked = (id: number) =>
+			`<w:txbxContent><w:p><w:bookmarkStart w:id="${id}" w:name="Boxed"/><w:r><w:t>Text</w:t></w:r><w:bookmarkEnd w:id="${id}"/></w:p></w:txbxContent>`
+		let id = 5
+		const { editor, pkg } = await pagedEditor(
+			docx(p("Body") + `<w:p>${textbox("Text").replace(/<w:txbxContent>.*?<\/w:txbxContent>/g, () => marked(id++))}</w:p>`)
+		)
+
+		editor.dispatch(editor.state.tr.setSelection(TextSelection.create(editor.state.doc, 1, 3)))
+		expect(await editor.execute({ type: "bookmark.add", name: "Mine" })).toBe(true)
+		expect(await documentXml(await save(editor, pkg))).toContain('<w:bookmarkStart w:id="7" w:name="Mine"/>')
+	})
+
 	it("writes a text box edited together with the paragraph holding it, and with the shape resized", async () => {
 		const { editor, pkg } = await pagedEditor(BOXED)
 

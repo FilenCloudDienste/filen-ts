@@ -1270,7 +1270,7 @@ export class DocxDocBuilder {
 	}
 
 	// What an atom kept as bytes shows as text: a positional tab's tab, the selected branch of an
-	// mc:AlternateContent.
+	// mc:AlternateContent, a ruby's base text.
 	private atomText(item: number): string {
 		const part = this.part
 
@@ -1278,6 +1278,7 @@ export class DocxDocBuilder {
 			case Item.PositionalTab:
 				return "\t"
 			case Item.AlternateContent:
+			case Item.Ruby:
 				return part.paragraphText(item).slice(0, PREVIEW_LIMIT)
 			default:
 				return ""
