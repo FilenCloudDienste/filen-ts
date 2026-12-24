@@ -2,11 +2,11 @@ import type * as Mupdf from "mupdf"
 import type { MupdfModule } from "../protocol"
 import { isRedaction } from "./marks"
 
-// Pending (not yet applied) redaction marks print filled: the printed raster must not show what they cover. The
-// document is not changed: the boxes are drawn on the print device after the page, through the same matrix.
+// Pending (not yet applied) redaction marks are filled in print and in page images: the raster must not show what they
+// cover. The document is not changed: the boxes are drawn after the page, through the same matrix.
 //
-// Print path: render the page as usual (display list or page.run onto a DrawDevice with `ctm`), then call
-// drawPendingRedactions(mupdf, page, device, ctm) on that device before closing it.
+// Render the page as usual (display list, page.run onto a DrawDevice with `ctm`, or a pixmap a new DrawDevice is then
+// opened on), then call drawPendingRedactions(mupdf, page, device, ctm) before closing the device.
 
 export function drawPendingRedactions(mupdf: MupdfModule, page: Mupdf.PDFPage, device: Mupdf.Device, ctm: Mupdf.Matrix): number {
 	let drawn = 0

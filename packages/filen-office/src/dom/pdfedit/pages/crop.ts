@@ -1,7 +1,10 @@
 import type * as Mupdf from "mupdf"
 import type { PDFDocument } from "mupdf"
 import { cropRectFromMargins, outsideRects, paddedContent, type CropMargins, type CropRect } from "../../../core/pdfedit/crop"
+import { invertMatrix } from "../../../core/pdfedit/matrix"
 import { selectionPages } from "../../../core/pdfedit/pageOrder"
+import { transformRect } from "../../../core/pdfedit/redactVerify"
+import { forgetBorrowed } from "../borrowed"
 import type { MupdfModule } from "../protocol"
 
 // Cropping writes /CropBox (setPageBox); the content outside stays in the file. Rects are in the page's view space
@@ -64,11 +67,16 @@ export function cropPagesToContent(mupdf: MupdfModule, doc: PDFDocument, pages: 
 
 // Paints that leave the page white: no ink in a margin search.
 function isWhite(colorspace: Mupdf.ColorSpace, color: readonly number[]): boolean {
-	const n = colorspace.getNumberOfComponents()
+	// Spot inks (Separation, DeviceN) are subtractive like CMYK: no ink at 0, full ink at 1.
+	if (colorspace.isSubtractive() || colorspace.getNumberOfComponents() === 4) return color.every(value => value <= 0.01)
 
-	if (colorspace.isCMYK() || n === 4) return color.every(value => value <= 0.01)
+	const type = colorspace.getType()
 
-	return color.length > 0 && color.every(value => value >= 0.99)
+	// MuPDF passes L 0..100 with a and b around 0.
+	if (type === "Lab") return (color[0] ?? 0) >= 99 && Math.abs(color[1] ?? 0) <= 1 && Math.abs(color[2] ?? 0) <= 1
+
+	// A palette index says nothing about the colour.
+	return type !== "Indexed" && color.length > 0 && color.every(value => value >= 0.99)
 }
 
 function intersect(a: CropRect, b: CropRect): CropRect | null {
@@ -123,6 +131,22 @@ function transformUnit(ctm: Mupdf.Matrix): CropRect {
 	return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)]
 }
 
+// Whether the cell a tiling pattern draws at its origin is the only one in `area`: the cells do not overlap, and the
+// area leaves the cell by rounding at most. All in the pattern's space.
+function isSingleCell(area: CropRect, cell: Mupdf.Rect, xstep: number, ystep: number): boolean {
+	const dx = xstep * 0.001
+	const dy = ystep * 0.001
+
+	return (
+		cell[2] - cell[0] <= xstep + dx &&
+		cell[3] - cell[1] <= ystep + dy &&
+		area[0] >= cell[0] - dx &&
+		area[1] >= cell[1] - dy &&
+		area[2] <= cell[2] + dx &&
+		area[3] <= cell[3] + dy
+	)
+}
+
 // The bounds of what a page draws (text, images, non-white vector paint, shadings, annotations' appearances), clipped
 // by the clips in force and by the page's visible box; null for a page that draws nothing. One run of the page
 // through a bounding device: no rasterising.
@@ -133,6 +157,11 @@ export function contentBounds(mupdf: MupdfModule, page: Mupdf.Page): CropRect | 
 	let content: CropRect | null = null
 	// Inside a soft mask's drawing nothing shows.
 	let masking = 0
+	const maskAreas: CropRect[] = []
+	// The tiling patterns being drawn, innermost last. MuPDF draws one cell, at the pattern's origin and not where the
+	// pattern shows: its paint only tells that the pattern's area is not blank. A pattern showing just that cell counts
+	// as if drawn without tiling, so it repeats the entry around it.
+	const tiles: ({ readonly area: CropRect; painted: boolean } | undefined)[] = []
 	const clipNow = (): CropRect | null => {
 		const top = clips.at(-1)
 
@@ -140,6 +169,14 @@ export function contentBounds(mupdf: MupdfModule, page: Mupdf.Page): CropRect | 
 	}
 	const add = (rect: CropRect): void => {
 		if (masking > 0) return
+
+		const tile = tiles.at(-1)
+
+		if (tile !== undefined) {
+			tile.painted = true
+
+			return
+		}
 
 		const clip = clipNow()
 		const visible = clip === null ? null : intersect(rect, clip)
@@ -179,7 +216,11 @@ export function contentBounds(mupdf: MupdfModule, page: Mupdf.Page): CropRect | 
 		strokeText: (text, stroke, ctm, colorspace, color) => {
 			if (!isWhite(colorspace, color)) add(rectOf(text.getBounds(stroke, ctm)))
 		},
-		fillShade: shadeAdd,
+		fillShade: shade => {
+			forgetBorrowed(mupdf, shade)
+			// A shading fills its clip.
+			add(pageBox)
+		},
 		fillImage: (_image, ctm) => {
 			add(transformUnit(ctm))
 		},
@@ -204,20 +245,35 @@ export function contentBounds(mupdf: MupdfModule, page: Mupdf.Page): CropRect | 
 		popClip: () => {
 			clips.pop()
 		},
-		beginMask: () => {
+		beginMask: area => {
 			masking++
+			maskAreas.push(rectOf(area))
 		},
+		// The mask becomes a clip, which a popClip of its own ends.
 		endMask: () => {
 			masking = Math.max(0, masking - 1)
+			pushClip(maskAreas.pop() ?? null)
+		},
+		// The area is in the pattern's space and holds the whole shape, also what lies outside the clip or the page.
+		beginTile: (area, view, xstep, ystep, ctm) => {
+			const shape = rectOf(area)
+			const clip = clipNow()
+			const inverse = invertMatrix(ctm)
+			// Under a turned or skewed pattern, the clip's bounds there: a little generous, never short.
+			const visible = clip === null || inverse === null ? null : intersect(shape, transformRect(inverse, clip))
+
+			tiles.push(
+				isSingleCell(visible ?? shape, view, xstep, ystep) ? tiles.at(-1) : { area: transformRect(ctm, shape), painted: false }
+			)
+
+			return 0
+		},
+		endTile: () => {
+			const tile = tiles.pop()
+
+			if (tile?.painted === true) add(tile.area)
 		}
 	})
-
-	function shadeAdd(): void {
-		// A shading fills its clip.
-		const clip = clipNow()
-
-		if (clip !== null) add(clip)
-	}
 
 	try {
 		page.run(device, mupdf.Matrix.identity)

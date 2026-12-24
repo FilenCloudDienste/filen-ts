@@ -536,6 +536,47 @@ describe("engine", () => {
 	)
 
 	it(
+		"fills pending redaction marks in page images and keeps them in the document",
+		async () => {
+			const source = new mupdf.PDFDocument()
+
+			source.insertPage(-1, source.addPage([0, 0, 200, 100], 0, source.newDictionary(), "0 0 1 rg 0 0 200 100 re f"))
+			// A visible box off the origin: the marks are placed in it, not in the media box.
+			source.findPage(0).put("CropBox", [20, 10, 200, 100])
+
+			const bytes = source.saveToBuffer("compress").asUint8Array().slice()
+
+			source.destroy()
+
+			const engine = startEngine(bytes)
+
+			await engine.open()
+			await engine.client.call("dispatch", { command: "redact.markArea", args: { page: 0, rect: [10, 10, 60, 30] } })
+			await engine.client.call("dispatch", {
+				command: "redact.markText",
+				args: { page: 0, quads: [[100, 50, 160, 50, 100, 70, 160, 70]] }
+			})
+
+			const marks = await engine.client.call("redactMarks", {})
+			const image = await engine.client.call("pageImage", { page: 0, format: "png", dpi: 144, memory: PDF_DESKTOP_MEMORY })
+			const pixmap = new mupdf.Image(image.bytes).toPixmap()
+			const colour = (x: number, y: number): number[] => {
+				const at = y * 2 * pixmap.getStride() + (x * 2 * pixmap.getStride()) / pixmap.getWidth()
+
+				return [...pixmap.getPixels().slice(at, at + 3)]
+			}
+
+			expect(marks).toHaveLength(2)
+			expect(image).toMatchObject({ width: 360, height: 180 })
+			expect([colour(12, 12), colour(35, 20), colour(58, 28)]).toEqual(Array.from({ length: 3 }, () => [0, 0, 0]))
+			expect([colour(102, 52), colour(130, 60), colour(158, 68)]).toEqual(Array.from({ length: 3 }, () => [0, 0, 0]))
+			expect([colour(5, 5), colour(80, 40), colour(170, 80)]).toEqual(Array.from({ length: 3 }, () => [0, 0, 255]))
+			expect(await engine.client.call("redactMarks", {})).toEqual(marks)
+		},
+		TIMEOUT
+	)
+
+	it(
 		"draws pages as images only with owner access",
 		async () => {
 			const bytes = makeOrganisedPdf({ userPassword: "user", permissions: -3904 })

@@ -23,6 +23,7 @@ import {
 	type RedactQuad,
 	type RedactRect
 } from "../../../core/pdfedit/redactVerify"
+import { forgetBorrowed } from "../borrowed"
 import type { MupdfModule } from "../protocol"
 import { removeAlternates } from "./content"
 import { pageText } from "./find"
@@ -564,17 +565,6 @@ function pathTouches(path: Mupdf.Path, ctm: PdfMatrix, rect: RedactRect, halfWid
 	endSubpath()
 
 	return touched || (fill && (evenOdd ? crossings % 2 === 1 : winding !== 0))
-}
-
-// MuPDF.js 1.28.6 hands a device's fillShade a Shade wrapping the interpreter's shading without taking a reference,
-// yet registers it for dropping when collected: dropped then, the shading is released once too often and the heap is
-// corrupted. The wrapper is detached from its finalizer as soon as it has been read.
-function forgetBorrowed(mupdf: MupdfModule, shade: Mupdf.Shade): void {
-	const registry: unknown = Reflect.get(mupdf.Shade, "_finalizer")
-
-	if (registry instanceof FinalizationRegistry) registry.unregister(shade)
-
-	Reflect.set(shade, "pointer", 0)
 }
 
 function runChecks(mupdf: MupdfModule, page: Mupdf.PDFPage, check: PageCheck, withAnnotations: boolean): void {
