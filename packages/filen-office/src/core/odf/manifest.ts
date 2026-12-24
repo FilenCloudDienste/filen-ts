@@ -1,3 +1,4 @@
+import type { ZipArchive, ZipEntry } from "../opc/index"
 import { escapeAttribute, encodeUtf8, Namespaces, parseXml } from "../xml/index"
 import { OdfError } from "./errors"
 import { OdfNs } from "./namespaces"
@@ -44,6 +45,8 @@ export interface OdfManifest {
 }
 
 export const MANIFEST_PATH = "META-INF/manifest.xml"
+// A package at the zip's entry limit, every entry encrypted, has a manifest of about 18 MB.
+const MAX_MANIFEST = 32 * 1024 * 1024
 // The one stream of a package encrypted as a whole (LibreOffice's ODF 1.4 Extended).
 export const ENCRYPTED_PACKAGE = "encrypted-package"
 
@@ -153,6 +156,14 @@ export function parseManifest(bytes: Uint8Array): OdfManifest {
 	}
 
 	return { version: canonicalAttributes(document, namespaces, root).get("manifest:version"), entries, keyInfo }
+}
+
+// The manifest in `entry` of `archive`, refused by its declared size before it is inflated: it is read whole and parsed
+// in one go, also of a file opened under wide zip limits.
+export async function readManifest(archive: ZipArchive, entry: ZipEntry): Promise<OdfManifest> {
+	if (entry.uncompressedSize > MAX_MANIFEST) throw new OdfError("tooLarge", `${entry.name} is over the size read`)
+
+	return parseManifest(await archive.read(entry))
 }
 
 export interface ManifestEntryInit {

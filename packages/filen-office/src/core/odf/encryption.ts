@@ -1,5 +1,5 @@
-import { ZipArchive, bytesSource, type ByteSource } from "../opc/index"
-import { MANIFEST_PATH, parseManifest } from "./manifest"
+import { PRESENTATION_ZIP_LIMITS, ZipArchive, bytesSource, type ByteSource, type ZipLimits } from "../opc/index"
+import { MANIFEST_PATH, readManifest } from "./manifest"
 import { OdfPackage, type OdfEncryption } from "./package"
 
 // The encryption names of ODF 1.3 Part 2 §4.8–§4.12 that a password opens here (crypto.ts), plus LibreOffice's
@@ -26,24 +26,30 @@ export type OdfPasswordState = "plain" | "password" | "unreadable"
 
 // What a file needs before it opens: nothing (also a file that is not an ODF package at all: its reader says what
 // it is), a password, or nothing helps (an encryption not read here). Reads the zip directory and the manifest only.
-export async function odfPasswordState(source: ByteSource): Promise<OdfPasswordState> {
-	const opened = await OdfPackage.open(source)
+// `limits`, merged over DEFAULT_ZIP_LIMITS: those the caller opens the file with (one past them reads as "plain").
+export async function odfPasswordState(source: ByteSource, limits?: Partial<ZipLimits>): Promise<OdfPasswordState> {
+	const opened = await OdfPackage.open(source, limits === undefined ? {} : { limits })
 
 	if (opened.ok || opened.reason !== "encrypted") return "plain"
 
 	return opened.encryption !== undefined && odfEncryptionReadable(opened.encryption) ? "password" : "unreadable"
 }
 
+// What a package this app wrote is opened with to seal it or check its seal: no size refuses it, whatever limits its
+// file opened with (edits grow it) and with a password only now set. Its entries are taken as they are stored and its
+// manifest is held to its own limit.
+export const OWN_PACKAGE_LIMITS: ZipLimits = PRESENTATION_ZIP_LIMITS
+
 // Whether a package is sealed under a password: every content stream (all but mimetype, META-INF and directories)
 // is listed in its manifest with encryption data. Reads the zip directory and the manifest only.
 export async function isSealedOdfPackage(bytes: Uint8Array): Promise<boolean> {
 	try {
-		const archive = await ZipArchive.open(bytesSource(bytes))
+		const archive = await ZipArchive.open(bytesSource(bytes), { limits: OWN_PACKAGE_LIMITS })
 		const manifestEntry = archive.get(MANIFEST_PATH)
 
 		if (manifestEntry === undefined) return false
 
-		const manifest = parseManifest(await archive.read(manifestEntry))
+		const manifest = await readManifest(archive, manifestEntry)
 		const encrypted = new Set(manifest.entries.filter(entry => entry.encryption !== undefined).map(entry => entry.fullPath))
 		let streams = 0
 

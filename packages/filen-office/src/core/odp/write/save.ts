@@ -1,5 +1,6 @@
 import { maxOf } from "../../arrays"
 import {
+	PRESENTATION_ZIP_LIMITS,
 	ZipArchive,
 	chunksSource,
 	memorySink,
@@ -574,7 +575,9 @@ export async function writeOdpSnapshot(snapshot: PptxSnapshot, sink: ByteSink, o
 			const report = await writeZip(plan, archive, memory, zipOptions)
 			// Read back over the pieces as written: joining them would hold the package twice.
 			const chunks = memory.chunks()
-			const back = await ZipArchive.open(chunksSource(chunks))
+			const back = await ZipArchive.open(chunksSource(chunks), {
+				limits: { ...PRESENTATION_ZIP_LIMITS, maxEntries: parts.budgets.zipEntries }
+			})
 			const entry = back.entries.find(candidate => partKey(candidate.name) === partKey("content.xml"))
 
 			if (entry === undefined || !sameRange(await back.read(entry), 0, entry.uncompressedSize, content, 0, content.length))

@@ -9,9 +9,10 @@ export interface ByteChunks {
 export type PartBytes = Uint8Array | ByteChunks
 
 // Pieces handed to a reader at most this long; shorter ones are gathered (copied) into chunks of about
-// GATHER, so a reader sees few, large chunks however finely the content is cut.
+// GATHER, so a reader sees few, large chunks however finely the content is cut. Content shorter than GATHER is
+// cheaper joined.
 const CHUNK = 4 * 1024 * 1024
-const GATHER = 1024 * 1024
+export const GATHER = 1024 * 1024
 // Pieces taken between looks at `due` while building.
 const BUILD_STEP = 16_384
 

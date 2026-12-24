@@ -1,5 +1,5 @@
 import { flatBasicParts } from "../macros/basic/flat"
-import { parseManifest, writeManifest, type ManifestEntryInit } from "../odf/manifest"
+import { readManifest, writeManifest, type ManifestEntryInit } from "../odf/manifest"
 import { OdfNs, odfPrefixOf } from "../odf/namespaces"
 import { bytesSource, memorySink, type ByteSource } from "../opc/io"
 import { MEDIA_LIMITS } from "../opc/mediaPolicy"
@@ -1132,7 +1132,7 @@ export async function flattenOdp(
 	const types = new Map<string, string>()
 
 	if (manifestEntry !== undefined) {
-		const manifest = parseManifest(await archive.read(manifestEntry))
+		const manifest = await readManifest(archive, manifestEntry)
 
 		for (const entry of manifest.entries) {
 			if (entry.encryption !== undefined) throw new PresentationError("unsupported", "A flat document cannot be encrypted")

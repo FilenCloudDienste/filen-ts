@@ -101,6 +101,22 @@ describe("ODF package", () => {
 		})
 	})
 
+	it("refuses a manifest declared over the size read as too large, before inflating it", async () => {
+		const limit = 32 * 1024 * 1024
+		const declaring = (size: number, xml: string): Uint8Array =>
+			buildZip([
+				{ name: "mimetype", data: text(TEXT), method: 0 },
+				{ name: "META-INF/manifest.xml", data: text(xml), uncompressedSize: size },
+				{ name: "content.xml", data: text(CONTENT) }
+			])
+
+		expect(await open(declaring(limit + 1, manifest()))).toMatchObject({ ok: false, reason: "tooLarge" })
+
+		const whole = manifest().padEnd(limit, " ")
+
+		expect(await open(declaring(whole.length, whole))).toMatchObject({ ok: true })
+	})
+
 	it("refuses an OpenPGP-encrypted package", async () => {
 		const opened = await open(
 			buildZip([

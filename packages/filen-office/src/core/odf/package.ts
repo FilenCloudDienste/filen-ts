@@ -12,7 +12,7 @@ import { NO_MACRO_FACTS, type MacroFacts } from "../macros/types"
 import { FLAG_ENCRYPTED, METHOD_STORED } from "../opc/zipReader"
 import { decodeUtf8, encodeUtf8, parseXml, parseXmlSliced, XmlError, type XmlDocument } from "../xml/index"
 import { OdfError, type OdfOpenFailure } from "./errors"
-import { MANIFEST_PATH, parseManifest, type OdfManifest } from "./manifest"
+import { MANIFEST_PATH, readManifest, type OdfManifest } from "./manifest"
 
 export type OdfKind = "text" | "spreadsheet" | "presentation" | "graphics" | "chart" | "image" | "formula" | "text-master" | "text-web"
 
@@ -218,7 +218,7 @@ export class OdfPackage {
 		if (manifestEntry === undefined) {
 			issues.push({ kind: "noManifest" })
 		} else {
-			manifest = parseManifest(await archive.read(manifestEntry))
+			manifest = await readManifest(archive, manifestEntry)
 		}
 
 		const rootType = manifest?.entries.find(entry => entry.fullPath === "/")?.mediaType

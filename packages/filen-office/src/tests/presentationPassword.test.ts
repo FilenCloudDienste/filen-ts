@@ -18,7 +18,10 @@ import { mediaServing } from "../dom/presentation/media"
 import type { PresentationEvent, SaveResult } from "../dom/presentation/protocol"
 import { commitSavedSession, rebasableSource, saveSession, type HeldSeal, type SaveDependencies } from "../dom/presentation/save"
 import { ENCRYPTED_ODP, ENCRYPTED_ODP_PASSWORD, minimalPptx } from "./fixtures/presentation/protected"
+import { driveSession } from "./odpWriteDrive"
 import { body, buildPptx, para, sp } from "./pptxFixtures"
+import { budget } from "./timing"
+import { withZeroFilledEntry } from "./zeroFilledEntry"
 
 // Password-encrypted ODP decks open through their password and save sealed again; Encrypt with Password sets,
 // changes or removes the password a pptx or ODP deck is saved under, the next save writing it even with no edit.
@@ -397,6 +400,40 @@ describe("media of a password-protected deck", () => {
 			)
 		)
 	}
+
+	it.each(["pptx", "odp"] as const)(
+		"saves and opens a %s deck that inflates past the default zip limits, with an edit and without",
+		{ timeout: budget(120_000) },
+		async format => {
+			const large =
+				format === "pptx"
+					? await withZeroFilledEntry(videoDeck(mp4(64), false), "ppt/media/media1.mp4", 516)
+					: await withZeroFilledEntry(await plainBytes("odp"), "Media/media1.mp4", 516)
+			const d = await driveSession(large, format)
+
+			await setDeckPassword(d.context, "pw")
+
+			const unedited = await d.save()
+
+			expect(unedited.result.kind).toBe("written")
+			expect(await opener(format).open(request(format, unedited.bytes!))).toEqual({ kind: "needsPassword" })
+
+			const slide = d.session.deck.slides[0]!
+
+			expect((await d.command({ family: "slide", kind: "hide", slides: [slide], hidden: true })).ok).toBe(true)
+
+			const edited = await d.save()
+
+			expect(edited.result.kind).toBe("written")
+
+			const reopened = await opener(format).open(request(format, edited.bytes!, "pw"))
+
+			if (reopened.kind !== "opened") throw new Error(JSON.stringify(reopened))
+
+			expect(reopened.deck.slides).toHaveLength(1)
+			reopened.package.release?.()
+		}
+	)
 
 	// The deck sealed under `password`, opened again from its sealed file (not rebased onto a save of its own).
 	async function sealedSession(video: Uint8Array, stored: boolean) {

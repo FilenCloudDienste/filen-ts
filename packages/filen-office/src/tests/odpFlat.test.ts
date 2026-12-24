@@ -11,6 +11,7 @@ import { odpParts } from "../dom/presentation/engine/open/odp"
 import { setDeckPassword } from "../dom/presentation/engine/password"
 import { odpBytes, ODP_NS } from "./odpFixtures"
 import { driveSession } from "./odpWriteDrive"
+import { declare } from "./pptxFixtures"
 
 // Flat XML OpenDocument presentations (.fodp): read as the package they describe, saved back as one flat document.
 
@@ -512,6 +513,12 @@ describe("flat ODF presentations", () => {
 		expect(text(whole).match(/<office:binary-data>/gu)).toHaveLength(52)
 		await expect(flattenOdp(many, { maxBytes: whole.length - 1 })).rejects.toMatchObject({ reason: "tooLarge" })
 		await expect(flattenOdp(many, { maxBytes: whole.length })).resolves.toHaveLength(whole.length)
+	})
+
+	it("refuses a package whose manifest is declared over the size read", async () => {
+		const zip = declare(await unflattenOdp(flatDeck()), "META-INF/manifest.xml", 32 * 1024 * 1024 + 1)
+
+		await expect(flattenOdp(zip)).rejects.toMatchObject({ reason: "tooLarge" })
 	})
 
 	it("gives the host a turn while it reads and writes a flat document, when sliced", async () => {

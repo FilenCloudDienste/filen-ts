@@ -1,6 +1,7 @@
 import { argon2idAsync } from "@noble/hashes/argon2.js"
 import { Inflate, deflateSync, inflateSync } from "fflate"
 import {
+	BytePieces,
 	DEFAULT_ZIP_LIMITS,
 	ZipArchive,
 	bytesSource,
@@ -8,16 +9,19 @@ import {
 	memorySink,
 	writeZip,
 	type ByteSource,
+	type PartBytes,
 	type ZipEntry,
 	type ZipLimits,
 	type ZipPlanItem
 } from "../opc/index"
+import { inflateInto } from "../opc/inflateIndex"
+import { GATHER } from "../opc/pieces"
 import { METHOD_DEFLATE, readEntryLayout } from "../opc/zipReader"
 import type { DeflatedChunks, DeflatedPiece } from "../opc/zipWriter"
 import { decodeBase64, encodeBase64, encodeUtf8, escapeAttribute } from "../xml/index"
 import { blowfishCfbDecrypt } from "./blowfish"
-import { ENCRYPTED_PACKAGE, MANIFEST_PATH, parseManifest, type OdfArgon2Costs, type OdfManifest, type OdfManifestEntry } from "./manifest"
-import { AES_CBC, AES_GCM, ARGON2ID, BLOWFISH, PBKDF2 } from "./encryption"
+import { ENCRYPTED_PACKAGE, MANIFEST_PATH, readManifest, type OdfArgon2Costs, type OdfManifest, type OdfManifestEntry } from "./manifest"
+import { AES_CBC, AES_GCM, ARGON2ID, BLOWFISH, OWN_PACKAGE_LIMITS, PBKDF2 } from "./encryption"
 import { OdfNs } from "./namespaces"
 
 // Password-encrypted ODF packages (ODF 1.3 Part 2 §4.8–§4.12): opened into the plain package they hold, and the
@@ -29,7 +33,8 @@ import { OdfNs } from "./namespaces"
 // "encrypted-package", AES-GCM (the IV before the ciphertext, as XML Encryption 1.1 §5.2.4 lays it out) under an
 // Argon2id key. A save keeps the source's layout: a whole package is sealed with its own key and fresh IVs; per
 // entry is sealed under a PBKDF2 key from a SHA-256 start key with AES-256-GCM where every source stream was
-// AES-GCM, else AES-256-CBC (what every LibreOffice since 3.4 opens), also for a Blowfish source.
+// AES-GCM, else AES-256-CBC (what every LibreOffice since 3.4 opens), also for a Blowfish source. A whole package
+// under another cipher than AES-GCM (LibreOffice development builds only) is sealed per entry with AES-256-CBC too.
 
 export type OdfUnlockFailure =
 	// No candidate key opened the check entry.
@@ -96,6 +101,8 @@ const MAX_TOTAL_PBKDF2_ITERATIONS = 10 * MAX_PBKDF2_ITERATIONS
 const MAX_TOTAL_ARGON2_WORK = 4 * MAX_ARGON2_MEMORY_KIB * MAX_ARGON2_ITERATIONS
 // Compressed bytes per inflate step: the output is checked against its bound between steps.
 const INFLATE_STEP = 4096
+// Deflate's longest match (258 bytes) takes at least two bits: no stream inflates to more times its size.
+const MAX_INFLATE_RATIO = 1032
 
 // --- WebCrypto, typed with the minimal shape used here (the package's lib has no DOM types) ---
 
@@ -541,7 +548,36 @@ async function openStream(scheme: EntryScheme, key: Uint8Array, data: Uint8Array
 	if (plain === undefined) return undefined
 
 	// Streams are deflated before they are encrypted; one that was not is its manifest size as it is.
-	return inflateBounded(plain, Math.min(limit, scheme.size ?? limit)) ?? (plain.length === scheme.size ? plain : undefined)
+	return (await inflateWhole(plain, limit, scheme.size)) ?? (plain.length === scheme.size ? plain : undefined)
+}
+
+// `data` inflated, or undefined when it is not one whole deflate stream or inflates past `limit` or `size` (its size as
+// the manifest states it). Straight into a buffer of that size where the limit allows it and the stream can fill it:
+// the manifest is untrusted, and its figure alone reserves nothing.
+async function inflateWhole(data: Uint8Array, limit: number, size: number | undefined): Promise<Uint8Array | undefined> {
+	const out = size !== undefined && size <= Math.min(limit, data.length * MAX_INFLATE_RATIO) ? allocated(size) : undefined
+
+	if (out === undefined) return inflateBounded(data, Math.min(limit, size ?? limit))
+
+	let produced: number
+
+	try {
+		produced = await inflateInto(bytesSource(data), out, () => undefined)
+	} catch {
+		return undefined
+	}
+
+	// A shorter stream is taken as it is, in a buffer of its own length.
+	return produced < 0 ? undefined : produced === out.length ? out : out.slice(0, produced)
+}
+
+// A buffer of `size` bytes, or undefined where the host has no room for it.
+function allocated(size: number): Uint8Array | undefined {
+	try {
+		return new Uint8Array(size)
+	} catch {
+		return undefined
+	}
 }
 
 // A stream decrypted and checked with `key`, for the plain package: its deflate stream as it is, inflated only for
@@ -699,7 +735,7 @@ async function verify<T>(
 	let manifest: OdfManifest
 
 	try {
-		manifest = parseManifest(await archive.read(manifestEntry))
+		manifest = await readManifest(archive, manifestEntry)
 	} catch {
 		throw new Damaged("The manifest is not readable")
 	}
@@ -792,7 +828,11 @@ async function unlock(source: ByteSource, password: string, options: OdfUnlockOp
 		if (!(checked instanceof Uint8Array)) throw new Damaged("The package does not decrypt")
 
 		const inner = budget(checked)
-		const sealing = await packageSealing(check, await keyFor(startKey, check), manifest, rootMediaType(manifest))
+		// The package layout is written under AES-GCM only.
+		const sealing =
+			check.cipher === "aes-gcm"
+				? await packageSealing(check, await keyFor(startKey, check), manifest, rootMediaType(manifest))
+				: await entriesSealing(password, "aes-cbc")
 
 		return { ok: true, bytes: inner, integrity, sealing }
 	}
@@ -919,17 +959,13 @@ async function packageSealing(scheme: EntryScheme, key: Uint8Array, manifest: Od
 	return {
 		layout: "package",
 		async seal(plain, options) {
-			const archive = await ZipArchive.open(bytesSource(plain))
+			const archive = await ZipArchive.open(bytesSource(plain), { limits: OWN_PACKAGE_LIMITS })
 			const mimetypeEntry = archive.get("mimetype")
 			const mimetype = mimetypeEntry === undefined ? encodeUtf8(mediaType) : await archive.read(mimetypeEntry)
 			const iv = random(GCM_IV)
 			const ciphertext = new Uint8Array(
 				await subtle.encrypt({ name: "AES-GCM", iv, tagLength: 128 }, handle, await deflateWith(options, plain))
 			)
-			const stream = new Uint8Array(iv.length + ciphertext.length)
-
-			stream.set(iv)
-			stream.set(ciphertext, iv.length)
 
 			let key = `   <manifest:key-derivation manifest:key-derivation-name="${escapeAttribute(source?.keyDerivation ?? "")}"`
 
@@ -959,7 +995,7 @@ async function packageSealing(scheme: EntryScheme, key: Uint8Array, manifest: Od
 				{
 					items: [
 						{ kind: "data", name: "mimetype", bytes: mimetype, compress: false },
-						{ kind: "data", name: ENCRYPTED_PACKAGE, bytes: stream, compress: false },
+						{ kind: "data", name: ENCRYPTED_PACKAGE, bytes: gcmStream(iv, ciphertext), compress: false },
 						{ kind: "data", name: MANIFEST_PATH, bytes: encodeUtf8(xml), compress: true }
 					]
 				},
@@ -970,6 +1006,13 @@ async function packageSealing(scheme: EntryScheme, key: Uint8Array, manifest: Od
 			return sink.bytes()
 		}
 	}
+}
+
+// An AES-GCM stream as a package holds it, the IV before the ciphertext: a large one in pieces, not copied.
+function gcmStream(iv: Uint8Array, ciphertext: Uint8Array): PartBytes {
+	const stream = BytePieces.of([iv, ciphertext])
+
+	return ciphertext.length < GATHER ? stream.copy(0, stream.length) : stream
 }
 
 // The sealing of a package given a password it did not have: per entry, AES-256-CBC under a PBKDF2 key from the
@@ -1001,9 +1044,9 @@ async function entriesSealing(password: string, cipher: "aes-cbc" | "aes-gcm"): 
 		layout: "entries",
 		async seal(plain, options) {
 			const { salt, handle } = await keyed()
-			const archive = await ZipArchive.open(bytesSource(plain))
+			const archive = await ZipArchive.open(bytesSource(plain), { limits: OWN_PACKAGE_LIMITS })
 			const manifestEntry = archive.get(MANIFEST_PATH)
-			const manifest = manifestEntry === undefined ? undefined : parseManifest(await archive.read(manifestEntry))
+			const manifest = manifestEntry === undefined ? undefined : await readManifest(archive, manifestEntry)
 			const listed = new Map((manifest?.entries ?? []).map(entry => [entry.fullPath, entry]))
 			const items: ZipPlanItem[] = []
 			let body = ""
@@ -1023,7 +1066,7 @@ async function entriesSealing(password: string, cipher: "aes-cbc" | "aes-gcm"): 
 						? await readDeflated(archive, entry)
 						: await deflateWith(options, await archive.read(entry))
 				const listedEntry = listed.get(entry.name)
-				let stream: Uint8Array
+				let stream: PartBytes
 				let iv: Uint8Array
 				let encryptionData: string
 
@@ -1031,11 +1074,7 @@ async function entriesSealing(password: string, cipher: "aes-cbc" | "aes-gcm"): 
 					// The tag authenticates the stream: no digest. The IV goes before the ciphertext (XML Encryption 1.1 §5.2.4).
 					iv = random(GCM_IV)
 
-					const ciphertext = new Uint8Array(await subtle.encrypt({ name: "AES-GCM", iv, tagLength: 128 }, handle, deflated))
-
-					stream = new Uint8Array(iv.length + ciphertext.length)
-					stream.set(iv)
-					stream.set(ciphertext, iv.length)
+					stream = gcmStream(iv, new Uint8Array(await subtle.encrypt({ name: "AES-GCM", iv, tagLength: 128 }, handle, deflated)))
 					encryptionData = "  <manifest:encryption-data>\n"
 				} else {
 					iv = random(16)

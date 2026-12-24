@@ -2,7 +2,7 @@ import { unlockOdfPackage, type OdfSealing } from "../../../../core/odf/crypto"
 import { odfPasswordState } from "../../../../core/odf/encryption"
 import { FLAT_MAX_BYTES, isFlatOdf, unflattenOdp } from "../../../../core/odp/flat"
 import { openOdp, type OdpParts } from "../../../../core/odp/read/document"
-import { bytesSource, PRESENTATION_ZIP_LIMITS } from "../../../../core/opc/index"
+import { bytesSource, PRESENTATION_ZIP_LIMITS, type ZipLimits } from "../../../../core/opc/index"
 import { DEFAULT_PRESENTATION_BUDGETS } from "../../../../core/presentation/budget"
 import { PresentationError, refused, type Deck } from "../../../../core/presentation/model"
 import type { OpenCapability, OpenOutcome, OpenRequest } from "../../engine"
@@ -78,14 +78,15 @@ function opened(request: OpenRequest, deck: Deck, odp: OdpParts, encryption?: { 
 }
 
 async function openEncrypted(request: OpenRequest): Promise<OpenOutcome> {
-	if ((await odfPasswordState(request.source)) !== "password")
+	// The limits the deck opens with: a sealed one holds its media stored, past the default ones.
+	const limits: ZipLimits = { ...PRESENTATION_ZIP_LIMITS, maxEntries: DEFAULT_PRESENTATION_BUDGETS.zipEntries }
+
+	if ((await odfPasswordState(request.source, limits)) !== "password")
 		return refused("unsupportedEncryption", "An encryption this app does not open")
 	if (request.password === undefined) return { kind: "needsPassword" }
 
-	// The decrypted streams held to the limits the deck opens with; a wrong password fails on the check stream alone.
-	const unlocked = await unlockOdfPackage(request.source, request.password, {
-		limits: { ...PRESENTATION_ZIP_LIMITS, maxEntries: DEFAULT_PRESENTATION_BUDGETS.zipEntries }
-	})
+	// The decrypted streams held to the same limits; a wrong password fails on the check stream alone.
+	const unlocked = await unlockOdfPackage(request.source, request.password, { limits })
 
 	if (!unlocked.ok) {
 		switch (unlocked.reason) {

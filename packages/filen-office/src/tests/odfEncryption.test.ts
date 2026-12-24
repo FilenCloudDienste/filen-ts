@@ -1,18 +1,20 @@
+import { createCipheriv, createHash, pbkdf2Sync, randomBytes } from "node:crypto"
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
 import { deflateSync } from "fflate"
 import { describe, expect, it } from "vitest"
 import { budget } from "./timing"
-import { bytesSource, memorySink, writeZip, ZipArchive, type ZipPlanItem } from "@filen/office/core/opc"
+import { bytesSource, memorySink, PRESENTATION_ZIP_LIMITS, writeZip, ZipArchive, type ZipPlanItem } from "@filen/office/core/opc"
 import { DocxEngine, type DocxEngineServices, type DocxEvent } from "@filen/office/dom/docx"
 import type { FontExtents, TextMeasurer } from "@filen/office/core/text"
 import { blowfishCfbDecrypt, blowfishEncryptBlock } from "../core/odf/blowfish"
-import { checkOdfPassword, unlockOdfPackage } from "../core/odf/crypto"
+import { checkOdfPassword, passwordOdfSealing, unlockOdfPackage } from "../core/odf/crypto"
 import { isSealedOdfPackage, odfPasswordState, parseManifest } from "../core/odf/index"
 import { openOdtAsDocx } from "../core/odt/index"
 import { docxRtfServer, inThreadDocxRtf } from "../dom/docx/rtfWorker"
 import { odtBytes } from "./odtFixtures"
 import { editOdt, odtEditsOf, zipPartText } from "./odtWriteFixtures"
+import { withZeroFilledEntry } from "./zeroFilledEntry"
 
 // Password-encrypted ODF packages (ODF 1.3 Part 2 §4.8), as LibreOffice 25.8 writes them with the password "filen":
 // ODF 1.4 Extended (the whole package as one AES-256-GCM stream under an Argon2id key), ODF 1.4 (each stream
@@ -336,6 +338,37 @@ describe("password-encrypted ODF packages", () => {
 		}
 	})
 
+	it("seals small and large AES-GCM streams alike, per entry and as a whole package", async () => {
+		const source = await ZipArchive.open(bytesSource((await unlocked(fixture("aes-cbc"))).bytes))
+		const pictures = new Map([
+			["Pictures/small.png", new Uint8Array(randomBytes(100_000))],
+			["Pictures/large.png", new Uint8Array(randomBytes(1_500_000))]
+		])
+		const sink = memorySink()
+
+		await writeZip(
+			{
+				items: [
+					...source.entries.map((entry): ZipPlanItem => ({ kind: "copy", entry })),
+					...[...pictures].map(([name, bytes]): ZipPlanItem => ({ kind: "data", name, bytes, compress: false }))
+				]
+			},
+			source,
+			sink
+		)
+
+		for (const sealed of [await perEntryGcm(sink.bytes(), () => true), fixture("aes-gcm")]) {
+			const { sealing } = await unlocked(sealed)
+			const reopened = await ZipArchive.open(bytesSource((await unlocked(await sealing.seal(sink.bytes()))).bytes))
+
+			for (const [name, bytes] of pictures) {
+				const entry = reopened.get(name)
+
+				expect(entry !== undefined && Buffer.from(await reopened.read(entry)).equals(bytes)).toBe(true)
+			}
+		}
+	})
+
 	it.each(LAYOUTS)("checks the $name package's password without opening the package", async ({ name }) => {
 		const bytes = fixture(name)
 
@@ -417,6 +450,203 @@ async function perEntryGcm(
 
 	return sink.bytes()
 }
+
+interface WholeOptions {
+	readonly cipher: "aes-256-cbc" | "aes-256-gcm" | "blowfish"
+	// Blowfish's (AES-256's is its own).
+	readonly keySize?: number
+	// Encrypted as it is, not deflated first.
+	readonly undeflated?: boolean
+	// manifest:size of the stream; null leaves the attribute out.
+	readonly size?: number | null
+}
+
+const CIPHER_NAMES = {
+	"aes-256-cbc": "http://www.w3.org/2001/04/xmlenc#aes256-cbc",
+	"aes-256-gcm": "http://www.w3.org/2009/xmlenc11#aes256-gcm",
+	blowfish: "Blowfish CFB"
+}
+
+// `plain` encrypted as the one stream "encrypted-package" (PBKDF2 of a SHA-256 start key; checked by a digest except
+// under AES-GCM).
+async function wholePackage(plain: Uint8Array, options: WholeOptions): Promise<Uint8Array> {
+	const { cipher, keySize = 32, undeflated = false, size = plain.length } = options
+	const data = undeflated ? plain : deflateSync(plain)
+	const salt = randomBytes(16)
+	const iv = randomBytes(cipher === "blowfish" ? 8 : cipher === "aes-256-cbc" ? 16 : 12)
+	const key = pbkdf2Sync(createHash("sha256").update(PASSWORD).digest(), salt, 1, keySize, "sha1")
+	let stream: Uint8Array
+
+	if (cipher === "aes-256-gcm") {
+		const gcm = createCipheriv(cipher, key, iv)
+
+		stream = Buffer.concat([iv, gcm.update(data), gcm.final(), gcm.getAuthTag()])
+	} else if (cipher === "aes-256-cbc") {
+		const cbc = createCipheriv(cipher, key, iv)
+
+		stream = Buffer.concat([cbc.update(data), cbc.final()])
+	} else {
+		stream = blowfishCfbEncrypt(new Uint8Array(key), new Uint8Array(iv), data)
+	}
+
+	const checksum = createHash("sha256").update(data.subarray(0, 1024)).digest("base64")
+	const manifest =
+		'<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.4">' +
+		`<manifest:file-entry manifest:full-path="encrypted-package" manifest:media-type="application/vnd.oasis.opendocument.text"${size === null ? "" : ` manifest:size="${String(size)}"`}>` +
+		`<manifest:encryption-data${cipher === "aes-256-gcm" ? "" : ` manifest:checksum-type="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0#sha256-1k" manifest:checksum="${checksum}"`}>` +
+		`<manifest:algorithm manifest:algorithm-name="${CIPHER_NAMES[cipher]}" manifest:initialisation-vector="${iv.toString("base64")}"/>` +
+		'<manifest:start-key-generation manifest:start-key-generation-name="http://www.w3.org/2000/09/xmldsig#sha256" manifest:key-size="32"/>' +
+		`<manifest:key-derivation manifest:key-derivation-name="PBKDF2" manifest:iteration-count="1" manifest:salt="${salt.toString("base64")}" manifest:key-size="${String(keySize)}"/>` +
+		"</manifest:encryption-data></manifest:file-entry></manifest:manifest>"
+	const sink = memorySink()
+
+	await writeZip(
+		{
+			items: [
+				{
+					kind: "data",
+					name: "mimetype",
+					bytes: new TextEncoder().encode("application/vnd.oasis.opendocument.text"),
+					compress: false
+				},
+				{ kind: "data", name: "encrypted-package", bytes: new Uint8Array(stream), compress: false },
+				{ kind: "data", name: "META-INF/manifest.xml", bytes: new TextEncoder().encode(manifest), compress: true }
+			]
+		},
+		null,
+		sink
+	)
+
+	return sink.bytes()
+}
+
+function blowfishCfbEncrypt(key: Uint8Array, iv: Uint8Array, data: Uint8Array): Uint8Array {
+	const out = new Uint8Array(data.length)
+	let register = iv
+
+	for (let at = 0; at < data.length; at += 8) {
+		const pad = blowfishEncryptBlock(key, register)
+		const block = data.subarray(at, at + 8).map((byte, index) => byte ^ (pad[index] ?? 0))
+
+		out.set(block, at)
+		register = block
+	}
+
+	return out
+}
+
+describe("a whole package under another cipher than AES-GCM", () => {
+	it.each([
+		{ name: "AES-256-CBC", options: { cipher: "aes-256-cbc" } },
+		{ name: "Blowfish", options: { cipher: "blowfish", keySize: 16 } },
+		{ name: "Blowfish under a key no AES has", options: { cipher: "blowfish", keySize: 20 } }
+	] as const)("$name: sealed per entry under the cipher its manifest names, the same password opens it", async ({ options }) => {
+		const plain = (await unlocked(fixture("aes-cbc"))).bytes
+		const opened = await unlocked(await wholePackage(plain, options))
+
+		expect(Buffer.from(opened.bytes).equals(Buffer.from(plain))).toBe(true)
+		expect(opened).toMatchObject({ integrity: "unchecked", sealing: { layout: "entries" } })
+
+		const sealed = await opened.sealing.seal(opened.bytes)
+
+		expect((await manifestOf(sealed)).entries.find(entry => entry.fullPath === "content.xml")?.encryption?.algorithm).toBe(
+			"http://www.w3.org/2001/04/xmlenc#aes256-cbc"
+		)
+		expect(await zipPartText((await unlocked(sealed)).bytes)).toBe(await zipPartText(plain))
+	})
+})
+
+describe("the size a manifest states of a whole package", () => {
+	it("is only a hint: missing, too large or not a deflated stream's, the package opens in a buffer of its own", async () => {
+		const plain = (await unlocked(fixture("aes-cbc"))).bytes
+
+		for (const options of [
+			{ size: plain.length },
+			{ size: null },
+			{ size: plain.length + 100 },
+			// More than the stream can inflate to, and more than the limits allow.
+			{ size: 3 * 1024 ** 3 },
+			{ size: 2 ** 50 },
+			{ undeflated: true }
+		]) {
+			const opened = await unlockOdfPackage(bytesSource(await wholePackage(plain, { cipher: "aes-256-gcm", ...options })), PASSWORD, {
+				limits: PRESENTATION_ZIP_LIMITS
+			})
+
+			if (!opened.ok) throw new Error(opened.message)
+
+			expect(Buffer.from(opened.bytes).equals(Buffer.from(plain))).toBe(true)
+			expect(opened.bytes.buffer.byteLength - opened.bytes.length).toBeLessThanOrEqual(16)
+		}
+	})
+
+	it("refuses a stream that inflates past it or past the limits, or is not whole", async () => {
+		const plain = (await unlocked(fixture("aes-cbc"))).bytes
+		const refusal = async (bytes: Uint8Array, limits = {}) => await unlockOdfPackage(bytesSource(bytes), PASSWORD, { limits })
+
+		expect(await refusal(await wholePackage(plain, { cipher: "aes-256-gcm", size: plain.length - 1 }))).toMatchObject({ ok: false })
+		expect(
+			await refusal(await wholePackage(plain, { cipher: "aes-256-gcm" }), { maxEntryUncompressed: plain.length - 1 })
+		).toMatchObject({ ok: false })
+		// Not deflated, and not the size stated.
+		expect(await refusal(await wholePackage(plain, { cipher: "aes-256-gcm", undeflated: true, size: plain.length + 1 }))).toMatchObject(
+			{ ok: false }
+		)
+	})
+})
+
+describe("packages that inflate past the default zip limits", () => {
+	const PAST_DEFAULT_MIB = 516
+
+	it("seals a whole package again", async () => {
+		const opened = await unlocked(fixture("aes-gcm"))
+		const large = await withZeroFilledEntry(opened.bytes, "Pictures/large.bmp", PAST_DEFAULT_MIB)
+		const sealed = await opened.sealing.seal(large)
+
+		expect(await isSealedOdfPackage(sealed)).toBe(true)
+		expect(Buffer.from((await unlocked(sealed)).bytes).equals(Buffer.from(large))).toBe(true)
+	})
+
+	it("seals per entry, and the caller's limits open it", { timeout: budget(60_000) }, async () => {
+		const plain = (await unlocked(fixture("aes-cbc"))).bytes
+		const large = await withZeroFilledEntry(plain, "Pictures/large.bmp", PAST_DEFAULT_MIB)
+		const sealed = await (await passwordOdfSealing(PASSWORD)).seal(large)
+
+		expect(await isSealedOdfPackage(sealed)).toBe(true)
+
+		const reopened = await unlockOdfPackage(bytesSource(sealed), PASSWORD, { limits: PRESENTATION_ZIP_LIMITS })
+
+		if (!reopened.ok) throw new Error(reopened.message)
+
+		const archive = await ZipArchive.open(bytesSource(reopened.bytes), { limits: PRESENTATION_ZIP_LIMITS })
+
+		expect(archive.get("Pictures/large.bmp")?.uncompressedSize).toBe(PAST_DEFAULT_MIB * 1024 * 1024)
+	})
+
+	it("asks for the password of a sealed one under the caller's limits", async () => {
+		// Its largest encrypted stream, as the directory declares it.
+		const sealed = await withZeroFilledEntry(fixture("aes-cbc"), "content.xml", PAST_DEFAULT_MIB)
+
+		expect(await odfPasswordState(bytesSource(sealed), PRESENTATION_ZIP_LIMITS)).toBe("password")
+		expect(await odfPasswordState(bytesSource(sealed))).toBe("plain")
+		expect(await isSealedOdfPackage(sealed)).toBe(true)
+	})
+})
+
+describe("a manifest over the size read", () => {
+	it("is not inflated: the package is not opened, unlocked, sealed or taken as sealed", async () => {
+		const pad = (xml: string): string => `${xml}${" ".repeat(33 * 1024 * 1024)}`
+		const sealed = await withManifest(fixture("aes-cbc"), pad)
+
+		expect(await odfPasswordState(bytesSource(sealed))).toBe("plain")
+		expect(await isSealedOdfPackage(sealed)).toBe(false)
+		expect(await unlockOdfPackage(bytesSource(sealed), PASSWORD)).toMatchObject({ ok: false, reason: "damaged" })
+
+		const opened = await unlocked(fixture("aes-cbc"))
+
+		await expect(opened.sealing.seal(await withManifest(opened.bytes, pad))).rejects.toMatchObject({ reason: "tooLarge" })
+	})
+})
 
 describe("password-encrypted ODT documents held where the engine runs", () => {
 	// About 2.9 s alone (key derivation for each open and save), over the default 5 s under the full suite's load.

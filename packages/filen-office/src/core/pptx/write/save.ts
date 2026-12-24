@@ -1,5 +1,6 @@
 import {
 	type OpcPackage,
+	PRESENTATION_ZIP_LIMITS,
 	ZipArchive,
 	chunksSource,
 	crc32,
@@ -235,7 +236,7 @@ export async function writeSnapshot(snapshot: PptxSnapshot, sink: ByteSink, opti
 			const report = await writeZip(plan, source.archive, memory, zipOptions)
 			// Read back over the pieces as written: joining them would hold the package twice.
 			const chunks = memory.chunks()
-			const back = await ZipArchive.open(chunksSource(chunks))
+			const back = await ZipArchive.open(chunksSource(chunks), { limits: PRESENTATION_ZIP_LIMITS })
 
 			for (const change of changed) {
 				// A piece-wise part with its CRC (an inserted medium) was checked as it streamed (its own chunks fail on
