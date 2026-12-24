@@ -15,11 +15,30 @@ const IS_MAC = isMacPlatform()
 // react-hotkeys-hook's `(e: KeyboardEvent) => boolean` by contravariance. A character typed with AltGr
 // is text: the library rejects AltGr only for chords without Ctrl, Alt or Mod, so a Ctrl+Alt chord would
 // otherwise fire while typing "@" or "ó" on Windows (@filen/shared/keymap applies the same rule to every
-// other matcher). A key an input method is composing with is the composition's, in an editor too.
+// other matcher). A key an input method is composing with is the composition's, in an editor too. A character typed on
+// a focused select trigger is its type-ahead's, open or closed.
 export function shouldIgnoreEvent(
-	event: Pick<KeyboardEvent, "repeat"> & Parameters<typeof isImeKeydown>[0] & Pick<ChordEvent, "key" | "getModifierState">
+	event: Pick<KeyboardEvent, "repeat"> &
+		Parameters<typeof isImeKeydown>[0] &
+		Pick<ChordEvent, "key" | "getModifierState"> &
+		Parameters<typeof producesTextInput>[0] & { readonly target?: EventTarget | null }
 ): boolean {
-	return event.repeat || isImeKeydown(event) || isRecordingCombo() || typedWithAltGraph(event, IS_MAC)
+	return event.repeat || isImeKeydown(event) || isRecordingCombo() || typedWithAltGraph(event, IS_MAC) || typedOnSelect(event)
+}
+
+// react-hotkeys-hook drops keys from a native <select> only: a Base UI trigger is a button with the combobox role. The
+// target is absent or null for a run without a key press (the palette, the desktop menu), and there is no Element
+// outside a DOM.
+function typedOnSelect(event: Parameters<typeof producesTextInput>[0] & { readonly target?: EventTarget | null }): boolean {
+	const { target } = event
+
+	return (
+		target !== undefined &&
+		target !== null &&
+		producesTextInput(event) &&
+		target instanceof Element &&
+		target.closest('[role="combobox"]') !== null
+	)
 }
 
 // shouldIgnoreEvent, and any open dialog or menu: that layer owns the keyboard.
@@ -55,8 +74,10 @@ export const OUTSIDE_OVERLAYS: Options = { ignoreEventWhen: ignoredUnderOverlays
 // otherwise type itself: a handler that opens an autofocused field commits in React's sync lane, still
 // inside this keydown, so the browser's default text input lands in the new field. Only consulted for a
 // matched, non-ignored combo whose target is not a text field, so it never swallows real typing.
-export function producesTextInput(event: Pick<KeyboardEvent, "key" | "ctrlKey" | "metaKey" | "altKey">): boolean {
-	return event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey
+export function producesTextInput(
+	event: Pick<KeyboardEvent, "key"> & Partial<Pick<KeyboardEvent, "ctrlKey" | "metaKey" | "altKey">>
+): boolean {
+	return event.key.length === 1 && event.ctrlKey !== true && event.metaKey !== true && event.altKey !== true
 }
 
 const DEFAULT_OPTIONS: Options = {

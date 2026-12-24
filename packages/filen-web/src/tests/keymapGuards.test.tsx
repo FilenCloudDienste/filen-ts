@@ -106,6 +106,41 @@ describe("useAction and input methods", () => {
 	})
 })
 
+describe("useAction on a focused select trigger", () => {
+	function trigger(): HTMLElement {
+		const button = document.createElement("button")
+
+		button.setAttribute("role", "combobox")
+		button.append(document.createElement("span"))
+		document.body.append(button)
+
+		return button
+	}
+
+	it("leaves a typed character to the select's type-ahead", () => {
+		const handler = vi.fn()
+
+		renderHook(() => useAction("drive.newDirectory", handler))
+
+		expect(press({ key: "n", code: "KeyN" }, trigger()).defaultPrevented).toBe(false)
+		expect(press({ key: "n", code: "KeyN" }, trigger().firstElementChild ?? document.body).defaultPrevented).toBe(false)
+		expect(handler).not.toHaveBeenCalled()
+	})
+
+	it("still runs a chord and a named key", () => {
+		const selectAll = vi.fn()
+		const clear = vi.fn()
+
+		renderHook(() => useAction("drive.selectAll", selectAll))
+		renderHook(() => useAction("drive.clearSelection", clear))
+		press({ key: "a", code: "KeyA", ctrlKey: true, metaKey: true }, trigger())
+		press({ key: "Escape", code: "Escape" }, trigger())
+
+		expect(selectAll).toHaveBeenCalledOnce()
+		expect(clear).toHaveBeenCalledOnce()
+	})
+})
+
 describe("isOverlayOpenBesides", () => {
 	it("skips the overlay holding the node, and nothing else", () => {
 		const drawer = overlay("dialog")

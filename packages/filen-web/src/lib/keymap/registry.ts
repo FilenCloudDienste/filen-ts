@@ -516,8 +516,8 @@ export function setCharacterKeys(enabled: boolean): Promise<void> {
 }
 
 // A combo recording is a single app-wide session: while one is in flight every keypress is data, not a command. The
-// recorder and useHotkeys both listen on `document`, and useHotkeys' listeners are registered first, so suppression
-// has to happen inside useHotkeys' own opt-out, which reads `isRecordingCombo()` at event time (useAction.ts).
+// recorder takes the keys it records before useHotkeys sees them; the ones it leaves alone are suppressed inside
+// useHotkeys' own opt-out, which reads `isRecordingCombo()` at event time (useAction.ts).
 //
 // The session lives here, not in the surface that renders it: only its owner can end it, so a second shortcuts list
 // (the dialog can open on top of the settings page) can never clear a session it did not start nor strand one it did.

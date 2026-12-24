@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { CircleAlertIcon, EllipsisIcon, PlusIcon, XIcon } from "lucide-react"
 import { combosOverlap, formatChord, isCharacterChord, parseCombo, UNBOUND_COMBO, type KeyboardLayout } from "@filen/shared/keymap"
@@ -14,7 +14,7 @@ import {
 	DropdownMenuTrigger
 } from "@/components/ui/dropdown-menu"
 import { ChordKeys } from "@/lib/keymap/kbd"
-import { chordText, reservedMessage } from "@/lib/keymap/keyText"
+import { chordText, reservedMessage, spokenChord } from "@/lib/keymap/keyText"
 import { comboWithout } from "@/lib/keymap/conflicts"
 import { inAppMenu } from "@/lib/keymap/desktopMenu"
 import { isMacPlatform } from "@/lib/keymap/kbd.logic"
@@ -35,8 +35,6 @@ export interface ShortcutRowProps {
 	action: ResolvedAction
 	// This row's recording: the chord slot it replaces, null while it adds one; undefined when it is not recording.
 	recordingSlot: number | null | undefined
-	// The recorder listens: only then is the prompt shown, as a key pressed before is dropped.
-	armed: boolean
 	problem: RecordingProblem | null
 	conflicts: readonly ResolvedAction[] | undefined
 	characterKeys: boolean
@@ -53,7 +51,6 @@ export interface ShortcutRowProps {
 export function ShortcutRow({
 	action,
 	recordingSlot,
-	armed,
 	problem,
 	conflicts,
 	characterKeys,
@@ -65,6 +62,8 @@ export function ShortcutRow({
 	onSpecial
 }: ShortcutRowProps) {
 	const { t } = useTranslation([...SHORTCUT_NAMESPACES])
+	const { t: settingsT } = useTranslation("settings")
+	const addRef = useRef<HTMLButtonElement>(null)
 	const [conflictsOpen, setConflictsOpen] = useState(false)
 	const chords = parseCombo(action.combo)
 	const name = t(action.descriptionKey)
@@ -74,7 +73,7 @@ export function ShortcutRow({
 
 	const prompt = (
 		<span className="inline-flex h-6 items-center rounded-md border border-dashed border-primary/60 px-2 text-xs text-foreground">
-			{armed ? t("common:shortcutsRecording") : "…"}
+			{t("common:shortcutsRecording")}
 		</span>
 	)
 
@@ -110,6 +109,7 @@ export function ShortcutRow({
 						const off = !characterKeys && action.keepsCharacterKeys !== true && isCharacterChord(chord)
 						const offId = `${nameId}-off-${String(slot)}`
 						const keys = chordText(chord, layout)
+						const spokenKeys = spokenChord(chord, key => settingsT(key), layout)
 
 						return (
 							<span
@@ -120,10 +120,12 @@ export function ShortcutRow({
 								<button
 									type="button"
 									className="inline-flex h-6 items-center rounded-l-md pr-1 pl-1.5 focus-ring outline-none hover:bg-muted"
-									aria-label={t("settings:keyboardChangeKeys", { keys })}
+									aria-label={t("settings:keyboardChangeKeys", { keys: spokenKeys })}
 									aria-describedby={off ? `${nameId} ${offId}` : nameId}
 									onClick={() => {
 										onRecord(slot)
+										// The prompt replaces this button: the focus goes to the one that cancels.
+										addRef.current?.focus()
 									}}
 								>
 									<ChordKeys
@@ -146,7 +148,7 @@ export function ShortcutRow({
 											<button
 												type="button"
 												className="inline-flex size-6 items-center justify-center rounded-r-md text-muted-foreground focus-ring outline-none hover:bg-muted hover:text-foreground"
-												aria-label={t("settings:keyboardRemoveKeys", { keys })}
+												aria-label={t("settings:keyboardRemoveKeys", { keys: spokenKeys })}
 												aria-describedby={nameId}
 												onClick={() => {
 													const rest = withoutChord(action.combo, slot)
@@ -168,11 +170,12 @@ export function ShortcutRow({
 					})}
 					{recordingSlot === null && prompt}
 					{/* One button that toggles, never two that swap: React keeps this element (and the focus on it) across
-					    the change, which is what lets the list's Escape capture handler see the keypress. */}
+					    the change, and a replaced chip hands its focus over to it. */}
 					<Tooltip disabled={recording}>
 						<TooltipTrigger
 							render={
 								<Button
+									ref={addRef}
 									variant="ghost"
 									size={recording ? "sm" : "icon-sm"}
 									aria-label={recording ? t("common:cancel") : t("settings:keyboardAdd")}
@@ -316,10 +319,8 @@ function RowProblem({
 
 	return (
 		<div className="flex flex-col gap-2 rounded-md bg-destructive/5 p-2 text-xs">
-			<span
-				role="alert"
-				className="text-destructive"
-			>
+			{/* Not an alert: the list's live region already says it, with the keys in words. */}
+			<span className="text-destructive">
 				{t("keyboardConflictWith", { keys, actions: problem.conflictIds.map(nameOf).join(", ") })}
 			</span>
 			<div className="flex flex-wrap gap-1">

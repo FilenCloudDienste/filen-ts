@@ -142,6 +142,55 @@ describe("conflicts", { timeout: CATALOG_TIMEOUT_MS }, () => {
 	})
 })
 
+// No handler is mounted for the assistant's keys while it is hidden, and the list does not name them.
+describe("the hidden assistant's keys", { timeout: CATALOG_TIMEOUT_MS }, () => {
+	async function hidden(hide: boolean) {
+		const keymap = await fresh()
+		const { assistantHiddenPreference } = await import("@/features/assistant/store/assistantHidden")
+
+		assistantHiddenPreference.adopt(hide)
+
+		return keymap
+	}
+
+	it("are free to record", async () => {
+		const { beginRecording, commitRecordedChord, comboFor, currentRecordingProblem } = await hidden(true)
+
+		for (const chord of ["q", "alt+j"]) {
+			beginRecording("list", "app.openTransfers", null)
+
+			expect(await commitRecordedChord("list", chord, WEB)).toBe("saved")
+		}
+
+		expect(comboFor("app.openTransfers")).toBe("q,alt+j")
+		expect(currentRecordingProblem()).toBeNull()
+	})
+
+	it("are taken while it is shown", async () => {
+		const { beginRecording, commitRecordedChord, currentRecordingProblem } = await hidden(false)
+
+		beginRecording("list", "app.openTransfers", null)
+
+		expect(await commitRecordedChord("list", "q", WEB)).toBe("conflict")
+		expect(currentRecordingProblem()).toMatchObject({ conflictIds: ["app.toggleAssistant"] })
+	})
+
+	it("stay as they were when Reassign settles a conflict on the same keys", async () => {
+		const { beginRecording, commitRecordedChord, resolveRecordingConflict, updateOverrides, comboFor } = await hidden(true)
+
+		await updateOverrides({ "app.signOut": "q" })
+		beginRecording("list", "app.openTransfers", null)
+
+		expect(await commitRecordedChord("list", "q", WEB)).toBe("conflict")
+
+		await resolveRecordingConflict("reassign", WEB)
+
+		expect(comboFor("app.openTransfers")).toBe("q")
+		expect(comboFor("app.signOut")).toBe("")
+		expect(comboFor("app.toggleAssistant")).toBe("q")
+	})
+})
+
 describe("reserved keys", { timeout: CATALOG_TIMEOUT_MS }, () => {
 	it("saves a key a browser keeps on the web, with a note", async () => {
 		const { beginRecording, commitRecordedChord, currentRecordingProblem, comboFor } = await fresh()

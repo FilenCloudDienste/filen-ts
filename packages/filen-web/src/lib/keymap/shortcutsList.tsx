@@ -1,8 +1,7 @@
-import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from "react"
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react"
 import { useTranslation } from "react-i18next"
-import { useRecordHotkeys } from "react-hotkeys-hook"
 import { ChevronDownIcon, ChevronRightIcon, KeyboardIcon, RotateCcwIcon, SearchIcon, XIcon } from "lucide-react"
-import { isImeKeydown, parseCombo, tokenOfCode } from "@filen/shared/keymap"
+import { isImeKeydown, parseCombo } from "@filen/shared/keymap"
 import { cn } from "@filen/shared"
 import { Button } from "@/components/ui/button"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
@@ -14,12 +13,13 @@ import { reservedMessage, spokenChord } from "@/lib/keymap/keyText"
 import { isMacPlatform } from "@/lib/keymap/kbd.logic"
 import { useKeyboardLayout } from "@/lib/keymap/layout"
 import { useShortcutCatalog } from "@/lib/keymap/actions"
-import { normalizeRecordedCombo, recordingOutcome } from "@/lib/keymap/captureCombo"
+import { recordKeydown, takeKeydown } from "@/lib/keymap/captureCombo"
 import { commitRecordedChord } from "@/lib/keymap/recording"
 import { filterCounts, searchShortcuts, SHORTCUT_NAMESPACES, type ShortcutFilter, type ShortcutGroup } from "@/lib/keymap/shortcutsCatalog"
 import {
 	beginRecording,
 	clearRecording,
+	currentRecording,
 	endRecording,
 	resetOverrides,
 	setCharacterKeys,
@@ -37,15 +37,6 @@ import { usePageSearchClaim } from "@/features/settings/lib/settingsSearch"
 
 const IS_MAC = isMacPlatform()
 
-// Module-level so the array identity is stable across renders — useRecordHotkeys memoizes its blacklist on that
-// reference. Tab is a near-certain accidental capture while a row's button has focus; a blacklisted key is skipped
-// AND not preventDefault-ed, so Tab keeps moving focus. Escape is the cancel key, handled at capture on this
-// component's root and recognized by recordingOutcome when it arrives through the recorder instead. Both can still be
-// bound through the special keys picker.
-const RECORDER_BLACKLIST = ["tab"]
-
-const MODIFIER_TOKENS: ReadonlySet<string> = new Set(["shift", "alt", "ctrl", "meta"])
-
 const FILTERS: readonly ShortcutFilter[] = ["all", "changed", "conflicts", "unset"]
 
 type ListRow =
@@ -56,10 +47,10 @@ type ListRow =
 // variant) so neither can drift from the other or from the registry: search by name or by pressed keys, filters,
 // collapsible groups, and per action its key combinations, each removable, plus new ones recorded or picked.
 //
-// Recording is an app-wide session owned by the keymap store, not local state: the recorder and react-hotkeys-hook's
-// matcher both listen on `document` and the matcher's listeners are registered first, so a recording can only be
-// made safe by suppressing every action for its duration (useAction.ts). The `useId()` token keeps that correct when
-// two lists are mounted at once — the dialog can open on top of this page.
+// Recording is an app-wide session owned by the keymap store, not local state: the recorder takes its keys before any
+// matcher sees them, and every action stands down for the session's duration (useAction.ts), as the recorder leaves some
+// keys alone. The `useId()` token keeps that correct when two lists are mounted at once — the dialog can open on top of
+// this page.
 // `initialText` starts the list searched (a player opens it on its own group).
 export function ShortcutsList({ variant, initialText }: { variant: "page" | "dialog"; initialText?: string }) {
 	const { t } = useTranslation([...SHORTCUT_NAMESPACES])
@@ -70,7 +61,6 @@ export function ShortcutsList({ variant, initialText }: { variant: "page" | "dia
 	const session = useRecordingSession()
 	const problem = useRecordingProblem()
 	const layout = useKeyboardLayout()
-	const [keys, { start, stop, isRecording }] = useRecordHotkeys(false, RECORDER_BLACKLIST)
 	const [text, setText] = useState(initialText ?? "")
 	const [keyQuery, setKeyQuery] = useState<string | null>(null)
 	const [filter, setFilter] = useState<ShortcutFilter>("all")
@@ -100,12 +90,8 @@ export function ShortcutsList({ variant, initialText }: { variant: "page" | "dia
 	const mine = session?.owner === owner ? session : null
 	const searchingKeys = mine?.actionId === null
 	const recordingAction = mine?.actionId ?? null
-	const recordingKey = recordingAction === null ? null : `${recordingAction}:${String(mine?.slot ?? "add")}`
-	// The recorder's key set outlives the session that filled it, so what it MEANS is decided in one place
-	// (recordingOutcome) and read back as primitives — the commit effect's deps stay free of per-render identities.
-	const outcome = recordingAction === null ? null : recordingOutcome(keys, isRecording, IS_MAC)
-	const recorded = outcome?.kind === "commit" ? outcome.combo : null
-	const cancelled = outcome?.kind === "cancel"
+	const ownsSession = mine !== null
+	const recordsRow = recordingAction !== null
 
 	// A freshly mounted list cancels whatever recording was in flight (and any problem from an earlier attempt), so
 	// opening the dialog over a recording settings page ends that recording instead of letting it capture the dialog's
@@ -118,73 +104,62 @@ export function ShortcutsList({ variant, initialText }: { variant: "page" | "dia
 		}
 	}, [owner])
 
-	// The recorder follows the store's session, never the click that started it — when another list claims the
-	// session this one has to stop even though nothing here was interacted with. The key search records in its own
-	// field instead.
-	useEffect(() => {
-		if (recordingKey === null) {
-			stop()
+	// The recorder follows the store's session, never the click that started it — when another list claims the session
+	// this one has to stop even though nothing here was interacted with. A layout effect: the prompt and the
+	// announcement are never on screen before the keys they ask for are heard, and the Enter that started the recording
+	// is over by then.
+	useLayoutEffect(() => {
+		if (!ownsSession) {
+			return undefined
+		}
 
+		// First in the window's capture phase, as the focus may be anywhere (Safari and macOS Firefox leave it on the dialog,
+		// or the page, after a click on a button) and a dialog stops the arrow keys, Home and End on their way up.
+		const onKeyDown = (event: KeyboardEvent): void => {
+			// Cancels the recording instead of dismissing the surface around us.
+			if ((event.key === "Escape" || event.code === "Escape") && !isImeKeydown(event)) {
+				takeKeydown(event)
+				endRecording(owner)
+
+				return
+			}
+
+			// Commits as soon as a full chord lands; the key search records in its own field instead. Tab is a near-certain
+			// accident while a row's button has focus; it and Escape can still be bound through the special keys picker.
+			const chord = recordsRow ? recordKeydown(event, IS_MAC) : null
+
+			if (chord !== null) {
+				void commitRecordedChord(owner, chord)
+			}
+		}
+
+		// A menu or dialog opened over the list, or anything beside it, has its own keys.
+		const onFocusIn = ({ target }: FocusEvent): void => {
+			const root = rootRef.current
+
+			if (root !== null && target instanceof Node && !root.contains(target) && !target.contains(root)) {
+				endRecording(owner)
+			}
+		}
+
+		window.addEventListener("keydown", onKeyDown, true)
+		window.addEventListener("focusin", onFocusIn, true)
+
+		return () => {
+			window.removeEventListener("keydown", onKeyDown, true)
+			window.removeEventListener("focusin", onFocusIn, true)
+		}
+	}, [ownsSession, recordsRow, owner])
+
+	// The key search records the chord pressed in its own field.
+	function handleSearchKeyDown(event: KeyboardEvent) {
+		const chord = searchingKeys ? recordKeydown(event, IS_MAC) : null
+
+		if (chord === null) {
 			return
 		}
 
-		start()
-	}, [recordingKey, start, stop])
-
-	// Commit as soon as a full chord lands.
-	useEffect(() => {
-		if (recordingKey === null) {
-			return
-		}
-
-		if (cancelled) {
-			endRecording(owner)
-
-			return
-		}
-
-		if (recorded !== null) {
-			void commitRecordedChord(owner, recorded)
-		}
-	}, [recorded, cancelled, recordingKey, owner])
-
-	// Escape cancels the recording instead of dismissing the surface around us. Capture phase on our own root runs
-	// before the focused button, React's bubble dispatch (Base UI's dismiss) and the document listeners (Base UI's
-	// escape dismiss, and react-hotkeys-hook's). A press with focus elsewhere reaches the recorder's own document
-	// listener instead, which is why recordingOutcome treats a recorded escape as cancel too.
-	function handleKeyDownCapture(event: KeyboardEvent) {
-		if (mine === null || event.key !== "Escape") {
-			return
-		}
-
-		event.preventDefault()
-		event.stopPropagation()
-		endRecording(owner)
-	}
-
-	// The key search records the chord pressed in its own field, through the token model every matcher reads.
-	function handleSearchKeyDown(event: KeyboardEvent<HTMLInputElement>) {
-		if (!searchingKeys || event.key === "Tab" || isImeKeydown(event.nativeEvent)) {
-			return
-		}
-
-		event.preventDefault()
-
-		const token = tokenOfCode(event.code)
-
-		if (MODIFIER_TOKENS.has(token)) {
-			return
-		}
-
-		const pressed = [
-			...(event.metaKey ? ["meta"] : []),
-			...(event.ctrlKey ? ["ctrl"] : []),
-			...(event.altKey ? ["alt"] : []),
-			...(event.shiftKey ? ["shift"] : []),
-			token
-		]
-
-		setKeyQuery(normalizeRecordedCombo(pressed, IS_MAC))
+		setKeyQuery(chord)
 		endRecording(owner)
 	}
 
@@ -237,7 +212,7 @@ export function ShortcutsList({ variant, initialText }: { variant: "page" | "dia
 	const problemKeys = problemChord === undefined ? "" : spokenChord(problemChord, key => settingsT(key), layout)
 	// Read out by screen readers: the recording prompt, then why a recording was not simply saved.
 	const announcement =
-		recordingName !== null && isRecording
+		recordingName !== null
 			? t("settings:keyboardRecordingAnnounce", { action: recordingName })
 			: problem === null || problemName === null
 				? ""
@@ -302,7 +277,6 @@ export function ShortcutsList({ variant, initialText }: { variant: "page" | "dia
 			<ShortcutRow
 				action={action}
 				recordingSlot={own}
-				armed={own !== undefined && isRecording}
 				problem={problem?.actionId === action.id ? problem : null}
 				conflicts={catalog.conflicts.get(action.id)}
 				characterKeys={characterKeys}
@@ -326,7 +300,6 @@ export function ShortcutsList({ variant, initialText }: { variant: "page" | "dia
 		<div
 			ref={rootRef}
 			className="flex min-h-0 flex-1 flex-col gap-3"
-			onKeyDownCapture={handleKeyDownCapture}
 		>
 			<div className="flex flex-col gap-2">
 				<div className="flex flex-wrap items-center gap-x-4 gap-y-2">
@@ -350,9 +323,15 @@ export function ShortcutsList({ variant, initialText }: { variant: "page" | "dia
 							onChange={event => {
 								setText(event.target.value)
 							}}
-							onKeyDown={handleSearchKeyDown}
+							onKeyDown={event => {
+								handleSearchKeyDown(event.nativeEvent)
+							}}
 							onBlur={() => {
-								if (searchingKeys) {
+								// The live session, not the rendered one: a row that just claimed it moves the focus off this field
+								// before the list renders again.
+								const live = currentRecording()
+
+								if (live?.owner === owner && live.actionId === null) {
 									endRecording(owner)
 								}
 							}}

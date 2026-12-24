@@ -1,6 +1,7 @@
 import {
 	availableOn,
 	CURRENT_PLATFORM,
+	currentKeymapRecord,
 	registerAction,
 	resolveAction,
 	useKeymapRecord,
@@ -33,7 +34,7 @@ import { DOCX_ACTIONS } from "@/features/preview/lib/docxKeymap"
 import { SHEET_ACTIONS } from "@/features/spreadsheet/lib/keymap"
 import { OFFICE_ACTIONS } from "@/features/office/lib/keymap"
 import { PDF_EDITOR_ACTIONS } from "@/features/pdf/lib/keymap"
-import { useAssistantHidden } from "@/features/assistant/store/assistantHidden"
+import { assistantHidden, useAssistantHidden } from "@/features/assistant/store/assistantHidden"
 
 // The app's complete action set, assembled eagerly from each feature's data-only keymap module, so the
 // shortcuts catalog never depends on which feature components have mounted. The defs are plain objects
@@ -136,11 +137,10 @@ export function withoutAssistantActions(catalog: ShortcutCatalog): ShortcutCatal
 
 const withoutAssistant = new WeakMap<ShortcutCatalog, ShortcutCatalog>()
 
-// Subscribed: the catalog under the live record; the assistant's keys left out while it is hidden.
-export function useShortcutCatalog(): ShortcutCatalog {
-	const catalog = currentCatalog(useKeymapRecord())
+function listedCatalog(record: KeymapRecord, hideAssistant: boolean): ShortcutCatalog {
+	const catalog = currentCatalog(record)
 
-	if (!useAssistantHidden()) {
+	if (!hideAssistant) {
 		return catalog
 	}
 
@@ -152,4 +152,14 @@ export function useShortcutCatalog(): ShortcutCatalog {
 	}
 
 	return hidden
+}
+
+// Subscribed: the catalog under the live record; the assistant's keys left out while it is hidden.
+export function useShortcutCatalog(): ShortcutCatalog {
+	return listedCatalog(useKeymapRecord(), useAssistantHidden())
+}
+
+// The same catalog outside React: what a recording is checked against, so it only ever names listed actions.
+export function currentListedCatalog(): ShortcutCatalog {
+	return listedCatalog(currentKeymapRecord(), assistantHidden())
 }

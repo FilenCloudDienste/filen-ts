@@ -6,7 +6,7 @@ import { isDark, pressUntilTheme } from "./helpers/theme"
 
 // The browser is the only real proof that the shortcuts catalog is complete WITHOUT having visited
 // every feature's lazily-imported route chunk, and that a combo recording really does suppress the
-// app's live hotkeys (both listen on `document`, so nothing short of a real page settles it).
+// app's live hotkeys (nothing short of a real page settles the order of their listeners).
 //
 // Read-only and net-zero by construction: the one rebind attempted is a CONFLICTING combo, which is
 // held back and then cancelled, so it persists nothing — there is no "reset to default" cleanup step to forget.
@@ -117,7 +117,7 @@ test.describe("keyboard shortcuts", () => {
 		await page.keyboard.press("Escape")
 
 		await expect(row).toContainText("Not set")
-		// Focus never leaves the list, so the capture handler sees Escape before anything else can act on it.
+		// The recording takes Escape before anything else can act on it.
 		await expect(row.getByRole("button", { name: "Add shortcut" })).toBeVisible()
 		expect(new URL(page.url()).pathname).toBe("/settings/keyboard")
 	})

@@ -1,10 +1,9 @@
 import { formatChord, parseCombo } from "@filen/shared/keymap"
-import { currentCatalog } from "@/lib/keymap/actions"
+import { currentListedCatalog } from "@/lib/keymap/actions"
 import { conflictingActions, reassignChanges, swapChanges } from "@/lib/keymap/conflicts"
 import { reservedBlocks, reservedOwner } from "@/lib/keymap/reserved"
 import {
 	CURRENT_PLATFORM,
-	currentKeymapRecord,
 	currentRecording,
 	currentRecordingProblem,
 	dismissRecordingProblem,
@@ -56,7 +55,7 @@ export async function commitRecordedChord(
 	}
 
 	const { actionId, slot } = session
-	const catalog = currentCatalog(currentKeymapRecord())
+	const catalog = currentListedCatalog()
 	const action = catalog.byId.get(actionId)
 
 	if (action === undefined) {
@@ -117,7 +116,7 @@ export async function resolveRecordingConflict(
 		return
 	}
 
-	const { actions } = currentCatalog(currentKeymapRecord())
+	const { actions } = currentListedCatalog()
 	const [other] = problem.conflictIds
 	const changes =
 		resolution === "swap" && problem.replaced !== null && other !== undefined && problem.conflictIds.length === 1

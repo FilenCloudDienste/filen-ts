@@ -132,7 +132,8 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
 	// "app.toggleTheme" (default combo "d"): modifier-held presses and editable-target focus
 	// (input/textarea/select/contenteditable/ARIA textbox roles) are excluded by react-hotkeys-hook's
 	// combo-matching and `enableOnFormTags`/`enableOnContentEditable` defaults (both false), and
-	// `useAction`'s default `ignoreEventWhen` drops key-repeat. Combo-matching alone does NOT cover a
+	// `ignoreEventWhen` drops key-repeat and a letter typed on a select trigger (a button to
+	// react-hotkeys-hook). Combo-matching alone does NOT cover a
 	// READ-ONLY surface with focus (e.g. the preview overlay's rendered-markdown or read-only-CodeMirror
 	// panes: neither is a form tag, and neither sets `contenteditable`), so this provider — mounted above
 	// the whole app, outside the drive feature's own isDialogOpen chain — additionally stands down under

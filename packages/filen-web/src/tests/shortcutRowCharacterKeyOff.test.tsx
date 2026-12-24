@@ -26,7 +26,6 @@ function renderRow(characterKeys: boolean) {
 		<ShortcutRow
 			action={ACTION}
 			recordingSlot={undefined}
-			armed={false}
 			problem={null}
 			conflicts={undefined}
 			characterKeys={characterKeys}

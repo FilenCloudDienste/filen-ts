@@ -1,10 +1,10 @@
-import { canonicalKey, formatChord } from "@filen/shared/keymap"
+import { canonicalKey, formatChord, isImeKeydown, tokenOfCode, typedWithAltGraph } from "@filen/shared/keymap"
 
 const MODIFIERS = new Set<string>(["shift", "alt", "ctrl", "control", "meta", "mod"])
 
-// Turns a raw recorded key set (react-hotkeys-hook's useRecordHotkeys emits event.code tokens, the vocabulary of
-// @filen/shared/keymap — "meta", "shift", "s", "slash", …) into a storable combo string in that model's canonical
-// spelling, or null while the user is still only holding modifiers.
+// Turns a recorded key set (event.code tokens, the vocabulary of @filen/shared/keymap — "meta", "shift", "s", "slash",
+// …) into a storable combo string in that model's canonical spelling, or null while the user is still only holding
+// modifiers.
 //
 // The platform-primary modifier folds to `mod`, the portable token every shipped default uses, so a
 // binding recorded on one OS keeps working on another. A REAL ctrl chord on a mac is preserved as
@@ -45,36 +45,73 @@ export function normalizeRecordedCombo(keys: Iterable<string>, isMac: boolean): 
 	})
 }
 
-// Escape is the recorder's cancel key, never a recordable binding.
-const CANCEL_KEY = "escape"
-
-// What the surface should do with the recorder's current state: keep waiting, cancel the session, or
-// commit the finished chord.
-export type RecordingOutcome = { kind: "pending" } | { kind: "cancel" } | { kind: "commit"; combo: string }
-
-const PENDING: RecordingOutcome = { kind: "pending" }
-const CANCEL: RecordingOutcome = { kind: "cancel" }
-
-// The one reader of react-hotkeys-hook's recorder state, kept here rather than inline in the surface so
-// its two non-obvious rules are testable without a DOM:
-//
-//   - `isRecording`, not just "a session exists", gates the key set. useRecordHotkeys clears its keys in
-//     start() and NEVER in stop(), and that reset only lands on the render after the flag flips — a set
-//     read while the recorder is stopped still holds the PREVIOUS session's chord, which would otherwise
-//     be committed to the next action rebound in the same mount with zero keypresses.
-//   - A recorded Escape cancels. The surface's own capture handler catches Escape while focus is inside
-//     it, but the recorder listens on `document`, so a press with focus anywhere else (the shortcuts list
-//     is a plain page, not a modal) reaches the recorder and must not be saved as a binding.
-export function recordingOutcome(keys: Iterable<string>, isRecording: boolean, isMac: boolean): RecordingOutcome {
-	if (!isRecording) {
-		return PENDING
+// The chord a keydown completes, or null: a modifier alone, or a character typed with AltGr, which no shortcut fires on.
+// The modifiers are the event's own flags, so one released before the key leaves no trace.
+function chordOfKeydown(event: KeyboardEvent, isMac: boolean): string | null {
+	if (typedWithAltGraph(event, isMac)) {
+		return null
 	}
 
-	const combo = normalizeRecordedCombo(keys, isMac)
+	const pressed = [
+		...(event.metaKey ? ["meta"] : []),
+		...(event.ctrlKey ? ["ctrl"] : []),
+		...(event.altKey ? ["alt"] : []),
+		...(event.shiftKey ? ["shift"] : []),
+		tokenOfCode(event.code)
+	]
 
-	if (combo === null) {
-		return PENDING
+	return normalizeRecordedCombo(pressed, isMac)
+}
+
+// Takes a key from everything else until it is released: its autorepeat would dismiss the dialog (Escape) or type into
+// the search field, and its keyup would press the focused button (Space, in Firefox even after a cancelled keydown).
+export function takeKeydown(event: KeyboardEvent): void {
+	const { code } = event
+
+	event.preventDefault()
+	event.stopImmediatePropagation()
+
+	const release = (): void => {
+		window.removeEventListener("keydown", onKeyDown, true)
+		window.removeEventListener("keyup", onKeyUp, true)
+	}
+	const onKeyDown = (next: KeyboardEvent): void => {
+		if (!next.repeat) {
+			// A keyup may never come (macOS sends none for a key released while Command is held).
+			release()
+		} else if (next.code === code) {
+			next.preventDefault()
+			next.stopImmediatePropagation()
+		}
+	}
+	// Not stopped: react-hotkeys-hook tracks the keys held by their keyups.
+	const onKeyUp = (next: KeyboardEvent): void => {
+		if (next.code === code) {
+			next.preventDefault()
+			release()
+		}
 	}
 
-	return combo.split("+").at(-1) === CANCEL_KEY ? CANCEL : { kind: "commit", combo }
+	window.addEventListener("keydown", onKeyDown, true)
+	window.addEventListener("keyup", onKeyUp, true)
+}
+
+// A keydown while a chord is recorded: the chord it completes, or null. Taken either way, as a modifier alone (Alt
+// focuses the browser's menu on Windows) or a repeat has a default too; only Tab, which keeps moving the focus, an input
+// method's key and one without a code are left alone. Escape never gets here: it cancels (shortcutsList.tsx).
+export function recordKeydown(event: KeyboardEvent, isMac: boolean): string | null {
+	if (event.key === "Tab" || !event.code || isImeKeydown(event)) {
+		return null
+	}
+
+	const chord = event.repeat ? null : chordOfKeydown(event, isMac)
+
+	if (chord === null) {
+		event.preventDefault()
+		event.stopImmediatePropagation()
+	} else {
+		takeKeydown(event)
+	}
+
+	return chord
 }
