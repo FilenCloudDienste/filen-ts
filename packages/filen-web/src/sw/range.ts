@@ -8,13 +8,13 @@ export { parseRange, type ByteRange }
 // download and decrypt instead of the rest of the file (which Firefox also logs as a failed interception),
 // and each piece is a fresh fetch event, which keeps Firefox from terminating the worker mid-playback.
 export const PREVIEW_PIECE_BYTES = 4 * BLOCK_BYTES
-// An audio element reads its piece at the track's bitrate, and its fetch event stays open until it has: Chromium stops
-// a worker whose event runs past 5 minutes, which a 4 MiB piece does below about 112 kbps. One SDK chunk lasts that
-// long only below about 28 kbps. Video reads far faster than that.
+// An audio element reads its piece at the track's bitrate, and past the first minute of it only the page's keepalives
+// hold the worker (sw.ts, holdForStream). A 4 MiB piece lasts over 5 minutes below about 112 kbps, one SDK chunk only
+// below about 28 kbps. Video reads far faster than that.
 export const AUDIO_PREVIEW_PIECE_BYTES = BLOCK_BYTES
-// An audio piece lasts at most this long at the track's bitrate: well within the event limit. Bigger pieces keep the
-// SDK's concurrent chunk downloads (a one-chunk piece is one round trip after another, which a high-bitrate track on a
-// slow link outruns).
+// An audio piece lasts at most this long at the track's bitrate, so the next one's fetch event is never far off. Bigger
+// pieces keep the SDK's concurrent chunk downloads (a one-chunk piece is one round trip after another, which a
+// high-bitrate track on a slow link outruns).
 const AUDIO_PIECE_SECONDS = 120
 // Audio types whose bitrate has a floor, so a bigger piece is safe without knowing it: FLAC never plays below a few
 // hundred kbps; WAV and AIFF can hold 32-64 kbps telephone audio (µ-law, ADPCM), for which 2 MiB still lasts under 5

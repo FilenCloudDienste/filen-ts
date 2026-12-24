@@ -1,12 +1,18 @@
-import { beforeEach, describe, expect, it, vi } from "vitest"
+import { setFlagsFromString } from "node:v8"
+import { runInNewContext } from "node:vm"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import {
 	SW_DOWNLOAD_PREFIX,
 	SW_ERROR_NO_CLIENT,
 	SW_MSG_ACTIVE_STREAMS,
 	SW_MSG_INIT_CLIENT,
+	SW_MSG_KEEPALIVE,
 	SW_MSG_LOGOUT,
+	SW_MSG_NETWORK,
 	SW_MSG_REGISTER_DOWNLOAD,
+	SW_MSG_REGISTER_PORT_PREVIEW,
 	SW_MSG_REGISTER_PREVIEW,
+	SW_MSG_REGISTER_STREAM_DOWNLOAD,
 	SW_MSG_RELEASE_PREVIEW,
 	SW_MSG_LOG,
 	SW_MSG_REREGISTER,
@@ -27,12 +33,13 @@ interface FakeClient {
 
 const sdk = vi.hoisted(() => ({
 	init: { current: (): Promise<void> => Promise.resolve() },
-	clients: [] as FakeClient[]
+	clients: [] as FakeClient[],
+	setNetworkOnline: vi.fn<(online: boolean) => void>()
 }))
 
 vi.mock("@filen/sdk-rs/service-worker/sdk-rs.js", () => ({
 	default: () => sdk.init.current(),
-	setNetworkOnline: () => undefined,
+	setNetworkOnline: sdk.setNetworkOnline,
 	fromStringified: () => {
 		let finish: () => void = () => undefined
 		const streamDone = new Promise<void>(resolve => {
@@ -336,5 +343,228 @@ describe("sw.ts preview delivery", () => {
 		await fetchPreview("p1")
 
 		expect(posted).toEqual([])
+	})
+})
+
+// Whether `promise` has settled by now.
+async function isSettled(promise: Promise<unknown>): Promise<boolean> {
+	let settled = false
+	const mark = (): void => {
+		settled = true
+	}
+
+	void promise.then(mark, mark)
+	await vi.advanceTimersByTimeAsync(0)
+
+	return settled
+}
+
+// Sends a keepalive and returns what the worker holds its event open for.
+function keepalive(): Promise<unknown>[] {
+	const held: Promise<unknown>[] = []
+
+	listeners.get("message")?.({
+		data: { type: SW_MSG_KEEPALIVE },
+		ports: [],
+		waitUntil: (promise: Promise<unknown>) => {
+			held.push(promise)
+		}
+	})
+
+	return held
+}
+
+// Chromium stops a worker once one of its events runs past 5 minutes.
+describe("sw.ts event lifetime", () => {
+	beforeEach(() => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+	})
+
+	afterEach(() => {
+		vi.useRealTimers()
+	})
+
+	const channels: MessageChannel[] = []
+
+	afterEach(() => {
+		for (const { port1, port2 } of channels.splice(0)) {
+			port1.close()
+			port2.close()
+		}
+	})
+
+	// Each registers `d1` as a stream that never ends by itself.
+	const kinds: [string, () => Promise<unknown>][] = [
+		["an SDK download", () => registerDownload("d1")],
+		[
+			"a page stream",
+			() =>
+				message({
+					type: SW_MSG_REGISTER_STREAM_DOWNLOAD,
+					id: "d1",
+					name: "a.bin",
+					size: 10,
+					stream: new ReadableStream<Uint8Array>()
+				})
+		],
+		[
+			"a range port preview",
+			() => {
+				const channel = new MessageChannel()
+
+				channels.push(channel)
+
+				return message({
+					type: SW_MSG_REGISTER_PORT_PREVIEW,
+					id: "d1",
+					name: "a.mp4",
+					size: 10,
+					contentType: "video/mp4",
+					port: channel.port2
+				})
+			}
+		]
+	]
+
+	it.each(kinds)("lets go of the fetch event of %s while it still streams", async (_kind, register) => {
+		await message({ type: SW_MSG_INIT_CLIENT, blob: {} })
+		expect(await register()).toMatchObject({ ok: true })
+
+		const held = streamDownload("d1")
+
+		await vi.advanceTimersByTimeAsync(30_000)
+		expect(await isSettled(held)).toBe(false)
+
+		await vi.advanceTimersByTimeAsync(60_000)
+		expect(await isSettled(held)).toBe(true)
+		expect(await message({ type: SW_MSG_ACTIVE_STREAMS })).toEqual({ active: 1 })
+	})
+
+	it("holds a keepalive while a stream runs, for a bounded time", async () => {
+		await message({ type: SW_MSG_INIT_CLIENT, blob: {} })
+		await registerDownload("d1")
+		void streamDownload("d1")
+
+		const [held] = keepalive()
+
+		if (held === undefined) {
+			throw new Error("keepalive not held")
+		}
+
+		// Longer than the once a minute a hidden tab's timers may be held to.
+		await vi.advanceTimersByTimeAsync(90_000)
+		expect(await isSettled(held)).toBe(false)
+
+		await vi.advanceTimersByTimeAsync(60_000)
+		expect(await isSettled(held)).toBe(true)
+		expect(await message({ type: SW_MSG_ACTIVE_STREAMS })).toEqual({ active: 1 })
+	})
+
+	it("lets go of a keepalive once every stream has ended, and holds none without a stream", async () => {
+		await message({ type: SW_MSG_INIT_CLIENT, blob: {} })
+		expect(keepalive()).toEqual([])
+
+		await registerDownload("d1")
+		void streamDownload("d1")
+		// The second download streams from a Client of its own.
+		await message({ type: SW_MSG_INIT_CLIENT, blob: {} })
+		void streamDownload("d1")
+
+		const [held] = keepalive()
+
+		if (held === undefined) {
+			throw new Error("keepalive not held")
+		}
+
+		sdk.clients[0]?.finishStream()
+		expect(await isSettled(held)).toBe(false)
+
+		sdk.clients[1]?.finishStream()
+		expect(await isSettled(held)).toBe(true)
+		expect(vi.getTimerCount()).toBe(0)
+		expect(keepalive()).toEqual([])
+	})
+
+	// A paused player's stream stays open for hours, with a keepalive every few seconds.
+	it("keeps nothing of past keepalives while a stream stays open", async () => {
+		setFlagsFromString("--expose-gc")
+
+		const gc = runInNewContext("gc") as () => void
+
+		await message({ type: SW_MSG_INIT_CLIENT, blob: {} })
+		await registerDownload("d1")
+		void streamDownload("d1")
+
+		const past = Array.from({ length: 20 }, () => keepalive().map(held => new WeakRef(held))).flat()
+
+		expect(past).toHaveLength(20)
+		await vi.advanceTimersByTimeAsync(150_000)
+		// A WeakRef holds its target until the current task ends.
+		await new Promise(resolve => setImmediate(resolve))
+		gc()
+
+		// The latest stays until the next one replaces it.
+		expect(past.filter(ref => ref.deref() !== undefined).length).toBeLessThanOrEqual(1)
+		expect(await message({ type: SW_MSG_ACTIVE_STREAMS })).toEqual({ active: 1 })
+	})
+})
+
+// Chromium fires no online or offline event in a worker; only navigator.onLine changes.
+describe("sw.ts network state", () => {
+	let onLine = true
+
+	function send(type: string): void {
+		listeners.get("message")?.({ data: { type }, ports: [], waitUntil: () => undefined })
+	}
+
+	beforeEach(() => {
+		onLine = true
+		vi.stubGlobal("navigator", {
+			get onLine() {
+				return onLine
+			}
+		})
+		sdk.setNetworkOnline.mockClear()
+	})
+
+	afterEach(() => {
+		vi.unstubAllGlobals()
+	})
+
+	it.each([SW_MSG_NETWORK, SW_MSG_KEEPALIVE])(
+		"reads the network state again on %s, both ways, telling the SDK changes only",
+		async type => {
+			await message({ type: SW_MSG_INIT_CLIENT, blob: {} })
+			send(type)
+			expect(sdk.setNetworkOnline).not.toHaveBeenCalled()
+
+			onLine = false
+			send(type)
+			send(type)
+			expect(sdk.setNetworkOnline.mock.calls).toEqual([[false]])
+
+			onLine = true
+			send(type)
+			send(type)
+			expect(sdk.setNetworkOnline.mock.calls).toEqual([[false], [true]])
+		}
+	)
+
+	it("tells an SDK started offline of the return as a stream starts", async () => {
+		onLine = false
+		await message({ type: SW_MSG_INIT_CLIENT, blob: {} })
+		expect(sdk.setNetworkOnline.mock.calls).toEqual([[false]])
+
+		await registerDownload("d1")
+		onLine = true
+		void streamDownload("d1")
+		expect(sdk.setNetworkOnline.mock.calls).toEqual([[false], [true]])
+	})
+
+	it("leaves an SDK that has not started alone", () => {
+		onLine = false
+		send(SW_MSG_NETWORK)
+
+		expect(sdk.setNetworkOnline).not.toHaveBeenCalled()
 	})
 })

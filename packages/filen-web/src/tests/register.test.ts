@@ -1,5 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { SW_MSG_ACTIVE_STREAMS, SW_MSG_BUILD, SW_MSG_CLAIM, SW_PROTOCOL_VERSION, SW_SKIP_WAITING_MESSAGE } from "@/lib/sw/protocol"
+import {
+	SW_MSG_ACTIVE_STREAMS,
+	SW_MSG_BUILD,
+	SW_MSG_CLAIM,
+	SW_MSG_NETWORK,
+	SW_PROTOCOL_VERSION,
+	SW_SKIP_WAITING_MESSAGE
+} from "@/lib/sw/protocol"
 
 // register.ts keeps its whole state machine (started/registration/updateRequested/reloaded) in
 // module-level `let`s, so every test needs its own module instance -- `vi.resetModules()` + a
@@ -188,6 +195,25 @@ describe("registerSW / applyUpdate (fake navigator.serviceWorker + window.locati
 
 		expect(onUpdateReady).not.toHaveBeenCalled()
 		expect(reload).not.toHaveBeenCalled()
+	})
+
+	it("tells the controlling worker that the network state changed", async () => {
+		const { setController } = setupBrowser(fakeRegistration())
+		const { registerSW } = await freshRegisterModule()
+		const { setSdkNetworkOnline } = await import("@/lib/sdk/sdkNetwork")
+
+		registerSW(vi.fn())
+		// No worker controls the page yet.
+		setSdkNetworkOnline(false)
+
+		const controller = fakeWorker("activated")
+
+		setController(controller)
+		setSdkNetworkOnline(true)
+		setSdkNetworkOnline(false)
+		await flush()
+
+		expect(controller.postMessage.mock.calls).toEqual([[{ type: SW_MSG_NETWORK }], [{ type: SW_MSG_NETWORK }]])
 	})
 
 	it("updatefound -> statechange on the new worker fires the update-ready callback exactly once", async () => {

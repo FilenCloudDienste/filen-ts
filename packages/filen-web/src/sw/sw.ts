@@ -34,6 +34,7 @@ import {
 	SW_MSG_RELEASE_PREVIEW,
 	SW_MSG_REREGISTER,
 	SW_MSG_LOG,
+	SW_MSG_NETWORK,
 	SW_LOGOUT_REFUSAL_MS,
 	SW_REREGISTER_ANSWER_MS,
 	SW_REREGISTER_DONE_MS,
@@ -284,10 +285,7 @@ function ensureSdkInit(): Promise<void> {
 		const attempt = initSdk().then(() => {
 			sdkStarted = true
 
-			// The SDK starts online; a worker started offline says so.
-			if (!navigator.onLine) {
-				setNetworkOnline(false)
-			}
+			networkChanged()
 		})
 
 		sdkReady = attempt
@@ -302,12 +300,19 @@ function ensureSdkInit(): Promise<void> {
 }
 
 // The interface state, read by the worker itself (no page may be open): offline, a download's failed requests wait for
-// the network instead of spending their retries.
+// the network instead of spending their retries. Chromium fires neither event below in a worker, so it is read again
+// when a page says it changed (SW_MSG_NETWORK), on a keepalive and as a stream starts.
 let sdkStarted = false
+// What the SDK was last told; it starts online. Told changes only: an answered request also puts it back online, which
+// repeating a wrong "offline" would undo.
+let toldOnline = true
 
 function networkChanged(): void {
-	if (sdkStarted) {
-		setNetworkOnline(navigator.onLine)
+	const online = navigator.onLine
+
+	if (sdkStarted && online !== toldOnline) {
+		toldOnline = online
+		setNetworkOnline(online)
 	}
 }
 
@@ -447,18 +452,67 @@ function failedOutcome(e: unknown, cancelled: boolean): { type: "failed"; error:
 	return { type: "failed", error: cancelled ? plainErrorDTO("download cancelled", "Cancelled") : toErrorDTO(e) }
 }
 
+// Chromium stops a worker when one of its events runs past 5 minutes, cutting off every stream in it, so no event is held
+// for a whole stream: its fetch event only this long, and each keepalive of a page (SW_MSG_KEEPALIVE) carries the worker
+// on for a while. The keepalive's hold spans the minute a hidden tab's timer may take to send the next one.
+const STREAM_HOLD_MS = 60_000
+const KEEPALIVE_HOLD_MS = 120_000
+// Ends the current keepalive's hold. Nothing of a keepalive hangs off a stream: a paused player's stream stays open for
+// hours, with a keepalive every few seconds.
+let releaseKeepalive: (() => void) | null = null
+
+// Keeps the worker alive through `event` until the returned function is called, for at most `ms`.
+function holdEvent(event: ExtendableEvent, ms: number): () => void {
+	const held = Promise.withResolvers<undefined>()
+	const timer = setTimeout(held.resolve, ms, undefined)
+
+	event.waitUntil(held.promise)
+
+	return () => {
+		clearTimeout(timer)
+		held.resolve(undefined)
+	}
+}
+
+// Holds a keepalive in place of the one before it, which would end sooner.
+function holdForKeepalive(event: ExtendableEvent): void {
+	if (downloads.activeStreams === 0) {
+		return
+	}
+
+	const release = holdEvent(event, KEEPALIVE_HOLD_MS)
+
+	releaseKeepalive?.()
+	releaseKeepalive = release
+}
+
+// Keeps the worker alive for a stream that `event` started. `pump` settles once its stream no longer counts as active.
+function holdForStream(event: FetchEvent, pump: Promise<unknown>): void {
+	const release = holdEvent(event, STREAM_HOLD_MS)
+	const ended = (): void => {
+		release()
+
+		if (downloads.activeStreams === 0) {
+			releaseKeepalive?.()
+			releaseKeepalive = null
+		}
+	}
+
+	pump.then(ended, ended)
+}
+
 // Pumps `run` into a Response the caller has ALREADY built: constructing it validates every header value
 // as a ByteString and can throw synchronously, and counting the stream first would leave the in-flight
 // count stuck above zero (the finally never runs because nothing consumes the readable), so this worker
 // would report a stream for ever and the page would hold every update back. On failure the writable is aborted so the
 // Response readable ERRORS (never hangs).
 //
-// waitUntil is what keeps this worker alive for the pump: respondWith gets an already-resolved Response,
+// holdForStream is what keeps this worker alive for the pump: respondWith gets an already-resolved Response,
 // so the fetch event itself settles immediately and an idle worker is terminated (spec-permitted, ~30 s in
 // Firefox) straight through a running download — which the page cannot observe, having handed the save
-// off to the browser. Browsers cap that extension (Firefox at about a minute past the last event): a
-// watched download's page sends SW_MSG_KEEPALIVE events for as long as it streams, and a media preview's
-// pieces each bring a fresh fetch event.
+// off to the browser. Browsers cap that extension (Firefox at about a minute past the last event, Chromium at
+// 5 minutes per event): a watched download's page sends SW_MSG_KEEPALIVE events for as long as it streams, and
+// a media preview's pieces each bring a fresh fetch event.
 function pumpToResponse(
 	event: FetchEvent,
 	id: string,
@@ -469,7 +523,8 @@ function pumpToResponse(
 ): void {
 	downloads.beginStream(id)
 	retainClient(client)
-	event.waitUntil(
+	holdForStream(
+		event,
 		(async () => {
 			try {
 				await run()
@@ -507,7 +562,7 @@ function handleZipDownload(event: FetchEvent, id: string, pending: PendingZipDow
 	})
 
 	// This route carries no Content-Length (a generated archive's total isn't known), so a truncated body
-	// looks like a COMPLETE download to the browser — which is why the pump's waitUntil matters here, and
+	// looks like a COMPLETE download to the browser — which is why keeping the worker alive for the pump matters here, and
 	// why the page hears the outcome from the reporter rather than from the browser.
 	const stream = reporter.begin(id)
 
@@ -969,7 +1024,8 @@ function handlePortPreview(event: FetchEvent, id: string, pending: PendingPortPr
 	pending.streams++
 	downloads.beginStream(id)
 	// Keeps the worker alive while the browser reads, as pumpToResponse does.
-	event.waitUntil(
+	holdForStream(
+		event,
 		done.promise
 			.then(complete => (complete && inline && served.end === total - 1 ? announceDelivered(id) : undefined))
 			.finally(() => {
@@ -1100,7 +1156,8 @@ function handleStreamDownload(event: FetchEvent, id: string, pending: PendingStr
 	})
 	downloads.beginStream(id)
 	// Keeps the worker alive while the browser reads, as pumpToResponse does.
-	event.waitUntil(
+	holdForStream(
+		event,
 		held.ended
 			.then(end => {
 				stream.end(end.type === "done" ? end : failedOutcome(end.error, stream.cancelRequested || end.cancelledByBrowser))
@@ -1311,8 +1368,15 @@ self.addEventListener("message", (event: ExtendableMessageEvent) => {
 	const data = event.data as { type?: string } | null
 	const type = data?.type
 
-	// Receiving it is the whole point (see SW_MSG_KEEPALIVE).
+	if (type === SW_MSG_NETWORK) {
+		networkChanged()
+		return
+	}
+
+	// Receiving it restarts the idle timeout by itself (see SW_MSG_KEEPALIVE).
 	if (type === SW_MSG_KEEPALIVE) {
+		networkChanged()
+		holdForKeepalive(event)
 		return
 	}
 
@@ -1619,6 +1683,7 @@ self.addEventListener("fetch", event => {
 	// navigation) and its own Range probes/seeks hit the same handler and the same route prefix — only
 	// the registered PendingDownload's own `kind` decides attachment vs. inline.
 	if (url.pathname.startsWith(SW_DOWNLOAD_PREFIX)) {
+		networkChanged()
 		event.respondWith(handleDownload(event, url))
 	}
 })

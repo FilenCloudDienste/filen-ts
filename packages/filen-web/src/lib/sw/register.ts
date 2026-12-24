@@ -1,5 +1,13 @@
 import { noteSwInstance } from "@/lib/sw/instance"
-import { SW_MSG_ACTIVE_STREAMS, SW_MSG_BUILD, SW_MSG_CLAIM, SW_PROTOCOL_VERSION, SW_SKIP_WAITING_MESSAGE } from "@/lib/sw/protocol"
+import {
+	SW_MSG_ACTIVE_STREAMS,
+	SW_MSG_BUILD,
+	SW_MSG_CLAIM,
+	SW_MSG_NETWORK,
+	SW_PROTOCOL_VERSION,
+	SW_SKIP_WAITING_MESSAGE
+} from "@/lib/sw/protocol"
+import { onSdkNetworkChange } from "@/lib/sdk/sdkNetwork"
 import { log } from "@/lib/log"
 import { buildId } from "@/lib/buildId"
 
@@ -193,6 +201,11 @@ export function registerSW(onUpdateReady: () => void, onDeferred?: () => void): 
 
 		reloaded = true
 		window.location.reload()
+	})
+
+	// The worker hears no such change by itself in Chromium (SW_MSG_NETWORK).
+	onSdkNetworkChange(() => {
+		navigator.serviceWorker.controller?.postMessage({ type: SW_MSG_NETWORK })
 	})
 
 	// Each installed worker is compared once, whichever of the paths below finds it first.

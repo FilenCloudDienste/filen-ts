@@ -179,12 +179,17 @@ export type SwDownloadStatus =
 export const SW_DOWNLOAD_HEARTBEAT_MS = 5_000
 export const SW_DOWNLOAD_STALL_MS = 30_000
 
-// Sent by the page to the worker itself (never over a port) while any watched download streams. A whole
-// download is one fetch event, and Firefox terminates a worker about a minute after its last event even
-// with waitUntil pending; a client's message is an event that restarts its 30 s idle timeout. The worker
-// treats it as a no-op.
+// Sent by the page to the worker itself (never over a port) while any watched download streams or a player is mounted.
+// A whole download is one fetch event: Chromium can stop a worker whose event runs past 5 minutes, so the worker lets go
+// of it early, and Firefox terminates a worker about a minute after its last event even with waitUntil pending. A
+// client's message is an event that restarts the idle timeout, and the worker holds it for a bounded time while a stream
+// runs, since a hidden tab's timer may fire only once a minute.
 export const SW_MSG_KEEPALIVE = "FILEN_SW_KEEPALIVE"
 export const SW_KEEPALIVE_MS = 10_000
+
+// page → SW, no port and no payload: the page's network state changed. Chromium fires no online or offline event in a
+// worker, so the worker reads its own navigator.onLine again. An older worker ignores it, so it needs no protocol bump.
+export const SW_MSG_NETWORK = "FILEN_SW_NETWORK"
 
 // How long the page waits for a message's ack before rejecting, so a wedged worker cannot hold a caller
 // forever.
