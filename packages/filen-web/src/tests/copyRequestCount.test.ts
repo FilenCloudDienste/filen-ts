@@ -136,12 +136,11 @@ describe("copy request counts", () => {
 			return finish.promise
 		})
 
+		// From before the copy: the creates may be written by their timer while this drains, or by the flush below.
+		const write = vi.spyOn(queryClient, "setQueryData")
 		const id = startCopy([source], { uuid: null, name: "My Drive" })
 
 		await drain(queryClient)
-
-		const write = vi.spyOn(queryClient, "setQueryData")
-
 		flushListingCreates()
 
 		// Mid-copy: the open listing holds the top-level copy once, taken with its echo in one write;
