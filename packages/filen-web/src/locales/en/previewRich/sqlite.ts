@@ -43,8 +43,6 @@ export const previewRichSqlite = {
 	previewSqliteSelected: "{{table}}.{{column}}, row {{row, number}}",
 	/** SQLite viewer — button showing the selected cell's whole value */
 	previewSqliteFullValue: "Full value",
-	/** SQLite viewer — a value too large to show whole (over 1 MB): its start is shown */
-	previewSqliteValueTooLarge: "This value is {{size}}; its start is shown.",
 	/** SQLite viewer — a binary value's start is shown as a hex dump */
 	previewSqliteHexDump: "First {{size}} as hex",
 	/** SQLite viewer — a view is listed with its SQL and never run */
@@ -67,7 +65,7 @@ export const previewRichSqlite = {
 	previewSqliteCheckingUnknown: "Checking…",
 	/** SQLite viewer — chip: the integrity check passed */
 	previewSqliteChecked: "Checked",
-	/** SQLite viewer — the integrity check could not finish (a read failed) */
+	/** SQLite viewer — the integrity check could not finish (a read failed, or the database needs something only its own app has) */
 	previewSqliteCheckFailed: "The check couldn't finish.",
 	/** SQLite viewer — the file does not start with the SQLite header (or it is encrypted); shown with Download */
 	previewSqliteNotSqlite: "Not a SQLite database (or encrypted).",

@@ -17,7 +17,13 @@ import { cachedSiblings } from "@/features/preview/lib/previewSubtitles"
 import { PreviewErrorState, PreviewLoading, PreviewUnsupportedState } from "@/features/preview/components/previewErrorState"
 import { SqliteTableGrid } from "@/features/preview/components/sqliteTableGrid"
 import type { SqliteBrowseWorkerApi } from "@/features/preview/workers/sqliteBrowse.worker"
-import { isSqliteDamaged, type SqliteCellValue, type SqliteLabels, type SqliteTableInfo } from "@/features/preview/lib/sqliteBrowser"
+import {
+	isSqliteDamaged,
+	type SqliteCellValue,
+	type SqliteLabels,
+	type SqliteOpenError,
+	type SqliteTableInfo
+} from "@/features/preview/lib/sqliteBrowser"
 import {
 	SQLITE_COUNT_CHUNK,
 	SQLITE_GROW_CHUNK,
@@ -43,7 +49,7 @@ import {
 type OpenState =
 	| { status: "opening" }
 	| { status: "open"; database: SqliteDatabase; options: SqliteOpenOptions }
-	| { status: "failed"; reason: "notSqlite" | "unreadable" | "damaged" }
+	| { status: "failed"; reason: SqliteOpenError["reason"] }
 
 type CheckState =
 	| { status: "notChecked" }
@@ -486,11 +492,15 @@ function GoToRow({ onGo, focusGrid }: { onGo: (row: number) => void; focusGrid: 
 	)
 }
 
-function cellPreview(value: SqliteCellValue): string {
-	if (value.value === null) return ""
-	if (typeof value.value === "string") return value.value
+function CellPreview({ value }: { value: SqliteCellValue }) {
+	const { t } = useTranslation("preview")
 
-	return hexDump(value.value.subarray(0, 256))
+	if (value.type === "null") return t("previewSqliteNull")
+	if (typeof value.value === "string") return value.value
+	if (value.value !== null) return hexDump(value.value.subarray(0, 256))
+
+	// Too large to load, or an empty BLOB.
+	return t(value.type === "blob" ? "previewSqliteBlob" : "previewSqliteLargeText", { size: formatBytes(value.bytes) })
 }
 
 // Its own component: the dialog mounts its content only while open (and through its close animation), so the full
@@ -510,9 +520,7 @@ function SelectedCell({ table, column, row, value }: { table: string; column: st
 	return (
 		<div className="flex min-w-0 items-center gap-3 border-t border-border/50 px-3 py-1.5 text-xs">
 			<span className="shrink-0 text-muted-foreground">{t("previewSqliteSelected", { table, column, row })}</span>
-			<span className="min-w-0 flex-1 truncate font-mono">
-				{value === null ? "" : value.type === "null" ? t("previewSqliteNull") : cellPreview(value)}
-			</span>
+			<span className="min-w-0 flex-1 truncate font-mono">{value === null ? null : <CellPreview value={value} />}</span>
 			{value !== null && value.value !== null ? (
 				<Button
 					size="sm"
@@ -538,11 +546,6 @@ function SelectedCell({ table, column, row, value }: { table: string; column: st
 					{value !== null && value.value instanceof Uint8Array ? (
 						<p className="text-xs text-muted-foreground">
 							{t("previewSqliteHexDump", { size: formatBytes(Math.min(value.value.length, SQLITE_HEX_DUMP_BYTES)) })}
-						</p>
-					) : null}
-					{value !== null && typeof value.value === "string" && value.value.length < value.bytes / 4 ? (
-						<p className="text-xs text-muted-foreground">
-							{t("previewSqliteValueTooLarge", { size: formatBytes(value.bytes) })}
 						</p>
 					) : null}
 					<FullValueText value={value} />
@@ -882,7 +885,9 @@ export function SqliteViewer({ item }: { item: DriveItem }) {
 						? "previewSqliteNotSqlite"
 						: reason === "damaged"
 							? "previewSqliteDamaged"
-							: "previewSqliteUnreadable"
+							: reason === "unsupported"
+								? "previewUnsupportedType"
+								: "previewSqliteUnreadable"
 				)}
 				secondary={
 					reason === "unreadable" ? (

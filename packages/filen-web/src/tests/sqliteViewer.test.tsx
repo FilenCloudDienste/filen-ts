@@ -3,6 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { RefObject } from "react"
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { formatBytes } from "@filen/shared"
 import type { SheetGridHandle } from "@filen/office/react/sheet"
 import "@/lib/i18n"
 import {
@@ -190,6 +191,13 @@ describe("SqliteViewer", { timeout: 30_000 }, () => {
 		await renderViewer()
 
 		expect(await screen.findByText("Not a SQLite database (or encrypted).")).toBeTruthy()
+	})
+
+	it("says a database the engine cannot read has no preview, not that it is damaged", async () => {
+		outcome.next = { ok: false, reason: "unsupported" }
+		await renderViewer()
+
+		expect(await screen.findByText("Preview isn't available for this file type yet.")).toBeTruthy()
 	})
 
 	it("lists tables, views and virtual tables, shows the first table's rows, and never browses a virtual table", async () => {
@@ -615,6 +623,54 @@ describe("SqliteViewer", { timeout: 30_000 }, () => {
 
 		expect(await screen.findByRole("dialog")).toBeTruthy()
 		expect(fullText.calls).toBeGreaterThan(0)
+	})
+
+	it("shows the type and size of a selected value too large to load or empty, with no Full value", async () => {
+		const values = new Map<number, SqliteCellValue>([
+			[1, { type: "blob", bytes: 70 * 1024 * 1024, value: null }],
+			[2, { type: "text", bytes: 2 * 1024 * 1024, value: null }],
+			[3, { type: "blob", bytes: 0, value: null }],
+			[4, { type: "null", bytes: 0, value: null }]
+		])
+
+		outcome.next = {
+			ok: true,
+			database: database({
+				reads: () => ({
+					tiles: () => Promise.resolve([]),
+					cell: (_base, row) => Promise.resolve(values.get(row) ?? { type: "text", bytes: 0, value: "" })
+				})
+			})
+		}
+		await renderViewer()
+		await screen.findByText("grid of users: 2")
+
+		for (const [row, text] of [
+			[1, `BLOB, ${formatBytes(70 * 1024 * 1024)}`],
+			[2, `Text, ${formatBytes(2 * 1024 * 1024)}`],
+			[3, `BLOB, ${formatBytes(0)}`],
+			[4, "NULL"]
+		] as const) {
+			act(() => {
+				grid.report?.(row, 1)
+			})
+
+			expect(await screen.findByText(text)).toBeTruthy()
+			expect(screen.queryByRole("button", { name: "Full value" })).toBeNull()
+		}
+	})
+
+	it("keeps the grid and says the check could not finish when it fails", async () => {
+		const pending = Promise.withResolvers<SqliteCheck>()
+
+		checks.results.push(pending.promise)
+		outcome.next = { ok: true, database: database() }
+		await renderViewer()
+		await screen.findByText("Checking…")
+		pending.reject(new Error("no such collation sequence: LOCALIZED"))
+
+		expect(await screen.findByText("The check couldn't finish.")).toBeTruthy()
+		expect(screen.getByText("grid of users: 2")).toBeTruthy()
 	})
 
 	it("cancels Go to row with Escape, back on its button, and marks a row number that is none invalid", async () => {

@@ -9,6 +9,7 @@ import {
 	INTERRUPT_TILES,
 	SQLITE_COUNT_CHUNK,
 	SQLITE_FIRST_COUNT_CHUNK,
+	SQLITE_HEADER_HEAD_BYTES,
 	SQLITE_TILE_COLS,
 	SQLITE_TILE_ROWS,
 	cellSql,
@@ -17,6 +18,7 @@ import {
 	chunkRestSql,
 	isInternalTable,
 	isSqliteHeader,
+	isUtf16Database,
 	patchWalHeader,
 	quoteIdent,
 	rowidPaging,
@@ -73,11 +75,12 @@ export interface SqliteTile extends SheetTile {
 
 export type SqliteCheck = "ok" | "damaged" | "cancelled"
 
-// A failure the viewer names: not a database, unreadable (a read failed), or damaged.
+// A failure the viewer names: not a database, unreadable (a read failed), damaged, or unsupported (UTF-16 text, which
+// this engine is built without).
 export class SqliteOpenError extends Error {
-	readonly reason: "notSqlite" | "unreadable" | "damaged"
+	readonly reason: "notSqlite" | "unreadable" | "damaged" | "unsupported"
 
-	constructor(reason: "notSqlite" | "unreadable" | "damaged", message: string) {
+	constructor(reason: "notSqlite" | "unreadable" | "damaged" | "unsupported", message: string) {
 		super(message)
 
 		this.name = "SqliteOpenError"
@@ -89,15 +92,15 @@ const MAIN_NAME = "main.db"
 // Ops between checks of the interrupt flag.
 const PROGRESS_OPS = 1000
 const PAGE_CACHE_KIB = 8192
-const MAX_SQL_LENGTH = 100_000
+const MAX_SQL_LENGTH = 1_000_000
 const MAX_VALUE_LENGTH = 64 * 1024 * 1024
-// sqlite.org/security.html §1.1's limits, set well below the defaults but above what real schemas and this browser's own
-// SELECTs need: a wide table keeps its columns (the column limit stays), a schema's CHECK and DEFAULT expressions their
-// depth. Triggers never run.
+// sqlite.org/security.html §1.1's limits. Stored triggers and views never run, but loading the schema parses them all, and
+// one past a limit makes the whole database fail to open: what bounds their text (depth, compound terms, arguments) is
+// the library's own maximum, as is the column limit; only what no schema needs is set lower.
 export const SCHEMA_LIMITS = [
-	["SQLITE_LIMIT_EXPR_DEPTH", 200],
-	["SQLITE_LIMIT_COMPOUND_SELECT", 50],
-	["SQLITE_LIMIT_FUNCTION_ARG", 32],
+	["SQLITE_LIMIT_EXPR_DEPTH", 1000],
+	["SQLITE_LIMIT_COMPOUND_SELECT", 500],
+	["SQLITE_LIMIT_FUNCTION_ARG", 1000],
 	["SQLITE_LIMIT_LIKE_PATTERN_LENGTH", 10_000],
 	["SQLITE_LIMIT_VARIABLE_NUMBER", 100],
 	["SQLITE_LIMIT_TRIGGER_DEPTH", 1]
@@ -217,15 +220,15 @@ export class SqliteBrowser {
 		this.schema = { tables: this.tables.map(table => table.info), wal: wal || (file?.wal ?? false) }
 	}
 
-	// Opens `source` read-only. Rejects with SqliteOpenError when it is no database, cannot be read, or its schema is
-	// damaged.
+	// Opens `source` read-only. Rejects with SqliteOpenError when it is no database, cannot be read, is unsupported, or
+	// its schema is damaged.
 	static async open(sqlite3: Sqlite3Static, source: SqliteSource, labels: SqliteLabels, interrupt: Int32Array): Promise<SqliteBrowser> {
 		const { capi, wasm, oo1 } = sqlite3
 
 		if (source.kind === "ranged") {
-			const head = new Uint8Array(16)
+			const head = new Uint8Array(SQLITE_HEADER_HEAD_BYTES)
 
-			if (source.reader.read(head, 0, 16, 0) < 16 || !isSqliteHeader(head)) {
+			if (source.reader.read(head, 0, head.length, 0) < 16 || !isSqliteHeader(head)) {
 				throw new SqliteOpenError("notSqlite", "the file does not start with the SQLite header")
 			}
 
@@ -239,7 +242,7 @@ export class SqliteBrowser {
 				throw new SqliteOpenError(file.failed ? "unreadable" : "damaged", sqlError(error))
 			}
 
-			return SqliteBrowser.opened(sqlite3, db, file, false, labels, interrupt)
+			return SqliteBrowser.opened(sqlite3, db, file, false, isUtf16Database(head), labels, interrupt)
 		}
 
 		if (source.size < 16) throw new SqliteOpenError("notSqlite", "the file is too short for a database")
@@ -280,7 +283,7 @@ export class SqliteBrowser {
 
 			if (rc !== 0) throw new SqliteOpenError("damaged", `sqlite3_deserialize: ${String(rc)}`)
 
-			return SqliteBrowser.opened(sqlite3, db, null, wal, labels, interrupt)
+			return SqliteBrowser.opened(sqlite3, db, null, wal, isUtf16Database(first), labels, interrupt)
 		} catch (error) {
 			if (!owned) capi.sqlite3_free(pointer)
 
@@ -295,6 +298,7 @@ export class SqliteBrowser {
 		db: Database,
 		file: RangeFileState | null,
 		wal: boolean,
+		utf16: boolean,
 		labels: SqliteLabels,
 		interrupt: Int32Array
 	): SqliteBrowser {
@@ -305,8 +309,9 @@ export class SqliteBrowser {
 
 			if (error instanceof SqliteOpenError) throw error
 
-			// A read that failed made sqlite fail; anything else is the file's own damage.
-			throw new SqliteOpenError(file?.failed === true ? "unreadable" : "damaged", sqlError(error))
+			// A read that failed made sqlite fail; so does any stored statement of a UTF-16 database, as a corrupt schema
+			// (one with none opens). Anything else is the file's own damage.
+			throw new SqliteOpenError(file?.failed === true ? "unreadable" : utf16 ? "unsupported" : "damaged", sqlError(error))
 		}
 	}
 
@@ -329,7 +334,11 @@ export class SqliteBrowser {
 		// security.html §1.1: what a hostile schema may make the parser hold. (No hard heap limit: this build binds
 		// none; the worker's memory is bounded by its owner ending it.)
 		for (const [limit, value] of SCHEMA_LIMITS) capi.sqlite3_limit(pointer, capi[limit], value)
-		this.db.exec(`PRAGMA cell_size_check=ON; PRAGMA mmap_size=0; PRAGMA query_only=ON; PRAGMA cache_size=-${String(PAGE_CACHE_KIB)}`)
+		// CHECK constraints ignored: the integrity check looks for damage, not for rows that break them (or call a function
+		// only the file's own app has).
+		this.db.exec(
+			`PRAGMA cell_size_check=ON; PRAGMA mmap_size=0; PRAGMA query_only=ON; PRAGMA ignore_check_constraints=ON; PRAGMA cache_size=-${String(PAGE_CACHE_KIB)}`
+		)
 		this.installInterrupt()
 	}
 
@@ -663,7 +672,8 @@ export class SqliteBrowser {
 	}
 
 	// One cell's value as a selection shows it: its storage class, size, and value (text, a number, or a BLOB's first
-	// bytes); `value` is null for NULL and for a text longer than SQLITE_CELL_MAX_BYTES, whose start is in `preview`.
+	// bytes); `value` is null for NULL, for an empty BLOB and for a value longer than SQLITE_CELL_MAX_BYTES, which is
+	// not read.
 	cell(index: number, base: number, gridRow: number, col: number, id: number): SqliteCellValue {
 		const table = this.table(index)
 		const column = table.info.columns[col]
@@ -691,7 +701,8 @@ export class SqliteBrowser {
 	}
 
 	// PRAGMA quick_check: every page read. `onProgress` gets the bytes read so far (ranged) about every PROGRESS_OPS
-	// ops; setting the interrupt flag to `id` cancels it.
+	// ops; setting the interrupt flag to `id` cancels it. Throws when the check could not run to its end (an index's
+	// collation the engine lacks).
 	check(id: number, onProgress: (bytesRead: number) => void): SqliteCheck {
 		const { capi } = this.sqlite3
 		const pointer = this.db.pointer ?? 0
@@ -724,8 +735,9 @@ export class SqliteBrowser {
 		} catch (error) {
 			if (Atomics.load(this.interrupt, INTERRUPT_CHECK) === id) return "cancelled"
 			if (this.file?.failed === true) throw new SqliteUnreadable(sqlError(error))
+			if (this.isDamage(error)) return "damaged"
 
-			return "damaged"
+			throw error
 		} finally {
 			this.installInterrupt()
 		}
@@ -741,7 +753,8 @@ export class SqliteBrowser {
 export interface SqliteCellValue {
 	readonly type: string
 	readonly bytes: number
-	// Text or a number as text; a BLOB's (first) bytes; null for NULL.
+	// Text or a number as text; a BLOB's (first) bytes; null for NULL, for an empty BLOB and for a value too large to
+	// load, which `type` and `bytes` describe.
 	readonly value: string | Uint8Array | null
 }
 

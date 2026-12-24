@@ -23,6 +23,7 @@ import {
 	INTERRUPT_CHECK,
 	INTERRUPT_COUNT,
 	INTERRUPT_TILES,
+	SQLITE_CELL_MAX_BYTES,
 	SQLITE_COUNT_CHUNK,
 	SQLITE_FIRST_COUNT_CHUNK,
 	SQLITE_HEADER_READ_VERSION,
@@ -89,6 +90,18 @@ function whole(bytes: Uint8Array, blockBytes = 4096): SqliteSource & { reads: nu
 			return Promise.resolve(bytes.slice(start, end))
 		}
 	}
+}
+
+// A database whose schema names LOCALIZED, a collation the engine lacks, wherever `build` wrote NOCASE and three spaces.
+function localized(build: (db: DatabaseSync) => void): Uint8Array {
+	const bytes = Buffer.from(database(build))
+	const name = "NOCASE   "
+
+	expect(bytes.indexOf(name)).toBeGreaterThan(-1)
+
+	for (let at = bytes.indexOf(name); at !== -1; at = bytes.indexOf(name)) bytes.write("LOCALIZED", at)
+
+	return new Uint8Array(bytes)
 }
 
 async function open(source: SqliteSource): Promise<SqliteBrowser> {
@@ -268,6 +281,27 @@ describe("SqliteBrowser", () => {
 		browser.close()
 	})
 
+	it("opens a database whose triggers and views are as large as the engine allows", async () => {
+		const pairs = Array.from({ length: 100 }, (_, i) => `'c${String(i)}', NEW.a`).join(", ")
+		const bytes = database(db => {
+			db.exec(`
+				CREATE TABLE t (a);
+				CREATE TABLE log (row TEXT);
+				CREATE TRIGGER audit AFTER INSERT ON t BEGIN INSERT INTO log VALUES (json_object(${pairs})); END;
+				CREATE VIEW united AS ${Array.from({ length: 60 }, () => "SELECT a FROM t").join(" UNION ALL ")};
+				CREATE VIEW filtered AS SELECT a FROM t WHERE ${Array.from({ length: 300 }, (_, i) => `a = ${String(i)}`).join(" OR ")};
+				CREATE VIEW long AS SELECT '${"x".repeat(200_000)}' AS a;
+			`)
+		})
+
+		for (const source of [whole(bytes), { kind: "ranged", reader: memoryReader(bytes) } as const]) {
+			const browser = await open(source)
+
+			expect(browser.schema.tables.map(table => table.name)).toEqual(["filtered", "log", "long", "t", "united"])
+			browser.close()
+		}
+	})
+
 	it("refuses views, triggers, ATTACH and writes", async () => {
 		const browser = await open(whole(database(APP)))
 		const db = (browser as unknown as { db: { exec: (sql: string) => unknown } }).db
@@ -423,6 +457,39 @@ describe("SqliteBrowser", () => {
 		}
 	})
 
+	it("fails the integrity check, and never calls it damage, on an index with a collation the engine lacks", async () => {
+		const bytes = localized(db => {
+			db.exec("CREATE TABLE t (n TEXT); CREATE INDEX i ON t (n COLLATE NOCASE   ); INSERT INTO t VALUES ('a')")
+		})
+
+		for (const source of [whole(bytes), { kind: "ranged", reader: memoryReader(bytes) } as const]) {
+			const browser = await open(source)
+			const failure = failureOf(() => browser.check(1, () => undefined))
+
+			expect(String(failure)).toContain("no such collation sequence: LOCALIZED")
+			expect(isSqliteUnreadable(failure)).toBe(false)
+			expect(texts(only(browser.tiles(0, 0, Uint32Array.of(0, 0), 2)[0])).get("1:0")).toBe("a")
+			browser.close()
+		}
+	})
+
+	it("passes the integrity check whatever the CHECK constraints say of the rows", async () => {
+		const bytes = database(db => {
+			db.function("regexp", { deterministic: true, varargs: true }, () => 1)
+			db.exec(`
+				CREATE TABLE unknown (email TEXT CHECK (email REGEXP '@'));
+				INSERT INTO unknown VALUES ('a@ex.com');
+				PRAGMA ignore_check_constraints=ON;
+				CREATE TABLE violated (n INTEGER CHECK (n > 0));
+				INSERT INTO violated VALUES (-1);
+			`)
+		})
+		const browser = await open(whole(bytes))
+
+		expect(browser.check(1, () => undefined)).toBe("ok")
+		browser.close()
+	})
+
 	it("opens nothing through the range VFS but the database it was given", async () => {
 		const browser = await open({ kind: "ranged", reader: memoryReader(database(APP)) })
 
@@ -491,11 +558,11 @@ describe("SqliteBrowser", () => {
 	})
 
 	it("names a table's damaged pages as damage, and no other error of the engine", async () => {
-		const bytes = database(db => {
-			db.exec("CREATE TABLE fine (v TEXT); CREATE TABLE broken (v TEXT); CREATE TABLE large (v BLOB)")
+		const bytes = localized(db => {
+			db.exec("CREATE TABLE fine (v TEXT); CREATE TABLE broken (v TEXT)")
 			db.exec("INSERT INTO fine VALUES ('a'); INSERT INTO broken VALUES ('b')")
-			// Longer than the browser reads a value.
-			db.exec("INSERT INTO large VALUES (zeroblob(70000000))")
+			// Its rows are in an order the engine cannot compare.
+			db.exec("CREATE TABLE unordered (v TEXT COLLATE NOCASE    PRIMARY KEY) WITHOUT ROWID; INSERT INTO unordered VALUES ('c')")
 		})
 		const pageSize = (bytes[16] ?? 0) * 256 + (bytes[17] ?? 0)
 
@@ -513,11 +580,11 @@ describe("SqliteBrowser", () => {
 		expect(only(tile).damaged).toBe(true)
 		expect([...texts(only(tile))]).toEqual([["0:0", "v"]])
 
-		const tooLarge = failureOf(() => browser.cell(index("large"), 0, 1, 0, 4))
+		const unordered = failureOf(() => browser.cell(index("unordered"), 0, 1, 0, 4))
 
-		expect(tooLarge).toBeInstanceOf(Error)
-		expect(isSqliteDamaged(tooLarge)).toBe(false)
-		expect(isSqliteUnreadable(tooLarge)).toBe(false)
+		expect(unordered).toBeInstanceOf(Error)
+		expect(isSqliteDamaged(unordered)).toBe(false)
+		expect(isSqliteUnreadable(unordered)).toBe(false)
 		browser.close()
 	})
 
@@ -718,11 +785,83 @@ describe("SqliteBrowser", () => {
 		browser.close()
 	})
 
+	it("answers a value past the cell limit by its type and size, without reading it", async () => {
+		const blobBytes = 65 * 1024 * 1024
+		const textBytes = SQLITE_CELL_MAX_BYTES + 1
+		const bytes = database(db => {
+			db.exec(`
+				CREATE TABLE t (v);
+				INSERT INTO t VALUES (zeroblob(${String(blobBytes)})), (printf('%.*c', ${String(textBytes)}, 'x')),
+					(printf('%.*c', ${String(SQLITE_CELL_MAX_BYTES)}, 'y'))
+			`)
+		})
+		const reader = memoryReader(bytes)
+		const read = reader.read.bind(reader)
+		let bytesRead = 0
+
+		reader.read = (target, offset, length, position) => {
+			bytesRead += length
+
+			return read(target, offset, length, position)
+		}
+
+		const ranged = await open({ kind: "ranged", reader })
+		const held = await open(whole(bytes, 8 * 1024 * 1024))
+
+		bytesRead = 0
+		expect(ranged.cell(0, 0, 1, 0, 1)).toEqual({ type: "blob", bytes: blobBytes, value: null })
+		expect(ranged.cell(0, 0, 2, 0, 2)).toEqual({ type: "text", bytes: textBytes, value: null })
+		expect(bytesRead).toBeLessThan(64 * 1024)
+		expect(held.cell(0, 0, 1, 0, 1)).toEqual({ type: "blob", bytes: blobBytes, value: null })
+		expect(ranged.cell(0, 0, 3, 0, 3).value).toHaveLength(SQLITE_CELL_MAX_BYTES)
+		ranged.close()
+		held.close()
+	})
+
+	it("answers a text whole, whatever NULs it holds, and an empty BLOB by its type", async () => {
+		const text = `\0a\0${"b".repeat(5000)}\0`
+		const bytes = database(db => {
+			db.exec("CREATE TABLE t (v)")
+			db.prepare("INSERT INTO t VALUES (CAST(? AS TEXT)), (x'')").run(new TextEncoder().encode(text))
+		})
+
+		for (const source of [whole(bytes), { kind: "ranged", reader: memoryReader(bytes) } as const]) {
+			const browser = await open(source)
+
+			expect(browser.cell(0, 0, 1, 0, 1)).toEqual({ type: "text", bytes: text.length, value: text })
+			expect(browser.cell(0, 0, 2, 0, 2)).toEqual({ type: "blob", bytes: 0, value: null })
+			browser.close()
+		}
+	})
+
 	it("reads only the first block of a whole file that is no database", async () => {
 		const source = whole(new Uint8Array(64 * 1024).fill(1), 4096)
 
 		await expect(open(source)).rejects.toMatchObject({ reason: "notSqlite" })
 		expect(source.reads).toBe(1)
+	})
+
+	it("names a UTF-16 database as unsupported, never as damaged, and opens one with no tables", async () => {
+		for (const encoding of ["UTF-16le", "UTF-16be"]) {
+			const bytes = database(db => {
+				db.exec(`PRAGMA encoding='${encoding}'; CREATE TABLE t (a); INSERT INTO t VALUES ('x')`)
+			})
+
+			await expect(open(whole(bytes))).rejects.toMatchObject({ reason: "unsupported" })
+			await expect(open({ kind: "ranged", reader: memoryReader(bytes) })).rejects.toMatchObject({ reason: "unsupported" })
+			await expect(open({ kind: "ranged", reader: memoryReader(bytes, true) })).rejects.toMatchObject({ reason: "unreadable" })
+		}
+
+		const empty = await open(
+			whole(
+				database(db => {
+					db.exec("PRAGMA encoding='UTF-16'; CREATE TABLE t (a); DROP TABLE t")
+				})
+			)
+		)
+
+		expect(empty.schema.tables).toEqual([])
+		empty.close()
 	})
 
 	it("refuses a file that is no database, and one whose reads fail", async () => {

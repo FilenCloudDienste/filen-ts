@@ -40,7 +40,7 @@ export const SQLITE_INTERRUPT_SLOTS = 3
 export const SQLITE_INLINE_TEXT_BYTES = 65_536
 // What a tile shows of a text cell.
 export const SQLITE_TILE_TEXT_CHARS = 256
-// A selected cell's whole value is loaded only up to this.
+// A selected cell's value is read only up to this many bytes; a longer one shows its type and size instead.
 export const SQLITE_CELL_MAX_BYTES = 1_048_576
 // A selected BLOB shows a hex dump of its start.
 export const SQLITE_HEX_DUMP_BYTES = 65_536
@@ -51,6 +51,10 @@ export const SQLITE_HEADER = "SQLite format 3\0"
 // The header's write and read format versions: 2 means WAL.
 export const SQLITE_HEADER_WRITE_VERSION = 18
 export const SQLITE_HEADER_READ_VERSION = 19
+// The header's text encoding, a big-endian 32-bit number: 2 and 3 are UTF-16.
+const SQLITE_HEADER_ENCODING = 56
+// The header's bytes up to and including its text encoding.
+export const SQLITE_HEADER_HEAD_BYTES = 60
 
 export function isSqliteHeader(head: Uint8Array): boolean {
 	if (head.length < SQLITE_HEADER.length) return false
@@ -60,6 +64,14 @@ export function isSqliteHeader(head: Uint8Array): boolean {
 	}
 
 	return true
+}
+
+export function isUtf16Database(head: Uint8Array): boolean {
+	if (head.length < SQLITE_HEADER_HEAD_BYTES) return false
+
+	const encoding = new DataView(head.buffer, head.byteOffset).getUint32(SQLITE_HEADER_ENCODING)
+
+	return encoding === 2 || encoding === 3
 }
 
 // Rewrites the header's format versions to 1 (rollback) in `target`, which holds the file's bytes from `position` on;
@@ -197,14 +209,14 @@ export function chunkRestSql(table: string, key: readonly string[], anchored: bo
 	return `SELECT count(*) FROM (SELECT 1 FROM ${quoteIdent(table)}${where} LIMIT ${String(chunk)})`
 }
 
-// One cell's whole value (up to SQLITE_CELL_MAX_BYTES; a longer one's first SQLITE_HEX_DUMP_BYTES), `skip` rows past an
-// anchor (or the start), as tileSql walks.
+// One cell's type, size and value (a BLOB's first SQLITE_HEX_DUMP_BYTES; NULL for any value over SQLITE_CELL_MAX_BYTES),
+// `skip` rows past an anchor (or the start), as tileSql walks.
 export function cellSql(table: string, paging: TablePaging, column: string, anchored: boolean): string {
 	const c = quoteIdent(column)
-	// A BLOB is shown as a hex dump of its start only, whatever its size.
+	// The size comes first: substr reads a value whole before it cuts it.
 	const value =
-		`typeof(${c}), octet_length(${c}), CASE WHEN typeof(${c}) <> 'blob' AND octet_length(${c}) <= ${String(SQLITE_CELL_MAX_BYTES)} THEN ${c} ` +
-		`ELSE substr(${c}, 1, ${String(SQLITE_HEX_DUMP_BYTES)}) END`
+		`typeof(${c}), octet_length(${c}), CASE WHEN octet_length(${c}) > ${String(SQLITE_CELL_MAX_BYTES)} THEN NULL ` +
+		`WHEN typeof(${c}) = 'blob' THEN substr(${c}, 1, ${String(SQLITE_HEX_DUMP_BYTES)}) ELSE ${c} END`
 
 	if (paging.kind === "offset") return `SELECT ${value} FROM ${quoteIdent(table)} LIMIT 1 OFFSET ?`
 
