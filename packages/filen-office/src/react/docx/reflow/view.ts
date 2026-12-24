@@ -1642,15 +1642,16 @@ export class ReflowView implements ReflowNodeHost {
 		this.handleFixed = undefined
 	}
 
-	// The position under a point on screen; editing moves to the story shown there.
-	hitTest(clientX: number, clientY: number): HitResult | undefined {
-		const element = this.scroller.ownerDocument.elementFromPoint(clientX, clientY)
-		const story = this.storyAt(element)
+	// The position under a point on screen; editing moves to the story shown there. Not entering, the body's
+	// position there (a note's or text box's place in it) and nothing else.
+	hitTest(clientX: number, clientY: number, options?: { readonly enter: boolean }): HitResult | undefined {
+		const enter = options?.enter !== false
+		const story = enter ? this.storyAt(this.scroller.ownerDocument.elementFromPoint(clientX, clientY)) : this.main
 		const pos = story.positionAt(clientX, clientY)
 
 		if (pos === undefined) return undefined
 
-		this.enter(story)
+		if (enter) this.enter(story)
 
 		return { pos, affinity: 1, page: -1, line: -1, atom: false }
 	}

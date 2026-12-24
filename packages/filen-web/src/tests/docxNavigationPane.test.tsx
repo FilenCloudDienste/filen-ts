@@ -7,9 +7,11 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { Selection } from "prosemirror-state"
 import { findInStory, selectMatch } from "@filen/office/core/docx/edit"
 import type { PagedEditor } from "@filen/office/core/docx/paged"
+import type { DocxEditorHandle } from "@filen/office/react/docx/editor"
 import type { FontExtents, TextMeasurer } from "@filen/office/core/text"
 import type { DocxEditingHost } from "@filen/office/dom/docx/editing"
 import "@/lib/i18n"
+import { createDocxPageStore } from "@/features/preview/components/docxGoTo.logic"
 import { registerAllActions } from "@/lib/keymap/actions"
 
 // Word's Navigation pane and word count on a real document: Find (Ctrl+F) opens the pane's search, its results list
@@ -84,6 +86,7 @@ vi.mock("@/lib/trustedLinks/trustedDomainsQuery", () => ({ useTrustedDomainsQuer
 vi.mock("@/lib/log", () => ({ log: { warn: vi.fn(), info: vi.fn(), error: vi.fn(), debug: vi.fn() } }))
 
 const { DocxEditView } = await import("@/features/preview/components/docxEditor")
+const { DocxNavigationPane } = await import("@/features/preview/components/docxNavigationPane")
 
 registerAllActions()
 
@@ -308,6 +311,119 @@ describe("Navigation pane", () => {
 		})
 		expect(texts).toEqual([second, first])
 		expect(editor.state.selection.$from.parent.textContent).toBe(second)
+	})
+
+	it("follows the scroll of the view shown, after a switch between the pages and Mobile view too", async () => {
+		const editor = await openEditor()
+		const blocks: number[] = []
+
+		editor.state.doc.forEach((node, at) => {
+			if (node.isTextblock && node.textContent.length > 0 && blocks.length < 2) {
+				blocks.push(at)
+			}
+		})
+
+		const [first, second] = blocks
+
+		if (first === undefined || second === undefined) {
+			throw new Error("Expected two non-empty text blocks")
+		}
+
+		for (const at of [first, second]) {
+			await act(async () => {
+				editor.select({ pos: at + 1, affinity: 1, page: 0, line: 0, atom: false })
+				await editor.execute({ type: "style.set", style: "heading1" })
+			})
+		}
+
+		const heading = (at: number): string | undefined => editor.state.doc.nodeAt(at)?.textContent
+		// Each view scrolls its own element; the position read there is the test's.
+		let pos = first + 1
+		const hitTest = vi.fn<DocxEditorHandle["hitTest"]>(() => ({ pos, affinity: 1, page: 0, line: 0, atom: false }))
+		const pages = document.createElement("div")
+		const mobile = document.createElement("div")
+		const handleOf = (scroller: HTMLElement): DocxEditorHandle =>
+			({ scrollElement: () => scroller, hitTest }) as unknown as DocxEditorHandle
+		const handleRef = { current: handleOf(pages) }
+		const paneOf = (surface: "pages" | "reflow") => (
+			<DocxNavigationPane
+				editor={editor}
+				handleRef={handleRef}
+				state={{ open: true, tab: "headings", focus: 0 }}
+				onTab={() => undefined}
+				onClose={() => undefined}
+				find={{
+					query: "",
+					caseSensitive: false,
+					count: 0,
+					capped: false,
+					active: -1,
+					search: () => undefined,
+					step: () => undefined,
+					close: () => undefined
+				}}
+				results={{ stories: [], matches: [] }}
+				onResult={() => undefined}
+				pages={createDocxPageStore()}
+				surface={surface}
+				readOnly={false}
+				focusEditor={() => undefined}
+			/>
+		)
+		const { container, rerender } = render(paneOf("pages"))
+		const current = (): string | null | undefined => container.querySelector("[aria-current=location]")?.textContent
+
+		await waitFor(() => {
+			expect(current()).toBe(heading(first))
+		})
+		pos = second + 1
+		fireEvent.scroll(pages)
+		await waitFor(() => {
+			expect(current()).toBe(heading(second))
+		})
+
+		handleRef.current = handleOf(mobile)
+		rerender(paneOf("reflow"))
+		pos = first + 1
+		fireEvent.scroll(mobile)
+		await waitFor(() => {
+			expect(current()).toBe(heading(first))
+		})
+		// Only looked up: scrolling over a note never starts editing it.
+		expect(hitTest.mock.calls.every(call => call[2]?.enter === false)).toBe(true)
+	})
+
+	it("moves between its tabs with the arrow keys, one tab stop for them all", async () => {
+		await openEditor()
+		fireEvent.click(screen.getByRole("tab", { name: "View" }))
+		fireEvent.click(await screen.findByRole("button", { name: "Navigation pane" }))
+
+		const tab = (name: string): HTMLElement => within(pane()).getByRole("tab", { name })
+		const expectOn = (name: string): void => {
+			expect(document.activeElement).toBe(tab(name))
+			expect(
+				within(pane())
+					.getAllByRole("tab")
+					.map(element => [element.textContent, element.getAttribute("aria-selected"), element.tabIndex])
+			).toEqual(["Headings", "Pages", "Results"].map(label => [label, String(label === name), label === name ? 0 : -1]))
+		}
+
+		act(() => {
+			tab("Headings").focus()
+		})
+		expectOn("Headings")
+		expect(fireEvent.keyDown(tab("Headings"), { key: "ArrowRight" })).toBe(false)
+		expectOn("Pages")
+		fireEvent.keyDown(tab("Pages"), { key: "ArrowRight" })
+		expectOn("Results")
+		fireEvent.keyDown(tab("Results"), { key: "ArrowRight" })
+		expectOn("Headings")
+		fireEvent.keyDown(tab("Headings"), { key: "ArrowLeft" })
+		expectOn("Results")
+
+		// The browser's own shortcut (back) stays its own.
+		expect(fireEvent.keyDown(tab("Results"), { key: "ArrowLeft", altKey: true })).toBe(true)
+		expectOn("Results")
 	})
 
 	it("shows page thumbnails that go to their page", async () => {

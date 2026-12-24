@@ -1663,6 +1663,41 @@ describe("ReflowView, stories and focus", () => {
 		editor.resume()
 	})
 
+	it("tells the body position over a note without editing it when asked to only look, and edits the note otherwise", async () => {
+		const { editor } = await pagedEditor(buildDocx({ body: p("Start here") + reference(1), footnotes: NOTES + note(1) }))
+		const reflow = open(editor)
+		const story = editor.edits.model.footnotes.get("1")?.index ?? -1
+		const body = editor.body.session.story.story.index
+		const mount = scroller.querySelector(".fo-docx-reflow-note")
+
+		// Edited once, then left for the body.
+		act(() => press(mount))
+
+		const nested = reflow.viewOf(story)
+
+		if (nested === undefined) throw new Error("no view of the note")
+
+		act(() => {
+			editor.exitStory()
+			reflow.focus()
+		})
+
+		// happy-dom lays nothing out: the point is over the note, each view reads its own position there.
+		const over = vi.spyOn(document, "elementFromPoint").mockReturnValue(nested.dom)
+
+		vi.spyOn(nested, "posAtCoords").mockReturnValue({ pos: 2, inside: 1, affinity: 1 })
+		vi.spyOn(reflow.main.view, "posAtCoords").mockReturnValue({ pos: 15, inside: 12, affinity: 1 })
+
+		expect(reflow.hitTest(10, 10, { enter: false })?.pos).toBe(15)
+		expect(editor.activeStory).toBe(body)
+		expect(reflow.main.view.hasFocus()).toBe(true)
+
+		expect(reflow.hitTest(10, 10)?.pos).toBe(2)
+		expect(editor.activeStory).toBe(story)
+		expect(nested.hasFocus()).toBe(true)
+		over.mockRestore()
+	})
+
 	it("goes back to the body's caret on Escape from a note, as the pages do", async () => {
 		const { editor } = await pagedEditor(buildDocx({ body: p("Start here") + reference(1), footnotes: NOTES + note(1) }))
 		const reflow = open(editor)

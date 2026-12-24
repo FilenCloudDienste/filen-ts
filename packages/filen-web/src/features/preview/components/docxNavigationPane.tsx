@@ -51,6 +51,8 @@ const OVERSCAN = 6
 const INITIAL_RECT = { width: 0, height: 800 }
 // Where in the view the heading in view is read: this far below its top.
 const VIEW_PROBE = 48
+// Only looked up: scrolling over a note or text box never moves editing into it.
+const PROBE_ONLY = { enter: false }
 
 export interface DocxNavigationPaneProps {
 	editor: PagedEditor
@@ -249,6 +251,23 @@ export function DocxNavigationPane(props: DocxNavigationPaneProps) {
 				role="tablist"
 				aria-label={t("previewDocxNavigation")}
 				className="flex shrink-0 gap-1 border-b px-3"
+				onKeyDown={event => {
+					if ((event.key !== "ArrowLeft" && event.key !== "ArrowRight") || event.altKey || event.ctrlKey || event.metaKey) {
+						return
+					}
+
+					event.preventDefault()
+
+					const from = tabs.findIndex(entry => entry.id === tab)
+					const next = (from + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length
+					const target = tabs[next]
+
+					if (target !== undefined) {
+						props.onTab(target.id)
+					}
+
+					event.currentTarget.querySelectorAll<HTMLButtonElement>("[role=tab]")[next]?.focus()
+				}}
 			>
 				{tabs.map(entry => (
 					<button
@@ -258,6 +277,7 @@ export function DocxNavigationPane(props: DocxNavigationPaneProps) {
 						id={`docx-navigation-tab-${entry.id}`}
 						aria-selected={tab === entry.id}
 						aria-controls="docx-navigation-panel"
+						tabIndex={tab === entry.id ? 0 : -1}
 						className={cn(
 							"-mb-px border-b-2 px-2 py-1.5 text-xs font-medium text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring",
 							tab === entry.id ? "border-primary text-foreground" : "border-transparent"
@@ -280,6 +300,7 @@ export function DocxNavigationPane(props: DocxNavigationPaneProps) {
 					<HeadingsTab
 						editor={props.editor}
 						handleRef={props.handleRef}
+						surface={props.surface}
 						readOnly={props.readOnly}
 						focusEditor={props.focusEditor}
 					/>
@@ -311,7 +332,7 @@ interface TabProps {
 }
 
 // The outline as a tree: what it shows is worked out here (once per outline or collapse), drawn by HeadingList.
-function HeadingsTab({ editor, handleRef, readOnly, focusEditor }: TabProps & { readOnly: boolean }) {
+function HeadingsTab({ editor, handleRef, surface, readOnly, focusEditor }: TabProps & { surface: DocxSurface; readOnly: boolean }) {
 	const { t } = useTranslation("preview")
 	const [outline, setOutline] = useOutline(editor, true)
 	const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set())
@@ -320,7 +341,8 @@ function HeadingsTab({ editor, handleRef, readOnly, focusEditor }: TabProps & { 
 	const rows = outline === null ? NO_ROWS : headingRows(outline, keys, collapsed)
 
 	// The heading where the view is: the last at or above a point near the view's top, read once a frame while it
-	// scrolls (the body's, never while a header or note is being edited).
+	// scrolls (the body's, never while a header or note is being edited). The pages and Mobile view each scroll their
+	// own element.
 	useEffect(() => {
 		const element = handleRef.current?.scrollElement()
 
@@ -337,7 +359,7 @@ function HeadingsTab({ editor, handleRef, readOnly, focusEditor }: TabProps & { 
 			}
 
 			const rect = element.getBoundingClientRect()
-			const hit = handleRef.current?.hitTest(rect.left + rect.width / 2, rect.top + Math.min(VIEW_PROBE, rect.height / 4))
+			const hit = handleRef.current?.hitTest(rect.left + rect.width / 2, rect.top + Math.min(VIEW_PROBE, rect.height / 4), PROBE_ONLY)
 
 			if (hit !== undefined) {
 				setCurrent(outlineEntryAt(outline, hit.pos))
@@ -359,7 +381,7 @@ function HeadingsTab({ editor, handleRef, readOnly, focusEditor }: TabProps & { 
 				cancelAnimationFrame(frame)
 			}
 		}
-	}, [editor, handleRef, outline])
+	}, [editor, handleRef, outline, surface])
 
 	if (outline === null) {
 		return null

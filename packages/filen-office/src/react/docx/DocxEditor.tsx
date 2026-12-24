@@ -50,8 +50,10 @@ export interface DocxEditorHandle {
 	dragSelectionEnd(end: "start" | "end", clientX: number, clientY: number): void
 	// The handle was let go.
 	endSelectionDrag(): void
-	// The position under a point on screen in the story being edited (where a context menu was asked for).
-	hitTest(clientX: number, clientY: number): HitResult | undefined
+	// The position under a point on screen in the story being edited (where a context menu was asked for). In Mobile
+	// view editing moves to the note or text box shown there; with `enter: false` it stays where it is and the
+	// position is the body's.
+	hitTest(clientX: number, clientY: number, options?: { readonly enter: boolean }): HitResult | undefined
 	// The selection as a copy writes it, for an app's own Cut and Copy (see EditSink.clipboardContent).
 	clipboardContent(): { readonly html: string; readonly text: string } | undefined
 	deleteSelection(): boolean

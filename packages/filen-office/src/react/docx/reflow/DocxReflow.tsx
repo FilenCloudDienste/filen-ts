@@ -77,7 +77,7 @@ export function DocxReflow(props: DocxReflowProps): ReactNode {
 		selectionPoints: () => viewRef.current?.selectionPoints() ?? { start: undefined, end: undefined },
 		dragSelectionEnd: (end, clientX, clientY) => viewRef.current?.dragSelectionEnd(end, clientX, clientY),
 		endSelectionDrag: () => viewRef.current?.endSelectionDrag(),
-		hitTest: (clientX, clientY) => viewRef.current?.hitTest(clientX, clientY),
+		hitTest: (clientX, clientY, options) => viewRef.current?.hitTest(clientX, clientY, options),
 		clipboardContent: () => viewRef.current?.clipboardContent(),
 		deleteSelection: () => viewRef.current?.deleteSelection() ?? false,
 		paste: content => viewRef.current?.paste(content) ?? false,
