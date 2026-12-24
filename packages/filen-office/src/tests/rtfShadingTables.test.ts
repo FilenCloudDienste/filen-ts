@@ -252,3 +252,88 @@ describe("RTF shading patterns", () => {
 		}
 	})
 })
+
+describe("RTF tables: a changed left cell margin", () => {
+	const PLAIN = "\\trowd\\trgaph108\\trleft-108\\cellx3000\\cellx6000"
+	const PADDED = "\\trowd\\trgaph108\\trleft0\\trpaddl108\\trpaddr108\\trpaddfl3\\trpaddfr3\\cellx3000\\cellx6000"
+	const setMargin = async (source: string, left: number, text = "A1", tracking = false): Promise<RtfEditing> => {
+		const editing = await editRtf(latin1(`${H}${source}\\pard After\\par}`))
+		const s = editing.session
+
+		expect(editing.locked).toBe(0)
+		editing.opened.context.review.tracking = tracking
+		s.dispatch(s.state.tr.setSelection(TextSelection.create(s.state.doc, find(editing, text) + 1)))
+		expect(await editing.editor.execute({ type: "table.cellMargins", top: 0, bottom: 0, left, right: 108 })).toBe(true)
+
+		return editing
+	}
+	const indents = (xml: string): string[] => [...xml.matchAll(/<w:tblInd w:w="(-?\d+)"/gu)].map(match => match[1] ?? "")
+	const margins = (xml: string): string[] =>
+		[...xml.matchAll(/<w:tblCellMar>.*?<w:left w:w="(\d+)".*?<\/w:tblCellMar>/gu)].map(match => match[1] ?? "")
+
+	it("moves the rows' left edge so that the table's indent stays", async () => {
+		for (const [row, indent] of [
+			[PLAIN, 0],
+			[PADDED, 108]
+		] as const)
+			for (const left of [0, 100, 283]) {
+				const out = await saved(await setMargin(`${table(row)}${table(row, "A2")}`, left))
+				const xml = await bodyXml(latin1(out))
+
+				expect(indents(xml), `${row} ${left}`).toEqual([String(indent)])
+				expect(margins(xml), `${row} ${left}`).toEqual([String(left)])
+				expect(rowDefinitions(out).filter(each => each.includes(`\\trpaddl${left}\\`))).toHaveLength(2)
+				expect(rowDefinitions(out).at(-1), `${row} ${left}`).toContain(`\\trleft${indent - left}\\`)
+			}
+	})
+
+	it("keeps \\tblind at the text where the source measures it there, at the cell's edge where it measures it there", async () => {
+		const indented = (value: number): string => PLAIN.replace("\\cellx3000", `\\tblind${value}\\tblindtype3\\cellx3000`)
+
+		expect(rowDefinitions(await saved(await setMargin(table(indented(0)), 200))).at(-1)).toContain("\\trleft-200\\tblind0\\tblindtype3")
+		expect(rowDefinitions(await saved(await setMargin(table(indented(-108)), 200))).at(-1)).toContain(
+			"\\trleft-200\\tblind-200\\tblindtype3"
+		)
+	})
+
+	it("counts the grid columns before the first row's cells once", async () => {
+		const after = "\\trowd\\trgaph108\\trleft-108\\cellx500\\cellx3000\\cellx6000"
+		const source =
+			`${table(PLAIN.replace("\\trleft-108", "\\trleft500"))}` +
+			`${after}\\pard\\plain\\intbl A2 cell\\cell B2\\cell C2\\cell${after}\\row`
+		const xml = await bodyXml(latin1(await saved(await setMargin(source, 200))))
+
+		expect(xml).toContain('<w:gridBefore w:val="1"/>')
+		expect(indents(xml)).toEqual(["608"])
+		expect(margins(xml)).toEqual(["200"])
+
+		// A column's width changed, the margin left alone.
+		const editing = await editRtf(latin1(`${H}${source}\\pard After\\par}`))
+		const s = editing.session
+
+		s.dispatch(s.state.tr.setSelection(TextSelection.create(s.state.doc, find(editing, "A2") + 1)))
+		expect(await editing.editor.execute({ type: "table.column.width", index: 0, twips: 900 })).toBe(true)
+		expect(indents(await bodyXml(latin1(await saved(editing))))).toEqual(["608"])
+	})
+
+	it("leaves the left edge of a centred table", async () => {
+		const out = await saved(await setMargin(table(PLAIN.replace("\\trowd", "\\trowd\\trqc")), 200))
+
+		expect(rowDefinitions(out).at(-1)).toContain("\\trleft-108\\")
+		expect(margins(await bodyXml(latin1(out)))).toEqual(["200"])
+	})
+
+	it("tracks it as a change of the table's properties, not of its grid", async () => {
+		for (const row of [
+			PLAIN,
+			PADDED,
+			PLAIN.replace("\\trowd", "\\trowd\\taprtl"),
+			PLAIN.replace("\\trgaph108\\trleft-108", "\\trleft0")
+		]) {
+			const xml = await bodyXml(latin1(await saved(await setMargin(table(row), 200, "A1", true))))
+
+			expect(xml, row).toContain("<w:tblPrChange")
+			expect(xml, row).not.toContain("<w:tblGridChange")
+		}
+	})
+})

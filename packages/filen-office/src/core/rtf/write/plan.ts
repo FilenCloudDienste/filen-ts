@@ -4,6 +4,7 @@ import type { RtfContainer, RtfFacts, RtfTableName } from "../document"
 import { RtfTokenizer, Token } from "../tokenizer"
 import { encodeText } from "./encode"
 import type { EmitContext, NoteKind } from "./emit"
+import type { StyleDirection } from "./wml"
 import { RtfOut, RtfWriteRefusal, joinChunks } from "./out"
 import type { RtfSource } from "./writer"
 
@@ -38,7 +39,12 @@ interface Splice {
 	readonly order: number
 	readonly write: (out: RtfOut) => void
 	applied: boolean
+	// Being written now: a copy it makes of its own range is of the source.
+	writing: boolean
 }
+
+// The header's tables in the order the specification puts them.
+const HEADER_TABLES: readonly RtfTableName[] = ["fonttbl", "colortbl", "stylesheet", "listtable", "listoverridetable", "revtbl", "info"]
 
 // Writes comments where their references are (RtfWriter.commentReference).
 interface CommentWriter {
@@ -81,6 +87,7 @@ export class Plan implements EmitContext {
 	private readonly pictures: (document: XmlDocument, drawing: number) => Uint8Array
 	private readonly newLists: ReadonlyMap<number, AddedList>
 	private readonly comments: CommentWriter
+	readonly styleDirection: StyleDirection | undefined
 
 	constructor(
 		source: RtfSource,
@@ -92,8 +99,10 @@ export class Plan implements EmitContext {
 		links: (document: XmlDocument, id: string) => string = () => {
 			throw new RtfWriteRefusal("hyperlink", "no relationships")
 		},
-		comments: CommentWriter = NO_COMMENTS
+		comments: CommentWriter = NO_COMMENTS,
+		styleDirection?: StyleDirection
 	) {
+		this.styleDirection = styleDirection
 		this.links = links
 		this.comments = comments
 		this.source = source
@@ -128,7 +137,7 @@ export class Plan implements EmitContext {
 	}
 
 	splice(start: number, end: number, write: (out: RtfOut) => void): void {
-		this.splices.push({ start, end, order: this.order++, write, applied: false })
+		this.splices.push({ start, end, order: this.order++, write, applied: false, writing: false })
 	}
 
 	// ---- EmitContext
@@ -234,7 +243,8 @@ export class Plan implements EmitContext {
 
 	// ---- output
 
-	// Source bytes [from, to) with the splices inside them (a splice inside one already applied is that one's).
+	// Source bytes [from, to) with the splices inside them, each time they are copied (a section's headers more than
+	// once); a splice being written is left out of the copy it makes of its own range.
 	copy(from: number, to: number, out: RtfOut): void {
 		this.copyOn({ next: 0, at: from }, to, out, undefined)
 	}
@@ -249,12 +259,19 @@ export class Plan implements EmitContext {
 
 			run.next++
 
-			if (splice === undefined || splice.applied || splice.start < run.at || splice.start >= to) continue
+			if (splice === undefined || splice.writing || splice.start < run.at || splice.start >= to) continue
 			if (splice.end > to) throw new RtfWriteRefusal("overlap", `an edit runs past ${to}`)
 
 			out.bytes(bytes.subarray(run.at, splice.start))
 			splice.applied = true
-			splice.write(out)
+			splice.writing = true
+
+			try {
+				splice.write(out)
+			} finally {
+				splice.writing = false
+			}
+
 			run.at = splice.end
 
 			if (due?.() === true) return false
@@ -321,13 +338,9 @@ export class Plan implements EmitContext {
 	private tableEntries(): void {
 		const tables = this.source.read.facts.tables
 		const anchor = this.headerAnchor()
+		const added = new Map<RtfTableName, { readonly entries: string; readonly wrap: string }>()
 		const append = (name: RtfTableName, entries: string, wrap: string): void => {
-			if (entries === "") return
-
-			const group = tables[name]
-
-			if (group !== undefined) this.splice(group.end - 1, group.end - 1, out => out.rtf(entries))
-			else this.splice(this.after(name, anchor), this.after(name, anchor), out => out.rtf(wrap.replace("$", entries)))
+			if (entries !== "") added.set(name, { entries, wrap })
 		}
 		const asString = (bytes: Uint8Array): string => {
 			let text = ""
@@ -411,6 +424,20 @@ export class Plan implements EmitContext {
 		}
 
 		if (this.addedAuthors.length > 0) append("revtbl", authors, "{\\*\\revtbl $}")
+
+		// Missing tables may share one place: they go there in the header's order (an entry names what an earlier table
+		// holds, and readers resolve it as they read).
+		for (const name of HEADER_TABLES) {
+			const table = added.get(name)
+
+			if (table === undefined) continue
+
+			const group = tables[name]
+			const at = group === undefined ? this.after(name, anchor) : group.end - 1
+			const written = group === undefined ? table.wrap.replace("$", () => table.entries) : table.entries
+
+			this.splice(at, at, out => out.rtf(written))
+		}
 	}
 
 	// \revisions (RTF 1.9.1, Document Formatting Properties: "Turn on revision marking"): added after the
@@ -443,11 +470,10 @@ export class Plan implements EmitContext {
 
 	// Where a missing table goes: after the last of the tables the specification puts before it.
 	private after(name: RtfTableName, anchor: number): number {
-		const order: RtfTableName[] = ["fonttbl", "colortbl", "stylesheet", "listtable", "listoverridetable", "revtbl", "info"]
 		const tables = this.source.read.facts.tables
 		let at = anchor
 
-		for (const table of order.slice(0, order.indexOf(name))) {
+		for (const table of HEADER_TABLES.slice(0, HEADER_TABLES.indexOf(name))) {
 			const group = tables[table]
 
 			if (group !== undefined) at = Math.max(at, group.end)

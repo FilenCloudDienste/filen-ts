@@ -26,6 +26,7 @@ import { carriedWords, openGroups, openGroupsSteps, replaceable } from "./groups
 import {
 	charWords,
 	paraWords,
+	wordlessOff,
 	sectionWords,
 	toDttm,
 	writeParagraph,
@@ -37,7 +38,7 @@ import {
 import { RtfOut, RtfWriteRefusal, joinChunks, latin1Bytes } from "./out"
 import { Plan, key, type AddedList } from "./plan"
 import { writeNewPicture } from "./picture"
-import { childNamed, idOfName, sameNames, styleChain, styleDefinition, styleElement, styleNames } from "./styles"
+import { childNamed, idOfName, sameNames, styleChain, styleDefinition, styleDirection, styleElement, styleNames } from "./styles"
 import { descendant } from "./wml"
 
 // The lossless RTF writer. The document was edited as the WordprocessingML package the reader translated it to;
@@ -578,7 +579,8 @@ class RtfWriter {
 			(id, out) => this.styleEntry(id, plan, out),
 			this.newLists(),
 			(document, id) => this.link(document, id),
-			{ reference: (id, target, out) => this.commentReference(id, target, out), tag: id => this.commentTag(id) }
+			{ reference: (id, target, out) => this.commentReference(id, target, out), tag: id => this.commentTag(id) },
+			styleDirection(this.styles)
 		)
 
 		this.planForTables = plan
@@ -1064,8 +1066,16 @@ class RtfWriter {
 			// The table's own properties are every row's in RTF: all rows are written.
 			for (const row of source.rows) this.removeRow(plan, row, depth)
 
-			const base = this.baseOf(source, original, originalTable, depth)
-			const words = sourceTableWords(source)
+			// An indent is the text's: the rows' left edge moves with the leading margin (and the grid before the first).
+			const base =
+				childNamed(edited, tblPr, "tblInd") >= 0
+					? this.tableLeft(source, edited, node)
+					: this.baseOf(source, original, originalTable, depth)
+			const words = remeasured(
+				sourceTableWords(source),
+				leadingMargin(original, childNamed(original, originalTable, "tblPr")),
+				leadingMargin(edited, tblPr)
+			)
 
 			plan.splice(source.end, source.end, out => this.newTable(plan, edited, node, out, base, depth, words))
 
@@ -1397,8 +1407,6 @@ class RtfWriter {
 		const indent = childNamed(document, tblPr, "tblInd")
 
 		if (indent >= 0) {
-			const margins = childNamed(document, tblPr, "tblCellMar")
-			const leading = childNamed(document, margins, "left")
 			const grid = childNamed(document, node, "tblGrid")
 			const columns: number[] = []
 
@@ -1408,7 +1416,7 @@ class RtfWriter {
 			const first = rowsOf(document, node)[0] ?? -1
 			const before = childNamed(document, childNamed(document, first, "trPr"), "gridBefore")
 			const skipped = before < 0 ? 0 : Number(document.attribute(before, "w:val") ?? 0)
-			let left = Number(document.attribute(indent, "w:w") ?? 0) - (leading < 0 ? 0 : Number(document.attribute(leading, "w:w") ?? 0))
+			let left = Number(document.attribute(indent, "w:w") ?? 0) - leadingMargin(document, tblPr)
 
 			for (let k = 0; k < skipped; k++) left -= columns[k] ?? 0
 
@@ -1722,11 +1730,17 @@ class RtfWriter {
 		else out.rtf("\\*").word("cs", number).word("additive")
 
 		// RTF states a style whole (\\sbasedonN only names its base): what the chain gives it first, its own after.
-		for (const base of styleChain(styles, node).slice(0, -1)) {
+		const chain = styleChain(styles, node)
+		const omitted = wordlessOff(
+			styles,
+			chain.map(at => childNamed(styles, at, "pPr"))
+		)
+
+		for (const base of chain.slice(0, -1)) {
 			const pPr = childNamed(styles, base, "pPr")
 			const rPr = childNamed(styles, base, "rPr")
 
-			if (paragraph && pPr >= 0) paraWords(styles, pPr, plan, out)
+			if (paragraph && pPr >= 0) paraWords(styles, pPr, plan, out, omitted)
 			if (rPr >= 0) charWords(styles, rPr, plan, out)
 		}
 
@@ -1745,7 +1759,7 @@ class RtfWriter {
 					if (paragraph) out.word("snext", plan.style(value, "paragraph"))
 					break
 				case "pPr":
-					if (paragraph) paraWords(styles, child, plan, out)
+					if (paragraph) paraWords(styles, child, plan, out, omitted)
 					else throw new RtfWriteRefusal("style", "paragraph properties of a character style")
 					break
 				case "rPr":
@@ -2092,7 +2106,11 @@ class RtfWriter {
 		if (read === undefined) return false
 
 		const names = this.styles === undefined ? new Map<string, string>() : styleNames(this.styles)
-		const context: DigestContext = { target: id => `?${id}`, style: id => names.get(id) ?? `?${id}` }
+		const context: DigestContext = {
+			target: id => `?${id}`,
+			style: id => names.get(id) ?? `?${id}`,
+			styleDirection: styleDirection(this.styles)
+		}
 		let node = read.firstChildElement(read.firstChildElement(read.documentElement()))
 
 		for (let k = 0; k < blocks.length; k++, node = read.nextSiblingElement(node)) {
@@ -2397,6 +2415,32 @@ class RtfWriter {
 	): Promise<(part: string) => DigestContext> {
 		const cache = new Map<string, Map<string, string>>()
 		const names = styles === undefined ? new Map<string, string>() : styleNames(styles)
+		const context = { style: (id: string): string => names.get(id) ?? `?${id}`, styleDirection: styleDirection(styles) }
+		// What a relationship of a part names: its picture's bytes, another part or an external target.
+		const targetOf = async (rels: XmlDocument, relationship: number): Promise<string> => {
+			const target = rels.attribute(relationship, "Target") ?? ""
+
+			if (rels.attribute(relationship, "TargetMode") === "External") return `external:${target}`
+
+			const name = `word/${target}`
+			const added = edited ? this.edits?.parts.get(name) : undefined
+
+			if (!/\/media\//u.test(name) || (added === undefined && !media.has(name))) return target
+
+			const bytes = added ?? (await media.read(name))
+
+			return `media:${bytes.length}:${hash(bytes)}`
+		}
+		const targetsOf = async (rels: XmlDocument | undefined): Promise<Map<string, string>> => {
+			const map = new Map<string, string>()
+
+			if (rels === undefined) return map
+
+			for (let rel = rels.firstChildElement(rels.documentElement()); rel >= 0; rel = rels.nextSiblingElement(rel))
+				map.set(rels.attribute(rel, "Id") ?? "", await targetOf(rels, rel))
+
+			return map
+		}
 
 		for (const container of this.source.read.containers) {
 			const part = container.part
@@ -2404,61 +2448,26 @@ class RtfWriter {
 			if (cache.has(part)) continue
 
 			const slash = part.lastIndexOf("/")
-			const rels = await relationships(`${part.slice(0, slash)}/_rels/${part.slice(slash + 1)}.rels`)
-			const map = new Map<string, string>()
+			const map = await targetsOf(await relationships(`${part.slice(0, slash)}/_rels/${part.slice(slash + 1)}.rels`))
 
-			if (rels !== undefined) {
-				const root = rels.documentElement()
+			for (const [id, target] of map) {
+				const header = /^(header|footer)\d+\.xml$/u.test(target) ? await story(`word/${target}`) : undefined
 
-				for (let child = rels.firstChildElement(root); child >= 0; child = rels.nextSiblingElement(child)) {
-					const id = rels.attribute(child, "Id") ?? ""
-					const target = rels.attribute(child, "Target") ?? ""
-					const external = rels.attribute(child, "TargetMode") === "External"
-					const name = external ? undefined : `word/${target}`
+				if (header === undefined) continue
 
-					const header = name !== undefined && /^word\/(header|footer)\d+\.xml$/u.test(name) ? await story(name) : undefined
+				const own = await targetsOf(await relationships(`word/_rels/${target}.rels`))
+				const digests = blockDigests(header, header.documentElement(), {
+					...context,
+					target: value => own.get(value) ?? `?${value}`
+				})
 
-					if (header !== undefined) {
-						// The story's own pictures by their bytes.
-						const own = new Map<string, string>()
-						const storyRels = await relationships(`word/_rels/${target}.rels`)
-
-						for (
-							let rel = storyRels === undefined ? -1 : storyRels.firstChildElement(storyRels.documentElement());
-							rel >= 0 && storyRels !== undefined;
-							rel = storyRels.nextSiblingElement(rel)
-						) {
-							const mediaName = `word/${storyRels.attribute(rel, "Target") ?? ""}`
-
-							if (/\/media\//u.test(mediaName) && media.has(mediaName)) {
-								const bytes = await media.read(mediaName)
-
-								own.set(storyRels.attribute(rel, "Id") ?? "", `media:${bytes.length}:${hash(bytes)}`)
-							}
-						}
-
-						map.set(
-							id,
-							`story:${blockDigests(header, header.documentElement(), { target: value => own.get(value) ?? value }).join("\u0002")}`
-						)
-					} else if (
-						name !== undefined &&
-						/\/media\//u.test(name) &&
-						((edited && this.edits?.parts.has(name) === true) || media.has(name))
-					) {
-						const bytes = (edited ? this.edits?.parts.get(name) : undefined) ?? (await media.read(name))
-
-						map.set(id, `media:${bytes.length}:${hash(bytes)}`)
-					} else {
-						map.set(id, `${external ? "external:" : ""}${target}`)
-					}
-				}
+				map.set(id, `story:${digests.join("\u0002")}`)
 			}
 
 			cache.set(part, map)
 		}
 
-		return part => ({ target: id => cache.get(part)?.get(id) ?? `?${id}`, style: id => names.get(id) ?? `?${id}` })
+		return part => ({ ...context, target: id => cache.get(part)?.get(id) ?? `?${id}` })
 	}
 
 	// Each note and comment id in the order of its reference; with comments, each range mark and reference as the
@@ -2749,6 +2758,23 @@ function sourceTableWords(table: SourceTable): SourceTableWords | undefined {
 	return indent === undefined && style === undefined
 		? undefined
 		: { ...(indent === undefined ? {} : { indent }), ...(style === undefined ? {} : { style }) }
+}
+
+// A table's default leading cell margin, the standard's where it states none (rowDefinition).
+function leadingMargin(document: XmlDocument, tblPr: number): number {
+	const left = childNamed(document, childNamed(document, tblPr, "tblCellMar"), "left")
+
+	return left < 0 ? 115 : Number(document.attribute(left, "w:w") ?? 0)
+}
+
+// A source table's words for its rows under the leading margin `now` instead of `was`: a \\tblindN measured to the
+// text stays at the text, one measured to the cell's edge at \\trleftN.
+function remeasured(words: SourceTableWords | undefined, was: number, now: number): SourceTableWords | undefined {
+	const indent = words?.indent
+
+	if (indent === undefined || !indent.relative || indent.value === 0 || indent.value !== was) return words
+
+	return { ...words, indent: { ...indent, value: now } }
 }
 
 // The words a table's rows, or those of tables nested in them, hold that their translation does not (SourceRow.unread).

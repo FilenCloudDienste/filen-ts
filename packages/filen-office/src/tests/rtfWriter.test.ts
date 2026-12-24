@@ -685,3 +685,134 @@ describe("RTF writer: deleted pictures", () => {
 		)
 	})
 })
+
+describe("RTF writer: headers and footers", () => {
+	const LINES = ["One", "Two", "Three"].map(word => `\\pard\\plain\\f0\\fs24 ${word} para\\par\n`).join("")
+	const lettered = (kind: "header" | "footer"): Uint8Array =>
+		latin1(
+			`{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Arial;}}\\sectd\\margl1440{\\${kind} \\pard\\plain\\f0\\fs24 Old letterhead\\par}${LINES}}`
+		)
+	const enter = async (kind: "header" | "footer"): Promise<RtfEditing> => {
+		const editing = await editRtf(lettered(kind))
+
+		expect(await editing.editor.execute({ type: `${kind}.edit` })).toBe(true)
+		expect(editing.editor.session).not.toBe(editing.session)
+
+		return editing
+	}
+	const typed = async (kind: "header" | "footer"): Promise<RtfEditing> => {
+		const editing = await enter(kind)
+		const session = editing.editor.session
+
+		expect(session.dispatch(session.state.tr.insertText("New", 1, 4))).toBe(true)
+		editing.editor.exitStory()
+		editing.session.dispatch(editing.session.state.tr.setSelection(TextSelection.create(editing.session.state.doc, 1)))
+
+		return editing
+	}
+	// The story's part in the file read again, with its relationships.
+	const storyXml = async (bytes: Uint8Array, kind: "header" | "footer"): Promise<string> => {
+		const read = await readRtf(bytes)
+
+		if (!read.ok) throw new Error(read.reason)
+
+		return Object.entries(unzipSync(read.docx))
+			.filter(([name]) => new RegExp(`^word/(?:_rels/)?${kind}\\d+\\.xml`, "u").test(name))
+			.map(([, part]) => strFromU8(part))
+			.join("")
+	}
+
+	for (const kind of ["header", "footer"] as const) {
+		it(`writes an edited ${kind} in every copy of it a changed page setup and a new section need`, async () => {
+			for (const command of [
+				{ type: "page.setup", margins: { left: 1080 } },
+				{ type: "insert.sectionBreak", kind: "nextPage" }
+			] as const) {
+				const editing = await typed(kind)
+
+				expect(await editing.editor.execute(command)).toBe(true)
+
+				const out = strFromU8((await saveRtf(editing)).bytes, true)
+
+				expect(out.split(`{\\${kind}`), command.type).toHaveLength(3)
+				expect(out.match(/New letterhead/gu), command.type).toHaveLength(2)
+				expect(out, command.type).not.toContain("Old letterhead")
+			}
+		})
+
+		it(`saves a picture, a link and a new heading style added in a ${kind}`, async () => {
+			const picture = await enter(kind)
+			const media = picture.editor.session.context.media.add(PNG)
+
+			if (media === undefined) throw new Error("no media")
+
+			expect(await picture.editor.execute({ type: "image.insert", media, altText: "Logo" })).toBe(true)
+
+			const drawn = await storyXml((await saveRtf(picture)).bytes, kind)
+
+			expect(drawn).toContain("<w:drawing>")
+			expect(drawn).toMatch(/Target="media\/[^"]+"/u)
+
+			const link = await enter(kind)
+			const session = link.editor.session
+
+			session.dispatch(session.state.tr.setSelection(TextSelection.create(session.state.doc, 1, 4)))
+			expect(await link.editor.execute({ type: "link.set", target: "https://example.com/a" })).toBe(true)
+			expect(await storyXml((await saveRtf(link)).bytes, kind)).toContain("https://example.com/a")
+
+			const heading = await enter(kind)
+
+			expect(await heading.editor.execute({ type: "style.set", style: "heading1" })).toBe(true)
+
+			const { bytes } = await saveRtf(heading)
+
+			expect(strFromU8(bytes, true)).toContain("heading 1;}")
+			expect(await storyXml(bytes, kind)).toMatch(/<w:pStyle w:val="[^"]+"\/>/u)
+		})
+	}
+})
+
+describe("RTF writer: tables a header lacks", () => {
+	const BODY = "\\pard\\plain\\f0\\fs24 First para\\par\n\\pard\\plain\\f0\\fs24 Second para\\par\n}"
+
+	it("keeps an author's name holding a replacement pattern as it is", async () => {
+		for (const name of ["Ca$$h", "A$'B", "A$&B", "A$`B"]) {
+			const editing = await editRtf(latin1(`{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Arial;}}${BODY}`))
+			const session = editing.session
+
+			editing.opened.context.identity.author = name
+			editing.opened.context.review.tracking = true
+			expect(session.dispatch(session.state.tr.insertText("New ", 1))).toBe(true)
+
+			const { bytes } = await saveRtf(editing)
+
+			expect(strFromU8(bytes, true)).toContain(`{${name};}`)
+			expect(await bodyXml(bytes)).toContain(`w:author="${name.replace("&", "&amp;").replace("'", "&apos;")}"`)
+		}
+	})
+
+	it("adds the font, colour, style and list tables in the order they refer to each other", async () => {
+		const tables = ["{\\fonttbl", "{\\colortbl", "{\\stylesheet", "{\\*\\listtable", "{\\*\\listoverridetable", "{\\*\\revtbl"]
+
+		for (const fonts of ["{\\fonttbl{\\f0 Arial;}}", ""]) {
+			const editing = await editRtf(latin1(`{\\rtf1\\ansi\\deff0${fonts}${BODY}`))
+			const session = editing.session
+
+			session.dispatch(session.state.tr.setSelection(TextSelection.create(session.state.doc, 1)))
+			expect(session.execute({ type: "style.set", style: "heading1" })).toBe(true)
+			session.dispatch(
+				session.state.tr.setSelection(TextSelection.create(session.state.doc, session.state.doc.child(0).nodeSize + 1))
+			)
+			expect(session.execute({ type: "list.bullet" })).toBe(true)
+			editing.opened.context.review.tracking = true
+			expect(session.dispatch(session.state.tr.insertText("New "))).toBe(true)
+
+			const out = strFromU8((await saveRtf(editing)).bytes, true)
+			const places = tables.map(table => out.indexOf(table))
+
+			expect(places, fonts).not.toContain(-1)
+			expect(places).toEqual([...places].sort((a, b) => a - b))
+			for (const table of tables) expect(out.split(table), table).toHaveLength(2)
+		}
+	})
+})

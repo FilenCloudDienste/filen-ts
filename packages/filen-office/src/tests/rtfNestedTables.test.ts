@@ -4,6 +4,7 @@ import { strFromU8, unzipSync } from "fflate"
 import type { Node as ProseNode } from "prosemirror-model"
 import { TextSelection } from "prosemirror-state"
 import { describe, expect, it } from "vitest"
+import type { DocxEditorCommand } from "../core/docx/edit/index"
 import { readRtf } from "../core/rtf/index"
 import { RtfWriteRefusal } from "../core/rtf/write/out"
 import { CORPUS_DIR } from "./corpusDir"
@@ -43,7 +44,7 @@ function rowCounts(xml: string): number[] {
 	return counts
 }
 
-async function execute(editing: RtfEditing, text: string, type: string): Promise<boolean> {
+async function execute(editing: RtfEditing, text: string, command: string | DocxEditorCommand): Promise<boolean> {
 	const s = editing.session
 	const cell = paragraphs(s.state.doc, true).find(({ node }) => node.textContent.includes(text))
 
@@ -51,7 +52,7 @@ async function execute(editing: RtfEditing, text: string, type: string): Promise
 
 	s.dispatch(s.state.tr.setSelection(TextSelection.create(s.state.doc, cell.pos + 1)))
 
-	return editing.editor.execute({ type } as never)
+	return editing.editor.execute(typeof command === "string" ? ({ type: command } as never) : command)
 }
 
 // As LibreOffice writes a nested table: no groups around it.
@@ -127,6 +128,27 @@ describe("RTF nested tables", () => {
 			expect(rowCounts(xml)).toEqual([1, 1])
 			expect(xml).not.toContain("N2 cell")
 			expect(strFromU8(written.bytes, true)).toContain(kept)
+		})
+	}
+
+	for (const [name, source] of [
+		["as LibreOffice writes them", BARE],
+		["as Word writes them", WORD]
+	] as const) {
+		it(`keeps the indent of a nested table ${name}, and of the table around it, as their left cell margins change`, async () => {
+			const indents = (xml: string): (string | undefined)[] => [...xml.matchAll(/<w:tblInd w:w="(-?\d+)"/gu)].map(match => match[1])
+			const before = indents(await documentXml(latin1(source)))
+
+			for (const text of ["N1", "Outer"]) {
+				const editing = await editRtf(latin1(source))
+
+				expect(await execute(editing, text, { type: "table.cellMargins", top: 0, bottom: 0, left: 200, right: 108 })).toBe(true)
+
+				const xml = await documentXml((await saveRtf(editing)).bytes)
+
+				expect(indents(xml), text).toEqual(before)
+				expect(xml.match(/<w:left w:w="200" w:type="dxa"\/>/gu), text).toHaveLength(1)
+			}
 		})
 	}
 
