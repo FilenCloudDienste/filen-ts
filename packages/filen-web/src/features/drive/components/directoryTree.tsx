@@ -22,10 +22,12 @@ import {
 	sameTreeParents,
 	treeIndexOfPath,
 	treeKeyAction,
+	treeLevelLoading,
 	treeRowPath,
 	type FlatDirectoryTree,
 	type TreeKeyAction,
 	type TreeLevels,
+	type TreeLineRow,
 	type TreeNodeRow,
 	type TreeRow
 } from "@/features/drive/lib/directoryTree.logic"
@@ -69,6 +71,10 @@ const OVERSCAN = 12
 // A row brought into the window by a key mounts on a later frame; a few are plenty.
 const FOCUS_FRAMES = 3
 const ROOT_PARENTS: readonly (string | null)[] = [null]
+const TREE_LINE_KEYS = { error: "drive:driveLoadError", offline: "common:unavailableOffline" } as const satisfies Record<
+	TreeLineRow["kind"],
+	string
+>
 
 // Indentation grows per level but stays shallow; a base inset keeps even level 1 clear of the card edge.
 function levelInset(depth: number): number {
@@ -96,7 +102,7 @@ function rowName(row: TreeRow): string {
 }
 
 export function DirectoryTree({ tree, scrollElement, onPendingChange }: DirectoryTreeProps) {
-	const { t } = useTranslation("drive")
+	const { t } = useTranslation(["drive", "common"])
 	const { onLevelLoaded, isOpen } = tree
 	// The levels observed: every open level whose parent's listing is held (observed, or already cached) joins at
 	// once, a level whose parent's listing is still loading once that arrives; shrunk as they close.
@@ -132,7 +138,7 @@ export function DirectoryTree({ tree, scrollElement, onPendingChange }: Director
 		}
 	}, [levels, onLevelLoaded])
 
-	const pending = levels.get(null)?.status !== "success" && levels.get(null)?.status !== "error"
+	const pending = treeLevelLoading(levels.get(null))
 
 	// Layout, not passive: the owner's chevron turns into a spinner before the open state first paints.
 	useLayoutEffect(() => {
@@ -150,14 +156,16 @@ export function DirectoryTree({ tree, scrollElement, onPendingChange }: Director
 	const flat = flattenDirectoryTree(levels, isOpen)
 	const activeIndex = treeIndexOfPath(flat, tree.activePath)
 
+	const first = flat.rows[0]
+
 	// The owner's chevron shows the load, so a level that turns out empty never changes the tree's height.
-	if (flat.rows.length === 0) {
+	if (first === undefined) {
 		return null
 	}
 
-	// The root level failed: a tree with no node in it would hide the line from a screen reader's focus mode.
-	if (flat.rows[0]?.kind === "error") {
-		return <p className="flex h-8 items-center ps-7 text-sm text-muted-foreground">{t("driveLoadError")}</p>
+	// The root level has no listing: a tree with no node in it would hide the line from a screen reader's focus mode.
+	if (first.kind !== "node") {
+		return <p className="flex h-8 items-center ps-7 text-sm text-muted-foreground">{t(TREE_LINE_KEYS[first.kind])}</p>
 	}
 
 	return (
@@ -195,7 +203,7 @@ interface DirectoryTreeRowsProps {
 // Owns the virtualized list, which re-renders it on every range change while scrolling; split out so those renders
 // stay here rather than reaching DirectoryTree.
 function DirectoryTreeRows({ flat, activeIndex, tree, scrollElement }: DirectoryTreeRowsProps) {
-	const { t } = useTranslation("drive")
+	const { t } = useTranslation(["drive", "common"])
 	const { rows } = flat
 	const [treeElement, setTreeElement] = useState<HTMLDivElement | null>(null)
 	// Where the tree starts within the scroll area (below the Cloud Drive row), which the rows are offset from.
@@ -394,14 +402,14 @@ function DirectoryTreeRows({ flat, activeIndex, tree, scrollElement }: Directory
 						onFocusKey={setFocusKey}
 					/>
 				) : (
-					// Presentational, not a node: this line is an error, which the arrow keys pass over.
+					// Presentational, not a node: this line says why a level has no rows, and the arrow keys pass over it.
 					<div
 						key={item.key}
 						role="none"
 						style={{ paddingInlineStart: levelInset(row.depth) + 20, transform: `translateY(${String(top)}px)` }}
 						className="absolute top-0 left-0 flex h-8 w-full items-center text-sm text-muted-foreground"
 					>
-						{t("driveLoadError")}
+						{t(TREE_LINE_KEYS[row.kind])}
 					</div>
 				)
 			})}

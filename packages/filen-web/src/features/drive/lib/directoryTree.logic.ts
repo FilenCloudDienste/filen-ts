@@ -23,15 +23,15 @@ export interface TreeNodeRow {
 	readonly setSize: number
 }
 
-// A level whose listing failed, shown as a line in that level's place.
-export interface TreeErrorRow {
-	readonly kind: "error"
+// A level with no listing to show, as a line in that level's place: its read failed, or waits for the connection.
+export interface TreeLineRow {
+	readonly kind: "error" | "offline"
 	readonly key: string
 	readonly depth: number
 	readonly parentIndex: number
 }
 
-export type TreeRow = TreeNodeRow | TreeErrorRow
+export type TreeRow = TreeNodeRow | TreeLineRow
 
 export interface FlatDirectoryTree {
 	readonly rows: readonly TreeRow[]
@@ -39,6 +39,12 @@ export interface FlatDirectoryTree {
 }
 
 export type TreeLevels = ReadonlyMap<string | null, DirectoryTreeLevel>
+
+// Whether a level's first listing is on its way; one not observed yet joins on the next render. A pending level that is
+// not fetching is paused: offline, it never resolves until the connection returns.
+export function treeLevelLoading(level: DirectoryTreeLevel | undefined): boolean {
+	return level === undefined || (level.status === "pending" && level.isFetching)
+}
 
 // A listing only ever puts a directory in one place, but two stale cache entries can each claim it (or, moved into
 // its own former child, its own ancestor): a uuid already placed is not placed again, which also ends any cycle.
@@ -53,12 +59,15 @@ function appendLevel(
 ): void {
 	const level = levels.get(parentUuid)
 
-	if (level === undefined || level.status === "pending") {
+	if (level === undefined || treeLevelLoading(level)) {
 		return
 	}
 
-	if (level.status === "error" || level.data === undefined) {
-		rows.push({ kind: "error", key: `error:${parentUuid ?? ""}`, depth, parentIndex })
+	// A read again that failed keeps the rows it has.
+	if (level.data === undefined) {
+		const kind = level.status === "pending" ? "offline" : "error"
+
+		rows.push({ kind, key: `${kind}:${parentUuid ?? ""}`, depth, parentIndex })
 
 		return
 	}
@@ -86,7 +95,7 @@ function appendLevel(
 			depth,
 			parentIndex,
 			open,
-			loading: open && (childLevel === undefined || childLevel.status === "pending"),
+			loading: open && treeLevelLoading(childLevel),
 			posInSet: position + 1,
 			setSize: children.length
 		})
@@ -121,8 +130,7 @@ export function openTreeParents(
 	// Iterates the directories it adds too.
 	for (const parent of parents) {
 		const level = levels.get(parent)
-		const children =
-			level === undefined ? (parent === null ? undefined : cached?.(parent)) : level.status === "success" ? level.data : undefined
+		const children = level === undefined ? (parent === null ? undefined : cached?.(parent)) : level.data
 
 		if (children === undefined) {
 			continue

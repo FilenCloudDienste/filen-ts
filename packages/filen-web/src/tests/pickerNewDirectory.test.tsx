@@ -22,6 +22,7 @@ vi.mock("@/lib/i18n/errorLabel", () => ({ errorLabel: () => "The server refused 
 import { narrowItem, type DriveItem } from "@/features/drive/lib/item"
 import { PickerListShell } from "@/features/drive/components/directoryPicker"
 import { usePickerNewDirectory, type UsePickerNewDirectoryParams } from "@/features/drive/hooks/usePickerNewDirectory"
+import { DIRECTORY_NOT_FOUND_PREFIX } from "@/lib/sdk/errors"
 import { cancelsOnBlur, localDraftError } from "@/features/drive/lib/pickerNewDirectory.logic"
 
 const DOCS = "docs-0000-0000-0000-000000000000"
@@ -293,6 +294,44 @@ describe("usePickerNewDirectory", () => {
 		)
 
 		expect(screen.queryByRole("button", { name: "New directory" })).toBeNull()
+	})
+
+	it("keeps the listing and the button when reading a listing again fails, unless the directory is gone", () => {
+		const picker = pickerAt({ uuid: DOCS, listing: [] })
+		const failed = (error: unknown, data: DriveItem[] | undefined) => ({
+			...picker,
+			listingQuery: { status: "error", error, data } as unknown as UseQueryResult<DriveItem[]>
+		})
+		const newDirectory = () => screen.getByRole<HTMLButtonElement>("button", { name: "New directory" })
+		const { rerender } = render(
+			<Harness
+				picker={failed(new Error("network down"), [])}
+				available
+				disabled={false}
+			/>
+		)
+
+		expect(screen.queryByTestId("listing-error")).toBeNull()
+		expect(newDirectory().disabled).toBe(false)
+
+		const blocked = [
+			failed(new Error("network down"), undefined),
+			failed({ species: "sdk", kind: "FolderNotFound", label: "", message: "" }, []),
+			failed(new Error(`${DIRECTORY_NOT_FOUND_PREFIX}${DOCS}`), [])
+		]
+
+		for (const gone of blocked) {
+			rerender(
+				<Harness
+					picker={gone}
+					available
+					disabled={false}
+				/>
+			)
+
+			expect(screen.getByTestId("listing-error")).toBeTruthy()
+			expect(newDirectory().disabled).toBe(true)
+		}
 	})
 
 	it("waits for the listing, and for the host's own work", () => {

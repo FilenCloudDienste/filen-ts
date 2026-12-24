@@ -4,7 +4,7 @@ import type { UseQueryResult } from "@tanstack/react-query"
 import { useVirtualList } from "@/lib/virtualList"
 import { ChevronRightIcon, FolderOpenIcon } from "lucide-react"
 import type { DriveItem } from "@/features/drive/lib/item"
-import { asErrorDTO } from "@/lib/sdk/errors"
+import { destinationListingError } from "@/features/drive/lib/listingError"
 import { cn, driveItemName } from "@filen/shared"
 import { DirectoryGlyph } from "@/features/drive/components/itemIcon"
 import { EmptyState } from "@/features/drive/components/emptyState"
@@ -108,6 +108,7 @@ export interface PickerLeading {
 
 export function PickerListShell({ listingQuery, noResults, filteredOutMessage, count, rowKey, renderRow, leading }: PickerListShellProps) {
 	const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null)
+	const error = destinationListingError(listingQuery)
 
 	return (
 		<div
@@ -119,10 +120,10 @@ export function PickerListShell({ listingQuery, noResults, filteredOutMessage, c
 					fetchStatus={listingQuery.fetchStatus}
 					size="md"
 				/>
-			) : listingQuery.status === "error" ? (
+			) : error !== null ? (
 				<EmptyState
 					variant="error"
-					error={asErrorDTO(listingQuery.error)}
+					error={error}
 					onRetry={() => {
 						void listingQuery.refetch()
 					}}

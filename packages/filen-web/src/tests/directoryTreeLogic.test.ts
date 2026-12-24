@@ -20,6 +20,13 @@ function resolved(...uuids: string[]): DirectoryTreeLevel {
 
 const PENDING: DirectoryTreeLevel = { status: "pending", isFetching: true, data: undefined }
 const FAILED: DirectoryTreeLevel = { status: "error", isFetching: false, data: undefined }
+// Offline, a level never listed here: its first read waits for the connection.
+const PAUSED: DirectoryTreeLevel = { status: "pending", isFetching: false, data: undefined }
+
+// A read again of a listing already held failed.
+function stale(...uuids: string[]): DirectoryTreeLevel {
+	return { ...resolved(...uuids), status: "error" }
+}
 
 // root > a > (a1, a2 > a2x), b
 const LEVELS: TreeLevels = new Map<string | null, DirectoryTreeLevel>([
@@ -81,6 +88,25 @@ describe("flattenDirectoryTree", () => {
 		])
 	})
 
+	it("keeps the rows of a level whose read again failed", () => {
+		const levels: TreeLevels = new Map([...LEVELS, [null, stale("a", "b")], ["a", stale("a1", "a2")]])
+
+		expect(flattenDirectoryTree(levels, openIn(ALL_OPEN))).toEqual(flattenDirectoryTree(LEVELS, openIn(ALL_OPEN)))
+	})
+
+	it("puts a line in the place of a level that waits for the connection, its node not loading", () => {
+		const { rows } = flattenDirectoryTree(new Map([...LEVELS, ["a", PAUSED]]), openIn(ALL_OPEN))
+
+		expect(rows.map(row => [row.kind, row.key, row.depth, row.kind === "node" && row.loading])).toEqual([
+			["node", "a", 0, false],
+			["offline", "offline:a", 1, false],
+			["node", "b", 0, false]
+		])
+		expect(flattenDirectoryTree(new Map([[null, PAUSED]]), openIn(ALL_OPEN)).rows).toEqual([
+			{ kind: "offline", key: "offline:", depth: 0, parentIndex: -1 }
+		])
+	})
+
 	it("places a directory two stale listings both claim once, ending a cycle", () => {
 		const cyclic: TreeLevels = new Map([
 			[null, resolved("a", "b")],
@@ -106,6 +132,11 @@ describe("openTreeParents", () => {
 		expect(openTreeParents(LEVELS, openIn(new Set(["a2"])))).toEqual([null])
 		expect(openTreeParents(new Map([...LEVELS, ["a", PENDING]]), openIn(ALL_OPEN))).toEqual([null, "a"])
 		expect(openTreeParents(new Map([...LEVELS, ["a", FAILED]]), openIn(ALL_OPEN))).toEqual([null, "a"])
+	})
+
+	it("keeps observing below a level whose read again failed", () => {
+		expect(openTreeParents(new Map([...LEVELS, [null, stale("a", "b")]]), openIn(ALL_OPEN))).toEqual([null, "a", "a2"])
+		expect(openTreeParents(new Map([...LEVELS, ["a", stale("a1", "a2")]]), openIn(ALL_OPEN))).toEqual([null, "a", "a2"])
 	})
 
 	it("reads a level it does not observe yet from the cache, so a held chain joins in one step", () => {

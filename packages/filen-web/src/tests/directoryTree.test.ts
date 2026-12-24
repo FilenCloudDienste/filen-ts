@@ -52,6 +52,8 @@ function resolved(data: DirectoryTreeChild[]): DirectoryTreeLevel {
 }
 
 const PENDING: DirectoryTreeLevel = { status: "pending", isFetching: true, data: undefined }
+// Offline, never listed here: the read waits for the connection.
+const PAUSED: DirectoryTreeLevel = { status: "pending", isFetching: false, data: undefined }
 
 // "docs" holds "invoices" and "insurance"; "photos" is a leaf sibling of "docs".
 const LEVELS: Record<string, DirectoryTreeLevel> = {
@@ -183,6 +185,42 @@ describe("DirectoryTree — the ARIA tree pattern", () => {
 
 		expect(screen.getByText("Couldn't load this directory").closest("[role]")).toBeNull()
 		expect(screen.queryByRole("tree")).toBeNull()
+	})
+
+	it("keeps the tree when reading its levels again fails, and reports none of them", () => {
+		const onLevelLoaded = vi.fn()
+		const failed = Object.fromEntries(Object.entries(LEVELS).map(([key, level]) => [key, { ...level, status: "error" as const }]))
+
+		renderTree({ onLevelLoaded }, failed)
+
+		expect(screen.getAllByRole("treeitem").map(row => row.textContent)).toEqual(["Docs", "Invoices", "Insurance", "Photos"])
+		expect(screen.queryByText("Couldn't load this directory")).toBeNull()
+		expect(onLevelLoaded).not.toHaveBeenCalled()
+	})
+
+	it("says a level is unavailable offline in its place instead of spinning, until its read runs", () => {
+		const { rerender } = renderTree({}, { ...LEVELS, docs: PAUSED })
+
+		expect(screen.getByText("Unavailable offline").getAttribute("role")).toBe("none")
+		expect(item("Docs").hasAttribute("aria-busy")).toBe(false)
+		expect(item("Docs").querySelector('[data-slot="spinner"]')).toBeNull()
+
+		fixture.levels = { ...LEVELS, docs: PENDING }
+		rerender(createElement(DirectoryTree, { tree: context(), scrollElement: sizedScrollArea(VIEWPORT_HEIGHT) }))
+
+		expect(screen.queryByText("Unavailable offline")).toBeNull()
+		expect(item("Docs").getAttribute("aria-busy")).toBe("true")
+	})
+
+	it("shows a root level that waits for the connection as a plain line, its owner not pending", () => {
+		const onPendingChange = vi.fn()
+
+		fixture.levels = { root: PAUSED }
+		render(createElement(DirectoryTree, { tree: context(), scrollElement: sizedScrollArea(VIEWPORT_HEIGHT), onPendingChange }))
+
+		expect(screen.getByText("Unavailable offline").closest("[role]")).toBeNull()
+		expect(screen.queryByRole("tree")).toBeNull()
+		expect(onPendingChange).not.toHaveBeenCalled()
 	})
 
 	it("toggles from a node's chevron with its parent, null at the top level, and opens a clicked node's path", () => {

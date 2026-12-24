@@ -13,7 +13,7 @@ import { stubElementSize } from "@/tests/stubElementSize"
 const COUNT = 300
 
 const { state, refetch, history } = vi.hoisted(() => ({
-	state: { query: null as null | { status: "error"; error: unknown; isFetching: boolean }, throws: false },
+	state: { query: null as null | { status: "error"; error: unknown; isFetching: boolean; data?: NoteHistory[] }, throws: false },
 	refetch: vi.fn(() => Promise.resolve()),
 	history: Array.from({ length: 300 }, (_, index): NoteHistory => ({
 		id: BigInt(index + 1),
@@ -176,6 +176,14 @@ describe("HistoryDialog failures", () => {
 		render(createElement(HistoryDialog, { note, onClose: vi.fn() }))
 
 		expect(screen.getByRole<HTMLButtonElement>("button", { name: "Try again" }).disabled).toBe(true)
+	})
+
+	it("keeps the versions it holds when reading them again fails", () => {
+		state.query = { status: "error", error: new Error("Gateway down"), isFetching: false, data: history }
+		render(createElement(HistoryDialog, { note, onClose: vi.fn() }))
+
+		expect(screen.queryByRole("alert")).toBeNull()
+		expect(screen.getAllByRole("listitem").length).toBeGreaterThan(0)
 	})
 
 	it("contains a version that cannot be rendered, with the way back to the list", () => {

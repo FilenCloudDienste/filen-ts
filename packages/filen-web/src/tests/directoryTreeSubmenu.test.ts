@@ -38,6 +38,7 @@ vi.mock("@/features/drive/queries/drive", async importOriginal => {
 import { narrowItem, type DriveItem } from "@/features/drive/lib/item"
 import { driveListingQueryKey, projectTreeChildren } from "@/features/drive/queries/drive"
 import { queryClient } from "@/queries/client"
+import { DIRECTORY_NOT_FOUND_PREFIX } from "@/lib/sdk/errors"
 import {
 	DIRECTORY_TREE_MENU_LIMIT,
 	DROPDOWN_TREE_MENU_FAMILY,
@@ -229,6 +230,45 @@ describe("DirectoryTreeSubmenu", () => {
 
 		expect(screen.getByRole("status")).toBeDefined()
 		expect(isDisabled(menuItem("Send here"))).toBe(true)
+	})
+
+	it("keeps a level's directories and its action when reading it again fails", async () => {
+		seedTree()
+		treeResults.set("root", { status: "error", error: new Error("network down"), data: projectTreeChildren([DOCS, PHOTOS]) })
+		renderGeneric()
+
+		await openSubmenu("Send")
+
+		expect(screen.getAllByRole("menuitem").map(item => item.textContent)).toEqual(["Send", "Send here", "docs", "photos"])
+		expect(isDisabled(menuItem("Send here"))).toBe(false)
+	})
+
+	it("shows the error of a level that never loaded, or that is gone, with its action disabled", async () => {
+		seedTree()
+		treeResults.set("root", { status: "error", error: new Error("network down"), data: undefined })
+		renderGeneric()
+
+		await openSubmenu("Send")
+
+		expect(isDisabled(menuItem("Couldn't load this directory"))).toBe(true)
+		expect(isDisabled(menuItem("Send here"))).toBe(true)
+
+		const gone = [
+			{ species: "sdk", kind: "FolderNotFound", label: "", message: "" },
+			new Error(`${DIRECTORY_NOT_FOUND_PREFIX}${testUuid("gone")}`)
+		]
+
+		for (const error of gone) {
+			cleanup()
+			treeResults.set("root", { status: "error", error, data: projectTreeChildren([DOCS, PHOTOS]) })
+			renderGeneric()
+
+			await openSubmenu("Send")
+
+			expect(isDisabled(menuItem("Couldn't load this directory"))).toBe(true)
+			expect(isDisabled(menuItem("Send here"))).toBe(true)
+			expect(screen.queryByRole("menuitem", { name: "docs" })).toBeNull()
+		}
 	})
 
 	it("shows a disabled 'No directories' row for an empty level", async () => {

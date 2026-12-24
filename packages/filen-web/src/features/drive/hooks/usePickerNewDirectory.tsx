@@ -3,6 +3,7 @@ import { createDirectory } from "@/features/drive/lib/actions"
 import { itemNameError } from "@/features/drive/lib/archiveHelpers"
 import { errorLabel } from "@/lib/i18n/errorLabel"
 import { useIsOnline } from "@/lib/useIsOnline"
+import { destinationListingError } from "@/features/drive/lib/listingError"
 import type { DriveItem } from "@/features/drive/lib/item"
 import type { DirectoryPicker } from "@/features/drive/hooks/useDirectoryPicker"
 import type { PickerLeading } from "@/features/drive/components/directoryPicker"
@@ -116,7 +117,9 @@ export function usePickerNewDirectory({ picker, available, disabled }: UsePicker
 	return {
 		button: offered ? (
 			<PickerNewDirectoryButton
-				disabled={disabled || shown?.pending === true || listingQuery.status !== "success"}
+				disabled={
+					disabled || shown?.pending === true || listingQuery.data === undefined || destinationListingError(listingQuery) !== null
+				}
 				onClick={() => {
 					setDraft({ parentUuid: targetUuid, name: "", pending: false, error: null })
 				}}

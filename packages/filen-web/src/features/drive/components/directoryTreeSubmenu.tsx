@@ -2,6 +2,7 @@ import { type ReactNode } from "react"
 import { useTranslation } from "react-i18next"
 import { FolderSearchIcon, type LucideIcon } from "lucide-react"
 import { useDirectoryTreeChildrenQuery } from "@/features/drive/queries/drive"
+import { destinationListingError } from "@/features/drive/lib/listingError"
 import { DirectoryGlyph } from "@/features/drive/components/itemIcon"
 import { Spinner } from "@/components/ui/spinner"
 import {
@@ -141,9 +142,12 @@ function DirectoryTreeSubmenuLevel({ target, ...actions }: DirectoryTreeActions 
 	const { Item, Separator, Sub, SubTrigger, SubContent } = actions.family
 	const ActionIcon = actions.actionIcon
 
+	const children = query.data
+	const failed = destinationListingError(query) !== null
+
 	// A target's own listing has to be in before it can be judged (the same wait the move dialog's
 	// confirm has), and this level's query is that listing.
-	const actionDisabled = query.status !== "success" || actions.isTargetDisabled(target)
+	const actionDisabled = children === undefined || failed || actions.isTargetDisabled(target)
 
 	return (
 		<>
@@ -159,17 +163,17 @@ function DirectoryTreeSubmenuLevel({ target, ...actions }: DirectoryTreeActions 
 			<Separator />
 			{query.status === "pending" && query.fetchStatus === "paused" ? (
 				<Item disabled>{t("common:unavailableOffline")}</Item>
-			) : query.status === "pending" ? (
+			) : failed ? (
+				<Item disabled>{t("driveLoadError")}</Item>
+			) : children === undefined ? (
 				<div className="flex h-7 items-center justify-center text-muted-foreground">
 					<Spinner className="size-3.5" />
 				</div>
-			) : query.status === "error" ? (
-				<Item disabled>{t("driveLoadError")}</Item>
-			) : query.data.length === 0 ? (
+			) : children.length === 0 ? (
 				<Item disabled>{t("driveTreeMenuNoDirectories")}</Item>
 			) : (
 				<>
-					{query.data.slice(0, DIRECTORY_TREE_MENU_LIMIT).map(child => {
+					{children.slice(0, DIRECTORY_TREE_MENU_LIMIT).map(child => {
 						const childTarget: DirectoryTreeTarget = { uuid: child.uuid, ancestry: [...target.ancestry, child.uuid] }
 
 						return (
@@ -193,7 +197,7 @@ function DirectoryTreeSubmenuLevel({ target, ...actions }: DirectoryTreeActions 
 							</Sub>
 						)
 					})}
-					{query.data.length > DIRECTORY_TREE_MENU_LIMIT ? (
+					{children.length > DIRECTORY_TREE_MENU_LIMIT ? (
 						<Item
 							disabled={actions.isBrowseDisabled(target)}
 							onClick={() => {

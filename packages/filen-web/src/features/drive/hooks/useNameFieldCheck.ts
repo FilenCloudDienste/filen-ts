@@ -63,7 +63,9 @@ export function useNameFieldCheck({
 	}
 
 	const holder = holderOf(trimmed)
-	const sdkError = !unchanged && checked === trimmed && nameError.data !== undefined ? nameError.data : null
+	// The query keeps the last name's answer until this one's arrives, and an empty name is never asked about.
+	const sdkError =
+		!unchanged && checked === trimmed && !nameError.isPlaceholderData && nameError.data !== undefined ? nameError.data : null
 	const error =
 		holder !== undefined
 			? t(isDirectoryItem(holder) ? "driveNameTakenByDirectory" : "driveNameTakenByFile")

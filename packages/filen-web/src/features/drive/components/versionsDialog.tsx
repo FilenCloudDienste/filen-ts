@@ -8,6 +8,7 @@ import { type FileItem, restoreVersion, deleteVersion, deleteVersions } from "@/
 import { formatDateTime } from "@/lib/formatDate"
 import { fileVersionsQueryKey, useFileVersionsQuery } from "@/features/drive/queries/drive"
 import { queryClient } from "@/queries/client"
+import { blockingQueryError } from "@/queries/blockingError"
 import { errorLabel } from "@/lib/i18n/errorLabel"
 import { runBulkActivity } from "@/lib/activity/activity"
 import { DRIVE_DELETE_VERSIONS } from "@/features/drive/lib/activity"
@@ -23,6 +24,7 @@ import { TooltipIconButton } from "@/components/ui/tooltipIconButton"
 import { Badge } from "@/components/ui/badge"
 import { Spinner } from "@/components/ui/spinner"
 import { PendingState } from "@/components/pendingState"
+import { PreviewErrorState } from "@/features/preview/components/previewErrorState"
 import { cn } from "@filen/shared"
 import { EmptyMessage } from "@/components/emptyMessage"
 import { LIST_DIALOG_CLASS } from "@/components/dialogs/listDialog"
@@ -88,7 +90,8 @@ export function VersionsDialog({ file, onClose }: VersionsDialogProps) {
 		}
 	}, [superseded, pending, onClose])
 
-	const versions = versionsQuery.status === "success" ? versionsQuery.data : []
+	const versions = versionsQuery.data ?? []
+	const loadError = blockingQueryError(versionsQuery)
 	const candidates = nonCurrentVersions(versions, file)
 	const selectedVersions = candidates.filter(version => selected.has(version.uuid))
 
@@ -227,8 +230,13 @@ export function VersionsDialog({ file, onClose }: VersionsDialogProps) {
 						size="md"
 						className="min-h-20"
 					/>
-				) : versionsQuery.status === "error" ? (
-					<p className="text-sm text-destructive">{errorLabel(versionsQuery.error)}</p>
+				) : loadError !== null ? (
+					<PreviewErrorState
+						message={errorLabel(loadError)}
+						onRetry={() => {
+							void versionsQuery.refetch()
+						}}
+					/>
 				) : candidates.length === 0 ? (
 					<EmptyMessage
 						className="p-6"

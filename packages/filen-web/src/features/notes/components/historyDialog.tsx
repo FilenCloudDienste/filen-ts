@@ -12,6 +12,7 @@ import { noteTypeIcon } from "@/features/notes/lib/icon.logic"
 import { NoteRenderBoundary } from "@/features/notes/components/noteRenderBoundary"
 import { NoteReaderByType } from "@/features/notes/components/reader/noteReaderByType"
 import { useAccountSelect } from "@/queries/account"
+import { blockingQueryError } from "@/queries/blockingError"
 import { formatDateTime } from "@/lib/formatDate"
 import { errorLabel } from "@/lib/i18n/errorLabel"
 import { useIsOnline } from "@/lib/useIsOnline"
@@ -137,14 +138,16 @@ export function HistoryDialog({ note: initialNote, onClose }: HistoryDialogProps
 			)
 		}
 
-		if (historyQuery.status === "error") {
+		const loadError = blockingQueryError(historyQuery)
+
+		if (loadError !== null) {
 			return (
 				<EmptyMessage
 					className="p-6"
 					icon={HistoryIcon}
 					role="alert"
 					title={t("noteHistoryLoadError")}
-					description={errorLabel(historyQuery.error)}
+					description={errorLabel(loadError)}
 				>
 					<Button
 						size="sm"
@@ -160,7 +163,7 @@ export function HistoryDialog({ note: initialNote, onClose }: HistoryDialogProps
 			)
 		}
 
-		const sorted = sortNoteHistory(historyQuery.data)
+		const sorted = sortNoteHistory(historyQuery.data ?? [])
 
 		if (sorted.length === 0) {
 			return (
