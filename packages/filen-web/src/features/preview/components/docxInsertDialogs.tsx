@@ -1,4 +1,4 @@
-import { useId, useState, type SubmitEvent } from "react"
+import { useId, useRef, useState, useSyncExternalStore, type RefObject, type SubmitEvent } from "react"
 import { useTranslation } from "react-i18next"
 import {
 	FIELD_CATALOGUE,
@@ -25,7 +25,9 @@ import {
 	noteSectionScopeOf,
 	type PagedEditor
 } from "@filen/office/core/docx/paged"
+import type { DocxEditorHandle } from "@filen/office/react/docx/editor"
 import { cn } from "@filen/shared"
+import { ObjectAltTextDialog } from "@/features/office/components/objectAltTextDialog"
 import type { DocxInputRequest } from "@/features/preview/components/docxEditor.logic"
 import { DocxCompareDialog } from "@/features/preview/components/docxCompareDialog"
 import {
@@ -50,7 +52,6 @@ import {
 	DocxRecipientsDialog
 } from "@/features/preview/components/docxCitationDialogs"
 import { FormDialog } from "@/components/dialogs/formDialog"
-import { InputDialog } from "@/components/dialogs/inputDialog"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Field, FieldError, FieldLabel } from "@/components/ui/field"
@@ -66,12 +67,19 @@ import { FIELD_CONTROL_CLASS } from "@/components/ui/surface"
 // a link, a symbol, a date, a table of contents, a field, bookmarks, note options, a table's size, a picture's
 // alt text, a text box's text. Each runs its command through the host (`execute`) and is done when it closes.
 
+// `keepFocus`: the focus stays in the dialog (one that stays open after a command) instead of going to the document.
+export interface DocxExecuteOptions {
+	readonly keepFocus?: boolean
+}
+
 export interface DocxInsertDialogsProps {
 	request: DocxInputRequest
 	editor: PagedEditor
 	snapshot: DocxEditorSnapshot | undefined
 	readOnly: boolean
-	execute: (command: DocxEditorCommand) => void
+	execute: (command: DocxEditorCommand, options?: DocxExecuteOptions) => void
+	// The document's view, for the dialogs that go somewhere in it.
+	handleRef?: RefObject<DocxEditorHandle | null>
 	onDone: (nonce: number) => void
 }
 
@@ -81,23 +89,27 @@ interface DialogProps {
 	// The command may run now.
 	enabled: (type: DocxEditorCommandType) => boolean
 	// Runs a command from untrusted values (parsed first; nothing runs when they do not hold).
-	run: (value: object) => boolean
+	run: (value: object, options?: DocxExecuteOptions) => boolean
 	close: () => void
 }
 
-export function DocxInsertDialogs({ request, editor, snapshot, readOnly, execute, onDone }: DocxInsertDialogsProps) {
+export function DocxInsertDialogs({ request, editor, snapshot, readOnly, execute, handleRef, onDone }: DocxInsertDialogsProps) {
 	const props: DialogProps = {
 		editor,
 		snapshot,
 		enabled: type => !readOnly && snapshot !== undefined && !snapshot.readOnly && snapshot.enabled[type],
-		run: value => {
+		run: (value, options) => {
 			const command = parseDocxEditorCommand(value)
 
 			if (command === undefined) {
 				return false
 			}
 
-			execute(command)
+			if (options === undefined) {
+				execute(command)
+			} else {
+				execute(command, options)
+			}
 
 			return true
 		},
@@ -146,7 +158,12 @@ export function DocxInsertDialogs({ request, editor, snapshot, readOnly, execute
 		case "bookmark.add":
 		case "bookmark.rename":
 		case "bookmark.delete":
-			return <BookmarkDialog {...props} />
+			return (
+				<BookmarkDialog
+					{...props}
+					handleRef={handleRef}
+				/>
+			)
 		case "note.options":
 			return <NoteOptionsDialog {...props} />
 		case "table.insert":
@@ -249,22 +266,18 @@ function AltTextDialog({ snapshot, enabled, run, close }: DialogProps) {
 	const drawing = snapshot?.context.drawing ?? null
 
 	return (
-		<InputDialog
-			open
-			pending={false}
+		<ObjectAltTextDialog
 			title={t("previewDocxAltTextTitle")}
-			body={t("previewDocxAltTextDescription")}
+			description={t("previewDocxAltTextDescription")}
 			label={t("previewDocxAltTextLabel")}
-			initialValue={drawing?.altText ?? ""}
 			submitLabel={t("previewDocxApplyAction")}
-			validate={text =>
+			cancelLabel={t("previewDocxCancelAction")}
+			initial={drawing?.altText ?? ""}
+			maxLength={10_000}
+			accepts={text =>
 				drawing !== null && enabled("drawing.altText") && parseDocxEditorCommand({ type: "drawing.altText", text }) !== undefined
 			}
-			onOpenChange={open => {
-				if (!open) {
-					close()
-				}
-			}}
+			onClose={close}
 			onSubmit={text => {
 				run({ type: "drawing.altText", text })
 				close()
@@ -412,12 +425,24 @@ function LinkDialog({ editor, snapshot, enabled, run, close }: DialogProps) {
 
 		// A link to a place has an anchor alone; a web link's anchor is the location inside its target.
 		const anchor = link?.target === null ? linkAnchor : null
-		const initial =
-			anchor === null
-				? (headings[0]?.value ?? bookmarks[0]?.value ?? "")
-				: (headingOfAnchor(editor, anchor, headings) ?? `${BOOKMARK_PLACE}${anchor}`)
 
-		return { headings, bookmarks, initial }
+		if (anchor === null) {
+			return { headings, bookmarks, initial: headings[0]?.value ?? bookmarks[0]?.value ?? "" }
+		}
+
+		// Bookmark names are case-insensitive.
+		const listed =
+			bookmarks.find(bookmark => bookmark.label.toLowerCase() === anchor.toLowerCase())?.value ??
+			headingOfAnchor(editor, anchor, headings)
+
+		if (listed !== undefined) {
+			return { headings, bookmarks, initial: listed }
+		}
+
+		// The link's own place, which the lists leave out (a hidden bookmark such as _top, one no longer there).
+		const own = { value: `${BOOKMARK_PLACE}${anchor}`, label: anchor }
+
+		return { headings, bookmarks: [...bookmarks, own], initial: own.value }
 	})
 	const [showText] = useState(() => link !== null || editor.selection().empty)
 	const [kind, setKind] = useState(link?.target === null && linkAnchor !== null ? "place" : "web")
@@ -881,20 +906,23 @@ function FieldDialog({ editor, enabled, run, close }: DialogProps) {
 
 // ---- bookmarks -------------------------------------------------------------------------------------------
 
-function BookmarkDialog({ editor, enabled, run, close }: DialogProps) {
+function BookmarkDialog({
+	editor,
+	enabled,
+	run,
+	close,
+	handleRef
+}: DialogProps & { handleRef: RefObject<DocxEditorHandle | null> | undefined }) {
 	const { t } = useTranslation("preview")
 	const [name, setName] = useState("")
 	const [selected, setSelected] = useState<string | null>(null)
-	// Bumped after each change, so the list is read again.
-	const [version, setVersion] = useState(0)
-	const [list, setList] = useState(() => docxBookmarks(editor))
-	const [listVersion, setListVersion] = useState(version)
+	// Follows the document: a change may run late (once the author's name is given). The list is kept per document.
+	const list = useSyncExternalStore(
+		listener => editor.body.session.subscribe(listener),
+		() => docxBookmarks(editor)
+	)
+	const nameRef = useRef<HTMLInputElement | null>(null)
 	const id = useId()
-
-	if (listVersion !== version) {
-		setListVersion(version)
-		setList(docxBookmarks(editor))
-	}
 
 	const trimmed = name.trim()
 	const taken = list.some(bookmark => bookmark.name.toLowerCase() === trimmed.toLowerCase())
@@ -902,8 +930,9 @@ function BookmarkDialog({ editor, enabled, run, close }: DialogProps) {
 	const error =
 		trimmed === "" ? null : !validName ? t("previewDocxBookmarkNameInvalid") : taken ? t("previewDocxBookmarkNameTaken") : null
 	const change = (value: object): void => {
-		if (run(value)) {
-			setVersion(previous => previous + 1)
+		if (run(value, { keepFocus: true })) {
+			// The button pressed is disabled by the change.
+			nameRef.current?.focus()
 			setName("")
 			setSelected(null)
 		}
@@ -916,6 +945,8 @@ function BookmarkDialog({ editor, enabled, run, close }: DialogProps) {
 			open
 			onOpenChange={open => {
 				if (!open) {
+					// The dialog kept the focus from the document after its changes.
+					handleRef?.current?.focus()
 					close()
 				}
 			}}
@@ -938,6 +969,7 @@ function BookmarkDialog({ editor, enabled, run, close }: DialogProps) {
 					<Field data-invalid={error === null ? undefined : true}>
 						<FieldLabel htmlFor={id}>{t("previewDocxBookmarkName")}</FieldLabel>
 						<Input
+							ref={nameRef}
 							id={id}
 							value={name}
 							autoFocus
@@ -975,6 +1007,8 @@ function BookmarkDialog({ editor, enabled, run, close }: DialogProps) {
 							}
 
 							editor.select({ pos: selectedBookmark.from, affinity: 1, page: 0, line: 0, atom: false })
+							handleRef?.current?.scrollToCaret()
+							handleRef?.current?.focus()
 							close()
 						}}
 					>

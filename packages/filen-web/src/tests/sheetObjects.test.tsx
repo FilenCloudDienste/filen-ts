@@ -489,6 +489,24 @@ describe("sheet objects view", () => {
 		expect(await screen.findByRole("menuitem", { name: "Edit alt text…" })).toBeDefined()
 	})
 
+	it("keeps the line breaks of a picture's alternative text", async () => {
+		const { model } = await mount()
+		const picture = await findObject("Company logo")
+		const alt = "Company logo\n\nDescription automatically generated"
+
+		act(() => {
+			selectObject(model, { sheet: 0, key: 0 })
+		})
+		fireEvent.keyDown(picture, { key: "Enter" })
+		await screen.findByRole("dialog")
+		fireEvent.change(screen.getByRole("textbox", { name: "Description" }), { target: { value: alt } })
+		fireEvent.click(screen.getByRole("button", { name: "Apply" }))
+		await waitFor(() => {
+			expect(model.getSnapshot().layout?.extensions?.drawings?.objects[0]?.alt).toBe(alt)
+		})
+		expect(screen.queryByRole("dialog")).toBeNull()
+	})
+
 	it("moves on from the last object with Tab, and back to the cells with Shift+Tab", async () => {
 		const { model, focus } = await mount()
 		const picture = await findObject("Company logo")

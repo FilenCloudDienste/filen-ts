@@ -58,6 +58,7 @@ import {
 	type SlideShape
 } from "@filen/office/react/presentation"
 import type { ShapeRef, SlideGuide } from "@filen/office/core/presentation"
+import { cn } from "@filen/shared"
 import { FormDialog } from "@/components/dialogs/formDialog"
 import {
 	DropdownMenu,
@@ -72,6 +73,7 @@ import {
 import { Field, FieldError, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
+import { FIELD_CONTROL_CLASS } from "@/components/ui/surface"
 import { Switch } from "@/components/ui/switch"
 import { RibbonButton, RibbonMenuTrigger } from "@/features/office/components/ribbon/ribbonControls"
 import { DocxChoiceField } from "@/features/preview/components/docxFields"
@@ -532,11 +534,13 @@ export function AltTextDialog({
 		>
 			<Field>
 				<FieldLabel htmlFor={descrId}>{t("previewPptxAltTextLabel")}</FieldLabel>
-				<Input
+				<textarea
 					id={descrId}
 					value={decorative ? "" : descr}
 					disabled={decorative}
 					maxLength={4096}
+					rows={4}
+					className={cn("w-full resize-y px-2.5 py-1.5 text-base leading-5 md:text-sm", FIELD_CONTROL_CLASS)}
 					onChange={event => {
 						setDescr(event.target.value)
 					}}

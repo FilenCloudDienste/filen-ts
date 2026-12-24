@@ -249,6 +249,22 @@ describe("presentation Arrange tab", () => {
 		})
 	})
 
+	it("keeps the line breaks of alt text", async () => {
+		mount(["picture", "shape"], [2])
+
+		fireEvent.click(within(commands()).getByRole("button", { name: "Alt text…" }))
+
+		const dialog = await screen.findByRole("dialog", { name: "Alt text" })
+		const descr = "Logo\n\nDescription automatically generated"
+
+		fireEvent.change(within(dialog).getByRole("textbox", { name: "Description" }), { target: { value: descr } })
+		fireEvent.click(within(dialog).getByRole("button", { name: "Apply" }))
+
+		await waitFor(() => {
+			expect(ops).toEqual([{ family: "shape", kind: "setAlt", target: { slide: ref, id: 2 }, alt: { descr } }])
+		})
+	})
+
 	it("shows a refused action's reason and keeps it unless another is chosen", async () => {
 		mount(["shape", "shape"], [3])
 

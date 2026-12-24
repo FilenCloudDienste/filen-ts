@@ -19,10 +19,10 @@ import {
 	type SheetDrawingObject,
 	type SheetObjectSource
 } from "@filen/office/react/sheet/drawings"
-import { InputDialog } from "@/components/dialogs/inputDialog"
 import { ContextMenuItem, ContextMenuSub, ContextMenuSubContent, ContextMenuSubTrigger } from "@/components/ui/context-menu"
 import { DriveFilePickerDialog } from "@/features/drive/components/driveFilePickerDialog"
 import type { DriveItem } from "@/features/drive/lib/item"
+import { ObjectAltTextDialog } from "@/features/office/components/objectAltTextDialog"
 import { BROWSER_PICTURE_CODECS, driveSource, fileSource } from "@/features/preview/lib/docxImages"
 import { isPictureFile, preparePicture, type PictureSource } from "@/features/preview/lib/docxImages.logic"
 import type { SheetBodyExtension } from "@/features/spreadsheet/components/sheetExtension"
@@ -648,20 +648,17 @@ export function useSheetObjects({
 					/>
 				)}
 				{altFor === null ? null : (
-					<InputDialog
-						open
-						pending={false}
+					<ObjectAltTextDialog
 						title={t("previewSheetObjectAltTextTitle")}
-						body={t("previewSheetObjectAltTextDescription")}
+						description={t("previewSheetObjectAltTextDescription")}
 						label={t("previewSheetObjectAltTextLabel")}
-						initialValue={altFor.alt}
-						maxLength={4000}
 						submitLabel={t("previewSheetObjectAltTextApply")}
-						validate={value => value.length <= 4000}
-						onOpenChange={open => {
-							if (!open) {
-								setAltFor(null)
-							}
+						cancelLabel={t("common:cancel")}
+						initial={altFor.alt}
+						maxLength={4000}
+						accepts={value => value.length <= 4000}
+						onClose={() => {
+							setAltFor(null)
 						}}
 						onSubmit={value => {
 							void run({ type: "drawing.alt", sheet: grid.sheet, key: altFor.key, stamp: altFor.stamp, alt: value.trim() })

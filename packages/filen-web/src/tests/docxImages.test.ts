@@ -536,6 +536,189 @@ describe("useDocxImageInsert", () => {
 		expect(toasts.error).toHaveBeenCalledWith("A picture can't be inserted here.")
 	})
 
+	// Several files at once over a document model: its pictures' media, and the caret or the picture selected. As the
+	// editor does, a picture inserted while one is selected takes its place and is selected.
+	function several(options: { selected?: boolean; needsName?: boolean; refuses?: (media: number) => boolean } = {}) {
+		let state = { doc: { pictures: options.selected === true ? [100] : ([] as number[]) } }
+		let node = options.selected === true
+		let answer: (name: string) => void = () => undefined
+		// One question for every command waiting on the author's name.
+		const name = new Promise<string>(resolve => {
+			answer = resolve
+		})
+		const listeners = new Set<() => void>()
+		let handles = 0
+		const held = new Set<number>()
+		const released: number[] = []
+		const apply = (command: DocxEditorCommand): void => {
+			if (command.type !== "image.insert" || !held.has(command.media) || options.refuses?.(command.media) === true) {
+				return
+			}
+
+			const kept = state.doc.pictures
+
+			state = { doc: { pictures: [...(node ? kept.slice(0, -1) : kept), command.media] } }
+
+			for (const listener of [...listeners]) {
+				listener()
+			}
+		}
+		const select = vi.fn((_hit: { pos: number; atom: boolean }) => {
+			node = false
+		})
+		const editor = {
+			get state() {
+				return state
+			},
+			subscribe: (listener: () => void) => {
+				listeners.add(listener)
+
+				return () => {
+					listeners.delete(listener)
+				}
+			},
+			selection: () => ({ from: 4, to: 5, anchor: 4, head: 5, empty: false, node }),
+			select
+		} as unknown as PagedEditor
+		const host = {
+			addMedia: () => {
+				handles += 1
+				held.add(handles)
+
+				return handles
+			},
+			releaseMedia: (media: number) => {
+				if (!state.doc.pictures.includes(media)) {
+					held.delete(media)
+					released.push(media)
+				}
+			}
+		} as unknown as DocxEditingHost
+		const shown =
+			options.needsName === true ? { ...snapshot(), review: { ...NO_REVIEW, tracking: true, authorNeeded: true } } : snapshot()
+		const hook = renderHook(() =>
+			useDocxImageInsert({
+				host,
+				editor,
+				handleRef: { current: null },
+				snapshot: shown,
+				readOnly: false,
+				execute: command => {
+					if (options.needsName === true) {
+						void name.then(() => {
+							apply(command)
+						})
+					} else {
+						apply(command)
+					}
+				},
+				surface: "pages",
+				inputRequest: null,
+				requestInput: vi.fn(),
+				onInputDone: vi.fn()
+			})
+		)
+
+		return {
+			hook,
+			select,
+			released,
+			pictures: () => state.doc.pictures,
+			answer: () => {
+				answer("Ann")
+			},
+			// An edit of the user's own.
+			type: () => {
+				state = { doc: { pictures: state.doc.pictures } }
+
+				for (const listener of [...listeners]) {
+					listener()
+				}
+			}
+		}
+	}
+
+	const pause = (): Promise<void> => act(() => new Promise<void>(resolve => setTimeout(resolve, 20)))
+
+	it("inserts every picture waiting on the author's name once it is given", async () => {
+		const { hook, pictures, released, answer } = several({ needsName: true })
+
+		hook.result.current.paste({ files: [picked(), picked(), picked()] })
+		await pause()
+		expect(pictures()).toEqual([])
+		answer()
+		await pause()
+
+		expect(pictures()).toEqual([1, 2, 3])
+		expect(released).toEqual([])
+	})
+
+	it("gives back every picture waiting on a name the user declined at the next edit, or as the editor closes", async () => {
+		const declined = several({ needsName: true })
+
+		declined.hook.result.current.paste({ files: [picked(), picked()] })
+		await pause()
+		declined.type()
+		await pause()
+		expect(declined.released).toEqual([1, 2])
+
+		const closed = several({ needsName: true })
+
+		closed.hook.result.current.paste({ files: [picked(), picked()] })
+		await pause()
+		closed.type()
+		closed.hook.unmount()
+		expect(closed.released).toEqual([1, 2])
+		await pause()
+		expect(closed.released).toEqual([1, 2])
+	})
+
+	it("changes the picture selected to the first of several files and puts the others after it", async () => {
+		const { hook, pictures, select } = several({ selected: true })
+
+		hook.result.current.paste({ files: [picked(), picked(), picked()] })
+		await pause()
+
+		expect(pictures()).toEqual([1, 2, 3])
+		expect(select).toHaveBeenCalledExactlyOnceWith({ pos: 5, affinity: 1, page: 0, line: 0, atom: false })
+	})
+
+	it("keeps the picture selected for a single file, and until one of several goes in", async () => {
+		const single = several({ selected: true })
+
+		single.hook.result.current.paste({ files: [picked()] })
+		await pause()
+		expect(single.pictures()).toEqual([1])
+		expect(single.select).not.toHaveBeenCalled()
+
+		const refused = several({ selected: true, refuses: media => media === 1 })
+
+		refused.hook.result.current.paste({ files: [picked(), picked(), picked()] })
+		await pause()
+		expect(refused.pictures()).toEqual([2, 3])
+		expect(refused.select).toHaveBeenCalledOnce()
+		expect(toasts.error).toHaveBeenCalledOnce()
+	})
+
+	it("reads no further file once the editor closed, and says nothing", async () => {
+		const { hook, pictures } = several()
+		const files = [picked(), picked(), picked()]
+		const [first, ...rest] = files.map(file => vi.spyOn(file, "arrayBuffer"))
+
+		hook.result.current.paste({ files })
+		hook.unmount()
+		await pause()
+
+		expect(first).toHaveBeenCalledOnce()
+
+		for (const read of rest) {
+			expect(read).not.toHaveBeenCalled()
+		}
+
+		expect(pictures()).toEqual([])
+		expect(toasts.error).not.toHaveBeenCalled()
+	})
+
 	it("refuses a dropped file over 25 MB without reading it", async () => {
 		const { hook, addMedia } = setup(true)
 		const huge = picked()

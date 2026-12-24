@@ -8,7 +8,7 @@ import type { DocxEditorHandle } from "@filen/office/react/docx/editor"
 import type { DocxInputChannelProps, DocxSurface } from "@/features/preview/components/docxEditor.logic"
 import { commandNeedsAuthor } from "@/features/preview/components/docxAuthorGate.logic"
 import { INSERT_DIALOG_INPUTS } from "@/features/preview/components/docxInsert.logic"
-import { DocxInsertDialogs } from "@/features/preview/components/docxInsertDialogs"
+import { DocxInsertDialogs, type DocxExecuteOptions } from "@/features/preview/components/docxInsertDialogs"
 import type { ClipboardContent } from "@/features/preview/lib/docxClipboard"
 import { BROWSER_PICTURE_CODECS, driveSource, fileSource } from "@/features/preview/lib/docxImages"
 import {
@@ -36,7 +36,7 @@ export interface DocxImageInsertOptions extends DocxInputChannelProps {
 	// The toolbar's snapshot (what is enabled).
 	snapshot: DocxEditorSnapshot | undefined
 	readOnly: boolean
-	execute: (command: DocxEditorCommand) => void
+	execute: (command: DocxEditorCommand, options?: DocxExecuteOptions) => void
 	surface: DocxSurface
 }
 
@@ -132,6 +132,8 @@ export function useDocxImageInsert(options: DocxImageInsertOptions): DocxImageIn
 	const fileInputRef = useRef<HTMLInputElement | null>(null)
 	const runningRef = useRef(new Set<AbortController>())
 	const waitingRef = useRef(new Set<Waiting>())
+	// Aborted when the editor closes: files not taken by then never are.
+	const openRef = useRef<AbortController | null>(null)
 	const picture = inputRequest?.type === "image.insert" ? inputRequest : null
 	const driveNonce = picture?.detail === "drive" ? picture.nonce : null
 	const deviceNonce = picture !== null && picture.detail !== "drive" ? picture.nonce : null
@@ -148,8 +150,13 @@ export function useDocxImageInsert(options: DocxImageInsertOptions): DocxImageIn
 	useEffect(() => {
 		const running = runningRef.current
 		const waiting = waitingRef.current
+		const open = new AbortController()
+
+		openRef.current = open
 
 		return () => {
+			open.abort()
+
 			for (const controller of running) {
 				controller.abort()
 			}
@@ -195,8 +202,12 @@ export function useDocxImageInsert(options: DocxImageInsertOptions): DocxImageIn
 			unsubscribe: editor.subscribe(() => {
 				if (editor.state.doc !== doc) {
 					entry.unsubscribe()
-					waitingRef.current.delete(entry)
-					settle()
+					// The edit may be another picture waiting on the same answer: this one's turn comes right after it.
+					setTimeout(() => {
+						if (waitingRef.current.delete(entry)) {
+							settle()
+						}
+					}, 0)
 				}
 			})
 		}
@@ -204,7 +215,8 @@ export function useDocxImageInsert(options: DocxImageInsertOptions): DocxImageIn
 		waitingRef.current.add(entry)
 	}
 
-	const take = (source: PictureSource, outer?: AbortSignal): Promise<boolean> =>
+	// `more`: another picture follows, which would take the place of this one if it stayed selected.
+	const take = (source: PictureSource, outer?: AbortSignal, more?: boolean): Promise<boolean> =>
 		takePicture(source, outer, {
 			running: runningRef.current,
 			refuse: refusal => {
@@ -218,6 +230,14 @@ export function useDocxImageInsert(options: DocxImageInsertOptions): DocxImageIn
 					settleLater(editor, result.settle)
 				}
 
+				if (more === true && result.status === "inserted" && editor !== undefined) {
+					const selection = editor.selection()
+
+					if (selection.node) {
+						editor.select({ pos: selection.to, affinity: 1, page: 0, line: 0, atom: false })
+					}
+				}
+
 				return result
 			},
 			firstFrame: () => {
@@ -226,8 +246,14 @@ export function useDocxImageInsert(options: DocxImageInsertOptions): DocxImageIn
 		})
 
 	const takeFiles = async (files: readonly File[]): Promise<void> => {
-		for (const file of files) {
-			await take(fileSource(file))
+		const signal = openRef.current?.signal
+
+		for (const [index, file] of files.entries()) {
+			if (signal?.aborted === true) {
+				return
+			}
+
+			await take(fileSource(file), undefined, index < files.length - 1)
 		}
 	}
 
@@ -327,6 +353,7 @@ export function useDocxImageInsert(options: DocxImageInsertOptions): DocxImageIn
 						snapshot={options.snapshot}
 						readOnly={options.readOnly}
 						execute={options.execute}
+						handleRef={options.handleRef}
 						onDone={onInputDone}
 					/>
 				)}

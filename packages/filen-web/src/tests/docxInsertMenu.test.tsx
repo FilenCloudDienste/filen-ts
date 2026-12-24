@@ -3,7 +3,7 @@
 import "@/tests/support/officeKeys"
 import type { ComponentType } from "react"
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest"
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { stubElementSize } from "@/tests/stubElementSize"
 import {
 	DOCX_EDITOR_COMMANDS,
@@ -16,7 +16,7 @@ import {
 } from "@filen/office/core/docx/edit"
 import type { PagedEditor } from "@filen/office/core/docx/paged"
 import { SMARTART_LAYOUTS } from "@filen/office/core/smartart"
-import type { DocxObjectPress } from "@filen/office/react/docx/editor"
+import type { DocxEditorHandle, DocxObjectPress } from "@filen/office/react/docx/editor"
 import { slotCommands, type DocxInputRequest } from "@/features/preview/components/docxEditor.logic"
 import { fieldChipAction, linkTarget } from "@/features/preview/components/docxInsert.logic"
 import type { DocxCommandProps } from "@/features/preview/components/docxRibbon.logic"
@@ -29,7 +29,8 @@ import "@/lib/i18n"
 const paged = vi.hoisted(() => ({
 	outline: [] as { level: number; text: string; pos: number }[],
 	bookmarks: [] as { name: string; from: number }[],
-	hidden: new Map<string, { hidden: boolean; start: string; startPos: number }>()
+	hidden: new Map<string, { hidden: boolean; start: string; startPos: number }>(),
+	listeners: new Set<() => void>()
 }))
 
 vi.mock("@filen/office/core/docx/paged", async () => ({
@@ -104,7 +105,19 @@ function renderMenu(Menu: ComponentType<DocxCommandProps>, commands = slotComman
 function fakeEditor(): PagedEditor {
 	return {
 		activeStory: 0,
-		body: { session: { story: { story: { index: 0 } }, state: { doc: { resolve: (pos: number) => ({ before: () => pos - 1 }) } } } },
+		body: {
+			session: {
+				story: { story: { index: 0 } },
+				state: { doc: { resolve: (pos: number) => ({ before: () => pos - 1 }) } },
+				subscribe: (listener: () => void) => {
+					paged.listeners.add(listener)
+
+					return () => {
+						paged.listeners.delete(listener)
+					}
+				}
+			}
+		},
 		selection: () => ({ from: 3, to: 3, anchor: 3, head: 3, empty: true, node: false }),
 		// The caret's language: none set (the date dialog then offers Word's English (United States) formats).
 		session: { state: { storedMarks: null, selection: { $from: { parent: { isTextblock: false } } } } },
@@ -520,6 +533,31 @@ describe("DocxInsertDialogs", () => {
 		expect(execute).toHaveBeenCalledWith({ type: "link.set", heading: 10, text: "Results" })
 	})
 
+	it("names the place a link goes to when it is no heading and no bookmark listed, and keeps it", () => {
+		paged.outline = [{ level: 1, text: "Results", pos: 9 }]
+		paged.bookmarks = [{ name: "Intro", from: 2 }]
+
+		const base = snapshot()
+		const edit = (anchor: string) =>
+			renderDialog("link.set", {
+				...base,
+				context: { ...base.context, link: { target: null, anchor, text: "Jump" } }
+			})
+		const hidden = edit("_top")
+
+		expect(screen.getByLabelText("Place").querySelector("[data-slot='select-value']")?.textContent).toBe("_top")
+		fireEvent.click(screen.getByRole("button", { name: "Apply" }))
+		expect(hidden.execute).toHaveBeenCalledWith({ type: "link.set", anchor: "_top", text: "Jump" })
+		cleanup()
+
+		// Bookmark names are case-insensitive.
+		const listed = edit("intro")
+
+		expect(screen.getByLabelText("Place").querySelector("[data-slot='select-value']")?.textContent).toBe("Intro")
+		fireEvent.click(screen.getByRole("button", { name: "Apply" }))
+		expect(listed.execute).toHaveBeenCalledWith({ type: "link.set", anchor: "Intro", text: "Jump" })
+	})
+
 	it("inserts a date as text in the format picked, previewed, or a field that updates automatically", () => {
 		const { execute } = renderDialog("insert.date")
 
@@ -547,14 +585,130 @@ describe("DocxInsertDialogs", () => {
 		fireEvent.change(screen.getByLabelText("Bookmark name"), { target: { value: "Summary" } })
 		// Enter adds, as the Add button does.
 		fireEvent.submit(screen.getByLabelText("Bookmark name"))
-		expect(execute).toHaveBeenCalledWith({ type: "bookmark.add", name: "Summary" })
+		expect(execute).toHaveBeenCalledWith({ type: "bookmark.add", name: "Summary" }, { keepFocus: true })
 		fireEvent.change(screen.getByLabelText("Bookmark name"), { target: { value: "Closing" } })
 		fireEvent.click(screen.getByRole("button", { name: "Add" }))
-		expect(execute).toHaveBeenLastCalledWith({ type: "bookmark.add", name: "Closing" })
+		expect(execute).toHaveBeenLastCalledWith({ type: "bookmark.add", name: "Closing" }, { keepFocus: true })
 
 		fireEvent.click(screen.getByRole("button", { name: "Intro" }))
 		fireEvent.click(screen.getByRole("button", { name: "Delete" }))
-		expect(execute).toHaveBeenLastCalledWith({ type: "bookmark.delete", name: "Intro" })
+		expect(execute).toHaveBeenLastCalledWith({ type: "bookmark.delete", name: "Intro" }, { keepFocus: true })
+	})
+
+	it("keeps the focus in the bookmark dialog after each change, in the name field", () => {
+		paged.bookmarks = [{ name: "Intro", from: 2 }]
+
+		renderDialog("bookmark.add")
+
+		const field = screen.getByLabelText<HTMLInputElement>("Bookmark name")
+
+		for (const [button, value] of [
+			["Add", "Summary"],
+			["Rename", "Start"],
+			["Delete", ""]
+		] as const) {
+			fireEvent.change(field, { target: { value } })
+
+			if (button !== "Add") {
+				fireEvent.click(screen.getByRole("button", { name: "Intro" }))
+			}
+
+			const pressed = screen.getByRole("button", { name: button })
+
+			pressed.focus()
+			expect(document.activeElement).toBe(pressed)
+			fireEvent.click(pressed)
+			expect(document.activeElement).toBe(field)
+			expect(field.value).toBe("")
+		}
+	})
+
+	it("lists a bookmark once its command ran, however late (the author's name is asked first)", () => {
+		paged.bookmarks = [{ name: "Intro", from: 2 }]
+
+		const { execute } = renderDialog("bookmark.add")
+		const field = screen.getByLabelText<HTMLInputElement>("Bookmark name")
+		const changed = (bookmarks: typeof paged.bookmarks): void => {
+			act(() => {
+				paged.bookmarks = bookmarks
+
+				for (const listener of paged.listeners) {
+					listener()
+				}
+			})
+		}
+
+		fireEvent.change(field, { target: { value: "One" } })
+		fireEvent.click(screen.getByRole("button", { name: "Add" }))
+		expect(execute).toHaveBeenCalledOnce()
+		expect(screen.queryByRole("button", { name: "One" })).toBeNull()
+		changed([...paged.bookmarks, { name: "One", from: 5 }])
+		expect(screen.getByRole("button", { name: "One" })).toBeTruthy()
+		fireEvent.change(field, { target: { value: "one" } })
+		expect(screen.getByText("A bookmark with this name already exists.")).toBeTruthy()
+
+		fireEvent.click(screen.getByRole("button", { name: "Intro" }))
+		fireEvent.click(screen.getByRole("button", { name: "Delete" }))
+		changed([{ name: "One", from: 5 }])
+		expect(screen.queryByRole("button", { name: "Intro" })).toBeNull()
+
+		cleanup()
+		expect(paged.listeners.size).toBe(0)
+	})
+
+	it("shows the bookmark gone to and gives the document the focus before the dialog closes", () => {
+		paged.bookmarks = [{ name: "Intro", from: 2 }]
+
+		const steps: string[] = []
+		const step = (name: string) => () => {
+			steps.push(name)
+		}
+		const select = vi.fn(step("select"))
+		const editor = Object.assign(fakeEditor(), { select }) as unknown as PagedEditor
+
+		render(
+			<DocxInsertDialogs
+				request={{ type: "bookmark.add", nonce: 4 }}
+				editor={editor}
+				snapshot={snapshot()}
+				readOnly={false}
+				execute={vi.fn()}
+				handleRef={{ current: { scrollToCaret: step("scroll"), focus: step("focus") } as unknown as DocxEditorHandle }}
+				onDone={step("close")}
+			/>
+		)
+		fireEvent.click(screen.getByRole("button", { name: "Intro" }))
+		fireEvent.click(screen.getByRole("button", { name: "Go to" }))
+		expect(select).toHaveBeenCalledWith({ pos: 2, affinity: 1, page: 0, line: 0, atom: false })
+		expect(steps).toEqual(["select", "scroll", "focus", "close"])
+
+		steps.length = 0
+		fireEvent.click(screen.getByRole("button", { name: "Close" }))
+		expect(steps).toEqual(["focus", "close"])
+	})
+
+	it("edits alt text with its line breaks kept", () => {
+		const base = snapshot()
+		const text = "A table\n\nDescription automatically generated"
+		const { execute, onDone } = renderDialog("drawing.altText", {
+			...base,
+			context: { ...base.context, drawing: { altText: text } as DocxEditorSnapshot["context"]["drawing"] }
+		})
+		const field = screen.getByLabelText<HTMLTextAreaElement>("Description")
+
+		expect(field.tagName).toBe("TEXTAREA")
+		expect(field.value).toBe(text)
+		expect(document.activeElement).toBe(field)
+		// Typing replaces the text there when the dialog opens; a later focus (the window's) keeps the caret.
+		expect([field.selectionStart, field.selectionEnd]).toEqual([0, text.length])
+		field.setSelectionRange(3, 3)
+		field.blur()
+		field.focus()
+		expect([field.selectionStart, field.selectionEnd]).toEqual([3, 3])
+		fireEvent.change(field, { target: { value: `${text}.` } })
+		fireEvent.click(screen.getByRole("button", { name: "Apply" }))
+		expect(execute).toHaveBeenCalledExactlyOnceWith({ type: "drawing.altText", text: `${text}.` })
+		expect(onDone).toHaveBeenCalledWith(4)
 	})
 
 	it("inserts a table of the size typed", () => {
