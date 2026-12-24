@@ -1,12 +1,15 @@
 // @vitest-environment jsdom
 
 import { isMacPlatform } from "@filen/shared/keymap"
-import { createRef } from "react"
+import { cloneElement, createRef } from "react"
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest"
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import "@/lib/i18n"
 import type { DriveItem } from "@/features/drive/lib/item"
-import type { ExportPlan, VideoEditRecipe, VideoSourceInfo } from "@/features/preview/videoEdit/types"
+import type { VideoEditRecipe } from "@/features/preview/videoEdit/types"
+import { identityVideoRecipe } from "@/features/preview/videoEdit/lib/recipe"
+import { useTransfersStore } from "@/features/transfers/store/useTransfersStore"
+import { makeTransfer } from "@/tests/fixtures/transfers"
 import { PREVIEW_ACTIONS } from "@/features/preview/lib/keymap"
 import { registerAction } from "@/lib/keymap/registry"
 import { FILTER_PRESETS } from "@/features/preview/imageEdit/lib/filters"
@@ -40,7 +43,7 @@ class FakeResizeObserver {
 	disconnect = vi.fn()
 }
 
-function mount(options: { info?: Partial<VideoSourceInfo>; planFor?: (recipe: VideoEditRecipe) => Partial<ExportPlan> } = {}) {
+function mount(options: Parameters<typeof fakeVideoEditClient>[0] = {}) {
 	const fake = fakeVideoEditClient(options)
 	const onDirtyChange = vi.fn()
 	const onExit = vi.fn()
@@ -53,7 +56,7 @@ function mount(options: { info?: Partial<VideoSourceInfo>; planFor?: (recipe: Vi
 		Promise.resolve({ status: "success", name: "clip (edited).jpg" })
 	)
 	const commandsRef = createRef<VideoEditorCommands | null>()
-	const view = render(
+	const element = (
 		<VideoEditor
 			client={fake.client}
 			info={fake.info}
@@ -68,13 +71,14 @@ function mount(options: { info?: Partial<VideoSourceInfo>; planFor?: (recipe: Vi
 			commandsRef={commandsRef}
 		/>
 	)
+	const view = render(element)
 	const root = view.container.querySelector<HTMLElement>("[data-preview-surface]")
 
 	if (root === null) {
 		throw new Error("no editor root")
 	}
 
-	return { ...fake, onDirtyChange, onExit, onSaveStarted, onSaveSettled, onCancel, onSaveFrame, commandsRef, view, root }
+	return { ...fake, onDirtyChange, onExit, onSaveStarted, onSaveSettled, onCancel, onSaveFrame, commandsRef, element, view, root }
 }
 
 function lastPlanned(plans: readonly VideoEditRecipe[]): VideoEditRecipe {
@@ -94,6 +98,23 @@ function startHandle(): HTMLElement {
 // Trims a frame off the start, which makes the editor dirty.
 function trimAFrame(): void {
 	fireEvent.keyDown(startHandle(), { key: "ArrowRight" })
+}
+
+function playhead(): HTMLVideoElement {
+	const video = document.querySelector("video")
+
+	if (video === null) {
+		throw new Error("no video")
+	}
+
+	return video
+}
+
+// The Crop tab's aspect chips shown as chosen.
+function pressedAspects(): string[] {
+	return ["Free", "Original", "Square", "16:9", "9:16", "4:3"].filter(
+		name => screen.getByRole("button", { name }).getAttribute("aria-pressed") === "true"
+	)
 }
 
 async function openSave(): Promise<HTMLElement> {
@@ -138,6 +159,21 @@ afterEach(() => {
 })
 
 describe("VideoEditor", () => {
+	it("starts with the edits its client was opened with, unsaved, and Revert drops them", async () => {
+		const initialRecipe: VideoEditRecipe = { ...identityVideoRecipe(100), keep: [{ start: 5, end: 90 }] }
+		const { plans, onDirtyChange } = mount({ initialRecipe })
+
+		expect(startHandle().getAttribute("aria-valuetext")).toBe("00:05.00")
+		expect(onDirtyChange).toHaveBeenLastCalledWith(true)
+		await waitFor(() => {
+			expect(lastPlanned(plans)).toEqual(initialRecipe)
+		})
+
+		fireEvent.click(screen.getByRole("button", { name: "Revert" }))
+		expect(startHandle().getAttribute("aria-valuetext")).toBe("00:00.00")
+		expect(onDirtyChange).toHaveBeenLastCalledWith(false)
+	})
+
 	it("marks its root as a preview surface and plans the untouched recipe", async () => {
 		const { plans, onDirtyChange } = mount()
 
@@ -213,6 +249,165 @@ describe("VideoEditor", () => {
 
 		modKey(root, "z", true)
 		expect(startHandle().getAttribute("aria-valuetext")).toBe("00:00.04")
+	})
+
+	it("keeps a text box a shorter output hides, for when the length comes back", async () => {
+		const { plans } = mount()
+
+		playhead().currentTime = 60
+		fireEvent.click(screen.getByRole("tab", { name: "Text" }))
+		fireEvent.click(screen.getByRole("button", { name: "Add text" }))
+		await waitFor(() => {
+			expect(lastPlanned(plans).text).toMatchObject([{ startSec: 60, endSec: 63 }])
+		})
+
+		fireEvent.click(screen.getByRole("tab", { name: "Speed" }))
+		fireEvent.click(screen.getByRole("button", { name: "2×" }))
+		await waitFor(() => {
+			expect(lastPlanned(plans)).toMatchObject({ speed: 2, text: [] })
+		})
+
+		fireEvent.click(screen.getByRole("button", { name: "1×" }))
+		await waitFor(() => {
+			expect(lastPlanned(plans)).toMatchObject({ speed: 1, text: [{ startSec: 60, endSec: 63 }] })
+		})
+	})
+
+	it("exports the text boxes as planned, cut to the shorter output", async () => {
+		const { exports } = mount()
+
+		playhead().currentTime = 49
+		fireEvent.click(screen.getByRole("tab", { name: "Text" }))
+		fireEvent.click(screen.getByRole("button", { name: "Add text" }))
+		fireEvent.click(screen.getByRole("tab", { name: "Speed" }))
+		fireEvent.click(screen.getByRole("button", { name: "2×" }))
+		fireEvent.click(await within(await openSave()).findByRole("button", { name: "Save" }))
+
+		expect(exports[0]?.recipe.text).toMatchObject([{ startSec: 49, endSec: 50 }])
+	})
+
+	it("takes the crop's aspect along when the picture is turned, and back on undo and redo", async () => {
+		const { root, plans } = mount()
+
+		fireEvent.click(screen.getByRole("tab", { name: "Crop" }))
+		expect(pressedAspects()).toEqual(["Free"])
+
+		fireEvent.click(screen.getByRole("button", { name: "9:16" }))
+		expect(pressedAspects()).toEqual(["9:16"])
+		fireEvent.click(screen.getByRole("button", { name: "Rotate right" }))
+		expect(pressedAspects()).toEqual(["16:9"])
+
+		modKey(root, "z")
+		expect(pressedAspects()).toEqual(["9:16"])
+		modKey(root, "z")
+		expect(pressedAspects()).toEqual(["Free"])
+		modKey(root, "z", true)
+		expect(pressedAspects()).toEqual(["9:16"])
+
+		// 3:4 is no preset of the panel's: locked, with none pressed.
+		fireEvent.click(screen.getByRole("button", { name: "4:3" }))
+		fireEvent.click(screen.getByRole("button", { name: "Rotate left" }))
+		expect(pressedAspects()).toEqual([])
+		fireEvent.click(screen.getByRole("button", { name: "Rotate left" }))
+		expect(pressedAspects()).toEqual(["4:3"])
+
+		fireEvent.click(screen.getByRole("button", { name: "Revert" }))
+		expect(pressedAspects()).toEqual(["Free"])
+		modKey(root, "z")
+		expect(pressedAspects()).toEqual(["4:3"])
+		await waitFor(() => {
+			expect(lastPlanned(plans).rotate).toBe(180)
+		})
+	})
+
+	it("never plans again for a step that changes the aspect alone", async () => {
+		const { plans } = mount()
+
+		fireEvent.click(screen.getByRole("tab", { name: "Crop" }))
+		fireEvent.click(screen.getByRole("button", { name: "9:16" }))
+		await waitFor(() => {
+			expect(lastPlanned(plans).crop).not.toBeNull()
+		})
+
+		const planned = plans.length
+
+		fireEvent.click(screen.getByRole("button", { name: "Free" }))
+		expect(pressedAspects()).toEqual(["Free"])
+		await new Promise(resolve => setTimeout(resolve, 250))
+		expect(plans).toHaveLength(planned)
+	})
+
+	it("leaves a key pressed in the Save popover to the popover", async () => {
+		const { root, plans, exports } = mount()
+
+		playhead().currentTime = 10
+		fireEvent.keyDown(root, { key: "i", code: "KeyI" })
+		playhead().currentTime = 20
+		fireEvent.keyDown(root, { key: "o", code: "KeyO" })
+		fireEvent.click(screen.getByRole("tab", { name: "Audio" }))
+		fireEvent.click(screen.getByRole("switch", { name: "Mute" }))
+		await waitFor(() => {
+			expect(lastPlanned(plans).audio.mute).toBe(true)
+		})
+
+		const chip = within(await openSave()).getByRole("button", { name: "Medium" })
+
+		chip.focus()
+		fireEvent.keyDown(chip, { key: "Backspace", code: "Backspace" })
+		modKey(chip, "z")
+		expect(screen.getByRole("button", { name: "Undo" })).toHaveProperty("disabled", false)
+		expect(screen.queryByRole("button", { name: /^Restore/ })).toBeNull()
+
+		// The browser's own Save page as stays shut, and nothing is saved.
+		const save = new KeyboardEvent("keydown", {
+			key: "S",
+			code: "KeyS",
+			shiftKey: true,
+			ctrlKey: !mac,
+			metaKey: mac,
+			bubbles: true,
+			cancelable: true
+		})
+
+		act(() => {
+			chip.dispatchEvent(save)
+		})
+		expect(save.defaultPrevented).toBe(true)
+		expect(exports).toHaveLength(0)
+		expect(lastPlanned(plans)).toMatchObject({ keep: [{ start: 0, end: 100 }], audio: { mute: true } })
+	})
+
+	it("leaves a key pressed in the changed-elsewhere question to the question", async () => {
+		const { exports } = mount()
+
+		trimAFrame()
+		fireEvent.click(await within(await openSave()).findByRole("button", { name: "Save" }))
+		await act(async () => {
+			exports[0]?.settle({ status: "remoteChanged", currentUuid: "newer" })
+			await Promise.resolve()
+		})
+
+		modKey(within(await screen.findByRole("alertdialog")).getByRole("button", { name: /copy/i }), "z")
+
+		expect(screen.getByRole("slider", { name: "Start of part 1", hidden: true }).getAttribute("aria-valuetext")).toBe("00:00.04")
+	})
+
+	it("keeps a selection made at either end inside the video", async () => {
+		const { root, plans } = mount()
+
+		playhead().currentTime = 100
+		fireEvent.keyDown(root, { key: "i", code: "KeyI" })
+		fireEvent.keyDown(root, { key: "Delete", code: "Delete" })
+		await waitFor(() => {
+			expect(lastPlanned(plans).keep).toEqual([{ start: 0, end: 99.9 }])
+		})
+
+		playhead().currentTime = 0
+		fireEvent.keyDown(root, { key: "o", code: "KeyO" })
+		fireEvent.keyDown(root, { key: "Delete", code: "Delete" })
+		await waitFor(() => {
+			expect(lastPlanned(plans).keep).toEqual([{ start: 0.1, end: 99.9 }])
+		})
 	})
 
 	it("summarises the plan in the Save popover, targets in the plan's order", async () => {
@@ -470,6 +665,85 @@ describe("VideoEditor", () => {
 		expect(toast.success).toHaveBeenCalledWith("Saved clip.mp4")
 	})
 
+	it("keeps the edits of a save that failed in the background, on its row and its toast", async () => {
+		const { exports } = mount({ transferId: "row" })
+
+		trimAFrame()
+		fireEvent.click(await within(await openSave()).findByRole("button", { name: "Save" }))
+		fireEvent.click(screen.getByRole("button", { name: "Continue in background" }))
+		useTransfersStore.setState({ transfers: [makeTransfer({ id: "row", status: "error" })] })
+		await act(async () => {
+			exports[0]?.settle({ status: "error", code: "uploadFailed" })
+			await Promise.resolve()
+		})
+
+		expect(useTransfersStore.getState().transfers[0]?.retry).toMatchObject({
+			kind: "videoExport",
+			request: { item: ITEM, name: "clip.mp4", recipe: exports[0]?.recipe, target: "inPlace" }
+		})
+		expect(toast.error).toHaveBeenCalledTimes(1)
+		expect(toast.error.mock.lastCall).toMatchObject([
+			"clip.mp4 couldn't be saved.",
+			{ description: "Uploading the saved video failed.", action: { label: "Try again" }, cancel: { label: "Open in editor" } }
+		])
+	})
+
+	it("keeps a text box the output hides with the save sent to the background, and in the editor opened from it", async () => {
+		const first = mount({ transferId: "row" })
+
+		playhead().currentTime = 60
+		fireEvent.click(screen.getByRole("tab", { name: "Text" }))
+		fireEvent.click(screen.getByRole("button", { name: "Add text" }))
+		fireEvent.click(screen.getByRole("tab", { name: "Speed" }))
+		fireEvent.click(screen.getByRole("button", { name: "2×" }))
+		fireEvent.click(await within(await openSave()).findByRole("button", { name: "Save" }))
+		fireEvent.click(screen.getByRole("button", { name: "Continue in background" }))
+		useTransfersStore.setState({ transfers: [makeTransfer({ id: "row", status: "error" })] })
+		await act(async () => {
+			first.exports[0]?.settle({ status: "error", code: "uploadFailed" })
+			await Promise.resolve()
+		})
+
+		const retry = useTransfersStore.getState().transfers[0]?.retry
+
+		if (retry?.kind !== "videoExport") {
+			throw new Error("the save was not kept")
+		}
+
+		expect(first.exports[0]?.recipe).toMatchObject({ speed: 2, text: [] })
+		expect(retry.request.recipe).toMatchObject({ speed: 2, text: [{ startSec: 60, endSec: 63 }] })
+
+		first.view.unmount()
+
+		const { plans } = mount({ initialRecipe: retry.request.recipe })
+
+		await waitFor(() => {
+			expect(lastPlanned(plans)).toMatchObject({ speed: 2, text: [] })
+		})
+
+		fireEvent.click(screen.getByRole("tab", { name: "Speed" }))
+		fireEvent.click(screen.getByRole("button", { name: "1×" }))
+		await waitFor(() => {
+			expect(lastPlanned(plans)).toMatchObject({ speed: 1, text: [{ startSec: 60, endSec: 63 }] })
+		})
+	})
+
+	it("leaves a failure in the editor to its own Retry", async () => {
+		const { exports } = mount({ transferId: "row" })
+
+		trimAFrame()
+		fireEvent.click(await within(await openSave()).findByRole("button", { name: "Save" }))
+		useTransfersStore.setState({ transfers: [makeTransfer({ id: "row", status: "error" })] })
+		await act(async () => {
+			exports[0]?.settle({ status: "error", code: "uploadFailed" })
+			await Promise.resolve()
+		})
+
+		expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy()
+		expect(useTransfersStore.getState().transfers[0]?.retry).toBeUndefined()
+		expect(toast.error).not.toHaveBeenCalled()
+	})
+
 	it("hands a finished save to the overlay and leaves", async () => {
 		const { exports, onExit, onSaveSettled } = mount()
 
@@ -549,6 +823,22 @@ describe("VideoEditor", () => {
 		expect(await screen.findByRole("dialog")).toBeTruthy()
 	})
 
+	it("exports the copy of the file the overlay names, which its props may not say yet", async () => {
+		const { commandsRef, client, plans } = mount()
+		const placed = { type: "file", data: { uuid: "video-1", parent: "elsewhere" } } as unknown as DriveItem
+
+		trimAFrame()
+		await waitFor(() => {
+			expect(lastPlanned(plans).keep[0]?.start).toBeCloseTo(0.04)
+		})
+		await act(async () => {
+			await new Promise(resolve => setTimeout(resolve, 0))
+			commandsRef.current?.saveCopy(placed)
+		})
+
+		expect(client.exportVideo).toHaveBeenCalledExactlyOnceWith(expect.anything(), "copy", expect.anything(), placed)
+	})
+
 	it("saves a copy straight from Mod+Shift+S only when the popover has nothing to say", async () => {
 		const { root, plans, exports } = mount()
 
@@ -601,6 +891,32 @@ describe("VideoEditor", () => {
 
 		await within(popover).findByText("Fast – no re-encode")
 		expect(within(popover).queryByText("Couldn't work out the save.")).toBeNull()
+	})
+
+	it("works the save out again once the file is renamed elsewhere", async () => {
+		const { client, element, view } = mount()
+
+		await waitFor(() => {
+			expect(client.plan).toHaveBeenCalledTimes(1)
+		})
+
+		const renamed = { ...ITEM }
+
+		client.plan.mockResolvedValue({ ...FAKE_PLAN, mode: "transcode" })
+		view.rerender(cloneElement(element, { item: renamed, name: "clip.mkv" }))
+		trimAFrame()
+
+		const popover = await openSave()
+
+		await within(popover).findByText("Re-encode")
+		expect(client.plan.mock.lastCall?.[1]).toBe(renamed)
+
+		// Another object of the same file under its name asks nothing.
+		const asked = client.plan.mock.calls.length
+
+		view.rerender(cloneElement(element, { item: { ...ITEM }, name: "clip.mkv" }))
+		expect(within(popover).queryByText("Working out the save…")).toBeNull()
+		expect(client.plan).toHaveBeenCalledTimes(asked)
 	})
 
 	it("shows the summary as worked out again after each edit, never the previous one", async () => {

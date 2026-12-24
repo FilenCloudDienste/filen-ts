@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react"
 import type { DriveItem } from "@/features/drive/lib/item"
-import type { VideoEditClient, VideoSourceInfo } from "@/features/preview/videoEdit/types"
+import type { VideoEditClient, VideoEditRecipe, VideoSourceInfo } from "@/features/preview/videoEdit/types"
 import { log } from "@/lib/log"
 
 // The preview overlay's video edit mode: opening a client for the file on screen, reading the source once, opening the
@@ -25,10 +25,11 @@ export function knownUnpreviewable(uuid: string): boolean {
 	return unpreviewable.has(uuid)
 }
 
-export function useVideoEditMode(createClient: (item: DriveItem) => VideoEditClient): {
+export function useVideoEditMode(createClient: (item: DriveItem, recipe?: VideoEditRecipe) => VideoEditClient): {
 	state: VideoEditState | null
 	entering: boolean
-	enter: (item: DriveItem, frozenUuid: string) => Promise<EnterVideoEditOutcome>
+	// `recipe`: the edits the editor starts with.
+	enter: (item: DriveItem, frozenUuid: string, recipe?: VideoEditRecipe) => Promise<EnterVideoEditOutcome>
 	// Stops an entry still reading its source; an open editor stays.
 	cancelEntry: () => void
 	exit: () => void
@@ -73,10 +74,10 @@ export function useVideoEditMode(createClient: (item: DriveItem) => VideoEditCli
 		setEntering(false)
 	}
 
-	const enter = async (item: DriveItem, frozenUuid: string): Promise<EnterVideoEditOutcome> => {
+	const enter = async (item: DriveItem, frozenUuid: string, recipe?: VideoEditRecipe): Promise<EnterVideoEditOutcome> => {
 		cancelEntry()
 
-		const client = createClient(item)
+		const client = recipe === undefined ? createClient(item) : createClient(item, recipe)
 
 		pending.current = client
 		setEntering(true)

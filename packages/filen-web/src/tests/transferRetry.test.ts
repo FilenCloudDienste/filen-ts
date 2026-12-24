@@ -8,10 +8,14 @@ import type { File as SdkFile, UuidStr } from "@filen/sdk-rs"
 import { narrowItem } from "@/features/drive/lib/item"
 import { plainErrorDTO } from "@/lib/sdk/errors"
 import { makeTransfer } from "@/tests/fixtures/transfers"
+import type { VideoExportRequest } from "@/features/preview/videoEdit/types"
+import { identityVideoRecipe } from "@/features/preview/videoEdit/lib/recipe"
+import { FAKE_INFO } from "@/tests/support/fakeVideoEditClient"
 import "@/lib/i18n"
 
-const { startUploads, startDownloads, retryDirectoryUploads, nativeAvailable, toast } = vi.hoisted(() => ({
+const { startUploads, startDownloads, retryDirectoryUploads, retryVideoExport, nativeAvailable, toast } = vi.hoisted(() => ({
 	retryDirectoryUploads: vi.fn(() => Promise.resolve()),
+	retryVideoExport: vi.fn(),
 	startUploads: vi.fn(() => Promise.resolve()),
 	startDownloads: vi.fn(() => Promise.resolve()),
 	nativeAvailable: vi.fn(() => false),
@@ -23,6 +27,7 @@ vi.mock("@/features/drive/lib/upload", () => ({ startUploads }))
 // The real nativeTransfers loads this; its module scope reads the upload module's deps, which the mock above leaves out.
 vi.mock("@/features/drive/lib/uploadDirectory", () => ({ startDirectoryUpload: vi.fn(), retryDirectoryUploads }))
 vi.mock("@/features/drive/lib/download", () => ({ startDownloads }))
+vi.mock("@/features/preview/videoEdit/keptExport", () => ({ retryVideoExport }))
 vi.mock("@/features/transfers/lib/nativeHost", () => ({ nativeTransfersAvailable: nativeAvailable }))
 
 import { useTransfersStore, type FailedDirectory, type Transfer } from "@/features/transfers/store/useTransfersStore"
@@ -70,6 +75,18 @@ function failedDirectory(name: string): FailedDirectory {
 
 function failedDirectoryRow(id: string, directories: FailedDirectory[]): Transfer {
 	return makeTransfer({ id, status: "error", parentUuid: PARENT, batch: RUN, retry: { kind: "directory", directories } })
+}
+
+const EXPORT: VideoExportRequest = {
+	item: ITEM,
+	name: "clip.mp4",
+	recipe: identityVideoRecipe(10),
+	info: FAKE_INFO,
+	target: "inPlace"
+}
+
+function failedExport(id: string): Transfer {
+	return makeTransfer({ id, status: "error", parentUuid: PARENT, retry: { kind: "videoExport", request: EXPORT } })
 }
 
 function ids(): string[] {
@@ -123,6 +140,17 @@ describe("retryTransfers", () => {
 		expect(startDownloads).toHaveBeenCalledExactlyOnceWith([ITEM])
 		expect(startUploads).not.toHaveBeenCalled()
 		expect(ids()).toEqual([])
+	})
+
+	it("re-runs a failed video export from its kept request, never as a file upload", () => {
+		const a = file("a")
+		const rows = [failedUpload("a", PARENT, a), failedExport("export")]
+		useTransfersStore.setState({ transfers: rows })
+
+		retryTransfers(rows)
+
+		expect(startUploads.mock.calls).toEqual([[[a], PARENT]])
+		expect(retryVideoExport).toHaveBeenCalledExactlyOnceWith(EXPORT, "export")
 	})
 
 	it("passes the restart origin through to the upload and download runners", () => {
@@ -221,9 +249,15 @@ describe("retryFailedRuns", () => {
 describe("what a row offers", () => {
 	it("Retry with a source, Upload again for an upload without one, nothing for a directory run's row", () => {
 		expect(canRetry(failedUpload("a", PARENT, file("a")))).toBe(true)
-		expect(canUploadAgain(failedUpload("a", PARENT, undefined))).toBe(true)
+		expect(canUploadAgain({ ...failedUpload("a", PARENT, undefined), native: true })).toBe(true)
 		expect(canUploadAgain(failedUpload("run-a", PARENT, undefined))).toBe(false)
 		expect(canRetry(makeTransfer({ status: "done", retry: { kind: "upload", file: file("a") } }))).toBe(false)
+	})
+
+	it("no Upload again for an upload the page made itself, a chat attachment or a video export", () => {
+		expect(canUploadAgain(failedUpload("a", PARENT, undefined))).toBe(false)
+		expect(canUploadAgain(failedExport("a"))).toBe(false)
+		expect(canRetry(failedExport("a"))).toBe(true)
 	})
 })
 

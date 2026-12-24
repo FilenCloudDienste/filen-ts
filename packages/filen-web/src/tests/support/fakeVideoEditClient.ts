@@ -1,3 +1,4 @@
+import type { DriveItem } from "@/features/drive/lib/item"
 import { vi } from "vitest"
 import type {
 	VideoSaveOutcome,
@@ -66,7 +67,13 @@ export function fakeBitmap(width = 160, height = 90): ImageBitmap {
 }
 
 export function fakeVideoEditClient(
-	options: { info?: Partial<VideoSourceInfo>; planFor?: (recipe: VideoEditRecipe) => Partial<ExportPlan> } = {}
+	options: {
+		info?: Partial<VideoSourceInfo>
+		planFor?: (recipe: VideoEditRecipe) => Partial<ExportPlan>
+		initialRecipe?: VideoEditRecipe
+		// The transfer row every export runs as.
+		transferId?: string
+	} = {}
 ) {
 	const info: VideoSourceInfo = { ...FAKE_INFO, ...options.info }
 	const exports: FakeExport[] = []
@@ -81,6 +88,7 @@ export function fakeVideoEditClient(
 		}
 	}
 	const client = {
+		...(options.initialRecipe === undefined ? {} : { initialRecipe: options.initialRecipe }),
 		loadSource: vi.fn(() => Promise.resolve(info)),
 		frameAt: vi.fn((_time: number, _recipe: VideoEditRecipe, _maxWidth: number) => Promise.resolve(fakeBitmap())),
 		stillAt: vi.fn((_time: number, _recipe: VideoEditRecipe, _maxWidth: number) => Promise.resolve(fakeBitmap())),
@@ -103,7 +111,7 @@ export function fakeVideoEditClient(
 
 			return vi.fn()
 		}),
-		plan: vi.fn((recipe: VideoEditRecipe) => {
+		plan: vi.fn((recipe: VideoEditRecipe, _current?: DriveItem) => {
 			plans.push(recipe)
 
 			return Promise.resolve({ ...FAKE_PLAN, ...options.planFor?.(recipe) })
@@ -129,7 +137,7 @@ export function fakeVideoEditClient(
 				detachToTransfer
 			})
 
-			return { done, cancel, detachToTransfer }
+			return { done, transferId: () => options.transferId ?? null, cancel, detachToTransfer }
 		}),
 		dispose: vi.fn()
 	} satisfies VideoEditClient

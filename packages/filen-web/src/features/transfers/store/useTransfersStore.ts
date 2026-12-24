@@ -3,6 +3,7 @@ import { create } from "zustand"
 import { useShallow } from "zustand/shallow"
 import type { ErrorDTO } from "@/lib/sdk/errors"
 import type { DriveItem } from "@/features/drive/lib/item"
+import type { VideoExportRequest } from "@/features/preview/videoEdit/types"
 import { clampedRatio, type DriveJobKind, type NestedPolicy, type TransferRetryState } from "@filen/shared"
 import type { DesktopTransferProgress } from "@filen/shared/desktop"
 import { withoutKey } from "@/lib/utils"
@@ -90,7 +91,9 @@ export interface Transfer {
 
 // What a failed transfer re-runs from: the browser File an upload read (a handle, never its bytes, unless the page
 // made them, a converted HEIC) into the row's parentUuid, the directories a directory upload failed on, the items a
-// download saved, or (`native`) the desktop app's row id, whose source main kept. `autoRestarted` marks the run lib/autoRestart.ts started, which is not restarted
+// download saved, (`native`) the desktop app's row id, whose source main kept, or (`videoExport`) a video edit's save as
+// it was asked for, which never restarts by itself (a whole re-encode). `autoRestarted` marks the run
+// lib/autoRestart.ts started, which is not restarted
 // again; it rides on the row's own payload, never on the shared File or DriveItem (query-cache objects a later,
 // unrelated transfer of the same item would inherit it from).
 export type TransferRetry =
@@ -98,6 +101,7 @@ export type TransferRetry =
 	| { kind: "directory"; directories: readonly FailedDirectory[]; autoRestarted?: true }
 	| { kind: "download"; items: DriveItem[]; autoRestarted?: true }
 	| { kind: "native"; id: string; autoRestarted?: true }
+	| { kind: "videoExport"; request: VideoExportRequest; autoRestarted?: never }
 
 // A directory an upload could not create or list, so that nothing below it was uploaded: what to run again for it
 // (uploadDirectory.ts's retryDirectoryUploads).

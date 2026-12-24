@@ -4,6 +4,7 @@ import type { VideoProbe } from "@filen/shared/videos"
 import type { DriveItem } from "@/features/drive/lib/item"
 import { mergeProbe } from "@/features/videos/lib/probeService.logic"
 import type { VideoEditRecipe, VideoSaveOutcome, VideoSourceInfo } from "@/features/preview/videoEdit/types"
+import { newTextOverlay } from "@/features/preview/videoEdit/lib/recipe"
 
 // client.ts's own seam: when it spins the preview worker up, what it forwards, the port it opens and cancels, plans
 // answered from the pure plan, exports run as saves (startVideoSave) that outlive the editor, the iOS decoder
@@ -39,7 +40,7 @@ vi.mock("comlink", async importOriginal => {
 })
 
 const INFO = { duration: 10, width: 1920, height: 1080, keyframes: new Float64Array([0, 2]) } as unknown as VideoSourceInfo
-const RECIPE = { keep: [{ start: 0, end: 10 }] } as unknown as VideoEditRecipe
+const RECIPE = { keep: [{ start: 0, end: 10 }], speed: 1, text: [] } as unknown as VideoEditRecipe
 const FILE = { uuid: "file-uuid", size: 123_456n, decryptedMeta: { name: "clip.mp4" } } as unknown as AnyFile
 const ITEM = { type: "file", data: FILE } as unknown as DriveItem
 const PROBE = { v: 1, container: "mp4", index: "none", durationSec: 5, video: null, audio: [] } as unknown as VideoProbe
@@ -266,6 +267,23 @@ describe("createVideoEditClient", () => {
 		client.dispose()
 	})
 
+	it("plans for the file's name as the preview shows it now, while that is the version it opened", async () => {
+		const { createVideoEditClient } = await load()
+		const client = createVideoEditClient({ item: ITEM })
+		const named = (uuid: string): DriveItem =>
+			({ ...ITEM, data: { ...ITEM.data, uuid, decryptedMeta: { name: "clip.mkv" } } }) as unknown as DriveItem
+
+		for (const [current, name] of [
+			[named(ITEM.data.uuid), "clip.mkv"],
+			[named("newer"), "clip.mp4"]
+		] as const) {
+			await client.plan(RECIPE, current)
+			expect(h.planExport.mock.lastCall?.[3]).toMatchObject({ name })
+		}
+
+		client.dispose()
+	})
+
 	it("exports as a save of the opened source and passes its outcome through", async () => {
 		const { createVideoEditClient } = await load()
 		const client = createVideoEditClient({ item: ITEM })
@@ -288,6 +306,82 @@ describe("createVideoEditClient", () => {
 
 		expect(await running.done).toEqual({ status: "remoteChanged", currentUuid: "other" })
 		client.dispose()
+	})
+
+	it("saves the file as the preview shows it now, while that is the version it opened", async () => {
+		const { createVideoEditClient } = await load()
+		// Nested in a directory the user shares: listed without a stable id.
+		const opened = { ...ITEM, type: "sharedFile", data: { ...ITEM.data, stableUUID: undefined } } as unknown as DriveItem
+		const moved = { ...ITEM, data: { ...ITEM.data, parent: "elsewhere" } } as unknown as DriveItem
+		const newer = { ...ITEM, data: { ...ITEM.data, uuid: "newer" } } as unknown as DriveItem
+		const client = createVideoEditClient({ item: opened })
+
+		for (const [current, saved] of [
+			[moved, moved],
+			[newer, opened]
+		] as const) {
+			h.startVideoSave.mockClear()
+			client.exportVideo(RECIPE, "inPlace", vi.fn(), current)
+			await flush()
+
+			expect((h.startVideoSave.mock.calls[0]?.[1] as { item: DriveItem }).item).toBe(saved)
+		}
+
+		client.dispose()
+	})
+
+	it("ends an export that threw as a failed one", async () => {
+		const { startVideoExport } = await load()
+
+		h.startVideoSave.mockImplementationOnce(() => ({
+			id: "save",
+			done: Promise.reject(new Error("no answer")),
+			cancel: vi.fn(),
+			detach: vi.fn()
+		}))
+
+		const run = startVideoExport({ item: ITEM, name: "clip.mp4", recipe: RECIPE, info: INFO, target: "inPlace" })
+
+		expect(await run.done).toEqual({ status: "error", code: "unknown" })
+	})
+
+	it("runs a kept save again without a preview worker, taking the decoder on iOS and giving it back", async () => {
+		h.ios.value = true
+
+		const { createVideoEditClient, startVideoExport } = await load()
+		const open = createVideoEditClient({ item: ITEM, recipe: RECIPE })
+
+		expect(open.initialRecipe).toBe(RECIPE)
+
+		const run = startVideoExport({ item: ITEM, name: "clip.mp4", recipe: RECIPE, info: INFO, target: "copy" })
+
+		expect(run.transferId()).toBeNull()
+		await flush()
+
+		expect(h.PreviewCtor).not.toHaveBeenCalled()
+		expect(h.startVideoSave.mock.calls[0]?.[1]).toMatchObject({ item: ITEM, recipe: RECIPE, info: INFO, target: "copy" })
+		expect(run.transferId()).toBe("save")
+		expect(open.isDecodingSuspended()).toBe(true)
+
+		saves[0]?.finish({ status: "error", code: "uploadFailed" })
+		expect(await run.done).toEqual({ status: "error", code: "uploadFailed" })
+		expect(open.isDecodingSuspended()).toBe(false)
+		open.dispose()
+	})
+
+	it("runs a kept save with its text boxes held inside the output, as the editor does", async () => {
+		const { startVideoExport } = await load()
+		const kept = {
+			...RECIPE,
+			keep: [{ start: 0, end: 10 }],
+			speed: 2,
+			text: [newTextOverlay("cut", "Cut", 4, 10), newTextOverlay("hidden", "Hidden", 6, 10)]
+		}
+
+		startVideoExport({ item: ITEM, name: "clip.mp4", recipe: kept, info: INFO, target: "copy" })
+		await flush()
+
+		expect(h.startVideoSave.mock.calls[0]?.[1]).toMatchObject({ recipe: { text: [{ id: "cut", startSec: 4, endSec: 5 }] } })
 	})
 
 	it("cancels a save, and one cancelled before it started never starts", async () => {

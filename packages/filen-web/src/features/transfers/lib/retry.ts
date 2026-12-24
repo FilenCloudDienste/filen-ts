@@ -18,15 +18,22 @@ export function canRetry(transfer: Transfer): boolean {
 	return transfer.status === "error" && (transfer.retry !== undefined || transfer.offlineItem !== undefined)
 }
 
-// A failed file upload whose File is gone (a desktop app open-in-app save, the only native upload left, reads a path
-// the page never held): the picker opens on its directory instead.
+// A failed desktop app open-in-app save, the only native upload left: it read a path the page never held, so the picker
+// opens on its directory instead. No other upload without a source can be picked again: what it sent was made by the page
+// (a video export), or picking it would leave its purpose behind (a chat attachment).
 export function canUploadAgain(transfer: Transfer): boolean {
-	return transfer.direction === "upload" && transfer.status === "error" && transfer.retry === undefined && !isDirectoryRunRow(transfer)
+	return (
+		transfer.native === true &&
+		transfer.direction === "upload" &&
+		transfer.status === "error" &&
+		transfer.retry === undefined &&
+		!isDirectoryRunRow(transfer)
+	)
 }
 
 // Re-runs the retryable file rows into the directory each went to, one run per directory, and takes them, the failed
-// directories' and the download rows out of the list. Returns the directory, download and native rows among them, for
-// the caller to start (a native row leaves the list once main re-issued it).
+// directories' and the download rows out of the list. Returns the other rows among them, for the caller to start (a
+// native row leaves the list once main re-issued it, a video export's with its new run).
 export function retryUploadRows(rows: readonly Transfer[], start: StartFileUploads): Transfer[] {
 	const uploads = new Map<string | null, File[]>()
 	const others: Transfer[] = []
@@ -37,7 +44,7 @@ export function retryUploadRows(rows: readonly Transfer[], start: StartFileUploa
 			continue
 		}
 
-		if (row.retry.kind === "native") {
+		if (row.retry.kind === "native" || row.retry.kind === "videoExport") {
 			others.push(row)
 
 			continue

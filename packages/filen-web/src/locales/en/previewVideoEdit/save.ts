@@ -93,6 +93,10 @@ export const previewVideoSave = {
 	previewVideoSaveDoneCopy: "Saved a copy of {{name}}",
 	/** Toast — an export running in the background failed; {{name}} is the file name */
 	previewVideoSaveBackgroundFailed: "{{name}} couldn't be saved.",
+	/** Toast and transfer row — button on a video that could not be saved in the background: opens it in the video editor with the same edits */
+	previewVideoSaveOpenInEditor: "Open in editor",
+	/** Toast — Open in editor was pressed while another preview or dialog is open */
+	previewVideoSaveOpenBlocked: "Close what's open first, then open the video in the editor.",
 	/** Save popover — the save is blocked: this browser cannot re-encode the video's sound (its format, a volume change or a speed change) */
 	previewVideoSaveBlockedAudio: "This browser can't re-encode this video's sound.",
 	/** Save popover — the save is blocked: these edits need the picture re-encoded, which this browser cannot do */

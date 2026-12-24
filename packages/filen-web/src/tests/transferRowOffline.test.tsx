@@ -13,6 +13,9 @@ import { TRANSFER_GROUP } from "@/features/transfers/lib/order"
 import type { Transfer } from "@/features/transfers/store/useTransfersStore"
 import { plainErrorDTO } from "@/lib/sdk/errors"
 import { makeTransfer } from "@/tests/fixtures/transfers"
+import { identityVideoRecipe } from "@/features/preview/videoEdit/lib/recipe"
+import { ARCHIVE_ITEM } from "@/tests/support/archiveJobFixtures"
+import { FAKE_INFO } from "@/tests/support/fakeVideoEditClient"
 
 function renderRow(transfer: Transfer): void {
 	render(
@@ -32,7 +35,22 @@ const retryable = makeTransfer({
 	error: plainErrorDTO("nope"),
 	retry: { kind: "upload", file: new File(["x"], "a") }
 })
-const sourceless = makeTransfer({ id: "b", status: "error", error: plainErrorDTO("nope") })
+// A desktop open-in-app save.
+const sourceless = makeTransfer({ id: "b", status: "error", error: plainErrorDTO("nope"), native: true })
+const failedExport = makeTransfer({
+	id: "c",
+	status: "error",
+	retry: {
+		kind: "videoExport",
+		request: {
+			item: ARCHIVE_ITEM,
+			name: "clip.mp4",
+			recipe: identityVideoRecipe(10),
+			info: FAKE_INFO,
+			target: "inPlace"
+		}
+	}
+})
 
 beforeEach(() => {
 	onlineManager.setOnline(true)
@@ -87,6 +105,21 @@ describe("TransferRow offline", () => {
 			expect(button.getAttribute("aria-disabled")).toBe("true")
 			expect(document.getElementById(button.getAttribute("aria-describedby") ?? "")?.textContent).toBe("Unavailable while offline")
 		}
+	})
+
+	it("a failed video export offers Retry and Open in editor, no file picker, and needs the network for both", () => {
+		renderRow(failedExport)
+
+		expect(screen.getByRole("button", { name: "Retry" }).getAttribute("aria-disabled")).toBeNull()
+		expect(screen.getByRole("button", { name: "Open in editor" }).getAttribute("aria-disabled")).toBeNull()
+		expect(screen.queryByRole("button", { name: "Upload again" })).toBeNull()
+
+		cleanup()
+		onlineManager.setOnline(false)
+		renderRow(failedExport)
+
+		expect(screen.getByRole("button", { name: "Retry" }).getAttribute("aria-disabled")).toBe("true")
+		expect(screen.getByRole("button", { name: "Open in editor" }).getAttribute("aria-disabled")).toBe("true")
 	})
 
 	it("leaves them enabled online", () => {

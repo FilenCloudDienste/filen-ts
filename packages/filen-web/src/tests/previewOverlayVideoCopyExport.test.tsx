@@ -28,7 +28,9 @@ vi.mock("@/features/drive/lib/actions", async () => ({
 	currentRootUuid: () => "00000000-0000-0000-0000-0000000000aa"
 }))
 vi.mock("@/features/photos/queries/photos", () => ({ splicePhotoSave: vi.fn() }))
-vi.mock("@/features/preview/components/mediaViewer", () => ({ MediaViewer: () => createElement("div", { "data-testid": "player" }) }))
+vi.mock("@/features/preview/components/mediaViewer", () => ({
+	MediaViewer: ({ item }: { item: DriveItem }) => createElement("div", { "data-testid": "player" }, item.data.uuid)
+}))
 vi.mock("@/features/preview/videoEdit/client", () => ({
 	createVideoEditClient: () => ({ loadSource: () => Promise.resolve({ ...FAKE_INFO, previewable: true }), dispose: vi.fn() })
 }))
@@ -57,14 +59,16 @@ registerAllActions()
 
 const UUID: SdkFile["uuid"] = "11111111-1111-1111-1111-111111111111"
 const LINEAGE: SdkFile["uuid"] = "99999999-9999-9999-9999-999999999999"
+const PARENT: SdkFile["uuid"] = "22222222-2222-2222-2222-222222222222"
+const ELSEWHERE: SdkFile["uuid"] = "44444444-4444-4444-4444-444444444444"
 const ASKED = "This file changed elsewhere"
 const DELETED = "This file was deleted elsewhere"
 
-function video(uuid: SdkFile["uuid"], name: string, stableUUID: SdkFile["stableUUID"]): DriveItem {
+function video(uuid: SdkFile["uuid"], name: string, stableUUID: SdkFile["stableUUID"], parent = PARENT): DriveItem {
 	const file: SdkFile = {
 		uuid,
 		stableUUID,
-		parent: "22222222-2222-2222-2222-222222222222",
+		parent,
 		size: 1_024n,
 		favorited: false,
 		region: "de-1",
@@ -89,7 +93,7 @@ function video(uuid: SdkFile["uuid"], name: string, stableUUID: SdkFile["stableU
 	return narrowItem(file)
 }
 
-const theirs = video("33333333-3333-3333-3333-333333333333", "theirs.mp4", LINEAGE)
+const theirs = video("33333333-3333-3333-3333-333333333333", "theirs.mp4", LINEAGE, ELSEWHERE)
 const copy = video("55555555-5555-5555-5555-555555555555", "clip (edited).mp4", "66666666-6666-6666-6666-666666666666")
 
 function props(): VideoEditorProps {
@@ -224,7 +228,7 @@ describe("PreviewOverlay: a video changed elsewhere during its export", () => {
 	})
 
 	it.each([
-		["shows the newer version", reviseElsewhere, "Save mine as copy", "theirs.mp4", 0],
+		["shows the newer version", reviseElsewhere, "Save mine as copy", "theirs.mp4", ELSEWHERE, theirs.data.uuid, 0],
 		[
 			"drops the video trashed elsewhere",
 			() => {
@@ -234,9 +238,11 @@ describe("PreviewOverlay: a video changed elsewhere during its export", () => {
 			},
 			"Save as new file",
 			"clip.mp4",
+			PARENT,
+			UUID,
 			1
 		]
-	])("%s once the copy exported in answer to the question landed", async (_, change, answer, shown, removals) => {
+	])("%s once the copy exported in answer to the question landed", async (_, change, answer, name, parent, shown, removals) => {
 		await openEditor()
 
 		const saveCopy = vi.fn()
@@ -245,9 +251,11 @@ describe("PreviewOverlay: a video changed elsewhere during its export", () => {
 		change()
 		fireEvent.click(screen.getByRole("button", { name: answer }))
 
-		expect(saveCopy).toHaveBeenCalledOnce()
+		// The file as the answer left it, before the editor renders with it: beside the newer version, under its name.
+		expect(saveCopy).toHaveBeenCalledExactlyOnceWith(video(UUID, name, LINEAGE, parent))
 		expect(onItemRemoved).not.toHaveBeenCalled()
-		expect(screen.getByRole("dialog", { name: "clip.mp4" })).toBeDefined()
+		// The edits, by now under the newer version's name.
+		expect(screen.getByTestId("video-editor").textContent).toBe(name)
 
 		const settled = props().onSaveStarted("copy")
 
@@ -257,8 +265,19 @@ describe("PreviewOverlay: a video changed elsewhere during its export", () => {
 			props().onExit()
 		})
 
-		expect(screen.getByRole("dialog", { name: shown })).toBeDefined()
+		expect((await screen.findByTestId("player")).textContent).toBe(shown)
 		expect(onItemRemoved).toHaveBeenCalledTimes(removals)
+	})
+
+	it("keeps the edits' own name when the newer version was given one of another format, which they could not be saved under", async () => {
+		await openEditor()
+
+		act(() => {
+			emitPreviewFileRevised({ item: video("33333333-3333-3333-3333-333333333333", "theirs.mkv", LINEAGE, ELSEWHERE) })
+		})
+		fireEvent.click(screen.getByRole("button", { name: "Keep mine" }))
+
+		expect(props().item).toEqual(video(UUID, "clip.mp4", LINEAGE, ELSEWHERE))
 	})
 
 	it("holds the newer version until an in-place export ends", async () => {

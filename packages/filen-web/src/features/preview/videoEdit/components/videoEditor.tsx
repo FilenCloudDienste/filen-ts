@@ -60,32 +60,29 @@ import {
 	formatTimecode,
 	frameDuration,
 	fullView,
-	revealTime,
+	pageTime,
 	snapMarks,
 	zoomView,
 	ZOOM_STEP,
 	type TimelineView
 } from "@/features/preview/videoEdit/lib/timeline.logic"
-import {
-	REFUSAL_LABELS,
-	SAVE_ERROR_LABELS,
-	savesSilently,
-	unavailableFeatures,
-	type PlanState
-} from "@/features/preview/videoEdit/lib/availability"
+import { savesSilently, unavailableFeatures, type PlanState } from "@/features/preview/videoEdit/lib/availability"
 import { isHdrSource } from "@/features/preview/videoEdit/lib/plan"
 import { repeatsWhileHeld, videoEditorKey, type EditorVideoAction } from "@/features/preview/videoEdit/lib/keys"
 import { EditorPlayback } from "@/features/preview/videoEdit/components/editorPlayback"
+import { followVideoExport } from "@/features/preview/videoEdit/keptExport"
 import { drawBitmap, FrameRequests } from "@/features/preview/videoEdit/components/frameRequests"
 import { VideoStage } from "@/features/preview/videoEdit/components/videoStage"
 import { VideoTimeline } from "@/features/preview/videoEdit/components/videoTimeline"
 import { VideoEditPanel, type VideoEditTab } from "@/features/preview/videoEdit/components/videoEditPanel"
 import { ExportBar, SavePopover, type ExportState } from "@/features/preview/videoEdit/components/videoSaveControls"
+import { PORTRAIT_OF } from "@/features/preview/imageEdit/components/editorGeometry"
 import { FILTER_PRESETS } from "@/features/preview/imageEdit/lib/filters"
 import { createHistory } from "@/lib/editHistory"
 import { Kbd } from "@/lib/keymap/kbd"
 import { isMacPlatform } from "@/lib/keymap/kbd.logic"
 import { isRecordingCombo, useBindings } from "@/lib/keymap/registry"
+import { keyForEditor } from "@/lib/keymap/dialogGuard"
 import { useEditorLayerKeys } from "@/lib/keymap/editorLayerKeys"
 import { useMediaPaused } from "@/lib/media/useMediaState"
 import { useIsOnline } from "@/lib/useIsOnline"
@@ -95,10 +92,10 @@ import { errorLabel } from "@/lib/i18n/errorLabel"
 import type { ErrorDTO } from "@/lib/sdk/errors"
 
 // The overlay's handle on the open editor: its Mod+S (preview.save) opens the Save popover; its remote-change dialog's
-// "save mine as a copy" starts the copy export; its dismissal (Escape, Back) waits while an export runs here.
+// "save mine as a copy" starts the copy export of the file as it stands then (`item`); its dismissal (Escape, Back) waits while an export runs here.
 export interface VideoEditorCommands {
 	openSave: () => void
-	saveCopy: () => void
+	saveCopy: (item: DriveItem) => void
 	exporting: () => boolean
 }
 
@@ -126,16 +123,28 @@ export interface VideoEditorProps {
 	commandsRef: RefObject<VideoEditorCommands | null>
 }
 
+// One undo step: the recipe with its text boxes as the user set them, whatever the output's length, and the ratio the
+// crop is locked to, which no save reads.
+interface EditStep {
+	recipe: VideoEditRecipe
+	aspect: AspectPreset
+}
+
 interface Snapshot {
+	step: EditStep
+	// The step's recipe with its text boxes held inside the output, the same object for as long as the step's is: what
+	// the editor shows, plans and saves.
 	recipe: VideoEditRecipe
 	canUndo: boolean
 	canRedo: boolean
 }
 
-// The newest plan answer: for which recipe and attempt (Retry asks again), what it was, and the last plan that worked
+// The newest plan answer: for which recipe, file name (its format decides what a save can write) and attempt (Retry asks
+// again), what it was, and the last plan that worked
 // out (what the controls read while the next one is worked out).
 interface Planned {
 	recipe: VideoEditRecipe
+	name: string
 	attempt: number
 	result: ExportPlan | "failed"
 	lastGood: ExportPlan | null
@@ -143,7 +152,8 @@ interface Planned {
 
 interface RunningExport {
 	handle: ReturnType<VideoEditClient["exportVideo"]>
-	// Hands the export to a transfer and tells its end by a toast.
+	// Hands the export to a transfer: its end is told by a toast, wherever the user is by then, and a failure keeps the
+	// edits (keptExport.ts).
 	toBackground: () => void
 }
 
@@ -209,10 +219,17 @@ export function VideoEditor(props: VideoEditorProps) {
 	const timecodeRef = useRef<HTMLSpanElement | null>(null)
 	const canvasRef = useRef<HTMLCanvasElement | null>(null)
 	const loupeRef = useRef<HTMLCanvasElement | null>(null)
-	const { client, info } = props
+	const { client, info, name } = props
 	const duration = info.duration
-	const [history] = useState(() => createHistory(identityVideoRecipe(duration)))
-	const [snapshot, setSnapshot] = useState<Snapshot>(() => ({ recipe: history.current, canUndo: false, canRedo: false }))
+	const [history] = useState(() =>
+		createHistory<EditStep>({ recipe: client.initialRecipe ?? identityVideoRecipe(duration), aspect: "free" })
+	)
+	const [snapshot, setSnapshot] = useState<Snapshot>(() => ({
+		step: history.current,
+		recipe: clampTexts(history.current.recipe),
+		canUndo: false,
+		canRedo: false
+	}))
 	const [playback] = useState(() => new EditorPlayback())
 	const [frames] = useState(() => new FrameRequests(client))
 	const [video, setVideo] = useState<HTMLVideoElement | null>(null)
@@ -222,7 +239,6 @@ export function VideoEditor(props: VideoEditorProps) {
 	const [selection, setSelection] = useState<TimeRange | null>(null)
 	const [splits, setSplits] = useState<readonly number[]>([])
 	const [loop, setLoop] = useState(false)
-	const [aspect, setAspect] = useState<AspectPreset>("free")
 	const [selectedText, setSelectedText] = useState<string | null>(null)
 	const [planned, setPlanned] = useState<Planned | null>(null)
 	const [planAttempt, setPlanAttempt] = useState(0)
@@ -248,11 +264,12 @@ export function VideoEditor(props: VideoEditorProps) {
 	// An export holds the decoder (iOS): frames, filter thumbnails and filmstrip tiles are not asked for meanwhile.
 	const [decodingSuspended, setDecodingSuspended] = useState(() => client.isDecodingSuspended())
 	const recipe = snapshot.recipe
+	const aspect = snapshot.step.aspect
 	const exporting = exportState?.status === "running"
 	const dirty = !isIdentityVideoRecipe(recipe, duration)
 	// The plan for the recipe on screen, or that it is still being worked out (or failed to be): a save never runs on
-	// an older recipe's plan.
-	const planCurrent = planned?.recipe === recipe && planned.attempt === planAttempt
+	// an older recipe's plan, or on one for a name the file no longer has.
+	const planCurrent = planned?.recipe === recipe && planned.name === name && planned.attempt === planAttempt
 	const planState: PlanState = !planCurrent
 		? { status: "planning" }
 		: planned.result === "failed"
@@ -277,27 +294,36 @@ export function VideoEditor(props: VideoEditorProps) {
 	})
 
 	const sync = (): void => {
-		setSnapshot({ recipe: history.current, canUndo: history.canUndo, canRedo: history.canRedo })
+		const { current: step, canUndo, canRedo } = history
+
+		setSnapshot(previous => ({
+			step,
+			recipe: previous.step.recipe === step.recipe ? previous.recipe : clampTexts(step.recipe),
+			canUndo,
+			canRedo
+		}))
 	}
 
-	const commit = (next: VideoEditRecipe, coalesceKey?: string): void => {
+	const commit = (next: VideoEditRecipe, nextAspect: AspectPreset, coalesceKey?: string): void => {
 		if (exporting) {
 			return
 		}
 
-		const clamped = clampTexts(next)
+		const current = history.current
+		const sameRecipe = deepEqual(next, current.recipe)
 
 		// A choice that changes nothing is no step and keeps the redo steps.
-		if (deepEqual(clamped, history.current)) {
+		if (sameRecipe && nextAspect === current.aspect) {
 			return
 		}
 
-		history.push(clamped, coalesceKey)
+		// A step of the aspect alone keeps the recipe object, so nothing is planned again.
+		history.push({ recipe: sameRecipe ? current.recipe : next, aspect: nextAspect }, coalesceKey)
 		sync()
 	}
 
 	const change = (update: (current: VideoEditRecipe) => VideoEditRecipe, coalesceKey?: string): void => {
-		commit(update(history.current), coalesceKey)
+		commit(update(history.current.recipe), history.current.aspect, coalesceKey)
 	}
 
 	const undo = (): void => {
@@ -316,9 +342,8 @@ export function VideoEditor(props: VideoEditorProps) {
 
 	const revert = (): void => {
 		setSelection(null)
-		setAspect("free")
 		setSelectedText(null)
-		commit(identityVideoRecipe(duration))
+		commit(identityVideoRecipe(duration), "free")
 	}
 
 	// ---- Playback. ----
@@ -369,7 +394,7 @@ export function VideoEditor(props: VideoEditorProps) {
 
 			if (!playback.paused) {
 				const current = latestView.current
-				const next = revealTime(current, time, duration)
+				const next = pageTime(current, time, duration)
 
 				if (next !== current) {
 					setView(next)
@@ -400,7 +425,7 @@ export function VideoEditor(props: VideoEditorProps) {
 			return
 		}
 
-		frames.request(time, stageRecipe(history.current, mode), width, bitmap => {
+		frames.request(time, stageRecipe(clampTexts(history.current.recipe), mode), width, bitmap => {
 			drawBitmap(canvas, bitmap)
 			canvas.setAttribute("data-ready", "")
 			drawBitmap(loupeRef.current, bitmap)
@@ -415,20 +440,28 @@ export function VideoEditor(props: VideoEditorProps) {
 
 	// ---- The plan (what a save would do), asked once the edits rest. ----
 
+	const latestItem = useLatestRef(props.item)
+
 	useEffect(() => {
 		let alive = true
 		const timer = window.setTimeout(() => {
-			client.plan(recipe).then(
+			client.plan(recipe, latestItem.current).then(
 				next => {
 					if (alive) {
-						setPlanned({ recipe, attempt: planAttempt, result: next, lastGood: next })
+						setPlanned({ recipe, name, attempt: planAttempt, result: next, lastGood: next })
 					}
 				},
 				(error: unknown) => {
 					log.warn("video-edit", "planning the export failed", error)
 
 					if (alive) {
-						setPlanned(previous => ({ recipe, attempt: planAttempt, result: "failed", lastGood: previous?.lastGood ?? null }))
+						setPlanned(previous => ({
+							recipe,
+							name,
+							attempt: planAttempt,
+							result: "failed",
+							lastGood: previous?.lastGood ?? null
+						}))
 					}
 				}
 			)
@@ -438,7 +471,7 @@ export function VideoEditor(props: VideoEditorProps) {
 			alive = false
 			window.clearTimeout(timer)
 		}
-	}, [client, recipe, planAttempt])
+	}, [client, recipe, name, planAttempt, latestItem])
 
 	const onDirtyChange = useLatestRef(props.onDirtyChange)
 
@@ -593,8 +626,8 @@ export function VideoEditor(props: VideoEditorProps) {
 	}
 
 	// Whether the export started: offline, with nothing to save, before the plan for these edits landed, or with the
-	// target not offered or blocked, it does not.
-	const startExport = (target: VideoSaveTarget): boolean => {
+	// target not offered or blocked, it does not. `item`: the file, where the overlay changed it since this render.
+	const startExport = (target: VideoSaveTarget, item = props.item): boolean => {
 		if (running.current !== null || !online || !dirty || !plan?.targets.includes(target) || plan.blockers.length > 0) {
 			return false
 		}
@@ -606,23 +639,21 @@ export function VideoEditor(props: VideoEditorProps) {
 		lastPercent.current = -1
 		setExportState({ status: "running", fraction: 0, etaSeconds: null })
 
-		const handle = client.exportVideo(history.current, target, progressOf)
-		const done = handle.done.catch((error: unknown): VideoSaveOutcome => {
-			log.error("video-edit", "the export failed", error)
-
-			return { status: "error", code: "unknown" }
-		})
+		const handle = client.exportVideo(recipe, target, progressOf, item)
 
 		running.current = {
 			handle,
 			toBackground: () => {
-				followInBackground(done, target)
+				followVideoExport(
+					{ item, name: props.name, recipe: snapshot.step.recipe, info, target, saveStarted: props.onSaveStarted },
+					handle
+				)
 			}
 		}
 		// Told whatever happens to the editor meanwhile: the overlay judges versions saved elsewhere against it.
 		const settled = props.onSaveStarted(target)
 
-		void done.then(outcome => {
+		void handle.done.then(outcome => {
 			settled(outcome.status === "done" ? outcome.item : null)
 			settle(handle, target, outcome)
 		})
@@ -632,30 +663,10 @@ export function VideoEditor(props: VideoEditorProps) {
 
 	// An export that cannot start now opens the Save popover instead, which says why (offline, a blocker) or waits for
 	// the plan: never a press that does nothing.
-	const exportOrOpenSave = (target: VideoSaveTarget): void => {
-		if (!startExport(target)) {
+	const exportOrOpenSave = (target: VideoSaveTarget, item?: DriveItem): void => {
+		if (!startExport(target, item)) {
 			openSave(target)
 		}
-	}
-
-	// The export goes on as a transfer; its end is told by a toast, wherever the user is by then.
-	const followInBackground = (done: Promise<VideoSaveOutcome>, target: VideoSaveTarget): void => {
-		const name = props.name
-
-		void done.then(outcome => {
-			if (outcome.status === "done") {
-				toast.success(t(target === "copy" ? "previewVideoSaveDoneCopy" : "previewVideoSaveDone", { name }))
-			} else if (outcome.status === "error") {
-				toast.error(
-					t("previewVideoSaveBackgroundFailed", { name }),
-					outcome.code === "unknown" ? undefined : { description: t(SAVE_ERROR_LABELS[outcome.code]) }
-				)
-			} else if (outcome.status === "refused") {
-				toast.error(t("previewVideoSaveBackgroundFailed", { name }), { description: t(REFUSAL_LABELS[outcome.reason]) })
-			} else if (outcome.status === "remoteChanged") {
-				toast.error(t("previewVideoSaveBackgroundFailed", { name }), { description: t("previewRemoteChangedTitle") })
-			}
-		})
 	}
 
 	const continueInBackground = (): void => {
@@ -702,13 +713,13 @@ export function VideoEditor(props: VideoEditorProps) {
 		}
 
 		const time = playback.time
-		const full = croppedSize(history.current, { width: info.width, height: info.height })
+		const full = croppedSize(recipe, { width: info.width, height: info.height })
 
 		savingFrameRef.current = true
 		setSavingFrame(true)
 		playback.pause()
 		void client
-			.stillAt(time, history.current, full.width)
+			.stillAt(time, recipe, full.width)
 			.then(async bitmap => {
 				let blob: Blob
 
@@ -768,8 +779,8 @@ export function VideoEditor(props: VideoEditorProps) {
 		openSave: () => {
 			openSave(null)
 		},
-		saveCopy: () => {
-			exportOrOpenSave("copy")
+		saveCopy: (item: DriveItem) => {
+			exportOrOpenSave("copy", item)
 		},
 		exporting: () => running.current !== null
 	})
@@ -780,8 +791,8 @@ export function VideoEditor(props: VideoEditorProps) {
 			openSave: () => {
 				commands.current.openSave()
 			},
-			saveCopy: () => {
-				commands.current.saveCopy()
+			saveCopy: item => {
+				commands.current.saveCopy(item)
 			},
 			exporting: () => commands.current.exporting()
 		}
@@ -800,35 +811,36 @@ export function VideoEditor(props: VideoEditorProps) {
 			return
 		}
 
-		const next = removeSection(history.current.keep, current, duration)
+		const next = removeSection(history.current.recipe.keep, current, duration)
 
 		if (next !== null) {
-			commit({ ...history.current, keep: next })
+			commit({ ...history.current.recipe, keep: next }, history.current.aspect)
 			setSelection(null)
 			setLoop(false)
 		}
 	}
 
+	// A mark at either end of the video leaves room for the shortest selection inside it.
 	const setIn = (): void => {
-		const time = playback.time
+		const time = Math.max(0, Math.min(playback.time, duration - MIN_KEEP_SECONDS))
 		const end = selection !== null && selection.end > time + MIN_KEEP_SECONDS ? selection.end : null
-		const range = history.current.keep[keepIndexAt(history.current.keep, time)]
+		const range = recipe.keep[keepIndexAt(recipe.keep, time)]
 
-		setSelection({ start: time, end: end ?? Math.max(time + MIN_KEEP_SECONDS, range?.end ?? duration) })
+		setSelection({ start: time, end: Math.min(duration, end ?? Math.max(time + MIN_KEEP_SECONDS, range?.end ?? duration)) })
 	}
 
 	const setOut = (): void => {
-		const time = playback.time
+		const time = Math.min(duration, Math.max(playback.time, MIN_KEEP_SECONDS))
 		const start = selection !== null && selection.start < time - MIN_KEEP_SECONDS ? selection.start : null
-		const range = history.current.keep[keepIndexAt(history.current.keep, time)]
+		const range = recipe.keep[keepIndexAt(recipe.keep, time)]
 
-		setSelection({ start: start ?? Math.min(time - MIN_KEEP_SECONDS, range?.start ?? 0), end: time })
+		setSelection({ start: Math.max(0, start ?? Math.min(time - MIN_KEEP_SECONDS, range?.start ?? 0)), end: time })
 	}
 
 	const split = (): void => {
 		const time = playback.time
 
-		if (keepIndexAt(history.current.keep, time) !== -1 && !splits.includes(time)) {
+		if (keepIndexAt(recipe.keep, time) !== -1 && !splits.includes(time)) {
 			setSplits([...splits, time].sort((a, b) => a - b))
 		}
 	}
@@ -838,11 +850,12 @@ export function VideoEditor(props: VideoEditorProps) {
 	}
 
 	const handleAspect = (next: AspectPreset): void => {
-		setAspect(next)
+		const current = history.current.recipe
 
-		if (next !== "free") {
-			change(current => ({ ...current, crop: aspectCrop(next, { width: info.width, height: info.height }, current.rotate) }))
-		}
+		commit(
+			next === "free" ? current : { ...current, crop: aspectCrop(next, { width: info.width, height: info.height }, current.rotate) },
+			next
+		)
 	}
 
 	const handleCrop = (shown: NormalisedRect, coalesceKey: string | undefined): void => {
@@ -860,7 +873,7 @@ export function VideoEditor(props: VideoEditorProps) {
 
 	const addText = (): void => {
 		const id = crypto.randomUUID()
-		const at = sourceToOutput(history.current.keep, history.current.speed, playback.time)
+		const at = sourceToOutput(recipe.keep, recipe.speed, playback.time)
 
 		change(current => ({ ...current, text: [...current.text, newTextOverlay(id, t("previewVideoEditTextDefault"), at, outputLength)] }))
 		setSelectedText(id)
@@ -907,11 +920,11 @@ export function VideoEditor(props: VideoEditorProps) {
 				break
 			case "preview.videoToStart":
 				playback.pause()
-				seek(history.current.keep[0]?.start ?? 0)
+				seek(recipe.keep[0]?.start ?? 0)
 				break
 			case "preview.videoToEnd":
 				playback.pause()
-				seek(Math.max(0, (history.current.keep[history.current.keep.length - 1]?.end ?? duration) - frame))
+				seek(Math.max(0, (recipe.keep[recipe.keep.length - 1]?.end ?? duration) - frame))
 				break
 			case "preview.videoSetIn":
 				setIn()
@@ -947,7 +960,8 @@ export function VideoEditor(props: VideoEditorProps) {
 	}
 
 	// The editor's keys, here and elsewhere in its layer (its header), but never in a field (its typing and undo) nor
-	// on a control that takes the key itself.
+	// on a control that takes the key itself. One pressed in the Save popover or a dialog opened from here bubbles in
+	// through React and is theirs; only the browser's own Save page as is kept from opening over them.
 	const handleKey = (event: KeyboardEvent | ReactKeyboardEvent): void => {
 		if (exporting || event.defaultPrevented || ownsKey(event) || isImeKeydown(event) || isRecordingCombo()) {
 			return
@@ -956,6 +970,14 @@ export function VideoEditor(props: VideoEditorProps) {
 		const action = videoEditorKey(event, bindings, isMacPlatform())
 
 		if (action === undefined) {
+			return
+		}
+
+		if (rootRef.current === null || !keyForEditor(rootRef.current, event.target)) {
+			if (action === "preview.videoSaveCopy") {
+				event.preventDefault()
+			}
+
 			return
 		}
 
@@ -1285,14 +1307,15 @@ export function VideoEditor(props: VideoEditorProps) {
 						}}
 						onAspect={handleAspect}
 						onTurn={direction => {
-							change(current => turnRecipe(current, direction))
+							const current = history.current
+
+							commit(turnRecipe(current.recipe, direction), PORTRAIT_OF[current.aspect] ?? current.aspect)
 						}}
 						onFlip={axis => {
 							change(current => flipRecipe(current, axis))
 						}}
 						onResetCrop={() => {
-							setAspect("free")
-							change(current => ({ ...current, crop: null, rotate: 0, flipH: false, flipV: false }))
+							commit({ ...history.current.recipe, crop: null, rotate: 0, flipH: false, flipV: false }, "free")
 						}}
 						onAddText={addText}
 						onSelectText={setSelectedText}

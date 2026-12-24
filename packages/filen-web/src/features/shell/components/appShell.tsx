@@ -40,6 +40,7 @@ import { useAssistantStore } from "@/features/assistant/store/useAssistantStore"
 import { AssistantNavigationBridge } from "@/features/assistant/tools/navigationBridge"
 import { AssistantHiddenSync } from "@/features/assistant/components/assistantHiddenSync"
 import { useAssistantHidden } from "@/features/assistant/store/assistantHidden"
+import { VideoReopenHost } from "@/features/preview/videoEdit/components/videoReopenHost"
 import { DesktopHost } from "@/features/desktop/components/desktopHost"
 import { ExplorerCommandHost } from "@/features/desktop/components/explorerCommandHost"
 import { desktopBridge } from "@/lib/desktop"
@@ -216,6 +217,8 @@ export function AppShell() {
 			{/* The assistant's navigation tools act through the router from here, whether or not the panel is
 			    open. Renders nothing. */}
 			{assistantHidden ? null : <AssistantNavigationBridge />}
+			{/* A video whose save failed in the background opens in the editor again here. */}
+			<VideoReopenHost />
 			{IS_DESKTOP ? <DesktopHost /> : null}
 			{/* Windows: File Explorer's link and version commands open their dialogs here. */}
 			{IS_DESKTOP ? <ExplorerCommandHost /> : null}

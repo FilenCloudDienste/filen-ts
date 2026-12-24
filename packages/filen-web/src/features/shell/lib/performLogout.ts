@@ -32,6 +32,7 @@ import { releaseAllPreviewWorkers } from "@/lib/workers/ownedWorker"
 import { clearArchiveListings } from "@/features/archive/lib/listingCache"
 import { releaseImageEditWorker } from "@/features/preview/imageEdit/renderClient"
 import { releaseVideoEditWorkers } from "@/features/preview/videoEdit/client"
+import { dropKeptVideoExports } from "@/features/preview/videoEdit/keptExport"
 import { useDriveClipboardStore } from "@/features/drive/store/useDriveClipboardStore"
 import { clearDirectoryTreeState } from "@/features/drive/store/useDirectoryTreeStore"
 import { discardListingPatches } from "@/features/drive/queries/drive"
@@ -240,6 +241,8 @@ async function signOut(run: SignOutRun): Promise<boolean> {
 	clearArchiveListings()
 	releaseImageEditWorker()
 	releaseVideoEditWorkers()
+	// The edits of video saves that failed, held on their toasts.
+	dropKeptVideoExports()
 	// Videos probes, artwork and frames held for this account, and the frame worker's heap; the drive's own
 	// keyframe thumbnail services and the file-kind verdicts read from content.
 	resetVideoSession()

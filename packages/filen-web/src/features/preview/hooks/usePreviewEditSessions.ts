@@ -8,6 +8,7 @@ import type { ImageEditState } from "@/features/preview/imageEdit/editSession"
 import type { SaveTarget } from "@/features/preview/imageEdit/types"
 import { createVideoEditClient } from "@/features/preview/videoEdit/client"
 import { isVideoExportRunning, subscribeVideoExports } from "@/features/preview/videoEdit/save"
+import { takeVideoReopens, type VideoReopen } from "@/features/preview/videoEdit/reopen"
 import { knownUnpreviewable, useVideoEditMode } from "@/features/preview/videoEdit/useVideoEditMode"
 
 interface UsePreviewEditSessionsParams {
@@ -43,7 +44,7 @@ export function usePreviewEditSessions({ variant, asText, driveItem, rawDriveIte
 
 	// The video editor's session, for the slot and the version it opened on, as the image editor's: another file on
 	// screen leaves video edit mode (the effect below), which ends its client.
-	const videoMode = useVideoEditMode(item => createVideoEditClient({ item }))
+	const videoMode = useVideoEditMode((item, recipe) => createVideoEditClient({ item, recipe }))
 	const videoState = videoMode.state
 	const videoEditing =
 		videoState !== null && rawDriveItem?.data.uuid === videoState.frozenUuid && driveItem?.data.uuid === videoState.uuid
@@ -85,6 +86,29 @@ export function usePreviewEditSessions({ variant, asText, driveItem, rawDriveIte
 	)
 	// Either editor is open: the viewer's header, keys and saves step aside.
 	const anyEditing = editing !== null || videoEditing !== null
+
+	// Opens a failed background save of the video on screen again with its edits, unless something here is being edited.
+	const takeReopen = useEffectEvent((reopen: VideoReopen): boolean => {
+		if (
+			driveItem === undefined ||
+			rawDriveItem === undefined ||
+			driveItem.data.uuid !== reopen.request.item.data.uuid ||
+			!videoEditable ||
+			videoMode.entering ||
+			enteringEdit ||
+			anyEditing
+		) {
+			return false
+		}
+
+		void videoMode.enter(driveItem, rawDriveItem.data.uuid, reopen.request.recipe).then(reopen.settled)
+
+		return true
+	})
+
+	useEffect(() => {
+		return takeVideoReopens(reopen => takeReopen(reopen))
+	}, [videoEditable, versionUuid])
 
 	// Leaving edit mode, or the overlay, ends the session: the render worker's idle teardown starts then.
 	useEffect(() => {

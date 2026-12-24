@@ -58,6 +58,16 @@ export function panView(view: TimelineView, delta: number, duration: number): Ti
 	return placed(view.start + delta, viewSpan(view), duration)
 }
 
+// Below a pixel at any zoom, above what placing a view rounds off.
+const VIEW_NOISE = 1e-6
+
+// `view` moved to start at `start`, or `view` itself when it is there already (at an end of the source, say).
+function movedView(view: TimelineView, start: number, duration: number): TimelineView {
+	const next = placed(start, viewSpan(view), duration)
+
+	return Math.abs(next.start - view.start) < VIEW_NOISE ? view : next
+}
+
 // The view moved the least to show `time` (with a margin of a tenth of the span), unchanged when it already does.
 export function revealTime(view: TimelineView, time: number, duration: number): TimelineView {
 	const span = viewSpan(view)
@@ -67,7 +77,15 @@ export function revealTime(view: TimelineView, time: number, duration: number): 
 		return view
 	}
 
-	return time < view.start + margin ? placed(time - margin, span, duration) : placed(time - span + margin, span, duration)
+	return movedView(view, time < view.start + margin ? time - margin : time - span + margin, duration)
+}
+
+// The view following playback a page at a time: once the playhead passes the right margin, or is out of view, it is
+// placed at the left margin. Unchanged in between, so what is drawn per view is drawn once per page.
+export function pageTime(view: TimelineView, time: number, duration: number): TimelineView {
+	const margin = viewSpan(view) / 10
+
+	return time >= view.start && time <= view.end - margin ? view : movedView(view, time - margin, duration)
 }
 
 export function timeToX(view: TimelineView, width: number, time: number): number {

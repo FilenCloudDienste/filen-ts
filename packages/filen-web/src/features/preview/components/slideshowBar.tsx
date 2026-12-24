@@ -109,6 +109,7 @@ export function SlideshowBar({
 	return (
 		<div
 			ref={barRef}
+			data-slideshow-bar=""
 			role="group"
 			aria-label={t("previewSlideshowControls")}
 			className={cn(

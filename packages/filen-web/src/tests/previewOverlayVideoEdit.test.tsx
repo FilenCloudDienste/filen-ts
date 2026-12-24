@@ -1,11 +1,12 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { createElement, useEffect } from "react"
+import { createElement, StrictMode, useEffect } from "react"
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { QueryClient } from "@tanstack/react-query"
 import type { File as SdkFile } from "@filen/sdk-rs"
 import type { DriveItem } from "@/features/drive/lib/item"
+import type { VideoEditRecipe } from "@/features/preview/videoEdit/types"
 import type { VideoEditorProps } from "@/features/preview/videoEdit/components/videoEditor"
 import { FAKE_INFO } from "@/tests/support/fakeVideoEditClient"
 
@@ -18,6 +19,7 @@ const mocks = vi.hoisted(() => ({
 }))
 const harness = vi.hoisted(() => ({
 	props: null as VideoEditorProps | null,
+	route: "/drive",
 	previewable: true,
 	// While `hold`, a source read settles only through `releaseSource`.
 	hold: false,
@@ -33,11 +35,13 @@ const harness = vi.hoisted(() => ({
 }))
 
 vi.mock("@/queries/client", () => ({ queryClient: new QueryClient() }))
-vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: harness.toastError, warning: vi.fn(), info: vi.fn() } }))
+vi.mock("sonner", () => ({
+	toast: Object.assign(vi.fn(), { success: vi.fn(), error: harness.toastError, warning: vi.fn(), info: vi.fn() })
+}))
 vi.mock("@tanstack/react-router", () => ({
 	useBlocker: () => ({ status: "idle" }),
 	useNavigate: () => vi.fn(),
-	useRouterState: () => "/drive"
+	useRouterState: () => harness.route
 }))
 vi.mock("@/lib/keymap/useAction", () => ({ useAction: mocks.useAction, IN_EDITORS: {}, IN_EDITORS_AND_FIELDS: {} }))
 vi.mock("@/lib/useIsOnline", () => ({ useIsOnline: () => true }))
@@ -52,7 +56,8 @@ vi.mock("@/features/photos/queries/photos", () => ({
 }))
 vi.mock("@/features/preview/components/mediaViewer", () => ({ MediaViewer: () => createElement("div", { "data-testid": "player" }) }))
 vi.mock("@/features/preview/videoEdit/client", () => ({
-	createVideoEditClient: () => ({
+	createVideoEditClient: (params: { recipe?: VideoEditRecipe }) => ({
+		initialRecipe: params.recipe,
 		loadSource: () => {
 			const info = { ...FAKE_INFO, previewable: harness.previewable }
 
@@ -98,10 +103,15 @@ vi.mock("@/features/preview/videoEdit/components/videoEditor", () => ({
 }))
 
 import "@/lib/i18n"
+import { toast } from "sonner"
+import { emitPreviewFileRevised } from "@/features/preview/lib/previewReconcile"
 import { registerAllActions } from "@/lib/keymap/actions"
 import { usePreviewUnsavedGuardStore } from "@/features/preview/store/usePreviewUnsavedGuard"
 import { narrowItem } from "@/features/drive/lib/item"
 import { PreviewOverlay } from "@/features/preview/components/previewOverlay"
+import { VideoReopenHost } from "@/features/preview/videoEdit/components/videoReopenHost"
+import { identityVideoRecipe } from "@/features/preview/videoEdit/lib/recipe"
+import { requestVideoReopen } from "@/features/preview/videoEdit/reopen"
 import { withCode } from "@/tests/support/keys"
 
 registerAllActions()
@@ -167,6 +177,7 @@ async function openEditor(): Promise<void> {
 
 beforeEach(() => {
 	harness.props = null
+	harness.route = "/drive"
 	harness.previewable = true
 	harness.hold = false
 	harness.releaseSource = null
@@ -178,6 +189,7 @@ beforeEach(() => {
 	mocks.useAction.mockClear()
 	harness.openSave.mockClear()
 	harness.toastError.mockClear()
+	vi.mocked(toast).mockClear()
 	usePreviewUnsavedGuardStore.setState({ dirty: false, logoutRequest: null })
 })
 
@@ -343,6 +355,33 @@ describe("PreviewOverlay — video editing", () => {
 		expect(usePreviewUnsavedGuardStore.getState().dirty).toBe(false)
 	})
 
+	it("shows a save run again after the editor closed as the user's own, its echo arriving first", async () => {
+		await openEditor()
+
+		const { onSaveStarted, onDirtyChange, onExit } = props()
+
+		act(() => {
+			onSaveStarted("inPlace")(null)
+			onDirtyChange(false)
+			onExit()
+		})
+		await screen.findByTestId("player")
+
+		const settled = onSaveStarted("inPlace")
+		const saved = video("33333333-3333-3333-3333-333333333333")
+
+		act(() => {
+			emitPreviewFileRevised({ item: saved, previousUuid: UUID })
+		})
+		expect(toast).not.toHaveBeenCalled()
+
+		act(() => {
+			settled(saved)
+		})
+		expect(harness.splices).toEqual([[UUID, saved, "replace"]])
+		expect(toast).not.toHaveBeenCalled()
+	})
+
 	it("notes a copy beside the file without showing it in the slot", async () => {
 		await openEditor()
 
@@ -411,5 +450,102 @@ describe("PreviewOverlay — video editing", () => {
 		})
 
 		expect(screen.queryByRole("button", { name: "Edit video" })).toBeNull()
+	})
+})
+
+describe("opening a kept video save again", () => {
+	const RECIPE: VideoEditRecipe = { ...identityVideoRecipe(100), keep: [{ start: 10, end: 20 }] }
+
+	function reopen(item = video()) {
+		const settled = vi.fn()
+		let opening = false
+
+		act(() => {
+			opening = requestVideoReopen({
+				request: { item, name: "clip.mp4", recipe: RECIPE, info: FAKE_INFO, target: "inPlace" },
+				settled
+			})
+		})
+
+		return { opening, settled }
+	}
+
+	function overlay(items = [video()]) {
+		return createElement(PreviewOverlay, {
+			variant: "drive" as const,
+			items,
+			index: 0,
+			onStep: vi.fn(),
+			onClose: vi.fn(),
+			onItemRemoved: vi.fn()
+		})
+	}
+
+	it("opens the shell's preview in the editor with the edits, and closes it with its route", async () => {
+		const host = createElement(StrictMode, null, createElement(VideoReopenHost))
+		const view = render(host)
+		const { opening, settled } = reopen()
+
+		expect(opening).toBe(true)
+		await screen.findByTestId("video-editor")
+		expect(props().client.initialRecipe).toBe(RECIPE)
+		expect(settled).toHaveBeenCalledExactlyOnceWith("ready")
+		// Only one preview may hold unsaved edits.
+		expect(reopen(video("33333333-3333-3333-3333-333333333333")).opening).toBe(false)
+
+		harness.route = "/settings"
+		view.rerender(createElement(StrictMode, null, createElement(VideoReopenHost)))
+		expect(screen.queryByRole("dialog")).toBeNull()
+	})
+
+	it("gives the request back when the shell's preview closes before the editor opened", async () => {
+		harness.hold = true
+		render(createElement(VideoReopenHost))
+
+		const { settled } = reopen()
+
+		await waitFor(() => {
+			expect(harness.releaseSource).not.toBeNull()
+		})
+		fireEvent.click(await screen.findByRole("button", { name: "Close" }))
+		await act(async () => {
+			harness.releaseSource?.()
+			await Promise.resolve()
+		})
+
+		expect(settled).toHaveBeenCalledExactlyOnceWith("superseded")
+	})
+
+	it("opens in the preview already on the video", async () => {
+		render(createElement("div", null, overlay(), createElement(VideoReopenHost)))
+		await screen.findByTestId("player")
+
+		const { opening, settled } = reopen()
+
+		expect(opening).toBe(true)
+		await screen.findByTestId("video-editor")
+		expect(props().client.initialRecipe).toBe(RECIPE)
+		expect(settled).toHaveBeenCalledExactlyOnceWith("ready")
+		expect(screen.getAllByRole("dialog")).toHaveLength(1)
+		// The edits there now are never replaced.
+		expect(reopen().opening).toBe(false)
+	})
+
+	it("does not open over a preview of another file", async () => {
+		render(
+			createElement(
+				"div",
+				null,
+				overlay([video("33333333-3333-3333-3333-333333333333", "other.mp4")]),
+				createElement(VideoReopenHost)
+			)
+		)
+		await screen.findByTestId("player")
+
+		const { opening, settled } = reopen()
+
+		expect(opening).toBe(false)
+		expect(settled).not.toHaveBeenCalled()
+		expect(screen.queryByTestId("video-editor")).toBeNull()
 	})
 })

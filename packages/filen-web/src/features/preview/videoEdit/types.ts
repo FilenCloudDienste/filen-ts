@@ -200,6 +200,33 @@ export type VideoSaveOutcome =
 	| { status: "refused"; reason: VideoSaveRefusal }
 	| { status: "remoteChanged"; currentUuid: string | null }
 
+// A save as it was asked for: kept while it runs in the background, so a failure can be tried again or opened in the
+// editor with its edits.
+export interface VideoExportRequest {
+	// The file as the editor opened it.
+	item: DriveItem
+	// What the toasts call it.
+	name: string
+	// Its text boxes as the user set them, also those the output is too short for: a save holds them inside it (clampTexts).
+	recipe: VideoEditRecipe
+	info: VideoSourceInfo
+	target: VideoSaveTarget
+	// Tells the preview it was started from of a new run, and the returned call of what that made (null: nothing), so its
+	// new version shows there as the user's own save.
+	saveStarted?: (target: VideoSaveTarget) => (saved: DriveItem | null) => void
+}
+
+// A running save.
+export interface VideoExportRun {
+	// Never rejects.
+	done: Promise<VideoSaveOutcome>
+	// The transfer row a save adds, null before it started. A save refused before then never adds it.
+	transferId: () => string | null
+	cancel(): void
+	// The editor is going away: the save goes on as its transfer row and stops reporting here.
+	detachToTransfer(): void
+}
+
 // One of VideoEditClient.filterThumbnails' answers.
 export interface FilterThumbnail {
 	filter: string | null
@@ -208,6 +235,8 @@ export interface FilterThumbnail {
 
 // The worker-side surface the editor UI drives (implemented in videoEdit/client.ts).
 export interface VideoEditClient {
+	// The edits the editor starts with; none when omitted.
+	readonly initialRecipe?: VideoEditRecipe
 	loadSource(): Promise<VideoSourceInfo>
 	// Exact frame at `time` (nearest real sample at or before it), scaled to fit `maxWidth`, with the recipe's
 	// geometry + colour applied by the same GPU pass the export uses. The caller owns and closes the bitmap.
@@ -234,12 +263,16 @@ export interface VideoEditClient {
 	// Waveform peaks (0..1) for `columns` buckets over [range.start, range.end] from already-fetched data only;
 	// NaN marks a bucket with no data yet. `onUpdate` fires as more blocks arrive.
 	waveform(range: TimeRange, columns: number, onUpdate: (peaks: Float32Array) => void): () => void
-	plan(recipe: VideoEditRecipe): Promise<ExportPlan>
+	// What a save of `current` would do; `current` as in exportVideo.
+	plan(recipe: VideoEditRecipe, current?: DriveItem): Promise<ExportPlan>
 	// A save (save.ts startVideoSave): a refusal and a file changed elsewhere are outcomes the editor words.
+	// `current` is the file as the preview shows it now (moved or renamed since), saved for as long as it is still the
+	// version the editor opened.
 	exportVideo(
 		recipe: VideoEditRecipe,
 		target: VideoSaveTarget,
-		onProgress: (progress: ExportProgress) => void
-	): { done: Promise<VideoSaveOutcome>; cancel(): void; detachToTransfer(): void }
+		onProgress: (progress: ExportProgress) => void,
+		current?: DriveItem
+	): VideoExportRun
 	dispose(): void
 }

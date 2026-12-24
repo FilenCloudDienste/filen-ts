@@ -23,6 +23,10 @@ export function isAnyDialogOpen(): boolean {
 	return document.querySelector(OPEN_DIALOG_SELECTOR) !== null
 }
 
+export function openDialogCount(): number {
+	return document.querySelectorAll(OPEN_DIALOG_SELECTOR).length
+}
+
 // A region that owns the keys pressed in it without being a dialog: the assistant panel, which can sit beside an editor
 // in the editor's own layer (the preview overlay's split pane) and whose keys are never the editor's.
 const KEY_LAYER_ATTRIBUTE = "data-key-layer"

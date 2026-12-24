@@ -26,7 +26,8 @@ export function fitBox(content: Size, container: Size): Box {
 	return { left: (container.width - width) / 2, top: (container.height - height) / 2, width, height }
 }
 
-const PORTRAIT_OF: Readonly<Partial<Record<AspectPreset, AspectPreset>>> = {
+// The preset a quarter turn makes of each; the others stay.
+export const PORTRAIT_OF: Readonly<Partial<Record<AspectPreset, AspectPreset>>> = {
 	"4:3": "3:4",
 	"3:4": "4:3",
 	"3:2": "2:3",

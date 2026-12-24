@@ -5,6 +5,7 @@ import {
 	fullView,
 	keyframeAtOrBefore,
 	MIN_VIEW_SPAN,
+	pageTime,
 	panView,
 	parseTimecode,
 	pinchFactor,
@@ -42,6 +43,49 @@ describe("timeline view", () => {
 		expect(panView(view, 500, 100)).toEqual({ start: 90, end: 100 })
 		expect(revealTime(view, 15, 100)).toBe(view)
 		expect(revealTime(view, 30, 100)).toEqual({ start: 21, end: 31 })
+	})
+
+	it("keeps the view it cannot move: the whole source, or its end", () => {
+		const full = fullView(60)
+		const last = { start: 60, end: 100 }
+
+		expect(revealTime(full, 1, 60)).toBe(full)
+		expect(revealTime(full, 59, 60)).toBe(full)
+		expect(revealTime(last, 99, 100)).toBe(last)
+		expect(pageTime(full, 1, 60)).toBe(full)
+		expect(pageTime(full, 59, 60)).toBe(full)
+		expect(pageTime(last, 99, 100)).toBe(last)
+	})
+
+	it("pages along with playback: the playhead back to the left margin once it passes the right one", () => {
+		const view = { start: 10, end: 20 }
+
+		// Shown, if close to the start.
+		expect(pageTime(view, 10.2, 100)).toBe(view)
+		expect(pageTime(view, 19, 100)).toBe(view)
+		expect(pageTime(view, 19.5, 100)).toEqual({ start: 18.5, end: 28.5 })
+		// Jumps out of the view, over a removed section or back to where a loop starts.
+		expect(pageTime(view, 60, 100)).toEqual({ start: 59, end: 69 })
+		expect(pageTime(view, 5, 100)).toEqual({ start: 4, end: 14 })
+		expect(pageTime(view, 0, 100)).toEqual({ start: 0, end: 10 })
+	})
+
+	it("changes a zoomed view once per page of playback, never per frame", () => {
+		let view = { start: 0, end: 10 }
+		let changes = 0
+
+		for (let frame = 0; frame <= 60 * 60; frame++) {
+			const next = pageTime(view, frame / 60, 60)
+
+			if (next !== view) {
+				view = next
+				changes++
+			}
+		}
+
+		expect(view.end).toBeCloseTo(60)
+		expect(changes).toBeGreaterThan(4)
+		expect(changes).toBeLessThan(10)
 	})
 
 	it("maps time to x and back", () => {

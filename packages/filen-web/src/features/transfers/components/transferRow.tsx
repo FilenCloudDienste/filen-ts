@@ -11,6 +11,7 @@ import {
 	PackageOpenIcon,
 	PanelBottomOpenIcon,
 	PauseIcon,
+	PencilIcon,
 	PlayIcon,
 	RotateCwIcon,
 	Trash2Icon,
@@ -44,6 +45,7 @@ import { useIsOnline } from "@/lib/useIsOnline"
 import { setTransferPaused } from "@/features/transfers/lib/control"
 import { canRetry, canUploadAgain } from "@/features/transfers/lib/retry"
 import { retryTransfers, uploadAgain } from "@/features/transfers/lib/retryActions"
+import { openVideoExport } from "@/features/preview/videoEdit/keptExport"
 import { showJobToast } from "@/features/transfers/lib/jobToast"
 import { pruneSettledDriveJobs } from "@/features/drive/lib/driveJobs"
 import { jobRevealItem } from "@/features/drive/lib/driveJobs.logic"
@@ -254,9 +256,11 @@ function revealNative(action: "reveal" | "open", id: string): void {
 // screen confirms the cancel, see onRequestCancel); finished rows can open where the item landed and
 // be removed from the list, which touches nothing but the list.
 export function TransferRow({ transfer, group, onRequestCancel, onShowInDirectory, tabStop }: TransferRowProps) {
-	const { t } = useTranslation(["transfers", "common"])
+	const { t } = useTranslation(["transfers", "common", "preview"])
 	const isOnline = useIsOnline()
 	const progress = transferProgress(transfer)
+	// A failed video export, which can also be opened in the editor again.
+	const keptExport = transfer.status === "error" && transfer.retry?.kind === "videoExport" ? transfer.retry.request : null
 	const active = isActiveTransfer(transfer.status)
 	const isJob = isDriveJobDirection(transfer.direction)
 	const landed = transfer.status === "done" || transfer.status === "completedWithErrors"
@@ -408,6 +412,19 @@ export function TransferRow({ transfer, group, onRequestCancel, onShowInDirector
 								}}
 							>
 								<UploadIcon />
+							</TooltipIconButton>
+						) : null}
+						{keptExport !== null ? (
+							<TooltipIconButton
+								label={t("preview:previewVideoSaveOpenInEditor")}
+								className={ROW_ACTION_CLASS}
+								disabled={!isOnline}
+								title={isOnline ? undefined : t("common:offlineActionDisabled")}
+								onClick={() => {
+									openVideoExport(keptExport, transfer.id)
+								}}
+							>
+								<PencilIcon />
 							</TooltipIconButton>
 						) : null}
 						{offersNativeReveal(transfer) ? (

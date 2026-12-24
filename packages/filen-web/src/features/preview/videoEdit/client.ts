@@ -8,10 +8,22 @@ import { PROBE_RANK, recordSatisfies } from "@/features/videos/lib/probeService.
 import PreviewWorker from "@/features/preview/videoEdit/worker/preview.worker.ts?worker"
 import type { PreviewWorkerApi } from "@/features/preview/videoEdit/worker/preview.worker"
 import { planExport } from "@/features/preview/videoEdit/lib/plan"
+import { clampTexts } from "@/features/preview/videoEdit/lib/recipe"
 import { startVideoSave, type VideoSaveDeps, type VideoSaveHandle } from "@/features/preview/videoEdit/save"
 import { videoSaveDeps } from "@/features/preview/videoEdit/saveDeps"
-import type { ExportPlan, TimeRange, VideoEditClient, VideoSaveOutcome, VideoSourceInfo } from "@/features/preview/videoEdit/types"
+import type {
+	ExportPlan,
+	ExportProgress,
+	TimeRange,
+	VideoEditClient,
+	VideoEditRecipe,
+	VideoExportRequest,
+	VideoExportRun,
+	VideoSaveOutcome,
+	VideoSourceInfo
+} from "@/features/preview/videoEdit/types"
 import { idleResource } from "@/lib/idleResource"
+import { log } from "@/lib/log"
 import { recoverIfNewerBuild } from "@/lib/appUpdate"
 import { isAppleMobile } from "@/lib/appleMobile"
 import { sdkApi } from "@/lib/sdk/client"
@@ -191,6 +203,8 @@ export interface VideoEditClientParams {
 	// Its probe when the caller holds it already; otherwise asked of the probe service (stored per file, shared with
 	// the preview's player). Without one the worker reads what it needs from the file.
 	probe?: VideoProbe | null
+	// Edits the editor starts with (a failed background save opened again).
+	recipe?: VideoEditRecipe | undefined
 }
 
 export class ClientDisposedError extends Error {
@@ -239,6 +253,73 @@ interface Hold {
 	end: () => void
 }
 
+// One export as a save, holding the decoder (iOS) for as long as it runs. `done` never rejects.
+function runExport(
+	request: Pick<VideoExportRequest, "item" | "recipe" | "target">,
+	loadInfo: () => Promise<VideoSourceInfo>,
+	saveDeps: () => VideoSaveDeps,
+	onProgress?: (progress: ExportProgress) => void
+): VideoExportRun {
+	const { item, recipe, target } = request
+	// Read across the awaits below: an object, so each read sees what cancel() and detachToTransfer() set.
+	const run: { handle: VideoSaveHandle | null; cancelled: boolean; detached: boolean } = {
+		handle: null,
+		cancelled: false,
+		detached: false
+	}
+	const cancelledNow = (): boolean => run.cancelled
+	const done = (async (): Promise<VideoSaveOutcome> => {
+		const info = await loadInfo()
+
+		if (run.cancelled) {
+			return { status: "cancelled" }
+		}
+
+		const giveBack = await handOverDecoder(isAppleMobile())
+
+		try {
+			// Cancelled while the decoder was handed over (read through a call: cancel() set it across the await).
+			if (cancelledNow()) {
+				return { status: "cancelled" }
+			}
+
+			const handle = startVideoSave(saveDeps(), { item, recipe, info, target, copySuffix: editedCopySuffix }, onProgress)
+
+			run.handle = handle
+
+			if (run.detached) {
+				handle.detach()
+			}
+
+			return await handle.done
+		} finally {
+			giveBack()
+		}
+	})().catch((error: unknown): VideoSaveOutcome => {
+		log.error("video-edit", "the export failed", error)
+
+		return { status: "error", code: "unknown" }
+	})
+
+	return {
+		done,
+		transferId: () => run.handle?.id ?? null,
+		cancel: () => {
+			run.cancelled = true
+			run.handle?.cancel()
+		},
+		detachToTransfer: () => {
+			run.detached = true
+			run.handle?.detach()
+		}
+	}
+}
+
+// A kept save started again without an editor, from the source facts it was planned with.
+export function startVideoExport(request: VideoExportRequest): VideoExportRun {
+	return runExport({ ...request, recipe: clampTexts(request.recipe) }, () => Promise.resolve(request.info), videoSaveDeps)
+}
+
 export function createVideoEditClient(params: VideoEditClientParams): VideoEditClient {
 	const { item } = params
 	const base = asDirectoryOrFile(item)
@@ -250,7 +331,6 @@ export function createVideoEditClient(params: VideoEditClientParams): VideoEditC
 	// A structural superset of File, so an AnyFile (as narrowToAnyFile reasons).
 	const file: AnyFile = base.data
 	const size = Number(file.size)
-	const ios = isAppleMobile()
 	let disposed = false
 	// This client's use of the preview worker, from the first call until dispose or until that worker is lost.
 	let hold: Hold | null = null
@@ -426,9 +506,13 @@ export function createVideoEditClient(params: VideoEditClientParams): VideoEditC
 		})
 	}
 
+	// The file as the preview shows it now, while that is still the version opened here.
+	const shownNow = (current: DriveItem | undefined): DriveItem => (current?.data.uuid === item.data.uuid ? current : item)
+
 	openClients.add(dispose)
 
 	return {
+		...(params.recipe === undefined ? {} : { initialRecipe: params.recipe }),
 		loadSource,
 
 		frameAt: (time, recipe, maxWidth) => callWithSource(remote => unlessSuspended(() => remote.frameAt(time, recipe, maxWidth))),
@@ -514,63 +598,19 @@ export function createVideoEditClient(params: VideoEditClientParams): VideoEditC
 			}
 		},
 
-		plan: async (recipe): Promise<ExportPlan> => {
+		plan: async (recipe, current): Promise<ExportPlan> => {
 			const d = deps()
 			const [info, capabilities] = await Promise.all([loadSource(), d.encodeCapabilities()])
 
-			return planExport(recipe, info, capabilities, { name: driveItemName(base), versioning: d.versioning(), ios: d.ios() })
+			return planExport(recipe, info, capabilities, {
+				name: driveItemName(asDirectoryOrFile(shownNow(current))),
+				versioning: d.versioning(),
+				ios: d.ios()
+			})
 		},
 
-		exportVideo: (recipe, target, onProgress) => {
-			// Read across the awaits below: an object, so each read sees what cancel() and detachToTransfer() set.
-			const run: { handle: VideoSaveHandle | null; cancelled: boolean; detached: boolean } = {
-				handle: null,
-				cancelled: false,
-				detached: false
-			}
-			const cancelledNow = (): boolean => run.cancelled
-			const done = (async (): Promise<VideoSaveOutcome> => {
-				const info = await loadSource()
-
-				if (run.cancelled) {
-					return { status: "cancelled" }
-				}
-
-				const giveBack = await handOverDecoder(ios)
-
-				try {
-					// Cancelled while the decoder was handed over (read through a call: cancel() set it across the await).
-					if (cancelledNow()) {
-						return { status: "cancelled" }
-					}
-
-					const handle = startVideoSave(deps(), { item, recipe, info, target, copySuffix: editedCopySuffix }, onProgress)
-
-					run.handle = handle
-
-					if (run.detached) {
-						handle.detach()
-					}
-
-					return await handle.done
-				} finally {
-					giveBack()
-				}
-			})()
-
-			return {
-				done,
-				cancel: () => {
-					run.cancelled = true
-					run.handle?.cancel()
-				},
-				// The editor is going away: the save goes on as its transfer row and stops reporting here.
-				detachToTransfer: () => {
-					run.detached = true
-					run.handle?.detach()
-				}
-			}
-		},
+		exportVideo: (recipe, target, onProgress, current) =>
+			runExport({ item: shownNow(current), recipe, target }, loadSource, deps, onProgress),
 
 		dispose
 	}
