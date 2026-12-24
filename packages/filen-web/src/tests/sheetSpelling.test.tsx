@@ -5,8 +5,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { shortcutOf } from "@filen/office/react/sheet/keys"
 import type { SheetGridHandle, SheetGridModel } from "@filen/office/react/sheet"
+import type { SheetSpellingCheck, SheetSpellingIssue } from "@filen/office/core/sheet"
 import { previewSheetSpelling } from "@/locales/en/previewSheet/spelling"
 import { spellingExcerpt } from "@/features/spreadsheet/spelling/spelling.logic"
+import { SheetSpellingDialog } from "@/features/spreadsheet/spelling/spellingDialog"
 import { ribbonShape } from "@/features/spreadsheet/toolbar/ribbonRelay"
 import { openGrid, sessionOf, workbook } from "@/tests/sheetMenusFixtures"
 import { GridHarness } from "@/tests/sheetMenusHarness"
@@ -215,6 +217,43 @@ describe("the sheet's spelling check", () => {
 		expect(await cellText(model, 0, 0)).toBe("the cat sat")
 	})
 
+	it("keeps the Change to field focused across changes", async () => {
+		const model = await openGrid(await workbook([{ name: "One", rows: [["teh"], ["cat teh"], ["dgo"]] }]), "xlsx")
+		const held = show(model)
+
+		act(() => {
+			held.start?.()
+		})
+
+		const input = await screen.findByLabelText<HTMLInputElement>(label("previewSheetSpellingChangeTo"))
+
+		await waitFor(() => {
+			expect(input.value).toBe("the")
+		})
+		act(() => {
+			input.focus()
+		})
+
+		for (const next of ["the", "dgo"]) {
+			fireEvent.keyDown(input, { key: "Enter" })
+			// The next word is looked for.
+			expect(input.value).toBe("")
+			expect(input.disabled).toBe(false)
+			expect(input.readOnly).toBe(true)
+			expect(input.getAttribute("aria-busy")).toBe("true")
+			await waitFor(() => {
+				expect(input.value).toBe(next)
+			})
+			expect(input.readOnly).toBe(false)
+			expect(document.activeElement).toBe(input)
+			// Typing replaces the prefilled word.
+			expect([input.selectionStart, input.selectionEnd]).toEqual([0, next.length])
+		}
+
+		expect(await cellText(model, 0, 0)).toBe("the")
+		expect(await cellText(model, 1, 0)).toBe("cat the")
+	})
+
 	it("deletes nothing on Enter in an empty Change to field", async () => {
 		const model = await openGrid(await workbook([{ name: "One", rows: [["teh cat"]] }]), "xlsx")
 		const held = show(model)
@@ -294,6 +333,192 @@ describe("the sheet's spelling check", () => {
 			expect(toasts).toEqual([expect.stringMatching(/^(Spelling is turned off\..*|previewSheetSpellingOff)$/)])
 		})
 		expect(screen.queryByRole("dialog")).toBeNull()
+	})
+})
+
+// jsdom leaves the focus on a control that becomes disabled, which a browser takes away: these assert that no focused
+// control is disabled natively while the next word is looked for.
+describe("the spelling dialog's focus", () => {
+	const button = (key: SpellingKey) => screen.getByRole<HTMLButtonElement>("button", { name: label(key) })
+	const field = () => screen.getByLabelText<HTMLInputElement>(label("previewSheetSpellingChangeTo"))
+
+	function issueOf(word: string, kind: SheetSpellingIssue["kind"] = "spelling"): SheetSpellingIssue {
+		return { kind, word, text: word, from: 0, to: word.length, row: 0, col: 0 }
+	}
+
+	function dialog(suggest: () => Promise<readonly string[]> = () => Promise.resolve(["the", "ten"])) {
+		const onAction = vi.fn()
+		const check = { suggest } as unknown as SheetSpellingCheck
+		const element = (issue: SheetSpellingIssue | null) => (
+			<SheetSpellingDialog
+				open
+				check={check}
+				issue={issue}
+				onAction={onAction}
+				onClose={() => undefined}
+			/>
+		)
+		const view = render(element(null))
+
+		return {
+			onAction,
+			// The suggestions are in once this resolves.
+			show: async (issue: SheetSpellingIssue | null) => {
+				await act(async () => {
+					view.rerender(element(issue))
+					await Promise.resolve()
+				})
+			}
+		}
+	}
+
+	it("keeps the buttons focusable, and without effect, while the next word is looked for", async () => {
+		const { onAction, show: showIssue } = dialog()
+
+		await showIssue(issueOf("teh"))
+
+		for (const key of [
+			"previewSheetSpellingIgnoreOnce",
+			"previewSheetSpellingIgnoreAll",
+			"previewSheetSpellingAdd",
+			"previewSheetSpellingChangeAll",
+			"previewSheetSpellingChange"
+		] as const) {
+			const pressed = button(key)
+
+			act(() => {
+				pressed.focus()
+			})
+			await showIssue(null)
+			expect(button(key)).toBe(pressed)
+			expect(pressed.disabled).toBe(false)
+			expect(pressed.getAttribute("aria-disabled")).toBe("true")
+			fireEvent.click(pressed)
+			expect(onAction).not.toHaveBeenCalled()
+			await showIssue(issueOf("teh"))
+			expect(document.activeElement).toBe(pressed)
+		}
+	})
+
+	it("selects the prefilled word, and nothing once the user typed", async () => {
+		let suggest = (_list: readonly string[]): void => undefined
+		const { show: showIssue } = dialog(
+			() =>
+				new Promise(resolve => {
+					suggest = resolve
+				})
+		)
+		const selection = () => [field().selectionStart, field().selectionEnd]
+		const suggested = (list: readonly string[]) =>
+			act(async () => {
+				suggest(list)
+				await Promise.resolve()
+			})
+
+		act(() => {
+			field().focus()
+		})
+		await showIssue(issueOf("teh"))
+		expect(selection()).toEqual([0, 3])
+		await suggested(["then"])
+		expect(field().value).toBe("then")
+		expect(selection()).toEqual([0, 4])
+
+		// Suggestions that come late leave what is typed, and a caret placed in the word itself, alone.
+		await showIssue(null)
+		await showIssue(issueOf("dgo"))
+		fireEvent.change(field(), { target: { value: "dog" } })
+		field().setSelectionRange(1, 1)
+		await suggested(["ego"])
+		expect(field().value).toBe("dog")
+		expect(selection()).toEqual([1, 1])
+
+		await showIssue(null)
+		await showIssue(issueOf("zorp"))
+		field().setSelectionRange(2, 2)
+		await suggested([])
+		expect(selection()).toEqual([2, 2])
+	})
+
+	it("keeps Delete across repeated words and moves the focus when the kind of issue changes", async () => {
+		const { show: showIssue } = dialog()
+
+		await showIssue(issueOf("sat", "repeated"))
+
+		const remove = button("previewSheetSpellingDelete")
+
+		act(() => {
+			remove.focus()
+		})
+		await showIssue(null)
+		expect(button("previewSheetSpellingDelete")).toBe(remove)
+		expect(remove.disabled).toBe(false)
+		await showIssue(issueOf("cat", "repeated"))
+		expect(document.activeElement).toBe(remove)
+
+		await showIssue(null)
+		await showIssue(issueOf("teh"))
+		expect(document.activeElement).toBe(field())
+
+		await showIssue(null)
+		await showIssue(issueOf("mat", "repeated"))
+		expect(document.activeElement).toBe(button("previewSheetSpellingDelete"))
+	})
+
+	it("leaves the focus on a control both kinds of issue have", async () => {
+		const { show: showIssue } = dialog()
+
+		await showIssue(issueOf("teh"))
+		act(() => {
+			button("previewSheetSpellingIgnoreOnce").focus()
+		})
+		await showIssue(null)
+		await showIssue(issueOf("sat", "repeated"))
+		expect(document.activeElement).toBe(button("previewSheetSpellingIgnoreOnce"))
+	})
+
+	it("moves the focus from a suggestion changed to into the Change to field", async () => {
+		const { onAction, show: showIssue } = dialog()
+
+		await showIssue(issueOf("teh"))
+
+		const option = screen.getByRole("option", { name: "ten" })
+
+		act(() => {
+			option.focus()
+		})
+		fireEvent.keyDown(option, { key: "Enter" })
+		expect(onAction).toHaveBeenCalledExactlyOnceWith("change", "ten")
+		await showIssue(null)
+		expect(document.activeElement).toBe(field())
+	})
+
+	it("acts once for a held Enter", async () => {
+		const { onAction, show: showIssue } = dialog()
+
+		await showIssue(issueOf("teh"))
+		fireEvent.keyDown(field(), { key: "Enter", repeat: true })
+		fireEvent.keyDown(screen.getByRole("option", { name: "ten" }), { key: "Enter", repeat: true })
+		expect(onAction).not.toHaveBeenCalled()
+		// A prevented key down does not press a button.
+		expect(fireEvent.keyDown(button("previewSheetSpellingChange"), { key: "Enter", repeat: true })).toBe(false)
+		expect(fireEvent.keyDown(button("previewSheetSpellingChange"), { key: "Enter" })).toBe(true)
+	})
+
+	it("does not change a word to itself while its suggestions load", async () => {
+		const { onAction, show: showIssue } = dialog(() => new Promise(() => undefined))
+		const changes = () => (["previewSheetSpellingChangeAll", "previewSheetSpellingChange"] as const).map(button)
+
+		await showIssue(issueOf("teh"))
+		expect(field().value).toBe("teh")
+		expect(changes().map(change => change.getAttribute("aria-disabled"))).toEqual(["true", "true"])
+		expect(button("previewSheetSpellingIgnoreOnce").getAttribute("aria-disabled")).not.toBe("true")
+		fireEvent.keyDown(field(), { key: "Enter" })
+		expect(onAction).not.toHaveBeenCalled()
+		fireEvent.change(field(), { target: { value: "tea" } })
+		expect(changes().map(change => change.getAttribute("aria-disabled"))).not.toContain("true")
+		fireEvent.keyDown(field(), { key: "Enter" })
+		expect(onAction).toHaveBeenCalledExactlyOnceWith("change", "tea")
 	})
 })
 
