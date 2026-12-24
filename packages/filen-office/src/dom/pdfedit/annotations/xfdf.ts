@@ -23,10 +23,12 @@ import {
 	type XfdfSubtype
 } from "../../../core/pdfedit/xfdf"
 import { isFatalEngineError } from "../context"
+import { pageRotation } from "../sign"
 import { REPLY_FLAGS, STATE_FLAGS, dropPopup } from "./comments"
 import { fontSize, setStampImageOf, TEXT_ALIGN } from "./create"
 import { plainTextOf } from "./read"
-import { annotationId, dateOf, loadPage, mutableRgb, readDefaultAppearance, textOf } from "./shared"
+import { annotationId, dateOf, FLAG_NO_ROTATE, loadPage, mutableRgb, readDefaultAppearance, textOf } from "./shared"
+import { quarterTurn, updateTurned } from "./stampTurn"
 
 // Comments to and from XFDF (core/pdfedit/xfdf.ts). XFDF geometry is the page's user space; MuPDF's annotation calls
 // take page space, so each page's transform maps one to the other. An import is one command: replies follow their
@@ -56,6 +58,8 @@ const MUPDF_BORDER_STYLES: Readonly<Record<XfdfBorderStyle, PDFAnnotationBorderS
 const MEASURE_KEYS: ReadonlySet<string> = new Set(["Type", "Subtype", "R", "X", "Y", "D", "A"])
 const FORMAT_KEYS: ReadonlySet<string> = new Set(["Type", "U", "C", "D", "F"])
 const MEASURED: ReadonlySet<string> = new Set(["Line", "Polygon", "PolyLine"])
+// The shapes that enclose their interior colour: visible by it alone.
+const CLOSED: ReadonlySet<string> = new Set(["Square", "Circle", "Polygon"])
 
 function transform(page: PDFPage): PdfMatrix {
 	const [a = 1, b = 0, c = 0, d = 1, e = 0, f = 0] = page.getTransform()
@@ -108,11 +112,50 @@ function stringOf(object: PDFObject): string | null {
 	return object.isString() ? object.asString() : null
 }
 
-// The name an annotation goes by in the file: its /NM, else one made of its object number (unique in the document).
-function nameOf(object: PDFObject, id: number): string {
+function ownName(object: PDFObject): string | null {
 	const name = stringOf(object.get("NM"))
 
-	return name !== null && name !== "" ? name : `annot-${String(id)}`
+	return name === "" ? null : name
+}
+
+// The name an annotation goes by in the file: its /NM, else one made of its object number (unique in the document).
+function nameOf(object: PDFObject, id: number): string {
+	return ownName(object) ?? `annot-${String(id)}`
+}
+
+// Earlier exports named every annotation written inline in its page (it has no object number) alike, and an import wrote
+// that name as its /NM.
+const INLINE_NAME = "annot-0"
+
+// Names for one page's inline annotations, made of their kind and place: the same for every export of the file, and for
+// an earlier export's entries as they are imported, but not for another file's.
+function inlineNamer(): (kind: string, rect: PdfRect | null) => string {
+	const repeats = new Map<string, number>()
+
+	return (kind, rect) => {
+		// Rounded as the file writes a rect.
+		const base = [INLINE_NAME, kind, ...(rect ?? []).map(value => Math.round(value * 1000) / 1000)].join(" ")
+		const repeat = repeats.get(base) ?? 0
+
+		repeats.set(base, repeat + 1)
+
+		return repeat === 0 ? base : `${base} #${String(repeat)}`
+	}
+}
+
+// A page's annotations with the names they go by.
+function namedAnnotations(page: PDFPage): { readonly annotation: PDFAnnotation; readonly name: string }[] {
+	const inlineName = inlineNamer()
+
+	return page.getAnnotations().map(annotation => {
+		const object = annotation.getObject()
+		const id = annotationId(annotation)
+
+		return {
+			annotation,
+			name: id === 0 ? (ownName(object) ?? inlineName(annotation.getType(), rectOfObject(object))) : nameOf(object, id)
+		}
+	})
 }
 
 function rectOfObject(object: PDFObject): PdfRect | null {
@@ -241,6 +284,14 @@ class AppearanceWriter {
 		}
 	}
 
+	// The colour table of an Indexed colour space held as a string: bytes, which XFDF's string (text) would change. As a
+	// stream, the table's other form (ISO 32000-2 §8.6.6.3), they stay as they are.
+	private palette(table: PDFObject): XfdfObject | null {
+		if (++this.count > XFDF_MAX_APPEARANCE_OBJECTS) return null
+
+		return { type: "stream", entries: [], data: table.asByteString(), raw: true }
+	}
+
 	private direct(object: PDFObject, depth: number): XfdfObject | null {
 		if (object.isStream()) {
 			const entries = this.entries(object, depth)
@@ -256,9 +307,11 @@ class AppearanceWriter {
 
 		if (object.isArray()) {
 			const items: XfdfObject[] = []
+			const indexed = object.length === 4 && ["Indexed", "I"].includes(textOf(object.get(0)) ?? "")
 
 			for (let index = 0; index < object.length; index++) {
-				const item = this.object(object.get(index), depth + 1)
+				const value = object.get(index)
+				const item = indexed && index === 3 && value.isString() ? this.palette(value) : this.object(value, depth + 1)
 
 				if (item === null) return null
 
@@ -325,7 +378,7 @@ function fringeOf(rd: readonly number[], rect: PdfRect, callout: readonly number
 	return edgeDistance(box(swapped), x, y) < edgeDistance(box(spec), x, y) ? swapped : spec
 }
 
-function exported(annotation: PDFAnnotation, page: number): XfdfAnnotation | null {
+function exported(annotation: PDFAnnotation, name: string, page: number): XfdfAnnotation | null {
 	const type = annotation.getType()
 
 	if (!SUBTYPES.has(type)) return null
@@ -369,7 +422,7 @@ function exported(annotation: PDFAnnotation, page: number): XfdfAnnotation | nul
 		page,
 		rect,
 		fringe,
-		name: nameOf(object, annotationId(annotation)),
+		name,
 		author: markup ? annotation.getAuthor() : "",
 		subject: annotation.hasSubject() ? annotation.getSubject() : "",
 		contents: plainTextOf(annotation),
@@ -409,8 +462,8 @@ function exported(annotation: PDFAnnotation, page: number): XfdfAnnotation | nul
 export function readXfdfPage(document: PDFDocument, index: number): XfdfAnnotation[] {
 	const out: XfdfAnnotation[] = []
 
-	for (const annotation of loadPage(document, index).getAnnotations()) {
-		const entry = exported(annotation, index)
+	for (const { annotation, name } of namedAnnotations(loadPage(document, index))) {
+		const entry = exported(annotation, name, index)
 
 		if (entry !== null) out.push(entry)
 	}
@@ -434,14 +487,16 @@ function appearanceOf(da: string | null): { font: PdfTextFont; size: number; col
 	}
 }
 
+// Whether `entry` is drawn as itself: a thread's first annotation, or a member of a group (/RT /Group: the strikeout
+// of a replaced text, a grouped shape), which is part of its parent's look. Replies and review states are notes.
+function drawnAsIs(entry: XfdfAnnotation): boolean {
+	return entry.inReplyTo === null || (entry.replyType === "group" && (entry.stateModel === null || entry.state === null))
+}
+
 // Whether importing `entry` makes a text box whose text takes a layout in embedded fonts (textAppearance.ts): a
-// bundled face, or text its face cannot show. Replies are notes, never boxes.
+// bundled face, or text its face cannot show.
 export function xfdfNeedsTextLayout(entry: XfdfAnnotation): boolean {
-	return (
-		entry.subtype === "FreeText" &&
-		entry.inReplyTo === null &&
-		needsTextLayout(appearanceOf(entry.defaultAppearance).font, entry.contents)
-	)
+	return entry.subtype === "FreeText" && drawnAsIs(entry) && needsTextLayout(appearanceOf(entry.defaultAppearance).font, entry.contents)
 }
 
 // A page's annotations by name: by /NM (and those this import made), and those without one by the name an export gives
@@ -450,43 +505,96 @@ export function xfdfNeedsTextLayout(entry: XfdfAnnotation): boolean {
 interface PageNames {
 	readonly named: Map<string, PDFAnnotation>
 	readonly unnamed: Map<string, PDFAnnotation>
+	// Those an entry named INLINE_NAME may be: each stands for one entry, and is taken out once found.
+	readonly inline: PDFAnnotation[]
 }
 
 function pageNames(page: PDFPage): PageNames {
 	const named = new Map<string, PDFAnnotation>()
 	const unnamed = new Map<string, PDFAnnotation>()
+	const inline: PDFAnnotation[] = []
 
-	for (const annotation of page.getAnnotations()) {
-		const object = annotation.getObject()
-		const name = stringOf(object.get("NM"))
+	for (const { annotation, name } of namedAnnotations(page)) {
+		const own = ownName(annotation.getObject()) !== null
 
-		if (name !== null && name !== "") named.set(name, annotation)
-		else unnamed.set(nameOf(object, annotationId(annotation)), annotation)
+		if (own) named.set(name, annotation)
+		else unnamed.set(name, annotation)
+
+		if (own ? name === INLINE_NAME : annotationId(annotation) === 0) inline.push(annotation)
 	}
 
-	return { named, unnamed }
+	return { named, unnamed, inline }
 }
 
-// Whether `annotation` is the one `entry` was exported from: same kind, same /Rect (as written, to its rounding), and
-// for a reply the same parent.
+// `entries` with a name of its own (inlineNamer) for each one named INLINE_NAME. A reply to that name goes to the page's
+// last thread under it: only an annotation an import gave the name can have replies, and it was added after the page's
+// own.
+function withInlineNames(entries: readonly XfdfAnnotation[]): readonly XfdfAnnotation[] {
+	if (!entries.some(entry => entry.name === INLINE_NAME)) return entries
+
+	const namers = new Map<number, ReturnType<typeof inlineNamer>>()
+	const parents = new Map<number, string>()
+	const renamed = entries.map(entry => {
+		if (entry.name !== INLINE_NAME) return entry
+
+		const inlineName = namers.get(entry.page) ?? inlineNamer()
+		const name = inlineName(entry.subtype, entry.rect)
+
+		namers.set(entry.page, inlineName)
+
+		if (entry.inReplyTo === null || !parents.has(entry.page)) parents.set(entry.page, name)
+
+		return { ...entry, name }
+	})
+
+	return renamed.map(entry => (entry.inReplyTo === INLINE_NAME ? { ...entry, inReplyTo: parents.get(entry.page) ?? INLINE_NAME } : entry))
+}
+
+function repliesTo(annotation: PDFAnnotation, parent: PDFAnnotation): boolean {
+	const irt = annotation.getObject().get("IRT")
+
+	return irt.isIndirect() && irt.asIndirect() === annotationId(parent)
+}
+
+// `rect` less its fringe (left, top, right, bottom, as XFDF orders it), or `rect` when nothing would be left.
+function withinFringe(rect: PdfRect, fringe: XfdfAnnotation["fringe"]): PdfRect {
+	const [x0, y0, x1, y1] = rect
+	const [left, top, right, bottom] = fringe ?? [0, 0, 0, 0]
+
+	return x1 - x0 > left + right && y1 - y0 > top + bottom ? [x0 + left, y0 + bottom, x1 - right, y1 - top] : rect
+}
+
+// Whether two rects are the same, to the rounding of a written one.
+function sameRect(a: PdfRect, b: PdfRect): boolean {
+	return a.every((value, index) => Math.abs(value - (b[index] ?? Number.NaN)) < 0.01)
+}
+
+// Whether `annotation` is the one `entry` was exported from, or made from it: same kind, same /Rect (a shape that was
+// imported has a wider fringe, about the same shape), and for a reply the same parent.
 function sameAnnotation(annotation: PDFAnnotation, entry: XfdfAnnotation, parent: PDFAnnotation | null): boolean {
 	if (annotation.getType() !== entry.subtype) return false
 
 	const object = annotation.getObject()
 	const rect = rectOfObject(object)
 
-	if (rect === null || !rect.every((value, index) => Math.abs(value - (entry.rect[index] ?? Number.NaN)) < 0.01)) return false
-	if (parent === null) return true
+	if (rect === null) return false
 
-	const irt = object.get("IRT")
+	if (!sameRect(rect, entry.rect)) {
+		const drawn = withinFringe(rect, fringeOf(numbersOf(object.get("RD")), rect, []))
 
-	return irt.isIndirect() && irt.asIndirect() === annotationId(parent)
+		if (!sameRect(drawn, withinFringe(entry.rect, entry.fringe))) return false
+	}
+
+	return parent === null || repliesTo(annotation, parent)
 }
 
 function applyCommon(document: PDFDocument, annotation: PDFAnnotation, entry: XfdfAnnotation, now: Date): void {
 	const object = annotation.getObject()
 
 	if (entry.color !== null) annotation.setColor(mutableRgb(entry.color))
+	// A filled shape without a border colour has no border: MuPDF starts every shape with a red one.
+	else if (entry.interiorColor !== null && CLOSED.has(entry.subtype)) annotation.setColor([])
+
 	if (entry.interiorColor !== null && annotation.hasInteriorColor()) annotation.setInteriorColor(mutableRgb(entry.interiorColor))
 	if (entry.width !== null && annotation.hasBorder() && entry.subtype !== "FreeText") annotation.setBorderWidth(entry.width)
 	if (entry.opacity !== null) annotation.setOpacity(entry.opacity)
@@ -564,13 +672,10 @@ function iconOf(entry: XfdfAnnotation, fallback: string): string {
 	return entry.icon !== null && ICON_NAME.test(entry.icon) ? entry.icon : fallback
 }
 
-// The rect an annotation is drawn in: `rect` less its fringe (left, top, right, bottom, as XFDF orders it; MuPDF adds
-// the fringe back as it draws). A framed text box is set half its border smaller: MuPDF grows it by that once as it
-// draws (as addCallout does).
+// The rect an annotation is drawn in: its rect less its fringe (MuPDF adds that back as it draws). A framed text
+// box is set half its border smaller: MuPDF grows it by that once as it draws (as addCallout does).
 function innerRect(entry: XfdfAnnotation): PdfRect {
-	const [x0, y0, x1, y1] = entry.rect
-	const [left, top, right, bottom] = entry.fringe ?? [0, 0, 0, 0]
-	const inner: PdfRect = x1 - x0 > left + right && y1 - y0 > top + bottom ? [x0 + left, y0 + bottom, x1 - right, y1 - top] : entry.rect
+	const inner = withinFringe(entry.rect, entry.fringe)
 
 	if (entry.subtype !== "FreeText" || entry.width === null || entry.width <= 0) return inner
 
@@ -669,8 +774,33 @@ function placePicture(document: PDFDocument, annotation: PDFAnnotation, normal: 
 	}
 }
 
-// A thread's first annotation (not a reply) made on `page` from `entry`.
-function createRoot(document: PDFDocument, page: PDFPage, entry: XfdfAnnotation, now: Date): PDFAnnotation | null {
+// The quarter turn an imported stamp is drawn with: its appearance's own, or for a stamp drawn from its name the
+// page's, upright. One whose rect lies across the page as the reader sees it was placed before the page was turned. On
+// a page at 0 or 180 only a rect of exactly the shape MuPDF gives a named stamp (190 by 50), on end, shows that; which
+// way it was turned is not known, so it is taken as placed at 90, which keeps its size.
+// One flagged NoRotate stays unturned: viewers undo the page's turn for it (ISO 32000-2 §12.5.3).
+function stampTurn(page: PDFPage, entry: XfdfAnnotation): number {
+	if (entry.appearance?.type === "stream" && appearancePicture(entry.appearance) !== null) {
+		const matrix = entryOf(entry.appearance.entries, "Matrix")
+		const items = matrix?.type === "array" ? matrix.items : []
+
+		return quarterTurn(items.map(item => (item.type === "int" || item.type === "fixed" ? item.value : 0)))
+	}
+
+	if (((entry.flags ?? 0) & FLAG_NO_ROTATE) !== 0) return 0
+
+	const rotation = pageRotation(page)
+	const [x0, y0, x1, y1] = entry.rect
+	const width = x1 - x0
+	const height = y1 - y0
+
+	if (rotation % 180 !== 0) return width > height ? 0 : rotation
+
+	return height > 0 && Math.abs((width / height) * (190 / 50) - 1) < 0.01 ? 90 : rotation
+}
+
+// An annotation drawn as itself (drawnAsIs), made on `page` from `entry`.
+function createDrawn(document: PDFDocument, page: PDFPage, entry: XfdfAnnotation, now: Date): PDFAnnotation | null {
 	const picture = entry.subtype === "Stamp" && entry.appearance !== null && appearancePicture(entry.appearance) !== null
 
 	// An image stamp without a picture MuPDF can draw is left out, never placed as a named stamp it is not.
@@ -784,16 +914,32 @@ function createReply(document: PDFDocument, page: PDFPage, parent: PDFAnnotation
 	return reply
 }
 
-// Imports `entries` into the document: every thread's first annotation, then the replies whose parent is in the file
-// or already on the page, each after its parent. Entries on pages the document does not have, and those already there
+interface Placed {
+	readonly page: number
+	readonly annotation: PDFAnnotation
+}
+
+// An annotation's name on a page, and on whichever page it is: a name is unique on its page only (ISO 32000-2
+// §12.5.2), so a duplicated page repeats the names of the first.
+function onPage(page: number, name: string): string {
+	return `${String(page)} ${name}`
+}
+
+function anywhere(name: string): string {
+	return `* ${name}`
+}
+
+// Imports the entries `given` into the document: every thread's first annotation, then the replies whose parent is in
+// the file or already on the page, each after its parent. Entries on pages the document does not have, and those already there
 // (by /NM, or for an annotation without one by the name its export gave it), are left out. Returns the pages changed;
 // `onTextBox` is told of each text box made (whose text may need a layout in embedded fonts: textAppearance.ts).
 export function importXfdf(
 	document: PDFDocument,
-	entries: readonly XfdfAnnotation[],
+	given: readonly XfdfAnnotation[],
 	now: Date,
 	onTextBox?: (ref: PdfAnnotationRef) => void
 ): number[] {
+	const entries = withInlineNames(given)
 	const count = document.countPages()
 	const names = new Map<number, PageNames>()
 	const touched = new Set<number>()
@@ -807,122 +953,154 @@ export function importXfdf(
 
 		return found
 	}
-	// Where each name was made or found, so a reply on another page still finds its parent.
-	const placed = new Map<string, { readonly page: number; readonly annotation: PDFAnnotation }>()
-	// The annotation `name` (on `page`, else placed by this import); `entry` is the one exported under it, when known,
-	// and `parent` the annotation that entry replies to.
-	const lookup = (
-		name: string,
-		page: number,
-		entry?: XfdfAnnotation,
-		parent: PDFAnnotation | null = null
-	): { page: number; annotation: PDFAnnotation } | null => {
-		const here = page < count ? namesOf(page) : null
-		const named = here?.named.get(name)
+	// Where each entry was made or found, by its name on its page and (the first of that name) anywhere.
+	const placed = new Map<string, Placed>()
+	const place = (entry: XfdfAnnotation, at: Placed): void => {
+		if (entry.name === null) return
 
-		if (named !== undefined) return { page, annotation: named }
+		placed.set(onPage(entry.page, entry.name), at)
 
-		const unnamed = entry === undefined ? undefined : here?.unnamed.get(name)
+		if (!placed.has(anywhere(entry.name))) placed.set(anywhere(entry.name), at)
+		// A reply made on its parent's page does not take its name from that page's own.
+		if (at.page === entry.page) namesOf(at.page).named.set(entry.name, at.annotation)
+	}
+	// The annotation `page` has under `name`; `entry` is the one exported under it, when known, and `parent` the
+	// annotation that entry replies to.
+	const onItsPage = (name: string, page: number, entry?: XfdfAnnotation, parent: PDFAnnotation | null = null): Placed | null => {
+		if (page >= count) return null
 
-		if (unnamed !== undefined && entry !== undefined && sameAnnotation(unnamed, entry, parent)) return { page, annotation: unnamed }
+		const { named, unnamed, inline } = namesOf(page)
+		const known = named.get(name)
 
-		return placed.get(name) ?? null
+		if (known !== undefined) return { page, annotation: known }
+		if (entry === undefined) return null
+
+		if (name.startsWith(`${INLINE_NAME} `)) {
+			const at = inline.findIndex(candidate => sameAnnotation(candidate, entry, parent))
+			const [annotation] = at === -1 ? [] : inline.splice(at, 1)
+
+			return annotation === undefined ? null : { page, annotation }
+		}
+
+		const annotation = unnamed.get(name)
+
+		return annotation !== undefined && sameAnnotation(annotation, entry, parent) ? { page, annotation } : null
+	}
+	const finish = (entry: XfdfAnnotation, page: number, annotation: PDFAnnotation, turn: number): void => {
+		updateTurned(annotation, turn)
+		touched.add(page)
+
+		if (annotation.getType() === "FreeText") onTextBox?.({ page, id: annotationId(annotation) })
+
+		place(entry, { page, annotation })
 	}
 
 	for (const entry of entries) {
 		if (entry.inReplyTo !== null || entry.page >= count) continue
 
-		const existing = entry.name === null ? null : lookup(entry.name, entry.page, entry)
+		const existing = entry.name === null ? null : onItsPage(entry.name, entry.page, entry)
 
 		if (existing !== null) {
-			if (entry.name !== null) placed.set(entry.name, existing)
+			place(entry, existing)
 
 			continue
 		}
 
 		const page = loadPage(document, entry.page)
-		const annotation = createRoot(document, page, entry, now)
+		const annotation = createDrawn(document, page, entry, now)
 
-		if (annotation === null) continue
-
-		annotation.update()
-		touched.add(entry.page)
-
-		if (entry.subtype === "FreeText") onTextBox?.({ page: entry.page, id: annotationId(annotation) })
-
-		if (entry.name !== null) {
-			placed.set(entry.name, { page: entry.page, annotation })
-			namesOf(entry.page).named.set(entry.name, annotation)
-		}
+		if (annotation !== null) finish(entry, entry.page, annotation, stampTurn(page, entry))
 	}
 
 	// Replies breadth-first from those whose parent is placed: each reply is visited once, its own replies queued after it.
-	const replies = new Map<string, XfdfAnnotation[]>()
+	// A parent is the one of that name on the reply's page, else on any other.
+	const inFile = new Set(entries.flatMap(entry => (entry.name === null ? [] : [onPage(entry.page, entry.name)])))
+	const waiting = new Map<string, XfdfAnnotation[]>()
 	const queue: XfdfAnnotation[] = []
+	const parentKey = (entry: XfdfAnnotation, name: string): string => {
+		const own = onPage(entry.page, name)
+
+		return inFile.has(own) ? own : anywhere(name)
+	}
+	const parentOf = (entry: XfdfAnnotation): Placed | null =>
+		entry.inReplyTo === null ? null : (onItsPage(entry.inReplyTo, entry.page) ?? placed.get(parentKey(entry, entry.inReplyTo)) ?? null)
 
 	for (const entry of entries) {
 		if (entry.inReplyTo === null) continue
 
-		const siblings = replies.get(entry.inReplyTo)
-
-		if (siblings === undefined) replies.set(entry.inReplyTo, [entry])
-		else siblings.push(entry)
-	}
-
-	const release = (name: string | null): void => {
-		const waiting = name === null ? undefined : replies.get(name)
-
-		if (name === null || waiting === undefined) return
-
-		replies.delete(name)
-
-		for (const entry of waiting) queue.push(entry)
-	}
-
-	// Parents not in the file's replies: thread roots (placed above) or annotations already on the page.
-	for (const [parent, waiting] of [...replies]) {
-		const later: XfdfAnnotation[] = []
-
-		for (const entry of waiting) {
-			if (lookup(parent, entry.page) !== null) queue.push(entry)
-			else later.push(entry)
-		}
-
-		if (later.length === 0) replies.delete(parent)
-		else if (later.length !== waiting.length) replies.set(parent, later)
-	}
-
-	for (let next = 0; next < queue.length; next++) {
-		const entry = queue[next]
-
-		if (entry === undefined) continue
-
-		const parent = lookup(entry.inReplyTo ?? "", entry.page)
-
-		if (parent === null) continue
-
-		const existing = entry.name !== null && entry.page < count ? lookup(entry.name, entry.page, entry, parent.annotation) : null
-
-		if (existing !== null) {
-			if (entry.name !== null) placed.set(entry.name, existing)
-
-			release(entry.name)
+		if (parentOf(entry) !== null) {
+			queue.push(entry)
 
 			continue
 		}
 
-		const page = loadPage(document, parent.page)
-		const reply = createReply(document, page, parent.annotation, entry, now)
+		const key = parentKey(entry, entry.inReplyTo)
+		const siblings = waiting.get(key)
 
-		reply.update()
-		touched.add(parent.page)
+		if (siblings === undefined) waiting.set(key, [entry])
+		else siblings.push(entry)
+	}
 
-		if (entry.name !== null) {
-			placed.set(entry.name, { page: parent.page, annotation: reply })
-			namesOf(parent.page).named.set(entry.name, reply)
+	const release = (entry: XfdfAnnotation): void => {
+		if (entry.name === null) return
+
+		for (const key of [onPage(entry.page, entry.name), anywhere(entry.name)]) {
+			for (const reply of waiting.get(key) ?? []) queue.push(reply)
+
+			waiting.delete(key)
+		}
+	}
+
+	// The annotation a reply already is: on its own page, or on its parent's, where an import puts it.
+	const existingReply = (entry: XfdfAnnotation, parent: Placed): Placed | null => {
+		if (entry.name === null) return null
+
+		const own = placed.get(onPage(entry.page, entry.name)) ?? onItsPage(entry.name, entry.page, entry, parent.annotation)
+
+		if (own !== null || parent.page === entry.page) return own
+
+		const moved = onItsPage(entry.name, parent.page)
+
+		return moved !== null && repliesTo(moved.annotation, parent.annotation) ? moved : null
+	}
+
+	for (let next = 0; next < queue.length; next++) {
+		const entry = queue[next]
+		const parent = entry === undefined ? null : parentOf(entry)
+
+		if (entry === undefined || parent === null) continue
+
+		const existing = existingReply(entry, parent)
+
+		if (existing !== null) {
+			place(entry, existing)
+			release(entry)
+
+			continue
 		}
 
-		release(entry.name)
+		if (!drawnAsIs(entry)) {
+			finish(entry, parent.page, createReply(document, loadPage(document, parent.page), parent.annotation, entry, now), 0)
+			release(entry)
+
+			continue
+		}
+
+		if (entry.page >= count) continue
+
+		const page = loadPage(document, entry.page)
+		const member = createDrawn(document, page, entry, now)
+
+		if (member === null) continue
+
+		// A group is on one page: a member of another page's stands alone where it was drawn.
+		if (parent.page === entry.page) {
+			member.getObject().put("IRT", parent.annotation.getObject())
+			member.getObject().put("RT", document.newName("Group"))
+		}
+
+		finish(entry, entry.page, member, stampTurn(page, entry))
+		release(entry)
 	}
 
 	return [...touched].sort((a, b) => a - b)

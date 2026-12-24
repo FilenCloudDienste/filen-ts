@@ -37,6 +37,7 @@ import {
 	textOf,
 	userDelta
 } from "./shared"
+import { updateTurned } from "./stampTurn"
 
 // Changing existing annotations. Each function is one command (the caller wraps it in one journal operation; a drag
 // is one call at its end) and returns the pages it touched. Locked or read-only annotations are refused.
@@ -137,7 +138,7 @@ export function moveAnnotation(document: PDFDocument, ref: PdfAnnotationRef, dx:
 	}
 
 	stampModified(annotation, now)
-	annotation.update()
+	updateTurned(annotation)
 
 	return [ref.page]
 }
@@ -261,7 +262,7 @@ export function resizeAnnotation(document: PDFDocument, ref: PdfAnnotationRef, r
 	}
 
 	stampModified(annotation, now)
-	annotation.update()
+	updateTurned(annotation)
 
 	return [ref.page]
 }
@@ -305,7 +306,7 @@ export function setAnnotationStyle(document: PDFDocument, ref: PdfAnnotationRef,
 	}
 
 	stampModified(annotation, now)
-	annotation.update()
+	updateTurned(annotation)
 
 	return [ref.page]
 }
@@ -318,7 +319,7 @@ export function setAnnotationText(document: PDFDocument, ref: PdfAnnotationRef, 
 	annotation.setContents(text)
 	annotation.getObject().delete("RC")
 	stampModified(annotation, now)
-	annotation.update()
+	updateTurned(annotation)
 
 	return [ref.page]
 }
@@ -335,6 +336,10 @@ export function deleteAnnotation(document: PDFDocument, ref: PdfAnnotationRef): 
 
 		for (const other of all) {
 			const id = annotationId(other)
+
+			// An inline reply (no object number) stays: 0 would doom every inline annotation of the page.
+			if (id === 0) continue
+
 			const parent = other.getObject().get("IRT")
 
 			if (!doomed.has(id) && parent.isIndirect() && doomed.has(parent.asIndirect())) {

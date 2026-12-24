@@ -24,6 +24,7 @@ import {
 	addStickyNote,
 	addTextMarkup,
 	attachmentName,
+	deleteAnnotation,
 	importXfdf,
 	listAnnotationAttachments,
 	listAnnotations,
@@ -34,7 +35,8 @@ import {
 	removeDocumentAttachment,
 	resizeAnnotation,
 	setReviewState,
-	withPageScope
+	withPageScope,
+	xfdfNeedsTextLayout
 } from "../../dom/pdfedit/annotations"
 import { makePdf } from "./fixtures"
 import { startEngine, stopEngines } from "./harness"
@@ -55,6 +57,10 @@ function open(bytes: Uint8Array = makePdf({ pages: 2 })): mupdf.PDFDocument {
 	if (document === null) throw new Error("not a PDF")
 
 	return document
+}
+
+function raise(): never {
+	throw new Error("missing")
 }
 
 function save(document: mupdf.PDFDocument): Uint8Array {
@@ -728,6 +734,438 @@ describe("XFDF with MuPDF documents", () => {
 		const threads = withPageScope(document, () => readCommentThreads(document, [0]))
 
 		expect(threads.map(thread => thread.replies.map(reply => reply.text))).toEqual([["Agreed"], ["Agreed"]])
+	})
+
+	it("imports the annotations a page holds inline into another file, all of them, and never twice", () => {
+		const document = open()
+		const annots = document.newArray()
+
+		annots.push(document.addObject({ Type: "Annot", Subtype: "Square", Rect: [10, 10, 40, 40] }))
+
+		for (const y of [100, 200])
+			annots.push({
+				Type: "Annot",
+				Subtype: "FreeText",
+				Rect: [100, y, 200, y + 20],
+				Contents: document.newString(`Box ${String(y)}`),
+				DA: document.newString("/Helv 12 Tf 0 g")
+			})
+
+		document.findPage(0).put("Annots", annots)
+
+		const entries = exportAll(document)
+		const contents = (from: mupdf.PDFDocument): string[] => exportAll(from).map(entry => entry.contents)
+
+		expect(new Set(entries.map(entry => entry.name)).size).toBe(3)
+		expect(withPageScope(document, () => importXfdf(document, entries, NOW))).toEqual([])
+		// Earlier exports named every inline annotation alike.
+		expect(
+			withPageScope(document, () =>
+				importXfdf(
+					document,
+					entries.slice(1).map(entry => ({ ...entry, name: "annot-0" })),
+					NOW
+				)
+			)
+		).toEqual([])
+		expect(contents(document)).toEqual(["", "Box 100", "Box 200"])
+
+		const other = open()
+
+		expect(withPageScope(other, () => importXfdf(other, entries, NOW))).toEqual([0])
+		expect(contents(other)).toEqual(["", "Box 100", "Box 200"])
+		expect(withPageScope(other, () => importXfdf(other, entries, NOW))).toEqual([])
+
+		// The names do not change when an annotation before them goes.
+		const [square] = withPageScope(document, () => listAnnotations(document, 0))
+
+		if (square === undefined) throw new Error("no square")
+
+		withPageScope(document, () => deleteAnnotation(document, { page: 0, id: square.id }))
+		expect(withPageScope(document, () => importXfdf(document, entries.slice(1), NOW))).toEqual([])
+	})
+
+	it("imports every inline annotation an earlier export named alike into another file, and never twice", () => {
+		const document = open()
+		const annots = document.newArray()
+		const square = document.addObject({ Type: "Annot", Subtype: "Square", Rect: [10, 10, 40, 40] })
+		const inline = (Subtype: string, x: number, contents: string, more: Record<string, unknown> = {}): void => {
+			annots.push({ Type: "Annot", Subtype, Rect: [x, 100, x + 20, 120], Contents: document.newString(contents), ...more })
+		}
+
+		annots.push(square)
+		inline("Square", 100, "a")
+		inline("Square", 200, "b")
+		// Two at one place.
+		inline("Text", 300, "c")
+		inline("Text", 300, "d")
+		inline("Text", 400, "e", { IRT: square })
+		inline("Text", 400, "f", { IRT: square })
+		document.findPage(0).put("Annots", annots)
+
+		const all = ["", "a", "b", "c", "d", "e", "f"]
+		const entries = parseXfdf(writeXfdf(exportAll(document), null)).map(entry =>
+			entry.contents === "" ? entry : { ...entry, name: "annot-0" }
+		)
+		const contents = (from: mupdf.PDFDocument): string[] => exportAll(from).map(entry => entry.contents)
+
+		expect(entries.map(entry => entry.contents)).toEqual(all)
+		expect(withPageScope(document, () => importXfdf(document, entries, NOW))).toEqual([])
+		expect(contents(document)).toEqual(all)
+
+		const other = open()
+
+		expect(withPageScope(other, () => importXfdf(other, entries, NOW))).toEqual([0])
+		expect(contents(other)).toEqual(all)
+		expect(withPageScope(other, () => importXfdf(other, entries, NOW))).toEqual([])
+		expect(withPageScope(other, () => importXfdf(other, exportAll(other), NOW))).toEqual([])
+		expect(contents(other)).toEqual(all)
+
+		// An import of an earlier version made only the first, under that name: the others are added to it.
+		const earlier = open()
+
+		withPageScope(earlier, () => importXfdf(earlier, [{ ...(entries[1] ?? raise()), name: "old" }], NOW))
+		earlier.loadPage(0).getAnnotations()[0]?.getObject().put("NM", earlier.newString("annot-0"))
+		withPageScope(earlier, () => importXfdf(earlier, entries, NOW))
+		expect(contents(earlier).sort()).toEqual(all)
+		expect(withPageScope(earlier, () => importXfdf(earlier, entries, NOW))).toEqual([])
+
+		// There it can have a reply, exported beside the inline ones that page has itself.
+		const replied = open()
+		const thread = withPageScope(replied, () => {
+			const [, a, b] = entries
+			const reply = { ...(entries[5] ?? raise()), name: "r", inReplyTo: "annot-0" }
+
+			importXfdf(replied, [a ?? raise(), b ?? raise(), reply], NOW)
+
+			return readCommentThreads(replied, [0])
+		})
+
+		expect(thread.map(({ root, replies }) => [root.text, replies.map(reply => reply.text)])).toEqual([
+			["a", []],
+			["b", ["e"]]
+		])
+	})
+
+	it("keeps the inline annotations of different files apart, and those of a file that has both", () => {
+		const inlineNotes = (author: string, x: number): mupdf.PDFDocument => {
+			const document = open()
+			const annots = document.newArray()
+
+			for (const [index, y] of [100.12345, 200].entries()) {
+				annots.push({
+					Type: "Annot",
+					Subtype: "Text",
+					Rect: [x, y, x + 20, y + 20],
+					Contents: document.newString(`${author} ${String(index + 1)}`)
+				})
+			}
+
+			document.findPage(0).put("Annots", annots)
+
+			return document
+		}
+		const file = (document: mupdf.PDFDocument): XfdfAnnotation[] => parseXfdf(writeXfdf(exportAll(document), null))
+		const imported = (into: mupdf.PDFDocument, entries: readonly XfdfAnnotation[]): string[] => {
+			withPageScope(into, () => importXfdf(into, entries, NOW))
+
+			return exportAll(into).map(entry => entry.contents)
+		}
+		const ann = file(inlineNotes("ann", 100))
+		const bob = file(inlineNotes("bob", 300))
+		const both = open()
+
+		imported(both, ann)
+		expect(imported(both, bob)).toEqual(["ann 1", "ann 2", "bob 1", "bob 2"])
+
+		// Its own inline notes beside imported ones, exported again.
+		const own = inlineNotes("own", 400)
+
+		imported(own, ann)
+		expect(imported(open(), file(own))).toEqual(["own 1", "own 2", "ann 1", "ann 2"])
+
+		// An earlier export of the same PDF names them alike: both give one set.
+		expect(
+			imported(
+				both,
+				ann.map(entry => ({ ...entry, name: "annot-0" }))
+			)
+		).toEqual(["ann 1", "ann 2", "bob 1", "bob 2"])
+	})
+
+	it("deletes an annotation without the inline ones of its page, an inline reply to it included", () => {
+		const document = open()
+		const annots = document.newArray()
+		const square = document.addObject({ Type: "Annot", Subtype: "Square", Rect: [10, 10, 40, 40] })
+		// With an appearance: MuPDF then finds an inline entry again when it deletes the annotation.
+		const AP = { N: document.addStream("0 0 20 20 re f", { Type: "XObject", Subtype: "Form", BBox: [0, 0, 20, 20] }) }
+
+		annots.push(square)
+		annots.push({ Type: "Annot", Subtype: "Text", Rect: [10, 10, 30, 30], IRT: square, AP })
+		annots.push({ Type: "Annot", Subtype: "Text", Rect: [100, 100, 120, 120], AP })
+		document.findPage(0).put("Annots", annots)
+		withPageScope(document, () => deleteAnnotation(document, { page: 0, id: square.asIndirect() }))
+		expect(
+			document
+				.loadPage(0)
+				.getAnnotations()
+				.map(annotation => annotation.getType())
+		).toEqual(["Text", "Text"])
+	})
+
+	it("carries the colour table of a stamp's palette picture byte for byte, however the PDF holds it", () => {
+		// 16 x 16 pixels, one of each index, over a table of 256 colours holding every byte value.
+		const table = Uint8Array.from({ length: 768 }, (_, index) => (index * 7 + (index % 3) * 90) & 0xff)
+		const stamped = (lookup: (document: mupdf.PDFDocument) => mupdf.PDFObject): mupdf.PDFDocument => {
+			const document = open()
+			const image = document.addStream(
+				Uint8Array.from({ length: 256 }, (_, index) => index),
+				{
+					Type: "XObject",
+					Subtype: "Image",
+					Width: 16,
+					Height: 16,
+					BitsPerComponent: 8,
+					ColorSpace: [document.newName("Indexed"), document.newName("DeviceRGB"), 255, lookup(document)]
+				}
+			)
+			const form = document.addStream("q 16 0 0 16 0 0 cm /Im0 Do Q", {
+				Type: "XObject",
+				Subtype: "Form",
+				BBox: [0, 0, 16, 16],
+				Resources: { XObject: { Im0: image } }
+			})
+
+			document
+				.findPage(0)
+				.put("Annots", [document.addObject({ Type: "Annot", Subtype: "Stamp", F: 4, Rect: [100, 100, 260, 260], AP: { N: form } })])
+
+			return open(save(document))
+		}
+		const pixels = (document: mupdf.PDFDocument): number[] => {
+			const [annotation] = document.loadPage(0).getAnnotations()
+			const xobjects = annotation?.getObject().get("AP", "N", "Resources", "XObject")
+			const found: number[] = []
+
+			xobjects?.forEach(value => {
+				const image = document.loadImage(value)
+				const pixmap = image.toPixmap()
+
+				found.push(...pixmap.getPixels())
+				pixmap.destroy()
+				image.destroy()
+			})
+
+			return found
+		}
+		const copyOf = (document: mupdf.PDFDocument): mupdf.PDFDocument => {
+			const target = open()
+
+			expect(withPageScope(target, () => importXfdf(target, parseXfdf(writeXfdf(exportAll(document), null)), NOW))).toEqual([0])
+
+			return open(save(target))
+		}
+
+		for (const document of [
+			stamped(pdf => pdf.newByteString(table)),
+			stamped(pdf => pdf.addObject(pdf.newByteString(table))),
+			stamped(pdf => pdf.addStream(table, {}))
+		]) {
+			const first = copyOf(document)
+
+			expect(pixels(document)).toEqual([...table])
+			expect(pixels(first)).toEqual([...table])
+			// MuPDF stores the table of a picture it places as a string: a copy exports as well.
+			expect(pixels(copyOf(first))).toEqual([...table])
+		}
+	})
+
+	it("gives a filled shape without a border colour no border", () => {
+		const source = open()
+
+		withPageScope(source, () => {
+			for (const kind of ["Square", "Circle"] as const)
+				addShape(source, { page: 0, author: AUTHOR, now: NOW, kind, rect: [100, 120, 220, 200], fill: [0, 1, 0] })
+
+			addPolyShape(source, {
+				page: 0,
+				author: AUTHOR,
+				now: NOW,
+				kind: "Polygon",
+				fill: [0, 1, 0],
+				vertices: [
+					[50, 300],
+					[150, 300],
+					[100, 380]
+				]
+			})
+
+			for (const annotation of source.loadPage(0).getAnnotations()) annotation.setColor([])
+		})
+
+		const target = open()
+		const entries = parseXfdf(writeXfdf(exportAll(source), null))
+
+		expect(entries.map(entry => [entry.color, entry.interiorColor])).toEqual([
+			[null, [0, 1, 0]],
+			[null, [0, 1, 0]],
+			[null, [0, 1, 0]]
+		])
+		withPageScope(target, () => importXfdf(target, entries, NOW))
+		expect(
+			target
+				.loadPage(0)
+				.getAnnotations()
+				.map(annotation => annotation.getColor())
+		).toEqual([[], [], []])
+
+		// A line or a shape no colour is given for at all still shows.
+		const sparse = open()
+
+		withPageScope(sparse, () =>
+			importXfdf(
+				sparse,
+				parseXfdf(`<xfdf xmlns="http://ns.adobe.com/xfdf/"><annots>
+<line page="0" rect="0,0,100,100" start="10,20" end="90,80" interior-color="#00FF00"/>
+<square page="0" rect="0,0,100,100"/>
+</annots></xfdf>`),
+				NOW
+			)
+		)
+		expect(
+			sparse
+				.loadPage(0)
+				.getAnnotations()
+				.map(annotation => annotation.getColor().length)
+		).toEqual([3, 3])
+	})
+
+	it("places the members of a group as they are drawn, and never twice", () => {
+		const document = open()
+		const file = `<xfdf xmlns="http://ns.adobe.com/xfdf/"><annots>
+<strikeout page="0" rect="72,715,160,745" color="#FF0000" name="s1" inreplyto="c1" replyType="group" intent="StrikeOutTextEdit" flags="print" coords="72,745,160,745,72,715,160,715"/>
+<caret page="0" rect="160,715,170,730" name="c1" intent="Replace"><contents>new words</contents></caret>
+<circle page="0" rect="200,200,260,240" name="o1" color="#0000FF" inreplyto="c1" replyType="group" flags="print"/>
+<freetext page="0" rect="300,600,500,650" name="f1" inreplyto="c1" replyType="group"><defaultappearance>/Helv 12 Tf 0 g</defaultappearance><contents>\u4e2d</contents></freetext>
+<text page="0" rect="72,715,92,735" name="r1" inreplyto="c1" replyType="reply"><contents>Agreed</contents></text>
+<text page="0" rect="72,715,92,735" name="v1" inreplyto="c1" replyType="group" statemodel="Review" state="Accepted"/>
+<square page="1" rect="10,10,60,60" name="q1" inreplyto="c1" replyType="group" flags="print"/>
+<square page="7" rect="10,10,60,60" name="q2" inreplyto="c1" replyType="group"/>
+<line page="0" rect="0,0,9,9" name="l1" inreplyto="c1" replyType="group"/>
+</annots></xfdf>`
+		const entries = parseXfdf(file)
+		const boxes: number[] = []
+		// A shape's rect grows by its border.
+		const tens = (value: number): number => Math.round(value / 10) * 10
+
+		expect(entries.filter(xfdfNeedsTextLayout).map(entry => entry.name)).toEqual(["f1"])
+		expect(withPageScope(document, () => importXfdf(document, entries, NOW, ref => boxes.push(ref.id)))).toEqual([0, 1])
+
+		const exported = exportAll(document)
+		const byName = new Map(exported.map(entry => [entry.name, entry]))
+		const box = document
+			.loadPage(0)
+			.getAnnotations()
+			.find(annotation => annotation.getType() === "FreeText")
+
+		expect(boxes).toEqual([box?.getObject().asIndirect()])
+		expect(byName.get("s1")).toMatchObject({
+			subtype: "StrikeOut",
+			inReplyTo: "c1",
+			replyType: "group",
+			intent: "StrikeOutTextEdit",
+			flags: 4,
+			color: [1, 0, 0]
+		})
+		near(byName.get("s1")?.quads ?? [], [72, 745, 160, 745, 72, 715, 160, 715])
+		expect(byName.get("o1")).toMatchObject({ subtype: "Circle", inReplyTo: "c1", replyType: "group", flags: 4 })
+		expect(byName.get("o1")?.rect.map(tens)).toEqual([200, 200, 260, 240])
+		expect(byName.get("f1")).toMatchObject({ subtype: "FreeText", inReplyTo: "c1", replyType: "group" })
+		// Replies and review states are the Comments panel's.
+		expect(byName.get("r1")).toMatchObject({ subtype: "Text", inReplyTo: "c1", replyType: "reply" })
+		expect(byName.get("v1")).toMatchObject({ subtype: "Text", inReplyTo: "c1", state: "Accepted" })
+		// A member on another page than its parent is on its own page, by itself.
+		expect(byName.get("q1")).toMatchObject({ subtype: "Square", page: 1, inReplyTo: null })
+		expect(byName.get("q1")?.rect.map(tens)).toEqual([10, 10, 60, 60])
+		expect(byName.has("q2") || byName.has("l1")).toBe(false)
+
+		const threads = withPageScope(document, () => readCommentThreads(document, [0]))
+
+		expect(threads.map(thread => [thread.root.type, thread.replies.map(reply => reply.text)])).toEqual([["Caret", ["Agreed"]]])
+
+		// Neither the file nor what is exported here adds anything again; a copy gets the same.
+		expect(withPageScope(document, () => importXfdf(document, entries, NOW))).toEqual([])
+		expect(withPageScope(document, () => importXfdf(document, parseXfdf(writeXfdf(exported, null)), NOW))).toEqual([])
+
+		const copy = open()
+
+		withPageScope(copy, () => importXfdf(copy, parseXfdf(writeXfdf(exported, null)), NOW))
+		expect(
+			exportAll(copy)
+				.map(entry => [entry.name, entry.subtype, entry.page, entry.inReplyTo])
+				.sort()
+		).toEqual(exported.map(entry => [entry.name, entry.subtype, entry.page, entry.inReplyTo]).sort())
+	})
+
+	it("keeps the threads of two pages apart when they repeat the same names", () => {
+		const document = open()
+		// The second page's r1 is one reply deeper than the first's, and each r2 is listed before its parent.
+		const entries = parseXfdf(`<xfdf xmlns="http://ns.adobe.com/xfdf/"><annots>
+<text page="1" rect="0,0,9,9" name="r2" inreplyto="r1"><contents>1 r2</contents></text>
+<text page="0" rect="0,0,9,9" name="r2" inreplyto="r1"><contents>0 r2</contents></text>
+<text page="1" rect="0,0,9,9" name="r1" inreplyto="r0"><contents>1 r1</contents></text>
+<text page="0" rect="0,0,9,9" name="r1" inreplyto="n1"><contents>0 r1</contents></text>
+<text page="1" rect="0,0,9,9" name="r0" inreplyto="n1"><contents>1 r0</contents></text>
+<square page="0" rect="100,100,200,200" name="n1"><contents>0 n1</contents></square>
+<square page="1" rect="100,100,200,200" name="n1"><contents>1 n1</contents></square>
+</annots></xfdf>`)
+
+		expect(withPageScope(document, () => importXfdf(document, entries, NOW))).toEqual([0, 1])
+		expect(
+			exportAll(document)
+				.map(entry => `${String(entry.page)} ${entry.contents} > ${String(entry.inReplyTo)}`)
+				.sort()
+		).toEqual(["0 0 n1 > null", "0 0 r1 > n1", "0 0 r2 > r1", "1 1 n1 > null", "1 1 r0 > n1", "1 1 r1 > r0", "1 1 r2 > r1"])
+		// The parent each /IRT names is on the reply's own page.
+		for (const page of [0, 1]) {
+			const annotations = document.loadPage(page).getAnnotations()
+			const ids = new Set(annotations.map(annotation => annotation.getObject().asIndirect()))
+
+			for (const annotation of annotations) {
+				const parent = annotation.getObject().get("IRT")
+
+				expect(parent.isNull() || ids.has(parent.asIndirect())).toBe(true)
+			}
+		}
+
+		expect(withPageScope(document, () => importXfdf(document, entries, NOW))).toEqual([])
+	})
+
+	it("puts a reply whose parent is on another page under it, with its own replies, and never twice", () => {
+		const document = open()
+		const entries = parseXfdf(`<xfdf xmlns="http://ns.adobe.com/xfdf/"><annots>
+<text page="1" rect="0,0,9,9" name="r2" inreplyto="r1"><contents>Second</contents></text>
+<text page="1" rect="0,0,9,9" name="r1" inreplyto="n1"><contents>First</contents></text>
+<square page="0" rect="100,100,200,200" name="n1"/>
+<circle page="0" rect="300,300,400,400" name="r1" inreplyto="n1" replyType="group"/>
+</annots></xfdf>`)
+
+		expect(withPageScope(document, () => importXfdf(document, entries.slice(0, 3), NOW))).toEqual([0])
+		expect(withPageScope(document, () => readCommentThreads(document, [0]))[0]?.replies.map(reply => reply.text)).toEqual([
+			"First",
+			"Second"
+		])
+		expect(withPageScope(document, () => importXfdf(document, entries.slice(0, 3), NOW))).toEqual([])
+
+		// Its name does not stand for one the parent's page has itself.
+		const both = open()
+
+		withPageScope(both, () => importXfdf(both, entries, NOW))
+		expect(
+			exportAll(both)
+				.map(entry => `${entry.subtype} ${String(entry.name)}`)
+				.sort()
+		).toEqual(["Circle r1", "Square n1", "Text r1", "Text r2"])
 	})
 
 	it(

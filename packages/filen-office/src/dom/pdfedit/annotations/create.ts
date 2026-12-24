@@ -22,6 +22,7 @@ import {
 	type PdfTextFont
 } from "../../../core/pdfedit/annotations"
 import { textFontResource } from "../../../core/pdfedit/textFonts"
+import { pageRotation } from "../sign"
 import {
 	annotationId,
 	checkRect,
@@ -35,6 +36,7 @@ import {
 	stampCreated,
 	stampModified
 } from "./shared"
+import { updateTurned } from "./stampTurn"
 
 // Creating annotations. Each function is one command: it mutates the document (the caller wraps it in one journal
 // operation), regenerates the new annotation's appearance, and returns the created ref and the pages it touched.
@@ -65,8 +67,8 @@ const MIN_FONT_SIZE = 4
 const MAX_FONT_SIZE = 144
 const MAX_STROKES = 1000
 
-function created(annotation: PDFAnnotation, page: number): PdfCreated {
-	annotation.update()
+function created(annotation: PDFAnnotation, page: number, turn = 0): PdfCreated {
+	updateTurned(annotation, turn)
 
 	return { ref: { page, id: annotationId(annotation) }, pages: [page] }
 }
@@ -435,7 +437,7 @@ export function setStampImageOf(document: PDFDocument, annotation: PDFAnnotation
 }
 
 // An image stamp: `image` is the encoded file (PNG, JPEG, …; HEIC converted by the host first) drawn into `rect`.
-// The caller keeps `rect` at the image's aspect ratio.
+// The caller keeps `rect` at the image's aspect ratio. Like every stamp, it is upright as the reader sees the page.
 export function addImageStamp(
 	mupdf: MupdfModule,
 	document: PDFDocument,
@@ -457,7 +459,7 @@ export function addImageStamp(
 
 	stampCreated(annotation, input.author, input.now)
 
-	return created(annotation, input.page)
+	return created(annotation, input.page, pageRotation(page))
 }
 
 // A standard stamp ("Approved", "Draft", …) placed in `rect` as given (the caller keeps the stamp's aspect).
@@ -465,13 +467,14 @@ export function addPresetStamp(
 	document: PDFDocument,
 	input: PdfAuthored & { readonly rect: PdfRect; readonly name: PdfPresetStamp }
 ): PdfCreated {
-	const annotation = loadPage(document, input.page).createAnnotation("Stamp")
+	const page = loadPage(document, input.page)
+	const annotation = page.createAnnotation("Stamp")
 
 	annotation.setIcon(input.name)
 	annotation.setRect(mutableRect(checkRect(input.rect)))
 	stampCreated(annotation, input.author, input.now)
 
-	return created(annotation, input.page)
+	return created(annotation, input.page, pageRotation(page))
 }
 
 // A sticky note (Text with its popup) whose icon's top-left is `at`, carrying `text`.

@@ -2,7 +2,9 @@ import type { AnnotColor, PDFAnnotation, PDFPage, Point } from "mupdf"
 import { clamp01, normalizeRect, type PdfRgb } from "../../../core/pdfedit/annotations"
 import { fillTextFont, needsTextLayout, textFontResource, type PdfFillFont } from "../../../core/pdfedit/textFonts"
 import { FLAG_PRINT, mutableRect, stampCreated } from "../annotations/shared"
+import { updateTurned } from "../annotations/stampTurn"
 import type { MupdfModule } from "../protocol"
+import { pageRotation } from "../sign"
 import {
 	fitBox,
 	signatureAspect,
@@ -129,7 +131,8 @@ export function addFillMark(page: PDFPage, options: PdfFillMarkOptions): PDFAnno
 	return annotation
 }
 
-// A visual signature or initials: an image signature as a Stamp showing the PNG, drawn strokes as an Ink annotation.
+// A visual signature or initials, upright as the reader sees the page: an image signature as a Stamp showing the PNG,
+// drawn strokes as an Ink annotation.
 export function placeVisualSignature(
 	mupdf: Pick<MupdfModule, "Image">,
 	page: PDFPage,
@@ -162,7 +165,7 @@ export function placeVisualSignature(
 
 	annotation.setSubject(SUBJECTS[options.role])
 	stamp(annotation, options)
-	annotation.update()
+	updateTurned(annotation, pageRotation(page))
 
 	return annotation
 }
