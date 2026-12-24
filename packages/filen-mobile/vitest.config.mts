@@ -57,6 +57,8 @@ export default defineConfig({
 			"uniffi-bindgen-react-native": path.resolve(import.meta.dirname, "./src/tests/mocks/uniffiBindgenReactNative.ts"),
 			// The real expo-file-system reads __DEV__ at import, so it cannot load in Node. A per-file
 			// vi.mock("expo-file-system", ...) still overrides this (the fast/strict/inline variants).
+			// "/legacy" first: the plain key matches it as a prefix.
+			"expo-file-system/legacy": path.resolve(import.meta.dirname, "./src/tests/mocks/expoFileSystemLegacy.ts"),
 			"expo-file-system": path.resolve(import.meta.dirname, "./src/tests/mocks/expoFileSystem.ts")
 		}
 	}

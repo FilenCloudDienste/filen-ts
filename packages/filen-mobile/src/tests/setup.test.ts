@@ -126,6 +126,7 @@ vi.mock("@/features/drive/driveSearch", () => ({
 	default: { init: vi.fn(async () => {}), closeActive: vi.fn(async () => {}), teardownOnLogout: vi.fn(async () => {}) }
 }))
 vi.mock("@/features/drive/driveUpload", () => ({ offerLeftoverCaptures: vi.fn(async () => {}) }))
+vi.mock("@/lib/legacyAppDataSweep", () => ({ sweepLegacyAppData: vi.fn(async () => {}) }))
 vi.mock("@/lib/tmp", () => ({ sweepTmpDir: mockSweepTmpDir, sweepOrphanedPicks: mockSweepOrphanedPicks }))
 vi.mock("@/lib/fsUtils", () => ({ sweepStrayDownloadFiles: mockSweepStrayDownloadFiles }))
 vi.mock("@/lib/reconnect", () => ({ startReconnectListener: mockStartReconnectListener }))
@@ -140,6 +141,7 @@ vi.mock("@/lib/theme", () => ({ initTheme: mockInitTheme }))
 
 import setup from "@/lib/setup"
 import { offerLeftoverCaptures } from "@/features/drive/driveUpload"
+import { sweepLegacyAppData } from "@/lib/legacyAppDataSweep"
 import logger from "@/lib/logger"
 import fileProvider from "@/features/settings/fileProvider"
 
@@ -305,6 +307,22 @@ describe("setup.setup", () => {
 		await setup.setup()
 
 		expect(offerLeftoverCaptures).toHaveBeenCalledOnce()
+	})
+
+	// Signed out, the 3.x data is the last way to recover something for a user who lost the password.
+	it("sweeps the 3.x data only for a signed-in user with the app in use", async () => {
+		await setup.setup()
+
+		expect(sweepLegacyAppData).not.toHaveBeenCalled()
+
+		mockAuth.isAuthed.mockResolvedValue({ isAuthed: true, stringifiedClient: STRINGIFIED_CLIENT })
+		await setup.setup({ background: true })
+
+		expect(sweepLegacyAppData).not.toHaveBeenCalled()
+
+		await setup.setup()
+
+		expect(sweepLegacyAppData).toHaveBeenCalledOnce()
 	})
 
 	it("initialises secureStore, sqlite, queries, i18n, and theme unconditionally", async () => {

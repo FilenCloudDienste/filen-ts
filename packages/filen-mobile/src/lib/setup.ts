@@ -20,6 +20,7 @@ import { CACHE_MAX_SIZE_BYTES } from "@/lib/cacheEviction"
 import logger from "@/lib/logger"
 import { connectFileKindVerdictStorage } from "@/lib/fileKindVerdictStorage"
 import { sweepOrphanedPicks } from "@/lib/tmp"
+import { sweepLegacyAppData } from "@/lib/legacyAppDataSweep"
 
 // Serializes setup() so a concurrent invocation (e.g. background task overlapping the
 // foreground launch) can't run the init flow twice. No other instance state -> plain object.
@@ -213,6 +214,12 @@ const setup = {
 					// Camera and scan files an earlier process could not upload. Asks once the app is unlocked and in front.
 					offerLeftoverCaptures().catch(e => {
 						logger.error("setup", "offerLeftoverCaptures failed", { error: e })
+					})
+
+					// Data the 3.x app left behind. Signed in only: until then it is the last way to recover something for a
+					// user who lost the password. Deletes nothing before the app is unlocked and in front.
+					sweepLegacyAppData().catch(e => {
+						logger.error("setup", "sweepLegacyAppData failed", { error: e })
 					})
 
 					// One-time (per launch) beta migration: re-encrypt a legacy plaintext auth.json if the
