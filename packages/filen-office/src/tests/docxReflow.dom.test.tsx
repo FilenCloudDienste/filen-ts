@@ -1,4 +1,6 @@
 // @vitest-environment happy-dom
+import { readFileSync } from "node:fs"
+import { join } from "node:path"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 import { TextSelection } from "prosemirror-state"
@@ -694,7 +696,10 @@ describe("ReflowView", () => {
 			editor.setRevisionMarks({ insertionsDeletions: false, hiddenAuthors: new Set() })
 		})
 
-		expect(scroller.querySelector("style")?.textContent).toContain(`${scope} :is(.fo-docx-reflow-ins, .fo-docx-reflow-del) {`)
+		// Shaded text in it is not drawn in the change's colour either.
+		expect(scroller.querySelector("style")?.textContent).toContain(
+			`${scope} :is(.fo-docx-reflow-ins, .fo-docx-reflow-del) {\n\t--fo-reflow-change: inherit;\n\tcolor: inherit;`
+		)
 
 		act(() => {
 			editor.setRevisionMarks({ insertionsDeletions: true, hiddenAuthors: new Set() })
@@ -1427,6 +1432,110 @@ describe("ReflowView, as the pages resolve it", () => {
 		open(editor)
 
 		expect(scroller.querySelector(".fo-docx-reflow-textbox .fo-docx-reflow-doc")?.textContent).toBe("inside the box")
+	})
+
+	it("draws a text box over its shape's own fill", async () => {
+		const box = (properties: string): string =>
+			`<w:r><w:drawing><wp:inline><wp:extent cx="1905000" cy="952500"/><wp:docPr id="3" name="t"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:spPr>${properties}</wps:spPr>` +
+			"<wps:txbx><w:txbxContent><w:p><w:r><w:t>box</w:t></w:r></w:p></w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"
+		const solid = (color: string): string => `<a:solidFill><a:srgbClr val="${color}"/></a:solidFill>`
+		const gradient =
+			'<a:gradFill><a:gsLst><a:gs pos="0"><a:srgbClr val="000000"/></a:gs><a:gs pos="100000"><a:srgbClr val="FFFFFF"/></a:gs></a:gsLst><a:lin ang="0"/></a:gradFill>'
+		const boxes = [solid("1F3864"), solid("FFFF00"), "<a:noFill/>", "", gradient]
+		const { editor } = await pagedEditor(
+			buildDocx({ body: `<w:p><w:pPr><w:shd w:val="clear" w:fill="1F3864"/></w:pPr>${boxes.map(box).join("")}</w:p>` })
+		)
+
+		open(editor)
+
+		const look = (element: HTMLElement): string[] => [
+			element.style.getPropertyValue("background-color"),
+			element.style.getPropertyValue("--fo-reflow-over")
+		]
+
+		// The colour automatic text has over the fill; without a fill what the paragraph shows; the stylesheet's paper
+		// under a fill that is not one colour.
+		expect([...scroller.querySelectorAll<HTMLElement>(".fo-docx-reflow-textbox")].map(look)).toEqual([
+			["#1F3864", "#fff"],
+			["#FFFF00", "initial"],
+			["transparent", "inherit"],
+			["transparent", "inherit"],
+			["", ""]
+		])
+		expect(look(scroller.querySelector<HTMLElement>(".fo-docx-reflow-p") as HTMLElement)).toEqual(["#1F3864", "#fff"])
+	})
+
+	// Changed text in its change's colour whatever is behind it, in an inserted text box too, whose other text is no change;
+	// where changes are not shown, as text is.
+	it.each([
+		["Final", RevisionView.Final, ["#000", "#fff"]],
+		["Markup", RevisionView.Markup, ["#b91c1c", "#b91c1c"]]
+	] as const)("draws automatic text in the colour over what is painted nearest behind it: %s", async (_name, view, changed) => {
+		const shade = (fill: string): string => `<w:shd w:val="clear" w:color="auto" w:fill="${fill}"/>`
+		const line = (text: string, paragraph = "", run = ""): string =>
+			`<w:p><w:pPr>${paragraph}</w:pPr><w:r><w:rPr>${run}</w:rPr><w:t>${text}</w:t></w:r></w:p>`
+		const yellow = '<w:highlight w:val="yellow"/>'
+		const lines = (dark: string): string =>
+			line(`${dark}plain`) +
+			line(`${dark}light paragraph`, shade("FFFFFF")) +
+			line(`${dark}dark paragraph`, shade("1F3864")) +
+			line(`${dark}highlight`, "", yellow) +
+			line(`${dark}light run`, "", shade("FFFFFF")) +
+			line(`${dark}dark run`, "", shade("000000")) +
+			line(`${dark}red`, "", `<w:color w:val="FF0000"/>${yellow}`) +
+			`<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="3000"/></w:tblGrid><w:tr><w:tc><w:tcPr>${shade("F2F2F2")}</w:tcPr>${line(`${dark}light cell`)}</w:tc></w:tr></w:tbl>` +
+			`<w:p><w:ins w:id="1" w:author="A"><w:r><w:rPr>${yellow}</w:rPr><w:t>${dark}inserted</w:t></w:r></w:ins>` +
+			`<w:ins w:id="2" w:author="A"><w:r><w:rPr>${shade("000000")}</w:rPr><w:t>${dark}inserted dark</w:t></w:r></w:ins></w:p>`
+		const box =
+			'<w:p><w:ins w:id="3" w:author="A"><w:r><w:drawing><wp:inline><wp:extent cx="1905000" cy="952500"/><wp:docPr id="3" name="t"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp>' +
+			`<wps:spPr><a:solidFill><a:srgbClr val="1F3864"/></a:solidFill></wps:spPr><wps:txbx><w:txbxContent>${lines("box ")}</w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:ins></w:p>`
+		const { editor } = await pagedEditor(buildDocx({ body: lines("") + box }))
+		const sheet = document.createElement("style")
+
+		sheet.textContent = readFileSync(join(import.meta.dirname, "..", "css", "docx-reflow.css"), "utf8")
+		document.head.append(sheet)
+		scroller.classList.add("fo-docx-reflow")
+
+		try {
+			open(editor)
+			act(() => {
+				editor.setView(view)
+			})
+
+			const colorOf = (text: string): string => {
+				const at = [...scroller.querySelectorAll<HTMLElement>("span, p")].findLast(element => element.textContent === text)
+
+				if (at === undefined) throw new Error(`no ${text}`)
+
+				const { color } = getComputedStyle(at)
+
+				if (color !== "initial") return color
+
+				// happy-dom gives a custom property set to `initial` as that word, not as unset: what stands in for it.
+				const painted = at.closest<HTMLElement>('[style*="--fo-reflow-over"]')?.style.getPropertyValue("--fo-reflow-over")
+
+				return painted === undefined || painted === "initial" ? "#000" : painted
+			}
+			const drawn = (prefix: string): string[] =>
+				[
+					"plain",
+					"light paragraph",
+					"dark paragraph",
+					"highlight",
+					"light run",
+					"dark run",
+					"red",
+					"light cell",
+					"inserted",
+					"inserted dark"
+				].map(text => colorOf(`${prefix}${text}`))
+			const rest = ["#000", "#fff", "#000", "#000", "#fff", "#FF0000", "#000", ...changed]
+
+			expect(drawn("")).toEqual(["#000", ...rest])
+			expect(drawn("box ")).toEqual(["#fff", ...rest])
+		} finally {
+			sheet.remove()
+		}
 	})
 })
 

@@ -559,7 +559,7 @@ function DocxPageView(props: DocxPageViewProps) {
 			}
 		}
 
-		// Without the Highlight API: boxes behind the text, in page coordinates (whatever the zoom).
+		// Without the Highlight API: boxes over the text (multiplied with it), in page coordinates (whatever the zoom).
 		if (all.length === 0 && active.length === 0) return
 
 		const layer = paintFindBoxes(painted.root, page.width, all, active)

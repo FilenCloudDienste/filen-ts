@@ -1,5 +1,5 @@
 import { runEffect, runEffectCss, runEmphasis } from "../layout/effects"
-import { borderWidth } from "../layout/styles"
+import { borderWidth, darkFill } from "../layout/styles"
 import { spacingTwips, twips } from "../layout/units"
 import type { ResolvedBorder, ResolvedRunProps, ResolvedShading, ResolvedTextEffects, ResolvedTextFill } from "../props/index"
 import type { ParagraphFormat } from "../styles/index"
@@ -78,6 +78,12 @@ export function shadingCss(shading: ResolvedShading | undefined): string | undef
 	return shading === undefined ? undefined : color(shadingColor(shading.pattern, shading.color, shading.fill))
 }
 
+// The declarations of a box painted in the flat colour `fill` (as shadingCss gives it): the colour, and the one automatic
+// text is drawn in over it (docx-reflow.css).
+export function fillCss(fill: string): string {
+	return `background-color: ${fill}; --fo-reflow-over: ${darkFill(fill.slice(1)) ? "#fff" : "initial"}`
+}
+
 // A paragraph's declarations.
 export function paragraphCss(format: ParagraphFormat): string {
 	const cached = paragraphs.get(format)
@@ -125,7 +131,7 @@ export function paragraphCss(format: ParagraphFormat): string {
 
 	const fill = shadingCss(props.shading)
 
-	if (fill !== undefined) out.push(`background-color: ${fill}`)
+	if (fill !== undefined) out.push(fillCss(fill))
 
 	const borders = props.borders
 
@@ -393,7 +399,7 @@ function runEntry(run: ResolvedRunProps): RunEntry {
 	// What the run draws around its glyphs: outside a filter (runFilter).
 	const box: string[] = []
 
-	if (background !== undefined && !painted) box.push(`background-color: ${background}`)
+	if (background !== undefined && !painted) box.push(fillCss(background))
 
 	const frame = borderCss(run.border)
 

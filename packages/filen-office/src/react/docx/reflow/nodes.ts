@@ -6,10 +6,10 @@ import { ObjectKind, textboxStories } from "../../../core/docx/layout/objects"
 import { RevisionFlag } from "../../../core/docx/model/kinds"
 import type { PictureBullet } from "../../../core/docx/numbering/index"
 import { drawingEdit, drawingState, isNewPicture, sourceDrawing } from "../../../core/docx/objects/edit"
-import type { PagedEditor } from "../../../core/docx/paged/index"
+import { docxShapeFill, type PagedEditor } from "../../../core/docx/paged/index"
 import type { ObjectHitKind } from "../../../core/docx/paged/objects"
 import { outlineLevels } from "../../../core/docx/paged/queries"
-import type { CssFaces } from "../../../core/docx/reflow/css"
+import { fillCss, type CssFaces } from "../../../core/docx/reflow/css"
 import { docxNotes } from "../../../core/docx/stories/notes"
 import { attrText, fieldText, symbolText } from "../edit/clipboard"
 import { EMU_PER_PAGE_PX } from "../edit/objects"
@@ -487,8 +487,14 @@ function drawingView(host: ReflowNodeHost, session: ReflowSource, node: Node, ge
 	if (node.attrs["anchored"] === true) dom.dataset["foAnchored"] = ""
 
 	if (stories !== undefined && stories.length > 0) {
-		// A text box: its text, not its shape.
+		// A text box: its text, not its shape, but over the shape's fill (the text may be coloured for it). Without one it
+		// shows what the paragraph does; any but a flat colour is left to the stylesheet's paper.
 		dom.classList.add("fo-docx-reflow-textbox")
+
+		const fill = source === undefined ? undefined : docxShapeFill(editor, source, state.fill)
+
+		if (fill !== undefined)
+			dom.setAttribute("style", fill === null ? "background-color: transparent; --fo-reflow-over: inherit" : fillCss(`#${fill}`))
 
 		for (const story of stories) {
 			const mount = element("span", "fo-docx-reflow-textbox-story")

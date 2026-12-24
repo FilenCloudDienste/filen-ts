@@ -1,5 +1,6 @@
 import type { Node } from "prosemirror-model"
 import { basicTriggerTarget } from "../../macros/basic/odf"
+import type { DocxShapeColor } from "../edit/commands/drawings"
 import { docxSchema } from "../edit/schema"
 import {
 	GRAPHIC_FLOATS,
@@ -394,8 +395,20 @@ function objectFill(editor: PagedEditor, id: number): string | undefined | null 
 
 	const pos = positionIn(editor.body.edits, part, item)
 	const node = pos === undefined ? undefined : editor.body.session.state.doc.nodeAt(pos)
-	const edited = node === undefined || node === null || node.type !== nodes.drawing ? undefined : drawingState(context, node).fill
 
+	return docxShapeFill(
+		editor,
+		drawing,
+		node === undefined || node === null || node.type !== nodes.drawing ? undefined : drawingState(context, node).fill
+	)
+}
+
+// The fill of source drawing `drawing` with the fill an edit gave it (DrawingState.fill): its colour when it is one opaque
+// colour, null for none (or a wholly see-through one), undefined for any other and for a drawing that is not a shape.
+export function docxShapeFill(editor: PagedEditor, drawing: DrawingInfo, edited: DocxShapeColor | undefined): string | undefined | null {
+	const part = partOf(editor, drawing)
+
+	if (part === undefined || drawing.graphic !== "shape") return undefined
 	if (edited !== undefined) return edited === "none" ? null : HEX.test(edited) ? edited : undefined
 
 	const source = painted(editor, part, drawing, drawing, shapeProperties(part, drawing))

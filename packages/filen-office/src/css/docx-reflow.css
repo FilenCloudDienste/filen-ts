@@ -142,10 +142,13 @@
 	margin: 0.25em 0;
 	padding: 0.25em 0.5em;
 	border: 1px solid var(--fo-reflow-rule, #c8c8c8);
+	/* A shape's flat fill, or none, is set inline. */
+	--fo-reflow-over: initial;
+	background: var(--fo-reflow-bg, #fff);
 }
 
 .fo-docx-reflow-textbox-story {
-	display: block;
+	display: flow-root;
 }
 
 .fo-docx-reflow-math {
@@ -169,17 +172,51 @@
 }
 
 .fo-docx-reflow-note {
-	display: block;
+	--fo-reflow-over: initial;
+	display: flow-root;
 	margin: 0.25em 0 0.5em;
 	padding-inline-start: 0.75em;
 	border-inline-start: 2px solid var(--fo-reflow-note, #c8c8c8);
+	background: var(--fo-reflow-bg, #fff);
 	font-size: 0.9em;
 	text-indent: 0;
 	white-space: normal;
 }
 
+/* The root of a story inside a paragraph (a note, a text box). A story's own CSS leaves out what is the default, so
+   nothing of the look of the paragraph and run around it may be inherited; their underline and strike are drawn
+   through blocks inside them, but not into a float. Not an inline block: joining two paragraphs of an editing root
+   that is one, a browser leaves an empty one behind. Its automatic text is in the view's colour, or the one set with
+   a dark fill it is over (--fo-reflow-over): the note and the text box have a background of their own, as the
+   paragraph or cell around them may be shaded dark. */
 .fo-docx-reflow-nested {
+	--fo-reflow-hang: 0;
+	/* The change its reference lies in is not its text's. */
+	--fo-reflow-change: initial;
+	display: block;
+	float: left;
+	/* Along the line, which a table cell may turn. */
+	inline-size: 100%;
+	direction: ltr;
+	text-align: left;
+	text-indent: 0;
+	font-weight: normal;
+	font-style: normal;
+	font-variant-caps: normal;
+	text-transform: none;
+	letter-spacing: normal;
 	white-space: pre-wrap;
+	color: var(--fo-reflow-over, var(--fo-reflow-text, var(--fo-auto-text, #000)));
+	text-shadow: none;
+	text-emphasis: none;
+	-webkit-text-fill-color: currentcolor;
+	-webkit-text-stroke: 0 currentcolor;
+}
+
+/* What is painted in a flat colour of its own (a paragraph, a cell, a run): its automatic text in the colour over that,
+   or in that of the tracked change nearest around it (--fo-reflow-change). */
+.fo-docx-reflow [style*="--fo-reflow-over"] {
+	color: var(--fo-reflow-change, var(--fo-reflow-over, var(--fo-reflow-text, var(--fo-auto-text, #000))));
 }
 
 .fo-docx-reflow-field {
@@ -214,12 +251,14 @@
 }
 
 .fo-docx-reflow[data-fo-revisions="markup"] .fo-docx-reflow-ins {
-	color: var(--fo-reflow-insert, #b91c1c);
+	--fo-reflow-change: var(--fo-reflow-insert, #b91c1c);
+	color: var(--fo-reflow-change);
 	text-decoration: underline;
 }
 
 .fo-docx-reflow[data-fo-revisions="markup"] .fo-docx-reflow-del {
-	color: var(--fo-reflow-delete, #b91c1c);
+	--fo-reflow-change: var(--fo-reflow-delete, #b91c1c);
+	color: var(--fo-reflow-change);
 	text-decoration: line-through;
 }
 

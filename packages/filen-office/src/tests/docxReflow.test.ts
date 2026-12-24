@@ -305,6 +305,48 @@ describe("reflow numbering as the pages count", () => {
 })
 
 describe("reflow stylesheet", () => {
+	it("keeps the look of the paragraph around it out of a nested story", () => {
+		const css = readFileSync(join(import.meta.dirname, "..", "css", "docx-reflow.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "")
+		const rule = (selector: string): readonly string[] =>
+			(new RegExp(`(?:^|\\n)\\.${selector} \\{([^}]*)\\}`).exec(css)?.[1] ?? "").split(";").map(declaration => declaration.trim())
+
+		// Everything inherited that the paragraph's and the runs' CSS leaves out where it is the default.
+		expect(rule("fo-docx-reflow-nested")).toEqual(
+			expect.arrayContaining([
+				"--fo-reflow-hang: 0",
+				"--fo-reflow-change: initial",
+				"direction: ltr",
+				"text-align: left",
+				"text-indent: 0",
+				"font-weight: normal",
+				"font-style: normal",
+				"font-variant-caps: normal",
+				"text-transform: none",
+				"letter-spacing: normal",
+				"color: var(--fo-reflow-over, var(--fo-reflow-text, var(--fo-auto-text, #000)))",
+				"text-shadow: none",
+				"text-emphasis: none",
+				"-webkit-text-fill-color: currentcolor",
+				"-webkit-text-stroke: 0 currentcolor"
+			])
+		)
+		// An underline or strike is drawn through in-flow blocks, not into a float. The editing root stays a block:
+		// as an atomic inline, a browser joining two of its paragraphs leaves an empty one behind. Its size is
+		// logical: a table cell may turn its text.
+		expect(rule("fo-docx-reflow-nested")).toEqual(expect.arrayContaining(["display: block", "float: left", "inline-size: 100%"]))
+
+		for (const mount of ["fo-docx-reflow-note", "fo-docx-reflow-textbox-story"]) {
+			expect(rule(mount)).toContain("display: flow-root")
+		}
+
+		// Automatic text needs a fill it reads on: the view's paper, else the colour set with the fill.
+		expect(rule("fo-docx-reflow")).toContain("color: var(--fo-reflow-text, var(--fo-auto-text, #000))")
+
+		for (const box of ["fo-docx-reflow-note", "fo-docx-reflow-textbox"]) {
+			expect(rule(box)).toEqual(expect.arrayContaining(["--fo-reflow-over: initial", "background: var(--fo-reflow-bg, #fff)"]))
+		}
+	})
+
 	it("keeps what a block holds inside its measured height", () => {
 		const css = readFileSync(join(import.meta.dirname, "..", "css", "docx-reflow.css"), "utf8")
 		const rule = (selector: string): string => new RegExp(`${selector.replace(/[.]/g, "\\.")} \\{([^}]*)\\}`).exec(css)?.[1] ?? ""

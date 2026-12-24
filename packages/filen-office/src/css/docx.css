@@ -269,15 +269,16 @@
 	background-color: var(--fo-find-active-bg, rgb(249 115 22 / 0.6));
 }
 
-/* Find without the CSS Custom Highlight API: boxes over the matches, above every stacked object. */
+/* Find without the CSS Custom Highlight API: boxes over the matches, above every stacked object. The layer
+   multiplies with the text under it, not the boxes: its z-index isolates what is inside it. */
 .fo-docx-find-layer {
 	z-index: 2147483647;
+	mix-blend-mode: multiply;
 }
 
 .fo-docx-find {
 	position: absolute;
 	background: var(--fo-find-bg, rgb(250 204 21 / 0.45));
-	mix-blend-mode: multiply;
 }
 
 .fo-docx-find[data-fo-active] {

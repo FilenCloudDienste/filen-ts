@@ -1888,7 +1888,7 @@ export class ReflowView implements ReflowNodeHost {
 
 		if (authors.length > 0) {
 			rules.push(
-				`${authors.map(author => `${markup} :is(.fo-docx-reflow-ins, .fo-docx-reflow-del)${author}`).join(",\n")} {\n\tcolor: inherit;\n\ttext-decoration: none;\n}\n`
+				`${authors.map(author => `${markup} :is(.fo-docx-reflow-ins, .fo-docx-reflow-del)${author}`).join(",\n")} {\n\t--fo-reflow-change: inherit;\n\tcolor: inherit;\n\ttext-decoration: none;\n}\n`
 			)
 		}
 

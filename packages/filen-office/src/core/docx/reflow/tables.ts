@@ -17,7 +17,7 @@ import { Item, RevisionView } from "../model/kinds"
 import type { StoryPart } from "../model/part"
 import type { PropsStore, ResolvedBorder, ResolvedCellMargins, WidthProps } from "../props/index"
 import type { CellFormat, PropertyResolver, TableFormat } from "../styles/index"
-import { borderCss, shadingCss } from "./css"
+import { borderCss, fillCss, shadingCss } from "./css"
 
 // A table's look in the reflowed view as the pages resolve it (layout/table.ts): its style's and its own
 // properties, each row's exceptions, each cell's conditional formatting and its own. Every edge is drawn once,
@@ -227,7 +227,7 @@ export function tableLook(
 
 			const fill = shadingCss(cellFill(props.shading, tableShading))
 
-			if (fill !== undefined) out.push(`background-color: ${fill}`)
+			if (fill !== undefined) out.push(fillCss(fill))
 
 			return out.join("; ")
 		})
