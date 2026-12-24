@@ -125,9 +125,9 @@ describe("the preview's continuity over the resume store", () => {
 		const first = await load()
 
 		first.continuity.bindVideoResume("u1", FILE)
-		first.continuity.clearVideoPlaybackStates()
-		// The overlay's clear runs before the player's unmount records where it stopped.
+		// The player records where it stopped before the closing overlay's clear.
 		first.continuity.setVideoPosition("u1", 754, HOUR)
+		first.continuity.clearVideoPlaybackStates()
 		await settle()
 
 		const second = await load()

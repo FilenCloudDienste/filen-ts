@@ -270,6 +270,64 @@ describe("direct session", () => {
 		expect(video.paused).toBe(false)
 	})
 
+	// The recovery's registration, held until the test lets it answer.
+	async function reconnecting() {
+		const again = Promise.withResolvers<undefined>()
+		const answered = { count: 0 }
+		const harness = setUp(0, {
+			register: async id => {
+				if (++answered.count > 1) {
+					await again.promise
+				}
+
+				return `/sw/download/${id}`
+			}
+		})
+		const { session, video, advance } = harness
+
+		await session.attach(video.asElement())
+		video.duration = 100
+		video.loadMetadata()
+		await video.play()
+		video.currentTime = 40
+		advance(10_000)
+		video.fail(2)
+
+		return {
+			video,
+			reload: async () => {
+				again.resolve(undefined)
+				await vi.waitFor(() => {
+					expect(video.loads).toBe(1)
+				})
+			}
+		}
+	}
+
+	it("plays on after a recovery that took longer than what was buffered (Firefox's own pause at its end)", async () => {
+		const { video, reload } = await reconnecting()
+
+		video.endBroken()
+		await reload()
+		video.loadMetadata()
+		video.canPlay()
+
+		expect(video.currentTime).toBe(40)
+		expect(video.paused).toBe(false)
+	})
+
+	it("stays paused when the user pauses after the recovery's reload, before it can play", async () => {
+		const { video, reload } = await reconnecting()
+
+		await reload()
+		await video.play()
+		video.pause()
+		video.loadMetadata()
+		video.canPlay()
+
+		expect(video.paused).toBe(true)
+	})
+
 	it("keeps a user's pause well before the break", async () => {
 		const { session, video, advance } = setUp()
 

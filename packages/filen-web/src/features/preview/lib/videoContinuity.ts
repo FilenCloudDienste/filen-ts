@@ -16,8 +16,9 @@ import { recordVideoResume, videoResumeAt, type ResumableFile } from "@/lib/medi
 // off, so a remembered "was it playing" bit would have nothing to condition on and stayed write-only
 // dead state — this module only needs to answer "where", never "whether".
 const positions = new Map<string, number>()
-// Position keys whose file is remembered across sessions. Kept past the overlay's close: its clear runs before the
-// player's own unmount, which records where playback stopped. Rebound on every open, a few fields per video opened.
+// Position keys whose file is remembered across sessions, rebound on every open, a few fields per video opened. The
+// player records where it stopped before the closing overlay's clear, so that position reaches the resume store and
+// the clear then drops it here.
 const resumable = new Map<string, ResumableFile>()
 
 export function getVideoPosition(uuid: string): number | undefined {

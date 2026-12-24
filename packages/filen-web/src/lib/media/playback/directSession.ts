@@ -10,6 +10,7 @@ import {
 	expectsProgress
 } from "@/lib/media/playback/directSession.logic"
 import { audioTracksOf, enableAudioTrack } from "@/lib/media/playback/audioTrackList"
+import { watchBreakPause } from "@/lib/media/playback/breakPause"
 import type { PlaybackSession, SessionAudio, SessionCallbacks } from "@/lib/media/playback/types"
 import type { PreviewStreamStatus } from "@/lib/sw/protocol"
 
@@ -63,10 +64,8 @@ class DirectSession implements PlaybackSession {
 	private hadMetadata = false
 	private reconnecting = false
 	private lastRecoveryAt: number | null = null
-	// What the user last asked for, which a reload's own pause does not change.
+	// What the user last asked for. A reload pauses the element without a `pause` event, so it does not change this.
 	private wantsPlay = false
-	// The pause a reload of a playing element fires on its own, not the user's.
-	private reloadPause = false
 	// The last pause and the intent before it: a pause that came with a broken stream is not the user's.
 	private lastPause: { at: number; wantedPlay: boolean } | null = null
 	// The stall watchdog: when the playhead last moved (or the element last had what it needs), and where.
@@ -148,6 +147,11 @@ class DirectSession implements PlaybackSession {
 				}
 			}
 		})
+
+		const isBreakPause = watchBreakPause(video, (type, listener) => {
+			this.listen(type, listener)
+		})
+
 		this.listen("error", () => {
 			this.onError()
 		})
@@ -156,15 +160,7 @@ class DirectSession implements PlaybackSession {
 			this.holdAlive()
 		})
 		this.listen("pause", () => {
-			if (this.reloadPause) {
-				this.reloadPause = false
-
-				return
-			}
-
-			// Chrome pauses an element as its stream breaks, the pause queued just after the error: the
-			// browser's, not the user's.
-			if (video.error !== null) {
+			if (isBreakPause()) {
 				return
 			}
 
@@ -462,7 +458,6 @@ class DirectSession implements PlaybackSession {
 		this.holdAlive()
 		this.pendingSeek = time > 0 ? time : this.pendingSeek
 		this.resumeAfterLoad = true
-		this.reloadPause = !video.paused
 		this.recoveryLoaded = true
 
 		// The registration may answer with another URL (a stored copy the route stopped serving now streams through the

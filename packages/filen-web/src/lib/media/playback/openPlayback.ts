@@ -18,6 +18,7 @@ import {
 	type PlaybackCapabilityProbe,
 	type PlaybackEnvironment
 } from "@/lib/media/playback/capabilities"
+import { endedBroken, watchBreakPause } from "@/lib/media/playback/breakPause"
 import { watchForDemotion, type DemotionWatch } from "@/lib/media/playback/demotionWatch"
 import { openDirectSession, type DirectSource } from "@/lib/media/playback/directSession"
 import { audioTrackId, samePipeline, sessionPlan, type SessionPlan } from "@/lib/media/playback/openPlayback.logic"
@@ -185,8 +186,8 @@ class LadderPlayback implements Playback {
 	private playIntent: boolean
 	// Set from a restart until the new session is attached: the emptied element's pause is not the user's.
 	private restarting = false
-	// Where the current session started, which is where it still is until it has metadata.
-	private startTime = 0
+	// Where a restart goes while the element cannot say (notePosition): the session's start, or where its stream broke.
+	private lastPosition = 0
 	private lastReopenAt: number | null = null
 	// The poster bridging a restart, and the element's own poster to put back after it.
 	private bridgePoster: string | null = null
@@ -220,13 +221,22 @@ class LadderPlayback implements Playback {
 			demotions: 0
 		}
 
+		const isBreakPause = watchBreakPause(params.video, (type, listener) => {
+			this.listen(type, listener)
+		})
+
+		this.listen("error", () => {
+			this.notePosition()
+		})
 		this.listen("play", () => {
 			if (!this.restarting) {
 				this.playIntent = true
 			}
 		})
 		this.listen("pause", () => {
-			if (!this.restarting) {
+			const ownPause = isBreakPause()
+
+			if (!this.restarting && !ownPause) {
 				this.playIntent = false
 			}
 		})
@@ -351,7 +361,7 @@ class LadderPlayback implements Playback {
 		const plan = this.planFor(decision, this.selection)
 
 		this.plan = plan
-		this.startTime = time
+		this.lastPosition = time
 
 		if (plan.kind === "none") {
 			this.restarting = false
@@ -376,6 +386,8 @@ class LadderPlayback implements Playback {
 				}
 
 				if (reconnecting) {
+					// Before the recovery's reload empties the element, which may never get its metadata again.
+					this.notePosition()
 					this.watch?.suspend()
 				} else {
 					this.watch?.restart()
@@ -561,7 +573,7 @@ class LadderPlayback implements Playback {
 		status: "restarting" | "reconnecting"
 		failure?: PlaybackFailure
 	}): Promise<void> {
-		const time = this.video.readyState >= this.video.HAVE_METADATA ? this.video.currentTime : this.startTime
+		const time = this.position()
 		const play = this.playIntent
 		const demoted = params.failure !== undefined
 
@@ -593,6 +605,21 @@ class LadderPlayback implements Playback {
 		})
 		this.start(time, play)
 	}
+
+	private position(): number {
+		this.notePosition()
+
+		return this.lastPosition
+	}
+
+	// The element says where playback is (or is seeking to) once it has metadata, but not after it ran out of what it had
+	// buffered of a broken stream (endedBroken).
+	private notePosition(): void {
+		if (this.video.readyState >= this.video.HAVE_METADATA && !endedBroken(this.video)) {
+			this.lastPosition = this.video.currentTime
+		}
+	}
+
 	private stopSession(): void {
 		this.clearReadyListener()
 		this.watch?.dispose()

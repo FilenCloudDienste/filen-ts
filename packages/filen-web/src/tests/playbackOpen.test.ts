@@ -13,6 +13,7 @@ vi.mock("@/lib/media/mseController", () => ({ openRemuxSession }))
 vi.mock("@/lib/media/playback/sources", () => ({ directSource: vi.fn(), remuxSource: vi.fn() }))
 vi.mock("@/features/preview/lib/previewStream", () => ({ isMediaStreamAvailable: () => true }))
 
+const { RECOVERY_TIMEOUT_MS } = await import("@/lib/media/playback/directSession.logic")
 const { embeddedTextReachable, openPlayback } = await import("@/lib/media/playback/openPlayback")
 
 const FILE = { uuid: "u", size: 50_000_000n } as unknown as AnyFile
@@ -92,6 +93,7 @@ function setUp(setUpOptions: SetUpOptions = {}) {
 	const learn = vi.fn((_sig: string, _trigger: string, _file: string) => Promise.resolve())
 	const remuxClose = vi.fn()
 	let now = 0
+	const gone = { listener: (): void => undefined }
 	const direct: DirectSource = {
 		register: id => {
 			directIds.push(id)
@@ -100,7 +102,12 @@ function setUp(setUpOptions: SetUpOptions = {}) {
 		},
 		release: vi.fn(),
 		holdAlive: () => () => undefined,
-		status: () => Promise.resolve("present")
+		status: () => Promise.resolve("present"),
+		onGone: (_id, listener) => {
+			gone.listener = listener
+
+			return () => undefined
+		}
 	}
 	const remux: RemuxSource = { openPort: () => Promise.resolve(new MessageChannel().port2), close: remuxClose }
 
@@ -155,6 +162,10 @@ function setUp(setUpOptions: SetUpOptions = {}) {
 		learn,
 		remuxClose,
 		open,
+		// The service worker says it no longer has the stream, with no error on the element.
+		loseStream: () => {
+			gone.listener()
+		},
 		advance: (ms: number) => {
 			now += ms
 		},
@@ -259,6 +270,117 @@ describe("openPlayback", () => {
 		expect(playback.getSnapshot().decision.path).toBe("remux")
 		expect(video.paused).toBe(true)
 		expect(video.plays).toBe(0)
+		playback.dispose()
+	})
+
+	it("plays on one rung down when a broken stream the browser paused does not come back", async () => {
+		vi.useFakeTimers()
+
+		const { video, remuxes, open } = setUp()
+		const playback = await open(videoProbe("mp4"), { autoplay: true })
+
+		await vi.advanceTimersByTimeAsync(0)
+		video.loadMetadata()
+		video.canPlay()
+		expect(video.paused).toBe(false)
+
+		video.currentTime = 40
+		video.breakStream(2)
+		await vi.advanceTimersByTimeAsync(RECOVERY_TIMEOUT_MS)
+
+		// Registered again and reloaded, but no metadata came: the emptied element reads 0.
+		expect(video.loads).toBeGreaterThan(0)
+		expect(playback.getSnapshot()).toMatchObject({ decision: { path: "remux" }, failure: { trigger: "stream-unavailable" } })
+		expect(remuxes[0]?.options.startTime).toBe(40)
+		expect(video.paused).toBe(false)
+		playback.dispose()
+	})
+
+	it("goes on one rung down from where it was when the worker lost the stream, which then does not come back", async () => {
+		vi.useFakeTimers()
+
+		const { video, remuxes, open, loseStream } = setUp()
+		const playback = await open(videoProbe("mp4"), { startTime: 12, autoplay: true })
+
+		await vi.advanceTimersByTimeAsync(0)
+		video.loadMetadata()
+		video.canPlay()
+		video.currentTime = 40
+		loseStream()
+		await vi.advanceTimersByTimeAsync(RECOVERY_TIMEOUT_MS)
+
+		expect(playback.getSnapshot()).toMatchObject({ decision: { path: "remux" }, failure: { trigger: "stream-unavailable" } })
+		expect(remuxes[0]?.options.startTime).toBe(40)
+		playback.dispose()
+	})
+
+	it("goes on one rung down where it was opened when its stream never gave metadata", async () => {
+		vi.useFakeTimers()
+
+		const { video, remuxes, open } = setUp()
+		const playback = await open(videoProbe("mp4"), { startTime: 12, autoplay: true })
+
+		await vi.advanceTimersByTimeAsync(0)
+		video.breakStream(2)
+		await vi.advanceTimersByTimeAsync(RECOVERY_TIMEOUT_MS)
+
+		expect(playback.getSnapshot().decision.path).toBe("remux")
+		expect(remuxes[0]?.options.startTime).toBe(12)
+		playback.dispose()
+	})
+
+	it("stays paused one rung down when the user paused while a broken stream reconnected", async () => {
+		vi.useFakeTimers()
+
+		// Chromium pauses the element itself, and the user plays and pauses it; elsewhere it plays on until the user pauses.
+		for (const chromium of [true, false]) {
+			let registered = 0
+			// The worker does not come back: the recovery's registration never answers.
+			const { video, open } = setUp({
+				register: id => (++registered === 1 ? Promise.resolve(`/sw/download/${id}`) : new Promise(() => undefined))
+			})
+			const playback = await open(videoProbe("mp4"), { autoplay: true })
+
+			await vi.advanceTimersByTimeAsync(0)
+			video.loadMetadata()
+			video.canPlay()
+
+			if (chromium) {
+				video.breakStream(2)
+				void video.play()
+			} else {
+				video.fail(2)
+			}
+
+			video.pause()
+			await vi.advanceTimersByTimeAsync(RECOVERY_TIMEOUT_MS)
+
+			expect(playback.getSnapshot()).toMatchObject({ decision: { path: "remux" }, failure: { trigger: "stream-unavailable" } })
+			expect(video.paused).toBe(true)
+			playback.dispose()
+		}
+	})
+
+	it("goes on one rung down from where a stream broke, not from its end, where Firefox jumps once its buffer ran out", async () => {
+		vi.useFakeTimers()
+
+		let registered = 0
+		const { video, remuxes, open } = setUp({
+			register: id => (++registered === 1 ? Promise.resolve(`/sw/download/${id}`) : new Promise(() => undefined))
+		})
+		const playback = await open(videoProbe("mp4"), { autoplay: true })
+
+		await vi.advanceTimersByTimeAsync(0)
+		video.duration = 100
+		video.loadMetadata()
+		video.canPlay()
+		video.currentTime = 40
+		video.fail(2)
+		video.endBroken()
+		await vi.advanceTimersByTimeAsync(RECOVERY_TIMEOUT_MS)
+
+		expect(remuxes[0]?.options.startTime).toBe(40)
+		expect(video.paused).toBe(false)
 		playback.dispose()
 	})
 

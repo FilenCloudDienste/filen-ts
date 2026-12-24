@@ -8,6 +8,8 @@ export class FakeVideo extends EventTarget {
 	public readonly HAVE_ENOUGH_DATA = 4
 	public paused = true
 	public loop = false
+	public ended = false
+	public duration = Number.NaN
 	public seeking = false
 	public readyState = 0
 	public currentTime = 0
@@ -46,20 +48,14 @@ export class FakeVideo extends EventTarget {
 		this.attributes.delete(name)
 	}
 
-	// As the media element load algorithm: everything resets, and a playing element pauses (the event is
-	// queued, so it lands after the caller's own code).
+	// As the media element load algorithm: everything resets, and a playing element is paused without a `pause` event.
 	public load(): void {
 		this.loads++
 		this.readyState = 0
+		this.currentTime = 0
 		this.error = null
-
-		if (!this.paused) {
-			this.paused = true
-			queueMicrotask(() => {
-				this.emit("pause")
-			})
-		}
-
+		this.ended = false
+		this.paused = true
 		this.emit("emptied")
 	}
 
@@ -108,6 +104,28 @@ export class FakeVideo extends EventTarget {
 	public fail(code: number): void {
 		this.error = { code, message: "" }
 		this.emit("error")
+	}
+
+	// Chromium's order when a stream breaks: errored and, when playing, paused at once, the error event first.
+	public breakStream(code: number): void {
+		const played = !this.paused
+
+		this.paused = true
+		this.fail(code)
+
+		if (played) {
+			this.emit("pause")
+		}
+	}
+
+	// Firefox's order once a broken stream that played on after its error reaches the end of what it had buffered.
+	public endBroken(): void {
+		this.paused = true
+		this.ended = true
+		this.currentTime = this.duration
+		this.emit("timeupdate")
+		this.emit("pause")
+		this.emit("ended")
 	}
 
 	public asElement(): HTMLVideoElement {

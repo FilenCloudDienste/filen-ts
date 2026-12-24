@@ -124,8 +124,8 @@ function setUp(options: {
 	loop?: boolean
 	// Where the playback's stream begins.
 	firstTime?: number
-	// Whether a remux plays the file with an embedded text track.
-	reachable?: boolean
+	// Whether a remux plays the file with an embedded text track, for its audio track where that decides.
+	reachable?: boolean | ((audioIndex: number) => Promise<boolean>)
 }): Harness {
 	const video = new DecodingVideo()
 
@@ -176,6 +176,7 @@ function setUp(options: {
 		return (options.openGate ?? Promise.resolve()).then(() => fake)
 	})
 	const goneListeners: (() => void)[] = []
+	const { reachable } = options
 	const playbackDeps = vi.fn((allowDirect: boolean) => ({ directAvailable: () => allowDirect }))
 	const controller = new PreviewVideo({
 		file: FILE,
@@ -187,7 +188,12 @@ function setUp(options: {
 			probe,
 			playbackDeps,
 			openPlayback: open,
-			...(options.reachable === undefined ? {} : { embeddedTextReachable: () => Promise.resolve(options.reachable === true) }),
+			...(reachable === undefined
+				? {}
+				: {
+						embeddedTextReachable: (_file, _probe, selection) =>
+							typeof reachable === "function" ? reachable(selection.audioIndex) : Promise.resolve(reachable)
+					}),
 			capturePoster: () => options.poster ?? Promise.resolve(null),
 			status: () => Promise.resolve(options.status ?? "present"),
 			release,
@@ -529,6 +535,53 @@ describe("PreviewVideo — the ladder", () => {
 		expect(reachable.controller.getSnapshot().embeddedTextBlocked).toBe(false)
 	})
 
+	it("an embedded subtitle leaves the ladder's direct stream playing or paused, as it was", async () => {
+		for (const paused of [true, false]) {
+			const harness = setUp({ route: "ladder", probe: probeOf(["aac"], "mp4"), path: "direct", reachable: true })
+
+			await flush()
+			void harness.video.play()
+
+			if (paused) {
+				harness.video.pause()
+			}
+
+			harness.controller.setSubtitle("embedded-text")
+			await flush()
+
+			expect(harness.open).toHaveBeenCalledTimes(2)
+			expect(harness.open.mock.calls[1]?.[4]).toMatchObject({ autoplay: !paused })
+		}
+	})
+
+	it("an embedded subtitle picked while the ladder's direct stream reconnects plays on", async () => {
+		const harness = setUp({ route: "ladder", probe: probeOf(["aac"], "mp4"), path: "direct", reachable: true })
+
+		await flush()
+		void harness.video.play()
+		harness.video.breakStream(2)
+		harness.setPlayback({ status: "reconnecting" })
+		harness.controller.setSubtitle("embedded-text")
+		await flush()
+
+		expect(harness.open).toHaveBeenCalledTimes(2)
+		expect(harness.open.mock.calls[1]?.[4]).toMatchObject({ autoplay: true })
+	})
+
+	it("a pause the browser makes as a stream breaks does not hold playback on the ladder", async () => {
+		const poster = Promise.withResolvers<string | null>()
+		const harness = setUp({ route: "direct", poster: poster.promise })
+
+		await flush()
+		harness.video.loadMetadata()
+		await flush()
+		harness.video.breakStream(2)
+		poster.resolve(null)
+		await flush()
+
+		expect(harness.open.mock.calls[0]?.[4]).toMatchObject({ autoplay: true })
+	})
+
 	it("marks embedded text unavailable when the ladder plays the file direct without it", async () => {
 		const harness = setUp({ route: "ladder", probe: probeOf(["aac"], "mp4"), path: "direct" })
 
@@ -558,6 +611,35 @@ describe("PreviewVideo — the ladder", () => {
 		harness.controller.dispose()
 
 		expect(harness.video.loop).toBe(true)
+	})
+
+	it("neither loops nor ends where Firefox stops a broken stream, and retries from where it broke", async () => {
+		for (const loop of [true, false]) {
+			const harness = setUp({ route: "ladder", loop })
+			const ended = vi.fn()
+
+			await flush()
+			harness.controller.onEnded(ended)
+			harness.video.duration = 100
+			harness.video.loadMetadata()
+			await harness.video.play()
+			harness.video.currentTime = 40
+			harness.video.emit("timeupdate")
+
+			const { plays } = harness.video
+
+			harness.video.fail(2)
+			harness.video.endBroken()
+
+			expect(harness.video.plays).toBe(plays)
+			expect(ended).not.toHaveBeenCalled()
+
+			harness.controller.retry()
+			await flush()
+
+			expect(harness.open.mock.lastCall?.[4]).toMatchObject({ startTime: 40 })
+			harness.controller.dispose()
+		}
 	})
 
 	it("loops back to where the stream's first picture is", async () => {
@@ -1029,6 +1111,96 @@ describe("PreviewVideo — audio tracks", () => {
 		await flush()
 
 		expect(harness.playback.selectAudio).toHaveBeenCalledWith(1)
+	})
+
+	it("goes back to the playing track when it is picked again while a switch is under way", async () => {
+		const harness = setUp({ route: "ladder", probe: probeOf(["aac", "aac"]) })
+
+		await flush()
+		harness.controller.selectAudio(1)
+		harness.controller.selectAudio(0)
+		await flush()
+
+		expect(harness.playback.selectAudio.mock.calls).toEqual([[1], [0]])
+	})
+
+	it("switches nothing when the ladder's own track is picked again while it opens", async () => {
+		const gate = Promise.withResolvers<undefined>()
+		const harness = setUp({ route: "ladder", probe: probeOf(["aac", "aac"]), openGate: gate.promise })
+
+		await flush()
+		harness.controller.selectAudio(1)
+		harness.controller.selectAudio(0)
+		gate.resolve(undefined)
+		await flush()
+
+		expect(harness.playback.selectAudio).not.toHaveBeenCalled()
+	})
+
+	it("stays on the direct stream's track when it is picked again before an in-place switch", async () => {
+		const audioTracks = twoTracks()
+		const harness = setUp({ route: "direct", audioTracks, probe: probeOf(["aac", "aac"]) })
+
+		await flush()
+		harness.video.loadMetadata()
+		await flush()
+		harness.controller.selectAudio(1)
+		harness.controller.selectAudio(0)
+		await flush()
+
+		expect(audioTracks.map(track => track.enabled)).toEqual([true, false])
+		expect(harness.controller.getSnapshot()).toMatchObject({ route: "direct", audioIndex: 0 })
+		expect(harness.open).not.toHaveBeenCalled()
+
+		// The other track can still be picked.
+		harness.controller.selectAudio(1)
+		await flush()
+
+		expect(audioTracks.map(track => track.enabled)).toEqual([false, true])
+	})
+
+	it("reopens on the track that plays, not on one a switch failed to reach", async () => {
+		const harness = setUp({ route: "ladder", probe: probeOf(["aac", "aac", "aac"]) })
+
+		await flush()
+		harness.controller.selectAudio(1)
+		harness.setPlayback({ selection: { audioIndex: 1, subtitle: "none" } })
+		harness.playback.selectAudio.mockRejectedValue(new Error("switch"))
+		harness.controller.selectAudio(2)
+		await flush()
+		harness.setPlayback({ status: "failed" })
+		harness.controller.retry()
+		await flush()
+
+		expect(harness.open.mock.calls[1]?.[3]).toEqual({ audioIndex: 1, subtitle: "none" })
+	})
+
+	it("asks about the embedded subtitle again when the audio track changed while it was asked", async () => {
+		const asked: number[] = []
+		const harness = setUp({
+			route: "ladder",
+			probe: probeOf(["aac", "aac"], "mp4"),
+			path: "direct",
+			// Only the second track is one a remux plays.
+			reachable: audioIndex => {
+				asked.push(audioIndex)
+
+				return Promise.resolve(audioIndex === 1)
+			}
+		})
+
+		await flush()
+		harness.controller.setSubtitle("embedded-text")
+		await flush()
+		expect(harness.controller.getSnapshot().embeddedTextBlocked).toBe(true)
+
+		harness.controller.selectAudio(1)
+		harness.controller.selectAudio(0)
+		await flush()
+
+		expect(asked).toEqual([0, 1, 0])
+		expect(harness.open).toHaveBeenCalledOnce()
+		expect(harness.controller.getSnapshot().embeddedTextBlocked).toBe(true)
 	})
 
 	it("reads a probe that failed once per open, whatever engages the controls or checks a gap, and again on Retry", async () => {

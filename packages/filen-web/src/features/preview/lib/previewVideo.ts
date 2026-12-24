@@ -21,6 +21,7 @@ import { CODECS, browserCanPlay } from "@/features/preview/lib/containerTracks"
 import { confirmedGap, silentAudioCodec, type PreviewVideoRoute } from "@/features/preview/lib/previewPlayback.logic"
 import { STREAM_STALL_MS, STREAM_STALL_POLL_MS, expectsProgress } from "@/lib/media/playback/directSession.logic"
 import { audioTracksOf, enableAudioTrack } from "@/lib/media/playback/audioTrackList"
+import { endedBroken, watchBreakPause } from "@/lib/media/playback/breakPause"
 import { menuListsProbeAudio } from "@/features/preview/lib/audioTrackMenu.logic"
 import { defaultAudioIndex } from "@/features/videos/lib/player/audioChoice.logic"
 import {
@@ -144,7 +145,8 @@ export class PreviewVideo {
 	// The position the ladder last opened at, for a retry before the element knows where it is.
 	private lastTime = 0
 	private poster: string | null = null
-	// Whether the user wants the plain-src start playing; an error pauses nothing, so it survives one.
+	// Whether the user wants it playing, for a move to the ladder's remux, which stops following it before the element is
+	// emptied. Its own play and pause events say so: an element still loading is paused although it is to play.
 	private playIntent = true
 	private escalated = false
 	private stopStallWatch: (() => void) | null = null
@@ -206,7 +208,7 @@ export class PreviewVideo {
 	private readonly loopBack = (): void => {
 		const video = this.video
 
-		if (video === null) {
+		if (video === null || endedBroken(video)) {
 			return
 		}
 
@@ -222,7 +224,7 @@ export class PreviewVideo {
 	private readonly trackPosition = (): void => {
 		const video = this.video
 
-		if (video !== null && video.readyState >= video.HAVE_METADATA && !video.seeking) {
+		if (video !== null && video.readyState >= video.HAVE_METADATA && !video.seeking && !endedBroken(video)) {
 			this.lastTime = video.currentTime
 		}
 	}
@@ -236,6 +238,19 @@ export class PreviewVideo {
 		this.loops = video.loop
 		video.loop = false
 		video.addEventListener("ended", this.loopBack)
+
+		const isBreakPause = watchBreakPause(video, (type, listener) => {
+			this.listen(video, type, listener)
+		})
+
+		this.listen(video, "play", () => {
+			this.playIntent = true
+		})
+		this.listen(video, "pause", () => {
+			if (!isBreakPause()) {
+				this.playIntent = false
+			}
+		})
 
 		if (this.options.route === "direct") {
 			void this.openDirect(video)
@@ -310,13 +325,14 @@ export class PreviewVideo {
 			return
 		}
 
+		const audioIndex = this.ladderAudio(probe)
 		let reachable = false
 
 		try {
 			reachable = await (this.options.deps.embeddedTextReachable ?? embeddedTextReachable)(
 				this.options.file,
 				probe,
-				{ audioIndex: this.ladderAudio(probe), subtitle: "embedded-text" },
+				{ audioIndex, subtitle: "embedded-text" },
 				this.options.deps.playbackDeps(false)
 			)
 		} catch (error) {
@@ -326,6 +342,13 @@ export class PreviewVideo {
 		const direct = this.snapshot.route === "direct" || this.snapshot.decision?.path === "direct"
 
 		if (this.isDisposed() || this.hasEscalated() || this.subtitle !== "embedded-text" || !direct) {
+			return
+		}
+
+		// Another audio track was picked meanwhile: the answer is not about the one the ladder would play.
+		if (this.ladderAudio(probe) !== audioIndex) {
+			await this.moveToRemux()
+
 			return
 		}
 
@@ -408,9 +431,12 @@ export class PreviewVideo {
 
 	// Plays the probe's audio track `index`: in place where the element switches its own tracks (WebKit's direct
 	// stream) and plays that track's codec, through the ladder's own switch once it plays, else by moving a direct
-	// start to the ladder. A pick made while the ladder opens is the track it plays.
+	// start to the ladder. A pick made while the ladder opens is the track it plays, and picking the playing track again
+	// takes back a switch still under way.
 	public selectAudio(index: number): void {
-		if (index === this.snapshot.audioIndex || this.disposed || this.snapshot.status !== "active") {
+		const playing = index === this.snapshot.audioIndex
+
+		if ((playing && (this.wantedAudio === null || this.wantedAudio === index)) || this.disposed || this.snapshot.status !== "active") {
 			return
 		}
 
@@ -428,17 +454,27 @@ export class PreviewVideo {
 		const playback = this.playback
 
 		if (playback !== null) {
-			void playback.selectAudio(index).catch((error: unknown) => {
-				log.warn("preview.video", "switching the audio track failed", error)
-			})
+			this.switchLadderAudio(playback, index)
 
 			return
 		}
 
-		if (this.snapshot.route === "direct" && !this.escalated) {
+		// The playing track needs no switch: the one under way sees it is no longer wanted.
+		if (!playing && this.snapshot.route === "direct" && !this.escalated) {
 			// The menu the pick came from: the probe's tracks, or the element's own.
 			void this.switchDirectAudio(index, menuListsProbeAudio(this.snapshot.probe))
 		}
+	}
+
+	// The ladder runs its switches in order; one that fails leaves the track it plays as the wanted one.
+	private switchLadderAudio(playback: Playback, index: number): void {
+		void playback.selectAudio(index).catch((error: unknown) => {
+			log.warn("preview.video", "switching the audio track failed", error)
+
+			if (this.playback === playback && this.wantedAudio === index) {
+				this.wantedAudio = playback.getSnapshot().selection.audioIndex
+			}
+		})
 	}
 
 	private async switchDirectAudio(index: number, probeIndexed: boolean): Promise<void> {
@@ -585,7 +621,7 @@ export class PreviewVideo {
 	private position(): number {
 		const video = this.video
 
-		return video !== null && video.readyState >= video.HAVE_METADATA ? video.currentTime : this.lastTime
+		return video !== null && video.readyState >= video.HAVE_METADATA && !endedBroken(video) ? video.currentTime : this.lastTime
 	}
 
 	private async openDirect(video: HTMLVideoElement): Promise<void> {
@@ -627,12 +663,6 @@ export class PreviewVideo {
 					video.play().catch(() => undefined)
 				}
 			})
-		})
-		this.listen(video, "play", () => {
-			this.playIntent = true
-		})
-		this.listen(video, "pause", () => {
-			this.playIntent = false
 		})
 		// A stream that broke or a file the browser cannot decode: the ladder reads through the SDK instead,
 		// and decides whether anything plays.
@@ -934,9 +964,7 @@ export class PreviewVideo {
 
 		// A track picked while it opened.
 		if (this.wantedAudio !== null && this.wantedAudio !== audioIndex && this.wantedAudio < probe.audio.length) {
-			void playback.selectAudio(this.wantedAudio).catch((error: unknown) => {
-				log.warn("preview.video", "switching the audio track failed", error)
-			})
+			this.switchLadderAudio(playback, this.wantedAudio)
 		}
 	}
 

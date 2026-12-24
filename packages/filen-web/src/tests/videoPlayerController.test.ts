@@ -108,6 +108,7 @@ class FakeVideo extends EventTarget {
 	public ended = false
 	public seeking = false
 	public refusePlay = false
+	public error: { code: number } | null = null
 	public play = vi.fn(() => {
 		if (this.refusePlay) {
 			return Promise.reject(new DOMException("no activation", "NotAllowedError"))
@@ -123,8 +124,22 @@ class FakeVideo extends EventTarget {
 		this.dispatchEvent(new Event("pause"))
 	}
 
+	// Chromium's order when a stream breaks: errored and, when playing, paused at once, the error event first.
+	public breakStream(): void {
+		const played = !this.paused
+
+		this.error = { code: 2 }
+		this.paused = true
+		this.dispatchEvent(new Event("error"))
+
+		if (played) {
+			this.dispatchEvent(new Event("pause"))
+		}
+	}
+
 	public loaded(time: number): void {
 		this.readyState = 4
+		this.error = null
 		this.duration = 3600
 		this.currentTime = time
 		this.dispatchEvent(new Event("loadedmetadata"))
@@ -384,6 +399,82 @@ describe("PlayerController automatic retries", () => {
 
 		await controller.autoRetry()
 		expect(mocks.playbacks).toHaveLength(4)
+	})
+
+	it("reopens playing or paused, as the item was before it failed, where the user's own retry plays", async () => {
+		for (const paused of [true, false]) {
+			const opened = mocks.playbacks.length
+
+			await controller.open({ target: TARGET, start: "resume", autoplay: true })
+			video.loaded(100)
+			setStatus(opened, "ready")
+			await flush()
+
+			if (paused) {
+				video.pause()
+			}
+
+			video.breakStream()
+			await failLatest()
+			video.play.mockClear()
+			await controller.autoRetry()
+			video.loaded(100)
+			await flush()
+
+			expect(mocks.playbacks).toHaveLength(opened + 2)
+			expect(video.play).toHaveBeenCalledTimes(paused ? 0 : 1)
+
+			await failLatest()
+			video.play.mockClear()
+			await controller.retry()
+			video.loaded(100)
+			await flush()
+
+			expect(video.play).toHaveBeenCalledTimes(1)
+			controller.stop()
+		}
+	})
+
+	it("plays or stays paused once open, as the user last pressed while a paused item reopened", async () => {
+		for (const pausedAgain of [false, true]) {
+			await controller.open({ target: TARGET, start: "resume", autoplay: true })
+			video.loaded(100)
+			setStatus(mocks.playbacks.length - 1, "ready")
+			await flush()
+			video.pause()
+			await failLatest()
+			mocks.onOpen = () => {
+				mocks.onOpen = null
+				video.readyState = 0
+				void video.play()
+
+				if (pausedAgain) {
+					video.pause()
+				}
+			}
+			await controller.autoRetry()
+			video.play.mockClear()
+			video.loaded(100)
+			await flush()
+
+			expect(video.play).toHaveBeenCalledTimes(pausedAgain ? 0 : 1)
+			controller.stop()
+		}
+	})
+
+	it("stays paused when the user paused while the stream was still loading, and a replay plays all the same", async () => {
+		await controller.open({ target: TARGET, start: "resume", autoplay: true })
+		await video.play()
+		video.pause()
+		video.play.mockClear()
+		video.loaded(100)
+		setStatus(0, "ready")
+		await flush()
+
+		expect(video.play).not.toHaveBeenCalled()
+
+		controller.replay()
+		expect(video.play).toHaveBeenCalledTimes(1)
 	})
 
 	it("earns the tries back on another item, after going offline, and after playing on", async () => {
@@ -651,6 +742,66 @@ describe("PlayerController embedded subtitle on a direct stream", () => {
 		expect(controller.getSnapshot().phase).toBe("loading")
 		expect(controller.getSnapshot().probe?.subs).toHaveLength(1)
 		expect(mocks.playbacks[1]?.subtitle).toBe("embedded-text")
+	})
+
+	it("reopens playing or paused, as the stream was", async () => {
+		for (const paused of [true, false]) {
+			const opened = mocks.playbacks.length
+
+			await controller.open({ target: TARGET, start: "resume", autoplay: true })
+			video.loaded(100)
+			setStatus(opened, "ready")
+			await flush()
+
+			if (paused) {
+				video.pause()
+			}
+
+			video.play.mockClear()
+			controller.setSubtitleKind("embedded-text", 3)
+			await flush()
+			expect(mocks.playbacks).toHaveLength(opened + 2)
+			video.loaded(100)
+			await flush()
+
+			expect(video.play).toHaveBeenCalledTimes(paused ? 0 : 1)
+			controller.setSubtitleKind("none")
+		}
+	})
+
+	it("does not finish the item where Firefox stops a broken stream", async () => {
+		const ended = vi.fn()
+
+		controller.setOnEnded(ended)
+		await openPlaying(100)
+		video.error = { code: 2 }
+		video.dispatchEvent(new Event("error"))
+		setStatus(0, "reconnecting")
+		// It plays what it had buffered, then jumps to the end.
+		video.ended = true
+		video.tick(3600)
+		video.pause()
+		video.dispatchEvent(new Event("ended"))
+
+		expect(ended).not.toHaveBeenCalled()
+		expect(mocks.reportStop).not.toHaveBeenCalled()
+	})
+
+	it("reopens to play when the track is chosen while a broken stream reconnects", async () => {
+		await controller.open({ target: TARGET, start: "resume", autoplay: true })
+		video.loaded(100)
+		setStatus(0, "ready")
+		await flush()
+		video.breakStream()
+		setStatus(0, "reconnecting")
+		video.play.mockClear()
+		controller.setSubtitleKind("embedded-text", 3)
+		await flush()
+		expect(mocks.playbacks).toHaveLength(2)
+		video.loaded(100)
+		await flush()
+
+		expect(video.play).toHaveBeenCalledTimes(1)
 	})
 
 	it("keeps a direct stream playing when no remux plays the file whole, and marks the tracks unavailable", async () => {

@@ -52,6 +52,7 @@ import { cannotStream, unplayableCodecs, unplayableContainer } from "@/features/
 import { usePreviewVideo } from "@/features/preview/hooks/usePreviewVideo"
 import { usePreviewSubtitles } from "@/features/preview/hooks/usePreviewSubtitles"
 import { ChaptersMenu, TracksMenu } from "@/features/preview/components/videoTrackMenus"
+import { endedBroken } from "@/lib/media/playback/breakPause"
 import { useHoldReadsWhilePlaying } from "@/lib/media/useHoldReadsWhilePlaying"
 import { useHoldPageWhilePlaying } from "@/lib/media/useHoldPageWhilePlaying"
 import { usePreviewMediaSession } from "@/features/preview/hooks/usePreviewMediaSession"
@@ -85,27 +86,40 @@ function pictureInPictureSupported(): boolean {
 }
 
 // Remembers where this item was left within the overlay session (videoContinuity.ts); playback starts
-// there again (usePreviewVideo).
+// there again (usePreviewVideo). A layout effect: its cleanup runs before every effect's, so also before the closing
+// overlay drops the session's positions and before the controller empties the element.
 function useVideoContinuity(video: HTMLVideoElement | null, positionKey: string): void {
-	useEffect(() => {
+	useLayoutEffect(() => {
 		if (video === null) {
 			return
 		}
 
 		const element = video
 
-		// A video that ran to its end starts over next time.
-		function handlePause(): void {
-			setVideoPosition(positionKey, element.ended ? 0 : element.currentTime, element.duration)
+		// A video that ran to its end starts over next time; at a broken stream's false end, where it broke still stands.
+		function record(): void {
+			if (!endedBroken(element)) {
+				setVideoPosition(positionKey, element.ended ? 0 : element.currentTime, element.duration)
+			}
 		}
 
-		element.addEventListener("pause", handlePause)
+		// Recorded as the stream breaks: the recovery empties the element, and may never fill it again.
+		function handleError(): void {
+			if (element.currentTime > 0) {
+				record()
+			}
+		}
+
+		element.addEventListener("pause", record)
+		element.addEventListener("error", handleError)
 
 		return () => {
-			element.removeEventListener("pause", handlePause)
-			// Stepping away mid-playback fires no pause. Read before the controller empties the element.
+			element.removeEventListener("pause", record)
+			element.removeEventListener("error", handleError)
+
+			// Stepping away mid-playback fires no pause.
 			if (element.readyState >= HTMLMediaElement.HAVE_METADATA) {
-				setVideoPosition(positionKey, element.ended ? 0 : element.currentTime, element.duration)
+				record()
 			}
 		}
 	}, [video, positionKey])
@@ -207,7 +221,6 @@ export function VideoPlayer({
 	const waiting = useMediaWaiting(video)
 	const hasMetadata = useMediaValue(video, HAS_METADATA, false)
 	const aspectRatio = useMediaValue(video, ASPECT_RATIO, 0) || DEFAULT_ASPECT_RATIO
-	// Before usePreviewVideo, whose cleanup empties the element this cleanup reads the position of.
 	useVideoContinuity(video, positionKey)
 	const { controller, snapshot } = usePreviewVideo(item, video, positionKey)
 	const repeat = useVideoRepeat("preview")

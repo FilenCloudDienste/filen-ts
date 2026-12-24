@@ -2,6 +2,7 @@ import type { File as SdkFile } from "@filen/sdk-rs"
 import { itemKey, type CueStore, type ItemRec, type LadderSubtitle, type VideoProbe } from "@filen/shared/videos"
 import type { RemuxTextCue } from "@/lib/media/remuxTypes"
 import type { PlaybackFailure, PlaybackTrigger } from "@/lib/media/playback/types"
+import { endedBroken, watchBreakPause } from "@/lib/media/playback/breakPause"
 import { EmbeddedCues } from "@/lib/media/playback/embeddedCues"
 import { embeddedTextReachable, openPlayback, type Playback, type PlaybackSnapshot } from "@/lib/media/playback/openPlayback"
 import { createListenerSet } from "@/lib/listenerSet"
@@ -129,6 +130,9 @@ export class PlayerController {
 	// Automatic retries spent on the open item, and where its current open first really played.
 	private autoRetries = 0
 	private playedFrom: number | null = null
+	// Whether the user wants the open item playing, for a reopen they did not press play for (the move to the remux, an
+	// automatic retry): the element itself is paused while it loads, although it is to play.
+	private playIntent = false
 
 	public readonly subscribe = (listener: () => void): (() => void) => this.changes.subscribe(listener)
 
@@ -156,10 +160,13 @@ export class PlayerController {
 			this.elementListeners.push([type, listener])
 		}
 
+		const isBreakPause = watchBreakPause(video, listen)
+
 		listen("timeupdate", () => {
 			this.report(false)
 		})
 		listen("play", () => {
+			this.playIntent = true
 			this.report(true)
 			this.captureDone = false
 
@@ -168,6 +175,10 @@ export class PlayerController {
 			}
 		})
 		listen("pause", () => {
+			if (!isBreakPause()) {
+				this.playIntent = false
+			}
+
 			this.report(true)
 			this.captureStill()
 		})
@@ -199,6 +210,7 @@ export class PlayerController {
 
 		this.pickedAudio = request.audioIndex ?? null
 		this.playedFrom = null
+		this.playIntent = request.autoplay
 		this.embedded.clear()
 		this.offeredTracks = new Set()
 		this.update({
@@ -259,20 +271,16 @@ export class PlayerController {
 					})
 				: { ...partOverride, resumed: false }
 
-		await this.openPart(
-			generation,
-			target,
-			plan.part,
-			plan.position,
-			request.autoplay,
-			plan.resumed ? plan.position : null,
-			partDurations
-		)
+		await this.openPart(generation, target, plan.part, plan.position, plan.resumed ? plan.position : null, partDurations)
 	}
 
 	// Plays the same item again from where it last really was (after a failure, a long stall, a failed probe), else
 	// from its resume point. The element itself is no witness: a failed or restarting element reads 0.
 	public async retry(): Promise<void> {
+		await this.reopen(true)
+	}
+
+	private async reopen(autoplay: boolean): Promise<void> {
 		const target = this.snapshot.target
 
 		if (target === null || this.video === null) {
@@ -282,8 +290,8 @@ export class PlayerController {
 		const last = this.lastPosition?.key === target.key ? this.lastPosition : null
 
 		await (last === null
-			? this.open({ target, start: "resume", autoplay: true })
-			: this.open({ target, start: "resume", autoplay: true }, { part: last.part, position: last.time }))
+			? this.open({ target, start: "resume", autoplay })
+			: this.open({ target, start: "resume", autoplay }, { part: last.part, position: last.time }))
 	}
 
 	// The wait before the next automatic retry of a failed item; null once they are spent, or when the failure
@@ -296,14 +304,14 @@ export class PlayerController {
 		return AUTO_RETRY_DELAYS_MS[this.autoRetries] ?? null
 	}
 
-	// A retry nobody asked for: counted, and only while the item still failed.
+	// A retry nobody asked for: counted, only while the item still failed, and one paused stays paused.
 	public async autoRetry(): Promise<void> {
 		if (this.snapshot.phase !== "failed" || this.autoRetryDelay() === null) {
 			return
 		}
 
 		this.autoRetries += 1
-		await this.retry()
+		await this.reopen(this.playIntent)
 	}
 
 	// The connection went away: coming back earns the automatic retries again.
@@ -312,7 +320,7 @@ export class PlayerController {
 	}
 
 	// An embedded text track was chosen (or not): it needs the remux rung, which a direct stream (an MKV played as
-	// it is) restarts on, at the same position. `embeddedTrack` is the track shown, whose cues re-render.
+	// it is) restarts on, at the same position and play state. `embeddedTrack` is the track shown, whose cues re-render.
 	public setSubtitleKind(kind: LadderSubtitle, embeddedTrack: number | null = null): void {
 		if (embeddedTrack !== this.shownEmbedded) {
 			this.shownEmbedded = embeddedTrack
@@ -352,7 +360,7 @@ export class PlayerController {
 		}
 
 		if (reachable) {
-			await this.retry()
+			await this.reopen(this.playIntent)
 		} else {
 			this.update({ embeddedTextBlocked: true })
 		}
@@ -417,6 +425,7 @@ export class PlayerController {
 
 		this.finished = false
 		this.lastReported = null
+		this.playIntent = true
 		this.update({ resumedAt: null, epoch: this.snapshot.epoch + 1 })
 		video.currentTime = playback.firstTime()
 		this.playWhenReady(this.generation)
@@ -538,7 +547,6 @@ export class PlayerController {
 		target: WatchItemTarget,
 		part: number,
 		position: number,
-		autoplay: boolean,
 		resumedAt: number | null,
 		partDurations: readonly (number | null)[]
 	): Promise<void> {
@@ -647,7 +655,7 @@ export class PlayerController {
 				playback.dispose()
 
 				if (generation === this.generation) {
-					await this.openPart(generation, target, part, position, autoplay, resumedAt, partDurations)
+					await this.openPart(generation, target, part, position, resumedAt, partDurations)
 				}
 
 				return
@@ -662,12 +670,11 @@ export class PlayerController {
 		})
 		this.syncPlayback()
 
-		if (autoplay) {
-			this.playWhenReady(generation)
-		}
+		this.playWhenReady(generation)
 	}
 
-	// play() once the element has metadata; a refusal (no user activation) is reported, never retried.
+	// play() once the element has metadata, if the user still wants it then: play or pause may have been pressed while the
+	// item opened. A refusal (no user activation) is reported, never retried.
 	private playWhenReady(generation: number): void {
 		const video = this.video
 
@@ -676,7 +683,7 @@ export class PlayerController {
 		}
 
 		const start = (): void => {
-			if (generation !== this.generation) {
+			if (generation !== this.generation || !this.playIntent) {
 				return
 			}
 
@@ -779,7 +786,7 @@ export class PlayerController {
 		const item = this.watchItem()
 		const video = this.video
 
-		if (target === null || item === null || video === null) {
+		if (target === null || item === null || video === null || endedBroken(video)) {
 			return
 		}
 
